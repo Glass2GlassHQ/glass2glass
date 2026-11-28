@@ -59,6 +59,7 @@ fn main() {
 
     let shim = glue.join("shim");
     let sdkconfig = shim.join("sdkconfig.h");
+    let usb_boxes = std::env::var_os("CARGO_FEATURE_USB_BOXES").is_some();
     cc::Build::new()
         .cpp(true)
         .compiler(CXX)
@@ -85,6 +86,7 @@ fn main() {
         .define("TF_LITE_DISABLE_X86_NEON", None)
         .define("FLATBUFFERS_LOCALE_INDEPENDENT", "0")
         .define("ESP_NN", None)
+        .define("G2G_USB_BOXES", if usb_boxes { "1" } else { "0" })
         .warnings(false)
         .compile("tflm");
 
@@ -111,7 +113,9 @@ fn main() {
         .compile("esp_nn");
 
     // esp-radio's linker script PROVIDE of gettimeofday loses to newlib's copy in -lc
-    println!("cargo:rustc-link-arg=-Wl,--defsym=gettimeofday=__esp_radio_gettimeofday");
+    if std::env::var_os("CARGO_FEATURE_USB_PREVIEW").is_none() {
+        println!("cargo:rustc-link-arg=-Wl,--defsym=gettimeofday=__esp_radio_gettimeofday");
+    }
     println!("cargo:rustc-link-arg=-Wl,--start-group");
     println!("cargo:rustc-link-arg=-lm");
     println!("cargo:rustc-link-arg=-lc");

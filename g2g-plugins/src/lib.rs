@@ -724,6 +724,8 @@ pub mod st2110ancrtp;
 // in -> RFC 4175 UDP) and source (SourceLoop, UDP -> raw video frames) wrapping the
 // sans-IO -20 core, RTP timestamps off the PTP media clock. std (UdpSocket), behind
 // the `st2110` feature.
+#[cfg(all(feature = "st2110", unix))]
+mod st2110serial;
 #[cfg(feature = "st2110")]
 pub mod st2110videortp;
 

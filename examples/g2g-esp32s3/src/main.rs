@@ -5,14 +5,22 @@
 #![no_std]
 #![no_main]
 
+#[cfg(not(feature = "usb-preview"))]
 extern crate alloc;
 
 mod camera;
+#[cfg(feature = "usb-boxes")]
+mod face;
+#[cfg_attr(feature = "usb-preview", allow(dead_code))]
 mod keyword;
+#[cfg(not(feature = "usb-preview"))]
 mod network;
 mod person;
 mod tflm;
+#[cfg(feature = "usb-preview")]
+mod usb_preview;
 
+#[cfg(not(feature = "usb-preview"))]
 use alloc::boxed::Box;
 use core::mem::MaybeUninit;
 use core::ptr;
@@ -23,7 +31,10 @@ use esp_hal::clock::CpuClock;
 use esp_hal::psram::{Psram, PsramConfig};
 use esp_hal::system::Stack;
 use esp_hal::time::Instant;
+#[cfg(feature = "usb-preview")]
+use esp_hal::timer::timg::TimerGroup;
 use esp_println::println;
+#[cfg(not(feature = "usb-preview"))]
 use esp_radio::wifi::WifiController;
 use esp_rtos::embassy::Executor;
 use g2g_core::error::{G2gError, HardwareError};
@@ -50,11 +61,18 @@ fn report(name: &str, run: impl FnOnce() -> u64, expected: u64) -> bool {
 
 // holds core 1's task futures, the keyword task's alone about 61 KB, plus the frames their polls call into
 const SECOND_CORE_STACK_BYTES: usize = 128 * 1024;
+#[cfg(feature = "usb-boxes")]
+const FACE_ARENA_BYTES: usize = face::ARENA_BYTES;
+#[cfg(not(feature = "usb-boxes"))]
+const FACE_ARENA_BYTES: usize = 0;
 
 struct PsramBuffers {
     second_core_stack: &'static mut Stack<SECOND_CORE_STACK_BYTES>,
     speech_arena: &'static mut [MaybeUninit<u8>],
     person_arena: &'static mut [MaybeUninit<u8>],
+    #[cfg(feature = "usb-boxes")]
+    face_arena: &'static mut [MaybeUninit<u8>],
+    #[cfg_attr(feature = "usb-preview", allow(dead_code))]
     microphone_window: &'static mut [u8; CLIP_BYTES],
     camera_frame: &'static mut [u8; person::IMAGE_BYTES],
     handoff_frames: [&'static mut [u8; person::LABELLED_FRAME_BYTES]; 2],
@@ -67,6 +85,7 @@ fn psram_buffers(psram: &Psram) -> PsramBuffers {
             >= SECOND_CORE_STACK_BYTES
                 + keyword::ARENA_BYTES
                 + person::ARENA_BYTES
+                + FACE_ARENA_BYTES
                 + CLIP_BYTES
                 + person::IMAGE_BYTES
                 + 2 * person::LABELLED_FRAME_BYTES,
@@ -84,6 +103,8 @@ fn psram_buffers(psram: &Psram) -> PsramBuffers {
         unsafe { &mut *stack.as_mut_ptr().cast::<Stack<SECOND_CORE_STACK_BYTES>>() };
     let (speech_arena, rest) = rest.split_at_mut(keyword::ARENA_BYTES);
     let (person_arena, rest) = rest.split_at_mut(person::ARENA_BYTES);
+    #[cfg(feature = "usb-boxes")]
+    let (face_arena, rest) = rest.split_at_mut(FACE_ARENA_BYTES);
     let (window, rest) = rest.split_at_mut(CLIP_BYTES);
     let (frame, rest) = rest.split_at_mut(person::IMAGE_BYTES);
     let (first_handoff, rest) = rest.split_at_mut(person::LABELLED_FRAME_BYTES);
@@ -113,6 +134,8 @@ fn psram_buffers(psram: &Psram) -> PsramBuffers {
         second_core_stack,
         speech_arena,
         person_arena,
+        #[cfg(feature = "usb-boxes")]
+        face_arena,
         microphone_window,
         camera_frame,
         handoff_frames: [first_handoff, second_handoff],
@@ -142,6 +165,7 @@ fn run_checks(speech: &mut TflmModel, person_model: &mut TflmModel) -> bool {
     display && audio && features && speech_scores && person_scores
 }
 
+#[cfg(not(feature = "usb-preview"))]
 fn run_second_core(
     speech: &'static mut TflmModel,
     microphone: keyword::Microphone,
@@ -176,10 +200,27 @@ fn run_second_core(
     })
 }
 
+#[cfg(feature = "usb-preview")]
+#[embassy_executor::task]
+async fn usb_stream(handoff: &'static person::FrameHandoff) {
+    let stopped = person::stream(handoff, usb_preview::UsbSender::new()).await;
+    println!("USB camera stream stopped: {stopped:?}");
+}
+
+#[cfg(feature = "usb-preview")]
+fn run_usb_preview(handoff: &'static person::FrameHandoff) -> ! {
+    // The task macro puts storage in internal RAM. Signals cross cores and need atomic CAS.
+    static EXECUTOR: StaticCell<Executor> = StaticCell::new();
+    EXECUTOR.init(Executor::new()).run(|spawner| {
+        spawner.spawn(usb_stream(handoff).expect("USB stream task"));
+    })
+}
+
 // without LTO, rustc gives main one stack frame for everything inlined into it
 #[inline(never)]
 fn run_live(
     person_model: &'static mut TflmModel,
+    #[cfg(feature = "usb-boxes")] face_model: TflmModel,
     camera: camera::CameraGrabber,
     handoff: &'static person::FrameHandoff,
 ) -> ! {
@@ -189,7 +230,14 @@ fn run_live(
     static EXECUTOR: StaticCell<Executor> = StaticCell::new();
     EXECUTOR.init(Executor::new()).run(|spawner| {
         let watching = watch_task.spawn(|| async move {
-            let stopped = person::watch(person_model, camera, handoff).await;
+            let stopped = person::watch(
+                person_model,
+                #[cfg(feature = "usb-boxes")]
+                face_model,
+                camera,
+                handoff,
+            )
+            .await;
             println!("person graph stopped: {stopped:?}");
         });
         spawner.spawn(watching.expect("person task"));
@@ -205,6 +253,14 @@ fn main() -> ! {
     let buffers = psram_buffers(&psram);
     let mut speech = keyword::load_model(buffers.speech_arena).expect("speech model");
     let mut person_model = person::load_model(buffers.person_arena).expect("person_detect model");
+    #[cfg(feature = "usb-boxes")]
+    let face_model = face::load(buffers.face_arena).expect("YuNet face model");
+    #[cfg(feature = "usb-preview")]
+    esp_rtos::start(
+        TimerGroup::new(peripherals.TIMG0).timer0,
+        peripherals.FROM_CPU_INTR0,
+    );
+    #[cfg(not(feature = "usb-preview"))]
     let controller = network::start(
         peripherals.WIFI,
         peripherals.TIMG0,
@@ -242,24 +298,40 @@ fn main() -> ! {
         buffers.camera_frame,
     )
     .expect("OV3660 camera");
-    let microphone = keyword::Microphone {
-        i2s0: peripherals.I2S0,
-        dma: peripherals.DMA_CH0,
-        clock: peripherals.GPIO42,
-        data: peripherals.GPIO41,
-        window: buffers.microphone_window,
-    };
-    static SPEECH: StaticCell<TflmModel> = StaticCell::new();
     static PERSON_MODEL: StaticCell<TflmModel> = StaticCell::new();
     static HANDOFF: StaticCell<person::FrameHandoff> = StaticCell::new();
-    let speech = SPEECH.init(speech);
     let handoff: &'static person::FrameHandoff =
         HANDOFF.init(person::FrameHandoff::new(buffers.handoff_frames));
+    #[cfg(not(feature = "usb-preview"))]
+    {
+        let microphone = keyword::Microphone {
+            i2s0: peripherals.I2S0,
+            dma: peripherals.DMA_CH0,
+            clock: peripherals.GPIO42,
+            data: peripherals.GPIO41,
+            window: buffers.microphone_window,
+        };
+        static SPEECH: StaticCell<TflmModel> = StaticCell::new();
+        let speech = SPEECH.init(speech);
+        esp_rtos::start_second_core(
+            peripherals.CPU_CTRL,
+            peripherals.FROM_CPU_INTR1,
+            buffers.second_core_stack,
+            move || run_second_core(speech, microphone, controller, handoff),
+        );
+    }
+    #[cfg(feature = "usb-preview")]
     esp_rtos::start_second_core(
         peripherals.CPU_CTRL,
         peripherals.FROM_CPU_INTR1,
         buffers.second_core_stack,
-        move || run_second_core(speech, microphone, controller, handoff),
+        move || run_usb_preview(handoff),
     );
-    run_live(PERSON_MODEL.init(person_model), camera, handoff)
+    run_live(
+        PERSON_MODEL.init(person_model),
+        #[cfg(feature = "usb-boxes")]
+        face_model,
+        camera,
+        handoff,
+    )
 }

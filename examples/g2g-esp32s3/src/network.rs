@@ -17,12 +17,12 @@ use g2g_core::rtp::RTP_HEADER_LEN;
 use g2g_mcu::PacketSender;
 use static_cell::StaticCell;
 
+use crate::person::RTP_PACKET_BYTES;
+
 const SSID: &str = env!("G2G_WIFI_SSID");
 const PASSWORD: &str = env!("G2G_WIFI_PASSWORD");
 const RTP_DESTINATION: &str = env!("G2G_RTP_DESTINATION");
 
-// fits a 1500-byte MTU after the IP and UDP headers
-pub const RTP_PACKET_BYTES: usize = 1400;
 const SEND_QUEUE_PACKETS: usize = 8;
 const DHCP_AND_RTP_SOCKETS: usize = 2;
 

@@ -127,7 +127,7 @@ mod net {
     // a UDP datagram tops out at 65507 payload bytes
     const MAX_DATAGRAM: usize = 65_536;
     // how often an idle socket is checked for a dropped source or an expired idle timeout
-    const RECEIVE_POLL: Duration = Duration::from_millis(20);
+    pub(crate) const RECEIVE_POLL: Duration = Duration::from_millis(20);
     // depacketized units waiting for the source loop, socket buffers absorb the rest
     const RECEIVED_QUEUE_DEPTH: usize = 64;
     const RECEIVE_THREAD_NAME: &str = "st2110-receive";
@@ -150,11 +150,19 @@ mod net {
         D: FnMut(&[u8]) -> Option<T> + Send + 'static,
     {
         let idle = (idle_timeout_ns != 0).then(|| Duration::from_nanos(idle_timeout_ns));
+        spawn_receiver(move |units| receive_until_idle(&paths, idle, depacketize, units))
+    }
+
+    pub(crate) fn spawn_receiver<T, F>(receive: F) -> io::Result<mpsc::Receiver<io::Result<T>>>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mpsc::Sender<io::Result<T>>) -> io::Result<()> + Send + 'static,
+    {
         let (units, received) = mpsc::channel(RECEIVED_QUEUE_DEPTH);
         thread::Builder::new()
             .name(RECEIVE_THREAD_NAME.into())
             .spawn(move || {
-                if let Err(error) = receive_until_idle(&paths, idle, depacketize, &units) {
+                if let Err(error) = receive(&units) {
                     // the source loop is gone when this fails, nobody to report to
                     let _ = units.blocking_send(Err(error));
                 }
@@ -303,6 +311,8 @@ mod net {
     }
 }
 
+#[cfg(all(feature = "st2110", unix))]
+pub(crate) use net::{spawn_receiver, RECEIVE_POLL};
 #[cfg(feature = "st2110")]
 pub use net::{spawn_rtp_receiver, RedundantRtpReceiver, IDLE_TIMEOUT_PROPERTY};
 

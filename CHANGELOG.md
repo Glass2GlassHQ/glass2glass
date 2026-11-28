@@ -6,6 +6,7 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M2647: `st2110videosrc` receives the ESP32-S3 camera preview over USB serial.
 - M2646: `g2g_player.h` accepts calls from several threads and reports new pictures through an update callback.
 - M2645: Remote desktop rumble waits the effect delay before each replay and restarts an effect uploaded again.
 - M2644: `ffmpegdec backend=nvdec-cuvid` decodes on its `cuda-device-id`.

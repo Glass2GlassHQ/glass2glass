@@ -1565,6 +1565,12 @@ default, ignores extensions) attaches each label as an `AnalyticsMeta`
 classification with no `Classifies` relation as a caption at the frame's top
 left.
 
+On Unix, `st2110videosrc serial-device=/dev/ttyACM0` receives the same RFC 4175
+RTP packets from a raw serial device instead of binding UDP. `g2g_core::rtpserial`
+uses an RFC 4571 length prefix inside SLIP framing so the reader can recover
+after a partial packet. The source shares the frame reassembly and metadata
+handling of the UDP input.
+
 ### SDP
 
 The source's geometry comes from properties, or from the stream's SDP. `st2110sdp`

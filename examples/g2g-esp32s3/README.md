@@ -86,6 +86,34 @@ gst-launch-1.0 udpsrc port=5004 caps="application/x-rtp,media=video,clock-rate=9
 The board sends about 13 frames per second. A weaker signal sends
 fewer, with longer gaps.
 
+## Wired camera preview
+
+From this directory, flash the wired firmware with `cargo run --release
+--features usb-boxes`. This build skips Wi-Fi startup and runs the camera,
+on-device face localization and person classification. YuNet detects front and
+side faces, and the board tracks the highest-scoring detection and draws its box
+onto the preview. It captures 96×96 grayscale
+to match the person model's single-channel input, then sends the classified
+frames as RTP over USB serial. Use `usb-preview` instead of `usb-boxes` for the
+original person classifier and preview alone.
+
+After flashing, close the serial monitor. Plug the board into the laptop with
+a data USB cable and run the wired Glass2Glass receiver:
+
+```bash
+g2g-launch st2110videosrc serial-device=/dev/ttyACM0 format=gray8 width=96 height=96 classification-extension-id=1 ! videoconvert ! videoscale ! video/x-raw,format=RGBA,width=480,height=480 ! analyticsoverlay show-label=true show-score=true ! fpsdisplaysink video-sink=autovideosink sync=false
+```
+
+The default `cargo run --release` build uses the Wi-Fi instructions above and
+restores that mode when flashed.
+
+The wired build bundles an int8 grayscale conversion of
+[OpenCV Zoo's YuNet model](https://github.com/opencv/opencv_zoo/tree/main/models/face_detection_yunet)
+under the MIT license in `models/LICENSE-YUNET`. To regenerate the model, run
+`python3 models/convert_yunet.py face_detection_yunet_2023mar.onnx` after fetching
+the TFLite Micro fixtures. The conversion was verified with TensorFlow 2.19.1,
+ONNX 1.22.0, and onnx2tf 1.28.8.
+
 ## Notes
 
 - The release profile has no LTO: esp toolchains 1.94 to 1.98.0 fail to compile

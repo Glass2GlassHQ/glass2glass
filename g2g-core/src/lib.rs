@@ -62,6 +62,7 @@ pub mod query;
 // RFC 3550 RTP fixed header (M643): the one shared header builder for every
 // RTP packetizer (MCU packet sink + the std packetizers in g2g-plugins).
 pub mod rtp;
+pub mod rtpserial;
 pub mod segment;
 pub mod st2110video;
 pub mod state;

@@ -9,10 +9,15 @@ publish = false
 
 [workspace]
 
+[features]
+usb-preview = []
+usb-boxes = ["usb-preview", "dep:libm"]
+
 [dependencies]
 noalloc-pipeline = { path = "../noalloc-pipeline" }
 g2g-core = { path = "../../g2g-core", default-features = false }
 g2g-mcu = { path = "../../g2g-mcu" }
+libm = { version = "0.2", optional = true }
 # i2s is behind esp-hal's `unstable` feature.
 esp-hal = { version = "1.2.2", features = ["esp32s3", "unstable"] }
 esp-println = { version = "0.18.0", default-features = false, features = ["esp32s3", "jtag-serial"] }

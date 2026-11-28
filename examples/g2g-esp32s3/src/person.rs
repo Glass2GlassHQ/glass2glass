@@ -24,7 +24,6 @@ use g2g_mcu::{
     TensorFormat, TensorInference,
 };
 
-use crate::network::RTP_PACKET_BYTES;
 use crate::tflm::{self, TflmModel};
 
 pub const SIDE: usize = 96;
@@ -212,6 +211,8 @@ const CAMERA_FRAME_INTERVAL_NS: u64 = 64_000_000;
 
 const RTP_PAYLOAD_TYPE: u8 = 96;
 const RTP_SSRC: u32 = 0x6732_6732;
+// fits a 1500-byte MTU after the IP and UDP headers
+pub const RTP_PACKET_BYTES: usize = 1400;
 const CLASSIFICATION_EXTENSION_ID: u8 = 1;
 // RFC 8285 one-byte header elements carry at most 16 bytes
 const LABEL_BYTES: usize = 16;
@@ -247,10 +248,16 @@ impl FrameHandoff {
         }
     }
 
-    async fn picture(&self, pixels: &[u8; IMAGE_BYTES]) {
+    async fn picture(
+        &self,
+        pixels: &[u8; IMAGE_BYTES],
+        annotate: impl FnOnce(&mut [u8; IMAGE_BYTES]),
+    ) {
         let mut slots = self.slots.lock().await;
         let slot = slots.labelled.map_or(0, |labelled| 1 - labelled.slot);
-        slots.frames[slot][..IMAGE_BYTES].copy_from_slice(pixels);
+        let preview = slots.frames[slot].first_chunk_mut().expect("frame storage");
+        preview.copy_from_slice(pixels);
+        annotate(preview);
         slots.pictured = Some(slot);
     }
 
@@ -290,6 +297,8 @@ impl FrameHandoff {
 
 struct HandOff<'h> {
     handoff: &'h FrameHandoff,
+    #[cfg(feature = "usb-boxes")]
+    face: &'h mut crate::face::FaceDetector,
 }
 
 impl StaticTransform for HandOff<'_> {
@@ -299,20 +308,32 @@ impl StaticTransform for HandOff<'_> {
             .as_system_slice()
             .and_then(|pixels| pixels.try_into().ok())
             .ok_or(G2gError::CapsMismatch)?;
-        self.handoff.picture(pixels).await;
+        #[cfg(feature = "usb-boxes")]
+        let face = self.face.track(pixels).await?;
+        self.handoff
+            .picture(pixels, |preview| {
+                #[cfg(feature = "usb-boxes")]
+                if let Some(face) = face {
+                    face.draw(preview);
+                }
+                #[cfg(not(feature = "usb-boxes"))]
+                let _ = preview;
+            })
+            .await;
         Ok(Some(input))
     }
 }
 
 pub async fn watch(
     model: &mut TflmModel,
+    #[cfg(feature = "usb-boxes")] face_model: TflmModel,
     camera: impl FrameGrabber,
     handoff: &FrameHandoff,
 ) -> Result<(), G2gError> {
+    #[cfg(not(feature = "usb-preview"))]
     let mut last = Instant::now();
     let sink = ScoreSink {
         on_scores: |scores: [i8; CLASSES]| {
-            let now = Instant::now();
             let probability = person_probability(scores);
             let classification = if probability > 0.5 {
                 ClassificationExtension {
@@ -326,15 +347,32 @@ pub async fn watch(
                 }
             };
             handoff.label(classification);
-            println!(
-                "{:<7} {probability:.2} {} ms",
-                classification.name,
-                (now - last).as_millis()
-            );
-            last = now;
+            #[cfg(not(feature = "usb-preview"))]
+            {
+                let now = Instant::now();
+                println!(
+                    "{:<7} {probability:.2} {} ms",
+                    classification.name,
+                    (now - last).as_millis()
+                );
+                last = now;
+            }
         },
     };
-    let front = HandOff { handoff };
+    #[cfg(feature = "usb-boxes")]
+    static FACE: static_cell::StaticCell<crate::face::FaceDetector> =
+        static_cell::StaticCell::new();
+    #[cfg(feature = "usb-boxes")]
+    let face = {
+        let face = FACE.init_with(|| crate::face::FaceDetector::new(face_model));
+        face.check(SAMPLES[0], SAMPLES[5]).await?;
+        face
+    };
+    let front = HandOff {
+        handoff,
+        #[cfg(feature = "usb-boxes")]
+        face,
+    };
     run_person_graph(camera, None, CAMERA_FRAME_INTERVAL_NS, model, front, sink).await
 }
 

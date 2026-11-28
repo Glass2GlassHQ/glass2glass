@@ -47,6 +47,8 @@ use crate::filesink::io_err;
 use crate::st2110dup::{spawn_rtp_receiver, IDLE_TIMEOUT_PROPERTY};
 use crate::st2110pacing::{PacedSender, Pacer, PacingProfile};
 use crate::st2110sdp::{St2110Essence, St2110Sdp};
+#[cfg(unix)]
+use crate::st2110serial::SerialRtpInput;
 use g2g_core::caps_parse::parse_raw_format;
 use g2g_core::st2110video::{Sampling, St2110VideoDepacketizer, St2110VideoPacketizer};
 
@@ -390,6 +392,10 @@ pub struct St2110VideoSrc {
     framerate_fps: u32,
     idle_timeout_ns: u64,
     classification_extension_id: Option<NonZeroU8>,
+    #[cfg(unix)]
+    serial_device: String,
+    #[cfg(unix)]
+    serial: Option<SerialRtpInput>,
     socket: Option<UdpSocket>,
     /// ST 2110-7 seamless protection: when set, a second ("blue") path is bound and
     /// the two streams are merged by RTP sequence number (see [`RedundantRtpReceiver`]).
@@ -451,6 +457,10 @@ impl St2110VideoSrc {
             framerate_fps: 60,
             idle_timeout_ns: 0,
             classification_extension_id: None,
+            #[cfg(unix)]
+            serial_device: String::new(),
+            #[cfg(unix)]
+            serial: None,
             socket: None,
             redundant: false,
             redundant_address: String::from("0.0.0.0"),
@@ -519,6 +529,30 @@ impl St2110VideoSrc {
             pixel_aspect: g2g_core::PixelAspect::Any,
         })
     }
+
+    fn receive<T, D>(
+        &mut self,
+        depacketize: D,
+    ) -> Result<tokio::sync::mpsc::Receiver<std::io::Result<T>>, G2gError>
+    where
+        T: Send + 'static,
+        D: FnMut(&[u8]) -> Option<T> + Send + 'static,
+    {
+        #[cfg(unix)]
+        if let Some(serial) = self.serial.take() {
+            return serial
+                .receive(self.idle_timeout_ns, depacketize)
+                .map_err(io_err);
+        }
+        let socket = self.socket.as_ref().ok_or(G2gError::NotConfigured)?;
+        let mut paths = alloc::vec![socket.try_clone().map_err(io_err)?];
+        // ST 2110-7: a packet lost on one path arrives on the other
+        if self.redundant {
+            let redundant_socket = self.socket2.as_ref().ok_or(G2gError::NotConfigured)?;
+            paths.push(redundant_socket.try_clone().map_err(io_err)?);
+        }
+        spawn_rtp_receiver(paths, self.idle_timeout_ns, depacketize).map_err(io_err)
+    }
 }
 
 fn classification_meta(classification: ClassificationExtension<'_>) -> AnalyticsMeta {
@@ -557,6 +591,19 @@ impl SourceLoop for St2110VideoSrc {
         // Validate the geometry maps to a -20 sampling before binding.
         St2110VideoDepacketizer::new(self.format, self.width, self.height)
             .ok_or(G2gError::CapsMismatch)?;
+        #[cfg(unix)]
+        {
+            self.serial = None;
+            if !self.serial_device.is_empty() {
+                if self.redundant {
+                    return Err(G2gError::CapsMismatch);
+                }
+                self.socket = None;
+                self.socket2 = None;
+                self.serial = Some(SerialRtpInput::open(&self.serial_device).map_err(io_err)?);
+                return Ok(ConfigureOutcome::Accepted);
+            }
+        }
         let sock = UdpSocket::bind((self.address.as_str(), self.port)).map_err(io_err)?;
         self.socket = Some(sock);
         // ST 2110-7: bind the redundant ("blue") path too.
@@ -576,13 +623,18 @@ impl SourceLoop for St2110VideoSrc {
         ElementMetadata::new(
             "ST 2110-20 video source",
             "Source/Network",
-            "Receives RFC 4175 raw video over RTP/UDP into frames",
+            "Receives RFC 4175 raw video over RTP into frames",
             crate::AARON_BOXER,
         )
     }
 
     fn set_property(&mut self, name: &str, value: PropValue) -> Result<(), PropError> {
         match name {
+            #[cfg(unix)]
+            "serial-device" => {
+                self.serial_device = value.as_str().ok_or(PropError::Type)?.into();
+                Ok(())
+            }
             "address" => {
                 self.address = value.as_str().ok_or(PropError::Type)?.into();
                 Ok(())
@@ -640,6 +692,8 @@ impl SourceLoop for St2110VideoSrc {
 
     fn get_property(&self, name: &str) -> Option<PropValue> {
         match name {
+            #[cfg(unix)]
+            "serial-device" => Some(PropValue::Str(self.serial_device.clone())),
             "address" => Some(PropValue::Str(self.address.clone())),
             "port" => Some(PropValue::Uint(u64::from(self.port))),
             "format" => Some(PropValue::Str(self.format.gst_name().into())),
@@ -665,23 +719,15 @@ impl SourceLoop for St2110VideoSrc {
             let clock = MediaClock::video();
             let mut timeline = RtpArrivalTimeline::new(self.clock_sync.clone());
             let mut count = 0u64;
-            let socket = self.socket.as_ref().ok_or(G2gError::NotConfigured)?;
-            let mut paths = alloc::vec![socket.try_clone().map_err(io_err)?];
-            // ST 2110-7: a packet lost on one path arrives on the other
-            if self.redundant {
-                let redundant_socket = self.socket2.as_ref().ok_or(G2gError::NotConfigured)?;
-                paths.push(redundant_socket.try_clone().map_err(io_err)?);
-            }
             let classification_extension_id = self.classification_extension_id;
-            let mut frames = spawn_rtp_receiver(paths, self.idle_timeout_ns, move |datagram| {
+            let mut frames = self.receive(move |datagram| {
                 let vframe = depack.depacketize(datagram)?;
                 let classification = classification_extension_id
                     .and_then(|id| RtpHeader::find_extension(datagram, id.get()))
                     .and_then(ClassificationExtension::parse)
                     .map(classification_meta);
                 Some((vframe, classification))
-            })
-            .map_err(io_err)?;
+            })?;
             while let Some(received) = frames.recv().await {
                 let (vframe, classification) = received.map_err(io_err)?;
                 let mut frame = build_frame(
@@ -706,6 +752,13 @@ impl SourceLoop for St2110VideoSrc {
 // The source's geometry is set via properties (the -20 stream description is out
 // of band); expose them so `gst-launch`-style config works.
 static ST2110_VIDEO_SRC_PROPS: &[PropertySpec] = &[
+    #[cfg(unix)]
+    PropertySpec::new(
+        "serial-device",
+        PropKind::Str,
+        "Serial device carrying length-prefixed SLIP RTP (empty uses UDP)",
+    )
+    .with_default(""),
     PropertySpec::new("address", PropKind::Str, "Local bind address").with_default("0.0.0.0"),
     PropertySpec::new("port", PropKind::Uint, "Local UDP port").with_default("5008"),
     PropertySpec::new(
@@ -881,6 +934,58 @@ mod tests {
 
     #[test]
     fn classification_extension_becomes_frame_analytics_meta() {
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        assert_classified_picture(St2110VideoSrc::new(), |src, packet| {
+            socket
+                .send_to(packet, ("127.0.0.1", src.local_port().expect("bound port")))
+                .unwrap();
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn serial_device_reassembles_video_and_classification() {
+        use core::ffi::CStr;
+        use core::ptr::null_mut;
+        use std::fs::File;
+        use std::io::Write;
+        use std::os::fd::FromRawFd;
+
+        let (mut master, mut slave) = (-1, -1);
+        // SAFETY: the fds are writable, and null selects default pty settings.
+        let opened =
+            unsafe { libc::openpty(&mut master, &mut slave, null_mut(), null_mut(), null_mut()) };
+        assert_eq!(opened, 0);
+        // SAFETY: openpty returned two newly owned, distinct descriptors.
+        let (mut master, _slave) = unsafe { (File::from_raw_fd(master), File::from_raw_fd(slave)) };
+        let mut path = [0; 128];
+        // SAFETY: `_slave` keeps the fd open and `path` has room for at most its length.
+        assert_eq!(
+            unsafe { libc::ttyname_r(slave, path.as_mut_ptr(), path.len()) },
+            0
+        );
+        // SAFETY: a successful ttyname_r writes a NUL-terminated path.
+        let path = unsafe { CStr::from_ptr(path.as_ptr()) }.to_str().unwrap();
+        let mut src = St2110VideoSrc::new();
+        src.set_property("serial-device", PropValue::Str(path.into()))
+            .unwrap();
+        assert_classified_picture(src, |src, packet| {
+            assert_eq!(src.local_port(), None, "the wired path uses no socket");
+            let mut encoded = [0; 2810];
+            let (header, payload) = packet.split_at(g2g_core::rtp::RTP_HEADER_LEN);
+            let length =
+                g2g_core::rtpserial::encode(header.try_into().unwrap(), payload, &mut encoded)
+                    .unwrap();
+            master.write_all(b"boot log\n").unwrap();
+            master.write_all(&encoded[..length - 3]).unwrap();
+            master.write_all(&encoded[..length]).unwrap();
+        });
+    }
+
+    fn assert_classified_picture(
+        mut src: St2110VideoSrc,
+        mut send: impl FnMut(&St2110VideoSrc, &[u8]),
+    ) {
         const EXTENSION_ID: u8 = 2;
         const SIDE: usize = 8;
         let caps = Caps::RawVideo {
@@ -892,7 +997,6 @@ mod tests {
             colorimetry: g2g_core::Colorimetry::UNKNOWN,
             pixel_aspect: g2g_core::PixelAspect::Any,
         };
-        let mut src = St2110VideoSrc::new();
         src.set_property("address", PropValue::Str("127.0.0.1".into()))
             .unwrap();
         src.set_property("port", PropValue::Uint(0)).unwrap();
@@ -910,7 +1014,6 @@ mod tests {
         )
         .unwrap();
         src.configure_pipeline(&caps).expect("src binds");
-        let port = src.local_port().expect("bound port");
 
         let mut label = [0u8; 16];
         let label_len = ClassificationExtension {
@@ -931,13 +1034,13 @@ mod tests {
             .unwrap()
             .with_marker_extensions(&extensions)
             .unwrap();
-        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
         while let Some(packet) = packets.next_packet() {
-            socket.send_to(packet, ("127.0.0.1", port)).unwrap();
+            send(&src, packet);
         }
 
         let mut cap = Capture::default();
         block_on(src.run(&mut cap)).expect("src runs");
+        assert_eq!(cap.frames, [picture]);
         let meta = cap.metas[0]
             .get::<AnalyticsMeta>()
             .expect("the frame carries the classification");

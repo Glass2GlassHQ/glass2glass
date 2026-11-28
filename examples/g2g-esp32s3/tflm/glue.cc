@@ -30,8 +30,13 @@ extern "C" int DebugVsnprintf(char* buffer, size_t buffer_size, const char*, va_
 }
 
 namespace {
+#if G2G_USB_BOXES
+constexpr int kMaxModels = 3;
+using Resolver = tflite::MicroMutableOpResolver<13>;
+#else
 constexpr int kMaxModels = 2;
 using Resolver = tflite::MicroMutableOpResolver<6>;
+#endif
 alignas(Resolver) uint8_t resolver_storage[sizeof(Resolver)];
 Resolver* resolver = nullptr;
 alignas(tflite::MicroInterpreter) uint8_t interpreter_storage[kMaxModels][sizeof(tflite::MicroInterpreter)];
@@ -48,6 +53,15 @@ extern "C" void* tflm_load(const uint8_t* model, uint8_t* arena, size_t arena_by
     resolver->AddFullyConnected();
     resolver->AddReshape();
     resolver->AddSoftmax();
+#if G2G_USB_BOXES
+    resolver->AddAdd();
+    resolver->AddConcatenation();
+    resolver->AddLogistic();
+    resolver->AddMaxPool2D();
+    resolver->AddMul();
+    resolver->AddPad();
+    resolver->AddResizeNearestNeighbor();
+#endif
   }
   auto* interpreter = new (interpreter_storage[models_loaded])
       tflite::MicroInterpreter(tflite::GetModel(model), *resolver, arena, arena_bytes);
