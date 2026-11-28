@@ -685,7 +685,7 @@ cargo clippy --workspace --all-targets
 | `PipeWireVideoSrc portal=true` (screen capture via xdg-desktop-portal) | `portal` | Linux + libpipewire + a desktop portal |
 | `XImageSrc` (`ximagesrc`: X11 screen, region or window capture over MIT-SHM, with the pointer drawn in) | `x11` | Linux + an X server |
 | `WaylandDisplaySrc` (`waylanddisplaysrc`: a headless Wayland compositor that apps connect to, producing its picture as RGBA frames, a dma-buf from a GPU render node or system memory, and taking keyboard and pointer input) | `display` (in `g2g-wayland-display`, unpublished) | Linux + libpixman + libgbm |
-| `DeckLinkVideoSink` / `DeckLinkAudioSink` / `DeckLinkVideoSrc` (SDI output with VANC from `output-vanc`, and video capture that detects the input mode and attaches VANC as `AncillaryMeta`, for Blackmagic Design DeckLink, unverified on hardware until a board runs them) | `decklink` | Linux + a C++ compiler at build, the Desktop Video driver at run time |
+| `DeckLinkVideoSink` / `DeckLinkAudioSink` / `DeckLinkVideoSrc` / `DeckLinkAudioSrc` (SDI output and synchronized video and PCM capture for Blackmagic Design DeckLink) | `decklink` | Linux + a C++ compiler at build, the Desktop Video driver at run time |
 | `MfVideoSrc` (camera) | `mf-video-src` | Windows + Media Foundation |
 | `Av1Enc` (pure-Rust `rav1e`) | `av1-encode` | none |
 | `VpxEnc` (VP8 / VP9 via libvpx, in the Linux, macOS and Windows release binaries) | `vpx` | libvpx, libclang at build |

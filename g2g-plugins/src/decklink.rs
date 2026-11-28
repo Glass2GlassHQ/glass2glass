@@ -21,6 +21,60 @@ use crate::st291::AncPacket;
 pub const DECKLINK_LIBRARY: &str = "libDeckLinkAPI.so";
 
 pub(crate) const NANOS_PER_SECOND: u64 = 1_000_000_000;
+pub(crate) const AUDIO_SAMPLE_RATE: u32 = 48_000;
+pub(crate) const AUDIO_FORMATS: [AudioFormat; 2] = [AudioFormat::PcmS16Le, AudioFormat::PcmS32Le];
+pub(crate) const AUDIO_CHANNEL_COUNTS: [u8; 3] = [2, 8, 16];
+
+pub(crate) fn pcm_caps(format: AudioFormat, channels: u8) -> Caps {
+    Caps::Audio {
+        format,
+        channels,
+        sample_rate: AUDIO_SAMPLE_RATE,
+        channel_layout: g2g_core::ChannelLayout::UNSPECIFIED,
+    }
+}
+
+pub(crate) fn audio_caps() -> CapsSet {
+    CapsSet::from_alternatives(
+        AUDIO_FORMATS
+            .iter()
+            .flat_map(|format| AUDIO_CHANNEL_COUNTS.map(|channels| pcm_caps(*format, channels)))
+            .collect(),
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SoundLayout {
+    pub(crate) format: AudioFormat,
+    pub(crate) channels: u8,
+    pub(crate) bytes_per_sample_frame: usize,
+}
+
+impl SoundLayout {
+    pub(crate) fn from_caps(caps: &Caps) -> Result<Self, G2gError> {
+        let Caps::Audio {
+            format,
+            channels,
+            sample_rate,
+            ..
+        } = *caps
+        else {
+            return Err(G2gError::CapsMismatch);
+        };
+        if !AUDIO_FORMATS.contains(&format)
+            || !AUDIO_CHANNEL_COUNTS.contains(&channels)
+            || sample_rate != AUDIO_SAMPLE_RATE
+        {
+            return Err(G2gError::CapsMismatch);
+        }
+        let bytes_per_sample = format.bytes_per_sample().ok_or(G2gError::CapsMismatch)?;
+        Ok(Self {
+            format,
+            channels,
+            bytes_per_sample_frame: bytes_per_sample * usize::from(channels),
+        })
+    }
+}
 
 // slack between the first buffer and its display time, so the other sink on the device can catch up
 pub const PREROLL_NS: u64 = 200_000_000;
@@ -549,6 +603,15 @@ fn sdk_dimension(value: u32) -> Result<i32, G2gError> {
     i32::try_from(value).map_err(|_| G2gError::CapsMismatch)
 }
 
+fn audio_sample_type(format: AudioFormat) -> Result<u32, G2gError> {
+    // The SDK's sample type codes are the bit depths.
+    match format {
+        AudioFormat::PcmS16Le => Ok(16),
+        AudioFormat::PcmS32Le => Ok(32),
+        _ => Err(G2gError::CapsMismatch),
+    }
+}
+
 // ST 2038 line numbers from 0x7FE up carry no line
 const FIRST_UNPOSITIONED_LINE: u16 = 0x7FE;
 // the SDK picks the line of a packet on line zero
@@ -645,12 +708,7 @@ impl DeckLinkOutput for SdkOutput {
     }
 
     fn enable_audio(&mut self, format: AudioFormat, channels: u8) -> Result<(), G2gError> {
-        // the SDK's sample type codes are the bit depths
-        let sample_type = match format {
-            AudioFormat::PcmS16Le => 16,
-            AudioFormat::PcmS32Le => 32,
-            _ => return Err(G2gError::CapsMismatch),
-        };
+        let sample_type = audio_sample_type(format)?;
         // SAFETY: the handle is open for the life of `self`
         check(unsafe { g2g_decklink_enable_audio(self.raw(), sample_type, u32::from(channels)) })
     }
@@ -741,6 +799,50 @@ pub fn video_connection(name: &str) -> Option<&'static VideoConnection> {
     VIDEO_CONNECTIONS
         .iter()
         .find(|connection| connection.name == name)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+pub enum AudioConnection {
+    Embedded = 1 << 0,
+    Aes = 1 << 1,
+    Analog = 1 << 2,
+    AnalogXlr = 1 << 3,
+    AnalogRca = 1 << 4,
+}
+
+impl AudioConnection {
+    const ALL: [Self; 5] = [
+        Self::Embedded,
+        Self::Aes,
+        Self::Analog,
+        Self::AnalogXlr,
+        Self::AnalogRca,
+    ];
+    pub(crate) const VALUES: &str = "auto | embedded | aes | analog | analog-xlr | analog-rca";
+
+    pub(crate) fn from_name(name: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|connection| connection.name() == name)
+    }
+
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Embedded => "embedded",
+            Self::Aes => "aes",
+            Self::Analog => "analog",
+            Self::AnalogXlr => "analog-xlr",
+            Self::AnalogRca => "analog-rca",
+        }
+    }
+
+    pub(crate) fn for_video(connection: &VideoConnection) -> Self {
+        match connection.name {
+            "sdi" | "hdmi" | "optical-sdi" => Self::Embedded,
+            _ => Self::Analog,
+        }
+    }
 }
 
 // BMDDetectedVideoInputFormatFlags bits
@@ -861,8 +963,17 @@ impl TimecodeFormat {
 }
 
 #[derive(Debug)]
+pub struct CapturedAudioPacket {
+    pub samples: Vec<u8>,
+    pub sample_frames: u32,
+    pub hardware_time_ns: u64,
+    pub no_signal: bool,
+}
+
+#[derive(Debug)]
 pub enum InputEvent {
     Frame(CapturedVideoFrame),
+    Audio(CapturedAudioPacket),
     // None for an input mode or signal format the source cannot capture
     FormatChanged {
         mode: Option<&'static DisplayMode>,
@@ -881,6 +992,14 @@ pub trait DeckLinkInput: Send {
         format: RawVideoFormat,
         format_detection: bool,
     ) -> Result<(), G2gError>;
+    fn enable_audio(
+        &mut self,
+        _format: AudioFormat,
+        _channels: u8,
+        _connection: Option<AudioConnection>,
+    ) -> Result<(), G2gError> {
+        Err(G2gError::Hardware(HardwareError::Other))
+    }
     fn start(&mut self, events: InputEventSink) -> Result<(), G2gError>;
     /// Start capture with an explicit timecode selection.
     fn start_with_timecode(
@@ -929,7 +1048,18 @@ struct RawInputFrame {
     timecode: CapturedTimecode,
 }
 
+// same layout as g2g_decklink_input_audio in the C++ shim
+#[repr(C)]
+struct RawInputAudio {
+    samples: *const u8,
+    sample_frames: u32,
+    bytes_per_sample_frame: u32,
+    hardware_time: i64,
+    no_signal: bool,
+}
+
 type FrameArrived = unsafe extern "C" fn(context: *mut c_void, frame: *const RawInputFrame);
+type AudioArrived = unsafe extern "C" fn(context: *mut c_void, packet: *const RawInputAudio);
 type FormatChanged =
     unsafe extern "C" fn(context: *mut c_void, display_mode: u32, detected_signal_flags: u32);
 type CaptureFailed = unsafe extern "C" fn(context: *mut c_void, hresult: i32);
@@ -945,12 +1075,19 @@ extern "C" {
         pixel_format: u32,
         format_detection: bool,
     ) -> i32;
+    fn g2g_decklink_enable_audio_input(
+        handle: *mut RawInput,
+        sample_type: u32,
+        channels: u32,
+        connection: u32,
+    ) -> i32;
     fn g2g_decklink_start_input(
         handle: *mut RawInput,
         context: *mut c_void,
         time_scale: i64,
         timecode_format: u32,
         frame_arrived: FrameArrived,
+        audio_arrived: AudioArrived,
         format_changed: FormatChanged,
         capture_failed: CaptureFailed,
     ) -> i32;
@@ -1012,6 +1149,27 @@ unsafe extern "C" fn frame_arrived(context: *mut c_void, frame: *const RawInputF
         Ok(frame) => InputEvent::Frame(frame),
         Err(error) => InputEvent::Failed(error),
     });
+}
+
+unsafe extern "C" fn audio_arrived(context: *mut c_void, packet: *const RawInputAudio) {
+    // SAFETY: the sink outlives its callbacks, and the packet is valid for this call.
+    let (events, packet) = unsafe { (&*(context as *const InputEventSink), &*packet) };
+    let bytes = (packet.sample_frames as usize)
+        .checked_mul(packet.bytes_per_sample_frame as usize)
+        .filter(|&bytes| bytes <= isize::MAX as usize);
+    let Some((bytes, hardware_time_ns)) = bytes.zip(u64::try_from(packet.hardware_time).ok())
+    else {
+        events(InputEvent::Failed(G2gError::Hardware(HardwareError::Other)));
+        return;
+    };
+    // SAFETY: the SDK packet owns this many bytes of interleaved PCM during the callback.
+    let samples = unsafe { core::slice::from_raw_parts(packet.samples, bytes) }.to_vec();
+    events(InputEvent::Audio(CapturedAudioPacket {
+        samples,
+        sample_frames: packet.sample_frames,
+        hardware_time_ns,
+        no_signal: packet.no_signal,
+    }));
 }
 
 unsafe extern "C" fn format_changed(
@@ -1110,6 +1268,24 @@ impl DeckLinkInput for SdkInput {
         })
     }
 
+    fn enable_audio(
+        &mut self,
+        format: AudioFormat,
+        channels: u8,
+        connection: Option<AudioConnection>,
+    ) -> Result<(), G2gError> {
+        let sample_type = audio_sample_type(format)?;
+        // SAFETY: the handle is open for the life of `self`.
+        check(unsafe {
+            g2g_decklink_enable_audio_input(
+                self.raw(),
+                sample_type,
+                u32::from(channels),
+                connection.map_or(0, |connection| connection as u32),
+            )
+        })
+    }
+
     fn start(&mut self, events: InputEventSink) -> Result<(), G2gError> {
         self.start_with_timecode(TimecodeFormat::default(), events)
     }
@@ -1129,6 +1305,7 @@ impl DeckLinkInput for SdkInput {
                 TIME_SCALE,
                 format as u32,
                 frame_arrived,
+                audio_arrived,
                 format_changed,
                 capture_failed,
             )

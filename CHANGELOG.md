@@ -6,6 +6,7 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M2641: `decklinkaudiosrc` captures audio alongside video on the same DeckLink input.
 - M2640: `ffmpegdec` reports the NVIDIA device used by its NVDEC backends.
 - M2639: `g2g_player.hpp` wraps the player ABI for C++ hosts.
 - M2638: `g2g_player.h` exposes a versioned C ABI for playback and OpenGL rendering.

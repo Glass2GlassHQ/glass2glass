@@ -13,29 +13,20 @@ use alloc::vec::Vec;
 use g2g_core::frame::Frame;
 use g2g_core::memory::{DomainSet, MemoryDomainKind};
 use g2g_core::{
-    g2g_error, AsyncElement, AudioFormat, Caps, CapsConstraint, CapsSet, ChannelLayout, ClockSync,
-    ConfigureOutcome, ElementMetadata, G2gError, OutputSink, PadTemplate, PadTemplates,
-    PipelinePacket, PresentationPacer, PropError, PropKind, PropValue, PropertySpec,
+    g2g_error, AsyncElement, Caps, CapsConstraint, ClockSync, ConfigureOutcome, ElementMetadata,
+    G2gError, OutputSink, PadTemplate, PadTemplates, PipelinePacket, PresentationPacer, PropError,
+    PropKind, PropValue, PropertySpec,
 };
 
-use crate::decklink::{device_number_from_property, log_target, NANOS_PER_SECOND};
+use crate::decklink::{
+    audio_caps, device_number_from_property, log_target, SoundLayout, AUDIO_SAMPLE_RATE,
+};
 use crate::decklinkoutput::{find_output, hold_until_due, sleep_ns, SharedOutput};
 
 const ELEMENT_NAME: &str = "decklinkaudiosink";
 
-const SAMPLE_RATE: u32 = 48_000;
-const FORMATS: [AudioFormat; 2] = [AudioFormat::PcmS16Le, AudioFormat::PcmS32Le];
-const CHANNEL_COUNTS: [u8; 3] = [2, 8, 16];
-
 // how long to wait before offering samples again to a board whose audio buffer is full
 const FULL_BUFFER_RETRY_NS: u64 = 10_000_000;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct SoundLayout {
-    format: AudioFormat,
-    channels: u8,
-    bytes_per_sample_frame: usize,
-}
 
 #[derive(Debug)]
 pub struct DeckLinkAudioSink {
@@ -49,48 +40,6 @@ impl Default for DeckLinkAudioSink {
     fn default() -> Self {
         Self::new()
     }
-}
-
-fn pcm_caps(format: AudioFormat, channels: u8) -> Caps {
-    Caps::Audio {
-        format,
-        channels,
-        sample_rate: SAMPLE_RATE,
-        channel_layout: ChannelLayout::UNSPECIFIED,
-    }
-}
-
-fn accepted_caps() -> CapsSet {
-    CapsSet::from_alternatives(
-        FORMATS
-            .iter()
-            .flat_map(|format| CHANNEL_COUNTS.map(|channels| pcm_caps(*format, channels)))
-            .collect(),
-    )
-}
-
-fn layout_for(caps: &Caps) -> Result<SoundLayout, G2gError> {
-    let Caps::Audio {
-        format,
-        channels,
-        sample_rate,
-        ..
-    } = *caps
-    else {
-        return Err(G2gError::CapsMismatch);
-    };
-    let supported = FORMATS.contains(&format)
-        && CHANNEL_COUNTS.contains(&channels)
-        && sample_rate == SAMPLE_RATE;
-    if !supported {
-        return Err(G2gError::CapsMismatch);
-    }
-    let bytes_per_sample = format.bytes_per_sample().ok_or(G2gError::CapsMismatch)?;
-    Ok(SoundLayout {
-        format,
-        channels,
-        bytes_per_sample_frame: bytes_per_sample * usize::from(channels),
-    })
 }
 
 impl DeckLinkAudioSink {
@@ -126,7 +75,7 @@ impl DeckLinkAudioSink {
         let mut scheduled = 0;
         while scheduled < sample_frames {
             let remaining = &samples[scheduled * layout.bytes_per_sample_frame..];
-            let offset_ns = scheduled as u64 * NANOS_PER_SECOND / u64::from(SAMPLE_RATE);
+            let offset_ns = crate::audioconvert::samples_to_ns(scheduled as u64, AUDIO_SAMPLE_RATE);
             let count =
                 u32::try_from(sample_frames - scheduled).map_err(|_| G2gError::CapsMismatch)?;
             let written =
@@ -155,16 +104,16 @@ impl AsyncElement for DeckLinkAudioSink {
     }
 
     fn intercept_caps(&self, upstream_caps: &Caps) -> Result<Caps, G2gError> {
-        layout_for(upstream_caps)?;
+        SoundLayout::from_caps(upstream_caps)?;
         Ok(upstream_caps.clone())
     }
 
     fn caps_constraint_as_sink(&self) -> CapsConstraint<'_> {
-        CapsConstraint::Accepts(accepted_caps())
+        CapsConstraint::Accepts(audio_caps())
     }
 
     fn configure_pipeline(&mut self, absolute_caps: &Caps) -> Result<ConfigureOutcome, G2gError> {
-        let layout = layout_for(absolute_caps).inspect_err(|_| {
+        let layout = SoundLayout::from_caps(absolute_caps).inspect_err(|_| {
             g2g_error!(
                 log_target(),
                 "{ELEMENT_NAME} takes S16LE or S32LE at 48 kHz in 2, 8 or 16 channels, got {absolute_caps:?}"
@@ -274,6 +223,6 @@ impl AsyncElement for DeckLinkAudioSink {
 
 impl PadTemplates for DeckLinkAudioSink {
     fn pad_templates() -> Vec<PadTemplate> {
-        Vec::from([PadTemplate::sink(accepted_caps())])
+        Vec::from([PadTemplate::sink(audio_caps())])
     }
 }

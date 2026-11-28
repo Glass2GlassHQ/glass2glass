@@ -14,9 +14,9 @@ use g2g_core::{
     OutputSink, PipelineClock, PipelinePacket, PushOutcome, Rate, RawVideoFormat,
 };
 use g2g_plugins::decklink::{
-    display_mode, CapturedVideoFrame, DeckLinkInput, DeckLinkInputOpener, DeckLinkOpener,
-    DeckLinkOutput, DisplayMode, InputEvent, InputEventSink, ScheduledVideoFrame, TimecodeFormat,
-    VideoConnection, PREROLL_NS, SCHEDULE_LEAD_NS,
+    display_mode, AudioConnection, CapturedVideoFrame, DeckLinkInput, DeckLinkInputOpener,
+    DeckLinkOpener, DeckLinkOutput, DisplayMode, InputEvent, InputEventSink, ScheduledVideoFrame,
+    TimecodeFormat, VideoConnection, PREROLL_NS, SCHEDULE_LEAD_NS,
 };
 use g2g_plugins::decklinkvideosink::DeckLinkVideoSink;
 use g2g_plugins::st291::AncPacket;
@@ -161,7 +161,19 @@ pub(crate) struct InputLog {
     pub(crate) enabled: Vec<EnabledInput>,
     pub(crate) restarts: Vec<(&'static str, RawVideoFormat)>,
     pub(crate) timecode_format: Option<TimecodeFormat>,
+    pub(crate) audio: Vec<EnabledAudio>,
+    pub(crate) opens: usize,
+    pub(crate) starts: usize,
+    pub(crate) closes: usize,
     events: Option<InputEventSink>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct EnabledAudio {
+    pub(crate) format: AudioFormat,
+    pub(crate) channels: u8,
+    pub(crate) connection: Option<AudioConnection>,
+    pub(crate) after_start: bool,
 }
 
 pub(crate) type SharedInputLog = Arc<Mutex<InputLog>>;
@@ -174,6 +186,14 @@ struct MockInput {
 impl MockInput {
     fn log(&self) -> std::sync::MutexGuard<'_, InputLog> {
         self.log.lock().expect("input log lock")
+    }
+}
+
+impl Drop for MockInput {
+    fn drop(&mut self) {
+        let mut log = self.log();
+        log.events = None;
+        log.closes += 1;
     }
 }
 
@@ -201,6 +221,23 @@ impl DeckLinkInput for MockInput {
         self.start_with_timecode(TimecodeFormat::default(), events)
     }
 
+    fn enable_audio(
+        &mut self,
+        format: AudioFormat,
+        channels: u8,
+        connection: Option<AudioConnection>,
+    ) -> Result<(), G2gError> {
+        let mut log = self.log();
+        let after_start = log.events.is_some();
+        log.audio.push(EnabledAudio {
+            format,
+            channels,
+            connection,
+            after_start,
+        });
+        Ok(())
+    }
+
     fn start_with_timecode(
         &mut self,
         format: TimecodeFormat,
@@ -209,6 +246,7 @@ impl DeckLinkInput for MockInput {
         let mut log = self.log();
         log.timecode_format = Some(format);
         log.events = Some(events);
+        log.starts += 1;
         Ok(())
     }
 
@@ -228,6 +266,7 @@ impl DeckLinkInput for MockInput {
 
 pub(crate) fn mock_input_opener(log: SharedInputLog, time: BoardTime) -> DeckLinkInputOpener {
     Arc::new(move |_device_number| {
+        log.lock().expect("input log lock").opens += 1;
         Ok(Box::new(MockInput {
             log: Arc::clone(&log),
             time: Arc::clone(&time),

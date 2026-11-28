@@ -291,11 +291,9 @@ libraries installed.
   property, and the `IMMNotificationClient` hotplug path. Both are
   compile-checked only (CI cross-compiles them; the runners have no camera and
   no way to replug one).
-- SDI audio capture for Blackmagic Design DeckLink (`decklinkaudiosrc`),
-  sharing its input device with the `decklinkvideosrc` of the same number.
 - `decklinkvideosrc` should hand downstream the SDK's frame instead of a copy.
-- Run `decklinkvideosrc` on a board: capture, input format detection, VANC and
-  the board clock have only run against a mock device.
+- Validate DeckLink input on a board, including audio/video sync, input format
+  detection, VANC and the board clock.
 
 ## Sinks
 

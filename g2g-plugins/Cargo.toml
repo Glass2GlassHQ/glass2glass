@@ -825,7 +825,7 @@ dash = ["http-src", "dep:roxmltree", "tokio/net"]
 # WasapiSink; blocking writes run on a dedicated worker thread. libasound is
 # loaded at runtime, so building needs no ALSA package. Linux-only, implies std.
 alsa-sink = ["std", "dep:libloading", "dep:libc"]
-# SDI output for Blackmagic Design DeckLink (decklinkvideosink, decklinkaudiosink).
+# SDI capture and output for Blackmagic Design DeckLink.
 # build.rs compiles a C++ shim over the vendored SDK headers, and the SDK's
 # dispatch file loads the driver's libDeckLinkAPI.so at runtime, so building
 # needs only a C++ compiler. Linux-only, implies std and metadata.

@@ -291,6 +291,14 @@ struct g2g_decklink_input_frame {
 };
 
 typedef void (*g2g_decklink_frame_arrived)(void* context, const g2g_decklink_input_frame* frame);
+struct g2g_decklink_input_audio {
+    const uint8_t* samples;
+    uint32_t sample_frames;
+    uint32_t bytes_per_sample_frame;
+    int64_t hardware_time;
+    bool no_signal;
+};
+typedef void (*g2g_decklink_audio_arrived)(void* context, const g2g_decklink_input_audio* packet);
 typedef void (*g2g_decklink_format_changed)(void* context, uint32_t display_mode,
     uint32_t detected_signal_flags);
 typedef void (*g2g_decklink_capture_failed)(void* context, int32_t hresult);
@@ -300,13 +308,14 @@ typedef void (*g2g_decklink_capture_failed)(void* context, int32_t hresult);
 class InputCallback final : public IDeckLinkInputCallback {
 public:
     InputCallback(void* context, int64_t time_scale, BMDTimecodeFormat timecode_format,
-        g2g_decklink_frame_arrived frame_arrived,
+        g2g_decklink_frame_arrived frame_arrived, g2g_decklink_audio_arrived audio_arrived,
         g2g_decklink_format_changed format_changed, g2g_decklink_capture_failed capture_failed)
         : m_refcount(1)
         , m_context(context)
         , m_time_scale(time_scale)
         , m_timecode_format(timecode_format)
         , m_frame_arrived(frame_arrived)
+        , m_audio_arrived(audio_arrived)
         , m_format_changed(format_changed)
         , m_capture_failed(capture_failed)
     {
@@ -340,14 +349,24 @@ public:
         return S_OK;
     }
 
-    HRESULT VideoInputFrameArrived(IDeckLinkVideoInputFrame* frame, IDeckLinkAudioInputPacket*) override
+    HRESULT VideoInputFrameArrived(IDeckLinkVideoInputFrame* frame, IDeckLinkAudioInputPacket* audio) override
     {
-        if (frame == nullptr)
-            return S_OK;
-        HRESULT result = deliver(frame);
+        HRESULT result = frame == nullptr ? S_OK : deliver(frame);
+        if (result == S_OK && audio != nullptr)
+            result = deliver_audio(audio);
         if (result != S_OK)
             m_capture_failed(m_context, result);
         return S_OK;
+    }
+
+    void set_audio_frame_bytes(uint32_t bytes)
+    {
+        m_audio_frame_bytes = bytes;
+    }
+
+    void reset_audio_clock()
+    {
+        m_audio_clock_offset = INT64_MIN;
     }
 
 private:
@@ -364,6 +383,15 @@ private:
         HRESULT result = frame->GetHardwareReferenceTimestamp(m_time_scale, &captured.hardware_time, &duration);
         if (result != S_OK)
             return result;
+
+        if (m_audio_frame_bytes != 0) {
+            BMDTimeValue stream_time = 0;
+            // Correlate the audio packet clock with the board clock used by video.
+            if (frame->GetStreamTime(&stream_time, &duration, m_time_scale) == S_OK
+                && stream_time >= 0 && captured.hardware_time >= 0)
+                m_audio_clock_offset = captured.hardware_time - stream_time;
+            m_no_signal = captured.no_signal;
+        }
 
         std::vector<IDeckLinkAncillaryPacket*> held;
         std::vector<g2g_decklink_ancillary_packet> packets;
@@ -389,6 +417,39 @@ private:
         for (IDeckLinkAncillaryPacket* packet : held)
             packet->Release();
         return result;
+    }
+
+    HRESULT deliver_audio(IDeckLinkAudioInputPacket* packet)
+    {
+        uint32_t bytes_per_frame = m_audio_frame_bytes;
+        int64_t offset = m_audio_clock_offset;
+        // Audio-only callbacks can precede the first video timestamp after a restart.
+        if (bytes_per_frame == 0 || offset == INT64_MIN)
+            return S_OK;
+        BMDTimeValue packet_time = 0;
+        HRESULT result = packet->GetPacketTime(&packet_time, m_time_scale);
+        if (result != S_OK)
+            return result;
+        if (packet_time < 0 || (offset < 0 && packet_time < -offset)
+            || (offset > 0 && packet_time > INT64_MAX - offset))
+            return E_INVALIDARG;
+        long count = packet->GetSampleFrameCount();
+        if (count == 0)
+            return S_OK;
+        if (count < 0 || static_cast<unsigned long>(count) > UINT32_MAX)
+            return E_INVALIDARG;
+        void* samples = nullptr;
+        result = packet->GetBytes(&samples);
+        if (result != S_OK)
+            return result;
+        if (samples == nullptr)
+            return E_FAIL;
+        g2g_decklink_input_audio captured = {
+            static_cast<const uint8_t*>(samples), static_cast<uint32_t>(count),
+            bytes_per_frame, packet_time + offset, m_no_signal
+        };
+        m_audio_arrived(m_context, &captured);
+        return S_OK;
     }
 
     static bool read_timecode(IDeckLinkVideoInputFrame* frame, BMDTimecodeFormat format,
@@ -466,8 +527,12 @@ private:
     int64_t m_time_scale;
     BMDTimecodeFormat m_timecode_format;
     g2g_decklink_frame_arrived m_frame_arrived;
+    g2g_decklink_audio_arrived m_audio_arrived;
     g2g_decklink_format_changed m_format_changed;
     g2g_decklink_capture_failed m_capture_failed;
+    std::atomic<uint32_t> m_audio_frame_bytes{0};
+    std::atomic<int64_t> m_audio_clock_offset{INT64_MIN};
+    std::atomic<bool> m_no_signal{false};
 };
 
 extern "C" {
@@ -476,6 +541,7 @@ struct g2g_decklink_input {
     IDeckLink* device;
     IDeckLinkInput* input;
     InputCallback* callback;
+    uint32_t audio_frame_bytes;
 };
 
 int32_t g2g_decklink_open_input(uint32_t device_number, g2g_decklink_input** opened)
@@ -490,7 +556,7 @@ int32_t g2g_decklink_open_input(uint32_t device_number, g2g_decklink_input** ope
         device->Release();
         return G2G_DECKLINK_NO_INPUT;
     }
-    g2g_decklink_input* handle = new (std::nothrow) g2g_decklink_input{device, input, nullptr};
+    g2g_decklink_input* handle = new (std::nothrow) g2g_decklink_input{device, input, nullptr, 0};
     if (handle == nullptr) {
         input->Release();
         device->Release();
@@ -513,21 +579,29 @@ static void stop_input(g2g_decklink_input* handle)
 void g2g_decklink_close_input(g2g_decklink_input* handle)
 {
     stop_input(handle);
+    if (handle->audio_frame_bytes != 0)
+        handle->input->DisableAudioInput();
     handle->input->DisableVideoInput();
     handle->input->Release();
     handle->device->Release();
     delete handle;
 }
 
-int32_t g2g_decklink_set_input_connection(g2g_decklink_input* handle, uint32_t connection)
+static HRESULT set_input_connection(g2g_decklink_input* handle, BMDDeckLinkConfigurationID property,
+    uint32_t connection)
 {
     IDeckLinkConfiguration* configuration = nullptr;
     HRESULT result = handle->device->QueryInterface(IID_IDeckLinkConfiguration, (void**)&configuration);
     if (result != S_OK)
         return result;
-    result = configuration->SetInt(bmdDeckLinkConfigVideoInputConnection, connection);
+    result = configuration->SetInt(property, connection);
     configuration->Release();
     return result;
+}
+
+int32_t g2g_decklink_set_input_connection(g2g_decklink_input* handle, uint32_t connection)
+{
+    return set_input_connection(handle, bmdDeckLinkConfigVideoInputConnection, connection);
 }
 
 int32_t g2g_decklink_supports_format_detection(g2g_decklink_input* handle, bool* supported)
@@ -548,15 +622,41 @@ int32_t g2g_decklink_enable_video_input(g2g_decklink_input* handle, uint32_t dis
     return handle->input->EnableVideoInput(display_mode, pixel_format, flags);
 }
 
+int32_t g2g_decklink_enable_audio_input(g2g_decklink_input* handle, uint32_t sample_type,
+    uint32_t channels, uint32_t connection)
+{
+    // Automatic video negotiation can already be capturing when audio attaches.
+    auto* callback = handle->callback;
+    HRESULT result = callback ? handle->input->PauseStreams() : S_OK;
+    if (result != S_OK)
+        return result;
+    if (connection != 0)
+        result = set_input_connection(handle, bmdDeckLinkConfigAudioInputConnection, connection);
+    if (result == S_OK)
+        result = handle->input->EnableAudioInput(bmdAudioSampleRate48kHz, sample_type, channels);
+    if (result == S_OK)
+        handle->audio_frame_bytes = sample_type / 8 * channels;
+    if (callback) {
+        callback->set_audio_frame_bytes(handle->audio_frame_bytes);
+        callback->reset_audio_clock();
+        HRESULT resumed = handle->input->PauseStreams();
+        if (result == S_OK)
+            result = resumed;
+    }
+    return result;
+}
+
 int32_t g2g_decklink_start_input(g2g_decklink_input* handle, void* context, int64_t time_scale,
-    uint32_t timecode_format, g2g_decklink_frame_arrived frame_arrived, g2g_decklink_format_changed format_changed,
+    uint32_t timecode_format, g2g_decklink_frame_arrived frame_arrived,
+    g2g_decklink_audio_arrived audio_arrived, g2g_decklink_format_changed format_changed,
     g2g_decklink_capture_failed capture_failed)
 {
     stop_input(handle);
     InputCallback* callback = new (std::nothrow)
-        InputCallback(context, time_scale, timecode_format, frame_arrived, format_changed, capture_failed);
+        InputCallback(context, time_scale, timecode_format, frame_arrived, audio_arrived, format_changed, capture_failed);
     if (callback == nullptr)
         return E_OUTOFMEMORY;
+    callback->set_audio_frame_bytes(handle->audio_frame_bytes);
     HRESULT result = handle->input->SetCallback(callback);
     if (result != S_OK) {
         callback->Release();
@@ -575,6 +675,8 @@ int32_t g2g_decklink_restart_video_input(g2g_decklink_input* handle, uint32_t di
         result = handle->input->EnableVideoInput(display_mode, pixel_format, bmdVideoInputEnableFormatDetection);
     if (result == S_OK)
         result = handle->input->FlushStreams();
+    if (result == S_OK && handle->callback)
+        handle->callback->reset_audio_clock();
     if (result == S_OK)
         result = handle->input->StartStreams();
     return result;

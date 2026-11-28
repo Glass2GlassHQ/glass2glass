@@ -134,6 +134,8 @@ use crate::dav1ddec::Dav1dDec;
 #[cfg(all(target_os = "linux", feature = "decklink"))]
 use crate::decklinkaudiosink::DeckLinkAudioSink;
 #[cfg(all(target_os = "linux", feature = "decklink"))]
+use crate::decklinkaudiosrc::{DeckLinkAudioSrc, DEFAULT_AUDIO_FORMAT, DEFAULT_CHANNELS};
+#[cfg(all(target_os = "linux", feature = "decklink"))]
 use crate::decklinkvideosink::DeckLinkVideoSink;
 #[cfg(all(target_os = "linux", feature = "decklink"))]
 use crate::decklinkvideosrc::DeckLinkVideoSrc;
@@ -3336,6 +3338,7 @@ pub static FEATURE_GATED_ELEMENTS: &[FeatureGatedElement] = &{
         "kmssink" => "kms-sink" on "linux";
         "decklinkvideosink" => "decklink" on "linux";
         "decklinkaudiosink" => "decklink" on "linux";
+        "decklinkaudiosrc" => "decklink" on "linux";
         "decklinkvideosrc" => "decklink" on "linux";
         "alsasink" => "alsa-sink" on "linux";
         "alsasrc" => "alsa-src" on "linux";
@@ -4532,6 +4535,16 @@ fn register_feature_gated(reg: &mut Registry) {
         .with_experimental(),
     );
     // Linux audio capture (M886), the non-PipeWire mic paths.
+    #[cfg(all(target_os = "linux", feature = "decklink"))]
+    reg.register_source(
+        SourceFactory::new(
+            "decklinkaudiosrc",
+            crate::decklink::pcm_caps(DEFAULT_AUDIO_FORMAT, DEFAULT_CHANNELS),
+            || Box::new(DeckLinkAudioSrc::new()),
+        )
+        .with_template_outputs::<DeckLinkAudioSrc>()
+        .with_experimental(),
+    );
     #[cfg(all(target_os = "linux", feature = "alsa-src"))]
     reg.register_source(
         SourceFactory::new(

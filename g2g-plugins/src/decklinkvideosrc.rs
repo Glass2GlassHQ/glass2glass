@@ -12,22 +12,24 @@ use alloc::vec::Vec;
 
 use g2g_core::frame::Frame;
 use g2g_core::meta::CaptionMeta;
-use g2g_core::runtime::{bounded, Receiver, SourceLoop};
+use g2g_core::runtime::SourceLoop;
 use g2g_core::{
-    g2g_error, Caps, CaptureAnchor, ClockCandidate, ClockPriority, ClockSync, ConfigureOutcome,
-    DeviceClockOffset, DriftClock, ElementMetadata, FrameTiming, G2gError, HardwareError,
-    LatencyReport, MonotonicClock, OutputSink, PadTemplate, PadTemplates, PipelineClock,
-    PipelinePacket, PropError, PropKind, PropValue, PropertySpec, RawVideoFormat,
+    g2g_error, Caps, ClockCandidate, ClockPriority, ClockSync, ConfigureOutcome, DriftClock,
+    ElementMetadata, FrameTiming, G2gError, HardwareError, LatencyReport, MonotonicClock,
+    OutputSink, PadTemplate, PadTemplates, PipelineClock, PipelinePacket, PropError, PropKind,
+    PropValue, PropertySpec, RawVideoFormat,
 };
 
 use crate::afd::{AfdBar, AfdBarMeta};
 use crate::decklink::{
     any_mode_caps, device_number_from_property, log_target, mode_from_property,
-    mode_property_value, sdk_input_opener, video_connection, CapturedVideoFrame, DeckLinkInput,
+    mode_property_value, sdk_input_opener, video_connection, CapturedVideoFrame,
     DeckLinkInputOpener, DisplayMode, InputEvent, TimecodeFormat, VideoConnection, AUTO_MODE,
     DISPLAY_MODES, MODE_VALUES, PIXEL_FORMATS,
 };
-use crate::inter::deliver_dropping_oldest;
+use crate::decklinkinput::{
+    InputSubscription, SharedInput, VideoSettings, DEFAULT_BUFFER_SIZE, DEFAULT_BUFFER_SIZE_TEXT,
+};
 use crate::st291::{AncPacket, AncillaryMeta};
 
 const ELEMENT_NAME: &str = "decklinkvideosrc";
@@ -44,13 +46,8 @@ const VIDEO_FORMAT_VALUES: &str = "auto | 8bit-yuv | 8bit-bgra | 10bit-yuv | 10b
 // GStreamer captures 8-bit YUV when video-format is auto, until the input says otherwise
 const FORMAT_WHEN_AUTO: RawVideoFormat = RawVideoFormat::Uyvy;
 
-// GStreamer's buffer-size default, in frames
-const DEFAULT_BUFFER_SIZE: usize = 5;
-const DEFAULT_BUFFER_SIZE_TEXT: &str = "5";
-
 struct Capture {
-    board: Box<dyn DeckLinkInput>,
-    events: Receiver<InputEvent>,
+    subscription: InputSubscription,
     mode: &'static DisplayMode,
     format: RawVideoFormat,
     signal: bool,
@@ -93,7 +90,7 @@ impl Capture {
             );
             return Err(G2gError::CapsMismatch);
         }
-        self.board.restart_video(mode, format)?;
+        self.subscription.restart_video(mode, format)?;
         if !self.mode.same_sdk_mode(mode) {
             self.afd_widescreen = None;
         }
@@ -111,7 +108,7 @@ impl Capture {
             return Ok(Some(frame));
         }
         loop {
-            let Some(event) = self.events.recv().await else {
+            let Some(event) = self.subscription.receiver.recv().await else {
                 return Ok(None);
             };
             let frame = match event {
@@ -121,6 +118,7 @@ impl Capture {
                     continue;
                 }
                 InputEvent::Frame(frame) => frame,
+                InputEvent::Audio(_) => continue,
             };
             // frames queued before a restart are still in the old mode
             let current = frame.width == self.mode.width
@@ -185,7 +183,7 @@ pub struct DeckLinkVideoSrc {
     signal: bool,
     opener: DeckLinkInputOpener,
     clock: Arc<DriftClock>,
-    clock_offset: DeviceClockOffset,
+    input: Option<Arc<SharedInput>>,
     clock_sync: Option<ClockSync>,
     capture: Option<Capture>,
     configured: bool,
@@ -229,7 +227,7 @@ impl DeckLinkVideoSrc {
             signal: false,
             opener,
             clock: Arc::new(DriftClock::new(Arc::new(MonotonicClock))),
-            clock_offset: DeviceClockOffset::default(),
+            input: None,
             clock_sync: None,
             capture: None,
             configured: false,
@@ -240,41 +238,46 @@ impl DeckLinkVideoSrc {
         Arc::clone(&self.clock)
     }
 
-    fn open_capture(&self) -> Result<Capture, G2gError> {
-        let mut board = (self.opener)(self.device_number)?;
-        if let Some(connection) = self.connection {
-            board.set_connection(connection)?;
+    fn prepare_input(&mut self) -> Result<&Arc<SharedInput>, G2gError> {
+        if self.input.is_none() {
+            let settings = VideoSettings {
+                connection: self.connection,
+                // Format detection starts in the first mode (NTSC), as in GStreamer.
+                mode: self.mode.unwrap_or(&DISPLAY_MODES[0]),
+                format: self.video_format.unwrap_or(FORMAT_WHEN_AUTO),
+                format_detection: self.mode.is_none(),
+                timecode_format: self.timecode_format,
+            };
+            self.input = Some(SharedInput::claim(
+                self.device_number,
+                self.opener.clone(),
+                settings,
+                self.clock.clone(),
+            )?);
         }
-        // GStreamer starts input format detection in its first mode, ntsc
-        let mode = self.mode.unwrap_or(&DISPLAY_MODES[0]);
-        let format = self.video_format.unwrap_or(FORMAT_WHEN_AUTO);
-        board.enable_video(mode, format, self.mode.is_none())?;
-        let (sender, events) = bounded(self.buffer_size);
-        board.start_with_timecode(
-            self.timecode_format,
-            Box::new(move |event| {
-                deliver_dropping_oldest(&sender, event, |queued| {
-                    matches!(queued, InputEvent::Frame(_))
-                });
-            }),
-        )?;
-        Ok(Capture {
-            board,
-            events,
-            mode,
-            format,
-            signal: false,
-            detect_aspect: self.mode.is_none(),
-            afd_widescreen: None,
-            first_frame: None,
-        })
+        self.input.as_ref().ok_or(G2gError::NotConfigured)
     }
 
-    fn take_capture(&mut self) -> Result<Capture, G2gError> {
-        match self.capture.take() {
-            Some(capture) => Ok(capture),
-            None => self.open_capture(),
+    fn prepare_capture(&mut self) -> Result<&mut Capture, G2gError> {
+        if self.capture.is_none() {
+            let mode = self.mode.unwrap_or(&DISPLAY_MODES[0]);
+            let format = self.video_format.unwrap_or(FORMAT_WHEN_AUTO);
+            let capacity = self.buffer_size;
+            let drop_no_signal = self.drop_no_signal_frames;
+            let subscription = self
+                .prepare_input()?
+                .subscribe_video(capacity, drop_no_signal);
+            self.capture = Some(Capture {
+                subscription,
+                mode,
+                format,
+                signal: false,
+                detect_aspect: self.mode.is_none(),
+                afd_widescreen: None,
+                first_frame: None,
+            });
         }
+        self.capture.as_mut().ok_or(G2gError::NotConfigured)
     }
 
     fn set_mode_caps(&self) -> Option<Caps> {
@@ -283,14 +286,17 @@ impl DeckLinkVideoSrc {
     }
 
     async fn caps(&mut self) -> Result<Caps, G2gError> {
+        self.prepare_input()?;
         if let Some(caps) = self.set_mode_caps() {
             return Ok(caps);
         }
-        let capture = self.take_capture()?;
-        let capture = self.capture.insert(capture);
+        let video_format = self.video_format;
+        let drop_no_signal = self.drop_no_signal_frames;
+        let capture = self.prepare_capture()?;
+        capture.subscription.start_video_probe()?;
         if capture.first_frame.is_none() {
             let frame = capture
-                .next_frame(self.video_format, self.drop_no_signal_frames)
+                .next_frame(video_format, drop_no_signal)
                 .await?
                 .ok_or(G2gError::Hardware(HardwareError::Other))?;
             capture.first_frame = Some(frame);
@@ -310,7 +316,7 @@ impl DeckLinkVideoSrc {
     }
 
     fn reject_once_open(&self) -> Result<(), PropError> {
-        if self.capture.is_some() || self.configured {
+        if self.input.is_some() || self.configured {
             return Err(PropError::Value);
         }
         Ok(())
@@ -318,9 +324,9 @@ impl DeckLinkVideoSrc {
 
     async fn stream(&mut self, out: &mut dyn OutputSink) -> Result<u64, G2gError> {
         let mut advertised = self.caps().await?;
-        let mut capture = self.take_capture()?;
-        let mut anchor = CaptureAnchor::new();
-        let mut first_hardware_ns = None;
+        self.prepare_capture()?;
+        let mut capture = self.capture.take().ok_or(G2gError::NotConfigured)?;
+        capture.subscription.start()?;
         let mut sequence = 0;
         while sequence < self.num_buffers {
             let Some(captured) = capture
@@ -341,22 +347,13 @@ impl DeckLinkVideoSrc {
                 }
                 advertised = caps;
             }
-            let local_ns = self.clock.reference_now();
-            let board_ns = capture.board.hardware_time_ns()?;
-            let master_ns = self.clock_offset.master_ns(&self.clock, local_ns, board_ns);
-            self.clock.observe(local_ns, master_ns);
-
             let period_ns = capture.mode.frame_duration_ns();
-            let first_ns = *first_hardware_ns.get_or_insert(captured.hardware_time_ns);
-            let elapsed_ns = captured
-                .hardware_time_ns
-                .checked_sub(first_ns)
-                .ok_or(G2gError::Hardware(HardwareError::Other))?;
-            // a frame finished arriving one period before the board handed it over
-            let pts_ns = match &self.clock_sync {
-                Some(sync) => anchor.stamp(sync, elapsed_ns, period_ns),
-                None => elapsed_ns,
-            };
+            // A frame finished arriving one period before the board handed it over.
+            let pts_ns = capture.subscription.stamp(
+                self.clock_sync.as_ref(),
+                captured.hardware_time_ns,
+                period_ns,
+            )?;
             let mut frame = Frame::from_system_bytes(
                 captured.pixels,
                 FrameTiming {
@@ -426,6 +423,7 @@ impl SourceLoop for DeckLinkVideoSrc {
     }
 
     fn configure_pipeline(&mut self, _absolute_caps: &Caps) -> Result<ConfigureOutcome, G2gError> {
+        self.prepare_capture()?;
         self.configured = true;
         Ok(ConfigureOutcome::Accepted)
     }
@@ -573,6 +571,9 @@ impl SourceLoop for DeckLinkVideoSrc {
             }
             "drop-no-signal-frames" => {
                 self.drop_no_signal_frames = value.as_bool().ok_or(PropError::Type)?;
+                if let Some(input) = &self.input {
+                    input.set_drop_no_signal(self.drop_no_signal_frames);
+                }
             }
             "output-vanc" => self.output_vanc = value.as_bool().ok_or(PropError::Type)?,
             "output-cc" => self.output_cc = value.as_bool().ok_or(PropError::Type)?,
@@ -623,7 +624,9 @@ impl SourceLoop for DeckLinkVideoSrc {
             if !self.configured {
                 return Err(G2gError::NotConfigured);
             }
-            if crate::numbuffers::finished_at_zero_limit(self.num_buffers, out).await? {
+            if self.num_buffers == 0 {
+                self.capture = None;
+                crate::numbuffers::finished_at_zero_limit(self.num_buffers, out).await?;
                 return Ok(0);
             }
             self.stream(out).await

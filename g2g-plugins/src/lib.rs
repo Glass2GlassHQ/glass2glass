@@ -2067,11 +2067,15 @@ pub mod gstwrap;
 #[cfg(all(target_os = "linux", feature = "wayland-sink"))]
 pub mod waylandsink;
 
-// SDI output for Blackmagic Design DeckLink: the SDK boundary, the device both sinks share, and the sinks.
+// SDI capture and output for Blackmagic Design DeckLink.
 #[cfg(all(target_os = "linux", feature = "decklink"))]
 pub mod decklink;
 #[cfg(all(target_os = "linux", feature = "decklink"))]
 pub mod decklinkaudiosink;
+#[cfg(all(target_os = "linux", feature = "decklink"))]
+pub mod decklinkaudiosrc;
+#[cfg(all(target_os = "linux", feature = "decklink"))]
+mod decklinkinput;
 #[cfg(all(target_os = "linux", feature = "decklink"))]
 mod decklinkoutput;
 #[cfg(all(target_os = "linux", feature = "decklink"))]

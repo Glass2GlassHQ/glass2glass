@@ -361,8 +361,8 @@ without making a sound; the other two sinks read their payload through the same
 ## SDI output and capture
 
 `decklinkvideosink` and `decklinkaudiosink` (`decklink` feature, Linux) play
-out through an SDI output for Blackmagic Design DeckLink, and `decklinkvideosrc`
-captures from its input.
+out through an SDI output for Blackmagic Design DeckLink. `decklinkvideosrc`
+and `decklinkaudiosrc` capture from its input.
 `g2g-plugins/vendor/decklink/linux` holds the SDK 16.0 headers and its dispatch
 file, unchanged and with Blackmagic's notice. `build.rs` compiles them with
 `csrc/decklink_shim.cpp`, a C ABI over the output and input calls of the SDK's
@@ -452,12 +452,24 @@ entry. Both properties default to false and work independently of `output-vanc`.
 ST 12-3 count. Legacy counts above 30 fps use the field mark. The metadata
 carries the current input frame rate and the SDK's drop-frame flag.
 
-The source offers the board clock at `LiveSource` priority, a `DriftClock` fed
-a hardware clock reading per frame through a `DeviceClockOffset`. GStreamer's
-video source offers no clock and maps capture times onto the pipeline clock
-instead. A frame's time is the board's hardware timestamp of the frame minus
-that of the first, anchored on running time with `CaptureAnchor` one frame
-period back. Capture across a mode restart keeps the same timeline, since the
+`decklinkaudiosrc` uses the session of a `decklinkvideosrc` with the same
+`device-number`. Both branches can configure in either order. The one SDK
+callback dispatches pictures and audio packets to separate bounded queues,
+so a stalled audio branch can drop its own oldest packets independently of
+video. The source negotiates 48 kHz interleaved S16LE or S32LE. `channels`
+selects 2, 8 or 16, with 2 by default. With `connection=auto`, audio follows an
+explicit digital video connection as embedded audio or an analog video
+connection as analog audio. With both connections on automatic the board's
+settings apply. The video source's `drop-no-signal-frames` also drops audio
+packets flagged as having no signal.
+
+Both sources offer the same board clock at `LiveSource` priority. The
+`DriftClock` receives hardware readings through a `DeviceClockOffset`. The
+shim translates audio packet timestamps onto the board clock using the
+video frame's stream and hardware timestamps. It keeps that correlation for
+audio-only callbacks and refreshes it after a capture restart. The sources
+share a `CaptureAnchor` that maps the first packet onto pipeline running
+time. Capture across a mode restart keeps the same timeline, since the
 hardware clock does not restart.
 
 No board has run any of these elements yet.
