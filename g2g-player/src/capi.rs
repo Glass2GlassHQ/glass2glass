@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: MPL-2.0
 
-//! Versioned C ABI for [`Player`](crate::Player), declared in `include/g2g_player.h`.
+//! Versioned C ABI for [`Player`], declared in `include/g2g_player.h`.
 
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::ptr;
