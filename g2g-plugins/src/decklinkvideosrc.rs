@@ -24,8 +24,8 @@ use crate::afd::{AfdBar, AfdBarMeta};
 use crate::decklink::{
     any_mode_caps, device_number_from_property, log_target, mode_from_property,
     mode_property_value, sdk_input_opener, video_connection, CapturedVideoFrame, DeckLinkInput,
-    DeckLinkInputOpener, DisplayMode, InputEvent, VideoConnection, AUTO_MODE, DISPLAY_MODES,
-    MODE_VALUES, PIXEL_FORMATS,
+    DeckLinkInputOpener, DisplayMode, InputEvent, TimecodeFormat, VideoConnection, AUTO_MODE,
+    DISPLAY_MODES, MODE_VALUES, PIXEL_FORMATS,
 };
 use crate::inter::deliver_dropping_oldest;
 use crate::st291::{AncPacket, AncillaryMeta};
@@ -179,6 +179,7 @@ pub struct DeckLinkVideoSrc {
     output_vanc: bool,
     output_cc: bool,
     output_afd_bar: bool,
+    timecode_format: TimecodeFormat,
     num_buffers: u64,
     // whether the last frame the board captured had an input signal
     signal: bool,
@@ -223,6 +224,7 @@ impl DeckLinkVideoSrc {
             output_vanc: false,
             output_cc: false,
             output_afd_bar: false,
+            timecode_format: TimecodeFormat::default(),
             num_buffers: u64::MAX,
             signal: false,
             opener,
@@ -248,11 +250,14 @@ impl DeckLinkVideoSrc {
         let format = self.video_format.unwrap_or(FORMAT_WHEN_AUTO);
         board.enable_video(mode, format, self.mode.is_none())?;
         let (sender, events) = bounded(self.buffer_size);
-        board.start(Box::new(move |event| {
-            deliver_dropping_oldest(&sender, event, |queued| {
-                matches!(queued, InputEvent::Frame(_))
-            });
-        }))?;
+        board.start_with_timecode(
+            self.timecode_format,
+            Box::new(move |event| {
+                deliver_dropping_oldest(&sender, event, |queued| {
+                    matches!(queued, InputEvent::Frame(_))
+                });
+            }),
+        )?;
         Ok(Capture {
             board,
             events,
@@ -385,6 +390,11 @@ impl DeckLinkVideoSrc {
                     frame.meta.attach(AfdBarMeta { entries });
                 }
             }
+            if !captured.no_signal {
+                if let Some(timecode) = captured.timecode.and_then(|tc| tc.metadata(capture.mode)) {
+                    frame.meta.attach(timecode);
+                }
+            }
             if self.output_vanc && !captured.ancillary.is_empty() {
                 frame.meta.attach(AncillaryMeta {
                     packets: captured.ancillary,
@@ -499,6 +509,13 @@ impl SourceLoop for DeckLinkVideoSrc {
                 "Attach active format and bar data from VANC as AfdBarMeta",
             )
             .with_default("false"),
+            PropertySpec::new(
+                "timecode-format",
+                PropKind::Str,
+                "Input timecode to attach as TimecodeMeta",
+            )
+            .with_default(TimecodeFormat::Rp188Any.name())
+            .with_enum_values(TimecodeFormat::VALUES),
             crate::numbuffers::num_buffers_property("frames to capture then EOS (-1 = forever)"),
             PropertySpec::new(
                 "signal",
@@ -560,6 +577,12 @@ impl SourceLoop for DeckLinkVideoSrc {
             "output-vanc" => self.output_vanc = value.as_bool().ok_or(PropError::Type)?,
             "output-cc" => self.output_cc = value.as_bool().ok_or(PropError::Type)?,
             "output-afd-bar" => self.output_afd_bar = value.as_bool().ok_or(PropError::Type)?,
+            "timecode-format" => {
+                let format = TimecodeFormat::from_name(value.as_str().ok_or(PropError::Type)?)
+                    .ok_or(PropError::Value)?;
+                self.reject_once_open()?;
+                self.timecode_format = format;
+            }
             "num-buffers" => crate::numbuffers::set_num_buffers(&mut self.num_buffers, &value)?,
             "signal" => return Err(PropError::ReadOnly),
             _ => return Err(PropError::Unknown),
@@ -588,6 +611,7 @@ impl SourceLoop for DeckLinkVideoSrc {
             "output-vanc" => Some(PropValue::Bool(self.output_vanc)),
             "output-cc" => Some(PropValue::Bool(self.output_cc)),
             "output-afd-bar" => Some(PropValue::Bool(self.output_afd_bar)),
+            "timecode-format" => Some(PropValue::Str(self.timecode_format.name().into())),
             "num-buffers" => Some(crate::numbuffers::get_num_buffers(self.num_buffers)),
             "signal" => Some(PropValue::Bool(self.signal)),
             _ => None,

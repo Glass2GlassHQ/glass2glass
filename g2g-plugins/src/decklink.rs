@@ -774,6 +774,90 @@ pub struct CapturedVideoFrame {
     pub hardware_time_ns: u64,
     pub no_signal: bool,
     pub ancillary: Vec<AncPacket>,
+    pub timecode: Option<CapturedTimecode>,
+}
+
+/// A DeckLink timecode before its frame number is interpreted at the input rate.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct CapturedTimecode {
+    pub hours: u8,
+    pub minutes: u8,
+    pub seconds: u8,
+    pub frames: u8,
+    pub drop_frame: bool,
+    pub field_mark: bool,
+    pub high_frame_rate: bool,
+}
+
+impl CapturedTimecode {
+    pub(crate) fn metadata(self, mode: &DisplayMode) -> Option<g2g_core::TimecodeMeta> {
+        let nominal_rate = mode
+            .framerate_numerator
+            .div_ceil(mode.framerate_denominator);
+        let mut frames = u16::from(self.frames);
+        // Older timecodes encode at most 30 counts per second. The field mark
+        // carries the low bit at higher rates; ST 12-3 gives the full count.
+        if nominal_rate > 30 && !self.high_frame_rate {
+            frames = frames * 2 + u16::from(self.field_mark);
+        }
+        (self.hours < 24
+            && self.minutes < 60
+            && self.seconds < 60
+            && u32::from(frames) < nominal_rate)
+            .then_some(g2g_core::TimecodeMeta {
+                hours: self.hours,
+                minutes: self.minutes,
+                seconds: self.seconds,
+                frames,
+                drop_frame: self.drop_frame,
+                framerate_q16: Some(mode.framerate_q16),
+            })
+    }
+}
+
+/// Timecode format requested from the DeckLink SDK for each captured frame.
+#[repr(u32)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum TimecodeFormat {
+    Rp188Vitc1 = u32::from_be_bytes(*b"rpv1"),
+    Rp188Vitc2 = u32::from_be_bytes(*b"rp12"),
+    Rp188Ltc = u32::from_be_bytes(*b"rplt"),
+    #[default]
+    Rp188Any = u32::from_be_bytes(*b"rp18"),
+    Vitc = u32::from_be_bytes(*b"vitc"),
+    VitcField2 = u32::from_be_bytes(*b"vit2"),
+    Serial = u32::from_be_bytes(*b"seri"),
+}
+
+impl TimecodeFormat {
+    const ALL: [Self; 7] = [
+        Self::Rp188Vitc1,
+        Self::Rp188Vitc2,
+        Self::Rp188Ltc,
+        Self::Rp188Any,
+        Self::Vitc,
+        Self::VitcField2,
+        Self::Serial,
+    ];
+    pub(crate) const VALUES: &str =
+        "rp188vitc1 | rp188vitc2 | rp188ltc | rp188any | vitc | vitcfield2 | serial";
+
+    pub(crate) fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|format| format.name() == name)
+    }
+
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::Rp188Vitc1 => "rp188vitc1",
+            Self::Rp188Vitc2 => "rp188vitc2",
+            Self::Rp188Ltc => "rp188ltc",
+            Self::Rp188Any => "rp188any",
+            Self::Vitc => "vitc",
+            Self::VitcField2 => "vitcfield2",
+            Self::Serial => "serial",
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -798,6 +882,17 @@ pub trait DeckLinkInput: Send {
         format_detection: bool,
     ) -> Result<(), G2gError>;
     fn start(&mut self, events: InputEventSink) -> Result<(), G2gError>;
+    /// Start capture with an explicit timecode selection.
+    fn start_with_timecode(
+        &mut self,
+        format: TimecodeFormat,
+        events: InputEventSink,
+    ) -> Result<(), G2gError> {
+        if format != TimecodeFormat::default() {
+            return Err(G2gError::Hardware(HardwareError::Other));
+        }
+        self.start(events)
+    }
     fn restart_video(
         &mut self,
         mode: &'static DisplayMode,
@@ -830,6 +925,8 @@ struct RawInputFrame {
     no_signal: bool,
     packets: *const RawAncillaryPacket,
     packet_count: u32,
+    has_timecode: bool,
+    timecode: CapturedTimecode,
 }
 
 type FrameArrived = unsafe extern "C" fn(context: *mut c_void, frame: *const RawInputFrame);
@@ -852,6 +949,7 @@ extern "C" {
         handle: *mut RawInput,
         context: *mut c_void,
         time_scale: i64,
+        timecode_format: u32,
         frame_arrived: FrameArrived,
         format_changed: FormatChanged,
         capture_failed: CaptureFailed,
@@ -903,6 +1001,7 @@ fn captured_frame(raw: &RawInputFrame) -> Result<CapturedVideoFrame, G2gError> {
             .map_err(|_| G2gError::Hardware(HardwareError::Other))?,
         no_signal: raw.no_signal,
         ancillary,
+        timecode: raw.has_timecode.then_some(raw.timecode),
     })
 }
 
@@ -1012,6 +1111,14 @@ impl DeckLinkInput for SdkInput {
     }
 
     fn start(&mut self, events: InputEventSink) -> Result<(), G2gError> {
+        self.start_with_timecode(TimecodeFormat::default(), events)
+    }
+
+    fn start_with_timecode(
+        &mut self,
+        format: TimecodeFormat,
+        events: InputEventSink,
+    ) -> Result<(), G2gError> {
         let events = Box::new(events);
         let context = &*events as *const InputEventSink as *mut c_void;
         // SAFETY: the handle is open, and `events` is kept in `self` until the input closes or the next start replaces its callback
@@ -1020,6 +1127,7 @@ impl DeckLinkInput for SdkInput {
                 self.raw(),
                 context,
                 TIME_SCALE,
+                format as u32,
                 frame_arrived,
                 format_changed,
                 capture_failed,

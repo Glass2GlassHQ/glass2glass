@@ -6,6 +6,8 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M2637: `mxfdemux` reads Sony MPEG-4 Visual picture groups and their decoder configuration.
+- M2636: `decklinkvideosrc` attaches captured timecode selected by `timecode-format`.
 - M2635: `udpsrc` unwraps RTP RED and uses redundant audio to repair packet loss.
 - M2634: CUDA upload, download and GL display report their GPU devices.
 - M2633: The Linux virtual gamepad applies attack and fade to periodic rumble effects.

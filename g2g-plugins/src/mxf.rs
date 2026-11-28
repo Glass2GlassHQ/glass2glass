@@ -278,6 +278,28 @@ impl<'a> LocalSet<'a> {
 
 const BATCH_HEADER_LEN: usize = 8;
 
+// Sony MPEG-4 Visual decoder configuration is a private descriptor item.
+const SONY_MPEG4_CONFIG: Label = [
+    0x06, 0x0e, 0x2b, 0x34, 0x04, 0x01, 0x01, 0x01, 0x0e, 0x06, 0x06, 0x02, 0x02, 0x01, 0x00, 0x00,
+];
+const PRIMER_ENTRY_LEN: usize = 2 + core::mem::size_of::<Label>();
+
+fn primer_tag(value: &[u8], label: &Label) -> Option<u16> {
+    let count = usize::try_from(be_u32(value, 0)?).ok()?;
+    if be_u32(value, 4)? != PRIMER_ENTRY_LEN as u32 {
+        return None;
+    }
+    let records = value
+        .get(BATCH_HEADER_LEN..)?
+        .get(..count.checked_mul(PRIMER_ENTRY_LEN)?)?;
+    let entry = records
+        .as_chunks::<PRIMER_ENTRY_LEN>()
+        .0
+        .iter()
+        .find(|entry| label_starts_with(&entry[2..], label))?;
+    be_u16(entry, 0)
+}
+
 fn batch(value: &[u8]) -> Vec<InstanceUid> {
     let (Some(count), Some(item_len)) = (be_u32(value, 0), be_u32(value, 4)) else {
         return Vec::new();
@@ -393,12 +415,13 @@ pub(crate) enum PcmPacking {
     D10Aes3,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct EssenceTrack {
     pub track_number: u32,
     pub edit_rate: Rational,
     pub duration: Option<u64>,
     pub essence: Essence,
+    pub mpeg4_config: Option<Vec<u8>>,
     // one klv holds the whole track, which index offsets cut into edit units
     pub clip_wrapped: bool,
 }
@@ -413,9 +436,15 @@ pub(crate) struct HeaderMetadata {
 }
 
 pub(crate) fn header_metadata(data: &[u8], op_atom: bool) -> HeaderMetadata {
+    let mut mpeg4_config_tag = None;
     let sets: Vec<LocalSet> = klvs(data)
         .filter_map(|(klv, value)| match key_kind(&klv.key) {
             KeyKind::HeaderSet(kind) => local_set(kind, value),
+            KeyKind::Primer => {
+                mpeg4_config_tag =
+                    mpeg4_config_tag.or_else(|| primer_tag(value, &SONY_MPEG4_CONFIG));
+                None
+            }
             _ => None,
         })
         .collect();
@@ -486,11 +515,22 @@ pub(crate) fn header_metadata(data: &[u8], op_atom: bool) -> HeaderMetadata {
                 || descriptor
                     .label(ESSENCE_CONTAINER_TAG)
                     .is_some_and(|label| names_clip_wrapping(&label)));
+            let mpeg4_config = match essence {
+                Essence::Video {
+                    codec: VideoCodec::Mpeg4Part2,
+                    ..
+                } => mpeg4_config_tag
+                    .and_then(|tag| descriptor.item(tag))
+                    .filter(|data| crate::mpeg4videoparse::has_vol_header(data))
+                    .map(<[u8]>::to_vec),
+                _ => None,
+            };
             metadata.tracks.push(EssenceTrack {
                 track_number,
                 edit_rate,
                 duration,
                 essence,
+                mpeg4_config,
                 clip_wrapped,
             });
         }
@@ -1007,6 +1047,42 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn sony_decoder_config_uses_the_primer_assigned_tag() {
+        let mut file = with_labels_rewritten(MPEG2_PCM, &PICTURE_CODING, 12, &MPEG4_VISUAL_CODING);
+        // Reuse the descriptor's eight-byte aspect item to keep this test's KLV offsets fixed.
+        let mapped_aspect = [
+            0x32, 0x0e, 0x06, 0x0e, 0x2b, 0x34, 0x01, 0x01, 0x01, 0x01, 0x04, 0x01, 0x01, 0x01,
+            0x01, 0, 0, 0,
+        ];
+        let aspect_item = [0x32, 0x0e, 0, 8, 0, 0, 0, 4, 0, 0, 0, 3];
+        let configured_tag = [0x81, 0xfe];
+        let config = [0, 0, 1, 0x20, 0x05, 0x10, 0x40, 0x06];
+        let primer_entry = file
+            .windows(mapped_aspect.len())
+            .position(|bytes| bytes == mapped_aspect)
+            .unwrap();
+        let descriptor_item = file
+            .windows(aspect_item.len())
+            .position(|bytes| bytes == aspect_item)
+            .unwrap();
+        file[primer_entry..primer_entry + 2].copy_from_slice(&configured_tag);
+        file[primer_entry + 2..primer_entry + PRIMER_ENTRY_LEN].copy_from_slice(&SONY_MPEG4_CONFIG);
+        file[descriptor_item..descriptor_item + 2].copy_from_slice(&configured_tag);
+        file[descriptor_item + 4..descriptor_item + aspect_item.len()].copy_from_slice(&config);
+
+        let metadata = header_partition_metadata(&file).unwrap();
+        assert_eq!(
+            metadata.tracks[0].mpeg4_config.as_deref(),
+            Some(config.as_slice())
+        );
+        assert!(metadata.tracks[1].mpeg4_config.is_none());
+
+        file[primer_entry] ^= 1;
+        let metadata = header_partition_metadata(&file).unwrap();
+        assert!(metadata.tracks[0].mpeg4_config.is_none());
     }
 
     #[test]

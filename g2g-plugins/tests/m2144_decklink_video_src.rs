@@ -13,7 +13,7 @@ use g2g_core::{
 };
 use g2g_plugins::afd::{AfdBar, AfdBarMeta, BarData, ST2016_DID, ST2016_SDID};
 use g2g_plugins::cea::{build_cdp, write_s334_1a, CcTriple, CDP_FRAME_RATE_29_97};
-use g2g_plugins::decklink::{DisplayMode, InputEvent};
+use g2g_plugins::decklink::{CapturedTimecode, DisplayMode, InputEvent, TimecodeFormat};
 use g2g_plugins::decklinkvideosrc::DeckLinkVideoSrc;
 use g2g_plugins::st291::{AncPacket, AncillaryMeta, CAPTION_DID, CEA608_SDID, CEA708_CDP_SDID};
 
@@ -88,6 +88,98 @@ fn with_ancillary(mut event: InputEvent, packets: Vec<AncPacket>) -> InputEvent 
     };
     frame.ancillary = packets;
     event
+}
+
+#[tokio::test]
+async fn captures_selected_timecode_with_the_input_rate_and_field_mark() {
+    use g2g_core::TimecodeMeta;
+
+    let (mut src, log) = src_on_mock(2636);
+    let mode = mode("1080p5994");
+    let format = RawVideoFormat::Uyvy;
+    assert_eq!(
+        src.get_property("timecode-format"),
+        Some(PropValue::Str("rp188any".into()))
+    );
+    set(
+        &mut src,
+        "timecode-format",
+        PropValue::Str("rp188ltc".into()),
+    );
+    set(&mut src, "mode", PropValue::Str(mode.name.into()));
+    set(&mut src, "num-buffers", PropValue::Int(3));
+    let caps = src.intercept_caps().await.unwrap();
+    let Caps::RawVideo {
+        framerate: g2g_core::Rate::Fixed(framerate_q16),
+        ..
+    } = caps
+    else {
+        panic!("fixed frame rate");
+    };
+    src.configure_pipeline(&caps).unwrap();
+
+    let with_tc = |index, no_signal, timecode| {
+        let mut event = captured(mode, format, board_time(mode, index), no_signal);
+        let InputEvent::Frame(frame) = &mut event else {
+            unreachable!()
+        };
+        frame.timecode = Some(timecode);
+        event
+    };
+    let legacy = CapturedTimecode {
+        hours: 1,
+        minutes: 2,
+        seconds: 3,
+        frames: 5,
+        drop_frame: true,
+        field_mark: true,
+        high_frame_rate: false,
+    };
+    let high_rate = CapturedTimecode {
+        frames: 42,
+        high_frame_rate: true,
+        ..legacy
+    };
+    let events = vec![
+        with_tc(0, false, legacy),
+        with_tc(1, false, high_rate),
+        with_tc(2, true, legacy),
+    ];
+    let mut sink = CollectSink::default();
+    let (frames, ()) = tokio::join!(src.run(&mut sink), send_from_board(&log, events));
+    assert_eq!(frames, Ok(3));
+    assert_eq!(
+        log.lock().unwrap().timecode_format,
+        Some(TimecodeFormat::Rp188Ltc)
+    );
+
+    let captured: Vec<_> = sink
+        .packets
+        .iter()
+        .filter_map(|packet| match packet {
+            PipelinePacket::DataFrame(frame) => Some(frame.meta.get::<TimecodeMeta>().copied()),
+            _ => None,
+        })
+        .collect();
+    let expected = TimecodeMeta {
+        hours: 1,
+        minutes: 2,
+        seconds: 3,
+        frames: 11,
+        drop_frame: true,
+        framerate_q16: Some(framerate_q16),
+    };
+    assert_eq!(
+        captured,
+        [
+            Some(expected),
+            Some(TimecodeMeta {
+                frames: 42,
+                ..expected
+            }),
+            None
+        ]
+    );
 }
 
 #[tokio::test]

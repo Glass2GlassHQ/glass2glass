@@ -15,8 +15,8 @@ use g2g_core::{
 };
 use g2g_plugins::decklink::{
     display_mode, CapturedVideoFrame, DeckLinkInput, DeckLinkInputOpener, DeckLinkOpener,
-    DeckLinkOutput, DisplayMode, InputEvent, InputEventSink, ScheduledVideoFrame, VideoConnection,
-    PREROLL_NS, SCHEDULE_LEAD_NS,
+    DeckLinkOutput, DisplayMode, InputEvent, InputEventSink, ScheduledVideoFrame, TimecodeFormat,
+    VideoConnection, PREROLL_NS, SCHEDULE_LEAD_NS,
 };
 use g2g_plugins::decklinkvideosink::DeckLinkVideoSink;
 use g2g_plugins::st291::AncPacket;
@@ -160,6 +160,7 @@ pub(crate) struct InputLog {
     pub(crate) connection: Option<&'static str>,
     pub(crate) enabled: Vec<EnabledInput>,
     pub(crate) restarts: Vec<(&'static str, RawVideoFormat)>,
+    pub(crate) timecode_format: Option<TimecodeFormat>,
     events: Option<InputEventSink>,
 }
 
@@ -197,7 +198,17 @@ impl DeckLinkInput for MockInput {
     }
 
     fn start(&mut self, events: InputEventSink) -> Result<(), G2gError> {
-        self.log().events = Some(events);
+        self.start_with_timecode(TimecodeFormat::default(), events)
+    }
+
+    fn start_with_timecode(
+        &mut self,
+        format: TimecodeFormat,
+        events: InputEventSink,
+    ) -> Result<(), G2gError> {
+        let mut log = self.log();
+        log.timecode_format = Some(format);
+        log.events = Some(events);
         Ok(())
     }
 
@@ -252,6 +263,7 @@ pub(crate) fn captured(
         hardware_time_ns,
         no_signal,
         ancillary: Vec::new(),
+        timecode: None,
     })
 }
 

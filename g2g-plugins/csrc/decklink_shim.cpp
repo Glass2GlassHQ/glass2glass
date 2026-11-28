@@ -266,6 +266,16 @@ int32_t g2g_decklink_hardware_time(g2g_decklink_output* handle, int64_t time_sca
     return handle->output->GetHardwareReferenceClock(time_scale, hardware_time, nullptr, nullptr);
 }
 
+struct g2g_decklink_timecode {
+    uint8_t hours;
+    uint8_t minutes;
+    uint8_t seconds;
+    uint8_t frames;
+    bool drop_frame;
+    bool field_mark;
+    bool high_frame_rate;
+};
+
 struct g2g_decklink_input_frame {
     const uint8_t* pixels;
     uint32_t row_bytes;
@@ -276,6 +286,8 @@ struct g2g_decklink_input_frame {
     bool no_signal;
     const g2g_decklink_ancillary_packet* packets;
     uint32_t packet_count;
+    bool has_timecode;
+    g2g_decklink_timecode timecode;
 };
 
 typedef void (*g2g_decklink_frame_arrived)(void* context, const g2g_decklink_input_frame* frame);
@@ -287,11 +299,13 @@ typedef void (*g2g_decklink_capture_failed)(void* context, int32_t hresult);
 
 class InputCallback final : public IDeckLinkInputCallback {
 public:
-    InputCallback(void* context, int64_t time_scale, g2g_decklink_frame_arrived frame_arrived,
+    InputCallback(void* context, int64_t time_scale, BMDTimecodeFormat timecode_format,
+        g2g_decklink_frame_arrived frame_arrived,
         g2g_decklink_format_changed format_changed, g2g_decklink_capture_failed capture_failed)
         : m_refcount(1)
         , m_context(context)
         , m_time_scale(time_scale)
+        , m_timecode_format(timecode_format)
         , m_frame_arrived(frame_arrived)
         , m_format_changed(format_changed)
         , m_capture_failed(capture_failed)
@@ -345,6 +359,7 @@ private:
         captured.height = (uint32_t)frame->GetHeight();
         captured.pixel_format = frame->GetPixelFormat();
         captured.no_signal = (frame->GetFlags() & bmdFrameHasNoInputSource) != 0;
+        captured.has_timecode = !captured.no_signal && collect_timecode(frame, captured.timecode);
         BMDTimeValue duration = 0;
         HRESULT result = frame->GetHardwareReferenceTimestamp(m_time_scale, &captured.hardware_time, &duration);
         if (result != S_OK)
@@ -374,6 +389,43 @@ private:
         for (IDeckLinkAncillaryPacket* packet : held)
             packet->Release();
         return result;
+    }
+
+    static bool read_timecode(IDeckLinkVideoInputFrame* frame, BMDTimecodeFormat format,
+        g2g_decklink_timecode& captured)
+    {
+        IDeckLinkTimecode* timecode = nullptr;
+        HRESULT result = frame->GetTimecode(format, &timecode);
+        if (timecode == nullptr)
+            return false;
+        if (result == S_OK)
+            result = timecode->GetComponents(&captured.hours, &captured.minutes,
+                &captured.seconds, &captured.frames);
+        if (result == S_OK) {
+            BMDTimecodeFlags flags = timecode->GetFlags();
+            captured.drop_frame = (flags & bmdTimecodeIsDropFrame) != 0;
+            captured.field_mark = (flags & bmdTimecodeFieldMark) != 0;
+            captured.high_frame_rate = format == bmdTimecodeRP188HighFrameRate;
+        }
+        timecode->Release();
+        return result == S_OK;
+    }
+
+    bool collect_timecode(IDeckLinkVideoInputFrame* frame, g2g_decklink_timecode& captured) const
+    {
+        if (m_timecode_format != bmdTimecodeRP188Any)
+            return read_timecode(frame, m_timecode_format, captured);
+
+        // Query each RP188 flavor so the caller knows whether it got a full-rate count.
+        const BMDTimecodeFormat formats[] = {
+            bmdTimecodeRP188HighFrameRate, bmdTimecodeRP188VITC1,
+            bmdTimecodeRP188LTC, bmdTimecodeRP188VITC2,
+        };
+        for (BMDTimecodeFormat format : formats) {
+            if (read_timecode(frame, format, captured))
+                return true;
+        }
+        return false;
     }
 
     static HRESULT collect_ancillary(IDeckLinkVideoInputFrame* frame,
@@ -412,6 +464,7 @@ private:
     std::atomic<ULONG> m_refcount;
     void* m_context;
     int64_t m_time_scale;
+    BMDTimecodeFormat m_timecode_format;
     g2g_decklink_frame_arrived m_frame_arrived;
     g2g_decklink_format_changed m_format_changed;
     g2g_decklink_capture_failed m_capture_failed;
@@ -496,12 +549,12 @@ int32_t g2g_decklink_enable_video_input(g2g_decklink_input* handle, uint32_t dis
 }
 
 int32_t g2g_decklink_start_input(g2g_decklink_input* handle, void* context, int64_t time_scale,
-    g2g_decklink_frame_arrived frame_arrived, g2g_decklink_format_changed format_changed,
+    uint32_t timecode_format, g2g_decklink_frame_arrived frame_arrived, g2g_decklink_format_changed format_changed,
     g2g_decklink_capture_failed capture_failed)
 {
     stop_input(handle);
     InputCallback* callback = new (std::nothrow)
-        InputCallback(context, time_scale, frame_arrived, format_changed, capture_failed);
+        InputCallback(context, time_scale, timecode_format, frame_arrived, format_changed, capture_failed);
     if (callback == nullptr)
         return E_OUTOFMEMORY;
     HRESULT result = handle->input->SetCallback(callback);

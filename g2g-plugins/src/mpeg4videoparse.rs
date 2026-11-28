@@ -43,6 +43,32 @@ pub(crate) const VIDEO_OBJECT_START_CODES: core::ops::RangeInclusive<u8> = 0x00.
 /// `video_object_layer_start_code` range: the header carrying the geometry.
 pub(crate) const VIDEO_OBJECT_LAYER_START_CODES: core::ops::RangeInclusive<u8> = 0x20..=0x2F;
 
+pub(crate) fn has_vol_header(data: &[u8]) -> bool {
+    start_code_units(data)
+        .take_while(|(code, _)| !matches!(*code, GROUP_OF_VOP_START_CODE | VOP_START_CODE))
+        .any(|(code, payload)| {
+            VIDEO_OBJECT_LAYER_START_CODES.contains(&code) && !payload.is_empty()
+        })
+}
+
+/// Some containers group several VOPs in one sample. Use the same boundaries
+/// as the elementary-stream parser, including headers that lead each picture.
+pub(crate) fn sample_access_units(data: &[u8]) -> Vec<core::ops::Range<usize>> {
+    let mut starts = crate::access_unit::access_unit_starts(
+        data,
+        false,
+        crate::startcodeparse::unit_role::<Mpeg4VideoCodec>,
+    );
+    starts.push(data.len());
+    starts
+        .windows(2)
+        .map(|pair| pair[0]..pair[1])
+        .filter(|range| {
+            first_start_code_offset(&data[range.clone()], |code| code == VOP_START_CODE).is_some()
+        })
+        .collect()
+}
+
 /// `video_object_layer_shape` value for a plain rectangular layer, the only one
 /// that codes a width and height in the VOL header.
 const SHAPE_RECTANGULAR: u32 = 0;
@@ -113,9 +139,7 @@ impl StartCodeCodec for Mpeg4VideoCodec {
             return None;
         }
         let prefix = &au[..vop];
-        let carries_layer = start_code_units(prefix)
-            .any(|(code, _)| VIDEO_OBJECT_LAYER_START_CODES.contains(&code));
-        carries_layer.then(|| prefix.to_vec())
+        has_vol_header(prefix).then(|| prefix.to_vec())
     }
 }
 
@@ -589,6 +613,10 @@ mod tests {
             crate::startcodeparse::unit_role::<Mpeg4VideoCodec>,
         );
         assert_eq!(starts, vec![0, second]);
+        assert_eq!(
+            sample_access_units(&stream),
+            [0..second, second..stream.len()]
+        );
     }
 
     #[test]

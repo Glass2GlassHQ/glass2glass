@@ -186,11 +186,11 @@ pub fn forwardable_tracks(prefix: &[u8]) -> Vec<MxfTrackInfo> {
     };
     metadata
         .tracks
-        .iter()
+        .into_iter()
         .map(|track| MxfTrackInfo {
-            track: *track,
-            caps: track_caps(track),
-            video: is_video(track),
+            caps: track_caps(&track),
+            video: is_video(&track),
+            track,
         })
         .collect()
 }
@@ -457,6 +457,14 @@ fn landing(
     let in_clip = |offset: u64| clip_value.filter(|clip| (clip.at..clip.end).contains(&offset));
     if tracks.iter().any(is_video) {
         let rate = index.edit_rate()?;
+        // An XDCAM proxy index can address whole picture groups rather than VOPs.
+        // In that case rewind and let the ordinary seek gate select a keyframe.
+        if tracks
+            .iter()
+            .any(|track| track.mpeg4_config.is_some() && track.edit_rate != rate)
+        {
+            return None;
+        }
         let edit_unit = index.keyframe_for(rate.ns_to_units(target_ns))?;
         let offset = index.file_offset(edit_unit)?;
         return Some(Landing {
@@ -600,7 +608,7 @@ impl MxfDemuxN {
                         selection.track_number.unwrap_or(0)
                     ))
                 })?;
-            self.tracks = Vec::from([*track]);
+            self.tracks = Vec::from([track.clone()]);
         }
         self.duration_ns = self
             .tracks
@@ -917,7 +925,7 @@ impl MxfDemuxN {
                         next = after;
                         continue;
                     };
-                    let track = self.tracks[port];
+                    let track = &self.tracks[port];
                     if let Essence::Pcm {
                         format,
                         channels,
@@ -942,7 +950,7 @@ impl MxfDemuxN {
                         next = after;
                         continue;
                     }
-                    if !is_video(&track) || track.clip_wrapped {
+                    if !is_video(track) || track.clip_wrapped {
                         let at = next + klv.header_len as u64;
                         let split = SplitValue {
                             port,
@@ -962,8 +970,17 @@ impl MxfDemuxN {
                     let Ok((_, value)) = whole_klv(&self.buf) else {
                         break;
                     };
-                    let data = Vec::from(value);
-                    self.send_picture(port, data, out).await?;
+                    if track.mpeg4_config.is_some() {
+                        for range in crate::mpeg4videoparse::sample_access_units(value) {
+                            let data = self.buf
+                                [klv.header_len + range.start..klv.header_len + range.end]
+                                .to_vec();
+                            self.send_picture(port, data, out).await?;
+                        }
+                    } else {
+                        let data = Vec::from(value);
+                        self.send_picture(port, data, out).await?;
+                    }
                     next = after;
                 }
                 KeyKind::Partition(_) | KeyKind::IndexSegment => {
@@ -988,20 +1005,34 @@ impl MxfDemuxN {
         data: Vec<u8>,
         out: &mut dyn MultiOutputSink,
     ) -> Result<(), G2gError> {
-        let track = self.tracks[port];
+        let track = &self.tracks[port];
         let Essence::Video { codec, .. } = track.essence else {
             unreachable!("pictures come from picture tracks");
         };
         let stored = self.positions[port];
         self.positions[port] += 1;
         let rate = track.edit_rate;
-        let display = self.reordering.display(stored) + self.reordering.delay;
+        let picture_index = track.mpeg4_config.is_none() || self.index.edit_rate() == Some(rate);
+        let display = if picture_index {
+            self.reordering.display(stored) + self.reordering.delay
+        } else {
+            stored
+        };
         // mpeg-2 open gop i-frames carry no random access flag, but decode on from their sequence header
-        let keyframe = self
-            .index
-            .entry(stored)
-            .is_some_and(|entry| entry.random_access)
+        let keyframe = (picture_index
+            && self
+                .index
+                .entry(stored)
+                .is_some_and(|entry| entry.random_access))
             || crate::annexb::au_is_keyframe(codec, &data);
+        let data = if keyframe
+            && track.mpeg4_config.is_some()
+            && !crate::mpeg4videoparse::has_vol_header(&data)
+        {
+            crate::annexb::prepend_param_sets(&data, track.mpeg4_config.as_slice(), codec)
+        } else {
+            data
+        };
         let units_ns = |units: u64| rate.units_to_ns(units).unwrap_or(u64::MAX);
         let timing = FrameTiming {
             pts_ns: units_ns(display),

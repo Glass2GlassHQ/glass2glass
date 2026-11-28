@@ -447,6 +447,10 @@ set explicitly, its caps govern the capture. `output-cc` attaches captions
 from CEA-708 CDP and CEA-608 S334-1A as `CaptionMeta`. `output-afd-bar`
 attaches `AfdBarMeta` from the shared `afd` parser, with the VANC line of each
 entry. Both properties default to false and work independently of `output-vanc`.
+`timecode-format` selects the SDK timecode to attach as `TimecodeMeta`, with
+`rp188any` selecting available RP188 timecode and preferring its full-rate
+ST 12-3 count. Legacy counts above 30 fps use the field mark. The metadata
+carries the current input frame rate and the SDK's drop-frame flag.
 
 The source offers the board clock at `LiveSource` priority, a `DriftClock` fed
 a hardware clock reading per frame through a `DeviceClockOffset`. GStreamer's

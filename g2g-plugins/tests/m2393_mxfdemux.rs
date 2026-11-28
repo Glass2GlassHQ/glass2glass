@@ -132,6 +132,28 @@ async fn whole_file_units(file: &[u8]) -> Ports {
 }
 
 #[test]
+#[ignore = "requires FFmpeg's C0023S01.mxf fixture at G2G_SONY_MXF"]
+fn sony_proxy_frames_are_individually_timed_and_keyframes_carry_the_descriptor_vol() {
+    // https://fate-suite.ffmpeg.org/mxf/C0023S01.mxf
+    let file = std::fs::read(std::env::var_os("G2G_SONY_MXF").expect("set the Sony fixture path"))
+        .expect("read the Sony fixture");
+    let ports = block_on(whole_file_units(&file));
+    let [video] = ports.units.as_slice() else {
+        panic!("one supported video track")
+    };
+    let config = [
+        0, 0, 1, 4, 0, 0, 1, 0x20, 0x05, 0x10, 0x40, 0x06, 0x68, 0x58, 0x21, 0x20, 0xa3, 0x1f,
+    ];
+    assert_eq!(video.len(), 95);
+    assert_eq!(video.iter().filter(|unit| unit.keyframe).count(), 10);
+    for (index, unit) in video.iter().enumerate() {
+        assert_eq!(unit.pts_ns, index as u64 * FRAME_NS);
+        assert_eq!(unit.dts_ns, unit.pts_ns);
+        assert_eq!(unit.bytes.starts_with(&config), unit.keyframe);
+    }
+}
+
+#[test]
 fn every_track_carries_the_packets_ffmpeg_copies() {
     let cases = [
         ("mxf_h264.mxf", ["v"].as_slice()),
