@@ -13,7 +13,7 @@ player.load(Media::Uri("file:///path/clip.mp4"), LoadOptions::default())?;
 // on the GL thread, with the context current
 let mut render = GlRenderContext::new(&player, |name| get_proc_address(name));
 unsafe {
-    render.render(GlTarget { framebuffer: fbo, width, height, flip_y: true })?;
+    render.render(GlTarget { framebuffer: fbo, width, height, flip_y: true, bits_per_channel: 8 })?;
 }
 ```
 
@@ -25,6 +25,34 @@ format, rate, channel layout, and timing. URI playback uses playbin's audio
 conversion chain. A launch line can pin its own format and rate.
 `AudioOutputEvent::Flush` tells the host to discard previously queued samples
 after seeking.
+
+## C and C++
+
+Build `g2g-player` as a shared library with the codecs the application needs.
+
+```sh
+cargo build -p g2g-player --release --features openh264
+```
+
+Include [`g2g_player.h`](include/g2g_player.h) from C or
+[`g2g_player.hpp`](include/g2g_player.hpp) from C++17 and link `g2g_player`.
+On Linux, add `-I g2g-player/include -L target/release -lg2g_player` and place
+the shared library on the runtime search path. ABI version 1 supports URI
+and launch-line loads, play/pause/stop, absolute seeks, scalar properties,
+event polling, and drawing into the host's OpenGL framebuffer.
+
+```cpp
+#include "g2g_player.hpp"
+
+g2g::Player player;
+player.observe(g2g::PlayerProperty::Position);
+player.load_launch("videotestsrc num-buffers=30 ! playervideosink");
+```
+
+Poll `wait_event()` to react to playback instead of blocking the host's event
+loop. Draw with `g2g::PlayerGl` on the thread where the host's OpenGL context is
+current. Keep that context current when calling `close()` or destroying the
+renderer. The C header specifies string ownership and the units of each field.
 
 ## Tests
 

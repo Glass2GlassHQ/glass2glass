@@ -30,6 +30,7 @@ use g2g_plugins::registry::default_registry;
 use g2g_plugins::uridecodebin::{file_track_playbin, FileTrackPlaybin, PlaybinTrackSelection};
 
 mod audiosink;
+pub mod capi;
 mod caps_probe;
 mod demux_probe;
 mod level_meter;

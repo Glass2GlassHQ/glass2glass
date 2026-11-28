@@ -433,7 +433,7 @@ async fn wgpu_to_cuda_reports_its_device_and_refuses_a_change() {
 #[cfg(feature = "ffmpeg")]
 #[tokio::test]
 async fn ffmpegdec_nvdec_cuda_stamps_the_configured_device() {
-    use g2g_core::{Frame, FrameTiming, MemoryDomain, PipelinePacket};
+    use g2g_core::{Frame, FrameTiming, PipelinePacket};
     use g2g_plugins::ffmpegdec::{Backend, FfmpegVideoDec};
 
     let mut dec = FfmpegVideoDec::new().with_backend(Backend::NvdecCuda);
@@ -475,8 +475,10 @@ async fn ffmpegdec_nvdec_cuda_stamps_the_configured_device() {
         !sink.ordinals.is_empty(),
         "no CUDA frames decoded from the fixture"
     );
+    let reported = dec.gpu_device().expect("NVDEC reports its device");
+    assert_eq!(reported.ordinal, DEFAULT_DEVICE_ID);
     assert!(
-        sink.ordinals.iter().all(|&o| o == DEFAULT_DEVICE_ID),
+        sink.ordinals.iter().all(|&o| o == reported.ordinal),
         "frames carry the wrong device ordinal: {:?}",
         sink.ordinals
     );
@@ -487,7 +489,7 @@ async fn ffmpegdec_nvdec_cuda_stamps_the_configured_device() {
 #[cfg(feature = "ffmpeg")]
 #[tokio::test]
 async fn ffmpegdec_nvdec_cuda_fails_on_a_device_the_host_does_not_have() {
-    use g2g_core::{Frame, FrameTiming, MemoryDomain, PipelinePacket};
+    use g2g_core::{Frame, FrameTiming, PipelinePacket};
     use g2g_plugins::ffmpegdec::{Backend, FfmpegVideoDec};
 
     let first_au = fixture_access_units().into_iter().next().expect("an AU");

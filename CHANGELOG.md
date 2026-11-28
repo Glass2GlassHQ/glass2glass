@@ -6,6 +6,9 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M2640: `ffmpegdec` reports the NVIDIA device used by its NVDEC backends.
+- M2639: `g2g_player.hpp` wraps the player ABI for C++ hosts.
+- M2638: `g2g_player.h` exposes a versioned C ABI for playback and OpenGL rendering.
 - M2637: `mxfdemux` reads Sony MPEG-4 Visual picture groups and their decoder configuration.
 - M2636: `decklinkvideosrc` attaches captured timecode selected by `timecode-format`.
 - M2635: `udpsrc` unwraps RTP RED and uses redundant audio to repair packet loss.

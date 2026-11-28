@@ -62,7 +62,6 @@ pub(crate) fn get_cuda_device_id(field: i32) -> PropValue {
 }
 
 /// CUDA ordinals identify an NVIDIA device in the placement planner.
-#[cfg(all(any(target_os = "linux", windows), feature = "cuda"))]
 pub(crate) fn cuda_gpu_device(ordinal: i32) -> g2g_core::memory::GpuDevice {
     g2g_core::memory::GpuDevice {
         vendor: g2g_core::memory::GpuVendor::Nvidia,

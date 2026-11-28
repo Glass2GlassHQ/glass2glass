@@ -1558,6 +1558,16 @@ impl AsyncElement for FfmpegVideoDec {
         g2g_core::memory::DomainSet::only(g2g_core::memory::MemoryDomainKind::System)
     }
 
+    fn gpu_device(&self) -> Option<g2g_core::memory::GpuDevice> {
+        let ordinal = match self.backend {
+            Backend::NvdecCuda => self.cuda_device_id,
+            // The standalone CUVID decoder opens FFmpeg's default CUDA device.
+            Backend::NvdecCuvid => crate::cudadeviceid::DEFAULT_CUDA_DEVICE_ID,
+            Backend::Software | Backend::Vaapi => return None,
+        };
+        Some(crate::cudadeviceid::cuda_gpu_device(ordinal))
+    }
+
     fn intercept_caps(&self, upstream_caps: &Caps) -> Result<Caps, G2gError> {
         if let Caps::CompressedVideo {
             codec: codec @ VideoCodec::Tagged(_),
@@ -4009,6 +4019,32 @@ mod tests {
     fn with_backend_overrides_default() {
         let dec = FfmpegVideoDec::new().with_backend(Backend::NvdecCuvid);
         assert_eq!(dec.backend(), Backend::NvdecCuvid);
+    }
+
+    #[test]
+    fn nvdec_reports_the_device_selected_by_each_backend() {
+        use g2g_core::{GpuDevice, GpuVendor};
+
+        let mut dec = FfmpegVideoDec::new();
+        dec.set_property("cuda-device-id", PropValue::Int(3))
+            .unwrap();
+        for (backend, ordinal) in [
+            ("software", None),
+            ("nvdec-cuda", Some(3)),
+            ("nvdec-cuvid", Some(0)),
+            ("vaapi", None),
+        ] {
+            dec.set_property("backend", PropValue::Str(backend.into()))
+                .unwrap();
+            assert_eq!(
+                dec.gpu_device(),
+                ordinal.map(|ordinal| GpuDevice {
+                    vendor: GpuVendor::Nvidia,
+                    ordinal,
+                }),
+                "{backend}"
+            );
+        }
     }
 
     #[test]

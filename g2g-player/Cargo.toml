@@ -12,6 +12,9 @@ authors.workspace = true
 repository.workspace = true
 publish = false
 
+[lib]
+crate-type = ["lib", "cdylib"]
+
 [features]
 wgpu = ["g2g-plugins/wgpu-sink", "dep:wgpu"]
 openh264 = ["g2g-plugins/openh264"]

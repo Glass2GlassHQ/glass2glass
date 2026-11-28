@@ -999,6 +999,12 @@ loads a URI or a launch line and runs it on a `g2g-player` thread under a
 callback) and the `pause`, `time-pos`, `duration` and `eof-reached` properties,
 read from `PipelineProgress` every 50 ms and posted to observers on change.
 
+`g2g_player.h` exposes these controls and events through version 1 of the
+player's C ABI. The player handle owns playback and the current event's error
+text. The GL handle retains the frame feed and uses the host's GL context.
+`g2g_player.hpp` wraps those handles with C++ ownership and copies event text
+so it remains valid after the next poll.
+
 `track-list` reports each selectable local container track's kind, index
 within that kind, caps, available tags and selection. A URI load uses the first
 video, audio and embedded subtitle tracks by default. `select_track` picks a

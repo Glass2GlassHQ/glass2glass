@@ -57,8 +57,7 @@ The design is [gamestream.md](gamestream.md).
 ## Embeddable player (`g2g-player`)
 
 - Take GPU frames in `playervideosink` once decoders open on the host's device.
-- A versioned C ABI (`g2g_player.h`), wrapped in the C#, C++, Kotlin and
-  Python bindings.
+- Expose the player ABI through the C#, Kotlin and Python bindings.
 - Bevy / wgpu, Qt, Flutter and Android hosts, with one texture export per
   platform (dmabuf, shared D3D handle, IOSurface, AHardwareBuffer), and Android
   native apps drawing into an app-owned `Surface`.
@@ -216,7 +215,7 @@ libraries installed.
   peer copy against staging through the host).
 - Peer copies between two GPUs of one vendor (`hipMemcpyPeerAsync`,
   `cuMemcpyPeerAsync`), validated on a two-GPU host.
-- Report `gpu_device()` from `ffmpegdec` on NVDEC and the wgpu elements.
+- Report `gpu_device()` from the wgpu elements.
 - Placement: time `nvdec`'s decode engine in `--profile` (a CUDA counterpart of
   `HipSync` after it), charge copies on a discrete GPU to its copy engines apart
   from its compute, and account for the host memory contention that makes a

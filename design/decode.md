@@ -534,7 +534,9 @@ loop stays on the GPU and out of libavcodec.
   `WgpuToCuda` bridge whose device is fixed by the wgpu device it was built over.
   `CudaUpload` and `CudaGlSink` report their configured NVIDIA ordinal to the
   graph. `CudaDownload` follows the incoming frame's ordinal and reports it
-  once the copy device is open.
+  once the copy device is open. `FfmpegVideoDec` reports its configured NVIDIA
+  ordinal on `Backend::NvdecCuda` and FFmpeg's default CUDA ordinal (0) on
+  `Backend::NvdecCuvid`.
   The spec is declared once in `g2g-plugins/src/cudadeviceid.rs` so name, range
   and default cannot drift. It defaults to 0, is read when the context opens, and
   a later set is refused with `PropError::ReadOnly` because frames already in
