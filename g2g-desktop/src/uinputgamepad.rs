@@ -143,81 +143,113 @@ impl From<FFEffectData> for RumbleEffect {
 #[derive(Debug, Clone, Copy)]
 struct PlayingEffect {
     starts: Instant,
-    ends: Option<Instant>,
-    replay_ms: u16,
+    replay: FFReplay,
+    count: u32,
 }
 
 impl PlayingEffect {
+    fn elapsed_ms(self, now: Instant) -> u64 {
+        u64::try_from((now - self.starts).as_millis()).unwrap_or(u64::MAX)
+    }
+
+    // linux waits the replay delay again before each repeat
+    fn period_ms(self) -> u64 {
+        u64::from(self.replay.length) + u64::from(self.replay.delay)
+    }
+
+    fn remaining_count(self, now: Instant) -> u32 {
+        if now < self.starts || self.replay.length == 0 {
+            return self.count;
+        }
+        let finished = self.elapsed_ms(now) / self.period_ms();
+        self.count
+            .saturating_sub(u32::try_from(finished).unwrap_or(u32::MAX))
+    }
+
     fn sample(self, strength: RumbleStrength, now: Instant) -> (MotorLevels, Option<Instant>) {
         if now < self.starts {
             return (MotorLevels::default(), Some(self.starts));
         }
-        if self.ends.is_some_and(|end| now >= end) {
-            return (MotorLevels::default(), None);
-        }
-        match strength {
-            RumbleStrength::Motors(motors) => (motors, self.ends),
+        let elapsed_ms = self.elapsed_ms(now);
+        let length_ms = u64::from(self.replay.length);
+        // linux plays an effect of length zero until it is stopped
+        let (replay_start_ms, position_ms) = if length_ms == 0 {
+            (0, elapsed_ms)
+        } else {
+            let period_ms = self.period_ms();
+            let replay_index = elapsed_ms / period_ms;
+            if replay_index >= u64::from(self.count) {
+                return (MotorLevels::default(), None);
+            }
+            let replay_start_ms = replay_index * period_ms;
+            let position_ms = elapsed_ms - replay_start_ms;
+            let last_replay = replay_index + 1 == u64::from(self.count);
+            if position_ms >= length_ms && last_replay {
+                return (MotorLevels::default(), None);
+            }
+            if position_ms >= length_ms {
+                let next = self.starts + Duration::from_millis(replay_start_ms + period_ms);
+                return (MotorLevels::default(), Some(next));
+            }
+            (replay_start_ms, position_ms)
+        };
+        let (motors, next_position_ms) = match strength {
+            RumbleStrength::Motors(motors) => (motors, (length_ms != 0).then_some(length_ms)),
             RumbleStrength::Periodic {
                 magnitude,
                 envelope,
-            } => self.sample_periodic(magnitude, envelope, now),
-        }
-    }
-
-    fn sample_periodic(
-        self,
-        magnitude: u16,
-        envelope: FFEnvelope,
-        now: Instant,
-    ) -> (MotorLevels, Option<Instant>) {
-        let elapsed_ms = u64::try_from((now - self.starts).as_millis()).unwrap_or(u64::MAX);
-        let replay_ms = u64::from(self.replay_ms);
-        let position_ms = elapsed_ms.checked_rem(replay_ms).unwrap_or(elapsed_ms);
-        let attack_ms = u64::from(envelope.attack_length);
-        let fade_ms = u64::from(envelope.fade_length);
-
-        // Each replay starts its own attack. An indefinite effect has no fade.
-        let (level, next_ms) = if position_ms < attack_ms {
-            let attack_end = if replay_ms == 0 {
-                attack_ms
-            } else {
-                attack_ms.min(replay_ms)
-            };
-            (
-                ramp_level(envelope.attack_level, magnitude, position_ms, attack_ms),
-                Some((position_ms + ENVELOPE_STEP_MS).min(attack_end)),
-            )
-        } else if replay_ms != 0 && fade_ms != 0 {
-            let remaining_ms = replay_ms - position_ms;
-            if remaining_ms <= fade_ms {
-                (
-                    ramp_level(envelope.fade_level, magnitude, remaining_ms, fade_ms),
-                    Some((position_ms + ENVELOPE_STEP_MS).min(replay_ms)),
-                )
-            } else {
-                (magnitude, Some(replay_ms - fade_ms))
-            }
-        } else {
-            (
-                magnitude,
-                (replay_ms != 0 && attack_ms != 0).then_some(replay_ms),
-            )
+            } => periodic_levels(magnitude, envelope, position_ms, length_ms),
         };
-
-        // Linux's memless layer drives both motors at the periodic magnitude.
-        let level = u32::from(level) * u32::from(u16::MAX) / i16::MAX as u32;
-        let level = u16::try_from(level).unwrap_or(u16::MAX);
-        let next = next_ms.map(|position| {
-            self.starts + Duration::from_millis(elapsed_ms - position_ms + position)
-        });
-        (
-            MotorLevels {
-                low_frequency: level,
-                high_frequency: level,
-            },
-            next.into_iter().chain(self.ends).min(),
-        )
+        let next = next_position_ms
+            .map(|position| self.starts + Duration::from_millis(replay_start_ms + position));
+        (motors, next)
     }
+}
+
+fn periodic_levels(
+    magnitude: u16,
+    envelope: FFEnvelope,
+    position_ms: u64,
+    replay_ms: u64,
+) -> (MotorLevels, Option<u64>) {
+    let attack_ms = u64::from(envelope.attack_length);
+    let fade_ms = u64::from(envelope.fade_length);
+
+    // Each replay starts its own attack. An indefinite effect has no fade.
+    let (level, next_ms) = if position_ms < attack_ms {
+        let attack_end = if replay_ms == 0 {
+            attack_ms
+        } else {
+            attack_ms.min(replay_ms)
+        };
+        (
+            ramp_level(envelope.attack_level, magnitude, position_ms, attack_ms),
+            Some((position_ms + ENVELOPE_STEP_MS).min(attack_end)),
+        )
+    } else if replay_ms != 0 && fade_ms != 0 {
+        let remaining_ms = replay_ms - position_ms;
+        if remaining_ms <= fade_ms {
+            (
+                ramp_level(envelope.fade_level, magnitude, remaining_ms, fade_ms),
+                Some((position_ms + ENVELOPE_STEP_MS).min(replay_ms)),
+            )
+        } else {
+            (magnitude, Some(replay_ms - fade_ms))
+        }
+    } else {
+        (magnitude, (replay_ms != 0).then_some(replay_ms))
+    };
+
+    // Linux's memless layer drives both motors at the periodic magnitude.
+    let level = u32::from(level) * u32::from(u16::MAX) / i16::MAX as u32;
+    let level = u16::try_from(level).unwrap_or(u16::MAX);
+    (
+        MotorLevels {
+            low_frequency: level,
+            high_frequency: level,
+        },
+        next_ms,
+    )
 }
 
 fn ramp_level(endpoint: u16, magnitude: u16, distance_ms: u64, duration_ms: u64) -> u16 {
@@ -244,7 +276,15 @@ impl Default for RumbleEffects {
 }
 
 impl RumbleEffects {
-    fn upload(&mut self, id: i16, effect: RumbleEffect) {
+    // linux restarts the timing of an effect uploaded again while it plays
+    fn upload(&mut self, id: i16, effect: RumbleEffect, now: Instant) {
+        if let Some(playing) = self.playing.get_mut(&id) {
+            *playing = PlayingEffect {
+                starts: now + Duration::from_millis(u64::from(effect.replay.delay)),
+                replay: effect.replay,
+                count: playing.remaining_count(now),
+            };
+        }
         self.uploaded.insert(id, effect);
     }
 
@@ -253,27 +293,22 @@ impl RumbleEffects {
         self.playing.remove(&id);
     }
 
-    // linux plays an effect `count` times in a row and stops it with a count of zero
+    // linux plays an effect `count` times and stops it with a count of zero or less
     fn play(&mut self, id: i16, count: i32, now: Instant) {
-        if count == 0 {
+        let Ok(count @ 1..) = u32::try_from(count) else {
             self.playing.remove(&id);
             return;
-        }
+        };
         // a process on the host can play an id it never uploaded
         let Some(replay) = self.uploaded.get(&id).map(|effect| effect.replay) else {
             return;
         };
-        let starts = now + Duration::from_millis(u64::from(replay.delay));
-        // linux plays an effect of length zero until it is stopped
-        let ends = (replay.length != 0).then(|| {
-            starts + Duration::from_millis(u64::from(replay.length)) * count.unsigned_abs()
-        });
         self.playing.insert(
             id,
             PlayingEffect {
-                starts,
-                ends,
-                replay_ms: replay.length,
+                starts: now + Duration::from_millis(u64::from(replay.delay)),
+                replay,
+                count,
             },
         );
     }
@@ -333,7 +368,7 @@ impl Pad {
             EventSummary::UInput(upload, UInputCode::UI_FF_UPLOAD, _) => {
                 let upload = self.device.device_mut().process_ff_upload(upload)?;
                 self.effects
-                    .upload(upload.effect_id(), upload.effect().into());
+                    .upload(upload.effect_id(), upload.effect().into(), Instant::now());
             }
             EventSummary::UInput(erase, UInputCode::UI_FF_ERASE, _) => {
                 let erase = self.device.device_mut().process_ff_erase(erase)?;
@@ -502,14 +537,18 @@ mod tests {
         let now = Instant::now();
         let at = |milliseconds| now + Duration::from_millis(milliseconds);
         let mut effects = RumbleEffects::default();
-        effects.upload(0, effect(0x9000, 0x1000, 0, 100));
-        effects.upload(1, effect(0x9000, 0x2000, 50, 0));
+        effects.upload(0, effect(0x9000, 0x1000, 0, 100), now);
+        effects.upload(1, effect(0x9000, 0x2000, 50, 0), now);
         effects.play(0, 2, now);
         effects.play(1, 1, now);
 
         assert_eq!(effects.sample(now), (levels(0x9000, 0x1000), Some(at(50))));
         assert_eq!(
             effects.sample(at(50)),
+            (levels(u16::MAX, 0x3000), Some(at(100)))
+        );
+        assert_eq!(
+            effects.sample(at(100)),
             (levels(u16::MAX, 0x3000), Some(at(200))),
             "two plays of 100 ms"
         );
@@ -537,7 +576,7 @@ mod tests {
             fade_length: 120,
             fade_level: 4_000,
         };
-        effects.upload(0, periodic(-24_000, 25, 300, envelope));
+        effects.upload(0, periodic(-24_000, 25, 300, envelope), now);
         effects.play(0, 2, now);
 
         for (elapsed, level, next) in [
@@ -548,9 +587,10 @@ mod tests {
             (205, 48_000, Some(255)),
             (255, 31_332, Some(305)),
             (305, 14_666, Some(325)),
-            (325, 0, Some(375)),
-            (605, 14_666, Some(625)),
-            (625, 0, None),
+            (325, 0, Some(350)),
+            (350, 0, Some(400)),
+            (630, 14_666, Some(650)),
+            (650, 0, None),
         ] {
             assert_eq!(
                 effects.sample(at(elapsed)),
@@ -571,7 +611,7 @@ mod tests {
             fade_length: 100,
             fade_level: 0,
         };
-        effects.upload(0, periodic(15_000, 0, 0, envelope));
+        effects.upload(0, periodic(15_000, 0, 0, envelope), now);
         effects.play(0, 1, now);
 
         assert_eq!(
@@ -580,5 +620,36 @@ mod tests {
         );
         assert_eq!(effects.sample(at(30)), (levels(30_000, 30_000), None));
         assert_eq!(effects.sample(at(500)), (levels(30_000, 30_000), None));
+    }
+
+    #[test]
+    fn uploading_a_playing_effect_again_restarts_its_remaining_replays() {
+        let now = Instant::now();
+        let at = |ms| now + Duration::from_millis(ms);
+        let mut effects = RumbleEffects::default();
+        effects.upload(0, effect(0x4000, 0x4000, 0, 2000), now);
+        effects.play(0, 3, now);
+        assert_eq!(
+            effects.sample(at(2500)),
+            (levels(0x4000, 0x4000), Some(at(4000)))
+        );
+
+        effects.upload(0, effect(0x8000, 0x8000, 10, 300), at(2500));
+        assert_eq!(
+            effects.sample(at(2500)),
+            (MotorLevels::default(), Some(at(2510)))
+        );
+        assert_eq!(
+            effects.sample(at(2510)),
+            (levels(0x8000, 0x8000), Some(at(2810)))
+        );
+        assert_eq!(
+            effects.sample(at(2820)),
+            (levels(0x8000, 0x8000), Some(at(3120)))
+        );
+        assert_eq!(effects.sample(at(3120)), (MotorLevels::default(), None));
+
+        effects.play(0, -1, at(3200));
+        assert!(effects.playing.is_empty());
     }
 }

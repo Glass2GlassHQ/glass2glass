@@ -301,7 +301,7 @@ struct g2g_decklink_input_audio {
 typedef void (*g2g_decklink_audio_arrived)(void* context, const g2g_decklink_input_audio* packet);
 typedef void (*g2g_decklink_format_changed)(void* context, uint32_t display_mode,
     uint32_t detected_signal_flags);
-typedef void (*g2g_decklink_capture_failed)(void* context, int32_t hresult);
+typedef void (*g2g_decklink_capture_failed)(void* context, int32_t hresult, bool audio);
 
 }
 
@@ -352,10 +352,13 @@ public:
     HRESULT VideoInputFrameArrived(IDeckLinkVideoInputFrame* frame, IDeckLinkAudioInputPacket* audio) override
     {
         HRESULT result = frame == nullptr ? S_OK : deliver(frame);
-        if (result == S_OK && audio != nullptr)
-            result = deliver_audio(audio);
+        if (result != S_OK) {
+            m_capture_failed(m_context, result, false);
+            return S_OK;
+        }
+        result = audio == nullptr ? S_OK : deliver_audio(audio);
         if (result != S_OK)
-            m_capture_failed(m_context, result);
+            m_capture_failed(m_context, result, true);
         return S_OK;
     }
 
@@ -478,9 +481,10 @@ private:
             return read_timecode(frame, m_timecode_format, captured);
 
         // Query each RP188 flavor so the caller knows whether it got a full-rate count.
+        // DeckLinkAPI.h documents bmdTimecodeRP188Any as this order.
         const BMDTimecodeFormat formats[] = {
             bmdTimecodeRP188HighFrameRate, bmdTimecodeRP188VITC1,
-            bmdTimecodeRP188LTC, bmdTimecodeRP188VITC2,
+            bmdTimecodeRP188VITC2, bmdTimecodeRP188LTC,
         };
         for (BMDTimecodeFormat format : formats) {
             if (read_timecode(frame, format, captured))
@@ -622,12 +626,26 @@ int32_t g2g_decklink_enable_video_input(g2g_decklink_input* handle, uint32_t dis
     return handle->input->EnableVideoInput(display_mode, pixel_format, flags);
 }
 
+// the pause, flush and start steps GStreamer's decklink input takes around a mode change
+static HRESULT resume_streams(g2g_decklink_input* handle, HRESULT result)
+{
+    handle->callback->set_audio_frame_bytes(handle->audio_frame_bytes);
+    handle->callback->reset_audio_clock();
+    HRESULT flushed = handle->input->FlushStreams();
+    HRESULT started = handle->input->StartStreams();
+    if (result == S_OK)
+        result = flushed;
+    if (result == S_OK)
+        result = started;
+    return result;
+}
+
 int32_t g2g_decklink_enable_audio_input(g2g_decklink_input* handle, uint32_t sample_type,
     uint32_t channels, uint32_t connection)
 {
     // Automatic video negotiation can already be capturing when audio attaches.
-    auto* callback = handle->callback;
-    HRESULT result = callback ? handle->input->PauseStreams() : S_OK;
+    bool running = handle->callback != nullptr;
+    HRESULT result = running ? handle->input->PauseStreams() : S_OK;
     if (result != S_OK)
         return result;
     if (connection != 0)
@@ -636,14 +654,19 @@ int32_t g2g_decklink_enable_audio_input(g2g_decklink_input* handle, uint32_t sam
         result = handle->input->EnableAudioInput(bmdAudioSampleRate48kHz, sample_type, channels);
     if (result == S_OK)
         handle->audio_frame_bytes = sample_type / 8 * channels;
-    if (callback) {
-        callback->set_audio_frame_bytes(handle->audio_frame_bytes);
-        callback->reset_audio_clock();
-        HRESULT resumed = handle->input->PauseStreams();
-        if (result == S_OK)
-            result = resumed;
-    }
-    return result;
+    return running ? resume_streams(handle, result) : result;
+}
+
+int32_t g2g_decklink_disable_audio_input(g2g_decklink_input* handle)
+{
+    bool running = handle->callback != nullptr;
+    HRESULT result = running ? handle->input->PauseStreams() : S_OK;
+    if (result != S_OK)
+        return result;
+    result = handle->input->DisableAudioInput();
+    if (result == S_OK)
+        handle->audio_frame_bytes = 0;
+    return running ? resume_streams(handle, result) : result;
 }
 
 int32_t g2g_decklink_start_input(g2g_decklink_input* handle, void* context, int64_t time_scale,

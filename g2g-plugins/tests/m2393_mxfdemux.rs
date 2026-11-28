@@ -153,6 +153,117 @@ fn sony_proxy_frames_are_individually_timed_and_keyframes_carry_the_descriptor_v
     }
 }
 
+fn rewrite_all(file: &mut [u8], find: &[u8], at: usize, bytes: &[u8]) {
+    let starts: Vec<usize> = file
+        .windows(find.len())
+        .enumerate()
+        .filter(|(_, window)| *window == find)
+        .map(|(start, _)| start)
+        .collect();
+    assert!(!starts.is_empty(), "the fixture holds {find:02x?}");
+    for start in starts {
+        file[start + at..start + at + bytes.len()].copy_from_slice(bytes);
+    }
+}
+
+// The MPEG-2 fixture relabelled as a Sony XDCAM proxy: MPEG-4 Visual with the
+// decoder configuration in Sony's private descriptor item, two VOPs in each
+// picture element, and an index that counts picture groups at 5 per second.
+fn sony_style_proxy(config: &[u8; 8]) -> Vec<u8> {
+    const PICTURE_CODING: [u8; 12] = [
+        0x06, 0x0e, 0x2b, 0x34, 0x04, 0x01, 0x01, 0x03, 0x04, 0x01, 0x02, 0x02,
+    ];
+    const MPEG4_VISUAL_CODING: [u8; 2] = [0x01, 0x20];
+    const SONY_MPEG4_CONFIG: [u8; 16] = [
+        0x06, 0x0e, 0x2b, 0x34, 0x04, 0x01, 0x01, 0x01, 0x0e, 0x06, 0x06, 0x02, 0x02, 0x01, 0x00,
+        0x00,
+    ];
+    // ffmpeg's primer maps tag 0x320e to the aspect ratio, an eight-byte descriptor item.
+    const ASPECT_PRIMER_ENTRY: [u8; 18] = [
+        0x32, 0x0e, 0x06, 0x0e, 0x2b, 0x34, 0x01, 0x01, 0x01, 0x01, 0x04, 0x01, 0x01, 0x01, 0x01,
+        0, 0, 0,
+    ];
+    const ASPECT_ITEM: [u8; 12] = [0x32, 0x0e, 0, 8, 0, 0, 0, 4, 0, 0, 0, 3];
+    const SONY_TAG: [u8; 2] = [0x81, 0xfe];
+    const INDEX_EDIT_RATE: [u8; 12] = [0x3f, 0x0b, 0, 8, 0, 0, 0, 25, 0, 0, 0, 1];
+    const PICTURE_GROUPS_PER_SECOND: u8 = 5;
+    const PICTURE_ELEMENT_KEY: [u8; 13] = [
+        0x06, 0x0e, 0x2b, 0x34, 0x01, 0x02, 0x01, 0x01, 0x0d, 0x01, 0x03, 0x01, 0x15,
+    ];
+    // vop_coding_type is the top two bits after the start code: 0 is I, 1 is P.
+    const I_VOP: [u8; 6] = [0, 0, 1, 0xb6, 0x00, 0x11];
+    const P_VOP: [u8; 6] = [0, 0, 1, 0xb6, 0x40, 0x22];
+    const KEY_LEN: usize = 16;
+
+    let mut file = fixture("mxf_mpeg2_pcm.mxf");
+    rewrite_all(&mut file, &PICTURE_CODING, 12, &MPEG4_VISUAL_CODING);
+    let mut primer_entry = SONY_TAG.to_vec();
+    primer_entry.extend_from_slice(&SONY_MPEG4_CONFIG);
+    rewrite_all(&mut file, &ASPECT_PRIMER_ENTRY, 0, &primer_entry);
+    let mut config_item = [SONY_TAG.as_slice(), &[0, 8], config].concat();
+    config_item.truncate(ASPECT_ITEM.len());
+    rewrite_all(&mut file, &ASPECT_ITEM, 0, &config_item);
+    rewrite_all(&mut file, &INDEX_EDIT_RATE, 7, &[PICTURE_GROUPS_PER_SECOND]);
+
+    let elements: Vec<usize> = file
+        .windows(PICTURE_ELEMENT_KEY.len())
+        .enumerate()
+        .filter(|(_, window)| *window == PICTURE_ELEMENT_KEY)
+        .map(|(start, _)| start)
+        .collect();
+    assert_eq!(elements.len(), FRAMES);
+    for element in elements {
+        // ffmpeg writes four-byte BER lengths: 0x83 and three length bytes.
+        let length_at = element + KEY_LEN;
+        assert_eq!(file[length_at], 0x83);
+        let length = usize::from(file[length_at + 1]) << 16
+            | usize::from(file[length_at + 2]) << 8
+            | usize::from(file[length_at + 3]);
+        let value = &mut file[length_at + 4..length_at + 4 + length];
+        value.fill(0x55);
+        value[..I_VOP.len()].copy_from_slice(&I_VOP);
+        let second = length / 2;
+        value[second..second + P_VOP.len()].copy_from_slice(&P_VOP);
+    }
+    file
+}
+
+#[test]
+fn sony_style_proxy_splits_each_picture_group_into_timed_vops() {
+    let config = [0, 0, 1, 0x20, 0x05, 0x10, 0x40, 0x06];
+    let ports = block_on(whole_file_units(&sony_style_proxy(&config)));
+    let [video, _sound] = ports.units.as_slice() else {
+        panic!("a video and a sound track")
+    };
+    assert_eq!(video.len(), 2 * FRAMES);
+    for (index, unit) in video.iter().enumerate() {
+        assert_eq!(unit.pts_ns, index as u64 * FRAME_NS);
+        assert_eq!(unit.dts_ns, unit.pts_ns);
+        assert_eq!(unit.keyframe, index % 2 == 0, "unit {index}");
+        assert_eq!(
+            unit.bytes.starts_with(&config),
+            unit.keyframe,
+            "unit {index}"
+        );
+    }
+}
+
+#[test]
+fn a_seek_in_a_picture_group_index_rewinds_to_a_keyframe() {
+    block_on(async {
+        let file = sony_style_proxy(&[0, 0, 1, 0x20, 0x05, 0x10, 0x40, 0x06]);
+        let whole = whole_file_units(&file).await;
+        let mut streaming = streaming(&file).await;
+        let landing = seek_after(&mut streaming, &file, TARGET_NS).await;
+        assert_eq!(landing, 0, "the index cannot place a VOP");
+        let keyframe = whole.units[0]
+            .iter()
+            .rposition(|unit| unit.keyframe && unit.pts_ns <= TARGET_NS)
+            .unwrap();
+        assert_eq!(streaming.ports.units[0][..], whole.units[0][keyframe..]);
+    });
+}
+
 #[test]
 fn every_track_carries_the_packets_ffmpeg_copies() {
     let cases = [

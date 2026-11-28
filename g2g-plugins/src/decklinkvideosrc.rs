@@ -118,7 +118,7 @@ impl Capture {
                     continue;
                 }
                 InputEvent::Frame(frame) => frame,
-                InputEvent::Audio(_) => continue,
+                InputEvent::Audio(_) | InputEvent::AudioFailed(_) => continue,
             };
             // frames queued before a restart are still in the old mode
             let current = frame.width == self.mode.width

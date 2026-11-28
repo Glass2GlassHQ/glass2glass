@@ -163,8 +163,9 @@ In `g2g-desktop`, module `gamestream`.
   host without ViGEmBus installed warns once and drops gamepads.
 - Rumble: the uinput pad declares `FF_RUMBLE` with 16 effects, the count the
   xpad driver holds. The host answers each effect upload and erase, plays an
-  effect from its delay for its length times the play count (length 0 plays
-  until stopped), and adds the magnitudes of effects that play at once, as
+  effect the play count times, waiting its delay before each replay (length 0
+  plays until stopped), restarts the remaining replays when a playing effect is
+  uploaded again, and adds the magnitudes of effects that play at once, as
   the kernel's memoryless force feedback does. The strong motor is the
   low-frequency one. ViGEm reports XInput motor bytes through
   `vigem-client`'s notification thread, and each byte is repeated to fill a

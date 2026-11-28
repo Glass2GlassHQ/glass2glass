@@ -1001,7 +1001,9 @@ read from `PipelineProgress` every 50 ms and posted to observers on change.
 
 `g2g_player.h` exposes these controls and events through version 1 of the
 player's C ABI. The player handle owns playback and the current event's error
-text. The GL handle retains the frame feed and uses the host's GL context.
+text. Any thread can call into it while one thread waits for events, and an
+update callback reports each new picture. The GL handle retains the frame feed
+and uses the host's GL context.
 `g2g_player.hpp` wraps those handles with C++ ownership and copies event text
 so it remains valid after the next poll.
 

@@ -6,6 +6,11 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M2646: `g2g_player.h` accepts calls from several threads and reports new pictures through an update callback.
+- M2645: Remote desktop rumble waits the effect delay before each replay and restarts an effect uploaded again.
+- M2644: `ffmpegdec backend=nvdec-cuvid` decodes on its `cuda-device-id`.
+- M2643: A `decklinkaudiosrc` failure or exit leaves DeckLink video capture running.
+- M2642: `udpsrc` sends FEC wrapped in RED to its FEC decoder and skips RED repairs across an Opus DTX gap.
 - M2641: `decklinkaudiosrc` captures audio alongside video on the same DeckLink input.
 - M2640: `ffmpegdec` reports the NVIDIA device used by its NVDEC backends.
 - M2639: `g2g_player.hpp` wraps the player ABI for C++ hosts.

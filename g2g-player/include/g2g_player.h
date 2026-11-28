@@ -14,8 +14,9 @@ extern "C" {
 #define G2G_PLAYER_ABI_VERSION 1u
 
 /* Link against the g2g_player shared library. Playback runs on a worker thread.
- * Serialize calls on each player handle. A GL handle can render separately on
- * the host's GL thread. */
+ * Any thread can call into a player handle, but only one thread at a time
+ * waits for events, and player free runs after every other call returns. A GL
+ * handle can render separately on the host's GL thread. */
 typedef struct G2gPlayer G2gPlayer;
 typedef struct G2gPlayerGl G2gPlayerGl;
 
@@ -96,9 +97,15 @@ int32_t g2g_player_get_property(const G2gPlayer *player, uint32_t kind,
 int32_t g2g_player_observe(const G2gPlayer *player, uint32_t kind);
 /* A zero timeout polls. Returns 1 for an event, 0 for a timeout or -1 for an
  * invalid argument. `out` is written only when the return value is 1. */
-int32_t g2g_player_wait_event(G2gPlayer *player, uint64_t timeout_ns,
+int32_t g2g_player_wait_event(const G2gPlayer *player, uint64_t timeout_ns,
                               G2gPlayerEvent *out);
 int32_t g2g_player_wants_redraw(const G2gPlayer *player);
+/* Runs on a playback thread whenever a new picture is ready to draw. The
+ * callback and user data must stay usable from any thread until player free,
+ * and the callback must never unwind across the ABI. */
+typedef void (*G2gPlayerUpdate)(void *user);
+int32_t g2g_player_set_update_callback(const G2gPlayer *player,
+                                       G2gPlayerUpdate update, void *user);
 
 typedef struct {
   uint32_t framebuffer;

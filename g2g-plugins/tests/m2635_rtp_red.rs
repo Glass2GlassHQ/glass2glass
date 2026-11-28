@@ -16,9 +16,11 @@ use g2g_plugins::appsink::{register_appsink_pull, AppSink};
 use g2g_plugins::registry::default_registry;
 use g2g_plugins::rtpdepay::RtpEncoding;
 use g2g_plugins::udpsrc::UdpSrc;
+use g2g_plugins::ulpfec::build_fec_packet;
 
 const RED_PT: u8 = 116;
 const OPUS_PT: u8 = 111;
+const FEC_PT: u8 = 117;
 const OPUS_FRAME_TICKS: u32 = 960;
 const FRAME_NS: u64 = 20_000_000;
 const TIMEOUT: Duration = Duration::from_secs(5);
@@ -56,6 +58,7 @@ async fn receive(packets: &[Vec<u8>], frames: u64, channel: &str) -> Vec<(u64, V
         .unwrap()
         .with_encoding(RtpEncoding::Opus)
         .with_red(RED_PT)
+        .with_fec(FEC_PT)
         .with_rtcp(0, false)
         .with_frame_limit(frames);
     assert_eq!(
@@ -156,6 +159,33 @@ async fn udp_red_skips_a_block_between_sequence_slots() {
     );
     let frames = receive(&[first, next], 2, "m2635_off_grid").await;
     assert_eq!(frames, [(0, vec![10]), (2 * FRAME_NS, vec![12])]);
+}
+
+#[tokio::test]
+async fn udp_red_wrapped_ulpfec_recovers_a_loss_without_reaching_the_output() {
+    let media: Vec<Vec<u8>> = (0..2)
+        .map(|i| rtp(i, u32::from(i) * OPUS_FRAME_TICKS, OPUS_PT, &[10 + i as u8]))
+        .collect();
+    let refs: Vec<&[u8]> = media.iter().map(Vec::as_slice).collect();
+    let fec = build_fec_packet(&refs, FEC_PT, 42, 2).unwrap();
+    let mut wrapped_payload = vec![FEC_PT];
+    wrapped_payload.extend_from_slice(&fec[12..]);
+    let wrapped_fec = rtp(2, OPUS_FRAME_TICKS, RED_PT, &wrapped_payload);
+    let last = rtp(3, 3 * OPUS_FRAME_TICKS, OPUS_PT, &[13]);
+    let frames = receive(
+        &[media[0].clone(), wrapped_fec, last],
+        3,
+        "m2641_wrapped_fec",
+    )
+    .await;
+    assert_eq!(
+        frames,
+        [
+            (0, vec![10]),
+            (FRAME_NS, vec![11]),
+            (3 * FRAME_NS, vec![13])
+        ]
+    );
 }
 
 #[tokio::test]

@@ -90,7 +90,7 @@ impl DeckLinkAudioSrc {
             };
             let packet = match event {
                 InputEvent::Audio(packet) => packet,
-                InputEvent::Failed(error) => return Err(error),
+                InputEvent::Failed(error) | InputEvent::AudioFailed(error) => return Err(error),
                 _ => continue,
             };
             let frames = packet.sample_frames as usize;

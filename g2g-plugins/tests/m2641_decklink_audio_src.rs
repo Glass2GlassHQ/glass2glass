@@ -269,3 +269,100 @@ async fn rejects_invalid_layout_and_missing_or_duplicate_companion() {
     duplicate.configure_pipeline(&caps).unwrap();
     assert_eq!(log.lock().unwrap().opens, 0);
 }
+
+#[tokio::test]
+async fn audio_failure_and_release_leave_video_running() {
+    const DEVICE: u32 = 264104;
+    const STEREO: (AudioFormat, u8) = (AudioFormat::PcmS32Le, 2);
+    const EIGHT: (AudioFormat, u8) = (AudioFormat::PcmS32Le, 8);
+
+    let (mut video, log) = video_on_mock(DEVICE);
+    let display = mode("720p50");
+    video
+        .set_property("mode", PropValue::Str(display.name.into()))
+        .unwrap();
+    video
+        .set_property("num-buffers", PropValue::Int(1))
+        .unwrap();
+    let caps = video.intercept_caps().await.unwrap();
+    video.configure_pipeline(&caps).unwrap();
+
+    let mut failing = audio_on(DEVICE);
+    failing
+        .configure_pipeline(&pcm_caps(STEREO.0, STEREO.1))
+        .unwrap();
+    let failure = InputEvent::AudioFailed(G2gError::Hardware(g2g_core::HardwareError::Other));
+    let mut sink = CollectSink::default();
+    let (result, ()) = tokio::time::timeout(TIMEOUT, async {
+        tokio::join!(failing.run(&mut sink), send_from_board(&log, vec![failure]))
+    })
+    .await
+    .expect("the audio source ends");
+    assert!(matches!(result, Err(G2gError::Hardware(_))));
+    drop(failing);
+    assert_eq!(log.lock().unwrap().audio_disables, 1);
+
+    let mut replacement = audio_on(DEVICE);
+    replacement
+        .set_property("channels", PropValue::Uint(u64::from(EIGHT.1)))
+        .unwrap();
+    replacement
+        .set_property("num-buffers", PropValue::Int(1))
+        .unwrap();
+    replacement
+        .configure_pipeline(&pcm_caps(EIGHT.0, EIGHT.1))
+        .unwrap();
+    let events = vec![
+        audio_packet(EIGHT, BOARD_START_NS, 7, false),
+        captured(display, RawVideoFormat::Uyvy, BOARD_START_NS, false),
+    ];
+    let mut audio_sink = CollectSink::default();
+    let mut video_sink = CollectSink::default();
+    let (audio_count, video_count, ()) = tokio::time::timeout(TIMEOUT, async {
+        tokio::join!(
+            replacement.run(&mut audio_sink),
+            video.run(&mut video_sink),
+            send_from_board(&log, events)
+        )
+    })
+    .await
+    .expect("both branches finish");
+    assert_eq!(audio_count, Ok(1));
+    assert_eq!(video_count, Ok(1));
+    let log = log.lock().unwrap();
+    assert_eq!((log.opens, log.starts), (1, 1));
+    assert_eq!(
+        log.audio
+            .iter()
+            .map(|audio| audio.channels)
+            .collect::<Vec<_>>(),
+        [STEREO.1, EIGHT.1]
+    );
+}
+
+#[tokio::test]
+async fn audio_latency_follows_the_detected_video_mode() {
+    const DEVICE: u32 = 264105;
+    let (mut video, log) = video_on_mock(DEVICE);
+    let detected = mode("1080p50");
+    let format = RawVideoFormat::Uyvy;
+    let events = vec![
+        InputEvent::FormatChanged {
+            mode: Some(detected),
+            format: Some(format),
+        },
+        captured(detected, format, BOARD_START_NS, false),
+    ];
+    let (caps, ()) = tokio::time::timeout(TIMEOUT, async {
+        tokio::join!(video.intercept_caps(), send_from_board(&log, events))
+    })
+    .await
+    .expect("video learns its mode");
+    video.configure_pipeline(&caps.unwrap()).unwrap();
+
+    let mut audio = audio_on(DEVICE);
+    let caps = audio.intercept_caps().await.unwrap();
+    audio.configure_pipeline(&caps).unwrap();
+    assert_eq!(audio.latency().min_ns, detected.frame_duration_ns());
+    assert_eq!(video.latency().min_ns, detected.frame_duration_ns());
+}

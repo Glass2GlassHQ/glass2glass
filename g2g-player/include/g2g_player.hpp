@@ -7,10 +7,12 @@
 
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 #include "g2g_player.h"
 
@@ -138,8 +140,22 @@ public:
     return g2g_player_wants_redraw(handle_.get()) != 0;
   }
 
+  /* Runs on a playback thread whenever a new picture is ready. It must not
+   * throw. */
+  void set_update_callback(std::function<void()> update) {
+    // g2g_player.h requires a replaced callback to stay usable until player free
+    update_callbacks_.push_back(
+        std::make_unique<std::function<void()>>(std::move(update)));
+    player_detail::check(g2g_player_set_update_callback(
+        handle_.get(), &Player::call_update, update_callbacks_.back().get()));
+  }
+
 private:
   friend class PlayerGl;
+
+  static void call_update(void *user) noexcept {
+    (*static_cast<std::function<void()> *>(user))();
+  }
 
   static G2gPlayer *create() {
     if (g2g_player_abi_version() != G2G_PLAYER_ABI_VERSION) {
@@ -164,6 +180,8 @@ private:
     player_detail::check(status, error);
   }
 
+  // C++ destroys members in reverse declaration order
+  std::vector<std::unique_ptr<std::function<void()>>> update_callbacks_;
   std::unique_ptr<G2gPlayer, decltype(&g2g_player_free)> handle_;
 };
 

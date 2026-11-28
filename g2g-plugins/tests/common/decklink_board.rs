@@ -162,6 +162,7 @@ pub(crate) struct InputLog {
     pub(crate) restarts: Vec<(&'static str, RawVideoFormat)>,
     pub(crate) timecode_format: Option<TimecodeFormat>,
     pub(crate) audio: Vec<EnabledAudio>,
+    pub(crate) audio_disables: usize,
     pub(crate) opens: usize,
     pub(crate) starts: usize,
     pub(crate) closes: usize,
@@ -217,10 +218,6 @@ impl DeckLinkInput for MockInput {
         Ok(())
     }
 
-    fn start(&mut self, events: InputEventSink) -> Result<(), G2gError> {
-        self.start_with_timecode(TimecodeFormat::default(), events)
-    }
-
     fn enable_audio(
         &mut self,
         format: AudioFormat,
@@ -238,13 +235,18 @@ impl DeckLinkInput for MockInput {
         Ok(())
     }
 
-    fn start_with_timecode(
+    fn disable_audio(&mut self) -> Result<(), G2gError> {
+        self.log().audio_disables += 1;
+        Ok(())
+    }
+
+    fn start(
         &mut self,
-        format: TimecodeFormat,
+        timecode_format: TimecodeFormat,
         events: InputEventSink,
     ) -> Result<(), G2gError> {
         let mut log = self.log();
-        log.timecode_format = Some(format);
+        log.timecode_format = Some(timecode_format);
         log.events = Some(events);
         log.starts += 1;
         Ok(())

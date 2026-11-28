@@ -448,8 +448,8 @@ from CEA-708 CDP and CEA-608 S334-1A as `CaptionMeta`. `output-afd-bar`
 attaches `AfdBarMeta` from the shared `afd` parser, with the VANC line of each
 entry. Both properties default to false and work independently of `output-vanc`.
 `timecode-format` selects the SDK timecode to attach as `TimecodeMeta`, with
-`rp188any` selecting available RP188 timecode and preferring its full-rate
-ST 12-3 count. Legacy counts above 30 fps use the field mark. The metadata
+`rp188any` taking the first RP188 timecode in the SDK's order (HFRTC, VITC1,
+VITC2, LTC), so the full-rate ST 12-3 count wins. Legacy counts above 30 fps use the field mark. The metadata
 carries the current input frame rate and the SDK's drop-frame flag.
 
 `decklinkaudiosrc` uses the session of a `decklinkvideosrc` with the same
@@ -461,7 +461,11 @@ selects 2, 8 or 16, with 2 by default. With `connection=auto`, audio follows an
 explicit digital video connection as embedded audio or an analog video
 connection as analog audio. With both connections on automatic the board's
 settings apply. The video source's `drop-no-signal-frames` also drops audio
-packets flagged as having no signal.
+packets flagged as having no signal. An audio capture failure ends only the
+audio branch. When the audio source ends while video runs, the board's audio
+input is disabled, so a later audio source can take a different channel count.
+Enabling or disabling audio on a running board pauses, flushes and restarts the
+streams, the same steps as a mode restart. Latency follows the detected mode.
 
 Both sources offer the same board clock at `LiveSource` priority. The
 `DriftClock` receives hardware readings through a `DeviceClockOffset`. The
@@ -869,8 +873,12 @@ paths. NACK, RTX and FEC compose.
 configured dynamic payload type. It unwraps the primary and preserves its RTP
 header extensions. Redundant audio blocks of the primary's payload type fill
 pending jitter-buffer gaps when the surrounding primary timestamps place them
-on an exact constant-cadence sequence slot. Blocks with another encoding or
-an ambiguous sequence position are skipped. The codec is set through the
+on an exact constant-cadence sequence slot. Once two adjacent packets have
+arrived, their timestamp step must match that cadence, since Opus DTX keeps
+sequence numbers contiguous across a timestamp jump. Blocks with another
+encoding or an ambiguous sequence position are skipped. ULPFEC or FlexFEC
+wrapped in RED, as libwebrtc sends it, feeds the FEC decoder and holds its
+sequence slot without reaching the depayloader. The codec is set through the
 ordinary `encoding-name` or SDP configuration.
 
 `UdpSrc` stamps PTS as running time on the `ClockSync` the runner hands it: the

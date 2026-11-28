@@ -152,6 +152,25 @@ impl RedRecovery {
         }
     }
 
+    fn adjacent_steps(&self, primary: RtpHeader) -> impl Iterator<Item = u32> + '_ {
+        let same_stream = move |header: &RtpHeader| {
+            header.ssrc == primary.ssrc && header.payload_type == primary.payload_type
+        };
+        self.history
+            .iter()
+            .copied()
+            .filter(same_stream)
+            .flat_map(move |earlier| {
+                self.history
+                    .iter()
+                    .copied()
+                    .chain(core::iter::once(primary))
+                    .filter(same_stream)
+                    .filter(move |later| later.sequence == earlier.sequence.wrapping_add(1))
+                    .map(move |later| later.timestamp.wrapping_sub(earlier.timestamp))
+            })
+    }
+
     // RED carries timestamps but no sequence number for a redundant block. Use the
     // closest real packets bracketing it, and only repair an exact constant-cadence slot.
     fn sequence_for(&self, primary: RtpHeader, offset: u32) -> Option<u16> {
@@ -186,6 +205,11 @@ impl RedRecovery {
             return None;
         }
         let step = ticks / span;
+        // Opus DTX keeps sequence numbers contiguous across a timestamp jump.
+        let mut seen_steps = self.adjacent_steps(primary).peekable();
+        if seen_steps.peek().is_some() && !seen_steps.any(|seen| seen == step) {
+            return None;
+        }
         from_before
             .is_multiple_of(step)
             .then(|| before_seq.wrapping_add((from_before / step) as u16))
@@ -196,6 +220,36 @@ impl RedRecovery {
 mod tests {
     use super::*;
     use g2g_core::rtp::RtpHeaderExtension;
+
+    const OPUS_PT: u8 = 111;
+    const OPUS_FRAME_TICKS: u32 = 960;
+
+    fn opus(sequence: u16, timestamp: u32) -> RtpHeader {
+        RtpHeader {
+            payload_type: OPUS_PT,
+            marker: false,
+            sequence,
+            timestamp,
+            ssrc: 42,
+        }
+    }
+
+    #[test]
+    fn redundant_block_after_a_dtx_jump_gets_no_sequence_slot() {
+        let mut recovery = RedRecovery::default();
+        recovery.observe(opus(9, 0));
+        recovery.observe(opus(10, OPUS_FRAME_TICKS));
+        let block_offset = 2 * OPUS_FRAME_TICKS;
+        // 11 and 12 were lost after silence, at 4800 and 5760 ticks.
+        assert_eq!(
+            recovery.sequence_for(opus(13, 7 * OPUS_FRAME_TICKS), block_offset),
+            None
+        );
+        assert_eq!(
+            recovery.sequence_for(opus(13, 4 * OPUS_FRAME_TICKS), block_offset),
+            Some(11)
+        );
+    }
 
     #[test]
     fn unwrapping_preserves_primary_header_fields_and_removes_padding() {

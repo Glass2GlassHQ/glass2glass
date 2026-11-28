@@ -73,6 +73,7 @@ impl Dispatch {
                     Self::send(&self.audio, event);
                 }
             }
+            InputEvent::AudioFailed(_) => Self::send(&self.audio, event),
             InputEvent::Failed(ref error) => {
                 Self::send(&self.audio, InputEvent::Failed(error.clone()));
                 Self::send(&self.video, event);
@@ -87,6 +88,7 @@ struct InputState {
     board: Option<Box<dyn DeckLinkInput>>,
     requested_audio: Option<AudioSettings>,
     enabled_audio: Option<AudioSettings>,
+    detected_mode: Option<&'static DisplayMode>,
     first_hardware_ns: Option<u64>,
     anchor: CaptureAnchor,
     clock_offset: DeviceClockOffset,
@@ -163,7 +165,8 @@ impl SharedInput {
     }
 
     pub(crate) fn frame_period_ns(&self) -> u64 {
-        self.video.mode.frame_duration_ns()
+        let detected_mode = lock(&self.state).detected_mode;
+        detected_mode.unwrap_or(self.video.mode).frame_duration_ns()
     }
 
     pub(crate) fn set_drop_no_signal(&self, drop_no_signal: bool) {
@@ -238,7 +241,7 @@ impl SharedInput {
             board.enable_audio(audio.layout.format, audio.layout.channels, audio.connection)?;
         }
         let dispatch = Arc::clone(&self.dispatch);
-        board.start_with_timecode(
+        board.start(
             video.timecode_format,
             Box::new(move |event| lock(&dispatch).deliver(event)),
         )?;
@@ -254,13 +257,30 @@ impl SharedInput {
             *dispatch.sender(stream) = None;
             dispatch.video.is_none() && dispatch.audio.is_none()
         };
-        if stream == Stream::Audio {
-            state.requested_audio = None;
-        }
         if idle {
             // SDK teardown stops the callback. The dispatch lock must be free.
             *state = InputState::default();
+            return;
         }
+        if stream == Stream::Video {
+            return;
+        }
+        state.requested_audio = None;
+        if state.enabled_audio.is_none() {
+            return;
+        }
+        let Some(board) = state.board.as_mut() else {
+            return;
+        };
+        if let Err(error) = board.disable_audio() {
+            g2g_error!(
+                log_target(),
+                "device-number {} kept audio on after its audio source ended: {error:?}",
+                self.device_number
+            );
+            return;
+        }
+        state.enabled_audio = None;
     }
 
     fn stamp(
@@ -316,11 +336,14 @@ impl InputSubscription {
         mode: &'static DisplayMode,
         format: RawVideoFormat,
     ) -> Result<(), G2gError> {
-        lock(&self.input.state)
+        let mut state = lock(&self.input.state);
+        state
             .board
             .as_mut()
             .ok_or(G2gError::NotConfigured)?
-            .restart_video(mode, format)
+            .restart_video(mode, format)?;
+        state.detected_mode = Some(mode);
+        Ok(())
     }
 
     pub(crate) fn stamp(

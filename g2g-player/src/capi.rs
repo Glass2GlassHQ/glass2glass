@@ -6,6 +6,7 @@
 
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::ptr;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use crate::{
@@ -23,12 +24,18 @@ const POSITION: u32 = 2;
 const DURATION: u32 = 3;
 const EOF_REACHED: u32 = 4;
 
-/// Opaque handle. Serialize calls on the same handle.
+/// Opaque handle. One thread at a time waits for events.
 #[derive(Debug)]
 pub struct G2gPlayer {
     player: Player,
-    event_text: Option<CString>,
+    event_text: Mutex<Option<CString>>,
 }
+
+// g2g_player.h lets hosts call one player handle from several threads.
+const _: () = {
+    const fn assert_sync<T: Sync>() {}
+    assert_sync::<G2gPlayer>();
+};
 
 /// Per-load start position and pause override. `pause` is -1, 0 or 1.
 #[repr(C)]
@@ -81,7 +88,7 @@ pub extern "C" fn g2g_player_abi_version() -> u32 {
 pub extern "C" fn g2g_player_new() -> *mut G2gPlayer {
     Box::into_raw(Box::new(G2gPlayer {
         player: Player::new(),
-        event_text: None,
+        event_text: Mutex::new(None),
     }))
 }
 
@@ -144,7 +151,7 @@ fn load_options(options: Option<&G2gPlayerLoadOptions>) -> Option<LoadOptions> {
 /// # Safety
 /// `player` is null or a live handle, `source` is null or a C string, and
 /// `options` and `error` are null or point to valid readable and writable
-/// objects respectively. Calls for one player are serialized by the host.
+/// objects respectively.
 #[no_mangle]
 pub unsafe extern "C" fn g2g_player_load(
     player: *const G2gPlayer,
@@ -202,7 +209,7 @@ unsafe fn operation_result(
 /// Set the pause state. `paused` is 0 to play or 1 to pause.
 ///
 /// # Safety
-/// `player` is null or a live, serialized handle.
+/// `player` is null or a live handle.
 #[no_mangle]
 pub unsafe extern "C" fn g2g_player_set_paused(player: *const G2gPlayer, paused: u32) -> i32 {
     // SAFETY: the caller keeps the handle live for this call.
@@ -220,7 +227,7 @@ pub unsafe extern "C" fn g2g_player_set_paused(player: *const G2gPlayer, paused:
 /// Stop the current media and join its playback thread.
 ///
 /// # Safety
-/// `player` is null or a live, serialized handle.
+/// `player` is null or a live handle.
 #[no_mangle]
 pub unsafe extern "C" fn g2g_player_stop(player: *const G2gPlayer) -> i32 {
     // SAFETY: the caller keeps the handle live for this call.
@@ -234,7 +241,7 @@ pub unsafe extern "C" fn g2g_player_stop(player: *const G2gPlayer) -> i32 {
 /// Select the built-in audio route for subsequent loads. `discard` is 0 or 1.
 ///
 /// # Safety
-/// `player` is null or a live, serialized handle.
+/// `player` is null or a live handle.
 #[no_mangle]
 pub unsafe extern "C" fn g2g_player_set_discard_audio(
     player: *const G2gPlayer,
@@ -256,7 +263,7 @@ pub unsafe extern "C" fn g2g_player_set_discard_audio(
 /// Request a seek to a media position in nanoseconds.
 ///
 /// # Safety
-/// `player` is null or a live, serialized handle; `error` is null or writable.
+/// `player` is null or a live handle; `error` is null or writable.
 #[no_mangle]
 pub unsafe extern "C" fn g2g_player_seek(
     player: *const G2gPlayer,
@@ -305,7 +312,7 @@ fn scalar(change: PropertyChange) -> Option<(u32, G2gPlayerValue)> {
 /// Read one scalar property.
 ///
 /// # Safety
-/// `player` is null or a live, serialized handle; `out` is null or writable.
+/// `player` is null or a live handle; `out` is null or writable.
 #[no_mangle]
 pub unsafe extern "C" fn g2g_player_get_property(
     player: *const G2gPlayer,
@@ -329,7 +336,7 @@ pub unsafe extern "C" fn g2g_player_get_property(
 /// Enqueue a property's initial value and subsequent changes.
 ///
 /// # Safety
-/// `player` is null or a live, serialized handle.
+/// `player` is null or a live handle.
 #[no_mangle]
 pub unsafe extern "C" fn g2g_player_observe(player: *const G2gPlayer, kind: u32) -> i32 {
     // SAFETY: the caller keeps the handle live for this call.
@@ -343,21 +350,22 @@ pub unsafe extern "C" fn g2g_player_observe(player: *const G2gPlayer, kind: u32)
 /// Write the next event, returning 1 when written and 0 after a timeout.
 ///
 /// # Safety
-/// `player` is null or a live, serialized handle; `out` is null or writable.
+/// `player` is null or a live handle no other thread is waiting on; `out` is
+/// null or writable.
 #[no_mangle]
 pub unsafe extern "C" fn g2g_player_wait_event(
-    player: *mut G2gPlayer,
+    player: *const G2gPlayer,
     timeout_ns: u64,
     out: *mut G2gPlayerEvent,
 ) -> i32 {
-    // SAFETY: the caller keeps the handle live and exclusive for this call.
-    let Some(player) = (unsafe { player.as_mut() }) else {
+    // SAFETY: the caller keeps the handle live for this call.
+    let Some(player) = (unsafe { player.as_ref() }) else {
         return INVALID;
     };
     if out.is_null() {
         return INVALID;
     }
-    player.event_text = None;
+    *player.event_text.lock().expect("event text lock") = None;
     let Some(event) = player.player.wait_event(Duration::from_nanos(timeout_ns)) else {
         return 0;
     };
@@ -374,7 +382,8 @@ pub unsafe extern "C" fn g2g_player_wait_event(
                 EndFile::Eof => 1,
                 EndFile::Stop => 2,
                 EndFile::Error(message) => {
-                    result.text = player.event_text.insert(cstring(&message)).as_ptr();
+                    let mut event_text = player.event_text.lock().expect("event text lock");
+                    result.text = event_text.insert(cstring(&message)).as_ptr();
                     3
                 }
             };
@@ -399,17 +408,58 @@ pub unsafe extern "C" fn g2g_player_wait_event(
 /// Return 1 when the renderer needs a new draw, or 0 otherwise.
 ///
 /// # Safety
-/// `player` is null or a live, serialized handle.
+/// `player` is null or a live handle.
 #[no_mangle]
 pub unsafe extern "C" fn g2g_player_wants_redraw(player: *const G2gPlayer) -> i32 {
     // SAFETY: the caller keeps the handle live for this call.
     i32::from(unsafe { player.as_ref() }.is_some_and(|player| player.player.wants_redraw()))
 }
 
+/// Run on a playback thread whenever a new picture is ready to draw.
+pub type G2gPlayerUpdate = unsafe extern "C" fn(*mut c_void);
+
+#[derive(Debug)]
+struct UpdateCallback {
+    update: G2gPlayerUpdate,
+    user: *mut c_void,
+}
+
+// SAFETY: g2g_player.h requires the callback and user data to be usable from any thread.
+unsafe impl Send for UpdateCallback {}
+// SAFETY: as above, the callback may run on several threads.
+unsafe impl Sync for UpdateCallback {}
+
+impl UpdateCallback {
+    fn call(&self) {
+        // SAFETY: the host keeps the callback and user data usable until the player is freed.
+        unsafe { (self.update)(self.user) }
+    }
+}
+
+/// Replace the callback that runs whenever a new picture is ready to draw.
+///
+/// # Safety
+/// `player` is null or a live handle. `update` and `user` stay usable from any
+/// thread until the player is freed, and the callback never unwinds.
+#[no_mangle]
+pub unsafe extern "C" fn g2g_player_set_update_callback(
+    player: *const G2gPlayer,
+    update: Option<G2gPlayerUpdate>,
+    user: *mut c_void,
+) -> i32 {
+    // SAFETY: the caller keeps the handle live for this call.
+    let Some((player, update)) = (unsafe { player.as_ref() }).zip(update) else {
+        return INVALID;
+    };
+    let callback = UpdateCallback { update, user };
+    player.player.set_update_callback(move || callback.call());
+    OK
+}
+
 /// Create a renderer for the host GL context.
 ///
 /// # Safety
-/// `player` is null or a live, serialized handle. `get_proc` and `user` must
+/// `player` is null or a live handle. `get_proc` and `user` must
 /// remain usable until the renderer is freed. The callback must never unwind.
 #[no_mangle]
 pub unsafe extern "C" fn g2g_player_gl_new(

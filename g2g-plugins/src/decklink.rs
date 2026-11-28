@@ -980,6 +980,7 @@ pub enum InputEvent {
         format: Option<RawVideoFormat>,
     },
     Failed(G2gError),
+    AudioFailed(G2gError),
 }
 
 pub type InputEventSink = Box<dyn Fn(InputEvent) + Send + Sync>;
@@ -994,24 +995,16 @@ pub trait DeckLinkInput: Send {
     ) -> Result<(), G2gError>;
     fn enable_audio(
         &mut self,
-        _format: AudioFormat,
-        _channels: u8,
-        _connection: Option<AudioConnection>,
-    ) -> Result<(), G2gError> {
-        Err(G2gError::Hardware(HardwareError::Other))
-    }
-    fn start(&mut self, events: InputEventSink) -> Result<(), G2gError>;
-    /// Start capture with an explicit timecode selection.
-    fn start_with_timecode(
+        format: AudioFormat,
+        channels: u8,
+        connection: Option<AudioConnection>,
+    ) -> Result<(), G2gError>;
+    fn disable_audio(&mut self) -> Result<(), G2gError>;
+    fn start(
         &mut self,
-        format: TimecodeFormat,
+        timecode_format: TimecodeFormat,
         events: InputEventSink,
-    ) -> Result<(), G2gError> {
-        if format != TimecodeFormat::default() {
-            return Err(G2gError::Hardware(HardwareError::Other));
-        }
-        self.start(events)
-    }
+    ) -> Result<(), G2gError>;
     fn restart_video(
         &mut self,
         mode: &'static DisplayMode,
@@ -1062,7 +1055,7 @@ type FrameArrived = unsafe extern "C" fn(context: *mut c_void, frame: *const Raw
 type AudioArrived = unsafe extern "C" fn(context: *mut c_void, packet: *const RawInputAudio);
 type FormatChanged =
     unsafe extern "C" fn(context: *mut c_void, display_mode: u32, detected_signal_flags: u32);
-type CaptureFailed = unsafe extern "C" fn(context: *mut c_void, hresult: i32);
+type CaptureFailed = unsafe extern "C" fn(context: *mut c_void, hresult: i32, audio: bool);
 
 extern "C" {
     fn g2g_decklink_open_input(device_number: u32, opened: *mut *mut RawInput) -> i32;
@@ -1081,6 +1074,7 @@ extern "C" {
         channels: u32,
         connection: u32,
     ) -> i32;
+    fn g2g_decklink_disable_audio_input(handle: *mut RawInput) -> i32;
     fn g2g_decklink_start_input(
         handle: *mut RawInput,
         context: *mut c_void,
@@ -1159,7 +1153,9 @@ unsafe extern "C" fn audio_arrived(context: *mut c_void, packet: *const RawInput
         .filter(|&bytes| bytes <= isize::MAX as usize);
     let Some((bytes, hardware_time_ns)) = bytes.zip(u64::try_from(packet.hardware_time).ok())
     else {
-        events(InputEvent::Failed(G2gError::Hardware(HardwareError::Other)));
+        events(InputEvent::AudioFailed(G2gError::Hardware(
+            HardwareError::Other,
+        )));
         return;
     };
     // SAFETY: the SDK packet owns this many bytes of interleaved PCM during the callback.
@@ -1185,12 +1181,15 @@ unsafe extern "C" fn format_changed(
     });
 }
 
-unsafe extern "C" fn capture_failed(context: *mut c_void, hresult: i32) {
+unsafe extern "C" fn capture_failed(context: *mut c_void, hresult: i32, audio: bool) {
     // SAFETY: the context is the event sink SdkInput::start boxed, which outlives the callback
     let events = unsafe { &*(context as *const InputEventSink) };
-    events(InputEvent::Failed(G2gError::Hardware(
-        HardwareError::DeckLink(hresult),
-    )));
+    let error = G2gError::Hardware(HardwareError::DeckLink(hresult));
+    events(if audio {
+        InputEvent::AudioFailed(error)
+    } else {
+        InputEvent::Failed(error)
+    });
 }
 
 struct SdkInput {
@@ -1286,13 +1285,14 @@ impl DeckLinkInput for SdkInput {
         })
     }
 
-    fn start(&mut self, events: InputEventSink) -> Result<(), G2gError> {
-        self.start_with_timecode(TimecodeFormat::default(), events)
+    fn disable_audio(&mut self) -> Result<(), G2gError> {
+        // SAFETY: the handle is open for the life of `self`.
+        check(unsafe { g2g_decklink_disable_audio_input(self.raw()) })
     }
 
-    fn start_with_timecode(
+    fn start(
         &mut self,
-        format: TimecodeFormat,
+        timecode_format: TimecodeFormat,
         events: InputEventSink,
     ) -> Result<(), G2gError> {
         let events = Box::new(events);
@@ -1303,7 +1303,7 @@ impl DeckLinkInput for SdkInput {
                 self.raw(),
                 context,
                 TIME_SCALE,
-                format as u32,
+                timecode_format as u32,
                 frame_arrived,
                 audio_arrived,
                 format_changed,

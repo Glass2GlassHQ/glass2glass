@@ -663,16 +663,20 @@ impl SenderReceiveState {
         }
     }
 
-    fn push_media(&mut self, packet: MediaPacket<'_>, now: u64) -> SequenceContinuity {
-        let primary = packet.primary();
-        let continuity = self.jitter.push(&primary, now);
+    fn push_media(
+        &mut self,
+        packet: &MediaPacket<'_>,
+        primary: &[u8],
+        now: u64,
+    ) -> SequenceContinuity {
+        let continuity = self.jitter.push(primary, now);
         if let Some(recovery) = &mut self.red {
             if matches!(continuity, SequenceContinuity::Restarted { .. }) {
                 *recovery = RedRecovery::default();
             } else if let MediaPacket::Red(red) = packet {
-                recovery.repair(&red, &mut self.jitter, now);
+                recovery.repair(red, &mut self.jitter, now);
             }
-            if let Some(parsed) = RtpHeader::parse(&primary) {
+            if let Some(parsed) = RtpHeader::parse(primary) {
                 recovery.observe(parsed.header);
             }
         }
@@ -682,9 +686,31 @@ impl SenderReceiveState {
     fn push_repairs(&mut self, recovered: Vec<Vec<u8>>, red_pt: Option<u8>, now: u64) {
         for bytes in recovered {
             if let Some(packet) = MediaPacket::parse(&bytes, red_pt) {
-                self.push_media(packet, now);
+                let primary = packet.primary();
+                self.push_media(&packet, &primary, now);
             }
         }
+    }
+
+    fn push_repair(
+        &mut self,
+        cfg: &RtpRecvConfig,
+        packet: &[u8],
+        red_pt: Option<u8>,
+        now: u64,
+    ) -> bool {
+        let pt = packet[1] & 0x7F;
+        let repaired = if cfg.fec_pt == Some(pt) {
+            self.fec_decoder.push_fec(packet);
+            self.fec_decoder.take_recovered()
+        } else if cfg.flexfec_pt == Some(pt) {
+            self.flexfec_decoder.push_fec(packet);
+            self.flexfec_decoder.take_recovered()
+        } else {
+            return false;
+        };
+        self.push_repairs(repaired, red_pt, now);
+        true
     }
 }
 
@@ -791,6 +817,10 @@ pub(crate) struct RtpSocketOptions<'a> {
     pub(crate) red_pt: Option<u8>,
 }
 
+fn is_repair_payload_type(cfg: &RtpRecvConfig, payload_type: u8) -> bool {
+    cfg.fec_pt == Some(payload_type) || cfg.flexfec_pt == Some(payload_type)
+}
+
 /// Run the RTP receive loop on `socket` until `frame_limit` access units
 /// have been emitted (`u64::MAX` = run until a socket error or downstream
 /// shutdown, 0 = emit nothing), pushing each completed access unit downstream
@@ -841,6 +871,9 @@ pub(crate) async fn receive_rtp(
             if sender.jitter.stats().lost > lost {
                 lost = sender.jitter.stats().lost;
                 emitter.awaiting_keyframe = true;
+            }
+            if is_repair_payload_type(cfg, packet[1] & 0x7F) {
+                continue;
             }
             sender.capture_time.observe(&cfg.capture_time_ids, &packet);
             for au in sender.depay.depacketize(&packet) {
@@ -971,19 +1004,7 @@ pub(crate) async fn receive_rtp(
         // and remember the peer for feedback.
         if payload.len() >= 12 {
             let pt = payload[1] & 0x7F;
-            // ULPFEC repair packet: feed the decoder and inject any recovered
-            // media into the jitter buffer (no NAK round trip).
-            if cfg.fec_pt == Some(pt) {
-                sender.fec_decoder.push_fec(payload);
-                let repaired = sender.fec_decoder.take_recovered();
-                sender.push_repairs(repaired, red_pt, now);
-                continue;
-            }
-            // FlexFEC repair packet (RFC 8627): same, via its own decoder.
-            if cfg.flexfec_pt == Some(pt) {
-                sender.flexfec_decoder.push_fec(payload);
-                let repaired = sender.flexfec_decoder.take_recovered();
-                sender.push_repairs(repaired, red_pt, now);
+            if sender.push_repair(cfg, payload, red_pt, now) {
                 continue;
             }
             // RFC 4588: a packet on the RTX payload type carries an original
@@ -1024,7 +1045,13 @@ pub(crate) async fn receive_rtp(
                 sender.stats.on_rtp(media_ssrc, pkt_seq, rtp_ts, now);
             }
             peer = Some(from);
-            if let SequenceContinuity::Restarted { silence_ns } = sender.push_media(media, now) {
+            let primary = media.primary();
+            // libwebrtc sends ULPFEC inside RED on the media sequence numbers
+            let wrapped_repair = matches!(media, MediaPacket::Red(_))
+                && sender.push_repair(cfg, &primary, red_pt, now);
+            if let SequenceContinuity::Restarted { silence_ns } =
+                sender.push_media(&media, &primary, now)
+            {
                 let jitter =
                     core::mem::replace(&mut sender.jitter, RtpJitterBuffer::new(cfg.jitter));
                 sender = SenderReceiveState {
@@ -1036,13 +1063,13 @@ pub(crate) async fn receive_rtp(
             }
             // Record the packet for FEC and inject anything its arrival now lets
             // a buffered repair packet recover.
-            if cfg.fec_pt.is_some() {
-                sender.fec_decoder.push_media(pkt_seq, pkt);
+            if cfg.fec_pt.is_some() && !wrapped_repair {
+                sender.fec_decoder.push_media(pkt_seq, &primary);
                 let repaired = sender.fec_decoder.take_recovered();
                 sender.push_repairs(repaired, red_pt, now);
             }
-            if cfg.flexfec_pt.is_some() {
-                sender.flexfec_decoder.push_media(pkt_seq, pkt);
+            if cfg.flexfec_pt.is_some() && !wrapped_repair {
+                sender.flexfec_decoder.push_media(pkt_seq, &primary);
                 let repaired = sender.flexfec_decoder.take_recovered();
                 sender.push_repairs(repaired, red_pt, now);
             }

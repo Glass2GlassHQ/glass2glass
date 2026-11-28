@@ -592,9 +592,9 @@ pub struct FfmpegVideoDec {
     /// on a multi-GPU host may not be the intended GPU. Ignored by the other
     /// backends.
     vaapi_device: Option<String>,
-    /// CUDA device ordinal the `NvdecCuda` hwdevice is created on, and the
-    /// ordinal every emitted `OwnedCudaBuffer` carries. Read when the decoder
-    /// opens. Ignored by the other backends.
+    /// CUDA device ordinal the NVDEC backends open, and the ordinal every
+    /// emitted `OwnedCudaBuffer` carries. Read when the decoder opens.
+    /// Ignored by the other backends.
     cuda_device_id: i32,
     /// Codec resolved at `configure_pipeline`; the libavcodec decoder is opened
     /// lazily on the first access unit so its parameter sets can seed the decoder
@@ -815,10 +815,10 @@ impl FfmpegVideoDec {
         self.vaapi_device.as_deref()
     }
 
-    /// Pin the CUDA device the `Backend::NvdecCuda` hwdevice opens, on a host
-    /// with more than one NVIDIA GPU. Also the `cuda-device-id` property; read
-    /// when the decoder opens (on the first access unit), and the ordinal every
-    /// emitted frame carries. Only consulted by the `NvdecCuda` backend.
+    /// Pin the CUDA device the NVDEC backends open, on a host with more than
+    /// one NVIDIA GPU. Also the `cuda-device-id` property; read when the
+    /// decoder opens (on the first access unit), and the ordinal every
+    /// emitted frame carries.
     pub fn with_cuda_device_id(mut self, ordinal: i32) -> Self {
         self.cuda_device_id = ordinal;
         self
@@ -1393,6 +1393,8 @@ impl FfmpegVideoDec {
                 let v = alloc::format!("{n}");
                 opts.set("surfaces", &v);
             }
+            // cuvid's `gpu` option names a CUDA device by its ordinal in decimal.
+            opts.set("gpu", &alloc::format!("{}", self.cuda_device_id));
         }
 
         // NvdecCuda: create a CUDA hwdevice, hand the generic h264 decoder a
@@ -1560,9 +1562,7 @@ impl AsyncElement for FfmpegVideoDec {
 
     fn gpu_device(&self) -> Option<g2g_core::memory::GpuDevice> {
         let ordinal = match self.backend {
-            Backend::NvdecCuda => self.cuda_device_id,
-            // The standalone CUVID decoder opens FFmpeg's default CUDA device.
-            Backend::NvdecCuvid => crate::cudadeviceid::DEFAULT_CUDA_DEVICE_ID,
+            Backend::NvdecCuda | Backend::NvdecCuvid => self.cuda_device_id,
             Backend::Software | Backend::Vaapi => return None,
         };
         Some(crate::cudadeviceid::cuda_gpu_device(ordinal))
@@ -4031,7 +4031,7 @@ mod tests {
         for (backend, ordinal) in [
             ("software", None),
             ("nvdec-cuda", Some(3)),
-            ("nvdec-cuvid", Some(0)),
+            ("nvdec-cuvid", Some(3)),
             ("vaapi", None),
         ] {
             dec.set_property("backend", PropValue::Str(backend.into()))
