@@ -738,6 +738,8 @@ pub mod st2110jxsrtp;
 // Gated to the ingest features that supply tokio (its UDP transport).
 #[cfg(any(feature = "udp-ingress", feature = "rtsp-server"))]
 pub mod rtprecv;
+#[cfg(any(feature = "udp-ingress", feature = "rtsp-server"))]
+mod rtpred;
 // Batched UDP receive (recvmmsg, GRO, kernel timestamps) under the RTP ingest loop and udpsrc.
 #[cfg(any(feature = "udp-ingress", feature = "rtsp-server"))]
 mod udprecv;

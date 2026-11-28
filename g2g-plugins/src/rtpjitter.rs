@@ -314,6 +314,17 @@ impl RtpJitterBuffer {
         out
     }
 
+    #[cfg(any(feature = "udp-ingress", feature = "rtsp-server"))]
+    pub(crate) fn is_missing(&self, sequence: u16) -> bool {
+        let Some(next) = self.next else { return false };
+        let Some((&last, _)) = self.packets.last_key_value() else {
+            return false;
+        };
+        let mut extender = self.sequence_extender;
+        let ext = extender.extend(sequence);
+        (next..last).contains(&ext) && !self.packets.contains_key(&ext)
+    }
+
     /// Nanoseconds until [`pop`](Self::pop) would next release a packet without
     /// any new arrival: `Some(0)` if one is ready now, `Some(delay)` if the head
     /// is waiting on a deadline, `None` if the buffer is empty (block on the

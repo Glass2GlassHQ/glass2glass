@@ -134,6 +134,7 @@ fn cuda_upload_cuda_device_id_round_trips() {
     );
     upload.set_property(PROP, PropValue::Int(2)).unwrap();
     assert_eq!(upload.get_property(PROP), Some(PropValue::Int(2)));
+    assert_eq!(upload.gpu_device().map(|device| device.ordinal), Some(2));
     assert_eq!(
         CudaUpload::new().with_cuda_device_id(1).get_property(PROP),
         Some(PropValue::Int(1))

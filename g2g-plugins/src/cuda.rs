@@ -51,7 +51,8 @@ use g2g_core::{
 use crate::cuda_driver_ffi as ffi;
 use crate::cuda_driver_ffi::check;
 use crate::cudadeviceid::{
-    get_cuda_device_id, set_cuda_device_id, CUDA_DEVICE_ID_PROP, DEFAULT_CUDA_DEVICE_ID,
+    cuda_gpu_device, get_cuda_device_id, set_cuda_device_id, CUDA_DEVICE_ID_PROP,
+    DEFAULT_CUDA_DEVICE_ID,
 };
 use crate::gpurelease::{release_after, GpuFence};
 use crate::pinnedframes::PinnedAllocation;
@@ -432,6 +433,14 @@ impl AsyncElement for CudaDownload {
         = Pin<Box<dyn Future<Output = Result<(), G2gError>> + 'a>>
     where
         Self: 'a;
+
+    fn gpu_device(&self) -> Option<GpuDevice> {
+        // The frame chooses the device, so there is no placement constraint before a copy.
+        self.to_host
+            .gpu
+            .as_ref()
+            .map(|gpu| cuda_gpu_device(gpu.device.ordinal))
+    }
 
     fn metadata(&self) -> ElementMetadata {
         ElementMetadata::new(
@@ -814,6 +823,10 @@ impl AsyncElement for CudaUpload {
         = Pin<Box<dyn Future<Output = Result<(), G2gError>> + 'a>>
     where
         Self: 'a;
+
+    fn gpu_device(&self) -> Option<GpuDevice> {
+        Some(cuda_gpu_device(self.cuda_device_id))
+    }
 
     fn metadata(&self) -> ElementMetadata {
         ElementMetadata::new(
@@ -1412,9 +1425,11 @@ mod tests {
         let on_gpu = run_one(&mut upload, MemoryDomain::System(pinned));
         let mut download = CudaDownload::new();
         download.configure_pipeline(&caps).unwrap();
+        assert_eq!(download.gpu_device(), None);
         let back = run_one(&mut download, on_gpu);
 
         assert_eq!(back.as_system_slice(), Some(bytes.as_slice()));
+        assert_eq!(download.gpu_device(), upload.gpu_device());
         let allocations = upload
             .pinned
             .get()
@@ -1442,6 +1457,7 @@ mod tests {
     #[test]
     fn caps_constraint_is_identity_nv12() {
         let d = CudaDownload::new();
+        assert_eq!(d.gpu_device(), None);
         let CapsConstraint::Identity(set) = d.caps_constraint_as_transform() else {
             panic!("expected Identity");
         };

@@ -55,7 +55,7 @@ use crate::rtpcapturetime::{
 };
 use crate::rtpdepay::RtpEncoding;
 use crate::rtpjitter::JitterConfig;
-use crate::rtprecv::{RtcpSocket, RtpRecvConfig, SessionTimeline, TrackTimeline};
+use crate::rtprecv::{RtcpSocket, RtpRecvConfig, RtpSocketOptions, SessionTimeline, TrackTimeline};
 use crate::sdp::{SdpMedia, OPUS_CLOCK_HZ, OPUS_RTPMAP_CHANNELS};
 use crate::udprecv::{IdleReport, UdpReceiveConfig, UdpReceiver, MAX_DATAGRAM};
 use crate::udpsocket::{bind_udp_socket, unspecified_address, MulticastJoin, UdpBind};
@@ -125,6 +125,7 @@ pub struct UdpSrc {
     /// the shared-path config handed to [`crate::rtprecv::receive_rtp`]. Its
     /// `encoding` is the payload format this source depayloads.
     recv: RtpRecvConfig,
+    red_pt: Option<u8>,
     /// The `sdp` property as set (inline text or a file path), kept only so the
     /// property reads back; its effect is already folded into the fields above.
     sdp: Option<String>,
@@ -164,6 +165,7 @@ impl UdpSrc {
             fps: DEFAULT_FPS,
             frame_limit: u64::MAX,
             recv: RtpRecvConfig::default(),
+            red_pt: None,
             sdp: None,
             std_socket: None,
             rtcp_port: RtcpPort::AfterRtp,
@@ -342,6 +344,13 @@ impl UdpSrc {
         self
     }
 
+    /// Unwrap RFC 2198 RED at dynamic RTP payload type `payload_type` (0 disables RED).
+    /// A redundant block of the primary's type can fill a gap in an audio stream.
+    pub fn with_red(mut self, payload_type: u8) -> Self {
+        self.red_pt = (payload_type != 0).then_some(payload_type);
+        self
+    }
+
     /// The port actually bound, once a socket exists (ephemeral-port lookup).
     pub fn local_port(&self) -> Option<u16> {
         self.std_socket
@@ -393,7 +402,7 @@ impl UdpSrc {
     fn is_rtp_only(&self, name: &str) -> bool {
         matches!(
             name,
-            "sdp" | "width" | "height" | "encoding-name" | "rtcp-port"
+            "sdp" | "width" | "height" | "encoding-name" | "rtcp-port" | "red-payload-type"
         ) || crate::rtprecv::get_recv_prop(&self.recv, name).is_some()
             || get_capture_time_prop(&self.recv.capture_time_ids, name).is_some()
     }
@@ -537,6 +546,15 @@ impl SourceLoop for UdpSrc {
     }
 
     fn configure_pipeline(&mut self, _absolute_caps: &Caps) -> Result<ConfigureOutcome, G2gError> {
+        if self.red_pt.is_some_and(|pt| {
+            self.bytestream.is_some()
+                || !(96..=127).contains(&pt)
+                || self.recv.fec_pt == Some(pt)
+                || self.recv.flexfec_pt == Some(pt)
+                || self.recv.rtx.is_some_and(|(rtx, _)| rtx == pt)
+        }) {
+            return Err(G2gError::CapsMismatch);
+        }
         self.udp.source_filter = resolve_source_filter(&self.source_filter)?;
         if self.std_socket.is_none() {
             self.std_socket = Some(self.bind_socket(self.bind.port())?);
@@ -684,6 +702,13 @@ impl SourceLoop for UdpSrc {
             )
             .with_default("0")
             .with_range("0", "127"),
+            PropertySpec::new(
+                "red-payload-type",
+                PropKind::Uint,
+                "RFC 2198 RED wrapper payload type (96..127, 0 = off)",
+            )
+            .with_default("0")
+            .with_range("0", "127"),
             crate::rtprecv::WAIT_FOR_KEYFRAME_PROPERTY,
             crate::rtprecv::REQUEST_KEYFRAME_PROPERTY,
             PropertySpec::new(
@@ -827,6 +852,15 @@ impl SourceLoop for UdpSrc {
                 self.recv.encoding = RtpEncoding::from_name(text).ok_or(PropError::Value)?;
                 Ok(())
             }
+            "red-payload-type" => {
+                let pt = value.as_uint().ok_or(PropError::Type)?;
+                self.red_pt = match pt {
+                    0 => None,
+                    96..=127 => Some(pt as u8),
+                    _ => return Err(PropError::Value),
+                };
+                Ok(())
+            }
             "rtcp-port" => {
                 let port = value.as_uint().ok_or(PropError::Type)?;
                 self.rtcp_port = match u16::try_from(port).map_err(|_| PropError::Value)? {
@@ -924,6 +958,7 @@ impl SourceLoop for UdpSrc {
             return Some(v);
         }
         match name {
+            "red-payload-type" => Some(PropValue::Uint(u64::from(self.red_pt.unwrap_or(0)))),
             "rtcp-port" => Some(PropValue::Uint(match self.rtcp_port {
                 RtcpPort::AfterRtp => u64::from(self.bind.port()) + 1,
                 RtcpPort::Muxed => 0,
@@ -1027,10 +1062,13 @@ impl SourceLoop for UdpSrc {
             });
             crate::rtprecv::receive_rtp(
                 &mut receiver,
-                rtcp_socket.as_ref().map(|socket| RtcpSocket {
-                    socket,
-                    activity: None,
-                }),
+                RtpSocketOptions {
+                    rtcp: rtcp_socket.as_ref().map(|socket| RtcpSocket {
+                        socket,
+                        activity: None,
+                    }),
+                    red_pt: self.red_pt,
+                },
                 &recv,
                 self.frame_limit,
                 0,

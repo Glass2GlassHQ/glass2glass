@@ -66,9 +66,7 @@ use crate::inputstamp::{InputStamp, PendingInputStamps};
 use crate::vp9parse::{frame_header, superframe_frames, Vp9FrameKind};
 use g2g_core::g2g_error;
 use g2g_core::log::{short_type_name, Target};
-use g2g_core::memory::{
-    CudaKeepAlive, DomainSet, GpuDevice, GpuVendor, MemoryDomainKind, OwnedCudaBuffer,
-};
+use g2g_core::memory::{CudaKeepAlive, DomainSet, GpuDevice, MemoryDomainKind, OwnedCudaBuffer};
 use g2g_core::{
     AllocationParams, AsyncElement, Caps, CapsConstraint, CapsSet, ConfigureOutcome, Dim,
     ElementMetadata, G2gError, HardwareError, MemoryDomain, OutputSink, PadTemplate, PadTemplates,
@@ -1752,10 +1750,7 @@ impl AsyncElement for NvDec {
     }
 
     fn gpu_device(&self) -> Option<GpuDevice> {
-        Some(GpuDevice {
-            vendor: GpuVendor::Nvidia,
-            ordinal: self.device_ordinal(),
-        })
+        Some(crate::cudadeviceid::cuda_gpu_device(self.device_ordinal()))
     }
 
     /// Receive the (possibly tee-joined) downstream allocation proposal and settle

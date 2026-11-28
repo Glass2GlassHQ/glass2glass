@@ -33,7 +33,8 @@ use crate::filesink::io_err;
 use crate::rtcp::SenderClock;
 use crate::rtpdepay::{RtpDepayloader, RtpEncoding};
 use crate::rtprecv::{
-    AccessUnitEmitter, CaptureTimeLatch, RtcpSocket, RtpRecvConfig, SessionTimeline, TrackTimeline,
+    AccessUnitEmitter, CaptureTimeLatch, RtcpSocket, RtpRecvConfig, RtpSocketOptions,
+    SessionTimeline, TrackTimeline,
 };
 use crate::rtspserver::{
     interleaved_frame, RtspEvent, RtspRequest, RtspResponder, TrackTransport,
@@ -558,10 +559,13 @@ async fn receive_udp_track(
     let mut receiver = UdpReceiver::new(rtp_socket, UdpReceiveConfig::default()).map_err(io_err)?;
     crate::rtprecv::receive_rtp(
         &mut receiver,
-        Some(RtcpSocket {
-            socket: &rtcp_socket,
-            activity: Some(activity),
-        }),
+        RtpSocketOptions {
+            rtcp: Some(RtcpSocket {
+                socket: &rtcp_socket,
+                activity: Some(activity),
+            }),
+            ..RtpSocketOptions::default()
+        },
         cfg,
         frame_limit,
         seq_base,

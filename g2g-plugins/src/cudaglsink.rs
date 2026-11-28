@@ -71,7 +71,7 @@ use smithay_client_toolkit::reexports::calloop::channel::{channel, Sender as Cal
 
 use crate::worker_ready::Handshake;
 use g2g_core::element::{PresentationStats, QosMessage};
-use g2g_core::memory::OwnedCudaBuffer;
+use g2g_core::memory::{GpuDevice, OwnedCudaBuffer};
 use g2g_core::metrics::{monotonic_ns, LatencyHistogram, LatencySnapshot};
 use g2g_core::{
     AllocationParams, AsyncElement, BusHandle, Caps, CapsConstraint, CapsSet, ClockCandidate,
@@ -84,7 +84,8 @@ use g2g_core::{
 use crate::clock::wait_to_present;
 use crate::cuda::nv12_byte_size;
 use crate::cudadeviceid::{
-    get_cuda_device_id, set_cuda_device_id, CUDA_DEVICE_ID_PROP, DEFAULT_CUDA_DEVICE_ID,
+    cuda_gpu_device, get_cuda_device_id, set_cuda_device_id, CUDA_DEVICE_ID_PROP,
+    DEFAULT_CUDA_DEVICE_ID,
 };
 use crate::display_aspect::{FORCE_ASPECT_RATIO_NAME, FORCE_ASPECT_RATIO_PROPERTY};
 use crate::glnv12::{GlMode, GlState};
@@ -253,6 +254,10 @@ impl AsyncElement for CudaGlSink {
         = Pin<Box<dyn Future<Output = Result<(), G2gError>> + 'a>>
     where
         Self: 'a;
+
+    fn gpu_device(&self) -> Option<GpuDevice> {
+        Some(cuda_gpu_device(self.cuda_device_id))
+    }
 
     fn provide_clock(&self) -> Option<ClockCandidate> {
         Some(ClockCandidate::new(
@@ -623,6 +628,7 @@ mod tests {
         let mut sink = CudaGlSink::new();
         sink.set_property("cuda-device-id", PropValue::Int(1))
             .expect("settable before the window opens");
+        assert_eq!(sink.gpu_device().map(|device| device.ordinal), Some(1));
         assert_eq!(
             sink.process(cuda_frame(0), &mut NullSink).await.err(),
             Some(G2gError::UnsupportedDomain)

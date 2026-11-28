@@ -199,8 +199,6 @@ libraries installed.
   - H.264 custom scaling matrices on `VulkanVideoDec` and `d3d12h264dec`.
   - AV1 and VP9 on `mediacodecdec`.
   - HEVC 4:4:4 and 12-bit on `nvdec`.
-- **RTP receive:**
-  - RED (RFC 2198) receive.
 - **RTSP:**
   - retina joins an absolute `a=control:/path` onto the base URL. Report it
     upstream.
@@ -218,8 +216,7 @@ libraries installed.
   peer copy against staging through the host).
 - Peer copies between two GPUs of one vendor (`hipMemcpyPeerAsync`,
   `cuMemcpyPeerAsync`), validated on a two-GPU host.
-- Report `gpu_device()` from the other CUDA elements (`cudaupload`,
-  `cudadownload`, `cudaglsink`, `ffmpegdec` on NVDEC) and the wgpu elements.
+- Report `gpu_device()` from `ffmpegdec` on NVDEC and the wgpu elements.
 - Placement: time `nvdec`'s decode engine in `--profile` (a CUDA counterpart of
   `HipSync` after it), charge copies on a discrete GPU to its copy engines apart
   from its compute, and account for the host memory contention that makes a

@@ -803,7 +803,7 @@ loop drops a pending read at every jitter or report deadline. Raw mode
 keeps one buffer per datagram unless `preserve-packetization=false`, which joins
 each read batch into one buffer. `udpsrc2` is an alias for `udpsrc`.
 
-### Jitter buffer, RTCP, NACK, RTX and FEC
+### Jitter buffer, RTCP, NACK, RTX, FEC and RED
 
 Between the socket and the depayloader sits a sans-IO jitter buffer
 (`rtpjitter.rs`, `RtpJitterBuffer`). It orders packets by an extended sequence
@@ -848,6 +848,14 @@ repair packet (`with_fec`), and the receiver reconstructs a single per-group
 loss from the repair plus the survivors and injects it into the jitter buffer.
 That costs no round trip, which is the better fit for one-way or high-RTT
 paths. NACK, RTX and FEC compose.
+
+`udpsrc encoding-name=OPUS red-payload-type=116` receives RFC 2198 RED on the
+configured dynamic payload type. It unwraps the primary and preserves its RTP
+header extensions. Redundant audio blocks of the primary's payload type fill
+pending jitter-buffer gaps when the surrounding primary timestamps place them
+on an exact constant-cadence sequence slot. Blocks with another encoding or
+an ambiguous sequence position are skipped. The codec is set through the
+ordinary `encoding-name` or SDP configuration.
 
 `UdpSrc` stamps PTS as running time on the `ClockSync` the runner hands it: the
 frame's local instant minus the base time, so several `udpsrc` elements share
