@@ -103,6 +103,7 @@ use std::future::Future;
 use std::io::{IsTerminal, Write};
 use std::path::Path;
 use std::process;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::task::Poll;
 use std::time::{Duration, Instant};
@@ -145,6 +146,20 @@ const LINK_CAPACITY: usize = 4;
 const BUS_DEPTH: usize = 64;
 const NANOS_PER_MILLISECOND: f64 = 1.0e6;
 const STATUS_INTERVAL: Duration = Duration::from_secs(1);
+static STATUS_LINE_SHOWN: AtomicBool = AtomicBool::new(false);
+
+#[derive(Debug)]
+struct StatusLineLogSink;
+
+impl g2g_core::log::LogSink for StatusLineLogSink {
+    fn emit(&self, record: &g2g_core::log::LogRecord<'_>) {
+        if STATUS_LINE_SHOWN.swap(false, Ordering::Relaxed) {
+            // ESC [ K erases the rest of the terminal line
+            eprint!("\r\x1b[K");
+        }
+        g2g_core::log::StderrSink.emit(record);
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 enum ArmThreads {
@@ -640,6 +655,7 @@ fn launch() {
     // Honor G2G_DEBUG (the GST_DEBUG analog): install the stderr log sink and
     // apply the category thresholds before the pipeline runs.
     g2g_core::log::init_from_env();
+    g2g_core::log::set_sink(Box::new(StatusLineLogSink));
 
     let (opts, tokens) = parse_opts(std::env::args().skip(1));
     if opts.help {
@@ -930,7 +946,6 @@ fn launch() {
         // liveness heartbeat once a second so a long-running (e.g. forever, the
         // default `videotestsrc`) pipeline does not look hung. A pipeline shorter
         // than a second stays quiet.
-        let mut printed_status = false;
         let mut failed: Option<String> = None;
         let mut links_printed = !opts.verbose;
         let topology = opts.verbose.then(|| topology_lines(&graph));
@@ -1024,7 +1039,7 @@ fn launch() {
                             started.elapsed().as_secs_f64()
                         );
                         let _ = std::io::stderr().flush();
-                        printed_status = true;
+                        STATUS_LINE_SHOWN.store(true, Ordering::Relaxed);
                     }
                 }
                 let polled = run.as_mut().poll(cx);
@@ -1045,7 +1060,7 @@ fn launch() {
                 if let Some(SeekOutcome::Refused(refusal)) =
                     seek_ticket.as_ref().and_then(SeekTicket::outcome)
                 {
-                    if printed_status {
+                    if STATUS_LINE_SHOWN.swap(false, Ordering::Relaxed) {
                         eprintln!();
                     }
                     eprintln!("pipeline error: the pipeline refused the seek: {refusal}");
@@ -1055,7 +1070,7 @@ fn launch() {
             })
             .await
         });
-        if printed_status {
+        if STATUS_LINE_SHOWN.swap(false, Ordering::Relaxed) {
             eprintln!(); // move off the \r status line before the summary
         }
         if let Some(trace) = trace {

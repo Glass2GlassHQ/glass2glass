@@ -6,6 +6,7 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M2651: Closing a `waylandsink` window ends the run cleanly, and `g2g-launch` logs start on their own line.
 - M2650: `st2110videosrc` rejects `serial-device` combined with `redundant`.
 - M2649: The ESP32-S3 Wi-Fi and USB camera demos share a preview launcher.
 - M2648: The ESP32-S3 sends detection boxes as RTP metadata over USB and Wi-Fi.

@@ -8,8 +8,11 @@
 //! called [`Handshake::notify`], so a failed setup surfaces before the first
 //! frame instead of racing it.
 
+use core::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::time::Duration;
+
+use g2g_core::{G2gError, HardwareError};
 
 #[derive(Debug)]
 pub(crate) struct Handshake {
@@ -38,6 +41,14 @@ impl Handshake {
             .wait_timeout_while(guard, timeout, |notified| !*notified)
             .unwrap();
         *guard
+    }
+}
+
+pub(crate) fn worker_gone(window_closed: &AtomicBool) -> G2gError {
+    if window_closed.load(Ordering::Acquire) {
+        G2gError::WindowClosed
+    } else {
+        G2gError::Hardware(HardwareError::Other)
     }
 }
 

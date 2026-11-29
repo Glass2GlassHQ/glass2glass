@@ -71,7 +71,7 @@ use crate::videoflip::frame_orientation;
 use crate::win32window::{
     client_size, create_swapchain_child, create_window, pump_messages, resize_client,
 };
-use crate::worker_ready::Handshake;
+use crate::worker_ready::{worker_gone, Handshake};
 use g2g_core::element::{PresentationStats, QosMessage};
 use g2g_core::frame::Frame;
 use g2g_core::memory::{DomainSet, MemoryDomainKind, SystemSlice};
@@ -201,14 +201,6 @@ impl D3D11Sink {
     /// Frames dropped by QoS late-drop (past their deadline beyond the bound).
     pub fn late_dropped(&self) -> u64 {
         self.pacer.late_dropped()
-    }
-
-    fn worker_gone_error(&self) -> G2gError {
-        if self.window_closed.load(Ordering::Acquire) {
-            G2gError::WindowClosed
-        } else {
-            G2gError::Hardware(HardwareError::Other)
-        }
     }
 
     pub fn frames_presented(&self) -> u64 {
@@ -456,8 +448,8 @@ impl AsyncElement for D3D11Sink {
                         force_aspect: self.force_aspect,
                         ack: ack_tx,
                     })
-                    .map_err(|_| self.worker_gone_error())?;
-                    ack_rx.await.map_err(|_| self.worker_gone_error())?;
+                    .map_err(|_| worker_gone(&self.window_closed))?;
+                    ack_rx.await.map_err(|_| worker_gone(&self.window_closed))?;
                     Ok(())
                 }
                 PipelinePacket::CapsChanged(_) => Ok(()),

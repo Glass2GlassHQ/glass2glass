@@ -5,7 +5,7 @@
 use core::future::Future;
 use core::num::NonZeroU32;
 use core::pin::Pin;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -82,7 +82,7 @@ use crate::paddedrows::dmabuf_plane_layout;
 use crate::pixel::{carries_yuv, even_dims_required, frame_byte_size, row_bytes};
 use crate::videoflip::frame_orientation;
 use crate::videofx::any_geometry;
-use crate::worker_ready::Handshake;
+use crate::worker_ready::{worker_gone, Handshake};
 #[cfg(feature = "metadata")]
 use crate::{
     drmcard::{draw_composition, same_composition, Card, DEFAULT_CARD},
@@ -238,6 +238,7 @@ pub struct WaylandSink {
     frames_dropped: Arc<AtomicU64>,
     last_frame_callback_ns: Arc<AtomicU64>,
     present_delay_ns: Arc<AtomicU64>,
+    window_closed: Arc<AtomicBool>,
     pacing: PacingPolicy,
     pacer: PresentationPacer,
     deadline_errors: Arc<std::sync::Mutex<DeadlineErrors>>,
@@ -291,6 +292,7 @@ impl WaylandSink {
             frames_dropped: Arc::new(AtomicU64::new(0)),
             last_frame_callback_ns: Arc::new(AtomicU64::new(0)),
             present_delay_ns: Arc::new(AtomicU64::new(0)),
+            window_closed: Arc::new(AtomicBool::new(false)),
             pacing: PacingPolicy::default(),
             pacer: PresentationPacer::for_video_sink(),
             deadline_errors: Arc::new(std::sync::Mutex::new(DeadlineErrors::default())),
@@ -680,7 +682,7 @@ impl AsyncElement for WaylandSink {
                 Some(shown) if shown.format == picture.format => {
                     let tx = self.cmd_tx.as_ref().ok_or(G2gError::NotConfigured)?;
                     tx.send(WorkerCmd::Resize(picture))
-                        .map_err(|_| G2gError::Hardware(HardwareError::Other))?;
+                        .map_err(|_| worker_gone(&self.window_closed))?;
                     self.picture = Some(picture);
                     return Ok(ConfigureOutcome::Accepted);
                 }
@@ -698,6 +700,7 @@ impl AsyncElement for WaylandSink {
         let last_frame_callback_ns = Arc::clone(&self.last_frame_callback_ns);
         self.present_delay_ns.store(0, Ordering::Relaxed);
         let present_delay_ns = Arc::clone(&self.present_delay_ns);
+        let window_closed = Arc::clone(&self.window_closed);
         let title = self.title.clone();
         let app_id = self.app_id.clone();
         let fullscreen = self.fullscreen;
@@ -728,6 +731,7 @@ impl AsyncElement for WaylandSink {
                     deadline_errors,
                     last_frame_callback_ns,
                     present_delay_ns,
+                    window_closed,
                     ready_for_worker,
                 ) {
                     std::eprintln!("g2g-waylandsink worker error: {e:?}");
@@ -939,7 +943,7 @@ impl AsyncElement for WaylandSink {
                         #[cfg(feature = "metadata")]
                         overlay,
                     }))
-                    .map_err(|_| G2gError::Hardware(HardwareError::Other))?;
+                    .map_err(|_| worker_gone(&self.window_closed))?;
                     match self.pacing {
                         PacingPolicy::Block => {
                             let silence =
@@ -950,8 +954,9 @@ impl AsyncElement for WaylandSink {
                                 < FRAME_CALLBACK_SILENCE_NS
                             {
                                 match tokio::time::timeout(silence, ack_rx).await {
-                                    Ok(acked) => acked
-                                        .map_err(|_| G2gError::Hardware(HardwareError::Other))?,
+                                    Ok(acked) => {
+                                        acked.map_err(|_| worker_gone(&self.window_closed))?
+                                    }
                                     Err(_) => g2g_core::g2g_log!(
                                         self,
                                         "frame callback overdue, presenting unthrottled"
@@ -1058,6 +1063,7 @@ struct WorkerState {
     configured: bool,
     closing: bool,
     exit: bool,
+    window_closed: Arc<AtomicBool>,
     ready: Option<Arc<Handshake>>,
     presented: Arc<AtomicU64>,
     dropped: Arc<AtomicU64>,
@@ -1099,6 +1105,7 @@ fn worker_main(
     deadline_errors: Arc<std::sync::Mutex<DeadlineErrors>>,
     last_frame_callback_ns: Arc<AtomicU64>,
     present_delay_ns: Arc<AtomicU64>,
+    window_closed: Arc<AtomicBool>,
     ready: Arc<Handshake>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let (width, height) = (picture.width, picture.height);
@@ -1212,6 +1219,7 @@ fn worker_main(
         configured: false,
         closing: false,
         exit: false,
+        window_closed,
         ready: Some(ready),
         presented,
         dropped,
@@ -1655,6 +1663,7 @@ impl CompositorHandler for WorkerState {
 
 impl WindowHandler for WorkerState {
     fn request_close(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &Window) {
+        self.window_closed.store(true, Ordering::Release);
         self.exit = true;
     }
 

@@ -7,12 +7,12 @@ use std::sync::Arc;
 
 use alloc::string::String;
 
-use crate::worker_ready::Handshake;
+use crate::worker_ready::{worker_gone, Handshake};
 use g2g_core::log::Target;
 use g2g_core::metrics::{monotonic_ns, LatencyHistogram};
 #[cfg(feature = "wgpu-present")]
 use g2g_core::Caps;
-use g2g_core::{G2gError, HardwareError};
+use g2g_core::G2gError;
 
 pub(crate) enum WorkerCmd<F> {
     Frame {
@@ -142,14 +142,6 @@ pub(crate) async fn present_on_worker<F>(
         return Err(worker_gone(window_closed));
     }
     Ok(())
-}
-
-pub(crate) fn worker_gone(window_closed: &AtomicBool) -> G2gError {
-    if window_closed.load(Ordering::Acquire) {
-        G2gError::WindowClosed
-    } else {
-        G2gError::Hardware(HardwareError::Other)
-    }
 }
 
 // what a window worker reports about each frame it presents

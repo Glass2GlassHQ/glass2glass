@@ -73,9 +73,9 @@ use crate::windowworker::ClipboardLink;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 use crate::windowworker::CursorShapes;
 use crate::windowworker::{
-    present_on_worker, worker_gone, WindowParams, WindowRenderer, WorkerChannels, WorkerCmd,
+    present_on_worker, WindowParams, WindowRenderer, WorkerChannels, WorkerCmd,
 };
-use crate::worker_ready::Handshake;
+use crate::worker_ready::{worker_gone, Handshake};
 use g2g_core::element::{PresentationStats, QosMessage};
 use g2g_core::log::{short_type_name, LogName, LogSource, Target};
 use g2g_core::memory::{DomainSet, MemoryDomainKind};
