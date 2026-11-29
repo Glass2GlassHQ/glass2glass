@@ -6,6 +6,7 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M2650: `st2110videosrc` rejects `serial-device` combined with `redundant`.
 - M2649: The ESP32-S3 Wi-Fi and USB camera demos share a preview launcher.
 - M2648: The ESP32-S3 sends detection boxes as RTP metadata over USB and Wi-Fi.
 - M2647: `st2110videosrc` receives the ESP32-S3 camera preview over USB serial.

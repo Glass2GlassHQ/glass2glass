@@ -63,7 +63,7 @@ macro_rules! sample {
         ))
     };
 }
-static SAMPLES: [&[u8; IMAGE_BYTES]; SAMPLE_COUNT] = [
+pub static SAMPLES: [&[u8; IMAGE_BYTES]; SAMPLE_COUNT] = [
     sample!("0"),
     sample!("1"),
     sample!("2"),
@@ -327,7 +327,7 @@ impl StaticTransform for HandOff<'_> {
 
 pub async fn watch(
     model: &mut TflmModel,
-    #[cfg(feature = "detection-boxes")] face_model: TflmModel,
+    #[cfg(feature = "detection-boxes")] face: &mut crate::face::FaceDetector,
     camera: impl FrameGrabber,
     handoff: &FrameHandoff,
 ) -> Result<(), G2gError> {
@@ -359,15 +359,6 @@ pub async fn watch(
                 last = now;
             }
         },
-    };
-    #[cfg(feature = "detection-boxes")]
-    static FACE: static_cell::StaticCell<crate::face::FaceDetector> =
-        static_cell::StaticCell::new();
-    #[cfg(feature = "detection-boxes")]
-    let face = {
-        let face = FACE.init_with(|| crate::face::FaceDetector::new(face_model));
-        face.check(SAMPLES[0], SAMPLES[5]).await?;
-        face
     };
     let front = HandOff {
         handoff,

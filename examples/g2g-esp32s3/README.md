@@ -87,17 +87,11 @@ The person-only build sends about 13 frames per second. A weaker signal sends
 fewer, with longer gaps. For the Wi-Fi camera demo with boxes, load the Wi-Fi
 settings from the setup above and flash with
 `cargo run --release --features camera-preview,detection-boxes`.
-`camera-preview` skips the live keyword graph and per-frame serial logging.
-Close the serial monitor after flashing and run `./esp32-wifi-preview.sh` from
-this directory. It listens on port 5004 by default and waits for the board to
-join the network. Pass the port if your `G2G_RTP_DESTINATION` uses a different one.
-The USB and Wi-Fi scripts use the same video scaling and overlay settings.
-
-Build the viewer for either script from the repo root:
-
-```bash
-cargo build -p g2g-plugins --bin g2g-launch --features std,wayland-sink,st2110,analytics
-```
+`camera-preview` skips the keyword model and per-frame serial logging.
+Close the serial monitor after flashing and run `./esp32-preview.sh --wifi` from
+this directory. It builds and runs `g2g-launch`, listens on port 5004 by default
+and waits for the board to join the network. Pass the port after `--wifi` if your
+`G2G_RTP_DESTINATION` uses a different one.
 
 ## Wired camera preview
 

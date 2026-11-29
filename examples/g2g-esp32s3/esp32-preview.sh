@@ -22,17 +22,22 @@ if (( $# > 1 )); then
     exit 2
 fi
 
-root=$(cd -- "$(dirname -- "$0")/../.." && pwd)
 if [[ $mode == wifi ]]; then
     source_args=("port=${1:-5004}")
 else
     device=${1:-/dev/ttyACM0}
+    if [[ ! -e $device ]]; then
+        echo "No board on $device. Plug the ESP32-S3 in with a data USB cable, or pass its serial device." >&2
+        exit 1
+    fi
     timeout 10s espflash reset --skip-update-check --non-interactive --before usb-reset \
         --chip esp32s3 --port "$device"
-    source_args=("serial-device=$device" idle-timeout=5000000000)
+    source_args=("serial-device=$device")
 fi
 
-exec "$root/target/debug/g2g-launch" \
+# cargo reads .cargo/config.toml and rust-toolchain.toml from the working directory
+cd -- "$(dirname -- "$0")/../.."
+exec cargo run -q -p g2g-plugins --bin g2g-launch --features std,wayland-sink,st2110,analytics -- \
     st2110videosrc "${source_args[@]}" format=gray8 width=96 height=96 \
     classification-extension-id=1 detection-extension-id=2 \
     '!' videoconvert '!' videoscale \

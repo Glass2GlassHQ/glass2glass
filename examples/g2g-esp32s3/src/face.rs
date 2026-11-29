@@ -75,6 +75,10 @@ struct TrackedFace {
 
 impl TrackedFace {
     fn is_still_in(&self, pixels: &[u8; IMAGE_BYTES]) -> bool {
+        const MAX_EXPOSURE_SHIFT: i32 = 24;
+        const CHANGED_SAMPLE_RESIDUAL: i32 = 20;
+        const MAX_MEAN_RESIDUAL: i32 = 7;
+        const MAX_CHANGED_SAMPLES: usize = FACE_GRID;
         let signature = self.bounds.signature(pixels);
         let deltas = signature
             .iter()
@@ -83,7 +87,7 @@ impl TrackedFace {
         // Auto-exposure can move most luma samples together. Anchor the
         // signature to the last detector hit so gradual motion cannot drift.
         let exposure = deltas.clone().sum::<i32>() / FACE_SAMPLES as i32;
-        if exposure.abs() > 24 {
+        if exposure.abs() > MAX_EXPOSURE_SHIFT {
             return false;
         }
         let mut difference = 0;
@@ -91,9 +95,10 @@ impl TrackedFace {
         for delta in deltas {
             let residual = (delta - exposure).abs();
             difference += residual;
-            changed_samples += usize::from(residual > 20);
+            changed_samples += usize::from(residual > CHANGED_SAMPLE_RESIDUAL);
         }
-        difference <= 7 * FACE_SAMPLES as i32 && changed_samples <= FACE_GRID
+        difference <= MAX_MEAN_RESIDUAL * FACE_SAMPLES as i32
+            && changed_samples <= MAX_CHANGED_SAMPLES
     }
 }
 
@@ -138,24 +143,22 @@ impl FaceDetector {
         Ok(detected)
     }
 
-    pub async fn check(
+    pub fn check(
         &mut self,
         foreground: &[u8; IMAGE_BYTES],
         background: &[u8; IMAGE_BYTES],
-    ) -> Result<(), G2gError> {
+    ) -> bool {
         let start = esp_hal::time::Instant::now();
-        let initial = self.track(foreground).await?;
+        let mut track = |pixels| g2g_core::drive_ready(self.track(pixels)).and_then(Result::ok);
+        let initial = track(foreground);
         let elapsed = start.elapsed().as_millis();
-        let stationary = initial.is_some() && self.track(foreground).await? == initial;
-        let cleared = self.track(background).await?.is_none();
-        let verdict = if stationary && cleared {
-            "OK"
-        } else {
-            "MISMATCH"
-        };
+        let stationary = matches!(initial, Some(Some(_))) && track(foreground) == initial;
+        let cleared = track(background) == Some(None);
+        let passed = stationary && cleared;
+        let verdict = if passed { "OK" } else { "MISMATCH" };
         println!("{verdict} YuNet face tracking on reference images, inference {elapsed} ms");
         self.tracked = None;
-        Ok(())
+        passed
     }
 }
 
@@ -169,11 +172,16 @@ pub fn load(arena: &'static mut [MaybeUninit<u8>]) -> Result<TflmModel, G2gError
     )
 }
 
+const OUTPUT_SCALE: f32 = 0.020_428_138;
+const OUTPUT_ZERO_POINT: f32 = -67.0;
+const PROBABILITY_GAIN: f32 = 4.0;
+const MIN_CONFIDENCE: f32 = 0.65;
+
 fn strongest_face(output: &[u8; OUTPUT_BYTES]) -> Option<FaceBox> {
     // The conversion packs two probabilities scaled by four, then the four box coordinates.
-    let decode = |byte: u8| (f32::from(byte as i8) + 67.0) * 0.020_428_138;
-    let probability = |byte| (decode(byte) * 0.25).clamp(0.0, 1.0);
-    let mut best_score = 0.65 * 0.65;
+    let decode = |byte: u8| (f32::from(byte as i8) - OUTPUT_ZERO_POINT) * OUTPUT_SCALE;
+    let probability = |byte| (decode(byte) / PROBABILITY_GAIN).clamp(0.0, 1.0);
+    let mut best_score = MIN_CONFIDENCE * MIN_CONFIDENCE;
     let mut best = None;
     let mut cells = output.chunks_exact(VALUES);
 
@@ -186,7 +194,7 @@ fn strongest_face(output: &[u8; OUTPUT_BYTES]) -> Option<FaceBox> {
             }
 
             let stride = stride as f32;
-            let cx = (index.rem_euclid(grid) as f32 + decode(cell[2])) * stride;
+            let cx = ((index % grid) as f32 + decode(cell[2])) * stride;
             let cy = ((index / grid) as f32 + decode(cell[3])) * stride;
             let half_width = 0.5 * libm::expf(decode(cell[4])) * stride;
             let half_height = 0.5 * libm::expf(decode(cell[5])) * stride;

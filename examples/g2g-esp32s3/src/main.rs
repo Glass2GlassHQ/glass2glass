@@ -61,6 +61,10 @@ fn report(name: &str, run: impl FnOnce() -> u64, expected: u64) -> bool {
 
 // holds core 1's task futures, the keyword task's alone about 61 KB, plus the frames their polls call into
 const SECOND_CORE_STACK_BYTES: usize = 128 * 1024;
+#[cfg(not(feature = "camera-preview"))]
+const SPEECH_ARENA_BYTES: usize = keyword::ARENA_BYTES;
+#[cfg(feature = "camera-preview")]
+const SPEECH_ARENA_BYTES: usize = 0;
 #[cfg(feature = "detection-boxes")]
 const FACE_ARENA_BYTES: usize = face::ARENA_BYTES;
 #[cfg(not(feature = "detection-boxes"))]
@@ -68,6 +72,7 @@ const FACE_ARENA_BYTES: usize = 0;
 
 struct PsramBuffers {
     second_core_stack: &'static mut Stack<SECOND_CORE_STACK_BYTES>,
+    #[cfg(not(feature = "camera-preview"))]
     speech_arena: &'static mut [MaybeUninit<u8>],
     person_arena: &'static mut [MaybeUninit<u8>],
     #[cfg(feature = "detection-boxes")]
@@ -83,7 +88,7 @@ fn psram_buffers(psram: &Psram) -> PsramBuffers {
     assert!(
         bytes
             >= SECOND_CORE_STACK_BYTES
-                + keyword::ARENA_BYTES
+                + SPEECH_ARENA_BYTES
                 + person::ARENA_BYTES
                 + FACE_ARENA_BYTES
                 + CLIP_BYTES
@@ -101,7 +106,8 @@ fn psram_buffers(psram: &Psram) -> PsramBuffers {
     // SAFETY: the slice is aligned for Stack and as long as it, and Stack is uninitialized memory.
     let second_core_stack =
         unsafe { &mut *stack.as_mut_ptr().cast::<Stack<SECOND_CORE_STACK_BYTES>>() };
-    let (speech_arena, rest) = rest.split_at_mut(keyword::ARENA_BYTES);
+    #[cfg(not(feature = "camera-preview"))]
+    let (speech_arena, rest) = rest.split_at_mut(SPEECH_ARENA_BYTES);
     let (person_arena, rest) = rest.split_at_mut(person::ARENA_BYTES);
     #[cfg(feature = "detection-boxes")]
     let (face_arena, rest) = rest.split_at_mut(FACE_ARENA_BYTES);
@@ -132,6 +138,7 @@ fn psram_buffers(psram: &Psram) -> PsramBuffers {
     };
     PsramBuffers {
         second_core_stack,
+        #[cfg(not(feature = "camera-preview"))]
         speech_arena,
         person_arena,
         #[cfg(feature = "detection-boxes")]
@@ -144,7 +151,11 @@ fn psram_buffers(psram: &Psram) -> PsramBuffers {
 
 // without LTO, rustc gives main one stack frame for everything inlined into it
 #[inline(never)]
-fn run_checks(speech: &mut TflmModel, person_model: &mut TflmModel) -> bool {
+fn run_checks(
+    #[cfg(not(feature = "camera-preview"))] speech: &mut TflmModel,
+    person_model: &mut TflmModel,
+    #[cfg(feature = "detection-boxes")] face: &mut face::FaceDetector,
+) -> bool {
     let display = report(
         "display",
         noalloc_pipeline::run,
@@ -160,9 +171,16 @@ fn run_checks(speech: &mut TflmModel, person_model: &mut TflmModel) -> bool {
         || noalloc_pipeline::keyword::run_keyword().unwrap_or(0),
         noalloc_pipeline::keyword::EXPECTED_FEATURES_DIGEST,
     );
+    #[cfg(not(feature = "camera-preview"))]
     let speech_scores = keyword::check_model(speech);
+    #[cfg(feature = "camera-preview")]
+    let speech_scores = true;
     let person_scores = person::check_samples(person_model);
-    display && audio && features && speech_scores && person_scores
+    #[cfg(feature = "detection-boxes")]
+    let face_tracking = face.check(person::SAMPLES[0], person::SAMPLES[5]);
+    #[cfg(not(feature = "detection-boxes"))]
+    let face_tracking = true;
+    display && audio && features && speech_scores && person_scores && face_tracking
 }
 
 #[cfg(not(feature = "usb-preview"))]
@@ -224,7 +242,7 @@ fn run_usb_preview(handoff: &'static person::FrameHandoff) -> ! {
 #[inline(never)]
 fn run_live(
     person_model: &'static mut TflmModel,
-    #[cfg(feature = "detection-boxes")] face_model: TflmModel,
+    #[cfg(feature = "detection-boxes")] face: &'static mut face::FaceDetector,
     camera: camera::CameraGrabber,
     handoff: &'static person::FrameHandoff,
 ) -> ! {
@@ -237,7 +255,7 @@ fn run_live(
             let stopped = person::watch(
                 person_model,
                 #[cfg(feature = "detection-boxes")]
-                face_model,
+                face,
                 camera,
                 handoff,
             )
@@ -255,10 +273,15 @@ fn main() -> ! {
 
     let psram = Psram::new(peripherals.PSRAM, PsramConfig::default());
     let buffers = psram_buffers(&psram);
+    #[cfg(not(feature = "camera-preview"))]
     let mut speech = keyword::load_model(buffers.speech_arena).expect("speech model");
     let mut person_model = person::load_model(buffers.person_arena).expect("person_detect model");
     #[cfg(feature = "detection-boxes")]
-    let face_model = face::load(buffers.face_arena).expect("YuNet face model");
+    let face = {
+        static FACE: StaticCell<face::FaceDetector> = StaticCell::new();
+        let model = face::load(buffers.face_arena).expect("YuNet face model");
+        FACE.init_with(|| face::FaceDetector::new(model))
+    };
     #[cfg(feature = "usb-preview")]
     esp_rtos::start(
         TimerGroup::new(peripherals.TIMG0).timer0,
@@ -271,7 +294,13 @@ fn main() -> ! {
         peripherals.FROM_CPU_INTR0,
     )
     .expect("wifi");
-    let verdict = if run_checks(&mut speech, &mut person_model) {
+    let verdict = if run_checks(
+        #[cfg(not(feature = "camera-preview"))]
+        &mut speech,
+        &mut person_model,
+        #[cfg(feature = "detection-boxes")]
+        face,
+    ) {
         "PASS"
     } else {
         "FAIL"
@@ -346,7 +375,7 @@ fn main() -> ! {
     run_live(
         PERSON_MODEL.init(person_model),
         #[cfg(feature = "detection-boxes")]
-        face_model,
+        face,
         camera,
         handoff,
     )

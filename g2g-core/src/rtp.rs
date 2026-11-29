@@ -904,7 +904,7 @@ mod tests {
         .unwrap();
         let parsed = ClassificationExtension::parse(&data[..written]).unwrap();
         assert_eq!(parsed.name, "person");
-        assert!((parsed.confidence - 0.8).abs() < 1.0 / CLASSIFICATION_CONFIDENCE_STEPS);
+        assert!((parsed.confidence - 0.8).abs() < 1.0 / CONFIDENCE_STEPS);
     }
 
     #[test]

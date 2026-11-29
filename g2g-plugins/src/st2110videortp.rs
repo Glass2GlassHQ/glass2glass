@@ -584,9 +584,6 @@ impl SourceLoop for St2110VideoSrc {
         {
             self.serial = None;
             if !self.serial_device.is_empty() {
-                if self.redundant {
-                    return Err(G2gError::CapsMismatch);
-                }
                 self.socket = None;
                 self.socket2 = None;
                 self.serial = Some(SerialRtpInput::open(&self.serial_device).map_err(io_err)?);
@@ -621,7 +618,11 @@ impl SourceLoop for St2110VideoSrc {
         match name {
             #[cfg(unix)]
             "serial-device" => {
-                self.serial_device = value.as_str().ok_or(PropError::Type)?.into();
+                let device = value.as_str().ok_or(PropError::Type)?;
+                if self.redundant && !device.is_empty() {
+                    return Err(PropError::Value);
+                }
+                self.serial_device = device.into();
                 Ok(())
             }
             "address" => {
@@ -653,7 +654,12 @@ impl SourceLoop for St2110VideoSrc {
                 Ok(())
             }
             "redundant" => {
-                self.redundant = value.as_bool().ok_or(PropError::Type)?;
+                let redundant = value.as_bool().ok_or(PropError::Type)?;
+                #[cfg(unix)]
+                if redundant && !self.serial_device.is_empty() {
+                    return Err(PropError::Value);
+                }
+                self.redundant = redundant;
                 Ok(())
             }
             "redundant-address" => {
@@ -967,10 +973,8 @@ mod tests {
         let (mut master, _slave) = unsafe { (File::from_raw_fd(master), File::from_raw_fd(slave)) };
         let mut path = [0; 128];
         // SAFETY: `_slave` keeps the fd open and `path` has room for at most its length.
-        assert_eq!(
-            unsafe { libc::ttyname_r(slave, path.as_mut_ptr(), path.len()) },
-            0
-        );
+        let named = unsafe { libc::ttyname_r(slave, path.as_mut_ptr(), path.len()) };
+        assert_eq!(named, 0);
         // SAFETY: a successful ttyname_r writes a NUL-terminated path.
         let path = unsafe { CStr::from_ptr(path.as_ptr()) }.to_str().unwrap();
         let mut src = St2110VideoSrc::new();
@@ -1265,6 +1269,11 @@ mod tests {
         src.set_property("redundant-port", PropValue::Uint(5009))
             .unwrap();
         assert_eq!(src.get_property("redundant"), Some(PropValue::Bool(true)));
+        #[cfg(unix)]
+        assert_eq!(
+            src.set_property("serial-device", PropValue::Str("/dev/ttyACM0".into())),
+            Err(PropError::Value)
+        );
         assert_eq!(
             src.get_property("redundant-address"),
             Some(PropValue::Str("239.0.0.2".into()))
