@@ -30,7 +30,7 @@ extern "C" int DebugVsnprintf(char* buffer, size_t buffer_size, const char*, va_
 }
 
 namespace {
-#if G2G_USB_BOXES
+#if G2G_DETECTION_BOXES
 constexpr int kMaxModels = 3;
 using Resolver = tflite::MicroMutableOpResolver<13>;
 #else
@@ -53,7 +53,7 @@ extern "C" void* tflm_load(const uint8_t* model, uint8_t* arena, size_t arena_by
     resolver->AddFullyConnected();
     resolver->AddReshape();
     resolver->AddSoftmax();
-#if G2G_USB_BOXES
+#if G2G_DETECTION_BOXES
     resolver->AddAdd();
     resolver->AddConcatenation();
     resolver->AddLogistic();

@@ -9,9 +9,9 @@
 extern crate alloc;
 
 mod camera;
-#[cfg(feature = "usb-boxes")]
+#[cfg(feature = "detection-boxes")]
 mod face;
-#[cfg_attr(feature = "usb-preview", allow(dead_code))]
+#[cfg_attr(feature = "camera-preview", allow(dead_code))]
 mod keyword;
 #[cfg(not(feature = "usb-preview"))]
 mod network;
@@ -61,18 +61,18 @@ fn report(name: &str, run: impl FnOnce() -> u64, expected: u64) -> bool {
 
 // holds core 1's task futures, the keyword task's alone about 61 KB, plus the frames their polls call into
 const SECOND_CORE_STACK_BYTES: usize = 128 * 1024;
-#[cfg(feature = "usb-boxes")]
+#[cfg(feature = "detection-boxes")]
 const FACE_ARENA_BYTES: usize = face::ARENA_BYTES;
-#[cfg(not(feature = "usb-boxes"))]
+#[cfg(not(feature = "detection-boxes"))]
 const FACE_ARENA_BYTES: usize = 0;
 
 struct PsramBuffers {
     second_core_stack: &'static mut Stack<SECOND_CORE_STACK_BYTES>,
     speech_arena: &'static mut [MaybeUninit<u8>],
     person_arena: &'static mut [MaybeUninit<u8>],
-    #[cfg(feature = "usb-boxes")]
+    #[cfg(feature = "detection-boxes")]
     face_arena: &'static mut [MaybeUninit<u8>],
-    #[cfg_attr(feature = "usb-preview", allow(dead_code))]
+    #[cfg_attr(feature = "camera-preview", allow(dead_code))]
     microphone_window: &'static mut [u8; CLIP_BYTES],
     camera_frame: &'static mut [u8; person::IMAGE_BYTES],
     handoff_frames: [&'static mut [u8; person::LABELLED_FRAME_BYTES]; 2],
@@ -103,7 +103,7 @@ fn psram_buffers(psram: &Psram) -> PsramBuffers {
         unsafe { &mut *stack.as_mut_ptr().cast::<Stack<SECOND_CORE_STACK_BYTES>>() };
     let (speech_arena, rest) = rest.split_at_mut(keyword::ARENA_BYTES);
     let (person_arena, rest) = rest.split_at_mut(person::ARENA_BYTES);
-    #[cfg(feature = "usb-boxes")]
+    #[cfg(feature = "detection-boxes")]
     let (face_arena, rest) = rest.split_at_mut(FACE_ARENA_BYTES);
     let (window, rest) = rest.split_at_mut(CLIP_BYTES);
     let (frame, rest) = rest.split_at_mut(person::IMAGE_BYTES);
@@ -134,7 +134,7 @@ fn psram_buffers(psram: &Psram) -> PsramBuffers {
         second_core_stack,
         speech_arena,
         person_arena,
-        #[cfg(feature = "usb-boxes")]
+        #[cfg(feature = "detection-boxes")]
         face_arena,
         microphone_window,
         camera_frame,
@@ -167,8 +167,8 @@ fn run_checks(speech: &mut TflmModel, person_model: &mut TflmModel) -> bool {
 
 #[cfg(not(feature = "usb-preview"))]
 fn run_second_core(
-    speech: &'static mut TflmModel,
-    microphone: keyword::Microphone,
+    #[cfg(not(feature = "camera-preview"))] speech: &'static mut TflmModel,
+    #[cfg(not(feature = "camera-preview"))] microphone: keyword::Microphone,
     mut controller: WifiController<'static>,
     handoff: &'static person::FrameHandoff,
 ) -> ! {
@@ -178,6 +178,7 @@ fn run_second_core(
     // esp32s3 compare-and-set is not atomic on PSRAM, and core 0 wakes these tasks
     let network_task = &*Box::leak(Box::new(TaskStorage::new()));
     let stream_task = &*Box::leak(Box::new(TaskStorage::new()));
+    #[cfg(not(feature = "camera-preview"))]
     let listen_task = &*Box::leak(Box::new(TaskStorage::new()));
     static SECOND_CORE_EXECUTOR: StaticCell<Executor> = StaticCell::new();
     SECOND_CORE_EXECUTOR.init(Executor::new()).run(|spawner| {
@@ -192,11 +193,14 @@ fn run_second_core(
             println!("camera stream stopped: {stopped:?}");
         });
         spawner.spawn(streaming.expect("stream task"));
-        let listening = listen_task.spawn(|| async move {
-            let stopped = keyword::listen(speech, microphone).await;
-            println!("keyword graph stopped: {stopped:?}");
-        });
-        spawner.spawn(listening.expect("keyword task"));
+        #[cfg(not(feature = "camera-preview"))]
+        {
+            let listening = listen_task.spawn(|| async move {
+                let stopped = keyword::listen(speech, microphone).await;
+                println!("keyword graph stopped: {stopped:?}");
+            });
+            spawner.spawn(listening.expect("keyword task"));
+        }
     })
 }
 
@@ -220,7 +224,7 @@ fn run_usb_preview(handoff: &'static person::FrameHandoff) -> ! {
 #[inline(never)]
 fn run_live(
     person_model: &'static mut TflmModel,
-    #[cfg(feature = "usb-boxes")] face_model: TflmModel,
+    #[cfg(feature = "detection-boxes")] face_model: TflmModel,
     camera: camera::CameraGrabber,
     handoff: &'static person::FrameHandoff,
 ) -> ! {
@@ -232,7 +236,7 @@ fn run_live(
         let watching = watch_task.spawn(|| async move {
             let stopped = person::watch(
                 person_model,
-                #[cfg(feature = "usb-boxes")]
+                #[cfg(feature = "detection-boxes")]
                 face_model,
                 camera,
                 handoff,
@@ -253,7 +257,7 @@ fn main() -> ! {
     let buffers = psram_buffers(&psram);
     let mut speech = keyword::load_model(buffers.speech_arena).expect("speech model");
     let mut person_model = person::load_model(buffers.person_arena).expect("person_detect model");
-    #[cfg(feature = "usb-boxes")]
+    #[cfg(feature = "detection-boxes")]
     let face_model = face::load(buffers.face_arena).expect("YuNet face model");
     #[cfg(feature = "usb-preview")]
     esp_rtos::start(
@@ -304,6 +308,7 @@ fn main() -> ! {
         HANDOFF.init(person::FrameHandoff::new(buffers.handoff_frames));
     #[cfg(not(feature = "usb-preview"))]
     {
+        #[cfg(not(feature = "camera-preview"))]
         let microphone = keyword::Microphone {
             i2s0: peripherals.I2S0,
             dma: peripherals.DMA_CH0,
@@ -311,13 +316,24 @@ fn main() -> ! {
             data: peripherals.GPIO41,
             window: buffers.microphone_window,
         };
+        #[cfg(not(feature = "camera-preview"))]
         static SPEECH: StaticCell<TflmModel> = StaticCell::new();
+        #[cfg(not(feature = "camera-preview"))]
         let speech = SPEECH.init(speech);
         esp_rtos::start_second_core(
             peripherals.CPU_CTRL,
             peripherals.FROM_CPU_INTR1,
             buffers.second_core_stack,
-            move || run_second_core(speech, microphone, controller, handoff),
+            move || {
+                run_second_core(
+                    #[cfg(not(feature = "camera-preview"))]
+                    speech,
+                    #[cfg(not(feature = "camera-preview"))]
+                    microphone,
+                    controller,
+                    handoff,
+                )
+            },
         );
     }
     #[cfg(feature = "usb-preview")]
@@ -329,7 +345,7 @@ fn main() -> ! {
     );
     run_live(
         PERSON_MODEL.init(person_model),
-        #[cfg(feature = "usb-boxes")]
+        #[cfg(feature = "detection-boxes")]
         face_model,
         camera,
         handoff,

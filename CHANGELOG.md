@@ -6,6 +6,8 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M2649: The ESP32-S3 Wi-Fi and USB camera demos share a preview launcher.
+- M2648: The ESP32-S3 sends detection boxes as RTP metadata over USB and Wi-Fi.
 - M2647: `st2110videosrc` receives the ESP32-S3 camera preview over USB serial.
 - M2646: `g2g_player.h` accepts calls from several threads and reports new pictures through an update callback.
 - M2645: Remote desktop rumble waits the effect delay before each replay and restarts an effect uploaded again.

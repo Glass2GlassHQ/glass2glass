@@ -5,6 +5,7 @@ use core::mem::MaybeUninit;
 
 use esp_println::println;
 use g2g_core::error::G2gError;
+use g2g_core::rtp::DetectionBox;
 use g2g_core::{TensorDType, TensorLayout, TensorShape};
 use g2g_mcu::{TensorFormat, TensorModel};
 
@@ -33,12 +34,13 @@ const MODEL_BYTES: usize = include_bytes!("../models/yunet-gray96-int8.tflite").
 static MODEL: Aligned<[u8; MODEL_BYTES]> =
     Aligned(*include_bytes!("../models/yunet-gray96-int8.tflite"));
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FaceBox {
     x: usize,
     y: usize,
     width: usize,
     height: usize,
+    confidence: f32,
 }
 
 impl FaceBox {
@@ -59,18 +61,9 @@ impl FaceBox {
         })
     }
 
-    pub fn draw(self, pixels: &mut [u8; IMAGE_BYTES]) {
-        let right = (self.x + self.width).min(SIDE) - 1;
-        let bottom = (self.y + self.height).min(SIDE) - 1;
-        for y in self.y..=bottom {
-            let row = &mut pixels[y * SIDE..(y + 1) * SIDE];
-            if y == self.y || y == bottom {
-                row[self.x..=right].fill(255);
-            } else {
-                row[self.x] = 255;
-                row[right] = 255;
-            }
-        }
+    pub fn detection(self) -> Option<DetectionBox> {
+        let edges = [self.x, self.y, self.x + self.width, self.y + self.height];
+        DetectionBox::new(edges.map(|edge| edge as f32 / SIDE as f32), self.confidence)
     }
 }
 
@@ -207,6 +200,7 @@ fn strongest_face(output: &[u8; OUTPUT_BYTES]) -> Option<FaceBox> {
                     y,
                     width: right - x,
                     height: bottom - y,
+                    confidence: libm::sqrtf(score),
                 });
                 best_score = score;
             }

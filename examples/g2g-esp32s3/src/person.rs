@@ -12,7 +12,7 @@ use esp_hal::time::Instant;
 use esp_println::println;
 use g2g_core::error::G2gError;
 use g2g_core::frame::Frame;
-use g2g_core::rtp::ClassificationExtension;
+use g2g_core::rtp::{ClassificationExtension, DetectionBox, DetectionExtension};
 use g2g_core::st2110video::Sampling;
 use g2g_core::staticpool::StaticLendRing;
 use g2g_core::{
@@ -214,19 +214,22 @@ const RTP_SSRC: u32 = 0x6732_6732;
 // fits a 1500-byte MTU after the IP and UDP headers
 pub const RTP_PACKET_BYTES: usize = 1400;
 const CLASSIFICATION_EXTENSION_ID: u8 = 1;
+const DETECTION_EXTENSION_ID: u8 = 2;
+const FACE_CLASS: &str = "face";
+const DETECTION_BYTES: usize = 1 + FACE_CLASS.len() + DetectionBox::WIRE_LEN;
 // RFC 8285 one-byte header elements carry at most 16 bytes
 const LABEL_BYTES: usize = 16;
-pub const LABELLED_FRAME_BYTES: usize = IMAGE_BYTES + LABEL_BYTES;
+pub const LABELLED_FRAME_BYTES: usize = IMAGE_BYTES + 1 + DETECTION_BYTES + LABEL_BYTES;
 
 // a pictured frame waits for its label in one slot while the newest labelled frame waits for the sender in the other
 struct HandoffSlots {
     frames: [&'static mut [u8; LABELLED_FRAME_BYTES]; 2],
-    pictured: Option<usize>,
-    labelled: Option<LabelledFrame>,
+    pictured: Option<PreviewFrame>,
+    labelled: Option<PreviewFrame>,
 }
 
 #[derive(Clone, Copy)]
-struct LabelledFrame {
+struct PreviewFrame {
     slot: usize,
     frame_bytes: usize,
 }
@@ -248,33 +251,34 @@ impl FrameHandoff {
         }
     }
 
-    async fn picture(
-        &self,
-        pixels: &[u8; IMAGE_BYTES],
-        annotate: impl FnOnce(&mut [u8; IMAGE_BYTES]),
-    ) {
+    async fn picture(&self, pixels: &[u8; IMAGE_BYTES], detection: Option<DetectionBox>) {
         let mut slots = self.slots.lock().await;
         let slot = slots.labelled.map_or(0, |labelled| 1 - labelled.slot);
-        let preview = slots.frames[slot].first_chunk_mut().expect("frame storage");
+        let (preview, trailer) = slots.frames[slot].split_at_mut(IMAGE_BYTES);
         preview.copy_from_slice(pixels);
-        annotate(preview);
-        slots.pictured = Some(slot);
+        let len = detection.map_or(0, |bbox| {
+            DetectionExtension::write(&[(FACE_CLASS, bbox)], &mut trailer[1..])
+                .expect("face detection fits the trailer")
+        });
+        trailer[0] = len as u8;
+        slots.pictured = Some(PreviewFrame {
+            slot,
+            frame_bytes: IMAGE_BYTES + 1 + len,
+        });
     }
 
     fn label(&self, classification: ClassificationExtension<'_>) {
         let Ok(mut slots) = self.slots.try_lock() else {
             return;
         };
-        let Some(slot) = slots.pictured.take() else {
+        let Some(mut picture) = slots.pictured.take() else {
             return;
         };
         let label_bytes = classification
-            .write(&mut slots.frames[slot][IMAGE_BYTES..])
+            .write(&mut slots.frames[picture.slot][picture.frame_bytes..])
             .expect("class names fit a one-byte header element");
-        slots.labelled = Some(LabelledFrame {
-            slot,
-            frame_bytes: IMAGE_BYTES + label_bytes,
-        });
+        picture.frame_bytes += label_bytes;
+        slots.labelled = Some(picture);
         self.ready.signal(());
     }
 
@@ -297,7 +301,7 @@ impl FrameHandoff {
 
 struct HandOff<'h> {
     handoff: &'h FrameHandoff,
-    #[cfg(feature = "usb-boxes")]
+    #[cfg(feature = "detection-boxes")]
     face: &'h mut crate::face::FaceDetector,
 }
 
@@ -308,29 +312,26 @@ impl StaticTransform for HandOff<'_> {
             .as_system_slice()
             .and_then(|pixels| pixels.try_into().ok())
             .ok_or(G2gError::CapsMismatch)?;
-        #[cfg(feature = "usb-boxes")]
-        let face = self.face.track(pixels).await?;
-        self.handoff
-            .picture(pixels, |preview| {
-                #[cfg(feature = "usb-boxes")]
-                if let Some(face) = face {
-                    face.draw(preview);
-                }
-                #[cfg(not(feature = "usb-boxes"))]
-                let _ = preview;
-            })
-            .await;
+        #[cfg(feature = "detection-boxes")]
+        let detection = self
+            .face
+            .track(pixels)
+            .await?
+            .and_then(|face| face.detection());
+        #[cfg(not(feature = "detection-boxes"))]
+        let detection = None;
+        self.handoff.picture(pixels, detection).await;
         Ok(Some(input))
     }
 }
 
 pub async fn watch(
     model: &mut TflmModel,
-    #[cfg(feature = "usb-boxes")] face_model: TflmModel,
+    #[cfg(feature = "detection-boxes")] face_model: TflmModel,
     camera: impl FrameGrabber,
     handoff: &FrameHandoff,
 ) -> Result<(), G2gError> {
-    #[cfg(not(feature = "usb-preview"))]
+    #[cfg(not(feature = "camera-preview"))]
     let mut last = Instant::now();
     let sink = ScoreSink {
         on_scores: |scores: [i8; CLASSES]| {
@@ -347,7 +348,7 @@ pub async fn watch(
                 }
             };
             handoff.label(classification);
-            #[cfg(not(feature = "usb-preview"))]
+            #[cfg(not(feature = "camera-preview"))]
             {
                 let now = Instant::now();
                 println!(
@@ -359,10 +360,10 @@ pub async fn watch(
             }
         },
     };
-    #[cfg(feature = "usb-boxes")]
+    #[cfg(feature = "detection-boxes")]
     static FACE: static_cell::StaticCell<crate::face::FaceDetector> =
         static_cell::StaticCell::new();
-    #[cfg(feature = "usb-boxes")]
+    #[cfg(feature = "detection-boxes")]
     let face = {
         let face = FACE.init_with(|| crate::face::FaceDetector::new(face_model));
         face.check(SAMPLES[0], SAMPLES[5]).await?;
@@ -370,7 +371,7 @@ pub async fn watch(
     };
     let front = HandOff {
         handoff,
-        #[cfg(feature = "usb-boxes")]
+        #[cfg(feature = "detection-boxes")]
         face,
     };
     run_person_graph(camera, None, CAMERA_FRAME_INTERVAL_NS, model, front, sink).await
@@ -404,7 +405,8 @@ pub async fn stream(handoff: &FrameHandoff, sender: impl PacketSender) -> Result
         RTP_SSRC,
     )
     .ok_or(G2gError::CapsMismatch)?
-    .with_trailer_extension(CLASSIFICATION_EXTENSION_ID);
+    .with_trailer_extension(CLASSIFICATION_EXTENSION_ID)
+    .with_prefixed_trailer_extension(DETECTION_EXTENSION_ID);
     let ring: StaticLendRing<1, LABELLED_FRAME_BYTES> = StaticLendRing::new();
     // SAFETY: the ring is a local of this function and outlives the graph run.
     let source =

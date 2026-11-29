@@ -32,9 +32,8 @@ use std::net::UdpSocket;
 
 use g2g_core::caps::{framerate_q16_from_fraction, framerate_q16_period_ns};
 use g2g_core::frame::Frame;
-use g2g_core::meta::{AnalyticsMeta, AnalyticsNode, Classification};
 use g2g_core::query::LatencyReport;
-use g2g_core::rtp::{ClassificationExtension, RtpHeader};
+use g2g_core::rtp::RtpAnalyticsExtensions;
 use g2g_core::runtime::SourceLoop;
 use g2g_core::{
     AsyncElement, Caps, CapsConstraint, CapsSet, ClockSync, ConfigureOutcome, Dim, ElementMetadata,
@@ -391,7 +390,7 @@ pub struct St2110VideoSrc {
     height: usize,
     framerate_fps: u32,
     idle_timeout_ns: u64,
-    classification_extension_id: Option<NonZeroU8>,
+    analytics_extensions: RtpAnalyticsExtensions,
     #[cfg(unix)]
     serial_device: String,
     #[cfg(unix)]
@@ -456,7 +455,7 @@ impl St2110VideoSrc {
             height: 720,
             framerate_fps: 60,
             idle_timeout_ns: 0,
-            classification_extension_id: None,
+            analytics_extensions: RtpAnalyticsExtensions::default(),
             #[cfg(unix)]
             serial_device: String::new(),
             #[cfg(unix)]
@@ -553,16 +552,6 @@ impl St2110VideoSrc {
         }
         spawn_rtp_receiver(paths, self.idle_timeout_ns, depacketize).map_err(io_err)
     }
-}
-
-fn classification_meta(classification: ClassificationExtension<'_>) -> AnalyticsMeta {
-    let mut meta = AnalyticsMeta::new();
-    meta.set_class_names([classification.name]);
-    meta.push(AnalyticsNode::Classification(Classification {
-        label: 0,
-        confidence: classification.confidence,
-    }));
-    meta
 }
 
 impl SourceLoop for St2110VideoSrc {
@@ -680,10 +669,14 @@ impl SourceLoop for St2110VideoSrc {
                 self.idle_timeout_ns = value.as_uint().ok_or(PropError::Type)?;
                 Ok(())
             }
-            "classification-extension-id" => {
+            "classification-extension-id" | "detection-extension-id" => {
                 let id = value.as_uint().ok_or(PropError::Type)?;
-                self.classification_extension_id =
-                    NonZeroU8::new(u8::try_from(id).map_err(|_| PropError::Value)?);
+                let id = NonZeroU8::new(u8::try_from(id).map_err(|_| PropError::Value)?);
+                if name == "classification-extension-id" {
+                    self.analytics_extensions.classification = id;
+                } else {
+                    self.analytics_extensions.detection = id;
+                }
                 Ok(())
             }
             _ => Err(PropError::Unknown),
@@ -705,7 +698,13 @@ impl SourceLoop for St2110VideoSrc {
             "redundant-port" => Some(PropValue::Uint(u64::from(self.redundant_port))),
             "idle-timeout" => Some(PropValue::Uint(self.idle_timeout_ns)),
             "classification-extension-id" => Some(PropValue::Uint(
-                self.classification_extension_id
+                self.analytics_extensions
+                    .classification
+                    .map_or(0, |id| u64::from(id.get())),
+            )),
+            "detection-extension-id" => Some(PropValue::Uint(
+                self.analytics_extensions
+                    .detection
                     .map_or(0, |id| u64::from(id.get())),
             )),
             _ => None,
@@ -719,17 +718,13 @@ impl SourceLoop for St2110VideoSrc {
             let clock = MediaClock::video();
             let mut timeline = RtpArrivalTimeline::new(self.clock_sync.clone());
             let mut count = 0u64;
-            let classification_extension_id = self.classification_extension_id;
+            let analytics_extensions = self.analytics_extensions;
             let mut frames = self.receive(move |datagram| {
                 let vframe = depack.depacketize(datagram)?;
-                let classification = classification_extension_id
-                    .and_then(|id| RtpHeader::find_extension(datagram, id.get()))
-                    .and_then(ClassificationExtension::parse)
-                    .map(classification_meta);
-                Some((vframe, classification))
+                Some((vframe, analytics_extensions.extract(datagram)))
             })?;
             while let Some(received) = frames.recv().await {
-                let (vframe, classification) = received.map_err(io_err)?;
+                let (vframe, analytics) = received.map_err(io_err)?;
                 let mut frame = build_frame(
                     vframe.bytes,
                     vframe.rtp_timestamp,
@@ -737,7 +732,7 @@ impl SourceLoop for St2110VideoSrc {
                     &mut timeline,
                     count,
                 );
-                if let Some(meta) = classification {
+                if let Some(meta) = analytics {
                     frame.meta.attach(meta);
                 }
                 out.push(PipelinePacket::DataFrame(frame)).await?;
@@ -787,6 +782,13 @@ static ST2110_VIDEO_SRC_PROPS: &[PropertySpec] = &[
     )
     .with_default("0")
     .with_range("0", "255"),
+    PropertySpec::new(
+        "detection-extension-id",
+        PropKind::Uint,
+        "RFC 8285 id carrying a class name and normalized detection boxes with confidence (0 = off)",
+    )
+    .with_default("0")
+    .with_range("0", "255"),
 ];
 
 impl PadTemplates for St2110VideoSrc {
@@ -798,8 +800,13 @@ impl PadTemplates for St2110VideoSrc {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use g2g_core::meta::{AnalyticsMeta, AnalyticsNode};
+    use g2g_core::rtp::{
+        ClassificationExtension, DetectionBox, DetectionExtension, RtpHeader, RTP_HEADER_LEN,
+    };
     use g2g_core::runtime::block_on;
-    use g2g_core::{MonotonicClock, PushOutcome};
+    use g2g_core::{MonotonicClock, PushOutcome, StaticTransform};
+    use g2g_mcu::{PacketSender, RawVideoRtpSend};
     use std::sync::Arc;
 
     /// Collects the packed bytes of every DataFrame the source emits.
@@ -933,9 +940,9 @@ mod tests {
     }
 
     #[test]
-    fn classification_extension_becomes_frame_analytics_meta() {
+    fn udp_reassembles_video_and_analytics() {
         let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
-        assert_classified_picture(St2110VideoSrc::new(), |src, packet| {
+        assert_analytics(St2110VideoSrc::new(), |src, packet| {
             socket
                 .send_to(packet, ("127.0.0.1", src.local_port().expect("bound port")))
                 .unwrap();
@@ -944,7 +951,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn serial_device_reassembles_video_and_classification() {
+    fn serial_device_reassembles_video_and_analytics() {
         use core::ffi::CStr;
         use core::ptr::null_mut;
         use std::fs::File;
@@ -969,7 +976,7 @@ mod tests {
         let mut src = St2110VideoSrc::new();
         src.set_property("serial-device", PropValue::Str(path.into()))
             .unwrap();
-        assert_classified_picture(src, |src, packet| {
+        assert_analytics(src, |src, packet| {
             assert_eq!(src.local_port(), None, "the wired path uses no socket");
             let mut encoded = [0; 2810];
             let (header, payload) = packet.split_at(g2g_core::rtp::RTP_HEADER_LEN);
@@ -982,11 +989,9 @@ mod tests {
         });
     }
 
-    fn assert_classified_picture(
-        mut src: St2110VideoSrc,
-        mut send: impl FnMut(&St2110VideoSrc, &[u8]),
-    ) {
-        const EXTENSION_ID: u8 = 2;
+    fn assert_analytics(mut src: St2110VideoSrc, mut send: impl FnMut(&St2110VideoSrc, &[u8])) {
+        const CLASSIFICATION_ID: u8 = 1;
+        const DETECTION_ID: u8 = 2;
         const SIDE: usize = 8;
         let caps = Caps::RawVideo {
             format: RawVideoFormat::Gray8,
@@ -1010,7 +1015,12 @@ mod tests {
             .unwrap();
         src.set_property(
             "classification-extension-id",
-            PropValue::Uint(u64::from(EXTENSION_ID)),
+            PropValue::Uint(u64::from(CLASSIFICATION_ID)),
+        )
+        .unwrap();
+        src.set_property(
+            "detection-extension-id",
+            PropValue::Uint(u64::from(DETECTION_ID)),
         )
         .unwrap();
         src.configure_pipeline(&caps).expect("src binds");
@@ -1022,33 +1032,95 @@ mod tests {
         }
         .write(&mut label)
         .unwrap();
-        let extensions = [g2g_core::rtp::RtpHeaderExtension {
-            id: EXTENSION_ID,
-            data: &label[..label_len],
-        }];
-        let picture = alloc::vec![77u8; SIDE * SIDE];
-        let mut packetizer = St2110VideoPacketizer::new(96, 1, Sampling::Gray8, 1400);
-        let mut scratch = alloc::vec![0u8; packetizer.max_packet()];
-        let mut packets = packetizer
-            .frame_packets(&picture, SIDE, SIDE, 0, &mut scratch)
-            .unwrap()
-            .with_marker_extensions(&extensions)
-            .unwrap();
-        while let Some(packet) = packets.next_packet() {
+        let mut detection = [0; 32];
+        let len = DetectionExtension::write(
+            &[
+                (
+                    "person",
+                    DetectionBox::new([0.25, 0.125, 0.75, 0.75], 0.8).unwrap(),
+                ),
+                (
+                    "cart",
+                    DetectionBox::new([0.0, 0.0, 0.125, 0.5], 0.6).unwrap(),
+                ),
+            ],
+            &mut detection,
+        )
+        .unwrap();
+
+        struct SendPackets<F>(F);
+        impl<F: FnMut(&[u8])> PacketSender for SendPackets<F> {
+            async fn send(
+                &mut self,
+                header: &[u8; RTP_HEADER_LEN],
+                payload: &[u8],
+            ) -> Result<(), G2gError> {
+                (self.0)(&[header.as_slice(), payload].concat());
+                Ok(())
+            }
+        }
+        let tx = SendPackets(|packet: &[u8]| {
+            if !RtpHeader::parse(packet).unwrap().header.marker {
+                assert!(RtpHeader::find_extension(packet, DETECTION_ID).is_none());
+            }
             send(&src, packet);
+        });
+        let mut tx = RawVideoRtpSend::<_, 128>::new(tx, Sampling::Gray8, SIDE, SIDE, 96, 1)
+            .unwrap()
+            .with_trailer_extension(CLASSIFICATION_ID)
+            .with_prefixed_trailer_extension(DETECTION_ID);
+        let picture = alloc::vec![77u8; SIDE * SIDE];
+        for (seq, boxes) in [&detection[..len], &[], &detection[..len - 1]]
+            .into_iter()
+            .enumerate()
+        {
+            let bytes = [
+                picture.as_slice(),
+                &[boxes.len() as u8],
+                boxes,
+                &label[..label_len],
+            ]
+            .concat();
+            let frame = Frame::from_system_bytes(
+                bytes,
+                FrameTiming {
+                    pts_ns: seq as u64 * 100_000_000,
+                    ..FrameTiming::default()
+                },
+                seq as u64,
+            );
+            drop(block_on(tx.process(frame)).unwrap());
         }
 
         let mut cap = Capture::default();
         block_on(src.run(&mut cap)).expect("src runs");
-        assert_eq!(cap.frames, [picture]);
-        let meta = cap.metas[0]
-            .get::<AnalyticsMeta>()
-            .expect("the frame carries the classification");
-        let Some(AnalyticsNode::Classification(classification)) = meta.nodes.first() else {
-            panic!("expected a classification node, got {:?}", meta.nodes);
-        };
-        assert_eq!(meta.class_name(classification.label), Some("person"));
-        assert!((classification.confidence - 0.9).abs() < 0.01);
+        assert_eq!(cap.frames, [picture.clone(), picture.clone(), picture]);
+        for (index, meta) in cap.metas.iter().enumerate() {
+            let meta = meta
+                .get::<AnalyticsMeta>()
+                .expect("the frame carries the classification");
+            let Some(AnalyticsNode::Classification(classification)) = meta.nodes.first() else {
+                panic!("expected a classification node, got {:?}", meta.nodes);
+            };
+            assert_eq!(meta.class_name(classification.label), Some("person"));
+            assert!((classification.confidence - 0.9).abs() < 0.01);
+            let mut boxes = meta.detections();
+            if index == 0 {
+                let person = boxes.next().expect("the frame carries the person box");
+                assert_eq!(person.label, classification.label);
+                assert!((person.confidence - 0.8).abs() < 0.01);
+                for (actual, expected) in
+                    [person.bbox.x, person.bbox.y, person.bbox.w, person.bbox.h]
+                        .into_iter()
+                        .zip([0.25, 0.125, 0.5, 0.625])
+                {
+                    assert!((actual - expected).abs() < 0.0001);
+                }
+                let cart = boxes.next().expect("the second class has its own box");
+                assert_eq!(meta.class_name(cart.label), Some("cart"));
+            }
+            assert!(boxes.next().is_none());
+        }
     }
 
     #[test]

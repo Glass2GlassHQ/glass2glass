@@ -74,7 +74,7 @@ With g2g (`g2g-plugins` built with `std,wayland-sink,st2110,analytics`), which
 captions each frame with the board's person label:
 
 ```bash
-g2g-launch st2110videosrc port=5004 format=gray8 width=96 height=96 classification-extension-id=1 ! videoconvert ! videoscale ! video/x-raw,format=RGBA,width=480,height=480 ! analyticsoverlay show-label=true show-score=true ! fpsdisplaysink video-sink=autovideosink sync=false
+g2g-launch st2110videosrc port=5004 format=gray8 width=96 height=96 classification-extension-id=1 detection-extension-id=2 ! videoconvert ! videoscale ! video/x-raw,format=RGBA,width=480,height=480 ! analyticsoverlay show-label=true show-score=true ! fpsdisplaysink video-sink=autovideosink sync=false
 ```
 
 With GStreamer:
@@ -83,31 +83,44 @@ With GStreamer:
 gst-launch-1.0 udpsrc port=5004 caps="application/x-rtp,media=video,clock-rate=90000,encoding-name=RAW,sampling=YCbCr-4:2:2,depth=(string)8,width=(string)96,height=(string)96,colorimetry=(string)BT601-5,payload=96" ! rtpvrawdepay ! videoconvert ! videoscale ! video/x-raw,width=480,height=480 ! autovideosink sync=false
 ```
 
-The board sends about 13 frames per second. A weaker signal sends
-fewer, with longer gaps.
+The person-only build sends about 13 frames per second. A weaker signal sends
+fewer, with longer gaps. For the Wi-Fi camera demo with boxes, load the Wi-Fi
+settings from the setup above and flash with
+`cargo run --release --features camera-preview,detection-boxes`.
+`camera-preview` skips the live keyword graph and per-frame serial logging.
+Close the serial monitor after flashing and run `./esp32-wifi-preview.sh` from
+this directory. It listens on port 5004 by default and waits for the board to
+join the network. Pass the port if your `G2G_RTP_DESTINATION` uses a different one.
+The USB and Wi-Fi scripts use the same video scaling and overlay settings.
+
+Build the viewer for either script from the repo root:
+
+```bash
+cargo build -p g2g-plugins --bin g2g-launch --features std,wayland-sink,st2110,analytics
+```
 
 ## Wired camera preview
 
 From this directory, flash the wired firmware with `cargo run --release
---features usb-boxes`. This build skips Wi-Fi startup and runs the camera,
+--features usb-preview,detection-boxes`. This build skips Wi-Fi startup and runs the camera,
 on-device face localization and person classification. YuNet detects front and
-side faces, and the board tracks the highest-scoring detection and draws its box
-onto the preview. It captures 96×96 grayscale
-to match the person model's single-channel input, then sends the classified
-frames as RTP over USB serial. Use `usb-preview` instead of `usb-boxes` for the
-original person classifier and preview alone.
+side faces, and the board tracks the highest-scoring detection. It captures
+96×96 grayscale and sends the pixels, classification and detection as RTP over
+USB serial. The laptop draws the box and labels. Use just `usb-preview` for
+the person classifier and preview alone.
 
 After flashing, close the serial monitor. Plug the board into the laptop with
-a data USB cable and run the wired Glass2Glass receiver:
+a data USB cable and run `./esp32-preview.sh` from this directory. This is the
+equivalent Glass2Glass receiver command:
 
 ```bash
-g2g-launch st2110videosrc serial-device=/dev/ttyACM0 format=gray8 width=96 height=96 classification-extension-id=1 ! videoconvert ! videoscale ! video/x-raw,format=RGBA,width=480,height=480 ! analyticsoverlay show-label=true show-score=true ! fpsdisplaysink video-sink=autovideosink sync=false
+g2g-launch st2110videosrc serial-device=/dev/ttyACM0 format=gray8 width=96 height=96 classification-extension-id=1 detection-extension-id=2 ! videoconvert ! videoscale ! video/x-raw,format=RGBA,width=480,height=480 ! analyticsoverlay show-label=true show-score=true ! fpsdisplaysink video-sink=autovideosink sync=false
 ```
 
 The default `cargo run --release` build uses the Wi-Fi instructions above and
 restores that mode when flashed.
 
-The wired build bundles an int8 grayscale conversion of
+The `detection-boxes` build bundles an int8 grayscale conversion of
 [OpenCV Zoo's YuNet model](https://github.com/opencv/opencv_zoo/tree/main/models/face_detection_yunet)
 under the MIT license in `models/LICENSE-YUNET`. To regenerate the model, run
 `python3 models/convert_yunet.py face_detection_yunet_2023mar.onnx` after fetching

@@ -59,7 +59,7 @@ fn main() {
 
     let shim = glue.join("shim");
     let sdkconfig = shim.join("sdkconfig.h");
-    let usb_boxes = std::env::var_os("CARGO_FEATURE_USB_BOXES").is_some();
+    let detection_boxes = std::env::var_os("CARGO_FEATURE_DETECTION_BOXES").is_some();
     cc::Build::new()
         .cpp(true)
         .compiler(CXX)
@@ -86,7 +86,10 @@ fn main() {
         .define("TF_LITE_DISABLE_X86_NEON", None)
         .define("FLATBUFFERS_LOCALE_INDEPENDENT", "0")
         .define("ESP_NN", None)
-        .define("G2G_USB_BOXES", if usb_boxes { "1" } else { "0" })
+        .define(
+            "G2G_DETECTION_BOXES",
+            if detection_boxes { "1" } else { "0" },
+        )
         .warnings(false)
         .compile("tflm");
 

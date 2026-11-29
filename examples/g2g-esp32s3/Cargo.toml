@@ -10,8 +10,9 @@ publish = false
 [workspace]
 
 [features]
-usb-preview = []
-usb-boxes = ["usb-preview", "dep:libm"]
+camera-preview = []
+usb-preview = ["camera-preview"]
+detection-boxes = ["dep:libm"]
 
 [dependencies]
 noalloc-pipeline = { path = "../noalloc-pipeline" }

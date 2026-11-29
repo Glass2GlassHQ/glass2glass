@@ -1565,6 +1565,16 @@ default, ignores extensions) attaches each label as an `AnalyticsMeta`
 classification with no `Classifies` relation as a caption at the frame's top
 left.
 
+For object detections, `st2110videosrc detection-extension-id=<id>` reads a
+g2g RFC 8285 extension on the same last packet. Each record carries a
+length-prefixed UTF-8 class name, four big-endian normalized 16-bit edges (left,
+top, right, bottom) and an 8-bit confidence. The extension's length bounds the
+list, which can use the two-byte RFC 8285 form. Both transports use
+`g2g_core::rtp::RtpAnalyticsExtensions` to attach classification and detection
+nodes to the same frame. The normalized boxes render at the downstream display
+size. `RawVideoRtpSend::with_prefixed_trailer_extension` reads a length byte and
+optional extension data before the classification trailer.
+
 On Unix, `st2110videosrc serial-device=/dev/ttyACM0` receives the same RFC 4175
 RTP packets from a raw serial device instead of binding UDP. `g2g_core::rtpserial`
 uses an RFC 4571 length prefix inside SLIP framing so the reader can recover

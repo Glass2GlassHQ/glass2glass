@@ -163,6 +163,7 @@ pub struct RawVideoRtpSend<S, const PACKET_BYTES: usize> {
     height: usize,
     picture_bytes: usize,
     trailer_extension_id: Option<u8>,
+    prefixed_extension_id: Option<u8>,
     packet: [u8; PACKET_BYTES],
 }
 
@@ -187,12 +188,20 @@ impl<S: PacketSender, const PACKET_BYTES: usize> RawVideoRtpSend<S, PACKET_BYTES
             height,
             picture_bytes,
             trailer_extension_id: None,
+            prefixed_extension_id: None,
             packet: [0; PACKET_BYTES],
         })
     }
 
     pub fn with_trailer_extension(mut self, id: u8) -> Self {
         self.trailer_extension_id = Some(id);
+        self
+    }
+
+    /// Read an optional extension at the start of the trailer, before any
+    /// bytes for `with_trailer_extension`. A length byte of zero omits it.
+    pub fn with_prefixed_trailer_extension(mut self, id: u8) -> Self {
+        self.prefixed_extension_id = Some(id);
         self
     }
 
@@ -211,10 +220,32 @@ impl<S: PacketSender, const PACKET_BYTES: usize> StaticTransform
         let (picture, trailer) = bytes
             .split_at_checked(self.picture_bytes)
             .ok_or(G2gError::CapsMismatch)?;
+        let (prefixed_extension, trailer) = match self.prefixed_extension_id {
+            Some(id) if !trailer.is_empty() => {
+                let (&len, trailer) = trailer.split_first().ok_or(G2gError::CapsMismatch)?;
+                let (data, remainder) = trailer
+                    .split_at_checked(usize::from(len))
+                    .ok_or(G2gError::CapsMismatch)?;
+                (
+                    (!data.is_empty()).then_some(RtpHeaderExtension { id, data }),
+                    remainder,
+                )
+            }
+            _ => (None, trailer),
+        };
         let trailer_extension = self
             .trailer_extension_id
             .filter(|_| !trailer.is_empty())
             .map(|id| RtpHeaderExtension { id, data: trailer });
+        let mut extensions = [RtpHeaderExtension { id: 0, data: &[] }; 2];
+        let mut extension_count = 0;
+        for extension in [trailer_extension, prefixed_extension]
+            .into_iter()
+            .flatten()
+        {
+            extensions[extension_count] = extension;
+            extension_count += 1;
+        }
         let mut packets = self
             .packetizer
             .frame_packets(
@@ -224,7 +255,7 @@ impl<S: PacketSender, const PACKET_BYTES: usize> StaticTransform
                 input.timing.pts_ns,
                 &mut self.packet,
             )
-            .and_then(|packets| packets.with_marker_extensions(trailer_extension.as_slice()))
+            .and_then(|packets| packets.with_marker_extensions(&extensions[..extension_count]))
             .ok_or(G2gError::CapsMismatch)?;
         while let Some(packet) = packets.next_packet() {
             let (header, payload) = packet

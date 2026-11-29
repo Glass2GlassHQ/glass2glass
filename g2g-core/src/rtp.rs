@@ -15,6 +15,11 @@
 
 use core::num::NonZeroU8;
 
+mod analytics;
+#[cfg(feature = "metadata")]
+pub use analytics::RtpAnalyticsExtensions;
+pub use analytics::{DetectionBox, DetectionExtension};
+
 /// RTP fixed header length: V=2 with no CSRC list and no extension.
 pub const RTP_HEADER_LEN: usize = 12;
 
@@ -389,7 +394,12 @@ fn read_ntp_stamp(data: &[u8]) -> Option<u64> {
     (ntp != 0).then_some(ntp)
 }
 
-const CLASSIFICATION_CONFIDENCE_STEPS: f32 = u8::MAX as f32;
+const CONFIDENCE_STEPS: f32 = u8::MAX as f32;
+
+fn encode_confidence(confidence: f32) -> u8 {
+    // Float to integer casts saturate at 0 and 255.
+    (confidence * CONFIDENCE_STEPS + 0.5) as u8
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ClassificationExtension<'a> {
@@ -404,7 +414,7 @@ impl<'a> ClassificationExtension<'a> {
             return None;
         }
         Some(Self {
-            confidence: f32::from(confidence) / CLASSIFICATION_CONFIDENCE_STEPS,
+            confidence: f32::from(confidence) / CONFIDENCE_STEPS,
             name: core::str::from_utf8(name).ok()?,
         })
     }
@@ -412,8 +422,7 @@ impl<'a> ClassificationExtension<'a> {
     pub fn write(&self, out: &mut [u8]) -> Option<usize> {
         let len = self.name.len().checked_add(1)?;
         let (confidence, name) = out.get_mut(..len)?.split_first_mut()?;
-        // float to integer casts saturate at 0 and 255
-        *confidence = (self.confidence * CLASSIFICATION_CONFIDENCE_STEPS + 0.5) as u8;
+        *confidence = encode_confidence(self.confidence);
         name.copy_from_slice(self.name.as_bytes());
         Some(len)
     }
