@@ -51,9 +51,10 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{accept_async, MaybeTlsStream, WebSocketStream};
 
 use g2g_core::frame::Frame;
+use g2g_core::memory::DomainSet;
 use g2g_core::query::LatencyReport;
 use g2g_core::runtime::{run_graph, GraphNodeRef, LinkCapacity, RunStats, SourceLoop};
-use g2g_core::wire::{decode_packet, encode_packet};
+use g2g_core::wire::{decode_packet, encode_packet, ENCODABLE_DOMAINS};
 use g2g_core::{
     AsyncElement, Bin, Caps, CapsConstraint, CapsSet, ConfigureOutcome, G2gError, Graph,
     HardwareError, OutputSink, PipelineClock, PipelinePacket,
@@ -238,6 +239,13 @@ impl AsyncElement for WireStageSink {
 
     fn configure_pipeline(&mut self, _absolute_caps: &Caps) -> Result<ConfigureOutcome, G2gError> {
         Ok(ConfigureOutcome::Accepted)
+    }
+
+    fn input_domains(&self) -> DomainSet {
+        if self.meta_only {
+            return DomainSet::ALL;
+        }
+        ENCODABLE_DOMAINS
     }
 
     fn process<'a>(

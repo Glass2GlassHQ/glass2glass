@@ -68,6 +68,7 @@ impl PacketDuplex for WtClient {
         CERT_HASHES_PROP,
         crate::remotewtio::CONGESTION_PROP,
         crate::metaonly::META_ONLY_PROPERTY,
+        crate::remotetransform::IN_FLIGHT_PROPERTY,
     ];
 
     fn recv(&mut self) -> TransportFuture<'_, Option<PipelinePacket>> {

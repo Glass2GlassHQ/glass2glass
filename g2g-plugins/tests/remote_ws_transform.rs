@@ -222,3 +222,86 @@ async fn remote_ws_transform_offloads_and_returns_processed_frames() {
     let processed = server_res.expect("server ok");
     assert_eq!(processed, N as u64, "server processed every frame");
 }
+
+/// Echoes each frame back `reply_delay` after it arrives while it keeps reading,
+/// like a peer across a slow link. Returns the most frames it held unanswered
+/// at once.
+async fn delayed_echo_server(
+    listener: StdTcpListener,
+    reply_delay: std::time::Duration,
+) -> Result<usize, Box<dyn std::error::Error>> {
+    listener.set_nonblocking(true)?;
+    let listener = tokio::net::TcpListener::from_std(listener)?;
+    let (tcp, _) = listener.accept().await?;
+    let mut ws = tokio_tungstenite::accept_async(tcp).await?;
+    let mut unanswered = std::collections::VecDeque::new();
+    let mut most_unanswered = 0;
+    loop {
+        let next_due = unanswered.front().map(|(due, _)| *due);
+        tokio::select! {
+            msg = ws.next() => {
+                let Some(msg) = msg else { break };
+                let Message::Binary(bytes) = msg? else {
+                    continue;
+                };
+                match decode_packet(&bytes).map_err(|e| format!("decode: {e:?}"))? {
+                    PipelinePacket::DataFrame(frame) => {
+                        let due = tokio::time::Instant::now() + reply_delay;
+                        unanswered.push_back((due, frame));
+                        most_unanswered = most_unanswered.max(unanswered.len());
+                    }
+                    PipelinePacket::Eos => break,
+                    _ => {}
+                }
+            }
+            _ = tokio::time::sleep_until(next_due.unwrap_or_else(tokio::time::Instant::now)), if next_due.is_some() => {
+                let (_, frame) = unanswered.pop_front().expect("a reply is due");
+                let out = encode_packet(&PipelinePacket::DataFrame(frame))
+                    .map_err(|e| format!("encode: {e:?}"))?;
+                ws.send(Message::Binary(out)).await?;
+            }
+        }
+    }
+    Ok(most_unanswered)
+}
+
+#[tokio::test]
+async fn in_flight_window_keeps_several_frames_on_the_wire() {
+    const N: u8 = 8;
+    const IN_FLIGHT: u32 = 3;
+
+    let listener = StdTcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().unwrap().port();
+
+    let mut src = CountSrc {
+        n: N,
+        configured: false,
+    };
+    let mut xform = RemoteWsTransform::new(format!("ws://127.0.0.1:{port}"))
+        .with_in_flight(core::num::NonZeroU32::new(IN_FLIGHT).unwrap());
+    let mut sink = CollectSink::default();
+    let clock = ZeroClock;
+
+    let run = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        run_source_transform_sink(
+            &mut src,
+            &mut xform,
+            &mut sink,
+            &clock,
+            LatencyProfile::Live.link_capacity(),
+        ),
+    );
+    let server = delayed_echo_server(listener, std::time::Duration::from_millis(100));
+    let (run_res, server_res) = tokio::join!(run, server);
+    run_res.expect("finishes within 10s").expect("pipeline ok");
+
+    assert_eq!(
+        server_res.expect("server ok"),
+        IN_FLIGHT as usize,
+        "the peer held a full window of frames at once"
+    );
+    let sequences: Vec<u64> = sink.frames.iter().map(|(sequence, _)| *sequence).collect();
+    assert_eq!(sequences, (0..N as u64).collect::<Vec<_>>());
+    assert!(sink.eos, "stream ended on Eos");
+}

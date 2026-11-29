@@ -201,7 +201,7 @@ fn main() {
     };
 
     let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_time()
+        .enable_all()
         .build()
         .expect("build tokio runtime");
 

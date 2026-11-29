@@ -35,7 +35,7 @@ use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use g2g_core::wire::{decode_packet, encode_packet};
+use g2g_core::wire::{decode_packet, encode_packet, ENCODABLE_DOMAINS};
 use g2g_core::{
     AsyncElement, Caps, CapsConstraint, CapsSet, ConfigureOutcome, G2gError, HardwareError,
     OutputSink, PipelinePacket,
@@ -151,6 +151,10 @@ impl AsyncElement for WsWireTransform {
         = Pin<Box<dyn Future<Output = Result<(), G2gError>> + 'a>>
     where
         Self: 'a;
+
+    fn input_domains(&self) -> g2g_core::memory::DomainSet {
+        ENCODABLE_DOMAINS
+    }
 
     fn intercept_caps(&self, upstream_caps: &Caps) -> Result<Caps, G2gError> {
         // Identity, media-agnostic: the remote stage may add metadata but does

@@ -32,7 +32,7 @@ use core::pin::Pin;
 use alloc::boxed::Box;
 use alloc::string::String;
 
-use g2g_core::wire::encode_packet;
+use g2g_core::wire::{encode_packet, ENCODABLE_DOMAINS};
 use g2g_core::{
     AsyncElement, Caps, CapsConstraint, ConfigureOutcome, G2gError, HardwareError, OutputSink,
     PadTemplate, PadTemplates, PipelinePacket,
@@ -123,6 +123,10 @@ impl AsyncElement for WsWireSink {
         = Pin<Box<dyn Future<Output = Result<(), G2gError>> + 'a>>
     where
         Self: 'a;
+
+    fn input_domains(&self) -> g2g_core::memory::DomainSet {
+        ENCODABLE_DOMAINS
+    }
 
     fn intercept_caps(&self, upstream_caps: &Caps) -> Result<Caps, G2gError> {
         // A generic transport: whatever upstream produces is what we ship.

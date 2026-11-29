@@ -31,6 +31,9 @@ use g2g_core::{
     PadTemplate, PadTemplates, PipelinePacket, PropError, PropValue, PropertySpec, Reconfigure,
 };
 
+use g2g_core::memory::DomainSet;
+use g2g_core::wire::ENCODABLE_DOMAINS;
+
 use crate::remotesource::TransportFuture;
 use crate::remotewire::PeerCaps;
 
@@ -199,6 +202,10 @@ impl<T: PacketClient> AsyncElement for RemoteClient<T> {
 
     fn caps_constraint_as_sink(&self) -> CapsConstraint<'_> {
         CapsConstraint::AcceptsAny
+    }
+
+    fn input_domains(&self) -> DomainSet {
+        ENCODABLE_DOMAINS
     }
 
     fn configure_pipeline(&mut self, absolute_caps: &Caps) -> Result<ConfigureOutcome, G2gError> {

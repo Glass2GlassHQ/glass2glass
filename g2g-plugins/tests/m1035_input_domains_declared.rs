@@ -66,6 +66,20 @@ fn file_sink_takes_system_frames() {
     );
 }
 
+#[cfg(feature = "remote")]
+#[test]
+fn remote_sink_takes_the_domains_the_wire_encodes() {
+    let sink = g2g_plugins::remotesink::RemoteSink::new(([127, 0, 0, 1], 9600).into());
+    assert_eq!(sink.input_domains(), g2g_core::wire::ENCODABLE_DOMAINS);
+}
+
+#[cfg(feature = "remote-ws")]
+#[test]
+fn remote_transform_takes_the_domains_the_wire_encodes() {
+    let transform = g2g_plugins::remotewstransform::RemoteWsTransform::new("ws://127.0.0.1:9602");
+    assert_eq!(transform.input_domains(), g2g_core::wire::ENCODABLE_DOMAINS);
+}
+
 /// The guard against an accidental flip of the trait default: a pass-through
 /// element imposes no domain requirement, so a GPU frame crosses it untouched.
 #[test]

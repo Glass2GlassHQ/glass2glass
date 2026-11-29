@@ -29,9 +29,9 @@
 //! row-major bytes (the one copy a strided chain pays when it must leave the
 //! process). A device-resident domain (CUDA, D3D11, wgpu, DMABUF, ...) is a
 //! bare pointer into another process's GPU and cannot be shipped, so
-//! [`encode_packet`] returns [`WireError::UnsupportedDomain`]: put an explicit
-//! download element (e.g. `CudaDownload`) before a `RemoteSink` to reach the
-//! wire, exactly as the pipeline already requires to reach a CPU sink.
+//! [`encode_packet`] returns [`WireError::UnsupportedDomain`]. The remote
+//! elements declare [`ENCODABLE_DOMAINS`] as their input domains, so the
+//! domain-converter splice puts a download element in front of them.
 //!
 //! Per-frame metadata (the `metadata` feature) is carried when both peers build
 //! with it: the two concrete meta types, `AnalyticsMeta` (the detection graph)
@@ -55,7 +55,7 @@ use crate::caps::{
 };
 use crate::channels::ChannelLayout;
 use crate::frame::{Frame, FrameTiming, PipelinePacket};
-use crate::memory::{MemoryDomain, SystemSlice};
+use crate::memory::{DomainSet, MemoryDomain, MemoryDomainKind, SystemSlice};
 use crate::meta::FrameMetaSet;
 use crate::segment::Segment;
 use crate::tensor::MAX_TENSOR_RANK;
@@ -69,6 +69,9 @@ use crate::tensor::MAX_TENSOR_RANK;
 /// arrival instead of the sender's own arrival stamp; version 8 added the
 /// bitstream alignment to compressed video caps.
 pub const WIRE_VERSION: u8 = 8;
+
+pub const ENCODABLE_DOMAINS: DomainSet =
+    DomainSet::only(MemoryDomainKind::System).with(MemoryDomainKind::SystemView);
 
 /// Failure decoding (or encoding) a [`PipelinePacket`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2224,6 +2227,7 @@ mod tests {
             encode_packet(&PipelinePacket::DataFrame(frame)),
             Err(WireError::UnsupportedDomain)
         );
+        assert!(!ENCODABLE_DOMAINS.contains(MemoryDomainKind::DmaBuf));
     }
 
     #[test]
@@ -2286,6 +2290,7 @@ mod tests {
             },
             other => panic!("expected DataFrame, got {other:?}"),
         }
+        assert!(ENCODABLE_DOMAINS.contains(MemoryDomainKind::SystemView));
     }
 
     #[test]

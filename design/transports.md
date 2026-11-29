@@ -691,9 +691,11 @@ and a native peer speak the identical format.
 
 Only CPU memory crosses the wire: `MemoryDomain::System` bytes verbatim,
 `SystemView` materialized to dense bytes. A device-resident domain, CUDA, wgpu,
-D3D11 or DMABUF, returns `WireError::UnsupportedDomain`, so a GPU frame must
-pass an explicit download element first, exactly as reaching any CPU sink
-already requires.
+D3D11 or DMABUF, returns `WireError::UnsupportedDomain`. Every element that
+encodes frames declares `wire::ENCODABLE_DOMAINS` as its input domains, so the
+domain-converter splice puts a download in front of it when a GPU element feeds
+it. The stage's reply sink in `meta-only` mode sends no pixels and accepts any
+domain.
 
 ### TCP carrier
 
@@ -772,6 +774,17 @@ ends have to agree, so a payload arriving in that mode fails the run rather than
 being discarded. `metaonly.rs` holds the property and the merge, shared by the
 native transforms and the wasm `WsWireTransform` (`with_meta_only`).
 
+`in-flight` sets how many frames the native transforms send before waiting for
+the oldest reply. The default of 1 waits for each reply, which caps throughput
+at one frame per round trip plus the peer's processing time. A larger window
+keeps the link busy when that time exceeds the frame period. A transform only
+emits while processing an input packet, so a reply that arrives between input
+frames waits for the next one unless the window is full, up to one frame period
+of extra latency. Each reply is polled once and dropped when not ready, so every
+`PacketDuplex::recv` must be cancel-safe. A `CapsChanged`, `Segment`, `Flush` or
+`Eos` first waits for every outstanding reply, keeping downstream order. The
+wasm `WsWireTransform` still sends one frame at a time.
+
 `serve_ws_stage` is the peer half. It takes a `Bin` with exactly one ghost
 input and one ghost output, accepts one client and splits the connection. The
 read half backs a source that discovers the caps from the leading message and
@@ -784,7 +797,7 @@ side branches that end in local sinks, muxers that rejoin. A linear chain is
 just a bin whose transforms are linked in a row. Its `meta_only` flag is the
 serving end of the mode above.
 
-The client sends one frame and waits for its reply before the next, so the bin
+The client keeps at most `in-flight` frames unanswered, one by default, so the bin
 has to deliver exactly one frame to its ghost output per frame on its ghost
 input, in order, keeping that frame's `sequence`, and without waiting on a
 later frame. The source records the sequence of each frame it reads, and the
