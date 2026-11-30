@@ -991,7 +991,7 @@ fn parse_line(line: &str) {
 const METADATA_PAYLOAD_TYPE: u8 = 107;
 /// The two SDP encoding names a served metadata track is offered under.
 const ONVIF_METADATA_PLAIN: &str = "vnd.onvif.metadata";
-const ONVIF_METADATA_GZIP: &str = "vnd.onvif.metadata.gzip";
+const ONVIF_METADATA_GZIP: &str = "vnd.onvif.metadata+gzip";
 const METADATA_CLOCK_HZ: u32 = 90_000;
 /// The metadata stream's synchronization source, the same on its RTP packets
 /// and its sender report so the client accepts both as one stream.
@@ -1009,16 +1009,12 @@ const REPORT_RTP_TIMESTAMP: u32 = 900_000;
 /// The first document is split across two RTP packets so the client has to
 /// concatenate to the marker bit, and the sender report is sent after it, so
 /// the frames before and after the report can be told apart.
-fn serve_onvif_metadata(
-    documents: Vec<Vec<u8>>,
-    encoding_name: &'static str,
-    report_ntp: u64,
-) -> String {
+fn serve_onvif_metadata(documents: Vec<Vec<u8>>, sdp: String, report_ntp: u64) -> String {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
     let port = listener.local_addr().unwrap().port();
     std::thread::spawn(move || {
         let (stream, _) = listener.accept().expect("one client");
-        serve_session(stream, documents, encoding_name, report_ntp);
+        serve_session(stream, documents, sdp, report_ntp);
     });
     format!("rtsp://127.0.0.1:{port}/stream")
 }
@@ -1026,7 +1022,7 @@ fn serve_onvif_metadata(
 fn serve_session(
     mut stream: std::net::TcpStream,
     documents: Vec<Vec<u8>>,
-    encoding_name: &'static str,
+    sdp: String,
     report_ntp: u64,
 ) {
     use std::io::{Read, Write};
@@ -1059,17 +1055,14 @@ fn serve_session(
                     &[("Public", "OPTIONS, DESCRIBE, SETUP, PLAY, TEARDOWN")],
                     b"",
                 ),
-                "DESCRIBE" => {
-                    let sdp = sdp(encoding_name);
-                    rtsp_response(
-                        &cseq,
-                        &[
-                            ("Content-Type", "application/sdp"),
-                            ("Content-Base", &format!("{uri}/")),
-                        ],
-                        sdp.as_bytes(),
-                    )
-                }
+                "DESCRIBE" => rtsp_response(
+                    &cseq,
+                    &[
+                        ("Content-Type", "application/sdp"),
+                        ("Content-Base", &format!("{uri}/")),
+                    ],
+                    sdp.as_bytes(),
+                ),
                 "SETUP" => {
                     let transport = header_value(&request, "transport").unwrap_or_default();
                     let pair = interleaved_channels(&transport)
@@ -1126,6 +1119,15 @@ fn serve_session(
 }
 
 fn sdp(encoding_name: &str) -> String {
+    sdp_with(encoding_name, "H264/90000", "")
+}
+
+// cameras in the field send an H.264 clock rate of 0 and a media line whose format list is empty
+fn quirky_camera_sdp(encoding_name: &str) -> String {
+    sdp_with(encoding_name, "H264/0", "m=audio 0 RTP/AVP \r\n")
+}
+
+fn sdp_with(encoding_name: &str, video_rtpmap: &str, trailing_media: &str) -> String {
     format!(
         "v=0\r\n\
          o=- 0 0 IN IP4 127.0.0.1\r\n\
@@ -1133,12 +1135,13 @@ fn sdp(encoding_name: &str) -> String {
          c=IN IP4 0.0.0.0\r\n\
          t=0 0\r\n\
          m=video 0 RTP/AVP 96\r\n\
-         a=rtpmap:96 H264/90000\r\n\
+         a=rtpmap:96 {video_rtpmap}\r\n\
          a=control:streamid=0\r\n\
          m=application 0 RTP/AVP {METADATA_PAYLOAD_TYPE}\r\n\
          a=rtpmap:{METADATA_PAYLOAD_TYPE} {encoding_name}/{METADATA_CLOCK_HZ}\r\n\
          a=control:streamid=1\r\n\
-         a=recvonly\r\n",
+         a=recvonly\r\n\
+         {trailing_media}",
     )
 }
 
@@ -1296,10 +1299,18 @@ async fn play_metadata_track_with_report(
     encoding_name: &'static str,
     report_ntp: u64,
 ) -> Vec<Frame> {
+    play_described_session(documents, sdp(encoding_name), report_ntp).await
+}
+
+async fn play_described_session(
+    documents: Vec<Vec<u8>>,
+    sdp: String,
+    report_ntp: u64,
+) -> Vec<Frame> {
     use g2g_core::MultiOutputSource;
     use g2g_plugins::rtspsrcn::RtspSrcN;
 
-    let url = serve_onvif_metadata(documents, encoding_name, report_ntp);
+    let url = serve_onvif_metadata(documents, sdp, report_ntp);
     let mut src = RtspSrcN::new(url).with_outputs(2);
     src.set_property("onvif-metadata", PropValue::Bool(true))
         .expect("onvif-metadata is a declared property");
@@ -1368,6 +1379,26 @@ async fn an_uncompressed_metadata_track_arrives_whole() {
     assert_eq!(frames[0].meta.get::<WallClockMeta>(), None);
     assert_wall_clock(&frames[1], SERVER_REPORT_NANOS + 1_000_000_000);
     assert_wall_clock(&frames[2], SERVER_REPORT_NANOS + 2_000_000_000);
+}
+
+#[tokio::test]
+async fn a_camera_sdp_with_a_formatless_media_line_and_a_zero_clock_still_plays() {
+    let documents = streamed_documents();
+
+    let frames = play_described_session(
+        documents.clone(),
+        quirky_camera_sdp(ONVIF_METADATA_PLAIN),
+        unix_nanos_to_ntp(SERVER_REPORT_NANOS),
+    )
+    .await;
+
+    assert_eq!(frames.len(), documents.len());
+    for (frame, document) in frames.iter().zip(&documents) {
+        assert_eq!(
+            frame.domain.as_system_slice().expect("system memory"),
+            document.as_slice(),
+        );
+    }
 }
 
 /// A sender report names its instant as a 32-bit binary fraction of a second,

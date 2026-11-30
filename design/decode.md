@@ -769,7 +769,7 @@ discovery and stream-URI resolution.
 ### ONVIF analytics metadata
 
 The camera's scene description is a separate RTSP track, `m=application` with an
-`a=rtpmap` encoding name of `vnd.onvif.metadata` or `vnd.onvif.metadata.gzip`
+`a=rtpmap` encoding name of `vnd.onvif.metadata` or `vnd.onvif.metadata+gzip`
 (Streaming Specification 5.2.2.4). `RtspSrcN` subscribes it on a pad of its own
 when `onvif-metadata` is set, after video and audio. The property is off by
 default, so an existing consumer and the `playbin` hook negotiate what they did
@@ -779,11 +779,10 @@ audio one's slot rather than growing the element past what was linked.
 retina concatenates the RTP payloads to the marker bit, which closes one XML
 document. The element inflates a gzip member with `zlib-rs` and
 bounded output, and emits the whole `tt:MetadataStream` document as one
-`Caps::OnvifMetadata` frame. The Streaming Specification writes the compressed
-encoding name `vnd.onvif.metadata+gzip` while retina matches
-`vnd.onvif.metadata.gzip`, and a set-up stream retina cannot depacketize fails
-the whole session, so a track advertised with the specification's spelling, or
-with an EXI coding which g2g has no decoder for, is logged and left alone.
+`Caps::OnvifMetadata` frame. retina builds no depacketizer for the
+`vnd.onvif.metadata.gzip` spelling, and a set-up stream retina cannot
+depacketize fails the whole session, so a track advertised with that spelling,
+or with an EXI coding which g2g has no decoder for, is logged and left alone.
 
 ### onvifmetadataparse
 

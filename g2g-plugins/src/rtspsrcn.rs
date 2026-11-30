@@ -86,14 +86,13 @@ pub const VIDEO_PORT: usize = 0;
 /// The audio track's output pad, present only when the SDP offered audio.
 pub const AUDIO_PORT: usize = 1;
 
-/// The GZIP variant's encoding name as retina spells it. The Streaming spec
-/// writes it [`ONVIF_METADATA_SPEC_GZIP_ENCODING`] instead.
-const ONVIF_METADATA_GZIP_ENCODING: &str = "vnd.onvif.metadata.gzip";
-/// The GZIP variant's encoding name as the Streaming spec writes it. retina
-/// 0.4.19 builds no depacketizer for this spelling, and a set-up stream it
+/// The GZIP variant's encoding name as the Streaming spec writes it.
+const ONVIF_METADATA_GZIP_ENCODING: &str = "vnd.onvif.metadata+gzip";
+/// A dotted spelling of the GZIP variant's encoding name. retina builds no
+/// depacketizer for it, and a set-up stream it
 /// cannot depacketize fails the whole session at `demuxed()`, so a track
 /// advertised this way is skipped rather than played.
-const ONVIF_METADATA_SPEC_GZIP_ENCODING: &str = "vnd.onvif.metadata+gzip";
+const ONVIF_METADATA_DOTTED_GZIP_ENCODING: &str = "vnd.onvif.metadata.gzip";
 /// EXI-coded metadata tracks. g2g has no EXI decoder, so they are skipped.
 const ONVIF_METADATA_EXI_ENCODINGS: &[&str] =
     &["vnd.onvif.metadata.exi.onvif", "vnd.onvif.metadata.exi.ext"];
@@ -677,9 +676,9 @@ fn audio_stream_index(
 }
 
 /// The first ONVIF analytics metadata track g2g can play, and whether its
-/// payload is gzip-compressed. Tracks advertised with the Streaming spec's
-/// `+gzip` spelling or with an EXI coding are logged and skipped: retina builds
-/// no depacketizer for the first, and g2g has no EXI decoder for the second.
+/// payload is gzip-compressed. Tracks advertised with the old `.gzip` spelling
+/// or with an EXI coding are logged and skipped: retina builds no depacketizer
+/// for the first, and g2g has no EXI decoder for the second.
 fn onvif_metadata_stream_index(streams: &[retina::client::Stream]) -> Option<(usize, bool)> {
     streams.iter().enumerate().find_map(|(i, s)| {
         if s.media() != "application" {
@@ -696,9 +695,9 @@ fn onvif_metadata_gzip(encoding_name: &str) -> Option<bool> {
     match encoding_name {
         ONVIF_METADATA_ENCODING => Some(false),
         ONVIF_METADATA_GZIP_ENCODING => Some(true),
-        ONVIF_METADATA_SPEC_GZIP_ENCODING => {
+        ONVIF_METADATA_DOTTED_GZIP_ENCODING => {
             std::eprintln!(
-                "rtspsrcn: skipping the {ONVIF_METADATA_SPEC_GZIP_ENCODING} track: retina has no \
+                "rtspsrcn: skipping the {ONVIF_METADATA_DOTTED_GZIP_ENCODING} track: retina has no \
                  depacketizer for that spelling and setting it up would fail the whole session",
             );
             None
@@ -1733,9 +1732,12 @@ mod tests {
             onvif_metadata_gzip(ONVIF_METADATA_GZIP_ENCODING),
             Some(true)
         );
-        // retina has no depacketizer for the specification's `+gzip` spelling,
-        // and none for EXI, so those tracks are left alone.
-        assert_eq!(onvif_metadata_gzip(ONVIF_METADATA_SPEC_GZIP_ENCODING), None);
+        // retina has no depacketizer for the old `.gzip` spelling, and g2g no
+        // EXI decoder, so those tracks are left alone.
+        assert_eq!(
+            onvif_metadata_gzip(ONVIF_METADATA_DOTTED_GZIP_ENCODING),
+            None
+        );
         for exi in ONVIF_METADATA_EXI_ENCODINGS {
             assert_eq!(onvif_metadata_gzip(exi), None);
         }
