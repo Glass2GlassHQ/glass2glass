@@ -913,6 +913,11 @@ jobs:
           --test m739_screencapture --test m2061_atenc -- --nocapture
       - name: test g2g-plugins (metal window)
         run: cargo test -p g2g-plugins --locked --features metal-sink --test m2065_metal_window
+      - name: test g2g-plugins (ipcpipeline)
+        run: >
+          cargo test -p g2g-plugins --locked --features ipcpipeline
+          --test m2658_ipcpipeline --test m2659_ipcpipeline_seek_latency
+          --test m2664_ipcpipeline_bus_progress --test m2665_ipcpipeline_fan_out
       - name: check g2g-ml (wgpu + burn, Metal)
         run: cargo check -p g2g-ml --locked --all-targets --features wgpu,burn
 

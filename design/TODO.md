@@ -266,8 +266,8 @@ libraries installed.
   latency of `remotesink` / `remotesrc` and `remotewtsink` / `remotewtsrc`
   between two machines that reach each other directly, not through an ssh
   tunnel.
-- **ipcpipeline.** Send the path latency again when it changes mid-run. Run it
-  on macOS. Add a spawn helper that starts the follower with privileges dropped
+- **ipcpipeline.** Send the path latency again when it changes mid-run. Add a
+  spawn helper that starts the follower with privileges dropped
   (seccomp, Landlock, namespaces). When one follower feeds several controlling
   `ipcpipelinesrc`, each relays the controller's seek, so the follower seeks
   once per socket and a mid-run seek can answer `Superseded`: send each seek to
