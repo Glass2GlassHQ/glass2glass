@@ -1400,6 +1400,14 @@ pub mod ipcpipelinesrc;
 #[cfg(any(feature = "remote", feature = "remote-ws", feature = "webtransport"))]
 pub mod remotesource;
 
+#[cfg(any(
+    feature = "remote",
+    feature = "remote-ws",
+    feature = "webtransport",
+    all(target_arch = "wasm32", feature = "web")
+))]
+pub mod packetclient;
+
 // Shared send-side core for the distributed-graph sink elements (TCP RemoteSink
 // + WebSocket RemoteWsSink + WebTransport RemoteWtSink), parameterized over the
 // transport.
@@ -1421,9 +1429,13 @@ pub mod metaonly;
 pub mod remotewsstage;
 
 // Shared core for the distributed-graph remote-transform elements (WebSocket
-// RemoteWsTransform + WebTransport RemoteWtTransform): the FIFO frame-out /
+// RemoteWsTransform + WebTransport RemoteWtTransform + browser WsWireTransform): the FIFO frame-out /
 // processed-frame-back round trip, parameterized over the transport.
-#[cfg(any(feature = "remote-ws", feature = "webtransport"))]
+#[cfg(any(
+    feature = "remote-ws",
+    feature = "webtransport",
+    all(target_arch = "wasm32", feature = "web")
+))]
 pub mod remotetransform;
 
 // Shared `host`/`address` + `port` property get/set for the network source/sink

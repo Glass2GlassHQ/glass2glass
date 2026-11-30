@@ -47,9 +47,10 @@ use tokio_tungstenite::{accept_async, client_async, WebSocketStream};
 use g2g_core::{G2gError, PipelinePacket, PropError, PropKind, PropValue, PropertySpec};
 
 use crate::filesink::io_err;
-use crate::remoteclient::{PacketClient, RemoteClient};
+use crate::packetclient::PacketClient;
+use crate::packetclient::TransportFuture;
+use crate::remoteclient::{PacketSink, RemoteClient};
 use crate::remotepassphrase::{self, Passphrase};
-use crate::remotesource::TransportFuture;
 use crate::remotetcptls::{self, RemoteStream};
 use crate::remotewsio::{bind_addr_of, send_wire, ws_err};
 
@@ -98,7 +99,7 @@ impl WsClient {
     }
 }
 
-impl PacketClient for WsClient {
+impl PacketSink for WsClient {
     const NAME: &'static str = "Remote WebSocket sink";
     const DESCRIPTION: &'static str =
         "Serializes the PipelinePacket stream and sends it over a WebSocket to a remote RemoteWsSrc";
@@ -123,7 +124,9 @@ impl PacketClient for WsClient {
         .with_default("false"),
         remotepassphrase::PASSPHRASE_PROP,
     ];
+}
 
+impl PacketClient for WsClient {
     fn is_connected(&self) -> bool {
         self.socket.is_some()
     }

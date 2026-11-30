@@ -240,14 +240,24 @@ pub fn run_websocket_ortdetect_to_canvas(url: String, canvas_id: String, model_u
 /// server running the real `OrtInference` -> `DetectionPostprocess` chain) runs
 /// whatever subgraph it likes. Inference moved off the browser by swapping one
 /// generic element. `detect_url` is the server's WebSocket (e.g. `ws://127.0.0.1:9602`).
+/// `in_flight` is the transform's `in-flight` window, 1 when omitted.
 #[wasm_bindgen]
-pub fn run_websocket_remotedetect_to_canvas(url: String, canvas_id: String, detect_url: String) {
+pub fn run_websocket_remotedetect_to_canvas(
+    url: String,
+    canvas_id: String,
+    detect_url: String,
+    in_flight: Option<u32>,
+) {
+    use core::num::NonZeroU32;
     use g2g_plugins::wswiretransform::WsWireTransform;
 
+    let mut det = WsWireTransform::new(detect_url);
+    if let Some(frames) = in_flight {
+        det = det.with_in_flight(NonZeroU32::new(frames).expect("in_flight is at least 1"));
+    }
     spawn_local(async move {
         let mut src = WebSocketSrc::new(url, h264_ingest_caps());
         let mut dec = WebCodecsDecode::new();
-        let mut det = WsWireTransform::new(detect_url);
         let mut overlay = AnalyticsOverlay::new().with_thickness(3);
         let mut sink = CanvasSink::new(canvas_id);
         let clock = WasmClock::new();

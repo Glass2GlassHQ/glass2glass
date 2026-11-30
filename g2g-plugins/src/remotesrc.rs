@@ -25,8 +25,9 @@ use std::net::{SocketAddr, TcpListener as StdTcpListener};
 
 use g2g_core::{Caps, PipelinePacket, PropError, PropKind, PropValue, PropertySpec};
 
+use crate::packetclient::TransportFuture;
 use crate::remotepassphrase::{self, Passphrase};
-use crate::remotesource::{listen_tcp, PacketTransport, RemoteSource, TransportFuture};
+use crate::remotesource::{listen_tcp, PacketTransport, RemoteSource};
 use crate::remotetcptls::{self, PassphraseServer, RemoteStream};
 use crate::remotewire::leading_caps;
 use crate::remotewire::FramedRead;

@@ -19,7 +19,7 @@ use alloc::string::String;
 
 use g2g_core::{G2gError, PipelinePacket, PropKind, PropertySpec};
 
-use crate::remotesource::TransportFuture;
+use crate::packetclient::TransportFuture;
 use crate::remotetransform::{PacketDuplex, RemoteTransform};
 use crate::remotewsio::recv_wire;
 use crate::remotewssink::WsClient;

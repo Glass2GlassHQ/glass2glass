@@ -38,10 +38,7 @@ use g2g_core::{
 
 use crate::arrivalstamp::SenderTimelineShift;
 use crate::filesink::io_err;
-
-/// A future returned by a [`PacketTransport`] method, borrowing its argument for
-/// the future's lifetime (the codebase's dyn-safe boxed-future idiom).
-pub type TransportFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, G2gError>> + 'a>>;
+use crate::packetclient::TransportFuture;
 
 /// Transport-specific hooks for [`RemoteSource`]. Implemented by `TcpTransport`,
 /// `WsTransport` and `WtTransport`.

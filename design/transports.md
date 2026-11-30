@@ -798,7 +798,10 @@ leading `CapsChanged` is config and gets no reply, then one `DataFrame` per
 frame with one processed reply each, then `Eos`. `Segment` and `Flush` pass
 through locally. The native `RemoteWsTransform` is a tokio-tungstenite client
 that offloads a middle stage to another machine, and the browser
-`WsWireTransform` is its wasm twin.
+`WsWireTransform` is its wasm twin. All three transforms are
+`RemoteTransform<T>` over a `PacketDuplex` transport, so the browser one runs
+the same protocol code. `PacketClient` is bound on `ElementBound`, which is
+`Send` only under `multi-thread`, so the `!Send` browser socket fits it.
 
 `meta-only` drops the return pixels for a stage that leaves them alone: the
 client keeps the frame it sent, the peer replies with an empty payload carrying
@@ -807,7 +810,7 @@ ends have to agree, so a payload arriving in that mode fails the run rather than
 being discarded. `metaonly.rs` holds the property and the merge, shared by the
 native transforms and the wasm `WsWireTransform` (`with_meta_only`).
 
-`in-flight` sets how many frames the native transforms send before waiting for
+`in-flight` sets how many frames the transforms send before waiting for
 the oldest reply. The default of 1 waits for each reply, which caps throughput
 at one frame per round trip plus the peer's processing time. A larger window
 keeps the link busy when that time exceeds the frame period. A transform only
@@ -815,8 +818,7 @@ emits while processing an input packet, so a reply that arrives between input
 frames waits for the next one unless the window is full, up to one frame period
 of extra latency. Each reply is polled once and dropped when not ready, so every
 `PacketDuplex::recv` must be cancel-safe. A `CapsChanged`, `Segment`, `Flush` or
-`Eos` first waits for every outstanding reply, keeping downstream order. The
-wasm `WsWireTransform` still sends one frame at a time.
+`Eos` first waits for every outstanding reply, keeping downstream order.
 
 `serve_ws_stage` is the peer half. It takes a `Bin` with exactly one ghost
 input and one ghost output, accepts one client and splits the connection. The

@@ -145,6 +145,20 @@ overrides `G2G_CHROME`, `G2G_WIRE_SERVER_BIN`.
 node headless/run-wireingest.mjs  # -> PASS ...
 ```
 
+### Headless test (remote detect)
+
+`headless/run-remotedetect.mjs` drives `WebSocketSrc -> WebCodecsDecode ->
+WsWireTransform -> AnalyticsOverlay -> CanvasSink` against `detect-server`, which
+runs native YOLOv8n on each frame, once with `in-flight` 1 and once with 4. It
+asserts each run finishes clean with the frames on the canvas and the person box
+drawn, and that the wider window spends less time per transform call. It needs
+`models/` from `get-detection-assets.sh`. Env overrides `G2G_CHROME`,
+`G2G_WS_SERVER_BIN`, `G2G_DETECT_SERVER_BIN`.
+
+```sh
+G2G_CHROME=/usr/bin/chromium-browser node headless/run-remotedetect.mjs  # -> PASS
+```
+
 ## Pieces
 
 | File | Role |
@@ -158,7 +172,7 @@ node headless/run-wireingest.mjs  # -> PASS ...
 | `serve.sh` | `python3 -m http.server` (no special headers) |
 | `fixtures/` | committed tiny deterministic ONNX detector (`tiny-detect.onnx`) + `gen-tiny-detect.py` |
 | `wire-serve-server/` | native `VideoTestSrc -> RemoteWsSink listen=true`: serves the wire stream to a browser `WsWireSrc` |
-| `headless/` | `run-ortdetect.mjs` + `ortdetect.html` (ort-web chain), `run-worker.mjs` + `worker.html` (worker executor), `run-wireingest.mjs` + `wireingest.html` (wire ingest) |
+| `headless/` | `run-ortdetect.mjs` + `ortdetect.html` (ort-web chain), `run-worker.mjs` + `worker.html` (worker executor), `run-wireingest.mjs` + `wireingest.html` (wire ingest), `run-remotedetect.mjs` + `remotedetect.html` (remote transform) |
 
 ## Notes
 

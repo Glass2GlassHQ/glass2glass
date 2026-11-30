@@ -20,17 +20,19 @@
 //! Wire protocol (the g2g-core wire codec, one binary WebSocket message per
 //! packet): the client sends a leading `CapsChanged` (RGBA + dims) then one
 //! `DataFrame` per frame; the server replies one `DataFrame` per frame, the same
-//! frame with an `AnalyticsMeta` (the detections) attached in band. FIFO, one
-//! frame in flight.
+//! frame with an `AnalyticsMeta` (the detections) attached in band, in the
+//! order the frames arrived.
 //!
 //! Standalone dev tool (not a g2g element). Usage:
 //!   cargo run --release -- [bind=127.0.0.1:8090] [model=../models/yolov8n.onnx]
+
+use std::task::{Context, Poll};
 
 use futures_util::{SinkExt, StreamExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_tungstenite::tungstenite::Message;
 
-use g2g_core::element::{AsyncElement, BoxFuture, OutputSink, PushOutcome};
+use g2g_core::element::{AsyncElement, OutputSink, PushOutcome};
 use g2g_core::frame::{Frame, FrameTiming, PipelinePacket};
 use g2g_core::memory::MemoryDomain;
 use g2g_core::wire::{decode_packet, encode_packet};
@@ -53,17 +55,19 @@ struct OneFrame {
     bytes: Option<Vec<u8>>,
 }
 impl OutputSink for OneFrame {
-    fn push<'a>(&'a mut self, packet: PipelinePacket) -> BoxFuture<'a, Result<PushOutcome, G2gError>> {
-        Box::pin(async move {
-            if let PipelinePacket::DataFrame(f) = packet {
-                if self.bytes.is_none() {
-                    if let Some(s) = f.domain.as_system_slice() {
-                        self.bytes = Some(s.to_vec());
-                    }
+    fn poll_push(
+        &mut self,
+        _cx: &mut Context<'_>,
+        packet_slot: &mut Option<PipelinePacket>,
+    ) -> Poll<Result<PushOutcome, G2gError>> {
+        if let Some(PipelinePacket::DataFrame(f)) = packet_slot.take() {
+            if self.bytes.is_none() {
+                if let Some(s) = f.domain.as_system_slice() {
+                    self.bytes = Some(s.to_vec());
                 }
             }
-            Ok(PushOutcome::Accepted)
-        })
+        }
+        Poll::Ready(Ok(PushOutcome::Accepted))
     }
 }
 
@@ -73,15 +77,17 @@ struct MetaSink {
     dets: Vec<g2g_core::ObjectDetection>,
 }
 impl OutputSink for MetaSink {
-    fn push<'a>(&'a mut self, packet: PipelinePacket) -> BoxFuture<'a, Result<PushOutcome, G2gError>> {
-        Box::pin(async move {
-            if let PipelinePacket::DataFrame(f) = &packet {
-                if let Some(a) = f.meta.get::<g2g_core::AnalyticsMeta>() {
-                    self.dets = a.detections().copied().collect();
-                }
+    fn poll_push(
+        &mut self,
+        _cx: &mut Context<'_>,
+        packet_slot: &mut Option<PipelinePacket>,
+    ) -> Poll<Result<PushOutcome, G2gError>> {
+        if let Some(PipelinePacket::DataFrame(f)) = packet_slot.take() {
+            if let Some(a) = f.meta.get::<g2g_core::AnalyticsMeta>() {
+                self.dets = a.detections().copied().collect();
             }
-            Ok(PushOutcome::Accepted)
-        })
+        }
+        Poll::Ready(Ok(PushOutcome::Accepted))
     }
 }
 

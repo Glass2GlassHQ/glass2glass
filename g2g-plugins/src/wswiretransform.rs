@@ -21,253 +21,208 @@
 //! the format). The protocol matches the native transform, kept strictly FIFO so
 //! each per-frame read pairs with its frame: the leading `CapsChanged` (config,
 //! no reply), then one `DataFrame` per frame (one processed reply each), then
-//! `Eos`; `Segment` / `Flush` pass through locally. Requests are serialized (one
-//! frame in flight; the linear browser chain processes one frame at a time).
+//! `Eos`; `Segment` / `Flush` pass through locally. `in-flight` sets how many
+//! frames are sent before the oldest reply is awaited.
 //!
 //! Bandwidth note: this round-trips the whole frame both ways, the honest cost of
 //! a generic packet-in / packet-out transform. `with_meta_only` drops the return
 //! pixels for a stage that only attaches metadata, see [`crate::metaonly`].
 
-use core::future::Future;
-use core::pin::Pin;
-
 use alloc::boxed::Box;
-use alloc::string::String;
+use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
-use g2g_core::wire::{decode_packet, encode_packet, ENCODABLE_DOMAINS};
+use g2g_core::wire::{decode_packet, encode_packet};
 use g2g_core::{
-    AsyncElement, Caps, CapsConstraint, CapsSet, ConfigureOutcome, G2gError, HardwareError,
-    OutputSink, PipelinePacket,
+    G2gError, HardwareError, NetworkFailure, PipelinePacket, PropError, PropKind, PropValue,
+    PropertySpec,
 };
 
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
 use web_sys::{BinaryType, CloseEvent, Event, MessageEvent, WebSocket};
 
-use crate::remotewire::{map_wire, PeerCaps};
+use crate::packetclient::{PacketClient, TransportFuture};
+use crate::remotetransform::{PacketDuplex, RemoteTransform};
+use crate::remotewire::map_wire;
 use crate::webutil::Inbox;
 
-/// # Example
-///
-/// ```ignore
-/// use g2g_plugins::wswiretransform::WsWireTransform;
-///
-/// let offload = WsWireTransform::new("ws://127.0.0.1:9000/wire");
-/// ```
-pub struct WsWireTransform {
-    url: String,
-    socket: Option<WebSocket>,
-    open_inbox: Option<Inbox<()>>,
-    /// Processed packets from the peer, one per frame sent (the callback -> async
-    /// bridge for `onmessage`).
-    msg_inbox: Option<Inbox<Vec<u8>>>,
-    _on_open: Option<Closure<dyn FnMut(Event)>>,
-    _on_message: Option<Closure<dyn FnMut(MessageEvent)>>,
-    _on_close: Option<Closure<dyn FnMut(CloseEvent)>>,
-    opened: bool,
-    configured: bool,
-    /// Caps recorded in `configure_pipeline`, sent to the peer (deduped) as the
-    /// leading `CapsChanged` so its subgraph configures before the first frame.
-    caps: PeerCaps,
-    /// Whether the peer returns metadata alone (see [`crate::metaonly`]).
-    meta_only: bool,
-    emitted: u64,
-}
-
-impl core::fmt::Debug for WsWireTransform {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("WsWireTransform")
-            .field("url", &self.url)
-            .field("configured", &self.configured)
-            .field("opened", &self.opened)
-            .field("emitted", &self.emitted)
-            .finish_non_exhaustive()
-    }
-}
+pub type WsWireTransform = RemoteTransform<WsWireClient>;
 
 impl WsWireTransform {
-    /// Offload the middle stage to `url` (a native `RemoteWsSrc`-style peer that
-    /// replies one processed frame per frame). The socket opens in
-    /// `configure_pipeline`; the first send waits for it to connect.
     pub fn new(url: impl Into<String>) -> Self {
-        Self {
+        RemoteTransform::from_transport(WsWireClient {
             url: url.into(),
-            socket: None,
-            open_inbox: None,
-            msg_inbox: None,
-            _on_open: None,
-            _on_message: None,
-            _on_close: None,
-            opened: false,
-            configured: false,
-            caps: PeerCaps::default(),
-            meta_only: false,
-            emitted: 0,
-        }
-    }
-
-    /// Take the peer's metadata alone and keep each frame locally, for a stage
-    /// that leaves the pixels alone. The peer has to agree: a reply carrying a
-    /// payload fails the run.
-    pub fn with_meta_only(mut self, meta_only: bool) -> Self {
-        self.meta_only = meta_only;
-        self
-    }
-
-    /// Count of processed frames emitted downstream. Useful in tests.
-    pub fn emitted(&self) -> u64 {
-        self.emitted
-    }
-
-    /// Wire-encode and send one packet as a binary message, waiting for the
-    /// socket to open on the first send.
-    async fn send(&mut self, packet: &PipelinePacket) -> Result<(), G2gError> {
-        let body: Vec<u8> = encode_packet(packet).map_err(map_wire)?;
-        let err = || G2gError::Hardware(HardwareError::Other);
-        if !self.opened {
-            if let Some(inbox) = &self.open_inbox {
-                inbox.next().await;
-            }
-            self.opened = true;
-        }
-        let socket = self.socket.as_ref().ok_or(G2gError::NotConfigured)?;
-        socket.send_with_u8_array(&body).map_err(|_| err())?;
-        Ok(())
-    }
-
-    /// Send the current caps to the peer once, deduped, so its subgraph
-    /// configures before the first frame.
-    async fn send_caps_if_new(&mut self) -> Result<(), G2gError> {
-        if let Some(caps) = self.caps.take_unsent() {
-            self.send(&PipelinePacket::CapsChanged(caps)).await?;
-        }
-        Ok(())
+            connection: None,
+        })
     }
 }
 
-impl AsyncElement for WsWireTransform {
-    type ProcessFuture<'a>
-        = Pin<Box<dyn Future<Output = Result<(), G2gError>> + 'a>>
-    where
-        Self: 'a;
+fn socket_err() -> G2gError {
+    G2gError::Hardware(HardwareError::Other)
+}
 
-    fn input_domains(&self) -> g2g_core::memory::DomainSet {
-        ENCODABLE_DOMAINS
+struct WsWireConnection {
+    socket: WebSocket,
+    replies: Inbox<Vec<u8>>,
+    _on_open: Closure<dyn FnMut(Event)>,
+    _on_message: Closure<dyn FnMut(MessageEvent)>,
+    _on_close: Closure<dyn FnMut(CloseEvent)>,
+}
+
+impl Drop for WsWireConnection {
+    fn drop(&mut self) {
+        // browsers keep calling the handlers of an open socket, and a dropped Closure throws when called
+        self.socket.set_onopen(None);
+        self.socket.set_onmessage(None);
+        self.socket.set_onclose(None);
+        let _ = self.socket.close();
+    }
+}
+
+pub struct WsWireClient {
+    url: String,
+    connection: Option<WsWireConnection>,
+}
+
+impl core::fmt::Debug for WsWireClient {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("WsWireClient")
+            .field("url", &self.url)
+            .field("connected", &self.connection.is_some())
+            .finish()
+    }
+}
+
+impl PacketClient for WsWireClient {
+    fn is_connected(&self) -> bool {
+        self.connection.is_some()
     }
 
-    fn intercept_caps(&self, upstream_caps: &Caps) -> Result<Caps, G2gError> {
-        // Identity, media-agnostic: the remote stage may add metadata but does
-        // not change the format.
-        Ok(upstream_caps.clone())
-    }
-
-    fn caps_constraint_as_transform(&self) -> CapsConstraint<'_> {
-        CapsConstraint::DerivedOutput(Box::new(|input: &Caps| CapsSet::one(input.clone())))
-    }
-
-    fn configure_pipeline(&mut self, absolute_caps: &Caps) -> Result<ConfigureOutcome, G2gError> {
-        self.caps.set_current(absolute_caps.clone());
-        // Idempotent socket open: the runner re-calls configure on every
-        // mid-stream CapsChanged; recreating the socket would drop the open
-        // connection (and its buffered onopen), hanging the first send.
-        if self.configured {
-            return Ok(ConfigureOutcome::Accepted);
-        }
-        let err = || G2gError::Hardware(HardwareError::Other);
-        let socket = WebSocket::new(&self.url).map_err(|_| err())?;
-        socket.set_binary_type(BinaryType::Arraybuffer);
-
-        let open_inbox: Inbox<()> = Inbox::new();
-        let on_open = {
-            let tx = open_inbox.sender();
-            Closure::<dyn FnMut(Event)>::new(move |_e: Event| tx.push(()))
-        };
-        socket.set_onopen(Some(on_open.as_ref().unchecked_ref()));
-
-        // Each processed frame comes back as a binary message.
-        let msg_inbox: Inbox<Vec<u8>> = Inbox::new();
-        let on_message = {
-            let tx = msg_inbox.sender();
-            Closure::<dyn FnMut(MessageEvent)>::new(move |e: MessageEvent| {
-                if let Ok(buf) = e.data().dyn_into::<js_sys::ArrayBuffer>() {
-                    let bytes = js_sys::Uint8Array::new(buf.as_ref()).to_vec();
-                    if !bytes.is_empty() {
-                        tx.push(bytes);
-                    }
-                }
-            })
-        };
-        socket.set_onmessage(Some(on_message.as_ref().unchecked_ref()));
-
-        // A close ends the response stream (unblocks a pending read as None).
-        let on_close = {
-            let tx = msg_inbox.sender();
-            Closure::<dyn FnMut(CloseEvent)>::new(move |_e: CloseEvent| tx.close())
-        };
-        socket.set_onclose(Some(on_close.as_ref().unchecked_ref()));
-
-        self.socket = Some(socket);
-        self.open_inbox = Some(open_inbox);
-        self.msg_inbox = Some(msg_inbox);
-        self._on_open = Some(on_open);
-        self._on_message = Some(on_message);
-        self._on_close = Some(on_close);
-        self.configured = true;
-        Ok(ConfigureOutcome::Accepted)
-    }
-
-    fn process<'a>(
-        &'a mut self,
-        packet: PipelinePacket,
-        out: &'a mut dyn OutputSink,
-    ) -> Self::ProcessFuture<'a> {
+    fn connect(&mut self) -> TransportFuture<'_, ()> {
         Box::pin(async move {
-            if !self.configured {
-                return Err(G2gError::NotConfigured);
-            }
-            // The peer's subgraph must see the caps before the first frame.
-            self.send_caps_if_new().await?;
+            let socket = WebSocket::new(&self.url).map_err(|_| socket_err())?;
+            socket.set_binary_type(BinaryType::Arraybuffer);
 
-            match packet {
-                PipelinePacket::DataFrame(frame) => {
-                    // Sent by reference, so the frame is still here to emit when
-                    // the peer returns metadata alone.
-                    let sent = PipelinePacket::DataFrame(frame);
-                    self.send(&sent).await?;
-                    // Exactly one processed packet per frame (the peer never
-                    // echoes control), so this read pairs with our frame.
-                    let bytes = {
-                        let inbox = self.msg_inbox.as_ref().ok_or(G2gError::NotConfigured)?;
-                        inbox.next().await
-                    };
-                    let bytes = bytes.ok_or(G2gError::Hardware(HardwareError::Other))?;
-                    let processed = decode_packet(&bytes).map_err(map_wire)?;
-                    self.emitted += 1;
-                    let emit = if self.meta_only {
-                        crate::metaonly::merge_meta(sent, processed)?
-                    } else {
-                        processed
-                    };
-                    out.push(emit).await?;
-                }
-                PipelinePacket::CapsChanged(caps) => {
-                    self.caps.set_current(caps.clone());
-                    self.send_caps_if_new().await?;
-                    out.push(PipelinePacket::CapsChanged(caps)).await?;
-                }
-                PipelinePacket::Eos => {
-                    let _ = self.send(&PipelinePacket::Eos).await;
-                    if let Some(socket) = self.socket.as_ref() {
-                        let _ = socket.close();
+            let opened: Inbox<()> = Inbox::new();
+            let on_open = {
+                let tx = opened.sender();
+                Closure::<dyn FnMut(Event)>::new(move |_e: Event| tx.push(()))
+            };
+            socket.set_onopen(Some(on_open.as_ref().unchecked_ref()));
+
+            let replies: Inbox<Vec<u8>> = Inbox::new();
+            let on_message = {
+                let tx = replies.sender();
+                Closure::<dyn FnMut(MessageEvent)>::new(move |e: MessageEvent| {
+                    if let Ok(buf) = e.data().dyn_into::<js_sys::ArrayBuffer>() {
+                        let bytes = js_sys::Uint8Array::new(buf.as_ref()).to_vec();
+                        if !bytes.is_empty() {
+                            tx.push(bytes);
+                        }
                     }
-                }
-                // Segment / Flush pass through locally (not sent to the peer).
-                other => {
-                    out.push(other).await?;
-                }
+                })
+            };
+            socket.set_onmessage(Some(on_message.as_ref().unchecked_ref()));
+
+            // browsers fire close without open when the connection fails
+            let on_close = {
+                let opened = opened.sender();
+                let replies = replies.sender();
+                Closure::<dyn FnMut(CloseEvent)>::new(move |_e: CloseEvent| {
+                    opened.close();
+                    replies.close();
+                })
+            };
+            socket.set_onclose(Some(on_close.as_ref().unchecked_ref()));
+
+            let connection = WsWireConnection {
+                socket,
+                replies,
+                _on_open: on_open,
+                _on_message: on_message,
+                _on_close: on_close,
+            };
+            opened
+                .next()
+                .await
+                .ok_or(G2gError::Network(NetworkFailure::Connect))?;
+            self.connection = Some(connection);
+            Ok(())
+        })
+    }
+
+    fn send<'a>(&'a mut self, packet: &'a PipelinePacket) -> TransportFuture<'a, ()> {
+        Box::pin(async move {
+            let connection = self.connection.as_ref().ok_or(G2gError::NotConfigured)?;
+            let body: Vec<u8> = encode_packet(packet).map_err(map_wire)?;
+            connection
+                .socket
+                .send_with_u8_array(&body)
+                .map_err(|_| socket_err())
+        })
+    }
+
+    fn reset(&mut self) {
+        self.connection = None;
+    }
+
+    fn close(&mut self) -> TransportFuture<'_, ()> {
+        Box::pin(async move {
+            if let Some(connection) = self.connection.as_ref() {
+                let _ = connection.socket.close();
             }
             Ok(())
+        })
+    }
+
+    fn configure_connect(&mut self, _eager: bool) -> Result<(), G2gError> {
+        Ok(())
+    }
+
+    fn set_transport_prop(
+        &mut self,
+        name: &str,
+        value: &PropValue,
+    ) -> Option<Result<(), PropError>> {
+        if name != "location" {
+            return None;
+        }
+        Some(match value.as_str() {
+            Some(url) => {
+                self.url = url.to_string();
+                Ok(())
+            }
+            None => Err(PropError::Type),
+        })
+    }
+
+    fn get_transport_prop(&self, name: &str) -> Option<PropValue> {
+        (name == "location").then(|| PropValue::Str(self.url.clone()))
+    }
+}
+
+impl PacketDuplex for WsWireClient {
+    const NAME: &'static str = "Browser WebSocket transform";
+    const DESCRIPTION: &'static str = "Offloads a middle stage from the browser: ships each frame to a remote peer over a WebSocket and emits the processed frame it returns";
+    const PROPERTIES: &'static [PropertySpec] = &[
+        PropertySpec::new(
+            "location",
+            PropKind::Str,
+            "WebSocket URL of the remote stage server (e.g. ws://host:port)",
+        )
+        .with_default("ws://127.0.0.1:9602"),
+        crate::metaonly::META_ONLY_PROPERTY,
+        crate::remotetransform::IN_FLIGHT_PROPERTY,
+    ];
+
+    fn recv(&mut self) -> TransportFuture<'_, Option<PipelinePacket>> {
+        Box::pin(async move {
+            let connection = self.connection.as_ref().ok_or(G2gError::NotConfigured)?;
+            let Some(bytes) = connection.replies.next().await else {
+                return Ok(None);
+            };
+            decode_packet(&bytes).map(Some).map_err(map_wire)
         })
     }
 }

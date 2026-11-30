@@ -57,8 +57,7 @@ use g2g_core::memory::DomainSet;
 use g2g_core::wire::ENCODABLE_DOMAINS;
 
 use crate::metaonly::{merge_meta, META_ONLY_PROPERTY};
-use crate::remoteclient::PacketClient;
-use crate::remotesource::TransportFuture;
+use crate::packetclient::{PacketClient, TransportFuture};
 use crate::remotewire::PeerCaps;
 
 pub const IN_FLIGHT_PROPERTY: PropertySpec = PropertySpec::new(

@@ -16,8 +16,10 @@ use g2g_core::{
     Caps, G2gError, NetworkFailure, PipelinePacket, PropError, PropKind, PropValue, PropertySpec,
 };
 
-use crate::remoteclient::{PacketClient, RemoteClient};
-use crate::remotesource::{PacketTransport, RemoteSource, TransportFuture};
+use crate::packetclient::PacketClient;
+use crate::packetclient::TransportFuture;
+use crate::remoteclient::{PacketSink, RemoteClient};
+use crate::remotesource::{PacketTransport, RemoteSource};
 use crate::remotewire::leading_caps;
 use crate::remotewire::map_wire;
 
@@ -62,12 +64,14 @@ pub struct TrackClient {
     outgoing: mpsc::Sender<Vec<u8>>,
 }
 
-impl PacketClient for TrackClient {
+impl PacketSink for TrackClient {
     const NAME: &'static str = "Remote WebTransport track sink";
     const DESCRIPTION: &'static str =
         "Sends a second packet stream on the connection of a RemoteWtSink";
     const PROPERTIES: &'static [PropertySpec] = &[];
+}
 
+impl PacketClient for TrackClient {
     fn is_connected(&self) -> bool {
         true
     }

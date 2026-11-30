@@ -34,16 +34,14 @@ use g2g_core::{
 use g2g_core::memory::DomainSet;
 use g2g_core::wire::ENCODABLE_DOMAINS;
 
-use crate::remotesource::TransportFuture;
+use crate::packetclient::PacketClient;
 use crate::remotewire::PeerCaps;
 
 /// Backoff between reconnect attempts. Short and fixed: the common case is a
 /// downstream node coming up within a second or two, not a long outage.
 const RECONNECT_BACKOFF: core::time::Duration = core::time::Duration::from_millis(50);
 
-/// Transport-specific hooks for [`RemoteClient`]. The implementor owns its own
-/// connection state and destination (a host/port or a URL).
-pub trait PacketClient: Send + 'static {
+pub trait PacketSink: PacketClient {
     /// `ElementMetadata` long name.
     const NAME: &'static str;
     /// `ElementMetadata` description.
@@ -51,40 +49,10 @@ pub trait PacketClient: Send + 'static {
     /// The element's transport-specific runtime property specs (`host`/`port` or
     /// `location`); the shared `reconnect-attempts` is added by [`RemoteClient`].
     const PROPERTIES: &'static [PropertySpec];
-
-    /// Whether a live connection exists.
-    fn is_connected(&self) -> bool;
-    /// (Re)establish the connection. Called only when [`is_connected`](Self::is_connected)
-    /// is false; on return a fresh connection exists and the caller re-sends caps.
-    fn connect(&mut self) -> TransportFuture<'_, ()>;
-    /// Serialize and send one packet over the live connection.
-    fn send<'a>(&'a mut self, packet: &'a PipelinePacket) -> TransportFuture<'a, ()>;
-    /// Drop the connection so the next [`connect`](Self::connect) reconnects.
-    fn reset(&mut self);
-    /// Whether the receiving peer asked for a keyframe since the last call.
-    /// Only the QUIC carrier has a channel back from the receiver.
-    fn take_keyframe_request(&mut self) -> bool {
-        false
-    }
-    /// Half-close the connection after `Eos` so the far side reads the end.
-    fn close(&mut self) -> TransportFuture<'_, ()>;
-    /// Connect eagerly at configure time when `eager` (a synchronous dial, so a
-    /// failure surfaces at configure). A transport whose handshake must be async
-    /// is a no-op here and defers the connect to the first send.
-    fn configure_connect(&mut self, eager: bool) -> Result<(), G2gError>;
-    /// Handle the transport-specific half of `set_property`; `None` if `name` is
-    /// not one of this transport's knobs (the caller's `match` falls through).
-    fn set_transport_prop(
-        &mut self,
-        name: &str,
-        value: &PropValue,
-    ) -> Option<Result<(), PropError>>;
-    /// Handle the transport-specific half of `get_property`.
-    fn get_transport_prop(&self, name: &str) -> Option<PropValue>;
 }
 
-/// Distributed-graph sink generic over a [`PacketClient`]. See module docs.
-pub struct RemoteClient<T: PacketClient> {
+/// Distributed-graph sink generic over a [`PacketSink`]. See module docs.
+pub struct RemoteClient<T: PacketSink> {
     transport: T,
     /// The caps the runner last handed `configure_pipeline`. Sent over the wire
     /// (deduped) before the next data frame, so the far side always sees the
@@ -97,7 +65,7 @@ pub struct RemoteClient<T: PacketClient> {
     reconnect_attempts: u32,
 }
 
-impl<T: PacketClient + core::fmt::Debug> core::fmt::Debug for RemoteClient<T> {
+impl<T: PacketSink + core::fmt::Debug> core::fmt::Debug for RemoteClient<T> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("RemoteClient")
             .field("transport", &self.transport)
@@ -108,7 +76,7 @@ impl<T: PacketClient + core::fmt::Debug> core::fmt::Debug for RemoteClient<T> {
     }
 }
 
-impl<T: PacketClient> RemoteClient<T> {
+impl<T: PacketSink> RemoteClient<T> {
     /// Build a sink around `transport` (called by the per-transport `new`).
     pub(crate) fn from_transport(transport: T) -> Self {
         Self {
@@ -189,7 +157,7 @@ impl<T: PacketClient> RemoteClient<T> {
     }
 }
 
-impl<T: PacketClient> AsyncElement for RemoteClient<T> {
+impl<T: PacketSink> AsyncElement for RemoteClient<T> {
     type ProcessFuture<'a>
         = Pin<Box<dyn Future<Output = Result<(), G2gError>> + 'a>>
     where
@@ -285,7 +253,7 @@ impl<T: PacketClient> AsyncElement for RemoteClient<T> {
     }
 }
 
-impl<T: PacketClient> PadTemplates for RemoteClient<T> {
+impl<T: PacketSink> PadTemplates for RemoteClient<T> {
     /// Wildcard sink: accepts any caps (a media-agnostic transport), matching
     /// `caps_constraint_as_sink` of `AcceptsAny`.
     fn pad_templates() -> Vec<PadTemplate> {

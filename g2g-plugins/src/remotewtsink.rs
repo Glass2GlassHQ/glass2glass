@@ -57,9 +57,10 @@ use g2g_core::{
 };
 
 use crate::datachannel::{data_channel, DataChannelEnds};
-use crate::remoteclient::{PacketClient, RemoteClient};
+use crate::packetclient::PacketClient;
+use crate::packetclient::TransportFuture;
+use crate::remoteclient::{PacketSink, RemoteClient};
 use crate::remotepassphrase::{self, Passphrase};
-use crate::remotesource::TransportFuture;
 use crate::remotewtio::{
     self, Connected, Listeners, QuicMode, SelfSignedCertificate, SharedDataChannel, VideoSettings,
     WtStream,
@@ -287,7 +288,7 @@ pub(crate) const CERT_HASHES_PROP: PropertySpec = PropertySpec::new(
     "accept only server certificates with these SHA-256 digests (hex, comma-separated); empty = system roots",
 );
 
-impl PacketClient for WtClient {
+impl PacketSink for WtClient {
     const NAME: &'static str = "Remote WebTransport sink";
     const DESCRIPTION: &'static str =
         "Serializes the PipelinePacket stream and sends it over WebTransport to a remote RemoteWtSrc";
@@ -336,7 +337,9 @@ impl PacketClient for WtClient {
         .with_default("10000000"),
         remotepassphrase::PASSPHRASE_PROP,
     ];
+}
 
+impl PacketClient for WtClient {
     fn is_connected(&self) -> bool {
         self.stream.is_some()
     }

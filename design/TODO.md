@@ -252,12 +252,6 @@ libraries installed.
 - **RIST bonding test flake:** `ristsender_broadcast_bonding_feeds_ristsrc`
   failed once in 50 runs on hercules, after 2.4 s. Capture its failure output
   and fix the cause.
-- **Browser remote transform in-flight window.** `WsWireTransform` waits a
-  full round trip per frame. Make the browser WebSocket a `PacketDuplex`
-  transport so it becomes `RemoteTransform<T>` and takes `in-flight`: drop the
-  `Send + 'static` bound on `PacketClient`, move the trait out of
-  `remoteclient.rs` (which needs `tokio::time`), and build `remotetransform`
-  and `metaonly` for `wasm32` + `web`.
 - **Browser peers on a passphrase listener.** Browsers have no TLS exporter,
   so a browser reaches the WebSocket elements only on loopback. Serve `wss`
   from a certificate and key, and take the passphrase key as the browser's

@@ -50,9 +50,10 @@ use tokio::io::AsyncWriteExt;
 use g2g_core::{G2gError, PipelinePacket, PropError, PropKind, PropValue, PropertySpec};
 
 use crate::filesink::io_err;
-use crate::remoteclient::{PacketClient, RemoteClient};
+use crate::packetclient::PacketClient;
+use crate::packetclient::TransportFuture;
+use crate::remoteclient::{PacketSink, RemoteClient};
 use crate::remotepassphrase::{self, Passphrase};
-use crate::remotesource::TransportFuture;
 use crate::remotetcptls::{self, RemoteStream};
 use crate::remotewire::send_framed;
 
@@ -84,7 +85,7 @@ pub struct TcpClient {
     passphrase: Option<Passphrase>,
 }
 
-impl PacketClient for TcpClient {
+impl PacketSink for TcpClient {
     const NAME: &'static str = "Remote sink";
     const DESCRIPTION: &'static str =
         "Serializes the PipelinePacket stream and sends it over TCP to a remote RemoteSrc";
@@ -105,7 +106,9 @@ impl PacketClient for TcpClient {
         .with_default("0"),
         remotepassphrase::PASSPHRASE_PROP,
     ];
+}
 
+impl PacketClient for TcpClient {
     fn is_connected(&self) -> bool {
         self.socket.is_some()
     }

@@ -24,7 +24,7 @@ use alloc::string::String;
 
 use g2g_core::{AsyncElement, G2gError, PipelinePacket, PropKind, PropValue, PropertySpec};
 
-use crate::remotesource::TransportFuture;
+use crate::packetclient::TransportFuture;
 use crate::remotetransform::{PacketDuplex, RemoteTransform};
 use crate::remotewtsink::{WtClient, CERT_HASHES_PROP};
 
