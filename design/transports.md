@@ -1352,6 +1352,13 @@ if the follower failed. The task needs its runtime after the run returns, so a
 follower on a current-thread runtime awaits `finish_ipc_follower_relays`, as
 `g2g-launch --ipc-follower` does.
 
+A controller may run several `ipcpipelinesink` or `ipcpipelinesrc`, each to its
+own follower or several to one follower. Each socket carries its own state,
+latency, seeks and data. A follower with several ipc elements forwards its bus
+through whichever one subscribed first. Positions from several followers meet
+in the controller's `PipelineProgress`, which reports the furthest, and
+durations the longest.
+
 The receiving side validates everything the peer sends: message length
 (`max-packet-size`, 512 MiB), video dimensions in caps (`max-width` and
 `max-height`, 16384, with `Dim::Any` refused), raw video frames shorter than
