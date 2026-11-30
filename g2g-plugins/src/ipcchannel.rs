@@ -14,11 +14,12 @@ use tokio::task::JoinHandle;
 use tokio::time::{Duration, Instant};
 
 use g2g_core::frame::Frame;
-use g2g_core::runtime::StateController;
-use g2g_core::wire::{decode_packet, encode_packet};
+use g2g_core::runtime::{SeekOutcome, SeekRefusal, StateController};
+use g2g_core::segment::Seek;
+use g2g_core::wire::{decode_packet, decode_seek, encode_packet, encode_seek};
 use g2g_core::{
-    Caps, Dim, G2gError, NetworkFailure, PipelinePacket, PipelineState, PropError, PropKind,
-    PropValue, PropertySpec,
+    Caps, Dim, G2gError, LatencyReport, NetworkFailure, PipelinePacket, PipelineState, PropError,
+    PropKind, PropValue, PropertySpec,
 };
 
 use crate::filesink::io_err;
@@ -27,6 +28,9 @@ use crate::remotewire::{map_wire, send_frame_bytes, FramedRead};
 const DATA_TAG: u8 = 0;
 const STATE_TAG: u8 = 1;
 const ERROR_TAG: u8 = 2;
+const LATENCY_TAG: u8 = 3;
+const SEEK_TAG: u8 = 4;
+const SEEK_ANSWER_TAG: u8 = 5;
 
 pub(crate) const PROPERTIES: &[PropertySpec] = &[
     PropertySpec::new("fdin", PropKind::Int, "file descriptor to read from")
@@ -165,6 +169,9 @@ pub(crate) enum IpcMessage {
     Data(PipelinePacket),
     State(PipelineState),
     Error(String),
+    Latency(LatencyReport),
+    Seek { id: u32, seek: Seek },
+    SeekAnswer { id: u32, outcome: SeekOutcome },
 }
 
 fn violation() -> G2gError {
@@ -183,8 +190,97 @@ pub(crate) fn encode_message(message: &IpcMessage) -> Result<Vec<u8>, G2gError> 
             body.push(ERROR_TAG);
             body.extend_from_slice(text.as_bytes());
         }
+        IpcMessage::Latency(latency) => {
+            body.extend_from_slice(&[LATENCY_TAG, u8::from(latency.live)]);
+            body.extend_from_slice(&latency.min_ns.to_le_bytes());
+            body.push(u8::from(latency.max_ns.is_some()));
+            body.extend_from_slice(&latency.max_ns.unwrap_or(0).to_le_bytes());
+        }
+        IpcMessage::Seek { id, seek } => {
+            body.push(SEEK_TAG);
+            body.extend_from_slice(&id.to_le_bytes());
+            body.extend_from_slice(&encode_seek(seek));
+        }
+        IpcMessage::SeekAnswer { id, outcome } => {
+            body.push(SEEK_ANSWER_TAG);
+            body.extend_from_slice(&id.to_le_bytes());
+            put_outcome(&mut body, *outcome)?;
+        }
     }
     Ok(body)
+}
+
+fn put_outcome(body: &mut Vec<u8>, outcome: SeekOutcome) -> Result<(), G2gError> {
+    let code = match outcome {
+        SeekOutcome::Served => 0,
+        SeekOutcome::Superseded => 1,
+        SeekOutcome::Refused(SeekRefusal::NonFlushing) => 2,
+        SeekOutcome::Refused(SeekRefusal::OutsideLiveWindow { start_ns, stop_ns }) => {
+            body.push(3);
+            body.extend_from_slice(&start_ns.to_le_bytes());
+            body.extend_from_slice(&stop_ns.to_le_bytes());
+            return Ok(());
+        }
+        SeekOutcome::Refused(SeekRefusal::NoLiveWindow) => 4,
+        SeekOutcome::Refused(SeekRefusal::UnknownDuration) => 5,
+        SeekOutcome::Refused(SeekRefusal::NothingSeekable) => 6,
+        SeekOutcome::Refused(_) => return Err(G2gError::SeekRefused),
+    };
+    body.push(code);
+    Ok(())
+}
+
+fn get_outcome(bytes: &[u8]) -> Result<SeekOutcome, G2gError> {
+    let refused = |refusal| Ok(SeekOutcome::Refused(refusal));
+    match bytes {
+        [0] => Ok(SeekOutcome::Served),
+        [1] => Ok(SeekOutcome::Superseded),
+        [2] => refused(SeekRefusal::NonFlushing),
+        [3, window @ ..] if window.len() == 16 => refused(SeekRefusal::OutsideLiveWindow {
+            start_ns: u64_at(window, 0)?,
+            stop_ns: u64_at(window, 8)?,
+        }),
+        [4] => refused(SeekRefusal::NoLiveWindow),
+        [5] => refused(SeekRefusal::UnknownDuration),
+        [6] => refused(SeekRefusal::NothingSeekable),
+        _ => Err(violation()),
+    }
+}
+
+fn u64_at(bytes: &[u8], offset: usize) -> Result<u64, G2gError> {
+    let field = bytes.get(offset..offset + 8).ok_or_else(violation)?;
+    Ok(u64::from_le_bytes(
+        field.try_into().map_err(|_| violation())?,
+    ))
+}
+
+fn u32_at(bytes: &[u8]) -> Result<(u32, &[u8]), G2gError> {
+    let (field, rest) = bytes.split_first_chunk::<4>().ok_or_else(violation)?;
+    Ok((u32::from_le_bytes(*field), rest))
+}
+
+fn get_latency(bytes: &[u8]) -> Result<LatencyReport, G2gError> {
+    let [live, rest @ ..] = bytes else {
+        return Err(violation());
+    };
+    if rest.len() != 17 {
+        return Err(violation());
+    }
+    let live = match live {
+        0 => false,
+        1 => true,
+        _ => return Err(violation()),
+    };
+    let max_ns = match rest[8] {
+        0 => None,
+        1 => Some(u64_at(rest, 9)?),
+        _ => return Err(violation()),
+    };
+    Ok(LatencyReport {
+        live,
+        min_ns: u64_at(rest, 0)?,
+        max_ns,
+    })
 }
 
 pub(crate) fn decode_message(body: &[u8], limits: &IpcLimits) -> Result<IpcMessage, G2gError> {
@@ -207,6 +303,17 @@ pub(crate) fn decode_message(body: &[u8], limits: &IpcLimits) -> Result<IpcMessa
             }
             let text = core::str::from_utf8(rest).map_err(|_| violation())?;
             Ok(IpcMessage::Error(text.into()))
+        }
+        LATENCY_TAG => Ok(IpcMessage::Latency(get_latency(rest)?)),
+        SEEK_TAG => {
+            let (id, seek) = u32_at(rest)?;
+            let seek = decode_seek(seek).map_err(map_wire)?;
+            Ok(IpcMessage::Seek { id, seek })
+        }
+        SEEK_ANSWER_TAG => {
+            let (id, outcome) = u32_at(rest)?;
+            let outcome = get_outcome(outcome)?;
+            Ok(IpcMessage::SeekAnswer { id, outcome })
         }
         _ => Err(violation()),
     }
@@ -302,6 +409,7 @@ fn stream_of(fd: RawFd) -> Result<UnixStream, G2gError> {
 pub(crate) struct IpcWriter {
     half: OwnedWriteHalf,
     sent_state: Option<PipelineState>,
+    sent_latency: Option<LatencyReport>,
 }
 
 #[derive(Debug)]
@@ -321,6 +429,7 @@ pub(crate) fn connect(fds: IpcFds) -> Result<IpcConnection, G2gError> {
     let writer = IpcWriter {
         half: writer,
         sent_state: None,
+        sent_latency: None,
     };
     Ok(IpcConnection {
         reader,
@@ -352,6 +461,15 @@ impl IpcWriter {
             self.sent_state = Some(current);
         }
         Ok(current)
+    }
+
+    pub(crate) async fn send_latency(&mut self, latency: LatencyReport) -> Result<(), G2gError> {
+        if self.sent_latency == Some(latency) {
+            return Ok(());
+        }
+        self.send(&IpcMessage::Latency(latency)).await?;
+        self.sent_latency = Some(latency);
+        Ok(())
     }
 }
 

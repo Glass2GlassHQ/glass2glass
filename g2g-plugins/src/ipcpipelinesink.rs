@@ -14,6 +14,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 use tokio::net::unix::OwnedReadHalf;
+use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::task::JoinHandle;
 
@@ -21,10 +22,10 @@ use g2g_core::bus::{BusHandle, BusMessage};
 use g2g_core::g2g_error;
 use g2g_core::log::Target;
 use g2g_core::memory::DomainSet;
-use g2g_core::runtime::StateController;
+use g2g_core::runtime::{SeekController, SeekOutcome, SeekRefusal, SeekTicket, StateController};
 use g2g_core::wire::ENCODABLE_DOMAINS;
 use g2g_core::{
-    AsyncElement, Caps, CapsConstraint, ConfigureOutcome, ElementMetadata, G2gError,
+    AsyncElement, Caps, CapsConstraint, ConfigureOutcome, ElementMetadata, G2gError, LatencyReport,
     NetworkFailure, OutputSink, PadTemplate, PadTemplates, PipelinePacket, PropError, PropValue,
     PropertySpec,
 };
@@ -54,9 +55,29 @@ impl Drop for SinkLink {
 pub struct IpcPipelineSink {
     settings: IpcSettings,
     state: Option<StateController>,
+    seeks: Option<SeekController>,
+    path_latency: LatencyReport,
     bus: Option<BusHandle>,
     caps: PeerCaps,
     link: Option<SinkLink>,
+}
+
+type SeekAnswerQueue = UnboundedSender<(u32, Result<SeekTicket, SeekRefusal>)>;
+
+async fn answer_seeks(
+    writer: Arc<AsyncMutex<IpcWriter>>,
+    mut seeks: UnboundedReceiver<(u32, Result<SeekTicket, SeekRefusal>)>,
+) {
+    while let Some((id, ticket)) = seeks.recv().await {
+        let outcome = match ticket {
+            Ok(ticket) => ticket.wait().await,
+            Err(refusal) => SeekOutcome::Refused(refusal),
+        };
+        let answer = IpcMessage::SeekAnswer { id, outcome };
+        if writer.lock().await.send(&answer).await.is_err() {
+            return;
+        }
+    }
 }
 
 fn stream_failure() -> G2gError {
@@ -67,10 +88,15 @@ struct PeerReader {
     reader: OwnedReadHalf,
     limits: IpcLimits,
     follower_state: Option<StateController>,
+    seeks: Option<SeekController>,
+    seek_answers: SeekAnswerQueue,
     bus: Option<BusHandle>,
     failure: Arc<Mutex<Option<String>>>,
     ended: Arc<AtomicBool>,
 }
+
+const CONTROLLER_ONLY: &str =
+    "the peer sent a state change or a seek, which only the controlling pipeline may do";
 
 impl PeerReader {
     async fn read_until_failure(mut self) {
@@ -103,18 +129,30 @@ impl PeerReader {
                 return Some("the peer exceeded max-control-rate".into());
             }
             match message {
-                IpcMessage::Data(_) => return Some("the peer sent data to a sink".into()),
                 IpcMessage::Error(text) => {
                     return Some(format!("the peer pipeline failed: {text:?}"))
                 }
-                IpcMessage::State(state) => match &self.follower_state {
-                    Some(controller) => {
-                        controller.set_state(state);
+                IpcMessage::State(state) => {
+                    let Some(controller) = &self.follower_state else {
+                        return Some(CONTROLLER_ONLY.into());
+                    };
+                    controller.set_state(state);
+                }
+                IpcMessage::Seek { .. } if self.follower_state.is_none() => {
+                    return Some(CONTROLLER_ONLY.into());
+                }
+                IpcMessage::Seek { id, seek } => {
+                    let ticket = match &self.seeks {
+                        Some(seeks) => Ok(seeks.seek(seek)),
+                        None => Err(SeekRefusal::NothingSeekable),
+                    };
+                    if self.seek_answers.send((id, ticket)).is_err() {
+                        return Some("the seek answers stopped".into());
                     }
-                    None => {
-                        return Some("the peer sent a state change, which only the controlling pipeline may do".into());
-                    }
-                },
+                }
+                IpcMessage::Data(_) | IpcMessage::Latency(_) | IpcMessage::SeekAnswer { .. } => {
+                    return Some("the peer sent a sink data, latency or a seek answer".into());
+                }
             }
         }
     }
@@ -138,7 +176,11 @@ impl IpcPipelineSink {
             .filter(|state| ipcchannel::follows(Some(state)));
         let failure = Arc::new(Mutex::new(None));
         let ended = Arc::new(AtomicBool::new(false));
-        let mut tasks = Vec::new();
+        let (seek_answers, queued_seeks) = unbounded_channel();
+        let mut tasks = Vec::from([tokio::spawn(answer_seeks(
+            Arc::clone(&connection.writer),
+            queued_seeks,
+        ))]);
         if follower_state.is_none() {
             tasks.push(ipcchannel::spawn_state_relay(
                 Arc::clone(&connection.writer),
@@ -149,6 +191,8 @@ impl IpcPipelineSink {
             reader: connection.reader,
             limits: self.settings.limits,
             follower_state,
+            seeks: self.seeks.clone(),
+            seek_answers,
             bus: self.bus.clone(),
             failure: Arc::clone(&failure),
             ended: Arc::clone(&ended),
@@ -175,6 +219,8 @@ impl IpcPipelineSink {
             // the follower parks its sinks until its state arrives, so data sent first fills its links
             writer.send_state(self.state.as_ref()).await?;
         }
+        // the far side fixes its liveness when it folds latency, which follows its first caps
+        writer.send_latency(self.path_latency).await?;
         if let Some(caps) = self.caps.take_unsent() {
             writer
                 .send(&IpcMessage::Data(PipelinePacket::CapsChanged(caps)))
@@ -218,6 +264,14 @@ impl AsyncElement for IpcPipelineSink {
 
     fn set_state_controller(&mut self, state: StateController) {
         self.state = Some(state);
+    }
+
+    fn relay_seeks(&mut self, app: SeekController) {
+        self.seeks = Some(app);
+    }
+
+    fn configure_path_latency(&mut self, path: LatencyReport) {
+        self.path_latency = path;
     }
 
     fn process<'a>(

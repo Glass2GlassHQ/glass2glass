@@ -1185,9 +1185,9 @@ let fd = parent_end.into_raw_fd();
 // the parent graph starts with IpcPipelineSrc::new(fd, fd)
 ```
 
-The child takes its state from the parent. The parent checks everything the
-child sends against size and rate limits, which are properties on both
-elements. Frames are copied over the socket, so send compressed video when the
+The child takes its state from the parent, and a seek in the parent repositions
+the child's source. The parent checks everything the child sends against size
+and rate limits, which are properties on both elements. Frames are copied over the socket, so send compressed video when the
 child is downstream. Details are in
 [design/transports.md](design/transports.md#process-isolation). Feature:
 `ipcpipeline`.

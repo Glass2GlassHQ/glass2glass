@@ -281,6 +281,9 @@ pub trait AsyncElement: ElementBound {
     /// decoder choosing frame threading) reads it to decide. Default: ignore.
     fn configure_liveness(&mut self, _live: bool) {}
 
+    // the folded latency of the path into this element, its own included
+    fn configure_path_latency(&mut self, _path: LatencyReport) {}
+
     /// The memory domain of the frames this element emits on its output pad.
     /// Default [`System`](MemoryDomainKind::System); a GPU producer (a hardware
     /// decoder emitting into VRAM, a wgpu/CUDA bridge) overrides it. Surfaced
@@ -612,6 +615,10 @@ pub trait AsyncElement: ElementBound {
     #[cfg(feature = "runtime")]
     fn set_byte_relay(&mut self, _upstream: crate::runtime::SeekController) {}
 
+    // the pipeline's seek controller, for an element that passes on seeks made in another process
+    #[cfg(feature = "runtime")]
+    fn relay_seeks(&mut self, _app: crate::runtime::SeekController) {}
+
     // a sink that completes its output at Eos, so a seek after the end cannot continue it
     fn finalizes_on_eos(&self) -> bool {
         false
@@ -701,6 +708,8 @@ pub trait DynAsyncElement: ElementBound {
     /// Dyn-safe mirror of [`AsyncElement::configure_liveness`], so an erased
     /// element is told whether the path it sits on is live. Defaults to ignore.
     fn configure_liveness(&mut self, _live: bool) {}
+
+    fn configure_path_latency(&mut self, _path: LatencyReport) {}
 
     /// Dyn-safe mirror of [`AsyncElement::output_memory`]. Default
     /// [`System`](MemoryDomainKind::System).
@@ -862,6 +871,9 @@ pub trait DynAsyncElement: ElementBound {
     #[cfg(feature = "runtime")]
     fn set_byte_relay(&mut self, _upstream: crate::runtime::SeekController) {}
 
+    #[cfg(feature = "runtime")]
+    fn relay_seeks(&mut self, _app: crate::runtime::SeekController) {}
+
     fn finalizes_on_eos(&self) -> bool {
         false
     }
@@ -982,6 +994,10 @@ impl<T: AsyncElement> DynAsyncElement for T {
 
     fn configure_liveness(&mut self, live: bool) {
         AsyncElement::configure_liveness(self, live)
+    }
+
+    fn configure_path_latency(&mut self, path: LatencyReport) {
+        AsyncElement::configure_path_latency(self, path)
     }
 
     fn output_memory(&self) -> MemoryDomainKind {
@@ -1106,6 +1122,11 @@ impl<T: AsyncElement> DynAsyncElement for T {
         AsyncElement::set_byte_relay(self, upstream)
     }
 
+    #[cfg(feature = "runtime")]
+    fn relay_seeks(&mut self, app: crate::runtime::SeekController) {
+        AsyncElement::relay_seeks(self, app)
+    }
+
     fn finalizes_on_eos(&self) -> bool {
         AsyncElement::finalizes_on_eos(self)
     }
@@ -1223,6 +1244,10 @@ impl<'b> DynAsyncElement for &'b mut (dyn DynAsyncElement + 'b) {
 
     fn configure_liveness(&mut self, live: bool) {
         (**self).configure_liveness(live)
+    }
+
+    fn configure_path_latency(&mut self, path: LatencyReport) {
+        (**self).configure_path_latency(path)
     }
 
     fn output_memory(&self) -> MemoryDomainKind {
@@ -1349,6 +1374,11 @@ impl<'b> DynAsyncElement for &'b mut (dyn DynAsyncElement + 'b) {
     #[cfg(feature = "runtime")]
     fn set_byte_relay(&mut self, upstream: crate::runtime::SeekController) {
         (**self).set_byte_relay(upstream)
+    }
+
+    #[cfg(feature = "runtime")]
+    fn relay_seeks(&mut self, app: crate::runtime::SeekController) {
+        (**self).relay_seeks(app)
     }
 
     fn finalizes_on_eos(&self) -> bool {

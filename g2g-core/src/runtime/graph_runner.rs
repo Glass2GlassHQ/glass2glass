@@ -2145,8 +2145,12 @@ async fn prepare_graph<'a>(
     // arm starts. Unconditional, unlike the clock below: a path with no live
     // source is told `false` rather than left to assume one.
     for &node in topo {
+        let path_latency = latency_fold.path_latency(node);
         match vg.element_mut(node) {
-            Some(GraphNodeRef::Element(elem)) => elem.configure_liveness(latency.live),
+            Some(GraphNodeRef::Element(elem)) => {
+                elem.configure_liveness(latency.live);
+                elem.configure_path_latency(path_latency);
+            }
             Some(GraphNodeRef::Muxer(elem)) => elem.configure_liveness(latency.live),
             _ => {}
         }
@@ -4773,6 +4777,10 @@ impl LatencyFold {
 
     fn aggregate(&self) -> LatencyReport {
         self.state.lock().aggregate
+    }
+
+    fn path_latency(&self, node: NodeId) -> LatencyReport {
+        self.state.lock().upstream[node.0 as usize]
     }
 
     fn publisher(fold: &alloc::sync::Arc<Self>, node: NodeId) -> LatencyPublisher {

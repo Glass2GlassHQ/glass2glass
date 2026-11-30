@@ -85,6 +85,11 @@ impl SeekFlags {
     pub fn bits(self) -> u32 {
         self.0
     }
+
+    pub(crate) fn from_known_bits(bits: u32) -> Option<SeekFlags> {
+        let known = (1 << 7) - 1;
+        (bits & !known == 0).then_some(SeekFlags(bits))
+    }
 }
 
 impl core::ops::BitOr for SeekFlags {

@@ -538,7 +538,9 @@ took it. The element answers inside `take_seek`, through the check it passes:
 `Ok` serves every seek, and `flushing_only` refuses a non-flushing one, which
 `FileSrc`, `DownloadBuffer`, `HlsSrc` and `DashSrc` pass.
 A refused seek is logged and playback carries on, as a GStreamer seek returning
-false does. `wait_for_seek` parks an element until a seek or `shutdown` arrives,
+false does. An element that passes the seek on and learns its outcome later, as
+`ipcpipelinesrc` does, takes it with `take_seek_deferred` and answers through the
+`PendingSeekAnswer` it returns, the seek counting as requested until then. `wait_for_seek` parks an element until a seek or `shutdown` arrives,
 and `eos_then_wait_for_seek` ends a source's stream and parks it when the run
 takes seeks after the end. `Mp4Src` is the first real repositioning source, with a flushing
 seek, keyframe `SNAP_BEFORE` and re-prepended parameter sets, and `SyncSink` maps

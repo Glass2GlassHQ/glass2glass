@@ -934,7 +934,7 @@ fn launch() {
         let dry = build_graph(&reg, &opts, &pipeline);
         place_on_gpus(&rt, &reg, &mut graph, dry, path, objective, &opts);
     }
-    let mut launch_seeks = attach_launch_seeks(&mut graph, seek_ns, seek_at);
+    let mut launch_seeks = attach_launch_seeks(&mut graph, seek_ns, seek_at, opts.ipc_follower);
     loop {
         let mut pending_seek = seek_at;
         let mut seek_ticket = launch_seeks.seek_ticket.take();
@@ -1000,6 +1000,9 @@ fn launch() {
             }
             if let Some(controller) = &launch_seeks.seek_at_controller {
                 controller.keep_run_open();
+                run_builder = run_builder.with_seek_controller(controller);
+            }
+            if let Some(controller) = &launch_seeks.follower_seeks {
                 run_builder = run_builder.with_seek_controller(controller);
             }
             if let Some(recorder) = &recorder {
@@ -1158,7 +1161,8 @@ fn launch() {
                                 .map_err(|error| format!("parse error: {error}"));
                             place_on_gpus(&rt, &reg, &mut graph, dry, path, objective, &opts);
                         }
-                        launch_seeks = attach_launch_seeks(&mut graph, seek_ns, seek_at);
+                        launch_seeks =
+                            attach_launch_seeks(&mut graph, seek_ns, seek_at, opts.ipc_follower);
                         continue;
                     }
                 }
@@ -1309,15 +1313,27 @@ struct LaunchSeeks {
     seek_at_controller: Option<SeekController>,
     // the --seek seek, queued before the first frame
     seek_ticket: Option<SeekTicket>,
+    // seeks from the controlling process, which can arrive after this graph's source finished
+    follower_seeks: Option<SeekController>,
 }
 
 fn attach_launch_seeks(
     graph: &mut Graph<GraphNode>,
     seek_ns: Option<u64>,
     seek_at: Option<SeekDuringPlayback>,
+    ipc_follower: bool,
 ) -> LaunchSeeks {
     let flag = match (seek_ns, seek_at) {
-        (None, None) => return LaunchSeeks::default(),
+        (None, None) => {
+            // ipcpipelinesink refuses the peer's seeks when the graph holds nothing seekable
+            let follower_seeks = ipc_follower
+                .then(|| attach_seek_controller(graph).ok())
+                .flatten();
+            return LaunchSeeks {
+                follower_seeks,
+                ..LaunchSeeks::default()
+            };
+        }
         (Some(_), _) => "--seek",
         (None, Some(_)) => "--seek-at",
     };
@@ -1336,6 +1352,7 @@ fn attach_launch_seeks(
     LaunchSeeks {
         seek_at_controller: seek_at.map(|_| controller),
         seek_ticket,
+        follower_seeks: None,
     }
 }
 

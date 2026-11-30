@@ -6,6 +6,7 @@ use core::future::Future;
 use core::pin::Pin;
 
 use alloc::boxed::Box;
+use alloc::collections::VecDeque;
 use alloc::format;
 use alloc::sync::Arc;
 
@@ -14,16 +15,17 @@ use tokio::sync::Mutex as AsyncMutex;
 use tokio::task::JoinHandle;
 
 use g2g_core::bus::{BusHandle, BusMessage};
-use g2g_core::clock::ClockSync;
 use g2g_core::g2g_error;
 use g2g_core::log::LogSource;
-use g2g_core::runtime::{SourceLoop, StateController};
+use g2g_core::runtime::{
+    select2, Either, PendingSeekAnswer, SeekController, SeekFormat, SeekRefusal, SourceLoop,
+    StateController,
+};
 use g2g_core::{
-    Caps, CapsConstraint, CapsSet, ConfigureOutcome, ElementMetadata, G2gError, NetworkFailure,
-    OutputSink, PipelinePacket, PropError, PropValue, PropertySpec,
+    Caps, CapsConstraint, CapsSet, ConfigureOutcome, ElementMetadata, G2gError, LatencyReport,
+    NetworkFailure, OutputSink, PipelinePacket, PropError, PropValue, PropertySpec,
 };
 
-use crate::arrivalstamp::SenderTimelineShift;
 use crate::ipcchannel::{self, ControlRate, IpcMessage, IpcSettings, IpcWriter};
 use crate::remotewire::{leading_caps, FramedRead};
 
@@ -53,7 +55,11 @@ pub struct IpcPipelineSrc {
     current_caps: Option<Caps>,
     configured: bool,
     control_rate: Option<ControlRate>,
-    clock_sync: Option<ClockSync>,
+    peer_latency: LatencyReport,
+    peer_latency_changed: bool,
+    seeks: Option<SeekController>,
+    next_seek_id: u32,
+    unanswered_seeks: VecDeque<(u32, PendingSeekAnswer)>,
 }
 
 impl LogSource for IpcPipelineSrc {
@@ -102,20 +108,33 @@ impl IpcPipelineSrc {
     async fn next_data(&mut self) -> Result<Option<PipelinePacket>, G2gError> {
         let limits = self.settings.limits;
         loop {
+            // `wait_event` resolves at once forever after a shutdown
+            let seeks = self.seeks.clone().filter(|seeks| !seeks.is_shutdown());
             let link = self.link.as_mut().ok_or(G2gError::NotConfigured)?;
-            let message = match ipcchannel::receive(&mut link.reader, &mut link.framed, &limits)
-                .await
-            {
+            let receive = ipcchannel::receive(&mut link.reader, &mut link.framed, &limits);
+            let received = match &seeks {
+                Some(seeks) => match select2(receive, seeks.wait_event()).await {
+                    Either::Left(received) => received,
+                    Either::Right(()) => {
+                        self.pass_on_seek(seeks).await?;
+                        continue;
+                    }
+                },
+                None => receive.await,
+            };
+            let message = match received {
                 Ok(message) => message,
                 Err(_) => return Err(self.fail("the peer sent a malformed or oversized message")),
             };
             let Some(message) = message else {
                 return Ok(None);
             };
+            if !matches!(message, IpcMessage::Data(_)) {
+                self.admit_control()?;
+            }
             match message {
                 IpcMessage::Data(packet) => return self.checked(packet).map(Some),
                 IpcMessage::State(state) => {
-                    self.admit_control()?;
                     if !self.follows() {
                         return Err(self.fail("the peer sent a state change, which only the controlling pipeline may do"));
                     }
@@ -124,11 +143,47 @@ impl IpcPipelineSrc {
                     }
                 }
                 IpcMessage::Error(text) => {
-                    self.admit_control()?;
                     return Err(self.fail(&format!("the peer pipeline failed: {text:?}")));
+                }
+                IpcMessage::Latency(latency) => {
+                    self.peer_latency_changed |= latency != self.peer_latency;
+                    self.peer_latency = latency;
+                }
+                IpcMessage::SeekAnswer { id, outcome } => {
+                    let Some((_, answer)) = self
+                        .unanswered_seeks
+                        .pop_front()
+                        .filter(|(sent, _)| *sent == id)
+                    else {
+                        return Err(self.fail("the peer answered a seek it was not sent"));
+                    };
+                    answer.answer(outcome);
+                }
+                IpcMessage::Seek { .. } => {
+                    return Err(self.fail("the peer sent a seek to a source"));
                 }
             }
         }
+    }
+
+    async fn pass_on_seek(&mut self, seeks: &SeekController) -> Result<(), G2gError> {
+        if self.follows() {
+            seeks.take_seek(|_| Err(SeekRefusal::NothingSeekable));
+            return Ok(());
+        }
+        let Some((seek, answer)) = seeks.take_seek_deferred() else {
+            return Ok(());
+        };
+        let id = self.next_seek_id;
+        self.next_seek_id = id.wrapping_add(1);
+        let link = self.link.as_ref().ok_or(G2gError::NotConfigured)?;
+        link.writer
+            .lock()
+            .await
+            .send(&IpcMessage::Seek { id, seek })
+            .await?;
+        self.unanswered_seeks.push_back((id, answer));
+        Ok(())
     }
 
     fn admit_control(&mut self) -> Result<(), G2gError> {
@@ -213,16 +268,24 @@ impl SourceLoop for IpcPipelineSrc {
         Ok(ConfigureOutcome::Accepted)
     }
 
-    fn set_clock_sync(&mut self, sync: ClockSync) {
-        self.clock_sync = Some(sync);
-    }
-
     fn set_bus(&mut self, bus: BusHandle) {
         self.bus = Some(bus);
     }
 
     fn set_state_controller(&mut self, state: StateController) {
         self.state = Some(state);
+    }
+
+    fn latency(&self) -> LatencyReport {
+        self.peer_latency
+    }
+
+    fn seek_format(&self) -> Option<SeekFormat> {
+        Some(SeekFormat::Time)
+    }
+
+    fn set_seek(&mut self, controller: SeekController) {
+        self.seeks = Some(controller);
     }
 
     fn metadata(&self) -> ElementMetadata {
@@ -256,24 +319,23 @@ impl SourceLoop for IpcPipelineSrc {
             }
             let caps = self.discovered.clone().ok_or(G2gError::NotConfigured)?;
             out.push(PipelinePacket::CapsChanged(caps)).await?;
-            let mut timeline = SenderTimelineShift::new(self.clock_sync.clone());
             let mut emitted = 0u64;
             loop {
-                let Some(packet) = self.next_data().await? else {
+                let packet = self.next_data().await?;
+                if core::mem::take(&mut self.peer_latency_changed) {
+                    out.latency_changed(self.peer_latency);
+                }
+                let Some(packet) = packet else {
                     return Err(self.fail("the peer closed the link without an end of stream"));
                 };
-                let packet = match packet {
+                match packet {
                     PipelinePacket::Eos => {
                         out.push(PipelinePacket::Eos).await?;
                         return Ok(emitted);
                     }
-                    PipelinePacket::DataFrame(mut frame) => {
-                        frame.timing = timeline.apply(frame.timing);
-                        emitted += 1;
-                        PipelinePacket::DataFrame(frame)
-                    }
-                    other => other,
-                };
+                    PipelinePacket::DataFrame(_) => emitted += 1,
+                    _ => {}
+                }
                 if let Err(error) = out.push(packet).await {
                     self.report_failure(&error).await;
                     return Err(error);

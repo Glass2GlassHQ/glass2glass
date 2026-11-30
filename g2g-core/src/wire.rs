@@ -57,7 +57,7 @@ use crate::channels::ChannelLayout;
 use crate::frame::{Frame, FrameTiming, PipelinePacket};
 use crate::memory::{DomainSet, MemoryDomain, MemoryDomainKind, SystemSlice};
 use crate::meta::FrameMetaSet;
-use crate::segment::Segment;
+use crate::segment::{Seek, SeekFlags, SeekType, Segment};
 use crate::tensor::MAX_TENSOR_RANK;
 
 /// Wire format version, the first byte of every encoded packet. Bumped on any
@@ -1766,6 +1766,57 @@ pub fn decode_packet(bytes: &[u8]) -> Result<PipelinePacket, WireError> {
     })
 }
 
+fn put_seek_type(w: &mut Writer, seek_type: SeekType) {
+    w.u8(match seek_type {
+        SeekType::None => 0,
+        SeekType::Set => 1,
+        SeekType::End => 2,
+    });
+}
+
+fn get_seek_type(r: &mut Reader) -> Result<SeekType, WireError> {
+    match r.u8()? {
+        0 => Ok(SeekType::None),
+        1 => Ok(SeekType::Set),
+        2 => Ok(SeekType::End),
+        _ => Err(WireError::BadTag),
+    }
+}
+
+const SEEK_LEN: usize = 30;
+
+pub fn encode_seek(seek: &Seek) -> Vec<u8> {
+    let mut w = Writer::with_capacity(SEEK_LEN);
+    w.f64(seek.rate);
+    w.u32(seek.flags.bits());
+    put_seek_type(&mut w, seek.start_type);
+    w.u64(seek.start);
+    put_seek_type(&mut w, seek.stop_type);
+    w.u64(seek.stop);
+    w.buf
+}
+
+pub fn decode_seek(bytes: &[u8]) -> Result<Seek, WireError> {
+    if bytes.len() != SEEK_LEN {
+        return Err(WireError::Truncated);
+    }
+    let mut r = Reader::new(bytes);
+    let rate = r.f64()?;
+    // gst refuses a seek whose rate is zero
+    if !rate.is_finite() || rate == 0.0 {
+        return Err(WireError::BadTag);
+    }
+    let flags = SeekFlags::from_known_bits(r.u32()?).ok_or(WireError::BadTag)?;
+    Ok(Seek {
+        rate,
+        flags,
+        start_type: get_seek_type(&mut r)?,
+        start: r.u64()?,
+        stop_type: get_seek_type(&mut r)?,
+        stop: r.u64()?,
+    })
+}
+
 // ---- framed recordings ----
 
 /// Width of a framed record's length prefix: a `u32-le` payload byte count
@@ -1807,6 +1858,31 @@ pub fn read_records(buf: &[u8]) -> Result<Vec<PipelinePacket>, WireError> {
 mod tests {
     use super::*;
     use alloc::boxed::Box;
+
+    #[test]
+    fn a_seek_survives_the_wire_and_a_bad_one_is_refused() {
+        use crate::segment::{Seek, SeekFlags, SeekType};
+        let seek = Seek {
+            rate: -2.0,
+            flags: SeekFlags::FLUSH | SeekFlags::KEY_UNIT | SeekFlags::SNAP_AFTER,
+            start_type: SeekType::Set,
+            start: 5_000_000_000,
+            stop_type: SeekType::End,
+            stop: 7,
+        };
+        let bytes = encode_seek(&seek);
+        assert_eq!(decode_seek(&bytes), Ok(seek));
+
+        let zero_rate = encode_seek(&Seek { rate: 0.0, ..seek });
+        assert_eq!(decode_seek(&zero_rate), Err(WireError::BadTag));
+        let mut unknown_flag = bytes.clone();
+        unknown_flag[11] = 0x80;
+        assert_eq!(decode_seek(&unknown_flag), Err(WireError::BadTag));
+        let mut bad_type = bytes.clone();
+        bad_type[12] = 3;
+        assert_eq!(decode_seek(&bad_type), Err(WireError::BadTag));
+        assert_eq!(decode_seek(&bytes[..29]), Err(WireError::Truncated));
+    }
 
     fn roundtrip(p: &PipelinePacket) -> PipelinePacket {
         let bytes = encode_packet(p).expect("encode");

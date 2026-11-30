@@ -1290,19 +1290,44 @@ Either half of the graph can be the follower.
 
 Each message is a `u32` little-endian length, a one-byte tag and a body. Tag 0
 carries a wire-codec `PipelinePacket`, tag 1 a `PipelineState` byte, tag 2 UTF-8
-error text. A follower parks its sinks below `Playing`, and frames that reach it
+error text, tag 3 a `LatencyReport`, tag 4 a seek id and a wire-codec `Seek`
+(`wire::encode_seek`), tag 5 a seek id and its `SeekOutcome`. A follower parks its sinks below `Playing`, and frames that reach it
 before the state fill its links and block the read of the state message behind
 them. So a controlling `ipcpipelinesink` sends the current state before any data
 whenever the state changed since the last one sent, and a relay task sends
 changes while no data flows. The sink opens the socket in `configure_pipeline`,
 because a follower's sink arm parks before its first packet.
 
+Frames cross with their timestamps unchanged, next to the `Segment` and `Flush`
+packets that give them meaning, and both processes read the same machine clock.
+Before its first caps, `ipcpipelinesink` sends the latency of the path into it,
+which the runner hands every element through `configure_path_latency`.
+`ipcpipelinesrc` reports that as its own `latency`, so a live source in one
+process makes the path in the other live. The runner folds latency after
+negotiation, and the source's negotiation waits for the first caps, so the
+report arrives in time.
+
+A seek made in the downstream process reaches the upstream one. `ipcpipelinesrc`
+declares `SeekFormat::Time`, so `attach_seek` gives it a controller. It takes each
+seek with `take_seek_deferred` and sends it, and it answers the app's ticket when
+the peer's `SeekOutcome` arrives. Until then the seek counts as requested for the
+seeks-after-end bookkeeping. In the upstream process, `attach_seek_controller`
+hands the pipeline's controller to every element through `relay_seeks`, and
+`ipcpipelinesink` passes each seek it receives to it. The resulting `Flush` and
+`Segment` cross back as data. With nothing seekable attached, the sink answers
+`SeekRefusal::NothingSeekable`. A seek can cross after the upstream source has
+already sent `Eos`, so `g2g-launch --ipc-follower` runs with
+`with_seek_controller`, which parks such a source at the end to take the seek. A
+seek in the upstream process needs no relay, because its `Flush` and `Segment`
+cross as data.
+
 The receiving side validates everything the peer sends: message length
 (`max-packet-size`, 512 MiB), video dimensions in caps (`max-width` and
 `max-height`, 16384, with `Dim::Any` refused), raw video frames shorter than
 their caps, error text length (`max-message-size`, 4096 bytes), control
-messages per second (`max-control-rate`, 200), data sent to a sink, state sent
-to a controller, and unknown tags. A violation, an error message, or the peer
+messages per second (`max-control-rate`, 200), data, latency or seek answers
+sent to a sink, state or seeks sent to a controller, seeks sent to a source, seek
+answers with no seek waiting, and unknown tags. A violation, an error message, or the peer
 closing before `Eos` fails the run with `NetworkFailure::Stream` and posts a bus
 `Error`. A follower `ipcpipelinesrc` whose downstream push fails sends the error
 text to the controller.

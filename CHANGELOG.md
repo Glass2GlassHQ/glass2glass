@@ -6,6 +6,7 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M2659: `ipcpipelinesrc` passes seeks to the other process and reports that process's latency.
 - M2658: `ipcpipelinesink` and `ipcpipelinesrc` run part of a graph in another process that follows the controlling pipeline's state.
 - M2657: `remotesrc`, `remotewssrc` and `remotewtsrc` listen on `127.0.0.1` unless `address` is set.
 - M2656: Thirteen pass-through elements, `identity` and `valve` among them, report that frames leave in the memory they arrived in.

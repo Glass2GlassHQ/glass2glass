@@ -91,6 +91,8 @@ pub enum SeekRefusal {
     NoLiveWindow,
     // an edge counted back from the end, on a stream whose duration the element does not know
     UnknownDuration,
+    // the pipeline the seek was handed to holds no element that can seek
+    NothingSeekable,
 }
 
 impl core::fmt::Display for SeekRefusal {
@@ -108,6 +110,7 @@ impl core::fmt::Display for SeekRefusal {
                 f,
                 "the element knows no duration to count an end-relative edge from"
             ),
+            Self::NothingSeekable => write!(f, "the pipeline holds nothing that can seek"),
         }
     }
 }
@@ -145,6 +148,43 @@ impl SeekTicket {
         *self.slot.outcome.lock() = Some(outcome);
         if let Some(waker) = self.slot.waker.lock().take() {
             waker.wake();
+        }
+    }
+}
+
+#[derive(Debug)]
+#[must_use]
+pub struct PendingSeekAnswer {
+    controller: SeekController,
+    ticket: Option<SeekTicket>,
+    flush: bool,
+}
+
+impl PendingSeekAnswer {
+    pub fn answer(mut self, outcome: SeekOutcome) {
+        let mut counts = self.controller.inner.seek_counts.lock();
+        if self.flush {
+            counts.flushing_seeks_in_flight -= 1;
+        }
+        if outcome == SeekOutcome::Served {
+            counts.seeks_taken += 1;
+            counts.flushing_seeks_taken += u64::from(self.flush);
+        }
+        drop(counts);
+        if let Some(ticket) = self.ticket.take() {
+            ticket.answer(outcome);
+        }
+    }
+}
+
+impl Drop for PendingSeekAnswer {
+    fn drop(&mut self) {
+        if self.ticket.is_some() && self.flush {
+            self.controller
+                .inner
+                .seek_counts
+                .lock()
+                .flushing_seeks_in_flight -= 1;
         }
     }
 }
@@ -205,6 +245,8 @@ struct SeekInner {
 struct SeekCounts {
     seeks_taken: u64,
     flushing_seeks_taken: u64,
+    // taken with `take_seek_deferred` and not yet answered
+    flushing_seeks_in_flight: u64,
     // the flushing seek count at which every sink took the end of the stream
     stream_ended_at: Option<u64>,
 }
@@ -280,6 +322,23 @@ impl SeekController {
                 None
             }
         }
+    }
+
+    // for an element that hands the seek on and learns later whether it was served
+    pub fn take_seek_deferred(&self) -> Option<(Seek, PendingSeekAnswer)> {
+        let mut pending = self.inner.pending.lock();
+        let (seek, ticket) = pending.take()?;
+        let seek = self.past_relayed_leading_bytes(seek);
+        if seek.is_flush() {
+            self.inner.seek_counts.lock().flushing_seeks_in_flight += 1;
+        }
+        drop(pending);
+        let answer = PendingSeekAnswer {
+            controller: self.clone(),
+            ticket: Some(ticket),
+            flush: seek.is_flush(),
+        };
+        Some((seek, answer))
     }
 
     // the requester addresses the stream behind the dropped head, the byte source addresses the whole file
@@ -463,8 +522,8 @@ impl SeekController {
     pub(crate) fn flushing_seeks_requested(&self) -> u64 {
         let pending = self.inner.pending.lock();
         let pending_flush = pending.as_ref().is_some_and(|(seek, _)| seek.is_flush());
-        let taken = self.inner.seek_counts.lock().flushing_seeks_taken;
-        taken + u64::from(pending_flush)
+        let counts = *self.inner.seek_counts.lock();
+        counts.flushing_seeks_taken + counts.flushing_seeks_in_flight + u64::from(pending_flush)
     }
 
     // this controller and its followers, in the order of `SeekTargets::all`
@@ -738,6 +797,11 @@ fn give_controllers(graph: &mut Graph<GraphNode>, targets: &SeekTargets, app: &S
     for (follower, controller) in targets.followers.iter().zip(&app.inner.followers) {
         give_controller(graph, *follower, controller);
     }
+    for index in 0..graph.node_count() {
+        if let Some(GraphNodeRef::Element(element)) = graph.element_mut(NodeId(index as u32)) {
+            element.relay_seeks(app.clone());
+        }
+    }
 }
 
 #[cfg(feature = "std")]
@@ -794,6 +858,34 @@ mod tests {
         assert_eq!(ticket.outcome(), Some(SeekOutcome::Served));
         assert!(!c.has_pending());
         assert_eq!(c.take_seek(Ok), None);
+    }
+
+    #[test]
+    fn a_deferred_seek_counts_as_requested_until_it_is_answered() {
+        let c = SeekController::new();
+        let ticket = c.seek(Seek::flush_to(5_000));
+        let (seek, answer) = c.take_seek_deferred().expect("a seek was pending");
+        assert_eq!(seek.start, 5_000);
+        assert_eq!(ticket.outcome(), None);
+        assert_eq!(c.flushing_seeks_requested(), 1);
+        assert_eq!(c.flushing_seeks_taken(), 0);
+        answer.answer(SeekOutcome::Refused(SeekRefusal::UnknownDuration));
+        assert_eq!(
+            ticket.outcome(),
+            Some(SeekOutcome::Refused(SeekRefusal::UnknownDuration))
+        );
+        assert_eq!(c.flushing_seeks_requested(), 0);
+
+        let ticket = c.seek(Seek::flush_to(6_000));
+        let (_, answer) = c.take_seek_deferred().expect("a seek was pending");
+        answer.answer(SeekOutcome::Served);
+        assert_eq!(ticket.outcome(), Some(SeekOutcome::Served));
+        assert_eq!(c.flushing_seeks_taken(), 1);
+        assert_eq!(c.flushing_seeks_requested(), 1);
+
+        c.seek(Seek::flush_to(7_000));
+        drop(c.take_seek_deferred());
+        assert_eq!(c.flushing_seeks_requested(), 1);
     }
 
     #[test]

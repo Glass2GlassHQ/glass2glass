@@ -1210,8 +1210,7 @@ pub mod udpsink;
     feature = "st2110",
     feature = "rtsp",
     all(target_arch = "wasm32", feature = "web"),
-    all(target_os = "linux", feature = "shm"),
-    all(unix, feature = "ipcpipeline")
+    all(target_os = "linux", feature = "shm")
 ))]
 mod arrivalstamp;
 #[cfg(feature = "webrtc")]
