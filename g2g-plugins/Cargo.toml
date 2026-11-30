@@ -694,7 +694,7 @@ mqtt = ["analytics-json", "dep:rumqttc", "dep:tokio-rustls", "dep:rustls-native-
 # `embeddingsink`: one sqlite row per embedded frame (source_id, pts, model_name,
 # vector), the same schema gst-python-ml's `pyml_embeddingsink` writes and its
 # `search_video` reads. rusqlite with sqlite bundled, so there is no system dep.
-embedding-index = ["metadata", "std", "dep:rusqlite"]
+embedding-index = ["metadata", "std", "dep:rusqlite", "dep:serde_json"]
 # Vello GPU analytics overlay (M102): VelloAnalyticsOverlay renders the
 # AnalyticsMeta detection boxes with the Vello GPU 2D renderer (wgpu) into a
 # wgpu texture, output as MemoryDomain::WgpuTexture (kept on GPU, no readback).
@@ -950,7 +950,7 @@ async-ffi = { version = "0.5", optional = true }
 # the workspace -Werror.
 serde = { version = "1", features = ["derive"], optional = true }
 serde_json = { version = "1", optional = true }
-rusqlite = { version = "0.40", optional = true, features = ["bundled"] }
+rusqlite = { version = "0.43", optional = true, features = ["bundled"] }
 serde_yaml = { version = "0.9", optional = true }
 # Embedded Rhai script engine (script-rhai feature, M579/M580). Pure Rust, no
 # system deps. default-features off keeps it lean; `std` for the std build,

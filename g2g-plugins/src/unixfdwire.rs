@@ -179,7 +179,9 @@ pub type Socket = AsyncFd<UnixStream>;
 /// Register `stream` with the runtime. Only callable from inside it.
 pub fn socket(stream: UnixStream) -> std::io::Result<Socket> {
     stream.set_nonblocking(true)?;
-    AsyncFd::new(stream)
+    // SAFETY: `stream` owns its descriptor, which stays open until the AsyncFd drops it
+    let registered = unsafe { AsyncFd::register(stream) };
+    registered.map_err(std::io::Error::from)
 }
 
 /// One `{u64 size, u64 offset}` entry: the bytes of a memory's fd it covers.

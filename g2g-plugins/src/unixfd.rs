@@ -542,7 +542,9 @@ impl UnixFdSink {
     /// Register the bound socket with the runtime, which only works inside it.
     fn adopt(&mut self) -> Result<&AsyncFd<UnixListener>, G2gError> {
         if let Some(bound) = self.bound.take() {
-            self.listener = Some(AsyncFd::new(bound).map_err(io_err)?);
+            // SAFETY: `bound` owns its descriptor, which stays open until the AsyncFd drops it
+            let listener = unsafe { AsyncFd::register(bound) };
+            self.listener = Some(listener.map_err(|error| io_err(error.into()))?);
         }
         self.listener.as_ref().ok_or(G2gError::NotConfigured)
     }
