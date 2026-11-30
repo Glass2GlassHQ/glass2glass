@@ -239,9 +239,6 @@ libraries installed.
   - A data channel signalled through a WHIP / WHEP session.
   - Move the bevy-g2g input backchannel from its WebSocket side channel to
     `livekitdatasink` / `livekitdatasrc`.
-- **RIST bonding test flake:** `ristsender_broadcast_bonding_feeds_ristsrc`
-  failed once in 50 runs on hercules, after 2.4 s. Capture its failure output
-  and fix the cause.
 - **Distributed pipeline latency on a real network.** Measure glass-to-glass
   latency of `remotesink` / `remotesrc` and `remotewtsink` / `remotewtsrc`
   between two machines that reach each other directly, not through an ssh
