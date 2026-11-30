@@ -699,8 +699,9 @@ Their client always verifies the server certificate, against the system roots or
 `server-certificate-hashes`, so the dialing side sends the PBKDF2 key itself:
 on the first bidirectional stream over QUIC, or as the first message over the
 `wss` fallback. The listening side compares it in constant time and replies one
-byte, and the dialing side opens nothing else until that reply arrives. A browser
-can derive the same key with WebCrypto, so it can reach a passphrase listener.
+byte, and the dialing side opens nothing else until that reply arrives. g2g has
+no browser WebTransport element, so only a browser page that derives the PBKDF2
+key itself and speaks this exchange can reach a passphrase listener.
 
 A WebSocket listener (`remotewssrc`, `remotewssink listen=true`,
 `serve_ws_stage`) given `certificate` and `private-key` checks the passphrase

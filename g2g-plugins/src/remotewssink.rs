@@ -60,6 +60,7 @@ use crate::remotecertificate::{
 };
 use crate::remoteclient::{PacketSink, RemoteClient};
 use crate::remotetcptls::{self, RemoteStream};
+use crate::remotetls::HANDSHAKE_TIMEOUT;
 use crate::remotewire::END_OF_STREAM_RECEIPT_TIMEOUT;
 use crate::remotewsio::{bind_addr_of, send_wire, ws_err, WsAcceptor, WsCredentials};
 
@@ -104,6 +105,33 @@ impl WsClient {
             credentials: WsCredentials::default(),
             server_certificate_hashes: String::new(),
         }
+    }
+
+    async fn dial(&self) -> Result<WebSocketStream<RemoteStream>, G2gError> {
+        const WS_DEFAULT_PORT: u16 = 80;
+        const WSS_DEFAULT_PORT: u16 = 443;
+        let request = self.url.as_str().into_client_request().map_err(ws_err)?;
+        let secure = matches!(uri_mode(request.uri()).map_err(ws_err)?, Mode::Tls);
+        let host = request.uri().host().ok_or(G2gError::NotConfigured)?;
+        let passphrase = self.credentials.passphrase.as_ref();
+        if secure {
+            let port = request.uri().port_u16().unwrap_or(WSS_DEFAULT_PORT);
+            let tls = client_tls(parse_cert_hashes(&self.server_certificate_hashes)?)?;
+            let stream = dial_tls(host, port, tls).await?;
+            let (mut socket, _resp) = client_async(request, RemoteStream::Tls(Box::new(stream)))
+                .await
+                .map_err(ws_err)?;
+            if let Some(passphrase) = passphrase {
+                prove_passphrase(send_key_message(&mut socket, passphrase)).await?;
+            }
+            return Ok(socket);
+        }
+        let port = request.uri().port_u16().unwrap_or(WS_DEFAULT_PORT);
+        let tcp = TcpStream::connect((host, port)).await.map_err(io_err)?;
+        tcp.set_nodelay(true).map_err(io_err)?;
+        let stream = remotetcptls::connect(tcp, passphrase).await?;
+        let (socket, _resp) = client_async(request, stream).await.map_err(ws_err)?;
+        Ok(socket)
     }
 
     /// The live socket, for the transform's reply read.
@@ -168,32 +196,17 @@ impl PacketClient for WsClient {
                 self.socket = Some(acceptor.accept(&listener).await?);
                 return Ok(());
             }
-            const WS_DEFAULT_PORT: u16 = 80;
-            const WSS_DEFAULT_PORT: u16 = 443;
-            let request = self.url.as_str().into_client_request().map_err(ws_err)?;
-            let secure = matches!(uri_mode(request.uri()).map_err(ws_err)?, Mode::Tls);
-            let host = request.uri().host().ok_or(G2gError::NotConfigured)?;
-            let passphrase = self.credentials.passphrase.as_ref();
-            if secure {
-                let port = request.uri().port_u16().unwrap_or(WSS_DEFAULT_PORT);
-                let tls = client_tls(parse_cert_hashes(&self.server_certificate_hashes)?)?;
-                let stream = dial_tls(host, port, tls).await?;
-                let (mut socket, _resp) =
-                    client_async(request, RemoteStream::Tls(Box::new(stream)))
-                        .await
-                        .map_err(ws_err)?;
-                if let Some(passphrase) = passphrase {
-                    prove_passphrase(send_key_message(&mut socket, passphrase)).await?;
-                }
-                self.socket = Some(socket);
-                return Ok(());
-            }
-            let port = request.uri().port_u16().unwrap_or(WS_DEFAULT_PORT);
-            let tcp = TcpStream::connect((host, port)).await.map_err(io_err)?;
-            tcp.set_nodelay(true).map_err(io_err)?;
-            let stream = remotetcptls::connect(tcp, passphrase).await?;
-            let (socket, _resp) = client_async(request, stream).await.map_err(ws_err)?;
-            self.socket = Some(socket);
+            // a server that accepts the connection and never answers stalls the dial
+            let dialed = tokio::time::timeout(HANDSHAKE_TIMEOUT, self.dial()).await;
+            let Ok(socket) = dialed else {
+                g2g_error!(
+                    Target::category(LOG_CATEGORY),
+                    "{} did not finish the WebSocket handshake within {HANDSHAKE_TIMEOUT:?}",
+                    self.url
+                );
+                return Err(G2gError::Network(NetworkFailure::Connect));
+            };
+            self.socket = Some(socket?);
             Ok(())
         })
     }

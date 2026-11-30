@@ -24,6 +24,7 @@ use g2g_core::{G2gError, NetworkFailure, PipelinePacket};
 use crate::abortondrop::AbortOnDrop;
 use crate::datachannel::{DataChannelTransportEnds, MAX_MESSAGE_SIZE};
 use crate::remotecertificate::{accept_tls, dial_tls};
+use crate::remotetls::HANDSHAKE_TIMEOUT;
 use crate::remotewire::{map_wire, END_OF_STREAM_RECEIPT_TIMEOUT};
 use crate::remotewtio::{wt_err, SharedDataChannel};
 use crate::remotewttrack::{deliver_track_packet, SharedTrackOutgoing, TrackArrival};
@@ -59,11 +60,17 @@ pub(crate) async fn dial(
 ) -> Result<TlsWebSocket<TcpStream>, G2gError> {
     let host = crate::remotewtio::url_host(url)?;
     let port = url.port().ok_or(G2gError::NotConfigured)?;
-    let stream = dial_tls(host, port, tls).await?;
-    let (websocket, _) = tokio_tungstenite::client_async(url.as_str(), stream)
+    let handshake = async {
+        let stream = dial_tls(host, port, tls).await?;
+        let (websocket, _) = tokio_tungstenite::client_async(url.as_str(), stream)
+            .await
+            .map_err(wt_err)?;
+        Ok(websocket)
+    };
+    // a server that accepts the connection and never answers stalls the dial
+    tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake)
         .await
-        .map_err(wt_err)?;
-    Ok(websocket)
+        .map_err(|_| G2gError::Network(NetworkFailure::Connect))?
 }
 
 fn tagged(tag: u8, payload: &[u8]) -> Message {
