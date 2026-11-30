@@ -1,0 +1,15 @@
+[graph]
+all-features = true
+
+[advisories]
+ignore = [
+    { id = "RUSTSEC-2026-0176", reason = "pyo3 0.26, the fix needs the pyo3 0.29 API upgrade of g2g-pyapi and g2g-python" },
+    { id = "RUSTSEC-2026-0177", reason = "pyo3 0.26, the fix needs the pyo3 0.29 API upgrade of g2g-pyapi and g2g-python" },
+    { id = "RUSTSEC-2026-0049", reason = "rustls-webpki 0.102 comes from rumqttc 0.25.1, its latest release" },
+    { id = "RUSTSEC-2026-0098", reason = "rustls-webpki 0.102 comes from rumqttc 0.25.1, its latest release" },
+    { id = "RUSTSEC-2026-0099", reason = "rustls-webpki 0.102 comes from rumqttc 0.25.1, its latest release" },
+    { id = "RUSTSEC-2026-0104", reason = "rustls-webpki 0.102 comes from rumqttc 0.25.1, its latest release" },
+    { id = "RUSTSEC-2026-0382", reason = "rustls-webpki 0.102 comes from rumqttc 0.25.1, its latest release" },
+    { id = "RUSTSEC-2026-0194", reason = "quick-xml runs only in the wayland-scanner build macro, on protocol XML shipped in the crate" },
+    { id = "RUSTSEC-2026-0195", reason = "quick-xml runs only in the wayland-scanner build macro, on protocol XML shipped in the crate" },
+]

@@ -1,0 +1,27 @@
+name: advisories
+
+# RustSec publishes advisories without any push here, so the weekly run catches
+# the ones that land between pushes.
+on:
+  push:
+    branches: [master]
+  pull_request:
+  schedule:
+    - cron: "17 6 * * 1"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  advisories:
+    name: cargo deny advisories
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny
+      # unmaintained crates with no known vulnerability are reported, not failed
+      - run: cargo deny check advisories -W unmaintained
