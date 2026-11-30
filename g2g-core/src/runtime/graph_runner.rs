@@ -2096,6 +2096,29 @@ async fn prepare_graph<'a>(
         let source = upstream_source(vg, proposer).ok_or(G2gError::FixationFailed)?;
         source_caps[source.0 as usize] = Some(CapsSet::one(counter));
     };
+    for edge in vg.edges() {
+        let Some(GraphNodeRef::Element(producer)) = vg.element(edge.src.node) else {
+            continue;
+        };
+        let emits = producer.output_domains();
+        // elements that never declared their memory report System, pass-throughs of GPU frames included
+        if emits.contains(MemoryDomainKind::System) || producer.output_domain_follows_input() {
+            continue;
+        }
+        if !emits
+            .intersect(node_input_domains(vg, edge.dst.node))
+            .is_empty()
+        {
+            continue;
+        }
+        crate::g2g_error!(
+            crate::log::Target::category(crate::log::RUNTIME_CATEGORY),
+            "{} emits only {emits:?} memory, which {} does not accept: link a converter between them, or call Registry::splice_domain_converters on the graph before running it",
+            names[edge.src.node.0 as usize],
+            names[edge.dst.node.0 as usize]
+        );
+        return Err(G2gError::UnsupportedDomain);
+    }
     if let Some(obs) = observer {
         obs.register_edge_memory(edge_memory(vg));
     }

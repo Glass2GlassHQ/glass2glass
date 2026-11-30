@@ -798,7 +798,10 @@ Features: `rtsp ffmpeg cuda cuda-gl`. Linux + NVIDIA only. See
 `NvDec` / `NvEnc` drive NVCUVID / NVENC directly, without libavcodec, and the
 decoded frames stay in `MemoryDomain::Cuda` into the encoder. Where no shared
 domain exists (a CPU-side NV12 source feeding the CUDA-only `NvEnc`),
-`auto_plug_cuda_converters` splices in a `CudaUpload`.
+`splice_domain_converters` splices in a `CudaUpload`. A launch line gets this
+step automatically, and a graph built in code calls it before `run_graph`.
+Without it, a GPU element feeding a CPU-only one makes `run_graph` fail before
+the first frame and log which two elements need a converter between them.
 
 ```rust
 let mut g: Graph<GraphNode> = Graph::new();
@@ -808,7 +811,7 @@ let snk = g.add_sink(GraphNode::element(my_h264_sink));
 g.link(src, enc).unwrap();
 g.link(enc, snk).unwrap();
 
-let g = auto_plug_cuda_converters(g);   // splices CudaUpload: src → [CudaUpload] → enc → snk
+let g = default_registry().splice_domain_converters(g); // src → [CudaUpload] → enc → snk
 run_graph(g, &clock, LatencyProfile::Live).await?;
 ```
 
@@ -1133,6 +1136,28 @@ implementation, so the browser decodes the bytes with nothing shared from the
 Rust side. `node headless/run-moqt-play.mjs` runs the same path in headless
 Chromium with assertions on the decoded frames. Features:
 `libcamera moqt ffmpeg`.
+
+### Splitting a graph across two machines
+
+```text
+# receiver, started first
+remotesrc port=9600 ! openh264dec ! autovideosink
+# sender
+videotestsrc ! openh264enc ! remotesink host=192.168.1.20 port=9600
+```
+
+`remotesink` sends whatever reaches it, raw frames included, but raw 1080p
+RGBA at 30 fps is about 2 Gbit/s. Encode before the cut and decode after it. In
+a launch line, a frame in GPU memory gets a download inserted before
+`remotesink`. Over Wi-Fi or the internet, use `remotewtsink video-mode=datagrams`
+and `remotewtsrc` instead: lost frames are skipped and a keyframe is requested
+rather than the stream stalling. To run one stage on another machine and get
+its results back, put `remotewstransform` in the middle of the graph. With
+`meta-only=true` only the metadata, such as detection boxes, comes back, and
+`in-flight` sets how many frames are sent before the oldest reply is awaited.
+Details are in [design/transports.md](design/transports.md#distributed-graphs).
+Features: `remote openh264` (`remote-ws` or `webtransport` for the other
+carriers).
 
 ## Running smoke tests
 

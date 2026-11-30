@@ -289,7 +289,14 @@ through such elements, and when a consumer names another GPU it asks the
 converter factory for a copy onto that device, even where the two ends share a
 domain kind. The factory receives the consumer's device, so a spliced
 `hipupload` or `cudaupload` targets it. A graph built in code gets the same
-splice from `Registry::splice_domain_converters` before `run_graph`.
+splice from `Registry::splice_domain_converters` before `run_graph`. After the
+allocation cascade, `run_graph` fails with `UnsupportedDomain` before the first
+frame when a transform that emits only GPU domains feeds a consumer whose
+`input_domains` include none of them, logging both elements. A transform whose
+`output_domains` include System is skipped, because System is the default that
+undeclared pass-throughs such as `identity` report while forwarding GPU frames.
+So a System producer feeding a GPU-only consumer still fails at the first frame.
+Sources are checked by the cascade, and muxers are skipped.
 `hipupload` moves a Hip or CUDA frame from another GPU with `CrossDeviceCopier`,
 a download into host memory and an upload on tokio's blocking pool, the only path between the two
 vendors, since ROCm imports only memory amdgpu exported. `hipcompositor` runs on

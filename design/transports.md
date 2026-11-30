@@ -678,6 +678,12 @@ on the far side. This is the general form of a browser-to-server offload, the
 same "move a stage across a boundary by swapping one element" thesis as the
 portability story, applied to the network axis rather than the target axis.
 
+The carriers do not compress. Raw 1080p RGBA at 30 fps is about 2 Gbit/s, so a
+graph cut between machines puts an encoder before the remote sink and a
+decoder after the remote source, as in `openh264enc ! remotesink` and
+`remotesrc ! openh264dec`. The remote elements accept compressed caps like any
+other, and no encode step is inserted automatically.
+
 ### Wire codec
 
 The foundation is a target-agnostic wire codec in `g2g-core` (`wire.rs`,

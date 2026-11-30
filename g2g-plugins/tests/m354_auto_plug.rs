@@ -360,6 +360,35 @@ async fn splices_converter_on_linear_domain_conflict() {
     );
 }
 
+fn gpu_transform_into_system_sink(seen: &Arc<Mutex<u64>>) -> Graph<GraphNode> {
+    let mut g: Graph<GraphNode> = Graph::new();
+    let src = g.add_source(GraphNode::source(FakeSource::system(4)));
+    let gpu = g.add_transform(GraphNode::element(FakeConverter {
+        emits: MemoryDomainKind::Cuda,
+    }));
+    let snk = g.add_sink(GraphNode::element(DomainSink {
+        requires: DomainSet::only(MemoryDomainKind::System),
+        seen: Arc::clone(seen),
+    }));
+    g.link(src, gpu).unwrap();
+    g.link(gpu, snk).unwrap();
+    g
+}
+
+#[tokio::test]
+async fn a_gpu_transform_into_a_system_sink_fails_before_the_first_frame() {
+    let seen = Arc::new(Mutex::new(0u64));
+    let result = run_graph(gpu_transform_into_system_sink(&seen), &NullClock, 4).await;
+    assert!(matches!(result, Err(G2gError::UnsupportedDomain)));
+    assert_eq!(*seen.lock().unwrap(), 0, "no frame reached the sink");
+
+    let spliced = auto_plug_domain_converters(gpu_transform_into_system_sink(&seen), &fake_factory);
+    run_graph(spliced, &NullClock, 4)
+        .await
+        .expect("the spliced download satisfies the sink");
+    assert_eq!(*seen.lock().unwrap(), 4);
+}
+
 /// No conflict, no splice: a System sink leaves the graph untouched.
 #[tokio::test]
 async fn no_splice_when_domains_agree() {

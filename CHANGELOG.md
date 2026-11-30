@@ -6,6 +6,7 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M2655: `run_graph` fails before the first frame when a GPU-only transform feeds a consumer that cannot take its memory, naming both elements.
 - M2654: `g2g-launch-py` runs network elements, whose tokio runtime lacked IO.
 - M2653: The remote transforms take an `in-flight` window of frames sent before the oldest reply is awaited.
 - M2652: The remote sinks and transforms declare the memory domains the wire encodes, so a GPU frame gets a download spliced in.
