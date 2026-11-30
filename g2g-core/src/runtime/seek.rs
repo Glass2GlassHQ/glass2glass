@@ -40,7 +40,7 @@
 
 use core::future::Future;
 use core::pin::Pin;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use core::task::{Context, Poll, Waker};
 
 use alloc::sync::Arc;
@@ -158,9 +158,15 @@ pub struct PendingSeekAnswer {
     controller: SeekController,
     ticket: Option<SeekTicket>,
     flush: bool,
+    id: u32,
 }
 
 impl PendingSeekAnswer {
+    // the application's seek this answers, the same on every element the seek reached
+    pub fn id(&self) -> u32 {
+        self.id
+    }
+
     pub fn answer(mut self, outcome: SeekOutcome) {
         let mut counts = self.controller.inner.seek_counts.lock();
         if self.flush {
@@ -210,9 +216,19 @@ impl Future for WaitOutcome<'_> {
     }
 }
 
+#[derive(Debug)]
+struct PendingSeek {
+    seek: Seek,
+    ticket: SeekTicket,
+    id: u32,
+}
+
 #[derive(Debug, Default)]
 struct SeekInner {
-    pending: Mutex<Option<(Seek, SeekTicket)>>,
+    pending: Mutex<Option<PendingSeek>>,
+    next_seek_id: AtomicU32,
+    // the last seek another process relayed here, which arrives once per socket to that process
+    last_relayed: Mutex<Option<(u32, SeekTicket)>>,
     /// Segment-done back-channel (source -> app), the `SEGMENT_DONE` analog.
     segment_done: Mutex<SegmentDone>,
     /// App -> source stop request: ends a segment-looping source idling between
@@ -277,15 +293,35 @@ impl SeekController {
     /// Application side: request a seek. Replaces any prior unhandled request
     /// (latest-wins), whose ticket resolves to [`SeekOutcome::Superseded`].
     pub fn seek(&self, seek: Seek) -> SeekTicket {
+        let id = self.inner.next_seek_id.fetch_add(1, Ordering::SeqCst);
+        self.seek_with_id(id, seek)
+    }
+
+    fn seek_with_id(&self, id: u32, seek: Seek) -> SeekTicket {
         let ticket = SeekTicket::default();
-        let replaced = self.inner.pending.lock().replace((seek, ticket.clone()));
-        if let Some((_, replaced)) = replaced {
-            replaced.answer(SeekOutcome::Superseded);
+        let replaced = self.inner.pending.lock().replace(PendingSeek {
+            seek,
+            ticket: ticket.clone(),
+            id,
+        });
+        if let Some(replaced) = replaced {
+            replaced.ticket.answer(SeekOutcome::Superseded);
         }
         self.wake();
         for follower in &self.inner.followers {
-            follower.seek(seek);
+            follower.seek_with_id(id, seek);
         }
+        ticket
+    }
+
+    // a copy of the last relayed seek, `id` included, shares its ticket instead of seeking again
+    pub fn seek_relayed(&self, id: u32, seek: Seek) -> SeekTicket {
+        let mut last_relayed = self.inner.last_relayed.lock();
+        if let Some((_, ticket)) = last_relayed.as_ref().filter(|(last, _)| *last == id) {
+            return ticket.clone();
+        }
+        let ticket = self.seek(seek);
+        *last_relayed = Some((id, ticket.clone()));
         ticket
     }
 
@@ -295,7 +331,7 @@ impl SeekController {
         accept: impl FnOnce(Seek) -> Result<Seek, SeekRefusal>,
     ) -> Option<Seek> {
         let mut pending = self.inner.pending.lock();
-        let (seek, ticket) = pending.take()?;
+        let PendingSeek { seek, ticket, .. } = pending.take()?;
         let seek = self.past_relayed_leading_bytes(seek);
         let accepted = accept(seek);
         if let Ok(seek) = &accepted {
@@ -327,7 +363,7 @@ impl SeekController {
     // for an element that hands the seek on and learns later whether it was served
     pub fn take_seek_deferred(&self) -> Option<(Seek, PendingSeekAnswer)> {
         let mut pending = self.inner.pending.lock();
-        let (seek, ticket) = pending.take()?;
+        let PendingSeek { seek, ticket, id } = pending.take()?;
         let seek = self.past_relayed_leading_bytes(seek);
         if seek.is_flush() {
             self.inner.seek_counts.lock().flushing_seeks_in_flight += 1;
@@ -337,6 +373,7 @@ impl SeekController {
             controller: self.clone(),
             ticket: Some(ticket),
             flush: seek.is_flush(),
+            id,
         };
         Some((seek, answer))
     }
@@ -521,7 +558,9 @@ impl SeekController {
     #[cfg(feature = "std")]
     pub(crate) fn flushing_seeks_requested(&self) -> u64 {
         let pending = self.inner.pending.lock();
-        let pending_flush = pending.as_ref().is_some_and(|(seek, _)| seek.is_flush());
+        let pending_flush = pending
+            .as_ref()
+            .is_some_and(|pending| pending.seek.is_flush());
         let counts = *self.inner.seek_counts.lock();
         counts.flushing_seeks_taken + counts.flushing_seeks_in_flight + u64::from(pending_flush)
     }

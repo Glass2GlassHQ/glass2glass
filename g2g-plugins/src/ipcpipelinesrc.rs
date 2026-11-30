@@ -63,7 +63,6 @@ pub struct IpcPipelineSrc {
     peer_duration: Option<u64>,
     peer_duration_changed: bool,
     seeks: Option<SeekController>,
-    next_seek_id: u32,
     unanswered_seeks: VecDeque<(u32, PendingSeekAnswer)>,
 }
 
@@ -205,8 +204,7 @@ impl IpcPipelineSrc {
         let Some((seek, answer)) = seeks.take_seek_deferred() else {
             return Ok(());
         };
-        let id = self.next_seek_id;
-        self.next_seek_id = id.wrapping_add(1);
+        let id = answer.id();
         let link = self.link.as_ref().ok_or(G2gError::NotConfigured)?;
         link.writer
             .lock()

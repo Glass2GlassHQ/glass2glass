@@ -156,7 +156,7 @@ impl PeerReader {
                 }
                 IpcMessage::Seek { id, seek } => {
                     let ticket = match &self.seeks {
-                        Some(seeks) => Ok(seeks.seek(seek)),
+                        Some(seeks) => Ok(seeks.seek_relayed(id, seek)),
                         None => Err(SeekRefusal::NothingSeekable),
                     };
                     if self.seek_answers.send((id, ticket)).is_err() {

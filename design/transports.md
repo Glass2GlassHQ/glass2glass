@@ -1382,7 +1382,11 @@ follower on a current-thread runtime awaits `finish_ipc_follower_relays`, as
 
 A controller may run several `ipcpipelinesink` or `ipcpipelinesrc`, each to its
 own follower or several to one follower. Each socket carries its own state,
-latency, seeks and data. A follower with several ipc elements forwards its bus
+latency, seeks and data. Every element a pipeline seek reaches takes it with
+the application's seek id, which `ipcpipelinesrc` sends with the seek. So when
+one follower feeds several controlling `ipcpipelinesrc`, its `ipcpipelinesink`
+elements pass each copy to `SeekController::seek_relayed`, which seeks once per
+id and hands every copy the same ticket. A follower with several ipc elements forwards its bus
 through whichever one subscribed first. Positions from several followers meet
 in the controller's `PipelineProgress`, which reports the furthest, and
 durations the longest.
