@@ -33,19 +33,13 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use g2g_core::wire::{decode_packet, encode_packet};
-use g2g_core::{
-    G2gError, HardwareError, NetworkFailure, PipelinePacket, PropError, PropKind, PropValue,
-    PropertySpec,
-};
-
-use wasm_bindgen::prelude::*;
-use wasm_bindgen::JsCast;
-use web_sys::{BinaryType, CloseEvent, Event, MessageEvent, WebSocket};
+use g2g_core::{G2gError, PipelinePacket, PropError, PropKind, PropValue, PropertySpec};
 
 use crate::packetclient::{PacketClient, TransportFuture};
+use crate::remotepassphrase::{self, Passphrase};
 use crate::remotetransform::{PacketDuplex, RemoteTransform};
 use crate::remotewire::map_wire;
-use crate::webutil::Inbox;
+use crate::wswireconnection::WsWireConnection;
 
 pub type WsWireTransform = RemoteTransform<WsWireClient>;
 
@@ -53,35 +47,15 @@ impl WsWireTransform {
     pub fn new(url: impl Into<String>) -> Self {
         RemoteTransform::from_transport(WsWireClient {
             url: url.into(),
+            passphrase: None,
             connection: None,
         })
     }
 }
 
-fn socket_err() -> G2gError {
-    G2gError::Hardware(HardwareError::Other)
-}
-
-struct WsWireConnection {
-    socket: WebSocket,
-    replies: Inbox<Vec<u8>>,
-    _on_open: Closure<dyn FnMut(Event)>,
-    _on_message: Closure<dyn FnMut(MessageEvent)>,
-    _on_close: Closure<dyn FnMut(CloseEvent)>,
-}
-
-impl Drop for WsWireConnection {
-    fn drop(&mut self) {
-        // browsers keep calling the handlers of an open socket, and a dropped Closure throws when called
-        self.socket.set_onopen(None);
-        self.socket.set_onmessage(None);
-        self.socket.set_onclose(None);
-        let _ = self.socket.close();
-    }
-}
-
 pub struct WsWireClient {
     url: String,
+    passphrase: Option<Passphrase>,
     connection: Option<WsWireConnection>,
 }
 
@@ -101,52 +75,7 @@ impl PacketClient for WsWireClient {
 
     fn connect(&mut self) -> TransportFuture<'_, ()> {
         Box::pin(async move {
-            let socket = WebSocket::new(&self.url).map_err(|_| socket_err())?;
-            socket.set_binary_type(BinaryType::Arraybuffer);
-
-            let opened: Inbox<()> = Inbox::new();
-            let on_open = {
-                let tx = opened.sender();
-                Closure::<dyn FnMut(Event)>::new(move |_e: Event| tx.push(()))
-            };
-            socket.set_onopen(Some(on_open.as_ref().unchecked_ref()));
-
-            let replies: Inbox<Vec<u8>> = Inbox::new();
-            let on_message = {
-                let tx = replies.sender();
-                Closure::<dyn FnMut(MessageEvent)>::new(move |e: MessageEvent| {
-                    if let Ok(buf) = e.data().dyn_into::<js_sys::ArrayBuffer>() {
-                        let bytes = js_sys::Uint8Array::new(buf.as_ref()).to_vec();
-                        if !bytes.is_empty() {
-                            tx.push(bytes);
-                        }
-                    }
-                })
-            };
-            socket.set_onmessage(Some(on_message.as_ref().unchecked_ref()));
-
-            // browsers fire close without open when the connection fails
-            let on_close = {
-                let opened = opened.sender();
-                let replies = replies.sender();
-                Closure::<dyn FnMut(CloseEvent)>::new(move |_e: CloseEvent| {
-                    opened.close();
-                    replies.close();
-                })
-            };
-            socket.set_onclose(Some(on_close.as_ref().unchecked_ref()));
-
-            let connection = WsWireConnection {
-                socket,
-                replies,
-                _on_open: on_open,
-                _on_message: on_message,
-                _on_close: on_close,
-            };
-            opened
-                .next()
-                .await
-                .ok_or(G2gError::Network(NetworkFailure::Connect))?;
+            let connection = WsWireConnection::open(&self.url, self.passphrase.as_ref()).await?;
             self.connection = Some(connection);
             Ok(())
         })
@@ -156,10 +85,7 @@ impl PacketClient for WsWireClient {
         Box::pin(async move {
             let connection = self.connection.as_ref().ok_or(G2gError::NotConfigured)?;
             let body: Vec<u8> = encode_packet(packet).map_err(map_wire)?;
-            connection
-                .socket
-                .send_with_u8_array(&body)
-                .map_err(|_| socket_err())
+            connection.send(&body)
         })
     }
 
@@ -170,7 +96,7 @@ impl PacketClient for WsWireClient {
     fn close(&mut self) -> TransportFuture<'_, ()> {
         Box::pin(async move {
             if let Some(connection) = self.connection.as_ref() {
-                let _ = connection.socket.close();
+                connection.close();
             }
             Ok(())
         })
@@ -186,7 +112,7 @@ impl PacketClient for WsWireClient {
         value: &PropValue,
     ) -> Option<Result<(), PropError>> {
         if name != "location" {
-            return None;
+            return remotepassphrase::set_passphrase(&mut self.passphrase, name, value);
         }
         Some(match value.as_str() {
             Some(url) => {
@@ -198,7 +124,10 @@ impl PacketClient for WsWireClient {
     }
 
     fn get_transport_prop(&self, name: &str) -> Option<PropValue> {
-        (name == "location").then(|| PropValue::Str(self.url.clone()))
+        if name != "location" {
+            return remotepassphrase::get_passphrase(&self.passphrase, name);
+        }
+        Some(PropValue::Str(self.url.clone()))
     }
 }
 
@@ -214,12 +143,13 @@ impl PacketDuplex for WsWireClient {
         .with_default("ws://127.0.0.1:9602"),
         crate::metaonly::META_ONLY_PROPERTY,
         crate::remotetransform::IN_FLIGHT_PROPERTY,
+        crate::remotepassphrase::PASSPHRASE_PROP,
     ];
 
     fn recv(&mut self) -> TransportFuture<'_, Option<PipelinePacket>> {
         Box::pin(async move {
             let connection = self.connection.as_ref().ok_or(G2gError::NotConfigured)?;
-            let Some(bytes) = connection.replies.next().await else {
+            let Some(bytes) = connection.next_message().await else {
                 return Ok(None);
             };
             decode_packet(&bytes).map(Some).map_err(map_wire)

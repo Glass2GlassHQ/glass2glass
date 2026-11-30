@@ -143,7 +143,11 @@ overrides `G2G_CHROME`, `G2G_WIRE_SERVER_BIN`.
 
 ```sh
 node headless/run-wireingest.mjs  # -> PASS ...
+G2G_WIRE_PASSPHRASE="correct horse battery" node headless/run-wireingest.mjs  # same over wss
 ```
+
+With `G2G_WIRE_PASSPHRASE` set, the server presents a throwaway `openssl`
+certificate and Chromium runs with `--ignore-certificate-errors`.
 
 ### Headless test (remote detect)
 

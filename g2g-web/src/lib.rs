@@ -24,8 +24,10 @@ use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
 use g2g_core::element::DynAsyncElement;
-use g2g_core::runtime::{run_linear_chain, run_simple_pipeline, run_source_transform_sink};
-use g2g_core::{Caps, Dim, Rate, VideoCodec};
+use g2g_core::runtime::{
+    run_linear_chain, run_simple_pipeline, run_source_transform_sink, SourceLoop,
+};
+use g2g_core::{AsyncElement, Caps, Dim, PropValue, Rate, VideoCodec};
 
 use g2g_plugins::analyticsoverlay::AnalyticsOverlay;
 use g2g_plugins::canvassink::CanvasSink;
@@ -241,12 +243,14 @@ pub fn run_websocket_ortdetect_to_canvas(url: String, canvas_id: String, model_u
 /// whatever subgraph it likes. Inference moved off the browser by swapping one
 /// generic element. `detect_url` is the server's WebSocket (e.g. `ws://127.0.0.1:9602`).
 /// `in_flight` is the transform's `in-flight` window, 1 when omitted.
+/// `passphrase` is sent to a `wss://` peer that serves a certificate.
 #[wasm_bindgen]
 pub fn run_websocket_remotedetect_to_canvas(
     url: String,
     canvas_id: String,
     detect_url: String,
     in_flight: Option<u32>,
+    passphrase: Option<String>,
 ) {
     use core::num::NonZeroU32;
     use g2g_plugins::wswiretransform::WsWireTransform;
@@ -254,6 +258,10 @@ pub fn run_websocket_remotedetect_to_canvas(
     let mut det = WsWireTransform::new(detect_url);
     if let Some(frames) = in_flight {
         det = det.with_in_flight(NonZeroU32::new(frames).expect("in_flight is at least 1"));
+    }
+    if let Some(text) = passphrase {
+        AsyncElement::set_property(&mut det, "passphrase", PropValue::Str(text))
+            .expect("the passphrase has 10 to 79 characters");
     }
     spawn_local(async move {
         let mut src = WebSocketSrc::new(url, h264_ingest_caps());
@@ -280,15 +288,24 @@ pub fn run_websocket_remotedetect_to_canvas(
 /// `-> detect -> ...`), so this is the media-agnostic generalization of the
 /// bespoke `WebRemoteDetect` shim: the browser no longer needs an element
 /// that knows about detection, only the generic transport. `wire_url` is the
-/// server's WebSocket (e.g. `ws://127.0.0.1:9601`).
+/// server's WebSocket (e.g. `ws://127.0.0.1:9601`). `passphrase` is sent to a
+/// `wss://` server that serves a certificate.
 #[wasm_bindgen]
-pub fn run_websocket_decode_offload_to_wire(url: String, wire_url: String) {
+pub fn run_websocket_decode_offload_to_wire(
+    url: String,
+    wire_url: String,
+    passphrase: Option<String>,
+) {
     use g2g_plugins::wswiresink::WsWireSink;
 
+    let mut sink = WsWireSink::new(wire_url);
+    if let Some(text) = passphrase {
+        AsyncElement::set_property(&mut sink, "passphrase", PropValue::Str(text))
+            .expect("the passphrase has 10 to 79 characters");
+    }
     spawn_local(async move {
         let mut src = WebSocketSrc::new(url, h264_ingest_caps());
         let mut dec = WebCodecsDecode::new();
-        let mut sink = WsWireSink::new(wire_url);
         let clock = WasmClock::new();
         report(
             "ws->decode->wire-offload",
@@ -302,13 +319,18 @@ pub fn run_websocket_decode_offload_to_wire(url: String, wire_url: String) {
 /// side serves (`RemoteWsSink listen=true`) and `WsWireSrc` reads the stream it
 /// pushes: the caps come off the wire, then the frames with their timing and
 /// metadata, decoded already. `wire_url` is the serving peer's WebSocket (e.g.
-/// `ws://127.0.0.1:9601`) and `canvas_id` an existing `<canvas>`.
+/// `ws://127.0.0.1:9601`) and `canvas_id` an existing `<canvas>`. `passphrase`
+/// is sent to a `wss://` peer that serves a certificate.
 #[wasm_bindgen]
-pub fn run_wire_ingest_to_canvas(wire_url: String, canvas_id: String) {
+pub fn run_wire_ingest_to_canvas(wire_url: String, canvas_id: String, passphrase: Option<String>) {
     use g2g_plugins::wswiresrc::WsWireSrc;
 
+    let mut src = WsWireSrc::new(wire_url);
+    if let Some(text) = passphrase {
+        src.set_property("passphrase", PropValue::Str(text))
+            .expect("the passphrase has 10 to 79 characters");
+    }
     spawn_local(async move {
-        let mut src = WsWireSrc::new(wire_url);
         let mut sink = CanvasSink::new(canvas_id);
         let clock = WasmClock::new();
         report(

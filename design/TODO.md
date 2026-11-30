@@ -252,10 +252,6 @@ libraries installed.
 - **RIST bonding test flake:** `ristsender_broadcast_bonding_feeds_ristsrc`
   failed once in 50 runs on hercules, after 2.4 s. Capture its failure output
   and fix the cause.
-- **Browser peers on a passphrase listener.** Browsers have no TLS exporter,
-  so a browser reaches the WebSocket elements only on loopback. Serve `wss`
-  from a certificate and key, and take the passphrase key as the browser's
-  first message, as the WebTransport elements do.
 - **Distributed pipeline latency on a real network.** Measure glass-to-glass
   latency of `remotesink` / `remotesrc` and `remotewtsink` / `remotewtsrc`
   between two machines that reach each other directly, not through an ssh

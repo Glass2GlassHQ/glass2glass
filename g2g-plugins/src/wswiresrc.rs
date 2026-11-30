@@ -24,7 +24,6 @@ use core::pin::Pin;
 
 use alloc::boxed::Box;
 use alloc::string::String;
-use alloc::vec::Vec;
 
 use g2g_core::clock::ClockSync;
 use g2g_core::query::LatencyReport;
@@ -32,16 +31,13 @@ use g2g_core::runtime::SourceLoop;
 use g2g_core::wire::decode_packet;
 use g2g_core::{
     Caps, CapsConstraint, CapsSet, ConfigureOutcome, G2gError, HardwareError, OutputSink,
-    PipelinePacket,
+    PipelinePacket, PropError, PropValue, PropertySpec,
 };
 
-use wasm_bindgen::prelude::*;
-use wasm_bindgen::JsCast;
-use web_sys::{BinaryType, CloseEvent, Event, MessageEvent, WebSocket};
-
 use crate::arrivalstamp::SenderTimelineShift;
+use crate::remotepassphrase::{self, Passphrase, PASSPHRASE_PROP};
 use crate::remotewire::map_wire;
-use crate::webutil::Inbox;
+use crate::wswireconnection::WsWireConnection;
 
 /// # Example
 ///
@@ -52,13 +48,8 @@ use crate::webutil::Inbox;
 /// ```
 pub struct WsWireSrc {
     url: String,
-    socket: Option<WebSocket>,
-    /// Wire messages from the `onmessage` callback, the callback -> async
-    /// bridge.
-    inbox: Option<Inbox<Vec<u8>>>,
-    _on_message: Option<Closure<dyn FnMut(MessageEvent)>>,
-    _on_close: Option<Closure<dyn FnMut(CloseEvent)>>,
-    _on_error: Option<Closure<dyn FnMut(Event)>>,
+    passphrase: Option<Passphrase>,
+    connection: Option<WsWireConnection>,
     /// The caps read off the wire in `intercept_caps`, re-emitted as the
     /// leading packet of `run`.
     discovered: Option<Caps>,
@@ -82,81 +73,29 @@ impl WsWireSrc {
     pub fn new(url: impl Into<String>) -> Self {
         Self {
             url: url.into(),
-            socket: None,
-            inbox: None,
-            _on_message: None,
-            _on_close: None,
-            _on_error: None,
+            passphrase: None,
+            connection: None,
             discovered: None,
             configured: false,
             clock_sync: None,
         }
     }
 
-    /// Open the socket and install the callbacks, once.
-    fn open(&mut self) -> Result<(), G2gError> {
-        if self.socket.is_some() {
-            return Ok(());
+    async fn open(&mut self) -> Result<(), G2gError> {
+        if self.connection.is_none() {
+            let connection = WsWireConnection::open(&self.url, self.passphrase.as_ref()).await?;
+            self.connection = Some(connection);
         }
-        let err = || G2gError::Hardware(HardwareError::Other);
-        let socket = WebSocket::new(&self.url).map_err(|_| err())?;
-        socket.set_binary_type(BinaryType::Arraybuffer);
-
-        let inbox: Inbox<Vec<u8>> = Inbox::new();
-        let on_message = {
-            let tx = inbox.sender();
-            Closure::<dyn FnMut(MessageEvent)>::new(move |e: MessageEvent| {
-                if let Ok(buf) = e.data().dyn_into::<js_sys::ArrayBuffer>() {
-                    let bytes = js_sys::Uint8Array::new(buf.as_ref()).to_vec();
-                    if !bytes.is_empty() {
-                        tx.push(bytes);
-                    }
-                }
-            })
-        };
-        socket.set_onmessage(Some(on_message.as_ref().unchecked_ref()));
-
-        // A close or an error ends the stream (an unblocked read returns None).
-        let on_close = {
-            let tx = inbox.sender();
-            Closure::<dyn FnMut(CloseEvent)>::new(move |_e: CloseEvent| tx.close())
-        };
-        socket.set_onclose(Some(on_close.as_ref().unchecked_ref()));
-        let on_error = {
-            let tx = inbox.sender();
-            Closure::<dyn FnMut(Event)>::new(move |_e: Event| tx.close())
-        };
-        socket.set_onerror(Some(on_error.as_ref().unchecked_ref()));
-
-        self.socket = Some(socket);
-        self.inbox = Some(inbox);
-        self._on_message = Some(on_message);
-        self._on_close = Some(on_close);
-        self._on_error = Some(on_error);
         Ok(())
     }
 
     /// The next packet off the wire, `None` once the socket closes.
     async fn next_packet(&mut self) -> Result<Option<PipelinePacket>, G2gError> {
-        let inbox = self.inbox.as_ref().ok_or(G2gError::NotConfigured)?;
-        match inbox.next().await {
+        let connection = self.connection.as_ref().ok_or(G2gError::NotConfigured)?;
+        match connection.next_message().await {
             Some(bytes) => Ok(Some(decode_packet(&bytes).map_err(map_wire)?)),
             None => Ok(None),
         }
-    }
-
-    /// Detach the callbacks before they drop, so the socket holds no reference
-    /// into freed Rust state.
-    fn close(&mut self) {
-        if let Some(socket) = self.socket.take() {
-            socket.set_onmessage(None);
-            socket.set_onclose(None);
-            socket.set_onerror(None);
-            let _ = socket.close();
-        }
-        self._on_message = None;
-        self._on_close = None;
-        self._on_error = None;
     }
 }
 
@@ -186,7 +125,7 @@ impl SourceLoop for WsWireSrc {
             if let Some(caps) = self.discovered.clone() {
                 return Ok(caps);
             }
-            self.open()?;
+            self.open().await?;
             let caps = match self.next_packet().await? {
                 Some(PipelinePacket::CapsChanged(caps)) => caps,
                 // Anything else leading the stream breaks the protocol.
@@ -205,6 +144,19 @@ impl SourceLoop for WsWireSrc {
     fn configure_pipeline(&mut self, _absolute_caps: &Caps) -> Result<ConfigureOutcome, G2gError> {
         self.configured = true;
         Ok(ConfigureOutcome::Accepted)
+    }
+
+    fn properties(&self) -> &'static [PropertySpec] {
+        &[PASSPHRASE_PROP]
+    }
+
+    fn set_property(&mut self, name: &str, value: PropValue) -> Result<(), PropError> {
+        remotepassphrase::set_passphrase(&mut self.passphrase, name, &value)
+            .unwrap_or(Err(PropError::Unknown))
+    }
+
+    fn get_property(&self, name: &str) -> Option<PropValue> {
+        remotepassphrase::get_passphrase(&self.passphrase, name)
     }
 
     fn run<'a>(&'a mut self, out: &'a mut dyn OutputSink) -> Self::RunFuture<'a> {
@@ -251,7 +203,7 @@ impl SourceLoop for WsWireSrc {
                     frames += 1;
                 }
             }
-            self.close();
+            self.connection = None;
             push_result?;
             out.push(PipelinePacket::Eos).await?;
             Ok(frames)

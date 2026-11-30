@@ -711,6 +711,14 @@ with a `wss://` location, and verify its certificate against
 sender with no passphrase gets no frame through, but its run can still end
 cleanly, because nothing it waits for tells it the listener dropped it.
 
+The browser elements `WsWireSrc`, `WsWireSink` and `WsWireTransform` take the
+same `passphrase`. They share one connection type, `WsWireConnection`, which
+derives the key with the native PBKDF2 code compiled to wasm, sends it once the
+socket opens, and waits for the one-byte reply. The browser checks the
+certificate itself, so a `wss://` location needs a certificate it trusts.
+`tools/wasm-demo/headless/run-wireingest.mjs` with `G2G_WIRE_PASSPHRASE` set runs
+`WsWireSrc` against `wire-serve-server` over `wss` in Chromium.
+
 Every TCP, WebSocket and WebTransport listener refuses to listen beyond loopback
 without a passphrase.
 

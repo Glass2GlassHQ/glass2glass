@@ -4,17 +4,11 @@
 
 use alloc::string::String;
 use core::ops::RangeInclusive;
-use core::time::Duration;
-use std::net::SocketAddr;
 
 use hmac::Hmac;
 use sha2::Sha256;
 
-use g2g_core::g2g_error;
-use g2g_core::log::Target;
-use g2g_core::{G2gError, PropError, PropKind, PropValue, PropertySpec};
-
-pub(crate) const LOG_CATEGORY: &str = "remotetls";
+use g2g_core::{PropError, PropKind, PropValue, PropertySpec};
 
 pub(crate) const PASSPHRASE_PROP: PropertySpec = PropertySpec::new(
     "passphrase",
@@ -27,9 +21,12 @@ const PASSPHRASE_LENGTH: RangeInclusive<usize> = 10..=79;
 const PASSPHRASE_SALT: &[u8] = b"g2g remote passphrase";
 const PASSPHRASE_ROUNDS: u32 = 100_000;
 pub(crate) const KEY_LEN: usize = 32;
-#[cfg(any(feature = "remote-ws", feature = "webtransport"))]
+#[cfg(any(
+    feature = "remote-ws",
+    feature = "webtransport",
+    all(target_arch = "wasm32", feature = "web")
+))]
 pub(crate) const PASSPHRASE_ACCEPTED: u8 = 1;
-pub(crate) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone)]
 pub struct Passphrase {
@@ -81,20 +78,6 @@ pub(crate) fn set_passphrase(
 pub(crate) fn get_passphrase(slot: &Option<Passphrase>, name: &str) -> Option<PropValue> {
     (name == PASSPHRASE_PROP.name)
         .then(|| PropValue::Str(slot.as_ref().map_or_else(String::new, |p| p.text.clone())))
-}
-
-pub(crate) fn check_listener(
-    bind: SocketAddr,
-    passphrase: Option<&Passphrase>,
-) -> Result<(), G2gError> {
-    if passphrase.is_some() || bind.ip().is_loopback() {
-        return Ok(());
-    }
-    g2g_error!(
-        Target::category(LOG_CATEGORY),
-        "refusing to listen on {bind} without a passphrase, anyone who reaches the port could send or read the stream"
-    );
-    Err(G2gError::NotConfigured)
 }
 
 #[cfg(test)]

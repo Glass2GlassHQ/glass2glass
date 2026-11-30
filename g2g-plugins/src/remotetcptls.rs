@@ -23,7 +23,8 @@ use g2g_core::{g2g_error, g2g_warn};
 use g2g_core::{G2gError, NetworkFailure};
 
 use crate::filesink::io_err;
-use crate::remotepassphrase::{check_listener, Passphrase, HANDSHAKE_TIMEOUT, LOG_CATEGORY};
+use crate::remotepassphrase::Passphrase;
+use crate::remotetls::{check_listener, HANDSHAKE_TIMEOUT, LOG_CATEGORY};
 use crate::remotetls::{provider, AcceptedCertificates, ServerCertificates};
 
 const EXPORTER_LABEL: &[u8] = b"EXPORTER-g2g-remote-passphrase";

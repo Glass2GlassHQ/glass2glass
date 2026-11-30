@@ -1361,7 +1361,12 @@ pub mod tui;
 
 #[cfg(any(feature = "remote-ws", feature = "webtransport"))]
 mod remotecertificate;
-#[cfg(any(feature = "remote", feature = "remote-ws", feature = "webtransport"))]
+#[cfg(any(
+    feature = "remote",
+    feature = "remote-ws",
+    feature = "webtransport",
+    all(target_arch = "wasm32", feature = "web")
+))]
 pub mod remotepassphrase;
 #[cfg(any(feature = "remote", feature = "remote-ws"))]
 mod remotetcptls;
@@ -2399,6 +2404,8 @@ pub mod websocketsink;
 // Ships wire-encoded PipelinePackets to a native RemoteWsSrc over a WebSocket,
 // speaking the identical g2g-core wire codec (the media-agnostic generalization
 // of the bespoke M549 WebRemoteDetect shim).
+#[cfg(all(target_arch = "wasm32", feature = "web"))]
+mod wswireconnection;
 #[cfg(all(target_arch = "wasm32", feature = "web"))]
 pub mod wswiresink;
 

@@ -271,7 +271,7 @@ impl PacketTransport for WtTransport {
                     congestion: self.congestion.clone(),
                 },
                 QuicMode::Listener => {
-                    remotepassphrase::check_listener(bind, self.passphrase.as_ref())?;
+                    crate::remotetls::check_listener(bind, self.passphrase.as_ref())?;
                     let (chain, key) = load_certificate(&self.cert, &self.key)?;
                     ListenerKind::Bound(remotewtio::listen(bind, chain, key, &self.congestion)?)
                 }

@@ -563,7 +563,7 @@ gl-render = ["std", "dep:glow"]
 # browser entry. Pulls wasm-bindgen/js-sys/web-sys/wasm-bindgen-futures
 # (target-gated to wasm32); implies std. Build:
 # cargo check --target wasm32-unknown-unknown -p g2g-plugins --features web.
-web = ["std", "dep:wasm-bindgen", "dep:js-sys", "dep:web-sys", "dep:wasm-bindgen-futures", "dep:futures-util"]
+web = ["std", "dep:wasm-bindgen", "dep:js-sys", "dep:web-sys", "dep:wasm-bindgen-futures", "dep:futures-util", "dep:hmac", "dep:pbkdf2"]
 # WebCodecs hardware video decode (M40): WebCodecsDecode wraps the browser
 # VideoDecoder, H.264 Annex-B -> RGBA (System). Adds the unstable web-sys
 # WebCodecs bindings; the BUILD REQUIRES RUSTFLAGS="--cfg=web_sys_unstable_apis".

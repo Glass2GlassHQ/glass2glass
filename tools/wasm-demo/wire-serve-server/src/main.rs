@@ -10,7 +10,10 @@
 //! whoever connects. The browser runs `run_wire_ingest_to_canvas(url, canvas)`,
 //! whose `WsWireSrc` reads exactly that.
 //!
-//! Usage: `cargo run --release -- [bind=127.0.0.1:9601] [frames=60]`
+//! Usage: `cargo run --release -- [bind=127.0.0.1:9601] [frames=60] [certificate private-key passphrase]`
+//!
+//! With the last three, the sink serves `wss` from the PEM files and takes the
+//! passphrase as the browser's first message.
 
 use g2g_core::runtime::{run_simple_pipeline, LatencyProfile};
 use g2g_core::{AsyncElement, PipelineClock, PropValue};
@@ -45,8 +48,24 @@ async fn main() {
     let mut sink = RemoteWsSink::new(format!("ws://{bind}"));
     sink.set_property("listen", PropValue::Bool(true))
         .expect("listen is a property of the sink");
+    let credentials: Vec<String> = args.collect();
+    let scheme = match credentials.as_slice() {
+        [] => "ws",
+        [certificate, private_key, passphrase] => {
+            for (name, value) in [
+                ("certificate", certificate),
+                ("private-key", private_key),
+                ("passphrase", passphrase),
+            ] {
+                sink.set_property(name, PropValue::Str(value.clone()))
+                    .unwrap_or_else(|error| panic!("{name}: {error}"));
+            }
+            "wss"
+        }
+        _ => panic!("pass a certificate, a private key and a passphrase, or none of them"),
+    };
 
-    println!("wire-serve-server: serving {frames} {WIDTH}x{HEIGHT} frames on ws://{bind}");
+    println!("wire-serve-server: serving {frames} {WIDTH}x{HEIGHT} frames on {scheme}://{bind}");
     match run_simple_pipeline(
         &mut source,
         &mut sink,

@@ -34,18 +34,15 @@ use alloc::string::String;
 
 use g2g_core::wire::{encode_packet, ENCODABLE_DOMAINS};
 use g2g_core::{
-    AsyncElement, Caps, CapsConstraint, ConfigureOutcome, G2gError, HardwareError, OutputSink,
-    PadTemplate, PadTemplates, PipelinePacket,
+    AsyncElement, Caps, CapsConstraint, ConfigureOutcome, G2gError, OutputSink, PadTemplate,
+    PadTemplates, PipelinePacket, PropError, PropValue, PropertySpec,
 };
 
 use alloc::vec::Vec;
 
-use wasm_bindgen::prelude::*;
-use wasm_bindgen::JsCast;
-use web_sys::{Event, WebSocket};
-
+use crate::remotepassphrase::{self, Passphrase, PASSPHRASE_PROP};
 use crate::remotewire::{map_wire, PeerCaps};
-use crate::webutil::Inbox;
+use crate::wswireconnection::WsWireConnection;
 
 /// # Example
 ///
@@ -56,10 +53,8 @@ use crate::webutil::Inbox;
 /// ```
 pub struct WsWireSink {
     url: String,
-    socket: Option<WebSocket>,
-    open_inbox: Option<Inbox<()>>,
-    _on_open: Option<Closure<dyn FnMut(Event)>>,
-    opened: bool,
+    passphrase: Option<Passphrase>,
+    connection: Option<WsWireConnection>,
     configured: bool,
     /// The caps the runner handed `configure_pipeline`, sent (deduped) as the
     /// leading wire `CapsChanged` before the first frame.
@@ -72,7 +67,7 @@ impl core::fmt::Debug for WsWireSink {
         f.debug_struct("WsWireSink")
             .field("url", &self.url)
             .field("configured", &self.configured)
-            .field("opened", &self.opened)
+            .field("connected", &self.connection.is_some())
             .field("sent", &self.sent)
             .finish_non_exhaustive()
     }
@@ -80,15 +75,12 @@ impl core::fmt::Debug for WsWireSink {
 
 impl WsWireSink {
     /// Ship the packet stream to `url` (a native `RemoteWsSrc`, e.g.
-    /// `ws://host:port`). The socket opens in `configure_pipeline`; the first send
-    /// waits for it to connect.
+    /// `ws://host:port`). The first send opens the socket.
     pub fn new(url: impl Into<String>) -> Self {
         Self {
             url: url.into(),
-            socket: None,
-            open_inbox: None,
-            _on_open: None,
-            opened: false,
+            passphrase: None,
+            connection: None,
             configured: false,
             caps: PeerCaps::default(),
             sent: 0,
@@ -100,19 +92,14 @@ impl WsWireSink {
         self.sent
     }
 
-    /// Wire-encode one packet and send it as a single binary WebSocket message,
-    /// waiting for the socket to open on the first send.
     async fn send(&mut self, packet: &PipelinePacket) -> Result<(), G2gError> {
         let body: Vec<u8> = encode_packet(packet).map_err(map_wire)?;
-        let err = || G2gError::Hardware(HardwareError::Other);
-        if !self.opened {
-            if let Some(inbox) = &self.open_inbox {
-                inbox.next().await;
-            }
-            self.opened = true;
+        if self.connection.is_none() {
+            let connection = WsWireConnection::open(&self.url, self.passphrase.as_ref()).await?;
+            self.connection = Some(connection);
         }
-        let socket = self.socket.as_ref().ok_or(G2gError::NotConfigured)?;
-        socket.send_with_u8_array(&body).map_err(|_| err())?;
+        let connection = self.connection.as_ref().ok_or(G2gError::NotConfigured)?;
+        connection.send(&body)?;
         self.sent += 1;
         Ok(())
     }
@@ -137,26 +124,22 @@ impl AsyncElement for WsWireSink {
         CapsConstraint::AcceptsAny
     }
 
+    fn properties(&self) -> &'static [PropertySpec] {
+        &[PASSPHRASE_PROP]
+    }
+
+    fn set_property(&mut self, name: &str, value: PropValue) -> Result<(), PropError> {
+        remotepassphrase::set_passphrase(&mut self.passphrase, name, &value)
+            .unwrap_or(Err(PropError::Unknown))
+    }
+
+    fn get_property(&self, name: &str) -> Option<PropValue> {
+        remotepassphrase::get_passphrase(&self.passphrase, name)
+    }
+
     fn configure_pipeline(&mut self, absolute_caps: &Caps) -> Result<ConfigureOutcome, G2gError> {
-        // Record the current caps (sent as the leading wire CapsChanged in
-        // `process`). Idempotent socket open: the runner re-calls configure on
-        // every mid-stream CapsChanged, and recreating the socket would discard
-        // the open connection (and its buffered `onopen`), hanging the first send.
+        // the leading wire CapsChanged in `process` carries these caps
         self.caps.set_current(absolute_caps.clone());
-        if self.configured {
-            return Ok(ConfigureOutcome::Accepted);
-        }
-        let err = || G2gError::Hardware(HardwareError::Other);
-        let socket = WebSocket::new(&self.url).map_err(|_| err())?;
-        let inbox: Inbox<()> = Inbox::new();
-        let on_open = {
-            let tx = inbox.sender();
-            Closure::<dyn FnMut(Event)>::new(move |_e: Event| tx.push(()))
-        };
-        socket.set_onopen(Some(on_open.as_ref().unchecked_ref()));
-        self.socket = Some(socket);
-        self.open_inbox = Some(inbox);
-        self._on_open = Some(on_open);
         self.configured = true;
         Ok(ConfigureOutcome::Accepted)
     }
@@ -185,8 +168,8 @@ impl AsyncElement for WsWireSink {
                 }
                 PipelinePacket::Eos => {
                     self.send(&PipelinePacket::Eos).await?;
-                    if let Some(socket) = self.socket.as_ref() {
-                        let _ = socket.close();
+                    if let Some(connection) = self.connection.as_ref() {
+                        connection.close();
                     }
                 }
                 other => self.send(&other).await?,

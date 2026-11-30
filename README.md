@@ -1151,9 +1151,10 @@ The remote sources listen on `127.0.0.1` unless `address` is set. With a
 `passphrase` on both ends, `remotesrc` and `remotesink` run TLS and each side
 proves it knows the passphrase, so nothing else can feed or read the stream.
 The WebSocket and WebTransport elements take the same `passphrase`, and every
-listener refuses to listen beyond loopback without one. A browser can send the
-passphrase over WebTransport but not over a WebSocket, so a browser WebSocket
-peer reaches only a loopback listener.
+listener refuses to listen beyond loopback without one. A browser cannot run the
+TLS proof, so a WebSocket listener that browsers dial needs a `certificate` and
+`private-key`. It then serves `wss`, and `WsWireSrc`, `WsWireSink` and
+`WsWireTransform` send their `passphrase` as the first message.
 
 `remotesink` sends whatever reaches it, raw frames included, but raw 1080p
 RGBA at 30 fps is about 2 Gbit/s. Encode before the cut and decode after it. In

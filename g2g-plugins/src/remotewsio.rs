@@ -33,8 +33,9 @@ use crate::filesink::io_err;
 use crate::remotecertificate::{
     accept_tls, accept_with_passphrase, load_certificate, receive_key_message, server_tls,
 };
-use crate::remotepassphrase::{self, check_listener, Passphrase, HANDSHAKE_TIMEOUT, LOG_CATEGORY};
+use crate::remotepassphrase::{self, Passphrase};
 use crate::remotetcptls::{self, PassphraseServer, RemoteStream};
+use crate::remotetls::{check_listener, HANDSHAKE_TIMEOUT, LOG_CATEGORY};
 use crate::remotewire::map_wire;
 
 /// Any WebSocket / transport failure ends the session.

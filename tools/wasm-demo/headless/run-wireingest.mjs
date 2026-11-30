@@ -19,10 +19,13 @@
 // Chromium. Run from tools/wasm-demo:
 //   node headless/run-wireingest.mjs
 // Env overrides: G2G_CHROME (chrome executable), G2G_WIRE_SERVER_BIN (prebuilt
-// wire-serve-server, else `cargo run`), G2G_HEADFUL=1.
+// wire-serve-server, else `cargo run`), G2G_HEADFUL=1. G2G_WIRE_PASSPHRASE runs
+// the same check over wss: the server presents a throwaway openssl certificate
+// and the browser sends the passphrase as its first message.
 import { createServer } from "node:http";
-import { spawn } from "node:child_process";
-import { readFile } from "node:fs/promises";
+import { spawn, execFileSync } from "node:child_process";
+import { readFile, mkdtemp } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { existsSync } from "node:fs";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { dirname, join, extname, resolve } from "node:path";
@@ -34,6 +37,8 @@ const WS_PORT = 8196;
 /// Frames the server sends; the browser must report the same count.
 const FRAMES = 30;
 const TIMEOUT_MS = 60000;
+const PASSPHRASE = process.env.G2G_WIRE_PASSPHRASE;
+const SCHEME = PASSPHRASE ? "wss" : "ws";
 
 const MIME = {
   ".html": "text/html", ".js": "text/javascript", ".mjs": "text/javascript",
@@ -67,20 +72,32 @@ function startHttp() {
   });
 }
 
-function startWireServer() {
+async function credentials() {
+  if (!PASSPHRASE) return [];
+  const dir = await mkdtemp(join(tmpdir(), "g2g-wireingest-"));
+  const certificate = join(dir, "cert.pem");
+  const key = join(dir, "key.pem");
+  execFileSync("openssl", ["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+    "-nodes", "-keyout", key, "-out", certificate, "-days", "1", "-subj", "/CN=localhost",
+    "-addext", "subjectAltName=IP:127.0.0.1"], { stdio: "ignore" });
+  return [certificate, key, PASSPHRASE];
+}
+
+async function startWireServer() {
   const bin = process.env.G2G_WIRE_SERVER_BIN;
   const addr = `127.0.0.1:${WS_PORT}`;
+  const serverArgs = [addr, String(FRAMES), ...await credentials()];
   const [cmd, args] = bin && existsSync(bin)
-    ? [bin, [addr, String(FRAMES)]]
+    ? [bin, serverArgs]
     : ["cargo", ["run", "--release", "--manifest-path",
-        resolve(ROOT, "wire-serve-server/Cargo.toml"), "--", addr, String(FRAMES)]];
+        resolve(ROOT, "wire-serve-server/Cargo.toml"), "--", ...serverArgs]];
   log("wire server:", cmd, args.join(" "));
   wsProc = spawn(cmd, args, { stdio: ["ignore", "pipe", "pipe"] });
   wsProc.stdout.on("data", (d) => process.stdout.write("[wire] " + d));
   wsProc.stderr.on("data", (d) => process.stderr.write("[wire] " + d));
   // The sink binds before it accepts, and the browser's connect does not retry.
   return new Promise((res) => {
-    const ready = (d) => { if (d.toString().includes("serving ws://")) { wsProc.stdout.off("data", ready); setTimeout(res, 200); } };
+    const ready = (d) => { if (d.toString().includes(`serving ${SCHEME}://`)) { wsProc.stdout.off("data", ready); setTimeout(res, 200); } };
     wsProc.stdout.on("data", ready);
     setTimeout(res, bin ? 1500 : 60000); // fallback: assume up
   });
@@ -101,7 +118,9 @@ async function main() {
   browser = await chromium.launch({
     headless: !process.env.G2G_HEADFUL,
     executablePath: process.env.G2G_CHROME || undefined,
-    args: ["--no-sandbox", "--use-gl=angle", "--use-angle=swiftshader"],
+    // the throwaway certificate has no root the browser trusts
+    args: ["--no-sandbox", "--use-gl=angle", "--use-angle=swiftshader",
+      ...(PASSPHRASE ? ["--ignore-certificate-errors"] : [])],
   });
   const page = await browser.newPage();
   let finished = null, pipelineError = null;
@@ -114,7 +133,8 @@ async function main() {
   page.on("pageerror", (e) => { pipelineError = String(e); });
 
   const url = `http://127.0.0.1:${HTTP_PORT}/headless/wireingest.html`
-    + `?ws=${encodeURIComponent(`ws://127.0.0.1:${WS_PORT}`)}`;
+    + `?ws=${encodeURIComponent(`${SCHEME}://127.0.0.1:${WS_PORT}`)}`
+    + (PASSPHRASE ? `&passphrase=${encodeURIComponent(PASSPHRASE)}` : "");
   log("navigating", url);
   await page.goto(url);
 

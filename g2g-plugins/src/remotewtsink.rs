@@ -195,7 +195,7 @@ impl WtClient {
                 None => crate::remotecertificate::load_certificate(&self.cert, &self.key)?,
             };
             let bind = remotewtio::bind_address(&self.url)?;
-            remotepassphrase::check_listener(bind, self.passphrase.as_ref())?;
+            crate::remotetls::check_listener(bind, self.passphrase.as_ref())?;
             self.listeners = Some(remotewtio::listen_with_fallback(
                 bind,
                 chain,

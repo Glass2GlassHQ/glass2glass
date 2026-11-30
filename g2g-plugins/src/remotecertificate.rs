@@ -22,8 +22,10 @@ use g2g_core::log::Target;
 use g2g_core::{g2g_error, g2g_warn};
 use g2g_core::{G2gError, NetworkFailure, PropKind, PropertySpec};
 
-use crate::remotepassphrase::{Passphrase, HANDSHAKE_TIMEOUT, LOG_CATEGORY, PASSPHRASE_ACCEPTED};
-use crate::remotetls::{provider, AcceptedCertificates, ServerCertificates};
+use crate::remotepassphrase::{Passphrase, PASSPHRASE_ACCEPTED};
+use crate::remotetls::{
+    provider, AcceptedCertificates, ServerCertificates, HANDSHAKE_TIMEOUT, LOG_CATEGORY,
+};
 use crate::textencoding::hex_decode;
 
 pub(crate) fn stream_err<E>(_: E) -> G2gError {
