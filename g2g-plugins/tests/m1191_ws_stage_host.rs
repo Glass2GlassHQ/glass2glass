@@ -211,7 +211,7 @@ async fn a_hosted_chain_processes_every_frame_the_client_offloads() {
             step: SECOND_STAGE_ADDS,
         }),
     ]);
-    let host = serve_ws_stage_on(listener, stage, &ZeroClock, 4, false);
+    let host = serve_ws_stage_on(listener, stage, &ZeroClock, 4, false, None);
 
     // The client graph: offload the middle stage to that peer.
     let mut src = CountSrc;
@@ -352,7 +352,7 @@ async fn a_meta_only_host_returns_the_stage_s_metadata_alone() {
 
     let (listener, url) = bound_listener();
     let stage = chain_bin(vec![GraphNodeRef::element(DetectStage)]);
-    let host = serve_ws_stage_on(listener, stage, &ZeroClock, 4, true);
+    let host = serve_ws_stage_on(listener, stage, &ZeroClock, 4, true, None);
 
     let mut src = CountSrc;
     let mut xform = RemoteWsTransform::new(url).with_meta_only(true);

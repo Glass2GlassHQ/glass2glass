@@ -38,12 +38,17 @@ use alloc::boxed::Box;
 use alloc::string::{String, ToString};
 
 use tokio::net::TcpStream;
-use tokio_tungstenite::{accept_async, connect_async, MaybeTlsStream, WebSocketStream};
+use tokio_tungstenite::tungstenite::client::{uri_mode, IntoClientRequest};
+use tokio_tungstenite::tungstenite::error::UrlError;
+use tokio_tungstenite::tungstenite::stream::Mode;
+use tokio_tungstenite::tungstenite::Error as WsError;
+use tokio_tungstenite::{accept_async, client_async, WebSocketStream};
 
 use g2g_core::{G2gError, PipelinePacket, PropError, PropKind, PropValue, PropertySpec};
 
 use crate::filesink::io_err;
 use crate::remoteclient::{PacketClient, RemoteClient};
+use crate::remotepassphrase::{self, Passphrase, RemoteStream};
 use crate::remotesource::TransportFuture;
 use crate::remotewsio::{bind_addr_of, send_wire, ws_err};
 
@@ -71,7 +76,8 @@ pub struct WsClient {
     /// direction a browser can take.
     listen: bool,
     /// Opened lazily on the first send (the handshake is async).
-    socket: Option<WebSocketStream<MaybeTlsStream<TcpStream>>>,
+    socket: Option<WebSocketStream<RemoteStream>>,
+    passphrase: Option<Passphrase>,
 }
 
 impl WsClient {
@@ -81,11 +87,12 @@ impl WsClient {
             url: url.into(),
             listen: false,
             socket: None,
+            passphrase: None,
         }
     }
 
     /// The live socket, for the transform's reply read.
-    pub(crate) fn socket_mut(&mut self) -> Option<&mut WebSocketStream<MaybeTlsStream<TcpStream>>> {
+    pub(crate) fn socket_mut(&mut self) -> Option<&mut WebSocketStream<RemoteStream>> {
         self.socket.as_mut()
     }
 }
@@ -113,6 +120,7 @@ impl PacketClient for WsClient {
             "serve the stream to a client that dials in, instead of dialing out",
         )
         .with_default("false"),
+        remotepassphrase::PASSPHRASE_PROP,
     ];
 
     fn is_connected(&self) -> bool {
@@ -123,17 +131,24 @@ impl PacketClient for WsClient {
         Box::pin(async move {
             if self.listen {
                 let bind = bind_addr_of(&self.url)?;
+                let server = remotepassphrase::listening_server(bind, self.passphrase.as_ref())?;
                 let listener = tokio::net::TcpListener::bind(bind).await.map_err(io_err)?;
-                let (tcp, _peer) = listener.accept().await.map_err(io_err)?;
-                // The accepted stream wears the client side's type, so one field
-                // holds either role's socket.
-                let socket = accept_async(MaybeTlsStream::Plain(tcp))
-                    .await
-                    .map_err(ws_err)?;
-                self.socket = Some(socket);
+                let stream = remotepassphrase::accept(&listener, server.as_ref()).await?;
+                self.socket = Some(accept_async(stream).await.map_err(ws_err)?);
                 return Ok(());
             }
-            let (socket, _resp) = connect_async(&self.url).await.map_err(ws_err)?;
+            const WS_DEFAULT_PORT: u16 = 80;
+            let request = self.url.as_str().into_client_request().map_err(ws_err)?;
+            // tokio-tungstenite is built without a tls backend, and client_async speaks plain websocket to wss:// urls
+            if matches!(uri_mode(request.uri()).map_err(ws_err)?, Mode::Tls) {
+                return Err(ws_err(WsError::Url(UrlError::TlsFeatureNotEnabled)));
+            }
+            let host = request.uri().host().ok_or(G2gError::NotConfigured)?;
+            let port = request.uri().port_u16().unwrap_or(WS_DEFAULT_PORT);
+            let tcp = TcpStream::connect((host, port)).await.map_err(io_err)?;
+            tcp.set_nodelay(true).map_err(io_err)?;
+            let stream = remotepassphrase::connect(tcp, self.passphrase.as_ref()).await?;
+            let (socket, _resp) = client_async(request, stream).await.map_err(ws_err)?;
             self.socket = Some(socket);
             Ok(())
         })
@@ -185,7 +200,7 @@ impl PacketClient for WsClient {
                 }
                 None => Err(PropError::Type),
             }),
-            _ => None,
+            _ => remotepassphrase::set_passphrase(&mut self.passphrase, name, value),
         }
     }
 
@@ -193,7 +208,7 @@ impl PacketClient for WsClient {
         match name {
             "location" => Some(PropValue::Str(self.url.clone())),
             "listen" => Some(PropValue::Bool(self.listen)),
-            _ => None,
+            _ => remotepassphrase::get_passphrase(&self.passphrase, name),
         }
     }
 }

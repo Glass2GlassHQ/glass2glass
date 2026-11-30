@@ -20,7 +20,7 @@ pub(crate) enum AcceptedCertificates {
     #[cfg(feature = "webtransport")]
     Pinned(Vec<Vec<u8>>),
     // any certificate, because the passphrase proof over the session's exporter authenticates the server
-    #[cfg(feature = "remote")]
+    #[cfg(any(feature = "remote", feature = "remote-ws"))]
     BoundByPassphrase,
 }
 
@@ -43,7 +43,7 @@ impl ServerCertVerifier for ServerCertificates {
         #[cfg(not(feature = "webtransport"))]
         let _ = end_entity;
         match &self.accepted {
-            #[cfg(feature = "remote")]
+            #[cfg(any(feature = "remote", feature = "remote-ws"))]
             AcceptedCertificates::BoundByPassphrase => Ok(ServerCertVerified::assertion()),
             #[cfg(feature = "webtransport")]
             AcceptedCertificates::Pinned(pinned) => {

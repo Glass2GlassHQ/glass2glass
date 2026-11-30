@@ -119,11 +119,7 @@ impl PacketClient for TcpClient {
                     .map_err(io_err)?,
             };
             sock.set_nodelay(true).map_err(io_err)?;
-            let stream = match &self.passphrase {
-                Some(passphrase) => remotepassphrase::connect(sock, passphrase).await?,
-                None => RemoteStream::Plain(sock),
-            };
-            self.socket = Some(stream);
+            self.socket = Some(remotepassphrase::connect(sock, self.passphrase.as_ref()).await?);
             Ok(())
         })
     }

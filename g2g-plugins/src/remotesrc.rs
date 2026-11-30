@@ -25,7 +25,6 @@ use std::net::{SocketAddr, TcpListener as StdTcpListener};
 
 use g2g_core::{Caps, PipelinePacket, PropError, PropKind, PropValue, PropertySpec};
 
-use crate::filesink::io_err;
 use crate::remotepassphrase::{self, Passphrase, PassphraseServer, RemoteStream};
 use crate::remotesource::{listen_tcp, PacketTransport, RemoteSource, TransportFuture};
 use crate::remotewire::leading_caps;
@@ -79,12 +78,7 @@ impl PacketTransport for TcpTransport {
         adopt: Option<StdTcpListener>,
     ) -> TransportFuture<'_, Self::Listener> {
         Box::pin(async move {
-            remotepassphrase::check_listener(bind, self.passphrase.as_ref())?;
-            self.server = self
-                .passphrase
-                .clone()
-                .map(PassphraseServer::new)
-                .transpose()?;
+            self.server = remotepassphrase::listening_server(bind, self.passphrase.as_ref())?;
             listen_tcp(bind, adopt).await
         })
     }
@@ -98,14 +92,7 @@ impl PacketTransport for TcpTransport {
         listener: &'a mut Self::Listener,
     ) -> TransportFuture<'a, (Self::Conn, Caps)> {
         Box::pin(async move {
-            let stream = match &self.server {
-                Some(server) => server.accept(listener).await?,
-                None => {
-                    let (stream, _peer) = listener.accept().await.map_err(io_err)?;
-                    stream.set_nodelay(true).map_err(io_err)?;
-                    RemoteStream::Plain(stream)
-                }
-            };
+            let stream = remotepassphrase::accept(listener, self.server.as_ref()).await?;
             let mut conn = TcpConnection {
                 stream,
                 reader: FramedRead::default(),

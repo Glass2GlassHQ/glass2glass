@@ -310,7 +310,7 @@ async fn offload_through(
     // Bound up front: the transform's connect does not retry.
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
     let port = listener.local_addr().expect("addr").port();
-    let host = serve_ws_stage_on(listener, stage, &ZeroClock, HOST_LINK_CAPACITY, false);
+    let host = serve_ws_stage_on(listener, stage, &ZeroClock, HOST_LINK_CAPACITY, false, None);
 
     let mut src = CountSrc;
     let mut xform = RemoteWsTransform::new(format!("ws://127.0.0.1:{port}"));

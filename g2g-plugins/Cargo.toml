@@ -183,7 +183,7 @@ ipcpipeline = ["std", "tokio/net", "tokio/io-util"]
 # browser->detect-server shim into the media-agnostic edge cut. Pulls
 # tokio-tungstenite (0.24, the version the detect-server demo already uses) +
 # futures-util's Sink/Stream adapters; implies std + tokio net/io-util.
-remote-ws = ["std", "tokio/net", "tokio/io-util", "dep:tokio-tungstenite", "futures-util/sink"]
+remote-ws = ["std", "tokio/net", "tokio/io-util", "tokio/time", "dep:tokio-tungstenite", "futures-util/sink", "dep:tokio-rustls", "dep:rcgen", "dep:hmac", "dep:pbkdf2"]
 # Distributed-graph transport over WebTransport (M901): the third carrier of the
 # same wire-codec stream, over one reliable bidirectional QUIC stream per
 # connection (HTTP/3 CONNECT). RemoteWtSink (client) + RemoteWtSrc (server) +

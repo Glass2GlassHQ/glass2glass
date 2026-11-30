@@ -50,7 +50,7 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const SERVER_NAME: &str = "g2g";
 
 #[derive(Clone)]
-pub(crate) struct Passphrase {
+pub struct Passphrase {
     text: String,
     key: [u8; PROOF_LEN],
 }
@@ -62,7 +62,7 @@ impl core::fmt::Debug for Passphrase {
 }
 
 impl Passphrase {
-    pub(crate) fn new(text: &str) -> Result<Self, PropError> {
+    pub fn new(text: &str) -> Result<Self, PropError> {
         if !PASSPHRASE_LENGTH.contains(&text.chars().count()) {
             return Err(PropError::Value);
         }
@@ -119,18 +119,33 @@ pub(crate) fn get_passphrase(slot: &Option<Passphrase>, name: &str) -> Option<Pr
         .then(|| PropValue::Str(slot.as_ref().map_or_else(String::new, |p| p.text.clone())))
 }
 
-pub(crate) fn check_listener(
+pub(crate) fn listening_server(
     bind: SocketAddr,
     passphrase: Option<&Passphrase>,
-) -> Result<(), G2gError> {
-    if passphrase.is_some() || bind.ip().is_loopback() {
-        return Ok(());
+) -> Result<Option<PassphraseServer>, G2gError> {
+    if let Some(passphrase) = passphrase {
+        return PassphraseServer::new(passphrase.clone()).map(Some);
+    }
+    if bind.ip().is_loopback() {
+        return Ok(None);
     }
     g2g_error!(
         Target::category(LOG_CATEGORY),
         "refusing to listen on {bind} without a passphrase, anyone who reaches the port could send or read the stream"
     );
     Err(G2gError::NotConfigured)
+}
+
+pub(crate) async fn accept(
+    listener: &TcpListener,
+    server: Option<&PassphraseServer>,
+) -> Result<RemoteStream, G2gError> {
+    if let Some(server) = server {
+        return server.accept(listener).await;
+    }
+    let (stream, _peer) = listener.accept().await.map_err(io_err)?;
+    stream.set_nodelay(true).map_err(io_err)?;
+    Ok(RemoteStream::Plain(stream))
 }
 
 fn provider() -> Arc<CryptoProvider> {
@@ -191,7 +206,7 @@ impl PassphraseServer {
         Ok(TlsStream::Server(tls))
     }
 
-    pub(crate) async fn accept(&self, listener: &TcpListener) -> Result<RemoteStream, G2gError> {
+    async fn accept(&self, listener: &TcpListener) -> Result<RemoteStream, G2gError> {
         loop {
             let (stream, peer) = listener.accept().await.map_err(io_err)?;
             stream.set_nodelay(true).map_err(io_err)?;
@@ -218,8 +233,11 @@ fn export<Data>(connection: &rustls::ConnectionCommon<Data>) -> io::Result<[u8; 
 
 pub(crate) async fn connect(
     stream: TcpStream,
-    passphrase: &Passphrase,
+    passphrase: Option<&Passphrase>,
 ) -> Result<RemoteStream, G2gError> {
+    let Some(passphrase) = passphrase else {
+        return Ok(RemoteStream::Plain(stream));
+    };
     let handshake = async {
         let config = ClientConfig::builder_with_provider(provider())
             .with_safe_default_protocol_versions()

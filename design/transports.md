@@ -681,17 +681,19 @@ portability story, applied to the network axis rather than the target axis.
 `remotesrc`, `remotewssrc` and `remotewtsrc` bind `127.0.0.1` unless `address`
 is set.
 
-`remotesrc` and `remotesink` take a `passphrase` of 10 to 79 characters, SRT's
-rule. With one set, the connection runs TLS 1.3 on a certificate the source
-generates when it starts listening. Both ends derive a key from the passphrase
+`remotesrc`, `remotesink`, the WebSocket elements and `serve_ws_stage` take a
+`passphrase` of 10 to 79 characters, SRT's rule. With one set, the connection
+runs TLS 1.3 on a certificate the listening side generates when it starts. Both ends derive a key from the passphrase
 with PBKDF2-HMAC-SHA256 (100,000 rounds), and each sends an HMAC-SHA256 of its
 role and 32 bytes of the session's TLS exporter. The client proves first, so a
 client without the passphrase learns nothing. The sink accepts any server
 certificate, because a man in the middle holds a different exporter on each side
 and cannot produce either proof. A peer that fails or stalls the handshake for 5
-seconds is dropped and the source accepts the next connection. `remotesrc`
-refuses to listen beyond loopback without a passphrase. A recorded proof can
-still be attacked offline, so the passphrase needs to be strong.
+seconds is dropped and the source accepts the next connection. The TCP and
+WebSocket listeners refuse to listen beyond loopback without a passphrase. The WebSocket
+handshake runs inside the TLS session, so a browser, which has no TLS exporter,
+reaches these elements only on loopback. A recorded proof can still be attacked
+offline, so the passphrase needs to be strong.
 
 The carriers do not compress. Raw 1080p RGBA at 30 fps is about 2 Gbit/s, so a
 graph cut between machines puts an encoder before the remote sink and a

@@ -6,6 +6,7 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M2668: The WebSocket remote elements and `serve_ws_stage` take the `passphrase` and refuse to listen beyond loopback without one.
 - M2667: `remotesrc` and `remotesink` take a `passphrase` that runs the link over TLS, and `remotesrc` refuses to listen beyond loopback without one.
 - M2666: CI runs the ipcpipeline tests on macOS.
 - M2665: Tests cover an ipcpipeline controller with several followers and a follower with several ipc elements.
