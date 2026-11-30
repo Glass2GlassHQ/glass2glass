@@ -252,6 +252,20 @@ libraries installed.
 - **RIST bonding test flake:** `ristsender_broadcast_bonding_feeds_ristsrc`
   failed once in 50 runs on hercules, after 2.4 s. Capture its failure output
   and fix the cause.
+- **Browser remote transform in-flight window.** `WsWireTransform` waits a
+  full round trip per frame. Make the browser WebSocket a `PacketDuplex`
+  transport so it becomes `RemoteTransform<T>` and takes `in-flight`: drop the
+  `Send + 'static` bound on `PacketClient`, move the trait out of
+  `remoteclient.rs` (which needs `tokio::time`), and build `remotetransform`
+  and `metaonly` for `wasm32` + `web`.
+- **Remote source authentication and TLS.** `remotesrc`, `remotewssrc` and
+  `remotewtsrc` accept frames from anything that reaches their port. Add a
+  shared secret or TLS client certificates before they listen beyond
+  `127.0.0.1`.
+- **Distributed pipeline latency on a real network.** Measure glass-to-glass
+  latency of `remotesink` / `remotesrc` and `remotewtsink` / `remotewtsrc`
+  between two machines that reach each other directly, not through an ssh
+  tunnel.
 - **ipcpipeline.** Carry bus messages, and position and duration queries
   across the socket. Send the path latency again when it changes mid-run. Let
   one controller drive several followers, and several sinks feed one follower.
