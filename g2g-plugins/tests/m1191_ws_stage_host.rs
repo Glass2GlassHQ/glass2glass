@@ -26,7 +26,7 @@ use g2g_core::{
     OutputSink, PipelineClock, PipelinePacket, Rate, RawVideoFormat,
 };
 
-use g2g_plugins::remotewsstage::serve_ws_stage_on;
+use g2g_plugins::remotewsstage::{serve_ws_stage_on, WsCredentials};
 use g2g_plugins::remotewstransform::RemoteWsTransform;
 
 struct ZeroClock;
@@ -211,7 +211,9 @@ async fn a_hosted_chain_processes_every_frame_the_client_offloads() {
             step: SECOND_STAGE_ADDS,
         }),
     ]);
-    let host = serve_ws_stage_on(listener, stage, &ZeroClock, 4, false, None);
+    let credentials = WsCredentials::default();
+
+    let host = serve_ws_stage_on(listener, stage, &ZeroClock, 4, false, &credentials);
 
     // The client graph: offload the middle stage to that peer.
     let mut src = CountSrc;
@@ -352,7 +354,9 @@ async fn a_meta_only_host_returns_the_stage_s_metadata_alone() {
 
     let (listener, url) = bound_listener();
     let stage = chain_bin(vec![GraphNodeRef::element(DetectStage)]);
-    let host = serve_ws_stage_on(listener, stage, &ZeroClock, 4, true, None);
+    let credentials = WsCredentials::default();
+
+    let host = serve_ws_stage_on(listener, stage, &ZeroClock, 4, true, &credentials);
 
     let mut src = CountSrc;
     let mut xform = RemoteWsTransform::new(url).with_meta_only(true);

@@ -11,16 +11,30 @@
 //! so the client (`MaybeTlsStream<TcpStream>`) and server (`TcpStream`) sides
 //! share the exact same framing.
 
+use alloc::boxed::Box;
+use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
+use std::net::SocketAddr;
 
 use futures_util::{SinkExt, StreamExt};
 use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::net::TcpListener;
+use tokio_rustls::rustls::ServerConfig;
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
-use tokio_tungstenite::WebSocketStream;
+use tokio_tungstenite::{accept_async, WebSocketStream};
 
+use g2g_core::g2g_warn;
+use g2g_core::log::Target;
 use g2g_core::wire::{decode_packet, encode_packet};
-use g2g_core::{G2gError, HardwareError, NetworkFailure, PipelinePacket};
+use g2g_core::{G2gError, HardwareError, NetworkFailure, PipelinePacket, PropError, PropValue};
 
+use crate::filesink::io_err;
+use crate::remotecertificate::{
+    accept_tls, accept_with_passphrase, load_certificate, receive_key_message, server_tls,
+};
+use crate::remotepassphrase::{self, check_listener, Passphrase, HANDSHAKE_TIMEOUT, LOG_CATEGORY};
+use crate::remotetcptls::{self, PassphraseServer, RemoteStream};
 use crate::remotewire::map_wire;
 
 /// Any WebSocket / transport failure ends the session.
@@ -73,6 +87,105 @@ where
             Some(Ok(Message::Close(_))) | None => return Ok(None),
             Some(Ok(_)) => continue,
             Some(Err(e)) => return Err(ws_err(e)),
+        }
+    }
+}
+
+// the passphrase both roles prove, and the certificate and key files a listener serves wss from
+#[derive(Debug, Default, Clone)]
+pub struct WsCredentials {
+    pub passphrase: Option<Passphrase>,
+    pub certificate: String,
+    pub private_key: String,
+}
+
+impl WsCredentials {
+    pub(crate) fn set(&mut self, name: &str, value: &PropValue) -> Option<Result<(), PropError>> {
+        let path = match name {
+            "certificate" => &mut self.certificate,
+            "private-key" => &mut self.private_key,
+            _ => return remotepassphrase::set_passphrase(&mut self.passphrase, name, value),
+        };
+        Some(match value.as_str() {
+            Some(text) => {
+                *path = text.into();
+                Ok(())
+            }
+            None => Err(PropError::Type),
+        })
+    }
+
+    pub(crate) fn get(&self, name: &str) -> Option<PropValue> {
+        match name {
+            "certificate" => Some(PropValue::Str(self.certificate.clone())),
+            "private-key" => Some(PropValue::Str(self.private_key.clone())),
+            _ => remotepassphrase::get_passphrase(&self.passphrase, name),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum WsAcceptor {
+    Tcp(Option<PassphraseServer>),
+    Certificate {
+        tls: Arc<ServerConfig>,
+        passphrase: Option<Passphrase>,
+    },
+}
+
+impl WsAcceptor {
+    pub(crate) fn new(bind: SocketAddr, credentials: &WsCredentials) -> Result<Self, G2gError> {
+        let passphrase = credentials.passphrase.as_ref();
+        if credentials.certificate.is_empty() && credentials.private_key.is_empty() {
+            return remotetcptls::listening_server(bind, passphrase).map(WsAcceptor::Tcp);
+        }
+        check_listener(bind, passphrase)?;
+        let (chain, key) = load_certificate(&credentials.certificate, &credentials.private_key)?;
+        Ok(WsAcceptor::Certificate {
+            tls: server_tls(chain, key)?,
+            passphrase: credentials.passphrase.clone(),
+        })
+    }
+
+    pub(crate) async fn accept(
+        &self,
+        listener: &TcpListener,
+    ) -> Result<WebSocketStream<RemoteStream>, G2gError> {
+        match self {
+            WsAcceptor::Tcp(server) => {
+                let stream = remotetcptls::accept(listener, server.as_ref()).await?;
+                accept_async(stream).await.map_err(ws_err)
+            }
+            WsAcceptor::Certificate { tls, passphrase } => {
+                accept_with_passphrase(
+                    passphrase.as_ref(),
+                    async || accept_wss(listener, tls).await,
+                    receive_key_message::<RemoteStream>,
+                )
+                .await
+            }
+        }
+    }
+}
+
+async fn accept_wss(
+    listener: &TcpListener,
+    tls: &Arc<ServerConfig>,
+) -> Result<WebSocketStream<RemoteStream>, G2gError> {
+    loop {
+        let (tcp, peer) = listener.accept().await.map_err(io_err)?;
+        let handshake = async {
+            let stream = accept_tls(tcp, tls).await?;
+            accept_async(RemoteStream::Tls(Box::new(stream)))
+                .await
+                .map_err(ws_err)
+        };
+        match tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake).await {
+            Ok(Ok(websocket)) => return Ok(websocket),
+            _ => g2g_warn!(
+                Target::category(LOG_CATEGORY),
+                "dropped {peer}, which did not finish the TLS and WebSocket handshake"
+            ),
         }
     }
 }

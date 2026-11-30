@@ -49,6 +49,7 @@ impl PacketDuplex for WsClient {
         crate::metaonly::META_ONLY_PROPERTY,
         crate::remotetransform::IN_FLIGHT_PROPERTY,
         crate::remotepassphrase::PASSPHRASE_PROP,
+        crate::remotecertificate::CERT_HASHES_PROP,
     ];
 
     fn recv(&mut self) -> TransportFuture<'_, Option<PipelinePacket>> {

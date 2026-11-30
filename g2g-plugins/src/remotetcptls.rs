@@ -14,7 +14,6 @@ use hmac::{Hmac, Mac};
 use sha2::Sha256;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
-use tokio_rustls::rustls::crypto::CryptoProvider;
 use tokio_rustls::rustls::pki_types::{PrivateKeyDer, ServerName};
 use tokio_rustls::rustls::{self, ClientConfig, ServerConfig};
 use tokio_rustls::{TlsAcceptor, TlsConnector, TlsStream};
@@ -25,7 +24,7 @@ use g2g_core::{G2gError, NetworkFailure};
 
 use crate::filesink::io_err;
 use crate::remotepassphrase::{check_listener, Passphrase, HANDSHAKE_TIMEOUT, LOG_CATEGORY};
-use crate::remotetls::{AcceptedCertificates, ServerCertificates};
+use crate::remotetls::{provider, AcceptedCertificates, ServerCertificates};
 
 const EXPORTER_LABEL: &[u8] = b"EXPORTER-g2g-remote-passphrase";
 const CLIENT_ROLE: &[u8] = b"client";
@@ -74,10 +73,6 @@ pub(crate) async fn accept(
     let (stream, _peer) = listener.accept().await.map_err(io_err)?;
     stream.set_nodelay(true).map_err(io_err)?;
     Ok(RemoteStream::Plain(stream))
-}
-
-fn provider() -> Arc<CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
 }
 
 fn tls_err(error: rustls::Error) -> G2gError {

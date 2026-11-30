@@ -14,7 +14,7 @@ use g2g_plugins::identity::IdentityTransform;
 use g2g_plugins::remotepassphrase::Passphrase;
 use g2g_plugins::remotewssink::RemoteWsSink;
 use g2g_plugins::remotewssrc::RemoteWsSrc;
-use g2g_plugins::remotewsstage::serve_ws_stage_on;
+use g2g_plugins::remotewsstage::{serve_ws_stage_on, WsCredentials};
 use g2g_plugins::remotewstransform::RemoteWsTransform;
 use g2g_plugins::videotestsrc::VideoTestSrc;
 
@@ -139,14 +139,17 @@ async fn a_websocket_source_refuses_to_listen_beyond_loopback_without_a_passphra
 #[tokio::test]
 async fn a_transform_offloads_to_a_stage_that_checks_the_passphrase() {
     let (listener, url) = bound_listener();
-    let stage_passphrase = Passphrase::new(PASSPHRASE).unwrap();
+    let credentials = WsCredentials {
+        passphrase: Some(Passphrase::new(PASSPHRASE).unwrap()),
+        ..WsCredentials::default()
+    };
     let host = serve_ws_stage_on(
         listener,
         identity_stage(),
         &ZeroClock,
         LINK_CAPACITY,
         false,
-        Some(&stage_passphrase),
+        &credentials,
     );
 
     let (client, hosted) = tokio::join!(run(offloading(&url, PASSPHRASE)), host);
@@ -165,7 +168,7 @@ async fn a_stage_refuses_to_listen_beyond_loopback_without_a_passphrase() {
         &ZeroClock,
         LINK_CAPACITY,
         false,
-        None,
+        &WsCredentials::default(),
     )
     .await;
 

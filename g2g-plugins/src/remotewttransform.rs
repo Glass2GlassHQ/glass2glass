@@ -25,8 +25,9 @@ use alloc::string::String;
 use g2g_core::{AsyncElement, G2gError, PipelinePacket, PropKind, PropValue, PropertySpec};
 
 use crate::packetclient::TransportFuture;
+use crate::remotecertificate::CERT_HASHES_PROP;
 use crate::remotetransform::{PacketDuplex, RemoteTransform};
-use crate::remotewtsink::{WtClient, CERT_HASHES_PROP};
+use crate::remotewtsink::WtClient;
 
 /// WebTransport `RemoteWtTransform`: the length-framed [`g2g_core::wire`] stream
 /// out and back over one bidirectional WebTransport stream, against a peer running

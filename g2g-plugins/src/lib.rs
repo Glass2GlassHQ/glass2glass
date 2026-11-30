@@ -1359,6 +1359,8 @@ pub mod dashboard;
 #[cfg(feature = "tui")]
 pub mod tui;
 
+#[cfg(any(feature = "remote-ws", feature = "webtransport"))]
+mod remotecertificate;
 #[cfg(any(feature = "remote", feature = "remote-ws", feature = "webtransport"))]
 pub mod remotepassphrase;
 #[cfg(any(feature = "remote", feature = "remote-ws"))]

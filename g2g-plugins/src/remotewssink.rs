@@ -39,20 +39,21 @@ use alloc::string::{String, ToString};
 
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::client::{uri_mode, IntoClientRequest};
-use tokio_tungstenite::tungstenite::error::UrlError;
 use tokio_tungstenite::tungstenite::stream::Mode;
-use tokio_tungstenite::tungstenite::Error as WsError;
-use tokio_tungstenite::{accept_async, client_async, WebSocketStream};
+use tokio_tungstenite::{client_async, WebSocketStream};
 
 use g2g_core::{G2gError, PipelinePacket, PropError, PropKind, PropValue, PropertySpec};
 
 use crate::filesink::io_err;
 use crate::packetclient::PacketClient;
 use crate::packetclient::TransportFuture;
+use crate::remotecertificate::{
+    client_tls, dial_tls, parse_cert_hashes, prove_passphrase, send_key_message, CERTIFICATE_PROP,
+    CERT_HASHES_PROP, PRIVATE_KEY_PROP,
+};
 use crate::remoteclient::{PacketSink, RemoteClient};
-use crate::remotepassphrase::{self, Passphrase};
 use crate::remotetcptls::{self, RemoteStream};
-use crate::remotewsio::{bind_addr_of, send_wire, ws_err};
+use crate::remotewsio::{bind_addr_of, send_wire, ws_err, WsAcceptor, WsCredentials};
 
 /// WebSocket `RemoteWsSink`: a [`g2g_core::wire`] stream carried one packet per
 /// binary WebSocket message, received by [`RemoteWsSrc`](crate::remotewssrc).
@@ -79,7 +80,8 @@ pub struct WsClient {
     listen: bool,
     /// Opened lazily on the first send (the handshake is async).
     socket: Option<WebSocketStream<RemoteStream>>,
-    passphrase: Option<Passphrase>,
+    credentials: WsCredentials,
+    server_certificate_hashes: String,
 }
 
 impl WsClient {
@@ -89,7 +91,8 @@ impl WsClient {
             url: url.into(),
             listen: false,
             socket: None,
-            passphrase: None,
+            credentials: WsCredentials::default(),
+            server_certificate_hashes: String::new(),
         }
     }
 
@@ -122,7 +125,10 @@ impl PacketSink for WsClient {
             "serve the stream to a client that dials in, instead of dialing out",
         )
         .with_default("false"),
-        remotepassphrase::PASSPHRASE_PROP,
+        crate::remotepassphrase::PASSPHRASE_PROP,
+        CERT_HASHES_PROP,
+        CERTIFICATE_PROP,
+        PRIVATE_KEY_PROP,
     ];
 }
 
@@ -135,23 +141,35 @@ impl PacketClient for WsClient {
         Box::pin(async move {
             if self.listen {
                 let bind = bind_addr_of(&self.url)?;
-                let server = remotetcptls::listening_server(bind, self.passphrase.as_ref())?;
+                let acceptor = WsAcceptor::new(bind, &self.credentials)?;
                 let listener = tokio::net::TcpListener::bind(bind).await.map_err(io_err)?;
-                let stream = remotetcptls::accept(&listener, server.as_ref()).await?;
-                self.socket = Some(accept_async(stream).await.map_err(ws_err)?);
+                self.socket = Some(acceptor.accept(&listener).await?);
                 return Ok(());
             }
             const WS_DEFAULT_PORT: u16 = 80;
+            const WSS_DEFAULT_PORT: u16 = 443;
             let request = self.url.as_str().into_client_request().map_err(ws_err)?;
-            // tokio-tungstenite is built without a tls backend, and client_async speaks plain websocket to wss:// urls
-            if matches!(uri_mode(request.uri()).map_err(ws_err)?, Mode::Tls) {
-                return Err(ws_err(WsError::Url(UrlError::TlsFeatureNotEnabled)));
-            }
+            let secure = matches!(uri_mode(request.uri()).map_err(ws_err)?, Mode::Tls);
             let host = request.uri().host().ok_or(G2gError::NotConfigured)?;
+            let passphrase = self.credentials.passphrase.as_ref();
+            if secure {
+                let port = request.uri().port_u16().unwrap_or(WSS_DEFAULT_PORT);
+                let tls = client_tls(parse_cert_hashes(&self.server_certificate_hashes)?)?;
+                let stream = dial_tls(host, port, tls).await?;
+                let (mut socket, _resp) =
+                    client_async(request, RemoteStream::Tls(Box::new(stream)))
+                        .await
+                        .map_err(ws_err)?;
+                if let Some(passphrase) = passphrase {
+                    prove_passphrase(send_key_message(&mut socket, passphrase)).await?;
+                }
+                self.socket = Some(socket);
+                return Ok(());
+            }
             let port = request.uri().port_u16().unwrap_or(WS_DEFAULT_PORT);
             let tcp = TcpStream::connect((host, port)).await.map_err(io_err)?;
             tcp.set_nodelay(true).map_err(io_err)?;
-            let stream = remotetcptls::connect(tcp, self.passphrase.as_ref()).await?;
+            let stream = remotetcptls::connect(tcp, passphrase).await?;
             let (socket, _resp) = client_async(request, stream).await.map_err(ws_err)?;
             self.socket = Some(socket);
             Ok(())
@@ -204,7 +222,14 @@ impl PacketClient for WsClient {
                 }
                 None => Err(PropError::Type),
             }),
-            _ => remotepassphrase::set_passphrase(&mut self.passphrase, name, value),
+            "server-certificate-hashes" => Some(match value.as_str() {
+                Some(hashes) => {
+                    self.server_certificate_hashes = hashes.to_string();
+                    Ok(())
+                }
+                None => Err(PropError::Type),
+            }),
+            _ => self.credentials.set(name, value),
         }
     }
 
@@ -212,7 +237,10 @@ impl PacketClient for WsClient {
         match name {
             "location" => Some(PropValue::Str(self.url.clone())),
             "listen" => Some(PropValue::Bool(self.listen)),
-            _ => remotepassphrase::get_passphrase(&self.passphrase, name),
+            "server-certificate-hashes" => {
+                Some(PropValue::Str(self.server_certificate_hashes.clone()))
+            }
+            _ => self.credentials.get(name),
         }
     }
 }

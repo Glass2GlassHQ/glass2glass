@@ -29,16 +29,16 @@ use alloc::boxed::Box;
 
 use std::net::{SocketAddr, TcpListener as StdTcpListener};
 
-use tokio_tungstenite::{accept_async, WebSocketStream};
+use tokio_tungstenite::WebSocketStream;
 
-use g2g_core::{Caps, PipelinePacket, PropError, PropKind, PropValue, PropertySpec};
+use g2g_core::{Caps, G2gError, PipelinePacket, PropError, PropKind, PropValue, PropertySpec};
 
 use crate::packetclient::TransportFuture;
-use crate::remotepassphrase::{self, Passphrase};
+use crate::remotecertificate::{CERTIFICATE_PROP, PRIVATE_KEY_PROP};
 use crate::remotesource::{listen_tcp, PacketTransport, RemoteSource};
-use crate::remotetcptls::{self, PassphraseServer, RemoteStream};
+use crate::remotetcptls::RemoteStream;
 use crate::remotewire::leading_caps;
-use crate::remotewsio::recv_wire;
+use crate::remotewsio::{recv_wire, WsAcceptor, WsCredentials};
 
 /// WebSocket `RemoteWsSrc`: a [`g2g_core::wire`] stream carried one packet per
 /// binary WebSocket message, from a native `RemoteWsSink` or a browser
@@ -51,8 +51,8 @@ pub struct WsConnection(WebSocketStream<RemoteStream>);
 /// WebSocket transport for [`RemoteSource`].
 #[derive(Debug, Default)]
 pub struct WsTransport {
-    passphrase: Option<Passphrase>,
-    server: Option<PassphraseServer>,
+    credentials: WsCredentials,
+    acceptor: Option<WsAcceptor>,
 }
 
 impl PacketTransport for WsTransport {
@@ -80,7 +80,9 @@ impl PacketTransport for WsTransport {
             "accept a replacement client when one drops without Eos",
         )
         .with_default("false"),
-        remotepassphrase::PASSPHRASE_PROP,
+        crate::remotepassphrase::PASSPHRASE_PROP,
+        CERTIFICATE_PROP,
+        PRIVATE_KEY_PROP,
     ];
 
     fn listen(
@@ -89,7 +91,7 @@ impl PacketTransport for WsTransport {
         adopt: Option<StdTcpListener>,
     ) -> TransportFuture<'_, Self::Listener> {
         Box::pin(async move {
-            self.server = remotetcptls::listening_server(bind, self.passphrase.as_ref())?;
+            self.acceptor = Some(WsAcceptor::new(bind, &self.credentials)?);
             listen_tcp(bind, adopt).await
         })
     }
@@ -103,10 +105,8 @@ impl PacketTransport for WsTransport {
         listener: &'a mut Self::Listener,
     ) -> TransportFuture<'a, (Self::Conn, Caps)> {
         Box::pin(async move {
-            let stream = remotetcptls::accept(listener, self.server.as_ref()).await?;
-            let mut socket = accept_async(stream)
-                .await
-                .map_err(crate::remotewsio::ws_err)?;
+            let acceptor = self.acceptor.as_ref().ok_or(G2gError::NotConfigured)?;
+            let mut socket = acceptor.accept(listener).await?;
             let caps = leading_caps(recv_wire(&mut socket).await?)?;
             Ok((WsConnection(socket), caps))
         })
@@ -121,10 +121,10 @@ impl PacketTransport for WsTransport {
         name: &str,
         value: &PropValue,
     ) -> Option<Result<(), PropError>> {
-        remotepassphrase::set_passphrase(&mut self.passphrase, name, value)
+        self.credentials.set(name, value)
     }
 
     fn get_transport_prop(&self, name: &str) -> Option<PropValue> {
-        remotepassphrase::get_passphrase(&self.passphrase, name)
+        self.credentials.get(name)
     }
 }

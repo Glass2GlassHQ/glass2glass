@@ -5,7 +5,7 @@
 use alloc::vec::Vec;
 use std::sync::Arc;
 
-#[cfg(feature = "webtransport")]
+#[cfg(any(feature = "remote-ws", feature = "webtransport"))]
 use sha2::{Digest, Sha256};
 use tokio_rustls::rustls;
 use tokio_rustls::rustls::client::danger::{
@@ -14,10 +14,14 @@ use tokio_rustls::rustls::client::danger::{
 use tokio_rustls::rustls::crypto::CryptoProvider;
 use tokio_rustls::rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 
+pub(crate) fn provider() -> Arc<CryptoProvider> {
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+
 #[derive(Debug)]
 pub(crate) enum AcceptedCertificates {
     // sha-256 digests of the certificates a browser-style client pins
-    #[cfg(feature = "webtransport")]
+    #[cfg(any(feature = "remote-ws", feature = "webtransport"))]
     Pinned(Vec<Vec<u8>>),
     // any certificate, because the passphrase proof over the session's exporter authenticates the server
     #[cfg(any(feature = "remote", feature = "remote-ws"))]
@@ -40,12 +44,12 @@ impl ServerCertVerifier for ServerCertificates {
         _now: UnixTime,
     ) -> Result<ServerCertVerified, rustls::Error> {
         // only pinned certificates are compared
-        #[cfg(not(feature = "webtransport"))]
+        #[cfg(not(any(feature = "remote-ws", feature = "webtransport")))]
         let _ = end_entity;
         match &self.accepted {
             #[cfg(any(feature = "remote", feature = "remote-ws"))]
             AcceptedCertificates::BoundByPassphrase => Ok(ServerCertVerified::assertion()),
-            #[cfg(feature = "webtransport")]
+            #[cfg(any(feature = "remote-ws", feature = "webtransport"))]
             AcceptedCertificates::Pinned(pinned) => {
                 let digest = Sha256::digest(end_entity.as_ref());
                 if pinned

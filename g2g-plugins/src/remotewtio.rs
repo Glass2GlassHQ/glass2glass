@@ -40,15 +40,12 @@ use core::task::{Context, Poll, Waker};
 use core::time::Duration;
 
 use bytes::Bytes;
-use futures_util::{SinkExt, StreamExt};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::{JoinError, JoinSet};
 use tokio::time::Instant;
-use tokio_tungstenite::tungstenite::Message;
 use web_transport_quinn::proto::ConnectRequest;
-use web_transport_quinn::quinn::rustls::pki_types::pem::PemObject;
 use web_transport_quinn::quinn::rustls::pki_types::{CertificateDer, PrivateKeyDer};
 
 use web_transport_quinn::quinn::crypto::rustls::{
@@ -62,9 +59,9 @@ use web_transport_quinn::{
 };
 
 use g2g_core::caps::framerate_q16_period_ns;
+use g2g_core::g2g_warn;
 use g2g_core::log::Target;
 use g2g_core::query::LatencyReport;
-use g2g_core::{g2g_error, g2g_warn};
 use g2g_core::{
     Caps, G2gError, NetworkFailure, PipelinePacket, PropError, PropKind, PropValue, PropertySpec,
     Rate,
@@ -72,8 +69,11 @@ use g2g_core::{
 
 use crate::abortondrop::AbortOnDrop;
 use crate::datachannel::{DataChannelTransportEnds, MAX_MESSAGE_SIZE};
-use crate::remotepassphrase::{Passphrase, HANDSHAKE_TIMEOUT, KEY_LEN, LOG_CATEGORY};
-use crate::remotetls::{AcceptedCertificates, ServerCertificates};
+use crate::remotecertificate::{
+    check_key, client_tls, parse_cert_hashes, parse_certificate, passphrase_refused,
+    receive_key_message, send_key_message,
+};
+use crate::remotepassphrase::{Passphrase, KEY_LEN, PASSPHRASE_ACCEPTED};
 use crate::remotewire::{send_frame_bytes, send_framed, FramedRead, MAX_WIRE_BODY};
 use crate::remotewtfec::{shard_frame, PathCounts, PathLoss, ShardAssembly};
 use crate::remotewttrack::{
@@ -81,7 +81,7 @@ use crate::remotewttrack::{
 };
 use crate::remotewtvideo::{NextPacket, PacketOrder, PacketReorder, VideoMode, KEYFRAME_REQUEST};
 use crate::remotewtws::{TlsWebSocket, WsLink, WEBSOCKET_SCHEME};
-use crate::textencoding::{hex_decode, hex_encode};
+use crate::textencoding::hex_encode;
 
 /// Any WebTransport / QUIC / TLS failure ends the session.
 pub(crate) fn wt_err<E>(_: E) -> G2gError {
@@ -805,29 +805,6 @@ fn transport_config(congestion: &str) -> Arc<quinn::TransportConfig> {
     Arc::new(transport)
 }
 
-pub(crate) fn client_tls(hashes: Vec<Vec<u8>>) -> Result<rustls::ClientConfig, G2gError> {
-    let provider = crypto::default_provider();
-    let builder = rustls::ClientConfig::builder_with_provider(provider.clone())
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .map_err(wt_err)?;
-    let tls = if hashes.is_empty() {
-        let mut roots = rustls::RootCertStore::empty();
-        for cert in rustls_native_certs::load_native_certs().certs {
-            roots.add(cert).map_err(wt_err)?;
-        }
-        builder.with_root_certificates(roots).with_no_client_auth()
-    } else {
-        builder
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(ServerCertificates {
-                provider,
-                accepted: AcceptedCertificates::Pinned(hashes),
-            }))
-            .with_no_client_auth()
-    };
-    Ok(tls)
-}
-
 async fn dial_raw(url: &url::Url, hashes: &str, congestion: &str) -> Result<Session, G2gError> {
     let host = url_host(url)?;
     let port = url.port().ok_or(G2gError::NotConfigured)?;
@@ -900,7 +877,7 @@ pub(crate) fn listen_with_fallback(
     key: PrivateKeyDer<'static>,
     congestion: &str,
 ) -> Result<Listeners, G2gError> {
-    let tls = crate::remotewtws::server_tls(chain.clone(), key.clone_key())?;
+    let tls = crate::remotecertificate::server_tls(chain.clone(), key.clone_key())?;
     let attempts = if bind.port() == 0 {
         SAME_PORT_ATTEMPTS
     } else {
@@ -943,22 +920,6 @@ pub(crate) async fn accept_either(listeners: &Listeners) -> Result<Connected, G2
     }
 }
 
-const PASSPHRASE_ACCEPTED: u8 = 1;
-
-fn passphrase_refused() -> G2gError {
-    G2gError::Network(NetworkFailure::Connect)
-}
-
-fn check_key(passphrase: &Passphrase, sent: &[u8]) -> Result<(), G2gError> {
-    if bool::from(subtle::ConstantTimeEq::ct_eq(
-        passphrase.key.as_slice(),
-        sent,
-    )) {
-        return Ok(());
-    }
-    Err(passphrase_refused())
-}
-
 async fn send_key(connected: &mut Connected, passphrase: &Passphrase) -> Result<(), G2gError> {
     match connected {
         Connected::Quic(session) => {
@@ -971,20 +932,14 @@ async fn send_key(connected: &mut Connected, passphrase: &Passphrase) -> Result<
             }
             Ok(())
         }
-        Connected::WebSocket(websocket) => {
-            websocket
-                .send(Message::Binary(passphrase.key.to_vec()))
-                .await
-                .map_err(wt_err)?;
-            match websocket.next().await {
-                Some(Ok(Message::Binary(reply))) if reply == [PASSPHRASE_ACCEPTED] => Ok(()),
-                _ => Err(passphrase_refused()),
-            }
-        }
+        Connected::WebSocket(websocket) => send_key_message(websocket, passphrase).await,
     }
 }
 
-async fn receive_key(connected: &mut Connected, passphrase: &Passphrase) -> Result<(), G2gError> {
+pub(crate) async fn receive_key(
+    connected: &mut Connected,
+    passphrase: &Passphrase,
+) -> Result<(), G2gError> {
     match connected {
         Connected::Quic(session) => {
             let (mut tx, mut rx) = session.accept_bi().await.map_err(wt_err)?;
@@ -994,17 +949,7 @@ async fn receive_key(connected: &mut Connected, passphrase: &Passphrase) -> Resu
             tx.write_all(&[PASSPHRASE_ACCEPTED]).await.map_err(wt_err)?;
             tx.finish().map_err(wt_err)
         }
-        Connected::WebSocket(websocket) => {
-            let key = match websocket.next().await {
-                Some(Ok(Message::Binary(key))) => key,
-                _ => return Err(passphrase_refused()),
-            };
-            check_key(passphrase, &key)?;
-            websocket
-                .send(Message::Binary(vec![PASSPHRASE_ACCEPTED]))
-                .await
-                .map_err(wt_err)
-        }
+        Connected::WebSocket(websocket) => receive_key_message(websocket, passphrase).await,
     }
 }
 
@@ -1015,52 +960,7 @@ pub(crate) async fn prove_passphrase(
     let Some(passphrase) = passphrase else {
         return Ok(());
     };
-    // the dial already checked the server certificate, so only the right peer receives the key
-    match tokio::time::timeout(HANDSHAKE_TIMEOUT, send_key(connected, passphrase)).await {
-        Ok(Ok(())) => Ok(()),
-        Ok(Err(_)) => {
-            g2g_error!(
-                Target::category(LOG_CATEGORY),
-                "the listener refused the passphrase"
-            );
-            Err(passphrase_refused())
-        }
-        Err(_) => {
-            g2g_error!(
-                Target::category(LOG_CATEGORY),
-                "the listener did not answer the passphrase"
-            );
-            Err(passphrase_refused())
-        }
-    }
-}
-
-pub(crate) async fn accept_with_passphrase<Accept, Accepted>(
-    passphrase: Option<&Passphrase>,
-    mut accept: Accept,
-) -> Result<Connected, G2gError>
-where
-    Accept: FnMut() -> Accepted,
-    Accepted: Future<Output = Result<Connected, G2gError>>,
-{
-    loop {
-        let mut connected = accept().await?;
-        let Some(passphrase) = passphrase else {
-            return Ok(connected);
-        };
-        match tokio::time::timeout(HANDSHAKE_TIMEOUT, receive_key(&mut connected, passphrase)).await
-        {
-            Ok(Ok(())) => return Ok(connected),
-            Ok(Err(_)) => g2g_warn!(
-                Target::category(LOG_CATEGORY),
-                "dropped a peer that sent the wrong passphrase"
-            ),
-            Err(_) => g2g_warn!(
-                Target::category(LOG_CATEGORY),
-                "dropped a peer that sent no passphrase"
-            ),
-        }
-    }
+    crate::remotecertificate::prove_passphrase(send_key(connected, passphrase)).await
 }
 
 async fn dial_websocket(
@@ -1166,18 +1066,6 @@ pub(crate) async fn dial(
     client.connect(request).await.map_err(wt_err)
 }
 
-pub(crate) const CERTIFICATE_PROP: PropertySpec = PropertySpec::new(
-    "certificate",
-    PropKind::Str,
-    "path to the TLS certificate chain (PEM) the listening side presents",
-);
-
-pub(crate) const PRIVATE_KEY_PROP: PropertySpec = PropertySpec::new(
-    "private-key",
-    PropKind::Str,
-    "path to the TLS private key (PEM) for `certificate`",
-);
-
 /// The `congestion-control` spec, shared by the WebTransport client and server
 /// elements (`web-transport-quinn` takes the same choice on both builders).
 pub(crate) const CONGESTION_PROP: PropertySpec = PropertySpec::new(
@@ -1213,35 +1101,6 @@ pub(crate) fn set_congestion(target: &mut String, value: &PropValue) -> Result<(
     congestion(nick).ok_or(PropError::Value)?;
     *target = nick.to_string();
     Ok(())
-}
-
-/// Load a PEM certificate chain and its private key from file paths (the
-/// `certificate` / `private-key` properties). QUIC is always TLS, so a
-/// WebTransport server cannot start without them.
-pub(crate) fn load_certificate(
-    cert: &str,
-    key: &str,
-) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>), G2gError> {
-    if cert.is_empty() || key.is_empty() {
-        return Err(G2gError::NotConfigured);
-    }
-    let cert = std::fs::read(cert).map_err(wt_err)?;
-    let key = std::fs::read(key).map_err(wt_err)?;
-    parse_certificate(&cert, &key)
-}
-
-pub(crate) fn parse_certificate(
-    cert: &[u8],
-    key: &[u8],
-) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>), G2gError> {
-    let chain: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(cert)
-        .collect::<Result<_, _>>()
-        .map_err(wt_err)?;
-    if chain.is_empty() {
-        return Err(G2gError::NotConfigured);
-    }
-    let key = PrivateKeyDer::from_pem_slice(key).map_err(wt_err)?;
-    Ok((chain, key))
 }
 
 #[derive(Clone)]
@@ -1292,27 +1151,6 @@ pub fn certificate_from_pem(
     })
 }
 
-/// Parse a comma-separated list of hex SHA-256 certificate digests (the browser
-/// WebTransport API's `serverCertificateHashes`, for a self-signed or short-lived
-/// certificate no system root covers). Empty means "use the system roots".
-pub(crate) fn parse_cert_hashes(spec: &str) -> Result<Vec<Vec<u8>>, G2gError> {
-    let mut out = Vec::new();
-    for item in spec.split(',') {
-        let item = item.trim();
-        if item.is_empty() {
-            continue;
-        }
-        let bytes = hex_decode(&item.replace(':', "")).ok_or(G2gError::NotConfigured)?;
-        // A SHA-256 digest and nothing else: the verifier compares raw bytes, so
-        // a wrong-length entry would silently never match.
-        if bytes.len() != 32 {
-            return Err(G2gError::NotConfigured);
-        }
-        out.push(bytes);
-    }
-    Ok(out)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1346,23 +1184,5 @@ mod tests {
             bind_address("quic://127.0.0.1"),
             Err(G2gError::NotConfigured)
         );
-    }
-
-    #[test]
-    fn cert_hashes_parse_and_reject_malformed() {
-        let one = "aa".repeat(32);
-        let parsed = parse_cert_hashes(&one).expect("one digest");
-        assert_eq!(parsed.len(), 1);
-        assert_eq!(parsed[0].len(), 32);
-        assert_eq!(parsed[0][0], 0xaa);
-
-        let two = alloc::format!("{one},{one}");
-        assert_eq!(parse_cert_hashes(&two).expect("two digests").len(), 2);
-        assert!(parse_cert_hashes("")
-            .expect("empty is system roots")
-            .is_empty());
-        // Too short (a truncated digest would never match) and non-hex.
-        assert!(parse_cert_hashes("aabb").is_err());
-        assert!(parse_cert_hashes(&"zz".repeat(32)).is_err());
     }
 }

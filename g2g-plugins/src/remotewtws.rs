@@ -2,24 +2,19 @@
 //
 // SPDX-License-Identifier: MPL-2.0
 
-use alloc::string::ToString;
 use alloc::sync::Arc;
-use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
-use std::net::SocketAddr;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
-use tokio_rustls::{TlsAcceptor, TlsConnector};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::WebSocketStream;
 use web_transport_quinn::quinn::rustls;
-use web_transport_quinn::quinn::rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 
 use g2g_core::g2g_warn;
 use g2g_core::log::Target;
@@ -28,6 +23,7 @@ use g2g_core::{G2gError, NetworkFailure, PipelinePacket};
 
 use crate::abortondrop::AbortOnDrop;
 use crate::datachannel::{DataChannelTransportEnds, MAX_MESSAGE_SIZE};
+use crate::remotecertificate::{accept_tls, dial_tls};
 use crate::remotewire::map_wire;
 use crate::remotewtio::{wt_err, SharedDataChannel};
 use crate::remotewttrack::{deliver_track_packet, SharedTrackOutgoing, TrackArrival};
@@ -39,66 +35,32 @@ const MESSAGE_TAG: u8 = 1;
 const KEYFRAME_REQUEST_TAG: u8 = 2;
 const TRACK_TAG: u8 = 3;
 
-const HTTP_1_1_ALPN: &[u8] = b"http/1.1";
 const QUEUED_VIDEO_PACKETS: usize = 1;
 const RECEIVED_VIDEO_PACKETS: usize = 2;
 
 pub(crate) type TlsWebSocket<S> = WebSocketStream<tokio_rustls::TlsStream<S>>;
-
-pub(crate) fn server_tls(
-    chain: Vec<CertificateDer<'static>>,
-    key: PrivateKeyDer<'static>,
-) -> Result<Arc<rustls::ServerConfig>, G2gError> {
-    let mut tls = rustls::ServerConfig::builder_with_provider(
-        web_transport_quinn::crypto::default_provider(),
-    )
-    .with_protocol_versions(&[&rustls::version::TLS13])
-    .map_err(wt_err)?
-    .with_no_client_auth()
-    .with_single_cert(chain, key)
-    .map_err(wt_err)?;
-    tls.alpn_protocols = vec![HTTP_1_1_ALPN.to_vec()];
-    Ok(Arc::new(tls))
-}
 
 pub(crate) async fn accept(
     listener: &TcpListener,
     tls: &Arc<rustls::ServerConfig>,
 ) -> Result<TlsWebSocket<TcpStream>, G2gError> {
     let (tcp, _) = listener.accept().await.map_err(wt_err)?;
-    tcp.set_nodelay(true).map_err(wt_err)?;
-    let tls_stream = TlsAcceptor::from(tls.clone())
-        .accept(tcp)
-        .await
-        .map_err(wt_err)?;
-    tokio_tungstenite::accept_async(tokio_rustls::TlsStream::Server(tls_stream))
+    let stream = accept_tls(tcp, tls).await?;
+    tokio_tungstenite::accept_async(stream)
         .await
         .map_err(wt_err)
 }
 
 pub(crate) async fn dial(
     url: &url::Url,
-    mut tls: rustls::ClientConfig,
+    tls: rustls::ClientConfig,
 ) -> Result<TlsWebSocket<TcpStream>, G2gError> {
     let host = crate::remotewtio::url_host(url)?;
     let port = url.port().ok_or(G2gError::NotConfigured)?;
-    let address: SocketAddr = tokio::net::lookup_host((host, port))
-        .await
-        .map_err(wt_err)?
-        .next()
-        .ok_or(G2gError::Network(NetworkFailure::Connect))?;
-    let tcp = TcpStream::connect(address).await.map_err(wt_err)?;
-    tcp.set_nodelay(true).map_err(wt_err)?;
-    tls.alpn_protocols = vec![HTTP_1_1_ALPN.to_vec()];
-    let server_name = ServerName::try_from(host.to_string()).map_err(wt_err)?;
-    let tls_stream = TlsConnector::from(Arc::new(tls))
-        .connect(server_name, tcp)
+    let stream = dial_tls(host, port, tls).await?;
+    let (websocket, _) = tokio_tungstenite::client_async(url.as_str(), stream)
         .await
         .map_err(wt_err)?;
-    let (websocket, _) =
-        tokio_tungstenite::client_async(url.as_str(), tokio_rustls::TlsStream::Client(tls_stream))
-            .await
-            .map_err(wt_err)?;
     Ok(websocket)
 }
 

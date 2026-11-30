@@ -59,6 +59,9 @@ use g2g_core::{
 use crate::datachannel::{data_channel, DataChannelEnds};
 use crate::packetclient::PacketClient;
 use crate::packetclient::TransportFuture;
+use crate::remotecertificate::{
+    accept_with_passphrase, CERTIFICATE_PROP, CERT_HASHES_PROP, PRIVATE_KEY_PROP,
+};
 use crate::remoteclient::{PacketSink, RemoteClient};
 use crate::remotepassphrase::{self, Passphrase};
 use crate::remotewtio::{
@@ -185,11 +188,11 @@ impl WtClient {
     fn listeners(&mut self) -> Result<&Listeners, G2gError> {
         if self.listeners.is_none() {
             let (chain, key) = match &self.self_signed {
-                Some(certificate) => remotewtio::parse_certificate(
+                Some(certificate) => crate::remotecertificate::parse_certificate(
                     certificate.certificate_pem.as_bytes(),
                     certificate.private_key_pem.as_bytes(),
                 )?,
-                None => remotewtio::load_certificate(&self.cert, &self.key)?,
+                None => crate::remotecertificate::load_certificate(&self.cert, &self.key)?,
             };
             let bind = remotewtio::bind_address(&self.url)?;
             remotepassphrase::check_listener(bind, self.passphrase.as_ref())?;
@@ -282,12 +285,6 @@ const QUINN_SEND_WINDOW: u64 = 10_000_000;
 const DEFAULT_FRAME_TIMEOUT_MS: u64 = 100;
 
 /// The `server-certificate-hashes` spec, shared by the sink and the transform.
-pub(crate) const CERT_HASHES_PROP: PropertySpec = PropertySpec::new(
-    "server-certificate-hashes",
-    PropKind::Str,
-    "accept only server certificates with these SHA-256 digests (hex, comma-separated); empty = system roots",
-);
-
 impl PacketSink for WtClient {
     const NAME: &'static str = "Remote WebTransport sink";
     const DESCRIPTION: &'static str =
@@ -307,8 +304,8 @@ impl PacketSink for WtClient {
         .with_default("caller")
         .with_enum_values("caller | listener"),
         CERT_HASHES_PROP,
-        remotewtio::CERTIFICATE_PROP,
-        remotewtio::PRIVATE_KEY_PROP,
+        CERTIFICATE_PROP,
+        PRIVATE_KEY_PROP,
         remotewtio::CONGESTION_PROP,
         PropertySpec::new(
             "reconnect-attempts",
@@ -358,9 +355,11 @@ impl PacketClient for WtClient {
                 }
                 QuicMode::Listener => {
                     let listeners = self.listeners()?;
-                    remotewtio::accept_with_passphrase(passphrase.as_ref(), || {
-                        remotewtio::accept_either(listeners)
-                    })
+                    accept_with_passphrase(
+                        passphrase.as_ref(),
+                        async || remotewtio::accept_either(listeners).await,
+                        remotewtio::receive_key,
+                    )
                     .await?
                 }
             };

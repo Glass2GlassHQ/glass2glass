@@ -27,6 +27,8 @@ const PASSPHRASE_LENGTH: RangeInclusive<usize> = 10..=79;
 const PASSPHRASE_SALT: &[u8] = b"g2g remote passphrase";
 const PASSPHRASE_ROUNDS: u32 = 100_000;
 pub(crate) const KEY_LEN: usize = 32;
+#[cfg(any(feature = "remote-ws", feature = "webtransport"))]
+pub(crate) const PASSPHRASE_ACCEPTED: u8 = 1;
 pub(crate) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone)]

@@ -6,6 +6,7 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M2673: The WebSocket remote listeners serve `wss` from a `certificate` and `private-key` and take the passphrase as the first message, and the WebSocket dialers reach them over `wss://`.
 - M2672: A follower feeding several controlling `ipcpipelinesrc` seeks once per seek instead of once per socket.
 - M2671: `ipcpipelinesink` sends the path latency again when it changes mid-run, and `configure_path_latency` takes a `PathLatency` handle.
 - M2670: The browser `WsWireTransform` runs on the shared remote-transform core and takes `in-flight`.

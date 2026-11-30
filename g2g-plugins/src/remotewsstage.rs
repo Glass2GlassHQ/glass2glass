@@ -47,7 +47,7 @@ use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
 use tokio::sync::Notify;
 use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::{accept_async, WebSocketStream};
+use tokio_tungstenite::WebSocketStream;
 
 use g2g_core::frame::Frame;
 use g2g_core::memory::DomainSet;
@@ -60,10 +60,10 @@ use g2g_core::{
 };
 
 use crate::filesink::io_err;
-use crate::remotepassphrase::Passphrase;
-use crate::remotetcptls::{self, RemoteStream};
+use crate::remotetcptls::RemoteStream;
 use crate::remotewire::map_wire;
-use crate::remotewsio::{bind_addr_of, ws_err};
+pub use crate::remotewsio::WsCredentials;
+use crate::remotewsio::{bind_addr_of, ws_err, WsAcceptor};
 
 type ServeSocket = WebSocketStream<RemoteStream>;
 type ServeWrite = SplitSink<ServeSocket, Message>;
@@ -283,19 +283,29 @@ impl AsyncElement for WireStageSink {
 /// input, fed the client's frames, and one ghost output, whose frames are the
 /// replies. `bind` is the address to listen on (`ws://host:port` or a bare
 /// `host:port`). `meta_only` returns each frame's metadata alone, for a stage
-/// that leaves the pixels alone. A client must prove `passphrase` the way
-/// `remotewstransform` does, and a listener beyond loopback needs one.
+/// that leaves the pixels alone. A client must prove `credentials.passphrase`
+/// the way `remotewstransform` does, and a listener beyond loopback needs one.
+/// With `credentials.certificate` and `credentials.private_key` set, the stage
+/// serves wss from them and takes the passphrase key as the first message.
 pub async fn serve_ws_stage(
     bind: &str,
     stage: Bin<GraphNodeRef<'_>>,
     clock: &impl PipelineClock,
     link_capacity: impl Into<LinkCapacity>,
     meta_only: bool,
-    passphrase: Option<&Passphrase>,
+    credentials: &WsCredentials,
 ) -> Result<RunStats, G2gError> {
     let address = bind_addr_of(bind)?;
     let listener = std::net::TcpListener::bind(address).map_err(io_err)?;
-    serve_ws_stage_on(listener, stage, clock, link_capacity, meta_only, passphrase).await
+    serve_ws_stage_on(
+        listener,
+        stage,
+        clock,
+        link_capacity,
+        meta_only,
+        credentials,
+    )
+    .await
 }
 
 /// As [`serve_ws_stage`], on a listener that is already bound. A client whose
@@ -307,7 +317,7 @@ pub async fn serve_ws_stage_on(
     clock: &impl PipelineClock,
     link_capacity: impl Into<LinkCapacity>,
     meta_only: bool,
-    passphrase: Option<&Passphrase>,
+    credentials: &WsCredentials,
 ) -> Result<RunStats, G2gError> {
     let mut graph = Graph::new();
     let stage = graph.add_bin(stage);
@@ -315,11 +325,10 @@ pub async fn serve_ws_stage_on(
         return Err(G2gError::CapsMismatch);
     }
     let address = listener.local_addr().map_err(io_err)?;
-    let server = remotetcptls::listening_server(address, passphrase)?;
+    let acceptor = WsAcceptor::new(address, credentials)?;
     listener.set_nonblocking(true).map_err(io_err)?;
     let listener = tokio::net::TcpListener::from_std(listener).map_err(io_err)?;
-    let stream = remotetcptls::accept(&listener, server.as_ref()).await?;
-    let socket = accept_async(stream).await.map_err(ws_err)?;
+    let socket = acceptor.accept(&listener).await?;
     let (write, read) = socket.split();
     let ledger = Arc::new(ReplyLedger::default());
     let source = graph.add_source(GraphNodeRef::source(WireStageSrc {
