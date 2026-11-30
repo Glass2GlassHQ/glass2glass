@@ -10,6 +10,14 @@
 //! only the byte transport under it differs.
 
 use g2g_core::wire::WireError;
+
+// 8K RGBA at 16 bits a channel is 265 MB, so a larger claimed length is no frame
+#[cfg(any(
+    feature = "remote",
+    feature = "webtransport",
+    all(unix, feature = "ipcpipeline")
+))]
+pub(crate) const MAX_WIRE_BODY: usize = 512 << 20;
 use g2g_core::{Caps, G2gError, NetworkFailure};
 #[cfg(any(
     feature = "remote",
@@ -182,7 +190,7 @@ mod framed {
             &mut self,
             src: &mut R,
         ) -> Result<Option<PipelinePacket>, G2gError> {
-            match self.recv_bytes(src, usize::MAX).await? {
+            match self.recv_bytes(src, super::MAX_WIRE_BODY).await? {
                 Some(body) => Ok(Some(decode_packet(body).map_err(map_wire)?)),
                 None => Ok(None),
             }
@@ -327,6 +335,28 @@ mod tests {
             Err(G2gError::Network(NetworkFailure::Stream))
         );
         drop(reader);
+        sending.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_packet_length_over_the_wire_cap_fails() {
+        use tokio::io::AsyncWriteExt;
+        let (mut writer, mut reader) = tokio::io::duplex(PIPE_CAPACITY);
+        let claimed = u32::try_from(super::MAX_WIRE_BODY + 1).unwrap();
+        let sending = tokio::spawn(async move {
+            writer.write_all(&claimed.to_le_bytes()).await.unwrap();
+            writer
+        });
+        let mut framed = FramedRead::default();
+        // without the cap the read waits for the claimed bytes forever
+        let refused =
+            tokio::time::timeout(core::time::Duration::from_secs(5), framed.recv(&mut reader))
+                .await
+                .expect("the claimed length fails the read at once");
+        assert_eq!(
+            refused.map(|_| ()),
+            Err(G2gError::Network(NetworkFailure::Stream))
+        );
         sending.await.unwrap();
     }
 }

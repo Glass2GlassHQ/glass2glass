@@ -968,7 +968,9 @@ on the send side and `RemoteSource` on the receive side are generic over a
 transport, and `RemoteTransform<T>` is generic over a `PacketDuplex` transport.
 Each carrier file supplies only what is transport-specific, how a connection is
 dialed or a listener bound and how one packet is written and read, plus its
-element identity and properties.
+element identity and properties. The TCP and WebTransport stream reads refuse a
+packet longer than `remotewire::MAX_WIRE_BODY` (512 MiB) before buffering it,
+so a peer cannot claim a length and fill memory.
 
 ### Reconnection
 

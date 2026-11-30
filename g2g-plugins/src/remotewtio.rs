@@ -74,7 +74,7 @@ use g2g_core::{
 
 use crate::abortondrop::AbortOnDrop;
 use crate::datachannel::{DataChannelTransportEnds, MAX_MESSAGE_SIZE};
-use crate::remotewire::{send_frame_bytes, send_framed, FramedRead};
+use crate::remotewire::{send_frame_bytes, send_framed, FramedRead, MAX_WIRE_BODY};
 use crate::remotewtfec::{shard_frame, PathCounts, PathLoss, ShardAssembly};
 use crate::remotewttrack::{
     deliver_track_packet, SharedTrackOutgoing, TrackArrival, MAIN_STREAM, TRACK_STREAM,
@@ -255,6 +255,7 @@ impl ReceiveOrdering {
     ) -> Result<(), G2gError> {
         match read.map_err(wt_err)? {
             Ok(bytes) => self.insert(&bytes),
+            Err(ReadToEndError::TooLong) => Err(G2gError::Network(NetworkFailure::Stream)),
             // senders reset a frame stream that a newer keyframe replaces
             Err(_) => Ok(()),
         }
@@ -481,10 +482,9 @@ impl QuicStream {
                 ReceiveEvent::Datagram(Err(_)) => self.receiving.datagrams_closed = true,
                 ReceiveEvent::UniStream(Ok(mut stream)) => {
                     self.receiving.ordered = true;
-                    // wire bodies carry their own length checks, the stream end bounds the read
                     self.receiving
                         .reads
-                        .spawn(async move { stream.read_to_end(usize::MAX).await });
+                        .spawn(async move { stream.read_to_end(MAX_WIRE_BODY).await });
                 }
                 ReceiveEvent::UniStream(Err(_)) => self.receiving.uni_closed = true,
                 ReceiveEvent::UniRead(read) => self.receiving.insert_read(read)?,

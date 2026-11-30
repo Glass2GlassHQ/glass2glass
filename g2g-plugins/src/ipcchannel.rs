@@ -23,7 +23,7 @@ use g2g_core::{
 };
 
 use crate::filesink::io_err;
-use crate::remotewire::{map_wire, send_frame_bytes, FramedRead};
+use crate::remotewire::{map_wire, send_frame_bytes, FramedRead, MAX_WIRE_BODY};
 
 const DATA_TAG: u8 = 0;
 const STATE_TAG: u8 = 1;
@@ -90,7 +90,7 @@ impl Default for IpcLimits {
         Self {
             max_width: 16384,
             max_height: 16384,
-            max_packet_size: 512 << 20,
+            max_packet_size: MAX_WIRE_BODY as u32,
             max_message_size: 4096,
             max_control_rate: 200,
         }
