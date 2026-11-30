@@ -170,16 +170,6 @@ libraries installed.
 ## Receive / decode
 
 - **`VulkanVideoDec` residuals.** Run the `vulkanvideo` GPU tests on Intel ANV.
-- **`VulkanVideoDec` conformance residue on RADV.** `WPP_D_ericsson` (64 wide,
-  wavefront parallel processing with dependent slice segments) is refused,
-  because g2g decodes it wrong on RADV while ffmpeg's Vulkan decoder decodes it
-  bit-exact there (md5 f710612103f386c415be3e6300693451). The Std SPS, PPS and
-  picture-info fields Mesa's `get_h265_msg` reads and the slice bitstream match
-  ffmpeg's on a static read, so the difference needs an experiment loop on the
-  RADV device: the Vulkan API dump layer (needs root to install) or an ffmpeg
-  built to print its `StdVideo*` structs, since Mesa 25.3.6's `RADV_DEBUG=dumpibs`
-  prints nothing for video. NVIDIA Turing cannot decode it at all (minimum H.265
-  coded extent 144x144).
 - **Windows GPU decode on D3D12:** `d3d12h265dec` and `d3d12av1dec` on the D3D12
   video decode API, with their DXVA structs sized against `dxva.h`.
   - Move the H.265 and AV1 parsing and reference state out of `vulkanvideo.rs`

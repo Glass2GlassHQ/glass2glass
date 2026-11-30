@@ -1612,7 +1612,10 @@ tool, raised when the parameter sets parse, before the driver sees the stream.
 The sessions are Main and Main 10, so a chroma format other than 4:2:0, a bit
 depth above 10, unequal luma and chroma depths, and SPS or PPS range extension
 or screen content tools are all refused. Wavefront parallel processing on a
-picture one coding tree block wide is refused too. RADV (Rembrandt, pinned with
+picture one coding tree block wide is refused on RADV older than Mesa 26.2.7,
+read from the device's driver ID and version: Mesa 25.3.6 decodes `WPP_D_ericsson`
+wrong, and 26.2.7 decodes its Main and Main 10 streams bit-exact, with g2g's
+decoder unchanged between the two. RADV (Rembrandt, pinned with
 `VK_DRIVER_FILES`) gave 146 of 188 for H.265 and 97 of 135 for H.264 on 2026-10-20.
 
 `ffmpegdec`'s 16 HEVC misses are libavcodec's own: the ffmpeg command line on

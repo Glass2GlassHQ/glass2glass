@@ -6,6 +6,7 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M2681: `vulkanvideodec` decodes one-CTB-wide H.265 wavefront streams, refusing them only on RADV older than Mesa 26.2.7.
 - M2680: retina 0.4.22 and host MSRV 1.96, so `rtspsrc` survives an SDP media line with no format and a clock rate of 0, and plays `vnd.onvif.metadata+gzip` tracks.
 - M2679: The remote sinks and transforms refuse a property missing from their own list instead of accepting one that only the other role applies.
 - M2678: WebSocket remote dials give up after 5 seconds when the server never finishes the handshake.

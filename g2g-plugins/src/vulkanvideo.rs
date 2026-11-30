@@ -126,6 +126,7 @@ pub struct VulkanVideoDecodeCaps {
     pub dpb_and_output_coincide: bool,
     // false means every reference slot of a session must be a layer of one image
     pub separate_reference_images: bool,
+    pub(crate) h265_one_ctb_wide_wavefront_decodes_wrong: bool,
     /// The codec Std header version the driver implements; a video session must
     /// be created with exactly this (name + spec version).
     pub std_header_version: vk::ExtensionProperties,
@@ -171,6 +172,13 @@ pub enum VulkanVideoError {
     /// coding tool this decoder does not implement (interlaced field pictures,
     /// slice groups, SP slices, ...) or the syntax structure that failed to parse.
     StreamRefused(&'static str),
+}
+
+// radv on mesa 25.3.6 decodes JCT-VC WPP_D wrong and 26.2.7 bit-exact, mesa packs its version as major.minor.patch
+const RADV_DECODES_ONE_CTB_WIDE_WAVEFRONT: u32 = vk::make_api_version(0, 26, 2, 7);
+
+fn h265_one_ctb_wide_wavefront_decodes_wrong(driver_id: vk::DriverId, driver_version: u32) -> bool {
+    driver_id == vk::DriverId::MESA_RADV && driver_version < RADV_DECODES_ONE_CTB_WIDE_WAVEFRONT
 }
 
 /// Probe whether `codec` can be hardware-decoded on the default Vulkan adapter,
@@ -361,6 +369,14 @@ pub unsafe fn probe_physical_device(
         .flags
         .contains(vk::VideoDecodeCapabilityFlagsKHR::DPB_AND_OUTPUT_COINCIDE);
 
+    let mut driver = vk::PhysicalDeviceDriverProperties::default();
+    let mut properties = vk::PhysicalDeviceProperties2::default().push_next(&mut driver);
+    // SAFETY: `phys` is enumerated from `raw_instance`, and `properties` chains a live `driver`
+    unsafe { raw_instance.get_physical_device_properties2(phys, &mut properties) };
+    let driver_version = properties.properties.driver_version;
+    let h265_one_ctb_wide_wavefront_decodes_wrong =
+        h265_one_ctb_wide_wavefront_decodes_wrong(driver.driver_id, driver_version);
+
     Ok(VulkanVideoDecodeCaps {
         decode_queue_family,
         min_coded_extent,
@@ -372,6 +388,7 @@ pub unsafe fn probe_physical_device(
         picture_access_granularity,
         dpb_and_output_coincide,
         separate_reference_images,
+        h265_one_ctb_wide_wavefront_decodes_wrong,
         std_header_version,
     })
 }
@@ -1187,12 +1204,6 @@ impl H265ParameterSetTable {
             .vps
             .get(&sps.sps_video_parameter_set_id)
             .ok_or(MISSING_H265_PARAMETER_SET)?;
-        // decodes wrong here (JCT-VC WPP_D), so it is refused
-        if pps.entropy_coding_sync_enabled_flag == 1 && sps.picture_width_in_ctbs() == 1 {
-            return Err(VulkanVideoError::StreamRefused(
-                "H.265 wavefront parallel processing on a picture one coding tree block wide is not supported",
-            ));
-        }
         Ok(H265ParameterSets {
             vps: vps.clone(),
             sps: sps.clone(),
@@ -9502,6 +9513,7 @@ impl VulkanVideoDevice {
             profile,
             refs: alloc::vec![None; num_slots],
             session_shape: ps.sps.session_shape(),
+            refuses_one_ctb_wide_wavefront: self.caps.h265_one_ctb_wide_wavefront_decodes_wrong,
             parsed_sets: H265ParameterSetTable::of(ps),
             session_sets: H265ParameterSetTable::of(ps),
             replaced_parameters: None,
@@ -11516,6 +11528,7 @@ pub struct H265DpbDecoder {
     refs: alloc::vec::Vec<Option<H265RefPic>>,
     /// The SPS shape the session and DPB were built for.
     session_shape: H265SessionShape,
+    refuses_one_ctb_wide_wavefront: bool,
     /// The newest parameter set of each id seen in the stream, which slices are
     /// parsed against.
     parsed_sets: H265ParameterSetTable,
@@ -11798,6 +11811,13 @@ impl H265DpbDecoder {
             let sets = self
                 .parsed_sets
                 .active(h265_slice_pic_parameter_set_id(nal)?)?;
+            let one_ctb_wide_wavefront = sets.pps.entropy_coding_sync_enabled_flag == 1
+                && sets.sps.picture_width_in_ctbs() == 1;
+            if one_ctb_wide_wavefront && self.refuses_one_ctb_wide_wavefront {
+                return Err(VulkanVideoError::StreamRefused(
+                    "H.265 wavefront parallel processing on a picture one coding tree block wide decodes wrong on RADV before Mesa 26.2.7",
+                ));
+            }
             let header = parse_h265_slice_header(nal, &sets.sps, &sets.pps)
                 .ok_or(MALFORMED_H265_SLICE_HEADER)?;
             if header.first_slice_segment_in_pic_flag {
@@ -15795,6 +15815,32 @@ mod tests {
     use crate::annexb::BitWriter;
     use crate::h264dpb::{h264_field_order_counts, H264PictureOrder};
     use crate::h264parse::H264_SLICE_TYPE_SI;
+
+    #[test]
+    fn only_radv_before_mesa_26_2_7_refuses_one_ctb_wide_wavefronts() {
+        let mesa = |major, minor, patch| vk::make_api_version(0, major, minor, patch);
+        let radv = vk::DriverId::MESA_RADV;
+        assert!(h265_one_ctb_wide_wavefront_decodes_wrong(
+            radv,
+            mesa(25, 3, 6)
+        ));
+        assert!(h265_one_ctb_wide_wavefront_decodes_wrong(
+            radv,
+            mesa(26, 2, 6)
+        ));
+        assert!(!h265_one_ctb_wide_wavefront_decodes_wrong(
+            radv,
+            mesa(26, 2, 7)
+        ));
+        assert!(!h265_one_ctb_wide_wavefront_decodes_wrong(
+            radv,
+            mesa(27, 0, 0)
+        ));
+        assert!(!h265_one_ctb_wide_wavefront_decodes_wrong(
+            vk::DriverId::INTEL_OPEN_SOURCE_MESA,
+            mesa(25, 3, 6)
+        ));
+    }
 
     #[test]
     fn autoplug_compares_h264_at_its_macroblock_coded_size() {
