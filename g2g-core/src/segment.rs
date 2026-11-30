@@ -86,6 +86,7 @@ impl SeekFlags {
         self.0
     }
 
+    #[cfg(feature = "alloc")]
     pub(crate) fn from_known_bits(bits: u32) -> Option<SeekFlags> {
         let known = (1 << 7) - 1;
         (bits & !known == 0).then_some(SeekFlags(bits))

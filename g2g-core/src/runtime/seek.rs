@@ -860,6 +860,7 @@ mod tests {
         assert_eq!(c.take_seek(Ok), None);
     }
 
+    #[cfg(feature = "std")]
     #[test]
     fn a_deferred_seek_counts_as_requested_until_it_is_answered() {
         let c = SeekController::new();
