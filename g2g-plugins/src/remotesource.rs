@@ -73,7 +73,10 @@ pub trait PacketTransport: Default + Send + Sync + 'static {
     fn listen_addr(listener: &Self::Listener) -> Option<SocketAddr>;
     /// Accept one client on `listener`, perform any handshake, read the leading
     /// `CapsChanged`, and return the live connection plus the discovered caps.
-    fn accept(listener: &mut Self::Listener) -> TransportFuture<'_, (Self::Conn, Caps)>;
+    fn accept<'a>(
+        &'a self,
+        listener: &'a mut Self::Listener,
+    ) -> TransportFuture<'a, (Self::Conn, Caps)>;
     /// Read the next decoded packet, or `Ok(None)` on a clean close at a message
     /// boundary (the stream's natural end).
     fn recv(conn: &mut Self::Conn) -> TransportFuture<'_, Option<PipelinePacket>>;
@@ -206,7 +209,7 @@ impl<T: PacketTransport> RemoteSource<T> {
         const REPLACEMENT_RETRY_DELAY: Duration = Duration::from_secs(1);
         let listener = self.listener.as_mut().ok_or(G2gError::NotConfigured)?;
         loop {
-            match T::accept(listener).await {
+            match self.transport.accept(listener).await {
                 Ok(accepted) => return Ok(accepted),
                 Err(e) => {
                     g2g_warn!(
@@ -250,7 +253,9 @@ impl<T: PacketTransport> RemoteSource<T> {
         // Keep the listener after the accept so a dropped client can be replaced
         // (keep_listening).
         let listener = self.listener.as_mut().ok_or(G2gError::NotConfigured)?;
-        let (conn, caps) = T::accept(listener)
+        let (conn, caps) = self
+            .transport
+            .accept(listener)
             .await
             .map_err(G2gError::during_connect)?;
         self.conn = Some(conn);

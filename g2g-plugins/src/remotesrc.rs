@@ -23,9 +23,10 @@ use alloc::boxed::Box;
 
 use std::net::{SocketAddr, TcpListener as StdTcpListener};
 
-use g2g_core::{Caps, PipelinePacket, PropKind, PropertySpec};
+use g2g_core::{Caps, PipelinePacket, PropError, PropKind, PropValue, PropertySpec};
 
 use crate::filesink::io_err;
+use crate::remotepassphrase::{self, Passphrase, PassphraseServer, RemoteStream};
 use crate::remotesource::{listen_tcp, PacketTransport, RemoteSource, TransportFuture};
 use crate::remotewire::leading_caps;
 use crate::remotewire::FramedRead;
@@ -37,13 +38,16 @@ pub type RemoteSrc = RemoteSource<TcpTransport>;
 // the reader keeps its buffer across packets
 #[derive(Debug)]
 pub struct TcpConnection {
-    stream: tokio::net::TcpStream,
+    stream: RemoteStream,
     reader: FramedRead,
 }
 
 /// TCP transport for [`RemoteSource`].
 #[derive(Debug, Default)]
-pub struct TcpTransport;
+pub struct TcpTransport {
+    passphrase: Option<Passphrase>,
+    server: Option<PassphraseServer>,
+}
 
 impl PacketTransport for TcpTransport {
     type Conn = TcpConnection;
@@ -66,6 +70,7 @@ impl PacketTransport for TcpTransport {
             "accept a replacement client when one drops without Eos",
         )
         .with_default("false"),
+        remotepassphrase::PASSPHRASE_PROP,
     ];
 
     fn listen(
@@ -73,17 +78,34 @@ impl PacketTransport for TcpTransport {
         bind: SocketAddr,
         adopt: Option<StdTcpListener>,
     ) -> TransportFuture<'_, Self::Listener> {
-        Box::pin(async move { listen_tcp(bind, adopt).await })
+        Box::pin(async move {
+            remotepassphrase::check_listener(bind, self.passphrase.as_ref())?;
+            self.server = self
+                .passphrase
+                .clone()
+                .map(PassphraseServer::new)
+                .transpose()?;
+            listen_tcp(bind, adopt).await
+        })
     }
 
     fn listen_addr(listener: &Self::Listener) -> Option<SocketAddr> {
         listener.local_addr().ok()
     }
 
-    fn accept(listener: &mut Self::Listener) -> TransportFuture<'_, (Self::Conn, Caps)> {
+    fn accept<'a>(
+        &'a self,
+        listener: &'a mut Self::Listener,
+    ) -> TransportFuture<'a, (Self::Conn, Caps)> {
         Box::pin(async move {
-            let (stream, _peer) = listener.accept().await.map_err(io_err)?;
-            stream.set_nodelay(true).map_err(io_err)?;
+            let stream = match &self.server {
+                Some(server) => server.accept(listener).await?,
+                None => {
+                    let (stream, _peer) = listener.accept().await.map_err(io_err)?;
+                    stream.set_nodelay(true).map_err(io_err)?;
+                    RemoteStream::Plain(stream)
+                }
+            };
             let mut conn = TcpConnection {
                 stream,
                 reader: FramedRead::default(),
@@ -95,5 +117,17 @@ impl PacketTransport for TcpTransport {
 
     fn recv(conn: &mut Self::Conn) -> TransportFuture<'_, Option<PipelinePacket>> {
         Box::pin(async move { conn.reader.recv(&mut conn.stream).await })
+    }
+
+    fn set_transport_prop(
+        &mut self,
+        name: &str,
+        value: &PropValue,
+    ) -> Option<Result<(), PropError>> {
+        remotepassphrase::set_passphrase(&mut self.passphrase, name, value)
+    }
+
+    fn get_transport_prop(&self, name: &str) -> Option<PropValue> {
+        remotepassphrase::get_passphrase(&self.passphrase, name)
     }
 }

@@ -87,7 +87,10 @@ impl PacketTransport for WsTransport {
         listener.local_addr().ok()
     }
 
-    fn accept(listener: &mut Self::Listener) -> TransportFuture<'_, (Self::Conn, Caps)> {
+    fn accept<'a>(
+        &'a self,
+        listener: &'a mut Self::Listener,
+    ) -> TransportFuture<'a, (Self::Conn, Caps)> {
         Box::pin(async move {
             let (tcp, _peer) = listener.accept().await.map_err(io_err)?;
             let mut socket = accept_async(tcp).await.map_err(crate::remotewsio::ws_err)?;

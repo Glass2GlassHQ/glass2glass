@@ -284,7 +284,10 @@ impl PacketTransport for WtTransport {
         }
     }
 
-    fn accept(listener: &mut Self::Listener) -> TransportFuture<'_, (Self::Conn, Caps)> {
+    fn accept<'a>(
+        &'a self,
+        listener: &'a mut Self::Listener,
+    ) -> TransportFuture<'a, (Self::Conn, Caps)> {
         Box::pin(async move {
             let connected = match &listener.kind {
                 ListenerKind::Bound(endpoint) => {

@@ -299,7 +299,10 @@ impl PacketTransport for TrackTransport {
         None
     }
 
-    fn accept(listener: &mut Self::Listener) -> TransportFuture<'_, (Self::Conn, Caps)> {
+    fn accept<'a>(
+        &'a self,
+        listener: &'a mut Self::Listener,
+    ) -> TransportFuture<'a, (Self::Conn, Caps)> {
         Box::pin(async move {
             let mut incoming = listener.incoming.take().ok_or(G2gError::NotConfigured)?;
             let caps = leading_caps(incoming.recv().await.map(|arrival| arrival.packet))?;

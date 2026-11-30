@@ -53,10 +53,6 @@ use web_transport_quinn::quinn::crypto::rustls::{
     HandshakeData, QuicClientConfig, QuicServerConfig,
 };
 use web_transport_quinn::quinn::rustls;
-use web_transport_quinn::quinn::rustls::client::danger::{
-    HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier,
-};
-use web_transport_quinn::quinn::rustls::pki_types::{ServerName, UnixTime};
 use web_transport_quinn::quinn::{self, Connection, Endpoint};
 use web_transport_quinn::{
     crypto, ClientBuilder, CongestionControl, ReadToEndError, RecvStream, Request, SendStream,
@@ -74,6 +70,7 @@ use g2g_core::{
 
 use crate::abortondrop::AbortOnDrop;
 use crate::datachannel::{DataChannelTransportEnds, MAX_MESSAGE_SIZE};
+use crate::remotetls::{AcceptedCertificates, ServerCertificates};
 use crate::remotewire::{send_frame_bytes, send_framed, FramedRead, MAX_WIRE_BODY};
 use crate::remotewtfec::{shard_frame, PathCounts, PathLoss, ShardAssembly};
 use crate::remotewttrack::{
@@ -805,69 +802,6 @@ fn transport_config(congestion: &str) -> Arc<quinn::TransportConfig> {
     Arc::new(transport)
 }
 
-#[derive(Debug)]
-struct PinnedCertificates {
-    provider: crypto::Provider,
-    hashes: Vec<Vec<u8>>,
-}
-
-impl ServerCertVerifier for PinnedCertificates {
-    fn verify_server_cert(
-        &self,
-        end_entity: &CertificateDer<'_>,
-        _intermediates: &[CertificateDer<'_>],
-        _server_name: &ServerName<'_>,
-        _ocsp_response: &[u8],
-        _now: UnixTime,
-    ) -> Result<ServerCertVerified, rustls::Error> {
-        let hash = crypto::sha256(&self.provider, end_entity);
-        if self
-            .hashes
-            .iter()
-            .any(|pinned| pinned.as_slice() == hash.as_ref())
-        {
-            return Ok(ServerCertVerified::assertion());
-        }
-        Err(rustls::Error::InvalidCertificate(
-            rustls::CertificateError::UnknownIssuer,
-        ))
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        signature: &rustls::DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls12_signature(
-            message,
-            cert,
-            signature,
-            &self.provider.signature_verification_algorithms,
-        )
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        signature: &rustls::DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls13_signature(
-            message,
-            cert,
-            signature,
-            &self.provider.signature_verification_algorithms,
-        )
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        self.provider
-            .signature_verification_algorithms
-            .supported_schemes()
-    }
-}
-
 pub(crate) fn client_tls(hashes: Vec<Vec<u8>>) -> Result<rustls::ClientConfig, G2gError> {
     let provider = crypto::default_provider();
     let builder = rustls::ClientConfig::builder_with_provider(provider.clone())
@@ -882,7 +816,10 @@ pub(crate) fn client_tls(hashes: Vec<Vec<u8>>) -> Result<rustls::ClientConfig, G
     } else {
         builder
             .dangerous()
-            .with_custom_certificate_verifier(Arc::new(PinnedCertificates { provider, hashes }))
+            .with_custom_certificate_verifier(Arc::new(ServerCertificates {
+                provider,
+                accepted: AcceptedCertificates::Pinned(hashes),
+            }))
             .with_no_client_auth()
     };
     Ok(tls)

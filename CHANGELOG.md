@@ -6,6 +6,7 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M2667: `remotesrc` and `remotesink` take a `passphrase` that runs the link over TLS, and `remotesrc` refuses to listen beyond loopback without one.
 - M2666: CI runs the ipcpipeline tests on macOS.
 - M2665: Tests cover an ipcpipeline controller with several followers and a follower with several ipc elements.
 - M2664: An ipcpipeline follower sends its bus messages, position and duration to the controlling process.

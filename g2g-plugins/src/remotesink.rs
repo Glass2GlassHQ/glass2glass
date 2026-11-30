@@ -51,6 +51,7 @@ use g2g_core::{G2gError, PipelinePacket, PropError, PropKind, PropValue, Propert
 
 use crate::filesink::io_err;
 use crate::remoteclient::{PacketClient, RemoteClient};
+use crate::remotepassphrase::{self, Passphrase, RemoteStream};
 use crate::remotesource::TransportFuture;
 use crate::remotewire::send_framed;
 
@@ -66,6 +67,7 @@ impl RemoteSink {
             dest,
             std_stream: None,
             socket: None,
+            passphrase: None,
         })
     }
 }
@@ -77,7 +79,8 @@ pub struct TcpClient {
     /// Connected synchronously in `configure_pipeline` (no runtime needed) when
     /// reconnect is off; wrapped into the tokio stream lazily on first `connect`.
     std_stream: Option<StdTcpStream>,
-    socket: Option<tokio::net::TcpStream>,
+    socket: Option<RemoteStream>,
+    passphrase: Option<Passphrase>,
 }
 
 impl PacketClient for TcpClient {
@@ -99,6 +102,7 @@ impl PacketClient for TcpClient {
             "retry a failed connect / send up to N times (0 = off)",
         )
         .with_default("0"),
+        remotepassphrase::PASSPHRASE_PROP,
     ];
 
     fn is_connected(&self) -> bool {
@@ -115,7 +119,11 @@ impl PacketClient for TcpClient {
                     .map_err(io_err)?,
             };
             sock.set_nodelay(true).map_err(io_err)?;
-            self.socket = Some(sock);
+            let stream = match &self.passphrase {
+                Some(passphrase) => remotepassphrase::connect(sock, passphrase).await?,
+                None => RemoteStream::Plain(sock),
+            };
+            self.socket = Some(stream);
             Ok(())
         })
     }
@@ -156,9 +164,11 @@ impl PacketClient for TcpClient {
         value: &PropValue,
     ) -> Option<Result<(), PropError>> {
         crate::netprop::set_addr_prop(&mut self.dest, "host", name, value)
+            .or_else(|| remotepassphrase::set_passphrase(&mut self.passphrase, name, value))
     }
 
     fn get_transport_prop(&self, name: &str) -> Option<PropValue> {
         crate::netprop::get_addr_prop(&self.dest, "host", name)
+            .or_else(|| remotepassphrase::get_passphrase(&self.passphrase, name))
     }
 }

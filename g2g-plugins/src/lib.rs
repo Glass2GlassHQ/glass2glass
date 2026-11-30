@@ -1360,6 +1360,11 @@ pub mod dashboard;
 pub mod tui;
 
 #[cfg(feature = "remote")]
+mod remotepassphrase;
+#[cfg(any(feature = "remote", feature = "webtransport"))]
+mod remotetls;
+
+#[cfg(feature = "remote")]
 pub mod remotesink;
 #[cfg(feature = "remote")]
 pub mod remotesrc;

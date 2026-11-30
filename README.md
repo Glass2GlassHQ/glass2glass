@@ -1142,14 +1142,17 @@ Chromium with assertions on the decoded frames. Features:
 
 ```text
 # receiver, started first
-remotesrc address=0.0.0.0 port=9600 ! openh264dec ! autovideosink
+remotesrc address=0.0.0.0 port=9600 passphrase="pick ten or more characters" ! openh264dec ! autovideosink
 # sender
-videotestsrc ! openh264enc ! remotesink host=192.168.1.20 port=9600
+videotestsrc ! openh264enc ! remotesink host=192.168.1.20 port=9600 passphrase="pick ten or more characters"
 ```
 
-The remote sources listen on `127.0.0.1` unless `address` is set. They have no
-authentication, so anything that can reach the port can feed frames into the
-graph: open one to the network only on a network you trust.
+The remote sources listen on `127.0.0.1` unless `address` is set. With a
+`passphrase` on both ends, `remotesrc` and `remotesink` run TLS and each side
+proves it knows the passphrase, so nothing else can feed or read the stream.
+`remotesrc` refuses to listen beyond loopback without one. `remotewssrc` and
+`remotewtsrc` have no passphrase yet, so open them to the network only on a
+network you trust.
 
 `remotesink` sends whatever reaches it, raw frames included, but raw 1080p
 RGBA at 30 fps is about 2 Gbit/s. Encode before the cut and decode after it. In
