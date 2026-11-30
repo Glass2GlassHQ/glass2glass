@@ -717,7 +717,9 @@ derives the key with the native PBKDF2 code compiled to wasm, sends it once the
 socket opens, and waits for the one-byte reply. The browser checks the
 certificate itself, so a `wss://` location needs a certificate it trusts.
 `tools/wasm-demo/headless/run-wireingest.mjs` with `G2G_WIRE_PASSPHRASE` set runs
-`WsWireSrc` against `wire-serve-server` over `wss` in Chromium.
+`WsWireSrc` against `wire-serve-server` over `wss` in Chromium, after checking
+that a wrong passphrase fails, and `run-wireoffload.mjs` does the same for
+`WsWireSink` against `wire-serve-server receive`.
 
 Every TCP, WebSocket and WebTransport listener refuses to listen beyond loopback
 without a passphrase.

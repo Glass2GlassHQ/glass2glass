@@ -1,8 +1,7 @@
-# Native wire-codec server for the browser demo's receive direction: serves a
-# `videotestsrc` pattern to whoever dials in, so a browser `WsWireSrc` has a peer
-# to read. Standalone (own Cargo.lock, excluded from the g2g workspace) so its
+# Native wire-codec peer for the browser demo: serves a `videotestsrc` pattern
+# to a browser `WsWireSrc`, or receives frames from a browser `WsWireSink`. Standalone (own Cargo.lock, excluded from the g2g workspace) so its
 # tokio deps never enter the normal build. Run:
-#   cargo run --release -- [bind_addr] [frames]
+#   cargo run --release -- [receive] [bind_addr] [frames] [certificate private-key passphrase]
 [package]
 name = "wire-serve-server"
 version = "0.1.0"

@@ -168,3 +168,44 @@ async fn a_wss_transform_offloads_to_a_certified_stage() {
     assert_eq!(client.expect("client run").frames_consumed, FRAMES);
     assert_eq!(hosted.expect("host run").frames_consumed, FRAMES);
 }
+
+fn source_on(bind: &str, properties: &[(&str, String)]) -> Graph<GraphNode> {
+    let listener = StdTcpListener::bind(bind).expect("bind");
+    let mut source = RemoteWsSrc::from_listener(listener).expect("adopt the listener");
+    for (name, value) in properties {
+        SourceLoop::set_property(&mut source, name, text(value)).unwrap();
+    }
+    let mut graph = Graph::new();
+    let source = graph.add_source(GraphNode::source(source));
+    let sink = graph.add_sink(GraphNode::element(FakeSink::new()));
+    graph.link(source, sink).unwrap();
+    graph
+}
+
+#[tokio::test]
+async fn a_certificate_without_its_private_key_is_refused() {
+    let certificate = TestCert::generate("m2673-keyless");
+    let keyless = source_on(
+        "127.0.0.1:0",
+        &[
+            ("passphrase", PASSPHRASE.into()),
+            ("certificate", certificate.cert()),
+        ],
+    );
+
+    assert_eq!(run(keyless).await.unwrap_err(), G2gError::NotConfigured);
+}
+
+#[tokio::test]
+async fn a_certified_listener_beyond_loopback_needs_a_passphrase() {
+    let certificate = TestCert::generate("m2673-open");
+    let open = source_on(
+        "0.0.0.0:0",
+        &[
+            ("certificate", certificate.cert()),
+            ("private-key", certificate.key()),
+        ],
+    );
+
+    assert_eq!(run(open).await.unwrap_err(), G2gError::NotConfigured);
+}

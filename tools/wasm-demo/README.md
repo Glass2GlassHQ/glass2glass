@@ -147,7 +147,21 @@ G2G_WIRE_PASSPHRASE="correct horse battery" node headless/run-wireingest.mjs  # 
 ```
 
 With `G2G_WIRE_PASSPHRASE` set, the server presents a throwaway `openssl`
-certificate and Chromium runs with `--ignore-certificate-errors`.
+certificate and Chromium runs with `--ignore-certificate-errors`. A page with a
+wrong passphrase runs first and has to fail without reading a frame.
+
+### Headless test (wire offload to a native peer)
+
+`headless/run-wireoffload.mjs` drives the send direction: `ws-fixture-server`
+streams H.264, the page (`headless/wireoffload.html`) runs
+`WebSocketSrc -> WebCodecsDecode -> WsWireSink`, and
+`wire-serve-server receive` runs `RemoteWsSrc -> FakeSink` until it has taken 20
+decoded frames. Needs `models/bus_640.h264`. Env overrides `G2G_CHROME`,
+`G2G_WS_SERVER_BIN`, `G2G_WIRE_SERVER_BIN`, and `G2G_WIRE_PASSPHRASE` as above.
+
+```sh
+node headless/run-wireoffload.mjs  # -> PASS ...
+```
 
 ### Headless test (remote detect)
 
@@ -176,7 +190,7 @@ G2G_CHROME=/usr/bin/chromium-browser node headless/run-remotedetect.mjs  # -> PA
 | `serve.sh` | `python3 -m http.server` (no special headers) |
 | `fixtures/` | committed tiny deterministic ONNX detector (`tiny-detect.onnx`) + `gen-tiny-detect.py` |
 | `wire-serve-server/` | native `VideoTestSrc -> RemoteWsSink listen=true`: serves the wire stream to a browser `WsWireSrc` |
-| `headless/` | `run-ortdetect.mjs` + `ortdetect.html` (ort-web chain), `run-worker.mjs` + `worker.html` (worker executor), `run-wireingest.mjs` + `wireingest.html` (wire ingest), `run-remotedetect.mjs` + `remotedetect.html` (remote transform) |
+| `headless/` | `run-ortdetect.mjs` + `ortdetect.html` (ort-web chain), `run-worker.mjs` + `worker.html` (worker executor), `run-wireingest.mjs` + `wireingest.html` (wire ingest), `run-wireoffload.mjs` + `wireoffload.html` (wire offload), `run-remotedetect.mjs` + `remotedetect.html` (remote transform) |
 
 ## Notes
 

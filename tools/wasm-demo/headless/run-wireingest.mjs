@@ -21,7 +21,9 @@
 // Env overrides: G2G_CHROME (chrome executable), G2G_WIRE_SERVER_BIN (prebuilt
 // wire-serve-server, else `cargo run`), G2G_HEADFUL=1. G2G_WIRE_PASSPHRASE runs
 // the same check over wss: the server presents a throwaway openssl certificate
-// and the browser sends the passphrase as its first message.
+// and the browser sends the passphrase as its first message. A page with a wrong
+// passphrase goes first and has to fail without a frame, and the server has to
+// accept the right one after it.
 import { createServer } from "node:http";
 import { spawn, execFileSync } from "node:child_process";
 import { readFile, mkdtemp } from "node:fs/promises";
@@ -39,6 +41,7 @@ const FRAMES = 30;
 const TIMEOUT_MS = 60000;
 const PASSPHRASE = process.env.G2G_WIRE_PASSPHRASE;
 const SCHEME = PASSPHRASE ? "wss" : "ws";
+const WRONG_PASSPHRASE = "not the passphrase at all";
 
 const MIME = {
   ".html": "text/html", ".js": "text/javascript", ".mjs": "text/javascript",
@@ -103,6 +106,30 @@ async function startWireServer() {
   });
 }
 
+async function runPage(passphrase) {
+  const page = await browser.newPage();
+  let finished = null, pipelineError = null;
+  page.on("console", (m) => {
+    const t = m.text();
+    if (t.startsWith("g2g[")) log("page:", t);
+    if (t.includes("finished ok")) finished = t;
+    if (t.includes("pipeline error")) pipelineError = t;
+  });
+  page.on("pageerror", (e) => { pipelineError = String(e); });
+
+  const url = `http://127.0.0.1:${HTTP_PORT}/headless/wireingest.html`
+    + `?ws=${encodeURIComponent(`${SCHEME}://127.0.0.1:${WS_PORT}`)}`
+    + (passphrase ? `&passphrase=${encodeURIComponent(passphrase)}` : "");
+  log("navigating", url);
+  await page.goto(url);
+
+  const t0 = Date.now();
+  while (Date.now() - t0 < TIMEOUT_MS && !finished && !pipelineError) {
+    await page.waitForTimeout(200);
+  }
+  return { finished, pipelineError, page };
+}
+
 async function main() {
   if (!existsSync(join(ROOT, "pkg/g2g_web.js"))) fail("pkg/g2g_web.js missing (run build.sh)");
   await startHttp();
@@ -122,28 +149,14 @@ async function main() {
     args: ["--no-sandbox", "--use-gl=angle", "--use-angle=swiftshader",
       ...(PASSPHRASE ? ["--ignore-certificate-errors"] : [])],
   });
-  const page = await browser.newPage();
-  let finished = null, pipelineError = null;
-  page.on("console", (m) => {
-    const t = m.text();
-    if (t.startsWith("g2g[")) log("page:", t);
-    if (t.includes("finished ok")) finished = t;
-    if (t.includes("pipeline error")) pipelineError = t;
-  });
-  page.on("pageerror", (e) => { pipelineError = String(e); });
-
-  const url = `http://127.0.0.1:${HTTP_PORT}/headless/wireingest.html`
-    + `?ws=${encodeURIComponent(`${SCHEME}://127.0.0.1:${WS_PORT}`)}`
-    + (PASSPHRASE ? `&passphrase=${encodeURIComponent(PASSPHRASE)}` : "");
-  log("navigating", url);
-  await page.goto(url);
-
-  const t0 = Date.now();
-  while (Date.now() - t0 < TIMEOUT_MS) {
-    if (pipelineError) fail("pipeline error: " + pipelineError);
-    if (finished) break;
-    await page.waitForTimeout(200);
+  if (PASSPHRASE) {
+    const refused = await runPage(WRONG_PASSPHRASE);
+    if (!refused.pipelineError) fail("a wrong passphrase did not fail the browser chain");
+    if (refused.finished) fail("a wrong passphrase still read the stream: " + refused.finished);
+    log("a wrong passphrase failed the browser chain:", refused.pipelineError);
   }
+  const { finished, pipelineError, page } = await runPage(PASSPHRASE);
+  if (pipelineError) fail("pipeline error: " + pipelineError);
   if (!finished) fail("the browser chain never finished");
 
   // The stats line names the frames the browser consumed: every frame the

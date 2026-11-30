@@ -1,0 +1,20 @@
+<!doctype html>
+<meta charset="utf-8" />
+<title>g2g wire-offload headless test</title>
+<!--
+  Headless test page for the send direction of the distributed-graph primitive.
+  Runs WebSocketSrc -> WebCodecsDecode -> WsWireSink, shipping decoded frames to
+  the native receiver named in the query string. Driven by run-wireoffload.mjs;
+  not part of the interactive demo (index.html).
+-->
+<script type="module">
+  import init, { run_websocket_decode_offload_to_wire } from "../pkg/g2g_web.js";
+  const params = new URLSearchParams(location.search);
+  await init();
+  console.log("g2g[test]: module init ok, wire=" + params.get("wire"));
+  run_websocket_decode_offload_to_wire(
+    params.get("ws"),
+    params.get("wire"),
+    params.get("passphrase") ?? undefined,
+  );
+</script>

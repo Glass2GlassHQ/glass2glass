@@ -6,6 +6,7 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M2676: Headless checks cover `WsWireSink` and a wrong browser passphrase, and tests cover wss listeners given a certificate without its key or without a passphrase.
 - M2675: `spawn_sandboxed_follower` starts an ipcpipeline follower under Landlock, a seccomp filter and optional network namespaces on Linux.
 - M2674: `WsWireSrc`, `WsWireSink` and `WsWireTransform` take a `passphrase` and reach a `wss` WebSocket listener beyond loopback.
 - M2673: The WebSocket remote listeners serve `wss` from a `certificate` and `private-key` and take the passphrase as the first message, and the WebSocket dialers reach them over `wss://`.
