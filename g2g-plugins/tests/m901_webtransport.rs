@@ -901,3 +901,14 @@ fn webtransport_elements_are_registered_for_launch() {
     assert!(reg.make_element("remotewttransform").is_some());
     assert!(reg.make_source("remotewtsrc").is_some());
 }
+
+#[test]
+fn launch_remotewtsrc_listens_on_loopback_only() {
+    let source = g2g_plugins::registry::default_registry()
+        .make_source("remotewtsrc")
+        .expect("registered for launch");
+    assert_eq!(
+        source.get_property("address"),
+        Some(g2g_core::PropValue::Str("127.0.0.1".into()))
+    );
+}

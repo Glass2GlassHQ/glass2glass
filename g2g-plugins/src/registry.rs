@@ -3854,7 +3854,7 @@ fn register_feature_gated(reg: &mut Registry) {
             colorimetry: g2g_core::Colorimetry::UNKNOWN,
             pixel_aspect: g2g_core::PixelAspect::Any,
         },
-        || Box::new(RemoteSrc::new("0.0.0.0:9600".parse().unwrap())),
+        || Box::new(RemoteSrc::new("127.0.0.1:9600".parse().unwrap())),
     ));
     #[cfg(feature = "remote")]
     reg.register_launch(LaunchFactory::of::<RemoteSink>("remotesink", || {
@@ -3875,7 +3875,7 @@ fn register_feature_gated(reg: &mut Registry) {
             colorimetry: g2g_core::Colorimetry::UNKNOWN,
             pixel_aspect: g2g_core::PixelAspect::Any,
         },
-        || Box::new(RemoteWsSrc::new("0.0.0.0:9601".parse().unwrap())),
+        || Box::new(RemoteWsSrc::new("127.0.0.1:9601".parse().unwrap())),
     ));
     #[cfg(feature = "remote-ws")]
     reg.register_launch(LaunchFactory::of::<RemoteWsSink>("remotewssink", || {
@@ -3903,7 +3903,7 @@ fn register_feature_gated(reg: &mut Registry) {
             colorimetry: g2g_core::Colorimetry::UNKNOWN,
             pixel_aspect: g2g_core::PixelAspect::Any,
         },
-        || Box::new(RemoteWtSrc::new("0.0.0.0:9603".parse().unwrap())),
+        || Box::new(RemoteWtSrc::new("127.0.0.1:9603".parse().unwrap())),
     ));
     #[cfg(feature = "webtransport")]
     reg.register_launch(LaunchFactory::of::<RemoteWtSink>("remotewtsink", || {

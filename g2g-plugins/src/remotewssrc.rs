@@ -61,7 +61,7 @@ impl PacketTransport for WsTransport {
             PropKind::Str,
             "local bind address (IP to listen on)",
         )
-        .with_default("0.0.0.0"),
+        .with_default("127.0.0.1"),
         PropertySpec::new(
             "port",
             PropKind::Uint,

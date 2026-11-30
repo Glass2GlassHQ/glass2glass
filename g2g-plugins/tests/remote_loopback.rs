@@ -204,3 +204,14 @@ async fn remote_transport_carries_a_split_graph_edge() {
     }
     assert!(sink.eos, "the stream ended on Eos");
 }
+
+#[test]
+fn launch_remotesrc_listens_on_loopback_only() {
+    let source = g2g_plugins::registry::default_registry()
+        .make_source("remotesrc")
+        .expect("registered for launch");
+    assert_eq!(
+        source.get_property("address"),
+        Some(g2g_core::PropValue::Str("127.0.0.1".into()))
+    );
+}

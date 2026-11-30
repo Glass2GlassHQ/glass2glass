@@ -6,6 +6,7 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M2657: `remotesrc`, `remotewssrc` and `remotewtsrc` listen on `127.0.0.1` unless `address` is set.
 - M2656: Thirteen pass-through elements, `identity` and `valve` among them, report that frames leave in the memory they arrived in.
 - M2655: `run_graph` fails before the first frame when a GPU-only transform feeds a consumer that cannot take its memory, naming both elements.
 - M2654: `g2g-launch-py` runs network elements, whose tokio runtime lacked IO.

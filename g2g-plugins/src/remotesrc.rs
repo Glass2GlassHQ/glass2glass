@@ -58,7 +58,7 @@ impl PacketTransport for TcpTransport {
             PropKind::Str,
             "local bind address (IP to listen on)",
         )
-        .with_default("0.0.0.0"),
+        .with_default("127.0.0.1"),
         PropertySpec::new("port", PropKind::Uint, "local TCP port to listen on")
             .with_range("0", "65535"),
         PropertySpec::new(
