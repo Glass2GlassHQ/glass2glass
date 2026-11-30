@@ -102,7 +102,7 @@ pub use seek::{
     SeekOutcome, SeekRefusal, SeekTicket, WaitEvent, WaitOutcome,
 };
 pub use solver::{CapsConflict, NegotiationFailure};
-pub use state::{Flow, FlowGate, PrerollGate, StateController};
+pub use state::{Flow, FlowGate, PrerollGate, StateChange, StateController};
 pub use stream_select::StreamSelectController;
 
 #[cfg(feature = "std")]

@@ -585,6 +585,10 @@ pub trait AsyncElement: ElementBound {
     #[cfg(feature = "runtime")]
     fn set_bus(&mut self, _bus: crate::bus::BusHandle) {}
 
+    // the controller of a stateful run, for an element that relays the pipeline state elsewhere
+    #[cfg(feature = "runtime")]
+    fn set_state_controller(&mut self, _state: crate::runtime::StateController) {}
+
     // how this element serves a time seek, `None` when it cannot
     #[cfg(feature = "runtime")]
     fn seek_route(&self) -> Option<crate::runtime::ElementSeekRoute> {
@@ -837,6 +841,9 @@ pub trait DynAsyncElement: ElementBound {
     fn set_bus(&mut self, _bus: crate::bus::BusHandle) {}
 
     #[cfg(feature = "runtime")]
+    fn set_state_controller(&mut self, _state: crate::runtime::StateController) {}
+
+    #[cfg(feature = "runtime")]
     fn seek_route(&self) -> Option<crate::runtime::ElementSeekRoute> {
         None
     }
@@ -1080,6 +1087,11 @@ impl<T: AsyncElement> DynAsyncElement for T {
     }
 
     #[cfg(feature = "runtime")]
+    fn set_state_controller(&mut self, state: crate::runtime::StateController) {
+        AsyncElement::set_state_controller(self, state)
+    }
+
+    #[cfg(feature = "runtime")]
     fn seek_route(&self) -> Option<crate::runtime::ElementSeekRoute> {
         AsyncElement::seek_route(self)
     }
@@ -1317,6 +1329,11 @@ impl<'b> DynAsyncElement for &'b mut (dyn DynAsyncElement + 'b) {
     #[cfg(feature = "runtime")]
     fn set_bus(&mut self, bus: crate::bus::BusHandle) {
         (**self).set_bus(bus)
+    }
+
+    #[cfg(feature = "runtime")]
+    fn set_state_controller(&mut self, state: crate::runtime::StateController) {
+        (**self).set_state_controller(state)
     }
 
     #[cfg(feature = "runtime")]

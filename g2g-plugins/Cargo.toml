@@ -26,7 +26,7 @@ default = []
 linux-full = [
     "multi-thread", "plugin-loader", "plugin-signing",
     "rtsp", "rtsp-server", "rtsp-client-sink", "srt", "rist", "srtp", "dtls-srtp", "tcp", "http-server", "icecast", "shm", "unixfd", "udp-egress", "udp-ingress", "rtmp", "webrtc",
-    "remote", "remote-ws", "webtransport", "moqt",
+    "remote", "remote-ws", "webtransport", "moqt", "ipcpipeline",
     "http-src", "hls", "dash",
     "ffmpeg", "ffmpeg-long-tail", "v4l2",
     "opus", "vorbis", "aac-decode", "mpeg-audio-decode", "openh264", "webrtcdsp", "vpx", "av1-encode", "mjpeg", "mjpeg-encode", "png", "webp", "hqdn3d",
@@ -173,6 +173,7 @@ unixfd = ["std", "metadata", "offload", "dep:libc", "tokio/net"]
 # codec is media-agnostic (any Caps / CPU frame); the elements are the tokio TCP
 # I/O around it. Implies std + tokio net/io-util.
 remote = ["std", "tokio/net", "tokio/io-util"]
+ipcpipeline = ["std", "tokio/net", "tokio/io-util"]
 # Distributed-graph transport over WebSocket (M554): the WebSocket sibling of the
 # `remote` TCP pair. RemoteWsSink (WebSocket client) + RemoteWsSrc (WebSocket
 # server) carry the same g2g-core wire-codec PipelinePacket stream, one packet per

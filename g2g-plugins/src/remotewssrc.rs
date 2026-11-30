@@ -35,9 +35,8 @@ use tokio_tungstenite::{accept_async, WebSocketStream};
 use g2g_core::{Caps, PipelinePacket, PropKind, PropertySpec};
 
 use crate::filesink::io_err;
-use crate::remotesource::{
-    leading_caps, listen_tcp, PacketTransport, RemoteSource, TransportFuture,
-};
+use crate::remotesource::{listen_tcp, PacketTransport, RemoteSource, TransportFuture};
+use crate::remotewire::leading_caps;
 use crate::remotewsio::recv_wire;
 
 /// WebSocket `RemoteWsSrc`: a [`g2g_core::wire`] stream carried one packet per

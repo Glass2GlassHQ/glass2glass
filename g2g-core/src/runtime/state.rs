@@ -63,6 +63,8 @@ struct Inner {
     /// pipeline prerolls one buffer and reports `Async`. Set at build time via
     /// [`StateController::set_live`].
     live: AtomicBool,
+    // the state is set from another process's pipeline, through an ipcpipeline element
+    externally_driven: bool,
     /// Whether the pipeline has completed preroll: every sink has taken its
     /// preroll buffer (or the pipeline reached `Playing`). Reset to `false` on a
     /// transition down to `Ready`/`Null` so a later `Paused` re-prerolls.
@@ -113,6 +115,7 @@ impl core::fmt::Debug for Inner {
                 &PipelineState::from_u8(self.state.load(Ordering::Acquire)),
             )
             .field("live", &self.live.load(Ordering::Acquire))
+            .field("externally_driven", &self.externally_driven)
             .field("prerolled", &self.prerolled.load(Ordering::Acquire))
             .field(
                 "pending_preroll",
@@ -133,21 +136,30 @@ pub struct StateController {
 impl StateController {
     /// New controller starting in `initial`, with no bus. Non-live by default.
     pub fn new(initial: PipelineState) -> Self {
-        Self::build(initial, None)
+        Self::build(initial, None, false)
+    }
+
+    pub fn externally_driven(initial: PipelineState) -> Self {
+        Self::build(initial, None, true)
+    }
+
+    pub fn is_externally_driven(&self) -> bool {
+        self.inner.externally_driven
     }
 
     /// As [`StateController::new`], but `set_state` posts a
     /// [`BusMessage::StateChanged`] to `bus` on every effective transition and
     /// `notify_prerolled` posts a [`BusMessage::AsyncDone`].
     pub fn with_bus(initial: PipelineState, bus: BusHandle) -> Self {
-        Self::build(initial, Some(bus))
+        Self::build(initial, Some(bus), false)
     }
 
-    fn build(initial: PipelineState, bus: Option<BusHandle>) -> Self {
+    fn build(initial: PipelineState, bus: Option<BusHandle>, externally_driven: bool) -> Self {
         Self {
             inner: Arc::new(Inner {
                 state: AtomicU8::new(initial.as_u8()),
                 live: AtomicBool::new(false),
+                externally_driven,
                 prerolled: AtomicBool::new(false),
                 pending_preroll: AtomicUsize::new(1),
                 preroll_target: AtomicUsize::new(1),
@@ -280,6 +292,13 @@ impl StateController {
             PipelineState::Paused if self.is_live() => StateChangeReturn::NoPreroll,
             PipelineState::Paused => StateChangeReturn::Async,
             _ => StateChangeReturn::Success,
+        }
+    }
+
+    pub fn changed_from(&self, seen: PipelineState) -> StateChange {
+        StateChange {
+            inner: Arc::clone(&self.inner),
+            seen,
         }
     }
 
@@ -496,6 +515,29 @@ impl Future for FlowGate {
     }
 }
 
+#[derive(Debug)]
+pub struct StateChange {
+    inner: Arc<Inner>,
+    seen: PipelineState,
+}
+
+impl Future for StateChange {
+    type Output = PipelineState;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<PipelineState> {
+        // `set_state` drains the wakers under this lock after swapping the state, so no change is missed
+        let mut wakers = self.inner.wakers.lock();
+        let now = PipelineState::from_u8(self.inner.state.load(Ordering::Acquire));
+        if now != self.seen {
+            return Poll::Ready(now);
+        }
+        if !wakers.iter().any(|w| w.will_wake(cx.waker())) {
+            wakers.push(cx.waker().clone());
+        }
+        Poll::Pending
+    }
+}
+
 /// Future returned by [`StateController::await_prerolled`]. Resolves once the
 /// sink has taken its preroll buffer (or the pipeline reached `Playing`).
 #[derive(Debug)]
@@ -537,6 +579,22 @@ mod tests {
     /// gate's parked waker is actually fired by `set_state`.
     fn flag_waker(flag: Arc<AtomicBool>) -> Waker {
         Waker::from(Arc::new(FlagWaker(flag)))
+    }
+
+    #[test]
+    fn changed_from_wakes_and_resolves_on_the_next_transition() {
+        let sc = StateController::new(PipelineState::Ready);
+        let mut change = core::pin::pin!(sc.changed_from(PipelineState::Ready));
+        let woken = Arc::new(AtomicBool::new(false));
+        let waker = flag_waker(Arc::clone(&woken));
+        let mut cx = Context::from_waker(&waker);
+        assert_eq!(change.as_mut().poll(&mut cx), Poll::Pending);
+        sc.set_state(PipelineState::Playing);
+        assert!(woken.load(Ordering::SeqCst));
+        assert_eq!(
+            change.as_mut().poll(&mut cx),
+            Poll::Ready(PipelineState::Playing)
+        );
     }
 
     #[test]

@@ -245,6 +245,11 @@ libraries installed.
 - **RIST bonding test flake:** `ristsender_broadcast_bonding_feeds_ristsrc`
   failed once in 50 runs on hercules, after 2.4 s. Capture its failure output
   and fix the cause.
+- **ipcpipeline.** Carry latency queries, seeks and flushes, bus messages, and
+  position and duration queries across the socket. Let one controller drive
+  several followers, and several sinks feed one follower. Run it on macOS. Add
+  a spawn helper that starts the follower with privileges dropped (seccomp,
+  Landlock, namespaces).
 - Pass video and audio between processes on Windows. `shmsink`, `unixfdsink`
   and the DMABUF / CUDA IPC elements are Linux only.
 - **io_uring receive for ST 2110.** Profile an uncompressed 1080p60 receive
@@ -487,8 +492,7 @@ unless it says otherwise.
   (editing), `camerabin` / `viewfinderbin` / `wrappercamerabinsrc`, `bin` /
   `pipeline` as launch keywords, `msesrc`.
 - **IPC:** `proxysink` / `proxysrc`, `intervideosink` / `intervideosrc` /
-  `interaudiosink` / `interaudiosrc` / `intersubsink` / `intersubsrc`,
-  `ipcpipelinesink` / `ipcpipelinesrc` / `ipcslavepipeline`.
+  `interaudiosink` / `interaudiosrc` / `intersubsink` / `intersubsrc`.
 - **Network:** `curlhttpsrc` and the `curl*sink` uploaders, `souphttpclientsink`, `giosrc` /
   `giosink` / `giostreamsrc` / `giostreamsink`, `shout2send`, `sctpenc` /
   `sctpdec` outside WebRTC, `multifdsink` / `multisocketsink` / `socketsrc`,

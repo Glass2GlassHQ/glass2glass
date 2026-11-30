@@ -1271,6 +1271,42 @@ drops frames until the first keyframe. Both elements carry System memory only,
 because a sink is not told the memory domain its input negotiated and a source
 has to declare its domains at negotiation.
 
+## Process isolation
+
+`ipcpipelinesink` and `ipcpipelinesrc` (feature `ipcpipeline`, unix) run part of
+a graph in another process, so a crash or an exploit in a demuxer or decoder
+stays out of the main process. The application creates a unix socket pair,
+passes one end to the child, and hands each element its descriptor through
+`fdin` and `fdout`, which may be the same descriptor. Frames are copied through
+the wire codec. No memory is shared with the child.
+
+A run built with `StateController::externally_driven` is a follower, which is
+what `g2g-launch --ipc-follower` builds. The runner passes the run's
+`StateController` to every element through `set_state_controller`. In a
+follower, the element applies each state message it receives and never sends
+one. In any other run the element sends the run's state, or `Playing` when the
+run has no `StateController`, and a state message from the peer fails the run.
+Either half of the graph can be the follower.
+
+Each message is a `u32` little-endian length, a one-byte tag and a body. Tag 0
+carries a wire-codec `PipelinePacket`, tag 1 a `PipelineState` byte, tag 2 UTF-8
+error text. A follower parks its sinks below `Playing`, and frames that reach it
+before the state fill its links and block the read of the state message behind
+them. So a controlling `ipcpipelinesink` sends the current state before any data
+whenever the state changed since the last one sent, and a relay task sends
+changes while no data flows. The sink opens the socket in `configure_pipeline`,
+because a follower's sink arm parks before its first packet.
+
+The receiving side validates everything the peer sends: message length
+(`max-packet-size`, 512 MiB), video dimensions in caps (`max-width` and
+`max-height`, 16384, with `Dim::Any` refused), raw video frames shorter than
+their caps, error text length (`max-message-size`, 4096 bytes), control
+messages per second (`max-control-rate`, 200), data sent to a sink, state sent
+to a controller, and unknown tags. A violation, an error message, or the peer
+closing before `Eos` fails the run with `NetworkFailure::Stream` and posts a bus
+`Error`. A follower `ipcpipelinesrc` whose downstream push fails sends the error
+text to the controller.
+
 ## Local zero-copy IPC
 
 Every carrier above ships CPU bytes, the wire codec refusing device memory, so a

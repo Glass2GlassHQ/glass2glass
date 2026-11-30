@@ -20,7 +20,8 @@ use g2g_core::memory::SystemSlice;
         any(feature = "local-ipc", feature = "local-dmabuf")
     ),
     all(target_arch = "wasm32", feature = "web"),
-    all(target_os = "linux", feature = "shm")
+    all(target_os = "linux", feature = "shm"),
+    all(unix, feature = "ipcpipeline")
 ))]
 use g2g_core::FrameTiming;
 #[cfg(feature = "webrtc")]
@@ -92,7 +93,8 @@ impl ArrivalStamp {
     ),
     feature = "st2110",
     feature = "rtsp",
-    all(target_arch = "wasm32", feature = "web")
+    all(target_arch = "wasm32", feature = "web"),
+    all(unix, feature = "ipcpipeline")
 ))]
 #[derive(Debug)]
 pub(crate) struct SenderTimelineShift {
@@ -110,7 +112,8 @@ pub(crate) struct SenderTimelineShift {
     ),
     feature = "st2110",
     feature = "rtsp",
-    all(target_arch = "wasm32", feature = "web")
+    all(target_arch = "wasm32", feature = "web"),
+    all(unix, feature = "ipcpipeline")
 ))]
 impl SenderTimelineShift {
     pub(crate) fn new(clock_sync: Option<ClockSync>) -> Self {
@@ -147,7 +150,8 @@ impl SenderTimelineShift {
             target_os = "linux",
             any(feature = "local-ipc", feature = "local-dmabuf")
         ),
-        all(target_arch = "wasm32", feature = "web")
+        all(target_arch = "wasm32", feature = "web"),
+        all(unix, feature = "ipcpipeline")
     ))]
     pub(crate) fn apply(&mut self, mut timing: FrameTiming) -> FrameTiming {
         timing.dts_ns = self.shift_ns(timing.dts_ns);

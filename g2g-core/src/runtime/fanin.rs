@@ -161,6 +161,8 @@ pub trait DynSourceLoop: ElementBound {
     /// Dyn-safe mirror of [`SourceLoop::set_bus`].
     fn set_bus(&mut self, _bus: crate::bus::BusHandle) {}
 
+    fn set_state_controller(&mut self, _state: crate::runtime::StateController) {}
+
     fn seek_format(&self) -> Option<SeekFormat> {
         None
     }
@@ -276,6 +278,10 @@ impl<T: SourceLoop> DynSourceLoop for T {
         SourceLoop::set_bus(self, bus)
     }
 
+    fn set_state_controller(&mut self, state: crate::runtime::StateController) {
+        SourceLoop::set_state_controller(self, state)
+    }
+
     fn seek_format(&self) -> Option<SeekFormat> {
         SourceLoop::seek_format(self)
     }
@@ -380,6 +386,10 @@ impl<'b> DynSourceLoop for &'b mut (dyn DynSourceLoop + 'b) {
 
     fn set_bus(&mut self, bus: crate::bus::BusHandle) {
         (**self).set_bus(bus)
+    }
+
+    fn set_state_controller(&mut self, state: crate::runtime::StateController) {
+        (**self).set_state_controller(state)
     }
 
     fn seek_format(&self) -> Option<SeekFormat> {

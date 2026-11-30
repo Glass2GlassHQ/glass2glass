@@ -32,8 +32,8 @@ use g2g_core::log::Target;
 use g2g_core::query::LatencyReport;
 use g2g_core::runtime::SourceLoop;
 use g2g_core::{
-    Caps, CapsConstraint, CapsSet, ConfigureOutcome, ElementMetadata, G2gError, HardwareError,
-    OutputSink, PipelinePacket, PropError, PropValue, PropertySpec, PushOutcome, Reconfigure,
+    Caps, CapsConstraint, CapsSet, ConfigureOutcome, ElementMetadata, G2gError, OutputSink,
+    PipelinePacket, PropError, PropValue, PropertySpec, PushOutcome, Reconfigure,
 };
 
 use crate::arrivalstamp::SenderTimelineShift;
@@ -99,15 +99,6 @@ pub trait PacketTransport: Default + Send + Sync + 'static {
     /// Handle the transport-specific half of `get_property`.
     fn get_transport_prop(&self, _name: &str) -> Option<PropValue> {
         None
-    }
-}
-
-/// The leading wire packet must be the sender's `CapsChanged`: that is how the
-/// source discovers its output caps. Anything else violates the protocol.
-pub(crate) fn leading_caps(packet: Option<PipelinePacket>) -> Result<Caps, G2gError> {
-    match packet.ok_or(G2gError::NotConfigured)? {
-        PipelinePacket::CapsChanged(caps) => Ok(caps),
-        _ => Err(G2gError::Hardware(HardwareError::Other)),
     }
 }
 

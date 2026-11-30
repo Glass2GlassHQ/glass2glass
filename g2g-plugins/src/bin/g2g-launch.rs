@@ -42,6 +42,9 @@
 //!                     keep a bounded ring of recent packets per link while the
 //!                     run goes, and on failure write each link's ring into
 //!                     <dir> as a `replaysrc` recording
+//! --ipc-follower      take the pipeline state from the process at the other end
+//!                     of an `ipcpipelinesrc` / `ipcpipelinesink`, which also
+//!                     refuses state from that end unless this flag is set
 //! --trace <file>      write each element's per-frame wait and work spans to
 //!                     <file> as Chrome trace JSON, for ui.perfetto.dev
 //! --profile <file>    time each element, each GPU element on the device it
@@ -113,14 +116,14 @@ use g2g_core::element::BoxFuture;
 use g2g_core::runtime::{
     attach_seek, attach_seek_controller, fallback_factory, has_live_source, parse_launch,
     parse_launch_avoiding, FlightRecorder, GraphNode, Observer, PipelineProgress, Registry,
-    RunBuilder, SeekController, SeekOutcome, SeekTicket,
+    RunBuilder, SeekController, SeekOutcome, SeekTicket, StateController,
 };
 #[cfg(any(feature = "observe", feature = "tui"))]
 use g2g_core::runtime::{run_graph_observed, run_graph_observed_recorded};
 #[cfg(feature = "multi-thread")]
 use g2g_core::runtime::{GraphSpawner, LocalArmFuture};
-use g2g_core::Graph;
 use g2g_core::{Bus, BusMessage, MemoryDomainKind, Seek};
+use g2g_core::{Graph, PipelineState};
 use g2g_plugins::cli_stdout::write_stdout;
 use g2g_plugins::clock::WallClock;
 use g2g_plugins::perfetto_trace::PerfettoTrace;
@@ -196,7 +199,7 @@ type RunFuture<'r> = core::pin::Pin<
     >,
 >;
 
-const USAGE: &str = "usage: g2g-launch [-v] [-q] [--dot] [--copy-plan] [--validate-json] [--run-json] [--threads[=pinned]] [--observe <port>] [--observe-host <addr>] [--tui] [--record-on-error <dir>] [--trace <file>] [--profile <file>] [--placement-profile <file>] [--objective latency|throughput] [--seek <seconds>] [--seek-at <position>:<seconds>] [--plugin <path>] [-e] [-m] [-h] [--version] \
+const USAGE: &str = "usage: g2g-launch [-v] [-q] [--dot] [--copy-plan] [--validate-json] [--run-json] [--threads[=pinned]] [--ipc-follower] [--observe <port>] [--observe-host <addr>] [--tui] [--record-on-error <dir>] [--trace <file>] [--profile <file>] [--placement-profile <file>] [--objective latency|throughput] [--seek <seconds>] [--seek-at <position>:<seconds>] [--plugin <path>] [-e] [-m] [-h] [--version] \
 <element> [key=value ...] ! <element> ! ...\n       \
 g2g-launch [OPTIONS] --graph <file.json|.yaml>   # declarative graph\n       \
 g2g-launch [OPTIONS] --script <file.rhai>         # Rhai graph-building script";
@@ -265,6 +268,7 @@ struct Opts {
     /// CPU-bound stages overlapping across cores. Needs the `multi-thread` build.
     /// `--threads=pinned` also pins each arm's thread to a core of its own.
     threads: Option<ArmThreads>,
+    ipc_follower: bool,
     /// Run the pipeline while serving the live dashboard on this port
     /// (`--observe <port>`): telemetry + bus events stream over a WebSocket, and
     /// the dashboard page is served on the same port. Needs the `observe` build.
@@ -388,6 +392,7 @@ fn parse_opts(args: impl Iterator<Item = String>) -> (Opts, Vec<String>) {
             "--threads" | "--threads=auto" => opts.threads = Some(ArmThreads::Free),
             "--threads=pinned" => opts.threads = Some(ArmThreads::Pinned),
             "--tui" => opts.tui = true,
+            "--ipc-follower" => opts.ipc_follower = true,
             "--plugin" => match args.next() {
                 Some(path) => opts.plugins.push(path),
                 None => eprintln!("g2g-launch: --plugin needs a path argument"),
@@ -982,6 +987,10 @@ fn launch() {
             let mut run_builder = RunBuilder::new(graph, &clock, LINK_CAPACITY)
                 .with_progress(&progress)
                 .with_bus(&bus_handle);
+            if opts.ipc_follower {
+                run_builder = run_builder
+                    .with_state(&StateController::externally_driven(PipelineState::Ready));
+            }
             #[cfg(all(target_os = "linux", feature = "placement"))]
             if let Some((_, run)) = &profile {
                 run_builder = run_builder.with_observer(run.observer());

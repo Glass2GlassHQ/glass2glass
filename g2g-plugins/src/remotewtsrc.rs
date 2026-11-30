@@ -53,7 +53,8 @@ use g2g_core::{Caps, PipelinePacket, PropError, PropKind, PropValue, PropertySpe
 
 use crate::abortondrop::AbortOnDrop;
 use crate::datachannel::{data_channel, DataChannelEnds};
-use crate::remotesource::{leading_caps, PacketTransport, RemoteSource, TransportFuture};
+use crate::remotesource::{PacketTransport, RemoteSource, TransportFuture};
+use crate::remotewire::leading_caps;
 use crate::remotewtio::{
     self, load_certificate, set_congestion, Connected, QuicMode, QuicStream, SharedDataChannel,
     VideoSettings, WtStream, CERTIFICATE_PROP, CONGESTION_PROP, PRIVATE_KEY_PROP,

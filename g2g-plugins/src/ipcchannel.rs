@@ -1,0 +1,385 @@
+// Copyright (C) 2026 Aaron Boxer <boxerab@protonmail.com>
+//
+// SPDX-License-Identifier: MPL-2.0
+
+use alloc::string::String;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use std::os::fd::{FromRawFd, OwnedFd, RawFd};
+
+use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::net::UnixStream;
+use tokio::sync::Mutex as AsyncMutex;
+use tokio::task::JoinHandle;
+use tokio::time::{Duration, Instant};
+
+use g2g_core::frame::Frame;
+use g2g_core::runtime::StateController;
+use g2g_core::wire::{decode_packet, encode_packet};
+use g2g_core::{
+    Caps, Dim, G2gError, NetworkFailure, PipelinePacket, PipelineState, PropError, PropKind,
+    PropValue, PropertySpec,
+};
+
+use crate::filesink::io_err;
+use crate::remotewire::{map_wire, send_frame_bytes, FramedRead};
+
+const DATA_TAG: u8 = 0;
+const STATE_TAG: u8 = 1;
+const ERROR_TAG: u8 = 2;
+
+pub(crate) const PROPERTIES: &[PropertySpec] = &[
+    PropertySpec::new("fdin", PropKind::Int, "file descriptor to read from")
+        .with_range("-1", "2147483647")
+        .with_default("-1"),
+    PropertySpec::new("fdout", PropKind::Int, "file descriptor to write to")
+        .with_range("-1", "2147483647")
+        .with_default("-1"),
+    PropertySpec::new(
+        "max-width",
+        PropKind::Uint,
+        "widest video the peer may announce, in pixels",
+    )
+    .with_range("1", "4294967295")
+    .with_default("16384"),
+    PropertySpec::new(
+        "max-height",
+        PropKind::Uint,
+        "tallest video the peer may announce, in pixels",
+    )
+    .with_range("1", "4294967295")
+    .with_default("16384"),
+    PropertySpec::new(
+        "max-packet-size",
+        PropKind::Uint,
+        "largest message the peer may send, in bytes",
+    )
+    .with_range("1", "4294967295")
+    .with_default("536870912"),
+    PropertySpec::new(
+        "max-message-size",
+        PropKind::Uint,
+        "longest error text the peer may send, in bytes",
+    )
+    .with_range("1", "4294967295")
+    .with_default("4096"),
+    PropertySpec::new(
+        "max-control-rate",
+        PropKind::Uint,
+        "most control messages the peer may send per second",
+    )
+    .with_range("1", "4294967295")
+    .with_default("200"),
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct IpcLimits {
+    pub(crate) max_width: u32,
+    pub(crate) max_height: u32,
+    pub(crate) max_packet_size: u32,
+    pub(crate) max_message_size: u32,
+    pub(crate) max_control_rate: u32,
+}
+
+impl Default for IpcLimits {
+    fn default() -> Self {
+        Self {
+            max_width: 16384,
+            max_height: 16384,
+            max_packet_size: 512 << 20,
+            max_message_size: 4096,
+            max_control_rate: 200,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct IpcFds {
+    pub(crate) fdin: RawFd,
+    pub(crate) fdout: RawFd,
+}
+
+impl Default for IpcFds {
+    fn default() -> Self {
+        Self {
+            fdin: -1,
+            fdout: -1,
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct IpcSettings {
+    pub(crate) fds: IpcFds,
+    pub(crate) limits: IpcLimits,
+}
+
+fn positive_u32(value: &PropValue) -> Result<u32, PropError> {
+    let wide = value.as_uint().ok_or(PropError::Type)?;
+    u32::try_from(wide)
+        .ok()
+        .filter(|&narrow| narrow > 0)
+        .ok_or(PropError::Value)
+}
+
+fn fd_of(value: &PropValue) -> Result<RawFd, PropError> {
+    let wide = value.as_int().ok_or(PropError::Type)?;
+    RawFd::try_from(wide)
+        .ok()
+        .filter(|&fd| fd >= -1)
+        .ok_or(PropError::Value)
+}
+
+impl IpcSettings {
+    pub(crate) fn set(&mut self, name: &str, value: &PropValue) -> Result<(), PropError> {
+        match name {
+            "fdin" => self.fds.fdin = fd_of(value)?,
+            "fdout" => self.fds.fdout = fd_of(value)?,
+            "max-width" => self.limits.max_width = positive_u32(value)?,
+            "max-height" => self.limits.max_height = positive_u32(value)?,
+            "max-packet-size" => self.limits.max_packet_size = positive_u32(value)?,
+            "max-message-size" => self.limits.max_message_size = positive_u32(value)?,
+            "max-control-rate" => self.limits.max_control_rate = positive_u32(value)?,
+            _ => return Err(PropError::Unknown),
+        }
+        Ok(())
+    }
+
+    pub(crate) fn get(&self, name: &str) -> Option<PropValue> {
+        let value = match name {
+            "fdin" => PropValue::Int(i64::from(self.fds.fdin)),
+            "fdout" => PropValue::Int(i64::from(self.fds.fdout)),
+            "max-width" => PropValue::Uint(u64::from(self.limits.max_width)),
+            "max-height" => PropValue::Uint(u64::from(self.limits.max_height)),
+            "max-packet-size" => PropValue::Uint(u64::from(self.limits.max_packet_size)),
+            "max-message-size" => PropValue::Uint(u64::from(self.limits.max_message_size)),
+            "max-control-rate" => PropValue::Uint(u64::from(self.limits.max_control_rate)),
+            _ => return None,
+        };
+        Some(value)
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum IpcMessage {
+    Data(PipelinePacket),
+    State(PipelineState),
+    Error(String),
+}
+
+fn violation() -> G2gError {
+    G2gError::Network(NetworkFailure::Stream)
+}
+
+pub(crate) fn encode_message(message: &IpcMessage) -> Result<Vec<u8>, G2gError> {
+    let mut body = Vec::new();
+    match message {
+        IpcMessage::Data(packet) => {
+            body.push(DATA_TAG);
+            body.extend_from_slice(&encode_packet(packet).map_err(map_wire)?);
+        }
+        IpcMessage::State(state) => body.extend_from_slice(&[STATE_TAG, state.as_u8()]),
+        IpcMessage::Error(text) => {
+            body.push(ERROR_TAG);
+            body.extend_from_slice(text.as_bytes());
+        }
+    }
+    Ok(body)
+}
+
+pub(crate) fn decode_message(body: &[u8], limits: &IpcLimits) -> Result<IpcMessage, G2gError> {
+    let (&tag, rest) = body.split_first().ok_or_else(violation)?;
+    match tag {
+        DATA_TAG => Ok(IpcMessage::Data(decode_packet(rest).map_err(map_wire)?)),
+        STATE_TAG => {
+            let state = match rest {
+                [0] => PipelineState::Null,
+                [1] => PipelineState::Ready,
+                [2] => PipelineState::Paused,
+                [3] => PipelineState::Playing,
+                _ => return Err(violation()),
+            };
+            Ok(IpcMessage::State(state))
+        }
+        ERROR_TAG => {
+            if rest.len() > limits.max_message_size as usize {
+                return Err(violation());
+            }
+            let text = core::str::from_utf8(rest).map_err(|_| violation())?;
+            Ok(IpcMessage::Error(text.into()))
+        }
+        _ => Err(violation()),
+    }
+}
+
+fn fixed_within(dim: &Dim, max: u32) -> bool {
+    match dim {
+        Dim::Fixed(value) => *value <= max,
+        Dim::Range { max: upper, .. } => *upper <= max,
+        Dim::Any => false,
+    }
+}
+
+pub(crate) fn check_caps(caps: &Caps, limits: &IpcLimits) -> Result<(), G2gError> {
+    let Some((width, height, _)) = caps.dims() else {
+        return Ok(());
+    };
+    if fixed_within(width, limits.max_width) && fixed_within(height, limits.max_height) {
+        return Ok(());
+    }
+    Err(violation())
+}
+
+pub(crate) fn check_frame(frame: &Frame, caps: Option<&Caps>) -> Result<(), G2gError> {
+    let Some(Caps::RawVideo {
+        format,
+        width: Dim::Fixed(width),
+        height: Dim::Fixed(height),
+        ..
+    }) = caps
+    else {
+        return Ok(());
+    };
+    let Some(stride) = format.row_stride(*width) else {
+        return Ok(());
+    };
+    let Some(needed) = format.frame_bytes(u64::from(stride), u64::from(*height)) else {
+        return Ok(());
+    };
+    let carried = frame
+        .domain
+        .as_system_slice()
+        .map_or(0, |bytes| bytes.len());
+    if (carried as u64) < needed {
+        return Err(violation());
+    }
+    Ok(())
+}
+
+#[derive(Debug)]
+pub(crate) struct ControlRate {
+    window_start: Option<Instant>,
+    count: u32,
+}
+
+impl ControlRate {
+    pub(crate) fn new() -> Self {
+        Self {
+            window_start: None,
+            count: 0,
+        }
+    }
+
+    pub(crate) fn admit(&mut self, limits: &IpcLimits) -> Result<(), G2gError> {
+        let now = Instant::now();
+        let window_open = self
+            .window_start
+            .is_some_and(|start| now.duration_since(start) < Duration::from_secs(1));
+        if !window_open {
+            self.window_start = Some(now);
+            self.count = 0;
+        }
+        self.count += 1;
+        if self.count > limits.max_control_rate {
+            return Err(violation());
+        }
+        Ok(())
+    }
+}
+
+fn stream_of(fd: RawFd) -> Result<UnixStream, G2gError> {
+    if fd < 0 {
+        return Err(G2gError::NotConfigured);
+    }
+    // SAFETY: `fdin` / `fdout` hand this element a descriptor nothing else in the process uses, as gst's ipcpipeline elements require
+    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+    let stream = std::os::unix::net::UnixStream::from(owned);
+    stream.set_nonblocking(true).map_err(io_err)?;
+    UnixStream::from_std(stream).map_err(io_err)
+}
+
+#[derive(Debug)]
+pub(crate) struct IpcWriter {
+    half: OwnedWriteHalf,
+    sent_state: Option<PipelineState>,
+}
+
+#[derive(Debug)]
+pub(crate) struct IpcConnection {
+    pub(crate) reader: OwnedReadHalf,
+    pub(crate) writer: Arc<AsyncMutex<IpcWriter>>,
+}
+
+pub(crate) fn connect(fds: IpcFds) -> Result<IpcConnection, G2gError> {
+    let (reader, writer) = if fds.fdin == fds.fdout {
+        stream_of(fds.fdin)?.into_split()
+    } else {
+        let (reader, _) = stream_of(fds.fdin)?.into_split();
+        let (_, writer) = stream_of(fds.fdout)?.into_split();
+        (reader, writer)
+    };
+    let writer = IpcWriter {
+        half: writer,
+        sent_state: None,
+    };
+    Ok(IpcConnection {
+        reader,
+        writer: Arc::new(AsyncMutex::new(writer)),
+    })
+}
+
+pub(crate) fn follows(state: Option<&StateController>) -> bool {
+    state.is_some_and(StateController::is_externally_driven)
+}
+
+fn relayed_state(state: Option<&StateController>) -> PipelineState {
+    state.map_or(PipelineState::Playing, StateController::state)
+}
+
+impl IpcWriter {
+    pub(crate) async fn send(&mut self, message: &IpcMessage) -> Result<(), G2gError> {
+        let body = encode_message(message)?;
+        send_frame_bytes(&mut self.half, &body).await
+    }
+
+    pub(crate) async fn send_state(
+        &mut self,
+        state: Option<&StateController>,
+    ) -> Result<PipelineState, G2gError> {
+        let current = relayed_state(state);
+        if self.sent_state != Some(current) {
+            self.send(&IpcMessage::State(current)).await?;
+            self.sent_state = Some(current);
+        }
+        Ok(current)
+    }
+}
+
+pub(crate) async fn receive(
+    reader: &mut OwnedReadHalf,
+    framed: &mut FramedRead,
+    limits: &IpcLimits,
+) -> Result<Option<IpcMessage>, G2gError> {
+    match framed
+        .recv_bytes(reader, limits.max_packet_size as usize)
+        .await?
+    {
+        Some(body) => Ok(Some(decode_message(body, limits)?)),
+        None => Ok(None),
+    }
+}
+
+pub(crate) fn spawn_state_relay(
+    writer: Arc<AsyncMutex<IpcWriter>>,
+    state: Option<StateController>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            let sent = writer.lock().await.send_state(state.as_ref()).await;
+            let (Ok(sent), Some(controller)) = (sent, &state) else {
+                return;
+            };
+            controller.changed_from(sent).await;
+        }
+    })
+}

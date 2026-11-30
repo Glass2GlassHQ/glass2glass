@@ -11,6 +11,13 @@
 
 use g2g_core::wire::WireError;
 use g2g_core::{Caps, G2gError, NetworkFailure};
+#[cfg(any(
+    feature = "remote",
+    feature = "remote-ws",
+    feature = "webtransport",
+    all(unix, feature = "ipcpipeline")
+))]
+use g2g_core::{HardwareError, PipelinePacket};
 
 /// Map a [`WireError`] to the pipeline error type. A device / foreign memory
 /// domain surfaces as `UnsupportedDomain` (the same error a CPU sink raises);
@@ -19,6 +26,21 @@ pub(crate) fn map_wire(e: WireError) -> G2gError {
     match e {
         WireError::UnsupportedDomain => G2gError::UnsupportedDomain,
         _ => G2gError::Network(NetworkFailure::Stream),
+    }
+}
+
+/// The leading wire packet must be the sender's `CapsChanged`: that is how the
+/// source discovers its output caps. Anything else violates the protocol.
+#[cfg(any(
+    feature = "remote",
+    feature = "remote-ws",
+    feature = "webtransport",
+    all(unix, feature = "ipcpipeline")
+))]
+pub(crate) fn leading_caps(packet: Option<PipelinePacket>) -> Result<Caps, G2gError> {
+    match packet.ok_or(G2gError::NotConfigured)? {
+        PipelinePacket::CapsChanged(caps) => Ok(caps),
+        _ => Err(G2gError::Hardware(HardwareError::Other)),
     }
 }
 
@@ -55,15 +77,24 @@ impl PeerCaps {
 /// bidirectional stream): neither delimits messages, so one wire body is a `u32`
 /// LE length followed by that many bytes. WebSocket needs none of this (it is
 /// already message-framed).
-#[cfg(any(feature = "remote", feature = "webtransport"))]
+#[cfg(any(
+    feature = "remote",
+    feature = "webtransport",
+    all(unix, feature = "ipcpipeline")
+))]
 mod framed {
     use alloc::vec::Vec;
     use std::io::{self, IoSlice};
 
     use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-    use g2g_core::wire::{decode_packet, encode_packet, WireError};
-    use g2g_core::{G2gError, NetworkFailure, PipelinePacket};
+    use g2g_core::wire::WireError;
+    #[cfg(any(feature = "remote", feature = "webtransport"))]
+    use g2g_core::{
+        wire::{decode_packet, encode_packet},
+        PipelinePacket,
+    };
+    use g2g_core::{G2gError, NetworkFailure};
 
     use crate::filesink::io_err;
     use crate::remotewire::map_wire;
@@ -73,6 +104,7 @@ mod framed {
     const MAX_READ_RESERVE: usize = 1 << 20;
 
     /// Serialize `packet` and write it length-framed.
+    #[cfg(any(feature = "remote", feature = "webtransport"))]
     pub(crate) async fn send_framed<W: AsyncWrite + Unpin>(
         sink: &mut W,
         packet: &PipelinePacket,
@@ -145,6 +177,7 @@ mod framed {
 
         /// Read the next length-framed packet, decoded. `Ok(None)` on a clean
         /// close at a frame boundary (the stream's natural end).
+        #[cfg(any(feature = "remote", feature = "webtransport"))]
         pub(crate) async fn recv<R: AsyncRead + Unpin>(
             &mut self,
             src: &mut R,
@@ -187,10 +220,20 @@ mod framed {
     }
 }
 
-#[cfg(any(feature = "webtransport", all(test, feature = "remote")))]
+#[cfg(any(
+    feature = "webtransport",
+    all(unix, feature = "ipcpipeline"),
+    all(test, feature = "remote")
+))]
 pub(crate) use framed::send_frame_bytes;
 #[cfg(any(feature = "remote", feature = "webtransport"))]
-pub(crate) use framed::{send_framed, FramedRead};
+pub(crate) use framed::send_framed;
+#[cfg(any(
+    feature = "remote",
+    feature = "webtransport",
+    all(unix, feature = "ipcpipeline")
+))]
+pub(crate) use framed::FramedRead;
 
 #[cfg(all(test, any(feature = "remote", feature = "webtransport")))]
 mod tests {

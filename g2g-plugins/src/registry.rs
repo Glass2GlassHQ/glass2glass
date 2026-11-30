@@ -3249,6 +3249,8 @@ pub static FEATURE_GATED_ELEMENTS: &[FeatureGatedElement] = &{
         "tcpclientsink" => "tcp";
         "shmsrc" => "shm";
         "shmsink" => "shm";
+        "ipcpipelinesrc" => "ipcpipeline";
+        "ipcpipelinesink" => "ipcpipeline";
         "remotesrc" => "remote";
         "remotesink" => "remote";
         "remotewssrc" => "remote-ws";
@@ -3839,6 +3841,27 @@ fn register_feature_gated(reg: &mut Registry) {
     reg.register_launch(LaunchFactory::of::<RistSink>("ristsink", || {
         Box::new(RistSink::default())
     }));
+    // `ipcpipelinesrc` discovers its caps from the first message the other process sends.
+    #[cfg(all(unix, feature = "ipcpipeline"))]
+    reg.register_source(SourceFactory::new(
+        "ipcpipelinesrc",
+        Caps::RawVideo {
+            format: RawVideoFormat::Rgba8,
+            width: Dim::Any,
+            height: Dim::Any,
+            framerate: Rate::Any,
+            interlace: g2g_core::Interlace::Any,
+            colorimetry: g2g_core::Colorimetry::UNKNOWN,
+            pixel_aspect: g2g_core::PixelAspect::Any,
+        },
+        || Box::new(crate::ipcpipelinesrc::IpcPipelineSrc::default()),
+    ));
+    #[cfg(all(unix, feature = "ipcpipeline"))]
+    reg.register_launch(
+        LaunchFactory::of::<crate::ipcpipelinesink::IpcPipelineSink>("ipcpipelinesink", || {
+            Box::new(crate::ipcpipelinesink::IpcPipelineSink::default())
+        }),
+    );
     // Distributed-graph transport pair (M551). `remotesrc` produces whatever the
     // sender negotiates: the declared caps are a nominal catalog default, since
     // the real caps are discovered from the wire on connect (`intercept_caps`).

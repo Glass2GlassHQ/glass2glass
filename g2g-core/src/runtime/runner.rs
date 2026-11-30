@@ -275,6 +275,9 @@ pub trait SourceLoop: ElementBound {
     /// the graph runner hands it out when given a bus. Default: ignore.
     fn set_bus(&mut self, _bus: BusHandle) {}
 
+    // the controller of a stateful run, for a source that relays the pipeline state elsewhere
+    fn set_state_controller(&mut self, _state: crate::runtime::StateController) {}
+
     // the unit of the positions this source repositions to, `None` when it cannot seek
     fn seek_format(&self) -> Option<SeekFormat> {
         None

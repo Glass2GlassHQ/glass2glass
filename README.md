@@ -662,6 +662,7 @@ cargo clippy --workspace --all-targets
 | `IcecastSink` (`icecastsink`: MP3, AAC, FLAC or Ogg audio to an Icecast mount over `ice+http` or `ice+https`, reconnecting with the stream headers resent) | `icecast` | url, rustls |
 | `ShmSink` / `ShmSrc` (GStreamer's `shm` protocol: shared-memory frames + unix control socket) | `shm` | Linux |
 | `UnixFdSink` / `UnixFdSrc` (GStreamer's `unixfd` protocol: memfd / dma-buf descriptors over a unix socket) | `unixfd` | Linux |
+| `IpcPipelineSink` / `IpcPipelineSrc` (run part of a graph in a child process over a socket descriptor, the child following the parent's state, everything it sends validated) | `ipcpipeline` | unix |
 | `RtmpSrc` (RTMP publisher ingest) | `rtmp` | none |
 | `WebRtcSink` (WHIP egress) / `WebRtcWhepSrc` (WHEP ingest), H.264 / VP8 / VP9 / H.265 / AV1 + Opus: ICE / DTLS / SRTP, trickle ICE + ICE restart, WHIP reconnect, NACK / RTX, live stats handle | `webrtc` | str0m (rust-crypto) + reqwest |
 | `WhipServerSrc` (WHIP server ingest: a browser or `webrtcsink` publishes into the graph, CORS, trickle ICE, ICE restart, HTTPS, a pad pair per publisher, live stats handles) | `webrtc` | str0m |
@@ -1162,6 +1163,34 @@ its results back, put `remotewstransform` in the middle of the graph. With
 Details are in [design/transports.md](design/transports.md#distributed-graphs).
 Features: `remote openh264` (`remote-ws` or `webtransport` for the other
 carriers).
+
+### Running part of a graph in another process
+
+`ipcpipelinesink` and `ipcpipelinesrc` move the stages you trust least, such as
+the demuxer and decoder for an uploaded file, into a child process. A crash
+there fails the parent's run instead of taking the parent down. The parent
+creates a socket pair and starts the child with one end:
+
+```rust
+let (parent_end, child_end) = std::os::unix::net::UnixStream::pair()?;
+let fd = child_end.as_raw_fd();
+// SAFETY: fcntl clears close-on-exec on a descriptor this process owns
+unsafe { libc::fcntl(fd, libc::F_SETFD, 0) };
+std::process::Command::new("g2g-launch")
+    .arg("--ipc-follower")
+    .arg(format!("filesrc location=upload.mp4 ! decodebin ! ipcpipelinesink fdin={fd} fdout={fd}"))
+    .spawn()?;
+drop(child_end);
+let fd = parent_end.into_raw_fd();
+// the parent graph starts with IpcPipelineSrc::new(fd, fd)
+```
+
+The child takes its state from the parent. The parent checks everything the
+child sends against size and rate limits, which are properties on both
+elements. Frames are copied over the socket, so send compressed video when the
+child is downstream. Details are in
+[design/transports.md](design/transports.md#process-isolation). Feature:
+`ipcpipeline`.
 
 ## Running smoke tests
 

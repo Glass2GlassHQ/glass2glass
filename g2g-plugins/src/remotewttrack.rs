@@ -17,7 +17,8 @@ use g2g_core::{
 };
 
 use crate::remoteclient::{PacketClient, RemoteClient};
-use crate::remotesource::{leading_caps, PacketTransport, RemoteSource, TransportFuture};
+use crate::remotesource::{PacketTransport, RemoteSource, TransportFuture};
+use crate::remotewire::leading_caps;
 use crate::remotewire::map_wire;
 
 pub(crate) const MAIN_STREAM: u8 = 0;

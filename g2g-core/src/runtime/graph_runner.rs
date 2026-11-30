@@ -2007,6 +2007,13 @@ async fn prepare_graph<'a>(
                     _ => {}
                 }
             }
+            if let Some(state) = state {
+                match vg.element_mut(node) {
+                    Some(GraphNodeRef::Source(src)) => src.set_state_controller(state.clone()),
+                    Some(GraphNodeRef::Element(elem)) => elem.set_state_controller(state.clone()),
+                    _ => {}
+                }
+            }
             // Mint a measured-latency probe for every node with a `process()`:
             // transforms, sinks, muxers, and demuxers (a demux is a `Tee`-kind
             // node whose payload is a `Demux` element).

@@ -1210,7 +1210,8 @@ pub mod udpsink;
     feature = "st2110",
     feature = "rtsp",
     all(target_arch = "wasm32", feature = "web"),
-    all(target_os = "linux", feature = "shm")
+    all(target_os = "linux", feature = "shm"),
+    all(unix, feature = "ipcpipeline")
 ))]
 mod arrivalstamp;
 #[cfg(feature = "webrtc")]
@@ -1373,9 +1374,17 @@ pub mod remotesrc;
     feature = "remote",
     feature = "remote-ws",
     feature = "webtransport",
-    all(target_arch = "wasm32", feature = "web")
+    all(target_arch = "wasm32", feature = "web"),
+    all(unix, feature = "ipcpipeline")
 ))]
 mod remotewire;
+
+#[cfg(all(unix, feature = "ipcpipeline"))]
+mod ipcchannel;
+#[cfg(all(unix, feature = "ipcpipeline"))]
+pub mod ipcpipelinesink;
+#[cfg(all(unix, feature = "ipcpipeline"))]
+pub mod ipcpipelinesrc;
 
 // Shared receive-side core for the distributed-graph source elements (TCP
 // RemoteSrc + WebSocket RemoteWsSrc + WebTransport RemoteWtSrc), parameterized
