@@ -6,17 +6,22 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use std::os::fd::{FromRawFd, OwnedFd, RawFd};
+use std::sync::{Mutex, PoisonError};
 
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::UnixStream;
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
+use tokio::sync::{oneshot, Mutex as AsyncMutex};
 use tokio::task::JoinHandle;
 use tokio::time::{Duration, Instant};
 
+use g2g_core::bus::{Bus, BusMessage};
 use g2g_core::frame::Frame;
-use g2g_core::runtime::{SeekOutcome, SeekRefusal, StateController};
+use g2g_core::runtime::{PipelineProgress, SeekOutcome, SeekRefusal, StateController};
 use g2g_core::segment::Seek;
-use g2g_core::wire::{decode_packet, decode_seek, encode_packet, encode_seek};
+use g2g_core::wire::{
+    decode_bus_message, decode_packet, decode_seek, encode_bus_message, encode_packet, encode_seek,
+};
 use g2g_core::{
     Caps, Dim, G2gError, LatencyReport, NetworkFailure, PipelinePacket, PipelineState, PropError,
     PropKind, PropValue, PropertySpec,
@@ -31,6 +36,9 @@ const ERROR_TAG: u8 = 2;
 const LATENCY_TAG: u8 = 3;
 const SEEK_TAG: u8 = 4;
 const SEEK_ANSWER_TAG: u8 = 5;
+const BUS_TAG: u8 = 6;
+const POSITION_TAG: u8 = 7;
+const DURATION_TAG: u8 = 8;
 
 pub(crate) const PROPERTIES: &[PropertySpec] = &[
     PropertySpec::new("fdin", PropKind::Int, "file descriptor to read from")
@@ -172,6 +180,9 @@ pub(crate) enum IpcMessage {
     Latency(LatencyReport),
     Seek { id: u32, seek: Seek },
     SeekAnswer { id: u32, outcome: SeekOutcome },
+    Bus(BusMessage),
+    Position(u64),
+    Duration(u64),
 }
 
 fn violation() -> G2gError {
@@ -205,6 +216,18 @@ pub(crate) fn encode_message(message: &IpcMessage) -> Result<Vec<u8>, G2gError> 
             body.push(SEEK_ANSWER_TAG);
             body.extend_from_slice(&id.to_le_bytes());
             put_outcome(&mut body, *outcome)?;
+        }
+        IpcMessage::Bus(message) => {
+            body.push(BUS_TAG);
+            body.extend_from_slice(&encode_bus_message(message).map_err(map_wire)?);
+        }
+        IpcMessage::Position(ns) => {
+            body.push(POSITION_TAG);
+            body.extend_from_slice(&ns.to_le_bytes());
+        }
+        IpcMessage::Duration(ns) => {
+            body.push(DURATION_TAG);
+            body.extend_from_slice(&ns.to_le_bytes());
         }
     }
     Ok(body)
@@ -252,6 +275,11 @@ fn u64_at(bytes: &[u8], offset: usize) -> Result<u64, G2gError> {
     Ok(u64::from_le_bytes(
         field.try_into().map_err(|_| violation())?,
     ))
+}
+
+fn exact_u64(bytes: &[u8]) -> Result<u64, G2gError> {
+    let field: [u8; 8] = bytes.try_into().map_err(|_| violation())?;
+    Ok(u64::from_le_bytes(field))
 }
 
 fn u32_at(bytes: &[u8]) -> Result<(u32, &[u8]), G2gError> {
@@ -315,6 +343,9 @@ pub(crate) fn decode_message(body: &[u8], limits: &IpcLimits) -> Result<IpcMessa
             let outcome = get_outcome(outcome)?;
             Ok(IpcMessage::SeekAnswer { id, outcome })
         }
+        BUS_TAG => Ok(IpcMessage::Bus(decode_bus_message(rest).map_err(map_wire)?)),
+        POSITION_TAG => Ok(IpcMessage::Position(exact_u64(rest)?)),
+        DURATION_TAG => Ok(IpcMessage::Duration(exact_u64(rest)?)),
         _ => Err(violation()),
     }
 }
@@ -410,6 +441,7 @@ pub(crate) struct IpcWriter {
     half: OwnedWriteHalf,
     sent_state: Option<PipelineState>,
     sent_latency: Option<LatencyReport>,
+    sent_duration: Option<u64>,
 }
 
 #[derive(Debug)]
@@ -430,6 +462,7 @@ pub(crate) fn connect(fds: IpcFds) -> Result<IpcConnection, G2gError> {
         half: writer,
         sent_state: None,
         sent_latency: None,
+        sent_duration: None,
     };
     Ok(IpcConnection {
         reader,
@@ -448,7 +481,11 @@ fn relayed_state(state: Option<&StateController>) -> PipelineState {
 impl IpcWriter {
     pub(crate) async fn send(&mut self, message: &IpcMessage) -> Result<(), G2gError> {
         let body = encode_message(message)?;
-        send_frame_bytes(&mut self.half, &body).await
+        self.send_body(&body).await
+    }
+
+    async fn send_body(&mut self, body: &[u8]) -> Result<(), G2gError> {
+        send_frame_bytes(&mut self.half, body).await
     }
 
     pub(crate) async fn send_state(
@@ -469,6 +506,19 @@ impl IpcWriter {
         }
         self.send(&IpcMessage::Latency(latency)).await?;
         self.sent_latency = Some(latency);
+        Ok(())
+    }
+
+    pub(crate) async fn send_duration(
+        &mut self,
+        progress: Option<&PipelineProgress>,
+    ) -> Result<(), G2gError> {
+        let duration = progress.and_then(PipelineProgress::duration);
+        let Some(ns) = duration.filter(|_| duration != self.sent_duration) else {
+            return Ok(());
+        };
+        self.send(&IpcMessage::Duration(ns)).await?;
+        self.sent_duration = duration;
         Ok(())
     }
 }
@@ -500,4 +550,125 @@ pub(crate) fn spawn_state_relay(
             controller.changed_from(sent).await;
         }
     })
+}
+
+const POSITION_INTERVAL: Duration = Duration::from_millis(100);
+
+#[derive(Debug)]
+pub(crate) struct FollowerRelay {
+    flushes: UnboundedSender<oneshot::Sender<()>>,
+}
+
+impl FollowerRelay {
+    pub(crate) async fn flush(&self) {
+        let (done, flushed) = oneshot::channel();
+        if self.flushes.send(done).is_ok() {
+            let _ = flushed.await;
+        }
+    }
+}
+
+static UNFINISHED_RELAYS: Mutex<Vec<JoinHandle<()>>> = Mutex::new(Vec::new());
+
+pub async fn finish_ipc_follower_relays() {
+    let relays = core::mem::take(
+        &mut *UNFINISHED_RELAYS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner),
+    );
+    for relay in relays {
+        let _ = relay.await;
+    }
+}
+
+pub(crate) fn spawn_follower_relay(
+    writer: Arc<AsyncMutex<IpcWriter>>,
+    copies: Option<Bus>,
+    progress: Option<PipelineProgress>,
+) -> FollowerRelay {
+    let (flushes, requests) = unbounded_channel();
+    let relay = RelayTask {
+        writer,
+        copies,
+        progress,
+        sent_position: None,
+    };
+    let task = tokio::spawn(relay.run(requests));
+    let mut unfinished = UNFINISHED_RELAYS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    unfinished.retain(|relay| !relay.is_finished());
+    unfinished.push(task);
+    FollowerRelay { flushes }
+}
+
+async fn next_copy(copies: Option<&Bus>) -> BusMessage {
+    match copies {
+        Some(copies) => match copies.recv().await {
+            Some(message) => message,
+            None => core::future::pending().await,
+        },
+        None => core::future::pending().await,
+    }
+}
+
+struct RelayTask {
+    writer: Arc<AsyncMutex<IpcWriter>>,
+    copies: Option<Bus>,
+    progress: Option<PipelineProgress>,
+    sent_position: Option<u64>,
+}
+
+impl RelayTask {
+    async fn run(mut self, mut requests: UnboundedReceiver<oneshot::Sender<()>>) {
+        let mut ticks = tokio::time::interval(POSITION_INTERVAL);
+        loop {
+            let relayed = tokio::select! {
+                message = next_copy(self.copies.as_ref()) => self.forward(message).await,
+                _ = ticks.tick(), if self.progress.is_some() => self.send_position().await,
+                request = requests.recv() => {
+                    let drained = self.drain().await;
+                    let Some(done) = request else {
+                        // the requests close when the element drops at the end of its run
+                        let _ = self.send_position().await;
+                        return;
+                    };
+                    let _ = done.send(());
+                    drained
+                }
+            };
+            if relayed.is_err() {
+                return;
+            }
+        }
+    }
+
+    async fn forward(&mut self, message: BusMessage) -> Result<(), G2gError> {
+        // `encode_bus_message` refuses state, end of stream, errors, duration and run-local messages
+        let Ok(body) = encode_message(&IpcMessage::Bus(message)) else {
+            return Ok(());
+        };
+        self.writer.lock().await.send_body(&body).await
+    }
+
+    async fn drain(&mut self) -> Result<(), G2gError> {
+        while let Some(message) = self.copies.as_ref().and_then(Bus::try_recv) {
+            self.forward(message).await?;
+        }
+        Ok(())
+    }
+
+    async fn send_position(&mut self) -> Result<(), G2gError> {
+        let position = self.progress.as_ref().and_then(PipelineProgress::position);
+        let Some(ns) = position.filter(|_| position != self.sent_position) else {
+            return Ok(());
+        };
+        self.writer
+            .lock()
+            .await
+            .send(&IpcMessage::Position(ns))
+            .await?;
+        self.sent_position = position;
+        Ok(())
+    }
 }

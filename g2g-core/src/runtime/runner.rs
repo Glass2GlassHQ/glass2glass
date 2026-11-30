@@ -278,6 +278,9 @@ pub trait SourceLoop: ElementBound {
     // the controller of a stateful run, for a source that relays the pipeline state elsewhere
     fn set_state_controller(&mut self, _state: crate::runtime::StateController) {}
 
+    // the run's position and duration, for a source that relays them elsewhere
+    fn set_progress(&mut self, _progress: crate::runtime::PipelineProgress) {}
+
     // the unit of the positions this source repositions to, `None` when it cannot seek
     fn seek_format(&self) -> Option<SeekFormat> {
         None

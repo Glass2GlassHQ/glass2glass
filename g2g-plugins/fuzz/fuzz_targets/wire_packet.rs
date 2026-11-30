@@ -3,12 +3,20 @@
 // SPDX-License-Identifier: MPL-2.0
 
 #![no_main]
-// g2g_core::wire packet and seek decoding, which the remote sources and
-// ipcpipelinesrc run on every message a peer sends.
+// g2g_core::wire packet, seek and bus message decoding, which the remote
+// sources and the ipcpipeline elements run on every message a peer sends.
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
     let _ = g2g_core::wire::decode_seek(data);
+    if let Ok(message) = g2g_core::wire::decode_bus_message(data) {
+        let encoded =
+            g2g_core::wire::encode_bus_message(&message).expect("a decoded message encodes");
+        // level readings can be NaN, which is never equal to itself
+        let decoded =
+            g2g_core::wire::decode_bus_message(&encoded).expect("a re-encoded message decodes");
+        assert_eq!(g2g_core::wire::encode_bus_message(&decoded), Ok(encoded));
+    }
     let Ok(packet) = g2g_core::wire::decode_packet(data) else {
         return;
     };

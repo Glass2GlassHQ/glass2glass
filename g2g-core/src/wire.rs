@@ -60,6 +60,11 @@ use crate::meta::FrameMetaSet;
 use crate::segment::{Seek, SeekFlags, SeekType, Segment};
 use crate::tensor::MAX_TENSOR_RANK;
 
+#[cfg(feature = "runtime")]
+mod bus_message;
+#[cfg(feature = "runtime")]
+pub use bus_message::{decode_bus_message, encode_bus_message};
+
 /// Wire format version, the first byte of every encoded packet. Bumped on any
 /// incompatible layout change so a decoder rejects a mismatched peer up front
 /// rather than mis-parsing. Version 2 added the four colorimetry bytes to both
@@ -157,8 +162,7 @@ impl Writer {
         self.u32(b.len() as u32);
         self.buf.extend_from_slice(b);
     }
-    /// Only the metadata path (`BlobMeta` headers) writes strings.
-    #[cfg_attr(not(feature = "metadata"), allow(dead_code))]
+    #[cfg_attr(not(any(feature = "metadata", feature = "runtime")), allow(dead_code))]
     fn str(&mut self, s: &str) {
         self.bytes(s.as_bytes());
     }
@@ -219,8 +223,7 @@ impl<'a> Reader<'a> {
         let len = self.u32()? as usize;
         Ok(self.take(len)?.to_vec())
     }
-    /// Only the metadata path reads strings.
-    #[cfg_attr(not(feature = "metadata"), allow(dead_code))]
+    #[cfg_attr(not(any(feature = "metadata", feature = "runtime")), allow(dead_code))]
     fn str(&mut self) -> Result<String, WireError> {
         String::from_utf8(self.bytes()?).map_err(|_| WireError::BadTag)
     }
@@ -1411,15 +1414,13 @@ fn put_meta(w: &mut Writer, meta: &FrameMetaSet) {
     }
 }
 
-/// An optional `u16` as a presence flag then the value (only the HDR meta needs
-/// one, so it is not a `Writer` primitive).
-#[cfg(feature = "metadata")]
+#[cfg(any(feature = "metadata", feature = "runtime"))]
 fn put_opt_u16(w: &mut Writer, v: Option<u16>) {
     w.bool(v.is_some());
     w.u32(v.unwrap_or(0) as u32);
 }
 
-#[cfg(feature = "metadata")]
+#[cfg(any(feature = "metadata", feature = "runtime"))]
 fn get_opt_u16(r: &mut Reader) -> Result<Option<u16>, WireError> {
     let present = r.bool()?;
     let v = u16::try_from(r.u32()?).map_err(|_| WireError::BadTag)?;

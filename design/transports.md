@@ -1293,7 +1293,9 @@ Either half of the graph can be the follower.
 Each message is a `u32` little-endian length, a one-byte tag and a body. Tag 0
 carries a wire-codec `PipelinePacket`, tag 1 a `PipelineState` byte, tag 2 UTF-8
 error text, tag 3 a `LatencyReport`, tag 4 a seek id and a wire-codec `Seek`
-(`wire::encode_seek`), tag 5 a seek id and its `SeekOutcome`. A follower parks its sinks below `Playing`, and frames that reach it
+(`wire::encode_seek`), tag 5 a seek id and its `SeekOutcome`, tag 6 a
+`BusMessage` (`wire::encode_bus_message`), tag 7 a position and tag 8 a
+duration, both `u64` nanoseconds. A follower parks its sinks below `Playing`, and frames that reach it
 before the state fill its links and block the read of the state message behind
 them. So a controlling `ipcpipelinesink` sends the current state before any data
 whenever the state changed since the last one sent, and a relay task sends
@@ -1323,13 +1325,42 @@ already sent `Eos`, so `g2g-launch --ipc-follower` runs with
 seek in the upstream process needs no relay, because its `Flush` and `Segment`
 cross as data.
 
+A follower sends its bus messages to the controller, which posts them on its own
+bus. The first follower `ipcpipelinesink` or `ipcpipelinesrc` in a run takes the
+run's only `BusHandle::subscribe` copy of every posted message. `wire::encode_bus_message`
+covers info, warnings, element errors, tags, buffering, QoS, segment done, level,
+checksums, receive timeouts, source restarts, metadata records and custom
+messages. State changes, end of stream, errors and duration have their own ipc
+messages, and the rest describe the follower's run alone, so they stay there. A
+warning naming a missing library or codec does not cross, because its
+`&'static str` name cannot be rebuilt on the other side.
+
+The runner hands every source and element the run's `PipelineProgress` through
+`set_progress`. A follower `ipcpipelinesrc` sends its run's position every 100 ms
+when it changed, and the controlling `ipcpipelinesink` publishes it through the
+`SinkPosition` it adopts. A follower `ipcpipelinesink` sends its run's duration
+ahead of the next packet when it changed, and the controlling `ipcpipelinesrc`
+publishes it with `runtime::publish_duration`.
+
+One task per follower element forwards the bus copies and the position. A
+follower `ipcpipelinesink` has it flush before sending `Eos`, because the
+controlling `ipcpipelinesrc` stops reading there. A follower `ipcpipelinesrc`
+drops after its run ends, and its task then sends what is queued and the final
+position before closing the socket. A controlling `ipcpipelinesink` waits for
+that close after sending `Eos`, so its run ends after the follower's and fails
+if the follower failed. The task needs its runtime after the run returns, so a
+follower on a current-thread runtime awaits `finish_ipc_follower_relays`, as
+`g2g-launch --ipc-follower` does.
+
 The receiving side validates everything the peer sends: message length
 (`max-packet-size`, 512 MiB), video dimensions in caps (`max-width` and
 `max-height`, 16384, with `Dim::Any` refused), raw video frames shorter than
 their caps, error text length (`max-message-size`, 4096 bytes), control
-messages per second (`max-control-rate`, 200), data, latency or seek answers
-sent to a sink, state or seeks sent to a controller, seeks sent to a source, seek
-answers with no seek waiting, and unknown tags. A violation, an error message, or the peer
+messages per second (`max-control-rate`, 200), data, latency, durations or seek
+answers sent to a sink, state or seeks sent to a controller, bus messages,
+positions or durations sent to a follower, seeks or positions sent to a source,
+seek answers with no seek waiting, malformed bus messages, and unknown tags. Bus
+messages, positions and durations count as control messages. A violation, an error message, or the peer
 closing before `Eos` fails the run with `NetworkFailure::Stream` and posts a bus
 `Error`. A follower `ipcpipelinesrc` whose downstream push fails sends the error
 text to the controller.

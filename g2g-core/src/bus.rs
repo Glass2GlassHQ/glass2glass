@@ -14,6 +14,10 @@
 //! never stall an element on the data path. The application drains with
 //! `try_recv` (non-blocking) or `recv` (awaiting).
 
+use alloc::sync::Arc;
+
+use spin::Mutex;
+
 use crate::error::G2gError;
 use crate::runtime::solver::NegotiationFailure;
 use crate::runtime::{bounded, Receiver, Sender};
@@ -334,19 +338,44 @@ pub enum SourceRestartReason {
 #[derive(Debug, Clone)]
 pub struct BusHandle {
     tx: Sender<BusMessage>,
+    tap: Arc<Mutex<Option<Sender<BusMessage>>>>,
 }
+
+const TAP_DEPTH: usize = 256;
 
 impl BusHandle {
     /// Post without blocking. Returns `false` if the bus is full or closed —
     /// control messages must never stall an element, so a full bus drops the
     /// message rather than applying backpressure.
     pub fn try_post(&self, message: BusMessage) -> bool {
+        self.copy_to_tap(&message);
         self.tx.try_send(message).is_ok()
     }
 
     /// Post, awaiting capacity. `Shutdown` if the bus (its [`Bus`]) is gone.
     pub async fn post(&self, message: BusMessage) -> Result<(), G2gError> {
+        self.copy_to_tap(&message);
         self.tx.send(message).await.map_err(|_| G2gError::Shutdown)
+    }
+
+    fn copy_to_tap(&self, message: &BusMessage) {
+        let tap = self.tap.lock().clone();
+        if let Some(tap) = tap {
+            let _ = tap.try_send(message.clone());
+        }
+    }
+
+    pub fn subscribe(&self) -> Option<Bus> {
+        let mut tap = self.tap.lock();
+        if tap
+            .as_ref()
+            .is_some_and(|subscribed| !subscribed.is_closed())
+        {
+            return None;
+        }
+        let (copies, rx) = bounded(TAP_DEPTH);
+        *tap = Some(copies);
+        Some(Bus { rx })
     }
 }
 
@@ -361,7 +390,8 @@ impl Bus {
     /// Clone the handle to hand producers to more elements.
     pub fn new(capacity: usize) -> (Bus, BusHandle) {
         let (tx, rx) = bounded::<BusMessage>(capacity);
-        (Bus { rx }, BusHandle { tx })
+        let tap = Arc::new(Mutex::new(None));
+        (Bus { rx }, BusHandle { tx, tap })
     }
 
     /// Non-blocking drain of one message; `None` when empty.
@@ -409,6 +439,21 @@ mod tests {
             !handle.try_post(BusMessage::Custom(2)),
             "full bus drops the message"
         );
+    }
+
+    #[test]
+    fn one_subscriber_at_a_time_gets_a_copy_of_every_post() {
+        let (bus, handle) = Bus::new(4);
+        let tap = handle.subscribe().expect("the first subscriber");
+        assert!(handle.clone().subscribe().is_none());
+        assert!(handle.try_post(BusMessage::Custom(1)));
+        assert_eq!(bus.try_recv(), Some(BusMessage::Custom(1)));
+        assert_eq!(tap.try_recv(), Some(BusMessage::Custom(1)));
+
+        drop(tap);
+        let tap = handle.subscribe().expect("the subscription ended");
+        block_on(handle.post(BusMessage::Custom(2))).expect("the bus is open");
+        assert_eq!(tap.try_recv(), Some(BusMessage::Custom(2)));
     }
 
     #[test]

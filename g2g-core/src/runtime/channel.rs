@@ -154,6 +154,10 @@ impl<T> Sender<T> {
         Ok(())
     }
 
+    pub fn is_closed(&self) -> bool {
+        self.inner.lock().receivers == 0
+    }
+
     pub fn send(&self, value: T) -> SendFuture<'_, T> {
         SendFuture {
             sender: self,

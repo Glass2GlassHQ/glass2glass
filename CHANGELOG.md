@@ -6,6 +6,7 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M2664: An ipcpipeline follower sends its bus messages, position and duration to the controlling process.
 - M2663: CI fails on any new RustSec advisory, and SECURITY.md says how to report a vulnerability.
 - M2662: Dependencies with published vulnerabilities, among them quinn-proto, rustls, h2 and the bundled SQLite, moved to fixed releases.
 - M2661: A fuzz target covers wire packet and seek decoding, and the fuzz crate builds again.

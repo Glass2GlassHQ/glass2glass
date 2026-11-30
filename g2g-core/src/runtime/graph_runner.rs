@@ -2752,6 +2752,13 @@ fn plan_arms<'a>(
     } = inputs;
     let mut planned = Vec::with_capacity(topo.len());
     for &node in topo {
+        if let Some(progress) = progress {
+            match vg.element_mut(node) {
+                Some(GraphNodeRef::Source(src)) => src.set_progress(progress.clone()),
+                Some(GraphNodeRef::Element(elem)) => elem.set_progress(progress.clone()),
+                _ => {}
+            }
+        }
         let index = node.0 as usize;
         let kind = vg.kind(node);
         let in_e: Vec<usize> = vg.in_edges(node).to_vec();
@@ -5057,7 +5064,7 @@ impl<S: MultiOutputSink + ?Sized> MultiOutputSink for SourceFrameSpans<'_, S> {
     }
 }
 
-fn publish_duration(
+pub fn publish_duration(
     progress: Option<&PipelineProgress>,
     bus: Option<&BusHandle>,
     duration_ns: u64,

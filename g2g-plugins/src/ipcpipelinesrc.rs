@@ -14,19 +14,19 @@ use tokio::net::unix::OwnedReadHalf;
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::task::JoinHandle;
 
-use g2g_core::bus::{BusHandle, BusMessage};
+use g2g_core::bus::{Bus, BusHandle, BusMessage};
 use g2g_core::g2g_error;
 use g2g_core::log::LogSource;
 use g2g_core::runtime::{
-    select2, Either, PendingSeekAnswer, SeekController, SeekFormat, SeekRefusal, SourceLoop,
-    StateController,
+    publish_duration, select2, Either, PendingSeekAnswer, PipelineProgress, SeekController,
+    SeekFormat, SeekRefusal, SourceLoop, StateController,
 };
 use g2g_core::{
     Caps, CapsConstraint, CapsSet, ConfigureOutcome, ElementMetadata, G2gError, LatencyReport,
     NetworkFailure, OutputSink, PipelinePacket, PropError, PropValue, PropertySpec,
 };
 
-use crate::ipcchannel::{self, ControlRate, IpcMessage, IpcSettings, IpcWriter};
+use crate::ipcchannel::{self, ControlRate, FollowerRelay, IpcMessage, IpcSettings, IpcWriter};
 use crate::remotewire::{leading_caps, FramedRead};
 
 #[derive(Debug)]
@@ -34,12 +34,14 @@ struct SrcLink {
     reader: OwnedReadHalf,
     framed: FramedRead,
     writer: Arc<AsyncMutex<IpcWriter>>,
-    relay: Option<JoinHandle<()>>,
+    state_relay: Option<JoinHandle<()>>,
+    copies: Option<Bus>,
+    follower_relay: Option<FollowerRelay>,
 }
 
 impl Drop for SrcLink {
     fn drop(&mut self) {
-        if let Some(relay) = &self.relay {
+        if let Some(relay) = &self.state_relay {
             relay.abort();
         }
     }
@@ -57,6 +59,9 @@ pub struct IpcPipelineSrc {
     control_rate: Option<ControlRate>,
     peer_latency: LatencyReport,
     peer_latency_changed: bool,
+    progress: Option<PipelineProgress>,
+    peer_duration: Option<u64>,
+    peer_duration_changed: bool,
     seeks: Option<SeekController>,
     next_seek_id: u32,
     unanswered_seeks: VecDeque<(u32, PendingSeekAnswer)>,
@@ -93,14 +98,23 @@ impl IpcPipelineSrc {
             return Ok(());
         }
         let connection = ipcchannel::connect(self.settings.fds)?;
-        let relay = (!self.follows()).then(|| {
+        let follows = self.follows();
+        let state_relay = (!follows).then(|| {
             ipcchannel::spawn_state_relay(Arc::clone(&connection.writer), self.state.clone())
         });
+        // copies posted before `run` wait in the subscription
+        let copies = self
+            .bus
+            .as_ref()
+            .filter(|_| follows)
+            .and_then(BusHandle::subscribe);
         self.link = Some(SrcLink {
             reader: connection.reader,
             framed: FramedRead::default(),
             writer: connection.writer,
-            relay,
+            state_relay,
+            copies,
+            follower_relay: None,
         });
         Ok(())
     }
@@ -132,6 +146,11 @@ impl IpcPipelineSrc {
             if !matches!(message, IpcMessage::Data(_)) {
                 self.admit_control()?;
             }
+            if self.follows() && matches!(message, IpcMessage::Bus(_) | IpcMessage::Duration(_)) {
+                return Err(self.fail(
+                    "the peer sent a bus message or a duration, which only a follower pipeline may do",
+                ));
+            }
             match message {
                 IpcMessage::Data(packet) => return self.checked(packet).map(Some),
                 IpcMessage::State(state) => {
@@ -161,6 +180,18 @@ impl IpcPipelineSrc {
                 }
                 IpcMessage::Seek { .. } => {
                     return Err(self.fail("the peer sent a seek to a source"));
+                }
+                IpcMessage::Position(_) => {
+                    return Err(self.fail("the peer sent a position to a source"));
+                }
+                IpcMessage::Bus(message) => {
+                    if let Some(bus) = &self.bus {
+                        bus.try_post(message);
+                    }
+                }
+                IpcMessage::Duration(ns) => {
+                    self.peer_duration_changed |= self.peer_duration != Some(ns);
+                    self.peer_duration = Some(ns);
                 }
             }
         }
@@ -225,6 +256,28 @@ impl IpcPipelineSrc {
         Ok(caps)
     }
 
+    fn start_follower_relay(&mut self) -> Result<(), G2gError> {
+        if !self.follows() {
+            return Ok(());
+        }
+        let link = self.link.as_mut().ok_or(G2gError::NotConfigured)?;
+        link.follower_relay = Some(ipcchannel::spawn_follower_relay(
+            Arc::clone(&link.writer),
+            link.copies.take(),
+            self.progress.clone(),
+        ));
+        Ok(())
+    }
+
+    fn publish_peer_duration(&mut self) {
+        if let (true, Some(ns)) = (
+            core::mem::take(&mut self.peer_duration_changed),
+            self.peer_duration,
+        ) {
+            publish_duration(self.progress.as_ref(), self.bus.as_ref(), ns);
+        }
+    }
+
     async fn report_failure(&self, error: &G2gError) {
         let Some(link) = &self.link else {
             return;
@@ -276,6 +329,10 @@ impl SourceLoop for IpcPipelineSrc {
         self.state = Some(state);
     }
 
+    fn set_progress(&mut self, progress: PipelineProgress) {
+        self.progress = Some(progress);
+    }
+
     fn latency(&self) -> LatencyReport {
         self.peer_latency
     }
@@ -318,6 +375,8 @@ impl SourceLoop for IpcPipelineSrc {
                 return Err(G2gError::NotConfigured);
             }
             let caps = self.discovered.clone().ok_or(G2gError::NotConfigured)?;
+            self.start_follower_relay()?;
+            self.publish_peer_duration();
             out.push(PipelinePacket::CapsChanged(caps)).await?;
             let mut emitted = 0u64;
             loop {
@@ -325,6 +384,7 @@ impl SourceLoop for IpcPipelineSrc {
                 if core::mem::take(&mut self.peer_latency_changed) {
                     out.latency_changed(self.peer_latency);
                 }
+                self.publish_peer_duration();
                 let Some(packet) = packet else {
                     return Err(self.fail("the peer closed the link without an end of stream"));
                 };

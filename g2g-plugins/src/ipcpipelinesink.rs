@@ -22,7 +22,10 @@ use g2g_core::bus::{BusHandle, BusMessage};
 use g2g_core::g2g_error;
 use g2g_core::log::Target;
 use g2g_core::memory::DomainSet;
-use g2g_core::runtime::{SeekController, SeekOutcome, SeekRefusal, SeekTicket, StateController};
+use g2g_core::runtime::{
+    PipelineProgress, SeekController, SeekOutcome, SeekRefusal, SeekTicket, SinkPosition,
+    StateController,
+};
 use g2g_core::wire::ENCODABLE_DOMAINS;
 use g2g_core::{
     AsyncElement, Caps, CapsConstraint, ConfigureOutcome, ElementMetadata, G2gError, LatencyReport,
@@ -30,7 +33,9 @@ use g2g_core::{
     PropertySpec,
 };
 
-use crate::ipcchannel::{self, ControlRate, IpcLimits, IpcMessage, IpcSettings, IpcWriter};
+use crate::ipcchannel::{
+    self, ControlRate, FollowerRelay, IpcLimits, IpcMessage, IpcSettings, IpcWriter,
+};
 use crate::remotewire::{FramedRead, PeerCaps};
 
 const LOG_CATEGORY: &str = "ipcpipelinesink";
@@ -40,11 +45,14 @@ struct SinkLink {
     writer: Arc<AsyncMutex<IpcWriter>>,
     failure: Arc<Mutex<Option<String>>>,
     ended: Arc<AtomicBool>,
+    reader: JoinHandle<()>,
     tasks: Vec<JoinHandle<()>>,
+    relay: Option<FollowerRelay>,
 }
 
 impl Drop for SinkLink {
     fn drop(&mut self) {
+        self.reader.abort();
         for task in &self.tasks {
             task.abort();
         }
@@ -57,6 +65,8 @@ pub struct IpcPipelineSink {
     state: Option<StateController>,
     seeks: Option<SeekController>,
     path_latency: LatencyReport,
+    progress: Option<PipelineProgress>,
+    played: Arc<Mutex<Option<SinkPosition>>>,
     bus: Option<BusHandle>,
     caps: PeerCaps,
     link: Option<SinkLink>,
@@ -90,6 +100,7 @@ struct PeerReader {
     follower_state: Option<StateController>,
     seeks: Option<SeekController>,
     seek_answers: SeekAnswerQueue,
+    played: Arc<Mutex<Option<SinkPosition>>>,
     bus: Option<BusHandle>,
     failure: Arc<Mutex<Option<String>>>,
     ended: Arc<AtomicBool>,
@@ -97,6 +108,8 @@ struct PeerReader {
 
 const CONTROLLER_ONLY: &str =
     "the peer sent a state change or a seek, which only the controlling pipeline may do";
+const FOLLOWER_ONLY: &str =
+    "the peer sent a bus message or a position, which only a follower pipeline may do";
 
 impl PeerReader {
     async fn read_until_failure(mut self) {
@@ -150,8 +163,27 @@ impl PeerReader {
                         return Some("the seek answers stopped".into());
                     }
                 }
-                IpcMessage::Data(_) | IpcMessage::Latency(_) | IpcMessage::SeekAnswer { .. } => {
-                    return Some("the peer sent a sink data, latency or a seek answer".into());
+                IpcMessage::Bus(_) | IpcMessage::Position(_) if self.follower_state.is_some() => {
+                    return Some(FOLLOWER_ONLY.into());
+                }
+                IpcMessage::Bus(message) => {
+                    if let Some(bus) = &self.bus {
+                        bus.try_post(message);
+                    }
+                }
+                IpcMessage::Position(ns) => {
+                    if let Some(played) = self.played.lock().ok().and_then(|played| played.clone())
+                    {
+                        played.set(ns);
+                    }
+                }
+                IpcMessage::Data(_)
+                | IpcMessage::Latency(_)
+                | IpcMessage::SeekAnswer { .. }
+                | IpcMessage::Duration(_) => {
+                    return Some(
+                        "the peer sent a sink data, latency, a duration or a seek answer".into(),
+                    );
                 }
             }
         }
@@ -181,30 +213,53 @@ impl IpcPipelineSink {
             Arc::clone(&connection.writer),
             queued_seeks,
         ))]);
-        if follower_state.is_none() {
+        let relay = if follower_state.is_none() {
             tasks.push(ipcchannel::spawn_state_relay(
                 Arc::clone(&connection.writer),
                 self.state.clone(),
             ));
-        }
+            None
+        } else {
+            let copies = self.bus.as_ref().and_then(BusHandle::subscribe);
+            Some(ipcchannel::spawn_follower_relay(
+                Arc::clone(&connection.writer),
+                copies,
+                None,
+            ))
+        };
         let reader = PeerReader {
             reader: connection.reader,
             limits: self.settings.limits,
             follower_state,
             seeks: self.seeks.clone(),
             seek_answers,
+            played: Arc::clone(&self.played),
             bus: self.bus.clone(),
             failure: Arc::clone(&failure),
             ended: Arc::clone(&ended),
         };
-        tasks.push(tokio::spawn(reader.read_until_failure()));
         self.link = Some(SinkLink {
             writer: connection.writer,
             failure,
             ended,
+            reader: tokio::spawn(reader.read_until_failure()),
             tasks,
+            relay,
         });
         Ok(())
+    }
+
+    async fn await_follower_end(&mut self) -> Result<(), G2gError> {
+        let link = self.link.as_mut().ok_or(G2gError::NotConfigured)?;
+        // the follower closes the link after its run ends and its relay drains
+        let _ = (&mut link.reader).await;
+        match self.peer_failure() {
+            Some(reason) => {
+                g2g_error!(Target::category(LOG_CATEGORY), "{reason}");
+                Err(stream_failure())
+            }
+            None => Ok(()),
+        }
     }
 
     fn peer_failure(&self) -> Option<String> {
@@ -214,8 +269,14 @@ impl IpcPipelineSink {
 
     async fn deliver(&mut self, packet: PipelinePacket) -> Result<(), G2gError> {
         let link = self.link.as_ref().ok_or(G2gError::NotConfigured)?;
+        if let (PipelinePacket::Eos, Some(relay)) = (&packet, &link.relay) {
+            // the controller stops reading at the end of stream
+            relay.flush().await;
+        }
         let mut writer = link.writer.lock().await;
-        if !ipcchannel::follows(self.state.as_ref()) {
+        if ipcchannel::follows(self.state.as_ref()) {
+            writer.send_duration(self.progress.as_ref()).await?;
+        } else {
             // the follower parks its sinks until its state arrives, so data sent first fills its links
             writer.send_state(self.state.as_ref()).await?;
         }
@@ -274,6 +335,20 @@ impl AsyncElement for IpcPipelineSink {
         self.path_latency = path;
     }
 
+    fn set_progress(&mut self, progress: PipelineProgress) {
+        self.progress = Some(progress);
+    }
+
+    fn adopt_position(&mut self, position: SinkPosition) -> Option<SinkPosition> {
+        if ipcchannel::follows(self.state.as_ref()) {
+            return Some(position);
+        }
+        if let Ok(mut played) = self.played.lock() {
+            *played = Some(position);
+        }
+        None
+    }
+
     fn process<'a>(
         &'a mut self,
         packet: PipelinePacket,
@@ -288,7 +363,12 @@ impl AsyncElement for IpcPipelineSink {
                 self.caps.set_current(caps);
                 return Ok(());
             }
-            self.deliver(packet).await
+            let ends = matches!(packet, PipelinePacket::Eos);
+            self.deliver(packet).await?;
+            if ends && !ipcchannel::follows(self.state.as_ref()) {
+                self.await_follower_end().await?;
+            }
+            Ok(())
         })
     }
 

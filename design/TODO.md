@@ -266,8 +266,7 @@ libraries installed.
   latency of `remotesink` / `remotesrc` and `remotewtsink` / `remotewtsrc`
   between two machines that reach each other directly, not through an ssh
   tunnel.
-- **ipcpipeline.** Carry bus messages, and position and duration queries
-  across the socket. Send the path latency again when it changes mid-run. Let
+- **ipcpipeline.** Send the path latency again when it changes mid-run. Let
   one controller drive several followers, and several sinks feed one follower.
   Run it on macOS. Add a spawn helper that starts the follower with privileges
   dropped (seccomp, Landlock, namespaces).

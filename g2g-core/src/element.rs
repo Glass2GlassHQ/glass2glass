@@ -592,6 +592,10 @@ pub trait AsyncElement: ElementBound {
     #[cfg(feature = "runtime")]
     fn set_state_controller(&mut self, _state: crate::runtime::StateController) {}
 
+    // the run's position and duration, for an element that relays them elsewhere
+    #[cfg(feature = "runtime")]
+    fn set_progress(&mut self, _progress: crate::runtime::PipelineProgress) {}
+
     // how this element serves a time seek, `None` when it cannot
     #[cfg(feature = "runtime")]
     fn seek_route(&self) -> Option<crate::runtime::ElementSeekRoute> {
@@ -853,6 +857,9 @@ pub trait DynAsyncElement: ElementBound {
     fn set_state_controller(&mut self, _state: crate::runtime::StateController) {}
 
     #[cfg(feature = "runtime")]
+    fn set_progress(&mut self, _progress: crate::runtime::PipelineProgress) {}
+
+    #[cfg(feature = "runtime")]
     fn seek_route(&self) -> Option<crate::runtime::ElementSeekRoute> {
         None
     }
@@ -1108,6 +1115,11 @@ impl<T: AsyncElement> DynAsyncElement for T {
     }
 
     #[cfg(feature = "runtime")]
+    fn set_progress(&mut self, progress: crate::runtime::PipelineProgress) {
+        AsyncElement::set_progress(self, progress)
+    }
+
+    #[cfg(feature = "runtime")]
     fn seek_route(&self) -> Option<crate::runtime::ElementSeekRoute> {
         AsyncElement::seek_route(self)
     }
@@ -1359,6 +1371,11 @@ impl<'b> DynAsyncElement for &'b mut (dyn DynAsyncElement + 'b) {
     #[cfg(feature = "runtime")]
     fn set_state_controller(&mut self, state: crate::runtime::StateController) {
         (**self).set_state_controller(state)
+    }
+
+    #[cfg(feature = "runtime")]
+    fn set_progress(&mut self, progress: crate::runtime::PipelineProgress) {
+        (**self).set_progress(progress)
     }
 
     #[cfg(feature = "runtime")]

@@ -1186,7 +1186,8 @@ let fd = parent_end.into_raw_fd();
 ```
 
 The child takes its state from the parent, and a seek in the parent repositions
-the child's source. The parent checks everything the child sends against size
+the child's source. The child's bus messages, position and duration reach the
+parent's bus and `PipelineProgress`. The parent checks everything the child sends against size
 and rate limits, which are properties on both elements. Frames are copied over the socket, so send compressed video when the
 child is downstream. Details are in
 [design/transports.md](design/transports.md#process-isolation). Feature:

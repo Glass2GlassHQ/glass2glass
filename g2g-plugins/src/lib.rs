@@ -1381,6 +1381,8 @@ mod remotewire;
 #[cfg(all(unix, feature = "ipcpipeline"))]
 mod ipcchannel;
 #[cfg(all(unix, feature = "ipcpipeline"))]
+pub use ipcchannel::finish_ipc_follower_relays;
+#[cfg(all(unix, feature = "ipcpipeline"))]
 pub mod ipcpipelinesink;
 #[cfg(all(unix, feature = "ipcpipeline"))]
 pub mod ipcpipelinesrc;

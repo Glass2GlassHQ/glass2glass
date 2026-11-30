@@ -1082,6 +1082,10 @@ fn launch() {
             })
             .await
         });
+        #[cfg(all(unix, feature = "ipcpipeline"))]
+        if opts.ipc_follower {
+            rt.block_on(g2g_plugins::finish_ipc_follower_relays());
+        }
         if STATUS_LINE_SHOWN.swap(false, Ordering::Relaxed) {
             eprintln!(); // move off the \r status line before the summary
         }
