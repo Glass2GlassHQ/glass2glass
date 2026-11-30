@@ -608,6 +608,15 @@ Two fan structures have non-trivial joins:
   spliced. A consumer that shares a device-resident domain with its producer (any
   `DomainSet::ALL` consumer does) never gets a converter. The GPU-to-GPU bridge
   is reserved for ends whose best shared domain is system memory.
+  The elements that pass frames through without reading their bytes declare it
+  too: `identity`, `valve`, `clocksync`, `watchdog`, `trim`, `taginject`,
+  `togglerecord`, `errorignore`, `capssetter`, `avoffset`, `metareplay`,
+  `progressreport` and `imagefreeze`, as do `videorate`, `deinterlace`,
+  `tracker` and the overlay and timestamp elements. An element that reports its default
+  System output while forwarding GPU frames hides them from the trace, so the
+  splice misses the download behind it. `gopreverse` is left out because it holds
+  a whole GOP, and forwarding the downstream proposal past it could exhaust a
+  decoder's GPU surface pool.
 - **Muxer boundary.** A muxer states its per-pad demand through
   `MultiInputElement::propose_allocation_for_input(pad, caps)` (default `None`,
   so a plain container muxer imposes nothing). The declaration half holds here

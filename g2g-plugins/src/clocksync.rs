@@ -187,6 +187,10 @@ impl AsyncElement for ClockSyncTransform {
         }
     }
 
+    fn output_domain_follows_input(&self) -> bool {
+        true
+    }
+
     fn process<'a>(
         &'a mut self,
         packet: PipelinePacket,

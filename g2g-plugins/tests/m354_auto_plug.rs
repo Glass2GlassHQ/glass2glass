@@ -24,6 +24,7 @@ use g2g_core::{
 };
 use g2g_plugins::capsfilter::CapsFilter;
 use g2g_plugins::deinterlace::{Deinterlace, DeinterlaceMode};
+use g2g_plugins::identity::IdentityTransform;
 
 struct NullClock;
 impl PipelineClock for NullClock {
@@ -248,6 +249,31 @@ async fn download_goes_after_a_chain_of_capsfilters() {
     let converter = feeder(&g, snk);
     assert_eq!(element_name(&g, converter), "FakeConverter");
     assert_eq!(feeder(&g, converter), second);
+
+    run_graph(g, &NullClock, 4).await.expect("runs");
+    assert_eq!(*seen.lock().unwrap(), 3);
+}
+
+#[tokio::test]
+async fn download_goes_after_an_identity() {
+    let seen = Arc::new(Mutex::new(0u64));
+    let mut g: Graph<GraphNode> = Graph::new();
+    let src = g.add_source(GraphNode::source(FakeSource {
+        count: 3,
+        domains: DomainSet::only(MemoryDomainKind::Cuda),
+    }));
+    let identity = g.add_transform(GraphNode::element(IdentityTransform::new()));
+    let snk = g.add_sink(GraphNode::element(DomainSink {
+        requires: DomainSet::only(MemoryDomainKind::System),
+        seen: Arc::clone(&seen),
+    }));
+    g.link(src, identity).unwrap();
+    g.link(identity, snk).unwrap();
+
+    let g = auto_plug_domain_converters(g, &fake_factory);
+    let converter = feeder(&g, snk);
+    assert_eq!(element_name(&g, converter), "FakeConverter");
+    assert_eq!(feeder(&g, converter), identity);
 
     run_graph(g, &NullClock, 4).await.expect("runs");
     assert_eq!(*seen.lock().unwrap(), 3);

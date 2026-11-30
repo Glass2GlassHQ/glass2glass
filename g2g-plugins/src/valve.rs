@@ -100,6 +100,10 @@ impl AsyncElement for Valve {
         Ok(ConfigureOutcome::Accepted)
     }
 
+    fn output_domain_follows_input(&self) -> bool {
+        true
+    }
+
     fn process<'a>(
         &'a mut self,
         packet: PipelinePacket,

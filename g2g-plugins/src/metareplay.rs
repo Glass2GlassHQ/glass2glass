@@ -289,6 +289,10 @@ impl AsyncElement for MetaReplay {
         self.log_name.set_category(category);
     }
 
+    fn output_domain_follows_input(&self) -> bool {
+        true
+    }
+
     fn process<'a>(
         &'a mut self,
         packet: PipelinePacket,
