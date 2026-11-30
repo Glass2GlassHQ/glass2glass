@@ -10,7 +10,7 @@ use core::time::Duration;
 use futures_util::{SinkExt, StreamExt};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::WebSocketStream;
@@ -24,7 +24,7 @@ use g2g_core::{G2gError, NetworkFailure, PipelinePacket};
 use crate::abortondrop::AbortOnDrop;
 use crate::datachannel::{DataChannelTransportEnds, MAX_MESSAGE_SIZE};
 use crate::remotecertificate::{accept_tls, dial_tls};
-use crate::remotewire::map_wire;
+use crate::remotewire::{map_wire, END_OF_STREAM_RECEIPT_TIMEOUT};
 use crate::remotewtio::{wt_err, SharedDataChannel};
 use crate::remotewttrack::{deliver_track_packet, SharedTrackOutgoing, TrackArrival};
 
@@ -34,6 +34,8 @@ const VIDEO_TAG: u8 = 0;
 const MESSAGE_TAG: u8 = 1;
 const KEYFRAME_REQUEST_TAG: u8 = 2;
 const TRACK_TAG: u8 = 3;
+// the receiver read the sender's Eos
+const END_OF_STREAM_RECEIVED_TAG: u8 = 4;
 
 const QUEUED_VIDEO_PACKETS: usize = 1;
 const RECEIVED_VIDEO_PACKETS: usize = 2;
@@ -80,6 +82,7 @@ pub struct WsLink {
     delta_dropped: bool,
     dropping_until_keyframe: bool,
     writer: Option<JoinHandle<()>>,
+    end_of_stream_received: Option<oneshot::Receiver<()>>,
     _reader: AbortOnDrop,
 }
 
@@ -98,6 +101,7 @@ impl WsLink {
         let (keyframe_requests, requests_out) = mpsc::unbounded_channel();
         let (received_video_in, received_video) = mpsc::channel(RECEIVED_VIDEO_PACKETS);
         let keyframe_requested = Arc::new(AtomicBool::new(false));
+        let (end_of_stream_receipt, end_of_stream_received) = oneshot::channel();
         let messages_in = match data_channel {
             Some(channel) => Some(channel.lock().await.incoming.clone()),
             None => None,
@@ -115,6 +119,7 @@ impl WsLink {
             messages_in,
             track_incoming.cloned(),
             keyframe_requested.clone(),
+            end_of_stream_receipt,
         ));
         Self {
             video: Some(video),
@@ -124,6 +129,7 @@ impl WsLink {
             delta_dropped: false,
             dropping_until_keyframe: false,
             writer: Some(writer),
+            end_of_stream_received: Some(end_of_stream_received),
             _reader: AbortOnDrop(reader),
         }
     }
@@ -168,17 +174,37 @@ impl WsLink {
     }
 
     pub(crate) async fn recv(&mut self) -> Result<Option<PipelinePacket>, G2gError> {
-        match self.received_video.recv().await {
-            Some(body) => Ok(Some(decode_packet(&body).map_err(map_wire)?)),
-            None => Ok(None),
+        let packet = match self.received_video.recv().await {
+            Some(body) => Some(decode_packet(&body).map_err(map_wire)?),
+            None => None,
+        };
+        if matches!(packet, Some(PipelinePacket::Eos)) {
+            self.stop_receiving();
         }
+        Ok(packet)
     }
 
-    pub(crate) async fn finish(&mut self, flush_timeout: Duration) {
+    pub(crate) fn stop_receiving(&self) {
+        // a sender that already left has dropped the writer, and nothing waits for this message then
+        let _ = self
+            .keyframe_requests
+            .send(tagged(END_OF_STREAM_RECEIVED_TAG, &[]));
+    }
+
+    pub(crate) async fn finish(&mut self, flush_timeout: Duration) -> bool {
+        let received = self.end_of_stream_received.take();
+        // the socket stays open until the receipt arrives, a close frame first stops the receiver replying
+        let acknowledged = match received {
+            Some(received) => tokio::time::timeout(END_OF_STREAM_RECEIPT_TIMEOUT, received)
+                .await
+                .is_ok_and(|receipt| receipt.is_ok()),
+            None => false,
+        };
         self.video = None;
         if let Some(writer) = self.writer.take() {
             let _ = tokio::time::timeout(flush_timeout, writer).await;
         }
+        acknowledged
     }
 }
 
@@ -251,9 +277,11 @@ async fn read_socket<S>(
     messages: Option<mpsc::UnboundedSender<Vec<u8>>>,
     track: Option<mpsc::Sender<TrackArrival>>,
     keyframe_requested: Arc<AtomicBool>,
+    end_of_stream_receipt: oneshot::Sender<()>,
 ) where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    let mut end_of_stream_receipt = Some(end_of_stream_receipt);
     loop {
         let bytes = match socket.next().await {
             None | Some(Ok(Message::Close(_))) => return,
@@ -276,6 +304,11 @@ async fn read_socket<S>(
                 }
             }
             KEYFRAME_REQUEST_TAG => keyframe_requested.store(true, Ordering::Relaxed),
+            END_OF_STREAM_RECEIVED_TAG => {
+                if let Some(receipt) = end_of_stream_receipt.take() {
+                    let _ = receipt.send(());
+                }
+            }
             TRACK_TAG => {
                 let Ok(packet) = decode_packet(payload) else {
                     break;

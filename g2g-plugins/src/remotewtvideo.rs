@@ -47,6 +47,7 @@ pub(crate) fn set_video_mode(target: &mut VideoMode, value: &PropValue) -> Resul
 }
 
 pub(crate) const KEYFRAME_REQUEST: u8 = 1;
+pub(crate) const END_OF_STREAM_RECEIVED: u8 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PacketOrder {

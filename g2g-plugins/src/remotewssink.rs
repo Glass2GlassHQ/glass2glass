@@ -42,7 +42,14 @@ use tokio_tungstenite::tungstenite::client::{uri_mode, IntoClientRequest};
 use tokio_tungstenite::tungstenite::stream::Mode;
 use tokio_tungstenite::{client_async, WebSocketStream};
 
-use g2g_core::{G2gError, PipelinePacket, PropError, PropKind, PropValue, PropertySpec};
+use futures_util::StreamExt;
+use tokio_tungstenite::tungstenite::Message;
+
+use g2g_core::g2g_error;
+use g2g_core::log::Target;
+use g2g_core::{
+    G2gError, NetworkFailure, PipelinePacket, PropError, PropKind, PropValue, PropertySpec,
+};
 
 use crate::filesink::io_err;
 use crate::packetclient::PacketClient;
@@ -53,7 +60,10 @@ use crate::remotecertificate::{
 };
 use crate::remoteclient::{PacketSink, RemoteClient};
 use crate::remotetcptls::{self, RemoteStream};
+use crate::remotewire::END_OF_STREAM_RECEIPT_TIMEOUT;
 use crate::remotewsio::{bind_addr_of, send_wire, ws_err, WsAcceptor, WsCredentials};
+
+const LOG_CATEGORY: &str = "remotews";
 
 /// WebSocket `RemoteWsSink`: a [`g2g_core::wire`] stream carried one packet per
 /// binary WebSocket message, received by [`RemoteWsSrc`](crate::remotewssrc).
@@ -132,6 +142,18 @@ impl PacketSink for WsClient {
     ];
 }
 
+async fn closed_by_receiver(sock: &mut WebSocketStream<RemoteStream>) -> bool {
+    // receivers send a close frame once they read `Eos`, a refusing listener drops the connection without one
+    while let Some(message) = sock.next().await {
+        match message {
+            Ok(Message::Close(_)) => return true,
+            Ok(_) => continue,
+            Err(_) => return false,
+        }
+    }
+    false
+}
+
 impl PacketClient for WsClient {
     fn is_connected(&self) -> bool {
         self.socket.is_some()
@@ -189,10 +211,29 @@ impl PacketClient for WsClient {
 
     fn close(&mut self) -> TransportFuture<'_, ()> {
         Box::pin(async move {
-            if let Some(sock) = self.socket.as_mut() {
-                let _ = sock.close(None).await;
+            let Some(sock) = self.socket.as_mut() else {
+                return Ok(());
+            };
+            let _ = sock.close(None).await;
+            match tokio::time::timeout(END_OF_STREAM_RECEIPT_TIMEOUT, closed_by_receiver(sock))
+                .await
+            {
+                Ok(true) => Ok(()),
+                Ok(false) => {
+                    g2g_error!(
+                        Target::category(LOG_CATEGORY),
+                        "the receiver dropped the connection without a close frame, so it did not take the end of the stream"
+                    );
+                    Err(G2gError::Network(NetworkFailure::Stream))
+                }
+                Err(_) => {
+                    g2g_error!(
+                        Target::category(LOG_CATEGORY),
+                        "the receiver sent no close frame within {END_OF_STREAM_RECEIPT_TIMEOUT:?} of the end of the stream"
+                    );
+                    Err(G2gError::Network(NetworkFailure::Stream))
+                }
             }
-            Ok(())
         })
     }
 

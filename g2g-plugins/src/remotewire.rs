@@ -18,6 +18,11 @@ use g2g_core::wire::WireError;
     all(unix, feature = "ipcpipeline")
 ))]
 pub(crate) const MAX_WIRE_BODY: usize = 512 << 20;
+
+// receivers behind a full pipeline read `Eos` only after their downstream takes the frames before it
+#[cfg(any(feature = "remote-ws", feature = "webtransport"))]
+pub(crate) const END_OF_STREAM_RECEIPT_TIMEOUT: core::time::Duration =
+    core::time::Duration::from_secs(5);
 use g2g_core::{Caps, G2gError, NetworkFailure};
 #[cfg(any(
     feature = "remote",

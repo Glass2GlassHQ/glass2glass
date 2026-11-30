@@ -59,9 +59,9 @@ use web_transport_quinn::{
 };
 
 use g2g_core::caps::framerate_q16_period_ns;
-use g2g_core::g2g_warn;
 use g2g_core::log::Target;
 use g2g_core::query::LatencyReport;
+use g2g_core::{g2g_error, g2g_warn};
 use g2g_core::{
     Caps, G2gError, NetworkFailure, PipelinePacket, PropError, PropKind, PropValue, PropertySpec,
     Rate,
@@ -74,12 +74,16 @@ use crate::remotecertificate::{
     receive_key_message, send_key_message,
 };
 use crate::remotepassphrase::{Passphrase, KEY_LEN, PASSPHRASE_ACCEPTED};
-use crate::remotewire::{send_frame_bytes, send_framed, FramedRead, MAX_WIRE_BODY};
+use crate::remotewire::{
+    send_frame_bytes, send_framed, FramedRead, END_OF_STREAM_RECEIPT_TIMEOUT, MAX_WIRE_BODY,
+};
 use crate::remotewtfec::{shard_frame, PathCounts, PathLoss, ShardAssembly};
 use crate::remotewttrack::{
     deliver_track_packet, SharedTrackOutgoing, TrackArrival, MAIN_STREAM, TRACK_STREAM,
 };
-use crate::remotewtvideo::{NextPacket, PacketOrder, PacketReorder, VideoMode, KEYFRAME_REQUEST};
+use crate::remotewtvideo::{
+    NextPacket, PacketOrder, PacketReorder, VideoMode, END_OF_STREAM_RECEIVED, KEYFRAME_REQUEST,
+};
 use crate::remotewtws::{TlsWebSocket, WsLink, WEBSOCKET_SCHEME};
 use crate::textencoding::hex_encode;
 
@@ -136,11 +140,26 @@ impl WtStream {
         }
     }
 
-    pub(crate) async fn finish(&mut self) {
+    pub(crate) async fn stop_receiving(&mut self) {
         match self {
+            WtStream::Quic(stream) => stream.stop_receiving().await,
+            WtStream::WebSocket(link) => link.stop_receiving(),
+        }
+    }
+
+    pub(crate) async fn finish(&mut self) -> Result<(), G2gError> {
+        let acknowledged = match self {
             WtStream::Quic(stream) => stream.finish().await,
             WtStream::WebSocket(link) => link.finish(FLUSH_TIMEOUT).await,
+        };
+        if acknowledged {
+            return Ok(());
         }
+        g2g_error!(
+            Target::category("remotewt"),
+            "the receiver did not confirm the end of the stream within {END_OF_STREAM_RECEIPT_TIMEOUT:?}"
+        );
+        Err(G2gError::Network(NetworkFailure::Stream))
     }
 }
 
@@ -161,6 +180,8 @@ pub struct QuicStream {
     leading: bool,
     sending: SendOrdering,
     receiving: ReceiveOrdering,
+    // the receiver wrote END_OF_STREAM_RECEIVED on the back channel
+    receiver_finished: bool,
     _channel_tasks: Vec<AbortOnDrop>,
 }
 
@@ -313,6 +334,7 @@ impl QuicStream {
                 datagrams_closed: false,
                 uni_closed: false,
             },
+            receiver_finished: false,
             _channel_tasks: channel_tasks,
         }
     }
@@ -399,13 +421,17 @@ impl QuicStream {
                 return requested;
             };
             let received = &bytes[..count];
-            if received.iter().any(|byte| *byte != KEYFRAME_REQUEST) {
+            if received
+                .iter()
+                .any(|byte| ![KEYFRAME_REQUEST, END_OF_STREAM_RECEIVED].contains(byte))
+            {
                 g2g_warn!(
                     Target::category("remotewt"),
                     "ignoring unknown bytes on the keyframe request stream"
                 );
             }
             requested |= received.contains(&KEYFRAME_REQUEST);
+            self.receiver_finished |= received.contains(&END_OF_STREAM_RECEIVED);
         }
     }
 
@@ -435,7 +461,16 @@ impl QuicStream {
             let one_way_ns = u64::try_from((self.session.rtt() / 2).as_nanos()).unwrap_or(u64::MAX);
             frame.timing.arrival_ns = frame.timing.arrival_ns.saturating_sub(one_way_ns).max(1);
         }
+        if matches!(packet, Some(PipelinePacket::Eos)) {
+            self.stop_receiving().await;
+        }
         Ok(packet)
+    }
+
+    pub(crate) async fn stop_receiving(&mut self) {
+        // the sender's `finish` waits for this byte, and a sender that already left fails the write
+        let _ = self.tx.write_all(&[END_OF_STREAM_RECEIVED]).await;
+        let _ = self.tx.finish();
     }
 
     async fn recv_packet(&mut self) -> Result<Option<PipelinePacket>, G2gError> {
@@ -459,11 +494,6 @@ impl QuicStream {
                 self.request_keyframe().await?;
             }
             let deadline = match next {
-                NextPacket::Ready(PipelinePacket::Eos) => {
-                    // the sender waits for this close before closing, so its last streams are read
-                    self.session.close(0, b"eos");
-                    return Ok(Some(PipelinePacket::Eos));
-                }
                 NextPacket::Ready(packet) => return Ok(Some(packet)),
                 NextPacket::Wait { deadline } => deadline,
             };
@@ -530,26 +560,29 @@ impl QuicStream {
     }
 
     /// Half-close: finish our send direction and wait (bounded) for the peer to
-    /// acknowledge the data, so the far side reads every stream to its end.
-    pub(crate) async fn finish(&mut self) {
+    /// read the stream to its `Eos` and say so on the back channel. True once it did.
+    pub(crate) async fn finish(&mut self) -> bool {
         let _ = self.tx.finish();
-        let unacknowledged = core::mem::take(&mut self.sending.unacknowledged);
-        let tx = &self.tx;
-        let session = &self.session;
-        let ordered = self.sending.mode != VideoMode::Stream;
-        let acknowledged = async {
-            let _ = tx.stopped().await;
-            for entry in &unacknowledged {
-                let _ = entry.stream.stopped().await;
-            }
-            if ordered {
-                // quinn fails reads of acknowledged but unread stream data once the connection closes
-                session.closed().await;
-            }
+        let acknowledged = self.receiver_finished || {
+            let read = read_end_of_stream_receipt(&mut self.rx);
+            tokio::time::timeout(END_OF_STREAM_RECEIPT_TIMEOUT, read)
+                .await
+                .unwrap_or(false)
         };
-        let _ = tokio::time::timeout(FLUSH_TIMEOUT, acknowledged).await;
+        // the receiver read every stream before it answered, so closing loses nothing
         self.session.close(0, b"eos");
+        acknowledged
     }
+}
+
+async fn read_end_of_stream_receipt(rx: &mut RecvStream) -> bool {
+    let mut bytes = [0u8; 64];
+    while let Ok(Some(count)) = rx.read(&mut bytes).await {
+        if bytes[..count].contains(&END_OF_STREAM_RECEIVED) {
+            return true;
+        }
+    }
+    false
 }
 
 fn frame_period(caps: &Caps) -> Option<Duration> {

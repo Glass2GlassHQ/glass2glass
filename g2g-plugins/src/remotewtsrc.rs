@@ -380,6 +380,13 @@ impl PacketTransport for WtTransport {
         Box::pin(async move { conn.request_keyframe().await })
     }
 
+    fn stop_receiving(conn: &mut Self::Conn) -> TransportFuture<'_, ()> {
+        Box::pin(async move {
+            conn.stop_receiving().await;
+            Ok(())
+        })
+    }
+
     fn latency(conn: &Self::Conn) -> LatencyReport {
         conn.latency()
     }

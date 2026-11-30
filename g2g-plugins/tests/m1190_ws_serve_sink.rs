@@ -125,6 +125,8 @@ async fn a_listening_sink_pushes_its_stream_to_a_client_that_dials_in() {
                 _ => {}
             }
         }
+        // a browser WsWireSrc closes its socket after Eos, which tells the sink the stream arrived
+        client.close(None).await.expect("close the client");
         (caps, frames)
     };
 

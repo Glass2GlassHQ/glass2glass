@@ -87,6 +87,10 @@ pub trait PacketTransport: Default + Send + Sync + 'static {
         LatencyReport::live(0, None)
     }
 
+    fn stop_receiving(_conn: &mut Self::Conn) -> TransportFuture<'_, ()> {
+        Box::pin(async { Ok(()) })
+    }
+
     /// Handle the transport-specific half of `set_property`; `None` if `name` is
     /// not one of this transport's knobs (the caller's `match` falls through).
     fn set_transport_prop(
@@ -410,6 +414,9 @@ impl<T: PacketTransport> SourceLoop for RemoteSource<T> {
                         }
                         emitted += 1;
                         if limit != 0 && emitted >= limit {
+                            let conn = self.conn.as_mut().ok_or(G2gError::NotConfigured)?;
+                            // the sender waits for the same receipt the carrier sends at its Eos
+                            T::stop_receiving(conn).await?;
                             out.push(PipelinePacket::Eos).await?;
                             break;
                         }

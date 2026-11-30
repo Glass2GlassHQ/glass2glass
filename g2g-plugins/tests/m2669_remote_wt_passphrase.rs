@@ -103,24 +103,25 @@ async fn a_calling_source_proves_the_passphrase_to_a_listening_sink_over_the_web
 }
 
 #[tokio::test]
-async fn senders_without_the_passphrase_get_no_frame_through_and_the_source_waits_for_the_next() {
+async fn senders_without_the_passphrase_fail_and_the_source_waits_for_the_next() {
     let certificate = TestCert::generate("m2669-wrong");
     let (source, port) = listening_source(&certificate).await;
     let hash = certificate.hash_hex.clone();
     let senders = async {
         let wrong = run(sending(calling_sink(port, &hash, Some(WRONG_PASSPHRASE)))).await;
-        // remotewtsink without a passphrase sends no key, so whether its run errors depends on timing
-        let _ = run(sending(calling_sink(port, &hash, None))).await;
+        let missing = run(sending(calling_sink(port, &hash, None))).await;
         let accepted = run(sending(calling_sink(port, &hash, Some(PASSPHRASE)))).await;
-        (wrong, accepted)
+        (wrong, missing, accepted)
     };
 
-    let (received, (wrong, accepted)) = tokio::join!(run(receiving(source, None)), senders);
+    let (received, (wrong, missing, accepted)) =
+        tokio::join!(run(receiving(source, None)), senders);
 
     assert_eq!(
         wrong.expect_err("the wrong passphrase fails"),
         G2gError::Network(NetworkFailure::Connect)
     );
+    missing.expect_err("the listener never confirms a stream from a sender without the key");
     accepted.expect("the right passphrase connects");
     assert_eq!(received.expect("receiver run").frames_consumed, FRAMES);
 }

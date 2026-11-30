@@ -707,9 +707,17 @@ A WebSocket listener (`remotewssrc`, `remotewssink listen=true`,
 the WebTransport way instead. It serves `wss` from that certificate and takes the
 PBKDF2 key as the first message. `remotewssink` and `remotewstransform` reach it
 with a `wss://` location, and verify its certificate against
-`server-certificate-hashes` or the system roots before they send the key. A
-sender with no passphrase gets no frame through, but its run can still end
-cleanly, because nothing it waits for tells it the listener dropped it.
+`server-certificate-hashes` or the system roots before they send the key.
+
+A sender that sends no key is not refused until the listener reads its first
+message, and by then its frames may already be buffered. So the WebSocket and
+WebTransport senders end a run successfully only when the receiver confirms it
+read the `Eos`. A WebSocket receiver sends a close frame. A WebTransport receiver
+writes one byte, 2, on the keyframe request side of the main stream, or a tagged
+message over the `wss` fallback. The sender waits up to 5 seconds for that
+receipt, and its run fails when the connection ends without one. A receiver that
+stops at its frame limit sends the same receipt. Peers built before the receipt
+existed therefore end every run with a sender error.
 
 The browser elements `WsWireSrc`, `WsWireSink` and `WsWireTransform` take the
 same `passphrase`. They share one connection type, `WsWireConnection`, which

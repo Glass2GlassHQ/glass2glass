@@ -415,10 +415,10 @@ impl PacketClient for WtClient {
 
     fn close(&mut self) -> TransportFuture<'_, ()> {
         Box::pin(async move {
-            if let Some(stream) = self.stream.as_mut() {
-                stream.finish().await;
+            match self.stream.as_mut() {
+                Some(stream) => stream.finish().await,
+                None => Ok(()),
             }
-            Ok(())
         })
     }
 

@@ -6,6 +6,7 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M2677: WebSocket and WebTransport senders fail their run unless the receiver confirms it read the `Eos`, so a listener refusing a sender without the passphrase is no longer missed.
 - M2676: Headless checks cover `WsWireSink` and a wrong browser passphrase, and tests cover wss listeners given a certificate without its key or without a passphrase.
 - M2675: `spawn_sandboxed_follower` starts an ipcpipeline follower under Landlock, a seccomp filter and optional network namespaces on Linux.
 - M2674: `WsWireSrc`, `WsWireSink` and `WsWireTransform` take a `passphrase` and reach a `wss` WebSocket listener beyond loopback.

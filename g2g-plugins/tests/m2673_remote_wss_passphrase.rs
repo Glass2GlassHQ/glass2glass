@@ -55,18 +55,32 @@ fn certified_receiver(listener: StdTcpListener, certificate: &TestCert) -> Graph
 }
 
 fn dialing<E: AsyncElement>(element: &mut E, hashes: &str, passphrase_text: &str) {
-    AsyncElement::set_property(element, "server-certificate-hashes", text(hashes)).unwrap();
     AsyncElement::set_property(element, "passphrase", text(passphrase_text)).unwrap();
+    pinning(element, hashes);
 }
 
-fn sender(url: &str, hashes: &str, passphrase_text: &str) -> Graph<GraphNode> {
-    let mut sink = RemoteWsSink::new(url);
-    dialing(&mut sink, hashes, passphrase_text);
+fn pinning<E: AsyncElement>(element: &mut E, hashes: &str) {
+    AsyncElement::set_property(element, "server-certificate-hashes", text(hashes)).unwrap();
+}
+
+fn streaming(sink: RemoteWsSink) -> Graph<GraphNode> {
     let mut graph = Graph::new();
     let source = graph.add_source(GraphNode::source(VideoTestSrc::new(16, 16, 30, FRAMES)));
     let sink = graph.add_sink(GraphNode::element(sink));
     graph.link(source, sink).unwrap();
     graph
+}
+
+fn sender(url: &str, hashes: &str, passphrase_text: &str) -> Graph<GraphNode> {
+    let mut sink = RemoteWsSink::new(url);
+    dialing(&mut sink, hashes, passphrase_text);
+    streaming(sink)
+}
+
+fn sender_without_passphrase(url: &str, hashes: &str) -> Graph<GraphNode> {
+    let mut sink = RemoteWsSink::new(url);
+    pinning(&mut sink, hashes);
+    streaming(sink)
 }
 
 fn offloading(url: &str, hashes: &str) -> Graph<GraphNode> {
@@ -110,23 +124,25 @@ async fn a_wss_sender_proves_the_passphrase_to_a_certified_source() {
 }
 
 #[tokio::test]
-async fn a_wrong_passphrase_fails_and_the_certified_source_waits_for_the_next() {
+async fn senders_without_the_passphrase_fail_and_the_certified_source_waits_for_the_next() {
     let certificate = TestCert::generate("m2673-wrong");
     let (listener, url) = bound_listener();
     let hash = certificate.hash_hex.clone();
     let senders = async {
         let wrong = run(sender(&url, &hash, WRONG_PASSPHRASE)).await;
+        let missing = run(sender_without_passphrase(&url, &hash)).await;
         let accepted = run(sender(&url, &hash, PASSPHRASE)).await;
-        (wrong, accepted)
+        (wrong, missing, accepted)
     };
 
-    let (received, (wrong, accepted)) =
+    let (received, (wrong, missing, accepted)) =
         tokio::join!(run(certified_receiver(listener, &certificate)), senders);
 
     assert_eq!(
         wrong.expect_err("the wrong passphrase fails"),
         G2gError::Network(NetworkFailure::Connect)
     );
+    missing.expect_err("the listener never confirms a stream from a sender without the key");
     accepted.expect("the right passphrase connects");
     assert_eq!(received.expect("receiver run").frames_consumed, FRAMES);
 }
