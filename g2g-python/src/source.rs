@@ -29,6 +29,7 @@ use g2g_core::{
 };
 
 use crate::format::frame_bytes;
+use g2g_core::caps::{framerate_q16_from_fraction, framerate_q16_to_fraction};
 use g2g_core::caps_parse::parse_raw_format;
 
 /// A Python frame source hosted as a first-class g2g source.
@@ -61,7 +62,7 @@ impl PySource {
                 format: RawVideoFormat::Rgba8,
                 width: Dim::Fixed(320),
                 height: Dim::Fixed(240),
-                framerate: Rate::Fixed(30),
+                framerate: Rate::Fixed(30 << 16),
                 interlace: g2g_core::Interlace::Any,
                 colorimetry: g2g_core::Colorimetry::UNKNOWN,
                 pixel_aspect: g2g_core::PixelAspect::Any,
@@ -180,10 +181,7 @@ fn timing(seq: u64, pts_step_ns: u64) -> FrameTiming {
 /// Per-frame PTS step from a fixed framerate, or 0 when the rate is not fixed.
 fn pts_step_ns(caps: &Caps) -> u64 {
     match caps {
-        Caps::RawVideo {
-            framerate: Rate::Fixed(fps),
-            ..
-        } if *fps > 0 => 1_000_000_000u64 / u64::from(*fps),
+        Caps::RawVideo { framerate, .. } => framerate.fixed_period_ns().unwrap_or(0),
         _ => 0,
     }
 }
@@ -313,8 +311,10 @@ impl SourceLoop for PySource {
                 if d <= 0 || n <= 0 {
                     return Err(PropError::Value);
                 }
-                let fps = (n / d) as u32;
-                self.edit_caps(|_, _, _, rate| *rate = Rate::Fixed(fps));
+                let q16 = framerate_q16_from_fraction(n as u32, d as u32)
+                    .filter(|&q16| q16 > 0)
+                    .ok_or(PropError::Value)?;
+                self.edit_caps(|_, _, _, rate| *rate = Rate::Fixed(q16));
                 Ok(())
             }
             _ => Err(PropError::Unknown),
@@ -347,7 +347,10 @@ impl SourceLoop for PySource {
                 _ => None,
             }),
             "framerate" => raw.and_then(|(_, _, _, r)| match r {
-                Rate::Fixed(fps) => Some(PropValue::Fraction(*fps as i32, 1)),
+                Rate::Fixed(q16) => {
+                    let (numerator, denominator) = framerate_q16_to_fraction(*q16);
+                    Some(PropValue::Fraction(numerator as i32, denominator as i32))
+                }
                 _ => None,
             }),
             _ => None,

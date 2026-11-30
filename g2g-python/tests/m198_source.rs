@@ -16,7 +16,7 @@ fn rgba(w: u32, h: u32, fps: u32) -> Caps {
         format: RawVideoFormat::Rgba8,
         width: Dim::Fixed(w),
         height: Dim::Fixed(h),
-        framerate: Rate::Fixed(fps),
+        framerate: Rate::Fixed(fps << 16),
         interlace: g2g_core::Interlace::Any,
         colorimetry: g2g_core::Colorimetry::UNKNOWN,
         pixel_aspect: g2g_core::PixelAspect::Any,
@@ -50,6 +50,24 @@ fn properties_drive_the_output_caps() {
     );
     assert_eq!(src.get_property("num-buffers"), Some(PropValue::Int(5)));
     assert!(src.set_property("bogus", PropValue::Int(1)).is_err());
+}
+
+#[test]
+fn framerate_property_sets_the_caps_rate() {
+    use g2g_core::PropValue;
+    let mut src = PySource::new("counter", "CounterSource");
+    src.set_property("framerate", PropValue::Fraction(25, 2))
+        .unwrap();
+    assert_eq!(
+        src.get_property("framerate"),
+        Some(PropValue::Fraction(25, 2))
+    );
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let caps = rt.block_on(src.intercept_caps()).unwrap();
+    let twelve_and_a_half_fps = g2g_core::caps::framerate_q16_from_fraction(25, 2).unwrap();
+    assert_eq!(caps.framerate(), Rate::Fixed(twelve_and_a_half_fps));
 }
 
 #[test]
@@ -118,5 +136,14 @@ fn produces_frames_until_python_signals_eos() {
         })
         .collect();
     assert_eq!(bytes, vec![0, 1, 2]);
+    let pts: Vec<u64> = sink
+        .packets
+        .iter()
+        .filter_map(|p| match p {
+            PipelinePacket::DataFrame(frame) => Some(frame.timing.pts_ns),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(pts, vec![0, 33_333_333, 66_666_666], "30 fps frames");
     assert!(matches!(sink.packets.last(), Some(PipelinePacket::Eos)));
 }

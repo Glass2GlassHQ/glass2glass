@@ -94,7 +94,7 @@ pub fn register(registry: &mut g2g_core::runtime::Registry) {
         format: RawVideoFormat::Rgba8,
         width: Dim::Fixed(320),
         height: Dim::Fixed(240),
-        framerate: Rate::Fixed(30),
+        framerate: Rate::Fixed(30 << 16),
         interlace: g2g_core::Interlace::Any,
         colorimetry: g2g_core::Colorimetry::UNKNOWN,
         pixel_aspect: g2g_core::PixelAspect::Any,

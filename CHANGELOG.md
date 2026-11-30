@@ -6,6 +6,7 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M2684: `pysrc` advertises its `framerate` in the caps as the rate it runs at, where it gave 30/65536 fps for 30.
 - M2683: `pyelement` measures a late frame from its end, as the sinks do, and the `g2g-python` tests run in CI.
 - M2682: pyo3 0.30 in `g2g-pyapi` and `g2g-python`, which also build against Python 3.15.
 - M2681: `vulkanvideodec` decodes one-CTB-wide H.265 wavefront streams, refusing them only on RADV older than Mesa 26.2.7.
