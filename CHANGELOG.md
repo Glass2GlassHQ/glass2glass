@@ -6,6 +6,7 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M2661: A fuzz target covers wire packet and seek decoding, and the fuzz crate builds again.
 - M2660: The TCP and WebTransport remote sources refuse packets over 512 MiB.
 - M2659: `ipcpipelinesrc` passes seeks to the other process and reports that process's latency.
 - M2658: `ipcpipelinesink` and `ipcpipelinesrc` run part of a graph in another process that follows the controlling pipeline's state.

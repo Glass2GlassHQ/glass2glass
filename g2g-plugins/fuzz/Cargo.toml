@@ -282,3 +282,10 @@ path = "fuzz_targets/turn_stun.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "wire_packet"
+path = "fuzz_targets/wire_packet.rs"
+test = false
+doc = false
+bench = false
