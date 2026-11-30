@@ -51,8 +51,9 @@ use g2g_core::{G2gError, PipelinePacket, PropError, PropKind, PropValue, Propert
 
 use crate::filesink::io_err;
 use crate::remoteclient::{PacketClient, RemoteClient};
-use crate::remotepassphrase::{self, Passphrase, RemoteStream};
+use crate::remotepassphrase::{self, Passphrase};
 use crate::remotesource::TransportFuture;
+use crate::remotetcptls::{self, RemoteStream};
 use crate::remotewire::send_framed;
 
 /// TCP `RemoteSink`: a length-framed [`g2g_core::wire`] stream over a plain TCP
@@ -119,7 +120,7 @@ impl PacketClient for TcpClient {
                     .map_err(io_err)?,
             };
             sock.set_nodelay(true).map_err(io_err)?;
-            self.socket = Some(remotepassphrase::connect(sock, self.passphrase.as_ref()).await?);
+            self.socket = Some(remotetcptls::connect(sock, self.passphrase.as_ref()).await?);
             Ok(())
         })
     }

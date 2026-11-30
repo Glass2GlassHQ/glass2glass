@@ -258,15 +258,10 @@ libraries installed.
   `Send + 'static` bound on `PacketClient`, move the trait out of
   `remoteclient.rs` (which needs `tokio::time`), and build `remotetransform`
   and `metaonly` for `wasm32` + `web`.
-- **Remote source authentication and TLS.** `remotewtsrc` and the
-  `remotewttrack` source accept frames from anything that reaches their port.
-  Give them and their sinks the `passphrase` handshake `remotesrc` uses (TLS
-  plus an HMAC over the TLS exporter), and refuse a non-loopback listener
-  without one. WebTransport already runs TLS, so its proof goes over a stream.
 - **Browser peers on a passphrase listener.** Browsers have no TLS exporter,
   so a browser reaches the WebSocket elements only on loopback. Serve `wss`
-  from a certificate and key, and take the passphrase as the browser's first
-  message.
+  from a certificate and key, and take the passphrase key as the browser's
+  first message, as the WebTransport elements do.
 - **Distributed pipeline latency on a real network.** Measure glass-to-glass
   latency of `remotesink` / `remotesrc` and `remotewtsink` / `remotewtsrc`
   between two machines that reach each other directly, not through an ssh

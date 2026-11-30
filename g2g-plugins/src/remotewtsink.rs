@@ -58,6 +58,7 @@ use g2g_core::{
 
 use crate::datachannel::{data_channel, DataChannelEnds};
 use crate::remoteclient::{PacketClient, RemoteClient};
+use crate::remotepassphrase::{self, Passphrase};
 use crate::remotesource::TransportFuture;
 use crate::remotewtio::{
     self, Connected, Listeners, QuicMode, SelfSignedCertificate, SharedDataChannel, VideoSettings,
@@ -154,6 +155,7 @@ pub struct WtClient {
     stream: Option<WtStream>,
     data_channel: Option<SharedDataChannel>,
     track: Option<SharedTrackOutgoing>,
+    passphrase: Option<Passphrase>,
 }
 
 impl WtClient {
@@ -174,6 +176,7 @@ impl WtClient {
             stream: None,
             data_channel: None,
             track: None,
+            passphrase: None,
         }
     }
 
@@ -188,6 +191,7 @@ impl WtClient {
                 None => remotewtio::load_certificate(&self.cert, &self.key)?,
             };
             let bind = remotewtio::bind_address(&self.url)?;
+            remotepassphrase::check_listener(bind, self.passphrase.as_ref())?;
             self.listeners = Some(remotewtio::listen_with_fallback(
                 bind,
                 chain,
@@ -235,6 +239,9 @@ impl WtClient {
                 })
             }
             "mode" => return Some(remotewtio::set_mode(&mut self.mode, value)),
+            "passphrase" => {
+                return remotepassphrase::set_passphrase(&mut self.passphrase, name, value)
+            }
             _ => {}
         }
         let target = match name {
@@ -264,7 +271,7 @@ impl WtClient {
             "mode" => Some(PropValue::Str(self.mode.name().to_string())),
             "certificate" => Some(PropValue::Str(self.cert.clone())),
             "private-key" => Some(PropValue::Str(self.key.clone())),
-            _ => None,
+            _ => remotepassphrase::get_passphrase(&self.passphrase, name),
         }
     }
 }
@@ -327,6 +334,7 @@ impl PacketClient for WtClient {
             "bytes written but not yet acknowledged before a send blocks; smaller keeps a stalled link from queueing video",
         )
         .with_default("10000000"),
+        remotepassphrase::PASSPHRASE_PROP,
     ];
 
     fn is_connected(&self) -> bool {
@@ -335,11 +343,23 @@ impl PacketClient for WtClient {
 
     fn connect(&mut self) -> TransportFuture<'_, ()> {
         Box::pin(async move {
+            let passphrase = self.passphrase.clone();
             let connected = match self.mode {
-                QuicMode::Caller => Connected::Quic(Box::new(
-                    remotewtio::dial(&self.url, &self.cert_hashes, &[], &self.congestion).await?,
-                )),
-                QuicMode::Listener => remotewtio::accept_either(self.listeners()?).await?,
+                QuicMode::Caller => {
+                    let mut connected = Connected::Quic(Box::new(
+                        remotewtio::dial(&self.url, &self.cert_hashes, &[], &self.congestion)
+                            .await?,
+                    ));
+                    remotewtio::prove_passphrase(&mut connected, passphrase.as_ref()).await?;
+                    connected
+                }
+                QuicMode::Listener => {
+                    let listeners = self.listeners()?;
+                    remotewtio::accept_with_passphrase(passphrase.as_ref(), || {
+                        remotewtio::accept_either(listeners)
+                    })
+                    .await?
+                }
             };
             let session = match connected {
                 Connected::Quic(session) => *session,

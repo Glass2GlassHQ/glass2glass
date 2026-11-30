@@ -1359,8 +1359,10 @@ pub mod dashboard;
 #[cfg(feature = "tui")]
 pub mod tui;
 
-#[cfg(any(feature = "remote", feature = "remote-ws"))]
+#[cfg(any(feature = "remote", feature = "remote-ws", feature = "webtransport"))]
 pub mod remotepassphrase;
+#[cfg(any(feature = "remote", feature = "remote-ws"))]
+mod remotetcptls;
 #[cfg(any(feature = "remote", feature = "remote-ws", feature = "webtransport"))]
 mod remotetls;
 

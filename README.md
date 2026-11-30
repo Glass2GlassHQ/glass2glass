@@ -1150,10 +1150,10 @@ videotestsrc ! openh264enc ! remotesink host=192.168.1.20 port=9600 passphrase="
 The remote sources listen on `127.0.0.1` unless `address` is set. With a
 `passphrase` on both ends, `remotesrc` and `remotesink` run TLS and each side
 proves it knows the passphrase, so nothing else can feed or read the stream.
-The WebSocket elements take the same `passphrase`. They also refuse to listen
-beyond loopback without one. Browsers cannot run the handshake, so a
-browser peer reaches only a loopback listener. `remotewtsrc` has no passphrase
-yet, so open it to the network only on a network you trust.
+The WebSocket and WebTransport elements take the same `passphrase`, and every
+listener refuses to listen beyond loopback without one. A browser can send the
+passphrase over WebTransport but not over a WebSocket, so a browser WebSocket
+peer reaches only a loopback listener.
 
 `remotesink` sends whatever reaches it, raw frames included, but raw 1080p
 RGBA at 30 fps is about 2 Gbit/s. Encode before the cut and decode after it. In

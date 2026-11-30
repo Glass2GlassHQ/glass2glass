@@ -48,8 +48,9 @@ use g2g_core::{G2gError, PipelinePacket, PropError, PropKind, PropValue, Propert
 
 use crate::filesink::io_err;
 use crate::remoteclient::{PacketClient, RemoteClient};
-use crate::remotepassphrase::{self, Passphrase, RemoteStream};
+use crate::remotepassphrase::{self, Passphrase};
 use crate::remotesource::TransportFuture;
+use crate::remotetcptls::{self, RemoteStream};
 use crate::remotewsio::{bind_addr_of, send_wire, ws_err};
 
 /// WebSocket `RemoteWsSink`: a [`g2g_core::wire`] stream carried one packet per
@@ -131,9 +132,9 @@ impl PacketClient for WsClient {
         Box::pin(async move {
             if self.listen {
                 let bind = bind_addr_of(&self.url)?;
-                let server = remotepassphrase::listening_server(bind, self.passphrase.as_ref())?;
+                let server = remotetcptls::listening_server(bind, self.passphrase.as_ref())?;
                 let listener = tokio::net::TcpListener::bind(bind).await.map_err(io_err)?;
-                let stream = remotepassphrase::accept(&listener, server.as_ref()).await?;
+                let stream = remotetcptls::accept(&listener, server.as_ref()).await?;
                 self.socket = Some(accept_async(stream).await.map_err(ws_err)?);
                 return Ok(());
             }
@@ -147,7 +148,7 @@ impl PacketClient for WsClient {
             let port = request.uri().port_u16().unwrap_or(WS_DEFAULT_PORT);
             let tcp = TcpStream::connect((host, port)).await.map_err(io_err)?;
             tcp.set_nodelay(true).map_err(io_err)?;
-            let stream = remotepassphrase::connect(tcp, self.passphrase.as_ref()).await?;
+            let stream = remotetcptls::connect(tcp, self.passphrase.as_ref()).await?;
             let (socket, _resp) = client_async(request, stream).await.map_err(ws_err)?;
             self.socket = Some(socket);
             Ok(())

@@ -191,7 +191,7 @@ remote-ws = ["std", "tokio/net", "tokio/io-util", "tokio/time", "dep:tokio-tungs
 # the framing is the `remote` pair's u32 length prefix. QUIC is always TLS, so
 # the server takes a certificate / private-key PEM pair. Pulls
 # web-transport-quinn; implies std + tokio net/io-util.
-webtransport = ["std", "tokio/net", "tokio/io-util", "tokio/time", "dep:bytes", "dep:web-transport-quinn", "dep:url", "dep:rustls-native-certs", "dep:rcgen", "dep:time", "dep:reed-solomon-simd", "dep:tokio-tungstenite", "futures-util/sink", "dep:tokio-rustls", "dep:hmac", "dep:pbkdf2"]
+webtransport = ["std", "tokio/net", "tokio/io-util", "tokio/time", "dep:bytes", "dep:web-transport-quinn", "dep:url", "dep:rustls-native-certs", "dep:rcgen", "dep:time", "dep:reed-solomon-simd", "dep:tokio-tungstenite", "futures-util/sink", "dep:tokio-rustls", "dep:hmac", "dep:pbkdf2", "dep:subtle"]
 # Native IETF MoQ Transport draft-16 (M902 / M903): the `moqt` protocol modules
 # (wire codec + session driver), the `moqtsink` publisher and the `moqtsrc`
 # subscriber, layered on the M901 WebTransport carrier. The dialect is the IETF
@@ -1038,6 +1038,7 @@ sha1 = { version = "0.10", default-features = false }
 sha2 = { version = "0.10", default-features = false }
 hmac = { version = "0.12", optional = true }
 pbkdf2 = { version = "0.12", optional = true, default-features = false }
+subtle = { version = "2.6", optional = true, default-features = false }
 # MD5 also builds the TURN long-term credential key MD5(username:realm:password)
 # (RFC 5766/8656) the webrtc feature's TURN client sends. RustCrypto `md-5` (lib
 # name `md5`), distinct from the unrelated `md5` 0.7 crate elsewhere in the tree.

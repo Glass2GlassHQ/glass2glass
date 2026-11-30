@@ -689,11 +689,21 @@ role and 32 bytes of the session's TLS exporter. The client proves first, so a
 client without the passphrase learns nothing. The sink accepts any server
 certificate, because a man in the middle holds a different exporter on each side
 and cannot produce either proof. A peer that fails or stalls the handshake for 5
-seconds is dropped and the source accepts the next connection. The TCP and
-WebSocket listeners refuse to listen beyond loopback without a passphrase. The WebSocket
+seconds is dropped and the source accepts the next connection. The WebSocket
 handshake runs inside the TLS session, so a browser, which has no TLS exporter,
 reaches these elements only on loopback. A recorded proof can still be attacked
 offline, so the passphrase needs to be strong.
+
+The WebTransport elements take the same `passphrase` but check it differently.
+Their client always verifies the server certificate, against the system roots or
+`server-certificate-hashes`, so the dialing side sends the PBKDF2 key itself:
+on the first bidirectional stream over QUIC, or as the first message over the
+`wss` fallback. The listening side compares it in constant time and replies one
+byte, and the dialing side opens nothing else until that reply arrives. A browser
+can derive the same key with WebCrypto, so it can reach a passphrase listener.
+
+Every TCP, WebSocket and WebTransport listener refuses to listen beyond loopback
+without a passphrase.
 
 The carriers do not compress. Raw 1080p RGBA at 30 fps is about 2 Gbit/s, so a
 graph cut between machines puts an encoder before the remote sink and a

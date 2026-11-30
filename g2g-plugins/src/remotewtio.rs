@@ -40,11 +40,13 @@ use core::task::{Context, Poll, Waker};
 use core::time::Duration;
 
 use bytes::Bytes;
+use futures_util::{SinkExt, StreamExt};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::{JoinError, JoinSet};
 use tokio::time::Instant;
+use tokio_tungstenite::tungstenite::Message;
 use web_transport_quinn::proto::ConnectRequest;
 use web_transport_quinn::quinn::rustls::pki_types::pem::PemObject;
 use web_transport_quinn::quinn::rustls::pki_types::{CertificateDer, PrivateKeyDer};
@@ -60,9 +62,9 @@ use web_transport_quinn::{
 };
 
 use g2g_core::caps::framerate_q16_period_ns;
-use g2g_core::g2g_warn;
 use g2g_core::log::Target;
 use g2g_core::query::LatencyReport;
+use g2g_core::{g2g_error, g2g_warn};
 use g2g_core::{
     Caps, G2gError, NetworkFailure, PipelinePacket, PropError, PropKind, PropValue, PropertySpec,
     Rate,
@@ -70,6 +72,7 @@ use g2g_core::{
 
 use crate::abortondrop::AbortOnDrop;
 use crate::datachannel::{DataChannelTransportEnds, MAX_MESSAGE_SIZE};
+use crate::remotepassphrase::{Passphrase, HANDSHAKE_TIMEOUT, KEY_LEN, LOG_CATEGORY};
 use crate::remotetls::{AcceptedCertificates, ServerCertificates};
 use crate::remotewire::{send_frame_bytes, send_framed, FramedRead, MAX_WIRE_BODY};
 use crate::remotewtfec::{shard_frame, PathCounts, PathLoss, ShardAssembly};
@@ -936,6 +939,126 @@ pub(crate) async fn accept_either(listeners: &Listeners) -> Result<Connected, G2
                     "dropped a TCP connection that did not complete the WebSocket handshake"
                 ),
             },
+        }
+    }
+}
+
+const PASSPHRASE_ACCEPTED: u8 = 1;
+
+fn passphrase_refused() -> G2gError {
+    G2gError::Network(NetworkFailure::Connect)
+}
+
+fn check_key(passphrase: &Passphrase, sent: &[u8]) -> Result<(), G2gError> {
+    if bool::from(subtle::ConstantTimeEq::ct_eq(
+        passphrase.key.as_slice(),
+        sent,
+    )) {
+        return Ok(());
+    }
+    Err(passphrase_refused())
+}
+
+async fn send_key(connected: &mut Connected, passphrase: &Passphrase) -> Result<(), G2gError> {
+    match connected {
+        Connected::Quic(session) => {
+            let (mut tx, mut rx) = session.open_bi().await.map_err(wt_err)?;
+            tx.write_all(&passphrase.key).await.map_err(wt_err)?;
+            let mut reply = [0u8; 1];
+            rx.read_exact(&mut reply).await.map_err(wt_err)?;
+            if reply[0] != PASSPHRASE_ACCEPTED {
+                return Err(passphrase_refused());
+            }
+            Ok(())
+        }
+        Connected::WebSocket(websocket) => {
+            websocket
+                .send(Message::Binary(passphrase.key.to_vec()))
+                .await
+                .map_err(wt_err)?;
+            match websocket.next().await {
+                Some(Ok(Message::Binary(reply))) if reply == [PASSPHRASE_ACCEPTED] => Ok(()),
+                _ => Err(passphrase_refused()),
+            }
+        }
+    }
+}
+
+async fn receive_key(connected: &mut Connected, passphrase: &Passphrase) -> Result<(), G2gError> {
+    match connected {
+        Connected::Quic(session) => {
+            let (mut tx, mut rx) = session.accept_bi().await.map_err(wt_err)?;
+            let mut key = [0u8; KEY_LEN];
+            rx.read_exact(&mut key).await.map_err(wt_err)?;
+            check_key(passphrase, &key)?;
+            tx.write_all(&[PASSPHRASE_ACCEPTED]).await.map_err(wt_err)?;
+            tx.finish().map_err(wt_err)
+        }
+        Connected::WebSocket(websocket) => {
+            let key = match websocket.next().await {
+                Some(Ok(Message::Binary(key))) => key,
+                _ => return Err(passphrase_refused()),
+            };
+            check_key(passphrase, &key)?;
+            websocket
+                .send(Message::Binary(vec![PASSPHRASE_ACCEPTED]))
+                .await
+                .map_err(wt_err)
+        }
+    }
+}
+
+pub(crate) async fn prove_passphrase(
+    connected: &mut Connected,
+    passphrase: Option<&Passphrase>,
+) -> Result<(), G2gError> {
+    let Some(passphrase) = passphrase else {
+        return Ok(());
+    };
+    // the dial already checked the server certificate, so only the right peer receives the key
+    match tokio::time::timeout(HANDSHAKE_TIMEOUT, send_key(connected, passphrase)).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(_)) => {
+            g2g_error!(
+                Target::category(LOG_CATEGORY),
+                "the listener refused the passphrase"
+            );
+            Err(passphrase_refused())
+        }
+        Err(_) => {
+            g2g_error!(
+                Target::category(LOG_CATEGORY),
+                "the listener did not answer the passphrase"
+            );
+            Err(passphrase_refused())
+        }
+    }
+}
+
+pub(crate) async fn accept_with_passphrase<Accept, Accepted>(
+    passphrase: Option<&Passphrase>,
+    mut accept: Accept,
+) -> Result<Connected, G2gError>
+where
+    Accept: FnMut() -> Accepted,
+    Accepted: Future<Output = Result<Connected, G2gError>>,
+{
+    loop {
+        let mut connected = accept().await?;
+        let Some(passphrase) = passphrase else {
+            return Ok(connected);
+        };
+        match tokio::time::timeout(HANDSHAKE_TIMEOUT, receive_key(&mut connected, passphrase)).await
+        {
+            Ok(Ok(())) => return Ok(connected),
+            Ok(Err(_)) => g2g_warn!(
+                Target::category(LOG_CATEGORY),
+                "dropped a peer that sent the wrong passphrase"
+            ),
+            Err(_) => g2g_warn!(
+                Target::category(LOG_CATEGORY),
+                "dropped a peer that sent no passphrase"
+            ),
         }
     }
 }

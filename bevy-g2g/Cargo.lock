@@ -3604,6 +3604,7 @@ dependencies = [
  "sha2 0.10.9",
  "spin 0.9.9",
  "str0m",
+ "subtle",
  "time",
  "tokio",
  "tokio-rustls",

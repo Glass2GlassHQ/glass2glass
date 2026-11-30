@@ -60,7 +60,8 @@ use g2g_core::{
 };
 
 use crate::filesink::io_err;
-use crate::remotepassphrase::{self, Passphrase, RemoteStream};
+use crate::remotepassphrase::Passphrase;
+use crate::remotetcptls::{self, RemoteStream};
 use crate::remotewire::map_wire;
 use crate::remotewsio::{bind_addr_of, ws_err};
 
@@ -314,10 +315,10 @@ pub async fn serve_ws_stage_on(
         return Err(G2gError::CapsMismatch);
     }
     let address = listener.local_addr().map_err(io_err)?;
-    let server = remotepassphrase::listening_server(address, passphrase)?;
+    let server = remotetcptls::listening_server(address, passphrase)?;
     listener.set_nonblocking(true).map_err(io_err)?;
     let listener = tokio::net::TcpListener::from_std(listener).map_err(io_err)?;
-    let stream = remotepassphrase::accept(&listener, server.as_ref()).await?;
+    let stream = remotetcptls::accept(&listener, server.as_ref()).await?;
     let socket = accept_async(stream).await.map_err(ws_err)?;
     let (write, read) = socket.split();
     let ledger = Arc::new(ReplyLedger::default());

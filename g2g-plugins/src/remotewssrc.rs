@@ -33,8 +33,9 @@ use tokio_tungstenite::{accept_async, WebSocketStream};
 
 use g2g_core::{Caps, PipelinePacket, PropError, PropKind, PropValue, PropertySpec};
 
-use crate::remotepassphrase::{self, Passphrase, PassphraseServer, RemoteStream};
+use crate::remotepassphrase::{self, Passphrase};
 use crate::remotesource::{listen_tcp, PacketTransport, RemoteSource, TransportFuture};
+use crate::remotetcptls::{self, PassphraseServer, RemoteStream};
 use crate::remotewire::leading_caps;
 use crate::remotewsio::recv_wire;
 
@@ -87,7 +88,7 @@ impl PacketTransport for WsTransport {
         adopt: Option<StdTcpListener>,
     ) -> TransportFuture<'_, Self::Listener> {
         Box::pin(async move {
-            self.server = remotepassphrase::listening_server(bind, self.passphrase.as_ref())?;
+            self.server = remotetcptls::listening_server(bind, self.passphrase.as_ref())?;
             listen_tcp(bind, adopt).await
         })
     }
@@ -101,7 +102,7 @@ impl PacketTransport for WsTransport {
         listener: &'a mut Self::Listener,
     ) -> TransportFuture<'a, (Self::Conn, Caps)> {
         Box::pin(async move {
-            let stream = remotepassphrase::accept(listener, self.server.as_ref()).await?;
+            let stream = remotetcptls::accept(listener, self.server.as_ref()).await?;
             let mut socket = accept_async(stream)
                 .await
                 .map_err(crate::remotewsio::ws_err)?;

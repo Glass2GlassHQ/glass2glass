@@ -53,6 +53,7 @@ use g2g_core::{Caps, PipelinePacket, PropError, PropKind, PropValue, PropertySpe
 
 use crate::abortondrop::AbortOnDrop;
 use crate::datachannel::{data_channel, DataChannelEnds};
+use crate::remotepassphrase::{self, Passphrase};
 use crate::remotesource::{PacketTransport, RemoteSource, TransportFuture};
 use crate::remotewire::leading_caps;
 use crate::remotewtio::{
@@ -153,6 +154,7 @@ pub struct WtTransport {
     data_channel: Option<SharedDataChannel>,
     track: Option<mpsc::Sender<TrackArrival>>,
     listened: bool,
+    passphrase: Option<Passphrase>,
 }
 
 impl Default for WtTransport {
@@ -169,6 +171,7 @@ impl Default for WtTransport {
             data_channel: None,
             track: None,
             listened: false,
+            passphrase: None,
         }
     }
 }
@@ -244,6 +247,7 @@ impl PacketTransport for WtTransport {
             "milliseconds a missing datagram frame is waited for before it is skipped and a keyframe requested (0 = one frame period of the caps)",
         )
         .with_default("0"),
+        remotepassphrase::PASSPHRASE_PROP,
     ];
 
     fn listen(
@@ -264,6 +268,7 @@ impl PacketTransport for WtTransport {
                     congestion: self.congestion.clone(),
                 },
                 QuicMode::Listener => {
+                    remotepassphrase::check_listener(bind, self.passphrase.as_ref())?;
                     let (chain, key) = load_certificate(&self.cert, &self.key)?;
                     ListenerKind::Bound(remotewtio::listen(bind, chain, key, &self.congestion)?)
                 }
@@ -289,9 +294,15 @@ impl PacketTransport for WtTransport {
         listener: &'a mut Self::Listener,
     ) -> TransportFuture<'a, (Self::Conn, Caps)> {
         Box::pin(async move {
+            let passphrase = self.passphrase.as_ref();
             let connected = match &listener.kind {
                 ListenerKind::Bound(endpoint) => {
-                    Connected::Quic(Box::new(remotewtio::accept(endpoint).await?))
+                    remotewtio::accept_with_passphrase(passphrase, || async {
+                        Ok(Connected::Quic(Box::new(
+                            remotewtio::accept(endpoint).await?,
+                        )))
+                    })
+                    .await?
                 }
                 ListenerKind::Caller {
                     location,
@@ -299,13 +310,15 @@ impl PacketTransport for WtTransport {
                     cert_hashes,
                     congestion,
                 } => {
-                    remotewtio::dial_with_fallback(
+                    let mut connected = remotewtio::dial_with_fallback(
                         location,
                         fallback_location,
                         cert_hashes,
                         congestion,
                     )
-                    .await?
+                    .await?;
+                    remotewtio::prove_passphrase(&mut connected, passphrase).await?;
+                    connected
                 }
             };
             let session = match connected {
@@ -381,6 +394,9 @@ impl PacketTransport for WtTransport {
                     None => Err(PropError::Type),
                 })
             }
+            "passphrase" => {
+                return remotepassphrase::set_passphrase(&mut self.passphrase, name, value)
+            }
             _ => {}
         }
         let target = match name {
@@ -410,7 +426,7 @@ impl PacketTransport for WtTransport {
             "location" => Some(PropValue::Str(self.location.clone())),
             "fallback-location" => Some(PropValue::Str(self.fallback_location.clone())),
             "server-certificate-hashes" => Some(PropValue::Str(self.cert_hashes.clone())),
-            _ => None,
+            _ => remotepassphrase::get_passphrase(&self.passphrase, name),
         }
     }
 }
