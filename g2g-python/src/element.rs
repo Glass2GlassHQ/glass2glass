@@ -173,6 +173,16 @@ impl PyTransform {
         let Some(running_time) = self.running_time(frame) else {
             return false;
         };
+        let duration_ns = match frame.timing.duration_ns {
+            0 => self
+                .input
+                .negotiated_caps()
+                .and_then(|caps| caps.framerate().fixed_period_ns())
+                .unwrap_or(0),
+            duration_ns => duration_ns,
+        };
+        // sinks measure lateness from a frame's end
+        let frame_end_ns = running_time.saturating_add(duration_ns);
         let now_ns = monotonic_ns();
         let elapsed_ns = now_ns.saturating_sub(sink_clock.taken_ns);
         let run_is_fresh =
@@ -184,7 +194,7 @@ impl PyTransform {
             .saturating_add(elapsed_ns)
             .saturating_add(predicted_run_ns)
             .saturating_add(sink_clock.downstream_proc_ns);
-        running_time.saturating_add(VIDEO_SINK_MAX_LATENESS_NS) < reaches_sink_at
+        frame_end_ns.saturating_add(VIDEO_SINK_MAX_LATENESS_NS) < reaches_sink_at
     }
 
     async fn push_frame(&mut self, frame: Frame, out: &mut dyn OutputSink) -> Result<(), G2gError> {

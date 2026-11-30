@@ -333,7 +333,7 @@ jobs:
             mosquitto mosquitto-clients ninja-build
           # the apparmor package's mosquitto profile reads config only from /etc/mosquitto, and m1179 writes its broker config to /tmp
           if [ -f /etc/apparmor.d/mosquitto ]; then sudo apparmor_parser -R /etc/apparmor.d/mosquitto; fi
-      # g2g-launch-py links libpython (pyo3), for the docs step below.
+      # g2g-python links libpython (pyo3), for the docs and test steps below.
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
@@ -358,7 +358,7 @@ jobs:
         # waylanddisplaysrc opens its socket in XDG_RUNTIME_DIR
         run: |
           export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-$RUNNER_TEMP}"
-          cargo test --workspace --locked --features linux-full,g2g-desktop/session,g2g-wayland-display/ffmpeg --no-fail-fast
+          cargo test --workspace --locked --features linux-full,g2g-desktop/session,g2g-wayland-display/ffmpeg,g2g-python/launch --no-fail-fast
       # the linux-full test binaries leave no disk for the steps below
       - name: drop the linux-full test binaries
         run: |

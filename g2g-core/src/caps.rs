@@ -1182,6 +1182,13 @@ impl Rate {
         matches!(self, Rate::Fixed(_))
     }
 
+    pub fn fixed_period_ns(&self) -> Option<u64> {
+        match self {
+            Rate::Fixed(q16) => framerate_q16_period_ns(*q16),
+            _ => None,
+        }
+    }
+
     /// Collapse to a single `Fixed` value: `Range` picks its minimum, `Any`
     /// yields `None`. An inverted range (`min_q16 > max_q16`) is the empty set,
     /// as [`Rate::intersect`] treats it, so it also yields `None`. See

@@ -20,7 +20,7 @@ use g2g_core::{
 
 use crate::livemux::{LIVE_MUX_LATENCY_PROPERTY, UNKNOWN_FRAME_PERIOD_TICK_NS};
 use crate::mux::push_muxed_bytes;
-use crate::st2038::{framerate_period_ns, parse_st2038, write_st2038};
+use crate::st2038::{parse_st2038, write_st2038};
 use crate::st291::AncPacket;
 
 static ST2038ANCMUX_PROPS: &[PropertySpec] = &[LIVE_MUX_LATENCY_PROPERTY];
@@ -121,7 +121,7 @@ impl St2038AncMux {
             Some(Caps::St2038 {
                 alignment,
                 framerate,
-            }) => Ok((*alignment, framerate_period_ns(framerate))),
+            }) => Ok((*alignment, framerate.fixed_period_ns())),
             _ => Err(G2gError::NotConfigured),
         }
     }

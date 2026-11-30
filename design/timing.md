@@ -545,7 +545,8 @@ frame's running time plus its signed jitter, at the moment the sink judged the
 frame, which the report carries as `taken_ns` since the relay delivers it one push
 per element later. `pyelement` drops nothing while the sink's latest report is on
 time or early. After a late report it drops a frame, before any Python call, when
-the frame's running time plus the sink's 20 ms bound is below that clock advanced
+the frame's end, its running time plus its duration or the caps frame period, plus the
+sink's 5 ms bound is below that clock advanced
 to now plus the hosted element's last run time, that is when the frame would reach
 the sink later than the sink accepts. The report also carries
 `downstream_proc_ns`, the processing time of the elements it crossed on the way

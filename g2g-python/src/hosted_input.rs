@@ -173,6 +173,10 @@ impl HostedInput {
         self.configured
     }
 
+    pub(crate) fn negotiated_caps(&self) -> Option<&Caps> {
+        self.fixed.as_ref()
+    }
+
     pub(crate) fn intercept_caps(&self, upstream_caps: &Caps) -> Result<Caps, G2gError> {
         intersect_accepted(upstream_caps, &self.accept)
     }

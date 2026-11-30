@@ -14,7 +14,7 @@ use g2g_python::PyTransform;
 const WIDTH: u32 = 2;
 const HEIGHT: u32 = 1;
 const FRAME_PERIOD_NS: u64 = 33_000_000;
-const JITTER_NS: i64 = 70_000_000;
+const JITTER_NS: i64 = 85_000_000;
 const EARLY_NS: i64 = 20_000_000;
 const FULL_QUEUE_DELAY: std::time::Duration = std::time::Duration::from_millis(200);
 const DRAINED_FRAMES: u64 = 8;
@@ -50,7 +50,7 @@ fn caps() -> Caps {
         format: RawVideoFormat::Rgba8,
         width: Dim::Fixed(WIDTH),
         height: Dim::Fixed(HEIGHT),
-        framerate: Rate::Fixed(30),
+        framerate: Rate::Fixed(30 << 16),
         interlace: g2g_core::Interlace::Any,
         colorimetry: g2g_core::Colorimetry::UNKNOWN,
         pixel_aspect: g2g_core::PixelAspect::Any,
@@ -253,24 +253,24 @@ fn a_run_time_measured_long_ago_no_longer_predicts() {
             .block_on(element.process(PipelinePacket::DataFrame(frame(pts_ns, sequence)), sink))
             .unwrap();
     };
-    // the sink is just behind at frame 0, the 30 ms run alone makes 5 ms late
+    // the sink is 40 ms behind at frame 0, the 30 ms run alone makes 15 ms late
     sink.report = Some(QosMessage {
-        jitter_ns: 1,
+        jitter_ns: 40_000_000,
         running_time_ns: 0,
         taken_ns: 0,
         downstream_proc_ns: 0,
     });
     process(&mut element, &mut sink, 0, 0);
-    process(&mut element, &mut sink, 5_000_000, 1);
+    process(&mut element, &mut sink, 15_000_000, 1);
     assert_eq!(
         element.late_dropped_count(),
         1,
-        "5 ms is late by the fresh run"
+        "15 ms is late by the fresh run"
     );
 
-    // 155 ms is within the bound at 150 ms but not with a 30 ms run added
+    // 165 ms is within the bound at 190 ms but not with a 30 ms run added
     std::thread::sleep(std::time::Duration::from_millis(150));
-    process(&mut element, &mut sink, 155_000_000, 2);
+    process(&mut element, &mut sink, 165_000_000, 2);
     assert_eq!(
         element.late_dropped_count(),
         1,
@@ -333,7 +333,7 @@ fn a_slow_run_drops_nothing_while_the_sink_is_early() {
     };
     sink.report = Some(QosMessage {
         jitter_ns: -EARLY_NS,
-        running_time_ns: 0,
+        running_time_ns: 60_000_000,
         taken_ns: 0,
         downstream_proc_ns: 0,
     });
@@ -375,7 +375,7 @@ fn a_delay_learned_through_full_queues_drops_nothing_once_they_drain() {
     assert_eq!(
         element.late_dropped_count(),
         0,
-        "from 66 ms on every frame reaches the sink's 70 ms clock within its 20 ms bound"
+        "from 66 ms on every frame reaches the sink's 85 ms clock within its bound"
     );
 }
 
@@ -442,7 +442,7 @@ fn a_frame_late_after_the_processing_further_down_is_dropped() {
     assert_eq!(
         element.late_dropped_count(),
         1,
-        "50 ms reaches the sink at 100 ms, past its 20 ms bound, 90 ms is within it"
+        "50 ms ends at 83 ms and reaches the sink at 100 ms, past its 5 ms bound, 90 ms is within it"
     );
     assert_eq!(sink.packets.len(), 2);
 }

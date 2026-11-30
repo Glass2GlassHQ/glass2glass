@@ -7,14 +7,6 @@ use alloc::vec::Vec;
 use crate::annexb::{BitReader, BitWriter};
 use crate::st291::{AncFieldOverflow, AncPacket};
 
-#[cfg(any(feature = "std", feature = "metadata"))]
-pub(crate) fn framerate_period_ns(framerate: &g2g_core::Rate) -> Option<u64> {
-    match framerate {
-        g2g_core::Rate::Fixed(q16) => g2g_core::caps::framerate_q16_period_ns(*q16),
-        _ => None,
-    }
-}
-
 const ZERO_BITS_BEFORE_LOCATION: u32 = 6;
 // ST 2038 PES payloads may end in 0xFF stuffing bytes, which no packet starts with
 const STUFFING_BYTE: u8 = 0xFF;

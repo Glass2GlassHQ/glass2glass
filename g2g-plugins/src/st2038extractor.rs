@@ -16,7 +16,7 @@ use g2g_core::{
     PropKind, PropValue, PropertySpec, Rate, St2038Alignment,
 };
 
-use crate::st2038::{framerate_period_ns, write_st2038};
+use crate::st2038::write_st2038;
 use crate::st2038ancdemux::push_to_ports;
 use crate::st291::{sort_by_position, AncillaryMeta};
 
@@ -232,7 +232,7 @@ impl St2038ExtractorN {
 
     // a frame with no ancillary packets sends a gap as long as the frame
     fn empty_frame_gap(&self, frame: &Frame) -> PipelinePacket {
-        let period_ns = framerate_period_ns(&self.framerate);
+        let period_ns = self.framerate.fixed_period_ns();
         let duration_ns = match frame.timing.duration_ns {
             0 => period_ns.unwrap_or(0),
             duration_ns => duration_ns,
