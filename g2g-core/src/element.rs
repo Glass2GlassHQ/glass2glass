@@ -281,8 +281,8 @@ pub trait AsyncElement: ElementBound {
     /// decoder choosing frame threading) reads it to decide. Default: ignore.
     fn configure_liveness(&mut self, _live: bool) {}
 
-    // the folded latency of the path into this element, its own included
-    fn configure_path_latency(&mut self, _path: LatencyReport) {}
+    #[cfg(all(feature = "runtime", feature = "std"))]
+    fn configure_path_latency(&mut self, _path: crate::runtime::PathLatency) {}
 
     /// The memory domain of the frames this element emits on its output pad.
     /// Default [`System`](MemoryDomainKind::System); a GPU producer (a hardware
@@ -713,7 +713,8 @@ pub trait DynAsyncElement: ElementBound {
     /// element is told whether the path it sits on is live. Defaults to ignore.
     fn configure_liveness(&mut self, _live: bool) {}
 
-    fn configure_path_latency(&mut self, _path: LatencyReport) {}
+    #[cfg(feature = "runtime")]
+    fn configure_path_latency(&mut self, _path: crate::runtime::PathLatency) {}
 
     /// Dyn-safe mirror of [`AsyncElement::output_memory`]. Default
     /// [`System`](MemoryDomainKind::System).
@@ -1003,7 +1004,8 @@ impl<T: AsyncElement> DynAsyncElement for T {
         AsyncElement::configure_liveness(self, live)
     }
 
-    fn configure_path_latency(&mut self, path: LatencyReport) {
+    #[cfg(feature = "runtime")]
+    fn configure_path_latency(&mut self, path: crate::runtime::PathLatency) {
         AsyncElement::configure_path_latency(self, path)
     }
 
@@ -1258,7 +1260,8 @@ impl<'b> DynAsyncElement for &'b mut (dyn DynAsyncElement + 'b) {
         (**self).configure_liveness(live)
     }
 
-    fn configure_path_latency(&mut self, path: LatencyReport) {
+    #[cfg(feature = "runtime")]
+    fn configure_path_latency(&mut self, path: crate::runtime::PathLatency) {
         (**self).configure_path_latency(path)
     }
 

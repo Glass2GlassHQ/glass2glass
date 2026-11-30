@@ -145,7 +145,7 @@ pub use graph_runner::{
     publish_duration, run_graph, run_graph_mutable, run_graph_observed, run_graph_observed_mutable,
     run_graph_observed_recorded, run_graph_recorded, run_graph_stateful, run_graph_with_bus,
     run_graph_with_copy_policy, run_graph_with_progress, DynMultiOutputElement, GraphNode,
-    GraphNodeRef, GraphTemplate, NegotiateError,
+    GraphNodeRef, GraphTemplate, NegotiateError, PathLatency,
 };
 
 #[cfg(feature = "std")]

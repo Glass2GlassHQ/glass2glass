@@ -23,8 +23,8 @@ use g2g_core::g2g_error;
 use g2g_core::log::Target;
 use g2g_core::memory::DomainSet;
 use g2g_core::runtime::{
-    PipelineProgress, SeekController, SeekOutcome, SeekRefusal, SeekTicket, SinkPosition,
-    StateController,
+    PathLatency, PipelineProgress, SeekController, SeekOutcome, SeekRefusal, SeekTicket,
+    SinkPosition, StateController,
 };
 use g2g_core::wire::ENCODABLE_DOMAINS;
 use g2g_core::{
@@ -64,7 +64,7 @@ pub struct IpcPipelineSink {
     settings: IpcSettings,
     state: Option<StateController>,
     seeks: Option<SeekController>,
-    path_latency: LatencyReport,
+    path_latency: Option<PathLatency>,
     progress: Option<PipelineProgress>,
     played: Arc<Mutex<Option<SinkPosition>>>,
     bus: Option<BusHandle>,
@@ -281,7 +281,10 @@ impl IpcPipelineSink {
             writer.send_state(self.state.as_ref()).await?;
         }
         // the far side fixes its liveness when it folds latency, which follows its first caps
-        writer.send_latency(self.path_latency).await?;
+        let path_latency = self.path_latency.as_ref().map(PathLatency::current);
+        writer
+            .send_latency(path_latency.unwrap_or(LatencyReport::ZERO))
+            .await?;
         if let Some(caps) = self.caps.take_unsent() {
             writer
                 .send(&IpcMessage::Data(PipelinePacket::CapsChanged(caps)))
@@ -331,8 +334,8 @@ impl AsyncElement for IpcPipelineSink {
         self.seeks = Some(app);
     }
 
-    fn configure_path_latency(&mut self, path: LatencyReport) {
-        self.path_latency = path;
+    fn configure_path_latency(&mut self, path: PathLatency) {
+        self.path_latency = Some(path);
     }
 
     fn set_progress(&mut self, progress: PipelineProgress) {

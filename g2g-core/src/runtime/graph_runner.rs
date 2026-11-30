@@ -2145,12 +2145,8 @@ async fn prepare_graph<'a>(
     // arm starts. Unconditional, unlike the clock below: a path with no live
     // source is told `false` rather than left to assume one.
     for &node in topo {
-        let path_latency = latency_fold.path_latency(node);
         match vg.element_mut(node) {
-            Some(GraphNodeRef::Element(elem)) => {
-                elem.configure_liveness(latency.live);
-                elem.configure_path_latency(path_latency);
-            }
+            Some(GraphNodeRef::Element(elem)) => elem.configure_liveness(latency.live),
             Some(GraphNodeRef::Muxer(elem)) => elem.configure_liveness(latency.live),
             _ => {}
         }
@@ -2212,6 +2208,15 @@ async fn prepare_graph<'a>(
         }
     }
     latency_fold.sink_clock_sync = sink_clock_sync.clone();
+    let latency_fold = alloc::sync::Arc::new(latency_fold);
+    for &node in topo {
+        if let Some(GraphNodeRef::Element(elem)) = vg.element_mut(node) {
+            elem.configure_path_latency(PathLatency {
+                fold: latency_fold.clone(),
+                node,
+            });
+        }
+    }
 
     Ok((
         probes,
@@ -2219,7 +2224,7 @@ async fn prepare_graph<'a>(
             solution,
             feasibility,
             latency,
-            latency_fold: alloc::sync::Arc::new(latency_fold),
+            latency_fold,
             allocation,
             startup_edge_proposals,
             clock_priority,
@@ -4827,6 +4832,19 @@ impl LatencyPaths {
             .map(|&node| upstream[node.0 as usize])
             .reduce(LatencyReport::join_branches)
             .unwrap_or(LatencyReport::ZERO)
+    }
+}
+
+// the folded latency of the path into one element, its own included, refolded when a source reports a change mid-run
+#[derive(Debug, Clone)]
+pub struct PathLatency {
+    fold: alloc::sync::Arc<LatencyFold>,
+    node: NodeId,
+}
+
+impl PathLatency {
+    pub fn current(&self) -> LatencyReport {
+        self.fold.path_latency(self.node)
     }
 }
 

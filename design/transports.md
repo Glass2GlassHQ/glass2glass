@@ -1330,8 +1330,10 @@ because a follower's sink arm parks before its first packet.
 
 Frames cross with their timestamps unchanged, next to the `Segment` and `Flush`
 packets that give them meaning, and both processes read the same machine clock.
-Before its first caps, `ipcpipelinesink` sends the latency of the path into it,
-which the runner hands every element through `configure_path_latency`.
+Before its first caps, and before the next packet whenever it changed,
+`ipcpipelinesink` sends the latency of the path into it. The runner hands every
+element a `PathLatency` through `configure_path_latency`, and its `current` value
+is folded again when a source reports a new latency mid-run.
 `ipcpipelinesrc` reports that as its own `latency`, so a live source in one
 process makes the path in the other live. The runner folds latency after
 negotiation, and the source's negotiation waits for the first caps, so the

@@ -6,6 +6,7 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M2671: `ipcpipelinesink` sends the path latency again when it changes mid-run, and `configure_path_latency` takes a `PathLatency` handle.
 - M2670: The browser `WsWireTransform` runs on the shared remote-transform core and takes `in-flight`.
 - M2669: The WebTransport remote elements take the `passphrase` and refuse to listen beyond loopback without one.
 - M2668: The WebSocket remote elements and `serve_ws_stage` take the `passphrase` and refuse to listen beyond loopback without one.
