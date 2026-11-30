@@ -1190,6 +1190,28 @@ let fd = parent_end.into_raw_fd();
 // the parent graph starts with IpcPipelineSrc::new(fd, fd)
 ```
 
+On Linux, `spawn_sandboxed_follower` starts the child with less access. It reads
+only the system libraries, the program and the paths you list. It writes only
+where you allow, cannot open network sockets, ptrace or mount, and with
+`isolate_network` runs in its own network namespace:
+
+```rust
+use g2g_plugins::ipcsandbox::{spawn_sandboxed_follower, FollowerSandbox};
+
+let (parent_end, child_end) = std::os::unix::net::UnixStream::pair()?;
+let fd = child_end.as_raw_fd();
+let mut command = std::process::Command::new("/usr/bin/g2g-launch");
+command
+    .arg("--ipc-follower")
+    .arg(format!("filesrc location=/srv/upload.mp4 ! decodebin ! ipcpipelinesink fdin={fd} fdout={fd}"));
+let sandbox = FollowerSandbox {
+    readable: vec!["/srv/upload.mp4".into()],
+    isolate_network: true,
+    ..FollowerSandbox::default()
+};
+spawn_sandboxed_follower(&mut command, child_end.into(), &sandbox)?;
+```
+
 The child takes its state from the parent, and a seek in the parent repositions
 the child's source. The child's bus messages, position and duration reach the
 parent's bus and `PipelineProgress`. The parent checks everything the child sends against size

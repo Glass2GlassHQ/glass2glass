@@ -1421,6 +1421,23 @@ closing before `Eos` fails the run with `NetworkFailure::Stream` and posts a bus
 `Error`. A follower `ipcpipelinesrc` whose downstream push fails sends the error
 text to the controller.
 
+On Linux (x86_64 and aarch64), `ipcsandbox::spawn_sandboxed_follower` spawns the
+follower with less access. It takes the caller's `Command`, which has to name
+the program by path, the socket end the command line refers to by number, and a
+`FollowerSandbox`. The Landlock ruleset and the seccomp program are built in the
+parent, and the forked child only applies them before exec. Landlock (ABI 3,
+Linux 6.2, required) lets the child read and execute `/usr`, `/lib`, `/lib64`,
+`/etc/ld.so.cache`, the program and the `readable` paths, and write only under
+`writable`. The seccomp filter answers EPERM to ptrace, process memory access,
+mounts, module loading, kexec, bpf, perf events, keyrings, userfaultfd,
+namespace changes, clock setting and `AF_INET`, `AF_INET6` and `AF_PACKET`
+sockets. Everything else, `execve` included, is allowed, so ffmpeg, GPU drivers
+and tokio keep working. `isolate_network` puts the child in new user, network
+and IPC namespaces, which kernels that restrict unprivileged user namespaces
+refuse. A layer the kernel cannot apply fails the spawn rather than being
+skipped. The socket keeps working across the namespace, because it was
+connected before the fork.
+
 ## Local zero-copy IPC
 
 Every carrier above ships CPU bytes, the wire codec refusing device memory, so a

@@ -1400,6 +1400,12 @@ pub use ipcchannel::finish_ipc_follower_relays;
 pub mod ipcpipelinesink;
 #[cfg(all(unix, feature = "ipcpipeline"))]
 pub mod ipcpipelinesrc;
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64"),
+    feature = "ipcpipeline"
+))]
+pub mod ipcsandbox;
 
 // Shared receive-side core for the distributed-graph source elements (TCP
 // RemoteSrc + WebSocket RemoteWsSrc + WebTransport RemoteWtSrc), parameterized

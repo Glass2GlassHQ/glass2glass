@@ -256,8 +256,6 @@ libraries installed.
   latency of `remotesink` / `remotesrc` and `remotewtsink` / `remotewtsrc`
   between two machines that reach each other directly, not through an ssh
   tunnel.
-- **ipcpipeline.** Add a spawn helper that starts the follower with privileges
-  dropped (seccomp, Landlock, namespaces).
 - Pass video and audio between processes on Windows. `shmsink`, `unixfdsink`
   and the DMABUF / CUDA IPC elements are Linux only.
 - **io_uring receive for ST 2110.** Profile an uncompressed 1080p60 receive

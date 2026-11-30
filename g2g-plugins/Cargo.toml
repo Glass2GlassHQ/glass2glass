@@ -173,7 +173,7 @@ unixfd = ["std", "metadata", "offload", "dep:libc", "tokio/net"]
 # codec is media-agnostic (any Caps / CPU frame); the elements are the tokio TCP
 # I/O around it. Implies std + tokio net/io-util.
 remote = ["std", "tokio/net", "tokio/io-util", "tokio/time", "dep:tokio-rustls", "dep:rcgen", "dep:hmac", "dep:pbkdf2"]
-ipcpipeline = ["std", "tokio/net", "tokio/io-util"]
+ipcpipeline = ["std", "tokio/net", "tokio/io-util", "tokio/macros", "dep:landlock", "dep:seccompiler"]
 # Distributed-graph transport over WebSocket (M554): the WebSocket sibling of the
 # `remote` TCP pair. RemoteWsSink (WebSocket client) + RemoteWsSrc (WebSocket
 # server) carry the same g2g-core wire-codec PipelinePacket stream, one packet per
@@ -1377,6 +1377,9 @@ ndk = { version = "0.9", optional = true, default-features = false, features = [
 ndk-sys = { version = "0.6", optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+# Sandbox for an ipcpipeline follower (`ipcsandbox`): Landlock filesystem rules and a seccomp filter.
+landlock = { version = "0.4.8", optional = true }
+seccompiler = { version = "0.5", optional = true }
 drm = { version = "0.15", optional = true }
 # `drm` drops the value names of a bitmask property such as a plane `rotation`.
 drm-ffi = { version = "0.9", optional = true }
