@@ -6,6 +6,7 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M2679: The remote sinks and transforms refuse a property missing from their own list instead of accepting one that only the other role applies.
 - M2678: WebSocket remote dials give up after 5 seconds when the server never finishes the handshake.
 - M2677: WebSocket and WebTransport senders fail their run unless the receiver confirms it read the `Eos`, so a listener refusing a sender without the passphrase is no longer missed.
 - M2676: Headless checks cover `WsWireSink` and a wrong browser passphrase, and tests cover wss listeners given a certificate without its key or without a passphrase.

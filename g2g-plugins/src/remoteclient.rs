@@ -240,6 +240,10 @@ impl<T: PacketSink> AsyncElement for RemoteClient<T> {
             self.reconnect_attempts = n.min(u32::MAX as u64) as u32;
             return Ok(());
         }
+        // the transports serve the transforms too, and a setting only they read would be ignored here
+        if !self.properties().iter().any(|spec| spec.name == name) {
+            return Err(PropError::Unknown);
+        }
         self.transport
             .set_transport_prop(name, &value)
             .unwrap_or(Err(PropError::Unknown))

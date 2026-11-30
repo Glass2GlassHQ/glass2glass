@@ -315,6 +315,10 @@ impl<T: PacketDuplex> AsyncElement for RemoteTransform<T> {
                 .ok_or(PropError::Value)?;
             return Ok(());
         }
+        // the transports serve the sinks too, and a sink-only setting such as `listen` would be ignored here
+        if !self.properties().iter().any(|spec| spec.name == name) {
+            return Err(PropError::Unknown);
+        }
         self.transport
             .set_transport_prop(name, &value)
             .unwrap_or(Err(PropError::Unknown))
