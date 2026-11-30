@@ -101,7 +101,7 @@ fn observed_yuv_conversion() -> (f32, f32, bool) {
             .expect("fixture importable")
             .getattr("OBSERVED")
             .unwrap()
-            .downcast_into()
+            .cast_into()
             .unwrap();
         dict.get_item("yuv_conversion")
             .unwrap()

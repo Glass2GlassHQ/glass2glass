@@ -81,7 +81,7 @@ g2g-core = { workspace = true }
 # 43 system Python). Zero-copy frame access uses the Python buffer protocol, so
 # the host hands Python a writable buffer and Python's own numpy consumes it via
 # `np.frombuffer`, no Rust-side numpy crate needed.
-pyo3 = { version = "0.26", optional = true, features = ["auto-initialize"] }
+pyo3 = { version = "0.30", optional = true, features = ["auto-initialize"] }
 # The `launch` feature only (the `g2g-launch-py` binary). g2g-plugins supplies
 # `default_registry` + `WallClock`; tokio drives the run loop. Both optional so
 # the library / host build keeps its lean dependency set.

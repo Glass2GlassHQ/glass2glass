@@ -128,17 +128,18 @@ fn fixture<'py>(py: Python<'py>) -> Bound<'py, PyModule> {
     PyModule::import(py, "cuda_element").expect("fixture importable")
 }
 
-fn observed<T: for<'p> pyo3::FromPyObject<'p>>(key: &str) -> T {
+fn observed<T: for<'py> pyo3::conversion::FromPyObjectOwned<'py>>(key: &str) -> T {
     Python::attach(|py| {
         let dict: Bound<'_, PyDict> = fixture(py)
             .getattr("OBSERVED")
             .unwrap()
-            .downcast_into()
+            .cast_into()
             .unwrap();
         dict.get_item(key)
             .unwrap()
             .unwrap_or_else(|| panic!("OBSERVED[{key}] missing"))
             .extract()
+            .map_err(Into::<PyErr>::into)
             .expect("OBSERVED value has the expected type")
     })
 }

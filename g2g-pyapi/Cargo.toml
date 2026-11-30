@@ -39,7 +39,7 @@ release-wheel-windows = ["python", "pyo3/extension-module", "pyo3/abi3-py311", "
 [dependencies]
 g2g-core = { workspace = true, optional = true }
 g2g-plugins = { workspace = true, optional = true, features = ["std"] }
-pyo3 = { version = "0.26", optional = true, features = ["auto-initialize"] }
+pyo3 = { version = "0.30", optional = true, features = ["auto-initialize"] }
 # Drive the run future on a single-thread runtime, like g2g-launch / g2g-capi.
 tokio = { version = "1", optional = true, features = ["rt", "time"] }
 

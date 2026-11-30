@@ -216,8 +216,6 @@ libraries installed.
 
 ## Supply chain
 
-- Upgrade pyo3 to 0.29 or later in `g2g-pyapi` and `g2g-python`, then drop
-  RUSTSEC-2026-0176 and RUSTSEC-2026-0177 from `deny.toml`.
 - Move `rumqttc` off `rustls-webpki` 0.102, upstream or with a replacement,
   then drop its five ignores from `deny.toml`.
 
