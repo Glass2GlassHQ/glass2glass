@@ -77,7 +77,7 @@ while true; do
         '!' videoconvert '!' videoscale \
         '!' video/x-raw,format=RGBA,width=480,height=480 \
         '!' analyticsoverlay show-label=true show-score=true \
-        '!' fpsdisplaysink video-sink=autovideosink sync=false \
+        '!' autovideosink sync=false \
         || status=$?
     # 130 and 143 are Ctrl-C and SIGTERM
     if (( status == 0 || status == 130 || status == 143 )); then

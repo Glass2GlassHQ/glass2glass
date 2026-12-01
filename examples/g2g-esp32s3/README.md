@@ -108,7 +108,7 @@ a data USB cable and run `./esp32-preview.sh` from this directory. This is the
 equivalent Glass2Glass receiver command:
 
 ```bash
-g2g-launch st2110videosrc serial-device=/dev/ttyACM0 format=gray8 width=96 height=96 classification-extension-id=1 detection-extension-id=2 ! videoconvert ! videoscale ! video/x-raw,format=RGBA,width=480,height=480 ! analyticsoverlay show-label=true show-score=true ! fpsdisplaysink video-sink=autovideosink sync=false
+g2g-launch st2110videosrc serial-device=/dev/ttyACM0 format=gray8 width=96 height=96 classification-extension-id=1 detection-extension-id=2 ! videoconvert ! videoscale ! video/x-raw,format=RGBA,width=480,height=480 ! analyticsoverlay show-label=true show-score=true ! autovideosink sync=false
 ```
 
 The default `cargo run --release` build uses the Wi-Fi instructions above and
