@@ -114,6 +114,11 @@ equivalent Glass2Glass receiver command:
 g2g-launch st2110videosrc serial-device=/dev/ttyACM0 format=gray8 width=96 height=96 classification-extension-id=1 detection-extension-id=2 ! videoconvert ! videoscale ! video/x-raw,format=RGBA,width=480,height=480 ! analyticsoverlay show-label=true show-score=true ! autovideosink sync=false
 ```
 
+`./esp32-preview.sh --record preview.ts` also records the window's video, with
+the boxes and labels drawn in, as H.264 in MPEG-TS. It works with `--wifi` too.
+The file plays after Ctrl-C. If the viewer restarts after an unplug, the next
+recording goes to `preview-2.ts`, then `preview-3.ts`.
+
 The default `cargo run --release` build uses the Wi-Fi instructions above and
 restores that mode when flashed.
 

@@ -5,18 +5,35 @@
 set -euo pipefail
 
 usage() {
-    printf 'Usage: %s [serial-device]\n       %s --wifi [udp-port]\n' "$0" "$0"
+    printf 'Usage: %s [--record file.ts] [serial-device]\n       %s [--record file.ts] --wifi [udp-port]\n' "$0" "$0"
 }
 
 mode=usb
-if [[ ${1:-} == --wifi ]]; then
-    mode=wifi
-    shift
-fi
-if [[ ${1:-} == -h || ${1:-} == --help ]]; then
-    usage
-    exit 0
-fi
+record_path=
+while (( $# > 0 )); do
+    case $1 in
+        --wifi)
+            mode=wifi
+            shift
+            ;;
+        --record)
+            if (( $# < 2 )); then
+                usage >&2
+                exit 2
+            fi
+            # absolute, because the script changes directory before recording
+            record_path=$(realpath -m -- "$2")
+            shift 2
+            ;;
+        -h | --help)
+            usage
+            exit 0
+            ;;
+        *)
+            break
+            ;;
+    esac
+done
 if (( $# > 1 )); then
     usage >&2
     exit 2
@@ -61,7 +78,9 @@ fi
 
 # cargo reads .cargo/config.toml and rust-toolchain.toml from the working directory
 cd -- "$(dirname -- "$0")/../.."
-cargo build --release -p g2g-plugins --bin g2g-launch --features std,wayland-sink,st2110,analytics
+cargo build --release -p g2g-plugins --bin g2g-launch --features std,wayland-sink,st2110,analytics,openh264
+
+run=1
 
 while true; do
     if [[ $mode == usb ]]; then
@@ -70,6 +89,19 @@ while true; do
             --chip esp32s3 --port "$device"
         source_args=("serial-device=$device")
     fi
+    display_args=('!' autovideosink sync=false)
+    if [[ -n $record_path ]]; then
+        # filesink truncates, so each restart after an unplug records to a new file
+        run_record_path=$record_path
+        if (( run > 1 )); then
+            run_record_path=${record_path%.ts}-$run.ts
+        fi
+        echo "Recording to $run_record_path" >&2
+        # mpeg-ts needs no finalizing, so the file still plays after Ctrl-C
+        display_args=('!' tee name=preview preview. "${display_args[@]}"
+            preview. '!' videoconvert '!' openh264enc '!' h264parse '!' mpegtsmux
+            '!' filesink "location=$run_record_path")
+    fi
     status=0
     "${CARGO_TARGET_DIR:-target}/release/g2g-launch" \
         st2110videosrc "${source_args[@]}" format=gray8 width=96 height=96 \
@@ -77,12 +109,13 @@ while true; do
         '!' videoconvert '!' videoscale \
         '!' video/x-raw,format=RGBA,width=480,height=480 \
         '!' analyticsoverlay show-label=true show-score=true \
-        '!' autovideosink sync=false \
+        "${display_args[@]}" \
         || status=$?
     # 130 and 143 are Ctrl-C and SIGTERM
     if (( status == 0 || status == 130 || status == 143 )); then
         exit "$status"
     fi
     echo "g2g-launch exited with status $status, restarting it" >&2
+    run=$(( run + 1 ))
     sleep 1
 done
