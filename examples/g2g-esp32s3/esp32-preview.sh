@@ -27,8 +27,21 @@ if [[ $mode == wifi ]]; then
 else
     device=${1:-/dev/ttyACM0}
     if [[ ! -e $device ]]; then
+        echo "Waiting for the board on $device..." >&2
+        for _ in {1..20}; do
+            [[ -e $device ]] && break
+            sleep 0.5
+        done
+    fi
+    if [[ ! -e $device ]]; then
         echo "No board on $device. Plug the ESP32-S3 in with a data USB cable, or pass its serial device." >&2
         exit 1
+    fi
+    # the board sent no frames once when reset right after it was plugged in
+    settle_seconds=3
+    plugged_seconds=$(( $(date +%s) - $(stat -c %Z -- "$device") ))
+    if (( plugged_seconds < settle_seconds )); then
+        sleep $(( settle_seconds - plugged_seconds ))
     fi
     source_args=("serial-device=$device")
 fi
