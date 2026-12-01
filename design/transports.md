@@ -1779,7 +1779,10 @@ On Unix, `st2110videosrc serial-device=/dev/ttyACM0` receives the same RFC 4175
 RTP packets from a raw serial device instead of binding UDP. `g2g_core::rtpserial`
 uses an RFC 4571 length prefix inside SLIP framing so the reader can recover
 after a partial packet. The source shares the frame reassembly and metadata
-handling of the UDP input.
+handling of the UDP input. When the device hangs up, as an unplugged USB board
+does, the source reopens the same path until it returns or `idle-timeout`
+passes, then restarts its timeline, so a board that rebooted keeps the
+timestamps increasing.
 
 ### SDP
 

@@ -32,6 +32,7 @@ use std::net::UdpSocket;
 
 use g2g_core::caps::{framerate_q16_from_fraction, framerate_q16_period_ns};
 use g2g_core::frame::Frame;
+use g2g_core::meta::AnalyticsMeta;
 use g2g_core::query::LatencyReport;
 use g2g_core::rtp::RtpAnalyticsExtensions;
 use g2g_core::runtime::SourceLoop;
@@ -47,9 +48,11 @@ use crate::st2110dup::{spawn_rtp_receiver, IDLE_TIMEOUT_PROPERTY};
 use crate::st2110pacing::{PacedSender, Pacer, PacingProfile};
 use crate::st2110sdp::{St2110Essence, St2110Sdp};
 #[cfg(unix)]
-use crate::st2110serial::SerialRtpInput;
+use crate::st2110serial::{SerialRtpInput, LOG_CATEGORY as SERIAL_LOG_CATEGORY};
 use g2g_core::caps_parse::parse_raw_format;
-use g2g_core::st2110video::{Sampling, St2110VideoDepacketizer, St2110VideoPacketizer};
+use g2g_core::st2110video::{
+    Sampling, St2110VideoDepacketizer, St2110VideoFrame, St2110VideoPacketizer,
+};
 
 /// The frame period from a `Caps::RawVideo` framerate, or 0 if not fixed (do
 /// not pace).
@@ -405,6 +408,15 @@ pub struct St2110VideoSrc {
     clock_sync: Option<ClockSync>,
 }
 
+enum ReceivedUnit {
+    Frame {
+        video: St2110VideoFrame,
+        analytics: Option<AnalyticsMeta>,
+    },
+    #[cfg(unix)]
+    SenderRestarted,
+}
+
 /// Build one output `Frame` from a reassembled -20 frame's bytes and RTP timestamp,
 /// reconstructing the PTS as the media-clock offset from the first frame. Shared by
 /// the single-path and redundant (-7) receive loops.
@@ -529,18 +541,19 @@ impl St2110VideoSrc {
         })
     }
 
-    fn receive<T, D>(
+    fn receive<D>(
         &mut self,
         depacketize: D,
-    ) -> Result<tokio::sync::mpsc::Receiver<std::io::Result<T>>, G2gError>
+    ) -> Result<tokio::sync::mpsc::Receiver<std::io::Result<ReceivedUnit>>, G2gError>
     where
-        T: Send + 'static,
-        D: FnMut(&[u8]) -> Option<T> + Send + 'static,
+        D: FnMut(&[u8]) -> Option<ReceivedUnit> + Send + 'static,
     {
         #[cfg(unix)]
         if let Some(serial) = self.serial.take() {
             return serial
-                .receive(self.idle_timeout_ns, depacketize)
+                .receive(self.idle_timeout_ns, depacketize, || {
+                    ReceivedUnit::SenderRestarted
+                })
                 .map_err(io_err);
         }
         let socket = self.socket.as_ref().ok_or(G2gError::NotConfigured)?;
@@ -586,7 +599,15 @@ impl SourceLoop for St2110VideoSrc {
             if !self.serial_device.is_empty() {
                 self.socket = None;
                 self.socket2 = None;
-                self.serial = Some(SerialRtpInput::open(&self.serial_device).map_err(io_err)?);
+                let serial = SerialRtpInput::open(&self.serial_device).map_err(|error| {
+                    g2g_core::log::path_io_err(
+                        SERIAL_LOG_CATEGORY,
+                        "open",
+                        &self.serial_device,
+                        error,
+                    )
+                })?;
+                self.serial = Some(serial);
                 return Ok(ConfigureOutcome::Accepted);
             }
         }
@@ -726,11 +747,20 @@ impl SourceLoop for St2110VideoSrc {
             let mut count = 0u64;
             let analytics_extensions = self.analytics_extensions;
             let mut frames = self.receive(move |datagram| {
-                let vframe = depack.depacketize(datagram)?;
-                Some((vframe, analytics_extensions.extract(datagram)))
+                Some(ReceivedUnit::Frame {
+                    video: depack.depacketize(datagram)?,
+                    analytics: analytics_extensions.extract(datagram),
+                })
             })?;
             while let Some(received) = frames.recv().await {
-                let (vframe, analytics) = received.map_err(io_err)?;
+                let (vframe, analytics) = match received.map_err(io_err)? {
+                    ReceivedUnit::Frame { video, analytics } => (video, analytics),
+                    #[cfg(unix)]
+                    ReceivedUnit::SenderRestarted => {
+                        timeline.start_new_sender_timeline();
+                        continue;
+                    }
+                };
                 let mut frame = build_frame(
                     vframe.bytes,
                     vframe.rtp_timestamp,
@@ -819,6 +849,7 @@ mod tests {
     #[derive(Default)]
     struct Capture {
         frames: Vec<Vec<u8>>,
+        pts_ns: Vec<u64>,
         metas: Vec<g2g_core::meta::FrameMetaSet>,
         eos: bool,
     }
@@ -835,6 +866,7 @@ mod tests {
                         if let Some(s) = f.domain.as_system_slice() {
                             self.frames.push(s.to_vec());
                         }
+                        self.pts_ns.push(f.timing.pts_ns);
                         self.metas.push(f.meta);
                     }
                     PipelinePacket::Eos => self.eos = true,
@@ -956,29 +988,59 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    #[test]
-    fn serial_device_reassembles_video_and_analytics() {
+    struct Pty {
+        master: std::fs::File,
+        slave: std::fs::File,
+        path: String,
+    }
+
+    #[cfg(target_os = "linux")]
+    fn open_pty() -> Pty {
         use core::ffi::CStr;
         use core::ptr::null_mut;
         use std::fs::File;
-        use std::io::Write;
         use std::os::fd::FromRawFd;
 
+        // ptys start in cooked mode, which rewrites bytes written before the source sets raw mode
+        // SAFETY: an all-zero termios is valid storage for cfmakeraw to fill.
+        let mut raw: libc::termios = unsafe { core::mem::zeroed() };
+        // SAFETY: `raw` is a valid termios structure.
+        unsafe { libc::cfmakeraw(&mut raw) };
         let (mut master, mut slave) = (-1, -1);
-        // SAFETY: the fds are writable, and null selects default pty settings.
+        // SAFETY: the fds are writable, `raw` outlives the call, and null keeps the default size.
         let opened =
-            unsafe { libc::openpty(&mut master, &mut slave, null_mut(), null_mut(), null_mut()) };
+            unsafe { libc::openpty(&mut master, &mut slave, null_mut(), &raw, null_mut()) };
         assert_eq!(opened, 0);
-        // SAFETY: openpty returned two newly owned, distinct descriptors.
-        let (mut master, _slave) = unsafe { (File::from_raw_fd(master), File::from_raw_fd(slave)) };
         let mut path = [0; 128];
-        // SAFETY: `_slave` keeps the fd open and `path` has room for at most its length.
+        // SAFETY: `slave` is open and `path` has room for at most its length.
         let named = unsafe { libc::ttyname_r(slave, path.as_mut_ptr(), path.len()) };
         assert_eq!(named, 0);
         // SAFETY: a successful ttyname_r writes a NUL-terminated path.
-        let path = unsafe { CStr::from_ptr(path.as_ptr()) }.to_str().unwrap();
+        let path = unsafe { CStr::from_ptr(path.as_ptr()) }
+            .to_str()
+            .unwrap()
+            .into();
+        // SAFETY: openpty returned two newly owned, distinct descriptors.
+        let (master, slave) = unsafe { (File::from_raw_fd(master), File::from_raw_fd(slave)) };
+        Pty {
+            master,
+            slave,
+            path,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn serial_device_reassembles_video_and_analytics() {
+        use std::io::Write;
+
+        let Pty {
+            mut master,
+            slave: _slave,
+            path,
+        } = open_pty();
         let mut src = St2110VideoSrc::new();
-        src.set_property("serial-device", PropValue::Str(path.into()))
+        src.set_property("serial-device", PropValue::Str(path))
             .unwrap();
         assert_analytics(src, |src, packet| {
             assert_eq!(src.local_port(), None, "the wired path uses no socket");
@@ -991,6 +1053,107 @@ mod tests {
             master.write_all(&encoded[..length - 3]).unwrap();
             master.write_all(&encoded[..length]).unwrap();
         });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn serial_device_survives_an_unplugged_board_that_restarts_its_stream() {
+        use std::io::Write;
+
+        const SIDE: usize = 8;
+        const SECOND_NS: u64 = 1_000_000_000;
+        // the board's media clock before it was unplugged, and again from its restart
+        const BEFORE_UNPLUG_NS: u64 = 100 * SECOND_NS;
+        const AFTER_RESTART_NS: u64 = SECOND_NS;
+        const FRAME_NS: u64 = SECOND_NS / 10;
+        // long enough to read what the board sent before its pty closes
+        const READ_TIME: std::time::Duration = std::time::Duration::from_millis(300);
+
+        fn serial_frame(packetizer: &mut St2110VideoPacketizer, value: u8, tai_ns: u64) -> Vec<u8> {
+            let picture = alloc::vec![value; SIDE * SIDE];
+            let mut bytes = Vec::new();
+            for packet in packetizer.packetize(&picture, SIDE, SIDE, tai_ns).unwrap() {
+                let (header, payload) = packet.split_at(RTP_HEADER_LEN);
+                let mut encoded = [0; 512];
+                let length =
+                    g2g_core::rtpserial::encode(header.try_into().unwrap(), payload, &mut encoded)
+                        .unwrap();
+                bytes.extend_from_slice(&encoded[..length]);
+            }
+            bytes
+        }
+        let board = || St2110VideoPacketizer::new(96, 1, Sampling::Gray8, 256);
+
+        let link =
+            std::env::temp_dir().join(alloc::format!("g2g-serial-board-{}", std::process::id()));
+        let _ = std::fs::remove_file(&link);
+        let first = open_pty();
+        std::os::unix::fs::symlink(&first.path, &link).unwrap();
+
+        let mut src = St2110VideoSrc::new();
+        for (name, value) in [
+            (
+                "serial-device",
+                PropValue::Str(link.to_str().unwrap().into()),
+            ),
+            ("format", PropValue::Str("gray8".into())),
+            ("width", PropValue::Uint(SIDE as u64)),
+            ("height", PropValue::Uint(SIDE as u64)),
+            ("idle-timeout", PropValue::Uint(2 * SECOND_NS)),
+        ] {
+            src.set_property(name, value).unwrap();
+        }
+        src.configure_pipeline(&src.caps().unwrap())
+            .expect("src opens the board");
+        let running = std::thread::spawn(move || {
+            let mut cap = Capture::default();
+            block_on(src.run(&mut cap)).expect("src runs");
+            cap
+        });
+
+        let mut packetizer = board();
+        for (value, tai_ns) in [(10, BEFORE_UNPLUG_NS), (11, BEFORE_UNPLUG_NS + FRAME_NS)] {
+            (&first.master)
+                .write_all(&serial_frame(&mut packetizer, value, tai_ns))
+                .unwrap();
+        }
+        std::thread::sleep(READ_TIME);
+        let first_path = first.path.clone();
+        drop(first);
+        std::thread::sleep(READ_TIME);
+        let still_open = std::fs::read_dir("/proc/self/fd")
+            .unwrap()
+            .filter_map(|entry| std::fs::read_link(entry.unwrap().path()).ok())
+            .any(|target| target.to_string_lossy().starts_with(first_path.as_str()));
+        assert!(
+            !still_open,
+            "the source closed the unplugged device while it waits"
+        );
+
+        let second = open_pty();
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&second.path, &link).unwrap();
+        let mut packetizer = board();
+        for (value, tai_ns) in [(12, AFTER_RESTART_NS), (13, AFTER_RESTART_NS + FRAME_NS)] {
+            (&second.master)
+                .write_all(&serial_frame(&mut packetizer, value, tai_ns))
+                .unwrap();
+        }
+
+        let cap = running.join().unwrap();
+        std::fs::remove_file(&link).unwrap();
+        let values: Vec<u8> = cap.frames.iter().map(|frame| frame[0]).collect();
+        assert_eq!(
+            values,
+            [10, 11, 12, 13],
+            "frames from before and after the unplug"
+        );
+        assert!(
+            cap.pts_ns.windows(2).all(|pair| pair[0] < pair[1]),
+            "the restarted board's timestamps continue the timeline: {:?}",
+            cap.pts_ns
+        );
+        assert!(cap.eos);
     }
 
     fn assert_analytics(mut src: St2110VideoSrc, mut send: impl FnMut(&St2110VideoSrc, &[u8])) {

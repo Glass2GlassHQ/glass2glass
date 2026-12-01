@@ -120,7 +120,7 @@ impl SenderTimelineShift {
         }
     }
 
-    #[cfg(feature = "rtsp")]
+    #[cfg(any(feature = "rtsp", all(feature = "st2110", unix)))]
     pub(crate) fn start_new_sender_timeline(&mut self) {
         self.offset_ns = None;
     }
@@ -175,6 +175,11 @@ impl RtpArrivalTimeline {
     pub(crate) fn pts_ns(&mut self, rtp_timestamp: u32, clock_rate: u32) -> u64 {
         let sender_ns = self.rebase.pts_ns(rtp_timestamp, clock_rate);
         self.shift.shift_ns(sender_ns)
+    }
+    #[cfg(unix)]
+    pub(crate) fn start_new_sender_timeline(&mut self) {
+        self.rebase = crate::rtpjitter::RtpPtsRebase::new();
+        self.shift.start_new_sender_timeline();
     }
 }
 
