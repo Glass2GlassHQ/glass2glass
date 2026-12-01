@@ -1004,7 +1004,10 @@ read from `PipelineProgress` every 50 ms and posted to observers on change.
 `Player::with_gpu_decode` (feature `vulkan-video`) opens one Vulkan Video device
 with every decode profile its GPU has, since the codec of the next file is not
 known when the device opens. It hands the host that device's `GpuContext` to
-render with. Its `playervideosink` accepts `WgpuTexture` as well as System
+render with. The decode device opens with the adapter's features and limits,
+less `MAPPABLE_PRIMARY_BUFFERS`, as Bevy opens its own, so a Bevy renderer
+built on it runs every pass. `bevy-g2g`'s `VideoPlayerPlugins` builds Bevy on
+that device and draws each picture into one screen image in the render world. Its `playervideosink` accepts `WgpuTexture` as well as System
 memory, so `decodebin` picks `vulkanvideodec`. The player swaps each
 `vulkanvideodec` in a built graph for one on its device, carrying over the
 properties a launch line set. When the decoded picture is a texture, the

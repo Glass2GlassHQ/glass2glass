@@ -23,9 +23,9 @@
 //! }
 //! ```
 //!
-//! Decode (`decode` feature, [`VideoPlayerPlugin`]): a stock windowed Bevy app
-//! keeps its own device; g2g decodes a clip onto it and any mesh tagged
-//! [`VideoScreen`] plays the video, zero-copy.
+//! Decode (`decode` feature, [`VideoPlayerPlugins`]): Bevy renders on the
+//! g2g-player's Vulkan Video device, so decoded pictures never leave the GPU,
+//! and any mesh tagged [`VideoScreen`] plays the video.
 
 mod input;
 mod stream;
@@ -37,4 +37,4 @@ pub use stream::{run, RemoteRenderPlugins, StreamOutput, StreamSettings, StreamT
 mod decode;
 
 #[cfg(feature = "decode")]
-pub use decode::{VideoPlayback, VideoPlayerPlugin, VideoScreen};
+pub use decode::{VideoPlayer, VideoPlayerPlugins, VideoScreen};

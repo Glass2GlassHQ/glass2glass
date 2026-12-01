@@ -6731,10 +6731,6 @@ struct Transients {
 /// Whichever of `TEXTURE_FORMAT_NV12` / `TEXTURE_FORMAT_P010` the adapter offers,
 /// so a decoded 8-bit or 10-bit picture can be imported as a two-plane wgpu
 /// texture; empty when it offers neither.
-fn two_plane_texture_features(adapter: &wgpu::Adapter) -> wgpu::Features {
-    adapter.features() & (wgpu::Features::TEXTURE_FORMAT_NV12 | wgpu::Features::TEXTURE_FORMAT_P010)
-}
-
 /// What the GPU-texture path hands downstream per picture.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TextureOutput {
@@ -7099,7 +7095,9 @@ async fn open_decode_device_for(
     // Priorities array lives in this scope so the queue-create pointer the
     // callback records stays valid through `open_with_callback`.
     let priorities = [1.0f32];
-    let features = two_plane_texture_features(&adapter);
+    // renderers sharing the device, such as bevy, pick their passes from its features and limits
+    let features = adapter.features() - wgpu::Features::MAPPABLE_PRIMARY_BUFFERS;
+    let limits = adapter.limits();
     // The extension alone does not turn `vkCmdPipelineBarrier2` on: without the
     // feature its behaviour is undefined, and every decode barrier goes through
     // it. wgpu does not enable it, so chain it here. Same scope rule as
@@ -7123,7 +7121,7 @@ async fn open_decode_device_for(
         let open = hal_adapter
             .open_with_callback(
                 features,
-                &wgpu::Limits::default(),
+                &limits,
                 &wgpu::MemoryHints::default(),
                 Some(alloc::boxed::Box::new(
                     |args: wgpu_hal::vulkan::CreateDeviceCallbackArgs| {
@@ -7169,6 +7167,7 @@ async fn open_decode_device_for(
                 &wgpu::DeviceDescriptor {
                     label: Some("vulkan-video-decode"),
                     required_features: features,
+                    required_limits: limits,
                     ..Default::default()
                 },
             )

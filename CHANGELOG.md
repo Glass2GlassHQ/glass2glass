@@ -6,6 +6,7 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M2688: `bevy-g2g`'s `VideoPlayerPlugins` plays through `g2g-player` with Bevy rendering on the Vulkan Video decode device.
 - M2687: `Player::with_gpu_decode` hands H.264, H.265 and AV1 pictures to a wgpu host as textures on the player's Vulkan Video device.
 - M2686: closing `st2110videosrc` no longer waits forever on a serial board that keeps streaming.
 - M2685: `st2110videosrc` reopens its serial device after an unplug, and `esp32-preview.sh` restarts the viewer if it exits with an error.

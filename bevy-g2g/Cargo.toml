@@ -19,8 +19,8 @@ default = []
 # the interop device cannot be created at runtime) streaming falls back to a
 # GPU -> CPU readback + libx264 software encode that works on any adapter.
 nvenc = ["g2g-plugins/cuda-wgpu", "g2g-plugins/nvenc"]
-# VideoPlayerPlugin: g2g decodes video onto Bevy's own wgpu device.
-decode = ["g2g-plugins/vello-overlay"]
+# VideoPlayerPlugins: g2g-player decodes onto the device Bevy renders with.
+decode = ["dep:g2g-player"]
 
 [dependencies]
 # Bevy 0.19 pins wgpu 29.0.3, the exact version g2g uses, so the two share one
@@ -34,6 +34,7 @@ g2g-core = { path = "../g2g-core", features = ["std", "runtime"] }
 # mp4mux). ffmpeg: the software H.264 encoder for the readback fallback path and
 # the decoder for the `decode` feature.
 g2g-plugins = { path = "../g2g-plugins", features = ["std", "webrtc", "moqt", "ffmpeg"] }
+g2g-player = { path = "../g2g-player", features = ["vulkan-video", "ffmpeg"], optional = true }
 
 # block_on for the render-world encode (no tokio reactor needed there).
 pollster = "0.4"
@@ -50,6 +51,9 @@ tokio-tungstenite = "0.24"
 futures-util = { version = "0.3", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+g2g-player = { path = "../g2g-player", features = ["alsa"], optional = true }
 
 [[example]]
 name = "stream"

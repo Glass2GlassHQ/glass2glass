@@ -156,32 +156,31 @@ cd ../tools/moqt-demo && node watch-bevy.mjs
 That mints a certificate, starts a local `moq-relay-ietf`, runs this example
 against it, serves the MoQT player page and opens a browser on it.
 
-## Video playback (`--features decode`, `VideoPlayerPlugin`)
+## Video playback (`--features decode`, `VideoPlayerPlugins`)
 
-The inverse direction: a stock windowed Bevy app keeps its own wgpu device,
-g2g joins it (`GpuContext::from_wgpu`) and decodes an H.264 clip straight onto
-it. Every decoded frame is a `wgpu::Texture` Bevy binds in its own render
-graph: no second device, no readback, no copy. Any mesh tagged `VideoScreen`
-plays the video on its `StandardMaterial`.
+`VideoPlayerPlugins` replaces `DefaultPlugins`. It opens a `g2g-player` with a
+Vulkan Video device and builds Bevy's renderer on that device, so H.264, H.265
+and AV1 pictures go from the decoder to the screen texture without leaving the
+GPU. Any mesh tagged `VideoScreen` shows the video on its `StandardMaterial`.
+The `VideoPlayer` resource is the `Player`, for pausing, seeking and loading.
 
 ```rust
 App::new()
-    .add_plugins(DefaultPlugins)
-    .add_plugins(bevy_g2g::VideoPlayerPlugin::new("my.h264"))
+    .add_plugins(bevy_g2g::VideoPlayerPlugins::new("file:///path/clip.mp4"))
     .add_systems(Startup, |mut c: Commands, /* ... */| {
         // spawn a mesh with the VideoScreen component
     })
     .run();
 ```
 
+Without a Vulkan Video decoder, Bevy opens its own device and the player
+decodes on the CPU, uploading each picture.
+
 ```sh
 cargo run --release --features decode --example decode            # bundled clip
-cargo run --release --features decode --example decode -- my.h264
+cargo run --release --features decode --example decode -- my.mp4
 G2G_EXIT_AFTER_SECS=8 cargo run --release --features decode --example decode  # smoke run
 ```
-
-Needs a display, a wgpu adapter, and the ffmpeg libraries (software H.264
-decode).
 
 ## Notes
 

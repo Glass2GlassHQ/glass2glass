@@ -2,24 +2,12 @@
 //
 // SPDX-License-Identifier: MPL-2.0
 
-//! Video playback with zero pipeline code: a stock windowed Bevy app plus
-//! `VideoPlayerPlugin`; the cube is tagged `VideoScreen` so it plays the clip
-//! (decoded by g2g onto Bevy's own wgpu device, zero-copy).
-//!
-//! ```sh
-//! cargo run --release --features decode --example decode            # bundled clip
-//! cargo run --release --features decode --example decode -- my.h264
-//! ```
-//!
-//! `G2G_EXIT_AFTER_SECS=8` exits by itself (a smoke run): success once frames
-//! were decoded and bound.
-
 use std::time::Instant;
 
 use bevy::prelude::*;
-use bevy_g2g::{VideoPlayback, VideoPlayerPlugin, VideoScreen};
+use bevy_g2g::{VideoPlayer, VideoPlayerPlugins, VideoScreen};
+use g2g_player::{LoadOptions, Media, Property, PropertyChange};
 
-/// The 640x480 baseline clip the g2g tests use (two GOPs of IDR + P frames).
 const BUNDLED_CLIP: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../g2g-plugins/tests/fixtures/h264_640x480.h264"
@@ -29,31 +17,35 @@ fn main() {
     let clip = std::env::args()
         .nth(1)
         .unwrap_or_else(|| BUNDLED_CLIP.to_string());
+    let clip = std::path::absolute(clip).expect("the working directory exists");
+    let uri = format!("file://{}", clip.display());
     App::new()
-        .add_plugins(DefaultPlugins.set(WindowPlugin {
+        .add_plugins(VideoPlayerPlugins::new(uri.clone()).set(WindowPlugin {
             primary_window: Some(Window {
-                title: "g2g decode -> Bevy (shared wgpu device)".into(),
+                title: "g2g-player -> Bevy (one wgpu device)".into(),
                 resolution: (960, 720).into(),
                 ..default()
             }),
             ..default()
         }))
-        .add_plugins(VideoPlayerPlugin::new(clip))
+        .insert_resource(Clip(uri))
         .insert_resource(SmokeExit {
             started: Instant::now(),
             exit_after_secs: std::env::var("G2G_EXIT_AFTER_SECS")
                 .ok()
-                .and_then(|s| s.parse::<f64>().ok()),
+                .map(|secs| secs.parse::<f64>().expect("G2G_EXIT_AFTER_SECS is seconds")),
         })
         .add_systems(Startup, setup)
-        .add_systems(Update, (spin, smoke_exit))
+        .add_systems(Update, (spin, loop_at_the_end, smoke_exit))
         .run();
 }
 
 #[derive(Component)]
 struct Spin;
 
-/// Optional self-exit for unattended smoke runs (`G2G_EXIT_AFTER_SECS`).
+#[derive(Resource)]
+struct Clip(String);
+
 #[derive(Resource)]
 struct SmokeExit {
     started: Instant,
@@ -65,7 +57,6 @@ fn setup(
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
 ) {
-    // The cube the video plays on. Starts white until the first frame arrives.
     commands.spawn((
         Mesh3d(meshes.add(Cuboid::new(2.0, 1.5, 2.0))),
         MeshMaterial3d(materials.add(StandardMaterial {
@@ -91,8 +82,7 @@ fn setup(
     ));
     commands.spawn((
         Camera3d::default(),
-        // Per-view ambient so the video texture stays readable on the faces
-        // away from the light.
+        // keeps the video readable on the faces turned away from the light
         AmbientLight {
             brightness: 400.0,
             ..default()
@@ -101,32 +91,40 @@ fn setup(
     ));
 }
 
-fn spin(time: Res<Time>, mut q: Query<&mut Transform, With<Spin>>) {
-    for mut t in &mut q {
-        t.rotate_y(time.delta_secs() * 0.8);
+fn spin(time: Res<Time>, mut spinning: Query<&mut Transform, With<Spin>>) {
+    for mut transform in &mut spinning {
+        transform.rotate_y(time.delta_secs() * 0.8);
     }
 }
 
-fn smoke_exit(
-    smoke: Res<SmokeExit>,
-    playback: Res<VideoPlayback>,
-    mut exit: MessageWriter<AppExit>,
-) {
+// a raw H.264 stream cannot seek, so the clip loops by loading it again
+fn loop_at_the_end(player: Res<VideoPlayer>, clip: Res<Clip>) {
+    if player.property(Property::EofReached) != PropertyChange::EofReached(true) {
+        return;
+    }
+    // the player pauses at the end and keeps that pause for the next load
+    let playing = LoadOptions {
+        pause: Some(false),
+        ..LoadOptions::default()
+    };
+    if let Err(error) = player.load(Media::Uri(&clip.0), playing) {
+        error!("cannot loop the clip: {error}");
+    }
+}
+
+fn smoke_exit(smoke: Res<SmokeExit>, player: Res<VideoPlayer>, mut exit: MessageWriter<AppExit>) {
     let Some(secs) = smoke.exit_after_secs else {
         return;
     };
     if smoke.started.elapsed().as_secs_f64() < secs {
         return;
     }
-    if playback.frames_bound() > 0 {
-        info!(
-            "smoke exit: {} decoded frames, {} bound to the material",
-            playback.frames_decoded(),
-            playback.frames_bound()
-        );
-        exit.write(AppExit::Success);
-    } else {
-        error!("smoke exit: no decoded frame was ever bound");
+    let frames_drawn = player.frames_drawn();
+    if frames_drawn == 0 {
+        error!("smoke exit: no video frame was drawn");
         exit.write(AppExit::error());
+        return;
     }
+    info!("smoke exit: {frames_drawn} video frames drawn");
+    exit.write(AppExit::Success);
 }
