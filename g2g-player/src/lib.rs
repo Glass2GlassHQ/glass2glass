@@ -12,9 +12,11 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use g2g_core::caps::{framerate_q16_period_ns, framerate_q16_to_fraction};
+use g2g_core::element::DynAsyncElement;
 use g2g_core::g2g_error;
 use g2g_core::graph::{Graph, NodeId};
 use g2g_core::log::Target;
+use g2g_core::memory::MemoryDomainKind;
 use g2g_core::runtime::{
     attach_seek, attach_seek_controller, launch_quote, parse_chain, parse_launch, GraphMutator,
     GraphNode, GraphNodeRef, LaunchFactory, ParseError, PipelineProgress, PlaybinSinks, Registry,
@@ -55,12 +57,22 @@ pub use subtitles::SubtitleSlot;
 use audiosink::{AudioCallback, PlayerAudioSink, PLAYER_AUDIO_SINK, PLAYER_AUDIO_SINK_METADATA};
 use caps_probe::CapsProbe;
 use demux_probe::DemuxProbe;
+#[cfg(feature = "vulkan-video")]
+use g2g_plugins::gpu::GpuContext;
+#[cfg(feature = "vulkan-video")]
+use g2g_plugins::vulkanvideo::{
+    MultiCodecDecodeDevice, VulkanVideoDec, VulkanVideoError, VULKANVIDEODEC_METADATA,
+};
 use level_meter::{apply_level_meter, insert_level_meter, LEVEL_METER};
 use picture_filters::{
     launch_chain, parse_filters, video_size_of, PictureFilter, VIDEO_PARAMS_PROBE,
 };
 use subtitles::Subtitles;
-use videosink::{FrameSlot, PlayerVideoSink, PLAYER_VIDEO_SINK, PLAYER_VIDEO_SINK_METADATA};
+#[cfg(feature = "vulkan-video")]
+use videosink::GPU_OR_SYSTEM_FRAMES;
+use videosink::{
+    FrameSlot, PlayerVideoSink, PLAYER_VIDEO_SINK, PLAYER_VIDEO_SINK_METADATA, SYSTEM_FRAMES,
+};
 
 // matches g2g-launch, low latency without starving the source
 const LINK_CAPACITY: usize = 4;
@@ -116,6 +128,12 @@ impl AudioRoute {
 pub struct VideoSize {
     pub width: u32,
     pub height: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DecodedVideo {
+    size: VideoSize,
+    memory: MemoryDomainKind,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -242,6 +260,11 @@ pub enum LoadError {
     NoAudioCallback,
     StartNotSeekable,
     Spawn(std::io::Error),
+    #[cfg(feature = "vulkan-video")]
+    DecoderProperty {
+        property: &'static str,
+        error: g2g_core::PropError,
+    },
 }
 
 impl fmt::Display for LoadError {
@@ -262,6 +285,11 @@ impl fmt::Display for LoadError {
                 f.write_str("a start position was given, but the media cannot seek")
             }
             LoadError::Spawn(error) => write!(f, "failed to spawn the playback thread: {error}"),
+            #[cfg(feature = "vulkan-video")]
+            LoadError::DecoderProperty { property, error } => write!(
+                f,
+                "vulkanvideodec on the player's device refused {property}: {error:?}"
+            ),
         }
     }
 }
@@ -629,6 +657,8 @@ pub struct Player {
     sound_output: Mutex<AudioRoute>,
     #[cfg(feature = "ffmpeg")]
     lowres: Mutex<Lowres>,
+    #[cfg(feature = "vulkan-video")]
+    decode_device: Option<Arc<MultiCodecDecodeDevice>>,
 }
 
 impl Default for Player {
@@ -658,10 +688,26 @@ fn edl_launch_line(uri: &str, sound_output: &AudioRoute) -> Result<String, LoadE
 
 impl Player {
     pub fn new() -> Self {
+        Self::with_video_sink(|| Box::new(PlayerVideoSink::new(Arc::default(), SYSTEM_FRAMES)))
+    }
+
+    #[cfg(feature = "vulkan-video")]
+    pub fn with_gpu_decode() -> Result<(Self, GpuContext), VulkanVideoError> {
+        let device = g2g_core::runtime::block_on(MultiCodecDecodeDevice::open())?;
+        // wgpu textures bind only to the device that made them, so the host renders with this context
+        let context = device.gpu_context();
+        let mut player = Self::with_video_sink(|| {
+            Box::new(PlayerVideoSink::new(Arc::default(), GPU_OR_SYSTEM_FRAMES))
+        });
+        player.decode_device = Some(Arc::new(device));
+        Ok((player, context))
+    }
+
+    fn with_video_sink(build: fn() -> Box<dyn DynAsyncElement>) -> Self {
         let mut registry = default_registry();
         registry.register_launch(LaunchFactory::of::<PlayerVideoSink>(
             PLAYER_VIDEO_SINK,
-            || Box::new(PlayerVideoSink::new(Arc::default())),
+            build,
         ));
         registry.register_launch(LaunchFactory::of::<PlayerAudioSink>(
             PLAYER_AUDIO_SINK,
@@ -676,6 +722,8 @@ impl Player {
             sound_output: Mutex::new(AudioRoute::BuiltIn(SoundOutput::default())),
             #[cfg(feature = "ffmpeg")]
             lowres: Mutex::new(Lowres::default()),
+            #[cfg(feature = "vulkan-video")]
+            decode_device: None,
         }
     }
 
@@ -750,6 +798,10 @@ impl Player {
         };
         #[cfg(not(feature = "ffmpeg"))]
         let lowres = false;
+        #[cfg(feature = "vulkan-video")]
+        if let Some(device) = &self.decode_device {
+            decode_on_player_device(&mut graph, device)?;
+        }
         // Audio and video start together only once every sink has prerolled.
         let state = StateController::new(PipelineState::Paused);
         let (video_sinks, has_host_audio) =
@@ -757,9 +809,9 @@ impl Player {
         if video_sinks.is_empty() && !has_host_audio && opened.needs_player_sink {
             return Err(LoadError::NoVideoSink);
         }
-        let (decoded_size, decoded) = tokio::sync::watch::channel(None);
+        let (decoded_video, decoded) = tokio::sync::watch::channel(None);
         if let Some(&first_sink) = video_sinks.first() {
-            insert_video_params_probe(&mut graph, first_sink, &self.shared, decoded_size);
+            insert_video_params_probe(&mut graph, first_sink, &self.shared, decoded_video);
             insert_demux_probe(&mut graph, first_sink, &self.shared);
         }
         let mut level_meter_window = self.level_meter_window.subscribe();
@@ -1272,7 +1324,7 @@ fn connect_player_sinks(
         };
         // Launch factories cannot reach an individual player's callbacks.
         if sink.metadata() == PLAYER_VIDEO_SINK_METADATA {
-            *sink = Box::new(PlayerVideoSink::new(shared.clone()));
+            *sink = Box::new(PlayerVideoSink::new(shared.clone(), sink.input_domains()));
             video.push(node);
         } else if sink.metadata() == PLAYER_AUDIO_SINK_METADATA {
             let AudioRoute::Host(callback) = audio else {
@@ -1285,11 +1337,41 @@ fn connect_player_sinks(
     Ok((video, has_host_audio))
 }
 
+#[cfg(feature = "vulkan-video")]
+fn decode_on_player_device(
+    graph: &mut Graph<GraphNode>,
+    device: &Arc<MultiCodecDecodeDevice>,
+) -> Result<(), LoadError> {
+    for index in 0..graph.node_count() {
+        let Some(GraphNodeRef::Element(built)) = graph.element_mut(NodeId(index as u32)) else {
+            continue;
+        };
+        if built.metadata() != VULKANVIDEODEC_METADATA {
+            continue;
+        }
+        let mut on_device: Box<dyn DynAsyncElement> =
+            Box::new(VulkanVideoDec::on_device(device.clone()));
+        for spec in built.properties() {
+            let Some(value) = built.get_property(spec.name) else {
+                continue;
+            };
+            on_device.set_property(spec.name, value).map_err(|error| {
+                LoadError::DecoderProperty {
+                    property: spec.name,
+                    error,
+                }
+            })?;
+        }
+        *built = on_device;
+    }
+    Ok(())
+}
+
 fn insert_video_params_probe(
     graph: &mut Graph<GraphNode>,
     sink: NodeId,
     shared: &Arc<Shared>,
-    decoded_size: tokio::sync::watch::Sender<Option<VideoSize>>,
+    decoded_video: tokio::sync::watch::Sender<Option<DecodedVideo>>,
 ) {
     let into_sink = graph
         .edges()
@@ -1304,15 +1386,16 @@ fn insert_video_params_probe(
             "Reports the decoded picture size to the g2g-player run",
             "Aaron Boxer <boxerab@protonmail.com>",
         ),
-        move |caps| {
+        move |caps, memory| {
             let Some(size) = video_size_of(caps) else {
                 return;
             };
             shared.set_video_params(Some(size));
             shared.note_playing_caps(caps);
-            decoded_size.send_if_modified(|last| {
-                let changed = *last != Some(size);
-                *last = Some(size);
+            let decoded = DecodedVideo { size, memory };
+            decoded_video.send_if_modified(|last| {
+                let changed = *last != Some(decoded);
+                *last = Some(decoded);
                 changed
             });
         },
@@ -1382,7 +1465,7 @@ struct PlaybackRun {
     stopping: Arc<Mutex<PlaybackStop>>,
     shared: Arc<Shared>,
     picture_filters: tokio::sync::watch::Receiver<Vec<PictureFilter>>,
-    decoded: tokio::sync::watch::Receiver<Option<VideoSize>>,
+    decoded: tokio::sync::watch::Receiver<Option<DecodedVideo>>,
     source_size: Option<tokio::sync::watch::Receiver<Option<VideoSize>>>,
     // None when the graph has no audio sink to meter
     level_meter_window: Option<tokio::sync::watch::Receiver<Option<Duration>>>,
@@ -1394,7 +1477,7 @@ async fn install_picture_filters(
     registry: &Registry,
     installed: Vec<String>,
     filters: Vec<PictureFilter>,
-    decoded: Option<VideoSize>,
+    decoded: Option<DecodedVideo>,
     source: Option<VideoSize>,
 ) -> Vec<String> {
     let target = Target::category("g2g-player");
@@ -1410,7 +1493,12 @@ async fn install_picture_filters(
     let Some(decoded) = decoded.filter(|_| !filters.is_empty()) else {
         return Vec::new();
     };
-    let elements = launch_chain(&filters, decoded, source).and_then(|chain| {
+    let elements = launch_chain(&filters, decoded.size, source).and_then(|chain| {
+        // picture filters read system memory
+        let chain = match decoded.memory {
+            MemoryDomainKind::WgpuTexture => format!("wgpudownload ! {chain}"),
+            _ => chain,
+        };
         parse_chain(registry, &chain)
             .map_err(|error| VideoFilterError::Malformed(error.to_string()))
     });
@@ -1509,14 +1597,14 @@ impl PlaybackRun {
                 {
                     filters_changed = false;
                     let filters = picture_filters.borrow_and_update().clone();
-                    let decoded_size = *decoded.borrow_and_update();
-                    if !installed_filters.is_empty() || (decoded_size.is_some() && !filters.is_empty()) {
+                    let decoded_video = *decoded.borrow_and_update();
+                    if !installed_filters.is_empty() || (decoded_video.is_some() && !filters.is_empty()) {
                         pending_filters = Some(Box::pin(install_picture_filters(
                             &mutator,
                             &registry,
                             core::mem::take(&mut installed_filters),
                             filters,
-                            decoded_size,
+                            decoded_video,
                             source_size.as_mut().and_then(|size| *size.borrow_and_update()),
                         )));
                     }

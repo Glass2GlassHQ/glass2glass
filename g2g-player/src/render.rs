@@ -254,4 +254,99 @@ mod wgpu_target {
             Ok(())
         }
     }
+
+    #[cfg(all(test, feature = "vulkan-video"))]
+    mod tests {
+        use std::time::{Duration, Instant};
+
+        use g2g_core::memory::MemoryDomainKind;
+
+        use super::WgpuRenderContext;
+        use crate::picture_filters::video_size_of;
+        use crate::{LoadOptions, Media, Player, VideoSize};
+
+        const CLIP: &str = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../g2g-plugins/tests/fixtures/h264_64x48_25fps_gop10.mp4"
+        );
+        const CLIP_SIZE: VideoSize = VideoSize {
+            width: 64,
+            height: 48,
+        };
+        const CROP: &str = "crop=48:36:8:6";
+        const CROPPED_SIZE: VideoSize = VideoSize {
+            width: 48,
+            height: 36,
+        };
+        const FRAME_TIMEOUT: Duration = Duration::from_secs(10);
+
+        fn render_until(
+            render: &mut WgpuRenderContext,
+            target: &wgpu::Texture,
+            memory: MemoryDomainKind,
+            size: VideoSize,
+        ) {
+            let deadline = Instant::now() + FRAME_TIMEOUT;
+            loop {
+                render.render(target).unwrap();
+                let drawn = render
+                    .feed
+                    .current
+                    .as_ref()
+                    .map(|due| (due.frame.domain.kind(), video_size_of(&due.caps)));
+                if drawn == Some((memory, Some(size))) {
+                    return;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "no {memory:?} frame of {size:?} within {FRAME_TIMEOUT:?}, last drew {drawn:?}"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        #[test]
+        fn decoded_textures_reach_the_renderer_and_filters_read_them_back() {
+            let Ok((player, context)) = Player::with_gpu_decode() else {
+                return;
+            };
+            let mut render = WgpuRenderContext::new(&player, context.clone());
+            let target = context.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("gpu-decode-target"),
+                size: wgpu::Extent3d {
+                    width: CLIP_SIZE.width,
+                    height: CLIP_SIZE.height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            });
+            player
+                .load(
+                    Media::Uri(&format!("file://{CLIP}")),
+                    LoadOptions::default(),
+                )
+                .unwrap();
+            render_until(
+                &mut render,
+                &target,
+                MemoryDomainKind::WgpuTexture,
+                CLIP_SIZE,
+            );
+            player.set_video_filters(&[CROP]).unwrap();
+            render_until(&mut render, &target, MemoryDomainKind::System, CROPPED_SIZE);
+            player.set_video_filters(&[]).unwrap();
+            render_until(
+                &mut render,
+                &target,
+                MemoryDomainKind::WgpuTexture,
+                CLIP_SIZE,
+            );
+            player.stop();
+        }
+    }
 }

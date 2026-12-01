@@ -26,6 +26,22 @@ conversion chain. A launch line can pin its own format and rate.
 `AudioOutputEvent::Flush` tells the host to discard previously queued samples
 after seeking.
 
+## GPU decode
+
+With the `vulkan-video` feature, `Player::with_gpu_decode()` opens a Vulkan
+Video device and returns the player with a `GpuContext` for it. Render with
+that context, since a decoded texture binds only to the device that made it.
+H.264, H.265 and AV1 then reach `WgpuRenderContext` as textures with no copy
+through system memory. Other codecs still decode on the CPU.
+
+```rust
+let (player, context) = Player::with_gpu_decode()?;
+let mut render = WgpuRenderContext::new(&player, context.clone());
+```
+
+While picture filters are set, the decoded textures are read back to system
+memory in front of them.
+
 ## C and C++
 
 Build `g2g-player` as a shared library with the codecs the application needs.
@@ -58,6 +74,8 @@ renderer. The C header specifies string ownership and the units of each field.
 
 ```sh
 cargo test -p g2g-player --features wgpu,openh264
+cargo test -p g2g-player --features vulkan-video,openh264
 ```
 
-The test skips without a GPU adapter.
+The tests skip without a GPU adapter, and the GPU decode test also skips
+without a Vulkan Video decoder.

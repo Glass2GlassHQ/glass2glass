@@ -1001,6 +1001,17 @@ loads a URI or a launch line and runs it on a `g2g-player` thread under a
 callback) and the `pause`, `time-pos`, `duration` and `eof-reached` properties,
 read from `PipelineProgress` every 50 ms and posted to observers on change.
 
+`Player::with_gpu_decode` (feature `vulkan-video`) opens one Vulkan Video device
+with every decode profile its GPU has, since the codec of the next file is not
+known when the device opens. It hands the host that device's `GpuContext` to
+render with. Its `playervideosink` accepts `WgpuTexture` as well as System
+memory, so `decodebin` picks `vulkanvideodec`. The player swaps each
+`vulkanvideodec` in a built graph for one on its device, carrying over the
+properties a launch line set. When the decoded picture is a texture, the
+picture filter chain starts with a `wgpudownload`. `decodebin` reads the
+memory preference past elements that declare `output_domain_follows_input`,
+such as playbin's `deinterlace mode=auto`, as the allocation cascade does.
+
 `g2g_player.h` exposes these controls and events through version 1 of the
 player's C ABI. The player handle owns playback and the current event's error
 text. Any thread can call into it while one thread waits for events, and an

@@ -3140,15 +3140,32 @@ mod factory {
         /// behind it (a tee) derives `System`, the plain selection, so an ordinary
         /// graph is unaffected.
         ///
-        /// Only the immediate consumer is consulted, never a chain of them: a
-        /// default `ALL` means "declares no requirement", not "passes any domain
-        /// through", and most CPU elements never declare, so walking past them
-        /// would hand a GPU frame to an element that can only read host bytes.
+        /// The walk continues past an element only when it declares
+        /// [`output_domain_follows_input`](crate::AsyncElement::output_domain_follows_input),
+        /// as the allocation cascade does: a default `ALL` means "declares no
+        /// requirement", not "passes any domain through", and most CPU elements
+        /// never declare, so walking past them would hand a GPU frame to an
+        /// element that can only read host bytes.
         pub fn derived_memory_preference(graph: &Graph<GraphNode>, to: PadId) -> MemoryDomainKind {
-            let accepted = graph
-                .element(to.node)
-                .map(|node| node.input_domains())
-                .unwrap_or(DomainSet::ALL);
+            let mut accepted = DomainSet::ALL;
+            let mut consumer = to.node;
+            while let Some(node) = graph.element(consumer) {
+                accepted = accepted.intersect(node.input_domains());
+                let GraphNodeRef::Element(element) = node else {
+                    break;
+                };
+                let mut outputs = graph
+                    .edges()
+                    .iter()
+                    .filter(|edge| edge.src.node == consumer);
+                let (Some(only_output), None) = (outputs.next(), outputs.next()) else {
+                    break;
+                };
+                if !element.output_domain_follows_input() {
+                    break;
+                }
+                consumer = only_output.dst.node;
+            }
             memory_preference(accepted)
         }
 

@@ -293,3 +293,68 @@ fn the_derivation_reads_the_immediate_consumer() {
         "a tee declares no domain requirement"
     );
 }
+
+struct PassThrough {
+    forwards_memory: bool,
+}
+
+impl AsyncElement for PassThrough {
+    type ProcessFuture<'a>
+        = Pin<Box<dyn Future<Output = Result<(), G2gError>> + 'a>>
+    where
+        Self: 'a;
+
+    fn intercept_caps(&self, upstream: &Caps) -> Result<Caps, G2gError> {
+        Ok(upstream.clone())
+    }
+
+    fn configure_pipeline(&mut self, _caps: &Caps) -> Result<ConfigureOutcome, G2gError> {
+        Ok(ConfigureOutcome::Accepted)
+    }
+
+    fn output_domain_follows_input(&self) -> bool {
+        self.forwards_memory
+    }
+
+    fn process<'a>(
+        &'a mut self,
+        packet: PipelinePacket,
+        out: &'a mut dyn OutputSink,
+    ) -> Self::ProcessFuture<'a> {
+        Box::pin(async move { out.push(packet).await.map(|_| ()) })
+    }
+}
+
+fn decoder_in_front_of_pass_through(forwards_memory: bool) -> MemoryDomainKind {
+    let registry = two_decoders();
+    let (mut graph, source, sink) = graph_with_sink(DomainSet::only(MemoryDomainKind::Cuda));
+    let pass_through = graph.add_transform(GraphNodeRef::element(PassThrough { forwards_memory }));
+    graph.link(pass_through, sink).unwrap();
+    let inserted = registry
+        .decodebin(
+            &mut graph,
+            source,
+            pass_through,
+            &h264(),
+            &is_raw_video,
+            MAX_DEPTH,
+        )
+        .expect("a decoder bridges H.264 to raw");
+    spliced_domain(&graph, &inserted)
+}
+
+#[test]
+fn the_derivation_reads_past_an_element_that_forwards_memory() {
+    assert_eq!(
+        decoder_in_front_of_pass_through(true),
+        MemoryDomainKind::Cuda
+    );
+}
+
+#[test]
+fn the_derivation_stops_at_an_element_that_does_not_forward_memory() {
+    assert_eq!(
+        decoder_in_front_of_pass_through(false),
+        MemoryDomainKind::System
+    );
+}

@@ -19,8 +19,8 @@ Highest leverage first:
    path), and the one complete pure-Rust Opus, `opus-rs` 0.1.26, fails the
    RFC 8251 vectors (re-run `tools/opus-rs-gate` to revisit on a new release).
    `VulkanVideoDec` residuals: Intel validation runs (see "Receive / decode").
-4. **Embeddable player.** `g2g-player` replacing libmpv in guikit's preview,
-   then Bevy / wgpu, Qt, Flutter and Android hosts (see "Embeddable player").
+4. **Embeddable player.** Bevy / wgpu, Qt, Flutter and Android hosts (see
+   "Embeddable player").
 5. **Browser demo (speculative product path).** A deployed reference app for the
    in-browser `ort-web` ONNX chain, plus a native sibling running the same graph.
    The GPU-resident in-browser chain is not achievable from idiomatic Rust (wgpu
@@ -56,7 +56,6 @@ The design is [gamestream.md](gamestream.md).
 
 ## Embeddable player (`g2g-player`)
 
-- Take GPU frames in `playervideosink` once decoders open on the host's device.
 - Expose the player ABI through the C#, Kotlin and Python bindings.
 - Bevy / wgpu, Qt, Flutter and Android hosts, with one texture export per
   platform (dmabuf, shared D3D handle, IOSurface, AHardwareBuffer), and Android

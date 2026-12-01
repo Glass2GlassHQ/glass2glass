@@ -30,7 +30,7 @@ impl DemuxProbe {
         let caps_shared = shared.clone();
         DemuxProbe {
             shared,
-            caps: CapsReporter::new(move |caps| {
+            caps: CapsReporter::new(move |caps, _| {
                 if let Some(size) = video_size_of(caps) {
                     caps_shared.set_demux_size(Some(size));
                 }

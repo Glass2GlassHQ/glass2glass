@@ -4968,13 +4968,17 @@ fn ceil_log2(n: u32) -> u32 {
 /// codec-specific one). `synchronization2` is required: the video-decode image
 /// barriers use `PipelineStageFlags2::VIDEO_DECODE` / `AccessFlags2` which only
 /// exist in the sync2 (barrier2) path, not classic barriers.
-fn decode_device_extensions(codec: VulkanVideoCodec) -> [&'static core::ffi::CStr; 4] {
+fn decode_device_extensions(
+    codecs: impl Iterator<Item = VulkanVideoCodec>,
+) -> alloc::vec::Vec<&'static core::ffi::CStr> {
     [
         ash::khr::video_queue::NAME,
         ash::khr::video_decode_queue::NAME,
         ash::khr::synchronization2::NAME,
-        codec.decode_extension(),
     ]
+    .into_iter()
+    .chain(codecs.map(VulkanVideoCodec::decode_extension))
+    .collect()
 }
 
 /// Build the H.264 decode `VideoProfileInfoKHR` (with its codec profile + usage
@@ -6744,6 +6748,7 @@ pub enum TextureOutput {
 /// A wgpu device opened with a Vulkan Video H.264 decode queue + extensions.
 /// Keeps the wgpu device/queue (for the later YCbCr conversion + interop) and
 /// the raw `ash` handles the decode path drives directly.
+#[derive(Clone)]
 pub struct VulkanVideoDevice {
     /// The wgpu device that owns the underlying `VkDevice`; keep it alive.
     pub wgpu_device: wgpu::Device,
@@ -6870,6 +6875,44 @@ impl core::fmt::Debug for VulkanVideoDevice {
     }
 }
 
+type DecodeCapsByCodec = alloc::vec::Vec<(VulkanVideoCodec, VulkanVideoDecodeCaps)>;
+
+#[derive(Debug)]
+pub struct MultiCodecDecodeDevice {
+    device: VulkanVideoDevice,
+    codec_caps: DecodeCapsByCodec,
+}
+
+impl MultiCodecDecodeDevice {
+    pub async fn open() -> Result<Self, VulkanVideoError> {
+        // every codec the GPU decodes, since the device opens before the codec of the next stream is known
+        open_decode_device_for(
+            &[
+                VulkanVideoCodec::H264,
+                VulkanVideoCodec::H265,
+                VulkanVideoCodec::Av1,
+            ],
+            None,
+        )
+        .await
+    }
+
+    pub fn gpu_context(&self) -> crate::gpu::GpuContext {
+        self.device.gpu_context()
+    }
+
+    pub fn for_codec(&self, codec: VulkanVideoCodec) -> Option<VulkanVideoDevice> {
+        let (_, caps) = self
+            .codec_caps
+            .iter()
+            .find(|(decoded, _)| *decoded == codec)?;
+        Some(VulkanVideoDevice {
+            caps: caps.clone(),
+            ..self.device.clone()
+        })
+    }
+}
+
 /// Open a wgpu device with an H.264 Vulkan Video decode queue + extensions.
 /// `Err(NoVulkanAdapter)` on a non-Vulkan / GPU-less host.
 pub async fn open_h264_decode_device() -> Result<VulkanVideoDevice, VulkanVideoError> {
@@ -6902,12 +6945,13 @@ pub async fn open_decode_device(
 struct DecodeAdapter {
     instance: wgpu::Instance,
     adapter: wgpu::Adapter,
-    caps: VulkanVideoDecodeCaps,
+    // never empty, and every entry decodes on the same queue family
+    codec_caps: DecodeCapsByCodec,
     compute_family: Option<u32>,
 }
 
 async fn select_decode_adapter(
-    codec: VulkanVideoCodec,
+    codecs: &[VulkanVideoCodec],
     device_index: Option<u32>,
 ) -> Result<DecodeAdapter, VulkanVideoError> {
     // Pick a Vulkan adapter that actually supports this codec's hardware decode.
@@ -6930,12 +6974,8 @@ async fn select_decode_adapter(
             backend_options: Default::default(),
             display: None,
         });
-        let mut candidates: alloc::vec::Vec<(
-            wgpu::Adapter,
-            VulkanVideoDecodeCaps,
-            Option<u32>,
-            bool,
-        )> = alloc::vec::Vec::new();
+        let mut candidates: alloc::vec::Vec<(wgpu::Adapter, DecodeCapsByCodec, Option<u32>, bool)> =
+            alloc::vec::Vec::new();
         for adapter in instance.enumerate_adapters(wgpu::Backends::VULKAN).await {
             let is_discrete = adapter.get_info().device_type == wgpu::DeviceType::DiscreteGpu;
             // SAFETY: the guard holds the adapter's live handles for the probe calls;
@@ -6948,31 +6988,36 @@ async fn select_decode_adapter(
                 let shared = hal_adapter.shared_instance();
                 let raw_instance = shared.raw_instance();
                 let phys = hal_adapter.raw_physical_device();
-                match probe_physical_device(shared.entry(), raw_instance, phys, codec) {
-                    Ok(caps) => {
-                        let families =
-                            raw_instance.get_physical_device_queue_family_properties(phys);
-                        // Prefer a dedicated compute family (COMPUTE without GRAPHICS)
-                        // distinct from wgpu's family 0 and the decode family.
-                        let compute = families
-                            .iter()
-                            .enumerate()
-                            .filter(|(i, p)| {
-                                *i as u32 != caps.decode_queue_family
-                                    && *i != 0
-                                    && p.queue_flags.contains(vk::QueueFlags::COMPUTE)
-                            })
-                            .min_by_key(|(_, p)| {
-                                p.queue_flags.contains(vk::QueueFlags::GRAPHICS) as u8
-                            })
-                            .map(|(i, _)| i as u32);
-                        Some((caps, compute))
+                let mut codec_caps = alloc::vec::Vec::new();
+                for &codec in codecs {
+                    if let Ok(caps) =
+                        probe_physical_device(shared.entry(), raw_instance, phys, codec)
+                    {
+                        codec_caps.push((codec, caps));
                     }
-                    Err(_) => None,
                 }
+                let decode_family = codec_caps.first().map(|(_, caps)| caps.decode_queue_family);
+                decode_family.map(|decode_family| {
+                    // VulkanVideoDevice opens one decode queue family
+                    codec_caps.retain(|(_, caps)| caps.decode_queue_family == decode_family);
+                    let families = raw_instance.get_physical_device_queue_family_properties(phys);
+                    // Prefer a dedicated compute family (COMPUTE without GRAPHICS)
+                    // distinct from wgpu's family 0 and the decode family.
+                    let compute = families
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, p)| {
+                            *i as u32 != decode_family
+                                && *i != 0
+                                && p.queue_flags.contains(vk::QueueFlags::COMPUTE)
+                        })
+                        .min_by_key(|(_, p)| p.queue_flags.contains(vk::QueueFlags::GRAPHICS) as u8)
+                        .map(|(i, _)| i as u32);
+                    (codec_caps, compute)
+                })
             };
-            if let Some((caps, compute)) = probed {
-                candidates.push((adapter, caps, compute, is_discrete));
+            if let Some((codec_caps, compute)) = probed {
+                candidates.push((adapter, codec_caps, compute, is_discrete));
             }
         }
         if !candidates.is_empty() {
@@ -6983,11 +7028,11 @@ async fn select_decode_adapter(
                 Some(_) => return Err(VulkanVideoError::NoSuchDevice),
                 None => candidates.iter().position(|c| c.3).unwrap_or(0),
             };
-            let (adapter, caps, compute_family, _) = candidates.swap_remove(idx);
+            let (adapter, codec_caps, compute_family, _) = candidates.swap_remove(idx);
             return Ok(DecodeAdapter {
                 instance,
                 adapter,
-                caps,
+                codec_caps,
                 compute_family,
             });
         }
@@ -7006,15 +7051,23 @@ pub async fn open_decode_device_at(
     codec: VulkanVideoCodec,
     device_index: Option<u32>,
 ) -> Result<VulkanVideoDevice, VulkanVideoError> {
+    Ok(open_decode_device_for(&[codec], device_index).await?.device)
+}
+
+async fn open_decode_device_for(
+    codecs: &[VulkanVideoCodec],
+    device_index: Option<u32>,
+) -> Result<MultiCodecDecodeDevice, VulkanVideoError> {
     let DecodeAdapter {
         instance,
         adapter,
-        caps,
+        codec_caps,
         compute_family,
-    } = select_decode_adapter(codec, device_index).await?;
+    } = select_decode_adapter(codecs, device_index).await?;
 
+    let caps = codec_caps[0].1.clone();
     let decode_family = caps.decode_queue_family;
-    let exts = decode_device_extensions(codec);
+    let exts = decode_device_extensions(codec_caps.iter().map(|(codec, _)| *codec));
     // Detect the present-side device extensions so a downstream HDR swapchain sink
     // (`hdr-present`) can present on this same device (zero-copy with the decode
     // output): `VK_KHR_swapchain` for any swapchain, `VK_EXT_hdr_metadata` for the
@@ -7074,9 +7127,7 @@ pub async fn open_decode_device_at(
                 &wgpu::MemoryHints::default(),
                 Some(alloc::boxed::Box::new(
                     |args: wgpu_hal::vulkan::CreateDeviceCallbackArgs| {
-                        for e in exts {
-                            args.extensions.push(e);
-                        }
+                        args.extensions.extend(exts.iter().copied());
                         let create_info = core::mem::take(args.create_info);
                         *args.create_info = create_info
                             .push_next(&mut sync2_features)
@@ -7196,7 +7247,7 @@ pub async fn open_decode_device_at(
         (false, None) => (graphics_queue, 0),
     };
 
-    Ok(VulkanVideoDevice {
+    let device = VulkanVideoDevice {
         wgpu_device,
         wgpu_queue,
         _adapter: adapter,
@@ -7220,7 +7271,8 @@ pub async fn open_decode_device_at(
         present_capable: want_swapchain,
         hdr_metadata_supported: want_hdr_metadata,
         dpb_slots_request: None,
-    })
+    };
+    Ok(MultiCodecDecodeDevice { device, codec_caps })
 }
 
 /// An H.264 `VkVideoSessionKHR` + `VkVideoSessionParametersKHR`, with the
@@ -14468,6 +14520,13 @@ fn parameter_set_fingerprint(codec: VideoCodec, au: &[u8]) -> alloc::vec::Vec<u8
     fp
 }
 
+pub const VULKANVIDEODEC_METADATA: ElementMetadata = ElementMetadata::new(
+    "Vulkan Video decoder",
+    "Codec/Decoder/Video/Hardware",
+    "Vendor-neutral GPU hardware H.264 / H.265 / AV1 decode via VK_KHR_video_queue",
+    crate::AARON_BOXER,
+);
+
 /// Report a decode the GPU would not run and turn it into the pipeline error.
 /// The Vulkan status names which stream feature was refused, and it is the only
 /// thing that does, so dropping it left a bare `CapsMismatch` with nothing to act
@@ -14578,6 +14637,7 @@ pub struct VulkanVideoDec {
     /// What the open device was opened for, so a later `configure_pipeline` with
     /// the same codec on the same GPU keeps it.
     opened_device: Option<(VideoCodec, Option<u32>)>,
+    assigned_device: Option<alloc::sync::Arc<MultiCodecDecodeDevice>>,
     /// Colour description from the stream's parameter sets (H.26x VUI / AV1
     /// `color_config`), exported into the output caps. `UNKNOWN` until the
     /// first parameter sets parse.
@@ -14654,11 +14714,12 @@ impl VulkanVideoDec {
             let Some(vulkan_codec) = VulkanVideoCodec::from_video_codec(codec) else {
                 continue;
             };
-            let Ok(selected) = block_on(select_decode_adapter(vulkan_codec, None)) else {
+            let Ok(selected) = block_on(select_decode_adapter(&[vulkan_codec], None)) else {
                 continue;
             };
-            let (min_width, min_height) = selected.caps.min_coded_extent;
-            let (max_width, max_height) = selected.caps.max_coded_extent;
+            let (_, caps) = &selected.codec_caps[0];
+            let (min_width, min_height) = caps.min_coded_extent;
+            let (max_width, max_height) = caps.max_coded_extent;
             alternatives.push(Caps::CompressedVideo {
                 codec,
                 width: Dim::Range {
@@ -14723,8 +14784,16 @@ impl VulkanVideoDec {
             device_index: None,
             dpb_slots: None,
             opened_device: None,
+            assigned_device: None,
             stream_colorimetry: g2g_core::Colorimetry::UNKNOWN,
             input_pixel_aspect: g2g_core::PixelAspect::Any,
+        }
+    }
+
+    pub fn on_device(device: alloc::sync::Arc<MultiCodecDecodeDevice>) -> Self {
+        Self {
+            assigned_device: Some(device),
+            ..Self::new()
         }
     }
 
@@ -15453,26 +15522,29 @@ impl AsyncElement for VulkanVideoDec {
             return Ok(ConfigureOutcome::Accepted);
         }
         let vk_codec = VulkanVideoCodec::from_video_codec(codec).ok_or(G2gError::CapsMismatch)?;
-        let device =
-            block_on(open_decode_device_at(vk_codec, self.device_index)).map_err(decode_refused)?;
-        // Offer this device to a display sink downstream: its swapchain extension
-        // is enabled when the GPU has one, so the sink can present the decoded
-        // textures where they lie instead of opening a device they cannot bind to.
-        if device.present_capable() {
-            crate::gpu::publish_producer_context(device.gpu_context());
-        }
+        let device = match &self.assigned_device {
+            Some(assigned) => assigned
+                .for_codec(vk_codec)
+                .ok_or_else(|| decode_refused(VulkanVideoError::NoDecodeQueue))?,
+            None => {
+                let device = block_on(open_decode_device_at(vk_codec, self.device_index))
+                    .map_err(decode_refused)?;
+                // Offer this device to a display sink downstream: its swapchain extension
+                // is enabled when the GPU has one, so the sink can present the decoded
+                // textures where they lie instead of opening a device they cannot bind to.
+                if device.present_capable() {
+                    crate::gpu::publish_producer_context(device.gpu_context());
+                }
+                device
+            }
+        };
         self.opened_device = Some((codec, self.device_index));
         self.device = Some(device);
         Ok(ConfigureOutcome::Accepted)
     }
 
     fn metadata(&self) -> ElementMetadata {
-        ElementMetadata::new(
-            "Vulkan Video decoder",
-            "Codec/Decoder/Video/Hardware",
-            "Vendor-neutral GPU hardware H.264 / H.265 / AV1 decode via VK_KHR_video_queue",
-            crate::AARON_BOXER,
-        )
+        VULKANVIDEODEC_METADATA
     }
 
     fn properties(&self) -> &'static [PropertySpec] {
@@ -15491,7 +15563,7 @@ impl AsyncElement for VulkanVideoDec {
             "device-index" => {
                 // The device is opened at configure; after that this GPU is the
                 // one the session and DPB live on.
-                if self.device.is_some() {
+                if self.device.is_some() || self.assigned_device.is_some() {
                     return Err(PropError::ReadOnly);
                 }
                 let i = value.as_uint().ok_or(PropError::Type)?;

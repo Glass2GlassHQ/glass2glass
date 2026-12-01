@@ -6,11 +6,12 @@ use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 
+use g2g_core::memory::MemoryDomainKind;
 use g2g_core::{
     AsyncElement, Caps, ConfigureOutcome, ElementMetadata, G2gError, OutputSink, PipelinePacket,
 };
 
-type CapsReport = Box<dyn FnMut(&Caps) + Send>;
+type CapsReport = Box<dyn FnMut(&Caps, MemoryDomainKind) + Send>;
 
 pub(crate) struct CapsReporter {
     report: CapsReport,
@@ -18,7 +19,7 @@ pub(crate) struct CapsReporter {
 }
 
 impl CapsReporter {
-    pub(crate) fn new(report: impl FnMut(&Caps) + Send + 'static) -> Self {
+    pub(crate) fn new(report: impl FnMut(&Caps, MemoryDomainKind) + Send + 'static) -> Self {
         CapsReporter {
             report: Box::new(report),
             unreported: None,
@@ -33,9 +34,9 @@ impl CapsReporter {
         match packet {
             PipelinePacket::CapsChanged(caps) => self.unreported = Some(caps.clone()),
             // demuxers replace the placeholder caps negotiation fixed before their first frame
-            PipelinePacket::DataFrame(_) => {
+            PipelinePacket::DataFrame(frame) => {
                 if let Some(caps) = self.unreported.take() {
-                    (self.report)(&caps);
+                    (self.report)(&caps, frame.domain.kind());
                 }
             }
             _ => {}
@@ -67,7 +68,7 @@ impl fmt::Debug for CapsProbe {
 impl CapsProbe {
     pub(crate) fn new(
         metadata: ElementMetadata,
-        report: impl FnMut(&Caps) + Send + 'static,
+        report: impl FnMut(&Caps, MemoryDomainKind) + Send + 'static,
     ) -> Self {
         CapsProbe {
             metadata,
@@ -93,6 +94,10 @@ impl AsyncElement for CapsProbe {
     fn configure_pipeline(&mut self, absolute_caps: &Caps) -> Result<ConfigureOutcome, G2gError> {
         self.caps.configure(absolute_caps);
         Ok(ConfigureOutcome::Accepted)
+    }
+
+    fn output_domain_follows_input(&self) -> bool {
+        true
     }
 
     fn process<'a>(

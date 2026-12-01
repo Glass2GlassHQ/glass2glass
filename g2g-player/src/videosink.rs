@@ -26,6 +26,11 @@ use crate::{Event, Shared};
 
 pub(crate) const PLAYER_VIDEO_SINK: &str = "playervideosink";
 
+pub(crate) const SYSTEM_FRAMES: DomainSet = DomainSet::only(MemoryDomainKind::System);
+#[cfg(feature = "vulkan-video")]
+pub(crate) const GPU_OR_SYSTEM_FRAMES: DomainSet =
+    DomainSet::only(MemoryDomainKind::WgpuTexture).with(MemoryDomainKind::System);
+
 pub(crate) const PLAYER_VIDEO_SINK_METADATA: ElementMetadata = ElementMetadata::new(
     "Player video sink",
     "Sink/Video",
@@ -97,6 +102,7 @@ impl FrameSlot {
 #[derive(Debug)]
 pub(crate) struct PlayerVideoSink {
     shared: Arc<Shared>,
+    input_domains: DomainSet,
     caps: Option<Caps>,
     presented: u64,
     pacer: PresentationPacer,
@@ -111,9 +117,10 @@ pub(crate) struct PlayerVideoSink {
 const ESTIMATED_FPS_FRAME_DURATIONS: usize = 10;
 
 impl PlayerVideoSink {
-    pub(crate) fn new(shared: Arc<Shared>) -> Self {
+    pub(crate) fn new(shared: Arc<Shared>, input_domains: DomainSet) -> Self {
         Self {
             shared,
+            input_domains,
             caps: None,
             presented: 0,
             pacer: PresentationPacer::for_video_sink(),
@@ -189,9 +196,8 @@ impl AsyncElement for PlayerVideoSink {
         CapsConstraint::Accepts(accepted_caps())
     }
 
-    // TODO: take GPU frames once decoders can be opened on the host's device
     fn input_domains(&self) -> DomainSet {
-        DomainSet::only(MemoryDomainKind::System)
+        self.input_domains
     }
 
     fn configure_pipeline(&mut self, absolute_caps: &Caps) -> Result<ConfigureOutcome, G2gError> {
@@ -272,12 +278,20 @@ impl AsyncElement for PlayerVideoSink {
                         self.shared.set_delayed_frame_count(self.delayed);
                     }
                     let converting = Instant::now();
-                    // the render contexts run on the host's UI thread, so they only upload
-                    let bytes = frame.domain.require_system_slice(PLAYER_VIDEO_SINK)?;
-                    let DisplayFrame { caps, converted } = convert_for_display(caps, bytes)?;
-                    if let Some(converted) = converted {
-                        frame.domain = MemoryDomain::System(SystemSlice::from_boxed(converted));
-                    }
+                    let caps = match &frame.domain {
+                        MemoryDomain::WgpuTexture(_) => caps.clone(),
+                        domain => {
+                            // the render contexts run on the host's UI thread, so they only upload
+                            let bytes = domain.require_system_slice(PLAYER_VIDEO_SINK)?;
+                            let DisplayFrame { caps, converted } =
+                                convert_for_display(caps, bytes)?;
+                            if let Some(converted) = converted {
+                                frame.domain =
+                                    MemoryDomain::System(SystemSlice::from_boxed(converted));
+                            }
+                            caps
+                        }
+                    };
                     // a 4K conversion takes tens of milliseconds, which run before the deadline instead of after it
                     let converted_ns = converting.elapsed().as_nanos() as u64;
                     let paced = match paced {

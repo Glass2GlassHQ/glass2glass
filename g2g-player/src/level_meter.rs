@@ -67,7 +67,7 @@ fn audio_params_probe(shared: &Arc<Shared>) -> CapsProbe {
             "Reports the decoded audio format to the g2g-player run",
             "Aaron Boxer <boxerab@protonmail.com>",
         ),
-        move |caps| {
+        move |caps, _| {
             if let Some(params) = audio_params_of(caps) {
                 shared.set_audio_params(Some(params));
                 shared.note_playing_caps(caps);
