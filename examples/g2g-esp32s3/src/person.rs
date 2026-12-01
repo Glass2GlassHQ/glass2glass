@@ -256,12 +256,18 @@ impl FrameHandoff {
         &self,
         pixels: &[u8; IMAGE_BYTES],
         detection: Option<DetectionBox>,
+        #[cfg(feature = "detection-boxes")] pixelated: &crate::face::PixelatedBlocks,
         capture_ns: u64,
     ) {
         let mut slots = self.slots.lock().await;
         let slot = slots.labelled.map_or(0, |labelled| 1 - labelled.slot);
         let (preview, trailer) = slots.frames[slot].split_at_mut(IMAGE_BYTES);
+        let preview: &mut [u8; IMAGE_BYTES] = preview
+            .try_into()
+            .expect("the preview is the first IMAGE_BYTES of the slot");
         preview.copy_from_slice(pixels);
+        #[cfg(feature = "detection-boxes")]
+        pixelated.pixelate(preview);
         let len = detection.map_or(0, |bbox| {
             DetectionExtension::write(&[(FACE_CLASS, bbox)], &mut trailer[1..])
                 .expect("face detection fits the trailer")
@@ -323,15 +329,19 @@ impl StaticTransform for HandOff<'_> {
             .and_then(|pixels| pixels.try_into().ok())
             .ok_or(G2gError::CapsMismatch)?;
         #[cfg(feature = "detection-boxes")]
-        let detection = self
-            .face
-            .track(pixels)
-            .await?
-            .and_then(|face| face.detection());
+        let faces = self.face.track(pixels).await?;
+        #[cfg(feature = "detection-boxes")]
+        let detection = faces.strongest.and_then(|face| face.detection());
         #[cfg(not(feature = "detection-boxes"))]
         let detection = None;
         self.handoff
-            .picture(pixels, detection, input.timing.pts_ns)
+            .picture(
+                pixels,
+                detection,
+                #[cfg(feature = "detection-boxes")]
+                &faces.pixelated,
+                input.timing.pts_ns,
+            )
             .await;
         Ok(Some(input))
     }

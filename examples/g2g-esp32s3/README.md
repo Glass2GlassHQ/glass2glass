@@ -100,8 +100,11 @@ From this directory, flash the wired firmware with `cargo run --release
 on-device face localization and person classification. YuNet detects front and
 side faces, and the board tracks the highest-scoring detection. It captures
 96×96 grayscale and sends the pixels, classification and detection as RTP over
-USB serial. The laptop draws the box and labels. Use just `usb-preview` for
-the person classifier and preview alone.
+USB serial. Before sending, the board pixelates every face YuNet detects in
+8×8 blocks, so unblurred faces never leave the device. The person classifier
+still sees the original frame. The laptop draws the box and labels. Use just
+`usb-preview` for the person classifier and preview alone, with no
+pixelation.
 
 After flashing, close the serial monitor. Plug the board into the laptop with
 a data USB cable and run `./esp32-preview.sh` from this directory. This is the

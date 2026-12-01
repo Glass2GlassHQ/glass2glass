@@ -448,6 +448,8 @@ peak is 47 KB.
 The camera frames also go to the laptop. `G2G_WIFI_SSID`, `G2G_WIFI_PASSWORD`
 and `G2G_RTP_DESTINATION` are read at build time. The person graph's first stage
 copies each frame into one of two slots in PSRAM and passes it on to inference.
+With `detection-boxes`, the slot copy has every YuNet detection above the
+confidence threshold pixelated in 8x8 blocks, so only the classifier sees faces.
 The score sink writes the label ("person" or "nobody" and its confidence) after
 that frame's picture. A second graph takes the newest labelled frame through a
 `FrameGrabber` and sends it with `RawVideoRtpSend` as RFC 4175 RTP through

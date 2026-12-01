@@ -67,10 +67,59 @@ impl FaceBox {
     }
 }
 
+const PIXELATED_BLOCK_SIDE: usize = 8;
+const PIXELATED_BLOCKS_PER_ROW: usize = SIDE / PIXELATED_BLOCK_SIDE;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PixelatedBlocks([bool; PIXELATED_BLOCKS_PER_ROW * PIXELATED_BLOCKS_PER_ROW]);
+
+impl PixelatedBlocks {
+    const NONE: Self = Self([false; PIXELATED_BLOCKS_PER_ROW * PIXELATED_BLOCKS_PER_ROW]);
+
+    fn cover(&mut self, face: FaceBox) {
+        let first_column = face.x / PIXELATED_BLOCK_SIDE;
+        let last_column = (face.x + face.width - 1) / PIXELATED_BLOCK_SIDE;
+        let first_row = face.y / PIXELATED_BLOCK_SIDE;
+        let last_row = (face.y + face.height - 1) / PIXELATED_BLOCK_SIDE;
+        for row in first_row..=last_row {
+            for column in first_column..=last_column {
+                self.0[row * PIXELATED_BLOCKS_PER_ROW + column] = true;
+            }
+        }
+    }
+
+    pub fn pixelate(&self, pixels: &mut [u8; IMAGE_BYTES]) {
+        let covered = self.0.iter().enumerate().filter(|(_, &covered)| covered);
+        for (block, _) in covered {
+            let left = block % PIXELATED_BLOCKS_PER_ROW * PIXELATED_BLOCK_SIDE;
+            let top = block / PIXELATED_BLOCKS_PER_ROW * PIXELATED_BLOCK_SIDE;
+            let rows = || {
+                (top..top + PIXELATED_BLOCK_SIDE)
+                    .map(|row| row * SIDE + left..row * SIDE + left + PIXELATED_BLOCK_SIDE)
+            };
+            let sum: u32 = rows()
+                .flat_map(|row| &pixels[row])
+                .map(|&luma| u32::from(luma))
+                .sum();
+            let mean = (sum / (PIXELATED_BLOCK_SIDE * PIXELATED_BLOCK_SIDE) as u32) as u8;
+            for row in rows() {
+                pixels[row].fill(mean);
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DetectedFaces {
+    pub strongest: Option<FaceBox>,
+    pub pixelated: PixelatedBlocks,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct TrackedFace {
     bounds: FaceBox,
     signature: [u8; FACE_SAMPLES],
+    pixelated: PixelatedBlocks,
 }
 
 impl TrackedFace {
@@ -121,11 +170,14 @@ impl FaceDetector {
         }
     }
 
-    pub async fn track(&mut self, pixels: &[u8; IMAGE_BYTES]) -> Result<Option<FaceBox>, G2gError> {
+    pub async fn track(&mut self, pixels: &[u8; IMAGE_BYTES]) -> Result<DetectedFaces, G2gError> {
         if let Some(previous) = self.tracked {
             if self.frames_since_inference < REFRESH_AFTER && previous.is_still_in(pixels) {
                 self.frames_since_inference += 1;
-                return Ok(Some(previous.bounds));
+                return Ok(DetectedFaces {
+                    strongest: Some(previous.bounds),
+                    pixelated: previous.pixelated,
+                });
             }
         }
 
@@ -135,10 +187,11 @@ impl FaceDetector {
         }
         self.model.run(&self.input, &mut self.output).await?;
         self.frames_since_inference = 0;
-        let detected = strongest_face(&self.output);
-        self.tracked = detected.map(|bounds| TrackedFace {
+        let detected = detect_faces(&self.output);
+        self.tracked = detected.strongest.map(|bounds| TrackedFace {
             bounds,
             signature: bounds.signature(pixels),
+            pixelated: detected.pixelated,
         });
         Ok(detected)
     }
@@ -149,7 +202,11 @@ impl FaceDetector {
         background: &[u8; IMAGE_BYTES],
     ) -> bool {
         let start = esp_hal::time::Instant::now();
-        let mut track = |pixels| g2g_core::drive_ready(self.track(pixels)).and_then(Result::ok);
+        let mut track = |pixels| {
+            g2g_core::drive_ready(self.track(pixels))
+                .and_then(Result::ok)
+                .map(|faces| faces.strongest)
+        };
         let initial = track(foreground);
         let elapsed = start.elapsed().as_millis();
         let stationary = matches!(initial, Some(Some(_))) && track(foreground) == initial;
@@ -177,19 +234,21 @@ const OUTPUT_ZERO_POINT: f32 = -67.0;
 const PROBABILITY_GAIN: f32 = 4.0;
 const MIN_CONFIDENCE: f32 = 0.65;
 
-fn strongest_face(output: &[u8; OUTPUT_BYTES]) -> Option<FaceBox> {
+fn detect_faces(output: &[u8; OUTPUT_BYTES]) -> DetectedFaces {
     // The conversion packs two probabilities scaled by four, then the four box coordinates.
     let decode = |byte: u8| (f32::from(byte as i8) - OUTPUT_ZERO_POINT) * OUTPUT_SCALE;
     let probability = |byte| (decode(byte) / PROBABILITY_GAIN).clamp(0.0, 1.0);
-    let mut best_score = MIN_CONFIDENCE * MIN_CONFIDENCE;
+    let min_score = MIN_CONFIDENCE * MIN_CONFIDENCE;
+    let mut best_score = min_score;
     let mut best = None;
+    let mut pixelated = PixelatedBlocks::NONE;
     let mut cells = output.chunks_exact(VALUES);
 
     for stride in STRIDES {
         let grid = SIDE / stride;
         for (index, cell) in cells.by_ref().take(grid * grid).enumerate() {
             let score = probability(cell[0]) * probability(cell[1]);
-            if score <= best_score {
+            if score <= min_score {
                 continue;
             }
 
@@ -202,17 +261,25 @@ fn strongest_face(output: &[u8; OUTPUT_BYTES]) -> Option<FaceBox> {
             let y = (cy - half_height).clamp(0.0, SIDE as f32) as usize;
             let right = libm::ceilf((cx + half_width).clamp(0.0, SIDE as f32)) as usize;
             let bottom = libm::ceilf((cy + half_height).clamp(0.0, SIDE as f32)) as usize;
-            if right > x && bottom > y {
-                best = Some(FaceBox {
-                    x,
-                    y,
-                    width: right - x,
-                    height: bottom - y,
-                    confidence: libm::sqrtf(score),
-                });
+            if right <= x || bottom <= y {
+                continue;
+            }
+            let face = FaceBox {
+                x,
+                y,
+                width: right - x,
+                height: bottom - y,
+                confidence: libm::sqrtf(score),
+            };
+            pixelated.cover(face);
+            if score > best_score {
+                best = Some(face);
                 best_score = score;
             }
         }
     }
-    best
+    DetectedFaces {
+        strongest: best,
+        pixelated,
+    }
 }
