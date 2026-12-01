@@ -6,6 +6,7 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M2686: closing `st2110videosrc` no longer waits forever on a serial board that keeps streaming.
 - M2685: `st2110videosrc` reopens its serial device after an unplug, and `esp32-preview.sh` restarts the viewer if it exits with an error.
 - M2684: `pysrc` advertises its `framerate` in the caps as the rate it runs at, where it gave 30/65536 fps for 30.
 - M2683: `pyelement` measures a late frame from its end, as the sinks do, and the `g2g-python` tests run in CI.

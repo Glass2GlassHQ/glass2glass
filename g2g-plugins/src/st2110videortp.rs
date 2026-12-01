@@ -1133,6 +1133,8 @@ mod tests {
         let second = open_pty();
         std::fs::remove_file(&link).unwrap();
         std::os::unix::fs::symlink(&second.path, &link).unwrap();
+        // the source discards what reached the device before it opened it
+        std::thread::sleep(READ_TIME);
         let mut packetizer = board();
         for (value, tai_ns) in [(12, AFTER_RESTART_NS), (13, AFTER_RESTART_NS + FRAME_NS)] {
             (&second.master)

@@ -24,7 +24,6 @@ pub(crate) const LOG_CATEGORY: &str = "St2110VideoSrc";
 pub(crate) struct SerialRtpInput {
     path: String,
     device: File,
-    original: libc::termios,
 }
 
 enum SerialRead {
@@ -53,25 +52,28 @@ impl SerialRtpInput {
             .custom_flags(libc::O_NOCTTY | libc::O_NONBLOCK)
             .open(path)?;
         let fd = device.as_raw_fd();
-        let mut original = MaybeUninit::uninit();
-        // SAFETY: `device` owns the open fd and `original` has storage for a termios.
-        if unsafe { libc::tcgetattr(fd, original.as_mut_ptr()) } != 0 {
+        let mut settings = MaybeUninit::uninit();
+        // SAFETY: `device` owns the open fd and `settings` has storage for a termios.
+        if unsafe { libc::tcgetattr(fd, settings.as_mut_ptr()) } != 0 {
             return Err(io::Error::last_os_error());
         }
         // SAFETY: a successful tcgetattr initialized the structure.
-        let original = unsafe { original.assume_init() };
-        let mut raw = original;
+        let mut raw = unsafe { settings.assume_init() };
         // SAFETY: `raw` is an initialized termios structure and the fd stays open.
         unsafe { libc::cfmakeraw(&mut raw) };
         raw.c_cflag |= libc::CLOCAL;
+        // linux close waits for unsent output, and the board never reads echoed bytes
         // SAFETY: `raw` and `fd` are valid for the call.
         if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &raw) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `fd` is open, discarding what the default settings echoed before raw mode
+        if unsafe { libc::tcflush(fd, libc::TCIOFLUSH) } != 0 {
             return Err(io::Error::last_os_error());
         }
         Ok(Self {
             path: path.to_owned(),
             device,
-            original,
         })
     }
 
@@ -188,7 +190,7 @@ impl SerialRtpInput {
                         input.path
                     );
                     let path = input.path.clone();
-                    // linux gives a replugged board a new ttyACM number while the old one is still open
+                    // linux gives a replugged board a new ttyACM number while the old one is open
                     drop(input);
                     let Some(next) = Self::reopen(&path, units, idle, last_packet)? else {
                         break;
@@ -218,12 +220,5 @@ impl SerialRtpInput {
             }
         }
         Ok(())
-    }
-}
-
-impl Drop for SerialRtpInput {
-    fn drop(&mut self) {
-        // SAFETY: the fd remains open until after Drop and `original` came from it.
-        unsafe { libc::tcsetattr(self.device.as_raw_fd(), libc::TCSANOW, &self.original) };
     }
 }
