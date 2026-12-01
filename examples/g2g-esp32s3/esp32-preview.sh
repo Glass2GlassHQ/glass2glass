@@ -30,14 +30,19 @@ else
         echo "No board on $device. Plug the ESP32-S3 in with a data USB cable, or pass its serial device." >&2
         exit 1
     fi
-    timeout 10s espflash reset --skip-update-check --non-interactive --before usb-reset \
-        --chip esp32s3 --port "$device"
     source_args=("serial-device=$device")
 fi
 
 # cargo reads .cargo/config.toml and rust-toolchain.toml from the working directory
 cd -- "$(dirname -- "$0")/../.."
-exec cargo run -q -p g2g-plugins --bin g2g-launch --features std,wayland-sink,st2110,analytics -- \
+cargo build -p g2g-plugins --bin g2g-launch --features std,wayland-sink,st2110,analytics
+
+if [[ $mode == usb ]]; then
+    timeout 10s espflash reset --skip-update-check --non-interactive --before usb-reset \
+        --chip esp32s3 --port "$device"
+fi
+
+exec "${CARGO_TARGET_DIR:-target}/debug/g2g-launch" \
     st2110videosrc "${source_args[@]}" format=gray8 width=96 height=96 \
     classification-extension-id=1 detection-extension-id=2 \
     '!' videoconvert '!' videoscale \
