@@ -21,7 +21,7 @@ use g2g_core::{
 };
 use g2g_mcu::{
     FrameGrabber, GrabberSrc, Int8Quantize, PacketSender, PixelMapping, RawVideoRtpSend,
-    TensorFormat, TensorInference,
+    TensorFormat, TensorInference, TimedCapture,
 };
 
 use crate::tflm::{self, TflmModel};
@@ -232,6 +232,7 @@ struct HandoffSlots {
 struct PreviewFrame {
     slot: usize,
     frame_bytes: usize,
+    capture_ns: u64,
 }
 
 pub struct FrameHandoff {
@@ -251,7 +252,12 @@ impl FrameHandoff {
         }
     }
 
-    async fn picture(&self, pixels: &[u8; IMAGE_BYTES], detection: Option<DetectionBox>) {
+    async fn picture(
+        &self,
+        pixels: &[u8; IMAGE_BYTES],
+        detection: Option<DetectionBox>,
+        capture_ns: u64,
+    ) {
         let mut slots = self.slots.lock().await;
         let slot = slots.labelled.map_or(0, |labelled| 1 - labelled.slot);
         let (preview, trailer) = slots.frames[slot].split_at_mut(IMAGE_BYTES);
@@ -264,6 +270,7 @@ impl FrameHandoff {
         slots.pictured = Some(PreviewFrame {
             slot,
             frame_bytes: IMAGE_BYTES + 1 + len,
+            capture_ns,
         });
     }
 
@@ -282,7 +289,7 @@ impl FrameHandoff {
         self.ready.signal(());
     }
 
-    async fn take(&self, buf: &mut [u8]) -> Result<usize, G2gError> {
+    async fn take(&self, buf: &mut [u8]) -> Result<TimedCapture, G2gError> {
         loop {
             self.ready.wait().await;
             let mut slots = self.slots.lock().await;
@@ -294,7 +301,10 @@ impl FrameHandoff {
             buf.get_mut(..labelled.frame_bytes)
                 .ok_or(G2gError::CapsMismatch)?
                 .copy_from_slice(frame);
-            return Ok(labelled.frame_bytes);
+            return Ok(TimedCapture {
+                bytes: labelled.frame_bytes,
+                capture_ns: Some(labelled.capture_ns),
+            });
         }
     }
 }
@@ -320,7 +330,9 @@ impl StaticTransform for HandOff<'_> {
             .and_then(|face| face.detection());
         #[cfg(not(feature = "detection-boxes"))]
         let detection = None;
-        self.handoff.picture(pixels, detection).await;
+        self.handoff
+            .picture(pixels, detection, input.timing.pts_ns)
+            .await;
         Ok(Some(input))
     }
 }
@@ -374,6 +386,10 @@ struct HandedFrames<'h> {
 
 impl FrameGrabber for HandedFrames<'_> {
     async fn capture(&mut self, buf: &mut [u8]) -> Result<usize, G2gError> {
+        Ok(self.handoff.take(buf).await?.bytes)
+    }
+
+    async fn capture_timed(&mut self, buf: &mut [u8]) -> Result<TimedCapture, G2gError> {
         self.handoff.take(buf).await
     }
 }

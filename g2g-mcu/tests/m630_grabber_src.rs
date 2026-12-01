@@ -17,7 +17,7 @@ use g2g_core::error::{G2gError, HardwareError};
 use g2g_core::run_source_sink;
 use g2g_core::staticpool::StaticLendRing;
 use g2g_core::StaticSource;
-use g2g_mcu::{FrameGrabber, GrabberSrc, SpiDisplaySink};
+use g2g_mcu::{FrameGrabber, GrabberSrc, SpiDisplaySink, TimedCapture};
 
 fn block_on<F: Future>(fut: F) -> F::Output {
     g2g_core::drive_ready(fut).expect("the static chain never suspends")
@@ -66,6 +66,37 @@ fn captures_flow_with_sequence_and_pts() {
         block_on(src.next()).expect("eos poll").is_none(),
         "frame limit ends the stream"
     );
+}
+
+const CAPTURE_TIMES_NS: [u64; 3] = [5_000_000, 71_000_000, 290_000_000];
+
+struct ClockedGrabber {
+    captures: usize,
+}
+
+impl FrameGrabber for ClockedGrabber {
+    async fn capture(&mut self, buf: &mut [u8]) -> Result<usize, G2gError> {
+        Ok(self.capture_timed(buf).await?.bytes)
+    }
+
+    async fn capture_timed(&mut self, buf: &mut [u8]) -> Result<TimedCapture, G2gError> {
+        let capture_ns = CAPTURE_TIMES_NS[self.captures];
+        self.captures += 1;
+        Ok(TimedCapture {
+            bytes: buf.len(),
+            capture_ns: Some(capture_ns),
+        })
+    }
+}
+
+#[test]
+fn grabber_capture_time_is_the_pts() {
+    let ring: &'static StaticLendRing<2, 8> = leaked_ring();
+    let mut src = GrabberSrc::new(ClockedGrabber { captures: 0 }, ring, 33_000_000);
+    for capture_ns in CAPTURE_TIMES_NS {
+        let frame = block_on(src.next()).expect("capture").expect("frame");
+        assert_eq!(frame.timing.pts_ns, capture_ns);
+    }
 }
 
 #[test]

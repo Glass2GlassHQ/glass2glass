@@ -66,7 +66,9 @@ the vendor HAL's trait impls.
   through a fixed stack chunk.
 - The `FrameGrabber` camera seam and `GrabberSrc`, the DCMI/CSI shape: capture
   into a lent `StaticLendRing` slot, published downstream zero-copy with
-  sequence and PTS. Safe over a `'static` ring, `unsafe` over a borrowed one.
+  sequence and PTS. PTS is the capture time a grabber reports through
+  `capture_timed`, or sequence × the nominal frame interval for a grabber with
+  no clock. Safe over a `'static` ring, `unsafe` over a borrowed one.
 - The `PcmWriter` audio seam and `PcmSink`, the I2S/SAI shape: S16LE interleaved
   decode through a fixed chunk.
 - `Sht3xSrc` reads a Sensirion SHT3x temperature and humidity sensor over the

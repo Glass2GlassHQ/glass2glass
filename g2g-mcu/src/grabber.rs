@@ -32,6 +32,13 @@ pub trait FrameGrabber {
     /// Capture one frame into `buf`, returning the bytes written.
     async fn capture(&mut self, buf: &mut [u8]) -> Result<usize, G2gError>;
 
+    async fn capture_timed(&mut self, buf: &mut [u8]) -> Result<TimedCapture, G2gError> {
+        Ok(TimedCapture {
+            bytes: self.capture(buf).await?,
+            capture_ns: None,
+        })
+    }
+
     /// Re-initialize the capture peripheral after a fault (re-arm the DMA,
     /// re-enable the DCMI/CSI, clear an error flag), so the next `capture`
     /// starts from a known-good state. The default is a no-op for a grabber
@@ -43,9 +50,16 @@ pub trait FrameGrabber {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TimedCapture {
+    pub bytes: usize,
+    pub capture_ns: Option<u64>,
+}
+
 /// A heap-free capture [`StaticSource`]: acquires a [`StaticLendRing`] slot,
 /// has the [`FrameGrabber`] fill it, and publishes it downstream zero-copy
-/// with sequence numbering and interval-derived PTS.
+/// with sequence numbering. PTS is the grabber's capture time, or
+/// sequence × `frame_interval_ns` for a grabber that reports none.
 ///
 /// The ring must have more slots than the pipeline holds in flight at once
 /// (for the static runners, which drop each frame before the next `next()`
@@ -65,7 +79,8 @@ impl<G: FrameGrabber, const N: usize, const BYTES: usize> GrabberSrc<'static, G,
     /// A capture source over a `'static` ring (the MCU idiom: the DMA ring
     /// lives in a `static` / `StaticCell`), which makes the zero-copy lend
     /// safe by construction: the ring outlives every published frame.
-    /// `frame_interval_ns` is the nominal frame period used to derive PTS.
+    /// `frame_interval_ns` is the nominal frame period used to derive PTS when
+    /// the grabber reports no capture time.
     pub fn new(
         grabber: G,
         ring: &'static StaticLendRing<N, BYTES>,
@@ -120,7 +135,8 @@ impl<G: FrameGrabber, const N: usize, const BYTES: usize> StaticSource
         let Some(mut slot) = self.ring.acquire() else {
             return Err(G2gError::PoolExhausted);
         };
-        let len = self.grabber.capture(slot.buf_mut()).await?;
+        let captured = self.grabber.capture_timed(slot.buf_mut()).await?;
+        let len = captured.bytes;
         if len > BYTES {
             return Err(G2gError::CapsMismatch);
         }
@@ -133,7 +149,9 @@ impl<G: FrameGrabber, const N: usize, const BYTES: usize> StaticSource
         // SAFETY: the constructor established that the ring outlives every
         // published frame (`new`: 'static; `with_ring`: caller's contract).
         let slice = unsafe { slot.publish(len) };
-        let pts_ns = self.seq.saturating_mul(self.frame_interval_ns);
+        let pts_ns = captured
+            .capture_ns
+            .unwrap_or_else(|| self.seq.saturating_mul(self.frame_interval_ns));
         let frame = Frame::new(
             MemoryDomain::System(slice),
             FrameTiming {

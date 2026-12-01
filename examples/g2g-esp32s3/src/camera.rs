@@ -13,9 +13,9 @@ use esp_hal::peripherals::{
     DMA_CH1, GPIO10, GPIO11, GPIO12, GPIO13, GPIO14, GPIO15, GPIO16, GPIO17, GPIO18, GPIO38,
     GPIO39, GPIO40, GPIO47, GPIO48, I2C0, LCD_CAM,
 };
-use esp_hal::time::Rate;
+use esp_hal::time::{Instant, Rate};
 use g2g_core::error::G2gError;
-use g2g_mcu::{FrameGrabber, Ov3660};
+use g2g_mcu::{FrameGrabber, Ov3660, TimedCapture};
 
 use crate::peripheral;
 use crate::person::IMAGE_BYTES;
@@ -145,5 +145,14 @@ impl FrameGrabber for CameraGrabber {
             }
             Timer::after(POLL_INTERVAL).await;
         }
+    }
+
+    async fn capture_timed(&mut self, buf: &mut [u8]) -> Result<TimedCapture, G2gError> {
+        let bytes = self.capture(buf).await?;
+        let capture_ns = Instant::now().duration_since_epoch().as_micros() * 1_000;
+        Ok(TimedCapture {
+            bytes,
+            capture_ns: Some(capture_ns),
+        })
     }
 }

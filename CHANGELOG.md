@@ -6,6 +6,7 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M2689: `GrabberSrc` stamps PTS with a capture time from `FrameGrabber::capture_timed`, and the ESP32-S3 camera reports one.
 - M2688: `bevy-g2g`'s `VideoPlayerPlugins` plays through `g2g-player` with Bevy rendering on the Vulkan Video decode device.
 - M2687: `Player::with_gpu_decode` hands H.264, H.265 and AV1 pictures to a wgpu host as textures on the player's Vulkan Video device.
 - M2686: closing `st2110videosrc` no longer waits forever on a serial board that keeps streaming.

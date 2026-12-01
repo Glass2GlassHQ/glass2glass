@@ -55,7 +55,7 @@ pub use cffi::{
     CFrameGrabber, CH264Encoder, CPacketSender, CTensorModel, CaptureFn, EncodeFn, InferFn, SendFn,
 };
 pub use g711::{G711Dec, G711Enc, Law};
-pub use grabber::{FrameGrabber, GrabberSrc};
+pub use grabber::{FrameGrabber, GrabberSrc, TimedCapture};
 pub use hwh264::{H264EncodeInfo, H264Encoder, HwH264Enc};
 pub use hwjpeg::{HwJpegDec, JpegDecoder, JpegImageInfo, JpegSubsampling};
 pub use inference::{TensorFormat, TensorInference, TensorModel};
