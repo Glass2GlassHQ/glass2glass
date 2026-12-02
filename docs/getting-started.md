@@ -57,6 +57,11 @@ g2g-launch "videotestsrc num-buffers=1 pattern=ball ! videoconvert ! pngenc ! fi
 
 The last line needs no display: it writes the first frame to `ball.png`.
 
+To run all the [README pipelines](../README.md#quick-start), also enable
+`ffmpeg,vpx,opus,rtsp`. On Linux, add `alsa-sink` for playback with audio.
+See the [feature and dependency reference](build.md#feature-gated-elements)
+for build prerequisites.
+
 ### Rust quick start
 
 A complete program:

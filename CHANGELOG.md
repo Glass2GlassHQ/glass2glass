@@ -6,6 +6,7 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M2693: the README quick start adds six playback, recording, and streaming pipelines.
 - M2692: the README introduces g2g and links to the new chaptered guide.
 - M2691: `esp32-preview.sh --record` saves the overlaid preview as H.264 in MPEG-TS.
 - M2690: the ESP32-S3 camera demo pixelates every detected face on the board before sending the frame.
