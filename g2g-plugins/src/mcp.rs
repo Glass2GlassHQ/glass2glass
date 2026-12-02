@@ -40,7 +40,7 @@
 //!   clip_at          {source, pts, secs}  -> cut a clip out of a video file
 //!
 //! `prompts/list` / `prompts/get` serve one prompt per `###` section of the
-//! README's sample pipelines, read from disk at call time (`G2G_README` points
+//! sample pipelines in `docs/pipelines.md`, read at call time (`G2G_README` points
 //! elsewhere). `describe_frame` and `search_video` are not here: they need the
 //! Python models `pyml_mcp` hosts.
 //!
@@ -113,11 +113,11 @@ const CLIP_DEADLINE_SECS: u64 = 60;
 /// The clip line's own converter, whose processed count is the clip's frames.
 const CLIP_FRAME_COUNTER: &str = "clip-frames";
 const NS_PER_SECOND: f64 = 1_000_000_000.0;
-/// Where the README the prompts are built from lives, and the variable that
-/// points somewhere else. Read at call time: the crate is published without it.
+/// Override the document the sample prompts are built from.
 const README_PATH_ENV: &str = "G2G_README";
-const README_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../README.md");
-/// The README heading whose `###` subsections become prompts.
+/// Read from the checkout at call time. The published crate omits this file.
+const PIPELINE_DOC_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../docs/pipelines.md");
+/// The heading whose `###` subsections become prompts.
 const PIPELINE_SECTION_HEADING: &str = "## Sample pipelines";
 static PIPELINE_CLOCK: OnceLock<WallClock> = OnceLock::new();
 
@@ -2260,23 +2260,23 @@ fn metasink_prefix() -> Option<&'static str> {
     None
 }
 
-/// One `###` section of the README's sample pipelines: the slug it is addressed
+/// One `###` section of the sample pipelines: the slug it is addressed
 /// by, its heading, and the text `prompts/get` returns.
 #[derive(Debug)]
-struct ReadmePrompt {
+struct PipelinePrompt {
     name: String,
     heading: String,
     text: String,
 }
 
-impl ReadmePrompt {
+impl PipelinePrompt {
     fn description(&self) -> String {
-        format!("The README pipelines under {}", self.heading)
+        format!("Sample pipelines for {}", self.heading)
     }
 }
 
 fn prompt_specs() -> Vec<Value> {
-    readme_prompts()
+    pipeline_prompts()
         .iter()
         .map(|prompt| json!({ "name": prompt.name, "description": prompt.description() }))
         .collect()
@@ -2287,7 +2287,7 @@ fn prompt_messages(params: Option<&Value>) -> Result<Value, (i64, String)> {
         .and_then(|params| params.get("name"))
         .and_then(Value::as_str)
         .ok_or((-32602, "prompts/get needs `name`".to_string()))?;
-    let prompt = readme_prompts()
+    let prompt = pipeline_prompts()
         .into_iter()
         .find(|prompt| prompt.name == name)
         .ok_or((-32602, format!("unknown prompt: {name}")))?;
@@ -2299,18 +2299,17 @@ fn prompt_messages(params: Option<&Value>) -> Result<Value, (i64, String)> {
     }))
 }
 
-/// A prompt per `###` heading under the README's sample pipelines, carrying that
-/// section's code blocks. An unreadable README leaves an agent without prompts,
-/// not without a server.
-fn readme_prompts() -> Vec<ReadmePrompt> {
-    let path = std::env::var(README_PATH_ENV).unwrap_or_else(|_| README_PATH.to_string());
-    let Ok(readme) = std::fs::read_to_string(path) else {
+/// A prompt per `###` heading under the sample pipelines, carrying that
+/// section's code blocks. An unreadable document yields an empty prompt list.
+fn pipeline_prompts() -> Vec<PipelinePrompt> {
+    let path = std::env::var(README_PATH_ENV).unwrap_or_else(|_| PIPELINE_DOC_PATH.to_string());
+    let Ok(document) = std::fs::read_to_string(path) else {
         return Vec::new();
     };
-    let mut prompts: Vec<ReadmePrompt> = Vec::new();
+    let mut prompts: Vec<PipelinePrompt> = Vec::new();
     let mut in_section = false;
     let mut fenced = false;
-    for line in readme.lines() {
+    for line in document.lines() {
         if !fenced && line.starts_with("## ") {
             in_section = line.trim_end() == PIPELINE_SECTION_HEADING;
             continue;
@@ -2320,7 +2319,7 @@ fn readme_prompts() -> Vec<ReadmePrompt> {
         }
         if !fenced && line.starts_with("### ") {
             let heading = line[4..].trim().to_string();
-            prompts.push(ReadmePrompt {
+            prompts.push(PipelinePrompt {
                 name: prompt_name(&heading),
                 text: prompt_opening(&heading),
                 heading,
@@ -2342,8 +2341,8 @@ fn readme_prompts() -> Vec<ReadmePrompt> {
 
 fn prompt_opening(heading: &str) -> String {
     format!(
-        "These are the {heading} pipelines from the g2g README. start_pipeline or launch take each \
-         line below, and a display sink can be swapped for metasink to read the results back."
+        "The g2g examples for {heading} follow. Use start_pipeline or launch for launch lines. \
+         Replace a display sink with metasink to read metadata back."
     )
 }
 

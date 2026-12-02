@@ -139,13 +139,14 @@ drops under their own category: `pacing` for a synchronizing sink's late-drop
 runs and segment clips, `demuxseek` for demuxer seeks, `audiodecoder` for PCM
 segment clipping, `rtpjitterbuffer` for declared losses, and `aggregator`.
 
-## README quick-start check
+## Quick-start check
 
 The `readme-quickstart` CI job runs `tools/readme-quickstart-check.sh` in a
-`rust:1` container. It installs only the Debian packages the README's System
-dependencies table lists for the Wayland sink, then runs the README blocks
-marked `<!-- quickstart-check: NAME -->` and the `g2g-mcp` install line, built
-from the checkout. The quick-start program builds through `[patch.crates-io]`,
+`rust:1` container. It installs the Debian packages the [system dependencies
+table](../docs/build.md#system-dependencies) lists for the Wayland sink. It then
+runs the blocks marked `<!-- quickstart-check: NAME -->` and the `g2g-mcp`
+install line from [Getting started](../docs/getting-started.md), built from
+the checkout. The quick-start program builds through `[patch.crates-io]`,
 with its g2g version requirements moved to the workspace version by
 `tools/set-doc-dependency-version.sh`, the same script `tools/release.sh` uses.
 An unused patch fails the job, so the program cannot silently build from
@@ -512,11 +513,11 @@ naming the element to insert. `clip_at` names the converter it puts after the
 processed count is the clip's frame count. `describe_frame` and `search_video`
 are not ported: they need the models `pyml_mcp` hosts in Python.
 
-`prompts/list` and `prompts/get` serve one prompt per `###` heading under the
-README's sample pipelines, each carrying that section's code blocks. The README
-is read at call time (`G2G_README` overrides the path), never compiled in: the
-published crate does not ship it. A missing README leaves an empty prompt list,
-not an error.
+`prompts/list` and `prompts/get` serve one prompt per `###` heading in the
+[sample pipelines](../docs/pipelines.md#sample-pipelines), each carrying that
+section's code blocks. The server reads the file at call time, and
+`G2G_README` overrides its path for a standalone installation. A missing
+file yields an empty prompt list.
 
 Both run tools stream live telemetry while running when the client supplies a
 `progressToken`, with periodic `notifications/progress` carrying the dashboard's

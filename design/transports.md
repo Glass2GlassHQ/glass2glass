@@ -524,7 +524,8 @@ the tiered list.
 `g2g-desktop` holds the remote-desktop wire protocol and the host and client
 sessions. The session runs over one raw QUIC connection from the `remotewt`
 elements: video on its stream, and the token and input packets on its data
-channel. The rest of the session is planned in [remote.md](remote.md).
+channel. See [remote.md](remote.md) for capture, playback, and platform
+integration.
 
 ### Input packets
 

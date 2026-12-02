@@ -10,7 +10,7 @@
 # github.com/Fraunhofer-IIS/mpegh-test-content (CC BY-NC-ND 4.0, so not committed) and the
 # androidx/media test assets, which hold the only mha1 sample here.
 #
-# mpeghDecoder is built with the library (see "MPEG-H" in README.md), in
+# mpeghDecoder is built with the library (see "MPEG-H" in docs/build.md), in
 # $MPEGH_SOURCE/build/bin.
 #
 # usage: tools/mpegh-fixtures.sh

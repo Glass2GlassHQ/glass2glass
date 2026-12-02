@@ -1,31 +1,33 @@
 # Remote desktop
 
-Plan for a remote-desktop session on g2g. Nothing in this file is built unless
-it names an element that already exists. When a slice ships, delete it here and
-from [TODO.md](TODO.md), and write the shipped behavior into the track that
-owns it: capture in [live.md](live.md), the session channel in
-[transports.md](transports.md). This file becomes the track document for the
-session only once a host and a client run.
+`g2g-desktop` provides a native remote-desktop host and client on Linux and
+Windows. See the [guide](../docs/guide.md#6-remote-desktop) for build and run
+commands, [transports.md](transports.md#remote-desktop-session) for the session
+protocol, and [TODO.md](TODO.md#remote-desktop) for open work.
 
 The session lets a person on one machine see and drive the desktop of another,
 with the picture free to drop frames and the input required to arrive.
 
-## Done
+## Current native session
 
-A host and a client for Linux, Windows, and macOS, plus a Chrome page.
-
-- One display, chosen by index. Several displays come after the first session runs.
+- A Linux desktop selected through the portal, an X11 display, a headless
+  Wayland session, or a Windows monitor selected by index.
 - H.264 from `nvenc` on an NVIDIA GPU, from `ffmpegenc` VA-API
-  on a Linux drm buffer, from `vtencode` on macOS, from `mfencode` on Windows,
-  and from `ffmpegenc` software where none of those open.
-- Opus audio from the host's default capture device.
+  on a Linux DRM buffer, from `mfencode` on Windows, or from `ffmpegenc`
+  software on Linux.
+- Opus audio from the host's default desktop audio output.
 - Keyboard, mouse (relative and absolute), wheel, cursor bitmap back to the
-  client, clipboard text, gamepad and rumble on Linux and Windows.
+  client, gamepad and rumble on Linux and Windows. The headless Wayland host
+  also syncs clipboard text with the client.
 - A bearer token on the message channel. OIDC mints that token in a later slice.
 - The client shows the newest frame. Audio uses a short queue and does not hold the picture.
 - A Windows service that runs the host with a SYSTEM token in the console
   session, so capture and injection reach the secure desktop.
-- Packages that install the host and the client. No media-library build.
+
+## Planned extensions
+
+The macOS host and client, Chrome client, OIDC, `g2g://` URLs, and installer
+integration are open work.
 
 Out of this plan: phones, headsets, USB forwarding, a graphical client, file
 transfer, AV1 as a default, and a relay. A direct QUIC connection covers a
@@ -208,7 +210,7 @@ texture itself, so the frame never passes through CUDA. The host takes this
 graph when the DXGI adapter of the captured monitor has NVIDIA's PCI vendor id,
 so a laptop whose desktop is on the integrated GPU keeps `mfh264enc`.
 
-macOS:
+Planned macOS host graph:
 
 ```
 screencapturesrc cv-output=true display-index=0 ! vtencode
@@ -241,8 +243,6 @@ graph runs beside the video graph on the same runtime. The host's runs on its
 own thread: on the video graph's runtime it adds 1 ms p50 and 3 ms p99 to each
 video frame.
 
-The decoder is `nvdec`, `mfdecode`, `vtdecode`, or `ffmpegdec`, chosen by the
-same auto-plug `decodebin` uses. `software-decode=true` forces `ffmpegdec`.
 The Linux client decodes with `ffmpegdec` and the Windows client with
 `d3d12h264dec`, whose textures `wgpusink` presents on the decoder's device.
 
@@ -251,10 +251,9 @@ capture to the present, from the frame's arrival stamp. Encoders keep that stamp
 by pts, and `remotewt` shifts it by half the QUIC round trip. The mean and max
 are exact, and p50 and p99 read at most 1/16 high.
 
-The browser client is the same WebTransport session and message channel, decoded with
-WebCodecs into a canvas. Pointer lock and `navigator.keyboard.lock` are the
-capture side. Chrome is the target. Firefox stays untested until the native
-session is solid.
+The planned Chrome client uses the same WebTransport session and message
+channel, with WebCodecs decoding into a canvas. Pointer lock and
+`navigator.keyboard.lock` handle input capture.
 
 ## Capture sources to add
 
@@ -273,7 +272,7 @@ stay shared and are tested without a desktop.
 | :--- | :--- | :--- |
 | Linux | the client window's keyboard and pointer, with the desktop's shortcuts inhibited while grabbed | `/dev/uinput`, which Fedora creates as root-only `0600`, so the host needs a udev rule that gives the `input` group write access. |
 | Windows | the client window's key and mouse messages, plus a low-level keyboard hook while grabbed | `SendInput` in the interactive session. A host started by the Windows service also reaches the secure desktop. |
-| macOS | the client window | `CGEvent`, which needs the accessibility permission. Screen recording stays the permission `screencapturesrc` already needs. |
+| macOS (planned) | the client window | `CGEvent`, which needs the accessibility permission. Screen recording stays the permission `screencapturesrc` already needs. |
 
 Relative move is `EV_REL` on Linux and `MOUSEEVENTF_MOVE` on Windows. On the
 `--run` display it moves the compositor's pointer from its last position and
@@ -372,22 +371,23 @@ Administrators can write, such as Program Files.
 
 ## g2g-desktop
 
-Workspace member. Two binaries, or one binary with two subcommands: `host` and
-`client`.
+Build the workspace binary with `--features session`. Run `g2g-desktop host`
+to serve a desktop and `g2g-desktop client` to connect.
 
 Host flags, all of them real properties the process applies:
 
 | flag | meaning | default |
 | :--- | :--- | :--- |
 | `--port` | UDP port for QUIC and WebTransport, TCP port for the WebSocket fallback | 8080 |
-| `--token` | bearer token | required |
+| `--token` | bearer token for `remotewt`, supplied by the state directory when one is configured | required for a standalone native host |
 | `--monitor-index` | which monitor to capture, Windows | -1 |
 | `--fps` | capture rate | 60 |
 | `--bitrate` | bits per second, passed to the encoder | 4000000 |
 | `--audio` | capture and send audio | true |
 | `--video-mode` | `stream`, `stream-per-frame` or `datagrams` | `stream` |
 | `--x11-display` | capture this X display and inject through XTest, Linux | none |
-| `--congestion-control` | `low-latency` (BBR), `throughput` or `default` (Cubic) | `low-latency` |
+| `--send-window` | QUIC connection send window in bytes | transport default |
+| `--trace` | write a Perfetto trace file | none |
 | `--protocol` | `remotewt`, or `gamestream` for stock Moonlight clients ([gamestream.md](gamestream.md)), which takes `--x11-display`, or `--run` with `--size`, `--render-node` and any number of `--app TITLE=COMMAND`, on Linux and no other flag on Windows | `remotewt` |
 
 `g2g-desktop pin PIN` hands the PIN Moonlight shows to a `gamestream` host on
@@ -402,19 +402,18 @@ Client flags:
 | `--transport` | `auto` (QUIC, then `wss://` after 1 s), `quic` or `websocket` | `auto` |
 | `--cert-hash` | SHA-256 of the host certificate | required |
 | `--token` | bearer token | required |
-| `--software-decode` | force `ffmpegdec` | false |
 | `--audio` | play audio | true |
 | `--inputs` | send input | true |
-| `--clipboard` | sync clipboard | true |
 | `--keyboard-grab` | grab on focus | true |
+| `--trace` | write a Perfetto trace file | none |
 
-A URL `g2g://host:port/?token=...` parses onto those flags. The query keys
+The planned `g2g://host:port/?token=...` URL maps onto those flags. The query keys
 match the flag names with underscores. Unknown keys are an error and the
 client exits without connecting. `token` in a URL is visible to other
 processes of the same user. The slice that adds the URL also documents that,
 and OIDC replaces a long-lived token with a short one.
 
-## OIDC and packages
+## Planned OIDC and packages
 
 OIDC is a front end that mints the bearer token and hands it to the client.
 The host still only knows the token. The refresh loop lives in the client
@@ -429,25 +428,3 @@ service. They do not build ffmpeg or a media player.
 Hardware checks are probes, the same shape as `m739_screencapture`. A denied
 capture permission asserts the error path. A granted desktop is manual: move
 the pointer, hold a key, confirm the key-up arrives.
-
-## Order
-
-Each slice builds and is reviewable on its own. Later slices depend on earlier
-ones.
-
-3. **Linux host and Linux client on one machine.** Portal or `ximagesrc`,
-   software or VA-API encode, window capture. `inputs=false` when both run on the
-   same seat, or the pointer feeds itself.
-4. **Windows host, then the QUIC transport.** `d3d11screencapturesrc`,
-   `mfencode`, `SendInput`. Then FEC datagram video in `remotewt`. Then the
-   WebSocket fallback. Then the Windows
-   client, then D3D11 input on `nvenc`.
-5. **macOS client, then the macOS host** on `screencapturesrc` `display-index`
-   and `vtencode`.
-6. **Audio, clipboard, cursor, grab.**
-7. **Gamepad** on Linux and Windows, and the Windows service.
-8. **Chrome page** on the same WebTransport session and message channel.
-9. **OIDC, the URL scheme, packages.**
-
-A LAN session that moves a pointer is slice 3. Matching the done list above is
-the end of slice 9.

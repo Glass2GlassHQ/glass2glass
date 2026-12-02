@@ -84,9 +84,9 @@ document.
 | [embedded.md](embedded.md) | the heap-free core, MCU elements, RTOS executors, footprint proofs. |
 
 Open work is in [TODO.md](TODO.md). Shipped milestones are logged
-in [CHANGELOG.md](../CHANGELOG.md). The remote-desktop session is a plan,
-not a built track: [remote.md](remote.md). The host for stock Moonlight clients
-is [gamestream.md](gamestream.md).
+in [CHANGELOG.md](../CHANGELOG.md). The Linux and Windows remote-desktop host
+and client are covered in [remote.md](remote.md). The GameStream mode for stock
+Moonlight clients is covered in [gamestream.md](gamestream.md).
 
 ---
 

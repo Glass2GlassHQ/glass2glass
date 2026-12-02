@@ -1037,7 +1037,7 @@ jobs:
       - name: build + run the Swift example
         run: tools/swift-example.sh
 
-  # Runs the README quick start against this checkout in a container with only what the README installs.
+  # Runs the quick start against this checkout with the documented dependencies.
   readme-quickstart:
     name: README quick start (clean container)
     runs-on: ubuntu-26.04

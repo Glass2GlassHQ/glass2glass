@@ -67,7 +67,7 @@ cmd_publish() {
         require_clean_release_branch
         sed -i "0,/^## Unreleased$/s//## Unreleased\n\n## $version/" CHANGELOG.md
         # the dependency lines in the quick start, the authoring guide and the landing page
-        tools/set-doc-dependency-version.sh "${version%.*}" README.md AUTHORING.md docs/index.html
+        tools/set-doc-dependency-version.sh "${version%.*}" docs/getting-started.md AUTHORING.md docs/index.html
         git commit -q -am "release $version"
         git tag "$tag"
     fi

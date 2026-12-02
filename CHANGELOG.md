@@ -6,6 +6,7 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M2692: the README introduces g2g and links to the new chaptered guide.
 - M2691: `esp32-preview.sh --record` saves the overlaid preview as H.264 in MPEG-TS.
 - M2690: the ESP32-S3 camera demo pixelates every detected face on the board before sending the frame.
 - M2689: `GrabberSrc` stamps PTS with a capture time from `FrameGrabber::capture_timed`, and the ESP32-S3 camera reports one.

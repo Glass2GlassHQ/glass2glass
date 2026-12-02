@@ -144,8 +144,8 @@ the current design.
 
 - **Android elements** (`mediacodec` / `mediacodec-wgpu` / `aaudio` / `camera2`):
   CI only cross-compiles them (`cargo check --target aarch64-linux-android`);
-  real validation is on a device. See the "Android on-device testing" section in
-  `README.md` for the build/push/run recipe (`tools/android-*-smoke.sh`). Key
+  real validation is on a device. See [Android on-device testing](docs/validation.md#android-on-device-testing)
+  for the build/push/run recipe (`tools/android-*-smoke.sh`). Key
   agent-facing caveats: a bare native binary has no binder threadpool (Codec2
   needs it to allocate the decoder's graphic buffers, so the decode probes dlsym
   `ABinderProcess_startThreadPool` from `libbinder_ndk.so`); the permission-gated

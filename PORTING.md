@@ -492,7 +492,7 @@ into a stall or a crash. The protocol is design/runtime.md; a working demo that
 splices a `videoflip` in and out of a live RTSP window is
 [examples/g2g-mutate-demo](examples/g2g-mutate-demo). A complete Rust example,
 the full list of operations and the errors they return are in the README under
-[Changing a running pipeline](README.md#changing-a-running-pipeline).
+[Changing a running pipeline](docs/pipeline-control.md#changing-a-running-pipeline).
 
 Know the scope before you port to it: a transform position on a 1:1 edge carrying
 one stream. The producing end is a source, a transform, or one output of a tee or

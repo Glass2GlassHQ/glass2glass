@@ -15,8 +15,8 @@ cargo install g2g-plugins --features std,tooling-json,observe,tui --bin g2g-laun
 ```
 
 A later `cargo install` replaces the binaries with the new feature set, so list
-every feature you want in one install (add `wayland-sink` for a window, see the
-README's system dependencies). Commands marked *(clone)* need a checkout of this
+every feature you want in one install (see the [system dependencies](docs/build.md#system-dependencies)
+to add `wayland-sink` for a window). Commands marked *(clone)* need a checkout of this
 repository.
 
 ## When a pipeline fails
@@ -92,7 +92,7 @@ verdict for any name, and for a GStreamer element g2g lacks it names the
 replacement. A plain `g2g-inspect vpxenc` prints the same hint.
 `g2g-inspect` with no argument lists the elements this build has
 ([more](#element-reference-g2g-inspect-and-the-web-page)). The README's
-[feature-gated elements](README.md#feature-gated-elements) table lists each
+[feature-gated elements](docs/build.md#feature-gated-elements) table lists each
 element's feature and the system library it needs.
 
 ### The pipeline runs but shows nothing
@@ -112,7 +112,7 @@ present here, else `fakevideosink`. The warning lists each sink it skipped. Unde
 Under "not in this build" are the sinks whose feature is off: `wgpu-present`
 for `wgpusink`, `kms-sink` for `kmssink` on a console with no compositor,
 `metal-sink` for `metalvideosink` on macOS. Install the README's
-[system dependencies](README.md#system-dependencies) before adding the feature.
+[system dependencies](docs/build.md#system-dependencies) before adding the feature.
 
 ### It runs but stalls, stutters or drops frames
 

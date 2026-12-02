@@ -10,7 +10,7 @@
 //!
 //! M1177 adds the record tools (`latest_metadata` / `wait_for_records` /
 //! `load_metadata`), the live property tools, `snapshot_frame`, `clip_at` and
-//! the README prompts, all driven through the same binary.
+//! the sample pipeline prompts, all driven through the same binary.
 //!
 //! Needs `mcp` (`declarative-yaml` for the `run_graph` test, `mjpeg` for the
 //! clip test, which decodes the AVI it just wrote):
@@ -38,6 +38,7 @@ fn session_with_env(
     environment: &[(&str, &str)],
 ) -> (Vec<serde_json::Value>, Vec<serde_json::Value>) {
     let mut command = Command::new(env!("CARGO_BIN_EXE_g2g-mcp"));
+    command.env_remove("G2G_README");
     for (name, value) in environment {
         command.env(name, value);
     }
@@ -1102,18 +1103,14 @@ fn snapshots_the_metasink_among_several_sinks() {
     let _ = std::fs::remove_file(&written);
 }
 
-/// Each `###` section of the README's sample pipelines is served as a prompt,
+/// Each `###` section of the sample pipelines is served as a prompt,
 /// addressable by an ASCII slug and carrying that section's code blocks.
 #[test]
-fn serves_the_readme_pipelines_as_prompts() {
-    let readme = concat!(env!("CARGO_MANIFEST_DIR"), "/../README.md");
-    let (responses, _) = session_with_env(
-        &[
-            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
-            r#"{"jsonrpc":"2.0","id":2,"method":"prompts/list"}"#,
-        ],
-        &[("G2G_README", readme)],
-    );
+fn serves_the_sample_pipelines_as_prompts() {
+    let (responses, _) = session(&[
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+        r#"{"jsonrpc":"2.0","id":2,"method":"prompts/list"}"#,
+    ]);
     assert!(
         responses[0]["result"]["capabilities"]["prompts"].is_object(),
         "{}",
@@ -1133,22 +1130,34 @@ fn serves_the_readme_pipelines_as_prompts() {
                     .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_'),
             "{name} is not addressable"
         );
-        assert!(prompt["description"].as_str().unwrap().contains("README"));
+        assert!(prompt["description"]
+            .as_str()
+            .unwrap()
+            .starts_with("Sample pipelines for "));
     }
 
     let first = prompts[0]["name"].as_str().unwrap();
     let get = serde_json::json!({
         "jsonrpc": "2.0", "id": 1, "method": "prompts/get", "params": { "name": first },
     });
-    let (responses, _) = session_with_env(&[&get.to_string()], &[("G2G_README", readme)]);
+    let (responses, _) = session(&[&get.to_string()]);
     let message = &responses[0]["result"]["messages"][0];
     assert_eq!(message["role"], "user");
     let text = message["content"]["text"].as_str().unwrap();
-    assert!(text.starts_with("These are the"), "{text}");
+    assert!(text.starts_with("The g2g examples for "), "{text}");
     assert!(
         text.contains("```"),
         "the section's code blocks ride along: {text}"
     );
+
+    let (responses, _) = session_with_env(
+        &[r#"{"jsonrpc":"2.0","id":1,"method":"prompts/list"}"#],
+        &[(
+            "G2G_README",
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../README.md"),
+        )],
+    );
+    assert_eq!(responses[0]["result"]["prompts"], serde_json::json!([]));
 }
 
 /// A clip is cut out of a file by decoding it, trimming to the range around the

@@ -6,7 +6,8 @@
 set -euo pipefail
 
 checkout=$(cd "$(dirname "$0")/.." && pwd)
-readme=$checkout/README.md
+quickstart=$checkout/docs/getting-started.md
+build_doc=$checkout/docs/build.md
 scratch=$(mktemp -d)
 export CARGO_TARGET_DIR=$checkout/target
 export CARGO_INSTALL_ROOT=$scratch/install
@@ -17,13 +18,13 @@ fail() {
     exit 1
 }
 
-readme_block() {
+quickstart_block() {
     awk -v marker="<!-- quickstart-check: $1 -->" '
         $0 == marker { found = 1; next }
         found && /^```/ { if (inside) { closed = 1; exit } inside = 1; next }
         inside { print }
         END { if (!closed) exit 1 }
-    ' "$readme" || fail "no fenced block after the '$1' marker in README.md"
+    ' "$quickstart" || fail "no fenced block after the '$1' marker in $quickstart"
 }
 
 # installs from this checkout instead of crates.io
@@ -45,21 +46,21 @@ packages=$(awk -F'|' '
     /^\| Distro / { for (i = 1; i <= NF; i++) if ($i ~ /^ *Wayland sink *$/) column = i }
     /^\| Debian \/ Ubuntu / && column { print $column }
     END { if (!column) exit 1 }
-' "$readme" | tr -d '`') || fail "no Wayland sink column in the System dependencies table"
+' "$build_doc" | tr -d '`') || fail "no Wayland sink column in the System dependencies table"
 read -ra packages <<<"$packages"
 [ "${#packages[@]}" -gt 0 ] || fail "no Debian / Ubuntu packages listed for the Wayland sink"
 apt-get update -q
 DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends "${packages[@]}"
 
 cd "$scratch"
-tools_block=$(readme_block tools)
+tools_block=$(quickstart_block tools)
 tools_commands=$(install_from_checkout "$tools_block")
 run_commands "$tools_commands"
-migrate_commands=$(readme_block migrate)
+migrate_commands=$(quickstart_block migrate)
 run_commands "$migrate_commands"
 g2g-inspect videotestsrc
 
-mcp_install=$(grep -o 'cargo install [^`]*--bin g2g-mcp' "$readme") || fail "no g2g-mcp install line in README.md"
+mcp_install=$(grep -o 'cargo install [^`]*--bin g2g-mcp' "$quickstart") || fail "no g2g-mcp install line in $quickstart"
 mcp_install=$(install_from_checkout "$mcp_install")
 run_commands "$mcp_install"
 mcp_reply=$(echo '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' | g2g-mcp)
@@ -68,9 +69,9 @@ grep -q '"protocolVersion"' <<<"$mcp_reply" || fail "g2g-mcp did not answer init
 
 cargo new --quiet quickstart
 cd quickstart
-dependencies=$(readme_block Cargo.toml)
+dependencies=$(quickstart_block Cargo.toml)
 workspace_version=$(sed -n 's/^version = "\(.*\)"$/\1/p' "$checkout/Cargo.toml" | head -n 1)
-# the README pins the last release until tools/release.sh moves it
+# the quick start pins the last release until tools/release.sh moves it
 dependencies=$("$checkout/tools/set-doc-dependency-version.sh" "${workspace_version%.*}" <<<"$dependencies")
 sed -i '/^\[dependencies\]$/d' Cargo.toml
 {
@@ -80,7 +81,7 @@ sed -i '/^\[dependencies\]$/d' Cargo.toml
         echo "$crate = { path = \"$checkout/$crate\" }"
     done
 } >>Cargo.toml
-readme_block main.rs >src/main.rs
+quickstart_block main.rs >src/main.rs
 cat Cargo.toml
 cargo generate-lockfile
 if grep -q '^\[\[patch.unused\]\]' Cargo.lock; then
