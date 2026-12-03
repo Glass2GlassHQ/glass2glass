@@ -136,15 +136,23 @@ pub fn cot_event(ls: &UasDatalink, opts: CotOptions<'_>) -> Option<String> {
     let mut detail = String::new();
     // The callsign is the label a TAK client paints under the icon.
     let callsign = ls
-        .platform_designation
+        .call_sign
         .as_deref()
+        .or(ls.platform_designation.as_deref())
         .or(ls.mission_id.as_deref())
         .unwrap_or(opts.uid);
     detail.push_str(&format!("<contact callsign=\"{}\"/>", xml_escape(callsign)));
-    if let Some(course) = ls.heading_deg {
-        // ATAK also reads a `speed` here; ST 0601 airspeed is not decoded, and a
-        // made-up speed would draw a wrong heading arrow, so course rides alone.
-        detail.push_str(&format!("<track course=\"{course:.1}\"/>"));
+    let mut track = String::new();
+    // CoT course is the direction of travel, ST 0601 tag 112. Heading (tag 5)
+    // is where the nose points, which differs in a crosswind.
+    if let Some(course) = ls.course_deg.or(ls.heading_deg) {
+        track.push_str(&format!(" course=\"{course:.1}\""));
+    }
+    if let Some(speed) = ls.ground_speed_mps {
+        track.push_str(&format!(" speed=\"{:.1}\"", f64::from(speed)));
+    }
+    if !track.is_empty() {
+        detail.push_str(&format!("<track{track}/>"));
     }
     detail.push_str(&sensor_detail(ls));
     let remarks = remarks(ls);
@@ -805,7 +813,8 @@ mod tests {
         );
     }
 
-    /// The callsign falls back through platform designation, mission id, uid.
+    /// The callsign falls back through call sign, platform designation, mission
+    /// id, uid.
     #[test]
     fn callsign_falls_back_to_mission_then_uid() {
         let mission = UasDatalink {
@@ -880,6 +889,35 @@ mod tests {
             assert!((got - want).abs() < 0.25, "{lat},{lon}: {got} vs {want}");
         }
         assert!((egm96_geoid_height_m(-90.0, 0.0) - -29.53).abs() < 0.01);
+    }
+
+    #[test]
+    fn track_prefers_course_over_heading_and_carries_ground_speed() {
+        let ls = UasDatalink {
+            heading_deg: Some(87.3),
+            course_deg: Some(93.7),
+            ground_speed_mps: Some(47),
+            call_sign: Some("VIPER 21".to_string()),
+            platform_designation: Some("Predator".to_string()),
+            ..minimal()
+        };
+        let event = cot_event(&ls, CotOptions::default()).expect("event");
+        assert!(
+            event.contains("<track course=\"93.7\" speed=\"47.0\"/>"),
+            "{event}"
+        );
+        assert!(
+            event.contains("<contact callsign=\"VIPER 21\"/>"),
+            "{event}"
+        );
+
+        let heading_only = UasDatalink {
+            course_deg: None,
+            ground_speed_mps: None,
+            ..ls
+        };
+        let event = cot_event(&heading_only, CotOptions::default()).expect("event");
+        assert!(event.contains("<track course=\"87.3\"/>"), "{event}");
     }
 
     #[test]

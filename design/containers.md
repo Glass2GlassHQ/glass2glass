@@ -677,7 +677,9 @@ and the frame center takes tag 78 before tag 25 the same way. The target locatio
 `ce` / `le` at a target location are tags 45 / 46 scaled from 90% bounds to one
 standard deviation (divided by 2.146 and 1.645, as jmisb does). The cone carries
 no `elevation` or `roll`, since tags 19 and 20 are measured from the platform and
-CoT expects them from level. Its `model` is tag 11. Both events use the `uid`
+CoT expects them from level. Its `model` is tag 11. `<track>` carries the course
+(tag 112, else the heading, tag 5) and the ground speed (tag 56), and the
+callsign prefers the call sign (tag 59) over the designation and mission id. Both events use the `uid`
 property as the platform uid, where jmisb derives it from tags 10 and 3.
 
 The geoid heights are `g2g-plugins/src/egm96_1deg.bin`, NGA's EGM96 grid sampled

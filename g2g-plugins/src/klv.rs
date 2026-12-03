@@ -258,6 +258,8 @@ pub struct UasDatalink {
     pub target_error_le90_m: Option<f64>,
     /// Tag 48: nested ST 0102 security local set.
     pub security: Option<SecurityLocalSet>,
+    pub ground_speed_mps: Option<u8>,
+    pub call_sign: Option<String>,
     /// Tag 65: UAS Datalink LS version number.
     pub version: Option<u8>,
     /// Tag 74: nested ST 0903 VMTI local set (moving target reports).
@@ -267,6 +269,7 @@ pub struct UasDatalink {
     /// Tag 94: ST 1204 MIIS core identifier (binary form, no ST 1204 key).
     pub miis_core_id: Option<MiisCoreId>,
     pub sensor_hae_extended_m: Option<f64>,
+    pub course_deg: Option<f64>,
 }
 
 // Fixed-point scale factors from ST 0601: a mapped integer spans the tag's
@@ -285,11 +288,22 @@ const SLANT_RANGE_SCALE: f64 = 5_000_000.0 / (u32::MAX as f64);
 const TARGET_WIDTH_SCALE: f64 = 10_000.0 / (u16::MAX as f64);
 const CORNER_OFFSET_SCALE: f64 = 0.075 / (i16::MAX as f64);
 const TARGET_ERROR_SCALE: f64 = 4095.0 / (u16::MAX as f64);
-// jmisb writes three bytes for tag 104, 78 mm resolution.
+// jmisb writes three bytes for tag 104 (78 mm resolution) and two for tag 112.
 const SENSOR_HAE_EXTENDED_LEN: usize = 3;
+const COURSE_LEN: usize = 2;
 
 fn sensor_hae_extended_imap(len: usize) -> Imapb {
     Imapb::new(-900.0, 40000.0, len)
+}
+fn course_imap(len: usize) -> Imapb {
+    Imapb::new(0.0, 360.0, len)
+}
+fn decode_any_length(imap: fn(usize) -> Imapb, value: &[u8]) -> Option<f64> {
+    // ST 0601 lets tags 104 and 112 take any length up to eight bytes.
+    if !(1..=8).contains(&value.len()) {
+        return None;
+    }
+    imap(value.len()).decode(value)
 }
 
 fn u16_at(v: &[u8]) -> Option<u16> {
@@ -765,6 +779,8 @@ impl UasDatalink {
                 45 => ls.target_error_ce90_m = u16_at(value).map(|v| v as f64 * TARGET_ERROR_SCALE),
                 46 => ls.target_error_le90_m = u16_at(value).map(|v| v as f64 * TARGET_ERROR_SCALE),
                 48 => ls.security = SecurityLocalSet::parse(value),
+                56 => ls.ground_speed_mps = u8_one(value),
+                59 => ls.call_sign = utf8_string(value),
                 65 => ls.version = value.first().copied(),
                 74 => ls.vmti = VmtiLocalSet::parse(value),
                 75 => ls.sensor_hae_m = u16_at(value).map(|v| v as f64 * ALT_SCALE + ALT_OFFSET),
@@ -772,10 +788,10 @@ impl UasDatalink {
                     ls.frame_center_hae_m = u16_at(value).map(|v| v as f64 * ALT_SCALE + ALT_OFFSET)
                 }
                 94 => ls.miis_core_id = MiisCoreId::parse(value),
-                // ST 0601 allows up to eight bytes for tag 104.
-                104 if (1..=8).contains(&value.len()) => {
-                    ls.sensor_hae_extended_m = sensor_hae_extended_imap(value.len()).decode(value)
+                104 => {
+                    ls.sensor_hae_extended_m = decode_any_length(sensor_hae_extended_imap, value)
                 }
+                112 => ls.course_deg = decode_any_length(course_imap, value),
                 _ => {}
             }
             pos = v_start + len;
@@ -893,6 +909,12 @@ impl UasDatalink {
         if let Some(v) = &self.security {
             put(48, &v.encode_body());
         }
+        if let Some(v) = self.ground_speed_mps {
+            put(56, &[v]);
+        }
+        if let Some(v) = &self.call_sign {
+            put(59, v.as_bytes());
+        }
         if let Some(v) = self.version {
             put(65, &[v]);
         }
@@ -913,6 +935,9 @@ impl UasDatalink {
                 104,
                 &sensor_hae_extended_imap(SENSOR_HAE_EXTENDED_LEN).encode(v),
             );
+        }
+        if let Some(v) = self.course_deg {
+            put(112, &course_imap(COURSE_LEN).encode(v));
         }
         // Trailing checksum: tag + length enter the sum, then the value is the
         // sum over everything before it (key + BER length included).
@@ -948,6 +973,9 @@ impl UasDatalink {
         if let Some(v) = &self.platform_designation {
             put(alloc::format!("platform='{v}'"));
         }
+        if let Some(v) = &self.call_sign {
+            put(alloc::format!("call_sign='{v}'"));
+        }
         if let Some(v) = &self.image_source_sensor {
             put(alloc::format!("sensor='{v}'"));
         }
@@ -968,6 +996,12 @@ impl UasDatalink {
         }
         if let Some(v) = self.heading_deg {
             put(alloc::format!("heading={v:.1}"));
+        }
+        if let Some(v) = self.course_deg {
+            put(alloc::format!("course={v:.1}"));
+        }
+        if let Some(v) = self.ground_speed_mps {
+            put(alloc::format!("ground_speed={v}"));
         }
         if let Some(v) = self.pitch_deg {
             put(alloc::format!("pitch={v:.1}"));
@@ -1251,6 +1285,9 @@ mod tests {
             target_alt_m: Some(3216.0),
             target_error_ce90_m: Some(23.5),
             target_error_le90_m: Some(41.25),
+            ground_speed_mps: Some(47),
+            call_sign: Some(String::from("VIPER 21")),
+            course_deg: Some(93.7),
             security: Some(SecurityLocalSet {
                 classification: Some(SecurityClassification::TopSecret),
                 country_coding_method: Some(7),
@@ -1343,6 +1380,10 @@ mod tests {
         close(got.target_lon_deg, ls.target_lon_deg, LON_SCALE);
         close(got.target_alt_m, ls.target_alt_m, ALT_SCALE);
         close(got.sensor_hae_m, ls.sensor_hae_m, ALT_SCALE);
+        assert_eq!(got.ground_speed_mps, ls.ground_speed_mps);
+        assert_eq!(got.call_sign, ls.call_sign);
+        // Two-byte IMAPB over 0..360 degrees steps by 2^-6 degrees.
+        close(got.course_deg, ls.course_deg, 1.0 / 64.0);
         close(
             got.target_error_ce90_m,
             ls.target_error_ce90_m,
