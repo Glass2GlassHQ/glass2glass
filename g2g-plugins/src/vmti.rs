@@ -89,7 +89,7 @@ fn ceil_log2(range: f64) -> i32 {
 /// `s_r` back, and `z` shifts a range that straddles zero so that zero lands on
 /// an integer.
 #[derive(Debug, Clone, Copy)]
-struct Imapb {
+pub(crate) struct Imapb {
     a: f64,
     b: f64,
     s_f: f64,
@@ -99,7 +99,7 @@ struct Imapb {
 }
 
 impl Imapb {
-    fn new(a: f64, b: f64, len: usize) -> Self {
+    pub(crate) fn new(a: f64, b: f64, len: usize) -> Self {
         let b_pow = ceil_log2(b - a);
         let d_pow = 8 * len as i32 - 1;
         let s_f = pow2(d_pow - b_pow);
@@ -123,7 +123,7 @@ impl Imapb {
     /// byte, which a normal value only reaches at the very top of the range;
     /// the out-of-range flags decode to the range ends and the rest to `None`,
     /// since this codec has no way to carry a NaN onward.
-    fn decode(&self, v: &[u8]) -> Option<f64> {
+    pub(crate) fn decode(&self, v: &[u8]) -> Option<f64> {
         if v.len() != self.len {
             return None;
         }
@@ -140,7 +140,7 @@ impl Imapb {
 
     /// Encode a value, clamped into the mapping's range (and NaN to its
     /// minimum) so the result is always a plain mapped value.
-    fn encode(&self, value: f64) -> Vec<u8> {
+    pub(crate) fn encode(&self, value: f64) -> Vec<u8> {
         let clamped = if value > self.b {
             self.b
         } else if value >= self.a {

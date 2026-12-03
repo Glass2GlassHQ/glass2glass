@@ -93,9 +93,12 @@ pub fn cot_event(ls: &UasDatalink, opts: CotOptions<'_>) -> Option<String> {
 
     // ST 0601 tag 15 is altitude above mean sea level, CoT hae is above the
     // WGS-84 ellipsoid: they differ by the local geoid undulation (tens of
-    // meters). No geoid model here, so the MSL value is passed through.
+    // meters). No geoid model here, so the MSL value is passed through when
+    // the set has no ellipsoid height.
     let hae = ls
-        .sensor_alt_m
+        .sensor_hae_extended_m
+        .or(ls.sensor_hae_m)
+        .or(ls.sensor_alt_m)
         .map_or_else(|| String::from(UNKNOWN), |v| format!("{v:.1}"));
 
     let mut detail = String::new();
@@ -146,7 +149,7 @@ pub fn cot_spi_event(ls: &UasDatalink, opts: CotOptions<'_>) -> Option<String> {
         _ => (
             ls.frame_center_lat_deg?,
             ls.frame_center_lon_deg?,
-            ls.frame_center_alt_m?,
+            ls.frame_center_hae_m.or(ls.frame_center_alt_m)?,
         ),
     };
     let stale_us = time_us.saturating_add((opts.stale_secs as u64).saturating_mul(1_000_000));
@@ -786,6 +789,47 @@ mod tests {
         assert!(cot_event(&minimal(), CotOptions::default())
             .expect("event")
             .contains("<contact callsign=\"g2g-uas\"/>"));
+    }
+
+    #[test]
+    fn hae_prefers_the_ellipsoid_height_over_msl() {
+        let msl_only = UasDatalink {
+            sensor_alt_m: Some(1200.0),
+            frame_center_lat_deg: Some(60.18),
+            frame_center_lon_deg: Some(24.84),
+            frame_center_alt_m: Some(12.0),
+            ..minimal()
+        };
+        let with_hae = UasDatalink {
+            sensor_hae_extended_m: Some(1218.5),
+            frame_center_hae_m: Some(30.4),
+            ..msl_only.clone()
+        };
+        let hae = |v: Option<f64>| format!("hae=\"{:.1}\"", v.expect("height"));
+        type Height = fn(&UasDatalink) -> Option<f64>;
+        let cases: [(&UasDatalink, Height, Height); 2] = [
+            (
+                &with_hae,
+                |ls: &UasDatalink| ls.sensor_hae_extended_m,
+                |ls: &UasDatalink| ls.frame_center_hae_m,
+            ),
+            (
+                &msl_only,
+                |ls: &UasDatalink| ls.sensor_alt_m,
+                |ls: &UasDatalink| ls.frame_center_alt_m,
+            ),
+        ];
+        for (ls, sensor_height, frame_center_height) in cases {
+            let parsed = UasDatalink::parse(&ls.encode()).expect("local set");
+            let opts = CotOptions::default();
+            let platform = cot_event(&parsed, opts).expect("event");
+            assert!(
+                platform.contains(&hae(sensor_height(&parsed))),
+                "{platform}"
+            );
+            let spi = cot_spi_event(&parsed, opts).expect("spi event");
+            assert!(spi.contains(&hae(frame_center_height(&parsed))), "{spi}");
+        }
     }
 
     #[test]

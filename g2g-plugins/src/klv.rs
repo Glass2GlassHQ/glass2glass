@@ -36,7 +36,7 @@ use g2g_core::{
     PropertySpec, TextFormat,
 };
 
-use crate::vmti::VmtiLocalSet;
+use crate::vmti::{Imapb, VmtiLocalSet};
 
 /// The 16-byte universal label of the ST 0601 UAS Datalink Local Set.
 pub const UAS_LOCAL_SET_KEY: [u8; 16] = [
@@ -185,7 +185,8 @@ pub(crate) fn round(x: f64) -> f64 {
 /// The decoded core of an ST 0601 UAS Datalink Local Set: the platform / sensor
 /// telemetry tags a ground station reads first. Every field is optional (a local
 /// set carries only what changed); unknown tags are skipped on parse. Angles are
-/// degrees, altitudes meters (MSL), the timestamp microseconds since the Unix
+/// degrees, altitudes meters (MSL, or above the WGS84 ellipsoid for the `_hae`
+/// fields), the timestamp microseconds since the Unix
 /// epoch (tag 2, mandated first in the set).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct UasDatalink {
@@ -259,8 +260,11 @@ pub struct UasDatalink {
     pub version: Option<u8>,
     /// Tag 74: nested ST 0903 VMTI local set (moving target reports).
     pub vmti: Option<VmtiLocalSet>,
+    pub sensor_hae_m: Option<f64>,
+    pub frame_center_hae_m: Option<f64>,
     /// Tag 94: ST 1204 MIIS core identifier (binary form, no ST 1204 key).
     pub miis_core_id: Option<MiisCoreId>,
+    pub sensor_hae_extended_m: Option<f64>,
 }
 
 // Fixed-point scale factors from ST 0601: a mapped integer spans the tag's
@@ -278,6 +282,12 @@ const ALT_OFFSET: f64 = -900.0;
 const SLANT_RANGE_SCALE: f64 = 5_000_000.0 / (u32::MAX as f64);
 const TARGET_WIDTH_SCALE: f64 = 10_000.0 / (u16::MAX as f64);
 const CORNER_OFFSET_SCALE: f64 = 0.075 / (i16::MAX as f64);
+// jmisb writes three bytes for tag 104, 78 mm resolution.
+const SENSOR_HAE_EXTENDED_LEN: usize = 3;
+
+fn sensor_hae_extended_imap(len: usize) -> Imapb {
+    Imapb::new(-900.0, 40000.0, len)
+}
 
 fn u16_at(v: &[u8]) -> Option<u16> {
     Some(u16::from_be_bytes(v.try_into().ok()?))
@@ -752,7 +762,15 @@ impl UasDatalink {
                 48 => ls.security = SecurityLocalSet::parse(value),
                 65 => ls.version = value.first().copied(),
                 74 => ls.vmti = VmtiLocalSet::parse(value),
+                75 => ls.sensor_hae_m = u16_at(value).map(|v| v as f64 * ALT_SCALE + ALT_OFFSET),
+                78 => {
+                    ls.frame_center_hae_m = u16_at(value).map(|v| v as f64 * ALT_SCALE + ALT_OFFSET)
+                }
                 94 => ls.miis_core_id = MiisCoreId::parse(value),
+                // ST 0601 allows up to eight bytes for tag 104.
+                104 if (1..=8).contains(&value.len()) => {
+                    ls.sensor_hae_extended_m = sensor_hae_extended_imap(value.len()).decode(value)
+                }
                 _ => {}
             }
             pos = v_start + len;
@@ -870,8 +888,20 @@ impl UasDatalink {
         if let Some(v) = &self.vmti {
             put(74, &v.encode_body());
         }
+        if let Some(v) = self.sensor_hae_m {
+            put(75, &scaled_u16(v - ALT_OFFSET, ALT_SCALE));
+        }
+        if let Some(v) = self.frame_center_hae_m {
+            put(78, &scaled_u16(v - ALT_OFFSET, ALT_SCALE));
+        }
         if let Some(v) = &self.miis_core_id {
             put(94, &v.encode());
+        }
+        if let Some(v) = self.sensor_hae_extended_m {
+            put(
+                104,
+                &sensor_hae_extended_imap(SENSOR_HAE_EXTENDED_LEN).encode(v),
+            );
         }
         // Trailing checksum: tag + length enter the sum, then the value is the
         // sum over everything before it (key + BER length included).
@@ -922,6 +952,9 @@ impl UasDatalink {
         if let Some(v) = self.sensor_alt_m {
             put(alloc::format!("alt={v:.1}"));
         }
+        if let Some(v) = self.sensor_hae_extended_m.or(self.sensor_hae_m) {
+            put(alloc::format!("hae={v:.1}"));
+        }
         if let Some(v) = self.heading_deg {
             put(alloc::format!("heading={v:.1}"));
         }
@@ -954,6 +987,9 @@ impl UasDatalink {
         }
         if let Some(v) = self.frame_center_alt_m {
             put(alloc::format!("fc_alt={v:.1}"));
+        }
+        if let Some(v) = self.frame_center_hae_m {
+            put(alloc::format!("fc_hae={v:.1}"));
         }
         if let Some(v) = self.slant_range_m {
             put(alloc::format!("slant={v:.1}"));
@@ -1243,6 +1279,9 @@ mod tests {
                 window: None,
                 minor: None,
             }),
+            sensor_hae_m: Some(173.6),
+            frame_center_hae_m: Some(30.4),
+            sensor_hae_extended_m: Some(1218.5),
         }
     }
 
@@ -1284,6 +1323,14 @@ mod tests {
         close(got.target_lat_deg, ls.target_lat_deg, LAT_SCALE);
         close(got.target_lon_deg, ls.target_lon_deg, LON_SCALE);
         close(got.target_alt_m, ls.target_alt_m, ALT_SCALE);
+        close(got.sensor_hae_m, ls.sensor_hae_m, ALT_SCALE);
+        close(got.frame_center_hae_m, ls.frame_center_hae_m, ALT_SCALE);
+        // jmisb documents 78.125 mm resolution for a three-byte tag 104.
+        close(
+            got.sensor_hae_extended_m,
+            ls.sensor_hae_extended_m,
+            0.078125,
+        );
         for ((_, name, want), (_, _, have)) in ls.corner_offsets().iter().zip(got.corner_offsets())
         {
             let (want, have) = (want.unwrap(), have.unwrap());

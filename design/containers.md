@@ -616,7 +616,8 @@ corrupted set is rejected whole.
 The tag table covers the practical ST 0601 core: telemetry angles and positions,
 the identity strings for mission id, platform designation, image source sensor
 and coordinate system, slant range and target width, the four offset corner
-points, target location, and the nested MISB ST 0102 security local set, tag 48,
+points, target location, the sensor and frame-center heights above the
+ellipsoid (tags 75, 78 and the IMAPB tag 104), and the nested MISB ST 0102 security local set, tag 48,
 as a typed `SecurityLocalSet` holding the classification enum preserved even for
 unknown codes, the country coding methods and the classifying and object
 countries. Every scale factor is cross-checked against the independent klvdata
@@ -666,7 +667,9 @@ event per local set with the platform as the point and the frame center as a
 `<sensor>` cone. With `spi=true` it also emits the ST 0805.1 Sensor Point of
 Interest event, `b-m-p-s-p-i` at the target location or frame center, linked to
 the platform track by `<link relation="p-p">`, following jmisb's `KlvToCot`
-conventions.
+conventions. CoT `hae` is the ellipsoid height (tag 104, then 75) and falls back
+to the MSL altitude (tag 15) when the set carries neither, and the frame center
+uses tag 78 before tag 25 the same way.
 
 ### st2022fec
 
