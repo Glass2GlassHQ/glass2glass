@@ -6,6 +6,7 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M2695: the README adds an ONNX object detection pipeline and a developer tools overview.
 - M2694: the README and guide highlight the libmpv-style embeddable player.
 - M2693: the README quick start adds six playback, recording, and streaming pipelines.
 - M2692: the README introduces g2g and links to the new chaptered guide.

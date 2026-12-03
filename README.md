@@ -2,9 +2,10 @@
 
 [![CI](https://github.com/Glass2GlassHQ/glass2glass/actions/workflows/ci.yml/badge.svg)](https://github.com/Glass2GlassHQ/glass2glass/actions/workflows/ci.yml)
 
-glass2glass is a Rust framework for low-latency multimedia pipelines. Its
-typed, async core runs from heap-free microcontrollers to GPU servers and
-browsers. Compose pipelines in Rust or run them from the command line.
+glass2glass is a Rust framework for low-latency multimedia pipelines on
+Windows, Linux, macOS, WebAssembly (WASM), bare-metal microcontrollers, and
+RTOS targets. Build typed, async pipelines in Rust, through the CLI, or with the
+[Python, C, C++, C#, Kotlin, and Swift bindings](https://github.com/Glass2GlassHQ/glass2glass/blob/master/docs/getting-started.md#other-languages).
 
 ## Quick start
 
@@ -63,14 +64,50 @@ g2g-launch 'filesrc location=clip.mp4 ! qtdemux name=d
     location=segment-%05d.ts playlist-location=clip.m3u8'
 ```
 
+### Detect objects with ONNX Runtime
+
+Run from a checkout with `clip.mp4` and a YOLOv8 or YOLO11 detection export
+named `detector.onnx`. Use a static float32 input of `[1, 3, 640, 640]` and
+raw detection outputs. The build needs
+[FFmpeg development libraries](https://github.com/Glass2GlassHQ/glass2glass/blob/master/docs/build.md#system-dependencies).
+
+```sh
+cargo run --release -p g2g-ml --example ml_launch \
+  --features ml-launch,ort,g2g-plugins/ffmpeg,g2g-plugins/analytics-json -- \
+  'filesrc location=clip.mp4 ! decodebin ! videoconvertscale
+    ! video/x-raw,format=RGBA,width=640,height=640
+    ! ortinfer model=detector.onnx execution-provider=cpu attach-tensor=true
+    ! detectionpostprocess conf-threshold=0.3
+    ! metasink location=detections.jsonl'
+```
+
+`detections.jsonl` contains one record per frame with its timestamp, bounding
+boxes in 640×640 image coordinates, class IDs, and confidence scores.
+
+## Developer tools
+
+- **Watch a running pipeline.** `g2g-launch --tui` shows the graph, stage
+  timings, queue fill, and frame drops. Use `--observe 8787` for a browser dashboard.
+- **Complete commands in Bash.** Tab completes element names and properties in launch lines.
+- **Fix errors at the right link.** Caps errors show which elements and fields
+  conflict. Missing-element errors name the Cargo feature to enable when applicable.
+- **Inspect a graph before it runs.** `g2g-inspect` lists properties and pad caps.
+  `--dot` exports the negotiated graph and `--copy-plan` shows memory transfers.
+- **Debug a slow or failing run.** `--trace run.json` saves per-frame timing for
+  Perfetto. `--record-on-error dumps/` saves recent packets for replay.
+- **Automate local checks.** In a checkout, `cargo xtask test --here` selects
+  tests for your host. `g2g-mcp` lets an MCP client inspect and control pipelines.
+
+[Developer tooling setup and examples](https://github.com/Glass2GlassHQ/glass2glass/blob/master/DEVTOOLS.md)
+
 ## Documentation
 
 **[Read the chaptered g2g guide](https://github.com/Glass2GlassHQ/glass2glass/blob/master/docs/guide.md)** for the design, codecs, streaming, GPU pipelines, and ML.
 
 - [Pipeline examples](https://github.com/Glass2GlassHQ/glass2glass/blob/master/docs/pipelines.md) and [element reference](https://glass2glasshq.github.io/glass2glass/elements.html)
 - [libmpv-style embeddable player](https://github.com/Glass2GlassHQ/glass2glass/blob/master/g2g-player/README.md)
-- [Build features and system dependencies](https://github.com/Glass2GlassHQ/glass2glass/blob/master/docs/build.md)
-- [Architecture](https://github.com/Glass2GlassHQ/glass2glass/blob/master/design/README.md) and [developer tooling](https://github.com/Glass2GlassHQ/glass2glass/blob/master/DEVTOOLS.md)
+- [Build features and system dependencies](https://github.com/Glass2GlassHQ/glass2glass/blob/master/docs/build.md) and [platform support](https://github.com/Glass2GlassHQ/glass2glass/blob/master/docs/platforms.md)
+- [Architecture](https://github.com/Glass2GlassHQ/glass2glass/blob/master/design/README.md)
 - [Authoring elements](https://github.com/Glass2GlassHQ/glass2glass/blob/master/AUTHORING.md) and [porting from GStreamer](https://github.com/Glass2GlassHQ/glass2glass/blob/master/PORTING.md)
 
 ## License

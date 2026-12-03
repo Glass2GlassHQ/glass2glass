@@ -255,7 +255,8 @@ overlay, or export. `g2g-ml` includes ONNX Runtime, Burn, and ExecuTorch
 paths. It supports multi-stream batching and GPU preprocessing with
 `wgpupreprocess`. Keeping tensors on the device depends on the inference
 provider and memory interop. [Inference and analytics design](../design/ml.md) ·
-[ML crate](../g2g-ml/README.md) · [RTSP inference example](pipelines.md#rtsp--decode--ml-preprocess--ort-inference--postprocess)
+[ML crate](../g2g-ml/README.md) · [Object detection quick start](../README.md#detect-objects-with-onnx-runtime) ·
+[RTSP inference example](pipelines.md#rtsp--decode--ml-preprocess--ort-inference--postprocess)
 
 ## 13. Embedded, web, and integrations
 
