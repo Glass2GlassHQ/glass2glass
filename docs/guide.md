@@ -4,7 +4,7 @@ glass2glass (g2g) is a Rust framework for building low-latency multimedia
 pipelines, from camera capture and playback to live transport and inference.
 Start with a headless pipeline, then follow the chapter for your use case.
 
-[Design](#1-design-overview) · [Examples](#2-command-line-and-code-samples) · [Developer support](#21-developer-support) · [Containers](#3-muxers-and-demuxers) · [Encoders](#4-encoders) · [Decoders](#5-decoders) · [Remote desktop](#6-remote-desktop) · [wgpu](#7-wgpu) · [GPU and display](#8-gpu-support-and-display-sinks) · [Streaming](#9-streaming-formats-and-protocols) · [Distributed pipelines](#10-distributed-pipelines) · [Security](#11-security) · [ML](#12-machine-learning) · [Other targets](#13-embedded-web-and-integrations)
+[Design](#1-design-overview) · [Examples](#2-command-line-and-code-samples) · [Developer support](#21-developer-support) · [Containers](#3-muxers-and-demuxers) · [Encoders](#4-encoders) · [Decoders](#5-decoders) · [Player](#51-embeddable-player) · [Remote desktop](#6-remote-desktop) · [wgpu](#7-wgpu) · [GPU and display](#8-gpu-support-and-display-sinks) · [Streaming](#9-streaming-formats-and-protocols) · [Distributed pipelines](#10-distributed-pipelines) · [Security](#11-security) · [ML](#12-machine-learning) · [Other targets](#13-embedded-web-and-integrations)
 
 ## 1. Design overview
 
@@ -132,10 +132,18 @@ Decode the video track from chapter 3 with the same build.
 g2g-launch 'filesrc location=sample.mp4 ! decodebin ! fakesink'
 ```
 
-For URI playback with track selection, use `uridecodebin`, `playbin`, or
-the embeddable player. [Decoder backends](../design/decode.md) ·
-[Auto-plugging](../design/caps.md#auto-plug-and-the-element-registry) ·
-[g2g-player](../g2g-player/README.md)
+For URI playback with track selection, use `uridecodebin` or `playbin`.
+[Decoder backends](../design/decode.md) ·
+[Auto-plugging](../design/caps.md#auto-plug-and-the-element-registry)
+
+### 5.1 Embeddable player
+
+`g2g-player` is a libmpv-style library for adding playback to an application.
+Load a URI or a launch line, play, pause, seek, and observe playback through
+events and named properties. Render into the app's OpenGL framebuffer or,
+with the `wgpu` feature, a wgpu texture. The C and C++ APIs support OpenGL
+rendering. [Rust example](../g2g-player/README.md) ·
+[C and C++ APIs](../g2g-player/README.md#c-and-c)
 
 ## 6. Remote desktop
 
@@ -189,11 +197,11 @@ compatible memory domain. Check the planned transitions with `--copy-plan`.
 DRM scanout on Linux, `d3d11videosink` on Windows, and `metalvideosink` on
 macOS. Linux OpenGL ES/EGL uses `glimagesink` with `gl-sink`.
 `cudaglsink` presents CUDA frames via EGL/OpenGL ES without a host
-round-trip. `g2g-player` can render into an app's OpenGL framebuffer.
+round-trip.
 For portable launch lines, `autovideosink` can fall back to a headless sink
 when a display is unavailable. [Hardware codecs](../design/decode.md) ·
 [Feature and platform requirements](build.md#feature-gated-elements) ·
-[Player embedding](../g2g-player/README.md)
+[Player embedding](#51-embeddable-player)
 
 ## 9. Streaming formats and protocols
 

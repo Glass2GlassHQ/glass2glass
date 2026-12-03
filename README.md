@@ -68,6 +68,7 @@ g2g-launch 'filesrc location=clip.mp4 ! qtdemux name=d
 **[Read the chaptered g2g guide](https://github.com/Glass2GlassHQ/glass2glass/blob/master/docs/guide.md)** for the design, codecs, streaming, GPU pipelines, and ML.
 
 - [Pipeline examples](https://github.com/Glass2GlassHQ/glass2glass/blob/master/docs/pipelines.md) and [element reference](https://glass2glasshq.github.io/glass2glass/elements.html)
+- [libmpv-style embeddable player](https://github.com/Glass2GlassHQ/glass2glass/blob/master/g2g-player/README.md)
 - [Build features and system dependencies](https://github.com/Glass2GlassHQ/glass2glass/blob/master/docs/build.md)
 - [Architecture](https://github.com/Glass2GlassHQ/glass2glass/blob/master/design/README.md) and [developer tooling](https://github.com/Glass2GlassHQ/glass2glass/blob/master/DEVTOOLS.md)
 - [Authoring elements](https://github.com/Glass2GlassHQ/glass2glass/blob/master/AUTHORING.md) and [porting from GStreamer](https://github.com/Glass2GlassHQ/glass2glass/blob/master/PORTING.md)

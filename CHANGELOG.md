@@ -6,6 +6,7 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M2694: the README and guide highlight the libmpv-style embeddable player.
 - M2693: the README quick start adds six playback, recording, and streaming pipelines.
 - M2692: the README introduces g2g and links to the new chaptered guide.
 - M2691: `esp32-preview.sh --record` saves the overlaid preview as H.264 in MPEG-TS.
