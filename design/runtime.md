@@ -498,6 +498,11 @@ unchanged. `set_state(Null)` ends a running pipeline: each sink stops at its gat
 the arms upstream end on the closed links, and the run returns its stats without
 posting `Eos`.
 
+`waylandsink` validates the negotiated format and opens its window on the
+first frame using the latest caps. An unconstrained window follows changes
+to the video dimensions. User resizes and compositor sizing modes set the
+window bounds, and the sink fits the picture inside them.
+
 A display sink whose window the user closes returns `WindowClosed` from `process`.
 The runner then asks every source to end its stream: each source arm stops the
 source's `run` and sends `Eos` itself, the sink drops frames until that `Eos`

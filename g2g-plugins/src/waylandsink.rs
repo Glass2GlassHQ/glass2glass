@@ -382,6 +382,73 @@ impl WaylandSink {
         })
     }
 
+    // Source caps can initially fixate to placeholder dimensions. Open the
+    // window on the first frame, after the decoder has sent its actual caps.
+    fn open_window(&mut self) -> Result<(), G2gError> {
+        if self.worker.is_some() {
+            return Ok(());
+        }
+        let picture = self.picture.ok_or(G2gError::NotConfigured)?;
+        let (tx, rx) = channel::<WorkerCmd>();
+        let presented = Arc::clone(&self.frames_presented);
+        let dropped = Arc::clone(&self.frames_dropped);
+        let latency = Arc::clone(&self.latency);
+        let deadline_errors = Arc::clone(&self.deadline_errors);
+        self.last_frame_callback_ns
+            .store(monotonic_ns(), Ordering::Relaxed);
+        let last_frame_callback_ns = Arc::clone(&self.last_frame_callback_ns);
+        self.present_delay_ns.store(0, Ordering::Relaxed);
+        let present_delay_ns = Arc::clone(&self.present_delay_ns);
+        let window_closed = Arc::clone(&self.window_closed);
+        let title = self.title.clone();
+        let app_id = self.app_id.clone();
+        let fullscreen = self.fullscreen;
+        let force_aspect_ratio = self.force_aspect_ratio;
+        #[cfg(feature = "metadata")]
+        let overlay_device = self
+            .render_overlays
+            .then(|| std::path::PathBuf::from(&self.overlay_device));
+
+        let ready = Arc::new(Handshake::new());
+        let ready_for_worker = Arc::clone(&ready);
+
+        let join = thread::Builder::new()
+            .name(String::from("g2g-waylandsink"))
+            .spawn(move || {
+                if let Err(e) = worker_main(
+                    picture,
+                    fullscreen,
+                    force_aspect_ratio,
+                    #[cfg(feature = "metadata")]
+                    overlay_device,
+                    title,
+                    app_id,
+                    rx,
+                    presented,
+                    dropped,
+                    latency,
+                    deadline_errors,
+                    last_frame_callback_ns,
+                    present_delay_ns,
+                    window_closed,
+                    ready_for_worker,
+                ) {
+                    std::eprintln!("g2g-waylandsink worker error: {e:?}");
+                }
+            })
+            .map_err(|_| G2gError::Hardware(HardwareError::Other))?;
+
+        if !ready.wait(Duration::from_secs(5)) {
+            let _ = tx.send(WorkerCmd::Shutdown);
+            let _ = join.join();
+            return Err(G2gError::Hardware(HardwareError::Other));
+        }
+
+        self.cmd_tx = Some(tx);
+        self.worker = Some(join);
+        Ok(())
+    }
+
     fn shutdown(&mut self) {
         if let Some(tx) = self.cmd_tx.take() {
             let _ = tx.send(WorkerCmd::Shutdown);
@@ -675,7 +742,7 @@ impl AsyncElement for WaylandSink {
             return Err(G2gError::CapsMismatch);
         }
 
-        // RtspSrc's first caps carry placeholder dimensions until the SPS arrives
+        // Refine the picture in place once the window is open.
         if self.worker.is_some() {
             match self.picture {
                 Some(shown) if shown == picture => return Ok(ConfigureOutcome::Accepted),
@@ -690,63 +757,6 @@ impl AsyncElement for WaylandSink {
             }
         }
 
-        let (tx, rx) = channel::<WorkerCmd>();
-        let presented = Arc::clone(&self.frames_presented);
-        let dropped = Arc::clone(&self.frames_dropped);
-        let latency = Arc::clone(&self.latency);
-        let deadline_errors = Arc::clone(&self.deadline_errors);
-        self.last_frame_callback_ns
-            .store(monotonic_ns(), Ordering::Relaxed);
-        let last_frame_callback_ns = Arc::clone(&self.last_frame_callback_ns);
-        self.present_delay_ns.store(0, Ordering::Relaxed);
-        let present_delay_ns = Arc::clone(&self.present_delay_ns);
-        let window_closed = Arc::clone(&self.window_closed);
-        let title = self.title.clone();
-        let app_id = self.app_id.clone();
-        let fullscreen = self.fullscreen;
-        let force_aspect_ratio = self.force_aspect_ratio;
-        #[cfg(feature = "metadata")]
-        let overlay_device = self
-            .render_overlays
-            .then(|| std::path::PathBuf::from(&self.overlay_device));
-
-        let ready = Arc::new(Handshake::new());
-        let ready_for_worker = Arc::clone(&ready);
-
-        let join = thread::Builder::new()
-            .name(String::from("g2g-waylandsink"))
-            .spawn(move || {
-                if let Err(e) = worker_main(
-                    picture,
-                    fullscreen,
-                    force_aspect_ratio,
-                    #[cfg(feature = "metadata")]
-                    overlay_device,
-                    title,
-                    app_id,
-                    rx,
-                    presented,
-                    dropped,
-                    latency,
-                    deadline_errors,
-                    last_frame_callback_ns,
-                    present_delay_ns,
-                    window_closed,
-                    ready_for_worker,
-                ) {
-                    std::eprintln!("g2g-waylandsink worker error: {e:?}");
-                }
-            })
-            .map_err(|_| G2gError::Hardware(HardwareError::Other))?;
-
-        if !ready.wait(Duration::from_secs(5)) {
-            let _ = tx.send(WorkerCmd::Shutdown);
-            let _ = join.join();
-            return Err(G2gError::Hardware(HardwareError::Other));
-        }
-
-        self.cmd_tx = Some(tx);
-        self.worker = Some(join);
         self.picture = Some(picture);
         Ok(ConfigureOutcome::Accepted)
     }
@@ -922,6 +932,7 @@ impl AsyncElement for WaylandSink {
                         _ => return Err(G2gError::UnsupportedDomain),
                     };
 
+                    self.open_window()?;
                     let tx = self.cmd_tx.as_ref().ok_or(G2gError::NotConfigured)?;
                     let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
                     let deadline =
@@ -1320,6 +1331,31 @@ fn window_layout(
     }
 }
 
+fn window_size_override(
+    previous: ConfiguredSize,
+    layout: &WindowLayout,
+    configure: &WindowConfigure,
+) -> ConfiguredSize {
+    if configure.is_resizing()
+        || configure.is_fullscreen()
+        || configure.is_maximized()
+        || configure.is_tiled()
+    {
+        return configure.new_size;
+    }
+
+    // A focus configure can echo the current window size. Keep following the
+    // video on any axis where the compositor has not asked for a new size.
+    let update = |previous, suggested: Option<NonZeroU32>, current| match suggested {
+        Some(size) if size.get() == current => previous,
+        _ => suggested,
+    };
+    (
+        update(previous.0, configure.new_size.0, layout.window_width),
+        update(previous.1, configure.new_size.1, layout.window_height),
+    )
+}
+
 impl WorkerState {
     fn commit_layout(&self) {
         self.picture_subsurface.set_sync();
@@ -1353,13 +1389,17 @@ impl WorkerState {
         Ok(())
     }
 
-    fn set_layout(&self, orientation: Orientation) {
-        let layout = window_layout(
+    fn layout(&self, orientation: Orientation) -> WindowLayout {
+        window_layout(
             (self.display_width, self.display_height),
             orientation,
             self.configured_size,
             self.force_aspect_ratio,
-        );
+        )
+    }
+
+    fn set_layout(&self, orientation: Orientation) {
+        let layout = self.layout(orientation);
         self.window_viewport
             .set_destination(layout.window_width as i32, layout.window_height as i32);
         self.picture_subsurface
@@ -1683,7 +1723,11 @@ impl WindowHandler for WorkerState {
                 .expect("the black buffer is attached once");
             window_surface.damage_buffer(0, 0, 1, 1);
         }
-        self.configured_size = configure.new_size;
+        self.configured_size = window_size_override(
+            self.configured_size,
+            &self.layout(self.orientation),
+            &configure,
+        );
         self.commit_layout();
         self.configured = true;
         if was_first {
@@ -2121,6 +2165,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn focus_configure_preserves_source_sizing_and_manual_resize() {
+        use smithay_client_toolkit::reexports::csd_frame::WindowState;
+
+        let natural = (None, None);
+        let original = window_layout((640, 480), Orientation::Identity, natural, true);
+        let mut configure = WindowConfigure::default();
+        configure.new_size = (NonZeroU32::new(640), NonZeroU32::new(480));
+        configure.state = WindowState::ACTIVATED;
+        let size = window_size_override(natural, &original, &configure);
+        let changed = window_layout((800, 600), Orientation::Identity, size, true);
+        assert_eq!((changed.window_width, changed.window_height), (800, 600));
+
+        configure.state = WindowState::RESIZING;
+        let manual = window_size_override(natural, &original, &configure);
+        assert_eq!(manual, configure.new_size);
+        configure.state = WindowState::ACTIVATED;
+        let size = window_size_override(manual, &original, &configure);
+        let changed = window_layout((800, 600), Orientation::Identity, size, true);
+        assert_eq!((changed.window_width, changed.window_height), (640, 480));
+    }
+
+    #[test]
     fn the_picture_fits_inside_the_configured_window() {
         const PICTURE: (u32, u32) = (1920, 1080);
         let panel = (NonZeroU32::new(1024), NonZeroU32::new(600));
@@ -2315,6 +2381,35 @@ mod tests {
             sink.worker.is_none(),
             "no worker should be spawned on rejected caps"
         );
+    }
+
+    #[test]
+    fn configure_refines_placeholder_caps_before_opening_window() {
+        let mut sink = WaylandSink::new();
+        sink.compositor_formats = OnceLock::from(CompositorFormats {
+            shm: alloc::vec![RawVideoFormat::Nv12],
+            dmabuf: Vec::new(),
+        });
+        let mut caps = Caps::RawVideo {
+            format: RawVideoFormat::Nv12,
+            width: Dim::Fixed(2),
+            height: Dim::Fixed(2),
+            framerate: Rate::Any,
+            interlace: g2g_core::Interlace::Any,
+            colorimetry: Colorimetry::UNKNOWN,
+            pixel_aspect: g2g_core::PixelAspect::Any,
+        };
+        sink.configure_pipeline(&caps).unwrap();
+        assert!(sink.worker.is_none());
+
+        if let Caps::RawVideo { width, height, .. } = &mut caps {
+            *width = Dim::Fixed(640);
+            *height = Dim::Fixed(480);
+        }
+        sink.configure_pipeline(&caps).unwrap();
+        assert!(sink.worker.is_none());
+        let picture = sink.picture.unwrap();
+        assert_eq!((picture.display_width, picture.display_height), (640, 480));
     }
 
     #[test]
