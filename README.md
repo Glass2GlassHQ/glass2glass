@@ -84,6 +84,19 @@ cargo run --release -p g2g-ml --example ml_launch \
 `detections.jsonl` contains one record per frame with its timestamp, bounding
 boxes in 640×640 image coordinates, class IDs, and confidence scores.
 
+## Remote rendering with Bevy
+
+The standalone `bevy-g2g` crate demonstrates how to stream an application's
+rendered frames. `RemoteRenderPlugins` captures a headless or windowed Bevy
+scene, encodes it as H.264, and publishes over WebRTC using WHIP or to a MoQ
+Transport relay. An optional WebSocket returns viewer keyboard and mouse input
+to the app.
+
+The [remote-rendering guide](https://github.com/Glass2GlassHQ/glass2glass/blob/master/docs/guide.md#61-remote-rendering-with-bevy)
+shows how to record the demo locally and stream it to a browser. See the
+[Bevy crate README](https://github.com/Glass2GlassHQ/glass2glass/blob/master/bevy-g2g/README.md)
+for integration and build details.
+
 ## Developer tools
 
 - **Watch a running pipeline.** `g2g-launch --tui` shows the graph, stage

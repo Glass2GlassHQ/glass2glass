@@ -1,13 +1,16 @@
 # bevy-g2g
 
-Bevy integration for **g2g**: remote rendering over WebRTC and zero-copy video
-decode, with no pipeline code in the app.
+This standalone crate demonstrates g2g's remote rendering from a Bevy app.
+It streams a rendered scene over WebRTC or MoQ Transport and also provides
+a plugin for playing video on a mesh.
 
-> Standalone crate, **not** a workspace member (excluded in the repo root
-> `Cargo.toml`). It builds against g2g as path packages and keeps its own
-> `Cargo.lock`, so the heavy Bevy dependency never enters the normal build / CI.
-> Bevy 0.20 is on wgpu 30, the same version g2g uses, which is what lets a
-> `wgpu::Device` / `wgpu::Texture` cross between the two with no type mismatch.
+Build from `bevy-g2g/` in a glass2glass checkout. The crate uses local path
+dependencies and its own `Cargo.lock`. This integration uses Bevy 0.20 and
+wgpu 30 so Bevy and g2g can share a `wgpu::Device` and its textures. Install
+Bevy's OS dependencies and the FFmpeg development libraries. Software
+encoding requires FFmpeg built with libx264.
+[Bevy OS dependencies](https://bevy.org/learn/quick-start/getting-started/setup/#installing-os-dependencies) ·
+[FFmpeg build dependencies](../docs/build.md#system-dependencies)
 
 ## Remote rendering (`RemoteRenderPlugins`)
 
@@ -36,14 +39,13 @@ interval, output, frame cap); `from_env` reads the demo-run convention
 
 Two encode paths, chosen automatically:
 
-- **Zero-copy** (`--features nvenc`, NVIDIA): Bevy renders on g2g's interop
+- **GPU-resident** (`--features nvenc`, Linux with a compatible NVIDIA GPU): Bevy renders on g2g's interop
   device (Vulkan + `VK_KHR_external_memory_fd`, handed to Bevy via
   `RenderCreation::Manual`), each rendered texture is copied device→device
   into a CUDA surface (`WgpuToCuda`) and encoded by the native NVENC. Only the
-  H.264 access units leave the GPU, the cloud-gaming / pixel-streaming shape.
-  If the interop device cannot be created at runtime (no NVIDIA / no CUDA),
-  the plugin logs a warning and falls back to:
-- **Readback** (default, any adapter): the render target is read back to
+  H.264 access units leave the GPU. If the interop device cannot be created,
+  the plugin logs a warning and uses the readback path.
+- **Readback** (default, wgpu-capable adapter): the render target is read back to
   system memory after each frame and the sink pipeline converts + encodes it
   with libx264 (`videoconvert → ffmpegenc`).
 
@@ -69,6 +71,8 @@ so `ButtonInput<KeyCode>`, `AccumulatedMouseMotion`, etc. work unchanged. A
 WebRTC data channel cannot reach the publisher through a WHIP/WHEP media
 server (the viewer is a separate peer connection), which is why the
 backchannel is a WebSocket, the standard pixel-streaming shape.
+The demo listener binds to all IPv4 interfaces and accepts input without
+authentication. Leave the port unset for view-only sessions.
 
 One JSON object per text frame; `code` is the W3C `KeyboardEvent.code`
 string, which is also the Bevy `KeyCode` variant name:
@@ -108,26 +112,27 @@ release for your platform from
 Either way it listens immediately: publish to
 `http://<mediamtx-machine>:8889/<name>/whip`, watch at
 `http://<mediamtx-machine>:8889/<name>/whep`, any stream name (`127.0.0.1`
-when everything runs on one box). The game and MediaMTX can share a machine
-or not; only MediaMTX needs to be reachable by viewers. The bundled
-`mediamtx.yml` is only needed for extras like auth or recording.
+when everything runs on one box). Viewers connect to MediaMTX for video and
+connect to the Bevy app's input port when using the optional backchannel.
 
 ### Try it
 
 ```sh
-cargo run --release --features nvenc --example stream   # zero-copy (NVIDIA)
-cargo run --release --example stream                    # readback + libx264
+G2G_FRAMES=120 cargo run --release --example stream
 ffplay bevy_g2g.h264
 ```
 
-Stream live over WebRTC: launch MediaMTX (above), then
+Add `--features nvenc` to try GPU-resident encoding on Linux with NVIDIA.
+To publish live over WebRTC, start MediaMTX and run the following command.
 
 ```sh
 G2G_WHIP_URL=http://127.0.0.1:8889/g2gbevy/whip G2G_FRAMES=0 \
-  cargo run --release --features nvenc --example stream
+  cargo run --release --example stream
 ```
 
-and open `../g2g-plugins/examples/whep-player.html` with the WHEP URL
+Watch at `http://127.0.0.1:8889/g2gbevy` in your browser. For interactive
+viewing, also set `G2G_INPUT_PORT=8877` on the sender and open
+`examples/remote-viewer.html` with the WHEP URL
 `http://127.0.0.1:8889/g2gbevy/whep`. `G2G_FRAMES=0` runs until Ctrl-C.
 
 ### MoQ Transport egress
@@ -189,9 +194,6 @@ G2G_EXIT_AFTER_SECS=8 cargo run --release --features decode --example decode  # 
   background thread that, on the NVIDIA driver, faults when it overlaps the
   CUDA encode on the same device. Harmless startup latency on the readback
   path.
-- **NVENC AV1 needs an RTX 40-series** (Ada). Ampere (30-series) does H.264 +
-  HEVC encode only, which is why this streams H.264 (also the codec
-  `WebRtcSink` speaks).
 - **WebRTC playback needs periodic IDRs**: the zero-copy path forces one
   every `keyframe_interval` frames with in-band SPS/PPS; the software encoder
   keyframes on its GOP and on downstream keyframe requests.

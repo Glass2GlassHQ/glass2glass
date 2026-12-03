@@ -1407,9 +1407,8 @@ the HDR swapchain.
 
 ### HDR swapchain present
 
-`vulkanhdrsink` (`hdr-present`). wgpu 29's surface config has no colour-space
-setting, so `VulkanHdrSink` owns a raw `VK_KHR_swapchain` on the decode device's
-`VkInstance`. The present extensions, `VK_KHR_swapchain` and
+`vulkanhdrsink` (`hdr-present`) presents through a raw `VK_KHR_swapchain` on
+the decode device's `VkInstance`. The present extensions, `VK_KHR_swapchain` and
 `VK_EXT_hdr_metadata` when advertised, are enabled conditionally in
 `open_decode_device` so a decode-only GPU is unaffected.
 

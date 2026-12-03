@@ -9,9 +9,16 @@ Stable Rust, `resolver = "2"`. MSRV 1.96, except `g2g-core`, `g2g-mcu`,
 toolchain can consume the portable core (see `STABILITY.md`). In a clone:
 
 ```sh
-cargo check --workspace          # no_std baseline
-cargo test  --workspace          # default test suite (no platform features)
+cargo check --workspace          # workspace default features
+cargo test  --workspace          # workspace default tests
 cargo clippy --workspace --all-targets
+```
+
+Check the portable crates separately to avoid workspace feature unification.
+
+```sh
+cargo check -p g2g-core --no-default-features
+cargo check -p g2g-plugins --no-default-features
 ```
 
 ### Feature-gated elements
@@ -23,12 +30,12 @@ cargo clippy --workspace --all-targets
 | `RtspServerSink` (serves the pipeline's H.264, and an ONVIF metadata track on a second pad, to RTSP players) / `RtspServerSrc` (`rtspserversrc`: records a publisher's H.264 / H.265, plus its AAC on a second pad in sync by RTCP sender reports, over UDP or TCP-interleaved) / `RtspServerSrcN` (one video publisher per pad, concurrently) | `rtsp-server` | none |
 | `OnvifSrc` (camera discovery + stream-URI resolution) / `OnvifMetadataParse` / `OnvifMetadataCombiner` / `RelationMeta2OnvifMeta` / `OnvifMetadataExtractor` | `onvif` | reqwest + roxmltree |
 | `H264Parse` | (default) | none |
-| `FfmpegH264Dec` (sw / `NvdecCuvid` / `NvdecCuda` / `Vaapi`) | `ffmpeg` | Linux + libavcodec, or Windows + a shared ffmpeg named by `FFMPEG_DIR` |
-| `FfmpegVideoEnc` (`x264enc`, `ffmpegenc`), and `vah264enc` / `vah265enc` / `vaav1enc` on VA-API GPUs | `ffmpeg` | Linux + libavcodec (+ the GPU's VA-API driver), or Windows + a shared ffmpeg named by `FFMPEG_DIR` |
+| `FfmpegVideoDec` (software / `NvdecCuvid` / `NvdecCuda` / `Vaapi`) | `ffmpeg` | Linux or macOS + libavcodec, or Windows + shared FFmpeg via `FFMPEG_DIR`. Hardware backends depend on the OS and FFmpeg build. |
+| `FfmpegVideoEnc` (`x264enc`, `ffmpegenc`), and `vah264enc` / `vah265enc` / `vaav1enc` on VA-API GPUs | `ffmpeg` | Linux or macOS + libavcodec, or Windows + shared FFmpeg via `FFMPEG_DIR`. VA-API encoding requires the Linux GPU driver. |
 | `OpenH264Dec` / `OpenH264Enc` (`openh264dec` / `openh264enc`, `num-slices` encodes the slices on separate threads) | `openh264` | Linux, OpenH264 built from source |
 | `AacDec` / `MpegAudioDec` (`aacdec` / `mpegaudiodec`, AAC-LC and MP2 / MP3 in pure Rust via symphonia) | `aac-decode`, `mpeg-audio-decode` | none |
 | `MpeghDec` / `MpeghUiManager` (`mpeghdec` / `mpeghuimanager`: MPEG-H 3D Audio from MP4 `mha1` / `mhm1` or MPEG-TS, decoded to a CICP speaker layout with loudness and DRC control, and user interactivity through ActionEvent XML) | `mpegh` | Linux + Fraunhofer's mpeghdec built from source (see [MPEG-H](#mpeg-h)) |
-| AVI / QuickTime / Matroska streams g2g has no caps type for (Cinepak, Indeo, Ut Video, QuickTime RLE, ADPCM, MACE, ...), demuxed under their container tag and decoded by `ffmpegdec` / `ffmpegaudiodec` | `ffmpeg-long-tail` | Linux + libavcodec + libavformat |
+| AVI / QuickTime / Matroska streams g2g has no caps type for (Cinepak, Indeo, Ut Video, QuickTime RLE, ADPCM, MACE, ...), demuxed under their container tag and decoded by `ffmpegdec` / `ffmpegaudiodec` | `ffmpeg-long-tail` | Linux, macOS, or Windows + libavcodec + libavformat |
 | `MfDecode` / `MfEncode` / `MfAacEncode` / `MfAacDecode` | `mf-decode`, `mf-encode`, `mf-aac` | Windows + Media Foundation |
 | `D3D12H264Dec` (`d3d12h264dec`: 8-bit 4:2:0 H.264 on the D3D12 video decode API, zero-copy NV12 wgpu textures or system memory) | `d3d12-decode` | Windows + a GPU with D3D12 video decode |
 | `V4l2SlH264Dec` (`v4l2slh264dec`: 8-bit 4:2:0 H.264 on a V4L2 stateless decoder such as Hantro, zero-copy NV12 dma-bufs or system memory) | `v4l2` | Linux + a stateless decoder with a media controller |
@@ -140,7 +147,7 @@ switch device while playing and take `continue-on-error`.
 | Live MPEG-TS clock | `mpegtslivesrc` paces a live TS pipeline on the sender's PCR (`udpsrc ... ! mpegtslivesrc ! tsdemux`, or gst's `mpegtslivesrc source="udpsrc ..."`) |
 | Subtitles and captions | bitmap decoders `vobsubdec` (alias `dvdsubdec`), `dvbsubdec`, `pgsdec` with `subpictureoverlay` to blend their cues onto video, `teletextdec`, `subparse`, `srtenc`, `webvttenc`, `ccextract` / `cccombiner`, `ccconverter` (between cc_data, CDP, S334-1A, and raw CEA-608), `cctost2038anc` / `st2038anctocc` (captions in SMPTE ST 2038), `st2038ancdemux` / `st2038ancmux`, `st2038combiner` / `st2038extractor` (ST 2038 on video frames) |
 | Flow control and debug | `concat`, `input-selector`, `output-selector`, `framesplit` / `framemerge` (one stream split across branches by which has room, then put back in order), `valve`, `fakesrc`, `fdsrc`, `fdsink`, `watchdog`, `capssetter`, `taginject`, `rndbuffersize`, `errorignore`, `breakmydata`, `chopmydata`, `checksumsink`, `fakevideosink`, `fakeaudiosink`, `progressreport` |
-| Composition and DSL | `compositor` (pad `operator` and `sizing-policy`, as on every compositor), the tag system, `parse_launch` / `gst-inspect` |
+| Composition and DSL | `compositor` (pad `operator` and `sizing-policy`, as on every compositor), the tag system, `parse_launch` |
 
 ### Added by the `std` build
 
@@ -162,8 +169,9 @@ switch device while playing and take `continue-on-error`.
 
 ## System dependencies
 
-The cargo features pull pure Rust crates. OS-level dependencies must be on the
-host. TLS uses rustls, so no build links OpenSSL.
+Cargo features select elements and their dependencies. Install the system
+libraries needed by the features you build. The native network transports use
+rustls for TLS.
 
 | Distro | Decoder (`ffmpeg`) | Wayland sink | KMS sink |
 | :--- | :--- | :--- | :--- |
@@ -179,6 +187,8 @@ Ubuntu, `pkgconf base-devel` on Arch.
 with the C++ compiler. Both add their x86 assembly when `nasm` is installed.
 
 USAC (xHE-AAC) decode needs libavcodec 62 (ffmpeg 8) or later.
+Software H.264 encoding through `x264enc` or `ffmpegenc backend=software`
+requires FFmpeg built with libx264. The bundled LGPL FFmpeg leaves out libx264.
 
 `ffmpegvaapidec` also needs the GPU's VA-API driver at runtime.
 
@@ -222,11 +232,17 @@ without them. `MPEGH_SOURCE` points the script at another source checkout.
 | `g2g-plugins` | Sources, sinks, and transforms (RTSP, RTP, HTTP / HLS / DASH / RTMP, V4L2 / PipeWire / MF capture, ffmpeg, VAAPI, MF, VideoToolbox, MediaCodec, Wayland, KMS, WASAPI, ALSA / PulseAudio / PipeWire audio, compositor, Embassy, web), container mux / demux, codec parsers and encoders, the tag system, and the `gst-launch` text DSL. | mixed |
 | `g2g-ml` | ORT, Burn, `WgpuPreprocess`, `TensorPostprocess`, multi-stream tensor batcher. | `std` |
 | `g2g-bridge` | GStreamer C-FFI bridge. | `std` |
+| `g2g-desktop` | Native remote desktop host and client. | Linux and Windows |
+| `g2g-wayland-display` | Headless Wayland display for desktop capture. | Linux |
 | `g2g-python` | Hosts gst-python-ml elements in-process (embedded CPython via pyo3). | `std` |
 | `g2g-capi` | C ABI (cdylib / staticlib + `g2g.h`): pipelines, bus, appsrc / appsink from any language. | `std` |
 | `g2g-pyapi` | Python (pyo3) bindings: pipelines, bus, appsrc / appsink. | `std` |
 | `g2g-player` | Embeddable player in the style of libmpv: load a URI or launch line, play, pause, seek, observe properties, draw video into the host's OpenGL framebuffer or wgpu texture. | `std` |
 | `g2g-uniffi` | Kotlin and Swift bindings (UniFFI): pipelines, bus, appsrc / appsink, and Android display through `surfacesink`. | `std` |
+
+`bevy-g2g` is a standalone crate built from the checkout. It demonstrates
+remote rendering and also provides a video playback plugin. See the
+[Bevy crate setup](../bevy-g2g/README.md).
 
 ## Layout
 
@@ -238,13 +254,17 @@ g2g-plugin/      # dynamic-plugin SDK (declare_plugin! + ABI tag)
 g2g-plugins/     # all source/sink/transform elements
 g2g-ml/          # ORT, Burn, WgpuPreprocess, batcher
 g2g-bridge/      # GStreamer C-FFI bridge (libgstglass2glass.so, gstglass2glass.dll)
+g2g-desktop/     # native remote desktop host and client
+g2g-wayland-display/ # headless Wayland display for desktop capture
 g2g-python/      # gst-python-ml element host (embedded CPython)
 g2g-capi/        # C ABI (cdylib/staticlib + include/g2g.h, C++ wrapper include/g2g.hpp)
 g2g-pyapi/       # Python (pyo3) bindings
+g2g-player/      # embeddable playback API
 g2g-uniffi/      # Kotlin and Swift bindings (UniFFI) + Android Surface attach
 g2g-dotnet/      # C# bindings over g2g-capi (not a cargo crate)
 xtask/           # dev-command crate (cargo xtask ci | test --here | size | wasm | bench | ffi-probe)
 g2g-bench/       # criterion benchmarks (excluded from the workspace)
+bevy-g2g/        # standalone Bevy remote rendering and playback integration
 design/          # architecture overview, track documents and open work
 DEVTOOLS.md      # developer tooling reference
 docs/            # user guides, build reference and GitHub Pages site

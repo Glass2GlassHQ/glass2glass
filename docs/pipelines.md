@@ -12,11 +12,11 @@ condensed. Full versions are in `g2g-plugins/tests/`.
 ### RTSP → ffmpeg decode → Wayland window
 
 ```rust
-let src  = RtspSrc::new("rtsp://localhost:8554/pattern");
-let dec  = FfmpegH264Dec::new().with_output_format(OutputFormat::Nv12);
-let sink = WaylandSink::new();
+let mut src = RtspSrc::new("rtsp://localhost:8554/pattern");
+let mut dec = FfmpegH264Dec::new().with_output_format(OutputFormat::Nv12);
+let mut sink = WaylandSink::new();
 
-run_source_transform_sink(src, dec, sink, &clock, LatencyProfile::Live).await?;
+run_source_transform_sink(&mut src, &mut dec, &mut sink, &clock, 2).await?;
 ```
 
 Features: `rtsp ffmpeg wayland-sink`.
@@ -27,11 +27,11 @@ Zero-copy after decode: NV12 stays in CUDA device memory until the GL
 fragment shader samples it.
 
 ```rust
-let src  = RtspSrc::new(url);
-let dec  = FfmpegH264Dec::with_backend(Backend::NvdecCuda);   // MemoryDomain::Cuda
-let sink = CudaGlSink::new();                                  // EGL on Wayland, NV12 shader
+let mut src = RtspSrc::new(url);
+let mut dec = FfmpegH264Dec::new().with_backend(Backend::NvdecCuda);
+let mut sink = CudaGlSink::new();
 
-run_source_transform_sink(src, dec, sink, &clock, LatencyProfile::Live).await?;
+run_source_transform_sink(&mut src, &mut dec, &mut sink, &clock, 2).await?;
 ```
 
 Features: `rtsp ffmpeg cuda cuda-gl`. Linux + NVIDIA only. See
@@ -70,11 +70,11 @@ periodic IDRs carrying their own SPS/PPS.
 ### RTSP → decode → KMS (tty / no compositor)
 
 ```rust
-let src  = RtspSrc::new(url);
-let dec  = FfmpegH264Dec::new().with_output_format(OutputFormat::Nv12);
-let sink = KmsSink::new().with_device("/dev/dri/card0");
+let mut src = RtspSrc::new(url);
+let mut dec = FfmpegH264Dec::new().with_output_format(OutputFormat::Nv12);
+let mut sink = KmsSink::new().with_device("/dev/dri/card0");
 
-run_source_transform_sink(src, dec, sink, &clock, LatencyProfile::Live).await?;
+run_source_transform_sink(&mut src, &mut dec, &mut sink, &clock, 2).await?;
 ```
 
 Features: `rtsp ffmpeg kms-sink`. Run from a tty after stopping the display
@@ -83,14 +83,20 @@ manager, since the KMS sink needs DRM master.
 ### RTSP → decode → ML preprocess → ORT inference → postprocess
 
 ```rust
-let src           = RtspSrc::new(url);
-let mut dec       = FfmpegH264Dec::new().with_output_format(OutputFormat::Nv12);
-let mut preproc   = WgpuPreprocess::new(w, h);             // NV12 -> f32 NCHW on GPU
+let mut src = RtspSrc::new(url);
+let mut dec = FfmpegH264Dec::new().with_output_format(OutputFormat::Nv12);
+let mut preproc = WgpuPreprocess::new(); // NV12 -> f32 NCHW on GPU
 let mut inference = OrtInference::from_memory_with_cuda(model_bytes)?;
-let mut post      = TensorPostprocess::topk_classification(5);
+let mut post = TensorPostprocess::argmax();
+let mut sink = FakeSink::new();
 
-run_linear_chain(src, vec![&mut dec, &mut preproc, &mut inference, &mut post],
-                 FakeSink::new(), &clock, LatencyProfile::Live).await?;
+run_linear_chain(
+    &mut src,
+    vec![&mut dec, &mut preproc, &mut inference, &mut post],
+    &mut sink,
+    &clock,
+    2,
+).await?;
 ```
 
 Features: `rtsp ffmpeg` (plugins) + `wgpu cuda` (g2g-ml). The CUDA execution
@@ -133,14 +139,13 @@ output caps (`interlace-mode=interleaved`) and the filter weaves only those,
 so progressive content passes through untouched.
 
 ```rust
-let src       = FileSrc::new("clip.ts", Caps::ByteStream { encoding: ByteStreamEncoding::MpegTs });
+let mut src = FileSrc::new("clip.ts", Caps::ByteStream { encoding: ByteStreamEncoding::MpegTs });
 let mut demux = TsDemux::new().with_stream(TsStream::H264);   // PAT/PMT/PES -> Annex-B
 let mut parse = H264Parse::new();
 let mut dec   = FfmpegH264Dec::new().with_output_format(OutputFormat::Nv12);
-let sink      = WaylandSink::new();
+let mut sink = WaylandSink::new();
 
-run_linear_chain(src, vec![&mut demux, &mut parse, &mut dec], sink,
-                 &clock, LatencyProfile::Live).await?;
+run_linear_chain(&mut src, vec![&mut demux, &mut parse, &mut dec], &mut sink, &clock, 2).await?;
 ```
 
 Features: `ffmpeg wayland-sink`.
@@ -178,17 +183,17 @@ let dec   = KlvDecode::new();   // -> "ts=.. lat=.. lon=.. alt=.. heading=.." li
 ### Adaptive streaming: HLS / DASH → decode → display
 
 ```rust
-let src       = HlsSrc::new("https://example.com/master.m3u8");  // or DashSrc::new(mpd_url)
+let mut src = HlsSrc::new("https://example.com/master.m3u8"); // MPEG-TS playlist
 let mut demux = TsDemux::new().with_stream(TsStream::H264);
 let mut parse = H264Parse::new();
 let mut dec   = FfmpegH264Dec::new().with_output_format(OutputFormat::Nv12);
-let sink      = WaylandSink::new();
+let mut sink = WaylandSink::new();
 
-run_linear_chain(src, vec![&mut demux, &mut parse, &mut dec], sink,
-                 &clock, LatencyProfile::Live).await?;
+run_linear_chain(&mut src, vec![&mut demux, &mut parse, &mut dec], &mut sink, &clock, 2).await?;
 ```
 
-Features: `hls ffmpeg wayland-sink` (`dash` for the DASH front end). `HlsSrc`
+Features: `hls ffmpeg wayland-sink`. For fMP4 HLS or DASH, use an fMP4
+demuxer with the corresponding source. `HlsSrc`
 follows live playlist reloads and decrypts AES-128 / SAMPLE-AES segments. On a
 low-latency playlist (`#EXT-X-PART` plus `CAN-BLOCK-RELOAD`) it blocks the
 reload on the next partial segment and emits each part as it is published
@@ -248,18 +253,19 @@ onto the full-resolution frames (`... ! tracker ! j.analytics  t. ! j.video`).
 `trackcrop width=1080 height=1920` then cuts a portrait window that pans to
 follow the frame's `Roi` nodes, the `vertical_reframe` example in `g2g-ml`.
 
-### Camera → encode → RTP egress over UDP
+### Test pattern → encode → RTP egress over UDP
 
 ```rust
-let src  = VideoTestSrc::new(1920, 1080, 30, 0);         // RGBA test pattern, unbounded
-let enc  = MfEncode::new().with_hardware();              // Windows; on Linux use NvEnc / ffmpeg
-let sink = UdpSink::new("239.0.0.1:5004".parse()?)
-    .with_rtp(96, 0x1234_5678);                          // payload type, SSRC
+let mut src = VideoTestSrc::new(1920, 1080, 30, 0);
+let mut convert = VideoConvert::new(RawVideoFormat::Nv12);
+let mut enc = MfEncode::new().with_hardware();
+let mut sink = UdpSink::new("239.0.0.1:5004".parse()?)
+    .with_rtp(96, 0x1234_5678); // payload type, SSRC
 
-run_source_transform_sink(src, enc, sink, &clock, LatencyProfile::Live).await?;
+run_linear_chain(&mut src, vec![&mut convert, &mut enc], &mut sink, &clock, 2).await?;
 ```
 
-Features: `udp-egress` plus the platform encoder feature. `UdpSink` answers
+Features: `udp-egress mf-encode` on Windows. `UdpSink` answers
 receive-side NACK by retransmitting from a bounded send history
 (`with_retransmit`).
 
@@ -269,13 +275,13 @@ The receive side, with a jitter buffer (reorder and bounded-latency loss
 handling) and RTCP feedback (periodic receiver reports, NACK on gaps).
 
 ```rust
-let src  = UdpSrc::new("0.0.0.0:5004".parse()?)
+let mut src = UdpSrc::new("0.0.0.0:5004".parse()?)
     .with_jitter(50, 64)                                 // 50 ms hold, 64-packet depth
     .with_rtcp(1000, true);                              // 1 s reports, NACK enabled
-let dec  = FfmpegH264Dec::new().with_output_format(OutputFormat::Nv12);
-let sink = WaylandSink::new();
+let mut dec = FfmpegH264Dec::new().with_output_format(OutputFormat::Nv12);
+let mut sink = WaylandSink::new();
 
-run_source_transform_sink(src, dec, sink, &clock, LatencyProfile::Live).await?;
+run_source_transform_sink(&mut src, &mut dec, &mut sink, &clock, 2).await?;
 ```
 
 Features: `udp-ingress ffmpeg wayland-sink`.
@@ -344,19 +350,21 @@ capture time through.
 
 ```rust
 let bg   = VideoTestSrc::new(1280, 720, 30, 0).with_pattern(Pattern::MovingBar);
-let cam  = V4l2Src::new("/dev/video0").with_size(640, 480);   // -> VideoConvert(RGBA) -> VideoScale
+let cam  = V4l2Src::new("/dev/video0").with_size(640, 480); // -> VideoConvert(RGBA)
 let comp = Compositor::new(1280, 720, vec![
     CompositorPad::at(0, 0),                              // background, timing driver
-    CompositorPad::at(940, 460).with_zorder(1),          // webcam inset
+    CompositorPad::at(940, 460).with_zorder(1).with_size(320, 240), // webcam inset
 ]);
-// bg -> comp.input(0); cam -> rgba -> scale -> comp.input(1); comp -> sink (see tests).
+// bg -> comp.input(0); cam -> rgba -> comp.input(1); comp -> sink (see tests).
 ```
 
 As a launch line, placement goes through the flattened pad properties:
 
 ```text
-videotestsrc ! c.  v4l2src device=/dev/video0 ! videoconvert ! videoscale ! c. \
-  compositor name=c width=1280 height=720 sink1-xpos=940 sink1-ypos=460 sink1-zorder=1 ! waylandsink
+videotestsrc ! video/x-raw,width=1280,height=720 ! c.
+v4l2src device=/dev/video0 ! videoconvert ! video/x-raw,format=RGBA ! c.
+compositor name=c width=1280 height=720 sink1-xpos=940 sink1-ypos=460
+  sink1-zorder=1 sink1-width=320 sink1-height=240 ! waylandsink
 ```
 
 Features: `v4l2 wayland-sink`. Full graph in

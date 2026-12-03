@@ -104,11 +104,16 @@ standard elements, ML backends, and platform bindings.
 | `g2g-plugins` | Standard collection of source/sink/transform elements (`rtsp`, `wgpu`, `v4l2`). | `no_std + alloc` / `std` mixed | MPL-2.0 |
 | `g2g-ml` | ML inference elements built on `burn` (Wasm/embedded) and `ort` (server), plus the multi-stream tensor batcher. | `std` | MPL-2.0 |
 | `g2g-bridge` | C-FFI dynamic library to embed `g2g` sub-graphs inside GStreamer pipelines. | `std` (`cdylib`) | MPL-2.0 |
+| `g2g-desktop` | Native remote desktop sessions and GameStream host ([remote.md](remote.md)). | Linux and Windows | MPL-2.0 |
+| `g2g-wayland-display` | Headless Wayland compositor for desktop capture. | Linux | MPL-2.0 |
 | `g2g-python` | Hosts gst-python-ml elements as first-class `g2g` elements (embedded CPython via pyo3). | `std` | MPL-2.0 |
 | `g2g-capi` | C ABI (cdylib/staticlib + `g2g.h`) to drive pipelines from any language: `parse_launch` + run + bus + appsrc/appsink. | `std` (`cdylib`) | MPL-2.0 |
 | `g2g-pyapi` | Python (pyo3) bindings to drive pipelines: `parse_launch` + run + bus + appsrc/appsink, the inverse of `g2g-python`. | `std` | MPL-2.0 |
 | `g2g-player` | libmpv-style embeddable player: load, play, pause, seek, properties and events, video drawn into the host's GL framebuffer or wgpu texture ([runtime.md](runtime.md)). | `std` | MPL-2.0 |
 | `g2g-uniffi` | Kotlin and Swift bindings generated with UniFFI: pipelines, edits, bus, appsrc/appsink, and an Android `Surface` for `surfacesink`. | `std` (`cdylib`) | MPL-2.0 |
+
+The standalone `bevy-g2g` crate demonstrates remote rendering and shared-device
+video playback. [Bevy integration](../bevy-g2g/README.md)
 
 The `no_std + alloc` baseline is deliberate: it admits cooperative async
 executors, which need a heap for futures, and `Arc` reference counting, while

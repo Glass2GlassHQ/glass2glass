@@ -567,18 +567,19 @@
         <div class="hero-demo">
             <div class="demo-header">
                 <div class="demo-dots"><span></span><span></span><span></span></div>
-                <div class="demo-title">main.rs: RTSP camera &rarr; NVIDIA decode &rarr; screen</div>
+                <div class="demo-title">Rust: RTSP camera &rarr; NVIDIA decode &rarr; screen</div>
                 <div style="width: 38px;"></div>
             </div>
-            <div class="demo-body"><span class="kw">use</span> g2g_core::runtime::{<span class="fn">run_source_transform_sink</span>, <span class="ty">LatencyProfile</span>};
-<span class="kw">use</span> g2g_plugins::{<span class="ty">RtspSrc</span>, ffmpegdec::{<span class="ty">FfmpegH264Dec</span>, <span class="ty">Backend</span>}, <span class="ty">CudaGlSink</span>};
+            <div class="demo-body"><span class="kw">use</span> g2g_core::runtime::<span class="fn">run_source_transform_sink</span>;
+<span class="kw">use</span> g2g_plugins::{clock::<span class="ty">WallClock</span>, cudaglsink::<span class="ty">CudaGlSink</span>,
+                  ffmpegdec::{<span class="ty">FfmpegH264Dec</span>, <span class="ty">Backend</span>}, rtspsrc::<span class="ty">RtspSrc</span>};
 
 <span class="cmt">// The decoded frame stays on the GPU all the way to the screen.</span>
-<span class="kw">let</span> src  = <span class="ty">RtspSrc</span>::<span class="fn">new</span>(<span class="str">"rtsp://camera.local/stream"</span>);
-<span class="kw">let</span> dec  = <span class="ty">FfmpegH264Dec</span>::<span class="fn">with_backend</span>(<span class="ty">Backend</span>::<span class="ty">NvdecCuda</span>);
-<span class="kw">let</span> sink = <span class="ty">CudaGlSink</span>::<span class="fn">new</span>();
+<span class="kw">let mut</span> src  = <span class="ty">RtspSrc</span>::<span class="fn">new</span>(<span class="str">"rtsp://camera.local/stream"</span>);
+<span class="kw">let mut</span> dec  = <span class="ty">FfmpegH264Dec</span>::<span class="fn">new</span>().<span class="fn">with_backend</span>(<span class="ty">Backend</span>::<span class="ty">NvdecCuda</span>);
+<span class="kw">let mut</span> sink = <span class="ty">CudaGlSink</span>::<span class="fn">new</span>();
 
-<span class="fn">run_source_transform_sink</span>(src, dec, sink, &amp;clock, <span class="ty">LatencyProfile</span>::<span class="ty">Live</span>).<span class="kw">await</span>?;</div>
+<span class="fn">run_source_transform_sink</span>(&amp;mut src, &amp;mut dec, &amp;mut sink, &amp;<span class="ty">WallClock</span>::<span class="fn">new</span>(), 2).<span class="kw">await</span>?;</div>
         </div>
 
         <div class="stats-row">
@@ -858,7 +859,7 @@
                 <div class="crate-name">g2g-player</div>
                 <div class="crate-tag">Embeddable player</div>
                 <p>A libmpv-style playback API with seeking, events, and named properties. Render into an app-owned OpenGL framebuffer or wgpu texture, with direct Vulkan Video texture handoff for H.264, H.265, and AV1 on supported devices.</p>
-                <p><a href="https://github.com/Glass2GlassHQ/glass2glass/blob/master/g2g-player/README.md">Rust, C, and C++ examples</a> &middot; <a href="https://github.com/Glass2GlassHQ/glass2glass/blob/master/bevy-g2g/README.md#video-playback---features-decode-videoplayerplugins">Bevy integration</a></p>
+                <p><a href="https://github.com/Glass2GlassHQ/glass2glass/blob/master/g2g-player/README.md">Rust, C, and C++ examples</a> &middot; <a href="https://github.com/Glass2GlassHQ/glass2glass/blob/master/bevy-g2g/README.md#video-playback---features-decode-videoplayerplugins">Bevy video playback</a></p>
             </div>
             <div class="crate-card">
                 <div class="crate-name">g2g-desktop</div>
@@ -945,6 +946,12 @@
                     <div class="chip-row"><span class="chip">WaylandSink</span><span class="chip">KmsSink</span><span class="chip">D3D11Sink</span><span class="chip">MetalVideoSink</span><span class="chip">GlSink</span><span class="chip">CudaGlSink</span><span class="chip">WgpuPresentSink</span></div>
                 </div>
                 <span class="feature-tag tag-gpu">GPU</span>
+            </div>
+            <div class="feature-card">
+                <h3 id="remote-rendering">Remote rendering with Bevy</h3>
+                <p class="f-lead">The standalone <code>bevy-g2g</code> crate shows how to stream an application's rendered frames with g2g. <code>RemoteRenderPlugins</code> captures a headless or windowed Bevy scene and sends H.264 over WebRTC via WHIP or to a MoQ Transport relay. It can also record to a file.</p>
+                <p class="f-lead">A browser viewer can send keyboard and mouse input back over a WebSocket. On supported Linux NVIDIA systems, the optional NVENC path keeps rendered pixels on the GPU through encoding. The default path reads frames back and encodes with libx264.</p>
+                <p><a href="https://github.com/Glass2GlassHQ/glass2glass/blob/master/docs/guide.md#61-remote-rendering-with-bevy">Run the demo and stream to a browser</a> &middot; <a href="https://github.com/Glass2GlassHQ/glass2glass/blob/master/bevy-g2g/README.md">Bevy crate setup</a></p>
             </div>
             <div class="feature-card">
                 <span class="f-icon">&#129504;</span>
@@ -1293,7 +1300,7 @@ g2g-launch <span class="flag">--script</span> build.rhai</div>
             <div class="target-card">
                 <div class="t-icon">&#9889;</div>
                 <h3>GPU</h3>
-                <p>Vulkan Video decode, D3D12 video decode on Windows, native NVIDIA codecs, and a CUDA to wgpu bridge keep frames on the card. Plugs into an app's existing wgpu device. Packaged for Bevy as <code>bevy-g2g</code>.</p>
+                <p>Vulkan Video decode, D3D12 video decode on Windows, native NVIDIA codecs, and a CUDA to wgpu bridge can keep frames on the card. Apps can share a wgpu device with g2g, as the <a href="#remote-rendering">Bevy integration</a> demonstrates.</p>
             </div>
             <div class="target-card">
                 <div class="t-icon">&#127760;</div>
@@ -1377,12 +1384,13 @@ g2g-launch <span class="flag">--script</span> build.rhai</div>
         </div>
 
         <h3 style="margin-bottom: 16px;">Rust API examples</h3>
+        <p class="section-desc">These excerpts assume an async runtime and any required devices or media inputs. See the <a href="https://github.com/Glass2GlassHQ/glass2glass/blob/master/docs/getting-started.md#rust-quick-start">complete Rust quick start</a> for a runnable program.</p>
         <div class="code-block">
             <div class="tab-row">
                 <button class="tab-btn active" data-tab="rtsp-wayland">RTSP &rarr; Wayland</button>
                 <button class="tab-btn" data-tab="nvdec-gl">NVDEC &rarr; CUDA-GL</button>
                 <button class="tab-btn" data-tab="ml-chain">RTSP &rarr; ML</button>
-                <button class="tab-btn" data-tab="rtp-egress">Camera &rarr; RTP egress</button>
+                <button class="tab-btn" data-tab="rtp-egress">Test pattern &rarr; RTP</button>
                 <button class="tab-btn" data-tab="browser">Browser</button>
                 <button class="tab-btn" data-tab="scripting">Scripting</button>
             </div>
@@ -1394,72 +1402,89 @@ g2g-core    = "0.20"
 g2g-plugins = { version = "0.20", features = [<span class="str">"rtsp"</span>, <span class="str">"ffmpeg"</span>, <span class="str">"wayland-sink"</span>] }
 
 <span class="cmt">// main.rs</span>
-<span class="kw">use</span> g2g_core::runtime::{<span class="fn">run_source_transform_sink</span>, <span class="ty">LatencyProfile</span>};
-<span class="kw">use</span> g2g_plugins::{<span class="ty">RtspSrc</span>, ffmpegdec::{<span class="ty">FfmpegH264Dec</span>, <span class="ty">OutputFormat</span>}, <span class="ty">WaylandSink</span>};
+<span class="kw">use</span> g2g_core::runtime::<span class="fn">run_source_transform_sink</span>;
+<span class="kw">use</span> g2g_plugins::{<span class="ty">clock::WallClock</span>, rtspsrc::<span class="ty">RtspSrc</span>,
+                  ffmpegdec::{<span class="ty">FfmpegH264Dec</span>, <span class="ty">OutputFormat</span>}, waylandsink::<span class="ty">WaylandSink</span>};
 
-<span class="kw">let</span> src  = <span class="ty">RtspSrc</span>::<span class="fn">new</span>(<span class="str">"rtsp://localhost:8554/pattern"</span>);
-<span class="kw">let</span> dec  = <span class="ty">FfmpegH264Dec</span>::<span class="fn">new</span>().<span class="fn">with_output_format</span>(<span class="ty">OutputFormat</span>::<span class="ty">Nv12</span>);
-<span class="kw">let</span> sink = <span class="ty">WaylandSink</span>::<span class="fn">new</span>();
+<span class="kw">let mut</span> src  = <span class="ty">RtspSrc</span>::<span class="fn">new</span>(<span class="str">"rtsp://localhost:8554/pattern"</span>);
+<span class="kw">let mut</span> dec  = <span class="ty">FfmpegH264Dec</span>::<span class="fn">new</span>().<span class="fn">with_output_format</span>(<span class="ty">OutputFormat</span>::<span class="ty">Nv12</span>);
+<span class="kw">let mut</span> sink = <span class="ty">WaylandSink</span>::<span class="fn">new</span>();
 
-<span class="fn">run_source_transform_sink</span>(src, dec, sink, &amp;clock, <span class="ty">LatencyProfile</span>::<span class="ty">Live</span>).<span class="kw">await</span>?;</pre></div>
+<span class="fn">run_source_transform_sink</span>(&amp;mut src, &amp;mut dec, &amp;mut sink, &amp;WallClock::new(), 2).<span class="kw">await</span>?;</pre></div>
 
 <div class="tab-panel" id="nvdec-gl"><pre><span class="cmt"># Linux + NVIDIA; zero PCIe round-trip after decode.</span>
 [dependencies]
+g2g-core = "0.20"
 g2g-plugins = { version = "0.20", features = [<span class="str">"rtsp"</span>, <span class="str">"ffmpeg"</span>, <span class="str">"cuda"</span>, <span class="str">"cuda-gl"</span>] }
 
-<span class="kw">use</span> g2g_plugins::{<span class="ty">RtspSrc</span>, ffmpegdec::{<span class="ty">FfmpegH264Dec</span>, <span class="ty">Backend</span>}, <span class="ty">CudaGlSink</span>};
+<span class="kw">use</span> g2g_core::runtime::<span class="fn">run_source_transform_sink</span>;
+<span class="kw">use</span> g2g_plugins::{<span class="ty">clock::WallClock</span>, rtspsrc::<span class="ty">RtspSrc</span>,
+                  ffmpegdec::{<span class="ty">FfmpegH264Dec</span>, <span class="ty">Backend</span>}, cudaglsink::<span class="ty">CudaGlSink</span>};
 
-<span class="kw">let</span> src  = <span class="ty">RtspSrc</span>::<span class="fn">new</span>(url);
-<span class="kw">let</span> dec  = <span class="ty">FfmpegH264Dec</span>::<span class="fn">with_backend</span>(<span class="ty">Backend</span>::<span class="ty">NvdecCuda</span>);  <span class="cmt">// MemoryDomain::Cuda</span>
-<span class="kw">let</span> sink = <span class="ty">CudaGlSink</span>::<span class="fn">new</span>();                          <span class="cmt">// EGL + NV12 shader</span>
+<span class="kw">let mut</span> src  = <span class="ty">RtspSrc</span>::<span class="fn">new</span>(url);
+<span class="kw">let mut</span> dec  = <span class="ty">FfmpegH264Dec</span>::<span class="fn">new</span>().<span class="fn">with_backend</span>(<span class="ty">Backend</span>::<span class="ty">NvdecCuda</span>);  <span class="cmt">// MemoryDomain::Cuda</span>
+<span class="kw">let mut</span> sink = <span class="ty">CudaGlSink</span>::<span class="fn">new</span>();                          <span class="cmt">// EGL + NV12 shader</span>
 
-<span class="fn">run_source_transform_sink</span>(src, dec, sink, &amp;clock, <span class="ty">LatencyProfile</span>::<span class="ty">Live</span>).<span class="kw">await</span>?;</pre></div>
+<span class="fn">run_source_transform_sink</span>(&amp;mut src, &amp;mut dec, &amp;mut sink, &amp;WallClock::new(), 2).<span class="kw">await</span>?;</pre></div>
 
-<div class="tab-panel" id="ml-chain"><pre><span class="cmt"># RTSP -> decode -> GPU preprocess -> ORT (CUDA EP) -> classification.</span>
+<div class="tab-panel" id="ml-chain"><pre><span class="cmt"># RTSP to NV12 decode, GPU preprocessing, ONNX Runtime, and classification.</span>
 [dependencies]
-g2g-plugins = { version = "0.20", features = [<span class="str">"rtsp"</span>, <span class="str">"ffmpeg"</span>] }
-g2g-ml      = { version = "0.20", features = [<span class="str">"wgpu"</span>, <span class="str">"cuda"</span>] }
+g2g-core = "0.20"
+g2g-plugins = { version = "0.20", features = ["rtsp", "ffmpeg"] }
+g2g-ml = { version = "0.20", features = ["wgpu", "cuda"] }
 
-<span class="kw">use</span> g2g_core::runtime::<span class="fn">run_linear_chain</span>;
-<span class="kw">use</span> g2g_ml::{<span class="ty">WgpuPreprocess</span>, <span class="ty">OrtInference</span>, <span class="ty">TensorPostprocess</span>};
+<span class="kw">use</span> g2g_core::runtime::run_linear_chain;
+<span class="kw">use</span> g2g_ml::{ortinfer::OrtInference, postprocess::TensorPostprocess,
+             wgpupreprocess::WgpuPreprocess};
+<span class="kw">use</span> g2g_plugins::{clock::WallClock, fakesink::FakeSink, rtspsrc::RtspSrc,
+                  ffmpegdec::{FfmpegH264Dec, OutputFormat}};
 
-<span class="kw">let</span> src       = <span class="ty">RtspSrc</span>::<span class="fn">new</span>(url);
-<span class="kw">let</span> <span class="kw">mut</span> dec   = <span class="ty">FfmpegH264Dec</span>::<span class="fn">new</span>().<span class="fn">with_output_format</span>(<span class="ty">OutputFormat</span>::<span class="ty">Nv12</span>);
-<span class="kw">let</span> <span class="kw">mut</span> pre   = <span class="ty">WgpuPreprocess</span>::<span class="fn">new</span>(w, h);                       <span class="cmt">// NV12 -> f32 NCHW</span>
-<span class="kw">let</span> <span class="kw">mut</span> infer = <span class="ty">OrtInference</span>::<span class="fn">from_memory_with_cuda</span>(model)?;
-<span class="kw">let</span> <span class="kw">mut</span> post  = <span class="ty">TensorPostprocess</span>::<span class="fn">topk_classification</span>(<span class="num">5</span>);
+<span class="kw">let mut</span> src = RtspSrc::new(url);
+<span class="kw">let mut</span> dec = FfmpegH264Dec::new().with_output_format(OutputFormat::Nv12);
+<span class="kw">let mut</span> pre = WgpuPreprocess::new();
+<span class="kw">let mut</span> infer = OrtInference::from_memory_with_cuda(model)?;
+<span class="kw">let mut</span> post = TensorPostprocess::argmax();
+<span class="kw">let mut</span> sink = FakeSink::new();
 
-<span class="fn">run_linear_chain</span>(src, <span class="kw">vec!</span>[&amp;<span class="kw">mut</span> dec, &amp;<span class="kw">mut</span> pre, &amp;<span class="kw">mut</span> infer, &amp;<span class="kw">mut</span> post],
-                 <span class="ty">FakeSink</span>::<span class="fn">new</span>(), &amp;clock, <span class="ty">LatencyProfile</span>::<span class="ty">Live</span>).<span class="kw">await</span>?;</pre></div>
+<span class="fn">run_linear_chain</span>(&amp;mut src, vec![&amp;mut dec, &amp;mut pre, &amp;mut infer, &amp;mut post],
+                 &amp;mut sink, &amp;WallClock::new(), 2).<span class="kw">await</span>?;</pre></div>
 
-<div class="tab-panel" id="rtp-egress"><pre><span class="cmt"># Loopback-verified; honors receive-side NACK by retransmit.</span>
+<div class="tab-panel" id="rtp-egress"><pre><span class="cmt"># Windows with a Media Foundation H.264 encoder.</span>
 [dependencies]
-g2g-plugins = { version = "0.20", features = [<span class="str">"udp-egress"</span>, <span class="str">"mf-encode"</span>] }
+g2g-core = "0.20"
+g2g-plugins = { version = "0.20", features = ["udp-egress", "mf-encode"] }
 
-<span class="kw">use</span> g2g_plugins::{<span class="ty">VideoTestSrc</span>, <span class="ty">MfEncode</span>, <span class="ty">UdpSink</span>};
+<span class="kw">use</span> g2g_core::{runtime::run_linear_chain, RawVideoFormat};
+<span class="kw">use</span> g2g_plugins::{clock::WallClock, mfencode::MfEncode, udpsink::UdpSink,
+                  videoconvert::VideoConvert, videotestsrc::VideoTestSrc};
 
-<span class="kw">let</span> src  = <span class="ty">VideoTestSrc</span>::<span class="fn">new</span>(<span class="num">1920</span>, <span class="num">1080</span>, <span class="num">30</span>, <span class="num">0</span>);              <span class="cmt">// RGBA test pattern</span>
-<span class="kw">let</span> enc  = <span class="ty">MfEncode</span>::<span class="fn">new</span>().<span class="fn">with_hardware</span>();              <span class="cmt">// Windows; on Linux use NvEnc / ffmpeg</span>
-<span class="kw">let</span> sink = <span class="ty">UdpSink</span>::<span class="fn">new</span>(<span class="str">"239.0.0.1:5004"</span>.<span class="fn">parse</span>()?)
-            .<span class="fn">with_rtp</span>(<span class="num">96</span>, <span class="num">0x1234_5678</span>);                     <span class="cmt">// payload type, SSRC</span>
+<span class="kw">let mut</span> src = VideoTestSrc::new(1920, 1080, 30, 0);
+<span class="kw">let mut</span> convert = VideoConvert::new(RawVideoFormat::Nv12);
+<span class="kw">let mut</span> enc = MfEncode::new().with_hardware();
+<span class="kw">let mut</span> sink = UdpSink::new("239.0.0.1:5004".parse()?)
+    .with_rtp(96, 0x1234_5678);
 
-<span class="fn">run_source_transform_sink</span>(src, enc, sink, &amp;clock, <span class="ty">LatencyProfile</span>::<span class="ty">Live</span>).<span class="kw">await</span>?;</pre></div>
+<span class="fn">run_linear_chain</span>(&amp;mut src, vec![&amp;mut convert, &amp;mut enc],
+                 &amp;mut sink, &amp;WallClock::new(), 2).<span class="kw">await</span>?;</pre></div>
 
-<div class="tab-panel" id="browser"><pre><span class="cmt"># wasm32-unknown-unknown; needs --cfg=web_sys_unstable_apis for WebCodecs.</span>
+<div class="tab-panel" id="browser"><pre><span class="cmt"># wasm32-unknown-unknown with --cfg=web_sys_unstable_apis for WebCodecs.</span>
 [dependencies]
-g2g-plugins = { version = "0.20", features = [<span class="str">"web"</span>, <span class="str">"web-codecs"</span>] }
+g2g-core = "0.20"
+g2g-plugins = { version = "0.20", features = ["web", "web-codecs"] }
+wasm-bindgen-futures = "0.4"
 
-<span class="kw">use</span> g2g_plugins::{<span class="ty">WebSocketSrc</span>, <span class="ty">H264Parse</span>, <span class="ty">WebCodecsDecode</span>, <span class="ty">CanvasSink</span>};
+<span class="kw">use</span> g2g_core::runtime::run_source_transform_sink;
+<span class="kw">use</span> g2g_plugins::{canvassink::CanvasSink, wasmclock::WasmClock,
+                  webcodecsdecode::WebCodecsDecode, websocketsrc::WebSocketSrc};
 
-<span class="cmt">// Browser glass-to-glass: WS bytes -> parse -> WebCodecs -> canvas.</span>
-<span class="kw">let</span> src        = <span class="ty">WebSocketSrc</span>::<span class="fn">new</span>(<span class="str">"wss://feed.example.com/h264"</span>, h264_caps);
-<span class="kw">let</span> <span class="kw">mut</span> parse  = <span class="ty">H264Parse</span>::<span class="fn">new</span>();
-<span class="kw">let</span> <span class="kw">mut</span> decode = <span class="ty">WebCodecsDecode</span>::<span class="fn">new</span>();
-<span class="kw">let</span> sink       = <span class="ty">CanvasSink</span>::<span class="fn">new</span>(<span class="str">"video-canvas"</span>);
+<span class="cmt">// The server sends one H.264 access unit per WebSocket message.</span>
+<span class="kw">let mut</span> src = WebSocketSrc::new("wss://feed.example.com/h264", h264_caps);
+<span class="kw">let mut</span> dec = WebCodecsDecode::new();
+<span class="kw">let mut</span> sink = CanvasSink::new("video-canvas");
 
-wasm_bindgen_futures::<span class="fn">spawn_local</span>(<span class="kw">async</span> <span class="kw">move</span> {
-    <span class="fn">run_linear_chain</span>(src, <span class="kw">vec!</span>[&amp;<span class="kw">mut</span> parse, &amp;<span class="kw">mut</span> decode], sink, &amp;clock, profile)
-        .<span class="kw">await</span>.<span class="fn">unwrap</span>();
+wasm_bindgen_futures::<span class="fn">spawn_local</span>(<span class="kw">async move</span> {
+    <span class="fn">run_source_transform_sink</span>(&amp;mut src, &amp;mut dec, &amp;mut sink, &amp;WasmClock::new(), 8)
+        .<span class="kw">await</span>.expect("play video");
 });</pre></div>
 
 <div class="tab-panel" id="scripting"><pre><span class="cmt"># A declarative graph (JSON/YAML) or a Rhai builder script -> the same Graph.</span>
@@ -1468,20 +1493,16 @@ g2g-launch --script build.rhai
 
 <span class="cmt"># scriptrouter: route each buffer to your own code, per decision. route()</span>
 <span class="cmt"># returns one port, a negative to drop, or an array of ports to multicast.</span>
-g2g-launch videotestsrc num-buffers=8 ! \
-    scriptrouter name=r script=<span class="str">"fn route(f){ f.sequence % 2 }"</span> \
-    r. ! appsink channel=even   r. ! appsink channel=odd
-
-<span class="cmt">// Pull each channel live (Rust / C / Python) while the pipeline runs:</span>
-<span class="kw">let</span> even = <span class="fn">register_appsink_pull</span>(<span class="str">"even"</span>);
-<span class="kw">while let</span> <span class="ty">Some</span>(frame) = even.<span class="fn">pull</span>().<span class="kw">await</span> { <span class="cmt">/* feed your consumer */</span> }</pre></div>
+g2g-launch 'videotestsrc num-buffers=8 !
+  scriptrouter name=r script="fn route(f){ f.sequence % 2 }"
+  r.0 ! fakesink  r.1 ! fakesink'</pre></div>
 
             </div>
         </div>
 
         <p class="section-desc" style="margin-top: 40px;">
             The same pipelines run from other languages. Each binding takes a launch line
-            and pushes or pulls frames without copying them.
+            and offers APIs for pushing and pulling frames.
         </p>
         <div class="code-block">
             <div class="tab-row">
@@ -1513,7 +1534,9 @@ pipeline.<span class="fn">wait</span>()</pre></div>
     <span class="fn">printf</span>(<span class="str">"%zu bytes\n"</span>, <span class="fn">g2g_sample_len</span>(sample));
     <span class="fn">g2g_sample_free</span>(sample);
 }
-<span class="fn">g2g_pipeline_wait</span>(pipeline, &amp;stats);</pre></div>
+<span class="fn">g2g_pipeline_wait</span>(pipeline, &amp;stats);
+<span class="fn">g2g_pipeline_free</span>(pipeline);
+<span class="fn">g2g_appsink_free</span>(sink);</pre></div>
 
 <div class="tab-panel" id="lang-cpp"><pre><span class="cmt">// g2g.hpp, header-only over the C library</span>
 g2g::<span class="ty">AppSink</span> sink(<span class="str">"out"</span>);

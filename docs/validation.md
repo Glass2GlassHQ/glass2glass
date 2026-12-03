@@ -4,8 +4,8 @@ Run these commands from a checkout of the repository.
 
 ## Running smoke tests
 
-These recipes run in a clone. Most integration tests are `#[ignore]` because
-they need a live RTSP feed or a display. The pattern is the same across recipes:
+These recipes run in a clone. Tests that require a live RTSP feed, a display,
+or specific hardware are often marked `#[ignore]`. Run them explicitly:
 
 ```sh
 cargo test -p g2g-plugins \
@@ -108,12 +108,18 @@ Compare against `G2G_DECODER=software` on the same feed.
 
 ### NVIDIA NVDEC → CUDA → CUDA-GL zero-copy display
 
+Run on a Wayland session with an NVIDIA adapter and an FFmpeg build with
+CUVID support. The smoke test takes an Annex B H.264 file.
+
 ```sh
-G2G_RTSP_TEST_URL=rtsp://localhost:8554/pattern \
+G2G_H264_FIXTURE=/path/to/clip.h264 \
   cargo test -p g2g-plugins \
-  --features "rtsp ffmpeg cuda cuda-gl" \
-  --test cuda_gl_smoke -- --ignored --nocapture
+  --features "ffmpeg cuda-gl" \
+  --test cudagl_smoke -- --ignored --nocapture
 ```
+
+On a machine with multiple GPUs, make sure the EGL context opens on the
+NVIDIA adapter. [Fixture creation and GPU selection](../g2g-plugins/tests/cudagl_smoke.rs)
 
 ### KMS scanout (no compositor)
 

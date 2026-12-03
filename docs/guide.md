@@ -4,7 +4,7 @@ glass2glass (g2g) is a Rust framework for building low-latency multimedia
 pipelines, from camera capture and playback to live transport and inference.
 Start with a headless pipeline, then follow the chapter for your use case.
 
-[Design](#1-design-overview) · [Examples](#2-command-line-and-code-samples) · [Developer support](#21-developer-support) · [Containers](#3-muxers-and-demuxers) · [Encoders](#4-encoders) · [Decoders](#5-decoders) · [Player](#51-embeddable-player) · [Remote desktop](#6-remote-desktop) · [wgpu](#7-wgpu) · [GPU and display](#8-gpu-support-and-display-sinks) · [Streaming](#9-streaming-formats-and-protocols) · [Distributed pipelines](#10-distributed-pipelines) · [Security](#11-security) · [ML](#12-machine-learning) · [Other targets](#13-embedded-web-and-integrations)
+[Design](#1-design-overview) · [Examples](#2-command-line-and-code-samples) · [Developer support](#21-developer-support) · [Containers](#3-muxers-and-demuxers) · [Encoders](#4-encoders) · [Decoders](#5-decoders) · [Player](#51-embeddable-player) · [Remote desktop](#6-remote-desktop) · [Remote rendering](#61-remote-rendering-with-bevy) · [wgpu](#7-wgpu) · [GPU and display](#8-gpu-support-and-display-sinks) · [Streaming](#9-streaming-formats-and-protocols) · [Distributed pipelines](#10-distributed-pipelines) · [Security](#11-security) · [ML](#12-machine-learning) · [Other targets](#13-embedded-web-and-integrations)
 
 ## 1. Design overview
 
@@ -165,6 +165,42 @@ through the desktop portal, X11, or a headless Wayland session. Windows uses
 DXGI desktop capture. The `gamestream` feature adds a host mode for stock
 Moonlight clients. A macOS host and client and a Chrome client are planned.
 [Native session](../design/remote.md) · [Moonlight host](../design/gamestream.md)
+
+### 6.1 Remote rendering with Bevy
+
+The standalone `bevy-g2g` crate shows how an application can send its rendered
+scene to remote viewers. Add `RemoteRenderPlugins` to a Bevy app with a camera.
+The plugin renders to a stream texture in headless mode or mirrors that texture
+in a local window in windowed mode. g2g encodes the frames as H.264 for WebRTC
+via WHIP, MoQ Transport, or an Annex B file.
+
+From the checkout root, run the headless cube demo with a wgpu-capable adapter
+and FFmpeg development libraries built with libx264.
+
+```sh
+cd bevy-g2g
+G2G_FRAMES=120 cargo run --release --example stream
+ffplay bevy_g2g.h264
+```
+
+To stream the demo, start a WHIP/WHEP server such as MediaMTX and run the
+following command from `bevy-g2g/`.
+[MediaMTX setup](../bevy-g2g/README.md#launching-mediamtx)
+
+```sh
+G2G_WHIP_URL=http://127.0.0.1:8889/g2gbevy/whip G2G_FRAMES=0 \
+  cargo run --release --example stream
+```
+
+Watch at `http://127.0.0.1:8889/g2gbevy` in your browser. To control the demo,
+set `G2G_INPUT_PORT=8877` on the sender and open
+`bevy-g2g/examples/remote-viewer.html` from the checkout. It connects to the
+WHEP playback endpoint and sends keyboard and mouse input over WebSocket.
+On Linux with a compatible NVIDIA GPU and driver, `--features nvenc`
+can keep rendered pixels on the GPU through encode. The default path reads
+frames back and encodes them with libx264.
+[Bevy setup, windowed mode, and MoQ relay demo](../bevy-g2g/README.md#remote-rendering-remoterenderplugins) ·
+[MediaMTX browser playback](https://mediamtx.org/docs/read/webrtc)
 
 ## 7. wgpu
 

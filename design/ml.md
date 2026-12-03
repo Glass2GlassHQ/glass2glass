@@ -129,9 +129,9 @@ and CUDA run on the same GPU.
 This is the zero-copy egress for server-side rendering and cloud gaming, and the
 `bevy-g2g` crate's `RemoteRenderPlugins` is the packaged Bevy proof: Bevy renders
 on the interop device, g2g copies the target through `WgpuToCuda`, and `NvEnc`
-emits H.264 without a full-frame download, egressing to WHIP, WebRTC or a file.
-Without an NVIDIA GPU the plugin falls back to a GPU-to-CPU readback plus libx264
-encode so the same app streams on any adapter.
+emits H.264 without a full-frame download. g2g publishes over WebRTC via WHIP
+or to a MoQ Transport relay, or writes an Annex B file. When the interop path
+is unavailable, the plugin reads frames back and encodes them with libx264.
 
 The crate completes the remote-rendering loop with a WebSocket input backchannel,
 where viewer keyboard and mouse are injected as ordinary Bevy input messages,
@@ -1191,14 +1191,12 @@ hands it textures, validated on the RTX 3060 where a texture produced through a
 frame still flows to the app through any sink, including the `appsink` pull
 channel, which carries a GPU-domain `Frame` unchanged.
 
-The `bevy-g2g` crate's `VideoPlayerPlugin` is the packaged proof. A stock Bevy
-app's render device is adopted into `from_wgpu` in the plugin's `finish`, a
-`filesrc -> h264parse -> ffmpegdec -> videoconvert -> vello overlay -> appsink`
-pipeline lands each decoded frame in a `wgpu::Texture` on Bevy's device, and the
-plugin registers it as a render-world `GpuImage` and binds it to the material of
-every `VideoScreen`-tagged mesh, through an sRGB view, the overlay's texture
-listing `Rgba8UnormSrgb` in `view_formats` for exactly this. It is the mirror of
-the crate's streaming side, which renders in Bevy and encodes in g2g.
+The `bevy-g2g` crate's `VideoPlayerPlugins` uses a device opened by
+`g2g-player` for Vulkan Video decode. It gives the same device to Bevy via
+`RenderCreation::Manual`. The render-world system draws the decoded texture
+into the screen image bound to `VideoScreen` meshes. If opening the decode
+device fails, Bevy opens its own device and the player uploads CPU-decoded
+frames. [Bevy playback](../bevy-g2g/README.md#video-playback---features-decode-videoplayerplugins)
 
 `examples/g2g-egui-video` goes the other way round. g2g opens the device with
 `GpuContext::headless` and eframe renders on it through egui-wgpu's

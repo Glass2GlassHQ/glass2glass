@@ -4,6 +4,7 @@ Start with the [g2g guide](guide.md) for a short tour of the framework.
 
 - [Getting started](getting-started.md) covers installation, Rust, and language bindings.
 - [Pipeline examples](pipelines.md) covers capture, playback, recording, and transport.
+- [Remote rendering with Bevy](guide.md#61-remote-rendering-with-bevy) shows how to stream an app's rendered frames.
 - [Pipeline control and scripting](pipeline-control.md) covers live graph changes, JSON, YAML, and Rhai.
 - [Build and features](build.md) lists Cargo features and system dependencies.
 - [Deployment targets](platforms.md) covers native, embedded, and browser pipelines.
@@ -18,8 +19,7 @@ The [Pages workflow](../.github/workflows/pages.yml) publishes this directory
 when documentation changes land on `master`. The repository's Pages source
 is set to **GitHub Actions**.
 
-The site serves a static `index.html` and the generated `elements.html`
-reference, with no Jekyll build step.
-Modeled on the Aavaaz docs site (`~/src/Aavaaz/aavaaz/docs/site/`) but
-re-themed for g2g (cyan accent on a near-black background, no audio
-demo, content swapped to the multimedia/Rust framework story).
+The workflow uploads this directory as static files. `index.html` is the
+landing page, `elements.html` is the generated Linux reference, and the
+landing page links to the Markdown guides as rendered on GitHub.
+[Element reference generation](../DEVTOOLS.md#element-reference-g2g-inspect-and-the-web-page)

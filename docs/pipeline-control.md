@@ -178,9 +178,9 @@ registry and negotiation, so any element, caps, or policy works in each:
 
   ```
   # Split an audio stream to two consumers by parity; pull each from your app.
-  g2g-launch whepsrc uri=... ! opusdec ! audioconvert ! \
-    scriptrouter name=r script="fn route(f){ f.sequence % 2 }" \
-    r.0 ! appsink channel=even   r.1 ! appsink channel=odd
+  g2g-launch 'whepsrc location=http://localhost:8889/audio/whep media=audio ! opusdec ! audioconvert !
+    scriptrouter name=r script="fn route(f){ f.sequence % 2 }"
+    r.0 ! appsink channel=even   r.1 ! appsink channel=odd'
   ```
   ```python
   even, odd = g2g.AppSink("even"), g2g.AppSink("odd")   # pull() each, feed anywhere

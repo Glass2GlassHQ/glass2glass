@@ -9,7 +9,7 @@ Stable Rust. MSRV is 1.96, except `g2g-core`, `g2g-mcu`, `g2g-mcugen` and
 `g2g-plugin`, which build on 1.86 (see `STABILITY.md`).
 
 ```sh
-cargo check --workspace                 # default (no_std) build
+cargo check --workspace                 # workspace default features
 cargo test  --workspace                 # default test suite
 cargo clippy --workspace --all-targets  # lints, CI treats warnings as errors
 cargo fmt --all --check                 # CI enforces formatting

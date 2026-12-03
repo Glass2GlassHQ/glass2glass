@@ -57,10 +57,12 @@ g2g-launch "videotestsrc num-buffers=1 pattern=ball ! videoconvert ! pngenc ! fi
 
 The last line needs no display: it writes the first frame to `ball.png`.
 
-To run all the [README pipelines](../README.md#quick-start), also enable
-`ffmpeg,vpx,opus,rtsp`. On Linux, add `alsa-sink` for playback with audio.
-See the [feature and dependency reference](build.md#feature-gated-elements)
-for build prerequisites.
+To run the README's playback, editing, and streaming recipes with a
+Cargo-installed launcher, enable `ffmpeg,vpx,opus,rtsp` in addition to the
+features above. On Linux, enable `alsa-sink` for playback with audio. The
+object detection recipe uses the separate `g2g-ml` example from a checkout.
+[README quick start](../README.md#quick-start) ·
+[Feature and dependency reference](build.md#feature-gated-elements)
 
 ### Rust quick start
 
