@@ -4,7 +4,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>glass2glass: hardware-first multimedia pipelines in Rust</title>
-    <meta name="description" content="A multimedia pipeline framework in pure Rust. One typed graph runs on microcontrollers, real-time operating systems, servers, GPUs, and in the browser. Zero-copy video, built-in ML inference, and a GStreamer-style launch syntax.">
+    <meta name="description" content="A Rust framework for low-latency multimedia pipelines on Windows, Linux, macOS, WebAssembly, bare metal, and RTOS targets. Hardware video, ML inference, an embeddable player, and live pipeline tooling.">
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800;900&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
@@ -243,6 +243,7 @@
             font-size: 1.05rem; color: var(--text-secondary);
             max-width: 640px; line-height: 1.7; margin-bottom: 56px;
         }
+        .section-inner a:not(.btn) { color: var(--accent); }
 
         /* ── PILLARS ── */
         #pillars { border-bottom: 1px solid var(--border); }
@@ -489,8 +490,6 @@
         /* ── RESPONSIVE ── */
         @media (max-width: 1024px) {
             .features-grid, .crates-grid, .targets-grid { grid-template-columns: repeat(2, 1fr); }
-        }
-        @media (max-width: 768px) {
             .nav-links { display: none; }
             .nav-hamburger { display: block; }
             .nav-links.show {
@@ -500,7 +499,9 @@
                 border-bottom: 1px solid var(--border);
                 padding: 16px 24px; gap: 4px;
             }
-            .pillars-grid, .features-grid, .crates-grid, .targets-grid { grid-template-columns: 1fr; }
+        }
+        @media (max-width: 768px) {
+            .pillars-grid, .features-grid, .crates-grid, .targets-grid { grid-template-columns: minmax(0, 1fr); }
             .hero { padding: 120px 20px 60px; }
             section { padding: 80px 20px; }
             .stats-row { grid-template-columns: repeat(2, 1fr); }
@@ -526,9 +527,10 @@
             <li><a href="#features">Features</a></li>
             <li><a href="#targets">Targets</a></li>
             <li><a href="#quickstart">Quickstart</a></li>
+            <li><a href="#developer-tools">Tools</a></li>
             <li><a href="#status">Status</a></li>
             <li><a href="elements.html">Elements</a></li>
-            <li><a href="https://github.com/Glass2GlassHQ/glass2glass/blob/master/README.md" class="nav-btn-ghost">README</a></li>
+            <li><a href="https://github.com/Glass2GlassHQ/glass2glass/blob/master/docs/guide.md" class="nav-btn-ghost">Guide</a></li>
             <li><a href="https://github.com/Glass2GlassHQ/glass2glass" class="nav-btn-accent">GitHub</a></li>
         </ul>
         <button class="nav-hamburger" onclick="document.querySelector('.nav-links').classList.toggle('show')" aria-label="Toggle menu">&#9776;</button>
@@ -544,16 +546,15 @@
         </div>
         <h1>Hardware-first multimedia,<br><em>glass to glass</em>, in Rust.</h1>
         <p class="hero-sub">
-            Write a video or audio pipeline once and run it on a microcontroller, a
-            real-time OS, a server, a GPU, or in the browser. The core is pure Rust,
-            needs no operating system, and can run without a heap. Frames stay in
-            hardware memory instead of being copied around. Running an ML model is
-            just another stage in the pipeline.
+            Build low-latency audio, video, and inference pipelines for Windows,
+            Linux, macOS, WebAssembly, bare-metal microcontrollers, and RTOS
+            targets. Use typed Rust elements, the command line, or bindings for
+            Python, C, C++, C#, Kotlin, and Swift.
         </p>
         <div class="hero-actions">
             <a href="#quickstart" class="btn btn-accent">Quickstart &rarr;</a>
             <a href="https://github.com/Glass2GlassHQ/glass2glass/releases/latest" class="btn btn-outline">Download</a>
-            <a href="https://github.com/Glass2GlassHQ/glass2glass" class="btn btn-outline">View on GitHub</a>
+            <a href="https://github.com/Glass2GlassHQ/glass2glass/blob/master/docs/guide.md" class="btn btn-outline">Read the guide</a>
         </div>
 
         <div style="margin-bottom: 44px;">
@@ -582,7 +583,7 @@
 
         <div class="stats-row">
             <div class="stat-cell"><h3>1</h3><p>pipeline API, MCU to browser</p></div>
-            <div class="stat-cell"><h3>200+</h3><p>elements</p></div>
+            <div class="stat-cell"><h3>350+</h3><p>elements in the Linux reference</p></div>
             <div class="stat-cell"><h3>5</h3><p>target profiles</p></div>
             <div class="stat-cell"><h3>0</h3><p>heap allocations on MCU</p></div>
         </div>
@@ -734,7 +735,7 @@
 <section id="crates">
     <div class="section-inner">
         <span class="section-label">Workspace</span>
-        <h2 class="section-title">Eleven crates.</h2>
+        <h2 class="section-title">Workspace crates</h2>
         <p class="section-desc">
             One cargo workspace. Anything that needs an operating system, a GPU, or a
             device sits behind a cargo feature, so the baseline builds for bare metal.
@@ -856,7 +857,14 @@
             <div class="crate-card">
                 <div class="crate-name">g2g-player</div>
                 <div class="crate-tag">Embeddable player</div>
-                <p>A media player library in the style of libmpv. Load a file or a pipeline, play, pause and seek it, and draw its video into your app's own OpenGL or wgpu surface.</p>
+                <p>A libmpv-style playback API with seeking, events, and named properties. Render into an app-owned OpenGL framebuffer or wgpu texture, with direct Vulkan Video texture handoff for H.264, H.265, and AV1 on supported devices.</p>
+                <p><a href="https://github.com/Glass2GlassHQ/glass2glass/blob/master/g2g-player/README.md">Rust, C, and C++ examples</a> &middot; <a href="https://github.com/Glass2GlassHQ/glass2glass/blob/master/bevy-g2g/README.md#video-playback---features-decode-videoplayerplugins">Bevy integration</a></p>
+            </div>
+            <div class="crate-card">
+                <div class="crate-name">g2g-desktop</div>
+                <div class="crate-tag">Remote desktop</div>
+                <p>A native host and client for Linux and Windows. H.264 video and optional Opus audio travel over QUIC, with reliable input and a TLS WebSocket fallback. The GameStream host mode accepts stock Moonlight clients.</p>
+                <p><a href="https://github.com/Glass2GlassHQ/glass2glass/blob/master/docs/guide.md#6-remote-desktop">Remote desktop setup</a></p>
             </div>
             <div class="crate-card">
                 <div class="crate-name">g2g-python</div>
@@ -899,7 +907,7 @@
             <div class="feature-card">
                 <span class="f-icon">&#127909;</span>
                 <h3>Receive</h3>
-                <p class="f-lead">Network streams, adaptive playlists, cameras, files, and screen capture. Device discovery with hotplug on Linux, Windows, and macOS.</p>
+                <p class="f-lead">RTSP camera feeds, HLS and DASH adaptive playback, SRT and RIST contribution, screen capture, and files. Discover cameras, audio devices, and GPUs from the command line.</p>
                 <div class="chip-group">
                     <span class="chip-label">Streaming</span>
                     <div class="chip-row"><span class="chip">RtspSrc</span><span class="chip">OnvifSrc</span><span class="chip">UdpSrc</span><span class="chip">TcpClientSrc</span><span class="chip">RtmpSrc</span><span class="chip">WebRtcWhepSrc</span><span class="chip">WhipServerSrc</span><span class="chip">WebSocketSrc</span></div>
@@ -917,7 +925,7 @@
             <div class="feature-card">
                 <span class="f-icon">&#128268;</span>
                 <h3>Decode and encode</h3>
-                <p class="f-lead">H.264, H.265, VP8, VP9, and AV1 through each platform's native hardware codec. On NVIDIA the frame stays in CUDA memory.</p>
+                <p class="f-lead">H.264, H.265, VP8, VP9, and AV1 through software and platform-specific hardware backends. Native NVDEC and NVENC can keep decoded frames in CUDA memory.</p>
                 <div class="chip-group">
                     <span class="chip-label">Decoders</span>
                     <div class="chip-row"><span class="chip">FfmpegVideoDec</span><span class="chip">NvDec</span><span class="chip">VulkanVideoDec</span><span class="chip">MfDecode</span><span class="chip">D3D12H264Dec</span><span class="chip">VtDecode</span><span class="chip">MediaCodecDec</span><span class="chip">WebCodecsDecode</span></div>
@@ -934,14 +942,14 @@
                 <p class="f-lead">Desktop windows, direct-to-display for kiosks and embedded boxes, and GPU presentation with no copy.</p>
                 <div class="chip-group">
                     <span class="chip-label">Sinks</span>
-                    <div class="chip-row"><span class="chip">WaylandSink</span><span class="chip">KmsSink</span><span class="chip">D3D11Sink</span><span class="chip">MetalVideoSink</span><span class="chip">CudaGlSink</span><span class="chip">WgpuPresentSink</span></div>
+                    <div class="chip-row"><span class="chip">WaylandSink</span><span class="chip">KmsSink</span><span class="chip">D3D11Sink</span><span class="chip">MetalVideoSink</span><span class="chip">GlSink</span><span class="chip">CudaGlSink</span><span class="chip">WgpuPresentSink</span></div>
                 </div>
                 <span class="feature-tag tag-gpu">GPU</span>
             </div>
             <div class="feature-card">
                 <span class="f-icon">&#129504;</span>
                 <h3>Inference</h3>
-                <p class="f-lead">Preprocess, run the model, and postprocess without the pixels leaving the GPU. The same path runs on Android. On a microcontroller, a small int8 model runs with no heap.</p>
+                <p class="f-lead">Run ONNX Runtime, Burn, or ExecuTorch models, then add detections or masks to each frame. Supported GPU paths keep tensors on the device, and static pipelines run small int8 models on MCUs.</p>
                 <div class="chip-group">
                     <span class="chip-label">Engines</span>
                     <div class="chip-row"><span class="chip">OrtInference</span><span class="chip">ExecutorchInference</span><span class="chip">BurnInference</span><span class="chip">WgpuInference</span><span class="chip">TensorInference</span><span class="chip">TensorBatcher</span></div>
@@ -951,7 +959,7 @@
             <div class="feature-card">
                 <span class="f-icon">&#128226;</span>
                 <h3>Send</h3>
-                <p class="f-lead">RTP with loss recovery, encrypted RTP (SRTP and DTLS-SRTP), publishing to an RTSP server, WebRTC publishing, and Media over QUIC, all in pure Rust.</p>
+                <p class="f-lead">Publish over RTSP, WebRTC, or Media over QUIC, package HLS, or send MPEG-TS over SRT or RIST. Split a graph across machines using TCP, WebSocket, or WebTransport.</p>
                 <div class="chip-group">
                     <span class="chip-label">RTP</span>
                     <div class="chip-row"><span class="chip">RtpH264Packetizer</span><span class="chip">RtpJitterBuffer</span><span class="chip">UdpSink</span><span class="chip">RtspClientSink</span><span class="chip">SrtpEnc</span><span class="chip">DtlsSrtpEnc</span></div>
@@ -1188,6 +1196,7 @@ g2g-launch <span class="flag">--script</span> build.rhai</div>
                 <h3>Microcontrollers, no heap</h3>
                 <p class="f-lead">The no-heap build links no allocator and cannot panic. CI checks both, along with a flash, RAM, and stack budget, by running the pipeline on an emulated Cortex-M.</p>
                 <p class="f-lead">Capture runs off interrupts and DMA. A supervisor handles peripheral faults and only feeds the watchdog while frames are actually moving. RTP receive with a jitter buffer works without a heap too. For certified products there is a safety case, and CI checks that every proof it cites still exists.</p>
+                <p class="f-lead">The ESP32-S3 camera demo timestamps frames at capture, pixelates detected faces on the board, and can record the host preview as H.264 in MPEG-TS. <a href="https://github.com/Glass2GlassHQ/glass2glass/blob/master/examples/g2g-esp32s3/README.md">ESP32-S3 demo</a></p>
                 <div class="chip-group">
                     <span class="chip-label">Peripherals (g2g-mcu)</span>
                     <div class="chip-row"><span class="chip">SpiDisplaySink</span><span class="chip">GrabberSrc</span><span class="chip">PcmSink</span><span class="chip">Sht3xSrc</span><span class="chip">UartSink</span><span class="chip">G711Enc</span><span class="chip">HwH264Enc</span><span class="chip">RtpSink</span><span class="chip">RtpSrc</span><span class="chip">JitterBuffer</span></div>
@@ -1308,11 +1317,13 @@ g2g-launch <span class="flag">--script</span> build.rhai</div>
 <section id="quickstart">
     <div class="section-inner">
         <span class="section-label">Quickstart</span>
-        <h2 class="section-title">Six lines from clone to live pixels.</h2>
+        <h2 class="section-title">Quick-start pipelines</h2>
         <p class="section-desc">
-            Pick a pipeline shape, enable the right cargo features, and run.
-            Step-by-step recipes for every shape (RTSP, NVDEC, KMS, VAAPI, ML) are in the
-            <a href="https://github.com/Glass2GlassHQ/glass2glass#running-smoke-tests" style="color: var(--accent);">README</a>.
+            Try the launcher recipes below with a short <code>clip.mp4</code> containing
+            H.264 video and AAC audio. Substitute your camera's H.264 RTSP URL for
+            the recording example. For object detection, run from a checkout with
+            the model and FFmpeg dependencies described in the
+            <a href="https://github.com/Glass2GlassHQ/glass2glass/blob/master/README.md#detect-objects-with-onnx-runtime">ML quick start</a>.
         </p>
         <p class="section-desc">
             To try it without Rust, download <code>g2g-launch</code> for Linux, macOS or Windows from the
@@ -1322,8 +1333,50 @@ g2g-launch <span class="flag">--script</span> build.rhai</div>
         <p class="section-desc">
             The release page also has <code>.deb</code> and <code>.rpm</code> packages for Linux and an <code>.msi</code> installer for Windows,
             and <code>brew install Glass2GlassHQ/tap/glass2glass</code> installs it on macOS.
+            <a href="https://github.com/Glass2GlassHQ/glass2glass/blob/master/docs/getting-started.md">Installation and build features</a>
         </p>
 
+        <div class="code-block">
+            <div class="tab-row">
+                <button class="tab-btn active" data-tab="cli-play">Play a clip</button>
+                <button class="tab-btn" data-tab="cli-wav">Extract WAV</button>
+                <button class="tab-btn" data-tab="cli-png">Thumbnails</button>
+                <button class="tab-btn" data-tab="cli-rtsp">Record RTSP</button>
+                <button class="tab-btn" data-tab="cli-webm">WebM preview</button>
+                <button class="tab-btn" data-tab="cli-hls">Package HLS</button>
+                <button class="tab-btn" data-tab="cli-ml">Object detection</button>
+            </div>
+            <div class="tab-body">
+                <div class="tab-panel active" id="cli-play"><pre>g2g-launch 'playbin uri=file://clip.mp4'</pre></div>
+                <div class="tab-panel" id="cli-wav"><pre>g2g-launch 'filesrc location=clip.mp4 ! qtdemux stream=aac ! aacparse
+  ! ffmpegaudiodec ! audioconvert ! wavenc ! filesink location=audio.wav'</pre></div>
+                <div class="tab-panel" id="cli-png"><pre>g2g-launch 'filesrc location=clip.mp4 ! decodebin ! videorate drop-only=true
+  ! video/x-raw,framerate=1/1 ! videoconvertscale ! video/x-raw,width=320,height=180
+  ! pngenc ! multifilesink location=thumb-%03d.png'</pre></div>
+                <div class="tab-panel" id="cli-rtsp"><pre>g2g-launch 'rtspsrc location=rtsp://camera.example/stream num-buffers=120
+  ! h264parse ! mp4mux ! filesink location=camera.mp4'</pre></div>
+                <div class="tab-panel" id="cli-webm"><pre>g2g-launch 'uridecodebin uri=file://clip.mp4 name=d
+  d.video_0 ! videoconvertscale ! video/x-raw,width=640,height=360
+    ! vpxenc codec=vp9 ! m.video_0
+  d.audio_0 ! audioresample ! audioconvert ! audio/x-raw,format=S16LE,rate=48000,channels=2
+    ! opusenc ! m.audio_0
+  webmmux name=m ! filesink location=preview.webm'</pre></div>
+                <div class="tab-panel" id="cli-hls"><pre>g2g-launch 'filesrc location=clip.mp4 ! qtdemux name=d
+  d.video_0 ! h264parse ! m.video_0
+  d.audio_0 ! aacparse ! m.audio_0
+  mpegtsmux name=m ! hlssink target-duration=2 playlist-length=0 max-files=0
+    location=segment-%05d.ts playlist-location=clip.m3u8'</pre></div>
+                <div class="tab-panel" id="cli-ml"><pre>cargo run --release -p g2g-ml --example ml_launch \
+  --features ml-launch,ort,g2g-plugins/ffmpeg,g2g-plugins/analytics-json -- \
+  'filesrc location=clip.mp4 ! decodebin ! videoconvertscale
+    ! video/x-raw,format=RGBA,width=640,height=640
+    ! ortinfer model=detector.onnx execution-provider=cpu attach-tensor=true
+    ! detectionpostprocess conf-threshold=0.3
+    ! metasink location=detections.jsonl'</pre></div>
+            </div>
+        </div>
+
+        <h3 style="margin-bottom: 16px;">Rust API examples</h3>
         <div class="code-block">
             <div class="tab-row">
                 <button class="tab-btn active" data-tab="rtsp-wayland">RTSP &rarr; Wayland</button>
@@ -1502,6 +1555,30 @@ _ = <span class="kw">try</span> pipeline.<span class="fn">wait</span>()</pre></d
     </div>
 </section>
 
+<section id="developer-tools">
+    <div class="section-inner">
+        <h2 class="section-title">Developer tools</h2>
+        <div class="features-grid">
+            <div class="feature-card">
+                <h3>Watch a live pipeline</h3>
+                <p class="f-lead">Use <code>g2g-launch --tui</code> for the graph, stage timings, queue fill, and drops. Open a browser dashboard with <code>--observe 8787</code>.</p>
+            </div>
+            <div class="feature-card">
+                <h3>Complete and diagnose commands</h3>
+                <p class="f-lead">Bash completes element names and properties. Caps errors show the conflicting fields, and missing-element errors identify the Cargo feature when one applies.</p>
+            </div>
+            <div class="feature-card">
+                <h3>Inspect, trace, and replay</h3>
+                <p class="f-lead">Inspect pad caps and properties with <code>g2g-inspect</code>, export the graph with <code>--dot</code>, and find memory transfers with <code>--copy-plan</code>. Save a Perfetto trace or capture packets with <code>--record-on-error</code>.</p>
+            </div>
+        </div>
+        <p class="section-desc" style="margin-top: 24px; margin-bottom: 0;">
+            <code>cargo xtask test --here</code> selects tests for your host. <code>g2g-mcp</code> gives MCP clients inspection and pipeline controls.
+            <a href="https://github.com/Glass2GlassHQ/glass2glass/blob/master/DEVTOOLS.md">Tool setup and examples</a>
+        </p>
+    </div>
+</section>
+
 <!-- ═══ STATUS ═══ -->
 <section id="status">
     <div class="section-inner">
@@ -1527,11 +1604,11 @@ _ = <span class="kw">try</span> pipeline.<span class="fn">wait</span>()</pre></d
 <section class="cta-section">
     <div class="cta-content">
         <h2>Start building <em style="color: var(--accent); font-style: normal;">glass to glass</em>.</h2>
-        <p>The README has the full story. The design doc has the reasoning.</p>
+        <p>Read the guide for architecture, practical pipelines, codecs, remote desktop, GPU support, and ML.</p>
         <div class="cta-actions">
-            <a href="https://github.com/Glass2GlassHQ/glass2glass" class="btn btn-accent">Clone on GitHub</a>
-            <a href="https://github.com/Glass2GlassHQ/glass2glass/blob/master/README.md" class="btn btn-outline">README</a>
-            <a href="https://github.com/Glass2GlassHQ/glass2glass/blob/master/design/README.md" class="btn btn-outline">Design</a>
+            <a href="https://github.com/Glass2GlassHQ/glass2glass/blob/master/docs/guide.md" class="btn btn-accent">Read the g2g guide</a>
+            <a href="https://github.com/Glass2GlassHQ/glass2glass/blob/master/README.md#quick-start" class="btn btn-outline">README quick start</a>
+            <a href="elements.html" class="btn btn-outline">Element reference</a>
         </div>
     </div>
 </section>

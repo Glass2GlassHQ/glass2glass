@@ -14,10 +14,9 @@ Start with the [g2g guide](guide.md) for a short tour of the framework.
 This directory is the source for the project's GitHub Pages site at
 <https://glass2glasshq.github.io/glass2glass/>.
 
-To publish: in the repo settings, set **Pages → Source = Deploy from a
-branch**, pick `master`, and select **/docs** as the
-folder. GitHub will serve `docs/index.html` at the site root within a
-minute or two.
+The [Pages workflow](../.github/workflows/pages.yml) publishes this directory
+when documentation changes land on `master`. The repository's Pages source
+is set to **GitHub Actions**.
 
 The site serves a static `index.html` and the generated `elements.html`
 reference, with no Jekyll build step.
