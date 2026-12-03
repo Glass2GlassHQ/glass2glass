@@ -667,12 +667,21 @@ event per local set with the platform as the point and the frame center as a
 `<sensor>` cone. With `spi=true` it also emits the ST 0805.1 Sensor Point of
 Interest event, `b-m-p-s-p-i` at the target location or frame center, linked to
 the platform track by `<link relation="p-p">`, following jmisb's `KlvToCot`
-conventions. CoT `hae` is the ellipsoid height (tag 104, then 75) and falls back
-to the MSL altitude (tag 15) when the set carries neither, and the frame center
-uses tag 78 before tag 25 the same way. The SPI `ce` / `le` at a target location
-are tags 45 / 46 scaled from 90% bounds to one standard deviation (divided by
-2.146 and 1.645, as jmisb does). The cone carries no `elevation`, since tag 19 is
-measured from the platform plane and CoT expects it from level.
+conventions. CoT `hae` is the ellipsoid height (tag 104, then 75). When the set
+carries neither, the MSL altitude (tag 15) plus the EGM96 geoid height is used,
+and the frame center takes tag 78 before tag 25 the same way. The target location
+(tag 42) has no ellipsoid tag, so it always takes the geoid correction. The SPI
+`ce` / `le` at a target location are tags 45 / 46 scaled from 90% bounds to one
+standard deviation (divided by 2.146 and 1.645, as jmisb does). The cone carries
+no `elevation` or `roll`, since tags 19 and 20 are measured from the platform and
+CoT expects them from level.
+
+The geoid heights are `g2g-plugins/src/egm96_1deg.bin`, NGA's EGM96 grid sampled
+every whole degree (130 KB) and interpolated bilinearly. That is within 0.86 m of
+the full 15 minute grid at 95% of points and 1.85 m at 99%, with a 13.7 m worst
+case over steep trenches. To rebuild it, take `egm96.dat` from jmisb's
+`elevation/geoid` resources and run
+`python3 tools/gen-egm96-grid.py egm96.dat g2g-plugins/src/egm96_1deg.bin`.
 
 ### st2022fec
 

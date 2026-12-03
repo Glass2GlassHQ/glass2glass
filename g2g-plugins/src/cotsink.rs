@@ -77,6 +77,37 @@ impl Default for CotOptions<'_> {
     }
 }
 
+// NGA EGM96 geoid heights sampled every whole degree from jmisb's 15 minute
+// grid: big-endian i16 centimetres, rows from 90N to 90S, columns east from 0E.
+static EGM96_1DEG: &[u8] = include_bytes!("egm96_1deg.bin");
+const EGM96_COLUMNS: usize = 360;
+const EGM96_LAST_ROW: usize = 180;
+
+fn egm96_geoid_height_m(lat_deg: f64, lon_deg: f64) -> f64 {
+    let at = |row: usize, column: usize| {
+        let i = 2 * (row * EGM96_COLUMNS + column % EGM96_COLUMNS);
+        i16::from_be_bytes([EGM96_1DEG[i], EGM96_1DEG[i + 1]]) as f64 / 100.0
+    };
+    let south = 90.0 - lat_deg;
+    let east = wrap_to_360(lon_deg);
+    let (row, column) = (south as usize, east as usize);
+    let (row_fraction, column_fraction) = (south - row as f64, east - column as f64);
+    let next_row = (row + 1).min(EGM96_LAST_ROW);
+    let upper = at(row, column) * (1.0 - column_fraction) + at(row, column + 1) * column_fraction;
+    let lower =
+        at(next_row, column) * (1.0 - column_fraction) + at(next_row, column + 1) * column_fraction;
+    upper * (1.0 - row_fraction) + lower * row_fraction
+}
+
+fn wrap_to_360(degrees: f64) -> f64 {
+    // `%` keeps the sign of the dividend and `f64::rem_euclid` is std-only,
+    // so fold the negative case by hand to stay on the no_std baseline.
+    match degrees % 360.0 {
+        r if r < 0.0 => r + 360.0,
+        r => r,
+    }
+}
+
 /// Build the CoT event for one ST 0601 local set: the platform position as the
 /// event `<point>`, the sensor pointing geometry as the `<detail><sensor>` cone
 /// (ATAK draws it from azimuth + fov + range), and the frame center in
@@ -91,14 +122,15 @@ pub fn cot_event(ls: &UasDatalink, opts: CotOptions<'_>) -> Option<String> {
     let stale_us = time_us.saturating_add((opts.stale_secs as u64).saturating_mul(1_000_000));
     let time = iso8601_utc_us(time_us);
 
-    // ST 0601 tag 15 is altitude above mean sea level, CoT hae is above the
-    // WGS-84 ellipsoid: they differ by the local geoid undulation (tens of
-    // meters). No geoid model here, so the MSL value is passed through when
-    // the set has no ellipsoid height.
+    // CoT hae is above the WGS-84 ellipsoid, as are tags 104 and 75. Tag 15
+    // is above mean sea level, which differs by the geoid height (tens of
+    // meters).
     let hae = ls
         .sensor_hae_extended_m
         .or(ls.sensor_hae_m)
-        .or(ls.sensor_alt_m)
+        .or(ls
+            .sensor_alt_m
+            .map(|msl| msl + egm96_geoid_height_m(lat, lon)))
         .map_or_else(|| String::from(UNKNOWN), |v| format!("{v:.1}"));
 
     let mut detail = String::new();
@@ -154,22 +186,22 @@ pub fn cot_spi_event(ls: &UasDatalink, opts: CotOptions<'_>) -> Option<String> {
             |v| format!("{:.1}", v / standard_deviations),
         )
     };
-    let (lat, lon, alt, ce, le) = match (ls.target_lat_deg, ls.target_lon_deg, ls.target_alt_m) {
-        (Some(lat), Some(lon), Some(alt)) => (
+    let (lat, lon, hae, ce, le) = match (ls.target_lat_deg, ls.target_lon_deg, ls.target_alt_m) {
+        (Some(lat), Some(lon), Some(msl)) => (
             lat,
             lon,
-            alt,
+            msl + egm96_geoid_height_m(lat, lon),
             one_sigma(ls.target_error_ce90_m, CE90_STANDARD_DEVIATIONS),
             one_sigma(ls.target_error_le90_m, LE90_STANDARD_DEVIATIONS),
         ),
         // Tags 45 / 46 describe the target location, not the frame center.
-        _ => (
-            ls.frame_center_lat_deg?,
-            ls.frame_center_lon_deg?,
-            ls.frame_center_hae_m.or(ls.frame_center_alt_m)?,
-            String::from(UNKNOWN),
-            String::from(UNKNOWN),
-        ),
+        _ => {
+            let (lat, lon) = (ls.frame_center_lat_deg?, ls.frame_center_lon_deg?);
+            let hae = ls.frame_center_hae_m.or(ls
+                .frame_center_alt_m
+                .map(|msl| msl + egm96_geoid_height_m(lat, lon)))?;
+            (lat, lon, hae, String::from(UNKNOWN), String::from(UNKNOWN))
+        }
     };
     let stale_us = time_us.saturating_add((opts.stale_secs as u64).saturating_mul(1_000_000));
     let time = iso8601_utc_us(time_us);
@@ -181,7 +213,7 @@ pub fn cot_spi_event(ls: &UasDatalink, opts: CotOptions<'_>) -> Option<String> {
         "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n\
          <event version=\"{COT_VERSION}\" uid=\"{uid}_{sensor}\" type=\"b-m-p-s-p-i\" \
          time=\"{time}\" start=\"{time}\" stale=\"{stale}\" how=\"m-p\">\
-         <point lat=\"{lat:.6}\" lon=\"{lon:.6}\" hae=\"{alt:.1}\" ce=\"{ce}\" le=\"{le}\"/>\
+         <point lat=\"{lat:.6}\" lon=\"{lon:.6}\" hae=\"{hae:.1}\" ce=\"{ce}\" le=\"{le}\"/>\
          <detail><link relation=\"p-p\" type=\"{cot_type}\" uid=\"{uid}\"/></detail></event>",
         uid = xml_escape(&platform_uid),
         sensor = xml_escape(sensor),
@@ -210,12 +242,7 @@ fn sensor_detail(ls: &UasDatalink) -> String {
     // Schema azimuth is with respect to true north; ST 0601 tag 18 is relative
     // to the platform nose, so it only becomes a true bearing with tag 5.
     if let (Some(heading), Some(rel_az)) = (ls.heading_deg, ls.rel_azimuth_deg) {
-        // `%` keeps the sign of the dividend and `f64::rem_euclid` is std-only,
-        // so fold the negative case by hand to stay on the no_std baseline.
-        let az = match (heading + rel_az) % 360.0 {
-            r if r < 0.0 => r + 360.0,
-            r => r,
-        };
+        let az = wrap_to_360(heading + rel_az);
         attrs.push_str(&format!(" azimuth=\"{az:.1}\""));
     }
     if let Some(fov) = ls.hfov_deg {
@@ -226,11 +253,6 @@ fn sensor_detail(ls: &UasDatalink) -> String {
     }
     if let Some(range) = ls.slant_range_m {
         attrs.push_str(&format!(" range=\"{range:.1}\""));
-    }
-    // Tag 20 spans 0..360, the schema's roll is (-180, 180].
-    if let Some(roll) = ls.rel_roll_deg {
-        let roll = if roll > 180.0 { roll - 360.0 } else { roll };
-        attrs.push_str(&format!(" roll=\"{roll:.1}\""));
     }
     if attrs.is_empty() {
         return String::new();
@@ -732,22 +754,19 @@ mod tests {
     }
 
     /// The sensor cone is a true bearing (ST 0601 azimuth is relative to the
-    /// nose) and the roll is folded into the schema's (-180, 180].
+    /// nose).
     #[test]
-    fn sensor_cone_is_true_bearing_with_folded_roll() {
+    fn sensor_cone_azimuth_is_a_true_bearing() {
         let ls = UasDatalink {
             heading_deg: Some(350.0),
             rel_azimuth_deg: Some(30.0),
-            rel_roll_deg: Some(358.2),
             hfov_deg: Some(54.9),
             slant_range_m: Some(68_591.0),
             ..minimal()
         };
         let event = cot_event(&ls, CotOptions::default()).expect("event");
         assert!(
-            event.contains(
-                "<sensor azimuth=\"20.0\" fov=\"54.9\" range=\"68591.0\" roll=\"-1.8\"/>"
-            ),
+            event.contains("<sensor azimuth=\"20.0\" fov=\"54.9\" range=\"68591.0\"/>"),
             "{event}"
         );
         // Without a heading there is no true bearing, so azimuth is omitted.
@@ -819,31 +838,52 @@ mod tests {
             frame_center_hae_m: Some(30.4),
             ..msl_only.clone()
         };
-        let hae = |v: Option<f64>| format!("hae=\"{:.1}\"", v.expect("height"));
-        type Height = fn(&UasDatalink) -> Option<f64>;
-        let cases: [(&UasDatalink, Height, Height); 2] = [
-            (
-                &with_hae,
-                |ls: &UasDatalink| ls.sensor_hae_extended_m,
-                |ls: &UasDatalink| ls.frame_center_hae_m,
-            ),
-            (
-                &msl_only,
-                |ls: &UasDatalink| ls.sensor_alt_m,
-                |ls: &UasDatalink| ls.frame_center_alt_m,
-            ),
-        ];
-        for (ls, sensor_height, frame_center_height) in cases {
-            let parsed = UasDatalink::parse(&ls.encode()).expect("local set");
-            let opts = CotOptions::default();
-            let platform = cot_event(&parsed, opts).expect("event");
-            assert!(
-                platform.contains(&hae(sensor_height(&parsed))),
-                "{platform}"
-            );
-            let spi = cot_spi_event(&parsed, opts).expect("spi event");
-            assert!(spi.contains(&hae(frame_center_height(&parsed))), "{spi}");
+        let opts = CotOptions::default();
+        let hae = |v: f64| format!("hae=\"{v:.1}\"");
+
+        let ls = UasDatalink::parse(&with_hae.encode()).expect("local set");
+        let platform = cot_event(&ls, opts).expect("event");
+        assert!(
+            platform.contains(&hae(ls.sensor_hae_extended_m.expect("tag 104"))),
+            "{platform}"
+        );
+        let spi = cot_spi_event(&ls, opts).expect("spi event");
+        assert!(
+            spi.contains(&hae(ls.frame_center_hae_m.expect("tag 78"))),
+            "{spi}"
+        );
+
+        let ls = UasDatalink::parse(&msl_only.encode()).expect("local set");
+        let (lat, lon) = (
+            ls.sensor_lat_deg.expect("lat"),
+            ls.sensor_lon_deg.expect("lon"),
+        );
+        let sensor_hae = ls.sensor_alt_m.expect("tag 15") + egm96_geoid_height_m(lat, lon);
+        let platform = cot_event(&ls, opts).expect("event");
+        assert!(platform.contains(&hae(sensor_hae)), "{platform}");
+        let (lat, lon) = (
+            ls.frame_center_lat_deg.expect("lat"),
+            ls.frame_center_lon_deg.expect("lon"),
+        );
+        let frame_center_hae =
+            ls.frame_center_alt_m.expect("tag 25") + egm96_geoid_height_m(lat, lon);
+        let spi = cot_spi_event(&ls, opts).expect("spi event");
+        assert!(spi.contains(&hae(frame_center_hae)), "{spi}");
+    }
+
+    // NGA's EGM96 interpolation check points; one degree bilinear stays within
+    // 0.25 m of them.
+    #[test]
+    fn geoid_height_matches_the_nga_check_points() {
+        for (lat, lon, want) in [
+            (38.628155, -90.220845, -31.628),
+            (-14.621217, 305.021114, -2.969),
+            (46.874319, 102.448729, -43.575),
+        ] {
+            let got = egm96_geoid_height_m(lat, lon);
+            assert!((got - want).abs() < 0.25, "{lat},{lon}: {got} vs {want}");
         }
+        assert!((egm96_geoid_height_m(-90.0, 0.0) - -29.53).abs() < 0.01);
     }
 
     #[test]

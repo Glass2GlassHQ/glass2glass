@@ -6,6 +6,7 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M2699: `cotsink` converts MSL heights to ellipsoid heights with EGM96 and drops cone roll.
 - M2698: `cotsink` sets SPI ce/le from ST 0601 tags 45/46 and drops cone elevation.
 - M2697: `cotsink` fills CoT hae from the ST 0601 ellipsoid height tags when present.
 - M2696: the GitHub Pages site adds current quick-start pipelines and feature highlights.

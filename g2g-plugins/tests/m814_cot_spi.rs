@@ -41,7 +41,7 @@ fn known_local_set_builds_the_expected_spi_event() {
             " time=\"2023-11-14T22:13:20.123456Z\"",
             " start=\"2023-11-14T22:13:20.123456Z\"",
             " stale=\"2023-11-14T22:13:30.123456Z\" how=\"m-p\">",
-            "<point lat=\"60.200000\" lon=\"24.900000\" hae=\"15.5\"",
+            "<point lat=\"60.200000\" lon=\"24.900000\" hae=\"33.4\"",
             " ce=\"9999999.0\" le=\"9999999.0\"/>",
             "<detail><link relation=\"p-p\" type=\"a-f-A-M-F-Q\"",
             " uid=\"Predator_Mission 12\"/></detail></event>",
@@ -58,7 +58,7 @@ fn fallbacks_match_the_st0805_conventions() {
     let mut ls = sample();
     ls.target_alt_m = None;
     let event = cot_spi_event(&ls, CotOptions::default()).expect("event");
-    assert!(event.contains("lat=\"60.180000\" lon=\"24.840000\" hae=\"12.0\""));
+    assert!(event.contains("lat=\"60.180000\" lon=\"24.840000\" hae=\"30.0\""));
 
     // Neither point complete: no event.
     ls.frame_center_alt_m = None;
@@ -93,7 +93,10 @@ fn target_error_estimates_become_one_sigma_ce_and_le() {
         ..ls
     };
     let event = cot_spi_event(&frame_center, CotOptions::default()).expect("event");
-    assert!(event.contains("ce=\"9999999.0\" le=\"9999999.0\""), "{event}");
+    assert!(
+        event.contains("ce=\"9999999.0\" le=\"9999999.0\""),
+        "{event}"
+    );
 }
 
 #[cfg(feature = "udp-egress")]
