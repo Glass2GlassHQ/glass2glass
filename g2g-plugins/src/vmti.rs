@@ -1093,6 +1093,37 @@ mod tests {
     }
 
     #[test]
+    fn imapb_matches_the_st1201_vectors() {
+        let vectors: Vec<serde_json::Value> =
+            serde_json::from_str(include_str!("../tests/fixtures/st1201tests.json"))
+                .expect("vector json");
+        assert_eq!(vectors.len(), 2128);
+        for vector in &vectors {
+            let field = |name: &str| vector[name].as_f64().expect(name);
+            let length = vector["L"].as_u64().expect("L") as usize;
+            let mapping = Imapb::new(field("a"), field("b"), length);
+            let hex = vector["forwardResultHex"].as_str().expect("hex");
+            let digits = hex.trim_start_matches("0x");
+            let bytes: Vec<u8> = (0..digits.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&digits[i..i + 2], 16).expect("hex digit"))
+                .collect();
+            // ST 1201 special values (infinities, NaNs) have no f64 on this codec.
+            let Some(x) = vector["x"].as_f64() else {
+                assert_eq!(mapping.decode(&bytes), None, "{vector}");
+                continue;
+            };
+            assert_eq!(mapping.encode(x), bytes, "{vector}");
+            let decoded = mapping.decode(&bytes).expect("decoded");
+            let reverse = field("reverseResult");
+            assert!(
+                (decoded - reverse).abs() <= 1e-12 * reverse.abs().max(1.0),
+                "{vector}: {decoded}"
+            );
+        }
+    }
+
+    #[test]
     fn version_below_4_reads_the_plain_integer_forms() {
         let ls = VmtiLocalSet::parse(&set_with_version(3)).expect("version 3 set");
         let hfov = ls.hfov_deg.expect("hfov");
