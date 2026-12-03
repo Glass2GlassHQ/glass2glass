@@ -646,7 +646,10 @@ carries no unit header, so resync waits for the next marker.
 or checksum and carrying both when standalone. It decodes the VTarget series
 with ST 1201 IMAPB scaling along with each target's nested VMask as a pixel
 polygon or run-length mask, VObject ontology class, VTracker track id, life
-cycle, velocity and acceleration packs, and VChip image chip.
+cycle, velocity and acceleration packs, and VChip image chip. A set whose
+version tag is below 4 is read with the ST 0903.3 plain integer forms instead of
+IMAPB, chosen once per set as `VmtiFloatEncoding`. The encoder always writes
+version 5.
 `vmti_from_analytics` turns a frame's `AnalyticsMeta` detections into VTargets,
 a tracked detection carrying its `object_id` as the target id, so an
 in-pipeline detector emits standards-compliant VMTI.

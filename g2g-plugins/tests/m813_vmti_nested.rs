@@ -9,7 +9,9 @@
 //! VObjectLSTest, VelocityTest, TrackIdTest, VChipLSTest), so parse and
 //! encode are checked against an independent implementation, byte for byte.
 
-use g2g_plugins::vmti::{EnuVector, VChip, VMask, VObject, VTarget, VTracker, VmtiLocalSet};
+use g2g_plugins::vmti::{
+    EnuVector, VChip, VMask, VObject, VTarget, VTracker, VmtiFloatEncoding, VmtiLocalSet,
+};
 
 /// jmisb VMaskLSTest: a three-vertex pixel polygon and a three-run bit mask.
 #[test]
@@ -62,7 +64,7 @@ fn vtracker_matches_jmisb_vectors() {
     ]);
     bytes.extend_from_slice(&[0x0C, 1, 0x03]);
 
-    let tracker = VTracker::parse(&bytes).expect("jmisb vectors parse");
+    let tracker = VTracker::parse(&bytes, VmtiFloatEncoding::Imapb).expect("jmisb vectors parse");
     assert_eq!(tracker.track_id, Some(track_id));
     let velocity = tracker.velocity.as_ref().expect("velocity decoded");
     assert!((velocity.east - 300.0).abs() < 0.1);

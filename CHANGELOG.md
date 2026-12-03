@@ -6,6 +6,7 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M2701: `vmti` reads the pre-version 4 integer encodings for sets older than ST 0903.4.
 - M2700: `cotsink` SPI links to the platform event uid and the cone carries the sensor model.
 - M2699: `cotsink` converts MSL heights to ellipsoid heights with EGM96 and drops cone roll.
 - M2698: `cotsink` sets SPI ce/le from ST 0601 tags 45/46 and drops cone elevation.

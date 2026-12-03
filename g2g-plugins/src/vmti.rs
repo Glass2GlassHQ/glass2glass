@@ -14,8 +14,8 @@
 //! left, row major, `column + (row - 1) * frame_width`.
 //!
 //! Angles and heights use ST 1201 IMAPB, a linear map of a fixed range onto a
-//! fixed-width integer, so the encodings are the current (ST 0903.4 and later)
-//! ones; the pre-.4 scaled-integer forms are not read.
+//! fixed-width integer, as of ST 0903.4. A set whose version tag is below 4 is
+//! read with the earlier plain integer forms instead.
 //!
 //! With the `analytics` feature, `vmti_from_analytics` turns a frame's
 //! `AnalyticsMeta` detections into a local set, so an in-pipeline detector emits
@@ -153,6 +153,38 @@ impl Imapb {
     }
 }
 
+/// How a VMTI set encodes its angles, heights and locations, chosen by the set's
+/// version tag (4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VmtiFloatEncoding {
+    Imapb,
+    PreVersion4,
+}
+
+impl VmtiFloatEncoding {
+    fn of_version(version: Option<u64>) -> Self {
+        match version {
+            Some(v) if v < 4 => Self::PreVersion4,
+            _ => Self::Imapb,
+        }
+    }
+}
+
+impl Imapb {
+    fn decode_for(&self, encoding: VmtiFloatEncoding, v: &[u8]) -> Option<f64> {
+        match encoding {
+            VmtiFloatEncoding::Imapb => self.decode(v),
+            // ST 0903.3 maps the same range linearly onto an unsigned integer of
+            // the same width, written with leading zero bytes dropped.
+            VmtiFloatEncoding::PreVersion4 => {
+                let d = var_uint(v, self.len)?;
+                let full_scale = (u64::MAX >> (64 - 8 * self.len)) as f64;
+                Some(self.a + d as f64 * (self.b - self.a) / full_scale)
+            }
+        }
+    }
+}
+
 /// VMTI LS tags 11 / 12: horizontal and vertical field of view, degrees.
 fn fov_imap() -> Imapb {
     Imapb::new(0.0, 180.0, 2)
@@ -160,6 +192,18 @@ fn fov_imap() -> Imapb {
 /// VTarget tags 10 / 11: latitude / longitude offset from the frame center.
 fn offset_imap() -> Imapb {
     Imapb::new(-19.2, 19.2, 3)
+}
+fn decode_offset(encoding: VmtiFloatEncoding, v: &[u8]) -> Option<f64> {
+    match encoding {
+        VmtiFloatEncoding::Imapb => offset_imap().decode(v),
+        // ST 0903.3 offsets are a signed 24-bit integer over +-19.2 degrees,
+        // with the most negative value marking an error.
+        VmtiFloatEncoding::PreVersion4 => {
+            let [high, middle, low]: [u8; 3] = v.try_into().ok()?;
+            let d = i32::from_be_bytes([high, middle, low, 0]) >> 8;
+            (d != -(1 << 23)).then(|| d as f64 * 19.2 / ((1 << 23) - 1) as f64)
+        }
+    }
 }
 /// VTarget tag 12 and the location pack's third field: height above the WGS84
 /// ellipsoid, meters.
@@ -205,16 +249,16 @@ pub struct TargetLocation {
 }
 
 impl TargetLocation {
-    fn parse(v: &[u8]) -> Option<Self> {
+    fn parse(v: &[u8], encoding: VmtiFloatEncoding) -> Option<Self> {
         // ST 0903 allows the coordinates alone, plus the sigma group, or plus
         // the sigma and rho groups.
         if !matches!(v.len(), 10 | 16 | 22) {
             return None;
         }
         Some(Self {
-            lat_deg: lat_imap().decode(&v[..4])?,
-            lon_deg: lon_imap().decode(&v[4..8])?,
-            hae_m: hae_imap().decode(&v[8..10])?,
+            lat_deg: lat_imap().decode_for(encoding, &v[..4])?,
+            lon_deg: lon_imap().decode_for(encoding, &v[4..8])?,
+            hae_m: hae_imap().decode_for(encoding, &v[8..10])?,
             accuracy: Vec::from(&v[10..]),
         })
     }
@@ -240,7 +284,7 @@ fn confidence_imap() -> Imapb {
 }
 
 /// A series of length-prefixed location packs (VTracker tags 5 and 9).
-fn parse_location_series(value: &[u8]) -> Option<Vec<TargetLocation>> {
+fn parse_location_series(value: &[u8], encoding: VmtiFloatEncoding) -> Option<Vec<TargetLocation>> {
     let mut out = Vec::new();
     let mut pos = 0usize;
     while pos < value.len() {
@@ -248,6 +292,7 @@ fn parse_location_series(value: &[u8]) -> Option<Vec<TargetLocation>> {
         let start = pos + l_bytes;
         out.push(TargetLocation::parse(
             value.get(start..start.checked_add(len)?)?,
+            encoding,
         )?);
         pos = start + len;
     }
@@ -410,15 +455,15 @@ pub struct EnuVector {
 }
 
 impl EnuVector {
-    fn parse(v: &[u8]) -> Option<Self> {
+    fn parse(v: &[u8], encoding: VmtiFloatEncoding) -> Option<Self> {
         // The components alone, plus the sigma group, or plus sigma and rho.
         if !matches!(v.len(), 6 | 12 | 18) {
             return None;
         }
         Some(Self {
-            east: enu_imap().decode(&v[..2])?,
-            north: enu_imap().decode(&v[2..4])?,
-            up: enu_imap().decode(&v[4..6])?,
+            east: enu_imap().decode_for(encoding, &v[..2])?,
+            north: enu_imap().decode_for(encoding, &v[2..4])?,
+            up: enu_imap().decode_for(encoding, &v[4..6])?,
             accuracy: Vec::from(&v[6..]),
         })
     }
@@ -465,7 +510,7 @@ pub struct VTracker {
 
 impl VTracker {
     /// Parse the nested VTracker body. `None` fails just this set.
-    pub fn parse(body: &[u8]) -> Option<Self> {
+    pub fn parse(body: &[u8], encoding: VmtiFloatEncoding) -> Option<Self> {
         let mut set = Self::default();
         walk_tlv(body, |tag, value| {
             match tag {
@@ -473,13 +518,13 @@ impl VTracker {
                 2 => set.detection_status = u8_one(value),
                 3 => set.start_time_us = value.try_into().ok().map(u64::from_be_bytes),
                 4 => set.end_time_us = value.try_into().ok().map(u64::from_be_bytes),
-                5 => set.boundary = parse_location_series(value)?,
+                5 => set.boundary = parse_location_series(value, encoding)?,
                 6 => set.algorithm = utf8_string(value),
                 7 => set.confidence_pct = u8_one(value),
                 8 => set.num_track_points = var_uint(value, 2).map(|v| v as u32),
-                9 => set.track_history = parse_location_series(value)?,
-                10 => set.velocity = EnuVector::parse(value),
-                11 => set.acceleration = EnuVector::parse(value),
+                9 => set.track_history = parse_location_series(value, encoding)?,
+                10 => set.velocity = EnuVector::parse(value, encoding),
+                11 => set.acceleration = EnuVector::parse(value, encoding),
                 12 => set.algorithm_id = var_uint(value, 3).map(|v| v as u32),
                 _ => {}
             }
@@ -619,7 +664,7 @@ impl VTarget {
     /// Parse one VTarget pack (the id, then TLV items). `None` for any
     /// malformed structure, which fails the whole series rather than reporting
     /// a target at a position we did not read.
-    pub fn parse(pack: &[u8]) -> Option<Self> {
+    pub fn parse(pack: &[u8], encoding: VmtiFloatEncoding) -> Option<Self> {
         let (id, id_bytes) = ber_oid_tag(pack, 0)?;
         let mut target = Self {
             id,
@@ -632,15 +677,15 @@ impl VTarget {
                 3 => target.boundary_bottom_right_pixel = var_uint(value, 6),
                 4 => target.priority = u8_one(value),
                 5 => target.confidence_pct = u8_one(value),
-                10 => target.location_offset_lat_deg = offset_imap().decode(value),
-                11 => target.location_offset_lon_deg = offset_imap().decode(value),
-                12 => target.hae_m = hae_imap().decode(value),
-                17 => target.location = TargetLocation::parse(value),
+                10 => target.location_offset_lat_deg = decode_offset(encoding, value),
+                11 => target.location_offset_lon_deg = decode_offset(encoding, value),
+                12 => target.hae_m = hae_imap().decode_for(encoding, value),
+                17 => target.location = TargetLocation::parse(value, encoding),
                 19 => target.centroid_row = var_uint(value, 4).map(|v| v as u32),
                 20 => target.centroid_col = var_uint(value, 4).map(|v| v as u32),
                 101 => target.vmask = VMask::parse(value),
                 102 => target.vobject = VObject::parse(value),
-                104 => target.vtracker = VTracker::parse(value),
+                104 => target.vtracker = VTracker::parse(value, encoding),
                 105 => target.vchip = VChip::parse(value),
                 _ => {}
             }
@@ -745,6 +790,14 @@ impl VmtiLocalSet {
     /// skipped, leaving the rest of the set. A checksum (tag 1) is ignored
     /// here: it only means something on the standalone packet.
     pub fn parse(body: &[u8]) -> Option<Self> {
+        let mut version = None;
+        walk_tlv(body, |tag, value| {
+            if tag == 4 {
+                version = var_uint(value, 2);
+            }
+            Some(())
+        })?;
+        let encoding = VmtiFloatEncoding::of_version(version);
         let mut ls = Self::default();
         walk_tlv(body, |tag, value| {
             match tag {
@@ -757,10 +810,10 @@ impl VmtiLocalSet {
                 8 => ls.frame_width = var_uint(value, 3).map(|v| v as u32),
                 9 => ls.frame_height = var_uint(value, 3).map(|v| v as u32),
                 10 => ls.source_sensor = utf8_string(value),
-                11 => ls.hfov_deg = fov_imap().decode(value),
-                12 => ls.vfov_deg = fov_imap().decode(value),
+                11 => ls.hfov_deg = fov_imap().decode_for(encoding, value),
+                12 => ls.vfov_deg = fov_imap().decode_for(encoding, value),
                 13 => ls.miis_core_id = MiisCoreId::parse(value),
-                101 => ls.targets = parse_target_series(value)?,
+                101 => ls.targets = parse_target_series(value, encoding)?,
                 _ => {}
             }
             Some(())
@@ -863,14 +916,14 @@ impl VmtiLocalSet {
 /// Parse the VTarget series (VMTI LS tag 101): each pack is preceded by its own
 /// BER length. Every pack is bounds-checked against real bytes before it is
 /// pushed, so a bogus length allocates nothing.
-fn parse_target_series(body: &[u8]) -> Option<Vec<VTarget>> {
+fn parse_target_series(body: &[u8], encoding: VmtiFloatEncoding) -> Option<Vec<VTarget>> {
     let mut targets = Vec::new();
     let mut pos = 0;
     while pos < body.len() {
         let (len, l_bytes) = ber_length(body, pos)?;
         let start = pos.checked_add(l_bytes)?;
         let pack = body.get(start..start.checked_add(len)?)?;
-        targets.push(VTarget::parse(pack)?);
+        targets.push(VTarget::parse(pack, encoding)?);
         pos = start + len;
     }
     Some(targets)
@@ -1023,6 +1076,53 @@ mod tests {
 
     /// The nested body round-trips: every decoded field returns, floats within
     /// one IMAPB quantization step.
+    // jmisb's VTargetSeriesLegacyTest series: target 1 with priority 27, then
+    // target 2 with HAE 0x8C38 (10000 m in the pre-version 4 form), row 872
+    // and column 1137.
+    const PRE_VERSION_4_TARGETS: [u8; 19] = [
+        4, 0x01, 0x04, 0x01, 0x1B, 13, 0x02, 0x0C, 0x02, 0x8C, 0x38, 0x13, 0x02, 0x03, 0x68, 0x14,
+        0x02, 0x04, 0x71,
+    ];
+
+    fn set_with_version(version: u8) -> Vec<u8> {
+        let mut body = Vec::new();
+        push_tlv(&mut body, 4, &[version]);
+        push_tlv(&mut body, 11, &[0xC0, 0x00]);
+        push_tlv(&mut body, 101, &PRE_VERSION_4_TARGETS);
+        body
+    }
+
+    #[test]
+    fn version_below_4_reads_the_plain_integer_forms() {
+        let ls = VmtiLocalSet::parse(&set_with_version(3)).expect("version 3 set");
+        let hfov = ls.hfov_deg.expect("hfov");
+        assert!(
+            (hfov - 0xC000 as f64 * 180.0 / 65535.0).abs() < 1e-9,
+            "{hfov}"
+        );
+        assert_eq!(ls.targets[0].priority, Some(27));
+        let hae = ls.targets[1].hae_m.expect("hae");
+        let hae_step = 19900.0 / 65535.0;
+        assert!((hae - 10000.0).abs() < hae_step, "{hae}");
+        assert_eq!(ls.targets[1].centroid_row, Some(872));
+        assert_eq!(ls.targets[1].centroid_col, Some(1137));
+
+        // The same bytes under version 5 are IMAPB special values.
+        let ls = VmtiLocalSet::parse(&set_with_version(5)).expect("version 5 set");
+        assert_eq!(ls.hfov_deg, None);
+        assert_eq!(ls.targets[1].hae_m, None);
+    }
+
+    #[test]
+    fn pre_version_4_offsets_are_signed_with_an_error_value() {
+        let encoding = VmtiFloatEncoding::PreVersion4;
+        let quarter_scale = decode_offset(encoding, &[0x40, 0x00, 0x00]).expect("offset");
+        assert!((quarter_scale - 0x40_0000 as f64 * 19.2 / 8_388_607.0).abs() < 1e-12);
+        let negative = decode_offset(encoding, &[0xC0, 0x00, 0x00]).expect("offset");
+        assert!((negative + 0x40_0000 as f64 * 19.2 / 8_388_607.0).abs() < 1e-12);
+        assert_eq!(decode_offset(encoding, &[0x80, 0x00, 0x00]), None);
+    }
+
     #[test]
     fn nested_body_round_trip() {
         let ls = sample();
