@@ -254,6 +254,8 @@ pub struct UasDatalink {
     pub target_lon_deg: Option<f64>,
     /// Tag 42: target location elevation, -900..19000 m.
     pub target_alt_m: Option<f64>,
+    pub target_error_ce90_m: Option<f64>,
+    pub target_error_le90_m: Option<f64>,
     /// Tag 48: nested ST 0102 security local set.
     pub security: Option<SecurityLocalSet>,
     /// Tag 65: UAS Datalink LS version number.
@@ -282,6 +284,7 @@ const ALT_OFFSET: f64 = -900.0;
 const SLANT_RANGE_SCALE: f64 = 5_000_000.0 / (u32::MAX as f64);
 const TARGET_WIDTH_SCALE: f64 = 10_000.0 / (u16::MAX as f64);
 const CORNER_OFFSET_SCALE: f64 = 0.075 / (i16::MAX as f64);
+const TARGET_ERROR_SCALE: f64 = 4095.0 / (u16::MAX as f64);
 // jmisb writes three bytes for tag 104, 78 mm resolution.
 const SENSOR_HAE_EXTENDED_LEN: usize = 3;
 
@@ -759,6 +762,8 @@ impl UasDatalink {
                 40 => ls.target_lat_deg = i32_valid(value).map(|v| v as f64 * LAT_SCALE),
                 41 => ls.target_lon_deg = i32_valid(value).map(|v| v as f64 * LON_SCALE),
                 42 => ls.target_alt_m = u16_at(value).map(|v| v as f64 * ALT_SCALE + ALT_OFFSET),
+                45 => ls.target_error_ce90_m = u16_at(value).map(|v| v as f64 * TARGET_ERROR_SCALE),
+                46 => ls.target_error_le90_m = u16_at(value).map(|v| v as f64 * TARGET_ERROR_SCALE),
                 48 => ls.security = SecurityLocalSet::parse(value),
                 65 => ls.version = value.first().copied(),
                 74 => ls.vmti = VmtiLocalSet::parse(value),
@@ -878,6 +883,12 @@ impl UasDatalink {
         }
         if let Some(v) = self.target_alt_m {
             put(42, &scaled_u16(v - ALT_OFFSET, ALT_SCALE));
+        }
+        if let Some(v) = self.target_error_ce90_m {
+            put(45, &scaled_u16(v, TARGET_ERROR_SCALE));
+        }
+        if let Some(v) = self.target_error_le90_m {
+            put(46, &scaled_u16(v, TARGET_ERROR_SCALE));
         }
         if let Some(v) = &self.security {
             put(48, &v.encode_body());
@@ -1010,6 +1021,12 @@ impl UasDatalink {
         }
         if let Some(v) = self.target_alt_m {
             put(alloc::format!("tgt_alt={v:.1}"));
+        }
+        if let Some(v) = self.target_error_ce90_m {
+            put(alloc::format!("tgt_ce90={v:.1}"));
+        }
+        if let Some(v) = self.target_error_le90_m {
+            put(alloc::format!("tgt_le90={v:.1}"));
         }
         if let Some(sec) = &self.security {
             if let Some(c) = sec.classification {
@@ -1232,6 +1249,8 @@ mod tests {
             target_lat_deg: Some(-10.5423),
             target_lon_deg: Some(29.1578),
             target_alt_m: Some(3216.0),
+            target_error_ce90_m: Some(23.5),
+            target_error_le90_m: Some(41.25),
             security: Some(SecurityLocalSet {
                 classification: Some(SecurityClassification::TopSecret),
                 country_coding_method: Some(7),
@@ -1324,6 +1343,16 @@ mod tests {
         close(got.target_lon_deg, ls.target_lon_deg, LON_SCALE);
         close(got.target_alt_m, ls.target_alt_m, ALT_SCALE);
         close(got.sensor_hae_m, ls.sensor_hae_m, ALT_SCALE);
+        close(
+            got.target_error_ce90_m,
+            ls.target_error_ce90_m,
+            TARGET_ERROR_SCALE,
+        );
+        close(
+            got.target_error_le90_m,
+            ls.target_error_le90_m,
+            TARGET_ERROR_SCALE,
+        );
         close(got.frame_center_hae_m, ls.frame_center_hae_m, ALT_SCALE);
         // jmisb documents 78.125 mm resolution for a three-byte tag 104.
         close(

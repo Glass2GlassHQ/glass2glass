@@ -616,7 +616,7 @@ corrupted set is rejected whole.
 The tag table covers the practical ST 0601 core: telemetry angles and positions,
 the identity strings for mission id, platform designation, image source sensor
 and coordinate system, slant range and target width, the four offset corner
-points, target location, the sensor and frame-center heights above the
+points, target location and its CE90 / LE90 error estimates (tags 45, 46), the sensor and frame-center heights above the
 ellipsoid (tags 75, 78 and the IMAPB tag 104), and the nested MISB ST 0102 security local set, tag 48,
 as a typed `SecurityLocalSet` holding the classification enum preserved even for
 unknown codes, the country coding methods and the classifying and object
@@ -669,7 +669,10 @@ Interest event, `b-m-p-s-p-i` at the target location or frame center, linked to
 the platform track by `<link relation="p-p">`, following jmisb's `KlvToCot`
 conventions. CoT `hae` is the ellipsoid height (tag 104, then 75) and falls back
 to the MSL altitude (tag 15) when the set carries neither, and the frame center
-uses tag 78 before tag 25 the same way.
+uses tag 78 before tag 25 the same way. The SPI `ce` / `le` at a target location
+are tags 45 / 46 scaled from 90% bounds to one standard deviation (divided by
+2.146 and 1.645, as jmisb does). The cone carries no `elevation`, since tag 19 is
+measured from the platform plane and CoT expects it from level.
 
 ### st2022fec
 

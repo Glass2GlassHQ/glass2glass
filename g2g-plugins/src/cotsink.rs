@@ -22,8 +22,8 @@ use alloc::string::String;
 use crate::klv::UasDatalink;
 use crate::xmlutil::{iso8601_utc_us, xml_escape};
 
-/// The CoT `<point>` "value unknown" sentinel: `ce` / `le` always (ST 0601
-/// carries no error estimate), and `hae` when the set has no altitude.
+/// The CoT `<point>` "value unknown" sentinel: `ce` / `le` when the point has
+/// no error estimate, and `hae` when the set has no altitude.
 /// pytak's `DEFAULT_COT_VAL = "9999999.0"`, applied to hae / ce / le when the
 /// caller has no value (snstac/pytak `src/pytak/constants.py`, `functions.py`).
 const UNKNOWN: &str = "9999999.0";
@@ -138,18 +138,37 @@ pub fn cot_event(ls: &UasDatalink, opts: CotOptions<'_>) -> Option<String> {
 /// `KlvToCot` (the only ST 0805 implementation verified against): the point is
 /// the target location when the set carries one complete (lat, lon, alt),
 /// else the frame center; the SPI uid is the platform uid plus the sensor
-/// name; `how` is `m-p`; ce / le are the unknown sentinel (ST 0601 error
-/// estimates are not decoded, and jmisb writes the same default without them).
+/// name; `how` is `m-p`; ce / le come from the target error estimates (tags 45
+/// / 46) for a target location point and are the unknown sentinel otherwise.
 ///
 /// `None` when the set has no timestamp or neither point is complete.
 pub fn cot_spi_event(ls: &UasDatalink, opts: CotOptions<'_>) -> Option<String> {
     let time_us = ls.timestamp_us?;
-    let (lat, lon, alt) = match (ls.target_lat_deg, ls.target_lon_deg, ls.target_alt_m) {
-        (Some(lat), Some(lon), Some(alt)) => (lat, lon, alt),
+    // CoT ce / le are one standard deviation, ST 0601 tags 45 / 46 the 90%
+    // radius and interval, which are 2.146 and 1.645 standard deviations.
+    const CE90_STANDARD_DEVIATIONS: f64 = 2.146;
+    const LE90_STANDARD_DEVIATIONS: f64 = 1.645;
+    let one_sigma = |error_m: Option<f64>, standard_deviations: f64| {
+        error_m.map_or_else(
+            || String::from(UNKNOWN),
+            |v| format!("{:.1}", v / standard_deviations),
+        )
+    };
+    let (lat, lon, alt, ce, le) = match (ls.target_lat_deg, ls.target_lon_deg, ls.target_alt_m) {
+        (Some(lat), Some(lon), Some(alt)) => (
+            lat,
+            lon,
+            alt,
+            one_sigma(ls.target_error_ce90_m, CE90_STANDARD_DEVIATIONS),
+            one_sigma(ls.target_error_le90_m, LE90_STANDARD_DEVIATIONS),
+        ),
+        // Tags 45 / 46 describe the target location, not the frame center.
         _ => (
             ls.frame_center_lat_deg?,
             ls.frame_center_lon_deg?,
             ls.frame_center_hae_m.or(ls.frame_center_alt_m)?,
+            String::from(UNKNOWN),
+            String::from(UNKNOWN),
         ),
     };
     let stale_us = time_us.saturating_add((opts.stale_secs as u64).saturating_mul(1_000_000));
@@ -162,7 +181,7 @@ pub fn cot_spi_event(ls: &UasDatalink, opts: CotOptions<'_>) -> Option<String> {
         "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n\
          <event version=\"{COT_VERSION}\" uid=\"{uid}_{sensor}\" type=\"b-m-p-s-p-i\" \
          time=\"{time}\" start=\"{time}\" stale=\"{stale}\" how=\"m-p\">\
-         <point lat=\"{lat:.6}\" lon=\"{lon:.6}\" hae=\"{alt:.1}\" ce=\"{UNKNOWN}\" le=\"{UNKNOWN}\"/>\
+         <point lat=\"{lat:.6}\" lon=\"{lon:.6}\" hae=\"{alt:.1}\" ce=\"{ce}\" le=\"{le}\"/>\
          <detail><link relation=\"p-p\" type=\"{cot_type}\" uid=\"{uid}\"/></detail></event>",
         uid = xml_escape(&platform_uid),
         sensor = xml_escape(sensor),
@@ -207,11 +226,6 @@ fn sensor_detail(ls: &UasDatalink) -> String {
     }
     if let Some(range) = ls.slant_range_m {
         attrs.push_str(&format!(" range=\"{range:.1}\""));
-    }
-    // Tag 19 is elevation relative to the platform plane, the schema's is from
-    // level: equal for level flight, off by the pitch angle otherwise.
-    if let Some(el) = ls.rel_elevation_deg {
-        attrs.push_str(&format!(" elevation=\"{el:.1}\""));
     }
     // Tag 20 spans 0..360, the schema's roll is (-180, 180].
     if let Some(roll) = ls.rel_roll_deg {

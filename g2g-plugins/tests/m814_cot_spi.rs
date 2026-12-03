@@ -78,6 +78,24 @@ fn fallbacks_match_the_st0805_conventions() {
     assert!(event.contains("<link relation=\"p-p\" type=\"a-f-A-M-F-Q\" uid=\"g2g-uas\"/>"));
 }
 
+#[test]
+fn target_error_estimates_become_one_sigma_ce_and_le() {
+    let ls = UasDatalink {
+        target_error_ce90_m: Some(21.46),
+        target_error_le90_m: Some(16.45),
+        ..sample()
+    };
+    let event = cot_spi_event(&ls, CotOptions::default()).expect("event");
+    assert!(event.contains("ce=\"10.0\" le=\"10.0\""), "{event}");
+
+    let frame_center = UasDatalink {
+        target_alt_m: None,
+        ..ls
+    };
+    let event = cot_spi_event(&frame_center, CotOptions::default()).expect("event");
+    assert!(event.contains("ce=\"9999999.0\" le=\"9999999.0\""), "{event}");
+}
+
 #[cfg(feature = "udp-egress")]
 mod sink {
     use super::*;

@@ -6,6 +6,7 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M2698: `cotsink` sets SPI ce/le from ST 0601 tags 45/46 and drops cone elevation.
 - M2697: `cotsink` fills CoT hae from the ST 0601 ellipsoid height tags when present.
 - M2695: the README adds an ONNX object detection pipeline and a developer tools overview.
 - M2694: the README and guide highlight the libmpv-style embeddable player.

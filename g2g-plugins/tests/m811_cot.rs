@@ -63,7 +63,7 @@ fn known_local_set_builds_the_expected_cot_event() {
             "<contact callsign=\"Predator\"/>",
             "<track course=\"87.3\"/>",
             "<sensor azimuth=\"133.6\" fov=\"54.9\" vfov=\"31.2\" range=\"68590.9\"",
-            " elevation=\"-4.9\" roll=\"-1.8\"/>",
+            " roll=\"-1.8\"/>",
             "<remarks>frame-center=60.180000,24.840000 frame-center-alt=12.0m",
             " mission=Mission 12 classification=SECRET</remarks>",
             "</detail></event>",
