@@ -78,8 +78,8 @@ pub(crate) fn push_ber_length(out: &mut Vec<u8>, len: usize) {
 }
 
 /// Write one TLV item: a one-byte tag, BER length, value.
-pub(crate) fn push_tlv(out: &mut Vec<u8>, tag: u8, value: &[u8]) {
-    out.push(tag);
+pub(crate) fn push_tlv(out: &mut Vec<u8>, tag: u32, value: &[u8]) {
+    push_ber_oid(out, tag);
     push_ber_length(out, value.len());
     out.extend_from_slice(value);
 }
@@ -270,6 +270,7 @@ pub struct UasDatalink {
     pub miis_core_id: Option<MiisCoreId>,
     pub sensor_hae_extended_m: Option<f64>,
     pub course_deg: Option<f64>,
+    pub leap_seconds: Option<i32>,
 }
 
 // Fixed-point scale factors from ST 0601: a mapped integer spans the tag's
@@ -348,6 +349,18 @@ fn utf16be_bytes(s: &str) -> Vec<u8> {
 /// A signed 16-bit tag value; `i16::MIN` is the ST 0601 out-of-range indicator.
 fn i16_valid(v: &[u8]) -> Option<i16> {
     Some(i16::from_be_bytes(v.try_into().ok()?)).filter(|&x| x != i16::MIN)
+}
+fn var_i32(v: &[u8]) -> Option<i32> {
+    let [first, ..] = v else {
+        return None;
+    };
+    if v.len() > 4 {
+        return None;
+    }
+    let sign_fill = if first & 0x80 != 0 { 0xFF } else { 0x00 };
+    let mut bytes = [sign_fill; 4];
+    bytes[4 - v.len()..].copy_from_slice(v);
+    Some(i32::from_be_bytes(bytes))
 }
 /// A signed 32-bit tag value; `i32::MIN` is the ST 0601 error indicator.
 fn i32_valid(v: &[u8]) -> Option<i32> {
@@ -453,7 +466,7 @@ impl SecurityLocalSet {
     /// The nested TLV body tag 48 carries, present tags in ascending order.
     fn encode_body(&self) -> Vec<u8> {
         let mut out = Vec::new();
-        let mut put = |tag: u8, value: &[u8]| push_tlv(&mut out, tag, value);
+        let mut put = |tag: u32, value: &[u8]| push_tlv(&mut out, tag, value);
         if let Some(v) = self.classification {
             put(1, &[v.code()]);
         }
@@ -690,6 +703,15 @@ fn st1204_check_value(text: &str) -> u8 {
 }
 
 impl UasDatalink {
+    pub fn utc_us(&self) -> Option<u64> {
+        let misp_us = self.timestamp_us?;
+        // ST 0601 tag 136 is the leap second count to add to tag 2 for UTC.
+        let Some(leap_seconds) = self.leap_seconds else {
+            return Some(misp_us);
+        };
+        misp_us.checked_add_signed(i64::from(leap_seconds) * 1_000_000)
+    }
+
     /// Parse one complete KLV packet (16-byte UAS LS key, BER length, TLV body).
     /// `None` for a wrong key, a malformed / truncated structure, or a checksum
     /// (tag 1) that is absent or does not match: a corrupted set is rejected
@@ -792,6 +814,7 @@ impl UasDatalink {
                     ls.sensor_hae_extended_m = decode_any_length(sensor_hae_extended_imap, value)
                 }
                 112 => ls.course_deg = decode_any_length(course_imap, value),
+                136 => ls.leap_seconds = var_i32(value),
                 _ => {}
             }
             pos = v_start + len;
@@ -818,7 +841,7 @@ impl UasDatalink {
     /// (timestamp first, as ST 0601 mandates), and the trailing checksum (tag 1).
     pub fn encode(&self) -> Vec<u8> {
         let mut body = Vec::new();
-        let mut put = |tag: u8, value: &[u8]| push_tlv(&mut body, tag, value);
+        let mut put = |tag: u32, value: &[u8]| push_tlv(&mut body, tag, value);
         if let Some(v) = self.timestamp_us {
             put(2, &v.to_be_bytes());
         }
@@ -888,7 +911,7 @@ impl UasDatalink {
         }
         for (tag, _, offset) in self.corner_offsets() {
             if let Some(v) = offset {
-                put(tag, &scaled_i16(v, CORNER_OFFSET_SCALE));
+                put(u32::from(tag), &scaled_i16(v, CORNER_OFFSET_SCALE));
             }
         }
         if let Some(v) = self.target_lat_deg {
@@ -938,6 +961,9 @@ impl UasDatalink {
         }
         if let Some(v) = self.course_deg {
             put(112, &course_imap(COURSE_LEN).encode(v));
+        }
+        if let Some(v) = self.leap_seconds {
+            put(136, &v.to_be_bytes());
         }
         // Trailing checksum: tag + length enter the sum, then the value is the
         // sum over everything before it (key + BER length included).
@@ -999,6 +1025,9 @@ impl UasDatalink {
         }
         if let Some(v) = self.course_deg {
             put(alloc::format!("course={v:.1}"));
+        }
+        if let Some(v) = self.leap_seconds {
+            put(alloc::format!("leap_seconds={v}"));
         }
         if let Some(v) = self.ground_speed_mps {
             put(alloc::format!("ground_speed={v}"));
@@ -1288,6 +1317,7 @@ mod tests {
             ground_speed_mps: Some(47),
             call_sign: Some(String::from("VIPER 21")),
             course_deg: Some(93.7),
+            leap_seconds: Some(-18),
             security: Some(SecurityLocalSet {
                 classification: Some(SecurityClassification::TopSecret),
                 country_coding_method: Some(7),
@@ -1384,6 +1414,7 @@ mod tests {
         assert_eq!(got.call_sign, ls.call_sign);
         // Two-byte IMAPB over 0..360 degrees steps by 2^-6 degrees.
         close(got.course_deg, ls.course_deg, 1.0 / 64.0);
+        assert_eq!(got.leap_seconds, ls.leap_seconds);
         close(
             got.target_error_ce90_m,
             ls.target_error_ce90_m,
@@ -1406,6 +1437,27 @@ mod tests {
             let (want, have) = (want.unwrap(), have.unwrap());
             assert!((want - have).abs() <= CORNER_OFFSET_SCALE, "{name}");
         }
+    }
+
+    #[test]
+    fn leap_seconds_are_a_sign_extended_variable_length_int() {
+        assert_eq!(var_i32(&[0xEE]), Some(-18));
+        assert_eq!(var_i32(&[0x12]), Some(18));
+        assert_eq!(var_i32(&[0xFF, 0x00]), Some(-256));
+        assert_eq!(var_i32(&[]), None);
+        assert_eq!(var_i32(&[0; 5]), None);
+
+        let ls = UasDatalink {
+            timestamp_us: Some(1_700_000_018_000_000),
+            leap_seconds: Some(-18),
+            ..Default::default()
+        };
+        assert_eq!(ls.utc_us(), Some(1_700_000_000_000_000));
+        let no_leap_seconds = UasDatalink {
+            leap_seconds: None,
+            ..ls
+        };
+        assert_eq!(no_leap_seconds.utc_us(), Some(1_700_000_018_000_000));
     }
 
     /// A flipped byte fails the checksum, so the whole set is rejected.

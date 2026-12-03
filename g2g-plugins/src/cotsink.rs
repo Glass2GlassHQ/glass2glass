@@ -117,7 +117,7 @@ fn wrap_to_360(degrees: f64) -> f64 {
 /// position or no tag 2 timestamp: CoT requires lat, lon, time, start and stale,
 /// and inventing any of them would put a phantom track on the map.
 pub fn cot_event(ls: &UasDatalink, opts: CotOptions<'_>) -> Option<String> {
-    let time_us = ls.timestamp_us?;
+    let time_us = ls.utc_us()?;
     let (lat, lon) = (ls.sensor_lat_deg?, ls.sensor_lon_deg?);
     let stale_us = time_us.saturating_add((opts.stale_secs as u64).saturating_mul(1_000_000));
     let time = iso8601_utc_us(time_us);
@@ -183,7 +183,7 @@ pub fn cot_event(ls: &UasDatalink, opts: CotOptions<'_>) -> Option<String> {
 ///
 /// `None` when the set has no timestamp or neither point is complete.
 pub fn cot_spi_event(ls: &UasDatalink, opts: CotOptions<'_>) -> Option<String> {
-    let time_us = ls.timestamp_us?;
+    let time_us = ls.utc_us()?;
     // CoT ce / le are one standard deviation, ST 0601 tags 45 / 46 the 90%
     // radius and interval, which are 2.146 and 1.645 standard deviations.
     const CE90_STANDARD_DEVIATIONS: f64 = 2.146;
@@ -918,6 +918,20 @@ mod tests {
         };
         let event = cot_event(&heading_only, CotOptions::default()).expect("event");
         assert!(event.contains("<track course=\"87.3\"/>"), "{event}");
+    }
+
+    #[test]
+    fn event_time_applies_the_leap_seconds_tag() {
+        let ls = UasDatalink {
+            timestamp_us: Some(T + 18_000_000),
+            leap_seconds: Some(-18),
+            ..minimal()
+        };
+        let event = cot_event(&ls, CotOptions::default()).expect("event");
+        assert!(
+            event.contains("time=\"2023-11-14T22:13:20.123456Z\""),
+            "{event}"
+        );
     }
 
     #[test]

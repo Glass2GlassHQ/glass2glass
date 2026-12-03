@@ -698,7 +698,7 @@ impl VTarget {
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::new();
         push_ber_oid(&mut out, self.id.min(MAX_TARGET_ID));
-        let mut put = |tag: u8, value: &[u8]| push_tlv(&mut out, tag, value);
+        let mut put = |tag: u32, value: &[u8]| push_tlv(&mut out, tag, value);
         if let Some(v) = self.centroid_pixel {
             put(1, &var_uint_bytes(v));
         }
@@ -825,7 +825,7 @@ impl VmtiLocalSet {
     /// order, no checksum.
     pub fn encode_body(&self) -> Vec<u8> {
         let mut out = Vec::new();
-        let mut put = |tag: u8, value: &[u8]| push_tlv(&mut out, tag, value);
+        let mut put = |tag: u32, value: &[u8]| push_tlv(&mut out, tag, value);
         if let Some(v) = self.timestamp_us {
             put(2, &v.to_be_bytes());
         }
