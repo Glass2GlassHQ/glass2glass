@@ -1586,8 +1586,9 @@ _ = <span class="kw">try</span> pipeline.<span class="fn">wait</span>()</pre></d
         <h2 class="section-title">Decoding live streams, around the clock.</h2>
         <p class="section-desc">
             A cloud server runs g2g against live streams all day: our own RTSP, HLS, SRT and
-            WebRTC feeds, and public streams from other sites. A stream counts as up when it
-            decoded a frame in the last minute. Each bar is one day, green when the stream was up
+            WebRTC feeds, and public streams from other sites. The streams take turns, seven at
+            a time for two days each, so every stream gets a two-day run every two weeks. A
+            stream counts as up when it decoded a frame in the last minute. Each bar is one day, green when the stream was up
             at least 99.9 percent of it and amber above 99.
         </p>
         <div class="status-list" id="status-list"></div>
@@ -1667,7 +1668,9 @@ _ = <span class="kw">try</span> pipeline.<span class="fn">wait</span>()</pre></d
         // a canary image built before it reported its launch lines has no launch
         if (pipeline.launch) row.title = pipeline.launch;
         row.append(element('span', 'status-id', pipeline.id));
-        row.append(element('span', 'status-tier', pipeline.tier));
+        // the canary runs one group of rows at a time, an idle row says when its group runs next
+        const tier = pipeline.next_start ? pipeline.tier + ', idle until ' + new Date(pipeline.next_start * 1000).toISOString().slice(0, 16).replace('T', ' ') + ' UTC' : pipeline.tier;
+        row.append(element('span', 'status-tier', tier));
         const days = element('div', 'status-days');
         for (const day of pipeline.daily) {
             const bar = element('span', dayClass(day.uptime));

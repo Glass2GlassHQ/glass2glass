@@ -6,6 +6,7 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M2705: the docs status section shows when an idle canary stream runs next.
 - M2704: `cotsink` converts the ST 0601 timestamp to UTC with the tag 136 leap seconds.
 - M2703: `cotsink` takes track course, ground speed and callsign from ST 0601 tags 112, 56 and 59.
 - M2702: `Imapb` is checked against jmisb's 2128 ST 1201 test vectors.
