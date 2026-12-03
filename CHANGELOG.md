@@ -6,6 +6,7 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M2700: `cotsink` SPI links to the platform event uid and the cone carries the sensor model.
 - M2699: `cotsink` converts MSL heights to ellipsoid heights with EGM96 and drops cone roll.
 - M2698: `cotsink` sets SPI ce/le from ST 0601 tags 45/46 and drops cone elevation.
 - M2697: `cotsink` fills CoT hae from the ST 0601 ellipsoid height tags when present.

@@ -169,8 +169,8 @@ pub fn cot_event(ls: &UasDatalink, opts: CotOptions<'_>) -> Option<String> {
 /// platform track by a `<link relation="p-p">`. The conventions are jmisb's
 /// `KlvToCot` (the only ST 0805 implementation verified against): the point is
 /// the target location when the set carries one complete (lat, lon, alt),
-/// else the frame center; the SPI uid is the platform uid plus the sensor
-/// name; `how` is `m-p`; ce / le come from the target error estimates (tags 45
+/// else the frame center; the SPI uid is the platform event's uid plus the
+/// sensor name; `how` is `m-p`; ce / le come from the target error estimates (tags 45
 /// / 46) for a target location point and are the unknown sentinel otherwise.
 ///
 /// `None` when the set has no timestamp or neither point is complete.
@@ -206,7 +206,6 @@ pub fn cot_spi_event(ls: &UasDatalink, opts: CotOptions<'_>) -> Option<String> {
     let stale_us = time_us.saturating_add((opts.stale_secs as u64).saturating_mul(1_000_000));
     let time = iso8601_utc_us(time_us);
 
-    let platform_uid = platform_uid(ls, opts.uid);
     let sensor = ls.image_source_sensor.as_deref().unwrap_or("UNKNOWN");
 
     Some(format!(
@@ -215,20 +214,11 @@ pub fn cot_spi_event(ls: &UasDatalink, opts: CotOptions<'_>) -> Option<String> {
          time=\"{time}\" start=\"{time}\" stale=\"{stale}\" how=\"m-p\">\
          <point lat=\"{lat:.6}\" lon=\"{lon:.6}\" hae=\"{hae:.1}\" ce=\"{ce}\" le=\"{le}\"/>\
          <detail><link relation=\"p-p\" type=\"{cot_type}\" uid=\"{uid}\"/></detail></event>",
-        uid = xml_escape(&platform_uid),
+        uid = xml_escape(opts.uid),
         sensor = xml_escape(sensor),
         cot_type = xml_escape(opts.cot_type),
         stale = iso8601_utc_us(stale_us),
     ))
-}
-
-/// The platform uid ST 0805 derives: platform designation and mission id
-/// joined by `_` when the set has both, else the sink's configured uid.
-fn platform_uid(ls: &UasDatalink, fallback: &str) -> String {
-    match (&ls.platform_designation, &ls.mission_id) {
-        (Some(platform), Some(mission)) => format!("{platform}_{mission}"),
-        _ => String::from(fallback),
-    }
 }
 
 /// The `<sensor>` cone: where the sensor points and how wide it sees, i.e. the
@@ -244,6 +234,9 @@ fn sensor_detail(ls: &UasDatalink) -> String {
     if let (Some(heading), Some(rel_az)) = (ls.heading_deg, ls.rel_azimuth_deg) {
         let az = wrap_to_360(heading + rel_az);
         attrs.push_str(&format!(" azimuth=\"{az:.1}\""));
+    }
+    if let Some(model) = &ls.image_source_sensor {
+        attrs.push_str(&format!(" model=\"{}\"", xml_escape(model)));
     }
     if let Some(fov) = ls.hfov_deg {
         attrs.push_str(&format!(" fov=\"{fov:.1}\""));
@@ -760,13 +753,16 @@ mod tests {
         let ls = UasDatalink {
             heading_deg: Some(350.0),
             rel_azimuth_deg: Some(30.0),
+            image_source_sensor: Some("EO Nose".to_string()),
             hfov_deg: Some(54.9),
             slant_range_m: Some(68_591.0),
             ..minimal()
         };
         let event = cot_event(&ls, CotOptions::default()).expect("event");
         assert!(
-            event.contains("<sensor azimuth=\"20.0\" fov=\"54.9\" range=\"68591.0\"/>"),
+            event.contains(
+                "<sensor azimuth=\"20.0\" model=\"EO Nose\" fov=\"54.9\" range=\"68591.0\"/>"
+            ),
             "{event}"
         );
         // Without a heading there is no true bearing, so azimuth is omitted.

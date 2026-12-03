@@ -5,9 +5,10 @@
 //! M814: the ST 0805.1 Sensor Point of Interest event. The conventions under
 //! test (the `b-m-p-s-p-i` type, the platform-uid + sensor-name uid, the
 //! `<link relation="p-p">` back to the platform track, `how="m-p"`, target
-//! location preferred over frame center) are jmisb's `KlvToCot`.
+//! location preferred over frame center) are jmisb's `KlvToCot`, except that the
+//! platform uid is the sink's `uid` property in both events.
 
-use g2g_plugins::cotsink::{cot_spi_event, CotOptions};
+use g2g_plugins::cotsink::{cot_event, cot_spi_event, CotOptions};
 use g2g_plugins::klv::UasDatalink;
 
 /// 2023-11-14T22:13:20.123456Z.
@@ -37,21 +38,21 @@ fn known_local_set_builds_the_expected_spi_event() {
         event,
         concat!(
             "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n",
-            "<event version=\"2.0\" uid=\"Predator_Mission 12_EO Nose\" type=\"b-m-p-s-p-i\"",
+            "<event version=\"2.0\" uid=\"g2g-uas_EO Nose\" type=\"b-m-p-s-p-i\"",
             " time=\"2023-11-14T22:13:20.123456Z\"",
             " start=\"2023-11-14T22:13:20.123456Z\"",
             " stale=\"2023-11-14T22:13:30.123456Z\" how=\"m-p\">",
             "<point lat=\"60.200000\" lon=\"24.900000\" hae=\"33.4\"",
             " ce=\"9999999.0\" le=\"9999999.0\"/>",
             "<detail><link relation=\"p-p\" type=\"a-f-A-M-F-Q\"",
-            " uid=\"Predator_Mission 12\"/></detail></event>",
+            " uid=\"g2g-uas\"/></detail></event>",
         )
     );
 }
 
 /// Without a complete target location the point falls back to the frame
-/// center; without either, or without identity strings, the conventions
-/// degrade the way jmisb's do.
+/// center; without either there is no event, and without a sensor name the
+/// uid takes jmisb's "UNKNOWN" suffix.
 #[test]
 fn fallbacks_match_the_st0805_conventions() {
     // Incomplete target location (no altitude): frame center is the point.
@@ -64,7 +65,6 @@ fn fallbacks_match_the_st0805_conventions() {
     ls.frame_center_alt_m = None;
     assert_eq!(cot_spi_event(&ls, CotOptions::default()), None);
 
-    // No designation / mission pair: the configured uid is the platform uid.
     // No sensor name: the jmisb "UNKNOWN" suffix.
     let ls = UasDatalink {
         timestamp_us: Some(T),
@@ -76,6 +76,24 @@ fn fallbacks_match_the_st0805_conventions() {
     let event = cot_spi_event(&ls, CotOptions::default()).expect("event");
     assert!(event.contains("uid=\"g2g-uas_UNKNOWN\""), "{event}");
     assert!(event.contains("<link relation=\"p-p\" type=\"a-f-A-M-F-Q\" uid=\"g2g-uas\"/>"));
+}
+
+#[test]
+fn spi_links_to_the_platform_event_uid() {
+    let mut ls = sample();
+    ls.sensor_lat_deg = Some(60.176822);
+    ls.sensor_lon_deg = Some(24.828835);
+    let opts = CotOptions {
+        uid: "drone-7",
+        ..CotOptions::default()
+    };
+    let platform = cot_event(&ls, opts).expect("platform event");
+    assert!(platform.contains("uid=\"drone-7\""), "{platform}");
+    let spi = cot_spi_event(&ls, opts).expect("spi event");
+    assert!(
+        spi.contains("<link relation=\"p-p\" type=\"a-f-A-M-F-Q\" uid=\"drone-7\"/>"),
+        "{spi}"
+    );
 }
 
 #[test]
@@ -161,7 +179,7 @@ mod sink {
         assert!(events[0].contains("type=\"a-f-A-M-F-Q\""), "{}", events[0]);
         assert!(events[1].contains("type=\"b-m-p-s-p-i\""), "{}", events[1]);
         assert!(
-            events[1].contains("uid=\"Predator_Mission 12_EO Nose\""),
+            events[1].contains("uid=\"g2g-uas_EO Nose\""),
             "{}",
             events[1]
         );
