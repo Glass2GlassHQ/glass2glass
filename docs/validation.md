@@ -229,6 +229,27 @@ fps, `ffmpegenc` software x264 and `ffmpegdec`. `--video-mode` picks the
 on an NVIDIA GPU. Over loopback on an RTX 3060 laptop, the p50 round trip is
 23 ms with x264 and 14 ms with `nvenc`, both decoded with `ffmpegdec`.
 
+The operator skips the first 5 stamps it reads back, since they arrive while
+the decoder opens. `--warmup N` changes that count. On the robot,
+`--max-bitrate BPS` turns on bitrate adaptation and `--congestion-control`
+sets the QUIC congestion controller. `G2G_DEBUG=remotewt:debug` logs each new
+bitrate target. To test a slow link without root, run both sides in a user
+network namespace with `lo` shaped by netem:
+
+```sh
+unshare -rn bash -c '
+  ip link set lo up
+  tc qdisc add dev lo root netem rate 2mbit delay 5ms limit 200
+  g2g-control-latency robot --listen 127.0.0.1:4433 --max-bitrate 4000000 \
+    --congestion-control low-latency > robot.log 2>&1 &
+  sleep 1
+  g2g-control-latency operator --connect quic://127.0.0.1:4433 \
+    --cert-hash $(grep -o "cert-hash [0-9a-f]*" robot.log | cut -d" " -f2)'
+```
+
+Adaptation needs `low-latency` (BBR). The default CUBIC controller fills the
+netem queue without losing packets, so the round trip grows to seconds.
+
 ### ROS 2 over zenoh
 
 CI checks the rmw_zenoh layouts against captured bytes, not against a running

@@ -64,7 +64,7 @@ use web_transport_quinn::{
 use g2g_core::caps::framerate_q16_period_ns;
 use g2g_core::log::Target;
 use g2g_core::query::LatencyReport;
-use g2g_core::{g2g_error, g2g_warn};
+use g2g_core::{g2g_debug, g2g_error, g2g_warn};
 use g2g_core::{
     Caps, G2gError, NetworkFailure, PipelinePacket, PropError, PropKind, PropValue, PropertySpec,
     Rate,
@@ -524,7 +524,16 @@ impl QuicStream {
             backlogged: self.sending.datagram_pacing.backlog_since.is_some()
                 || self.sending.stall_keyframe_requested,
         });
-        adaptation.take_target()
+        let target = adaptation.take_target()?;
+        g2g_debug!(
+            Target::category("remotewt"),
+            "bitrate target {target} bit/s, rtt {:?} over {:?}, {} of {} packets lost",
+            stats.path.rtt,
+            stats.path.min_rtt,
+            stats.path.lost_packets,
+            stats.path.sent_packets
+        );
+        Some(target)
     }
 
     /// Read the next packet, from the bidirectional stream or, once the peer

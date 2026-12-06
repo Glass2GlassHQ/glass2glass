@@ -6,6 +6,7 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M2714: `g2g-control-latency` takes bitrate adaptation and congestion control flags for shaped-link runs.
 - M2713: `nvdec` decodes each H.264 and H.265 access unit without waiting for the next one.
 - M2712: `remotewtsink max-bitrate` adapts the encoder's bitrate to the QUIC path, and the desktop host turns it on.
 - M2711: `nvenc` applies the bitrate target a downstream sink reports.

@@ -4,9 +4,10 @@
 
 use core::future::Future;
 use core::pin::Pin;
+use std::collections::HashSet;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use g2g_core::metrics::LatencyHistogram;
@@ -30,9 +31,10 @@ const STAMP_LEN: usize = 8;
 fn usage() -> ! {
     eprintln!(
         "usage:\n  g2g-control-latency robot [--listen ADDR:PORT] [--source ELEMENT] [--prepare CHAIN] \
-         [--encode CHAIN] [--video-mode stream|stream-per-frame|datagrams]\n  \
+         [--encode CHAIN] [--video-mode stream|stream-per-frame|datagrams] [--max-bitrate BPS] \
+         [--congestion-control default|low-latency|throughput]\n  \
          g2g-control-latency operator --connect quic://HOST:PORT --cert-hash HEX [--decode CHAIN] \
-         [--frames N] [--interval-ms N]"
+         [--frames N] [--interval-ms N] [--warmup N]"
     );
     std::process::exit(2)
 }
@@ -43,6 +45,8 @@ struct RobotArgs {
     prepare: String,
     encode: String,
     video_mode: String,
+    max_bitrate: u64,
+    congestion_control: String,
 }
 
 struct OperatorArgs {
@@ -51,6 +55,7 @@ struct OperatorArgs {
     decode: String,
     frames: u64,
     interval: Duration,
+    warmup: u64,
 }
 
 fn flag_values(argv: impl Iterator<Item = String>) -> Vec<(String, String)> {
@@ -70,6 +75,8 @@ fn robot_args(argv: impl Iterator<Item = String>) -> RobotArgs {
         prepare: String::from("video/x-raw,format=I420,width=1280,height=720,framerate=60/1"),
         encode: String::from("ffmpegenc backend=software bitrate=4000000"),
         video_mode: String::from("stream"),
+        max_bitrate: 0,
+        congestion_control: String::from("default"),
     };
     for (flag, value) in flag_values(argv) {
         match flag.as_str() {
@@ -78,6 +85,8 @@ fn robot_args(argv: impl Iterator<Item = String>) -> RobotArgs {
             "--prepare" => args.prepare = value,
             "--encode" => args.encode = value,
             "--video-mode" => args.video_mode = value,
+            "--max-bitrate" => args.max_bitrate = value.parse().unwrap_or_else(|_| usage()),
+            "--congestion-control" => args.congestion_control = value,
             _ => usage(),
         }
     }
@@ -93,6 +102,8 @@ fn operator_args(argv: impl Iterator<Item = String>) -> OperatorArgs {
         decode: String::from("h264parse ! ffmpegdec thread-type=slice"),
         frames: 1200,
         interval: Duration::from_millis(100),
+        // the first commands land while the decoder opens, which takes 100 to 300 ms on NVDEC
+        warmup: 5,
     };
     for (flag, value) in flag_values(argv) {
         match flag.as_str() {
@@ -100,6 +111,7 @@ fn operator_args(argv: impl Iterator<Item = String>) -> OperatorArgs {
             "--cert-hash" => cert_hash = Some(value),
             "--decode" => args.decode = value,
             "--frames" => args.frames = value.parse().unwrap_or_else(|_| usage()),
+            "--warmup" => args.warmup = value.parse().unwrap_or_else(|_| usage()),
             "--interval-ms" => {
                 args.interval = Duration::from_millis(value.parse().unwrap_or_else(|_| usage()))
             }
@@ -137,6 +149,14 @@ async fn run_robot(args: RobotArgs) -> Result<(), String> {
         RemoteWtSink::new(format!("quic://{}", args.listen)).with_self_signed_listener(certificate);
     AsyncElement::set_property(&mut sink, "video-mode", PropValue::Str(args.video_mode))
         .map_err(|error| format!("video-mode: {error:?}"))?;
+    AsyncElement::set_property(&mut sink, "max-bitrate", PropValue::Uint(args.max_bitrate))
+        .map_err(|error| format!("max-bitrate: {error:?}"))?;
+    AsyncElement::set_property(
+        &mut sink,
+        "congestion-control",
+        PropValue::Str(args.congestion_control),
+    )
+    .map_err(|error| format!("congestion-control: {error:?}"))?;
     let channel = sink.open_data_channel();
     let address = sink.listen().map_err(|error| format!("{error:?}"))?;
     eprintln!("g2g-control-latency robot: listening on {address}");
@@ -169,8 +189,10 @@ async fn run_robot(args: RobotArgs) -> Result<(), String> {
 #[derive(Debug)]
 struct StampReader {
     histogram: Arc<LatencyHistogram>,
+    sent_stamps: Arc<Mutex<HashSet<u64>>>,
     format: Option<(RawVideoFormat, u32)>,
     last_stamp: u64,
+    warmup_remaining: u64,
 }
 
 impl AsyncElement for StampReader {
@@ -226,25 +248,33 @@ impl AsyncElement for StampReader {
             let Some(stamp) = decode(pixels, stride, luma) else {
                 return Ok(());
             };
-            // zero is burned until the robot receives the first stamp
-            if stamp == 0 || stamp == self.last_stamp {
+            // a heavily compressed strip can read back as a value nobody sent
+            let sent = self.sent_stamps.lock().expect("stamp set").contains(&stamp);
+            if !sent || stamp == self.last_stamp {
                 return Ok(());
             }
             self.last_stamp = stamp;
+            if self.warmup_remaining > 0 {
+                self.warmup_remaining -= 1;
+                return Ok(());
+            }
             self.histogram.record(monotonic_ns().saturating_sub(stamp));
             Ok(())
         })
     }
 }
 
-async fn send_stamps(outgoing: tokio::sync::mpsc::UnboundedSender<Vec<u8>>, interval: Duration) {
+async fn send_stamps(
+    outgoing: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+    interval: Duration,
+    sent_stamps: Arc<Mutex<HashSet<u64>>>,
+) {
     let mut ticks = tokio::time::interval(interval);
     loop {
         ticks.tick().await;
-        if outgoing
-            .send(monotonic_ns().to_le_bytes().to_vec())
-            .is_err()
-        {
+        let stamp = monotonic_ns();
+        sent_stamps.lock().expect("stamp set").insert(stamp);
+        if outgoing.send(stamp.to_le_bytes().to_vec()).is_err() {
             return;
         }
     }
@@ -260,10 +290,13 @@ async fn run_operator(args: OperatorArgs) -> Result<(), String> {
     let channel = source.open_data_channel();
     let decode = parse_chain(&registry, &args.decode).map_err(|error| error.to_string())?;
     let histogram = Arc::new(LatencyHistogram::new());
+    let sent_stamps = Arc::new(Mutex::new(HashSet::new()));
     let reader = StampReader {
         histogram: Arc::clone(&histogram),
+        sent_stamps: Arc::clone(&sent_stamps),
         format: None,
         last_stamp: 0,
+        warmup_remaining: args.warmup,
     };
     let graph: g2g_core::Graph<GraphNode> = linear_graph(
         GraphNodeRef::source(source),
@@ -274,7 +307,7 @@ async fn run_operator(args: OperatorArgs) -> Result<(), String> {
     let run = RunBuilder::new(graph, &clock, LINK_CAPACITY).run();
     tokio::select! {
         run = run => run.map_err(|error| format!("{error:?}"))?,
-        () = send_stamps(channel.outgoing, args.interval) => return Err(String::from("the data channel closed")),
+        () = send_stamps(channel.outgoing, args.interval, sent_stamps) => return Err(String::from("the data channel closed")),
     };
     let latency = histogram.snapshot();
     let nanos_to_ms = |ns: u64| ns as f64 / 1.0e6;
@@ -293,6 +326,7 @@ async fn run_operator(args: OperatorArgs) -> Result<(), String> {
 }
 
 fn main() -> ExitCode {
+    g2g_core::log::init_from_env();
     let mut argv = std::env::args().skip(1);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
