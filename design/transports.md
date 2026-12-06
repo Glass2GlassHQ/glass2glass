@@ -1008,6 +1008,16 @@ sender closes the connection only after the source closes it on reading `Eos`,
 since quinn fails reads of acknowledged but unread stream data once the
 connection closes.
 
+A nonzero `max-bitrate` makes `RemoteWtSink` retarget the encoder upstream
+through `take_bitrate`. Every 250 ms it reads quinn's stats. The path counts as
+congested when quinn recorded a new congestion event, when the round trip sits
+more than 20 ms over the path's minimum, or when datagrams waited unsent or a
+frame stream stalled. Congestion sets the target to 85% of the bytes delivered
+in that interval, sent minus lost, and a clear interval raises it 5%, always
+within `min-bitrate` (default 500 kbit/s) and `max-bitrate`. `nvenc` and
+`mfencode` retarget the live session. `ffmpegenc` reopens its encoder, which
+costs a keyframe, so it applies only changes of 20% or more.
+
 Keyframe requests travel back on the source's half of the bidirectional
 stream, one byte each. The source writes one when it skips a frame that is not
 a keyframe, and when its downstream answers a pushed frame with

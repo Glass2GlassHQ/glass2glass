@@ -81,6 +81,7 @@ use crate::remotewire::{
     send_frame_bytes, send_framed, FramedRead, END_OF_STREAM_RECEIPT_TIMEOUT, MAX_WIRE_BODY,
 };
 use crate::remotewtfec::{shard_frame, PathCounts, PathLoss, ShardAssembly};
+use crate::remotewtrate::{BitrateAdaptation, BitrateLimits, PathSample};
 use crate::remotewttrack::{
     deliver_track_packet, SharedTrackOutgoing, TrackArrival, MAIN_STREAM, TRACK_STREAM,
 };
@@ -119,6 +120,13 @@ impl WtStream {
         match self {
             WtStream::Quic(stream) => stream.take_keyframe_request(),
             WtStream::WebSocket(link) => link.take_keyframe_request(),
+        }
+    }
+
+    pub(crate) fn take_bitrate(&mut self) -> Option<u32> {
+        match self {
+            WtStream::Quic(stream) => stream.take_bitrate(),
+            WtStream::WebSocket(_) => None,
         }
     }
 
@@ -183,6 +191,7 @@ pub struct QuicStream {
     leading: bool,
     sending: SendOrdering,
     receiving: ReceiveOrdering,
+    bitrate_adaptation: Option<BitrateAdaptation>,
     // the receiver wrote END_OF_STREAM_RECEIVED on the back channel
     receiver_finished: bool,
     _channel_tasks: Vec<AbortOnDrop>,
@@ -389,6 +398,7 @@ impl QuicStream {
                 uni_closed: false,
             },
             receiver_finished: false,
+            bitrate_adaptation: settings.bitrate_limits.map(BitrateAdaptation::new),
             _channel_tasks: channel_tasks,
         }
     }
@@ -500,6 +510,21 @@ impl QuicStream {
 
     pub(crate) async fn request_keyframe(&mut self) -> Result<(), G2gError> {
         self.tx.write_all(&[KEYFRAME_REQUEST]).await.map_err(wt_err)
+    }
+
+    pub(crate) fn take_bitrate(&mut self) -> Option<u32> {
+        let adaptation = self.bitrate_adaptation.as_mut()?;
+        let stats = Connection::stats(&self.session);
+        adaptation.observe(PathSample {
+            at: Instant::now(),
+            delivered_bytes: stats.udp_tx.bytes.saturating_sub(stats.path.lost_bytes),
+            rtt: stats.path.rtt,
+            min_rtt: stats.path.min_rtt,
+            congestion_events: stats.path.congestion_events,
+            backlogged: self.sending.datagram_pacing.backlog_since.is_some()
+                || self.sending.stall_keyframe_requested,
+        });
+        adaptation.take_target()
     }
 
     /// Read the next packet, from the bidirectional stream or, once the peer
@@ -660,6 +685,7 @@ pub(crate) struct VideoSettings {
     pub(crate) mode: VideoMode,
     pub(crate) stall_timeout: Option<Duration>,
     pub(crate) missing_frame_timeout: Option<Duration>,
+    pub(crate) bitrate_limits: Option<BitrateLimits>,
 }
 
 /// Open the sender's bidirectional stream on `session`.

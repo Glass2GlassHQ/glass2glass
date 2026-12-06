@@ -6,6 +6,7 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M2712: `remotewtsink max-bitrate` adapts the encoder's bitrate to the QUIC path, and the desktop host turns it on.
 - M2711: `nvenc` applies the bitrate target a downstream sink reports.
 - M2710: `zenohsrc` and `zenohsink` exchange messages with zenoh and with ROS 2 nodes on rmw_zenoh.
 - M2709: `g2g-control-latency` measures the command round trip over `remotewt` on the operator's clock.

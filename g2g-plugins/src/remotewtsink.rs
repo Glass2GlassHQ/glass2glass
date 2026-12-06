@@ -68,6 +68,7 @@ use crate::remotewtio::{
     self, Connected, Listeners, QuicMode, SelfSignedCertificate, SharedDataChannel, VideoSettings,
     WtStream,
 };
+use crate::remotewtrate::BitrateLimits;
 use crate::remotewttrack::{track_sink, RemoteWtTrackSink, SharedTrackOutgoing};
 use crate::remotewtvideo::{set_video_mode, VideoMode};
 use crate::remotewtws::WsLink;
@@ -155,6 +156,8 @@ pub struct WtClient {
     video_mode: VideoMode,
     frame_timeout_ms: u64,
     send_window: u64,
+    max_bitrate: u64,
+    min_bitrate: u64,
     /// Opened lazily on the first send (the QUIC / CONNECT handshake is async).
     stream: Option<WtStream>,
     data_channel: Option<SharedDataChannel>,
@@ -177,6 +180,8 @@ impl WtClient {
             video_mode: VideoMode::Stream,
             frame_timeout_ms: DEFAULT_FRAME_TIMEOUT_MS,
             send_window: QUINN_SEND_WINDOW,
+            max_bitrate: 0,
+            min_bitrate: DEFAULT_MIN_BITRATE,
             stream: None,
             data_channel: None,
             track: None,
@@ -242,6 +247,16 @@ impl WtClient {
                     None => Err(PropError::Type),
                 })
             }
+            "max-bitrate" | "min-bitrate" => {
+                let Some(bps) = value.as_uint() else {
+                    return Some(Err(PropError::Type));
+                };
+                match name {
+                    "max-bitrate" => self.max_bitrate = bps,
+                    _ => self.min_bitrate = bps,
+                }
+                return Some(Ok(()));
+            }
             "mode" => return Some(remotewtio::set_mode(&mut self.mode, value)),
             "passphrase" => {
                 return remotepassphrase::set_passphrase(&mut self.passphrase, name, value)
@@ -272,6 +287,8 @@ impl WtClient {
             "video-mode" => Some(PropValue::Str(self.video_mode.name().to_string())),
             "frame-timeout" => Some(PropValue::Uint(self.frame_timeout_ms)),
             "send-window" => Some(PropValue::Uint(self.send_window)),
+            "max-bitrate" => Some(PropValue::Uint(self.max_bitrate)),
+            "min-bitrate" => Some(PropValue::Uint(self.min_bitrate)),
             "mode" => Some(PropValue::Str(self.mode.name().to_string())),
             "certificate" => Some(PropValue::Str(self.cert.clone())),
             "private-key" => Some(PropValue::Str(self.key.clone())),
@@ -283,6 +300,7 @@ impl WtClient {
 // quinn's TransportConfig default, eight times its 1.25 MB stream receive window
 const QUINN_SEND_WINDOW: u64 = 10_000_000;
 const DEFAULT_FRAME_TIMEOUT_MS: u64 = 100;
+const DEFAULT_MIN_BITRATE: u64 = 500_000;
 
 /// The `server-certificate-hashes` spec, shared by the sink and the transform.
 impl PacketSink for WtClient {
@@ -332,6 +350,18 @@ impl PacketSink for WtClient {
             "bytes written but not yet acknowledged before a send blocks; smaller keeps a stalled link from queueing video",
         )
         .with_default("10000000"),
+        PropertySpec::new(
+            "max-bitrate",
+            PropKind::Uint,
+            "bits per second the encoder upstream is retargeted below as the QUIC path congests, and raised back toward as it clears (0 = fixed bitrate)",
+        )
+        .with_default("0"),
+        PropertySpec::new(
+            "min-bitrate",
+            PropKind::Uint,
+            "bits per second the adaptive target never drops below",
+        )
+        .with_default("500000"),
         remotepassphrase::PASSPHRASE_PROP,
     ];
 }
@@ -383,6 +413,10 @@ impl PacketClient for WtClient {
                 stall_timeout: (self.frame_timeout_ms != 0)
                     .then(|| Duration::from_millis(self.frame_timeout_ms)),
                 missing_frame_timeout: None,
+                bitrate_limits: (self.max_bitrate != 0).then_some(BitrateLimits {
+                    min_bps: self.min_bitrate,
+                    max_bps: self.max_bitrate,
+                }),
             };
             let stream = remotewtio::open_stream(
                 session,
@@ -411,6 +445,10 @@ impl PacketClient for WtClient {
         self.stream
             .as_mut()
             .is_some_and(WtStream::take_keyframe_request)
+    }
+
+    fn take_bitrate(&mut self) -> Option<u32> {
+        self.stream.as_mut().and_then(WtStream::take_bitrate)
     }
 
     fn close(&mut self) -> TransportFuture<'_, ()> {

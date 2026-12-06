@@ -124,6 +124,12 @@ impl HostListener {
             PropValue::Str("low-latency".into()),
         )
         .expect("low-latency is a congestion-control value");
+        AsyncElement::set_property(
+            &mut sink,
+            "max-bitrate",
+            PropValue::Uint(u64::from(settings.bitrate)),
+        )
+        .expect("max-bitrate takes any bits per second");
         if let Some(bytes) = settings.send_window {
             AsyncElement::set_property(&mut sink, "send-window", PropValue::Uint(bytes))
                 .map_err(HostError::SendWindow)?;

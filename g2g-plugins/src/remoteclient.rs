@@ -226,6 +226,10 @@ impl<T: PacketSink> AsyncElement for RemoteClient<T> {
             .then_some(Reconfigure::ForceKeyframe)
     }
 
+    fn take_bitrate(&mut self) -> Option<u32> {
+        self.transport.take_bitrate()
+    }
+
     fn metadata(&self) -> ElementMetadata {
         ElementMetadata::new(T::NAME, "Sink/Network", T::DESCRIPTION, crate::AARON_BOXER)
     }

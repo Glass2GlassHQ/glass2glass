@@ -359,6 +359,7 @@ impl PacketTransport for WtTransport {
                 stall_timeout: None,
                 missing_frame_timeout: (listener.frame_timeout_ms != 0)
                     .then(|| Duration::from_millis(listener.frame_timeout_ms)),
+                bitrate_limits: None,
             };
             let mut conn = WtStream::Quic(Box::new(QuicStream::new(
                 session,

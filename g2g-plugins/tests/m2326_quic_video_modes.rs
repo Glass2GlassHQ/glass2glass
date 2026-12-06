@@ -769,3 +769,53 @@ async fn datagram_video_on_a_slow_link_drops_frames_instead_of_aging_them() {
         "a frame arrived {oldest:?} after it was sent"
     );
 }
+
+#[tokio::test]
+async fn a_slow_link_retargets_the_encoder_below_the_link_rate() {
+    const FRAMES: u16 = 300;
+    // 20 kB every 5 ms is 32 Mbit/s, four times the link
+    const FRAME_LEN: usize = 20_000;
+    const LINK_BYTES_PER_SECOND: u64 = 1_000_000;
+    const MAX_BITRATE: u64 = 32_000_000;
+    let Host {
+        mut sink,
+        port,
+        hash,
+    } = host(VideoMode::Datagrams);
+    AsyncElement::set_property(&mut sink, "max-bitrate", PropValue::Uint(MAX_BITRATE))
+        .expect("max-bitrate");
+    let relay = UdpRelay::start(([127, 0, 0, 1], port).into(), 0).await;
+    relay
+        .host_to_client_bytes_per_second
+        .store(LINK_BYTES_PER_SECOND, Ordering::Relaxed);
+    let mut source = client(format!("quic://{}", relay.address), hash);
+    let mut out = RecordingOut::default();
+
+    let send = async {
+        sink.connect().await.expect("accept the client");
+        sink.configure_pipeline(&test_caps()).expect("configure");
+        let mut encoder = FakeEncoder::with_frame_len(FRAME_LEN);
+        let mut targets = Vec::new();
+        for _ in 0..FRAMES {
+            encoder.send_next(&mut sink).await;
+            targets.extend(AsyncElement::take_bitrate(&mut sink));
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        sink.process(PipelinePacket::Eos, &mut NullOut)
+            .await
+            .expect("eos");
+        targets
+    };
+    let (targets, _) = tokio::time::timeout(SESSION_TIMEOUT, async {
+        tokio::join!(send, receive(&mut source, &mut out))
+    })
+    .await
+    .expect("the session finishes in time");
+
+    let last = targets.last().copied().expect("the sink reported a target");
+    assert!(
+        u64::from(last) < LINK_BYTES_PER_SECOND * 8,
+        "the last target {last} bit/s is not under the link's {} bit/s: {targets:?}",
+        LINK_BYTES_PER_SECOND * 8
+    );
+}

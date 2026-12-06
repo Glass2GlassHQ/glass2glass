@@ -26,6 +26,9 @@ pub trait PacketClient: ElementBound {
     fn take_keyframe_request(&mut self) -> bool {
         false
     }
+    fn take_bitrate(&mut self) -> Option<u32> {
+        None
+    }
     /// Half-close the connection after `Eos` so the far side reads the end.
     fn close(&mut self) -> TransportFuture<'_, ()>;
     /// Connect eagerly at configure time when `eager` (a synchronous dial, so a
