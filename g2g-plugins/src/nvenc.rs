@@ -1031,6 +1031,10 @@ impl NvEnc {
         if feedback.force_keyframe {
             self.force_keyframe = true;
         }
+        // zero is a simulcast layer's idle hint, and the next encode reconfigures the live session to any other target
+        if let Some(bps) = feedback.bitrate_bps.filter(|&bps| bps != 0) {
+            self.bitrate_bps = bps;
+        }
         if let Some(from_pts_ns) = feedback.invalidate_from_pts_ns {
             let oldest = self
                 .invalidate_from_pts_ns
@@ -2505,6 +2509,53 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn nvenc_round_trips_a_cuda_nv12_surface() {
         gpu_round_trip().await;
+    }
+
+    struct BitrateTargetSink {
+        target_bps: u32,
+    }
+
+    impl OutputSink for BitrateTargetSink {
+        fn poll_push(
+            &mut self,
+            _cx: &mut core::task::Context<'_>,
+            packet_slot: &mut Option<PipelinePacket>,
+        ) -> core::task::Poll<Result<g2g_core::PushOutcome, G2gError>> {
+            packet_slot.take().expect("poll_push without a packet");
+            core::task::Poll::Ready(Ok(g2g_core::PushOutcome::Bitrate(self.target_bps)))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_downstream_bitrate_target_retargets_the_live_session() {
+        const W: u32 = 320;
+        const H: u32 = 240;
+        const TARGET_BPS: u32 = 1_000_000;
+        let _lock = encode_session_lock().await;
+        let Some(ctx_guard) = test_context() else {
+            return;
+        };
+        let mut enc = NvEnc::new();
+        enc.configure_pipeline(&nv12(W, H)).unwrap();
+        let mut sink = BitrateTargetSink {
+            target_bps: TARGET_BPS,
+        };
+        for seq in 0..4u64 {
+            let Some(frame) = upload_frame(ctx_guard.0, &nv12_pattern(W, H, seq), W, H, W, seq)
+            else {
+                std::eprintln!("skipping: CUDA alloc/upload failed");
+                return;
+            };
+            if enc
+                .process(PipelinePacket::DataFrame(frame), &mut sink)
+                .await
+                .is_err()
+            {
+                std::eprintln!("skipping: NVENC unavailable on this host");
+                return;
+            }
+        }
+        assert_eq!(enc.applied_bitrate_bps(), TARGET_BPS);
     }
 
     /// CUDA driver FFI used only to synthesize a device-resident input surface
