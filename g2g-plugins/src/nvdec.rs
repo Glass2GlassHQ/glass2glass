@@ -820,7 +820,15 @@ impl NvDec {
         if eos {
             pkt.flags = ffi::CUVID_PKT_ENDOFSTREAM;
         } else {
+            // nvcuvid decodes a picture only once the next one starts unless the packet is marked as exactly one picture
+            let one_picture = matches!(
+                self.state.codec_cuvid,
+                ffi::CUDA_VIDEO_CODEC_H264 | ffi::CUDA_VIDEO_CODEC_HEVC
+            );
             pkt.flags = ffi::CUVID_PKT_TIMESTAMP;
+            if one_picture {
+                pkt.flags |= ffi::CUVID_PKT_ENDOFPICTURE;
+            }
             pkt.payload_size =
                 core::ffi::c_ulong::try_from(payload.len()).map_err(|_| G2gError::InputRefused)?;
             pkt.payload = payload.as_ptr();
@@ -2013,6 +2021,7 @@ mod ffi {
     // Packet flags (nvcuvid.h).
     pub const CUVID_PKT_ENDOFSTREAM: c_ulong = 0x01;
     pub const CUVID_PKT_TIMESTAMP: c_ulong = 0x02;
+    pub const CUVID_PKT_ENDOFPICTURE: c_ulong = 0x08;
 
     /// `CUVIDSOURCEDATAPACKET` (32 bytes on Linux). `unsigned long` flags / payload_size.
     #[repr(C)]
@@ -3257,6 +3266,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_access_unit_decodes_before_the_next_one_arrives() {
+        let Some(mut dec) = open_dec(VideoCodec::H264, 640, 480, 0) else {
+            return;
+        };
+        let units = h264_units(H264_CLIP);
+        let mut sink = RecordSink::default();
+        dec.process(PipelinePacket::DataFrame(au_frame(&units[0], 0)), &mut sink)
+            .await
+            .expect("decode the first access unit");
+        assert_eq!(
+            sink.dims.len(),
+            1,
+            "the IDR shows without waiting for the next picture"
+        );
+    }
+
+    #[tokio::test]
     async fn display_delay_lags_output_by_the_configured_frames() {
         // Same stream, two display delays: the deeper one holds frames back in
         // the parser, so fewer have been emitted by the time the input ends.
@@ -3364,7 +3390,6 @@ mod tests {
         // One NVENC session at a time across this binary's test threads.
         let _lock = crate::nvenc::tests::encode_session_lock().await;
         use g2g_core::frame::Frame;
-        use g2g_core::memory::SystemSlice;
         use g2g_core::FrameTiming;
 
         const W: u32 = 320;

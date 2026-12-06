@@ -550,7 +550,11 @@ loop stays on the GPU and out of libavcodec.
   `cuvidReconfigureDecoder` when the new size fits, else rebuilds it. The CUDA
   context rides a separate `Arc` so in-flight frames survive the rebuild.
 - Display delay defaults to a low-latency 1, settable via `max-display-delay`
-  in the range 0 to 16.
+  in the range 0 to 16. Each frame costs that many pictures of latency. 0
+  shows a picture as soon as it decodes.
+- H.264 and H.265 packets carry `CUVID_PKT_ENDOFPICTURE`, since every input
+  frame is one access unit. Without it the parser decodes a picture only once
+  the next one starts, one frame late.
 - Auto-plug skips `NvDec` for a stream outside the size range
   `cuvidGetDecoderCaps` reports for its codec, AV1 below 128x128 on the RTX
   3060. The factory registers an input check (`ElementFactory::accepting_input`)
