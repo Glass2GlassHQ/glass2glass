@@ -6,6 +6,7 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M2708: `remotewtsink` datagram video drops frames on a slow link instead of queueing them.
 - M2707: `waylandsink` sizes its window from decoded video caps.
 - M2706: The documentation highlights Bevy remote rendering and updates pipeline examples.
 - M2705: the docs status section shows when an idle canary stream runs next.

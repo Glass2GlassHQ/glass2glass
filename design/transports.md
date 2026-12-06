@@ -999,7 +999,11 @@ through `OutputSink::latency_changed`. After a skip
 the source drops delta frames until the next keyframe. Control packets are
 never skipped. On the sender, `frame-timeout` (default 100 ms) asks the encoder
 for a keyframe when a frame stream has gone that long unacknowledged, so a
-stalled link drops the frames it holds instead of delivering them late. The
+stalled link drops the frames it holds instead of delivering them late. quinn
+cannot drop a datagram it has queued, and its queue holds 1 MiB, so on a link
+slower than the video each frame waits behind older ones. In datagram mode, once datagrams have waited unsent for `frame-timeout`, the
+sender drops every data frame until quinn's queue empties, then asks for a
+keyframe and resumes with it. The
 sender closes the connection only after the source closes it on reading `Eos`,
 since quinn fails reads of acknowledged but unread stream data once the
 connection closes.

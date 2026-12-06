@@ -17,6 +17,9 @@
 //! keyframe resets the frame streams not yet acknowledged. `datagrams` splits each
 //! data frame into Reed-Solomon shards, one QUIC datagram each, plus repair shards
 //! sized to the path's loss, and sends anything else as a unidirectional stream.
+//! Once datagrams sit unsent for the sink's `frame-timeout`, the sender drops
+//! every data frame until quinn's datagram queue empties, then asks for a
+//! keyframe and resumes with it.
 //! Each packet carries a [`PacketOrder`], from which the receiver restores send order and skips frames that will not arrive. Receiving
 //! is mode-free, [`QuicStream::recv`] takes packets from whichever the peer used.
 //! The receiver writes keyframe requests on its half of the bidirectional stream.
@@ -194,6 +197,7 @@ struct SendOrdering {
     unacknowledged: VecDeque<UnacknowledgedStream>,
     stall_keyframe_requested: bool,
     path_loss: PathLoss,
+    datagram_pacing: DatagramPacing,
 }
 
 #[derive(Debug)]
@@ -239,6 +243,49 @@ impl SendOrdering {
             .find_map(|entry| entry.frame_sent_at);
         self.stall_keyframe_requested = oldest.is_some_and(|sent| sent.elapsed() >= timeout);
         self.stall_keyframe_requested
+    }
+}
+
+#[derive(Debug)]
+struct DatagramPacing {
+    empty_queue_space: usize,
+    backlog_since: Option<Instant>,
+    draining: bool,
+    keyframe_requested: bool,
+}
+
+impl DatagramPacing {
+    fn observe(&mut self, queue_space: usize) {
+        if queue_space >= self.empty_queue_space {
+            self.backlog_since = None;
+            return;
+        }
+        self.backlog_since.get_or_insert_with(Instant::now);
+    }
+
+    fn admits(&mut self, keyframe: bool, stall_timeout: Option<Duration>) -> bool {
+        let stalled = self
+            .backlog_since
+            .zip(stall_timeout)
+            .is_some_and(|(since, timeout)| since.elapsed() >= timeout);
+        self.draining |= stalled;
+        if !self.draining {
+            return true;
+        }
+        if self.backlog_since.is_some() || !keyframe {
+            return false;
+        }
+        self.draining = false;
+        self.keyframe_requested = false;
+        true
+    }
+
+    fn take_keyframe_wanted(&mut self) -> bool {
+        if !self.draining || self.backlog_since.is_some() || self.keyframe_requested {
+            return false;
+        }
+        self.keyframe_requested = true;
+        true
     }
 }
 
@@ -308,6 +355,7 @@ impl QuicStream {
         settings: VideoSettings,
         channel_tasks: Vec<AbortOnDrop>,
     ) -> Self {
+        let empty_queue_space = session.datagram_send_buffer_space();
         Self {
             session,
             tx,
@@ -322,6 +370,12 @@ impl QuicStream {
                 unacknowledged: VecDeque::new(),
                 stall_keyframe_requested: false,
                 path_loss: PathLoss::new(Instant::now()),
+                datagram_pacing: DatagramPacing {
+                    empty_queue_space,
+                    backlog_since: None,
+                    draining: false,
+                    keyframe_requested: false,
+                },
             },
             receiving: ReceiveOrdering {
                 frame_timeout: settings.missing_frame_timeout,
@@ -369,6 +423,12 @@ impl QuicStream {
             self.sending.reset_unfinished_frames();
         }
         if self.sending.mode == VideoMode::Datagrams {
+            // quinn cannot drop a datagram it has queued, so a slow link ages every frame behind the backlog
+            let pacing = &mut self.sending.datagram_pacing;
+            pacing.observe(self.session.datagram_send_buffer_space());
+            if !pacing.admits(frame.timing.keyframe, self.sending.stall_timeout) {
+                return Ok(());
+            }
             let path = Connection::stats(&self.session).path;
             self.sending.path_loss.observe(
                 Instant::now(),
@@ -408,7 +468,10 @@ impl QuicStream {
     pub(crate) fn take_keyframe_request(&mut self) -> bool {
         let requested = self.read_keyframe_requests();
         self.sending.forget_acknowledged();
-        self.sending.stalled() || requested
+        let pacing = &mut self.sending.datagram_pacing;
+        pacing.observe(self.session.datagram_send_buffer_space());
+        let drained = pacing.take_keyframe_wanted();
+        self.sending.stalled() || requested || drained
     }
 
     fn read_keyframe_requests(&mut self) -> bool {

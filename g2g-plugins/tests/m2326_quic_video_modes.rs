@@ -33,7 +33,12 @@ struct UdpRelay {
     address: SocketAddr,
     blackhole: Arc<AtomicBool>,
     host_to_client_bytes: Arc<AtomicU64>,
+    // 0 forwards everything, otherwise host-to-client packets past this rate are dropped
+    host_to_client_bytes_per_second: Arc<AtomicU64>,
 }
+
+// a router's tail drop on a slow link, with this much burst
+const RATE_LIMIT_BURST_BYTES: f64 = 64.0 * 1024.0;
 
 impl UdpRelay {
     async fn start(host: SocketAddr, host_to_client_loss_percent: u64) -> Self {
@@ -43,8 +48,12 @@ impl UdpRelay {
         let dropping = blackhole.clone();
         let host_to_client_bytes = Arc::new(AtomicU64::new(0));
         let forwarded = host_to_client_bytes.clone();
+        let host_to_client_bytes_per_second = Arc::new(AtomicU64::new(0));
+        let rate_limit = host_to_client_bytes_per_second.clone();
         tokio::spawn(async move {
             let mut random = RELAY_SEED;
+            let mut tokens = RATE_LIMIT_BURST_BYTES;
+            let mut refilled_at = Instant::now();
             let mut client = None;
             let mut buffer = vec![0u8; 65536];
             loop {
@@ -62,6 +71,18 @@ impl UdpRelay {
                     if random % 100 < host_to_client_loss_percent {
                         continue;
                     }
+                    let bytes_per_second = rate_limit.load(Ordering::Relaxed);
+                    if bytes_per_second != 0 {
+                        let now = Instant::now();
+                        tokens = (tokens
+                            + (now - refilled_at).as_secs_f64() * bytes_per_second as f64)
+                            .min(RATE_LIMIT_BURST_BYTES);
+                        refilled_at = now;
+                        if tokens < length as f64 {
+                            continue;
+                        }
+                        tokens -= length as f64;
+                    }
                     let Some(client) = client else {
                         continue;
                     };
@@ -78,6 +99,7 @@ impl UdpRelay {
             address,
             blackhole,
             host_to_client_bytes,
+            host_to_client_bytes_per_second,
         }
     }
 }
@@ -92,6 +114,7 @@ struct Received {
 #[derive(Default)]
 struct RecordingOut {
     frames: Vec<Received>,
+    arrivals: Vec<Instant>,
     controls: Vec<&'static str>,
     ask_for_keyframe_at: Option<u64>,
     latency: Option<LatencyReport>,
@@ -113,6 +136,7 @@ impl OutputSink for RecordingOut {
                     sequence: frame.sequence,
                     keyframe: frame.timing.keyframe,
                 });
+                self.arrivals.push(Instant::now());
                 if self.ask_for_keyframe_at == Some(frame.sequence) {
                     PushOutcome::Reconfigure(Reconfigure::ForceKeyframe)
                 } else {
@@ -677,5 +701,71 @@ async fn a_client_that_goes_silent_ends_the_host_session_within_the_idle_timeout
     assert!(
         silent_for < DETECTED_WITHIN,
         "the host noticed the silent client after {silent_for:?}"
+    );
+}
+
+#[tokio::test]
+async fn datagram_video_on_a_slow_link_drops_frames_instead_of_aging_them() {
+    const FRAMES: u16 = 300;
+    const FRAME_TIMEOUT_MS: u64 = 20;
+    // 20 kB every 5 ms is 4 MB/s, four times what the link carries
+    const FRAME_LEN: usize = 20_000;
+    const LINK_BYTES_PER_SECOND: u64 = 1_000_000;
+    // frames queued behind quinn's datagram backlog arrive about 250 ms old
+    const OLDEST_FRAME_AT_MOST: Duration = Duration::from_millis(150);
+    let Host {
+        mut sink,
+        port,
+        hash,
+    } = host(VideoMode::Datagrams);
+    AsyncElement::set_property(
+        &mut sink,
+        "frame-timeout",
+        PropValue::Uint(FRAME_TIMEOUT_MS),
+    )
+    .expect("frame-timeout");
+    let relay = UdpRelay::start(([127, 0, 0, 1], port).into(), 0).await;
+    relay
+        .host_to_client_bytes_per_second
+        .store(LINK_BYTES_PER_SECOND, Ordering::Relaxed);
+    let mut source = client(format!("quic://{}", relay.address), hash);
+    let mut out = RecordingOut::default();
+
+    let send = async {
+        sink.connect().await.expect("accept the client");
+        sink.configure_pipeline(&test_caps()).expect("configure");
+        let mut encoder = FakeEncoder::with_frame_len(FRAME_LEN);
+        let mut sent_at = Vec::new();
+        for _ in 0..FRAMES {
+            sent_at.push(Instant::now());
+            encoder.send_next(&mut sink).await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        sink.process(PipelinePacket::Eos, &mut NullOut)
+            .await
+            .expect("eos");
+        (encoder.keyframe_requests, sent_at)
+    };
+    let ((keyframe_requests, sent_at), _) = tokio::time::timeout(SESSION_TIMEOUT, async {
+        tokio::join!(send, receive(&mut source, &mut out))
+    })
+    .await
+    .expect("the session finishes in time");
+
+    assert_decodable(&out.frames);
+    assert!(
+        keyframe_requests > 0,
+        "the drained backlog asked the encoder for a keyframe"
+    );
+    let oldest = out
+        .frames
+        .iter()
+        .zip(&out.arrivals)
+        .map(|(frame, arrived)| *arrived - sent_at[frame.sequence as usize])
+        .max()
+        .expect("frames arrived");
+    assert!(
+        oldest < OLDEST_FRAME_AT_MOST,
+        "a frame arrived {oldest:?} after it was sent"
     );
 }

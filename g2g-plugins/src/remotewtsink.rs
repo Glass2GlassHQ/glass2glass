@@ -34,8 +34,8 @@
 //!
 //! `video-mode` picks how frames travel, see [`remotewtio`](crate::remotewtio).
 //! In the modes that reset or drop frames, `frame-timeout` asks the encoder for
-//! a keyframe once a frame stream goes unacknowledged that long, and a keyframe
-//! request from the receiving source reaches the encoder the same way.
+//! a keyframe once a frame stream goes unacknowledged or datagrams wait unsent
+//! that long, and a keyframe request from the receiving source reaches the encoder the same way.
 //! `congestion-control` picks the QUIC controller (CUBIC by default, BBR under
 //! `low-latency`).
 //!
@@ -323,7 +323,7 @@ impl PacketSink for WtClient {
         PropertySpec::new(
             "frame-timeout",
             PropKind::Uint,
-            "milliseconds a frame stream may go unacknowledged before the encoder is asked for a keyframe (0 = never)",
+            "milliseconds a frame stream may go unacknowledged, or datagrams wait unsent, before the encoder is asked for a keyframe; datagrams mode drops frames until it (0 = never)",
         )
         .with_default("100"),
         PropertySpec::new(
