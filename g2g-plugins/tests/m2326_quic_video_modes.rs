@@ -819,3 +819,47 @@ async fn a_slow_link_retargets_the_encoder_below_the_link_rate() {
         LINK_BYTES_PER_SECOND * 8
     );
 }
+
+#[tokio::test]
+async fn a_link_with_room_to_spare_keeps_the_target_at_the_ceiling() {
+    const FRAMES: u16 = 300;
+    // 2 kB every 5 ms is 3.2 Mbit/s, and the relay forwards without a rate limit
+    const FRAME_LEN: usize = 2_000;
+    const MAX_BITRATE: u64 = 4_000_000;
+    let Host {
+        mut sink,
+        port,
+        hash,
+    } = host(VideoMode::Datagrams);
+    AsyncElement::set_property(&mut sink, "max-bitrate", PropValue::Uint(MAX_BITRATE))
+        .expect("max-bitrate");
+    let relay = UdpRelay::start(([127, 0, 0, 1], port).into(), 0).await;
+    let mut source = client(format!("quic://{}", relay.address), hash);
+    let mut out = RecordingOut::default();
+
+    let send = async {
+        sink.connect().await.expect("accept the client");
+        sink.configure_pipeline(&test_caps()).expect("configure");
+        let mut encoder = FakeEncoder::with_frame_len(FRAME_LEN);
+        let mut targets = Vec::new();
+        for _ in 0..FRAMES {
+            encoder.send_next(&mut sink).await;
+            targets.extend(AsyncElement::take_bitrate(&mut sink));
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        sink.process(PipelinePacket::Eos, &mut NullOut)
+            .await
+            .expect("eos");
+        targets
+    };
+    let (targets, _) = tokio::time::timeout(SESSION_TIMEOUT, async {
+        tokio::join!(send, receive(&mut source, &mut out))
+    })
+    .await
+    .expect("the session finishes in time");
+
+    assert!(
+        targets.is_empty(),
+        "the sink lowered the target on a clear link: {targets:?}"
+    );
+}

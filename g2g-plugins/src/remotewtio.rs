@@ -435,6 +435,7 @@ impl QuicStream {
         if self.sending.mode == VideoMode::Datagrams {
             // quinn cannot drop a datagram it has queued, so a slow link ages every frame behind the backlog
             let pacing = &mut self.sending.datagram_pacing;
+            // quinn sends queued datagrams only after this task yields, so a check right after a send always reads a backlog
             pacing.observe(self.session.datagram_send_buffer_space());
             if !pacing.admits(frame.timing.keyframe, self.sending.stall_timeout) {
                 return Ok(());
@@ -478,9 +479,7 @@ impl QuicStream {
     pub(crate) fn take_keyframe_request(&mut self) -> bool {
         let requested = self.read_keyframe_requests();
         self.sending.forget_acknowledged();
-        let pacing = &mut self.sending.datagram_pacing;
-        pacing.observe(self.session.datagram_send_buffer_space());
-        let drained = pacing.take_keyframe_wanted();
+        let drained = self.sending.datagram_pacing.take_keyframe_wanted();
         self.sending.stalled() || requested || drained
     }
 
