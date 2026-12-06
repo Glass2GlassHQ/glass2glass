@@ -364,6 +364,12 @@ pub(crate) mod mqtt;
 pub mod mqttsink;
 #[cfg(feature = "mqtt")]
 pub mod mqttsrc;
+#[cfg(feature = "zenoh")]
+pub(crate) mod zenoh;
+#[cfg(feature = "zenoh")]
+pub mod zenohsink;
+#[cfg(feature = "zenoh")]
+pub mod zenohsrc;
 // Rule-driven alerts on the detections a frame carries, and the clip recorder
 // that catches the seconds around each one.
 #[cfg(feature = "analytics-json")]

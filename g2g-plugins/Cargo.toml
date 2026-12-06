@@ -32,7 +32,7 @@ linux-full = [
     "opus", "vorbis", "aac-decode", "mpeg-audio-decode", "openh264", "webrtcdsp", "vpx", "av1-encode", "mjpeg", "mjpeg-encode", "png", "webp", "hqdn3d",
     "alsa-sink", "alsa-src", "pulse-sink", "pulse-src", "pipewire", "portal", "decklink",
     "wayland-sink", "gl-sink", "kms-sink", "x11", "wgpu-sink", "wgpu-present", "vello-overlay", "analytics",
-    "analytics-json", "mqtt", "embedding-index",
+    "analytics-json", "mqtt", "zenoh", "embedding-index",
     "declarative-yaml", "script-rhai", "observe", "mcp", "tui", "latency-bench",
     "matroska-compression", "matroska-decrypt",
 ]
@@ -44,7 +44,7 @@ release-binary = [
     "remote", "remote-ws", "webtransport", "moqt",
     "http-src", "hls", "dash",
     "vorbis", "aac-decode", "mpeg-audio-decode", "opus", "webrtcdsp", "av1-encode", "rav1d", "mjpeg",
-    "mjpeg-encode", "png", "webp", "hqdn3d", "wgpu-sink", "vello-overlay", "analytics", "analytics-json", "mqtt", "embedding-index",
+    "mjpeg-encode", "png", "webp", "hqdn3d", "wgpu-sink", "vello-overlay", "analytics", "analytics-json", "mqtt", "zenoh", "embedding-index",
     "declarative-yaml", "script-rhai", "observe", "mcp", "tui",
     "matroska-compression", "matroska-decrypt",
 ]
@@ -691,6 +691,8 @@ analytics-json = ["metadata", "std", "dep:serde_json", "dep:reqwest"]
 # `mqttsink`: publishes the record `metasink` writes as one MQTT message per
 # frame, through the pure-Rust rumqttc client on the caller's tokio runtime.
 mqtt = ["analytics-json", "dep:rumqttc", "dep:tokio-rustls", "dep:rustls-native-certs"]
+# `zenohsrc` / `zenohsink`: zenoh publish and subscribe, plus the rmw_zenoh wire format for ROS 2.
+zenoh = ["std", "dep:zenoh", "dep:tokio"]
 # `embeddingsink`: one sqlite row per embedded frame (source_id, pts, model_name,
 # vector), the same schema gst-python-ml's `pyml_embeddingsink` writes and its
 # `search_video` reads. rusqlite with sqlite bundled, so there is no system dep.
@@ -1007,6 +1009,7 @@ reqwest = { version = "0.12", optional = true, default-features = false, feature
 # MQTT client for `mqttsink` (the `mqtt` feature). The provider-free rustls
 # feature, because its default provider is aws-lc-rs, which needs cmake to build.
 rumqttc = { version = "0.25", optional = true, default-features = false, features = ["use-rustls-no-provider"] }
+zenoh = { version = "1.10.2", optional = true, default-features = false, features = ["transport_tcp", "transport_udp"] }
 # str0m: sans-IO WebRTC stack (ICE / DTLS / SRTP / SCTP / RTP). `rust-crypto` is
 # the pure-Rust crypto backend (RustCrypto ecosystem), so no OpenSSL system dep.
 # Drives the native WebRtcSink (the `webrtc` feature). 0.22 is the first release

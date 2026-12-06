@@ -229,6 +229,47 @@ fps, `ffmpegenc` software x264 and `ffmpegdec`. `--video-mode` picks the
 on an NVIDIA GPU. Over loopback on an RTX 3060 laptop, the p50 round trip is
 23 ms with x264 and 14 ms with `nvenc`, both decoded with `ffmpegdec`.
 
+### ROS 2 over zenoh
+
+CI checks the rmw_zenoh layouts against captured bytes, not against a running
+ROS 2. To run the elements against ROS 2 Jazzy, install it with pixi from
+robostack (about 500 MB):
+
+```toml
+# pixi.toml
+[workspace]
+name = "ros2-zenoh"
+channels = ["robostack-jazzy", "conda-forge"]
+platforms = ["linux-64"]
+
+[dependencies]
+ros-jazzy-rmw-zenoh-cpp = "*"
+ros-jazzy-ros2topic = "*"
+ros-jazzy-ros2cli = "*"
+ros-jazzy-geometry-msgs = "*"
+```
+
+```sh
+pixi install
+pixi run bash -c '$CONDA_PREFIX/lib/rmw_zenoh_cpp/rmw_zenohd' &
+export RMW_IMPLEMENTATION=rmw_zenoh_cpp
+HASH=RIHS01_9c45bf16fe0983d80e3cfe750d6835843d265a9a6c46bd2e609fcddde6fb8d2a
+ROS="ros2-type=geometry_msgs/msg/Twist ros2-type-hash=$HASH mode=client connect=tcp/127.0.0.1:7447"
+
+# ROS 2 to g2g: three 52-byte CDR messages land in the file
+pixi run ros2 topic pub -r 5 /cmd_vel geometry_msgs/msg/Twist '{linear: {x: 0.5}}' &
+g2g-launch zenohsrc key-expr=/cmd_vel $ROS num-buffers=3 ! filesink location=twist.bin
+
+# g2g to ROS 2: bridge a plain zenoh key onto /cmd_vel, then read it with no type given
+g2g-launch zenohsrc key-expr=robot/twist mode=client connect=tcp/127.0.0.1:7447 \
+  ! zenohsink key-expr=/cmd_vel $ROS &
+pixi run ros2 topic list -t
+pixi run ros2 topic echo --once /cmd_vel
+```
+
+Something must publish CDR Twist payloads on `robot/twist` for the second half,
+for example the Python `eclipse-zenoh` package.
+
 `tools/throughput-bench.sh` races the two offline on a cached ffmpeg fixture:
 1800 frames of 1080p H.264 decoded to I420 with libavcodec on both sides,
 reporting wall, CPU seconds, peak RSS, and fps from `/usr/bin/time -v`.

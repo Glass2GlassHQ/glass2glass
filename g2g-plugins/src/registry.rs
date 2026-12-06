@@ -1255,6 +1255,11 @@ pub fn default_registry() -> Registry {
         "mqttsink",
         || Box::new(crate::mqttsink::MqttSink::new()),
     ));
+    #[cfg(feature = "zenoh")]
+    reg.register_launch(LaunchFactory::of::<crate::zenohsink::ZenohSink>(
+        "zenohsink",
+        || Box::new(crate::zenohsink::ZenohSink::new()),
+    ));
     // Rule-driven alerts (M1176) and the clip recorder that catches the seconds
     // around each one. Both caps-driven.
     #[cfg(feature = "analytics-json")]
@@ -3288,6 +3293,8 @@ pub static FEATURE_GATED_ELEMENTS: &[FeatureGatedElement] = &{
         "metareplay" => "analytics-json";
         "mqttsink" => "mqtt";
         "mqttsrc" => "mqtt";
+        "zenohsink" => "zenoh";
+        "zenohsrc" => "zenoh";
         "analyticsalert" => "analytics-json";
         "alertrecorder" => "analytics-json";
         "embeddingsink" => "embedding-index";
@@ -3650,6 +3657,14 @@ fn register_feature_gated(reg: &mut Registry) {
             format: g2g_core::TextFormat::Utf8,
         },
         || Box::new(crate::mqttsrc::MqttSrc::new()),
+    ));
+    #[cfg(feature = "zenoh")]
+    reg.register_source(SourceFactory::new(
+        "zenohsrc",
+        Caps::ByteStream {
+            encoding: ByteStreamEncoding::Raw,
+        },
+        || Box::new(crate::zenohsrc::ZenohSrc::new()),
     ));
     #[cfg(feature = "udp-ingress")]
     reg.register_source(SourceFactory::new(

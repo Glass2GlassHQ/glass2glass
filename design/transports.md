@@ -1312,6 +1312,34 @@ catalog and init tracks each hold one object published before any subscriber
 exists, so they must be subscribed with an absolute start at group 0. A
 latest-object filter delivers nothing.
 
+## Zenoh and ROS 2
+
+`zenohsink` publishes each frame's bytes on a zenoh key expression, and
+`zenohsrc` emits each sample it receives as a `ByteStream { encoding: Raw }`
+frame stamped with its arrival time (`zenoh` feature). Both share their session
+settings in `g2g-plugins::zenoh`: `mode` (`peer` or `client`), `connect` and
+`listen` endpoints, and `key-expr`.
+
+zenoh 1.10 panics when called on tokio's current-thread scheduler, which
+`g2g-launch` runs, so each element keeps its session on a thread of its own and
+uses zenoh's blocking calls there. The sink queues payloads to that thread, and
+`Eos` waits until the queue is published. The source's thread forwards samples
+over a channel and stops within 100 ms of the source ending.
+
+Setting `ros2-type` (for example `geometry_msgs/msg/Twist`) and `ros2-type-hash`
+(the `RIHS01_` hash) switches to rmw_zenoh's wire format, so ROS 2 nodes on
+`RMW_IMPLEMENTATION=rmw_zenoh_cpp` exchange messages with the graph. `key-expr`
+is then the ROS 2 topic name. The data key is
+`<domain>/<topic>/<pkg>::msg::dds_::<Name>_/<hash>`. Every published sample
+carries rmw_zenoh's 33-byte attachment: a little-endian `i64` sequence number,
+the `i64` source time in Unix nanoseconds, the byte 16, and a 16-byte GID taken
+from the session's zenoh id. rmw_zenoh drops a sample without it. Each element
+also declares a node token and a publisher or subscriber token under
+`@ros2_lv/`, so `ros2 topic list` shows it and `ros2 topic echo` can find the
+type. Payloads stay CDR bytes the application encodes: g2g does not encode ROS
+message types. The key, attachment and token layouts are checked against bytes
+captured from Jazzy's rmw_zenoh_cpp 0.2.13.
+
 ## In-process graph links
 
 `intersink` and `intersrc` (the `inter` module, `no_std + alloc`) connect

@@ -10,4 +10,5 @@ ignore = [
     { id = "RUSTSEC-2026-0382", reason = "rustls-webpki 0.102 comes from rumqttc 0.25.1, its latest release" },
     { id = "RUSTSEC-2026-0194", reason = "quick-xml runs only in the wayland-scanner build macro, on protocol XML shipped in the crate" },
     { id = "RUSTSEC-2026-0195", reason = "quick-xml runs only in the wayland-scanner build macro, on protocol XML shipped in the crate" },
+    { id = "RUSTSEC-2026-0041", reason = "lz4_flex 0.10 comes from zenoh-transport 1.10.2, which decompresses only under its transport_compression feature, left off" },
 ]

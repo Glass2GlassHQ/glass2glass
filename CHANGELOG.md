@@ -6,6 +6,7 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M2710: `zenohsrc` and `zenohsink` exchange messages with zenoh and with ROS 2 nodes on rmw_zenoh.
 - M2709: `g2g-control-latency` measures the command round trip over `remotewt` on the operator's clock.
 - M2708: `remotewtsink` datagram video drops frames on a slow link instead of queueing them.
 - M2707: `waylandsink` sizes its window from decoded video caps.

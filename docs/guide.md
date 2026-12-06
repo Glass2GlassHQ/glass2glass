@@ -250,10 +250,11 @@ when a display is unavailable. [Hardware codecs](../design/decode.md) ·
 | RIST | Carry MPEG-TS over RTP with Simple Profile retransmission using `ristsrc` and `ristsink`. |
 | WebRTC | Low-latency browser or media-server sessions, with WHIP publishing and WHEP playback. |
 | RTMP / MoQ Transport | RTMP ingest and publishing, or MoQ distribution over WebTransport. |
+| Zenoh and ROS 2 | Robot commands and telemetry with `zenohsrc` and `zenohsink`, which also speak rmw_zenoh so ROS 2 nodes exchange messages with a graph. |
 
 [HLS and DASH](../design/containers.md#adaptive-streaming) · [RTSP](../design/live.md#rtsp-server) ·
 [SRT](../design/live.md#srt) · [RIST](../design/transports.md#rist) ·
-[WebRTC and MoQ](../design/transports.md)
+[WebRTC and MoQ](../design/transports.md) · [Zenoh and ROS 2](../design/transports.md#zenoh-and-ros-2)
 
 ## 10. Distributed pipelines
 
