@@ -31,7 +31,7 @@ const STAMP_LEN: usize = 8;
 fn usage() -> ! {
     eprintln!(
         "usage:\n  g2g-control-latency robot [--listen ADDR:PORT] [--source ELEMENT] [--prepare CHAIN] \
-         [--encode CHAIN] [--video-mode stream|stream-per-frame|datagrams] [--max-bitrate BPS] \
+         [--encode CHAIN] [--video-mode stream|stream-per-frame|datagrams] [--max-bitrate BPS] [--min-bitrate BPS] \
          [--congestion-control default|low-latency|throughput]\n  \
          g2g-control-latency operator --connect quic://HOST:PORT --cert-hash HEX [--decode CHAIN] \
          [--frames N] [--interval-ms N] [--warmup N]"
@@ -46,6 +46,7 @@ struct RobotArgs {
     encode: String,
     video_mode: String,
     max_bitrate: u64,
+    min_bitrate: Option<u64>,
     congestion_control: String,
 }
 
@@ -76,6 +77,7 @@ fn robot_args(argv: impl Iterator<Item = String>) -> RobotArgs {
         encode: String::from("ffmpegenc backend=software bitrate=4000000"),
         video_mode: String::from("stream"),
         max_bitrate: 0,
+        min_bitrate: None,
         congestion_control: String::from("default"),
     };
     for (flag, value) in flag_values(argv) {
@@ -86,6 +88,7 @@ fn robot_args(argv: impl Iterator<Item = String>) -> RobotArgs {
             "--encode" => args.encode = value,
             "--video-mode" => args.video_mode = value,
             "--max-bitrate" => args.max_bitrate = value.parse().unwrap_or_else(|_| usage()),
+            "--min-bitrate" => args.min_bitrate = Some(value.parse().unwrap_or_else(|_| usage())),
             "--congestion-control" => args.congestion_control = value,
             _ => usage(),
         }
@@ -151,6 +154,10 @@ async fn run_robot(args: RobotArgs) -> Result<(), String> {
         .map_err(|error| format!("video-mode: {error:?}"))?;
     AsyncElement::set_property(&mut sink, "max-bitrate", PropValue::Uint(args.max_bitrate))
         .map_err(|error| format!("max-bitrate: {error:?}"))?;
+    if let Some(min_bitrate) = args.min_bitrate {
+        AsyncElement::set_property(&mut sink, "min-bitrate", PropValue::Uint(min_bitrate))
+            .map_err(|error| format!("min-bitrate: {error:?}"))?;
+    }
     AsyncElement::set_property(
         &mut sink,
         "congestion-control",

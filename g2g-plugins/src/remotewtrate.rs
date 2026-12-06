@@ -11,6 +11,7 @@ const ADAPT_INTERVAL: Duration = Duration::from_millis(250);
 const QUEUE_DELAY_LIMIT: Duration = Duration::from_millis(20);
 const DECREASE_PERCENT_OF_DELIVERED: u64 = 85;
 const INCREASE_PERCENT: u64 = 105;
+const SLOW_START_MULTIPLIER: u64 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct BitrateLimits {
@@ -32,19 +33,21 @@ pub(crate) struct PathSample {
 pub(crate) struct BitrateAdaptation {
     limits: BitrateLimits,
     target_bps: u64,
-    reported_bps: u64,
+    reported_bps: Option<u64>,
     interval_start: Option<PathSample>,
     backlogged_in_interval: bool,
+    slow_start: bool,
 }
 
 impl BitrateAdaptation {
     pub(crate) fn new(limits: BitrateLimits) -> Self {
         Self {
             limits,
-            target_bps: limits.max_bps,
-            reported_bps: limits.max_bps,
+            target_bps: limits.min_bps,
+            reported_bps: None,
             interval_start: None,
             backlogged_in_interval: false,
+            slow_start: true,
         }
     }
 
@@ -61,11 +64,14 @@ impl BitrateAdaptation {
         let congested = sample.congestion_events > start.congestion_events
             || sample.rtt > sample.min_rtt + QUEUE_DELAY_LIMIT
             || self.backlogged_in_interval;
+        self.slow_start &= !congested;
         let target = if congested {
             let delivered_bits = sample.delivered_bytes.saturating_sub(start.delivered_bytes) * 8;
             let delivered_bps =
                 (u128::from(delivered_bits) * 1_000_000 / elapsed.as_micros().max(1)) as u64;
             (delivered_bps * DECREASE_PERCENT_OF_DELIVERED / 100).min(self.target_bps)
+        } else if self.slow_start {
+            self.target_bps * SLOW_START_MULTIPLIER
         } else {
             self.target_bps * INCREASE_PERCENT / 100
         };
@@ -75,10 +81,10 @@ impl BitrateAdaptation {
     }
 
     pub(crate) fn take_target(&mut self) -> Option<u32> {
-        if self.target_bps == self.reported_bps {
+        if self.reported_bps == Some(self.target_bps) {
             return None;
         }
-        self.reported_bps = self.target_bps;
+        self.reported_bps = Some(self.target_bps);
         Some(u32::try_from(self.target_bps).unwrap_or(u32::MAX))
     }
 }
@@ -93,6 +99,8 @@ mod tests {
         max_bps: 8_000_000,
     };
     const MIN_RTT: Duration = Duration::from_millis(10);
+    // 62.5 kB over one 250 ms interval is 2 Mbit/s
+    const TWO_MEGABITS_IN_AN_INTERVAL: u64 = 62_500;
 
     fn sample(start: Instant, after: Duration, delivered_bytes: u64) -> PathSample {
         PathSample {
@@ -105,15 +113,52 @@ mod tests {
         }
     }
 
+    fn congested_sample(start: Instant, after: Duration) -> PathSample {
+        let mut congested = sample(start, after, TWO_MEGABITS_IN_AN_INTERVAL);
+        congested.congestion_events = 1;
+        congested
+    }
+
+    // slow start doubles the target on clear intervals until it reaches the ceiling
+    fn at_the_ceiling(start: Instant) -> (BitrateAdaptation, Duration) {
+        let mut adaptation = BitrateAdaptation::new(LIMITS);
+        adaptation.observe(sample(start, Duration::ZERO, 0));
+        let mut at = Duration::ZERO;
+        while adaptation.take_target() != Some(8_000_000) {
+            at += ADAPT_INTERVAL;
+            adaptation.observe(sample(start, at, 0));
+        }
+        (adaptation, at)
+    }
+
     #[test]
-    fn congestion_drops_the_target_below_what_got_through() {
+    fn the_target_starts_at_the_floor_and_doubles_until_the_path_congests() {
         let start = Instant::now();
         let mut adaptation = BitrateAdaptation::new(LIMITS);
         adaptation.observe(sample(start, Duration::ZERO, 0));
-        // 2 Mbit/s over the interval, with a congestion event
-        let mut congested = sample(start, ADAPT_INTERVAL, 62_500);
-        congested.congestion_events = 1;
-        adaptation.observe(congested);
+        let mut targets = Vec::from_iter(adaptation.take_target());
+        adaptation.observe(sample(start, ADAPT_INTERVAL, 0));
+        targets.extend(adaptation.take_target());
+        adaptation.observe(sample(start, ADAPT_INTERVAL * 2, 0));
+        targets.extend(adaptation.take_target());
+        adaptation.observe(congested_sample(start, ADAPT_INTERVAL * 3));
+        targets.extend(adaptation.take_target());
+        let mut clear = sample(start, ADAPT_INTERVAL * 4, TWO_MEGABITS_IN_AN_INTERVAL);
+        clear.congestion_events = 1;
+        adaptation.observe(clear);
+        targets.extend(adaptation.take_target());
+        assert_eq!(
+            targets,
+            [500_000, 1_000_000, 2_000_000, 1_700_000, 1_785_000],
+            "after the first congestion a clear interval adds 5 percent instead of doubling"
+        );
+    }
+
+    #[test]
+    fn congestion_drops_the_target_below_what_got_through() {
+        let start = Instant::now();
+        let (mut adaptation, at) = at_the_ceiling(start);
+        adaptation.observe(congested_sample(start, at + ADAPT_INTERVAL));
         assert_eq!(adaptation.take_target(), Some(1_700_000));
         assert_eq!(
             adaptation.take_target(),
@@ -129,9 +174,8 @@ mod tests {
             |sample: &mut PathSample| sample.rtt = MIN_RTT + QUEUE_DELAY_LIMIT * 2,
             |sample: &mut PathSample| sample.backlogged = true,
         ] {
-            let mut adaptation = BitrateAdaptation::new(LIMITS);
-            adaptation.observe(sample(start, Duration::ZERO, 0));
-            let mut congested = sample(start, ADAPT_INTERVAL, 62_500);
+            let (mut adaptation, at) = at_the_ceiling(start);
+            let mut congested = sample(start, at + ADAPT_INTERVAL, TWO_MEGABITS_IN_AN_INTERVAL);
             congestion(&mut congested);
             adaptation.observe(congested);
             assert_eq!(adaptation.take_target(), Some(1_700_000));
@@ -141,17 +185,15 @@ mod tests {
     #[test]
     fn a_clear_path_raises_the_target_up_to_the_ceiling() {
         let start = Instant::now();
-        let mut adaptation = BitrateAdaptation::new(LIMITS);
-        adaptation.observe(sample(start, Duration::ZERO, 0));
-        let mut congested = sample(start, ADAPT_INTERVAL, 62_500);
-        congested.congestion_events = 1;
+        let (mut adaptation, mut at) = at_the_ceiling(start);
+        at += ADAPT_INTERVAL;
+        let congested = congested_sample(start, at);
         adaptation.observe(congested);
         adaptation.take_target();
-        let mut at = ADAPT_INTERVAL;
         let mut targets = Vec::new();
         for _ in 0..60 {
             at += ADAPT_INTERVAL;
-            let mut clear = sample(start, at, 0);
+            let mut clear = sample(start, at, congested.delivered_bytes);
             clear.congestion_events = congested.congestion_events;
             adaptation.observe(clear);
             targets.extend(adaptation.take_target());
@@ -164,9 +206,8 @@ mod tests {
     #[test]
     fn the_target_never_drops_under_the_floor() {
         let start = Instant::now();
-        let mut adaptation = BitrateAdaptation::new(LIMITS);
-        adaptation.observe(sample(start, Duration::ZERO, 0));
-        let mut starved = sample(start, ADAPT_INTERVAL, 0);
+        let (mut adaptation, at) = at_the_ceiling(start);
+        let mut starved = sample(start, at + ADAPT_INTERVAL, 0);
         starved.backlogged = true;
         adaptation.observe(starved);
         assert_eq!(adaptation.take_target(), Some(500_000));
@@ -175,11 +216,8 @@ mod tests {
     #[test]
     fn samples_inside_one_interval_change_nothing() {
         let start = Instant::now();
-        let mut adaptation = BitrateAdaptation::new(LIMITS);
-        adaptation.observe(sample(start, Duration::ZERO, 0));
-        let mut early = sample(start, ADAPT_INTERVAL / 2, 62_500);
-        early.congestion_events = 1;
-        adaptation.observe(early);
+        let (mut adaptation, at) = at_the_ceiling(start);
+        adaptation.observe(congested_sample(start, at + ADAPT_INTERVAL / 2));
         assert_eq!(adaptation.take_target(), None);
     }
 }

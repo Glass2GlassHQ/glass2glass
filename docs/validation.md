@@ -231,7 +231,7 @@ on an NVIDIA GPU. Over loopback on an RTX 3060 laptop, the p50 round trip is
 
 The operator skips the first 5 stamps it reads back, since they arrive while
 the decoder opens. `--warmup N` changes that count. On the robot,
-`--max-bitrate BPS` turns on bitrate adaptation and `--congestion-control`
+`--max-bitrate BPS` turns on bitrate adaptation, `--min-bitrate BPS` sets its floor, and `--congestion-control`
 sets the QUIC congestion controller. `G2G_DEBUG=remotewt:debug` logs each new
 bitrate target. To test a slow link without root, run both sides in a user
 network namespace with `lo` shaped by netem:

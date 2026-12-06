@@ -6,6 +6,7 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M2717: `remotewtsink` bitrate adaptation starts at `min-bitrate` and doubles until the path congests.
 - M2716: encoders apply a bitrate target that answers their first caps push.
 - M2715: `remotewtsink` no longer lowers the bitrate target on a datagram link with room to spare.
 - M2714: `g2g-control-latency` takes bitrate adaptation and congestion control flags for shaped-link runs.

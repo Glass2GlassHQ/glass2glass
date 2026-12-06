@@ -1012,9 +1012,12 @@ A nonzero `max-bitrate` makes `RemoteWtSink` retarget the encoder upstream
 through `take_bitrate`. Every 250 ms it reads quinn's stats. The path counts as
 congested when quinn recorded a new congestion event, when the round trip sits
 more than 20 ms over the path's minimum, or when datagrams waited unsent or a
-frame stream stalled. Congestion sets the target to 85% of the bytes delivered
-in that interval, sent minus lost, and a clear interval raises it 5%, always
-within `min-bitrate` (default 500 kbit/s) and `max-bitrate`. `nvenc` and
+frame stream stalled. The target starts at `min-bitrate` (default 500 kbit/s)
+and doubles each clear interval until the first congestion. After that,
+congestion sets the target to 85% of the bytes delivered in that interval, sent
+minus lost, and a clear interval raises it 5%, always within `min-bitrate` and
+`max-bitrate`. The encoder still opens at its own `bitrate`, so the first
+keyframe is sized for that rate. `nvenc` and
 `mfencode` retarget the live session. `ffmpegenc` reopens its encoder, which
 costs a keyframe, so it applies only changes of 20% or more.
 

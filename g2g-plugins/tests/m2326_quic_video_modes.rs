@@ -821,7 +821,7 @@ async fn a_slow_link_retargets_the_encoder_below_the_link_rate() {
 }
 
 #[tokio::test]
-async fn a_link_with_room_to_spare_keeps_the_target_at_the_ceiling() {
+async fn a_link_with_room_to_spare_raises_the_target_to_the_ceiling() {
     const FRAMES: u16 = 300;
     // 2 kB every 5 ms is 3.2 Mbit/s, and the relay forwards without a rate limit
     const FRAME_LEN: usize = 2_000;
@@ -858,8 +858,9 @@ async fn a_link_with_room_to_spare_keeps_the_target_at_the_ceiling() {
     .await
     .expect("the session finishes in time");
 
+    assert_eq!(targets.last().copied().map(u64::from), Some(MAX_BITRATE));
     assert!(
-        targets.is_empty(),
+        targets.windows(2).all(|pair| pair[1] > pair[0]),
         "the sink lowered the target on a clear link: {targets:?}"
     );
 }
