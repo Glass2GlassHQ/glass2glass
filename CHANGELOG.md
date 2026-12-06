@@ -6,6 +6,7 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M2716: encoders apply a bitrate target that answers their first caps push.
 - M2715: `remotewtsink` no longer lowers the bitrate target on a datagram link with room to spare.
 - M2714: `g2g-control-latency` takes bitrate adaptation and congestion control flags for shaped-link runs.
 - M2713: `nvdec` decodes each H.264 and H.265 access unit without waiting for the next one.

@@ -93,6 +93,20 @@ impl PacketPayload for MemoryDomain {
     }
 }
 
+fn record_outcome(feedback: &mut EmitFeedback, outcome: PushOutcome) {
+    match outcome {
+        PushOutcome::Reconfigure(Reconfigure::ForceKeyframe) => feedback.force_keyframe = true,
+        PushOutcome::Reconfigure(Reconfigure::InvalidateReferences { from_pts_ns }) => {
+            let oldest = feedback
+                .invalidate_from_pts_ns
+                .map_or(from_pts_ns, |pending| pending.min(from_pts_ns));
+            feedback.invalidate_from_pts_ns = Some(oldest);
+        }
+        PushOutcome::Bitrate(bps) => feedback.bitrate_bps = Some(bps),
+        _ => {}
+    }
+}
+
 /// Push a batch and return any downstream feedback (see [`EmitFeedback`]).
 pub(crate) async fn emit_packets(
     caps_sent: &mut bool,
@@ -102,11 +116,12 @@ pub(crate) async fn emit_packets(
     caps: &Caps,
     out: &mut dyn OutputSink,
 ) -> Result<EmitFeedback, G2gError> {
+    let mut feedback = EmitFeedback::default();
     if !packets.is_empty() && !*caps_sent {
-        out.push(PipelinePacket::CapsChanged(caps.clone())).await?;
+        let outcome = out.push(PipelinePacket::CapsChanged(caps.clone())).await?;
+        record_outcome(&mut feedback, outcome);
         *caps_sent = true;
     }
-    let mut feedback = EmitFeedback::default();
     for (payload, pts_ns) in packets {
         let domain = payload.into_domain();
         let keyframe = is_sync_point(caps, &domain);
@@ -122,17 +137,8 @@ pub(crate) async fn emit_packets(
             *emitted,
         );
         *emitted += 1;
-        match out.push(PipelinePacket::DataFrame(frame)).await? {
-            PushOutcome::Reconfigure(Reconfigure::ForceKeyframe) => feedback.force_keyframe = true,
-            PushOutcome::Reconfigure(Reconfigure::InvalidateReferences { from_pts_ns }) => {
-                let oldest = feedback
-                    .invalidate_from_pts_ns
-                    .map_or(from_pts_ns, |pending| pending.min(from_pts_ns));
-                feedback.invalidate_from_pts_ns = Some(oldest);
-            }
-            PushOutcome::Bitrate(bps) => feedback.bitrate_bps = Some(bps),
-            _ => {}
-        }
+        let outcome = out.push(PipelinePacket::DataFrame(frame)).await?;
+        record_outcome(&mut feedback, outcome);
     }
     Ok(feedback)
 }
@@ -324,6 +330,37 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(sink.0, [2_000, 0], "a pts no input had stays unstamped");
+    }
+
+    // answers the caps push with a bitrate target and every frame push with Accepted
+    struct BitrateOnCapsSink;
+    impl OutputSink for BitrateOnCapsSink {
+        fn poll_push(
+            &mut self,
+            _cx: &mut core::task::Context<'_>,
+            packet_slot: &mut Option<PipelinePacket>,
+        ) -> core::task::Poll<Result<PushOutcome, G2gError>> {
+            let outcome = match packet_slot.take() {
+                Some(PipelinePacket::CapsChanged(_)) => PushOutcome::Bitrate(800_000),
+                _ => PushOutcome::Accepted,
+            };
+            core::task::Poll::Ready(Ok(outcome))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_bitrate_target_answering_the_caps_push_reaches_the_encoder() {
+        let feedback = emit_packets(
+            &mut false,
+            &mut 0,
+            &mut PendingByPts::default(),
+            Vec::from([(Vec::from([1u8]), 0u64)]),
+            &caps(),
+            &mut BitrateOnCapsSink,
+        )
+        .await
+        .unwrap();
+        assert_eq!(feedback.bitrate_bps, Some(800_000));
     }
 
     #[tokio::test]
