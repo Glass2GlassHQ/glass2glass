@@ -203,6 +203,32 @@ arrival to present, which the two stacks cannot report over one span.
 Linux it writes into a dma-buf frame in place, so a camera to encoder path stays
 zero-copy. `g2g-latency-reader --format` reads the same formats, I420 by default.
 
+### Command round trip over QUIC
+
+`g2g-control-latency` measures how long a command takes to show up in the
+video it controls. The operator sends its `CLOCK_MONOTONIC` reading over the
+`remotewt` data channel every 100 ms. The robot burns the latest reading it
+received into each frame with `timestampburn` before encoding. The operator
+decodes the strip and records its own clock minus the stamp, once per stamp.
+Both readings come from the operator's clock, so the two sides can run on
+different machines. The span includes the wait for the robot's next frame, but
+not camera exposure or anything the robot does with the command.
+
+```sh
+cargo build --release -p g2g-plugins --features latency-bench,webtransport,ffmpeg \
+  --bin g2g-control-latency
+g2g-control-latency robot --listen 0.0.0.0:4433       # prints --cert-hash
+g2g-control-latency operator --connect quic://ROBOT:4433 --cert-hash HASH
+```
+
+`--source`, `--prepare` and `--encode` on the robot and `--decode` on the
+operator take launch text. The defaults are `videotestsrc` at 1280x720 and 60
+fps, `ffmpegenc` software x264 and `ffmpegdec`. `--video-mode` picks the
+`remotewtsink` video mode. With the `nvenc` feature,
+`--encode "videoconvert ! video/x-raw,format=NV12 ! cudaupload ! nvenc"` encodes
+on an NVIDIA GPU. Over loopback on an RTX 3060 laptop, the p50 round trip is
+23 ms with x264 and 14 ms with `nvenc`, both decoded with `ffmpegdec`.
+
 `tools/throughput-bench.sh` races the two offline on a cached ffmpeg fixture:
 1800 frames of 1080p H.264 decoded to I420 with libavcodec on both sides,
 reporting wall, CPU seconds, peak RSS, and fps from `/usr/bin/time -v`.

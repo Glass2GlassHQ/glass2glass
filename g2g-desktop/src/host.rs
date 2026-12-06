@@ -29,8 +29,8 @@ use tokio::sync::{mpsc, watch};
 
 use crate::audio;
 use crate::injection::{GamepadRumble, InjectError, InjectEvents, ScreenSize};
-use crate::lineargraph::linear_graph;
 use crate::packet::{CursorImage, Event, PacketError, PacketReader, PacketWriter, Side};
+use g2g_core::runtime::linear_graph;
 
 const HOST_CATEGORY: &str = "g2g-desktop-host";
 const TOKEN_TIMEOUT: Duration = Duration::from_secs(10);

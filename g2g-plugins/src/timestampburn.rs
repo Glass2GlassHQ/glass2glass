@@ -24,12 +24,18 @@
 //! the frame arrives, so the span a reader computes starts at burn time and not
 //! at capture.
 //!
+//! [`TimestampBurn::echoing`] burns a stamp another process wrote instead, so
+//! a remote operator that sends its own clock reading and waits to see it in
+//! the video measures the whole command round trip on that one clock.
+//!
 //! Unix only: it reads `clock_gettime(CLOCK_MONOTONIC)` through `libc`.
 
 use core::future::Future;
 use core::pin::Pin;
 
 use alloc::boxed::Box;
+use alloc::sync::Arc;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use g2g_core::{
     AsyncElement, Caps, CapsConstraint, ConfigureOutcome, ElementMetadata, G2gError, OutputSink,
@@ -178,11 +184,26 @@ pub fn monotonic_ns() -> u64 {
 #[derive(Debug, Default)]
 pub struct TimestampBurn {
     state: FilterState,
+    echoed_stamp: Option<Arc<AtomicU64>>,
 }
 
 impl TimestampBurn {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn echoing(stamp: Arc<AtomicU64>) -> Self {
+        Self {
+            state: FilterState::default(),
+            echoed_stamp: Some(stamp),
+        }
+    }
+
+    fn stamp(&self) -> u64 {
+        match &self.echoed_stamp {
+            Some(stamp) => stamp.load(Ordering::Relaxed),
+            None => monotonic_ns(),
+        }
     }
 }
 
@@ -202,7 +223,7 @@ impl PixelFilter for TimestampBurn {
         let stride = format
             .plane_stride(0, w)
             .expect("plane 0 of a configured frame has a stride") as usize;
-        burn(pixels, stride, luma, monotonic_ns());
+        burn(pixels, stride, luma, self.stamp());
     }
 
     #[cfg(target_os = "linux")]
@@ -226,7 +247,7 @@ impl PixelFilter for TimestampBurn {
                     && strip.len() >= strip_bytes(plane.stride, luma)
             })
             .ok_or(G2gError::CapsMismatch)?;
-        burn(strip, plane.stride, luma, monotonic_ns());
+        burn(strip, plane.stride, luma, self.stamp());
         Ok(())
     }
 }
@@ -383,6 +404,21 @@ mod tests {
                 "{format:?} strip reads back from luma as {burned:?}"
             );
         }
+    }
+
+    #[test]
+    fn an_echoing_burn_writes_the_latest_shared_stamp() {
+        const FIRST: u64 = 1_111;
+        const SECOND: u64 = 2_222;
+        let format = RawVideoFormat::I420;
+        let stamp = Arc::new(AtomicU64::new(FIRST));
+        let mut element = TimestampBurn::echoing(Arc::clone(&stamp));
+        let mut frame = vec![UNTOUCHED; crate::pixel::frame_byte_size(format, WIDTH, HEIGHT)];
+        element.apply(format, WIDTH, HEIGHT, &mut frame);
+        assert_eq!(decode(&frame, WIDTH as usize, PLANAR), Some(FIRST));
+        stamp.store(SECOND, Ordering::Relaxed);
+        element.apply(format, WIDTH, HEIGHT, &mut frame);
+        assert_eq!(decode(&frame, WIDTH as usize, PLANAR), Some(SECOND));
     }
 
     #[cfg(target_os = "linux")]

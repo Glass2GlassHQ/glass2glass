@@ -18,7 +18,6 @@ pub mod hid;
 pub mod host;
 pub mod injection;
 #[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "session"))]
-mod lineargraph;
 pub mod packet;
 pub mod router;
 #[cfg(all(target_os = "windows", feature = "session"))]

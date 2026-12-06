@@ -147,6 +147,27 @@ pub enum GraphNodeRef<'a> {
 /// The owning, `'static` graph payload: what most callers build directly.
 pub type GraphNode = GraphNodeRef<'static>;
 
+pub fn linear_graph(
+    source: GraphNode,
+    transforms: impl IntoIterator<Item = GraphNode>,
+    sink: GraphNode,
+) -> Graph<GraphNode> {
+    let mut graph = Graph::new();
+    let mut previous = graph.add_source(source);
+    for transform in transforms {
+        let node = graph.add_transform(transform);
+        graph
+            .link(previous, node)
+            .expect("transforms have one input and one output pad");
+        previous = node;
+    }
+    let sink = graph.add_sink(sink);
+    graph
+        .link(previous, sink)
+        .expect("sinks have one input pad");
+    graph
+}
+
 impl<'a> GraphNodeRef<'a> {
     /// Box an owned source (`add_source`).
     pub fn source<S: SourceLoop + 'static>(source: S) -> Self {

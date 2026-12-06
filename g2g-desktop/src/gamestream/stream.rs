@@ -24,7 +24,7 @@ use super::rtsp::StreamSettings;
 use crate::audio::CAPTURE as AUDIO_CAPTURE;
 use crate::host::{inject, CaptureSize, LINK_CAPACITY};
 use crate::injection::{InjectError, InjectEvents, ScreenSize};
-use crate::lineargraph::linear_graph;
+use g2g_core::runtime::linear_graph;
 
 pub(crate) const VIDEO_PORT: u16 = 47998;
 pub(crate) const AUDIO_PORT: u16 = 48000;

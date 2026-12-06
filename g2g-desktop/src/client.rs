@@ -24,12 +24,12 @@ use crate::audio;
 use crate::gamepadcapture::capture_gamepads;
 use crate::hid::{usage_from_scancode, ScancodeSet};
 use crate::injection::GamepadRumble;
-use crate::lineargraph::linear_graph;
 use crate::packet::{
     CursorImage, Event, EventKind, PacketReader, PacketWriter, RemovableDevice, Side, TouchPhase,
     POINTER_BUTTONS,
 };
 use crate::router::{InputRouter, Origin};
+use g2g_core::runtime::linear_graph;
 
 const CLIENT_CATEGORY: &str = "g2g-desktop-client";
 const WINDOW_TITLE: &str = "g2g-desktop";

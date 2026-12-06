@@ -1545,6 +1545,11 @@ required-features = ["plugin-signing"]
 name = "g2g-latency-reader"
 required-features = ["latency-bench"]
 
+# Command round trip over remotewt: the robot burns each operator stamp into its video.
+[[bin]]
+name = "g2g-control-latency"
+required-features = ["latency-bench", "webtransport"]
+
 # Porting reference: a third-party element registered and run via the launcher.
 [[example]]
 name = "third_party_element"

@@ -1,0 +1,313 @@
+// Copyright (C) 2026 Aaron Boxer <boxerab@protonmail.com>
+//
+// SPDX-License-Identifier: MPL-2.0
+
+use core::future::Future;
+use core::pin::Pin;
+use std::process::ExitCode;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use g2g_core::metrics::LatencyHistogram;
+use g2g_core::runtime::{
+    linear_graph, parse_chain, parse_source, GraphNode, GraphNodeRef, RunBuilder,
+};
+use g2g_core::{
+    AsyncElement, Caps, CapsConstraint, ConfigureOutcome, ElementMetadata, G2gError, OutputSink,
+    PipelinePacket, PropValue, RawVideoFormat,
+};
+use g2g_plugins::clock::WallClock;
+use g2g_plugins::registry::default_registry;
+use g2g_plugins::remotewtio::generate_certificate;
+use g2g_plugins::remotewtsink::RemoteWtSink;
+use g2g_plugins::remotewtsrc::RemoteWtSrc;
+use g2g_plugins::timestampburn::{decode, luma_samples, monotonic_ns, TimestampBurn};
+
+const LINK_CAPACITY: usize = 2;
+const STAMP_LEN: usize = 8;
+
+fn usage() -> ! {
+    eprintln!(
+        "usage:\n  g2g-control-latency robot [--listen ADDR:PORT] [--source ELEMENT] [--prepare CHAIN] \
+         [--encode CHAIN] [--video-mode stream|stream-per-frame|datagrams]\n  \
+         g2g-control-latency operator --connect quic://HOST:PORT --cert-hash HEX [--decode CHAIN] \
+         [--frames N] [--interval-ms N]"
+    );
+    std::process::exit(2)
+}
+
+struct RobotArgs {
+    listen: String,
+    source: String,
+    prepare: String,
+    encode: String,
+    video_mode: String,
+}
+
+struct OperatorArgs {
+    connect: String,
+    cert_hash: String,
+    decode: String,
+    frames: u64,
+    interval: Duration,
+}
+
+fn flag_values(argv: impl Iterator<Item = String>) -> Vec<(String, String)> {
+    let mut argv = argv;
+    let mut pairs = Vec::new();
+    while let Some(flag) = argv.next() {
+        let Some(value) = argv.next() else { usage() };
+        pairs.push((flag, value));
+    }
+    pairs
+}
+
+fn robot_args(argv: impl Iterator<Item = String>) -> RobotArgs {
+    let mut args = RobotArgs {
+        listen: String::from("0.0.0.0:4433"),
+        source: String::from("videotestsrc is-live=true"),
+        prepare: String::from("video/x-raw,format=I420,width=1280,height=720,framerate=60/1"),
+        encode: String::from("ffmpegenc backend=software bitrate=4000000"),
+        video_mode: String::from("stream"),
+    };
+    for (flag, value) in flag_values(argv) {
+        match flag.as_str() {
+            "--listen" => args.listen = value,
+            "--source" => args.source = value,
+            "--prepare" => args.prepare = value,
+            "--encode" => args.encode = value,
+            "--video-mode" => args.video_mode = value,
+            _ => usage(),
+        }
+    }
+    args
+}
+
+fn operator_args(argv: impl Iterator<Item = String>) -> OperatorArgs {
+    let mut connect = None;
+    let mut cert_hash = None;
+    let mut args = OperatorArgs {
+        connect: String::new(),
+        cert_hash: String::new(),
+        decode: String::from("h264parse ! ffmpegdec thread-type=slice"),
+        frames: 1200,
+        interval: Duration::from_millis(100),
+    };
+    for (flag, value) in flag_values(argv) {
+        match flag.as_str() {
+            "--connect" => connect = Some(value),
+            "--cert-hash" => cert_hash = Some(value),
+            "--decode" => args.decode = value,
+            "--frames" => args.frames = value.parse().unwrap_or_else(|_| usage()),
+            "--interval-ms" => {
+                args.interval = Duration::from_millis(value.parse().unwrap_or_else(|_| usage()))
+            }
+            _ => usage(),
+        }
+    }
+    let (Some(connect), Some(cert_hash)) = (connect, cert_hash) else {
+        usage()
+    };
+    args.connect = connect;
+    args.cert_hash = cert_hash;
+    args
+}
+
+async fn echo_stamps(
+    mut incoming: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
+    stamp: Arc<AtomicU64>,
+) -> Result<(), String> {
+    while let Some(message) = incoming.recv().await {
+        let bytes = <[u8; STAMP_LEN]>::try_from(message.as_slice())
+            .map_err(|_| format!("a stamp is {STAMP_LEN} bytes, got {}", message.len()))?;
+        stamp.store(u64::from_le_bytes(bytes), Ordering::Relaxed);
+    }
+    Ok(())
+}
+
+async fn run_robot(args: RobotArgs) -> Result<(), String> {
+    let registry = default_registry();
+    let certificate = generate_certificate().map_err(|error| error.to_string())?;
+    eprintln!(
+        "g2g-control-latency robot: --cert-hash {}",
+        certificate.sha256_hex
+    );
+    let mut sink =
+        RemoteWtSink::new(format!("quic://{}", args.listen)).with_self_signed_listener(certificate);
+    AsyncElement::set_property(&mut sink, "video-mode", PropValue::Str(args.video_mode))
+        .map_err(|error| format!("video-mode: {error:?}"))?;
+    let channel = sink.open_data_channel();
+    let address = sink.listen().map_err(|error| format!("{error:?}"))?;
+    eprintln!("g2g-control-latency robot: listening on {address}");
+    sink.connect().await.map_err(|error| format!("{error:?}"))?;
+
+    let stamp = Arc::new(AtomicU64::new(0));
+    let source = parse_source(&registry, &args.source).map_err(|error| error.to_string())?;
+    let prepare = parse_chain(&registry, &args.prepare).map_err(|error| error.to_string())?;
+    let encode = parse_chain(&registry, &args.encode).map_err(|error| error.to_string())?;
+    let transforms = prepare
+        .into_iter()
+        .map(GraphNodeRef::Element)
+        .chain([GraphNodeRef::element(TimestampBurn::echoing(Arc::clone(
+            &stamp,
+        )))])
+        .chain(encode.into_iter().map(GraphNodeRef::Element));
+    let graph = linear_graph(
+        GraphNodeRef::Source(source),
+        transforms,
+        GraphNodeRef::element(sink),
+    );
+    let clock = WallClock::new();
+    let run = RunBuilder::new(graph, &clock, LINK_CAPACITY).run();
+    tokio::select! {
+        run = run => run.map(drop).map_err(|error| format!("{error:?}")),
+        echoed = echo_stamps(channel.incoming, stamp) => echoed,
+    }
+}
+
+#[derive(Debug)]
+struct StampReader {
+    histogram: Arc<LatencyHistogram>,
+    format: Option<(RawVideoFormat, u32)>,
+    last_stamp: u64,
+}
+
+impl AsyncElement for StampReader {
+    type ProcessFuture<'a>
+        = Pin<Box<dyn Future<Output = Result<(), G2gError>> + 'a>>
+    where
+        Self: 'a;
+
+    fn metadata(&self) -> ElementMetadata {
+        ElementMetadata::new(
+            "Echoed stamp reader",
+            "Sink/Video",
+            "Records the age of each new operator stamp burned into the video",
+            g2g_plugins::AARON_BOXER,
+        )
+    }
+
+    fn intercept_caps(&self, upstream_caps: &Caps) -> Result<Caps, G2gError> {
+        Ok(upstream_caps.clone())
+    }
+
+    fn caps_constraint_as_sink(&self) -> CapsConstraint<'_> {
+        CapsConstraint::AcceptsAny
+    }
+
+    fn configure_pipeline(&mut self, absolute_caps: &Caps) -> Result<ConfigureOutcome, G2gError> {
+        let Caps::RawVideo { format, width, .. } = absolute_caps else {
+            return Err(G2gError::CapsMismatch);
+        };
+        let width = width.fixed().ok_or(G2gError::CapsMismatch)?;
+        self.format = Some((*format, width));
+        Ok(ConfigureOutcome::Accepted)
+    }
+
+    fn process<'a>(
+        &'a mut self,
+        packet: PipelinePacket,
+        _out: &'a mut dyn OutputSink,
+    ) -> Self::ProcessFuture<'a> {
+        Box::pin(async move {
+            let PipelinePacket::DataFrame(frame) = packet else {
+                return Ok(());
+            };
+            let (format, width) = self.format.ok_or(G2gError::NotConfigured)?;
+            let luma = luma_samples(format).ok_or(G2gError::CapsMismatch)?;
+            let stride = format
+                .plane_stride(0, width)
+                .ok_or(G2gError::CapsMismatch)? as usize;
+            let pixels = frame
+                .domain
+                .as_system_slice()
+                .ok_or(G2gError::CapsMismatch)?;
+            let Some(stamp) = decode(pixels, stride, luma) else {
+                return Ok(());
+            };
+            // zero is burned until the robot receives the first stamp
+            if stamp == 0 || stamp == self.last_stamp {
+                return Ok(());
+            }
+            self.last_stamp = stamp;
+            self.histogram.record(monotonic_ns().saturating_sub(stamp));
+            Ok(())
+        })
+    }
+}
+
+async fn send_stamps(outgoing: tokio::sync::mpsc::UnboundedSender<Vec<u8>>, interval: Duration) {
+    let mut ticks = tokio::time::interval(interval);
+    loop {
+        ticks.tick().await;
+        if outgoing
+            .send(monotonic_ns().to_le_bytes().to_vec())
+            .is_err()
+        {
+            return;
+        }
+    }
+}
+
+async fn run_operator(args: OperatorArgs) -> Result<(), String> {
+    let registry = default_registry();
+    // a caller-mode source binds nothing, the address is unused
+    let unbound = std::net::SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, 0));
+    let mut source = RemoteWtSrc::new(unbound)
+        .with_caller(args.connect, args.cert_hash)
+        .with_frame_limit(args.frames);
+    let channel = source.open_data_channel();
+    let decode = parse_chain(&registry, &args.decode).map_err(|error| error.to_string())?;
+    let histogram = Arc::new(LatencyHistogram::new());
+    let reader = StampReader {
+        histogram: Arc::clone(&histogram),
+        format: None,
+        last_stamp: 0,
+    };
+    let graph: g2g_core::Graph<GraphNode> = linear_graph(
+        GraphNodeRef::source(source),
+        decode.into_iter().map(GraphNodeRef::Element),
+        GraphNodeRef::element(reader),
+    );
+    let clock = WallClock::new();
+    let run = RunBuilder::new(graph, &clock, LINK_CAPACITY).run();
+    tokio::select! {
+        run = run => run.map_err(|error| format!("{error:?}"))?,
+        () = send_stamps(channel.outgoing, args.interval) => return Err(String::from("the data channel closed")),
+    };
+    let latency = histogram.snapshot();
+    let nanos_to_ms = |ns: u64| ns as f64 / 1.0e6;
+    if latency.count == 0 {
+        return Err(String::from("no frame showed an echoed stamp"));
+    }
+    println!(
+        "control round trip mean {:.1} ms, p50 {:.1} ms, p99 {:.1} ms, max {:.1} ms, over {} commands",
+        nanos_to_ms(latency.mean_ns),
+        nanos_to_ms(latency.p50_ns),
+        nanos_to_ms(latency.p99_ns),
+        nanos_to_ms(latency.max_ns),
+        latency.count,
+    );
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    let mut argv = std::env::args().skip(1);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("build tokio runtime");
+    let result = match argv.next().as_deref() {
+        Some("robot") => runtime.block_on(run_robot(robot_args(argv))),
+        Some("operator") => runtime.block_on(run_operator(operator_args(argv))),
+        _ => usage(),
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("g2g-control-latency: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}

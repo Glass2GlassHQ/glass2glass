@@ -12,7 +12,7 @@ use g2g_plugins::clock::WallClock;
 use g2g_plugins::registry::default_registry;
 use g2g_plugins::remotewttrack::{RemoteWtTrackSink, RemoteWtTrackSrc};
 
-use crate::lineargraph::linear_graph;
+use g2g_core::runtime::linear_graph;
 
 const AUDIO_CATEGORY: &str = "g2g-desktop-audio";
 // audio delay grows with link depth
