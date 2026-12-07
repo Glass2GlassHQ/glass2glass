@@ -625,6 +625,10 @@ impl AsyncElement for MfEncode {
         true
     }
 
+    fn handles_bitrate_requests(&self) -> bool {
+        true
+    }
+
     /// The software encoder reads host memory, so it takes system frames only,
     /// and the allocation cascade turns that into a download demand on a GPU
     /// producer. A hardware encoder also reads D3D11 textures in place.
