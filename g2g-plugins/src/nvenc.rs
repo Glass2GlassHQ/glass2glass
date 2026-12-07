@@ -606,6 +606,13 @@ impl NvEnc {
         config.rc_params.rate_control_mode = ffi::NV_ENC_PARAMS_RC_CBR;
         config.rc_params.average_bit_rate = self.bitrate_bps;
         config.rc_params.max_bit_rate = self.bitrate_bps;
+        // nvenc's default VBV lets the first IDR take about half a second of bitrate, and a one-frame VBV is treated like the default
+        const VBV_FRAMES: u64 = 2;
+        let (rate_num, rate_den) = self.framerate_fraction();
+        let vbv_bits =
+            u64::from(self.bitrate_bps) * VBV_FRAMES * u64::from(rate_den) / u64::from(rate_num);
+        config.rc_params.vbv_buffer_size = u32::try_from(vbv_bits).unwrap_or(u32::MAX);
+        config.rc_params.vbv_initial_delay = config.rc_params.vbv_buffer_size;
 
         // The codec-specific arm of the config union: IDR period (NVENC leaves
         // it at the preset's value otherwise, so a finite gopLength alone would
@@ -1603,8 +1610,8 @@ mod ffi {
         pub qp_intra: u32,
     }
 
-    /// `NV_ENC_RC_PARAMS` (128 bytes). Only `rate_control_mode` /
-    /// `average_bit_rate` / `max_bit_rate` are set; the rest comes from the preset.
+    /// `NV_ENC_RC_PARAMS` (128 bytes). Only `rate_control_mode`, the bitrates and
+    /// the VBV size are set; the rest comes from the preset.
     /// The C bitfield block is one `u32` (`bitfields`).
     #[repr(C)]
     #[derive(Debug, Clone, Copy)]
@@ -2556,6 +2563,57 @@ pub(crate) mod tests {
             }
         }
         assert_eq!(enc.applied_bitrate_bps(), TARGET_BPS);
+    }
+
+    // low-amplitude noise defeats prediction but still compresses, so rate control sets the IDR size
+    fn nv12_noise(w: u32, h: u32, seed: u64) -> Vec<u8> {
+        let mut state = seed | 1;
+        (0..w as usize * h as usize * 3 / 2)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                120 + (state % 16) as u8
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn the_first_idr_stays_within_a_few_frames_of_budget() {
+        const W: u32 = 320;
+        const H: u32 = 240;
+        const BITRATE_BPS: u32 = 1_000_000;
+        const MOST_FRAMES_OF_BUDGET: usize = 4;
+        let _lock = encode_session_lock().await;
+        let Some(ctx_guard) = test_context() else {
+            return;
+        };
+        let mut enc = NvEnc::new().with_bitrate(BITRATE_BPS);
+        enc.configure_pipeline(&nv12(W, H)).unwrap();
+        let mut sink = CaptureSink::default();
+        let Some(frame) = upload_frame(ctx_guard.0, &nv12_noise(W, H, 1), W, H, W, 0) else {
+            std::eprintln!("skipping: CUDA alloc/upload failed");
+            return;
+        };
+        if enc
+            .process(PipelinePacket::DataFrame(frame), &mut sink)
+            .await
+            .is_err()
+        {
+            std::eprintln!("skipping: NVENC unavailable on this host");
+            return;
+        }
+        let (rate_num, rate_den) = DEFAULT_FRAMERATE;
+        let frame_budget_bytes = (BITRATE_BPS as usize / 8) * rate_den as usize / rate_num as usize;
+        let idr = sink
+            .frames
+            .first()
+            .expect("the first frame encodes at once");
+        assert!(
+            idr.len() <= frame_budget_bytes * MOST_FRAMES_OF_BUDGET,
+            "the first IDR is {} bytes against a {frame_budget_bytes} byte frame budget",
+            idr.len()
+        );
     }
 
     /// CUDA driver FFI used only to synthesize a device-resident input surface
