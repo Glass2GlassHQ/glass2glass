@@ -374,7 +374,10 @@ impl PacketTransport for WtTransport {
     }
 
     fn recv(conn: &mut Self::Conn) -> TransportFuture<'_, Option<PipelinePacket>> {
-        Box::pin(async move { conn.recv().await })
+        Box::pin(async move {
+            conn.probe_round_trip().await?;
+            conn.recv().await
+        })
     }
 
     fn request_keyframe(conn: &mut Self::Conn) -> TransportFuture<'_, ()> {

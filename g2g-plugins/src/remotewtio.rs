@@ -87,6 +87,7 @@ use crate::remotewttrack::{
 };
 use crate::remotewtvideo::{
     NextPacket, PacketOrder, PacketReorder, VideoMode, END_OF_STREAM_RECEIVED, KEYFRAME_REQUEST,
+    ROUND_TRIP_PROBE,
 };
 use crate::remotewtws::{TlsWebSocket, WsLink, WEBSOCKET_SCHEME};
 use crate::textencoding::hex_encode;
@@ -134,6 +135,13 @@ impl WtStream {
         match self {
             WtStream::Quic(stream) => stream.request_keyframe().await,
             WtStream::WebSocket(link) => link.request_keyframe(),
+        }
+    }
+
+    pub(crate) async fn probe_round_trip(&mut self) -> Result<(), G2gError> {
+        match self {
+            WtStream::Quic(stream) => stream.probe_round_trip().await,
+            WtStream::WebSocket(_) => Ok(()),
         }
     }
 
@@ -309,6 +317,7 @@ struct ReceiveOrdering {
     stream_done: bool,
     datagrams_closed: bool,
     uni_closed: bool,
+    round_trip_probed_at: Option<Instant>,
 }
 
 #[derive(Debug)]
@@ -396,6 +405,7 @@ impl QuicStream {
                 stream_done: false,
                 datagrams_closed: false,
                 uni_closed: false,
+                round_trip_probed_at: None,
             },
             receiver_finished: false,
             bitrate_adaptation: settings.bitrate_limits.map(BitrateAdaptation::new),
@@ -493,10 +503,9 @@ impl QuicStream {
                 return requested;
             };
             let received = &bytes[..count];
-            if received
-                .iter()
-                .any(|byte| ![KEYFRAME_REQUEST, END_OF_STREAM_RECEIVED].contains(byte))
-            {
+            if received.iter().any(|byte| {
+                ![KEYFRAME_REQUEST, END_OF_STREAM_RECEIVED, ROUND_TRIP_PROBE].contains(byte)
+            }) {
                 g2g_warn!(
                     Target::category("remotewt"),
                     "ignoring unknown bytes on the keyframe request stream"
@@ -509,6 +518,24 @@ impl QuicStream {
 
     pub(crate) async fn request_keyframe(&mut self) -> Result<(), G2gError> {
         self.tx.write_all(&[KEYFRAME_REQUEST]).await.map_err(wt_err)
+    }
+
+    pub(crate) async fn probe_round_trip(&mut self) -> Result<(), G2gError> {
+        // quinn's keep-alive restarts on every received packet, so a receiver of steady video takes no round-trip samples
+        const ROUND_TRIP_PROBE_INTERVAL: Duration = Duration::from_millis(100);
+        let due = self
+            .receiving
+            .round_trip_probed_at
+            .is_none_or(|probed_at| probed_at.elapsed() >= ROUND_TRIP_PROBE_INTERVAL);
+        if !due {
+            return Ok(());
+        }
+        self.tx
+            .write_all(&[ROUND_TRIP_PROBE])
+            .await
+            .map_err(wt_err)?;
+        self.receiving.round_trip_probed_at = Some(Instant::now());
+        Ok(())
     }
 
     pub(crate) fn take_bitrate(&mut self) -> Option<u32> {

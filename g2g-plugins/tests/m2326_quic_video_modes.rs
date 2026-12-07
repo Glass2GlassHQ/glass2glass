@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use g2g_core::caps::framerate_q16_period_ns;
+use g2g_core::metrics::monotonic_ns;
 use g2g_core::query::LatencyReport;
 use g2g_core::runtime::SourceLoop;
 use g2g_core::{
@@ -35,6 +36,8 @@ struct UdpRelay {
     host_to_client_bytes: Arc<AtomicU64>,
     // 0 forwards everything, otherwise host-to-client packets past this rate are dropped
     host_to_client_bytes_per_second: Arc<AtomicU64>,
+    // 0 forwards at once, otherwise client-to-host packets wait this many milliseconds
+    client_to_host_delay_ms: Arc<AtomicU64>,
 }
 
 // a router's tail drop on a slow link, with this much burst
@@ -50,6 +53,8 @@ impl UdpRelay {
         let forwarded = host_to_client_bytes.clone();
         let host_to_client_bytes_per_second = Arc::new(AtomicU64::new(0));
         let rate_limit = host_to_client_bytes_per_second.clone();
+        let client_to_host_delay_ms = Arc::new(AtomicU64::new(0));
+        let delay_ms = client_to_host_delay_ms.clone();
         tokio::spawn(async move {
             let mut random = RELAY_SEED;
             let mut tokens = RATE_LIMIT_BURST_BYTES;
@@ -90,6 +95,16 @@ impl UdpRelay {
                     client
                 } else {
                     client = Some(from);
+                    let delay = Duration::from_millis(delay_ms.load(Ordering::Relaxed));
+                    if !delay.is_zero() {
+                        let socket = socket.clone();
+                        let packet = buffer[..length].to_vec();
+                        tokio::spawn(async move {
+                            tokio::time::sleep(delay).await;
+                            let _ = socket.send_to(&packet, host).await;
+                        });
+                        continue;
+                    }
                     host
                 };
                 let _ = socket.send_to(&buffer[..length], to).await;
@@ -100,6 +115,7 @@ impl UdpRelay {
             blackhole,
             host_to_client_bytes,
             host_to_client_bytes_per_second,
+            client_to_host_delay_ms,
         }
     }
 }
@@ -115,6 +131,8 @@ struct Received {
 struct RecordingOut {
     frames: Vec<Received>,
     arrivals: Vec<Instant>,
+    // how old each stamped frame reads on arrival, after the source's path shift
+    ages_ns: Vec<u64>,
     controls: Vec<&'static str>,
     ask_for_keyframe_at: Option<u64>,
     latency: Option<LatencyReport>,
@@ -137,6 +155,10 @@ impl OutputSink for RecordingOut {
                     keyframe: frame.timing.keyframe,
                 });
                 self.arrivals.push(Instant::now());
+                if frame.timing.arrival_ns != 0 {
+                    self.ages_ns
+                        .push(monotonic_ns().saturating_sub(frame.timing.arrival_ns));
+                }
                 if self.ask_for_keyframe_at == Some(frame.sequence) {
                     PushOutcome::Reconfigure(Reconfigure::ForceKeyframe)
                 } else {
@@ -213,6 +235,7 @@ impl FakeEncoder {
     async fn send_next(&mut self, sink: &mut RemoteWtSink) {
         let mut frame = test_frame(self.next as u8, self.frame_len);
         frame.sequence = self.next;
+        frame.timing.arrival_ns = monotonic_ns();
         frame.timing.keyframe = core::mem::take(&mut self.keyframe_pending);
         sink.process(PipelinePacket::DataFrame(frame), &mut NullOut)
             .await
@@ -862,5 +885,55 @@ async fn a_link_with_room_to_spare_raises_the_target_to_the_ceiling() {
     assert!(
         targets.windows(2).all(|pair| pair[1] > pair[0]),
         "the sink lowered the target on a clear link: {targets:?}"
+    );
+}
+
+#[tokio::test]
+async fn the_receiver_drops_a_round_trip_it_measured_during_a_slow_start() {
+    const STARTUP_DELAY_MS: u64 = 100;
+    const STARTUP_FRAMES: u64 = 40;
+    const FRAMES: u64 = 400;
+    const LAST_FRAMES: usize = 50;
+    // half the startup round trip is 50 ms, and loopback adds well under a millisecond
+    const MOST_AGE: Duration = Duration::from_millis(20);
+    let Host {
+        mut sink,
+        port,
+        hash,
+    } = host(VideoMode::Stream);
+    let relay = UdpRelay::start(([127, 0, 0, 1], port).into(), 0).await;
+    relay
+        .client_to_host_delay_ms
+        .store(STARTUP_DELAY_MS, Ordering::Relaxed);
+    let mut source = client(format!("quic://{}", relay.address), hash);
+    let mut out = RecordingOut::default();
+
+    let send = async {
+        sink.connect().await.expect("accept the client");
+        sink.configure_pipeline(&test_caps()).expect("configure");
+        let mut encoder = FakeEncoder::new();
+        for _ in 0..FRAMES {
+            if encoder.next == STARTUP_FRAMES {
+                relay.client_to_host_delay_ms.store(0, Ordering::Relaxed);
+            }
+            encoder.send_next(&mut sink).await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        sink.process(PipelinePacket::Eos, &mut NullOut)
+            .await
+            .expect("eos");
+    };
+    tokio::time::timeout(SESSION_TIMEOUT, async {
+        tokio::join!(send, receive(&mut source, &mut out))
+    })
+    .await
+    .expect("the session finishes in time");
+
+    let mut last_ages = out.ages_ns[out.ages_ns.len() - LAST_FRAMES..].to_vec();
+    last_ages.sort_unstable();
+    let median_age = Duration::from_nanos(last_ages[LAST_FRAMES / 2]);
+    assert!(
+        median_age < MOST_AGE,
+        "frames read {median_age:?} old on a loopback path"
     );
 }

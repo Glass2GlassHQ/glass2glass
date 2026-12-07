@@ -251,7 +251,10 @@ The Linux client decodes with `ffmpegdec` and the Windows client with
 
 On exit the client prints glass-to-glass latency: the time from the host's
 capture to the present, from the frame's arrival stamp. Encoders keep that stamp
-by pts, and `remotewt` shifts it by half the QUIC round trip. The mean and max
+by pts, and `remotewt` shifts it by half the QUIC round trip. The source
+writes a one-byte probe on the back channel every 100 ms, because quinn takes
+round-trip samples only from packets that need an acknowledgement, and a
+receiver of steady video otherwise sends none. The mean and max
 are exact, and p50 and p99 read at most 1/16 high.
 
 The planned Chrome client uses the same WebTransport session and message
