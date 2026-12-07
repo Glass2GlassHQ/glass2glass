@@ -107,8 +107,9 @@ LAN, and a host off the LAN needs a forwarded UDP port.
 
 ## QUIC session
 
-- The host sets `remotewtsink max-bitrate` to `--bitrate`, so the encoder
-  starts there, drops as the QUIC path congests and climbs back as it clears.
+- The host sets `remotewtsink max-bitrate` to `--bitrate`. The encoder opens
+  at the sink's `min-bitrate`, doubles each clear 250 ms until the path
+  congests, then drops as it congests and climbs back as it clears.
 - Stream-per-frame mode: a frame the client has not finished when a newer
   keyframe is queued is reset, since nothing after the keyframe needs it.
 - The host destroys the virtual device a removal packet names.
@@ -382,7 +383,7 @@ Host flags, all of them real properties the process applies:
 | `--token` | bearer token for `remotewt`, supplied by the state directory when one is configured | required for a standalone native host |
 | `--monitor-index` | which monitor to capture, Windows | -1 |
 | `--fps` | capture rate | 60 |
-| `--bitrate` | bits per second the encoder starts at, the most the host adapts up to | 4000000 |
+| `--bitrate` | the most bits per second the host adapts up to | 4000000 |
 | `--audio` | capture and send audio | true |
 | `--video-mode` | `stream`, `stream-per-frame` or `datagrams` | `stream` |
 | `--x11-display` | capture this X display and inject through XTest, Linux | none |

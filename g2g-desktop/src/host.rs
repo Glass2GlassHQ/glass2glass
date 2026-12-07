@@ -302,8 +302,20 @@ fn host_graph(
     sink: RemoteWtSink,
     sizes: watch::Sender<Option<ScreenSize>>,
 ) -> Result<Graph<GraphNode>, HostError> {
-    let encode = parse_chain(&default_registry(), &encoder.launch_chain(settings))
-        .map_err(HostError::Launch)?;
+    // remotewtsink's bitrate adaptation starts at min-bitrate, and encoders size the first keyframe for the bitrate they open at
+    let Some(PropValue::Uint(start_bitrate)) = AsyncElement::get_property(&sink, "min-bitrate")
+    else {
+        unreachable!("remotewtsink has a min-bitrate");
+    };
+    let encoder_settings = HostSettings {
+        bitrate: u32::try_from(start_bitrate).expect("min-bitrate fits in u32"),
+        ..settings.clone()
+    };
+    let encode = parse_chain(
+        &default_registry(),
+        &encoder.launch_chain(&encoder_settings),
+    )
+    .map_err(HostError::Launch)?;
     let mut capture = capture.into_iter();
     let source = capture.next().expect("capture starts with a source");
     let transforms = capture

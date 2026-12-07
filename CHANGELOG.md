@@ -6,6 +6,7 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M2719: the `g2g-desktop` host opens its encoder at the adaptive bitrate floor.
 - M2718: `mfencode` applies bitrate targets from a downstream sink.
 - M2717: `remotewtsink` bitrate adaptation starts at `min-bitrate` and doubles until the path congests.
 - M2716: encoders apply a bitrate target that answers their first caps push.
