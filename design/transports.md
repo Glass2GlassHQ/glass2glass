@@ -1013,7 +1013,10 @@ through `take_bitrate`. Every 250 ms it reads quinn's stats. The path counts as
 congested when quinn recorded a new congestion event, when the round trip sits
 more than 20 ms over the path's minimum, or when datagrams waited unsent or a
 frame stream stalled. The target starts at `min-bitrate` (default 500 kbit/s)
-and doubles each clear interval until the first congestion. After that,
+and doubles each clear interval until the first congestion. During slow start
+a round trip over the limit counts only when it is rising, and not in the
+first interval, because quinn's smoothed round trip still carries the
+receiver's startup and falls from it. After that,
 congestion sets the target to 85% of the bytes delivered in that interval, sent
 minus lost, and a clear interval raises it 5%, always within `min-bitrate` and
 `max-bitrate`. The encoder still opens at its own `bitrate`, so the first

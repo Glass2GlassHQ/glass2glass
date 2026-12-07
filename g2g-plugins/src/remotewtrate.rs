@@ -37,6 +37,7 @@ pub(crate) struct BitrateAdaptation {
     interval_start: Option<PathSample>,
     backlogged_in_interval: bool,
     slow_start: bool,
+    judged_an_interval: bool,
 }
 
 impl BitrateAdaptation {
@@ -48,6 +49,7 @@ impl BitrateAdaptation {
             interval_start: None,
             backlogged_in_interval: false,
             slow_start: true,
+            judged_an_interval: false,
         }
     }
 
@@ -61,8 +63,12 @@ impl BitrateAdaptation {
         if elapsed < ADAPT_INTERVAL {
             return;
         }
+        let queueing = sample.rtt > sample.min_rtt + QUEUE_DELAY_LIMIT;
+        // the first interval's round trip includes the receiver starting up, and quinn's smoothed round trip falls from it while slow start runs
+        let rtt_rising = self.judged_an_interval && sample.rtt >= start.rtt;
+        let queue_growing = queueing && (!self.slow_start || rtt_rising);
         let congested = sample.congestion_events > start.congestion_events
-            || sample.rtt > sample.min_rtt + QUEUE_DELAY_LIMIT
+            || queue_growing
             || self.backlogged_in_interval;
         self.slow_start &= !congested;
         let target = if congested {
@@ -78,6 +84,7 @@ impl BitrateAdaptation {
         self.target_bps = target.clamp(self.limits.min_bps, self.limits.max_bps);
         self.interval_start = Some(sample);
         self.backlogged_in_interval = false;
+        self.judged_an_interval = true;
     }
 
     pub(crate) fn take_target(&mut self) -> Option<u32> {
@@ -151,6 +158,39 @@ mod tests {
             targets,
             [500_000, 1_000_000, 2_000_000, 1_700_000, 1_785_000],
             "after the first congestion a clear interval adds 5 percent instead of doubling"
+        );
+    }
+
+    #[test]
+    fn slow_start_ends_on_a_rising_round_trip_but_not_a_falling_one() {
+        let start = Instant::now();
+        let queueing_rtt = MIN_RTT + QUEUE_DELAY_LIMIT * 2;
+        let rtts = [
+            MIN_RTT,
+            // the receiver starting up, in the first interval
+            queueing_rtt * 2,
+            // falling
+            queueing_rtt,
+            // rising
+            queueing_rtt * 3,
+            MIN_RTT,
+        ];
+        let mut adaptation = BitrateAdaptation::new(LIMITS);
+        let mut targets = Vec::new();
+        for (interval, rtt) in (0u32..).zip(rtts) {
+            let mut next = sample(
+                start,
+                ADAPT_INTERVAL * interval,
+                TWO_MEGABITS_IN_AN_INTERVAL * u64::from(interval),
+            );
+            next.rtt = rtt;
+            adaptation.observe(next);
+            targets.extend(adaptation.take_target());
+        }
+        assert_eq!(
+            targets,
+            [500_000, 1_000_000, 2_000_000, 1_700_000, 1_785_000],
+            "slow start doubles through the first interval and a falling round trip, and a rising one ends it"
         );
     }
 
