@@ -17,6 +17,8 @@ required-features = ["session"]
 [features]
 session = [
     "dep:g2g-core",
+    "dep:hex",
+    "dep:sha2",
     "dep:g2g-wayland-display",
     "dep:x11rb",
     "g2g-plugins/webtransport",
@@ -51,7 +53,6 @@ gamestream = [
     "dep:dirs",
     "dep:form_urlencoded",
     "dep:gethostname",
-    "dep:hex",
     "dep:httparse",
     "dep:mdns-sd",
     "dep:rand",
@@ -59,7 +60,6 @@ gamestream = [
     "dep:ring",
     "dep:rsa",
     "dep:rustls",
-    "dep:sha2",
     "dep:tokio-rustls",
     "dep:x509-parser",
 ]

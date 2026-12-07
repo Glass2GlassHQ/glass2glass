@@ -11,12 +11,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use g2g_core::runtime::{parse_element, parse_source, run_simple_pipeline, GraphNodeRef};
+use g2g_core::runtime::{
+    parse_element, parse_source, run_simple_pipeline, GraphNodeRef, SourceLoop,
+};
 use g2g_core::{
     AsyncElement, Caps, CapsConstraint, ConfigureOutcome, G2gError, OutputSink, PipelinePacket,
+    PropValue,
 };
 use g2g_desktop::host::{
-    run_session, HostCapture, HostEncoder, HostError, HostListener, HostSettings,
+    run_session, token_passphrase, HostCapture, HostEncoder, HostError, HostListener, HostSettings,
 };
 use g2g_desktop::injection::{GamepadRumble, ScreenSize};
 use g2g_desktop::packet::{CursorImage, Event, MotorLevels, PacketReader, PacketWriter, Side};
@@ -81,7 +84,7 @@ fn host_listener(settings: &HostSettings) -> (HostListener, String) {
     let certificate = generate_certificate().unwrap();
     let cert_hash = certificate.sha256_hex.clone();
     let listener = HostListener::bind(
-        SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
         certificate,
         settings,
     )
@@ -92,13 +95,23 @@ fn host_listener(settings: &HostSettings) -> (HostListener, String) {
 fn client_source(
     listener: &HostListener,
     cert_hash: &str,
-    token: &str,
+    greeting_token: &str,
 ) -> (RemoteWtSrc, DataChannelEnds) {
-    let location = format!("quic://{}", listener.local_addr());
+    let location = format!("quic://127.0.0.1:{}", listener.local_addr().port());
     let mut source = RemoteWtSrc::new(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)))
         .with_caller(location, cert_hash);
+    // a wrong token as the passphrase fails the QUIC handshake, so only the greeting differs
+    SourceLoop::set_property(
+        &mut source,
+        "passphrase",
+        PropValue::Str(token_passphrase(TOKEN)),
+    )
+    .unwrap();
     let channel = source.open_data_channel();
-    channel.outgoing.send(token.as_bytes().to_vec()).unwrap();
+    channel
+        .outgoing
+        .send(greeting_token.as_bytes().to_vec())
+        .unwrap();
     (source, channel)
 }
 

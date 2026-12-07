@@ -24,6 +24,7 @@ use g2g_plugins::registry::default_registry;
 use g2g_plugins::remotewtio::SelfSignedCertificate;
 use g2g_plugins::remotewtsink::RemoteWtSink;
 use g2g_plugins::remotewttrack::RemoteWtTrackSink;
+use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tokio::sync::{mpsc, watch};
 
@@ -102,6 +103,11 @@ pub fn check_token_len(token: &str) -> Result<(), HostError> {
     Ok(())
 }
 
+// remotewtsink refuses a non-loopback listener without a passphrase, and its 10 to 79 characters don't fit every token
+pub fn token_passphrase(token: &str) -> String {
+    hex::encode(Sha256::digest(token.as_bytes()))
+}
+
 #[derive(Debug)]
 pub struct HostListener {
     sink: RemoteWtSink,
@@ -118,6 +124,12 @@ impl HostListener {
     ) -> Result<Self, HostError> {
         let mut sink =
             RemoteWtSink::new(format!("quic://{address}")).with_self_signed_listener(certificate);
+        AsyncElement::set_property(
+            &mut sink,
+            "passphrase",
+            PropValue::Str(token_passphrase(&settings.token)),
+        )
+        .expect("a sha-256 hex digest is a valid passphrase length");
         AsyncElement::set_property(
             &mut sink,
             "congestion-control",

@@ -7,10 +7,11 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 
 use g2g_core::metrics::LatencyHistogram;
+use g2g_core::runtime::SourceLoop;
 use g2g_core::runtime::{
     parse_chain, GraphNode, GraphNodeRef, Observer, ParseError, RunBuilder, RunStats, VisitRecorder,
 };
-use g2g_core::{G2gError, Graph};
+use g2g_core::{G2gError, Graph, PropValue};
 use g2g_plugins::clock::WallClock;
 use g2g_plugins::cursorshape::CursorShape;
 use g2g_plugins::registry::default_registry;
@@ -23,6 +24,7 @@ use tokio::sync::{mpsc, watch};
 use crate::audio;
 use crate::gamepadcapture::capture_gamepads;
 use crate::hid::{usage_from_scancode, ScancodeSet};
+use crate::host::token_passphrase;
 use crate::injection::GamepadRumble;
 use crate::packet::{
     CursorImage, Event, EventKind, PacketReader, PacketWriter, RemovableDevice, Side, TouchPhase,
@@ -318,6 +320,12 @@ pub async fn run_client(
         ClientTransport::WebSocket => RemoteWtSrc::new(unbound).with_caller(websocket, hash),
     }
     .with_reconnect();
+    SourceLoop::set_property(
+        &mut source,
+        "passphrase",
+        PropValue::Str(token_passphrase(&settings.token)),
+    )
+    .expect("a sha-256 hex digest is a valid passphrase length");
     // the host reads the token as the first data channel message of each connection
     let data_channel = source.open_data_channel_with_greeting(settings.token.as_bytes().to_vec());
     let audio_track = settings.audio.then(|| source.open_track());

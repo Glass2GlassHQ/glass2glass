@@ -6,6 +6,7 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M2721: `g2g-desktop` host and client derive the remotewt passphrase from the token, so the host starts on a non-loopback address again.
 - M2720: `nvenc` limits its rate control buffer to two frames, so keyframes stay small.
 - M2719: the `g2g-desktop` host opens its encoder at the adaptive bitrate floor.
 - M2718: `mfencode` applies bitrate targets from a downstream sink.

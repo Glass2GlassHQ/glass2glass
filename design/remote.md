@@ -76,7 +76,9 @@ LAN, and a host off the LAN needs a forwarded UDP port.
    gets its own source. The portal dialog is the wrong tool for a service.
 9. The bearer token is the first message on the message channel and is
    compared in constant time before capture starts. A bad token closes the
-   connection. OIDC, a URL scheme, and installers do not
+   connection. Host and client also set the remotewt `passphrase` to the hex
+   SHA-256 of the token, since `remotewtsink` refuses a non-loopback listener
+   without one, so a client with the wrong token fails the handshake. OIDC, a URL scheme, and installers do not
    block the first LAN session.
 10. A network that blocks UDP falls back to WebSocket over TLS on the same
     port number over TCP. The client dials `quic://` and dials `wss://` when
