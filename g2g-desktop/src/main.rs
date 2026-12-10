@@ -1045,6 +1045,18 @@ fn submit_pin(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Erro
     Ok(())
 }
 
+#[cfg(unix)]
+async fn stop_requested() -> std::io::Result<()> {
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    tokio::select! {
+        interrupted = tokio::signal::ctrl_c() => interrupted,
+        _ = terminate.recv() => Ok(()),
+    }
+}
+
+#[cfg(not(unix))]
+use tokio::signal::ctrl_c as stop_requested;
+
 fn main() -> ExitCode {
     g2g_core::log::init_from_env();
     let mut args = std::env::args().skip(1);
@@ -1056,7 +1068,15 @@ fn main() -> ExitCode {
     let local = tokio::task::LocalSet::new();
     let result = match command.as_deref() {
         Some("host") => parse_flags(args, &[&HOST_FLAGS[..], &PLATFORM_HOST_FLAGS].concat())
-            .and_then(|flags| runtime.block_on(local.run_until(host(flags)))),
+            .and_then(|flags| {
+                runtime.block_on(local.run_until(async {
+                    // the default signal action exits without the drops that stop --run and remove the X display lock
+                    tokio::select! {
+                        hosted = host(flags) => hosted,
+                        stopped = stop_requested() => Ok(stopped?),
+                    }
+                }))
+            }),
         Some("client") => parse_flags(args, &CLIENT_FLAGS)
             .and_then(|flags| runtime.block_on(local.run_until(client(flags)))),
         #[cfg(feature = "gamestream")]
