@@ -62,14 +62,13 @@ use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
 
 use alloc::boxed::Box;
 use alloc::string::String;
 
 use smithay_client_toolkit::reexports::calloop::channel::{channel, Sender as CalloopSender};
 
-use crate::worker_ready::Handshake;
+use crate::worker_ready::{admit_frame, Handshake};
 use g2g_core::element::{PresentationStats, QosMessage};
 use g2g_core::memory::{GpuDevice, OwnedCudaBuffer};
 use g2g_core::metrics::{monotonic_ns, LatencyHistogram, LatencySnapshot};
@@ -122,6 +121,7 @@ pub struct CudaGlSink {
     title: String,
     app_id: String,
     cmd_tx: Option<CalloopSender<WorkerCmd<OwnedCudaBuffer>>>,
+    window_startup: Option<Arc<Handshake>>,
     worker: Option<JoinHandle<()>>,
     video: Option<GlVideo>,
     force_aspect: Arc<AtomicBool>,
@@ -160,6 +160,7 @@ impl CudaGlSink {
             title: String::from("glass2glass"),
             app_id: String::from("io.glass2glass.CudaGlSink"),
             cmd_tx: None,
+            window_startup: None,
             worker: None,
             video: None,
             force_aspect: Arc::new(AtomicBool::new(true)),
@@ -443,11 +444,7 @@ impl AsyncElement for CudaGlSink {
             })
             .map_err(|_| G2gError::Hardware(HardwareError::Other))?;
 
-        if !ready.wait(Duration::from_secs(5)) {
-            let _ = tx.send(WorkerCmd::Shutdown);
-            let _ = join.join();
-            return Err(G2gError::Hardware(HardwareError::Other));
-        }
+        self.window_startup = Some(ready);
 
         self.cmd_tx = Some(tx);
         self.worker = Some(join);
@@ -479,6 +476,13 @@ impl AsyncElement for CudaGlSink {
                             self.cuda_device_id
                         );
                         return Err(G2gError::UnsupportedDomain);
+                    }
+                    if !admit_frame(
+                        &mut self.window_startup,
+                        &self.pacer,
+                        g2g_core::log::short_type_name::<Self>(),
+                    )? {
+                        return Ok(());
                     }
                     // PTS pacing: hold the frame until its deadline on the
                     // elected clock, or drop it when it is already too late (the

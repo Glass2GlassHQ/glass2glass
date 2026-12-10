@@ -71,7 +71,7 @@ use crate::videoflip::frame_orientation;
 use crate::win32window::{
     client_size, create_swapchain_child, create_window, pump_messages, resize_client,
 };
-use crate::worker_ready::{worker_gone, Handshake};
+use crate::worker_ready::{admit_frame, worker_gone, Handshake};
 use g2g_core::element::{PresentationStats, QosMessage};
 use g2g_core::frame::Frame;
 use g2g_core::memory::{DomainSet, MemoryDomainKind, SystemSlice};
@@ -120,6 +120,7 @@ enum WorkerCmd {
 pub struct D3D11Sink {
     title: String,
     cmd_tx: Option<Sender<WorkerCmd>>,
+    window_startup: Option<Arc<Handshake>>,
     worker: Option<JoinHandle<()>>,
     width: u32,
     height: u32,
@@ -159,6 +160,7 @@ impl D3D11Sink {
         Self {
             title: String::from("glass2glass"),
             cmd_tx: None,
+            window_startup: None,
             worker: None,
             width: 0,
             height: 0,
@@ -390,11 +392,7 @@ impl AsyncElement for D3D11Sink {
             })
             .map_err(|_| G2gError::Hardware(HardwareError::Other))?;
 
-        if !ready.wait(Duration::from_secs(5)) {
-            let _ = tx.send(WorkerCmd::Shutdown);
-            let _ = join.join();
-            return Err(G2gError::Hardware(HardwareError::Other));
-        }
+        self.window_startup = Some(ready);
 
         self.cmd_tx = Some(tx);
         self.worker = Some(join);
@@ -420,6 +418,13 @@ impl AsyncElement for D3D11Sink {
                         && domain.as_system_slice().is_none()
                     {
                         return Err(G2gError::UnsupportedDomain);
+                    }
+                    if !admit_frame(
+                        &mut self.window_startup,
+                        &self.pacer,
+                        g2g_core::log::short_type_name::<Self>(),
+                    )? {
+                        return Ok(());
                     }
                     // PTS pacing: hold the frame until its deadline on the
                     // elected clock, or drop it when it is already too late (the

@@ -44,7 +44,6 @@ use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
 
 use alloc::boxed::Box;
 use alloc::string::String;
@@ -75,7 +74,7 @@ use crate::windowworker::CursorShapes;
 use crate::windowworker::{
     present_on_worker, WindowParams, WindowRenderer, WorkerChannels, WorkerCmd,
 };
-use crate::worker_ready::{worker_gone, Handshake};
+use crate::worker_ready::{admit_frame, worker_gone, Handshake};
 use g2g_core::element::{PresentationStats, QosMessage};
 use g2g_core::log::{short_type_name, LogName, LogSource, Target};
 use g2g_core::memory::{DomainSet, MemoryDomainKind};
@@ -90,14 +89,6 @@ use g2g_core::{
 
 /// Worker thread name, also the prefix on the worker's error lines.
 const WORKER_NAME: &str = "g2g-wgpusink";
-
-/// How long to wait for the compositor to map the window before giving up, so a
-/// hung compositor fails the pipeline instead of blocking it forever.
-const WINDOW_READY_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// How long each wait on the readiness latch runs before the worker's error
-/// channel is checked again.
-const WINDOW_READY_POLL: Duration = Duration::from_millis(50);
 
 /// A window dimension property left at this value follows the video geometry.
 const FOLLOW_VIDEO: u32 = 0;
@@ -146,10 +137,7 @@ pub struct WgpuPresentSink {
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     keyboard_grab: bool,
     latency: Arc<LatencyHistogram>,
-    /// Why the worker could not bring its window up, sent once by the worker and
-    /// read while waiting for the readiness handshake, so a setup failure is
-    /// reported in plain words instead of as a silent timeout.
-    startup_error: Option<std::sync::mpsc::Receiver<String>>,
+    window_startup: Option<Arc<Handshake>>,
     /// Runner-assigned instance name, so this sink's own error lines name it.
     log_name: LogName,
     /// PTS pacing + QoS late-drop, on top of the worker's present-paced ack: idle
@@ -208,7 +196,7 @@ impl WgpuPresentSink {
             #[cfg(any(target_os = "linux", target_os = "windows"))]
             keyboard_grab: false,
             latency: Arc::new(LatencyHistogram::new()),
-            startup_error: None,
+            window_startup: None,
             log_name: LogName::new(),
             pacer: PresentationPacer::for_video_sink(),
         }
@@ -344,28 +332,6 @@ impl WgpuPresentSink {
         )
     }
 
-    /// Wait for the worker to map its window, or for it to say why it could not.
-    /// Polls both so a failed setup reports its reason at once rather than after
-    /// the full timeout, and a hung compositor still gives up.
-    fn await_window(
-        &self,
-        ready: &Handshake,
-        errors: &std::sync::mpsc::Receiver<String>,
-    ) -> Result<(), String> {
-        let deadline = Instant::now() + WINDOW_READY_TIMEOUT;
-        loop {
-            if ready.wait(WINDOW_READY_POLL) {
-                return Ok(());
-            }
-            if let Ok(reason) = errors.try_recv() {
-                return Err(reason);
-            }
-            if Instant::now() >= deadline {
-                return Err(String::from("the compositor never configured the window"));
-            }
-        }
-    }
-
     /// Open the window and bring its renderer up, once. Deferred to the first
     /// frame on purpose: a launch line negotiates a placeholder geometry and only
     /// learns the real one when the decoder has read the stream, so opening at
@@ -403,7 +369,7 @@ impl WgpuPresentSink {
 
         let ready = Arc::new(Handshake::new());
         let ready_for_worker = Arc::clone(&ready);
-        let (error_tx, error_rx) = std::sync::mpsc::channel();
+        let failed = Arc::clone(&ready);
 
         let join = thread::Builder::new()
             .name(String::from(WORKER_NAME))
@@ -448,19 +414,12 @@ impl WgpuPresentSink {
                         )
                     };
                 if let Err(e) = run_window(build, params, channels) {
-                    let _ = error_tx.send(alloc::format!("{e}"));
+                    failed.fail(alloc::format!("{e}"));
                 }
             })
             .map_err(|_| G2gError::Hardware(HardwareError::Other))?;
 
-        if let Err(reason) = self.await_window(&ready, &error_rx) {
-            let _ = tx.send(WorkerCmd::Shutdown);
-            let _ = join.join();
-            g2g_error!(self, "cannot open a window to present on: {reason}");
-            return Err(G2gError::Hardware(HardwareError::Other));
-        }
-
-        self.startup_error = Some(error_rx);
+        self.window_startup = Some(ready);
         self.cmd_tx = Some(tx);
         self.worker = Some(join);
         Ok(())
@@ -722,6 +681,13 @@ impl AsyncElement for WgpuPresentSink {
             match packet {
                 PipelinePacket::DataFrame(frame) => {
                     self.open_window()?;
+                    if !admit_frame(
+                        &mut self.window_startup,
+                        &self.pacer,
+                        short_type_name::<Self>(),
+                    )? {
+                        return Ok(());
+                    }
                     // PTS pacing: hold the frame until its deadline on the elected
                     // clock, or drop it when it is already too late (the QoS
                     // bound) or outside the segment. Unpaced without a clock:
@@ -1052,33 +1018,38 @@ mod tests {
         assert!(sink.cmd_tx.is_none(), "no window worker was started");
     }
 
-    /// A worker that cannot bring its window up reports why, and reports it at
-    /// once rather than after the full readiness timeout (the failure path a
-    /// missing compositor or an adapter that cannot present takes).
-    #[test]
-    fn a_worker_that_cannot_start_reports_its_reason() {
-        let sink = WgpuPresentSink::new();
-        let ready = Handshake::new();
-        let (errors_tx, errors) = std::sync::mpsc::channel();
-        errors_tx
-            .send(String::from(
-                "no GPU adapter here can present to this Wayland display",
-            ))
-            .unwrap();
+    #[tokio::test]
+    async fn a_live_frame_is_dropped_while_the_window_opens() {
+        let mut sink = WgpuPresentSink::new().with_sync(false);
+        sink.configure_pipeline(&Caps::RawVideo {
+            format: g2g_core::RawVideoFormat::Rgba8,
+            width: Dim::Fixed(2),
+            height: Dim::Fixed(2),
+            framerate: Rate::Any,
+            interlace: g2g_core::Interlace::Any,
+            colorimetry: g2g_core::Colorimetry::UNKNOWN,
+            pixel_aspect: PixelAspect::Any,
+        })
+        .unwrap();
+        AsyncElement::set_clock_sync(
+            &mut sink,
+            ClockSync::new(Arc::new(g2g_core::MonotonicClock), 0)
+                .with_path_latency(g2g_core::query::LatencyReport::live(0, None)),
+        );
+        let (tx, worker) = channel::<WorkerCmd<Frame>>();
+        sink.cmd_tx = Some(tx);
+        sink.window_startup = Some(Arc::new(Handshake::new()));
 
-        let started = Instant::now();
-        let reason = sink
-            .await_window(&ready, &errors)
-            .expect_err("the worker reported a failure");
-        assert_eq!(
-            reason,
-            "no GPU adapter here can present to this Wayland display"
-        );
-        assert!(
-            started.elapsed() < WINDOW_READY_TIMEOUT,
-            "reported without waiting out the timeout, took {:?}",
-            started.elapsed()
-        );
+        let frame =
+            Frame::from_system_bytes(alloc::vec![0u8; 16], g2g_core::FrameTiming::default(), 0);
+        let processed = tokio::time::timeout(
+            core::time::Duration::from_secs(1),
+            sink.process(PipelinePacket::DataFrame(frame), &mut NullSink),
+        )
+        .await
+        .expect("the frame did not wait for the window");
+        assert!(processed.is_ok());
+        assert!(worker.try_recv().is_err(), "the frame reached the worker");
     }
 
     /// The geometry the window opens at: the video's, unless a property pins it.

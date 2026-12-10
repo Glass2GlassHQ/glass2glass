@@ -503,6 +503,13 @@ first frame using the latest caps. An unconstrained window follows changes
 to the video dimensions. User resizes and compositor sizing modes set the
 window bounds, and the sink fits the picture inside them.
 
+Window sinks (`waylandsink`, `glsink`, `cudaglsink`, `d3d11videosink`, `wgpusink`)
+start their window worker without waiting for it. On a live path, frames that
+arrive before the window is up are dropped, so the decoder keeps running and the
+first frame shown is current. On any other path the first frame waits for the
+window. A window that is not up within 5 s, or whose worker reports a failure,
+fails the pipeline.
+
 A display sink whose window the user closes returns `WindowClosed` from `process`.
 The runner then asks every source to end its stream: each source arm stops the
 source's `run` and sends `Eos` itself, the sink drops frames until that `Eos`

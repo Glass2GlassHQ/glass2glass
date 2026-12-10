@@ -82,7 +82,7 @@ use crate::paddedrows::dmabuf_plane_layout;
 use crate::pixel::{carries_yuv, even_dims_required, frame_byte_size, row_bytes};
 use crate::videoflip::frame_orientation;
 use crate::videofx::any_geometry;
-use crate::worker_ready::{worker_gone, Handshake};
+use crate::worker_ready::{admit_frame, worker_gone, Handshake};
 #[cfg(feature = "metadata")]
 use crate::{
     drmcard::{draw_composition, same_composition, Card, DEFAULT_CARD},
@@ -227,6 +227,7 @@ pub struct WaylandSink {
     title: String,
     app_id: String,
     cmd_tx: Option<CalloopSender<WorkerCmd>>,
+    window_startup: Option<Arc<Handshake>>,
     worker: Option<JoinHandle<()>>,
     picture: Option<Picture>,
     colorimetry: Colorimetry,
@@ -281,6 +282,7 @@ impl WaylandSink {
             title: String::from("glass2glass"),
             app_id: String::from("io.glass2glass.WaylandSink"),
             cmd_tx: None,
+            window_startup: None,
             worker: None,
             picture: None,
             colorimetry: Colorimetry::UNKNOWN,
@@ -438,11 +440,7 @@ impl WaylandSink {
             })
             .map_err(|_| G2gError::Hardware(HardwareError::Other))?;
 
-        if !ready.wait(Duration::from_secs(5)) {
-            let _ = tx.send(WorkerCmd::Shutdown);
-            let _ = join.join();
-            return Err(G2gError::Hardware(HardwareError::Other));
-        }
+        self.window_startup = Some(ready);
 
         self.cmd_tx = Some(tx);
         self.worker = Some(join);
@@ -933,6 +931,13 @@ impl AsyncElement for WaylandSink {
                     };
 
                     self.open_window()?;
+                    if !admit_frame(
+                        &mut self.window_startup,
+                        &self.pacer,
+                        g2g_core::log::short_type_name::<Self>(),
+                    )? {
+                        return Ok(());
+                    }
                     let tx = self.cmd_tx.as_ref().ok_or(G2gError::NotConfigured)?;
                     let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
                     let deadline =

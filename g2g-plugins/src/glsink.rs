@@ -51,7 +51,6 @@ use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
 
 use alloc::boxed::Box;
 use alloc::string::String;
@@ -64,7 +63,7 @@ use crate::display_aspect::{FORCE_ASPECT_RATIO_NAME, FORCE_ASPECT_RATIO_PROPERTY
 use crate::glnv12::{GlMode, GlState};
 use crate::glwindow::{run_gl_window, FramePresenter, GlVideo};
 use crate::windowworker::{present_on_worker, WindowParams, WorkerChannels, WorkerCmd};
-use crate::worker_ready::Handshake;
+use crate::worker_ready::{admit_frame, Handshake};
 use g2g_core::element::{PresentationStats, QosMessage};
 use g2g_core::memory::{DomainSet, MemoryDomainKind};
 use g2g_core::metrics::{monotonic_ns, LatencyHistogram, LatencySnapshot};
@@ -96,6 +95,7 @@ pub struct GlSink {
     title: String,
     app_id: String,
     cmd_tx: Option<CalloopSender<WorkerCmd<Vec<u8>>>>,
+    window_startup: Option<Arc<Handshake>>,
     worker: Option<JoinHandle<()>>,
     video: Option<GlVideo>,
     force_aspect: Arc<AtomicBool>,
@@ -133,6 +133,7 @@ impl GlSink {
             title: String::from("glass2glass"),
             app_id: String::from("io.glass2glass.GlSink"),
             cmd_tx: None,
+            window_startup: None,
             worker: None,
             video: None,
             force_aspect: Arc::new(AtomicBool::new(true)),
@@ -437,12 +438,7 @@ impl AsyncElement for GlSink {
             })
             .map_err(|_| G2gError::Hardware(HardwareError::Other))?;
 
-        // Bounded wait: a hung compositor mustn't lock us up forever.
-        if !ready.wait(Duration::from_secs(5)) {
-            let _ = tx.send(WorkerCmd::Shutdown);
-            let _ = join.join();
-            return Err(G2gError::Hardware(HardwareError::Other));
-        }
+        self.window_startup = Some(ready);
 
         self.cmd_tx = Some(tx);
         self.worker = Some(join);
@@ -463,6 +459,13 @@ impl AsyncElement for GlSink {
                 PipelinePacket::DataFrame(Frame { domain, timing, .. }) => {
                     let slice =
                         domain.require_system_slice(g2g_core::log::short_type_name::<Self>())?;
+                    if !admit_frame(
+                        &mut self.window_startup,
+                        &self.pacer,
+                        g2g_core::log::short_type_name::<Self>(),
+                    )? {
+                        return Ok(());
+                    }
                     // PTS pacing: hold the frame until its deadline on the elected
                     // clock, or drop it when it is already too late (the QoS
                     // bound) or outside the segment. Unpaced without a clock:

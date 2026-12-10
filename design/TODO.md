@@ -295,9 +295,11 @@ libraries installed.
 - Move `vulkanhdrsink` off its raw Vulkan swapchain onto a wgpu surface, using
   wgpu 30's `SurfaceConfiguration::color_space` for the HDR10 / scRGB output.
 - Shorten `wgpusink`'s first-frame startup: it creates the wgpu device and
-  surface on the first frame, which takes about 1.3 s on a Windows laptop, so a
-  live camera shows an empty window and late-drops about 40 frames. Measure the
-  split, then open the device at `configure_pipeline`.
+  surface on the first frame, which takes about 1.3 s on a Windows laptop and
+  0.4 to 0.9 s on the Fedora laptop (Vulkan instance creation alone is about
+  0.33 s there), so a live camera or `g2g-desktop client` shows an empty window
+  that long. Measure the split, then create the device earlier, for example
+  while the client connects.
 - **Dma-buf modifiers:** pass each consumer's accepted format and modifier pairs
   to the producer through `AllocationParams`, import tiled buffers in
   `dmabuftowgpu` and `hipupload`. First find which producers hand out
