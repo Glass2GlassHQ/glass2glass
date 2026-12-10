@@ -417,6 +417,7 @@ impl AsyncElement for GlSink {
 
         let ready = Arc::new(Handshake::new());
         let ready_for_worker = Arc::clone(&ready);
+        let failed = Arc::clone(&ready);
 
         let join = thread::Builder::new()
             .name(String::from(WORKER_NAME))
@@ -434,6 +435,7 @@ impl AsyncElement for GlSink {
                 let presenter = SystemPresenter;
                 if let Err(e) = run_gl_window(presenter, video, force_aspect, params, channels) {
                     std::eprintln!("{WORKER_NAME} worker error: {e:?}");
+                    failed.fail(alloc::format!("{e:?}"));
                 }
             })
             .map_err(|_| G2gError::Hardware(HardwareError::Other))?;

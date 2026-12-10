@@ -413,6 +413,7 @@ impl WaylandSink {
 
         let ready = Arc::new(Handshake::new());
         let ready_for_worker = Arc::clone(&ready);
+        let failed = Arc::clone(&ready);
 
         let join = thread::Builder::new()
             .name(String::from("g2g-waylandsink"))
@@ -436,6 +437,7 @@ impl WaylandSink {
                     ready_for_worker,
                 ) {
                     std::eprintln!("g2g-waylandsink worker error: {e:?}");
+                    failed.fail(alloc::format!("{e:?}"));
                 }
             })
             .map_err(|_| G2gError::Hardware(HardwareError::Other))?;
