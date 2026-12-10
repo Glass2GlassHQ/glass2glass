@@ -294,12 +294,9 @@ libraries installed.
 - An example that shows pipeline video inside a Qt/QML window.
 - Move `vulkanhdrsink` off its raw Vulkan swapchain onto a wgpu surface, using
   wgpu 30's `SurfaceConfiguration::color_space` for the HDR10 / scRGB output.
-- Shorten `wgpusink`'s first-frame startup: it creates the wgpu device and
-  surface on the first frame, which takes about 1.3 s on a Windows laptop and
-  0.4 to 0.9 s on the Fedora laptop (Vulkan instance creation alone is about
-  0.33 s there), so a live camera or `g2g-desktop client` shows an empty window
-  that long. Measure the split, then create the device earlier, for example
-  while the client connects.
+- Measure `wgpusink`'s first-frame startup on the Windows laptop (about 1.3 s
+  there) and move any part that does not need the window ahead of the first
+  frame.
 - **Dma-buf modifiers:** pass each consumer's accepted format and modifier pairs
   to the producer through `AllocationParams`, import tiled buffers in
   `dmabuftowgpu` and `hipupload`. First find which producers hand out

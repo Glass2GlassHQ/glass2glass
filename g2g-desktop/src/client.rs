@@ -17,7 +17,7 @@ use g2g_plugins::cursorshape::CursorShape;
 use g2g_plugins::registry::default_registry;
 use g2g_plugins::remotewtsrc::RemoteWtSrc;
 use g2g_plugins::wgpu;
-use g2g_plugins::wgpupresent::WgpuPresentSink;
+use g2g_plugins::wgpupresent::{start_present_instance, WgpuPresentSink};
 use g2g_plugins::windowinput::WindowInput;
 use tokio::sync::{mpsc, watch};
 
@@ -307,6 +307,8 @@ pub async fn run_client(
     observer: &Observer,
     glass_to_glass: &Arc<LatencyHistogram>,
 ) -> Result<RunStats, ClientError> {
+    // the connect below takes about as long as the window's vulkan instance, so they overlap
+    start_present_instance().map_err(ClientError::Session)?;
     // a caller-mode source binds nothing, the address is unused
     let unbound = SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0));
     let quic = format!("quic://{host}:{port}");

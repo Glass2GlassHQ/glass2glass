@@ -648,6 +648,8 @@ impl AsyncElement for WgpuPresentSink {
             _ => PixelAspect::Any,
         };
 
+        start_present_instance()?;
+
         // A running window follows the new caps in place: rebuilding it (and its
         // GPU device) for a mid-stream format change would throw away a working
         // surface and flash a second window.
@@ -887,6 +889,19 @@ async fn open_device(
     }
     #[cfg(not(feature = "cuda-wgpu"))]
     GpuContext::for_surface(instance, surface).await
+}
+
+pub fn start_present_instance() -> Result<(), G2gError> {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    let mut started = Ok(());
+    STARTED.call_once(|| {
+        // vulkan instance creation takes 150 to 330 ms on the Fedora laptop, and the window waits for it
+        started = thread::Builder::new()
+            .name(String::from("g2g-wgpu-instance"))
+            .spawn(|| drop(present_instance()))
+            .map(drop);
+    });
+    started.map_err(|_| G2gError::Hardware(HardwareError::Other))
 }
 
 // destroying one VkInstance makes the NVIDIA driver segfault in another window's swapchain present

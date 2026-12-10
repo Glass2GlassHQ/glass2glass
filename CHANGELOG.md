@@ -6,6 +6,7 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M2725: `wgpusink` creates its wgpu instance while the source connects, so the first frame shows about 200 ms sooner.
 - M2724: window sinks drop live frames while their window opens instead of stalling the pipeline behind it.
 - M2723: `remotewtsink` slow start no longer ends on the round trip left over from the receiver starting up.
 - M2722: `remotewtsrc` keeps its round-trip estimate current, so glass-to-glass figures no longer carry the startup round trip.

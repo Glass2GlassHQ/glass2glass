@@ -510,6 +510,11 @@ first frame shown is current. On any other path the first frame waits for the
 window. A window that is not up within 5 s, or whose worker reports a failure,
 fails the pipeline.
 
+`wgpusink` starts creating its wgpu instance on a background thread at
+`configure_pipeline`, and `g2g-desktop client` starts it before it connects, so
+the instance (150 to 330 ms on the Fedora laptop) overlaps the connect and the
+window worker only opens the device and surface.
+
 A display sink whose window the user closes returns `WindowClosed` from `process`.
 The runner then asks every source to end its stream: each source arm stops the
 source's `run` and sends `Eos` itself, the sink drops frames until that `Eos`
