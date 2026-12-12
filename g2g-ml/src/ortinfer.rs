@@ -54,7 +54,7 @@ use crate::model_dims::{input_geometry, static_output_dims};
 use crate::tensor_bytes::f32_le_bytes;
 
 use ::ort::session::builder::SessionBuilder;
-use ::ort::session::{Session, SessionInputs};
+use ::ort::session::{Session, SessionInputs, SessionOutputs};
 use ::ort::value::{Tensor, TensorElementType, ValueType};
 
 use g2g_core::memory::{GpuDevice, GpuVendor};
@@ -579,6 +579,26 @@ impl Inference<OrtBackend> {
     }
 }
 
+fn extract_outputs(
+    output_names: &[String],
+    outputs: &SessionOutputs<'_>,
+) -> Result<Vec<ModelOutput>, G2gError> {
+    output_names
+        .iter()
+        .map(|name| {
+            let value = outputs
+                .get(name.as_str())
+                .ok_or(G2gError::Hardware(HardwareError::Other))?;
+            let (shape, data) = value.try_extract_tensor::<f32>().map_err(ort_err)?;
+            Ok(ModelOutput {
+                data: f32_le_bytes(data.iter().copied()).into_boxed_slice(),
+                dims: shape.iter().map(|d| (*d).max(0) as u32).collect(),
+                dtype: g2g_core::TensorDType::F32,
+            })
+        })
+        .collect()
+}
+
 impl OrtModel {
     fn load(session: Session) -> Result<Self, G2gError> {
         let [input] = session.inputs() else {
@@ -642,20 +662,7 @@ impl OrtModel {
         input: impl Into<SessionInputs<'i, 'v>>,
     ) -> Result<Vec<ModelOutput>, G2gError> {
         let outputs = self.session.run(input).map_err(ort_err)?;
-        self.output_names
-            .iter()
-            .map(|name| {
-                let value = outputs
-                    .get(name.as_str())
-                    .ok_or(G2gError::Hardware(HardwareError::Other))?;
-                let (shape, data) = value.try_extract_tensor::<f32>().map_err(ort_err)?;
-                Ok(ModelOutput {
-                    data: f32_le_bytes(data.iter().copied()).into_boxed_slice(),
-                    dims: shape.iter().map(|d| (*d).max(0) as u32).collect(),
-                    dtype: g2g_core::TensorDType::F32,
-                })
-            })
-            .collect()
+        extract_outputs(&self.output_names, &outputs)
     }
 }
 
@@ -729,7 +736,7 @@ impl LoadedModel for OrtModel {
             i64::from(self.geometry.height),
             i64::from(self.geometry.width),
         ];
-        let input = d3d12_input::stage(
+        let (input, run_options) = d3d12_input::stage(
             &mut self.d3d12_imports,
             tensor,
             shape,
@@ -737,7 +744,11 @@ impl LoadedModel for OrtModel {
             provider.launch_name,
         )?;
         let name = self.input_name.clone();
-        self.run(::ort::inputs![name => input])
+        let outputs = self
+            .session
+            .run_with_options(::ort::inputs![name => input], run_options)
+            .map_err(ort_err)?;
+        extract_outputs(&self.output_names, &outputs)
     }
 
     #[cfg(all(target_os = "linux", feature = "ort-hip"))]
@@ -1194,16 +1205,20 @@ mod d3d12_input {
     use std::sync::{Arc, Weak};
 
     use ::ort::device::Device;
-    use ::ort::sys::{OrtEpDevice, OrtStatus, OrtValue};
+    use ::ort::session::RunOptions;
+    use ::ort::sys::{OrtEpDevice, OrtStatus, OrtSyncStream, OrtValue};
     use ::ort::AsPointer;
     use g2g_core::log::Target;
     use g2g_core::memory::OwnedWgpuBuffer;
     use g2g_core::{g2g_error, G2gError, HardwareError};
+    use g2g_plugins::wgpud3d12::SharedFence;
 
     use crate::wgpupreprocess::WgpuBufferOwner;
 
-    // onnx runtime's OrtExternalMemoryHandleType and ONNXTensorElementDataType values
+    // onnx runtime's OrtExternalMemoryHandleType, OrtExternalSemaphoreType and
+    // ONNXTensorElementDataType values
     const D3D12_RESOURCE_HANDLE: i32 = 0;
+    const D3D12_FENCE: i32 = 0;
     const FLOAT_ELEMENT: i32 = 1;
 
     type CreateImporter =
@@ -1223,6 +1238,18 @@ mod d3d12_input {
         *mut *mut OrtValue,
     ) -> *mut OrtStatus;
 
+    type ImportSemaphore = unsafe extern "system" fn(
+        *mut c_void,
+        *const SemaphoreDescriptor,
+        *mut *mut c_void,
+    ) -> *mut OrtStatus;
+    type WaitSemaphore = unsafe extern "system" fn(
+        *mut c_void,
+        *mut c_void,
+        *mut OrtSyncStream,
+        u64,
+    ) -> *mut OrtStatus;
+
     #[repr(C)]
     struct InteropApi {
         // onnx runtime's OrtInteropApi starts with these members, in this order, since 1.24
@@ -1232,6 +1259,10 @@ mod d3d12_input {
         import_memory: ImportMemory,
         release_memory: Release,
         create_tensor: CreateTensor,
+        can_import_semaphore: CanImportMemory,
+        import_semaphore: ImportSemaphore,
+        release_semaphore: Release,
+        wait_semaphore: WaitSemaphore,
     }
 
     #[repr(C)]
@@ -1241,6 +1272,13 @@ mod d3d12_input {
         native_handle: *mut c_void,
         size_bytes: usize,
         offset_bytes: usize,
+    }
+
+    #[repr(C)]
+    struct SemaphoreDescriptor {
+        version: u32,
+        semaphore_type: i32,
+        native_handle: *mut c_void,
     }
 
     #[repr(C)]
@@ -1308,10 +1346,142 @@ mod d3d12_input {
         }
     }
 
+    #[derive(Debug)]
+    struct ImportedSemaphore {
+        handle: NonNull<c_void>,
+        importer: Arc<ResourceImporter>,
+    }
+
+    // SAFETY: as for ResourceImporter
+    unsafe impl Send for ImportedSemaphore {}
+
+    impl Drop for ImportedSemaphore {
+        fn drop(&mut self) {
+            // SAFETY: the handle came from ImportSemaphore and no stream waits on it after a run
+            unsafe { (interop_api().release_semaphore)(self.handle.as_ptr()) };
+        }
+    }
+
+    #[derive(Debug)]
+    struct SyncStream(NonNull<OrtSyncStream>);
+
+    // SAFETY: as for ResourceImporter
+    unsafe impl Send for SyncStream {}
+
+    impl Drop for SyncStream {
+        fn drop(&mut self) {
+            // SAFETY: the stream came from CreateSyncStreamForEpDevice and the run options that
+            // point at it are dropped first
+            unsafe { (::ort::api().ReleaseSyncStream)(self.0.as_ptr()) };
+        }
+    }
+
+    struct FenceWait {
+        // the run options point at the stream, so they drop before it
+        run_options: RunOptions,
+        semaphore: ImportedSemaphore,
+        stream: SyncStream,
+        fence: SharedFence,
+        last_value: u64,
+    }
+
+    // SAFETY: as for ResourceImporter
+    unsafe impl Send for FenceWait {}
+
+    impl core::fmt::Debug for FenceWait {
+        fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            formatter
+                .debug_struct("FenceWait")
+                .field("last_value", &self.last_value)
+                .finish_non_exhaustive()
+        }
+    }
+
+    impl FenceWait {
+        fn new(
+            importer: Arc<ResourceImporter>,
+            device: &Device<'static>,
+            wgpu_device: &wgpu::Device,
+            provider: &str,
+        ) -> Result<Self, G2gError> {
+            let api = interop_api();
+            let mut supported = false;
+            // SAFETY: the importer is live and `supported` a valid out pointer
+            check("CanImportSemaphore", unsafe {
+                (api.can_import_semaphore)(importer.0.as_ptr(), D3D12_FENCE, &mut supported)
+            })?;
+            if !supported {
+                g2g_error!(
+                    Target::category("OrtInference"),
+                    "{provider} cannot import a D3D12 fence"
+                );
+                return Err(G2gError::UnsupportedDomain);
+            }
+            let fence = SharedFence::new(wgpu_device)?;
+            let descriptor = SemaphoreDescriptor {
+                version: ::ort::sys::ORT_API_VERSION,
+                semaphore_type: D3D12_FENCE,
+                native_handle: fence.handle().as_raw_handle(),
+            };
+            let mut raw = ptr::null_mut();
+            // SAFETY: the descriptor holds the fence's live shared NT handle
+            check("ImportSemaphore", unsafe {
+                (api.import_semaphore)(importer.0.as_ptr(), &descriptor, &mut raw)
+            })?;
+            let semaphore = ImportedSemaphore {
+                handle: NonNull::new(raw).ok_or(G2gError::Hardware(HardwareError::Other))?,
+                importer,
+            };
+            let mut raw = ptr::null_mut();
+            // SAFETY: `device` is a live device of the environment and `raw` a valid out pointer
+            check("CreateSyncStreamForEpDevice", unsafe {
+                (::ort::api().CreateSyncStreamForEpDevice)(device.ptr(), ptr::null(), &mut raw).0
+            })?;
+            let stream =
+                SyncStream(NonNull::new(raw).ok_or(G2gError::Hardware(HardwareError::Other))?);
+            let run_options =
+                RunOptions::new().map_err(|_| G2gError::Hardware(HardwareError::Other))?;
+            // SAFETY: both are live, and `run_options` drops before `stream`
+            unsafe {
+                (::ort::api().RunOptionsSetSyncStream)(
+                    run_options.ptr().cast_mut(),
+                    stream.0.as_ptr(),
+                )
+            };
+            Ok(Self {
+                run_options,
+                semaphore,
+                stream,
+                fence,
+                last_value: 0,
+            })
+        }
+
+        fn wait_for_submitted(
+            &mut self,
+            wgpu_device: &wgpu::Device,
+        ) -> Result<&RunOptions, G2gError> {
+            // runs on the returned options start after the work wgpu has submitted so far
+            self.last_value += 1;
+            self.fence.signal(wgpu_device, self.last_value)?;
+            // SAFETY: the semaphore and stream are live imports for this importer
+            check("WaitSemaphore", unsafe {
+                (interop_api().wait_semaphore)(
+                    self.semaphore.importer.0.as_ptr(),
+                    self.semaphore.handle.as_ptr(),
+                    self.stream.0.as_ptr(),
+                    self.last_value,
+                )
+            })?;
+            Ok(&self.run_options)
+        }
+    }
+
     #[derive(Debug, Default)]
     pub(super) struct D3d12TensorImports {
         importer: Option<Arc<ResourceImporter>>,
         pooled: Vec<(Weak<OwnedHandle>, ImportedMemory)>,
+        fence_wait: Option<FenceWait>,
     }
 
     fn adapter_luid(device: &Device<'_>) -> Result<u64, G2gError> {
@@ -1423,13 +1593,13 @@ mod d3d12_input {
         }
     }
 
-    pub(super) fn stage(
-        imports: &mut D3d12TensorImports,
+    pub(super) fn stage<'imports>(
+        imports: &'imports mut D3d12TensorImports,
         tensor: &OwnedWgpuBuffer,
         shape: [i64; 4],
         device: &Device<'static>,
         provider: &str,
-    ) -> Result<::ort::value::Tensor<f32>, G2gError> {
+    ) -> Result<(::ort::value::Tensor<f32>, &'imports RunOptions), G2gError> {
         let size = shape.iter().product::<i64>() as usize * core::mem::size_of::<f32>();
         if tensor.len < size {
             return Err(G2gError::CapsMismatch);
@@ -1445,19 +1615,13 @@ mod d3d12_input {
             );
             return Err(G2gError::UnsupportedDomain);
         };
-        // onnx runtime's stream does not wait on wgpu's queue, so the compute pass must finish first
-        owner
-            .device()
-            .poll(wgpu::PollType::Wait {
-                submission_index: None,
-                timeout: None,
-            })
-            .map_err(|_| G2gError::Hardware(HardwareError::Other))?;
         let memory = imports.import_pooled(owner, handle, device, provider)?;
-        let importer = imports
-            .importer
-            .as_ref()
-            .expect("an import creates the importer");
+        let importer = Arc::clone(
+            imports
+                .importer
+                .as_ref()
+                .expect("an import creates the importer"),
+        );
         let descriptor = TensorDescriptor {
             version: ::ort::sys::ORT_API_VERSION,
             element_type: FLOAT_ELEMENT,
@@ -1478,8 +1642,13 @@ mod d3d12_input {
         let value = NonNull::new(value).ok_or(G2gError::Hardware(HardwareError::Other))?;
         // SAFETY: `value` is a new tensor this call owns. ort's from_ptr panics on a tensor
         // without an allocator, and only keeps the default one alive alongside it
-        Ok(unsafe {
+        let tensor = unsafe {
             ::ort::value::Tensor::<f32>::from_ptr(value, Some(&::ort::memory::Allocator::default()))
-        })
+        };
+        let fence_wait = match &mut imports.fence_wait {
+            Some(fence_wait) => fence_wait,
+            empty => empty.insert(FenceWait::new(importer, device, owner.device(), provider)?),
+        };
+        Ok((tensor, fence_wait.wait_for_submitted(owner.device())?))
     }
 }

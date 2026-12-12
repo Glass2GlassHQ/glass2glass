@@ -254,8 +254,9 @@ emits. `wgpupreprocess` opens its device on DX12 and allocates each pool buffer 
 a shared D3D12 resource. ONNX Runtime's interop API (`OrtInteropApi`, which the
 `ort` crate does not wrap) imports each buffer once through its NT handle, so the
 session reads the tensor where the compute pass wrote it. The wgpu device and the
-provider's device must have the same adapter LUID. The compute pass is waited for
-on the CPU before each run. `d3d12videodec`'s textures reach `wgpupreprocess` on
+provider's device must have the same adapter LUID. Before each run a shared
+D3D12 fence is signalled on wgpu's queue and imported into the provider, whose
+stream waits on it, so the run starts after the compute pass with no CPU wait. `d3d12videodec`'s textures reach `wgpupreprocess` on
 the decoder's device, so decode, preprocessing and inference stay on the GPU.
 TensorRT-RTX is the provider known to implement the import, and a provider
 without it fails the run.
