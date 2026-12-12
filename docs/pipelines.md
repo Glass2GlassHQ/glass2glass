@@ -259,10 +259,10 @@ follow the frame's `Roi` nodes, the `vertical_reframe` example in `g2g-ml`.
 let mut src = VideoTestSrc::new(1920, 1080, 30, 0);
 let mut convert = VideoConvert::new(RawVideoFormat::Nv12);
 let mut enc = MfEncode::new().with_hardware();
-let mut sink = UdpSink::new("239.0.0.1:5004".parse()?)
-    .with_rtp(96, 0x1234_5678); // payload type, SSRC
+let mut pay = RtpPayloader::new(PayloadedCodec::H264); // payload type 96, random SSRC
+let mut sink = UdpSink::new("239.0.0.1:5004".parse()?);
 
-run_linear_chain(&mut src, vec![&mut convert, &mut enc], &mut sink, &clock, 2).await?;
+run_linear_chain(&mut src, vec![&mut convert, &mut enc, &mut pay], &mut sink, &clock, 2).await?;
 ```
 
 Features: `udp-egress mf-encode` on Windows. `UdpSink` answers
@@ -289,7 +289,7 @@ Features: `udp-ingress ffmpeg wayland-sink`.
 ### Opus over plain RTP
 
 The plain RTP audio that SFU forwarders (Janus `rtp_forward`, mediasoup
-`PlainTransport`) and SIP peers send. `udpsink` payloads Opus input at the 48 kHz
+`PlainTransport`) and SIP peers send. `rtpopuspay` payloads Opus at the 48 kHz
 RTP clock (RFC 7587), and `udpsrc` depayloads it when given `encoding-name=OPUS`
 or an SDP with an `opus/48000/2` rtpmap. Both interoperate with gst's
 `rtpopuspay` / `rtpopusdepay`.
@@ -298,7 +298,7 @@ or an SDP with an `opus/48000/2` rtpmap. Both interoperate with gst's
 # receiver
 g2g-launch udpsrc port=5004 encoding-name=OPUS ! opusdec ! autoaudiosink
 # sender
-g2g-launch audiotestsrc ! clocksync ! opusenc ! udpsink host=192.0.2.10 port=5004
+g2g-launch audiotestsrc ! clocksync ! opusenc ! rtpopuspay ! udpsink host=192.0.2.10 port=5004
 ```
 
 Features: `udp-ingress` / `udp-egress` plus `opus`.
@@ -316,7 +316,7 @@ extension, the one GStreamer's `rtphdrextntp64` reads and writes.
 # receiver
 g2g-launch -v udpsrc port=5004 ntp-64-id=5 ! ffmpegdec ! fakesink
 # sender
-g2g-launch videotestsrc ! clocksync ! x264enc ! udpsink host=192.0.2.10 port=5004 ntp-64-id=5
+g2g-launch videotestsrc ! clocksync ! x264enc ! rtph264pay ntp-64-id=5 ! udpsink host=192.0.2.10 port=5004
 ```
 
 `rtspclientsink` takes the same two properties and announces them in its SDP,

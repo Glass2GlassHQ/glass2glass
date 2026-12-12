@@ -20,21 +20,15 @@ use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 
 use g2g_core::log::{io_err, short_type_name, LogName, LogSource};
-use g2g_core::mediaclock::MediaClock;
 use g2g_core::metrics::{monotonic_ns, unix_time_ns};
 use g2g_core::rtp::CaptureTimeExtensionIds;
 use g2g_core::{
-    g2g_info, g2g_warn, ntp_from_unix_nanos, AudioFormat, Caps, CapsConstraint, ConfigureOutcome,
-    Dim, ElementMetadata, G2gError, HardwareError, MultiInputElement, OutputSink, PipelinePacket,
+    g2g_info, g2g_warn, ntp_from_unix_nanos, Caps, CapsConstraint, ConfigureOutcome, Dim,
+    ElementMetadata, G2gError, HardwareError, MultiInputElement, OutputSink, PipelinePacket,
     PropError, PropKind, PropValue, PropertySpec, Rate, VideoCodec,
 };
 
-use crate::aacparse::{
-    audio_specific_config_info, is_leading_aac_config, muxer_access_unit,
-    muxer_audio_specific_config,
-};
-use crate::annexb::{au_is_keyframe, parameter_sets, split_annexb};
-use crate::opusparse::{is_opus_config, parse_opus_head, parse_toc};
+use crate::annexb::au_is_keyframe;
 use crate::reconnect::{
     ReconnectPolicy, ReconnectState, DEFAULT_INITIAL_BACKOFF_MS, DEFAULT_MAX_BACKOFF_MS,
     PUBLISHER_RECONNECT_PROP, RECONNECT_BACKOFF_MAX_PROP, RECONNECT_BACKOFF_PROP,
@@ -45,7 +39,8 @@ use crate::rtpcapturetime::{
     get_capture_time_prop, set_capture_time_prop, ABS_CAPTURE_TIME_ID_PROPERTY, NTP_64_ID_PROPERTY,
 };
 use crate::rtpklv::rtp_timestamp_at_clock;
-use crate::rtppay::{RtpAacPacketizer, RtpH264Packetizer, RtpH265Packetizer, RtpOpusPacketizer};
+use crate::rtppay::DEFAULT_MAX_PAYLOAD;
+use crate::rtpstream::{StreamCodec, StreamConfig, StreamPacketizer};
 use crate::rtspclient::{
     keepalive_interval_s, record_transport_tcp, record_transport_udp, transports_from_flags,
     transports_to_flags, Credentials, LowerTransport, RtspClientError, RtspPublishRequests,
@@ -55,17 +50,13 @@ use crate::rtspserver::{
     interleaved_frame, parse_interleaved_channels, parse_rtp_port, push_interleaved,
     INTERLEAVED_HEADER_LEN, INTERLEAVED_MARKER,
 };
-use crate::sdp::{
-    aac_media_section, capture_time_extmap, h264_media_section, h265_media_section,
-    opus_media_section, session_description, stream_control, OPUS_CLOCK_HZ,
-};
+use crate::sdp::{capture_time_extmap, session_description, stream_control};
 
 const DEFAULT_USER_AGENT: &str = concat!("g2g/", env!("CARGO_PKG_VERSION"));
 const DEFAULT_RTSP_PORT: u16 = 554;
 const DEFAULT_TCP_TIMEOUT_US: u64 = 20_000_000;
 const FIRST_DYNAMIC_PAYLOAD_TYPE: u8 = 96;
 const LAST_DYNAMIC_PAYLOAD_TYPE: u8 = 127;
-const MAX_OPUS_CHANNELS: u8 = 2;
 // frames held over all pads while the ANNOUNCE waits for every pad's first frame
 const MAX_HELD_FRAMES: usize = 256;
 const READ_BUF_LEN: usize = 8192;
@@ -80,240 +71,6 @@ const NS_PER_MS: u64 = 1_000_000;
 const NS_PER_SECOND: u64 = 1_000_000_000;
 // gst's margin leaves nothing of a one-second timeout, and a zero interval sends keepalives back to back
 const MIN_KEEPALIVE_INTERVAL_S: u64 = 1;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum StreamCodec {
-    H264,
-    H265,
-    Aac,
-    // zero when the caps leave the count to the stream
-    Opus { channels: u8 },
-}
-
-impl StreamCodec {
-    fn from_caps(caps: &Caps) -> Option<Self> {
-        match caps {
-            Caps::CompressedVideo {
-                codec: VideoCodec::H264,
-                ..
-            } => Some(StreamCodec::H264),
-            Caps::CompressedVideo {
-                codec: VideoCodec::H265,
-                ..
-            } => Some(StreamCodec::H265),
-            Caps::Audio {
-                format: AudioFormat::Aac,
-                ..
-            } => Some(StreamCodec::Aac),
-            Caps::Audio {
-                format: AudioFormat::Opus,
-                channels,
-                ..
-            } if *channels <= MAX_OPUS_CHANNELS => Some(StreamCodec::Opus {
-                channels: *channels,
-            }),
-            _ => None,
-        }
-    }
-}
-
-// what the ANNOUNCE describes for one stream, read from its first frame
-#[derive(Debug, Clone)]
-enum StreamConfig {
-    H264 {
-        sps: Vec<u8>,
-        pps: Vec<u8>,
-    },
-    H265 {
-        vps: Vec<u8>,
-        sps: Vec<u8>,
-        pps: Vec<u8>,
-    },
-    Aac {
-        audio_specific_config: Vec<u8>,
-        sample_rate: u32,
-        channels: u8,
-    },
-    Opus {
-        channels: u8,
-    },
-}
-
-impl StreamConfig {
-    fn from_first_frame(codec: StreamCodec, frame: &[u8]) -> Result<Self, G2gError> {
-        let category = short_type_name::<RtspClientSink>();
-        match codec {
-            StreamCodec::H264 => {
-                let sets = parameter_sets(VideoCodec::H264, &split_annexb(frame))?;
-                Ok(StreamConfig::H264 {
-                    sps: sets[0].to_vec(),
-                    pps: sets[1].to_vec(),
-                })
-            }
-            StreamCodec::H265 => {
-                let sets = parameter_sets(VideoCodec::H265, &split_annexb(frame))?;
-                Ok(StreamConfig::H265 {
-                    vps: sets[0].to_vec(),
-                    sps: sets[1].to_vec(),
-                    pps: sets[2].to_vec(),
-                })
-            }
-            StreamCodec::Aac => {
-                let audio_specific_config =
-                    muxer_audio_specific_config(frame, category)?.ok_or(G2gError::CapsMismatch)?;
-                let info = audio_specific_config_info(&audio_specific_config)
-                    .ok_or(G2gError::CapsMismatch)?;
-                Ok(StreamConfig::Aac {
-                    audio_specific_config,
-                    sample_rate: info.sample_rate,
-                    channels: info.channels,
-                })
-            }
-            StreamCodec::Opus { channels } if channels != 0 => Ok(StreamConfig::Opus { channels }),
-            // a demuxer leaves the count unknown, a leading OpusHead or the TOC byte says it
-            StreamCodec::Opus { .. } => {
-                let channels = if is_opus_config(frame) {
-                    parse_opus_head(frame).map(|(channels, _)| channels)
-                } else {
-                    parse_toc(frame).map(|toc| toc.channels)
-                };
-                let channels = channels
-                    .filter(|channels| *channels <= MAX_OPUS_CHANNELS)
-                    .ok_or(G2gError::CapsMismatch)?;
-                Ok(StreamConfig::Opus { channels })
-            }
-        }
-    }
-
-    // a demuxed stream's leading config frame describes the stream and is not sent as media
-    fn is_config_frame(&self, frame: &[u8]) -> bool {
-        match self {
-            StreamConfig::Aac {
-                audio_specific_config,
-                ..
-            } => is_leading_aac_config(audio_specific_config, frame),
-            StreamConfig::Opus { .. } => is_opus_config(frame),
-            StreamConfig::H264 { .. } | StreamConfig::H265 { .. } => false,
-        }
-    }
-
-    fn media_section(&self, payload_type: u8, stream_id: usize) -> String {
-        match self {
-            StreamConfig::H264 { sps, pps } => {
-                h264_media_section(payload_type, Some(sps), Some(pps), stream_id)
-            }
-            StreamConfig::H265 { vps, sps, pps } => {
-                h265_media_section(payload_type, vps, sps, pps, stream_id)
-            }
-            StreamConfig::Aac {
-                audio_specific_config,
-                sample_rate,
-                channels,
-            } => aac_media_section(
-                payload_type,
-                audio_specific_config,
-                *sample_rate,
-                *channels,
-                stream_id,
-            ),
-            StreamConfig::Opus { channels } => {
-                opus_media_section(payload_type, *channels, stream_id)
-            }
-        }
-    }
-
-    fn video_codec(&self) -> Option<VideoCodec> {
-        match self {
-            StreamConfig::H264 { .. } => Some(VideoCodec::H264),
-            StreamConfig::H265 { .. } => Some(VideoCodec::H265),
-            StreamConfig::Aac { .. } | StreamConfig::Opus { .. } => None,
-        }
-    }
-
-    // only the video packetizers write capture time
-    fn capture_time_ids(&self, requested: CaptureTimeExtensionIds) -> CaptureTimeExtensionIds {
-        match self.video_codec() {
-            Some(_) => requested,
-            None => CaptureTimeExtensionIds::default(),
-        }
-    }
-
-    fn clock_rate(&self) -> u32 {
-        match self {
-            StreamConfig::H264 { .. } | StreamConfig::H265 { .. } => MediaClock::VIDEO_RATE_HZ,
-            StreamConfig::Aac { sample_rate, .. } => *sample_rate,
-            StreamConfig::Opus { .. } => OPUS_CLOCK_HZ,
-        }
-    }
-
-    fn packetizer(&self, payload_type: u8, ssrc: u32) -> StreamPacketizer {
-        match self {
-            StreamConfig::H264 { .. } => {
-                StreamPacketizer::H264(RtpH264Packetizer::new(payload_type, ssrc))
-            }
-            StreamConfig::H265 { .. } => {
-                StreamPacketizer::H265(RtpH265Packetizer::new(payload_type, ssrc))
-            }
-            StreamConfig::Aac {
-                audio_specific_config,
-                ..
-            } => StreamPacketizer::Aac {
-                packetizer: RtpAacPacketizer::new(payload_type, ssrc),
-                audio_specific_config: audio_specific_config.clone(),
-            },
-            StreamConfig::Opus { .. } => {
-                StreamPacketizer::Opus(RtpOpusPacketizer::new(payload_type, ssrc))
-            }
-        }
-    }
-}
-
-#[derive(Debug)]
-enum StreamPacketizer {
-    H264(RtpH264Packetizer),
-    H265(RtpH265Packetizer),
-    Aac {
-        packetizer: RtpAacPacketizer,
-        audio_specific_config: Vec<u8>,
-    },
-    Opus(RtpOpusPacketizer),
-}
-
-impl StreamPacketizer {
-    // `capture_time_ids` is empty for audio, see `StreamConfig::capture_time_ids`
-    fn packetize(
-        &mut self,
-        frame: &[u8],
-        rtp_timestamp: u32,
-        capture_time_ids: CaptureTimeExtensionIds,
-        capture_ntp: u64,
-    ) -> Result<Vec<Vec<u8>>, PublishError> {
-        match self {
-            StreamPacketizer::H264(p) => Ok(p.packetize_with_capture_time(
-                frame,
-                rtp_timestamp,
-                capture_time_ids,
-                capture_ntp,
-            )),
-            StreamPacketizer::H265(p) => Ok(p.packetize_with_capture_time(
-                frame,
-                rtp_timestamp,
-                capture_time_ids,
-                capture_ntp,
-            )),
-            StreamPacketizer::Aac {
-                packetizer,
-                audio_specific_config,
-            } => packetizer
-                .packetize(
-                    muxer_access_unit(audio_specific_config, frame),
-                    rtp_timestamp,
-                )
-                .ok_or(PublishError::AccessUnitTooLarge),
-            StreamPacketizer::Opus(p) => Ok(p.packetize(frame, rtp_timestamp)),
-        }
-    }
-}
 
 #[derive(Debug)]
 enum PublishError {
@@ -626,12 +383,10 @@ impl PublishSession {
                 .unwrap_or_else(|| self.pts_zero_unix_ns.saturating_add_unsigned(pts_ns));
             ntp_from_unix_nanos(capture_unix_ns).ok_or(PublishError::TimestampOutsideNtpRange)?
         };
-        let packets = stream.packetizer.packetize(
-            frame,
-            rtp_timestamp,
-            stream.capture_time_ids,
-            capture_ntp,
-        )?;
+        let packets = stream
+            .packetizer
+            .packetize(frame, rtp_timestamp, stream.capture_time_ids, capture_ntp)
+            .ok_or(PublishError::AccessUnitTooLarge)?;
         for packet in &packets {
             stream.counters.count(packet);
         }
@@ -1203,7 +958,7 @@ impl SessionParameters {
             chosen = Some(transport);
             let ssrc = random_u32();
             streams.push(SessionStream {
-                packetizer: config.packetizer(*pt, ssrc),
+                packetizer: config.packetizer(*pt, ssrc, DEFAULT_MAX_PAYLOAD),
                 capture_time_ids: config.capture_time_ids(settings.capture_time_ids),
                 ssrc,
                 clock_rate: config.clock_rate(),
@@ -1330,12 +1085,14 @@ impl RtspClientSink {
         let pad = self.pads.get(input).ok_or(G2gError::NotConfigured)?;
         let codec = pad.codec.ok_or(G2gError::NotConfigured)?;
         if pad.config.is_none() {
-            let config = StreamConfig::from_first_frame(codec, frame).inspect_err(|_| {
-                g2g_warn!(
-                    self,
-                    "pad {input}: first frame does not describe its stream"
-                );
-            })?;
+            let category = short_type_name::<RtspClientSink>();
+            let config =
+                StreamConfig::from_first_frame(codec, frame, category).inspect_err(|_| {
+                    g2g_warn!(
+                        self,
+                        "pad {input}: first frame does not describe its stream"
+                    );
+                })?;
             self.pads[input].config = Some(config);
         }
         if self.pads[input]

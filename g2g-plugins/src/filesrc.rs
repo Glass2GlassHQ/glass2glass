@@ -414,9 +414,7 @@ impl SourceLoop for FileSrc {
                 let caps = match value.as_str().ok_or(PropError::Type)? {
                     "auto" => None,
                     PLAIN_TEXT_FORMAT => Some(PLAIN_TEXT_CAPS),
-                    s => Some(Caps::ByteStream {
-                        encoding: encoding_from_str(s).ok_or(PropError::Value)?,
-                    }),
+                    s => Some(bytestream_format_caps(s).ok_or(PropError::Value)?),
                 };
                 // An explicit format pins the type; a later `location` won't re-type.
                 self.format_explicit = true;
@@ -455,13 +453,10 @@ impl SourceLoop for FileSrc {
                     return Some(PropValue::Str("auto".into()));
                 }
                 match self.stated_caps() {
-                    Caps::ByteStream { encoding } => {
-                        Some(PropValue::Str(encoding_to_str(*encoding).into()))
-                    }
                     caps if *caps == PLAIN_TEXT_CAPS => {
                         Some(PropValue::Str(PLAIN_TEXT_FORMAT.into()))
                     }
-                    _ => None,
+                    caps => bytestream_format_name(caps).map(|name| PropValue::Str(name.into())),
                 }
             }
             _ => None,
@@ -628,7 +623,7 @@ fn names_annexb_video(caps: &Caps) -> bool {
 /// Parse a `bytestream-format` value to an encoding (the `auto` value is handled
 /// separately in `set_property`). Shared with the TCP byte-stream sources, which
 /// take the same property.
-pub(crate) fn encoding_from_str(s: &str) -> Option<ByteStreamEncoding> {
+fn encoding_from_str(s: &str) -> Option<ByteStreamEncoding> {
     match s {
         "mpegts" | "ts" => Some(ByteStreamEncoding::MpegTs),
         "matroska" | "mkv" | "webm" => Some(ByteStreamEncoding::Matroska),
@@ -647,7 +642,6 @@ pub(crate) fn encoding_from_str(s: &str) -> Option<ByteStreamEncoding> {
         "au" | "snd" => Some(ByteStreamEncoding::Au),
         "y4m" | "yuv4mpeg" => Some(ByteStreamEncoding::Y4m),
         "multipart" | "mpjpeg" => Some(ByteStreamEncoding::Multipart),
-        "rtp" => Some(ByteStreamEncoding::Rtp),
         "srtp" => Some(ByteStreamEncoding::Srtp),
         "rtcp" => Some(ByteStreamEncoding::Rtcp),
         "srtcp" => Some(ByteStreamEncoding::Srtcp),
@@ -657,8 +651,25 @@ pub(crate) fn encoding_from_str(s: &str) -> Option<ByteStreamEncoding> {
     }
 }
 
+const RTP_BYTESTREAM_FORMAT: &str = "rtp";
+
+pub(crate) fn bytestream_format_caps(name: &str) -> Option<Caps> {
+    if name == RTP_BYTESTREAM_FORMAT {
+        return Some(Caps::ANY_RTP);
+    }
+    encoding_from_str(name).map(|encoding| Caps::ByteStream { encoding })
+}
+
+pub(crate) fn bytestream_format_name(caps: &Caps) -> Option<&'static str> {
+    match caps {
+        Caps::ByteStream { encoding } => Some(encoding_to_str(*encoding)),
+        Caps::Rtp { .. } => Some(RTP_BYTESTREAM_FORMAT),
+        _ => None,
+    }
+}
+
 /// The canonical `bytestream-format` string for an encoding.
-pub(crate) fn encoding_to_str(encoding: ByteStreamEncoding) -> &'static str {
+fn encoding_to_str(encoding: ByteStreamEncoding) -> &'static str {
     match encoding {
         ByteStreamEncoding::MpegTs => "mpegts",
         ByteStreamEncoding::Matroska => "matroska",
@@ -673,7 +684,6 @@ pub(crate) fn encoding_to_str(encoding: ByteStreamEncoding) -> &'static str {
         ByteStreamEncoding::Au => "au",
         ByteStreamEncoding::Y4m => "y4m",
         ByteStreamEncoding::Multipart => "multipart",
-        ByteStreamEncoding::Rtp => "rtp",
         ByteStreamEncoding::Srtp => "srtp",
         ByteStreamEncoding::Rtcp => "rtcp",
         ByteStreamEncoding::Srtcp => "srtcp",

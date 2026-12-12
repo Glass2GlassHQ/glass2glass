@@ -38,7 +38,7 @@ use g2g_core::{
 };
 
 use crate::filesink::{io_err, path_io_err};
-use crate::filesrc::{encoding_from_str, encoding_to_str};
+use crate::filesrc::{bytestream_format_caps, bytestream_format_name};
 
 /// Default read chunk size, matching `filesrc`: large enough to amortize
 /// syscalls, small enough that a demuxer downstream sees steady progress.
@@ -315,8 +315,7 @@ impl SourceLoop for SplitFileSrc {
             }
             "bytestream-format" => {
                 let text = value.as_str().ok_or(PropError::Type)?;
-                let encoding = encoding_from_str(text).ok_or(PropError::Value)?;
-                self.caps = Some(Caps::ByteStream { encoding });
+                self.caps = Some(bytestream_format_caps(text).ok_or(PropError::Value)?);
                 self.format_explicit = true;
             }
             _ => return Err(PropError::Unknown),
@@ -328,13 +327,14 @@ impl SourceLoop for SplitFileSrc {
         match name {
             "location" => Some(PropValue::Str(self.location.clone())),
             "blocksize" => Some(PropValue::Uint(self.blocksize as u64)),
-            "bytestream-format" => match &self.caps {
-                Some(Caps::ByteStream { encoding }) => {
-                    Some(PropValue::Str(encoding_to_str(*encoding).into()))
-                }
-                // Not a container (a still-image sequence), or not resolved yet.
-                _ => Some(PropValue::Str(String::new())),
-            },
+            // Not a container (a still-image sequence), or not resolved yet, reads as empty.
+            "bytestream-format" => Some(PropValue::Str(
+                self.caps
+                    .as_ref()
+                    .and_then(bytestream_format_name)
+                    .unwrap_or_default()
+                    .into(),
+            )),
             _ => None,
         }
     }

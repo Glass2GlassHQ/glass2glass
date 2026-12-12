@@ -65,8 +65,8 @@ impl DeclaredSourceCaps {
         let text = || value.as_str().ok_or(PropError::Type);
         let parsed = match name {
             "bytestream-format" => text().and_then(|text| {
-                let encoding = crate::filesrc::encoding_from_str(text).ok_or(PropError::Value)?;
-                Ok((Caps::ByteStream { encoding }, None))
+                let caps = crate::filesrc::bytestream_format_caps(text).ok_or(PropError::Value)?;
+                Ok((caps, None))
             }),
             "caps" => text().and_then(|text| {
                 let caps = crate::capsfilter::parse_caps(text).ok_or(PropError::Value)?;
@@ -81,11 +81,10 @@ impl DeclaredSourceCaps {
     }
 
     pub(crate) fn get_property(&self, name: &str) -> Option<PropValue> {
-        match (name, &self.caps) {
-            ("bytestream-format", Caps::ByteStream { encoding }) => Some(PropValue::Str(
-                crate::filesrc::encoding_to_str(*encoding).into(),
-            )),
-            ("caps", _) => self.caps_text.clone().map(PropValue::Str),
+        match name {
+            "bytestream-format" => crate::filesrc::bytestream_format_name(&self.caps)
+                .map(|format| PropValue::Str(format.into())),
+            "caps" => self.caps_text.clone().map(PropValue::Str),
             _ => None,
         }
     }
@@ -102,7 +101,7 @@ pub const TS_DATAGRAM_PAYLOAD: usize = TS_PACKET_SIZE * TS_PACKETS_PER_DATAGRAM;
 /// Formats a raw wire sink carries. `ByteStreamEncoding` is `#[non_exhaustive]`
 /// from another crate, so this is the sink's own enumeration of it: a variant
 /// added later is simply not advertised until it is listed here.
-pub const CARRIED_ENCODINGS: [ByteStreamEncoding; 18] = [
+pub const CARRIED_ENCODINGS: [ByteStreamEncoding; 17] = [
     ByteStreamEncoding::MpegTs,
     ByteStreamEncoding::Matroska,
     ByteStreamEncoding::Ogg,
@@ -115,7 +114,6 @@ pub const CARRIED_ENCODINGS: [ByteStreamEncoding; 18] = [
     ByteStreamEncoding::Aiff,
     ByteStreamEncoding::Au,
     ByteStreamEncoding::Avi,
-    ByteStreamEncoding::Rtp,
     ByteStreamEncoding::Srtp,
     ByteStreamEncoding::Rtcp,
     ByteStreamEncoding::Srtcp,
@@ -128,8 +126,7 @@ pub const CARRIED_ENCODINGS: [ByteStreamEncoding; 18] = [
 pub fn is_packet_encoding(encoding: ByteStreamEncoding) -> bool {
     matches!(
         encoding,
-        ByteStreamEncoding::Rtp
-            | ByteStreamEncoding::Srtp
+        ByteStreamEncoding::Srtp
             | ByteStreamEncoding::Rtcp
             | ByteStreamEncoding::Srtcp
             | ByteStreamEncoding::Dtls
@@ -144,11 +141,12 @@ pub fn mpegts_caps() -> Caps {
     }
 }
 
-/// [`CARRIED_ENCODINGS`] as caps, for a pad template or an `Accepts` set.
+/// [`CARRIED_ENCODINGS`] as caps plus any RTP, for a pad template or an `Accepts` set.
 pub fn carried_bytestream_caps() -> Vec<Caps> {
     CARRIED_ENCODINGS
         .iter()
         .map(|&encoding| Caps::ByteStream { encoding })
+        .chain([Caps::ANY_RTP])
         .collect()
 }
 
@@ -244,7 +242,6 @@ mod tests {
     #[test]
     fn packet_formats_are_carried_without_container_conversion() {
         for encoding in [
-            ByteStreamEncoding::Rtp,
             ByteStreamEncoding::Srtp,
             ByteStreamEncoding::Rtcp,
             ByteStreamEncoding::Srtcp,

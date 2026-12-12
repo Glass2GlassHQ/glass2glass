@@ -3034,6 +3034,9 @@ fn register_aliases(reg: &mut Registry) {
     // gst-plugins-rs names its UDP elements udpsrc2, udpsink2 and multiudpsink2.
     reg.register_alias("udpsrc2", &["udpsrc"]);
     reg.register_alias("udpsink2", &["udpsink"]);
+    // gst-plugins-rs names its Rust payloaders with a 2
+    reg.register_alias("rtpopuspay2", &["rtpopuspay"]);
+    reg.register_alias("rtpmp4gpay2", &["rtpmp4gpay"]);
     reg.register_alias("multiudpsink2", &["udpsink"]);
     // gst's macOS audio element names.
     reg.register_alias("osxaudiosink", &["coreaudiosink", "fakesink"]);
@@ -3235,6 +3238,12 @@ pub static FEATURE_GATED_ELEMENTS: &[FeatureGatedElement] = &{
         "multiudpsink" => "udp-egress";
         "udpsrc2" => "udp-ingress";
         "udpsink2" => "udp-egress";
+        "rtph264pay" => "udp-egress";
+        "rtph265pay" => "udp-egress";
+        "rtpopuspay" => "udp-egress";
+        "rtpmp4gpay" => "udp-egress";
+        "rtpopuspay2" => "udp-egress";
+        "rtpmp4gpay2" => "udp-egress";
         "multiudpsink2" => "udp-egress";
         "cotsink" => "udp-egress";
         "rtspserversink" => "rtsp-server";
@@ -3727,6 +3736,28 @@ fn register_feature_gated(reg: &mut Registry) {
     reg.register_launch(LaunchFactory::of::<UdpSink>("udpsink", || {
         Box::new(UdpSink::new("127.0.0.1:5004".parse().unwrap()))
     }));
+    #[cfg(feature = "udp-egress")]
+    {
+        use crate::rtppayloader::{PayloadedCodec, RtpPayloader};
+        type Build = fn() -> Box<dyn DynAsyncElement>;
+        let payloaders: [(&str, PayloadedCodec, Build); 4] = [
+            ("rtph264pay", PayloadedCodec::H264, || {
+                Box::new(RtpPayloader::new(PayloadedCodec::H264))
+            }),
+            ("rtph265pay", PayloadedCodec::H265, || {
+                Box::new(RtpPayloader::new(PayloadedCodec::H265))
+            }),
+            ("rtpopuspay", PayloadedCodec::Opus, || {
+                Box::new(RtpPayloader::new(PayloadedCodec::Opus))
+            }),
+            ("rtpmp4gpay", PayloadedCodec::Aac, || {
+                Box::new(RtpPayloader::new(PayloadedCodec::Aac))
+            }),
+        ];
+        for (name, codec, build) in payloaders {
+            reg.register_launch(LaunchFactory::new(name, codec.pad_templates(), build));
+        }
+    }
     #[cfg(feature = "gamestream")]
     reg.register_launch(LaunchFactory::of::<
         crate::moonlight::videopay::MoonlightVideoPay,

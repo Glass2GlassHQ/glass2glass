@@ -3,9 +3,9 @@
 // SPDX-License-Identifier: MPL-2.0
 
 #![cfg(feature = "udp-egress")]
-//! M47: `UdpSink` drives the M46 `RtpH264Packetizer` and sends the RTP packets
-//! over UDP. The test binds a loopback receiver, runs access units through the
-//! sink, and parses the datagrams back: the RTP timestamp tracks `pts_ns` at
+//! M47: `rtph264pay` drives the M46 `RtpH264Packetizer` and `UdpSink` sends the
+//! RTP packets over UDP. The test binds a loopback receiver, runs access units through the
+//! pair, and parses the datagrams back: the RTP timestamp tracks `pts_ns` at
 //! 90 kHz, sequence numbers are contiguous, the marker bit lands on each access
 //! unit's last packet, and a fragmented NAL reassembles byte-exactly. Loopback
 //! UDP is used because the live RTSP/RTP port (554) is sandbox-blocked.
@@ -15,13 +15,20 @@ use std::time::Duration;
 
 use g2g_core::element::AsyncElement;
 use g2g_core::frame::{Frame, FrameTiming, PipelinePacket};
-use g2g_core::{Caps, Dim, G2gError, Rate, VideoCodec};
+use g2g_core::{Caps, Dim, PropValue, Rate, VideoCodec};
 use g2g_plugins::rtppay::RtpH264Packetizer;
+use g2g_plugins::rtppayloader::PayloadedCodec;
 use g2g_plugins::udpsink::UdpSink;
+
+#[path = "common/payloaded_udp_sink.rs"]
+mod payloaded_udp_sink;
+
+use payloaded_udp_sink::PayloadedUdpSink;
 
 const SSRC: u32 = 0xCAFE_F00D;
 const PAYLOAD_TYPE: u8 = 96;
 const MAX_PAYLOAD: usize = 16;
+const RTP_HEADER_LEN: usize = 12;
 
 fn h264_caps() -> Caps {
     Caps::CompressedVideo {
@@ -35,16 +42,21 @@ fn h264_caps() -> Caps {
     }
 }
 
-struct NullOut;
-impl g2g_core::OutputSink for NullOut {
-    fn poll_push(
-        &mut self,
-        _cx: &mut core::task::Context<'_>,
-        packet_slot: &mut Option<PipelinePacket>,
-    ) -> core::task::Poll<Result<g2g_core::PushOutcome, G2gError>> {
-        packet_slot.take();
-        core::task::Poll::Ready(Ok(g2g_core::element::PushOutcome::Accepted))
-    }
+fn h264_pair(sink: UdpSink) -> PayloadedUdpSink {
+    let mut pair = PayloadedUdpSink::new(PayloadedCodec::H264, &h264_caps(), sink);
+    pair.payloader
+        .set_property("pt", PropValue::Uint(u64::from(PAYLOAD_TYPE)))
+        .unwrap();
+    pair.payloader
+        .set_property("ssrc", PropValue::Uint(u64::from(SSRC)))
+        .unwrap();
+    pair.payloader
+        .set_property(
+            "mtu",
+            PropValue::Uint((MAX_PAYLOAD + RTP_HEADER_LEN) as u64),
+        )
+        .unwrap();
+    pair
 }
 
 fn annexb(nals: &[&[u8]]) -> Vec<u8> {
@@ -102,10 +114,7 @@ async fn sink_sends_rtp_matching_packetizer_with_pts_derived_timestamp() {
         .expect("bind receiver");
     let dest: SocketAddr = receiver.local_addr().expect("local addr");
 
-    let mut sink = UdpSink::new(dest)
-        .with_rtp(PAYLOAD_TYPE, SSRC)
-        .with_max_payload(MAX_PAYLOAD);
-    sink.configure_pipeline(&h264_caps()).expect("configure");
+    let mut pair = h264_pair(UdpSink::new(dest));
 
     // AU1 (pts 0): two small NALs, each a single-NAL packet.
     let sps: &[u8] = &[0x67, 0x42, 0xC0, 0x1E];
@@ -126,24 +135,16 @@ async fn sink_sends_rtp_matching_packetizer_with_pts_derived_timestamp() {
     let expected_count = expected.len();
     assert_eq!(expected_count, 5, "2 single-NAL + 3 FU-A fragments");
 
-    let mut out = NullOut;
-    sink.process(
-        PipelinePacket::DataFrame(au_frame(au1.clone(), 0, 0)),
-        &mut out,
-    )
-    .await
-    .expect("send AU1");
-    let first = recv_n(&receiver, 2).await;
-    sink.process(
-        PipelinePacket::DataFrame(au_frame(au2.clone(), pts2, 1)),
-        &mut out,
-    )
-    .await
-    .expect("send AU2");
-    let second = recv_n(&receiver, 3).await;
-    sink.process(PipelinePacket::Eos, &mut out)
+    pair.process(PipelinePacket::DataFrame(au_frame(au1.clone(), 0, 0)))
         .await
-        .expect("eos");
+        .expect("send AU1");
+    let first = recv_n(&receiver, 2).await;
+    pair.process(PipelinePacket::DataFrame(au_frame(au2.clone(), pts2, 1)))
+        .await
+        .expect("send AU2");
+    let second = recv_n(&receiver, 3).await;
+    pair.process(PipelinePacket::Eos).await.expect("eos");
+    let sink = &pair.sink;
 
     let mut received: Vec<Vec<u8>> = first.into_iter().chain(second).collect();
     received.sort_by_key(|p| seq(p)); // loopback is in-order in practice; be robust anyway
@@ -198,7 +199,7 @@ async fn sink_sends_rtp_matching_packetizer_with_pts_derived_timestamp() {
         "reconstructed NAL header is the IDR header"
     );
 
-    assert_eq!(sink.frames_sent(), 2);
+    assert_eq!(sink.frames_sent(), 5, "one RTP packet per frame");
     assert_eq!(sink.packets_sent(), 5);
     assert_eq!(
         sink.bytes_sent() as usize,
@@ -222,25 +223,20 @@ async fn sink_emits_rtcp_sender_report_when_enabled() {
         .expect("bind receiver");
     let dest: SocketAddr = receiver.local_addr().expect("local addr");
 
-    // interval 0: a sender report is due on the first frame, after its media.
-    let mut sink = UdpSink::new(dest)
-        .with_rtp(PAYLOAD_TYPE, SSRC)
-        .with_max_payload(MAX_PAYLOAD)
-        .with_rtcp_sender_reports(0);
-    sink.configure_pipeline(&h264_caps()).expect("configure");
+    // interval 0: a sender report is due after every media packet.
+    let mut pair = h264_pair(UdpSink::new(dest).with_rtcp_sender_reports(0));
 
     // One AU of two small NALs -> two single-NAL RTP packets (4-byte payloads).
     let sps: &[u8] = &[0x67, 0x42, 0xC0, 0x1E];
     let pps: &[u8] = &[0x68, 0xCE, 0x3C, 0x80];
     let au1 = annexb(&[sps, pps]);
 
-    let mut out = NullOut;
-    sink.process(PipelinePacket::DataFrame(au_frame(au1, 0, 0)), &mut out)
+    pair.process(PipelinePacket::DataFrame(au_frame(au1, 0, 0)))
         .await
         .expect("send AU1");
 
-    // Two media datagrams plus one RTCP sender report.
-    let dgrams = recv_n(&receiver, 3).await;
+    // Two media datagrams, each followed by an RTCP sender report.
+    let dgrams = recv_n(&receiver, 4).await;
     let sr = dgrams
         .iter()
         .find(|d| {
@@ -267,41 +263,10 @@ async fn sink_emits_rtcp_sender_report_when_enabled() {
     // packet_count / octet_count sit at fixed SR offsets (after header+ssrc+ntp+ts).
     let packet_count = u32::from_be_bytes(sr[20..24].try_into().unwrap());
     let octet_count = u32::from_be_bytes(sr[24..28].try_into().unwrap());
-    assert_eq!(packet_count, 2, "two media packets counted");
-    assert_eq!(octet_count, 8, "two 4-byte NAL payloads = 8 octets");
+    assert_eq!(packet_count, 1, "the report follows the first media packet");
+    assert_eq!(octet_count, 4, "one 4-byte NAL payload");
 
-    assert_eq!(sink.sender_reports_sent(), 1);
-}
-
-#[tokio::test]
-async fn eos_before_any_frame_sends_a_receiver_report_and_bye() {
-    use g2g_plugins::rtcp::{self, RtcpPacket};
-
-    let receiver = tokio::net::UdpSocket::bind("127.0.0.1:0")
-        .await
-        .expect("bind receiver");
-    let dest: SocketAddr = receiver.local_addr().expect("local addr");
-    let mut sink = UdpSink::new(dest)
-        .with_rtp(PAYLOAD_TYPE, SSRC)
-        .with_rtcp_sender_reports(0);
-    sink.configure_pipeline(&h264_caps()).expect("configure");
-    sink.process(PipelinePacket::Eos, &mut NullOut)
-        .await
-        .expect("eos");
-
-    let goodbye = recv_n(&receiver, 1).await.remove(0);
-    let packets = rtcp::parse_compound(&goodbye);
-    assert!(
-        matches!(
-            packets.as_slice(),
-            [
-                RtcpPacket::ReceiverReport { ssrc: report_ssrc, reports },
-                RtcpPacket::Bye { ssrc: bye_ssrcs },
-            ] if *report_ssrc == SSRC && reports.is_empty() && bye_ssrcs.as_slice() == [SSRC]
-        ),
-        "{packets:?}"
-    );
-    assert_eq!(sink.sender_reports_sent(), 0);
+    assert_eq!(pair.sink.sender_reports_sent(), 2);
 }
 
 #[tokio::test]
@@ -312,26 +277,20 @@ async fn eos_sends_a_sender_report_and_bye_when_reports_are_on() {
         .await
         .expect("bind receiver");
     let dest: SocketAddr = receiver.local_addr().expect("local addr");
-    let mut sink = UdpSink::new(dest)
-        .with_rtp(PAYLOAD_TYPE, SSRC)
-        .with_max_payload(MAX_PAYLOAD)
-        .with_rtcp_sender_reports(0);
-    sink.configure_pipeline(&h264_caps()).expect("configure");
+    let mut pair = h264_pair(UdpSink::new(dest).with_rtcp_sender_reports(0));
 
     let sps: &[u8] = &[0x67, 0x42, 0xC0, 0x1E];
     let pps: &[u8] = &[0x68, 0xCE, 0x3C, 0x80];
-    let mut out = NullOut;
-    sink.process(
-        PipelinePacket::DataFrame(au_frame(annexb(&[sps, pps]), 0, 0)),
-        &mut out,
-    )
+    pair.process(PipelinePacket::DataFrame(au_frame(
+        annexb(&[sps, pps]),
+        0,
+        0,
+    )))
     .await
     .expect("send AU");
-    // two media packets and the sender report due on the first frame
-    recv_n(&receiver, 3).await;
-    sink.process(PipelinePacket::Eos, &mut out)
-        .await
-        .expect("eos");
+    // two media packets, each followed by the sender report due after it
+    recv_n(&receiver, 4).await;
+    pair.process(PipelinePacket::Eos).await.expect("eos");
 
     let goodbye = recv_n(&receiver, 1).await.remove(0);
     let packets = rtcp::parse_compound(&goodbye);
@@ -353,19 +312,27 @@ async fn sending_survives_a_receiver_that_closes_and_comes_back() {
         .await
         .expect("bind receiver");
     let dest: SocketAddr = receiver.local_addr().expect("local addr");
-    let mut sink = UdpSink::new(dest).with_rtp(PAYLOAD_TYPE, SSRC);
-    sink.configure_pipeline(&h264_caps()).expect("configure");
+    let mut pair = h264_pair(UdpSink::new(dest));
+    let sps: &[u8] = &[0x67, 0x42, 0xC0, 0x1E];
+    let pps: &[u8] = &[0x68, 0xCE, 0x3C, 0x80];
     let slice: &[u8] = &[0x65, 0x88, 0x84, 0x00];
-    let mut out = NullOut;
     drop(receiver);
 
     // the first send to the closed port draws the port unreachable the later ones see
+    pair.process(PipelinePacket::DataFrame(au_frame(
+        annexb(&[sps, pps]),
+        0,
+        0,
+    )))
+    .await
+    .expect("a send to a closed port is not a pipeline error");
     let frames_while_closed = 3;
-    for sequence in 0..frames_while_closed {
-        sink.process(
-            PipelinePacket::DataFrame(au_frame(annexb(&[slice]), 0, sequence)),
-            &mut out,
-        )
+    for sequence in 1..frames_while_closed {
+        pair.process(PipelinePacket::DataFrame(au_frame(
+            annexb(&[slice]),
+            0,
+            sequence,
+        )))
         .await
         .expect("a send to a closed port is not a pipeline error");
     }
@@ -373,10 +340,11 @@ async fn sending_survives_a_receiver_that_closes_and_comes_back() {
     let receiver = tokio::net::UdpSocket::bind(dest)
         .await
         .expect("rebind the receiver on the same port");
-    sink.process(
-        PipelinePacket::DataFrame(au_frame(annexb(&[slice]), 0, frames_while_closed)),
-        &mut out,
-    )
+    pair.process(PipelinePacket::DataFrame(au_frame(
+        annexb(&[slice]),
+        0,
+        frames_while_closed,
+    )))
     .await
     .expect("send after the receiver returns");
     let received = recv_n(&receiver, 1).await;

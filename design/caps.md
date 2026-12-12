@@ -187,6 +187,17 @@ output from the input's `original`, so `decodebin` plugs it, and
 element's properties applied: a capsfilter's caps, or the output a
 `DerivedOutput` element derives from its own predecessor.
 
+## RTP
+
+`Caps::Rtp { format, payload_type, clock_rate, fmtp, media }` is one RTP packet
+per frame (`application/x-rtp`). `format` is the payload format an SDP rtpmap
+names (`RtpPayloadFormat`), `fmtp` the SDP `a=fmtp` parameters, and `media` the
+caps of the stream inside. Each field is `None` until stated, and a `None`
+intersects with anything, so `Caps::ANY_RTP` accepts every RTP stream. The gst
+string carries `media`, `encoding-name`, `payload` and `clock-rate`, and drops
+`fmtp` and the inner caps. SRTP decryption and `bytestream-format=rtp` produce
+`Caps::ANY_RTP`.
+
 ## GStreamer Data Protocol
 
 `Caps::Gdp { original }` is a GDP 1.0 byte stream (`application/x-gdp`)

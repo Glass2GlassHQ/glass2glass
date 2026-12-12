@@ -184,10 +184,22 @@ pub enum Caps {
     Gdp {
         original: Option<Box<Caps>>,
     },
+    // one RTP packet per frame (gst `application/x-rtp`), each `None` field not stated
+    #[cfg(feature = "alloc")]
+    Rtp {
+        format: Option<RtpPayloadFormat>,
+        payload_type: Option<u8>,
+        clock_rate: Option<u32>,
+        // the SDP `a=fmtp` parameters, such as H.264 `sprop-parameter-sets`
+        fmtp: Option<String>,
+        media: Option<Box<Caps>>,
+    },
 }
 
 #[cfg(feature = "alloc")]
 pub(crate) const GDP_MEDIA_TYPE: &str = "application/x-gdp";
+#[cfg(feature = "alloc")]
+pub(crate) const RTP_MEDIA_TYPE: &str = "application/x-rtp";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum LosslessCompression {
@@ -213,6 +225,29 @@ impl LosslessCompression {
 }
 
 impl Caps {
+    // RTP with nothing about its payload stated, which intersects with any RTP stream
+    // `codec` at any geometry and frame rate, which the bitstream states in band
+    pub const fn any_compressed_video(codec: VideoCodec) -> Caps {
+        Caps::CompressedVideo {
+            codec,
+            width: Dim::Any,
+            height: Dim::Any,
+            framerate: Rate::Any,
+            colorimetry: Colorimetry::UNKNOWN,
+            pixel_aspect: PixelAspect::Any,
+            alignment: BitstreamAlignment::Unspecified,
+        }
+    }
+
+    #[cfg(feature = "alloc")]
+    pub const ANY_RTP: Caps = Caps::Rtp {
+        format: None,
+        payload_type: None,
+        clock_rate: None,
+        fmtp: None,
+        media: None,
+    };
+
     /// Whether this caps carries a raw, uncompressed heavy media buffer: raw
     /// pixels, PCM audio samples, or a tensor. These are the payloads whose bytes
     /// a memory-domain crossing actually copies, so the copy/allocation plan
@@ -235,7 +270,10 @@ impl Caps {
             | Caps::ClosedCaption { .. }
             | Caps::SubPicture { .. } => false,
             #[cfg(feature = "alloc")]
-            Caps::Batch { .. } | Caps::LosslesslyCompressed { .. } | Caps::Gdp { .. } => false,
+            Caps::Batch { .. }
+            | Caps::LosslesslyCompressed { .. }
+            | Caps::Gdp { .. }
+            | Caps::Rtp { .. } => false,
         }
     }
 
@@ -408,6 +446,29 @@ impl Caps {
             (Caps::Gdp { original: a }, Caps::Gdp { original: b }) => Ok(Caps::Gdp {
                 original: intersect_original(a, b)?,
             }),
+            #[cfg(feature = "alloc")]
+            (
+                Caps::Rtp {
+                    format: format_a,
+                    payload_type: payload_type_a,
+                    clock_rate: clock_rate_a,
+                    fmtp: fmtp_a,
+                    media: media_a,
+                },
+                Caps::Rtp {
+                    format: format_b,
+                    payload_type: payload_type_b,
+                    clock_rate: clock_rate_b,
+                    fmtp: fmtp_b,
+                    media: media_b,
+                },
+            ) => Ok(Caps::Rtp {
+                format: intersect_stated(format_a, format_b)?,
+                payload_type: intersect_stated(payload_type_a, payload_type_b)?,
+                clock_rate: intersect_stated(clock_rate_a, clock_rate_b)?,
+                fmtp: intersect_stated(fmtp_a, fmtp_b)?,
+                media: intersect_original(media_a, media_b)?,
+            }),
             _ => Err(G2gError::CapsMismatch),
         }
     }
@@ -422,6 +483,10 @@ impl Caps {
         #[cfg(feature = "alloc")]
         if let Caps::LosslesslyCompressed { original, .. } | Caps::Gdp { original } = self {
             return original.as_deref().is_some_and(Caps::is_fixed);
+        }
+        #[cfg(feature = "alloc")]
+        if let Caps::Rtp { media, .. } = self {
+            return media.as_deref().is_none_or(Caps::is_fixed);
         }
         if let Caps::Audio {
             format,
@@ -563,6 +628,23 @@ impl Caps {
             Caps::LosslesslyCompressed { original: None, .. } | Caps::Gdp { original: None } => {
                 Err(G2gError::CapsMismatch)
             }
+            #[cfg(feature = "alloc")]
+            Caps::Rtp {
+                format,
+                payload_type,
+                clock_rate,
+                fmtp,
+                media,
+            } => Ok(Caps::Rtp {
+                format: *format,
+                payload_type: *payload_type,
+                clock_rate: *clock_rate,
+                fmtp: fmtp.clone(),
+                media: media
+                    .as_deref()
+                    .map(|media| media.fixate().map(Box::new))
+                    .transpose()?,
+            }),
         }
     }
 
@@ -622,7 +704,10 @@ impl Caps {
             | Caps::SubPicture { .. } => None,
             Caps::Tensor { .. } => None,
             #[cfg(feature = "alloc")]
-            Caps::Batch { .. } | Caps::LosslesslyCompressed { .. } | Caps::Gdp { .. } => None,
+            Caps::Batch { .. }
+            | Caps::LosslesslyCompressed { .. }
+            | Caps::Gdp { .. }
+            | Caps::Rtp { .. } => None,
         }
     }
 
@@ -758,7 +843,40 @@ impl Caps {
                 original,
             } => with_original_caps(compression.gst_media_type(), original.as_deref()),
             Caps::Gdp { original } => with_original_caps(GDP_MEDIA_TYPE, original.as_deref()),
+            Caps::Rtp {
+                format,
+                payload_type,
+                clock_rate,
+                ..
+            } => {
+                let mut s = String::from(RTP_MEDIA_TYPE);
+                if let Some(format) = format {
+                    s.push_str(&format!(
+                        ",media={},encoding-name={}",
+                        format.media_kind(),
+                        format.encoding_name()
+                    ));
+                }
+                if let Some(payload_type) = payload_type {
+                    s.push_str(&format!(",payload={payload_type}"));
+                }
+                if let Some(clock_rate) = clock_rate {
+                    s.push_str(&format!(",clock-rate={clock_rate}"));
+                }
+                s
+            }
         }
+    }
+}
+
+#[cfg(feature = "alloc")]
+fn intersect_stated<T: Clone + PartialEq>(
+    a: &Option<T>,
+    b: &Option<T>,
+) -> Result<Option<T>, G2gError> {
+    match (a, b) {
+        (Some(a), Some(b)) if a != b => Err(G2gError::CapsMismatch),
+        _ => Ok(a.clone().or_else(|| b.clone())),
     }
 }
 
@@ -1001,7 +1119,6 @@ fn bytestream_gst_media_type(e: ByteStreamEncoding) -> &'static str {
         ByteStreamEncoding::Y4m => "application/x-yuv4mpeg",
         ByteStreamEncoding::Multipart => "multipart/x-mixed-replace",
         ByteStreamEncoding::Raw => "application/octet-stream",
-        ByteStreamEncoding::Rtp => "application/x-rtp",
         ByteStreamEncoding::Srtp => "application/x-srtp",
         ByteStreamEncoding::Rtcp => "application/x-rtcp",
         ByteStreamEncoding::Srtcp => "application/x-srtcp",
@@ -2546,8 +2663,6 @@ pub enum ByteStreamEncoding {
     /// frame from their properties. Content sniffing never answers `Raw`, since
     /// any byte sequence matches it.
     Raw,
-    /// One complete RTP packet per frame.
-    Rtp,
     /// One complete SRTP packet per frame.
     Srtp,
     /// One complete RTCP packet per frame.
@@ -2563,6 +2678,78 @@ pub enum ByteStreamEncoding {
     Mxf,
     // one network datagram per frame, in a format only the two ends parse
     Datagram,
+}
+
+// the RTP payload format a `Caps::Rtp` stream carries, named in SDP by its rtpmap encoding name
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum RtpPayloadFormat {
+    H264,
+    H265,
+    Vp8,
+    Vp9,
+    Av1,
+    Jpeg,
+    Opus,
+    // RFC 3640 AAC
+    Mpeg4Generic,
+    // RFC 6416 AAC
+    Mp4aLatm,
+    // RFC 6597 KLV metadata
+    Smpte336m,
+}
+
+impl RtpPayloadFormat {
+    pub const ALL: [RtpPayloadFormat; 10] = [
+        RtpPayloadFormat::H264,
+        RtpPayloadFormat::H265,
+        RtpPayloadFormat::Vp8,
+        RtpPayloadFormat::Vp9,
+        RtpPayloadFormat::Av1,
+        RtpPayloadFormat::Jpeg,
+        RtpPayloadFormat::Opus,
+        RtpPayloadFormat::Mpeg4Generic,
+        RtpPayloadFormat::Mp4aLatm,
+        RtpPayloadFormat::Smpte336m,
+    ];
+
+    pub fn encoding_name(self) -> &'static str {
+        match self {
+            RtpPayloadFormat::H264 => "H264",
+            RtpPayloadFormat::H265 => "H265",
+            RtpPayloadFormat::Vp8 => "VP8",
+            RtpPayloadFormat::Vp9 => "VP9",
+            RtpPayloadFormat::Av1 => "AV1",
+            RtpPayloadFormat::Jpeg => "JPEG",
+            RtpPayloadFormat::Opus => "OPUS",
+            RtpPayloadFormat::Mpeg4Generic => "MPEG4-GENERIC",
+            RtpPayloadFormat::Mp4aLatm => "MP4A-LATM",
+            RtpPayloadFormat::Smpte336m => "SMPTE336M",
+        }
+    }
+
+    // SDP encoding names are case-insensitive, RFC 4566 section 6
+    pub fn from_encoding_name(name: &str) -> Option<RtpPayloadFormat> {
+        RtpPayloadFormat::ALL
+            .into_iter()
+            .find(|format| format.encoding_name().eq_ignore_ascii_case(name))
+    }
+
+    // the SDP `m=` media type
+    pub fn media_kind(self) -> &'static str {
+        match self {
+            RtpPayloadFormat::H264
+            | RtpPayloadFormat::H265
+            | RtpPayloadFormat::Vp8
+            | RtpPayloadFormat::Vp9
+            | RtpPayloadFormat::Av1
+            | RtpPayloadFormat::Jpeg => "video",
+            RtpPayloadFormat::Opus
+            | RtpPayloadFormat::Mpeg4Generic
+            | RtpPayloadFormat::Mp4aLatm => "audio",
+            RtpPayloadFormat::Smpte336m => "application",
+        }
+    }
 }
 
 /// Format of a [`Caps::Text`] stream. Generalizes "subtitles": a `Text` link

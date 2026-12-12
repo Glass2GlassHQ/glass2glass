@@ -12,7 +12,8 @@ use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
 use g2g_core::runtime::{
-    parse_launch, run_simple_pipeline, run_source_transform_sink, LatencyProfile, SourceLoop,
+    parse_launch, run_linear_chain, run_simple_pipeline, run_source_transform_sink, LatencyProfile,
+    SourceLoop,
 };
 use g2g_core::{
     AsyncElement, AudioFormat, Caps, ConfigureOutcome, G2gError, OutputSink, PipelineClock,
@@ -25,6 +26,7 @@ use g2g_plugins::opusparse::OPUS_RATE_HZ;
 use g2g_plugins::registry::default_registry;
 use g2g_plugins::rtpdepay::RtpEncoding;
 use g2g_plugins::rtppay::RtpOpusPacketizer;
+use g2g_plugins::rtppayloader::{PayloadedCodec, RtpPayloader};
 use g2g_plugins::sdp::{OPUS_CLOCK_HZ, OPUS_RTPMAP_CHANNELS};
 use g2g_plugins::udpsink::UdpSink;
 use g2g_plugins::udpsrc::UdpSrc;
@@ -193,11 +195,19 @@ async fn opusenc_udpsink_into_opus_udpsrc() {
     let (source, port) = bound_opus_source(packets);
 
     let send = async {
-        let mut sink =
-            UdpSink::new(format!("127.0.0.1:{port}").parse().unwrap()).with_rtp(PAYLOAD_TYPE, SSRC);
-        run_source_transform_sink(
-            &mut test_tone(),
-            &mut OpusEnc::new(),
+        let mut source = test_tone();
+        let mut encoder = OpusEnc::new();
+        let mut payloader = RtpPayloader::new(PayloadedCodec::Opus);
+        payloader
+            .set_property("pt", PropValue::Uint(u64::from(PAYLOAD_TYPE)))
+            .unwrap();
+        payloader
+            .set_property("ssrc", PropValue::Uint(u64::from(SSRC)))
+            .unwrap();
+        let mut sink = UdpSink::new(format!("127.0.0.1:{port}").parse().unwrap());
+        run_linear_chain(
+            &mut source,
+            vec![&mut encoder, &mut payloader],
             &mut sink,
             &ZeroClock,
             LatencyProfile::Live.link_capacity(),
@@ -307,7 +317,7 @@ fn opus_rtp_launch_lines_build() {
     let registry = default_registry();
     for line in [
         "udpsrc address=127.0.0.1 port=0 encoding-name=OPUS ! opusdec ! fakesink",
-        "audiotestsrc ! clocksync ! opusenc ! udpsink host=127.0.0.1 port=5004",
+        "audiotestsrc ! clocksync ! opusenc ! rtpopuspay ! udpsink host=127.0.0.1 port=5004",
     ] {
         assert!(
             parse_launch(&registry, line).is_ok(),
@@ -436,7 +446,7 @@ async fn opus_udpsink_feeds_gst_rtpopusdepay() {
     let registry = default_registry();
     let line = format!(
         "audiotestsrc num-buffers={SOURCE_BUFFERS} ! opusenc \
-         ! udpsink host=127.0.0.1 port={port} payload-type={PAYLOAD_TYPE} ssrc={SSRC}"
+         ! rtpopuspay pt={PAYLOAD_TYPE} ssrc={SSRC} ! udpsink host=127.0.0.1 port={port}"
     );
     let graph = parse_launch(&registry, &line).expect("the sender pipeline parses");
     tokio::time::timeout(

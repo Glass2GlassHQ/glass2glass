@@ -1340,23 +1340,41 @@ fn shmsrc_socket_and_declared_caps() {
 
 #[cfg(feature = "udp-egress")]
 #[test]
-fn udpsink_host_port_payload() {
+fn udpsink_host_port() {
     use g2g_plugins::udpsink::UdpSink;
     let mut e = UdpSink::new("127.0.0.1:5004".parse().unwrap());
     e.set_property("host", PropValue::Str("10.0.0.5".into()))
         .unwrap();
     e.set_property("port", PropValue::Uint(5600)).unwrap();
-    e.set_property("payload-type", PropValue::Uint(97)).unwrap();
     assert_eq!(
         e.get_property("host"),
         Some(PropValue::Str("10.0.0.5".into()))
     );
     assert_eq!(e.get_property("port"), Some(PropValue::Uint(5600)));
-    assert_eq!(e.get_property("payload-type"), Some(PropValue::Uint(97)));
+}
+
+#[cfg(feature = "udp-egress")]
+#[test]
+fn rtp_payloader_pt_ssrc_mtu() {
+    use g2g_plugins::rtppayloader::{PayloadedCodec, RtpPayloader};
+    let mut e = RtpPayloader::new(PayloadedCodec::H264);
+    for name in ["pt", "ssrc", "mtu"] {
+        assert!(declares(e.properties(), name), "declares {name}");
+    }
+    e.set_property("pt", PropValue::Uint(97)).unwrap();
+    assert_eq!(e.get_property("pt"), Some(PropValue::Uint(97)));
     assert!(
-        e.set_property("payload-type", PropValue::Uint(200))
-            .is_err(),
+        e.set_property("pt", PropValue::Uint(200)).is_err(),
         "PT must be <= 127"
+    );
+    e.set_property("ssrc", PropValue::Uint(0xDEAD_BEEF))
+        .unwrap();
+    assert_eq!(e.get_property("ssrc"), Some(PropValue::Uint(0xDEAD_BEEF)));
+    e.set_property("mtu", PropValue::Uint(1200)).unwrap();
+    assert_eq!(e.get_property("mtu"), Some(PropValue::Uint(1200)));
+    assert!(
+        e.set_property("mtu", PropValue::Uint(12)).is_err(),
+        "an mtu must leave room past the RTP header"
     );
 }
 

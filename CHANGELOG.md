@@ -6,6 +6,7 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M2728: `rtph264pay`, `rtph265pay`, `rtpopuspay` and `rtpmp4gpay` are standalone elements emitting the new `Caps::Rtp`, and `udpsink` sends RTP packets instead of payloading.
 - M2727: `loop` moves from `udpsrc` to `udpsink` except on Windows, and `udpsink` gains `multicast-iface` and IPv6 multicast and answers to `udpsink2` and `multiudpsink2`.
 - M2726: `g2g-desktop` host stops its `--run` app and removes its X display lock on SIGTERM and SIGINT.
 - M2725: `wgpusink` creates its wgpu instance while the source connects, so the first frame shows about 200 ms sooner.

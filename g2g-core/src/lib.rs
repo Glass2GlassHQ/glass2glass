@@ -177,9 +177,9 @@ pub use caps::{
     BayerPattern, BayerSampleFormat, BitstreamAlignment, ByteStreamEncoding, Caps,
     ClosedCaptionFormat, CodecTag, ColorPrimaries, ColorRange, Colorimetry, Dim, Interlace,
     LosslessCompression, LumaCoefficients, MatrixCoefficients, PassthroughFields, PixelAspect,
-    ProResVariant, Rate, RawVideoFormat, St2038Alignment, SubPictureFormat, TagNamespace,
-    TensorDType, TensorLayout, TensorShape, TextFormat, TransferCharacteristics, VideoCodec,
-    YuvConversion, ANY_CHANNELS, ANY_SAMPLE_RATE, MAX_BATCH_ALTERNATIVES, PCM_FORMATS,
+    ProResVariant, Rate, RawVideoFormat, RtpPayloadFormat, St2038Alignment, SubPictureFormat,
+    TagNamespace, TensorDType, TensorLayout, TensorShape, TextFormat, TransferCharacteristics,
+    VideoCodec, YuvConversion, ANY_CHANNELS, ANY_SAMPLE_RATE, MAX_BATCH_ALTERNATIVES, PCM_FORMATS,
 };
 pub use channels::{ChannelLayout, ChannelPosition};
 // `CapsSet` (negotiation-time alternatives) needs alloc; `TensorShape` is

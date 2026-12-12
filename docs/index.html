@@ -1455,16 +1455,17 @@ g2g-core = "0.20"
 g2g-plugins = { version = "0.20", features = ["udp-egress", "mf-encode"] }
 
 <span class="kw">use</span> g2g_core::{runtime::run_linear_chain, RawVideoFormat};
-<span class="kw">use</span> g2g_plugins::{clock::WallClock, mfencode::MfEncode, udpsink::UdpSink,
+<span class="kw">use</span> g2g_plugins::{clock::WallClock, mfencode::MfEncode,
+                  rtppayloader::{PayloadedCodec, RtpPayloader}, udpsink::UdpSink,
                   videoconvert::VideoConvert, videotestsrc::VideoTestSrc};
 
 <span class="kw">let mut</span> src = VideoTestSrc::new(1920, 1080, 30, 0);
 <span class="kw">let mut</span> convert = VideoConvert::new(RawVideoFormat::Nv12);
 <span class="kw">let mut</span> enc = MfEncode::new().with_hardware();
-<span class="kw">let mut</span> sink = UdpSink::new("239.0.0.1:5004".parse()?)
-    .with_rtp(96, 0x1234_5678);
+<span class="kw">let mut</span> pay = RtpPayloader::new(PayloadedCodec::H264);
+<span class="kw">let mut</span> sink = UdpSink::new("239.0.0.1:5004".parse()?);
 
-<span class="fn">run_linear_chain</span>(&amp;mut src, vec![&amp;mut convert, &amp;mut enc],
+<span class="fn">run_linear_chain</span>(&amp;mut src, vec![&amp;mut convert, &amp;mut enc, &amp;mut pay],
                  &amp;mut sink, &amp;WallClock::new(), 2).<span class="kw">await</span>?;</pre></div>
 
 <div class="tab-panel" id="browser"><pre><span class="cmt"># wasm32-unknown-unknown with --cfg=web_sys_unstable_apis for WebCodecs.</span>

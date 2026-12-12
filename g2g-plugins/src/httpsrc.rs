@@ -53,7 +53,7 @@ use reqwest::cookie::Jar;
 use reqwest::header::{CONTENT_RANGE, RANGE};
 use reqwest::StatusCode;
 
-use crate::filesrc::{encoding_from_str, encoding_to_str};
+use crate::filesrc::{bytestream_format_caps, bytestream_format_name};
 use crate::httperror::http_err;
 
 fn cookie_pairs(cookies: &str) -> impl Iterator<Item = &str> {
@@ -405,9 +405,8 @@ impl SourceLoop for HttpSrc {
                 Ok(())
             }
             "bytestream-format" => {
-                let encoding = encoding_from_str(value.as_str().ok_or(PropError::Type)?)
+                self.caps = bytestream_format_caps(value.as_str().ok_or(PropError::Type)?)
                     .ok_or(PropError::Value)?;
-                self.caps = Caps::ByteStream { encoding };
                 Ok(())
             }
             "prebuffer-bytes" => {
@@ -431,12 +430,9 @@ impl SourceLoop for HttpSrc {
     fn get_property(&self, name: &str) -> Option<PropValue> {
         match name {
             "location" => Some(PropValue::Str(self.url.clone())),
-            "bytestream-format" => match &self.caps {
-                Caps::ByteStream { encoding } => {
-                    Some(PropValue::Str(encoding_to_str(*encoding).into()))
-                }
-                _ => None,
-            },
+            "bytestream-format" => {
+                bytestream_format_name(&self.caps).map(|name| PropValue::Str(name.into()))
+            }
             "prebuffer-bytes" => Some(PropValue::Uint(self.prebuffer_bytes as u64)),
             "cookies" => Some(PropValue::Str(self.cookies.clone())),
             _ => None,

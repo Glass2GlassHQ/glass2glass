@@ -18,7 +18,8 @@ use g2g_core::graph::Graph;
 use g2g_core::memory::SystemSlice;
 use g2g_core::rtp::{ABS_CAPTURE_TIME_URI, NTP_64_URI};
 use g2g_core::runtime::{
-    run_graph_with_progress, run_simple_pipeline, GraphNodeRef, PipelineProgress, SourceLoop,
+    run_graph_with_progress, run_simple_pipeline, run_source_transform_sink, GraphNodeRef,
+    PipelineProgress, SourceLoop,
 };
 use g2g_core::{
     ntp_from_unix_nanos, AsyncElement, Bus, BusMessage, Caps, Colorimetry, ConfigureOutcome, Dim,
@@ -26,6 +27,7 @@ use g2g_core::{
     PipelinePacket, PropValue, Rate, VideoCodec, WallClockMeta, NTP_TO_UNIX_EPOCH_SECS,
 };
 use g2g_plugins::fakesink::FakeSink;
+use g2g_plugins::rtppayloader::{PayloadedCodec, RtpPayloader};
 use g2g_plugins::udpsink::UdpSink;
 use g2g_plugins::udpsrc::UdpSrc;
 
@@ -166,23 +168,40 @@ fn bound_receiver() -> (StdUdpSocket, SocketAddr) {
     (socket, address)
 }
 
-fn sender(destination: SocketAddr, abs_capture_time_id: u8, ntp_64_id: u8) -> UdpSink {
-    let mut sink = UdpSink::new(destination);
-    AsyncElement::set_property(
-        &mut sink,
-        "abs-capture-time-id",
-        PropValue::Uint(abs_capture_time_id.into()),
-    )
-    .unwrap();
-    AsyncElement::set_property(&mut sink, "ntp-64-id", PropValue::Uint(ntp_64_id.into())).unwrap();
-    sink
+// `rtph264pay` writes the capture-time extensions, `udpsink` sends the packets
+struct Sender {
+    payloader: RtpPayloader,
+    sink: UdpSink,
 }
 
-async fn send(capture_unix_ns: Vec<i64>, sink: &mut UdpSink) {
+fn sender(destination: SocketAddr, abs_capture_time_id: u8, ntp_64_id: u8) -> Sender {
+    let mut payloader = RtpPayloader::new(PayloadedCodec::H264);
+    payloader
+        .set_property(
+            "abs-capture-time-id",
+            PropValue::Uint(abs_capture_time_id.into()),
+        )
+        .unwrap();
+    payloader
+        .set_property("ntp-64-id", PropValue::Uint(ntp_64_id.into()))
+        .unwrap();
+    Sender {
+        payloader,
+        sink: UdpSink::new(destination),
+    }
+}
+
+async fn send(capture_unix_ns: Vec<i64>, sender: &mut Sender) {
     let mut source = StampedSource { capture_unix_ns };
-    run_simple_pipeline(&mut source, sink, &ZeroClock, LINK_CAPACITY)
-        .await
-        .expect("send pipeline");
+    run_source_transform_sink(
+        &mut source,
+        &mut sender.payloader,
+        &mut sender.sink,
+        &ZeroClock,
+        LINK_CAPACITY,
+    )
+    .await
+    .expect("send pipeline");
 }
 
 #[tokio::test]

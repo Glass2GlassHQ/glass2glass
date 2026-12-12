@@ -49,9 +49,9 @@ use alloc::vec::Vec;
 use crate::caps::{
     AspectRatio, AudioFormat, ByteStreamEncoding, Caps, ClosedCaptionFormat, CodecTag,
     ColorPrimaries, ColorRange, Colorimetry, Dim, Interlace, LosslessCompression,
-    MatrixCoefficients, PixelAspect, ProResVariant, Rate, RawVideoFormat, St2038Alignment,
-    SubPictureFormat, TagNamespace, TensorDType, TensorLayout, TensorShape, TextFormat,
-    TransferCharacteristics, VideoCodec, ALL_BAYER_FORMATS,
+    MatrixCoefficients, PixelAspect, ProResVariant, Rate, RawVideoFormat, RtpPayloadFormat,
+    St2038Alignment, SubPictureFormat, TagNamespace, TensorDType, TensorLayout, TensorShape,
+    TextFormat, TransferCharacteristics, VideoCodec, ALL_BAYER_FORMATS,
 };
 use crate::channels::ChannelLayout;
 use crate::frame::{Frame, FrameTiming, PipelinePacket};
@@ -533,7 +533,6 @@ fn bytestream_to_u8(e: ByteStreamEncoding) -> u8 {
         ByteStreamEncoding::Y4m => 10,
         ByteStreamEncoding::Multipart => 11,
         ByteStreamEncoding::Raw => 12,
-        ByteStreamEncoding::Rtp => 13,
         ByteStreamEncoding::Srtp => 14,
         ByteStreamEncoding::Rtcp => 15,
         ByteStreamEncoding::Srtcp => 16,
@@ -560,7 +559,6 @@ fn bytestream_from_u8(v: u8) -> Result<ByteStreamEncoding, WireError> {
         10 => ByteStreamEncoding::Y4m,
         11 => ByteStreamEncoding::Multipart,
         12 => ByteStreamEncoding::Raw,
-        13 => ByteStreamEncoding::Rtp,
         14 => ByteStreamEncoding::Srtp,
         15 => ByteStreamEncoding::Rtcp,
         16 => ByteStreamEncoding::Srtcp,
@@ -977,7 +975,66 @@ fn put_caps(w: &mut Writer, c: &Caps) {
             w.u8(GDP_TAG);
             put_original_caps(w, original.as_deref());
         }
+        Caps::Rtp {
+            format,
+            payload_type,
+            clock_rate,
+            fmtp,
+            media,
+        } => {
+            w.u8(RTP_TAG);
+            w.bool(format.is_some());
+            w.u8(format.map_or(0, rtp_payload_format_to_u8));
+            w.bool(payload_type.is_some());
+            w.u8(payload_type.unwrap_or(0));
+            w.bool(clock_rate.is_some());
+            w.u32(clock_rate.unwrap_or(0));
+            w.bool(fmtp.is_some());
+            w.str(fmtp.as_deref().unwrap_or_default());
+            put_original_caps(w, media.as_deref());
+        }
     }
+}
+
+fn rtp_payload_format_to_u8(format: RtpPayloadFormat) -> u8 {
+    match format {
+        RtpPayloadFormat::H264 => 0,
+        RtpPayloadFormat::H265 => 1,
+        RtpPayloadFormat::Vp8 => 2,
+        RtpPayloadFormat::Vp9 => 3,
+        RtpPayloadFormat::Av1 => 4,
+        RtpPayloadFormat::Jpeg => 5,
+        RtpPayloadFormat::Opus => 6,
+        RtpPayloadFormat::Mpeg4Generic => 7,
+        RtpPayloadFormat::Mp4aLatm => 8,
+        RtpPayloadFormat::Smpte336m => 9,
+    }
+}
+
+fn get_rtp_caps(r: &mut Reader) -> Result<Caps, WireError> {
+    let format_present = r.bool()?;
+    let format_code = r.u8()?;
+    let format = format_present
+        .then(|| {
+            RtpPayloadFormat::ALL
+                .into_iter()
+                .find(|format| rtp_payload_format_to_u8(*format) == format_code)
+                .ok_or(WireError::BadTag)
+        })
+        .transpose()?;
+    let payload_type_present = r.bool()?;
+    let payload_type = r.u8()?;
+    let clock_rate_present = r.bool()?;
+    let clock_rate = r.u32()?;
+    let fmtp_present = r.bool()?;
+    let fmtp = r.str()?;
+    Ok(Caps::Rtp {
+        format,
+        payload_type: payload_type_present.then_some(payload_type),
+        clock_rate: clock_rate_present.then_some(clock_rate),
+        fmtp: fmtp_present.then_some(fmtp),
+        media: get_original_caps(r)?,
+    })
 }
 
 fn put_original_caps(w: &mut Writer, original: Option<&Caps>) {
@@ -1009,6 +1066,7 @@ fn get_original_caps(r: &mut Reader) -> Result<Option<Box<Caps>>, WireError> {
 const BATCH_TAG: u8 = 10;
 const LOSSLESSLY_COMPRESSED_TAG: u8 = 13;
 const GDP_TAG: u8 = 14;
+const RTP_TAG: u8 = 15;
 
 fn get_caps(r: &mut Reader) -> Result<Caps, WireError> {
     Ok(match r.u8()? {
@@ -1101,6 +1159,7 @@ fn get_caps(r: &mut Reader) -> Result<Caps, WireError> {
         GDP_TAG => Caps::Gdp {
             original: get_original_caps(r)?,
         },
+        RTP_TAG => get_rtp_caps(r)?,
         _ => return Err(WireError::BadTag),
     })
 }
@@ -1992,7 +2051,6 @@ mod tests {
     #[test]
     fn packet_bytestream_tags_round_trip() {
         for encoding in [
-            ByteStreamEncoding::Rtp,
             ByteStreamEncoding::Srtp,
             ByteStreamEncoding::Rtcp,
             ByteStreamEncoding::Srtcp,
@@ -2103,6 +2161,25 @@ mod tests {
                 original: Some(Box::new(Caps::Klv)),
             },
             Caps::Gdp { original: None },
+            Caps::Rtp {
+                format: None,
+                payload_type: None,
+                clock_rate: None,
+                fmtp: None,
+                media: None,
+            },
+            Caps::Rtp {
+                format: Some(RtpPayloadFormat::Mpeg4Generic),
+                payload_type: Some(97),
+                clock_rate: Some(44_100),
+                fmtp: Some(String::from("config=1210")),
+                media: Some(Box::new(Caps::Audio {
+                    format: AudioFormat::Aac,
+                    channels: 2,
+                    sample_rate: 44_100,
+                    channel_layout: crate::ChannelLayout::UNSPECIFIED,
+                })),
+            },
         ];
         for caps in cases {
             let p = PipelinePacket::CapsChanged(caps.clone());

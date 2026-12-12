@@ -399,9 +399,7 @@ impl MultiInputElement for DtlsSrtpEnc {
     }
 
     fn caps_constraint_as_input(&self, _input: usize) -> CapsConstraint<'_> {
-        CapsConstraint::Accepts(CapsSet::from_alternatives(flow_caps(
-            SrtpFlow::plain_encoding,
-        )))
+        CapsConstraint::Accepts(CapsSet::from_alternatives(flow_caps(SrtpFlow::plain_caps)))
     }
 
     fn configure_pipeline(

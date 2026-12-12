@@ -140,8 +140,8 @@ pub struct UdpSrc {
     clock_sync: Option<ClockSync>,
     configured: bool,
     /// Set by `bytestream-format`: each datagram is pushed as it arrived, typed
-    /// with this container. `None` is RTP mode, the default.
-    bytestream: Option<ByteStreamEncoding>,
+    /// with these caps. `None` is RTP mode, the default.
+    bytestream: Option<Caps>,
     /// Join the group when `bind` names a multicast address.
     auto_multicast: bool,
     udp: UdpReceiveConfig,
@@ -366,7 +366,7 @@ impl UdpSrc {
     /// Receive raw datagrams instead of RTP: each one becomes a `DataFrame` of
     /// `Caps::ByteStream { encoding }`, the `udpsrc ! tsdemux` broadcast case.
     pub fn with_bytestream(mut self, encoding: ByteStreamEncoding) -> Self {
-        self.bytestream = Some(encoding);
+        self.bytestream = Some(Caps::ByteStream { encoding });
         self
     }
 
@@ -394,8 +394,8 @@ impl UdpSrc {
     /// What this source puts on its pad: the raw container in datagram mode, the
     /// selected codec's caps in RTP mode.
     fn output_caps(&self) -> Caps {
-        match self.bytestream {
-            Some(encoding) => Caps::ByteStream { encoding },
+        match &self.bytestream {
+            Some(caps) => caps.clone(),
             None => self.caps(),
         }
     }
@@ -534,8 +534,8 @@ impl SourceLoop for UdpSrc {
     /// can read the output type without negotiating. H.264 keeps the registry's
     /// declared caps.
     fn configured_output_caps(&self) -> Option<Caps> {
-        match (self.bytestream, &self.recv.encoding) {
-            (Some(encoding), _) => Some(Caps::ByteStream { encoding }),
+        match (&self.bytestream, &self.recv.encoding) {
+            (Some(caps), _) => Some(caps.clone()),
             (None, RtpEncoding::H264) => None,
             (None, _) => Some(self.caps()),
         }
@@ -870,7 +870,7 @@ impl SourceLoop for UdpSrc {
             "bytestream-format" => {
                 let text = value.as_str().ok_or(PropError::Type)?;
                 self.bytestream =
-                    Some(crate::filesrc::encoding_from_str(text).ok_or(PropError::Value)?);
+                    Some(crate::filesrc::bytestream_format_caps(text).ok_or(PropError::Value)?);
                 Ok(())
             }
             "auto-multicast" => {
@@ -970,8 +970,10 @@ impl SourceLoop for UdpSrc {
             "num-buffers" => Some(crate::numbuffers::get_num_buffers(self.frame_limit)),
             "bytestream-format" => Some(PropValue::Str(
                 self.bytestream
-                    .map(|e| crate::filesrc::encoding_to_str(e).into())
-                    .unwrap_or_default(),
+                    .as_ref()
+                    .and_then(crate::filesrc::bytestream_format_name)
+                    .unwrap_or_default()
+                    .into(),
             )),
             "auto-multicast" => Some(PropValue::Bool(self.auto_multicast)),
             "current-port" => Some(PropValue::Uint(self.local_port().unwrap_or(0) as u64)),

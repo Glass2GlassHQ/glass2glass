@@ -37,7 +37,7 @@ pub(crate) fn rtp_receiver() -> std::net::UdpSocket {
     socket
 }
 
-#[cfg(feature = "st2110")]
+#[cfg(any(feature = "st2110", feature = "udp-egress"))]
 pub(crate) fn assert_consecutive(sequences: &[u16]) {
     assert!(sequences.len() >= 2, "packets arrived: {sequences:?}");
     for pair in sequences.windows(2) {

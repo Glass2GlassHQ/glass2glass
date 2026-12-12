@@ -19,14 +19,20 @@ use g2g_core::frame::Frame;
 use g2g_core::runtime::{run_simple_pipeline, LatencyProfile};
 use g2g_core::{
     AsyncElement, Caps, ConfigureOutcome, Dim, FrameTiming, G2gError, OutputSink, PipelineClock,
-    PipelinePacket, PushOutcome, Rate, VideoCodec,
+    PipelinePacket, PropValue, Rate, VideoCodec,
 };
 use g2g_plugins::fakesink::FakeSink;
 use g2g_plugins::rtcp::{self, RtcpPacket};
 use g2g_plugins::rtppay::RtpH264Packetizer;
+use g2g_plugins::rtppayloader::PayloadedCodec;
 use g2g_plugins::rtprecv::NACK_RETRY_INTERVAL_NS;
 use g2g_plugins::udpsink::UdpSink;
+
+#[path = "common/payloaded_udp_sink.rs"]
+mod payloaded_udp_sink;
+
 use g2g_plugins::udpsrc::UdpSrc;
+use payloaded_udp_sink::PayloadedUdpSink;
 
 struct ZeroClock;
 impl PipelineClock for ZeroClock {
@@ -253,19 +259,6 @@ fn alloc_au(index: u8) -> Vec<u8> {
     au
 }
 
-/// Discards an OutputSink's pushes; the UDP sink ignores its downstream.
-struct NullOut;
-impl OutputSink for NullOut {
-    fn poll_push(
-        &mut self,
-        _cx: &mut core::task::Context<'_>,
-        packet_slot: &mut Option<PipelinePacket>,
-    ) -> core::task::Poll<Result<PushOutcome, G2gError>> {
-        packet_slot.take();
-        core::task::Poll::Ready(Ok(PushOutcome::Accepted))
-    }
-}
-
 fn h264_caps() -> Caps {
     Caps::CompressedVideo {
         codec: VideoCodec::H264,
@@ -342,10 +335,8 @@ async fn nack_recovers_dropped_packets_via_retransmission() {
     // Send well past N so process() keeps servicing NACKs while the receiver
     // recovers the early gaps; the receiver stops at its frame limit.
     let sink_fut = async {
-        let mut sink = UdpSink::new(proxy_addr);
-        sink.configure_pipeline(&h264_caps())
-            .expect("configure sink");
-        let mut null = NullOut;
+        let mut sink =
+            PayloadedUdpSink::new(PayloadedCodec::H264, &h264_caps(), UdpSink::new(proxy_addr));
         for i in 0u32..(N as u32 * 2) {
             let au = alloc_au((i & 0xFF) as u8);
             let frame = Frame::from_system_bytes(
@@ -356,12 +347,12 @@ async fn nack_recovers_dropped_packets_via_retransmission() {
                 },
                 i as u64,
             );
-            sink.process(PipelinePacket::DataFrame(frame), &mut null)
+            sink.process(PipelinePacket::DataFrame(frame))
                 .await
                 .expect("send");
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
-        sink
+        sink.sink
     };
 
     let recv_fut = tokio::time::timeout(
@@ -421,11 +412,15 @@ async fn a_repeated_nack_resends_its_packet_once() {
     let peer = tokio::net::UdpSocket::bind("127.0.0.1:0")
         .await
         .expect("bind peer");
-    let mut sink = UdpSink::new(peer.local_addr().unwrap()).with_rtp(96, SSRC);
-    sink.configure_pipeline(&h264_caps())
-        .expect("configure sink");
-    let mut null = NullOut;
-    sink.process(PipelinePacket::DataFrame(au_frame(0)), &mut null)
+    let mut sink = PayloadedUdpSink::new(
+        PayloadedCodec::H264,
+        &h264_caps(),
+        UdpSink::new(peer.local_addr().unwrap()),
+    );
+    sink.payloader
+        .set_property("ssrc", PropValue::Uint(u64::from(SSRC)))
+        .unwrap();
+    sink.process(PipelinePacket::DataFrame(au_frame(0)))
         .await
         .expect("send");
     let mut packet = [0u8; 1500];
@@ -447,10 +442,10 @@ async fn a_repeated_nack_resends_its_packet_once() {
     .await
     .unwrap();
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    sink.process(PipelinePacket::DataFrame(au_frame(1)), &mut null)
+    sink.process(PipelinePacket::DataFrame(au_frame(1)))
         .await
         .expect("send");
-    assert_eq!(sink.retransmits_sent(), 1);
+    assert_eq!(sink.sink.retransmits_sent(), 1);
 }
 
 const NACK_TEST_JITTER_MS: u64 = 200;
@@ -592,10 +587,11 @@ async fn rtx_resends_recover_dropped_packets() {
 
     let sink_fut = async {
         // RTX resends on PT 97, a distinct RTX SSRC (SSRC-multiplexed RTX).
-        let mut sink = UdpSink::new(proxy_addr).with_rtx(97, 0x5254_5800);
-        sink.configure_pipeline(&h264_caps())
-            .expect("configure sink");
-        let mut null = NullOut;
+        let mut sink = PayloadedUdpSink::new(
+            PayloadedCodec::H264,
+            &h264_caps(),
+            UdpSink::new(proxy_addr).with_rtx(97, 0x5254_5800),
+        );
         for i in 0u32..(N as u32 * 2) {
             let au = alloc_au((i & 0xFF) as u8);
             let frame = Frame::from_system_bytes(
@@ -606,12 +602,12 @@ async fn rtx_resends_recover_dropped_packets() {
                 },
                 i as u64,
             );
-            sink.process(PipelinePacket::DataFrame(frame), &mut null)
+            sink.process(PipelinePacket::DataFrame(frame))
                 .await
                 .expect("send");
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
-        sink
+        sink.sink
     };
 
     let recv_fut = tokio::time::timeout(
@@ -673,13 +669,13 @@ async fn fec_recovers_dropped_packets_without_retransmission() {
 
     let sink_fut = async {
         // FEC group of 4 on payload type 98; retransmit OFF so FEC alone recovers.
-        let mut sink =
+        let mut sink = PayloadedUdpSink::new(
+            PayloadedCodec::H264,
+            &h264_caps(),
             UdpSink::new(proxy_addr)
                 .with_retransmit(false, 1)
-                .with_fec(4, 98, 0xFEC0_0001);
-        sink.configure_pipeline(&h264_caps())
-            .expect("configure sink");
-        let mut null = NullOut;
+                .with_fec(4, 98, 0xFEC0_0001),
+        );
         for i in 0u32..N as u32 {
             let au = alloc_au(i as u8);
             let frame = Frame::from_system_bytes(
@@ -690,12 +686,12 @@ async fn fec_recovers_dropped_packets_without_retransmission() {
                 },
                 i as u64,
             );
-            sink.process(PipelinePacket::DataFrame(frame), &mut null)
+            sink.process(PipelinePacket::DataFrame(frame))
                 .await
                 .expect("send");
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
-        sink
+        sink.sink
     };
 
     let recv_fut = tokio::time::timeout(
@@ -760,12 +756,13 @@ async fn interleaved_fec_recovers_a_consecutive_burst() {
 
     let sink_fut = async {
         // 4 rows x 4 columns; retransmit OFF so only the column repairs can recover.
-        let mut sink = UdpSink::new(proxy_addr)
-            .with_retransmit(false, 1)
-            .with_interleaved_fec(4, 4, 98, 0xFEC0_0002);
-        sink.configure_pipeline(&h264_caps())
-            .expect("configure sink");
-        let mut null = NullOut;
+        let mut sink = PayloadedUdpSink::new(
+            PayloadedCodec::H264,
+            &h264_caps(),
+            UdpSink::new(proxy_addr)
+                .with_retransmit(false, 1)
+                .with_interleaved_fec(4, 4, 98, 0xFEC0_0002),
+        );
         for i in 0u32..N as u32 {
             let au = alloc_au(i as u8);
             let frame = Frame::from_system_bytes(
@@ -776,12 +773,12 @@ async fn interleaved_fec_recovers_a_consecutive_burst() {
                 },
                 i as u64,
             );
-            sink.process(PipelinePacket::DataFrame(frame), &mut null)
+            sink.process(PipelinePacket::DataFrame(frame))
                 .await
                 .expect("send");
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
-        sink
+        sink.sink
     };
 
     let recv_fut = tokio::time::timeout(
@@ -843,12 +840,13 @@ async fn flexfec_2d_recovers_a_burst_row_of_losses() {
     let clock = ZeroClock;
 
     let sink_fut = async {
-        let mut sink = UdpSink::new(proxy_addr)
-            .with_retransmit(false, 1)
-            .with_flexfec_2d(4, 3, 98, 0xFEC0_0004);
-        sink.configure_pipeline(&h264_caps())
-            .expect("configure sink");
-        let mut null = NullOut;
+        let mut sink = PayloadedUdpSink::new(
+            PayloadedCodec::H264,
+            &h264_caps(),
+            UdpSink::new(proxy_addr)
+                .with_retransmit(false, 1)
+                .with_flexfec_2d(4, 3, 98, 0xFEC0_0004),
+        );
         for i in 0u32..N as u32 {
             let au = alloc_au(i as u8);
             let frame = Frame::from_system_bytes(
@@ -859,12 +857,12 @@ async fn flexfec_2d_recovers_a_burst_row_of_losses() {
                 },
                 i as u64,
             );
-            sink.process(PipelinePacket::DataFrame(frame), &mut null)
+            sink.process(PipelinePacket::DataFrame(frame))
                 .await
                 .expect("send");
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
-        sink
+        sink.sink
     };
 
     let recv_fut = tokio::time::timeout(
@@ -922,12 +920,13 @@ async fn flexfec_recovers_a_loss_in_a_group_beyond_ulpfec() {
 
     let sink_fut = async {
         // FlexFEC over a group of 20 on PT 98; retransmit OFF so only the repair recovers.
-        let mut sink = UdpSink::new(proxy_addr)
-            .with_retransmit(false, 1)
-            .with_flexfec(20, 98, 0xFEC0_0003);
-        sink.configure_pipeline(&h264_caps())
-            .expect("configure sink");
-        let mut null = NullOut;
+        let mut sink = PayloadedUdpSink::new(
+            PayloadedCodec::H264,
+            &h264_caps(),
+            UdpSink::new(proxy_addr)
+                .with_retransmit(false, 1)
+                .with_flexfec(20, 98, 0xFEC0_0003),
+        );
         for i in 0u32..N as u32 {
             let au = alloc_au(i as u8);
             let frame = Frame::from_system_bytes(
@@ -938,12 +937,12 @@ async fn flexfec_recovers_a_loss_in_a_group_beyond_ulpfec() {
                 },
                 i as u64,
             );
-            sink.process(PipelinePacket::DataFrame(frame), &mut null)
+            sink.process(PipelinePacket::DataFrame(frame))
                 .await
                 .expect("send");
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
-        sink
+        sink.sink
     };
 
     let recv_fut = tokio::time::timeout(

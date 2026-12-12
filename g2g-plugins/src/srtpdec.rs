@@ -247,9 +247,7 @@ impl SrtpDec {
     }
 
     fn output_caps(&self) -> Caps {
-        Caps::ByteStream {
-            encoding: self.flow.unwrap_or(SrtpFlow::Rtp).plain_encoding(),
-        }
+        self.flow.unwrap_or(SrtpFlow::Rtp).plain_caps()
     }
 
     async fn process_packet(
@@ -398,12 +396,8 @@ impl AsyncElement for SrtpDec {
                 .into_iter()
                 .map(|flow| {
                     (
-                        CapsSet::one(Caps::ByteStream {
-                            encoding: flow.protected_encoding(),
-                        }),
-                        CapsSet::one(Caps::ByteStream {
-                            encoding: flow.plain_encoding(),
-                        }),
+                        CapsSet::one(flow.protected_caps()),
+                        CapsSet::one(flow.plain_caps()),
                     )
                 })
                 .collect(),
@@ -447,11 +441,9 @@ impl PadTemplates for SrtpDec {
     fn pad_templates() -> Vec<PadTemplate> {
         Vec::from([
             PadTemplate::sink(CapsSet::from_alternatives(flow_caps(
-                SrtpFlow::protected_encoding,
+                SrtpFlow::protected_caps,
             ))),
-            PadTemplate::source(CapsSet::from_alternatives(flow_caps(
-                SrtpFlow::plain_encoding,
-            ))),
+            PadTemplate::source(CapsSet::from_alternatives(flow_caps(SrtpFlow::plain_caps))),
         ])
     }
 }

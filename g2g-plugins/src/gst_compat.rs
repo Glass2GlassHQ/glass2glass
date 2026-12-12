@@ -104,10 +104,6 @@ static GST_MAP: &[(&str, GstEquivalent)] = &[
         "Opus RTP depayloading is built into `udpsrc`: set `encoding-name=OPUS`, or an `sdp` with an \
          opus rtpmap, and link it to `opusdec` directly",
     )),
-    ("rtpopuspay", GstEquivalent::Unsupported(
-        "Opus RTP payloading is built into `udpsink`: link `opusenc` to it directly and set \
-         `payload-type` there",
-    )),
     ("intervideosink", GstEquivalent::Unsupported(INTER_HINT)),
     ("intervideosrc", GstEquivalent::Unsupported(INTER_HINT)),
     ("interaudiosink", GstEquivalent::Unsupported(INTER_HINT)),
@@ -367,8 +363,9 @@ static GST_FAMILY_MAP: &[(&str, &str, GstEquivalent)] = &[
         "rtp",
         "pay",
         GstEquivalent::Unsupported(
-            "RTP payloading is built into `udpsink`, `rtspserversink` and `webrtcsink`; \
-         drop the payloader and set `payload-type` / `max-payload` on the transport",
+            "g2g payloads H.264, H.265, Opus and MPEG4-GENERIC AAC with `rtph264pay`, \
+         `rtph265pay`, `rtpopuspay` and `rtpmp4gpay`; `rtspserversink` and `webrtcsink` \
+         payload inside the transport",
         ),
     ),
     (
@@ -1376,10 +1373,10 @@ mod tests {
     #[test]
     fn family_rules_answer_the_names_that_come_by_the_dozen() {
         let reg = default_registry();
-        let GstEquivalent::Unsupported(pay) = gst_equivalent(&reg, "rtph264pay") else {
-            panic!("rtph264pay must hit the rtp payload family");
+        let GstEquivalent::Unsupported(pay) = gst_equivalent(&reg, "rtpvp8pay") else {
+            panic!("rtpvp8pay must hit the rtp payload family");
         };
-        assert!(pay.contains("udpsink"), "{pay}");
+        assert!(pay.contains("rtph264pay"), "{pay}");
         let GstEquivalent::Unsupported(session) = gst_equivalent(&reg, "rtpjitterbuffer") else {
             panic!("rtpjitterbuffer must hit the rtp session family");
         };
@@ -1414,16 +1411,12 @@ mod tests {
     }
 
     #[test]
-    fn opus_rtp_names_point_at_the_udp_elements() {
+    fn opus_depayloader_points_at_udpsrc() {
         let reg = default_registry();
         let GstEquivalent::Unsupported(depay) = gst_equivalent(&reg, "rtpopusdepay") else {
             panic!("rtpopusdepay has an exact row");
         };
         assert!(depay.contains("encoding-name=OPUS"), "{depay}");
-        let GstEquivalent::Unsupported(pay) = gst_equivalent(&reg, "rtpopuspay") else {
-            panic!("rtpopuspay has an exact row");
-        };
-        assert!(pay.contains("opusenc"), "{pay}");
     }
 
     #[test]

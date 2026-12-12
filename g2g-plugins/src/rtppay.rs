@@ -28,7 +28,7 @@ pub(crate) const AAC_AU_INDEX_BITS: u32 = 3;
 const AAC_AU_HEADER_SECTION_LEN: usize = 4;
 const AAC_AU_HEADERS_LENGTH_BITS: u16 = (AAC_AU_SIZE_BITS + AAC_AU_INDEX_BITS) as u16;
 const MAX_PREFIX_LEN: usize = 4;
-const DEFAULT_MAX_PAYLOAD: usize = 1400;
+pub(crate) const DEFAULT_MAX_PAYLOAD: usize = 1400;
 pub(crate) const FU_START_BIT: u8 = 0x80;
 pub(crate) const FU_END_BIT: u8 = 0x40;
 

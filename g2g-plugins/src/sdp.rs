@@ -655,7 +655,7 @@ pub fn h264_media_section(
 /// set is missing or the SPS is too short to carry
 /// `profile_idc / profile_iop / level_idc`, so a malformed stream leaves the
 /// offer bare rather than advertising a profile nothing can honour.
-fn h264_fmtp(sps: Option<&[u8]>, pps: Option<&[u8]>) -> Option<String> {
+pub(crate) fn h264_fmtp(sps: Option<&[u8]>, pps: Option<&[u8]>) -> Option<String> {
     let (sps, pps) = (sps?, pps?);
     // profile_idc, profile_iop (the constraint-set flags), level_idc: the three
     // bytes after the NAL header byte.
@@ -693,18 +693,21 @@ pub fn h265_media_section(
     pps: &[u8],
     stream_id: usize,
 ) -> String {
-    let fmtp = format!(
-        "sprop-vps={}; sprop-sps={}; sprop-pps={}",
-        base64_encode(vps),
-        base64_encode(sps),
-        base64_encode(pps),
-    );
     media_section(
         "video",
         payload_type,
         &format!("H265/{VIDEO_CLOCK_HZ}"),
-        Some(fmtp),
+        Some(h265_fmtp(vps, sps, pps)),
         stream_id,
+    )
+}
+
+pub(crate) fn h265_fmtp(vps: &[u8], sps: &[u8], pps: &[u8]) -> String {
+    format!(
+        "sprop-vps={}; sprop-sps={}; sprop-pps={}",
+        base64_encode(vps),
+        base64_encode(sps),
+        base64_encode(pps),
     )
 }
 
@@ -715,28 +718,34 @@ pub fn aac_media_section(
     channels: u8,
     stream_id: usize,
 ) -> String {
-    let fmtp = format!(
-        "profile-level-id=1;mode=AAC-hbr;sizelength={AAC_AU_SIZE_BITS};indexlength={AAC_AU_INDEX_BITS};indexdeltalength={AAC_AU_INDEX_BITS}; config={}",
-        hex_encode(audio_specific_config),
-    );
     media_section(
         "audio",
         payload_type,
         &format!("MPEG4-GENERIC/{sample_rate}/{channels}"),
-        Some(fmtp),
+        Some(aac_fmtp(audio_specific_config)),
         stream_id,
     )
 }
 
+pub(crate) fn aac_fmtp(audio_specific_config: &[u8]) -> String {
+    format!(
+        "profile-level-id=1;mode=AAC-hbr;sizelength={AAC_AU_SIZE_BITS};indexlength={AAC_AU_INDEX_BITS};indexdeltalength={AAC_AU_INDEX_BITS}; config={}",
+        hex_encode(audio_specific_config),
+    )
+}
+
 pub fn opus_media_section(payload_type: u8, channels: u8, stream_id: usize) -> String {
-    let fmtp = (channels == OPUS_RTPMAP_CHANNELS).then(|| String::from("sprop-stereo=1"));
     media_section(
         "audio",
         payload_type,
         &format!("opus/{OPUS_CLOCK_HZ}/{OPUS_RTPMAP_CHANNELS}"),
-        fmtp,
+        opus_fmtp(channels),
         stream_id,
     )
+}
+
+pub(crate) fn opus_fmtp(channels: u8) -> Option<String> {
+    (channels == OPUS_RTPMAP_CHANNELS).then(|| String::from("sprop-stereo=1"))
 }
 
 #[cfg(test)]

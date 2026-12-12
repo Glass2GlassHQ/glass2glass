@@ -648,21 +648,30 @@ fragments when it does not. The marker bit lands on the access unit's last
 packet, sequence numbers increment across packets and across calls, and one RTP
 timestamp covers one access unit. The logic is pure `no_std` and host-testable.
 
-`UdpSink` (`udpsink.rs`, `udp-egress` feature) is the `AsyncElement` sink that
-drives the packetizer over each Annex-B access unit and sends the packets to a
-destination on a tokio `UdpSocket`. The RTP timestamp is the 90 kHz image of
-`FrameTiming::pts_ns`. `with_rtp(pt, ssrc)` and `with_max_payload(mtu)`
-configure the flow. The sink also keeps a bounded history of recently sent
-packets and honours a receive-side RTCP NACK by retransmitting from it
-(`with_retransmit(enabled, capacity)`). With `auto-multicast` on it joins every
+`RtpPayloader` (`rtppayloader.rs`, `udp-egress` feature) is the transform
+registered as `rtph264pay`, `rtph265pay`, `rtpopuspay` and `rtpmp4gpay`. It
+drives the packetizer over each access unit and pushes one RTP packet per output
+frame, as `Caps::Rtp`. The RTP timestamp is the image of `FrameTiming::pts_ns` on
+the payload's clock. `pt`, `ssrc` and `mtu` match gst's `rtpbasepayload`. The
+caps state the payload format, payload type, clock rate and the SDP `fmtp`
+(parameter sets, AAC config, `sprop-stereo`) once a frame has carried them, so a
+sink can describe the stream without reading it. `StreamConfig` in
+`rtpstream.rs` reads those from a stream's frames for both the payloader and
+`rtspclientsink`.
+
+`UdpSink` (`udpsink.rs`) sends each RTP packet as one datagram on a tokio
+`UdpSocket`. It reads the SSRC, sequence number and timestamp from each packet
+header, keeps a bounded history of recently sent packets and honours a
+receive-side RTCP NACK by retransmitting from it (`with_retransmit(enabled,
+capacity)`), checking for feedback at most once a millisecond. With `auto-multicast` on it joins every
 multicast destination, on the `multicast-iface` interfaces when set, for IPv4
 and IPv6. `udpsink2` and `multiudpsink2`, the gst-plugins-rs names, are aliases
 for `udpsink`.
 
-Opus input selects `RtpOpusPacketizer` instead (RFC 7587): one Opus packet per
-RTP packet with no fragmentation, and the RTP timestamp at the 48 kHz Opus clock.
-`payload-type`, `ssrc`, NACK, RTX, FEC and sender reports work the same for both
-payloads. A demuxer's leading `OpusHead` / `OpusTags` frames are not sent.
+`rtpopuspay` uses `RtpOpusPacketizer` (RFC 7587): one Opus packet per RTP
+packet with no fragmentation, and the RTP timestamp at the 48 kHz Opus clock.
+NACK, RTX, FEC and sender reports in `udpsink` work the same for every payload.
+A demuxer's leading `OpusHead` / `OpusTags` frames are not sent.
 
 ### SRTP
 
@@ -903,7 +912,7 @@ A frame's identity is its capture time, the `WallClockMeta` it carries. Over
 RTP it rides two RFC 8285 header extensions, each a 64-bit NTP time: WebRTC's
 `abs-capture-time` and RFC 6051's `ntp-64`, which GStreamer's `rtphdrextntp64`
 maps to a `timestamp/x-ntp` reference timestamp meta. A session picks the ids
-with the `abs-capture-time-id` and `ntp-64-id` properties on `udpsink` and
+with the `abs-capture-time-id` and `ntp-64-id` properties on the payloaders and
 `udpsrc`, or through the `a=extmap` lines of the SDP given to `udpsrc`. Either
 extension can run alone.
 
@@ -932,7 +941,7 @@ elements on send and back into an NTP time on receive. The NTP conversion
 rounds the fraction up on write and to the nearest nanosecond on read, so a
 time crosses to and from GStreamer, which rounds down both ways, unchanged.
 
-`udpsink` stamps the first packet of each access unit, as `rtphdrextntp64`
+The payloader stamps the first packet of each access unit, as `rtphdrextntp64`
 does by default. The time is the frame's `WallClockMeta` when it has one,
 otherwise the moment the frame entered the sender's pipeline (`arrival_ns`)
 read on the Unix clock. The shared receive loop reads the extension off each

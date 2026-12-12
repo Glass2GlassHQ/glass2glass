@@ -32,11 +32,10 @@ use g2g_plugins::srtpenc::SrtpEnc;
 
 mod srtp_common;
 use srtp_common::{
-    numbered_files, peer_arguments, peer_decoder_caps, peer_directory, plain_caps, protected_caps,
-    rtcp_packets, rtp_packets, run_one, run_peer, run_protected_link, write_numbered_files,
-    COUNTER_MODE_256_KEY_HEX, COUNTER_MODE_KEY_HEX, GST_AES_128_COUNTER_MODE,
-    GST_AES_256_COUNTER_MODE, GST_HMAC_SHA1_32, GST_HMAC_SHA1_80, GST_NULL, MASTER_KEY_HEX,
-    PACKET_COUNT, PEER_BUFFERS, SYNCHRONIZATION_SOURCE,
+    numbered_files, peer_arguments, peer_decoder_caps, peer_directory, rtcp_packets, rtp_packets,
+    run_one, run_peer, run_protected_link, write_numbered_files, COUNTER_MODE_256_KEY_HEX,
+    COUNTER_MODE_KEY_HEX, GST_AES_128_COUNTER_MODE, GST_AES_256_COUNTER_MODE, GST_HMAC_SHA1_32,
+    GST_HMAC_SHA1_80, GST_NULL, MASTER_KEY_HEX, PACKET_COUNT, PEER_BUFFERS, SYNCHRONIZATION_SOURCE,
 };
 
 /// The MKI an interop leg tags its packets with, and the same value as the
@@ -182,7 +181,7 @@ async fn the_policy_reaches_the_wire() {
         for (authentication, tag_length, _) in AUTHENTICATIONS {
             let protected = run_one(
                 &mut encoder_with(key, SrtpFlow::Rtp, cipher, authentication),
-                plain_caps(SrtpFlow::Rtp),
+                SrtpFlow::Rtp.plain_caps(),
                 packets.clone(),
             )
             .await;
@@ -226,7 +225,7 @@ async fn hmac_sha1_drops_a_tampered_packet_at_both_tag_lengths() {
                 GST_AES_128_COUNTER_MODE,
                 authentication,
             ),
-            plain_caps(SrtpFlow::Rtp),
+            SrtpFlow::Rtp.plain_caps(),
             packets.clone(),
         )
         .await;
@@ -238,7 +237,7 @@ async fn hmac_sha1_drops_a_tampered_packet_at_both_tag_lengths() {
             GST_AES_128_COUNTER_MODE,
             authentication,
         );
-        let recovered = run_one(&mut unprotector, protected_caps(SrtpFlow::Rtp), protected).await;
+        let recovered = run_one(&mut unprotector, SrtpFlow::Rtp.protected_caps(), protected).await;
         if *tag_length == 0 {
             assert_eq!(
                 recovered.len(),
@@ -280,7 +279,7 @@ async fn an_unencrypted_srtcp_body_is_still_authenticated() {
             .set_property("rtcp-encrypt", PropValue::Bool(encrypt))
             .expect("the element takes rtcp-encrypt");
         let mut protected =
-            run_one(&mut protector, plain_caps(SrtpFlow::Rtcp), reports.clone()).await;
+            run_one(&mut protector, SrtpFlow::Rtcp.plain_caps(), reports.clone()).await;
 
         let plain = &reports[0];
         assert_eq!(
@@ -312,7 +311,7 @@ async fn an_unencrypted_srtcp_body_is_still_authenticated() {
         assert_eq!(
             run_one(
                 &mut unprotector,
-                protected_caps(SrtpFlow::Rtcp),
+                SrtpFlow::Rtcp.protected_caps(),
                 protected.clone()
             )
             .await,
@@ -328,7 +327,7 @@ async fn an_unencrypted_srtcp_body_is_still_authenticated() {
             GST_AES_128_COUNTER_MODE,
             GST_HMAC_SHA1_80,
         );
-        let recovered = run_one(&mut unprotector, protected_caps(SrtpFlow::Rtcp), protected).await;
+        let recovered = run_one(&mut unprotector, SrtpFlow::Rtcp.protected_caps(), protected).await;
         assert_eq!(recovered.len(), reports.len() - 1, "rtcp-encrypt={encrypt}");
     }
 }
@@ -347,7 +346,7 @@ async fn an_mki_sits_before_the_tag_under_a_counter_mode_policy() {
     protector
         .set_property("mki", PropValue::Str(MKI_HEX.into()))
         .expect("the element takes the MKI");
-    let protected = run_one(&mut protector, plain_caps(SrtpFlow::Rtp), packets.clone()).await;
+    let protected = run_one(&mut protector, SrtpFlow::Rtp.plain_caps(), packets.clone()).await;
 
     assert_eq!(
         protected[0].len(),
@@ -362,7 +361,7 @@ async fn an_mki_sits_before_the_tag_under_a_counter_mode_policy() {
 
     let mut unprotector = mki_decoder();
     assert_eq!(
-        run_one(&mut unprotector, protected_caps(SrtpFlow::Rtp), protected).await,
+        run_one(&mut unprotector, SrtpFlow::Rtp.protected_caps(), protected).await,
         packets
     );
 }
@@ -523,7 +522,7 @@ async fn gst_protects_and_srtpdec_recovers_every_legacy_policy() {
 
         let recovered = run_one(
             &mut decoder_with(key, SrtpFlow::Rtp, cipher, authentication),
-            protected_caps(SrtpFlow::Rtp),
+            SrtpFlow::Rtp.protected_caps(),
             protected,
         )
         .await;
@@ -567,7 +566,7 @@ async fn srtpenc_protects_and_gst_recovers_every_legacy_policy() {
 
         let protected = run_one(
             &mut encoder_with(key, SrtpFlow::Rtp, cipher, authentication),
-            plain_caps(SrtpFlow::Rtp),
+            SrtpFlow::Rtp.plain_caps(),
             plain.clone(),
         )
         .await;
@@ -632,7 +631,7 @@ async fn gst_protects_rtcp_and_srtpdec_recovers_every_legacy_policy() {
             std::fs::read(directory.join(PEER_PROTECTED_FILE)).expect("read the protected RTCP");
         let recovered = run_one(
             &mut decoder_with(key, SrtpFlow::Rtcp, cipher, authentication),
-            protected_caps(SrtpFlow::Rtcp),
+            SrtpFlow::Rtcp.protected_caps(),
             Vec::from([protected]),
         )
         .await;
@@ -662,7 +661,7 @@ async fn srtpenc_protects_rtcp_and_gst_recovers_every_legacy_policy() {
         let plain = rtcp_packets(1, SYNCHRONIZATION_SOURCE);
         let protected = run_one(
             &mut encoder_with(key, SrtpFlow::Rtcp, cipher, authentication),
-            plain_caps(SrtpFlow::Rtcp),
+            SrtpFlow::Rtcp.plain_caps(),
             plain.clone(),
         )
         .await;
@@ -728,7 +727,7 @@ async fn gst_protects_with_an_mki_under_a_counter_mode_policy() {
     );
 
     let mut unprotector = mki_decoder();
-    let recovered = run_one(&mut unprotector, protected_caps(SrtpFlow::Rtp), protected).await;
+    let recovered = run_one(&mut unprotector, SrtpFlow::Rtp.protected_caps(), protected).await;
     assert_eq!(recovered, plain, "srtpdec did not recover gst's MKI stream");
     println!(
         "gst -> g2g: {} MKI-tagged counter-mode packets recovered byte-exact",

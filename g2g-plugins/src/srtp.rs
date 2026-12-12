@@ -2294,39 +2294,42 @@ pub enum SrtpFlow {
 }
 
 impl SrtpFlow {
-    /// The caps encoding this flow carries before protection.
-    pub const fn plain_encoding(self) -> ByteStreamEncoding {
+    /// The caps this flow carries before protection.
+    pub const fn plain_caps(self) -> Caps {
         match self {
-            Self::Rtp => ByteStreamEncoding::Rtp,
-            Self::Rtcp => ByteStreamEncoding::Rtcp,
+            Self::Rtp => Caps::ANY_RTP,
+            Self::Rtcp => Caps::ByteStream {
+                encoding: ByteStreamEncoding::Rtcp,
+            },
         }
     }
 
-    /// The caps encoding this flow carries after protection.
-    pub const fn protected_encoding(self) -> ByteStreamEncoding {
-        match self {
-            Self::Rtp => ByteStreamEncoding::Srtp,
-            Self::Rtcp => ByteStreamEncoding::Srtcp,
+    /// The caps this flow carries after protection.
+    pub const fn protected_caps(self) -> Caps {
+        Caps::ByteStream {
+            encoding: match self {
+                Self::Rtp => ByteStreamEncoding::Srtp,
+                Self::Rtcp => ByteStreamEncoding::Srtcp,
+            },
         }
     }
 
     /// The flow `caps` names before protection, `None` for anything else.
     pub fn from_plain_caps(caps: &Caps) -> Option<Self> {
-        Self::of_caps(caps, Self::plain_encoding)
+        match caps {
+            Caps::Rtp { .. } => Some(Self::Rtp),
+            Caps::ByteStream {
+                encoding: ByteStreamEncoding::Rtcp,
+            } => Some(Self::Rtcp),
+            _ => None,
+        }
     }
 
     /// The flow `caps` names after protection, `None` for anything else.
     pub fn from_protected_caps(caps: &Caps) -> Option<Self> {
-        Self::of_caps(caps, Self::protected_encoding)
-    }
-
-    fn of_caps(caps: &Caps, side: fn(Self) -> ByteStreamEncoding) -> Option<Self> {
-        let Caps::ByteStream { encoding } = caps else {
-            return None;
-        };
         [Self::Rtp, Self::Rtcp]
             .into_iter()
-            .find(|flow| side(*flow) == *encoding)
+            .find(|flow| flow.protected_caps() == *caps)
     }
 }
 
@@ -2366,12 +2369,10 @@ pub fn is_fatal_send_error(error: SrtpError) -> bool {
 }
 
 /// Both flows' caps on one side, for a pad template or a solver constraint.
-pub fn flow_caps(side: fn(SrtpFlow) -> ByteStreamEncoding) -> Vec<Caps> {
+pub fn flow_caps(side: fn(SrtpFlow) -> Caps) -> Vec<Caps> {
     [SrtpFlow::Rtp, SrtpFlow::Rtcp]
         .into_iter()
-        .map(|flow| Caps::ByteStream {
-            encoding: side(flow),
-        })
+        .map(side)
         .collect()
 }
 
@@ -2504,12 +2505,8 @@ mod tests {
     #[test]
     fn flows_map_each_caps_pair_to_one_protocol() {
         for flow in [SrtpFlow::Rtp, SrtpFlow::Rtcp] {
-            let plain = Caps::ByteStream {
-                encoding: flow.plain_encoding(),
-            };
-            let protected = Caps::ByteStream {
-                encoding: flow.protected_encoding(),
-            };
+            let plain = flow.plain_caps();
+            let protected = flow.protected_caps();
             assert_eq!(SrtpFlow::from_plain_caps(&plain), Some(flow));
             assert_eq!(SrtpFlow::from_protected_caps(&protected), Some(flow));
             assert_eq!(SrtpFlow::from_plain_caps(&protected), None);

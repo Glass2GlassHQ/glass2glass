@@ -13,24 +13,15 @@ use std::net::UdpSocket as StdUdpSocket;
 
 use g2g_core::frame::Frame;
 use g2g_core::runtime::parse_launch;
-use g2g_core::{
-    AsyncElement, Caps, Dim, FrameTiming, G2gError, OutputSink, PipelinePacket, PropValue,
-    PushOutcome, Rate, VideoCodec,
-};
+use g2g_core::{AsyncElement, Caps, Dim, FrameTiming, PipelinePacket, PropValue, Rate, VideoCodec};
 use g2g_plugins::registry::default_registry;
+use g2g_plugins::rtppayloader::PayloadedCodec;
 use g2g_plugins::udpsink::UdpSink;
 
-struct NullOut;
-impl OutputSink for NullOut {
-    fn poll_push(
-        &mut self,
-        _cx: &mut core::task::Context<'_>,
-        packet_slot: &mut Option<PipelinePacket>,
-    ) -> core::task::Poll<Result<PushOutcome, G2gError>> {
-        packet_slot.take();
-        core::task::Poll::Ready(Ok(PushOutcome::Accepted))
-    }
-}
+#[path = "common/payloaded_udp_sink.rs"]
+mod payloaded_udp_sink;
+
+use payloaded_udp_sink::PayloadedUdpSink;
 
 fn h264_caps() -> Caps {
     Caps::CompressedVideo {
@@ -65,10 +56,8 @@ async fn run_and_split(frames: u8, set_props: impl FnOnce(&mut UdpSink)) -> (usi
 
     let mut sink = UdpSink::new(dest);
     set_props(&mut sink);
-    sink.configure_pipeline(&h264_caps())
-        .expect("configure sink");
+    let mut pair = PayloadedUdpSink::new(PayloadedCodec::H264, &h264_caps(), sink);
 
-    let mut null = NullOut;
     for i in 0u8..frames {
         let au = alloc_au(i);
         let frame = Frame::from_system_bytes(
@@ -79,7 +68,7 @@ async fn run_and_split(frames: u8, set_props: impl FnOnce(&mut UdpSink)) -> (usi
             },
             i as u64,
         );
-        sink.process(PipelinePacket::DataFrame(frame), &mut null)
+        pair.process(PipelinePacket::DataFrame(frame))
             .await
             .expect("send");
         tokio::time::sleep(std::time::Duration::from_millis(2)).await;
@@ -162,7 +151,7 @@ fn parse_launch_accepts_fec_properties_and_rejects_bogus() {
     assert!(
         parse_launch(
             &reg,
-            "videotestsrc num-buffers=2 ! udpsink host=127.0.0.1 port=5004 \
+            "filesrc location=stream.rtp bytestream-format=rtp ! udpsink host=127.0.0.1 port=5004 \
              fec-mode=flexfec fec-columns=4 fec-rows=3 fec-payload-type=98 fec-ssrc=1"
         )
         .is_ok(),

@@ -33,10 +33,10 @@ use g2g_plugins::srtpenc::SrtpEnc;
 mod srtp_common;
 use srtp_common::{
     decoder, encoder, master_key, numbered_files, peer_cipher_arguments, peer_decoder_caps,
-    peer_directory, plain_caps, protected_caps, rekey, rtcp_packets, rtp_packet, rtp_packets,
-    run_one, run_peer, run_protected_link, scratch_path, write_numbered_files, CollectingSink,
-    PacketSource, ZeroClock, AES_256_GCM_KEY_HEX, GST_AES_128_GCM, GST_NULL, LINK_CAPACITY,
-    MASTER_KEY_HEX, PACKET_COUNT, PEER_BUFFERS, SECOND_KEY_HEX, SECOND_SYNCHRONIZATION_SOURCE,
+    peer_directory, rekey, rtcp_packets, rtp_packet, rtp_packets, run_one, run_peer,
+    run_protected_link, scratch_path, write_numbered_files, CollectingSink, PacketSource,
+    ZeroClock, AES_256_GCM_KEY_HEX, GST_AES_128_GCM, GST_NULL, LINK_CAPACITY, MASTER_KEY_HEX,
+    PACKET_COUNT, PEER_BUFFERS, SECOND_KEY_HEX, SECOND_SYNCHRONIZATION_SOURCE,
     SYNCHRONIZATION_SOURCE, WRAP_START_SEQUENCE,
 };
 
@@ -93,7 +93,7 @@ async fn a_packet_from_another_source_is_dropped_and_the_stream_continues() {
 async fn a_missing_key_refuses_to_configure() {
     let mut source = PacketSource::new(
         rtp_packets(0, PACKET_COUNT, SYNCHRONIZATION_SOURCE),
-        plain_caps(SrtpFlow::Rtp),
+        SrtpFlow::Rtp.plain_caps(),
     );
     let mut unkeyed = SrtpEnc::default();
     let mut sink = CollectingSink::default();
@@ -126,7 +126,7 @@ async fn the_soft_limit_posts_one_notice_and_the_stream_continues() {
             srtp_packets: SOFT_LIMIT_PACKETS,
             ..SrtpSoftLimits::default()
         });
-    let mut source = PacketSource::new(packets.clone(), plain_caps(SrtpFlow::Rtp));
+    let mut source = PacketSource::new(packets.clone(), SrtpFlow::Rtp.plain_caps());
     let mut sink = CollectingSink::default();
     run_source_transform_sink(
         &mut source,
@@ -189,7 +189,7 @@ async fn rtcp_round_trips_byte_exact_encrypted_and_authenticated_only() {
         // body an authentication-only run leaves in the clear.
         let protected = run_one(
             &mut encoder(MASTER_KEY_HEX).with_rtcp_encryption(encrypt),
-            plain_caps(SrtpFlow::Rtcp),
+            SrtpFlow::Rtcp.plain_caps(),
             packets.clone(),
         )
         .await;
@@ -213,7 +213,7 @@ async fn a_tampered_packet_is_dropped_and_the_stream_continues() {
     let packets = rtp_packets(0, PACKET_COUNT, SYNCHRONIZATION_SOURCE);
     let mut protected = run_one(
         &mut encoder(MASTER_KEY_HEX),
-        plain_caps(SrtpFlow::Rtp),
+        SrtpFlow::Rtp.plain_caps(),
         packets.clone(),
     )
     .await;
@@ -224,7 +224,7 @@ async fn a_tampered_packet_is_dropped_and_the_stream_continues() {
 
     let recovered = run_one(
         &mut decoder(MASTER_KEY_HEX),
-        protected_caps(SrtpFlow::Rtp),
+        SrtpFlow::Rtp.protected_caps(),
         protected,
     )
     .await;
@@ -242,7 +242,7 @@ async fn a_replayed_packet_is_dropped() {
     let packets = rtp_packets(0, PACKET_COUNT, SYNCHRONIZATION_SOURCE);
     let protected = run_one(
         &mut encoder(MASTER_KEY_HEX),
-        plain_caps(SrtpFlow::Rtp),
+        SrtpFlow::Rtp.plain_caps(),
         packets.clone(),
     )
     .await;
@@ -251,7 +251,7 @@ async fn a_replayed_packet_is_dropped() {
     replayed.push(protected[0].clone());
     let recovered = run_one(
         &mut decoder(MASTER_KEY_HEX),
-        protected_caps(SrtpFlow::Rtp),
+        SrtpFlow::Rtp.protected_caps(),
         replayed,
     )
     .await;
@@ -265,9 +265,9 @@ async fn a_mid_stream_rekey_keeps_the_stream_going() {
 
     let mut encoder = encoder(MASTER_KEY_HEX);
     let mut decoder = decoder(MASTER_KEY_HEX);
-    let before = run_one(&mut encoder, plain_caps(SrtpFlow::Rtp), first.to_vec()).await;
+    let before = run_one(&mut encoder, SrtpFlow::Rtp.plain_caps(), first.to_vec()).await;
     assert_eq!(
-        run_one(&mut decoder, protected_caps(SrtpFlow::Rtp), before).await,
+        run_one(&mut decoder, SrtpFlow::Rtp.protected_caps(), before).await,
         first
     );
 
@@ -280,15 +280,15 @@ async fn a_mid_stream_rekey_keeps_the_stream_going() {
         .expect("re-key the decoder");
 
     // The same instances carry on, their packet indices continued across the key change.
-    let after = run_one(&mut encoder, plain_caps(SrtpFlow::Rtp), second.to_vec()).await;
+    let after = run_one(&mut encoder, SrtpFlow::Rtp.plain_caps(), second.to_vec()).await;
     assert_eq!(
-        run_one(&mut decoder, protected_caps(SrtpFlow::Rtp), after.clone()).await,
+        run_one(&mut decoder, SrtpFlow::Rtp.protected_caps(), after.clone()).await,
         second
     );
 
     // A decoder still holding the old key recovers none of it.
     let mut stale = self::decoder(MASTER_KEY_HEX);
-    assert!(run_one(&mut stale, protected_caps(SrtpFlow::Rtp), after)
+    assert!(run_one(&mut stale, SrtpFlow::Rtp.protected_caps(), after)
         .await
         .is_empty());
 }
@@ -300,10 +300,10 @@ async fn setting_the_decoder_key_property_rekeys_an_existing_context() {
 
     let mut encoder = encoder(MASTER_KEY_HEX);
     let mut decoder = decoder(MASTER_KEY_HEX);
-    let before = run_one(&mut encoder, plain_caps(SrtpFlow::Rtp), first.to_vec()).await;
+    let before = run_one(&mut encoder, SrtpFlow::Rtp.plain_caps(), first.to_vec()).await;
     // The context for this source now exists, so the property has to reach it.
     assert_eq!(
-        run_one(&mut decoder, protected_caps(SrtpFlow::Rtp), before).await,
+        run_one(&mut decoder, SrtpFlow::Rtp.protected_caps(), before).await,
         first
     );
 
@@ -314,9 +314,9 @@ async fn setting_the_decoder_key_property_rekeys_an_existing_context() {
         .set_property("key", PropValue::Str(REPLACEMENT_KEY_HEX.into()))
         .expect("the decoder takes the replacement key");
 
-    let after = run_one(&mut encoder, plain_caps(SrtpFlow::Rtp), second.to_vec()).await;
+    let after = run_one(&mut encoder, SrtpFlow::Rtp.plain_caps(), second.to_vec()).await;
     assert_eq!(
-        run_one(&mut decoder, protected_caps(SrtpFlow::Rtp), after).await,
+        run_one(&mut decoder, SrtpFlow::Rtp.protected_caps(), after).await,
         second
     );
 }
@@ -327,13 +327,13 @@ async fn a_key_provider_serves_two_sources_with_different_keys() {
     let second = rtp_packets(0, PACKET_COUNT, SECOND_SYNCHRONIZATION_SOURCE);
     let first_protected = run_one(
         &mut encoder(MASTER_KEY_HEX),
-        plain_caps(SrtpFlow::Rtp),
+        SrtpFlow::Rtp.plain_caps(),
         first.clone(),
     )
     .await;
     let second_protected = run_one(
         &mut encoder(SECOND_KEY_HEX),
-        plain_caps(SrtpFlow::Rtp),
+        SrtpFlow::Rtp.plain_caps(),
         second.clone(),
     )
     .await;
@@ -358,7 +358,7 @@ async fn a_key_provider_serves_two_sources_with_different_keys() {
     };
     let mut decoder =
         SrtpDec::default().with_key_provider(Box::new(provider) as Box<dyn SrtpKeyProvider + Send>);
-    let recovered = run_one(&mut decoder, protected_caps(SrtpFlow::Rtp), interleaved).await;
+    let recovered = run_one(&mut decoder, SrtpFlow::Rtp.protected_caps(), interleaved).await;
     assert_eq!(recovered, expected);
 }
 
@@ -377,7 +377,7 @@ async fn the_roc_property_joins_a_stream_past_a_wrap() {
     sent.extend(rtp_packets(0, PACKET_COUNT, SYNCHRONIZATION_SOURCE));
     let protected = run_one(
         &mut encoder(MASTER_KEY_HEX),
-        plain_caps(SrtpFlow::Rtp),
+        SrtpFlow::Rtp.plain_caps(),
         sent.clone(),
     )
     .await;
@@ -392,7 +392,7 @@ async fn the_roc_property_joins_a_stream_past_a_wrap() {
         .set_property("roc", PropValue::Uint(ROLLOVER_COUNTER_AFTER_THE_WRAP))
         .expect("the decoder takes a rollover counter");
     assert_eq!(
-        run_one(&mut ready, protected_caps(SrtpFlow::Rtp), joined.clone()).await,
+        run_one(&mut ready, SrtpFlow::Rtp.protected_caps(), joined.clone()).await,
         expected
     );
 
@@ -404,7 +404,7 @@ async fn the_roc_property_joins_a_stream_past_a_wrap() {
         "the default is the start of the stream"
     );
     assert!(
-        run_one(&mut from_zero, protected_caps(SrtpFlow::Rtp), joined)
+        run_one(&mut from_zero, SrtpFlow::Rtp.protected_caps(), joined)
             .await
             .is_empty()
     );
@@ -471,7 +471,7 @@ async fn gst_protects_and_srtpdec_recovers() {
 
     let recovered = run_one(
         &mut decoder(MASTER_KEY_HEX),
-        protected_caps(SrtpFlow::Rtp),
+        SrtpFlow::Rtp.protected_caps(),
         protected,
     )
     .await;
@@ -506,7 +506,7 @@ async fn srtpenc_protects_and_gst_recovers() {
 
     let protected = run_one(
         &mut encoder(MASTER_KEY_HEX),
-        plain_caps(SrtpFlow::Rtp),
+        SrtpFlow::Rtp.plain_caps(),
         plain.clone(),
     )
     .await;

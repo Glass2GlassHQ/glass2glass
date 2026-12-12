@@ -561,6 +561,7 @@ impl RistExtensionRemover {
     feature = "rist",
     feature = "rtsp-client-sink",
     feature = "udp-ingress",
+    feature = "udp-egress",
     feature = "rtsp-server"
 ))]
 pub(crate) fn random_u32() -> u32 {

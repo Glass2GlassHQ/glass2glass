@@ -31,9 +31,8 @@ use g2g_plugins::srtpenc::SrtpEncStats;
 mod srtp_common;
 use srtp_common::{
     decoder, encoder, master_key, numbered_files, peer_cipher_arguments, peer_directory,
-    plain_caps, protected_caps, rtcp_packets, rtp_packet, rtp_packets, run_one, run_peer,
-    write_numbered_files, MASTER_KEY_HEX, PACKET_COUNT, PEER_BUFFERS, SECOND_KEY_HEX,
-    SYNCHRONIZATION_SOURCE, WRAP_START_SEQUENCE,
+    rtcp_packets, rtp_packet, rtp_packets, run_one, run_peer, write_numbered_files, MASTER_KEY_HEX,
+    PACKET_COUNT, PEER_BUFFERS, SECOND_KEY_HEX, SYNCHRONIZATION_SOURCE, WRAP_START_SEQUENCE,
 };
 
 /// Sequence the reordering legs start at: far enough above zero that a packet
@@ -66,7 +65,7 @@ async fn reordered_packets(count: usize) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
     let packets = rtp_packets(REORDER_START_SEQUENCE, count, SYNCHRONIZATION_SOURCE);
     let protected = run_one(
         &mut encoder(MASTER_KEY_HEX),
-        plain_caps(SrtpFlow::Rtp),
+        SrtpFlow::Rtp.plain_caps(),
         packets.clone(),
     )
     .await;
@@ -91,7 +90,7 @@ async fn the_replay_window_sizes_how_far_a_packet_may_be_reordered() {
 
     let wide = run_one(
         &mut decoder(MASTER_KEY_HEX),
-        protected_caps(SrtpFlow::Rtp),
+        SrtpFlow::Rtp.protected_caps(),
         reordered.clone(),
     )
     .await;
@@ -103,7 +102,7 @@ async fn the_replay_window_sizes_how_far_a_packet_may_be_reordered() {
     let mut narrow = decoder(MASTER_KEY_HEX)
         .with_replay_window(MINIMUM_REPLAY_WINDOW)
         .expect("the minimum is an accepted window");
-    let recovered = run_one(&mut narrow, protected_caps(SrtpFlow::Rtp), reordered).await;
+    let recovered = run_one(&mut narrow, SrtpFlow::Rtp.protected_caps(), reordered).await;
     assert_eq!(
         recovered,
         expected[..expected.len() - 1].to_vec(),
@@ -122,7 +121,7 @@ async fn the_replay_window_property_reaches_the_context() {
         .set_property("replay-window-size", window_property(MINIMUM_REPLAY_WINDOW))
         .expect("the minimum is an accepted window");
 
-    let recovered = run_one(&mut narrow, protected_caps(SrtpFlow::Rtp), reordered).await;
+    let recovered = run_one(&mut narrow, SrtpFlow::Rtp.protected_caps(), reordered).await;
     assert_eq!(recovered, expected[..expected.len() - 1].to_vec());
 }
 
@@ -136,7 +135,7 @@ async fn repeated_transmission_protects_the_same_packet_twice() {
     resent.push(packets[0].clone());
 
     let mut refusing = encoder(MASTER_KEY_HEX);
-    let dropped = run_one(&mut refusing, plain_caps(SrtpFlow::Rtp), resent.clone()).await;
+    let dropped = run_one(&mut refusing, SrtpFlow::Rtp.plain_caps(), resent.clone()).await;
     assert_eq!(dropped.len(), packets.len(), "the repeat was dropped");
     assert_eq!(
         refusing.stats(),
@@ -147,7 +146,7 @@ async fn repeated_transmission_protects_the_same_packet_twice() {
     );
 
     let mut allowing = encoder(MASTER_KEY_HEX).with_repeat_transmission(true);
-    let protected = run_one(&mut allowing, plain_caps(SrtpFlow::Rtp), resent).await;
+    let protected = run_one(&mut allowing, SrtpFlow::Rtp.plain_caps(), resent).await;
     assert_eq!(protected.len(), packets.len() + 1);
     assert_eq!(
         protected[0],
@@ -168,7 +167,7 @@ async fn the_repeat_transmission_property_reaches_the_sender() {
     element
         .set_property("allow-repeat-tx", PropValue::Bool(true))
         .expect("a boolean property");
-    let protected = run_one(&mut element, plain_caps(SrtpFlow::Rtp), resent).await;
+    let protected = run_one(&mut element, SrtpFlow::Rtp.plain_caps(), resent).await;
     assert_eq!(protected.len(), packets.len() + 1);
     assert_eq!(protected[0], protected[packets.len()]);
 }
@@ -186,7 +185,7 @@ async fn an_mki_picks_the_decoder_key_for_rtp_and_rtcp() {
             &mut encoder(SECOND_KEY_HEX)
                 .with_mki(SECOND_MKI)
                 .expect("a four-byte MKI"),
-            plain_caps(flow),
+            flow.plain_caps(),
             packets.clone(),
         )
         .await;
@@ -198,7 +197,7 @@ async fn an_mki_picks_the_decoder_key_for_rtp_and_rtcp() {
 
         let recovered = run_one(
             &mut two_key_decoder(),
-            protected_caps(flow),
+            flow.protected_caps(),
             protected.clone(),
         )
         .await;
@@ -213,7 +212,7 @@ async fn an_mki_picks_the_decoder_key_for_rtp_and_rtcp() {
         retagged[TAMPERED_PACKET].truncate(body);
         retagged[TAMPERED_PACKET].extend_from_slice(UNKNOWN_MKI);
         let mut element = two_key_decoder();
-        let recovered = run_one(&mut element, protected_caps(flow), retagged).await;
+        let recovered = run_one(&mut element, flow.protected_caps(), retagged).await;
         let mut expected = packets.clone();
         expected.remove(TAMPERED_PACKET);
         assert_eq!(recovered, expected);
@@ -248,12 +247,12 @@ async fn the_mki_property_reaches_the_wire() {
     element
         .set_property("mki", PropValue::Str(FIRST_MKI_HEX.into()))
         .expect("hexadecimal MKI");
-    let protected = run_one(&mut element, plain_caps(SrtpFlow::Rtp), packets.clone()).await;
+    let protected = run_one(&mut element, SrtpFlow::Rtp.plain_caps(), packets.clone()).await;
 
     assert!(protected.iter().all(|packet| packet.ends_with(FIRST_MKI)));
     let recovered = run_one(
         &mut two_key_decoder(),
-        protected_caps(SrtpFlow::Rtp),
+        SrtpFlow::Rtp.protected_caps(),
         protected,
     )
     .await;
@@ -266,7 +265,7 @@ async fn the_mki_property_reaches_the_wire() {
 async fn statistics_count_what_each_element_handled() {
     let packets = rtp_packets(0, PACKET_COUNT, SYNCHRONIZATION_SOURCE);
     let mut protector = encoder(MASTER_KEY_HEX);
-    let mut protected = run_one(&mut protector, plain_caps(SrtpFlow::Rtp), packets.clone()).await;
+    let mut protected = run_one(&mut protector, SrtpFlow::Rtp.plain_caps(), packets.clone()).await;
     assert_eq!(
         protector.stats(),
         SrtpEncStats {
@@ -287,7 +286,7 @@ async fn statistics_count_what_each_element_handled() {
     let mut unprotector = decoder(MASTER_KEY_HEX);
     let recovered = run_one(
         &mut unprotector,
-        protected_caps(SrtpFlow::Rtp),
+        SrtpFlow::Rtp.protected_caps(),
         protected.clone(),
     )
     .await;
@@ -308,12 +307,17 @@ async fn statistics_count_what_each_element_handled() {
     let wrapping = rtp_packets(WRAP_START_SEQUENCE, PACKET_COUNT, SYNCHRONIZATION_SOURCE);
     let protected = run_one(
         &mut encoder(MASTER_KEY_HEX),
-        plain_caps(SrtpFlow::Rtp),
+        SrtpFlow::Rtp.plain_caps(),
         wrapping,
     )
     .await;
     let mut past_the_wrap = decoder(MASTER_KEY_HEX);
-    run_one(&mut past_the_wrap, protected_caps(SrtpFlow::Rtp), protected).await;
+    run_one(
+        &mut past_the_wrap,
+        SrtpFlow::Rtp.protected_caps(),
+        protected,
+    )
+    .await;
     assert_eq!(
         past_the_wrap.stats().streams,
         Vec::from([SrtpStreamStats {
@@ -360,7 +364,7 @@ async fn gst_protects_with_an_mki_and_srtpdec_picks_the_key() {
 
     let recovered = run_one(
         &mut two_key_decoder(),
-        protected_caps(SrtpFlow::Rtp),
+        SrtpFlow::Rtp.protected_caps(),
         protected,
     )
     .await;
@@ -409,7 +413,7 @@ async fn gst_protects_rtcp_with_an_mki_and_srtpdec_picks_the_key() {
 
     let recovered = run_one(
         &mut two_key_decoder(),
-        protected_caps(SrtpFlow::Rtcp),
+        SrtpFlow::Rtcp.protected_caps(),
         Vec::from([protected]),
     )
     .await;
@@ -444,7 +448,7 @@ async fn srtpenc_protects_with_an_mki_and_gst_picks_the_key() {
         &mut encoder(SECOND_KEY_HEX)
             .with_mki(SECOND_MKI)
             .expect("a four-byte MKI"),
-        plain_caps(SrtpFlow::Rtp),
+        SrtpFlow::Rtp.plain_caps(),
         plain.clone(),
     )
     .await;

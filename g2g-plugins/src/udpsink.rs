@@ -2,20 +2,11 @@
 //
 // SPDX-License-Identifier: MPL-2.0
 
-//! UDP egress sink for H.264 or Opus over RTP. The I/O half of the live-egress
-//! path whose Sans-IO half is `rtppay::RtpH264Packetizer` /
-//! `rtppay::RtpOpusPacketizer`: this sink drives the packetizer over each
-//! Annex-B access unit or Opus packet and sends the resulting RTP packets to a
-//! destination on a UDP socket, the send-side inverse of `RtspSrc`'s receive
-//! path.
-//!
-//! The RTP timestamp is derived from `FrameTiming::pts_ns` at the 90 kHz H.264
-//! or 48 kHz Opus media clock; sequence numbers and the per-AU marker bit come
-//! from the packetizer. Opt-in RFC 3550 sender reports
-//! (`with_rtcp_sender_reports`) let a receiver sync the RTP clock to wall time,
-//! and with them on, EOS sends a final sender report plus a BYE. The RTSP `ANNOUNCE`/`RECORD`
-//! handshake for Wowza-style ingest is the remaining live-egress follow-up (it
-//! needs the network port the sandbox blocks).
+//! UDP egress sink for RTP packets, one per frame, as `rtph264pay` /
+//! `rtpopuspay` emit them, the send-side inverse of `RtspSrc`'s receive path.
+//! Opt-in RFC 3550 sender reports (`with_rtcp_sender_reports`) let a receiver
+//! sync the RTP clock to wall time, and with them on, EOS sends a final sender
+//! report plus a BYE.
 //!
 //! An incoming `Caps::ByteStream` selects raw mode instead, the
 //! broadcast `mpegtsmux ! udpsink host=... port=...` case: the bytes go out as
@@ -32,25 +23,17 @@ use alloc::vec::Vec;
 
 use std::net::{SocketAddr, ToSocketAddrs, UdpSocket as StdUdpSocket};
 
-use g2g_core::rtp::CaptureTimeExtensionIds;
+use g2g_core::rtp::RtpHeader;
 use g2g_core::{
-    AsyncElement, AudioFormat, ByteStreamEncoding, Caps, CapsConstraint, CapsSet, ConfigureOutcome,
-    Dim, ElementMetadata, G2gError, OutputSink, PadTemplate, PadTemplates, PipelinePacket,
-    PropError, PropKind, PropValue, PropertySpec, Rate, VideoCodec, ANY_CHANNELS, ANY_SAMPLE_RATE,
+    AsyncElement, ByteStreamEncoding, Caps, CapsConstraint, CapsSet, ConfigureOutcome,
+    ElementMetadata, G2gError, OutputSink, PadTemplate, PadTemplates, PipelinePacket, PropError,
+    PropKind, PropValue, PropertySpec,
 };
 
 use crate::bytestream::{carried_bytestream_caps, datagram_chunk, is_packet_encoding};
 use crate::filesink::io_err;
 use crate::flexfec::FlexFecEncoder;
-use crate::opusparse::is_opus_config;
 use crate::rtcp::{self, RtcpPacket};
-use crate::rtpcapturetime::{
-    get_capture_time_prop, set_capture_time_prop, CaptureClock, ABS_CAPTURE_TIME_ID_PROPERTY,
-    NTP_64_ID_PROPERTY,
-};
-use crate::rtpdepay::RtpEncoding;
-use crate::rtpklv::rtp_timestamp_at_clock;
-use crate::rtppay::{RtpH264Packetizer, RtpOpusPacketizer};
 use crate::rtx::{self, SentPackets};
 #[cfg(not(windows))]
 use crate::udpsocket::set_multicast_loop;
@@ -59,49 +42,13 @@ use crate::udpsocket::{
 };
 use crate::ulpfec::{FecEncoder, InterleavedFecEncoder};
 
-#[derive(Debug)]
-enum RtpPacketizer {
-    H264(RtpH264Packetizer),
-    Opus(RtpOpusPacketizer),
-}
-
-impl RtpPacketizer {
-    fn encoding(&self) -> RtpEncoding {
-        match self {
-            RtpPacketizer::H264(_) => RtpEncoding::H264,
-            RtpPacketizer::Opus(_) => RtpEncoding::Opus,
-        }
-    }
-
-    // wraps the u32 RTP field as the protocol expects
-    fn rtp_timestamp(&self, pts_ns: u64) -> u32 {
-        rtp_timestamp_at_clock(pts_ns, u64::from(self.encoding().clock_rate_hz()))
-    }
-
-    fn packetize(
-        &mut self,
-        unit: &[u8],
-        rtp_timestamp: u32,
-        capture_time_ids: CaptureTimeExtensionIds,
-        capture_ntp: u64,
-    ) -> Vec<Vec<u8>> {
-        match self {
-            RtpPacketizer::H264(packetizer) => packetizer.packetize_with_capture_time(
-                unit,
-                rtp_timestamp,
-                capture_time_ids,
-                capture_ntp,
-            ),
-            // a demuxer's OpusHead / OpusTags frames describe the stream, they are not audio
-            RtpPacketizer::Opus(_) if is_opus_config(unit) => Vec::new(),
-            RtpPacketizer::Opus(packetizer) => packetizer.packetize_with_capture_time(
-                unit,
-                rtp_timestamp,
-                capture_time_ids,
-                capture_ntp,
-            ),
-        }
-    }
+// how the negotiated input maps onto datagrams
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DatagramMapping {
+    // one RTP packet per frame, with NACK resends, FEC and sender reports
+    Rtp,
+    OnePerFrame,
+    Split(ByteStreamEncoding),
 }
 
 /// FEC mode for the sink: off, single-level ULPFEC (one repair per contiguous
@@ -114,6 +61,18 @@ enum FecMode {
     Single(FecEncoder),
     Interleaved(InterleavedFecEncoder),
     FlexFec(FlexFecEncoder),
+}
+
+impl FecMode {
+    // the repair packets due once `packet` joins its protection block
+    fn protect(&mut self, packet: &[u8]) -> Vec<Vec<u8>> {
+        match self {
+            FecMode::None => Vec::new(),
+            FecMode::Single(encoder) => encoder.push(packet).into_iter().collect(),
+            FecMode::Interleaved(encoder) => encoder.push(packet),
+            FecMode::FlexFec(encoder) => encoder.push(packet),
+        }
+    }
 }
 
 /// Which FEC scheme the sink runs, chosen by the `fec-mode` property (or a
@@ -189,10 +148,10 @@ impl FecConfig {
     }
 }
 
-/// Default dynamic RTP payload type for H.264.
-const DEFAULT_PAYLOAD_TYPE: u8 = 96;
-/// Default max RTP payload bytes, leaving headroom under a 1500-byte MTU.
+/// Default max datagram payload a byte stream is split to, leaving headroom under a 1500-byte MTU.
 const DEFAULT_MAX_PAYLOAD: usize = 1400;
+// checking the socket for NACK feedback after every packet costs a system call per packet
+const NACK_POLL_INTERVAL_NS: u64 = 1_000_000;
 /// Default depth of the retransmission history (recently sent packets kept for
 /// NACK-triggered resend).
 const DEFAULT_RETX_CAPACITY: usize = 1024;
@@ -206,35 +165,9 @@ const DEFAULT_MULTICAST_LOOP: bool = true;
 /// Separator between the `host:port` entries of the `clients` property.
 const CLIENTS_SEPARATOR: &str = ",";
 
-/// The H.264-at-any-geometry caps the sink accepts. Geometry rides in-band in
-/// the SPS, so the sink imposes no concrete dimensions.
-fn h264_any() -> Caps {
-    Caps::CompressedVideo {
-        codec: VideoCodec::H264,
-        width: Dim::Any,
-        height: Dim::Any,
-        framerate: Rate::Any,
-        colorimetry: g2g_core::Colorimetry::UNKNOWN,
-        pixel_aspect: g2g_core::PixelAspect::Any,
-        alignment: g2g_core::BitstreamAlignment::Unspecified,
-    }
-}
-
-fn opus_any() -> Caps {
-    Caps::Audio {
-        format: AudioFormat::Opus,
-        channels: ANY_CHANNELS,
-        sample_rate: ANY_SAMPLE_RATE,
-        channel_layout: g2g_core::ChannelLayout::UNSPECIFIED,
-    }
-}
-
-/// Everything the sink takes: H.264 or Opus to RTP-payload, or a byte stream to
-/// send as raw datagrams. H.264 leads, so an ambiguous solve keeps the RTP path.
+/// Everything the sink takes: RTP packets, or a byte stream to send as raw datagrams.
 fn accepted_caps() -> CapsSet {
-    let mut alternatives = Vec::from([h264_any(), opus_any()]);
-    alternatives.extend(carried_bytestream_caps());
-    CapsSet::from_alternatives(alternatives)
+    CapsSet::from_alternatives(carried_bytestream_caps())
 }
 
 /// Parse the gst `multiudpsink clients` syntax, `host:port,host:port`. A name is
@@ -272,16 +205,12 @@ fn render_clients(clients: &[SocketAddr]) -> String {
 /// use g2g_plugins::udpsink::UdpSink;
 ///
 /// let sink = UdpSink::new("127.0.0.1:5004".parse::<SocketAddr>().unwrap())
-///     .with_rtp(96, 0x1234_5678)
 ///     .with_max_payload(1200);
 /// ```
 #[derive(Debug)]
 pub struct UdpSink {
     dest: SocketAddr,
-    payload_type: u8,
-    ssrc: u32,
     max_payload: usize,
-    packetizer: Option<RtpPacketizer>,
     // Bound synchronously in `configure_pipeline` (no runtime needed); wrapped
     // into the tokio socket lazily on first `process`, where a runtime context
     // is guaranteed (`UdpSocket::from_std` requires one).
@@ -313,11 +242,12 @@ pub struct UdpSink {
     /// caller opts into via [`with_rtcp_sender_reports`](Self::with_rtcp_sender_reports)).
     rtcp_sr_interval_ns: Option<u64>,
     last_sr_ns: u64,
-    /// Media packets / payload octets sent on `ssrc` (the SR sender counters;
+    /// Media packets / payload octets sent on the media SSRC (the SR sender counters;
     /// FEC and RTX ride other SSRCs and do not count here). Wrap as RFC fields.
     sender_counters: rtcp::SenderCounters,
-    /// The most recent media RTP timestamp, reported in the SR alongside NTP now.
-    last_rtp_ts: Option<u32>,
+    /// The most recent media packet's header: its SSRC and RTP timestamp go in the SR.
+    last_rtp: Option<RtpHeader>,
+    last_nack_poll_ns: u64,
     /// Extra destinations from the `clients` property. Non-empty replaces the
     /// single `dest`, the way gst `multiudpsink` works.
     clients: Vec<SocketAddr>,
@@ -329,27 +259,21 @@ pub struct UdpSink {
     multicast_loop: bool,
     multicast_ifaces: Vec<String>,
     bind_port: u16,
-    /// Set from the negotiated caps: raw datagram mode carrying this container.
-    /// `None` is the RTP payloader path.
-    bytestream: Option<ByteStreamEncoding>,
+    /// Set from the negotiated caps.
+    datagrams: Option<DatagramMapping>,
     packets_sent: u64,
     bytes_sent: u64,
     frames_sent: u64,
     retransmits_sent: u64,
     sender_reports_sent: u64,
     eos_seen: bool,
-    capture_time_ids: CaptureTimeExtensionIds,
-    capture_clock: CaptureClock,
 }
 
 impl UdpSink {
     pub fn new(dest: SocketAddr) -> Self {
         Self {
             dest,
-            payload_type: DEFAULT_PAYLOAD_TYPE,
-            ssrc: 0,
             max_payload: DEFAULT_MAX_PAYLOAD,
-            packetizer: None,
             std_socket: None,
             socket: None,
             retransmit: true,
@@ -366,37 +290,23 @@ impl UdpSink {
             multicast_loop: DEFAULT_MULTICAST_LOOP,
             multicast_ifaces: Vec::new(),
             bind_port: 0,
-            bytestream: None,
+            datagrams: None,
             rtcp_sr_interval_ns: None,
             last_sr_ns: 0,
             sender_counters: rtcp::SenderCounters::default(),
-            last_rtp_ts: None,
+            last_rtp: None,
+            last_nack_poll_ns: 0,
             packets_sent: 0,
             bytes_sent: 0,
             frames_sent: 0,
             retransmits_sent: 0,
             sender_reports_sent: 0,
             eos_seen: false,
-            capture_time_ids: CaptureTimeExtensionIds::default(),
-            capture_clock: CaptureClock::default(),
         }
     }
 
-    pub fn with_capture_time_extensions(mut self, ids: CaptureTimeExtensionIds) -> Self {
-        self.capture_time_ids = ids;
-        self
-    }
-
-    /// Set the RTP payload type (commonly 96..=127) and the synchronization
-    /// source identifier carried in every packet.
-    pub fn with_rtp(mut self, payload_type: u8, ssrc: u32) -> Self {
-        self.payload_type = payload_type;
-        self.ssrc = ssrc;
-        self
-    }
-
-    /// Max payload bytes per datagram; larger H.264 NALs fragment into FU-A, and
-    /// a raw byte stream is split (MPEG-TS on whole 188-byte packets).
+    /// Max payload bytes per datagram a byte stream is split to (MPEG-TS on whole
+    /// 188-byte packets).
     pub fn with_max_payload(mut self, bytes: usize) -> Self {
         self.max_payload = bytes;
         self
@@ -578,6 +488,52 @@ impl UdpSink {
         Ok(())
     }
 
+    async fn send_counted(&mut self, datagram: &[u8]) -> Result<(), G2gError> {
+        let reached = self.send_datagram(datagram).await?;
+        self.packets_sent += reached;
+        self.bytes_sent += reached * datagram.len() as u64;
+        Ok(())
+    }
+
+    async fn send_rtp(&mut self, packet: &[u8]) -> Result<(), G2gError> {
+        let header = RtpHeader::parse(packet)
+            .ok_or(G2gError::InputRefused)?
+            .header;
+        self.last_rtp = Some(header);
+        // repair packets follow the media they protect
+        let repairs = self.fec.protect(packet);
+        self.send_counted(packet).await?;
+        self.sender_counters.count(packet);
+        for repair in &repairs {
+            self.send_counted(repair).await?;
+        }
+        let now = g2g_core::metrics::monotonic_ns();
+        if self.retransmit {
+            if self.retx_buf.len() >= self.retx_cap {
+                self.retx_buf.pop_oldest();
+            }
+            self.retx_buf.push(header.sequence, packet.to_vec());
+            if now.saturating_sub(self.last_nack_poll_ns) >= NACK_POLL_INTERVAL_NS {
+                self.last_nack_poll_ns = now;
+                self.retransmits_sent += self.service_nacks().await?;
+            }
+        }
+        // NTP now paired with the last RTP timestamp lets a receiver map this SSRC's clock to wall time
+        if let Some(interval) = self.rtcp_sr_interval_ns {
+            if now.saturating_sub(self.last_sr_ns) >= interval {
+                let report = self.sender_counters.sender_report(
+                    header.ssrc,
+                    rtcp::ntp_now(),
+                    header.timestamp,
+                );
+                self.send_datagram(&report).await?;
+                self.last_sr_ns = now;
+                self.sender_reports_sent += 1;
+            }
+        }
+        Ok(())
+    }
+
     /// Drain any pending RTCP (RTP/RTCP-muxed on the send socket) without
     /// blocking, and retransmit every requested-and-still-buffered packet.
     /// Returns the number of packets resent.
@@ -598,7 +554,7 @@ impl UdpSink {
                             ..
                         } = p
                         {
-                            if media_ssrc == self.ssrc {
+                            if Some(media_ssrc) == self.last_rtp.map(|header| header.ssrc) {
                                 requested.extend(missing);
                             }
                         }
@@ -655,14 +611,10 @@ impl AsyncElement for UdpSink {
     }
 
     fn intercept_caps(&self, upstream_caps: &Caps) -> Result<Caps, G2gError> {
-        // A byte stream goes out verbatim; everything else is RTP-payloaded
-        // H.264 or Opus.
-        if matches!(upstream_caps, Caps::ByteStream { .. }) {
-            return Ok(upstream_caps.clone());
+        match upstream_caps {
+            Caps::Rtp { .. } | Caps::ByteStream { .. } => Ok(upstream_caps.clone()),
+            _ => Err(G2gError::CapsMismatch),
         }
-        upstream_caps
-            .intersect(&h264_any())
-            .or_else(|_| upstream_caps.intersect(&opus_any()))
     }
 
     fn caps_constraint_as_sink(&self) -> CapsConstraint<'_> {
@@ -671,36 +623,21 @@ impl AsyncElement for UdpSink {
 
     fn configure_pipeline(&mut self, absolute_caps: &Caps) -> Result<ConfigureOutcome, G2gError> {
         self.intercept_caps(absolute_caps)?;
-        // receivers drop rtp packets whose sequence number restarts under the same ssrc
+        // the socket, the retransmit history and the FEC blocks survive a mid-stream caps change
         if self.std_socket.is_some() || self.socket.is_some() {
             return Ok(ConfigureOutcome::Accepted);
         }
-        match absolute_caps {
-            Caps::CompressedVideo {
-                codec: VideoCodec::H264,
-                ..
-            } => {
-                self.bytestream = None;
-                self.packetizer = Some(RtpPacketizer::H264(
-                    RtpH264Packetizer::new(self.payload_type, self.ssrc)
-                        .with_max_payload(self.max_payload),
-                ));
+        self.datagrams = Some(match absolute_caps {
+            Caps::Rtp { .. } => {
                 self.fec = self.fec_config.build();
+                DatagramMapping::Rtp
             }
-            Caps::Audio {
-                format: AudioFormat::Opus,
-                ..
-            } => {
-                self.bytestream = None;
-                self.packetizer = Some(RtpPacketizer::Opus(RtpOpusPacketizer::new(
-                    self.payload_type,
-                    self.ssrc,
-                )));
-                self.fec = self.fec_config.build();
+            Caps::ByteStream { encoding } if is_packet_encoding(*encoding) => {
+                DatagramMapping::OnePerFrame
             }
-            Caps::ByteStream { encoding } => self.bytestream = Some(*encoding),
+            Caps::ByteStream { encoding } => DatagramMapping::Split(*encoding),
             _ => return Err(G2gError::CapsMismatch),
-        }
+        });
         // a fixed bind-port is free again only once its last socket closes
         self.std_socket = None;
         self.socket = None;
@@ -739,7 +676,7 @@ impl AsyncElement for UdpSink {
         ElementMetadata::new(
             "UDP sink",
             "Sink/Network",
-            "Sends RTP H.264 or Opus over UDP honoring NACK retransmit, or a byte stream as raw datagrams",
+            "Sends RTP packets over UDP honoring NACK retransmit, or a byte stream as raw datagrams",
             crate::AARON_BOXER,
         )
     }
@@ -750,13 +687,6 @@ impl AsyncElement for UdpSink {
                 .with_default("127.0.0.1"),
             PropertySpec::new("port", PropKind::Uint, "destination UDP port")
                 .with_range("0", "65535"),
-            PropertySpec::new(
-                "payload-type",
-                PropKind::Uint,
-                "RTP payload type (96..=127)",
-            )
-            .with_range("0", "127"),
-            PropertySpec::new("ssrc", PropKind::Uint, "RTP synchronization source id"),
             PropertySpec::new("fec-mode", PropKind::Str, "forward error correction scheme")
                 .with_default("none")
                 .with_enum_values("none | off | ulpfec | ulpfec-interleaved | flexfec"),
@@ -784,7 +714,7 @@ impl AsyncElement for UdpSink {
             PropertySpec::new(
                 "max-payload",
                 PropKind::Uint,
-                "max payload bytes per datagram; larger NALs fragment into FU-A, a byte stream is split (MPEG-TS on whole 188-byte packets)",
+                "max payload bytes per datagram a byte stream is split to (MPEG-TS on whole 188-byte packets)",
             )
             .with_default("1400")
             .with_range("1", "65507"),
@@ -853,8 +783,6 @@ impl AsyncElement for UdpSink {
             .with_default("0")
             .with_range("0", "127"),
             PropertySpec::new("rtx-ssrc", PropKind::Uint, "SSRC of the RTX stream"),
-            ABS_CAPTURE_TIME_ID_PROPERTY,
-            NTP_64_ID_PROPERTY,
         ];
         PROPS
     }
@@ -863,22 +791,7 @@ impl AsyncElement for UdpSink {
         if let Some(r) = crate::netprop::set_addr_prop(&mut self.dest, "host", name, &value) {
             return r;
         }
-        if let Some(r) = set_capture_time_prop(&mut self.capture_time_ids, name, &value) {
-            return r;
-        }
         match name {
-            "payload-type" => {
-                let pt = value.as_uint().ok_or(PropError::Type)?;
-                if pt > 127 {
-                    return Err(PropError::Value);
-                }
-                self.payload_type = pt as u8;
-                Ok(())
-            }
-            "ssrc" => {
-                self.ssrc = value.as_uint().ok_or(PropError::Type)? as u32;
-                Ok(())
-            }
             "clients" => {
                 self.clients = parse_clients(value.as_str().ok_or(PropError::Type)?)?;
                 Ok(())
@@ -999,12 +912,7 @@ impl AsyncElement for UdpSink {
         if let Some(v) = crate::netprop::get_addr_prop(&self.dest, "host", name) {
             return Some(v);
         }
-        if let Some(v) = get_capture_time_prop(&self.capture_time_ids, name) {
-            return Some(v);
-        }
         match name {
-            "payload-type" => Some(PropValue::Uint(self.payload_type as u64)),
-            "ssrc" => Some(PropValue::Uint(self.ssrc as u64)),
             "clients" => Some(PropValue::Str(render_clients(&self.clients))),
             "auto-multicast" => Some(PropValue::Bool(self.auto_multicast)),
             "ttl-mc" => Some(PropValue::Uint(self.multicast_ttl as u64)),
@@ -1042,149 +950,36 @@ impl AsyncElement for UdpSink {
                     let slice = frame
                         .domain
                         .require_system_slice(g2g_core::log::short_type_name::<Self>())?;
-                    if let Some(encoding) = self.bytestream {
-                        self.ensure_socket()?;
-                        if is_packet_encoding(encoding) {
-                            let reached = self.send_datagram(slice).await?;
-                            self.packets_sent += reached;
-                            self.bytes_sent += reached * slice.len() as u64;
-                            self.frames_sent += 1;
-                            return Ok(());
-                        }
-                        let chunk = datagram_chunk(encoding, self.max_payload);
-                        let mut sent = 0u64;
-                        let mut bytes = 0u64;
-                        for datagram in slice.chunks(chunk) {
-                            let reached = self.send_datagram(datagram).await?;
-                            sent += reached;
-                            bytes += reached * datagram.len() as u64;
-                        }
-                        self.packets_sent += sent;
-                        self.bytes_sent += bytes;
-                        self.frames_sent += 1;
-                        return Ok(());
-                    }
-                    let capture_ntp = if self.capture_time_ids.is_empty() {
-                        0
-                    } else {
-                        self.capture_clock.capture_ntp(&frame)
-                    };
-                    let packetizer = self.packetizer.as_mut().ok_or(G2gError::NotConfigured)?;
-                    let timestamp = packetizer.rtp_timestamp(frame.timing.pts_ns);
-                    let packets =
-                        packetizer.packetize(slice, timestamp, self.capture_time_ids, capture_ntp);
-                    if packets.is_empty() {
-                        return Ok(());
-                    }
-                    self.last_rtp_ts = Some(timestamp);
                     self.ensure_socket()?;
-                    // Generate any ULPFEC repair packets for the just-built media
-                    // (before the borrow of `self.socket` below).
-                    let mut fec_packets = Vec::new();
-                    match &mut self.fec {
-                        FecMode::None => {}
-                        FecMode::Single(enc) => {
-                            for pkt in &packets {
-                                if let Some(repair) = enc.push(pkt) {
-                                    fec_packets.push(repair);
-                                }
-                            }
-                        }
-                        // Interleaved emits a batch of column repairs per block.
-                        FecMode::Interleaved(enc) => {
-                            for pkt in &packets {
-                                fec_packets.extend(enc.push(pkt));
-                            }
-                        }
-                        // FlexFec emits the due row repair, plus a batch of
-                        // column repairs when a 2-D block completes.
-                        FecMode::FlexFec(enc) => {
-                            for pkt in &packets {
-                                fec_packets.extend(enc.push(pkt));
+                    match self.datagrams.ok_or(G2gError::NotConfigured)? {
+                        DatagramMapping::Rtp => self.send_rtp(slice).await?,
+                        DatagramMapping::OnePerFrame => self.send_counted(slice).await?,
+                        DatagramMapping::Split(encoding) => {
+                            for datagram in slice.chunks(datagram_chunk(encoding, self.max_payload))
+                            {
+                                self.send_counted(datagram).await?;
                             }
                         }
                     }
-                    let mut sent = 0u64;
-                    let mut bytes = 0u64;
-                    for pkt in &packets {
-                        let reached = self.send_datagram(pkt).await?;
-                        sent += reached;
-                        bytes += reached * pkt.len() as u64;
-                        self.sender_counters.count(pkt);
-                    }
-                    // Repair packets follow the media they protect.
-                    for repair in &fec_packets {
-                        let reached = self.send_datagram(repair).await?;
-                        sent += reached;
-                        bytes += reached * repair.len() as u64;
-                    }
-                    // Keep each sent packet in the bounded retransmission history,
-                    // keyed by its RTP sequence, for NACK-triggered resend.
-                    if self.retransmit {
-                        for pkt in packets {
-                            let s = u16::from_be_bytes([pkt[2], pkt[3]]);
-                            if self.retx_buf.len() >= self.retx_cap {
-                                self.retx_buf.pop_oldest();
-                            }
-                            self.retx_buf.push(s, pkt);
-                        }
-                    }
-                    self.packets_sent += sent;
-                    self.bytes_sent += bytes;
                     self.frames_sent += 1;
-
-                    // Service any NACK feedback that arrived (non-blocking),
-                    // resending the requested sequences from the history.
-                    if self.retransmit {
-                        let resent = self.service_nacks().await?;
-                        self.retransmits_sent += resent;
-                    }
-
-                    // Emit an RTCP sender report when due (rate-limited): NTP now
-                    // paired with the last RTP timestamp lets a receiver map this
-                    // SSRC's clock to wall time.
-                    if let (Some(interval), Some(last_rtp_ts)) =
-                        (self.rtcp_sr_interval_ns, self.last_rtp_ts)
-                    {
-                        let now = g2g_core::metrics::monotonic_ns();
-                        if now.saturating_sub(self.last_sr_ns) >= interval {
-                            let sr = self.sender_counters.sender_report(
-                                self.ssrc,
-                                rtcp::ntp_now(),
-                                last_rtp_ts,
-                            );
-                            self.send_datagram(&sr).await?;
-                            self.last_sr_ns = now;
-                            self.sender_reports_sent += 1;
-                        }
-                    }
                 }
                 // RFC 3550 requires every compound RTCP packet, BYE included, to start with an SR or RR
                 PipelinePacket::Eos => {
                     self.eos_seen = true;
-                    let rtp_mode = self.bytestream.is_none() && self.packetizer.is_some();
-                    if rtp_mode && self.rtcp_sr_interval_ns.is_some() {
+                    // a sink that sent no RTP has no SSRC to say goodbye from
+                    if let (Some(_), Some(last_rtp)) = (self.rtcp_sr_interval_ns, self.last_rtp) {
                         self.ensure_socket()?;
-                        // a sink that sent no RTP has no RTP time to pair with the wall clock
-                        let mut goodbye = match self.last_rtp_ts {
-                            Some(last_rtp_ts) => {
-                                self.sender_reports_sent += 1;
-                                self.sender_counters.sender_report(
-                                    self.ssrc,
-                                    rtcp::ntp_now(),
-                                    last_rtp_ts,
-                                )
-                            }
-                            None => rtcp::build_receiver_report(self.ssrc, &[]),
-                        };
-                        goodbye.extend(rtcp::build_bye(self.ssrc));
+                        self.sender_reports_sent += 1;
+                        let mut goodbye = self.sender_counters.sender_report(
+                            last_rtp.ssrc,
+                            rtcp::ntp_now(),
+                            last_rtp.timestamp,
+                        );
+                        goodbye.extend(rtcp::build_bye(last_rtp.ssrc));
                         self.send_datagram(&goodbye).await?;
                     }
                 }
-                // A seek does not reset the RTP sequence: a receiver tracks loss
-                // by gaps, so the numbering continues across the flush.
-                PipelinePacket::Flush => self.capture_clock.restart(),
-                // Geometry refinement lives in the in-band SPS, not in RTP.
+                PipelinePacket::Flush => {}
                 PipelinePacket::CapsChanged(_) => {}
                 // Segment is control: ignored at sink.
                 PipelinePacket::Segment(_) => {}
@@ -1206,24 +1001,12 @@ impl PadTemplates for UdpSink {
 mod tests {
     use super::*;
 
-    fn h264(w: u32, h: u32) -> Caps {
-        Caps::CompressedVideo {
-            codec: VideoCodec::H264,
-            width: Dim::Fixed(w),
-            height: Dim::Fixed(h),
-            framerate: Rate::Fixed(30 << 16),
-            colorimetry: g2g_core::Colorimetry::UNKNOWN,
-            pixel_aspect: g2g_core::PixelAspect::Any,
-            alignment: g2g_core::BitstreamAlignment::Unspecified,
-        }
-    }
-
     fn rgba(w: u32, h: u32) -> Caps {
         Caps::RawVideo {
             format: g2g_core::RawVideoFormat::Rgba8,
-            width: Dim::Fixed(w),
-            height: Dim::Fixed(h),
-            framerate: Rate::Fixed(30 << 16),
+            width: g2g_core::Dim::Fixed(w),
+            height: g2g_core::Dim::Fixed(h),
+            framerate: g2g_core::Rate::Fixed(30 << 16),
             interlace: g2g_core::Interlace::Any,
             colorimetry: g2g_core::Colorimetry::UNKNOWN,
             pixel_aspect: g2g_core::PixelAspect::Any,
@@ -1235,22 +1018,26 @@ mod tests {
     }
 
     #[test]
-    fn intercept_narrows_h264_and_rejects_raw() {
+    fn intercept_takes_rtp_and_refuses_encoded_and_raw_media() {
         let s = sink();
-        assert!(s.intercept_caps(&h264(640, 480)).is_ok());
+        assert!(s.intercept_caps(&Caps::ANY_RTP).is_ok());
+        assert_eq!(
+            s.intercept_caps(&Caps::any_compressed_video(g2g_core::VideoCodec::H264)),
+            Err(G2gError::CapsMismatch),
+            "H.264 needs rtph264pay in front"
+        );
         assert_eq!(
             s.intercept_caps(&rgba(640, 480)),
-            Err(G2gError::CapsMismatch),
-            "an RTP H.264 packetizer cannot take raw video"
+            Err(G2gError::CapsMismatch)
         );
     }
 
     #[test]
-    fn configure_rejects_non_h264_before_binding() {
+    fn configure_rejects_raw_video_before_binding() {
         let mut s = sink();
         let err = s
             .configure_pipeline(&rgba(640, 480))
-            .expect_err("non-h264 caps must be rejected");
+            .expect_err("raw video caps must be rejected");
         assert_eq!(err, G2gError::CapsMismatch);
         assert!(s.std_socket.is_none(), "no socket bound on a rejected caps");
     }
@@ -1290,44 +1077,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_mid_stream_caps_change_keeps_the_rtp_sequence_going() {
+    async fn a_frame_that_is_not_rtp_fails_the_rtp_input() {
         let receiver = StdUdpSocket::bind("127.0.0.1:0").unwrap();
-        receiver
-            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
-            .unwrap();
         let mut s = UdpSink::new(receiver.local_addr().unwrap());
-        let mut sequences = Vec::new();
-        for caps in [h264(640, 480), h264(1280, 720)] {
-            s.configure_pipeline(&caps).unwrap();
-            let access_unit = alloc::vec![0, 0, 0, 1, 0x65, 0x88, 0x84];
-            s.process(
-                PipelinePacket::DataFrame(crate::testutil::frame(access_unit)),
+        s.configure_pipeline(&Caps::ANY_RTP).unwrap();
+        let result = s
+            .process(
+                PipelinePacket::DataFrame(crate::testutil::frame(alloc::vec![0x47; 188])),
                 &mut crate::testutil::CollectSink::default(),
             )
-            .await
-            .unwrap();
-            let mut packet = [0u8; 1500];
-            let length = receiver.recv(&mut packet).unwrap();
-            assert!(length > 4, "an RTP packet arrived");
-            sequences.push(u16::from_be_bytes([packet[2], packet[3]]));
-        }
-        assert_eq!(sequences[1], sequences[0].wrapping_add(1));
-    }
-
-    #[test]
-    fn rtp_timestamp_is_90khz_of_pts() {
-        let h264 = RtpPacketizer::H264(RtpH264Packetizer::new(96, 0));
-        assert_eq!(h264.rtp_timestamp(0), 0);
-        // 1 second of pts -> 90000 ticks.
-        assert_eq!(h264.rtp_timestamp(1_000_000_000), 90_000);
-        // 1/30 s -> 3000 ticks, though the ns PTS is truncated just under it.
-        assert_eq!(h264.rtp_timestamp(33_333_333), 3000);
-    }
-
-    #[test]
-    fn opus_rtp_timestamp_is_48khz_of_pts() {
-        let opus = RtpPacketizer::Opus(RtpOpusPacketizer::new(96, 0));
-        // one 20 ms Opus frame -> 960 ticks
-        assert_eq!(opus.rtp_timestamp(20_000_000), 960);
+            .await;
+        assert_eq!(result, Err(G2gError::InputRefused));
     }
 }

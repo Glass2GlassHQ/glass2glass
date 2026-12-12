@@ -19,7 +19,10 @@ use crate::caps::{
     MOV_UNKNOWN_SUBTYPE_PREFIX, PCM_FORMATS, RIFF_AUDIO_TAG_FIELD, RIFF_UNKNOWN_SUBTYPE,
     RIFF_VIDEO_TAG_FIELD,
 };
-use crate::caps::{ALL_BAYER_FORMATS, GDP_MEDIA_TYPE, NON_BAYER_RAW_VIDEO_FORMATS};
+use crate::caps::{
+    RtpPayloadFormat, ALL_BAYER_FORMATS, GDP_MEDIA_TYPE, NON_BAYER_RAW_VIDEO_FORMATS,
+    RTP_MEDIA_TYPE,
+};
 use crate::channels::ChannelLayout;
 
 /// The raw pixel formats a format-less `video/x-raw` lists first, ahead of the
@@ -314,6 +317,15 @@ fn expand_u8(fv: Option<&FieldVal>, default: u8) -> Option<Vec<u8>> {
     })
 }
 
+// `Some(None)` when the field is absent, `None` when it is not a single parseable value
+fn stated_value<T: core::str::FromStr>(fv: Option<&FieldVal>) -> Option<Option<T>> {
+    match fv {
+        None => Some(None),
+        Some(FieldVal::One(s)) => s.parse().ok().map(Some),
+        Some(_) => None,
+    }
+}
+
 fn expand_u32(fv: Option<&FieldVal>, default: u32) -> Option<Vec<u32>> {
     Some(match fv {
         None => alloc::vec![default],
@@ -416,6 +428,20 @@ impl CapsSet {
             .find(|compression| compression.gst_media_type() == media)
         {
             return losslessly_compressed_set(compression, fv("original-caps"));
+        }
+        if media == RTP_MEDIA_TYPE {
+            let format = match fv("encoding-name") {
+                None => None,
+                Some(FieldVal::One(name)) => Some(RtpPayloadFormat::from_encoding_name(name)?),
+                Some(_) => return None,
+            };
+            return Some(CapsSet::one(Caps::Rtp {
+                format,
+                payload_type: stated_value(fv("payload"))?,
+                clock_rate: stated_value(fv("clock-rate"))?,
+                fmtp: None,
+                media: None,
+            }));
         }
         if media == GDP_MEDIA_TYPE {
             return Some(CapsSet::from_alternatives(
@@ -597,7 +623,6 @@ impl CapsSet {
             "application/x-yuv4mpeg" => bytestream(ByteStreamEncoding::Y4m),
             "multipart/x-mixed-replace" => bytestream(ByteStreamEncoding::Multipart),
             "application/octet-stream" => bytestream(ByteStreamEncoding::Raw),
-            "application/x-rtp" => bytestream(ByteStreamEncoding::Rtp),
             "application/x-srtp" => bytestream(ByteStreamEncoding::Srtp),
             "application/x-rtcp" => bytestream(ByteStreamEncoding::Rtcp),
             "application/x-srtcp" => bytestream(ByteStreamEncoding::Srtcp),
@@ -1268,9 +1293,50 @@ mod tests {
     }
 
     #[test]
+    fn rtp_caps_round_trip() {
+        for caps in [
+            Caps::Rtp {
+                format: None,
+                payload_type: None,
+                clock_rate: None,
+                fmtp: None,
+                media: None,
+            },
+            Caps::Rtp {
+                format: Some(RtpPayloadFormat::Opus),
+                payload_type: Some(111),
+                clock_rate: Some(48_000),
+                fmtp: None,
+                media: None,
+            },
+        ] {
+            let printed = caps.to_gst_string();
+            assert_eq!(
+                CapsSet::from_gst_string(&printed).unwrap().alternatives(),
+                &[caps],
+                "{printed}"
+            );
+        }
+        assert_eq!(
+            CapsSet::from_gst_string(
+                "application/x-rtp,media=video,encoding-name=h264,payload=96,clock-rate=90000"
+            )
+            .unwrap()
+            .alternatives(),
+            &[Caps::Rtp {
+                format: Some(RtpPayloadFormat::H264),
+                payload_type: Some(96),
+                clock_rate: Some(90_000),
+                fmtp: None,
+                media: None,
+            }],
+            "gst caps name the encoding in any case"
+        );
+    }
+
+    #[test]
     fn packet_media_types_round_trip() {
         for (media_type, encoding) in [
-            ("application/x-rtp", ByteStreamEncoding::Rtp),
             ("application/x-srtp", ByteStreamEncoding::Srtp),
             ("application/x-rtcp", ByteStreamEncoding::Rtcp),
             ("application/x-srtcp", ByteStreamEncoding::Srtcp),

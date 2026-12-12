@@ -344,12 +344,10 @@ impl DtlsSrtpDec {
 }
 
 fn port_caps(port: usize) -> Caps {
-    Caps::ByteStream {
-        encoding: if port == RTCP_PORT {
-            ByteStreamEncoding::Rtcp
-        } else {
-            ByteStreamEncoding::Rtp
-        },
+    if port == RTCP_PORT {
+        SrtpFlow::Rtcp.plain_caps()
+    } else {
+        SrtpFlow::Rtp.plain_caps()
     }
 }
 

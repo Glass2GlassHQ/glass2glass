@@ -95,18 +95,6 @@ impl PipelineClock for ZeroClock {
     }
 }
 
-pub(crate) fn plain_caps(flow: SrtpFlow) -> Caps {
-    Caps::ByteStream {
-        encoding: flow.plain_encoding(),
-    }
-}
-
-pub(crate) fn protected_caps(flow: SrtpFlow) -> Caps {
-    Caps::ByteStream {
-        encoding: flow.protected_encoding(),
-    }
-}
-
 /// Pushes one prepared packet per `DataFrame`, then EOS: the shape an SRTP
 /// element sees on a real link, where one frame is one datagram.
 #[derive(Debug)]
@@ -306,7 +294,7 @@ pub(crate) async fn run_protected_link(
     decoder: &mut SrtpDec,
     packets: Vec<Vec<u8>>,
 ) -> Vec<Vec<u8>> {
-    let mut source = PacketSource::new(packets, plain_caps(flow));
+    let mut source = PacketSource::new(packets, flow.plain_caps());
     let mut sink = CollectingSink::default();
 
     let mut graph: Graph<GraphNodeRef<'_>> = Graph::new();

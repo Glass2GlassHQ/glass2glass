@@ -136,7 +136,7 @@ dtls-srtp = ["srtp", "std", "dep:dimpl", "dep:base64"]
 # UDP egress sink (M47): drives the sans-IO RtpH264Packetizer (M46) and sends
 # the RTP packets over a tokio UdpSocket. The I/O half of the live-egress path;
 # implies std and adds tokio's net feature. RTCP + RTSP ANNOUNCE/RECORD owed.
-udp-egress = ["std", "tokio/net", "dep:socket2"]
+udp-egress = ["std", "tokio/net", "dep:socket2", "dep:getrandom"]
 # RTMP ingest source (RtmpSrc): accepts one RTMP publisher (ffmpeg/OBS) over TCP
 # and streams the demuxed FLV byte stream for `flvdemux`. The `rtmp` sans-IO
 # protocol module is pure no_std and always compiled; only the tokio TCP element

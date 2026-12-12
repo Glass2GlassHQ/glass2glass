@@ -242,7 +242,7 @@ use g2g_plugins::udpsink::UdpSink;
 use g2g_plugins::udpsrc::UdpSrc;
 
 use srtp_common::{
-    plain_caps, rtcp_packets, rtp_packets, CollectingSink, PacketSource, ZeroClock, LINK_CAPACITY,
+    rtcp_packets, rtp_packets, CollectingSink, PacketSource, ZeroClock, LINK_CAPACITY,
     PACKET_COUNT, SECOND_SYNCHRONIZATION_SOURCE, SYNCHRONIZATION_SOURCE,
 };
 
@@ -288,9 +288,9 @@ impl SendHalf {
             encoder = encoder.with_peer_fingerprint(fingerprint);
         }
         Self {
-            rtp_source: PacketSource::new(sent_rtp.clone(), plain_caps(SrtpFlow::Rtp))
+            rtp_source: PacketSource::new(sent_rtp.clone(), SrtpFlow::Rtp.plain_caps())
                 .with_pacing(pacing),
-            rtcp_source: PacketSource::new(sent_rtcp.clone(), plain_caps(SrtpFlow::Rtcp))
+            rtcp_source: PacketSource::new(sent_rtcp.clone(), SrtpFlow::Rtcp.plain_caps())
                 .with_pacing(pacing),
             encoder,
             sink: UdpSink::new(
