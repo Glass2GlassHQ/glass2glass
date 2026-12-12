@@ -22,7 +22,7 @@ use alloc::vec::Vec;
 
 use g2g_core::mediaclock::MediaClock;
 use g2g_core::rtp::RtpHeader;
-use g2g_core::VideoCodec;
+use g2g_core::{RtpPayloadFormat, VideoCodec};
 
 pub use crate::rtpjpeg::RtpJpegDepayloader;
 use crate::rtppay::{FU_A_TYPE, FU_END_BIT, FU_START_BIT, H265_FU_TYPE, H265_NAL_HEADER_LEN};
@@ -72,6 +72,15 @@ pub struct Mp4aLatmAac {
     pub ticks_per_access_unit: u32,
 }
 
+// libopus decodes a mono packet into the stereo the RFC 7587 rtpmap always announces
+#[cfg(feature = "udp-ingress")]
+pub(crate) const OPUS_RTP_CAPS: g2g_core::Caps = g2g_core::Caps::Audio {
+    format: g2g_core::AudioFormat::Opus,
+    channels: crate::sdp::OPUS_RTPMAP_CHANNELS,
+    sample_rate: OPUS_CLOCK_HZ,
+    channel_layout: g2g_core::ChannelLayout::UNSPECIFIED,
+};
+
 // aacparse and the decoders read the rate and channels off each ADTS header
 #[cfg(any(feature = "udp-ingress", feature = "rtsp-server"))]
 pub(crate) const ADTS_AAC_CAPS: g2g_core::Caps = g2g_core::Caps::Audio {
@@ -97,30 +106,62 @@ pub enum RtpEncoding {
 }
 
 impl RtpEncoding {
+    // only the formats whose depayloader needs no SDP parameters
     pub fn from_name(name: &str) -> Option<Self> {
-        match name {
-            "H264" => Some(RtpEncoding::H264),
-            "OPUS" => Some(RtpEncoding::Opus),
-            "H265" => Some(RtpEncoding::H265),
-            "VP8" => Some(RtpEncoding::Vp8),
-            "VP9" => Some(RtpEncoding::Vp9),
-            "AV1" => Some(RtpEncoding::Av1),
-            "JPEG" => Some(RtpEncoding::Jpeg),
-            _ => None,
+        Self::from_rtp_caps(RtpPayloadFormat::from_encoding_name(name)?, None, None)
+    }
+
+    // AAC needs the clock rate and the SDP fmtp, KLV has no depayloader here
+    pub fn from_rtp_caps(
+        format: RtpPayloadFormat,
+        clock_rate: Option<u32>,
+        fmtp: Option<&str>,
+    ) -> Option<Self> {
+        Some(match format {
+            RtpPayloadFormat::H264 => RtpEncoding::H264,
+            RtpPayloadFormat::H265 => RtpEncoding::H265,
+            RtpPayloadFormat::Vp8 => RtpEncoding::Vp8,
+            RtpPayloadFormat::Vp9 => RtpEncoding::Vp9,
+            RtpPayloadFormat::Av1 => RtpEncoding::Av1,
+            RtpPayloadFormat::Jpeg => RtpEncoding::Jpeg,
+            RtpPayloadFormat::Opus => RtpEncoding::Opus,
+            RtpPayloadFormat::Mpeg4Generic => {
+                RtpEncoding::Aac(crate::sdp::mpeg4_generic_aac(fmtp?, clock_rate?)?)
+            }
+            RtpPayloadFormat::Mp4aLatm => {
+                RtpEncoding::AacLatm(crate::sdp::mp4a_latm_aac(fmtp?, clock_rate?)?)
+            }
+            _ => return None,
+        })
+    }
+
+    pub fn payload_format(&self) -> RtpPayloadFormat {
+        match self {
+            RtpEncoding::H264 => RtpPayloadFormat::H264,
+            RtpEncoding::Opus => RtpPayloadFormat::Opus,
+            RtpEncoding::H265 => RtpPayloadFormat::H265,
+            RtpEncoding::Vp8 => RtpPayloadFormat::Vp8,
+            RtpEncoding::Vp9 => RtpPayloadFormat::Vp9,
+            RtpEncoding::Av1 => RtpPayloadFormat::Av1,
+            RtpEncoding::Jpeg => RtpPayloadFormat::Jpeg,
+            RtpEncoding::Aac(_) => RtpPayloadFormat::Mpeg4Generic,
+            RtpEncoding::AacLatm(_) => RtpPayloadFormat::Mp4aLatm,
         }
     }
 
     pub fn name(&self) -> &'static str {
+        self.payload_format().encoding_name()
+    }
+
+    // the caps of the access units a depayloader emits, video at a placeholder geometry
+    #[cfg(feature = "udp-ingress")]
+    pub(crate) fn output_caps(&self) -> g2g_core::Caps {
+        if let Some(codec) = self.video_codec() {
+            return crate::typefind::elementary_video_caps(codec);
+        }
         match self {
-            RtpEncoding::H264 => "H264",
-            RtpEncoding::Opus => "OPUS",
-            RtpEncoding::H265 => "H265",
-            RtpEncoding::Vp8 => "VP8",
-            RtpEncoding::Vp9 => "VP9",
-            RtpEncoding::Av1 => "AV1",
-            RtpEncoding::Jpeg => "JPEG",
-            RtpEncoding::Aac(_) => "MPEG4-GENERIC",
-            RtpEncoding::AacLatm(_) => "MP4A-LATM",
+            RtpEncoding::Opus => OPUS_RTP_CAPS,
+            _ => ADTS_AAC_CAPS,
         }
     }
 

@@ -4,7 +4,7 @@
 
 use g2g_core::element::{AsyncElement, OutputSink, PushOutcome};
 use g2g_core::frame::{Frame, FrameTiming, PipelinePacket};
-use g2g_core::G2gError;
+use g2g_core::{Caps, ConfigureOutcome, G2gError};
 
 #[derive(Debug, Default)]
 pub(crate) struct CollectSink {
@@ -20,6 +20,31 @@ impl OutputSink for CollectSink {
         self.packets
             .push(packet_slot.take().expect("poll_push without a packet"));
         core::task::Poll::Ready(Ok(PushOutcome::Accepted))
+    }
+}
+
+// as a graph's sink it records every packet it is handed
+impl AsyncElement for CollectSink {
+    type ProcessFuture<'a>
+        = core::future::Ready<Result<(), G2gError>>
+    where
+        Self: 'a;
+
+    fn intercept_caps(&self, upstream_caps: &Caps) -> Result<Caps, G2gError> {
+        Ok(upstream_caps.clone())
+    }
+
+    fn configure_pipeline(&mut self, _absolute_caps: &Caps) -> Result<ConfigureOutcome, G2gError> {
+        Ok(ConfigureOutcome::Accepted)
+    }
+
+    fn process<'a>(
+        &'a mut self,
+        packet: PipelinePacket,
+        _out: &'a mut dyn OutputSink,
+    ) -> Self::ProcessFuture<'a> {
+        self.packets.push(packet);
+        core::future::ready(Ok(()))
     }
 }
 

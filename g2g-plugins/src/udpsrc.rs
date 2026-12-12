@@ -48,7 +48,7 @@ use g2g_core::{
     PipelinePacket, PropError, PropKind, PropValue, PropertySpec, Rate, VideoCodec,
 };
 
-use crate::bytestream::byte_frame;
+use crate::bytestream::{byte_frame, DeclaredSourceCaps, CAPS_PROPERTY};
 use crate::filesink::io_err;
 use crate::rtpcapturetime::{
     get_capture_time_prop, set_capture_time_prop, ABS_CAPTURE_TIME_ID_PROPERTY, NTP_64_ID_PROPERTY,
@@ -56,21 +56,11 @@ use crate::rtpcapturetime::{
 use crate::rtpdepay::RtpEncoding;
 use crate::rtpjitter::JitterConfig;
 use crate::rtprecv::{RtcpSocket, RtpRecvConfig, RtpSocketOptions, SessionTimeline, TrackTimeline};
-use crate::sdp::{SdpMedia, OPUS_CLOCK_HZ, OPUS_RTPMAP_CHANNELS};
+use crate::sdp::SdpMedia;
 use crate::udprecv::{IdleReport, UdpReceiveConfig, UdpReceiver, MAX_DATAGRAM};
 #[cfg(windows)]
 use crate::udpsocket::set_multicast_loop;
 use crate::udpsocket::{bind_udp_socket, comma_list, unspecified_address, MulticastJoin, UdpBind};
-
-// libopus decodes a mono packet into the stereo the RFC 7587 rtpmap always announces
-fn opus_caps() -> Caps {
-    Caps::Audio {
-        format: AudioFormat::Opus,
-        channels: OPUS_RTPMAP_CHANNELS,
-        sample_rate: OPUS_CLOCK_HZ,
-        channel_layout: g2g_core::ChannelLayout::UNSPECIFIED,
-    }
-}
 
 /// Resolve an `sdp` value: a document starts with its RFC 4566 `v=` version
 /// line, anything else is a path to read it from.
@@ -139,9 +129,9 @@ pub struct UdpSrc {
     rtcp_std_socket: Option<StdUdpSocket>,
     clock_sync: Option<ClockSync>,
     configured: bool,
-    /// Set by `bytestream-format`: each datagram is pushed as it arrived, typed
-    /// with these caps. `None` is RTP mode, the default.
-    bytestream: Option<Caps>,
+    /// Set by `bytestream-format` or `caps`: each datagram is pushed as it
+    /// arrived, typed with these caps. `None` is RTP mode, the default.
+    bytestream: Option<DeclaredSourceCaps>,
     /// Join the group when `bind` names a multicast address.
     auto_multicast: bool,
     udp: UdpReceiveConfig,
@@ -366,7 +356,7 @@ impl UdpSrc {
     /// Receive raw datagrams instead of RTP: each one becomes a `DataFrame` of
     /// `Caps::ByteStream { encoding }`, the `udpsrc ! tsdemux` broadcast case.
     pub fn with_bytestream(mut self, encoding: ByteStreamEncoding) -> Self {
-        self.bytestream = Some(Caps::ByteStream { encoding });
+        self.bytestream = Some(DeclaredSourceCaps::of(Caps::ByteStream { encoding }));
         self
     }
 
@@ -378,10 +368,8 @@ impl UdpSrc {
     }
 
     fn caps(&self) -> Caps {
-        let codec = match &self.recv.encoding {
-            RtpEncoding::Opus => return opus_caps(),
-            RtpEncoding::Aac(_) | RtpEncoding::AacLatm(_) => return crate::rtpdepay::ADTS_AAC_CAPS,
-            video => video.video_codec().expect("only video encodings remain"),
+        let Some(codec) = self.recv.encoding.video_codec() else {
+            return self.recv.encoding.output_caps();
         };
         video_caps(
             codec,
@@ -395,7 +383,7 @@ impl UdpSrc {
     /// selected codec's caps in RTP mode.
     fn output_caps(&self) -> Caps {
         match &self.bytestream {
-            Some(caps) => caps.clone(),
+            Some(declared) => declared.caps().clone(),
             None => self.caps(),
         }
     }
@@ -535,7 +523,7 @@ impl SourceLoop for UdpSrc {
     /// declared caps.
     fn configured_output_caps(&self) -> Option<Caps> {
         match (&self.bytestream, &self.recv.encoding) {
-            (Some(caps), _) => Some(caps.clone()),
+            (Some(declared), _) => Some(declared.caps().clone()),
             (None, RtpEncoding::H264) => None,
             (None, _) => Some(self.caps()),
         }
@@ -621,6 +609,7 @@ impl SourceLoop for UdpSrc {
                 PropKind::Str,
                 "receive raw datagrams in this format instead of depayloading RTP: mpegts | matroska | ogg | flv | mp4 | rtp | srtp | rtcp | srtcp | dtls (unset = RTP, see encoding-name)",
             ),
+            CAPS_PROPERTY,
             PropertySpec::new(
                 "multicast-group",
                 PropKind::Str,
@@ -867,10 +856,12 @@ impl SourceLoop for UdpSrc {
                 Ok(())
             }
             "num-buffers" => crate::numbuffers::set_num_buffers(&mut self.frame_limit, &value),
-            "bytestream-format" => {
-                let text = value.as_str().ok_or(PropError::Type)?;
-                self.bytestream =
-                    Some(crate::filesrc::bytestream_format_caps(text).ok_or(PropError::Value)?);
+            "bytestream-format" | "caps" => {
+                let mut declared = self.bytestream.clone().unwrap_or_default();
+                declared
+                    .set_property(name, &value)
+                    .unwrap_or(Err(PropError::Unknown))?;
+                self.bytestream = Some(declared);
                 Ok(())
             }
             "auto-multicast" => {
@@ -968,13 +959,16 @@ impl SourceLoop for UdpSrc {
             "sdp" => Some(PropValue::Str(self.sdp.clone().unwrap_or_default())),
             "encoding-name" => Some(PropValue::Str(self.recv.encoding.name().into())),
             "num-buffers" => Some(crate::numbuffers::get_num_buffers(self.frame_limit)),
-            "bytestream-format" => Some(PropValue::Str(
+            "bytestream-format" => Some(
                 self.bytestream
                     .as_ref()
-                    .and_then(crate::filesrc::bytestream_format_name)
-                    .unwrap_or_default()
-                    .into(),
-            )),
+                    .and_then(|declared| declared.get_property(name))
+                    .unwrap_or_else(|| PropValue::Str(String::new())),
+            ),
+            "caps" => self
+                .bytestream
+                .as_ref()
+                .and_then(|declared| declared.get_property(name)),
             "auto-multicast" => Some(PropValue::Bool(self.auto_multicast)),
             "current-port" => Some(PropValue::Uint(self.local_port().unwrap_or(0) as u64)),
             "buffer-size" => Some(PropValue::Uint(u64::from(self.receive_buffer_size))),
@@ -1101,7 +1095,10 @@ impl PadTemplates for UdpSrc {
             .filter_map(RtpEncoding::video_codec)
             .map(|codec| video_caps(codec, Dim::Any, Dim::Any, Rate::Any))
             .collect();
-        alternatives.extend([opus_caps(), crate::rtpdepay::ADTS_AAC_CAPS]);
+        alternatives.extend([
+            crate::rtpdepay::OPUS_RTP_CAPS,
+            crate::rtpdepay::ADTS_AAC_CAPS,
+        ]);
         alternatives.extend(crate::bytestream::carried_bytestream_caps());
         alloc::vec::Vec::from([PadTemplate::source(CapsSet::from_alternatives(
             alternatives,

@@ -249,10 +249,10 @@ g2g-inspect videoconvert         # one element's properties + pad templates
 ```
 
 Common mappings: `jpegenc`/`jpegdec` → `mjpegenc`/`mjpegdec`; `souphttpsrc` →
-`httpsrc`; `rtph264depay` → built into `udpsrc`/`rtspsrc`, with its
-`wait-for-keyframe` and `request-keyframe` on `udpsrc` and `rtspserversrc`,
-both on by default where gst's are off; `rtpopusdepay` → `udpsrc
-encoding-name=OPUS`. RIST keeps its gst
+`httpsrc`; `udpsrc caps="application/x-rtp,..." ! rtph264depay` works as in
+gst, and `udpsrc encoding-name=H264` depayloads inside the source with a jitter
+buffer, RTCP and NACK, its `wait-for-keyframe` and `request-keyframe` on by
+default where gst's are off. RIST keeps its gst
 names but drops the MPEG-TS payloader around it: `mpegtsmux ! rtpmp2tpay !
 ristsink` is `mpegtsmux ! ristsink`, and `ristsrc ! rtpmp2tdepay ! tsdemux` is
 `ristsrc ! tsdemux` (Simple Profile only: no bonding, no header extension, no
@@ -301,7 +301,7 @@ Whole plugins answer by family rather than name:
 
 | gst names | g2g |
 | :--- | :--- |
-| `rtp*pay` / `rtp*depay` | `rtph264pay`, `rtph265pay`, `rtpopuspay` and `rtpmp4gpay` are elements, linked to `udpsink` as in gst. Depayloading is inside `udpsrc` (and `rtspsrc`), which takes `encoding-name=OPUS` (or an `sdp` with an opus rtpmap) where gst writes `caps="application/x-rtp,encoding-name=OPUS" ! rtpopusdepay`. `rtspclientsink` and `webrtcsink` payload inside the transport |
+| `rtp*pay` / `rtp*depay` | `rtph264pay`, `rtph265pay`, `rtpopuspay` and `rtpmp4gpay` are elements, linked to `udpsink` as in gst. `rtph264depay`, `rtph265depay`, `rtpopusdepay`, `rtpmp4gdepay`, `rtpmp4adepay`, `rtpvp8depay`, `rtpvp9depay`, `rtpav1depay` and `rtpjpegdepay` follow `udpsrc caps="application/x-rtp,..."` as in gst, with no jitter buffer. `udpsrc encoding-name=...` (or an `sdp`) depayloads inside the source behind a jitter buffer, RTCP and NACK. `rtspsrc`, `rtspclientsink` and `webrtcsink` payload and depayload inside the transport |
 | `rtpbin`, `rtpsession`, `rtpjitterbuffer`, `rtprtx*`, `rtpulpfec*`, `rtpst2022-1-fec*` | `udpsrc` properties (`jitter-latency`, `jitter-depth`, `rtcp-rr-interval`, `nack`, `rtx-payload-type`, `fec-payload-type`, `flexfec-payload-type`) and `udpsink` properties (`rtcp-sr-interval`, `retransmit`, `fec-columns`, `fec-rows`) |
 | `gl*` | no OpenGL elements; `wgpusink`, `wgpucompositor`, `dmabuftowgpu` / `wgputodmabuf` |
 | `cuda*` | `nvdec` / `nvenc`, and `localcudasrc` / `localcudasink` for cross-process CUDA memory |

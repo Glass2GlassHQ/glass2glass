@@ -418,7 +418,7 @@ const UNSUPPORTED_AU_HEADER_FIELDS: [&str; 5] = [
 
 // `None` for a mode other than AAC-hbr / AAC-lbr, an AU header field past size and index, or a
 // config ADTS cannot carry
-fn mpeg4_generic_aac(fmtp: &str, clock_rate_hz: u32) -> Option<Mpeg4GenericAac> {
+pub(crate) fn mpeg4_generic_aac(fmtp: &str, clock_rate_hz: u32) -> Option<Mpeg4GenericAac> {
     const AAC_MODES: [&str; 2] = ["AAC-hbr", "AAC-lbr"];
     const MAX_FIELD_BITS: u32 = 16;
     let mode = fmtp_param(fmtp, "mode")?;
@@ -466,7 +466,7 @@ fn aac_ticks_per_access_unit(audio_specific_config: &[u8], clock_rate_hz: u32) -
 const MP4A_LATM: &str = "MP4A-LATM";
 
 // RFC 6416 7.1: `cpresent` defaults to 1, the StreamMuxConfig in band, which the depayloader does not read
-fn mp4a_latm_aac(fmtp: &str, clock_rate_hz: u32) -> Option<Mp4aLatmAac> {
+pub(crate) fn mp4a_latm_aac(fmtp: &str, clock_rate_hz: u32) -> Option<Mp4aLatmAac> {
     if fmtp_param(fmtp, "cpresent")? != "0" {
         return None;
     }

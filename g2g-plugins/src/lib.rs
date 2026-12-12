@@ -1169,6 +1169,9 @@ pub mod rtspclient;
 // reconnect policy and backoff shared by the RTSP and WHIP elements
 #[cfg(any(feature = "rtsp", feature = "rtsp-client-sink", feature = "webrtc"))]
 mod reconnect;
+// rtph264depay, rtpopusdepay and the other RTP depayloaders
+#[cfg(feature = "udp-ingress")]
+pub mod rtpdepayloader;
 // rtph264pay, rtph265pay, rtpopuspay and rtpmp4gpay
 #[cfg(feature = "udp-egress")]
 pub mod rtppayloader;

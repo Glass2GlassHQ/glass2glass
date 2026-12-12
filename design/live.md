@@ -808,6 +808,19 @@ frame apart on the RTP clock, then ADTS-frames each as the RFC 3640 path does.
 A sequence gap drops the element in flight. The StreamMuxConfig in band
 (`cpresent=1`, the RFC default) is refused.
 
+`RtpDepayloaderElement` (`rtpdepayloader.rs`, `udp-ingress` feature) is the
+standalone depayloader, registered as `rtph264depay`, `rtph265depay`,
+`rtpopusdepay`, `rtpmp4gdepay`, `rtpmp4adepay`, `rtpvp8depay`, `rtpvp9depay`,
+`rtpav1depay` and `rtpjpegdepay`, with gst-plugins-rs `*depay2` names as aliases.
+It takes `Caps::Rtp` and runs the same `RtpDepayloader` as `udpsrc`, the
+encoding coming from `RtpEncoding::from_rtp_caps`. The AAC formats need the
+clock rate and `fmtp` in the caps, so they follow a payloader rather than a
+gst caps string, which carries no `fmtp`. `udpsrc caps=application/x-rtp,...`
+pushes each datagram as it arrives, so this path has no jitter buffer, RTCP or
+NACK. Those stay in `udpsrc`'s RTP mode, since the runner ticks only fan-in
+elements on a deadline and a one-in one-out element cannot release held
+packets on time.
+
 ### Socket reads
 
 `UdpReceiver` (`udprecv.rs`) reads the socket for `udpsrc` and the RTP ingest

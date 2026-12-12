@@ -28,6 +28,17 @@ fn nals(mut data: &[u8]) -> Vec<Vec<u8>> {
     out
 }
 
+// the NAL units without their start codes, which differ in length between muxers
+pub(crate) fn nal_payloads(data: &[u8]) -> Vec<Vec<u8>> {
+    nals(data)
+        .into_iter()
+        .map(|nal| {
+            let start_code = if nal.starts_with(&[0, 0, 0, 1]) { 4 } else { 3 };
+            nal[start_code..].to_vec()
+        })
+        .collect()
+}
+
 /// Group NALs into access units: a VCL NAL (type 1..=5) closes the AU it ends, so
 /// SPS/PPS attach to the following IDR and each coded picture is its own AU.
 pub(crate) fn access_units(data: &[u8]) -> Vec<Vec<u8>> {

@@ -3037,6 +3037,12 @@ fn register_aliases(reg: &mut Registry) {
     // gst-plugins-rs names its Rust payloaders with a 2
     reg.register_alias("rtpopuspay2", &["rtpopuspay"]);
     reg.register_alias("rtpmp4gpay2", &["rtpmp4gpay"]);
+    reg.register_alias("rtpopusdepay2", &["rtpopusdepay"]);
+    reg.register_alias("rtpmp4gdepay2", &["rtpmp4gdepay"]);
+    reg.register_alias("rtpmp4adepay2", &["rtpmp4adepay"]);
+    reg.register_alias("rtpvp8depay2", &["rtpvp8depay"]);
+    reg.register_alias("rtpvp9depay2", &["rtpvp9depay"]);
+    reg.register_alias("rtpjpegdepay2", &["rtpjpegdepay"]);
     reg.register_alias("multiudpsink2", &["udpsink"]);
     // gst's macOS audio element names.
     reg.register_alias("osxaudiosink", &["coreaudiosink", "fakesink"]);
@@ -3244,6 +3250,21 @@ pub static FEATURE_GATED_ELEMENTS: &[FeatureGatedElement] = &{
         "rtpmp4gpay" => "udp-egress";
         "rtpopuspay2" => "udp-egress";
         "rtpmp4gpay2" => "udp-egress";
+        "rtph264depay" => "udp-ingress";
+        "rtph265depay" => "udp-ingress";
+        "rtpopusdepay" => "udp-ingress";
+        "rtpmp4gdepay" => "udp-ingress";
+        "rtpmp4adepay" => "udp-ingress";
+        "rtpvp8depay" => "udp-ingress";
+        "rtpvp9depay" => "udp-ingress";
+        "rtpav1depay" => "udp-ingress";
+        "rtpjpegdepay" => "udp-ingress";
+        "rtpopusdepay2" => "udp-ingress";
+        "rtpmp4gdepay2" => "udp-ingress";
+        "rtpmp4adepay2" => "udp-ingress";
+        "rtpvp8depay2" => "udp-ingress";
+        "rtpvp9depay2" => "udp-ingress";
+        "rtpjpegdepay2" => "udp-ingress";
         "multiudpsink2" => "udp-egress";
         "cotsink" => "udp-egress";
         "rtspserversink" => "rtsp-server";
@@ -3756,6 +3777,48 @@ fn register_feature_gated(reg: &mut Registry) {
         ];
         for (name, codec, build) in payloaders {
             reg.register_launch(LaunchFactory::new(name, codec.pad_templates(), build));
+        }
+    }
+    #[cfg(feature = "udp-ingress")]
+    {
+        use crate::rtpdepayloader::{depayloader_pad_templates, RtpDepayloaderElement};
+        use g2g_core::RtpPayloadFormat;
+        type Build = fn() -> Box<dyn DynAsyncElement>;
+        let depayloaders: [(&str, RtpPayloadFormat, Build); 9] = [
+            ("rtph264depay", RtpPayloadFormat::H264, || {
+                Box::new(RtpDepayloaderElement::new(RtpPayloadFormat::H264))
+            }),
+            ("rtph265depay", RtpPayloadFormat::H265, || {
+                Box::new(RtpDepayloaderElement::new(RtpPayloadFormat::H265))
+            }),
+            ("rtpopusdepay", RtpPayloadFormat::Opus, || {
+                Box::new(RtpDepayloaderElement::new(RtpPayloadFormat::Opus))
+            }),
+            ("rtpmp4gdepay", RtpPayloadFormat::Mpeg4Generic, || {
+                Box::new(RtpDepayloaderElement::new(RtpPayloadFormat::Mpeg4Generic))
+            }),
+            ("rtpmp4adepay", RtpPayloadFormat::Mp4aLatm, || {
+                Box::new(RtpDepayloaderElement::new(RtpPayloadFormat::Mp4aLatm))
+            }),
+            ("rtpvp8depay", RtpPayloadFormat::Vp8, || {
+                Box::new(RtpDepayloaderElement::new(RtpPayloadFormat::Vp8))
+            }),
+            ("rtpvp9depay", RtpPayloadFormat::Vp9, || {
+                Box::new(RtpDepayloaderElement::new(RtpPayloadFormat::Vp9))
+            }),
+            ("rtpav1depay", RtpPayloadFormat::Av1, || {
+                Box::new(RtpDepayloaderElement::new(RtpPayloadFormat::Av1))
+            }),
+            ("rtpjpegdepay", RtpPayloadFormat::Jpeg, || {
+                Box::new(RtpDepayloaderElement::new(RtpPayloadFormat::Jpeg))
+            }),
+        ];
+        for (name, format, build) in depayloaders {
+            reg.register_launch(LaunchFactory::new(
+                name,
+                depayloader_pad_templates(format),
+                build,
+            ));
         }
     }
     #[cfg(feature = "gamestream")]

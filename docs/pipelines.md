@@ -291,8 +291,9 @@ Features: `udp-ingress ffmpeg wayland-sink`.
 The plain RTP audio that SFU forwarders (Janus `rtp_forward`, mediasoup
 `PlainTransport`) and SIP peers send. `rtpopuspay` payloads Opus at the 48 kHz
 RTP clock (RFC 7587), and `udpsrc` depayloads it when given `encoding-name=OPUS`
-or an SDP with an `opus/48000/2` rtpmap. Both interoperate with gst's
-`rtpopuspay` / `rtpopusdepay`.
+or an SDP with an `opus/48000/2` rtpmap. `udpsrc caps="application/x-rtp,..." !
+rtpopusdepay` also works, as in gst, without the jitter buffer. Both interoperate
+with gst's `rtpopuspay` / `rtpopusdepay`.
 
 ```sh
 # receiver

@@ -99,11 +99,6 @@ static GST_MAP: &[(&str, GstEquivalent)] = &[
     // appsrc / appsink are registered elements, so gst_equivalent resolves them
     // to Available before this table; no row is needed (and an Unsupported one
     // would contradict reality).
-    ("rtph264depay", GstEquivalent::Unsupported("RTP depayloading is built into `udpsrc` / `rtspsrc`")),
-    ("rtpopusdepay", GstEquivalent::Unsupported(
-        "Opus RTP depayloading is built into `udpsrc`: set `encoding-name=OPUS`, or an `sdp` with an \
-         opus rtpmap, and link it to `opusdec` directly",
-    )),
     ("intervideosink", GstEquivalent::Unsupported(INTER_HINT)),
     ("intervideosrc", GstEquivalent::Unsupported(INTER_HINT)),
     ("interaudiosink", GstEquivalent::Unsupported(INTER_HINT)),
@@ -355,8 +350,8 @@ static GST_FAMILY_MAP: &[(&str, &str, GstEquivalent)] = &[
         "rtp",
         "depay",
         GstEquivalent::Unsupported(
-            "RTP depayloading is built into `udpsrc`, `rtspsrc` and `webrtcsrc`; \
-         drop the depayloader and read from the transport directly",
+            "g2g depayloads H.264, H.265, Opus, AAC, VP8, VP9, AV1 and JPEG with `rtph264depay` \
+         and its siblings; `udpsrc`, `rtspsrc` and `webrtcsrc` also depayload inside the transport",
         ),
     ),
     (
@@ -1402,21 +1397,12 @@ mod tests {
     #[test]
     fn an_exact_row_beats_a_family_rule() {
         let reg = default_registry();
-        // Both the `rtph264depay` row and the rtp depay family would answer;
+        // Both the `rtpmp2tpay` row and the rtp pay family would answer;
         // the row's wording is the one that must come out.
-        let GstEquivalent::Unsupported(hint) = gst_equivalent(&reg, "rtph264depay") else {
-            panic!("rtph264depay has an exact row");
+        let GstEquivalent::Unsupported(hint) = gst_equivalent(&reg, "rtpmp2tpay") else {
+            panic!("rtpmp2tpay has an exact row");
         };
-        assert_eq!(hint, "RTP depayloading is built into `udpsrc` / `rtspsrc`");
-    }
-
-    #[test]
-    fn opus_depayloader_points_at_udpsrc() {
-        let reg = default_registry();
-        let GstEquivalent::Unsupported(depay) = gst_equivalent(&reg, "rtpopusdepay") else {
-            panic!("rtpopusdepay has an exact row");
-        };
-        assert!(depay.contains("encoding-name=OPUS"), "{depay}");
+        assert!(hint.contains("ristsink"), "{hint}");
     }
 
     #[test]

@@ -9,7 +9,7 @@ use g2g_plugins::rtppayloader::{PayloadedCodec, RtpPayloader};
 use g2g_plugins::udpsink::UdpSink;
 
 #[path = "collect_sink.rs"]
-mod collect_sink;
+pub(crate) mod collect_sink;
 
 use collect_sink::CollectSink;
 

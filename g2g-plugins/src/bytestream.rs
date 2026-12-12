@@ -9,7 +9,11 @@
 use alloc::vec::Vec;
 
 use g2g_core::{ByteStreamEncoding, Caps};
-#[cfg(any(feature = "tcp", all(target_os = "linux", feature = "shm")))]
+#[cfg(any(
+    feature = "tcp",
+    feature = "udp-ingress",
+    all(target_os = "linux", feature = "shm")
+))]
 use g2g_core::{PropError, PropKind, PropValue, PropertySpec};
 
 #[cfg(any(feature = "tcp", all(target_os = "linux", feature = "shm")))]
@@ -20,14 +24,22 @@ pub(crate) const BYTESTREAM_FORMAT_PROPERTY: PropertySpec = PropertySpec::new(
 )
 .with_default("mpegts");
 
-#[cfg(any(feature = "tcp", all(target_os = "linux", feature = "shm")))]
+#[cfg(any(
+    feature = "tcp",
+    feature = "udp-ingress",
+    all(target_os = "linux", feature = "shm")
+))]
 pub(crate) const CAPS_PROPERTY: PropertySpec = PropertySpec::new(
     "caps",
     PropKind::Str,
     "caps to declare instead, gst-launch syntax: e.g. video/x-raw,format=I420,width=320,height=240",
 );
 
-#[cfg(any(feature = "tcp", all(target_os = "linux", feature = "shm")))]
+#[cfg(any(
+    feature = "tcp",
+    feature = "udp-ingress",
+    all(target_os = "linux", feature = "shm")
+))]
 #[derive(Debug, Clone)]
 pub(crate) struct DeclaredSourceCaps {
     caps: Caps,
@@ -35,7 +47,11 @@ pub(crate) struct DeclaredSourceCaps {
     caps_text: Option<alloc::string::String>,
 }
 
-#[cfg(any(feature = "tcp", all(target_os = "linux", feature = "shm")))]
+#[cfg(any(
+    feature = "tcp",
+    feature = "udp-ingress",
+    all(target_os = "linux", feature = "shm")
+))]
 impl Default for DeclaredSourceCaps {
     fn default() -> Self {
         Self::of(Caps::ByteStream {
@@ -44,7 +60,11 @@ impl Default for DeclaredSourceCaps {
     }
 }
 
-#[cfg(any(feature = "tcp", all(target_os = "linux", feature = "shm")))]
+#[cfg(any(
+    feature = "tcp",
+    feature = "udp-ingress",
+    all(target_os = "linux", feature = "shm")
+))]
 impl DeclaredSourceCaps {
     pub(crate) fn of(caps: Caps) -> Self {
         Self {

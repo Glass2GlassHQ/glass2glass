@@ -17,7 +17,7 @@ use g2g_core::runtime::{
 };
 use g2g_core::{
     AsyncElement, AudioFormat, Caps, ConfigureOutcome, G2gError, OutputSink, PipelineClock,
-    PipelinePacket, PropValue,
+    PipelinePacket, PropValue, RtpPayloadFormat,
 };
 
 use g2g_plugins::audiotestsrc::AudioTestSrc;
@@ -25,6 +25,7 @@ use g2g_plugins::opusenc::{OpusEnc, OpusFrameSize};
 use g2g_plugins::opusparse::OPUS_RATE_HZ;
 use g2g_plugins::registry::default_registry;
 use g2g_plugins::rtpdepay::RtpEncoding;
+use g2g_plugins::rtpdepayloader::RtpDepayloaderElement;
 use g2g_plugins::rtppay::RtpOpusPacketizer;
 use g2g_plugins::rtppayloader::{PayloadedCodec, RtpPayloader};
 use g2g_plugins::sdp::{OPUS_CLOCK_HZ, OPUS_RTPMAP_CHANNELS};
@@ -358,15 +359,9 @@ fn wait_for(mut child: Child) -> std::process::Output {
     }
 }
 
-#[tokio::test]
-async fn gst_rtpopuspay_feeds_opus_udpsrc() {
-    if !have_gstreamer_elements(&["audiotestsrc", "opusenc", "rtpopuspay", "udpsink"]) {
-        eprintln!("gst-launch-1.0 with opusenc / rtpopuspay is not present; skipping");
-        return;
-    }
+fn spawn_gst_opus_sender(port: u16) -> Child {
     let frame = OpusFrameSize::default();
-    let (source, port) = bound_opus_source(GST_PACKETS);
-    let peer = Command::new("gst-launch-1.0")
+    Command::new("gst-launch-1.0")
         .arg("-q")
         .args(["audiotestsrc", &format!("num-buffers={GST_PACKETS}")])
         .arg(format!("samplesperbuffer={}", frame.samples()))
@@ -381,18 +376,17 @@ async fn gst_rtpopuspay_feeds_opus_udpsrc() {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .expect("gst-launch-1.0 is on PATH");
+        .expect("gst-launch-1.0 is on PATH")
+}
 
-    let received = tokio::time::timeout(PEER_DEADLINE, receive(source))
-        .await
-        .expect("the receiver finishes");
+fn assert_gst_opus_stream(received: &Recorder, peer: Child) {
+    let frame = OpusFrameSize::default();
     let output = wait_for(peer);
     assert!(
         output.status.success(),
         "gst sender failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-
     assert_eq!(received.frames.len() as u64, GST_PACKETS);
     assert_eq!(received.caps.first(), Some(&opus_caps()));
     assert!(received
@@ -407,6 +401,59 @@ async fn gst_rtpopuspay_feeds_opus_udpsrc() {
         pts[1]
     );
     assert_even_spacing(&pts[1..], frame.nanos());
+}
+
+#[tokio::test]
+async fn gst_rtpopuspay_feeds_opus_udpsrc() {
+    if !have_gstreamer_elements(&["audiotestsrc", "opusenc", "rtpopuspay", "udpsink"]) {
+        eprintln!("gst-launch-1.0 with opusenc / rtpopuspay is not present; skipping");
+        return;
+    }
+    let (source, port) = bound_opus_source(GST_PACKETS);
+    let peer = spawn_gst_opus_sender(port);
+    let received = tokio::time::timeout(PEER_DEADLINE, receive(source))
+        .await
+        .expect("the receiver finishes");
+    assert_gst_opus_stream(&received, peer);
+}
+
+// gst `udpsrc caps=application/x-rtp,... ! rtpopusdepay`, the depayloader standing alone
+#[tokio::test]
+async fn gst_rtpopuspay_feeds_udpsrc_into_rtpopusdepay() {
+    if !have_gstreamer_elements(&["audiotestsrc", "opusenc", "rtpopuspay", "udpsink"]) {
+        eprintln!("gst-launch-1.0 with opusenc / rtpopuspay is not present; skipping");
+        return;
+    }
+    let socket = StdUdpSocket::bind("127.0.0.1:0").expect("bind a receiver");
+    let mut source = UdpSrc::from_socket(socket)
+        .expect("adopt the socket")
+        .with_frame_limit(GST_PACKETS);
+    source
+        .set_property(
+            "caps",
+            PropValue::Str(format!(
+                "application/x-rtp,media=audio,encoding-name=OPUS,clock-rate={OPUS_CLOCK_HZ},payload={PAYLOAD_TYPE}"
+            )),
+        )
+        .expect("udpsrc takes RTP caps");
+    let port = source.local_port().expect("the bound port");
+    let peer = spawn_gst_opus_sender(port);
+    let mut depayloader = RtpDepayloaderElement::new(RtpPayloadFormat::Opus);
+    let mut received = Recorder::default();
+    tokio::time::timeout(
+        PEER_DEADLINE,
+        run_source_transform_sink(
+            &mut source,
+            &mut depayloader,
+            &mut received,
+            &ZeroClock,
+            LatencyProfile::Live.link_capacity(),
+        ),
+    )
+    .await
+    .expect("the receiver finishes")
+    .expect("the receive pipeline runs");
+    assert_gst_opus_stream(&received, peer);
 }
 
 // `fakesink silent=false` prints this once per buffer under `gst-launch-1.0 -v`
