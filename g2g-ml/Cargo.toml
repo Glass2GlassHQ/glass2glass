@@ -108,15 +108,15 @@ ort-hip-wgpu = ["migraphx", "dmabuf-wgpu", "ort-hip"]
 # OpenVINO execution provider (Intel CPU / iGPU / NPU). The stock ONNX Runtime
 # download builds but does not carry it, so a named provider fails loud until
 # `ort` links an OpenVINO-enabled ONNX Runtime build (ORT_LIB_LOCATION).
-openvino = ["ort", "ort/openvino"]
+openvino = ["ort", "ort/openvino", "ort/lax-feature-matching"]
 # ROCm execution provider (AMD GPU). `ort` ships no prebuilt ROCm binaries and
-# falls back to the stock download with a build warning, so like `openvino` a
+# falls back to the stock download, so like `openvino` a
 # named provider fails loud until `ort` links a ROCm ONNX Runtime build.
-rocm = ["ort", "ort/rocm"]
+rocm = ["ort", "ort/rocm", "ort/lax-feature-matching"]
 # MIGraphX execution provider (AMD's graph compiler on ROCm). Like `openvino`:
 # builds against the stock download, registers only on a MIGraphX-enabled
 # ONNX Runtime build.
-migraphx = ["ort", "ort/migraphx"]
+migraphx = ["ort", "ort/migraphx", "ort/lax-feature-matching"]
 # NNAPI execution provider (Android NPU / GPU / DSP via the system
 # NeuralNetworks API). Android-target only: it links the Android ONNX Runtime
 # build's NNAPI symbol, which a host ORT does not carry (unlike `cuda`, the
