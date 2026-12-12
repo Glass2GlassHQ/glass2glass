@@ -162,6 +162,9 @@ ORT_LIB_LOCATION=/usr/lib64 ORT_PREFER_DYNAMIC_LINK=1 \
 cargo test -p g2g-ml --features ort,directml,winml --test ort_inference --test ort_execution_providers --no-run
 cp <package>/runtimes/win-x64/native/*.dll "$CARGO_TARGET_DIR/debug/deps/"
 cargo test -p g2g-ml --features ort,directml,winml --test ort_inference --test ort_execution_providers -- --nocapture
+# wgpupreprocess's D3D12 tensor and d3d12videodec's textures read by TensorRT-RTX,
+# with the same DLLs copied first:
+cargo test -p g2g-ml --features ort,ort-winml-wgpu --test ort_wgpu_tensor --test m2734_d3d12_decode_ortinfer
 
 # Pure-Rust Burn over wgpu (any Vulkan/Metal/DX12 adapter):
 cargo test -p g2g-ml --features burn --test burn_inference -- --nocapture

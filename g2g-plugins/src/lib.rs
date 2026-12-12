@@ -1911,6 +1911,8 @@ mod dxva;
     )
 ))]
 mod texturepool;
+#[cfg(all(target_os = "windows", feature = "d3d12-decode"))]
+pub mod wgpud3d12;
 
 // WASAPI render sink: plays PCM on the selected audio endpoint (shared mode).
 // Windows-only; the audible-output end of the M25 audio path.

@@ -84,6 +84,10 @@ directml = ["ort", "ort/directml"]
 # vendor providers Windows ML's catalog downloads on first use (nvtensorrtrtx,
 # amdgpu, openvino, qnn, vitisai, webgpu). Those need Windows 11 24H2.
 winml = ["ort", "ort/load-dynamic", "dep:libloading"]
+# wgpupreprocess's GPU tensor read by ortinfer on Windows with no copy: the pool buffers
+# are shared D3D12 buffers that ONNX Runtime imports, for providers that support it
+# (nvtensorrtrtx).
+ort-winml-wgpu = ["winml", "wgpu", "dep:g2g-plugins", "g2g-plugins/d3d12-decode"]
 # CUDA execution provider (NVIDIA GPU, Linux/Windows). Downloads a CUDA-enabled
 # ONNX Runtime build; registration is best-effort and falls back to CPU at
 # runtime when no CUDA device/runtime is present, like the directml EP. NOT

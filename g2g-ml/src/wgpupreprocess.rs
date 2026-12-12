@@ -579,6 +579,13 @@ fn new_tensor_slot(
                 .with_export_fd(Arc::new(fd)),
         );
     }
+    #[cfg(all(windows, feature = "ort-winml-wgpu"))]
+    if g2g_plugins::wgpud3d12::d3d12_backend(device) {
+        let (buffer, handle) = g2g_plugins::wgpud3d12::create_shared_buffer(device, len as u64)?;
+        let mut owner = WgpuBufferOwner::new(device.clone(), queue.clone(), buffer, len);
+        owner.shared_handle = Some(Arc::new(handle));
+        return Ok(owner);
+    }
     let buffer = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("preprocess-tensor"),
         size: len as u64,
@@ -1308,6 +1315,8 @@ pub struct WgpuBufferOwner {
     staging: Arc<ReadbackStaging>,
     #[cfg(all(target_os = "linux", feature = "dmabuf-wgpu"))]
     export_fd: Option<Arc<std::os::fd::OwnedFd>>,
+    #[cfg(all(windows, feature = "ort-winml-wgpu"))]
+    shared_handle: Option<Arc<std::os::windows::io::OwnedHandle>>,
 }
 
 impl WgpuBufferOwner {
@@ -1323,6 +1332,8 @@ impl WgpuBufferOwner {
             staging: Arc::default(),
             #[cfg(all(target_os = "linux", feature = "dmabuf-wgpu"))]
             export_fd: None,
+            #[cfg(all(windows, feature = "ort-winml-wgpu"))]
+            shared_handle: None,
         }
     }
 
@@ -1344,6 +1355,11 @@ impl WgpuBufferOwner {
     ))]
     pub(crate) fn export_fd(&self) -> Option<&Arc<std::os::fd::OwnedFd>> {
         self.export_fd.as_ref()
+    }
+
+    #[cfg(all(windows, feature = "ort-winml-wgpu"))]
+    pub(crate) fn shared_handle(&self) -> Option<&Arc<std::os::windows::io::OwnedHandle>> {
+        self.shared_handle.as_ref()
     }
 
     /// The backing GPU buffer, for a downstream GPU consumer to bind directly.
@@ -1618,7 +1634,15 @@ async fn build_gpu(
         .unpadded_frame_bytes(width, height)
         .ok_or(G2gError::CapsMismatch)? as usize;
 
+    #[cfg(not(all(windows, feature = "ort-winml-wgpu")))]
     let instance = wgpu::Instance::default();
+    #[cfg(all(windows, feature = "ort-winml-wgpu"))]
+    let instance = {
+        // wgpu picks Vulkan on Windows by default, and onnx runtime imports only D3D12 buffers
+        let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+        descriptor.backends = wgpu::Backends::DX12;
+        wgpu::Instance::new(descriptor)
+    };
     let adapter = instance
         .request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,

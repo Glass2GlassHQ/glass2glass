@@ -79,9 +79,16 @@ pub struct OrtModel {
     wgpu_imports: wgpu_input::WgpuTensorImports,
     #[cfg(all(target_os = "linux", feature = "ort-hip"))]
     hip_device: Option<std::sync::Arc<g2g_plugins::hip::HipDevice>>,
-    #[cfg(all(
-        target_os = "linux",
-        any(feature = "ort-cuda-wgpu", feature = "ort-hip")
+    #[cfg(all(windows, feature = "ort-winml-wgpu"))]
+    d3d12_imports: d3d12_input::D3d12TensorImports,
+    #[cfg(all(windows, feature = "ort-winml-wgpu"))]
+    provider: ExecutionProvider,
+    #[cfg(any(
+        all(
+            target_os = "linux",
+            any(feature = "ort-cuda-wgpu", feature = "ort-hip")
+        ),
+        all(windows, feature = "ort-winml-wgpu")
     ))]
     device_ordinal: i32,
 }
@@ -306,12 +313,20 @@ impl InferenceBackend for OrtBackend {
             .register(session_builder()?, self.device_ordinal())?;
         let session = builder.commit_from_file(path).map_err(ort_err)?;
         let model = OrtModel::load(session)?;
-        #[cfg(all(
-            target_os = "linux",
-            any(feature = "ort-cuda-wgpu", feature = "ort-hip")
+        #[cfg(any(
+            all(
+                target_os = "linux",
+                any(feature = "ort-cuda-wgpu", feature = "ort-hip")
+            ),
+            all(windows, feature = "ort-winml-wgpu")
         ))]
         let model = OrtModel {
             device_ordinal: self.device_ordinal(),
+            ..model
+        };
+        #[cfg(all(windows, feature = "ort-winml-wgpu"))]
+        let model = OrtModel {
+            provider: self.provider,
             ..model
         };
         Ok(model)
@@ -585,9 +600,16 @@ impl OrtModel {
             wgpu_imports: Default::default(),
             #[cfg(all(target_os = "linux", feature = "ort-hip"))]
             hip_device: None,
-            #[cfg(all(
-                target_os = "linux",
-                any(feature = "ort-cuda-wgpu", feature = "ort-hip")
+            #[cfg(all(windows, feature = "ort-winml-wgpu"))]
+            d3d12_imports: Default::default(),
+            #[cfg(all(windows, feature = "ort-winml-wgpu"))]
+            provider: ExecutionProvider::Cpu,
+            #[cfg(any(
+                all(
+                    target_os = "linux",
+                    any(feature = "ort-cuda-wgpu", feature = "ort-hip")
+                ),
+                all(windows, feature = "ort-winml-wgpu")
             ))]
             device_ordinal: DEFAULT_DEVICE_ORDINAL,
         })
@@ -663,6 +685,37 @@ impl LoadedModel for OrtModel {
         let (device_pointer, memory_device) =
             wgpu_input::stage(&mut self.wgpu_imports, tensor, len, self.device_ordinal)?;
         self.run_device_f32(device_pointer, memory_device)
+    }
+
+    #[cfg(all(windows, feature = "ort-winml-wgpu"))]
+    fn run_wgpu_f32(
+        &mut self,
+        tensor: &g2g_core::memory::OwnedWgpuBuffer,
+    ) -> Result<Vec<ModelOutput>, G2gError> {
+        let ExecutionProvider::Catalog(provider) = self.provider else {
+            g2g_core::g2g_error!(
+                g2g_core::log::Target::category("OrtInference"),
+                "execution-provider={} cannot read a wgpu tensor, nvtensorrtrtx can",
+                self.provider.name()
+            );
+            return Err(G2gError::UnsupportedDomain);
+        };
+        let device = catalog_device(provider, self.device_ordinal)?;
+        let shape = [
+            1,
+            3,
+            i64::from(self.geometry.height),
+            i64::from(self.geometry.width),
+        ];
+        let input = d3d12_input::stage(
+            &mut self.d3d12_imports,
+            tensor,
+            shape,
+            &device,
+            provider.launch_name,
+        )?;
+        let name = self.input_name.clone();
+        self.run(::ort::inputs![name => input])
     }
 
     #[cfg(all(target_os = "linux", feature = "ort-hip"))]
@@ -852,20 +905,22 @@ static REGISTERED_CATALOG_PROVIDERS: std::sync::Mutex<Vec<&'static str>> =
     std::sync::Mutex::new(Vec::new());
 
 #[cfg(all(windows, feature = "winml"))]
+fn catalog_error(provider: crate::winml::CatalogProvider, message: String) -> G2gError {
+    g2g_core::g2g_error!(
+        g2g_core::log::Target::category("OrtInference"),
+        "{} execution provider could not be enabled: {message}",
+        provider.launch_name
+    );
+    G2gError::Hardware(HardwareError::Other)
+}
+
+#[cfg(all(windows, feature = "winml"))]
 fn register_catalog_provider(
     builder: SessionBuilder,
     provider: crate::winml::CatalogProvider,
     device_ordinal: i32,
 ) -> Result<SessionBuilder, G2gError> {
     let environment = ort_environment()?;
-    let catalog_error = |message: String| {
-        g2g_core::g2g_error!(
-            g2g_core::log::Target::category("OrtInference"),
-            "{} execution provider could not be enabled: {message}",
-            provider.launch_name
-        );
-        G2gError::Hardware(HardwareError::Other)
-    };
     {
         let mut registered = REGISTERED_CATALOG_PROVIDERS
             .lock()
@@ -874,19 +929,26 @@ fn register_catalog_provider(
             let library = crate::winml::ensure_provider_library(provider)?;
             environment
                 .register_ep_library(provider.ep_name, &library)
-                .map_err(|error| catalog_error(error.to_string()))?;
+                .map_err(|error| catalog_error(provider, error.to_string()))?;
             registered.push(provider.ep_name);
         }
     }
+    builder
+        .with_devices([catalog_device(provider, device_ordinal)?], None)
+        .map_err(|error| catalog_error(provider, error.to_string()))
+}
+
+#[cfg(all(windows, feature = "winml"))]
+fn catalog_device(
+    provider: crate::winml::CatalogProvider,
+    device_ordinal: i32,
+) -> Result<::ort::device::Device<'static>, G2gError> {
     let ordinal = usize::try_from(device_ordinal).expect("device-id is never below -1");
-    let device = environment
+    ort_environment()?
         .devices()
         .filter(|device| device.ep().is_ok_and(|ep| ep == provider.ep_name))
         .nth(ordinal)
-        .ok_or_else(|| catalog_error(format!("it has no device {ordinal} on this host")))?;
-    builder
-        .with_devices([device], None)
-        .map_err(|error| catalog_error(error.to_string()))
+        .ok_or_else(|| catalog_error(provider, format!("it has no device {ordinal} on this host")))
 }
 
 #[cfg(all(
@@ -1097,5 +1159,303 @@ mod wgpu_input {
         let memory = current.imported.device_memory();
         imports.copy_target = Some(current);
         Ok(memory)
+    }
+}
+
+#[cfg(all(windows, feature = "ort-winml-wgpu"))]
+mod d3d12_input {
+    use core::ffi::{c_void, CStr};
+    use core::ptr::{self, NonNull};
+    use std::os::windows::io::{AsRawHandle, OwnedHandle};
+    use std::sync::{Arc, Weak};
+
+    use ::ort::device::Device;
+    use ::ort::sys::{OrtEpDevice, OrtStatus, OrtValue};
+    use ::ort::AsPointer;
+    use g2g_core::log::Target;
+    use g2g_core::memory::OwnedWgpuBuffer;
+    use g2g_core::{g2g_error, G2gError, HardwareError};
+
+    use crate::wgpupreprocess::WgpuBufferOwner;
+
+    // onnx runtime's OrtExternalMemoryHandleType and ONNXTensorElementDataType values
+    const D3D12_RESOURCE_HANDLE: i32 = 0;
+    const FLOAT_ELEMENT: i32 = 1;
+
+    type CreateImporter =
+        unsafe extern "system" fn(*const OrtEpDevice, *mut *mut c_void) -> *mut OrtStatus;
+    type Release = unsafe extern "system" fn(*mut c_void);
+    type CanImportMemory =
+        unsafe extern "system" fn(*const c_void, i32, *mut bool) -> *mut OrtStatus;
+    type ImportMemory = unsafe extern "system" fn(
+        *mut c_void,
+        *const MemoryDescriptor,
+        *mut *mut c_void,
+    ) -> *mut OrtStatus;
+    type CreateTensor = unsafe extern "system" fn(
+        *mut c_void,
+        *const c_void,
+        *const TensorDescriptor,
+        *mut *mut OrtValue,
+    ) -> *mut OrtStatus;
+
+    #[repr(C)]
+    struct InteropApi {
+        // onnx runtime's OrtInteropApi starts with these members, in this order, since 1.24
+        create_importer: CreateImporter,
+        release_importer: Release,
+        can_import_memory: CanImportMemory,
+        import_memory: ImportMemory,
+        release_memory: Release,
+        create_tensor: CreateTensor,
+    }
+
+    #[repr(C)]
+    struct MemoryDescriptor {
+        version: u32,
+        handle_type: i32,
+        native_handle: *mut c_void,
+        size_bytes: usize,
+        offset_bytes: usize,
+    }
+
+    #[repr(C)]
+    struct TensorDescriptor {
+        version: u32,
+        element_type: i32,
+        shape: *const i64,
+        rank: usize,
+        offset_bytes: usize,
+    }
+
+    fn interop_api() -> &'static InteropApi {
+        // SAFETY: GetInteropApi returns a table that lives as long as the onnx runtime library,
+        // and every runtime ort accepts (1.24 and later) has these members
+        unsafe { &*(::ort::api().GetInteropApi)().cast::<InteropApi>() }
+    }
+
+    fn check(call: &str, status: *mut OrtStatus) -> Result<(), G2gError> {
+        if status.is_null() {
+            return Ok(());
+        }
+        let api = ::ort::api();
+        // SAFETY: `status` is a live error status, released once after its message is copied
+        let message = unsafe {
+            let message = CStr::from_ptr((api.GetErrorMessage)(status))
+                .to_string_lossy()
+                .into_owned();
+            (api.ReleaseStatus)(status);
+            message
+        };
+        g2g_error!(Target::category("OrtInference"), "{call} failed: {message}");
+        Err(G2gError::Hardware(HardwareError::Other))
+    }
+
+    #[derive(Debug)]
+    struct ResourceImporter(NonNull<c_void>);
+
+    // SAFETY: the importer is only reached through `&mut D3d12TensorImports`, one call at a time
+    unsafe impl Send for ResourceImporter {}
+    // SAFETY: as above, no two threads ever call through it at once
+    unsafe impl Sync for ResourceImporter {}
+
+    impl Drop for ResourceImporter {
+        fn drop(&mut self) {
+            // SAFETY: the importer came from CreateExternalResourceImporterForDevice and every
+            // memory handle imported through it holds this Arc, so none outlives it
+            unsafe { (interop_api().release_importer)(self.0.as_ptr()) };
+        }
+    }
+
+    #[derive(Debug)]
+    struct ImportedMemory {
+        handle: NonNull<c_void>,
+        _importer: Arc<ResourceImporter>,
+    }
+
+    // SAFETY: as for ResourceImporter
+    unsafe impl Send for ImportedMemory {}
+
+    impl Drop for ImportedMemory {
+        fn drop(&mut self) {
+            // SAFETY: the handle came from ImportMemory, and the tensors made from it are
+            // dropped at the end of each run
+            unsafe { (interop_api().release_memory)(self.handle.as_ptr()) };
+        }
+    }
+
+    #[derive(Debug, Default)]
+    pub(super) struct D3d12TensorImports {
+        importer: Option<Arc<ResourceImporter>>,
+        pooled: Vec<(Weak<OwnedHandle>, ImportedMemory)>,
+    }
+
+    fn adapter_luid(device: &Device<'_>) -> Result<u64, G2gError> {
+        let api = ::ort::api();
+        // SAFETY: the hardware device belongs to the live environment, and GetKeyValue
+        // returns null or a string owned by its metadata
+        let value = unsafe {
+            let metadata = (api.HardwareDevice_Metadata)(device.hardware_device().ptr());
+            let value = (api.GetKeyValue)(metadata, c"LUID".as_ptr());
+            (!value.is_null()).then(|| CStr::from_ptr(value))
+        };
+        value
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse().ok())
+            .ok_or_else(|| {
+                g2g_error!(
+                    Target::category("OrtInference"),
+                    "onnx runtime reports no adapter LUID for the provider's device"
+                );
+                G2gError::UnsupportedDomain
+            })
+    }
+
+    impl D3d12TensorImports {
+        fn importer(
+            &mut self,
+            device: &Device<'static>,
+            wgpu_device: &wgpu::Device,
+            provider: &str,
+        ) -> Result<Arc<ResourceImporter>, G2gError> {
+            if let Some(importer) = &self.importer {
+                return Ok(Arc::clone(importer));
+            }
+            let tensor_luid = g2g_plugins::wgpud3d12::adapter_luid(wgpu_device)?;
+            let provider_luid = adapter_luid(device)?;
+            if tensor_luid != provider_luid {
+                g2g_error!(
+                    Target::category("OrtInference"),
+                    "the tensor is on the adapter with LUID {tensor_luid}, but {provider} runs \
+                     on LUID {provider_luid}"
+                );
+                return Err(G2gError::UnsupportedDomain);
+            }
+            let api = interop_api();
+            let mut raw = ptr::null_mut();
+            // SAFETY: `device` is a live device of the environment and `raw` a valid out pointer
+            check("CreateExternalResourceImporterForDevice", unsafe {
+                (api.create_importer)(device.ptr(), &mut raw)
+            })?;
+            let importer = NonNull::new(raw).map(ResourceImporter).ok_or_else(|| {
+                g2g_error!(
+                    Target::category("OrtInference"),
+                    "{provider} cannot import GPU memory, so it cannot read a wgpu tensor"
+                );
+                G2gError::UnsupportedDomain
+            })?;
+            let mut supported = false;
+            // SAFETY: the importer is live and `supported` a valid out pointer
+            check("CanImportMemory", unsafe {
+                (api.can_import_memory)(importer.0.as_ptr(), D3D12_RESOURCE_HANDLE, &mut supported)
+            })?;
+            if !supported {
+                g2g_error!(
+                    Target::category("OrtInference"),
+                    "{provider} cannot import a D3D12 resource"
+                );
+                return Err(G2gError::UnsupportedDomain);
+            }
+            let importer = Arc::new(importer);
+            self.importer = Some(Arc::clone(&importer));
+            Ok(importer)
+        }
+
+        fn import_pooled(
+            &mut self,
+            owner: &WgpuBufferOwner,
+            handle: &Arc<OwnedHandle>,
+            device: &Device<'static>,
+            provider: &str,
+        ) -> Result<NonNull<c_void>, G2gError> {
+            self.pooled.retain(|(slot, _)| slot.strong_count() > 0);
+            if let Some((_, imported)) = self
+                .pooled
+                .iter()
+                .find(|(slot, _)| ptr::eq(slot.as_ptr(), Arc::as_ptr(handle)))
+            {
+                return Ok(imported.handle);
+            }
+            let importer = self.importer(device, owner.device(), provider)?;
+            let descriptor = MemoryDescriptor {
+                version: ::ort::sys::ORT_API_VERSION,
+                handle_type: D3D12_RESOURCE_HANDLE,
+                native_handle: handle.as_raw_handle(),
+                size_bytes: owner.buffer().size() as usize,
+                offset_bytes: 0,
+            };
+            let mut raw = ptr::null_mut();
+            // SAFETY: `handle` is the shared NT handle of the whole buffer, `size_bytes` long
+            check("ImportMemory", unsafe {
+                (interop_api().import_memory)(importer.0.as_ptr(), &descriptor, &mut raw)
+            })?;
+            let imported = ImportedMemory {
+                handle: NonNull::new(raw).ok_or(G2gError::Hardware(HardwareError::Other))?,
+                _importer: importer,
+            };
+            let memory = imported.handle;
+            self.pooled.push((Arc::downgrade(handle), imported));
+            Ok(memory)
+        }
+    }
+
+    pub(super) fn stage(
+        imports: &mut D3d12TensorImports,
+        tensor: &OwnedWgpuBuffer,
+        shape: [i64; 4],
+        device: &Device<'static>,
+        provider: &str,
+    ) -> Result<::ort::value::Tensor<f32>, G2gError> {
+        let size = shape.iter().product::<i64>() as usize * core::mem::size_of::<f32>();
+        if tensor.len < size {
+            return Err(G2gError::CapsMismatch);
+        }
+        let any = tensor.keep_alive().as_any();
+        let shared = any
+            .downcast_ref::<WgpuBufferOwner>()
+            .and_then(|owner| owner.shared_handle().map(|handle| (owner, handle)));
+        let Some((owner, handle)) = shared else {
+            g2g_error!(
+                Target::category("OrtInference"),
+                "{provider} reads only wgpupreprocess's shared D3D12 tensors"
+            );
+            return Err(G2gError::UnsupportedDomain);
+        };
+        // onnx runtime's stream does not wait on wgpu's queue, so the compute pass must finish first
+        owner
+            .device()
+            .poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: None,
+            })
+            .map_err(|_| G2gError::Hardware(HardwareError::Other))?;
+        let memory = imports.import_pooled(owner, handle, device, provider)?;
+        let importer = imports
+            .importer
+            .as_ref()
+            .expect("an import creates the importer");
+        let descriptor = TensorDescriptor {
+            version: ::ort::sys::ORT_API_VERSION,
+            element_type: FLOAT_ELEMENT,
+            shape: shape.as_ptr(),
+            rank: shape.len(),
+            offset_bytes: 0,
+        };
+        let mut value = ptr::null_mut();
+        // SAFETY: `memory` is a live import of a buffer that holds `size` bytes of f32
+        check("CreateTensorFromMemory", unsafe {
+            (interop_api().create_tensor)(
+                importer.0.as_ptr(),
+                memory.as_ptr(),
+                &descriptor,
+                &mut value,
+            )
+        })?;
+        let value = NonNull::new(value).ok_or(G2gError::Hardware(HardwareError::Other))?;
+        // SAFETY: `value` is a new tensor this call owns. ort's from_ptr panics on a tensor
+        // without an allocator, and only keeps the default one alive alongside it
+        Ok(unsafe {
+            ::ort::value::Tensor::<f32>::from_ptr(value, Some(&::ort::memory::Allocator::default()))
+        })
     }
 }

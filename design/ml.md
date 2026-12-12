@@ -248,6 +248,18 @@ environment once, and the session runs on that provider's `device-id`th device.
 MIGraphX is left out because the catalog deprecates it for AMD GPUs. `winml`
 and `openvino` both name a provider `openvino`, so they cannot be enabled together.
 
+With `ort-winml-wgpu` (Windows), `ortinfer tensor-input=true` on `nvtensorrtrtx`
+takes the `MemoryDomain::WgpuBuffer` tensor `wgpupreprocess gpu-output=true`
+emits. `wgpupreprocess` opens its device on DX12 and allocates each pool buffer as
+a shared D3D12 resource. ONNX Runtime's interop API (`OrtInteropApi`, which the
+`ort` crate does not wrap) imports each buffer once through its NT handle, so the
+session reads the tensor where the compute pass wrote it. The wgpu device and the
+provider's device must have the same adapter LUID. The compute pass is waited for
+on the CPU before each run. `d3d12videodec`'s textures reach `wgpupreprocess` on
+the decoder's device, so decode, preprocessing and inference stay on the GPU.
+TensorRT-RTX is the provider known to implement the import, and a provider
+without it fails the run.
+
 With `ort-cuda-wgpu` (Linux), `ortinfer tensor-input=true` also takes the
 `MemoryDomain::WgpuBuffer` tensor `wgpupreprocess gpu-output=true` emits. Each of
 `wgpupreprocess`'s exported pool buffers is imported into CUDA once with

@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: MPL-2.0
 
-//! `ortinfer` on the CUDA or MIGraphX provider takes the tensor `wgpupreprocess`
+//! `ortinfer` on the CUDA, MIGraphX or TensorRT-RTX provider takes the tensor `wgpupreprocess`
 //! leaves on the GPU and returns what the same model returns on the CPU from the
 //! read-back tensor. Each test runs when `wgpupreprocess` opens its device on that
 //! vendor's GPU.
@@ -11,11 +11,15 @@
 //! cargo test -p g2g-ml --features ort-cuda-wgpu --test ort_wgpu_tensor
 //! VK_DRIVER_FILES=/usr/share/vulkan/icd.d/radeon_icd.x86_64.json \
 //!   ORT_LIB_LOCATION=... cargo test -p g2g-ml --features ort-hip-wgpu --test ort_wgpu_tensor
+//! cargo test -p g2g-ml --features ort-winml-wgpu --test ort_wgpu_tensor
 //! ```
 
-#![cfg(all(
-    target_os = "linux",
-    any(feature = "ort-cuda-wgpu", feature = "ort-hip-wgpu")
+#![cfg(any(
+    all(
+        target_os = "linux",
+        any(feature = "ort-cuda-wgpu", feature = "ort-hip-wgpu")
+    ),
+    all(windows, feature = "ort-winml-wgpu")
 ))]
 
 use g2g_core::element::PushOutcome;
@@ -225,4 +229,16 @@ async fn migraphx_runs_on_the_gpu_tensor_and_matches_the_cpu() {
 #[tokio::test]
 async fn migraphx_reads_each_held_tensor_from_its_own_buffer() {
     held_tensors_keep_their_values("migraphx", 0x1002).await;
+}
+
+#[cfg(all(windows, feature = "ort-winml-wgpu"))]
+#[tokio::test]
+async fn tensorrt_rtx_runs_on_the_gpu_tensor_and_matches_the_cpu() {
+    gpu_matches_cpu("nvtensorrtrtx", 0x10de).await;
+}
+
+#[cfg(all(windows, feature = "ort-winml-wgpu"))]
+#[tokio::test]
+async fn tensorrt_rtx_reads_each_held_tensor_from_its_own_buffer() {
+    held_tensors_keep_their_values("nvtensorrtrtx", 0x10de).await;
 }
