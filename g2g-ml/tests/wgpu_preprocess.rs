@@ -534,3 +534,84 @@ async fn two_plane_nv12_texture_matches_the_packed_plane() {
         );
     }
 }
+
+/// `wgpucolorconvert`'s scaled output: RGBA arrives as bytes or as an
+/// `Rgba8Unorm` texture, and both become the same tensor, each channel byte / 255.
+#[tokio::test]
+async fn rgba_bytes_and_rgba_texture_give_the_same_tensor() {
+    let _gpu = GPU_LOCK.lock().await;
+    let Ok(context) = g2g_plugins::gpu::GpuContext::headless().await else {
+        eprintln!("skipping: no wgpu adapter on this host");
+        return;
+    };
+    let (w, h) = (4u32, 2u32);
+    let rgba: Vec<u8> = (0..w * h * 4).map(|i| (i * 31 % 256) as u8).collect();
+    let texture = context.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("test-rgba"),
+        size: wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    });
+    context.queue.write_texture(
+        texture.as_image_copy(),
+        &rgba,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(w * 4),
+            rows_per_image: Some(h),
+        },
+        texture.size(),
+    );
+    let texture_domain = MemoryDomain::WgpuTexture(g2g_core::memory::OwnedWgpuTexture::new(
+        w,
+        h,
+        std::sync::Arc::new(g2g_plugins::gpu::WgpuTextureKeepAlive::new(
+            context.device.clone(),
+            context.queue.clone(),
+            texture,
+        )),
+    ));
+    let caps = Caps::RawVideo {
+        format: RawVideoFormat::Rgba8,
+        width: Dim::Fixed(w),
+        height: Dim::Fixed(h),
+        framerate: Rate::Fixed(30 << 16),
+        interlace: g2g_core::Interlace::Any,
+        colorimetry: g2g_core::Colorimetry::UNKNOWN,
+        pixel_aspect: g2g_core::PixelAspect::Any,
+    };
+
+    let mut element = WgpuPreprocess::new();
+    element.configure_pipeline(&caps).expect("configure RGBA");
+    let from_texture = preprocess_texture(&mut element, texture_domain).await;
+    let from_bytes = preprocess_texture(
+        &mut element,
+        MemoryDomain::System(g2g_core::memory::SystemSlice::from_boxed(
+            rgba.clone().into_boxed_slice(),
+        )),
+    )
+    .await;
+
+    let area = (w * h) as usize;
+    assert_eq!(from_texture.len(), 3 * area, "NCHW RGB tensor length");
+    for pixel in 0..area {
+        for channel in 0..3 {
+            let want = f32::from(rgba[pixel * 4 + channel]) / 255.0;
+            let texture_value = from_texture[channel * area + pixel];
+            let bytes_value = from_bytes[channel * area + pixel];
+            assert!(
+                (texture_value - want).abs() < 1e-3 && (bytes_value - want).abs() < 1e-3,
+                "pixel {pixel} channel {channel}: texture {texture_value}, bytes {bytes_value}, \
+                 want {want}"
+            );
+        }
+    }
+}

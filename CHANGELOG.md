@@ -6,6 +6,7 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M2736: `wgpucolorconvert` scales to its output caps and `wgpupreprocess` reads RGBA, so a GPU-decoded frame reaches a model of any input size.
 - M2735: `ortinfer` waits for `wgpupreprocess`'s D3D12 tensor on the GPU through a shared fence instead of on the CPU.
 - M2734: `ortinfer` on `nvtensorrtrtx` reads `wgpupreprocess`'s GPU tensor on Windows with no copy, through shared D3D12 buffers.
 - M2733: `ortinfer` loads ONNX Runtime from Windows ML under `winml` and takes the providers its catalog downloads, such as `execution-provider=nvtensorrtrtx`.

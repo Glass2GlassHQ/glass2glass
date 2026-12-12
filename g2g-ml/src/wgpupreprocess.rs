@@ -167,6 +167,19 @@ macro_rules! yuv_to_rgb {
 macro_rules! yuv_shader {
     ($sample:expr) => {
         concat!(
+            buffer_main_entry!(),
+            $sample,
+            yuv_to_rgb!(),
+            write_rgb_tensor!()
+        )
+    };
+}
+
+/// The bindings and entry point every storage-buffer shader shares, up to `row`,
+/// the byte where pixel `(x, y)`'s row starts.
+macro_rules! buffer_main_entry {
+    () => {
+        concat!(
             dims_struct!(),
             r#"
 @group(0) @binding(1) var<storage, read> pixels: array<u32>;
@@ -187,10 +200,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let stride = dims.stride;
     if (x >= w || y >= h) { return; }
     let row = dims.base + y * stride;
-"#,
-            $sample,
-            yuv_to_rgb!(),
-            write_rgb_tensor!()
+"#
         )
     };
 }
@@ -217,6 +227,18 @@ const YUYV_SHADER: &str = yuv_shader!(
     let cb = load_byte(pair + 1u) - 128.0;
     let cr = load_byte(pair + 3u) - 128.0;
 "#
+);
+
+/// Packed RGBA input, four bytes per pixel, already RGB so no colour math.
+const RGBA_SHADER: &str = concat!(
+    buffer_main_entry!(),
+    r#"
+    let pixel = row + x * 4u;
+    let r = load_byte(pixel) / 255.0;
+    let g = load_byte(pixel + 1u) / 255.0;
+    let b = load_byte(pixel + 2u) / 255.0;
+"#,
+    write_rgb_tensor!()
 );
 
 /// Surface-import variant of `SHADER`: the NV12 frame arrives as an
@@ -277,7 +299,6 @@ const TEX_SHADER_NV12_PLANES: &str = concat!(
 /// (the Android `MediaCodecDec` GPU path samples the decoded `AHardwareBuffer`
 /// through an immutable ycbcr sampler). `textureLoad` returns normalized f32
 /// already, so this just writes R,G,B into the NCHW tensor, no colour math.
-#[cfg(all(target_os = "android", feature = "mediacodec-wgpu"))]
 const TEX_SHADER_RGBA: &str = concat!(
     dims_struct!(),
     r#"
@@ -398,7 +419,11 @@ fn input_formats() -> &'static [RawVideoFormat] {
         RawVideoFormat::Yuyv,
     ];
     #[cfg(not(all(target_os = "android", feature = "mediacodec-wgpu")))]
-    return &[RawVideoFormat::Nv12, RawVideoFormat::Yuyv];
+    return &[
+        RawVideoFormat::Nv12,
+        RawVideoFormat::Yuyv,
+        RawVideoFormat::Rgba8,
+    ];
 }
 
 /// `format` at any geometry: what the element advertises and intersects upstream
@@ -423,7 +448,6 @@ fn geometry_ok(format: RawVideoFormat, width: u32) -> bool {
     match format {
         RawVideoFormat::Nv12 => true,
         RawVideoFormat::Yuyv => width.is_multiple_of(2),
-        #[cfg(all(target_os = "android", feature = "mediacodec-wgpu"))]
         RawVideoFormat::Rgba8 => true,
         _ => false,
     }
@@ -441,6 +465,7 @@ fn shader_for(format: RawVideoFormat) -> Option<&'static str> {
     match format {
         RawVideoFormat::Nv12 => Some(SHADER),
         RawVideoFormat::Yuyv => Some(YUYV_SHADER),
+        RawVideoFormat::Rgba8 => Some(RGBA_SHADER),
         _ => None,
     }
 }
@@ -655,7 +680,6 @@ pub struct WgpuPreprocess {
     /// RGBA surface-import resources, built on the first RGBA GPU-texture
     /// frame. Separate pipeline from `tex_gpu` (samples `texture_2d<f32>`, no
     /// YCbCr math); the input is already-converted RGBA from `MediaCodecDec`.
-    #[cfg(all(target_os = "android", feature = "mediacodec-wgpu"))]
     tex_rgba_gpu: Option<ImportGpu>,
     /// dma-buf import resources, built on the first dma-buf frame. Separate
     /// from `gpu` because the import needs a device carrying the Vulkan
@@ -695,7 +719,6 @@ impl WgpuPreprocess {
             gpu: None,
             tex_gpu: None,
             tex_planes_gpu: None,
-            #[cfg(all(target_os = "android", feature = "mediacodec-wgpu"))]
             tex_rgba_gpu: None,
             #[cfg(all(target_os = "linux", feature = "dmabuf-wgpu"))]
             dmabuf_gpu: None,
@@ -748,10 +771,7 @@ impl WgpuPreprocess {
         self.gpu = None;
         self.tex_gpu = None;
         self.tex_planes_gpu = None;
-        #[cfg(all(target_os = "android", feature = "mediacodec-wgpu"))]
-        {
-            self.tex_rgba_gpu = None;
-        }
+        self.tex_rgba_gpu = None;
         #[cfg(all(target_os = "linux", feature = "dmabuf-wgpu"))]
         {
             self.dmabuf_gpu = None;
@@ -1055,32 +1075,29 @@ impl WgpuPreprocess {
         finish_import(tg, encoder, target)
     }
 
-    /// Try to consume the GPU texture as an already-RGB `WgpuRgbaTexture` (the
-    /// Android decode path). Returns `Ok(None)` if the keep-alive is not one
-    /// (so the caller falls through to `UnsupportedDomain`).
-    #[cfg(all(target_os = "android", feature = "mediacodec-wgpu"))]
+    /// Try to consume the GPU texture as an already-RGB texture: `wgpucolorconvert`'s
+    /// output, or the Android decode path's `WgpuRgbaTexture`. Returns `Ok(None)`
+    /// if the keep-alive is neither (so the caller falls through to
+    /// `UnsupportedDomain`).
     fn try_dispatch_rgba(
         &mut self,
         any: &dyn core::any::Any,
     ) -> Result<Option<MemoryDomain>, G2gError> {
-        let Some(owner) = any.downcast_ref::<g2g_plugins::mediacodec_wgpu::WgpuRgbaTexture>()
-        else {
-            return Ok(None);
-        };
-        self.ensure_tex_rgba_gpu(owner.device(), owner.queue());
-        Ok(Some(self.dispatch_tex_rgba(owner)?))
-    }
-
-    /// No RGBA-texture producer off the Android `mediacodec-wgpu` path.
-    #[cfg(not(all(target_os = "android", feature = "mediacodec-wgpu")))]
-    fn try_dispatch_rgba(
-        &mut self,
-        _any: &dyn core::any::Any,
-    ) -> Result<Option<MemoryDomain>, G2gError> {
+        if let Some(owner) = any.downcast_ref::<g2g_plugins::gpu::WgpuTextureKeepAlive>() {
+            if texture_layout(owner.texture()) != Some(WgpuTextureLayout::Rgba) {
+                return Err(G2gError::UnsupportedDomain);
+            }
+            self.ensure_tex_rgba_gpu(owner.device(), owner.queue());
+            return self.dispatch_tex_rgba(owner.texture()).map(Some);
+        }
+        #[cfg(all(target_os = "android", feature = "mediacodec-wgpu"))]
+        if let Some(owner) = any.downcast_ref::<g2g_plugins::mediacodec_wgpu::WgpuRgbaTexture>() {
+            self.ensure_tex_rgba_gpu(owner.device(), owner.queue());
+            return self.dispatch_tex_rgba(owner.texture()).map(Some);
+        }
         Ok(None)
     }
 
-    #[cfg(all(target_os = "android", feature = "mediacodec-wgpu"))]
     fn ensure_tex_rgba_gpu(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
         if self.tex_rgba_gpu.is_some() {
             return;
@@ -1100,13 +1117,8 @@ impl WgpuPreprocess {
     /// texture straight into the tensor on its own device, no colour math, no CPU
     /// upload. Mirrors [`dispatch_tex`] but binds an `Rgba8Unorm` `texture_2d<f32>`
     /// sized `width x height` (not the NV12 `x 3/2`).
-    #[cfg(all(target_os = "android", feature = "mediacodec-wgpu"))]
-    fn dispatch_tex_rgba(
-        &self,
-        owner: &g2g_plugins::mediacodec_wgpu::WgpuRgbaTexture,
-    ) -> Result<MemoryDomain, G2gError> {
+    fn dispatch_tex_rgba(&self, texture: &wgpu::Texture) -> Result<MemoryDomain, G2gError> {
         let tg = self.tex_rgba_gpu.as_ref().ok_or(G2gError::NotConfigured)?;
-        let texture = owner.texture();
         if texture.width() != self.width || texture.height() != self.height {
             return Err(G2gError::CapsMismatch);
         }
@@ -2008,7 +2020,7 @@ mod tests {
         );
         assert_eq!(
             e.intercept_caps(&raw(RawVideoFormat::Rgba8)),
-            Err(G2gError::CapsMismatch)
+            Ok(raw(RawVideoFormat::Rgba8))
         );
         assert_eq!(
             e.intercept_caps(&raw(RawVideoFormat::I420)),

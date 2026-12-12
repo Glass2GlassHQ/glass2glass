@@ -6,8 +6,9 @@
 //!
 //! Takes an NV12 [`MemoryDomain::WgpuTexture`] frame (a
 //! [`WgpuNv12Texture`] from `CudaToWgpu` or a GPU decoder, in either NV12
-//! layout) and renders it into a fresh `Rgba8Unorm` texture with the same
-//! YCbCr -> RGB shaders `WgpuSink` presents NV12 with, so an RGBA-only GPU
+//! layout) and renders it into a fresh `Rgba8Unorm` texture of the output caps'
+//! size with the same YCbCr -> RGB shaders `WgpuSink` presents NV12 with, so an
+//! RGBA-only GPU
 //! element such as `VelloAnalyticsOverlay` can follow a GPU decode without the
 //! frame passing through system memory.
 //!
@@ -24,17 +25,20 @@ use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec;
 
+use core::num::NonZeroU32;
 use g2g_core::memory::{DomainSet, MemoryDomainKind, OwnedWgpuTexture};
+
 use g2g_core::{
-    AsyncElement, Caps, CapsConstraint, CapsTransform, Colorimetry, ConfigureOutcome, Dim,
-    ElementMetadata, FieldTransform, Frame, G2gError, Interlace, MemoryDomain, OutputSink,
-    PipelinePacket, Rate, RawVideoFormat, RawVideoShape,
+    AsyncElement, Caps, CapsConstraint, CapsPreferences, CapsTransform, Colorimetry,
+    ConfigureOutcome, Dim, ElementMetadata, FieldTransform, Frame, G2gError, Interlace,
+    MemoryDomain, OutputSink, PipelinePacket, Rate, RawVideoFormat,
 };
 
 use crate::display_aspect::ViewportRectangle;
 use crate::gpu::{
     texture_holds_picture, texture_layout, WgpuNv12Texture, WgpuTextureKeepAlive, WgpuTextureLayout,
 };
+use crate::videoscale::input_size_or_any_size;
 use crate::wgpusink::{
     fragment_nv12, BlitCompositing, BlitPipeline, BlitResources, BlitTarget,
     FRAGMENT_MULTIPLANAR_NV12, FRAGMENT_PACKED_NV12,
@@ -47,9 +51,10 @@ fn nv12_to_rgba() -> CapsTransform {
     CapsTransform::RawVideo {
         accept: vec![RawVideoFormat::Nv12],
         produce: vec![RawVideoFormat::Rgba8],
-        shapes: vec![
-            RawVideoShape::PASSTHROUGH.with_format(FieldTransform::Fixed(RawVideoFormat::Rgba8))
-        ],
+        shapes: input_size_or_any_size()
+            .into_iter()
+            .map(|shape| shape.with_format(FieldTransform::Fixed(RawVideoFormat::Rgba8)))
+            .collect(),
     }
 }
 
@@ -127,6 +132,7 @@ impl ConvertGpu {
 #[derive(Debug, Default)]
 pub struct WgpuColorConvert {
     picture: Option<Picture>,
+    output_size: Option<(u32, u32)>,
     gpu: Option<ConvertGpu>,
     converted: u64,
 }
@@ -143,6 +149,7 @@ impl WgpuColorConvert {
 
     fn convert(&mut self, source: &WgpuNv12Texture) -> Result<WgpuTextureKeepAlive, G2gError> {
         let picture = self.picture.ok_or(G2gError::NotConfigured)?;
+        let (output_width, output_height) = self.output_size.ok_or(G2gError::NotConfigured)?;
         let texture = source.texture();
         let layout = texture_layout(texture).ok_or(G2gError::UnsupportedDomain)?;
         if layout == WgpuTextureLayout::Rgba {
@@ -170,8 +177,8 @@ impl WgpuColorConvert {
         let output = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("wgpu-color-convert-output"),
             size: wgpu::Extent3d {
-                width: picture.width,
-                height: picture.height,
+                width: output_width,
+                height: output_height,
                 depth_or_array_layers: 1,
             },
             mip_level_count: 1,
@@ -232,6 +239,10 @@ impl AsyncElement for WgpuColorConvert {
         CapsConstraint::DerivedFields(nv12_to_rgba())
     }
 
+    fn caps_preferences(&self) -> Option<CapsPreferences> {
+        Some(CapsPreferences::default().with_aspect_preserving_width(NonZeroU32::MIN, false))
+    }
+
     fn input_domains(&self) -> DomainSet {
         DomainSet::only(MemoryDomainKind::WgpuTexture)
     }
@@ -245,11 +256,28 @@ impl AsyncElement for WgpuColorConvert {
         Ok(ConfigureOutcome::Accepted)
     }
 
+    fn configure_output(&mut self, output_caps: &Caps) -> Result<(), G2gError> {
+        let Caps::RawVideo {
+            format: RawVideoFormat::Rgba8,
+            width: Dim::Fixed(width),
+            height: Dim::Fixed(height),
+            ..
+        } = output_caps
+        else {
+            return Err(G2gError::CapsMismatch);
+        };
+        if *width == 0 || *height == 0 {
+            return Err(G2gError::CapsMismatch);
+        }
+        self.output_size = Some((*width, *height));
+        Ok(())
+    }
+
     fn metadata(&self) -> ElementMetadata {
         ElementMetadata::new(
             "wgpu colour converter",
             "Filter/Converter/Video/Hardware",
-            "Converts NV12 wgpu textures to RGBA wgpu textures on the GPU",
+            "Converts NV12 wgpu textures to RGBA wgpu textures on the GPU, scaling them to the output caps",
             crate::AARON_BOXER,
         )
     }
@@ -272,8 +300,8 @@ impl AsyncElement for WgpuColorConvert {
                         .ok_or(G2gError::UnsupportedDomain)?;
                     let output = self.convert(source)?;
                     let domain = MemoryDomain::WgpuTexture(OwnedWgpuTexture::new(
-                        owned.width,
-                        owned.height,
+                        output.texture().width(),
+                        output.texture().height(),
                         Arc::new(output),
                     ));
                     self.converted += 1;
@@ -332,16 +360,17 @@ mod tests {
     }
 
     /// A packed NV12 texture, top half red and bottom half blue (BT.601 limited),
-    /// converts to an RGBA texture on the same device with the colours intact,
-    /// and the analytics carried on the frame survive the conversion.
+    /// converts to an RGBA texture of the output caps' size on the same device
+    /// with the colours intact, and the analytics carried on the frame survive.
     #[tokio::test]
-    async fn packed_nv12_texture_converts_to_rgba_texture() {
+    async fn packed_nv12_texture_converts_and_scales_to_rgba_texture() {
         let _gpu = crate::GPU_TEST_LOCK.lock().await;
         let Some(ctx) = shared_ctx().await else {
             std::eprintln!("no wgpu adapter; skipping WgpuColorConvert test");
             return;
         };
         let (w, h) = (64u32, 8u32);
+        let (output_width, output_height) = (w / 2, h * 2);
         const RED: (u8, u8, u8) = (81, 90, 240);
         const BLUE: (u8, u8, u8) = (41, 240, 110);
         let mut bytes = Vec::new();
@@ -408,6 +437,17 @@ mod tests {
 
         let mut convert = WgpuColorConvert::new();
         convert.configure_pipeline(&nv12_caps(w, h)).unwrap();
+        convert
+            .configure_output(&Caps::RawVideo {
+                format: RawVideoFormat::Rgba8,
+                width: Dim::Fixed(output_width),
+                height: Dim::Fixed(output_height),
+                framerate: Rate::Any,
+                interlace: Interlace::Any,
+                colorimetry: Colorimetry::UNKNOWN,
+                pixel_aspect: g2g_core::PixelAspect::Any,
+            })
+            .unwrap();
         let mut sink = FrameSink::default();
         convert
             .process(PipelinePacket::DataFrame(frame), &mut sink)
@@ -424,9 +464,11 @@ mod tests {
         };
         let rgba = texture_of(owned).expect("an RGBA texture keep-alive");
         assert_eq!(rgba.format(), OUTPUT_FORMAT);
+        assert_eq!((rgba.width(), rgba.height()), (output_width, output_height));
+        assert_eq!((owned.width, owned.height), (output_width, output_height));
         let pixels = read_rgba_texture_dq(&ctx.device, &ctx.queue, rgba).unwrap();
         let px = |x: u32, y: u32| {
-            let i = ((y * w + x) * 4) as usize;
+            let i = ((y * output_width + x) * 4) as usize;
             [pixels[i], pixels[i + 1], pixels[i + 2]]
         };
         let top = px(5, 0);
@@ -434,7 +476,7 @@ mod tests {
             top[0] > 230 && top[1] < 25 && top[2] < 25,
             "top rows convert to red: {top:?}"
         );
-        let bottom = px(5, h - 1);
+        let bottom = px(5, output_height - 1);
         assert!(
             bottom[2] > 230 && bottom[0] < 25 && bottom[1] < 25,
             "bottom rows convert to blue: {bottom:?}"

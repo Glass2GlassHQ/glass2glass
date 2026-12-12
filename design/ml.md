@@ -256,8 +256,12 @@ a shared D3D12 resource. ONNX Runtime's interop API (`OrtInteropApi`, which the
 session reads the tensor where the compute pass wrote it. The wgpu device and the
 provider's device must have the same adapter LUID. Before each run a shared
 D3D12 fence is signalled on wgpu's queue and imported into the provider, whose
-stream waits on it, so the run starts after the compute pass with no CPU wait. `d3d12videodec`'s textures reach `wgpupreprocess` on
-the decoder's device, so decode, preprocessing and inference stay on the GPU.
+stream waits on it, so the run starts after the compute pass with no CPU wait.
+`d3d12videodec`'s textures reach `wgpupreprocess` on the decoder's device, so
+decode, preprocessing and inference stay on the GPU. A model whose input size
+differs from the video takes `wgpucolorconvert` before `wgpupreprocess`:
+`wgpucolorconvert` renders the frame at the width and height of its output caps,
+and `wgpupreprocess` reads its RGBA texture.
 TensorRT-RTX is the provider known to implement the import, and a provider
 without it fails the run.
 
@@ -1173,7 +1177,8 @@ A CUDA-decoded frame takes the same path with no download:
 WgpuSink`. `CudaToWgpu` keeps the frame's metadata, so the detections an
 inference element attached in CUDA memory survive the bridge.
 `wgpucolorconvert::WgpuColorConvert` (`wgpu-sink`) renders the NV12 texture into
-an `Rgba8Unorm` texture with the sink's YCbCr -> RGB shaders, and the overlay
+an `Rgba8Unorm` texture with the sink's YCbCr -> RGB shaders, at the output caps'
+size (nearest-neighbour, as the sink scales), and the overlay
 registers an RGBA texture input with Vello as the frame image, which Vello copies
 into its image atlas on the GPU. Both elements adopt the device the incoming
 texture lives on, so the whole chain runs on the CUDA bridge's interop device and

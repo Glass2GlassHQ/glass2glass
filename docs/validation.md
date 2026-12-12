@@ -172,6 +172,14 @@ cargo run -p g2g-ml --example ml_launch --features ml-launch,ort-winml-wgpu -- \
     ! wgpupreprocess gpu-output=true
     ! ortinfer model=identity.onnx tensor-input=true execution-provider=nvtensorrtrtx
     ! filesink location=tensors.bin'
+# scaled on the GPU for a model of shape [1, 3, 640, 640]; it writes ten
+# 4915200-byte tensors
+cargo run -p g2g-ml --example ml_launch --features ml-launch,ort-winml-wgpu -- \
+  'filesrc location=g2g-plugins/tests/fixtures/h264_320x180.h264 ! h264parse ! d3d12h264dec
+    ! wgpucolorconvert ! video/x-raw,width=640,height=640
+    ! wgpupreprocess gpu-output=true
+    ! ortinfer model=identity640.onnx tensor-input=true execution-provider=nvtensorrtrtx
+    ! filesink location=tensors.bin'
 
 # Pure-Rust Burn over wgpu (any Vulkan/Metal/DX12 adapter):
 cargo test -p g2g-ml --features burn --test burn_inference -- --nocapture
