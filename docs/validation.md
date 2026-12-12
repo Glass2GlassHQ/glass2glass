@@ -165,6 +165,13 @@ cargo test -p g2g-ml --features ort,directml,winml --test ort_inference --test o
 # wgpupreprocess's D3D12 tensor and d3d12videodec's textures read by TensorRT-RTX,
 # with the same DLLs copied first:
 cargo test -p g2g-ml --features ort,ort-winml-wgpu --test ort_wgpu_tensor --test m2734_d3d12_decode_ortinfer
+# the same chain as a launch line, with the DLLs next to ml_launch.exe and an
+# identity model of shape [1, 3, 180, 320]; it writes ten 691200-byte tensors
+cargo run -p g2g-ml --example ml_launch --features ml-launch,ort-winml-wgpu -- \
+  'filesrc location=g2g-plugins/tests/fixtures/h264_320x180.h264 ! h264parse ! d3d12h264dec
+    ! wgpupreprocess gpu-output=true
+    ! ortinfer model=identity.onnx tensor-input=true execution-provider=nvtensorrtrtx
+    ! filesink location=tensors.bin'
 
 # Pure-Rust Burn over wgpu (any Vulkan/Metal/DX12 adapter):
 cargo test -p g2g-ml --features burn --test burn_inference -- --nocapture
