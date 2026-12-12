@@ -116,6 +116,32 @@ pub enum ExecutionProvider {
     Catalog(crate::winml::CatalogProvider),
 }
 
+#[cfg(any(
+    feature = "cuda",
+    feature = "tensorrt",
+    feature = "openvino",
+    feature = "rocm",
+    feature = "migraphx",
+    feature = "directml"
+))]
+fn register_built_in(
+    mut builder: SessionBuilder,
+    provider: impl ::ort::ep::ExecutionProvider,
+    name: &str,
+) -> Result<SessionBuilder, G2gError> {
+    provider.register(&mut builder).map_err(|error| {
+        // the caller only sees "invalid value", so name the cause here,
+        // usually a missing runtime library or an ONNX Runtime built without it
+        g2g_core::g2g_error!(
+            g2g_core::log::Target::category("OrtInference"),
+            "{name} execution provider could not be enabled, check its runtime \
+             libraries and the ONNX Runtime build: {error}"
+        );
+        G2gError::Hardware(HardwareError::Other)
+    })?;
+    Ok(builder)
+}
+
 impl ExecutionProvider {
     fn parse(name: &str) -> Option<Self> {
         #[cfg(all(windows, feature = "winml"))]
@@ -177,52 +203,48 @@ impl ExecutionProvider {
     ))]
     fn register(
         self,
-        mut builder: SessionBuilder,
+        builder: SessionBuilder,
         device_ordinal: i32,
     ) -> Result<SessionBuilder, G2gError> {
-        use ::ort::ep::ExecutionProvider as _;
-        let builder_ref = &mut builder;
-        let registered = match self {
-            Self::Cpu => return Ok(builder),
+        match self {
+            Self::Cpu => Ok(builder),
             #[cfg(all(windows, feature = "winml"))]
-            Self::Catalog(provider) => {
-                return register_catalog_provider(builder, provider, device_ordinal)
-            }
+            Self::Catalog(provider) => register_catalog_provider(builder, provider, device_ordinal),
             #[cfg(feature = "cuda")]
-            Self::Cuda => ::ort::ep::CUDA::default()
-                .with_device_id(device_ordinal)
-                .register(builder_ref),
+            Self::Cuda => register_built_in(
+                builder,
+                ::ort::ep::CUDA::default().with_device_id(device_ordinal),
+                self.name(),
+            ),
             #[cfg(feature = "tensorrt")]
-            Self::TensorRt => ::ort::ep::TensorRT::default()
-                .with_device_id(device_ordinal)
-                .register(builder_ref),
+            Self::TensorRt => register_built_in(
+                builder,
+                ::ort::ep::TensorRT::default().with_device_id(device_ordinal),
+                self.name(),
+            ),
             #[cfg(feature = "openvino")]
-            Self::OpenVino => ::ort::ep::OpenVINO::default().register(builder_ref),
+            Self::OpenVino => {
+                register_built_in(builder, ::ort::ep::OpenVINO::default(), self.name())
+            }
             #[cfg(feature = "rocm")]
-            Self::Rocm => ::ort::ep::ROCm::default()
-                .with_device_id(device_ordinal)
-                .register(builder_ref),
+            Self::Rocm => register_built_in(
+                builder,
+                ::ort::ep::ROCm::default().with_device_id(device_ordinal),
+                self.name(),
+            ),
             #[cfg(feature = "migraphx")]
-            Self::MiGraphX => ::ort::ep::MIGraphX::default()
-                .with_device_id(device_ordinal)
-                .register(builder_ref),
+            Self::MiGraphX => register_built_in(
+                builder,
+                ::ort::ep::MIGraphX::default().with_device_id(device_ordinal),
+                self.name(),
+            ),
             #[cfg(feature = "directml")]
-            Self::DirectMl => ::ort::ep::DirectML::default()
-                .with_device_id(device_ordinal)
-                .register(builder_ref),
-        };
-        registered.map_err(|error| {
-            // the caller only sees "invalid value", so name the cause here,
-            // usually a missing runtime library or an ONNX Runtime built without it
-            g2g_core::g2g_error!(
-                g2g_core::log::Target::category("OrtInference"),
-                "{} execution provider could not be enabled, check its runtime \
-                 libraries and the ONNX Runtime build: {error}",
-                self.name()
-            );
-            G2gError::Hardware(HardwareError::Other)
-        })?;
-        Ok(builder)
+            Self::DirectMl => register_built_in(
+                builder,
+                ::ort::ep::DirectML::default().with_device_id(device_ordinal),
+                self.name(),
+            ),
+        }
     }
 
     #[cfg(not(any(
