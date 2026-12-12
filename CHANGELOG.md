@@ -6,6 +6,7 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M2733: `ortinfer` loads ONNX Runtime from Windows ML under `winml` and takes the providers its catalog downloads, such as `execution-provider=nvtensorrtrtx`.
 - M2732: `ort` moves to 2.0.0-rc.15, still needing ONNX Runtime 1.24 or later, with one ONNX Runtime environment shared by every session.
 - M2731: `ortinfer execution-provider=dml` runs the session on DirectML.
 - M2730: `sapsink` sends RTP like `udpsink` and announces the stream with SAP.

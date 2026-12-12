@@ -90,7 +90,7 @@ fn model_contract_is_validated_at_construction() {
 }
 
 // the 2x2 identity model returns the RGB planes of its input, divided by 255
-#[cfg(any(feature = "directml", feature = "cuda"))]
+#[cfg(any(feature = "directml", feature = "cuda", feature = "winml"))]
 async fn assert_infers_identity(mut inf: OrtInference) {
     assert_eq!(inf.input_dims(), (2, 2));
     let narrowed = inf.intercept_caps(&rgba_caps(2, 2)).expect("2x2 accepted");
@@ -138,20 +138,32 @@ async fn directml_session_infers_identically() {
         .await;
 }
 
-// a launch-named provider fails the load instead of falling back, so this ran on DirectML
+// a launch-named provider fails the load instead of falling back, so the session ran on it
+#[cfg(all(windows, any(feature = "directml", feature = "winml")))]
+async fn assert_launch_named_provider_infers_identity(provider: &str) {
+    use g2g_core::PropValue;
+
+    let path = std::env::temp_dir().join(format!("g2g_ort_{provider}_identity.onnx"));
+    std::fs::write(&path, identity_model(&[1, 3, 2, 2])).expect("write fixture model");
+    let mut inf = OrtInference::new();
+    inf.set_property("execution-provider", PropValue::Str(provider.into()))
+        .unwrap_or_else(|error| panic!("{provider} is built in but rejected: {error:?}"));
+    inf.set_property("model", PropValue::Str(path.to_str().unwrap().into()))
+        .unwrap_or_else(|error| panic!("{provider} does not load on this host: {error:?}"));
+    assert_infers_identity(inf).await;
+}
+
 #[cfg(all(windows, feature = "directml"))]
 #[tokio::test]
 async fn launch_named_dml_session_infers_identically() {
-    use g2g_core::PropValue;
+    assert_launch_named_provider_infers_identity("dml").await;
+}
 
-    let path = std::env::temp_dir().join("g2g_ort_dml_identity.onnx");
-    std::fs::write(&path, identity_model(&[1, 3, 2, 2])).expect("write fixture model");
-    let mut inf = OrtInference::new();
-    inf.set_property("execution-provider", PropValue::Str("dml".into()))
-        .expect("dml is built in");
-    inf.set_property("model", PropValue::Str(path.to_str().unwrap().into()))
-        .expect("DirectML loads on this host");
-    assert_infers_identity(inf).await;
+// Windows ML's catalog downloads the TensorRT-RTX provider, which needs a GeForce RTX 30 series or newer
+#[cfg(all(windows, feature = "winml"))]
+#[tokio::test]
+async fn catalog_tensorrt_rtx_session_infers_identically() {
+    assert_launch_named_provider_infers_identity("nvtensorrtrtx").await;
 }
 
 /// The CUDA-registered session (best-effort, CPU fallback when no NVIDIA

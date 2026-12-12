@@ -39,7 +39,20 @@ fn built_in_providers() -> Vec<&'static str> {
     .into_iter()
     .filter(|(built_in, _)| *built_in)
     .map(|(_, name)| name)
+    .chain(catalog_providers())
     .collect()
+}
+
+#[cfg(all(windows, feature = "winml"))]
+fn catalog_providers() -> impl Iterator<Item = &'static str> {
+    g2g_ml::winml::CATALOG_PROVIDERS
+        .into_iter()
+        .map(|provider| provider.launch_name)
+}
+
+#[cfg(not(all(windows, feature = "winml")))]
+fn catalog_providers() -> impl Iterator<Item = &'static str> {
+    std::iter::empty()
 }
 
 fn fixture_model() -> String {

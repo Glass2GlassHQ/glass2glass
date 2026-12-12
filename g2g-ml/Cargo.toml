@@ -79,6 +79,11 @@ openvx = ["std", "dep:g2g-plugins", "g2g-plugins/openvx"]
 # DirectML-enabled ONNX Runtime build; registration falls back to CPU at
 # runtime when no device is available.
 directml = ["ort", "ort/directml"]
+# Windows ML (Windows 11): ONNX Runtime and DirectML come from the Windows ML runtime
+# DLLs beside the executable instead of ort's download, and ortinfer can name the
+# vendor providers Windows ML's catalog downloads on first use (nvtensorrtrtx,
+# amdgpu, openvino, qnn, vitisai, webgpu). Those need Windows 11 24H2.
+winml = ["ort", "ort/load-dynamic", "dep:libloading"]
 # CUDA execution provider (NVIDIA GPU, Linux/Windows). Downloads a CUDA-enabled
 # ONNX Runtime build; registration is best-effort and falls back to CPU at
 # runtime when no CUDA device/runtime is present, like the directml EP. NOT
@@ -181,6 +186,7 @@ llama-vulkan = ["llama", "llama-cpp-2/vulkan"]
 g2g-core = { workspace = true }
 # ort's default api level is the newest onnx runtime, too new for Fedora's 1.26 migraphx build and Windows ML's 1.30
 ort = { version = "2.0.0-rc.15", optional = true, default-features = false, features = ["std", "ndarray", "tracing", "download-binaries", "tls-native", "copy-dylibs", "api-24"] }
+libloading = { version = "0.9", optional = true }
 executorch = { version = "0.13.0", optional = true, features = ["module", "tensor-ptr"] }
 # Inline GPU preprocessing (wgpu feature, §5.1). Default features pull the
 # native backend per platform (dx12 on Windows).

@@ -105,10 +105,19 @@ pub enum ExecutionProvider {
     MiGraphX,
     #[cfg(feature = "directml")]
     DirectMl,
+    #[cfg(all(windows, feature = "winml"))]
+    Catalog(crate::winml::CatalogProvider),
 }
 
 impl ExecutionProvider {
     fn parse(name: &str) -> Option<Self> {
+        #[cfg(all(windows, feature = "winml"))]
+        if let Some(provider) = crate::winml::CATALOG_PROVIDERS
+            .iter()
+            .find(|provider| provider.launch_name == name)
+        {
+            return Some(Self::Catalog(*provider));
+        }
         match name {
             "cpu" => Some(Self::Cpu),
             #[cfg(feature = "cuda")]
@@ -142,6 +151,8 @@ impl ExecutionProvider {
             Self::MiGraphX => "migraphx",
             #[cfg(feature = "directml")]
             Self::DirectMl => "dml",
+            #[cfg(all(windows, feature = "winml"))]
+            Self::Catalog(provider) => provider.launch_name,
         }
     }
 
@@ -154,34 +165,44 @@ impl ExecutionProvider {
         feature = "openvino",
         feature = "rocm",
         feature = "migraphx",
-        feature = "directml"
+        feature = "directml",
+        feature = "winml"
     ))]
-    fn register(self, builder: &mut SessionBuilder, device_ordinal: i32) -> Result<(), G2gError> {
+    fn register(
+        self,
+        mut builder: SessionBuilder,
+        device_ordinal: i32,
+    ) -> Result<SessionBuilder, G2gError> {
         use ::ort::ep::ExecutionProvider as _;
+        let builder_ref = &mut builder;
         let registered = match self {
-            Self::Cpu => return Ok(()),
+            Self::Cpu => return Ok(builder),
+            #[cfg(all(windows, feature = "winml"))]
+            Self::Catalog(provider) => {
+                return register_catalog_provider(builder, provider, device_ordinal)
+            }
             #[cfg(feature = "cuda")]
             Self::Cuda => ::ort::ep::CUDA::default()
                 .with_device_id(device_ordinal)
-                .register(builder),
+                .register(builder_ref),
             #[cfg(feature = "tensorrt")]
             Self::TensorRt => ::ort::ep::TensorRT::default()
                 .with_device_id(device_ordinal)
-                .register(builder),
+                .register(builder_ref),
             #[cfg(feature = "openvino")]
-            Self::OpenVino => ::ort::ep::OpenVINO::default().register(builder),
+            Self::OpenVino => ::ort::ep::OpenVINO::default().register(builder_ref),
             #[cfg(feature = "rocm")]
             Self::Rocm => ::ort::ep::ROCm::default()
                 .with_device_id(device_ordinal)
-                .register(builder),
+                .register(builder_ref),
             #[cfg(feature = "migraphx")]
             Self::MiGraphX => ::ort::ep::MIGraphX::default()
                 .with_device_id(device_ordinal)
-                .register(builder),
+                .register(builder_ref),
             #[cfg(feature = "directml")]
             Self::DirectMl => ::ort::ep::DirectML::default()
                 .with_device_id(device_ordinal)
-                .register(builder),
+                .register(builder_ref),
         };
         registered.map_err(|error| {
             // the caller only sees "invalid value", so name the cause here,
@@ -193,7 +214,8 @@ impl ExecutionProvider {
                 self.name()
             );
             G2gError::Hardware(HardwareError::Other)
-        })
+        })?;
+        Ok(builder)
     }
 
     #[cfg(not(any(
@@ -202,10 +224,15 @@ impl ExecutionProvider {
         feature = "openvino",
         feature = "rocm",
         feature = "migraphx",
-        feature = "directml"
+        feature = "directml",
+        feature = "winml"
     )))]
-    fn register(self, _builder: &mut SessionBuilder, _device_ordinal: i32) -> Result<(), G2gError> {
-        Ok(())
+    fn register(
+        self,
+        builder: SessionBuilder,
+        _device_ordinal: i32,
+    ) -> Result<SessionBuilder, G2gError> {
+        Ok(builder)
     }
 
     fn vendor(self) -> Option<GpuVendor> {
@@ -224,6 +251,8 @@ impl ExecutionProvider {
             // DirectML runs on any vendor's D3D12 adapter
             #[cfg(feature = "directml")]
             Self::DirectMl => None,
+            #[cfg(all(windows, feature = "winml"))]
+            Self::Catalog(provider) => provider.vendor,
         }
     }
 }
@@ -272,9 +301,9 @@ impl InferenceBackend for OrtBackend {
     const PROPERTIES: &'static [PropertySpec] = ORT_INFER_PROPS;
 
     fn load(&self, path: &str) -> Result<OrtModel, G2gError> {
-        let mut builder = session_builder()?;
-        self.provider
-            .register(&mut builder, self.device_ordinal())?;
+        let mut builder = self
+            .provider
+            .register(session_builder()?, self.device_ordinal())?;
         let session = builder.commit_from_file(path).map_err(ort_err)?;
         let model = OrtModel::load(session)?;
         #[cfg(all(
@@ -788,21 +817,76 @@ pub(crate) fn ort_err<T>(_e: ::ort::Error<T>) -> G2gError {
 // ort allows one environment per process and refuses a second even after the first drops
 static ORT_ENVIRONMENT: std::sync::LazyLock<Result<::ort::environment::Environment, String>> =
     std::sync::LazyLock::new(|| {
-        ::ort::init()
+        #[cfg(not(feature = "winml"))]
+        let builder = ::ort::init();
+        #[cfg(all(windows, feature = "winml"))]
+        let builder = crate::winml::runtime_dir()
+            .map_err(|error| format!("{error:?}"))
+            .and_then(|dir| {
+                ::ort::init_from(dir.join(crate::winml::ONNX_RUNTIME_LIBRARY))
+                    .map_err(|error| error.to_string())
+            })?;
+        builder
             .with_name("g2g")
             .build()
             .map_err(|error| error.to_string())
     });
 
-pub fn session_builder() -> Result<SessionBuilder, G2gError> {
-    let environment = ORT_ENVIRONMENT.as_ref().map_err(|error| {
+fn ort_environment() -> Result<&'static ::ort::environment::Environment, G2gError> {
+    ORT_ENVIRONMENT.as_ref().map_err(|error| {
         g2g_core::g2g_error!(
             g2g_core::log::Target::category("OrtInference"),
             "ONNX Runtime environment could not be created: {error}"
         );
         G2gError::Hardware(HardwareError::Other)
-    })?;
-    Session::builder(environment).map_err(ort_err)
+    })
+}
+
+pub fn session_builder() -> Result<SessionBuilder, G2gError> {
+    Session::builder(ort_environment()?).map_err(ort_err)
+}
+
+// ort refuses to register one provider library twice in an environment
+#[cfg(all(windows, feature = "winml"))]
+static REGISTERED_CATALOG_PROVIDERS: std::sync::Mutex<Vec<&'static str>> =
+    std::sync::Mutex::new(Vec::new());
+
+#[cfg(all(windows, feature = "winml"))]
+fn register_catalog_provider(
+    builder: SessionBuilder,
+    provider: crate::winml::CatalogProvider,
+    device_ordinal: i32,
+) -> Result<SessionBuilder, G2gError> {
+    let environment = ort_environment()?;
+    let catalog_error = |message: String| {
+        g2g_core::g2g_error!(
+            g2g_core::log::Target::category("OrtInference"),
+            "{} execution provider could not be enabled: {message}",
+            provider.launch_name
+        );
+        G2gError::Hardware(HardwareError::Other)
+    };
+    {
+        let mut registered = REGISTERED_CATALOG_PROVIDERS
+            .lock()
+            .expect("no thread panics while registering");
+        if !registered.contains(&provider.ep_name) {
+            let library = crate::winml::ensure_provider_library(provider)?;
+            environment
+                .register_ep_library(provider.ep_name, &library)
+                .map_err(|error| catalog_error(error.to_string()))?;
+            registered.push(provider.ep_name);
+        }
+    }
+    let ordinal = usize::try_from(device_ordinal).expect("device-id is never below -1");
+    let device = environment
+        .devices()
+        .filter(|device| device.ep().is_ok_and(|ep| ep == provider.ep_name))
+        .nth(ordinal)
+        .ok_or_else(|| catalog_error(format!("it has no device {ordinal} on this host")))?;
+    builder
+        .with_devices([device], None)
+        .map_err(|error| catalog_error(error.to_string()))
 }
 
 #[cfg(all(

@@ -156,6 +156,13 @@ ORT_LIB_LOCATION=/usr/lib64 ORT_PREFER_DYNAMIC_LINK=1 \
   ORT_MIGRAPHX_MODEL_CACHE_PATH=~/.cache/g2g-migraphx \
   cargo test -p g2g-ml --features ort-hip,migraphx,launch --test m2106_hip_ortinfer
 
+# Windows ML on Windows 11 24H2. Unpack the Microsoft.Windows.AI.MachineLearning
+# NuGet package and copy its runtimes\win-x64\native DLLs next to the test
+# executables. The catalog downloads each provider the host lists on first use.
+cargo test -p g2g-ml --features ort,directml,winml --test ort_inference --test ort_execution_providers --no-run
+cp <package>/runtimes/win-x64/native/*.dll "$CARGO_TARGET_DIR/debug/deps/"
+cargo test -p g2g-ml --features ort,directml,winml --test ort_inference --test ort_execution_providers -- --nocapture
+
 # Pure-Rust Burn over wgpu (any Vulkan/Metal/DX12 adapter):
 cargo test -p g2g-ml --features burn --test burn_inference -- --nocapture
 

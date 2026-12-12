@@ -22,6 +22,14 @@
 // in-crate paths can't collide with the `ort` dependency crate.
 #[cfg(feature = "ort")]
 pub mod ortinfer;
+// Windows ML's provider catalog, the vendor execution providers it downloads
+#[cfg(all(windows, feature = "winml"))]
+pub mod winml;
+#[cfg(all(feature = "winml", not(windows)))]
+compile_error!("the winml feature is Windows only");
+// both name the OpenVINO provider `openvino`, one from ort's build and one from the catalog
+#[cfg(all(feature = "winml", feature = "openvino"))]
+compile_error!("winml and openvino both provide `execution-provider=openvino`, enable one");
 
 // The inference element body shared by every model runtime, generic over the
 // runtime that loads and runs the model.

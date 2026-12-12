@@ -235,6 +235,19 @@ against the stock download (`ort` has no prebuilt binaries for them) but
 register only on an ONNX Runtime built with that provider, linked through
 `ORT_LIB_LOCATION`.
 
+With `winml` (Windows 11 24H2), ONNX Runtime and DirectML load from the Windows ML
+runtime DLLs beside the executable (`onnxruntime.dll`, `DirectML.dll` and
+`Microsoft.Windows.AI.MachineLearning.dll`, from the
+`Microsoft.Windows.AI.MachineLearning` NuGet package) instead of ort's download.
+`execution-provider=` then also takes the vendor providers in Windows ML's
+catalog: `nvtensorrtrtx`, `openvino`, `amdgpu`, `qnn`, `vitisai` and `webgpu`.
+The catalog lists only the providers that match the host's hardware, and
+downloads a provider's package on its first use, so the first load needs the
+network. The provider's library is registered with the process's ONNX Runtime
+environment once, and the session runs on that provider's `device-id`th device.
+MIGraphX is left out because the catalog deprecates it for AMD GPUs. `winml`
+and `openvino` both name a provider `openvino`, so they cannot be enabled together.
+
 With `ort-cuda-wgpu` (Linux), `ortinfer tensor-input=true` also takes the
 `MemoryDomain::WgpuBuffer` tensor `wgpupreprocess gpu-output=true` emits. Each of
 `wgpupreprocess`'s exported pool buffers is imported into CUDA once with
