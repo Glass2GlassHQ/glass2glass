@@ -84,6 +84,17 @@ cargo run --release -p g2g-ml --example ml_launch \
 `detections.jsonl` contains one record per frame with its timestamp, bounding
 boxes in 640×640 image coordinates, class IDs, and confidence scores.
 
+On Windows, `execution-provider=dml` runs the model on DirectML. On Windows 11
+24H2 the `winml` feature loads ONNX Runtime from Windows ML, which downloads a
+vendor execution provider on first use: `nvtensorrtrtx` on NVIDIA RTX GPUs,
+`openvino` on Intel, `amdgpu` and `vitisai` on AMD, `qnn` on Qualcomm, and
+`webgpu` on any GPU. With `ort-winml-wgpu`,
+`d3d12h264dec ! wgpupreprocess gpu-output=true ! ortinfer tensor-input=true execution-provider=nvtensorrtrtx`
+keeps each frame on the GPU from decode through inference. The Windows ML DLLs
+go next to the executable, as the
+[validation recipe](https://github.com/Glass2GlassHQ/glass2glass/blob/master/docs/validation.md#ml-inference)
+shows.
+
 ## Remote rendering with Bevy
 
 The standalone `bevy-g2g` crate demonstrates how to stream an application's

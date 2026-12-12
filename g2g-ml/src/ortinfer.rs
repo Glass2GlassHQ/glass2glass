@@ -801,14 +801,16 @@ const PROVIDER_PROP: PropertySpec = PropertySpec::new(
     "execution-provider",
     PropKind::Str,
     "execution provider to run the session on: cpu, or one the build includes \
-     (cuda, tensorrt, openvino, rocm, migraphx, dml)",
+     (cuda, tensorrt, openvino, rocm, migraphx, dml, and with winml the Windows ML \
+     catalog's nvtensorrtrtx, openvino, amdgpu, qnn, vitisai, webgpu)",
 );
 
 const DEVICE_ID_PROP: PropertySpec = PropertySpec::new(
     "device-id",
     PropKind::Int,
-    "GPU the cuda, tensorrt, rocm, migraphx or dml provider runs on, as CUDA, HIP or DXGI \
-     adapter order number it, -1 for the provider's device 0",
+    "GPU the provider runs on: the CUDA, HIP or DXGI adapter number for cuda, tensorrt, \
+     rocm, migraphx and dml, the nth device a Windows ML catalog provider lists, -1 for \
+     the provider's device 0",
 )
 .with_default("-1")
 .with_range("-1", "2147483647");
