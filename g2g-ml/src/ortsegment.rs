@@ -106,7 +106,7 @@ impl OrtSegmentation {
     /// Build a session from in-memory ONNX model bytes and validate the model
     /// contract (see module docs).
     pub fn from_memory(model_bytes: &[u8]) -> Result<Self, G2gError> {
-        let mut builder = Session::builder().map_err(ort_err)?;
+        let mut builder = crate::ortinfer::session_builder()?;
         let session = builder.commit_from_memory(model_bytes).map_err(ort_err)?;
         let mut element = Self::new();
         element.model = Some(SegModel::load(session)?);
@@ -124,7 +124,7 @@ impl OrtSegmentation {
     /// constructors do. The tensor-input mode and thresholds are preserved, so the
     /// properties can be set in any order.
     pub fn load_model(&mut self, path: &str) -> Result<(), G2gError> {
-        let mut builder = Session::builder().map_err(ort_err)?;
+        let mut builder = crate::ortinfer::session_builder()?;
         let session = builder.commit_from_file(path).map_err(ort_err)?;
         self.model = Some(SegModel::load(session)?);
         self.model_path = Some(path.to_owned());

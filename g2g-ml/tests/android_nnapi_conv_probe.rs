@@ -38,7 +38,6 @@ use g2g_core::{Caps, Dim, G2gError, Interlace, Rate, RawVideoFormat};
 use g2g_ml::ortinfer::OrtInference;
 
 use ::ort::ep::{NNAPI, XNNPACK};
-use ::ort::session::Session;
 use ::ort::value::Tensor;
 
 /// The committed int8 QDQ Conv->ReLU fixture (input f32 [1,3,4,4] -> [1,4,4,4]).
@@ -156,7 +155,7 @@ async fn nnapi_claims_the_quantized_conv() {
 
     // ORT appends `_<timestamp>.json`; end_profiling returns the full path.
     let profile_prefix = "/data/local/tmp/g2g_qconv_profile";
-    let mut session = Session::builder()
+    let mut session = g2g_ml::ortinfer::session_builder()
         .expect("builder")
         .with_execution_providers([NNAPI::default().build(), XNNPACK::default().build()])
         .expect("register NNAPI + XNNPACK")
@@ -222,7 +221,7 @@ async fn fully_on_tpu_with_uint8_input() {
     start_binder_threadpool(1);
 
     let profile_prefix = "/data/local/tmp/g2g_qconv_u8_profile";
-    let mut session = Session::builder()
+    let mut session = g2g_ml::ortinfer::session_builder()
         .expect("builder")
         .with_execution_providers([NNAPI::default().build(), XNNPACK::default().build()])
         .expect("register NNAPI + XNNPACK")

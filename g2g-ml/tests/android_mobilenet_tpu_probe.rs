@@ -42,7 +42,6 @@ use g2g_ml::postprocess::TensorPostprocess;
 use g2g_plugins::tensorconvert::{quantize_f32, TensorConvert};
 
 use ::ort::ep::NNAPI;
-use ::ort::session::Session;
 use ::ort::value::Tensor;
 
 const SIZE: u32 = 224;
@@ -226,7 +225,7 @@ async fn nnapi_claims_the_classifier() {
     let u8_input = quantize_f32(&floats, TensorDType::U8, scale, zp).expect("quantize to u8");
 
     let profile_prefix = "/data/local/tmp/g2g_mobilenet_profile";
-    let mut session = Session::builder()
+    let mut session = g2g_ml::ortinfer::session_builder()
         .expect("builder")
         .with_execution_providers([NNAPI::default().build()])
         .expect("register NNAPI")

@@ -43,7 +43,7 @@ use g2g_core::frame::{Frame, FrameTiming, PipelinePacket};
 use g2g_core::memory::MemoryDomain;
 use g2g_core::{
     AsyncElement, Caps, ConfigureOutcome, Dim, G2gError, OutputSink, Rate, RawVideoFormat,
-    SystemSlice, TensorDType, TensorLayout, TensorShape, VideoCodec,
+    TensorDType, TensorLayout, TensorShape, VideoCodec,
 };
 use g2g_ml::wgpuinfer::{linear_reference, WgpuInference};
 use g2g_ml::wgpupreprocess::{gpu_available, nv12_to_rgb_tensor, WgpuPreprocess};

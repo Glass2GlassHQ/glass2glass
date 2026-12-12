@@ -272,7 +272,7 @@ impl InferenceBackend for OrtBackend {
     const PROPERTIES: &'static [PropertySpec] = ORT_INFER_PROPS;
 
     fn load(&self, path: &str) -> Result<OrtModel, G2gError> {
-        let mut builder = Session::builder().map_err(ort_err)?;
+        let mut builder = session_builder()?;
         self.provider
             .register(&mut builder, self.device_ordinal())?;
         let session = builder.commit_from_file(path).map_err(ort_err)?;
@@ -332,7 +332,7 @@ impl Inference<OrtBackend> {
     /// Build a session from in-memory ONNX model bytes and validate the v1
     /// model contract (see module docs).
     pub fn from_memory(model_bytes: &[u8]) -> Result<Self, G2gError> {
-        let mut builder = Session::builder().map_err(ort_err)?;
+        let mut builder = session_builder()?;
         let session = builder.commit_from_memory(model_bytes).map_err(ort_err)?;
         Self::from_session(session)
     }
@@ -344,7 +344,7 @@ impl Inference<OrtBackend> {
     /// pipeline keeps flowing either way.
     #[cfg(feature = "directml")]
     pub fn from_memory_with_directml(model_bytes: &[u8]) -> Result<Self, G2gError> {
-        let builder = Session::builder().map_err(ort_err)?;
+        let builder = session_builder()?;
         let mut builder = builder
             .with_execution_providers([::ort::ep::DirectML::default().build()])
             .map_err(ort_err)?;
@@ -360,7 +360,7 @@ impl Inference<OrtBackend> {
     /// constructor variant.
     #[cfg(feature = "cuda")]
     pub fn from_memory_with_cuda(model_bytes: &[u8]) -> Result<Self, G2gError> {
-        let builder = Session::builder().map_err(ort_err)?;
+        let builder = session_builder()?;
         let mut builder = builder
             .with_execution_providers([::ort::ep::CUDA::default().build()])
             .map_err(ort_err)?;
@@ -374,7 +374,7 @@ impl Inference<OrtBackend> {
     /// the session silently runs on the CPU.
     #[cfg(feature = "tensorrt")]
     pub fn from_memory_with_tensorrt(model_bytes: &[u8]) -> Result<Self, G2gError> {
-        let builder = Session::builder().map_err(ort_err)?;
+        let builder = session_builder()?;
         let mut builder = builder
             .with_execution_providers([::ort::ep::TensorRT::default().build()])
             .map_err(ort_err)?;
@@ -388,7 +388,7 @@ impl Inference<OrtBackend> {
     /// OpenVINO-enabled build the session silently runs on the CPU.
     #[cfg(feature = "openvino")]
     pub fn from_memory_with_openvino(model_bytes: &[u8]) -> Result<Self, G2gError> {
-        let builder = Session::builder().map_err(ort_err)?;
+        let builder = session_builder()?;
         let mut builder = builder
             .with_execution_providers([::ort::ep::OpenVINO::default().build()])
             .map_err(ort_err)?;
@@ -402,7 +402,7 @@ impl Inference<OrtBackend> {
     /// ROCm-enabled build the session silently runs on the CPU.
     #[cfg(feature = "rocm")]
     pub fn from_memory_with_rocm(model_bytes: &[u8]) -> Result<Self, G2gError> {
-        let builder = Session::builder().map_err(ort_err)?;
+        let builder = session_builder()?;
         let mut builder = builder
             .with_execution_providers([::ort::ep::ROCm::default().build()])
             .map_err(ort_err)?;
@@ -416,7 +416,7 @@ impl Inference<OrtBackend> {
     /// a MIGraphX-enabled build the session silently runs on the CPU.
     #[cfg(feature = "migraphx")]
     pub fn from_memory_with_migraphx(model_bytes: &[u8]) -> Result<Self, G2gError> {
-        let builder = Session::builder().map_err(ort_err)?;
+        let builder = session_builder()?;
         let mut builder = builder
             .with_execution_providers([::ort::ep::MIGraphX::default().build()])
             .map_err(ort_err)?;
@@ -431,7 +431,7 @@ impl Inference<OrtBackend> {
     /// Android only, the `nnapi` feature links the Android ORT's NNAPI symbol.
     #[cfg(feature = "nnapi")]
     pub fn from_memory_with_nnapi(model_bytes: &[u8]) -> Result<Self, G2gError> {
-        let builder = Session::builder().map_err(ort_err)?;
+        let builder = session_builder()?;
         let mut builder = builder
             .with_execution_providers([::ort::ep::NNAPI::default().build()])
             .map_err(ort_err)?;
@@ -445,7 +445,7 @@ impl Inference<OrtBackend> {
     /// `xnnpack` feature links the Android ORT's XNNPACK symbol.
     #[cfg(feature = "xnnpack")]
     pub fn from_memory_with_xnnpack(model_bytes: &[u8]) -> Result<Self, G2gError> {
-        let builder = Session::builder().map_err(ort_err)?;
+        let builder = session_builder()?;
         let mut builder = builder
             .with_execution_providers([::ort::ep::XNNPACK::default().build()])
             .map_err(ort_err)?;
@@ -463,7 +463,7 @@ impl Inference<OrtBackend> {
     /// stack, the alternative to reaching the Hexagon through NNAPI.
     #[cfg(feature = "qnn")]
     pub fn from_memory_with_qnn(model_bytes: &[u8]) -> Result<Self, G2gError> {
-        let builder = Session::builder().map_err(ort_err)?;
+        let builder = session_builder()?;
         let mut builder = builder
             .with_execution_providers([::ort::ep::QNN::default().build()])
             .map_err(ort_err)?;
@@ -480,7 +480,7 @@ impl Inference<OrtBackend> {
     /// macOS / iOS sibling of NNAPI / QNN.
     #[cfg(feature = "coreml")]
     pub fn from_memory_with_coreml(model_bytes: &[u8]) -> Result<Self, G2gError> {
-        let builder = Session::builder().map_err(ort_err)?;
+        let builder = session_builder()?;
         let mut builder = builder
             .with_execution_providers([::ort::ep::CoreML::default().build()])
             .map_err(ort_err)?;
@@ -495,7 +495,7 @@ impl Inference<OrtBackend> {
     /// to XNNPACK / CPU), the MediaPipe delegate-with-fallback shape in one call.
     #[cfg(all(feature = "nnapi", feature = "xnnpack"))]
     pub fn from_memory_for_android(model_bytes: &[u8]) -> Result<Self, G2gError> {
-        let builder = Session::builder().map_err(ort_err)?;
+        let builder = session_builder()?;
         let mut builder = builder
             .with_execution_providers([
                 ::ort::ep::NNAPI::default().build(),
@@ -690,7 +690,7 @@ impl OrtModel {
     fn run_device_f32(
         &mut self,
         device_pointer: u64,
-        memory_device: ::ort::memory::AllocationDevice,
+        memory_device: ::ort::memory::AllocationDevice<'static>,
     ) -> Result<Vec<ModelOutput>, G2gError> {
         let (w, h) = (self.geometry.width as i64, self.geometry.height as i64);
         let memory = ::ort::memory::MemoryInfo::new(
@@ -785,6 +785,26 @@ pub(crate) fn ort_err<T>(_e: ::ort::Error<T>) -> G2gError {
     G2gError::Hardware(HardwareError::Other)
 }
 
+// ort allows one environment per process and refuses a second even after the first drops
+static ORT_ENVIRONMENT: std::sync::LazyLock<Result<::ort::environment::Environment, String>> =
+    std::sync::LazyLock::new(|| {
+        ::ort::init()
+            .with_name("g2g")
+            .build()
+            .map_err(|error| error.to_string())
+    });
+
+pub fn session_builder() -> Result<SessionBuilder, G2gError> {
+    let environment = ORT_ENVIRONMENT.as_ref().map_err(|error| {
+        g2g_core::g2g_error!(
+            g2g_core::log::Target::category("OrtInference"),
+            "ONNX Runtime environment could not be created: {error}"
+        );
+        G2gError::Hardware(HardwareError::Other)
+    })?;
+    Session::builder(environment).map_err(ort_err)
+}
+
 #[cfg(all(
     target_os = "linux",
     any(feature = "ort-cuda-wgpu", feature = "ort-hip-wgpu")
@@ -819,7 +839,7 @@ mod wgpu_input {
     }
 
     impl ImportedBuffer {
-        fn device_memory(&self) -> (u64, AllocationDevice) {
+        fn device_memory(&self) -> (u64, AllocationDevice<'static>) {
             match self {
                 #[cfg(feature = "ort-cuda-wgpu")]
                 Self::Cuda(buffer) => (buffer.device_pointer(), AllocationDevice::CUDA),
@@ -929,7 +949,7 @@ mod wgpu_input {
             fd: &Arc<OwnedFd>,
             size: u64,
             device_ordinal: i32,
-        ) -> Result<(u64, AllocationDevice), G2gError> {
+        ) -> Result<(u64, AllocationDevice<'static>), G2gError> {
             self.pooled.retain(|(slot, _)| slot.strong_count() > 0);
             if let Some((_, imported)) = self
                 .pooled
@@ -956,7 +976,7 @@ mod wgpu_input {
         tensor: &OwnedWgpuBuffer,
         size: u64,
         device_ordinal: i32,
-    ) -> Result<(u64, AllocationDevice), G2gError> {
+    ) -> Result<(u64, AllocationDevice<'static>), G2gError> {
         if (tensor.len as u64) < size {
             return Err(G2gError::CapsMismatch);
         }
