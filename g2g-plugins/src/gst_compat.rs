@@ -292,7 +292,7 @@ static GST_MAP: &[(&str, GstEquivalent)] = &[
     // Inference lives in `g2g-ml`, which the standard registry does not carry.
     ("onnxinference", GstEquivalent::Unsupported(
         "ONNX inference is the `g2g-ml` crate's `ortinfer` element (its `ort` feature), not a \
-         `g2g-plugins` one",
+         `g2g-plugins` one, with the same `execution-provider` names (`dml`, `migraphx`, ...)",
     )),
     ("streamiddemux", GstEquivalent::Unsupported(
         "no stream-id splitter; a demuxer's output pads are already one per stream \

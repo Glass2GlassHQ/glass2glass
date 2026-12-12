@@ -6,6 +6,7 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M2731: `ortinfer execution-provider=dml` runs the session on DirectML.
 - M2730: `sapsink` sends RTP like `udpsink` and announces the stream with SAP.
 - M2729: `rtph264depay`, `rtph265depay`, `rtpopusdepay` and six more are standalone elements behind the new `udpsrc caps=` property.
 - M2728: `rtph264pay`, `rtph265pay`, `rtpopuspay` and `rtpmp4gpay` are standalone elements emitting the new `Caps::Rtp`, and `udpsink` sends RTP packets instead of payloading.

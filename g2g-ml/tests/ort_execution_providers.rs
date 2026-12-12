@@ -34,6 +34,7 @@ fn built_in_providers() -> Vec<&'static str> {
         (cfg!(feature = "openvino"), "openvino"),
         (cfg!(feature = "rocm"), "rocm"),
         (cfg!(feature = "migraphx"), "migraphx"),
+        (cfg!(feature = "directml"), "dml"),
     ]
     .into_iter()
     .filter(|(built_in, _)| *built_in)

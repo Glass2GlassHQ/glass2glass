@@ -40,7 +40,8 @@
 //! delegate-with-fallback shape) are the same constructor pattern. All EP
 //! choices are constructor variants; the element shape never changes. TensorRT,
 //! OpenVINO, ROCm and MIGraphX have the same constructors behind their features.
-//! A launch line names the provider instead (`execution-provider=cuda`), and
+//! A launch line names the provider instead (`execution-provider=cuda`, or
+//! `dml` for DirectML as gst's `onnxinference` names it), and
 //! that path fails the load loud when the provider cannot be enabled.
 
 use crate::inference::{
@@ -102,6 +103,8 @@ pub enum ExecutionProvider {
     Rocm,
     #[cfg(feature = "migraphx")]
     MiGraphX,
+    #[cfg(feature = "directml")]
+    DirectMl,
 }
 
 impl ExecutionProvider {
@@ -118,6 +121,8 @@ impl ExecutionProvider {
             "rocm" => Some(Self::Rocm),
             #[cfg(feature = "migraphx")]
             "migraphx" => Some(Self::MiGraphX),
+            #[cfg(feature = "directml")]
+            "dml" => Some(Self::DirectMl),
             _ => None,
         }
     }
@@ -135,6 +140,8 @@ impl ExecutionProvider {
             Self::Rocm => "rocm",
             #[cfg(feature = "migraphx")]
             Self::MiGraphX => "migraphx",
+            #[cfg(feature = "directml")]
+            Self::DirectMl => "dml",
         }
     }
 
@@ -146,7 +153,8 @@ impl ExecutionProvider {
         feature = "tensorrt",
         feature = "openvino",
         feature = "rocm",
-        feature = "migraphx"
+        feature = "migraphx",
+        feature = "directml"
     ))]
     fn register(self, builder: &mut SessionBuilder, device_ordinal: i32) -> Result<(), G2gError> {
         use ::ort::ep::ExecutionProvider as _;
@@ -170,6 +178,10 @@ impl ExecutionProvider {
             Self::MiGraphX => ::ort::ep::MIGraphX::default()
                 .with_device_id(device_ordinal)
                 .register(builder),
+            #[cfg(feature = "directml")]
+            Self::DirectMl => ::ort::ep::DirectML::default()
+                .with_device_id(device_ordinal)
+                .register(builder),
         };
         registered.map_err(|error| {
             // the caller only sees "invalid value", so name the cause here,
@@ -189,7 +201,8 @@ impl ExecutionProvider {
         feature = "tensorrt",
         feature = "openvino",
         feature = "rocm",
-        feature = "migraphx"
+        feature = "migraphx",
+        feature = "directml"
     )))]
     fn register(self, _builder: &mut SessionBuilder, _device_ordinal: i32) -> Result<(), G2gError> {
         Ok(())
@@ -208,6 +221,9 @@ impl ExecutionProvider {
             Self::Rocm => Some(GpuVendor::Amd),
             #[cfg(feature = "migraphx")]
             Self::MiGraphX => Some(GpuVendor::Amd),
+            // DirectML runs on any vendor's D3D12 adapter
+            #[cfg(feature = "directml")]
+            Self::DirectMl => None,
         }
     }
 }
@@ -703,14 +719,14 @@ const PROVIDER_PROP: PropertySpec = PropertySpec::new(
     "execution-provider",
     PropKind::Str,
     "execution provider to run the session on: cpu, or one the build includes \
-     (cuda, tensorrt, openvino, rocm, migraphx)",
+     (cuda, tensorrt, openvino, rocm, migraphx, dml)",
 );
 
 const DEVICE_ID_PROP: PropertySpec = PropertySpec::new(
     "device-id",
     PropKind::Int,
-    "GPU the cuda, tensorrt, rocm or migraphx provider runs on, as CUDA or HIP number it, \
-     -1 for the provider's device 0",
+    "GPU the cuda, tensorrt, rocm, migraphx or dml provider runs on, as CUDA, HIP or DXGI \
+     adapter order number it, -1 for the provider's device 0",
 )
 .with_default("-1")
 .with_range("-1", "2147483647");

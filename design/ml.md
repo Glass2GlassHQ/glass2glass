@@ -225,8 +225,9 @@ the device is absent. On the desktop that is `from_memory_with_cuda` and
 `from_memory_with_migraphx` behind their features.
 
 A launch line names the provider instead: `ortinfer execution-provider=cuda`
-(also `tensorrt`, `openvino`, `rocm`, `migraphx`, each present when its feature
-is). Unlike the constructors, a named provider that cannot be enabled fails the
+(also `tensorrt`, `openvino`, `rocm`, `migraphx`, and `dml` for DirectML as gst's
+`onnxinference` names it, each present when its feature is). `device-id` picks
+the DirectML adapter by its DXGI enumeration order. Unlike the constructors, a named provider that cannot be enabled fails the
 model load loud, so a line that asks for the GPU never runs on the CPU
 unnoticed. `tensorrt` rides on the CUDA ONNX Runtime download and needs the
 TensorRT runtime libraries at load; `openvino`, `rocm` and `migraphx` build

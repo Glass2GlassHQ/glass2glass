@@ -89,13 +89,9 @@ fn model_contract_is_validated_at_construction() {
     assert_eq!(inf.output_shape(), &[1, 3, 2, 2]);
 }
 
-/// M26: the DirectML-registered session (with CPU fallback) must produce
-/// the same byte-exact results as the CPU path.
-#[cfg(feature = "directml")]
-#[tokio::test]
-async fn directml_session_infers_identically() {
-    let model = identity_model(&[1, 3, 2, 2]);
-    let mut inf = OrtInference::from_memory_with_directml(&model).expect("model loads");
+// the 2x2 identity model returns the RGB planes of its input, divided by 255
+#[cfg(any(feature = "directml", feature = "cuda"))]
+async fn assert_infers_identity(mut inf: OrtInference) {
     assert_eq!(inf.input_dims(), (2, 2));
     let narrowed = inf.intercept_caps(&rgba_caps(2, 2)).expect("2x2 accepted");
     inf.configure_pipeline(&narrowed).expect("configure");
@@ -132,6 +128,32 @@ async fn directml_session_infers_identically() {
     assert_eq!(values, expected);
 }
 
+/// M26: the DirectML-registered session (with CPU fallback) must produce
+/// the same byte-exact results as the CPU path.
+#[cfg(feature = "directml")]
+#[tokio::test]
+async fn directml_session_infers_identically() {
+    let model = identity_model(&[1, 3, 2, 2]);
+    assert_infers_identity(OrtInference::from_memory_with_directml(&model).expect("model loads"))
+        .await;
+}
+
+// a launch-named provider fails the load instead of falling back, so this ran on DirectML
+#[cfg(all(windows, feature = "directml"))]
+#[tokio::test]
+async fn launch_named_dml_session_infers_identically() {
+    use g2g_core::PropValue;
+
+    let path = std::env::temp_dir().join("g2g_ort_dml_identity.onnx");
+    std::fs::write(&path, identity_model(&[1, 3, 2, 2])).expect("write fixture model");
+    let mut inf = OrtInference::new();
+    inf.set_property("execution-provider", PropValue::Str("dml".into()))
+        .expect("dml is built in");
+    inf.set_property("model", PropValue::Str(path.to_str().unwrap().into()))
+        .expect("DirectML loads on this host");
+    assert_infers_identity(inf).await;
+}
+
 /// The CUDA-registered session (best-effort, CPU fallback when no NVIDIA
 /// device) must produce the same byte-exact results as the CPU path. On this
 /// host without CUDA it proves the EP wires/registers/runs via fallback, not
@@ -140,41 +162,7 @@ async fn directml_session_infers_identically() {
 #[tokio::test]
 async fn cuda_session_infers_identically() {
     let model = identity_model(&[1, 3, 2, 2]);
-    let mut inf = OrtInference::from_memory_with_cuda(&model).expect("model loads");
-    assert_eq!(inf.input_dims(), (2, 2));
-    let narrowed = inf.intercept_caps(&rgba_caps(2, 2)).expect("2x2 accepted");
-    inf.configure_pipeline(&narrowed).expect("configure");
-
-    let mut sink = Collect::default();
-    inf.process(
-        PipelinePacket::DataFrame(rgba_frame((0..16).collect(), 0)),
-        &mut sink,
-    )
-    .await
-    .expect("frame");
-    let values: Vec<f32> = sink
-        .packets
-        .iter()
-        .find_map(|p| match p {
-            PipelinePacket::DataFrame(f) => {
-                let slice = f.domain.as_system_slice()?;
-                Some(
-                    slice
-                        .as_chunks::<4>()
-                        .0
-                        .iter()
-                        .map(|c| f32::from_le_bytes(*c))
-                        .collect(),
-                )
-            }
-            _ => None,
-        })
-        .expect("one tensor frame");
-    let expected: Vec<f32> = [0u8, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14]
-        .iter()
-        .map(|b| *b as f32 / 255.0)
-        .collect();
-    assert_eq!(values, expected);
+    assert_infers_identity(OrtInference::from_memory_with_cuda(&model).expect("model loads")).await;
 }
 
 #[tokio::test]
