@@ -654,7 +654,10 @@ destination on a tokio `UdpSocket`. The RTP timestamp is the 90 kHz image of
 `FrameTiming::pts_ns`. `with_rtp(pt, ssrc)` and `with_max_payload(mtu)`
 configure the flow. The sink also keeps a bounded history of recently sent
 packets and honours a receive-side RTCP NACK by retransmitting from it
-(`with_retransmit(enabled, capacity)`).
+(`with_retransmit(enabled, capacity)`). With `auto-multicast` on it joins every
+multicast destination, on the `multicast-iface` interfaces when set, for IPv4
+and IPv6. `udpsink2` and `multiudpsink2`, the gst-plugins-rs names, are aliases
+for `udpsink`.
 
 Opus input selects `RtpOpusPacketizer` instead (RFC 7587): one Opus packet per
 RTP packet with no fragmentation, and the RTP timestamp at the 48 kHz Opus clock.
@@ -816,7 +819,11 @@ senders (source-specific multicast), as gst's `udpsrc2` does. An
 media-level line replacing the session-level one. `multicast-iface`
 lists interfaces to join the group on. With exactly one the socket is also bound
 to it (`SO_BINDTODEVICE`). Binding, port reuse and the group joins live in
-`udpsocket.rs`, shared with the RIST links and `PtpClient`. `timeout` posts
+`udpsocket.rs`, shared with `udpsink`, the RIST links and `PtpClient`. Every
+socket bound there has `IP_MULTICAST_ALL` off on Linux, so it receives only the
+groups it joined itself. Linux and macOS apply `IP_MULTICAST_LOOP` to the
+sending socket and Windows to the receiving one, so `loop` is a `udpsink`
+property except on Windows, where it is a `udpsrc` property. `timeout` posts
 `BusMessage::ReceiveTimeout`, gst's `GstUDPSrcTimeout`, each time that long
 passes with no datagram. The quiet time is kept in the receiver, since the RTP
 loop drops a pending read at every jitter or report deadline. Raw mode

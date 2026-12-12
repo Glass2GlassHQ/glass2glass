@@ -789,28 +789,22 @@ impl LinkSettings {
         local: std::net::SocketAddr,
         group: Option<std::net::IpAddr>,
     ) -> std::io::Result<std::net::UdpSocket> {
-        use crate::udpsocket::{bind_udp_socket, MulticastJoin, UdpBind};
-        use std::net::IpAddr;
+        use crate::udpsocket::{
+            bind_udp_socket, set_multicast_loop, set_multicast_ttl, MulticastJoin, UdpBind,
+        };
+        let join = group.map(|group| MulticastJoin {
+            group,
+            sources: &[],
+        });
         let socket = bind_udp_socket(UdpBind {
             local,
             ifaces: link.multicast_iface.as_slice(),
-            multicast: group.map(|group| MulticastJoin {
-                group,
-                sources: &[],
-            }),
+            multicast: join.as_slice(),
             reuse: group.is_some(),
         })?;
-        let ttl = u32::from(self.multicast_ttl);
-        match group {
-            None => {}
-            Some(IpAddr::V4(_)) => {
-                socket.set_multicast_ttl_v4(ttl)?;
-                socket.set_multicast_loop_v4(self.multicast_loopback)?;
-            }
-            Some(IpAddr::V6(_)) => {
-                socket.set_multicast_hops_v6(ttl)?;
-                socket.set_multicast_loop_v6(self.multicast_loopback)?;
-            }
+        if let Some(group) = group {
+            set_multicast_ttl(&socket, group, u32::from(self.multicast_ttl))?;
+            set_multicast_loop(&socket, group, self.multicast_loopback)?;
         }
         socket.set_nonblocking(true)?;
         Ok(socket.into())

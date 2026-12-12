@@ -58,7 +58,9 @@ use crate::rtpjitter::JitterConfig;
 use crate::rtprecv::{RtcpSocket, RtpRecvConfig, RtpSocketOptions, SessionTimeline, TrackTimeline};
 use crate::sdp::{SdpMedia, OPUS_CLOCK_HZ, OPUS_RTPMAP_CHANNELS};
 use crate::udprecv::{IdleReport, UdpReceiveConfig, UdpReceiver, MAX_DATAGRAM};
-use crate::udpsocket::{bind_udp_socket, unspecified_address, MulticastJoin, UdpBind};
+#[cfg(windows)]
+use crate::udpsocket::set_multicast_loop;
+use crate::udpsocket::{bind_udp_socket, comma_list, unspecified_address, MulticastJoin, UdpBind};
 
 // libopus decodes a mono packet into the stereo the RFC 7587 rtpmap always announces
 fn opus_caps() -> Caps {
@@ -146,6 +148,7 @@ pub struct UdpSrc {
     multicast_ifaces: Vec<String>,
     // as set, host names resolve when the socket binds
     source_filter: Vec<String>,
+    #[cfg(windows)]
     multicast_loop: bool,
     reuse: bool,
     receive_buffer_size: u32,
@@ -178,6 +181,7 @@ impl UdpSrc {
             multicast_ifaces: Vec::new(),
             source_filter: Vec::new(),
             // gst udpsrc2 defaults
+            #[cfg(windows)]
             multicast_loop: true,
             reuse: true,
             receive_buffer_size: 0,
@@ -428,22 +432,22 @@ impl UdpSrc {
             Some(_) => unspecified_address(self.bind, port),
             None => SocketAddr::new(self.bind.ip(), port),
         };
+        let join = group.map(|group| MulticastJoin {
+            group,
+            sources: ssm_sources,
+        });
         let socket = bind_udp_socket(UdpBind {
             local,
             ifaces: &self.multicast_ifaces,
-            multicast: group.map(|group| MulticastJoin {
-                group,
-                sources: ssm_sources,
-            }),
+            multicast: join.as_slice(),
             reuse: self.reuse,
         })
         .map_err(io_err)?;
-        match group {
-            Some(IpAddr::V4(_)) => socket.set_multicast_loop_v4(self.multicast_loop),
-            Some(IpAddr::V6(_)) => socket.set_multicast_loop_v6(self.multicast_loop),
-            None => Ok(()),
+        // windows applies IP_MULTICAST_LOOP to the receiving socket, other systems to the sender
+        #[cfg(windows)]
+        if let Some(group) = group {
+            set_multicast_loop(&socket, group, self.multicast_loop).map_err(io_err)?;
         }
-        .map_err(io_err)?;
         if self.receive_buffer_size > 0 {
             socket
                 .set_recv_buffer_size(self.receive_buffer_size as usize)
@@ -452,14 +456,6 @@ impl UdpSrc {
         socket.set_nonblocking(true).map_err(io_err)?;
         Ok(socket.into())
     }
-}
-
-fn comma_list(text: &str) -> Vec<String> {
-    text.split(',')
-        .map(str::trim)
-        .filter(|entry| !entry.is_empty())
-        .map(String::from)
-        .collect()
 }
 
 fn resolve_source_filter(hosts: &[String]) -> Result<Vec<IpAddr>, G2gError> {
@@ -741,10 +737,11 @@ impl SourceLoop for UdpSrc {
                 "drop the senders in source-filter instead of accepting only them",
             )
             .with_default("false"),
+            #[cfg(windows)]
             PropertySpec::new(
                 "loop",
                 PropKind::Bool,
-                "loop back multicast packets sent from this host",
+                "accept multicast sent from this host",
             )
             .with_default("true"),
             PropertySpec::new(
@@ -911,6 +908,7 @@ impl SourceLoop for UdpSrc {
                 self.udp.source_filter_exclusive = value.as_bool().ok_or(PropError::Type)?;
                 Ok(())
             }
+            #[cfg(windows)]
             "loop" => {
                 self.multicast_loop = value.as_bool().ok_or(PropError::Type)?;
                 Ok(())
@@ -983,6 +981,7 @@ impl SourceLoop for UdpSrc {
             "source-filter" => Some(PropValue::Str(self.source_filter.join(","))),
             "timeout" => Some(PropValue::Uint(self.receive_timeout_ns)),
             "source-filter-exclusive" => Some(PropValue::Bool(self.udp.source_filter_exclusive)),
+            #[cfg(windows)]
             "loop" => Some(PropValue::Bool(self.multicast_loop)),
             "reuse" => Some(PropValue::Bool(self.reuse)),
             "batch-size" => Some(PropValue::Uint(self.udp.batch_size as u64)),

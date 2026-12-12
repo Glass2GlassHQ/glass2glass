@@ -136,7 +136,7 @@ dtls-srtp = ["srtp", "std", "dep:dimpl", "dep:base64"]
 # UDP egress sink (M47): drives the sans-IO RtpH264Packetizer (M46) and sends
 # the RTP packets over a tokio UdpSocket. The I/O half of the live-egress path;
 # implies std and adds tokio's net feature. RTCP + RTSP ANNOUNCE/RECORD owed.
-udp-egress = ["std", "tokio/net"]
+udp-egress = ["std", "tokio/net", "dep:socket2"]
 # RTMP ingest source (RtmpSrc): accepts one RTMP publisher (ffmpeg/OBS) over TCP
 # and streams the demuxed FLV byte stream for `flvdemux`. The `rtmp` sans-IO
 # protocol module is pure no_std and always compiled; only the tokio TCP element
@@ -925,7 +925,7 @@ memchr = { version = "2.8", default-features = false }
 # optional (builds on all platforms); the module using it is Linux + `ptp` gated.
 libc = { version = "0.2", optional = true }
 # Socket options that must be set before bind (SO_REUSEADDR / SO_REUSEPORT,
-# SO_BINDTODEVICE) and multicast joins, for `ptp`, `rist` and `udp-ingress`.
+# SO_BINDTODEVICE) and multicast joins, for `ptp`, `rist`, `udp-ingress` and `udp-egress`.
 # PtpClient shares UDP 319 / 320 with a running ptp4l this way. std's UdpSocket
 # binds first. Its `all` feature is what exposes set_reuse_port.
 socket2 = { version = "0.6", features = ["all"], optional = true }

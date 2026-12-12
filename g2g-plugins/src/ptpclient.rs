@@ -173,10 +173,10 @@ fn bind_multicast(port: u16) -> io::Result<UdpSocket> {
     let sock = bind_udp_socket(UdpBind {
         local: SocketAddr::from(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port)),
         ifaces: &[],
-        multicast: Some(MulticastJoin {
+        multicast: &[MulticastJoin {
             group: PTP_PRIMARY.into(),
             sources: &[],
-        }),
+        }],
         reuse: true,
     })?;
     sock.set_read_timeout(Some(Duration::from_millis(200)))?;

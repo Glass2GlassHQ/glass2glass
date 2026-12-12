@@ -14,7 +14,7 @@ use socket2::{Domain, InterfaceIndexOrAddress, Protocol, Socket, Type};
 pub(crate) struct UdpBind<'a> {
     pub(crate) local: SocketAddr,
     pub(crate) ifaces: &'a [String],
-    pub(crate) multicast: Option<MulticastJoin<'a>>,
+    pub(crate) multicast: &'a [MulticastJoin<'a>],
     pub(crate) reuse: bool,
 }
 
@@ -28,7 +28,7 @@ pub(crate) fn bind_udp_socket(bind: UdpBind<'_>) -> io::Result<Socket> {
     let local = bind.local;
     let socket = Socket::new(Domain::for_address(local), Type::DGRAM, Some(Protocol::UDP))?;
     // gst udpsrc2 skips reuse on an ephemeral unicast port, which another socket could then share
-    let ephemeral_unicast = local.port() == 0 && bind.multicast.is_none();
+    let ephemeral_unicast = local.port() == 0 && bind.multicast.is_empty();
     if bind.reuse && !ephemeral_unicast {
         socket.set_reuse_address(true)?;
         #[cfg(not(windows))]
@@ -44,32 +44,63 @@ pub(crate) fn bind_udp_socket(bind: UdpBind<'_>) -> io::Result<Socket> {
     if let [iface] = bind.ifaces {
         socket.bind_device(Some(iface.as_bytes()))?;
     }
+    // linux delivers every group joined on the port by any socket unless IP_MULTICAST_ALL is off
+    #[cfg(target_os = "linux")]
+    match local.ip() {
+        IpAddr::V4(_) => socket.set_multicast_all_v4(false)?,
+        IpAddr::V6(_) => socket.set_multicast_all_v6(false)?,
+    }
     socket.bind(&local.into())?;
-    let Some(join) = bind.multicast else {
+    if bind.multicast.is_empty() {
         return Ok(socket);
-    };
+    }
     // interface 0 lets the kernel pick
     let join_on = if interface_indices.is_empty() {
         alloc::vec![0]
     } else {
         interface_indices
     };
-    for &index in &join_on {
-        join_group(&socket, join, index)?;
+    for &join in bind.multicast {
+        for &index in &join_on {
+            join_group(&socket, join, index)?;
+        }
     }
-    if join.group.is_ipv6() {
+    if bind.multicast.iter().any(|join| join.group.is_ipv6()) {
         socket.set_multicast_if_v6(join_on[0])?;
     }
     Ok(socket)
 }
 
-fn join_group(socket: &Socket, join: MulticastJoin<'_>, interface_index: u32) -> io::Result<()> {
-    // linux delivers every group joined on the port by any socket unless IP_MULTICAST_ALL is off
-    #[cfg(target_os = "linux")]
-    match join.group {
-        IpAddr::V4(_) => socket.set_multicast_all_v4(false)?,
-        IpAddr::V6(_) => socket.set_multicast_all_v6(false)?,
+#[cfg(any(feature = "rist", feature = "udp-egress"))]
+pub(crate) fn set_multicast_ttl(socket: &Socket, destination: IpAddr, ttl: u32) -> io::Result<()> {
+    match destination {
+        IpAddr::V4(_) => socket.set_multicast_ttl_v4(ttl),
+        IpAddr::V6(_) => socket.set_multicast_hops_v6(ttl),
     }
+}
+
+#[cfg(any(
+    feature = "rist",
+    all(feature = "udp-egress", not(windows)),
+    all(feature = "udp-ingress", windows)
+))]
+pub(crate) fn set_multicast_loop(socket: &Socket, group: IpAddr, loopback: bool) -> io::Result<()> {
+    match group {
+        IpAddr::V4(_) => socket.set_multicast_loop_v4(loopback),
+        IpAddr::V6(_) => socket.set_multicast_loop_v6(loopback),
+    }
+}
+
+#[cfg(any(feature = "udp-ingress", feature = "udp-egress"))]
+pub(crate) fn comma_list(text: &str) -> Vec<String> {
+    text.split(',')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .map(String::from)
+        .collect()
+}
+
+fn join_group(socket: &Socket, join: MulticastJoin<'_>, interface_index: u32) -> io::Result<()> {
     let sources: Vec<IpAddr> = join
         .sources
         .iter()
@@ -180,7 +211,7 @@ fn interface_index(_name: &str) -> io::Result<u32> {
     ))
 }
 
-#[cfg(any(feature = "rist", feature = "udp-ingress"))]
+#[cfg(any(feature = "rist", feature = "udp-ingress", feature = "udp-egress"))]
 pub(crate) fn unspecified_address(like: SocketAddr, port: u16) -> SocketAddr {
     if like.is_ipv6() {
         SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, port))

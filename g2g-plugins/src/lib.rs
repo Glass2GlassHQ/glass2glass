@@ -1187,12 +1187,17 @@ pub mod srturi;
 // Sans-IO RIST (VSF TR-06-1 Simple Profile) NACK, RTT echo and retransmission
 // pieces, always compiled. The tokio sink / source need the `rist` feature.
 pub mod rist;
-// UDP socket setup shared by the RIST links, udpsrc and the PTP client.
+// UDP socket setup shared by the RIST links, udpsrc, udpsink and the PTP client.
 #[cfg(feature = "rist")]
 pub mod ristsink;
 #[cfg(feature = "rist")]
 pub mod ristsrc;
-#[cfg(any(feature = "rist", feature = "udp-ingress", feature = "ptp"))]
+#[cfg(any(
+    feature = "rist",
+    feature = "udp-ingress",
+    feature = "udp-egress",
+    feature = "ptp"
+))]
 mod udpsocket;
 
 // UDP egress sink (M47): drives the M46 RtpH264Packetizer and sends RTP over a

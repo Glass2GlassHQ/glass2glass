@@ -6,6 +6,7 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M2727: `loop` moves from `udpsrc` to `udpsink` except on Windows, and `udpsink` gains `multicast-iface` and IPv6 multicast and answers to `udpsink2` and `multiudpsink2`.
 - M2726: `g2g-desktop` host stops its `--run` app and removes its X display lock on SIGTERM and SIGINT.
 - M2725: `wgpusink` creates its wgpu instance while the source connects, so the first frame shows about 200 ms sooner.
 - M2724: window sinks drop live frames while their window opens instead of stalling the pipeline behind it.

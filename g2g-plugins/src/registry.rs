@@ -3031,8 +3031,10 @@ fn register_aliases(reg: &mut Registry) {
     // `dynudpsink` is not an alias: its destination rides on per-buffer metadata,
     // which this sink has no equivalent of.
     reg.register_alias("multiudpsink", &["udpsink"]);
-    // gst-plugins-rs names its batched UDP receiver udpsrc2.
+    // gst-plugins-rs names its UDP elements udpsrc2, udpsink2 and multiudpsink2.
     reg.register_alias("udpsrc2", &["udpsrc"]);
+    reg.register_alias("udpsink2", &["udpsink"]);
+    reg.register_alias("multiudpsink2", &["udpsink"]);
     // gst's macOS audio element names.
     reg.register_alias("osxaudiosink", &["coreaudiosink", "fakesink"]);
     reg.register_alias("osxaudiosrc", &["coreaudiosrc"]);
@@ -3232,6 +3234,8 @@ pub static FEATURE_GATED_ELEMENTS: &[FeatureGatedElement] = &{
         // `udpsink` for it to resolve to, so the name reads as unknown.
         "multiudpsink" => "udp-egress";
         "udpsrc2" => "udp-ingress";
+        "udpsink2" => "udp-egress";
+        "multiudpsink2" => "udp-egress";
         "cotsink" => "udp-egress";
         "rtspserversink" => "rtsp-server";
         "rtspclientsink" => "rtsp-client-sink";

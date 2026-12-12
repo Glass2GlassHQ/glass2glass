@@ -364,6 +364,100 @@ async fn clients_fan_the_stream_out_to_two_receivers() {
     assert_identical(&second);
 }
 
+/// Administratively scoped, so the datagrams stay on this site.
+const LOOP_TEST_GROUP: std::net::Ipv4Addr = std::net::Ipv4Addr::new(239, 255, 42, 42);
+
+/// How long a receiver on this host waits for multicast it must not get.
+const NO_DATAGRAM_WAIT: Duration = Duration::from_millis(500);
+
+#[cfg(not(windows))]
+fn multicast_receiver() -> (StdUdpSocket, u16) {
+    let socket = StdUdpSocket::bind("0.0.0.0:0").expect("bind a multicast receiver");
+    socket
+        .join_multicast_v4(&LOOP_TEST_GROUP, &std::net::Ipv4Addr::UNSPECIFIED)
+        .expect("join the test group");
+    socket
+        .set_read_timeout(Some(NO_DATAGRAM_WAIT))
+        .expect("set a read timeout");
+    let port = socket.local_addr().expect("bound address").port();
+    (socket, port)
+}
+
+/// `loop` is a sender option: with it off, a receiver on the sending host gets nothing.
+#[cfg(not(windows))]
+#[tokio::test]
+async fn sink_loop_decides_whether_this_host_gets_its_multicast() {
+    let (receiver, port) = multicast_receiver();
+    let mut datagram = [0u8; DEFAULT_MAX_PAYLOAD];
+
+    send_fixture_to(format!("host={LOOP_TEST_GROUP} port={port} loop=false")).await;
+    assert!(
+        receiver.recv(&mut datagram).is_err(),
+        "loop=false keeps the multicast off this host"
+    );
+
+    send_fixture_to(format!("host={LOOP_TEST_GROUP} port={port} loop=true")).await;
+    let length = receiver
+        .recv(&mut datagram)
+        .expect("loop=true delivers the multicast on this host");
+    assert_eq!(length % TS_PACKET_SIZE, 0, "a datagram of whole TS packets");
+}
+
+/// Gap between the datagrams sent while a source starts up and binds.
+#[cfg(windows)]
+const MULTICAST_SEND_INTERVAL: Duration = Duration::from_millis(20);
+
+#[cfg(windows)]
+async fn source_gets_multicast_from_this_host(loopback: bool, wait: Duration) -> bool {
+    let port = free_port();
+    let mut source = UdpSrc::new(std::net::SocketAddr::from((LOOP_TEST_GROUP, port)))
+        .with_bytestream(ByteStreamEncoding::MpegTs)
+        .with_frame_limit(1);
+    source
+        .set_property("loop", PropValue::Bool(loopback))
+        .expect("udpsrc has loop on windows");
+    let mut sizes = SizeSink::default();
+    let sender = StdUdpSocket::bind("0.0.0.0:0").expect("bind a sender");
+    let send = async {
+        loop {
+            sender
+                .send_to(&[0; TS_PACKET_SIZE], (LOOP_TEST_GROUP, port))
+                .expect("send to the group");
+            tokio::time::sleep(MULTICAST_SEND_INTERVAL).await;
+        }
+    };
+    let receive = run_simple_pipeline(
+        &mut source,
+        &mut sizes,
+        &ZeroClock,
+        LatencyProfile::Live.link_capacity(),
+    );
+    tokio::time::timeout(wait, async {
+        tokio::select! {
+            result = receive => {
+                result.expect("the receive pipeline runs");
+            }
+            _ = send => {}
+        }
+    })
+    .await
+    .is_ok()
+}
+
+/// windows applies `loop` to the receiving socket, so it is a udpsrc property there.
+#[cfg(windows)]
+#[tokio::test]
+async fn source_loop_decides_whether_it_gets_this_hosts_multicast() {
+    assert!(
+        !source_gets_multicast_from_this_host(false, NO_DATAGRAM_WAIT).await,
+        "loop=false keeps this host's multicast out"
+    );
+    assert!(
+        source_gets_multicast_from_this_host(true, LOOPBACK_DEADLINE).await,
+        "loop=true takes this host's multicast"
+    );
+}
+
 /// The RTP-only knobs are refused once `bytestream-format` puts the source in
 /// raw mode, so a launch line cannot look configured and be ignored.
 #[test]
@@ -426,7 +520,7 @@ fn rtp_mode_is_still_the_default() {
     );
 }
 
-/// Both raw names build from a launch line, `multiudpsink` through its alias.
+/// The raw names build from a launch line, the gst-plugins-rs ones through their aliases.
 #[test]
 fn raw_names_build_from_a_launch_line() {
     let registry = default_registry();
@@ -443,6 +537,16 @@ fn raw_names_build_from_a_launch_line() {
         &format!(
             "filesrc location={} bytestream-format={TS_FORMAT} \
              ! multiudpsink clients=127.0.0.1:5004,127.0.0.1:5006",
+            fixture_path().display()
+        ),
+        &format!(
+            "filesrc location={} bytestream-format={TS_FORMAT} \
+             ! udpsink2 host=127.0.0.1 port=5004",
+            fixture_path().display()
+        ),
+        &format!(
+            "filesrc location={} bytestream-format={TS_FORMAT} \
+             ! multiudpsink2 clients=127.0.0.1:5004,127.0.0.1:5006",
             fixture_path().display()
         ),
     ] {

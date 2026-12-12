@@ -30,7 +30,7 @@ use alloc::boxed::Box;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
-use std::net::{IpAddr, SocketAddr, ToSocketAddrs, UdpSocket as StdUdpSocket};
+use std::net::{SocketAddr, ToSocketAddrs, UdpSocket as StdUdpSocket};
 
 use g2g_core::rtp::CaptureTimeExtensionIds;
 use g2g_core::{
@@ -52,6 +52,11 @@ use crate::rtpdepay::RtpEncoding;
 use crate::rtpklv::rtp_timestamp_at_clock;
 use crate::rtppay::{RtpH264Packetizer, RtpOpusPacketizer};
 use crate::rtx::{self, SentPackets};
+#[cfg(not(windows))]
+use crate::udpsocket::set_multicast_loop;
+use crate::udpsocket::{
+    bind_udp_socket, comma_list, set_multicast_ttl, unspecified_address, MulticastJoin, UdpBind,
+};
 use crate::ulpfec::{FecEncoder, InterleavedFecEncoder};
 
 #[derive(Debug)]
@@ -195,6 +200,9 @@ const DEFAULT_RETX_CAPACITY: usize = 1024;
 const DEFAULT_MULTICAST_TTL: u32 = 1;
 /// gst `udpsink auto-multicast` default: join a multicast destination group.
 const DEFAULT_AUTO_MULTICAST: bool = true;
+/// gst `udpsink loop` default: other sockets on this host get the sent multicast.
+#[cfg(not(windows))]
+const DEFAULT_MULTICAST_LOOP: bool = true;
 /// Separator between the `host:port` entries of the `clients` property.
 const CLIENTS_SEPARATOR: &str = ",";
 
@@ -317,6 +325,9 @@ pub struct UdpSink {
     auto_multicast: bool,
     /// `ttl-mc`, the hop count a multicast datagram gets.
     multicast_ttl: u32,
+    #[cfg(not(windows))]
+    multicast_loop: bool,
+    multicast_ifaces: Vec<String>,
     bind_port: u16,
     /// Set from the negotiated caps: raw datagram mode carrying this container.
     /// `None` is the RTP payloader path.
@@ -351,6 +362,9 @@ impl UdpSink {
             clients: Vec::new(),
             auto_multicast: DEFAULT_AUTO_MULTICAST,
             multicast_ttl: DEFAULT_MULTICAST_TTL,
+            #[cfg(not(windows))]
+            multicast_loop: DEFAULT_MULTICAST_LOOP,
+            multicast_ifaces: Vec::new(),
             bind_port: 0,
             bytestream: None,
             rtcp_sr_interval_ns: None,
@@ -690,26 +704,34 @@ impl AsyncElement for UdpSink {
         // a fixed bind-port is free again only once its last socket closes
         self.std_socket = None;
         self.socket = None;
-        let socket = StdUdpSocket::bind(("0.0.0.0", self.bind_port)).map_err(io_err)?;
+        let joins: Vec<MulticastJoin> = self
+            .destinations()
+            .iter()
+            .filter(|dest| self.auto_multicast && dest.ip().is_multicast())
+            .map(|dest| MulticastJoin {
+                group: dest.ip(),
+                sources: &[],
+            })
+            .collect();
+        let first_destination = self.destinations()[0];
+        let socket = bind_udp_socket(UdpBind {
+            local: unspecified_address(first_destination, self.bind_port),
+            ifaces: &self.multicast_ifaces,
+            multicast: &joins,
+            reuse: false,
+        })
+        .map_err(io_err)?;
+        set_multicast_ttl(&socket, first_destination.ip(), self.multicast_ttl).map_err(io_err)?;
+        // windows applies IP_MULTICAST_LOOP to the receiving socket, so udpsrc has `loop` there
+        #[cfg(not(windows))]
+        set_multicast_loop(&socket, first_destination.ip(), self.multicast_loop).map_err(io_err)?;
         socket.set_nonblocking(true).map_err(io_err)?;
-        socket
-            .set_multicast_ttl_v4(self.multicast_ttl)
-            .map_err(io_err)?;
-        for dest in self.destinations() {
-            if let (true, IpAddr::V4(ip)) = (self.auto_multicast, dest.ip()) {
-                if ip.is_multicast() {
-                    socket
-                        .join_multicast_v4(&ip, &std::net::Ipv4Addr::UNSPECIFIED)
-                        .map_err(io_err)?;
-                }
-            }
-        }
         // One destination gets a connected socket, so the RTP path can read the
         // peer's RTCP back off it; a client list has no single peer.
         if self.clients.is_empty() {
-            socket.connect(self.dest).map_err(io_err)?;
+            socket.connect(&self.dest.into()).map_err(io_err)?;
         }
-        self.std_socket = Some(socket);
+        self.std_socket = Some(socket.into());
         Ok(ConfigureOutcome::Accepted)
     }
 
@@ -785,6 +807,18 @@ impl AsyncElement for UdpSink {
             )
             .with_default("1")
             .with_range("0", "255"),
+            #[cfg(not(windows))]
+            PropertySpec::new(
+                "loop",
+                PropKind::Bool,
+                "deliver the sent multicast to sockets on this host",
+            )
+            .with_default("true"),
+            PropertySpec::new(
+                "multicast-iface",
+                PropKind::Str,
+                "comma-separated network interfaces to join the multicast group on",
+            ),
             PropertySpec::new(
                 "bind-port",
                 PropKind::Uint,
@@ -851,6 +885,15 @@ impl AsyncElement for UdpSink {
             }
             "auto-multicast" => {
                 self.auto_multicast = value.as_bool().ok_or(PropError::Type)?;
+                Ok(())
+            }
+            #[cfg(not(windows))]
+            "loop" => {
+                self.multicast_loop = value.as_bool().ok_or(PropError::Type)?;
+                Ok(())
+            }
+            "multicast-iface" => {
+                self.multicast_ifaces = comma_list(value.as_str().ok_or(PropError::Type)?);
                 Ok(())
             }
             "bind-port" => {
@@ -965,6 +1008,9 @@ impl AsyncElement for UdpSink {
             "clients" => Some(PropValue::Str(render_clients(&self.clients))),
             "auto-multicast" => Some(PropValue::Bool(self.auto_multicast)),
             "ttl-mc" => Some(PropValue::Uint(self.multicast_ttl as u64)),
+            #[cfg(not(windows))]
+            "loop" => Some(PropValue::Bool(self.multicast_loop)),
+            "multicast-iface" => Some(PropValue::Str(self.multicast_ifaces.join(","))),
             "bind-port" => Some(PropValue::Uint(u64::from(self.bind_port))),
             "fec-mode" => Some(PropValue::Str(self.fec_config.mode_str().into())),
             "fec-columns" => Some(PropValue::Uint(self.fec_config.columns as u64)),
