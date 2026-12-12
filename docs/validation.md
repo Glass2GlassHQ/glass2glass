@@ -162,6 +162,13 @@ ORT_LIB_LOCATION=/usr/lib64 ORT_PREFER_DYNAMIC_LINK=1 \
 cargo test -p g2g-ml --features ort,directml,winml --test ort_inference --test ort_execution_providers --no-run
 cp <package>/runtimes/win-x64/native/*.dll "$CARGO_TARGET_DIR/debug/deps/"
 cargo test -p g2g-ml --features ort,directml,winml --test ort_inference --test ort_execution_providers -- --nocapture
+# winmlcg needs the 2.9.42-experimental package's DLLs and the Microsoft.Direct3D.D3D12
+# 1.620.1 package's build/native/bin/x64/D3D12Core.dll in a D3D12 folder beside the exe
+cargo run -p g2g-ml --example ml_launch --features ml-launch,ort-winml-wgpu -- \
+  'filesrc location=g2g-plugins/tests/fixtures/h264_320x180.h264 ! h264parse ! d3d12h264dec
+    ! wgpupreprocess
+    ! ortinfer model=identity.onnx tensor-input=true execution-provider=winmlcg
+    ! filesink location=tensors.bin'
 # wgpupreprocess's D3D12 tensor and d3d12videodec's textures read by TensorRT-RTX,
 # with the same DLLs copied first:
 cargo test -p g2g-ml --features ort,ort-winml-wgpu --test ort_wgpu_tensor --test m2734_d3d12_decode_ortinfer

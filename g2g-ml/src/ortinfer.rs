@@ -113,7 +113,7 @@ pub enum ExecutionProvider {
     #[cfg(feature = "directml")]
     DirectMl,
     #[cfg(all(windows, feature = "winml"))]
-    Catalog(crate::winml::CatalogProvider),
+    WindowsMl(crate::winml::WindowsMlProvider),
 }
 
 #[cfg(any(
@@ -145,11 +145,11 @@ fn register_built_in(
 impl ExecutionProvider {
     fn parse(name: &str) -> Option<Self> {
         #[cfg(all(windows, feature = "winml"))]
-        if let Some(provider) = crate::winml::CATALOG_PROVIDERS
+        if let Some(provider) = crate::winml::WINDOWS_ML_PROVIDERS
             .iter()
             .find(|provider| provider.launch_name == name)
         {
-            return Some(Self::Catalog(*provider));
+            return Some(Self::WindowsMl(*provider));
         }
         match name {
             "cpu" => Some(Self::Cpu),
@@ -185,7 +185,7 @@ impl ExecutionProvider {
             #[cfg(feature = "directml")]
             Self::DirectMl => "dml",
             #[cfg(all(windows, feature = "winml"))]
-            Self::Catalog(provider) => provider.launch_name,
+            Self::WindowsMl(provider) => provider.launch_name,
         }
     }
 
@@ -209,7 +209,9 @@ impl ExecutionProvider {
         match self {
             Self::Cpu => Ok(builder),
             #[cfg(all(windows, feature = "winml"))]
-            Self::Catalog(provider) => register_catalog_provider(builder, provider, device_ordinal),
+            Self::WindowsMl(provider) => {
+                register_windows_ml_provider(builder, provider, device_ordinal)
+            }
             #[cfg(feature = "cuda")]
             Self::Cuda => register_built_in(
                 builder,
@@ -281,7 +283,7 @@ impl ExecutionProvider {
             #[cfg(feature = "directml")]
             Self::DirectMl => None,
             #[cfg(all(windows, feature = "winml"))]
-            Self::Catalog(provider) => provider.vendor,
+            Self::WindowsMl(provider) => provider.vendor,
         }
     }
 }
@@ -721,7 +723,7 @@ impl LoadedModel for OrtModel {
         &mut self,
         tensor: &g2g_core::memory::OwnedWgpuBuffer,
     ) -> Result<Vec<ModelOutput>, G2gError> {
-        let ExecutionProvider::Catalog(provider) = self.provider else {
+        let ExecutionProvider::WindowsMl(provider) = self.provider else {
             g2g_core::g2g_error!(
                 g2g_core::log::Target::category("OrtInference"),
                 "execution-provider={} cannot read a wgpu tensor, nvtensorrtrtx can",
@@ -729,7 +731,7 @@ impl LoadedModel for OrtModel {
             );
             return Err(G2gError::UnsupportedDomain);
         };
-        let device = catalog_device(provider, self.device_ordinal)?;
+        let device = windows_ml_device(provider, self.device_ordinal)?;
         let shape = [
             1,
             3,
@@ -835,14 +837,15 @@ const PROVIDER_PROP: PropertySpec = PropertySpec::new(
     PropKind::Str,
     "execution provider to run the session on: cpu, or one the build includes \
      (cuda, tensorrt, openvino, rocm, migraphx, dml, and with winml the Windows ML \
-     catalog's nvtensorrtrtx, openvino, amdgpu, qnn, vitisai, webgpu)",
+     catalog's nvtensorrtrtx, openvino, amdgpu, qnn, vitisai, webgpu, and the \
+     experimental winmlcg the Windows ML package ships)",
 );
 
 const DEVICE_ID_PROP: PropertySpec = PropertySpec::new(
     "device-id",
     PropKind::Int,
     "GPU the provider runs on: the CUDA, HIP or DXGI adapter number for cuda, tensorrt, \
-     rocm, migraphx and dml, the nth device a Windows ML catalog provider lists, -1 for \
+     rocm, migraphx and dml, the nth device a Windows ML provider lists, -1 for \
      the provider's device 0",
 )
 .with_default("-1")
@@ -936,11 +939,14 @@ pub fn session_builder() -> Result<SessionBuilder, G2gError> {
 
 // ort refuses to register one provider library twice in an environment
 #[cfg(all(windows, feature = "winml"))]
-static REGISTERED_CATALOG_PROVIDERS: std::sync::Mutex<Vec<&'static str>> =
+static REGISTERED_WINDOWS_ML_PROVIDERS: std::sync::Mutex<Vec<&'static str>> =
     std::sync::Mutex::new(Vec::new());
 
 #[cfg(all(windows, feature = "winml"))]
-fn catalog_error(provider: crate::winml::CatalogProvider, message: String) -> G2gError {
+fn windows_ml_provider_error(
+    provider: crate::winml::WindowsMlProvider,
+    message: String,
+) -> G2gError {
     g2g_core::g2g_error!(
         g2g_core::log::Target::category("OrtInference"),
         "{} execution provider could not be enabled: {message}",
@@ -950,32 +956,32 @@ fn catalog_error(provider: crate::winml::CatalogProvider, message: String) -> G2
 }
 
 #[cfg(all(windows, feature = "winml"))]
-fn register_catalog_provider(
+fn register_windows_ml_provider(
     builder: SessionBuilder,
-    provider: crate::winml::CatalogProvider,
+    provider: crate::winml::WindowsMlProvider,
     device_ordinal: i32,
 ) -> Result<SessionBuilder, G2gError> {
     let environment = ort_environment()?;
     {
-        let mut registered = REGISTERED_CATALOG_PROVIDERS
+        let mut registered = REGISTERED_WINDOWS_ML_PROVIDERS
             .lock()
             .expect("no thread panics while registering");
         if !registered.contains(&provider.ep_name) {
-            let library = crate::winml::ensure_provider_library(provider)?;
+            let library = crate::winml::provider_library(provider)?;
             environment
                 .register_ep_library(provider.ep_name, &library)
-                .map_err(|error| catalog_error(provider, error.to_string()))?;
+                .map_err(|error| windows_ml_provider_error(provider, error.to_string()))?;
             registered.push(provider.ep_name);
         }
     }
     builder
-        .with_devices([catalog_device(provider, device_ordinal)?], None)
-        .map_err(|error| catalog_error(provider, error.to_string()))
+        .with_devices([windows_ml_device(provider, device_ordinal)?], None)
+        .map_err(|error| windows_ml_provider_error(provider, error.to_string()))
 }
 
 #[cfg(all(windows, feature = "winml"))]
-fn catalog_device(
-    provider: crate::winml::CatalogProvider,
+fn windows_ml_device(
+    provider: crate::winml::WindowsMlProvider,
     device_ordinal: i32,
 ) -> Result<::ort::device::Device<'static>, G2gError> {
     let ordinal = usize::try_from(device_ordinal).expect("device-id is never below -1");
@@ -983,7 +989,9 @@ fn catalog_device(
         .devices()
         .filter(|device| device.ep().is_ok_and(|ep| ep == provider.ep_name))
         .nth(ordinal)
-        .ok_or_else(|| catalog_error(provider, format!("it has no device {ordinal} on this host")))
+        .ok_or_else(|| {
+            windows_ml_provider_error(provider, format!("it has no device {ordinal} on this host"))
+        })
 }
 
 #[cfg(all(

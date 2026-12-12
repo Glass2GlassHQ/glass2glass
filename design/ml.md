@@ -247,6 +247,12 @@ network. The provider's library is registered with the process's ONNX Runtime
 environment once, and the session runs on that provider's `device-id`th device.
 MIGraphX is left out because the catalog deprecates it for AMD GPUs. `winml`
 and `openvino` both name a provider `openvino`, so they cannot be enabled together.
+`execution-provider=winmlcg` is Windows ML's experimental compute graph provider
+(`WinMLCGExecutionProvider`). It comes with the package from 2.9.42-experimental as
+`WinMLCGEp.dll` beside the executable, not from the catalog, and creates its D3D12
+device from the Agility SDK runtime, so `D3D12\D3D12Core.dll` from
+`Microsoft.Direct3D.D3D12` 1.620.1 must also sit beside the executable. It has no
+GPU memory importer, so it reads system-memory tensors only.
 
 With `ort-winml-wgpu` (Windows), `ortinfer tensor-input=true` on `nvtensorrtrtx`
 takes the `MemoryDomain::WgpuBuffer` tensor `wgpupreprocess gpu-output=true`

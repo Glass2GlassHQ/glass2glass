@@ -12,43 +12,65 @@ const CATALOG_LIBRARY: &str = "Microsoft.Windows.AI.MachineLearning.dll";
 pub(crate) const ONNX_RUNTIME_LIBRARY: &str = "onnxruntime.dll";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CatalogProvider {
+pub enum ProviderLibrary {
+    // downloaded through the execution provider catalog on first use
+    Catalog,
+    // a DLL the Windows ML package puts beside the executable
+    Packaged(&'static str),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowsMlProvider {
     pub launch_name: &'static str,
     pub ep_name: &'static str,
     pub vendor: Option<GpuVendor>,
+    pub library: ProviderLibrary,
 }
 
 // the Windows ML 2.x catalog, MIGraphX left out since the catalog deprecates it for AMDGPU
-pub const CATALOG_PROVIDERS: [CatalogProvider; 6] = [
-    CatalogProvider {
+pub const WINDOWS_ML_PROVIDERS: [WindowsMlProvider; 7] = [
+    WindowsMlProvider {
         launch_name: "nvtensorrtrtx",
         ep_name: "NvTensorRTRTXExecutionProvider",
         vendor: Some(GpuVendor::Nvidia),
+        library: ProviderLibrary::Catalog,
     },
-    CatalogProvider {
+    WindowsMlProvider {
         launch_name: "openvino",
         ep_name: "OpenVINOExecutionProvider",
         vendor: None,
+        library: ProviderLibrary::Catalog,
     },
-    CatalogProvider {
+    WindowsMlProvider {
         launch_name: "amdgpu",
         ep_name: "AMDGPUExecutionProvider",
         vendor: Some(GpuVendor::Amd),
+        library: ProviderLibrary::Catalog,
     },
-    CatalogProvider {
+    WindowsMlProvider {
         launch_name: "qnn",
         ep_name: "QNNExecutionProvider",
         vendor: None,
+        library: ProviderLibrary::Catalog,
     },
-    CatalogProvider {
+    WindowsMlProvider {
         launch_name: "vitisai",
         ep_name: "VitisAIExecutionProvider",
         vendor: None,
+        library: ProviderLibrary::Catalog,
     },
-    CatalogProvider {
+    WindowsMlProvider {
         launch_name: "webgpu",
         ep_name: "WebGpuExecutionProvider",
         vendor: None,
+        library: ProviderLibrary::Catalog,
+    },
+    // experimental, in the Windows ML package from 2.9.42-experimental, compiles models from a file
+    WindowsMlProvider {
+        launch_name: "winmlcg",
+        ep_name: "WinMLCGExecutionProvider",
+        vendor: None,
+        library: ProviderLibrary::Packaged("WinMLCGEp.dll"),
     },
 ];
 
@@ -96,8 +118,15 @@ fn check(call: &str, result: Hresult) -> Result<(), G2gError> {
     Ok(())
 }
 
+pub(crate) fn provider_library(provider: WindowsMlProvider) -> Result<PathBuf, G2gError> {
+    match provider.library {
+        ProviderLibrary::Catalog => catalog_library(provider),
+        ProviderLibrary::Packaged(file) => Ok(runtime_dir()?.join(file)),
+    }
+}
+
 // downloads the provider on first use, which needs the network and can take minutes
-pub(crate) fn ensure_provider_library(provider: CatalogProvider) -> Result<PathBuf, G2gError> {
+fn catalog_library(provider: WindowsMlProvider) -> Result<PathBuf, G2gError> {
     let library_path = runtime_dir()?.join(CATALOG_LIBRARY);
     // SAFETY: loading runs the DLL's initialisation, the same as linking it as Windows ML's C API documents
     let library = unsafe { libloading::Library::new(&library_path) }.map_err(|error| {
@@ -137,7 +166,7 @@ pub(crate) fn ensure_provider_library(provider: CatalogProvider) -> Result<PathB
 }
 
 fn provider_library_path(
-    provider: CatalogProvider,
+    provider: WindowsMlProvider,
     catalog: CatalogHandle,
     find: CatalogFindProvider,
     ensure_ready: ProviderEnsureReady,

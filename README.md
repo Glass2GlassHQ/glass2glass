@@ -88,7 +88,8 @@ On Windows, `execution-provider=dml` runs the model on DirectML. On Windows 11
 24H2 the `winml` feature loads ONNX Runtime from Windows ML, which downloads a
 vendor execution provider on first use: `nvtensorrtrtx` on NVIDIA RTX GPUs,
 `openvino` on Intel, `amdgpu` and `vitisai` on AMD, `qnn` on Qualcomm, and
-`webgpu` on any GPU. With `ort-winml-wgpu`,
+`webgpu` on any GPU. The experimental `winmlcg` (Windows ML's compute graph
+provider) ships in the Windows ML 2.9.42-experimental package. With `ort-winml-wgpu`,
 `d3d12h264dec ! wgpupreprocess gpu-output=true ! ortinfer tensor-input=true execution-provider=nvtensorrtrtx`
 keeps each frame on the GPU from decode through inference. The Windows ML DLLs
 go next to the executable, as the
