@@ -304,6 +304,21 @@ g2g-launch audiotestsrc ! clocksync ! opusenc ! rtpopuspay ! udpsink host=192.0.
 
 Features: `udp-ingress` / `udp-egress` plus `opus`.
 
+### Announcing an RTP stream with SAP
+
+`sapsink` sends the RTP like `udpsink` and announces its SDP on the SAP group
+of the destination's multicast scope, so VLC's or ffmpeg's `sap://` listener
+finds the stream by name.
+
+```sh
+g2g-launch videotestsrc is-live=true ! openh264enc ! h264parse ! rtph264pay \
+    ! sapsink host=239.1.2.1 port=5004 session-name=lobby
+# receiver
+ffplay sap://239.255.255.255
+```
+
+Feature: `udp-egress`.
+
 ### Per-frame loss and latency across an RTP hop
 
 The sender writes each frame's capture time into an RTP header extension and

@@ -57,7 +57,9 @@ use crate::rtspserver::{
     interleaved_frame, push_interleaved, RtspEvent, RtspRequest, RtspResponder, TrackTransport,
     DEFAULT_SESSION_TIMEOUT_SECS, INTERLEAVED_HEADER_LEN, INTERLEAVED_MARKER,
 };
-use crate::sdp::{h264_media_section, onvif_metadata_media_section, session_description};
+use crate::sdp::{
+    h264_media_section, onvif_metadata_media_section, session_description, SessionHeader,
+};
 
 /// Default dynamic RTP payload type for H.264.
 const DEFAULT_PAYLOAD_TYPE: u8 = 96;
@@ -486,7 +488,7 @@ impl RtspServerSink {
                 TrackMedia::OnvifMetadata => onvif_metadata_media_section(self.payload_type, index),
             });
         }
-        Ok(session_description(&sections))
+        Ok(session_description(&SessionHeader::UNSPECIFIED, &sections))
     }
 
     /// Cache the parameter sets an access unit carries, so the SDP offered to the

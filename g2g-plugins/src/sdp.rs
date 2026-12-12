@@ -20,9 +20,10 @@
 //! set, or a missing field yields `None` / no geometry rather than a guess.
 //!
 //! The writer side ([`session_description`] and the per-codec media sections)
-//! builds the offers g2g sends: the RTSP server's DESCRIBE body and the
-//! `rtspclientsink` ANNOUNCE body.
+//! builds the offers g2g sends: the RTSP server's DESCRIBE body, the
+//! `rtspclientsink` ANNOUNCE body and the `sapsink` announcement.
 
+use core::net::{IpAddr, Ipv4Addr};
 use core::num::NonZeroU8;
 
 use alloc::format;
@@ -32,7 +33,7 @@ use alloc::vec::Vec;
 use g2g_core::caps::framerate_q16_from_fraction;
 use g2g_core::mediaclock::MediaClock;
 use g2g_core::rtp::{CaptureTimeExtensionIds, ABS_CAPTURE_TIME_URI, NTP_64_URI};
-use g2g_core::{AudioFormat, Caps, Dim, Rate, VideoCodec};
+use g2g_core::{AudioFormat, Caps, Dim, Rate, RtpPayloadFormat, VideoCodec};
 
 use crate::nalparse::NalCodec;
 use crate::rtpdepay::{Mp4aLatmAac, Mpeg4GenericAac, RtpEncoding};
@@ -599,13 +600,53 @@ const VIDEO_CLOCK_HZ: u32 = MediaClock::VIDEO_RATE_HZ;
 pub const OPUS_CLOCK_HZ: u32 = 48_000;
 pub const OPUS_RTPMAP_CHANNELS: u8 = 2;
 
-pub fn session_description(media_sections: &[String]) -> String {
-    let mut sdp = String::from(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionHeader<'a> {
+    pub session_id: u64,
+    pub session_version: u64,
+    pub origin_address: IpAddr,
+    pub name: &'a str,
+    pub connection_address: IpAddr,
+    pub multicast_ttl: u32,
+}
+
+impl SessionHeader<'static> {
+    // RTSP gives each stream's address in the SETUP reply, not in the SDP
+    pub const UNSPECIFIED: SessionHeader<'static> = SessionHeader {
+        session_id: 0,
+        session_version: 0,
+        origin_address: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        name: "g2g",
+        connection_address: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        multicast_ttl: 0,
+    };
+}
+
+fn network_address(address: IpAddr) -> String {
+    match address {
+        IpAddr::V4(v4) => format!("IN IP4 {v4}"),
+        IpAddr::V6(v6) => format!("IN IP6 {v6}"),
+    }
+}
+
+pub fn session_description(header: &SessionHeader<'_>, media_sections: &[String]) -> String {
+    let mut connection = network_address(header.connection_address);
+    // RFC 4566 section 5.7 requires the TTL on an IPv4 multicast address and forbids it on IPv6
+    if let IpAddr::V4(v4) = header.connection_address {
+        if v4.is_multicast() {
+            connection.push_str(&format!("/{}", header.multicast_ttl));
+        }
+    }
+    let mut sdp = format!(
         "v=0\r\n\
-         o=- 0 0 IN IP4 0.0.0.0\r\n\
-         s=g2g\r\n\
-         c=IN IP4 0.0.0.0\r\n\
+         o=- {} {} {}\r\n\
+         s={}\r\n\
+         c={connection}\r\n\
          t=0 0\r\n",
+        header.session_id,
+        header.session_version,
+        network_address(header.origin_address),
+        header.name,
     );
     for section in media_sections {
         sdp.push_str(section);
@@ -618,6 +659,21 @@ pub fn stream_control(stream_id: usize) -> String {
     format!("streamid={stream_id}")
 }
 
+fn rtp_media_lines(
+    kind: &str,
+    port: u16,
+    payload_type: u8,
+    rtpmap: &str,
+    fmtp: Option<&str>,
+) -> String {
+    let pt = payload_type & 0x7F;
+    let mut section = format!("m={kind} {port} RTP/AVP {pt}\r\na=rtpmap:{pt} {rtpmap}\r\n");
+    if let Some(fmtp) = fmtp {
+        section.push_str(&format!("a=fmtp:{pt} {fmtp}\r\n"));
+    }
+    section
+}
+
 fn media_section(
     kind: &str,
     payload_type: u8,
@@ -625,13 +681,39 @@ fn media_section(
     fmtp: Option<String>,
     stream_id: usize,
 ) -> String {
-    let pt = payload_type & 0x7F;
-    let mut section = format!("m={kind} 0 RTP/AVP {pt}\r\na=rtpmap:{pt} {rtpmap}\r\n");
-    if let Some(fmtp) = fmtp {
-        section.push_str(&format!("a=fmtp:{pt} {fmtp}\r\n"));
-    }
+    let mut section = rtp_media_lines(kind, 0, payload_type, rtpmap, fmtp.as_deref());
     section.push_str(&format!("a=control:{}\r\n", stream_control(stream_id)));
     section
+}
+
+// `None` until the caps state the payload format, payload type and clock rate
+pub fn rtp_caps_media_section(caps: &Caps, port: u16) -> Option<String> {
+    let Caps::Rtp {
+        format: Some(format),
+        payload_type: Some(payload_type),
+        clock_rate: Some(clock_rate),
+        fmtp,
+        media,
+    } = caps
+    else {
+        return None;
+    };
+    let mut rtpmap = format!("{}/{clock_rate}", format.encoding_name());
+    let channels = match (format, media.as_deref()) {
+        (RtpPayloadFormat::Opus, _) => Some(OPUS_RTPMAP_CHANNELS),
+        (_, Some(Caps::Audio { channels, .. })) => Some(*channels),
+        _ => None,
+    };
+    if let Some(channels) = channels {
+        rtpmap.push_str(&format!("/{channels}"));
+    }
+    Some(rtp_media_lines(
+        format.media_kind(),
+        port,
+        *payload_type,
+        &rtpmap,
+        fmtp.as_deref(),
+    ))
 }
 
 pub fn h264_media_section(
@@ -983,6 +1065,50 @@ mod tests {
     }
 
     #[test]
+    fn rtp_caps_session_reads_back_with_its_address_port_and_codec() {
+        let caps = Caps::Rtp {
+            format: Some(RtpPayloadFormat::Opus),
+            payload_type: Some(111),
+            clock_rate: Some(OPUS_CLOCK_HZ),
+            fmtp: opus_fmtp(OPUS_RTPMAP_CHANNELS),
+            media: None,
+        };
+        let header = SessionHeader {
+            session_id: 7,
+            session_version: 2,
+            origin_address: "192.0.2.1".parse().unwrap(),
+            name: "talk",
+            connection_address: "239.1.2.1".parse().unwrap(),
+            multicast_ttl: 16,
+        };
+        let section = rtp_caps_media_section(&caps, 5004).expect("stated RTP caps");
+        let sdp = session_description(&header, &[section]);
+        assert!(sdp.contains("o=- 7 2 IN IP4 192.0.2.1\r\n"), "{sdp}");
+        assert!(sdp.contains("c=IN IP4 239.1.2.1/16\r\n"), "{sdp}");
+        let media = SdpMedia::parse(&sdp).expect("an Opus section");
+        assert!(
+            matches!(
+                media.caps,
+                Caps::Audio {
+                    format: AudioFormat::Opus,
+                    channels: OPUS_RTPMAP_CHANNELS,
+                    sample_rate: OPUS_CLOCK_HZ,
+                    ..
+                }
+            ),
+            "{:?}",
+            media.caps
+        );
+        assert_eq!((media.address.as_str(), media.port), ("239.1.2.1", 5004));
+        assert_eq!((media.payload_type, media.clock_rate), (111, OPUS_CLOCK_HZ));
+        assert_eq!(
+            rtp_caps_media_section(&Caps::ANY_RTP, 5004),
+            None,
+            "caps without a payload type cannot be described"
+        );
+    }
+
+    #[test]
     fn capture_time_extmap_reads_back_as_the_ids_written() {
         let ids = CaptureTimeExtensionIds {
             abs_capture_time: NonZeroU8::new(7),
@@ -990,7 +1116,11 @@ mod tests {
         };
         let mut section = h264_media_section(96, None, None, 0);
         section.push_str(&capture_time_extmap(&ids));
-        let media = SdpMedia::parse(&session_description(&[section])).expect("an H.264 section");
+        let media = SdpMedia::parse(&session_description(
+            &SessionHeader::UNSPECIFIED,
+            &[section],
+        ))
+        .expect("an H.264 section");
         assert_eq!(media.capture_time_ids(), ids);
         assert_eq!(
             capture_time_extmap(&CaptureTimeExtensionIds::default()),

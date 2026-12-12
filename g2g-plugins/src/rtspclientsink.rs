@@ -50,7 +50,7 @@ use crate::rtspserver::{
     interleaved_frame, parse_interleaved_channels, parse_rtp_port, push_interleaved,
     INTERLEAVED_HEADER_LEN, INTERLEAVED_MARKER,
 };
-use crate::sdp::{capture_time_extmap, session_description, stream_control};
+use crate::sdp::{capture_time_extmap, session_description, stream_control, SessionHeader};
 
 const DEFAULT_USER_AGENT: &str = concat!("g2g/", env!("CARGO_PKG_VERSION"));
 const DEFAULT_RTSP_PORT: u16 = 554;
@@ -932,7 +932,7 @@ impl SessionParameters {
                 config.media_section(*pt, i) + capture_time_extmap(&capture_time_ids).as_str()
             })
             .collect();
-        let sdp = session_description(&sections);
+        let sdp = session_description(&SessionHeader::UNSPECIFIED, &sections);
         let announce = control
             .exchange(
                 "ANNOUNCE",

@@ -6,6 +6,7 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M2730: `sapsink` sends RTP like `udpsink` and announces the stream with SAP.
 - M2729: `rtph264depay`, `rtph265depay`, `rtpopusdepay` and six more are standalone elements behind the new `udpsrc caps=` property.
 - M2728: `rtph264pay`, `rtph265pay`, `rtpopuspay` and `rtpmp4gpay` are standalone elements emitting the new `Caps::Rtp`, and `udpsink` sends RTP packets instead of payloading.
 - M2727: `loop` moves from `udpsrc` to `udpsink` except on Windows, and `udpsink` gains `multicast-iface` and IPv6 multicast and answers to `udpsink2` and `multiudpsink2`.

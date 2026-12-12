@@ -302,6 +302,7 @@ Whole plugins answer by family rather than name:
 | gst names | g2g |
 | :--- | :--- |
 | `rtp*pay` / `rtp*depay` | `rtph264pay`, `rtph265pay`, `rtpopuspay` and `rtpmp4gpay` are elements, linked to `udpsink` as in gst. `rtph264depay`, `rtph265depay`, `rtpopusdepay`, `rtpmp4gdepay`, `rtpmp4adepay`, `rtpvp8depay`, `rtpvp9depay`, `rtpav1depay` and `rtpjpegdepay` follow `udpsrc caps="application/x-rtp,..."` as in gst, with no jitter buffer. `udpsrc encoding-name=...` (or an `sdp`) depayloads inside the source behind a jitter buffer, RTCP and NACK. `rtspsrc`, `rtspclientsink` and `webrtcsink` payload and depayload inside the transport |
+| `sapsink` | `rtph264pay ! sapsink host=239.1.2.1 port=5004`: plain `host` / `port` instead of gst's `sink_%u::dest-ip` / `dest-port` request pads, one stream per session |
 | `rtpbin`, `rtpsession`, `rtpjitterbuffer`, `rtprtx*`, `rtpulpfec*`, `rtpst2022-1-fec*` | `udpsrc` properties (`jitter-latency`, `jitter-depth`, `rtcp-rr-interval`, `nack`, `rtx-payload-type`, `fec-payload-type`, `flexfec-payload-type`) and `udpsink` properties (`rtcp-sr-interval`, `retransmit`, `fec-columns`, `fec-rows`) |
 | `gl*` | no OpenGL elements; `wgpusink`, `wgpucompositor`, `dmabuftowgpu` / `wgputodmabuf` |
 | `cuda*` | `nvdec` / `nvenc`, and `localcudasrc` / `localcudasink` for cross-process CUDA memory |

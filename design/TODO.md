@@ -220,6 +220,11 @@ libraries installed.
 
 ## Egress / transports
 
+- **sapsrc:** receive a SAP announcement (zlib-compressed ones included) and
+  play the session it describes, filtered by `session-id` or
+  `originating-source` as gst's sapsrc does. Reference peer: ffmpeg's `sap`
+  muxer.
+
 - **RTP over QUIC (RoQ):** implement after the draft becomes an RFC with an
   assigned ALPN. Candidate peers: mengelbart/roq (Go), meetecho/imquic.
 - **RTMP authentication:** publish through `rtmpsink`'s Adobe and Limelight

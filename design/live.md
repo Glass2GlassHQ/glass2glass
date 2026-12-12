@@ -673,6 +673,20 @@ packet with no fragmentation, and the RTP timestamp at the 48 kHz Opus clock.
 NACK, RTX, FEC and sender reports in `udpsink` work the same for every payload.
 A demuxer's leading `OpusHead` / `OpusTags` frames are not sent.
 
+### SAP
+
+`SapSink` (`sapsink.rs`, `udp-egress` feature) is `udpsink` plus an RFC 2974
+announcement of the stream's SDP, one stream per session. It wraps a `UdpSink`,
+so every `udpsink` property applies, and adds gst sapsink's `session-name`,
+`session-id`, `session-version`, `source-address` and `sap-addresses`. The SDP
+is built from the `Caps::Rtp` it receives (`sdp::rtp_caps_media_section` under
+`sdp::session_description`), so the payload type, clock rate and `fmtp` are the
+payloader's. Announcements go to port 9875 on the group of the destination's
+multicast scope (`sap::announcement_group`), uncompressed, first with the first
+packet and then every 200 to 400 s. A caps change that alters the media section
+raises the `o=` version and announces at once. EOS sends one deletion carrying
+the `o=` line. The message hash is the low 16 bits of FNV-1a 64 over the SDP.
+
 ### SRTP
 
 The `srtp` module (`srtp` feature) protects raw RTP and RTCP packets under an

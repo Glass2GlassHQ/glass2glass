@@ -3239,6 +3239,7 @@ pub static FEATURE_GATED_ELEMENTS: &[FeatureGatedElement] = &{
         "onvifmetadataextractor" => "onvif";
         "udpsrc" => "udp-ingress";
         "udpsink" => "udp-egress";
+        "sapsink" => "udp-egress";
         // The alias needs its own row: without `udp-egress` there is no
         // `udpsink` for it to resolve to, so the name reads as unknown.
         "multiudpsink" => "udp-egress";
@@ -3757,6 +3758,15 @@ fn register_feature_gated(reg: &mut Registry) {
     reg.register_launch(LaunchFactory::of::<UdpSink>("udpsink", || {
         Box::new(UdpSink::new("127.0.0.1:5004".parse().unwrap()))
     }));
+    #[cfg(feature = "udp-egress")]
+    reg.register_launch(LaunchFactory::of::<crate::sapsink::SapSink>(
+        "sapsink",
+        || {
+            Box::new(crate::sapsink::SapSink::new(
+                "127.0.0.1:5004".parse().unwrap(),
+            ))
+        },
+    ));
     #[cfg(feature = "udp-egress")]
     {
         use crate::rtppayloader::{PayloadedCodec, RtpPayloader};

@@ -21,7 +21,7 @@ use alloc::vec::Vec;
 
 use g2g_core::{Caps, VideoCodec};
 
-use crate::sdp::{h264_media_section, scan_sections, session_description, SdpMedia};
+use crate::sdp::{h264_media_section, scan_sections, session_description, SdpMedia, SessionHeader};
 
 /// What the I/O layer should do after a request, beyond sending the response.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -165,7 +165,10 @@ fn find_header<'a>(headers: &[(&'a str, &'a str)], name: &str) -> Option<&'a str
 /// in-band keyframe. Without them the media line is offered bare, which is what
 /// a client tuning in on Annex-B in-band parameter sets needs anyway.
 pub fn sdp_h264(payload_type: u8, sps: Option<&[u8]>, pps: Option<&[u8]>) -> String {
-    session_description(&[h264_media_section(payload_type, sps, pps, 0)])
+    session_description(
+        &SessionHeader::UNSPECIFIED,
+        &[h264_media_section(payload_type, sps, pps, 0)],
+    )
 }
 
 /// One media section of a publisher's ANNOUNCE.

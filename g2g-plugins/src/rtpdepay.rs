@@ -1160,9 +1160,12 @@ mod tests {
     // the format g2g's own AAC-hbr SDP declares, parsed back
     fn aac_hbr_format() -> Mpeg4GenericAac {
         let section = crate::sdp::aac_media_section(97, &AAC_CONFIG, AAC_RATE_HZ, 2, 0);
-        crate::sdp::SdpMedia::parse(&crate::sdp::session_description(&[section]))
-            .and_then(|media| media.mpeg4_generic_aac)
-            .expect("an AAC-hbr section")
+        crate::sdp::SdpMedia::parse(&crate::sdp::session_description(
+            &crate::sdp::SessionHeader::UNSPECIFIED,
+            &[section],
+        ))
+        .and_then(|media| media.mpeg4_generic_aac)
+        .expect("an AAC-hbr section")
     }
 
     fn adts(raw: &[u8]) -> Vec<u8> {

@@ -27,7 +27,7 @@ use g2g_core::rtp::RtpHeader;
 use g2g_core::{
     AsyncElement, ByteStreamEncoding, Caps, CapsConstraint, CapsSet, ConfigureOutcome,
     ElementMetadata, G2gError, OutputSink, PadTemplate, PadTemplates, PipelinePacket, PropError,
-    PropKind, PropValue, PropertySpec,
+    PropValue, PropertySpec,
 };
 
 use crate::bytestream::{carried_bytestream_caps, datagram_chunk, is_packet_encoding};
@@ -207,6 +207,116 @@ fn render_clients(clients: &[SocketAddr]) -> String {
 /// let sink = UdpSink::new("127.0.0.1:5004".parse::<SocketAddr>().unwrap())
 ///     .with_max_payload(1200);
 /// ```
+// the udpsink properties `UdpSink::set_property` handles, followed by the element's own entries
+macro_rules! udpsink_property_table {
+    ($($own:expr),* $(,)?) => {
+        &[
+            g2g_core::PropertySpec::new("host", g2g_core::PropKind::Str, "destination host (IP to send to)")
+                .with_default("127.0.0.1"),
+            g2g_core::PropertySpec::new("port", g2g_core::PropKind::Uint, "destination UDP port")
+                .with_range("0", "65535"),
+            g2g_core::PropertySpec::new("fec-mode", g2g_core::PropKind::Str, "forward error correction scheme")
+                .with_default("none")
+                .with_enum_values("none | off | ulpfec | ulpfec-interleaved | flexfec"),
+            g2g_core::PropertySpec::new(
+                "fec-columns",
+                g2g_core::PropKind::Uint,
+                "FEC block row length L (ULPFEC/FlexFEC group, or interleave stride)",
+            )
+            .with_default("4")
+            .with_range("1", "109"),
+            g2g_core::PropertySpec::new(
+                "fec-rows",
+                g2g_core::PropKind::Uint,
+                "FEC block depth D (1 = 1-D row repairs only; >1 adds column repairs)",
+            )
+            .with_default("1")
+            .with_range("1", "109"),
+            g2g_core::PropertySpec::new(
+                "fec-payload-type",
+                g2g_core::PropKind::Uint,
+                "RTP payload type of the FEC repair stream (0..=127)",
+            )
+            .with_range("0", "127"),
+            g2g_core::PropertySpec::new("fec-ssrc", g2g_core::PropKind::Uint, "SSRC of the FEC repair stream"),
+            g2g_core::PropertySpec::new(
+                "max-payload",
+                g2g_core::PropKind::Uint,
+                "max payload bytes per datagram a byte stream is split to (MPEG-TS on whole 188-byte packets)",
+            )
+            .with_default("1400")
+            .with_range("1", "65507"),
+            g2g_core::PropertySpec::new(
+                "clients",
+                g2g_core::PropKind::Str,
+                "comma separated host:port destinations; when set it replaces host/port",
+            )
+            .with_default(""),
+            g2g_core::PropertySpec::new(
+                "auto-multicast",
+                g2g_core::PropKind::Bool,
+                "join the group of a multicast destination",
+            )
+            .with_default("true"),
+            g2g_core::PropertySpec::new(
+                "ttl-mc",
+                g2g_core::PropKind::Uint,
+                "multicast time-to-live of the sent datagrams",
+            )
+            .with_default("1")
+            .with_range("0", "255"),
+            #[cfg(not(windows))]
+            g2g_core::PropertySpec::new(
+                "loop",
+                g2g_core::PropKind::Bool,
+                "deliver the sent multicast to sockets on this host",
+            )
+            .with_default("true"),
+            g2g_core::PropertySpec::new(
+                "multicast-iface",
+                g2g_core::PropKind::Str,
+                "comma-separated network interfaces to join the multicast group on",
+            ),
+            g2g_core::PropertySpec::new(
+                "bind-port",
+                g2g_core::PropKind::Uint,
+                "local UDP port to send from, 0 for any",
+            )
+            .with_default("0")
+            .with_range("0", "65535"),
+            g2g_core::PropertySpec::new(
+                "retransmit",
+                g2g_core::PropKind::Bool,
+                "honor RTPFB Generic NACK by resending from the packet history",
+            )
+            .with_default("true"),
+            g2g_core::PropertySpec::new(
+                "retx-capacity",
+                g2g_core::PropKind::Uint,
+                "recently sent packets kept for NACK resend",
+            )
+            .with_default("1024")
+            .with_range("1", "1048576"),
+            g2g_core::PropertySpec::new(
+                "rtcp-sr-interval",
+                g2g_core::PropKind::Uint,
+                "RTCP sender-report interval in milliseconds (0 = off)",
+            )
+            .with_default("0"),
+            g2g_core::PropertySpec::new(
+                "rtx-payload-type",
+                g2g_core::PropKind::Uint,
+                "RFC 4588 RTX stream payload type for NACK resends (0 = plain resend)",
+            )
+            .with_default("0")
+            .with_range("0", "127"),
+            g2g_core::PropertySpec::new("rtx-ssrc", g2g_core::PropKind::Uint, "SSRC of the RTX stream"),
+            $($own),*
+        ]
+    };
+}
+pub(crate) use udpsink_property_table;
+
 #[derive(Debug)]
 pub struct UdpSink {
     dest: SocketAddr,
@@ -254,7 +364,7 @@ pub struct UdpSink {
     /// Join a multicast destination group.
     auto_multicast: bool,
     /// `ttl-mc`, the hop count a multicast datagram gets.
-    multicast_ttl: u32,
+    pub(crate) multicast_ttl: u32,
     #[cfg(not(windows))]
     multicast_loop: bool,
     multicast_ifaces: Vec<String>,
@@ -451,7 +561,7 @@ impl UdpSink {
     }
 
     /// Where each datagram goes: the `clients` list when set, else `host`:`port`.
-    fn destinations(&self) -> &[SocketAddr] {
+    pub(crate) fn destinations(&self) -> &[SocketAddr] {
         if self.clients.is_empty() {
             core::slice::from_ref(&self.dest)
         } else {
@@ -478,6 +588,26 @@ impl UdpSink {
             socket.send_to(bytes, client).await.map_err(io_err)?;
         }
         Ok(self.clients.len() as u64)
+    }
+
+    pub(crate) fn bind_sending_socket(
+        &self,
+        destination: SocketAddr,
+        local_port: u16,
+        joins: &[MulticastJoin<'_>],
+    ) -> std::io::Result<socket2::Socket> {
+        let socket = bind_udp_socket(UdpBind {
+            local: unspecified_address(destination, local_port),
+            ifaces: &self.multicast_ifaces,
+            multicast: joins,
+            reuse: false,
+        })?;
+        set_multicast_ttl(&socket, destination.ip(), self.multicast_ttl)?;
+        // windows applies IP_MULTICAST_LOOP to the receiving socket, so udpsrc has `loop` there
+        #[cfg(not(windows))]
+        set_multicast_loop(&socket, destination.ip(), self.multicast_loop)?;
+        socket.set_nonblocking(true)?;
+        Ok(socket)
     }
 
     fn ensure_socket(&mut self) -> Result<(), G2gError> {
@@ -650,19 +780,9 @@ impl AsyncElement for UdpSink {
                 sources: &[],
             })
             .collect();
-        let first_destination = self.destinations()[0];
-        let socket = bind_udp_socket(UdpBind {
-            local: unspecified_address(first_destination, self.bind_port),
-            ifaces: &self.multicast_ifaces,
-            multicast: &joins,
-            reuse: false,
-        })
-        .map_err(io_err)?;
-        set_multicast_ttl(&socket, first_destination.ip(), self.multicast_ttl).map_err(io_err)?;
-        // windows applies IP_MULTICAST_LOOP to the receiving socket, so udpsrc has `loop` there
-        #[cfg(not(windows))]
-        set_multicast_loop(&socket, first_destination.ip(), self.multicast_loop).map_err(io_err)?;
-        socket.set_nonblocking(true).map_err(io_err)?;
+        let socket = self
+            .bind_sending_socket(self.destinations()[0], self.bind_port, &joins)
+            .map_err(io_err)?;
         // One destination gets a connected socket, so the RTP path can read the
         // peer's RTCP back off it; a client list has no single peer.
         if self.clients.is_empty() {
@@ -682,108 +802,7 @@ impl AsyncElement for UdpSink {
     }
 
     fn properties(&self) -> &'static [PropertySpec] {
-        const PROPS: &[PropertySpec] = &[
-            PropertySpec::new("host", PropKind::Str, "destination host (IP to send to)")
-                .with_default("127.0.0.1"),
-            PropertySpec::new("port", PropKind::Uint, "destination UDP port")
-                .with_range("0", "65535"),
-            PropertySpec::new("fec-mode", PropKind::Str, "forward error correction scheme")
-                .with_default("none")
-                .with_enum_values("none | off | ulpfec | ulpfec-interleaved | flexfec"),
-            PropertySpec::new(
-                "fec-columns",
-                PropKind::Uint,
-                "FEC block row length L (ULPFEC/FlexFEC group, or interleave stride)",
-            )
-            .with_default("4")
-            .with_range("1", "109"),
-            PropertySpec::new(
-                "fec-rows",
-                PropKind::Uint,
-                "FEC block depth D (1 = 1-D row repairs only; >1 adds column repairs)",
-            )
-            .with_default("1")
-            .with_range("1", "109"),
-            PropertySpec::new(
-                "fec-payload-type",
-                PropKind::Uint,
-                "RTP payload type of the FEC repair stream (0..=127)",
-            )
-            .with_range("0", "127"),
-            PropertySpec::new("fec-ssrc", PropKind::Uint, "SSRC of the FEC repair stream"),
-            PropertySpec::new(
-                "max-payload",
-                PropKind::Uint,
-                "max payload bytes per datagram a byte stream is split to (MPEG-TS on whole 188-byte packets)",
-            )
-            .with_default("1400")
-            .with_range("1", "65507"),
-            PropertySpec::new(
-                "clients",
-                PropKind::Str,
-                "comma separated host:port destinations; when set it replaces host/port",
-            )
-            .with_default(""),
-            PropertySpec::new(
-                "auto-multicast",
-                PropKind::Bool,
-                "join the group of a multicast destination",
-            )
-            .with_default("true"),
-            PropertySpec::new(
-                "ttl-mc",
-                PropKind::Uint,
-                "multicast time-to-live of the sent datagrams",
-            )
-            .with_default("1")
-            .with_range("0", "255"),
-            #[cfg(not(windows))]
-            PropertySpec::new(
-                "loop",
-                PropKind::Bool,
-                "deliver the sent multicast to sockets on this host",
-            )
-            .with_default("true"),
-            PropertySpec::new(
-                "multicast-iface",
-                PropKind::Str,
-                "comma-separated network interfaces to join the multicast group on",
-            ),
-            PropertySpec::new(
-                "bind-port",
-                PropKind::Uint,
-                "local UDP port to send from, 0 for any",
-            )
-            .with_default("0")
-            .with_range("0", "65535"),
-            PropertySpec::new(
-                "retransmit",
-                PropKind::Bool,
-                "honor RTPFB Generic NACK by resending from the packet history",
-            )
-            .with_default("true"),
-            PropertySpec::new(
-                "retx-capacity",
-                PropKind::Uint,
-                "recently sent packets kept for NACK resend",
-            )
-            .with_default("1024")
-            .with_range("1", "1048576"),
-            PropertySpec::new(
-                "rtcp-sr-interval",
-                PropKind::Uint,
-                "RTCP sender-report interval in milliseconds (0 = off)",
-            )
-            .with_default("0"),
-            PropertySpec::new(
-                "rtx-payload-type",
-                PropKind::Uint,
-                "RFC 4588 RTX stream payload type for NACK resends (0 = plain resend)",
-            )
-            .with_default("0")
-            .with_range("0", "127"),
-            PropertySpec::new("rtx-ssrc", PropKind::Uint, "SSRC of the RTX stream"),
-        ];
+        const PROPS: &[PropertySpec] = udpsink_property_table![];
         PROPS
     }
 

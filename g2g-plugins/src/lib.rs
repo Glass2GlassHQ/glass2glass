@@ -1175,6 +1175,12 @@ pub mod rtpdepayloader;
 // rtph264pay, rtph265pay, rtpopuspay and rtpmp4gpay
 #[cfg(feature = "udp-egress")]
 pub mod rtppayloader;
+// SAP (RFC 2974) announcement packets and their multicast groups
+#[cfg(feature = "udp-egress")]
+pub mod sap;
+// sapsink: udpsink plus a SAP announcement of the stream's SDP
+#[cfg(feature = "udp-egress")]
+pub mod sapsink;
 // what an RTP sender reads from a stream's first frame and how it packetizes it
 #[cfg(any(feature = "rtsp-client-sink", feature = "udp-egress"))]
 mod rtpstream;
