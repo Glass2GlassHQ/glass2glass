@@ -46,7 +46,7 @@ pub(crate) fn pixel_aspect_fraction(pixel_aspect: PixelAspect) -> (u128, u128) {
 
 #[cfg(any(
     all(windows, feature = "d3d11-sink"),
-    all(target_os = "linux", feature = "hip")
+    all(any(target_os = "linux", windows), feature = "hip")
 ))]
 pub(crate) fn transpose_pixel_aspect(pixel_aspect: PixelAspect) -> PixelAspect {
     match pixel_aspect {
@@ -392,7 +392,7 @@ mod tests {
         check_scaler_caps(crate::cudascale::CudaScale::new(), Rgba8, Rgba8).await;
     }
 
-    #[cfg(all(target_os = "linux", feature = "hip"))]
+    #[cfg(all(any(target_os = "linux", windows), feature = "hip"))]
     #[tokio::test]
     async fn hip_scaler_emits_the_resized_pixel_aspect() {
         use g2g_core::RawVideoFormat::Rgba8;

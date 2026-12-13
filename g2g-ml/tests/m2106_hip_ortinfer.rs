@@ -2,7 +2,11 @@
 //
 // SPDX-License-Identifier: MPL-2.0
 
-#![cfg(all(target_os = "linux", feature = "ort-hip", feature = "launch"))]
+#![cfg(all(
+    any(target_os = "linux", windows),
+    feature = "ort-hip",
+    feature = "launch"
+))]
 
 use g2g_core::clock::MonotonicClock;
 use g2g_core::memory::GpuVendor;

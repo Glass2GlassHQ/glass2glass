@@ -157,7 +157,7 @@ pub(crate) fn tight_plane(
 #[cfg(any(
     feature = "metadata",
     feature = "wgpu-sink",
-    all(target_os = "linux", feature = "hip"),
+    all(any(target_os = "linux", windows), feature = "hip"),
     all(target_os = "linux", feature = "std")
 ))]
 pub(crate) fn plane_shapes(
@@ -181,7 +181,7 @@ pub(crate) fn plane_shapes(
 #[cfg(any(
     feature = "metadata",
     feature = "wgpu-sink",
-    all(target_os = "linux", feature = "hip"),
+    all(any(target_os = "linux", windows), feature = "hip"),
     all(target_os = "linux", feature = "std")
 ))]
 pub(crate) fn pack_planes(
@@ -307,7 +307,7 @@ pub(crate) mod tests {
 
 #[cfg(any(
     feature = "wgpu-sink",
-    all(target_os = "linux", feature = "hip"),
+    all(any(target_os = "linux", windows), feature = "hip"),
     feature = "gstreamer"
 ))]
 #[derive(Debug, Clone, Copy)]
@@ -319,7 +319,7 @@ pub(crate) struct RawVideoGeometry {
 
 #[cfg(any(
     feature = "wgpu-sink",
-    all(target_os = "linux", feature = "hip"),
+    all(any(target_os = "linux", windows), feature = "hip"),
     feature = "gstreamer"
 ))]
 impl RawVideoGeometry {

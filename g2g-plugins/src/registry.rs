@@ -449,7 +449,7 @@ fn domain_converter(
     if let Some(converter) = crate::cuda::cuda_domain_converter(from, to, device) {
         return Some(converter);
     }
-    #[cfg(all(target_os = "linux", feature = "hip"))]
+    #[cfg(all(any(target_os = "linux", windows), feature = "hip"))]
     match (from, to) {
         (
             g2g_core::MemoryDomainKind::System
@@ -1837,7 +1837,7 @@ pub fn default_registry() -> Registry {
         })
         .with_input_kinds(&[StreamType::Video]),
     );
-    #[cfg(all(target_os = "linux", feature = "hip"))]
+    #[cfg(all(any(target_os = "linux", windows), feature = "hip"))]
     reg.register_muxer(
         MuxerFactory::new("hipcompositor", |inputs| {
             Box::new(crate::hipcompositor::HipCompositor::new(
@@ -4391,23 +4391,23 @@ fn register_feature_gated(reg: &mut Registry) {
     reg.register_launch(LaunchFactory::new("cudascale", Vec::new(), || {
         Box::new(crate::cudascale::CudaScale::new())
     }));
-    #[cfg(all(target_os = "linux", feature = "hip"))]
+    #[cfg(all(any(target_os = "linux", windows), feature = "hip"))]
     reg.register_launch(LaunchFactory::new("hipconvertscale", Vec::new(), || {
         Box::new(crate::hipconvertscale::HipConvertScale::new())
     }));
-    #[cfg(all(target_os = "linux", feature = "hip"))]
+    #[cfg(all(any(target_os = "linux", windows), feature = "hip"))]
     reg.register_launch(LaunchFactory::new("hipconvert", Vec::new(), || {
         Box::new(crate::hipconvertscale::HipConvertScale::convert_only())
     }));
-    #[cfg(all(target_os = "linux", feature = "hip"))]
+    #[cfg(all(any(target_os = "linux", windows), feature = "hip"))]
     reg.register_launch(LaunchFactory::new("hipscale", Vec::new(), || {
         Box::new(crate::hipconvertscale::HipConvertScale::scale_only())
     }));
-    #[cfg(all(target_os = "linux", feature = "hip"))]
+    #[cfg(all(any(target_os = "linux", windows), feature = "hip"))]
     reg.register_launch(LaunchFactory::new("hipdownload", Vec::new(), || {
         Box::new(crate::hipdownload::HipDownload::new())
     }));
-    #[cfg(all(target_os = "linux", feature = "hip"))]
+    #[cfg(all(any(target_os = "linux", windows), feature = "hip"))]
     reg.register_launch(LaunchFactory::new("hipupload", Vec::new(), || {
         Box::new(crate::hipupload::HipUpload::new())
     }));

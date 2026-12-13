@@ -265,6 +265,13 @@ launch holds its `Read` buffers until an event recorded after the kernel, since
 libhiprtc and libnvrtc ship with the HIP and CUDA toolkits, not the drivers, so a
 host with only the drivers returns `LibraryNotFound` from `compile`.
 
+On Windows the same code loads `amdhip64_7.dll` or `amdhip64_6.dll`, which the
+AMD display driver installs, or `nvcuda.dll`. The HIP SDK names hiprtc by its
+version (`hiprtc0702.dll`, `hiprtc0701.dll`) and its installer leaves its `bin`
+folder off `PATH`. nvrtc is `nvrtc64_130_0.dll` or `nvrtc64_120_0.dll`.
+External memory import (`HipExternalBuffer`, the dma-buf path of `hipupload`) is
+Linux only.
+
 `hipupload` offers upstream pinned host buffers from a pool
 (`hipHostMalloc` / `cuMemAllocHost`) through `AllocationParams::host_allocator`,
 so `v4l2src` and `libcamerasrc` copy captures straight into them. A frame in

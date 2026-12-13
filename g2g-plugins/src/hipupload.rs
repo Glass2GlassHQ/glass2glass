@@ -9,25 +9,35 @@ use alloc::boxed::Box;
 use alloc::sync::Arc;
 use std::sync::OnceLock;
 
+#[cfg(target_os = "linux")]
+use g2g_core::g2g_error;
 use g2g_core::log::{short_type_name, Target};
+#[cfg(target_os = "linux")]
+use g2g_core::memory::OwnedDmaBuf;
 use g2g_core::memory::{
-    DomainSet, GpuDevice, GpuVendor, MemoryDomainKind, OwnedCudaBuffer, OwnedDmaBuf, OwnedHipBuffer,
+    DomainSet, GpuDevice, GpuVendor, MemoryDomainKind, OwnedCudaBuffer, OwnedHipBuffer,
 };
 use g2g_core::meta::{Plane, PlaneLayout};
 use g2g_core::{
-    g2g_error, g2g_warn, AllocationParams, AsyncElement, Caps, CapsConstraint, ConfigureOutcome,
+    g2g_warn, AllocationParams, AsyncElement, Caps, CapsConstraint, ConfigureOutcome,
     ElementMetadata, Frame, G2gError, MemoryDomain, OutputSink, PipelinePacket, PropError,
     PropValue, PropertySpec, SystemSlice,
 };
 
+#[cfg(target_os = "linux")]
 use crate::dmabuffence::wait_for_producer;
+#[cfg(target_os = "linux")]
 use crate::dmabufimport::DmaBufImportCache;
+#[cfg(target_os = "linux")]
 use crate::dmabufmap::{dmabuf_len, DmaBufReadMap};
+#[cfg(target_os = "linux")]
+use crate::hip::HipExternalBuffer;
 use crate::hip::{
     hip_buffer, release_after, CrossDeviceCopier, DeviceStream, DeviceStreamCache, HipDevice,
-    HipEvent, HipExternalBuffer, HipMemoryPool, HipPinnedMemory, HipStream,
+    HipEvent, HipMemoryPool, HipPinnedMemory, HipStream,
 };
 use crate::hipdeviceid::{HipDeviceChoice, HIP_DEVICE_ID_PROP, HIP_VENDOR_PROP};
+#[cfg(target_os = "linux")]
 use crate::paddedrows::dmabuf_plane_layout;
 use crate::pixel::RawVideoGeometry;
 
@@ -39,7 +49,9 @@ struct UploadGpu {
     device: Arc<HipDevice>,
     stream: HipStream,
     pool: Option<HipMemoryPool>,
+    #[cfg(target_os = "linux")]
     dmabuf_imports: DmaBufImportCache<Arc<HipExternalBuffer>>,
+    #[cfg(target_os = "linux")]
     dmabuf_import_failed: bool,
 }
 
@@ -83,7 +95,9 @@ impl HipUpload {
                     stream: HipStream::new(&device)?,
                     device,
                     pool: None,
+                    #[cfg(target_os = "linux")]
                     dmabuf_imports: DmaBufImportCache::new(),
+                    #[cfg(target_os = "linux")]
                     dmabuf_import_failed: false,
                 }
             }
@@ -172,6 +186,7 @@ fn wrap_cuda(gpu: &DeviceStream, cuda: &OwnedCudaBuffer) -> Result<OwnedHipBuffe
     Ok(buffer.with_plane_layout(layout))
 }
 
+#[cfg(target_os = "linux")]
 fn upload_dmabuf(
     gpu: &mut UploadGpu,
     frames: &Arc<PinnedFrames>,
@@ -207,6 +222,7 @@ fn upload_dmabuf(
     Ok(upload(gpu, frames, bytes)?.with_plane_layout(layout))
 }
 
+#[cfg(target_os = "linux")]
 fn import_dmabuf(
     gpu: &mut UploadGpu,
     dmabuf: &OwnedDmaBuf,
@@ -268,10 +284,12 @@ impl AsyncElement for HipUpload {
     }
 
     fn input_domains(&self) -> DomainSet {
-        DomainSet::only(MemoryDomainKind::System)
+        let domains = DomainSet::only(MemoryDomainKind::System)
             .with(MemoryDomainKind::Cuda)
-            .with(MemoryDomainKind::DmaBuf)
-            .with(MemoryDomainKind::Hip)
+            .with(MemoryDomainKind::Hip);
+        #[cfg(target_os = "linux")]
+        let domains = domains.with(MemoryDomainKind::DmaBuf);
+        domains
     }
 
     fn output_memory(&self) -> MemoryDomainKind {
@@ -349,6 +367,7 @@ impl AsyncElement for HipUpload {
                             let wrapped = wrap_cuda(source, &cuda)?;
                             self.onto_chosen_device(wrapped).await?
                         }
+                        #[cfg(target_os = "linux")]
                         MemoryDomain::DmaBuf(dmabuf) => {
                             dmabuf.require_linear(short_type_name::<Self>())?;
                             wait_for_producer(&dmabuf).await.inspect_err(|_| {

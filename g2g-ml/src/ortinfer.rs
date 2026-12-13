@@ -77,17 +77,15 @@ pub struct OrtModel {
         any(feature = "ort-cuda-wgpu", feature = "ort-hip-wgpu")
     ))]
     wgpu_imports: wgpu_input::WgpuTensorImports,
-    #[cfg(all(target_os = "linux", feature = "ort-hip"))]
+    #[cfg(all(any(target_os = "linux", windows), feature = "ort-hip"))]
     hip_device: Option<std::sync::Arc<g2g_plugins::hip::HipDevice>>,
     #[cfg(all(windows, feature = "ort-winml-wgpu"))]
     d3d12_imports: d3d12_input::D3d12TensorImports,
     #[cfg(all(windows, feature = "ort-winml-wgpu"))]
     provider: ExecutionProvider,
     #[cfg(any(
-        all(
-            target_os = "linux",
-            any(feature = "ort-cuda-wgpu", feature = "ort-hip")
-        ),
+        all(target_os = "linux", feature = "ort-cuda-wgpu"),
+        all(any(target_os = "linux", windows), feature = "ort-hip"),
         all(windows, feature = "ort-winml-wgpu")
     ))]
     device_ordinal: i32,
@@ -338,10 +336,8 @@ impl InferenceBackend for OrtBackend {
         let session = builder.commit_from_file(path).map_err(ort_err)?;
         let model = OrtModel::load(session)?;
         #[cfg(any(
-            all(
-                target_os = "linux",
-                any(feature = "ort-cuda-wgpu", feature = "ort-hip")
-            ),
+            all(target_os = "linux", feature = "ort-cuda-wgpu"),
+            all(any(target_os = "linux", windows), feature = "ort-hip"),
             all(windows, feature = "ort-winml-wgpu")
         ))]
         let model = OrtModel {
@@ -642,17 +638,15 @@ impl OrtModel {
                 any(feature = "ort-cuda-wgpu", feature = "ort-hip-wgpu")
             ))]
             wgpu_imports: Default::default(),
-            #[cfg(all(target_os = "linux", feature = "ort-hip"))]
+            #[cfg(all(any(target_os = "linux", windows), feature = "ort-hip"))]
             hip_device: None,
             #[cfg(all(windows, feature = "ort-winml-wgpu"))]
             d3d12_imports: Default::default(),
             #[cfg(all(windows, feature = "ort-winml-wgpu"))]
             provider: ExecutionProvider::Cpu,
             #[cfg(any(
-                all(
-                    target_os = "linux",
-                    any(feature = "ort-cuda-wgpu", feature = "ort-hip")
-                ),
+                all(target_os = "linux", feature = "ort-cuda-wgpu"),
+                all(any(target_os = "linux", windows), feature = "ort-hip"),
                 all(windows, feature = "ort-winml-wgpu")
             ))]
             device_ordinal: DEFAULT_DEVICE_ORDINAL,
@@ -753,7 +747,7 @@ impl LoadedModel for OrtModel {
         extract_outputs(&self.output_names, &outputs)
     }
 
-    #[cfg(all(target_os = "linux", feature = "ort-hip"))]
+    #[cfg(all(any(target_os = "linux", windows), feature = "ort-hip"))]
     fn run_hip_f32(
         &mut self,
         tensor: &g2g_core::memory::OwnedHipBuffer,
@@ -794,9 +788,9 @@ impl LoadedModel for OrtModel {
     }
 }
 
-#[cfg(all(
-    target_os = "linux",
-    any(feature = "ort-cuda-wgpu", feature = "ort-hip")
+#[cfg(any(
+    all(target_os = "linux", feature = "ort-cuda-wgpu"),
+    all(any(target_os = "linux", windows), feature = "ort-hip")
 ))]
 impl OrtModel {
     fn f32_input_len(&self) -> u64 {

@@ -644,7 +644,7 @@ pub mod yuvmatrix;
     feature = "wgpu-sink",
     all(target_os = "linux", feature = "dmabuf-wgpu"),
     all(target_os = "linux", feature = "kms-sink"),
-    all(target_os = "linux", feature = "hip"),
+    all(any(target_os = "linux", windows), feature = "hip"),
     all(target_os = "linux", feature = "wayland-sink"),
     all(target_os = "linux", feature = "std")
 ))]
@@ -2236,17 +2236,17 @@ pub mod cudascale;
 mod dmabuffence;
 #[cfg(all(any(target_os = "linux", windows), feature = "cuda"))]
 pub mod gpurelease;
-#[cfg(all(target_os = "linux", feature = "hip"))]
+#[cfg(all(any(target_os = "linux", windows), feature = "hip"))]
 pub mod hip;
-#[cfg(all(target_os = "linux", feature = "hip"))]
+#[cfg(all(any(target_os = "linux", windows), feature = "hip"))]
 pub mod hipcompositor;
-#[cfg(all(target_os = "linux", feature = "hip"))]
+#[cfg(all(any(target_os = "linux", windows), feature = "hip"))]
 pub mod hipconvertscale;
-#[cfg(all(target_os = "linux", feature = "hip"))]
+#[cfg(all(any(target_os = "linux", windows), feature = "hip"))]
 mod hipdeviceid;
-#[cfg(all(target_os = "linux", feature = "hip"))]
+#[cfg(all(any(target_os = "linux", windows), feature = "hip"))]
 pub mod hipdownload;
-#[cfg(all(target_os = "linux", feature = "hip"))]
+#[cfg(all(any(target_os = "linux", windows), feature = "hip"))]
 pub mod hipupload;
 #[cfg(all(target_os = "linux", feature = "openvx"))]
 pub mod openvx;

@@ -347,7 +347,7 @@ const GPU_OUTPUT_PROP: PropertySpec = PropertySpec::new(
 pub(crate) static WGPU_COMPOSITOR_PROPS: &[PropertySpec] =
     compositor_props!([0 1 2 3 4 5 6 7], GPU_OUTPUT_PROP);
 
-#[cfg(all(target_os = "linux", feature = "hip"))]
+#[cfg(all(any(target_os = "linux", windows), feature = "hip"))]
 const HIP_FORMAT_PROP: PropertySpec = PropertySpec::new(
     "format",
     PropKind::Str,
@@ -355,7 +355,7 @@ const HIP_FORMAT_PROP: PropertySpec = PropertySpec::new(
 )
 .with_default("RGBA");
 
-#[cfg(all(target_os = "linux", feature = "hip"))]
+#[cfg(all(any(target_os = "linux", windows), feature = "hip"))]
 pub(crate) static HIP_COMPOSITOR_PROPS: &[PropertySpec] = compositor_props!(
     [0 1 2 3 4 5 6 7],
     HIP_FORMAT_PROP,

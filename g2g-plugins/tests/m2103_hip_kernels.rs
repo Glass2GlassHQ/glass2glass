@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: MPL-2.0
 
-#![cfg(all(target_os = "linux", feature = "hip"))]
+#![cfg(all(any(target_os = "linux", windows), feature = "hip"))]
 
 use std::sync::Arc;
 

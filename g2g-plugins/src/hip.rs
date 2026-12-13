@@ -11,6 +11,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::ffi::{c_char, c_void};
 use std::ffi::CString;
+#[cfg(target_os = "linux")]
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::sync::{Mutex, PoisonError};
 
@@ -23,10 +24,15 @@ use crate::gpurelease::{wait_until_released, GpuFence};
 use crate::pinnedframes::PinnedAllocation;
 
 // rocm-hip-devel ships the unversioned libamdhip64.so, ROCm 7 and 6 runtimes only the sonames
-const LIBAMDHIP: &str = "libamdhip64.so.7";
-const LIBAMDHIP_ROCM6: &str = "libamdhip64.so.6";
+#[cfg(target_os = "linux")]
+const LIBAMDHIP: [&str; 2] = ["libamdhip64.so.7", "libamdhip64.so.6"];
+// the AMD display driver installs amdhip64 in System32
+#[cfg(windows)]
+const LIBAMDHIP: [&str; 2] = ["amdhip64_7.dll", "amdhip64_6.dll"];
 const HIP_ERROR_SHARED_OBJECT_INIT_FAILED: i32 = 303;
+#[cfg(target_os = "linux")]
 const HIP_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD: u32 = 1;
+#[cfg(target_os = "linux")]
 const HIP_EXTERNAL_MEMORY_DEDICATED: u32 = 0x1;
 // hipStreamNonBlocking and CU_STREAM_NON_BLOCKING share the value
 const STREAM_NON_BLOCKING: u32 = 0x1;
@@ -36,15 +42,21 @@ const EVENT_DISABLE_TIMING: u32 = 0x2;
 const OUT_OF_MEMORY: i32 = 2;
 
 // libhiprtc and libnvrtc come with the HIP and CUDA toolkits, not with the drivers
-const LIBHIPRTC: &str = "libhiprtc.so.7";
-const LIBHIPRTC_ROCM6: &str = "libhiprtc.so.6";
-const LIBNVRTC: &str = "libnvrtc.so.13";
-const LIBNVRTC_CUDA12: &str = "libnvrtc.so.12";
+#[cfg(target_os = "linux")]
+const LIBHIPRTC: [&str; 2] = ["libhiprtc.so.7", "libhiprtc.so.6"];
+#[cfg(target_os = "linux")]
+const LIBNVRTC: [&str; 2] = ["libnvrtc.so.13", "libnvrtc.so.12"];
+// the HIP SDK names hiprtc by major and minor version, and its installer leaves its bin folder off PATH
+#[cfg(windows)]
+const LIBHIPRTC: [&str; 2] = ["hiprtc0702.dll", "hiprtc0701.dll"];
+#[cfg(windows)]
+const LIBNVRTC: [&str; 2] = ["nvrtc64_130_0.dll", "nvrtc64_120_0.dll"];
 // hiprtcResult and nvrtcResult share these values
 const RTC_SUCCESS: i32 = 0;
 const RTC_ERROR_INVALID_INPUT: i32 = 3;
 const RTC_ERROR_INTERNAL_ERROR: i32 = 11;
 
+#[cfg(target_os = "linux")]
 type HipExternalMemory = *mut c_void;
 type HipStreamHandle = *mut c_void;
 type HipEventHandle = *mut c_void;
@@ -53,6 +65,7 @@ type HipFunctionHandle = *mut c_void;
 type RtcProgram = *mut c_void;
 
 // `hipExternalMemoryHandleDesc`, its handle union written as the leading `int fd`
+#[cfg(target_os = "linux")]
 #[repr(C)]
 struct HipExternalMemoryHandleDesc {
     type_: u32,
@@ -64,6 +77,7 @@ struct HipExternalMemoryHandleDesc {
     reserved: [u32; 16],
 }
 
+#[cfg(target_os = "linux")]
 #[repr(C)]
 struct HipExternalMemoryBufferDesc {
     offset: u64,
@@ -73,23 +87,28 @@ struct HipExternalMemoryBufferDesc {
 }
 
 // sizes the C compiler gives the two structs on x86_64
+#[cfg(target_os = "linux")]
 const _: () = assert!(core::mem::size_of::<HipExternalMemoryHandleDesc>() == 104);
+#[cfg(target_os = "linux")]
 const _: () = assert!(core::mem::size_of::<HipExternalMemoryBufferDesc>() == 88);
 
 crate::shared_library::shared_library! {
-    struct LibAmdHip = LIBAMDHIP, LIBAMDHIP_ROCM6;
+    struct LibAmdHip = LIBAMDHIP[0], LIBAMDHIP[1];
     when missing return HIP_ERROR_SHARED_OBJECT_INIT_FAILED;
     fn hip_set_device = "hipSetDevice"(device: i32) -> i32;
     fn hip_device_get_name = "hipDeviceGetName"(name: *mut c_char, len: i32, device: i32) -> i32;
+    #[cfg(target_os = "linux")]
     fn hip_import_external_memory = "hipImportExternalMemory"(
         ext_mem_out: *mut HipExternalMemory,
         mem_handle_desc: *const HipExternalMemoryHandleDesc,
     ) -> i32;
+    #[cfg(target_os = "linux")]
     fn hip_external_memory_get_mapped_buffer = "hipExternalMemoryGetMappedBuffer"(
         device_pointer: *mut *mut c_void,
         ext_mem: HipExternalMemory,
         buffer_desc: *const HipExternalMemoryBufferDesc,
     ) -> i32;
+    #[cfg(target_os = "linux")]
     fn hip_destroy_external_memory = "hipDestroyExternalMemory"(ext_mem: HipExternalMemory) -> i32;
     fn hip_free = "hipFree"(pointer: *mut c_void) -> i32;
     fn hip_device_get_pci_bus_id = "hipDeviceGetPCIBusId"(
@@ -144,7 +163,7 @@ crate::shared_library::shared_library! {
 }
 
 crate::shared_library::shared_library! {
-    struct LibHipRtc = LIBHIPRTC, LIBHIPRTC_ROCM6;
+    struct LibHipRtc = LIBHIPRTC[0], LIBHIPRTC[1];
     when missing return RTC_ERROR_INTERNAL_ERROR;
     fn hiprtc_create_program = "hiprtcCreateProgram"(
         program: *mut RtcProgram,
@@ -163,7 +182,7 @@ crate::shared_library::shared_library! {
 }
 
 crate::shared_library::shared_library! {
-    struct LibNvrtc = LIBNVRTC, LIBNVRTC_CUDA12;
+    struct LibNvrtc = LIBNVRTC[0], LIBNVRTC[1];
     when missing return RTC_ERROR_INTERNAL_ERROR;
     fn nvrtc_create_program = "nvrtcCreateProgram"(
         program: *mut RtcProgram,
@@ -185,12 +204,13 @@ fn check(code: i32) -> Result<(), G2gError> {
     match code {
         0 => Ok(()),
         HIP_ERROR_SHARED_OBJECT_INIT_FAILED if LibAmdHip::get().is_none() => Err(
-            G2gError::Hardware(HardwareError::LibraryNotFound(LIBAMDHIP)),
+            G2gError::Hardware(HardwareError::LibraryNotFound(LIBAMDHIP[0])),
         ),
         code => Err(G2gError::Hardware(HardwareError::Hip(code))),
     }
 }
 
+#[cfg(target_os = "linux")]
 #[derive(Debug)]
 pub struct HipExternalBuffer {
     ext_mem: usize,
@@ -200,6 +220,7 @@ pub struct HipExternalBuffer {
     _fd: OwnedFd,
 }
 
+#[cfg(target_os = "linux")]
 impl HipExternalBuffer {
     /// # Safety
     /// `fd` must be an `OPAQUE_FD` export of a dedicated allocation, or on AMD a
@@ -250,6 +271,7 @@ impl HipExternalBuffer {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl Drop for HipExternalBuffer {
     fn drop(&mut self) {
         // SAFETY: the pointer and the import came from `import` on this device.
@@ -716,7 +738,7 @@ struct RuntimeCompiler {
 }
 
 const HIPRTC: RuntimeCompiler = RuntimeCompiler {
-    library: LIBHIPRTC,
+    library: LIBHIPRTC[0],
     is_loaded: || LibHipRtc::get().is_some(),
     create_program: hiprtc_create_program,
     compile_program: hiprtc_compile_program,
@@ -728,7 +750,7 @@ const HIPRTC: RuntimeCompiler = RuntimeCompiler {
 };
 
 const NVRTC: RuntimeCompiler = RuntimeCompiler {
-    library: LIBNVRTC,
+    library: LIBNVRTC[0],
     is_loaded: || LibNvrtc::get().is_some(),
     create_program: nvrtc_create_program,
     compile_program: nvrtc_compile_program,

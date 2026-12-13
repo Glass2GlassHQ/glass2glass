@@ -6,6 +6,7 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M2738: the `hip` elements and `ortinfer`'s HIP input run on Windows, on AMD through the HIP SDK and on NVIDIA through CUDA.
 - M2737: `ortinfer execution-provider=winmlcg` runs the session on Windows ML's experimental compute graph provider.
 - M2736: `wgpucolorconvert` scales to its output caps and `wgpupreprocess` reads RGBA, so a GPU-decoded frame reaches a model of any input size.
 - M2735: `ortinfer` waits for `wgpupreprocess`'s D3D12 tensor on the GPU through a shared fence instead of on the CPU.
