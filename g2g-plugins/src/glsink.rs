@@ -771,6 +771,9 @@ mod tests {
     #[test]
     fn window_uses_pixel_aspect_and_centres_the_picture_after_resize() {
         use g2g_core::{AspectRatio, PixelAspect};
+        let _egl = crate::EGL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
 
         let video = GlVideo {
             width: 4,
