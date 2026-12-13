@@ -901,7 +901,11 @@ pub(crate) fn input_tensor_dims(dtype: &ValueType) -> Result<(Vec<i64>, TensorDT
 
 // generic over the error's payload: builder-consuming ort calls return
 // `Error<SessionBuilder>` instead of the plain `Error<()>`.
-pub(crate) fn ort_err<T>(_e: ::ort::Error<T>) -> G2gError {
+pub(crate) fn ort_err<T>(error: ::ort::Error<T>) -> G2gError {
+    g2g_core::g2g_error!(
+        g2g_core::log::Target::category("OrtInference"),
+        "ONNX Runtime call failed: {error}"
+    );
     G2gError::Hardware(HardwareError::Other)
 }
 
