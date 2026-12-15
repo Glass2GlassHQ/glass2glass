@@ -60,6 +60,8 @@ pub use render::WgpuRenderContext;
 pub use render::{GlRenderContext, SoftwareRenderContext};
 pub use subtitles::SubtitleSlot;
 
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
 use audiosink::{AudioCallback, PlayerAudioSink, PLAYER_AUDIO_SINK, PLAYER_AUDIO_SINK_METADATA};
 use caps_probe::CapsProbe;
 use demux_probe::DemuxProbe;
