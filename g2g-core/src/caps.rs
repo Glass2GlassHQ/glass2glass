@@ -1006,6 +1006,10 @@ pub(crate) fn codec_gst_media_type(c: VideoCodec) -> String {
         VideoCodec::ProRes { .. } => "video/x-prores",
         VideoCodec::DnxHd => "video/x-dnxhd",
         VideoCodec::Jpeg2000 => "image/x-jpc",
+        VideoCodec::Dpx => "image/x-dpx",
+        VideoCodec::Tiff => "image/tiff",
+        VideoCodec::Exr => "image/x-exr",
+        VideoCodec::Bmp => "image/bmp",
         // GStreamer keeps VC-1 under the Windows Media Video type, told apart
         // by `wmvversion=3, format=WVC1`; the fields do not survive here, so the
         // codec split stays in the caps.
@@ -2515,6 +2519,11 @@ pub enum VideoCodec {
     Tagged(CodecTag),
     // one JPEG 2000 codestream per frame, as MXF and DCPs carry it
     Jpeg2000,
+    // the still image formats film scans and VFX renders come in, one file a frame
+    Dpx,
+    Tiff,
+    Exr,
+    Bmp,
 }
 
 // The tag a container stores for a codec, in the namespace that gives it meaning.

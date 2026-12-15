@@ -15,24 +15,33 @@
 //!
 //! With a `framerate` the source is gst's `imagesequencesrc`: the same file
 //! walk, but the output rate is stated and each file is stamped on that grid,
-//! so a sequence of stills plays as a clip. Without one the files carry no
-//! timing, which is `multifilesrc`.
+//! so a sequence of stills plays as a clip and seeks by time. Without one the
+//! files carry no timing, which is `multifilesrc`.
+//!
+//! A `list` names the files instead of the pattern: a text file holding one
+//! path a line, read in order, which takes sequences whose names skip numbers
+//! or follow no pattern at all.
 
 use core::future::Future;
 use core::pin::Pin;
 
 use alloc::boxed::Box;
 use alloc::string::String;
+use alloc::vec::Vec;
 
 use std::fs::File;
 use std::io::Read;
+use std::path::PathBuf;
 
 use g2g_core::caps::framerate_q16_from_fraction;
 use g2g_core::frame::Frame;
-use g2g_core::runtime::SourceLoop;
+use g2g_core::runtime::{
+    eos_then_wait_for_seek, flushing_only, SeekController, SeekFormat, SourceLoop,
+};
 use g2g_core::{
     Caps, CapsConstraint, CapsSet, ConfigureOutcome, ElementMetadata, FrameTiming, G2gError,
-    OutputSink, PipelinePacket, PropError, PropKind, PropValue, PropertySpec, Rate, VideoCodec,
+    OutputSink, PipelinePacket, PropError, PropKind, PropValue, PropertySpec, Rate, Segment,
+    VideoCodec,
 };
 
 use crate::filesink::{io_err, path_io_err};
@@ -49,6 +58,10 @@ use g2g_core::log::short_type_name;
 #[derive(Debug)]
 pub struct MultiFileSrc {
     location: String,
+    // read in place of `location`'s pattern when set
+    files: Option<Vec<PathBuf>>,
+    // the `list` property's value, kept for get_property
+    list: String,
     caps: Caps,
     start_index: i64,
     stop_index: i64,
@@ -57,6 +70,7 @@ pub struct MultiFileSrc {
     /// leaves the files unstamped.
     framerate: Option<(u32, u32)>,
     configured: bool,
+    seek: Option<SeekController>,
 }
 
 impl MultiFileSrc {
@@ -66,6 +80,8 @@ impl MultiFileSrc {
     pub fn new(location: impl Into<String>) -> Self {
         let mut src = Self {
             location: location.into(),
+            files: None,
+            list: String::new(),
             caps: crate::typefind::elementary_video_caps(VideoCodec::Mjpeg),
             start_index: 0,
             // -1 means "until the first missing file".
@@ -73,9 +89,56 @@ impl MultiFileSrc {
             loop_seq: false,
             framerate: None,
             configured: false,
+            seek: None,
         };
         src.type_from_location();
         src
+    }
+
+    /// A source reading `files` in order, typed from the first one's extension.
+    pub fn from_files(files: Vec<PathBuf>) -> Self {
+        let mut src = Self::new("");
+        src.set_files(files);
+        src
+    }
+
+    fn set_files(&mut self, files: Vec<PathBuf>) {
+        if let Some(caps @ Caps::CompressedVideo { .. }) = files
+            .first()
+            .and_then(|first| crate::filesrc::caps_from_extension(first))
+        {
+            self.caps = caps;
+        }
+        self.files = Some(files);
+    }
+
+    // the file of frame `frame` counted from the first, `None` past the last
+    fn frame_path(&self, frame: u64) -> Option<PathBuf> {
+        if let Some(files) = &self.files {
+            return files.get(usize::try_from(frame).ok()?).cloned();
+        }
+        let index = self.start_index.checked_add(i64::try_from(frame).ok()?)?;
+        if self.stop_index >= 0 && index > self.stop_index {
+            return None;
+        }
+        // a gap ends a pattern's sequence
+        let path = PathBuf::from(crate::multifilesink::expand(&self.location, index as u64));
+        path.exists().then_some(path)
+    }
+
+    fn frame_count(&self) -> Option<u64> {
+        match &self.files {
+            Some(files) => u64::try_from(files.len()).ok(),
+            None if self.stop_index >= 0 => {
+                u64::try_from(self.stop_index - self.start_index + 1).ok()
+            }
+            None => None,
+        }
+    }
+
+    fn period_ns(&self) -> u64 {
+        self.rate_q16()
+            .map_or(0, crate::compositor::frame_period_ns)
     }
 
     /// Set the sequence's media type (e.g. a raw byte stream) explicitly.
@@ -157,41 +220,61 @@ impl SourceLoop for MultiFileSrc {
         Some(self.output_caps())
     }
 
+    fn query_duration(&self) -> Option<u64> {
+        self.rate_q16()?;
+        self.frame_count()?.checked_mul(self.period_ns())
+    }
+
+    fn seek_format(&self) -> Option<SeekFormat> {
+        self.framerate.map(|_| SeekFormat::Time)
+    }
+
+    fn set_seek(&mut self, controller: SeekController) {
+        self.seek = Some(controller);
+    }
+
     fn run<'a>(&'a mut self, out: &'a mut dyn OutputSink) -> Self::RunFuture<'a> {
         Box::pin(async move {
             if !self.configured {
                 return Err(G2gError::NotConfigured);
             }
+            let period_ns = self.period_ns();
             let mut sequence = 0u64;
-            let mut index = self.start_index;
+            let mut frame = 0u64;
+            // stamps keep counting through a loop, and a seek sets them
+            let mut stamp_frame = 0u64;
             loop {
-                if self.stop_index >= 0 && index > self.stop_index {
+                if let Some(seek) = self
+                    .seek
+                    .as_ref()
+                    .and_then(|controller| controller.take_seek(flushing_only))
+                {
+                    out.push(PipelinePacket::Flush).await?;
+                    let mut segment = Segment::for_flush_seek(&seek, self.query_duration());
+                    frame = segment.start / period_ns;
+                    stamp_frame = frame;
+                    // sinks drop a frame that starts before the segment, and the frame showing at the target starts at or before it
+                    segment.start = frame * period_ns;
+                    segment.position = segment.start;
+                    out.push(PipelinePacket::Segment(segment)).await?;
+                    continue;
+                }
+                let Some(path) = self.frame_path(frame) else {
                     if self.loop_seq && sequence > 0 {
-                        index = self.start_index;
+                        frame = 0;
                         continue;
                     }
-                    break;
-                }
-                let path = crate::multifilesink::expand(&self.location, index as u64);
-                let mut file = match File::open(&path) {
-                    Ok(f) => f,
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                        // A gap ends the sequence (or restarts it when looping).
-                        if self.loop_seq && sequence > 0 {
-                            index = self.start_index;
-                            continue;
-                        }
-                        break;
+                    if !eos_then_wait_for_seek(self.seek.as_ref(), out).await? {
+                        return Ok(sequence);
                     }
-                    Err(e) => return Err(path_io_err(short_type_name::<Self>(), "open", &path, e)),
+                    continue;
                 };
-                let mut buf = alloc::vec::Vec::new();
+                let mut file = File::open(&path)
+                    .map_err(|e| path_io_err(short_type_name::<Self>(), "open", &path, e))?;
+                let mut buf = Vec::new();
                 file.read_to_end(&mut buf).map_err(io_err)?;
-                let period_ns = self
-                    .rate_q16()
-                    .map_or(0, crate::compositor::frame_period_ns);
-                let pts_ns = sequence.saturating_mul(period_ns);
-                let frame = Frame::from_system_bytes(
+                let pts_ns = stamp_frame.saturating_mul(period_ns);
+                let data = Frame::from_system_bytes(
                     buf,
                     FrameTiming {
                         pts_ns,
@@ -203,11 +286,10 @@ impl SourceLoop for MultiFileSrc {
                     sequence,
                 );
                 sequence += 1;
-                index += 1;
-                out.push(PipelinePacket::DataFrame(frame)).await?;
+                frame += 1;
+                stamp_frame += 1;
+                out.push(PipelinePacket::DataFrame(data)).await?;
             }
-            out.push(PipelinePacket::Eos).await?;
-            Ok(sequence)
         })
     }
 
@@ -230,6 +312,18 @@ impl SourceLoop for MultiFileSrc {
                 self.location = value.as_str().ok_or(PropError::Type)?.into();
                 self.type_from_location();
             }
+            "list" => {
+                let list = value.as_str().ok_or(PropError::Type)?;
+                let names = std::fs::read_to_string(list).map_err(|_| PropError::Value)?;
+                self.set_files(
+                    names
+                        .lines()
+                        .filter(|name| !name.is_empty())
+                        .map(PathBuf::from)
+                        .collect(),
+                );
+                self.list = list.into();
+            }
             "start-index" => self.start_index = value.as_int().ok_or(PropError::Type)?,
             "stop-index" => self.stop_index = value.as_int().ok_or(PropError::Type)?,
             "loop" => self.loop_seq = value.as_bool().ok_or(PropError::Type)?,
@@ -248,6 +342,7 @@ impl SourceLoop for MultiFileSrc {
     fn get_property(&self, name: &str) -> Option<PropValue> {
         match name {
             "location" => Some(PropValue::Str(self.location.clone())),
+            "list" => Some(PropValue::Str(self.list.clone())),
             "start-index" => Some(PropValue::Int(self.start_index)),
             "stop-index" => Some(PropValue::Int(self.stop_index)),
             "loop" => Some(PropValue::Bool(self.loop_seq)),
@@ -265,6 +360,11 @@ static MULTIFILESRC_PROPS: &[PropertySpec] = &[
         "location",
         PropKind::Str,
         "printf-style file pattern, e.g. img%05d.jpg",
+    ),
+    PropertySpec::new(
+        "list",
+        PropKind::Str,
+        "text file naming one frame file a line, read in place of location",
     ),
     PropertySpec::new("start-index", PropKind::Int, "first index to read"),
     PropertySpec::new(
@@ -286,7 +386,20 @@ mod tests {
 
     struct CollectSink {
         frames: alloc::vec::Vec<alloc::vec::Vec<u8>>,
+        pts_ns: alloc::vec::Vec<u64>,
+        segment_starts: alloc::vec::Vec<u64>,
         eos: bool,
+    }
+
+    impl CollectSink {
+        fn new() -> Self {
+            Self {
+                frames: alloc::vec::Vec::new(),
+                pts_ns: alloc::vec::Vec::new(),
+                segment_starts: alloc::vec::Vec::new(),
+                eos: false,
+            }
+        }
     }
     impl OutputSink for CollectSink {
         fn poll_push(
@@ -301,7 +414,9 @@ mod tests {
                     if let Some(s) = f.domain.as_system_slice() {
                         self.frames.push(s.to_vec());
                     }
+                    self.pts_ns.push(f.timing.pts_ns);
                 }
+                PipelinePacket::Segment(segment) => self.segment_starts.push(segment.start),
                 PipelinePacket::Eos => self.eos = true,
                 _ => {}
             }
@@ -323,15 +438,46 @@ mod tests {
 
         let mut src = MultiFileSrc::new(&pat);
         src.configure_pipeline(&src.caps.clone()).unwrap();
-        let mut out = CollectSink {
-            frames: alloc::vec::Vec::new(),
-            eos: false,
-        };
+        let mut out = CollectSink::new();
         let n = src.run(&mut out).await.unwrap();
         assert_eq!(n, 2);
         assert_eq!(out.frames, alloc::vec![b"one".to_vec(), b"two".to_vec()]);
         assert!(out.eos);
         let _ = std::fs::remove_file(crate::multifilesink::expand(&pat, 0));
         let _ = std::fs::remove_file(crate::multifilesink::expand(&pat, 1));
+    }
+
+    #[tokio::test]
+    async fn a_list_reads_its_files_in_order_and_a_seek_starts_at_the_frame_showing() {
+        let dir = std::env::temp_dir().join("g2g_mfsrc_list");
+        std::fs::create_dir_all(&dir).unwrap();
+        let names = ["c.bin", "a.bin", "b.bin"];
+        for name in names {
+            std::fs::write(dir.join(name), name).unwrap();
+        }
+        let list = dir.join("frames.txt");
+        let lines: alloc::vec::Vec<String> = names
+            .iter()
+            .map(|name| dir.join(name).to_string_lossy().into_owned())
+            .collect();
+        std::fs::write(&list, lines.join("\n")).unwrap();
+
+        let mut src = MultiFileSrc::new("").with_framerate(24, 1);
+        src.set_property("list", PropValue::Str(list.to_string_lossy().into_owned()))
+            .unwrap();
+        let period_ns = src.period_ns();
+        assert_eq!(src.query_duration(), Some(3 * period_ns));
+        let controller = SeekController::new();
+        src.set_seek(controller.clone());
+        controller.seek(g2g_core::Seek::flush_to(2 * period_ns + period_ns / 2));
+        src.configure_pipeline(&src.caps.clone()).unwrap();
+        let mut out = CollectSink::new();
+        src.run(&mut out).await.unwrap();
+
+        assert_eq!(out.segment_starts, alloc::vec![2 * period_ns]);
+        assert_eq!(out.frames, alloc::vec![b"b.bin".to_vec()]);
+        assert_eq!(out.pts_ns, alloc::vec![2 * period_ns]);
+        assert!(out.eos);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

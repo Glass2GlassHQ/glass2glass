@@ -6,6 +6,8 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M2741: `audiotestsrc samplesperbuffer` sets the samples in each buffer.
+- M2740: `Media::ImageSequence` plays DPX, TIFF, EXR and BMP frame files in g2g-player with an optional sound file cut at the last frame, through `multifilesrc list=` with time seeking.
 - M2739: `SoftwareRenderContext` draws the player's frame, overlay and subtitles into an RGBA buffer on the CPU.
 - M2738: the `hip` elements and `ortinfer`'s HIP input run on Windows, on AMD through the HIP SDK and on NVIDIA through CUDA.
 - M2737: `ortinfer execution-provider=winmlcg` runs the session on Windows ML's experimental compute graph provider.

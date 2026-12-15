@@ -2192,7 +2192,7 @@ impl AsyncElement for FfmpegVideoDec {
 /// negotiation failure; the runtime mid-stream check refuses
 /// `CapsMismatch` before it ever reaches here.
 /// The compressed codecs this element can open via libavcodec.
-const SUPPORTED_CODECS: [VideoCodec; 20] = [
+const SUPPORTED_CODECS: [VideoCodec; 24] = [
     VideoCodec::H264,
     VideoCodec::H265,
     VideoCodec::Vp8,
@@ -2209,6 +2209,10 @@ const SUPPORTED_CODECS: [VideoCodec; 20] = [
     VideoCodec::Theora,
     VideoCodec::DnxHd,
     VideoCodec::Jpeg2000,
+    VideoCodec::Dpx,
+    VideoCodec::Tiff,
+    VideoCodec::Exr,
+    VideoCodec::Bmp,
     VideoCodec::ProRes {
         variant: ProResVariant::Proxy,
     },
@@ -2501,6 +2505,10 @@ fn codec_id(codec: VideoCodec) -> Id {
         VideoCodec::ProRes { .. } => Id::PRORES,
         VideoCodec::DnxHd => Id::DNXHD,
         VideoCodec::Jpeg2000 => Id::JPEG2000,
+        VideoCodec::Dpx => Id::DPX,
+        VideoCodec::Tiff => Id::TIFF,
+        VideoCodec::Exr => Id::EXR,
+        VideoCodec::Bmp => Id::BMP,
         _ => unreachable!("ffmpegdec negotiates only known VideoCodec variants"),
     }
 }
@@ -2563,8 +2571,16 @@ fn derive_output_caps(input: &Caps, out: OutputFormat) -> CapsSet {
                         mk(RawVideoFormat::A420),
                         mk(RawVideoFormat::A444p12),
                     ];
-                    // jpeg 2000 and tagged codecs' RGB and palettized pictures convert to packed RGB
-                    if matches!(codec, VideoCodec::Tagged(_) | VideoCodec::Jpeg2000) {
+                    // jpeg 2000, still image and tagged codecs' RGB and palettized pictures convert to packed RGB
+                    if matches!(
+                        codec,
+                        VideoCodec::Tagged(_)
+                            | VideoCodec::Jpeg2000
+                            | VideoCodec::Dpx
+                            | VideoCodec::Tiff
+                            | VideoCodec::Exr
+                            | VideoCodec::Bmp
+                    ) {
                         formats.extend([mk(RawVideoFormat::Rgba8), mk(RawVideoFormat::Rgb8)]);
                     }
                     CapsSet::from_alternatives(formats)

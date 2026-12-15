@@ -272,6 +272,10 @@ fn video_codec_to_u8(c: VideoCodec) -> u8 {
         VideoCodec::DnxHd => 24,
         VideoCodec::Tagged(_) => VIDEO_CODEC_TAGGED,
         VideoCodec::Jpeg2000 => 26,
+        VideoCodec::Dpx => 27,
+        VideoCodec::Tiff => 28,
+        VideoCodec::Exr => 29,
+        VideoCodec::Bmp => 30,
     }
 }
 
@@ -366,6 +370,10 @@ fn video_codec_from_u8(v: u8) -> Result<VideoCodec, WireError> {
         },
         24 => VideoCodec::DnxHd,
         26 => VideoCodec::Jpeg2000,
+        27 => VideoCodec::Dpx,
+        28 => VideoCodec::Tiff,
+        29 => VideoCodec::Exr,
+        30 => VideoCodec::Bmp,
         _ => return Err(WireError::BadTag),
     })
 }
@@ -1997,6 +2005,10 @@ mod tests {
             VideoCodec::Theora,
             VideoCodec::DnxHd,
             VideoCodec::Jpeg2000,
+            VideoCodec::Dpx,
+            VideoCodec::Tiff,
+            VideoCodec::Exr,
+            VideoCodec::Bmp,
             VideoCodec::Tagged(CodecTag {
                 namespace: TagNamespace::Riff,
                 tag: u32::from_le_bytes(*b"cvid"),

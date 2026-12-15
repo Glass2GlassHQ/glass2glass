@@ -191,6 +191,10 @@ pub(crate) fn intra_only(codec: VideoCodec) -> bool {
             | VideoCodec::ProRes { .. }
             | VideoCodec::DnxHd
             | VideoCodec::Jpeg2000
+            | VideoCodec::Dpx
+            | VideoCodec::Tiff
+            | VideoCodec::Exr
+            | VideoCodec::Bmp
     )
 }
 

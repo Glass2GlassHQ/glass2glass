@@ -524,6 +524,10 @@ impl CapsSet {
             "image/jpeg" => compressed_set(VideoCodec::Mjpeg),
             "image/png" => compressed_set(VideoCodec::Png),
             "image/webp" => compressed_set(VideoCodec::WebP),
+            "image/x-dpx" => compressed_set(VideoCodec::Dpx),
+            "image/tiff" => compressed_set(VideoCodec::Tiff),
+            "image/x-exr" => compressed_set(VideoCodec::Exr),
+            "image/bmp" => compressed_set(VideoCodec::Bmp),
             "image/x-portable-anymap"
             | "image/x-portable-bitmap"
             | "image/x-portable-graymap"

@@ -4350,6 +4350,27 @@ fn pnmenc_ascii() {
 }
 
 #[test]
+fn audiotestsrc_samplesperbuffer() {
+    use g2g_core::runtime::SourceLoop;
+    use g2g_plugins::audiotestsrc::AudioTestSrc;
+    let mut e = AudioTestSrc::new(48_000, 2, 440, 1);
+    assert!(declares(e.properties(), "samplesperbuffer"));
+    assert_eq!(
+        e.get_property("samplesperbuffer"),
+        Some(PropValue::Int(480))
+    );
+    e.set_property("samplesperbuffer", PropValue::Int(1024))
+        .unwrap();
+    assert_eq!(
+        e.get_property("samplesperbuffer"),
+        Some(PropValue::Int(1024))
+    );
+    assert!(e
+        .set_property("samplesperbuffer", PropValue::Int(0))
+        .is_err());
+}
+
+#[test]
 fn tonegeneratesrc_freq_volume_samplesperbuffer() {
     use g2g_core::runtime::SourceLoop;
     use g2g_plugins::tonegeneratesrc::ToneGenerateSrc;

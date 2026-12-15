@@ -5,6 +5,7 @@
 use std::collections::VecDeque;
 use std::fmt;
 use std::future::Future;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -18,9 +19,10 @@ use g2g_core::graph::{Graph, NodeId};
 use g2g_core::log::Target;
 use g2g_core::memory::MemoryDomainKind;
 use g2g_core::runtime::{
-    attach_seek, attach_seek_controller, launch_quote, parse_chain, parse_launch, GraphMutator,
-    GraphNode, GraphNodeRef, LaunchFactory, ParseError, PipelineProgress, PlaybinSinks, Registry,
-    RunBuilder, SeekController, SeekOutcome, SeekTicket, StateController,
+    attach_seek, attach_seek_controller, is_raw_video, launch_quote, parse_chain, parse_launch,
+    DecodebinError, GraphMutator, GraphNode, GraphNodeRef, LaunchFactory, ParseError,
+    PipelineProgress, PlaybinSinks, Registry, RunBuilder, SeekController, SeekOutcome, SeekTicket,
+    SourceLoop, StateController, UriFanoutPort,
 };
 use g2g_core::segment::Seek;
 use g2g_core::state::PipelineState;
@@ -28,8 +30,11 @@ use g2g_core::{Bus, BusMessage, Caps, TagList};
 use g2g_plugins::clock::WallClock;
 use g2g_plugins::edl::{parse_edl_uri, EdlError};
 use g2g_plugins::launched::RunFailure;
+use g2g_plugins::multifilesrc::MultiFileSrc;
 use g2g_plugins::registry::default_registry;
-use g2g_plugins::uridecodebin::{file_track_playbin, FileTrackPlaybin, PlaybinTrackSelection};
+use g2g_plugins::uridecodebin::{
+    file_track_playbin, FileTrackPlaybin, PlaybinTrackSelection, PLAYBIN_MAX_DEPTH,
+};
 
 mod audiosink;
 pub mod capi;
@@ -84,6 +89,15 @@ const PROPERTY_POLL_INTERVAL: Duration = Duration::from_millis(50);
 pub enum Media<'a> {
     Uri(&'a str),
     LaunchLine(&'a str),
+    ImageSequence(ImageSequence<'a>),
+}
+
+// one still file a frame, with a sound file cut to the frames' length
+#[derive(Debug, Clone, Copy)]
+pub struct ImageSequence<'a> {
+    pub frames: &'a [PathBuf],
+    pub frames_per_second: (u32, u32),
+    pub sound: Option<&'a Path>,
 }
 
 // mpv's per-file options of the same names, a pause of None keeps the current state
@@ -257,6 +271,7 @@ pub enum Event {
 pub enum LoadError {
     Parse(ParseError),
     Edl(EdlError),
+    Decode(DecodebinError),
     NoVideoSink,
     NoAudioCallback,
     StartNotSeekable,
@@ -273,6 +288,7 @@ impl fmt::Display for LoadError {
         match self {
             LoadError::Parse(error) => write!(f, "parse error: {error}"),
             LoadError::Edl(error) => write!(f, "edl:// timeline: {error}"),
+            LoadError::Decode(error) => write!(f, "no decoder for the image sequence: {error:?}"),
             LoadError::NoVideoSink => {
                 write!(
                     f,
@@ -672,6 +688,13 @@ fn nanoseconds(position: Duration) -> u64 {
     u64::try_from(position.as_nanos()).unwrap_or(u64::MAX)
 }
 
+fn edl_sound_branch(quoted_uri: &str, stream: usize, sound_output: &AudioRoute) -> String {
+    format!(
+        "edlsrc uri={quoted_uri} stream={stream} media=audio ! audioconvert ! audioresample ! {}",
+        sound_output.sink()
+    )
+}
+
 fn edl_launch_line(uri: &str, sound_output: &AudioRoute) -> Result<String, LoadError> {
     // guikit's timelines carry their sound file in the stream after the first !new_stream
     const SOUND_STREAM: usize = 1;
@@ -679,12 +702,60 @@ fn edl_launch_line(uri: &str, sound_output: &AudioRoute) -> Result<String, LoadE
     let quoted = launch_quote(uri);
     let mut line = format!("edlsrc uri={quoted} ! {PLAYER_VIDEO_SINK}");
     if edl.streams.len() > SOUND_STREAM {
-        line.push_str(&format!(
-            "  edlsrc uri={quoted} stream={SOUND_STREAM} media=audio ! audioconvert ! audioresample ! {}",
-            sound_output.sink()
-        ));
+        line.push_str("  ");
+        line.push_str(&edl_sound_branch(&quoted, SOUND_STREAM, sound_output));
     }
     Ok(line)
+}
+
+fn image_sequence_graph(
+    registry: &Registry,
+    sequence: ImageSequence<'_>,
+    sound_output: &AudioRoute,
+) -> Result<Graph<GraphNode>, LoadError> {
+    let (numerator, denominator) = sequence.frames_per_second;
+    let mut graph = match sequence.sound {
+        Some(sound) => {
+            let seconds =
+                sequence.frames.len() as f64 * f64::from(denominator) / f64::from(numerator);
+            let sound = sound.to_string_lossy();
+            // edlsrc cuts the sound at the clip's length, so a longer file ends with the last frame
+            let clip = format!("edl://%{}%{sound},0,{seconds}", sound.len());
+            parse_launch(
+                registry,
+                &edl_sound_branch(&launch_quote(&clip), 0, sound_output),
+            )
+            .map_err(LoadError::Parse)?
+        }
+        None => Graph::new(),
+    };
+    let source =
+        MultiFileSrc::from_files(sequence.frames.to_vec()).with_framerate(numerator, denominator);
+    let caps = source
+        .configured_output_caps()
+        .expect("multifilesrc states its caps before negotiation");
+    let source = graph.add_source(GraphNodeRef::Source(Box::new(source)));
+    let sink = graph.add_sink(GraphNodeRef::Element(
+        registry
+            .make_element(PLAYER_VIDEO_SINK)
+            .expect("Player registers its video sink"),
+    ));
+    let port = UriFanoutPort {
+        stream_type: g2g_core::stream::StreamType::of(&caps),
+        caps,
+        has_clean_aperture: false,
+    };
+    registry
+        .decodebin_port(
+            &mut graph,
+            source,
+            sink,
+            &port,
+            &is_raw_video,
+            PLAYBIN_MAX_DEPTH,
+        )
+        .map_err(LoadError::Decode)?;
+    Ok(graph)
 }
 
 impl Player {
@@ -760,16 +831,21 @@ impl Player {
                 );
             }
         }
-        let line = match media {
-            Media::Uri(uri) if uri.starts_with("edl://") => edl_launch_line(uri, &sound_output)?,
-            Media::Uri(uri) => format!(
+        let launch = |line: &str| parse_launch(&self.registry, line).map_err(LoadError::Parse);
+        let graph = match media {
+            Media::Uri(uri) if uri.starts_with("edl://") => {
+                launch(&edl_launch_line(uri, &sound_output)?)?
+            }
+            Media::Uri(uri) => launch(&format!(
                 "playbin uri={} video-sink={PLAYER_VIDEO_SINK} audio-sink={}",
                 launch_quote(uri),
                 sound_output.sink()
-            ),
-            Media::LaunchLine(line) => line.to_string(),
+            ))?,
+            Media::LaunchLine(line) => launch(line)?,
+            Media::ImageSequence(sequence) => {
+                image_sequence_graph(&self.registry, sequence, &sound_output)?
+            }
         };
-        let graph = parse_launch(&self.registry, &line).map_err(LoadError::Parse)?;
         self.start_playback(
             OpenedMedia {
                 graph,

@@ -64,6 +64,7 @@ pub struct AudioTestSrc {
     tone_hz: u32,
     wave: Wave,
     target_buffers: u64,
+    samples_per_buffer: Option<u64>,
     configured: bool,
     is_live: bool,
     clock_sync: Option<ClockSync>,
@@ -81,6 +82,7 @@ impl AudioTestSrc {
             tone_hz,
             wave: Wave::Sine,
             target_buffers,
+            samples_per_buffer: None,
             configured: false,
             is_live: false,
             clock_sync: None,
@@ -88,7 +90,8 @@ impl AudioTestSrc {
     }
 
     fn samples_per_buffer(&self) -> u64 {
-        (self.sample_rate as u64 * BUFFER_MS / 1000).max(1)
+        self.samples_per_buffer
+            .unwrap_or((self.sample_rate as u64 * BUFFER_MS / 1000).max(1))
     }
 
     pub fn with_wave(mut self, wave: Wave) -> Self {
@@ -273,6 +276,13 @@ impl SourceLoop for AudioTestSrc {
             "freq" => self.tone_hz = value.as_uint().ok_or(PropError::Type)? as u32,
             "num-buffers" => crate::numbuffers::set_num_buffers(&mut self.target_buffers, &value)?,
             "is-live" => self.is_live = value.as_bool().ok_or(PropError::Type)?,
+            "samplesperbuffer" => {
+                let samples = value.as_int().ok_or(PropError::Type)?;
+                if samples < 1 {
+                    return Err(PropError::Value);
+                }
+                self.samples_per_buffer = Some(samples as u64);
+            }
             "wave" => {
                 let s = value.as_str().ok_or(PropError::Type)?;
                 self.wave = wave_from_str(s).ok_or(PropError::Value)?;
@@ -289,6 +299,7 @@ impl SourceLoop for AudioTestSrc {
             "freq" => Some(PropValue::Uint(self.tone_hz as u64)),
             "num-buffers" => Some(crate::numbuffers::get_num_buffers(self.target_buffers)),
             "is-live" => Some(PropValue::Bool(self.is_live)),
+            "samplesperbuffer" => Some(PropValue::Int(self.samples_per_buffer() as i64)),
             "wave" => Some(PropValue::Str(wave_to_str(self.wave).into())),
             _ => None,
         }
@@ -302,6 +313,12 @@ static AUDIOTESTSRC_PROPS: &[PropertySpec] = &[
     PropertySpec::new("channels", PropKind::Uint, "channel count"),
     PropertySpec::new("freq", PropKind::Uint, "test tone frequency in Hz"),
     crate::numbuffers::num_buffers_property("buffers to emit then EOS (-1 = forever)"),
+    PropertySpec::new(
+        "samplesperbuffer",
+        PropKind::Int,
+        "Number of samples in each outgoing buffer, 10 ms at the sample rate when unset",
+    )
+    .with_range("1", "2147483647"),
     PropertySpec::new(
         "wave",
         PropKind::Str,
