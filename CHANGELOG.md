@@ -6,6 +6,7 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M2739: `SoftwareRenderContext` draws the player's frame, overlay and subtitles into an RGBA buffer on the CPU.
 - M2738: the `hip` elements and `ortinfer`'s HIP input run on Windows, on AMD through the HIP SDK and on NVIDIA through CUDA.
 - M2737: `ortinfer execution-provider=winmlcg` runs the session on Windows ML's experimental compute graph provider.
 - M2736: `wgpucolorconvert` scales to its output caps and `wgpupreprocess` reads RGBA, so a GPU-decoded frame reaches a model of any input size.

@@ -46,12 +46,13 @@ pub use g2g_core::{AudioFormat, ChannelLayout, ChannelPosition, FrameTiming, Str
 #[cfg(feature = "ffmpeg")]
 pub use g2g_plugins::ffmpegdec::Lowres;
 pub use g2g_plugins::glnv12::GlTarget;
+pub use g2g_plugins::software_render::SoftwareTarget;
 pub use g2g_plugins::uridecodebin::{PlaybinTrack as Track, PlaybinTrackChoice as TrackChoice};
 pub use level_meter::AudioLevels;
 pub use picture_filters::VideoFilterError;
-pub use render::GlRenderContext;
 #[cfg(feature = "wgpu")]
 pub use render::WgpuRenderContext;
+pub use render::{GlRenderContext, SoftwareRenderContext};
 pub use subtitles::SubtitleSlot;
 
 use audiosink::{AudioCallback, PlayerAudioSink, PLAYER_AUDIO_SINK, PLAYER_AUDIO_SINK_METADATA};

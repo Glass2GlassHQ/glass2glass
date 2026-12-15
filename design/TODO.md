@@ -60,9 +60,6 @@ The design is [gamestream.md](gamestream.md).
 - Qt, Flutter and Android hosts, with one texture export per
   platform (dmabuf, shared D3D handle, IOSurface, AHardwareBuffer), and Android
   native apps drawing into an app-owned `Surface`.
-- Software render: draw the current frame into a caller's RGBA buffer at a
-  given size, with no GPU context. guikit's headless preview tests read pixels
-  through libmpv's software render API, which keeps libmpv linked there.
 
 ## Architecture guarantees (validation-first)
 

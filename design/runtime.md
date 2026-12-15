@@ -1173,7 +1173,10 @@ until `playervideosink` presents the first frame after that seek's flush, as mpv
 does, and a frame step shows the frame it lands on. `GlRenderContext::render` draws it
 into a `GlTarget` framebuffer through `g2g-plugins`' `GlVideoRenderer` (feature
 `gl-render`, the NV12 and RGBA shaders `glsink` uses), and `WgpuRenderContext`
-into a wgpu texture through `wgpusink`'s `VideoRenderer`. `GlVideoRenderer` uploads
+into a wgpu texture through `wgpusink`'s `VideoRenderer`. `SoftwareRenderContext` draws
+into a caller's RGBA buffer through `software_render::SoftwareVideoRenderer` (feature
+`software-render`), which converts the frame to RGBA and scales it bilinearly on the CPU,
+for hosts and tests with no GPU context. `GlVideoRenderer` uploads
 P010 to `R16` / `RG16` textures, so a 10-bit picture keeps its depth in a 10-bit
 framebuffer, as mpv's 10-bit render does. The GL renderer uses NV12 on GLES
 without `GL_EXT_texture_norm16`. The wgpu renderer uploads system-memory P010

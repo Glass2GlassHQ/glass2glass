@@ -486,17 +486,34 @@ mod display_aspect;
 #[cfg(any(
     feature = "wgpu-sink",
     feature = "gl-render",
+    feature = "software-render",
     feature = "wayland-sink",
     feature = "kms-sink"
 ))]
 pub use display_aspect::ViewportRectangle;
-#[cfg(any(feature = "wgpu-sink", feature = "gl-render"))]
+#[cfg(any(
+    feature = "wgpu-sink",
+    feature = "gl-render",
+    feature = "software-render"
+))]
 mod filled_rectangles;
-#[cfg(any(feature = "wgpu-sink", feature = "gl-render"))]
+#[cfg(any(
+    feature = "wgpu-sink",
+    feature = "gl-render",
+    feature = "software-render"
+))]
 pub use filled_rectangles::FilledRectangle;
-#[cfg(any(feature = "wgpu-sink", feature = "gl-render"))]
+#[cfg(any(
+    feature = "wgpu-sink",
+    feature = "gl-render",
+    feature = "software-render"
+))]
 mod overlay_image;
-#[cfg(any(feature = "wgpu-sink", feature = "gl-render"))]
+#[cfg(any(
+    feature = "wgpu-sink",
+    feature = "gl-render",
+    feature = "software-render"
+))]
 pub use overlay_image::OverlayImage;
 pub mod scenechange;
 pub mod videoflip;
@@ -2330,6 +2347,8 @@ pub mod svtjpegxs;
 // the caller.
 #[cfg(feature = "gl-render")]
 pub mod glnv12;
+#[cfg(feature = "software-render")]
+pub mod software_render;
 
 // An offscreen EGL context for the GL renderer tests, no display server needed.
 #[cfg(all(test, target_os = "linux", feature = "gl-sink"))]

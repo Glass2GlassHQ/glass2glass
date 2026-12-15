@@ -587,6 +587,7 @@ pub(crate) fn converts_from(format: RawVideoFormat, w: u32, h: u32) -> bool {
 #[cfg(any(
     feature = "wgpu-sink",
     feature = "gl-render",
+    feature = "software-render",
     all(target_os = "macos", feature = "metal-sink"),
     all(target_os = "windows", feature = "d3d11-sink"),
     all(target_os = "linux", feature = "kms-sink"),
@@ -594,14 +595,21 @@ pub(crate) fn converts_from(format: RawVideoFormat, w: u32, h: u32) -> bool {
 pub(crate) mod display {
     use super::{convert, frame_byte_size, FORMATS};
     use alloc::boxed::Box;
-    use g2g_core::{Caps, CapsSet, Colorimetry, Dim, G2gError, RawVideoFormat};
+    use g2g_core::{Caps, Colorimetry, Dim, G2gError, RawVideoFormat};
 
-    pub(crate) fn display_sink_caps(native: &[RawVideoFormat]) -> CapsSet {
+    #[cfg(any(
+        feature = "wgpu-sink",
+        feature = "gl-render",
+        all(target_os = "macos", feature = "metal-sink"),
+        all(target_os = "windows", feature = "d3d11-sink"),
+        all(target_os = "linux", feature = "kms-sink"),
+    ))]
+    pub(crate) fn display_sink_caps(native: &[RawVideoFormat]) -> g2g_core::CapsSet {
         let converted = FORMATS
             .iter()
             .copied()
             .filter(|format| !native.contains(format));
-        CapsSet::from_alternatives(
+        g2g_core::CapsSet::from_alternatives(
             native
                 .iter()
                 .copied()

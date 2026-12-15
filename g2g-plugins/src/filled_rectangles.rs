@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: MPL-2.0
 
+#[cfg(any(feature = "wgpu-sink", feature = "gl-render"))]
 use alloc::vec::Vec;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -15,9 +16,12 @@ pub struct FilledRectangle {
     pub rgba: [u8; 4],
 }
 
+#[cfg(any(feature = "wgpu-sink", feature = "gl-render"))]
 pub(crate) const FLOATS_PER_VERTEX: usize = 6;
+#[cfg(any(feature = "wgpu-sink", feature = "gl-render"))]
 const VERTICES_PER_RECTANGLE: usize = 6;
 
+#[cfg(any(feature = "wgpu-sink", feature = "gl-render"))]
 pub(crate) fn rectangle_vertices(
     rectangles: &[FilledRectangle],
     (target_width, target_height): (u32, u32),

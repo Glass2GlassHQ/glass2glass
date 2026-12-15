@@ -86,6 +86,7 @@ pub(crate) fn display_aspect(
     feature = "wgpu-sink",
     feature = "wayland-sink",
     feature = "gl-render",
+    feature = "software-render",
     all(windows, feature = "d3d11-sink"),
     all(target_os = "macos", feature = "metal-sink"),
     feature = "kms-sink"
@@ -181,6 +182,7 @@ pub(crate) fn scaled_video_caps(input: &Caps, output: &Caps) -> Caps {
 #[cfg(any(
     feature = "wgpu-sink",
     feature = "gl-render",
+    feature = "software-render",
     feature = "wayland-sink",
     all(windows, feature = "d3d11-sink"),
     all(target_os = "macos", feature = "metal-sink"),
@@ -190,6 +192,7 @@ pub(crate) fn scaled_video_caps(input: &Caps, output: &Caps) -> Caps {
     not(any(
         feature = "wgpu-sink",
         feature = "gl-render",
+        feature = "software-render",
         feature = "wayland-sink",
         feature = "kms-sink"
     )),
@@ -209,6 +212,7 @@ pub struct ViewportRectangle {
 #[cfg(any(
     feature = "wgpu-sink",
     feature = "gl-render",
+    feature = "software-render",
     feature = "wayland-sink",
     all(windows, feature = "d3d11-sink"),
     all(target_os = "macos", feature = "metal-sink"),
@@ -253,6 +257,7 @@ pub(crate) fn picture_point_in(
 #[cfg(any(
     feature = "wgpu-sink",
     feature = "gl-render",
+    feature = "software-render",
     feature = "wayland-sink",
     all(windows, feature = "d3d11-sink"),
     all(target_os = "macos", feature = "metal-sink"),

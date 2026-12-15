@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use g2g_core::{Caps, G2gError};
 use g2g_plugins::glnv12::{GlTarget, GlVideoRenderer};
+use g2g_plugins::software_render::{SoftwareTarget, SoftwareVideoRenderer};
 use g2g_plugins::{FilledRectangle, OverlayImage, ViewportRectangle};
 
 use crate::picture_filters::video_size_of;
@@ -181,6 +182,39 @@ impl GlRenderContext {
     pub unsafe fn destroy(self) {
         // SAFETY: forwarded from the caller.
         unsafe { self.renderer.destroy() }
+    }
+}
+
+#[derive(Debug)]
+pub struct SoftwareRenderContext {
+    feed: FrameFeed,
+    renderer: SoftwareVideoRenderer,
+}
+
+impl SoftwareRenderContext {
+    pub fn new(player: &Player) -> Self {
+        Self {
+            feed: FrameFeed::new(player),
+            renderer: SoftwareVideoRenderer::new(),
+        }
+    }
+
+    pub fn render(&mut self, mut target: SoftwareTarget<'_>) -> Result<(), G2gError> {
+        let Some((frame, new_caps)) = self.feed.latest() else {
+            SoftwareVideoRenderer::clear(&mut target);
+            return Ok(());
+        };
+        if let Some(caps) = new_caps {
+            self.renderer.configure(caps)?;
+        }
+        let picture = self.renderer.draw(&frame.frame.domain, &mut target)?;
+        SoftwareVideoRenderer::draw_rectangles(&self.feed.overlay_in_target(picture), &mut target);
+        if let Some(subtitles) = self.feed.subtitles_in_target(picture) {
+            SoftwareVideoRenderer::draw_image(subtitles, &mut target);
+        }
+        self.feed
+            .report_drawn(picture, (target.width(), target.height()));
+        Ok(())
     }
 }
 

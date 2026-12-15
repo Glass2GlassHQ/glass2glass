@@ -558,6 +558,7 @@ gl-sink = ["std", "gl-render", "dep:khronos-egl", "dep:wayland-egl", "dep:smitha
 # The GL renderer the GL sinks share (`glnv12::GlState`), usable on its own in a
 # host's GL context on any OS. Pulls only glow.
 gl-render = ["std", "dep:glow"]
+software-render = ["std"]
 # Browser / WebAssembly target (design/README.md §6.3). Wasm-gated elements: WasmClock
 # (performance.now + setTimeout sleep), WebSocketSrc ingest, and a spawn_local
 # browser entry. Pulls wasm-bindgen/js-sys/web-sys/wasm-bindgen-futures
