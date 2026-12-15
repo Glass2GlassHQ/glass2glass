@@ -866,7 +866,7 @@ fn the_level_meter_reads_the_decoded_audio_in_db() {
         );
     }
     player.set_level_meter(None);
-    wait_until(|| player.audio_levels().is_none());
+    assert!(player.audio_levels().is_none());
     player.stop();
 }
 

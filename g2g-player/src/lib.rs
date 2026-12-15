@@ -573,10 +573,6 @@ impl Shared {
         self.report(PropertyChange::AudioParams(params));
     }
 
-    fn set_audio_levels(&self, levels: Option<AudioLevels>) {
-        *self.audio_levels.lock().expect("audio levels lock") = levels;
-    }
-
     fn time_pos(&self, progress: Option<&PipelineProgress>) -> Option<Duration> {
         let seek_target = *self.seek_target.lock().expect("seek target lock");
         seek_target.or_else(|| {
@@ -1104,7 +1100,7 @@ impl Player {
         self.shared.set_video_out_params(None);
         self.shared.set_framerate_q16(None);
         self.shared.set_audio_params(None);
-        self.shared.set_audio_levels(None);
+        *self.shared.audio_levels.lock().expect("audio levels lock") = None;
     }
 
     pub fn pause(&self) {
@@ -1359,7 +1355,11 @@ impl Player {
     }
 
     pub fn set_level_meter(&self, window: Option<Duration>) {
+        let mut levels = self.shared.audio_levels.lock().expect("audio levels lock");
         self.level_meter_window.send_replace(window);
+        if window.is_none() {
+            *levels = None;
+        }
     }
 
     pub fn audio_levels(&self) -> Option<AudioLevels> {
@@ -1661,9 +1661,6 @@ impl PlaybackRun {
                         .as_mut()
                         .expect("set only with a meter")
                         .borrow_and_update();
-                    if window.is_none() {
-                        shared.set_audio_levels(None);
-                    }
                     pending_level_meter = Some(Box::pin(apply_level_meter(&mutator, window)));
                 }
                 let paused = shared.paused.load(Ordering::SeqCst);
@@ -1719,12 +1716,13 @@ impl PlaybackRun {
                     }
                     Some(message) = bus.recv() => {
                         if let BusMessage::Level { element, peak_db, rms_db, .. } = message {
+                            let mut levels = shared.audio_levels.lock().expect("audio levels lock");
                             // readings posted before the meter was switched off still arrive after it
                             let metering = level_meter_window
                                 .as_ref()
                                 .is_some_and(|window| window.borrow().is_some());
                             if element == LEVEL_METER && metering {
-                                shared.set_audio_levels(Some(AudioLevels { peak_db, rms_db }));
+                                *levels = Some(AudioLevels { peak_db, rms_db });
                             }
                         }
                     }
