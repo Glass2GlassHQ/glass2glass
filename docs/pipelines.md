@@ -63,7 +63,7 @@ Features: `nvenc` (`nvdec` for the decoder). Linux or Windows, NVIDIA only. `NvD
 keeps frames on the GPU or downloads to System, driven by downstream demand.
 It decodes H.264 / H.265 / AV1, emits P010 for 10-bit streams, reconfigures
 in place on a mid-stream resolution change, and takes `max-display-delay`
-(latency vs decode/display pipelining) and `cuda-device-id`. `NvEnc` encodes
+(pictures held before display, 0 by default) and `cuda-device-id`. `NvEnc` encodes
 P010 as HEVC Main 10 and takes `gop-size` / `repeat-sequence-header` for
 periodic IDRs carrying their own SPS/PPS.
 

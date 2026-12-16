@@ -549,9 +549,11 @@ loop stays on the GPU and out of libavcodec.
 - A mid-stream resolution change reconfigures the live decoder in place with
   `cuvidReconfigureDecoder` when the new size fits, else rebuilds it. The CUDA
   context rides a separate `Arc` so in-flight frames survive the rebuild.
-- Display delay defaults to a low-latency 1, settable via `max-display-delay`
-  in the range 0 to 16. Each frame costs that many pictures of latency. 0
-  shows a picture as soon as it decodes.
+- Display delay defaults to 0, which shows a picture as soon as it decodes, and
+  `max-display-delay` raises it up to 16, each step one picture of latency.
+  B-frames come out in display order at 0. GStreamer uses 0 only for live
+  pipelines and 4 otherwise for throughput, but an RTX 3060 decodes 1080p H.264
+  at the same 590 fps with 0, 1, 2 and 4.
 - H.264 and H.265 packets carry `CUVID_PKT_ENDOFPICTURE`, since every input
   frame is one access unit. Without it the parser decodes a picture only once
   the next one starts, one frame late.

@@ -85,8 +85,8 @@ const NUM_DECODE_SURFACES: u32 = 20;
 const DEFAULT_NUM_OUTPUT_SURFACES: u32 = 20;
 /// Upper bound the `num-output-surfaces` property accepts, as gst-nvcodec's.
 const NUM_OUTPUT_SURFACES_LIMIT: u32 = 64;
-/// Default parser display delay, in frames: one, the low-latency setting.
-const DEFAULT_MAX_DISPLAY_DELAY: u32 = 1;
+// an RTX 3060 decodes 1080p H.264 at the same 590 fps with 0, 1, 2 and 4
+const DEFAULT_MAX_DISPLAY_DELAY: u32 = 0;
 /// Upper bound the `max-display-delay` property accepts, as gst-nvcodec's.
 const MAX_DISPLAY_DELAY_LIMIT: u32 = 16;
 
@@ -128,9 +128,8 @@ pub struct NvDec {
     /// Latest input caps, refined mid-stream with the parser's VUI colorimetry.
     input_caps: Option<Caps>,
     /// Frames the parser holds back before displaying (`CUVIDPARSERPARAMS::
-    /// ulMaxDisplayDelay`): 1 keeps glass-to-glass tight, higher values pipeline
-    /// decode against display at the cost of latency. Applied when the parser
-    /// opens at configure.
+    /// ulMaxDisplayDelay`), on top of the ones a B-frame stream reorders. Applied
+    /// when the parser opens at configure.
     max_display_delay: u32,
     /// Decoded frames that may be mapped at once (`CUVIDDECODECREATEINFO::
     /// ulNumOutputSurfaces`). Every frame still held downstream occupies one, so
@@ -431,10 +430,10 @@ impl NvDec {
         }
     }
 
-    /// Frames the parser holds back before displaying (0..=16, default 1). Higher
-    /// values pipeline decode against display (NVIDIA recommends 2..4 for
-    /// throughput) at the cost of latency. Also the `max-display-delay` property;
-    /// applied when the parser opens at configure.
+    /// Frames the parser holds back before displaying (0..=16, default 0), each
+    /// one a picture of latency. B-frames come out in display order at any value.
+    /// Also the `max-display-delay` property, applied when the parser opens at
+    /// configure.
     pub fn with_max_display_delay(mut self, frames: u32) -> Self {
         self.max_display_delay = frames.min(MAX_DISPLAY_DELAY_LIMIT);
         self
@@ -1969,8 +1968,9 @@ static NVDEC_PROPS: &[PropertySpec] = &[
     PropertySpec::new(
         "max-display-delay",
         PropKind::Uint,
-        "frames the parser holds back before display, 0..16 (default 1, low latency)",
-    ),
+        "frames the parser holds back before display, 0..16",
+    )
+    .with_default("0"),
     PropertySpec::new(
         "num-output-surfaces",
         PropKind::Uint,
@@ -2736,6 +2736,9 @@ mod tests {
     const AV1_CLIP: &[u8] = include_bytes!("../tests/fixtures/av1_640x480.obu");
     /// 640x480 H.264, single resolution.
     const H264_CLIP: &[u8] = include_bytes!("../tests/fixtures/h264_640x480.h264");
+    const H264_BFRAMES: &[u8] = include_bytes!("../tests/fixtures/h264_64x48_bframes.h264");
+    const H264_BFRAMES_I420: &[u8] =
+        include_bytes!("../tests/fixtures/h264_64x48_bframes.h264.i420");
 
     /// Records what reached the sink: announced caps, per-frame geometry, and the
     /// first 64 bytes of the first frame's luma plane (a real decode is not flat).
@@ -2744,6 +2747,8 @@ mod tests {
         caps: Vec<Caps>,
         dims: Vec<(u32, u32)>,
         luma_head: Option<Vec<u8>>,
+        pictures: usize,
+        system: Vec<Vec<u8>>,
     }
 
     impl OutputSink for RecordSink {
@@ -2757,6 +2762,10 @@ mod tests {
                 match packet {
                     PipelinePacket::CapsChanged(c) => self.caps.push(c),
                     PipelinePacket::DataFrame(f) => {
+                        self.pictures += 1;
+                        if let Some(bytes) = f.domain.as_system_slice() {
+                            self.system.push(bytes.to_vec());
+                        }
                         if let MemoryDomain::Cuda(buf) = &f.domain {
                             self.dims.push((buf.width, buf.height));
                             if self.luma_head.is_none() {
@@ -2923,6 +2932,55 @@ mod tests {
                 std::eprintln!("skipping: NVDEC unavailable on this host");
                 None
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn the_default_delay_shows_b_frames_in_display_order() {
+        const WIDTH: usize = 64;
+        const HEIGHT: usize = 48;
+        const LUMA_LEN: usize = WIDTH * HEIGHT;
+        const I420_LEN: usize = LUMA_LEN * 3 / 2;
+        let Some(mut dec) = open_dec(
+            VideoCodec::H264,
+            WIDTH as u32,
+            HEIGHT as u32,
+            DEFAULT_MAX_DISPLAY_DELAY,
+        ) else {
+            return;
+        };
+        dec.out_domain = MemoryDomainKind::System;
+        let mut sink = RecordSink::default();
+        for (index, au) in h264_units(H264_BFRAMES).iter().enumerate() {
+            let frame = PipelinePacket::DataFrame(au_frame(au, index as u64));
+            dec.process(frame, &mut sink).await.expect("decode AU");
+        }
+        dec.process(PipelinePacket::Eos, &mut sink)
+            .await
+            .expect("flush");
+        let shown: Vec<&[u8]> = sink.system.iter().map(|nv12| &nv12[..LUMA_LEN]).collect();
+        let reference: Vec<&[u8]> = H264_BFRAMES_I420
+            .as_chunks::<I420_LEN>()
+            .0
+            .iter()
+            .map(|i420| &i420[..LUMA_LEN])
+            .collect();
+        assert_eq!(shown.len(), reference.len());
+        for (index, (shown, reference)) in shown.iter().zip(&reference).enumerate() {
+            assert!(shown == reference, "picture {index} differs");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_default_delay_returns_each_picture_with_its_access_unit() {
+        let Some(mut dec) = open_dec(VideoCodec::H264, 640, 480, DEFAULT_MAX_DISPLAY_DELAY) else {
+            return;
+        };
+        let mut sink = RecordSink::default();
+        for (index, au) in h264_units(H264_CLIP).iter().enumerate() {
+            let frame = PipelinePacket::DataFrame(au_frame(au, index as u64));
+            dec.process(frame, &mut sink).await.expect("decode AU");
+            assert_eq!(sink.pictures, index + 1);
         }
     }
 
