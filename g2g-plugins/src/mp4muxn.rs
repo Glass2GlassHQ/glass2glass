@@ -184,6 +184,9 @@ pub struct Mp4MuxN {
     decode_time: Vec<u64>,
     /// Per-track previous decode time (ns), for the sample-duration delta.
     prev_dts_ns: Vec<Option<u64>>,
+    /// Per-track decode time (ns) of the last sample when its duration is an
+    /// estimate, which the next sample's decode time replaces.
+    estimated_duration_dts_ns: Vec<Option<u64>>,
     /// Per-track priming the presentation skips (an AAC encoder delay, set by a
     /// demuxer from its source's edit list), written back as an `elst`.
     priming: InputPriming,
@@ -342,6 +345,7 @@ impl Mp4MuxN {
             deadline: LiveMuxDeadline::default(),
             decode_time: alloc::vec![0; inputs],
             prev_dts_ns: alloc::vec![None; inputs],
+            estimated_duration_dts_ns: alloc::vec![None; inputs],
             priming: InputPriming::new(inputs),
             cdp_seq: alloc::vec![0; inputs],
             text_end_ns: alloc::vec![0; inputs],
@@ -795,6 +799,38 @@ impl Mp4MuxN {
         Ok(())
     }
 
+    /// Replace the last sample's estimated duration with the time from it to the
+    /// next sample. A sample that already left in a fragment keeps its estimate.
+    fn measure_last_duration(&mut self, input: usize, next_dts_ns: u64) {
+        let Some(dts_ns) = self.estimated_duration_dts_ns[input].take() else {
+            return;
+        };
+        if next_dts_ns <= dts_ns {
+            return;
+        }
+        let timescale = self.timescale(input);
+        let measured =
+            (ns_to_ticks(next_dts_ns, timescale) - ns_to_ticks(dts_ns, timescale)) as u32;
+        if !self.fragmented {
+            if let Some(last) = self.samples.iter_mut().rfind(|s| s.input == input) {
+                last.duration = measured;
+            }
+            return;
+        }
+        let pend = &mut self.pending[input];
+        if let Some(last) = pend.samples.last_mut() {
+            let estimated = u64::from(core::mem::replace(&mut last.duration, measured));
+            pend.accum_ticks = pend.accum_ticks - estimated + u64::from(measured);
+            self.decode_time[input] = self.decode_time[input] - estimated + u64::from(measured);
+        }
+    }
+
+    fn timescale(&self, input: usize) -> u32 {
+        self.inits[input]
+            .as_ref()
+            .map_or(VIDEO_TIMESCALE, TrackInit::timescale)
+    }
+
     /// Buffer one access unit for its track. In per-AU mode (`fragment-duration`
     /// = 0) it is flushed immediately as its own `moof`+`mdat` fragment; in
     /// batched mode it accumulates into the track's pending fragment, which is
@@ -805,6 +841,14 @@ impl Mp4MuxN {
         frame: Frame,
         out: &mut dyn OutputSink,
     ) -> Result<(), G2gError> {
+        let pts_ns = frame.timing.pts_ns;
+        // `ctts` version 0 cannot say a DTS past the PTS, so such a sample decodes when it presents
+        let dts_ns = frame
+            .timing
+            .dts()
+            .filter(|&dts_ns| dts_ns <= pts_ns)
+            .unwrap_or(pts_ns);
+        self.measure_last_duration(input, dts_ns);
         if let Some(init) = self
             .sample_entry_changes
             .take_starting_at_next_written(input)
@@ -814,14 +858,9 @@ impl Mp4MuxN {
         let au = frame
             .domain
             .require_system_slice(g2g_core::log::short_type_name::<Self>())?;
-        let pts_ns = frame.timing.pts_ns;
         let (sample, is_sync) = self.sample_for(input, au);
 
-        let track = &self.inits[input];
-        let timescale = track
-            .as_ref()
-            .map(TrackInit::timescale)
-            .unwrap_or(VIDEO_TIMESCALE);
+        let timescale = self.timescale(input);
         let default_dur_ns = match self.kinds[input] {
             // An Opus packet's TOC states its own duration (2.5..60 ms), so read
             // it rather than assuming the 20 ms default; AAC frames 1024 samples.
@@ -839,22 +878,22 @@ impl Mp4MuxN {
             }
             _ => DEFAULT_VIDEO_DURATION_NS,
         };
-        // `ctts` version 0 cannot say a DTS past the PTS, so such a sample decodes when it presents
-        let dts_ns = frame
-            .timing
-            .dts()
-            .filter(|&dts_ns| dts_ns <= pts_ns)
-            .unwrap_or(pts_ns);
         // The frame's own duration when upstream timed it (a demuxer knows the
         // container's end-of-stream trim, which no timestamp delta shows), else the
         // decode-time delta from the previous sample, which a reordered stream's PTS
-        // deltas are not, else the codec's nominal frame length.
+        // deltas are not, else the codec's nominal frame length. The last two are
+        // estimates until `measure_last_duration` sees the next sample.
         let dur_ns = match (frame.timing.duration_ns, self.prev_dts_ns[input]) {
             (d, _) if d > 0 => d,
             (_, Some(prev)) if dts_ns > prev => dts_ns - prev,
             _ => default_dur_ns,
         };
         self.prev_dts_ns[input] = Some(dts_ns);
+        // text gaps are filled with empty samples, and a chunk leaves before its last duration is known
+        let estimate_is_replaced = frame.timing.duration_ns == 0
+            && self.chunk_duration_ms == 0
+            && !matches!(self.kinds[input], Some(PadKind::Text));
+        self.estimated_duration_dts_ns[input] = estimate_is_replaced.then_some(dts_ns);
         // The difference of the rounded end and start, not the rounded length:
         // a 1024-sample AAC frame is 21333333.33 ns, and converting each length
         // on its own loses a tick a frame that piles up as A/V drift.
@@ -3380,9 +3419,71 @@ mod tests {
             })
             .collect();
         let frame_ticks = ns_to_ticks(FRAME_NS, VIDEO_TIMESCALE) as u32;
-        let later_samples = presentation_ranks.len() as u32 - 1;
-        // the first sample has no earlier one to measure from and takes the caps' frame length
-        assert_eq!(runs[1..], [(later_samples, frame_ticks)]);
+        assert_eq!(runs, [(presentation_ranks.len() as u32, frame_ticks)]);
+    }
+
+    #[tokio::test]
+    async fn a_gap_between_frames_stays_where_the_stream_has_it() {
+        const FRAME_MS: u64 = 40;
+        // the first gap is inside a fragment, the second ends at the keyframe that opens the next one
+        let frames_ms = [
+            (0, true),
+            (40, false),
+            (1540, false),
+            (1580, false),
+            (2000, true),
+            (2040, false),
+            (2080, true),
+        ];
+        let expected_durations_ms = [FRAME_MS, 1500, FRAME_MS, 420, FRAME_MS, FRAME_MS, FRAME_MS];
+        let idr = annexb(&[
+            &[0x67u8, 0x42, 0x00, 0x1e, 0x88],
+            &[0x68u8, 0xce],
+            &[0x65u8, 0x88],
+        ]);
+        let slice = annexb(&[&[0x41u8, 0x9a]]);
+        let muxers = [
+            ("progressive", Mp4MuxN::new(1).with_fragmented(false)),
+            ("batched", Mp4MuxN::new(1).with_fragment_duration_ms(1000)),
+        ];
+        for (layout, mut mux) in muxers {
+            mux.configure_pipeline(0, &h264_caps(320, 240)).unwrap();
+            let mut sink = CaptureSink::default();
+            for (pts_ms, keyframe) in frames_ms {
+                let bytes = if keyframe { &idr } else { &slice };
+                mux.process(0, frame(bytes.clone(), pts_ms * 1_000_000), &mut sink)
+                    .await
+                    .unwrap();
+            }
+            mux.process(0, PipelinePacket::Eos, &mut sink)
+                .await
+                .unwrap();
+
+            let samples = if layout == "progressive" {
+                crate::fmp4::parse_progressive(&sink.bytes, VIDEO_TIMESCALE, VideoCodec::H264)
+            } else {
+                crate::fmp4::parse_fragments(
+                    &sink.bytes,
+                    VIDEO_TIMESCALE,
+                    VideoCodec::H264,
+                    None,
+                    0,
+                    &mut crate::fmp4::FragmentStarts::default(),
+                    None,
+                )
+            }
+            .unwrap();
+            let written_ms: Vec<(u64, u64)> = samples
+                .iter()
+                .map(|s| (s.dts_ns / 1_000_000, s.duration_ns / 1_000_000))
+                .collect();
+            let expected_ms: Vec<(u64, u64)> = frames_ms
+                .iter()
+                .zip(expected_durations_ms)
+                .map(|(&(pts_ms, _), duration_ms)| (pts_ms, duration_ms))
+                .collect();
+            assert_eq!(written_ms, expected_ms, "{layout}");
+        }
     }
 
     /// A demuxer negotiates compressed audio as `0/0` and refines at runtime;
