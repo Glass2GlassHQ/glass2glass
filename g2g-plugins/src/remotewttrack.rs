@@ -26,7 +26,7 @@ use crate::remotewtconnection::{
     Connection, ConnectionEnd, JoinedConnection, CONNECTION_NAME, JOINED_CONNECTION_PROP,
 };
 
-pub(crate) const MAIN_STREAM: u8 = 0;
+pub(crate) const VIDEO_STREAM: u8 = 0;
 pub(crate) const TRACK_STREAM: u8 = 1;
 
 const QUEUED_TRACK_PACKETS: usize = 4;

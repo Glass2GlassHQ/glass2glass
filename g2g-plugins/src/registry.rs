@@ -3299,6 +3299,8 @@ pub static FEATURE_GATED_ELEMENTS: &[FeatureGatedElement] = &{
         "remotewtsrc" => "webtransport";
         "remotewtsink" => "webtransport";
         "remotewttransform" => "webtransport";
+        "remotewtcamerasink" => "webtransport";
+        "remotewtcamerasrc" => "webtransport";
         "remotewttracksink" => "webtransport";
         "remotewttracksrc" => "webtransport";
         "remotewtdatasink" => "webtransport";
@@ -4046,17 +4048,19 @@ fn register_feature_gated(reg: &mut Registry) {
     // from the wire on connect, so the declared caps here are a nominal catalog
     // default; it needs `certificate` / `private-key` to start.
     #[cfg(feature = "webtransport")]
+    let remote_video_caps = Caps::RawVideo {
+        format: RawVideoFormat::Rgba8,
+        width: Dim::Any,
+        height: Dim::Any,
+        framerate: Rate::Any,
+        interlace: g2g_core::Interlace::Any,
+        colorimetry: g2g_core::Colorimetry::UNKNOWN,
+        pixel_aspect: g2g_core::PixelAspect::Any,
+    };
+    #[cfg(feature = "webtransport")]
     reg.register_source(SourceFactory::new(
         "remotewtsrc",
-        Caps::RawVideo {
-            format: RawVideoFormat::Rgba8,
-            width: Dim::Any,
-            height: Dim::Any,
-            framerate: Rate::Any,
-            interlace: g2g_core::Interlace::Any,
-            colorimetry: g2g_core::Colorimetry::UNKNOWN,
-            pixel_aspect: g2g_core::PixelAspect::Any,
-        },
+        remote_video_caps.clone(),
         || Box::new(RemoteWtSrc::new("127.0.0.1:9603".parse().unwrap())),
     ));
     #[cfg(feature = "webtransport")]
@@ -4070,6 +4074,7 @@ fn register_feature_gated(reg: &mut Registry) {
     ));
     #[cfg(feature = "webtransport")]
     {
+        use crate::remotewtcamera::{RemoteWtCameraSink, RemoteWtCameraSrc};
         use crate::remotewtchannels::{RemoteWtChannelSink, RemoteWtChannelSrc};
         use crate::remotewttrack::{RemoteWtTrackSink, RemoteWtTrackSrc};
         let raw_bytes = Caps::ByteStream {
@@ -4081,6 +4086,15 @@ fn register_feature_gated(reg: &mut Registry) {
             sample_rate: 48_000,
             channel_layout: g2g_core::ChannelLayout::UNSPECIFIED,
         };
+        reg.register_launch(LaunchFactory::of::<RemoteWtCameraSink>(
+            "remotewtcamerasink",
+            || Box::new(RemoteWtCameraSink::default()),
+        ));
+        reg.register_source(SourceFactory::new(
+            "remotewtcamerasrc",
+            remote_video_caps,
+            || Box::new(RemoteWtCameraSrc::default()),
+        ));
         reg.register_launch(LaunchFactory::of::<RemoteWtTrackSink>(
             "remotewttracksink",
             || Box::new(RemoteWtTrackSink::default()),

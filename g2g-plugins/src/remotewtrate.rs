@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: MPL-2.0
 
+use alloc::collections::BTreeMap;
 use core::time::Duration;
 
 use tokio::time::Instant;
@@ -30,26 +31,81 @@ pub(crate) struct PathSample {
 }
 
 #[derive(Debug)]
-pub(crate) struct BitrateAdaptation {
+struct CameraBitrate {
     limits: BitrateLimits,
-    target_bps: u64,
     reported_bps: Option<u64>,
+}
+
+#[derive(Debug)]
+pub(crate) struct BitrateAdaptation {
+    cameras: BTreeMap<u8, CameraBitrate>,
+    total_target_bps: u64,
     interval_start: Option<PathSample>,
     backlogged_in_interval: bool,
     slow_start: bool,
     judged_an_interval: bool,
 }
 
-impl BitrateAdaptation {
-    pub(crate) fn new(limits: BitrateLimits) -> Self {
+impl Default for BitrateAdaptation {
+    fn default() -> Self {
         Self {
-            limits,
-            target_bps: limits.min_bps,
-            reported_bps: None,
+            cameras: BTreeMap::new(),
+            total_target_bps: 0,
             interval_start: None,
             backlogged_in_interval: false,
             slow_start: true,
             judged_an_interval: false,
+        }
+    }
+}
+
+impl BitrateAdaptation {
+    pub(crate) fn add_camera(&mut self, camera: u8, limits: BitrateLimits) {
+        let added = CameraBitrate {
+            limits,
+            reported_bps: None,
+        };
+        self.cameras.insert(camera, added);
+        self.set_target(self.total_target_bps);
+    }
+
+    pub(crate) fn remove_camera(&mut self, camera: u8) {
+        self.cameras.remove(&camera);
+        self.set_target(self.total_target_bps);
+    }
+
+    fn set_target(&mut self, target_bps: u64) {
+        let limits = self.cameras.values().map(|camera| camera.limits);
+        let min_bps = limits.clone().map(|limits| limits.min_bps).sum();
+        let max_bps = limits.map(|limits| limits.max_bps).sum();
+        self.total_target_bps = target_bps.clamp(min_bps, max_bps);
+    }
+
+    fn share_bps(&self, camera: u8) -> Option<u64> {
+        let limits = self.cameras.get(&camera)?.limits;
+        let mut splitting: BTreeMap<u8, BitrateLimits> = self
+            .cameras
+            .iter()
+            .map(|(&camera, state)| (camera, state.limits))
+            .collect();
+        let mut left_bps = self.total_target_bps;
+        loop {
+            let max_total: u64 = splitting.values().map(|limits| limits.max_bps).sum();
+            let part_bps = |limits: BitrateLimits| {
+                (u128::from(left_bps) * u128::from(limits.max_bps) / u128::from(max_total)) as u64
+            };
+            let under_floor = splitting
+                .iter()
+                .find(|(_, limits)| part_bps(**limits) < limits.min_bps)
+                .map(|(&camera, limits)| (camera, limits.min_bps));
+            let Some((floored, min_bps)) = under_floor else {
+                return Some(part_bps(limits));
+            };
+            if floored == camera {
+                return Some(min_bps);
+            }
+            splitting.remove(&floored);
+            left_bps -= min_bps;
         }
     }
 
@@ -75,24 +131,26 @@ impl BitrateAdaptation {
             let delivered_bits = sample.delivered_bytes.saturating_sub(start.delivered_bytes) * 8;
             let delivered_bps =
                 (u128::from(delivered_bits) * 1_000_000 / elapsed.as_micros().max(1)) as u64;
-            (delivered_bps * DECREASE_PERCENT_OF_DELIVERED / 100).min(self.target_bps)
+            (delivered_bps * DECREASE_PERCENT_OF_DELIVERED / 100).min(self.total_target_bps)
         } else if self.slow_start {
-            self.target_bps * SLOW_START_MULTIPLIER
+            self.total_target_bps * SLOW_START_MULTIPLIER
         } else {
-            self.target_bps * INCREASE_PERCENT / 100
+            self.total_target_bps * INCREASE_PERCENT / 100
         };
-        self.target_bps = target.clamp(self.limits.min_bps, self.limits.max_bps);
+        self.set_target(target);
         self.interval_start = Some(sample);
         self.backlogged_in_interval = false;
         self.judged_an_interval = true;
     }
 
-    pub(crate) fn take_target(&mut self) -> Option<u32> {
-        if self.reported_bps == Some(self.target_bps) {
+    pub(crate) fn take_target(&mut self, camera: u8) -> Option<u32> {
+        let share_bps = self.share_bps(camera)?;
+        let state = self.cameras.get_mut(&camera)?;
+        if state.reported_bps == Some(share_bps) {
             return None;
         }
-        self.reported_bps = Some(self.target_bps);
-        Some(u32::try_from(self.target_bps).unwrap_or(u32::MAX))
+        state.reported_bps = Some(share_bps);
+        Some(u32::try_from(share_bps).unwrap_or(u32::MAX))
     }
 }
 
@@ -105,9 +163,16 @@ mod tests {
         min_bps: 500_000,
         max_bps: 8_000_000,
     };
+    const CAMERA: u8 = 0;
     const MIN_RTT: Duration = Duration::from_millis(10);
     // 62.5 kB over one 250 ms interval is 2 Mbit/s
     const TWO_MEGABITS_IN_AN_INTERVAL: u64 = 62_500;
+
+    fn one_camera() -> BitrateAdaptation {
+        let mut adaptation = BitrateAdaptation::default();
+        adaptation.add_camera(CAMERA, LIMITS);
+        adaptation
+    }
 
     fn sample(start: Instant, after: Duration, delivered_bytes: u64) -> PathSample {
         PathSample {
@@ -128,10 +193,10 @@ mod tests {
 
     // slow start doubles the target on clear intervals until it reaches the ceiling
     fn at_the_ceiling(start: Instant) -> (BitrateAdaptation, Duration) {
-        let mut adaptation = BitrateAdaptation::new(LIMITS);
+        let mut adaptation = one_camera();
         adaptation.observe(sample(start, Duration::ZERO, 0));
         let mut at = Duration::ZERO;
-        while adaptation.take_target() != Some(8_000_000) {
+        while adaptation.take_target(CAMERA) != Some(8_000_000) {
             at += ADAPT_INTERVAL;
             adaptation.observe(sample(start, at, 0));
         }
@@ -141,19 +206,19 @@ mod tests {
     #[test]
     fn the_target_starts_at_the_floor_and_doubles_until_the_path_congests() {
         let start = Instant::now();
-        let mut adaptation = BitrateAdaptation::new(LIMITS);
+        let mut adaptation = one_camera();
         adaptation.observe(sample(start, Duration::ZERO, 0));
-        let mut targets = Vec::from_iter(adaptation.take_target());
+        let mut targets = Vec::from_iter(adaptation.take_target(CAMERA));
         adaptation.observe(sample(start, ADAPT_INTERVAL, 0));
-        targets.extend(adaptation.take_target());
+        targets.extend(adaptation.take_target(CAMERA));
         adaptation.observe(sample(start, ADAPT_INTERVAL * 2, 0));
-        targets.extend(adaptation.take_target());
+        targets.extend(adaptation.take_target(CAMERA));
         adaptation.observe(congested_sample(start, ADAPT_INTERVAL * 3));
-        targets.extend(adaptation.take_target());
+        targets.extend(adaptation.take_target(CAMERA));
         let mut clear = sample(start, ADAPT_INTERVAL * 4, TWO_MEGABITS_IN_AN_INTERVAL);
         clear.congestion_events = 1;
         adaptation.observe(clear);
-        targets.extend(adaptation.take_target());
+        targets.extend(adaptation.take_target(CAMERA));
         assert_eq!(
             targets,
             [500_000, 1_000_000, 2_000_000, 1_700_000, 1_785_000],
@@ -175,7 +240,7 @@ mod tests {
             queueing_rtt * 3,
             MIN_RTT,
         ];
-        let mut adaptation = BitrateAdaptation::new(LIMITS);
+        let mut adaptation = one_camera();
         let mut targets = Vec::new();
         for (interval, rtt) in (0u32..).zip(rtts) {
             let mut next = sample(
@@ -185,7 +250,7 @@ mod tests {
             );
             next.rtt = rtt;
             adaptation.observe(next);
-            targets.extend(adaptation.take_target());
+            targets.extend(adaptation.take_target(CAMERA));
         }
         assert_eq!(
             targets,
@@ -199,9 +264,9 @@ mod tests {
         let start = Instant::now();
         let (mut adaptation, at) = at_the_ceiling(start);
         adaptation.observe(congested_sample(start, at + ADAPT_INTERVAL));
-        assert_eq!(adaptation.take_target(), Some(1_700_000));
+        assert_eq!(adaptation.take_target(CAMERA), Some(1_700_000));
         assert_eq!(
-            adaptation.take_target(),
+            adaptation.take_target(CAMERA),
             None,
             "an unchanged target is reported once"
         );
@@ -218,7 +283,7 @@ mod tests {
             let mut congested = sample(start, at + ADAPT_INTERVAL, TWO_MEGABITS_IN_AN_INTERVAL);
             congestion(&mut congested);
             adaptation.observe(congested);
-            assert_eq!(adaptation.take_target(), Some(1_700_000));
+            assert_eq!(adaptation.take_target(CAMERA), Some(1_700_000));
         }
     }
 
@@ -229,14 +294,14 @@ mod tests {
         at += ADAPT_INTERVAL;
         let congested = congested_sample(start, at);
         adaptation.observe(congested);
-        adaptation.take_target();
+        adaptation.take_target(CAMERA);
         let mut targets = Vec::new();
         for _ in 0..60 {
             at += ADAPT_INTERVAL;
             let mut clear = sample(start, at, congested.delivered_bytes);
             clear.congestion_events = congested.congestion_events;
             adaptation.observe(clear);
-            targets.extend(adaptation.take_target());
+            targets.extend(adaptation.take_target(CAMERA));
         }
         assert_eq!(targets.first(), Some(&1_785_000));
         assert_eq!(targets.last(), Some(&8_000_000));
@@ -250,7 +315,7 @@ mod tests {
         let mut starved = sample(start, at + ADAPT_INTERVAL, 0);
         starved.backlogged = true;
         adaptation.observe(starved);
-        assert_eq!(adaptation.take_target(), Some(500_000));
+        assert_eq!(adaptation.take_target(CAMERA), Some(500_000));
     }
 
     #[test]
@@ -258,6 +323,47 @@ mod tests {
         let start = Instant::now();
         let (mut adaptation, at) = at_the_ceiling(start);
         adaptation.observe(congested_sample(start, at + ADAPT_INTERVAL / 2));
-        assert_eq!(adaptation.take_target(), None);
+        assert_eq!(adaptation.take_target(CAMERA), None);
+    }
+
+    #[test]
+    fn cameras_split_one_target_by_their_ceilings_and_keep_their_floors() {
+        const WRIST: u8 = 1;
+        let wrist_limits = BitrateLimits {
+            min_bps: 500_000,
+            max_bps: 2_000_000,
+        };
+        let start = Instant::now();
+        let mut adaptation = one_camera();
+        adaptation.add_camera(WRIST, wrist_limits);
+        let mut shares = Vec::new();
+        for interval in 0u32..5 {
+            adaptation.observe(sample(start, ADAPT_INTERVAL * interval, 0));
+            shares.push((
+                adaptation.take_target(CAMERA),
+                adaptation.take_target(WRIST),
+            ));
+        }
+        assert_eq!(
+            shares,
+            [
+                (Some(500_000), Some(500_000)),
+                (Some(1_500_000), None),
+                (Some(3_200_000), Some(800_000)),
+                (Some(6_400_000), Some(1_600_000)),
+                (Some(8_000_000), Some(2_000_000)),
+            ]
+        );
+        adaptation.observe(congested_sample(start, ADAPT_INTERVAL * 5));
+        assert_eq!(
+            (
+                adaptation.take_target(CAMERA),
+                adaptation.take_target(WRIST)
+            ),
+            (Some(1_200_000), Some(500_000)),
+            "85 percent of the 2 Mbit/s that got through, shared"
+        );
+        adaptation.remove_camera(WRIST);
+        assert_eq!(adaptation.take_target(CAMERA), Some(1_700_000));
     }
 }

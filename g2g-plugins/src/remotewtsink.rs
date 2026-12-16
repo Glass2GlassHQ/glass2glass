@@ -51,6 +51,8 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use g2g_core::clock::{ClockCandidate, ClockPriority, ClockSync, MonotonicClock};
+use g2g_core::g2g_error;
+use g2g_core::log::Target;
 use g2g_core::{
     AsyncElement, G2gError, PipelinePacket, PropError, PropKind, PropValue, PropertySpec,
 };
@@ -63,18 +65,19 @@ use crate::remotecertificate::{
 };
 use crate::remoteclient::{PacketSink, RemoteClient};
 use crate::remotepassphrase::{self, Passphrase};
+use crate::remotewtcamera::{camera_sink, RemoteWtCameraSink};
 use crate::remotewtcommand::OperatorCommandReceiver;
 use crate::remotewtconnection::{
-    ConnectionEnd, JoinedConnection, OwnedConnection, CONNECTION_NAME, CONNECTION_NAME_PROP,
+    finish_camera, ConnectionEnd, JoinedConnection, OwnedConnection, CONNECTION_NAME,
+    CONNECTION_NAME_PROP, MAIN_CAMERA,
 };
 use crate::remotewtio::{
-    self, Connected, Listeners, QuicMode, SelfSignedCertificate, VideoSettings, WtStream,
+    self, Connected, Listeners, QuicMode, SelfSignedCertificate, VideoSettings, WtLink, WtStream,
 };
 use crate::remotewtrate::BitrateLimits;
 use crate::remotewtsensor::SensorSender;
 use crate::remotewttrack::{track_sink, RemoteWtTrackSink};
 use crate::remotewtvideo::{set_video_mode, VideoMode};
-use crate::remotewtws::WsLink;
 
 /// WebTransport `RemoteWtSink`: a length-framed [`g2g_core::wire`] stream over one
 /// bidirectional WebTransport stream, received by
@@ -143,6 +146,10 @@ impl RemoteWtSink {
         track_sink(JoinedConnection::to(connection, track))
     }
 
+    pub fn open_camera(&mut self, camera: u8) -> RemoteWtCameraSink {
+        camera_sink(&self.transport_mut().connection, camera)
+    }
+
     pub fn with_video_mode(mut self, mode: VideoMode) -> Self {
         AsyncElement::set_property(&mut self, "video-mode", PropValue::Str(mode.name().into()))
             .expect("video-mode names a mode");
@@ -166,11 +173,8 @@ pub struct WtClient {
     key: String,
     self_signed: Option<SelfSignedCertificate>,
     listeners: Option<Listeners>,
-    video_mode: VideoMode,
-    frame_timeout_ms: u64,
+    video: VideoOptions,
     send_window: u64,
-    max_bitrate: u64,
-    min_bitrate: u64,
     /// Opened lazily on the first send (the QUIC / CONNECT handshake is async).
     stream: Option<WtStream>,
     connection: OwnedConnection,
@@ -189,11 +193,8 @@ impl WtClient {
             key: String::new(),
             self_signed: None,
             listeners: None,
-            video_mode: VideoMode::Stream,
-            frame_timeout_ms: DEFAULT_FRAME_TIMEOUT_MS,
+            video: VideoOptions::default(),
             send_window: QUINN_SEND_WINDOW,
-            max_bitrate: 0,
-            min_bitrate: DEFAULT_MIN_BITRATE,
             stream: None,
             connection: OwnedConnection::new(ConnectionEnd::VideoSender),
             passphrase: None,
@@ -238,15 +239,8 @@ impl WtClient {
             "congestion-control" => {
                 return Some(remotewtio::set_congestion(&mut self.congestion, value))
             }
-            "video-mode" => return Some(set_video_mode(&mut self.video_mode, value)),
-            "frame-timeout" => {
-                return Some(match value.as_uint() {
-                    Some(milliseconds) => {
-                        self.frame_timeout_ms = milliseconds;
-                        Ok(())
-                    }
-                    None => Err(PropError::Type),
-                })
+            "video-mode" | "frame-timeout" | "max-bitrate" | "min-bitrate" => {
+                return self.video.set_property(name, value)
             }
             "send-window" => {
                 return Some(match value.as_uint() {
@@ -257,16 +251,6 @@ impl WtClient {
                     }
                     None => Err(PropError::Type),
                 })
-            }
-            "max-bitrate" | "min-bitrate" => {
-                let Some(bps) = value.as_uint() else {
-                    return Some(Err(PropError::Type));
-                };
-                match name {
-                    "max-bitrate" => self.max_bitrate = bps,
-                    _ => self.min_bitrate = bps,
-                }
-                return Some(Ok(()));
             }
             "mode" => return Some(remotewtio::set_mode(&mut self.mode, value)),
             CONNECTION_NAME => return Some(self.connection.set_name(value)),
@@ -296,16 +280,15 @@ impl WtClient {
             "location" => Some(PropValue::Str(self.url.clone())),
             "server-certificate-hashes" => Some(PropValue::Str(self.cert_hashes.clone())),
             "congestion-control" => Some(PropValue::Str(self.congestion.clone())),
-            "video-mode" => Some(PropValue::Str(self.video_mode.name().to_string())),
-            "frame-timeout" => Some(PropValue::Uint(self.frame_timeout_ms)),
             "send-window" => Some(PropValue::Uint(self.send_window)),
-            "max-bitrate" => Some(PropValue::Uint(self.max_bitrate)),
-            "min-bitrate" => Some(PropValue::Uint(self.min_bitrate)),
             "mode" => Some(PropValue::Str(self.mode.name().to_string())),
             "certificate" => Some(PropValue::Str(self.cert.clone())),
             "private-key" => Some(PropValue::Str(self.key.clone())),
             CONNECTION_NAME => Some(self.connection.name()),
-            _ => remotepassphrase::get_passphrase(&self.passphrase, name),
+            _ => self
+                .video
+                .get_property(name)
+                .or_else(|| remotepassphrase::get_passphrase(&self.passphrase, name)),
         }
     }
 }
@@ -315,7 +298,102 @@ const QUINN_SEND_WINDOW: u64 = 10_000_000;
 const DEFAULT_FRAME_TIMEOUT_MS: u64 = 100;
 const DEFAULT_MIN_BITRATE: u64 = 500_000;
 
-/// The `server-certificate-hashes` spec, shared by the sink and the transform.
+pub(crate) const VIDEO_MODE_PROP: PropertySpec = PropertySpec::new(
+    "video-mode",
+    PropKind::Str,
+    "stream sends every packet in order on one stream; stream-per-frame sends each frame on its own stream and resets unacknowledged frames when a keyframe goes out; datagrams splits each frame into unreliable datagram shards plus Reed-Solomon repair sized to the path's loss",
+)
+.with_default("stream")
+.with_enum_values("stream | stream-per-frame | datagrams");
+pub(crate) const FRAME_TIMEOUT_PROP: PropertySpec = PropertySpec::new(
+    "frame-timeout",
+    PropKind::Uint,
+    "milliseconds a frame stream may go unacknowledged, or datagrams wait unsent, before the encoder is asked for a keyframe; datagrams mode drops frames until it (0 = never)",
+)
+.with_default("100");
+pub(crate) const MAX_BITRATE_PROP: PropertySpec = PropertySpec::new(
+    "max-bitrate",
+    PropKind::Uint,
+    "bits per second the encoder upstream is retargeted below as the QUIC path congests, and raised back toward as it clears (0 = fixed bitrate)",
+)
+.with_default("0");
+pub(crate) const MIN_BITRATE_PROP: PropertySpec = PropertySpec::new(
+    "min-bitrate",
+    PropKind::Uint,
+    "bits per second the adaptive target never drops below",
+)
+.with_default("500000");
+
+#[derive(Debug)]
+pub(crate) struct VideoOptions {
+    mode: VideoMode,
+    frame_timeout_ms: u64,
+    max_bitrate: u64,
+    min_bitrate: u64,
+}
+
+impl Default for VideoOptions {
+    fn default() -> Self {
+        Self {
+            mode: VideoMode::Stream,
+            frame_timeout_ms: DEFAULT_FRAME_TIMEOUT_MS,
+            max_bitrate: 0,
+            min_bitrate: DEFAULT_MIN_BITRATE,
+        }
+    }
+}
+
+impl VideoOptions {
+    pub(crate) fn set_property(
+        &mut self,
+        name: &str,
+        value: &PropValue,
+    ) -> Option<Result<(), PropError>> {
+        let target = match name {
+            "video-mode" => return Some(set_video_mode(&mut self.mode, value)),
+            "frame-timeout" => &mut self.frame_timeout_ms,
+            "max-bitrate" => &mut self.max_bitrate,
+            "min-bitrate" => &mut self.min_bitrate,
+            _ => return None,
+        };
+        let number = value.as_uint().ok_or(PropError::Type);
+        Some(number.map(|number| *target = number))
+    }
+
+    pub(crate) fn get_property(&self, name: &str) -> Option<PropValue> {
+        match name {
+            "video-mode" => Some(PropValue::Str(self.mode.name().to_string())),
+            "frame-timeout" => Some(PropValue::Uint(self.frame_timeout_ms)),
+            "max-bitrate" => Some(PropValue::Uint(self.max_bitrate)),
+            "min-bitrate" => Some(PropValue::Uint(self.min_bitrate)),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn settings(&self) -> Result<VideoSettings, G2gError> {
+        let adapts = self.max_bitrate != 0;
+        if adapts && self.max_bitrate < self.min_bitrate {
+            g2g_error!(
+                Target::category("remotewt"),
+                "max-bitrate {} is below min-bitrate {}",
+                self.max_bitrate,
+                self.min_bitrate
+            );
+            return Err(G2gError::NotConfigured);
+        }
+        Ok(VideoSettings {
+            mode: self.mode,
+            stall_timeout: (self.frame_timeout_ms != 0)
+                .then(|| Duration::from_millis(self.frame_timeout_ms)),
+            missing_frame_timeout: None,
+            bitrate_limits: adapts.then_some(BitrateLimits {
+                min_bps: self.min_bitrate,
+                max_bps: self.max_bitrate,
+            }),
+        })
+    }
+}
+
 impl PacketSink for WtClient {
     const NAME: &'static str = "Remote WebTransport sink";
     const DESCRIPTION: &'static str =
@@ -344,37 +422,16 @@ impl PacketSink for WtClient {
             "retry a failed connect / send up to N times (0 = off)",
         )
         .with_default("0"),
-        PropertySpec::new(
-            "video-mode",
-            PropKind::Str,
-            "stream sends every packet in order on one stream; stream-per-frame sends each frame on its own stream and resets unacknowledged frames when a keyframe goes out; datagrams splits each frame into unreliable datagram shards plus Reed-Solomon repair sized to the path's loss",
-        )
-        .with_default("stream")
-        .with_enum_values("stream | stream-per-frame | datagrams"),
-        PropertySpec::new(
-            "frame-timeout",
-            PropKind::Uint,
-            "milliseconds a frame stream may go unacknowledged, or datagrams wait unsent, before the encoder is asked for a keyframe; datagrams mode drops frames until it (0 = never)",
-        )
-        .with_default("100"),
+        VIDEO_MODE_PROP,
+        FRAME_TIMEOUT_PROP,
         PropertySpec::new(
             "send-window",
             PropKind::Uint,
             "bytes written but not yet acknowledged before a send blocks; smaller keeps a stalled link from queueing video",
         )
         .with_default("10000000"),
-        PropertySpec::new(
-            "max-bitrate",
-            PropKind::Uint,
-            "bits per second the encoder upstream is retargeted below as the QUIC path congests, and raised back toward as it clears (0 = fixed bitrate)",
-        )
-        .with_default("0"),
-        PropertySpec::new(
-            "min-bitrate",
-            PropKind::Uint,
-            "bits per second the adaptive target never drops below",
-        )
-        .with_default("500000"),
+        MAX_BITRATE_PROP,
+        MIN_BITRATE_PROP,
         CONNECTION_NAME_PROP,
         remotepassphrase::PASSPHRASE_PROP,
     ];
@@ -407,28 +464,19 @@ impl PacketClient for WtClient {
                     .await?
                 }
             };
-            let channels = self.connection.lock().channels_to_carry();
-            let session = match connected {
-                Connected::Quic(session) => *session,
-                Connected::WebSocket(websocket) => {
-                    let link = WsLink::new(*websocket, channels).await;
-                    self.stream = Some(WtStream::WebSocket(link));
-                    return Ok(());
-                }
+            if let Connected::Quic(session) = &connected {
+                session.set_send_window(self.send_window);
+            }
+            let (cameras, channels) = {
+                let mut connection = self.connection.lock();
+                (connection.cameras(), connection.channels_to_carry())
             };
-            session.set_send_window(self.send_window);
-            let settings = VideoSettings {
-                mode: self.video_mode,
-                stall_timeout: (self.frame_timeout_ms != 0)
-                    .then(|| Duration::from_millis(self.frame_timeout_ms)),
-                missing_frame_timeout: None,
-                bitrate_limits: (self.max_bitrate != 0).then_some(BitrateLimits {
-                    min_bps: self.min_bitrate,
-                    max_bps: self.max_bitrate,
-                }),
-            };
-            let stream = remotewtio::open_stream(session, settings, &channels).await?;
-            self.stream = Some(WtStream::Quic(Box::new(stream)));
+            let link = WtLink::new(connected, ConnectionEnd::VideoSender, &cameras, channels).await;
+            self.connection.lock().set_link(link.clone());
+            let stream = link
+                .open_camera(MAIN_CAMERA, self.video.settings()?)
+                .await?;
+            self.stream = Some(stream);
             Ok(())
         })
     }
@@ -442,6 +490,7 @@ impl PacketClient for WtClient {
 
     fn reset(&mut self) {
         self.stream = None;
+        self.connection.lock().abandon_link();
     }
 
     fn take_keyframe_request(&mut self) -> bool {
@@ -471,20 +520,17 @@ impl PacketClient for WtClient {
     }
 
     fn close(&mut self) -> TransportFuture<'_, ()> {
-        Box::pin(async move {
-            let finished = match self.stream.as_mut() {
-                Some(stream) => stream.finish().await,
-                None => Ok(()),
-            };
-            self.connection.lock().end();
-            finished
-        })
+        Box::pin(finish_camera(
+            self.connection.shared(),
+            MAIN_CAMERA,
+            self.stream.as_mut(),
+        ))
     }
 
     fn configure_connect(&mut self, _eager: bool) -> Result<(), G2gError> {
         // The QUIC + CONNECT handshake is async and needs a runtime, so the
         // connect is always deferred to the first send (as for the WebSocket sink).
-        Ok(())
+        self.video.settings().map(|_| ())
     }
 
     fn set_transport_prop(

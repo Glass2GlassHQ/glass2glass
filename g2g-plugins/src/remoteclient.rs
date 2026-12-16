@@ -147,6 +147,9 @@ impl<T: PacketSink> RemoteClient<T> {
                 Err(e) => {
                     self.transport.reset();
                     self.caps.forget_sent();
+                    if self.transport.reopened_elsewhere() {
+                        continue;
+                    }
                     if tries >= self.reconnect_attempts {
                         return Err(e);
                     }

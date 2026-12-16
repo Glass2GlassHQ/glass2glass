@@ -2,11 +2,15 @@
 //
 // SPDX-License-Identifier: MPL-2.0
 
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
 
+use std::sync::Mutex;
+
+use futures_util::stream::{self, BoxStream, SelectAll};
 use futures_util::{SinkExt, StreamExt};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
@@ -23,11 +27,11 @@ use g2g_core::{G2gError, NetworkFailure, PipelinePacket};
 
 use crate::abortondrop::AbortOnDrop;
 use crate::datachannel::{DataChannelTransportEnds, MAX_MESSAGE_SIZE};
-use crate::datagrammessage::DatagramOutbox;
+use crate::datagrammessage::{lock, DatagramOutbox};
 use crate::remotecertificate::{accept_tls, dial_tls};
 use crate::remotetls::HANDSHAKE_TIMEOUT;
 use crate::remotewire::{map_wire, END_OF_STREAM_RECEIPT_TIMEOUT};
-use crate::remotewtio::{wt_err, ConnectionChannels};
+use crate::remotewtio::{camera_not_open, warn_camera_unwanted, wt_err, ConnectionChannels};
 use crate::remotewttrack::deliver_track_packet;
 
 pub(crate) const WEBSOCKET_SCHEME: &str = "wss";
@@ -40,6 +44,7 @@ const TRACK_TAG: u8 = 3;
 const END_OF_STREAM_RECEIVED_TAG: u8 = 4;
 const SENSOR_TAG: u8 = 5;
 const COMMAND_TAG: u8 = 6;
+const CAMERA_UNWANTED_TAG: u8 = 7;
 
 const QUEUED_VIDEO_PACKETS: usize = 1;
 const RECEIVED_VIDEO_PACKETS: usize = 2;
@@ -83,62 +88,163 @@ fn tagged(tag: u8, payload: &[u8]) -> Message {
     Message::Binary(bytes)
 }
 
+fn camera_tagged(tag: u8, camera: u8, payload: &[u8]) -> Message {
+    let mut bytes = Vec::with_capacity(2 + payload.len());
+    bytes.extend_from_slice(&[tag, camera]);
+    bytes.extend_from_slice(payload);
+    Message::Binary(bytes)
+}
+
 #[derive(Debug)]
-pub struct WsLink {
-    video: Option<mpsc::Sender<Vec<u8>>>,
-    keyframe_requests: mpsc::UnboundedSender<Message>,
+struct CameraEnds {
+    video: mpsc::Sender<Vec<u8>>,
     received_video: mpsc::Receiver<Vec<u8>>,
     keyframe_requested: Arc<AtomicBool>,
-    delta_dropped: bool,
-    dropping_until_keyframe: bool,
-    writer: Option<JoinHandle<()>>,
-    end_of_stream_received: Option<oneshot::Receiver<()>>,
-    _reader: AbortOnDrop,
+    refused_by_receiver: Arc<AtomicBool>,
+    end_of_stream_received: oneshot::Receiver<()>,
+}
+
+#[derive(Debug)]
+struct CameraIntake {
+    received_video: mpsc::Sender<Vec<u8>>,
+    keyframe_requested: Arc<AtomicBool>,
+    refused_by_receiver: Arc<AtomicBool>,
+    end_of_stream_receipt: Option<oneshot::Sender<()>>,
+}
+
+type OutgoingVideo = SelectAll<BoxStream<'static, (u8, Vec<u8>)>>;
+
+#[derive(Debug)]
+pub(crate) struct WsLink {
+    untaken_cameras: Mutex<BTreeMap<u8, CameraEnds>>,
+    requests: mpsc::UnboundedSender<Message>,
+    writer: Mutex<Option<JoinHandle<()>>>,
+    reader: AbortOnDrop,
 }
 
 impl WsLink {
-    pub(crate) async fn new<S>(websocket: TlsWebSocket<S>, channels: ConnectionChannels) -> Self
+    pub(crate) async fn new<S>(
+        websocket: TlsWebSocket<S>,
+        cameras: &BTreeSet<u8>,
+        channels: ConnectionChannels,
+    ) -> Self
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         let (socket_sink, socket_stream) = websocket.split();
-        let (video, video_out) = mpsc::channel(QUEUED_VIDEO_PACKETS);
-        let (keyframe_requests, requests_out) = mpsc::unbounded_channel();
-        let (received_video_in, received_video) = mpsc::channel(RECEIVED_VIDEO_PACKETS);
-        let keyframe_requested = Arc::new(AtomicBool::new(false));
-        let (end_of_stream_receipt, end_of_stream_received) = oneshot::channel();
+        let (requests, requests_out) = mpsc::unbounded_channel();
+        let mut ends = BTreeMap::new();
+        let mut intakes = BTreeMap::new();
+        let mut outgoing_video = OutgoingVideo::new();
+        for &camera in cameras {
+            let (video, mut video_out) = mpsc::channel(QUEUED_VIDEO_PACKETS);
+            let (received_video_in, received_video) = mpsc::channel(RECEIVED_VIDEO_PACKETS);
+            let (end_of_stream_receipt, end_of_stream_received) = oneshot::channel();
+            let keyframe_requested = Arc::new(AtomicBool::new(false));
+            let refused_by_receiver = Arc::new(AtomicBool::new(false));
+            outgoing_video.push(
+                stream::poll_fn(move |cx| video_out.poll_recv(cx))
+                    .map(move |body| (camera, body))
+                    .boxed(),
+            );
+            let intake = CameraIntake {
+                received_video: received_video_in,
+                keyframe_requested: keyframe_requested.clone(),
+                refused_by_receiver: refused_by_receiver.clone(),
+                end_of_stream_receipt: Some(end_of_stream_receipt),
+            };
+            intakes.insert(camera, intake);
+            let camera_ends = CameraEnds {
+                video,
+                received_video,
+                keyframe_requested,
+                refused_by_receiver,
+                end_of_stream_received,
+            };
+            ends.insert(camera, camera_ends);
+        }
         let messages_in = match &channels.data_channel {
             Some(channel) => Some(channel.lock().await.incoming.clone()),
             None => None,
         };
         let writer = tokio::spawn(write_socket(
             socket_sink,
-            video_out,
+            outgoing_video,
             requests_out,
             channels.clone(),
         ));
         let reader = tokio::spawn(read_socket(
             socket_stream,
-            received_video_in,
+            intakes,
             messages_in,
             channels,
-            keyframe_requested.clone(),
-            end_of_stream_receipt,
+            requests.clone(),
         ));
         Self {
-            video: Some(video),
-            keyframe_requests,
-            received_video,
-            keyframe_requested,
-            delta_dropped: false,
-            dropping_until_keyframe: false,
-            writer: Some(writer),
-            end_of_stream_received: Some(end_of_stream_received),
-            _reader: AbortOnDrop(reader),
+            untaken_cameras: Mutex::new(ends),
+            requests,
+            writer: Mutex::new(Some(writer)),
+            reader: AbortOnDrop(reader),
         }
     }
 
+    pub(crate) async fn close(&self, flush_timeout: Duration) {
+        // the writer closes the socket once no camera can send
+        lock(&self.untaken_cameras).clear();
+        let writer = lock(&self.writer).take();
+        if let Some(writer) = writer {
+            let _ = tokio::time::timeout(flush_timeout, writer).await;
+        }
+    }
+
+    pub(crate) fn abandon(&self) {
+        self.reader.0.abort();
+        if let Some(writer) = lock(&self.writer).take() {
+            writer.abort();
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct WsStream {
+    link: Arc<WsLink>,
+    camera: u8,
+    video: Option<mpsc::Sender<Vec<u8>>>,
+    received_video: mpsc::Receiver<Vec<u8>>,
+    keyframe_requested: Arc<AtomicBool>,
+    refused_by_receiver: Arc<AtomicBool>,
+    refusal_logged: bool,
+    delta_dropped: bool,
+    dropping_until_keyframe: bool,
+    end_of_stream_received: Option<oneshot::Receiver<()>>,
+}
+
+impl WsStream {
+    pub(crate) fn take(link: &Arc<WsLink>, camera: u8) -> Result<Self, G2gError> {
+        let ends = lock(&link.untaken_cameras).remove(&camera);
+        let ends = ends.ok_or_else(|| camera_not_open(camera))?;
+        Ok(Self {
+            link: link.clone(),
+            camera,
+            video: Some(ends.video),
+            received_video: ends.received_video,
+            keyframe_requested: ends.keyframe_requested,
+            refused_by_receiver: ends.refused_by_receiver,
+            refusal_logged: false,
+            delta_dropped: false,
+            dropping_until_keyframe: false,
+            end_of_stream_received: Some(ends.end_of_stream_received),
+        })
+    }
+
     pub(crate) async fn send(&mut self, packet: &PipelinePacket) -> Result<(), G2gError> {
+        if self.refused_by_receiver.load(Ordering::Relaxed) {
+            if !self.refusal_logged {
+                warn_camera_unwanted(self.camera);
+                self.refusal_logged = true;
+            }
+            return Ok(());
+        }
         let body = encode_packet(packet).map_err(map_wire)?;
         let video = self.video.as_ref().ok_or(G2gError::NotConfigured)?;
         let keyframe = match packet {
@@ -172,8 +278,9 @@ impl WsLink {
     }
 
     pub(crate) fn request_keyframe(&mut self) -> Result<(), G2gError> {
-        self.keyframe_requests
-            .send(tagged(KEYFRAME_REQUEST_TAG, &[]))
+        self.link
+            .requests
+            .send(camera_tagged(KEYFRAME_REQUEST_TAG, self.camera, &[]))
             .map_err(wt_err)
     }
 
@@ -190,12 +297,13 @@ impl WsLink {
 
     pub(crate) fn stop_receiving(&self) {
         // a sender that already left has dropped the writer, and nothing waits for this message then
-        let _ = self
-            .keyframe_requests
-            .send(tagged(END_OF_STREAM_RECEIVED_TAG, &[]));
+        let _ =
+            self.link
+                .requests
+                .send(camera_tagged(END_OF_STREAM_RECEIVED_TAG, self.camera, &[]));
     }
 
-    pub(crate) async fn finish(&mut self, flush_timeout: Duration) -> bool {
+    pub(crate) async fn finish(&mut self) -> bool {
         let received = self.end_of_stream_received.take();
         // the socket stays open until the receipt arrives, a close frame first stops the receiver replying
         let acknowledged = match received {
@@ -205,10 +313,7 @@ impl WsLink {
             None => false,
         };
         self.video = None;
-        if let Some(writer) = self.writer.take() {
-            let _ = tokio::time::timeout(flush_timeout, writer).await;
-        }
-        acknowledged
+        acknowledged || self.refused_by_receiver.load(Ordering::Relaxed)
     }
 }
 
@@ -238,7 +343,7 @@ where
 
 async fn write_socket<S>(
     mut socket: futures_util::stream::SplitSink<TlsWebSocket<S>, Message>,
-    mut video: mpsc::Receiver<Vec<u8>>,
+    mut video: OutgoingVideo,
     mut requests: mpsc::UnboundedReceiver<Message>,
     channels: ConnectionChannels,
 ) where
@@ -296,8 +401,8 @@ async fn write_socket<S>(
                     continue;
                 }
             },
-            body = video.recv() => match body {
-                Some(body) => tagged(VIDEO_TAG, &body),
+            body = video.next() => match body {
+                Some((camera, body)) => camera_tagged(VIDEO_TAG, camera, &body),
                 None => {
                     let _ = socket.close().await;
                     return;
@@ -312,17 +417,16 @@ async fn write_socket<S>(
 
 async fn read_socket<S>(
     mut socket: futures_util::stream::SplitStream<TlsWebSocket<S>>,
-    video: mpsc::Sender<Vec<u8>>,
+    mut cameras: BTreeMap<u8, CameraIntake>,
     messages: Option<mpsc::UnboundedSender<Vec<u8>>>,
     channels: ConnectionChannels,
-    keyframe_requested: Arc<AtomicBool>,
-    end_of_stream_receipt: oneshot::Sender<()>,
+    requests: mpsc::UnboundedSender<Message>,
 ) where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let mut sensors = channels.sensor_intake();
     let mut commands = channels.command_intake();
-    let mut end_of_stream_receipt = Some(end_of_stream_receipt);
+    let mut refused_cameras = BTreeSet::new();
     loop {
         let bytes = match socket.next().await {
             None | Some(Ok(Message::Close(_))) => return,
@@ -334,9 +438,35 @@ async fn read_socket<S>(
             break;
         };
         match tag {
-            VIDEO_TAG => {
-                if video.send(payload.to_vec()).await.is_err() {
-                    return;
+            VIDEO_TAG | KEYFRAME_REQUEST_TAG | END_OF_STREAM_RECEIVED_TAG | CAMERA_UNWANTED_TAG => {
+                let Some((&camera, body)) = payload.split_first() else {
+                    break;
+                };
+                let Some(intake) = cameras.get_mut(&camera) else {
+                    if tag == VIDEO_TAG && refused_cameras.insert(camera) {
+                        // the send fails once the writer stopped, and the connection is closing then
+                        let _ = requests.send(camera_tagged(CAMERA_UNWANTED_TAG, camera, &[]));
+                    }
+                    continue;
+                };
+                match tag {
+                    VIDEO_TAG => {
+                        // the send fails once the camera's stream ended
+                        let _ = intake.received_video.send(body.to_vec()).await;
+                    }
+                    KEYFRAME_REQUEST_TAG => {
+                        intake.keyframe_requested.store(true, Ordering::Relaxed)
+                    }
+                    CAMERA_UNWANTED_TAG => {
+                        intake.refused_by_receiver.store(true, Ordering::Relaxed);
+                        // a finished camera waits for this receipt
+                        intake.end_of_stream_receipt = None;
+                    }
+                    _ => {
+                        if let Some(receipt) = intake.end_of_stream_receipt.take() {
+                            let _ = receipt.send(());
+                        }
+                    }
                 }
             }
             MESSAGE_TAG if payload.len() <= MAX_MESSAGE_SIZE => {
@@ -352,12 +482,6 @@ async fn read_socket<S>(
             COMMAND_TAG => {
                 if commands.receive(payload).is_err() {
                     break;
-                }
-            }
-            KEYFRAME_REQUEST_TAG => keyframe_requested.store(true, Ordering::Relaxed),
-            END_OF_STREAM_RECEIVED_TAG => {
-                if let Some(receipt) = end_of_stream_receipt.take() {
-                    let _ = receipt.send(());
                 }
             }
             TRACK_TAG => {

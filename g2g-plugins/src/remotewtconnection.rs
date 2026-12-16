@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: MPL-2.0
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::{String, ToString};
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
@@ -21,7 +21,7 @@ use crate::remotewtcommand::{
     operator_command_receiver, operator_command_sender, OperatorCommandReceiver,
     OperatorCommandSender,
 };
-use crate::remotewtio::ConnectionChannels;
+use crate::remotewtio::{ConnectionChannels, WtLink, WtStream};
 use crate::remotewtsensor::{sensor_receiver, sensor_sender, SensorReceiver, SensorSender};
 use crate::remotewttrack::{track_queue, track_receiver, TrackArrival};
 
@@ -54,8 +54,28 @@ impl ConnectionEnd {
     }
 }
 
+pub(crate) const MAIN_CAMERA: u8 = 0;
+
+#[derive(Debug)]
+pub(crate) struct LinkState {
+    pub(crate) link: Option<WtLink>,
+    pub(crate) owner_running: bool,
+}
+
+impl Default for LinkState {
+    fn default() -> Self {
+        Self {
+            link: None,
+            owner_running: true,
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct Connection {
+    running_cameras: BTreeSet<u8>,
+    link: watch::Sender<LinkState>,
+    timeline_offset_ns: Option<i128>,
     pub(crate) channels: ConnectionChannels,
     end: Option<ConnectionEnd>,
     unclaimed_outgoing: Option<mpsc::UnboundedSender<Vec<u8>>>,
@@ -134,12 +154,80 @@ impl Connection {
         self.channels.clone()
     }
 
-    pub(crate) fn end(&self) {
+    pub(crate) fn cameras(&self) -> BTreeSet<u8> {
+        self.running_cameras.clone()
+    }
+
+    pub(crate) fn claim_camera(&mut self, camera: u8) -> bool {
+        self.running_cameras.insert(camera)
+    }
+
+    pub(crate) fn forget_camera(&mut self, camera: u8) {
+        self.running_cameras.remove(&camera);
+    }
+
+    pub(crate) fn end_camera(&mut self, camera: u8) -> Option<WtLink> {
+        self.running_cameras.remove(&camera);
+        if camera == MAIN_CAMERA {
+            self.link.send_modify(|state| state.owner_running = false);
+        }
+        if !self.running_cameras.is_empty() {
+            return None;
+        }
         self.ended.send_replace(true);
+        self.take_link()
+    }
+
+    pub(crate) fn set_link(&self, link: WtLink) {
+        self.link.send_modify(|state| state.link = Some(link));
+    }
+
+    fn take_link(&self) -> Option<WtLink> {
+        let mut link = None;
+        self.link.send_modify(|state| link = state.link.take());
+        link
+    }
+
+    pub(crate) fn abandon_link(&self) {
+        if let Some(link) = self.take_link() {
+            link.abandon();
+        }
+    }
+
+    pub(crate) fn watch_link(&self) -> watch::Receiver<LinkState> {
+        self.link.subscribe()
+    }
+
+    pub(crate) fn owner_running(&self) -> bool {
+        self.link.borrow().owner_running
+    }
+
+    pub(crate) fn timeline_offset_ns(&mut self, first_frame_offset_ns: i128) -> i128 {
+        let offset_ns = *self.timeline_offset_ns.get_or_insert(first_frame_offset_ns);
+        if let Some(inbox) = &self.channels.sensor_inbox {
+            inbox.set_timeline_offset(offset_ns);
+        }
+        offset_ns
     }
 }
 
-type SharedConnection = Arc<Mutex<Connection>>;
+pub(crate) type SharedConnection = Arc<Mutex<Connection>>;
+
+pub(crate) async fn finish_camera(
+    connection: &SharedConnection,
+    camera: u8,
+    stream: Option<&mut WtStream>,
+) -> Result<(), G2gError> {
+    let finished = match stream {
+        Some(stream) => stream.finish().await,
+        None => Ok(()),
+    };
+    let unused_link = lock(connection).end_camera(camera);
+    if let Some(link) = unused_link {
+        link.close().await;
+    }
+    finished
+}
 
 static NAMED_CONNECTIONS: Mutex<BTreeMap<String, Weak<Mutex<Connection>>>> =
     Mutex::new(BTreeMap::new());
@@ -173,7 +261,11 @@ pub(crate) struct OwnedConnection {
 impl OwnedConnection {
     pub(crate) fn new(end: ConnectionEnd) -> Self {
         let shared = SharedConnection::default();
-        lock(&shared).end = Some(end);
+        {
+            let mut connection = lock(&shared);
+            connection.end = Some(end);
+            connection.claim_camera(MAIN_CAMERA);
+        }
         Self {
             name: String::new(),
             end,
@@ -183,6 +275,10 @@ impl OwnedConnection {
 
     pub(crate) fn lock(&self) -> MutexGuard<'_, Connection> {
         lock(&self.shared)
+    }
+
+    pub(crate) fn shared(&self) -> &SharedConnection {
+        &self.shared
     }
 
     pub(crate) fn set_name(&mut self, value: &PropValue) -> Result<(), PropError> {
@@ -199,6 +295,7 @@ impl OwnedConnection {
                 return Err(PropError::Value);
             }
             connection.end = Some(self.end);
+            connection.claim_camera(MAIN_CAMERA);
         }
         self.name = name.to_string();
         self.shared = connection;
@@ -207,6 +304,13 @@ impl OwnedConnection {
 
     pub(crate) fn name(&self) -> PropValue {
         PropValue::Str(self.name.clone())
+    }
+}
+
+impl Drop for OwnedConnection {
+    fn drop(&mut self) {
+        // closing the connection here discards the frames quinn has not sent yet
+        self.lock().end_camera(MAIN_CAMERA);
     }
 }
 
@@ -272,6 +376,19 @@ impl<C> JoinedConnection<C> {
             .as_mut()
             .map(|joined| &mut joined.channel)
             .ok_or(G2gError::NotConfigured)
+    }
+
+    pub(crate) fn take(&mut self) -> Option<(SharedConnection, C)> {
+        let joined = self.joined.take()?;
+        Some((joined.connection, joined.channel))
+    }
+
+    pub(crate) fn connection(&self) -> Option<(SharedConnection, C)>
+    where
+        C: Copy,
+    {
+        let joined = self.joined.as_ref()?;
+        Some((joined.connection.clone(), joined.channel))
     }
 
     pub(crate) fn ended(&self) -> Result<watch::Receiver<bool>, G2gError> {

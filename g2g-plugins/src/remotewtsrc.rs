@@ -36,6 +36,7 @@
 //! this file supplies only the WebTransport transport (`WtTransport`).
 
 use alloc::boxed::Box;
+use alloc::collections::BTreeSet;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::time::Duration;
@@ -48,7 +49,6 @@ use g2g_core::query::LatencyReport;
 use g2g_core::runtime::SourceLoop;
 use g2g_core::{Caps, PipelinePacket, PropError, PropKind, PropValue, PropertySpec};
 
-use crate::abortondrop::AbortOnDrop;
 use crate::datachannel::DataChannelEnds;
 use crate::packetclient::TransportFuture;
 use crate::remotecertificate::{
@@ -57,18 +57,19 @@ use crate::remotecertificate::{
 use crate::remotepassphrase::{self, Passphrase};
 use crate::remotesource::{PacketTransport, RemoteSource};
 use crate::remotewire::leading_caps;
+use crate::remotewtcamera::{camera_source, RemoteWtCameraSrc};
 use crate::remotewtcommand::OperatorCommandSender;
 use crate::remotewtconnection::{
     ConnectionEnd, JoinedConnection, OwnedConnection, CONNECTION_NAME, CONNECTION_NAME_PROP,
+    MAIN_CAMERA,
 };
 use crate::remotewtio::{
-    self, set_congestion, Connected, ConnectionChannels, QuicMode, QuicStream, VideoSettings,
-    WtStream, CONGESTION_PROP,
+    self, set_congestion, Connected, ConnectionChannels, QuicMode, VideoSettings, WtLink, WtStream,
+    CONGESTION_PROP,
 };
 use crate::remotewtsensor::SensorReceiver;
 use crate::remotewttrack::{track_source, RemoteWtTrackSrc};
 use crate::remotewtvideo::VideoMode;
-use crate::remotewtws::WsLink;
 
 /// WebTransport `RemoteWtSrc`: a length-framed [`g2g_core::wire`] stream over one
 /// bidirectional WebTransport stream, from a [`RemoteWtSink`](crate::remotewtsink)
@@ -142,6 +143,10 @@ impl RemoteWtSrc {
         track_source(JoinedConnection::to(connection, Some(track)))
     }
 
+    pub fn open_camera(&mut self, camera: u8) -> RemoteWtCameraSrc {
+        camera_source(self.connection_before_listening(), camera)
+    }
+
     pub fn with_certificate(mut self, cert: impl Into<String>, key: impl Into<String>) -> Self {
         SourceLoop::set_property(&mut self, "certificate", PropValue::Str(cert.into()))
             .expect("certificate is a string");
@@ -190,6 +195,7 @@ impl Default for WtTransport {
 pub struct WtListener {
     kind: ListenerKind,
     frame_timeout_ms: u64,
+    cameras: BTreeSet<u8>,
     channels: ConnectionChannels,
 }
 
@@ -202,6 +208,23 @@ enum ListenerKind {
         cert_hashes: String,
         congestion: String,
     },
+}
+
+pub(crate) const MISSING_FRAME_TIMEOUT_PROP: PropertySpec = PropertySpec::new(
+    "frame-timeout",
+    PropKind::Uint,
+    "milliseconds a missing datagram frame is waited for before it is skipped and a keyframe requested (0 = one frame period of the caps)",
+)
+.with_default("0");
+
+pub(crate) fn missing_frame_settings(timeout: Duration) -> VideoSettings {
+    VideoSettings {
+        // receiving works for every mode, the sender's applies
+        mode: VideoMode::Stream,
+        stall_timeout: None,
+        missing_frame_timeout: (!timeout.is_zero()).then_some(timeout),
+        bitrate_limits: None,
+    }
 }
 
 impl PacketTransport for WtTransport {
@@ -250,12 +273,7 @@ impl PacketTransport for WtTransport {
             "in caller mode, a wss:// URL dialed when location has not connected after one second, for networks that block UDP",
         ),
         CERT_HASHES_PROP,
-        PropertySpec::new(
-            "frame-timeout",
-            PropKind::Uint,
-            "milliseconds a missing datagram frame is waited for before it is skipped and a keyframe requested (0 = one frame period of the caps)",
-        )
-        .with_default("0"),
+        MISSING_FRAME_TIMEOUT_PROP,
         CONNECTION_NAME_PROP,
         remotepassphrase::PASSPHRASE_PROP,
     ];
@@ -283,10 +301,12 @@ impl PacketTransport for WtTransport {
                     ListenerKind::Bound(remotewtio::listen(bind, chain, key, &self.congestion)?)
                 }
             };
+            let mut connection = self.connection.lock();
             Ok(WtListener {
                 kind,
                 frame_timeout_ms: self.frame_timeout_ms,
-                channels: self.connection.lock().channels_to_carry(),
+                cameras: connection.cameras(),
+                channels: connection.channels_to_carry(),
             })
         })
     }
@@ -303,6 +323,7 @@ impl PacketTransport for WtTransport {
         listener: &'a mut Self::Listener,
     ) -> TransportFuture<'a, (Self::Conn, Caps)> {
         Box::pin(async move {
+            self.connection.lock().abandon_link();
             let passphrase = self.passphrase.as_ref();
             let connected = match &listener.kind {
                 ListenerKind::Bound(endpoint) => {
@@ -338,43 +359,16 @@ impl PacketTransport for WtTransport {
             if let Some(commands) = &listener.channels.command_outbox {
                 commands.discard_unsent();
             }
-            let session = match connected {
-                Connected::Quic(session) => *session,
-                Connected::WebSocket(websocket) => {
-                    let link = WsLink::new(*websocket, listener.channels.clone()).await;
-                    let mut conn = WtStream::WebSocket(link);
-                    let caps = leading_caps(conn.recv().await?)?;
-                    return Ok((conn, caps));
-                }
-            };
-            let mut channel_tasks: Vec<AbortOnDrop> = listener
-                .channels
-                .data_channel
-                .as_ref()
-                .map(|channel| remotewtio::open_data_channel(&session, channel.clone()))
-                .into_iter()
-                .collect();
-            let (tx, rx, streams) =
-                remotewtio::accept_main_stream(&session, listener.channels.track_incoming.clone())
-                    .await?;
-            channel_tasks.push(streams);
-            // Receiving is mode-free: `WtStream::recv` takes packets off the
-            // stream or the datagram flow, whichever the sender used.
-            let settings = VideoSettings {
-                mode: VideoMode::Stream,
-                stall_timeout: None,
-                missing_frame_timeout: (listener.frame_timeout_ms != 0)
-                    .then(|| Duration::from_millis(listener.frame_timeout_ms)),
-                bitrate_limits: None,
-            };
-            let mut conn = WtStream::Quic(Box::new(QuicStream::new(
-                session,
-                tx,
-                rx,
-                settings,
-                channel_tasks,
-                &listener.channels,
-            )));
+            let link = WtLink::new(
+                connected,
+                ConnectionEnd::VideoReceiver,
+                &listener.cameras,
+                listener.channels.clone(),
+            )
+            .await;
+            self.connection.lock().set_link(link.clone());
+            let settings = missing_frame_settings(Duration::from_millis(listener.frame_timeout_ms));
+            let mut conn = link.accept_camera(MAIN_CAMERA, settings).await?;
             let caps = leading_caps(conn.recv().await?)?;
             Ok((conn, caps))
         })
@@ -402,14 +396,14 @@ impl PacketTransport for WtTransport {
         conn.latency()
     }
 
-    fn set_timeline_offset(&self, offset_ns: i128) {
-        if let Some(inbox) = &self.connection.lock().channels.sensor_inbox {
-            inbox.set_timeline_offset(offset_ns);
-        }
+    fn timeline_offset_ns(&self, first_frame_offset_ns: i128) -> i128 {
+        self.connection
+            .lock()
+            .timeline_offset_ns(first_frame_offset_ns)
     }
 
     fn stream_ended(&self) {
-        self.connection.lock().end();
+        self.connection.lock().end_camera(MAIN_CAMERA);
     }
 
     fn set_transport_prop(

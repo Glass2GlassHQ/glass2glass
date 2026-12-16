@@ -970,7 +970,7 @@ few milliseconds.
 `RemoteWtSrc` a `RemoteWtTrackSrc`. They carry a second packet stream with its
 own caps on the same connection, on its own bidirectional stream, so a track
 packet never waits behind a video frame. Every bidirectional stream the sender
-opens starts with one kind byte, 0 for the main stream and 1 for the track,
+opens starts with one kind byte, 0 for video and 1 for the track,
 since web-transport-quinn accepts streams in the order their headers arrive. A
 track data frame that finds the track's queue full is dropped, at the sender (4
 packets) and at the receiver (256 packets), and caps and `Eos` wait for room.
@@ -985,13 +985,44 @@ follow drift between the two clocks, and new caps restart it for a sender
 whose pts start over. `RemoteWtTrackSrc` discovers its caps from the track's
 first packet and ends on the track's `Eos` or when the connection closes.
 
-In a launch line the channels and the track are separate elements, because
-commands flow opposite to the video and one element with pads for both would
-have to be a source and a sink. Each one joins a connection by the
-`connection-name` set on the `remotewtsink` or `remotewtsrc` of the same process:
+`open_camera(number)` on `RemoteWtSink` returns a `RemoteWtCameraSink`, and on
+`RemoteWtSrc` a `RemoteWtCameraSrc`, for the video of another camera on the same
+connection, numbered 1 to 255. The sink and source themselves are camera 0. Each
+camera has its own bidirectional stream with its own caps, `video-mode`,
+`frame-timeout` and keyframe requests, so a lost frame or a stall of one camera
+does not hold back another. The camera number follows the kind byte of the
+bidirectional stream and of a video datagram, and is the first byte of a
+unidirectional stream.
+
+- Timestamps: the first frame of any camera sets one offset from the sender's
+  timeline to the receiver's, so frames captured together keep the same pts.
+- Bitrate: there is one target per connection, adapted between the sums of the
+  cameras' `min-bitrate` and `max-bitrate`. It is split in proportion to
+  `max-bitrate`, and a camera whose part is below its `min-bitrate` gets
+  `min-bitrate`. A camera with no `max-bitrate` keeps its encoder's rate, and its
+  bytes still count as delivered, so set it on every camera or on none.
+- End: the connection closes after the last camera's `Eos`, and the other
+  channels and the track end with it. `remotewtsink` and `remotewtsrc` open the
+  next connection after a failure, and the other cameras move to it.
+- A camera the receiver has no source for is refused, with a stream stop code on
+  QUIC and a message on the WebSocket. Its sink logs a warning and drops its
+  frames, and the rest of the bitrate goes to the other cameras. A source for a
+  camera the sender does not have waits for it, and the graph does not start.
+
+The cameras share QUIC's limit of 100 open unidirectional streams, so in
+`stream-per-frame` mode a receiver that stops reading one camera for that many
+frames holds up the others. On the WebSocket a receiver that stops reading one
+camera holds up everything, since there is one TCP stream.
+
+In a launch line the cameras, the channels and the track are separate elements,
+because commands flow opposite to the video and one element with pads for both
+would have to be a source and a sink. Each one joins a connection by the
+`connection-name` set on the `remotewtsink` or `remotewtsrc` of the same
+process:
 
 | Elements | Joins | Carries |
 | :--- | :--- | :--- |
+| `remotewtcamerasink` / `remotewtcamerasrc` | `remotewtsink` / `remotewtsrc` | the video of one `camera` number |
 | `remotewttracksink` / `remotewttracksrc` | `remotewtsink` / `remotewtsrc` | the track |
 | `remotewtsensorsink` / `remotewtsensorsrc` | `remotewtsink` / `remotewtsrc` | readings of one `sensor` number |
 | `remotewtcommandsink` / `remotewtcommandsrc` | `remotewtsrc` / `remotewtsink` | commands of one `command-id` |
@@ -1000,12 +1031,12 @@ have to be a source and a sink. Each one joins a connection by the
 A frame is one message. A reading keeps the pts of the frame it came in, and
 `remotewtsensorsrc` emits it with the matching video pts. Commands and data
 channel messages are stamped with their arrival time. Several sensor or command
-elements can join one connection. A second track, data sink or data source on
-the same name is refused when the line is parsed. A missing name, a name no video
-element has, or the wrong end of the connection stops the graph at startup with a
-logged error. Every source ends when the video does. The graph runner probes the
-caps of all sources at the same time, since `remotewttracksrc` gets its caps over
-the connection `remotewtsrc` opens.
+elements can join one connection. A second track, camera of the same number,
+data sink or data source on the same name is refused when the line is parsed. A
+missing name, a name no video element has, or the wrong end of the connection
+stops the graph at startup with a logged error. Every source ends when the last
+camera does. The graph runner probes the caps of all sources at the same time,
+since `remotewttracksrc` gets its caps over the connection `remotewtsrc` opens.
 
 A network that blocks UDP gets a WebSocket fallback. `RemoteWtSink
 mode=listener` also binds TCP on the same port number and accepts a WebSocket
@@ -1015,15 +1046,15 @@ QUIC `location` has not connected after one second, and a `wss://` location
 dials the WebSocket alone. The client pins the certificate by SHA-256 as on raw
 QUIC. One socket carries everything: each binary message is a one-byte tag
 (video, data channel message, keyframe request, track, end of stream received,
-sensor reading, operator command) followed by a wire packet, a message, a
-reading or a command. The socket's reader and writer are separate tasks, so input from the
+sensor reading, operator command, camera refused) followed by a wire packet, a
+message, a reading or a command. Tags about video have the camera number after
+them. The socket's reader and writer are separate tasks, so input from the
 client is read while video is being written. Both ends set `TCP_NODELAY`. There
 is no datagram or stream-per-frame mode on the socket, so `video-mode` does not
 apply. The sink keeps one video packet queued behind the one being written. A
-delta frame that finds the queue full is dropped with every delta after it
-until a keyframe, and the encoder is asked for that keyframe. Keyframes and
-control packets wait for room, so a slow link drops frames instead of building
-delay.
+delta frame that finds the queue full is dropped with every delta after it until
+a keyframe, and the encoder is asked for that keyframe. Keyframes and control
+packets wait for room, so a slow link drops frames instead of building delay.
 
 `send-window` on `RemoteWtSink` sets quinn's send window, the bytes written
 and not yet acknowledged before a write blocks. quinn's default of 10 MB holds

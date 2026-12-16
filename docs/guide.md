@@ -275,19 +275,24 @@ the video.
 In a launch line, give `remotewtsink` or `remotewtsrc` a `connection-name` and
 join it with `remotewtcommandsink` / `remotewtcommandsrc`, `remotewtsensorsink` /
 `remotewtsensorsrc`, `remotewtdatasink` / `remotewtdatasrc`, and
-`remotewttracksink` / `remotewttracksrc` for audio. These two lines bridge zenoh
-commands and IMU readings beside the video:
+`remotewttracksink` / `remotewttracksrc` for audio. `remotewtcamerasink` /
+`remotewtcamerasrc` add more cameras, each with a `camera` number from 1. Set
+`max-bitrate` on every camera and the link's bitrate is split between them. These
+two lines send two cameras and bridge zenoh commands and IMU readings:
 
 ```sh
 # robot
 g2g-launch v4l2src ! videoconvert ! ffmpegenc \
-    ! remotewtsink mode=listener location=quic://0.0.0.0:4433 certificate=cert.pem private-key=key.pem passphrase=SECRET connection-name=robot \
+    ! remotewtsink mode=listener location=quic://0.0.0.0:4433 certificate=cert.pem private-key=key.pem passphrase=SECRET max-bitrate=8000000 connection-name=robot \
+  v4l2src device=/dev/video2 ! videoconvert ! ffmpegenc \
+    ! remotewtcamerasink connection-name=robot camera=1 max-bitrate=2000000 \
   zenohsrc key-expr=robot/imu ! remotewtsensorsink connection-name=robot sensor=1 \
   remotewtcommandsrc connection-name=robot command-id=1 ! zenohsink key-expr=robot/cmd_vel
 
 # operator
 g2g-launch remotewtsrc mode=caller location=quic://ROBOT:4433 server-certificate-hashes=HASH passphrase=SECRET connection-name=operator \
     ! h264parse ! ffmpegdec ! autovideosink \
+  remotewtcamerasrc connection-name=operator camera=1 ! h264parse ! ffmpegdec ! autovideosink \
   remotewtsensorsrc connection-name=operator sensor=1 ! zenohsink key-expr=operator/imu \
   zenohsrc key-expr=operator/cmd_vel ! remotewtcommandsink connection-name=operator command-id=1
 ```

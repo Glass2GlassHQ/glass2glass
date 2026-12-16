@@ -22,6 +22,9 @@ pub trait PacketClient: ElementBound {
     fn send<'a>(&'a mut self, packet: &'a PipelinePacket) -> TransportFuture<'a, ()>;
     /// Drop the connection so the next [`connect`](Self::connect) reconnects.
     fn reset(&mut self);
+    fn reopened_elsewhere(&self) -> bool {
+        false
+    }
     /// Whether the receiving peer asked for a keyframe since the last call.
     /// Only the QUIC carrier has a channel back from the receiver.
     fn take_keyframe_request(&mut self) -> bool {

@@ -17,10 +17,12 @@ use crate::remotewtio::wt_err;
 pub(crate) const VIDEO_DATAGRAM: u8 = 0;
 
 const KIND_LEN: usize = 1;
+const CAMERA_LEN: usize = 1;
 const FRAME_INDEX_LEN: usize = 8;
 const FRAME_LEN_LEN: usize = 4;
 const COUNT_LEN: usize = 2;
-const SHARD_HEADER_LEN: usize = KIND_LEN + FRAME_INDEX_LEN + FRAME_LEN_LEN + 3 * COUNT_LEN;
+const SHARD_HEADER_LEN: usize =
+    KIND_LEN + CAMERA_LEN + FRAME_INDEX_LEN + FRAME_LEN_LEN + 3 * COUNT_LEN;
 
 // reed-solomon-simd accepts up to this many original shards with up to this many recovery shards
 const MAX_SHARDS: usize = 32_768;
@@ -33,6 +35,7 @@ fn malformed() -> G2gError {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ShardHeader {
+    camera: u8,
     frame_index: u64,
     frame_len: usize,
     original_count: usize,
@@ -43,6 +46,7 @@ struct ShardHeader {
 impl ShardHeader {
     fn write(self, datagram: &mut BytesMut) {
         datagram.put_u8(VIDEO_DATAGRAM);
+        datagram.put_u8(self.camera);
         datagram.put_u64_le(self.frame_index);
         datagram.put_u32_le(self.frame_len as u32);
         datagram.put_u16_le(self.original_count as u16);
@@ -53,6 +57,9 @@ impl ShardHeader {
     fn read(datagram: &[u8]) -> Result<(Self, &[u8]), G2gError> {
         let (_kind, rest) = datagram
             .split_first_chunk::<KIND_LEN>()
+            .ok_or_else(malformed)?;
+        let ([camera], rest) = rest
+            .split_first_chunk::<CAMERA_LEN>()
             .ok_or_else(malformed)?;
         let (frame_index, rest) = rest
             .split_first_chunk::<FRAME_INDEX_LEN>()
@@ -70,6 +77,7 @@ impl ShardHeader {
             .split_first_chunk::<COUNT_LEN>()
             .ok_or_else(malformed)?;
         let header = ShardHeader {
+            camera: *camera,
             frame_index: u64::from_le_bytes(*frame_index),
             frame_len: u32::from_le_bytes(*frame_len) as usize,
             original_count: usize::from(u16::from_le_bytes(*original_count)),
@@ -90,6 +98,7 @@ impl ShardHeader {
 }
 
 pub(crate) fn shard_frame(
+    camera: u8,
     frame_index: u64,
     frame: &[u8],
     max_datagram_len: usize,
@@ -119,6 +128,7 @@ pub(crate) fn shard_frame(
         .map(|(shard_index, shard)| {
             let mut datagram = BytesMut::with_capacity(SHARD_HEADER_LEN + shard_len);
             ShardHeader {
+                camera,
                 frame_index,
                 frame_len: frame_len as usize,
                 original_count,
@@ -332,7 +342,7 @@ mod tests {
     fn a_frame_rebuilds_from_any_shards_as_many_as_its_originals() {
         let path_loss = PathLoss::new(Instant::now());
         let sent = frame(10_000);
-        let shards = shard_frame(0, &sent, DATAGRAM_LEN, &path_loss).unwrap();
+        let shards = shard_frame(0, 0, &sent, DATAGRAM_LEN, &path_loss).unwrap();
         let originals = sent.len().div_ceil(DATAGRAM_LEN - SHARD_HEADER_LEN);
         let recoveries = shards.len() - originals;
         assert_eq!(recoveries, path_loss.recovery_count(originals));
@@ -346,7 +356,7 @@ mod tests {
     fn a_frame_missing_more_shards_than_its_repair_stays_incomplete() {
         let path_loss = PathLoss::new(Instant::now());
         let sent = frame(10_000);
-        let shards = shard_frame(0, &sent, DATAGRAM_LEN, &path_loss).unwrap();
+        let shards = shard_frame(0, 0, &sent, DATAGRAM_LEN, &path_loss).unwrap();
         let originals = sent.len().div_ceil(DATAGRAM_LEN - SHARD_HEADER_LEN);
         let survivors: Vec<Bytes> = shards[shards.len() - originals + 1..].to_vec();
         assert_eq!(reassemble(&survivors), None);
@@ -356,7 +366,7 @@ mod tests {
     fn a_one_shard_frame_rebuilds_from_its_repair_shard() {
         let path_loss = PathLoss::new(Instant::now());
         let sent = frame(301);
-        let shards = shard_frame(5, &sent, DATAGRAM_LEN, &path_loss).unwrap();
+        let shards = shard_frame(0, 5, &sent, DATAGRAM_LEN, &path_loss).unwrap();
         assert_eq!(shards.len(), 2, "one original and one repair shard");
         let mut assembly = ShardAssembly::default();
         assert_eq!(assembly.insert(&shards[1], 0).unwrap(), Some(sent));
@@ -370,7 +380,7 @@ mod tests {
     #[test]
     fn shards_of_a_frame_already_past_are_dropped() {
         let path_loss = PathLoss::new(Instant::now());
-        let shards = shard_frame(3, &frame(100), DATAGRAM_LEN, &path_loss).unwrap();
+        let shards = shard_frame(0, 3, &frame(100), DATAGRAM_LEN, &path_loss).unwrap();
         let mut assembly = ShardAssembly::default();
         assert_eq!(assembly.insert(&shards[0], 4).unwrap(), None);
     }
@@ -378,7 +388,7 @@ mod tests {
     #[test]
     fn malformed_shards_are_rejected() {
         let path_loss = PathLoss::new(Instant::now());
-        let shards = shard_frame(0, &frame(3000), DATAGRAM_LEN, &path_loss).unwrap();
+        let shards = shard_frame(0, 0, &frame(3000), DATAGRAM_LEN, &path_loss).unwrap();
         let mut assembly = ShardAssembly::default();
         assert!(assembly
             .insert(&shards[0].slice(..SHARD_HEADER_LEN - 1), 0)

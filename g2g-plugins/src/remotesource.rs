@@ -91,8 +91,10 @@ pub trait PacketTransport: Default + Send + Sync + 'static {
         Box::pin(async { Ok(()) })
     }
 
-    // what the source adds to the sender's timestamps, known from the first frame on
-    fn set_timeline_offset(&self, _offset_ns: i128) {}
+    // what the source adds to the sender's timestamps, computed once, when the first frame arrives
+    fn timeline_offset_ns(&self, first_frame_offset_ns: i128) -> i128 {
+        first_frame_offset_ns
+    }
 
     fn stream_ended(&self) {}
 
@@ -411,10 +413,12 @@ impl<T: PacketTransport> SourceLoop for RemoteSource<T> {
                         break;
                     }
                     PipelinePacket::DataFrame(mut frame) => {
-                        frame.timing = timeline.apply(frame.timing);
-                        if let Some(offset_ns) = timeline.offset_ns() {
-                            self.transport.set_timeline_offset(offset_ns);
+                        if timeline.offset_ns().is_none() {
+                            let offset_ns = timeline.arrival_offset_ns(frame.timing.dts_ns);
+                            let offset_ns = self.transport.timeline_offset_ns(offset_ns);
+                            timeline.set_offset_ns(offset_ns);
                         }
+                        frame.timing = timeline.apply(frame.timing);
                         let outcome = out.push(PipelinePacket::DataFrame(frame)).await?;
                         if outcome == PushOutcome::Reconfigure(Reconfigure::ForceKeyframe) {
                             let conn = self.conn.as_mut().ok_or(G2gError::NotConfigured)?;

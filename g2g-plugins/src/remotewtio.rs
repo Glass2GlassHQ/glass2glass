@@ -36,11 +36,14 @@
 //! the receiving graph is stalled.
 //!
 //! Every bidirectional stream the sender opens starts with one kind byte: 0 for
-//! the main packet stream, 1 for the track `open_track` adds, a second
-//! length-framed packet stream that never waits behind the main one.
+//! the packet stream of a camera, followed by the camera number, 1 for the track
+//! `open_track` adds, a second length-framed packet stream that never waits behind
+//! the video. Camera 0 is the sink itself and `open_camera` adds the others. Each
+//! unidirectional stream starts with its camera number, and a video datagram has
+//! it after the kind byte.
 
 use alloc::boxed::Box;
-use alloc::collections::VecDeque;
+use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
@@ -51,7 +54,7 @@ use core::time::Duration;
 
 use bytes::Bytes;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio::task::{JoinError, JoinSet};
 use tokio::time::Instant;
@@ -65,7 +68,7 @@ use web_transport_quinn::quinn::rustls;
 use web_transport_quinn::quinn::{self, Connection, Endpoint};
 use web_transport_quinn::{
     crypto, ClientBuilder, CongestionControl, ReadToEndError, RecvStream, Request, SendStream,
-    Session, SessionError,
+    Session,
 };
 
 use g2g_core::caps::framerate_q16_period_ns;
@@ -79,7 +82,7 @@ use g2g_core::{
 
 use crate::abortondrop::AbortOnDrop;
 use crate::datachannel::{DataChannelTransportEnds, MAX_MESSAGE_SIZE};
-use crate::datagrammessage::DatagramOutbox;
+use crate::datagrammessage::{lock, DatagramOutbox};
 use crate::remotecertificate::{
     check_key, client_tls, parse_cert_hashes, parse_certificate, passphrase_refused,
     receive_key_message, send_key_message,
@@ -89,17 +92,18 @@ use crate::remotewire::{
     send_frame_bytes, send_framed, FramedRead, END_OF_STREAM_RECEIPT_TIMEOUT, MAX_WIRE_BODY,
 };
 use crate::remotewtcommand::{OperatorCommandInbox, OperatorCommandIntake, OperatorCommandOutbox};
+use crate::remotewtconnection::ConnectionEnd;
 use crate::remotewtfec::{shard_frame, PathCounts, PathLoss, ShardAssembly, VIDEO_DATAGRAM};
 use crate::remotewtrate::{BitrateAdaptation, BitrateLimits, PathSample};
 use crate::remotewtsensor::{SensorInbox, SensorIntake, SensorOutbox};
 use crate::remotewttrack::{
-    deliver_track_packet, SharedTrackOutgoing, TrackArrival, MAIN_STREAM, TRACK_STREAM,
+    deliver_track_packet, SharedTrackOutgoing, TrackArrival, TRACK_STREAM, VIDEO_STREAM,
 };
 use crate::remotewtvideo::{
     NextPacket, PacketOrder, PacketReorder, VideoMode, END_OF_STREAM_RECEIVED, KEYFRAME_REQUEST,
     ROUND_TRIP_PROBE,
 };
-use crate::remotewtws::{TlsWebSocket, WsLink, WEBSOCKET_SCHEME};
+use crate::remotewtws::{TlsWebSocket, WsLink, WsStream, WEBSOCKET_SCHEME};
 use crate::textencoding::hex_encode;
 
 /// Any WebTransport / QUIC / TLS failure ends the session.
@@ -113,24 +117,112 @@ pub(crate) fn wt_err<E>(_: E) -> G2gError {
 /// reading cannot wedge the pipeline.
 const FLUSH_TIMEOUT: Duration = Duration::from_millis(500);
 
+#[derive(Debug, Clone)]
+pub(crate) enum WtLink {
+    Quic(Arc<QuicLink>),
+    WebSocket(Arc<WsLink>),
+}
+
+impl WtLink {
+    pub(crate) async fn new(
+        connected: Connected,
+        end: ConnectionEnd,
+        cameras: &BTreeSet<u8>,
+        channels: ConnectionChannels,
+    ) -> Self {
+        match connected {
+            Connected::Quic(session) => {
+                Self::Quic(Arc::new(QuicLink::new(*session, end, cameras, channels)))
+            }
+            Connected::WebSocket(websocket) => {
+                Self::WebSocket(Arc::new(WsLink::new(*websocket, cameras, channels).await))
+            }
+        }
+    }
+
+    pub(crate) fn is(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Quic(link), Self::Quic(other)) => Arc::ptr_eq(link, other),
+            (Self::WebSocket(link), Self::WebSocket(other)) => Arc::ptr_eq(link, other),
+            _ => false,
+        }
+    }
+
+    pub(crate) async fn open_camera(
+        &self,
+        camera: u8,
+        settings: VideoSettings,
+    ) -> Result<WtStream, G2gError> {
+        Ok(match self {
+            Self::Quic(link) => {
+                WtStream::Quic(Box::new(QuicStream::open(link, camera, settings).await?))
+            }
+            Self::WebSocket(link) => WtStream::WebSocket(WsStream::take(link, camera)?),
+        })
+    }
+
+    pub(crate) async fn accept_camera(
+        &self,
+        camera: u8,
+        settings: VideoSettings,
+    ) -> Result<WtStream, G2gError> {
+        Ok(match self {
+            Self::Quic(link) => {
+                WtStream::Quic(Box::new(QuicStream::accept(link, camera, settings).await?))
+            }
+            Self::WebSocket(link) => WtStream::WebSocket(WsStream::take(link, camera)?),
+        })
+    }
+
+    pub(crate) async fn close(&self) {
+        match self {
+            // the receiver read every stream before it answered, so closing loses nothing
+            Self::Quic(link) => link.session.close(0, b"eos"),
+            Self::WebSocket(link) => link.close(FLUSH_TIMEOUT).await,
+        }
+    }
+
+    pub(crate) fn abandon(&self) {
+        match self {
+            Self::Quic(link) => link.session.close(0, b"abandoned"),
+            Self::WebSocket(link) => link.abandon(),
+        }
+    }
+}
+
+pub(crate) fn camera_not_open(camera: u8) -> G2gError {
+    g2g_error!(
+        Target::category("remotewt"),
+        "camera {camera} joined after the connection opened"
+    );
+    G2gError::NotConfigured
+}
+
+pub(crate) fn warn_camera_unwanted(camera: u8) {
+    g2g_warn!(
+        Target::category("remotewt"),
+        "the receiver has no source for camera {camera}, its video is dropped"
+    );
+}
+
 #[derive(Debug)]
 pub enum WtStream {
     Quic(Box<QuicStream>),
-    WebSocket(WsLink),
+    WebSocket(WsStream),
 }
 
 impl WtStream {
     pub(crate) async fn send(&mut self, packet: &PipelinePacket) -> Result<(), G2gError> {
         match self {
             WtStream::Quic(stream) => stream.send(packet).await,
-            WtStream::WebSocket(link) => link.send(packet).await,
+            WtStream::WebSocket(stream) => stream.send(packet).await,
         }
     }
 
     pub(crate) fn take_keyframe_request(&mut self) -> bool {
         match self {
             WtStream::Quic(stream) => stream.take_keyframe_request(),
-            WtStream::WebSocket(link) => link.take_keyframe_request(),
+            WtStream::WebSocket(stream) => stream.take_keyframe_request(),
         }
     }
 
@@ -144,7 +236,7 @@ impl WtStream {
     pub(crate) async fn request_keyframe(&mut self) -> Result<(), G2gError> {
         match self {
             WtStream::Quic(stream) => stream.request_keyframe().await,
-            WtStream::WebSocket(link) => link.request_keyframe(),
+            WtStream::WebSocket(stream) => stream.request_keyframe(),
         }
     }
 
@@ -165,21 +257,21 @@ impl WtStream {
     pub(crate) async fn recv(&mut self) -> Result<Option<PipelinePacket>, G2gError> {
         match self {
             WtStream::Quic(stream) => stream.recv().await,
-            WtStream::WebSocket(link) => link.recv().await,
+            WtStream::WebSocket(stream) => stream.recv().await,
         }
     }
 
     pub(crate) async fn stop_receiving(&mut self) {
         match self {
             WtStream::Quic(stream) => stream.stop_receiving().await,
-            WtStream::WebSocket(link) => link.stop_receiving(),
+            WtStream::WebSocket(stream) => stream.stop_receiving(),
         }
     }
 
     pub(crate) async fn finish(&mut self) -> Result<(), G2gError> {
         let acknowledged = match self {
             WtStream::Quic(stream) => stream.finish().await,
-            WtStream::WebSocket(link) => link.finish(FLUSH_TIMEOUT).await,
+            WtStream::WebSocket(stream) => stream.finish().await,
         };
         if acknowledged {
             return Ok(());
@@ -192,13 +284,13 @@ impl WtStream {
     }
 }
 
-/// A WebTransport session plus the one bidirectional stream carrying the wire
-/// codec. The session is held alongside the stream because dropping it closes the
-/// QUIC connection underneath, and because the datagram and stream-per-frame
-/// carriers send and read on it.
+/// One camera on a WebTransport session: the bidirectional stream carrying the wire
+/// codec, plus the camera's datagrams and unidirectional streams.
 #[derive(Debug)]
 pub struct QuicStream {
-    session: Session,
+    link: Arc<QuicLink>,
+    camera: u8,
+    refused_by_receiver: bool,
     tx: SendStream,
     rx: RecvStream,
     /// Stream-side read state, kept across calls so [`Self::recv`] survives being
@@ -209,10 +301,14 @@ pub struct QuicStream {
     leading: bool,
     sending: SendOrdering,
     receiving: ReceiveOrdering,
-    bitrate_adaptation: Option<BitrateAdaptation>,
     // the receiver wrote END_OF_STREAM_RECEIVED on the back channel
     receiver_finished: bool,
-    _channel_tasks: Vec<AbortOnDrop>,
+}
+
+impl Drop for QuicStream {
+    fn drop(&mut self) {
+        lock(&self.link.bitrate).remove_camera(self.camera);
+    }
 }
 
 #[derive(Debug)]
@@ -274,20 +370,41 @@ impl SendOrdering {
 }
 
 #[derive(Debug)]
+struct DatagramQueue {
+    empty_space: usize,
+    emptied_at: Instant,
+    backlog_since: Option<Instant>,
+}
+
+impl DatagramQueue {
+    fn backlog_since(&mut self, last_checked: Instant, space: usize) -> Option<Instant> {
+        let now = Instant::now();
+        if space >= self.empty_space {
+            self.emptied_at = now;
+            self.backlog_since = None;
+        } else {
+            self.backlog_since.get_or_insert(now);
+        }
+        // quinn sends queued datagrams only after this task yields, so a camera that sends right after another never finds the queue empty itself
+        if self.emptied_at > last_checked {
+            return None;
+        }
+        self.backlog_since
+    }
+}
+
+#[derive(Debug)]
 struct DatagramPacing {
-    empty_queue_space: usize,
+    checked_at: Instant,
     backlog_since: Option<Instant>,
     draining: bool,
     keyframe_requested: bool,
 }
 
 impl DatagramPacing {
-    fn observe(&mut self, queue_space: usize) {
-        if queue_space >= self.empty_queue_space {
-            self.backlog_since = None;
-            return;
-        }
-        self.backlog_since.get_or_insert_with(Instant::now);
+    fn observe(&mut self, queue: &mut DatagramQueue, queue_space: usize) {
+        self.backlog_since = queue.backlog_since(self.checked_at, queue_space);
+        self.checked_at = Instant::now();
     }
 
     fn admits(&mut self, keyframe: bool, stall_timeout: Option<Duration>) -> bool {
@@ -319,6 +436,7 @@ impl DatagramPacing {
 #[derive(Debug)]
 struct ReceiveOrdering {
     video_datagrams: broadcast::Receiver<Bytes>,
+    uni_streams: mpsc::UnboundedReceiver<RecvStream>,
     frame_timeout: Option<Duration>,
     reorder: PacketReorder,
     shards: ShardAssembly,
@@ -334,7 +452,7 @@ struct ReceiveOrdering {
 #[derive(Debug)]
 enum ReceiveEvent {
     Datagram(Result<Bytes, broadcast::error::RecvError>),
-    UniStream(Result<RecvStream, SessionError>),
+    UniStream(Option<RecvStream>),
     UniRead(Result<Result<Vec<u8>, ReadToEndError>, JoinError>),
     Stream(Result<Option<PipelinePacket>, G2gError>),
     Deadline,
@@ -381,6 +499,8 @@ const RECEIVED_SHARDS: usize = 1024;
 const SENSOR_DATAGRAM: u8 = 1;
 const COMMAND_DATAGRAM: u8 = 2;
 const MALFORMED_DATAGRAM: u32 = 1;
+// dropping a stream stops it with code 0
+const CAMERA_UNWANTED: u32 = 1;
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ConnectionChannels {
@@ -405,21 +525,23 @@ impl ConnectionChannels {
 
 fn sort_datagrams(
     session: &Session,
-    video: broadcast::Sender<Bytes>,
+    video: BTreeMap<u8, broadcast::Sender<Bytes>>,
     mut sensors: SensorIntake,
     mut commands: OperatorCommandIntake,
 ) -> AbortOnDrop {
     let session = session.clone();
     AbortOnDrop(tokio::spawn(async move {
         while let Ok(datagram) = session.read_datagram().await {
-            let well_formed = match datagram.split_first() {
-                Some((&VIDEO_DATAGRAM, _)) => {
-                    // the send fails only while the stream is being dropped
-                    let _ = video.send(datagram);
+            let well_formed = match *datagram {
+                [VIDEO_DATAGRAM, camera, ..] => {
+                    if let Some(shards) = video.get(&camera) {
+                        // the send fails once the camera's stream ended
+                        let _ = shards.send(datagram);
+                    }
                     true
                 }
-                Some((&SENSOR_DATAGRAM, reading)) => sensors.receive(reading).is_ok(),
-                Some((&COMMAND_DATAGRAM, command)) => commands.receive(command).is_ok(),
+                [SENSOR_DATAGRAM, ref reading @ ..] => sensors.receive(reading).is_ok(),
+                [COMMAND_DATAGRAM, ref command @ ..] => commands.receive(command).is_ok(),
                 _ => false,
             };
             if !well_formed {
@@ -434,37 +556,180 @@ fn sort_datagrams(
     }))
 }
 
-impl QuicStream {
-    pub(crate) fn new(
+async fn read_camera(mut stream: RecvStream) -> Option<(u8, RecvStream)> {
+    let mut camera = [0u8; 1];
+    // a sender that resets the stream before its first byte arrived has dropped the frame
+    stream.read_exact(&mut camera).await.ok()?;
+    Some((camera[0], stream))
+}
+
+fn sort_uni_streams(
+    session: &Session,
+    cameras: BTreeMap<u8, mpsc::UnboundedSender<RecvStream>>,
+) -> AbortOnDrop {
+    let session = session.clone();
+    AbortOnDrop(tokio::spawn(async move {
+        let mut headers = JoinSet::new();
+        loop {
+            let header = tokio::select! {
+                accepted = session.accept_uni() => {
+                    let Ok(stream) = accepted else {
+                        return;
+                    };
+                    headers.spawn(read_camera(stream));
+                    continue;
+                }
+                Some(header) = headers.join_next(), if !headers.is_empty() => header,
+            };
+            let Ok(Some((camera, stream))) = header else {
+                continue;
+            };
+            if let Some(streams) = cameras.get(&camera) {
+                // the send fails once the camera's stream ended
+                let _ = streams.send(stream);
+            }
+        }
+    }))
+}
+
+#[derive(Debug)]
+struct CameraArrivals {
+    stream: oneshot::Receiver<(SendStream, RecvStream)>,
+    datagrams: broadcast::Receiver<Bytes>,
+    uni_streams: mpsc::UnboundedReceiver<RecvStream>,
+}
+
+#[derive(Debug)]
+pub(crate) struct QuicLink {
+    session: Session,
+    untaken_arrivals: Mutex<BTreeMap<u8, CameraArrivals>>,
+    datagram_queue: Mutex<DatagramQueue>,
+    bitrate: Mutex<BitrateAdaptation>,
+    _tasks: Vec<AbortOnDrop>,
+}
+
+impl QuicLink {
+    fn new(
         session: Session,
-        tx: SendStream,
-        rx: RecvStream,
-        settings: VideoSettings,
-        mut channel_tasks: Vec<AbortOnDrop>,
-        channels: &ConnectionChannels,
+        end: ConnectionEnd,
+        cameras: &BTreeSet<u8>,
+        channels: ConnectionChannels,
     ) -> Self {
-        let empty_queue_space = session.datagram_send_buffer_space();
-        let (shards_in, video_datagrams) = broadcast::channel(RECEIVED_SHARDS);
-        channel_tasks.push(sort_datagrams(
-            &session,
-            shards_in,
-            channels.sensor_intake(),
-            channels.command_intake(),
-        ));
-        channel_tasks.extend(
+        let mut arrivals = BTreeMap::new();
+        let mut streams = BTreeMap::new();
+        let mut datagrams = BTreeMap::new();
+        let mut uni_streams = BTreeMap::new();
+        for &camera in cameras {
+            let (stream_in, stream) = oneshot::channel();
+            let (shards_in, shards) = broadcast::channel(RECEIVED_SHARDS);
+            let (uni_streams_in, camera_uni_streams) = mpsc::unbounded_channel();
+            streams.insert(camera, stream_in);
+            datagrams.insert(camera, shards_in);
+            uni_streams.insert(camera, uni_streams_in);
+            let camera_arrivals = CameraArrivals {
+                stream,
+                datagrams: shards,
+                uni_streams: camera_uni_streams,
+            };
+            arrivals.insert(camera, camera_arrivals);
+        }
+        let mut tasks = vec![
+            sort_datagrams(
+                &session,
+                datagrams,
+                channels.sensor_intake(),
+                channels.command_intake(),
+            ),
+            sort_uni_streams(&session, uni_streams),
+        ];
+        match end {
+            ConnectionEnd::VideoSender => {
+                let data_channel = channels.data_channel;
+                tasks.extend(data_channel.map(|channel| accept_data_channel(&session, channel)));
+                let track = channels.track_outgoing;
+                tasks.extend(track.map(|outgoing| send_track(&session, outgoing)));
+            }
+            ConnectionEnd::VideoReceiver => {
+                let data_channel = channels.data_channel;
+                tasks.extend(data_channel.map(|channel| open_data_channel(&session, channel)));
+                tasks.push(sort_streams(&session, streams, channels.track_incoming));
+            }
+        }
+        tasks.extend(
             channels
                 .sensor_outbox
-                .clone()
                 .map(|outbox| send_newest_messages(&session, outbox, SENSOR_DATAGRAM)),
         );
-        channel_tasks.extend(
+        tasks.extend(
             channels
                 .command_outbox
-                .clone()
                 .map(|outbox| send_newest_messages(&session, outbox, COMMAND_DATAGRAM)),
         );
+        let datagram_queue = DatagramQueue {
+            empty_space: session.datagram_send_buffer_space(),
+            emptied_at: Instant::now(),
+            backlog_since: None,
+        };
         Self {
             session,
+            untaken_arrivals: Mutex::new(arrivals),
+            datagram_queue: Mutex::new(datagram_queue),
+            bitrate: Mutex::default(),
+            _tasks: tasks,
+        }
+    }
+
+    fn take_arrivals(&self, camera: u8) -> Result<CameraArrivals, G2gError> {
+        let arrivals = lock(&self.untaken_arrivals).remove(&camera);
+        arrivals.ok_or_else(|| camera_not_open(camera))
+    }
+}
+
+impl QuicStream {
+    async fn open(
+        link: &Arc<QuicLink>,
+        camera: u8,
+        settings: VideoSettings,
+    ) -> Result<Self, G2gError> {
+        // `Session::max_datagram_size` panics on a peer that refused datagram
+        // support, so the configured mode is checked once here rather than per frame.
+        if settings.mode == VideoMode::Datagrams
+            && Connection::max_datagram_size(&link.session).is_none()
+        {
+            return Err(G2gError::NotConfigured);
+        }
+        let arrivals = link.take_arrivals(camera)?;
+        let (mut tx, rx) = link.session.open_bi().await.map_err(wt_err)?;
+        tx.write_all(&[VIDEO_STREAM, camera])
+            .await
+            .map_err(wt_err)?;
+        if let Some(limits) = settings.bitrate_limits {
+            lock(&link.bitrate).add_camera(camera, limits);
+        }
+        Ok(Self::new(link, camera, (tx, rx), settings, arrivals))
+    }
+
+    async fn accept(
+        link: &Arc<QuicLink>,
+        camera: u8,
+        settings: VideoSettings,
+    ) -> Result<Self, G2gError> {
+        let mut arrivals = link.take_arrivals(camera)?;
+        let stream = (&mut arrivals.stream).await.map_err(wt_err)?;
+        Ok(Self::new(link, camera, stream, settings, arrivals))
+    }
+
+    fn new(
+        link: &Arc<QuicLink>,
+        camera: u8,
+        (tx, rx): (SendStream, RecvStream),
+        settings: VideoSettings,
+        arrivals: CameraArrivals,
+    ) -> Self {
+        Self {
+            link: link.clone(),
+            camera,
+            refused_by_receiver: false,
             tx,
             rx,
             reader: FramedRead::default(),
@@ -478,14 +743,15 @@ impl QuicStream {
                 stall_keyframe_requested: false,
                 path_loss: PathLoss::new(Instant::now()),
                 datagram_pacing: DatagramPacing {
-                    empty_queue_space,
+                    checked_at: Instant::now(),
                     backlog_since: None,
                     draining: false,
                     keyframe_requested: false,
                 },
             },
             receiving: ReceiveOrdering {
-                video_datagrams,
+                video_datagrams: arrivals.datagrams,
+                uni_streams: arrivals.uni_streams,
                 frame_timeout: settings.missing_frame_timeout,
                 reorder: PacketReorder::default(),
                 shards: ShardAssembly::default(),
@@ -498,9 +764,23 @@ impl QuicStream {
                 round_trip_probed_at: None,
             },
             receiver_finished: false,
-            bitrate_adaptation: settings.bitrate_limits.map(BitrateAdaptation::new),
-            _channel_tasks: channel_tasks,
         }
+    }
+
+    pub(crate) async fn send(&mut self, packet: &PipelinePacket) -> Result<(), G2gError> {
+        if self.refused_by_receiver {
+            return Ok(());
+        }
+        let sent = self.send_wanted(packet).await;
+        let mut context = Context::from_waker(Waker::noop());
+        let stopped = pin!(self.tx.stopped()).poll(&mut context);
+        if !matches!(stopped, Poll::Ready(Ok(Some(CAMERA_UNWANTED)))) {
+            return sent;
+        }
+        warn_camera_unwanted(self.camera);
+        self.refused_by_receiver = true;
+        lock(&self.link.bitrate).remove_camera(self.camera);
+        Ok(())
     }
 
     /// Serialize and send one packet. The leading caps and every packet in
@@ -508,7 +788,7 @@ impl QuicStream {
     /// modes each packet carries a [`PacketOrder`] and goes on its own
     /// unidirectional stream, or as datagram shards for a data frame in
     /// `datagrams` mode.
-    pub(crate) async fn send(&mut self, packet: &PipelinePacket) -> Result<(), G2gError> {
+    async fn send_wanted(&mut self, packet: &PipelinePacket) -> Result<(), G2gError> {
         self.sending.forget_acknowledged();
         if self.leading || self.sending.mode == VideoMode::Stream {
             self.leading = false;
@@ -535,12 +815,12 @@ impl QuicStream {
         if self.sending.mode == VideoMode::Datagrams {
             // quinn cannot drop a datagram it has queued, so a slow link ages every frame behind the backlog
             let pacing = &mut self.sending.datagram_pacing;
-            // quinn sends queued datagrams only after this task yields, so a check right after a send always reads a backlog
-            pacing.observe(self.session.datagram_send_buffer_space());
+            let queue_space = self.link.session.datagram_send_buffer_space();
+            pacing.observe(&mut lock(&self.link.datagram_queue), queue_space);
             if !pacing.admits(frame.timing.keyframe, self.sending.stall_timeout) {
                 return Ok(());
             }
-            let path = Connection::stats(&self.session).path;
+            let path = Connection::stats(&self.link.session).path;
             self.sending.path_loss.observe(
                 Instant::now(),
                 PathCounts {
@@ -548,14 +828,15 @@ impl QuicStream {
                     sent_packets: path.sent_packets,
                 },
             );
-            let max_datagram_len = self.session.max_datagram_size();
+            let max_datagram_len = self.link.session.max_datagram_size();
             for shard in shard_frame(
+                self.camera,
                 order.frames_before,
                 &bytes,
                 max_datagram_len,
                 &self.sending.path_loss,
             )? {
-                self.session.send_datagram(shard).map_err(wt_err)?;
+                self.link.session.send_datagram(shard).map_err(wt_err)?;
             }
             return Ok(());
         }
@@ -568,7 +849,8 @@ impl QuicStream {
     }
 
     async fn send_on_new_stream(&mut self, bytes: &[u8]) -> Result<SendStream, G2gError> {
-        let mut stream = self.session.open_uni().await.map_err(wt_err)?;
+        let mut stream = self.link.session.open_uni().await.map_err(wt_err)?;
+        stream.write_all(&[self.camera]).await.map_err(wt_err)?;
         stream.write_all(bytes).await.map_err(wt_err)?;
         stream.finish().map_err(wt_err)?;
         Ok(stream)
@@ -629,8 +911,8 @@ impl QuicStream {
     }
 
     pub(crate) fn take_bitrate(&mut self) -> Option<u32> {
-        let adaptation = self.bitrate_adaptation.as_mut()?;
-        let stats = Connection::stats(&self.session);
+        let mut adaptation = lock(&self.link.bitrate);
+        let stats = Connection::stats(&self.link.session);
         adaptation.observe(PathSample {
             at: Instant::now(),
             delivered_bytes: stats.udp_tx.bytes.saturating_sub(stats.path.lost_bytes),
@@ -640,10 +922,11 @@ impl QuicStream {
             backlogged: self.sending.datagram_pacing.backlog_since.is_some()
                 || self.sending.stall_keyframe_requested,
         });
-        let target = adaptation.take_target()?;
+        let target = adaptation.take_target(self.camera)?;
         g2g_debug!(
             Target::category("remotewt"),
-            "bitrate target {target} bit/s, rtt {:?} over {:?}, {} of {} packets lost",
+            "camera {} bitrate target {target} bit/s, rtt {:?} over {:?}, {} of {} packets lost",
+            self.camera,
             stats.path.rtt,
             stats.path.min_rtt,
             stats.path.lost_packets,
@@ -671,7 +954,8 @@ impl QuicStream {
         };
         if let Some(frame) = stamped {
             // the wire age stops at the sender, quinn's smoothed round trip covers the path
-            let one_way_ns = u64::try_from((self.session.rtt() / 2).as_nanos()).unwrap_or(u64::MAX);
+            let one_way_ns =
+                u64::try_from((self.link.session.rtt() / 2).as_nanos()).unwrap_or(u64::MAX);
             frame.timing.arrival_ns = frame.timing.arrival_ns.saturating_sub(one_way_ns).max(1);
         }
         if matches!(packet, Some(PipelinePacket::Eos)) {
@@ -727,13 +1011,13 @@ impl QuicStream {
                 ReceiveEvent::Datagram(Err(broadcast::error::RecvError::Closed)) => {
                     self.receiving.datagrams_closed = true
                 }
-                ReceiveEvent::UniStream(Ok(mut stream)) => {
+                ReceiveEvent::UniStream(Some(mut stream)) => {
                     self.receiving.ordered = true;
                     self.receiving
                         .reads
                         .spawn(async move { stream.read_to_end(MAX_WIRE_BODY).await });
                 }
-                ReceiveEvent::UniStream(Err(_)) => self.receiving.uni_closed = true,
+                ReceiveEvent::UniStream(None) => self.receiving.uni_closed = true,
                 ReceiveEvent::UniRead(read) => self.receiving.insert_read(read)?,
                 ReceiveEvent::Stream(Ok(Some(packet))) => return Ok(Some(packet)),
                 ReceiveEvent::Stream(Ok(None)) => {
@@ -750,7 +1034,6 @@ impl QuicStream {
 
     async fn next_event(&mut self, deadline: Option<Instant>) -> ReceiveEvent {
         let Self {
-            session,
             rx,
             reader,
             receiving,
@@ -758,6 +1041,7 @@ impl QuicStream {
         } = self;
         let ReceiveOrdering {
             video_datagrams,
+            uni_streams,
             reads,
             stream_done,
             datagrams_closed,
@@ -771,7 +1055,7 @@ impl QuicStream {
             biased;
             datagram = video_datagrams.recv(), if !*datagrams_closed => ReceiveEvent::Datagram(datagram),
             Some(read) = reads.join_next(), if !reads.is_empty() => ReceiveEvent::UniRead(read),
-            stream = session.accept_uni(), if !*uni_closed => ReceiveEvent::UniStream(stream),
+            stream = uni_streams.recv(), if !*uni_closed => ReceiveEvent::UniStream(stream),
             framed = reader.recv(rx), if !*stream_done => ReceiveEvent::Stream(framed),
             () = tokio::time::sleep_until(wake_at), if deadline.is_some() => ReceiveEvent::Deadline,
         }
@@ -781,15 +1065,12 @@ impl QuicStream {
     /// read the stream to its `Eos` and say so on the back channel. True once it did.
     pub(crate) async fn finish(&mut self) -> bool {
         let _ = self.tx.finish();
-        let acknowledged = self.receiver_finished || {
+        self.refused_by_receiver || self.receiver_finished || {
             let read = read_end_of_stream_receipt(&mut self.rx);
             tokio::time::timeout(END_OF_STREAM_RECEIPT_TIMEOUT, read)
                 .await
                 .unwrap_or(false)
-        };
-        // the receiver read every stream before it answered, so closing loses nothing
-        self.session.close(0, b"eos");
-        acknowledged
+        }
     }
 }
 
@@ -816,41 +1097,6 @@ pub(crate) struct VideoSettings {
     pub(crate) stall_timeout: Option<Duration>,
     pub(crate) missing_frame_timeout: Option<Duration>,
     pub(crate) bitrate_limits: Option<BitrateLimits>,
-}
-
-/// Open the sender's bidirectional stream on `session`.
-pub(crate) async fn open_stream(
-    session: Session,
-    settings: VideoSettings,
-    channels: &ConnectionChannels,
-) -> Result<QuicStream, G2gError> {
-    // `Session::max_datagram_size` panics on a peer that refused datagram
-    // support, so the configured mode is checked once here rather than per frame.
-    if settings.mode == VideoMode::Datagrams && Connection::max_datagram_size(&session).is_none() {
-        return Err(G2gError::NotConfigured);
-    }
-    let mut channel_tasks: Vec<AbortOnDrop> = channels
-        .data_channel
-        .as_ref()
-        .map(|channel| accept_data_channel(&session, channel.clone()))
-        .into_iter()
-        .collect();
-    let (mut tx, rx) = session.open_bi().await.map_err(wt_err)?;
-    tx.write_all(&[MAIN_STREAM]).await.map_err(wt_err)?;
-    channel_tasks.extend(
-        channels
-            .track_outgoing
-            .as_ref()
-            .map(|outgoing| send_track(&session, outgoing.clone())),
-    );
-    Ok(QuicStream::new(
-        session,
-        tx,
-        rx,
-        settings,
-        channel_tasks,
-        channels,
-    ))
 }
 
 fn send_newest_messages(
@@ -902,14 +1148,13 @@ fn send_track(session: &Session, outgoing: SharedTrackOutgoing) -> AbortOnDrop {
 }
 
 // web-transport-quinn returns a WebTransport stream once its header arrives, so streams are accepted in arrival order, not open order
-pub(crate) async fn accept_main_stream(
+fn sort_streams(
     session: &Session,
+    mut cameras: BTreeMap<u8, oneshot::Sender<(SendStream, RecvStream)>>,
     track: Option<mpsc::Sender<TrackArrival>>,
-) -> Result<(SendStream, RecvStream, AbortOnDrop), G2gError> {
-    let (main_found, main_stream) = oneshot::channel();
+) -> AbortOnDrop {
     let session = session.clone();
-    let task = AbortOnDrop(tokio::spawn(async move {
-        let mut main_found = Some(main_found);
+    AbortOnDrop(tokio::spawn(async move {
         let mut track_reads = JoinSet::new();
         loop {
             let accepted = tokio::select! {
@@ -924,15 +1169,20 @@ pub(crate) async fn accept_main_stream(
                 continue;
             }
             match (kind[0], &track) {
-                (MAIN_STREAM, _) => match main_found.take() {
-                    Some(found) => {
-                        let _ = found.send((tx, rx));
+                (VIDEO_STREAM, _) => {
+                    let mut camera = [0u8; 1];
+                    if rx.read_exact(&mut camera).await.is_err() {
+                        continue;
                     }
-                    None => g2g_warn!(
-                        Target::category("remotewt"),
-                        "ignoring a second main stream"
-                    ),
-                },
+                    match cameras.remove(&camera[0]) {
+                        Some(found) => {
+                            let _ = found.send((tx, rx));
+                        }
+                        None => {
+                            let _ = rx.stop(CAMERA_UNWANTED);
+                        }
+                    }
+                }
                 (TRACK_STREAM, Some(track)) => {
                     track_reads.spawn(receive_track(rx, track.clone()));
                 }
@@ -943,9 +1193,7 @@ pub(crate) async fn accept_main_stream(
                 ),
             }
         }
-    }));
-    let (tx, rx) = main_stream.await.map_err(wt_err)?;
-    Ok((tx, rx, task))
+    }))
 }
 
 async fn receive_track(mut rx: RecvStream, track: mpsc::Sender<TrackArrival>) {
@@ -959,7 +1207,7 @@ async fn receive_track(mut rx: RecvStream, track: mpsc::Sender<TrackArrival>) {
 
 pub(crate) type SharedDataChannel = Arc<tokio::sync::Mutex<DataChannelTransportEnds>>;
 
-pub(crate) fn open_data_channel(session: &Session, channel: SharedDataChannel) -> AbortOnDrop {
+fn open_data_channel(session: &Session, channel: SharedDataChannel) -> AbortOnDrop {
     let session = session.clone();
     AbortOnDrop(tokio::spawn(async move {
         if let Ok((tx, rx)) = session.open_bi().await {
@@ -1457,6 +1705,26 @@ mod tests {
         .unwrap();
         assert_eq!(loaded.sha256_hex, generated.sha256_hex);
         assert!(certificate_from_pem(String::new(), generated.private_key_pem).is_err());
+    }
+
+    #[test]
+    fn a_camera_that_sends_right_after_another_sees_the_queue_the_other_found_empty() {
+        const EMPTY: usize = 1000;
+        const BACKLOGGED: usize = 10;
+        let start = Instant::now();
+        let mut queue = DatagramQueue {
+            empty_space: EMPTY,
+            emptied_at: start,
+            backlog_since: None,
+        };
+        let last_checked = Instant::now();
+        std::thread::sleep(Duration::from_millis(1));
+        assert_eq!(queue.backlog_since(last_checked, EMPTY), None);
+        assert_eq!(queue.backlog_since(last_checked, BACKLOGGED), None);
+        std::thread::sleep(Duration::from_millis(1));
+        let next_check = Instant::now();
+        let backlog = queue.backlog_since(next_check, BACKLOGGED);
+        assert!(backlog.is_some_and(|since| since <= next_check));
     }
 
     #[test]

@@ -129,14 +129,17 @@ impl SenderTimelineShift {
         let offset_ns = match self.offset_ns {
             Some(offset_ns) => offset_ns,
             None => {
-                let arrival_ns = g2g_core::metrics::monotonic_ns();
-                let local_ns = self.arrival.running_time_ns(arrival_ns);
-                *self
-                    .offset_ns
-                    .insert(i128::from(local_ns) - i128::from(sender_ns))
+                let offset_ns = self.arrival_offset_ns(sender_ns);
+                *self.offset_ns.insert(offset_ns)
             }
         };
         Self::shifted_ns(sender_ns, offset_ns)
+    }
+
+    pub(crate) fn arrival_offset_ns(&mut self, sender_ns: u64) -> i128 {
+        let arrival_ns = g2g_core::metrics::monotonic_ns();
+        let local_ns = self.arrival.running_time_ns(arrival_ns);
+        i128::from(local_ns) - i128::from(sender_ns)
     }
 
     pub(crate) fn shifted_ns(sender_ns: u64, offset_ns: i128) -> u64 {
@@ -146,6 +149,11 @@ impl SenderTimelineShift {
     #[cfg(any(feature = "remote", feature = "remote-ws", feature = "webtransport"))]
     pub(crate) fn offset_ns(&self) -> Option<i128> {
         self.offset_ns
+    }
+
+    #[cfg(any(feature = "remote", feature = "remote-ws", feature = "webtransport"))]
+    pub(crate) fn set_offset_ns(&mut self, offset_ns: i128) {
+        self.offset_ns = Some(offset_ns);
     }
 
     #[cfg(any(
