@@ -72,8 +72,9 @@ pub use bus_message::{decode_bus_message, encode_bus_message};
 /// caps; version 4 widened the timecode frame count to u16; version 5 added the
 /// pixel aspect ratio to both video caps; version 7 sends a frame's age since
 /// arrival instead of the sender's own arrival stamp; version 8 added the
-/// bitstream alignment to compressed video caps.
-pub const WIRE_VERSION: u8 = 8;
+/// bitstream alignment to compressed video caps; version 9 starts every
+/// `remotewt` datagram with a kind byte.
+pub const WIRE_VERSION: u8 = 9;
 
 pub const ENCODABLE_DOMAINS: DomainSet =
     DomainSet::only(MemoryDomainKind::System).with(MemoryDomainKind::SystemView);
@@ -84,13 +85,15 @@ pub const ENCODABLE_DOMAINS: DomainSet =
 pub enum WireError {
     /// The buffer ended mid-field (a truncated or corrupt message).
     Truncated,
-    /// An unknown version byte, packet tag, enum discriminant, or invalid UTF-8
+    /// An unknown packet tag, enum discriminant, or invalid UTF-8
     /// in a string field. Also reported for a packet with no wire tag at all (a
     /// runner-internal [`PipelinePacket::Tick`]).
     BadTag,
     /// A device-resident / foreign memory domain that cannot be serialized over
     /// a byte transport (only [`MemoryDomain::System`] / `SystemView` can).
     UnsupportedDomain,
+    /// The peer's version byte is not [`WIRE_VERSION`].
+    VersionMismatch { peer: u8 },
 }
 
 // ---- packet / domain / meta tags ----
@@ -1809,8 +1812,9 @@ fn get_frame(r: &mut Reader) -> Result<Frame, WireError> {
 /// `metadata`-off receiver.
 pub fn decode_packet(bytes: &[u8]) -> Result<PipelinePacket, WireError> {
     let mut r = Reader::new(bytes);
-    if r.u8()? != WIRE_VERSION {
-        return Err(WireError::BadTag);
+    let peer = r.u8()?;
+    if peer != WIRE_VERSION {
+        return Err(WireError::VersionMismatch { peer });
     }
     Ok(match r.u8()? {
         PKT_CAPS_CHANGED => PipelinePacket::CapsChanged(get_caps(&mut r)?),
@@ -2411,7 +2415,10 @@ mod tests {
         // Drop the mask and stamp the old version: exactly a v2 encoding.
         v2.truncate(v2.len() - 2);
         v2[0] = 2;
-        assert!(matches!(decode_packet(&v2), Err(WireError::BadTag)));
+        assert!(matches!(
+            decode_packet(&v2),
+            Err(WireError::VersionMismatch { peer: 2 })
+        ));
     }
 
     #[test]
@@ -2420,7 +2427,7 @@ mod tests {
         // Wrong version byte.
         assert!(matches!(
             decode_packet(&[WIRE_VERSION + 1, PKT_EOS]),
-            Err(WireError::BadTag)
+            Err(WireError::VersionMismatch { peer }) if peer == WIRE_VERSION + 1
         ));
         // Right version, unknown packet tag.
         assert!(matches!(

@@ -265,7 +265,10 @@ The operator skips the first 5 stamps it reads back, since they arrive while
 the decoder opens. `--warmup N` changes that count. On the robot,
 `--max-bitrate BPS` turns on bitrate adaptation, `--min-bitrate BPS` sets its floor, and `--congestion-control`
 sets the QUIC congestion controller. `G2G_DEBUG=remotewt:debug` logs each new
-bitrate target. To test a slow link without root, run both sides in a user
+bitrate target. `--sensor-interval-ms N` on the robot sends a clock reading over
+the sensor channel and the data channel every N ms, and the operator prints how
+old the readings are on arrival. Those ages subtract the robot's clock from the
+operator's, so run both sides on one machine. To test a slow link without root, run both sides in a user
 network namespace with `lo` shaped by netem:
 
 ```sh

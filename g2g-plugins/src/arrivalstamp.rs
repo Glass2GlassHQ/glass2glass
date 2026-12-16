@@ -136,7 +136,16 @@ impl SenderTimelineShift {
                     .insert(i128::from(local_ns) - i128::from(sender_ns))
             }
         };
+        Self::shifted_ns(sender_ns, offset_ns)
+    }
+
+    pub(crate) fn shifted_ns(sender_ns: u64, offset_ns: i128) -> u64 {
         (i128::from(sender_ns) + offset_ns).clamp(0, i128::from(u64::MAX)) as u64
+    }
+
+    #[cfg(any(feature = "remote", feature = "remote-ws", feature = "webtransport"))]
+    pub(crate) fn offset_ns(&self) -> Option<i128> {
+        self.offset_ns
     }
 
     #[cfg(any(

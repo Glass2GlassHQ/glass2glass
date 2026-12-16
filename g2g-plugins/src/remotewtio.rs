@@ -28,6 +28,11 @@
 //! bidirectional stream carrying length-framed byte messages, opened by the
 //! source and accepted by the sink.
 //!
+//! A sensor channel (`open_sensor_channel` on the sink and source) carries each
+//! reading in one datagram that is never resent. Every datagram starts with one
+//! kind byte, video shard or sensor reading, and a task of its own sorts them, so
+//! readings arrive while the receiving graph is stalled.
+//!
 //! Every bidirectional stream the sender opens starts with one kind byte: 0 for
 //! the main packet stream, 1 for the track `open_track` adds, a second
 //! length-framed packet stream that never waits behind the main one.
@@ -45,7 +50,7 @@ use core::time::Duration;
 use bytes::Bytes;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio::task::{JoinError, JoinSet};
 use tokio::time::Instant;
 use web_transport_quinn::proto::ConnectRequest;
@@ -80,8 +85,9 @@ use crate::remotepassphrase::{Passphrase, KEY_LEN, PASSPHRASE_ACCEPTED};
 use crate::remotewire::{
     send_frame_bytes, send_framed, FramedRead, END_OF_STREAM_RECEIPT_TIMEOUT, MAX_WIRE_BODY,
 };
-use crate::remotewtfec::{shard_frame, PathCounts, PathLoss, ShardAssembly};
+use crate::remotewtfec::{shard_frame, PathCounts, PathLoss, ShardAssembly, VIDEO_DATAGRAM};
 use crate::remotewtrate::{BitrateAdaptation, BitrateLimits, PathSample};
+use crate::remotewtsensor::{SensorInbox, SensorIntake, SensorOutbox};
 use crate::remotewttrack::{
     deliver_track_packet, SharedTrackOutgoing, TrackArrival, MAIN_STREAM, TRACK_STREAM,
 };
@@ -308,6 +314,7 @@ impl DatagramPacing {
 
 #[derive(Debug)]
 struct ReceiveOrdering {
+    video_datagrams: broadcast::Receiver<Bytes>,
     frame_timeout: Option<Duration>,
     reorder: PacketReorder,
     shards: ShardAssembly,
@@ -322,7 +329,7 @@ struct ReceiveOrdering {
 
 #[derive(Debug)]
 enum ReceiveEvent {
-    Datagram(Result<Bytes, SessionError>),
+    Datagram(Result<Bytes, broadcast::error::RecvError>),
     UniStream(Result<RecvStream, SessionError>),
     UniRead(Result<Result<Vec<u8>, ReadToEndError>, JoinError>),
     Stream(Result<Option<PipelinePacket>, G2gError>),
@@ -365,15 +372,56 @@ impl ReceiveOrdering {
     }
 }
 
+// as many full datagrams as quinn's 1.25 MB receive buffer holds
+const RECEIVED_SHARDS: usize = 1024;
+const SENSOR_DATAGRAM: u8 = 1;
+const MALFORMED_DATAGRAM: u32 = 1;
+
+fn sort_datagrams(
+    session: &Session,
+    video: broadcast::Sender<Bytes>,
+    mut sensors: SensorIntake,
+) -> AbortOnDrop {
+    let session = session.clone();
+    AbortOnDrop(tokio::spawn(async move {
+        while let Ok(datagram) = session.read_datagram().await {
+            let well_formed = match datagram.split_first() {
+                Some((&VIDEO_DATAGRAM, _)) => {
+                    // the send fails only while the stream is being dropped
+                    let _ = video.send(datagram);
+                    true
+                }
+                Some((&SENSOR_DATAGRAM, reading)) => sensors.receive(reading).is_ok(),
+                _ => false,
+            };
+            if !well_formed {
+                g2g_warn!(
+                    Target::category("remotewt"),
+                    "closing the connection on a malformed datagram"
+                );
+                session.close(MALFORMED_DATAGRAM, b"malformed datagram");
+                return;
+            }
+        }
+    }))
+}
+
 impl QuicStream {
     pub(crate) fn new(
         session: Session,
         tx: SendStream,
         rx: RecvStream,
         settings: VideoSettings,
-        channel_tasks: Vec<AbortOnDrop>,
+        mut channel_tasks: Vec<AbortOnDrop>,
+        sensors: Option<Arc<SensorInbox>>,
     ) -> Self {
         let empty_queue_space = session.datagram_send_buffer_space();
+        let (shards_in, video_datagrams) = broadcast::channel(RECEIVED_SHARDS);
+        channel_tasks.push(sort_datagrams(
+            &session,
+            shards_in,
+            SensorIntake::new(sensors),
+        ));
         Self {
             session,
             tx,
@@ -396,6 +444,7 @@ impl QuicStream {
                 },
             },
             receiving: ReceiveOrdering {
+                video_datagrams,
                 frame_timeout: settings.missing_frame_timeout,
                 reorder: PacketReorder::default(),
                 shards: ShardAssembly::default(),
@@ -632,7 +681,11 @@ impl QuicStream {
                         self.receiving.insert(&packet)?;
                     }
                 }
-                ReceiveEvent::Datagram(Err(_)) => self.receiving.datagrams_closed = true,
+                // the oldest shards of a stalled receiver were overwritten, their frames count as lost
+                ReceiveEvent::Datagram(Err(broadcast::error::RecvError::Lagged(_))) => {}
+                ReceiveEvent::Datagram(Err(broadcast::error::RecvError::Closed)) => {
+                    self.receiving.datagrams_closed = true
+                }
                 ReceiveEvent::UniStream(Ok(mut stream)) => {
                     self.receiving.ordered = true;
                     self.receiving
@@ -663,6 +716,7 @@ impl QuicStream {
             ..
         } = self;
         let ReceiveOrdering {
+            video_datagrams,
             reads,
             stream_done,
             datagrams_closed,
@@ -674,7 +728,7 @@ impl QuicStream {
             // Datagrams first: a stream keeps whatever it buffered until it is
             // read, while an undrained datagram queue loses frames.
             biased;
-            datagram = session.read_datagram(), if !*datagrams_closed => ReceiveEvent::Datagram(datagram),
+            datagram = video_datagrams.recv(), if !*datagrams_closed => ReceiveEvent::Datagram(datagram),
             Some(read) = reads.join_next(), if !reads.is_empty() => ReceiveEvent::UniRead(read),
             stream = session.accept_uni(), if !*uni_closed => ReceiveEvent::UniStream(stream),
             framed = reader.recv(rx), if !*stream_done => ReceiveEvent::Stream(framed),
@@ -729,6 +783,7 @@ pub(crate) async fn open_stream(
     settings: VideoSettings,
     data_channel: Option<&SharedDataChannel>,
     track: Option<&SharedTrackOutgoing>,
+    sensors: Option<&Arc<SensorOutbox>>,
 ) -> Result<QuicStream, G2gError> {
     // `Session::max_datagram_size` panics on a peer that refused datagram
     // support, so the configured mode is checked once here rather than per frame.
@@ -742,7 +797,39 @@ pub(crate) async fn open_stream(
     let (mut tx, rx) = session.open_bi().await.map_err(wt_err)?;
     tx.write_all(&[MAIN_STREAM]).await.map_err(wt_err)?;
     channel_tasks.extend(track.map(|outgoing| send_track(&session, outgoing.clone())));
-    Ok(QuicStream::new(session, tx, rx, settings, channel_tasks))
+    channel_tasks.extend(sensors.map(|outbox| send_readings(&session, outbox.clone())));
+    Ok(QuicStream::new(
+        session,
+        tx,
+        rx,
+        settings,
+        channel_tasks,
+        None,
+    ))
+}
+
+fn send_readings(session: &Session, outbox: Arc<SensorOutbox>) -> AbortOnDrop {
+    const BUSY_LINK_POLL: Duration = Duration::from_millis(1);
+    let session = session.clone();
+    let empty_queue_space = session.datagram_send_buffer_space();
+    AbortOnDrop(tokio::spawn(async move {
+        loop {
+            outbox.wait_for_reading().await;
+            // quinn cannot replace a queued datagram, so a reading waits where a newer one still can
+            while session.datagram_send_buffer_space() < empty_queue_space {
+                tokio::time::sleep(BUSY_LINK_POLL).await;
+            }
+            for reading in outbox.take_tagged(SENSOR_DATAGRAM) {
+                if let Err(error) = session.send_datagram(reading.into()) {
+                    g2g_warn!(
+                        Target::category("remotewt"),
+                        "sensor readings stop, a datagram failed: {error}"
+                    );
+                    return;
+                }
+            }
+        }
+    }))
 }
 
 fn send_track(session: &Session, outgoing: SharedTrackOutgoing) -> AbortOnDrop {

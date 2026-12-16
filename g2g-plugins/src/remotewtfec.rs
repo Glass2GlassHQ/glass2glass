@@ -13,10 +13,14 @@ use g2g_core::{G2gError, NetworkFailure};
 
 use crate::remotewtio::wt_err;
 
+// the first byte of every datagram, the other kind is a sensor reading
+pub(crate) const VIDEO_DATAGRAM: u8 = 0;
+
+const KIND_LEN: usize = 1;
 const FRAME_INDEX_LEN: usize = 8;
 const FRAME_LEN_LEN: usize = 4;
 const COUNT_LEN: usize = 2;
-const SHARD_HEADER_LEN: usize = FRAME_INDEX_LEN + FRAME_LEN_LEN + 3 * COUNT_LEN;
+const SHARD_HEADER_LEN: usize = KIND_LEN + FRAME_INDEX_LEN + FRAME_LEN_LEN + 3 * COUNT_LEN;
 
 // reed-solomon-simd accepts up to this many original shards with up to this many recovery shards
 const MAX_SHARDS: usize = 32_768;
@@ -38,6 +42,7 @@ struct ShardHeader {
 
 impl ShardHeader {
     fn write(self, datagram: &mut BytesMut) {
+        datagram.put_u8(VIDEO_DATAGRAM);
         datagram.put_u64_le(self.frame_index);
         datagram.put_u32_le(self.frame_len as u32);
         datagram.put_u16_le(self.original_count as u16);
@@ -46,7 +51,10 @@ impl ShardHeader {
     }
 
     fn read(datagram: &[u8]) -> Result<(Self, &[u8]), G2gError> {
-        let (frame_index, rest) = datagram
+        let (_kind, rest) = datagram
+            .split_first_chunk::<KIND_LEN>()
+            .ok_or_else(malformed)?;
+        let (frame_index, rest) = rest
             .split_first_chunk::<FRAME_INDEX_LEN>()
             .ok_or_else(malformed)?;
         let (frame_len, rest) = rest
@@ -376,10 +384,11 @@ mod tests {
             .insert(&shards[0].slice(..SHARD_HEADER_LEN - 1), 0)
             .is_err());
         let mut zero_originals = BytesMut::from(shards[0].as_ref());
-        zero_originals[FRAME_INDEX_LEN + FRAME_LEN_LEN..][..COUNT_LEN].fill(0);
+        zero_originals[KIND_LEN + FRAME_INDEX_LEN + FRAME_LEN_LEN..][..COUNT_LEN].fill(0);
         assert!(assembly.insert(&zero_originals.freeze(), 0).is_err());
         let mut oversized = BytesMut::from(shards[0].as_ref());
-        oversized[FRAME_INDEX_LEN..][..FRAME_LEN_LEN].copy_from_slice(&u32::MAX.to_le_bytes());
+        oversized[KIND_LEN + FRAME_INDEX_LEN..][..FRAME_LEN_LEN]
+            .copy_from_slice(&u32::MAX.to_le_bytes());
         assert!(assembly.insert(&oversized.freeze(), 0).is_err());
         assembly.insert(&shards[0], 0).unwrap();
         assert!(

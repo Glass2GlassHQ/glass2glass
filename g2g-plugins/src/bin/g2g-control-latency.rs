@@ -8,9 +8,9 @@ use std::collections::HashSet;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use g2g_core::metrics::LatencyHistogram;
+use g2g_core::metrics::{LatencyHistogram, LatencySnapshot};
 use g2g_core::runtime::{
     linear_graph, parse_chain, parse_source, GraphNode, GraphNodeRef, RunBuilder,
 };
@@ -21,18 +21,20 @@ use g2g_core::{
 use g2g_plugins::clock::WallClock;
 use g2g_plugins::registry::default_registry;
 use g2g_plugins::remotewtio::generate_certificate;
+use g2g_plugins::remotewtsensor::{SensorReceiver, SensorSender};
 use g2g_plugins::remotewtsink::RemoteWtSink;
 use g2g_plugins::remotewtsrc::RemoteWtSrc;
 use g2g_plugins::timestampburn::{decode, luma_samples, monotonic_ns, TimestampBurn};
 
 const LINK_CAPACITY: usize = 2;
 const STAMP_LEN: usize = 8;
+const STAMP_SENSOR: u16 = 0;
 
 fn usage() -> ! {
     eprintln!(
         "usage:\n  g2g-control-latency robot [--listen ADDR:PORT] [--source ELEMENT] [--prepare CHAIN] \
          [--encode CHAIN] [--video-mode stream|stream-per-frame|datagrams] [--max-bitrate BPS] [--min-bitrate BPS] \
-         [--congestion-control default|low-latency|throughput]\n  \
+         [--congestion-control default|low-latency|throughput] [--sensor-interval-ms N]\n  \
          g2g-control-latency operator --connect quic://HOST:PORT --cert-hash HEX [--decode CHAIN] \
          [--frames N] [--interval-ms N] [--warmup N]"
     );
@@ -48,6 +50,7 @@ struct RobotArgs {
     max_bitrate: u64,
     min_bitrate: Option<u64>,
     congestion_control: String,
+    sensor_interval: Option<Duration>,
 }
 
 struct OperatorArgs {
@@ -79,6 +82,7 @@ fn robot_args(argv: impl Iterator<Item = String>) -> RobotArgs {
         max_bitrate: 0,
         min_bitrate: None,
         congestion_control: String::from("default"),
+        sensor_interval: None,
     };
     for (flag, value) in flag_values(argv) {
         match flag.as_str() {
@@ -90,6 +94,11 @@ fn robot_args(argv: impl Iterator<Item = String>) -> RobotArgs {
             "--max-bitrate" => args.max_bitrate = value.parse().unwrap_or_else(|_| usage()),
             "--min-bitrate" => args.min_bitrate = Some(value.parse().unwrap_or_else(|_| usage())),
             "--congestion-control" => args.congestion_control = value,
+            "--sensor-interval-ms" => {
+                args.sensor_interval = Some(Duration::from_millis(
+                    value.parse().unwrap_or_else(|_| usage()),
+                ))
+            }
             _ => usage(),
         }
     }
@@ -141,6 +150,28 @@ async fn echo_stamps(
     Ok(())
 }
 
+// the same stamp goes over both channels, so the operator compares them under one loss pattern
+async fn send_readings(
+    interval: Option<Duration>,
+    sensors: SensorSender,
+    data_channel: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+) -> Result<(), String> {
+    let Some(interval) = interval else {
+        return std::future::pending().await;
+    };
+    let mut ticks = tokio::time::interval(interval);
+    loop {
+        ticks.tick().await;
+        let stamp = monotonic_ns().to_le_bytes();
+        sensors
+            .send(STAMP_SENSOR, Instant::now(), &stamp)
+            .map_err(|error| error.to_string())?;
+        data_channel
+            .send(stamp.to_vec())
+            .map_err(|error| error.to_string())?;
+    }
+}
+
 async fn run_robot(args: RobotArgs) -> Result<(), String> {
     let registry = default_registry();
     let certificate = generate_certificate().map_err(|error| error.to_string())?;
@@ -165,6 +196,7 @@ async fn run_robot(args: RobotArgs) -> Result<(), String> {
     )
     .map_err(|error| format!("congestion-control: {error:?}"))?;
     let channel = sink.open_data_channel();
+    let sensors = sink.open_sensor_channel();
     let address = sink.listen().map_err(|error| format!("{error:?}"))?;
     eprintln!("g2g-control-latency robot: listening on {address}");
     sink.connect().await.map_err(|error| format!("{error:?}"))?;
@@ -190,6 +222,7 @@ async fn run_robot(args: RobotArgs) -> Result<(), String> {
     tokio::select! {
         run = run => run.map(drop).map_err(|error| format!("{error:?}")),
         echoed = echo_stamps(channel.incoming, stamp) => echoed,
+        sent = send_readings(args.sensor_interval, sensors, channel.outgoing) => sent,
     }
 }
 
@@ -287,6 +320,39 @@ async fn send_stamps(
     }
 }
 
+fn record_age(histogram: &LatencyHistogram, stamp: &[u8]) {
+    if let Ok(stamp) = <[u8; STAMP_LEN]>::try_from(stamp) {
+        histogram.record(monotonic_ns().saturating_sub(u64::from_le_bytes(stamp)));
+    }
+}
+
+async fn record_readings(
+    mut sensors: SensorReceiver,
+    mut data_channel: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
+    sensor_ages: &LatencyHistogram,
+    data_channel_ages: &LatencyHistogram,
+) -> ! {
+    loop {
+        tokio::select! {
+            Some(reading) = sensors.recv() => record_age(sensor_ages, &reading.bytes),
+            Some(message) = data_channel.recv() => record_age(data_channel_ages, &message),
+            else => std::future::pending::<()>().await,
+        }
+    }
+}
+
+fn print_latency(name: &str, latency: &LatencySnapshot, counted: &str) {
+    let nanos_to_ms = |ns: u64| ns as f64 / 1.0e6;
+    println!(
+        "{name} mean {:.1} ms, p50 {:.1} ms, p99 {:.1} ms, max {:.1} ms, over {} {counted}",
+        nanos_to_ms(latency.mean_ns),
+        nanos_to_ms(latency.p50_ns),
+        nanos_to_ms(latency.p99_ns),
+        nanos_to_ms(latency.max_ns),
+        latency.count,
+    );
+}
+
 async fn run_operator(args: OperatorArgs) -> Result<(), String> {
     let registry = default_registry();
     // a caller-mode source binds nothing, the address is unused
@@ -295,6 +361,9 @@ async fn run_operator(args: OperatorArgs) -> Result<(), String> {
         .with_caller(args.connect, args.cert_hash)
         .with_frame_limit(args.frames);
     let channel = source.open_data_channel();
+    let sensors = source.open_sensor_channel();
+    let sensor_ages = LatencyHistogram::new();
+    let data_channel_ages = LatencyHistogram::new();
     let decode = parse_chain(&registry, &args.decode).map_err(|error| error.to_string())?;
     let histogram = Arc::new(LatencyHistogram::new());
     let sent_stamps = Arc::new(Mutex::new(HashSet::new()));
@@ -315,20 +384,22 @@ async fn run_operator(args: OperatorArgs) -> Result<(), String> {
     tokio::select! {
         run = run => run.map_err(|error| format!("{error:?}"))?,
         () = send_stamps(channel.outgoing, args.interval, sent_stamps) => return Err(String::from("the data channel closed")),
+        never = record_readings(sensors, channel.incoming, &sensor_ages, &data_channel_ages) => never,
     };
     let latency = histogram.snapshot();
-    let nanos_to_ms = |ns: u64| ns as f64 / 1.0e6;
     if latency.count == 0 {
         return Err(String::from("no frame showed an echoed stamp"));
     }
-    println!(
-        "control round trip mean {:.1} ms, p50 {:.1} ms, p99 {:.1} ms, max {:.1} ms, over {} commands",
-        nanos_to_ms(latency.mean_ns),
-        nanos_to_ms(latency.p50_ns),
-        nanos_to_ms(latency.p99_ns),
-        nanos_to_ms(latency.max_ns),
-        latency.count,
-    );
+    print_latency("control round trip", &latency, "commands");
+    for (name, ages) in [
+        ("sensor channel reading age", sensor_ages),
+        ("data channel reading age", data_channel_ages),
+    ] {
+        let ages = ages.snapshot();
+        if ages.count > 0 {
+            print_latency(name, &ages, "readings");
+        }
+    }
     Ok(())
 }
 

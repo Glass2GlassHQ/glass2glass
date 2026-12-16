@@ -91,6 +91,9 @@ pub trait PacketTransport: Default + Send + Sync + 'static {
         Box::pin(async { Ok(()) })
     }
 
+    // what the source adds to the sender's timestamps, known from the first frame on
+    fn set_timeline_offset(&self, _offset_ns: i128) {}
+
     /// Handle the transport-specific half of `set_property`; `None` if `name` is
     /// not one of this transport's knobs (the caller's `match` falls through).
     fn set_transport_prop(
@@ -407,6 +410,9 @@ impl<T: PacketTransport> SourceLoop for RemoteSource<T> {
                     }
                     PipelinePacket::DataFrame(mut frame) => {
                         frame.timing = timeline.apply(frame.timing);
+                        if let Some(offset_ns) = timeline.offset_ns() {
+                            self.transport.set_timeline_offset(offset_ns);
+                        }
                         let outcome = out.push(PipelinePacket::DataFrame(frame)).await?;
                         if outcome == PushOutcome::Reconfigure(Reconfigure::ForceKeyframe) {
                             let conn = self.conn.as_mut().ok_or(G2gError::NotConfigured)?;

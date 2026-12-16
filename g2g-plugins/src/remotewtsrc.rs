@@ -64,9 +64,10 @@ use crate::remotewtio::{
     self, set_congestion, Connected, QuicMode, QuicStream, SharedDataChannel, VideoSettings,
     WtStream, CONGESTION_PROP,
 };
+use crate::remotewtsensor::{sensor_receiver, SensorInbox, SensorReceiver};
 use crate::remotewttrack::{track_source, RemoteWtTrackSrc, TrackArrival};
 use crate::remotewtvideo::VideoMode;
-use crate::remotewtws::WsLink;
+use crate::remotewtws::{WsChannels, WsLink};
 
 /// WebTransport `RemoteWtSrc`: a length-framed [`g2g_core::wire`] stream over one
 /// bidirectional WebTransport stream, from a [`RemoteWtSink`](crate::remotewtsink)
@@ -122,6 +123,17 @@ impl RemoteWtSrc {
         application
     }
 
+    pub fn open_sensor_channel(&mut self) -> SensorReceiver {
+        let transport = self.transport_mut();
+        assert!(
+            !transport.listened,
+            "the sensor channel opens before the source listens"
+        );
+        let (receiver, inbox) = sensor_receiver();
+        transport.sensors = Some(inbox);
+        receiver
+    }
+
     pub fn open_track(&mut self) -> RemoteWtTrackSrc {
         let transport = self.transport_mut();
         assert!(
@@ -156,6 +168,7 @@ pub struct WtTransport {
     frame_timeout_ms: u64,
     data_channel: Option<SharedDataChannel>,
     track: Option<mpsc::Sender<TrackArrival>>,
+    sensors: Option<Arc<SensorInbox>>,
     listened: bool,
     passphrase: Option<Passphrase>,
 }
@@ -173,6 +186,7 @@ impl Default for WtTransport {
             frame_timeout_ms: 0,
             data_channel: None,
             track: None,
+            sensors: None,
             listened: false,
             passphrase: None,
         }
@@ -185,6 +199,7 @@ pub struct WtListener {
     frame_timeout_ms: u64,
     data_channel: Option<SharedDataChannel>,
     track: Option<mpsc::Sender<TrackArrival>>,
+    sensors: Option<Arc<SensorInbox>>,
 }
 
 #[derive(Debug)]
@@ -281,6 +296,7 @@ impl PacketTransport for WtTransport {
                 frame_timeout_ms: self.frame_timeout_ms,
                 data_channel: self.data_channel.clone(),
                 track: self.track.clone(),
+                sensors: self.sensors.clone(),
             })
         })
     }
@@ -333,9 +349,12 @@ impl PacketTransport for WtTransport {
                 Connected::WebSocket(websocket) => {
                     let link = WsLink::new(
                         *websocket,
-                        listener.data_channel.as_ref(),
-                        None,
-                        listener.track.as_ref(),
+                        WsChannels {
+                            data_channel: listener.data_channel.clone(),
+                            track_incoming: listener.track.clone(),
+                            sensor_inbox: listener.sensors.clone(),
+                            ..WsChannels::default()
+                        },
                     )
                     .await;
                     let mut conn = WtStream::WebSocket(link);
@@ -367,6 +386,7 @@ impl PacketTransport for WtTransport {
                 rx,
                 settings,
                 channel_tasks,
+                listener.sensors.clone(),
             )));
             let caps = leading_caps(conn.recv().await?)?;
             Ok((conn, caps))
@@ -393,6 +413,12 @@ impl PacketTransport for WtTransport {
 
     fn latency(conn: &Self::Conn) -> LatencyReport {
         conn.latency()
+    }
+
+    fn set_timeline_offset(&self, offset_ns: i128) {
+        if let Some(inbox) = &self.sensors {
+            inbox.set_timeline_offset(offset_ns);
+        }
     }
 
     fn set_transport_prop(

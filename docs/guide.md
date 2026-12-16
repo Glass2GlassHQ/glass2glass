@@ -265,6 +265,12 @@ and frame metadata. Encode before a bandwidth-limited link and decode after
 it. `remotewstransform` can run a stage remotely and return results such as
 detection metadata.
 
+To drive a robot over the same connection as its video, send commands on the
+channel from `open_data_channel()` and readings on the one from
+`open_sensor_channel()`, both on `RemoteWtSink` and `RemoteWtSrc`. A lost
+reading is not resent, and each one has a pts that matches the video.
+[Channel design](../design/transports.md#webtransport-carrier)
+
 On one machine, `ipcpipelinesink` / `ipcpipelinesrc` run part of a graph in a
 child process. Local IPC also has shared-memory and device-handle paths.
 [Two-machine example](pipelines.md#splitting-a-graph-across-two-machines) ·

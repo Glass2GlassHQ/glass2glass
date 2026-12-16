@@ -52,6 +52,7 @@ use std::sync::Arc;
 
 use tokio::sync::Mutex;
 
+use g2g_core::clock::{ClockCandidate, ClockPriority, ClockSync, MonotonicClock};
 use g2g_core::{
     AsyncElement, G2gError, PipelinePacket, PropError, PropKind, PropValue, PropertySpec,
 };
@@ -69,9 +70,10 @@ use crate::remotewtio::{
     WtStream,
 };
 use crate::remotewtrate::BitrateLimits;
+use crate::remotewtsensor::{sensor_sender, SensorOutbox, SensorSender};
 use crate::remotewttrack::{track_sink, RemoteWtTrackSink, SharedTrackOutgoing};
 use crate::remotewtvideo::{set_video_mode, VideoMode};
-use crate::remotewtws::WsLink;
+use crate::remotewtws::{WsChannels, WsLink};
 
 /// WebTransport `RemoteWtSink`: a length-framed [`g2g_core::wire`] stream over one
 /// bidirectional WebTransport stream, received by
@@ -124,6 +126,12 @@ impl RemoteWtSink {
         application
     }
 
+    pub fn open_sensor_channel(&mut self) -> SensorSender {
+        let (sender, outbox) = sensor_sender();
+        self.transport_mut().sensors = Some(outbox);
+        sender
+    }
+
     pub fn open_track(&mut self) -> RemoteWtTrackSink {
         let (sink, outgoing) = track_sink();
         self.transport_mut().track = Some(outgoing);
@@ -162,6 +170,7 @@ pub struct WtClient {
     stream: Option<WtStream>,
     data_channel: Option<SharedDataChannel>,
     track: Option<SharedTrackOutgoing>,
+    sensors: Option<Arc<SensorOutbox>>,
     passphrase: Option<Passphrase>,
 }
 
@@ -185,6 +194,7 @@ impl WtClient {
             stream: None,
             data_channel: None,
             track: None,
+            sensors: None,
             passphrase: None,
         }
     }
@@ -398,9 +408,12 @@ impl PacketClient for WtClient {
                 Connected::WebSocket(websocket) => {
                     let link = WsLink::new(
                         *websocket,
-                        self.data_channel.as_ref(),
-                        self.track.as_ref(),
-                        None,
+                        WsChannels {
+                            data_channel: self.data_channel.clone(),
+                            track_outgoing: self.track.clone(),
+                            sensor_outbox: self.sensors.clone(),
+                            ..WsChannels::default()
+                        },
                     )
                     .await;
                     self.stream = Some(WtStream::WebSocket(link));
@@ -423,6 +436,7 @@ impl PacketClient for WtClient {
                 settings,
                 self.data_channel.as_ref(),
                 self.track.as_ref(),
+                self.sensors.as_ref(),
             )
             .await?;
             self.stream = Some(WtStream::Quic(Box::new(stream)));
@@ -449,6 +463,19 @@ impl PacketClient for WtClient {
 
     fn take_bitrate(&mut self) -> Option<u32> {
         self.stream.as_mut().and_then(WtStream::take_bitrate)
+    }
+
+    fn provide_clock(&self) -> Option<ClockCandidate> {
+        // the runner gives sinks a clock only when an element provides one, and readings need the one the camera stamps with
+        self.sensors
+            .as_ref()
+            .map(|_| ClockCandidate::new(ClockPriority::SystemFallback, Arc::new(MonotonicClock)))
+    }
+
+    fn set_clock_sync(&mut self, sync: ClockSync) {
+        if let Some(outbox) = &self.sensors {
+            outbox.set_clock_sync(sync);
+        }
     }
 
     fn close(&mut self) -> TransportFuture<'_, ()> {

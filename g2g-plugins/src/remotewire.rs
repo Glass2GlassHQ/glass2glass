@@ -9,7 +9,9 @@
 //! serialize the identical `PipelinePacket` stream through [`g2g_core::wire`];
 //! only the byte transport under it differs.
 
-use g2g_core::wire::WireError;
+use g2g_core::g2g_error;
+use g2g_core::log::Target;
+use g2g_core::wire::{WireError, WIRE_VERSION};
 
 // 8K RGBA at 16 bits a channel is 265 MB, so a larger claimed length is no frame
 #[cfg(any(
@@ -38,6 +40,13 @@ use g2g_core::{HardwareError, PipelinePacket};
 pub(crate) fn map_wire(e: WireError) -> G2gError {
     match e {
         WireError::UnsupportedDomain => G2gError::UnsupportedDomain,
+        WireError::VersionMismatch { peer } => {
+            g2g_error!(
+                Target::category("remote"),
+                "the peer sends wire version {peer} and this build reads version {WIRE_VERSION}, run the same g2g release on both ends"
+            );
+            G2gError::Network(NetworkFailure::Stream)
+        }
         _ => G2gError::Network(NetworkFailure::Stream),
     }
 }

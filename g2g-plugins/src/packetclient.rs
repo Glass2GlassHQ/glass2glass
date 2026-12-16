@@ -7,6 +7,7 @@ use core::pin::Pin;
 
 use alloc::boxed::Box;
 
+use g2g_core::clock::{ClockCandidate, ClockSync};
 use g2g_core::{ElementBound, G2gError, PipelinePacket, PropError, PropValue};
 
 pub type TransportFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, G2gError>> + 'a>>;
@@ -29,6 +30,10 @@ pub trait PacketClient: ElementBound {
     fn take_bitrate(&mut self) -> Option<u32> {
         None
     }
+    fn provide_clock(&self) -> Option<ClockCandidate> {
+        None
+    }
+    fn set_clock_sync(&mut self, _sync: ClockSync) {}
     /// Half-close the connection after `Eos` so the far side reads the end.
     fn close(&mut self) -> TransportFuture<'_, ()>;
     /// Connect eagerly at configure time when `eager` (a synchronous dial, so a

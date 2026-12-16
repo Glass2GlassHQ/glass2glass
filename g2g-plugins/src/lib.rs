@@ -1559,6 +1559,8 @@ pub mod remotewtio;
 #[cfg(feature = "webtransport")]
 mod remotewtrate;
 #[cfg(feature = "webtransport")]
+pub mod remotewtsensor;
+#[cfg(feature = "webtransport")]
 pub mod remotewtsink;
 #[cfg(feature = "webtransport")]
 pub mod remotewtsrc;

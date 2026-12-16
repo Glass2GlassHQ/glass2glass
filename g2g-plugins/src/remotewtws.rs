@@ -27,6 +27,7 @@ use crate::remotecertificate::{accept_tls, dial_tls};
 use crate::remotetls::HANDSHAKE_TIMEOUT;
 use crate::remotewire::{map_wire, END_OF_STREAM_RECEIPT_TIMEOUT};
 use crate::remotewtio::{wt_err, SharedDataChannel};
+use crate::remotewtsensor::{SensorInbox, SensorIntake, SensorOutbox};
 use crate::remotewttrack::{deliver_track_packet, SharedTrackOutgoing, TrackArrival};
 
 pub(crate) const WEBSOCKET_SCHEME: &str = "wss";
@@ -37,6 +38,7 @@ const KEYFRAME_REQUEST_TAG: u8 = 2;
 const TRACK_TAG: u8 = 3;
 // the receiver read the sender's Eos
 const END_OF_STREAM_RECEIVED_TAG: u8 = 4;
+const SENSOR_TAG: u8 = 5;
 
 const QUEUED_VIDEO_PACKETS: usize = 1;
 const RECEIVED_VIDEO_PACKETS: usize = 2;
@@ -80,6 +82,15 @@ fn tagged(tag: u8, payload: &[u8]) -> Message {
     Message::Binary(bytes)
 }
 
+#[derive(Debug, Default)]
+pub(crate) struct WsChannels {
+    pub(crate) data_channel: Option<SharedDataChannel>,
+    pub(crate) track_outgoing: Option<SharedTrackOutgoing>,
+    pub(crate) track_incoming: Option<mpsc::Sender<TrackArrival>>,
+    pub(crate) sensor_outbox: Option<Arc<SensorOutbox>>,
+    pub(crate) sensor_inbox: Option<Arc<SensorInbox>>,
+}
+
 #[derive(Debug)]
 pub struct WsLink {
     video: Option<mpsc::Sender<Vec<u8>>>,
@@ -94,12 +105,7 @@ pub struct WsLink {
 }
 
 impl WsLink {
-    pub(crate) async fn new<S>(
-        websocket: TlsWebSocket<S>,
-        data_channel: Option<&SharedDataChannel>,
-        track_outgoing: Option<&SharedTrackOutgoing>,
-        track_incoming: Option<&mpsc::Sender<TrackArrival>>,
-    ) -> Self
+    pub(crate) async fn new<S>(websocket: TlsWebSocket<S>, channels: WsChannels) -> Self
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
@@ -109,7 +115,7 @@ impl WsLink {
         let (received_video_in, received_video) = mpsc::channel(RECEIVED_VIDEO_PACKETS);
         let keyframe_requested = Arc::new(AtomicBool::new(false));
         let (end_of_stream_receipt, end_of_stream_received) = oneshot::channel();
-        let messages_in = match data_channel {
+        let messages_in = match &channels.data_channel {
             Some(channel) => Some(channel.lock().await.incoming.clone()),
             None => None,
         };
@@ -117,14 +123,16 @@ impl WsLink {
             socket_sink,
             video_out,
             requests_out,
-            data_channel.cloned(),
-            track_outgoing.cloned(),
+            channels.data_channel,
+            channels.track_outgoing,
+            channels.sensor_outbox,
         ));
         let reader = tokio::spawn(read_socket(
             socket_stream,
             received_video_in,
             messages_in,
-            track_incoming.cloned(),
+            channels.track_incoming,
+            SensorIntake::new(channels.sensor_inbox),
             keyframe_requested.clone(),
             end_of_stream_receipt,
         ));
@@ -221,6 +229,7 @@ async fn write_socket<S>(
     mut requests: mpsc::UnboundedReceiver<Message>,
     data_channel: Option<SharedDataChannel>,
     track: Option<SharedTrackOutgoing>,
+    sensors: Option<Arc<SensorOutbox>>,
 ) where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -257,6 +266,18 @@ async fn write_socket<S>(
                     continue;
                 }
             },
+            Some(outbox) = async {
+                let outbox = sensors.as_ref()?;
+                outbox.wait_for_reading().await;
+                Some(outbox)
+            }, if sensors.is_some() => {
+                for reading in outbox.take_tagged(SENSOR_TAG) {
+                    if socket.send(Message::Binary(reading)).await.is_err() {
+                        return;
+                    }
+                }
+                continue;
+            }
             body = async { track.as_mut()?.recv().await }, if track_open => match body {
                 Some(body) => tagged(TRACK_TAG, &body),
                 None => {
@@ -283,6 +304,7 @@ async fn read_socket<S>(
     video: mpsc::Sender<Vec<u8>>,
     messages: Option<mpsc::UnboundedSender<Vec<u8>>>,
     track: Option<mpsc::Sender<TrackArrival>>,
+    mut sensors: SensorIntake,
     keyframe_requested: Arc<AtomicBool>,
     end_of_stream_receipt: oneshot::Sender<()>,
 ) where
@@ -308,6 +330,11 @@ async fn read_socket<S>(
             MESSAGE_TAG if payload.len() <= MAX_MESSAGE_SIZE => {
                 if let Some(messages) = &messages {
                     let _ = messages.send(payload.to_vec());
+                }
+            }
+            SENSOR_TAG => {
+                if sensors.receive(payload).is_err() {
+                    break;
                 }
             }
             KEYFRAME_REQUEST_TAG => keyframe_requested.store(true, Ordering::Relaxed),

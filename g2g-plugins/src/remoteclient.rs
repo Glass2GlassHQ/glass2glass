@@ -26,6 +26,7 @@ use alloc::vec::Vec;
 
 use tokio::time::sleep;
 
+use g2g_core::clock::{ClockCandidate, ClockSync};
 use g2g_core::{
     AsyncElement, Caps, CapsConstraint, ConfigureOutcome, ElementMetadata, G2gError, OutputSink,
     PadTemplate, PadTemplates, PipelinePacket, PropError, PropValue, PropertySpec, Reconfigure,
@@ -228,6 +229,14 @@ impl<T: PacketSink> AsyncElement for RemoteClient<T> {
 
     fn take_bitrate(&mut self) -> Option<u32> {
         self.transport.take_bitrate()
+    }
+
+    fn provide_clock(&self) -> Option<ClockCandidate> {
+        self.transport.provide_clock()
+    }
+
+    fn set_clock_sync(&mut self, sync: ClockSync) {
+        self.transport.set_clock_sync(sync);
     }
 
     fn metadata(&self) -> ElementMetadata {

@@ -932,6 +932,27 @@ frame, since each stream is ordered on its own. Each direction closes on its
 own: a side that drops its outgoing sender finishes its half of the stream and
 still receives the peer's messages.
 
+`open_sensor_channel()` on `RemoteWtSink` returns a `SensorSender`, and on
+`RemoteWtSrc` a `SensorReceiver`, for robot readings such as joint angles where
+only the newest value matters. `send` takes a sensor number, the `Instant` the
+reading was captured and up to 1024 bytes. A reading not yet sent is replaced by
+the next one from the same sensor. Each reading is one QUIC datagram that is
+never resent, and one that arrives after a newer reading of its sensor is
+dropped. `SensorReading::pts_ns` is on the same timeline as the video pts in the
+receiving pipeline, so a reading can be matched to the frame captured with it.
+The first video frame sets the offset between the two timelines, so readings
+that arrive before it are dropped. With a sensor channel open the sink provides
+the system clock, because the runner gives a sink a clock only when some element
+provides one. quinn cannot replace a datagram it has queued, so a reading waits
+in the sender until quinn's datagram queue is empty. Every datagram starts with
+one kind byte, 0 for a video shard and 1 for a reading. A separate task reads
+them from the connection, so readings arrive while the receiving graph is
+stalled. The receiver keeps the last 256 readings for a slow reader. The channel
+runs from sink to source only, and commands to the robot use the data channel.
+With 20 ms of delay each way, 20% packet loss and a reading every 5 ms, the p99
+age of a reading on arrival was 34 ms on the sensor channel and 243 ms on the
+data channel, with `stream-per-frame` video.
+
 `open_track()` on `RemoteWtSink` returns a `RemoteWtTrackSink`, and on
 `RemoteWtSrc` a `RemoteWtTrackSrc`. They carry a second packet stream with its
 own caps on the same connection, on its own bidirectional stream, so a track
@@ -958,8 +979,8 @@ over TLS 1.3 with the same certificate, taking whichever client arrives first.
 QUIC `location` has not connected after one second, and a `wss://` location
 dials the WebSocket alone. The client pins the certificate by SHA-256 as on raw
 QUIC. One socket carries everything: each binary message is a one-byte tag
-(video, data channel message, keyframe request, track) followed by a wire packet or a
-message. The socket's reader and writer are separate tasks, so input from the
+(video, data channel message, keyframe request, track, end of stream received,
+sensor reading) followed by a wire packet, a message or a reading. The socket's reader and writer are separate tasks, so input from the
 client is read while video is being written. Both ends set `TCP_NODELAY`. There
 is no datagram or stream-per-frame mode on the socket, so `video-mode` does not
 apply. The sink keeps one video packet queued behind the one being written. A
