@@ -274,6 +274,10 @@ impl SourceLoop for AppSrc {
                 return Err(G2gError::NotConfigured);
             }
             let feed = self.feed.take().ok_or(G2gError::NotConfigured)?;
+            let keyframe = self
+                .caps
+                .as_ref()
+                .is_some_and(|(_, caps)| caps.is_raw_media());
             let mut pushed = 0u64;
             // The loop ends when the pattern stops matching: an explicit
             // `AppItem::Eos`, or `None` once every feed handle has dropped.
@@ -291,6 +295,7 @@ impl SourceLoop for AppSrc {
                     timing: FrameTiming {
                         pts_ns,
                         dts_ns: pts_ns,
+                        keyframe,
                         ..FrameTiming::default()
                     },
                     sequence: self.seq,
