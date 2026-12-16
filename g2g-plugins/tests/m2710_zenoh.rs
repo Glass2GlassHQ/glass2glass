@@ -9,8 +9,10 @@ mod collect_sink;
 use collect_sink::CollectSink;
 
 use std::net::TcpListener;
+use std::sync::Arc;
 use std::time::Duration;
 
+use g2g_core::clock::{ClockSync, MonotonicClock};
 use g2g_core::element::AsyncElement;
 use g2g_core::frame::{Frame, FrameTiming, PipelinePacket};
 use g2g_core::runtime::SourceLoop;
@@ -55,6 +57,7 @@ async fn a_sink_publishes_frames_a_source_on_another_session_emits() {
     source
         .configure_pipeline(&caps)
         .expect("configure the source");
+    source.set_clock_sync(ClockSync::new(Arc::new(MonotonicClock), 0));
 
     let mut collected = CollectSink::default();
     let receive = source.run(&mut collected);

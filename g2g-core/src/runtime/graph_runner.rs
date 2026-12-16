@@ -92,7 +92,7 @@ use crate::runtime::fanin::{select_branch_caps, DynMultiInputElement, DynSourceL
 use crate::runtime::instrument::{
     frame_stamp, journey_ring, snapshot_all, ElementProbe, FrameStamp, Probe, VisitRecorder,
 };
-use crate::runtime::join::{dynamic_join_open, join_all, select2, Either};
+use crate::runtime::join::{dynamic_join_open, join_all, join_until_error, select2, Either};
 use crate::runtime::mutate::{
     lent_sink_arm, lent_source_arm, mutation_channel, spliced_arm, GraphMutator, Growth, Handback,
     LiveEdge, LiveNode, LiveTopology, MutationRequest, MutationService, MutationSpawn, PadAdd,
@@ -2076,7 +2076,7 @@ async fn prepare_graph<'a>(
     // releasing the mutable borrow before the constraint phase borrows every
     // node. A source that offers alternatives (a camera's pixel formats) hands
     // over all of them, so the solve picks the one downstream can take.
-    let mut source_caps = probe_sources(vg, topo).await?;
+    let mut source_caps = probe_sources(vg).await?;
 
     let mut attempts = 0u32;
     let (solution, feasibility, allocation, startup_edge_proposals) = loop {
@@ -4076,22 +4076,28 @@ fn build_node_preferences(vg: &ValidatedGraph<GraphNodeRef<'_>>) -> Vec<Option<C
 // each source's produce set by node id, once every fan-out source has done the I/O its port caps need
 async fn probe_sources(
     vg: &mut ValidatedGraph<GraphNodeRef<'_>>,
-    topo: &[NodeId],
 ) -> Result<Vec<Option<CapsSet>>, G2gError> {
-    let mut source_caps: Vec<Option<CapsSet>> = (0..vg.node_count()).map(|_| None).collect();
-    for &node in topo {
-        match (vg.kind(node), vg.element_mut(node)) {
-            (NodeKind::Source, Some(GraphNodeRef::Source(src))) => {
-                source_caps[node.0 as usize] = Some(src.produced_caps().await?);
-            }
-            (NodeKind::FanoutSrc(_), Some(GraphNodeRef::FanoutSource(src))) => {
-                src.resolve_output_caps().await?;
-            }
-            (NodeKind::Source | NodeKind::FanoutSrc(_), _) => return Err(G2gError::CapsMismatch),
-            _ => {}
-        }
-    }
-    Ok(source_caps)
+    let nodes = vg
+        .elements_mut()
+        .map(
+            |(kind, element)| -> BoxFuture<'_, Result<Option<CapsSet>, G2gError>> {
+                match (kind, element) {
+                    (NodeKind::Source, Some(GraphNodeRef::Source(src))) => {
+                        Box::pin(async move { src.produced_caps().await.map(Some) })
+                    }
+                    (NodeKind::FanoutSrc(_), Some(GraphNodeRef::FanoutSource(src))) => {
+                        Box::pin(async move { src.resolve_output_caps().await.map(|_| None) })
+                    }
+                    (NodeKind::Source | NodeKind::FanoutSrc(_), _) => {
+                        Box::pin(core::future::ready(Err(G2gError::CapsMismatch)))
+                    }
+                    _ => Box::pin(core::future::ready(Ok(None))),
+                }
+            },
+        )
+        .collect();
+    // one source's caps can arrive over a connection another source opens
+    join_until_error(nodes).await
 }
 
 /// View a node's payload as a source. `None` for any other node kind.
@@ -4342,7 +4348,7 @@ pub async fn negotiate_graph_explained<'a>(
 
     // Phase 1: probe each source's produce set (async), releasing the mutable
     // borrow before the constraint phase borrows every node immutably.
-    let source_caps = probe_sources(&mut vg, &topo)
+    let source_caps = probe_sources(&mut vg)
         .await
         .map_err(NegotiateError::Setup)?;
 

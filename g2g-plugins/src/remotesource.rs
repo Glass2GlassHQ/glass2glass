@@ -94,6 +94,8 @@ pub trait PacketTransport: Default + Send + Sync + 'static {
     // what the source adds to the sender's timestamps, known from the first frame on
     fn set_timeline_offset(&self, _offset_ns: i128) {}
 
+    fn stream_ended(&self) {}
+
     /// Handle the transport-specific half of `set_property`; `None` if `name` is
     /// not one of this transport's knobs (the caller's `match` falls through).
     fn set_transport_prop(
@@ -433,6 +435,7 @@ impl<T: PacketTransport> SourceLoop for RemoteSource<T> {
                     }
                 }
             }
+            self.transport.stream_ended();
             Ok(emitted)
         })
     }

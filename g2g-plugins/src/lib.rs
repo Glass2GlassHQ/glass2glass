@@ -1555,7 +1555,11 @@ pub mod remotewstransform;
 #[cfg(feature = "webtransport")]
 pub mod datagrammessage;
 #[cfg(feature = "webtransport")]
+pub mod remotewtchannels;
+#[cfg(feature = "webtransport")]
 pub mod remotewtcommand;
+#[cfg(feature = "webtransport")]
+mod remotewtconnection;
 #[cfg(feature = "webtransport")]
 mod remotewtfec;
 #[cfg(feature = "webtransport")]

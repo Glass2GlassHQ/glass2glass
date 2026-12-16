@@ -1007,9 +1007,8 @@ async fn carry_messages(mut tx: SendStream, mut rx: RecvStream, channel: SharedD
             },
             received = reader.recv_bytes(&mut rx, MAX_MESSAGE_SIZE), if receiving => match received {
                 Ok(Some(message)) => {
-                    if incoming.send(message.to_vec()).is_err() {
-                        return;
-                    }
+                    // an application that only sends has dropped its receiver
+                    let _ = incoming.send(message.to_vec());
                 }
                 Ok(None) => receiving = false,
                 Err(error) => {

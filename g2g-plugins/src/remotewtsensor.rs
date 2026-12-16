@@ -32,12 +32,18 @@ pub struct SensorReading {
 }
 
 #[derive(Debug)]
-struct CapturedReading {
-    captured_at: Instant,
-    bytes: Vec<u8>,
+enum CaptureTime {
+    At(Instant),
+    Pts(u64),
 }
 
 #[derive(Debug)]
+struct CapturedReading {
+    captured: CaptureTime,
+    bytes: Vec<u8>,
+}
+
+#[derive(Debug, Default)]
 pub(crate) struct SensorOutbox {
     clock_sync: watch::Sender<Option<ClockSync>>,
     unsent: NewestUnsent<CapturedReading>,
@@ -70,9 +76,14 @@ impl DatagramOutbox for SensorOutbox {
             .into_iter()
             .filter_map(|unsent| {
                 let reading = &unsent.message;
-                let age_ns = u64::try_from(reading.captured_at.elapsed().as_nanos()).ok()?;
-                // a reading captured before the pipeline started has no pts
-                let pts_ns = running_ns.checked_sub(age_ns)?;
+                let pts_ns = match reading.captured {
+                    CaptureTime::Pts(pts_ns) => pts_ns,
+                    // a reading captured before the pipeline started has no pts
+                    CaptureTime::At(captured_at) => {
+                        let age_ns = u64::try_from(captured_at.elapsed().as_nanos()).ok()?;
+                        running_ns.checked_sub(age_ns)?
+                    }
+                };
                 let mut tagged = unsent.tagged_header(tag, PTS_LEN + reading.bytes.len());
                 tagged.extend_from_slice(&pts_ns.to_le_bytes());
                 tagged.extend_from_slice(&reading.bytes);
@@ -94,27 +105,36 @@ impl SensorSender {
         captured_at: Instant,
         bytes: &[u8],
     ) -> Result<(), DatagramMessageTooLong> {
+        self.replace(sensor, CaptureTime::At(captured_at), bytes)
+    }
+
+    pub(crate) fn send_at_pts(
+        &self,
+        sensor: u16,
+        pts_ns: u64,
+        bytes: &[u8],
+    ) -> Result<(), DatagramMessageTooLong> {
+        self.replace(sensor, CaptureTime::Pts(pts_ns), bytes)
+    }
+
+    fn replace(
+        &self,
+        sensor: u16,
+        captured: CaptureTime,
+        bytes: &[u8],
+    ) -> Result<(), DatagramMessageTooLong> {
         check_message_len(bytes)?;
-        self.outbox.unsent.replace(
-            sensor,
-            CapturedReading {
-                captured_at,
-                bytes: bytes.to_vec(),
-            },
-        );
+        let bytes = bytes.to_vec();
+        self.outbox
+            .unsent
+            .replace(sensor, CapturedReading { captured, bytes });
         Ok(())
     }
 }
 
-pub(crate) fn sensor_sender() -> (SensorSender, Arc<SensorOutbox>) {
-    let outbox = Arc::new(SensorOutbox {
-        clock_sync: watch::Sender::new(None),
-        unsent: NewestUnsent::default(),
-    });
-    let sender = SensorSender {
-        outbox: outbox.clone(),
-    };
-    (sender, outbox)
+pub(crate) fn sensor_sender(outbox: &Arc<SensorOutbox>) -> SensorSender {
+    let outbox = outbox.clone();
+    SensorSender { outbox }
 }
 
 #[derive(Debug)]
@@ -122,6 +142,15 @@ pub(crate) struct SensorInbox {
     // None until the first video frame sets it
     timeline_offset_ns: Mutex<Option<i128>>,
     readings: broadcast::Sender<SensorReading>,
+}
+
+impl Default for SensorInbox {
+    fn default() -> Self {
+        Self {
+            timeline_offset_ns: Mutex::new(None),
+            readings: broadcast::Sender::new(KEPT_READINGS),
+        }
+    }
 }
 
 impl SensorInbox {
@@ -148,13 +177,9 @@ impl SensorReceiver {
     }
 }
 
-pub(crate) fn sensor_receiver() -> (SensorReceiver, Arc<SensorInbox>) {
-    let (sender, readings) = broadcast::channel(KEPT_READINGS);
-    let inbox = SensorInbox {
-        timeline_offset_ns: Mutex::new(None),
-        readings: sender,
-    };
-    (SensorReceiver { readings }, Arc::new(inbox))
+pub(crate) fn sensor_receiver(inbox: &SensorInbox) -> SensorReceiver {
+    let readings = inbox.readings.subscribe();
+    SensorReceiver { readings }
 }
 
 #[derive(Debug)]
@@ -217,7 +242,8 @@ mod tests {
     }
 
     fn started(now: Duration) -> (SensorSender, Arc<SensorOutbox>) {
-        let (sender, outbox) = sensor_sender();
+        let outbox = Arc::new(SensorOutbox::default());
+        let sender = sensor_sender(&outbox);
         let clock = Arc::new(FixedClock(now.as_nanos() as u64));
         outbox.set_clock_sync(ClockSync::new(clock, 0));
         (sender, outbox)
@@ -236,7 +262,8 @@ mod tests {
             sender.send(IMU, Instant::now(), &[value]).unwrap();
         }
         sender.send(ENCODER, Instant::now(), &[7]).unwrap();
-        let (mut receiver, inbox) = sensor_receiver();
+        let inbox = Arc::new(SensorInbox::default());
+        let mut receiver = sensor_receiver(&inbox);
         inbox.set_timeline_offset(0);
         let mut intake = SensorIntake::new(Some(inbox));
         for tagged in outbox.take_tagged(TAG) {
@@ -258,7 +285,8 @@ mod tests {
             sender.send(IMU, Instant::now(), &[value]).unwrap();
             sent.extend(outbox.take_tagged(TAG));
         }
-        let (mut receiver, inbox) = sensor_receiver();
+        let inbox = Arc::new(SensorInbox::default());
+        let mut receiver = sensor_receiver(&inbox);
         inbox.set_timeline_offset(0);
         let mut intake = SensorIntake::new(Some(inbox));
         for tagged in sent.iter().rev() {
@@ -270,7 +298,8 @@ mod tests {
     #[test]
     fn readings_from_before_the_first_video_frame_are_dropped() {
         let (sender, outbox) = started(Duration::from_secs(10));
-        let (mut receiver, inbox) = sensor_receiver();
+        let inbox = Arc::new(SensorInbox::default());
+        let mut receiver = sensor_receiver(&inbox);
         let mut intake = SensorIntake::new(Some(inbox.clone()));
         for value in [1u8, 2] {
             sender.send(IMU, Instant::now(), &[value]).unwrap();
@@ -293,7 +322,8 @@ mod tests {
     #[test]
     fn a_slow_reader_loses_the_oldest_readings() {
         let (sender, outbox) = started(Duration::from_secs(10));
-        let (mut receiver, inbox) = sensor_receiver();
+        let inbox = Arc::new(SensorInbox::default());
+        let mut receiver = sensor_receiver(&inbox);
         inbox.set_timeline_offset(0);
         let mut intake = SensorIntake::new(Some(inbox));
         let sent = KEPT_READINGS as u32 + 10;

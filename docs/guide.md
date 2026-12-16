@@ -271,6 +271,27 @@ repeated at a fixed rate, `open_sensor_channel()` for readings, and
 `open_data_channel()` for one-time messages that must arrive, such as a stop. A
 lost command or reading is not resent, and each reading has a pts that matches
 the video.
+
+In a launch line, give `remotewtsink` or `remotewtsrc` a `connection-name` and
+join it with `remotewtcommandsink` / `remotewtcommandsrc`, `remotewtsensorsink` /
+`remotewtsensorsrc`, `remotewtdatasink` / `remotewtdatasrc`, and
+`remotewttracksink` / `remotewttracksrc` for audio. These two lines bridge zenoh
+commands and IMU readings beside the video:
+
+```sh
+# robot
+g2g-launch v4l2src ! videoconvert ! ffmpegenc \
+    ! remotewtsink mode=listener location=quic://0.0.0.0:4433 certificate=cert.pem private-key=key.pem passphrase=SECRET connection-name=robot \
+  zenohsrc key-expr=robot/imu ! remotewtsensorsink connection-name=robot sensor=1 \
+  remotewtcommandsrc connection-name=robot command-id=1 ! zenohsink key-expr=robot/cmd_vel
+
+# operator
+g2g-launch remotewtsrc mode=caller location=quic://ROBOT:4433 server-certificate-hashes=HASH passphrase=SECRET connection-name=operator \
+    ! h264parse ! ffmpegdec ! autovideosink \
+  remotewtsensorsrc connection-name=operator sensor=1 ! zenohsink key-expr=operator/imu \
+  zenohsrc key-expr=operator/cmd_vel ! remotewtcommandsink connection-name=operator command-id=1
+```
+
 [Channel design](../design/transports.md#webtransport-carrier)
 
 On one machine, `ipcpipelinesink` / `ipcpipelinesrc` run part of a graph in a

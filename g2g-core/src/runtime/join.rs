@@ -213,6 +213,29 @@ impl<'a, T: Unpin> Future for JoinAll<'a, T> {
     }
 }
 
+pub(crate) async fn join_until_error<T: Unpin, E>(
+    futures: Vec<BoxFuture<'_, Result<T, E>>>,
+) -> Result<Vec<T>, E> {
+    let mut outputs: Vec<Option<T>> = futures.iter().map(|_| None).collect();
+    let mut arms = ArmSet::new(futures);
+    core::future::poll_fn(|cx| {
+        let mut error = None;
+        arms.poll_woken(cx, |index, output| match output {
+            Ok(output) => outputs[index] = Some(output),
+            Err(failed) => error = Some(failed),
+        });
+        if let Some(error) = error {
+            return Poll::Ready(Err(error));
+        }
+        if arms.all_done() {
+            return Poll::Ready(Ok(()));
+        }
+        Poll::Pending
+    })
+    .await?;
+    Ok(outputs.into_iter().flatten().collect())
+}
+
 /// Like [`JoinAll`], but the arm set can grow *while the join is running*: new
 /// boxed futures arriving on a control channel are folded into the poll set on
 /// the fly. This is the no-spawn primitive behind runtime request pads:
@@ -480,8 +503,6 @@ impl<A: Future, B: Future> Future for Select2<A, B> {
 mod tests {
     use super::*;
     use crate::runtime::channel::bounded;
-    // Only the std-gated BoxFuture tests below construct a `Box`.
-    #[cfg(feature = "std")]
     use alloc::boxed::Box;
     use core::future::ready;
     use core::task::Waker;
@@ -556,6 +577,33 @@ mod tests {
                 return v;
             }
         }
+    }
+
+    #[test]
+    fn join_until_error_reaches_the_arm_a_pending_one_waits_on() {
+        let (tx, rx) = bounded::<u32>(1);
+        let waits: BoxFuture<'_, Result<u32, ()>> = Box::pin(async { rx.recv().await.ok_or(()) });
+        let sends: BoxFuture<'_, Result<u32, ()>> =
+            Box::pin(async { tx.try_send(5).map(|_| 6).map_err(|_| ()) });
+        let mut join = core::pin::pin!(join_until_error(alloc::vec![waits, sends]));
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut polled = join.as_mut().poll(&mut cx);
+        if polled.is_pending() {
+            polled = join.as_mut().poll(&mut cx);
+        }
+        assert_eq!(polled, Poll::Ready(Ok(alloc::vec![5, 6])));
+    }
+
+    #[test]
+    fn join_until_error_returns_an_error_while_another_arm_is_pending() {
+        let (_tx, rx) = bounded::<u32>(1);
+        let waits: BoxFuture<'_, Result<u32, &str>> =
+            Box::pin(async { rx.recv().await.ok_or("closed") });
+        let fails: BoxFuture<'_, Result<u32, &str>> = Box::pin(ready(Err("no camera")));
+        assert_eq!(
+            poll_once(join_until_error(alloc::vec![waits, fails])),
+            Poll::Ready(Err("no camera"))
+        );
     }
 
     #[cfg(feature = "std")]

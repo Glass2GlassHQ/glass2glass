@@ -13,6 +13,7 @@ use core::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 use zenoh::Wait;
 
+use g2g_core::clock::ClockSync;
 use g2g_core::frame::Frame;
 use g2g_core::log::{short_type_name, LogName, LogSource, Target};
 use g2g_core::runtime::SourceLoop;
@@ -34,6 +35,7 @@ pub struct ZenohSrc {
     message_limit: u64,
     received: u64,
     configured: bool,
+    clock_sync: Option<ClockSync>,
     log_name: LogName,
 }
 
@@ -84,6 +86,7 @@ impl ZenohSrc {
             message_limit: u64::MAX,
             received: 0,
             configured: false,
+            clock_sync: None,
             log_name: LogName::default(),
         }
     }
@@ -122,6 +125,7 @@ impl ZenohSrc {
         opened
             .await
             .map_err(|_| G2gError::Network(NetworkFailure::Stream))??;
+        let sync = self.clock_sync.clone().ok_or(G2gError::NotConfigured)?;
         while self.received < self.message_limit {
             let payload = arrivals
                 .recv()
@@ -130,6 +134,7 @@ impl ZenohSrc {
             let frame = Frame::from_system_bytes(
                 payload,
                 FrameTiming {
+                    pts_ns: sync.now_ns().saturating_sub(sync.base_time()),
                     arrival_ns: g2g_core::metrics::monotonic_ns(),
                     ..FrameTiming::default()
                 },
@@ -187,6 +192,10 @@ impl SourceLoop for ZenohSrc {
 
     fn latency(&self) -> LatencyReport {
         LatencyReport::live(0, None)
+    }
+
+    fn set_clock_sync(&mut self, sync: ClockSync) {
+        self.clock_sync = Some(sync);
     }
 
     fn set_instance_name(&mut self, name: String) {

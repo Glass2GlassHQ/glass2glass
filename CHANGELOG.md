@@ -6,6 +6,7 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M2745: `remotewtcommandsink`, `remotewtsensorsink`, `remotewtdatasink`, `remotewttracksink` and their sources join a `remotewtsink` or `remotewtsrc` connection from a launch line by `connection-name`.
 - `appsrc` marks raw frames as keyframes, so `remotewtsink` over a WebSocket no longer drops all its video after one full queue.
 - M2744: `nvdec max-display-delay` defaults to 0, so a picture is shown as soon as it decodes.
 - M2743: `RemoteWtSrc::open_operator_command_channel` sends commands to `RemoteWtSink` where a newer command replaces an unsent one, and commands sent while disconnected are dropped.

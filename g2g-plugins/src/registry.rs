@@ -3299,6 +3299,14 @@ pub static FEATURE_GATED_ELEMENTS: &[FeatureGatedElement] = &{
         "remotewtsrc" => "webtransport";
         "remotewtsink" => "webtransport";
         "remotewttransform" => "webtransport";
+        "remotewttracksink" => "webtransport";
+        "remotewttracksrc" => "webtransport";
+        "remotewtdatasink" => "webtransport";
+        "remotewtdatasrc" => "webtransport";
+        "remotewtsensorsink" => "webtransport";
+        "remotewtsensorsrc" => "webtransport";
+        "remotewtcommandsink" => "webtransport";
+        "remotewtcommandsrc" => "webtransport";
         "moqtsink" => "moqt";
         "moqtsrc" => "moqt";
         "moqtsessionsrc" => "moqt";
@@ -4060,6 +4068,52 @@ fn register_feature_gated(reg: &mut Registry) {
         "remotewttransform",
         || Box::new(RemoteWtTransform::new("https://127.0.0.1:9604")),
     ));
+    #[cfg(feature = "webtransport")]
+    {
+        use crate::remotewtchannels::{RemoteWtChannelSink, RemoteWtChannelSrc};
+        use crate::remotewttrack::{RemoteWtTrackSink, RemoteWtTrackSrc};
+        let raw_bytes = Caps::ByteStream {
+            encoding: ByteStreamEncoding::Raw,
+        };
+        let opus = Caps::Audio {
+            format: g2g_core::AudioFormat::Opus,
+            channels: 2,
+            sample_rate: 48_000,
+            channel_layout: g2g_core::ChannelLayout::UNSPECIFIED,
+        };
+        reg.register_launch(LaunchFactory::of::<RemoteWtTrackSink>(
+            "remotewttracksink",
+            || Box::new(RemoteWtTrackSink::default()),
+        ));
+        reg.register_source(SourceFactory::new("remotewttracksrc", opus, || {
+            Box::new(RemoteWtTrackSrc::default())
+        }));
+        reg.register_launch(LaunchFactory::of::<RemoteWtChannelSink>(
+            "remotewtdatasink",
+            || Box::new(RemoteWtChannelSink::messages()),
+        ));
+        reg.register_source(SourceFactory::new(
+            "remotewtdatasrc",
+            raw_bytes.clone(),
+            || Box::new(RemoteWtChannelSrc::messages()),
+        ));
+        reg.register_launch(LaunchFactory::of::<RemoteWtChannelSink>(
+            "remotewtsensorsink",
+            || Box::new(RemoteWtChannelSink::readings()),
+        ));
+        reg.register_source(SourceFactory::new(
+            "remotewtsensorsrc",
+            raw_bytes.clone(),
+            || Box::new(RemoteWtChannelSrc::readings()),
+        ));
+        reg.register_launch(LaunchFactory::of::<RemoteWtChannelSink>(
+            "remotewtcommandsink",
+            || Box::new(RemoteWtChannelSink::commands()),
+        ));
+        reg.register_source(SourceFactory::new("remotewtcommandsrc", raw_bytes, || {
+            Box::new(RemoteWtChannelSrc::commands())
+        }));
+    }
     // MoQ Transport publisher (M902) and subscriber (M903): fMP4 in, MOQT groups
     // and objects out to an IETF relay over the same WebTransport carrier, and
     // back the other way.

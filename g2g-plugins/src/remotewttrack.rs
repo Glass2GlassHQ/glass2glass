@@ -9,7 +9,7 @@ use alloc::vec::Vec;
 
 use std::net::{Ipv4Addr, SocketAddr, TcpListener as StdTcpListener};
 
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{mpsc, watch, Mutex};
 
 use g2g_core::wire::encode_packet;
 use g2g_core::{
@@ -22,6 +22,9 @@ use crate::remoteclient::{PacketSink, RemoteClient};
 use crate::remotesource::{PacketTransport, RemoteSource};
 use crate::remotewire::leading_caps;
 use crate::remotewire::map_wire;
+use crate::remotewtconnection::{
+    Connection, ConnectionEnd, JoinedConnection, CONNECTION_NAME, JOINED_CONNECTION_PROP,
+};
 
 pub(crate) const MAIN_STREAM: u8 = 0;
 pub(crate) const TRACK_STREAM: u8 = 1;
@@ -53,22 +56,31 @@ fn queue_track_frame<T>(queue: &mpsc::Sender<T>, frame: T) -> Result<(), G2gErro
 
 pub type RemoteWtTrackSink = RemoteClient<TrackClient>;
 
-pub(crate) fn track_sink() -> (RemoteWtTrackSink, SharedTrackOutgoing) {
+pub(crate) fn track_queue() -> (mpsc::Sender<Vec<u8>>, SharedTrackOutgoing) {
     let (outgoing, transport) = mpsc::channel(QUEUED_TRACK_PACKETS);
-    let sink = RemoteClient::from_transport(TrackClient { outgoing });
-    (sink, Arc::new(Mutex::new(transport)))
+    (outgoing, Arc::new(Mutex::new(transport)))
 }
 
-#[derive(Debug)]
+impl Default for RemoteWtTrackSink {
+    fn default() -> Self {
+        RemoteClient::from_transport(TrackClient::default())
+    }
+}
+
+pub(crate) fn track_sink(joined: JoinedConnection<mpsc::Sender<Vec<u8>>>) -> RemoteWtTrackSink {
+    RemoteClient::from_transport(TrackClient { joined })
+}
+
+#[derive(Debug, Default)]
 pub struct TrackClient {
-    outgoing: mpsc::Sender<Vec<u8>>,
+    joined: JoinedConnection<mpsc::Sender<Vec<u8>>>,
 }
 
 impl PacketSink for TrackClient {
     const NAME: &'static str = "Remote WebTransport track sink";
     const DESCRIPTION: &'static str =
-        "Sends a second packet stream on the connection of a RemoteWtSink";
-    const PROPERTIES: &'static [PropertySpec] = &[];
+        "Sends a second packet stream, such as audio, on the connection of a remotewtsink";
+    const PROPERTIES: &'static [PropertySpec] = &[JOINED_CONNECTION_PROP];
 }
 
 impl PacketClient for TrackClient {
@@ -83,10 +95,16 @@ impl PacketClient for TrackClient {
     fn send<'a>(&'a mut self, packet: &'a PipelinePacket) -> TransportFuture<'a, ()> {
         Box::pin(async move {
             let body = encode_packet(packet).map_err(map_wire)?;
+            let mut ended = self.joined.ended()?;
+            let outgoing = self.joined.channel()?;
             if matches!(packet, PipelinePacket::DataFrame(_)) {
-                return queue_track_frame(&self.outgoing, body);
+                return queue_track_frame(outgoing, body);
             }
-            self.outgoing.send(body).await.map_err(|_| track_closed())
+            tokio::select! {
+                sent = outgoing.send(body) => sent.map_err(|_| track_closed()),
+                // nothing empties the queue once the connection closed
+                _ = ended.wait_for(|ended| *ended) => Ok(()),
+            }
         })
     }
 
@@ -97,31 +115,42 @@ impl PacketClient for TrackClient {
     }
 
     fn configure_connect(&mut self, _eager: bool) -> Result<(), G2gError> {
-        Ok(())
+        self.joined.check_end(Some(ConnectionEnd::VideoSender))
     }
 
     fn set_transport_prop(
         &mut self,
-        _name: &str,
-        _value: &PropValue,
+        name: &str,
+        value: &PropValue,
     ) -> Option<Result<(), PropError>> {
-        None
+        (name == CONNECTION_NAME).then(|| self.joined.join(value, Connection::claim_outgoing_track))
     }
 
-    fn get_transport_prop(&self, _name: &str) -> Option<PropValue> {
-        None
+    fn get_transport_prop(&self, name: &str) -> Option<PropValue> {
+        (name == CONNECTION_NAME).then(|| self.joined.name())
     }
 }
 
 pub type RemoteWtTrackSrc = RemoteSource<TrackTransport>;
 
-pub(crate) fn track_source() -> (RemoteWtTrackSrc, mpsc::Sender<TrackArrival>) {
+impl Default for RemoteWtTrackSrc {
+    fn default() -> Self {
+        // the track has no socket of its own, it arrives on the RemoteWtSrc connection
+        RemoteSource::new(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)))
+    }
+}
+
+pub(crate) fn track_receiver() -> (mpsc::Receiver<TrackArrival>, mpsc::Sender<TrackArrival>) {
     let (incoming, receiver) = mpsc::channel(RECEIVED_TRACK_PACKETS);
-    // the track has no socket of its own, it arrives on the RemoteWtSrc connection
-    let mut source: RemoteWtTrackSrc =
-        RemoteSource::new(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)));
-    source.transport_mut().incoming = Some(receiver);
-    (source, incoming)
+    (receiver, incoming)
+}
+
+pub(crate) fn track_source(
+    joined: JoinedConnection<Option<mpsc::Receiver<TrackArrival>>>,
+) -> RemoteWtTrackSrc {
+    let mut source = RemoteWtTrackSrc::default();
+    source.transport_mut().joined = joined;
+    source
 }
 
 #[derive(Debug)]
@@ -245,45 +274,64 @@ impl JitterQueue {
 }
 
 #[derive(Debug)]
-pub struct TrackConnection {
+struct TrackArrivals {
     incoming: mpsc::Receiver<TrackArrival>,
+    ended: watch::Receiver<bool>,
+}
+
+impl TrackArrivals {
+    async fn next(&mut self) -> Option<TrackArrival> {
+        tokio::select! {
+            biased;
+            arrival = self.incoming.recv() => arrival,
+            _ = self.ended.wait_for(|ended| *ended) => None,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct TrackConnection {
+    arrivals: TrackArrivals,
     jitter: JitterQueue,
 }
 
 #[derive(Debug)]
 pub struct TrackListener {
-    incoming: Option<mpsc::Receiver<TrackArrival>>,
+    arrivals: Option<TrackArrivals>,
     latency_ns: u64,
 }
 
 #[derive(Debug)]
 pub struct TrackTransport {
-    incoming: Option<mpsc::Receiver<TrackArrival>>,
+    joined: JoinedConnection<Option<mpsc::Receiver<TrackArrival>>>,
     latency_ns: u64,
 }
 
 impl Default for TrackTransport {
     fn default() -> Self {
         Self {
-            incoming: None,
+            joined: JoinedConnection::default(),
             latency_ns: DEFAULT_LATENCY_MS * NANOS_PER_MILLISECOND,
         }
     }
 }
 
-static TRACK_SOURCE_PROPERTIES: &[PropertySpec] = &[PropertySpec::new(
-    "latency",
-    PropKind::Uint,
-    "milliseconds a frame may arrive after the fastest recent one before it is dropped",
-)
-.with_default("200")];
+static TRACK_SOURCE_PROPERTIES: &[PropertySpec] = &[
+    JOINED_CONNECTION_PROP,
+    PropertySpec::new(
+        "latency",
+        PropKind::Uint,
+        "milliseconds a frame may arrive after the fastest recent one before it is dropped",
+    )
+    .with_default("200"),
+];
 
 impl PacketTransport for TrackTransport {
     type Conn = TrackConnection;
     type Listener = TrackListener;
     const NAME: &'static str = "Remote WebTransport track source";
     const DESCRIPTION: &'static str =
-        "Receives the second packet stream on the connection of a RemoteWtSrc";
+        "Receives the second packet stream, such as audio, on the connection of a remotewtsrc";
     const PROPERTIES: &'static [PropertySpec] = TRACK_SOURCE_PROPERTIES;
 
     fn listen(
@@ -292,8 +340,11 @@ impl PacketTransport for TrackTransport {
         _adopt: Option<StdTcpListener>,
     ) -> TransportFuture<'_, Self::Listener> {
         Box::pin(async move {
+            self.joined.check_end(Some(ConnectionEnd::VideoReceiver))?;
+            let ended = self.joined.ended()?;
+            let incoming = self.joined.channel()?.take();
             Ok(TrackListener {
-                incoming: self.incoming.take(),
+                arrivals: incoming.map(|incoming| TrackArrivals { incoming, ended }),
                 latency_ns: self.latency_ns,
             })
         })
@@ -308,10 +359,10 @@ impl PacketTransport for TrackTransport {
         listener: &'a mut Self::Listener,
     ) -> TransportFuture<'a, (Self::Conn, Caps)> {
         Box::pin(async move {
-            let mut incoming = listener.incoming.take().ok_or(G2gError::NotConfigured)?;
-            let caps = leading_caps(incoming.recv().await.map(|arrival| arrival.packet))?;
+            let mut arrivals = listener.arrivals.take().ok_or(G2gError::NotConfigured)?;
+            let caps = leading_caps(arrivals.next().await.map(|arrival| arrival.packet))?;
             let jitter = JitterQueue::new(listener.latency_ns);
-            Ok((TrackConnection { incoming, jitter }, caps))
+            Ok((TrackConnection { arrivals, jitter }, caps))
         })
     }
 
@@ -322,7 +373,7 @@ impl PacketTransport for TrackTransport {
                     return Ok(Some(packet));
                 }
                 let Some(release_ns) = conn.jitter.next_release_ns() else {
-                    match conn.incoming.recv().await {
+                    match conn.arrivals.next().await {
                         Some(arrival) => conn.jitter.push(arrival),
                         None => return Ok(None),
                     }
@@ -330,7 +381,7 @@ impl PacketTransport for TrackTransport {
                 };
                 let wait_ns = release_ns.saturating_sub(g2g_core::metrics::monotonic_ns());
                 tokio::select! {
-                    arrival = conn.incoming.recv() => match arrival {
+                    arrival = conn.arrivals.next() => match arrival {
                         Some(arrival) => conn.jitter.push(arrival),
                         // packets already held still play out before the end
                         None => tokio::time::sleep(core::time::Duration::from_nanos(wait_ns)).await,
@@ -346,6 +397,10 @@ impl PacketTransport for TrackTransport {
         name: &str,
         value: &PropValue,
     ) -> Option<Result<(), PropError>> {
+        if name == CONNECTION_NAME {
+            let claim = |connection: &mut Connection| connection.claim_incoming_track().map(Some);
+            return Some(self.joined.join(value, claim));
+        }
         if name != "latency" {
             return None;
         }
@@ -359,7 +414,11 @@ impl PacketTransport for TrackTransport {
     }
 
     fn get_transport_prop(&self, name: &str) -> Option<PropValue> {
-        (name == "latency").then_some(PropValue::Uint(self.latency_ns / NANOS_PER_MILLISECOND))
+        match name {
+            CONNECTION_NAME => Some(self.joined.name()),
+            "latency" => Some(PropValue::Uint(self.latency_ns / NANOS_PER_MILLISECOND)),
+            _ => None,
+        }
     }
 }
 

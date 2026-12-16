@@ -985,6 +985,28 @@ follow drift between the two clocks, and new caps restart it for a sender
 whose pts start over. `RemoteWtTrackSrc` discovers its caps from the track's
 first packet and ends on the track's `Eos` or when the connection closes.
 
+In a launch line the channels and the track are separate elements, because
+commands flow opposite to the video and one element with pads for both would
+have to be a source and a sink. Each one joins a connection by the
+`connection-name` set on the `remotewtsink` or `remotewtsrc` of the same process:
+
+| Elements | Joins | Carries |
+| :--- | :--- | :--- |
+| `remotewttracksink` / `remotewttracksrc` | `remotewtsink` / `remotewtsrc` | the track |
+| `remotewtsensorsink` / `remotewtsensorsrc` | `remotewtsink` / `remotewtsrc` | readings of one `sensor` number |
+| `remotewtcommandsink` / `remotewtcommandsrc` | `remotewtsrc` / `remotewtsink` | commands of one `command-id` |
+| `remotewtdatasink` / `remotewtdatasrc` | either | data channel messages |
+
+A frame is one message. A reading keeps the pts of the frame it came in, and
+`remotewtsensorsrc` emits it with the matching video pts. Commands and data
+channel messages are stamped with their arrival time. Several sensor or command
+elements can join one connection. A second track, data sink or data source on
+the same name is refused when the line is parsed. A missing name, a name no video
+element has, or the wrong end of the connection stops the graph at startup with a
+logged error. Every source ends when the video does. The graph runner probes the
+caps of all sources at the same time, since `remotewttracksrc` gets its caps over
+the connection `remotewtsrc` opens.
+
 A network that blocks UDP gets a WebSocket fallback. `RemoteWtSink
 mode=listener` also binds TCP on the same port number and accepts a WebSocket
 over TLS 1.3 with the same certificate, taking whichever client arrives first.

@@ -50,14 +50,12 @@ use core::time::Duration;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use tokio::sync::Mutex;
-
 use g2g_core::clock::{ClockCandidate, ClockPriority, ClockSync, MonotonicClock};
 use g2g_core::{
     AsyncElement, G2gError, PipelinePacket, PropError, PropKind, PropValue, PropertySpec,
 };
 
-use crate::datachannel::{data_channel, DataChannelEnds};
+use crate::datachannel::DataChannelEnds;
 use crate::packetclient::PacketClient;
 use crate::packetclient::TransportFuture;
 use crate::remotecertificate::{
@@ -65,13 +63,15 @@ use crate::remotecertificate::{
 };
 use crate::remoteclient::{PacketSink, RemoteClient};
 use crate::remotepassphrase::{self, Passphrase};
-use crate::remotewtcommand::{operator_command_receiver, OperatorCommandReceiver};
+use crate::remotewtcommand::OperatorCommandReceiver;
+use crate::remotewtconnection::{
+    ConnectionEnd, JoinedConnection, OwnedConnection, CONNECTION_NAME, CONNECTION_NAME_PROP,
+};
 use crate::remotewtio::{
-    self, Connected, ConnectionChannels, Listeners, QuicMode, SelfSignedCertificate, VideoSettings,
-    WtStream,
+    self, Connected, Listeners, QuicMode, SelfSignedCertificate, VideoSettings, WtStream,
 };
 use crate::remotewtrate::BitrateLimits;
-use crate::remotewtsensor::{sensor_sender, SensorSender};
+use crate::remotewtsensor::SensorSender;
 use crate::remotewttrack::{track_sink, RemoteWtTrackSink};
 use crate::remotewtvideo::{set_video_mode, VideoMode};
 use crate::remotewtws::WsLink;
@@ -122,27 +122,25 @@ impl RemoteWtSink {
     }
 
     pub fn open_data_channel(&mut self) -> DataChannelEnds {
-        let (application, transport) = data_channel();
-        self.transport_mut().channels.data_channel = Some(Arc::new(Mutex::new(transport)));
-        application
+        self.transport_mut()
+            .connection
+            .lock()
+            .open_data_channel(None)
     }
 
     pub fn open_sensor_channel(&mut self) -> SensorSender {
-        let (sender, outbox) = sensor_sender();
-        self.transport_mut().channels.sensor_outbox = Some(outbox);
-        sender
+        self.transport_mut().connection.lock().sensor_sender()
     }
 
     pub fn open_operator_command_channel(&mut self) -> OperatorCommandReceiver {
-        let (receiver, inbox) = operator_command_receiver();
-        self.transport_mut().channels.command_inbox = Some(inbox);
-        receiver
+        self.transport_mut().connection.lock().command_receiver()
     }
 
     pub fn open_track(&mut self) -> RemoteWtTrackSink {
-        let (sink, outgoing) = track_sink();
-        self.transport_mut().channels.track_outgoing = Some(outgoing);
-        sink
+        let connection = &self.transport_mut().connection;
+        let track = connection.lock().claim_outgoing_track();
+        let track = track.expect("a connection carries one track");
+        track_sink(JoinedConnection::to(connection, track))
     }
 
     pub fn with_video_mode(mut self, mode: VideoMode) -> Self {
@@ -175,7 +173,7 @@ pub struct WtClient {
     min_bitrate: u64,
     /// Opened lazily on the first send (the QUIC / CONNECT handshake is async).
     stream: Option<WtStream>,
-    channels: ConnectionChannels,
+    connection: OwnedConnection,
     passphrase: Option<Passphrase>,
 }
 
@@ -197,7 +195,7 @@ impl WtClient {
             max_bitrate: 0,
             min_bitrate: DEFAULT_MIN_BITRATE,
             stream: None,
-            channels: ConnectionChannels::default(),
+            connection: OwnedConnection::new(ConnectionEnd::VideoSender),
             passphrase: None,
         }
     }
@@ -271,6 +269,7 @@ impl WtClient {
                 return Some(Ok(()));
             }
             "mode" => return Some(remotewtio::set_mode(&mut self.mode, value)),
+            CONNECTION_NAME => return Some(self.connection.set_name(value)),
             "passphrase" => {
                 return remotepassphrase::set_passphrase(&mut self.passphrase, name, value)
             }
@@ -305,6 +304,7 @@ impl WtClient {
             "mode" => Some(PropValue::Str(self.mode.name().to_string())),
             "certificate" => Some(PropValue::Str(self.cert.clone())),
             "private-key" => Some(PropValue::Str(self.key.clone())),
+            CONNECTION_NAME => Some(self.connection.name()),
             _ => remotepassphrase::get_passphrase(&self.passphrase, name),
         }
     }
@@ -375,6 +375,7 @@ impl PacketSink for WtClient {
             "bits per second the adaptive target never drops below",
         )
         .with_default("500000"),
+        CONNECTION_NAME_PROP,
         remotepassphrase::PASSPHRASE_PROP,
     ];
 }
@@ -406,10 +407,11 @@ impl PacketClient for WtClient {
                     .await?
                 }
             };
+            let channels = self.connection.lock().channels_to_carry();
             let session = match connected {
                 Connected::Quic(session) => *session,
                 Connected::WebSocket(websocket) => {
-                    let link = WsLink::new(*websocket, self.channels.clone()).await;
+                    let link = WsLink::new(*websocket, channels).await;
                     self.stream = Some(WtStream::WebSocket(link));
                     return Ok(());
                 }
@@ -425,7 +427,7 @@ impl PacketClient for WtClient {
                     max_bps: self.max_bitrate,
                 }),
             };
-            let stream = remotewtio::open_stream(session, settings, &self.channels).await?;
+            let stream = remotewtio::open_stream(session, settings, &channels).await?;
             self.stream = Some(WtStream::Quic(Box::new(stream)));
             Ok(())
         })
@@ -454,24 +456,28 @@ impl PacketClient for WtClient {
 
     fn provide_clock(&self) -> Option<ClockCandidate> {
         // the runner gives sinks a clock only when an element provides one, and readings need the one the camera stamps with
-        self.channels
+        self.connection
+            .lock()
+            .channels
             .sensor_outbox
             .as_ref()
             .map(|_| ClockCandidate::new(ClockPriority::SystemFallback, Arc::new(MonotonicClock)))
     }
 
     fn set_clock_sync(&mut self, sync: ClockSync) {
-        if let Some(outbox) = &self.channels.sensor_outbox {
+        if let Some(outbox) = &self.connection.lock().channels.sensor_outbox {
             outbox.set_clock_sync(sync);
         }
     }
 
     fn close(&mut self) -> TransportFuture<'_, ()> {
         Box::pin(async move {
-            match self.stream.as_mut() {
+            let finished = match self.stream.as_mut() {
                 Some(stream) => stream.finish().await,
                 None => Ok(()),
-            }
+            };
+            self.connection.lock().end();
+            finished
         })
     }
 

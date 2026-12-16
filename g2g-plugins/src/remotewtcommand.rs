@@ -63,12 +63,11 @@ impl OperatorCommandSender {
     }
 }
 
-pub(crate) fn operator_command_sender() -> (OperatorCommandSender, Arc<OperatorCommandOutbox>) {
-    let outbox = Arc::new(OperatorCommandOutbox::default());
-    let sender = OperatorCommandSender {
-        outbox: outbox.clone(),
-    };
-    (sender, outbox)
+pub(crate) fn operator_command_sender(
+    outbox: &Arc<OperatorCommandOutbox>,
+) -> OperatorCommandSender {
+    let outbox = outbox.clone();
+    OperatorCommandSender { outbox }
 }
 
 #[derive(Debug, Default)]
@@ -83,7 +82,7 @@ struct ArrivedCommand {
     bytes: Vec<u8>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub(crate) struct OperatorCommandInbox {
     newest: watch::Sender<NewestCommands>,
 }
@@ -119,13 +118,11 @@ impl OperatorCommandReceiver {
     }
 }
 
-pub(crate) fn operator_command_receiver() -> (OperatorCommandReceiver, Arc<OperatorCommandInbox>) {
-    let (sender, newest) = watch::channel(NewestCommands::default());
-    let receiver = OperatorCommandReceiver {
-        newest,
+pub(crate) fn operator_command_receiver(inbox: &OperatorCommandInbox) -> OperatorCommandReceiver {
+    OperatorCommandReceiver {
+        newest: inbox.newest.subscribe(),
         last_read_arrival: 0,
-    };
-    (receiver, Arc::new(OperatorCommandInbox { newest: sender }))
+    }
 }
 
 #[derive(Debug)]
@@ -189,8 +186,10 @@ mod tests {
 
     #[test]
     fn a_robot_that_was_busy_gets_only_the_newest_command_of_each_id() {
-        let (sender, outbox) = operator_command_sender();
-        let (mut receiver, inbox) = operator_command_receiver();
+        let outbox = Arc::new(OperatorCommandOutbox::default());
+        let sender = operator_command_sender(&outbox);
+        let inbox = Arc::new(OperatorCommandInbox::default());
+        let mut receiver = operator_command_receiver(&inbox);
         let mut intake = OperatorCommandIntake::new(Some(inbox.clone()));
         for (command_id, value) in [(WHEELS, 1), (ARM, 7), (WHEELS, 2)] {
             sender.send(command_id, &[value]).unwrap();
@@ -209,13 +208,15 @@ mod tests {
 
     #[test]
     fn a_command_that_arrives_after_a_newer_one_is_dropped() {
-        let (sender, outbox) = operator_command_sender();
+        let outbox = Arc::new(OperatorCommandOutbox::default());
+        let sender = operator_command_sender(&outbox);
         let mut sent = Vec::new();
         for value in [1u8, 2] {
             sender.send(WHEELS, &[value]).unwrap();
             sent.extend(outbox.take_tagged(TAG));
         }
-        let (mut receiver, inbox) = operator_command_receiver();
+        let inbox = Arc::new(OperatorCommandInbox::default());
+        let mut receiver = operator_command_receiver(&inbox);
         let mut intake = OperatorCommandIntake::new(Some(inbox.clone()));
         intake.receive(&sent[1][1..]).unwrap();
         assert_eq!(block_on(receiver.recv()), command(WHEELS, 2));
@@ -227,9 +228,11 @@ mod tests {
 
     #[test]
     fn a_restarted_operator_counts_from_zero_and_is_still_read() {
-        let (mut receiver, inbox) = operator_command_receiver();
+        let inbox = Arc::new(OperatorCommandInbox::default());
+        let mut receiver = operator_command_receiver(&inbox);
         for (connection, commands) in [(1u8, 3u8), (2, 1)] {
-            let (sender, outbox) = operator_command_sender();
+            let outbox = Arc::new(OperatorCommandOutbox::default());
+            let sender = operator_command_sender(&outbox);
             let mut intake = OperatorCommandIntake::new(Some(inbox.clone()));
             for _ in 0..commands {
                 sender.send(WHEELS, &[connection]).unwrap();

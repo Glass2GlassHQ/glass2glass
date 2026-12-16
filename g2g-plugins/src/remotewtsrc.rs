@@ -41,9 +41,6 @@ use alloc::vec::Vec;
 use core::time::Duration;
 
 use std::net::{SocketAddr, TcpListener as StdTcpListener};
-use std::sync::Arc;
-
-use tokio::sync::Mutex;
 
 use web_transport_quinn::quinn::Endpoint;
 
@@ -52,7 +49,7 @@ use g2g_core::runtime::SourceLoop;
 use g2g_core::{Caps, PipelinePacket, PropError, PropKind, PropValue, PropertySpec};
 
 use crate::abortondrop::AbortOnDrop;
-use crate::datachannel::{data_channel, DataChannelEnds};
+use crate::datachannel::DataChannelEnds;
 use crate::packetclient::TransportFuture;
 use crate::remotecertificate::{
     accept_with_passphrase, load_certificate, CERTIFICATE_PROP, CERT_HASHES_PROP, PRIVATE_KEY_PROP,
@@ -60,12 +57,15 @@ use crate::remotecertificate::{
 use crate::remotepassphrase::{self, Passphrase};
 use crate::remotesource::{PacketTransport, RemoteSource};
 use crate::remotewire::leading_caps;
-use crate::remotewtcommand::{operator_command_sender, OperatorCommandSender};
+use crate::remotewtcommand::OperatorCommandSender;
+use crate::remotewtconnection::{
+    ConnectionEnd, JoinedConnection, OwnedConnection, CONNECTION_NAME, CONNECTION_NAME_PROP,
+};
 use crate::remotewtio::{
     self, set_congestion, Connected, ConnectionChannels, QuicMode, QuicStream, VideoSettings,
     WtStream, CONGESTION_PROP,
 };
-use crate::remotewtsensor::{sensor_receiver, SensorReceiver};
+use crate::remotewtsensor::SensorReceiver;
 use crate::remotewttrack::{track_source, RemoteWtTrackSrc};
 use crate::remotewtvideo::VideoMode;
 use crate::remotewtws::WsLink;
@@ -104,13 +104,13 @@ impl RemoteWtSrc {
         self
     }
 
-    fn channels_before_listening(&mut self) -> &mut ConnectionChannels {
+    fn connection_before_listening(&mut self) -> &OwnedConnection {
         let transport = self.transport_mut();
         assert!(
             !transport.listened,
             "channels and tracks open before the source listens"
         );
-        &mut transport.channels
+        &transport.connection
     }
 
     pub fn open_data_channel(&mut self) -> DataChannelEnds {
@@ -122,29 +122,24 @@ impl RemoteWtSrc {
     }
 
     fn open_channel(&mut self, greeting: Option<Vec<u8>>) -> DataChannelEnds {
-        let channels = self.channels_before_listening();
-        let (application, mut transport_ends) = data_channel();
-        transport_ends.greeting = greeting;
-        channels.data_channel = Some(Arc::new(Mutex::new(transport_ends)));
-        application
+        self.connection_before_listening()
+            .lock()
+            .open_data_channel(greeting)
     }
 
     pub fn open_sensor_channel(&mut self) -> SensorReceiver {
-        let (receiver, inbox) = sensor_receiver();
-        self.channels_before_listening().sensor_inbox = Some(inbox);
-        receiver
+        self.connection_before_listening().lock().sensor_receiver()
     }
 
     pub fn open_operator_command_channel(&mut self) -> OperatorCommandSender {
-        let (sender, outbox) = operator_command_sender();
-        self.channels_before_listening().command_outbox = Some(outbox);
-        sender
+        self.connection_before_listening().lock().command_sender()
     }
 
     pub fn open_track(&mut self) -> RemoteWtTrackSrc {
-        let (source, incoming) = track_source();
-        self.channels_before_listening().track_incoming = Some(incoming);
-        source
+        let connection = self.connection_before_listening();
+        let track = connection.lock().claim_incoming_track();
+        let track = track.expect("a connection carries one track");
+        track_source(JoinedConnection::to(connection, Some(track)))
     }
 
     pub fn with_certificate(mut self, cert: impl Into<String>, key: impl Into<String>) -> Self {
@@ -168,7 +163,7 @@ pub struct WtTransport {
     /// The `congestion-control` nick applied to accepted connections.
     congestion: String,
     frame_timeout_ms: u64,
-    channels: ConnectionChannels,
+    connection: OwnedConnection,
     listened: bool,
     passphrase: Option<Passphrase>,
 }
@@ -184,7 +179,7 @@ impl Default for WtTransport {
             key: String::new(),
             congestion: "default".to_string(),
             frame_timeout_ms: 0,
-            channels: ConnectionChannels::default(),
+            connection: OwnedConnection::new(ConnectionEnd::VideoReceiver),
             listened: false,
             passphrase: None,
         }
@@ -261,6 +256,7 @@ impl PacketTransport for WtTransport {
             "milliseconds a missing datagram frame is waited for before it is skipped and a keyframe requested (0 = one frame period of the caps)",
         )
         .with_default("0"),
+        CONNECTION_NAME_PROP,
         remotepassphrase::PASSPHRASE_PROP,
     ];
 
@@ -290,7 +286,7 @@ impl PacketTransport for WtTransport {
             Ok(WtListener {
                 kind,
                 frame_timeout_ms: self.frame_timeout_ms,
-                channels: self.channels.clone(),
+                channels: self.connection.lock().channels_to_carry(),
             })
         })
     }
@@ -407,9 +403,13 @@ impl PacketTransport for WtTransport {
     }
 
     fn set_timeline_offset(&self, offset_ns: i128) {
-        if let Some(inbox) = &self.channels.sensor_inbox {
+        if let Some(inbox) = &self.connection.lock().channels.sensor_inbox {
             inbox.set_timeline_offset(offset_ns);
         }
+    }
+
+    fn stream_ended(&self) {
+        self.connection.lock().end();
     }
 
     fn set_transport_prop(
@@ -420,6 +420,7 @@ impl PacketTransport for WtTransport {
         match name {
             "congestion-control" => return Some(set_congestion(&mut self.congestion, value)),
             "mode" => return Some(remotewtio::set_mode(&mut self.mode, value)),
+            CONNECTION_NAME => return Some(self.connection.set_name(value)),
             "frame-timeout" => {
                 return Some(match value.as_uint() {
                     Some(milliseconds) => {
@@ -457,6 +458,7 @@ impl PacketTransport for WtTransport {
             "private-key" => Some(PropValue::Str(self.key.clone())),
             "congestion-control" => Some(PropValue::Str(self.congestion.clone())),
             "mode" => Some(PropValue::Str(self.mode.name().to_string())),
+            CONNECTION_NAME => Some(self.connection.name()),
             "frame-timeout" => Some(PropValue::Uint(self.frame_timeout_ms)),
             "location" => Some(PropValue::Str(self.location.clone())),
             "fallback-location" => Some(PropValue::Str(self.fallback_location.clone())),
