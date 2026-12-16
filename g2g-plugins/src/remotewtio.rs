@@ -29,9 +29,11 @@
 //! source and accepted by the sink.
 //!
 //! A sensor channel (`open_sensor_channel` on the sink and source) carries each
-//! reading in one datagram that is never resent. Every datagram starts with one
-//! kind byte, video shard or sensor reading, and a task of its own sorts them, so
-//! readings arrive while the receiving graph is stalled.
+//! reading in one datagram that is never resent, and an operator command channel
+//! (`open_operator_command_channel`) carries commands the other way the same way.
+//! Every datagram starts with one kind byte, video shard, sensor reading or
+//! command, and a separate task sorts them, so readings and commands arrive while
+//! the receiving graph is stalled.
 //!
 //! Every bidirectional stream the sender opens starts with one kind byte: 0 for
 //! the main packet stream, 1 for the track `open_track` adds, a second
@@ -77,6 +79,7 @@ use g2g_core::{
 
 use crate::abortondrop::AbortOnDrop;
 use crate::datachannel::{DataChannelTransportEnds, MAX_MESSAGE_SIZE};
+use crate::datagrammessage::DatagramOutbox;
 use crate::remotecertificate::{
     check_key, client_tls, parse_cert_hashes, parse_certificate, passphrase_refused,
     receive_key_message, send_key_message,
@@ -85,6 +88,7 @@ use crate::remotepassphrase::{Passphrase, KEY_LEN, PASSPHRASE_ACCEPTED};
 use crate::remotewire::{
     send_frame_bytes, send_framed, FramedRead, END_OF_STREAM_RECEIPT_TIMEOUT, MAX_WIRE_BODY,
 };
+use crate::remotewtcommand::{OperatorCommandInbox, OperatorCommandIntake, OperatorCommandOutbox};
 use crate::remotewtfec::{shard_frame, PathCounts, PathLoss, ShardAssembly, VIDEO_DATAGRAM};
 use crate::remotewtrate::{BitrateAdaptation, BitrateLimits, PathSample};
 use crate::remotewtsensor::{SensorInbox, SensorIntake, SensorOutbox};
@@ -375,12 +379,35 @@ impl ReceiveOrdering {
 // as many full datagrams as quinn's 1.25 MB receive buffer holds
 const RECEIVED_SHARDS: usize = 1024;
 const SENSOR_DATAGRAM: u8 = 1;
+const COMMAND_DATAGRAM: u8 = 2;
 const MALFORMED_DATAGRAM: u32 = 1;
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ConnectionChannels {
+    pub(crate) data_channel: Option<SharedDataChannel>,
+    pub(crate) track_outgoing: Option<SharedTrackOutgoing>,
+    pub(crate) track_incoming: Option<mpsc::Sender<TrackArrival>>,
+    pub(crate) sensor_outbox: Option<Arc<SensorOutbox>>,
+    pub(crate) sensor_inbox: Option<Arc<SensorInbox>>,
+    pub(crate) command_outbox: Option<Arc<OperatorCommandOutbox>>,
+    pub(crate) command_inbox: Option<Arc<OperatorCommandInbox>>,
+}
+
+impl ConnectionChannels {
+    pub(crate) fn sensor_intake(&self) -> SensorIntake {
+        SensorIntake::new(self.sensor_inbox.clone())
+    }
+
+    pub(crate) fn command_intake(&self) -> OperatorCommandIntake {
+        OperatorCommandIntake::new(self.command_inbox.clone())
+    }
+}
 
 fn sort_datagrams(
     session: &Session,
     video: broadcast::Sender<Bytes>,
     mut sensors: SensorIntake,
+    mut commands: OperatorCommandIntake,
 ) -> AbortOnDrop {
     let session = session.clone();
     AbortOnDrop(tokio::spawn(async move {
@@ -392,6 +419,7 @@ fn sort_datagrams(
                     true
                 }
                 Some((&SENSOR_DATAGRAM, reading)) => sensors.receive(reading).is_ok(),
+                Some((&COMMAND_DATAGRAM, command)) => commands.receive(command).is_ok(),
                 _ => false,
             };
             if !well_formed {
@@ -413,15 +441,28 @@ impl QuicStream {
         rx: RecvStream,
         settings: VideoSettings,
         mut channel_tasks: Vec<AbortOnDrop>,
-        sensors: Option<Arc<SensorInbox>>,
+        channels: &ConnectionChannels,
     ) -> Self {
         let empty_queue_space = session.datagram_send_buffer_space();
         let (shards_in, video_datagrams) = broadcast::channel(RECEIVED_SHARDS);
         channel_tasks.push(sort_datagrams(
             &session,
             shards_in,
-            SensorIntake::new(sensors),
+            channels.sensor_intake(),
+            channels.command_intake(),
         ));
+        channel_tasks.extend(
+            channels
+                .sensor_outbox
+                .clone()
+                .map(|outbox| send_newest_messages(&session, outbox, SENSOR_DATAGRAM)),
+        );
+        channel_tasks.extend(
+            channels
+                .command_outbox
+                .clone()
+                .map(|outbox| send_newest_messages(&session, outbox, COMMAND_DATAGRAM)),
+        );
         Self {
             session,
             tx,
@@ -781,49 +822,57 @@ pub(crate) struct VideoSettings {
 pub(crate) async fn open_stream(
     session: Session,
     settings: VideoSettings,
-    data_channel: Option<&SharedDataChannel>,
-    track: Option<&SharedTrackOutgoing>,
-    sensors: Option<&Arc<SensorOutbox>>,
+    channels: &ConnectionChannels,
 ) -> Result<QuicStream, G2gError> {
     // `Session::max_datagram_size` panics on a peer that refused datagram
     // support, so the configured mode is checked once here rather than per frame.
     if settings.mode == VideoMode::Datagrams && Connection::max_datagram_size(&session).is_none() {
         return Err(G2gError::NotConfigured);
     }
-    let mut channel_tasks: Vec<AbortOnDrop> = data_channel
+    let mut channel_tasks: Vec<AbortOnDrop> = channels
+        .data_channel
+        .as_ref()
         .map(|channel| accept_data_channel(&session, channel.clone()))
         .into_iter()
         .collect();
     let (mut tx, rx) = session.open_bi().await.map_err(wt_err)?;
     tx.write_all(&[MAIN_STREAM]).await.map_err(wt_err)?;
-    channel_tasks.extend(track.map(|outgoing| send_track(&session, outgoing.clone())));
-    channel_tasks.extend(sensors.map(|outbox| send_readings(&session, outbox.clone())));
+    channel_tasks.extend(
+        channels
+            .track_outgoing
+            .as_ref()
+            .map(|outgoing| send_track(&session, outgoing.clone())),
+    );
     Ok(QuicStream::new(
         session,
         tx,
         rx,
         settings,
         channel_tasks,
-        None,
+        channels,
     ))
 }
 
-fn send_readings(session: &Session, outbox: Arc<SensorOutbox>) -> AbortOnDrop {
+fn send_newest_messages(
+    session: &Session,
+    outbox: Arc<impl DatagramOutbox>,
+    kind: u8,
+) -> AbortOnDrop {
     const BUSY_LINK_POLL: Duration = Duration::from_millis(1);
     let session = session.clone();
     let empty_queue_space = session.datagram_send_buffer_space();
     AbortOnDrop(tokio::spawn(async move {
         loop {
-            outbox.wait_for_reading().await;
-            // quinn cannot replace a queued datagram, so a reading waits where a newer one still can
+            outbox.wait_for_unsent().await;
+            // quinn cannot replace a queued datagram, so a message waits where a newer one still can
             while session.datagram_send_buffer_space() < empty_queue_space {
                 tokio::time::sleep(BUSY_LINK_POLL).await;
             }
-            for reading in outbox.take_tagged(SENSOR_DATAGRAM) {
-                if let Err(error) = session.send_datagram(reading.into()) {
+            for message in outbox.take_tagged(kind) {
+                if let Err(error) = session.send_datagram(message.into()) {
                     g2g_warn!(
                         Target::category("remotewt"),
-                        "sensor readings stop, a datagram failed: {error}"
+                        "messages of datagram kind {kind} stop, a datagram failed: {error}"
                     );
                     return;
                 }

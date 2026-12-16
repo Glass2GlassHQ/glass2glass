@@ -268,7 +268,9 @@ sets the QUIC congestion controller. `G2G_DEBUG=remotewt:debug` logs each new
 bitrate target. `--sensor-interval-ms N` on the robot sends a clock reading over
 the sensor channel and the data channel every N ms, and the operator prints how
 old the readings are on arrival. Those ages subtract the robot's clock from the
-operator's, so run both sides on one machine. To test a slow link without root, run both sides in a user
+operator's, so run both sides on one machine. `--command-channel newest-wins` on
+the operator sends the commands over the operator command channel instead of the
+data channel. To test a slow link without root, run both sides in a user
 network namespace with `lo` shaped by netem:
 
 ```sh

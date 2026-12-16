@@ -6,6 +6,7 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M2743: `RemoteWtSrc::open_operator_command_channel` sends commands to `RemoteWtSink` where a newer command replaces an unsent one, and commands sent while disconnected are dropped.
 - M2742: `RemoteWtSink::open_sensor_channel` sends timestamped sensor readings to `RemoteWtSrc` where a newer reading replaces an unsent one, and the wire version is 9, so both ends need the same release.
 - M2741: `audiotestsrc samplesperbuffer` sets the samples in each buffer.
 - M2740: `Media::ImageSequence` plays DPX, TIFF, EXR and BMP frame files in g2g-player with an optional sound file cut at the last frame, through `multifilesrc list=` with time seeking.

@@ -17,7 +17,8 @@ use g2g_core::{
     AsyncElement, Caps, CapsConstraint, CapsSet, ConfigureOutcome, FrameTiming, G2gError,
     OutputSink, PipelinePacket,
 };
-use g2g_plugins::remotewtsensor::{SensorReading, SensorSender, MAX_READING_LEN};
+use g2g_plugins::datagrammessage::MAX_DATAGRAM_MESSAGE_LEN;
+use g2g_plugins::remotewtsensor::{SensorReading, SensorSender};
 use g2g_plugins::remotewtsink::RemoteWtSink;
 use g2g_plugins::remotewtsrc::RemoteWtSrc;
 use g2g_plugins::remotewtvideo::VideoMode;
@@ -211,7 +212,7 @@ async fn send_one_reading(
 async fn a_reading_gets_the_pts_of_the_frame_captured_with_it(scheme: &str) {
     // the two clocks are read a few microseconds apart
     const CLOCK_READ_SLACK_NS: u64 = 1_000_000;
-    let bytes = [0x5A; MAX_READING_LEN];
+    let bytes = [0x5A; MAX_DATAGRAM_MESSAGE_LEN];
     let received = send_one_reading(scheme, VideoMode::Stream, false, &bytes).await;
     assert_eq!(received.reading.sensor, IMU);
     assert_eq!(received.reading.bytes, bytes);

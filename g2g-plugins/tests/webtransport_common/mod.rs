@@ -8,6 +8,7 @@ use core::future::Future;
 use core::pin::Pin;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use g2g_core::frame::Frame;
 use g2g_core::runtime::SourceLoop;
@@ -15,6 +16,7 @@ use g2g_core::{
     AsyncElement, Caps, CapsConstraint, CapsSet, ConfigureOutcome, Dim, FrameTiming, G2gError,
     OutputSink, PipelineClock, PipelinePacket, PushOutcome, Rate, RawVideoFormat,
 };
+use g2g_plugins::remotewtsink::RemoteWtSink;
 
 // ---------------------------------------------------------------- test scaffold
 
@@ -202,4 +204,20 @@ impl Drop for TestCert {
 pub(crate) fn write_file(path: &Path, bytes: &[u8]) {
     let mut f = std::fs::File::create(path).expect("create pem");
     f.write_all(bytes).expect("write pem");
+}
+
+pub(crate) async fn bind_when_free(location: &str, tls: &TestCert) -> RemoteWtSink {
+    const PORT_FREE_TIMEOUT: Duration = Duration::from_secs(5);
+    const PORT_POLL_INTERVAL: Duration = Duration::from_millis(50);
+    let deadline = tokio::time::Instant::now() + PORT_FREE_TIMEOUT;
+    loop {
+        let mut sink = RemoteWtSink::new(location).with_listener(tls.cert(), tls.key());
+        match sink.listen() {
+            Ok(_) => return sink,
+            Err(e) if tokio::time::Instant::now() >= deadline => {
+                panic!("{location} stays taken: {e:?}")
+            }
+            Err(_) => tokio::time::sleep(PORT_POLL_INTERVAL).await,
+        }
+    }
 }

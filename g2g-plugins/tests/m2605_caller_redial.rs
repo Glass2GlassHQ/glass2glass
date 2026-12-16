@@ -15,13 +15,11 @@ use g2g_plugins::remotewtsrc::RemoteWtSrc;
 mod webtransport_common;
 
 use webtransport_common::{
-    test_caps, test_frame, CollectSink, NullOut, TestCert, ZeroClock, FRAME_LEN,
+    bind_when_free, test_caps, test_frame, CollectSink, NullOut, TestCert, ZeroClock, FRAME_LEN,
 };
 
 const FRAMES_PER_HOST: u8 = 3;
 const SESSION_TIMEOUT: Duration = Duration::from_secs(30);
-const PORT_FREE_TIMEOUT: Duration = Duration::from_secs(5);
-const PORT_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const GREETING: &[u8] = b"token";
 const QUEUED_WHILE_DISCONNECTED: &[u8] = b"click while the host was gone";
 const AFTER_RECONNECT: &[u8] = b"click on the new host";
@@ -29,20 +27,6 @@ const AFTER_RECONNECT: &[u8] = b"click on the new host";
 const CLOSE_NOTICED: Duration = Duration::from_millis(300);
 // the second host binds later, so the client queues while it redials
 const SECOND_HOST_DELAY: Duration = Duration::from_millis(1500);
-
-async fn bind_when_free(location: &str, tls: &TestCert) -> RemoteWtSink {
-    let deadline = tokio::time::Instant::now() + PORT_FREE_TIMEOUT;
-    loop {
-        let mut sink = RemoteWtSink::new(location).with_listener(tls.cert(), tls.key());
-        match sink.listen() {
-            Ok(_) => return sink,
-            Err(e) if tokio::time::Instant::now() >= deadline => {
-                panic!("{location} stays taken: {e:?}")
-            }
-            Err(_) => tokio::time::sleep(PORT_POLL_INTERVAL).await,
-        }
-    }
-}
 
 async fn send_frames(host: &mut RemoteWtSink, first: u8) {
     let mut null = NullOut;

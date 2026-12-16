@@ -20,6 +20,7 @@ use g2g_core::{
 };
 use g2g_plugins::clock::WallClock;
 use g2g_plugins::registry::default_registry;
+use g2g_plugins::remotewtcommand::{OperatorCommandReceiver, OperatorCommandSender};
 use g2g_plugins::remotewtio::generate_certificate;
 use g2g_plugins::remotewtsensor::{SensorReceiver, SensorSender};
 use g2g_plugins::remotewtsink::RemoteWtSink;
@@ -29,6 +30,7 @@ use g2g_plugins::timestampburn::{decode, luma_samples, monotonic_ns, TimestampBu
 const LINK_CAPACITY: usize = 2;
 const STAMP_LEN: usize = 8;
 const STAMP_SENSOR: u16 = 0;
+const STAMP_COMMAND: u16 = 0;
 
 fn usage() -> ! {
     eprintln!(
@@ -36,7 +38,7 @@ fn usage() -> ! {
          [--encode CHAIN] [--video-mode stream|stream-per-frame|datagrams] [--max-bitrate BPS] [--min-bitrate BPS] \
          [--congestion-control default|low-latency|throughput] [--sensor-interval-ms N]\n  \
          g2g-control-latency operator --connect quic://HOST:PORT --cert-hash HEX [--decode CHAIN] \
-         [--frames N] [--interval-ms N] [--warmup N]"
+         [--frames N] [--interval-ms N] [--warmup N] [--command-channel data|newest-wins]"
     );
     std::process::exit(2)
 }
@@ -60,6 +62,7 @@ struct OperatorArgs {
     frames: u64,
     interval: Duration,
     warmup: u64,
+    newest_wins_commands: bool,
 }
 
 fn flag_values(argv: impl Iterator<Item = String>) -> Vec<(String, String)> {
@@ -116,6 +119,7 @@ fn operator_args(argv: impl Iterator<Item = String>) -> OperatorArgs {
         interval: Duration::from_millis(100),
         // the first commands land while the decoder opens, which takes 100 to 300 ms on NVDEC
         warmup: 5,
+        newest_wins_commands: false,
     };
     for (flag, value) in flag_values(argv) {
         match flag.as_str() {
@@ -124,6 +128,13 @@ fn operator_args(argv: impl Iterator<Item = String>) -> OperatorArgs {
             "--decode" => args.decode = value,
             "--frames" => args.frames = value.parse().unwrap_or_else(|_| usage()),
             "--warmup" => args.warmup = value.parse().unwrap_or_else(|_| usage()),
+            "--command-channel" => {
+                args.newest_wins_commands = match value.as_str() {
+                    "data" => false,
+                    "newest-wins" => true,
+                    _ => usage(),
+                }
+            }
             "--interval-ms" => {
                 args.interval = Duration::from_millis(value.parse().unwrap_or_else(|_| usage()))
             }
@@ -140,14 +151,19 @@ fn operator_args(argv: impl Iterator<Item = String>) -> OperatorArgs {
 
 async fn echo_stamps(
     mut incoming: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
+    mut commands: OperatorCommandReceiver,
     stamp: Arc<AtomicU64>,
 ) -> Result<(), String> {
-    while let Some(message) = incoming.recv().await {
+    loop {
+        let message = tokio::select! {
+            Some(message) = incoming.recv() => message,
+            Some(command) = commands.recv() => command.bytes,
+            else => return Ok(()),
+        };
         let bytes = <[u8; STAMP_LEN]>::try_from(message.as_slice())
             .map_err(|_| format!("a stamp is {STAMP_LEN} bytes, got {}", message.len()))?;
         stamp.store(u64::from_le_bytes(bytes), Ordering::Relaxed);
     }
-    Ok(())
 }
 
 // the same stamp goes over both channels, so the operator compares them under one loss pattern
@@ -196,6 +212,7 @@ async fn run_robot(args: RobotArgs) -> Result<(), String> {
     )
     .map_err(|error| format!("congestion-control: {error:?}"))?;
     let channel = sink.open_data_channel();
+    let commands = sink.open_operator_command_channel();
     let sensors = sink.open_sensor_channel();
     let address = sink.listen().map_err(|error| format!("{error:?}"))?;
     eprintln!("g2g-control-latency robot: listening on {address}");
@@ -221,7 +238,7 @@ async fn run_robot(args: RobotArgs) -> Result<(), String> {
     let run = RunBuilder::new(graph, &clock, LINK_CAPACITY).run();
     tokio::select! {
         run = run => run.map(drop).map_err(|error| format!("{error:?}")),
-        echoed = echo_stamps(channel.incoming, stamp) => echoed,
+        echoed = echo_stamps(channel.incoming, commands, stamp) => echoed,
         sent = send_readings(args.sensor_interval, sensors, channel.outgoing) => sent,
     }
 }
@@ -304,19 +321,36 @@ impl AsyncElement for StampReader {
     }
 }
 
+enum StampSender {
+    DataChannel(tokio::sync::mpsc::UnboundedSender<Vec<u8>>),
+    NewestWins(OperatorCommandSender),
+}
+
+impl StampSender {
+    fn send(&self, stamp: u64) -> Result<(), String> {
+        let bytes = stamp.to_le_bytes();
+        match self {
+            Self::DataChannel(outgoing) => outgoing
+                .send(bytes.to_vec())
+                .map_err(|error| error.to_string()),
+            Self::NewestWins(commands) => commands
+                .send(STAMP_COMMAND, &bytes)
+                .map_err(|error| error.to_string()),
+        }
+    }
+}
+
 async fn send_stamps(
-    outgoing: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+    sender: StampSender,
     interval: Duration,
     sent_stamps: Arc<Mutex<HashSet<u64>>>,
-) {
+) -> Result<core::convert::Infallible, String> {
     let mut ticks = tokio::time::interval(interval);
     loop {
         ticks.tick().await;
         let stamp = monotonic_ns();
         sent_stamps.lock().expect("stamp set").insert(stamp);
-        if outgoing.send(stamp.to_le_bytes().to_vec()).is_err() {
-            return;
-        }
+        sender.send(stamp)?;
     }
 }
 
@@ -361,6 +395,12 @@ async fn run_operator(args: OperatorArgs) -> Result<(), String> {
         .with_caller(args.connect, args.cert_hash)
         .with_frame_limit(args.frames);
     let channel = source.open_data_channel();
+    let commands = source.open_operator_command_channel();
+    let stamp_sender = if args.newest_wins_commands {
+        StampSender::NewestWins(commands)
+    } else {
+        StampSender::DataChannel(channel.outgoing)
+    };
     let sensors = source.open_sensor_channel();
     let sensor_ages = LatencyHistogram::new();
     let data_channel_ages = LatencyHistogram::new();
@@ -383,7 +423,7 @@ async fn run_operator(args: OperatorArgs) -> Result<(), String> {
     let run = RunBuilder::new(graph, &clock, LINK_CAPACITY).run();
     tokio::select! {
         run = run => run.map_err(|error| format!("{error:?}"))?,
-        () = send_stamps(channel.outgoing, args.interval, sent_stamps) => return Err(String::from("the data channel closed")),
+        sent = send_stamps(stamp_sender, args.interval, sent_stamps) => return sent.map(|never| match never {}),
         never = record_readings(sensors, channel.incoming, &sensor_ages, &data_channel_ages) => never,
     };
     let latency = histogram.snapshot();

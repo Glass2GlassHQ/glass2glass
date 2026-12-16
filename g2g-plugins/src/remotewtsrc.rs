@@ -43,7 +43,7 @@ use core::time::Duration;
 use std::net::{SocketAddr, TcpListener as StdTcpListener};
 use std::sync::Arc;
 
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::Mutex;
 
 use web_transport_quinn::quinn::Endpoint;
 
@@ -60,14 +60,15 @@ use crate::remotecertificate::{
 use crate::remotepassphrase::{self, Passphrase};
 use crate::remotesource::{PacketTransport, RemoteSource};
 use crate::remotewire::leading_caps;
+use crate::remotewtcommand::{operator_command_sender, OperatorCommandSender};
 use crate::remotewtio::{
-    self, set_congestion, Connected, QuicMode, QuicStream, SharedDataChannel, VideoSettings,
+    self, set_congestion, Connected, ConnectionChannels, QuicMode, QuicStream, VideoSettings,
     WtStream, CONGESTION_PROP,
 };
-use crate::remotewtsensor::{sensor_receiver, SensorInbox, SensorReceiver};
-use crate::remotewttrack::{track_source, RemoteWtTrackSrc, TrackArrival};
+use crate::remotewtsensor::{sensor_receiver, SensorReceiver};
+use crate::remotewttrack::{track_source, RemoteWtTrackSrc};
 use crate::remotewtvideo::VideoMode;
-use crate::remotewtws::{WsChannels, WsLink};
+use crate::remotewtws::WsLink;
 
 /// WebTransport `RemoteWtSrc`: a length-framed [`g2g_core::wire`] stream over one
 /// bidirectional WebTransport stream, from a [`RemoteWtSink`](crate::remotewtsink)
@@ -103,6 +104,15 @@ impl RemoteWtSrc {
         self
     }
 
+    fn channels_before_listening(&mut self) -> &mut ConnectionChannels {
+        let transport = self.transport_mut();
+        assert!(
+            !transport.listened,
+            "channels and tracks open before the source listens"
+        );
+        &mut transport.channels
+    }
+
     pub fn open_data_channel(&mut self) -> DataChannelEnds {
         self.open_channel(None)
     }
@@ -112,36 +122,28 @@ impl RemoteWtSrc {
     }
 
     fn open_channel(&mut self, greeting: Option<Vec<u8>>) -> DataChannelEnds {
-        let transport = self.transport_mut();
-        assert!(
-            !transport.listened,
-            "the data channel opens before the source listens"
-        );
+        let channels = self.channels_before_listening();
         let (application, mut transport_ends) = data_channel();
         transport_ends.greeting = greeting;
-        transport.data_channel = Some(Arc::new(Mutex::new(transport_ends)));
+        channels.data_channel = Some(Arc::new(Mutex::new(transport_ends)));
         application
     }
 
     pub fn open_sensor_channel(&mut self) -> SensorReceiver {
-        let transport = self.transport_mut();
-        assert!(
-            !transport.listened,
-            "the sensor channel opens before the source listens"
-        );
         let (receiver, inbox) = sensor_receiver();
-        transport.sensors = Some(inbox);
+        self.channels_before_listening().sensor_inbox = Some(inbox);
         receiver
     }
 
+    pub fn open_operator_command_channel(&mut self) -> OperatorCommandSender {
+        let (sender, outbox) = operator_command_sender();
+        self.channels_before_listening().command_outbox = Some(outbox);
+        sender
+    }
+
     pub fn open_track(&mut self) -> RemoteWtTrackSrc {
-        let transport = self.transport_mut();
-        assert!(
-            !transport.listened,
-            "the track opens before the source listens"
-        );
         let (source, incoming) = track_source();
-        transport.track = Some(incoming);
+        self.channels_before_listening().track_incoming = Some(incoming);
         source
     }
 
@@ -166,9 +168,7 @@ pub struct WtTransport {
     /// The `congestion-control` nick applied to accepted connections.
     congestion: String,
     frame_timeout_ms: u64,
-    data_channel: Option<SharedDataChannel>,
-    track: Option<mpsc::Sender<TrackArrival>>,
-    sensors: Option<Arc<SensorInbox>>,
+    channels: ConnectionChannels,
     listened: bool,
     passphrase: Option<Passphrase>,
 }
@@ -184,9 +184,7 @@ impl Default for WtTransport {
             key: String::new(),
             congestion: "default".to_string(),
             frame_timeout_ms: 0,
-            data_channel: None,
-            track: None,
-            sensors: None,
+            channels: ConnectionChannels::default(),
             listened: false,
             passphrase: None,
         }
@@ -197,9 +195,7 @@ impl Default for WtTransport {
 pub struct WtListener {
     kind: ListenerKind,
     frame_timeout_ms: u64,
-    data_channel: Option<SharedDataChannel>,
-    track: Option<mpsc::Sender<TrackArrival>>,
-    sensors: Option<Arc<SensorInbox>>,
+    channels: ConnectionChannels,
 }
 
 #[derive(Debug)]
@@ -294,9 +290,7 @@ impl PacketTransport for WtTransport {
             Ok(WtListener {
                 kind,
                 frame_timeout_ms: self.frame_timeout_ms,
-                data_channel: self.data_channel.clone(),
-                track: self.track.clone(),
-                sensors: self.sensors.clone(),
+                channels: self.channels.clone(),
             })
         })
     }
@@ -344,32 +338,29 @@ impl PacketTransport for WtTransport {
                     connected
                 }
             };
+            // a command from before this connection can be seconds old
+            if let Some(commands) = &listener.channels.command_outbox {
+                commands.discard_unsent();
+            }
             let session = match connected {
                 Connected::Quic(session) => *session,
                 Connected::WebSocket(websocket) => {
-                    let link = WsLink::new(
-                        *websocket,
-                        WsChannels {
-                            data_channel: listener.data_channel.clone(),
-                            track_incoming: listener.track.clone(),
-                            sensor_inbox: listener.sensors.clone(),
-                            ..WsChannels::default()
-                        },
-                    )
-                    .await;
+                    let link = WsLink::new(*websocket, listener.channels.clone()).await;
                     let mut conn = WtStream::WebSocket(link);
                     let caps = leading_caps(conn.recv().await?)?;
                     return Ok((conn, caps));
                 }
             };
             let mut channel_tasks: Vec<AbortOnDrop> = listener
+                .channels
                 .data_channel
                 .as_ref()
                 .map(|channel| remotewtio::open_data_channel(&session, channel.clone()))
                 .into_iter()
                 .collect();
             let (tx, rx, streams) =
-                remotewtio::accept_main_stream(&session, listener.track.clone()).await?;
+                remotewtio::accept_main_stream(&session, listener.channels.track_incoming.clone())
+                    .await?;
             channel_tasks.push(streams);
             // Receiving is mode-free: `WtStream::recv` takes packets off the
             // stream or the datagram flow, whichever the sender used.
@@ -386,7 +377,7 @@ impl PacketTransport for WtTransport {
                 rx,
                 settings,
                 channel_tasks,
-                listener.sensors.clone(),
+                &listener.channels,
             )));
             let caps = leading_caps(conn.recv().await?)?;
             Ok((conn, caps))
@@ -416,7 +407,7 @@ impl PacketTransport for WtTransport {
     }
 
     fn set_timeline_offset(&self, offset_ns: i128) {
-        if let Some(inbox) = &self.sensors {
+        if let Some(inbox) = &self.channels.sensor_inbox {
             inbox.set_timeline_offset(offset_ns);
         }
     }

@@ -65,15 +65,16 @@ use crate::remotecertificate::{
 };
 use crate::remoteclient::{PacketSink, RemoteClient};
 use crate::remotepassphrase::{self, Passphrase};
+use crate::remotewtcommand::{operator_command_receiver, OperatorCommandReceiver};
 use crate::remotewtio::{
-    self, Connected, Listeners, QuicMode, SelfSignedCertificate, SharedDataChannel, VideoSettings,
+    self, Connected, ConnectionChannels, Listeners, QuicMode, SelfSignedCertificate, VideoSettings,
     WtStream,
 };
 use crate::remotewtrate::BitrateLimits;
-use crate::remotewtsensor::{sensor_sender, SensorOutbox, SensorSender};
-use crate::remotewttrack::{track_sink, RemoteWtTrackSink, SharedTrackOutgoing};
+use crate::remotewtsensor::{sensor_sender, SensorSender};
+use crate::remotewttrack::{track_sink, RemoteWtTrackSink};
 use crate::remotewtvideo::{set_video_mode, VideoMode};
-use crate::remotewtws::{WsChannels, WsLink};
+use crate::remotewtws::WsLink;
 
 /// WebTransport `RemoteWtSink`: a length-framed [`g2g_core::wire`] stream over one
 /// bidirectional WebTransport stream, received by
@@ -122,19 +123,25 @@ impl RemoteWtSink {
 
     pub fn open_data_channel(&mut self) -> DataChannelEnds {
         let (application, transport) = data_channel();
-        self.transport_mut().data_channel = Some(Arc::new(Mutex::new(transport)));
+        self.transport_mut().channels.data_channel = Some(Arc::new(Mutex::new(transport)));
         application
     }
 
     pub fn open_sensor_channel(&mut self) -> SensorSender {
         let (sender, outbox) = sensor_sender();
-        self.transport_mut().sensors = Some(outbox);
+        self.transport_mut().channels.sensor_outbox = Some(outbox);
         sender
+    }
+
+    pub fn open_operator_command_channel(&mut self) -> OperatorCommandReceiver {
+        let (receiver, inbox) = operator_command_receiver();
+        self.transport_mut().channels.command_inbox = Some(inbox);
+        receiver
     }
 
     pub fn open_track(&mut self) -> RemoteWtTrackSink {
         let (sink, outgoing) = track_sink();
-        self.transport_mut().track = Some(outgoing);
+        self.transport_mut().channels.track_outgoing = Some(outgoing);
         sink
     }
 
@@ -168,9 +175,7 @@ pub struct WtClient {
     min_bitrate: u64,
     /// Opened lazily on the first send (the QUIC / CONNECT handshake is async).
     stream: Option<WtStream>,
-    data_channel: Option<SharedDataChannel>,
-    track: Option<SharedTrackOutgoing>,
-    sensors: Option<Arc<SensorOutbox>>,
+    channels: ConnectionChannels,
     passphrase: Option<Passphrase>,
 }
 
@@ -192,9 +197,7 @@ impl WtClient {
             max_bitrate: 0,
             min_bitrate: DEFAULT_MIN_BITRATE,
             stream: None,
-            data_channel: None,
-            track: None,
-            sensors: None,
+            channels: ConnectionChannels::default(),
             passphrase: None,
         }
     }
@@ -406,16 +409,7 @@ impl PacketClient for WtClient {
             let session = match connected {
                 Connected::Quic(session) => *session,
                 Connected::WebSocket(websocket) => {
-                    let link = WsLink::new(
-                        *websocket,
-                        WsChannels {
-                            data_channel: self.data_channel.clone(),
-                            track_outgoing: self.track.clone(),
-                            sensor_outbox: self.sensors.clone(),
-                            ..WsChannels::default()
-                        },
-                    )
-                    .await;
+                    let link = WsLink::new(*websocket, self.channels.clone()).await;
                     self.stream = Some(WtStream::WebSocket(link));
                     return Ok(());
                 }
@@ -431,14 +425,7 @@ impl PacketClient for WtClient {
                     max_bps: self.max_bitrate,
                 }),
             };
-            let stream = remotewtio::open_stream(
-                session,
-                settings,
-                self.data_channel.as_ref(),
-                self.track.as_ref(),
-                self.sensors.as_ref(),
-            )
-            .await?;
+            let stream = remotewtio::open_stream(session, settings, &self.channels).await?;
             self.stream = Some(WtStream::Quic(Box::new(stream)));
             Ok(())
         })
@@ -467,13 +454,14 @@ impl PacketClient for WtClient {
 
     fn provide_clock(&self) -> Option<ClockCandidate> {
         // the runner gives sinks a clock only when an element provides one, and readings need the one the camera stamps with
-        self.sensors
+        self.channels
+            .sensor_outbox
             .as_ref()
             .map(|_| ClockCandidate::new(ClockPriority::SystemFallback, Arc::new(MonotonicClock)))
     }
 
     fn set_clock_sync(&mut self, sync: ClockSync) {
-        if let Some(outbox) = &self.sensors {
+        if let Some(outbox) = &self.channels.sensor_outbox {
             outbox.set_clock_sync(sync);
         }
     }

@@ -2,26 +2,25 @@
 //
 // SPDX-License-Identifier: MPL-2.0
 
-use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::Mutex;
 use std::time::Instant;
 
-use tokio::sync::{broadcast, Notify};
+use tokio::sync::{broadcast, watch};
 
 use g2g_core::clock::ClockSync;
 use g2g_core::wire::WireError;
 
 use crate::arrivalstamp::SenderTimelineShift;
+use crate::datagrammessage::{
+    check_message_len, lock, DatagramMessageTooLong, DatagramOutbox, NewestReceived, NewestUnsent,
+    ReceivedMessage,
+};
 
-// with its headers this fits the 1200-byte packet every QUIC path carries
-pub const MAX_READING_LEN: usize = 1024;
 const KEPT_READINGS: usize = 256;
 
-const SENSOR_LEN: usize = 2;
-const SEQUENCE_LEN: usize = 8;
 const PTS_LEN: usize = 8;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,83 +31,49 @@ pub struct SensorReading {
     pub bytes: Vec<u8>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ReadingTooLong {
-    pub len: usize,
-}
-
-impl core::fmt::Display for ReadingTooLong {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(
-            f,
-            "a sensor reading of {} bytes is over the {MAX_READING_LEN} byte limit",
-            self.len
-        )
-    }
-}
-
-impl core::error::Error for ReadingTooLong {}
-
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
 #[derive(Debug)]
-struct UnsentReading {
-    sequence: u64,
+struct CapturedReading {
     captured_at: Instant,
     bytes: Vec<u8>,
 }
 
-#[derive(Debug, Default)]
-struct OutboxState {
-    clock_sync: Option<ClockSync>,
-    next_sequence: BTreeMap<u16, u64>,
-    unsent: BTreeMap<u16, UnsentReading>,
-}
-
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct SensorOutbox {
-    state: Mutex<OutboxState>,
-    changed: Notify,
+    clock_sync: watch::Sender<Option<ClockSync>>,
+    unsent: NewestUnsent<CapturedReading>,
 }
 
 impl SensorOutbox {
     pub(crate) fn set_clock_sync(&self, sync: ClockSync) {
-        lock(&self.state).clock_sync = Some(sync);
-        self.changed.notify_one();
+        self.clock_sync.send_replace(Some(sync));
+    }
+}
+
+impl DatagramOutbox for SensorOutbox {
+    async fn wait_for_unsent(&self) {
+        self.clock_sync
+            .subscribe()
+            .wait_for(Option::is_some)
+            .await
+            .expect("the sender is in self");
+        self.unsent.wait().await;
     }
 
-    pub(crate) async fn wait_for_reading(&self) {
-        loop {
-            {
-                let state = lock(&self.state);
-                if state.clock_sync.is_some() && !state.unsent.is_empty() {
-                    return;
-                }
-            }
-            self.changed.notified().await;
-        }
-    }
-
-    pub(crate) fn take_tagged(&self, tag: u8) -> Vec<Vec<u8>> {
-        let mut state = lock(&self.state);
-        let Some(sync) = &state.clock_sync else {
+    fn take_tagged(&self, tag: u8) -> Vec<Vec<u8>> {
+        let clock_sync = self.clock_sync.borrow();
+        let Some(sync) = clock_sync.as_ref() else {
             return Vec::new();
         };
         let running_ns = sync.now_ns().saturating_sub(sync.base_time());
-        core::mem::take(&mut state.unsent)
+        self.unsent
+            .take()
             .into_iter()
-            .filter_map(|(sensor, reading)| {
+            .filter_map(|unsent| {
+                let reading = &unsent.message;
                 let age_ns = u64::try_from(reading.captured_at.elapsed().as_nanos()).ok()?;
                 // a reading captured before the pipeline started has no pts
                 let pts_ns = running_ns.checked_sub(age_ns)?;
-                let mut tagged = Vec::with_capacity(
-                    1 + SENSOR_LEN + SEQUENCE_LEN + PTS_LEN + reading.bytes.len(),
-                );
-                tagged.push(tag);
-                tagged.extend_from_slice(&sensor.to_le_bytes());
-                tagged.extend_from_slice(&reading.sequence.to_le_bytes());
+                let mut tagged = unsent.tagged_header(tag, PTS_LEN + reading.bytes.len());
                 tagged.extend_from_slice(&pts_ns.to_le_bytes());
                 tagged.extend_from_slice(&reading.bytes);
                 Some(tagged)
@@ -128,31 +93,24 @@ impl SensorSender {
         sensor: u16,
         captured_at: Instant,
         bytes: &[u8],
-    ) -> Result<(), ReadingTooLong> {
-        if bytes.len() > MAX_READING_LEN {
-            return Err(ReadingTooLong { len: bytes.len() });
-        }
-        {
-            let mut state = lock(&self.outbox.state);
-            let next_sequence = state.next_sequence.entry(sensor).or_default();
-            let sequence = *next_sequence;
-            *next_sequence += 1;
-            state.unsent.insert(
-                sensor,
-                UnsentReading {
-                    sequence,
-                    captured_at,
-                    bytes: bytes.to_vec(),
-                },
-            );
-        }
-        self.outbox.changed.notify_one();
+    ) -> Result<(), DatagramMessageTooLong> {
+        check_message_len(bytes)?;
+        self.outbox.unsent.replace(
+            sensor,
+            CapturedReading {
+                captured_at,
+                bytes: bytes.to_vec(),
+            },
+        );
         Ok(())
     }
 }
 
 pub(crate) fn sensor_sender() -> (SensorSender, Arc<SensorOutbox>) {
-    let outbox = Arc::new(SensorOutbox::default());
+    let outbox = Arc::new(SensorOutbox {
+        clock_sync: watch::Sender::new(None),
+        unsent: NewestUnsent::default(),
+    });
     let sender = SensorSender {
         outbox: outbox.clone(),
     };
@@ -199,46 +157,37 @@ pub(crate) fn sensor_receiver() -> (SensorReceiver, Arc<SensorInbox>) {
     (SensorReceiver { readings }, Arc::new(inbox))
 }
 
-// one per connection, a restarted sender counts from zero again
 #[derive(Debug)]
 pub(crate) struct SensorIntake {
     inbox: Option<Arc<SensorInbox>>,
-    newest_sequence: BTreeMap<u16, u64>,
+    newest: NewestReceived,
 }
 
 impl SensorIntake {
     pub(crate) fn new(inbox: Option<Arc<SensorInbox>>) -> Self {
         Self {
             inbox,
-            newest_sequence: BTreeMap::new(),
+            newest: NewestReceived::default(),
         }
     }
 
     pub(crate) fn receive(&mut self, encoded: &[u8]) -> Result<(), WireError> {
-        let (sensor, rest) = encoded
-            .split_first_chunk::<SENSOR_LEN>()
-            .ok_or(WireError::Truncated)?;
-        let (sequence, rest) = rest
-            .split_first_chunk::<SEQUENCE_LEN>()
-            .ok_or(WireError::Truncated)?;
-        let (sender_pts_ns, bytes) = rest
+        let message = ReceivedMessage::decode(encoded)?;
+        let (sender_pts_ns, bytes) = message
+            .body
             .split_first_chunk::<PTS_LEN>()
             .ok_or(WireError::Truncated)?;
         let Some(inbox) = &self.inbox else {
             return Ok(());
         };
-        let sensor = u16::from_le_bytes(*sensor);
-        let sequence = u64::from_le_bytes(*sequence);
-        let newest = self.newest_sequence.get(&sensor);
-        if newest.is_some_and(|&newest| sequence <= newest) {
+        if !self.newest.accept(&message) {
             return Ok(());
         }
-        self.newest_sequence.insert(sensor, sequence);
         let Some(offset_ns) = *lock(&inbox.timeline_offset_ns) else {
             return Ok(());
         };
         let reading = SensorReading {
-            sensor,
+            sensor: message.id,
             pts_ns: SenderTimelineShift::shifted_ns(u64::from_le_bytes(*sender_pts_ns), offset_ns),
             bytes: bytes.to_vec(),
         };
@@ -251,6 +200,7 @@ impl SensorIntake {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::datagrammessage::MAX_DATAGRAM_MESSAGE_LEN;
     use alloc::vec;
     use core::time::Duration;
     use g2g_core::PipelineClock;
@@ -365,16 +315,18 @@ mod tests {
     #[test]
     fn a_short_message_and_a_long_reading_are_rejected() {
         let mut intake = SensorIntake::new(None);
-        let header_len = SENSOR_LEN + SEQUENCE_LEN + PTS_LEN;
+        let (sender, outbox) = started(Duration::from_secs(10));
+        sender.send(IMU, Instant::now(), &[]).unwrap();
+        let empty_reading = &outbox.take_tagged(TAG)[0][1..];
+        assert_eq!(intake.receive(empty_reading), Ok(()));
         assert_eq!(
-            intake.receive(&vec![0; header_len - 1]),
+            intake.receive(&empty_reading[..empty_reading.len() - 1]),
             Err(WireError::Truncated)
         );
-        let (sender, _outbox) = sensor_sender();
-        let len = MAX_READING_LEN + 1;
+        let len = MAX_DATAGRAM_MESSAGE_LEN + 1;
         assert_eq!(
             sender.send(IMU, Instant::now(), &vec![0; len]),
-            Err(ReadingTooLong { len })
+            Err(DatagramMessageTooLong { len })
         );
     }
 }

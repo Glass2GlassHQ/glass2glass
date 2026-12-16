@@ -947,11 +947,24 @@ provides one. quinn cannot replace a datagram it has queued, so a reading waits
 in the sender until quinn's datagram queue is empty. Every datagram starts with
 one kind byte, 0 for a video shard and 1 for a reading. A separate task reads
 them from the connection, so readings arrive while the receiving graph is
-stalled. The receiver keeps the last 256 readings for a slow reader. The channel
-runs from sink to source only, and commands to the robot use the data channel.
-With 20 ms of delay each way, 20% packet loss and a reading every 5 ms, the p99
-age of a reading on arrival was 34 ms on the sensor channel and 243 ms on the
-data channel, with `stream-per-frame` video.
+stalled. The receiver keeps the last 256 readings for a slow reader. With 20 ms
+of delay each way, 20% packet loss and a reading every 5 ms, the p99 age of a
+reading on arrival was 34 ms on the sensor channel and 243 ms on the data
+channel, with `stream-per-frame` video.
+
+`open_operator_command_channel()` is the other direction: an
+`OperatorCommandSender` on `RemoteWtSrc` and an `OperatorCommandReceiver` on
+`RemoteWtSink`, for commands sent at a fixed rate such as a velocity. A command
+has an id and up to 1024 bytes and travels like a reading, one datagram of kind 2
+that is never resent. The receiver returns only the newest unread command of
+each id, so a robot loop that was busy does not work through old ones. Commands
+not yet sent when a connection starts are dropped, since they can be seconds
+old. The last command before a pause can be lost with no resend, so a one-time
+command such as a stop goes on the data channel, or is repeated. With 20 ms of
+delay each way, 20% loss, `stream-per-frame` video and a command every 20 ms,
+the command to video round trip was 87 ms mean and 168 to 185 ms p99, against
+96 ms and 201 to 235 ms on the data channel. At 3% loss the two were within a
+few milliseconds.
 
 `open_track()` on `RemoteWtSink` returns a `RemoteWtTrackSink`, and on
 `RemoteWtSrc` a `RemoteWtTrackSrc`. They carry a second packet stream with its
@@ -980,7 +993,8 @@ QUIC `location` has not connected after one second, and a `wss://` location
 dials the WebSocket alone. The client pins the certificate by SHA-256 as on raw
 QUIC. One socket carries everything: each binary message is a one-byte tag
 (video, data channel message, keyframe request, track, end of stream received,
-sensor reading) followed by a wire packet, a message or a reading. The socket's reader and writer are separate tasks, so input from the
+sensor reading, operator command) followed by a wire packet, a message, a
+reading or a command. The socket's reader and writer are separate tasks, so input from the
 client is read while video is being written. Both ends set `TCP_NODELAY`. There
 is no datagram or stream-per-frame mode on the socket, so `video-mode` does not
 apply. The sink keeps one video packet queued behind the one being written. A

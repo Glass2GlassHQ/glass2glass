@@ -23,12 +23,12 @@ use g2g_core::{G2gError, NetworkFailure, PipelinePacket};
 
 use crate::abortondrop::AbortOnDrop;
 use crate::datachannel::{DataChannelTransportEnds, MAX_MESSAGE_SIZE};
+use crate::datagrammessage::DatagramOutbox;
 use crate::remotecertificate::{accept_tls, dial_tls};
 use crate::remotetls::HANDSHAKE_TIMEOUT;
 use crate::remotewire::{map_wire, END_OF_STREAM_RECEIPT_TIMEOUT};
-use crate::remotewtio::{wt_err, SharedDataChannel};
-use crate::remotewtsensor::{SensorInbox, SensorIntake, SensorOutbox};
-use crate::remotewttrack::{deliver_track_packet, SharedTrackOutgoing, TrackArrival};
+use crate::remotewtio::{wt_err, ConnectionChannels};
+use crate::remotewttrack::deliver_track_packet;
 
 pub(crate) const WEBSOCKET_SCHEME: &str = "wss";
 
@@ -39,6 +39,7 @@ const TRACK_TAG: u8 = 3;
 // the receiver read the sender's Eos
 const END_OF_STREAM_RECEIVED_TAG: u8 = 4;
 const SENSOR_TAG: u8 = 5;
+const COMMAND_TAG: u8 = 6;
 
 const QUEUED_VIDEO_PACKETS: usize = 1;
 const RECEIVED_VIDEO_PACKETS: usize = 2;
@@ -82,15 +83,6 @@ fn tagged(tag: u8, payload: &[u8]) -> Message {
     Message::Binary(bytes)
 }
 
-#[derive(Debug, Default)]
-pub(crate) struct WsChannels {
-    pub(crate) data_channel: Option<SharedDataChannel>,
-    pub(crate) track_outgoing: Option<SharedTrackOutgoing>,
-    pub(crate) track_incoming: Option<mpsc::Sender<TrackArrival>>,
-    pub(crate) sensor_outbox: Option<Arc<SensorOutbox>>,
-    pub(crate) sensor_inbox: Option<Arc<SensorInbox>>,
-}
-
 #[derive(Debug)]
 pub struct WsLink {
     video: Option<mpsc::Sender<Vec<u8>>>,
@@ -105,7 +97,7 @@ pub struct WsLink {
 }
 
 impl WsLink {
-    pub(crate) async fn new<S>(websocket: TlsWebSocket<S>, channels: WsChannels) -> Self
+    pub(crate) async fn new<S>(websocket: TlsWebSocket<S>, channels: ConnectionChannels) -> Self
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
@@ -123,16 +115,13 @@ impl WsLink {
             socket_sink,
             video_out,
             requests_out,
-            channels.data_channel,
-            channels.track_outgoing,
-            channels.sensor_outbox,
+            channels.clone(),
         ));
         let reader = tokio::spawn(read_socket(
             socket_stream,
             received_video_in,
             messages_in,
-            channels.track_incoming,
-            SensorIntake::new(channels.sensor_inbox),
+            channels,
             keyframe_requested.clone(),
             end_of_stream_receipt,
         ));
@@ -223,17 +212,39 @@ impl WsLink {
     }
 }
 
+async fn newest_messages(outbox: Option<&Arc<impl DatagramOutbox>>, tag: u8) -> Vec<Vec<u8>> {
+    let Some(outbox) = outbox else {
+        return core::future::pending().await;
+    };
+    outbox.wait_for_unsent().await;
+    outbox.take_tagged(tag)
+}
+
+async fn send_all<S>(
+    socket: &mut futures_util::stream::SplitSink<TlsWebSocket<S>, Message>,
+    messages: Vec<Vec<u8>>,
+) -> Result<(), G2gError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    for message in messages {
+        socket
+            .send(Message::Binary(message))
+            .await
+            .map_err(wt_err)?;
+    }
+    Ok(())
+}
+
 async fn write_socket<S>(
     mut socket: futures_util::stream::SplitSink<TlsWebSocket<S>, Message>,
     mut video: mpsc::Receiver<Vec<u8>>,
     mut requests: mpsc::UnboundedReceiver<Message>,
-    data_channel: Option<SharedDataChannel>,
-    track: Option<SharedTrackOutgoing>,
-    sensors: Option<Arc<SensorOutbox>>,
+    channels: ConnectionChannels,
 ) where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let mut ends = match &data_channel {
+    let mut ends = match &channels.data_channel {
         Some(channel) => Some(channel.lock().await),
         None => None,
     };
@@ -247,7 +258,7 @@ async fn write_socket<S>(
         }
     }
     let mut messages_open = ends.is_some();
-    let mut track = match &track {
+    let mut track = match &channels.track_outgoing {
         Some(track) => Some(track.lock().await),
         None => None,
     };
@@ -266,15 +277,15 @@ async fn write_socket<S>(
                     continue;
                 }
             },
-            Some(outbox) = async {
-                let outbox = sensors.as_ref()?;
-                outbox.wait_for_reading().await;
-                Some(outbox)
-            }, if sensors.is_some() => {
-                for reading in outbox.take_tagged(SENSOR_TAG) {
-                    if socket.send(Message::Binary(reading)).await.is_err() {
-                        return;
-                    }
+            commands = newest_messages(channels.command_outbox.as_ref(), COMMAND_TAG) => {
+                if send_all(&mut socket, commands).await.is_err() {
+                    return;
+                }
+                continue;
+            }
+            readings = newest_messages(channels.sensor_outbox.as_ref(), SENSOR_TAG) => {
+                if send_all(&mut socket, readings).await.is_err() {
+                    return;
                 }
                 continue;
             }
@@ -303,13 +314,14 @@ async fn read_socket<S>(
     mut socket: futures_util::stream::SplitStream<TlsWebSocket<S>>,
     video: mpsc::Sender<Vec<u8>>,
     messages: Option<mpsc::UnboundedSender<Vec<u8>>>,
-    track: Option<mpsc::Sender<TrackArrival>>,
-    mut sensors: SensorIntake,
+    channels: ConnectionChannels,
     keyframe_requested: Arc<AtomicBool>,
     end_of_stream_receipt: oneshot::Sender<()>,
 ) where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    let mut sensors = channels.sensor_intake();
+    let mut commands = channels.command_intake();
     let mut end_of_stream_receipt = Some(end_of_stream_receipt);
     loop {
         let bytes = match socket.next().await {
@@ -337,6 +349,11 @@ async fn read_socket<S>(
                     break;
                 }
             }
+            COMMAND_TAG => {
+                if commands.receive(payload).is_err() {
+                    break;
+                }
+            }
             KEYFRAME_REQUEST_TAG => keyframe_requested.store(true, Ordering::Relaxed),
             END_OF_STREAM_RECEIVED_TAG => {
                 if let Some(receipt) = end_of_stream_receipt.take() {
@@ -347,7 +364,7 @@ async fn read_socket<S>(
                 let Ok(packet) = decode_packet(payload) else {
                     break;
                 };
-                if let Some(track) = &track {
+                if let Some(track) = &channels.track_incoming {
                     if deliver_track_packet(track, packet).await.is_err() {
                         return;
                     }
