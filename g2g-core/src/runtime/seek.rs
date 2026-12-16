@@ -127,7 +127,7 @@ pub fn flushing_only(seek: Seek) -> Result<Seek, SeekRefusal> {
 #[derive(Debug, Default)]
 struct TicketSlot {
     outcome: Mutex<Option<SeekOutcome>>,
-    waker: Mutex<Option<Waker>>,
+    wakers: Mutex<Vec<Waker>>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -146,7 +146,8 @@ impl SeekTicket {
 
     fn answer(&self, outcome: SeekOutcome) {
         *self.slot.outcome.lock() = Some(outcome);
-        if let Some(waker) = self.slot.waker.lock().take() {
+        let wakers = core::mem::take(&mut *self.slot.wakers.lock());
+        for waker in wakers {
             waker.wake();
         }
     }
@@ -208,7 +209,12 @@ impl Future for WaitOutcome<'_> {
             return Poll::Ready(outcome);
         }
         // registered before the second check, so an answer between the two still wakes this
-        *self.ticket.slot.waker.lock() = Some(cx.waker().clone());
+        {
+            let mut wakers = self.ticket.slot.wakers.lock();
+            if !wakers.iter().any(|waker| waker.will_wake(cx.waker())) {
+                wakers.push(cx.waker().clone());
+            }
+        }
         match self.ticket.outcome() {
             Some(outcome) => Poll::Ready(outcome),
             None => Poll::Pending,
@@ -1079,6 +1085,27 @@ mod tests {
             Some(BusMessage::SegmentDone { position_ns: 9_000 })
         );
         assert_eq!(bus.try_recv(), None, "one message per completed segment");
+    }
+
+    #[test]
+    fn an_answer_wakes_every_waiter_of_a_relayed_seek() {
+        struct CountWakes(AtomicU64);
+        impl alloc::task::Wake for CountWakes {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let controller = SeekController::new();
+        let tickets = [(); 2].map(|()| controller.seek_relayed(1, Seek::flush_to(1)));
+        let wakes = [(); 2].map(|()| Arc::new(CountWakes(AtomicU64::new(0))));
+        for (ticket, wakes) in tickets.iter().zip(&wakes) {
+            let waker = Waker::from(wakes.clone());
+            let mut waiting = core::pin::pin!(ticket.wait());
+            let mut cx = Context::from_waker(&waker);
+            assert!(waiting.as_mut().poll(&mut cx).is_pending());
+        }
+        controller.take_seek(Ok);
+        assert_eq!(wakes.map(|wakes| wakes.0.load(Ordering::SeqCst)), [1, 1]);
     }
 
     #[test]
