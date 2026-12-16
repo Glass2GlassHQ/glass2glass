@@ -15,6 +15,7 @@ constructible_struct_adds_field: field ElementDesc.derive_output
 constructible_struct_adds_field: field ElementLatency.age_at_process
 constructible_struct_adds_field: field StageVisit.age_ns
 enum_discriminants_undefined_variant_fields: enum RawVideoFormat
+enum_discriminants_undefined_variant_fields: enum WireError
 enum_marked_non_exhaustive: enum Reconfigure
 enum_no_repr_variant_discriminant_changed: variant ByteStreamEncoding::Dtls 19 -> 18
 enum_no_repr_variant_discriminant_changed: variant ByteStreamEncoding::Iv8 20 -> 19
