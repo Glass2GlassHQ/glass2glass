@@ -955,6 +955,7 @@ impl<E> ValidatedGraph<E> {
         self.nodes[node.0 as usize].element.as_mut()
     }
 
+    #[cfg(feature = "std")]
     pub(crate) fn elements_mut(&mut self) -> impl Iterator<Item = (NodeKind, Option<&mut E>)> {
         self.nodes
             .iter_mut()

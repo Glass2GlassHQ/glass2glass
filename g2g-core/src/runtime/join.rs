@@ -213,6 +213,7 @@ impl<'a, T: Unpin> Future for JoinAll<'a, T> {
     }
 }
 
+#[cfg(feature = "std")]
 pub(crate) async fn join_until_error<T: Unpin, E>(
     futures: Vec<BoxFuture<'_, Result<T, E>>>,
 ) -> Result<Vec<T>, E> {
@@ -503,6 +504,7 @@ impl<A: Future, B: Future> Future for Select2<A, B> {
 mod tests {
     use super::*;
     use crate::runtime::channel::bounded;
+    #[cfg(feature = "std")]
     use alloc::boxed::Box;
     use core::future::ready;
     use core::task::Waker;
@@ -579,6 +581,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "std")]
     #[test]
     fn join_until_error_reaches_the_arm_a_pending_one_waits_on() {
         let (tx, rx) = bounded::<u32>(1);
@@ -594,6 +597,7 @@ mod tests {
         assert_eq!(polled, Poll::Ready(Ok(alloc::vec![5, 6])));
     }
 
+    #[cfg(feature = "std")]
     #[test]
     fn join_until_error_returns_an_error_while_another_arm_is_pending() {
         let (_tx, rx) = bounded::<u32>(1);
