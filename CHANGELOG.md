@@ -6,6 +6,7 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- `g2g-control-latency --passphrase` lets the robot listen beyond loopback, which it refused before.
 - M2746: `remotewtcamerasink` and `remotewtcamerasrc` carry more cameras on a `remotewtsink` connection with shared timestamps and one bitrate target split by `max-bitrate`.
 - `remotewtsink` with `max-bitrate` below `min-bitrate` fails at startup instead of panicking once connected.
 - M2745: `remotewtcommandsink`, `remotewtsensorsink`, `remotewtdatasink`, `remotewttracksink` and their sources join a `remotewtsink` or `remotewtsrc` connection from a launch line by `connection-name`.

@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use g2g_core::metrics::{LatencyHistogram, LatencySnapshot};
 use g2g_core::runtime::{
-    linear_graph, parse_chain, parse_source, GraphNode, GraphNodeRef, RunBuilder,
+    linear_graph, parse_chain, parse_source, GraphNode, GraphNodeRef, RunBuilder, SourceLoop,
 };
 use g2g_core::{
     AsyncElement, Caps, CapsConstraint, ConfigureOutcome, ElementMetadata, G2gError, OutputSink,
@@ -34,10 +34,10 @@ const STAMP_COMMAND: u16 = 0;
 
 fn usage() -> ! {
     eprintln!(
-        "usage:\n  g2g-control-latency robot [--listen ADDR:PORT] [--source ELEMENT] [--prepare CHAIN] \
+        "usage:\n  g2g-control-latency robot [--listen ADDR:PORT] [--passphrase TEXT] [--source ELEMENT] [--prepare CHAIN] \
          [--encode CHAIN] [--video-mode stream|stream-per-frame|datagrams] [--max-bitrate BPS] [--min-bitrate BPS] \
          [--congestion-control default|low-latency|throughput] [--sensor-interval-ms N]\n  \
-         g2g-control-latency operator --connect quic://HOST:PORT --cert-hash HEX [--decode CHAIN] \
+         g2g-control-latency operator --connect quic://HOST:PORT --cert-hash HEX [--passphrase TEXT] [--decode CHAIN] \
          [--frames N] [--interval-ms N] [--warmup N] [--command-channel data|newest-wins]"
     );
     std::process::exit(2)
@@ -45,6 +45,7 @@ fn usage() -> ! {
 
 struct RobotArgs {
     listen: String,
+    passphrase: Option<String>,
     source: String,
     prepare: String,
     encode: String,
@@ -58,6 +59,7 @@ struct RobotArgs {
 struct OperatorArgs {
     connect: String,
     cert_hash: String,
+    passphrase: Option<String>,
     decode: String,
     frames: u64,
     interval: Duration,
@@ -78,6 +80,7 @@ fn flag_values(argv: impl Iterator<Item = String>) -> Vec<(String, String)> {
 fn robot_args(argv: impl Iterator<Item = String>) -> RobotArgs {
     let mut args = RobotArgs {
         listen: String::from("0.0.0.0:4433"),
+        passphrase: None,
         source: String::from("videotestsrc is-live=true"),
         prepare: String::from("video/x-raw,format=I420,width=1280,height=720,framerate=60/1"),
         encode: String::from("ffmpegenc backend=software bitrate=4000000"),
@@ -90,6 +93,7 @@ fn robot_args(argv: impl Iterator<Item = String>) -> RobotArgs {
     for (flag, value) in flag_values(argv) {
         match flag.as_str() {
             "--listen" => args.listen = value,
+            "--passphrase" => args.passphrase = Some(value),
             "--source" => args.source = value,
             "--prepare" => args.prepare = value,
             "--encode" => args.encode = value,
@@ -114,6 +118,7 @@ fn operator_args(argv: impl Iterator<Item = String>) -> OperatorArgs {
     let mut args = OperatorArgs {
         connect: String::new(),
         cert_hash: String::new(),
+        passphrase: None,
         decode: String::from("h264parse ! ffmpegdec thread-type=slice"),
         frames: 1200,
         interval: Duration::from_millis(100),
@@ -125,6 +130,7 @@ fn operator_args(argv: impl Iterator<Item = String>) -> OperatorArgs {
         match flag.as_str() {
             "--connect" => connect = Some(value),
             "--cert-hash" => cert_hash = Some(value),
+            "--passphrase" => args.passphrase = Some(value),
             "--decode" => args.decode = value,
             "--frames" => args.frames = value.parse().unwrap_or_else(|_| usage()),
             "--warmup" => args.warmup = value.parse().unwrap_or_else(|_| usage()),
@@ -211,6 +217,10 @@ async fn run_robot(args: RobotArgs) -> Result<(), String> {
         PropValue::Str(args.congestion_control),
     )
     .map_err(|error| format!("congestion-control: {error:?}"))?;
+    if let Some(passphrase) = args.passphrase {
+        AsyncElement::set_property(&mut sink, "passphrase", PropValue::Str(passphrase))
+            .map_err(|error| format!("passphrase: {error:?}"))?;
+    }
     let channel = sink.open_data_channel();
     let commands = sink.open_operator_command_channel();
     let sensors = sink.open_sensor_channel();
@@ -394,6 +404,10 @@ async fn run_operator(args: OperatorArgs) -> Result<(), String> {
     let mut source = RemoteWtSrc::new(unbound)
         .with_caller(args.connect, args.cert_hash)
         .with_frame_limit(args.frames);
+    if let Some(passphrase) = args.passphrase {
+        SourceLoop::set_property(&mut source, "passphrase", PropValue::Str(passphrase))
+            .map_err(|error| format!("passphrase: {error:?}"))?;
+    }
     let channel = source.open_data_channel();
     let commands = source.open_operator_command_channel();
     let stamp_sender = if args.newest_wins_commands {

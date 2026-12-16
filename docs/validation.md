@@ -249,9 +249,12 @@ not camera exposure or anything the robot does with the command.
 ```sh
 cargo build --release -p g2g-plugins --features latency-bench,webtransport,ffmpeg \
   --bin g2g-control-latency
-g2g-control-latency robot --listen 0.0.0.0:4433       # prints --cert-hash
-g2g-control-latency operator --connect quic://ROBOT:4433 --cert-hash HASH
+g2g-control-latency robot --listen 0.0.0.0:4433 --passphrase SECRET       # prints --cert-hash
+g2g-control-latency operator --connect quic://ROBOT:4433 --cert-hash HASH --passphrase SECRET
 ```
+
+The passphrase is 10 to 79 characters, and the robot needs one to listen beyond
+loopback.
 
 `--source`, `--prepare` and `--encode` on the robot and `--decode` on the
 operator take launch text. The defaults are `videotestsrc` at 1280x720 and 60
@@ -259,7 +262,9 @@ fps, `ffmpegenc` software x264 and `ffmpegdec`. `--video-mode` picks the
 `remotewtsink` video mode. With the `nvenc` feature,
 `--encode "videoconvert ! video/x-raw,format=NV12 ! cudaupload ! nvenc"` encodes
 on an NVIDIA GPU. Over loopback on an RTX 3060 laptop, the p50 round trip is
-23 ms with x264 and 14 ms with `nvenc`, both decoded with `ffmpegdec`.
+23 ms with x264 and 14 ms with `nvenc`, both decoded with `ffmpegdec`. Between
+that laptop on Wi-Fi and a wired desktop, with x264 and a 4 ms ping, it is 19 to
+42 ms depending on the direction and the video mode.
 
 The operator skips the first 5 stamps it reads back, since they arrive while
 the decoder opens. `--warmup N` changes that count. On the robot,
