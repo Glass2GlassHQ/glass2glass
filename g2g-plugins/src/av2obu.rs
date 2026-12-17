@@ -4,7 +4,7 @@
 
 use alloc::vec::Vec;
 
-use g2g_core::{G2gError, VideoCodec};
+use g2g_core::{Colorimetry, G2gError, VideoCodec};
 
 use crate::annexb::BitReader;
 use crate::av1parse::{read_leb128, read_uvlc};
@@ -12,6 +12,7 @@ use crate::av1parse::{read_leb128, read_uvlc};
 pub(crate) const SEQUENCE_HEADER: u8 = 1;
 pub(crate) const TEMPORAL_DELIMITER: u8 = 2;
 pub(crate) const CLOSED_LOOP_KEY: u8 = 4;
+pub(crate) const CONTENT_INTERPRETATION: u8 = 24;
 const OPEN_LOOP_KEY: u8 = 5;
 const LEADING_TILE_GROUP: u8 = 6;
 const REGULAR_TILE_GROUP: u8 = 7;
@@ -47,27 +48,82 @@ impl Obu<'_> {
     }
 }
 
-// None when a size runs past the end or an OBU has no header
-pub(crate) fn obus(stream: &[u8]) -> Option<Vec<Obu<'_>>> {
+// None when the size runs past the end or the OBU has no header
+pub(crate) fn obu_at(stream: &[u8], start: usize) -> Option<Obu<'_>> {
     const EXTENSION_FLAG: u8 = 0x80;
+    let mut position = start;
+    let length = usize::try_from(read_leb128(stream, &mut position)?).ok()?;
+    let end = position.checked_add(length)?;
+    let body = stream.get(position..end)?;
+    let header = *body.first()?;
+    let header_length = if header & EXTENSION_FLAG == 0 { 1 } else { 2 };
+    Some(Obu {
+        obu_type: (header >> 2) & 0x1F,
+        start,
+        end,
+        payload: body.get(header_length..)?,
+    })
+}
+
+pub(crate) fn obus(stream: &[u8]) -> Option<Vec<Obu<'_>>> {
     let mut obus = Vec::new();
     let mut position = 0;
     while position < stream.len() {
-        let start = position;
-        let length = usize::try_from(read_leb128(stream, &mut position)?).ok()?;
-        let end = position.checked_add(length)?;
-        let body = stream.get(position..end)?;
-        let header = *body.first()?;
-        let header_length = if header & EXTENSION_FLAG == 0 { 1 } else { 2 };
-        obus.push(Obu {
-            obu_type: (header >> 2) & 0x1F,
-            start,
-            end,
-            payload: body.get(header_length..)?,
-        });
-        position = end;
+        let obu = obu_at(stream, position)?;
+        position = obu.end;
+        obus.push(obu);
     }
     Some(obus)
+}
+
+// a raw .obu file opens on a temporal delimiter, then a sequence header that parses whole
+pub(crate) fn opens_obu_stream(data: &[u8]) -> bool {
+    let Some(sequence_header) = data
+        .strip_prefix(TEMPORAL_DELIMITER_UNIT.as_slice())
+        .and_then(|rest| obu_at(rest, 0))
+    else {
+        return false;
+    };
+    sequence_header.obu_type == SEQUENCE_HEADER
+        && SequenceHeader::parse(sequence_header.payload).is_some()
+}
+
+// None when the OBU has no colour description
+pub(crate) fn content_colorimetry(payload: &[u8]) -> Option<Colorimetry> {
+    let mut bits = BitReader::new(payload);
+    let _scan_type = bits.read_bits(2)?;
+    let has_color_description = bits.read_bit()? == 1;
+    if !has_color_description {
+        return None;
+    }
+    // the chroma position, pixel aspect and timing flags, then two reserved bits
+    bits.skip_bits(5)?;
+    let mut preset = 0;
+    while bits.read_bit()? == 1 {
+        preset += 1;
+    }
+    let preset = (preset << 2) | bits.read_bits(2)?;
+    // the colour primaries, transfer characteristics and matrix coefficients codepoints
+    let [primaries, transfer, matrix] = match preset {
+        0 => [
+            bits.read_bits(8)? as u8,
+            bits.read_bits(8)? as u8,
+            bits.read_bits(8)? as u8,
+        ],
+        1 => [1, 1, 1],
+        2 => [9, 16, 9],
+        3 => [9, 18, 9],
+        4 => [1, 13, 0],
+        5 => [1, 13, 5],
+        _ => return None,
+    };
+    let is_full_range = bits.read_bit()? == 1;
+    Some(Colorimetry::from_cicp(
+        primaries,
+        transfer,
+        matrix,
+        is_full_range,
+    ))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,6 +136,9 @@ pub(crate) enum ChromaFormat {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SequenceHeader {
+    // the size inside the crop window
+    pub(crate) width: u32,
+    pub(crate) height: u32,
     pub(crate) bit_depth: u8,
     pub(crate) chroma_format: ChromaFormat,
     is_reduced_still_picture: bool,
@@ -123,36 +182,48 @@ impl SequenceHeader {
             2 => 12,
             _ => return None,
         };
+        let mut highest_temporal_layer = 0;
+        let mut highest_embedded_layer = 0;
+        let has_monotonic_output_order = is_reduced_still_picture || {
+            let _layer_configuration_id = bits.read_bits(3)?;
+            let _is_still_picture = bits.read_bit()?;
+            highest_temporal_layer = bits.read_bits(2)?;
+            highest_embedded_layer = bits.read_bits(3)?;
+            if highest_embedded_layer > 0 {
+                bits.read_bits(highest_embedded_layer.ilog2() + 1)?;
+            }
+            bits.read_bit()? == 1
+        };
+
+        let width_bits = bits.read_bits(4)? + 1;
+        let height_bits = bits.read_bits(4)? + 1;
+        let most_width = bits.read_bits(width_bits)? + 1;
+        let most_height = bits.read_bits(height_bits)? + 1;
+        let has_crop_window = bits.read_bit()? == 1;
+        let [left, right, top, bottom] = if has_crop_window {
+            [(); 4].map(|_| read_uvlc(&mut bits))
+        } else {
+            [Some(0); 4]
+        };
+        // the crop offsets count luma samples
+        let cropped = |size: u32, start: Option<u32>, end: Option<u32>| {
+            size.checked_sub(start?.checked_add(end?)?)
+                .filter(|&size| size > 0)
+        };
+        let width = cropped(most_width, left, right)?;
+        let height = cropped(most_height, top, bottom)?;
         if is_reduced_still_picture {
             return Some(Self {
+                width,
+                height,
                 bit_depth,
                 chroma_format,
                 is_reduced_still_picture,
-                has_monotonic_output_order: true,
+                has_monotonic_output_order,
                 order_hint_bits: 0,
                 reference_index_bits: 1,
                 long_term_id_bits: 0,
             });
-        }
-
-        let _layer_configuration_id = bits.read_bits(3)?;
-        let _is_still_picture = bits.read_bit()?;
-        let highest_temporal_layer = bits.read_bits(2)?;
-        let highest_embedded_layer = bits.read_bits(3)?;
-        if highest_embedded_layer > 0 {
-            bits.read_bits(highest_embedded_layer.ilog2() + 1)?;
-        }
-        let has_monotonic_output_order = bits.read_bit()? == 1;
-
-        let width_bits = bits.read_bits(4)? + 1;
-        let height_bits = bits.read_bits(4)? + 1;
-        bits.read_bits(width_bits)?;
-        bits.read_bits(height_bits)?;
-        let has_crop_window = bits.read_bit()? == 1;
-        if has_crop_window {
-            for _ in 0..4 {
-                read_uvlc(&mut bits)?;
-            }
         }
 
         let has_display_delay = bits.read_bit()? == 1;
@@ -235,6 +306,8 @@ impl SequenceHeader {
         };
         let long_term_id_bits = bits.read_bits(3)?;
         Some(Self {
+            width,
+            height,
             bit_depth,
             chroma_format,
             is_reduced_still_picture,
@@ -597,6 +670,66 @@ impl PacketDemuxer {
         if span.pictures > 0 {
             self.picture_interval_ns = elapsed_ns / span.pictures;
         }
+    }
+}
+
+// display times for the units a raw stream leaves unstamped, from the frame period and the order hints
+#[derive(Debug)]
+pub(crate) struct DisplayOrderClock {
+    splitter: TemporalUnitSplitter,
+    period_ns: u64,
+    sequence_start_ns: u64,
+    pictures_since_start: i64,
+    last_order_hint: Option<u32>,
+    latest_pts_ns: Option<u64>,
+}
+
+impl DisplayOrderClock {
+    pub(crate) fn new(period_ns: u64) -> Self {
+        Self {
+            splitter: TemporalUnitSplitter::default(),
+            period_ns,
+            sequence_start_ns: 0,
+            pictures_since_start: 0,
+            last_order_hint: None,
+            latest_pts_ns: None,
+        }
+    }
+
+    // None when the unit's place in display order is unknown
+    pub(crate) fn pts_ns(&mut self, unit: &[u8]) -> Option<u64> {
+        let units = self.splitter.split(unit)?;
+        let sequence = self.splitter.sequence_header?;
+        let unit = units.last()?;
+        let order_hint = unit.order.order_hint;
+        match self.last_order_hint.filter(|_| !unit.starts_sequence) {
+            // every picture after a closed loop keyframe is shown after it
+            None => {
+                self.sequence_start_ns = self
+                    .latest_pts_ns
+                    .map_or(0, |latest| latest.saturating_add(self.period_ns));
+                self.pictures_since_start = 0;
+            }
+            Some(last_order_hint) => {
+                self.pictures_since_start = self
+                    .pictures_since_start
+                    .saturating_add(sequence.pictures_between(last_order_hint, order_hint));
+            }
+        }
+        self.last_order_hint = Some(order_hint);
+        let offset_ns = self
+            .period_ns
+            .saturating_mul(self.pictures_since_start.unsigned_abs());
+        let pts_ns = if self.pictures_since_start < 0 {
+            self.sequence_start_ns.saturating_sub(offset_ns)
+        } else {
+            self.sequence_start_ns.saturating_add(offset_ns)
+        };
+        self.latest_pts_ns = Some(
+            self.latest_pts_ns
+                .map_or(pts_ns, |latest| latest.max(pts_ns)),
+        );
+        Some(pts_ns)
     }
 }
 

@@ -53,6 +53,7 @@ use crate::audiorate::AudioRate;
 use crate::audioresample::AudioResample;
 use crate::audiotestsrc::AudioTestSrc;
 use crate::av1parse::Av1Parse;
+use crate::av2parse::Av2Parse;
 use crate::capsfilter::CapsFilter;
 use crate::colorspace::Colorspace;
 use crate::compositor::{Compositor, CompositorPad};
@@ -308,6 +309,10 @@ fn decode_parser_provider(input: &Caps) -> Option<&'static str> {
             codec: g2g_core::VideoCodec::Av1,
             ..
         } => Some("av1parse"),
+        Caps::CompressedVideo {
+            codec: g2g_core::VideoCodec::Av2,
+            ..
+        } => Some("av2parse"),
         Caps::CompressedVideo {
             codec: g2g_core::VideoCodec::Mpeg2,
             ..
@@ -1585,6 +1590,9 @@ pub fn default_registry() -> Registry {
     reg.register_launch(LaunchFactory::of::<Av1Parse>("av1parse", || {
         Box::new(Av1Parse::reframing())
     }));
+    reg.register_launch(LaunchFactory::of::<Av2Parse>("av2parse", || {
+        Box::new(Av2Parse::reframing())
+    }));
     // Legacy video parsers (M1095): the start-code elementary streams that are
     // not NAL streams. `vc1parse` frames advanced profile only; simple / main
     // carry no start codes.
@@ -2324,6 +2332,9 @@ fn register_autoplug_candidates(reg: &mut Registry) {
     }));
     reg.register(ElementFactory::of::<Av1Parse>("av1parse", |_| {
         Box::new(Av1Parse::new())
+    }));
+    reg.register(ElementFactory::of::<Av2Parse>("av2parse", |_| {
+        Box::new(Av2Parse::new())
     }));
 
     // Demuxers (baseline, M194): a container byte stream in, one selected

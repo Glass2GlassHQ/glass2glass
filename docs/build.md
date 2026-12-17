@@ -132,7 +132,7 @@ switch device while playing and take `continue-on-error`.
 | Group | Elements |
 | :--- | :--- |
 | Container demuxers and muxers | `qtdemux` / `mp4mux`, `tsdemux` / `mpegtsmux` (188, 192 and 204-byte packets in, constant bitrate out), `matroskademux` / `matroskamux`, `flvdemux` / `flvmux` / `eflvmux` (Enhanced RTMP multitrack audio), `oggdemux` / `oggmux`, `avidemux` / `avimux`, `mxfdemux`, `fmp4demux`, `mpegpsdemux`, `multipartdemux` / `multipartmux`, `y4mdec` / `y4menc`, `aiffparse` / `aiffmux`, `auparse` / `avmux_au` |
-| Bitstream parsers | `h264parse`, `h265parse`, `aacparse`, `mpegaudioparse` + `id3demux` / `apedemux`, `ac3parse`, `amrparse`, `opusparse`, `vp8parse`, `vp9parse`, `av1parse`, `jpegparse`, `pngparse` |
+| Bitstream parsers | `h264parse`, `h265parse`, `aacparse`, `mpegaudioparse` + `id3demux` / `apedemux`, `ac3parse`, `amrparse`, `opusparse`, `vp8parse`, `vp9parse`, `av1parse`, `av2parse`, `jpegparse`, `pngparse` |
 | Headerless framers | `rawvideoparse` / `rawaudioparse`: a `.yuv` / `.pcm` dump cut into buffers from declared properties |
 | Bayer sensors | `bayer2rgb` / `rgb2bayer` (byte for byte as in GStreamer); `v4l2src` and `rawvideoparse` carry `video/x-bayer` |
 | GStreamer Data Protocol | `gdppay` / `gdpdepay`: buffers, caps and segments in a byte stream that GStreamer's `gdppay` / `gdpdepay` read and write; `filesrc` types a GDP file by the caps in its first packets, and `tcpclientsrc` / `tcpserversrc` take it from their `caps` property |
@@ -235,8 +235,8 @@ cargo test -p g2g-plugins --features svt-av2 --lib svtav2enc
 ```
 
 `svtav2enc` writes an AV2 OBU stream, which `filesink` saves as a `.obu` file that
-libavm's `avmdec` plays. `mp4mux` and `matroskamux` take it too. g2g cannot read a
-`.obu` file of AV2.
+libavm's `avmdec` plays and `filesrc ! av2parse` reads back. `mp4mux` and
+`matroskamux` take it too.
 
 ### dav2d
 

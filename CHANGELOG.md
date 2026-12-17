@@ -6,6 +6,7 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M2752: `av2parse` splits a raw AV2 `.obu` file into units, reads its size and colour, and times units by display order when the rate is declared.
 - M2751: `matroskamux` and `matroskademux` carry AV2 as `V_AV2` with the `av2C` body as `CodecPrivate`.
 - M2750: `mp4mux` and `qtdemux` carry AV2 with its colour, after the AOM draft of December 2026.
 - `mp4mux` with one fragment per frame starts each fragment at its frame's decode time, where a gap moved one frame late.

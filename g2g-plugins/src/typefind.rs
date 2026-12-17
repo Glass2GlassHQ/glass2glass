@@ -162,6 +162,9 @@ pub fn sniff_caps(header: &[u8]) -> Option<Caps> {
     if crate::av1parse::opens_obu_stream(header) || crate::av1parse::opens_annexb_stream(header) {
         return Some(elementary_video_caps(VideoCodec::Av1));
     }
+    if crate::av2obu::opens_obu_stream(header) {
+        return Some(elementary_video_caps(VideoCodec::Av2));
+    }
     // The self-syncing audio streams last of the binary sniffs: their sync
     // patterns occur inside the formats above, so each of those claims the
     // stream first. ADTS leads MPEG audio because `0xFFF` is inside MPEG audio's
@@ -1367,6 +1370,17 @@ mod tests {
         let mut no_sequence_header = obu_file[..delimiter_len].to_vec();
         no_sequence_header.extend_from_slice(&[0x32, 0x03, 0xAA, 0xBB, 0xCC]);
         assert_eq!(sniff_caps(&no_sequence_header), None);
+    }
+
+    #[test]
+    fn detects_a_raw_av2_obu_stream() {
+        let obu_file = crate::testutil::AV2_STREAM;
+        assert_eq!(
+            sniff_caps(obu_file),
+            Some(elementary_video_caps(VideoCodec::Av2))
+        );
+        let delimiter_len = 2;
+        assert_eq!(sniff_caps(&obu_file[..delimiter_len + 3]), None);
     }
 
     #[test]

@@ -21,7 +21,7 @@ pub(crate) struct ElementaryStreamPts {
 }
 
 // a byte source stamps every chunk 0
-fn source_pts(pts_ns: u64) -> Option<u64> {
+pub(crate) fn source_pts(pts_ns: u64) -> Option<u64> {
     Some(pts_ns).filter(|pts| *pts != 0 && *pts != FrameTiming::PTS_NONE)
 }
 

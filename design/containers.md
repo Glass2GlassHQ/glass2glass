@@ -1895,6 +1895,21 @@ whole. The conversion is checked against gst 1.28's `av1parse`, which writes the
 Annex B fixture from the `.obu` one: g2g turns it back into the same bytes, and
 the two files decode to the same frames.
 
+A raw AV2 `.obu` file has a leb128 size ahead of each OBU header, and each temporal
+unit opens on the two-byte temporal delimiter `01 08`. `typefind` types it as
+`CompressedVideo{Av2}` when a sequence header that parses follows that delimiter.
+The launch `av2parse` (`Av2Parse::reframing`), spliced ahead of `dav2ddec` in the
+auto-plug chains, cuts the stream at each delimiter, holding the last unit until the
+next delimiter or EOS. It reads the size inside the sequence header's crop window,
+and the colour from a colour OBU, else from the upstream caps. A unit left
+unstamped (0 from a byte source) takes its pts from the declared frame rate and its
+place in display order, counted in order hints from the last closed loop keyframe,
+and `PacketDemuxer` gives it a rising dts. AV2 codes no frame rate, so without an
+upstream one the first unit opens at 0 and the rest stay unset, as in `h264parse`.
+
+Twelve `svtav2enc` streams decode through `filesrc ! av2parse ! dav2ddec` to the
+pictures `avmdec` gives.
+
 ## deinterlace
 
 Disc content is usually interlaced, and presenting its woven frames as-is combs

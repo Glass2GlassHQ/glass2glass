@@ -440,7 +440,6 @@ unless it says otherwise.
   `gdkpixbufdec`, `rsvgdec`, `flxdec`, `vmncdec`,
   `codecalpha` (`alphacombine`, `codecalphademux`,
   `vp8alphadecodebin`), `jp2kdecimator`.
-- **AV2:** parse a `.obu` file into units.
 - **Lossless compression:** compress and decompress frames on a worker pool so
   4K capture keeps up (one core compresses 4K NV12 at level 6 in about 180 ms);
   read tiled `uncv`, multi-Y 4:2:2 with sample blocks or higher bit depths,

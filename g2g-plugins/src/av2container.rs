@@ -6,16 +6,15 @@ use alloc::vec::Vec;
 
 use g2g_core::Colorimetry;
 
-use crate::annexb::BitReader;
 use crate::av2obu::{
-    is_sync_sample, obus, Obu, SequenceHeader, SEQUENCE_HEADER, TEMPORAL_DELIMITER,
+    content_colorimetry, is_sync_sample, obus, Obu, SequenceHeader, CONTENT_INTERPRETATION,
+    SEQUENCE_HEADER, TEMPORAL_DELIMITER,
 };
 
 const LAYER_CONFIGURATION: u8 = 16;
 const ATLAS_SEGMENT: u8 = 17;
 const OPERATING_POINT_SET: u8 = 18;
 const MULTI_STREAM_DECODER_OPERATION: u8 = 20;
-const CONTENT_INTERPRETATION: u8 = 24;
 const PADDING: u8 = 25;
 
 // the types an MP4 track header has in place of its samples
@@ -28,44 +27,6 @@ fn is_decoder_config(obu: &Obu<'_>) -> bool {
             | OPERATING_POINT_SET
             | MULTI_STREAM_DECODER_OPERATION
     )
-}
-
-// None when the OBU has no colour description
-fn content_colorimetry(payload: &[u8]) -> Option<Colorimetry> {
-    let mut bits = BitReader::new(payload);
-    let _scan_type = bits.read_bits(2)?;
-    let has_color_description = bits.read_bit()? == 1;
-    if !has_color_description {
-        return None;
-    }
-    // the chroma position, pixel aspect and timing flags, then two reserved bits
-    bits.skip_bits(5)?;
-    let mut preset = 0;
-    while bits.read_bit()? == 1 {
-        preset += 1;
-    }
-    let preset = (preset << 2) | bits.read_bits(2)?;
-    // the colour primaries, transfer characteristics and matrix coefficients codepoints
-    let [primaries, transfer, matrix] = match preset {
-        0 => [
-            bits.read_bits(8)? as u8,
-            bits.read_bits(8)? as u8,
-            bits.read_bits(8)? as u8,
-        ],
-        1 => [1, 1, 1],
-        2 => [9, 16, 9],
-        3 => [9, 18, 9],
-        4 => [1, 13, 0],
-        5 => [1, 13, 5],
-        _ => return None,
-    };
-    let is_full_range = bits.read_bit()? == 1;
-    Some(Colorimetry::from_cicp(
-        primaries,
-        transfer,
-        matrix,
-        is_full_range,
-    ))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

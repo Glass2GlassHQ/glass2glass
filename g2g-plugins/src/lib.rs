@@ -171,6 +171,7 @@ pub mod av1parse;
 #[cfg(feature = "std")]
 mod av2container;
 mod av2obu;
+pub mod av2parse;
 pub mod avoffset;
 pub mod tonegeneratesrc;
 // `dtmfsrc` / `dtmfdetect`: ITU-T Q.23 tones and a Goertzel detector.
