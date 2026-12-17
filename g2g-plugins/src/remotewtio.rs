@@ -9,7 +9,7 @@
 //!
 //! A WebTransport stream is a QUIC stream, so it is a *byte* stream with no
 //! message boundaries: the framing is the `remote` TCP pair's `u32` length prefix
-//! (shared with it in [`crate::remotewire`]), not the WebSocket pair's
+//! (shared with it in `crate::remotewire`), not the WebSocket pair's
 //! one-message-per-packet.
 //!
 //! The other video modes ride the same session. `stream-per-frame` puts every
@@ -20,8 +20,8 @@
 //! Once datagrams sit unsent for the sink's `frame-timeout`, the sender drops
 //! every data frame until quinn's datagram queue empties, then asks for a
 //! keyframe and resumes with it.
-//! Each packet carries a [`PacketOrder`], from which the receiver restores send order and skips frames that will not arrive. Receiving
-//! is mode-free, [`QuicStream::recv`] takes packets from whichever the peer used.
+//! Each packet carries a `PacketOrder`, from which the receiver restores send order and skips frames that will not arrive. Receiving
+//! is mode-free, `QuicStream::recv` takes packets from whichever the peer used.
 //! The receiver writes keyframe requests on its half of the bidirectional stream.
 //!
 //! A data channel (`open_data_channel` on the sink and source) is a second

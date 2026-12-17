@@ -17,7 +17,7 @@
 //! side. This is the general, media-agnostic form of the bespoke
 //! browser-to-server detect offload.
 //!
-//! `RemoteSink` is the TCP *client* (it dials the [`RemoteSrc`] server). It
+//! `RemoteSink` is the TCP *client* (it dials the [`RemoteSrc`](crate::remotesrc::RemoteSrc) server). It
 //! connects in `configure_pipeline` and sends the negotiated caps as the first
 //! wire packet (so the server discovers the media type from the stream), then
 //! forwards each subsequent packet from `process`. Only CPU-memory frames cross

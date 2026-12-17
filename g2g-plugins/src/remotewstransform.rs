@@ -12,7 +12,7 @@
 //! The shared machinery (the FIFO round-trip protocol, caps dedup, the
 //! `AsyncElement` glue) lives in [`RemoteTransform`](crate::remotetransform); this
 //! file supplies only the WebSocket transport's transform role. The transport
-//! itself is the sink's [`WsClient`](crate::remotewssink::WsClient).
+//! itself is the sink's [`WsClient`].
 
 use alloc::boxed::Box;
 use alloc::string::String;

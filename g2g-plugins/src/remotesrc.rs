@@ -5,7 +5,7 @@
 //! Remote transport source (`remote` feature): the receive half of the
 //! distributed-graph primitive, the inverse of [`RemoteSink`](crate::remotesink).
 //!
-//! `RemoteSrc` is the TCP *server*: it listens, accepts one [`RemoteSink`]
+//! `RemoteSrc` is the TCP *server*: it listens, accepts one [`RemoteSink`](crate::remotesink::RemoteSink)
 //! connection, and reconstructs the `PipelinePacket` stream the sink serialized
 //! ([`g2g_core::wire`], length-framed). It is media-agnostic: the stream's first
 //! wire packet is the sender's negotiated `CapsChanged`, so the source

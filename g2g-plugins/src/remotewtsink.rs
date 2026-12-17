@@ -23,7 +23,7 @@
 //! [`G2gError::UnsupportedDomain`](g2g_core::G2gError), exactly as any CPU sink
 //! already requires.
 //!
-//! `RemoteWtSink` is the client by default (it dials the [`RemoteWtSrc`]
+//! `RemoteWtSink` is the client by default (it dials the [`RemoteWtSrc`](crate::remotewtsrc::RemoteWtSrc)
 //! server); `mode=listener` makes it bind `location` and wait for a calling
 //! source instead. A `quic://` location is raw QUIC, `https://` WebTransport. The QUIC +
 //! HTTP/3 CONNECT handshake is async, so as with the WebSocket sink the connect is
@@ -32,7 +32,7 @@
 //! named by its SHA-256 digest in `server-certificate-hashes` (what a browser's
 //! `serverCertificateHashes` option does for a self-signed certificate).
 //!
-//! `video-mode` picks how frames travel, see [`remotewtio`](crate::remotewtio).
+//! `video-mode` picks how frames travel, see [`remotewtio`].
 //! In the modes that reset or drop frames, `frame-timeout` asks the encoder for
 //! a keyframe once a frame stream goes unacknowledged or datagrams wait unsent
 //! that long, and a keyframe request from the receiving source reaches the encoder the same way.

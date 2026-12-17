@@ -12,7 +12,7 @@
 //! The shared machinery (the FIFO round-trip protocol, caps dedup, the
 //! `AsyncElement` glue) lives in [`RemoteTransform`](crate::remotetransform); this
 //! file supplies only the WebTransport transport's transform role. The transport
-//! itself is the sink's [`WtClient`](crate::remotewtsink::WtClient).
+//! itself is the sink's [`WtClient`].
 //!
 //! The sink's `video-mode` is deliberately not offered here: the round trip
 //! pairs one reply with each request, so a dropped request would leave the

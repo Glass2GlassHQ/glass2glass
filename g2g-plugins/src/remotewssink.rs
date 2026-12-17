@@ -20,7 +20,7 @@
 //! turning the bespoke browser->detect-server shim into an instance of the
 //! media-agnostic primitive.
 //!
-//! `RemoteWsSink` is the WebSocket *client* (it dials the [`RemoteWsSrc`]
+//! `RemoteWsSink` is the WebSocket *client* (it dials the [`RemoteWsSrc`](crate::remotewssrc::RemoteWsSrc)
 //! server). The WebSocket handshake is async, so unlike the TCP sink (which
 //! connects synchronously in `configure_pipeline`) the connect is deferred to
 //! the first `process` call, where a runtime context is guaranteed; the caps are

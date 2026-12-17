@@ -17,7 +17,7 @@
 //! and every subsequent packet in `run`, ending on the sender's `Eos` (or a clean
 //! WebSocket close).
 //!
-//! The client may be a native [`RemoteWsSink`] or a browser `g2g-web` element
+//! The client may be a native [`RemoteWsSink`](crate::remotewssink::RemoteWsSink) or a browser `g2g-web` element
 //! (`WsWireSink`) speaking the identical wire codec: the server does not care
 //! which, so a decoded-frame edge cut in a browser graph lands here and the
 //! downstream native subgraph runs exactly as it would locally.
