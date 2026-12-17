@@ -97,6 +97,7 @@ cargo check -p g2g-plugins --no-default-features
 | `MfVideoSrc` (camera) | `mf-video-src` | Windows + Media Foundation |
 | `Av1Enc` (pure-Rust `rav1e`) | `av1-encode` | none |
 | `VpxEnc` (VP8 / VP9 via libvpx, in the Linux, macOS and Windows release binaries) | `vpx` | libvpx, libclang at build |
+| `SvtAv2Enc` (`svtav2enc`: AV2 from 8 or 10 bit 4:2:0, 4:2:2 and 4:4:4, for recording rather than live use) | `svt-av2` | SVT-AV2 built from source (below), libclang at build |
 | `MjpegDec` / `MjpegEnc` (pure Rust) | `mjpeg`, `mjpeg-encode` | none |
 | `PngDec` / `PngEnc` (pure Rust) | `png` | none |
 | `WebPDec` (lossy + lossless, pure Rust) | `webp` | none |
@@ -216,6 +217,24 @@ export PKG_CONFIG_PATH=$HOME/opt/mpeghdec/share/pkgconfig LD_LIBRARY_PATH=$HOME/
 tools/mpegh-fixtures.sh
 cargo test -p g2g-plugins --features std,mpegh --test m2620_mpegh_demux --test m2621_mpeghdec --test m2622_mpeghuimanager
 ```
+
+### SVT-AV2
+
+No distro packages SVT-AV2, so build it from source. Its API changes between
+commits, and the tests pass against the one below.
+
+```sh
+git clone https://github.com/AOMediaCodec/SVT-AV2 ~/opt/svt-av2-src
+git -C ~/opt/svt-av2-src checkout 641d8b9d7469242a367f874a2303d972f0ec681d
+cmake -S ~/opt/svt-av2-src -B ~/opt/svt-av2-src/build -DCMAKE_BUILD_TYPE=Release \
+      -DCMAKE_INSTALL_LIBDIR=lib -DCMAKE_INSTALL_PREFIX=$HOME/opt/svt-av2
+cmake --build ~/opt/svt-av2-src/build --parallel --target install
+export PKG_CONFIG_PATH=$HOME/opt/svt-av2/lib/pkgconfig LD_LIBRARY_PATH=$HOME/opt/svt-av2/lib
+cargo test -p g2g-plugins --features svt-av2 --lib svtav2enc
+```
+
+`svtav2enc` writes an AV2 OBU stream, which `filesink` saves as a `.obu` file that
+libavm's `avmdec` plays. g2g has no AV2 decoder or muxer.
 
 The test streams are CC BY-NC-ND, so `tools/mpegh-fixtures.sh` downloads them
 into the gitignored `g2g-plugins/tests/fixtures/mpegh` and the tests skip

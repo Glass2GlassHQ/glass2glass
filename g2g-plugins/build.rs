@@ -11,7 +11,8 @@
 //! var Cargo sets when the feature is on. Without it this script does nothing, so
 //! the default `no_std` build pulls in neither GStreamer nor a C compiler.
 //!
-//! With the `vpx` feature it also runs bindgen over the installed libvpx headers.
+//! With the `vpx` and `svt-av2` features it also runs bindgen over the installed
+//! libvpx and SVT-AV2 headers.
 
 fn main() {
     println!("cargo:rerun-if-changed=csrc/gstwrap_host.c");
@@ -39,6 +40,8 @@ fn main() {
 
     #[cfg(feature = "vpx")]
     generate_vpx_bindings();
+    #[cfg(feature = "svt-av2")]
+    generate_svt_av2_bindings();
 
     build_decklink_shim();
 
@@ -88,19 +91,10 @@ fn generate_vpx_bindings() {
     let vpx = pkg_config::Config::new()
         .probe("vpx")
         .expect("libvpx dev package (pkg-config `vpx`) is required for the `vpx` feature");
-    let include_args = vpx
-        .include_paths
-        .iter()
-        .map(|path| format!("-I{}", path.display()));
-    let bindings = bindgen::Builder::default()
-        .header_contents(
-            "vpx_wrapper.h",
-            "#include <vpx/vpx_codec.h>\n#include <vpx/vpx_encoder.h>\n#include <vpx/vp8cx.h>\n",
-        )
-        .clang_args(include_args)
-        .parse_callbacks(Box::new(bindgen::CargoCallbacks::new()))
-        .use_core()
-        .prepend_enum_name(false)
+    let bindings = c_header_bindings(
+        &vpx,
+        "#include <vpx/vpx_codec.h>\n#include <vpx/vpx_encoder.h>\n#include <vpx/vp8cx.h>\n",
+    )
         .allowlist_function(
             "vpx_codec_vp8_cx|vpx_codec_vp9_cx|vpx_codec_enc_config_default|vpx_codec_enc_init_ver\
              |vpx_codec_control_|vpx_img_wrap|vpx_codec_encode|vpx_codec_get_cx_data|vpx_codec_destroy",
@@ -109,14 +103,48 @@ fn generate_vpx_bindings() {
         .allowlist_var(
             "VPX_ENCODER_ABI_VERSION|VPX_CODEC_OK|VPX_CODEC_CX_FRAME_PKT\
              |VPX_ERROR_RESILIENT_DEFAULT|VPX_DL_REALTIME|VPX_IMG_FMT_I420",
+        );
+    write_bindings(bindings, "vpx_ffi.rs");
+}
+
+#[cfg(feature = "svt-av2")]
+fn generate_svt_av2_bindings() {
+    let svt_av2 = pkg_config::Config::new()
+        .probe("svtav2")
+        .expect("SVT-AV2 (pkg-config `svtav2`) is required for the `svt-av2` feature");
+    let bindings = c_header_bindings(&svt_av2, "#include <svt_av2_enc.h>\n")
+        .allowlist_function(
+            "svt_av2_enc_(init_handle|parse_parameter|set_parameter|init|send_picture|get_packet\
+             |release_out_buffer|deinit|deinit_handle)",
         )
-        .generate()
-        .expect("bindgen generates the libvpx encoder bindings");
+        .allowlist_type("SvtIOFormat|SvtAv2PictureType|SvtAv2RcMode")
+        .allowlist_var("SVT_BUFFERFLAG_EOS");
+    write_bindings(bindings, "svtav2_ffi.rs");
+}
+
+#[cfg(any(feature = "vpx", feature = "svt-av2"))]
+fn c_header_bindings(library: &pkg_config::Library, includes: &str) -> bindgen::Builder {
+    let include_args = library
+        .include_paths
+        .iter()
+        .map(|path| format!("-I{}", path.display()));
+    bindgen::Builder::default()
+        .header_contents("wrapper.h", includes)
+        .clang_args(include_args)
+        .parse_callbacks(Box::new(bindgen::CargoCallbacks::new()))
+        .use_core()
+        .prepend_enum_name(false)
+}
+
+#[cfg(any(feature = "vpx", feature = "svt-av2"))]
+fn write_bindings(bindings: bindgen::Builder, file_name: &str) {
     let out_dir =
         std::path::PathBuf::from(std::env::var_os("OUT_DIR").expect("cargo sets OUT_DIR"));
     bindings
-        .write_to_file(out_dir.join("vpx_ffi.rs"))
-        .expect("write vpx_ffi.rs to OUT_DIR");
+        .generate()
+        .expect("bindgen generates the bindings")
+        .write_to_file(out_dir.join(file_name))
+        .expect("write the bindings to OUT_DIR");
 }
 
 // Only the dispatch file is compiled from the SDK: it dlopens libDeckLinkAPI.so at

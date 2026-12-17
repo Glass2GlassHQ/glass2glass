@@ -752,8 +752,8 @@ it, both through `wp_viewporter`. A caps change to a new size in the same format
 window rather than opening another. Encoders carry the input ratio to their output caps.
 `x264enc` and `ffmpegenc` set libavcodec's `sample_aspect_ratio`, which its encoders
 write as the VUI sample aspect, and `nvenc` sets NVENC's display aspect, from which
-the driver derives it. `openh264enc`, `vpxenc` and `av1enc` carry it on the caps
-only. `mp4mux` writes a `pasp` box for an exact ratio and widens the `tkhd` width
+the driver derives it. `openh264enc`, `vpxenc`, `av1enc` and `svtav2enc` carry it on
+the caps only. `mp4mux` writes a `pasp` box for an exact ratio and widens the `tkhd` width
 by it, as qtmux and ffmpeg do. `matroskamux` writes nothing for square pixels, else
 the reduced display aspect under `DisplayUnit` 3, or in a WebM file, which allows
 only pixels, a display size with one side stretched and rounded (gst's formula).

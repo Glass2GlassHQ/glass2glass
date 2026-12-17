@@ -160,6 +160,28 @@ pub(crate) fn h264_nal_type(nal: &[u8]) -> Option<u8> {
         .map(|b| b & 0x1F)
 }
 
+fn av2_keyframe(temporal_unit: &[u8]) -> bool {
+    const OBU_CLOSED_LOOP_KEY: u8 = 4;
+    const OBU_OPEN_LOOP_KEY: u8 = 5;
+    let mut position = 0;
+    while position < temporal_unit.len() {
+        let Some(size) = crate::av1parse::read_leb128(temporal_unit, &mut position) else {
+            return false;
+        };
+        let Some(&header) = temporal_unit.get(position).filter(|_| size > 0) else {
+            return false;
+        };
+        if matches!(
+            (header >> 2) & 0x1F,
+            OBU_CLOSED_LOOP_KEY | OBU_OPEN_LOOP_KEY
+        ) {
+            return true;
+        }
+        position = position.saturating_add(size as usize);
+    }
+    false
+}
+
 /// Whether an access unit (either framing) begins a keyframe for `codec`: an
 /// H.264 IDR (NAL type 5), an H.265 IRAP picture (types 16..=23, covering
 /// BLA / IDR / CRA), an MPEG-4 Part 2 I-VOP (VOP start code 0xB6 whose
@@ -175,6 +197,9 @@ pub(crate) fn au_is_keyframe(codec: VideoCodec, au: &[u8]) -> bool {
     }
     if codec == VideoCodec::Av1 {
         return crate::av1parse::av1_keyframe(au);
+    }
+    if codec == VideoCodec::Av2 {
+        return av2_keyframe(au);
     }
     nal_units_contain_keyframe(codec, nal_units_any(au))
 }
@@ -1036,6 +1061,29 @@ pub(crate) fn sample_alignment(codec: VideoCodec) -> g2g_core::BitstreamAlignmen
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_av2_keyframe_is_found_by_its_obu_type() {
+        const TEMPORAL_DELIMITER: [u8; 2] = [1, 2 << 2];
+        let unit = |obu_type: u8| {
+            let mut unit = TEMPORAL_DELIMITER.to_vec();
+            // an OBU of 130 bytes, header included, whose size takes two leb128 bytes
+            unit.extend([0x82, 0x01, obu_type << 2]);
+            unit.extend([0xFF; 129]);
+            unit
+        };
+        let is_keyframe = |unit: &[u8]| au_is_keyframe(VideoCodec::Av2, unit);
+        let (closed_loop_key, open_loop_key, regular_tile_group) = (4, 5, 7);
+        assert!(is_keyframe(&unit(closed_loop_key)));
+        assert!(is_keyframe(&unit(open_loop_key)));
+        assert!(!is_keyframe(&unit(regular_tile_group)));
+        assert!(is_keyframe(
+            &[unit(regular_tile_group), unit(closed_loop_key)].concat()
+        ));
+        assert!(!is_keyframe(&[]));
+        assert!(!is_keyframe(&[0x82]), "a size cut short");
+        assert!(!is_keyframe(&[0, 0, 0]), "OBUs of size zero");
+    }
 
     #[test]
     fn nals_with_forbidden_zero_bit_have_no_type() {

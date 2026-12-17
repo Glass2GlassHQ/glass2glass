@@ -753,6 +753,10 @@ rav1d = ["std", "dep:re_rav1d"]
 # (Windows: vcpkg `libvpx`; Debian/Ubuntu: `libvpx-dev`; Fedora: `libvpx-devel`).
 # Implies std.
 vpx = ["std", "dep:bindgen"]
+# AV2 encode via SVT-AV2 (SvtAv2Enc, FFI generated in build.rs). Links the system
+# libsvtav2 through pkg-config and runs bindgen (needs libclang) at build. No distro
+# packages it, build it from github.com/AOMediaCodec/SVT-AV2. Implies std.
+svt-av2 = ["std", "dep:bindgen"]
 # Motion-JPEG decode via the pure-Rust `zune-jpeg` decoder (MjpegDec,
 # CompressedVideo{Mjpeg} -> RawVideo{Rgba8}). No system deps; the MJPEG output
 # of cheap UVC webcams (pairs with v4l2src / mfvideosrc). Implies std (zune's
@@ -1464,7 +1468,7 @@ web-sys = { version = "0.3", optional = true, features = [
 [build-dependencies]
 cc = "1"
 pkg-config = "0.3"
-# Generates the libvpx encoder FFI from the installed headers (vpx feature).
+# Generates the libvpx and SVT-AV2 FFI from the installed headers (vpx and svt-av2 features).
 bindgen = { version = "0.73", optional = true }
 
 [dev-dependencies]

@@ -394,6 +394,17 @@ jobs:
           sudo ldconfig
       - name: test g2g-plugins (jpegxs + st2110)
         run: cargo test -p g2g-plugins --locked --features st2110,jpegxs --lib --test m605_jpegxs_st2110 jpegxs
+      # ubuntu packages no SVT-AV2, and its API changes between commits, so the svt-av2 feature links a pinned one
+      - name: build SVT-AV2
+        run: |
+          git clone --filter=blob:none https://github.com/AOMediaCodec/SVT-AV2 "$RUNNER_TEMP/svt-av2"
+          git -C "$RUNNER_TEMP/svt-av2" checkout 641d8b9d7469242a367f874a2303d972f0ec681d
+          cmake -S "$RUNNER_TEMP/svt-av2" -B "$RUNNER_TEMP/svt-av2-build" -DCMAKE_BUILD_TYPE=Release -DBUILD_APPS=OFF
+          cmake --build "$RUNNER_TEMP/svt-av2-build" -j "$(nproc)"
+          sudo cmake --install "$RUNNER_TEMP/svt-av2-build"
+          sudo ldconfig
+      - name: test g2g-plugins (svt-av2)
+        run: cargo test -p g2g-plugins --locked --features svt-av2 --lib svtav2enc
       # Plugin loading v1 (same-toolchain dlopen) + v2 (frozen C ABI, M1010):
       # each test builds its fixture cdylib (v2 also compiles the plain-C
       # plugin with cc), so the dynamic boundary is exercised, not just checked.

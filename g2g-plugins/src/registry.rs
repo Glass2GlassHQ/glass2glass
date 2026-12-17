@@ -240,6 +240,8 @@ use crate::srtpenc::SrtpEnc;
 use crate::srtsink::SrtSink;
 #[cfg(feature = "srt")]
 use crate::srtsrc::SrtSrc;
+#[cfg(feature = "svt-av2")]
+use crate::svtav2enc::SvtAv2Enc;
 #[cfg(all(target_os = "linux", feature = "jpegxs"))]
 use crate::svtjpegxs::{SvtJpegXsDec, SvtJpegXsEnc};
 #[cfg(feature = "tcp")]
@@ -372,6 +374,7 @@ fn encode_provider(target: &Caps) -> Option<&'static [EncoderChoice]> {
     static VP8: &[EncoderChoice] = &[EncoderChoice::with_props("vpxenc", &[("codec", "vp8")])];
     static VP9: &[EncoderChoice] = &[EncoderChoice::with_props("vpxenc", &[("codec", "vp9")])];
     static AV1: &[EncoderChoice] = &[EncoderChoice::plain("av1enc")];
+    static AV2: &[EncoderChoice] = &[EncoderChoice::plain("svtav2enc")];
     static MJPEG: &[EncoderChoice] = &[EncoderChoice::plain("mjpegenc")];
     static PNG: &[EncoderChoice] = &[EncoderChoice::plain("pngenc")];
     static PNM: &[EncoderChoice] = &[EncoderChoice::plain("pnmenc")];
@@ -391,6 +394,7 @@ fn encode_provider(target: &Caps) -> Option<&'static [EncoderChoice]> {
             V::Vp8 => VP8,
             V::Vp9 => VP9,
             V::Av1 => AV1,
+            V::Av2 => AV2,
             V::Mjpeg => MJPEG,
             V::Png => PNG,
             V::Pnm => PNM,
@@ -3221,6 +3225,7 @@ pub static FEATURE_GATED_ELEMENTS: &[FeatureGatedElement] = &{
         "webrtcechoprobe" => "webrtcdsp";
         "av1enc" => "av1-encode";
         "vpxenc" => "vpx";
+        "svtav2enc" => "svt-av2";
         "mjpegdec" => "mjpeg";
         "mjpegenc" => "mjpeg-encode";
         "pngdec" => "png";
@@ -3559,6 +3564,10 @@ fn register_feature_gated(reg: &mut Registry) {
     #[cfg(feature = "vpx")]
     reg.register_launch(LaunchFactory::of::<VpxEnc>("vpxenc", || {
         Box::new(VpxEnc::new())
+    }));
+    #[cfg(feature = "svt-av2")]
+    reg.register_launch(LaunchFactory::of::<SvtAv2Enc>("svtav2enc", || {
+        Box::new(SvtAv2Enc::new())
     }));
     #[cfg(feature = "mjpeg")]
     reg.register_launch(LaunchFactory::of::<MjpegDec>("mjpegdec", || {

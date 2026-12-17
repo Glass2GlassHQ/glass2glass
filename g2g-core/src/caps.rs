@@ -1010,6 +1010,7 @@ pub(crate) fn codec_gst_media_type(c: VideoCodec) -> String {
         VideoCodec::Tiff => "image/tiff",
         VideoCodec::Exr => "image/x-exr",
         VideoCodec::Bmp => "image/bmp",
+        VideoCodec::Av2 => "video/x-av2",
         // GStreamer keeps VC-1 under the Windows Media Video type, told apart
         // by `wmvversion=3, format=WVC1`; the fields do not survive here, so the
         // codec split stays in the caps.
@@ -2524,6 +2525,7 @@ pub enum VideoCodec {
     Tiff,
     Exr,
     Bmp,
+    Av2,
 }
 
 // The tag a container stores for a codec, in the namespace that gives it meaning.

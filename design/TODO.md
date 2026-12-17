@@ -437,6 +437,8 @@ unless it says otherwise.
   `gdkpixbufdec`, `rsvgdec`, `flxdec`, `vmncdec`,
   `codecalpha` (`alphacombine`, `codecalphademux`,
   `vp8alphadecodebin`), `jp2kdecimator`.
+- **AV2:** decode it, with libavm or dav2d, and carry it in IVF, MP4 and
+  Matroska. `svtav2enc` output can only go to a file or another process.
 - **Lossless compression:** compress and decompress frames on a worker pool so
   4K capture keeps up (one core compresses 4K NV12 at level 6 in about 180 ms);
   read tiled `uncv`, multi-Y 4:2:2 with sample blocks or higher bit depths,

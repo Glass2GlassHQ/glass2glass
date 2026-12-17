@@ -49,6 +49,7 @@ impl EmitFeedback {
     #[cfg(any(
         feature = "av1-encode",
         feature = "vpx",
+        feature = "svt-av2",
         all(target_os = "linux", any(feature = "openh264", feature = "v4l2")),
         all(
             any(target_os = "linux", target_os = "macos", windows),

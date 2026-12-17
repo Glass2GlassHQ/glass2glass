@@ -111,7 +111,8 @@ segmented recording, and additional demuxers such as MXF. [Containers and byte s
 ## 4. Encoders
 
 The software paths include `openh264enc` (H.264 on Linux), `x264enc` (H.264
-via libavcodec), `av1enc` (AV1 via rav1e), and `vp8enc` / `vp9enc` (libvpx).
+via libavcodec), `av1enc` (AV1 via rav1e), `svtav2enc` (AV2 via SVT-AV2), and `vp8enc` /
+`vp9enc` (libvpx).
 For audio, use `opusenc` or an AAC encoder such as `avenc_aac` or macOS
 `atenc`. GPU and platform encoders are listed in chapter 8.
 

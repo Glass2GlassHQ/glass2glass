@@ -521,6 +521,7 @@ impl CapsSet {
             "video/x-vp8" => compressed_set(VideoCodec::Vp8),
             "video/x-vp9" => compressed_set(VideoCodec::Vp9),
             "video/x-av1" => compressed_set(VideoCodec::Av1),
+            "video/x-av2" => compressed_set(VideoCodec::Av2),
             "image/jpeg" => compressed_set(VideoCodec::Mjpeg),
             "image/png" => compressed_set(VideoCodec::Png),
             "image/webp" => compressed_set(VideoCodec::WebP),

@@ -134,6 +134,7 @@ mod inputstamp;
     feature = "metadata",
     feature = "av1-encode",
     feature = "vpx",
+    feature = "svt-av2",
     feature = "opus",
     all(any(target_os = "linux", windows), feature = "nvenc"),
     all(target_os = "macos", feature = "audiotoolbox-aac"),
@@ -1719,6 +1720,7 @@ pub mod mfaacencode;
 #[cfg(any(
     feature = "av1-encode",
     feature = "vpx",
+    feature = "svt-av2",
     feature = "opus",
     all(
         any(target_os = "linux", target_os = "macos", windows),
@@ -1755,6 +1757,9 @@ pub mod rav1ddec;
 // links system libvpx, gated behind the `vpx` feature.
 #[cfg(feature = "vpx")]
 pub mod vpxenc;
+
+#[cfg(feature = "svt-av2")]
+pub mod svtav2enc;
 
 // Motion-JPEG decode via the pure-Rust zune-jpeg crate (no system deps).
 #[cfg(feature = "mjpeg")]
