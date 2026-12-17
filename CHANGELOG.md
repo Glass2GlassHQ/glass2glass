@@ -6,6 +6,7 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- `glsink` keeps playing and closes when its window is hidden, where Mesa blocked it forever.
 - `g2g-control-latency --passphrase` lets the robot listen beyond loopback, which it refused before.
 - A seek relayed to a follower pipeline by two `ipcpipelinesrc` at once is answered on both, where one waited forever.
 - M2746: `remotewtcamerasink` and `remotewtcamerasrc` carry more cameras on a `remotewtsink` connection with shared timestamps and one bitrate target split by `max-bitrate`.

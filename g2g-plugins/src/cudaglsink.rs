@@ -495,8 +495,7 @@ impl AsyncElement for CudaGlSink {
                         return Ok(());
                     }
                     let tx = self.cmd_tx.as_ref().ok_or(G2gError::NotConfigured)?;
-                    // Block until the worker presents this frame (vsync-paced
-                    // by the compositor's release of the EGL back buffer).
+                    // Block until the worker presents this frame.
                     present_on_worker(tx, buf, timing.arrival_ns, &self.window_closed).await?;
                     Ok(())
                 }

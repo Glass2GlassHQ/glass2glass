@@ -265,6 +265,8 @@ impl EglWindow {
             )
         }?;
         egl.make_current(display, Some(surface), Some(surface), Some(context))?;
+        // mesa's swap waits for a frame callback at any interval above 0, and a hidden window gets none
+        egl.swap_interval(display, 0)?;
 
         // glow loads GL ES entry points through eglGetProcAddress.
         // SAFETY: `egl.get_proc_address` resolves GL ES symbols against the context
