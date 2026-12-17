@@ -890,13 +890,16 @@ impl QuicStream {
                 },
             );
             let max_datagram_len = self.link.session.max_datagram_size();
-            for shard in shard_frame(
+            let shards = shard_frame(
                 self.camera,
                 order.frames_before,
                 &bytes,
                 max_datagram_len,
                 &self.sending.path_loss,
-            )? {
+            )?;
+            lock(&self.link.bitrate)
+                .count_datagram_frame(bytes.len(), shards.iter().map(Bytes::len).sum());
+            for shard in shards {
                 self.link.session.send_datagram(shard).map_err(wt_err)?;
             }
             return Ok(());

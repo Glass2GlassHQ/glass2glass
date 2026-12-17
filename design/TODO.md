@@ -245,6 +245,9 @@ libraries installed.
   latency of `remotesink` / `remotesrc` and `remotewtsink` / `remotewtsrc`
   between two machines that reach each other directly, not through an ssh
   tunnel.
+- **`remotewtsink max-bitrate` on a busy CPU.** Late acknowledgements raise the
+  round trip, which counts as congestion, so the target sits near `min-bitrate`
+  on a clear link. Tell a late acknowledgement from a queue on the link.
 - Pass video and audio between processes on Windows. `shmsink`, `unixfdsink`
   and the DMABUF / CUDA IPC elements are Linux only.
 - **io_uring receive for ST 2110.** Profile an uncompressed 1080p60 receive

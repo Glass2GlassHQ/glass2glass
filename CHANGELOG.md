@@ -7,6 +7,7 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 ## Unreleased
 
 - M2747: `svtav2enc` encodes AV2 with SVT-AV2 behind the `svt-av2` feature, and `VideoCodec::Av2` is `video/x-av2`.
+- `remotewtsink max-bitrate` in `datagrams` mode counts its repair shards, so a link that slows down no longer keeps a long queue.
 - `remotewtsink max-bitrate` drops below the rate of a link that slows down within two 250 ms steps, where it counted queued packets as delivered.
 - `remotewtsink` succeeds when the receiver process exits at the end of the stream, where it failed after 5 s.
 - `remotewtsrc` logs both wire versions when the sender is another release, and a 0.20.0 receiver fails on a newer sender, where it waited forever.

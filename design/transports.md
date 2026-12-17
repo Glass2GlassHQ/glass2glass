@@ -1117,8 +1117,8 @@ a round trip over the limit counts only when it is rising, and not in the
 first interval, because quinn's smoothed round trip still carries the
 receiver's startup and falls from it. After that,
 congestion sets the target to 85% of the bytes the peer acknowledged in that
-interval, and a clear interval raises it 5%, always within `min-bitrate` and
-`max-bitrate`. quinn's stats have no acknowledged count, so every session's
+interval, less the share that repair shards take in `datagrams` mode, and a clear
+interval raises it 5%, always within `min-bitrate` and `max-bitrate`. quinn's stats have no acknowledged count, so every session's
 congestion controller is wrapped in one that adds it up. The encoder still opens
 at its own `bitrate`, so the first keyframe is sized for that rate. `nvenc` and
 `mfencode` retarget the live session. `ffmpegenc` reopens its encoder, which

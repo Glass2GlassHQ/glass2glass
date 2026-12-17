@@ -136,6 +136,12 @@ struct CameraBitrate {
     reported_bps: Option<u64>,
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct DatagramFrameBytes {
+    encoded: u64,
+    sharded: u64,
+}
+
 #[derive(Debug)]
 pub(crate) struct BitrateAdaptation {
     cameras: BTreeMap<u8, CameraBitrate>,
@@ -144,6 +150,7 @@ pub(crate) struct BitrateAdaptation {
     backlogged_in_interval: bool,
     slow_start: bool,
     judged_an_interval: bool,
+    datagram_frames_in_interval: DatagramFrameBytes,
 }
 
 impl Default for BitrateAdaptation {
@@ -155,6 +162,7 @@ impl Default for BitrateAdaptation {
             backlogged_in_interval: false,
             slow_start: true,
             judged_an_interval: false,
+            datagram_frames_in_interval: DatagramFrameBytes::default(),
         }
     }
 }
@@ -209,6 +217,11 @@ impl BitrateAdaptation {
         }
     }
 
+    pub(crate) fn count_datagram_frame(&mut self, encoded_bytes: usize, sharded_bytes: usize) {
+        self.datagram_frames_in_interval.encoded += encoded_bytes as u64;
+        self.datagram_frames_in_interval.sharded += sharded_bytes as u64;
+    }
+
     pub(crate) fn observe(&mut self, sample: PathSample) {
         self.backlogged_in_interval |= sample.backlogged;
         let Some(start) = self.interval_start else {
@@ -231,7 +244,13 @@ impl BitrateAdaptation {
             let delivered_bits = sample.delivered_bytes.saturating_sub(start.delivered_bytes) * 8;
             let delivered_bps =
                 (u128::from(delivered_bits) * 1_000_000 / elapsed.as_micros().max(1)) as u64;
-            (delivered_bps * DECREASE_PERCENT_OF_DELIVERED / 100).min(self.total_target_bps)
+            let deliverable_bps = delivered_bps * DECREASE_PERCENT_OF_DELIVERED / 100;
+            let frames = self.datagram_frames_in_interval;
+            // repair shards take part of the link, so the encoders get only the rest of it
+            let encoded_bps = (u128::from(deliverable_bps) * u128::from(frames.encoded))
+                .checked_div(u128::from(frames.sharded))
+                .map_or(deliverable_bps, |bps| bps as u64);
+            encoded_bps.min(self.total_target_bps)
         } else if self.slow_start {
             self.total_target_bps * SLOW_START_MULTIPLIER
         } else {
@@ -241,6 +260,7 @@ impl BitrateAdaptation {
         self.interval_start = Some(sample);
         self.backlogged_in_interval = false;
         self.judged_an_interval = true;
+        self.datagram_frames_in_interval = DatagramFrameBytes::default();
     }
 
     pub(crate) fn take_target(&mut self, camera: u8) -> Option<u32> {
@@ -385,6 +405,19 @@ mod tests {
             adaptation.observe(congested);
             assert_eq!(adaptation.take_target(CAMERA), Some(1_700_000));
         }
+    }
+
+    #[test]
+    fn repair_shards_come_out_of_the_bitrate_the_encoders_get() {
+        let start = Instant::now();
+        let (mut adaptation, at) = at_the_ceiling(start);
+        adaptation.count_datagram_frame(40_000, 50_000);
+        adaptation.observe(congested_sample(start, at + ADAPT_INTERVAL));
+        assert_eq!(
+            adaptation.take_target(CAMERA),
+            Some(1_360_000),
+            "four fifths of 85 percent of the 2 Mbit/s that got through"
+        );
     }
 
     #[test]
