@@ -73,7 +73,7 @@ pub use bus_message::{decode_bus_message, encode_bus_message};
 /// pixel aspect ratio to both video caps; version 7 sends a frame's age since
 /// arrival instead of the sender's own arrival stamp; version 8 added the
 /// bitstream alignment to compressed video caps; version 9 starts every
-/// `remotewt` datagram with a kind byte.
+/// `remotewt` datagram with a kind byte and lists the sender's cameras.
 pub const WIRE_VERSION: u8 = 9;
 
 pub const ENCODABLE_DOMAINS: DomainSet =

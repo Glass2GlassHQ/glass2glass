@@ -6,6 +6,7 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- `remotewtcamerasrc` fails at startup when the sender has no camera of its number, where it waited forever.
 - `glsink` keeps playing and closes when its window is hidden, where Mesa blocked it forever.
 - `g2g-control-latency --passphrase` lets the robot listen beyond loopback, which it refused before.
 - A seek relayed to a follower pipeline by two `ipcpipelinesrc` at once is answered on both, where one waited forever.

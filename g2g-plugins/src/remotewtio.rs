@@ -38,9 +38,10 @@
 //! Every bidirectional stream the sender opens starts with one kind byte: 0 for
 //! the packet stream of a camera, followed by the camera number, 1 for the track
 //! `open_track` adds, a second length-framed packet stream that never waits behind
-//! the video. Camera 0 is the sink itself and `open_camera` adds the others. Each
-//! unidirectional stream starts with its camera number, and a video datagram has
-//! it after the kind byte.
+//! the video. Camera 0 is the sink itself and `open_camera` adds the others. The
+//! number 0 is followed by the count and the numbers of the others, so a source for
+//! a camera the sender does not have fails. Each unidirectional stream starts with
+//! its camera number, and a video datagram has it after the kind byte.
 
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -55,7 +56,7 @@ use core::time::Duration;
 use bytes::Bytes;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
-use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::task::{JoinError, JoinSet};
 use tokio::time::Instant;
 use web_transport_quinn::proto::ConnectRequest;
@@ -92,7 +93,7 @@ use crate::remotewire::{
     send_frame_bytes, send_framed, FramedRead, END_OF_STREAM_RECEIPT_TIMEOUT, MAX_WIRE_BODY,
 };
 use crate::remotewtcommand::{OperatorCommandInbox, OperatorCommandIntake, OperatorCommandOutbox};
-use crate::remotewtconnection::ConnectionEnd;
+use crate::remotewtconnection::{ConnectionEnd, MAIN_CAMERA};
 use crate::remotewtfec::{shard_frame, PathCounts, PathLoss, ShardAssembly, VIDEO_DATAGRAM};
 use crate::remotewtrate::{BitrateAdaptation, BitrateLimits, PathSample};
 use crate::remotewtsensor::{SensorInbox, SensorIntake, SensorOutbox};
@@ -134,9 +135,9 @@ impl WtLink {
             Connected::Quic(session) => {
                 Self::Quic(Arc::new(QuicLink::new(*session, end, cameras, channels)))
             }
-            Connected::WebSocket(websocket) => {
-                Self::WebSocket(Arc::new(WsLink::new(*websocket, cameras, channels).await))
-            }
+            Connected::WebSocket(websocket) => Self::WebSocket(Arc::new(
+                WsLink::new(*websocket, end, cameras, channels).await,
+            )),
         }
     }
 
@@ -166,6 +167,11 @@ impl WtLink {
         camera: u8,
         settings: VideoSettings,
     ) -> Result<WtStream, G2gError> {
+        let sender_cameras = match self {
+            Self::Quic(link) => &link.sender_cameras,
+            Self::WebSocket(link) => &link.sender_cameras,
+        };
+        check_sender_has(camera, sender_cameras.clone()).await?;
         Ok(match self {
             Self::Quic(link) => {
                 WtStream::Quic(Box::new(QuicStream::accept(link, camera, settings).await?))
@@ -188,6 +194,40 @@ impl WtLink {
             Self::WebSocket(link) => link.abandon(),
         }
     }
+}
+
+pub(crate) type SenderCameras = Option<BTreeSet<u8>>;
+
+async fn check_sender_has(
+    camera: u8,
+    mut sender_cameras: watch::Receiver<SenderCameras>,
+) -> Result<(), G2gError> {
+    let listed = sender_cameras
+        .wait_for(Option::is_some)
+        .await
+        .map_err(wt_err)?;
+    let cameras = listed.iter().flatten();
+    if cameras.clone().any(|&listed| listed == camera) {
+        return Ok(());
+    }
+    g2g_error!(
+        Target::category("remotewt"),
+        "the sender has no camera {camera}, its cameras are {:?}",
+        cameras.collect::<Vec<_>>()
+    );
+    Err(G2gError::NotConfigured)
+}
+
+pub(crate) fn cameras_besides_main(cameras: &BTreeSet<u8>) -> Vec<u8> {
+    cameras
+        .iter()
+        .copied()
+        .filter(|&camera| camera != MAIN_CAMERA)
+        .collect()
+}
+
+pub(crate) fn with_main_camera(others: &[u8]) -> BTreeSet<u8> {
+    others.iter().copied().chain([MAIN_CAMERA]).collect()
 }
 
 pub(crate) fn camera_not_open(camera: u8) -> G2gError {
@@ -602,6 +642,8 @@ struct CameraArrivals {
 #[derive(Debug)]
 pub(crate) struct QuicLink {
     session: Session,
+    cameras: BTreeSet<u8>,
+    sender_cameras: watch::Receiver<SenderCameras>,
     untaken_arrivals: Mutex<BTreeMap<u8, CameraArrivals>>,
     datagram_queue: Mutex<DatagramQueue>,
     bitrate: Mutex<BitrateAdaptation>,
@@ -642,6 +684,7 @@ impl QuicLink {
             ),
             sort_uni_streams(&session, uni_streams),
         ];
+        let (list_arrived, sender_cameras) = watch::channel(None);
         match end {
             ConnectionEnd::VideoSender => {
                 let data_channel = channels.data_channel;
@@ -652,7 +695,12 @@ impl QuicLink {
             ConnectionEnd::VideoReceiver => {
                 let data_channel = channels.data_channel;
                 tasks.extend(data_channel.map(|channel| open_data_channel(&session, channel)));
-                tasks.push(sort_streams(&session, streams, channels.track_incoming));
+                tasks.push(sort_streams(
+                    &session,
+                    streams,
+                    list_arrived,
+                    channels.track_incoming,
+                ));
             }
         }
         tasks.extend(
@@ -672,6 +720,8 @@ impl QuicLink {
         };
         Self {
             session,
+            cameras: cameras.clone(),
+            sender_cameras,
             untaken_arrivals: Mutex::new(arrivals),
             datagram_queue: Mutex::new(datagram_queue),
             bitrate: Mutex::default(),
@@ -700,9 +750,13 @@ impl QuicStream {
         }
         let arrivals = link.take_arrivals(camera)?;
         let (mut tx, rx) = link.session.open_bi().await.map_err(wt_err)?;
-        tx.write_all(&[VIDEO_STREAM, camera])
-            .await
-            .map_err(wt_err)?;
+        let mut header = vec![VIDEO_STREAM, camera];
+        if camera == MAIN_CAMERA {
+            let others = cameras_besides_main(&link.cameras);
+            header.push(u8::try_from(others.len()).expect("a camera number is one byte"));
+            header.extend(others);
+        }
+        tx.write_all(&header).await.map_err(wt_err)?;
         if let Some(limits) = settings.bitrate_limits {
             lock(&link.bitrate).add_camera(camera, limits);
         }
@@ -1147,10 +1201,19 @@ fn send_track(session: &Session, outgoing: SharedTrackOutgoing) -> AbortOnDrop {
     }))
 }
 
+async fn read_camera_list(rx: &mut RecvStream) -> Result<BTreeSet<u8>, G2gError> {
+    let mut count = [0u8; 1];
+    rx.read_exact(&mut count).await.map_err(wt_err)?;
+    let mut others = vec![0u8; usize::from(count[0])];
+    rx.read_exact(&mut others).await.map_err(wt_err)?;
+    Ok(with_main_camera(&others))
+}
+
 // web-transport-quinn returns a WebTransport stream once its header arrives, so streams are accepted in arrival order, not open order
 fn sort_streams(
     session: &Session,
     mut cameras: BTreeMap<u8, oneshot::Sender<(SendStream, RecvStream)>>,
+    list_arrived: watch::Sender<SenderCameras>,
     track: Option<mpsc::Sender<TrackArrival>>,
 ) -> AbortOnDrop {
     let session = session.clone();
@@ -1173,6 +1236,12 @@ fn sort_streams(
                     let mut camera = [0u8; 1];
                     if rx.read_exact(&mut camera).await.is_err() {
                         continue;
+                    }
+                    if camera[0] == MAIN_CAMERA {
+                        let Ok(listed) = read_camera_list(&mut rx).await else {
+                            continue;
+                        };
+                        list_arrived.send_replace(Some(listed));
                     }
                     match cameras.remove(&camera[0]) {
                         Some(found) => {

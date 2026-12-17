@@ -288,9 +288,11 @@ impl CameraConnection {
             }
             // remotewtsrc redials or accepts the next connection, and once it has ended there is none
             self.link = next_link(&self.connection, Some(&self.link)).await.ok()?;
-            // a connection that failed again ends in the next recv
-            if let Ok(stream) = self.link.accept_camera(self.camera, self.settings).await {
-                self.stream = stream;
+            match self.link.accept_camera(self.camera, self.settings).await {
+                Ok(stream) => self.stream = stream,
+                // a connection that failed again ends in the next recv
+                Err(G2gError::Network(_)) => {}
+                Err(_) => return None,
             }
         }
     }
@@ -334,7 +336,8 @@ impl PacketTransport for CameraTransport {
                 let link = next_link(&connection, failed.as_ref()).await?;
                 match link.accept_camera(camera, settings).await {
                     Ok(stream) => break (link, stream),
-                    Err(_) => failed = Some(link),
+                    Err(G2gError::Network(_)) => failed = Some(link),
+                    Err(error) => return Err(error),
                 }
             };
             let mut arrivals = CameraConnection {

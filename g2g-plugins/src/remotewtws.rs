@@ -14,7 +14,7 @@ use futures_util::stream::{self, BoxStream, SelectAll};
 use futures_util::{SinkExt, StreamExt};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::WebSocketStream;
@@ -31,7 +31,11 @@ use crate::datagrammessage::{lock, DatagramOutbox};
 use crate::remotecertificate::{accept_tls, dial_tls};
 use crate::remotetls::HANDSHAKE_TIMEOUT;
 use crate::remotewire::{map_wire, END_OF_STREAM_RECEIPT_TIMEOUT};
-use crate::remotewtio::{camera_not_open, warn_camera_unwanted, wt_err, ConnectionChannels};
+use crate::remotewtconnection::ConnectionEnd;
+use crate::remotewtio::{
+    camera_not_open, cameras_besides_main, warn_camera_unwanted, with_main_camera, wt_err,
+    ConnectionChannels, SenderCameras,
+};
 use crate::remotewttrack::deliver_track_packet;
 
 pub(crate) const WEBSOCKET_SCHEME: &str = "wss";
@@ -45,6 +49,7 @@ const END_OF_STREAM_RECEIVED_TAG: u8 = 4;
 const SENSOR_TAG: u8 = 5;
 const COMMAND_TAG: u8 = 6;
 const CAMERA_UNWANTED_TAG: u8 = 7;
+const CAMERA_LIST_TAG: u8 = 8;
 
 const QUEUED_VIDEO_PACKETS: usize = 1;
 const RECEIVED_VIDEO_PACKETS: usize = 2;
@@ -116,6 +121,7 @@ type OutgoingVideo = SelectAll<BoxStream<'static, (u8, Vec<u8>)>>;
 
 #[derive(Debug)]
 pub(crate) struct WsLink {
+    pub(crate) sender_cameras: watch::Receiver<SenderCameras>,
     untaken_cameras: Mutex<BTreeMap<u8, CameraEnds>>,
     requests: mpsc::UnboundedSender<Message>,
     writer: Mutex<Option<JoinHandle<()>>>,
@@ -125,6 +131,7 @@ pub(crate) struct WsLink {
 impl WsLink {
     pub(crate) async fn new<S>(
         websocket: TlsWebSocket<S>,
+        end: ConnectionEnd,
         cameras: &BTreeSet<u8>,
         channels: ConnectionChannels,
     ) -> Self
@@ -133,6 +140,11 @@ impl WsLink {
     {
         let (socket_sink, socket_stream) = websocket.split();
         let (requests, requests_out) = mpsc::unbounded_channel();
+        if end == ConnectionEnd::VideoSender {
+            let list = tagged(CAMERA_LIST_TAG, &cameras_besides_main(cameras));
+            requests.send(list).expect("the writer has not started");
+        }
+        let (list_arrived, sender_cameras) = watch::channel(None);
         let mut ends = BTreeMap::new();
         let mut intakes = BTreeMap::new();
         let mut outgoing_video = OutgoingVideo::new();
@@ -176,11 +188,13 @@ impl WsLink {
         let reader = tokio::spawn(read_socket(
             socket_stream,
             intakes,
+            list_arrived,
             messages_in,
             channels,
             requests.clone(),
         ));
         Self {
+            sender_cameras,
             untaken_cameras: Mutex::new(ends),
             requests,
             writer: Mutex::new(Some(writer)),
@@ -418,6 +432,7 @@ async fn write_socket<S>(
 async fn read_socket<S>(
     mut socket: futures_util::stream::SplitStream<TlsWebSocket<S>>,
     mut cameras: BTreeMap<u8, CameraIntake>,
+    list_arrived: watch::Sender<SenderCameras>,
     messages: Option<mpsc::UnboundedSender<Vec<u8>>>,
     channels: ConnectionChannels,
     requests: mpsc::UnboundedSender<Message>,
@@ -468,6 +483,9 @@ async fn read_socket<S>(
                         }
                     }
                 }
+            }
+            CAMERA_LIST_TAG => {
+                list_arrived.send_replace(Some(with_main_camera(payload)));
             }
             MESSAGE_TAG if payload.len() <= MAX_MESSAGE_SIZE => {
                 if let Some(messages) = &messages {

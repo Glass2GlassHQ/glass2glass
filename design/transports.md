@@ -992,7 +992,9 @@ camera has its own bidirectional stream with its own caps, `video-mode`,
 `frame-timeout` and keyframe requests, so a lost frame or a stall of one camera
 does not hold back another. The camera number follows the kind byte of the
 bidirectional stream and of a video datagram, and is the first byte of a
-unidirectional stream.
+unidirectional stream. After number 0 the stream lists the other cameras of the
+sender, a count byte and one byte each, and on the WebSocket the list is the
+first message.
 
 - Timestamps: the first frame of any camera sets one offset from the sender's
   timeline to the receiver's, so frames captured together keep the same pts.
@@ -1006,8 +1008,10 @@ unidirectional stream.
   next connection after a failure, and the other cameras move to it.
 - A camera the receiver has no source for is refused, with a stream stop code on
   QUIC and a message on the WebSocket. Its sink logs a warning and drops its
-  frames, and the rest of the bitrate goes to the other cameras. A source for a
-  camera the sender does not have waits for it, and the graph does not start.
+  frames, and the rest of the bitrate goes to the other cameras.
+- A source for a camera that is not in the sender's list logs an error and fails
+  the graph at startup. When the camera is missing from the list of a later
+  connection, its source ends and the other cameras go on.
 
 The cameras share QUIC's limit of 100 open unidirectional streams, so in
 `stream-per-frame` mode a receiver that stops reading one camera for that many
@@ -1046,15 +1050,16 @@ QUIC `location` has not connected after one second, and a `wss://` location
 dials the WebSocket alone. The client pins the certificate by SHA-256 as on raw
 QUIC. One socket carries everything: each binary message is a one-byte tag
 (video, data channel message, keyframe request, track, end of stream received,
-sensor reading, operator command, camera refused) followed by a wire packet, a
-message, a reading or a command. Tags about video have the camera number after
-them. The socket's reader and writer are separate tasks, so input from the
-client is read while video is being written. Both ends set `TCP_NODELAY`. There
-is no datagram or stream-per-frame mode on the socket, so `video-mode` does not
-apply. The sink keeps one video packet queued behind the one being written. A
-delta frame that finds the queue full is dropped with every delta after it until
-a keyframe, and the encoder is asked for that keyframe. Keyframes and control
-packets wait for room, so a slow link drops frames instead of building delay.
+sensor reading, operator command, camera refused, camera list) followed by a
+wire packet, a message, a reading, a command or the list. Tags about video have
+the camera number after them. The socket's reader and writer are separate
+tasks, so input from the client is read while video is being written. Both ends
+set `TCP_NODELAY`. There is no datagram or stream-per-frame mode on the socket,
+so `video-mode` does not apply. The sink keeps one video packet queued behind
+the one being written. A delta frame that finds the queue full is dropped with
+every delta after it until a keyframe, and the encoder is asked for that
+keyframe. Keyframes and control packets wait for room, so a slow link drops
+frames instead of building delay.
 
 `send-window` on `RemoteWtSink` sets quinn's send window, the bytes written
 and not yet acknowledged before a write blocks. quinn's default of 10 MB holds
