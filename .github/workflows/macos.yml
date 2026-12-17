@@ -1,0 +1,97 @@
+name: macOS
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+# Cancel superseded runs on the same ref to save runner minutes.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+# the canary image needs a green CI run, and GitHub cancels macOS jobs when it has no runner
+jobs:
+  test:
+    name: test (macos-latest)
+    runs-on: macos-latest
+    # a hung test otherwise burns the 360-minute default (10x-billed on macOS)
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          env-vars: ImageOS
+      - name: check (no_std default build)
+        run: cargo check --workspace --locked
+      - name: test (default features)
+        run: cargo test --workspace --locked
+
+  # macOS platform build: VideoToolbox H.264 decode (VtDecode) plus the wgpu/burn
+  # ML path on the Metal backend. The objc2 crates link the system frameworks
+  # present on the runner, so no install is needed. This is the job that actually
+  # compiles the VtDecode VideoToolbox FFI (the dev host is Linux and cannot).
+  features-macos:
+    name: features (macos)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          env-vars: ImageOS
+      # wgpu-sink also compiles the device-discovery assembly (devicemon +
+      # gpudevice) on a real macOS toolchain.
+      - name: check g2g-plugins (macos platform features)
+        run: >
+          cargo check -p g2g-plugins --locked --all-targets
+          --features vtdecode,vtencode,metal-sink,coreaudio,audiotoolbox-aac,avfoundation,screencapture,wgpu-sink
+      # Each feature alone: the combined build unifies their objc2 deps and
+      # cfg-gated helpers, hiding a feature that does not compile by itself.
+      - name: check g2g-plugins (each macos feature alone)
+        run: |
+          for f in vtdecode vtencode metal-sink coreaudio audiotoolbox-aac avfoundation screencapture; do
+            echo "::group::$f"
+            cargo check -p g2g-plugins --locked --all-targets --features "$f"
+            echo "::endgroup::"
+          done
+      - uses: actions/cache@v4
+        with:
+          path: ~/g2g-ffmpeg
+          key: ffmpeg-macos-${{ hashFiles('tools/ffmpeg-build.sh') }}
+      - name: build ffmpeg
+        run: tools/ffmpeg-build.sh "$HOME/g2g-ffmpeg" | sed 's/^export //' >> "$GITHUB_ENV"
+      - name: release binary feature set
+        run: |
+          brew install libvpx
+          cargo check -p g2g-plugins --locked --bin g2g-launch --features release-binary-macos
+      - name: test g2g-plugins (ffmpeg)
+        run: |
+          export DYLD_FALLBACK_LIBRARY_PATH="$HOME/g2g-ffmpeg/lib"
+          cargo test -p g2g-plugins --locked --features ffmpeg,ffmpeg-long-tail --lib
+      # M731+: run the VideoToolbox / Metal / Core Audio / AVFoundation /
+      # ScreenCaptureKit elements for real (decode the reference fixtures,
+      # encode round trip, CAMetalLayer present, AudioQueue render + capture;
+      # the camera and screen tests probe, the runner grants neither): the
+      # on-Mac runtime validation the Linux dev host cannot do.
+      - name: test g2g-plugins (macos platform runtime)
+        run: >
+          cargo test -p g2g-plugins --locked
+          --features vtdecode,vtencode,metal-sink,coreaudio,audiotoolbox-aac,aac-decode,avfoundation,screencapture
+          --test m731_videotoolbox --test m733_vt_registry --test m735_vt_zerocopy
+          --test m736_metal_sink --test m737_coreaudio --test m738_avf
+          --test m739_screencapture --test m2061_atenc -- --nocapture
+      - name: test g2g-plugins (metal window)
+        run: cargo test -p g2g-plugins --locked --features metal-sink --test m2065_metal_window
+      - name: test g2g-plugins (ipcpipeline)
+        run: >
+          cargo test -p g2g-plugins --locked --features ipcpipeline
+          --test m2658_ipcpipeline --test m2659_ipcpipeline_seek_latency
+          --test m2664_ipcpipeline_bus_progress --test m2665_ipcpipeline_fan_out
+      - name: check g2g-ml (wgpu + burn, Metal)
+        run: cargo check -p g2g-ml --locked --all-targets --features wgpu,burn
