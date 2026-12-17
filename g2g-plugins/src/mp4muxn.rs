@@ -26,8 +26,8 @@
 //! Reachable from the `gst-launch` fan-in syntax: registered as the `mp4mux`
 //! muxer in `default_registry`, so any number of input links builds this element,
 //! the way gst's request sink pads do. Video is H.264/H.265 (avc1/hvc1), VP8/VP9
-//! (vp08/vp09 + vpcC), AV1 (av01 + av1C from the sequence header) or MPEG-4
-//! Part 2 (mp4v/esds); audio is AAC, MP2 or MP3 (mp4a/esds), Opus (Opus/dOps),
+//! (vp08/vp09 + vpcC), AV1 (av01 + av1C from the sequence header), AV2 (av02 +
+//! av2C) or MPEG-4 Part 2 (mp4v/esds); audio is AAC, MP2 or MP3 (mp4a/esds), Opus (Opus/dOps),
 //! AC-3 (ac-3/dac3) or ALAC (alac/alac), sync-sample audio. A
 //! `Caps::Text{Utf8}` pad adds a `tx3g` timed-text track (ffmpeg's
 //! `mov_text`): one cue per sample, with the runs between cues filled by empty
@@ -47,26 +47,28 @@ use g2g_core::meta::CropMeta;
 use g2g_core::meta::CropRectangle;
 use g2g_core::{
     resolve_tags, split_tags, AudioFormat, ByteStreamEncoding, Caps, CapsConstraint, CapsSet,
-    Chapter, ClosedCaptionFormat, ConfigureOutcome, ElementMetadata, FrameTiming, G2gError,
-    InputAggregator, MultiInputElement, OutputSink, PipelinePacket, PixelAspect, PropError,
-    PropKind, PropValue, PropertySpec, Rate, Tag, TagList, TextFormat, VideoCodec,
+    Chapter, ClosedCaptionFormat, Colorimetry, ConfigureOutcome, ElementMetadata, FrameTiming,
+    G2gError, InputAggregator, MultiInputElement, OutputSink, PipelinePacket, PixelAspect,
+    PropError, PropKind, PropValue, PropertySpec, Rate, Tag, TagList, TextFormat, VideoCodec,
 };
 
 use g2g_core::caps::framerate_q16_period_ns;
 use g2g_core::time::{ns_to_ticks, ticks_to_ns};
 
 use crate::aacparse::{is_leading_aac_config, muxer_access_unit};
+use crate::av2container::DecoderConfig;
 use crate::cea::{build_cdp, parse_cc_data, CcTriple};
 use crate::fmp4::{MPEG1_AUDIO_OBJECT_TYPE, MPEG4_VISUAL_OBJECT_TYPE};
 use crate::fmp4mux::{
-    av1c_record, h26x_sample_config, video_sample, visual_sample_entry, VideoGeometry,
+    av1c_record, av2_config_boxes, h26x_sample_config, video_sample, visual_sample_entry,
+    VideoGeometry,
 };
 use crate::livemux::{wall_clock_ns, LiveMuxDeadline, LIVE_MUX_LATENCY_PROPERTY};
 use crate::mp4audiosink::{esds, AAC_OBJECT_TYPE, AUDIO_STREAM_TYPE, VISUAL_STREAM_TYPE};
 use crate::mp4box::{
-    audio_sample_entry, ftyp, ftyp_cmaf, ftyp_generic_compression, full_box, mp4_box,
-    orientation_matrix, packed_mdhd_language, prft, put_box_header, styp_cmaf, udta_with_tags,
-    BOX_HEADER_LEN, ISO_AUDIO_SAMPLE_SIZE, MATRIX, UNDETERMINED_MDHD_LANGUAGE,
+    audio_sample_entry, ftyp, ftyp_av2, ftyp_cmaf, ftyp_cmaf_av2, ftyp_generic_compression,
+    full_box, mp4_box, orientation_matrix, packed_mdhd_language, prft, put_box_header, styp_cmaf,
+    udta_with_tags, BOX_HEADER_LEN, ISO_AUDIO_SAMPLE_SIZE, MATRIX, UNDETERMINED_MDHD_LANGUAGE,
 };
 use crate::mux::{
     aac_track_init, audio_header_config, audio_layout_changed, audio_track_params,
@@ -176,6 +178,7 @@ pub struct Mp4MuxN {
     inits: Vec<Option<TrackInit>>,
     /// Per-pad video caps geometry, recorded at configure.
     geometry: Vec<VideoGeometry>,
+    colorimetry: Vec<Colorimetry>,
     /// The first frame's clean aperture for each video pad.
     clean_apertures: Vec<Option<CropRectangle>>,
     agg: InputAggregator<Frame>,
@@ -342,6 +345,7 @@ impl Mp4MuxN {
             kinds: alloc::vec![None; inputs],
             inits: alloc::vec![None; inputs],
             geometry: alloc::vec![VideoGeometry::default(); inputs],
+            colorimetry: alloc::vec![Colorimetry::UNKNOWN; inputs],
             clean_apertures: if cfg!(feature = "metadata") {
                 alloc::vec![None; inputs]
             } else {
@@ -510,6 +514,7 @@ impl Mp4MuxN {
                     | VideoCodec::Vp8
                     | VideoCodec::Vp9
                     | VideoCodec::Av1
+                    | VideoCodec::Av2
                     | VideoCodec::Mpeg4Part2),
                 framerate,
                 ..
@@ -654,6 +659,16 @@ impl Mp4MuxN {
                             }));
                         }
                     }
+                    VideoCodec::Av2 => {
+                        if let Some(config) = DecoderConfig::from_keyframe(au) {
+                            let boxes = av2_config_boxes(&config, self.colorimetry[input]);
+                            return Ok(Some(TrackInit::Video {
+                                codec,
+                                geometry,
+                                param_sets: alloc::vec![boxes],
+                            }));
+                        }
+                    }
                     // VP9's vpcC describes the keyframe's colour config, so wait for one
                     VideoCodec::Vp9 => {
                         if let Some(color) = crate::vp9parse::keyframe_color_config(au) {
@@ -743,7 +758,15 @@ impl Mp4MuxN {
     }
 
     fn capture_init(&mut self, input: usize, au: &[u8]) -> Result<(), G2gError> {
-        let awaiting = self.sample_entry_changes.is_awaiting_config(input);
+        // AV2 samples have no sequence header, so a new one always starts a sample entry
+        let is_av2 = matches!(
+            self.kinds[input],
+            Some(PadKind::Video {
+                codec: VideoCodec::Av2,
+                ..
+            })
+        );
+        let awaiting = is_av2 || self.sample_entry_changes.is_awaiting_config(input);
         if self.inits[input].is_some() && !awaiting {
             return Ok(());
         }
@@ -1139,10 +1162,21 @@ impl Mp4MuxN {
         let generic_compression = self.inits.iter().flatten().any(
             |init| matches!(init, TrackInit::Uncompressed { entry, .. } if entry.is_compressed()),
         );
-        match (self.cmaf, generic_compression) {
-            (true, _) => ftyp_cmaf(),
-            (false, true) => ftyp_generic_compression(),
-            (false, false) => ftyp(),
+        let has_av2 = self.inits.iter().flatten().any(|init| {
+            matches!(
+                init,
+                TrackInit::Video {
+                    codec: VideoCodec::Av2,
+                    ..
+                }
+            )
+        });
+        match (self.cmaf, generic_compression, has_av2) {
+            (true, _, true) => ftyp_cmaf_av2(),
+            (true, _, false) => ftyp_cmaf(),
+            (false, true, _) => ftyp_generic_compression(),
+            (false, false, true) => ftyp_av2(),
+            (false, false, false) => ftyp(),
         }
     }
 
@@ -1334,6 +1368,9 @@ impl MultiInputElement for Mp4MuxN {
                 ));
             }
             self.sample_entry_changes.await_config(input);
+        }
+        if let Caps::CompressedVideo { colorimetry, .. } = absolute_caps {
+            self.colorimetry[input] = *colorimetry;
         }
         if let Some(geometry) = VideoGeometry::from_caps(uncv::original_caps(absolute_caps)) {
             let resized = self.geometry[input] != geometry;
@@ -1910,6 +1947,12 @@ fn trak_media(init: &TrackInit, clean_aperture: Option<CropRectangle>) -> TrakMe
                         .map(|(seq, _)| av1c_record(&seq, obu))
                         .unwrap_or_default();
                     (b"av01", mp4_box(b"av1C", &record))
+                }
+                VideoCodec::Av2 => {
+                    let boxes = param_sets
+                        .first()
+                        .expect("capture_init stores the keyframe's config boxes");
+                    (b"av02", boxes.clone())
                 }
                 VideoCodec::Mpeg4Part2 => {
                     let headers = param_sets
@@ -3551,5 +3594,114 @@ mod tests {
             u32::from_be_bytes(mdhd[16..20].try_into().unwrap()) > 0,
             "and the track has a duration"
         );
+    }
+
+    async fn mux_av2(fragmented: bool) -> Vec<u8> {
+        let caps = Caps::CompressedVideo {
+            codec: VideoCodec::Av2,
+            width: Dim::Fixed(66),
+            height: Dim::Fixed(70),
+            framerate: g2g_core::Rate::Fixed(30 << 16),
+            colorimetry: Colorimetry::BT709,
+            pixel_aspect: PixelAspect::Any,
+            alignment: g2g_core::BitstreamAlignment::Unspecified,
+        };
+        let mut mux = Mp4MuxN::new(1).with_fragmented(fragmented);
+        mux.configure_pipeline(0, &caps).unwrap();
+        let mut sink = CaptureSink::default();
+        for unit in crate::testutil::av2_unit_frames() {
+            mux.process(0, PipelinePacket::DataFrame(unit), &mut sink)
+                .await
+                .unwrap();
+        }
+        mux.process(0, PipelinePacket::Eos, &mut sink)
+            .await
+            .unwrap();
+        sink.bytes
+    }
+
+    #[test]
+    fn av2_comes_back_from_mp4_with_its_order_and_colour() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let expected = crate::testutil::av2_unit_frames();
+        for fragmented in [false, true] {
+            let file = runtime.block_on(mux_av2(fragmented));
+            let container = Caps::ByteStream {
+                encoding: ByteStreamEncoding::Mp4,
+            };
+            let mut demux = crate::mp4demux::Mp4Demux::new();
+            let demuxed = crate::testutil::run(&mut demux, &container, &[&file]).packets;
+
+            let announced = demuxed.iter().rev().find_map(|packet| match packet {
+                PipelinePacket::CapsChanged(caps) => Some(caps.clone()),
+                _ => None,
+            });
+            assert!(
+                matches!(
+                    announced,
+                    Some(Caps::CompressedVideo {
+                        codec: VideoCodec::Av2,
+                        width: Dim::Fixed(66),
+                        height: Dim::Fixed(70),
+                        colorimetry: Colorimetry::BT709,
+                        ..
+                    })
+                ),
+                "{announced:?}"
+            );
+            assert_eq!(
+                crate::testutil::data_bytes(&demuxed),
+                crate::testutil::AV2_STREAM,
+                "fragmented {fragmented}"
+            );
+            let timings: Vec<FrameTiming> = demuxed
+                .iter()
+                .filter_map(|packet| match packet {
+                    PipelinePacket::DataFrame(frame) => Some(frame.timing),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(timings.len(), expected.len());
+            let tick_ns = 1_000_000_000 / u64::from(VIDEO_TIMESCALE) + 1;
+            for (timing, unit) in timings.iter().zip(&expected) {
+                assert!(timing.pts_ns.abs_diff(unit.timing.pts_ns) <= tick_ns);
+                assert!(timing.dts_ns <= timing.pts_ns);
+            }
+            let keyframes = timings.iter().filter(|timing| timing.keyframe).count();
+            assert!(timings[0].keyframe && keyframes == 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_av2_track_has_the_boxes_of_the_aom_draft() {
+        let file = mux_av2(false).await;
+        let brands = crate::mp4box::find_box(&file, b"ftyp").unwrap();
+        assert!(brands[8..].as_chunks::<4>().0.contains(b"av02"));
+
+        let moov = crate::mp4box::find_box(&file, b"moov").unwrap();
+        let stbl = crate::mp4box::find_path(moov, &[b"trak", b"mdia", b"minf", b"stbl"]).unwrap();
+        let stsd = crate::mp4box::find_box(stbl, b"stsd").unwrap();
+        let entry = crate::mp4box::find_box(&stsd[8..], b"av02").unwrap();
+        let child = |kind| crate::mp4box::find_box(&entry[78..], kind).unwrap();
+        // the stream opens with a two byte temporal delimiter, then the sequence header and its size
+        let sequence_header = &crate::testutil::AV2_STREAM[2..24];
+        assert_eq!(child(b"av2C"), [&[0, 0], sequence_header].concat());
+        // the bytes AOM's av2_mux writes for 8 bit 4:2:0
+        assert_eq!(
+            child(b"pixi"),
+            [0, 0, 0, 1, 3, 8, 8, 8, 0x40, 0x62, 0x20, 0x82, 0x20]
+        );
+        assert_eq!(child(b"colr"), b"nclx\0\x01\0\x01\0\x01\0");
+        assert_eq!(
+            crate::mp4box::find_box(stbl, b"stss"),
+            Some([0u32, 1, 1].map(u32::to_be_bytes).concat().as_slice())
+        );
+
+        let delimiters = crate::testutil::av2_unit_frames().len() * 2;
+        let samples = crate::mp4box::find_box(&file, b"mdat").unwrap();
+        let expected = crate::testutil::AV2_STREAM.len() - delimiters - sequence_header.len();
+        assert_eq!(samples.len(), expected);
     }
 }

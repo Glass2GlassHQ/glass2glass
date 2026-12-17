@@ -181,6 +181,57 @@ pub(crate) fn roundtrip<M, P>(
     assert_eq!(data_bytes(&parsed.packets), samples);
 }
 
+pub(crate) const AV2_STREAM: &[u8] = include_bytes!("../tests/fixtures/av2_66x70.obu");
+#[cfg(feature = "std")]
+pub(crate) const AV2_FRAME_NS: u64 = 33_333_333;
+
+pub(crate) struct Av2Packet {
+    pub(crate) last_picture: u64,
+    // the display position of each unit's picture
+    pub(crate) pictures: Vec<u64>,
+    pub(crate) bytes: &'static [u8],
+}
+
+// AV2_STREAM cut the way SVT-AV2 and libavm do, with the units up to the next shown picture in one packet
+pub(crate) fn av2_packets() -> Vec<Av2Packet> {
+    const TEMPORAL_DELIMITER: [u8; 2] = [1, 2 << 2];
+    let starts: Vec<usize> = (0..AV2_STREAM.len())
+        .filter(|&at| AV2_STREAM[at..].starts_with(&TEMPORAL_DELIMITER))
+        .chain([AV2_STREAM.len()])
+        .collect();
+    let packets: [&[u64]; 7] = [&[0], &[8, 4, 2, 1], &[3], &[6, 5], &[7], &[10, 9], &[11]];
+    let mut first_unit = 0;
+    let packets = packets.map(|pictures| {
+        let next_unit = first_unit + pictures.len();
+        let bytes = &AV2_STREAM[starts[first_unit]..starts[next_unit]];
+        first_unit = next_unit;
+        Av2Packet {
+            last_picture: *pictures.last().expect("a picture"),
+            pictures: pictures.to_vec(),
+            bytes,
+        }
+    });
+    assert_eq!(first_unit + 1, starts.len());
+    Vec::from(packets)
+}
+
+#[cfg(feature = "std")]
+pub(crate) fn av2_unit_frames() -> Vec<Frame> {
+    let mut demuxer = crate::av2obu::PacketDemuxer::default();
+    av2_packets()
+        .iter()
+        .flat_map(|packet| demuxer.demux(packet.bytes, packet.last_picture * AV2_FRAME_NS))
+        .map(|unit| {
+            let timing = FrameTiming {
+                pts_ns: unit.pts_ns,
+                dts_ns: unit.dts_ns,
+                ..FrameTiming::default()
+            };
+            Frame::from_system_bytes(unit.data, timing, 0)
+        })
+        .collect()
+}
+
 pub(crate) const STREAMINFO_TYPE: u8 = 0;
 pub(crate) const PADDING_TYPE: u8 = 1;
 

@@ -499,6 +499,9 @@ pub(crate) fn starts_with_param_set(annexb: &[u8], codec: VideoCodec) -> bool {
     if codec == VideoCodec::Av1 {
         return crate::av1parse::has_sequence_header(annexb);
     }
+    if codec == VideoCodec::Av2 {
+        return crate::av2obu::has_sequence_header(annexb);
+    }
     if codec == VideoCodec::Mpeg4Part2 {
         // MPEG-4 Visual uses 3-byte start codes; its config opens with the visual
         // object sequence start code (0xB0) or a video object layer (0x20..=0x2F).
@@ -530,6 +533,9 @@ pub(crate) fn prepend_param_sets(
     param_sets: &[Vec<u8>],
     codec: VideoCodec,
 ) -> Vec<u8> {
+    if codec == VideoCodec::Av2 {
+        return crate::av2obu::prepend_config_obus(annexb, param_sets);
+    }
     let mut out = Vec::new();
     for set in param_sets {
         if !matches!(

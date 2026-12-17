@@ -23,9 +23,9 @@ use g2g_core::meta::{CropRectangle, FrameMetaSet, Orientation};
 use g2g_core::time::ticks_to_ns;
 
 use g2g_core::{
-    g2g_warn, AspectRatio, AudioFormat, Chapter, ClosedCaptionFormat, FrameTiming, G2gError,
-    LosslessCompression, PixelAspect, ProResVariant, RawVideoFormat, Segment, Tag, TagList,
-    TextFormat, VideoCodec, ANY_CHANNELS,
+    g2g_warn, AspectRatio, AudioFormat, Chapter, ClosedCaptionFormat, Colorimetry, FrameTiming,
+    G2gError, LosslessCompression, PixelAspect, ProResVariant, RawVideoFormat, Segment, Tag,
+    TagList, TextFormat, VideoCodec, ANY_CHANNELS,
 };
 
 use crate::aiff::audio_from_comm;
@@ -69,6 +69,7 @@ pub(crate) struct Header {
     pub(crate) cenc: Option<CencTrack>,
     pub(crate) clean_aperture: Option<CropRectangle>,
     pub(crate) pixel_aspect: PixelAspect,
+    pub(crate) colorimetry: Colorimetry,
 }
 
 /// In-place sample decryptor: given the crypto resolved for a sample (scheme, IV,
@@ -161,6 +162,8 @@ pub(crate) fn parse_header(data: &[u8]) -> Result<Header, G2gError> {
         (codec, sets, None)
     } else if let Some(av01) = find_box(entries, b"av01") {
         (VideoCodec::Av1, parse_av1c_config(av01)?, None)
+    } else if let Some(av02) = find_box(entries, b"av02") {
+        (VideoCodec::Av2, parse_av2c_config(av02)?, None)
     } else if let Some(encv) = find_box(entries, b"encv") {
         let children = encv.get(78..).ok_or(G2gError::CapsMismatch)?;
         let sinf = find_entry_child(children, b"sinf").ok_or(G2gError::CapsMismatch)?;
@@ -193,6 +196,7 @@ pub(crate) fn parse_header(data: &[u8]) -> Result<Header, G2gError> {
         cenc: cenc_track(cenc, stbl)?,
         clean_aperture: clean_aperture(entries),
         pixel_aspect: first_entry_pixel_aspect(entries),
+        colorimetry: av2_colorimetry(entries),
     })
 }
 
@@ -355,6 +359,7 @@ pub(crate) enum TrackKind {
         width: u32,
         height: u32,
         pixel_aspect: PixelAspect,
+        colorimetry: Colorimetry,
         param_sets: Vec<Vec<u8>>,
     },
     // geometry from the sample entry, which the stored frames follow whatever tkhd displays
@@ -1080,6 +1085,24 @@ fn first_entry_pixel_aspect(entries: &[u8]) -> PixelAspect {
         .map_or(PixelAspect::Any, |(_, entry)| pixel_aspect(entry))
 }
 
+// UNKNOWN for an entry that is not AV2, whose samples have no colour description of their own
+fn av2_colorimetry(entries: &[u8]) -> Colorimetry {
+    let nclx = find_box(entries, b"av02")
+        .and_then(|av02| av02.get(VISUAL_SAMPLE_ENTRY_CHILDREN_AT..))
+        .and_then(|children| {
+            boxes(children).find_map(|(kind, colr)| {
+                (kind == b"colr")
+                    .then(|| colr.strip_prefix(b"nclx"))
+                    .flatten()
+            })
+        });
+    let Some([0, primaries, 0, transfer, 0, matrix, range, ..]) = nclx else {
+        return Colorimetry::UNKNOWN;
+    };
+    const FULL_RANGE_FLAG: u8 = 0x80;
+    Colorimetry::from_cicp(*primaries, *transfer, *matrix, range & FULL_RANGE_FLAG != 0)
+}
+
 fn clean_aperture(entries: &[u8]) -> Option<CropRectangle> {
     let (_, entry) = boxes(entries).next()?;
     let clap = find_entry_child(entry.get(VISUAL_SAMPLE_ENTRY_CHILDREN_AT..)?, b"clap")?;
@@ -1165,7 +1188,15 @@ fn parse_av1c_config(av01: &[u8]) -> Result<Vec<Vec<u8>>, G2gError> {
     })
 }
 
-/// Read a video sample entry (`avc1` / `avc3` / `hvc1` / `hev1` / `mp4v` / `av01` /
+fn parse_av2c_config(av02: &[u8]) -> Result<Vec<Vec<u8>>, G2gError> {
+    let children = av02
+        .get(VISUAL_SAMPLE_ENTRY_CHILDREN_AT..)
+        .ok_or(G2gError::CapsMismatch)?;
+    let av2c = find_entry_child(children, b"av2C").ok_or(G2gError::CapsMismatch)?;
+    crate::av2container::parse_decoder_config_record(av2c)
+}
+
+/// Read a video sample entry (`avc1` / `avc3` / `hvc1` / `hev1` / `mp4v` / `av01` / `av02` /
 /// `vp08` / `vp09` / `jpeg`, or the encrypted `encv`)
 /// into a [`TrackKind::Video`] plus the cbcs `cenc` defaults for an encrypted
 /// track. An `encv` carries the original codec config (`avcC` / `hvcC`) alongside
@@ -1221,6 +1252,8 @@ fn parse_video_entry(
         }
     } else if let Some(av01) = find_box(entries, b"av01") {
         (VideoCodec::Av1, parse_av1c_config(av01)?, None)
+    } else if let Some(av02) = find_box(entries, b"av02") {
+        (VideoCodec::Av2, parse_av2c_config(av02)?, None)
     } else if let Some((fourcc, entry)) =
         boxes(entries).find(|(fourcc, _)| matches!(*fourcc, b"uncv" | b"resv"))
     {
@@ -1256,6 +1289,7 @@ fn parse_video_entry(
             width,
             height,
             pixel_aspect: first_entry_pixel_aspect(entries),
+            colorimetry: av2_colorimetry(entries),
             param_sets,
         },
         cenc,
@@ -1414,6 +1448,7 @@ fn unread_video_entry(
         width,
         height,
         pixel_aspect: pixel_aspect(payload),
+        colorimetry: Colorimetry::UNKNOWN,
         param_sets: Vec::from([crate::mp4box::mp4_box(fourcc, payload)]),
     };
     Some((kind, None))
@@ -2534,11 +2569,7 @@ pub(crate) fn parse_fragments_multi(
         let bytes = clear_sample_bytes(sample, track.cenc.is_some(), &mut decrypt)?;
         let (annexb, keyframe) = match &track.kind {
             TrackKind::Video { codec, .. } => {
-                let annexb = if length_prefixed(*codec) {
-                    avcc_to_annexb(&bytes)?
-                } else {
-                    bytes.into_owned()
-                };
+                let annexb = elementary_video_sample(*codec, bytes)?;
                 let keyframe = fragment_video_keyframe(*codec, sample.timing.sync, &annexb);
                 (annexb, keyframe)
             }
@@ -2662,11 +2693,7 @@ pub(crate) fn parse_fragments(
     let mut samples = Vec::with_capacity(stored.len());
     for sample in &stored {
         let bytes = clear_sample_bytes(sample, cenc.is_some(), &mut decrypt)?;
-        let annexb = if length_prefixed(codec) {
-            avcc_to_annexb(&bytes)?
-        } else {
-            bytes.into_owned()
-        };
+        let annexb = elementary_video_sample(codec, bytes)?;
         let keyframe = fragment_video_keyframe(codec, sample.timing.sync, &annexb);
         samples.push(Sample {
             annexb,
@@ -2748,9 +2775,7 @@ impl SampleFraming {
     /// The de-framing a track's [`TrackKind`] selects.
     fn of(kind: &TrackKind) -> Self {
         match kind {
-            TrackKind::Video { codec, .. } if length_prefixed(*codec) => {
-                SampleFraming::Video(*codec)
-            }
+            TrackKind::Video { codec, .. } if is_reframed(*codec) => SampleFraming::Video(*codec),
             TrackKind::Video {
                 codec: VideoCodec::Tagged(_),
                 ..
@@ -3096,8 +3121,8 @@ impl ProgressiveTrackIndex {
             return Ok(None);
         };
         let annexb = match self.framing {
-            SampleFraming::Video(_) => {
-                let annexb = avcc_to_annexb(raw)?;
+            SampleFraming::Video(codec) => {
+                let annexb = elementary_video_sample(codec, raw.into())?;
                 let switched_sets = stored.switched_description.and_then(|description| {
                     self.description_param_sets
                         .get(description.wrapping_sub(1) as usize)
@@ -3350,7 +3375,7 @@ fn read_composition_offset(field: u32) -> i64 {
     }
 }
 
-// the parameter sets of each H.264 / H.265 sample entry, in stsd order
+// the parameter sets of each H.264 / H.265 / AV2 sample entry, in stsd order
 fn video_entry_param_sets(stbl: &[u8]) -> Result<Vec<Option<EntryParamSets>>, G2gError> {
     let Some(entries) = find_box(stbl, b"stsd").and_then(|stsd| stsd.get(8..)) else {
         return Ok(Vec::new());
@@ -3367,6 +3392,7 @@ fn video_entry_param_sets(stbl: &[u8]) -> Result<Vec<Option<EntryParamSets>>, G2
                     Some(hvcc) => Some((VideoCodec::H265, parse_hvcc(hvcc)?.parameter_sets)),
                     None => None,
                 },
+                b"av02" => Some((VideoCodec::Av2, parse_av2c_config(entry)?)),
                 _ => None,
             })
         })
@@ -3793,9 +3819,16 @@ fn fragment_sample_timings(
         .collect()
 }
 
-// H.264 / H.265 samples are AVCC, every other codec stores its elementary bytes as is
-fn length_prefixed(codec: VideoCodec) -> bool {
-    matches!(codec, VideoCodec::H264 | VideoCodec::H265)
+fn is_reframed(codec: VideoCodec) -> bool {
+    matches!(codec, VideoCodec::H264 | VideoCodec::H265 | VideoCodec::Av2)
+}
+
+fn elementary_video_sample(codec: VideoCodec, stored: Cow<'_, [u8]>) -> Result<Vec<u8>, G2gError> {
+    match codec {
+        VideoCodec::H264 | VideoCodec::H265 => avcc_to_annexb(&stored),
+        VideoCodec::Av2 => Ok(crate::av2container::unit_from_container_sample(&stored)),
+        _ => Ok(stored.into_owned()),
+    }
 }
 
 /// 4-byte-length-prefixed AVCC NALUs back to Annex-B start codes.
@@ -4053,6 +4086,7 @@ mod tests {
                 width: 64,
                 height: 48,
                 pixel_aspect: PixelAspect::Any,
+                colorimetry: Colorimetry::UNKNOWN,
                 param_sets: Vec::new(),
             },
             cenc: None,
@@ -4130,6 +4164,7 @@ mod tests {
                 width: 64,
                 height: 48,
                 pixel_aspect: PixelAspect::Any,
+                colorimetry: Colorimetry::UNKNOWN,
                 param_sets: Vec::new(),
             },
             cenc: None,

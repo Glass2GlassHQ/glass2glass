@@ -114,6 +114,7 @@ fn nego_caps(kind: &TrackKind) -> (Caps, bool) {
             width,
             height,
             pixel_aspect,
+            colorimetry,
             ..
         } => (
             Caps::CompressedVideo {
@@ -121,7 +122,7 @@ fn nego_caps(kind: &TrackKind) -> (Caps, bool) {
                 width: Dim::Fixed(*width),
                 height: Dim::Fixed(*height),
                 framerate: crate::typefind::PLACEHOLDER_FRAMERATE,
-                colorimetry: g2g_core::Colorimetry::UNKNOWN,
+                colorimetry: *colorimetry,
                 pixel_aspect: *pixel_aspect,
                 alignment: crate::annexb::sample_alignment(*codec),
             },

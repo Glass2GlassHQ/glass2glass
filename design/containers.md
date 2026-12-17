@@ -1430,6 +1430,21 @@ Compressed audio negotiates with the `0/0` "unknown until parsed" caps, so
 `CapsChanged` a demuxer emits, while the `moov` is still unwritten. Without it a
 remuxed audio track would declare a zero `mdhd` timescale.
 
+### AV2 in MP4
+
+The mapping is the AOM draft `av2-isobmff` at commit c695318, which can still
+change. A sample is one temporal unit in an `av02` entry. The sequence header and
+the other config OBUs go in `av2C` only, and the temporal delimiter, colour and
+padding OBUs are left out, so a keyframe with a new sequence header starts a new
+sample entry. The entry also has the `pixi` and `colr` boxes the draft requires:
+`colr` is from the stream's colour OBU, else from the caps. Only a closed loop
+keyframe is a sync sample. The demuxer puts the temporal delimiter back, the config
+OBUs in front of the first unit, and the colour in the caps, which `dav2ddec` uses
+when the stream has none.
+
+Ten `svtav2enc` encodes decode byte-identical to `avmdec` after both the fragmented
+and the progressive layout. No other AV2 demuxer has read the files.
+
 ## Channel count negotiation and audioconvert
 
 An audio decoder fixates its output caps even when a demuxer only knows the

@@ -69,6 +69,7 @@ pub(crate) fn video_header_config(codec: VideoCodec) -> &'static str {
         VideoCodec::H264 => "SPS and PPS",
         VideoCodec::H265 => "VPS, SPS and PPS",
         VideoCodec::Av1 => "AV1 sequence header",
+        VideoCodec::Av2 => "AV2 keyframe with its sequence header",
         VideoCodec::Mpeg4Part2 => "VOL header",
         VideoCodec::Mpeg2 => "MPEG video sequence header",
         _ => CODEC_CONFIG,

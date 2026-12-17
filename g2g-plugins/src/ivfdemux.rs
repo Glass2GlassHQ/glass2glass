@@ -451,32 +451,11 @@ mod tests {
     #[tokio::test]
     async fn splits_av2_frames_into_units_at_their_display_times() {
         const FRAME_NS: f64 = 1_000_000_000.0 / 30.0;
-        const TEMPORAL_DELIMITER: [u8; 2] = [1, 2 << 2];
-        let units = include_bytes!("../tests/fixtures/av2_66x70.obu").as_slice();
-        // SVT-AV2 and libavm put the units up to the next shown picture in one frame, with that picture's timestamp
-        let packets = [
-            (0, vec![0]),
-            (1, vec![8, 4, 2, 1]),
-            (3, vec![3]),
-            (5, vec![6, 5]),
-            (7, vec![7]),
-            (9, vec![10, 9]),
-            (11, vec![11]),
-        ];
-        let unit_starts: Vec<usize> = (0..units.len())
-            .filter(|&at| units[at..].starts_with(&TEMPORAL_DELIMITER))
-            .chain([units.len()])
+        let packets = crate::testutil::av2_packets();
+        let frames: Vec<(u64, &[u8])> = packets
+            .iter()
+            .map(|packet| (packet.last_picture, packet.bytes))
             .collect();
-        let mut first_unit = 0;
-        let mut frames = Vec::new();
-        for (timestamp, pictures) in &packets {
-            let next_unit = first_unit + pictures.len();
-            let bytes = &units[unit_starts[first_unit]..unit_starts[next_unit]];
-            frames.push((*timestamp, bytes));
-            first_unit = next_unit;
-        }
-        assert_eq!(first_unit + 1, unit_starts.len());
-
         let stream = timed_ivf_stream(b"AV02", 66, 70, &frames);
         let mut demux = configured();
         let mut sink = CollectSink::default();
@@ -485,7 +464,10 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(payloads(&sink.packets).concat(), units);
+        assert_eq!(
+            payloads(&sink.packets).concat(),
+            crate::testutil::AV2_STREAM
+        );
         let timings = || {
             sink.packets.iter().filter_map(|packet| match packet {
                 PipelinePacket::DataFrame(frame) => Some(frame.timing),
@@ -495,7 +477,10 @@ mod tests {
         let shown: Vec<u64> = timings()
             .map(|timing| (timing.pts_ns as f64 / FRAME_NS).round() as u64)
             .collect();
-        let expected: Vec<u64> = packets.into_iter().flat_map(|(_, shown)| shown).collect();
+        let expected: Vec<u64> = packets
+            .into_iter()
+            .flat_map(|packet| packet.pictures)
+            .collect();
         assert_eq!(shown, expected);
         assert!(timings().all(|timing| timing.dts_ns <= timing.pts_ns));
         let decode_times: Vec<u64> = timings().map(|timing| timing.dts_ns).collect();

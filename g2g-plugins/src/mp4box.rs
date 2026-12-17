@@ -181,6 +181,10 @@ pub(crate) fn ftyp() -> Vec<u8> {
     brand_box(b"ftyp", b"iso5", 512, &[b"iso5", b"isom"])
 }
 
+pub(crate) fn ftyp_av2() -> Vec<u8> {
+    brand_box(b"ftyp", b"iso5", 512, &[b"iso5", b"isom", b"av02"])
+}
+
 pub(crate) fn ftyp_generic_compression() -> Vec<u8> {
     // gcmm marks ISO/IEC 23001-17 generically compressed samples, which GStreamer pairs with iso6
     brand_box(b"ftyp", b"iso5", 512, &[b"iso5", b"isom", b"gcmm", b"iso6"])
@@ -195,6 +199,11 @@ pub(crate) fn ftyp_generic_compression() -> Vec<u8> {
 /// the `tfdt` a plain ISO-BMFF reader needs to know about.
 pub(crate) fn ftyp_cmaf() -> Vec<u8> {
     brand_box(b"ftyp", b"cmfc", 0, &[b"cmfc", b"iso6", b"isom", b"mp41"])
+}
+
+pub(crate) fn ftyp_cmaf_av2() -> Vec<u8> {
+    let compatible: &[&[u8; 4]] = &[b"cmfc", b"iso6", b"isom", b"mp41", b"av02"];
+    brand_box(b"ftyp", b"cmfc", 0, compatible)
 }
 
 /// The `styp` that opens each CMAF segment, so one fragment of a track

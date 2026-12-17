@@ -168,6 +168,8 @@ pub mod audiotestsrc;
 pub mod audiowsincband;
 pub mod audiowsinclimit;
 pub mod av1parse;
+#[cfg(feature = "std")]
+mod av2container;
 mod av2obu;
 pub mod avoffset;
 pub mod tonegeneratesrc;

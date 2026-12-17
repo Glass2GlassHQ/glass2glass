@@ -116,7 +116,7 @@ impl Mp4Src {
             height: Dim::Fixed(h.height),
             // `run` announces the file's own rate before the first sample
             framerate: PLACEHOLDER_FRAMERATE,
-            colorimetry: g2g_core::Colorimetry::UNKNOWN,
+            colorimetry: h.colorimetry,
             pixel_aspect: h.pixel_aspect,
             alignment: crate::annexb::sample_alignment(h.codec),
         })
@@ -238,7 +238,7 @@ impl SourceLoop for Mp4Src {
                                 width: Dim::Fixed(h.width),
                                 height: Dim::Fixed(h.height),
                                 framerate: Rate::Any,
-                                colorimetry: g2g_core::Colorimetry::UNKNOWN,
+                                colorimetry: h.colorimetry,
                                 pixel_aspect: h.pixel_aspect,
                                 alignment: crate::annexb::sample_alignment(h.codec),
                             },
@@ -280,7 +280,7 @@ impl SourceLoop for Mp4Src {
                 width: Dim::Fixed(header.width),
                 height: Dim::Fixed(header.height),
                 framerate: framerate_within_placeholder(framerate_q16),
-                colorimetry: g2g_core::Colorimetry::UNKNOWN,
+                colorimetry: header.colorimetry,
                 pixel_aspect: header.pixel_aspect,
                 alignment: crate::annexb::sample_alignment(header.codec),
             });

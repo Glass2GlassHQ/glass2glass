@@ -11,7 +11,7 @@
 use alloc::vec::Vec;
 
 use g2g_core::meta::CropRectangle;
-use g2g_core::{Caps, Dim, PixelAspect, VideoCodec};
+use g2g_core::{Caps, ColorRange, Colorimetry, Dim, PixelAspect, VideoCodec};
 
 use crate::annexb::au_is_keyframe;
 // The Annex-B split / NAL-type / parameter-set / AVCC helpers moved to the
@@ -19,7 +19,7 @@ use crate::annexb::au_is_keyframe;
 // re-exported so this module's users keep their import path.
 pub(crate) use crate::annexb::{avcc_record, avcc_sample, split_annexb};
 
-use crate::mp4box::mp4_box;
+use crate::mp4box::{full_box, mp4_box};
 
 // --- box writers ----------------------------------------------------------
 
@@ -151,6 +151,7 @@ pub(crate) fn video_sample(codec: VideoCodec, au: &[u8]) -> (Vec<u8>, bool) {
         VideoCodec::Theora => (au.to_vec(), crate::ogg::theora_keyframe(au)),
         // JPEG has no inter prediction
         VideoCodec::Mjpeg => (au.to_vec(), true),
+        VideoCodec::Av2 => crate::av2container::container_sample(au),
         VideoCodec::Av1 => (
             crate::av1parse::strip_temporal_delimiters(au),
             crate::av1parse::av1_keyframe(au),
@@ -251,6 +252,51 @@ pub(crate) fn av1c_record(seq: &crate::av1parse::Av1SeqHeader, seq_obu: &[u8]) -
     p.push(0); // reserved + no initial_presentation_delay
     p.extend_from_slice(seq_obu);
     p
+}
+
+// the boxes the AV2 draft requires in an av02 sample entry: av2C, pixi and colr
+pub(crate) fn av2_config_boxes(
+    config: &crate::av2container::DecoderConfig,
+    caps_colorimetry: Colorimetry,
+) -> Vec<u8> {
+    use crate::av2obu::ChromaFormat;
+    const HAS_CHANNEL_DESCRIPTIONS: u32 = 1;
+    const IS_SUBSAMPLED: u8 = 1 << 1;
+    let channel = |channel_number: u8| channel_number << 5;
+    let sequence_header = config.sequence_header;
+    let chroma_subsampling = match sequence_header.chroma_format {
+        ChromaFormat::Monochrome => None,
+        ChromaFormat::Yuv444 => Some(0),
+        ChromaFormat::Yuv422 => Some(1),
+        ChromaFormat::Yuv420 => Some(2),
+    };
+    let channels: u8 = if chroma_subsampling.is_some() { 3 } else { 1 };
+    let mut pixi = Vec::from([channels]);
+    pixi.resize(1 + usize::from(channels), sequence_header.bit_depth);
+    pixi.push(channel(2));
+    if let Some(subsampling) = chroma_subsampling {
+        for chroma_channel in [3, 4] {
+            pixi.extend([channel(chroma_channel) | IS_SUBSAMPLED, subsampling << 4]);
+        }
+    }
+
+    let colorimetry = config.colorimetry.unwrap_or(caps_colorimetry);
+    let mut colr = b"nclx".to_vec();
+    for codepoint in [
+        colorimetry.primaries.to_cicp(),
+        colorimetry.transfer.to_cicp(),
+        colorimetry.matrix.to_cicp(),
+    ] {
+        colr.extend(u16::from(codepoint).to_be_bytes());
+    }
+    colr.push(u8::from(colorimetry.range == ColorRange::Full) << 7);
+
+    [
+        mp4_box(b"av2C", &config.record),
+        full_box(b"pixi", 0, HAS_CHANNEL_DESCRIPTIONS, &pixi),
+        mp4_box(b"colr", &colr),
+    ]
+    .concat()
 }
 
 #[cfg(test)]

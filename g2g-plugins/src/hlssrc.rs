@@ -143,6 +143,7 @@ fn codec_to_stream(codec: &str) -> Option<(StreamType, Caps, bool)> {
             video(VideoCodec::H265)
         }
         c if c.starts_with("av01") => video(VideoCodec::Av1),
+        c if c.starts_with("av02") => video(VideoCodec::Av2),
         c if c.starts_with("vp09") => video(VideoCodec::Vp9),
         c if c.starts_with("vp08") => video(VideoCodec::Vp8),
         c if c.starts_with("mp4a") => audio(AudioFormat::Aac),

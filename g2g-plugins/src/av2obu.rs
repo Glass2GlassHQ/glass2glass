@@ -7,9 +7,9 @@ use alloc::vec::Vec;
 use crate::annexb::BitReader;
 use crate::av1parse::{read_leb128, read_uvlc};
 
-const SEQUENCE_HEADER: u8 = 1;
-const TEMPORAL_DELIMITER: u8 = 2;
-const CLOSED_LOOP_KEY: u8 = 4;
+pub(crate) const SEQUENCE_HEADER: u8 = 1;
+pub(crate) const TEMPORAL_DELIMITER: u8 = 2;
+pub(crate) const CLOSED_LOOP_KEY: u8 = 4;
 const OPEN_LOOP_KEY: u8 = 5;
 const LEADING_TILE_GROUP: u8 = 6;
 const REGULAR_TILE_GROUP: u8 = 7;
@@ -20,12 +20,14 @@ const LEADING_TIP: u8 = 13;
 const REGULAR_TIP: u8 = 14;
 const RANDOM_ACCESS_SWITCH: u8 = 21;
 
+pub(crate) const TEMPORAL_DELIMITER_UNIT: [u8; 2] = [1, TEMPORAL_DELIMITER << 2];
+
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Obu<'a> {
-    obu_type: u8,
-    start: usize,
-    end: usize,
-    payload: &'a [u8],
+    pub(crate) obu_type: u8,
+    pub(crate) start: usize,
+    pub(crate) end: usize,
+    pub(crate) payload: &'a [u8],
 }
 
 impl Obu<'_> {
@@ -33,7 +35,7 @@ impl Obu<'_> {
         matches!(self.obu_type, CLOSED_LOOP_KEY | OPEN_LOOP_KEY)
     }
 
-    fn has_frame_header(&self) -> bool {
+    pub(crate) fn has_frame_header(&self) -> bool {
         matches!(
             self.obu_type,
             CLOSED_LOOP_KEY..=REGULAR_TILE_GROUP
@@ -67,7 +69,17 @@ pub(crate) fn obus(stream: &[u8]) -> Option<Vec<Obu<'_>>> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct SequenceHeader {
+pub(crate) enum ChromaFormat {
+    Yuv420,
+    Monochrome,
+    Yuv444,
+    Yuv422,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SequenceHeader {
+    pub(crate) bit_depth: u8,
+    pub(crate) chroma_format: ChromaFormat,
     is_reduced_still_picture: bool,
     has_monotonic_output_order: bool,
     order_hint_bits: u32,
@@ -76,9 +88,8 @@ struct SequenceHeader {
 }
 
 impl SequenceHeader {
-    fn parse(payload: &[u8]) -> Option<Self> {
+    pub(crate) fn parse(payload: &[u8]) -> Option<Self> {
         const LEVEL_4_0: u32 = 4;
-        const MONOCHROME: u32 = 1;
         const WARP_DELTA: u32 = 2;
         const DEFAULT_REFERENCE_FRAMES: u32 = 8;
 
@@ -90,11 +101,24 @@ impl SequenceHeader {
         if level >= LEVEL_4_0 && !is_reduced_still_picture {
             let _tier = bits.read_bit()?;
         }
-        let chroma_format = read_uvlc(&mut bits)?;
-        let has_chroma = chroma_format != MONOCHROME;
-        let _bit_depth_index = read_uvlc(&mut bits)?;
+        let chroma_format = match read_uvlc(&mut bits)? {
+            0 => ChromaFormat::Yuv420,
+            1 => ChromaFormat::Monochrome,
+            2 => ChromaFormat::Yuv444,
+            3 => ChromaFormat::Yuv422,
+            _ => return None,
+        };
+        let has_chroma = chroma_format != ChromaFormat::Monochrome;
+        let bit_depth = match read_uvlc(&mut bits)? {
+            0 => 10,
+            1 => 8,
+            2 => 12,
+            _ => return None,
+        };
         if is_reduced_still_picture {
             return Some(Self {
+                bit_depth,
+                chroma_format,
                 is_reduced_still_picture,
                 has_monotonic_output_order: true,
                 order_hint_bits: 0,
@@ -203,6 +227,8 @@ impl SequenceHeader {
         };
         let long_term_id_bits = bits.read_bits(3)?;
         Some(Self {
+            bit_depth,
+            chroma_format,
             is_reduced_still_picture,
             has_monotonic_output_order,
             order_hint_bits,
@@ -325,6 +351,21 @@ fn skip_segments(bits: &mut BitReader<'_>, segments: u32) -> Option<()> {
         bits.skip_bits(2)?;
     }
     Some(())
+}
+
+pub(crate) fn has_sequence_header(unit: &[u8]) -> bool {
+    obus(unit).is_some_and(|obus| obus.iter().any(|obu| obu.obu_type == SEQUENCE_HEADER))
+}
+
+// the config OBUs belong right after the temporal delimiter
+pub(crate) fn prepend_config_obus(unit: &[u8], config_obus: &[Vec<u8>]) -> Vec<u8> {
+    let after_delimiter = unit
+        .strip_prefix(TEMPORAL_DELIMITER_UNIT.as_slice())
+        .unwrap_or(unit);
+    let mut with_config = TEMPORAL_DELIMITER_UNIT.to_vec();
+    with_config.extend(config_obus.iter().flatten());
+    with_config.extend_from_slice(after_delimiter);
+    with_config
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
