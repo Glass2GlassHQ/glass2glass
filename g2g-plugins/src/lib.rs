@@ -168,6 +168,7 @@ pub mod audiotestsrc;
 pub mod audiowsincband;
 pub mod audiowsinclimit;
 pub mod av1parse;
+mod av2obu;
 pub mod avoffset;
 pub mod tonegeneratesrc;
 // `dtmfsrc` / `dtmfdetect`: ITU-T Q.23 tones and a Goertzel detector.

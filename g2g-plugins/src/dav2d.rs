@@ -77,7 +77,6 @@ impl Settings {
 pub(crate) struct Decoder {
     context: NonNull<ffi::Dav2dContext>,
     pending_data: Option<ffi::Dav2dData>,
-    display_times: DisplayTimes,
 }
 
 // SAFETY: dav2d has no thread-local state for a context, and every call goes through `&mut self`.
@@ -91,7 +90,6 @@ impl Decoder {
         Ok(Self {
             context: NonNull::new(context).expect("dav2d_open returns a context on success"),
             pending_data: None,
-            display_times: DisplayTimes::default(),
         })
     }
 
@@ -144,21 +142,13 @@ impl Decoder {
         let mut picture: ffi::Dav2dPicture = unsafe { core::mem::zeroed() };
         // SAFETY: the context is open and `picture` is writable.
         check(unsafe { ffi::dav2d_get_picture(self.context.as_ptr(), &mut picture) })?;
-        // SAFETY: dav2d sets the frame header of every picture it outputs.
-        let header = unsafe { &*picture.frame_hdr };
-        let timestamp = self.display_times.next(CodedPicture {
-            display_order: header.frame_offset.into(),
-            unit_pts_ns: picture.m.timestamp,
-            shown_on_decode: header.show_immediate != 0,
-        });
-        Ok(Picture { picture, timestamp })
+        Ok(Picture(picture))
     }
 
     pub(crate) fn flush(&mut self) {
         // SAFETY: the context is open.
         unsafe { ffi::dav2d_flush(self.context.as_ptr()) };
         self.release_pending_data();
-        self.display_times = DisplayTimes::default();
     }
 
     fn release_pending_data(&mut self) {
@@ -178,57 +168,6 @@ impl Drop for Decoder {
     }
 }
 
-struct CodedPicture {
-    display_order: i64,
-    unit_pts_ns: i64,
-    shown_on_decode: bool,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct TimedPicture {
-    display_order: i64,
-    pts_ns: i64,
-}
-
-#[derive(Debug, Default)]
-struct DisplayTimes {
-    last_timed: Option<TimedPicture>,
-    interval_ns: i64,
-    last_output_pts_ns: Option<i64>,
-}
-
-impl DisplayTimes {
-    fn next(&mut self, picture: CodedPicture) -> i64 {
-        // SVT-AV2 puts a picture that is shown later in the packet of one shown earlier, with the earlier pts
-        let unit_pts_has_passed = self
-            .last_output_pts_ns
-            .is_some_and(|last| picture.unit_pts_ns <= last);
-        let pts_ns = match self.last_timed {
-            Some(timed) if unit_pts_has_passed && !picture.shown_on_decode => {
-                timed.pts_ns + self.interval_ns * (picture.display_order - timed.display_order)
-            }
-            _ => self.take_unit_pts(&picture),
-        };
-        self.last_output_pts_ns = Some(pts_ns);
-        pts_ns
-    }
-
-    fn take_unit_pts(&mut self, picture: &CodedPicture) -> i64 {
-        if let Some(timed) = self.last_timed {
-            let pictures = picture.display_order - timed.display_order;
-            // a keyframe restarts the display order at zero
-            if pictures > 0 {
-                self.interval_ns = (picture.unit_pts_ns - timed.pts_ns) / pictures;
-            }
-        }
-        self.last_timed = Some(TimedPicture {
-            display_order: picture.display_order,
-            pts_ns: picture.unit_pts_ns,
-        });
-        picture.unit_pts_ns
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PixelLayout {
     I400,
@@ -244,30 +183,27 @@ pub(crate) enum PlanarImageComponent {
     V,
 }
 
-pub(crate) struct Picture {
-    picture: ffi::Dav2dPicture,
-    timestamp: i64,
-}
+pub(crate) struct Picture(ffi::Dav2dPicture);
 
 impl Picture {
     pub(crate) fn timestamp(&self) -> Option<i64> {
-        Some(self.timestamp)
+        Some(self.0.m.timestamp)
     }
 
     pub(crate) fn width(&self) -> u32 {
-        self.picture.p.w as u32
+        self.0.p.w as u32
     }
 
     pub(crate) fn height(&self) -> u32 {
-        self.picture.p.h as u32
+        self.0.p.h as u32
     }
 
     pub(crate) fn bit_depth(&self) -> usize {
-        self.picture.p.bpc as usize
+        self.0.p.bpc as usize
     }
 
     pub(crate) fn pixel_layout(&self) -> PixelLayout {
-        match self.picture.p.layout {
+        match self.0.p.layout {
             ffi::DAV2D_PIXEL_LAYOUT_I420 => PixelLayout::I420,
             ffi::DAV2D_PIXEL_LAYOUT_I422 => PixelLayout::I422,
             ffi::DAV2D_PIXEL_LAYOUT_I444 => PixelLayout::I444,
@@ -277,11 +213,11 @@ impl Picture {
 
     pub(crate) fn plane_data_geometry(&self, component: PlanarImageComponent) -> (u32, u32) {
         let (stride, rows) = match component {
-            PlanarImageComponent::Y => (self.picture.stride[0], self.height()),
+            PlanarImageComponent::Y => (self.0.stride[0], self.height()),
             _ if self.pixel_layout() == PixelLayout::I420 => {
-                (self.picture.stride[1], self.height().div_ceil(2))
+                (self.0.stride[1], self.height().div_ceil(2))
             }
-            _ => (self.picture.stride[1], self.height()),
+            _ => (self.0.stride[1], self.height()),
         };
         let stride = u32::try_from(stride).expect("dav2d allocates planes with a positive stride");
         (stride, rows)
@@ -289,14 +225,14 @@ impl Picture {
 
     pub(crate) fn plane(&self, component: PlanarImageComponent) -> &[u8] {
         let (stride, rows) = self.plane_data_geometry(component);
-        let data = self.picture.data[component as usize];
+        let data = self.0.data[component as usize];
         // SAFETY: the plane has `rows` rows of `stride` bytes, valid until the picture is released on drop.
         unsafe { core::slice::from_raw_parts(data.cast(), stride as usize * rows as usize) }
     }
 
     fn content_interpretation(&self) -> Option<&ffi::Dav2dContentInterpretation> {
         // SAFETY: dav2d sets the pointer to null or to a struct the picture has a reference to.
-        unsafe { self.picture.ci.as_ref() }
+        unsafe { self.0.ci.as_ref() }
     }
 
     pub(crate) fn color_primaries(&self) -> u8 {
@@ -325,6 +261,6 @@ impl Picture {
 impl Drop for Picture {
     fn drop(&mut self) {
         // SAFETY: the picture came from `dav2d_get_picture` and is released only here.
-        unsafe { ffi::dav2d_picture_unref(&mut self.picture) };
+        unsafe { ffi::dav2d_picture_unref(&mut self.0) };
     }
 }

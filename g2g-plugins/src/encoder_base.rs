@@ -18,12 +18,12 @@ use g2g_core::{
 
 use crate::ptsmap::PendingByPts;
 
-/// Push a batch of encoded `(payload, pts_ns)` packets downstream.
+/// Push a batch of encoded packets downstream.
 ///
 /// `caps` is announced via `CapsChanged` once, before the first frame is ever
 /// emitted; `caps_sent` tracks that across calls so it fires at most once.
-/// Each payload becomes a System-memory `DataFrame` with `dts == pts` and a
-/// monotonic sequence number drawn from `emitted`. An empty batch is a no-op,
+/// Each payload becomes a `DataFrame` with a monotonic sequence number drawn
+/// from `emitted`. An empty batch is a no-op,
 /// so the caps stay unannounced until real data arrives.
 ///
 /// Downstream feedback an encoder collects while pushing a batch, so it can
@@ -94,6 +94,41 @@ impl PacketPayload for MemoryDomain {
     }
 }
 
+pub(crate) trait EncodedPacket {
+    fn pts_ns(&self) -> u64;
+
+    fn dts_ns(&self) -> u64 {
+        self.pts_ns()
+    }
+
+    fn into_domain(self) -> MemoryDomain;
+}
+
+impl<P: PacketPayload> EncodedPacket for (P, u64) {
+    fn pts_ns(&self) -> u64 {
+        self.1
+    }
+
+    fn into_domain(self) -> MemoryDomain {
+        self.0.into_domain()
+    }
+}
+
+#[cfg(feature = "svt-av2")]
+impl EncodedPacket for crate::av2obu::TimedUnit {
+    fn pts_ns(&self) -> u64 {
+        self.pts_ns
+    }
+
+    fn dts_ns(&self) -> u64 {
+        self.dts_ns
+    }
+
+    fn into_domain(self) -> MemoryDomain {
+        self.data.into_domain()
+    }
+}
+
 fn record_outcome(feedback: &mut EmitFeedback, outcome: PushOutcome) {
     match outcome {
         PushOutcome::Reconfigure(Reconfigure::ForceKeyframe) => feedback.force_keyframe = true,
@@ -113,7 +148,7 @@ pub(crate) async fn emit_packets(
     caps_sent: &mut bool,
     emitted: &mut u64,
     input_arrivals: &mut PendingByPts<u64>,
-    packets: Vec<(impl PacketPayload, u64)>,
+    packets: Vec<impl EncodedPacket>,
     caps: &Caps,
     out: &mut dyn OutputSink,
 ) -> Result<EmitFeedback, G2gError> {
@@ -123,14 +158,15 @@ pub(crate) async fn emit_packets(
         record_outcome(&mut feedback, outcome);
         *caps_sent = true;
     }
-    for (payload, pts_ns) in packets {
-        let domain = payload.into_domain();
+    for packet in packets {
+        let (pts_ns, dts_ns) = (packet.pts_ns(), packet.dts_ns());
+        let domain = packet.into_domain();
         let keyframe = is_sync_point(caps, &domain);
         let frame = Frame::new(
             domain,
             FrameTiming {
                 pts_ns,
-                dts_ns: pts_ns,
+                dts_ns,
                 arrival_ns: input_arrivals.take(pts_ns).unwrap_or(0),
                 keyframe,
                 ..FrameTiming::default()

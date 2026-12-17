@@ -5,7 +5,7 @@
 //! IVF demuxer: the simple raw container libvpx / libaom conformance vectors ship
 //! in. A 32-byte `DKIF` header (FourCC codec + geometry + timebase), then before
 //! each frame a 12-byte header (frame byte size + timestamp). One video elementary
-//! stream out (VP8 / VP9 / AV1), the codec read from the header FourCC and the
+//! stream out (VP8 / VP9 / AV1 / AV2), the codec read from the header FourCC and the
 //! concrete geometry emitted via `CapsChanged`.
 
 use core::future::Future;
@@ -21,6 +21,7 @@ use g2g_core::{
     Rate, VideoCodec,
 };
 
+use crate::av2obu::{PacketDemuxer, TimedUnit};
 use crate::fifobuffer::FifoBuffer;
 
 const FILE_HEADER_LEN: usize = 32;
@@ -57,6 +58,7 @@ pub struct IvfDemux {
     header: Option<IvfHeader>,
     caps_sent: bool,
     emitted: u64,
+    av2_packets: PacketDemuxer,
 }
 
 impl IvfDemux {
@@ -78,6 +80,7 @@ impl IvfDemux {
             crate::typefind::elementary_video_caps(VideoCodec::Vp8),
             crate::typefind::elementary_video_caps(VideoCodec::Vp9),
             crate::typefind::elementary_video_caps(VideoCodec::Av1),
+            crate::typefind::elementary_video_caps(VideoCodec::Av2),
         ]))
     }
 
@@ -105,6 +108,7 @@ impl IvfDemux {
             b"VP80" => VideoCodec::Vp8,
             b"VP90" => VideoCodec::Vp9,
             b"AV01" => VideoCodec::Av1,
+            b"AV02" => VideoCodec::Av2,
             _ => return None,
         };
         let u16le = |o: usize| u16::from_le_bytes([buf[o], buf[o + 1]]) as u32;
@@ -171,17 +175,25 @@ impl IvfDemux {
             self.buf.discard(end);
             let pts_ns = (u128::from(ts) * u128::from(header.scale) * 1_000_000_000
                 / u128::from(header.rate)) as u64;
-            let frame = Frame::from_system_bytes(
-                data,
-                FrameTiming {
+            let units = if header.codec == VideoCodec::Av2 {
+                self.av2_packets.demux(&data, pts_ns)
+            } else {
+                Vec::from([TimedUnit {
+                    data,
                     pts_ns,
                     dts_ns: pts_ns,
+                }])
+            };
+            for unit in units {
+                let timing = FrameTiming {
+                    pts_ns: unit.pts_ns,
+                    dts_ns: unit.dts_ns,
                     ..FrameTiming::default()
-                },
-                self.emitted,
-            );
-            self.emitted += 1;
-            out.push(PipelinePacket::DataFrame(frame)).await?;
+                };
+                let frame = Frame::from_system_bytes(unit.data, timing, self.emitted);
+                self.emitted += 1;
+                out.push(PipelinePacket::DataFrame(frame)).await?;
+            }
         }
     }
 }
@@ -191,7 +203,7 @@ impl AsyncElement for IvfDemux {
         ElementMetadata::new(
             "IVF demuxer",
             "Codec/Demuxer",
-            "Demuxes an IVF file into its VP8 / VP9 / AV1 frames",
+            "Demuxes an IVF file into its VP8 / VP9 / AV1 / AV2 frames",
             crate::AARON_BOXER,
         )
     }
@@ -300,6 +312,11 @@ mod tests {
     use g2g_core::FrameTiming;
 
     fn ivf_stream(fourcc: &[u8; 4], w: u16, h: u16, frames: &[&[u8]]) -> Vec<u8> {
+        let timed: Vec<(u64, &[u8])> = (0..).zip(frames.iter().copied()).collect();
+        timed_ivf_stream(fourcc, w, h, &timed)
+    }
+
+    fn timed_ivf_stream(fourcc: &[u8; 4], w: u16, h: u16, frames: &[(u64, &[u8])]) -> Vec<u8> {
         let mut v = Vec::new();
         v.extend_from_slice(b"DKIF");
         v.extend_from_slice(&0u16.to_le_bytes()); // version
@@ -311,9 +328,9 @@ mod tests {
         v.extend_from_slice(&1u32.to_le_bytes()); // timebase scale
         v.extend_from_slice(&(frames.len() as u32).to_le_bytes()); // frame count
         v.extend_from_slice(&0u32.to_le_bytes()); // unused
-        for (i, f) in frames.iter().enumerate() {
+        for (timestamp, f) in frames {
             v.extend_from_slice(&(f.len() as u32).to_le_bytes());
-            v.extend_from_slice(&(i as u64).to_le_bytes());
+            v.extend_from_slice(&timestamp.to_le_bytes());
             v.extend_from_slice(f);
         }
         v
@@ -390,6 +407,7 @@ mod tests {
             (b"VP80", VideoCodec::Vp8),
             (b"VP90", VideoCodec::Vp9),
             (b"AV01", VideoCodec::Av1),
+            (b"AV02", VideoCodec::Av2),
         ] {
             let stream = ivf_stream(fourcc, 64, 48, &[&[0xAB]]);
             let mut demux = configured();
@@ -428,5 +446,59 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(payloads(&sink.packets), vec![&[9u8; 100][..]]);
+    }
+
+    #[tokio::test]
+    async fn splits_av2_frames_into_units_at_their_display_times() {
+        const FRAME_NS: f64 = 1_000_000_000.0 / 30.0;
+        const TEMPORAL_DELIMITER: [u8; 2] = [1, 2 << 2];
+        let units = include_bytes!("../tests/fixtures/av2_66x70.obu").as_slice();
+        // SVT-AV2 and libavm put the units up to the next shown picture in one frame, with that picture's timestamp
+        let packets = [
+            (0, vec![0]),
+            (1, vec![8, 4, 2, 1]),
+            (3, vec![3]),
+            (5, vec![6, 5]),
+            (7, vec![7]),
+            (9, vec![10, 9]),
+            (11, vec![11]),
+        ];
+        let unit_starts: Vec<usize> = (0..units.len())
+            .filter(|&at| units[at..].starts_with(&TEMPORAL_DELIMITER))
+            .chain([units.len()])
+            .collect();
+        let mut first_unit = 0;
+        let mut frames = Vec::new();
+        for (timestamp, pictures) in &packets {
+            let next_unit = first_unit + pictures.len();
+            let bytes = &units[unit_starts[first_unit]..unit_starts[next_unit]];
+            frames.push((*timestamp, bytes));
+            first_unit = next_unit;
+        }
+        assert_eq!(first_unit + 1, unit_starts.len());
+
+        let stream = timed_ivf_stream(b"AV02", 66, 70, &frames);
+        let mut demux = configured();
+        let mut sink = CollectSink::default();
+        demux
+            .process(PipelinePacket::DataFrame(data_frame(stream)), &mut sink)
+            .await
+            .unwrap();
+
+        assert_eq!(payloads(&sink.packets).concat(), units);
+        let timings = || {
+            sink.packets.iter().filter_map(|packet| match packet {
+                PipelinePacket::DataFrame(frame) => Some(frame.timing),
+                _ => None,
+            })
+        };
+        let shown: Vec<u64> = timings()
+            .map(|timing| (timing.pts_ns as f64 / FRAME_NS).round() as u64)
+            .collect();
+        let expected: Vec<u64> = packets.into_iter().flat_map(|(_, shown)| shown).collect();
+        assert_eq!(shown, expected);
+        assert!(timings().all(|timing| timing.dts_ns <= timing.pts_ns));
+        let decode_times: Vec<u64> = timings().map(|timing| timing.dts_ns).collect();
+        assert!(decode_times.is_sorted_by(|earlier, later| earlier < later));
     }
 }

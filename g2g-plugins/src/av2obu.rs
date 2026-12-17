@@ -1,0 +1,453 @@
+// Copyright (C) 2026 Aaron Boxer <boxerab@protonmail.com>
+//
+// SPDX-License-Identifier: MPL-2.0
+
+use alloc::vec::Vec;
+
+use crate::annexb::BitReader;
+use crate::av1parse::{read_leb128, read_uvlc};
+
+const SEQUENCE_HEADER: u8 = 1;
+const TEMPORAL_DELIMITER: u8 = 2;
+const CLOSED_LOOP_KEY: u8 = 4;
+const OPEN_LOOP_KEY: u8 = 5;
+const LEADING_TILE_GROUP: u8 = 6;
+const REGULAR_TILE_GROUP: u8 = 7;
+const SWITCH: u8 = 10;
+const LEADING_SHOW_EXISTING_FRAME: u8 = 11;
+const REGULAR_SHOW_EXISTING_FRAME: u8 = 12;
+const LEADING_TIP: u8 = 13;
+const REGULAR_TIP: u8 = 14;
+const RANDOM_ACCESS_SWITCH: u8 = 21;
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Obu<'a> {
+    obu_type: u8,
+    start: usize,
+    end: usize,
+    payload: &'a [u8],
+}
+
+impl Obu<'_> {
+    pub(crate) fn is_keyframe(&self) -> bool {
+        matches!(self.obu_type, CLOSED_LOOP_KEY | OPEN_LOOP_KEY)
+    }
+
+    fn has_frame_header(&self) -> bool {
+        matches!(
+            self.obu_type,
+            CLOSED_LOOP_KEY..=REGULAR_TILE_GROUP
+                | SWITCH..=REGULAR_TIP
+                | RANDOM_ACCESS_SWITCH
+        )
+    }
+}
+
+// None when a size runs past the end or an OBU has no header
+pub(crate) fn obus(stream: &[u8]) -> Option<Vec<Obu<'_>>> {
+    const EXTENSION_FLAG: u8 = 0x80;
+    let mut obus = Vec::new();
+    let mut position = 0;
+    while position < stream.len() {
+        let start = position;
+        let length = usize::try_from(read_leb128(stream, &mut position)?).ok()?;
+        let end = position.checked_add(length)?;
+        let body = stream.get(position..end)?;
+        let header = *body.first()?;
+        let header_length = if header & EXTENSION_FLAG == 0 { 1 } else { 2 };
+        obus.push(Obu {
+            obu_type: (header >> 2) & 0x1F,
+            start,
+            end,
+            payload: body.get(header_length..)?,
+        });
+        position = end;
+    }
+    Some(obus)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SequenceHeader {
+    is_reduced_still_picture: bool,
+    has_monotonic_output_order: bool,
+    order_hint_bits: u32,
+    reference_index_bits: u32,
+    long_term_id_bits: u32,
+}
+
+impl SequenceHeader {
+    fn parse(payload: &[u8]) -> Option<Self> {
+        const LEVEL_4_0: u32 = 4;
+        const MONOCHROME: u32 = 1;
+        const WARP_DELTA: u32 = 2;
+        const DEFAULT_REFERENCE_FRAMES: u32 = 8;
+
+        let mut bits = BitReader::new(payload);
+        let _sequence_id = read_uvlc(&mut bits)?;
+        let _profile = bits.read_bits(5)?;
+        let is_reduced_still_picture = bits.read_bit()? == 1;
+        let level = bits.read_bits(5)?;
+        if level >= LEVEL_4_0 && !is_reduced_still_picture {
+            let _tier = bits.read_bit()?;
+        }
+        let chroma_format = read_uvlc(&mut bits)?;
+        let has_chroma = chroma_format != MONOCHROME;
+        let _bit_depth_index = read_uvlc(&mut bits)?;
+        if is_reduced_still_picture {
+            return Some(Self {
+                is_reduced_still_picture,
+                has_monotonic_output_order: true,
+                order_hint_bits: 0,
+                reference_index_bits: 1,
+                long_term_id_bits: 0,
+            });
+        }
+
+        let _layer_configuration_id = bits.read_bits(3)?;
+        let _is_still_picture = bits.read_bit()?;
+        let highest_temporal_layer = bits.read_bits(2)?;
+        let highest_embedded_layer = bits.read_bits(3)?;
+        if highest_embedded_layer > 0 {
+            bits.read_bits(highest_embedded_layer.ilog2() + 1)?;
+        }
+        let has_monotonic_output_order = bits.read_bit()? == 1;
+
+        let width_bits = bits.read_bits(4)? + 1;
+        let height_bits = bits.read_bits(4)? + 1;
+        bits.read_bits(width_bits)?;
+        bits.read_bits(height_bits)?;
+        let has_crop_window = bits.read_bit()? == 1;
+        if has_crop_window {
+            for _ in 0..4 {
+                read_uvlc(&mut bits)?;
+            }
+        }
+
+        let has_display_delay = bits.read_bit()? == 1;
+        if has_display_delay {
+            bits.read_bits(4)?;
+        }
+        let has_decoder_model = bits.read_bit()? == 1;
+        if has_decoder_model {
+            let _units_in_decoding_tick = bits.read_bits(32)?;
+            let has_buffer_delays = bits.read_bit()? == 1;
+            if has_buffer_delays {
+                read_uvlc(&mut bits)?;
+                read_uvlc(&mut bits)?;
+                let _is_low_delay = bits.read_bit()?;
+            }
+        }
+        skip_layer_dependencies(&mut bits, highest_temporal_layer, highest_embedded_layer)?;
+
+        let is_superblock_256 = bits.read_bit()? == 1;
+        if !is_superblock_256 {
+            let _is_superblock_128 = bits.read_bit()?;
+        }
+        if has_chroma {
+            let has_separate_chroma_partitions = bits.read_bit()? == 1;
+            if has_separate_chroma_partitions {
+                bits.read_bit()?;
+            }
+        }
+        let has_extended_partitions = bits.read_bit()? == 1;
+        if has_extended_partitions {
+            bits.read_bit()?;
+        }
+        let has_partition_aspect_limit = bits.read_bit()? == 1;
+        if has_partition_aspect_limit {
+            bits.read_bit()?;
+        }
+
+        let has_sixteen_segments = bits.read_bit()? == 1;
+        let has_segmentation = bits.read_bit()? == 1;
+        if has_segmentation {
+            let _is_adaptive = bits.read_bit()?;
+            skip_segments(&mut bits, if has_sixteen_segments { 16 } else { 8 })?;
+        }
+
+        // intra_dip, intra_edge_filter, mrls, cfl, then cfl_ds_filter_index, then mhccp and ibp
+        bits.skip_bits(4)?;
+        if has_chroma {
+            bits.skip_bits(2)?;
+        }
+        bits.skip_bits(2)?;
+
+        let mut motion_modes = 0;
+        for mode in 0..4 {
+            motion_modes |= bits.read_bit()? << mode;
+        }
+        if motion_modes != 0 {
+            let _frame_motion_modes_present = bits.read_bit()?;
+        }
+        if motion_modes & (1 << WARP_DELTA) != 0 {
+            let _has_six_parameter_warp = bits.read_bit()?;
+        }
+        let _has_masked_compound = bits.read_bit()?;
+        let has_reference_motion_vectors = bits.read_bit()? == 1;
+        if has_reference_motion_vectors {
+            bits.read_bit()?;
+        }
+        let order_hint_bits = bits.read_bits(4)? + 1;
+
+        let _has_motion_vector_bank = bits.read_bit()?;
+        let is_list_reorder_off = bits.read_bit()? == 1;
+        if !is_list_reorder_off {
+            bits.read_bit()?;
+        }
+        let _has_explicit_reference_map = bits.read_bit()?;
+        let has_reference_frame_count = bits.read_bit()? == 1;
+        let reference_frames = if has_reference_frame_count {
+            bits.read_bits(4)? + 1
+        } else {
+            DEFAULT_REFERENCE_FRAMES
+        };
+        let long_term_id_bits = bits.read_bits(3)?;
+        Some(Self {
+            is_reduced_still_picture,
+            has_monotonic_output_order,
+            order_hint_bits,
+            reference_index_bits: reference_frames.next_power_of_two().ilog2(),
+            long_term_id_bits,
+        })
+    }
+
+    // None when the order hint is the one of a reference frame, which only a decoder tracks
+    fn frame_order_hint(&self, obu: &Obu<'_>) -> Option<u32> {
+        let mut bits = BitReader::new(obu.payload);
+        let is_show_existing = matches!(
+            obu.obu_type,
+            LEADING_SHOW_EXISTING_FRAME | REGULAR_SHOW_EXISTING_FRAME
+        );
+        let is_tip = matches!(obu.obu_type, LEADING_TIP | REGULAR_TIP);
+        let is_first_tile_group = is_show_existing || is_tip || bits.read_bit()? == 1;
+        if !is_first_tile_group {
+            return None;
+        }
+        let multi_frame_header_id = read_uvlc(&mut bits)?;
+        if multi_frame_header_id == 0 {
+            let _sequence_id = read_uvlc(&mut bits)?;
+        }
+        if is_show_existing {
+            bits.read_bits(self.reference_index_bits)?;
+            let is_derived = bits.read_bit()? == 1;
+            return (!is_derived)
+                .then(|| bits.read_bits(self.order_hint_bits))
+                .flatten();
+        }
+        if self.is_reduced_still_picture {
+            return Some(0);
+        }
+
+        let mut is_switch_frame = false;
+        match obu.obu_type {
+            RANDOM_ACCESS_SWITCH | SWITCH => {
+                is_switch_frame = true;
+                let _is_prediction_restricted = bits.read_bit()?;
+            }
+            CLOSED_LOOP_KEY | OPEN_LOOP_KEY => {
+                bits.read_bits(self.long_term_id_bits)?;
+            }
+            LEADING_TILE_GROUP | REGULAR_TILE_GROUP => {
+                let _is_inter = bits.read_bit()?;
+            }
+            _ => {}
+        }
+        if matches!(obu.obu_type, RANDOM_ACCESS_SWITCH | OPEN_LOOP_KEY)
+            && self.long_term_id_bits > 0
+        {
+            for _ in 0..bits.read_bits(3)? {
+                bits.read_bits(self.long_term_id_bits)?;
+            }
+        }
+        let is_shown_at_once = obu.obu_type != OPEN_LOOP_KEY && bits.read_bit()? == 1;
+        if !is_shown_at_once && !self.has_monotonic_output_order {
+            let _is_shown_later = bits.read_bit()?;
+        }
+        if !is_switch_frame {
+            let _overrides_frame_size = bits.read_bit()?;
+        }
+        bits.read_bits(self.order_hint_bits)
+    }
+
+    // order hints count modulo a power of two, so the shorter way round is the distance
+    fn pictures_between(&self, from: u32, to: u32) -> i64 {
+        let unused_bits = 32 - self.order_hint_bits;
+        if unused_bits == 32 {
+            return 0;
+        }
+        let difference = to.wrapping_sub(from) << unused_bits;
+        i64::from(difference as i32 >> unused_bits)
+    }
+}
+
+fn skip_layer_dependencies(
+    bits: &mut BitReader<'_>,
+    highest_temporal_layer: u32,
+    highest_embedded_layer: u32,
+) -> Option<()> {
+    if highest_embedded_layer > 0 {
+        let has_embedded_dependencies = bits.read_bit()? == 1;
+        if has_embedded_dependencies {
+            for layer in 1..=highest_embedded_layer {
+                bits.read_bits(layer + 1)?;
+            }
+        }
+    }
+    if highest_temporal_layer == 0 {
+        return Some(());
+    }
+    let has_temporal_dependencies = bits.read_bit()? == 1;
+    if !has_temporal_dependencies {
+        return Some(());
+    }
+    let has_map_per_embedded_layer = highest_embedded_layer > 0 && bits.read_bit()? == 1;
+    let maps = if has_map_per_embedded_layer {
+        highest_embedded_layer + 1
+    } else {
+        1
+    };
+    for _ in 0..maps {
+        for layer in 1..=highest_temporal_layer {
+            bits.read_bits(layer + 1)?;
+        }
+    }
+    Some(())
+}
+
+fn skip_segments(bits: &mut BitReader<'_>, segments: u32) -> Option<()> {
+    const QUANTIZER_DELTA_BITS: usize = 10;
+    for _ in 0..segments {
+        let has_quantizer_delta = bits.read_bit()? == 1;
+        if has_quantizer_delta {
+            bits.skip_bits(QUANTIZER_DELTA_BITS)?;
+        }
+        // the skip flag and the global motion flag
+        bits.skip_bits(2)?;
+    }
+    Some(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TemporalUnit<'a> {
+    pub(crate) bytes: &'a [u8],
+    // how many pictures after the packet's last unit this one is shown, negative for before
+    pub(crate) pictures_after_last: i64,
+    order_hint: u32,
+    starts_sequence: bool,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct TemporalUnitSplitter {
+    sequence_header: Option<SequenceHeader>,
+}
+
+impl TemporalUnitSplitter {
+    // None when the packet is malformed or a unit's place in display order is unknown
+    pub(crate) fn split<'a>(&mut self, packet: &'a [u8]) -> Option<Vec<TemporalUnit<'a>>> {
+        let obus = obus(packet)?;
+        let mut units: Vec<TemporalUnit<'a>> = Vec::new();
+        for unit_obus in obus.chunk_by(|_, next| next.obu_type != TEMPORAL_DELIMITER) {
+            let mut order_hint = None;
+            for obu in unit_obus {
+                if obu.obu_type == SEQUENCE_HEADER {
+                    self.sequence_header = Some(SequenceHeader::parse(obu.payload)?);
+                } else if obu.has_frame_header() {
+                    // later tile groups of a picture have no order hint
+                    order_hint = self.sequence_header?.frame_order_hint(obu).or(order_hint);
+                }
+            }
+            units.push(TemporalUnit {
+                bytes: &packet[unit_obus.first()?.start..unit_obus.last()?.end],
+                pictures_after_last: 0,
+                order_hint: order_hint?,
+                starts_sequence: unit_obus.iter().any(|obu| obu.obu_type == CLOSED_LOOP_KEY),
+            });
+        }
+        let last = *units.last()?;
+        for unit in &mut units {
+            unit.pictures_after_last = self
+                .sequence_header?
+                .pictures_between(last.order_hint, unit.order_hint);
+        }
+        Some(units)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TimedUnit {
+    pub(crate) data: Vec<u8>,
+    pub(crate) pts_ns: u64,
+    pub(crate) dts_ns: u64,
+}
+
+// the units of a packet are decoded one by one between the pts of the packet before and the earliest pts in this one
+pub(crate) fn stamp_decode_times(units: &mut [TimedUnit], previous_packet_pts_ns: Option<u64>) {
+    let Some(earliest_pts_ns) = units.iter().map(|unit| unit.pts_ns).min() else {
+        return;
+    };
+    let start_ns = previous_packet_pts_ns
+        .unwrap_or(earliest_pts_ns)
+        .min(earliest_pts_ns);
+    let count = units.len() as u64;
+    for (number, unit) in (1u64..).zip(units.iter_mut()) {
+        let elapsed = u128::from(earliest_pts_ns - start_ns) * u128::from(number);
+        unit.dts_ns = start_ns + (elapsed / u128::from(count)) as u64;
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PacketTime {
+    order_hint: u32,
+    pts_ns: u64,
+}
+
+// splits container packets that have several units and the pts of only the last one
+#[derive(Debug, Default)]
+pub(crate) struct PacketDemuxer {
+    splitter: TemporalUnitSplitter,
+    previous: Option<PacketTime>,
+    picture_interval_ns: i64,
+}
+
+impl PacketDemuxer {
+    pub(crate) fn demux(&mut self, packet: &[u8], pts_ns: u64) -> Vec<TimedUnit> {
+        let previous_pts_ns = self.previous.map(|previous| previous.pts_ns);
+        let Some(units) = self.splitter.split(packet) else {
+            return Vec::from([TimedUnit {
+                data: packet.to_vec(),
+                pts_ns,
+                dts_ns: pts_ns,
+            }]);
+        };
+        self.measure_picture_interval(&units, pts_ns);
+        let mut timed: Vec<TimedUnit> = units
+            .iter()
+            .map(|unit| TimedUnit {
+                data: unit.bytes.to_vec(),
+                pts_ns: pts_ns
+                    .saturating_add_signed(self.picture_interval_ns * unit.pictures_after_last),
+                dts_ns: pts_ns,
+            })
+            .collect();
+        stamp_decode_times(&mut timed, previous_pts_ns);
+        timed
+    }
+
+    fn measure_picture_interval(&mut self, units: &[TemporalUnit<'_>], pts_ns: u64) {
+        let (Some(last), Some(sequence)) = (units.last(), self.splitter.sequence_header) else {
+            return;
+        };
+        let restarts = units.iter().any(|unit| unit.starts_sequence);
+        if let Some(previous) = self.previous.filter(|_| !restarts) {
+            let pictures = sequence.pictures_between(previous.order_hint, last.order_hint);
+            let elapsed_ns = i64::try_from(pts_ns.saturating_sub(previous.pts_ns)).unwrap_or(0);
+            if pictures > 0 {
+                self.picture_interval_ns = elapsed_ns / pictures;
+            }
+        }
+        self.previous = Some(PacketTime {
+            order_hint: last.order_hint,
+            pts_ns,
+        });
+    }
+}

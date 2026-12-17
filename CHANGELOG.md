@@ -6,6 +6,7 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M2749: `ivfdemux` reads AV2, and `svtav2enc` outputs one unit per picture with its exact pts and a rising dts.
 - M2748: `dav2ddec` decodes AV2 with dav2d behind the `dav2d` feature.
 - M2747: `svtav2enc` encodes AV2 with SVT-AV2 behind the `svt-av2` feature, and `VideoCodec::Av2` is `video/x-av2`.
 - `remotewtsink max-bitrate` in `datagrams` mode counts its repair shards, so a link that slows down no longer keeps a long queue.

@@ -12,6 +12,7 @@ use alloc::ffi::CString;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use crate::av2obu::{stamp_decode_times, TemporalUnitSplitter, TimedUnit};
 use g2g_core::caps::{framerate_q16_to_fraction, ASSUMED_FRAMERATE_Q16};
 use g2g_core::log::short_type_name;
 use g2g_core::memory::{DomainSet, MemoryDomainKind};
@@ -115,7 +116,7 @@ impl SvtAv2Enc {
 
     async fn emit(
         &mut self,
-        packets: Vec<(Vec<u8>, u64)>,
+        packets: Vec<TimedUnit>,
         caps: Caps,
         out: &mut dyn OutputSink,
     ) -> Result<(), G2gError> {
@@ -188,6 +189,8 @@ struct SvtEncoder {
     low_delay: bool,
     next_frame_number: u64,
     pts_by_frame_number: BTreeMap<u64, u64>,
+    splitter: TemporalUnitSplitter,
+    previous_packet_pts_ns: Option<u64>,
 }
 
 // SAFETY: SVT-AV2 has no thread-local state for a component, and every call goes through `&mut self`.
@@ -206,6 +209,8 @@ impl SvtEncoder {
             low_delay: false,
             next_frame_number: 0,
             pts_by_frame_number: BTreeMap::new(),
+            splitter: TemporalUnitSplitter::default(),
+            previous_packet_pts_ns: None,
         };
         encoder.configure(&mut configuration)?;
         encoder.low_delay = configuration.pred_structure == ffi::LOW_DELAY;
@@ -258,12 +263,12 @@ impl SvtEncoder {
         picture: &[u8],
         pts_ns: u64,
         keyframe: bool,
-    ) -> Result<Vec<(Vec<u8>, u64)>, G2gError> {
+    ) -> Result<Vec<TimedUnit>, G2gError> {
         self.send_picture(picture, pts_ns, keyframe)?;
         self.receive_packets(false)
     }
 
-    fn finish(mut self) -> Result<Vec<(Vec<u8>, u64)>, G2gError> {
+    fn finish(mut self) -> Result<Vec<TimedUnit>, G2gError> {
         // SAFETY: the header is a C struct of integers, floats and pointers, all valid as zero.
         let mut end_of_stream: ffi::SvtBufferHeaderType = unsafe { core::mem::zeroed() };
         end_of_stream.size = size_of::<ffi::SvtBufferHeaderType>() as u32;
@@ -365,21 +370,44 @@ impl SvtEncoder {
         Ok(packet)
     }
 
-    fn receive_packets(&mut self, end_of_stream: bool) -> Result<Vec<(Vec<u8>, u64)>, G2gError> {
-        let mut packets = Vec::new();
+    fn receive_packets(&mut self, end_of_stream: bool) -> Result<Vec<TimedUnit>, G2gError> {
+        let mut units = Vec::new();
         while let Some(packet) = self.receive_packet(end_of_stream)? {
-            let pts_ns = self.pts_by_frame_number.remove(&packet.frame_number);
             // SVT-AV2 returns an empty packet for a picture the decoder shows without any bits, and for the end of stream
             if !packet.data.is_empty() {
-                let pts_ns = pts_ns.ok_or(G2gError::Hardware(HardwareError::Other))?;
-                packets.push((packet.data, pts_ns));
+                units.extend(self.split_packet(&packet)?);
             }
             // in low delay SVT-AV2 has one packet per picture, and blocks when asked for another
             if self.low_delay && !end_of_stream {
                 break;
             }
         }
-        Ok(packets)
+        Ok(units)
+    }
+
+    // SVT-AV2 gives a packet the frame number of its last unit only
+    fn split_packet(&mut self, packet: &SvtPacket) -> Result<Vec<TimedUnit>, G2gError> {
+        let unexpected_packet = || G2gError::Hardware(HardwareError::Other);
+        let mut timed = Vec::new();
+        for unit in self
+            .splitter
+            .split(&packet.data)
+            .ok_or_else(unexpected_packet)?
+        {
+            let pts_ns = packet
+                .frame_number
+                .checked_add_signed(unit.pictures_after_last)
+                .and_then(|frame_number| self.pts_by_frame_number.remove(&frame_number))
+                .ok_or_else(unexpected_packet)?;
+            timed.push(TimedUnit {
+                data: unit.bytes.to_vec(),
+                pts_ns,
+                dts_ns: pts_ns,
+            });
+        }
+        stamp_decode_times(&mut timed, self.previous_packet_pts_ns);
+        self.previous_packet_pts_ns = timed.last().map(|unit| unit.pts_ns);
+        Ok(timed)
     }
 }
 
@@ -737,6 +765,7 @@ mod tests {
     struct RecordingSink {
         outputs: Vec<Output>,
         request_keyframe_at: Option<usize>,
+        last_dts_ns: Option<u64>,
     }
 
     impl RecordingSink {
@@ -761,6 +790,10 @@ mod tests {
                     let unit = frame.domain.as_system_slice().expect("system memory");
                     assert!(unit.starts_with(&TEMPORAL_DELIMITER), "{:?}", &unit[..2]);
                     assert_eq!(frame.timing.keyframe, au_is_keyframe(VideoCodec::Av2, unit));
+                    let FrameTiming { pts_ns, dts_ns, .. } = frame.timing;
+                    assert!(dts_ns <= pts_ns, "{dts_ns} is after {pts_ns}");
+                    assert!(self.last_dts_ns < Some(dts_ns), "{dts_ns} does not rise");
+                    self.last_dts_ns = Some(dts_ns);
                     self.outputs.push(Output::Unit {
                         pts_ns: frame.timing.pts_ns,
                         keyframe: frame.timing.keyframe,
@@ -805,12 +838,13 @@ mod tests {
         }
     }
 
-    fn assert_one_keyframe_then_rising_pts(units: &[(u64, bool)], frames: u64) {
+    fn assert_one_keyframe_and_every_pts(units: &[(u64, bool)], frames: u64) {
         assert_eq!(units.first(), Some(&(0, true)));
         assert!(units[1..].iter().all(|(_, keyframe)| !keyframe));
-        assert!(units.windows(2).all(|pair| pair[0].0 < pair[1].0));
-        let last = units.last().expect("units").0;
-        assert!(last < frames * FRAME_NS && last.is_multiple_of(FRAME_NS));
+        let mut pts: Vec<u64> = units.iter().map(|(pts_ns, _)| *pts_ns).collect();
+        pts.sort_unstable();
+        let every_pts: Vec<u64> = (0..frames).map(|number| number * FRAME_NS).collect();
+        assert_eq!(pts, every_pts);
     }
 
     #[tokio::test]
@@ -825,7 +859,7 @@ mod tests {
                 .unwrap();
             let expected = encoder.video.as_ref().unwrap().output_caps();
             assert_eq!(sink.outputs[0], Output::Caps(expected), "{format:?}");
-            assert_one_keyframe_then_rising_pts(&sink.units(), 20);
+            assert_one_keyframe_and_every_pts(&sink.units(), 20);
         }
     }
 
@@ -846,8 +880,7 @@ mod tests {
             .process(PipelinePacket::Eos, &mut sink)
             .await
             .unwrap();
-        assert_one_keyframe_then_rising_pts(&sink.units(), 12);
-        assert_eq!(sink.units().len(), 12);
+        assert_one_keyframe_and_every_pts(&sink.units(), 12);
     }
 
     #[tokio::test]

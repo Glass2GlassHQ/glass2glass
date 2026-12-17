@@ -362,12 +362,15 @@ one element body, the `dav1d_api_decoder!` macro over a backend module with the
 dav1d-rs API. `dav2d.rs` is that module for libdav2d, over bindgen's bindings.
 
 AV2 units come in decode order, and a picture can be shown long after it is
-decoded. SVT-AV2 puts such a picture in the packet of one shown earlier, with the
-earlier pts. When a picture's packet pts has already been output, `dav2d.rs`
-computes its display time from the last picture with a pts of its own and the
-interval between the two before it, counted in display order. This is exact at a
-constant frame rate. dav2d outputs its last pictures only after an explicit end
-of stream, where dav1d needs none.
+decoded. An SVT-AV2 packet, like an IVF frame from libavm, has every unit up to the
+next picture shown and that picture's timestamp only. `av2obu.rs` splits it and
+places each unit by its order hint, the display position in its frame header.
+`svtav2enc` looks up the input pts of that position, so its pts are exact at any
+frame rate. `ivfdemux` multiplies the position by the picture interval measured
+between packets, which is exact at a constant frame rate. The decode times of a
+packet's units are spread between the previous packet's pts and its earliest one.
+dav2d outputs its last pictures only after an explicit end of stream, where dav1d
+needs none.
 
 `dav2ddec` output is byte-identical to libavm's `avmdec` on ten `svtav2enc`
 streams of 90 pictures: all six formats, the default settings, a bitrate target,

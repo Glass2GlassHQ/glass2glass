@@ -440,10 +440,7 @@ unless it says otherwise.
   `gdkpixbufdec`, `rsvgdec`, `flxdec`, `vmncdec`,
   `codecalpha` (`alphacombine`, `codecalphademux`,
   `vp8alphadecodebin`), `jp2kdecimator`.
-- **AV2:** carry it in IVF, MP4 and Matroska, and parse a `.obu` file into
-  units. Split each SVT-AV2 packet into its units in `svtav2enc` and give each
-  unit its picture's display time, which a muxer needs and which makes
-  `dav2ddec` exact at a variable frame rate.
+- **AV2:** carry it in MP4 and Matroska, and parse a `.obu` file into units.
 - **Lossless compression:** compress and decompress frames on a worker pool so
   4K capture keeps up (one core compresses 4K NV12 at level 6 in about 180 ms);
   read tiled `uncv`, multi-Y 4:2:2 with sample blocks or higher bit depths,

@@ -90,6 +90,13 @@ mod tests {
         const FRAME_NS: u64 = 40_000_000;
         const PICTURES: u64 = 40;
 
+        fn every_pts() -> Vec<u64> {
+            const LATE_PICTURE_NS: u64 = 7_000_000;
+            (0..PICTURES)
+                .map(|number| number * FRAME_NS + number % 3 * LATE_PICTURE_NS)
+                .collect()
+        }
+
         fn encode(parameters: &str) -> Vec<PipelinePacket> {
             let mut encoder = SvtAv2Enc::new();
             for (name, value) in [
@@ -107,10 +114,10 @@ mod tests {
                 colorimetry: g2g_core::Colorimetry::UNKNOWN,
                 pixel_aspect: g2g_core::PixelAspect::Any,
             };
-            let pictures = (0..PICTURES).map(|number| {
+            let pictures = (0..PICTURES).zip(every_pts()).map(|(number, pts_ns)| {
                 let luma = (0..64 * 64).map(|at| (at % 64 * 3 + at / 64 + number * 5) as u8);
                 let mut picture = frame(luma.chain([128; 64 * 32]).collect());
-                picture.timing.pts_ns = number * FRAME_NS;
+                picture.timing.pts_ns = pts_ns;
                 PipelinePacket::DataFrame(picture)
             });
             run_packets(&mut encoder, &caps, pictures).packets
@@ -133,12 +140,13 @@ mod tests {
 
         #[test]
         fn every_picture_comes_back_at_its_own_pts() {
-            let every_pts: Vec<u64> = (0..PICTURES).map(|number| number * FRAME_NS).collect();
             for (parameters, is_reordered) in [("pred-struct=2", true), ("pred-struct=1", false)] {
                 let units = encode(parameters);
-                let has_fewer_units = pts(&units).len() < every_pts.len();
-                assert_eq!(has_fewer_units, is_reordered, "{parameters}");
-                assert_eq!(pts(&decode(units)), every_pts, "{parameters}");
+                let mut unit_pts = pts(&units);
+                assert_eq!(!unit_pts.is_sorted(), is_reordered, "{parameters}");
+                unit_pts.sort_unstable();
+                assert_eq!(unit_pts, every_pts(), "{parameters}");
+                assert_eq!(pts(&decode(units)), every_pts(), "{parameters}");
             }
         }
 
@@ -159,8 +167,7 @@ mod tests {
                 .iter()
                 .position(|packet| matches!(packet, PipelinePacket::Flush))
                 .expect("the decoder forwards the Flush");
-            let every_pts: Vec<u64> = (0..PICTURES).map(|number| number * FRAME_NS).collect();
-            assert_eq!(pts(&decoded[flush..]), every_pts);
+            assert_eq!(pts(&decoded[flush..]), every_pts());
         }
     }
 }

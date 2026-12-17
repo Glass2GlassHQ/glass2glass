@@ -161,25 +161,7 @@ pub(crate) fn h264_nal_type(nal: &[u8]) -> Option<u8> {
 }
 
 fn av2_keyframe(temporal_unit: &[u8]) -> bool {
-    const OBU_CLOSED_LOOP_KEY: u8 = 4;
-    const OBU_OPEN_LOOP_KEY: u8 = 5;
-    let mut position = 0;
-    while position < temporal_unit.len() {
-        let Some(size) = crate::av1parse::read_leb128(temporal_unit, &mut position) else {
-            return false;
-        };
-        let Some(&header) = temporal_unit.get(position).filter(|_| size > 0) else {
-            return false;
-        };
-        if matches!(
-            (header >> 2) & 0x1F,
-            OBU_CLOSED_LOOP_KEY | OBU_OPEN_LOOP_KEY
-        ) {
-            return true;
-        }
-        position = position.saturating_add(size as usize);
-    }
-    false
+    crate::av2obu::obus(temporal_unit).is_some_and(|obus| obus.iter().any(|obu| obu.is_keyframe()))
 }
 
 /// Whether an access unit (either framing) begins a keyframe for `codec`: an
