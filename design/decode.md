@@ -24,7 +24,7 @@ or VOL, `av1parse` reads none), else `Rate::Any`. They never take it from
 `configure_pipeline`, whose caps carry the negotiation placeholder fixated to
 1 fps.
 
-The decoders skip that placeholder too. `ffmpegdec`, `dav1ddec` and `rav1ddec`
+The decoders skip that placeholder too. `ffmpegdec`, `dav1ddec`, `rav1ddec` and `dav2ddec`
 ignore the rate in the first `configure_pipeline` call and take it from the
 runner's later calls, which carry the caps an upstream `CapsChanged` declared.
 
@@ -354,6 +354,24 @@ calls `send_eof()` plus a final drain before forwarding `Eos`.
 `ffmpeg::decoder::Video` wraps a raw `*mut AVCodecContext` and is `!Send` by
 default, so `unsafe impl Send` rests on the same ownership-transfer argument as
 `MfDecode`.
+
+## Dav1dDec, Rav1dDec and Dav2dDec
+
+`dav1ddec` (libdav1d), `rav1ddec` (`re_rav1d`) and `dav2ddec` (libdav2d, AV2) are
+one element body, the `dav1d_api_decoder!` macro over a backend module with the
+dav1d-rs API. `dav2d.rs` is that module for libdav2d, over bindgen's bindings.
+
+AV2 units come in decode order, and a picture can be shown long after it is
+decoded. SVT-AV2 puts such a picture in the packet of one shown earlier, with the
+earlier pts. When a picture's packet pts has already been output, `dav2d.rs`
+computes its display time from the last picture with a pts of its own and the
+interval between the two before it, counted in display order. This is exact at a
+constant frame rate. dav2d outputs its last pictures only after an explicit end
+of stream, where dav1d needs none.
+
+`dav2ddec` output is byte-identical to libavm's `avmdec` on ten `svtav2enc`
+streams of 90 pictures: all six formats, the default settings, a bitrate target,
+low delay and open-loop keyframes.
 
 ## FfmpegVideoEnc
 

@@ -98,6 +98,7 @@ cargo check -p g2g-plugins --no-default-features
 | `Av1Enc` (pure-Rust `rav1e`) | `av1-encode` | none |
 | `VpxEnc` (VP8 / VP9 via libvpx, in the Linux, macOS and Windows release binaries) | `vpx` | libvpx, libclang at build |
 | `SvtAv2Enc` (`svtav2enc`: AV2 from 8 or 10 bit 4:2:0, 4:2:2 and 4:4:4, for recording rather than live use) | `svt-av2` | SVT-AV2 built from source (below), libclang at build |
+| `Dav2dDec` (`dav2ddec`: AV2 to 8 or 10 bit 4:2:0, 4:2:2 and 4:4:4) | `dav2d` | dav2d built from source (below), libclang at build |
 | `MjpegDec` / `MjpegEnc` (pure Rust) | `mjpeg`, `mjpeg-encode` | none |
 | `PngDec` / `PngEnc` (pure Rust) | `png` | none |
 | `WebPDec` (lossy + lossless, pure Rust) | `webp` | none |
@@ -234,7 +235,25 @@ cargo test -p g2g-plugins --features svt-av2 --lib svtav2enc
 ```
 
 `svtav2enc` writes an AV2 OBU stream, which `filesink` saves as a `.obu` file that
-libavm's `avmdec` plays. g2g has no AV2 decoder or muxer.
+libavm's `avmdec` plays. g2g has no AV2 muxer, and cannot read a `.obu` file of AV2.
+
+### dav2d
+
+No distro packages dav2d, and its API has changed since its only release, so
+build the commit below. It needs nasm.
+
+```sh
+git clone https://code.videolan.org/videolan/dav2d.git ~/opt/dav2d-src
+git -C ~/opt/dav2d-src checkout c09df20f6c14bab4488c24f1642a3f42a319c1b1
+uvx meson setup ~/opt/dav2d-src/build ~/opt/dav2d-src --buildtype release \
+      --libdir lib --prefix $HOME/opt/dav2d
+ninja -C ~/opt/dav2d-src/build install
+export PKG_CONFIG_PATH=$HOME/opt/dav2d/lib/pkgconfig:$PKG_CONFIG_PATH
+export LD_LIBRARY_PATH=$HOME/opt/dav2d/lib:$LD_LIBRARY_PATH
+cargo test -p g2g-plugins --features svt-av2,dav2d --lib dav2ddec
+```
+
+Without the `svt-av2` feature the tests decode only the two committed streams.
 
 The test streams are CC BY-NC-ND, so `tools/mpegh-fixtures.sh` downloads them
 into the gitignored `g2g-plugins/tests/fixtures/mpegh` and the tests skip

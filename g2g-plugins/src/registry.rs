@@ -131,6 +131,8 @@ use crate::cudaglsink::CudaGlSink;
 use crate::dashsrc::DashSrc;
 #[cfg(feature = "dav1d")]
 use crate::dav1ddec::Dav1dDec;
+#[cfg(feature = "dav2d")]
+use crate::dav2ddec::Dav2dDec;
 #[cfg(all(target_os = "linux", feature = "decklink"))]
 use crate::decklinkaudiosink::DeckLinkAudioSink;
 #[cfg(all(target_os = "linux", feature = "decklink"))]
@@ -2479,6 +2481,10 @@ fn register_autoplug_candidates(reg: &mut Registry) {
     reg.register(
         ElementFactory::of::<Rav1dDec>("rav1ddec", |_| Box::new(Rav1dDec::new())).rank(-10),
     );
+    #[cfg(feature = "dav2d")]
+    reg.register(ElementFactory::of::<Dav2dDec>("dav2ddec", |_| {
+        Box::new(Dav2dDec::new())
+    }));
     // Honor the output format the auto-plug search chose for this hop
     // (`ChainLink::output`): the source pad template advertises both NV12 and
     // I420, so a strict-NV12 sink (KMS / waylandsink) makes the search settle on
@@ -3234,6 +3240,7 @@ pub static FEATURE_GATED_ELEMENTS: &[FeatureGatedElement] = &{
         "hqdn3d" => "hqdn3d";
         "dav1ddec" => "dav1d";
         "rav1ddec" => "rav1d";
+        "dav2ddec" => "dav2d";
         "vulkanvideodec" => "vulkan-video";
         "rtspsrc" => "rtsp";
         "rtspsrcn" => "rtsp";
@@ -3580,6 +3587,10 @@ fn register_feature_gated(reg: &mut Registry) {
     #[cfg(feature = "rav1d")]
     reg.register_launch(LaunchFactory::of::<Rav1dDec>("rav1ddec", || {
         Box::new(Rav1dDec::new())
+    }));
+    #[cfg(feature = "dav2d")]
+    reg.register_launch(LaunchFactory::of::<Dav2dDec>("dav2ddec", || {
+        Box::new(Dav2dDec::new())
     }));
     #[cfg(feature = "mjpeg-encode")]
     reg.register_launch(LaunchFactory::of::<MjpegEnc>("mjpegenc", || {

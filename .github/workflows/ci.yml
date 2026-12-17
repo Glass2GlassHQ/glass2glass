@@ -405,6 +405,18 @@ jobs:
           sudo ldconfig
       - name: test g2g-plugins (svt-av2)
         run: cargo test -p g2g-plugins --locked --features svt-av2 --lib svtav2enc
+      # ubuntu packages no dav2d, and its API has changed since its only release, so the dav2d feature links a pinned commit
+      - name: build dav2d
+        run: |
+          sudo apt-get install -y --no-install-recommends meson
+          git clone --filter=blob:none https://code.videolan.org/videolan/dav2d.git "$RUNNER_TEMP/dav2d"
+          git -C "$RUNNER_TEMP/dav2d" checkout c09df20f6c14bab4488c24f1642a3f42a319c1b1
+          meson setup "$RUNNER_TEMP/dav2d-build" "$RUNNER_TEMP/dav2d" --buildtype release -Denable_tools=false -Denable_tests=false
+          ninja -C "$RUNNER_TEMP/dav2d-build"
+          sudo meson install -C "$RUNNER_TEMP/dav2d-build"
+          sudo ldconfig
+      - name: test g2g-plugins (dav2d)
+        run: cargo test -p g2g-plugins --locked --features svt-av2,dav2d --lib dav2ddec
       # Plugin loading v1 (same-toolchain dlopen) + v2 (frozen C ABI, M1010):
       # each test builds its fixture cdylib (v2 also compiles the plain-C
       # plugin with cc), so the dynamic boundary is exercised, not just checked.

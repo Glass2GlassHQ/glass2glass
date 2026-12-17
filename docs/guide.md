@@ -125,7 +125,7 @@ keyframes at segment boundaries. [Feature and dependency table](build.md#feature
 
 `decodebin` can insert a demuxer, parser, and decoder based on input and
 downstream caps. You can also name the decoder directly, for example
-`openh264dec` for H.264, `rav1ddec` for AV1, or `ffmpegdec` for libavcodec
+`openh264dec` for H.264, `rav1ddec` for AV1, `dav2ddec` for AV2, or `ffmpegdec` for libavcodec
 video. Audio options include `opusdec`, `aacdec`, and `ffmpegaudiodec`.
 Decode the video track from chapter 3 with the same build.
 

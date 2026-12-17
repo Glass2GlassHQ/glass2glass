@@ -120,6 +120,7 @@ mod fifobuffer;
     ),
     feature = "dav1d",
     feature = "rav1d",
+    feature = "dav2d",
     all(target_os = "android", feature = "mediacodec"),
     all(target_os = "macos", feature = "vtdecode"),
     all(target_os = "windows", feature = "mf-decode"),
@@ -150,6 +151,7 @@ mod inputstamp;
     ),
     feature = "dav1d",
     feature = "rav1d",
+    feature = "dav2d",
     all(target_os = "android", feature = "mediacodec"),
     all(target_os = "macos", feature = "vtdecode"),
     all(target_os = "windows", feature = "mf-decode"),
@@ -1738,10 +1740,15 @@ mod encoder_base;
 #[cfg(feature = "av1-encode")]
 pub mod av1enc;
 
-// Shared AV1 decoder element body (the macro both backends expand), so the
-// libdav1d and re_rav1d elements differ only in the backend crate they name.
-#[cfg(any(feature = "dav1d", feature = "rav1d"))]
-mod av1dec;
+// Shared decoder element body (the macro every backend expands), so the libdav1d,
+// re_rav1d and libdav2d elements differ only in the backend and codec they name.
+#[cfg(any(feature = "dav1d", feature = "rav1d", feature = "dav2d"))]
+mod dav1d_api_decoder;
+
+#[cfg(feature = "dav2d")]
+mod dav2d;
+#[cfg(feature = "dav2d")]
+pub mod dav2ddec;
 
 // AV1 decode via libdav1d (FFI through the `dav1d` crate). Not pure Rust; links
 // system libdav1d, gated behind the `dav1d` feature.

@@ -20,13 +20,23 @@
 //! System memory. NOT pure Rust (links libdav1d); for a pure-Rust AV1 decoder see
 //! `rav1ddec.rs` (`Rav1dDec`, the `re_rav1d` port) behind the `rav1d` feature.
 //!
-//! The element body is shared with `rav1ddec` via [`av1_decoder!`](crate::av1dec).
+//! The element body is shared with `rav1ddec` via [`dav1d_api_decoder!`](crate::dav1d_api_decoder).
 
-use crate::av1dec::av1_decoder;
+#[cfg(test)]
+use crate::dav1d_api_decoder::av1_decoder_tests;
+use crate::dav1d_api_decoder::dav1d_api_decoder;
 
-av1_decoder!(
-    Dav1dDec,
-    dav1d,
-    "AV1 decoder (dav1d)",
-    "Decodes AV1 to I420 via libdav1d"
+dav1d_api_decoder!(
+    element: Dav1dDec,
+    backend: dav1d,
+    codec: Av1,
+    output_formats: [
+        I420, I420p10, I420p12, I422, I422p10, I422p12, I444, I444p10, I444p12,
+    ],
+    signal_end_of_stream: |_| {},
+    long_name: "AV1 decoder (dav1d)",
+    description: "Decodes AV1 to I420 via libdav1d",
 );
+
+#[cfg(test)]
+av1_decoder_tests!(Dav1dDec);

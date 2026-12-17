@@ -11,8 +11,8 @@
 //! var Cargo sets when the feature is on. Without it this script does nothing, so
 //! the default `no_std` build pulls in neither GStreamer nor a C compiler.
 //!
-//! With the `vpx` and `svt-av2` features it also runs bindgen over the installed
-//! libvpx and SVT-AV2 headers.
+//! With the `vpx`, `svt-av2` and `dav2d` features it also runs bindgen over the
+//! installed libvpx, SVT-AV2 and dav2d headers.
 
 fn main() {
     println!("cargo:rerun-if-changed=csrc/gstwrap_host.c");
@@ -42,6 +42,8 @@ fn main() {
     generate_vpx_bindings();
     #[cfg(feature = "svt-av2")]
     generate_svt_av2_bindings();
+    #[cfg(feature = "dav2d")]
+    generate_dav2d_bindings();
 
     build_decklink_shim();
 
@@ -122,7 +124,19 @@ fn generate_svt_av2_bindings() {
     write_bindings(bindings, "svtav2_ffi.rs");
 }
 
-#[cfg(any(feature = "vpx", feature = "svt-av2"))]
+#[cfg(feature = "dav2d")]
+fn generate_dav2d_bindings() {
+    let dav2d = pkg_config::Config::new()
+        .probe("dav2d")
+        .expect("dav2d (pkg-config `dav2d`) is required for the `dav2d` feature");
+    let bindings = c_header_bindings(&dav2d, "#include <dav2d/dav2d.h>\n").allowlist_function(
+        "dav2d_(default_settings|open|send_data|get_picture|flush|close|data_create|data_unref\
+         |picture_unref)",
+    );
+    write_bindings(bindings, "dav2d_ffi.rs");
+}
+
+#[cfg(any(feature = "vpx", feature = "svt-av2", feature = "dav2d"))]
 fn c_header_bindings(library: &pkg_config::Library, includes: &str) -> bindgen::Builder {
     let include_args = library
         .include_paths
@@ -136,7 +150,7 @@ fn c_header_bindings(library: &pkg_config::Library, includes: &str) -> bindgen::
         .prepend_enum_name(false)
 }
 
-#[cfg(any(feature = "vpx", feature = "svt-av2"))]
+#[cfg(any(feature = "vpx", feature = "svt-av2", feature = "dav2d"))]
 fn write_bindings(bindings: bindgen::Builder, file_name: &str) {
     let out_dir =
         std::path::PathBuf::from(std::env::var_os("OUT_DIR").expect("cargo sets OUT_DIR"));

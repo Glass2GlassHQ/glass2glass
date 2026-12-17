@@ -18,13 +18,23 @@
 //! (I400) is rejected. System memory. Pure Rust, but it pays a speed cost versus
 //! libdav1d's hand-written asm.
 //!
-//! The element body is shared with `dav1ddec` via [`av1_decoder!`](crate::av1dec).
+//! The element body is shared with `dav1ddec` via [`dav1d_api_decoder!`](crate::dav1d_api_decoder).
 
-use crate::av1dec::av1_decoder;
+#[cfg(test)]
+use crate::dav1d_api_decoder::av1_decoder_tests;
+use crate::dav1d_api_decoder::dav1d_api_decoder;
 
-av1_decoder!(
-    Rav1dDec,
-    re_rav1d,
-    "AV1 decoder (rav1d)",
-    "Decodes AV1 to I420 via the pure-Rust re_rav1d"
+dav1d_api_decoder!(
+    element: Rav1dDec,
+    backend: re_rav1d,
+    codec: Av1,
+    output_formats: [
+        I420, I420p10, I420p12, I422, I422p10, I422p12, I444, I444p10, I444p12,
+    ],
+    signal_end_of_stream: |_| {},
+    long_name: "AV1 decoder (rav1d)",
+    description: "Decodes AV1 to I420 via the pure-Rust re_rav1d",
 );
+
+#[cfg(test)]
+av1_decoder_tests!(Rav1dDec);
