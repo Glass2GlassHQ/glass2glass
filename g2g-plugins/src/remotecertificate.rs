@@ -51,9 +51,7 @@ pub(crate) fn client_tls(hashes: Vec<Vec<u8>>) -> Result<rustls::ClientConfig, G
         .map_err(stream_err)?;
     let tls = if hashes.is_empty() {
         let mut roots = rustls::RootCertStore::empty();
-        for cert in rustls_native_certs::load_native_certs().certs {
-            roots.add(cert).map_err(stream_err)?;
-        }
+        roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
         builder.with_root_certificates(roots).with_no_client_auth()
     } else {
         builder

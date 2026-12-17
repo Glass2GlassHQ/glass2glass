@@ -6,6 +6,7 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- `remotewtsink max-bitrate` drops below the rate of a link that slows down within two 250 ms steps, where it counted queued packets as delivered.
 - `remotewtsink` succeeds when the receiver process exits at the end of the stream, where it failed after 5 s.
 - `remotewtsrc` logs both wire versions when the sender is another release, and a 0.20.0 receiver fails on a newer sender, where it waited forever.
 - `remotewtcamerasrc` fails at startup when the sender has no camera of its number, where it waited forever.

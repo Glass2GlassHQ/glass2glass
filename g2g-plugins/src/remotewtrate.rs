@@ -2,10 +2,16 @@
 //
 // SPDX-License-Identifier: MPL-2.0
 
+use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
+use alloc::sync::Arc;
+use core::any::Any;
 use core::time::Duration;
 
+use quinn_proto::RttEstimator;
 use tokio::time::Instant;
+use web_transport_quinn::quinn::congestion::{Controller, ControllerFactory, ControllerMetrics};
+use web_transport_quinn::quinn::Connection;
 
 const ADAPT_INTERVAL: Duration = Duration::from_millis(250);
 // a bottleneck queue shows up as round trips this far above the path's minimum
@@ -13,6 +19,100 @@ const QUEUE_DELAY_LIMIT: Duration = Duration::from_millis(20);
 const DECREASE_PERCENT_OF_DELIVERED: u64 = 85;
 const INCREASE_PERCENT: u64 = 105;
 const SLOW_START_MULTIPLIER: u64 = 2;
+
+struct AcknowledgedByteCounter {
+    controller: Box<dyn Controller>,
+    acknowledged_bytes: u64,
+}
+
+impl Controller for AcknowledgedByteCounter {
+    fn on_sent(&mut self, now: std::time::Instant, bytes: u64, last_packet_number: u64) {
+        self.controller.on_sent(now, bytes, last_packet_number);
+    }
+
+    fn on_ack(
+        &mut self,
+        now: std::time::Instant,
+        sent: std::time::Instant,
+        bytes: u64,
+        app_limited: bool,
+        rtt: &RttEstimator,
+    ) {
+        self.acknowledged_bytes += bytes;
+        self.controller.on_ack(now, sent, bytes, app_limited, rtt);
+    }
+
+    fn on_end_acks(
+        &mut self,
+        now: std::time::Instant,
+        in_flight: u64,
+        app_limited: bool,
+        largest_packet_num_acked: Option<u64>,
+    ) {
+        self.controller
+            .on_end_acks(now, in_flight, app_limited, largest_packet_num_acked);
+    }
+
+    fn on_congestion_event(
+        &mut self,
+        now: std::time::Instant,
+        sent: std::time::Instant,
+        is_persistent_congestion: bool,
+        lost_bytes: u64,
+    ) {
+        self.controller
+            .on_congestion_event(now, sent, is_persistent_congestion, lost_bytes);
+    }
+
+    fn on_mtu_update(&mut self, new_mtu: u16) {
+        self.controller.on_mtu_update(new_mtu);
+    }
+
+    fn window(&self) -> u64 {
+        self.controller.window()
+    }
+
+    fn metrics(&self) -> ControllerMetrics {
+        self.controller.metrics()
+    }
+
+    fn clone_box(&self) -> Box<dyn Controller> {
+        Box::new(Self {
+            controller: self.controller.clone_box(),
+            acknowledged_bytes: self.acknowledged_bytes,
+        })
+    }
+
+    fn initial_window(&self) -> u64 {
+        self.controller.initial_window()
+    }
+
+    fn into_any(self: Box<Self>) -> Box<dyn Any> {
+        self
+    }
+}
+
+pub(crate) struct AcknowledgedByteCounterFactory {
+    pub controllers: Arc<dyn ControllerFactory + Send + Sync>,
+}
+
+impl ControllerFactory for AcknowledgedByteCounterFactory {
+    fn build(self: Arc<Self>, now: std::time::Instant, current_mtu: u16) -> Box<dyn Controller> {
+        Box::new(AcknowledgedByteCounter {
+            controller: self.controllers.clone().build(now, current_mtu),
+            acknowledged_bytes: 0,
+        })
+    }
+}
+
+pub(crate) fn acknowledged_bytes(connection: &Connection) -> u64 {
+    connection
+        .congestion_state()
+        .into_any()
+        .downcast::<AcknowledgedByteCounter>()
+        .expect("every connection is dialed or accepted with AcknowledgedByteCounterFactory")
+        .acknowledged_bytes
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct BitrateLimits {

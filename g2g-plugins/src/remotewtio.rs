@@ -69,8 +69,7 @@ use web_transport_quinn::quinn::crypto::rustls::{
 use web_transport_quinn::quinn::rustls;
 use web_transport_quinn::quinn::{self, Connection, Endpoint};
 use web_transport_quinn::{
-    crypto, ClientBuilder, CongestionControl, ReadToEndError, RecvStream, Request, SendStream,
-    Session,
+    crypto, Client, CongestionControl, ReadToEndError, RecvStream, Request, SendStream, Session,
 };
 
 use g2g_core::caps::framerate_q16_period_ns;
@@ -97,7 +96,10 @@ use crate::remotewire::{
 use crate::remotewtcommand::{OperatorCommandInbox, OperatorCommandIntake, OperatorCommandOutbox};
 use crate::remotewtconnection::{ConnectionEnd, MAIN_CAMERA};
 use crate::remotewtfec::{shard_frame, PathCounts, PathLoss, ShardAssembly, VIDEO_DATAGRAM};
-use crate::remotewtrate::{BitrateAdaptation, BitrateLimits, PathSample};
+use crate::remotewtrate::{
+    acknowledged_bytes, AcknowledgedByteCounterFactory, BitrateAdaptation, BitrateLimits,
+    PathSample,
+};
 use crate::remotewtsensor::{SensorInbox, SensorIntake, SensorOutbox};
 use crate::remotewttrack::{
     deliver_track_packet, SharedTrackOutgoing, TrackArrival, TRACK_STREAM, VIDEO_STREAM,
@@ -974,7 +976,7 @@ impl QuicStream {
         let stats = Connection::stats(&self.link.session);
         adaptation.observe(PathSample {
             at: Instant::now(),
-            delivered_bytes: stats.udp_tx.bytes.saturating_sub(stats.path.lost_bytes),
+            delivered_bytes: acknowledged_bytes(&self.link.session),
             rtt: stats.path.rtt,
             min_rtt: stats.path.min_rtt,
             congestion_events: stats.path.congestion_events,
@@ -1388,26 +1390,39 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(5);
 // quinn's idle timer restarts on any packet from the peer, and keep-alives make an idle peer send one
 const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(1);
 
+fn congestion_controllers(congestion: &str) -> Arc<AcknowledgedByteCounterFactory> {
+    let controllers: Arc<dyn quinn::congestion::ControllerFactory + Send + Sync> =
+        match congestion_control(congestion) {
+            CongestionControl::LowLatency => Arc::new(quinn::congestion::BbrConfig::default()),
+            CongestionControl::Default | CongestionControl::Throughput => {
+                Arc::new(quinn::congestion::CubicConfig::default())
+            }
+        };
+    Arc::new(AcknowledgedByteCounterFactory { controllers })
+}
+
 fn transport_config(congestion: &str) -> Arc<quinn::TransportConfig> {
     let mut transport = quinn::TransportConfig::default();
     transport
         .keep_alive_interval(Some(KEEP_ALIVE_INTERVAL))
         .max_idle_timeout(Some(
             quinn::IdleTimeout::try_from(IDLE_TIMEOUT).expect("5 s fits a QUIC varint"),
-        ));
-    // web-transport-quinn keeps its factory mapping private, so raw QUIC repeats it
-    match congestion_control(congestion) {
-        CongestionControl::LowLatency => {
-            transport
-                .congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
-        }
-        CongestionControl::Throughput => {
-            transport
-                .congestion_controller_factory(Arc::new(quinn::congestion::CubicConfig::default()));
-        }
-        CongestionControl::Default => {}
-    }
+        ))
+        .congestion_controller_factory(congestion_controllers(congestion));
     Arc::new(transport)
+}
+
+fn client_config(
+    hashes: &str,
+    alpn: &str,
+    transport: Arc<quinn::TransportConfig>,
+) -> Result<quinn::ClientConfig, G2gError> {
+    let mut tls = client_tls(parse_cert_hashes(hashes)?)?;
+    tls.alpn_protocols = vec![alpn.as_bytes().to_vec()];
+    let mut config =
+        quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls).map_err(wt_err)?));
+    config.transport_config(transport);
+    Ok(config)
 }
 
 async fn dial_raw(url: &url::Url, hashes: &str, congestion: &str) -> Result<Session, G2gError> {
@@ -1418,11 +1433,7 @@ async fn dial_raw(url: &url::Url, hashes: &str, congestion: &str) -> Result<Sess
         .map_err(wt_err)?
         .next()
         .ok_or(G2gError::Network(NetworkFailure::Stream))?;
-    let mut tls = client_tls(parse_cert_hashes(hashes)?)?;
-    tls.alpn_protocols = vec![RAW_QUIC_ALPN.as_bytes().to_vec()];
-    let mut config =
-        quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls).map_err(wt_err)?));
-    config.transport_config(transport_config(congestion));
+    let config = client_config(hashes, RAW_QUIC_ALPN, transport_config(congestion))?;
     let unspecified: SocketAddr = match address {
         SocketAddr::V4(_) => (Ipv4Addr::UNSPECIFIED, 0).into(),
         SocketAddr::V6(_) => (Ipv6Addr::UNSPECIFIED, 0).into(),
@@ -1655,15 +1666,11 @@ pub(crate) async fn dial(
         }
         return dial_raw(&url, hashes, congestion).await;
     }
-    let hashes = parse_cert_hashes(hashes)?;
-    let builder = ClientBuilder::new().with_congestion_control(congestion_control(congestion));
-    let client = if hashes.is_empty() {
-        builder.with_system_roots().map_err(wt_err)?
-    } else {
-        builder
-            .with_server_certificate_hashes(hashes)
-            .map_err(wt_err)?
-    };
+    let mut transport = quinn::TransportConfig::default();
+    transport.congestion_controller_factory(congestion_controllers(congestion));
+    let config = client_config(hashes, web_transport_quinn::ALPN, Arc::new(transport))?;
+    let endpoint = Endpoint::client((Ipv6Addr::UNSPECIFIED, 0).into()).map_err(wt_err)?;
+    let client = Client::new(endpoint, config);
     let mut request = ConnectRequest::new(url);
     for protocol in protocols {
         request = request.with_protocol(*protocol);
@@ -1759,6 +1766,7 @@ pub fn certificate_from_pem(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::format;
 
     #[test]
     fn a_saved_certificate_loads_with_its_generated_hash() {
@@ -1790,6 +1798,84 @@ mod tests {
         let next_check = Instant::now();
         let backlog = queue.backlog_since(next_check, BACKLOGGED);
         assert!(backlog.is_some_and(|since| since <= next_check));
+    }
+
+    async fn wait_until(mut condition: impl FnMut() -> bool) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !condition() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the condition holds within 5 s");
+    }
+
+    async fn forward(from: &tokio::net::UdpSocket, to: &tokio::net::UdpSocket) {
+        let mut packet = vec![0u8; 65536];
+        loop {
+            let length = from.recv(&mut packet).await.unwrap();
+            to.send(&packet[..length]).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn packets_the_peer_never_acknowledged_are_not_delivered() {
+        const PAYLOAD: usize = 8_000;
+        for scheme in ["quic", "https"] {
+            let generated = generate_certificate().unwrap();
+            let (chain, key) = parse_certificate(
+                generated.certificate_pem.as_bytes(),
+                generated.private_key_pem.as_bytes(),
+            )
+            .unwrap();
+            let listener = listen("127.0.0.1:0".parse().unwrap(), chain, key, "default").unwrap();
+            let receiver = tokio::spawn({
+                let listener = listener.clone();
+                async move {
+                    let session = accept(&listener).await.unwrap();
+                    let mut stream = session.accept_uni().await.unwrap();
+                    let _ = stream.read_to_end(usize::MAX).await;
+                }
+            });
+            let sender_side = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+            let receiver_side = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+            receiver_side
+                .connect(listener.local_addr().unwrap())
+                .await
+                .unwrap();
+            let location = format!("{scheme}://{}", sender_side.local_addr().unwrap());
+            let link = tokio::spawn({
+                let (sender_side, receiver_side) = (sender_side.clone(), receiver_side.clone());
+                async move {
+                    let (_, sender) = sender_side.peek_from(&mut [0u8; 1]).await.unwrap();
+                    sender_side.connect(sender).await.unwrap();
+                    tokio::join!(
+                        forward(&sender_side, &receiver_side),
+                        forward(&receiver_side, &sender_side),
+                    );
+                }
+            });
+
+            let session = dial(&location, &generated.sha256_hex, &[], "default")
+                .await
+                .unwrap();
+            let mut stream = session.open_uni().await.unwrap();
+            let before = acknowledged_bytes(&session);
+            stream.write_all(&[0u8; PAYLOAD]).await.unwrap();
+            wait_until(|| acknowledged_bytes(&session) >= before + PAYLOAD as u64).await;
+
+            link.abort();
+            let acknowledged = acknowledged_bytes(&session);
+            let sent_minus_lost = || {
+                let stats = Connection::stats(&session);
+                stats.udp_tx.bytes - stats.path.lost_bytes
+            };
+            let sent = sent_minus_lost();
+            stream.write_all(&[0u8; PAYLOAD]).await.unwrap();
+            wait_until(|| sent_minus_lost() >= sent + PAYLOAD as u64).await;
+            assert_eq!(acknowledged_bytes(&session), acknowledged, "{scheme}");
+            receiver.abort();
+        }
     }
 
     #[test]
