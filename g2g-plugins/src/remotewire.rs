@@ -41,14 +41,18 @@ pub(crate) fn map_wire(e: WireError) -> G2gError {
     match e {
         WireError::UnsupportedDomain => G2gError::UnsupportedDomain,
         WireError::VersionMismatch { peer } => {
-            g2g_error!(
-                Target::category("remote"),
-                "the peer sends wire version {peer} and this build reads version {WIRE_VERSION}, run the same g2g release on both ends"
-            );
+            log_version_mismatch(peer);
             G2gError::Network(NetworkFailure::Stream)
         }
         _ => G2gError::Network(NetworkFailure::Stream),
     }
+}
+
+pub(crate) fn log_version_mismatch(peer: u8) {
+    g2g_error!(
+        Target::category("remote"),
+        "the peer sends wire version {peer} and this build reads version {WIRE_VERSION}, run the same g2g release on both ends"
+    );
 }
 
 /// The leading wire packet must be the sender's `CapsChanged`: that is how the

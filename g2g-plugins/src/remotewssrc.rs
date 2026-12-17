@@ -113,13 +113,7 @@ impl PacketTransport for WsTransport {
     }
 
     fn recv(conn: &mut Self::Conn) -> TransportFuture<'_, Option<PipelinePacket>> {
-        Box::pin(async move {
-            let packet = recv_wire(&mut conn.0).await?;
-            if matches!(packet, Some(PipelinePacket::Eos)) {
-                Self::stop_receiving(conn).await?;
-            }
-            Ok(packet)
-        })
+        Box::pin(recv_wire(&mut conn.0))
     }
 
     fn stop_receiving(conn: &mut Self::Conn) -> TransportFuture<'_, ()> {

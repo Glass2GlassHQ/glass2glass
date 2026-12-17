@@ -714,12 +714,15 @@ with a `wss://` location, and verify its certificate against
 A sender that sends no key is not refused until the listener reads its first
 message, and by then its frames may already be buffered. So the WebSocket and
 WebTransport senders end a run successfully only when the receiver confirms it
-read the `Eos`. A WebSocket receiver sends a close frame. A WebTransport receiver
-writes one byte, 2, on the keyframe request side of the main stream, or a tagged
-message over the `wss` fallback. The sender waits up to 5 seconds for that
-receipt, and its run fails when the connection ends without one. A receiver that
-stops at its frame limit sends the same receipt. Peers built before the receipt
-existed therefore end every run with a sender error.
+read the `Eos`. A WebSocket receiver sends a close frame. A WebTransport
+receiver writes one byte, 2, on the keyframe request side of the main stream,
+or a tagged message over the `wss` fallback. The sender waits up to 5 seconds
+for that receipt, and its run fails when the connection ends without one. The
+receiver's graph ends once the receipt is acknowledged over QUIC or written to
+the socket, or after 500 ms, so a process that exits at the end of its graph
+still sends it. A receiver that stops at its frame limit sends the same
+receipt. Peers built before the receipt existed therefore end every run with a
+sender error.
 
 The browser elements `WsWireSrc`, `WsWireSink` and `WsWireTransform` take the
 same `passphrase`. They share one connection type, `WsWireConnection`, which
@@ -970,10 +973,13 @@ few milliseconds.
 `RemoteWtSrc` a `RemoteWtTrackSrc`. They carry a second packet stream with its
 own caps on the same connection, on its own bidirectional stream, so a track
 packet never waits behind a video frame. Every bidirectional stream the sender
-opens starts with one kind byte, 0 for video and 1 for the track,
-since web-transport-quinn accepts streams in the order their headers arrive. A
-track data frame that finds the track's queue full is dropped, at the sender (4
-packets) and at the receiver (256 packets), and caps and `Eos` wait for room.
+opens starts with a header, length-framed like a packet: the wire version, then
+one kind byte, 0 for video and 1 for the track, since web-transport-quinn
+accepts streams in the order their headers arrive. A receiver that reads
+another version logs both versions and fails, and a receiver of an older
+release rejects the header as a packet of another version. A track data frame
+that finds the track's queue full is dropped, at the sender (4 packets) and at
+the receiver (256 packets), and caps and `Eos` wait for room.
 `RemoteWtTrackSrc` holds each frame in a jitter buffer until its pts plus the
 smallest arrival-minus-pts of the last 2 s plus `latency` (milliseconds,
 default 200 as in gst `rtpjitterbuffer`), so frames that a stall bunches up
@@ -981,20 +987,20 @@ play out at the sender's spacing. A frame that arrives after that time, or is
 still waiting more than 20 ms past it because the reader stalled, is dropped,
 so a stall longer than `latency` costs a gap instead of a delay that never
 drains. Taking the smallest offset over a sliding window lets the release time
-follow drift between the two clocks, and new caps restart it for a sender
-whose pts start over. `RemoteWtTrackSrc` discovers its caps from the track's
-first packet and ends on the track's `Eos` or when the connection closes.
+follow drift between the two clocks, and new caps restart it for a sender whose
+pts start over. `RemoteWtTrackSrc` discovers its caps from the track's first
+packet and ends on the track's `Eos` or when the connection closes.
 
 `open_camera(number)` on `RemoteWtSink` returns a `RemoteWtCameraSink`, and on
-`RemoteWtSrc` a `RemoteWtCameraSrc`, for the video of another camera on the same
-connection, numbered 1 to 255. The sink and source themselves are camera 0. Each
-camera has its own bidirectional stream with its own caps, `video-mode`,
-`frame-timeout` and keyframe requests, so a lost frame or a stall of one camera
-does not hold back another. The camera number follows the kind byte of the
-bidirectional stream and of a video datagram, and is the first byte of a
-unidirectional stream. After number 0 the stream lists the other cameras of the
-sender, a count byte and one byte each, and on the WebSocket the list is the
-first message.
+`RemoteWtSrc` a `RemoteWtCameraSrc`, for the video of another camera on the
+same connection, numbered 1 to 255. The sink and source themselves are camera
+0. Each camera has its own bidirectional stream with its own caps,
+`video-mode`, `frame-timeout` and keyframe requests, so a lost frame or a stall
+of one camera does not hold back another. The camera number follows the kind
+byte of the bidirectional stream and of a video datagram, and is the first byte
+of a unidirectional stream. After number 0 the header lists the other cameras
+of the sender, one byte each, and on the WebSocket the list is the first
+message.
 
 - Timestamps: the first frame of any camera sets one offset from the sender's
   timeline to the receiver's, so frames captured together keep the same pts.

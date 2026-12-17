@@ -409,6 +409,8 @@ impl<T: PacketTransport> SourceLoop for RemoteSource<T> {
                 };
                 match pkt {
                     PipelinePacket::Eos => {
+                        let conn = self.conn.as_mut().ok_or(G2gError::NotConfigured)?;
+                        T::stop_receiving(conn).await?;
                         out.push(PipelinePacket::Eos).await?;
                         break;
                     }
@@ -427,7 +429,6 @@ impl<T: PacketTransport> SourceLoop for RemoteSource<T> {
                         emitted += 1;
                         if limit != 0 && emitted >= limit {
                             let conn = self.conn.as_mut().ok_or(G2gError::NotConfigured)?;
-                            // the sender waits for the same receipt the carrier sends at its Eos
                             T::stop_receiving(conn).await?;
                             out.push(PipelinePacket::Eos).await?;
                             break;

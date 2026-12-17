@@ -35,13 +35,14 @@
 //! command, and a separate task sorts them, so readings and commands arrive while
 //! the receiving graph is stalled.
 //!
-//! Every bidirectional stream the sender opens starts with one kind byte: 0 for
-//! the packet stream of a camera, followed by the camera number, 1 for the track
-//! `open_track` adds, a second length-framed packet stream that never waits behind
-//! the video. Camera 0 is the sink itself and `open_camera` adds the others. The
-//! number 0 is followed by the count and the numbers of the others, so a source for
-//! a camera the sender does not have fails. Each unidirectional stream starts with
-//! its camera number, and a video datagram has it after the kind byte.
+//! Every bidirectional stream the sender opens starts with a length-framed header:
+//! the wire version, then a kind byte. Kind 0 is the packet stream of a camera,
+//! followed by the camera number. Kind 1 is the track `open_track` adds, a second
+//! length-framed packet stream that never waits behind the video. Camera 0 is the
+//! sink itself and `open_camera` adds the others. The number 0 is followed by the
+//! numbers of the others, so a source for a camera the sender does not have fails.
+//! Each unidirectional stream starts with its camera number, and a video datagram
+//! has it after the kind byte.
 
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -90,7 +91,8 @@ use crate::remotecertificate::{
 };
 use crate::remotepassphrase::{Passphrase, KEY_LEN, PASSPHRASE_ACCEPTED};
 use crate::remotewire::{
-    send_frame_bytes, send_framed, FramedRead, END_OF_STREAM_RECEIPT_TIMEOUT, MAX_WIRE_BODY,
+    log_version_mismatch, send_frame_bytes, send_framed, FramedRead, END_OF_STREAM_RECEIPT_TIMEOUT,
+    MAX_WIRE_BODY,
 };
 use crate::remotewtcommand::{OperatorCommandInbox, OperatorCommandIntake, OperatorCommandOutbox};
 use crate::remotewtconnection::{ConnectionEnd, MAIN_CAMERA};
@@ -106,6 +108,7 @@ use crate::remotewtvideo::{
 };
 use crate::remotewtws::{TlsWebSocket, WsLink, WsStream, WEBSOCKET_SCHEME};
 use crate::textencoding::hex_encode;
+use g2g_core::wire::WIRE_VERSION;
 
 /// Any WebTransport / QUIC / TLS failure ends the session.
 pub(crate) fn wt_err<E>(_: E) -> G2gError {
@@ -302,10 +305,14 @@ impl WtStream {
     }
 
     pub(crate) async fn stop_receiving(&mut self) {
-        match self {
-            WtStream::Quic(stream) => stream.stop_receiving().await,
-            WtStream::WebSocket(stream) => stream.stop_receiving(),
-        }
+        let confirm = async {
+            match self {
+                WtStream::Quic(stream) => stream.confirm_end_of_stream().await,
+                WtStream::WebSocket(stream) => stream.confirm_end_of_stream().await,
+            }
+        };
+        // the process can exit after this, so the sender gets only what was sent by then
+        let _ = tokio::time::timeout(FLUSH_TIMEOUT, confirm).await;
     }
 
     pub(crate) async fn finish(&mut self) -> Result<(), G2gError> {
@@ -750,13 +757,11 @@ impl QuicStream {
         }
         let arrivals = link.take_arrivals(camera)?;
         let (mut tx, rx) = link.session.open_bi().await.map_err(wt_err)?;
-        let mut header = vec![VIDEO_STREAM, camera];
+        let mut header = vec![WIRE_VERSION, VIDEO_STREAM, camera];
         if camera == MAIN_CAMERA {
-            let others = cameras_besides_main(&link.cameras);
-            header.push(u8::try_from(others.len()).expect("a camera number is one byte"));
-            header.extend(others);
+            header.extend(cameras_besides_main(&link.cameras));
         }
-        tx.write_all(&header).await.map_err(wt_err)?;
+        send_frame_bytes(&mut tx, &header).await?;
         if let Some(limits) = settings.bitrate_limits {
             lock(&link.bitrate).add_camera(camera, limits);
         }
@@ -1012,16 +1017,14 @@ impl QuicStream {
                 u64::try_from((self.link.session.rtt() / 2).as_nanos()).unwrap_or(u64::MAX);
             frame.timing.arrival_ns = frame.timing.arrival_ns.saturating_sub(one_way_ns).max(1);
         }
-        if matches!(packet, Some(PipelinePacket::Eos)) {
-            self.stop_receiving().await;
-        }
         Ok(packet)
     }
 
-    pub(crate) async fn stop_receiving(&mut self) {
+    async fn confirm_end_of_stream(&mut self) {
         // the sender's `finish` waits for this byte, and a sender that already left fails the write
         let _ = self.tx.write_all(&[END_OF_STREAM_RECEIVED]).await;
         let _ = self.tx.finish();
+        let _ = self.tx.stopped().await;
     }
 
     async fn recv_packet(&mut self) -> Result<Option<PipelinePacket>, G2gError> {
@@ -1187,7 +1190,8 @@ fn send_track(session: &Session, outgoing: SharedTrackOutgoing) -> AbortOnDrop {
         let Ok((mut tx, _rx)) = session.open_bi().await else {
             return;
         };
-        if tx.write_all(&[TRACK_STREAM]).await.is_err() {
+        let header = [WIRE_VERSION, TRACK_STREAM];
+        if send_frame_bytes(&mut tx, &header).await.is_err() {
             return;
         }
         // tokio releases the lock when a replaced connection's task is aborted
@@ -1199,14 +1203,6 @@ fn send_track(session: &Session, outgoing: SharedTrackOutgoing) -> AbortOnDrop {
         }
         let _ = tx.finish();
     }))
-}
-
-async fn read_camera_list(rx: &mut RecvStream) -> Result<BTreeSet<u8>, G2gError> {
-    let mut count = [0u8; 1];
-    rx.read_exact(&mut count).await.map_err(wt_err)?;
-    let mut others = vec![0u8; usize::from(count[0])];
-    rx.read_exact(&mut others).await.map_err(wt_err)?;
-    Ok(with_main_camera(&others))
 }
 
 // web-transport-quinn returns a WebTransport stream once its header arrives, so streams are accepted in arrival order, not open order
@@ -1227,23 +1223,21 @@ fn sort_streams(
             let Ok((tx, mut rx)) = accepted else {
                 return;
             };
-            let mut kind = [0u8; 1];
-            if rx.read_exact(&mut kind).await.is_err() {
+            let mut reader = FramedRead::default();
+            let Ok(Some(header)) = reader.recv_bytes(&mut rx, MAX_WIRE_BODY).await else {
                 continue;
-            }
-            match (kind[0], &track) {
-                (VIDEO_STREAM, _) => {
-                    let mut camera = [0u8; 1];
-                    if rx.read_exact(&mut camera).await.is_err() {
-                        continue;
+            };
+            match header {
+                // g2g 0.20 sends no stream header, and its first packet starts with its wire version too
+                [peer, ..] if *peer != WIRE_VERSION => {
+                    log_version_mismatch(*peer);
+                    return;
+                }
+                [_, VIDEO_STREAM, camera, others @ ..] => {
+                    if *camera == MAIN_CAMERA {
+                        list_arrived.send_replace(Some(with_main_camera(others)));
                     }
-                    if camera[0] == MAIN_CAMERA {
-                        let Ok(listed) = read_camera_list(&mut rx).await else {
-                            continue;
-                        };
-                        list_arrived.send_replace(Some(listed));
-                    }
-                    match cameras.remove(&camera[0]) {
+                    match cameras.remove(camera) {
                         Some(found) => {
                             let _ = found.send((tx, rx));
                         }
@@ -1252,13 +1246,15 @@ fn sort_streams(
                         }
                     }
                 }
-                (TRACK_STREAM, Some(track)) => {
-                    track_reads.spawn(receive_track(rx, track.clone()));
+                [_, TRACK_STREAM] => {
+                    if let Some(track) = &track {
+                        track_reads.spawn(receive_track(rx, track.clone()));
+                    }
                 }
-                (TRACK_STREAM, None) => {}
-                (other, _) => g2g_warn!(
+                header => g2g_warn!(
                     Target::category("remotewt"),
-                    "ignoring a stream of unknown kind {other}"
+                    "ignoring a stream of unknown kind {:?}",
+                    header.get(1)
                 ),
             }
         }

@@ -120,10 +120,17 @@ struct CameraIntake {
 type OutgoingVideo = SelectAll<BoxStream<'static, (u8, Vec<u8>)>>;
 
 #[derive(Debug)]
+struct EndOfStreamReceipt {
+    camera: u8,
+    written: oneshot::Sender<()>,
+}
+
+#[derive(Debug)]
 pub(crate) struct WsLink {
     pub(crate) sender_cameras: watch::Receiver<SenderCameras>,
     untaken_cameras: Mutex<BTreeMap<u8, CameraEnds>>,
     requests: mpsc::UnboundedSender<Message>,
+    end_of_stream_receipts: mpsc::UnboundedSender<EndOfStreamReceipt>,
     writer: Mutex<Option<JoinHandle<()>>>,
     reader: AbortOnDrop,
 }
@@ -140,6 +147,7 @@ impl WsLink {
     {
         let (socket_sink, socket_stream) = websocket.split();
         let (requests, requests_out) = mpsc::unbounded_channel();
+        let (end_of_stream_receipts, receipts_out) = mpsc::unbounded_channel();
         if end == ConnectionEnd::VideoSender {
             let list = tagged(CAMERA_LIST_TAG, &cameras_besides_main(cameras));
             requests.send(list).expect("the writer has not started");
@@ -183,6 +191,7 @@ impl WsLink {
             socket_sink,
             outgoing_video,
             requests_out,
+            receipts_out,
             channels.clone(),
         ));
         let reader = tokio::spawn(read_socket(
@@ -197,6 +206,7 @@ impl WsLink {
             sender_cameras,
             untaken_cameras: Mutex::new(ends),
             requests,
+            end_of_stream_receipts,
             writer: Mutex::new(Some(writer)),
             reader: AbortOnDrop(reader),
         }
@@ -299,22 +309,21 @@ impl WsStream {
     }
 
     pub(crate) async fn recv(&mut self) -> Result<Option<PipelinePacket>, G2gError> {
-        let packet = match self.received_video.recv().await {
-            Some(body) => Some(decode_packet(&body).map_err(map_wire)?),
-            None => None,
-        };
-        if matches!(packet, Some(PipelinePacket::Eos)) {
-            self.stop_receiving();
+        match self.received_video.recv().await {
+            Some(body) => Ok(Some(decode_packet(&body).map_err(map_wire)?)),
+            None => Ok(None),
         }
-        Ok(packet)
     }
 
-    pub(crate) fn stop_receiving(&self) {
+    pub(crate) async fn confirm_end_of_stream(&self) {
+        let (written, receipt_written) = oneshot::channel();
+        let receipt = EndOfStreamReceipt {
+            camera: self.camera,
+            written,
+        };
         // a sender that already left has dropped the writer, and nothing waits for this message then
-        let _ =
-            self.link
-                .requests
-                .send(camera_tagged(END_OF_STREAM_RECEIVED_TAG, self.camera, &[]));
+        let _ = self.link.end_of_stream_receipts.send(receipt);
+        let _ = receipt_written.await;
     }
 
     pub(crate) async fn finish(&mut self) -> bool {
@@ -359,6 +368,7 @@ async fn write_socket<S>(
     mut socket: futures_util::stream::SplitSink<TlsWebSocket<S>, Message>,
     mut video: OutgoingVideo,
     mut requests: mpsc::UnboundedReceiver<Message>,
+    mut end_of_stream_receipts: mpsc::UnboundedReceiver<EndOfStreamReceipt>,
     channels: ConnectionChannels,
 ) where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -386,6 +396,14 @@ async fn write_socket<S>(
         let message = tokio::select! {
             biased;
             Some(request) = requests.recv() => request,
+            Some(receipt) = end_of_stream_receipts.recv() => {
+                let message = camera_tagged(END_OF_STREAM_RECEIVED_TAG, receipt.camera, &[]);
+                if socket.send(message).await.is_err() {
+                    return;
+                }
+                let _ = receipt.written.send(());
+                continue;
+            }
             message = async {
                 let DataChannelTransportEnds { outgoing, .. } = &mut **ends.as_mut()?;
                 outgoing.recv().await

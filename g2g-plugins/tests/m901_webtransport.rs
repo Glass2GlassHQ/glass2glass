@@ -34,13 +34,13 @@ use std::time::Duration;
 use tokio::io::AsyncReadExt;
 
 use web_transport_quinn::quinn::rustls::pki_types::CertificateDer;
-use web_transport_quinn::{Server, ServerBuilder};
+use web_transport_quinn::{ClientBuilder, Server, ServerBuilder};
 
 use g2g_core::runtime::{
     run_simple_pipeline, run_source_transform_sink, LatencyProfile, SourceLoop,
 };
-use g2g_core::wire::{decode_packet, encode_packet};
-use g2g_core::{AsyncElement, MemoryDomain, PipelinePacket, PropValue};
+use g2g_core::wire::{decode_packet, encode_packet, WIRE_VERSION};
+use g2g_core::{AsyncElement, G2gError, MemoryDomain, PipelinePacket, PropValue};
 
 use g2g_plugins::remotewtsink::RemoteWtSink;
 use g2g_plugins::remotewtsrc::RemoteWtSrc;
@@ -53,6 +53,11 @@ use webtransport_common::{
     test_caps, test_frame, write_file, CollectSink, CountSrc, NullOut, TestCert, ZeroClock,
     FRAME_LEN,
 };
+
+const VIDEO_STREAM_KIND: u8 = 0;
+const MAIN_CAMERA: u8 = 0;
+const MAIN_VIDEO_HEADER: [u8; 3] = [WIRE_VERSION, VIDEO_STREAM_KIND, MAIN_CAMERA];
+const G2G_0_20_WIRE_VERSION: u8 = 6;
 
 // ------------------------------------------------------------------- leg 1
 
@@ -318,6 +323,91 @@ async fn webtransport_datagram_carrier_delivers_frames_and_falls_back_when_too_l
     }
 }
 
+async fn the_sender_succeeds_when_the_receiver_exits_at_the_end(scheme: &str) {
+    let tls = TestCert::generate(&format!("receiver-exits-{scheme}"));
+    let mut robot = RemoteWtSink::new("quic://127.0.0.1:0").with_listener(tls.cert(), tls.key());
+    let port = robot.listen().expect("bind the robot").port();
+    robot.configure_pipeline(&test_caps()).expect("configure");
+    let location = format!("{scheme}://127.0.0.1:{port}");
+    let hash = tls.hash_hex.clone();
+
+    // dropping the runtime stops quinn and the socket tasks, like a process that exits
+    let receiver = std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let mut source =
+            RemoteWtSrc::new("127.0.0.1:0".parse().unwrap()).with_caller(location, hash);
+        let mut sink = CollectSink::default();
+        let run = run_simple_pipeline(
+            &mut source,
+            &mut sink,
+            &ZeroClock,
+            LatencyProfile::Live.link_capacity(),
+        );
+        runtime.block_on(run).expect("receive pipeline");
+        sink.frames.len()
+    });
+
+    let frame = PipelinePacket::DataFrame(test_frame(0, FRAME_LEN));
+    robot.process(frame, &mut NullOut).await.expect("frame");
+    let ended = robot.process(PipelinePacket::Eos, &mut NullOut).await;
+    assert_eq!(receiver.join().expect("receiver thread"), 1);
+    ended.expect("the receiver confirms the end of the stream");
+}
+
+#[tokio::test]
+async fn the_sender_succeeds_when_the_receiver_exits_at_the_end_over_quic() {
+    the_sender_succeeds_when_the_receiver_exits_at_the_end("quic").await;
+}
+
+#[tokio::test]
+async fn the_sender_succeeds_when_the_receiver_exits_at_the_end_over_the_websocket() {
+    the_sender_succeeds_when_the_receiver_exits_at_the_end("wss").await;
+}
+
+#[tokio::test]
+async fn a_sender_of_another_wire_version_fails_the_source() {
+    let tls = TestCert::generate("another-version");
+    let mut source =
+        RemoteWtSrc::new("127.0.0.1:0".parse().unwrap()).with_certificate(tls.cert(), tls.key());
+    let port = source.listen().await.expect("bind quic endpoint").port();
+    let mut sink = CollectSink::default();
+
+    let sender = async {
+        let hash = (0..tls.hash_hex.len())
+            .step_by(2)
+            .map(|at| u8::from_str_radix(&tls.hash_hex[at..at + 2], 16).expect("hex"))
+            .collect();
+        let client = ClientBuilder::new()
+            .with_server_certificate_hashes(vec![hash])
+            .expect("client");
+        let url = url::Url::parse(&format!("https://127.0.0.1:{port}")).expect("url");
+        let session = client.connect(url).await.expect("connect");
+        let (mut tx, _rx) = session.open_bi().await.expect("open the stream");
+        let mut caps = encode_packet(&PipelinePacket::CapsChanged(test_caps())).expect("encode");
+        caps[0] = G2G_0_20_WIRE_VERSION;
+        tx.write_all(&(caps.len() as u32).to_le_bytes())
+            .await
+            .expect("length");
+        tx.write_all(&caps).await.expect("caps");
+        std::future::pending::<()>().await;
+    };
+    let run = run_simple_pipeline(
+        &mut source,
+        &mut sink,
+        &ZeroClock,
+        LatencyProfile::Live.link_capacity(),
+    );
+    let run = tokio::time::timeout(Duration::from_secs(10), run);
+    let result = tokio::select! {
+        () = sender => unreachable!("the sender never ends"),
+        result = run => result.expect("the source fails instead of waiting"),
+    };
+    assert!(matches!(result, Err(G2gError::Network(_))), "{result:?}");
+}
+
 // ------------------------------------------------------------------- leg 2
 
 /// The remote stage: read the length-framed wire stream off the session's
@@ -329,12 +419,9 @@ async fn invert_server(server: &mut Server) -> Result<u64, Box<dyn std::error::E
     let request = server.accept().await.ok_or("no session offered")?;
     let session = request.ok().await?;
     let (mut tx, mut rx) = session.accept_bi().await?;
-    // a video stream opens with its kind, 0, and its camera number, and camera 0 adds the count of other cameras
-    let mut header = [0u8; 3];
-    rx.read_exact(&mut header).await?;
+    let header = read_framed(&mut rx).await?.ok_or("no stream header")?;
     assert_eq!(
-        header,
-        [0, 0, 0],
+        header, MAIN_VIDEO_HEADER,
         "the transform sends the video of camera 0 alone"
     );
     let mut processed = 0u64;
@@ -611,7 +698,7 @@ async fn webtransport_client_round_trips_through_an_aioquic_peer() {
     // The peer reports what it saw, so a silently-empty echo cannot pass.
     let log = String::from_utf8_lossy(&peer_out.stdout);
     assert!(
-        log.contains("stream kind 0 camera 0 other cameras 0"),
+        log.contains(&format!("stream header {MAIN_VIDEO_HEADER:?}")),
         "the transform's stream opened as the video of camera 0, log: {log}"
     );
     assert!(
@@ -636,13 +723,14 @@ async fn webtransport_source_accepts_an_aioquic_client() {
         RemoteWtSrc::new("127.0.0.1:0".parse().unwrap()).with_certificate(tls.cert(), tls.key());
     let port = src.listen().await.expect("bind quic endpoint").port();
 
-    // The video stream's kind byte, camera number and count of other cameras, then caps, N frames, Eos: each `encode_packet` body behind its u32 LE length.
-    let mut blob: Vec<u8> = vec![0, 0, 0];
-    let mut push = |packet: &PipelinePacket| {
-        let body = encode_packet(packet).expect("encode");
+    // The stream header, then caps, N frames, Eos, each body behind its u32 LE length.
+    let mut blob = Vec::new();
+    let mut push_body = |body: &[u8]| {
         blob.extend_from_slice(&(body.len() as u32).to_le_bytes());
-        blob.extend_from_slice(&body);
+        blob.extend_from_slice(body);
     };
+    push_body(&MAIN_VIDEO_HEADER);
+    let mut push = |packet: &PipelinePacket| push_body(&encode_packet(packet).expect("encode"));
     push(&PipelinePacket::CapsChanged(test_caps()));
     for i in 0..N {
         push(&PipelinePacket::DataFrame(test_frame(i, FRAME_LEN)));

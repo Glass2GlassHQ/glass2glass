@@ -6,12 +6,11 @@
 that speaks the g2g remote-transform protocol.
 
 It reads the u32-LE length-framed wire stream off the client's bidirectional
-WebTransport stream with its own parser, after the stream kind (0 for video),
-the camera number and the count of other cameras, one byte each, treats the
-first message as the leading CapsChanged (configuration, no reply), and echoes
-every later message back verbatim. Nothing here shares code with g2g, so a
-passing round trip means our QUIC / HTTP-3 CONNECT handshake and our framing are
-right by the protocol, not by agreement with ourselves.
+WebTransport stream with its own parser, treats the first message as the stream
+header and the second as the leading CapsChanged (configuration, no reply), and
+echoes every later message back verbatim. Nothing here shares code with g2g, so
+a passing round trip means our QUIC / HTTP-3 CONNECT handshake and our framing
+are right by the protocol, not by agreement with ourselves.
 
 usage: peer.py <cert.pem> <key.pem> <port> <ready-file>
 """
@@ -38,7 +37,6 @@ class WirePeer(QuicConnectionProtocol):
         super().__init__(*args, **kwargs)
         self._http = None
         self._buf = bytearray()
-        self._header = None
         self._seen = 0
         self._echoed = 0
 
@@ -78,13 +76,7 @@ class WirePeer(QuicConnectionProtocol):
             self.transmit()
         elif isinstance(event, WebTransportStreamDataReceived):
             self._buf += event.data
-            if self._header is None and len(self._buf) >= 3:
-                self._header = bytes(self._buf[:3])
-                del self._buf[:3]
-                kind, camera, others = self._header
-                print(f"stream kind {kind} camera {camera} other cameras {others}", flush=True)
-            if self._header is not None:
-                self._drain(event.stream_id)
+            self._drain(event.stream_id)
             self.transmit()
 
     def _drain(self, stream_id):
@@ -98,6 +90,9 @@ class WirePeer(QuicConnectionProtocol):
             del self._buf[: 4 + length]
             self._seen += 1
             if self._seen == 1:
+                print(f"stream header {list(message[4:])}", flush=True)
+                continue
+            if self._seen == 2:
                 print(f"caps message {length} bytes", flush=True)
                 continue
             self._quic.send_stream_data(stream_id, message)
