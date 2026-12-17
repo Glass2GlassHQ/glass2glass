@@ -3609,6 +3609,7 @@ dependencies = [
  "memchr",
  "pbkdf2",
  "pkg-config",
+ "quinn-proto",
  "rcgen",
  "reed-solomon-simd",
  "reqwest",
