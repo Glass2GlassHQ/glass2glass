@@ -184,9 +184,9 @@ pub struct Mp4MuxN {
     decode_time: Vec<u64>,
     /// Per-track previous decode time (ns), for the sample-duration delta.
     prev_dts_ns: Vec<Option<u64>>,
-    /// Per-track decode time (ns) of the last sample when its duration is an
-    /// estimate, which the next sample's decode time replaces.
-    estimated_duration_dts_ns: Vec<Option<u64>>,
+    /// Per-track last sample when its duration is an estimate, which the next
+    /// sample's decode time replaces.
+    estimated_durations: Vec<Option<EstimatedDuration>>,
     /// Per-track priming the presentation skips (an AAC encoder delay, set by a
     /// demuxer from its source's edit list), written back as an `elst`.
     priming: InputPriming,
@@ -234,6 +234,12 @@ pub struct Mp4MuxN {
     chapters: Vec<Chapter>,
     sample_entry_changes: ConfigChanges<TrackInit>,
     later_sample_entries: Vec<Vec<TrackInit>>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct EstimatedDuration {
+    dts_ns: u64,
+    ticks: u32,
 }
 
 /// One buffered sample of the progressive (moov-at-end) layout: its `mdat`
@@ -345,7 +351,7 @@ impl Mp4MuxN {
             deadline: LiveMuxDeadline::default(),
             decode_time: alloc::vec![0; inputs],
             prev_dts_ns: alloc::vec![None; inputs],
-            estimated_duration_dts_ns: alloc::vec![None; inputs],
+            estimated_durations: alloc::vec![None; inputs],
             priming: InputPriming::new(inputs),
             cdp_seq: alloc::vec![0; inputs],
             text_end_ns: alloc::vec![0; inputs],
@@ -800,28 +806,30 @@ impl Mp4MuxN {
     }
 
     /// Replace the last sample's estimated duration with the time from it to the
-    /// next sample. A sample that already left in a fragment keeps its estimate.
+    /// next sample. A sample that already left in a fragment keeps its estimate,
+    /// and only the next fragment's decode time is corrected.
     fn measure_last_duration(&mut self, input: usize, next_dts_ns: u64) {
-        let Some(dts_ns) = self.estimated_duration_dts_ns[input].take() else {
+        let Some(estimated) = self.estimated_durations[input].take() else {
             return;
         };
-        if next_dts_ns <= dts_ns {
+        if next_dts_ns <= estimated.dts_ns {
             return;
         }
         let timescale = self.timescale(input);
         let measured =
-            (ns_to_ticks(next_dts_ns, timescale) - ns_to_ticks(dts_ns, timescale)) as u32;
+            (ns_to_ticks(next_dts_ns, timescale) - ns_to_ticks(estimated.dts_ns, timescale)) as u32;
         if !self.fragmented {
             if let Some(last) = self.samples.iter_mut().rfind(|s| s.input == input) {
                 last.duration = measured;
             }
             return;
         }
+        let corrected = |ticks: u64| ticks - u64::from(estimated.ticks) + u64::from(measured);
+        self.decode_time[input] = corrected(self.decode_time[input]);
         let pend = &mut self.pending[input];
         if let Some(last) = pend.samples.last_mut() {
-            let estimated = u64::from(core::mem::replace(&mut last.duration, measured));
-            pend.accum_ticks = pend.accum_ticks - estimated + u64::from(measured);
-            self.decode_time[input] = self.decode_time[input] - estimated + u64::from(measured);
+            last.duration = measured;
+            pend.accum_ticks = corrected(pend.accum_ticks);
         }
     }
 
@@ -893,12 +901,15 @@ impl Mp4MuxN {
         let estimate_is_replaced = frame.timing.duration_ns == 0
             && self.chunk_duration_ms == 0
             && !matches!(self.kinds[input], Some(PadKind::Text));
-        self.estimated_duration_dts_ns[input] = estimate_is_replaced.then_some(dts_ns);
         // The difference of the rounded end and start, not the rounded length:
         // a 1024-sample AAC frame is 21333333.33 ns, and converting each length
         // on its own loses a tick a frame that piles up as A/V drift.
         let duration = (ns_to_ticks(dts_ns.saturating_add(dur_ns), timescale)
             - ns_to_ticks(dts_ns, timescale)) as u32;
+        self.estimated_durations[input] = estimate_is_replaced.then_some(EstimatedDuration {
+            dts_ns,
+            ticks: duration,
+        });
 
         // A text track has no per-sample timestamp on disk: a cue presents where
         // the durations before it end, so the run between two cues (and any before
@@ -3445,6 +3456,7 @@ mod tests {
         let muxers = [
             ("progressive", Mp4MuxN::new(1).with_fragmented(false)),
             ("batched", Mp4MuxN::new(1).with_fragment_duration_ms(1000)),
+            ("one fragment per frame", Mp4MuxN::new(1)),
         ];
         for (layout, mut mux) in muxers {
             mux.configure_pipeline(0, &h264_caps(320, 240)).unwrap();
@@ -3482,7 +3494,15 @@ mod tests {
                 .zip(expected_durations_ms)
                 .map(|(&(pts_ms, _), duration_ms)| (pts_ms, duration_ms))
                 .collect();
-            assert_eq!(written_ms, expected_ms, "{layout}");
+            if layout == "one fragment per frame" {
+                // a fragment leaves before the next frame shows how long its own lasts
+                let starts = |times: &[(u64, u64)]| -> Vec<u64> {
+                    times.iter().map(|(start_ms, _)| *start_ms).collect()
+                };
+                assert_eq!(starts(&written_ms), starts(&expected_ms), "{layout}");
+            } else {
+                assert_eq!(written_ms, expected_ms, "{layout}");
+            }
         }
     }
 
