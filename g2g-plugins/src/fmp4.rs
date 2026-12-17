@@ -1193,7 +1193,7 @@ fn parse_av2c_config(av02: &[u8]) -> Result<Vec<Vec<u8>>, G2gError> {
         .get(VISUAL_SAMPLE_ENTRY_CHILDREN_AT..)
         .ok_or(G2gError::CapsMismatch)?;
     let av2c = find_entry_child(children, b"av2C").ok_or(G2gError::CapsMismatch)?;
-    crate::av2container::parse_decoder_config_record(av2c)
+    crate::av2obu::parse_decoder_config_record(av2c)
 }
 
 /// Read a video sample entry (`avc1` / `avc3` / `hvc1` / `hev1` / `mp4v` / `av01` / `av02` /
@@ -3826,7 +3826,7 @@ fn is_reframed(codec: VideoCodec) -> bool {
 fn elementary_video_sample(codec: VideoCodec, stored: Cow<'_, [u8]>) -> Result<Vec<u8>, G2gError> {
     match codec {
         VideoCodec::H264 | VideoCodec::H265 => avcc_to_annexb(&stored),
-        VideoCodec::Av2 => Ok(crate::av2container::unit_from_container_sample(&stored)),
+        VideoCodec::Av2 => Ok(crate::av2obu::with_delimiter(&stored)),
         _ => Ok(stored.into_owned()),
     }
 }

@@ -43,6 +43,7 @@ use g2g_core::{
     RawVideoFormat, SubPictureFormat, Tag, TagList, TagNamespace, TextFormat,
 };
 
+use crate::av2obu::{is_sync_unit, parse_decoder_config_record, PacketDemuxer, TimedUnit};
 use crate::decodetimestamper::DecodeTimestamper;
 use crate::dvbsub::{page_id_blob, parse_page_ids, segment_span, PageIds, DEFAULT_SUBTITLING_TYPE};
 use crate::fifobuffer::FifoBuffer;
@@ -233,6 +234,8 @@ pub enum MkvCodec {
     Mpeg2,
     // `V_MPEG4/ISO/SP`, `ASP` or `AP`, its `CodecPrivate` the VOS, VO and VOL headers
     Mpeg4Part2,
+    // `V_AV2`, which no published Matroska mapping defines, its `CodecPrivate` the body of an `av2C` box
+    Av2,
 }
 
 impl MkvCodec {
@@ -252,6 +255,8 @@ impl MkvCodec {
             MkvCodec::Vp9
         } else if id == b"V_AV1" {
             MkvCodec::Av1
+        } else if id == b"V_AV2" {
+            MkvCodec::Av2
         } else if id == b"V_MJPEG" {
             MkvCodec::Mjpeg
         } else if id == b"V_THEORA" {
@@ -300,6 +305,7 @@ impl MkvCodec {
             MkvCodec::Vp8 => b"V_VP8",
             MkvCodec::Vp9 => b"V_VP9",
             MkvCodec::Av1 => b"V_AV1",
+            MkvCodec::Av2 => b"V_AV2",
             MkvCodec::Mjpeg => b"V_MJPEG",
             MkvCodec::Mpeg2 => b"V_MPEG2",
             MkvCodec::Theora => b"V_THEORA",
@@ -951,7 +957,7 @@ pub struct MkvFrame {
     pub duration_ns: u64,
     pub end_discard_ns: u32,
     pub keyframe: bool,
-    // derived for a reordering H.264 / H.265 track, whose blocks store only presentation times
+    // derived for an AV2 or a reordering H.264 / H.265 track, whose blocks store only presentation times
     pub dts_ns: Option<u64>,
     pub data: Vec<u8>,
 }
@@ -1012,6 +1018,7 @@ pub struct MatroskaDemuxer {
     /// `None` until a `SeekHead` indexing `Cues` is parsed.
     cues_index_pos: Option<u64>,
     decode_timestampers: Vec<(u64, DecodeTimestamper<MkvFrame>)>,
+    av2_packets: Vec<(u64, PacketDemuxer)>,
     // every track's pts moves later by this, so a derived dts is never below 0
     reorder_shift_ns: u64,
     completed: Vec<MkvFrame>,
@@ -1051,6 +1058,7 @@ impl MatroskaDemuxer {
             cues: Vec::new(),
             cues_index_pos: None,
             decode_timestampers: Vec::new(),
+            av2_packets: Vec::new(),
             reorder_shift_ns: 0,
             completed: Vec::new(),
         }
@@ -1134,6 +1142,9 @@ impl MatroskaDemuxer {
         self.completed.clear();
         for (_, timestamper) in &mut self.decode_timestampers {
             timestamper.clear();
+        }
+        for (_, packets) in &mut self.av2_packets {
+            packets.clear();
         }
     }
 
@@ -1272,9 +1283,24 @@ impl MatroskaDemuxer {
                 self.completed.push(frame);
             }
         }
+        for (track, packets) in &mut self.av2_packets {
+            let units = packets.drain();
+            self.completed
+                .extend(av2_frames(*track, units, self.reorder_shift_ns));
+        }
     }
 
     fn complete(&mut self, mut frame: MkvFrame) {
+        if let Some((track, packets)) = self
+            .av2_packets
+            .iter_mut()
+            .find(|(track, _)| *track == frame.track)
+        {
+            let units = packets.demux(&frame.data, frame.pts_ns, frame.duration_ns);
+            self.completed
+                .extend(av2_frames(*track, units, self.reorder_shift_ns));
+            return;
+        }
         let pts_ns = frame.pts_ns;
         frame.pts_ns = pts_ns.saturating_add(self.reorder_shift_ns);
         let Some((_, timestamper)) = self
@@ -1461,6 +1487,16 @@ impl MatroskaDemuxer {
                                         .default_duration_ns
                                         .saturating_mul(reorder_depth as u64),
                                 );
+                            }
+                            if parsed.track.codec == MkvCodec::Av2 {
+                                // libavm writes a record of its own here and the sequence header in the blocks
+                                let config_obus =
+                                    parse_decoder_config_record(&parsed.codec_private)
+                                        .unwrap_or_default();
+                                self.av2_packets.push((
+                                    parsed.track.number,
+                                    PacketDemuxer::with_config_obus(config_obus),
+                                ));
                             }
                             if !parsed.codec_private.is_empty() {
                                 self.codec_privates
@@ -2491,6 +2527,19 @@ fn parse_block(
         });
         frame_pts = next_pts;
     }
+}
+
+fn av2_frames(track: u64, units: Vec<TimedUnit>, shift_ns: u64) -> impl Iterator<Item = MkvFrame> {
+    units.into_iter().map(move |unit| MkvFrame {
+        track,
+        codec: MkvCodec::Av2,
+        pts_ns: unit.pts_ns.saturating_add(shift_ns),
+        duration_ns: unit.duration_ns,
+        end_discard_ns: 0,
+        keyframe: is_sync_unit(&unit.data),
+        dts_ns: Some(unit.dts_ns.saturating_add(shift_ns)),
+        data: unit.data,
+    })
 }
 
 // the frames a picture may present after later-decoded ones, the depth gst's h264timestamper uses

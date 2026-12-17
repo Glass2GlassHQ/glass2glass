@@ -839,7 +839,7 @@ none arrives. FLAC's is the in-band `fLaC` header. The demuxer reads an
 track's pad declares the track's rate, since PCM caps leave the rate open and
 an open rate does not fixate into a muxer or `wavenc`.
 
-Video tracks take H.264, H.265, VP8, VP9, AV1, MJPEG, MPEG-2, MPEG-4 Part 2,
+Video tracks take H.264, H.265, VP8, VP9, AV1, AV2, MJPEG, MPEG-2, MPEG-4 Part 2,
 Theora, ProRes and raw video. MPEG-2 and MPEG-4 Part 2 take their
 `CodecPrivate` from the start-code headers ahead of the first keyframe's GOP or
 picture, and the headers stay in band in the blocks, as ffmpeg and gst write
@@ -1444,6 +1444,22 @@ when the stream has none.
 
 Ten `svtav2enc` encodes decode byte-identical to `avmdec` after both the fragmented
 and the progressive layout. No other AV2 demuxer has read the files.
+
+### AV2 in Matroska
+
+No Matroska mapping for AV2 is published. `matroskamux` writes `V_AV2`, the codec ID
+libavm writes, with the body of the `av2C` box as `CodecPrivate` and the `matroska`
+DocType. A block is one temporal unit without its temporal delimiter. The config and
+colour OBUs stay in the block, since the muxer writes no `Colour` element and a track
+has one `CodecPrivate`.
+
+libavm writes a record of another format, which the demuxer ignores, and puts the
+units up to the next picture that is shown at once in one block, with that picture's
+timestamp. `PacketDemuxer` splits such blocks for `matroskademux` and `ivfdemux` and
+computes the other display times from the mean picture interval since the sequence
+started. Millisecond timestamps make the times in the first such block wrong by up to
+a millisecond per picture. It holds one-unit blocks until the same picture, so
+both layouts get the same rising decode times and no timestamp moves.
 
 ## Channel count negotiation and audioconvert
 

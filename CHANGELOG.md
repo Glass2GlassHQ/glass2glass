@@ -6,6 +6,7 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M2751: `matroskamux` and `matroskademux` carry AV2 as `V_AV2` with the `av2C` body as `CodecPrivate`.
 - M2750: `mp4mux` and `qtdemux` carry AV2 with its colour, after the AOM draft of December 2026.
 - `mp4mux` with one fragment per frame starts each fragment at its frame's decode time, where a gap moved one frame late.
 - M2749: `ivfdemux` reads AV2, and `svtav2enc` outputs one unit per picture with its exact pts and a rising dts.

@@ -403,6 +403,7 @@ impl SvtEncoder {
                 data: unit.bytes.to_vec(),
                 pts_ns,
                 dts_ns: pts_ns,
+                duration_ns: 0,
             });
         }
         stamp_decode_times(&mut timed, self.previous_packet_pts_ns);

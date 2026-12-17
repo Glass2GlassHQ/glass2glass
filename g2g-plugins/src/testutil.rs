@@ -220,7 +220,7 @@ pub(crate) fn av2_unit_frames() -> Vec<Frame> {
     let mut demuxer = crate::av2obu::PacketDemuxer::default();
     av2_packets()
         .iter()
-        .flat_map(|packet| demuxer.demux(packet.bytes, packet.last_picture * AV2_FRAME_NS))
+        .flat_map(|packet| demuxer.demux(packet.bytes, packet.last_picture * AV2_FRAME_NS, 0))
         .map(|unit| {
             let timing = FrameTiming {
                 pts_ns: unit.pts_ns,

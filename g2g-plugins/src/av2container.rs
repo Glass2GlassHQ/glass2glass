@@ -4,12 +4,11 @@
 
 use alloc::vec::Vec;
 
-use g2g_core::{Colorimetry, G2gError};
+use g2g_core::Colorimetry;
 
 use crate::annexb::BitReader;
 use crate::av2obu::{
-    obus, Obu, SequenceHeader, CLOSED_LOOP_KEY, SEQUENCE_HEADER, TEMPORAL_DELIMITER,
-    TEMPORAL_DELIMITER_UNIT,
+    is_sync_sample, obus, Obu, SequenceHeader, SEQUENCE_HEADER, TEMPORAL_DELIMITER,
 };
 
 const LAYER_CONFIGURATION: u8 = 16;
@@ -106,13 +105,6 @@ impl DecoderConfig {
     }
 }
 
-// open loop keyframes have leading pictures that need the pictures before them, so only closed ones are sync samples
-fn is_sync_sample(obus: &[Obu<'_>]) -> bool {
-    obus.iter()
-        .find(|obu| obu.has_frame_header())
-        .is_some_and(|obu| obu.obu_type == CLOSED_LOOP_KEY)
-}
-
 // the unit as the MP4 muxer stores it, without what the MP4 boxes have, and whether it is a sync sample
 pub(crate) fn container_sample(unit: &[u8]) -> (Vec<u8>, bool) {
     let Some(obus) = obus(unit) else {
@@ -130,26 +122,4 @@ pub(crate) fn container_sample(unit: &[u8]) -> (Vec<u8>, bool) {
         }
     }
     (sample, is_sync_sample(&obus))
-}
-
-pub(crate) fn unit_from_container_sample(sample: &[u8]) -> Vec<u8> {
-    if sample.starts_with(&TEMPORAL_DELIMITER_UNIT) {
-        return sample.to_vec();
-    }
-    [TEMPORAL_DELIMITER_UNIT.as_slice(), sample].concat()
-}
-
-// the config OBUs of an av2C body, each with its size
-pub(crate) fn parse_decoder_config_record(record: &[u8]) -> Result<Vec<Vec<u8>>, G2gError> {
-    let [version_and_unused, last_obu_number, config @ ..] = record else {
-        return Err(G2gError::CapsMismatch);
-    };
-    let is_version_0 = version_and_unused >> 4 == 0;
-    let config_obus = obus(config)
-        .filter(|obus| is_version_0 && obus.len() == usize::from(*last_obu_number) + 1)
-        .ok_or(G2gError::CapsMismatch)?;
-    Ok(config_obus
-        .iter()
-        .map(|obu| config[obu.start..obu.end].to_vec())
-        .collect())
 }

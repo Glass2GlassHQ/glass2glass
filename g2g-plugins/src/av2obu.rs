@@ -4,6 +4,8 @@
 
 use alloc::vec::Vec;
 
+use g2g_core::{G2gError, VideoCodec};
+
 use crate::annexb::BitReader;
 use crate::av1parse::{read_leb128, read_uvlc};
 
@@ -85,6 +87,12 @@ pub(crate) struct SequenceHeader {
     order_hint_bits: u32,
     reference_index_bits: u32,
     long_term_id_bits: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PictureOrder {
+    order_hint: u32,
+    is_shown_at_once: bool,
 }
 
 impl SequenceHeader {
@@ -238,7 +246,7 @@ impl SequenceHeader {
     }
 
     // None when the order hint is the one of a reference frame, which only a decoder tracks
-    fn frame_order_hint(&self, obu: &Obu<'_>) -> Option<u32> {
+    fn picture_order(&self, obu: &Obu<'_>) -> Option<PictureOrder> {
         let mut bits = BitReader::new(obu.payload);
         let is_show_existing = matches!(
             obu.obu_type,
@@ -256,12 +264,19 @@ impl SequenceHeader {
         if is_show_existing {
             bits.read_bits(self.reference_index_bits)?;
             let is_derived = bits.read_bit()? == 1;
-            return (!is_derived)
-                .then(|| bits.read_bits(self.order_hint_bits))
-                .flatten();
+            if is_derived {
+                return None;
+            }
+            return Some(PictureOrder {
+                order_hint: bits.read_bits(self.order_hint_bits)?,
+                is_shown_at_once: true,
+            });
         }
         if self.is_reduced_still_picture {
-            return Some(0);
+            return Some(PictureOrder {
+                order_hint: 0,
+                is_shown_at_once: true,
+            });
         }
 
         let mut is_switch_frame = false;
@@ -292,7 +307,10 @@ impl SequenceHeader {
         if !is_switch_frame {
             let _overrides_frame_size = bits.read_bit()?;
         }
-        bits.read_bits(self.order_hint_bits)
+        Some(PictureOrder {
+            order_hint: bits.read_bits(self.order_hint_bits)?,
+            is_shown_at_once,
+        })
     }
 
     // order hints count modulo a power of two, so the shorter way round is the distance
@@ -353,15 +371,48 @@ fn skip_segments(bits: &mut BitReader<'_>, segments: u32) -> Option<()> {
     Some(())
 }
 
+// open loop keyframes have leading pictures that need the pictures before them, so only closed ones are sync samples
+pub(crate) fn is_sync_sample(obus: &[Obu<'_>]) -> bool {
+    obus.iter()
+        .find(|obu| obu.has_frame_header())
+        .is_some_and(|obu| obu.obu_type == CLOSED_LOOP_KEY)
+}
+
+pub(crate) fn is_sync_unit(unit: &[u8]) -> bool {
+    obus(unit).is_some_and(|obus| is_sync_sample(&obus))
+}
+
 pub(crate) fn has_sequence_header(unit: &[u8]) -> bool {
     obus(unit).is_some_and(|obus| obus.iter().any(|obu| obu.obu_type == SEQUENCE_HEADER))
 }
 
+pub(crate) fn without_delimiter(unit: &[u8]) -> &[u8] {
+    unit.strip_prefix(TEMPORAL_DELIMITER_UNIT.as_slice())
+        .unwrap_or(unit)
+}
+
+pub(crate) fn with_delimiter(sample: &[u8]) -> Vec<u8> {
+    prepend_config_obus(sample, &[])
+}
+
+// the config OBUs of an av2C body, each with its size
+pub(crate) fn parse_decoder_config_record(record: &[u8]) -> Result<Vec<Vec<u8>>, G2gError> {
+    let [version_and_unused, last_obu_number, config @ ..] = record else {
+        return Err(G2gError::CapsMismatch);
+    };
+    let is_version_0 = version_and_unused >> 4 == 0;
+    let config_obus = obus(config)
+        .filter(|obus| is_version_0 && obus.len() == usize::from(*last_obu_number) + 1)
+        .ok_or(G2gError::CapsMismatch)?;
+    Ok(config_obus
+        .iter()
+        .map(|obu| config[obu.start..obu.end].to_vec())
+        .collect())
+}
+
 // the config OBUs belong right after the temporal delimiter
 pub(crate) fn prepend_config_obus(unit: &[u8], config_obus: &[Vec<u8>]) -> Vec<u8> {
-    let after_delimiter = unit
-        .strip_prefix(TEMPORAL_DELIMITER_UNIT.as_slice())
-        .unwrap_or(unit);
+    let after_delimiter = without_delimiter(unit);
     let mut with_config = TEMPORAL_DELIMITER_UNIT.to_vec();
     with_config.extend(config_obus.iter().flatten());
     with_config.extend_from_slice(after_delimiter);
@@ -373,7 +424,7 @@ pub(crate) struct TemporalUnit<'a> {
     pub(crate) bytes: &'a [u8],
     // how many pictures after the packet's last unit this one is shown, negative for before
     pub(crate) pictures_after_last: i64,
-    order_hint: u32,
+    order: PictureOrder,
     starts_sequence: bool,
 }
 
@@ -388,19 +439,19 @@ impl TemporalUnitSplitter {
         let obus = obus(packet)?;
         let mut units: Vec<TemporalUnit<'a>> = Vec::new();
         for unit_obus in obus.chunk_by(|_, next| next.obu_type != TEMPORAL_DELIMITER) {
-            let mut order_hint = None;
+            let mut order = None;
             for obu in unit_obus {
                 if obu.obu_type == SEQUENCE_HEADER {
                     self.sequence_header = Some(SequenceHeader::parse(obu.payload)?);
                 } else if obu.has_frame_header() {
                     // later tile groups of a picture have no order hint
-                    order_hint = self.sequence_header?.frame_order_hint(obu).or(order_hint);
+                    order = self.sequence_header?.picture_order(obu).or(order);
                 }
             }
             units.push(TemporalUnit {
                 bytes: &packet[unit_obus.first()?.start..unit_obus.last()?.end],
                 pictures_after_last: 0,
-                order_hint: order_hint?,
+                order: order?,
                 starts_sequence: unit_obus.iter().any(|obu| obu.obu_type == CLOSED_LOOP_KEY),
             });
         }
@@ -408,7 +459,7 @@ impl TemporalUnitSplitter {
         for unit in &mut units {
             unit.pictures_after_last = self
                 .sequence_header?
-                .pictures_between(last.order_hint, unit.order_hint);
+                .pictures_between(last.order.order_hint, unit.order.order_hint);
         }
         Some(units)
     }
@@ -419,6 +470,7 @@ pub(crate) struct TimedUnit {
     pub(crate) data: Vec<u8>,
     pub(crate) pts_ns: u64,
     pub(crate) dts_ns: u64,
+    pub(crate) duration_ns: u64,
 }
 
 // the units of a packet are decoded one by one between the pts of the packet before and the earliest pts in this one
@@ -436,59 +488,174 @@ pub(crate) fn stamp_decode_times(units: &mut [TimedUnit], previous_packet_pts_ns
     }
 }
 
+// the packets since the last keyframe that started a sequence
 #[derive(Debug, Clone, Copy)]
-struct PacketTime {
-    order_hint: u32,
-    pts_ns: u64,
+struct PacketSpan {
+    first_pts_ns: u64,
+    pictures: i64,
+    last_order_hint: u32,
 }
 
-// splits container packets that have several units and the pts of only the last one
+// a picture that waits to be shown takes one of the reference frames, and a sequence has at most sixteen
+const MOST_WAITING_PICTURES: usize = 16;
+
+// container packets have one unit, or several with the pts of only the last one
 #[derive(Debug, Default)]
 pub(crate) struct PacketDemuxer {
     splitter: TemporalUnitSplitter,
-    previous: Option<PacketTime>,
+    config_obus: Vec<Vec<u8>>,
+    span: Option<PacketSpan>,
     picture_interval_ns: i64,
+    // the units since the last picture that was shown at once
+    held: Vec<TimedUnit>,
+    previous_shown_pts_ns: Option<u64>,
 }
 
 impl PacketDemuxer {
-    pub(crate) fn demux(&mut self, packet: &[u8], pts_ns: u64) -> Vec<TimedUnit> {
-        let previous_pts_ns = self.previous.map(|previous| previous.pts_ns);
-        let Some(units) = self.splitter.split(packet) else {
-            return Vec::from([TimedUnit {
-                data: packet.to_vec(),
-                pts_ns,
-                dts_ns: pts_ns,
-            }]);
-        };
-        self.measure_picture_interval(&units, pts_ns);
-        let mut timed: Vec<TimedUnit> = units
+    pub(crate) fn with_config_obus(config_obus: Vec<Vec<u8>>) -> Self {
+        let sequence_header = config_obus
             .iter()
-            .map(|unit| TimedUnit {
-                data: unit.bytes.to_vec(),
-                pts_ns: pts_ns
-                    .saturating_add_signed(self.picture_interval_ns * unit.pictures_after_last),
-                dts_ns: pts_ns,
-            })
-            .collect();
-        stamp_decode_times(&mut timed, previous_pts_ns);
-        timed
+            .filter_map(|config| obus(config)?.first().copied())
+            .find(|obu| obu.obu_type == SEQUENCE_HEADER)
+            .and_then(|obu| SequenceHeader::parse(obu.payload));
+        Self {
+            splitter: TemporalUnitSplitter { sequence_header },
+            config_obus,
+            ..Self::default()
+        }
     }
 
+    pub(crate) fn demux(&mut self, packet: &[u8], pts_ns: u64, duration_ns: u64) -> Vec<TimedUnit> {
+        let Some(units) = self.splitter.split(packet) else {
+            self.held.push(TimedUnit {
+                data: with_delimiter(packet),
+                pts_ns,
+                dts_ns: pts_ns,
+                duration_ns,
+            });
+            return self.drain();
+        };
+        self.measure_picture_interval(&units, pts_ns);
+        for unit in &units {
+            let needs_config = crate::annexb::au_is_keyframe(VideoCodec::Av2, unit.bytes)
+                && !has_sequence_header(unit.bytes);
+            self.held.push(TimedUnit {
+                data: if needs_config {
+                    prepend_config_obus(unit.bytes, &self.config_obus)
+                } else {
+                    with_delimiter(unit.bytes)
+                },
+                pts_ns: pts_ns.saturating_add_signed(
+                    self.picture_interval_ns
+                        .saturating_mul(unit.pictures_after_last),
+                ),
+                dts_ns: pts_ns,
+                duration_ns,
+            });
+        }
+        let is_last_shown = units.last().is_some_and(|unit| unit.order.is_shown_at_once);
+        if is_last_shown || self.held.len() >= MOST_WAITING_PICTURES {
+            return self.drain();
+        }
+        Vec::new()
+    }
+
+    pub(crate) fn drain(&mut self) -> Vec<TimedUnit> {
+        let mut units = core::mem::take(&mut self.held);
+        stamp_decode_times(&mut units, self.previous_shown_pts_ns);
+        if let Some(last) = units.last() {
+            self.previous_shown_pts_ns = Some(last.pts_ns);
+        }
+        units
+    }
+
+    // for a jump to another place in the stream
+    pub(crate) fn clear(&mut self) {
+        self.held.clear();
+        self.span = None;
+        self.previous_shown_pts_ns = None;
+    }
+
+    // Matroska rounds a timestamp to a millisecond, so the interval is measured over the whole span
     fn measure_picture_interval(&mut self, units: &[TemporalUnit<'_>], pts_ns: u64) {
         let (Some(last), Some(sequence)) = (units.last(), self.splitter.sequence_header) else {
             return;
         };
+        let last_order_hint = last.order.order_hint;
         let restarts = units.iter().any(|unit| unit.starts_sequence);
-        if let Some(previous) = self.previous.filter(|_| !restarts) {
-            let pictures = sequence.pictures_between(previous.order_hint, last.order_hint);
-            let elapsed_ns = i64::try_from(pts_ns.saturating_sub(previous.pts_ns)).unwrap_or(0);
-            if pictures > 0 {
-                self.picture_interval_ns = elapsed_ns / pictures;
-            }
+        let Some(span) = self.span.as_mut().filter(|_| !restarts) else {
+            self.span = Some(PacketSpan {
+                first_pts_ns: pts_ns,
+                pictures: 0,
+                last_order_hint,
+            });
+            return;
+        };
+        span.pictures += sequence.pictures_between(span.last_order_hint, last_order_hint);
+        span.last_order_hint = last_order_hint;
+        let elapsed_ns = i64::try_from(pts_ns.saturating_sub(span.first_pts_ns)).unwrap_or(0);
+        if span.pictures > 0 {
+            self.picture_interval_ns = elapsed_ns / span.pictures;
         }
-        self.previous = Some(PacketTime {
-            order_hint: last.order_hint,
-            pts_ns,
-        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testutil::{av2_packets, AV2_STREAM};
+
+    const FRAME_NS: u64 = 33_333_333;
+
+    #[test]
+    fn packets_of_one_unit_get_the_decode_times_of_grouped_ones() {
+        let mut grouped = PacketDemuxer::default();
+        let expected: Vec<TimedUnit> = av2_packets()
+            .iter()
+            .flat_map(|packet| {
+                grouped.demux(packet.bytes, packet.last_picture * FRAME_NS, FRAME_NS)
+            })
+            .collect();
+        assert!(expected.is_sorted_by(|unit, next| unit.dts_ns < next.dts_ns));
+
+        let mut single = PacketDemuxer::default();
+        let units: Vec<TimedUnit> = expected
+            .iter()
+            .flat_map(|unit| single.demux(&unit.data, unit.pts_ns, FRAME_NS))
+            .collect();
+        assert_eq!(units, expected);
+        assert_eq!(single.drain(), []);
+    }
+
+    #[test]
+    fn a_packet_that_cannot_be_split_still_gets_its_delimiter() {
+        let packets = av2_packets();
+        let unit = packets[2].bytes;
+        let mut without_sequence_header = PacketDemuxer::default();
+        let units = without_sequence_header.demux(without_delimiter(unit), FRAME_NS, 0);
+        assert_eq!(units.len(), 1);
+        assert_eq!(units[0].data, unit);
+    }
+
+    #[test]
+    fn a_stream_cut_inside_a_group_keeps_its_last_units() {
+        let mut whole = PacketDemuxer::default();
+        let units: Vec<TimedUnit> = av2_packets()
+            .iter()
+            .flat_map(|packet| whole.demux(packet.bytes, packet.last_picture * FRAME_NS, 0))
+            .collect();
+        // pictures 0, 8 and 4, where 8 and 4 wait for 1
+        let cut = &units[..3];
+        let mut demuxer = PacketDemuxer::default();
+        let mut received: Vec<TimedUnit> = cut
+            .iter()
+            .flat_map(|unit| demuxer.demux(&unit.data, unit.pts_ns, 0))
+            .collect();
+        assert_eq!(received.len(), 1);
+        received.extend(demuxer.drain());
+        let bytes: Vec<u8> = received.iter().flat_map(|unit| unit.data.clone()).collect();
+        assert_eq!(received.len(), cut.len());
+        assert!(AV2_STREAM.starts_with(&bytes));
+        assert!(received.iter().all(|unit| unit.dts_ns <= unit.pts_ns));
     }
 }

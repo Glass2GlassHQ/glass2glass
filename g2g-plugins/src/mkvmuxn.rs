@@ -26,7 +26,8 @@
 //! muxer in `default_registry`, so any number of input links builds this element,
 //! the way gst's request sink pads do. Video is H.264/H.265 (avcC/hvcC + AVCC samples), VP8/VP9 (raw
 //! frames, no CodecPrivate), AV1 (`V_AV1`, av1C `CodecPrivate` from the
-//! sequence header, temporal delimiters stripped), MPEG-2 and MPEG-4 Part 2
+//! sequence header, temporal delimiters stripped), AV2 (`V_AV2`, the same with an
+//! av2C), MPEG-2 and MPEG-4 Part 2
 //! (the start-code headers ahead of the first GOP or picture as `CodecPrivate`),
 //! Theora (the in-band headers Xiph-laced), ProRes (the profile fourcc, each
 //! frame without its `icpf` header), I420, YUY2 and UYVY raw video
@@ -440,6 +441,7 @@ impl MkvMuxN {
                     | VideoCodec::Vp8
                     | VideoCodec::Vp9
                     | VideoCodec::Av1
+                    | VideoCodec::Av2
                     | VideoCodec::Mjpeg
                     | VideoCodec::Mpeg2
                     | VideoCodec::Mpeg4Part2
@@ -520,6 +522,7 @@ impl MkvMuxN {
                     VideoCodec::H264
                     | VideoCodec::H265
                     | VideoCodec::Av1
+                    | VideoCodec::Av2
                     | VideoCodec::Mpeg2
                     | VideoCodec::Mpeg4Part2 => {
                         if let Some(param_sets) = keyframe_codec_config(codec, au) {
@@ -710,6 +713,11 @@ impl MkvMuxN {
             Some(PadKind::Video(VideoCodec::ProRes { .. })) => {
                 (prores_frame_without_header(au).to_vec(), true)
             }
+            // the colour and any new sequence header stay in the block, which has no other place for them
+            Some(PadKind::Video(VideoCodec::Av2)) => (
+                crate::av2obu::without_delimiter(au).to_vec(),
+                crate::av2obu::is_sync_unit(au),
+            ),
             Some(PadKind::Video(codec)) => video_sample(codec, au),
             Some(PadKind::Text) => (
                 self.settings.text_block(au, &mut self.text_seq[input]),
@@ -833,6 +841,12 @@ fn track_config(init: &TrackInit, subtitle_format: TextFormat) -> MkvTrackConfig
                         .unwrap_or_default();
                     (MkvCodec::Av1, record)
                 }
+                VideoCodec::Av2 => (
+                    MkvCodec::Av2,
+                    refs.first()
+                        .expect("capture_init stores the av2C body")
+                        .to_vec(),
+                ),
                 _ => (MkvCodec::H264, avcc_record(&refs)),
             };
             MkvTrackConfig {
@@ -1789,5 +1803,146 @@ mod tests {
             .await;
         assert_eq!(result, Err(G2gError::CapsMismatch));
         assert!(sink.bytes.is_empty(), "no header is written");
+    }
+
+    const AV2_SIZE: (u32, u32) = (66, 70);
+
+    fn demux_av2(file: &[u8]) -> Vec<Frame> {
+        let container = Caps::ByteStream {
+            encoding: ByteStreamEncoding::Matroska,
+        };
+        let mut demux = crate::mkvdemux::MkvDemux::new();
+        let packets = crate::testutil::run(&mut demux, &container, &[file]).packets;
+        let announced = crate::testutil::first_caps(&packets);
+        assert!(
+            matches!(
+                announced,
+                Some(Caps::CompressedVideo {
+                    codec: VideoCodec::Av2,
+                    width: Dim::Fixed(66),
+                    height: Dim::Fixed(70),
+                    ..
+                })
+            ),
+            "{announced:?}"
+        );
+        packets
+            .into_iter()
+            .filter_map(|packet| match packet {
+                PipelinePacket::DataFrame(frame) => Some(frame),
+                _ => None,
+            })
+            .collect()
+    }
+
+    const BLOCK_TICK_NS: u64 = 1_000_000;
+
+    fn assert_is_av2_stream(frames: &[Frame], most_error_ns: u64, first_group_error_ns: u64) {
+        // pictures 8, 4, 2 and 1
+        const FIRST_GROUP: core::ops::RangeInclusive<usize> = 1..=4;
+        let bytes: Vec<&[u8]> = frames
+            .iter()
+            .map(|frame| frame.domain.as_system_slice().unwrap())
+            .collect();
+        assert_eq!(bytes.concat(), crate::testutil::AV2_STREAM);
+        let expected = crate::testutil::av2_unit_frames();
+        assert_eq!(frames.len(), expected.len());
+        for (number, (frame, unit)) in frames.iter().zip(&expected).enumerate() {
+            let (timing, original) = (frame.timing, unit.timing);
+            let most_error_ns = if FIRST_GROUP.contains(&number) {
+                first_group_error_ns
+            } else {
+                most_error_ns
+            };
+            assert!(timing.pts_ns.abs_diff(original.pts_ns) <= most_error_ns);
+            assert!(timing.dts_ns.abs_diff(original.dts_ns) <= BLOCK_TICK_NS);
+            assert!(timing.dts_ns <= timing.pts_ns);
+        }
+    }
+
+    #[test]
+    fn av2_comes_back_from_matroska_with_its_decode_order() {
+        let mut caps = video_caps();
+        if let Caps::CompressedVideo {
+            codec,
+            width,
+            height,
+            ..
+        } = &mut caps
+        {
+            (*codec, *width, *height) = (
+                VideoCodec::Av2,
+                Dim::Fixed(AV2_SIZE.0),
+                Dim::Fixed(AV2_SIZE.1),
+            );
+        }
+        let units = crate::testutil::av2_unit_frames();
+        let unit_count = units.len();
+        let mut mux = MkvMuxN::new(1);
+        mux.configure_pipeline(0, &caps).unwrap();
+        let mut sink = CaptureSink::default();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        for packet in units
+            .into_iter()
+            .map(PipelinePacket::DataFrame)
+            .chain([PipelinePacket::Eos])
+        {
+            runtime.block_on(mux.process(0, packet, &mut sink)).unwrap();
+        }
+
+        // the stream opens with a two byte temporal delimiter, then the sequence header and its size
+        let sequence_header = &crate::testutil::AV2_STREAM[2..24];
+        let mut parser = MatroskaDemuxer::new();
+        parser.push_data(&sink.bytes);
+        assert_eq!(
+            parser.codec_private(1),
+            Some([&[0, 0], sequence_header].concat().as_slice())
+        );
+        parser.finish();
+        let keyframes: Vec<bool> = parser
+            .take_frames()
+            .iter()
+            .map(|frame| frame.keyframe)
+            .collect();
+        assert_eq!(keyframes.len(), unit_count);
+        assert!(keyframes[0] && !keyframes[1..].contains(&true));
+
+        assert_is_av2_stream(&demux_av2(&sink.bytes), BLOCK_TICK_NS, BLOCK_TICK_NS);
+    }
+
+    #[test]
+    fn av2_blocks_of_several_units_are_split() {
+        // SVT-AV2 and libavm streams have the sequence header in band, and libavm writes a record of another format
+        let libavm_record = alloc::vec![0x81, 0, 0, 0];
+        let sequence_header = &crate::testutil::AV2_STREAM[2..24];
+        let av2c_record = [&[0, 0], sequence_header].concat();
+        for (codec_private, is_header_in_band) in [(libavm_record, true), (av2c_record, false)] {
+            let mut muxer = MatroskaMuxer::new_multi(alloc::vec![MkvTrackConfig {
+                spec: MkvTrackSpec {
+                    codec: MkvCodec::Av2,
+                    width: AV2_SIZE.0,
+                    height: AV2_SIZE.1,
+                    pixel_aspect: PixelAspect::Any,
+                    channels: 0,
+                    sample_rate: 0,
+                },
+                codec_private,
+            }]);
+            let mut file = Vec::new();
+            for (number, packet) in crate::testutil::av2_packets().iter().enumerate() {
+                let is_first = number == 0;
+                let mut block = crate::av2obu::without_delimiter(packet.bytes);
+                if is_first && !is_header_in_band {
+                    block = &block[sequence_header.len()..];
+                }
+                let pts_ns = packet.last_picture * crate::testutil::AV2_FRAME_NS;
+                file.extend(muxer.push_frame(block, pts_ns, is_first));
+            }
+            file.extend(muxer.finish());
+            // the muxer cuts a timestamp to a whole tick, and picture 8 is seven measured intervals after its block's
+            assert_is_av2_stream(&demux_av2(&file), 2 * BLOCK_TICK_NS, 8 * BLOCK_TICK_NS);
+        }
     }
 }

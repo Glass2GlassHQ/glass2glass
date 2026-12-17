@@ -176,25 +176,35 @@ impl IvfDemux {
             let pts_ns = (u128::from(ts) * u128::from(header.scale) * 1_000_000_000
                 / u128::from(header.rate)) as u64;
             let units = if header.codec == VideoCodec::Av2 {
-                self.av2_packets.demux(&data, pts_ns)
+                self.av2_packets.demux(&data, pts_ns, 0)
             } else {
                 Vec::from([TimedUnit {
                     data,
                     pts_ns,
                     dts_ns: pts_ns,
+                    duration_ns: 0,
                 }])
             };
-            for unit in units {
-                let timing = FrameTiming {
-                    pts_ns: unit.pts_ns,
-                    dts_ns: unit.dts_ns,
-                    ..FrameTiming::default()
-                };
-                let frame = Frame::from_system_bytes(unit.data, timing, self.emitted);
-                self.emitted += 1;
-                out.push(PipelinePacket::DataFrame(frame)).await?;
-            }
+            self.emit(units, out).await?;
         }
+    }
+
+    async fn emit(
+        &mut self,
+        units: Vec<TimedUnit>,
+        out: &mut dyn OutputSink,
+    ) -> Result<(), G2gError> {
+        for unit in units {
+            let timing = FrameTiming {
+                pts_ns: unit.pts_ns,
+                dts_ns: unit.dts_ns,
+                ..FrameTiming::default()
+            };
+            let frame = Frame::from_system_bytes(unit.data, timing, self.emitted);
+            self.emitted += 1;
+            out.push(PipelinePacket::DataFrame(frame)).await?;
+        }
+        Ok(())
     }
 }
 
@@ -265,6 +275,8 @@ impl AsyncElement for IvfDemux {
                 }
                 PipelinePacket::Eos => {
                     self.drain(out).await?;
+                    let held = self.av2_packets.drain();
+                    self.emit(held, out).await?;
                 }
                 // ByteStream caps carry no geometry; the concrete caps are emitted
                 // from the parsed header instead.

@@ -235,7 +235,8 @@ cargo test -p g2g-plugins --features svt-av2 --lib svtav2enc
 ```
 
 `svtav2enc` writes an AV2 OBU stream, which `filesink` saves as a `.obu` file that
-libavm's `avmdec` plays. g2g has no AV2 muxer, and cannot read a `.obu` file of AV2.
+libavm's `avmdec` plays. `mp4mux` and `matroskamux` take it too. g2g cannot read a
+`.obu` file of AV2.
 
 ### dav2d
 

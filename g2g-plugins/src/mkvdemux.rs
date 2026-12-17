@@ -4,7 +4,7 @@
 
 //! Matroska / WebM demuxer element: `Caps::ByteStream{Matroska}` in, one
 //! selected elementary stream out. Video leaves as `Caps::CompressedVideo`
-//! (H.264 / H.265 / VP8 / VP9 / AV1), audio as `Caps::Audio` (AAC / Opus).
+//! (H.264 / H.265 / VP8 / VP9 / AV1 / AV2), audio as `Caps::Audio` (AAC / Opus).
 //!
 //! Wraps the pure [`crate::matroska::MatroskaDemuxer`] parser, the MKV sibling of
 //! [`crate::tsdemux::TsDemux`]. The parser reassembles every track the Segment's
@@ -128,6 +128,7 @@ pub enum MkvStream {
     AcmAudio(AudioFormat),
     Mpeg2,
     Mpeg4Part2,
+    Av2,
 }
 
 /// A Matroska `Cues` prefetch in flight: an end-of-file `Cues` index
@@ -366,6 +367,7 @@ impl MkvDemux {
             MkvStream::Vp8 => container_video_caps(VideoCodec::Vp8),
             MkvStream::Vp9 => container_video_caps(VideoCodec::Vp9),
             MkvStream::Av1 => container_video_caps(VideoCodec::Av1),
+            MkvStream::Av2 => container_video_caps(VideoCodec::Av2),
             MkvStream::Mjpeg => container_video_caps(VideoCodec::Mjpeg),
             MkvStream::Mpeg2 => container_video_caps(VideoCodec::Mpeg2),
             MkvStream::Mpeg4Part2 => container_video_caps(VideoCodec::Mpeg4Part2),
@@ -513,7 +515,12 @@ impl MkvDemux {
         if let Some(stream) = tracks.iter().find_map(|t| {
             matches!(
                 t.codec,
-                MkvCodec::H264 | MkvCodec::H265 | MkvCodec::Vp8 | MkvCodec::Vp9 | MkvCodec::Av1
+                MkvCodec::H264
+                    | MkvCodec::H265
+                    | MkvCodec::Vp8
+                    | MkvCodec::Vp9
+                    | MkvCodec::Av1
+                    | MkvCodec::Av2
             )
             .then(|| codec_to_stream(t.codec))
             .flatten()
@@ -588,6 +595,7 @@ impl MkvDemux {
             MkvCodec::Vp8 => (StreamType::Video, video(VideoCodec::Vp8)),
             MkvCodec::Vp9 => (StreamType::Video, video(VideoCodec::Vp9)),
             MkvCodec::Av1 => (StreamType::Video, video(VideoCodec::Av1)),
+            MkvCodec::Av2 => (StreamType::Video, video(VideoCodec::Av2)),
             MkvCodec::Mjpeg => (StreamType::Video, video(VideoCodec::Mjpeg)),
             MkvCodec::Mpeg2 => (StreamType::Video, video(VideoCodec::Mpeg2)),
             MkvCodec::Mpeg4Part2 => (StreamType::Video, video(VideoCodec::Mpeg4Part2)),
@@ -967,7 +975,7 @@ static MKVDEMUX_PROPS: &[PropertySpec] = &[
     PropertySpec::new(
         "stream",
         PropKind::Str,
-        "elementary stream to emit: h264 | h265 | vp8 | vp9 | av1 | mjpeg | theora | prores-proxy | prores-lt | prores-standard | prores-hq | prores-4444 | prores-4444xq | aac | opus | ac3 | flac | vorbis | mp2 | mp3 | vobsub | dvbsub | pgs | a raw PCM format (U8 | S16LE | S24LE | S32LE | F32LE) | uncompressed video by layout (raw-i420 | raw-yuy2 | raw-uyvy | raw-v210) | video-riff-<fourcc> | video-mov-<fourcc> | audio-riff-0x<tag> (a codec known only by its tag, with ffmpeg-long-tail)",
+        "elementary stream to emit: h264 | h265 | vp8 | vp9 | av1 | av2 | mjpeg | theora | prores-proxy | prores-lt | prores-standard | prores-hq | prores-4444 | prores-4444xq | aac | opus | ac3 | flac | vorbis | mp2 | mp3 | vobsub | dvbsub | pgs | a raw PCM format (U8 | S16LE | S24LE | S32LE | F32LE) | uncompressed video by layout (raw-i420 | raw-yuy2 | raw-uyvy | raw-v210) | video-riff-<fourcc> | video-mov-<fourcc> | audio-riff-0x<tag> (a codec known only by its tag, with ffmpeg-long-tail)",
     ),
     PropertySpec::new(
         "track-number",
@@ -985,6 +993,7 @@ fn codec_to_stream(codec: MkvCodec) -> Option<MkvStream> {
         MkvCodec::Vp8 => Some(MkvStream::Vp8),
         MkvCodec::Vp9 => Some(MkvStream::Vp9),
         MkvCodec::Av1 => Some(MkvStream::Av1),
+        MkvCodec::Av2 => Some(MkvStream::Av2),
         MkvCodec::Mjpeg => Some(MkvStream::Mjpeg),
         MkvCodec::Mpeg2 => Some(MkvStream::Mpeg2),
         MkvCodec::Mpeg4Part2 => Some(MkvStream::Mpeg4Part2),
@@ -1502,6 +1511,7 @@ fn mkv_stream_from_str(s: &str) -> Option<MkvStream> {
         "vp8" => Some(MkvStream::Vp8),
         "vp9" => Some(MkvStream::Vp9),
         "av1" => Some(MkvStream::Av1),
+        "av2" => Some(MkvStream::Av2),
         "mjpeg" => Some(MkvStream::Mjpeg),
         "mpeg2" => Some(MkvStream::Mpeg2),
         "mpeg4part2" => Some(MkvStream::Mpeg4Part2),
@@ -1540,6 +1550,7 @@ pub fn mkv_stream_str(stream: MkvStream) -> alloc::string::String {
         MkvStream::Vp8 => "vp8",
         MkvStream::Vp9 => "vp9",
         MkvStream::Av1 => "av1",
+        MkvStream::Av2 => "av2",
         MkvStream::Mjpeg => "mjpeg",
         MkvStream::Mpeg2 => "mpeg2",
         MkvStream::Mpeg4Part2 => "mpeg4part2",
@@ -1579,12 +1590,13 @@ const ACM_STREAM_NAMES: [(&str, AudioFormat); 3] = [
 ];
 
 // the streams a name selects without a sample format, layout or tag
-const CODEC_STREAMS: [MkvStream; 20] = [
+const CODEC_STREAMS: [MkvStream; 21] = [
     MkvStream::H264,
     MkvStream::H265,
     MkvStream::Vp8,
     MkvStream::Vp9,
     MkvStream::Av1,
+    MkvStream::Av2,
     MkvStream::Mjpeg,
     MkvStream::Mpeg2,
     MkvStream::Mpeg4Part2,

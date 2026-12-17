@@ -224,6 +224,9 @@ pub(crate) fn keyframe_codec_config(codec: VideoCodec, access_unit: &[u8]) -> Op
         VideoCodec::Av1 => {
             crate::av1parse::seq_header_obu(access_unit).map(|(_, obu)| vec![obu.to_vec()])
         }
+        #[cfg(feature = "std")]
+        VideoCodec::Av2 => crate::av2container::DecoderConfig::from_keyframe(access_unit)
+            .map(|config| vec![config.record]),
         VideoCodec::Mpeg2 => {
             MpegVideoCodec::config_headers(access_unit).map(|headers| vec![headers])
         }
