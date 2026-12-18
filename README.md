@@ -96,6 +96,17 @@ go next to the executable, as the
 [validation recipe](https://github.com/Glass2GlassHQ/glass2glass/blob/master/docs/validation.md#ml-inference)
 shows.
 
+## Remote desktop
+
+`g2g-desktop` is a native remote desktop host and client for Linux and Windows.
+H.264 video and optional Opus audio travel over WebTransport, with reliable
+input and a TLS WebSocket fallback. With NVENC at 720p60, a frame goes from
+screen capture on the host to the present call on the client in a median of
+5 ms on one machine, or 10.5 ms with 5 ms of network delay each way. The
+GameStream host mode accepts stock Moonlight clients.
+
+[Remote desktop setup](https://github.com/Glass2GlassHQ/glass2glass/blob/master/docs/guide.md#6-remote-desktop)
+
 ## Remote rendering with Bevy
 
 The standalone `bevy-g2g` crate demonstrates how to stream an application's
