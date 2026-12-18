@@ -868,6 +868,12 @@
                 <p><a href="https://github.com/Glass2GlassHQ/glass2glass/blob/master/docs/guide.md#6-remote-desktop">Remote desktop setup</a></p>
             </div>
             <div class="crate-card">
+                <div class="crate-name">g2g-wayland-display</div>
+                <div class="crate-tag">Headless Wayland display</div>
+                <p><code>waylanddisplaysrc</code> runs a Wayland compositor with no screen and makes its picture a video source. Apps started on that display draw into the pipeline, on the GPU or in software, and X11 apps run through Xwayland. The source accepts keyboard and pointer input and shares the clipboard. On the GPU path, frames reach <code>waylandsink</code> as dma-bufs with no copy. The crate is not on crates.io because it builds against smithay's git master.</p>
+                <p><a href="https://github.com/Glass2GlassHQ/glass2glass/blob/master/design/live.md#waylanddisplaysrc">Design and properties</a></p>
+            </div>
+            <div class="crate-card">
                 <div class="crate-name">g2g-python</div>
                 <div class="crate-tag">Python elements</div>
                 <p>Runs <code>gst-python-ml</code> elements inside a g2g graph with zero-copy frames.</p>
