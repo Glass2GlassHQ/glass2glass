@@ -107,6 +107,52 @@ GameStream host mode accepts stock Moonlight clients.
 
 [Remote desktop setup](https://github.com/Glass2GlassHQ/glass2glass/blob/master/docs/guide.md#6-remote-desktop)
 
+## Headless Wayland display
+
+`waylanddisplaysrc`, in the `g2g-wayland-display` crate, runs a Wayland
+compositor with no screen and makes its picture a video source. Apps started on
+that display draw into the pipeline, on the GPU or in software, and X11 apps run
+through Xwayland. The source accepts keyboard and pointer input and shares the
+clipboard. On the GPU path, frames reach `waylandsink` as dma-bufs with no copy.
+The crate is not on crates.io because it builds against smithay's git master.
+
+[Design and properties](https://github.com/Glass2GlassHQ/glass2glass/blob/master/design/live.md#waylanddisplaysrc)
+
+## Robot and machine control
+
+Drive a robot over the same connection as its cameras. One WebTransport
+connection carries several cameras, the operator's commands, sensor readings
+stamped with the video's time, and messages that must arrive, such as a stop. A
+lost command or reading is not resent, because a newer one follows. The video
+bitrate follows the link. With the robot and operator on one machine, a 640x480
+camera frame is encoded, sent, decoded and handed to the window 4 ms after g2g
+receives it, using NVENC and NVDEC on the GPU, or 6 ms encoding and decoding on
+the CPU. Zenoh elements pass commands and readings to and from ROS 2 nodes.
+
+[Robot and operator launch lines](https://github.com/Glass2GlassHQ/glass2glass/blob/master/docs/guide.md#10-distributed-pipelines)
+
+## Split a pipeline across processes and machines
+
+Cut a graph at any link and run the two halves on different machines over TCP,
+WebSocket or WebTransport, with caps and timing carried across. A remote stage
+can process frames and send results back, such as detections. On one machine,
+part of a graph can run in another process, sandboxed with Landlock and seccomp
+on Linux, and DMABUF or CUDA handles pass GPU frames between processes without a
+copy. `unixfdsink` and `unixfdsrc` talk to GStreamer's unixfd elements.
+Listeners bind to loopback unless given a passphrase.
+
+[Distributed pipelines](https://github.com/Glass2GlassHQ/glass2glass/blob/master/docs/guide.md#10-distributed-pipelines)
+
+## Broadcast and pro AV
+
+Send and receive SMPTE ST 2110 uncompressed video, PCM audio, captions and JPEG
+XS over IP, timed by a PTP grandmaster. g2g can lock to PTP itself or follow a
+ptp4l already running on the host. DeckLink cards capture and play out SDI on
+Linux, and SAP announces RTP streams on the network.
+
+[ST 2110 design](https://github.com/Glass2GlassHQ/glass2glass/blob/master/design/transports.md#smpte-st-2110) ·
+[PTP design](https://github.com/Glass2GlassHQ/glass2glass/blob/master/design/timing.md#ptp)
+
 ## Remote rendering with Bevy
 
 The standalone `bevy-g2g` crate demonstrates how to stream an application's
