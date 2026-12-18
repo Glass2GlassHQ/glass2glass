@@ -919,7 +919,7 @@
                 </div>
                 <div class="chip-group">
                     <span class="chip-label">Local</span>
-                    <div class="chip-row"><span class="chip">V4l2Src</span><span class="chip">PipeWireSrc</span><span class="chip">FileSrc</span><span class="chip">Mp4Src</span><span class="chip">g2g-device-monitor</span></div>
+                    <div class="chip-row"><span class="chip">V4l2Src</span><span class="chip">PipeWireSrc</span><span class="chip">LibCameraSrc</span><span class="chip">FileSrc</span><span class="chip">Mp4Src</span><span class="chip">g2g-device-monitor</span></div>
                 </div>
                 <span class="feature-tag tag-core">Core</span>
             </div>
@@ -940,10 +940,10 @@
             <div class="feature-card">
                 <span class="f-icon">&#128194;</span>
                 <h3>Display</h3>
-                <p class="f-lead">Desktop windows, direct-to-display for kiosks and embedded boxes, and GPU presentation with no copy.</p>
+                <p class="f-lead">Desktop windows, direct-to-display for kiosks and embedded boxes, and GPU presentation with no copy. HDR video decoded with Vulkan presents in HDR on a display that supports it, or the GPU tone maps it to SDR.</p>
                 <div class="chip-group">
                     <span class="chip-label">Sinks</span>
-                    <div class="chip-row"><span class="chip">WaylandSink</span><span class="chip">KmsSink</span><span class="chip">D3D11Sink</span><span class="chip">MetalVideoSink</span><span class="chip">GlSink</span><span class="chip">CudaGlSink</span><span class="chip">WgpuPresentSink</span></div>
+                    <div class="chip-row"><span class="chip">WaylandSink</span><span class="chip">KmsSink</span><span class="chip">D3D11Sink</span><span class="chip">MetalVideoSink</span><span class="chip">GlSink</span><span class="chip">CudaGlSink</span><span class="chip">WgpuPresentSink</span><span class="chip">VulkanHdrSink</span></div>
                 </div>
                 <span class="feature-tag tag-gpu">GPU</span>
             </div>
@@ -986,6 +986,35 @@
                     <div class="chip-row"><span class="chip">remotewtcamerasink</span><span class="chip">remotewtcommandsrc</span><span class="chip">remotewtsensorsink</span><span class="chip">remotewtdatasink</span><span class="chip">zenohsrc</span><span class="chip">zenohsink</span></div>
                 </div>
                 <p><a href="https://github.com/Glass2GlassHQ/glass2glass/blob/master/docs/guide.md#10-distributed-pipelines">Robot and operator launch lines</a></p>
+                <span class="feature-tag tag-core">Core</span>
+            </div>
+            <div class="feature-card">
+                <span class="f-icon">&#128225;</span>
+                <h3>Broadcast and pro AV</h3>
+                <p class="f-lead">Send and receive SMPTE ST 2110 uncompressed video, PCM audio, captions and JPEG XS over IP, timed by a PTP grandmaster. g2g can lock to PTP itself or follow a ptp4l already running on the host. DeckLink cards capture and play out SDI on Linux, and SAP announces RTP streams on the network.</p>
+                <div class="chip-group">
+                    <span class="chip-label">ST 2110</span>
+                    <div class="chip-row"><span class="chip">St2110VideoSrc</span><span class="chip">St2110VideoSink</span><span class="chip">St2110AudioSink</span><span class="chip">St2110AncSink</span><span class="chip">St2110JxsSink</span><span class="chip">SvtJpegXsEnc</span></div>
+                </div>
+                <div class="chip-group">
+                    <span class="chip-label">Clock and SDI</span>
+                    <div class="chip-row"><span class="chip">PtpClient</span><span class="chip">PtpSystemClock</span><span class="chip">DeckLinkVideoSrc</span><span class="chip">DeckLinkVideoSink</span><span class="chip">SapSink</span></div>
+                </div>
+                <span class="feature-tag tag-core">Core</span>
+            </div>
+            <div class="feature-card">
+                <span class="f-icon">&#128279;</span>
+                <h3>Split a pipeline across processes and machines</h3>
+                <p class="f-lead">Cut a graph at any link and run the two halves on different machines over TCP, WebSocket or WebTransport, with caps and timing carried across. A remote stage can process frames and send results back, such as detections. On one machine, part of a graph can run in another process, sandboxed with Landlock and seccomp on Linux, and DMABUF or CUDA handles pass GPU frames between processes without a copy. <code>unixfdsink</code> and <code>unixfdsrc</code> talk to GStreamer's unixfd elements. Listeners bind to loopback unless given a passphrase.</p>
+                <div class="chip-group">
+                    <span class="chip-label">Machines</span>
+                    <div class="chip-row"><span class="chip">RemoteSink</span><span class="chip">RemoteWsSink</span><span class="chip">RemoteWtSink</span><span class="chip">RemoteWsTransform</span><span class="chip">RemoteWtTransform</span></div>
+                </div>
+                <div class="chip-group">
+                    <span class="chip-label">Processes</span>
+                    <div class="chip-row"><span class="chip">IpcPipelineSink</span><span class="chip">ShmSink</span><span class="chip">UnixFdSink</span><span class="chip">DmaBufSink</span></div>
+                </div>
+                <p><a href="https://github.com/Glass2GlassHQ/glass2glass/blob/master/docs/guide.md#10-distributed-pipelines">Distributed pipelines</a></p>
                 <span class="feature-tag tag-core">Core</span>
             </div>
             <div class="feature-card">
