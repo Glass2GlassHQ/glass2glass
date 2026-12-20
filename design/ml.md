@@ -864,11 +864,17 @@ and a frame without the tensor goes on without a run. `execution-provider` and
 `device-id` behave as on `ortinfer`.
 
 `g2g-ml::ctcdecode::CtcTextDecoder` (`ctctexttensordec`, `analytics` feature)
-decodes a CTC text recogniser's `[rows, steps, classes]` probability tensor,
-greedy: the best class at each step, repeats collapsed, blanks dropped. Each row
-becomes a `RecognizedText` node whose confidence is the mean probability of its
-kept steps, with a `Contains` relation from the node in `row_nodes`, so the text
-belongs to the box it was read from. `dictionary-file` lists the tokens in class
+decodes a CTC text recogniser's `[rows, steps, classes]` probability tensor.
+`decoding-method=beam-search`, the default, runs a CTC prefix beam search: each
+step extends the `beam-width` likeliest prefixes (10) with every class, or the
+`top-k` likeliest when it is set, sums the probability of every path that
+collapses to the same prefix, and keeps the best. The confidence is the per-step
+geometric mean of the winning prefix's probability. `greedy` takes the best class
+at each step, collapses repeats and drops blanks, with the mean probability of the
+kept steps as confidence. Greedy misses a token whose probability is spread over
+several steps that each favour the blank, where beam search sums them. Each row becomes a
+`RecognizedText` node with a `Contains` relation from the node in `row_nodes`, so
+the text belongs to the box it was read from. `dictionary-file` lists the tokens in class
 order without the blank, `blank-index` places the blank (0 by default), and
 `implicit-space=true` adds a space class after the tokens. A class count that
 differs from the dictionary fails the frame.

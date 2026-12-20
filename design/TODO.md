@@ -522,7 +522,6 @@ unless it says otherwise.
   and the system-memory input. Find the cause.
 - Crop and normalize in `videotensorpreproc` on the GPU (wgpu and HIP), so a
   decoder's GPU frame reaches `orttensorinfer` without a readback.
-- Beam-search decoding in `ctctexttensordec`.
 - Draw a `RecognizedText` that no box contains, as a frame caption.
 - Run `crafttensordec` on per-region tensors (text inside detected signs), with
   each box placed back in its region.
