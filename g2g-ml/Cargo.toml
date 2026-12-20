@@ -105,7 +105,9 @@ tensorrt = ["cuda", "ort/tensorrt"]
 ort-cuda-wgpu = ["cuda", "cuda-wgpu", "dmabuf-wgpu"]
 # ortinfer reads RGBP_F32LE frames and f32 tensors in HIP memory in place, through
 # the CUDA provider on NVIDIA or MIGraphX on AMD. Linux.
-ort-hip = ["ort", "dep:g2g-plugins", "g2g-plugins/hip"]
+ort-hip = ["ort", "hip"]
+# videotensorpreproc crops RGBA frames in HIP memory on the GPU. Linux, Windows.
+hip = ["std", "dep:g2g-plugins", "g2g-plugins/hip"]
 # The same for an AMD GPU: HIP imports the copy and the MIGraphX provider reads it.
 # Linux + ROCm, and an ONNX Runtime built with MIGraphX (`ORT_LIB_LOCATION`).
 ort-hip-wgpu = ["migraphx", "dmabuf-wgpu", "ort-hip"]

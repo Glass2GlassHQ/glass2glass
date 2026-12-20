@@ -122,6 +122,10 @@ cargo run --release -p g2g-ml --example ml_launch \
 
 Replace `sign.png` with any picture.
 
+When the frames come from a GPU, as an RGBA wgpu texture or RGBA in HIP memory,
+`videotensorpreproc` crops on that GPU and `orttensorinfer` reads the crops
+there, so the model input never passes through system memory.
+
 ## Remote desktop
 
 `g2g-desktop` is a native remote desktop host and client for Linux and Windows.

@@ -20,7 +20,7 @@ use crate::tensor_bytes::{attach_tensors, finite_f32_from_le_bytes};
 use g2g_core::{
     AsyncElement, Caps, CapsConstraint, CapsSet, ConfigureOutcome, G2gError, NamedTensor,
     OutputSink, PipelinePacket, PropError, PropKind, PropValue, PropertySpec, TensorDType,
-    TensorMeta,
+    TensorMemory, TensorMeta,
 };
 
 #[derive(Debug)]
@@ -29,6 +29,34 @@ struct TensorSession {
     input_name: String,
     output_names: Vec<String>,
     takes_one_row: bool,
+    #[cfg(any(
+        all(
+            target_os = "linux",
+            any(feature = "ort-cuda-wgpu", feature = "ort-hip-wgpu")
+        ),
+        all(any(target_os = "linux", windows), feature = "ort-hip")
+    ))]
+    device_ordinal: i32,
+    #[cfg(any(
+        all(
+            target_os = "linux",
+            any(feature = "ort-cuda-wgpu", feature = "ort-hip-wgpu")
+        ),
+        all(any(target_os = "linux", windows), feature = "ort-hip")
+    ))]
+    gpu_inputs: crate::ortinfer::GpuTensorInputs,
+}
+
+enum InputValues {
+    System(Vec<f32>),
+    #[cfg(any(
+        all(
+            target_os = "linux",
+            any(feature = "ort-cuda-wgpu", feature = "ort-hip-wgpu")
+        ),
+        all(any(target_os = "linux", windows), feature = "ort-hip")
+    ))]
+    Device(crate::ortinfer::DeviceMemory),
 }
 
 impl TensorSession {
@@ -52,6 +80,22 @@ impl TensorSession {
                 .collect(),
             takes_one_row: input_dims[0] == 1,
             session,
+            #[cfg(any(
+                all(
+                    target_os = "linux",
+                    any(feature = "ort-cuda-wgpu", feature = "ort-hip-wgpu")
+                ),
+                all(any(target_os = "linux", windows), feature = "ort-hip")
+            ))]
+            device_ordinal: 0,
+            #[cfg(any(
+                all(
+                    target_os = "linux",
+                    any(feature = "ort-cuda-wgpu", feature = "ort-hip-wgpu")
+                ),
+                all(any(target_os = "linux", windows), feature = "ort-hip")
+            ))]
+            gpu_inputs: Default::default(),
         })
     }
 
@@ -69,6 +113,74 @@ impl TensorSession {
         extract_outputs(&self.output_names, &outputs)
     }
 
+    #[cfg(any(
+        all(
+            target_os = "linux",
+            any(feature = "ort-cuda-wgpu", feature = "ort-hip-wgpu")
+        ),
+        all(any(target_os = "linux", windows), feature = "ort-hip")
+    ))]
+    fn run_device(
+        &mut self,
+        memory: crate::ortinfer::DeviceMemory,
+        dims: &[i64],
+    ) -> Result<Vec<ModelOutput>, G2gError> {
+        let tensor = crate::ortinfer::device_f32_input(memory, self.device_ordinal, dims)?;
+        let name = self.input_name.clone();
+        let outputs = self
+            .session
+            .run(::ort::inputs![name => tensor])
+            .map_err(ort_err)?;
+        extract_outputs(&self.output_names, &outputs)
+    }
+
+    fn input_values(
+        &mut self,
+        memory: &TensorMemory,
+        element_count: usize,
+    ) -> Result<InputValues, G2gError> {
+        #[cfg(any(
+            all(
+                target_os = "linux",
+                any(feature = "ort-cuda-wgpu", feature = "ort-hip-wgpu")
+            ),
+            all(any(target_os = "linux", windows), feature = "ort-hip")
+        ))]
+        let size = (element_count * crate::tensor_bytes::F32_BYTES) as u64;
+        match memory {
+            TensorMemory::System(bytes) => {
+                let values = finite_f32_from_le_bytes(bytes)?;
+                if values.len() != element_count {
+                    return Err(G2gError::CapsMismatch);
+                }
+                Ok(InputValues::System(values))
+            }
+            #[cfg(all(
+                target_os = "linux",
+                any(feature = "ort-cuda-wgpu", feature = "ort-hip-wgpu")
+            ))]
+            TensorMemory::WgpuBuffer(buffer) => crate::ortinfer::wgpu_input::stage(
+                &mut self.gpu_inputs.wgpu_imports,
+                buffer,
+                size,
+                self.device_ordinal,
+            )
+            .map(InputValues::Device),
+            #[cfg(not(all(
+                target_os = "linux",
+                any(feature = "ort-cuda-wgpu", feature = "ort-hip-wgpu")
+            )))]
+            TensorMemory::WgpuBuffer(_) => Err(unsupported_memory("a wgpu buffer")),
+            #[cfg(all(any(target_os = "linux", windows), feature = "ort-hip"))]
+            TensorMemory::Hip(buffer) => self
+                .gpu_inputs
+                .hip_memory(buffer, size, self.device_ordinal)
+                .map(InputValues::Device),
+            #[cfg(not(all(any(target_os = "linux", windows), feature = "ort-hip")))]
+            TensorMemory::Hip(_) => Err(unsupported_memory("HIP memory")),
+        }
+    }
+
     fn run(&mut self, input: &NamedTensor) -> Result<Vec<ModelOutput>, G2gError> {
         if input.dtype != TensorDType::F32 {
             return Err(G2gError::CapsMismatch);
@@ -79,26 +191,41 @@ impl TensorSession {
             .iter()
             .map(|dim| i64::from(*dim))
             .collect();
-        let values = finite_f32_from_le_bytes(&input.data)?;
         let element_count = input
             .shape
             .dims()
             .iter()
             .try_fold(1usize, |count, dim| count.checked_mul(*dim as usize))
             .ok_or(G2gError::CapsMismatch)?;
-        if values.len() != element_count {
-            return Err(G2gError::CapsMismatch);
-        }
+        let values = self.input_values(&input.data, element_count)?;
         let rows = dims[0] as usize;
-        if !self.takes_one_row || rows <= 1 {
-            return self.run_shaped(dims, values);
-        }
-        let mut row_dims = dims;
-        row_dims[0] = 1;
-        let row_length = element_count / rows;
+        let mut run_dims = dims.clone();
+        let runs = if self.takes_one_row && rows > 1 {
+            run_dims[0] = 1;
+            rows
+        } else {
+            1
+        };
+        let run_length = element_count / runs;
         let mut stacked: Option<Vec<ModelOutput>> = None;
-        for row in values.chunks_exact(row_length) {
-            let outputs = self.run_shaped(row_dims.clone(), row.to_vec())?;
+        for run in 0..runs {
+            let outputs = match &values {
+                InputValues::System(values) => self.run_shaped(
+                    run_dims.clone(),
+                    values[run * run_length..(run + 1) * run_length].to_vec(),
+                )?,
+                #[cfg(any(
+                    all(
+                        target_os = "linux",
+                        any(feature = "ort-cuda-wgpu", feature = "ort-hip-wgpu")
+                    ),
+                    all(any(target_os = "linux", windows), feature = "ort-hip")
+                ))]
+                InputValues::Device((pointer, device)) => {
+                    let offset = (run * run_length * crate::tensor_bytes::F32_BYTES) as u64;
+                    self.run_device((pointer + offset, device.clone()), &run_dims)?
+                }
+            };
             stacked = Some(match stacked {
                 None => outputs,
                 Some(stacked) => stack_rows(stacked, outputs)?,
@@ -106,6 +233,19 @@ impl TensorSession {
         }
         stacked.ok_or(G2gError::CapsMismatch)
     }
+}
+
+#[cfg(not(all(
+    target_os = "linux",
+    any(feature = "ort-cuda-wgpu", feature = "ort-hip-wgpu"),
+    feature = "ort-hip"
+)))]
+fn unsupported_memory(memory: &str) -> G2gError {
+    g2g_core::g2g_error!(
+        g2g_core::log::Target::category("OrtTensorInference"),
+        "this build cannot hand a tensor in {memory} to onnx runtime"
+    );
+    G2gError::UnsupportedDomain
 }
 
 fn stack_rows(
@@ -146,7 +286,19 @@ impl OrtTensorInference {
     }
 
     pub fn load_model(&mut self, path: &str) -> Result<(), G2gError> {
-        self.model = Some(TensorSession::load(self.backend.session(path)?)?);
+        let model = TensorSession::load(self.backend.session(path)?)?;
+        #[cfg(any(
+            all(
+                target_os = "linux",
+                any(feature = "ort-cuda-wgpu", feature = "ort-hip-wgpu")
+            ),
+            all(any(target_os = "linux", windows), feature = "ort-hip")
+        ))]
+        let model = TensorSession {
+            device_ordinal: self.backend.device_ordinal(),
+            ..model
+        };
+        self.model = Some(model);
         self.model_path = Some(path.to_owned());
         Ok(())
     }
@@ -191,6 +343,10 @@ impl AsyncElement for OrtTensorInference {
 
     fn properties(&self) -> &'static [PropertySpec] {
         ORT_TENSOR_PROPS
+    }
+
+    fn output_domain_follows_input(&self) -> bool {
+        true
     }
 
     fn gpu_device(&self) -> Option<g2g_core::memory::GpuDevice> {

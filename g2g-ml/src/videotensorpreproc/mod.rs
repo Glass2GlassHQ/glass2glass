@@ -7,11 +7,17 @@ use core::pin::Pin;
 
 use crate::tensor_bytes::{attach_tensors, f32_le_bytes, RGB_CHANNELS, U8_FULL_SCALE};
 
+use g2g_core::memory::{DomainSet, MemoryDomainKind};
 use g2g_core::{
     AnalyticsMeta, AnalyticsNode, AsyncElement, Caps, CapsConstraint, CapsSet, ConfigureOutcome,
-    Dim, G2gError, NamedTensor, OutputSink, PipelinePacket, PropError, PropKind, PropValue,
-    PropertySpec, RawVideoFormat, TensorDType, TensorLayout, TensorShape,
+    Dim, G2gError, MemoryDomain, NamedTensor, OutputSink, PipelinePacket, PropError, PropKind,
+    PropValue, PropertySpec, RawVideoFormat, TensorDType, TensorLayout, TensorMemory, TensorShape,
 };
+
+#[cfg(feature = "hip")]
+mod hip_crop;
+#[cfg(feature = "wgpu")]
+mod wgpu_crop;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct PixelRegion {
@@ -81,6 +87,12 @@ impl PixelRegion {
 }
 
 #[derive(Debug, Clone, Copy)]
+struct CropRow {
+    region: PixelRegion,
+    content_width: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
 struct Picture {
     bytes_per_pixel: usize,
     width: usize,
@@ -102,6 +114,10 @@ pub struct VideoTensorPreproc {
     normalization: ChannelNormalization,
     tensor_name: String,
     picture: Option<Picture>,
+    #[cfg(feature = "wgpu")]
+    wgpu_crop: Option<wgpu_crop::WgpuCrop>,
+    #[cfg(feature = "hip")]
+    hip_crop: Option<hip_crop::HipCrop>,
 }
 
 impl Default for VideoTensorPreproc {
@@ -123,6 +139,10 @@ impl VideoTensorPreproc {
             },
             tensor_name: String::new(),
             picture: None,
+            #[cfg(feature = "wgpu")]
+            wgpu_crop: None,
+            #[cfg(feature = "hip")]
+            hip_crop: None,
         }
     }
 
@@ -164,51 +184,131 @@ impl VideoTensorPreproc {
         }
     }
 
-    fn tensor(
-        &self,
-        pixels: &[u8],
-        picture: Picture,
-        regions: &[PixelRegion],
-        row_nodes: Vec<usize>,
-    ) -> Result<NamedTensor, G2gError> {
+    // keep-aspect scales a crop to the tensor height and pads the rest of the row
+    fn crop_rows(&self, regions: &[PixelRegion]) -> Result<Vec<CropRow>, G2gError> {
         let (tensor_width, tensor_height) = self.tensor_size()?;
-        let plane = tensor_width * tensor_height;
-        let mut values = vec![0f32; regions.len() * RGB_CHANNELS * plane];
-        for (region, row) in regions
+        let content_width = |region: &PixelRegion| {
+            if !self.keep_aspect {
+                return tensor_width;
+            }
+            let aspect_width = tensor_height as f32 * region.width / region.height;
+            (aspect_width.round() as usize).clamp(1, tensor_width)
+        };
+        Ok(regions
             .iter()
-            .zip(values.chunks_exact_mut(RGB_CHANNELS * plane))
-        {
-            let content_width = if self.keep_aspect {
-                let aspect_width = tensor_height as f32 * region.width / region.height;
-                (aspect_width.round() as usize).clamp(1, tensor_width)
-            } else {
-                tensor_width
-            };
-            sample_region(
-                pixels,
-                picture,
-                region,
-                (content_width, tensor_width, tensor_height),
-                &self.normalization,
-                row,
-            );
-        }
-        let rows = u32::try_from(regions.len()).map_err(|_| G2gError::CapsMismatch)?;
-        let shape = TensorShape::from_slice(&[
+            .map(|region| CropRow {
+                region: *region,
+                content_width: content_width(region),
+            })
+            .collect())
+    }
+
+    fn tensor_shape(&self, rows: usize) -> Result<TensorShape, G2gError> {
+        let (tensor_width, tensor_height) = self.tensor_size()?;
+        let rows = u32::try_from(rows).map_err(|_| G2gError::CapsMismatch)?;
+        TensorShape::from_slice(&[
             rows,
             RGB_CHANNELS as u32,
             tensor_height as u32,
             tensor_width as u32,
         ])
-        .ok_or(G2gError::CapsMismatch)?;
-        Ok(NamedTensor {
-            name: self.tensor_name.clone(),
-            dtype: TensorDType::F32,
-            shape,
-            layout: TensorLayout::Nchw,
-            data: f32_le_bytes(values.into_iter()),
-            row_nodes,
-        })
+        .ok_or(G2gError::CapsMismatch)
+    }
+
+    fn system_values(
+        &self,
+        pixels: &[u8],
+        picture: Picture,
+        rows: &[CropRow],
+    ) -> Result<Vec<u8>, G2gError> {
+        if pixels.len() < picture.width * picture.height * picture.bytes_per_pixel {
+            return Err(G2gError::CapsMismatch);
+        }
+        let (tensor_width, tensor_height) = self.tensor_size()?;
+        let plane = tensor_width * tensor_height;
+        let mut values = vec![0f32; rows.len() * RGB_CHANNELS * plane];
+        for (row, tensor_row) in rows
+            .iter()
+            .zip(values.chunks_exact_mut(RGB_CHANNELS * plane))
+        {
+            sample_region(
+                pixels,
+                picture,
+                row,
+                (tensor_width, tensor_height),
+                &self.normalization,
+                tensor_row,
+            );
+        }
+        Ok(f32_le_bytes(values.into_iter()))
+    }
+
+    #[cfg(feature = "wgpu")]
+    fn crop_on_wgpu(
+        &mut self,
+        texture: &g2g_core::OwnedWgpuTexture,
+        picture: Picture,
+        rows: &[CropRow],
+    ) -> Result<g2g_core::OwnedWgpuBuffer, G2gError> {
+        let category = g2g_core::log::short_type_name::<Self>();
+        let Some(owner) = texture
+            .keep_alive()
+            .as_any()
+            .downcast_ref::<g2g_plugins::gpu::WgpuTextureKeepAlive>()
+        else {
+            g2g_core::g2g_error!(
+                g2g_core::log::Target::category(category),
+                "crops RGBA wgpu textures, so put wgpucolorconvert in front of a decoder's NV12 texture"
+            );
+            return Err(G2gError::UnsupportedDomain);
+        };
+        let source = owner.texture();
+        let fits = source.format() == ::wgpu::TextureFormat::Rgba8Unorm
+            && source.width() as usize == picture.width
+            && source.height() as usize == picture.height;
+        if !fits {
+            g2g_core::g2g_error!(
+                g2g_core::log::Target::category(category),
+                "the texture is {:?} at {}x{}, not Rgba8Unorm at the caps' {}x{}",
+                source.format(),
+                source.width(),
+                source.height(),
+                picture.width,
+                picture.height
+            );
+            return Err(G2gError::CapsMismatch);
+        }
+        let tensor_size = self.tensor_size()?;
+        self.wgpu_crop
+            .get_or_insert_with(|| wgpu_crop::WgpuCrop::new(owner.device(), owner.queue()))
+            .crop(source, rows, tensor_size, &self.normalization)
+    }
+
+    fn crop(
+        &mut self,
+        domain: &MemoryDomain,
+        picture: Picture,
+        rows: &[CropRow],
+    ) -> Result<TensorMemory, G2gError> {
+        match domain {
+            #[cfg(feature = "wgpu")]
+            MemoryDomain::WgpuTexture(texture) => self
+                .crop_on_wgpu(texture, picture, rows)
+                .map(TensorMemory::WgpuBuffer),
+            #[cfg(feature = "hip")]
+            MemoryDomain::Hip(buffer) => {
+                let tensor_size = self.tensor_size()?;
+                hip_crop::HipCrop::on_device_of(&mut self.hip_crop, buffer)?
+                    .crop(buffer, picture, rows, tensor_size, &self.normalization)
+                    .map(TensorMemory::Hip)
+            }
+            _ => {
+                let pixels =
+                    domain.require_system_slice(g2g_core::log::short_type_name::<Self>())?;
+                self.system_values(pixels, picture, rows)
+                    .map(TensorMemory::System)
+            }
+        }
     }
 }
 
@@ -245,12 +345,15 @@ fn label_regions(
 fn sample_region(
     pixels: &[u8],
     picture: Picture,
-    region: &PixelRegion,
-    (content_width, tensor_width, tensor_height): (usize, usize, usize),
+    CropRow {
+        region,
+        content_width,
+    }: &CropRow,
+    (tensor_width, tensor_height): (usize, usize),
     normalization: &ChannelNormalization,
     row: &mut [f32],
 ) {
-    let plane = tensor_width * tensor_height;
+    let (content_width, plane) = (*content_width, tensor_width * tensor_height);
     let turn = region.angle_sin_cos();
     for y in 0..tensor_height {
         let v = (y as f32 + 0.5) / tensor_height as f32;
@@ -369,6 +472,19 @@ impl AsyncElement for VideoTensorPreproc {
         PREPROC_PROPS
     }
 
+    fn input_domains(&self) -> DomainSet {
+        let domains = DomainSet::only(MemoryDomainKind::System);
+        #[cfg(feature = "wgpu")]
+        let domains = domains.with(MemoryDomainKind::WgpuTexture);
+        #[cfg(feature = "hip")]
+        let domains = domains.with(MemoryDomainKind::Hip);
+        domains
+    }
+
+    fn output_domain_follows_input(&self) -> bool {
+        true
+    }
+
     fn set_property(&mut self, name: &str, value: PropValue) -> Result<(), PropError> {
         match name {
             "width" | "height" => {
@@ -433,33 +549,30 @@ impl AsyncElement for VideoTensorPreproc {
             match packet {
                 PipelinePacket::DataFrame(mut frame) => {
                     let picture = self.picture.ok_or(G2gError::NotConfigured)?;
-                    let pixels = frame
-                        .domain
-                        .require_system_slice(g2g_core::log::short_type_name::<Self>())?;
-                    if pixels.len() < picture.width * picture.height * picture.bytes_per_pixel {
-                        return Err(G2gError::CapsMismatch);
-                    }
-                    let tensor = match self.label {
-                        None => self.tensor(
-                            pixels,
-                            picture,
-                            &[PixelRegion::whole_picture(
+                    let (regions, row_nodes) = match (self.label, frame.meta.get::<AnalyticsMeta>())
+                    {
+                        (None, _) => (
+                            vec![PixelRegion::whole_picture(
                                 picture.width as f32,
                                 picture.height as f32,
                             )],
                             Vec::new(),
-                        )?,
-                        Some(label) => {
-                            let (regions, row_nodes) = match frame.meta.get::<AnalyticsMeta>() {
-                                Some(analytics) => label_regions(analytics, label, picture),
-                                None => (Vec::new(), Vec::new()),
-                            };
-                            if regions.is_empty() {
-                                out.push(PipelinePacket::DataFrame(frame)).await?;
-                                return Ok(());
-                            }
-                            self.tensor(pixels, picture, &regions, row_nodes)?
-                        }
+                        ),
+                        (Some(label), Some(analytics)) => label_regions(analytics, label, picture),
+                        (Some(_), None) => (Vec::new(), Vec::new()),
+                    };
+                    if regions.is_empty() {
+                        out.push(PipelinePacket::DataFrame(frame)).await?;
+                        return Ok(());
+                    }
+                    let rows = self.crop_rows(&regions)?;
+                    let tensor = NamedTensor {
+                        name: self.tensor_name.clone(),
+                        dtype: TensorDType::F32,
+                        shape: self.tensor_shape(rows.len())?,
+                        layout: TensorLayout::Nchw,
+                        data: self.crop(&frame.domain, picture, &rows)?,
+                        row_nodes,
                     };
                     attach_tensors(&mut frame.meta, [tensor]);
                     out.push(PipelinePacket::DataFrame(frame)).await?;
@@ -599,8 +712,10 @@ mod tests {
             .get::<g2g_core::TensorMeta>()
             .and_then(|tensors| tensors.get(name))
             .expect("tensor attached");
-        let values = tensor
-            .data
+        let TensorMemory::System(bytes) = &tensor.data else {
+            panic!("the CPU path leaves the tensor in system memory");
+        };
+        let values = bytes
             .as_chunks::<4>()
             .0
             .iter()

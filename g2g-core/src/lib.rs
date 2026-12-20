@@ -240,8 +240,8 @@ pub use meta::{
     Chromaticity, Classification, DecodedBlob, FrameMeta, Hdr10PlusMeta, HdrStaticMeta, Keypoint,
     Mask, MasteringDisplay, NamedTensor, ObjectDetection, OrientedDetection,
     OverlayCompositionMeta, OverlayPlacement, OverlayRectangle, Pose, Propagation, RecognizedText,
-    Relation, RelationKind, Roi, Segmentation, TensorMeta, TimecodeMeta, Tracking, Transform,
-    WallClockMeta, BLOB_DECODERS, CARRIES_DETECTIONS,
+    Relation, RelationKind, Roi, Segmentation, TensorMemory, TensorMeta, TimecodeMeta, Tracking,
+    Transform, WallClockMeta, BLOB_DECODERS, CARRIES_DETECTIONS,
 };
 #[cfg(feature = "alloc")]
 pub use property::{

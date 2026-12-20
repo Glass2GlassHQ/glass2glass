@@ -209,7 +209,11 @@ impl CraftDecoder {
         if wrong_input {
             return Err(G2gError::CapsMismatch);
         }
-        let values = finite_f32_from_le_bytes(&tensor.data)?;
+        let values = finite_f32_from_le_bytes(
+            tensor
+                .data
+                .system_bytes(g2g_core::log::short_type_name::<Self>())?,
+        )?;
         let scores = values.as_chunks::<SCORE_CHANNELS>().0;
         if scores.len() != rows * width * height {
             return Err(G2gError::CapsMismatch);
@@ -446,6 +450,10 @@ impl AsyncElement for CraftDecoder {
         CRAFT_PROPS
     }
 
+    fn output_domain_follows_input(&self) -> bool {
+        true
+    }
+
     fn set_property(&mut self, name: &str, value: PropValue) -> Result<(), PropError> {
         let threshold = |value: PropValue| {
             let threshold = value.as_double().ok_or(PropError::Type)?;
@@ -565,7 +573,7 @@ impl g2g_core::PadTemplates for CraftDecoder {
 mod tests {
     use super::*;
     use crate::tensor_bytes::f32_le_bytes;
-    use g2g_core::{TensorLayout, TensorShape};
+    use g2g_core::{TensorLayout, TensorMemory, TensorShape};
 
     const MAP_WIDTH: usize = 64;
     const MAP_HEIGHT: usize = 32;
@@ -586,7 +594,7 @@ mod tests {
             dtype: TensorDType::F32,
             shape: TensorShape::from_slice(&[1, MAP_HEIGHT as u32, MAP_WIDTH as u32, 2]).unwrap(),
             layout: TensorLayout::Nchw,
-            data: f32_le_bytes(values.into_iter()),
+            data: TensorMemory::System(f32_le_bytes(values.into_iter())),
             row_nodes: Vec::new(),
         }
     }
@@ -617,10 +625,13 @@ mod tests {
 
     fn per_region(tensor: NamedTensor, row_nodes: Vec<usize>) -> NamedTensor {
         let rows = row_nodes.len();
+        let TensorMemory::System(bytes) = &tensor.data else {
+            panic!("test tensors are in system memory");
+        };
         NamedTensor {
             shape: TensorShape::from_slice(&[rows as u32, MAP_HEIGHT as u32, MAP_WIDTH as u32, 2])
                 .unwrap(),
-            data: tensor.data.repeat(rows),
+            data: TensorMemory::System(bytes.repeat(rows)),
             row_nodes,
             ..tensor
         }

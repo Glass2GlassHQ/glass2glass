@@ -569,12 +569,12 @@ struct ImportGpu {
 }
 
 #[derive(Debug, Default)]
-struct TensorPool {
+pub(crate) struct TensorPool {
     slots: std::sync::Mutex<Vec<Arc<WgpuBufferOwner>>>,
 }
 
 impl TensorPool {
-    fn acquire(
+    pub(crate) fn acquire(
         &self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -582,11 +582,18 @@ impl TensorPool {
         len: usize,
     ) -> Result<Arc<WgpuBufferOwner>, G2gError> {
         let mut slots = self.slots.lock().expect("tensor pool lock poisoned");
-        if let Some(unheld) = slots.iter().find(|slot| Arc::strong_count(slot) == 1) {
-            return Ok(unheld.clone());
+        let unheld = |slot: &Arc<WgpuBufferOwner>| Arc::strong_count(slot) == 1;
+        if let Some(fits) = slots
+            .iter()
+            .find(|slot| unheld(slot) && slot.buffer().size() >= len as u64)
+        {
+            return Ok(fits.clone());
         }
         let slot = Arc::new(new_tensor_slot(device, queue, len)?.with_staging(staging.clone()));
-        slots.push(slot.clone());
+        match slots.iter().position(unheld) {
+            Some(too_small) => slots[too_small] = slot.clone(),
+            None => slots.push(slot.clone()),
+        }
         Ok(slot)
     }
 }

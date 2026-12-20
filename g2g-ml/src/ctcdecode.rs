@@ -285,7 +285,11 @@ impl CtcTextDecoder {
         {
             return Err(G2gError::CapsMismatch);
         }
-        let scores = finite_f32_from_le_bytes(&tensor.data)?;
+        let scores = finite_f32_from_le_bytes(
+            tensor
+                .data
+                .system_bytes(g2g_core::log::short_type_name::<Self>())?,
+        )?;
         let row_length = grid.steps * grid.classes;
         if row_length == 0 || scores.len() != grid.rows * row_length {
             return Err(G2gError::CapsMismatch);
@@ -327,6 +331,10 @@ impl AsyncElement for CtcTextDecoder {
 
     fn properties(&self) -> &'static [PropertySpec] {
         CTC_PROPS
+    }
+
+    fn output_domain_follows_input(&self) -> bool {
+        true
     }
 
     fn set_property(&mut self, name: &str, value: PropValue) -> Result<(), PropError> {
@@ -479,7 +487,7 @@ impl g2g_core::PadTemplates for CtcTextDecoder {
 mod tests {
     use super::*;
     use crate::tensor_bytes::f32_le_bytes;
-    use g2g_core::{BBox, ObjectDetection, TensorLayout, TensorShape};
+    use g2g_core::{BBox, ObjectDetection, TensorLayout, TensorMemory, TensorShape};
 
     // one-hot probability rows, the chosen class at 0.9
     fn scores(classes: usize, picks: &[usize]) -> Vec<f32> {
@@ -513,7 +521,7 @@ mod tests {
             dtype: TensorDType::F32,
             shape: TensorShape::from_slice(&[rows, steps, classes]).unwrap(),
             layout: TensorLayout::Nchw,
-            data: f32_le_bytes(values.into_iter()),
+            data: TensorMemory::System(f32_le_bytes(values.into_iter())),
             row_nodes,
         }
     }

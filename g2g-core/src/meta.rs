@@ -1053,21 +1053,44 @@ mod on {
         }
     }
 
+    #[derive(Debug, Clone)]
+    pub enum TensorMemory {
+        System(Vec<u8>),
+        WgpuBuffer(crate::memory::OwnedWgpuBuffer),
+        Hip(crate::memory::OwnedHipBuffer),
+    }
+
+    impl TensorMemory {
+        pub fn system_bytes(&self, category: &'static str) -> Result<&[u8], crate::G2gError> {
+            match self {
+                TensorMemory::System(bytes) => Ok(bytes),
+                TensorMemory::WgpuBuffer(_) | TensorMemory::Hip(_) => {
+                    crate::g2g_error!(
+                        crate::log::Target::category(category),
+                        "reads tensor values on the CPU but the tensor is on the GPU, so run a GPU-reading stage on it"
+                    );
+                    Err(crate::G2gError::UnsupportedDomain)
+                }
+            }
+        }
+    }
+
     /// One inference output riding along with the frame it was computed from.
     ///
     /// Carries what a `Caps::Tensor` link would have carried, since it stands in
-    /// for exactly that: the descriptor plus the raw little-endian bytes. `name`
+    /// for exactly that: the descriptor plus the little-endian values, in system
+    /// memory or left on the GPU that computed them. `name`
     /// says which stage produced it, so a frame can hold the outputs of several
     /// models at once; it comes from the producing element's configuration, not
     /// from anything read out of a model file, so every inference backend tags
     /// its output the same way. Empty is the ordinary single-model case.
-    #[derive(Debug, Clone, PartialEq)]
+    #[derive(Debug, Clone)]
     pub struct NamedTensor {
         pub name: String,
         pub dtype: crate::caps::TensorDType,
         pub shape: crate::caps::TensorShape,
         pub layout: crate::caps::TensorLayout,
-        pub data: Vec<u8>,
+        pub data: TensorMemory,
         // one `AnalyticsMeta` node index per batch row, empty for a whole-frame tensor
         pub row_nodes: Vec<usize>,
     }
@@ -1080,7 +1103,7 @@ mod on {
     /// Holds every tensor on the frame, since a [`FrameMetaSet`] keys by concrete
     /// type and would otherwise let a second model's output replace the first.
     /// These are not detections; those are the post-processor's [`AnalyticsMeta`].
-    #[derive(Debug, Default, Clone, PartialEq)]
+    #[derive(Debug, Default, Clone)]
     pub struct TensorMeta(Vec<NamedTensor>);
 
     impl TensorMeta {

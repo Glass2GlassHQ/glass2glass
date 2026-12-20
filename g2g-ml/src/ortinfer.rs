@@ -72,13 +72,14 @@ pub struct OrtModel {
     input_name: String,
     output_names: Vec<String>,
     geometry: ModelGeometry,
-    #[cfg(all(
-        target_os = "linux",
-        any(feature = "ort-cuda-wgpu", feature = "ort-hip-wgpu")
+    #[cfg(any(
+        all(
+            target_os = "linux",
+            any(feature = "ort-cuda-wgpu", feature = "ort-hip-wgpu")
+        ),
+        all(any(target_os = "linux", windows), feature = "ort-hip")
     ))]
-    wgpu_imports: wgpu_input::WgpuTensorImports,
-    #[cfg(all(any(target_os = "linux", windows), feature = "ort-hip"))]
-    hip_device: Option<std::sync::Arc<g2g_plugins::hip::HipDevice>>,
+    gpu_inputs: GpuTensorInputs,
     #[cfg(all(windows, feature = "ort-winml-wgpu"))]
     d3d12_imports: d3d12_input::D3d12TensorImports,
     #[cfg(all(windows, feature = "ort-winml-wgpu"))]
@@ -306,7 +307,7 @@ impl Default for OrtBackend {
 const DEFAULT_DEVICE_ORDINAL: i32 = 0;
 
 impl OrtBackend {
-    fn device_ordinal(&self) -> i32 {
+    pub(crate) fn device_ordinal(&self) -> i32 {
         self.device_id.unwrap_or(DEFAULT_DEVICE_ORDINAL)
     }
 
@@ -636,13 +637,14 @@ impl OrtModel {
                 output_tensor_count: output_names.len(),
             },
             output_names,
-            #[cfg(all(
-                target_os = "linux",
-                any(feature = "ort-cuda-wgpu", feature = "ort-hip-wgpu")
+            #[cfg(any(
+                all(
+                    target_os = "linux",
+                    any(feature = "ort-cuda-wgpu", feature = "ort-hip-wgpu")
+                ),
+                all(any(target_os = "linux", windows), feature = "ort-hip")
             ))]
-            wgpu_imports: Default::default(),
-            #[cfg(all(any(target_os = "linux", windows), feature = "ort-hip"))]
-            hip_device: None,
+            gpu_inputs: Default::default(),
             #[cfg(all(windows, feature = "ort-winml-wgpu"))]
             d3d12_imports: Default::default(),
             #[cfg(all(windows, feature = "ort-winml-wgpu"))]
@@ -710,9 +712,13 @@ impl LoadedModel for OrtModel {
         tensor: &g2g_core::memory::OwnedWgpuBuffer,
     ) -> Result<Vec<ModelOutput>, G2gError> {
         let len = self.f32_input_len();
-        let (device_pointer, memory_device) =
-            wgpu_input::stage(&mut self.wgpu_imports, tensor, len, self.device_ordinal)?;
-        self.run_device_f32(device_pointer, memory_device)
+        let memory = wgpu_input::stage(
+            &mut self.gpu_inputs.wgpu_imports,
+            tensor,
+            len,
+            self.device_ordinal,
+        )?;
+        self.run_device_f32(memory)
     }
 
     #[cfg(all(windows, feature = "ort-winml-wgpu"))]
@@ -755,21 +761,67 @@ impl LoadedModel for OrtModel {
         &mut self,
         tensor: &g2g_core::memory::OwnedHipBuffer,
     ) -> Result<Vec<ModelOutput>, G2gError> {
-        use g2g_plugins::hip::HipDevice;
         let (width, height) = (self.geometry.width, self.geometry.height);
         let tight =
             g2g_core::meta::PlaneLayout::tight(g2g_core::RawVideoFormat::RgbpF32, width, height)
                 .ok_or(G2gError::CapsMismatch)?;
-        let padded = tensor.plane_layout().is_some_and(|layout| *layout != tight);
-        if padded || (tensor.len as u64) < self.f32_input_len() {
+        if tensor.plane_layout().is_some_and(|layout| *layout != tight) {
             return Err(G2gError::CapsMismatch);
         }
-        if tensor.device_ordinal != self.device_ordinal {
+        let len = self.f32_input_len();
+        let memory = self
+            .gpu_inputs
+            .hip_memory(tensor, len, self.device_ordinal)?;
+        self.run_device_f32(memory)
+    }
+}
+
+// a tensor's device pointer and the runtime that allocated it
+#[cfg(any(
+    all(
+        target_os = "linux",
+        any(feature = "ort-cuda-wgpu", feature = "ort-hip-wgpu")
+    ),
+    all(any(target_os = "linux", windows), feature = "ort-hip")
+))]
+pub(crate) type DeviceMemory = (u64, ::ort::memory::AllocationDevice<'static>);
+
+#[cfg(any(
+    all(
+        target_os = "linux",
+        any(feature = "ort-cuda-wgpu", feature = "ort-hip-wgpu")
+    ),
+    all(any(target_os = "linux", windows), feature = "ort-hip")
+))]
+#[derive(Debug, Default)]
+pub(crate) struct GpuTensorInputs {
+    #[cfg(all(
+        target_os = "linux",
+        any(feature = "ort-cuda-wgpu", feature = "ort-hip-wgpu")
+    ))]
+    pub(crate) wgpu_imports: wgpu_input::WgpuTensorImports,
+    #[cfg(all(any(target_os = "linux", windows), feature = "ort-hip"))]
+    hip_device: Option<std::sync::Arc<g2g_plugins::hip::HipDevice>>,
+}
+
+#[cfg(all(any(target_os = "linux", windows), feature = "ort-hip"))]
+impl GpuTensorInputs {
+    pub(crate) fn hip_memory(
+        &mut self,
+        tensor: &g2g_core::memory::OwnedHipBuffer,
+        size: u64,
+        device_ordinal: i32,
+    ) -> Result<DeviceMemory, G2gError> {
+        use g2g_plugins::hip::HipDevice;
+        if (tensor.len as u64) < size {
+            return Err(G2gError::CapsMismatch);
+        }
+        if tensor.device_ordinal != device_ordinal {
             g2g_core::g2g_error!(
                 g2g_core::log::Target::category("OrtInference"),
                 "the tensor is on HIP device {}, but onnx runtime runs on device {}",
                 tensor.device_ordinal,
-                self.device_ordinal
+                device_ordinal
             );
             return Err(G2gError::UnsupportedDomain);
         }
@@ -787,8 +839,39 @@ impl LoadedModel for OrtModel {
             GpuVendor::Amd => ::ort::memory::AllocationDevice::HIP,
             GpuVendor::Nvidia => ::ort::memory::AllocationDevice::CUDA,
         };
-        self.run_device_f32(tensor.device_pointer, memory_device)
+        Ok((tensor.device_pointer, memory_device))
     }
+}
+
+#[cfg(any(
+    all(
+        target_os = "linux",
+        any(feature = "ort-cuda-wgpu", feature = "ort-hip-wgpu")
+    ),
+    all(any(target_os = "linux", windows), feature = "ort-hip")
+))]
+pub(crate) fn device_f32_input(
+    (device_pointer, memory_device): DeviceMemory,
+    device_ordinal: i32,
+    shape: &[i64],
+) -> Result<::ort::value::TensorRefMut<'static, f32>, G2gError> {
+    let memory = ::ort::memory::MemoryInfo::new(
+        memory_device,
+        device_ordinal,
+        ::ort::memory::AllocatorType::Device,
+        ::ort::memory::MemoryType::Default,
+    )
+    .map_err(ort_err)?;
+    // SAFETY: the caller hands over a pointer to every f32 of `shape` on the provider's
+    // device, which stays allocated while the returned tensor is used.
+    unsafe {
+        ::ort::value::TensorRefMut::<f32>::from_raw(
+            memory,
+            device_pointer as *mut core::ffi::c_void,
+            ::ort::value::Shape::new(shape.iter().copied()),
+        )
+    }
+    .map_err(ort_err)
 }
 
 #[cfg(any(
@@ -801,29 +884,9 @@ impl OrtModel {
         3 * u64::from(width) * u64::from(height) * core::mem::size_of::<f32>() as u64
     }
 
-    fn run_device_f32(
-        &mut self,
-        device_pointer: u64,
-        memory_device: ::ort::memory::AllocationDevice<'static>,
-    ) -> Result<Vec<ModelOutput>, G2gError> {
+    fn run_device_f32(&mut self, memory: DeviceMemory) -> Result<Vec<ModelOutput>, G2gError> {
         let (w, h) = (self.geometry.width as i64, self.geometry.height as i64);
-        let memory = ::ort::memory::MemoryInfo::new(
-            memory_device,
-            self.device_ordinal,
-            ::ort::memory::AllocatorType::Device,
-            ::ort::memory::MemoryType::Default,
-        )
-        .map_err(ort_err)?;
-        // SAFETY: the caller hands over a pointer to `f32_input_len` bytes of finished
-        // tensor on the provider's device, which stays allocated for this call.
-        let input = unsafe {
-            ::ort::value::TensorRefMut::<f32>::from_raw(
-                memory,
-                device_pointer as *mut core::ffi::c_void,
-                ::ort::value::Shape::new([1i64, 3, h, w]),
-            )
-        }
-        .map_err(ort_err)?;
+        let input = device_f32_input(memory, self.device_ordinal, &[1, 3, h, w])?;
         let name = self.input_name.clone();
         self.run(::ort::inputs![name => input])
     }
@@ -999,7 +1062,7 @@ fn windows_ml_device(
     target_os = "linux",
     any(feature = "ort-cuda-wgpu", feature = "ort-hip-wgpu")
 ))]
-mod wgpu_input {
+pub(crate) mod wgpu_input {
     use ::ort::memory::AllocationDevice;
     use g2g_core::log::Target;
     use g2g_core::memory::OwnedWgpuBuffer;
@@ -1048,7 +1111,7 @@ mod wgpu_input {
     }
 
     #[derive(Debug, Default)]
-    pub(super) struct WgpuTensorImports {
+    pub(crate) struct WgpuTensorImports {
         copy_target: Option<CopyTarget>,
         pooled: Vec<(Weak<OwnedFd>, ImportedBuffer)>,
     }
@@ -1161,12 +1224,12 @@ mod wgpu_input {
     }
 
     // returns the device pointer of `size` bytes of `tensor` in memory the GPU runtime maps
-    pub(super) fn stage(
+    pub(crate) fn stage(
         imports: &mut WgpuTensorImports,
         tensor: &OwnedWgpuBuffer,
         size: u64,
         device_ordinal: i32,
-    ) -> Result<(u64, AllocationDevice<'static>), G2gError> {
+    ) -> Result<super::DeviceMemory, G2gError> {
         if (tensor.len as u64) < size {
             return Err(G2gError::CapsMismatch);
         }

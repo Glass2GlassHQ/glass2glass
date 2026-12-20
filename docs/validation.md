@@ -156,6 +156,12 @@ ORT_LIB_LOCATION=/usr/lib64 ORT_PREFER_DYNAMIC_LINK=1 \
   ORT_MIGRAPHX_MODEL_CACHE_PATH=~/.cache/g2g-migraphx \
   cargo test -p g2g-ml --features ort-hip,migraphx,launch --test m2106_hip_ortinfer
 
+# videotensorpreproc cropping a wgpu texture or HIP memory on the GPU, checked
+# against its CPU crop, and orttensorinfer reading the crops in place.
+cargo test -p g2g-ml --features analytics,ort-cuda-wgpu --test videotensorpreproc_gpu
+LD_LIBRARY_PATH=<dir with libcudnn.so.9> \
+  cargo test -p g2g-ml --features analytics,ort-hip,cuda --test videotensorpreproc_gpu
+
 # Windows ML on Windows 11 24H2. Unpack the Microsoft.Windows.AI.MachineLearning
 # NuGet package and copy its runtimes\win-x64\native DLLs next to the test
 # executables. The catalog downloads each provider the host lists on first use.

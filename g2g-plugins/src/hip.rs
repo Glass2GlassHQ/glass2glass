@@ -593,14 +593,14 @@ impl Drop for HipMemory {
 }
 
 #[derive(Debug)]
-pub(crate) struct HipMemoryPool {
+pub struct HipMemoryPool {
     device: Arc<HipDevice>,
     size: usize,
     free: FreeList,
 }
 
 impl HipMemoryPool {
-    pub(crate) fn new(device: &Arc<HipDevice>, size: usize) -> Self {
+    pub fn new(device: &Arc<HipDevice>, size: usize) -> Self {
         Self {
             device: Arc::clone(device),
             size,
@@ -608,11 +608,11 @@ impl HipMemoryPool {
         }
     }
 
-    pub(crate) fn size(&self) -> usize {
+    pub fn size(&self) -> usize {
         self.size
     }
 
-    pub(crate) fn acquire(&self) -> Result<HipMemory, G2gError> {
+    pub fn acquire(&self) -> Result<HipMemory, G2gError> {
         let recycled = self
             .free
             .lock()

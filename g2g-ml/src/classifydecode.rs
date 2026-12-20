@@ -114,7 +114,11 @@ impl ClassifierDecoder {
         if wrong_input {
             return Err(G2gError::CapsMismatch);
         }
-        let scores = finite_f32_from_le_bytes(&tensor.data)?;
+        let scores = finite_f32_from_le_bytes(
+            tensor
+                .data
+                .system_bytes(g2g_core::log::short_type_name::<Self>())?,
+        )?;
         if scores.len() != rows * classes {
             return Err(G2gError::CapsMismatch);
         }
@@ -180,6 +184,10 @@ impl AsyncElement for ClassifierDecoder {
 
     fn properties(&self) -> &'static [PropertySpec] {
         CLASSIFIER_PROPS
+    }
+
+    fn output_domain_follows_input(&self) -> bool {
+        true
     }
 
     fn set_property(&mut self, name: &str, value: PropValue) -> Result<(), PropError> {
@@ -299,7 +307,7 @@ impl g2g_core::PadTemplates for ClassifierDecoder {
 mod tests {
     use super::*;
     use crate::tensor_bytes::f32_le_bytes;
-    use g2g_core::{BBox, ObjectDetection, TensorLayout, TensorShape};
+    use g2g_core::{BBox, ObjectDetection, TensorLayout, TensorMemory, TensorShape};
 
     fn score_tensor(rows: u32, classes: u32, values: &[f32], row_nodes: Vec<usize>) -> NamedTensor {
         NamedTensor {
@@ -307,7 +315,7 @@ mod tests {
             dtype: TensorDType::F32,
             shape: TensorShape::from_slice(&[rows, classes]).unwrap(),
             layout: TensorLayout::Nchw,
-            data: f32_le_bytes(values.iter().copied()),
+            data: TensorMemory::System(f32_le_bytes(values.iter().copied())),
             row_nodes,
         }
     }

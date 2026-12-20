@@ -10,7 +10,7 @@ use g2g_core::frame::Frame;
 use g2g_core::memory::{MemoryDomain, SystemSlice};
 use g2g_core::{
     AsyncElement, Caps, FrameTiming, G2gError, NamedTensor, OutputSink, PipelinePacket,
-    PushOutcome, TensorDType, TensorLayout, TensorMeta, TensorShape,
+    PushOutcome, TensorDType, TensorLayout, TensorMemory, TensorMeta, TensorShape,
 };
 use g2g_ml::orttensorinfer::OrtTensorInference;
 use g2g_ml::tensor_bytes::f32_le_bytes;
@@ -74,7 +74,7 @@ fn crops(dims: [u32; 4], row_nodes: Vec<usize>) -> (NamedTensor, Vec<f32>) {
         dtype: TensorDType::F32,
         shape: TensorShape::from_slice(&dims).unwrap(),
         layout: TensorLayout::Nchw,
-        data: f32_le_bytes(values.iter().copied()),
+        data: TensorMemory::System(f32_le_bytes(values.iter().copied())),
         row_nodes,
     };
     (tensor, values)
@@ -96,8 +96,10 @@ fn output(frame: &Frame, name: &str) -> (Vec<u32>, Vec<f32>, Vec<usize>) {
         .get::<TensorMeta>()
         .and_then(|tensors| tensors.get(name))
         .expect("output attached");
-    let values = tensor
-        .data
+    let TensorMemory::System(bytes) = &tensor.data else {
+        panic!("onnx runtime outputs are in system memory");
+    };
+    let values = bytes
         .as_chunks::<4>()
         .0
         .iter()

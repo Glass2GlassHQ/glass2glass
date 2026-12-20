@@ -107,7 +107,7 @@ pub(crate) fn named_outputs(
                 dtype: output.dtype,
                 shape: TensorShape::from_slice(&output.dims).ok_or(G2gError::CapsMismatch)?,
                 layout: TensorLayout::Nchw,
-                data: output.data.into_vec(),
+                data: g2g_core::TensorMemory::System(output.data.into_vec()),
                 row_nodes: row_nodes.to_vec(),
             })
         })

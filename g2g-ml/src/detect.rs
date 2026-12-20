@@ -418,20 +418,26 @@ impl DetectionPostprocess {
             anchors,
             scores: Self::tensor_words(
                 scores.dtype,
-                &scores.data,
+                scores
+                    .data
+                    .system_bytes(g2g_core::log::short_type_name::<Self>())?,
                 score_columns as usize,
                 anchors,
             )?,
             score_columns: score_columns as usize,
             box_offsets: Self::tensor_words(
                 box_offsets.dtype,
-                &box_offsets.data,
+                box_offsets
+                    .data
+                    .system_bytes(g2g_core::log::short_type_name::<Self>())?,
                 BOX_CHANNELS,
                 anchors,
             )?,
             anchor_boxes: Self::tensor_words(
                 anchor_boxes.dtype,
-                &anchor_boxes.data,
+                anchor_boxes
+                    .data
+                    .system_bytes(g2g_core::log::short_type_name::<Self>())?,
                 BOX_CHANNELS,
                 anchors,
             )?,
@@ -928,9 +934,15 @@ impl AsyncElement for DetectionPostprocess {
                         .ok_or(G2gError::CapsMismatch)?;
                         let (channels, anchors) = Self::parse_dims(self.head, tensor.shape.dims())
                             .ok_or(G2gError::CapsMismatch)?;
-                        let values =
-                            Self::tensor_words(tensor.dtype, &tensor.data, channels, anchors)?
-                                .to_f32_vec();
+                        let values = Self::tensor_words(
+                            tensor.dtype,
+                            tensor
+                                .data
+                                .system_bytes(g2g_core::log::short_type_name::<Self>())?,
+                            channels,
+                            anchors,
+                        )?
+                        .to_f32_vec();
                         self.channels = channels;
                         self.anchors = anchors;
                         let analytics = self.analyze(&values)?;
@@ -1112,7 +1124,7 @@ mod tests {
             dtype: TensorDType::F32,
             shape: TensorShape::new([1, channels, 3]),
             layout: TensorLayout::Nchw,
-            data,
+            data: g2g_core::TensorMemory::System(data),
             row_nodes: Vec::new(),
         }
     }
@@ -1634,7 +1646,7 @@ mod tests {
                 dtype,
                 shape: TensorShape::new([1, SSD_ANCHORS, columns]),
                 layout: TensorLayout::Nchw,
-                data,
+                data: g2g_core::TensorMemory::System(data),
                 row_nodes: Vec::new(),
             }
         };

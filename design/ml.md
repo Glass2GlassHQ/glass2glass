@@ -861,7 +861,16 @@ its own grid, which the half-frame window absorbs.
 `g2g-ml::videotensorpreproc::VideoTensorPreproc` (`videotensorpreproc`,
 `analytics` feature) turns RGBA or RGB video into a model input without taking
 the picture off the wire. It attaches one f32 NCHW `NamedTensor` under
-`tensor-name` and forwards the frame unchanged, on the CPU.
+`tensor-name` and forwards the frame unchanged.
+
+The crop runs where the picture is. A system-memory frame is cropped on the CPU.
+An RGBA `Rgba8Unorm` wgpu texture (`wgpu` feature) is cropped by a compute shader
+on the texture's device into a pooled wgpu buffer, and an RGBA or RGB frame in
+HIP memory (`hip` feature) by a kernel on its device, one launch per row. The
+tensor's `TensorMemory` is then `WgpuBuffer` or `Hip`, so the values stay on the
+GPU. A decoder's NV12 frame goes through `wgpucolorconvert` or
+`hipconvertscale` first. Both GPU paths sample as the CPU path does, and the
+values agree with it to within float rounding.
 
 With `label` unset the tensor is the whole frame stretched to `width` x `height`,
 shape `[1, 3, H, W]`. With `label` set, each `ObjectDetection` or
@@ -891,7 +900,10 @@ read off the tensor on each frame, so the model may have dynamic dims, such as
 a text recogniser's width. A model whose batch dim is fixed at 1 runs once per
 row, and the outputs are stacked into one tensor. Caps pass through unchanged,
 and a frame without the tensor goes on without a run. `execution-provider` and
-`device-id` behave as on `ortinfer`.
+`device-id` behave as on `ortinfer`. A tensor in a wgpu buffer (`ort-cuda-wgpu`,
+`ort-hip-wgpu`) or in HIP memory (`ort-hip`) is bound in place through the same
+import `ortinfer` uses for a GPU tensor frame, and a model with a batch of one
+reads each row at its offset in that memory.
 
 `g2g-ml::ctcdecode::CtcTextDecoder` (`ctctexttensordec`, `analytics` feature)
 decodes a CTC text recogniser's `[rows, steps, classes]` probability tensor.
