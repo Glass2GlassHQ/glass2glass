@@ -190,7 +190,7 @@ fn h265_one_ctb_wide_wavefront_decodes_wrong(driver_id: vk::DriverId, driver_ver
 pub async fn probe_decode_caps(
     codec: VulkanVideoCodec,
 ) -> Result<VulkanVideoDecodeCaps, VulkanVideoError> {
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+    let instance = crate::gpu::new_wgpu_instance(wgpu::InstanceDescriptor {
         backends: wgpu::Backends::VULKAN,
         flags: wgpu::InstanceFlags::default(),
         memory_budget_thresholds: Default::default(),
@@ -6963,7 +6963,7 @@ async fn select_decode_adapter(
     // so retry with a fresh instance a couple of times before giving up.
     let mut attempt = 0u32;
     loop {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+        let instance = crate::gpu::new_wgpu_instance(wgpu::InstanceDescriptor {
             backends: wgpu::Backends::VULKAN,
             flags: wgpu::InstanceFlags::default(),
             memory_budget_thresholds: Default::default(),

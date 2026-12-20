@@ -6,6 +6,7 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- wgpu instances are created one at a time, where two threads creating them at once could segfault in the Vulkan loader.
 - M2766: `ccinsert` is a launch element with a pop-on or roll-up `mode`.
 - M2765: a test carries live whisper words through `ccinsert` roll-up captions and reads them back from H.264.
 - M2764: `ccinsert` writes CEA-608 roll-up captions for live text.

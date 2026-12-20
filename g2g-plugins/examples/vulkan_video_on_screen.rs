@@ -424,7 +424,7 @@ fn open_display_gpu(
     wgpu::Surface<'static>,
     wgpu::SurfaceConfiguration,
 )> {
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+    let instance = g2g_plugins::gpu::new_wgpu_instance(wgpu::InstanceDescriptor {
         backends: wgpu::Backends::VULKAN,
         flags: wgpu::InstanceFlags::default(),
         memory_budget_thresholds: Default::default(),

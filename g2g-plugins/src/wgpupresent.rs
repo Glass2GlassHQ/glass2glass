@@ -915,7 +915,7 @@ pub(crate) fn present_instance() -> wgpu::Instance {
     let instance = PRESENT_INSTANCE
         // two windows opening at once abort in GL's EGL probe
         .get_or_init(|| {
-            wgpu::Instance::new(
+            crate::gpu::new_wgpu_instance(
                 wgpu::InstanceDescriptor {
                     backends: wgpu::Backends::PRIMARY,
                     ..wgpu::InstanceDescriptor::new_without_display_handle()

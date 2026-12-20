@@ -60,11 +60,21 @@ pub(crate) fn ycbcr_push_constants(
     bytes
 }
 
+// the vulkan loader segfaults when two threads scan for drivers at once, and every new instance scans
+static WGPU_INSTANCE_CREATION: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+pub fn new_wgpu_instance(descriptor: wgpu::InstanceDescriptor) -> wgpu::Instance {
+    let _scanning = WGPU_INSTANCE_CREATION
+        .lock()
+        .expect("no thread panics while creating a wgpu instance");
+    wgpu::Instance::new(descriptor)
+}
+
 // GL adapters never pass `compliant_adapter`, and starting the GL backend for nothing can crash at teardown
 pub fn primary_instance() -> wgpu::Instance {
     let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
     descriptor.backends = wgpu::Backends::PRIMARY;
-    wgpu::Instance::new(descriptor)
+    new_wgpu_instance(descriptor)
 }
 
 // None for an adapter missing WebGPU features the GPU elements use, such as a software GL renderer

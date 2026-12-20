@@ -132,7 +132,7 @@ const DECODES_IN_FLIGHT: usize = 4;
 pub async fn open_d3d12_decode_device() -> Result<D3D12DecodeDevice, D3D12VideoError> {
     let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
     descriptor.backends = wgpu::Backends::DX12;
-    let instance = wgpu::Instance::new(descriptor);
+    let instance = crate::gpu::new_wgpu_instance(descriptor);
     let adapter = instance
         .request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,

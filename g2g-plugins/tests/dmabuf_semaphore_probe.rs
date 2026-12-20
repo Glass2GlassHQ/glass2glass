@@ -19,7 +19,7 @@ use std::os::fd::{FromRawFd, OwnedFd};
 
 /// Build a Vulkan wgpu device carrying `VK_KHR_external_semaphore_fd`.
 async fn sem_device() -> Option<(wgpu::Device, wgpu::Adapter)> {
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+    let instance = g2g_plugins::gpu::new_wgpu_instance(wgpu::InstanceDescriptor {
         backends: wgpu::Backends::VULKAN,
         flags: wgpu::InstanceFlags::default(),
         memory_budget_thresholds: Default::default(),

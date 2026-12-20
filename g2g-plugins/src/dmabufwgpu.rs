@@ -506,7 +506,7 @@ pub async fn create_import_device() -> Result<(wgpu::Device, wgpu::Queue), G2gEr
 pub async fn create_import_device_on(
     choice: ImportAdapter,
 ) -> Result<(wgpu::Device, wgpu::Queue), G2gError> {
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+    let instance = crate::gpu::new_wgpu_instance(wgpu::InstanceDescriptor {
         backends: wgpu::Backends::VULKAN,
         flags: wgpu::InstanceFlags::default(),
         memory_budget_thresholds: Default::default(),

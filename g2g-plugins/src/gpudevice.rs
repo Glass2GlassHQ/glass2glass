@@ -99,7 +99,7 @@ fn gpu_device(
 /// Every wgpu adapter, one device each, deduplicated by persistent id.
 #[cfg(feature = "wgpu-sink")]
 fn probe_wgpu() -> Vec<Device> {
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+    let instance = crate::gpu::new_wgpu_instance(wgpu::InstanceDescriptor {
         backends: wgpu::Backends::all(),
         flags: wgpu::InstanceFlags::default(),
         memory_budget_thresholds: Default::default(),

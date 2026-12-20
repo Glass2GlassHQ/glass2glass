@@ -400,7 +400,9 @@ pub mod trim;
     feature = "cuda-wgpu",
     feature = "vulkan-video",
     feature = "mediacodec-wgpu",
-    feature = "d3d12-decode"
+    feature = "d3d12-decode",
+    feature = "dmabuf-wgpu",
+    feature = "libcamera-dmabuf"
 ))]
 pub mod gpu;
 // GPU / compute device discovery (M939): wgpu adapters, CUDA devices, VAAPI nodes.

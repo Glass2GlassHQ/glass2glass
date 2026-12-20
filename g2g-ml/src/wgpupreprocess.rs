@@ -1623,7 +1623,7 @@ impl g2g_core::PadTemplates for WgpuPreprocess {
 /// Whether a wgpu adapter is available on this host. Tests skip gracefully
 /// when no GPU is present, like the other hardware-gated elements.
 pub async fn gpu_available() -> bool {
-    wgpu::Instance::default()
+    g2g_plugins::gpu::new_wgpu_instance(wgpu::InstanceDescriptor::new_without_display_handle())
         .request_adapter(&wgpu::RequestAdapterOptions::default())
         .await
         .is_ok()
@@ -1647,13 +1647,14 @@ async fn build_gpu(
         .ok_or(G2gError::CapsMismatch)? as usize;
 
     #[cfg(not(all(windows, feature = "ort-winml-wgpu")))]
-    let instance = wgpu::Instance::default();
+    let instance =
+        g2g_plugins::gpu::new_wgpu_instance(wgpu::InstanceDescriptor::new_without_display_handle());
     #[cfg(all(windows, feature = "ort-winml-wgpu"))]
     let instance = {
         // wgpu picks Vulkan on Windows by default, and onnx runtime imports only D3D12 buffers
         let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
         descriptor.backends = wgpu::Backends::DX12;
-        wgpu::Instance::new(descriptor)
+        g2g_plugins::gpu::new_wgpu_instance(descriptor)
     };
     let adapter = instance
         .request_adapter(&wgpu::RequestAdapterOptions {
@@ -1886,7 +1887,8 @@ pub async fn nv12_to_gpu_texture(
         return Err(G2gError::CapsMismatch);
     };
 
-    let instance = wgpu::Instance::default();
+    let instance =
+        g2g_plugins::gpu::new_wgpu_instance(wgpu::InstanceDescriptor::new_without_display_handle());
     let adapter = instance
         .request_adapter(&wgpu::RequestAdapterOptions::default())
         .await

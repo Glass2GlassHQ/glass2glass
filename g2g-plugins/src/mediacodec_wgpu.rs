@@ -69,7 +69,7 @@ pub struct InteropDevice {
 /// (`VK_KHR_sampler_ycbcr_conversion` / external-memory are Vulkan 1.1 core).
 /// Fails loud if the adapter is not Vulkan or the extension is absent.
 pub async fn create_android_interop_device() -> Result<InteropDevice, G2gError> {
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+    let instance = crate::gpu::new_wgpu_instance(wgpu::InstanceDescriptor {
         backends: wgpu::Backends::VULKAN,
         flags: wgpu::InstanceFlags::default(),
         memory_budget_thresholds: Default::default(),

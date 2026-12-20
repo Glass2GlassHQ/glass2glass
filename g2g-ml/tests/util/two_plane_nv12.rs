@@ -17,7 +17,7 @@ async fn nv12_to_two_plane_texture(
     height: u32,
 ) -> Option<g2g_core::memory::MemoryDomain> {
     let format = g2g_core::RawVideoFormat::Nv12;
-    let instance = wgpu::Instance::default();
+    let instance = g2g_plugins::gpu::new_wgpu_instance(wgpu::InstanceDescriptor::new_without_display_handle());
     let adapter = instance
         .request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,

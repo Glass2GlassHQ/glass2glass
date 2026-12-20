@@ -174,7 +174,7 @@ pub fn vulkan_instance() -> wgpu::Instance {
     static SHARED: std::sync::OnceLock<wgpu::Instance> = std::sync::OnceLock::new();
     SHARED
         .get_or_init(|| {
-            wgpu::Instance::new(wgpu::InstanceDescriptor {
+            crate::gpu::new_wgpu_instance(wgpu::InstanceDescriptor {
                 backends: wgpu::Backends::VULKAN,
                 flags: wgpu::InstanceFlags::default(),
                 memory_budget_thresholds: Default::default(),

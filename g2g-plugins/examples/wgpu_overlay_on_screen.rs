@@ -142,7 +142,9 @@ mod demo {
                 return;
             };
 
-            let instance = wgpu::Instance::default();
+            let instance = g2g_plugins::gpu::new_wgpu_instance(
+                wgpu::InstanceDescriptor::new_without_display_handle(),
+            );
             let surface = instance
                 .create_surface(window.clone())
                 .expect("create surface for the window");

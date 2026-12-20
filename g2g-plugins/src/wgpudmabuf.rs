@@ -817,7 +817,7 @@ impl AsyncElement for WgpuToDmaBuf {
 
 /// Build a Vulkan wgpu device with the dma-buf export extensions.
 async fn create_export_device() -> Result<(wgpu::Device, wgpu::Queue), G2gError> {
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+    let instance = crate::gpu::new_wgpu_instance(wgpu::InstanceDescriptor {
         backends: wgpu::Backends::VULKAN,
         flags: wgpu::InstanceFlags::default(),
         memory_budget_thresholds: Default::default(),

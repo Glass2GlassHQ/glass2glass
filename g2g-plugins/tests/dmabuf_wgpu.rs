@@ -26,7 +26,7 @@ use g2g_plugins::dmabufwgpu::{DmaBufToWgpu, DmaBufWgpuBuffer};
 /// Export `size` bytes of device-local GPU memory as a dma-buf fd, so the dGPU
 /// can re-import it. `None` when no Vulkan adapter (headless CI).
 async fn export_gpu_dmabuf(size: u64) -> Option<OwnedFd> {
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+    let instance = g2g_plugins::gpu::new_wgpu_instance(wgpu::InstanceDescriptor {
         backends: wgpu::Backends::VULKAN,
         flags: wgpu::InstanceFlags::default(),
         memory_budget_thresholds: Default::default(),

@@ -21,7 +21,7 @@ use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd};
 /// enables the timeline-semaphore feature (it uses timeline semaphores
 /// internally), so a timeline semaphore can be created without extra plumbing.
 async fn sem_device() -> Option<(wgpu::Device, wgpu::Queue)> {
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+    let instance = g2g_plugins::gpu::new_wgpu_instance(wgpu::InstanceDescriptor {
         backends: wgpu::Backends::VULKAN,
         flags: wgpu::InstanceFlags::default(),
         memory_budget_thresholds: Default::default(),

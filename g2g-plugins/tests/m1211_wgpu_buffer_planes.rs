@@ -347,7 +347,7 @@ async fn imported_buffer_exports_on_the_import_device_in_its_layout() {
 }
 
 async fn plain_vulkan_device() -> Option<(wgpu::Device, wgpu::Queue)> {
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+    let instance = g2g_plugins::gpu::new_wgpu_instance(wgpu::InstanceDescriptor {
         backends: wgpu::Backends::VULKAN,
         ..wgpu::InstanceDescriptor::new_without_display_handle()
     });

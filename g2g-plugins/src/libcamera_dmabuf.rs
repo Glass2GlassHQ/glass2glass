@@ -60,7 +60,7 @@ pub struct DmabufImport {
 /// `fd` must stay open for the duration of the call (keep the owning libcamera
 /// `FrameBuffer` / allocator alive).
 pub async fn dmabuf_import_memory_type_bits(fd: i32) -> Result<u32, G2gError> {
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+    let instance = crate::gpu::new_wgpu_instance(wgpu::InstanceDescriptor {
         backends: wgpu::Backends::VULKAN,
         flags: wgpu::InstanceFlags::default(),
         memory_budget_thresholds: Default::default(),
@@ -143,7 +143,7 @@ pub async fn dmabuf_import_memory_type_bits(fd: i32) -> Result<u32, G2gError> {
 /// `fd` is duplicated before import (Vulkan takes ownership of the fd it
 /// imports, so the caller's libcamera buffer keeps its own).
 pub async fn import_dmabuf_to_gpu_buffer(fd: i32, len: u64) -> Result<DmabufImport, G2gError> {
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+    let instance = crate::gpu::new_wgpu_instance(wgpu::InstanceDescriptor {
         backends: wgpu::Backends::VULKAN,
         flags: wgpu::InstanceFlags::default(),
         memory_budget_thresholds: Default::default(),
