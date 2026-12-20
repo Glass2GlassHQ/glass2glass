@@ -552,7 +552,31 @@ Audio is gathered into `chunk-seconds` windows and each full window is
 transcribed in one whisper call, so text arrives one window late; the remainder
 is transcribed at EOS, padded to the one second whisper.cpp needs. `language`
 (whisper's names, or `auto`), `translate` and `threads` map onto whisper's full
-params. The `whisper-rs` crate builds whisper.cpp from its vendored source with
+params.
+
+`word-timestamps=true` sets whisper.cpp's token timestamps with one-character
+segments split on words, so each frame carries one word and its own time.
+`commit=agreement` is for live captions. Every `chunk-seconds` of new audio the
+whole unconfirmed buffer is transcribed again, word by word, and the words this
+pass and the last one read the same, ignoring case and surrounding punctuation,
+are emitted. The rest wait for the next pass. Words a pass reads again are dropped
+by time (starting more than 100 ms before the last emitted word ends) and by
+matching up to five leading words against the end of what was emitted. Agreement
+also drops invented tail words, since two passes rarely invent the same ones. Past
+15 seconds the buffer is cut at the last emitted sentence end, and a buffer with no
+speech in it keeps only its last step. At 30 seconds, the most whisper.cpp reads,
+every word of the pass is emitted. On jfk.wav with tiny.en, 4-second windows back
+to back read "asked" at one window's end and lose "not" at the next one's start.
+Agreement with a 2-second step reads the sentence the way one 30-second window
+does, about two steps behind the speech, at the cost of transcribing the buffer
+again on every step.
+
+`dtw-preset` names the model size (`tiny.en`, `base`, ..., `large.v3.turbo`, as
+whisper.cpp's `-dtw` does) whose alignment heads time each token by DTW. The model
+loads again with it. A word then starts at its first token's DTW time and runs to
+the next word. tiny.en's own word times are often a second off. With a 1-second
+step and no DTW, agreement loses "not" because "ask" ends too late, and with DTW it
+keeps it. The `whisper-rs` crate builds whisper.cpp from its vendored source with
 cmake, CPU kernels only under `whisper`.
 
 `LlamaChat` (`g2g-ml/src/llamachat.rs`, `llama` feature, launch name

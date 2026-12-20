@@ -8,7 +8,10 @@
 //! `Caps::Text` frame per transcribed segment, stamped with the segment's start
 //! and length on the input timeline. Audio is gathered into windows of
 //! `chunk-seconds` and each full window is transcribed in one call, so text
-//! arrives one window late; what is left at EOS is transcribed then. Upstream
+//! arrives one window late; what is left at EOS is transcribed then.
+//! `word-timestamps` emits one frame per word. `commit=agreement` transcribes the
+//! unconfirmed audio again every `chunk-seconds` and emits the words two passes
+//! in a row agree on. Upstream
 //! delivers the fixed format (`audioconvert format=F32LE channels=1 !
 //! audioresample samplerate=16000` from anything else), the element does not
 //! convert.
@@ -17,8 +20,8 @@ use core::future::Future;
 use core::pin::Pin;
 
 use whisper_rs::{
-    FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters, WhisperError,
-    WhisperState,
+    DtwMode, DtwModelPreset, DtwParameters, FullParams, SamplingStrategy, WhisperContext,
+    WhisperContextParameters, WhisperError, WhisperState,
 };
 
 use g2g_core::frame::Frame;
@@ -47,6 +50,59 @@ const SEGMENT_TIMESTAMP_UNIT_NS: u64 = 10_000_000;
 const NS_PER_SECOND: f64 = 1_000_000_000.0;
 /// Greedy decoding keeps one candidate per step.
 const GREEDY_BEST_OF: i32 = 1;
+// whisper.cpp splits segments past this many characters, and with split_on_word
+// only at word starts, so one character makes one segment per word
+const ONE_WORD_SEGMENT_CHARACTERS: i32 = 1;
+// whisper.cpp reads at most 30 seconds per call
+const MAX_PASS_SAMPLES: usize = 30 * SAMPLE_RATE as usize;
+// whisper reads the last emitted words again in the next pass, a little early, or
+// as up to this many words starting within a second of the last one's end
+const EMITTED_WORD_SLACK_NS: u64 = 100_000_000;
+const REPEAT_SEARCH_WORDS: usize = 5;
+const REPEAT_SEARCH_NS: u64 = 1_000_000_000;
+// whisper_streaming's default: past this much audio, the agreement buffer drops
+// what is before the last emitted sentence end
+const AGREEMENT_TRIM_SAMPLES: usize = 15 * SAMPLE_RATE as usize;
+const SENTENCE_ENDS: &[char] = &['.', '?', '!'];
+// whisper.cpp's -dtw names and the alignment heads each model size uses
+const DTW_PRESETS: &[(&str, DtwModelPreset)] = &[
+    ("tiny", DtwModelPreset::Tiny),
+    ("tiny.en", DtwModelPreset::TinyEn),
+    ("base", DtwModelPreset::Base),
+    ("base.en", DtwModelPreset::BaseEn),
+    ("small", DtwModelPreset::Small),
+    ("small.en", DtwModelPreset::SmallEn),
+    ("medium", DtwModelPreset::Medium),
+    ("medium.en", DtwModelPreset::MediumEn),
+    ("large.v1", DtwModelPreset::LargeV1),
+    ("large.v2", DtwModelPreset::LargeV2),
+    ("large.v3", DtwModelPreset::LargeV3),
+    ("large.v3.turbo", DtwModelPreset::LargeV3Turbo),
+];
+const NO_DTW: &str = "none";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WhisperCommit {
+    Window,
+    Agreement,
+}
+
+impl WhisperCommit {
+    fn from_nick(nick: &str) -> Option<Self> {
+        match nick {
+            "window" => Some(Self::Window),
+            "agreement" => Some(Self::Agreement),
+            _ => None,
+        }
+    }
+
+    fn nick(self) -> &'static str {
+        match self {
+            Self::Window => "window",
+            Self::Agreement => "agreement",
+        }
+    }
+}
 
 /// A transcribed segment on the input timeline.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,8 +112,25 @@ pub struct Segment {
     pub duration_ns: u64,
 }
 
+impl Segment {
+    fn end_ns(&self) -> u64 {
+        self.pts_ns.saturating_add(self.duration_ns)
+    }
+
+    // the word as two passes compare it, without case or surrounding punctuation
+    fn spoken(&self) -> String {
+        self.text
+            .trim_matches(|character: char| !character.is_alphanumeric())
+            .to_lowercase()
+    }
+}
+
+fn same_words(a: &[Segment], b: &[Segment]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.spoken() == b.spoken())
+}
+
 struct LoadedWhisper {
-    _context: WhisperContext,
+    context: WhisperContext,
     state: WhisperState,
 }
 
@@ -88,6 +161,9 @@ pub struct WhisperTranscribe {
     language: String,
     translate: bool,
     chunk_seconds: f64,
+    word_timestamps: bool,
+    commit: WhisperCommit,
+    dtw_preset: String,
     threads: u32,
     #[cfg(any(feature = "whisper-cuda", feature = "whisper-vulkan"))]
     use_gpu: bool,
@@ -98,6 +174,12 @@ pub struct WhisperTranscribe {
     pcm: Vec<f32>,
     /// Input-timeline time of `pcm[0]`.
     chunk_start_ns: u64,
+    samples_since_pass: usize,
+    unconfirmed_words: Vec<Segment>,
+    /// The last few emitted words, oldest first.
+    emitted_words: Vec<Segment>,
+    /// Input-timeline end of the last emitted sentence.
+    sentence_end_ns: Option<u64>,
     sequence: u64,
     caps_emitted: bool,
     configured: bool,
@@ -119,6 +201,9 @@ impl WhisperTranscribe {
             language: String::from(DEFAULT_LANGUAGE),
             translate: false,
             chunk_seconds: DEFAULT_CHUNK_SECONDS,
+            word_timestamps: false,
+            commit: WhisperCommit::Window,
+            dtw_preset: String::from(NO_DTW),
             threads: 0,
             #[cfg(any(feature = "whisper-cuda", feature = "whisper-vulkan"))]
             use_gpu: gpu_defaults.use_gpu,
@@ -127,6 +212,10 @@ impl WhisperTranscribe {
             model: None,
             pcm: Vec::new(),
             chunk_start_ns: 0,
+            samples_since_pass: 0,
+            unconfirmed_words: Vec::new(),
+            emitted_words: Vec::new(),
+            sentence_end_ns: None,
             sequence: 0,
             caps_emitted: false,
             configured: false,
@@ -161,20 +250,38 @@ impl WhisperTranscribe {
         self
     }
 
+    pub fn with_word_timestamps(mut self, words: bool) -> Self {
+        self.word_timestamps = words;
+        self
+    }
+
+    pub fn with_commit(mut self, commit: WhisperCommit) -> Self {
+        self.commit = commit;
+        self
+    }
+
     /// Decoder threads, `0` for whisper.cpp's default (the `threads` property).
     pub fn with_threads(mut self, threads: u32) -> Self {
         self.threads = threads;
         self
     }
 
-    #[cfg(not(any(feature = "whisper-cuda", feature = "whisper-vulkan")))]
-    fn context_params(&self) -> WhisperContextParameters<'static> {
-        WhisperContextParameters::default()
+    fn dtw_mode(&self) -> DtwMode<'static> {
+        DTW_PRESETS
+            .iter()
+            .find(|(nick, _)| *nick == self.dtw_preset)
+            .map_or(DtwMode::None, |(_, preset)| DtwMode::ModelPreset {
+                model_preset: preset.clone(),
+            })
     }
 
-    #[cfg(any(feature = "whisper-cuda", feature = "whisper-vulkan"))]
     fn context_params(&self) -> WhisperContextParameters<'static> {
         let mut params = WhisperContextParameters::default();
+        params.dtw_parameters(DtwParameters {
+            mode: self.dtw_mode(),
+            ..DtwParameters::default()
+        });
+        #[cfg(any(feature = "whisper-cuda", feature = "whisper-vulkan"))]
         params.use_gpu(self.use_gpu).gpu_device(self.gpu_device);
         params
     }
@@ -183,16 +290,12 @@ impl WhisperTranscribe {
         let context =
             WhisperContext::new_with_params(path, self.context_params()).map_err(whisper_err)?;
         let state = context.create_state().map_err(whisper_err)?;
-        self.model = Some(LoadedWhisper {
-            _context: context,
-            state,
-        });
+        self.model = Some(LoadedWhisper { context, state });
         self.model_path = Some(String::from(path));
         Ok(())
     }
 
-    /// The device choice is fixed at load, so a loaded model loads again.
-    #[cfg(any(feature = "whisper-cuda", feature = "whisper-vulkan"))]
+    /// The device and DTW choices are fixed at load, so a loaded model loads again.
     fn reload_model(&mut self) -> Result<(), PropError> {
         match self.model_path.clone() {
             Some(path) => self.load_model(&path).map_err(|_| PropError::Value),
@@ -232,8 +335,15 @@ impl WhisperTranscribe {
         ((self.chunk_seconds * f64::from(SAMPLE_RATE)) as usize).max(MIN_SAMPLES)
     }
 
+    fn splits_words(&self) -> bool {
+        self.word_timestamps || self.commit == WhisperCommit::Agreement
+    }
+
     /// Transcribe `samples` as audio starting at `start_ns` on the input timeline.
     pub fn transcribe(&mut self, samples: &[f32], start_ns: u64) -> Result<Vec<Segment>, G2gError> {
+        let words = self.splits_words();
+        let dtw = self.dtw_preset != NO_DTW;
+        let commit = self.commit;
         let Self {
             model,
             language,
@@ -255,10 +365,22 @@ impl WhisperTranscribe {
         params.set_print_progress(false);
         params.set_print_realtime(false);
         params.set_print_timestamps(false);
+        if commit == WhisperCommit::Agreement {
+            // whisper.cpp reads the silence at the end of a pass as [BLANK_AUDIO]
+            params.set_suppress_nst(true);
+        }
+        if words {
+            params.set_token_timestamps(true);
+            params.set_max_len(ONE_WORD_SEGMENT_CHARACTERS);
+            params.set_split_on_word(true);
+        }
 
         model.state.full(params, samples).map_err(whisper_err)?;
 
+        let first_special_token = model.context.token_eot();
         let mut segments = Vec::new();
+        // centiseconds into the samples
+        let mut spans: Vec<(u64, u64)> = Vec::new();
         for segment in model.state.as_iter() {
             let text = segment.to_str_lossy().map_err(whisper_err)?;
             let text = text.trim();
@@ -267,15 +389,36 @@ impl WhisperTranscribe {
             }
             let t0 = u64::try_from(segment.start_timestamp()).unwrap_or(0);
             let t1 = u64::try_from(segment.end_timestamp()).unwrap_or(t0);
-            segments.push(Segment {
-                text: String::from(text),
-                pts_ns: start_ns.saturating_add(t0.saturating_mul(SEGMENT_TIMESTAMP_UNIT_NS)),
-                duration_ns: t1
-                    .saturating_sub(t0)
-                    .saturating_mul(SEGMENT_TIMESTAMP_UNIT_NS),
-            });
+            let dtw_start = (0..segment.n_tokens())
+                .filter_map(|index| segment.get_token(index))
+                .find(|token| token.token_id() < first_special_token)
+                .map(|token| token.token_data().t_dtw)
+                .and_then(|t_dtw| u64::try_from(t_dtw).ok());
+            let start = match dtw_start {
+                Some(start) if dtw => start,
+                _ => t0,
+            };
+            segments.push(String::from(text));
+            spans.push((start, t1.max(start)));
         }
-        Ok(segments)
+        // DTW gives each word one time, where it starts, so a word runs to the next one
+        if dtw {
+            for index in 1..spans.len() {
+                let next_start = spans[index].0;
+                let span = &mut spans[index - 1];
+                span.1 = next_start.max(span.0);
+            }
+        }
+        let at = |centiseconds: u64| centiseconds.saturating_mul(SEGMENT_TIMESTAMP_UNIT_NS);
+        Ok(segments
+            .into_iter()
+            .zip(spans)
+            .map(|(text, (t0, t1))| Segment {
+                text,
+                pts_ns: start_ns.saturating_add(at(t0)),
+                duration_ns: at(t1 - t0),
+            })
+            .collect())
     }
 
     async fn push_segments(
@@ -329,6 +472,105 @@ impl WhisperTranscribe {
         self.push_segments(segments, out).await
     }
 
+    // the words of a pass after the ones already emitted, found by time and by
+    // leading words that repeat the end of what was emitted
+    fn unemitted(&self, mut words: Vec<Segment>) -> Vec<Segment> {
+        let Some(emitted_end_ns) = self.emitted_words.last().map(Segment::end_ns) else {
+            return words;
+        };
+        words.retain(|word| word.pts_ns + EMITTED_WORD_SLACK_NS > emitted_end_ns);
+        let near_start = words
+            .iter()
+            .take_while(|word| word.pts_ns < emitted_end_ns + REPEAT_SEARCH_NS)
+            .count();
+        let longest = near_start
+            .min(self.emitted_words.len())
+            .min(REPEAT_SEARCH_WORDS);
+        let repeated = (1..=longest).rev().find(|count| {
+            same_words(
+                &self.emitted_words[self.emitted_words.len() - count..],
+                &words[..*count],
+            )
+        });
+        words.drain(..repeated.unwrap_or(0));
+        words
+    }
+
+    fn drop_audio_before(&mut self, ns: u64) {
+        let samples = ns_to_samples(ns.saturating_sub(self.chunk_start_ns)).min(self.pcm.len());
+        self.pcm.drain(..samples);
+        self.chunk_start_ns += samples_to_ns(samples);
+    }
+
+    async fn emit_words(
+        &mut self,
+        words: Vec<Segment>,
+        out: &mut dyn OutputSink,
+    ) -> Result<(), G2gError> {
+        if let Some(sentence_end) = words
+            .iter()
+            .rev()
+            .find(|word| word.text.ends_with(SENTENCE_ENDS))
+        {
+            self.sentence_end_ns = Some(sentence_end.end_ns());
+        }
+        self.emitted_words.extend(words.iter().cloned());
+        let keep_from = self.emitted_words.len().saturating_sub(REPEAT_SEARCH_WORDS);
+        self.emitted_words.drain(..keep_from);
+        self.push_segments(words, out).await
+    }
+
+    // whisper starts each pass at the start of the buffer, so it is cut only where a
+    // sentence ended, or at the last step when nothing was said
+    fn trim_agreement_buffer(&mut self, heard_words: bool) {
+        if self.pcm.len() <= AGREEMENT_TRIM_SAMPLES {
+            return;
+        }
+        if let Some(sentence_end_ns) = self.sentence_end_ns.take() {
+            self.drop_audio_before(sentence_end_ns);
+        } else if !heard_words {
+            let keep = self.chunk_samples().min(self.pcm.len());
+            self.pcm.drain(..self.pcm.len() - keep);
+            self.chunk_start_ns += samples_to_ns(self.pcm.len() - keep);
+        }
+    }
+
+    // emits the words this pass and the last one agree on and keeps the rest for the
+    // next pass to confirm
+    async fn agreement_pass(&mut self, out: &mut dyn OutputSink) -> Result<(), G2gError> {
+        let audio = self.pcm.clone();
+        let words = self.transcribe(&audio, self.chunk_start_ns)?;
+        let mut words = self.unemitted(words);
+        let heard_words = !words.is_empty();
+        let agreed = if self.pcm.len() >= MAX_PASS_SAMPLES {
+            words.len()
+        } else {
+            words
+                .iter()
+                .zip(&self.unconfirmed_words)
+                .take_while(|(word, earlier)| word.spoken() == earlier.spoken())
+                .count()
+        };
+        self.unconfirmed_words = words.split_off(agreed);
+        self.emit_words(words, out).await?;
+        self.trim_agreement_buffer(heard_words);
+        Ok(())
+    }
+
+    async fn agreement_flush(&mut self, out: &mut dyn OutputSink) -> Result<(), G2gError> {
+        self.unconfirmed_words.clear();
+        if self.pcm.is_empty() {
+            return Ok(());
+        }
+        let mut tail = core::mem::take(&mut self.pcm);
+        let start_ns = self.chunk_start_ns;
+        self.chunk_start_ns += samples_to_ns(tail.len());
+        tail.resize(tail.len().max(MIN_SAMPLES), 0.0);
+        let words = self.transcribe(&tail, start_ns)?;
+        let words = self.unemitted(words);
+        self.emit_words(words, out).await
+    }
+
     async fn collect(&mut self, frame: &Frame, out: &mut dyn OutputSink) -> Result<(), G2gError> {
         let bytes = frame
             .domain
@@ -339,19 +581,29 @@ impl WhisperTranscribe {
                 self.chunk_start_ns = pts_ns;
             }
         }
-        self.pcm.extend(
-            bytes
-                .as_chunks::<BYTES_PER_SAMPLE>()
-                .0
-                .iter()
-                .map(|sample| f32::from_le_bytes(*sample)),
-        );
-        self.drain(false, out).await
+        let samples = bytes.as_chunks::<BYTES_PER_SAMPLE>().0;
+        self.pcm
+            .extend(samples.iter().map(|sample| f32::from_le_bytes(*sample)));
+        match self.commit {
+            WhisperCommit::Window => self.drain(false, out).await,
+            WhisperCommit::Agreement => {
+                self.samples_since_pass += samples.len();
+                if self.samples_since_pass < self.chunk_samples() {
+                    return Ok(());
+                }
+                self.samples_since_pass = 0;
+                self.agreement_pass(out).await
+            }
+        }
     }
 }
 
 fn samples_to_ns(samples: usize) -> u64 {
     (samples as f64 / f64::from(SAMPLE_RATE) * NS_PER_SECOND) as u64
+}
+
+fn ns_to_samples(ns: u64) -> usize {
+    (ns as f64 / NS_PER_SECOND * f64::from(SAMPLE_RATE)).round() as usize
 }
 
 fn whisper_err(error: WhisperError) -> G2gError {
@@ -435,9 +687,16 @@ impl AsyncElement for WhisperTranscribe {
                 }
                 // The runner forwards EOS after this returns, so the tail still
                 // gets out in front of it.
-                PipelinePacket::Eos => self.drain(true, out).await,
+                PipelinePacket::Eos => match self.commit {
+                    WhisperCommit::Window => self.drain(true, out).await,
+                    WhisperCommit::Agreement => self.agreement_flush(out).await,
+                },
                 PipelinePacket::Flush => {
                     self.pcm.clear();
+                    self.samples_since_pass = 0;
+                    self.unconfirmed_words.clear();
+                    self.emitted_words.clear();
+                    self.sentence_end_ns = None;
                     out.push(PipelinePacket::Flush).await.map(|_| ())
                 }
                 other => out.push(other).await.map(|_| ()),
@@ -477,6 +736,24 @@ impl AsyncElement for WhisperTranscribe {
                 self.threads = u32::try_from(threads).map_err(|_| PropError::Value)?;
                 Ok(())
             }
+            "word-timestamps" => {
+                self.word_timestamps = value.as_bool().ok_or(PropError::Type)?;
+                Ok(())
+            }
+            "commit" => {
+                let nick = value.as_str().ok_or(PropError::Type)?;
+                self.commit = WhisperCommit::from_nick(nick).ok_or(PropError::Value)?;
+                Ok(())
+            }
+            "dtw-preset" => {
+                let nick = value.as_str().ok_or(PropError::Type)?;
+                let known = nick == NO_DTW || DTW_PRESETS.iter().any(|(name, _)| *name == nick);
+                if !known {
+                    return Err(PropError::Value);
+                }
+                self.dtw_preset = String::from(nick);
+                self.reload_model()
+            }
             #[cfg(any(feature = "whisper-cuda", feature = "whisper-vulkan"))]
             "use-gpu" => {
                 self.use_gpu = value.as_bool().ok_or(PropError::Type)?;
@@ -499,6 +776,9 @@ impl AsyncElement for WhisperTranscribe {
             "translate" => Some(PropValue::Bool(self.translate)),
             "chunk-seconds" => Some(PropValue::Double(self.chunk_seconds)),
             "threads" => Some(PropValue::Uint(u64::from(self.threads))),
+            "word-timestamps" => Some(PropValue::Bool(self.word_timestamps)),
+            "commit" => Some(PropValue::Str(self.commit.nick().into())),
+            "dtw-preset" => Some(PropValue::Str(self.dtw_preset.clone())),
             #[cfg(any(feature = "whisper-cuda", feature = "whisper-vulkan"))]
             "use-gpu" => Some(PropValue::Bool(self.use_gpu)),
             #[cfg(any(feature = "whisper-cuda", feature = "whisper-vulkan"))]
@@ -534,9 +814,29 @@ static WHISPER_PROPS: &[PropertySpec] = &[
     PropertySpec::new(
         "chunk-seconds",
         PropKind::Double,
-        "seconds of audio each transcription call covers",
+        "seconds of audio each transcription call covers, or between calls with commit=agreement",
     )
     .with_default(DEFAULT_CHUNK_SECONDS_TEXT),
+    PropertySpec::new(
+        "word-timestamps",
+        PropKind::Bool,
+        "emit one text frame per word with its own time",
+    )
+    .with_default("false"),
+    PropertySpec::new(
+        "commit",
+        PropKind::Str,
+        "window emits each window's text, agreement transcribes the unconfirmed audio again each step and emits one word per frame once two passes agree",
+    )
+    .with_default("window")
+    .with_enum_values("window | agreement"),
+    PropertySpec::new(
+        "dtw-preset",
+        PropKind::Str,
+        "model size whose alignment heads time each word by DTW, none for whisper.cpp's token timestamps",
+    )
+    .with_default("none")
+    .with_enum_values("none | tiny | tiny.en | base | base.en | small | small.en | medium | medium.en | large.v1 | large.v2 | large.v3 | large.v3.turbo"),
     PropertySpec::new(
         "threads",
         PropKind::Uint,

@@ -20,7 +20,7 @@ use std::path::PathBuf;
 use g2g_core::element::{AsyncElement, OutputSink, PushOutcome};
 use g2g_core::frame::{Frame, FrameTiming, PipelinePacket};
 use g2g_core::{AudioFormat, Caps, ChannelLayout, G2gError, PropValue};
-use g2g_ml::whispertranscribe::{WhisperTranscribe, SAMPLE_RATE};
+use g2g_ml::whispertranscribe::{WhisperCommit, WhisperTranscribe, SAMPLE_RATE};
 
 const MODEL: &str = "ggml-tiny.en-q5_1.bin";
 const SAMPLE: &str = "jfk.wav";
@@ -30,6 +30,9 @@ const NS_PER_SECOND: u64 = 1_000_000_000;
 /// The sample runs 11 s, so a 4 s window yields two full windows plus a tail.
 const SHORT_WINDOW_SECONDS: f64 = 4.0;
 const WINDOW_LONGER_THAN_SAMPLE_SECONDS: f64 = 30.0;
+/// With tiny.en a one-second step loses "not" to a late word end, two seconds do not.
+const AGREEMENT_STEP_SECONDS: f64 = 2.0;
+const DTW_PRESET: &str = "tiny.en";
 /// Input frames of one second each.
 const FRAME_SAMPLES: usize = SAMPLE_RATE as usize;
 const S16_FULL_SCALE: f32 = 32768.0;
@@ -342,4 +345,100 @@ async fn turning_the_gpu_off_after_load_reloads_on_the_cpu() {
     );
     let text = transcript(&run(&mut element, &samples, 0).await);
     assert!(text.contains(EXPECTED_PHRASE), "transcript was: {text}");
+}
+
+/// Every frame one word, the starts in order and inside the sample.
+fn assert_timed_words(words: &[(String, u64, u64)], sample_ns: u64) {
+    for (text, pts_ns, _) in words {
+        assert!(
+            !text.contains(char::is_whitespace),
+            "{text:?} is more than one word"
+        );
+        assert!(*pts_ns < sample_ns, "{text:?} starts past the audio");
+    }
+    assert!(
+        words.windows(2).all(|pair| pair[0].1 <= pair[1].1),
+        "word starts go backwards: {words:?}"
+    );
+}
+
+fn sample_ns(samples: &[f32]) -> u64 {
+    samples.len() as u64 * NS_PER_SECOND / u64::from(SAMPLE_RATE)
+}
+
+#[tokio::test]
+async fn word_timestamps_give_one_timed_word_per_frame() {
+    let Some((model, samples)) = fixtures() else {
+        return;
+    };
+    let mut element = WhisperTranscribe::from_file(model.to_str().unwrap())
+        .expect("model loads")
+        .with_chunk_seconds(WINDOW_LONGER_THAN_SAMPLE_SECONDS)
+        .with_word_timestamps(true);
+    let words = run(&mut element, &samples, 0).await;
+    assert_timed_words(&words, sample_ns(&samples));
+    let text = transcript(&words);
+    assert!(text.contains(EXPECTED_PHRASE), "transcript was: {text}");
+}
+
+#[tokio::test]
+async fn agreement_emits_each_word_once_as_it_is_confirmed() {
+    let Some((model, samples)) = fixtures() else {
+        return;
+    };
+    let mut element = WhisperTranscribe::from_file(model.to_str().unwrap())
+        .expect("model loads")
+        .with_chunk_seconds(AGREEMENT_STEP_SECONDS)
+        .with_commit(WhisperCommit::Agreement);
+    let words = run(&mut element, &samples, 0).await;
+    assert_timed_words(&words, sample_ns(&samples));
+    let text = transcript(&words);
+    // short windows back to back read "ask" as the window ends and "not" as the next begins
+    assert!(text.contains(EXPECTED_PHRASE), "transcript was: {text}");
+    assert_eq!(
+        text.matches("country").count(),
+        2,
+        "each spoken word comes out once: {text}"
+    );
+}
+
+#[tokio::test]
+async fn dtw_times_each_word_up_to_the_next() {
+    let Some((model, samples)) = fixtures() else {
+        return;
+    };
+    let mut element = WhisperTranscribe::from_file(model.to_str().unwrap())
+        .expect("model loads")
+        .with_chunk_seconds(WINDOW_LONGER_THAN_SAMPLE_SECONDS)
+        .with_word_timestamps(true);
+    element
+        .set_property("dtw-preset", PropValue::Str(DTW_PRESET.into()))
+        .expect("reloads with DTW");
+    let words = run(&mut element, &samples, 0).await;
+    assert_timed_words(&words, sample_ns(&samples));
+    for pair in words.windows(2) {
+        assert_eq!(pair[0].1 + pair[0].2, pair[1].1, "{pair:?}");
+    }
+    let text = transcript(&words);
+    assert!(text.contains(EXPECTED_PHRASE), "transcript was: {text}");
+}
+
+#[test]
+fn an_unknown_dtw_preset_is_a_bad_value() {
+    let mut element = WhisperTranscribe::new();
+    assert_eq!(
+        element.set_property("dtw-preset", PropValue::Str("huge".into())),
+        Err(g2g_core::PropError::Value)
+    );
+    element
+        .set_property("commit", PropValue::Str("agreement".into()))
+        .unwrap();
+    assert_eq!(
+        element.get_property("commit"),
+        Some(PropValue::Str("agreement".into()))
+    );
+    assert_eq!(
+        element.get_property("dtw-preset"),
+        Some(PropValue::Str("none".into()))
+    );
 }

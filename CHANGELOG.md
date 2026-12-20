@@ -6,6 +6,7 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M2763: `whispertranscribe` emits timed words, confirms live words across two passes, and times words by DTW.
 - M2762: `crafttensordec` finds text inside detected boxes and places it back on the frame.
 - M2761: `analyticsoverlay` captions the frame with recognized text that no box contains.
 - M2760: `ctctexttensordec` decodes by CTC prefix beam search by default, with `greedy` still available.
