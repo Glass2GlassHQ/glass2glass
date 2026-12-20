@@ -7,7 +7,7 @@ use alloc::string::{String, ToString};
 
 use md5::{Digest, Md5};
 
-use crate::rtmp::PublishRefusal;
+use crate::rtmp::RtmpRefusal;
 use crate::rtspclient::md5_hex;
 use crate::textencoding::base64_encode;
 
@@ -95,7 +95,7 @@ impl RtmpAuth {
 
     pub(crate) fn answer(
         &mut self,
-        refusal: &PublishRefusal,
+        refusal: &RtmpRefusal,
         app: &str,
         client_nonce: u32,
     ) -> Result<(), AuthFailure> {
@@ -223,8 +223,8 @@ mod tests {
     const PASSWORD: &str = "secret";
     const CLIENT_NONCE: u32 = 0x1234_abcd;
 
-    fn rejected(description: &str) -> PublishRefusal {
-        PublishRefusal {
+    fn rejected(description: &str) -> RtmpRefusal {
+        RtmpRefusal {
             code: CONNECT_REJECTED.to_string(),
             description: description.to_string(),
         }
@@ -351,7 +351,7 @@ mod tests {
             ),
             (
                 RtmpAuthmod::Adobe,
-                PublishRefusal {
+                RtmpRefusal {
                     code: "NetStream.Publish.BadName".to_string(),
                     description: challenge.to_string(),
                 },

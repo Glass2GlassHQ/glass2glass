@@ -81,13 +81,11 @@ Properties may follow the URI, which gst-launch does not allow.
 | `srt` | `srtsrc` | `srtsink` | `uri` |
 | `rtsp` | `rtspsrc` | | `location` |
 | `http`, `https` | `httpsrc` | | `location` |
-| `rtmp` | | `rtmpsink` | `location` |
+| `rtmp` | `rtmpsrc` | `rtmpsink` | `location` |
 | `ice+http`, `ice+https` | | `icecastsink` | `location` |
 
-Each scheme is registered only when its element's feature is built. `rtmpsrc`
-listens for a publisher at an `address` and `port`, so an `rtmp://` URI has no
-source. A token with no stage for its position in the chain stays an unknown
-element.
+Each scheme is registered only when its element's feature is built. A token
+with no stage for its position in the chain stays an unknown element.
 
 Branching makes this a chain parser. `name=t` names an element and a `t.`
 reference opens a branch, with `tee` the structural fan-out node broadcasting to

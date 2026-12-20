@@ -15,6 +15,9 @@
 //!   [`is_publishing`](RtmpPublisher::is_publishing) feed an FLV byte stream to
 //!   [`push_flv`](RtmpPublisher::push_flv); its audio/video tags are reframed
 //!   into RTMP messages on the outbound buffer.
+//! - [`RtmpPlayer`] is the play client, the transport half of `RtmpSrc` with a
+//!   `location`: it connects out and *plays* one stream into an FLV byte stream
+//!   ([`take_flv`](RtmpPlayer::take_flv)).
 //!
 //! An RTMP audio/video message payload is exactly an FLV tag *body*, so the two
 //! halves are inverses: the session demuxes RTMP messages into an FLV stream,
@@ -114,10 +117,13 @@ pub const DEFAULT_WINDOW_ACK_SIZE: u32 = 2_500_000;
 const MSG_SET_CHUNK_SIZE: u8 = 1;
 const MSG_ACK: u8 = 3;
 const MSG_WINDOW_ACK_SIZE: u8 = 5;
+const MSG_USER_CONTROL: u8 = 4;
 const MSG_SET_PEER_BW: u8 = 6;
 const MSG_AUDIO: u8 = 8;
 const MSG_VIDEO: u8 = 9;
+const MSG_AMF0_DATA: u8 = 18;
 const MSG_AMF0_COMMAND: u8 = 20;
+const MSG_AGGREGATE: u8 = 22;
 
 // AMF0 type markers.
 const AMF0_NUMBER: u8 = 0x00;
@@ -343,8 +349,7 @@ pub struct RtmpSession {
     hs_inbound: Vec<u8>,
     outbound: Vec<u8>,
     reader: ChunkReader,
-    flv: Vec<u8>,
-    flv_header_written: bool,
+    flv: FlvWriter,
     publishing: bool,
     /// Window Acknowledgement Size (RFC §5.4.4): the receiver sends an
     /// Acknowledgement after receiving this many bytes. Advertised to the peer at
@@ -369,8 +374,7 @@ impl RtmpSession {
             hs_inbound: Vec::new(),
             outbound: Vec::new(),
             reader: ChunkReader::new(),
-            flv: Vec::new(),
-            flv_header_written: false,
+            flv: FlvWriter::default(),
             publishing: false,
             window_ack_size: DEFAULT_WINDOW_ACK_SIZE,
             bytes_received: 0,
@@ -445,7 +449,7 @@ impl RtmpSession {
     /// Take the FLV byte stream demuxed so far (the init header is emitted once,
     /// before the first media tag).
     pub fn take_flv(&mut self) -> Vec<u8> {
-        core::mem::take(&mut self.flv)
+        self.flv.take()
     }
 
     /// Fuzzing entry: feed an attacker-controlled chunk stream straight into a
@@ -494,8 +498,7 @@ impl RtmpSession {
         match msg_type {
             MSG_AMF0_COMMAND => self.handle_command(payload),
             MSG_AUDIO | MSG_VIDEO => {
-                let tag_type = if msg_type == MSG_AUDIO { 8 } else { 9 };
-                self.write_flv_tag(tag_type, timestamp, payload);
+                self.flv.write_tag(msg_type, timestamp, payload);
             }
             _ => {} // window-ack / set-peer-bw / acknowledgement / data: ignored
         }
@@ -594,163 +597,129 @@ impl RtmpSession {
             DEFAULT_CHUNK_SIZE,
         );
     }
+}
 
-    /// Append one FLV tag (the RTMP message payload is the tag body) to the FLV
-    /// output, writing the FLV header before the first tag.
-    fn write_flv_tag(&mut self, tag_type: u8, timestamp: u32, body: &[u8]) {
-        if !self.flv_header_written {
+// the FLV byte stream an RTMP receiver produces, an RTMP media message payload being an FLV tag body
+#[derive(Debug, Default)]
+struct FlvWriter {
+    flv: Vec<u8>,
+    header_written: bool,
+}
+
+impl FlvWriter {
+    fn write_tag(&mut self, tag_type: u8, timestamp: u32, body: &[u8]) {
+        if !self.header_written {
             put_file_header(&mut self.flv, FLV_FLAG_AUDIO | FLV_FLAG_VIDEO);
-            self.flv_header_written = true;
+            self.header_written = true;
         }
         emit_tag(&mut self.flv, tag_type, timestamp, &[body]);
     }
+
+    fn take(&mut self) -> Vec<u8> {
+        core::mem::take(&mut self.flv)
+    }
 }
 
-/// The outbound chunk size the publisher negotiates up front (the 128-byte
-/// default would fragment every video keyframe into dozens of chunks).
+/// The outbound chunk size a client negotiates up front (the 128-byte default
+/// would fragment every video keyframe into dozens of chunks).
 const PUB_CHUNK_SIZE: usize = 4096;
 
-/// Publisher state machine: handshake, then the `connect` -> `createStream` ->
-/// `publish` command ladder driven by the server's replies, then `Publishing`.
+// rtmp user control events, the first two bytes of a type 4 message
+const USER_CONTROL_SET_BUFFER_LENGTH: u16 = 3;
+const USER_CONTROL_PING_REQUEST: u16 = 6;
+const USER_CONTROL_PING_RESPONSE: u16 = 7;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PubPhase {
+enum ClientPhase {
     /// Sent C0/C1; awaiting S0 + S1 + S2 (then send C2 + the `connect` command).
     Handshake,
     /// Sent `connect`; awaiting its `_result`.
     WaitConnect,
     /// Sent `createStream`; awaiting its `_result` (carries the stream id).
     WaitCreate,
-    /// Sent `publish`; awaiting `onStatus` `NetStream.Publish.Start`.
-    WaitPublish,
-    /// `Publish.Start` seen; audio/video messages flow.
-    Publishing,
+    StreamCreated,
 }
 
-/// Sans-IO RTMP publish client, the transport half of `RtmpSink`.
-/// Construct with the target `app` / `tcUrl` / stream key; the C0/C1 handshake is
-/// queued immediately. Drain [`take_outbound`](Self::take_outbound) to the socket
-/// and feed the socket's bytes to [`push`](Self::push); once
-/// [`is_publishing`](Self::is_publishing), feed an FLV byte stream to
-/// [`push_flv`](Self::push_flv). The inverse of [`RtmpSession`].
 #[derive(Debug)]
-pub struct RtmpPublisher {
+enum ClientEvent {
+    StreamCreated,
+    Message {
+        msg_type: u8,
+        timestamp: u32,
+        payload: Vec<u8>,
+    },
+}
+
+// the client half both publishing and playing share: handshake, `connect`, `createStream`, flow control
+#[derive(Debug)]
+struct RtmpClient {
     app: String,
     tc_url: String,
-    stream_key: String,
-    phase: PubPhase,
+    phase: ClientPhase,
     s_inbound: Vec<u8>,
     outbound: Vec<u8>,
     reader: ChunkReader,
     stream_id: u32,
-    flv: FlvTagReader,
-    /// Tags parsed before `Publish.Start`, replayed once publishing begins.
-    pending_media: Vec<(u8, u32, Vec<u8>)>,
     /// Use the "genuine FP" digest (complex) handshake, required by strict CDNs;
     /// C2 falls back to a plain S1 echo when the server is not genuine-FMS, so it
     /// stays compatible with simple servers. Ignored without the `rtmp` feature.
     complex: bool,
     /// The server's Window Acknowledgement Size (RFC §5.4.4), learned from its
-    /// control message: after this many unacknowledged bytes the publisher must
-    /// pause until the server sends an Acknowledgement. 0 = no window yet (unbounded).
+    /// control message. 0 = no window yet (unbounded).
     peer_window: u32,
     /// Total bytes handed to the socket (via `take_outbound`), and the sequence
     /// number the server last acknowledged (RFC §5.4.3). The unacknowledged
     /// backlog is `bytes_sent - ack_seq` in 32-bit sequence space.
     bytes_sent: u64,
     ack_seq: u32,
+    bytes_received: u64,
+    last_ack_bytes: u64,
     // AMF0 values appended to the `connect` command, from `encode_extra_connect_args`
     extra_connect_args: Vec<u8>,
 }
 
-impl RtmpPublisher {
-    /// `app` is the RTMP application (first URL path segment), `stream_key` the
-    /// rest, and `tc_url` the `rtmp://host[:port]/app` the server echoes back.
-    pub fn new(
-        app: impl Into<String>,
-        tc_url: impl Into<String>,
-        stream_key: impl Into<String>,
-    ) -> Self {
+impl RtmpClient {
+    fn new(app: String, tc_url: String) -> Self {
         let mut me = Self {
-            app: app.into(),
-            tc_url: tc_url.into(),
-            stream_key: stream_key.into(),
-            phase: PubPhase::Handshake,
+            app,
+            tc_url,
+            phase: ClientPhase::Handshake,
             s_inbound: Vec::new(),
             outbound: Vec::new(),
             reader: ChunkReader::new(),
             stream_id: 1,
-            flv: FlvTagReader::default(),
-            pending_media: Vec::new(),
             complex: true,
             peer_window: 0,
             bytes_sent: 0,
             ack_seq: 0,
+            bytes_received: 0,
+            last_ack_bytes: 0,
             extra_connect_args: Vec::new(),
         };
-        // C0 (version) + C1: a "genuine FP" digest block by default (strict-CDN
-        // ready), or a simple deterministic block if the digest is disabled.
-        me.outbound.push(RTMP_VERSION);
-        me.outbound.extend_from_slice(&client_c1(me.complex));
+        me.queue_c0_c1();
         me
     }
 
-    /// Choose the handshake: the digest (complex) handshake (default, required by
-    /// strict CDNs like Facebook Live / Wowza), or the plain simple handshake.
-    /// The complex C2 auto-falls-back to an echo against a non-genuine-FMS
-    /// server, so the default is safe against simple servers too.
-    pub fn with_complex_handshake(mut self, complex: bool) -> Self {
-        self.complex = complex;
-        // Rebuild the queued C0/C1 for the chosen mode (nothing has been sent).
+    // C0 (version) + C1: a "genuine FP" digest block, or a simple deterministic block
+    fn queue_c0_c1(&mut self) {
         self.outbound.clear();
         self.outbound.push(RTMP_VERSION);
         self.outbound.extend_from_slice(&client_c1(self.complex));
-        self
     }
 
-    pub fn with_extra_connect_args(mut self, encoded: Vec<u8>) -> Self {
-        self.extra_connect_args = encoded;
-        self
-    }
-
-    /// Whether the server has acknowledged `publish` (media may be sent).
-    pub fn is_publishing(&self) -> bool {
-        self.phase == PubPhase::Publishing
-    }
-
-    /// Take the bytes queued to send to the server (handshake + commands + media),
-    /// counting them toward the send window for flow control.
-    pub fn take_outbound(&mut self) -> Vec<u8> {
+    fn take_outbound(&mut self) -> Vec<u8> {
         let out = core::mem::take(&mut self.outbound);
         self.bytes_sent += out.len() as u64;
         out
     }
 
-    /// Unacknowledged bytes in flight: `bytes_sent - ack_seq` in the RTMP 32-bit
-    /// sequence space (RFC §5.4.3).
-    pub fn unacked_bytes(&self) -> u32 {
-        (self.bytes_sent as u32).wrapping_sub(self.ack_seq)
-    }
-
-    /// Whether the publisher has hit the server's acknowledgement window and must
-    /// pause sending media until an Acknowledgement advances the window (back-
-    /// pressure). Always false until the server has advertised a window.
-    pub fn throttled(&self) -> bool {
-        self.peer_window != 0 && self.unacked_bytes() >= self.peer_window
-    }
-
-    /// The server's advertised Window Acknowledgement Size, once learned (0 = not yet).
-    pub fn peer_window(&self) -> u32 {
-        self.peer_window
-    }
-
-    /// Feed bytes received from the server and advance the publish ladder.
-    pub fn push(&mut self, data: &[u8]) -> Result<(), PublishRefusal> {
-        if self.phase == PubPhase::Handshake {
+    fn push(&mut self, data: &[u8]) -> Result<Vec<ClientEvent>, RtmpRefusal> {
+        if self.phase == ClientPhase::Handshake {
             self.s_inbound.extend_from_slice(data);
             // Wait for the full S0 + S1 + S2 before replying (the simple handshake
             // servers send all three together after C0/C1).
             if self.s_inbound.len() < 1 + 2 * HANDSHAKE_SIZE {
-                return Ok(());
+                return Ok(Vec::new());
             }
             // C2: a digest response keyed off the server's S1 digest (complex
             // handshake), or an echo of S1 (simple / fallback). S2 is not
@@ -760,41 +729,37 @@ impl RtmpPublisher {
                 .extend_from_slice(&client_c2(self.complex, &s1));
             let leftover = self.s_inbound.split_off(1 + 2 * HANDSHAKE_SIZE);
             self.s_inbound.clear();
-            // Raise the chunk size, then open the publish ladder.
             self.send_control(MSG_SET_CHUNK_SIZE, &(PUB_CHUNK_SIZE as u32).to_be_bytes());
             self.send_connect();
-            self.phase = PubPhase::WaitConnect;
+            self.phase = ClientPhase::WaitConnect;
+            self.bytes_received += leftover.len() as u64;
             self.reader.push(&leftover);
         } else {
+            self.bytes_received += data.len() as u64;
             self.reader.push(data);
         }
-        while let Some((msg_type, _ts, payload)) = self.reader.next_message() {
-            self.handle_message(msg_type, &payload)?;
-        }
-        Ok(())
-    }
-
-    /// Feed an FLV byte stream (from `flvmux`). Its audio/video/script tags are
-    /// reframed into RTMP messages once publishing has started; earlier tags are
-    /// buffered and replayed.
-    pub fn push_flv(&mut self, data: &[u8]) {
-        self.flv.push(data);
-        while let Some((tag_type, ts, body)) = self.flv.next_tag() {
-            if self.phase == PubPhase::Publishing {
-                self.send_media(tag_type, ts, &body);
-            } else {
-                self.pending_media.push((tag_type, ts, body));
+        let mut events = Vec::new();
+        while let Some((msg_type, timestamp, payload)) = self.reader.next_message() {
+            if let Some(event) = self.handle_message(msg_type, timestamp, payload)? {
+                events.push(event);
             }
         }
+        // the server stops sending once a window's worth of its bytes is unacknowledged
+        if self.peer_window != 0
+            && self.bytes_received - self.last_ack_bytes >= u64::from(self.peer_window)
+        {
+            self.send_control(MSG_ACK, &(self.bytes_received as u32).to_be_bytes());
+            self.last_ack_bytes = self.bytes_received;
+        }
+        Ok(events)
     }
 
-    /// Advance the command ladder on the server's `_result` / `onStatus`. The
-    /// command name and (for `createStream`) the assigned stream id are all that
-    /// is needed to go on. An `_error` or an error `onStatus` ends the publish.
-    fn handle_message(&mut self, msg_type: u8, payload: &[u8]) -> Result<(), PublishRefusal> {
-        // Flow-control control messages (RFC §5.4.3-5.4.4): the server's Window
-        // Acknowledgement Size bounds the publisher's in-flight bytes, and each
-        // Acknowledgement advances the acknowledged sequence, releasing the window.
+    fn handle_message(
+        &mut self,
+        msg_type: u8,
+        timestamp: u32,
+        payload: Vec<u8>,
+    ) -> Result<Option<ClientEvent>, RtmpRefusal> {
         match msg_type {
             MSG_WINDOW_ACK_SIZE => {
                 if let Some(w) = payload.get(..4) {
@@ -803,61 +768,64 @@ impl RtmpPublisher {
                     let own_window = (self.peer_window / 2).max(1);
                     self.send_control(MSG_WINDOW_ACK_SIZE, &own_window.to_be_bytes());
                 }
-                return Ok(());
+                return Ok(None);
             }
             MSG_ACK => {
                 if let Some(w) = payload.get(..4) {
                     self.ack_seq = u32::from_be_bytes([w[0], w[1], w[2], w[3]]);
                 }
-                return Ok(());
+                return Ok(None);
             }
-            MSG_AMF0_COMMAND => {}
-            _ => return Ok(()), // set-peer-bw / user-control: ignored
-        }
-        let mut at = 0;
-        let Some(name) = amf0_read_string(payload, &mut at) else {
-            return Ok(());
-        };
-        match self.phase {
-            PubPhase::WaitConnect if name == "_result" => {
-                self.send_create_stream();
-                self.phase = PubPhase::WaitCreate;
-            }
-            PubPhase::WaitConnect | PubPhase::WaitCreate if name == "_error" => {
-                return Err(PublishRefusal::from_info(command_info(payload, at)));
-            }
-            PubPhase::WaitCreate if name == "_result" => {
-                // body: "_result", txn(number), NULL, streamId(number)
-                let _txn = amf0_read_number(payload, &mut at);
-                if payload.get(at) == Some(&AMF0_NULL) {
-                    at += 1;
+            MSG_USER_CONTROL => {
+                // nginx-rtmp drops a client that leaves a ping unanswered
+                if let Some(ping) = payload.get(..6).filter(|event| {
+                    u16::from_be_bytes([event[0], event[1]]) == USER_CONTROL_PING_REQUEST
+                }) {
+                    let mut pong = USER_CONTROL_PING_RESPONSE.to_be_bytes().to_vec();
+                    pong.extend_from_slice(&ping[2..6]);
+                    self.send_control(MSG_USER_CONTROL, &pong);
                 }
-                if let Some(sid) = amf0_read_number(payload, &mut at) {
-                    self.stream_id = sid as u32;
-                }
-                self.send_publish();
-                self.phase = PubPhase::WaitPublish;
-            }
-            PubPhase::WaitPublish if name == "onStatus" => {
-                let info = command_info(payload, at);
-                if info.get("level").is_some_and(|level| level == "error") {
-                    return Err(PublishRefusal::from_info(info));
-                }
-                if info
-                    .get("code")
-                    .is_none_or(|code| code != "NetStream.Publish.Start")
-                {
-                    return Ok(());
-                }
-                self.phase = PubPhase::Publishing;
-                let pending = core::mem::take(&mut self.pending_media);
-                for (tag_type, ts, body) in pending {
-                    self.send_media(tag_type, ts, &body);
-                }
+                return Ok(None);
             }
             _ => {}
         }
-        Ok(())
+        if self.phase == ClientPhase::StreamCreated {
+            return Ok(Some(ClientEvent::Message {
+                msg_type,
+                timestamp,
+                payload,
+            }));
+        }
+        if msg_type != MSG_AMF0_COMMAND {
+            return Ok(None);
+        }
+        let mut at = 0;
+        let Some(name) = amf0_read_string(&payload, &mut at) else {
+            return Ok(None);
+        };
+        match (self.phase, name.as_str()) {
+            (ClientPhase::WaitConnect, "_result") => {
+                self.send_create_stream();
+                self.phase = ClientPhase::WaitCreate;
+            }
+            (ClientPhase::WaitConnect | ClientPhase::WaitCreate, "_error") => {
+                return Err(RtmpRefusal::from_info(command_info(&payload, at)));
+            }
+            (ClientPhase::WaitCreate, "_result") => {
+                // body: "_result", txn(number), NULL, streamId(number)
+                let _txn = amf0_read_number(&payload, &mut at);
+                if payload.get(at) == Some(&AMF0_NULL) {
+                    at += 1;
+                }
+                if let Some(sid) = amf0_read_number(&payload, &mut at) {
+                    self.stream_id = sid as u32;
+                }
+                self.phase = ClientPhase::StreamCreated;
+                return Ok(Some(ClientEvent::StreamCreated));
+            }
+            _ => {}
+        }
+        Ok(None)
     }
 
     fn send_connect(&mut self) {
@@ -885,33 +853,6 @@ impl RtmpPublisher {
         self.send_command(0, &body);
     }
 
-    fn send_publish(&mut self) {
-        let mut body = Vec::new();
-        amf0_string(&mut body, "publish");
-        amf0_number(&mut body, 3.0);
-        body.push(AMF0_NULL);
-        amf0_string(&mut body, &self.stream_key);
-        amf0_string(&mut body, "live");
-        self.send_command(self.stream_id, &body);
-    }
-
-    pub fn unpublish(&mut self) {
-        // gst rtmp2sink and ffmpeg both send these two commands before closing
-        let mut fc_unpublish = Vec::new();
-        amf0_string(&mut fc_unpublish, "FCUnpublish");
-        amf0_number(&mut fc_unpublish, 4.0);
-        fc_unpublish.push(AMF0_NULL);
-        amf0_string(&mut fc_unpublish, &self.stream_key);
-        self.send_command(0, &fc_unpublish);
-
-        let mut delete_stream = Vec::new();
-        amf0_string(&mut delete_stream, "deleteStream");
-        amf0_number(&mut delete_stream, 5.0);
-        delete_stream.push(AMF0_NULL);
-        amf0_number(&mut delete_stream, f64::from(self.stream_id));
-        self.send_command(0, &delete_stream);
-    }
-
     /// Send a protocol control message (chunk stream id 2, message stream id 0).
     fn send_control(&mut self, msg_type: u8, payload: &[u8]) {
         write_message(
@@ -937,6 +878,166 @@ impl RtmpPublisher {
             PUB_CHUNK_SIZE,
         );
     }
+}
+
+/// Sans-IO RTMP publish client, the transport half of `RtmpSink`.
+/// Construct with the target `app` / `tcUrl` / stream key; the C0/C1 handshake is
+/// queued immediately. Drain [`take_outbound`](Self::take_outbound) to the socket
+/// and feed the socket's bytes to [`push`](Self::push); once
+/// [`is_publishing`](Self::is_publishing), feed an FLV byte stream to
+/// [`push_flv`](Self::push_flv). The inverse of [`RtmpSession`].
+#[derive(Debug)]
+pub struct RtmpPublisher {
+    client: RtmpClient,
+    stream_key: String,
+    publishing: bool,
+    flv: FlvTagReader,
+    /// Tags parsed before `Publish.Start`, replayed once publishing begins.
+    pending_media: Vec<(u8, u32, Vec<u8>)>,
+}
+
+impl RtmpPublisher {
+    /// `app` is the RTMP application (first URL path segment), `stream_key` the
+    /// rest, and `tc_url` the `rtmp://host[:port]/app` the server echoes back.
+    pub fn new(
+        app: impl Into<String>,
+        tc_url: impl Into<String>,
+        stream_key: impl Into<String>,
+    ) -> Self {
+        Self {
+            client: RtmpClient::new(app.into(), tc_url.into()),
+            stream_key: stream_key.into(),
+            publishing: false,
+            flv: FlvTagReader::default(),
+            pending_media: Vec::new(),
+        }
+    }
+
+    /// Choose the handshake: the digest (complex) handshake (default, required by
+    /// strict CDNs like Facebook Live / Wowza), or the plain simple handshake.
+    /// The complex C2 auto-falls-back to an echo against a non-genuine-FMS
+    /// server, so the default is safe against simple servers too.
+    pub fn with_complex_handshake(mut self, complex: bool) -> Self {
+        self.client.complex = complex;
+        // Rebuild the queued C0/C1 for the chosen mode (nothing has been sent).
+        self.client.queue_c0_c1();
+        self
+    }
+
+    pub fn with_extra_connect_args(mut self, encoded: Vec<u8>) -> Self {
+        self.client.extra_connect_args = encoded;
+        self
+    }
+
+    /// Whether the server has acknowledged `publish` (media may be sent).
+    pub fn is_publishing(&self) -> bool {
+        self.publishing
+    }
+
+    /// Take the bytes queued to send to the server (handshake + commands + media),
+    /// counting them toward the send window for flow control.
+    pub fn take_outbound(&mut self) -> Vec<u8> {
+        self.client.take_outbound()
+    }
+
+    /// Unacknowledged bytes in flight: `bytes_sent - ack_seq` in the RTMP 32-bit
+    /// sequence space (RFC §5.4.3).
+    pub fn unacked_bytes(&self) -> u32 {
+        (self.client.bytes_sent as u32).wrapping_sub(self.client.ack_seq)
+    }
+
+    /// Whether the publisher has hit the server's acknowledgement window and must
+    /// pause sending media until an Acknowledgement advances the window (back-
+    /// pressure). Always false until the server has advertised a window.
+    pub fn throttled(&self) -> bool {
+        self.client.peer_window != 0 && self.unacked_bytes() >= self.client.peer_window
+    }
+
+    /// The server's advertised Window Acknowledgement Size, once learned (0 = not yet).
+    pub fn peer_window(&self) -> u32 {
+        self.client.peer_window
+    }
+
+    /// Feed bytes received from the server and advance the publish ladder. An
+    /// `_error` or an error `onStatus` ends the publish.
+    pub fn push(&mut self, data: &[u8]) -> Result<(), RtmpRefusal> {
+        for event in self.client.push(data)? {
+            match event {
+                ClientEvent::StreamCreated => self.send_publish(),
+                ClientEvent::Message {
+                    msg_type: MSG_AMF0_COMMAND,
+                    payload,
+                    ..
+                } => self.handle_status(&payload)?,
+                ClientEvent::Message { .. } => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Feed an FLV byte stream (from `flvmux`). Its audio/video/script tags are
+    /// reframed into RTMP messages once publishing has started; earlier tags are
+    /// buffered and replayed.
+    pub fn push_flv(&mut self, data: &[u8]) {
+        self.flv.push(data);
+        while let Some((tag_type, ts, body)) = self.flv.next_tag() {
+            if self.publishing {
+                self.send_media(tag_type, ts, &body);
+            } else {
+                self.pending_media.push((tag_type, ts, body));
+            }
+        }
+    }
+
+    fn handle_status(&mut self, payload: &[u8]) -> Result<(), RtmpRefusal> {
+        let mut at = 0;
+        if self.publishing || amf0_read_string(payload, &mut at).as_deref() != Some("onStatus") {
+            return Ok(());
+        }
+        let info = command_info(payload, at);
+        if info.get("level").is_some_and(|level| level == "error") {
+            return Err(RtmpRefusal::from_info(info));
+        }
+        if info
+            .get("code")
+            .is_none_or(|code| code != "NetStream.Publish.Start")
+        {
+            return Ok(());
+        }
+        self.publishing = true;
+        let pending = core::mem::take(&mut self.pending_media);
+        for (tag_type, ts, body) in pending {
+            self.send_media(tag_type, ts, &body);
+        }
+        Ok(())
+    }
+
+    fn send_publish(&mut self) {
+        let mut body = Vec::new();
+        amf0_string(&mut body, "publish");
+        amf0_number(&mut body, 3.0);
+        body.push(AMF0_NULL);
+        amf0_string(&mut body, &self.stream_key);
+        amf0_string(&mut body, "live");
+        self.client.send_command(self.client.stream_id, &body);
+    }
+
+    pub fn unpublish(&mut self) {
+        // gst rtmp2sink and ffmpeg both send these two commands before closing
+        let mut fc_unpublish = Vec::new();
+        amf0_string(&mut fc_unpublish, "FCUnpublish");
+        amf0_number(&mut fc_unpublish, 4.0);
+        fc_unpublish.push(AMF0_NULL);
+        amf0_string(&mut fc_unpublish, &self.stream_key);
+        self.client.send_command(0, &fc_unpublish);
+
+        let mut delete_stream = Vec::new();
+        amf0_string(&mut delete_stream, "deleteStream");
+        amf0_number(&mut delete_stream, 5.0);
+        delete_stream.push(AMF0_NULL);
+        amf0_number(&mut delete_stream, f64::from(self.client.stream_id));
+        self.client.send_command(0, &delete_stream);
+    }
 
     /// Reframe one FLV tag as an RTMP message (the tag body is the message
     /// payload). FLV tag type == RTMP message type for audio (8) / video (9) /
@@ -948,10 +1049,10 @@ impl RtmpPublisher {
             _ => 5, // script / data
         };
         write_message(
-            &mut self.outbound,
+            &mut self.client.outbound,
             csid,
             tag_type,
-            self.stream_id,
+            self.client.stream_id,
             timestamp,
             body,
             PUB_CHUNK_SIZE,
@@ -959,10 +1060,146 @@ impl RtmpPublisher {
     }
 }
 
+// ffmpeg's default client buffer, sent after `play`
+const PLAY_BUFFER_MS: u32 = 3000;
+// `play` start -2 plays the live stream of that name, else the recorded one
+const PLAY_START_LIVE_OR_RECORDED: f64 = -2.0;
+
+/// Sans-IO RTMP play client, the transport half of `RtmpSrc` with a `location`:
+/// it connects out and *plays* one stream, turning the server's audio, video
+/// and `onMetaData` messages into an FLV byte stream. Drain
+/// [`take_outbound`](Self::take_outbound) to the socket, feed the socket's bytes
+/// to [`push`](Self::push), and take the stream with [`take_flv`](Self::take_flv).
+#[derive(Debug)]
+pub struct RtmpPlayer {
+    client: RtmpClient,
+    stream_name: String,
+    flv: FlvWriter,
+    finished: bool,
+}
+
+impl RtmpPlayer {
+    pub fn new(
+        app: impl Into<String>,
+        tc_url: impl Into<String>,
+        stream_name: impl Into<String>,
+    ) -> Self {
+        Self {
+            client: RtmpClient::new(app.into(), tc_url.into()),
+            stream_name: stream_name.into(),
+            flv: FlvWriter::default(),
+            finished: false,
+        }
+    }
+
+    pub fn take_outbound(&mut self) -> Vec<u8> {
+        self.client.take_outbound()
+    }
+
+    pub fn take_flv(&mut self) -> Vec<u8> {
+        self.flv.take()
+    }
+
+    // the server reported the stream stopped or its publisher left
+    pub fn is_finished(&self) -> bool {
+        self.finished
+    }
+
+    pub fn push(&mut self, data: &[u8]) -> Result<(), RtmpRefusal> {
+        for event in self.client.push(data)? {
+            match event {
+                ClientEvent::StreamCreated => self.send_play(),
+                ClientEvent::Message {
+                    msg_type,
+                    timestamp,
+                    payload,
+                } => self.handle_message(msg_type, timestamp, &payload)?,
+            }
+        }
+        Ok(())
+    }
+
+    fn send_play(&mut self) {
+        let mut body = Vec::new();
+        amf0_string(&mut body, "play");
+        amf0_number(&mut body, 3.0);
+        body.push(AMF0_NULL);
+        amf0_string(&mut body, &self.stream_name);
+        amf0_number(&mut body, PLAY_START_LIVE_OR_RECORDED);
+        self.client.send_command(self.client.stream_id, &body);
+        let mut buffer = USER_CONTROL_SET_BUFFER_LENGTH.to_be_bytes().to_vec();
+        buffer.extend_from_slice(&self.client.stream_id.to_be_bytes());
+        buffer.extend_from_slice(&PLAY_BUFFER_MS.to_be_bytes());
+        self.client.send_control(MSG_USER_CONTROL, &buffer);
+    }
+
+    fn handle_message(
+        &mut self,
+        msg_type: u8,
+        timestamp: u32,
+        payload: &[u8],
+    ) -> Result<(), RtmpRefusal> {
+        match msg_type {
+            MSG_AUDIO | MSG_VIDEO => self.flv.write_tag(msg_type, timestamp, payload),
+            MSG_AMF0_DATA => {
+                let mut at = 0;
+                if amf0_read_string(payload, &mut at).as_deref() == Some("onMetaData") {
+                    self.flv.write_tag(MSG_AMF0_DATA, timestamp, payload);
+                }
+            }
+            MSG_AGGREGATE => self.write_aggregate(timestamp, payload),
+            MSG_AMF0_COMMAND => self.handle_status(payload)?,
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn handle_status(&mut self, payload: &[u8]) -> Result<(), RtmpRefusal> {
+        let mut at = 0;
+        if amf0_read_string(payload, &mut at).as_deref() != Some("onStatus") {
+            return Ok(());
+        }
+        let info = command_info(payload, at);
+        if info.get("level").is_some_and(|level| level == "error") {
+            return Err(RtmpRefusal::from_info(info));
+        }
+        let code = info.get("code").map(String::as_str);
+        if matches!(
+            code,
+            Some("NetStream.Play.Stop" | "NetStream.Play.UnpublishNotify")
+        ) {
+            self.finished = true;
+        }
+        Ok(())
+    }
+
+    // an aggregate message is FLV tags back to back, each followed by its size, timed relative to the message
+    fn write_aggregate(&mut self, timestamp: u32, payload: &[u8]) {
+        let mut tags = Vec::with_capacity(4 + payload.len());
+        tags.extend_from_slice(&[0; 4]);
+        tags.extend_from_slice(payload);
+        let Some((first, _)) = tag_at(&tags, 0) else {
+            return;
+        };
+        let offset = timestamp.wrapping_sub(first.timestamp_ms);
+        let mut at = 0;
+        while let Some((tag, body)) = tag_at(&tags, at) {
+            if matches!(tag.tag_type, MSG_AUDIO | MSG_VIDEO) {
+                self.flv.write_tag(
+                    tag.tag_type,
+                    tag.timestamp_ms.wrapping_add(offset),
+                    &tags[body.clone()],
+                );
+            }
+            at = body.end;
+        }
+    }
+}
+
 /// Splits an FLV byte stream into raw tags `(tag_type, timestamp, body)`. The
 /// 9-byte FLV header (and its data offset) is consumed once; each tag is
 /// preceded by a 4-byte previous-tag-size field. The inverse of
-/// [`RtmpSession::write_flv_tag`].
+/// `FlvWriter::write_tag`.
 #[derive(Debug, Default)]
 struct FlvTagReader {
     buf: Vec<u8>,
@@ -1131,12 +1368,12 @@ fn command_info(payload: &[u8], mut at: usize) -> BTreeMap<String, String> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PublishRefusal {
+pub struct RtmpRefusal {
     pub code: String,
     pub description: String,
 }
 
-impl PublishRefusal {
+impl RtmpRefusal {
     fn from_info(mut info: BTreeMap<String, String>) -> Self {
         Self {
             code: info.remove("code").unwrap_or_default(),
@@ -1609,7 +1846,7 @@ mod tests {
         let rejected = status_reply("_error", "error", "NetConnection.Connect.Rejected");
         assert_eq!(
             publisher.push(&rejected),
-            Err(PublishRefusal {
+            Err(RtmpRefusal {
                 code: "NetConnection.Connect.Rejected".into(),
                 description: String::new(),
             })
@@ -1641,7 +1878,7 @@ mod tests {
         let bad_name = status_reply("onStatus", "error", "NetStream.Publish.BadName");
         assert_eq!(
             publisher.push(&bad_name),
-            Err(PublishRefusal {
+            Err(RtmpRefusal {
                 code: "NetStream.Publish.BadName".into(),
                 description: String::new(),
             })
@@ -1717,7 +1954,7 @@ mod tests {
         let mut stream_key = Vec::new();
         amf_string(&mut stream_key, "k");
         let mut stream_id = Vec::new();
-        amf_number(&mut stream_id, f64::from(publisher.stream_id));
+        amf_number(&mut stream_id, f64::from(publisher.client.stream_id));
         assert_eq!(
             commands,
             vec![

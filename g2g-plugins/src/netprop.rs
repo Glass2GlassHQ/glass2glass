@@ -12,6 +12,7 @@
 
 use std::net::{IpAddr, SocketAddr};
 
+#[cfg(any(feature = "udp-ingress", feature = "udp-egress"))]
 use alloc::format;
 use alloc::string::ToString;
 
@@ -49,6 +50,7 @@ pub(crate) fn get_addr_prop(addr: &SocketAddr, addr_key: &str, name: &str) -> Op
     None
 }
 
+#[cfg(any(feature = "udp-ingress", feature = "udp-egress"))]
 pub(crate) fn set_udp_uri(addr: &mut SocketAddr, value: &PropValue) -> Result<(), PropError> {
     let text = value.as_str().ok_or(PropError::Type)?;
     let address = text.strip_prefix("udp://").ok_or(PropError::Value)?;
@@ -56,6 +58,7 @@ pub(crate) fn set_udp_uri(addr: &mut SocketAddr, value: &PropValue) -> Result<()
     Ok(())
 }
 
+#[cfg(any(feature = "udp-ingress", feature = "udp-egress"))]
 pub(crate) fn udp_uri(addr: &SocketAddr) -> PropValue {
     PropValue::Str(format!("udp://{addr}"))
 }

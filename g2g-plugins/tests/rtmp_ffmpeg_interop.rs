@@ -287,3 +287,37 @@ async fn eflvmux_publishes_two_audio_tracks_to_ffmpeg() {
     assert_eq!(codecs, ["aac", "mp3"], "{streams:?}");
     assert!(streams.iter().all(|(_, frames)| *frames > 0), "{streams:?}");
 }
+
+#[tokio::test]
+#[ignore = "needs ffmpeg+ffprobe; opens a local TCP port + a temp file"]
+async fn bare_rtmp_uri_plays_a_stream_ffmpeg_serves() {
+    let port = free_port();
+    let url = format!("rtmp://127.0.0.1:{port}/live/stream");
+    let served_url = url.clone();
+    let ffmpeg = std::thread::spawn(move || {
+        Command::new("ffmpeg")
+            .args(["-v", "error", "-re", "-f", "lavfi"])
+            .args(["-i", "testsrc=size=320x240:rate=15:duration=2"])
+            .args(["-f", "lavfi", "-i", "sine=frequency=440:duration=2"])
+            .args(["-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac"])
+            .args(["-f", "flv", "-listen", "1", &served_url])
+            .status()
+            .expect("spawn ffmpeg")
+    });
+    tokio::time::sleep(PEER_READY).await;
+    let received = std::env::temp_dir().join(format!("g2g_rtmp_play_{}.flv", std::process::id()));
+    let line = format!("{url} ! filesink location={}", received.display());
+    let graph = parse_launch(&default_registry(), &line).expect("the line parses");
+    tokio::time::timeout(Duration::from_secs(20), run_graph(graph, &ZeroClock, 4))
+        .await
+        .expect("the play ends when ffmpeg finishes the stream")
+        .expect("the play runs");
+    assert!(ffmpeg.join().expect("ffmpeg thread").success());
+    let streams = ffprobe_streams(&received);
+    let _ = std::fs::remove_file(&received);
+    let codecs: Vec<&str> = streams.iter().map(|(codec, _)| codec.as_str()).collect();
+    assert_eq!(codecs, ["h264", "aac"], "{streams:?}");
+    let video_frames = streams[0].1;
+    // ffmpeg serves 2 s at 15 fps
+    assert!((25..=30).contains(&video_frames), "{streams:?}");
+}

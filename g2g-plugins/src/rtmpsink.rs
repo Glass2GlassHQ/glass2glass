@@ -40,7 +40,7 @@ use g2g_core::{
 };
 
 use crate::filesink::io_err;
-use crate::rtmp::{encode_extra_connect_args, PublishRefusal, RtmpPublisher};
+use crate::rtmp::{encode_extra_connect_args, RtmpPublisher, RtmpRefusal};
 use crate::rtmpauth::{AuthFailure, RtmpAuth, RtmpAuthmod};
 
 const LOG_CATEGORY: &str = "rtmpsink";
@@ -53,20 +53,20 @@ const DEFAULT_RTMP_PORT: u16 = 1935;
 
 /// A parsed `rtmp://host[:port]/app/streamkey` target.
 #[derive(Debug, Clone)]
-struct RtmpTarget {
-    host: String,
-    port: u16,
-    app: String,
-    tc_url: String,
-    stream_key: String,
+pub(crate) struct RtmpTarget {
+    pub(crate) host: String,
+    pub(crate) port: u16,
+    pub(crate) app: String,
+    pub(crate) tc_url: String,
+    pub(crate) stream_key: String,
     // username and password from `rtmp://user:pass@host`
-    credentials: Option<(String, String)>,
+    pub(crate) credentials: Option<(String, String)>,
 }
 
 /// Parse an RTMP URL into its connection + publish fields. `app` is the first
 /// path segment, `stream_key` the rest, `tc_url` the `rtmp://authority/app` the
 /// server expects echoed in the `connect` command.
-fn parse_rtmp_url(url: &str) -> Result<RtmpTarget, G2gError> {
+pub(crate) fn parse_rtmp_url(url: &str) -> Result<RtmpTarget, G2gError> {
     let rest = url
         .strip_prefix("rtmp://")
         .ok_or(G2gError::Hardware(HardwareError::Other))?;
@@ -232,7 +232,7 @@ impl RtmpSink {
     }
 }
 
-fn publish_refused(refusal: PublishRefusal) -> G2gError {
+fn publish_refused(refusal: RtmpRefusal) -> G2gError {
     g2g_core::g2g_error!(
         Target::category(LOG_CATEGORY),
         "the server refused the publish: {} {}",
@@ -261,7 +261,7 @@ async fn flush_out(
 async fn drive_publish(
     stream: &mut TcpStream,
     publisher: &mut RtmpPublisher,
-) -> Result<Result<(), PublishRefusal>, G2gError> {
+) -> Result<Result<(), RtmpRefusal>, G2gError> {
     flush_out(stream, publisher).await?; // C0 + C1
     let mut buf = [0u8; READ_BUF];
     while !publisher.is_publishing() {

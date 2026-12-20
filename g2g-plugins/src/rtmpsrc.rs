@@ -13,6 +13,11 @@
 //! socket is bound in `configure_pipeline` (or supplied pre-bound via
 //! `from_listener` so a test can pick an ephemeral port) and promoted to a tokio
 //! listener in `run`.
+//!
+//! With `location` set, the element instead connects to an RTMP server and
+//! plays that stream, as gst's `rtmpsrc` does, through
+//! [`RtmpPlayer`](crate::rtmp::RtmpPlayer). It sends EOS when the server closes
+//! the connection or reports the stream stopped.
 
 use core::future::Future;
 use core::pin::Pin;
@@ -21,7 +26,10 @@ use alloc::boxed::Box;
 
 use std::net::{SocketAddr, TcpListener as StdTcpListener};
 
+use alloc::string::{String, ToString};
+
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
 
 use g2g_core::frame::Frame;
 use g2g_core::query::LatencyReport;
@@ -32,12 +40,21 @@ use g2g_core::{
     PropertySpec,
 };
 
+use g2g_core::log::Target;
+use g2g_core::NetworkFailure;
+
 use crate::filesink::io_err;
-use crate::rtmp::RtmpSession;
+use crate::rtmp::{RtmpPlayer, RtmpRefusal, RtmpSession};
 
 /// TCP read buffer; one RTMP chunk fragment is at most the negotiated chunk size,
 /// well under this.
 const READ_BUF: usize = 65_536;
+
+// the RTMP port on every interface
+const DEFAULT_BIND: SocketAddr = SocketAddr::new(
+    core::net::IpAddr::V4(core::net::Ipv4Addr::UNSPECIFIED),
+    1935,
+);
 
 /// # Example
 ///
@@ -50,19 +67,34 @@ const READ_BUF: usize = 65_536;
 /// ```
 #[derive(Debug)]
 pub struct RtmpSrc {
-    bind: SocketAddr,
-    /// Bound in `configure_pipeline`, or supplied pre-bound; promoted to tokio in
-    /// `run`.
-    listener: Option<StdTcpListener>,
+    mode: RtmpSrcMode,
     configured: bool,
 }
+
+#[derive(Debug)]
+enum RtmpSrcMode {
+    Listen {
+        bind: SocketAddr,
+        /// Bound in `configure_pipeline`, or supplied pre-bound; promoted to tokio in
+        /// `run`.
+        listener: Option<StdTcpListener>,
+    },
+    // connect to the server at `location` and play its stream, as gst's rtmpsrc does
+    Play {
+        location: String,
+    },
+}
+
+const LOG_CATEGORY: &str = "rtmpsrc";
 
 impl RtmpSrc {
     /// Listen for a publisher on `bind` (e.g. `0.0.0.0:1935`, the RTMP port).
     pub fn new(bind: SocketAddr) -> Self {
         Self {
-            bind,
-            listener: None,
+            mode: RtmpSrcMode::Listen {
+                bind,
+                listener: None,
+            },
             configured: false,
         }
     }
@@ -75,8 +107,10 @@ impl RtmpSrc {
         // so mark it configured (matching `RtspServerSrc::from_listener`); a
         // redundant `configure_pipeline` call stays harmless (idempotent).
         Ok(Self {
-            bind,
-            listener: Some(listener),
+            mode: RtmpSrcMode::Listen {
+                bind,
+                listener: Some(listener),
+            },
             configured: true,
         })
     }
@@ -97,6 +131,90 @@ fn flv_frame(bytes: alloc::vec::Vec<u8>, sequence: u64) -> Frame {
         },
         sequence,
     )
+}
+
+impl RtmpSrc {
+    fn set_location(&mut self, location: &str) -> Result<(), PropError> {
+        match &self.mode {
+            _ if location.is_empty() => {
+                self.mode = RtmpSrcMode::Listen {
+                    bind: DEFAULT_BIND,
+                    listener: None,
+                };
+            }
+            RtmpSrcMode::Listen {
+                bind,
+                listener: None,
+            } if *bind == DEFAULT_BIND => {
+                self.mode = RtmpSrcMode::Play {
+                    location: location.to_string(),
+                };
+            }
+            RtmpSrcMode::Play { .. } => {
+                self.mode = RtmpSrcMode::Play {
+                    location: location.to_string(),
+                };
+            }
+            RtmpSrcMode::Listen { .. } => {
+                g2g_core::g2g_warn!(
+                    Target::category(LOG_CATEGORY),
+                    "location plays from a server, but address and port already set a listener"
+                );
+                return Err(PropError::Value);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Default for RtmpSrc {
+    fn default() -> Self {
+        Self::new(DEFAULT_BIND)
+    }
+}
+
+fn play_refused(location: &str, refusal: RtmpRefusal) -> G2gError {
+    g2g_core::g2g_error!(
+        Target::category(LOG_CATEGORY),
+        "{location} refused the play: {} {}",
+        refusal.code,
+        refusal.description
+    );
+    G2gError::Network(NetworkFailure::Connect)
+}
+
+async fn play(location: &str, out: &mut dyn OutputSink) -> Result<u64, G2gError> {
+    let target = crate::rtmpsink::parse_rtmp_url(location)?;
+    let mut stream = TcpStream::connect((target.host.as_str(), target.port))
+        .await
+        .map_err(io_err)?;
+    let mut player = RtmpPlayer::new(target.app, target.tc_url, target.stream_key);
+    let mut sequence = 0u64;
+    let mut buf = [0u8; READ_BUF];
+    loop {
+        let request = player.take_outbound();
+        if !request.is_empty() {
+            stream.write_all(&request).await.map_err(io_err)?;
+        }
+        let flv = player.take_flv();
+        if !flv.is_empty() {
+            out.push(PipelinePacket::DataFrame(flv_frame(flv, sequence)))
+                .await?;
+            sequence += 1;
+        }
+        if player.is_finished() {
+            break;
+        }
+        let n = stream.read(&mut buf).await.map_err(io_err)?;
+        if n == 0 {
+            break;
+        }
+        player
+            .push(&buf[..n])
+            .map_err(|refusal| play_refused(location, refusal))?;
+    }
+    out.push(PipelinePacket::Eos).await?;
+    Ok(sequence)
 }
 
 impl SourceLoop for RtmpSrc {
@@ -127,8 +245,22 @@ impl SourceLoop for RtmpSrc {
     }
 
     fn configure_pipeline(&mut self, _absolute_caps: &Caps) -> Result<ConfigureOutcome, G2gError> {
-        if self.listener.is_none() {
-            self.listener = Some(StdTcpListener::bind(self.bind).map_err(io_err)?);
+        match &mut self.mode {
+            RtmpSrcMode::Listen {
+                bind,
+                listener: listener @ None,
+            } => *listener = Some(StdTcpListener::bind(*bind).map_err(io_err)?),
+            RtmpSrcMode::Listen { .. } => {}
+            RtmpSrcMode::Play { location } => {
+                let target = crate::rtmpsink::parse_rtmp_url(location)?;
+                if target.credentials.is_some() {
+                    g2g_core::g2g_error!(
+                        Target::category(LOG_CATEGORY),
+                        "{location}: playing has no authentication, drop the user name and password"
+                    );
+                    return Err(G2gError::Network(NetworkFailure::Connect));
+                }
+            }
         }
         self.configured = true;
         Ok(ConfigureOutcome::Accepted)
@@ -138,7 +270,7 @@ impl SourceLoop for RtmpSrc {
         ElementMetadata::new(
             "RTMP ingest source",
             "Source/Network",
-            "Accepts an RTMP publisher and emits an FLV byte stream",
+            "Accepts an RTMP publisher, or plays a stream from an RTMP server, and emits an FLV byte stream",
             crate::AARON_BOXER,
         )
     }
@@ -158,17 +290,39 @@ impl SourceLoop for RtmpSrc {
             )
             .with_range("0", "65535")
             .with_default("1935"),
+            PropertySpec::new(
+                "location",
+                PropKind::Str,
+                "rtmp://host[:port]/app/stream to play instead of listening (empty = listen on address and port)",
+            ),
         ];
         PROPS
     }
 
     fn set_property(&mut self, name: &str, value: PropValue) -> Result<(), PropError> {
-        crate::netprop::set_addr_prop(&mut self.bind, "address", name, &value)
+        if name == "location" {
+            return self.set_location(value.as_str().ok_or(PropError::Type)?);
+        }
+        let RtmpSrcMode::Listen { bind, .. } = &mut self.mode else {
+            g2g_core::g2g_warn!(
+                Target::category(LOG_CATEGORY),
+                "`{name}` sets the listener, but location plays from a server"
+            );
+            return Err(PropError::Value);
+        };
+        crate::netprop::set_addr_prop(bind, "address", name, &value)
             .unwrap_or(Err(PropError::Unknown))
     }
 
     fn get_property(&self, name: &str) -> Option<PropValue> {
-        crate::netprop::get_addr_prop(&self.bind, "address", name)
+        match (&self.mode, name) {
+            (RtmpSrcMode::Play { location }, "location") => Some(PropValue::Str(location.clone())),
+            (RtmpSrcMode::Listen { .. }, "location") => Some(PropValue::Str(String::new())),
+            (RtmpSrcMode::Listen { bind, .. }, _) => {
+                crate::netprop::get_addr_prop(bind, "address", name)
+            }
+            (RtmpSrcMode::Play { .. }, _) => None,
+        }
     }
 
     fn run<'a>(&'a mut self, out: &'a mut dyn OutputSink) -> Self::RunFuture<'a> {
@@ -176,7 +330,12 @@ impl SourceLoop for RtmpSrc {
             if !self.configured {
                 return Err(G2gError::NotConfigured);
             }
-            let std_listener = self.listener.take().ok_or(G2gError::NotConfigured)?;
+            let std_listener = match &mut self.mode {
+                RtmpSrcMode::Listen { listener, .. } => {
+                    listener.take().ok_or(G2gError::NotConfigured)?
+                }
+                RtmpSrcMode::Play { location } => return play(location, out).await,
+            };
             std_listener.set_nonblocking(true).map_err(io_err)?;
             let listener = tokio::net::TcpListener::from_std(std_listener).map_err(io_err)?;
             let (mut stream, _addr) = listener.accept().await.map_err(io_err)?;

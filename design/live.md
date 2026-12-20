@@ -1020,6 +1020,17 @@ ladder before sending media. It is validated sans-IO by pitting the publisher
 against the server session, where an access unit survives the RTMP round trip.
 Live publish to a real endpoint is operator-validated.
 
+With `location` set, `RtmpSrc` is instead a play client, as gst's `rtmpsrc` is:
+it connects to the server and plays that stream, so `rtmp://host/app/stream !
+flvdemux` pulls. `RtmpPublisher` and `RtmpPlayer` share one `RtmpClient` that runs
+the handshake, the `connect` and `createStream` commands, the window
+acknowledgements and the ping replies. The player then sends `play` and a Set
+Buffer Length, writes audio, video, `onMetaData` and the tags inside aggregate
+messages into the FLV stream, and ends on `NetStream.Play.Stop` or
+`NetStream.Play.UnpublishNotify`. `address` and `port` configure only the
+listener, so setting them together with `location` is refused. Play is validated
+against ffmpeg serving a stream (`-listen 1`) in `rtmp_ffmpeg_interop`.
+
 Both halves also speak the HMAC-SHA256 "genuine FMS / FP" digest handshake that
 strict CDNs require (`rtmphandshake.rs`). `RtmpPublisher` sends a digest C1 and
 response C2 by default and `RtmpSession` answers and validates it, each falling

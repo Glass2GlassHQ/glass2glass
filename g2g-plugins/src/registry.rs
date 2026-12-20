@@ -22,7 +22,7 @@
 //! bytestream-format=mpegts ! tsdemux` works as text.
 
 use alloc::boxed::Box;
-use alloc::string::{String, ToString};
+use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::time::Duration;
@@ -2073,14 +2073,32 @@ pub fn default_registry() -> Registry {
 
 const PLUGIN_FEATURE_RANK_VARIABLE: &str = "G2G_PLUGIN_FEATURE_RANK";
 
+#[cfg(any(
+    feature = "rtsp",
+    feature = "udp-ingress",
+    feature = "udp-egress",
+    feature = "srt",
+    feature = "rtmp",
+    feature = "http-src",
+    feature = "icecast"
+))]
 fn whole_uri(uri: Uri<'_>) -> Option<String> {
-    Some(uri.raw.to_string())
+    Some(String::from(uri.raw))
 }
 
 fn file_uri_path(uri: Uri<'_>) -> Option<String> {
     crate::uridecodebin::file_uri_rest_to_path(uri.rest)
 }
 
+#[cfg(any(
+    feature = "rtsp",
+    feature = "udp-ingress",
+    feature = "udp-egress",
+    feature = "srt",
+    feature = "rtmp",
+    feature = "http-src",
+    feature = "icecast"
+))]
 const fn uri_stage(element: &'static str, property: &'static str) -> UriStage {
     UriStage {
         element,
@@ -2109,7 +2127,10 @@ fn register_uri_stages(reg: &mut Registry) {
         reg.register_uri_sink("srt", uri_stage("srtsink", "uri"));
     }
     #[cfg(feature = "rtmp")]
-    reg.register_uri_sink("rtmp", uri_stage("rtmpsink", "location"));
+    {
+        reg.register_uri_source("rtmp", uri_stage("rtmpsrc", "location"));
+        reg.register_uri_sink("rtmp", uri_stage("rtmpsink", "location"));
+    }
     #[cfg(feature = "http-src")]
     {
         reg.register_uri_source("http", uri_stage("httpsrc", "location"));
@@ -3229,9 +3250,9 @@ fn register_aliases(reg: &mut Registry) {
     for name in ["mpg123audiodec", "avdec_mp3"] {
         reg.register_alias(name, &["ffmpegaudiodec", "mpegaudiodec"]);
     }
-    // gst's rtmp2 sink takes the same `location` URL as `rtmpsink`. `rtmp2src`
-    // has no alias: `rtmpsrc` listens for a publisher on `address` / `port`.
+    // gst's rtmp2 elements take the same `location` URL as `rtmpsrc` and `rtmpsink`
     reg.register_alias("rtmp2sink", &["rtmpsink"]);
+    reg.register_alias("rtmp2src", &["rtmpsrc"]);
 }
 
 /// One feature-gated launch element: the name a pipeline writes, the cargo
@@ -4338,7 +4359,7 @@ fn register_feature_gated(reg: &mut Registry) {
         Caps::ByteStream {
             encoding: ByteStreamEncoding::Flv,
         },
-        || Box::new(RtmpSrc::new("0.0.0.0:1935".parse().unwrap())),
+        || Box::new(RtmpSrc::default()),
     ));
 
     // Linux capture / decode / display.
