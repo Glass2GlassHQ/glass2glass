@@ -581,6 +581,11 @@ impl Cea608 {
             self.disp.rows[r - 1] = self.disp.rows[r];
         }
         self.disp.rows[ROWS - 1] = [' '; COLS];
+        // CEA-608 roll-up erases a row once it scrolls above the 2, 3 or 4 row window
+        let rows_above_window = self.base_row.saturating_sub(self.roll_rows);
+        for row in &mut self.disp.rows[..rows_above_window] {
+            *row = [' '; COLS];
+        }
         self.col = 0;
         self.row = self.base_row;
         self.disp_start = (!self.disp.is_empty()).then_some(now);
@@ -2157,6 +2162,20 @@ mod tests {
         assert_eq!((cues[0].start_ns, cues[0].end_ns), (100, 200));
         assert_eq!(cues[1].text, "AB\nCD");
         assert_eq!((cues[1].start_ns, cues[1].end_ns), (200, 500));
+    }
+
+    #[test]
+    fn roll_up_drops_a_row_that_scrolls_out_of_its_window() {
+        let mut dec = Cea608::new();
+        dec.push_pair(parity(0x14), parity(0x25), 0); // RU2
+        dec.push_pair(parity(b'A'), parity(b'B'), 100);
+        dec.push_pair(parity(0x14), parity(0x2D), 200); // CR
+        dec.push_pair(parity(b'C'), parity(b'D'), 300);
+        dec.push_pair(parity(0x14), parity(0x2D), 400); // CR: "AB" leaves the two rows
+        dec.push_pair(parity(b'E'), parity(b'F'), 500);
+        dec.flush(600);
+        let texts: Vec<String> = dec.take_cues().into_iter().map(|cue| cue.text).collect();
+        assert_eq!(texts, ["AB", "AB\nCD", "CD\nEF"]);
     }
 
     #[test]
