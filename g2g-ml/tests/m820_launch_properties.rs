@@ -442,6 +442,25 @@ fn register_adds_the_ml_elements_by_name() {
         };
         assert!((mask - 0.5).abs() < 1e-6);
     }
+    #[cfg(feature = "analytics")]
+    {
+        assert!(reg.inspect("videotensorpreproc").is_some());
+        let e = reg
+            .make_element("ctctexttensordec")
+            .expect("ctctexttensordec builds bare");
+        assert_eq!(e.get_property("blank-index"), Some(PropValue::Uint(0)));
+    }
+    #[cfg(all(feature = "ort", feature = "analytics"))]
+    {
+        let e = reg
+            .make_element("orttensorinfer")
+            .expect("orttensorinfer builds bare");
+        assert_eq!(e.get_property("model"), Some(PropValue::Str(String::new())));
+        assert_eq!(
+            e.get_property("execution-provider"),
+            Some(PropValue::Str("cpu".into()))
+        );
+    }
     // WgpuInference is not text-constructible (it takes weight tensors).
     assert!(reg.inspect("wgpuinference").is_none());
 }

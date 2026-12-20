@@ -6,6 +6,7 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M2756: `ctctexttensordec` reads text out of a CTC recogniser's output and ties it to the box it came from.
 - M2755: `orttensorinfer` runs an ONNX model on a tensor attached to the frame, at that tensor's own shape.
 - M2754: `videotensorpreproc` crops the detections of one class into a batched model input tensor attached to the frame.
 - M2753: `AnalyticsMeta` gains a `RecognizedText` node and `NamedTensor` maps each batch row to its source node.

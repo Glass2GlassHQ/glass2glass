@@ -856,6 +856,16 @@ row, and the outputs are stacked into one tensor. Caps pass through unchanged,
 and a frame without the tensor goes on without a run. `execution-provider` and
 `device-id` behave as on `ortinfer`.
 
+`g2g-ml::ctcdecode::CtcTextDecoder` (`ctctexttensordec`, `analytics` feature)
+decodes a CTC text recogniser's `[rows, steps, classes]` probability tensor,
+greedy: the best class at each step, repeats collapsed, blanks dropped. Each row
+becomes a `RecognizedText` node whose confidence is the mean probability of its
+kept steps, with a `Contains` relation from the node in `row_nodes`, so the text
+belongs to the box it was read from. `dictionary-file` lists the tokens in class
+order without the blank, `blank-index` places the blank (0 by default), and
+`implicit-space=true` adds a space class after the tokens. A class count that
+differs from the dictionary fails the frame.
+
 ### Following a region
 
 `g2g-plugins::trackcrop::TrackCrop` (`trackcrop`, `analytics` feature) cuts a

@@ -98,6 +98,8 @@ pub mod detect;
 // mask-prototype outputs -> AnalyticsMeta Segmentation + Roi nodes. Pure Rust,
 // no inference engine, so a browser ort-web caller can decode with it too.
 #[cfg(feature = "analytics")]
+pub mod ctcdecode;
+#[cfg(feature = "analytics")]
 pub mod segmentation;
 #[cfg(feature = "analytics")]
 pub mod videotensorpreproc;
