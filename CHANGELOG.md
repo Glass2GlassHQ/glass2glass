@@ -6,6 +6,7 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M2768: `wgpupreprocess` takes `vendor` and `device-id` to choose the GPU system-memory frames are uploaded to.
 - M2767: `videotensorpreproc` crops wgpu and HIP frames on the GPU, and `orttensorinfer` reads the tensor there.
 - wgpu instances are created one at a time, where two threads creating them at once could segfault in the Vulkan loader.
 - M2766: `ccinsert` is a launch element with a pop-on or roll-up `mode`.

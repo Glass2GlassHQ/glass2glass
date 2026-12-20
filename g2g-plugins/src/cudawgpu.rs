@@ -2040,27 +2040,12 @@ impl Drop for CudaExternalBuffer {
 }
 
 pub fn cuda_pci_bus_id(device_ordinal: i32) -> Result<String, G2gError> {
-    use cuda_ffi as c;
-    // cuda writes "domain:bus:device.function", 12 characters plus the terminator
-    let mut text = [0u8; 16];
-    // SAFETY: `text` is writable for the length passed.
-    unsafe {
-        crate::cuda_driver_ffi::init_driver()?;
-        let mut device = 0i32;
-        check(c::cu_device_get(&mut device, device_ordinal))?;
-        check(c::cu_device_get_pci_bus_id(
-            text.as_mut_ptr().cast(),
-            text.len() as i32,
-            device,
-        ))?;
-    }
-    let end = text
-        .iter()
-        .position(|&byte| byte == 0)
-        .ok_or(G2gError::Hardware(HardwareError::Other))?;
-    core::str::from_utf8(&text[..end])
-        .map(String::from)
-        .map_err(|_| G2gError::Hardware(HardwareError::Other))
+    use crate::cuda_driver_ffi as driver;
+    driver::init_driver()?;
+    let mut device = 0i32;
+    // SAFETY: `device` is a live out-param, and cuDeviceGet validates the ordinal.
+    check(unsafe { driver::cu_device_get(&mut device, device_ordinal) })?;
+    driver::device_pci_bus_id(device)
 }
 
 /// CUDA Driver API external-memory FFI for the interop bridge. Extends the
@@ -2195,11 +2180,6 @@ mod cuda_ffi {
             device_pointer: *mut u64,
             ext_mem: CuExternalMemory,
             buffer_desc: *const CudaExternalMemoryBufferDesc,
-        ) -> i32;
-        pub fn cu_device_get_pci_bus_id = "cuDeviceGetPCIBusId"(
-            pci_bus_id: *mut core::ffi::c_char,
-            len: i32,
-            device: i32,
         ) -> i32;
     }
 }

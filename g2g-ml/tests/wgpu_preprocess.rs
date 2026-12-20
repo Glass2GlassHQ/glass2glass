@@ -615,3 +615,69 @@ async fn rgba_bytes_and_rgba_texture_give_the_same_tensor() {
         }
     }
 }
+
+#[cfg(all(any(target_os = "linux", windows), feature = "hip"))]
+#[tokio::test]
+async fn vendor_and_device_id_pick_the_gpu_system_frames_are_uploaded_to() {
+    use g2g_core::memory::GpuVendor;
+    use g2g_core::PropValue;
+    use g2g_plugins::hip::HipDevice;
+
+    let _gpu = GPU_LOCK.lock().await;
+    let mut checked = 0;
+    for (vendor, name) in [(GpuVendor::Amd, "amd"), (GpuVendor::Nvidia, "nvidia")] {
+        let Ok(device) = HipDevice::open(vendor, 0) else {
+            eprintln!("skipping {name}: no {name} GPU 0 on this host");
+            continue;
+        };
+        let bus_id = device.pci_bus_id().expect("pci bus id");
+
+        let mut element = WgpuPreprocess::new().with_gpu_output();
+        element
+            .set_property("vendor", PropValue::Str(name.into()))
+            .expect("vendor");
+        element
+            .set_property("device-id", PropValue::Int(0))
+            .expect("device-id");
+        element
+            .configure_pipeline(&nv12_caps(4, 2))
+            .expect("configure NV12");
+        let mut out = Collect::default();
+        element
+            .process(
+                PipelinePacket::DataFrame(nv12_frame(vec![128; 12], 0, 0)),
+                &mut out,
+            )
+            .await
+            .expect("preprocess");
+
+        let tensor = out
+            .packets
+            .iter()
+            .find_map(|packet| match packet {
+                PipelinePacket::DataFrame(frame) => Some(frame),
+                _ => None,
+            })
+            .expect("a tensor frame");
+        let MemoryDomain::WgpuBuffer(buffer) = &tensor.domain else {
+            panic!("gpu-output must emit a wgpu buffer");
+        };
+        let adapter = buffer
+            .keep_alive()
+            .as_any()
+            .downcast_ref::<WgpuBufferOwner>()
+            .expect("a wgpupreprocess buffer")
+            .device()
+            .adapter_info();
+        assert!(
+            adapter.device_pci_bus_id.eq_ignore_ascii_case(&bus_id),
+            "vendor={name} uploaded to {} at PCI {}, not {bus_id}",
+            adapter.name,
+            adapter.device_pci_bus_id
+        );
+        checked += 1;
+    }
+    if checked == 0 {
+        eprintln!("skipping: no HIP or CUDA GPU on this host");
+    }
+}

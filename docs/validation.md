@@ -145,7 +145,6 @@ cargo test -p g2g-ml --features cuda --test ort_inference -- --nocapture
 mkdir -p ~/.cache/g2g-migraphx
 ORT_LIB_LOCATION=/usr/lib64 ORT_PREFER_DYNAMIC_LINK=1 \
   ORT_MIGRAPHX_MODEL_CACHE_PATH=~/.cache/g2g-migraphx \
-  VK_DRIVER_FILES=/usr/share/vulkan/icd.d/radeon_icd.x86_64.json \
   cargo test -p g2g-ml --features ort-hip-wgpu --test ort_wgpu_tensor
 
 # ortinfer reading hipconvertscale's output in place. The CUDA provider needs

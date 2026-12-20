@@ -707,6 +707,8 @@ pub struct WgpuPreprocess {
     /// (no GPU->CPU read-back) instead of `MemoryDomain::System`. Lets a
     /// downstream GPU consumer read the tensor on-device.
     gpu_output: bool,
+    #[cfg(all(any(target_os = "linux", windows), feature = "hip"))]
+    upload_device: g2g_plugins::hipdeviceid::HipDeviceChoice,
 }
 
 impl Default for WgpuPreprocess {
@@ -736,6 +738,8 @@ impl WgpuPreprocess {
             last_caps: None,
             emitted: 0,
             gpu_output: false,
+            #[cfg(all(any(target_os = "linux", windows), feature = "hip"))]
+            upload_device: Default::default(),
         }
     }
 
@@ -789,7 +793,35 @@ impl WgpuPreprocess {
         if self.gpu.is_some() {
             return Ok(());
         }
-        self.gpu = Some(build_gpu(self.width, self.height, self.format, self.colorimetry).await?);
+        #[cfg(not(all(windows, feature = "ort-winml-wgpu")))]
+        let instance = g2g_plugins::gpu::new_wgpu_instance(
+            wgpu::InstanceDescriptor::new_without_display_handle(),
+        );
+        #[cfg(all(windows, feature = "ort-winml-wgpu"))]
+        let instance = {
+            // wgpu picks Vulkan on Windows by default, and onnx runtime imports only D3D12 buffers
+            let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+            descriptor.backends = wgpu::Backends::DX12;
+            g2g_plugins::gpu::new_wgpu_instance(descriptor)
+        };
+        #[cfg(all(any(target_os = "linux", windows), feature = "hip"))]
+        let adapter = if self.upload_device.is_set() {
+            adapter_of(&instance, &self.upload_device).await?
+        } else {
+            high_performance_adapter(&instance).await?
+        };
+        #[cfg(not(all(any(target_os = "linux", windows), feature = "hip")))]
+        let adapter = high_performance_adapter(&instance).await?;
+        self.gpu = Some(
+            build_gpu(
+                &adapter,
+                self.width,
+                self.height,
+                self.format,
+                self.colorimetry,
+            )
+            .await?,
+        );
         Ok(())
     }
 
@@ -1480,6 +1512,11 @@ impl AsyncElement for WgpuPreprocess {
         Ok(ConfigureOutcome::Accepted)
     }
 
+    #[cfg(all(any(target_os = "linux", windows), feature = "hip"))]
+    fn gpu_device(&self) -> Option<g2g_core::memory::GpuDevice> {
+        self.upload_device.declared()
+    }
+
     fn properties(&self) -> &'static [PropertySpec] {
         WGPU_PREPROCESS_PROPS
     }
@@ -1488,6 +1525,14 @@ impl AsyncElement for WgpuPreprocess {
         match name {
             "gpu-output" => {
                 self.gpu_output = value.as_bool().ok_or(PropError::Type)?;
+                Ok(())
+            }
+            #[cfg(all(any(target_os = "linux", windows), feature = "hip"))]
+            "device-id" | "vendor" => {
+                self.upload_device
+                    .set_property(name, &value)
+                    .ok_or(PropError::Unknown)??;
+                self.gpu = None;
                 Ok(())
             }
             #[cfg(all(target_os = "linux", feature = "dmabuf-wgpu"))]
@@ -1504,6 +1549,8 @@ impl AsyncElement for WgpuPreprocess {
     fn get_property(&self, name: &str) -> Option<PropValue> {
         match name {
             "gpu-output" => Some(PropValue::Bool(self.gpu_output)),
+            #[cfg(all(any(target_os = "linux", windows), feature = "hip"))]
+            "device-id" | "vendor" => self.upload_device.get_property(name),
             #[cfg(all(target_os = "linux", feature = "dmabuf-wgpu"))]
             "import-adapter" => Some(PropValue::Str(self.import_adapter.name().into())),
             _ => None,
@@ -1606,14 +1653,34 @@ const GPU_OUTPUT_PROP: PropertySpec = PropertySpec::new(
     "emit the tensor as a GPU buffer instead of reading it back to system memory",
 );
 
-#[cfg(all(target_os = "linux", feature = "dmabuf-wgpu"))]
+#[cfg(all(any(target_os = "linux", windows), feature = "hip"))]
+const DEVICE_ID_PROP: PropertySpec = PropertySpec::new(
+    "device-id",
+    PropKind::Int,
+    "HIP or CUDA ordinal of the GPU system-memory frames are uploaded to, \
+     -1 with vendor unknown for the high-performance GPU",
+)
+.with_default("-1")
+.with_range("-1", "2147483647");
+
+#[cfg(all(any(target_os = "linux", windows), feature = "hip"))]
+const VENDOR_PROP: PropertySpec = PropertySpec::new(
+    "vendor",
+    PropKind::Str,
+    "vendor of the GPU system-memory frames are uploaded to, unknown tries AMD then NVIDIA",
+)
+.with_default("unknown")
+.with_enum_values("unknown | amd | nvidia");
+
 static WGPU_PREPROCESS_PROPS: &[PropertySpec] = &[
     GPU_OUTPUT_PROP,
+    #[cfg(all(target_os = "linux", feature = "dmabuf-wgpu"))]
     g2g_plugins::dmabufwgpu::IMPORT_ADAPTER_PROP,
+    #[cfg(all(any(target_os = "linux", windows), feature = "hip"))]
+    DEVICE_ID_PROP,
+    #[cfg(all(any(target_os = "linux", windows), feature = "hip"))]
+    VENDOR_PROP,
 ];
-
-#[cfg(not(all(target_os = "linux", feature = "dmabuf-wgpu")))]
-static WGPU_PREPROCESS_PROPS: &[PropertySpec] = &[GPU_OUTPUT_PROP];
 
 /// Every readable raw format at any geometry in; no source template, because the
 /// output tensor's shape follows the negotiated input geometry.
@@ -1641,7 +1708,42 @@ fn gpu_err<E>(_e: E) -> G2gError {
     G2gError::Hardware(HardwareError::Other)
 }
 
+async fn high_performance_adapter(instance: &wgpu::Instance) -> Result<wgpu::Adapter, G2gError> {
+    instance
+        .request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            ..Default::default()
+        })
+        .await
+        .map_err(gpu_err)
+}
+
+#[cfg(all(any(target_os = "linux", windows), feature = "hip"))]
+async fn adapter_of(
+    instance: &wgpu::Instance,
+    device: &g2g_plugins::hipdeviceid::HipDeviceChoice,
+) -> Result<wgpu::Adapter, G2gError> {
+    let bus_id = device.open()?.pci_bus_id()?;
+    let adapters = instance.enumerate_adapters(wgpu::Backends::all()).await;
+    adapters
+        .into_iter()
+        .find(|adapter| {
+            adapter
+                .get_info()
+                .device_pci_bus_id
+                .eq_ignore_ascii_case(&bus_id)
+        })
+        .ok_or_else(|| {
+            g2g_core::g2g_error!(
+                g2g_core::log::Target::category("WgpuPreprocess"),
+                "no wgpu adapter is at PCI {bus_id}, the bus id of {device:?}"
+            );
+            G2gError::Hardware(HardwareError::Wgpu)
+        })
+}
+
 async fn build_gpu(
+    adapter: &wgpu::Adapter,
     width: u32,
     height: u32,
     format: RawVideoFormat,
@@ -1653,23 +1755,6 @@ async fn build_gpu(
         .unpadded_frame_bytes(width, height)
         .ok_or(G2gError::CapsMismatch)? as usize;
 
-    #[cfg(not(all(windows, feature = "ort-winml-wgpu")))]
-    let instance =
-        g2g_plugins::gpu::new_wgpu_instance(wgpu::InstanceDescriptor::new_without_display_handle());
-    #[cfg(all(windows, feature = "ort-winml-wgpu"))]
-    let instance = {
-        // wgpu picks Vulkan on Windows by default, and onnx runtime imports only D3D12 buffers
-        let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
-        descriptor.backends = wgpu::Backends::DX12;
-        g2g_plugins::gpu::new_wgpu_instance(descriptor)
-    };
-    let adapter = instance
-        .request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            ..Default::default()
-        })
-        .await
-        .map_err(gpu_err)?;
     let (device, queue) = adapter
         .request_device(&wgpu::DeviceDescriptor::default())
         .await

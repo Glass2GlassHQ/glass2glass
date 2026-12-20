@@ -26,7 +26,7 @@ pub(crate) const HIP_VENDOR_PROP: PropertySpec = PropertySpec::new(
 .with_enum_values("unknown | amd | nvidia");
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct HipDeviceChoice {
+pub struct HipDeviceChoice {
     vendor: Option<GpuVendor>,
     device_id: Option<i32>,
 }
@@ -39,11 +39,11 @@ impl HipDeviceChoice {
         }
     }
 
-    pub(crate) fn is_set(&self) -> bool {
+    pub fn is_set(&self) -> bool {
         self.vendor.is_some() || self.device_id.is_some()
     }
 
-    pub(crate) fn declared(&self) -> Option<GpuDevice> {
+    pub fn declared(&self) -> Option<GpuDevice> {
         self.vendor.map(|vendor| GpuDevice {
             vendor,
             ordinal: self.device_id.unwrap_or(0),
@@ -55,7 +55,7 @@ impl HipDeviceChoice {
         !self.is_set() || (vendor_matches && self.device_id.unwrap_or(0) == buffer.device_ordinal)
     }
 
-    pub(crate) fn open(&self) -> Result<Arc<HipDevice>, G2gError> {
+    pub fn open(&self) -> Result<Arc<HipDevice>, G2gError> {
         let ordinal = self.device_id.unwrap_or(0);
         match self.vendor {
             Some(vendor) => HipDevice::open(vendor, ordinal),
@@ -65,11 +65,7 @@ impl HipDeviceChoice {
     }
 
     // `None` when `name` is neither `device-id` nor `vendor`
-    pub(crate) fn set_property(
-        &mut self,
-        name: &str,
-        value: &PropValue,
-    ) -> Option<Result<(), PropError>> {
+    pub fn set_property(&mut self, name: &str, value: &PropValue) -> Option<Result<(), PropError>> {
         match name {
             "device-id" => Some(self.set_device_id(value)),
             "vendor" => Some(self.set_vendor(value)),
@@ -97,7 +93,7 @@ impl HipDeviceChoice {
         Ok(())
     }
 
-    pub(crate) fn get_property(&self, name: &str) -> Option<PropValue> {
+    pub fn get_property(&self, name: &str) -> Option<PropValue> {
         match name {
             "device-id" => Some(PropValue::Int(self.device_id.map_or(-1, i64::from))),
             "vendor" => Some(PropValue::Str(

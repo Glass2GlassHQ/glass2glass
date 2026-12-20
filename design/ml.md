@@ -287,7 +287,11 @@ memory.
 `ort-hip-wgpu` does the same on an AMD GPU: the adapter's PCI vendor picks the
 import, so a tensor on an AMD device goes to `hipImportExternalMemory`
 (`g2g-plugins::hip`, `libamdhip64` loaded at run time) and reaches the MIGraphX
-provider as an ONNX Runtime `Hip` tensor. ONNX Runtime dropped its ROCm provider
+provider as an ONNX Runtime `Hip` tensor. With the `hip` feature, `wgpupreprocess`
+takes `vendor` and `device-id`, a HIP or CUDA ordinal, and opens the wgpu adapter
+at that device's PCI bus id, so `vendor=amd` uploads system-memory frames to the
+AMD GPU of a host whose high-performance adapter is NVIDIA. It reports that
+device to the domain splice and the placement planner. ONNX Runtime dropped its ROCm provider
 in 1.23, so MIGraphX is the only AMD provider and needs an ONNX Runtime built
 with it, such as Fedora 45's `onnxruntime-migraphx` (1.26 on ROCm 7.2). That
 build turns an unset model cache directory into the path `""`, which fails every

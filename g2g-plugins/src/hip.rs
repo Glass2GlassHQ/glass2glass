@@ -285,19 +285,12 @@ impl Drop for HipExternalBuffer {
 }
 
 pub fn hip_pci_bus_id(device_ordinal: i32) -> Result<String, G2gError> {
-    // hip writes "domain:bus:device.function", 12 characters plus the terminator
-    let mut text = [0u8; 16];
+    let mut text = [0u8; cuda::PCI_BUS_ID_LEN];
     // SAFETY: `text` is writable for the length passed.
     check(unsafe {
         hip_device_get_pci_bus_id(text.as_mut_ptr().cast(), text.len() as i32, device_ordinal)
     })?;
-    let end = text
-        .iter()
-        .position(|&byte| byte == 0)
-        .ok_or(G2gError::Hardware(HardwareError::Other))?;
-    core::str::from_utf8(&text[..end])
-        .map(String::from)
-        .map_err(|_| G2gError::Hardware(HardwareError::Other))
+    cuda::pci_bus_id_text(&text)
 }
 
 #[derive(Debug)]
@@ -381,6 +374,13 @@ impl HipDevice {
         };
         self.check(code)?;
         Ok(crate::gpudevice::cuda_name(&text))
+    }
+
+    pub fn pci_bus_id(&self) -> Result<String, G2gError> {
+        match self.backend {
+            Backend::Amd => hip_pci_bus_id(self.ordinal),
+            Backend::Nvidia { device, .. } => cuda::device_pci_bus_id(device),
+        }
     }
 
     pub(crate) fn cuda_context(&self) -> Option<u64> {

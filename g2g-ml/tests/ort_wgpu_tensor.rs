@@ -9,8 +9,7 @@
 //!
 //! ```sh
 //! cargo test -p g2g-ml --features ort-cuda-wgpu --test ort_wgpu_tensor
-//! VK_DRIVER_FILES=/usr/share/vulkan/icd.d/radeon_icd.x86_64.json \
-//!   ORT_LIB_LOCATION=... cargo test -p g2g-ml --features ort-hip-wgpu --test ort_wgpu_tensor
+//! ORT_LIB_LOCATION=... cargo test -p g2g-ml --features ort-hip-wgpu --test ort_wgpu_tensor
 //! cargo test -p g2g-ml --features ort-winml-wgpu --test ort_wgpu_tensor
 //! ```
 
@@ -96,6 +95,16 @@ fn preprocessor(gpu_output: bool) -> WgpuPreprocess {
     preprocess
 }
 
+fn gpu_preprocessor(upload_vendor: Option<&str>) -> WgpuPreprocess {
+    let mut preprocess = preprocessor(true);
+    if let Some(vendor) = upload_vendor {
+        preprocess
+            .set_property("vendor", PropValue::Str(vendor.into()))
+            .expect("vendor");
+    }
+    preprocess
+}
+
 async fn preprocess(preprocess: &mut WgpuPreprocess, luma: [u8; 8]) -> Frame {
     let mut out = Collect::default();
     preprocess
@@ -159,12 +168,12 @@ fn vendor(tensor: &Frame) -> u32 {
         .vendor
 }
 
-async fn gpu_matches_cpu(provider: &str, gpu_vendor: u32) {
+async fn gpu_matches_cpu(provider: &str, gpu_vendor: u32, upload_vendor: Option<&str>) {
     if !gpu_available().await {
         eprintln!("skipping: no wgpu adapter on this host");
         return;
     }
-    let gpu_tensor = preprocess(&mut preprocessor(true), FIRST_LUMA).await;
+    let gpu_tensor = preprocess(&mut gpu_preprocessor(upload_vendor), FIRST_LUMA).await;
     if vendor(&gpu_tensor) != gpu_vendor {
         eprintln!("skipping: wgpupreprocess is not on a {gpu_vendor:#06x} GPU");
         return;
@@ -179,12 +188,16 @@ async fn gpu_matches_cpu(provider: &str, gpu_vendor: u32) {
     assert_eq!(from_gpu, from_host);
 }
 
-async fn held_tensors_keep_their_values(provider: &str, gpu_vendor: u32) {
+async fn held_tensors_keep_their_values(
+    provider: &str,
+    gpu_vendor: u32,
+    upload_vendor: Option<&str>,
+) {
     if !gpu_available().await {
         eprintln!("skipping: no wgpu adapter on this host");
         return;
     }
-    let mut gpu = preprocessor(true);
+    let mut gpu = gpu_preprocessor(upload_vendor);
     let first = preprocess(&mut gpu, FIRST_LUMA).await;
     if vendor(&first) != gpu_vendor {
         eprintln!("skipping: wgpupreprocess is not on a {gpu_vendor:#06x} GPU");
@@ -210,35 +223,35 @@ async fn held_tensors_keep_their_values(provider: &str, gpu_vendor: u32) {
 #[cfg(feature = "ort-cuda-wgpu")]
 #[tokio::test]
 async fn cuda_runs_on_the_gpu_tensor_and_matches_the_cpu() {
-    gpu_matches_cpu("cuda", 0x10de).await;
+    gpu_matches_cpu("cuda", 0x10de, None).await;
 }
 
 #[cfg(feature = "ort-cuda-wgpu")]
 #[tokio::test]
 async fn cuda_reads_each_held_tensor_from_its_own_buffer() {
-    held_tensors_keep_their_values("cuda", 0x10de).await;
+    held_tensors_keep_their_values("cuda", 0x10de, None).await;
 }
 
 #[cfg(feature = "ort-hip-wgpu")]
 #[tokio::test]
 async fn migraphx_runs_on_the_gpu_tensor_and_matches_the_cpu() {
-    gpu_matches_cpu("migraphx", 0x1002).await;
+    gpu_matches_cpu("migraphx", 0x1002, Some("amd")).await;
 }
 
 #[cfg(feature = "ort-hip-wgpu")]
 #[tokio::test]
 async fn migraphx_reads_each_held_tensor_from_its_own_buffer() {
-    held_tensors_keep_their_values("migraphx", 0x1002).await;
+    held_tensors_keep_their_values("migraphx", 0x1002, Some("amd")).await;
 }
 
 #[cfg(all(windows, feature = "ort-winml-wgpu"))]
 #[tokio::test]
 async fn tensorrt_rtx_runs_on_the_gpu_tensor_and_matches_the_cpu() {
-    gpu_matches_cpu("nvtensorrtrtx", 0x10de).await;
+    gpu_matches_cpu("nvtensorrtrtx", 0x10de, None).await;
 }
 
 #[cfg(all(windows, feature = "ort-winml-wgpu"))]
 #[tokio::test]
 async fn tensorrt_rtx_reads_each_held_tensor_from_its_own_buffer() {
-    held_tensors_keep_their_values("nvtensorrtrtx", 0x10de).await;
+    held_tensors_keep_their_values("nvtensorrtrtx", 0x10de, None).await;
 }

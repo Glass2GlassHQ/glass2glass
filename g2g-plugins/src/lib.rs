@@ -2290,7 +2290,7 @@ pub mod hipcompositor;
 #[cfg(all(any(target_os = "linux", windows), feature = "hip"))]
 pub mod hipconvertscale;
 #[cfg(all(any(target_os = "linux", windows), feature = "hip"))]
-mod hipdeviceid;
+pub mod hipdeviceid;
 #[cfg(all(any(target_os = "linux", windows), feature = "hip"))]
 pub mod hipdownload;
 #[cfg(all(any(target_os = "linux", windows), feature = "hip"))]

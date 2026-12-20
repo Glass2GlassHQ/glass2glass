@@ -4,6 +4,8 @@
 
 // libcuda exports the `_v2` symbols that cuda.h `#define`s the unsuffixed names to.
 
+#[cfg(any(feature = "hip", feature = "cuda-wgpu"))]
+use alloc::string::String;
 use core::ffi::c_void;
 
 use g2g_core::{G2gError, HardwareError};
@@ -71,6 +73,8 @@ crate::shared_library::shared_library! {
     pub(crate) fn cu_init = "cuInit"(flags: u32) -> CuResult;
     pub(crate) fn cu_device_get = "cuDeviceGet"(device: *mut CuDevice, ordinal: i32) -> CuResult;
     pub(crate) fn cu_device_get_name = "cuDeviceGetName"(name: *mut core::ffi::c_char, len: i32, device: CuDevice) -> CuResult;
+    #[cfg(any(feature = "hip", feature = "cuda-wgpu"))]
+    pub(crate) fn cu_device_get_pci_bus_id = "cuDeviceGetPCIBusId"(pci_bus_id: *mut core::ffi::c_char, len: i32, device: CuDevice) -> CuResult;
     #[cfg(any(feature = "nvdec", feature = "local-ipc", all(test, feature = "nvenc")))]
     pub(crate) fn cu_ctx_create = "cuCtxCreate_v2"(context: *mut CuContext, flags: u32, device: CuDevice) -> CuResult;
     #[cfg(any(feature = "nvdec", feature = "local-ipc", all(test, feature = "nvenc")))]
@@ -153,6 +157,31 @@ pub(crate) fn check(code: CuResult) -> Result<(), G2gError> {
         CUDA_SUCCESS => Ok(()),
         code => Err(G2gError::Hardware(HardwareError::Cuda(code))),
     }
+}
+
+#[cfg(any(feature = "hip", feature = "cuda-wgpu"))]
+// cuda and hip write "domain:bus:device.function", 12 characters plus the terminator
+pub(crate) const PCI_BUS_ID_LEN: usize = 16;
+
+#[cfg(any(feature = "hip", feature = "cuda-wgpu"))]
+pub(crate) fn pci_bus_id_text(text: &[u8; PCI_BUS_ID_LEN]) -> Result<String, G2gError> {
+    let end = text
+        .iter()
+        .position(|&byte| byte == 0)
+        .ok_or(G2gError::Hardware(HardwareError::Other))?;
+    core::str::from_utf8(&text[..end])
+        .map(String::from)
+        .map_err(|_| G2gError::Hardware(HardwareError::Other))
+}
+
+#[cfg(any(feature = "hip", feature = "cuda-wgpu"))]
+pub(crate) fn device_pci_bus_id(device: CuDevice) -> Result<String, G2gError> {
+    let mut text = [0u8; PCI_BUS_ID_LEN];
+    // SAFETY: `text` is writable for the length passed.
+    check(unsafe {
+        cu_device_get_pci_bus_id(text.as_mut_ptr().cast(), text.len() as i32, device)
+    })?;
+    pci_bus_id_text(&text)
 }
 
 pub(crate) fn init_driver() -> Result<(), G2gError> {
