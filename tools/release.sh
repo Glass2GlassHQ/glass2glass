@@ -40,7 +40,7 @@ cmd_check() {
     cargo clippy --workspace --all-targets -- -D warnings
     cargo test --workspace
     cargo test --workspace --features linux-full --no-fail-fast
-    cargo run -q -p g2g-python --features launch,g2g-plugins/linux-full --bin g2g-launch-py -- --docgen docs/elements.html
+    cargo run -q -p g2g-python --features launch,ml,g2g-plugins/linux-full,g2g-ml/wgpu,g2g-ml/whisper,g2g-ml/llama --bin g2g-launch-py -- --docgen docs/elements.html
     git diff --exit-code docs/elements.html
     tools/api-breaks.sh check
     cargo publish --dry-run --workspace

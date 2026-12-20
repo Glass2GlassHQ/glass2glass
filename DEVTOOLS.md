@@ -724,9 +724,10 @@ like `g2g-inspect`. The page is linked from the project landing page.
 `g2g-docgen` and `g2g-mcp` over a registry that also holds the hosted Python
 elements `pyelement`, `pysrc` and `pyaggregator`: `--inspect [g2g-inspect
 arguments]`, `--docgen [out.html]` and `--mcp`. Listing the hosted elements
-does not start the interpreter, but the binary links libpython. The checked-in
-page comes from this path, and CI regenerates it the same way *(clone)*:
+does not start the interpreter, but the binary links libpython. Its `ml`
+feature adds the g2g-ml elements. The checked-in page comes from this path, and
+CI regenerates it the same way *(clone)*:
 
 ```
-cargo run -p g2g-python --features launch,g2g-plugins/linux-full --bin g2g-launch-py -- --docgen docs/elements.html
+cargo run -p g2g-python --features launch,ml,g2g-plugins/linux-full,g2g-ml/wgpu,g2g-ml/whisper,g2g-ml/llama --bin g2g-launch-py -- --docgen docs/elements.html
 ```

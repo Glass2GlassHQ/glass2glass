@@ -11,8 +11,9 @@
 //!   g2g-docgen [out.html]     # default: docs/elements.html
 //!
 //! Run it with a broad feature set so the catalog is complete. The checked-in
-//! page adds the hosted Python elements through `g2g-launch-py`:
-//!   cargo run -p g2g-python --features launch,g2g-plugins/linux-full
+//! page adds the hosted Python elements and the g2g-ml elements through
+//! `g2g-launch-py`:
+//!   cargo run -p g2g-python --features launch,ml,g2g-plugins/linux-full,g2g-ml/wgpu,g2g-ml/whisper,g2g-ml/llama
 //!     --bin g2g-launch-py -- --docgen docs/elements.html
 //! The listing reflects the elements compiled into the build (a feature-gated
 //! element absent from the build is absent from the page), exactly like
