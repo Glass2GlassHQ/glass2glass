@@ -1191,8 +1191,8 @@ of the same clip. Its two NV12 fragment stages share one `ycbcr_to_rgb` step and
 the nearest chroma texel, since a filtered chroma sample sits a quarter texel off
 the chroma grid and shifts colour across edges. `g2g-ml`'s `WgpuPreprocess` does
 the same on the compute side, with a second import pipeline binding the two plane
-views. The consumers that only read a finished picture, `WgpuCompositor`,
-`VulkanHdrSink` and the Bevy plugin, reject either NV12 layout rather than
+views. The consumers that only read a finished picture, `WgpuCompositor`
+and the Bevy plugin, reject either NV12 layout rather than
 sampling a luma plane as colour.
 
 ### Streaming and random-access models
@@ -1430,27 +1430,28 @@ BT.2020 to BT.709 gamut, then BT.709 OETF, yielding display-ready SDR. GPU outpu
 matches a CPU port of the same pipeline, and the transfer math is unit-pinned to
 spec anchors. It is opt-in: the default GPU path stays passthrough, matrix and
 range only, with the stream's PQ / HLG encoding preserved in the float target for
-the HDR swapchain.
+an HDR surface.
 
-### HDR swapchain present
+### HDR present
 
-`vulkanhdrsink` (`hdr-present`) presents through a raw `VK_KHR_swapchain` on
-the decode device's `VkInstance`. The present extensions, `VK_KHR_swapchain` and
-`VK_EXT_hdr_metadata` when advertised, are enabled conditionally in
-`open_decode_device` so a decode-only GPU is unaffected.
+`WgpuSink` presents HDR on a wgpu surface of the decode device. The present
+extensions, `VK_KHR_swapchain` and `VK_EXT_hdr_metadata` when advertised, are
+enabled conditionally in `open_decode_device` so a decode-only GPU is
+unaffected.
 
-It negotiates the best colour space the surface offers, `HDR10_ST2084` PQ, else
-`EXTENDED_SRGB_LINEAR` scRGB, else SDR, and presents the passthrough PQ
-`Rgba16Float` texture by a raw `vkCmdBlitImage` into the acquired swapchain
-image. The acquire, blit and present chain is ordered by GPU semaphores,
-`image_available` plus a per-image `render_finished`, with one in-flight fence
-waited at the top of the next frame so nothing stalls mid-present. BT.2020
-mastering metadata is attached via `vkSetHdrMetadataEXT` when available.
+`wgpusink::hdr_surface_format` picks the colour space for
+`SurfaceConfiguration::color_space` from the surface capabilities: BT.2100 PQ,
+else linear scRGB, each on an `Rgba16Float` or `Rgb10a2Unorm` format, else none
+and the app keeps SDR. The sink's RGBA blit draws the passthrough PQ
+`Rgba16Float` texture unchanged. wgpu writes no HDR metadata, so under
+`hdr-present` the sink calls `vkSetHdrMetadataEXT` itself on the swapchain
+behind the surface (`Surface::as_hal` then `raw_native_swapchain`), after every
+surface configure and whenever a frame's `HdrStaticMeta` changes the grade. The
+default grade is BT.2020 primaries at 1000 nits.
 
-Surface-format and colour-space selection and metadata construction are
-unit-tested. The on-screen present is validated live via
-`examples/vulkan_video_hdr_on_screen.rs`, since HDR depends on display and
-compositor. This completes the HDR chain: colour matrix, 10-bit decode, 10-bit
+Colour-space selection and metadata construction are unit-tested. The on-screen
+present is validated live via `examples/vulkan_video_hdr_on_screen.rs`, since
+HDR depends on display and compositor. This completes the HDR chain: colour matrix, 10-bit decode, 10-bit
 GPU texture, PQ/HLG tone-map, HDR10 present.
 
 ### AV1

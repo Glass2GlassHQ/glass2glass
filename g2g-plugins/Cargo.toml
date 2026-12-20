@@ -49,7 +49,7 @@ release-binary = [
     "matroska-compression", "matroska-decrypt",
 ]
 release-binary-linux = [
-    "release-binary", "plugin-signing", "shm", "unixfd", "v4l2", "vulkan-video",
+    "release-binary", "plugin-signing", "shm", "unixfd", "v4l2", "vulkan-video", "hdr-present",
     "kms-sink", "wayland-sink", "x11", "wgpu-present", "cuda", "nvenc", "nvdec", "cuda-wgpu", "dmabuf-cuda",
     "gl-sink", "alsa-sink", "alsa-src", "openh264", "ffmpeg-long-tail", "vpx",
 ]
@@ -521,14 +521,9 @@ dmabuf-cuda = ["cuda", "dep:khronos-egl"]
 # on the same Vulkan device wgpu runs, the cross-vendor analog of the CUDA-locked
 # NvDec -> CudaToWgpu path (AMD/RADV, NVIDIA, Intel/ANV). See design/README.md 4.11.6.
 vulkan-video = ["std", "dep:wgpu", "dep:wgpu-hal", "dep:ash"]
-# HDR swapchain present (M575): `VulkanHdrSink` presents a decoded HDR texture to
-# an on-screen swapchain with an HDR colour space (`COLOR_SPACE_HDR10_ST2084_EXT`
-# PQ, falling back to `EXTENDED_SRGB_LINEAR` scRGB, then SDR) + `VkHdrMetadataEXT`.
-# wgpu 29 cannot express a swapchain colour space, so the swapchain is a raw ash
-# `VK_KHR_swapchain` on the decode device's `VkInstance` (zero-copy with the decode
-# output). Needs `raw-window-handle` for the surface. Implies `vulkan-video` (the
-# decode device) + `wgpu-sink` (the texture producer path). Linux/Windows only.
-hdr-present = ["vulkan-video", "wgpu-sink", "dep:raw-window-handle"]
+# `WgpuSink` sends HDR10 mastering metadata (`vkSetHdrMetadataEXT`) to a Vulkan
+# surface configured with a PQ or scRGB colour space. wgpu writes none itself.
+hdr-present = ["wgpu-sink", "dep:wgpu-hal", "dep:ash"]
 # Reverse GStreamer bridge (`gstwrap`): host an unported GStreamer element inside
 # a g2g graph. The element drives `appsrc ! <element> ! appsink` in a real
 # GStreamer pipeline (a small C helper over the gstreamer-1.0 C API, built by
@@ -1128,10 +1123,8 @@ skrifa = { version = "0.42.1", optional = true }
 # version is pinned to the one wgpu-hal 29 links so vk::Image handles match.
 wgpu-hal = { version = "30", optional = true, default-features = false, features = ["vulkan"] }
 ash = { version = "0.38", optional = true }
-# Window/display handles for the HDR swapchain surface (hdr-present feature). Only
-# the handle enums are needed (the app owns the window, e.g. via winit); the
-# surface is created from them with the raw ash `VK_KHR_*_surface` extensions.
-# Version matched to wgpu 29's (rwh 0.6), which is already in the tree.
+# Window/display handles for `wgpu-present`'s own windows.
+# Version matched to wgpu's (rwh 0.6), which is already in the tree.
 raw-window-handle = { version = "0.6", optional = true }
 # Embassy RTOS clock backend (embassy feature, M43). no_std; embassy-time needs
 # a HAL-provided time driver registered at link (owed to hardware).
@@ -1622,10 +1615,10 @@ required-features = ["vulkan-video"]
 name = "vulkan_video_on_screen"
 required-features = ["vulkan-video", "wgpu-sink"]
 
-# M575: on-screen HDR10 present (decode -> raw VulkanHdrSink swapchain).
+# M575: on-screen HDR10 present (decode -> WgpuSink on a PQ surface).
 [[example]]
 name = "vulkan_video_hdr_on_screen"
-required-features = ["hdr-present"]
+required-features = ["vulkan-video", "hdr-present"]
 
 # M498: interactive random-access scrubber (pull frame_at) over Vulkan Video.
 [[example]]

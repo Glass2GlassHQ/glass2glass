@@ -299,8 +299,6 @@ libraries installed.
   playback, the board clock, audio against video and VANC output have only run
   against a mock device.
 - An example that shows pipeline video inside a Qt/QML window.
-- Move `vulkanhdrsink` off its raw Vulkan swapchain onto a wgpu surface, using
-  wgpu 30's `SurfaceConfiguration::color_space` for the HDR10 / scRGB output.
 - Measure `wgpusink`'s first-frame startup on the Windows laptop (about 1.3 s
   there) and move any part that does not need the window ahead of the first
   frame.

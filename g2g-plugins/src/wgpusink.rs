@@ -62,6 +62,8 @@ use crate::overlay_image::OverlayImage;
 #[cfg(feature = "metadata")]
 use crate::overlaycomposition::{RENDER_OVERLAYS_NAME, RENDER_OVERLAYS_PROPERTY};
 use crate::videoconvert::display::{display_sink_caps, DisplayInput};
+#[cfg(feature = "hdr-present")]
+use crate::vulkanhdrmetadata::{set_surface_hdr_metadata, HdrMasteringDisplay};
 use crate::yuvmatrix::{dither_step, YuvToRgbWeights, DITHER_NOISE_SCALE, DITHER_NOISE_WEIGHTS};
 
 /// Fullscreen-triangle vertex stage, shared by both fragment stages below. The
@@ -731,6 +733,34 @@ fn presentable_format(
     }
 }
 
+// a 10-bit surface is the least that carries HDR without banding
+const HDR_SURFACE_FORMATS: [wgpu::TextureFormat; 2] = [
+    wgpu::TextureFormat::Rgba16Float,
+    wgpu::TextureFormat::Rgb10a2Unorm,
+];
+
+pub fn hdr_surface_format(
+    capabilities: &wgpu::SurfaceCapabilities,
+) -> Option<(wgpu::TextureFormat, wgpu::SurfaceColorSpace)> {
+    [
+        (
+            wgpu::SurfaceColorSpace::Bt2100Pq,
+            wgpu::SurfaceColorSpaces::BT2100_PQ,
+        ),
+        (
+            wgpu::SurfaceColorSpace::ExtendedSrgbLinear,
+            wgpu::SurfaceColorSpaces::EXTENDED_SRGB_LINEAR,
+        ),
+    ]
+    .into_iter()
+    .find_map(|(color_space, flag)| {
+        HDR_SURFACE_FORMATS
+            .into_iter()
+            .find(|&format| capabilities.color_spaces(format).contains(flag))
+            .map(|format| (format, color_space))
+    })
+}
+
 /// Where a [`WgpuSink`] presents.
 enum Target {
     /// An internal texture the sink owns; readable via [`WgpuSink::read_target`].
@@ -770,6 +800,8 @@ pub struct WgpuSink {
     pacer: PresentationPacer,
     #[cfg(feature = "metadata")]
     render_overlays: bool,
+    #[cfg(feature = "hdr-present")]
+    mastering: HdrMasteringDisplay,
 }
 
 impl core::fmt::Debug for WgpuSink {
@@ -1472,22 +1504,58 @@ impl WgpuSink {
         )
     }
 
-    /// A sink that presents to a caller-built, already-`configure`d surface (an
-    /// on-screen window). The application owns the window + event loop and the
-    /// surface's lifetime, and forwards window resizes through
-    /// [`resize`](Self::resize).
+    /// A sink that presents to a caller-built surface (an on-screen window),
+    /// configured here with `config`. The application owns the window + event
+    /// loop and the surface's lifetime, and forwards window resizes through
+    /// [`resize`](Self::resize). An HDR `config.color_space` (see
+    /// [`hdr_surface_format`]) presents the frame values unchanged, so they must
+    /// already be in that colour space's encoding.
     pub fn with_surface(
         ctx: GpuContext,
         surface: wgpu::Surface<'static>,
         mut config: wgpu::SurfaceConfiguration,
     ) -> Self {
         let supported = surface.get_capabilities(&ctx.adapter).formats;
-        let format = presentable_format(config.format, &supported);
-        if format != config.format {
-            config.format = format;
-            surface.configure(&ctx.device, &config);
+        config.format = presentable_format(config.format, &supported);
+        let format = config.format;
+        let sink = Self::build(ctx, format, Target::Surface { surface, config });
+        sink.configure_surface();
+        sink
+    }
+
+    fn configure_surface(&self) {
+        let Target::Surface { surface, config } = &self.target else {
+            return;
+        };
+        surface.configure(&self.ctx.device, config);
+        // vulkan swapchains start with no HDR metadata, so every rebuild needs it again
+        #[cfg(feature = "hdr-present")]
+        self.send_hdr_metadata();
+    }
+
+    #[cfg(feature = "hdr-present")]
+    fn send_hdr_metadata(&self) {
+        let Target::Surface { surface, config } = &self.target else {
+            return;
+        };
+        if matches!(
+            config.color_space,
+            wgpu::SurfaceColorSpace::Bt2100Pq | wgpu::SurfaceColorSpace::ExtendedSrgbLinear
+        ) {
+            set_surface_hdr_metadata(&self.ctx.device, surface, self.mastering);
         }
-        Self::build(ctx, format, Target::Surface { surface, config })
+    }
+
+    #[cfg(all(feature = "hdr-present", feature = "metadata"))]
+    fn adopt_stream_hdr(&mut self, frame: &g2g_core::Frame) {
+        let Some(meta) = frame.meta.get::<g2g_core::meta::HdrStaticMeta>() else {
+            return;
+        };
+        let mastering = HdrMasteringDisplay::default().with_stream_meta(meta);
+        if mastering != self.mastering {
+            self.mastering = mastering;
+            self.send_hdr_metadata();
+        }
     }
 
     fn build(ctx: GpuContext, target_format: wgpu::TextureFormat, target: Target) -> Self {
@@ -1499,6 +1567,8 @@ impl WgpuSink {
             pacer: PresentationPacer::for_video_sink(),
             #[cfg(feature = "metadata")]
             render_overlays: false,
+            #[cfg(feature = "hdr-present")]
+            mastering: HdrMasteringDisplay::default(),
         }
     }
 
@@ -1540,10 +1610,10 @@ impl WgpuSink {
                 *target_width = width;
                 *target_height = height;
             }
-            Target::Surface { surface, config } => {
+            Target::Surface { config, .. } => {
                 config.width = width;
                 config.height = height;
-                surface.configure(&self.ctx.device, config);
+                self.configure_surface();
             }
         }
     }
@@ -1625,14 +1695,14 @@ impl WgpuSink {
         // until after submit so it can be presented.
         let surface_frame = match &self.target {
             Target::Offscreen { .. } => None,
-            Target::Surface { surface, config } => match surface.get_current_texture() {
+            Target::Surface { surface, .. } => match surface.get_current_texture() {
                 wgpu::CurrentSurfaceTexture::Success(t)
                 | wgpu::CurrentSurfaceTexture::Suboptimal(t) => Some(t),
                 // Stale / lost surface (e.g. a window resize): reconfigure and
                 // skip this frame, so the next acquire targets the refreshed
                 // surface instead of freezing on a permanently-Outdated one.
                 wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
-                    surface.configure(&self.ctx.device, config);
+                    self.configure_surface();
                     return Ok(());
                 }
                 // Other transient states (Timeout / Occluded / Validation): skip
@@ -1804,6 +1874,8 @@ impl AsyncElement for WgpuSink {
                     if !wait_to_present(paced).await {
                         return Ok(());
                     }
+                    #[cfg(all(feature = "hdr-present", feature = "metadata"))]
+                    self.adopt_stream_hdr(&frame);
                     #[cfg(feature = "metadata")]
                     if self.render_overlays {
                         return self.present_composited_frame(&frame);
@@ -1912,6 +1984,58 @@ mod tests {
         assert_eq!(
             presentable_format(Bgra8UnormSrgb, &[Bgra8UnormSrgb]),
             Bgra8UnormSrgb
+        );
+    }
+
+    fn surface_offering(
+        offered: &[(wgpu::TextureFormat, wgpu::SurfaceColorSpaces)],
+    ) -> wgpu::SurfaceCapabilities {
+        wgpu::SurfaceCapabilities {
+            format_capabilities: offered
+                .iter()
+                .map(|&(format, color_spaces)| wgpu::SurfaceFormatCapabilities {
+                    format,
+                    color_spaces,
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn hdr_surface_format_prefers_pq_then_scrgb() {
+        use wgpu::SurfaceColorSpaces as Spaces;
+        use wgpu::TextureFormat::{Bgra8Unorm, Rgb10a2Unorm, Rgba16Float};
+        let all = surface_offering(&[
+            (Bgra8Unorm, Spaces::SRGB),
+            (Rgba16Float, Spaces::EXTENDED_SRGB_LINEAR),
+            (Rgb10a2Unorm, Spaces::BT2100_PQ),
+        ]);
+        assert_eq!(
+            hdr_surface_format(&all),
+            Some((Rgb10a2Unorm, wgpu::SurfaceColorSpace::Bt2100Pq))
+        );
+        let scrgb = surface_offering(&[
+            (Bgra8Unorm, Spaces::SRGB),
+            (Rgba16Float, Spaces::EXTENDED_SRGB_LINEAR),
+        ]);
+        assert_eq!(
+            hdr_surface_format(&scrgb),
+            Some((Rgba16Float, wgpu::SurfaceColorSpace::ExtendedSrgbLinear))
+        );
+    }
+
+    #[test]
+    fn hdr_surface_format_refuses_sdr_and_8_bit_hdr() {
+        use wgpu::SurfaceColorSpaces as Spaces;
+        use wgpu::TextureFormat::Bgra8Unorm;
+        assert_eq!(
+            hdr_surface_format(&surface_offering(&[(Bgra8Unorm, Spaces::SRGB)])),
+            None
+        );
+        assert_eq!(
+            hdr_surface_format(&surface_offering(&[(Bgra8Unorm, Spaces::BT2100_PQ)])),
+            None
         );
     }
 
@@ -2283,6 +2407,31 @@ mod tests {
 
         assert_red_over_blue(&sink.read_target().unwrap(), w, h);
         assert_eq!(sink.presented_count(), 1);
+    }
+
+    #[cfg(all(feature = "hdr-present", feature = "metadata"))]
+    #[tokio::test]
+    async fn a_frame_carrying_hdr_meta_sets_the_mastering_grade() {
+        let _gpu = crate::GPU_TEST_LOCK.lock().await;
+        let Some(ctx) = shared_ctx().await else {
+            std::eprintln!("no wgpu adapter; skipping WgpuSink HDR metadata test");
+            return;
+        };
+        let (w, h) = (4u32, 4u32);
+        let mut sink = WgpuSink::offscreen(ctx, w, h);
+        sink.configure_pipeline(&caps(g2g_core::RawVideoFormat::Rgba8, w, h))
+            .unwrap();
+        let mut frame = system_frame(alloc::vec![0; (w * h * 4) as usize]);
+        frame.meta.attach(g2g_core::meta::HdrStaticMeta {
+            mastering: None,
+            max_content_light_level: Some(2500),
+            max_frame_average_light_level: Some(700),
+        });
+        sink.process(PipelinePacket::DataFrame(frame), &mut NullSink)
+            .await
+            .unwrap();
+        assert!((sink.mastering.max_content_light_level - 2500.0).abs() < 1e-3);
+        assert!((sink.mastering.max_frame_average_light_level - 700.0).abs() < 1e-3);
     }
 
     /// System-memory NV12 in: uploaded as the packed plane and converted to RGB

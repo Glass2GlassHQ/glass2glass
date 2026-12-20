@@ -2166,15 +2166,9 @@ pub mod wgpudmabuf;
 ))]
 pub mod vulkanvideo;
 
-// HDR swapchain present (M575): present a decoded HDR texture to an on-screen
-// swapchain with an HDR colour space + mastering metadata. A raw ash swapchain on
-// the decode device (wgpu 29 cannot express a swapchain colour space). See
-// design/decode.md.
-#[cfg(all(
-    any(target_os = "linux", target_os = "windows"),
-    feature = "hdr-present"
-))]
-pub mod vulkanhdrsink;
+// HDR10 mastering metadata wgpusink sends to a Vulkan surface it configured with an HDR colour space
+#[cfg(feature = "hdr-present")]
+mod vulkanhdrmetadata;
 
 // Streaming-decoder adapter presenting the Vulkan Video decoders in the
 // chunk-at-a-time CPU-frame (I420) shape a wgpu viewer's async decoder consumes

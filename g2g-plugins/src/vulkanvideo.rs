@@ -164,10 +164,6 @@ pub enum VulkanVideoError {
     /// A Vulkan call failed (capability query, session/image/buffer creation, or
     /// the decode submission).
     QueryFailed(vk::Result),
-    /// The decode device is not present-capable (`VK_KHR_swapchain` absent), or
-    /// the window / display handle is an unsupported platform, so an HDR swapchain
-    /// present sink cannot be built on it.
-    PresentUnsupported,
     /// The bitstream was refused before it reached the GPU. The string names the
     /// coding tool this decoder does not implement (interlaced field pictures,
     /// slice groups, SP slices, ...) or the syntax structure that failed to parse.
@@ -6771,17 +6767,7 @@ pub struct VulkanVideoDevice {
     copy_queue: vk::Queue,
     copy_queue_family: u32,
     caps: VulkanVideoDecodeCaps,
-    /// The ash entry + instance the device was created on, kept so an HDR
-    /// swapchain sink can create a `VkSurfaceKHR` on the same instance (the
-    /// swapchain must live on the decode device for a zero-copy present). Only
-    /// read under `hdr-present`.
-    #[allow(dead_code)]
-    entry: ash::Entry,
-    #[allow(dead_code)]
     raw_instance: ash::Instance,
-    /// The family-0 graphics/present queue wgpu opens; the HDR sink presents on it.
-    #[allow(dead_code)]
-    graphics_queue: vk::Queue,
     /// `VK_KHR_swapchain` was enabled (the device can present).
     present_capable: bool,
     /// `VK_EXT_hdr_metadata` was enabled (mastering metadata can be set).
@@ -6789,21 +6775,6 @@ pub struct VulkanVideoDevice {
     /// Requested DPB image count (the element's `num-dpb-slots` property), or
     /// `None` to size the DPB from the stream alone. See [`Self::dpb_slot_count`].
     dpb_slots_request: Option<u32>,
-}
-
-/// Raw Vulkan handles an HDR swapchain sink needs to present on the decode
-/// device (see the `vulkanhdrsink` module). Produced only when the device is
-/// present-capable; the swapchain then lives on the same `VkInstance` / device as
-/// the decode output, so the decoded texture presents with no cross-device copy.
-#[cfg(feature = "hdr-present")]
-pub(crate) struct PresentContext {
-    pub(crate) entry: ash::Entry,
-    pub(crate) instance: ash::Instance,
-    pub(crate) device: ash::Device,
-    pub(crate) phys: vk::PhysicalDevice,
-    pub(crate) queue: vk::Queue,
-    pub(crate) queue_family: u32,
-    pub(crate) hdr_metadata: bool,
 }
 
 impl VulkanVideoDevice {
@@ -6815,8 +6786,8 @@ impl VulkanVideoDevice {
         self._adapter.get_info().name
     }
 
-    /// Whether the device enabled `VK_KHR_swapchain` (can present): an HDR
-    /// swapchain sink requires it. A decode-only GPU reports `false`.
+    /// Whether the device enabled `VK_KHR_swapchain`, so a surface on it presents
+    /// the decode output with no copy. A decode-only GPU reports `false`.
     pub fn present_capable(&self) -> bool {
         self.present_capable
     }
@@ -6845,20 +6816,6 @@ impl VulkanVideoDevice {
         self.dpb_slots_request
             .map_or(needed, |n| (n as usize).max(needed))
             .clamp(2, ceiling)
-    }
-
-    /// The raw handles for an HDR present sink, or `None` if not present-capable.
-    #[cfg(feature = "hdr-present")]
-    pub(crate) fn present_context(&self) -> Option<PresentContext> {
-        self.present_capable.then(|| PresentContext {
-            entry: self.entry.clone(),
-            instance: self.raw_instance.clone(),
-            device: self.raw_device.clone(),
-            phys: self.phys,
-            queue: self.graphics_queue,
-            queue_family: 0,
-            hdr_metadata: self.hdr_metadata_supported,
-        })
     }
 }
 
@@ -7064,10 +7021,9 @@ async fn open_decode_device_for(
     let caps = codec_caps[0].1.clone();
     let decode_family = caps.decode_queue_family;
     let exts = decode_device_extensions(codec_caps.iter().map(|(codec, _)| *codec));
-    // Detect the present-side device extensions so a downstream HDR swapchain sink
-    // (`hdr-present`) can present on this same device (zero-copy with the decode
-    // output): `VK_KHR_swapchain` for any swapchain, `VK_EXT_hdr_metadata` for the
-    // HDR10 mastering metadata. Added only when the physical device advertises them
+    // Detect the present-side device extensions so a `WgpuSink` surface on this
+    // same device presents the decode output with no copy: `VK_KHR_swapchain` for
+    // any swapchain, `VK_EXT_hdr_metadata` for the HDR10 mastering metadata. Added only when the physical device advertises them
     // (adding an unsupported extension fails device creation), so a decode-only GPU
     // is unaffected. `VK_EXT_swapchain_colorspace` (the instance extension that
     // unlocks HDR colour spaces) is already enabled by wgpu-hal on its instance.
@@ -7130,8 +7086,7 @@ async fn open_decode_device_for(
                         *args.create_info = create_info
                             .push_next(&mut sync2_features)
                             .push_next(&mut ycbcr_features);
-                        // Present-side extensions (see the detection above): enable
-                        // them so an HDR swapchain sink can present on this device.
+                        // Present-side extensions (see the detection above).
                         if want_swapchain {
                             args.extensions.push(ash::khr::swapchain::NAME);
                         }
@@ -7186,7 +7141,6 @@ async fn open_decode_device_for(
         decode_fns,
         sync2_fns,
         decode_queue,
-        entry,
         raw_instance,
         graphics_queue,
     ) = unsafe {
@@ -7202,10 +7156,7 @@ async fn open_decode_device_for(
         let decode_fns = ash::khr::video_decode_queue::Device::new(raw_instance, &raw_device);
         let sync2_fns = ash::khr::synchronization2::Device::new(raw_instance, &raw_device);
         let decode_queue = raw_device.get_device_queue(decode_family, 0);
-        // Entry + instance clones and the family-0 graphics/present queue (the one
-        // wgpu opens) are kept so an HDR swapchain sink can create a surface +
-        // swapchain and present on this device. `ash::Entry` / `ash::Instance` are
-        // cheap handle clones.
+        // wgpu opens the family-0 graphics queue, the copy queue when no other family can transfer
         let graphics_queue = raw_device.get_device_queue(0, 0);
         (
             raw_device.clone(),
@@ -7215,7 +7166,6 @@ async fn open_decode_device_for(
             decode_fns,
             sync2_fns,
             decode_queue,
-            shared.entry().clone(),
             raw_instance.clone(),
             graphics_queue,
         )
@@ -7264,9 +7214,7 @@ async fn open_decode_device_for(
         copy_queue,
         copy_queue_family,
         caps,
-        entry,
         raw_instance,
-        graphics_queue,
         present_capable: want_swapchain,
         hdr_metadata_supported: want_hdr_metadata,
         dpb_slots_request: None,

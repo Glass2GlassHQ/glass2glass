@@ -40,9 +40,9 @@ DEFAULT_TOKEN_FILE="$HOME/.config/glass2glass-validation/token"
 REQUIRED_TOKEN_FILE_MODE="600"
 FAILURE_LOG_TAIL_LINES=25
 
-# wgpu-sink and hdr-present are what the three vulkan test files that need more
-# than vulkan-video gate on. Without them those files compile to empty binaries.
-VULKAN_VIDEO_FEATURES="vulkan-video,wgpu-sink,hdr-present"
+# wgpu-sink is what the vulkan test files that need more than vulkan-video gate
+# on. Without it those files compile to empty binaries.
+VULKAN_VIDEO_FEATURES="vulkan-video,wgpu-sink"
 # The default adapter pick prefers the discrete GPU, so on a host with both an
 # NVIDIA card and a Mesa RADV one the vulkan tests only ever exercise NVIDIA. The
 # second step pins the loader to the radeon ICD to cover the other decode model

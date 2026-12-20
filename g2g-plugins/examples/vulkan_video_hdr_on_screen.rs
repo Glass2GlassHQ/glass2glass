@@ -5,30 +5,29 @@
 //! On-screen live demo of the HDR swapchain present: a 10-bit HDR10 (PQ,
 //! BT.2020) clip is decoded on the GPU via `VK_KHR_video_*` into an `Rgba16Float`
 //! texture holding the stream's PQ-encoded R'G'B' (the decoder's passthrough
-//! output), and presented by [`VulkanHdrSink`] to a raw Vulkan swapchain with the
-//! best HDR colour space the surface offers (`HDR10_ST2084` PQ, falling back to
-//! scRGB linear, then SDR) plus BT.2020 mastering metadata.
+//! output), and presented by [`WgpuSink`] on a surface of the decode device
+//! configured with the best HDR colour space it offers (BT.2100 PQ, falling back
+//! to scRGB linear, then SDR) plus BT.2020 mastering metadata.
 //!
-//! The raw sink is driven as a pipeline element ([`VulkanHdrPresentSink`]): each
-//! texture goes in as a `DataFrame` with a PTS, so the present runs through the
-//! shared presentation pacer. This demo elects no clock, so the pacer answers
-//! "present now" and the redraw loop's cadence still drives the screen; in a graph
-//! with a clock the same element holds each frame to its PTS and drops late ones.
+//! Each texture goes into the sink as a `DataFrame` with a PTS, so the present
+//! runs through the shared presentation pacer. This demo elects no clock, so the
+//! pacer answers "present now" and the redraw loop's cadence still drives the
+//! screen; in a graph with a clock the same element holds each frame to its PTS
+//! and drops late ones.
 //!
-//! wgpu 29 cannot express a swapchain colour space, so the sink owns a raw
-//! `VK_KHR_swapchain` on the decode device (window + event loop belong to the app,
-//! which is why this is an example, not a self-checking test). Whether the picture
-//! is actually HDR on screen depends on the display (an HDR monitor in HDR mode)
-//! and the compositor (Wayland colour-management / Windows Advanced Color); the
-//! terminal prints the negotiated colour space so you can see what was picked.
+//! Window + event loop belong to the app, which is why this is an example, not a
+//! self-checking test. Whether the picture is actually HDR on screen depends on
+//! the display (an HDR monitor in HDR mode) and the compositor (Wayland
+//! colour-management / Windows Advanced Color); the terminal prints the
+//! negotiated colour space so you can see what was picked.
 //!
 //! Run (needs a Vulkan H.265 decode + present GPU, e.g. the RTX 3060, and a
 //! display; ideally an HDR display in HDR mode):
 //!
 //! ```sh
-//! cargo run --release -p g2g-plugins --features hdr-present \
+//! cargo run --release -p g2g-plugins --features vulkan-video,hdr-present \
 //!     --example vulkan_video_hdr_on_screen                 # bundled PQ clip
-//! cargo run --release -p g2g-plugins --features hdr-present \
+//! cargo run --release -p g2g-plugins --features vulkan-video,hdr-present \
 //!     --example vulkan_video_hdr_on_screen -- my_hdr10.hevc
 //! ```
 //!
@@ -44,13 +43,12 @@ use g2g_core::{
     AsyncElement, Caps, Dim, FrameTiming, G2gError, MemoryDomain, OutputSink, PipelinePacket,
     PushOutcome, Rate, RawVideoFormat, Segment,
 };
-use g2g_plugins::gpu::WgpuTextureKeepAlive;
-use g2g_plugins::vulkanhdrsink::{HdrMasteringDisplay, VulkanHdrPresentSink, VulkanHdrSink};
+use g2g_plugins::gpu::{GpuContext, WgpuTextureKeepAlive};
 use g2g_plugins::vulkanvideo::{
     extract_h265_parameter_sets, open_h265_decode_device, to_std_h265_params, VulkanVideoError,
 };
+use g2g_plugins::wgpusink::{hdr_surface_format, WgpuSink};
 
-use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, KeyEvent, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
@@ -67,10 +65,11 @@ const FRAME_INTERVAL: Duration = Duration::from_millis(66);
 
 struct App {
     // The decode device must outlive the textures + sink.
-    device: g2g_plugins::vulkanvideo::VulkanVideoDevice,
+    _device: g2g_plugins::vulkanvideo::VulkanVideoDevice,
+    ctx: GpuContext,
     textures: Vec<wgpu::Texture>,
     window: Option<Arc<Window>>,
-    sink: Option<VulkanHdrPresentSink>,
+    sink: Option<WgpuSink>,
     idx: usize,
     last_advance: Instant,
 }
@@ -81,47 +80,42 @@ impl App {
             return;
         }
         let window = self.window.as_ref().expect("window set before ensure_sink");
-        let display = window.display_handle().expect("display handle").as_raw();
-        let win = window.window_handle().expect("window handle").as_raw();
-        // SAFETY: the window (held in `self.window`) outlives the sink; the handles
-        // are valid for the running window system.
-        match unsafe {
-            VulkanHdrSink::new(
-                &self.device,
-                display,
-                win,
-                width,
-                height,
-                HdrMasteringDisplay::default(),
-            )
-        } {
-            Ok(raw) => {
-                // SAFETY: every frame fed below carries one of `self.textures`,
-                // live decode-device textures in SHADER_READ_ONLY layout whose
-                // decode completed before the window opened; nothing else submits
-                // work on that device.
-                let mut sink = unsafe { VulkanHdrPresentSink::new(raw) };
-                eprintln!(
-                    "HDR present: colour space = {:?}, format = {:?}",
-                    sink.color_space(),
-                    sink.format()
-                );
-                sink.configure_pipeline(&Caps::RawVideo {
-                    format: RawVideoFormat::Rgba8,
-                    width: Dim::Fixed(W),
-                    height: Dim::Fixed(H),
-                    framerate: Rate::Fixed(15 << 16),
-                    interlace: g2g_core::Interlace::Any,
-                    colorimetry: g2g_core::Colorimetry::UNKNOWN,
-                    pixel_aspect: g2g_core::PixelAspect::Any,
-                })
-                .expect("sink configure");
-                block_on(sink.process(PipelinePacket::Segment(Segment::new()), &mut NullSink))
-                    .expect("segment");
-                self.sink = Some(sink);
+        let surface = self
+            .ctx
+            .instance
+            .create_surface(window.clone())
+            .expect("create surface");
+        let Some(mut config) = surface.get_default_config(&self.ctx.adapter, width, height) else {
+            eprintln!("the decode GPU cannot present to this window (on a PRIME laptop the display GPU differs, which HDR present does not bridge)");
+            return;
+        };
+        match hdr_surface_format(&surface.get_capabilities(&self.ctx.adapter)) {
+            Some((format, color_space)) => {
+                config.format = format;
+                config.color_space = color_space;
             }
-            Err(e) => eprintln!("could not build HDR present sink: {e:?}"),
+            None => {
+                eprintln!("the surface offers no HDR colour space; presenting PQ values as SDR")
+            }
         }
+        eprintln!(
+            "HDR present: colour space = {:?}, format = {:?}",
+            config.color_space, config.format
+        );
+        let mut sink = WgpuSink::with_surface(self.ctx.clone(), surface, config);
+        sink.configure_pipeline(&Caps::RawVideo {
+            format: RawVideoFormat::Rgba8,
+            width: Dim::Fixed(W),
+            height: Dim::Fixed(H),
+            framerate: Rate::Fixed(15 << 16),
+            interlace: g2g_core::Interlace::Any,
+            colorimetry: g2g_core::Colorimetry::UNKNOWN,
+            pixel_aspect: g2g_core::PixelAspect::Any,
+        })
+        .expect("sink configure");
+        block_on(sink.process(PipelinePacket::Segment(Segment::new()), &mut NullSink))
+            .expect("segment");
+        self.sink = Some(sink);
     }
 
     fn present_current(&mut self) {
@@ -138,8 +132,8 @@ impl App {
                 W,
                 H,
                 Arc::new(WgpuTextureKeepAlive::new(
-                    self.device.wgpu_device.clone(),
-                    self.device.wgpu_queue.clone(),
+                    self.ctx.device.clone(),
+                    self.ctx.queue.clone(),
                     self.textures[self.idx].clone(),
                 )),
             )),
@@ -196,9 +190,7 @@ impl ApplicationHandler for App {
                 if self.sink.is_none() {
                     self.ensure_sink(new.width, new.height);
                 } else if let Some(sink) = self.sink.as_mut() {
-                    if new.width > 0 && new.height > 0 {
-                        let _ = sink.resize(new.width, new.height);
-                    }
+                    sink.resize(new.width, new.height);
                 }
             }
             WindowEvent::RedrawRequested => {
@@ -225,16 +217,11 @@ fn main() {
             return;
         }
     };
-    if !device.present_capable() {
-        eprintln!("decode device cannot present (VK_KHR_swapchain absent); on a PRIME laptop the display GPU differs from the decode GPU, which HDR present does not bridge");
-        return;
-    }
-
     let ps = extract_h265_parameter_sets(&clip).expect("vps/sps/pps");
     let std_ps = to_std_h265_params(&ps);
     let session = device.create_h265_session(&std_ps, W, H).expect("session");
     // Passthrough GPU decode: the Rgba16Float texture keeps the stream's PQ
-    // encoding, which the HDR10 swapchain presents directly.
+    // encoding, which a PQ surface presents directly.
     let mut dec = match device.create_h265_dpb_decoder_gpu(&session, &ps) {
         Ok(d) => d,
         Err(VulkanVideoError::NoComputeQueue) => {
@@ -256,7 +243,8 @@ fn main() {
     let event_loop = EventLoop::new().expect("event loop");
     event_loop.set_control_flow(ControlFlow::Poll);
     let mut app = App {
-        device,
+        ctx: device.gpu_context(),
+        _device: device,
         textures,
         window: None,
         sink: None,
@@ -266,7 +254,7 @@ fn main() {
     event_loop.run_app(&mut app).expect("run app");
 }
 
-/// A discarding sink for the terminal HDR present element (it forwards nothing).
+/// A discarding sink for the terminal present element (it forwards nothing).
 struct NullSink;
 impl OutputSink for NullSink {
     fn poll_push(

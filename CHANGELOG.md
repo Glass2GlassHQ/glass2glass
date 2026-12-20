@@ -6,6 +6,7 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M2779: `WgpuSink` presents HDR on a PQ or scRGB surface and replaces `VulkanHdrSink`.
 - M2778: `sapsrc` receives the RTP session a SAP announcement describes.
 - M2777: `eflvmux` takes gst's `flv-track-mode` as `audio-flv-track-mode` and `video-flv-track-mode`.
 - M2776: `flvmux` and `eflvmux` write tags in decode order.
