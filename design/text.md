@@ -305,7 +305,12 @@ The encode direction is the mirror image, for caption authoring and broadcast
 egress. `cea::Cc608Enc` is the inverse of the `Cea608` decoder: fed cues of text
 plus placement it builds the pop-on command sequence (RCL, a PAC per row, the row
 text, EOC, and EDM to erase) and queues the `(cc_data_1, cc_data_2)` byte pairs,
-doubling the control codes and setting odd parity.
+doubling the control codes and setting odd parity. `Cc608Enc::push_roll_up`
+writes roll-up captions instead, the form live captioning uses: the first word
+opens a window of `Cea608RollUpRows` (RU2, RU3 or RU4) with a PAC on row 15,
+each word is typed after a space, and a word that would pass column 32 starts
+with a CR that scrolls the window up a row. EDM closes the window, and the next
+word opens a new one.
 
 `cea::Cc708Enc` is the 708 counterpart and the inverse of `Cea708`. It builds the
 window command stream (DefineWindow for a hidden window sized to the text and
@@ -324,6 +329,9 @@ before each access unit's first VCL slice. It encodes CEA-608 by default or
 CEA-708 via `CcInsert::cea708`. The video provides the frame clock, a cue is
 queued on arrival and erased when its window ends, and a warning fires if cues
 arrive against an untimed video source, where the merge would drop them.
+`CcInsert::cea608_roll_up(rows)` types each cue's words onto a roll-up window and
+never erases at a cue's end, so one-word cues from `whispertranscribe
+commit=agreement` build up into scrolling live captions.
 
 `SubtitleSrc`, a `.srt`, `.vtt`, `.ssa` or `.ttml` file as a `Text` stream, is the
 head of the authoring pipeline, so

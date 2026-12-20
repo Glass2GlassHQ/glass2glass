@@ -6,6 +6,7 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M2764: `ccinsert` writes CEA-608 roll-up captions for live text.
 - The CEA-608 decoder erases a roll-up row once it scrolls above the 2, 3 or 4 row window, where it kept every row.
 - M2763: `whispertranscribe` emits timed words, confirms live words across two passes, and times words by DTW.
 - M2762: `crafttensordec` finds text inside detected boxes and places it back on the frame.

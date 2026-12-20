@@ -888,6 +888,26 @@ fn pac_encode(row: u8, indent_col: usize) -> (u8, u8) {
 pub struct Cc608Enc {
     /// Pending byte pairs (with parity), drained one per video frame.
     queue: VecDeque<(u8, u8)>,
+    /// The cursor column on the base row while a roll-up caption is on screen.
+    roll_up_column: Option<usize>,
+}
+
+/// The height of a CEA-608 roll-up caption window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cea608RollUpRows {
+    Two,
+    Three,
+    Four,
+}
+
+impl Cea608RollUpRows {
+    fn command(self) -> u8 {
+        match self {
+            Self::Two => 0x25,
+            Self::Three => 0x26,
+            Self::Four => 0x27,
+        }
+    }
 }
 
 impl Cc608Enc {
@@ -925,6 +945,39 @@ impl Cc608Enc {
     /// Queue an erase (EDM) that clears the displayed caption.
     pub fn erase(&mut self) {
         self.ctrl(0x14, 0x2C); // EDM: erase displayed memory
+        self.roll_up_column = None;
+    }
+
+    /// Queue `text` as roll-up captions: words are typed onto the bottom row as they
+    /// come, and a carriage return scrolls the window up a row when the next word
+    /// does not fit the 32 columns.
+    pub fn push_roll_up(&mut self, text: &str, rows: Cea608RollUpRows) {
+        for word in text.split_whitespace() {
+            let column = match self.roll_up_column {
+                Some(column) => column,
+                None => {
+                    self.ctrl(0x14, rows.command());
+                    let (p0, p1) = pac_encode(ROWS as u8, 0);
+                    self.ctrl(p0, p1);
+                    0
+                }
+            };
+            let glyphs: String = word.chars().take(COLS).collect();
+            let width = glyphs.chars().count();
+            let column = if column > 0 && column + 1 + width > COLS {
+                self.ctrl(0x14, 0x2D); // CR: scroll the window up a row
+                0
+            } else {
+                column
+            };
+            let typed = if column == 0 {
+                glyphs
+            } else {
+                alloc::format!(" {glyphs}")
+            };
+            self.roll_up_column = Some(column + typed.chars().count());
+            self.write_text(&typed);
+        }
     }
 
     /// The next `(cc_data_1, cc_data_2)` pair to transmit this video frame; a null
@@ -2162,6 +2215,50 @@ mod tests {
         assert_eq!((cues[0].start_ns, cues[0].end_ns), (100, 200));
         assert_eq!(cues[1].text, "AB\nCD");
         assert_eq!((cues[1].start_ns, cues[1].end_ns), (200, 500));
+    }
+
+    #[test]
+    fn roll_up_encoding_types_words_and_scrolls_at_the_row_end() {
+        let speech = "and so my fellow americans ask not what your country can do for you";
+        let mut enc = Cc608Enc::new();
+        for word in speech.split(' ') {
+            enc.push_roll_up(word, Cea608RollUpRows::Two);
+        }
+        let mut dec = Cea608::new();
+        let mut frame = 0;
+        while enc.pending() {
+            let (b0, b1) = enc.next_pair();
+            dec.push_pair(b0, b1, frame);
+            frame += 1;
+        }
+        dec.flush(frame);
+        let texts: Vec<String> = dec.take_cues().into_iter().map(|cue| cue.text).collect();
+        assert_eq!(
+            texts,
+            [
+                "and so my fellow americans ask",
+                "and so my fellow americans ask\nnot what your country can do for",
+                "not what your country can do for\nyou",
+            ]
+        );
+    }
+
+    #[test]
+    fn roll_up_after_an_erase_starts_a_new_window() {
+        let mut enc = Cc608Enc::new();
+        enc.push_roll_up("hello", Cea608RollUpRows::Three);
+        enc.erase();
+        enc.push_roll_up("again", Cea608RollUpRows::Three);
+        let mut pairs = Vec::new();
+        while enc.pending() {
+            pairs.push(enc.next_pair());
+        }
+        let roll_up_three = (parity(0x14), parity(0x26));
+        assert_eq!(
+            pairs.iter().filter(|pair| **pair == roll_up_three).count(),
+            4,
+            "each window opens with a doubled RU3"
+        );
     }
 
     #[test]

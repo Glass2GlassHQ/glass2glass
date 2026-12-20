@@ -15,6 +15,8 @@
 //! encoder (null padding when idle). A cue is queued as a pop-on sequence when it
 //! arrives (the two pads are merged by PTS, so a cue lands just before the frame
 //! it covers), and an erase is queued when the displayed caption's window ends.
+//! [`CcInsert::cea608_roll_up`] types each cue's words onto a scrolling roll-up
+//! window instead, for live text such as a transcript, and leaves them on screen.
 
 use alloc::boxed::Box;
 use alloc::string::String;
@@ -29,7 +31,7 @@ use g2g_core::{
 };
 
 use crate::annexb::vcl_start;
-use crate::cea::{build_cc_sei, Cc608Enc, Cc708Enc, CcTriple};
+use crate::cea::{build_cc_sei, Cc608Enc, Cc708Enc, CcTriple, Cea608RollUpRows};
 use crate::subparse::Cue;
 
 use core::future::Future;
@@ -41,32 +43,38 @@ use core::pin::Pin;
 #[derive(Debug)]
 enum CcEncoder {
     Cea608(Cc608Enc),
+    Cea608RollUp(Cc608Enc, Cea608RollUpRows),
     Cea708(Cc708Enc),
 }
 
 impl CcEncoder {
     fn pending(&self) -> bool {
         match self {
-            CcEncoder::Cea608(e) => e.pending(),
+            CcEncoder::Cea608(e) | CcEncoder::Cea608RollUp(e, _) => e.pending(),
             CcEncoder::Cea708(e) => e.pending(),
         }
     }
     fn push_cue(&mut self, cue: &Cue) {
         match self {
             CcEncoder::Cea608(e) => e.push_cue(cue),
+            CcEncoder::Cea608RollUp(e, rows) => e.push_roll_up(&cue.text, *rows),
             CcEncoder::Cea708(e) => e.push_cue(cue),
         }
     }
     fn erase(&mut self) {
         match self {
-            CcEncoder::Cea608(e) => e.erase(),
+            CcEncoder::Cea608(e) | CcEncoder::Cea608RollUp(e, _) => e.erase(),
             CcEncoder::Cea708(e) => e.erase(),
         }
+    }
+    // roll-up text stays on screen and scrolls away, the other modes show one cue at a time
+    fn erases_at_cue_end(&self) -> bool {
+        !matches!(self, CcEncoder::Cea608RollUp(..))
     }
     /// The next caption triple to carry this frame (CEA-608 is always cc_type 0).
     fn next_triple(&mut self) -> CcTriple {
         match self {
-            CcEncoder::Cea608(e) => {
+            CcEncoder::Cea608(e) | CcEncoder::Cea608RollUp(e, _) => {
                 let (b0, b1) = e.next_pair();
                 CcTriple { cc_type: 0, b0, b1 }
             }
@@ -134,6 +142,12 @@ impl CcInsert {
     /// A CEA-608 caption inserter (channel CC1).
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// A CEA-608 caption inserter that types each cue's words onto a roll-up window
+    /// of `rows`, for live text such as `whispertranscribe commit=agreement`.
+    pub fn cea608_roll_up(rows: Cea608RollUpRows) -> Self {
+        Self::with_encoder(CcEncoder::Cea608RollUp(Cc608Enc::new(), rows))
     }
 
     /// A CEA-708 (DTVCC) caption inserter writing `service` (1 = primary).
@@ -432,7 +446,9 @@ impl MultiInputElement for CcInsert {
                             self.cues_received += 1;
                             // The new pop-on caption supersedes any shown one; erase
                             // when this cue's window ends.
-                            self.erase_at = Some(end);
+                            if self.enc.erases_at_cue_end() {
+                                self.erase_at = Some(end);
+                            }
                         }
                     }
                     // Cue pad packets do not drive the video output; nothing forwarded.
@@ -581,6 +597,54 @@ mod tests {
         let cues = dec.take_cues();
         assert_eq!(cues.len(), 1, "the inserted caption is recovered");
         assert_eq!(cues[0].text, "HELLO");
+    }
+
+    #[tokio::test]
+    async fn roll_up_keeps_short_word_cues_on_screen() {
+        let mut el = CcInsert::cea608_roll_up(Cea608RollUpRows::Two);
+        el.configure_pipeline(CcInsert::VIDEO, &h264_caps())
+            .unwrap();
+        el.configure_pipeline(
+            CcInsert::CUE,
+            &Caps::Text {
+                format: TextFormat::Utf8,
+            },
+        )
+        .unwrap();
+        let mut sink = RecordingSink::default();
+        let frame_dur = 33_000_000u64;
+        let word_dur = 200_000_000u64;
+        for (index, word) in ["live", "words", "stay"].into_iter().enumerate() {
+            let start = index as u64 * 10 * frame_dur;
+            el.process(CcInsert::CUE, cue_frame(word, start, word_dur), &mut sink)
+                .await
+                .unwrap();
+            for n in 0..10u64 {
+                el.process(
+                    CcInsert::VIDEO,
+                    video_frame(start + n * frame_dur),
+                    &mut sink,
+                )
+                .await
+                .unwrap();
+            }
+        }
+
+        let mut dec = Cea608::new();
+        let mut erased = false;
+        for f in &sink.aus {
+            for t in extract_cc_data(f.domain.as_system_slice().unwrap(), VideoCodec::H264) {
+                erased |= (t.b0 & 0x7F, t.b1 & 0x7F) == (0x14, 0x2C);
+                dec.push_pair(t.b0, t.b1, f.timing.pts_ns);
+            }
+        }
+        dec.flush(100 * frame_dur);
+        assert!(!erased, "no EDM after a word's cue ends");
+        let cues = dec.take_cues();
+        assert_eq!(
+            cues.last().map(|cue| cue.text.as_str()),
+            Some("live words stay")
+        );
     }
 
     #[test]
