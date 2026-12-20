@@ -12,9 +12,9 @@ use std::path::PathBuf;
 use g2g_core::frame::Frame;
 use g2g_core::memory::{MemoryDomain, SystemSlice};
 use g2g_core::{
-    AnalyticsMeta, AnalyticsNode, AsyncElement, Caps, Colorimetry, Dim, FrameTiming, G2gError,
-    Interlace, OutputSink, PipelinePacket, PixelAspect, PropValue, PushOutcome, Rate,
-    RawVideoFormat, RelationKind,
+    AnalyticsMeta, AnalyticsNode, AsyncElement, BBox, Caps, Colorimetry, Dim, FrameTiming,
+    G2gError, Interlace, ObjectDetection, OutputSink, PipelinePacket, PixelAspect, PropValue,
+    PushOutcome, Rate, RawVideoFormat, RelationKind,
 };
 use g2g_ml::craftdecode::CraftDecoder;
 use g2g_ml::ctcdecode::CtcTextDecoder;
@@ -81,22 +81,35 @@ fn set(element: &mut impl AsyncElement, properties: &[(&str, PropValue)]) {
     }
 }
 
-#[tokio::test]
-async fn craft_and_a_ctc_recogniser_read_every_word_into_its_box() {
+fn sign_frame(analytics: Option<AnalyticsMeta>) -> Option<Frame> {
     let Ok(pixels) = std::fs::read(fixture("sign.rgba")) else {
         eprintln!("skipping: run tools/ocr-fixture.sh");
-        return;
+        return None;
     };
-    let frame = Frame {
+    let mut frame = Frame {
         domain: MemoryDomain::System(SystemSlice::from_boxed(pixels.into_boxed_slice())),
         timing: FrameTiming::default(),
         sequence: 0,
         meta: Default::default(),
     };
+    if let Some(analytics) = analytics {
+        frame.meta.attach(analytics);
+    }
+    Some(frame)
+}
 
+// with a region label the detector reads crops of those boxes, otherwise the whole frame
+async fn read_text(
+    frame: Frame,
+    region_label: Option<u32>,
+    (detector_width, detector_height): (u32, u32),
+) -> AnalyticsMeta {
     let mut detector_input = VideoTensorPreproc::new()
-        .with_tensor_size(640, 352)
+        .with_tensor_size(detector_width, detector_height)
         .with_tensor_name("craft-input");
+    if let Some(label) = region_label {
+        detector_input = detector_input.with_label(label);
+    }
     set(
         &mut detector_input,
         &[
@@ -108,10 +121,13 @@ async fn craft_and_a_ctc_recogniser_read_every_word_into_its_box() {
         .with_input_tensor("craft-input")
         .with_tensor_name("craft");
     set(&mut detector, &[("model", fixture_path("craft.onnx"))]);
-    let mut boxes = CraftDecoder::new().with_tensor_name("craft.0");
+    let text_label = region_label.map_or(0, |label| label + 1);
+    let mut boxes = CraftDecoder::new()
+        .with_tensor_name("craft.0")
+        .with_label(text_label);
     let mut crops = VideoTensorPreproc::new()
         .with_tensor_size(320, 48)
-        .with_label(0)
+        .with_label(text_label)
         .with_keep_aspect()
         .with_tensor_name("crops");
     set(
@@ -140,29 +156,41 @@ async fn craft_and_a_ctc_recogniser_read_every_word_into_its_box() {
     let frame = step(&mut crops, frame).await;
     let frame = step(&mut recogniser, frame).await;
     let frame = step(&mut text, frame).await;
-
-    let analytics = frame
+    frame
         .meta
         .get::<AnalyticsMeta>()
-        .expect("analytics attached");
-    let mut read: Vec<(&str, bool)> = analytics
+        .expect("analytics attached")
+        .clone()
+}
+
+// each read word with the node index of the box it was read from
+fn read_words(analytics: &AnalyticsMeta) -> Vec<(&str, usize)> {
+    let mut read: Vec<(&str, usize)> = analytics
         .relations
         .iter()
         .filter(|relation| relation.kind == RelationKind::Contains)
-        .filter_map(|relation| {
-            match (
-                &analytics.nodes[relation.from],
-                &analytics.nodes[relation.to],
-            ) {
-                (container, AnalyticsNode::RecognizedText(text)) => Some((
-                    text.text.as_str(),
-                    matches!(container, AnalyticsNode::OrientedDetection(_)),
-                )),
-                _ => None,
-            }
+        .filter_map(|relation| match &analytics.nodes[relation.to] {
+            AnalyticsNode::RecognizedText(text) => Some((text.text.as_str(), relation.from)),
+            _ => None,
         })
         .collect();
     read.sort();
+    read
+}
+
+#[tokio::test]
+async fn craft_and_a_ctc_recogniser_read_every_word_into_its_box() {
+    let Some(frame) = sign_frame(None) else {
+        return;
+    };
+    let analytics = read_text(frame, None, (640, 352)).await;
+    let read: Vec<(&str, bool)> = read_words(&analytics)
+        .into_iter()
+        .map(|(text, from)| {
+            let turned = matches!(analytics.nodes[from], AnalyticsNode::OrientedDetection(_));
+            (text, turned)
+        })
+        .collect();
     assert_eq!(
         read,
         vec![
@@ -173,4 +201,51 @@ async fn craft_and_a_ctc_recogniser_read_every_word_into_its_box() {
         ],
         "each word read once, the turned one from a turned box"
     );
+}
+
+#[tokio::test]
+async fn craft_reads_only_the_words_inside_a_detected_sign() {
+    // gen.py paints the sign at pixels 40..330 x 40..130
+    let sign = BBox {
+        x: 30.0 / PICTURE_WIDTH as f32,
+        y: 30.0 / PICTURE_HEIGHT as f32,
+        w: 310.0 / PICTURE_WIDTH as f32,
+        h: 110.0 / PICTURE_HEIGHT as f32,
+    };
+    let mut analytics = AnalyticsMeta::new();
+    let sign_node = analytics.add_detection(ObjectDetection {
+        bbox: sign,
+        label: 0,
+        confidence: 0.9,
+    });
+    let Some(frame) = sign_frame(Some(analytics)) else {
+        return;
+    };
+    let analytics = read_text(frame, Some(0), (320, 128)).await;
+
+    let words = read_words(&analytics);
+    assert_eq!(
+        words.iter().map(|(text, _)| *text).collect::<Vec<_>>(),
+        vec!["12", "EXIT"]
+    );
+    for (text, text_box) in words {
+        let AnalyticsNode::Detection(placed) = analytics.nodes[text_box] else {
+            panic!("{text} read from {:?}", analytics.nodes[text_box]);
+        };
+        assert_eq!(placed.label, 1);
+        let inside_sign = placed.bbox.x >= sign.x
+            && placed.bbox.y >= sign.y
+            && placed.bbox.x + placed.bbox.w <= sign.x + sign.w
+            && placed.bbox.y + placed.bbox.h <= sign.y + sign.h;
+        assert!(inside_sign, "{text} at {:?}", placed.bbox);
+        assert!(
+            analytics
+                .relations
+                .iter()
+                .any(|relation| relation.from == sign_node
+                    && relation.to == text_box
+                    && relation.kind == RelationKind::Contains),
+            "{text}'s box belongs to the sign"
+        );
+    }
 }

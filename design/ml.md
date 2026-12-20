@@ -889,9 +889,25 @@ grown by a margin that scales with how much of its bounding box it fills, and
 is boxed by its minimum-area rectangle, turned so its width is within 45 degrees
 of horizontal. A rectangle within 10% of square is replaced by its upright
 bounds. An upright box becomes an `ObjectDetection` and a turned one an
-`OrientedDetection`, both label 0, normalized to the score map, with the area's
-peak region score as confidence. The score map has to cover the whole frame, so
-`videotensorpreproc` feeds the detector the stretched frame with `label` unset.
+`OrientedDetection` of class `label` (0 by default) with the area's peak region
+score as confidence. A `[1, H, W, 2]` map without `row_nodes` covers the whole
+frame, so `videotensorpreproc` feeds the detector the stretched frame with
+`label` unset. A `[N, H, W, 2]` map with `row_nodes` has one row per crop that
+`videotensorpreproc label=` cut, and each box found in a row is carried onto the
+frame through the upright or turned box the row came from, with a `Contains`
+relation from that box. A turned source box turns the text boxes with it, and a
+crop stretched unevenly keeps each box's area. The crops have to be stretched,
+since `keep-aspect` padding is not recorded on the tensor. The boxes are placed
+in frame pixels, so the element takes fixed-size raw video caps. Text read inside
+detected signs sets `label` past the sign detector's classes so the recogniser
+crops only text:
+
+```
+... ! videotensorpreproc label=0 width=320 height=128 tensor-name=craft-input ...
+    ! orttensorinfer model=craft.onnx input-tensor=craft-input tensor-name=craft
+    ! crafttensordec tensor-name=craft.0 label=1
+    ! videotensorpreproc label=1 width=320 height=48 keep-aspect=true ...
+```
 
 The four elements read text in one straight chain on the full-resolution
 frame, no `tee`:
@@ -916,7 +932,9 @@ cargo run -p g2g-ml --example ml_launch --features ml-launch,ort,g2g-plugins/png
 which takes a 48-pixel-high crop of any width and has 438 classes, the 436
 dictionary tokens plus a space and the blank at 0. It also renders a 640x360
 test picture, and `m2758_ocr_pipeline` runs the chain on it and checks that each
-of its four words is read once, the turned word from an `OrientedDetection`.
+of its four words is read once, the turned word from an `OrientedDetection`. A
+second test gives the frame a detection around the sign and reads only its two
+words, each from a box inside it.
 
 `g2g-ml::classifydecode::ClassifierDecoder` (`classifiertensordecoder`,
 `analytics` feature) decodes a classifier's `[rows, classes]` f32 scores. Each

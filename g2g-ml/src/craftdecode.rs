@@ -6,11 +6,13 @@ use core::future::Future;
 use core::pin::Pin;
 
 use crate::tensor_bytes::finite_f32_from_le_bytes;
+use crate::videotensorpreproc::PixelRegion;
 
 use g2g_core::{
     AnalyticsMeta, AnalyticsNode, AsyncElement, BBox, Caps, CapsConstraint, CapsSet,
-    ConfigureOutcome, G2gError, NamedTensor, ObjectDetection, OrientedDetection, OutputSink,
-    PipelinePacket, PropError, PropKind, PropValue, PropertySpec, TensorDType, TensorMeta,
+    ConfigureOutcome, Dim, G2gError, NamedTensor, ObjectDetection, OrientedDetection, OutputSink,
+    PipelinePacket, PropError, PropKind, PropValue, PropertySpec, RelationKind, TensorDType,
+    TensorMeta,
 };
 
 // EasyOCR's getDetBoxes defaults
@@ -51,6 +53,8 @@ pub struct CraftDecoder {
     link_threshold: f32,
     low_text: f32,
     tensor_name: String,
+    label: u32,
+    frame_size: Option<(f32, f32)>,
 }
 
 impl Default for CraftDecoder {
@@ -66,11 +70,18 @@ impl CraftDecoder {
             link_threshold: DEFAULT_LINK_THRESHOLD,
             low_text: DEFAULT_LOW_TEXT,
             tensor_name: String::new(),
+            label: 0,
+            frame_size: None,
         }
     }
 
     pub fn with_tensor_name(mut self, name: &str) -> Self {
         self.tensor_name = String::from(name);
+        self
+    }
+
+    pub fn with_label(mut self, label: u32) -> Self {
+        self.label = label;
         self
     }
 
@@ -125,56 +136,112 @@ impl CraftDecoder {
         rectangles
     }
 
-    fn detections(&self, tensor: &NamedTensor) -> Result<Vec<AnalyticsNode>, G2gError> {
-        let [1, height, width, channels] = tensor.shape.dims() else {
+    // a rectangle in score-map pixels, carried onto the frame through the region the map
+    // was sampled from
+    fn place(
+        &self,
+        rectangle: RotatedRectangle,
+        confidence: f32,
+        map: ScoreMap,
+        region: &PixelRegion,
+        (frame_width, frame_height): (f32, f32),
+    ) -> AnalyticsNode {
+        let turn = region.angle_sin_cos();
+        let (map_width, map_height) = (map.width as f32, map.height as f32);
+        let on_frame = |x: f32, y: f32| region.picture_point(turn, x / map_width, y / map_height);
+        let (sin, cos) = rectangle.angle_radians.sin_cos();
+        let centre = rectangle.centre;
+        let (centre_x, centre_y) = on_frame(centre.x, centre.y);
+        let along = on_frame(
+            centre.x + cos * rectangle.width,
+            centre.y + sin * rectangle.width,
+        );
+        let across = on_frame(
+            centre.x - sin * rectangle.height,
+            centre.y + cos * rectangle.height,
+        );
+        let along = (along.0 - centre_x, along.1 - centre_y);
+        let across = (across.0 - centre_x, across.1 - centre_y);
+        let width = along.0.hypot(along.1);
+        // a crop stretched unevenly turns the rectangle into a parallelogram, whose
+        // height across its width keeps its area
+        let height = (along.0 * across.1 - along.1 * across.0).abs() / width;
+        let angle_radians = along.1.atan2(along.0);
+        if angle_radians == 0.0 {
+            return AnalyticsNode::Detection(ObjectDetection {
+                bbox: BBox {
+                    x: (centre_x - width / 2.0) / frame_width,
+                    y: (centre_y - height / 2.0) / frame_height,
+                    w: width / frame_width,
+                    h: height / frame_height,
+                },
+                label: self.label,
+                confidence,
+            });
+        }
+        AnalyticsNode::OrientedDetection(OrientedDetection {
+            cx: centre_x / frame_width,
+            cy: centre_y / frame_height,
+            w: width / frame_width,
+            h: height / frame_height,
+            angle_radians,
+            label: self.label,
+            confidence,
+        })
+    }
+
+    fn decode(&self, tensor: &NamedTensor, analytics: &mut AnalyticsMeta) -> Result<(), G2gError> {
+        let frame_size = self.frame_size.ok_or(G2gError::NotConfigured)?;
+        let [rows, height, width, channels] = tensor.shape.dims() else {
             return Err(G2gError::CapsMismatch);
+        };
+        let (rows, width, height) = (*rows as usize, *width as usize, *height as usize);
+        let row_count_matches = if tensor.row_nodes.is_empty() {
+            rows == 1
+        } else {
+            tensor.row_nodes.len() == rows
         };
         let wrong_input = tensor.dtype != TensorDType::F32
             || *channels as usize != SCORE_CHANNELS
-            || !tensor.row_nodes.is_empty();
+            || !row_count_matches
+            || width == 0
+            || height == 0;
         if wrong_input {
             return Err(G2gError::CapsMismatch);
         }
-        let (width, height) = (*width as usize, *height as usize);
         let values = finite_f32_from_le_bytes(&tensor.data)?;
         let scores = values.as_chunks::<SCORE_CHANNELS>().0;
-        if scores.len() != width * height || width == 0 || height == 0 {
+        if scores.len() != rows * width * height {
             return Err(G2gError::CapsMismatch);
         }
-        let map = ScoreMap {
-            scores,
-            width,
-            height,
-        };
-        let (map_width, map_height) = (width as f32, height as f32);
-        Ok(self
-            .rectangles(map)
-            .into_iter()
-            .map(|(rectangle, confidence)| {
-                if rectangle.angle_radians == 0.0 {
-                    AnalyticsNode::Detection(ObjectDetection {
-                        bbox: BBox {
-                            x: (rectangle.centre.x - rectangle.width / 2.0) / map_width,
-                            y: (rectangle.centre.y - rectangle.height / 2.0) / map_height,
-                            w: rectangle.width / map_width,
-                            h: rectangle.height / map_height,
-                        },
-                        label: 0,
-                        confidence,
-                    })
-                } else {
-                    AnalyticsNode::OrientedDetection(OrientedDetection {
-                        cx: rectangle.centre.x / map_width,
-                        cy: rectangle.centre.y / map_height,
-                        w: rectangle.width / map_width,
-                        h: rectangle.height / map_height,
-                        angle_radians: rectangle.angle_radians,
-                        label: 0,
-                        confidence,
-                    })
+        let whole_frame = PixelRegion::whole_picture(frame_size.0, frame_size.1);
+        for (row, row_scores) in scores.chunks_exact(width * height).enumerate() {
+            let source = tensor.row_nodes.get(row).copied();
+            let region = match source {
+                None => whole_frame,
+                Some(node) => {
+                    analytics
+                        .nodes
+                        .get(node)
+                        .and_then(|node| PixelRegion::of_box(node, frame_size.0, frame_size.1))
+                        .ok_or(G2gError::CapsMismatch)?
+                        .0
                 }
-            })
-            .collect())
+            };
+            let map = ScoreMap {
+                scores: row_scores,
+                width,
+                height,
+            };
+            for (rectangle, confidence) in self.rectangles(map) {
+                let node = self.place(rectangle, confidence, map, &region, frame_size);
+                let text_box = analytics.push(node);
+                if let Some(source) = source {
+                    analytics.relate(source, text_box, RelationKind::Contains);
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -362,7 +429,16 @@ impl AsyncElement for CraftDecoder {
         CapsConstraint::DerivedOutput(Box::new(|input: &Caps| CapsSet::one(input.clone())))
     }
 
-    fn configure_pipeline(&mut self, _absolute_caps: &Caps) -> Result<ConfigureOutcome, G2gError> {
+    fn configure_pipeline(&mut self, absolute_caps: &Caps) -> Result<ConfigureOutcome, G2gError> {
+        let Caps::RawVideo {
+            width: Dim::Fixed(width),
+            height: Dim::Fixed(height),
+            ..
+        } = absolute_caps
+        else {
+            return Err(G2gError::CapsMismatch);
+        };
+        self.frame_size = Some((*width as f32, *height as f32));
         Ok(ConfigureOutcome::Accepted)
     }
 
@@ -385,6 +461,10 @@ impl AsyncElement for CraftDecoder {
             "tensor-name" => {
                 self.tensor_name = String::from(value.as_str().ok_or(PropError::Type)?);
             }
+            "label" => {
+                let label = value.as_uint().ok_or(PropError::Type)?;
+                self.label = u32::try_from(label).map_err(|_| PropError::Value)?;
+            }
             _ => return Err(PropError::Unknown),
         }
         Ok(())
@@ -396,6 +476,7 @@ impl AsyncElement for CraftDecoder {
             "link-threshold" => Some(PropValue::Double(self.link_threshold.into())),
             "low-text" => Some(PropValue::Double(self.low_text.into())),
             "tensor-name" => Some(PropValue::Str(self.tensor_name.clone())),
+            "label" => Some(PropValue::Uint(self.label.into())),
             _ => None,
         }
     }
@@ -415,20 +496,15 @@ impl AsyncElement for CraftDecoder {
                             tensors.get(&self.tensor_name)
                         }
                     });
-                    let Some(tensor) = tensor else {
+                    let Some(tensor) = tensor.cloned() else {
                         out.push(PipelinePacket::DataFrame(frame)).await?;
                         return Ok(());
                     };
-                    let detections = self.detections(tensor)?;
                     match frame.meta.get_mut::<AnalyticsMeta>() {
-                        Some(analytics) => detections.into_iter().for_each(|node| {
-                            analytics.push(node);
-                        }),
+                        Some(analytics) => self.decode(&tensor, analytics)?,
                         None => {
                             let mut analytics = AnalyticsMeta::new();
-                            detections.into_iter().for_each(|node| {
-                                analytics.push(node);
-                            });
+                            self.decode(&tensor, &mut analytics)?;
                             frame.meta.attach(analytics);
                         }
                     }
@@ -468,8 +544,14 @@ static CRAFT_PROPS: &[PropertySpec] = &[
     PropertySpec::new(
         "tensor-name",
         PropKind::Str,
-        "name of the attached [1, H, W, 2] CRAFT score tensor; empty takes the only one",
+        "name of the attached [rows, H, W, 2] CRAFT score tensor; empty takes the only one",
     ),
+    PropertySpec::new(
+        "label",
+        PropKind::Uint,
+        "class id of the text boxes, apart from the detector's classes when reading crops",
+    )
+    .with_default("0"),
 ];
 
 #[cfg(feature = "launch")]
@@ -509,6 +591,41 @@ mod tests {
         }
     }
 
+    // the frame has the map's aspect, so whole-frame boxes come out as before the frame size mattered
+    fn decoded(
+        mut decoder: CraftDecoder,
+        tensor: &NamedTensor,
+    ) -> Result<Vec<AnalyticsNode>, G2gError> {
+        decoder.frame_size = Some((MAP_WIDTH as f32 * 4.0, MAP_HEIGHT as f32 * 4.0));
+        let mut analytics = AnalyticsMeta::new();
+        decoder.decode(tensor, &mut analytics)?;
+        Ok(analytics.nodes)
+    }
+
+    fn word_tensor() -> NamedTensor {
+        score_tensor(
+            |x, y| {
+                if inside(x, y, 16, 12, 48, 20) {
+                    0.9
+                } else {
+                    0.0
+                }
+            },
+            |_, _| 0.0,
+        )
+    }
+
+    fn per_region(tensor: NamedTensor, row_nodes: Vec<usize>) -> NamedTensor {
+        let rows = row_nodes.len();
+        NamedTensor {
+            shape: TensorShape::from_slice(&[rows as u32, MAP_HEIGHT as u32, MAP_WIDTH as u32, 2])
+                .unwrap(),
+            data: tensor.data.repeat(rows),
+            row_nodes,
+            ..tensor
+        }
+    }
+
     fn inside(x: usize, y: usize, left: usize, top: usize, right: usize, bottom: usize) -> bool {
         (left..right).contains(&x) && (top..bottom).contains(&y)
     }
@@ -536,7 +653,7 @@ mod tests {
             },
             |_, _| 0.0,
         );
-        let nodes = CraftDecoder::new().detections(&tensor).unwrap();
+        let nodes = decoded(CraftDecoder::new(), &tensor).unwrap();
         let found = boxes(&nodes);
         assert_eq!(found.len(), 2);
         for (bbox, (left, right)) in found.iter().zip([(4.0, 24.0), (36.0, 60.0)]) {
@@ -573,7 +690,7 @@ mod tests {
                 }
             },
         );
-        let found = boxes(&CraftDecoder::new().detections(&tensor).unwrap());
+        let found = boxes(&decoded(CraftDecoder::new(), &tensor).unwrap());
         assert_eq!(found.len(), 1);
         assert!(
             found[0].w * MAP_WIDTH as f32 >= 23.0,
@@ -595,7 +712,7 @@ mod tests {
             },
             |_, _| 0.0,
         );
-        assert!(CraftDecoder::new().detections(&tensor).unwrap().is_empty());
+        assert!(decoded(CraftDecoder::new(), &tensor).unwrap().is_empty());
     }
 
     #[test]
@@ -613,7 +730,7 @@ mod tests {
             },
             |_, _| 0.0,
         );
-        let nodes = CraftDecoder::new().detections(&tensor).unwrap();
+        let nodes = decoded(CraftDecoder::new(), &tensor).unwrap();
         let [AnalyticsNode::OrientedDetection(detection)] = nodes.as_slice() else {
             panic!("expected one oriented box, got {nodes:?}");
         };
@@ -626,12 +743,116 @@ mod tests {
     }
 
     #[test]
+    fn a_word_in_a_crop_lands_inside_its_source_box() {
+        let in_crop = boxes(&decoded(CraftDecoder::new(), &word_tensor()).unwrap())[0];
+        let sign = BBox {
+            x: 0.5,
+            y: 0.25,
+            w: 0.25,
+            h: 0.5,
+        };
+        let mut decoder = CraftDecoder::new().with_label(1);
+        decoder.frame_size = Some((200.0, 100.0));
+        let mut analytics = AnalyticsMeta::new();
+        let source = analytics.add_detection(ObjectDetection {
+            bbox: sign,
+            label: 0,
+            confidence: 0.9,
+        });
+        decoder
+            .decode(&per_region(word_tensor(), vec![source]), &mut analytics)
+            .unwrap();
+
+        let AnalyticsNode::Detection(placed) = analytics.nodes[1] else {
+            panic!("expected an upright box, got {:?}", analytics.nodes[1]);
+        };
+        assert_eq!(placed.label, 1);
+        let expected = BBox {
+            x: sign.x + in_crop.x * sign.w,
+            y: sign.y + in_crop.y * sign.h,
+            w: in_crop.w * sign.w,
+            h: in_crop.h * sign.h,
+        };
+        for (got, want) in [
+            (placed.bbox.x, expected.x),
+            (placed.bbox.y, expected.y),
+            (placed.bbox.w, expected.w),
+            (placed.bbox.h, expected.h),
+        ] {
+            assert!((got - want).abs() < 1e-5, "{placed:?} against {expected:?}");
+        }
+        assert_eq!(analytics.relations.len(), 1);
+        assert_eq!(analytics.relations[0].from, source);
+        assert_eq!(analytics.relations[0].to, 1);
+        assert_eq!(analytics.relations[0].kind, RelationKind::Contains);
+    }
+
+    #[test]
+    fn a_word_in_a_quarter_turned_crop_turns_with_it() {
+        let in_crop = boxes(&decoded(CraftDecoder::new(), &word_tensor()).unwrap())[0];
+        let (frame_width, frame_height) = (200.0f32, 100.0f32);
+        let sign = OrientedDetection {
+            cx: 0.5,
+            cy: 0.5,
+            w: 0.2,
+            h: 0.3,
+            angle_radians: core::f32::consts::FRAC_PI_2,
+            label: 0,
+            confidence: 0.9,
+        };
+        let mut decoder = CraftDecoder::new();
+        decoder.frame_size = Some((frame_width, frame_height));
+        let mut analytics = AnalyticsMeta::new();
+        let source = analytics.push(AnalyticsNode::OrientedDetection(sign));
+        decoder
+            .decode(&per_region(word_tensor(), vec![source]), &mut analytics)
+            .unwrap();
+
+        let AnalyticsNode::OrientedDetection(placed) = analytics.nodes[1] else {
+            panic!("expected a turned box, got {:?}", analytics.nodes[1]);
+        };
+        // a quarter turn carries the crop's x axis down the frame and its y axis to the left
+        let along = (in_crop.x + in_crop.w / 2.0 - 0.5) * sign.w * frame_width;
+        let across = (in_crop.y + in_crop.h / 2.0 - 0.5) * sign.h * frame_height;
+        let expected_cx = (sign.cx * frame_width - across) / frame_width;
+        let expected_cy = (sign.cy * frame_height + along) / frame_height;
+        assert!((placed.angle_radians - sign.angle_radians).abs() < 1e-5);
+        assert!((placed.cx - expected_cx).abs() < 1e-5, "{placed:?}");
+        assert!((placed.cy - expected_cy).abs() < 1e-5, "{placed:?}");
+        let width_pixels = in_crop.w * sign.w * frame_width;
+        let height_pixels = in_crop.h * sign.h * frame_height;
+        assert!(
+            (placed.w * frame_width - width_pixels).abs() < 1e-3,
+            "{placed:?}"
+        );
+        assert!(
+            (placed.h * frame_height - height_pixels).abs() < 1e-3,
+            "{placed:?}"
+        );
+    }
+
+    #[test]
+    fn a_row_whose_node_is_not_a_box_fails() {
+        let mut decoder = CraftDecoder::new();
+        decoder.frame_size = Some((200.0, 100.0));
+        let mut analytics = AnalyticsMeta::new();
+        let text = analytics.push(AnalyticsNode::RecognizedText(g2g_core::RecognizedText {
+            text: String::from("EXIT"),
+            confidence: 0.9,
+        }));
+        assert!(matches!(
+            decoder.decode(&per_region(word_tensor(), vec![text]), &mut analytics),
+            Err(G2gError::CapsMismatch)
+        ));
+    }
+
+    #[test]
     fn a_tensor_with_three_score_channels_fails() {
         let mut tensor = score_tensor(|_, _| 0.0, |_, _| 0.0);
         tensor.shape =
             TensorShape::from_slice(&[1, MAP_HEIGHT as u32, MAP_WIDTH as u32 * 2 / 3, 3]).unwrap();
         assert!(matches!(
-            CraftDecoder::new().detections(&tensor),
+            decoded(CraftDecoder::new(), &tensor),
             Err(G2gError::CapsMismatch)
         ));
     }

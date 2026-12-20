@@ -14,12 +14,70 @@ use g2g_core::{
 };
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-struct PixelRegion {
+pub(crate) struct PixelRegion {
     centre_x: f32,
     centre_y: f32,
     width: f32,
     height: f32,
     angle_radians: f32,
+}
+
+impl PixelRegion {
+    pub(crate) fn whole_picture(width: f32, height: f32) -> Self {
+        PixelRegion {
+            centre_x: width / 2.0,
+            centre_y: height / 2.0,
+            width,
+            height,
+            angle_radians: 0.0,
+        }
+    }
+
+    // the region of an upright or turned box in picture pixels, with the box's label
+    pub(crate) fn of_box(
+        node: &AnalyticsNode,
+        picture_width: f32,
+        picture_height: f32,
+    ) -> Option<(Self, u32)> {
+        match node {
+            AnalyticsNode::Detection(detection) => Some((
+                PixelRegion {
+                    centre_x: (detection.bbox.x + detection.bbox.w / 2.0) * picture_width,
+                    centre_y: (detection.bbox.y + detection.bbox.h / 2.0) * picture_height,
+                    width: detection.bbox.w * picture_width,
+                    height: detection.bbox.h * picture_height,
+                    angle_radians: 0.0,
+                },
+                detection.label,
+            )),
+            AnalyticsNode::OrientedDetection(detection) => Some((
+                PixelRegion {
+                    centre_x: detection.cx * picture_width,
+                    centre_y: detection.cy * picture_height,
+                    width: detection.w * picture_width,
+                    height: detection.h * picture_height,
+                    angle_radians: detection.angle_radians,
+                },
+                detection.label,
+            )),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn angle_sin_cos(&self) -> (f32, f32) {
+        self.angle_radians.sin_cos()
+    }
+
+    // the picture pixel at (u, v) of a crop sampled along the region's axes, u and v
+    // running 0..1 across the crop's width and height
+    pub(crate) fn picture_point(&self, (sin, cos): (f32, f32), u: f32, v: f32) -> (f32, f32) {
+        let local_x = (u - 0.5) * self.width;
+        let local_y = (v - 0.5) * self.height;
+        (
+            self.centre_x + local_x * cos - local_y * sin,
+            self.centre_y + local_x * sin + local_y * cos,
+        )
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -106,16 +164,6 @@ impl VideoTensorPreproc {
         }
     }
 
-    fn whole_frame(picture: Picture) -> PixelRegion {
-        PixelRegion {
-            centre_x: picture.width as f32 / 2.0,
-            centre_y: picture.height as f32 / 2.0,
-            width: picture.width as f32,
-            height: picture.height as f32,
-            angle_radians: 0.0,
-        }
-    }
-
     fn tensor(
         &self,
         pixels: &[u8],
@@ -173,25 +221,13 @@ fn label_regions(
     let mut regions = Vec::new();
     let mut row_nodes = Vec::new();
     for (index, node) in analytics.nodes.iter().enumerate() {
-        let region = match node {
-            AnalyticsNode::Detection(detection) if detection.label == label => PixelRegion {
-                centre_x: (detection.bbox.x + detection.bbox.w / 2.0) * picture_width,
-                centre_y: (detection.bbox.y + detection.bbox.h / 2.0) * picture_height,
-                width: detection.bbox.w * picture_width,
-                height: detection.bbox.h * picture_height,
-                angle_radians: 0.0,
-            },
-            AnalyticsNode::OrientedDetection(detection) if detection.label == label => {
-                PixelRegion {
-                    centre_x: detection.cx * picture_width,
-                    centre_y: detection.cy * picture_height,
-                    width: detection.w * picture_width,
-                    height: detection.h * picture_height,
-                    angle_radians: detection.angle_radians,
-                }
-            }
-            _ => continue,
+        let Some((region, region_label)) = PixelRegion::of_box(node, picture_width, picture_height)
+        else {
+            continue;
         };
+        if region_label != label {
+            continue;
+        }
         // detectors emit boxes thinner than a pixel, and those have no picture to cut
         let croppable = region.width >= 1.0
             && region.height >= 1.0
@@ -215,13 +251,12 @@ fn sample_region(
     row: &mut [f32],
 ) {
     let plane = tensor_width * tensor_height;
-    let (sin, cos) = region.angle_radians.sin_cos();
+    let turn = region.angle_sin_cos();
     for y in 0..tensor_height {
-        let local_y = ((y as f32 + 0.5) / tensor_height as f32 - 0.5) * region.height;
+        let v = (y as f32 + 0.5) / tensor_height as f32;
         for x in 0..content_width {
-            let local_x = ((x as f32 + 0.5) / content_width as f32 - 0.5) * region.width;
-            let source_x = region.centre_x + local_x * cos - local_y * sin;
-            let source_y = region.centre_y + local_x * sin + local_y * cos;
+            let u = (x as f32 + 0.5) / content_width as f32;
+            let (source_x, source_y) = region.picture_point(turn, u, v);
             let rgb = sample_bilinear(pixels, picture, source_x, source_y);
             for channel in 0..RGB_CHANNELS {
                 let value = rgb[channel] / U8_FULL_SCALE;
@@ -405,9 +440,15 @@ impl AsyncElement for VideoTensorPreproc {
                         return Err(G2gError::CapsMismatch);
                     }
                     let tensor = match self.label {
-                        None => {
-                            self.tensor(pixels, picture, &[Self::whole_frame(picture)], Vec::new())?
-                        }
+                        None => self.tensor(
+                            pixels,
+                            picture,
+                            &[PixelRegion::whole_picture(
+                                picture.width as f32,
+                                picture.height as f32,
+                            )],
+                            Vec::new(),
+                        )?,
                         Some(label) => {
                             let (regions, row_nodes) = match frame.meta.get::<AnalyticsMeta>() {
                                 Some(analytics) => label_regions(analytics, label, picture),
