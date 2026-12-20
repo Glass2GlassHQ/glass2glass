@@ -4,6 +4,7 @@
 
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
+use alloc::string::String;
 use alloc::vec::Vec;
 
 pub const SAP_PORT: u16 = 9875;
@@ -15,9 +16,23 @@ const LINK_LOCAL_V4_GROUP: Ipv4Addr = Ipv4Addr::new(224, 0, 0, 255);
 const GLOBAL_V6_SCOPE: u16 = 0xe;
 
 const VERSION_1: u8 = 0b0010_0000;
+const VERSION_MASK: u8 = 0b1110_0000;
 const IPV6_ORIGIN: u8 = 0b0001_0000;
 const DELETION: u8 = 0b0000_0100;
+const ENCRYPTED: u8 = 0b0000_0010;
+const COMPRESSED: u8 = 0b0000_0001;
 const SDP_PAYLOAD_TYPE: &[u8] = b"application/sdp\0";
+const AUTHENTICATION_WORD_LEN: usize = 4;
+// RFC 2974 section 3 recommends an announcement stays under 1 KB, so an inflated payload past this is not SDP
+const MAX_INFLATED_PAYLOAD_LEN: usize = 64 * 1024;
+
+// the listen groups gst's sapsrc joins: the global group and the administratively scoped ones
+pub const ANNOUNCEMENT_GROUPS: [Ipv4Addr; 4] = [
+    GLOBAL_V4_GROUP,
+    ORGANIZATION_LOCAL_V4_GROUP,
+    SITE_LOCAL_V4_GROUP,
+    LINK_LOCAL_V4_GROUP,
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SapMessageKind {
@@ -73,6 +88,67 @@ pub fn sap_packet(kind: SapMessageKind, origin: IpAddr, hash: u16, payload: &str
     packet
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SapMessage {
+    pub kind: SapMessageKind,
+    pub origin: IpAddr,
+    pub hash: u16,
+    pub sdp: String,
+}
+
+// the message in an RFC 2974 packet, `None` for one that is malformed, encrypted, a version other than 1, or not SDP
+pub fn parse_sap_packet(packet: &[u8]) -> Option<SapMessage> {
+    let (&flags, rest) = packet.split_first()?;
+    if flags & VERSION_MASK != VERSION_1 || flags & ENCRYPTED != 0 {
+        return None;
+    }
+    let (&authentication_words, rest) = rest.split_first()?;
+    let (hash, rest) = rest.split_at_checked(2)?;
+    let (origin, rest) = if flags & IPV6_ORIGIN != 0 {
+        let (octets, rest) = rest.split_first_chunk::<16>()?;
+        (IpAddr::V6(Ipv6Addr::from(*octets)), rest)
+    } else {
+        let (octets, rest) = rest.split_first_chunk::<4>()?;
+        (IpAddr::V4(Ipv4Addr::from(*octets)), rest)
+    };
+    let authentication_len = usize::from(authentication_words) * AUTHENTICATION_WORD_LEN;
+    let payload = rest.get(authentication_len..)?;
+    let inflated;
+    let payload = if flags & COMPRESSED != 0 {
+        inflated =
+            crate::losslesscompress::inflate_bounded(payload, true, MAX_INFLATED_PAYLOAD_LEN)?;
+        inflated.as_slice()
+    } else {
+        payload
+    };
+    Some(SapMessage {
+        kind: if flags & DELETION != 0 {
+            SapMessageKind::Deletion
+        } else {
+            SapMessageKind::Announcement
+        },
+        origin,
+        hash: u16::from_be_bytes([hash[0], hash[1]]),
+        sdp: String::from_utf8(sdp_payload(payload)?.to_vec()).ok()?,
+    })
+}
+
+// RFC 2974 section 3: the payload type is optional, and a payload without one starts with the SDP's `v=0`
+fn sdp_payload(payload: &[u8]) -> Option<&[u8]> {
+    if payload.starts_with(b"v=0") {
+        return Some(payload);
+    }
+    payload.strip_prefix(SDP_PAYLOAD_TYPE)
+}
+
+// the session id of an SDP's `o=` line, `o=<username> <session id> <version> ...`
+pub fn sdp_session_id(sdp: &str) -> Option<&str> {
+    sdp.lines()
+        .find_map(|line| line.strip_prefix("o="))?
+        .split_whitespace()
+        .nth(1)
+}
+
 #[cfg(test)]
 mod tests {
     use alloc::string::ToString;
@@ -113,5 +189,54 @@ mod tests {
         );
         assert_eq!(v6[0], VERSION_1 | IPV6_ORIGIN);
         assert_eq!(v6.len(), 4 + 16 + SDP_PAYLOAD_TYPE.len());
+    }
+
+    const SDP: &str = "v=0\r\no=- 42 3 IN IP4 192.0.2.1\r\ns=talk\r\n";
+
+    #[test]
+    fn packets_round_trip_through_the_parser() {
+        let origin: IpAddr = "2001:db8::1".parse().unwrap();
+        let message = parse_sap_packet(&sap_packet(SapMessageKind::Deletion, origin, 7, SDP))
+            .expect("a SAP message");
+        assert_eq!(
+            message,
+            SapMessage {
+                kind: SapMessageKind::Deletion,
+                origin,
+                hash: 7,
+                sdp: SDP.to_string(),
+            }
+        );
+        assert_eq!(sdp_session_id(&message.sdp), Some("42"));
+    }
+
+    #[test]
+    fn authentication_data_is_skipped_and_compressed_payloads_inflate() {
+        let deflated = miniz_oxide::deflate::compress_to_vec_zlib(SDP.as_bytes(), 6);
+        let mut packet = alloc::vec![VERSION_1 | COMPRESSED, 1, 0, 9, 192, 0, 2, 1];
+        packet.extend_from_slice(&[0xaa; AUTHENTICATION_WORD_LEN]);
+        packet.extend_from_slice(&deflated);
+        let message = parse_sap_packet(&packet).expect("a compressed SAP message");
+        assert_eq!(message.kind, SapMessageKind::Announcement);
+        assert_eq!(
+            message.sdp, SDP,
+            "no payload type, the SDP starts the payload"
+        );
+    }
+
+    #[test]
+    fn encrypted_truncated_and_foreign_packets_are_refused() {
+        let origin: IpAddr = "192.0.2.1".parse().unwrap();
+        let packet = sap_packet(SapMessageKind::Announcement, origin, 1, SDP);
+        let mut encrypted = packet.clone();
+        encrypted[0] |= ENCRYPTED;
+        assert_eq!(parse_sap_packet(&encrypted), None);
+        assert_eq!(parse_sap_packet(&packet[..6]), None);
+        let mut other_payload = packet[..8].to_vec();
+        other_payload.extend_from_slice(b"text/plain\0hello");
+        assert_eq!(parse_sap_packet(&other_payload), None);
+        let mut long_authentication = packet.clone();
+        long_authentication[1] = u8::MAX;
+        assert_eq!(parse_sap_packet(&long_authentication), None);
     }
 }

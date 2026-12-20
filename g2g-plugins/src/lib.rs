@@ -1183,6 +1183,9 @@ pub mod rtspserver;
 // Per-publisher ingest session machinery shared by the two ingest elements.
 #[cfg(feature = "rtsp-server")]
 mod rtspingest;
+// fan-out sources whose pads run concurrently push through one queue to the multi-output sink
+#[cfg(any(feature = "rtsp-server", feature = "udp-ingress"))]
+mod padforward;
 #[cfg(feature = "rtsp-server")]
 pub mod rtspserversink;
 #[cfg(feature = "rtsp-server")]
@@ -1202,11 +1205,14 @@ pub mod rtpdepayloader;
 #[cfg(feature = "udp-egress")]
 pub mod rtppayloader;
 // SAP (RFC 2974) announcement packets and their multicast groups
-#[cfg(feature = "udp-egress")]
+#[cfg(any(feature = "udp-egress", feature = "udp-ingress"))]
 pub mod sap;
 // sapsink: udpsink plus a SAP announcement of the stream's SDP
 #[cfg(feature = "udp-egress")]
 pub mod sapsink;
+// sapsrc: receives the RTP session a SAP announcement describes
+#[cfg(feature = "udp-ingress")]
+pub mod sapsrc;
 // what an RTP sender reads from a stream's first frame and how it packetizes it
 #[cfg(any(feature = "rtsp-client-sink", feature = "udp-egress"))]
 mod rtpstream;

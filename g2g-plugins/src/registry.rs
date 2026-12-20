@@ -3343,6 +3343,7 @@ pub static FEATURE_GATED_ELEMENTS: &[FeatureGatedElement] = &{
         "udpsrc" => "udp-ingress";
         "udpsink" => "udp-egress";
         "sapsink" => "udp-egress";
+        "sapsrc" => "udp-ingress";
         // The alias needs its own row: without `udp-egress` there is no
         // `udpsink` for it to resolve to, so the name reads as unknown.
         "multiudpsink" => "udp-egress";
@@ -3886,6 +3887,19 @@ fn register_feature_gated(reg: &mut Registry) {
             ))
         },
     ));
+    // one pad per media line of the announced session (`sapsrc name=s session-id=... s.src_0 ! ...`)
+    #[cfg(feature = "udp-ingress")]
+    reg.register_fanout_src(
+        g2g_core::runtime::FanoutSrcFactory::new("sapsrc", |outputs| {
+            Box::new(crate::sapsrc::SapSrc::new(outputs))
+        })
+        .with_metadata(g2g_core::ElementMetadata::new(
+            "SAP source",
+            "Source/Network",
+            "Receives the RTP session a SAP announcement describes, one pad per media line",
+            crate::AARON_BOXER,
+        )),
+    );
     #[cfg(feature = "udp-egress")]
     {
         use crate::rtppayloader::{PayloadedCodec, RtpPayloader};

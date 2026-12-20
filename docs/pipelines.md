@@ -319,6 +319,16 @@ ffplay sap://239.255.255.255
 
 Feature: `udp-egress`.
 
+`sapsrc` receives an announced session, one pad per media line. It ends when
+the announcer deletes the session.
+
+```sh
+g2g-launch sapsrc name=s session-id=0 originating-source=192.0.2.10 \
+    s.src_0 ! avdec_h264 ! autovideosink
+```
+
+Feature: `udp-ingress`.
+
 ### Per-frame loss and latency across an RTP hop
 
 The sender writes each frame's capture time into an RTP header extension and

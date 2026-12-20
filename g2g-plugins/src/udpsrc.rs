@@ -381,7 +381,7 @@ impl UdpSrc {
 
     /// What this source puts on its pad: the raw container in datagram mode, the
     /// selected codec's caps in RTP mode.
-    fn output_caps(&self) -> Caps {
+    pub(crate) fn output_caps(&self) -> Caps {
         match &self.bytestream {
             Some(declared) => declared.caps().clone(),
             None => self.caps(),
