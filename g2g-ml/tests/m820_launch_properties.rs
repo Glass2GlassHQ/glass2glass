@@ -487,6 +487,45 @@ fn target_launch_line_parses_with_properties_applied() {
     assert_eq!(seen, 2, "both ML elements were built with their properties");
 }
 
+#[cfg(feature = "analytics")]
+#[test]
+fn videotensorpreproc_properties_parse_from_a_launch_line() {
+    use g2g_core::runtime::{parse_launch, GraphNodeRef};
+    use g2g_core::NodeId;
+    use g2g_plugins::registry::default_registry;
+
+    let mut reg = default_registry();
+    g2g_ml::register(&mut reg);
+    let graph = parse_launch(
+        &reg,
+        "videotestsrc num-buffers=1 ! videotensorpreproc width=320 height=48 label=2 \
+         keep-aspect=true mean=\"0.485,0.456,0.406\" std=0.5 tensor-name=rec ! fakesink",
+    )
+    .expect("the line parses");
+    let preproc = (0..graph.node_count())
+        .filter_map(|i| match graph.element(NodeId(i as u32)) {
+            Some(GraphNodeRef::Element(e)) => Some(e),
+            _ => None,
+        })
+        .find(|e| e.get_property("tensor-name") == Some(PropValue::Str("rec".into())))
+        .expect("videotensorpreproc was built");
+    assert_eq!(preproc.get_property("width"), Some(PropValue::Uint(320)));
+    assert_eq!(preproc.get_property("height"), Some(PropValue::Uint(48)));
+    assert_eq!(preproc.get_property("label"), Some(PropValue::Uint(2)));
+    assert_eq!(
+        preproc.get_property("keep-aspect"),
+        Some(PropValue::Bool(true))
+    );
+    assert_eq!(
+        preproc.get_property("mean"),
+        Some(PropValue::Str("0.485,0.456,0.406".into()))
+    );
+    assert_eq!(
+        preproc.get_property("std"),
+        Some(PropValue::Str("0.5,0.5,0.5".into()))
+    );
+}
+
 /// An undeclared property fails the parse, so the line cannot silently ignore it.
 #[cfg(feature = "analytics")]
 #[test]

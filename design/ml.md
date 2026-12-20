@@ -826,6 +826,25 @@ it instead of dropping late frames. Stretching to the model size
 keeps the normalised boxes valid on the full frame, and `videorate` restamps onto
 its own grid, which the half-frame window absorbs.
 
+### Cropping detections into a tensor
+
+`g2g-ml::videotensorpreproc::VideoTensorPreproc` (`videotensorpreproc`,
+`analytics` feature) turns RGBA or RGB video into a model input without taking
+the picture off the wire. It attaches one f32 NCHW `NamedTensor` under
+`tensor-name` and forwards the frame unchanged, on the CPU.
+
+With `label` unset the tensor is the whole frame stretched to `width` x `height`,
+shape `[1, 3, H, W]`. With `label` set, each `ObjectDetection` or
+`OrientedDetection` of that class becomes one row of `[N, 3, H, W]`, in node
+order, and `row_nodes` lists the node each row came from. An oriented box is
+sampled along its own axes, so a turned line of text comes out level. Boxes
+under one pixel on a side are skipped, and a frame with no box of the class
+passes through with no tensor. `keep-aspect=true` scales each crop to `height`
+at its own aspect ratio, capped at `width`, and fills the rest of the row with
+zeros, which is the input a CTC text recogniser expects. Each sample is
+`(value / 255 - mean) / std` per channel, with `mean` and `std` given as one
+value or three comma-separated (`mean="0.485,0.456,0.406"`).
+
 ### Following a region
 
 `g2g-plugins::trackcrop::TrackCrop` (`trackcrop`, `analytics` feature) cuts a

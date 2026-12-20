@@ -99,6 +99,8 @@ pub mod detect;
 // no inference engine, so a browser ort-web caller can decode with it too.
 #[cfg(feature = "analytics")]
 pub mod segmentation;
+#[cfg(feature = "analytics")]
+pub mod videotensorpreproc;
 
 // The in-graph instance-segmentation producer (M992): runs a YOLO -seg ONNX and
 // attaches the decoded masks / ROIs to the frame it forwards. Needs both the ORT

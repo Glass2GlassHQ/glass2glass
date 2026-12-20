@@ -6,6 +6,7 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M2754: `videotensorpreproc` crops the detections of one class into a batched model input tensor attached to the frame.
 - M2753: `AnalyticsMeta` gains a `RecognizedText` node and `NamedTensor` maps each batch row to its source node.
 - M2752: `av2parse` splits a raw AV2 `.obu` file into units, reads its size and colour, and times units by display order when the rate is declared.
 - M2751: `matroskamux` and `matroskademux` carry AV2 as `V_AV2` with the `av2C` body as `CodecPrivate`.

@@ -12,7 +12,7 @@ pub const F32_BYTES: usize = core::mem::size_of::<f32>();
 pub const F16_BYTES: usize = core::mem::size_of::<u16>();
 pub const RGBA_BYTES_PER_PIXEL: usize = 4;
 pub const RGB_CHANNELS: usize = 3;
-const U8_FULL_SCALE: f32 = 255.0;
+pub(crate) const U8_FULL_SCALE: f32 = 255.0;
 
 pub fn f32_le_bytes(values: impl ExactSizeIterator<Item = f32>) -> Vec<u8> {
     let mut bytes = vec![0u8; values.len() * F32_BYTES];
@@ -225,6 +225,21 @@ pub fn tensor_bytes_to_chw(bytes: &[u8], width: u32, height: u32) -> Result<Vec<
         .iter()
         .map(|c| f32::from_le_bytes(*c))
         .collect())
+}
+
+#[cfg(feature = "analytics")]
+pub(crate) fn attach_tensors(
+    meta: &mut g2g_core::FrameMetaSet,
+    produced: impl IntoIterator<Item = g2g_core::NamedTensor>,
+) {
+    match meta.get_mut::<g2g_core::TensorMeta>() {
+        Some(tensors) => produced.into_iter().for_each(|t| tensors.push(t)),
+        None => {
+            let mut tensors = g2g_core::TensorMeta::new();
+            produced.into_iter().for_each(|t| tensors.push(t));
+            meta.attach(tensors);
+        }
+    }
 }
 
 #[cfg(test)]

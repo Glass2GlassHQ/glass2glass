@@ -463,14 +463,7 @@ impl<B: InferenceBackend> AsyncElement for Inference<B> {
                             .collect::<Result<Vec<_>, G2gError>>()?;
                         // Add to whatever an earlier inference stage already put
                         // on this frame rather than displacing it.
-                        match frame.meta.get_mut::<g2g_core::TensorMeta>() {
-                            Some(tensors) => produced.into_iter().for_each(|t| tensors.push(t)),
-                            None => {
-                                let mut tensors = g2g_core::TensorMeta::new();
-                                produced.into_iter().for_each(|t| tensors.push(t));
-                                frame.meta.attach(tensors);
-                            }
-                        }
+                        crate::tensor_bytes::attach_tensors(&mut frame.meta, produced);
                         self.emitted += 1;
                         out.push(PipelinePacket::DataFrame(frame)).await?;
                         return Ok(());
