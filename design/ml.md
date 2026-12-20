@@ -552,7 +552,8 @@ Audio is gathered into `chunk-seconds` windows and each full window is
 transcribed in one whisper call, so text arrives one window late; the remainder
 is transcribed at EOS, padded to the one second whisper.cpp needs. `language`
 (whisper's names, or `auto`), `translate` and `threads` map onto whisper's full
-params.
+params. The `whisper-rs` crate builds whisper.cpp from its vendored source with
+cmake, CPU kernels only under `whisper`.
 
 `word-timestamps=true` sets whisper.cpp's token timestamps with one-character
 segments split on words, so each frame carries one word and its own time.
@@ -576,8 +577,13 @@ whisper.cpp's `-dtw` does) whose alignment heads time each token by DTW. The mod
 loads again with it. A word then starts at its first token's DTW time and runs to
 the next word. tiny.en's own word times are often a second off. With a 1-second
 step and no DTW, agreement loses "not" because "ask" ends too late, and with DTW it
-keeps it. The `whisper-rs` crate builds whisper.cpp from its vendored source with
-cmake, CPU kernels only under `whisper`.
+keeps it.
+
+Live captions are `whispertranscribe commit=agreement ! ccinsert` with
+`CcInsert::cea608_roll_up`, which types each word onto a scrolling roll-up window
+in the video's caption SEI. `live_words_become_roll_up_captions_in_h264` runs
+jfk.wav through both and reads the sentence back with `extract_cc_data` and the
+CEA-608 decoder.
 
 `LlamaChat` (`g2g-ml/src/llamachat.rs`, `llama` feature, launch name
 `llamachat`) answers each UTF-8 text frame as one chat turn on a GGUF model and

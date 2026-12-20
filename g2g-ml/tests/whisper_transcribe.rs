@@ -442,3 +442,109 @@ fn an_unknown_dtw_preset_is_a_bad_value() {
         Some(PropValue::Str("none".into()))
     );
 }
+
+/// One Annex-B IDR slice NAL, enough access unit for `ccinsert` to put its SEI in front of.
+const PLACEHOLDER_ACCESS_UNIT: [u8; 8] = [0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x00];
+const VIDEO_FRAME_NS: u64 = 33_366_667;
+/// Room after the speech for the caption bytes still queued, two per video frame.
+const CAPTION_DRAIN_NS: u64 = 3 * NS_PER_SECOND;
+
+#[tokio::test]
+async fn live_words_become_roll_up_captions_in_h264() {
+    use g2g_core::{
+        BitstreamAlignment, Colorimetry, Dim, MultiInputElement, PixelAspect, Rate, VideoCodec,
+    };
+    use g2g_plugins::ccinsert::CcInsert;
+    use g2g_plugins::cea::{extract_cc_data, Cea608, Cea608RollUpRows};
+
+    let Some((model, samples)) = fixtures() else {
+        return;
+    };
+    let mut transcriber = WhisperTranscribe::from_file(model.to_str().unwrap())
+        .expect("model loads")
+        .with_chunk_seconds(AGREEMENT_STEP_SECONDS)
+        .with_commit(WhisperCommit::Agreement);
+    let words = run(&mut transcriber, &samples, 0).await;
+
+    let mut captions = CcInsert::cea608_roll_up(Cea608RollUpRows::Three);
+    let video_caps = Caps::CompressedVideo {
+        codec: VideoCodec::H264,
+        width: Dim::Any,
+        height: Dim::Any,
+        framerate: Rate::Any,
+        colorimetry: Colorimetry::UNKNOWN,
+        pixel_aspect: PixelAspect::Any,
+        alignment: BitstreamAlignment::Unspecified,
+    };
+    captions
+        .configure_pipeline(CcInsert::VIDEO, &video_caps)
+        .unwrap();
+    captions
+        .configure_pipeline(CcInsert::CUE, &WhisperTranscribe::text_caps())
+        .unwrap();
+    let mut sink = Collect::default();
+    let mut pending_words = words.into_iter().peekable();
+    let video_end_ns = sample_ns(&samples) + CAPTION_DRAIN_NS;
+    let mut pts_ns = 0;
+    while pts_ns < video_end_ns {
+        // the runner merges the two pads by pts, so each word goes in ahead of the frame it reaches
+        while let Some((text, word_pts, duration)) =
+            pending_words.next_if(|(_, word_pts, _)| *word_pts <= pts_ns)
+        {
+            let cue = Frame::from_system_bytes(
+                text.into_bytes(),
+                FrameTiming {
+                    pts_ns: word_pts,
+                    duration_ns: duration,
+                    ..FrameTiming::default()
+                },
+                0,
+            );
+            captions
+                .process(CcInsert::CUE, PipelinePacket::DataFrame(cue), &mut sink)
+                .await
+                .unwrap();
+        }
+        let access_unit = Frame::from_system_bytes(
+            PLACEHOLDER_ACCESS_UNIT.to_vec(),
+            FrameTiming {
+                pts_ns,
+                ..FrameTiming::default()
+            },
+            0,
+        );
+        captions
+            .process(
+                CcInsert::VIDEO,
+                PipelinePacket::DataFrame(access_unit),
+                &mut sink,
+            )
+            .await
+            .unwrap();
+        pts_ns += VIDEO_FRAME_NS;
+    }
+
+    let mut decoder = Cea608::new();
+    for packet in &sink.packets {
+        let PipelinePacket::DataFrame(access_unit) = packet else {
+            continue;
+        };
+        let bytes = access_unit.domain.as_system_slice().unwrap();
+        for triple in extract_cc_data(bytes, VideoCodec::H264) {
+            decoder.push_pair(triple.b0, triple.b1, access_unit.timing.pts_ns);
+        }
+    }
+    decoder.flush(video_end_ns);
+    // each carriage return shows the window with the finished line at the bottom
+    let lines: Vec<String> = decoder
+        .take_cues()
+        .into_iter()
+        .filter_map(|cue| cue.text.lines().last().map(String::from))
+        .collect();
+    assert!(
+        lines.len() >= 2,
+        "the speech fills more than one row: {lines:?}"
+    );
+    let text = lines.join(" ").to_lowercase();
+    assert!(text.contains(EXPECTED_PHRASE), "captions read: {text}");
+}
