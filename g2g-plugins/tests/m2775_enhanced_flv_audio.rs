@@ -4,12 +4,14 @@
 
 #![cfg(feature = "std")]
 
+#[path = "common/ffmpeg_md5.rs"]
+mod ffmpeg_md5;
 #[path = "common/ffmpeg_tool.rs"]
 mod ffmpeg_tool;
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
+use ffmpeg_md5::ffmpeg_stream_md5;
 use ffmpeg_tool::have_ffmpeg;
 use g2g_core::runtime::{parse_launch, run_graph};
 use g2g_core::PipelineClock;
@@ -44,23 +46,6 @@ async fn run(line: &str) {
         .unwrap_or_else(|e| panic!("runs `{line}`: {e:?}"));
 }
 
-// the md5 of the samples ffmpeg decodes from one stream of `path`
-fn ffmpeg_audio_md5(path: &Path, stream: usize) -> String {
-    let out = Command::new("ffmpeg")
-        .args(["-v", "error", "-i"])
-        .arg(path)
-        .args(["-map", &format!("0:{stream}"), "-f", "md5", "-"])
-        .output()
-        .expect("ffmpeg starts");
-    assert!(
-        out.status.success(),
-        "ffmpeg reads {}: {}",
-        path.display(),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8_lossy(&out.stdout).trim().to_string()
-}
-
 #[tokio::test]
 async fn flvdemux_hands_each_codec_to_matroskamux_intact() {
     if !have_ffmpeg() {
@@ -76,8 +61,8 @@ async fn flvdemux_hands_each_codec_to_matroskamux_intact() {
         ))
         .await;
         assert_eq!(
-            ffmpeg_audio_md5(&remux, 0),
-            ffmpeg_audio_md5(&fixture(codec), 0),
+            ffmpeg_stream_md5(&remux, 0),
+            ffmpeg_stream_md5(&fixture(codec), 0),
             "{codec}"
         );
     }
@@ -98,8 +83,8 @@ async fn ffmpeg_decodes_eflvmux_enhanced_audio() {
         ))
         .await;
         assert_eq!(
-            ffmpeg_audio_md5(&remux, 0),
-            ffmpeg_audio_md5(&fixture(codec), 0),
+            ffmpeg_stream_md5(&remux, 0),
+            ffmpeg_stream_md5(&fixture(codec), 0),
             "{codec}"
         );
     }
@@ -125,8 +110,8 @@ async fn ffmpeg_decodes_each_eflvmux_audio_track() {
     .await;
     for (track, codec) in ["flac", "opus", "ac3"].into_iter().enumerate() {
         assert_eq!(
-            ffmpeg_audio_md5(&remux, track),
-            ffmpeg_audio_md5(&fixture(codec), 0),
+            ffmpeg_stream_md5(&remux, track),
+            ffmpeg_stream_md5(&fixture(codec), 0),
             "track {track}, {codec}"
         );
     }

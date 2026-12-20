@@ -17,7 +17,7 @@
 //!
 //! A [`MultiInputElement`]: each pad takes one elementary stream (FLV implies the
 //! track by tag type, so the muxer routes by pad codec, not pad index), and access
-//! units interleave by presentation timestamp via the [`InputAggregator`]
+//! units interleave by decode timestamp via the [`InputAggregator`]
 //! merge before being written as FLV tags. The sequence-header tags a player needs
 //! are written up front, captured in-band from the first access unit: the video
 //! track's `avcC` record from the parameter sets in the first IDR, the audio
@@ -119,7 +119,7 @@ fn stored_video_sample(codec: FlvCodec, au: &[u8]) -> Option<(Vec<u8>, bool)> {
 }
 
 /// Muxes a video and an audio stream, either one optional, into one FLV byte
-/// stream, PTS-ordered.
+/// stream, in decode order.
 ///
 /// # Example
 ///
@@ -580,11 +580,11 @@ impl FlvMuxN {
         if self.mux.is_none() {
             self.mux = Some(self.build_mux()?);
         }
-        // `None` sorts first, so a frame with no timestamp is muxed as soon as it reaches the head
-        while let Some((track, frame)) = self
-            .agg
-            .take_earliest_or_due_by(|f| f.timing.pts(), |f| self.deadline.is_due(f, now_ns))
-        {
+        // FLV tag timestamps are decode times, and `None` sorts first, so a frame with no timestamp is muxed as soon as it reaches the head
+        while let Some((track, frame)) = self.agg.take_earliest_or_due_by(
+            |f| f.timing.dts().or(f.timing.pts()),
+            |f| self.deadline.is_due(f, now_ns),
+        ) {
             self.emit_au(track, frame, out).await?;
         }
         if self.agg.is_drained() {
