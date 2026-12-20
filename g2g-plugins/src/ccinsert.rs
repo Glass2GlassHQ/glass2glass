@@ -26,8 +26,9 @@ use g2g_core::frame::Frame;
 use g2g_core::g2g_warn;
 use g2g_core::log::{short_type_name, LogName, LogSource};
 use g2g_core::{
-    Caps, CapsConstraint, CapsSet, ConfigureOutcome, Dim, G2gError, MultiInputElement, OutputSink,
-    PipelinePacket, Rate, VideoCodec,
+    Caps, CapsConstraint, CapsSet, ConfigureOutcome, Dim, ElementMetadata, G2gError,
+    MultiInputElement, OutputSink, PipelinePacket, PropError, PropKind, PropValue, PropertySpec,
+    Rate, VideoCodec,
 };
 
 use crate::annexb::vcl_start;
@@ -66,6 +67,25 @@ impl CcEncoder {
             CcEncoder::Cea608(e) | CcEncoder::Cea608RollUp(e, _) => e.erase(),
             CcEncoder::Cea708(e) => e.erase(),
         }
+    }
+    // gst tttocea608's mode nicks
+    fn mode_nick(&self) -> &'static str {
+        match self {
+            CcEncoder::Cea608(_) | CcEncoder::Cea708(_) => "pop-on",
+            CcEncoder::Cea608RollUp(_, Cea608RollUpRows::Two) => "roll-up2",
+            CcEncoder::Cea608RollUp(_, Cea608RollUpRows::Three) => "roll-up3",
+            CcEncoder::Cea608RollUp(_, Cea608RollUpRows::Four) => "roll-up4",
+        }
+    }
+    fn cea608_for_mode(nick: &str) -> Option<Self> {
+        let rows = match nick {
+            "pop-on" => return Some(CcEncoder::Cea608(Cc608Enc::new())),
+            "roll-up2" => Cea608RollUpRows::Two,
+            "roll-up3" => Cea608RollUpRows::Three,
+            "roll-up4" => Cea608RollUpRows::Four,
+            _ => return None,
+        };
+        Some(CcEncoder::Cea608RollUp(Cc608Enc::new(), rows))
     }
     // roll-up text stays on screen and scrolls away, the other modes show one cue at a time
     fn erases_at_cue_end(&self) -> bool {
@@ -286,11 +306,49 @@ impl CcInsert {
     }
 }
 
+static CCINSERT_PROPS: &[PropertySpec] = &[PropertySpec::new(
+    "mode",
+    PropKind::Str,
+    "pop-on shows each cue whole until it ends, roll-up types its words onto a scrolling window of 2, 3 or 4 rows",
+)
+.with_default("pop-on")
+.with_enum_values("pop-on | roll-up2 | roll-up3 | roll-up4")];
+
 impl MultiInputElement for CcInsert {
     type ProcessFuture<'a>
         = Pin<Box<dyn Future<Output = Result<(), G2gError>> + 'a>>
     where
         Self: 'a;
+
+    fn metadata(&self) -> ElementMetadata {
+        ElementMetadata::new(
+            "Closed-caption inserter",
+            "Filter/Video/ClosedCaption",
+            "Encodes timed text as CEA-608 or CEA-708 captions in H.264 and H.265 SEI",
+            crate::AARON_BOXER,
+        )
+    }
+
+    fn properties(&self) -> &'static [PropertySpec] {
+        CCINSERT_PROPS
+    }
+
+    fn set_property(&mut self, name: &str, value: PropValue) -> Result<(), PropError> {
+        if name != "mode" {
+            return Err(PropError::Unknown);
+        }
+        let nick = value.as_str().ok_or(PropError::Type)?;
+        // roll-up is a CEA-608 mode, CEA-708 windows take every cue as pop-on
+        if matches!(self.enc, CcEncoder::Cea708(_)) {
+            return Err(PropError::Value);
+        }
+        self.enc = CcEncoder::cea608_for_mode(nick).ok_or(PropError::Value)?;
+        Ok(())
+    }
+
+    fn get_property(&self, name: &str) -> Option<PropValue> {
+        (name == "mode").then(|| PropValue::Str(self.enc.mode_nick().into()))
+    }
 
     /// Walks the access unit's bytes to place the SEI and reads the cue pad's
     /// text, so every pad takes system frames only. The allocation cascade turns

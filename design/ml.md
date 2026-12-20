@@ -579,9 +579,9 @@ the next word. tiny.en's own word times are often a second off. With a 1-second
 step and no DTW, agreement loses "not" because "ask" ends too late, and with DTW it
 keeps it.
 
-Live captions are `whispertranscribe commit=agreement ! ccinsert` with
-`CcInsert::cea608_roll_up`, which types each word onto a scrolling roll-up window
-in the video's caption SEI. `live_words_become_roll_up_captions_in_h264` runs
+Live captions are `whispertranscribe commit=agreement ! c.` into `ccinsert
+name=c mode=roll-up2`, which types each word onto a scrolling roll-up window in
+the caption SEI of the H.264 or H.265 on its video pad. `live_words_become_roll_up_captions_in_h264` runs
 jfk.wav through both and reads the sentence back with `extract_cc_data` and the
 CEA-608 decoder.
 

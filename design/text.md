@@ -331,7 +331,10 @@ queued on arrival and erased when its window ends, and a warning fires if cues
 arrive against an untimed video source, where the merge would drop them.
 `CcInsert::cea608_roll_up(rows)` types each cue's words onto a roll-up window and
 never erases at a cue's end, so one-word cues from `whispertranscribe
-commit=agreement` build up into scrolling live captions.
+commit=agreement` build up into scrolling live captions. On a launch line
+`ccinsert` is a two-pad fan-in, video first and text second, and `mode` takes
+`tttocea608`'s nicks: `pop-on` (the default), `roll-up2`, `roll-up3` or
+`roll-up4`. A CEA-708 inserter refuses a roll-up mode.
 
 `SubtitleSrc`, a `.srt`, `.vtt`, `.ssa` or `.ttml` file as a `Text` stream, is the
 head of the authoring pipeline, so

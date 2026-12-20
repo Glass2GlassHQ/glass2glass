@@ -1795,6 +1795,16 @@ pub fn default_registry() -> Registry {
         })
         .with_input_kinds(&[StreamType::Video, StreamType::Text]),
     );
+    // Closed-caption inserter (M2766): compressed H.264 / H.265 on the video pad and
+    // timed text on the text pad, encoded into the access units' caption SEI:
+    // `... ! h264parse ! c.   ... ! whispertranscribe commit=agreement ! c.
+    // ccinsert name=c mode=roll-up2 ! ...`.
+    reg.register_muxer(
+        MuxerFactory::new("ccinsert", |_inputs| {
+            Box::new(crate::ccinsert::CcInsert::new())
+        })
+        .with_input_kinds(&[StreamType::Video, StreamType::Text]),
+    );
     // Analytics join (M2093): `j.video` takes the full-resolution video and any
     // other pad name the detector branch, whose `AnalyticsMeta` lands on the video
     // frame nearest in time.
