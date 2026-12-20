@@ -185,6 +185,7 @@ pub(crate) struct PaintedDetection {
     pub track_id: Option<u64>,
     pub turned: Option<OrientedDetection>,
     pub recognized_text: Option<String>,
+    pub classifications: Vec<Classification>,
 }
 
 impl PaintedDetection {
@@ -221,15 +222,6 @@ impl PaintedDetection {
             y: top / height,
             w: (right - left) / width,
             h: (bottom - top) / height,
-        }
-    }
-
-    pub(crate) fn caption(&self, parts: &CaptionParts, name: Option<&str>) -> Option<String> {
-        let described = parts.text(name, self.track_id, self.detection.confidence);
-        match (&self.recognized_text, described) {
-            (Some(text), Some(described)) => Some(format!("{text} {described}")),
-            (Some(text), None) => Some(text.clone()),
-            (None, described) => described,
         }
     }
 }
@@ -344,6 +336,7 @@ impl AnalyticsShapes {
                     track_id: meta.tracking_id(index),
                     turned,
                     recognized_text: None,
+                    classifications: Vec::new(),
                 });
             }
             match node {
@@ -373,21 +366,24 @@ impl AnalyticsShapes {
             }
         }
         for relation in &meta.relations {
-            let Some(AnalyticsNode::RecognizedText(text)) = meta.nodes.get(relation.to) else {
+            let Some(painted) = painted_of_node.get(relation.from).copied().flatten() else {
                 continue;
             };
-            let container = painted_of_node.get(relation.from).copied().flatten();
-            let Some(painted) = container.filter(|_| relation.kind == RelationKind::Contains)
-            else {
-                continue;
-            };
-            let recognized = &mut shapes.detections[painted].recognized_text;
-            match recognized {
-                Some(earlier) => {
-                    earlier.push(' ');
-                    earlier.push_str(&text.text);
+            let painted = &mut shapes.detections[painted];
+            match (meta.nodes.get(relation.to), relation.kind) {
+                (Some(AnalyticsNode::RecognizedText(text)), RelationKind::Contains) => {
+                    match &mut painted.recognized_text {
+                        Some(earlier) => {
+                            earlier.push(' ');
+                            earlier.push_str(&text.text);
+                        }
+                        None => painted.recognized_text = Some(text.text.clone()),
+                    }
                 }
-                None => *recognized = Some(text.text.clone()),
+                (Some(AnalyticsNode::Classification(classification)), RelationKind::Classifies) => {
+                    painted.classifications.push(*classification)
+                }
+                _ => {}
             }
         }
         // A second pass, because a containment relation may name a segmentation
@@ -414,6 +410,27 @@ impl AnalyticsShapes {
             && self.masks.is_empty()
             && self.rois.is_empty()
             && self.frame_classifications.is_empty()
+    }
+
+    pub(crate) fn detection_caption(
+        &self,
+        painted: &PaintedDetection,
+        parts: &CaptionParts,
+    ) -> Option<String> {
+        let name = self.class_name(painted.detection.label);
+        let described = parts.text(name, painted.track_id, painted.detection.confidence);
+        let classified = painted
+            .classifications
+            .iter()
+            .filter_map(|c| parts.text(self.class_name(c.label), None, c.confidence));
+        let words: Vec<String> = painted
+            .recognized_text
+            .iter()
+            .cloned()
+            .chain(described)
+            .chain(classified)
+            .collect();
+        (!words.is_empty()).then(|| words.join(" "))
     }
 
     pub(crate) fn frame_caption(&self, parts: &CaptionParts) -> Option<(String, u32)> {
@@ -736,8 +753,7 @@ impl AnalyticsOverlay {
                 Some(corners) => self.outline_turned(buf, corners, color),
                 None => self.outline(buf, painted.detection.bbox, color, false),
             }
-            let name = shapes.class_name(painted.detection.label);
-            if let Some(text) = painted.caption(&self.caption, name) {
+            if let Some(text) = shapes.detection_caption(painted, &self.caption) {
                 let anchor = painted.caption_box(self.width, self.height);
                 self.draw_caption(buf, anchor, &text, color);
             }
@@ -1476,12 +1492,34 @@ mod tests {
         let shapes = AnalyticsShapes::collect(&meta);
         let ov = overlay(64, 64, 1).with_score(true);
         assert_eq!(
-            shapes.detections[0].caption(&ov.caption, None),
+            shapes.detection_caption(&shapes.detections[0], &ov.caption),
             Some(String::from("0.90"))
         );
         assert_eq!(
-            shapes.detections[1].caption(&ov.caption, None),
+            shapes.detection_caption(&shapes.detections[1], &ov.caption),
             Some(String::from("EXIT 0.90"))
+        );
+    }
+
+    #[test]
+    fn a_box_caption_names_the_classes_its_classifications_give_it() {
+        let mut meta = AnalyticsMeta::new();
+        meta.set_class_names(["car", "red", "blue"]);
+        let car = meta.add_detection(det(0.0, 0.0, 0.5, 0.5, 0));
+        let colour = meta.push(AnalyticsNode::Classification(Classification {
+            label: 2,
+            confidence: 0.8,
+        }));
+        meta.relate(car, colour, RelationKind::Classifies);
+        let shapes = AnalyticsShapes::collect(&meta);
+        let ov = overlay(64, 64, 1).with_label(true);
+        assert_eq!(
+            shapes.detection_caption(&shapes.detections[0], &ov.caption),
+            Some(String::from("car blue"))
+        );
+        assert!(
+            shapes.frame_classifications.is_empty(),
+            "the colour is not the frame's"
         );
     }
 

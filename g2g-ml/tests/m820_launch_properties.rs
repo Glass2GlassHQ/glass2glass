@@ -449,6 +449,14 @@ fn register_adds_the_ml_elements_by_name() {
             .make_element("ctctexttensordec")
             .expect("ctctexttensordec builds bare");
         assert_eq!(e.get_property("blank-index"), Some(PropValue::Uint(0)));
+        let e = reg
+            .make_element("classifiertensordecoder")
+            .expect("classifiertensordecoder builds bare");
+        let Some(PropValue::Double(threshold)) = e.get_property("class-confidence-threshold")
+        else {
+            panic!("class-confidence-threshold reads back");
+        };
+        assert!((threshold - 0.7).abs() < 1e-6);
     }
     #[cfg(all(feature = "ort", feature = "analytics"))]
     {

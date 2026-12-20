@@ -210,7 +210,7 @@ impl AsyncElement for TensorPostprocess {
 }
 
 /// Numerically stable softmax: shift by the max before exponentiating.
-fn softmax(values: &[f32]) -> Vec<f32> {
+pub(crate) fn softmax(values: &[f32]) -> Vec<f32> {
     let max = values.iter().copied().fold(f32::NEG_INFINITY, f32::max);
     let exps: Vec<f32> = values.iter().map(|v| (v - max).exp()).collect();
     let sum: f32 = exps.iter().sum();

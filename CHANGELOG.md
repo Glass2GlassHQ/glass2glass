@@ -6,6 +6,7 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M2759: `classifiertensordecoder` turns a classifier's scores into classifications of the boxes they were cropped from, which `analyticsoverlay` adds to the box caption.
 - M2758: `analyticsoverlay` outlines turned boxes and captions a box with the text read from it, and a CRAFT plus PP-OCRv5 chain reads text end to end.
 - M2757: `crafttensordec` turns a CRAFT text detector's score map into upright and turned text boxes.
 - M2756: `ctctexttensordec` reads text out of a CTC recogniser's output and ties it to the box it came from.

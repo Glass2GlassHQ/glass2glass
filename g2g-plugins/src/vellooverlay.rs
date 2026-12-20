@@ -431,7 +431,7 @@ impl VelloAnalyticsOverlay {
                     scene.stroke(&stroke, Affine::IDENTITY, palette_color(label), None, &rect);
                 }
             }
-            let caption = painted.caption(&self.caption, shapes.class_name(label));
+            let caption = shapes.detection_caption(painted, &self.caption);
             if let Some(text) = caption {
                 let bar_color = crate::analyticsoverlay::palette_color(label);
                 self.caption_fonts

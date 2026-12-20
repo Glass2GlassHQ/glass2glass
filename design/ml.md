@@ -905,6 +905,20 @@ dictionary tokens plus a space and the blank at 0. It also renders a 640x360
 test picture, and `m2758_ocr_pipeline` runs the chain on it and checks that each
 of its four words is read once, the turned word from an `OrientedDetection`.
 
+`g2g-ml::classifydecode::ClassifierDecoder` (`classifiertensordecoder`,
+`analytics` feature) decodes a classifier's `[rows, classes]` f32 scores. Each
+row's best class becomes a `Classification` node when its score reaches
+`class-confidence-threshold` (0.7 by default), after a softmax when
+`apply-softmax=true`. With `row_nodes` set, each node gets a `Classifies`
+relation from the box its row was cropped from, so a crop chain can name a car's
+colour. Without it the tensor must have one row, and the classification belongs
+to the whole frame. `labels-file` is required, one label per line in class
+order, and its class count must match the tensor's. The labels are appended to
+the frame's one `class_names` table and the label ids start past its existing
+entries, so the detector's names and the classifier's stay apart. A frame whose
+boxes carry labels but no table fails, since the classifier's names would be
+read as theirs.
+
 ### Following a region
 
 `g2g-plugins::trackcrop::TrackCrop` (`trackcrop`, `analytics` feature) cuts a
@@ -1240,7 +1254,9 @@ Both backends draw the same caption above a detection box when `show-label`,
 `show-track` or `show-score` is set: the class name from the meta's name table,
 `ID:n` and the two-decimal confidence, in a bar of the box colour with black or
 white text. Text in a `RecognizedText` node that the box `Contains` leads the
-caption, and shows even with all three off. A turned box takes its caption above
+caption, and shows even with all three off. Each `Classification` that
+`Classifies` the box follows the box's own class, as its class name and
+confidence under the same three flags. A turned box takes its caption above
 its upright bounds. The CPU backend draws the 8x8 bitmap font. The Vello backend shapes
 the text with cosmic-text from the system fonts, which is why `vello-overlay`
 pulls in `text-shaping`, and draws the glyph outlines as Vello glyph runs.
