@@ -689,11 +689,14 @@ the RTOS baseline pays nothing and `FrameMetaSet` is a ZST.
 
 The standard `AnalyticsMeta` is the `GstAnalyticsRelationMeta` analog: a relation
 graph of `ObjectDetection`, `Classification`, `Tracking`, `Segmentation`,
-`Roi`, `Pose` and `OrientedDetection` nodes plus directed edges, so a detector
+`Roi`, `Pose`, `OrientedDetection` and `RecognizedText` nodes plus directed edges, so a detector
 to tracker to classifier to overlay chain reads results by node kind and
 traversal instead of re-deriving joins through tensor offsets.
 Bounding boxes are normalized to `[0,1]`, so they survive a downstream resample
 without a coordinate rewrite.
+A `NamedTensor` that stacks one row per region lists the `AnalyticsMeta` node
+each row was cut from in `row_nodes`, so a decoder relates its result to that
+node. A whole-frame tensor leaves it empty.
 
 ### Producers
 

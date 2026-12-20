@@ -1113,6 +1113,7 @@ mod tests {
             shape: TensorShape::new([1, channels, 3]),
             layout: TensorLayout::Nchw,
             data,
+            row_nodes: Vec::new(),
         }
     }
 
@@ -1634,6 +1635,7 @@ mod tests {
                 shape: TensorShape::new([1, SSD_ANCHORS, columns]),
                 layout: TensorLayout::Nchw,
                 data,
+                row_nodes: Vec::new(),
             }
         };
         let mut tensors = g2g_core::TensorMeta::new();

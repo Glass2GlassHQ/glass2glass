@@ -457,6 +457,7 @@ impl<B: InferenceBackend> AsyncElement for Inference<B> {
                                         .ok_or(G2gError::CapsMismatch)?,
                                     layout: TensorLayout::Nchw,
                                     data: output.data.into_vec(),
+                                    row_nodes: Vec::new(),
                                 })
                             })
                             .collect::<Result<Vec<_>, G2gError>>()?;

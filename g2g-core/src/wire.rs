@@ -1419,6 +1419,11 @@ fn put_meta(w: &mut Writer, meta: &FrameMetaSet) {
                     w.u32(o.label);
                     w.f32(o.confidence);
                 }
+                AnalyticsNode::RecognizedText(t) => {
+                    w.u8(7);
+                    w.str(&t.text);
+                    w.f32(t.confidence);
+                }
             }
         }
         w.u32(a.relations.len() as u32);
@@ -1531,8 +1536,8 @@ fn get_meta(r: &mut Reader) -> Result<FrameMetaSet, WireError> {
     use crate::meta::{
         AnalyticsMeta, AnalyticsNode, BBox, Blob, BlobMeta, CaptionMeta, CaptionTriple,
         Chromaticity, Classification, HdrStaticMeta, Keypoint, Mask, MasteringDisplay,
-        ObjectDetection, OrientedDetection, Pose, Relation, Roi, Segmentation, TimecodeMeta,
-        Tracking, WallClockMeta,
+        ObjectDetection, OrientedDetection, Pose, RecognizedText, Relation, Roi, Segmentation,
+        TimecodeMeta, Tracking, WallClockMeta,
     };
 
     let count = r.u8()?;
@@ -1627,6 +1632,10 @@ fn get_meta(r: &mut Reader) -> Result<FrameMetaSet, WireError> {
                             h: r.f32()?,
                             angle_radians: r.f32()?,
                             label: r.u32()?,
+                            confidence: r.f32()?,
+                        }),
+                        7 => AnalyticsNode::RecognizedText(RecognizedText {
+                            text: r.str()?,
                             confidence: r.f32()?,
                         }),
                         _ => return Err(WireError::BadTag),
@@ -2588,8 +2597,10 @@ mod tests {
 
     #[cfg(feature = "metadata")]
     #[test]
-    fn pose_and_oriented_detection_nodes_round_trip() {
-        use crate::meta::{AnalyticsMeta, AnalyticsNode, BBox, Keypoint, OrientedDetection, Pose};
+    fn pose_oriented_detection_and_text_nodes_round_trip() {
+        use crate::meta::{
+            AnalyticsMeta, AnalyticsNode, BBox, Keypoint, OrientedDetection, Pose, RecognizedText,
+        };
         let mut analytics = AnalyticsMeta::new();
         analytics.push(AnalyticsNode::Pose(Pose {
             bbox: BBox {
@@ -2621,6 +2632,10 @@ mod tests {
             angle_radians: 0.7,
             label: 3,
             confidence: 0.6,
+        }));
+        analytics.push(AnalyticsNode::RecognizedText(RecognizedText {
+            text: "EXIT 12".into(),
+            confidence: 0.9,
         }));
 
         let mut meta = FrameMetaSet::new();

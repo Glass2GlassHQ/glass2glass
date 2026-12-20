@@ -239,9 +239,9 @@ pub use meta::{
     BBox, BatchMeta, BatchStream, Blob, BlobDecoder, BlobMeta, CaptionMeta, CaptionTriple,
     Chromaticity, Classification, DecodedBlob, FrameMeta, Hdr10PlusMeta, HdrStaticMeta, Keypoint,
     Mask, MasteringDisplay, NamedTensor, ObjectDetection, OrientedDetection,
-    OverlayCompositionMeta, OverlayPlacement, OverlayRectangle, Pose, Propagation, Relation,
-    RelationKind, Roi, Segmentation, TensorMeta, TimecodeMeta, Tracking, Transform, WallClockMeta,
-    BLOB_DECODERS, CARRIES_DETECTIONS,
+    OverlayCompositionMeta, OverlayPlacement, OverlayRectangle, Pose, Propagation, RecognizedText,
+    Relation, RelationKind, Roi, Segmentation, TensorMeta, TimecodeMeta, Tracking, Transform,
+    WallClockMeta, BLOB_DECODERS, CARRIES_DETECTIONS,
 };
 #[cfg(feature = "alloc")]
 pub use property::{

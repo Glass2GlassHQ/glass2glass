@@ -888,6 +888,12 @@ mod on {
         pub confidence: f32,
     }
 
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct RecognizedText {
+        pub text: String,
+        pub confidence: f32,
+    }
+
     /// A node in the [`AnalyticsMeta`] relation graph.
     #[derive(Debug, Clone, PartialEq)]
     #[non_exhaustive]
@@ -899,6 +905,7 @@ mod on {
         Roi(Roi),
         Pose(Pose),
         OrientedDetection(OrientedDetection),
+        RecognizedText(RecognizedText),
     }
 
     /// The kind of a directed edge between two analytics nodes.
@@ -1061,6 +1068,8 @@ mod on {
         pub shape: crate::caps::TensorShape,
         pub layout: crate::caps::TensorLayout,
         pub data: Vec<u8>,
+        // one `AnalyticsMeta` node index per batch row, empty for a whole-frame tensor
+        pub row_nodes: Vec<usize>,
     }
 
     /// The inference outputs attached to a frame, for the elements that keep the
