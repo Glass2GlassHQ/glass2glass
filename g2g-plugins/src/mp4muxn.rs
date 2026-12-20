@@ -73,9 +73,9 @@ use crate::mp4box::{
 use crate::mux::{
     aac_track_init, audio_header_config, audio_layout_changed, audio_track_params,
     every_track_header_ready, is_audio_config_packet, keyframe_codec_config, opus_track_init,
-    push_muxed_bytes, refused_input, refused_input_because, require_header_config_at_end,
-    video_header_config, AudioTrackInit, AudioTrackParams, ConfigChanges, InputPriming,
-    CODEC_CONFIG,
+    push_muxed_bytes, push_muxed_overwrite, refused_input, refused_input_because,
+    require_header_config_at_end, video_header_config, AudioTrackInit, AudioTrackParams,
+    ConfigChanges, InputPriming, CODEC_CONFIG,
 };
 use crate::opusparse::{
     dops_from_opus_head, parse_opus_head, synth_opus_head, OPUS_ENCODER_PRE_SKIP,
@@ -237,12 +237,39 @@ pub struct Mp4MuxN {
     chapters: Vec<Chapter>,
     sample_entry_changes: ConfigChanges<TrackInit>,
     later_sample_entries: Vec<Vec<TrackInit>>,
+    leading_moov: Option<LeadingMoov>,
 }
 
 #[derive(Debug, Clone, Copy)]
 struct EstimatedDuration {
     dts_ns: u64,
     ticks: u32,
+}
+
+#[derive(Debug)]
+struct LeadingMoov {
+    offset: u64,
+    metadata: MoovMetadata,
+    media_starts: Vec<u64>,
+}
+
+impl LeadingMoov {
+    fn build(
+        &self,
+        inits: &[Option<TrackInit>],
+        segment_duration: impl Fn(usize) -> u64,
+    ) -> Vec<u8> {
+        let edits: Vec<TrackEdit> = self
+            .media_starts
+            .iter()
+            .enumerate()
+            .map(|(input, &media_time)| TrackEdit {
+                media_time,
+                segment_duration: segment_duration(input),
+            })
+            .collect();
+        av_moov(inits, None, &self.metadata, &edits)
+    }
 }
 
 /// One buffered sample of the progressive (moov-at-end) layout: its `mdat`
@@ -375,6 +402,7 @@ impl Mp4MuxN {
             chapters: Vec::new(),
             sample_entry_changes: ConfigChanges::new(inputs),
             later_sample_entries: alloc::vec![Vec::new(); inputs],
+            leading_moov: None,
         }
     }
 
@@ -1108,8 +1136,14 @@ impl Mp4MuxN {
         let mut bytes = Vec::new();
         if !self.header_written {
             bytes.extend_from_slice(&self.file_type());
-            let starts = self.media_starts();
-            bytes.extend_from_slice(&av_moov(&self.inits, None, &self.moov_metadata(), &starts));
+            let moov = LeadingMoov {
+                offset: bytes.len() as u64,
+                metadata: self.moov_metadata(),
+                media_starts: self.media_starts(),
+            };
+            bytes.extend_from_slice(&moov.build(&self.inits, |_| 0));
+            // fragments follow the first moov, so the offset of any later one is not known here
+            self.leading_moov = (self.sequence == 0).then_some(moov);
             self.header_written = true;
         }
         if opens_fragment {
@@ -1147,6 +1181,23 @@ impl Mp4MuxN {
         )
         .await?;
         Ok(())
+    }
+
+    async fn overwrite_edit_durations(&mut self, out: &mut dyn OutputSink) -> Result<(), G2gError> {
+        let Some(moov) = self.leading_moov.take() else {
+            return Ok(());
+        };
+        if moov.media_starts.iter().all(|&media_time| media_time == 0) {
+            return Ok(());
+        }
+        let bytes = moov.build(&self.inits, |input| {
+            presentation_duration(
+                self.decode_time[input],
+                moov.media_starts[input],
+                self.timescale(input),
+            )
+        });
+        push_muxed_overwrite(out, moov.offset, bytes, self.emitted).await
     }
 
     /// Flush every track's pending fragment (batched mode, at EOS), in track order.
@@ -1227,7 +1278,15 @@ impl Mp4MuxN {
                     })
                 })
                 .collect();
-            av_moov(&self.inits, Some(&tables), &metadata, &starts)
+            let edits: Vec<TrackEdit> = starts
+                .iter()
+                .zip(&tables)
+                .map(|(&media_time, tables)| TrackEdit {
+                    media_time,
+                    segment_duration: tables.as_ref().map_or(0, |t| t.track_duration),
+                })
+                .collect();
+            av_moov(&self.inits, Some(&tables), &metadata, &edits)
         };
 
         let head_len = head.len() as u64;
@@ -1631,6 +1690,7 @@ impl MultiInputElement for Mp4MuxN {
             if self.agg.is_drained() {
                 if self.fragmented {
                     self.flush_all(out).await?;
+                    self.overwrite_edit_durations(out).await?;
                 } else {
                     self.finish_progressive(out).await?;
                 }
@@ -1664,7 +1724,7 @@ pub(crate) fn av_moov(
     tracks: &[Option<TrackInit>],
     tables: Option<&[Option<TrackTables>]>,
     metadata: &MoovMetadata,
-    media_starts: &[u64],
+    edits: &[TrackEdit],
 ) -> Vec<u8> {
     let table_of = |i: usize| tables.and_then(|t| t.get(i)).and_then(Option::as_ref);
     let next_track_id = (tracks.len() + 1) as u32;
@@ -1697,17 +1757,17 @@ pub(crate) fn av_moov(
         let header_tags = resolve_tags(&metadata.global, track_tags.unwrap_or(&TagList::new()));
         // A track's presentation start: what the muxer learned per input, or
         // the codec's own delay (Opus pre-skip) when it has nothing better.
-        let media_start = media_starts
-            .get(i)
-            .copied()
-            .unwrap_or_else(|| u64::from(track_pre_skip(track)));
+        let edit = edits.get(i).copied().unwrap_or(TrackEdit {
+            media_time: u64::from(track_pre_skip(track)),
+            segment_duration: 0,
+        });
         body.extend_from_slice(&trak(
             i as u32 + 1,
             track,
             table_of(i),
             track_tags,
             &header_tags,
-            media_start,
+            edit,
             metadata.clean_apertures.get(i).copied().flatten(),
         ));
     }
@@ -1876,8 +1936,6 @@ fn track_tables(
     }
     let chunk_box = full_box(if needs_co64 { b"co64" } else { b"stco" }, 0, 0, &chunks);
 
-    let timescale = init.timescale();
-    let presentation = media_duration.saturating_sub(media_time);
     TrackTables {
         tables: [
             full_box(b"stts", 0, 0, &stts),
@@ -1889,7 +1947,7 @@ fn track_tables(
         ]
         .concat(),
         media_duration,
-        track_duration: presentation * u64::from(MOVIE_TIMESCALE) / u64::from(timescale.max(1)),
+        track_duration: presentation_duration(media_duration, media_time, init.timescale()),
         later_sample_entries: Vec::new(),
     }
 }
@@ -2234,21 +2292,33 @@ fn track_pre_skip(init: &TrackInit) -> u32 {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TrackEdit {
+    media_time: u64,
+    // movie timescale, 0 means to the end of the media
+    segment_duration: u64,
+}
+
+fn presentation_duration(media_duration: u64, media_time: u64, timescale: u32) -> u64 {
+    media_duration.saturating_sub(media_time) * u64::from(MOVIE_TIMESCALE)
+        / u64::from(timescale.max(1))
+}
+
 /// The `edts`/`elst` that trims a track's codec delay off the presentation
 /// timeline (Opus-in-ISOBMFF): `media_time` is the pre-skip in media timescale
 /// units, so playback starts at the first real sample instead of the decoder's
-/// pre-roll. `segment_duration` (movie timescale) is the presentation length,
-/// or `0` ("to the end of the media") in the fragmented layout, whose `moov` is
-/// written before the total is known. Empty for a track with no delay to trim.
-fn edts(media_time: u64, segment_duration: u64) -> Vec<u8> {
-    if media_time == 0 {
+/// pre-roll. `segment_duration` is the presentation length, `0` in the
+/// fragmented layout's `moov` until it is written again at EOS. Empty for a
+/// track with no delay to trim.
+fn edts(edit: TrackEdit) -> Vec<u8> {
+    if edit.media_time == 0 {
         return Vec::new();
     }
     let mut p = Vec::new();
     p.extend_from_slice(&1u32.to_be_bytes()); // entry count
-    p.extend_from_slice(&(segment_duration as u32).to_be_bytes());
+    p.extend_from_slice(&(edit.segment_duration as u32).to_be_bytes());
     // elst v0 media_time is an i32.
-    p.extend_from_slice(&(media_time.min(i32::MAX as u64) as u32).to_be_bytes());
+    p.extend_from_slice(&(edit.media_time.min(i32::MAX as u64) as u32).to_be_bytes());
     p.extend_from_slice(&0x0001_0000u32.to_be_bytes()); // media rate 1.0
     mp4_box(b"edts", &full_box(b"elst", 0, 0, &p))
 }
@@ -2262,7 +2332,7 @@ fn trak(
     tables: Option<&TrackTables>,
     tags: Option<&TagList>,
     header_tags: &TagList,
-    media_start: u64,
+    edit: TrackEdit,
     clean_aperture: Option<CropRectangle>,
 ) -> Vec<u8> {
     let TrakMedia {
@@ -2366,16 +2436,12 @@ fn trak(
     };
     let minf = mp4_box(b"minf", &[header, dinf, stbl].concat());
     let mdia = mp4_box(b"mdia", &[mdhd, hdlr, minf].concat());
-    let segment_duration = tables.map(|t| t.track_duration).unwrap_or(0);
     // This track's own metadata, which a reader reports on the elementary stream
     // rather than the file (M838).
     let udta = tags
         .and_then(|t| udta_with_tags(t, &[]))
         .unwrap_or_default();
-    mp4_box(
-        b"trak",
-        &[tkhd, edts(media_start, segment_duration), mdia, udta].concat(),
-    )
+    mp4_box(b"trak", &[tkhd, edts(edit), mdia, udta].concat())
 }
 
 /// A fragment's `tfhd`. Sample data always follows the `moof`

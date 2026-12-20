@@ -41,11 +41,10 @@ use alloc::vec::Vec;
 
 use g2g_core::frame::Frame;
 use g2g_core::log::Target;
-use g2g_core::memory::SystemSlice;
 use g2g_core::{
     g2g_error, AudioFormat, ByteStreamEncoding, Caps, CapsConstraint, CapsSet, ConfigureOutcome,
-    ElementMetadata, FrameTiming, G2gError, InputAggregator, MemoryDomain, MultiInputElement,
-    OutputSink, PipelinePacket, PropError, PropValue, PropertySpec, TagList, VideoCodec,
+    ElementMetadata, FrameTiming, G2gError, InputAggregator, MultiInputElement, OutputSink,
+    PipelinePacket, PropError, PropValue, PropertySpec, TagList, VideoCodec,
 };
 
 use crate::aacparse::{is_leading_aac_config, muxer_access_unit, muxer_audio_specific_config};
@@ -54,8 +53,8 @@ use crate::flv::{tag_flags_declare, FlvCodec, FlvMuxer, FlvTrack, LEGACY_AUDIO_T
 use crate::livemux::{wall_clock_ns, LiveMuxDeadline, LIVE_MUX_PROPS};
 use crate::mux::{
     audio_header_config, audio_track_params, every_track_header_ready, keyframe_codec_config,
-    push_muxed_bytes, refused_input, refused_input_because, require_header_config_at_end,
-    video_header_config, ConfigChanges, CODEC_CONFIG,
+    push_muxed_bytes, push_muxed_overwrite, refused_input, refused_input_because,
+    require_header_config_at_end, video_header_config, ConfigChanges, CODEC_CONFIG,
 };
 use g2g_core::log::short_type_name;
 
@@ -384,14 +383,7 @@ impl FlvMuxN {
         let Some((offset, bytes)) = mux.duration_overwrite(end_ns - first_ns) else {
             return Ok(());
         };
-        let frame = Frame::new(
-            MemoryDomain::System(SystemSlice::from_boxed(Box::new(bytes))),
-            FrameTiming::default(),
-            self.emitted,
-        );
-        out.push(PipelinePacket::Overwrite { offset, frame })
-            .await?;
-        Ok(())
+        push_muxed_overwrite(out, offset, bytes.to_vec(), self.emitted).await
     }
 
     async fn process_at(

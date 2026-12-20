@@ -6,6 +6,7 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M2772: the fragmented `mp4mux` writes its `moov` again at EOS with each edit list's duration, so gst trims the Opus end padding.
 - M2771: `rtmpsrc location=` plays a stream from an RTMP server, and a bare `rtmp://` URI opening a chain builds it.
 - M2770: `file://` URIs are percent-decoded in launch stages, `playbin`, `uridecodebin` and `g2g-discover`.
 - M2769: bare `file`, `udp`, `srt`, `rtmp` and `http(s)` URIs are launch stages, a source when they open a chain and a sink when they end one.

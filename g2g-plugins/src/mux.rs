@@ -213,6 +213,19 @@ pub(crate) async fn push_muxed_bytes(
     Ok(())
 }
 
+// seekable sinks write `bytes` over the output from `offset`, as a muxer patches its header at the end
+pub(crate) async fn push_muxed_overwrite(
+    out: &mut dyn OutputSink,
+    offset: u64,
+    bytes: Vec<u8>,
+    emitted: u64,
+) -> Result<(), G2gError> {
+    let frame = Frame::from_system_bytes(bytes, FrameTiming::default(), emitted);
+    out.push(PipelinePacket::Overwrite { offset, frame })
+        .await?;
+    Ok(())
+}
+
 // the decoder config a keyframe carries in band, None until a frame carries it
 pub(crate) fn keyframe_codec_config(codec: VideoCodec, access_unit: &[u8]) -> Option<Vec<Vec<u8>>> {
     match codec {

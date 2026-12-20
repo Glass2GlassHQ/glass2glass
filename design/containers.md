@@ -1131,7 +1131,12 @@ pre-skip, output gain and channel mapping byte for byte, while a freshly encoded
 stream falls back to libopus' 312-sample lookahead. `OpusEnc` emits raw packets
 with no header, so its RTP consumers are unaffected. The Opus `trak` also
 carries the `edts`/`elst` the Opus-in-ISOBMFF binding requires, with
-`media_time` = pre-skip.
+`media_time` = pre-skip. The fragmented layout writes its `moov` before the
+length is known, so its `segment_duration` is 0 and the end trim is only in the
+last sample's duration, which gst's `qtdemux` ignores. At EOS the muxer sends
+the same `moov` with each edit's duration filled in as a
+`PipelinePacket::Overwrite` at the first `moov`'s offset, which `filesink`
+applies. A `moov` written again after a sample entry change is not rewritten.
 
 AAC leaves the MP4, FLV, AVI and Matroska demuxers ADTS-framed from the track's
 AudioSpecificConfig.

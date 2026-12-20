@@ -325,14 +325,6 @@ libraries installed.
 - **WebVTT track writing** (mkv, mp4 `wvtt`): blocked on a reference peer.
   ffmpeg reads only the WebM `D_WEBVTT/*` carriage (different block payload)
   and cannot write WebVTT into MP4 at all; reading both stays supported.
-- **Opus end trim in fragmented MP4:** the fragmented `mp4mux` layout writes
-  its `moov` before the stream ends, so the `elst` duration is 0 and the end
-  trim is only in the last sample's duration, which gst's `qtdemux` ignores (a
-  48144-sample Opus stream decodes to 48648 samples in gst). Rewrite the `moov`
-  at EOS with the `elst` duration when the sink can seek back. ffmpeg's `mov`
-  demuxer reads no end trim from any MP4, so it cannot check this. ffmpeg also
-  applies no start trim from that `elst`, so a fragmented remux of a gapless
-  MP3 keeps its 1105-sample encoder delay in ffmpeg.
 - **ST 2038 elements:** `st2038ancdemux` should add a port when a stream no pad
   names appears, once a launch line can link a pad that appears at run time.
 - **Demuxer features:** VP8 and VP9 alpha from Matroska BlockAdditions, ONVIF
