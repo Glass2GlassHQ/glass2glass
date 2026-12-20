@@ -1632,8 +1632,14 @@ Its `audio` pad writes legacy tags as track 0, and `audio_N` writes one-track
 multitrack tags as track N. This is the layout gst's `eflvmux` and ffmpeg 8 both
 write. Muxers do not see pad names, only the parsed `PadRequest`, so `eflvmux`
 places `audio_N` at input N and video last, and track ids therefore run below the
-input count. The `flv-track-mode` pad property is not offered: the `audio` pad
-writes legacy tags for every codec that has a legacy sound format.
+input count. gst's `flv-track-mode` pad property on `audio` and `video` is
+flattened into the element properties `audio-flv-track-mode` and
+`video-flv-track-mode`: `multitrack` writes one-track multitrack tags with track
+id 0, `non-multitrack` single-track ex-header tags, and `legacy`, the default,
+legacy tags for every codec that has a legacy id. Sequence starts are written
+video first, as gst does, since ffmpeg numbers streams in the order their first
+tags arrive. `m2777_eflvmux_track_mode` checks each mode's sequence starts
+against the bytes gst writes and ffmpeg's decode of both streams.
 
 Opus, FLAC and AC-3 have no legacy sound format, so on `audio` they go as
 single-track ex-header tags, as ffmpeg writes them, and `flvmux` refuses them.

@@ -193,12 +193,18 @@ impl FlvCodec {
         }
     }
 
-    pub(crate) fn video_fourcc(self) -> Option<&'static [u8; FOURCC_LEN]> {
+    // the fourcc Enhanced RTMP names the codec by, `None` for the legacy Flash codecs
+    pub(crate) fn fourcc(self) -> Option<&'static [u8; FOURCC_LEN]> {
         match self {
             FlvCodec::H264 => Some(b"avc1"),
             FlvCodec::H265 => Some(b"hvc1"),
             FlvCodec::Av1 => Some(b"av01"),
             FlvCodec::Vp9 => Some(b"vp09"),
+            FlvCodec::Aac => Some(b"mp4a"),
+            FlvCodec::Mp3 => Some(b".mp3"),
+            FlvCodec::Opus => Some(b"Opus"),
+            FlvCodec::Flac => Some(b"fLaC"),
+            FlvCodec::Ac3 => Some(b"ac-3"),
             _ => None,
         }
     }
@@ -210,17 +216,6 @@ impl FlvCodec {
             b"Opus" => Some(FlvCodec::Opus),
             b"fLaC" => Some(FlvCodec::Flac),
             b"ac-3" => Some(FlvCodec::Ac3),
-            _ => None,
-        }
-    }
-
-    pub(crate) fn audio_fourcc(self) -> Option<&'static [u8; FOURCC_LEN]> {
-        match self {
-            FlvCodec::Aac => Some(b"mp4a"),
-            FlvCodec::Mp3 => Some(b".mp3"),
-            FlvCodec::Opus => Some(b"Opus"),
-            FlvCodec::Flac => Some(b"fLaC"),
-            FlvCodec::Ac3 => Some(b"ac-3"),
             _ => None,
         }
     }
@@ -734,25 +729,23 @@ impl FlvMuxer {
         }
     }
 
-    // an Enhanced RTMP audio track: single-track tags as `LEGACY_AUDIO_TRACK`, one-track multitrack tags otherwise
-    pub fn add_enhanced_audio(&mut self, track_id: u8, codec: FlvCodec, config: Vec<u8>) {
+    pub fn add_enhanced_audio(&mut self, track: EnhancedTrack, codec: FlvCodec, config: Vec<u8>) {
         let fourcc = codec
-            .audio_fourcc()
+            .fourcc()
             .expect("enhanced audio is AAC, MP3, Opus, FLAC or AC-3");
         self.enhanced_audio.push(EnhancedAudio {
-            track_id,
+            track,
             fourcc,
             config,
         });
     }
 
-    // an Enhanced RTMP video track: single-track tags as `LEGACY_AUDIO_TRACK`, one-track multitrack tags otherwise
-    pub fn add_enhanced_video(&mut self, track_id: u8, codec: FlvCodec, config: Vec<u8>) {
+    pub fn add_enhanced_video(&mut self, track: EnhancedTrack, codec: FlvCodec, config: Vec<u8>) {
         let fourcc = codec
-            .video_fourcc()
+            .fourcc()
             .expect("enhanced video is H.264, H.265, AV1 or VP9");
         self.enhanced_video.push(EnhancedVideo {
-            track_id,
+            track,
             fourcc,
             config,
         });
@@ -837,7 +830,7 @@ impl FlvMuxer {
         let track = self
             .enhanced_video
             .iter()
-            .find(|track| track.track_id == track_id)
+            .find(|enhanced| enhanced.track.track_id() == track_id)
             .expect("the track was added before its frames");
         let mut prefix = track.tag_prefix(keyframe, VIDEO_PACKET_CODED_FRAMES);
         // only the codecs that reorder frames carry a composition time offset
@@ -869,7 +862,7 @@ impl FlvMuxer {
         let track = self
             .enhanced_audio
             .iter()
-            .find(|track| track.track_id == track_id)
+            .find(|enhanced| enhanced.track.track_id() == track_id)
             .expect("the track was added before its frames");
         let prefix = track.tag_prefix(AUDIO_PACKET_CODED_FRAMES);
         emit_tag(&mut out, TAG_AUDIO, pts_ms, &[&prefix, au]);
@@ -903,15 +896,15 @@ impl FlvMuxer {
         let (script, duration_in_script) = on_metadata_body(&self.tags);
         self.duration_at = Some((out.len() + TAG_HEADER_LEN + duration_in_script) as u64);
         emit_tag(out, TAG_SCRIPT, first_tag_ms, &[&script]);
-        // Sequence headers (AVC packet type 0 / AAC packet type 0) carry the
-        // decoder config a player needs before the media frames. Only H.264 and
-        // AAC have one: VP6's dimension byte leads each media unit instead.
+        // Sequence headers carry the decoder config a player needs before the
+        // media frames. VP6's dimension byte leads each media unit instead.
+        // ffmpeg numbers streams in the order their first tags arrive, and gst writes video first
         self.write_video_sequence_header(out, first_tag_ms);
-        self.write_audio_sequence_header(out, first_tag_ms);
-        for track in &self.enhanced_audio {
+        for track in &self.enhanced_video {
             track.write_sequence_header(out, first_tag_ms);
         }
-        for track in &self.enhanced_video {
+        self.write_audio_sequence_header(out, first_tag_ms);
+        for track in &self.enhanced_audio {
             track.write_sequence_header(out, first_tag_ms);
         }
     }
@@ -943,7 +936,7 @@ impl FlvMuxer {
         let enhanced = self
             .enhanced_video
             .iter_mut()
-            .find(|track| track.track_id == track_id);
+            .find(|enhanced| enhanced.track.track_id() == track_id);
         let Some(track) = enhanced else {
             self.video_config = config;
             if self.header_written {
@@ -963,7 +956,7 @@ impl FlvMuxer {
         let enhanced = self
             .enhanced_audio
             .iter_mut()
-            .find(|track| track.track_id == track_id);
+            .find(|enhanced| enhanced.track.track_id() == track_id);
         let Some(track) = enhanced else {
             self.audio_config = config;
             if self.header_written {
@@ -979,9 +972,49 @@ impl FlvMuxer {
     }
 }
 
+// how an Enhanced RTMP track's tags name it
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EnhancedTrack {
+    // tags with no track id, read as track 0
+    SingleTrack,
+    // one-track multitrack tags carrying this track id
+    Multitrack(u8),
+}
+
+impl EnhancedTrack {
+    pub fn track_id(self) -> u8 {
+        match self {
+            EnhancedTrack::SingleTrack => LEGACY_AUDIO_TRACK,
+            EnhancedTrack::Multitrack(track_id) => track_id,
+        }
+    }
+
+    // the bytes ahead of the payload: `first` with the packet type, the fourcc, and the track id of a multitrack tag
+    fn tag_prefix(
+        self,
+        first: u8,
+        multitrack_packet_type: u8,
+        packet_type: u8,
+        fourcc: &[u8; FOURCC_LEN],
+    ) -> Vec<u8> {
+        let mut prefix = match self {
+            EnhancedTrack::SingleTrack => alloc::vec![first | packet_type],
+            EnhancedTrack::Multitrack(_) => alloc::vec![
+                first | multitrack_packet_type,
+                (MULTITRACK_ONE_TRACK << 4) | packet_type
+            ],
+        };
+        prefix.extend_from_slice(fourcc);
+        if let EnhancedTrack::Multitrack(track_id) = self {
+            prefix.push(track_id);
+        }
+        prefix
+    }
+}
+
 #[derive(Debug, Clone)]
 struct EnhancedAudio {
-    track_id: u8,
+    track: EnhancedTrack,
     fourcc: &'static [u8; FOURCC_LEN],
     // the AAC `AudioSpecificConfig`, the `OpusHead` or the FLAC STREAMINFO, empty for MP3 and AC-3
     config: Vec<u8>,
@@ -997,25 +1030,18 @@ impl EnhancedAudio {
     }
 
     fn tag_prefix(&self, packet_type: u8) -> Vec<u8> {
-        let mut prefix = if self.track_id == LEGACY_AUDIO_TRACK {
-            alloc::vec![(SOUND_FORMAT_EX_HEADER << 4) | packet_type]
-        } else {
-            alloc::vec![
-                (SOUND_FORMAT_EX_HEADER << 4) | AUDIO_PACKET_MULTITRACK,
-                (MULTITRACK_ONE_TRACK << 4) | packet_type,
-            ]
-        };
-        prefix.extend_from_slice(self.fourcc);
-        if self.track_id != LEGACY_AUDIO_TRACK {
-            prefix.push(self.track_id);
-        }
-        prefix
+        self.track.tag_prefix(
+            SOUND_FORMAT_EX_HEADER << 4,
+            AUDIO_PACKET_MULTITRACK,
+            packet_type,
+            self.fourcc,
+        )
     }
 }
 
 #[derive(Debug, Clone)]
 struct EnhancedVideo {
-    track_id: u8,
+    track: EnhancedTrack,
     fourcc: &'static [u8; FOURCC_LEN],
     // the `avcC`, `hvcC`, `av1C` or `vpcC` record
     config: Vec<u8>,
@@ -1033,20 +1059,12 @@ impl EnhancedVideo {
         } else {
             VIDEO_FRAME_INTER
         };
-        let first = VIDEO_EX_HEADER | (frame_type << 4);
-        let mut prefix = if self.track_id == LEGACY_AUDIO_TRACK {
-            alloc::vec![first | packet_type]
-        } else {
-            alloc::vec![
-                first | VIDEO_PACKET_MULTITRACK,
-                (MULTITRACK_ONE_TRACK << 4) | packet_type
-            ]
-        };
-        prefix.extend_from_slice(self.fourcc);
-        if self.track_id != LEGACY_AUDIO_TRACK {
-            prefix.push(self.track_id);
-        }
-        prefix
+        self.track.tag_prefix(
+            VIDEO_EX_HEADER | (frame_type << 4),
+            VIDEO_PACKET_MULTITRACK,
+            packet_type,
+            self.fourcc,
+        )
     }
 }
 
@@ -2133,8 +2151,12 @@ mod tests {
         let track_config = vec![0x11, 0x90];
         let mut mux =
             FlvMuxer::new_av(None, Vec::new(), Some(FlvCodec::Aac), legacy_config.clone());
-        mux.add_enhanced_audio(1, FlvCodec::Aac, track_config.clone());
-        mux.add_enhanced_audio(2, FlvCodec::Mp3, Vec::new());
+        mux.add_enhanced_audio(
+            EnhancedTrack::Multitrack(1),
+            FlvCodec::Aac,
+            track_config.clone(),
+        );
+        mux.add_enhanced_audio(EnhancedTrack::Multitrack(2), FlvCodec::Mp3, Vec::new());
         let mut bytes = mux.push_audio(b"legacy", 0);
         bytes.extend(mux.push_enhanced_audio(1, b"track one", 0));
         bytes.extend(mux.push_enhanced_audio(2, b"track two", 23));

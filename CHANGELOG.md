@@ -6,6 +6,7 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M2777: `eflvmux` takes gst's `flv-track-mode` as `audio-flv-track-mode` and `video-flv-track-mode`.
 - M2776: `flvmux` and `eflvmux` write tags in decode order.
 - M2775: `flvdemux` and `eflvmux` carry Enhanced RTMP Opus, FLAC and AC-3 audio.
 - M2774: `eflvmux` writes Enhanced RTMP H.265, AV1 and VP9 video and multitrack `video_N` tracks.

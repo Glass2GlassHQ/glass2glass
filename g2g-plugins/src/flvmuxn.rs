@@ -47,16 +47,18 @@ use g2g_core::log::Target;
 use g2g_core::{
     g2g_error, AudioFormat, ByteStreamEncoding, Caps, CapsConstraint, CapsSet, ConfigureOutcome,
     ElementMetadata, FrameTiming, G2gError, InputAggregator, MultiInputElement, OutputSink,
-    PipelinePacket, PropError, PropValue, PropertySpec, TagList, VideoCodec,
+    PipelinePacket, PropError, PropKind, PropValue, PropertySpec, TagList, VideoCodec,
 };
 
 use crate::aacparse::{is_leading_aac_config, muxer_access_unit, muxer_audio_specific_config};
 use crate::annexb::{au_is_keyframe, avcc_record, avcc_sample, split_annexb};
 use crate::flacparse::streaminfo_body;
-use crate::flv::{tag_flags_declare, FlvCodec, FlvMuxer, FlvTrack, LEGACY_AUDIO_TRACK};
+use crate::flv::{
+    tag_flags_declare, EnhancedTrack, FlvCodec, FlvMuxer, FlvTrack, LEGACY_AUDIO_TRACK,
+};
 #[cfg(feature = "std")]
 use crate::fmp4mux::{av1c_record, hvcc_record, video_sample, vp9_vpcc_record};
-use crate::livemux::{wall_clock_ns, LiveMuxDeadline, LIVE_MUX_PROPS};
+use crate::livemux::{wall_clock_ns, LiveMuxDeadline, LIVE_MUX_LATENCY_PROPERTY, LIVE_MUX_PROPS};
 use crate::mux::{
     audio_header_config, audio_track_params, every_track_header_ready, is_audio_config_packet,
     keyframe_codec_config, opus_head_track_init, push_muxed_bytes, push_muxed_overwrite,
@@ -118,6 +120,62 @@ fn stored_video_sample(codec: FlvCodec, au: &[u8]) -> Option<(Vec<u8>, bool)> {
     }
 }
 
+// gst's `flv-track-mode` on `eflvmux`'s `audio` and `video` pads
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FlvTrackMode {
+    // one-track multitrack tags with track id 0
+    Multitrack,
+    // Enhanced RTMP tags with no track id
+    NonMultitrack,
+    // legacy tags, and for a codec with no legacy id the tags `NonMultitrack` writes
+    Legacy,
+}
+
+const FLV_TRACK_MODES: [(FlvTrackMode, &str); 3] = [
+    (FlvTrackMode::Multitrack, "multitrack"),
+    (FlvTrackMode::NonMultitrack, "non-multitrack"),
+    (FlvTrackMode::Legacy, "legacy"),
+];
+
+impl FlvTrackMode {
+    fn from_nick(nick: &str) -> Option<Self> {
+        FLV_TRACK_MODES
+            .iter()
+            .find(|(_, name)| *name == nick)
+            .map(|(mode, _)| *mode)
+    }
+
+    fn nick(self) -> &'static str {
+        FLV_TRACK_MODES
+            .iter()
+            .find(|(mode, _)| *mode == self)
+            .map(|(_, name)| *name)
+            .expect("every mode has a nick")
+    }
+}
+
+// gst's `audio::flv-track-mode` and `video::flv-track-mode` pad properties, flattened into the element's
+const AUDIO_TRACK_MODE: &str = "audio-flv-track-mode";
+const VIDEO_TRACK_MODE: &str = "video-flv-track-mode";
+
+static EFLVMUX_PROPS: &[PropertySpec] = &[
+    LIVE_MUX_LATENCY_PROPERTY,
+    PropertySpec::new(
+        AUDIO_TRACK_MODE,
+        PropKind::Str,
+        "how the audio pad's tags name its track: Enhanced RTMP multitrack with track id 0, Enhanced RTMP with no track id, or legacy FLV",
+    )
+    .with_enum_values("multitrack | non-multitrack | legacy")
+    .with_default("legacy"),
+    PropertySpec::new(
+        VIDEO_TRACK_MODE,
+        PropKind::Str,
+        "how the video pad's tags name its track: Enhanced RTMP multitrack with track id 0, Enhanced RTMP with no track id, or legacy FLV",
+    )
+    .with_enum_values("multitrack | non-multitrack | legacy")
+    .with_default("legacy"),
+];
+
 /// Muxes a video and an audio stream, either one optional, into one FLV byte
 /// stream, in decode order.
 ///
@@ -136,6 +194,8 @@ pub struct FlvMuxN {
     kinds: Vec<Option<FlvCodec>>,
     // `eflvmux`: input N is audio track N, so several audio pads mux as Enhanced RTMP tracks
     multitrack: bool,
+    audio_track_mode: FlvTrackMode,
+    video_track_mode: FlvTrackMode,
     // the legacy audio pad's negotiated layout, which MP3's tag flags declare
     audio_params: Option<(u8, u32)>,
     /// Per-pad track init, captured from the first AU.
@@ -169,6 +229,8 @@ impl FlvMuxN {
             inputs,
             kinds: alloc::vec![None; inputs],
             multitrack,
+            audio_track_mode: FlvTrackMode::Legacy,
+            video_track_mode: FlvTrackMode::Legacy,
             audio_params: None,
             inits: alloc::vec![None; inputs],
             agg: InputAggregator::new(inputs),
@@ -328,6 +390,26 @@ impl FlvMuxN {
         }
     }
 
+    // how a pad's tags name its track, `None` for legacy tags: `audio_N` and `video_N` are multitrack, and `audio` and `video` follow their `flv-track-mode`
+    fn enhanced_track(
+        &self,
+        input: usize,
+        codec: FlvCodec,
+    ) -> Result<Option<EnhancedTrack>, G2gError> {
+        let (track_id, mode) = match codec.track() {
+            FlvTrack::Video => (self.video_track_id(input)?, self.video_track_mode),
+            FlvTrack::Audio => (self.audio_track_id(input), self.audio_track_mode),
+        };
+        if track_id != LEGACY_AUDIO_TRACK {
+            return Ok(Some(EnhancedTrack::Multitrack(track_id)));
+        }
+        Ok(match mode {
+            FlvTrackMode::Legacy if codec.has_legacy_id() => None,
+            FlvTrackMode::Legacy | FlvTrackMode::NonMultitrack => Some(EnhancedTrack::SingleTrack),
+            FlvTrackMode::Multitrack => Some(EnhancedTrack::Multitrack(track_id)),
+        })
+    }
+
     /// Build the A/V muxer from the captured inits (video `avcC` record + AAC ASC).
     fn build_mux(&self) -> Result<FlvMuxer, G2gError> {
         let mut video = None;
@@ -344,45 +426,39 @@ impl FlvMuxN {
             .enumerate()
             .filter_map(|(input, (kind, init))| Some((input, (*kind)?, init.as_ref()?)));
         for (input, codec, init) in written {
-            let config = init.audio_config().map(<[u8]>::to_vec).unwrap_or_default();
-            let video_track = match codec.track() {
-                FlvTrack::Video => Some(self.video_track_id(input)?),
-                FlvTrack::Audio => None,
+            let config = match init {
+                TrackInit::Video { record } => record.clone(),
+                TrackInit::Audio { config } => config.clone(),
+                TrackInit::None => Vec::new(),
             };
-            if video_track.is_some_and(|track| track != LEGACY_AUDIO_TRACK)
-                && codec.video_fourcc().is_none()
-            {
+            let enhanced = self.enhanced_track(input, codec)?;
+            if enhanced.is_some() && codec.fourcc().is_none() {
                 g2g_error!(
                     Target::category(short_type_name::<Self>()),
-                    "Enhanced RTMP video tracks 1 to 255 carry H.264, H.265, AV1 or VP9, not {codec:?}"
+                    "Enhanced RTMP tags carry H.264, H.265, AV1, VP9, AAC, MP3, Opus, FLAC or AC-3, not {codec:?}"
                 );
                 return Err(G2gError::CapsMismatch);
             }
-            match (init, video_track) {
-                (TrackInit::Video { record }, Some(LEGACY_AUDIO_TRACK))
-                    if codec == FlvCodec::H264 =>
-                {
+            match (enhanced, codec.track()) {
+                (Some(track), FlvTrack::Video) => enhanced_video.push((track, codec, config)),
+                (Some(track), FlvTrack::Audio) => enhanced_audio.push((track, codec, config)),
+                (None, FlvTrack::Video) => {
                     video = Some(codec);
-                    video_config = record.clone();
+                    video_config = config;
                 }
-                (TrackInit::Video { record }, Some(track)) => {
-                    enhanced_video.push((track, codec, record.clone()))
-                }
-                _ if codec.track() == FlvTrack::Video => video = Some(codec),
-                _ if self.audio_track_id(input) == LEGACY_AUDIO_TRACK && codec.has_legacy_id() => {
+                (None, FlvTrack::Audio) => {
                     audio = Some(codec);
                     audio_config = config;
                 }
-                _ => enhanced_audio.push((self.audio_track_id(input), codec, config)),
             }
         }
         let mut mux =
             FlvMuxer::new_av(video, video_config, audio, audio_config).with_tags(self.tags.clone());
-        for (track_id, codec, config) in enhanced_audio {
-            mux.add_enhanced_audio(track_id, codec, config);
+        for (track, codec, config) in enhanced_audio {
+            mux.add_enhanced_audio(track, codec, config);
         }
-        for (track_id, codec, config) in enhanced_video {
-            mux.add_enhanced_video(track_id, codec, config);
+        for (track, codec, config) in enhanced_video {
+            mux.add_enhanced_video(track, codec, config);
         }
         if let Some((channels, sample_rate)) = self.audio_params {
             // an MP3 tag's flags declare the rate and channel count
@@ -428,10 +504,8 @@ impl FlvMuxN {
             .pts()
             .map_or(self.last_tag_ms, |pts_ns| (pts_ns / 1_000_000) as u32);
         let codec = self.kinds[input].ok_or(G2gError::NotConfigured)?;
-        let track_id = match codec.track() {
-            FlvTrack::Video => self.video_track_id(input)?,
-            FlvTrack::Audio => self.audio_track_id(input),
-        };
+        let enhanced = self.enhanced_track(input, codec)?;
+        let track_id = enhanced.map_or(LEGACY_AUDIO_TRACK, EnhancedTrack::track_id);
         let mux = self.mux.as_mut().ok_or(G2gError::NotConfigured)?;
         let mut bytes = Vec::new();
         if let Some(init) = self.config_changes.take_starting_at_next_written(input) {
@@ -447,13 +521,10 @@ impl FlvMuxN {
             self.inits[input] = Some(init);
         }
         let media = match stored_video_sample(codec, slice) {
-            Some((sample, keyframe)) => {
-                if codec == FlvCodec::H264 && track_id == LEGACY_AUDIO_TRACK {
-                    mux.push_video(&sample, dts_ms, cts_ms, keyframe)
-                } else {
-                    mux.push_enhanced_video(track_id, &sample, dts_ms, cts_ms, keyframe)
-                }
-            }
+            Some((sample, keyframe)) => match enhanced {
+                Some(_) => mux.push_enhanced_video(track_id, &sample, dts_ms, cts_ms, keyframe),
+                None => mux.push_video(&sample, dts_ms, cts_ms, keyframe),
+            },
             // The legacy Flash video codecs go into a tag as they arrive, their
             // keyframe flag coming from the producer rather than the bitstream.
             None if codec.track() == FlvTrack::Video => {
@@ -470,10 +541,9 @@ impl FlvMuxN {
                     Some(config) => muxer_access_unit(config, slice),
                     None => slice,
                 };
-                if track_id == LEGACY_AUDIO_TRACK && codec.has_legacy_id() {
-                    mux.push_audio(au, pts_ms)
-                } else {
-                    mux.push_enhanced_audio(track_id, au, pts_ms)
+                match enhanced {
+                    Some(_) => mux.push_enhanced_audio(track_id, au, pts_ms),
+                    None => mux.push_audio(au, pts_ms),
                 }
             }
         };
@@ -678,7 +748,7 @@ impl MultiInputElement for FlvMuxN {
         let multitrack_audio = kind.track() == FlvTrack::Audio
             && self.multitrack
             && input != usize::from(LEGACY_AUDIO_TRACK);
-        if multitrack_audio && (kind.audio_fourcc().is_none() || u8::try_from(input).is_err()) {
+        if multitrack_audio && (kind.fourcc().is_none() || u8::try_from(input).is_err()) {
             return Err(refused_input_because(
                 short_type_name::<Self>(),
                 absolute_caps,
@@ -719,15 +789,31 @@ impl MultiInputElement for FlvMuxN {
     }
 
     fn properties(&self) -> &'static [PropertySpec] {
-        LIVE_MUX_PROPS
+        if self.multitrack {
+            EFLVMUX_PROPS
+        } else {
+            LIVE_MUX_PROPS
+        }
     }
 
     fn set_property(&mut self, name: &str, value: PropValue) -> Result<(), PropError> {
-        self.deadline.set_property(name, value)
+        let mode = match name {
+            AUDIO_TRACK_MODE if self.multitrack => &mut self.audio_track_mode,
+            VIDEO_TRACK_MODE if self.multitrack => &mut self.video_track_mode,
+            _ => return self.deadline.set_property(name, value),
+        };
+        *mode = FlvTrackMode::from_nick(value.as_str().ok_or(PropError::Type)?)
+            .ok_or(PropError::Value)?;
+        Ok(())
     }
 
     fn get_property(&self, name: &str) -> Option<PropValue> {
-        self.deadline.get_property(name)
+        let mode = match name {
+            AUDIO_TRACK_MODE if self.multitrack => self.audio_track_mode,
+            VIDEO_TRACK_MODE if self.multitrack => self.video_track_mode,
+            _ => return self.deadline.get_property(name),
+        };
+        Some(PropValue::Str(mode.nick().into()))
     }
 
     fn metadata(&self) -> ElementMetadata {
