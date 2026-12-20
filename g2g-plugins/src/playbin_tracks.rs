@@ -147,6 +147,7 @@ pub fn file_track_playbin(
     let Some(path) = super::file_uri_path(&base_uri) else {
         return Ok(None);
     };
+    let path = path.as_str();
     let Some(caps) = super::read_sniff_window(path)
         .as_deref()
         .and_then(crate::typefind::sniff_caps)

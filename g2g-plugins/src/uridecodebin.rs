@@ -209,7 +209,8 @@ pub fn file_handler() -> UriSourceFactory {
         if hls_url(uri.scheme, uri.rest).is_some() {
             return hls_source(uri);
         }
-        let path = file_uri_rest_to_path(uri.rest);
+        let path = file_uri_rest_to_path(uri.rest).ok_or(UriError::Malformed)?;
+        let path = path.as_str();
         let prefix = read_sniff_window(path).ok_or(UriError::Unreadable)?;
         match crate::typefind::sniff_caps(&prefix).ok_or(UriError::UnknownContent)? {
             Caps::ByteStream {
@@ -350,23 +351,23 @@ use g2g_core::{ByteStreamEncoding, Graph};
 #[cfg(feature = "std")]
 fn open_file_prefix(uri: &str) -> Option<(alloc::string::String, Vec<u8>)> {
     let path = file_uri_path(uri)?;
-    let prefix = read_file_prefix(path, PLAYBIN_PROBE_BYTES)?;
-    Some((path.to_string(), prefix))
+    let prefix = read_file_prefix(&path, PLAYBIN_PROBE_BYTES)?;
+    Some((path, prefix))
 }
 
 #[cfg(feature = "std")]
-fn file_uri_path(uri: &str) -> Option<&str> {
+fn file_uri_path(uri: &str) -> Option<String> {
     let parsed = Uri::parse(uri)?;
     if parsed.scheme != "file" || parsed.rest.is_empty() {
         return None;
     }
-    Some(file_uri_rest_to_path(parsed.rest))
+    file_uri_rest_to_path(parsed.rest)
 }
 
 #[cfg(feature = "std")]
-pub(crate) fn file_uri_rest_to_path(rest: &str) -> &str {
+pub(crate) fn file_uri_rest_to_path(rest: &str) -> Option<String> {
     // windows rejects `/C:/clip.mp4` with os error 123
-    match rest.strip_prefix('/') {
+    let path = match rest.strip_prefix('/') {
         Some(path)
             if cfg!(windows)
                 && matches!(path.as_bytes(), [drive, b':', ..] if drive.is_ascii_alphabetic()) =>
@@ -374,7 +375,8 @@ pub(crate) fn file_uri_rest_to_path(rest: &str) -> &str {
             path
         }
         _ => rest,
-    }
+    };
+    String::from_utf8(crate::dataurisrc::percent_decode(path)?).ok()
 }
 
 /// The first `bytes` of `path`, or `None` if it cannot be opened or read. An
@@ -1968,16 +1970,12 @@ struct Mp4Probe {
 #[cfg(feature = "std")]
 fn mp4_probe(uri: &str) -> Option<Mp4Probe> {
     let path = file_uri_path(uri)?;
-    let moov = read_mp4_top_level_box(path, b"moov")?;
+    let moov = read_mp4_top_level_box(&path, b"moov")?;
     let infos = crate::mp4demuxn::forwardable_streams(&moov);
     if infos.is_empty() {
         return None;
     }
-    Some(Mp4Probe {
-        path: path.to_string(),
-        moov,
-        infos,
-    })
+    Some(Mp4Probe { path, moov, infos })
 }
 
 #[cfg(feature = "std")]

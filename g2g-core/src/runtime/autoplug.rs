@@ -1235,7 +1235,7 @@ mod factory {
     pub struct UriStage {
         pub element: &'static str,
         pub property: &'static str,
-        pub value: fn(Uri<'_>) -> String,
+        pub value: fn(Uri<'_>) -> Option<String>,
     }
 
     /// Why [`Registry::build_uridecodebin`] could not assemble a graph.

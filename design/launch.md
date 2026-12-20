@@ -76,7 +76,7 @@ Properties may follow the URI, which gst-launch does not allow.
 
 | Scheme | Source | Sink | Property |
 | :--- | :--- | :--- | :--- |
-| `file` | `filesrc` | `filesink` | `location`, set to the path |
+| `file` | `filesrc` | `filesink` | `location`, set to the percent-decoded path |
 | `udp` | `udpsrc` | `udpsink` | `uri` |
 | `srt` | `srtsrc` | `srtsink` | `uri` |
 | `rtsp` | `rtspsrc` | | `location` |

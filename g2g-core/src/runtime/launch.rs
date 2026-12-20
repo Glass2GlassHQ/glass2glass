@@ -2216,7 +2216,7 @@ fn expand_mpegtslivesrc(
     Ok(out)
 }
 
-fn expand_uri_tokens(registry: &Registry, chains: Vec<Chain>) -> Vec<Chain> {
+fn expand_uri_tokens(registry: &Registry, chains: Vec<Chain>) -> Result<Vec<Chain>, ParseError> {
     chains
         .into_iter()
         .map(|chain| {
@@ -2227,12 +2227,14 @@ fn expand_uri_tokens(registry: &Registry, chains: Vec<Chain>) -> Vec<Chain> {
                 // gst-launch builds a source from a URI that opens a chain and a sink from one that ends it
                 .map(|(index, item)| match item {
                     Item::Element(spec) if index == 0 => {
-                        Item::Element(uri_token_element(spec, |scheme| registry.uri_source(scheme)))
+                        uri_token_element(spec, |scheme| registry.uri_source(scheme))
+                            .map(Item::Element)
                     }
                     Item::Element(spec) if index + 1 == len => {
-                        Item::Element(uri_token_element(spec, |scheme| registry.uri_sink(scheme)))
+                        uri_token_element(spec, |scheme| registry.uri_sink(scheme))
+                            .map(Item::Element)
                     }
-                    other => other,
+                    other => Ok(other),
                 })
                 .collect()
         })
@@ -2242,15 +2244,21 @@ fn expand_uri_tokens(registry: &Registry, chains: Vec<Chain>) -> Vec<Chain> {
 fn uri_token_element(
     mut spec: ElementSpec,
     stage_for: impl Fn(&str) -> Option<UriStage>,
-) -> ElementSpec {
-    let Some((stage, value)) = Uri::parse(&spec.name)
-        .and_then(|uri| stage_for(uri.scheme).map(|stage| (stage, (stage.value)(uri))))
+) -> Result<ElementSpec, ParseError> {
+    let Some((uri, stage)) =
+        Uri::parse(&spec.name).and_then(|uri| stage_for(uri.scheme).map(|stage| (uri, stage)))
     else {
-        return spec;
+        return Ok(spec);
     };
+    let value = (stage.value)(uri).ok_or_else(|| ParseError::BadValue {
+        element: stage.element.to_string(),
+        key: stage.property.to_string(),
+        value: spec.name.clone(),
+        range: None,
+    })?;
     spec.name = stage.element.to_string();
     spec.props.insert(0, (stage.property.to_string(), value));
-    spec
+    Ok(spec)
 }
 
 /// `transcodebin`: decode whatever arrives and re-encode it to a profile, which
@@ -4116,7 +4124,7 @@ pub fn parse_launch_avoiding(
     };
     let chains = parse_chains_with(pipeline, &knows)?;
     let chains = expand_mpegtslivesrc(chains, &knows)?;
-    let chains = expand_uri_tokens(registry, chains);
+    let chains = expand_uri_tokens(registry, chains)?;
     // playbin uri=X auto-fan-out (M382): a lone `playbin uri=` probes the
     // container via the registered hook and auto-builds source -> demux ->
     // per-stream decode -> auto sinks (multi-stream). Without a hook (or if it
@@ -5135,8 +5143,8 @@ mod tests {
         ));
     }
 
-    fn whole_uri(uri: Uri<'_>) -> String {
-        uri.raw.to_string()
+    fn whole_uri(uri: Uri<'_>) -> Option<String> {
+        Some(uri.raw.to_string())
     }
 
     fn uri_test_registry() -> Registry {
@@ -5173,7 +5181,7 @@ mod tests {
         let uri = "ice+http://source:hackme@localhost:8000/radio?mount=a";
         let chains =
             parse_chains(&alloc::format!("audiotestsrc ! {uri} public=false")).expect("parses");
-        let chains = expand_uri_tokens(&uri_test_registry(), chains);
+        let chains = expand_uri_tokens(&uri_test_registry(), chains).expect("expands");
         let Item::Element(sink) = &chains[0][1] else {
             panic!("element")
         };
@@ -5191,7 +5199,7 @@ mod tests {
     fn bare_uri_opening_a_chain_is_a_source_and_ending_one_is_a_sink() {
         let chains =
             parse_chains("udp://0.0.0.0:5000 ! identity ! udp://10.0.0.2:5002").expect("parses");
-        let chains = expand_uri_tokens(&uri_test_registry(), chains);
+        let chains = expand_uri_tokens(&uri_test_registry(), chains).expect("expands");
         assert_eq!(item_names(&chains[0]), ["udpsrc", "identity", "udpsink"]);
         let Item::Element(sink) = &chains[0][2] else {
             panic!("element")
@@ -5205,7 +5213,7 @@ mod tests {
     #[test]
     fn bare_uri_without_a_stage_for_its_end_keeps_the_uri_as_its_name() {
         let chains = parse_chains("ice+http://host/radio ! fakesink").expect("parses");
-        let chains = expand_uri_tokens(&uri_test_registry(), chains);
+        let chains = expand_uri_tokens(&uri_test_registry(), chains).expect("expands");
         assert_eq!(
             item_names(&chains[0]),
             ["ice+http://host/radio", "fakesink"]
@@ -5215,7 +5223,7 @@ mod tests {
     #[test]
     fn unregistered_uri_scheme_keeps_the_uri_as_its_name() {
         let chains = parse_chains("audiotestsrc ! rtmp://host/app/key").expect("parses");
-        let chains = expand_uri_tokens(&Registry::new(), chains);
+        let chains = expand_uri_tokens(&Registry::new(), chains).expect("expands");
         assert_eq!(
             item_names(&chains[0]),
             ["audiotestsrc", "rtmp://host/app/key"]

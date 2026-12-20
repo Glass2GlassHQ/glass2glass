@@ -125,7 +125,8 @@ fn local_path(uri: &str) -> Result<String, DiscoverError> {
     if let Some(rest) = uri.strip_prefix("file://") {
         // `file:///clip.mp4` (empty authority) and `file://clip.mp4` both reach
         // the path after the last leading slash pair.
-        return Ok(crate::uridecodebin::file_uri_rest_to_path(rest).to_string());
+        return crate::uridecodebin::file_uri_rest_to_path(rest)
+            .ok_or_else(|| DiscoverError::Io(format!("{uri}: not a valid file:// URI")));
     }
     match uri.split_once("://") {
         Some((scheme, _)) => Err(DiscoverError::UnsupportedScheme(scheme.to_string())),

@@ -8,7 +8,7 @@ use std::path::PathBuf;
 
 use g2g_core::clock::PipelineClock;
 use g2g_core::graph::Graph;
-use g2g_core::runtime::{parse_launch, run_graph, GraphNode};
+use g2g_core::runtime::{parse_launch, run_graph, GraphNode, ParseError};
 use g2g_core::PropValue;
 use g2g_plugins::registry::default_registry;
 
@@ -42,17 +42,32 @@ fn named_property(graph: &Graph<GraphNode>, name: &str, property: &str) -> (Stri
 }
 
 #[tokio::test]
-async fn file_uris_at_both_ends_copy_the_file() {
-    let input = fixture("aac_48000.ts");
-    let output = std::env::temp_dir().join("m2769_copy.ts");
-    let line = format!("file://{} ! file://{}", input.display(), output.display());
+async fn file_uris_at_both_ends_copy_the_file_at_their_decoded_paths() {
+    let directory = std::env::temp_dir();
+    let input = directory.join("m2769 copy in.ts");
+    let output = directory.join("m2769 copy out.ts");
+    std::fs::copy(fixture("aac_48000.ts"), &input).expect("stage the fixture");
+    let file_uri =
+        |path: &std::path::Path| format!("file://{}", path.display()).replace(' ', "%20");
+    let line = format!("{} ! {}", file_uri(&input), file_uri(&output));
     let graph = parse_launch(&default_registry(), &line).expect("pipeline parses");
     run_graph(graph, &ZeroClock, 4)
         .await
         .expect("pipeline runs");
-    let copied = std::fs::read(&output).expect("filesink wrote the file");
+    let copied = std::fs::read(&output).expect("filesink wrote the decoded path");
+    let original = std::fs::read(&input).expect("staged fixture");
     std::fs::remove_file(&output).ok();
-    assert_eq!(copied, std::fs::read(&input).expect("fixture"));
+    std::fs::remove_file(&input).ok();
+    assert_eq!(copied, original);
+}
+
+#[test]
+fn file_uri_with_a_broken_escape_fails_to_parse() {
+    let result = parse_launch(&default_registry(), "file:///tmp/clip%zz.ts ! fakesink");
+    assert!(
+        matches!(result, Err(ParseError::BadValue { ref key, .. }) if key == "location"),
+        "{result:?}"
+    );
 }
 
 #[cfg(all(feature = "udp-ingress", feature = "udp-egress"))]

@@ -2073,12 +2073,12 @@ pub fn default_registry() -> Registry {
 
 const PLUGIN_FEATURE_RANK_VARIABLE: &str = "G2G_PLUGIN_FEATURE_RANK";
 
-fn whole_uri(uri: Uri<'_>) -> String {
-    uri.raw.to_string()
+fn whole_uri(uri: Uri<'_>) -> Option<String> {
+    Some(uri.raw.to_string())
 }
 
-fn file_uri_path(uri: Uri<'_>) -> String {
-    crate::uridecodebin::file_uri_rest_to_path(uri.rest).to_string()
+fn file_uri_path(uri: Uri<'_>) -> Option<String> {
+    crate::uridecodebin::file_uri_rest_to_path(uri.rest)
 }
 
 const fn uri_stage(element: &'static str, property: &'static str) -> UriStage {
