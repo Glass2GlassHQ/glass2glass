@@ -6,6 +6,7 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M2761: `analyticsoverlay` captions the frame with recognized text that no box contains.
 - M2760: `ctctexttensordec` decodes by CTC prefix beam search by default, with `greedy` still available.
 - M2759: `classifiertensordecoder` turns a classifier's scores into classifications of the boxes they were cropped from, which `analyticsoverlay` adds to the box caption.
 - M2758: `analyticsoverlay` outlines turned boxes and captions a box with the text read from it, and a CRAFT plus PP-OCRv5 chain reads text end to end.

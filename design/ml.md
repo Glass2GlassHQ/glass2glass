@@ -1270,7 +1270,9 @@ white text. Text in a `RecognizedText` node that the box `Contains` leads the
 caption, and shows even with all three off. Each `Classification` that
 `Classifies` the box follows the box's own class, as its class name and
 confidence under the same three flags. A turned box takes its caption above
-its upright bounds. The CPU backend draws the 8x8 bitmap font. The Vello backend shapes
+its upright bounds. Non-empty `RecognizedText` that no box `Contains` captions
+the frame at its top left, ahead of any frame classification, also with the flags
+off, in the bar colour of the first frame classification or palette slot 0. The CPU backend draws the 8x8 bitmap font. The Vello backend shapes
 the text with cosmic-text from the system fonts, which is why `vello-overlay`
 pulls in `text-shaping`, and draws the glyph outlines as Vello glyph runs.
 

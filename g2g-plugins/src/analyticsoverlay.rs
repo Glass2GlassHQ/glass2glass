@@ -288,6 +288,7 @@ pub(crate) struct AnalyticsShapes {
     pub masks: Vec<PaintedMask>,
     pub rois: Vec<PaintedRoi>,
     pub frame_classifications: Vec<Classification>,
+    pub frame_texts: Vec<String>,
     /// The meta's class-name table, carried so a caption can name a label
     /// without the shapes borrowing the meta.
     pub class_names: Option<alloc::sync::Arc<[alloc::boxed::Box<str>]>>,
@@ -354,6 +355,15 @@ impl AnalyticsShapes {
                 {
                     shapes.frame_classifications.push(*classification)
                 }
+                AnalyticsNode::RecognizedText(text)
+                    if !text.text.is_empty()
+                        && !meta
+                            .relations
+                            .iter()
+                            .any(|r| r.to == index && r.kind == RelationKind::Contains) =>
+                {
+                    shapes.frame_texts.push(text.text.clone())
+                }
                 AnalyticsNode::Segmentation(segmentation) => {
                     let palette_index = shapes.masks.len() as u32;
                     slot_of_node[index] = Some(palette_index);
@@ -410,6 +420,7 @@ impl AnalyticsShapes {
             && self.masks.is_empty()
             && self.rois.is_empty()
             && self.frame_classifications.is_empty()
+            && self.frame_texts.is_empty()
     }
 
     pub(crate) fn detection_caption(
@@ -434,13 +445,13 @@ impl AnalyticsShapes {
     }
 
     pub(crate) fn frame_caption(&self, parts: &CaptionParts) -> Option<(String, u32)> {
-        let first = self.frame_classifications.first()?;
-        let captions: Vec<String> = self
+        let classified = self
             .frame_classifications
             .iter()
-            .filter_map(|c| parts.text(self.class_name(c.label), None, c.confidence))
-            .collect();
-        (!captions.is_empty()).then(|| (captions.join(" "), first.label))
+            .filter_map(|c| parts.text(self.class_name(c.label), None, c.confidence));
+        let words: Vec<String> = self.frame_texts.iter().cloned().chain(classified).collect();
+        let label = self.frame_classifications.first().map_or(0, |c| c.label);
+        (!words.is_empty()).then(|| (words.join(" "), label))
     }
 
     pub(crate) fn class_name(&self, label: u32) -> Option<&str> {
@@ -1639,6 +1650,33 @@ mod tests {
         );
         let mut buf = solid(64, 64, black);
         captioned.render(&mut buf, &shapes);
+        assert_eq!(px(&buf, 64, 0, 0), palette_color(0));
+    }
+
+    #[test]
+    fn text_no_box_contains_captions_the_frame_with_captions_off() {
+        let mut meta = AnalyticsMeta::new();
+        let sign = meta.add_detection(det(0.25, 0.25, 0.5, 0.5, 0));
+        let read = |text: &str| {
+            AnalyticsNode::RecognizedText(g2g_core::RecognizedText {
+                text: String::from(text),
+                confidence: 0.9,
+            })
+        };
+        let inside = meta.push(read("EXIT"));
+        meta.relate(sign, inside, RelationKind::Contains);
+        meta.push(read("Platform"));
+        meta.push(read(""));
+        let shapes = AnalyticsShapes::collect(&meta);
+        let black = [0, 0, 0, 255];
+
+        let plain = overlay(64, 64, 1);
+        assert_eq!(
+            shapes.frame_caption(&plain.caption),
+            Some((String::from("Platform"), 0))
+        );
+        let mut buf = solid(64, 64, black);
+        plain.render(&mut buf, &shapes);
         assert_eq!(px(&buf, 64, 0, 0), palette_color(0));
     }
 
