@@ -22,6 +22,7 @@
 //! bytestream-format=mpegts ! tsdemux` works as text.
 
 use alloc::boxed::Box;
+use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::time::Duration;
@@ -31,7 +32,7 @@ use g2g_core::element::DynAsyncElement;
 use g2g_core::runtime::DemuxFactory;
 use g2g_core::runtime::{
     ConverterFactory, ElementFactory, EncoderChoice, GraphMutator, LaunchFactory, MuxerFactory,
-    Registry, SourceFactory,
+    Registry, SourceFactory, Uri, UriStage,
 };
 use g2g_core::{
     AudioFormat, ByteStreamEncoding, Caps, Dim, LosslessCompression, Rate, RawVideoFormat,
@@ -2049,8 +2050,6 @@ pub fn default_registry() -> Registry {
             "icecastsink",
             || Box::new(crate::icecastsink::IcecastSink::default()),
         ));
-        reg.register_uri_scheme("ice+http", "icecastsink");
-        reg.register_uri_scheme("ice+https", "icecastsink");
     }
     #[cfg(feature = "rtmp")]
     reg.register_launch(LaunchFactory::of::<RtmpSink>("rtmpsink", || {
@@ -2061,6 +2060,7 @@ pub fn default_registry() -> Registry {
     register_aliases(&mut reg);
     register_autoplug_candidates(&mut reg);
     register_uri_handlers(&mut reg);
+    register_uri_stages(&mut reg);
 
     // last, so the override reaches every factory registered above
     if let Ok(spec) = std::env::var(PLUGIN_FEATURE_RANK_VARIABLE) {
@@ -2072,6 +2072,55 @@ pub fn default_registry() -> Registry {
 }
 
 const PLUGIN_FEATURE_RANK_VARIABLE: &str = "G2G_PLUGIN_FEATURE_RANK";
+
+fn whole_uri(uri: Uri<'_>) -> String {
+    uri.raw.to_string()
+}
+
+fn file_uri_path(uri: Uri<'_>) -> String {
+    crate::uridecodebin::file_uri_rest_to_path(uri.rest).to_string()
+}
+
+const fn uri_stage(element: &'static str, property: &'static str) -> UriStage {
+    UriStage {
+        element,
+        property,
+        value: whole_uri,
+    }
+}
+
+fn register_uri_stages(reg: &mut Registry) {
+    let file_path = |element| UriStage {
+        element,
+        property: "location",
+        value: file_uri_path,
+    };
+    reg.register_uri_source("file", file_path("filesrc"));
+    reg.register_uri_sink("file", file_path("filesink"));
+    #[cfg(feature = "rtsp")]
+    reg.register_uri_source("rtsp", uri_stage("rtspsrc", "location"));
+    #[cfg(feature = "udp-ingress")]
+    reg.register_uri_source("udp", uri_stage("udpsrc", "uri"));
+    #[cfg(feature = "udp-egress")]
+    reg.register_uri_sink("udp", uri_stage("udpsink", "uri"));
+    #[cfg(feature = "srt")]
+    {
+        reg.register_uri_source("srt", uri_stage("srtsrc", "uri"));
+        reg.register_uri_sink("srt", uri_stage("srtsink", "uri"));
+    }
+    #[cfg(feature = "rtmp")]
+    reg.register_uri_sink("rtmp", uri_stage("rtmpsink", "location"));
+    #[cfg(feature = "http-src")]
+    {
+        reg.register_uri_source("http", uri_stage("httpsrc", "location"));
+        reg.register_uri_source("https", uri_stage("httpsrc", "location"));
+    }
+    #[cfg(feature = "icecast")]
+    {
+        reg.register_uri_sink("ice+http", uri_stage("icecastsink", "location"));
+        reg.register_uri_sink("ice+https", uri_stage("icecastsink", "location"));
+    }
+}
 
 /// Register the `uri=` scheme handlers so `uridecodebin` / `playbin` in a
 /// text pipeline can build their source from a URI. Each handler is gated to its
@@ -3635,8 +3684,6 @@ fn register_feature_gated(reg: &mut Registry) {
     }));
 
     // Network sources / sinks.
-    #[cfg(feature = "rtsp")]
-    reg.register_uri_scheme("rtsp", "rtspsrc");
     #[cfg(feature = "rtsp")]
     reg.register_source(SourceFactory::new(
         "rtspsrc",

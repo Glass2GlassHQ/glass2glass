@@ -202,7 +202,7 @@ pub use autoplug::{
     PlaybinHook, PlaybinPort, PlaybinSinks, PrimaryStream, PrimaryStreamHook, PropertyDoc,
     RankOverride, RankSpecError, Registry, RestartFanoutSourceHook, RestartPolicy,
     RestartSourceHook, SourceFactory, Uri, UriError, UriFanout, UriFanoutHead, UriFanoutHook,
-    UriFanoutPort, UriRebuild, UriSource, UriSourceFactory,
+    UriFanoutPort, UriRebuild, UriSource, UriSourceFactory, UriStage,
 };
 
 #[cfg(feature = "std")]

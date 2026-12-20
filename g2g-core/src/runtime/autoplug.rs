@@ -1230,6 +1230,14 @@ mod factory {
         }
     }
 
+    // the element a bare `scheme://...` launch stage builds, and the property its URI sets
+    #[derive(Debug, Clone, Copy)]
+    pub struct UriStage {
+        pub element: &'static str,
+        pub property: &'static str,
+        pub value: fn(Uri<'_>) -> String,
+    }
+
     /// Why [`Registry::build_uridecodebin`] could not assemble a graph.
     #[derive(Debug)]
     #[non_exhaustive]
@@ -1818,7 +1826,8 @@ mod factory {
         /// (`waylandsink`, `kmssink`, ..., `fakevideosink`). Resolved at `make_*` time,
         /// so an alias whose targets are all feature-gated-out simply misses.
         aliases: Vec<(&'static str, &'static [&'static str])>,
-        uri_schemes: Vec<(&'static str, &'static str)>,
+        uri_sources: Vec<(&'static str, UriStage)>,
+        uri_sinks: Vec<(&'static str, UriStage)>,
         /// The `playbin uri=X` auto-fan-out hooks. A lone
         /// `playbin` in a text pipeline tries each in registration order until one
         /// handles the URI (`Ok(Some)`); each declines (`Ok(None)`) a container it
@@ -1894,6 +1903,13 @@ mod factory {
         forbid_implicit_downloads: bool,
         transfer_costs: Vec<DomainTransferCost>,
         rank_overridden: Vec<&'static str>,
+    }
+
+    fn uri_stage(stages: &[(&'static str, UriStage)], scheme: &str) -> Option<UriStage> {
+        stages
+            .iter()
+            .find(|(registered, _)| *registered == scheme)
+            .map(|(_, stage)| *stage)
     }
 
     impl Registry {
@@ -2351,20 +2367,22 @@ mod factory {
             self
         }
 
-        pub fn register_uri_scheme(
-            &mut self,
-            scheme: &'static str,
-            element: &'static str,
-        ) -> &mut Self {
-            self.uri_schemes.push((scheme, element));
+        pub fn register_uri_source(&mut self, scheme: &'static str, stage: UriStage) -> &mut Self {
+            self.uri_sources.push((scheme, stage));
             self
         }
 
-        pub fn uri_scheme_element(&self, scheme: &str) -> Option<&'static str> {
-            self.uri_schemes
-                .iter()
-                .find(|(registered, _)| *registered == scheme)
-                .map(|(_, element)| *element)
+        pub fn register_uri_sink(&mut self, scheme: &'static str, stage: UriStage) -> &mut Self {
+            self.uri_sinks.push((scheme, stage));
+            self
+        }
+
+        pub fn uri_source(&self, scheme: &str) -> Option<UriStage> {
+            uri_stage(&self.uri_sources, scheme)
+        }
+
+        pub fn uri_sink(&self, scheme: &str) -> Option<UriStage> {
+            uri_stage(&self.uri_sinks, scheme)
         }
 
         /// Resolve a name through the alias table to the first target that is
@@ -3678,7 +3696,7 @@ pub use factory::{
     PlaybinHook, PlaybinPort, PlaybinSinks, PrimaryStream, PrimaryStreamHook, PropertyDoc,
     RankOverride, RankSpecError, Registry, RestartFanoutSourceHook, RestartPolicy,
     RestartSourceHook, SourceFactory, Uri, UriError, UriFanout, UriFanoutHead, UriFanoutHook,
-    UriFanoutPort, UriRebuild, UriSource, UriSourceFactory,
+    UriFanoutPort, UriRebuild, UriSource, UriSourceFactory, UriStage,
 };
 
 #[cfg(test)]

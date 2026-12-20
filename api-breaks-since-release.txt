@@ -36,6 +36,8 @@ enum_variant_added: variant NodeKind:Duplex
 enum_variant_added: variant Reconfigure:InvalidateReferences
 enum_variant_missing: variant ByteStreamEncoding::Rtp
 inherent_method_missing: g2g_core::runtime::PipelineProgress::set_position
+inherent_method_missing: g2g_core::runtime::Registry::register_uri_scheme
+inherent_method_missing: g2g_core::runtime::Registry::uri_scheme_element
 method_parameter_count_changed: g2g_core::QosTracker::judge_frame takes 4 parameters
 method_parameter_count_changed: g2g_core::qos::QosTracker::judge_frame takes 4 parameters
 method_parameter_count_changed: g2g_core::runtime::ElementProbe::record_visit takes 4 parameters

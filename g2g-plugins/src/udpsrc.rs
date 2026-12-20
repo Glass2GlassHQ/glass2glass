@@ -579,6 +579,11 @@ impl SourceLoop for UdpSrc {
             PropertySpec::new("port", PropKind::Uint, "local UDP port to receive on")
                 .with_range("0", "65535"),
             PropertySpec::new(
+                "uri",
+                PropKind::Str,
+                "bind address as udp://address:port, the same setting as address and port",
+            ),
+            PropertySpec::new(
                 "width",
                 PropKind::Uint,
                 "declared frame width hint (the in-band SPS corrects it)",
@@ -804,6 +809,9 @@ impl SourceLoop for UdpSrc {
         if let Some(r) = crate::netprop::set_addr_prop(&mut self.bind, "address", name, &value) {
             return r;
         }
+        if name == "uri" {
+            return crate::netprop::set_udp_uri(&mut self.bind, &value);
+        }
         if let Some(r) = crate::rtprecv::set_recv_prop(&mut self.recv, name, &value) {
             return r;
         }
@@ -939,6 +947,9 @@ impl SourceLoop for UdpSrc {
         }
         if let Some(v) = crate::netprop::get_addr_prop(&self.bind, "multicast-group", name) {
             return Some(v);
+        }
+        if name == "uri" {
+            return Some(crate::netprop::udp_uri(&self.bind));
         }
         if let Some(v) = crate::rtprecv::get_recv_prop(&self.recv, name) {
             return Some(v);

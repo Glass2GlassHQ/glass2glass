@@ -215,6 +215,11 @@ macro_rules! udpsink_property_table {
                 .with_default("127.0.0.1"),
             g2g_core::PropertySpec::new("port", g2g_core::PropKind::Uint, "destination UDP port")
                 .with_range("0", "65535"),
+            g2g_core::PropertySpec::new(
+                "uri",
+                g2g_core::PropKind::Str,
+                "destination as udp://host:port, the same setting as host and port",
+            ),
             g2g_core::PropertySpec::new("fec-mode", g2g_core::PropKind::Str, "forward error correction scheme")
                 .with_default("none")
                 .with_enum_values("none | off | ulpfec | ulpfec-interleaved | flexfec"),
@@ -811,6 +816,7 @@ impl AsyncElement for UdpSink {
             return r;
         }
         match name {
+            "uri" => crate::netprop::set_udp_uri(&mut self.dest, &value),
             "clients" => {
                 self.clients = parse_clients(value.as_str().ok_or(PropError::Type)?)?;
                 Ok(())
@@ -932,6 +938,7 @@ impl AsyncElement for UdpSink {
             return Some(v);
         }
         match name {
+            "uri" => Some(crate::netprop::udp_uri(&self.dest)),
             "clients" => Some(PropValue::Str(render_clients(&self.clients))),
             "auto-multicast" => Some(PropValue::Bool(self.auto_multicast)),
             "ttl-mc" => Some(PropValue::Uint(self.multicast_ttl as u64)),

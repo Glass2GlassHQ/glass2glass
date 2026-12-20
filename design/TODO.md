@@ -408,9 +408,6 @@ libraries installed.
 ## Properties / introspection / DSL
 
 - A GUI / tooling introspection surface beyond the text dump.
-- Register bare URI launch stages for `udp`, `srt`, `rtmp`, `http(s)`, and
-  `file` (as a path for `filesrc` / `filesink`), each using its element's URI
-  property.
 
 ## GStreamer element coverage
 

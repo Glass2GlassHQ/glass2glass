@@ -1,0 +1,121 @@
+// Copyright (C) 2026 Aaron Boxer <boxerab@protonmail.com>
+//
+// SPDX-License-Identifier: MPL-2.0
+
+#![cfg(feature = "std")]
+
+use std::path::PathBuf;
+
+use g2g_core::clock::PipelineClock;
+use g2g_core::graph::Graph;
+use g2g_core::runtime::{parse_launch, run_graph, GraphNode};
+use g2g_core::PropValue;
+use g2g_plugins::registry::default_registry;
+
+struct ZeroClock;
+impl PipelineClock for ZeroClock {
+    fn now_ns(&self) -> u64 {
+        0
+    }
+}
+
+fn fixture(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(name)
+}
+
+#[cfg(any(
+    feature = "udp-ingress",
+    feature = "udp-egress",
+    feature = "srt",
+    feature = "rtmp",
+    feature = "http-src"
+))]
+fn named_property(graph: &Graph<GraphNode>, name: &str, property: &str) -> (String, PropValue) {
+    let node = graph.node_by_name(name).expect("named stage");
+    let element = graph.element(node).expect("stage element");
+    let value = element
+        .get_property(property)
+        .expect("property is readable");
+    (element.type_name().to_string(), value)
+}
+
+#[tokio::test]
+async fn file_uris_at_both_ends_copy_the_file() {
+    let input = fixture("aac_48000.ts");
+    let output = std::env::temp_dir().join("m2769_copy.ts");
+    let line = format!("file://{} ! file://{}", input.display(), output.display());
+    let graph = parse_launch(&default_registry(), &line).expect("pipeline parses");
+    run_graph(graph, &ZeroClock, 4)
+        .await
+        .expect("pipeline runs");
+    let copied = std::fs::read(&output).expect("filesink wrote the file");
+    std::fs::remove_file(&output).ok();
+    assert_eq!(copied, std::fs::read(&input).expect("fixture"));
+}
+
+#[cfg(all(feature = "udp-ingress", feature = "udp-egress"))]
+#[test]
+fn udp_uri_builds_udpsrc_first_and_udpsink_last() {
+    let graph = parse_launch(
+        &default_registry(),
+        "udp://127.0.0.1:5600 name=in bytestream-format=mpegts ! udp://127.0.0.2:5602 name=out",
+    )
+    .expect("pipeline parses");
+    let (source, address) = named_property(&graph, "in", "address");
+    assert!(source.ends_with("UdpSrc"), "{source}");
+    assert_eq!(address, PropValue::Str("127.0.0.1".into()));
+    assert_eq!(
+        named_property(&graph, "in", "port").1,
+        PropValue::Uint(5600)
+    );
+    let (sink, host) = named_property(&graph, "out", "host");
+    assert!(sink.ends_with("UdpSink"), "{sink}");
+    assert_eq!(host, PropValue::Str("127.0.0.2".into()));
+    assert_eq!(
+        named_property(&graph, "out", "uri").1,
+        PropValue::Str("udp://127.0.0.2:5602".into())
+    );
+}
+
+#[cfg(feature = "srt")]
+#[test]
+fn srt_uri_builds_srtsrc_first_and_srtsink_last() {
+    let graph = parse_launch(
+        &default_registry(),
+        "srt://:7001 name=in ! srt://127.0.0.1:7002 name=out",
+    )
+    .expect("pipeline parses");
+    let (source, mode) = named_property(&graph, "in", "mode");
+    assert!(source.ends_with("SrtSrc"), "{source}");
+    assert_eq!(mode, PropValue::Str("listener".into()));
+    let (sink, mode) = named_property(&graph, "out", "mode");
+    assert!(sink.ends_with("SrtSink"), "{sink}");
+    assert_eq!(mode, PropValue::Str("caller".into()));
+}
+
+#[cfg(feature = "rtmp")]
+#[test]
+fn rtmp_uri_ending_a_chain_builds_rtmpsink() {
+    let uri = "rtmp://127.0.0.1/live/key";
+    let graph = parse_launch(
+        &default_registry(),
+        &format!("filesrc location=in.flv ! {uri} name=out"),
+    )
+    .expect("pipeline parses");
+    let (sink, location) = named_property(&graph, "out", "location");
+    assert!(sink.ends_with("RtmpSink"), "{sink}");
+    assert_eq!(location, PropValue::Str(uri.into()));
+}
+
+#[cfg(feature = "http-src")]
+#[test]
+fn https_uri_opening_a_chain_builds_httpsrc() {
+    let uri = "https://example.com/live/segment.ts";
+    let graph = parse_launch(&default_registry(), &format!("{uri} name=in ! fakesink"))
+        .expect("pipeline parses");
+    let (source, location) = named_property(&graph, "in", "location");
+    assert!(source.ends_with("HttpSrc"), "{source}");
+    assert_eq!(location, PropValue::Str(uri.into()));
+}

@@ -12,6 +12,7 @@
 
 use std::net::{IpAddr, SocketAddr};
 
+use alloc::format;
 use alloc::string::ToString;
 
 use g2g_core::property::{PropError, PropValue};
@@ -46,6 +47,17 @@ pub(crate) fn get_addr_prop(addr: &SocketAddr, addr_key: &str, name: &str) -> Op
         return Some(PropValue::Uint(addr.port() as u64));
     }
     None
+}
+
+pub(crate) fn set_udp_uri(addr: &mut SocketAddr, value: &PropValue) -> Result<(), PropError> {
+    let text = value.as_str().ok_or(PropError::Type)?;
+    let address = text.strip_prefix("udp://").ok_or(PropError::Value)?;
+    *addr = address.parse().map_err(|_| PropError::Value)?;
+    Ok(())
+}
+
+pub(crate) fn udp_uri(addr: &SocketAddr) -> PropValue {
+    PropValue::Str(format!("udp://{addr}"))
 }
 
 fn set_ip(addr: &mut SocketAddr, value: &PropValue) -> Result<(), PropError> {

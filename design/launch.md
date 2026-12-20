@@ -68,11 +68,26 @@ A caps filter on the sole link out of `filesrc` also supplies the source's caps
 when the launch line omits both `caps` and `bytestream-format` on the source.
 
 A bare `scheme://...` stage names an element by its URI, as gst-launch does
-with an element's URI handler. `Registry::register_uri_scheme` maps a scheme to
-an element, and the parser builds that element with the URI as its `location`.
-The `ice+http` and `ice+https` schemes select `icecastsink`. With the `rtsp`
-feature, `rtsp://camera.local/stream ! fakesink` selects `rtspsrc`. A token
-whose scheme has no element stays an unknown element.
+with an element's URI handler. As in gst-launch, a URI that opens a chain builds
+a source and one that ends a chain builds a sink. `Registry::register_uri_source`
+and `register_uri_sink` map a scheme to a `UriStage`: the element, the property
+the URI sets, and the function that turns the URI into the property's value.
+Properties may follow the URI, which gst-launch does not allow.
+
+| Scheme | Source | Sink | Property |
+| :--- | :--- | :--- | :--- |
+| `file` | `filesrc` | `filesink` | `location`, set to the path |
+| `udp` | `udpsrc` | `udpsink` | `uri` |
+| `srt` | `srtsrc` | `srtsink` | `uri` |
+| `rtsp` | `rtspsrc` | | `location` |
+| `http`, `https` | `httpsrc` | | `location` |
+| `rtmp` | | `rtmpsink` | `location` |
+| `ice+http`, `ice+https` | | `icecastsink` | `location` |
+
+Each scheme is registered only when its element's feature is built. `rtmpsrc`
+listens for a publisher at an `address` and `port`, so an `rtmp://` URI has no
+source. A token with no stage for its position in the chain stays an unknown
+element.
 
 Branching makes this a chain parser. `name=t` names an element and a `t.`
 reference opens a branch, with `tee` the structural fan-out node broadcasting to
