@@ -35,12 +35,16 @@ pub(crate) fn field_str(field: u64, s: &str, out: &mut Vec<u8>) {
 }
 
 /// ValueInfoProto: name=1, type=2; TypeProto.tensor_type=1 holds
-/// elem_type=1 (FLOAT = 1) and shape=2 (dims as Dimension.dim_value=1).
-pub(crate) fn value_info(name: &str, dims: &[u64]) -> Vec<u8> {
+/// elem_type=1 (FLOAT = 1) and shape=2 (dims as Dimension.dim_value=1, or a
+/// named Dimension.dim_param=2 for a `None` dim, which onnx runtime reads as dynamic).
+pub(crate) fn value_info(name: &str, dims: &[Option<u64>]) -> Vec<u8> {
     let mut shape = Vec::new();
-    for d in dims {
+    for (index, d) in dims.iter().enumerate() {
         let mut dim = Vec::new();
-        field_varint(1, *d, &mut dim);
+        match d {
+            Some(value) => field_varint(1, *value, &mut dim),
+            None => field_str(2, &format!("d{index}"), &mut dim),
+        }
         field_bytes(1, &dim, &mut shape);
     }
     let mut tensor_type = Vec::new();
@@ -58,6 +62,11 @@ pub(crate) fn value_info(name: &str, dims: &[u64]) -> Vec<u8> {
 /// output "y", both f32 tensors of `dims` (so a test can also build a
 /// contract-violating model, e.g. 4 channels).
 pub(crate) fn identity_model(dims: &[u64]) -> Vec<u8> {
+    let dims: Vec<Option<u64>> = dims.iter().copied().map(Some).collect();
+    symbolic_identity_model(&dims)
+}
+
+pub(crate) fn symbolic_identity_model(dims: &[Option<u64>]) -> Vec<u8> {
     let mut node = Vec::new();
     field_str(1, "x", &mut node); // input
     field_str(2, "y", &mut node); // output

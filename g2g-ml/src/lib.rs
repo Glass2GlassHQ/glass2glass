@@ -107,6 +107,8 @@ pub mod videotensorpreproc;
 // session and the metadata graph.
 #[cfg(all(feature = "ort", feature = "analytics"))]
 pub mod ortsegment;
+#[cfg(all(feature = "ort", feature = "analytics"))]
+pub mod orttensorinfer;
 
 // Inline GPU tensor preprocessing (design/ml.md): NV12 -> normalized f32
 // NCHW RGB tensor in a wgpu compute shader, the hardware-first preprocessing

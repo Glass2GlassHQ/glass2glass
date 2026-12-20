@@ -845,6 +845,17 @@ zeros, which is the input a CTC text recogniser expects. Each sample is
 `(value / 255 - mean) / std` per channel, with `mean` and `std` given as one
 value or three comma-separated (`mean="0.485,0.456,0.406"`).
 
+`g2g-ml::orttensorinfer::OrtTensorInference` (`orttensorinfer`, `ort` and
+`analytics` features) runs an ONNX model on a tensor attached to the frame
+instead of on the picture. `input-tensor` names the tensor (empty takes the only
+one), and every output is attached under `tensor-name` as `ortinfer
+attach-tensor=true` names them, with the input's `row_nodes` copied. Shapes are
+read off the tensor on each frame, so the model may have dynamic dims, such as
+a text recogniser's width. A model whose batch dim is fixed at 1 runs once per
+row, and the outputs are stacked into one tensor. Caps pass through unchanged,
+and a frame without the tensor goes on without a run. `execution-provider` and
+`device-id` behave as on `ortinfer`.
+
 ### Following a region
 
 `g2g-plugins::trackcrop::TrackCrop` (`trackcrop`, `analytics` feature) cuts a

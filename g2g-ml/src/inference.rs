@@ -87,6 +87,33 @@ pub struct ModelOutput {
     pub dtype: TensorDType,
 }
 
+#[cfg(feature = "analytics")]
+pub(crate) fn named_outputs(
+    outputs: Vec<ModelOutput>,
+    tensor_name: &str,
+    row_nodes: &[usize],
+) -> Result<Vec<g2g_core::NamedTensor>, G2gError> {
+    let several = outputs.len() > 1;
+    outputs
+        .into_iter()
+        .enumerate()
+        .map(|(output_index, output)| {
+            Ok(g2g_core::NamedTensor {
+                name: if several {
+                    output_tensor_name(tensor_name, output_index)
+                } else {
+                    String::from(tensor_name)
+                },
+                dtype: output.dtype,
+                shape: TensorShape::from_slice(&output.dims).ok_or(G2gError::CapsMismatch)?,
+                layout: TensorLayout::Nchw,
+                data: output.data.into_vec(),
+                row_nodes: row_nodes.to_vec(),
+            })
+        })
+        .collect()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum InputEncoding {
     Rgba8,
@@ -441,26 +468,7 @@ impl<B: InferenceBackend> AsyncElement for Inference<B> {
                         // going out is the one that came in, carrying the model
                         // output for a post-processor downstream.
                         let mut frame = frame;
-                        let several = outputs.len() > 1;
-                        let produced = outputs
-                            .into_iter()
-                            .enumerate()
-                            .map(|(output_index, output)| {
-                                Ok(g2g_core::NamedTensor {
-                                    name: if several {
-                                        output_tensor_name(&self.tensor_name, output_index)
-                                    } else {
-                                        self.tensor_name.clone()
-                                    },
-                                    dtype: output.dtype,
-                                    shape: TensorShape::from_slice(&output.dims)
-                                        .ok_or(G2gError::CapsMismatch)?,
-                                    layout: TensorLayout::Nchw,
-                                    data: output.data.into_vec(),
-                                    row_nodes: Vec::new(),
-                                })
-                            })
-                            .collect::<Result<Vec<_>, G2gError>>()?;
+                        let produced = named_outputs(outputs, &self.tensor_name, &[])?;
                         // Add to whatever an earlier inference stage already put
                         // on this frame rather than displacing it.
                         crate::tensor_bytes::attach_tensors(&mut frame.meta, produced);

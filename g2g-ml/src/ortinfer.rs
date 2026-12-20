@@ -309,6 +309,13 @@ impl OrtBackend {
     fn device_ordinal(&self) -> i32 {
         self.device_id.unwrap_or(DEFAULT_DEVICE_ORDINAL)
     }
+
+    pub(crate) fn session(&self, path: &str) -> Result<Session, G2gError> {
+        let mut builder = self
+            .provider
+            .register(session_builder()?, self.device_ordinal())?;
+        builder.commit_from_file(path).map_err(ort_err)
+    }
 }
 
 /// # Example
@@ -330,11 +337,7 @@ impl InferenceBackend for OrtBackend {
     const PROPERTIES: &'static [PropertySpec] = ORT_INFER_PROPS;
 
     fn load(&self, path: &str) -> Result<OrtModel, G2gError> {
-        let mut builder = self
-            .provider
-            .register(session_builder()?, self.device_ordinal())?;
-        let session = builder.commit_from_file(path).map_err(ort_err)?;
-        let model = OrtModel::load(session)?;
+        let model = OrtModel::load(self.session(path)?)?;
         #[cfg(any(
             all(target_os = "linux", feature = "ort-cuda-wgpu"),
             all(any(target_os = "linux", windows), feature = "ort-hip"),
@@ -577,7 +580,7 @@ impl Inference<OrtBackend> {
     }
 }
 
-fn extract_outputs(
+pub(crate) fn extract_outputs(
     output_names: &[String],
     outputs: &SessionOutputs<'_>,
 ) -> Result<Vec<ModelOutput>, G2gError> {
@@ -826,7 +829,7 @@ impl OrtModel {
     }
 }
 
-const PROVIDER_PROP: PropertySpec = PropertySpec::new(
+pub(crate) const PROVIDER_PROP: PropertySpec = PropertySpec::new(
     "execution-provider",
     PropKind::Str,
     "execution provider to run the session on: cpu, or one the build includes \
@@ -835,7 +838,7 @@ const PROVIDER_PROP: PropertySpec = PropertySpec::new(
      experimental winmlcg the Windows ML package ships)",
 );
 
-const DEVICE_ID_PROP: PropertySpec = PropertySpec::new(
+pub(crate) const DEVICE_ID_PROP: PropertySpec = PropertySpec::new(
     "device-id",
     PropKind::Int,
     "GPU the provider runs on: the CUDA, HIP or DXGI adapter number for cuda, tensorrt, \
