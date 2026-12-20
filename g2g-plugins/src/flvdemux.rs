@@ -48,8 +48,9 @@ use g2g_core::{
 
 use crate::aacparse::{adts_from_asc, audio_specific_config_info, is_raw_aac_config};
 use crate::annexb::{
-    length_prefixed_nal_units, parse_avcc, prepend_param_sets, starts_with_param_set,
+    length_prefixed_nal_units, parse_avcc, parse_hvcc, prepend_param_sets, starts_with_param_set,
 };
+use crate::av1parse::{has_sequence_header, parse_av1c_config};
 use crate::avidemux::{is_pcm, pcm_alternatives};
 use crate::bereader::{take_be_u16, take_be_u32};
 use crate::demuxseek::{DemuxSeek, SharedSegment, TailRead};
@@ -83,6 +84,12 @@ pub enum FlvStream {
     Alaw,
     /// The G.711 mu-law audio track.
     Mulaw,
+    // the Enhanced RTMP `hvc1` video track
+    H265,
+    // the Enhanced RTMP `av01` video track
+    Av1,
+    // the Enhanced RTMP `vp09` video track
+    Vp9,
 }
 
 /// The video track's decoder config, parsed from the `avcC` side channel.
@@ -92,6 +99,25 @@ struct VideoInit {
     param_sets: Vec<Vec<u8>>,
     /// The AVCC NAL length-prefix width the `avcC` declares (1, 2, or 4 bytes).
     length_size: usize,
+}
+
+// the parameter sets a video track's decoder config record holds, `None` for a codec with none to put in band
+fn video_init(codec: FlvCodec, config: &[u8]) -> Option<VideoInit> {
+    let record = match codec {
+        FlvCodec::H264 => parse_avcc(config).ok()?,
+        FlvCodec::H265 => parse_hvcc(config).ok()?,
+        FlvCodec::Av1 => {
+            return Some(VideoInit {
+                param_sets: Vec::from([parse_av1c_config(config)?]),
+                length_size: 0,
+            })
+        }
+        _ => return None,
+    };
+    Some(VideoInit {
+        param_sets: record.parameter_sets,
+        length_size: record.nal_length_size,
+    })
 }
 
 /// Demuxes an FLV byte stream into one selected elementary stream.
@@ -159,14 +185,9 @@ impl StreamEmitter {
     /// Adopt newly-parsed sequence-header configs from the tag parser.
     fn sync_configs(&mut self, demux: &FlvDemuxer) {
         if self.video_init.is_none() {
-            if let Some(avcc) = demux.video_config() {
-                if let Ok(record) = parse_avcc(avcc) {
-                    self.video_init = Some(VideoInit {
-                        param_sets: record.parameter_sets,
-                        length_size: record.nal_length_size,
-                    });
-                }
-            }
+            self.video_init = demux
+                .video_config(self.track_id)
+                .and_then(|config| video_init(FlvDemux::selected_codec(self.stream), config));
         }
         if self.audio_asc.is_none() {
             self.audio_asc = demux.audio_config(self.track_id).map(|c| c.to_vec());
@@ -178,7 +199,7 @@ impl StreamEmitter {
     /// the elementary stream is what the g2g pipeline assumes: start-coded, with
     /// in-band SPS/PPS a decoder can initialize from. An empty result
     /// means malformed AVCC lengths.
-    fn video_annexb(&mut self, data: Vec<u8>) -> Vec<u8> {
+    fn video_annexb(&mut self, codec: VideoCodec, data: Vec<u8>) -> Vec<u8> {
         // FLV AVC packets are always length-prefixed: a 4-byte length of 256 to
         // 511 starts with `00 00 01`, so sniffing for a start code misreads them.
         let len_size = self.video_init.as_ref().map_or(4, |i| i.length_size);
@@ -192,13 +213,24 @@ impl StreamEmitter {
         }
         if self.need_param_sets {
             if let Some(init) = &self.video_init {
-                if !starts_with_param_set(&out, VideoCodec::H264) {
-                    out = prepend_param_sets(&out, &init.param_sets, VideoCodec::H264);
+                if !starts_with_param_set(&out, codec) {
+                    out = prepend_param_sets(&out, &init.param_sets, codec);
                 }
             }
             self.need_param_sets = false;
         }
         out
+    }
+
+    // the stream's AV1 OBUs, the config OBUs of the `av1C` leading them at the (re-)start
+    fn av1_obus(&mut self, data: Vec<u8>) -> Vec<u8> {
+        if !core::mem::take(&mut self.need_param_sets) || has_sequence_header(&data) {
+            return data;
+        }
+        match &self.video_init {
+            Some(init) => prepend_param_sets(&data, &init.param_sets, VideoCodec::Av1),
+            None => data,
+        }
     }
 
     // the caps refinement and payloads one unit of this stream becomes
@@ -211,13 +243,20 @@ impl StreamEmitter {
         };
         let mut emitted = EmittedUnit::default();
         let data = match unit.codec {
-            FlvCodec::H264 => {
-                let annexb = self.video_annexb(unit.data);
+            FlvCodec::H264 | FlvCodec::H265 => {
+                let codec = if unit.codec == FlvCodec::H264 {
+                    VideoCodec::H264
+                } else {
+                    VideoCodec::H265
+                };
+                let annexb = self.video_annexb(codec, unit.data);
                 if annexb.is_empty() {
                     return emitted; // malformed AVCC lengths: nothing decodable
                 }
                 annexb
             }
+            FlvCodec::Av1 => self.av1_obus(unit.data),
+            FlvCodec::Vp9 => unit.data,
             // Sorenson frames are already the codec's own bitstream, and VP6
             // frames keep their leading dimension byte for the decoder.
             FlvCodec::SorensonH263 | FlvCodec::Vp6 | FlvCodec::Vp6Alpha => unit.data,
@@ -411,6 +450,9 @@ impl FlvDemux {
             FlvStream::PcmS16Le => audio(AudioFormat::PcmS16Le),
             FlvStream::Alaw => audio(AudioFormat::Alaw),
             FlvStream::Mulaw => audio(AudioFormat::Mulaw),
+            FlvStream::H265 => video(VideoCodec::H265),
+            FlvStream::Av1 => video(VideoCodec::Av1),
+            FlvStream::Vp9 => video(VideoCodec::Vp9),
         }
     }
 
@@ -428,6 +470,9 @@ impl FlvDemux {
             FlvStream::PcmS16Le => FlvCodec::PcmS16Le,
             FlvStream::Alaw => FlvCodec::Alaw,
             FlvStream::Mulaw => FlvCodec::Mulaw,
+            FlvStream::H265 => FlvCodec::H265,
+            FlvStream::Av1 => FlvCodec::Av1,
+            FlvStream::Vp9 => FlvCodec::Vp9,
         }
     }
 
@@ -628,7 +673,7 @@ impl AsyncElement for FlvDemux {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FlvPort {
     pub stream: FlvStream,
-    // the Enhanced RTMP track of an audio stream, `LEGACY_AUDIO_TRACK` for video and legacy audio
+    // the Enhanced RTMP track, `LEGACY_AUDIO_TRACK` for legacy tags
     pub track_id: u8,
     // the channels and sample rate the probed legacy audio tags declare
     pub legacy_audio_layout: Option<(u8, u32)>,
@@ -889,7 +934,7 @@ impl MultiOutputElement for FlvDemuxN {
 static FLVDEMUX_PROPS: &[PropertySpec] = &[PropertySpec::new(
     "stream",
     PropKind::Str,
-    "elementary stream to emit: h264 | sorenson | vp6 | vp6a | aac | mp3 | speex | pcm-u8 | pcm-s16le | alaw | mulaw",
+    "elementary stream to emit: h264 | h265 | av1 | vp9 | sorenson | vp6 | vp6a | aac | mp3 | speex | pcm-u8 | pcm-s16le | alaw | mulaw",
 )];
 
 /// The stream each codec an FLV tag names is forwarded on, the inverse of
@@ -907,6 +952,9 @@ fn stream_of_codec(codec: FlvCodec) -> FlvStream {
         FlvCodec::PcmS16Le => FlvStream::PcmS16Le,
         FlvCodec::Alaw => FlvStream::Alaw,
         FlvCodec::Mulaw => FlvStream::Mulaw,
+        FlvCodec::H265 => FlvStream::H265,
+        FlvCodec::Av1 => FlvStream::Av1,
+        FlvCodec::Vp9 => FlvStream::Vp9,
     }
 }
 
@@ -937,6 +985,9 @@ fn flv_stream_from_str(s: &str) -> Option<FlvStream> {
         "pcm-s16le" => Some(FlvStream::PcmS16Le),
         "alaw" => Some(FlvStream::Alaw),
         "mulaw" => Some(FlvStream::Mulaw),
+        "h265" => Some(FlvStream::H265),
+        "av1" => Some(FlvStream::Av1),
+        "vp9" => Some(FlvStream::Vp9),
         _ => None,
     }
 }
@@ -955,14 +1006,20 @@ pub(crate) fn flv_stream_to_str(stream: FlvStream) -> &'static str {
         FlvStream::PcmS16Le => "pcm-s16le",
         FlvStream::Alaw => "alaw",
         FlvStream::Mulaw => "mulaw",
+        FlvStream::H265 => "h265",
+        FlvStream::Av1 => "av1",
+        FlvStream::Vp9 => "vp9",
     }
 }
 
 // H.264 first: the auto-plugger prefers the leading alternative, and it is the codec a
 // modern FLV carries
-const FLV_STREAMS: [FlvStream; 11] = [
+const FLV_STREAMS: [FlvStream; 14] = [
     FlvStream::H264,
     FlvStream::Aac,
+    FlvStream::H265,
+    FlvStream::Av1,
+    FlvStream::Vp9,
     FlvStream::SorensonH263,
     FlvStream::Vp6,
     FlvStream::Vp6Alpha,
@@ -1601,7 +1658,7 @@ mod tests {
 
         // An unsupported codec name is rejected, leaving the selection unchanged.
         assert_eq!(
-            d.set_property("stream", PropValue::Str("vp9".into())),
+            d.set_property("stream", PropValue::Str("theora".into())),
             Err(PropError::Value)
         );
         assert_eq!(d.stream(), FlvStream::Aac);

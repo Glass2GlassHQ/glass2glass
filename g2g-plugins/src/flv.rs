@@ -61,6 +61,17 @@ const G711_RATE_HZ: u32 = 8_000;
 const AUDIO_PACKET_SEQUENCE_START: u8 = 0;
 const AUDIO_PACKET_CODED_FRAMES: u8 = 1;
 const AUDIO_PACKET_MULTITRACK: u8 = 5;
+// Enhanced RTMP video: an ex-header tag's low nibble is one of these packet types
+const VIDEO_PACKET_SEQUENCE_START: u8 = 0;
+const VIDEO_PACKET_CODED_FRAMES: u8 = 1;
+// coded frames with no composition time offset, which is then zero
+const VIDEO_PACKET_CODED_FRAMES_X: u8 = 3;
+const VIDEO_PACKET_MULTITRACK: u8 = 6;
+// audio and video share the ModEx packet type, which prefixes another packet type with extra data
+const PACKET_MOD_EX: u8 = 7;
+const VIDEO_FRAME_KEY: u8 = 1;
+// a command frame carries one command byte and no video
+const VIDEO_FRAME_COMMAND: u8 = 5;
 const MULTITRACK_ONE_TRACK: u8 = 0;
 const MULTITRACK_MANY_TRACKS_MANY_CODECS: u8 = 2;
 const FOURCC_LEN: usize = 4;
@@ -95,15 +106,25 @@ pub enum FlvCodec {
     Alaw,
     /// G.711 mu-law (audio sound format 8), fixed at 8 kHz.
     Mulaw,
+    // Enhanced RTMP `hvc1`
+    H265,
+    // Enhanced RTMP `av01`
+    Av1,
+    // Enhanced RTMP `vp09`
+    Vp9,
 }
 
 impl FlvCodec {
     /// Which of FLV's two elementary streams this codec belongs to.
     pub fn track(self) -> FlvTrack {
         match self {
-            FlvCodec::SorensonH263 | FlvCodec::Vp6 | FlvCodec::Vp6Alpha | FlvCodec::H264 => {
-                FlvTrack::Video
-            }
+            FlvCodec::SorensonH263
+            | FlvCodec::Vp6
+            | FlvCodec::Vp6Alpha
+            | FlvCodec::H264
+            | FlvCodec::H265
+            | FlvCodec::Av1
+            | FlvCodec::Vp9 => FlvTrack::Video,
             FlvCodec::Mp3
             | FlvCodec::Aac
             | FlvCodec::Speex
@@ -129,6 +150,9 @@ impl FlvCodec {
             FlvCodec::PcmU8 | FlvCodec::PcmS16Le => SOUND_FORMAT_PCM_LE,
             FlvCodec::Alaw => SOUND_FORMAT_ALAW,
             FlvCodec::Mulaw => SOUND_FORMAT_MULAW,
+            FlvCodec::H265 | FlvCodec::Av1 | FlvCodec::Vp9 => {
+                unreachable!("Enhanced RTMP video codecs are named by fourcc, not a codec id")
+            }
         }
     }
 
@@ -140,6 +164,16 @@ impl FlvCodec {
             4 => Some(FlvCodec::Vp6),
             5 => Some(FlvCodec::Vp6Alpha),
             VIDEO_CODEC_AVC => Some(FlvCodec::H264),
+            _ => None,
+        }
+    }
+
+    fn from_video_fourcc(fourcc: &[u8]) -> Option<Self> {
+        match fourcc {
+            b"avc1" => Some(FlvCodec::H264),
+            b"hvc1" => Some(FlvCodec::H265),
+            b"av01" => Some(FlvCodec::Av1),
+            b"vp09" => Some(FlvCodec::Vp9),
             _ => None,
         }
     }
@@ -198,6 +232,9 @@ fn payload_offset(codec: FlvCodec) -> usize {
         | FlvCodec::PcmS16Le
         | FlvCodec::Alaw
         | FlvCodec::Mulaw => 0,
+        FlvCodec::H265 | FlvCodec::Av1 | FlvCodec::Vp9 => {
+            unreachable!("Enhanced RTMP video codecs never arrive in a legacy video tag")
+        }
     }
 }
 
@@ -384,7 +421,7 @@ pub struct FlvUnit {
     /// audio frame. Used by the demuxer seek path to snap to a decodable
     /// resume point.
     pub keyframe: bool,
-    // the Enhanced RTMP track id of an audio unit, `LEGACY_AUDIO_TRACK` for legacy tags and video
+    // the Enhanced RTMP track id, `LEGACY_AUDIO_TRACK` for legacy tags
     pub track_id: u8,
 }
 
@@ -415,9 +452,8 @@ pub struct FlvDemuxer {
     /// The first `onMetaData` script-tag body, kept so the element can parse its
     /// AMF0 metadata into tags. `None` until a script tag is seen.
     metadata: Option<Vec<u8>>,
-    /// The video sequence-header body (the `AVCDecoderConfigurationRecord`),
-    /// updated on every sequence-header tag so a mid-stream config change wins.
-    video_config: Option<Vec<u8>>,
+    // each video track's latest decoder config record (`avcC`, `hvcC` or `av1C`)
+    video_configs: BTreeMap<u8, Vec<u8>>,
     audio_configs: BTreeMap<u8, Vec<u8>>,
     /// Channels / sample rate the first audio tag's flags declared, for the
     /// codecs that carry no decoder config.
@@ -445,10 +481,9 @@ impl FlvDemuxer {
         self.metadata.as_deref()
     }
 
-    /// The video decoder config (the `AVCDecoderConfigurationRecord` from the
-    /// AVC sequence-header tag), once seen.
-    pub fn video_config(&self) -> Option<&[u8]> {
-        self.video_config.as_deref()
+    // the decoder config record of a video track's sequence start, once seen
+    pub fn video_config(&self, track_id: u8) -> Option<&[u8]> {
+        self.video_configs.get(&track_id).map(Vec::as_slice)
     }
 
     // the AAC `AudioSpecificConfig` of an audio track's sequence start, once seen
@@ -502,10 +537,28 @@ impl FlvDemuxer {
                 TAG_VIDEO
                     if body
                         .first()
-                        .is_some_and(|first| first & VIDEO_EX_HEADER != 0) => {}
+                        .is_some_and(|first| first & VIDEO_EX_HEADER != 0) =>
+                {
+                    for packet in ex_video_packets(body).unwrap_or_default() {
+                        let Some(composition_offset_ms) = packet.composition_offset_ms else {
+                            self.video_configs
+                                .insert(packet.track_id, packet.payload.to_vec());
+                            continue;
+                        };
+                        self.units.push(FlvUnit {
+                            codec: packet.codec,
+                            data: packet.payload.to_vec(),
+                            pts_ms: presentation_ms(timestamp, composition_offset_ms),
+                            dts_ms: timestamp,
+                            keyframe: packet.keyframe,
+                            track_id: packet.track_id,
+                        });
+                    }
+                }
                 TAG_VIDEO => {
                     if let Some(config) = video_sequence_header(body) {
-                        self.video_config = Some(config.to_vec());
+                        self.video_configs
+                            .insert(LEGACY_AUDIO_TRACK, config.to_vec());
                     } else if let Some(unit) = video_unit(timestamp, body) {
                         self.units.push(unit);
                     }
@@ -964,16 +1017,38 @@ fn legacy_audio_packet(first: u8, body: &[u8]) -> Option<AudioPacket<'_>> {
     })
 }
 
-// the packets after an ex-header audio tag's first byte, `None` when a track's fourcc, id or size is cut short
-fn ex_audio_packets(packet_type: u8, rest: &[u8]) -> Option<Vec<AudioPacket<'_>>> {
-    if packet_type != AUDIO_PACKET_MULTITRACK {
-        let (fourcc, payload) = rest.split_at_checked(FOURCC_LEN)?;
-        return Some(
-            ex_audio_packet(packet_type, fourcc, LEGACY_AUDIO_TRACK, payload)
-                .into_iter()
-                .collect(),
-        );
+// skips ModEx prefixes, returning the packet type they lead to and the bytes after them, `None` when cut short
+fn skip_mod_ex(mut packet_type: u8, mut rest: &[u8]) -> Option<(u8, &[u8])> {
+    while packet_type == PACKET_MOD_EX {
+        let (&size_minus_one, after) = rest.split_first()?;
+        let (size, after) = match size_minus_one {
+            // a 255 one-byte size means a two-byte size follows
+            u8::MAX => {
+                let (size, after) = after.split_at_checked(2)?;
+                (
+                    usize::from(u16::from_be_bytes([size[0], size[1]])) + 1,
+                    after,
+                )
+            }
+            size => (usize::from(size) + 1, after),
+        };
+        let (_, after) = after.split_at_checked(size)?;
+        let (&types, after) = after.split_first()?;
+        packet_type = types & 0x0F;
+        rest = after;
     }
+    Some((packet_type, rest))
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TrackPayload<'a> {
+    fourcc: &'a [u8],
+    track_id: u8,
+    payload: &'a [u8],
+}
+
+// the packet type and per-track payloads of an Enhanced RTMP multitrack body, `None` when a track's fourcc, id or size is cut short
+fn multitrack_payloads(rest: &[u8]) -> Option<(u8, Vec<TrackPayload<'_>>)> {
     let (&modes, mut rest) = rest.split_first()?;
     let (multitrack, packet_type) = (modes >> 4, modes & 0x0F);
     let shared_fourcc = if multitrack == MULTITRACK_MANY_TRACKS_MANY_CODECS {
@@ -983,7 +1058,7 @@ fn ex_audio_packets(packet_type: u8, rest: &[u8]) -> Option<Vec<AudioPacket<'_>>
         rest = after;
         Some(fourcc)
     };
-    let mut packets = Vec::new();
+    let mut tracks = Vec::new();
     while !rest.is_empty() {
         let fourcc = match shared_fourcc {
             Some(fourcc) => fourcc,
@@ -1003,9 +1078,105 @@ fn ex_audio_packets(packet_type: u8, rest: &[u8]) -> Option<Vec<AudioPacket<'_>>
             rest = after;
             payload
         };
-        packets.extend(ex_audio_packet(packet_type, fourcc, track_id, payload));
+        tracks.push(TrackPayload {
+            fourcc,
+            track_id,
+            payload,
+        });
+    }
+    Some((packet_type, tracks))
+}
+
+// the packet type and per-track payloads after an ex-header tag's first byte, the one track of a single-track tag being the legacy one
+fn ex_track_payloads(
+    packet_type: u8,
+    multitrack_packet_type: u8,
+    rest: &[u8],
+) -> Option<(u8, Vec<TrackPayload<'_>>)> {
+    let (packet_type, rest) = skip_mod_ex(packet_type, rest)?;
+    if packet_type == multitrack_packet_type {
+        return multitrack_payloads(rest);
+    }
+    let (fourcc, payload) = rest.split_at_checked(FOURCC_LEN)?;
+    let track = TrackPayload {
+        fourcc,
+        track_id: LEGACY_AUDIO_TRACK,
+        payload,
+    };
+    Some((packet_type, Vec::from([track])))
+}
+
+// the packets after an ex-header audio tag's first byte, `None` when a track is cut short
+fn ex_audio_packets(packet_type: u8, rest: &[u8]) -> Option<Vec<AudioPacket<'_>>> {
+    let (packet_type, tracks) = ex_track_payloads(packet_type, AUDIO_PACKET_MULTITRACK, rest)?;
+    Some(
+        tracks
+            .into_iter()
+            .filter_map(|track| {
+                ex_audio_packet(packet_type, track.fourcc, track.track_id, track.payload)
+            })
+            .collect(),
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct VideoPacket<'a> {
+    track_id: u8,
+    codec: FlvCodec,
+    keyframe: bool,
+    // `None` for a decoder config record rather than a frame
+    composition_offset_ms: Option<i32>,
+    payload: &'a [u8],
+}
+
+// the packets of an ex-header video tag, `None` when a track is cut short
+fn ex_video_packets(body: &[u8]) -> Option<Vec<VideoPacket<'_>>> {
+    let (&first, rest) = body.split_first()?;
+    let frame_type = (first >> 4) & 0x07;
+    let (packet_type, tracks) = ex_track_payloads(first & 0x0F, VIDEO_PACKET_MULTITRACK, rest)?;
+    if frame_type == VIDEO_FRAME_COMMAND {
+        return Some(Vec::new());
+    }
+    let mut packets = Vec::new();
+    for track in tracks {
+        let Some(codec) = FlvCodec::from_video_fourcc(track.fourcc) else {
+            continue;
+        };
+        let reorders = matches!(codec, FlvCodec::H264 | FlvCodec::H265);
+        let (composition_offset_ms, payload) = match packet_type {
+            VIDEO_PACKET_SEQUENCE_START => (None, track.payload),
+            VIDEO_PACKET_CODED_FRAMES if reorders => {
+                let offset = composition_offset(track.payload)?;
+                (Some(offset), track.payload.get(3..)?)
+            }
+            VIDEO_PACKET_CODED_FRAMES | VIDEO_PACKET_CODED_FRAMES_X => (Some(0), track.payload),
+            _ => continue,
+        };
+        packets.push(VideoPacket {
+            track_id: track.track_id,
+            codec,
+            keyframe: frame_type == VIDEO_FRAME_KEY,
+            composition_offset_ms,
+            payload,
+        });
     }
     Some(packets)
+}
+
+// a signed 24-bit composition time offset in milliseconds
+fn composition_offset(bytes: &[u8]) -> Option<i32> {
+    Some(
+        (i32::from(*bytes.first()?) << 16
+            | i32::from(*bytes.get(1)?) << 8
+            | i32::from(*bytes.get(2)?))
+            << 8
+            >> 8,
+    )
+}
+
+// a decode timestamp plus a composition offset, a negative result clamped to 0
+fn presentation_ms(timestamp: u32, composition_offset_ms: i32) -> u32 {
+    (i64::from(timestamp) + i64::from(composition_offset_ms)).clamp(0, i64::from(u32::MAX)) as u32
 }
 
 fn ex_audio_packet<'a>(
@@ -1102,11 +1273,7 @@ fn video_unit(timestamp: u32, body: &[u8]) -> Option<FlvUnit> {
     // offset gives the presentation time (negative clamps to 0). No other FLV
     // video codec reorders, so their pts is the tag timestamp.
     let pts_ms = if codec == FlvCodec::H264 {
-        let cts =
-            ((*body.get(2)? as i32) << 16 | (*body.get(3)? as i32) << 8 | *body.get(4)? as i32)
-                << 8
-                >> 8;
-        (timestamp as i64 + cts as i64).clamp(0, u32::MAX as i64) as u32
+        presentation_ms(timestamp, composition_offset(body.get(2..)?)?)
     } else {
         timestamp
     };
@@ -1220,7 +1387,42 @@ mod tests {
         let mut d = FlvDemuxer::new();
         d.push_data(&stream);
         assert!(d.take_units().is_empty());
-        assert_eq!(d.video_config(), None);
+        assert_eq!(d.video_config(LEGACY_AUDIO_TRACK), None);
+    }
+
+    #[test]
+    fn a_mod_ex_prefix_leads_to_the_coded_frame_after_it() {
+        // ex-header | keyframe | ModEx, two bytes of ModEx data, then type 0 | CodedFramesX
+        let mut body = vec![0x97, 0x01, 0xAA, 0xBB, VIDEO_PACKET_CODED_FRAMES_X];
+        body.extend_from_slice(b"hvc1");
+        body.extend_from_slice(&[0, 0, 0, 1, 0x26]);
+        let stream = flv_stream(&[tag(TAG_VIDEO, 40, &body)]);
+        let mut d = FlvDemuxer::new();
+        d.push_data(&stream);
+        let units = d.take_units();
+        assert_eq!(units.len(), 1);
+        assert_eq!(units[0].codec, FlvCodec::H265);
+        assert_eq!(units[0].data, [0, 0, 0, 1, 0x26]);
+        assert_eq!((units[0].pts_ms, units[0].dts_ms), (40, 40));
+        assert!(units[0].keyframe);
+    }
+
+    #[test]
+    fn truncated_enhanced_video_tags_are_skipped() {
+        let mut whole = vec![0x96, (MULTITRACK_MANY_TRACKS_MANY_CODECS << 4) | 1];
+        whole.extend_from_slice(b"hvc1");
+        whole.extend_from_slice(&[1, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0, 1]);
+        for len in 1..whole.len() {
+            let stream = flv_stream(&[tag(TAG_VIDEO, 0, &whole[..len])]);
+            let mut d = FlvDemuxer::new();
+            d.push_data(&stream);
+            assert!(d.take_units().is_empty(), "{len} bytes");
+        }
+        // a ModEx whose two-byte size runs past the tag
+        let stream = flv_stream(&[tag(TAG_VIDEO, 0, &[0x97, 0xFF, 0xFF, 0xFF])]);
+        let mut d = FlvDemuxer::new();
+        d.push_data(&stream);
+        assert!(d.take_units().is_empty());
     }
 
     #[test]
@@ -1522,7 +1724,7 @@ mod tests {
         let mut d = FlvDemuxer::new();
         d.push_data(&stream);
         assert_eq!(
-            d.video_config(),
+            d.video_config(LEGACY_AUDIO_TRACK),
             Some(&avcc[..]),
             "avcC retained as the side channel"
         );
@@ -1609,7 +1811,11 @@ mod tests {
         assert!(units[0].keyframe, "frame type 1 is a keyframe");
         assert!(!units[2].keyframe, "frame type 2 is an interframe");
         assert_eq!(units[3].track(), FlvTrack::Audio);
-        assert_eq!(d.video_config(), None, "VP6 has no sequence header");
+        assert_eq!(
+            d.video_config(LEGACY_AUDIO_TRACK),
+            None,
+            "VP6 has no sequence header"
+        );
         assert_eq!(
             d.audio_params(),
             Some((2, 44_100)),

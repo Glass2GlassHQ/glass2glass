@@ -60,6 +60,7 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 use crate::annexb::{length_prefixed_to_annexb, parse_avcc, parse_hvcc, prepend_param_sets};
+use crate::av1parse::parse_av1c_config;
 use crate::vulkanvideo::{
     extract_av1_sequence_header, extract_h264_parameter_sets, extract_h265_parameter_sets,
     to_std_av1_seq_header, to_std_h265_params, Av1DecodeSession, Av1DpbDecoder, Av1SequenceHeader,
@@ -616,24 +617,6 @@ fn nv12_to_i420(nv12: Nv12Frame) -> Vec<u8> {
     i420
 }
 
-/// Parse an `av1C` (AV1CodecConfigurationRecord) body into its config OBUs (the
-/// sequence header). Layout: [0] `marker` (1) + `version` (7, must be 1), [1..4]
-/// seq profile / level / tier / bit-depth / chroma flags, then the config OBUs to
-/// the end. AV1 samples are already OBU framed, so only the sequence header is
-/// needed for init and no per-sample reframing happens. `None` on a bad marker /
-/// version or empty config OBUs.
-fn parse_av1c_config(av1c: &[u8]) -> Option<Vec<u8>> {
-    let b0 = *av1c.first()?;
-    if (b0 >> 7) != 1 || (b0 & 0x7F) != 1 {
-        return None;
-    }
-    let obus = av1c.get(4..)?;
-    if obus.is_empty() {
-        return None;
-    }
-    Some(obus.to_vec())
-}
-
 /// Map an AV1 sequence header's color config to (range, coefficients). Matrix
 /// coefficients follow the AV1 / ISO 23091-2 codepoints; unspecified (2) is
 /// guessed as BT.709, matching what players (mpv/VLC) do.
@@ -675,25 +658,4 @@ fn av1_colorimetry(seq: &Av1SequenceHeader) -> (VideoColorRange, VideoMatrixCoef
         _ => VideoMatrixCoefficients::Bt709,
     };
     (range, coefficients)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use alloc::vec;
-
-    #[test]
-    fn parse_av1c_extracts_config_obus() {
-        let obus: &[u8] = &[0x0a, 0x0b, 0x0c];
-        let mut av1c = vec![0x81u8, 0x00, 0x00, 0x00]; // marker=1, version=1, 3 bytes
-        av1c.extend_from_slice(obus);
-        assert_eq!(parse_av1c_config(&av1c).as_deref(), Some(obus));
-
-        // Bad marker or version -> None.
-        let mut bad = av1c.clone();
-        bad[0] = 0x01; // marker = 0
-        assert!(parse_av1c_config(&bad).is_none());
-        bad[0] = 0x82; // version = 2
-        assert!(parse_av1c_config(&bad).is_none());
-    }
 }

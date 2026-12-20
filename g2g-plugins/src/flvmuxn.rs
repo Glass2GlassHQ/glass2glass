@@ -1125,7 +1125,7 @@ mod tests {
         let mut d = FlvDemuxer::new();
         d.push_data(&flv);
         assert_eq!(
-            d.video_config(),
+            d.video_config(LEGACY_AUDIO_TRACK),
             Some(&avcc_record(&[SPS, PPS])[..]),
             "the avcC sequence header rides ahead of the media tag"
         );

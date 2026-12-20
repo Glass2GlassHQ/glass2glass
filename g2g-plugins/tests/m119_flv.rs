@@ -128,7 +128,7 @@ async fn unknown_stream_name_is_rejected() {
     let reg = default_registry();
     let err = parse_launch(
         &reg,
-        "filesrc location=x.flv bytestream-format=flv ! flvdemux stream=vp9 ! fakesink",
+        "filesrc location=x.flv bytestream-format=flv ! flvdemux stream=theora ! fakesink",
     )
     .unwrap_err();
     assert!(

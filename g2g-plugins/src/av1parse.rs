@@ -1323,6 +1323,24 @@ pub fn fuzz_parse(data: &[u8]) {
     let _ = extract_seq_header(data);
 }
 
+/// Parse an `av1C` (AV1CodecConfigurationRecord) body into its config OBUs (the
+/// sequence header). Layout: [0] `marker` (1) + `version` (7, must be 1), [1..4]
+/// seq profile / level / tier / bit-depth / chroma flags, then the config OBUs to
+/// the end. AV1 samples are already OBU framed, so only the sequence header is
+/// needed for init and no per-sample reframing happens. `None` on a bad marker /
+/// version or empty config OBUs.
+pub(crate) fn parse_av1c_config(av1c: &[u8]) -> Option<Vec<u8>> {
+    let b0 = *av1c.first()?;
+    if (b0 >> 7) != 1 || (b0 & 0x7F) != 1 {
+        return None;
+    }
+    let obus = av1c.get(4..)?;
+    if obus.is_empty() {
+        return None;
+    }
+    Some(obus.to_vec())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2764,5 +2782,20 @@ mod tests {
         let mut empty_frame = obu(OBU_TEMPORAL_DELIMITER, &[]);
         empty_frame.extend(obu(OBU_FRAME, &[]));
         assert!(!av1_keyframe(&empty_frame));
+    }
+
+    #[test]
+    fn parse_av1c_extracts_config_obus() {
+        let obus: &[u8] = &[0x0a, 0x0b, 0x0c];
+        let mut av1c = vec![0x81u8, 0x00, 0x00, 0x00]; // marker=1, version=1, 3 bytes
+        av1c.extend_from_slice(obus);
+        assert_eq!(parse_av1c_config(&av1c).as_deref(), Some(obus));
+
+        // Bad marker or version -> None.
+        let mut bad = av1c.clone();
+        bad[0] = 0x01; // marker = 0
+        assert!(parse_av1c_config(&bad).is_none());
+        bad[0] = 0x82; // version = 2
+        assert!(parse_av1c_config(&bad).is_none());
     }
 }

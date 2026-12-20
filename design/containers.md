@@ -1609,7 +1609,7 @@ A second challenge after the answer fails the publish. Credentials come from
 `rtmpauth.rs` holds the exchange, and a test server in `rtmp.rs` checks the
 answers gst rtmp2sink and ffmpeg send.
 
-### Enhanced RTMP multitrack audio
+### Enhanced RTMP
 
 Enhanced RTMP v2 audio tags have sound format 9: the low nibble is a packet type,
 and a fourcc names the codec. Packet type 5 is multitrack. Its next byte gives the
@@ -1628,12 +1628,23 @@ and ffmpeg 8 both write. Muxers do not see pad names, only the parsed
 ids therefore run below the input count. The `flv-track-mode` pad property is not
 offered: the `audio` pad is always legacy.
 
+Enhanced RTMP video tags set the top bit of the first byte. The next three bits
+are the frame type, the low nibble a packet type, and a fourcc names the codec.
+`FlvDemuxer` reads `avc1`, `hvc1`, `av01` and `vp09`, in single-track tags and in
+multitrack tags (packet type 6, the same layout as audio), and skips ModEx
+prefixes (packet type 7, in audio tags too). It keeps each video track's decoder
+config record by track id. `flvdemux` leaves H.265 in Annex-B with the `hvcC`
+parameter sets in band, AV1 as OBUs with the `av1C` config OBUs leading the
+first frame, and VP9 frames as stored. `m2773_enhanced_flv_video_demux` decodes
+ffmpeg's single-track files and both tracks of a gst `eflvmux` file (legacy H.264
+plus multitrack `hvc1`) to ffmpeg's framemd5. The mux side writes no enhanced video.
+
 `FlvDemuxN` is the multi-output FLV demuxer. Each port is an `FlvStream` and a
 track id, and it shares the per-stream conversion (`StreamEmitter`) with
 `FlvDemux`, which reads track 0. `flvdemux name=d` with several refs builds it:
 behind `filesrc` the file is probed, video first and then audio by track id, so
 `d.audio_1` is the second audio track. Behind `rtmpsrc` each port takes the
-stream its consumer accepts, and an `audio_N` ref reads track N. The
+stream its consumer accepts, and an `audio_N` or `video_N` ref reads track N. The
 `DemuxCapsSelectHook` receives the pad requests for this.
 
 This is validated against ffmpeg 8.1 and gst 1.28 in both directions. A checked-in

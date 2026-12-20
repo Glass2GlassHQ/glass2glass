@@ -2473,7 +2473,7 @@ pub fn flv_decodebin_select(
     flv_select(location, every_stream).map(|(demux, caps)| (demux, uncropped_ports(caps)))
 }
 
-// behind `rtmpsrc` there is no file to probe: each port takes the stream its consumer accepts, an `audio_N` pad track N
+// behind `rtmpsrc` there is no file to probe: each port takes the stream its consumer accepts, an `audio_N` or `video_N` pad track N
 #[cfg(feature = "std")]
 pub fn flv_demux_caps_select(
     name: &str,
@@ -2489,7 +2489,7 @@ pub fn flv_demux_caps_select(
         .zip(pads)
         .map(|(accepted, pad)| {
             let track_id = match pad.kind {
-                PadKind::Audio => u8::try_from(pad.index).ok()?,
+                PadKind::Audio | PadKind::Video => u8::try_from(pad.index).ok()?,
                 _ => crate::flv::LEGACY_AUDIO_TRACK,
             };
             Some(FlvPort {

@@ -36,13 +36,20 @@ pub(crate) fn ffmpeg_frame_md5s(fixture: &str) -> FrameChecksums {
 }
 
 pub(crate) async fn decoded_i420_md5s(fixture: &str, frame_size: usize) -> Vec<String> {
-    let name = std::path::Path::new(fixture)
-        .file_name()
-        .expect("fixture file name")
-        .to_string_lossy();
-    let yuv = std::env::temp_dir().join(format!("g2g-{name}-{}.yuv", std::process::id()));
+    pipeline_i420_md5s(
+        &format!("filesrc location={fixture} ! decodebin"),
+        frame_size,
+    )
+    .await
+}
+
+// `decode` is a launch line up to the decoded video, which is then written as I420
+pub(crate) async fn pipeline_i420_md5s(decode: &str, frame_size: usize) -> Vec<String> {
+    static RUNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let run = RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let yuv = std::env::temp_dir().join(format!("g2g-framemd5-{}-{run}.yuv", std::process::id()));
     let line = format!(
-        "filesrc location={fixture} ! decodebin ! video/x-raw,format=I420 ! filesink location={}",
+        "{decode} ! video/x-raw,format=I420 ! filesink location={}",
         yuv.display()
     );
     let graph =
