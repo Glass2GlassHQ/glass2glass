@@ -11,7 +11,7 @@
 use alloc::vec::Vec;
 
 use g2g_core::meta::CropRectangle;
-use g2g_core::{Caps, ColorRange, Colorimetry, Dim, PixelAspect, VideoCodec};
+use g2g_core::{Caps, ColorRange, Colorimetry, Dim, G2gError, PixelAspect, VideoCodec};
 
 use crate::annexb::au_is_keyframe;
 // The Annex-B split / NAL-type / parameter-set / AVCC helpers moved to the
@@ -236,7 +236,9 @@ pub(crate) fn hvcc_record(param_sets: &[&[u8]]) -> Vec<u8> {
 /// payload and the Matroska `CodecPrivate` for `V_AV1`. Header fields come
 /// from the parsed sequence header; `seq_obu` (the whole sequence-header OBU)
 /// rides as `configOBUs` verbatim, so a player re-parses authoritative values.
-pub(crate) fn av1c_record(seq: &crate::av1parse::Av1SeqHeader, seq_obu: &[u8]) -> Vec<u8> {
+/// `None` when `seq_obu` is not a sequence header OBU that parses.
+pub(crate) fn av1c_record(seq_obu: &[u8]) -> Option<Vec<u8>> {
+    let (seq, _) = crate::av1parse::seq_header_obu(seq_obu)?;
     let mut p = Vec::with_capacity(4 + seq_obu.len());
     p.push(0x81); // marker(1)=1 | version(7)=1
     p.push((seq.profile << 5) | (seq.level & 0x1F));
@@ -251,7 +253,48 @@ pub(crate) fn av1c_record(seq: &crate::av1parse::Av1SeqHeader, seq_obu: &[u8]) -
     );
     p.push(0); // reserved + no initial_presentation_delay
     p.extend_from_slice(seq_obu);
-    p
+    Some(p)
+}
+
+pub(crate) const VPCC_RECORD_LEN: usize = 8;
+const VPCC_UNSPECIFIED: u8 = 2;
+const VPCC_CHROMA_420_COLOCATED: u8 = 1;
+const VPCC_CHROMA_422: u8 = 2;
+const VPCC_CHROMA_444: u8 = 3;
+// VP8 is always 8-bit 4:2:0, its colour unknown to the muxer
+pub(crate) const VP8_VPCC_RECORD: [u8; VPCC_RECORD_LEN] = [
+    0,
+    0,
+    (8 << 4) | (VPCC_CHROMA_420_COLOCATED << 1),
+    VPCC_UNSPECIFIED,
+    VPCC_UNSPECIFIED,
+    VPCC_UNSPECIFIED,
+    0,
+    0,
+];
+
+// VP9 4:4:0 has no vpcC chroma code
+pub(crate) fn vp9_vpcc_record(
+    color: crate::vp9parse::Vp9ColorConfig,
+) -> Result<[u8; VPCC_RECORD_LEN], G2gError> {
+    let chroma = match (color.subsampling_x, color.subsampling_y) {
+        (true, true) => VPCC_CHROMA_420_COLOCATED,
+        (true, false) => VPCC_CHROMA_422,
+        (false, false) => VPCC_CHROMA_444,
+        (false, true) => return Err(G2gError::CapsMismatch),
+    };
+    let matrix = crate::vp9parse::color_space_cicp(color.color_space)
+        .map_or(VPCC_UNSPECIFIED, |[_, _, matrix]| matrix);
+    Ok([
+        color.profile,
+        0,
+        (color.bit_depth << 4) | (chroma << 1) | u8::from(color.full_range),
+        VPCC_UNSPECIFIED,
+        VPCC_UNSPECIFIED,
+        matrix,
+        0,
+        0,
+    ])
 }
 
 // the boxes the AV2 draft requires in an av02 sample entry: av2C, pixi and colr
@@ -383,5 +426,31 @@ mod tests {
         assert_eq!(&b[..4], &11u32.to_be_bytes());
         assert_eq!(&b[4..8], b"mdat");
         assert_eq!(&b[8..], &[1, 2, 3]);
+    }
+
+    #[test]
+    fn vp9_vpcc_record_describes_a_10_bit_422_keyframe() {
+        let color = crate::vp9parse::Vp9ColorConfig {
+            profile: 3,
+            bit_depth: 10,
+            color_space: 5,
+            full_range: true,
+            subsampling_x: true,
+            subsampling_y: false,
+        };
+        let bt2020_matrix = 9;
+        assert_eq!(
+            vp9_vpcc_record(color),
+            Ok([
+                3,
+                0,
+                (10 << 4) | (VPCC_CHROMA_422 << 1) | 1,
+                2,
+                2,
+                bt2020_matrix,
+                0,
+                0
+            ])
+        );
     }
 }

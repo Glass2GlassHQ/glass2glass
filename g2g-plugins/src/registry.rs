@@ -1961,7 +1961,7 @@ pub fn default_registry() -> Registry {
         })
         .with_input_kinds(&[StreamType::Video, StreamType::Audio]),
     );
-    // gst 1.28's Enhanced RTMP muxer: `audio_N` is multitrack audio track N
+    // gst 1.28's Enhanced RTMP muxer: `audio_N` is audio track N and `video_N` video track N
     reg.register_muxer(
         MuxerFactory::new("eflvmux", |inputs| {
             Box::new(crate::flvmuxn::FlvMuxN::multitrack(inputs))

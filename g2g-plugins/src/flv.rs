@@ -70,6 +70,7 @@ const VIDEO_PACKET_MULTITRACK: u8 = 6;
 // audio and video share the ModEx packet type, which prefixes another packet type with extra data
 const PACKET_MOD_EX: u8 = 7;
 const VIDEO_FRAME_KEY: u8 = 1;
+const VIDEO_FRAME_INTER: u8 = 2;
 // a command frame carries one command byte and no video
 const VIDEO_FRAME_COMMAND: u8 = 5;
 const MULTITRACK_ONE_TRACK: u8 = 0;
@@ -174,6 +175,16 @@ impl FlvCodec {
             b"hvc1" => Some(FlvCodec::H265),
             b"av01" => Some(FlvCodec::Av1),
             b"vp09" => Some(FlvCodec::Vp9),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn video_fourcc(self) -> Option<&'static [u8; FOURCC_LEN]> {
+        match self {
+            FlvCodec::H264 => Some(b"avc1"),
+            FlvCodec::H265 => Some(b"hvc1"),
+            FlvCodec::Av1 => Some(b"av01"),
+            FlvCodec::Vp9 => Some(b"vp09"),
             _ => None,
         }
     }
@@ -636,6 +647,7 @@ pub struct FlvMuxer {
     /// First byte of every audio tag: sound format + rate / size / channel flags.
     audio_flags: u8,
     multitrack_audio: Vec<MultitrackAudio>,
+    enhanced_video: Vec<EnhancedVideo>,
     header_written: bool,
     // where the `onMetaData` duration's 8 bytes start in the output, known once the header is written
     duration_at: Option<u64>,
@@ -669,6 +681,7 @@ impl FlvMuxer {
             audio_config,
             audio_flags: audio.map_or(0, |codec| audio_tag_flags(codec, 2, 44_100)),
             multitrack_audio: Vec::new(),
+            enhanced_video: Vec::new(),
             header_written: false,
             duration_at: None,
         }
@@ -689,6 +702,18 @@ impl FlvMuxer {
             .audio_fourcc()
             .expect("multitrack audio is AAC or MP3");
         self.multitrack_audio.push(MultitrackAudio {
+            track_id,
+            fourcc,
+            config,
+        });
+    }
+
+    // an Enhanced RTMP video track: single-track tags as `LEGACY_AUDIO_TRACK`, one-track multitrack tags otherwise
+    pub fn add_enhanced_video(&mut self, track_id: u8, codec: FlvCodec, config: Vec<u8>) {
+        let fourcc = codec
+            .video_fourcc()
+            .expect("enhanced video is H.264, H.265, AV1 or VP9");
+        self.enhanced_video.push(EnhancedVideo {
             track_id,
             fourcc,
             config,
@@ -752,13 +777,36 @@ impl FlvMuxer {
         // The tag body: these codec header bytes, then the access unit.
         let mut body = alloc::vec![(frame_type << 4) | codec.tag_id()];
         if codec == FlvCodec::H264 {
-            // AVC packet type 1 (NALU), then the two's-complement 24-bit
-            // composition-time offset.
-            let cts = (cts_ms.clamp(-(1 << 23), (1 << 23) - 1) as u32) & 0x00FF_FFFF;
+            // AVC packet type 1 (NALU), then the composition-time offset
             body.push(0x01);
-            body.extend_from_slice(&[(cts >> 16) as u8, (cts >> 8) as u8, cts as u8]);
+            put_composition_offset(&mut body, cts_ms);
         }
         emit_tag(&mut out, TAG_VIDEO, dts_ms, &[&body, au]);
+        out
+    }
+
+    // one sample of an enhanced video track, as the MP4 muxer stores it
+    pub fn push_enhanced_video(
+        &mut self,
+        track_id: u8,
+        sample: &[u8],
+        dts_ms: u32,
+        cts_ms: i32,
+        keyframe: bool,
+    ) -> Vec<u8> {
+        let mut out = Vec::new();
+        self.write_header(&mut out, dts_ms);
+        let track = self
+            .enhanced_video
+            .iter()
+            .find(|track| track.track_id == track_id)
+            .expect("the track was added before its frames");
+        let mut prefix = track.tag_prefix(keyframe, VIDEO_PACKET_CODED_FRAMES);
+        // only the codecs that reorder frames carry a composition time offset
+        if matches!(track.fourcc, b"avc1" | b"hvc1") {
+            put_composition_offset(&mut prefix, cts_ms);
+        }
+        emit_tag(&mut out, TAG_VIDEO, dts_ms, &[&prefix, sample]);
         out
     }
 
@@ -805,7 +853,7 @@ impl FlvMuxer {
             return;
         }
         let mut flags = 0u8;
-        if self.video.is_some() {
+        if self.video.is_some() || !self.enhanced_video.is_empty() {
             flags |= FLV_FLAG_VIDEO;
         }
         if self.audio.is_some() || !self.multitrack_audio.is_empty() {
@@ -823,6 +871,9 @@ impl FlvMuxer {
         self.write_video_sequence_header(out, first_tag_ms);
         self.write_audio_sequence_header(out, first_tag_ms);
         for track in &self.multitrack_audio {
+            track.write_sequence_header(out, first_tag_ms);
+        }
+        for track in &self.enhanced_video {
             track.write_sequence_header(out, first_tag_ms);
         }
     }
@@ -849,11 +900,22 @@ impl FlvMuxer {
         }
     }
 
-    pub fn change_video_config(&mut self, config: Vec<u8>, dts_ms: u32) -> Vec<u8> {
-        self.video_config = config;
+    pub fn change_video_config(&mut self, track_id: u8, config: Vec<u8>, dts_ms: u32) -> Vec<u8> {
         let mut out = Vec::new();
+        let enhanced = self
+            .enhanced_video
+            .iter_mut()
+            .find(|track| track.track_id == track_id);
+        let Some(track) = enhanced else {
+            self.video_config = config;
+            if self.header_written {
+                self.write_video_sequence_header(&mut out, dts_ms);
+            }
+            return out;
+        };
+        track.config = config;
         if self.header_written {
-            self.write_video_sequence_header(&mut out, dts_ms);
+            track.write_sequence_header(&mut out, dts_ms);
         }
         out
     }
@@ -906,6 +968,49 @@ impl MultitrackAudio {
         prefix.push(self.track_id);
         prefix
     }
+}
+
+#[derive(Debug, Clone)]
+struct EnhancedVideo {
+    track_id: u8,
+    fourcc: &'static [u8; FOURCC_LEN],
+    // the `avcC`, `hvcC`, `av1C` or `vpcC` record
+    config: Vec<u8>,
+}
+
+impl EnhancedVideo {
+    fn write_sequence_header(&self, out: &mut Vec<u8>, timestamp_ms: u32) {
+        let prefix = self.tag_prefix(true, VIDEO_PACKET_SEQUENCE_START);
+        emit_tag(out, TAG_VIDEO, timestamp_ms, &[&prefix, &self.config]);
+    }
+
+    fn tag_prefix(&self, keyframe: bool, packet_type: u8) -> Vec<u8> {
+        let frame_type = if keyframe {
+            VIDEO_FRAME_KEY
+        } else {
+            VIDEO_FRAME_INTER
+        };
+        let first = VIDEO_EX_HEADER | (frame_type << 4);
+        let mut prefix = if self.track_id == LEGACY_AUDIO_TRACK {
+            alloc::vec![first | packet_type]
+        } else {
+            alloc::vec![
+                first | VIDEO_PACKET_MULTITRACK,
+                (MULTITRACK_ONE_TRACK << 4) | packet_type
+            ]
+        };
+        prefix.extend_from_slice(self.fourcc);
+        if self.track_id != LEGACY_AUDIO_TRACK {
+            prefix.push(self.track_id);
+        }
+        prefix
+    }
+}
+
+// a signed 24-bit composition time offset in milliseconds, clamped to its range
+fn put_composition_offset(out: &mut Vec<u8>, cts_ms: i32) {
+    let cts = (cts_ms.clamp(-(1 << 23), (1 << 23) - 1) as u32) & 0x00FF_FFFF;
+    out.extend_from_slice(&[(cts >> 16) as u8, (cts >> 8) as u8, cts as u8]);
 }
 
 // one tag whose body is `parts` in order, followed by its PreviousTagSize

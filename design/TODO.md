@@ -315,8 +315,7 @@ libraries installed.
 - **FLV:** Speex decode (no Speex encoder exists anywhere to build a validated
   decode vector, and gst's header-in-tag layout is rejected by libavcodec, so
   wiring a decoder would be an unvalidated claim).
-- **Enhanced RTMP:** enhanced video in `eflvmux` (H.265, AV1 and VP9 fourccs,
-  multitrack `video_N`), the Opus, FLAC and AC-3 audio fourccs, and `eflvmux`'s
+- **Enhanced RTMP:** the Opus, FLAC and AC-3 audio fourccs, and `eflvmux`'s
   `flv-track-mode` pad property.
 - **AV1 in MPEG-TS:** write the AOM spec's 'AV01' `registration_descriptor`
   instead of GStreamer's 'AV1G' once any demuxer reads the former (GStreamer's

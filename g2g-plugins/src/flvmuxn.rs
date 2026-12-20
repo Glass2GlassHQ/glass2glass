@@ -30,8 +30,10 @@
 //! muxer in `default_registry`, so any number of input links builds this element.
 //! Scope: FLV's one-video + one-audio model; a second pad of either kind is
 //! rejected, except under `eflvmux`, where each `audio_N` pad is Enhanced RTMP
-//! multitrack audio track N. The legacy Flash codecs have no sequence header, so
-//! their tracks are ready to write from the first access unit.
+//! multitrack audio track N and each `video_N` pad video track N. `eflvmux`
+//! also writes H.265, AV1 and VP9 (std builds only) as Enhanced RTMP video. The
+//! legacy Flash codecs have no sequence header, so their tracks are ready to
+//! write from the first access unit.
 
 use core::future::Future;
 use core::pin::Pin;
@@ -50,6 +52,8 @@ use g2g_core::{
 use crate::aacparse::{is_leading_aac_config, muxer_access_unit, muxer_audio_specific_config};
 use crate::annexb::{au_is_keyframe, avcc_record, avcc_sample, split_annexb};
 use crate::flv::{tag_flags_declare, FlvCodec, FlvMuxer, FlvTrack, LEGACY_AUDIO_TRACK};
+#[cfg(feature = "std")]
+use crate::fmp4mux::{av1c_record, hvcc_record, video_sample, vp9_vpcc_record};
 use crate::livemux::{wall_clock_ns, LiveMuxDeadline, LIVE_MUX_PROPS};
 use crate::mux::{
     audio_header_config, audio_track_params, every_track_header_ready, keyframe_codec_config,
@@ -65,7 +69,8 @@ use g2g_core::log::short_type_name;
 #[derive(Debug, Clone, PartialEq)]
 enum TrackInit {
     Video {
-        param_sets: Vec<Vec<u8>>,
+        // the `avcC`, `hvcC`, `av1C` or `vpcC` record the sequence header carries
+        record: Vec<u8>,
     },
     Audio {
         asc: Vec<u8>,
@@ -80,6 +85,32 @@ impl TrackInit {
             TrackInit::Audio { asc } => Some(asc),
             _ => None,
         }
+    }
+}
+
+// the video codec an Enhanced RTMP video fourcc names, `None` for the legacy Flash codecs
+fn fourcc_video_codec(codec: FlvCodec) -> Option<VideoCodec> {
+    match codec {
+        FlvCodec::H264 => Some(VideoCodec::H264),
+        FlvCodec::H265 => Some(VideoCodec::H265),
+        FlvCodec::Av1 => Some(VideoCodec::Av1),
+        FlvCodec::Vp9 => Some(VideoCodec::Vp9),
+        _ => None,
+    }
+}
+
+// an access unit as FLV stores it and whether it is a keyframe, `None` for the legacy Flash codecs
+fn stored_video_sample(codec: FlvCodec, au: &[u8]) -> Option<(Vec<u8>, bool)> {
+    match codec {
+        FlvCodec::H264 => Some((
+            avcc_sample(&split_annexb(au)),
+            au_is_keyframe(VideoCodec::H264, au),
+        )),
+        #[cfg(feature = "std")]
+        FlvCodec::H265 | FlvCodec::Av1 | FlvCodec::Vp9 => {
+            Some(video_sample(fourcc_video_codec(codec)?, au))
+        }
+        _ => None,
     }
 }
 
@@ -169,6 +200,12 @@ impl FlvMuxN {
         match caps {
             Caps::CompressedVideo { codec, .. } => match codec {
                 VideoCodec::H264 => Some(FlvCodec::H264),
+                #[cfg(feature = "std")]
+                VideoCodec::H265 => Some(FlvCodec::H265),
+                #[cfg(feature = "std")]
+                VideoCodec::Av1 => Some(FlvCodec::Av1),
+                #[cfg(feature = "std")]
+                VideoCodec::Vp9 => Some(FlvCodec::Vp9),
                 VideoCodec::SorensonH263 => Some(FlvCodec::SorensonH263),
                 VideoCodec::Vp6 { alpha: false } => Some(FlvCodec::Vp6),
                 VideoCodec::Vp6 { alpha: true } => Some(FlvCodec::Vp6Alpha),
@@ -191,16 +228,40 @@ impl FlvMuxN {
     // what the pad's sequence header waits for from its stream
     fn header_config(&self, input: usize) -> &'static str {
         match self.kinds[input] {
-            Some(FlvCodec::H264) => video_header_config(VideoCodec::H264),
             Some(FlvCodec::Aac) => audio_header_config(AudioFormat::Aac),
-            _ => CODEC_CONFIG,
+            Some(codec) => fourcc_video_codec(codec).map_or(CODEC_CONFIG, video_header_config),
+            None => CODEC_CONFIG,
         }
     }
 
     fn parse_init(&self, input: usize, au: &[u8]) -> Result<Option<TrackInit>, G2gError> {
         Ok(match self.kinds[input] {
-            Some(FlvCodec::H264) => keyframe_codec_config(VideoCodec::H264, au)
-                .map(|param_sets| TrackInit::Video { param_sets }),
+            Some(FlvCodec::H264) => keyframe_codec_config(VideoCodec::H264, au).map(|sets| {
+                let refs: Vec<&[u8]> = sets.iter().map(Vec::as_slice).collect();
+                TrackInit::Video {
+                    record: avcc_record(&refs),
+                }
+            }),
+            #[cfg(feature = "std")]
+            Some(FlvCodec::H265) => keyframe_codec_config(VideoCodec::H265, au).map(|sets| {
+                let refs: Vec<&[u8]> = sets.iter().map(Vec::as_slice).collect();
+                TrackInit::Video {
+                    record: hvcc_record(&refs),
+                }
+            }),
+            #[cfg(feature = "std")]
+            Some(FlvCodec::Av1) => crate::av1parse::seq_header_obu(au)
+                .and_then(|(_, obu)| av1c_record(obu))
+                .map(|record| TrackInit::Video { record }),
+            // VP9's vpcC describes the keyframe's colour config, so wait for one
+            #[cfg(feature = "std")]
+            Some(FlvCodec::Vp9) => match crate::vp9parse::keyframe_color_config(au) {
+                // FLV carries the whole `vpcC` box payload: version 1, no flags, the record, and no codec initialization data
+                Some(color) => Some(TrackInit::Video {
+                    record: [&[1, 0, 0, 0], &vp9_vpcc_record(color)?[..], &[0, 0]].concat(),
+                }),
+                None => None,
+            },
             Some(FlvCodec::Aac) => muxer_audio_specific_config(au, short_type_name::<Self>())?
                 .map(|asc| TrackInit::Audio { asc }),
             Some(_) => Some(TrackInit::None),
@@ -222,6 +283,15 @@ impl FlvMuxN {
         Ok(())
     }
 
+    // `eflvmux` puts `video` last and `video_N` before it, so a video input's track is the count of video inputs after it
+    fn video_track_id(&self, input: usize) -> Result<u8, G2gError> {
+        let later_video = self.kinds[input + 1..]
+            .iter()
+            .filter(|kind| kind.is_some_and(|kind| kind.track() == FlvTrack::Video))
+            .count();
+        u8::try_from(later_video).map_err(|_| G2gError::CapsMismatch)
+    }
+
     // the Enhanced RTMP track an audio pad writes
     fn audio_track_id(&self, input: usize) -> u8 {
         if self.multitrack {
@@ -238,6 +308,7 @@ impl FlvMuxN {
         let mut audio = None;
         let mut audio_config = Vec::new();
         let mut multitrack_audio = Vec::new();
+        let mut enhanced_video = Vec::new();
         // a pad that ended with no frames has no init and writes no track
         let written = self
             .kinds
@@ -247,11 +318,28 @@ impl FlvMuxN {
             .filter_map(|(input, (kind, init))| Some((input, (*kind)?, init.as_ref()?)));
         for (input, codec, init) in written {
             let config = init.asc().map(<[u8]>::to_vec).unwrap_or_default();
-            match init {
-                TrackInit::Video { param_sets } => {
-                    let refs: Vec<&[u8]> = param_sets.iter().map(|v| v.as_slice()).collect();
+            let video_track = match codec.track() {
+                FlvTrack::Video => Some(self.video_track_id(input)?),
+                FlvTrack::Audio => None,
+            };
+            if video_track.is_some_and(|track| track != LEGACY_AUDIO_TRACK)
+                && codec.video_fourcc().is_none()
+            {
+                g2g_error!(
+                    Target::category(short_type_name::<Self>()),
+                    "Enhanced RTMP video tracks 1 to 255 carry H.264, H.265, AV1 or VP9, not {codec:?}"
+                );
+                return Err(G2gError::CapsMismatch);
+            }
+            match (init, video_track) {
+                (TrackInit::Video { record }, Some(LEGACY_AUDIO_TRACK))
+                    if codec == FlvCodec::H264 =>
+                {
                     video = Some(codec);
-                    video_config = avcc_record(&refs);
+                    video_config = record.clone();
+                }
+                (TrackInit::Video { record }, Some(track)) => {
+                    enhanced_video.push((track, codec, record.clone()))
                 }
                 _ if codec.track() == FlvTrack::Video => video = Some(codec),
                 _ if self.audio_track_id(input) == LEGACY_AUDIO_TRACK => {
@@ -265,6 +353,9 @@ impl FlvMuxN {
             FlvMuxer::new_av(video, video_config, audio, audio_config).with_tags(self.tags.clone());
         for (track_id, codec, config) in multitrack_audio {
             mux.add_multitrack_audio(track_id, codec, config);
+        }
+        for (track_id, codec, config) in enhanced_video {
+            mux.add_enhanced_video(track_id, codec, config);
         }
         if let Some((channels, sample_rate)) = self.audio_params {
             // an MP3 tag's flags declare the rate and channel count
@@ -309,29 +400,34 @@ impl FlvMuxN {
             .timing
             .pts()
             .map_or(self.last_tag_ms, |pts_ns| (pts_ns / 1_000_000) as u32);
-        let track_id = self.audio_track_id(input);
+        let codec = self.kinds[input].ok_or(G2gError::NotConfigured)?;
+        let track_id = match codec.track() {
+            FlvTrack::Video => self.video_track_id(input)?,
+            FlvTrack::Audio => self.audio_track_id(input),
+        };
         let mux = self.mux.as_mut().ok_or(G2gError::NotConfigured)?;
         let mut bytes = Vec::new();
         if let Some(init) = self.config_changes.take_starting_at_next_written(input) {
             bytes = match &init {
-                TrackInit::Video { param_sets } => {
-                    let refs: Vec<&[u8]> = param_sets.iter().map(Vec::as_slice).collect();
-                    mux.change_video_config(avcc_record(&refs), dts_ms)
+                TrackInit::Video { record } => {
+                    mux.change_video_config(track_id, record.clone(), dts_ms)
                 }
                 TrackInit::Audio { asc } => mux.change_audio_config(track_id, asc.clone(), pts_ms),
                 TrackInit::None => Vec::new(),
             };
             self.inits[input] = Some(init);
         }
-        let media = match self.kinds[input] {
-            Some(FlvCodec::H264) => {
-                let nalus = split_annexb(slice);
-                let keyframe = au_is_keyframe(VideoCodec::H264, slice);
-                mux.push_video(&avcc_sample(&nalus), dts_ms, cts_ms, keyframe)
+        let media = match stored_video_sample(codec, slice) {
+            Some((sample, keyframe)) => {
+                if codec == FlvCodec::H264 && track_id == LEGACY_AUDIO_TRACK {
+                    mux.push_video(&sample, dts_ms, cts_ms, keyframe)
+                } else {
+                    mux.push_enhanced_video(track_id, &sample, dts_ms, cts_ms, keyframe)
+                }
             }
             // The legacy Flash video codecs go into a tag as they arrive, their
             // keyframe flag coming from the producer rather than the bitstream.
-            Some(c) if c.track() == FlvTrack::Video => {
+            None if codec.track() == FlvTrack::Video => {
                 mux.push_video(slice, dts_ms, cts_ms, frame.timing.keyframe)
             }
             // AAC access units are raw frames once any ADTS header is stripped;
@@ -485,10 +581,10 @@ impl MultiInputElement for FlvMuxN {
         ordinal: usize,
     ) -> Option<usize> {
         use g2g_core::runtime::PadKind;
-        // `eflvmux` reads the track id from an audio pad's name and puts video last
+        // `eflvmux` reads the track id from an audio pad's name, and puts `video` last with `video_N` N inputs before it
         let input = match (self.multitrack, req.kind) {
             (true, PadKind::Audio) => req.index,
-            (true, PadKind::Video) => self.inputs - 1,
+            (true, PadKind::Video) => self.inputs.checked_sub(1 + req.index)?,
             _ => ordinal,
         };
         (input < self.inputs).then_some(input)
@@ -526,12 +622,18 @@ impl MultiInputElement for FlvMuxN {
                 .enumerate()
                 .any(|(i, k)| i != input && k.is_some_and(|k| k.track() == track))
         };
-        let single_track = kind.track() == FlvTrack::Video || !self.multitrack;
-        if single_track && duplicates_a_track(kind.track()) {
+        if !self.multitrack && duplicates_a_track(kind.track()) {
             return Err(refused_input_because(
                 short_type_name::<Self>(),
                 absolute_caps,
                 "FLV holds one video and one audio track",
+            ));
+        }
+        if !self.multitrack && matches!(kind, FlvCodec::H265 | FlvCodec::Av1 | FlvCodec::Vp9) {
+            return Err(refused_input_because(
+                short_type_name::<Self>(),
+                absolute_caps,
+                "legacy FLV has no H.265, AV1 or VP9, which eflvmux writes",
             ));
         }
         let multitrack_audio = kind.track() == FlvTrack::Audio

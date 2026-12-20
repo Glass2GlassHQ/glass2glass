@@ -836,9 +836,7 @@ fn track_config(init: &TrackInit, subtitle_format: TextFormat) -> MkvTrackConfig
                 // succeeded at capture, so the re-parse here cannot fail.
                 VideoCodec::Av1 => {
                     let obu = refs.first().copied().unwrap_or(&[]);
-                    let record = crate::av1parse::seq_header_obu(obu)
-                        .map(|(seq, _)| crate::fmp4mux::av1c_record(&seq, obu))
-                        .unwrap_or_default();
+                    let record = crate::fmp4mux::av1c_record(obu).unwrap_or_default();
                     (MkvCodec::Av1, record)
                 }
                 VideoCodec::Av2 => (

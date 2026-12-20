@@ -61,7 +61,7 @@ use crate::cea::{build_cdp, parse_cc_data, CcTriple};
 use crate::fmp4::{MPEG1_AUDIO_OBJECT_TYPE, MPEG4_VISUAL_OBJECT_TYPE};
 use crate::fmp4mux::{
     av1c_record, av2_config_boxes, h26x_sample_config, video_sample, visual_sample_entry,
-    VideoGeometry,
+    vp9_vpcc_record, VideoGeometry, VP8_VPCC_RECORD, VPCC_RECORD_LEN,
 };
 use crate::livemux::{wall_clock_ns, LiveMuxDeadline, LIVE_MUX_LATENCY_PROPERTY};
 use crate::mp4audiosink::{esds, AAC_OBJECT_TYPE, AUDIO_STREAM_TYPE, VISUAL_STREAM_TYPE};
@@ -2001,9 +2001,7 @@ fn trak_media(init: &TrackInit, clean_aperture: Option<CropRectangle>) -> TrakMe
                     // The captured init is the sequence-header OBU (see
                     // `capture_init`); its parse succeeded at capture.
                     let obu: &[u8] = param_sets.first().map(|v| v.as_slice()).unwrap_or(&[]);
-                    let record = crate::av1parse::seq_header_obu(obu)
-                        .map(|(seq, _)| av1c_record(&seq, obu))
-                        .unwrap_or_default();
+                    let record = av1c_record(obu).unwrap_or_default();
                     (b"av01", mp4_box(b"av1C", &record))
                 }
                 VideoCodec::Av2 => {
@@ -2224,47 +2222,6 @@ fn caption_media_header() -> Vec<u8> {
 
 // vpcC v1: profile, level, bitDepth(4) chromaSubsampling(3) videoFullRangeFlag(1),
 // colour primaries, transfer, matrix, then a 2-byte codecInitializationDataSize of 0
-const VPCC_RECORD_LEN: usize = 8;
-const VPCC_UNSPECIFIED: u8 = 2;
-const VPCC_CHROMA_420_COLOCATED: u8 = 1;
-const VPCC_CHROMA_422: u8 = 2;
-const VPCC_CHROMA_444: u8 = 3;
-// VP8 is always 8-bit 4:2:0, its colour unknown to the muxer
-const VP8_VPCC_RECORD: [u8; VPCC_RECORD_LEN] = [
-    0,
-    0,
-    (8 << 4) | (VPCC_CHROMA_420_COLOCATED << 1),
-    VPCC_UNSPECIFIED,
-    VPCC_UNSPECIFIED,
-    VPCC_UNSPECIFIED,
-    0,
-    0,
-];
-
-// VP9 4:4:0 has no vpcC chroma code
-fn vp9_vpcc_record(
-    color: crate::vp9parse::Vp9ColorConfig,
-) -> Result<[u8; VPCC_RECORD_LEN], G2gError> {
-    let chroma = match (color.subsampling_x, color.subsampling_y) {
-        (true, true) => VPCC_CHROMA_420_COLOCATED,
-        (true, false) => VPCC_CHROMA_422,
-        (false, false) => VPCC_CHROMA_444,
-        (false, true) => return Err(G2gError::CapsMismatch),
-    };
-    let matrix = crate::vp9parse::color_space_cicp(color.color_space)
-        .map_or(VPCC_UNSPECIFIED, |[_, _, matrix]| matrix);
-    Ok([
-        color.profile,
-        0,
-        (color.bit_depth << 4) | (chroma << 1) | u8::from(color.full_range),
-        VPCC_UNSPECIFIED,
-        VPCC_UNSPECIFIED,
-        matrix,
-        0,
-        0,
-    ])
-}
-
 /// The `dOps` OpusSpecificBox (RFC 8316): the Opus init data in an MP4 audio
 /// sample entry. Fields are big-endian (unlike the little-endian Ogg/WebM
 /// `OpusHead`). Built from the stream's own `OpusHead` when one arrived in band,
@@ -2968,32 +2925,6 @@ mod tests {
             u32::from_be_bytes(moov[elst + 16..elst + 20].try_into().unwrap()),
             666,
             "the elst follows the header"
-        );
-    }
-
-    #[test]
-    fn vp9_vpcc_record_describes_a_10_bit_422_keyframe() {
-        let color = crate::vp9parse::Vp9ColorConfig {
-            profile: 3,
-            bit_depth: 10,
-            color_space: 5,
-            full_range: true,
-            subsampling_x: true,
-            subsampling_y: false,
-        };
-        let bt2020_matrix = 9;
-        assert_eq!(
-            vp9_vpcc_record(color),
-            Ok([
-                3,
-                0,
-                (10 << 4) | (VPCC_CHROMA_422 << 1) | 1,
-                2,
-                2,
-                bt2020_matrix,
-                0,
-                0
-            ])
         );
     }
 

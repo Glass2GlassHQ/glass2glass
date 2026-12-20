@@ -1637,7 +1637,21 @@ config record by track id. `flvdemux` leaves H.265 in Annex-B with the `hvcC`
 parameter sets in band, AV1 as OBUs with the `av1C` config OBUs leading the
 first frame, and VP9 frames as stored. `m2773_enhanced_flv_video_demux` decodes
 ffmpeg's single-track files and both tracks of a gst `eflvmux` file (legacy H.264
-plus multitrack `hvc1`) to ffmpeg's framemd5. The mux side writes no enhanced video.
+plus multitrack `hvc1`) to ffmpeg's framemd5.
+
+`eflvmux` writes H.265, AV1 and VP9 on its `video` pad as single-track ex-header
+tags, the layout ffmpeg writes (gst writes H.265 there as legacy codec id 12,
+which is not Enhanced RTMP). A `video_N` pad writes one-track multitrack tags as
+track N, H.264 as `avc1`, the layout gst writes. `video` is the last input and
+`video_N` sits N inputs before it, so a video input's track id is the number of
+video inputs after it. The sequence start carries the `avcC`, `hvcC` or `av1C`
+record, or for VP9 the whole `vpcC` box payload, and samples are stored as MP4
+stores them (`fmp4mux::video_sample`). These codecs need std, because the record
+and sample helpers live in the std-gated MP4 muxer modules. `flvmux` refuses them,
+as gst's `flvmux` does. `m2774_eflvmux_enhanced_video` remuxes the fixtures
+through `eflvmux` and checks ffmpeg's decode against their framemd5, and gst's
+decode of a multitrack `hvc1` track. gst's `flvdemux` reads no AV1 or VP9 FLV,
+ffmpeg's own included.
 
 `FlvDemuxN` is the multi-output FLV demuxer. Each port is an `FlvStream` and a
 track id, and it shares the per-stream conversion (`StreamEmitter`) with
