@@ -96,6 +96,32 @@ go next to the executable, as the
 [validation recipe](https://github.com/Glass2GlassHQ/glass2glass/blob/master/docs/validation.md#ml-inference)
 shows.
 
+### Read text with CRAFT and PP-OCR
+
+`tools/ocr-fixture.sh` fetches a CRAFT text detector and the PP-OCRv5 English
+recogniser into `g2g-ml/tests/fixtures/ocr`. The detector finds each word,
+`videotensorpreproc` crops every word box into one batch, and the recogniser
+reads them all in one run. Each string is attached to the box it came from, and
+the overlay writes it above that box.
+
+```sh
+cd g2g-ml/tests/fixtures/ocr
+cargo run --release -p g2g-ml --example ml_launch \
+  --features ml-launch,ort,g2g-plugins/png -- \
+  'filesrc location=sign.png ! pngdec ! videoconvert ! video/x-raw,format=RGBA
+    ! videotensorpreproc width=640 height=352 mean="0.485,0.456,0.406"
+        std="0.229,0.224,0.225" tensor-name=craft-input
+    ! orttensorinfer model=craft.onnx input-tensor=craft-input tensor-name=craft
+    ! crafttensordec tensor-name=craft.0
+    ! videotensorpreproc label=0 width=320 height=48 keep-aspect=true
+        mean=0.5 std=0.5 tensor-name=crops
+    ! orttensorinfer model=rec.onnx input-tensor=crops tensor-name=ctc
+    ! ctctexttensordec dictionary-file=dict.txt implicit-space=true tensor-name=ctc
+    ! analyticsoverlay show-score=true ! videoconvert ! pngenc ! filesink location=out.png'
+```
+
+Replace `sign.png` with any picture.
+
 ## Remote desktop
 
 `g2g-desktop` is a native remote desktop host and client for Linux and Windows.

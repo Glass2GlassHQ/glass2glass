@@ -59,8 +59,8 @@ use g2g_core::meta::PlaneLayout;
 use g2g_core::{
     AnalyticsMeta, AnalyticsNode, AsyncElement, BBox, Caps, CapsConstraint, CapsSet,
     Classification, Colorimetry, ConfigureOutcome, Dim, ElementMetadata, G2gError, Keypoint,
-    MemoryDomain, ObjectDetection, OutputSink, PipelinePacket, PropError, PropKind, PropValue,
-    PropertySpec, RawVideoFormat, RelationKind, Roi, Segmentation,
+    MemoryDomain, ObjectDetection, OrientedDetection, OutputSink, PipelinePacket, PropError,
+    PropKind, PropValue, PropertySpec, RawVideoFormat, RelationKind, Roi, Segmentation,
 };
 
 use crate::bitmapfont::{glyph, GLYPH_ADVANCE, GLYPH_HEIGHT};
@@ -183,6 +183,55 @@ struct Trail {
 pub(crate) struct PaintedDetection {
     pub detection: ObjectDetection,
     pub track_id: Option<u64>,
+    pub turned: Option<OrientedDetection>,
+    pub recognized_text: Option<String>,
+}
+
+impl PaintedDetection {
+    // canvas pixels, the box turned about its centre with its width and height scaled by the canvas
+    pub(crate) fn turned_corners(&self, width: u32, height: u32) -> Option<[(f32, f32); 4]> {
+        let turned = self.turned?;
+        let (width, height) = (width as f32, height as f32);
+        let (centre_x, centre_y) = (turned.cx * width, turned.cy * height);
+        let (half_width, half_height) = (turned.w * width / 2.0, turned.h * height / 2.0);
+        let turns = turned.angle_radians / core::f32::consts::TAU;
+        let (sin, cos) = (
+            crate::mathf::sin_turns(turns),
+            crate::mathf::cos_turns(turns),
+        );
+        Some(
+            [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)].map(|(along, across)| {
+                let (x, y) = (along * half_width, across * half_height);
+                (centre_x + x * cos - y * sin, centre_y + x * sin + y * cos)
+            }),
+        )
+    }
+
+    pub(crate) fn caption_box(&self, width: u32, height: u32) -> BBox {
+        let Some(corners) = self.turned_corners(width, height) else {
+            return self.detection.bbox;
+        };
+        let (width, height) = (width as f32, height as f32);
+        let left = corners.iter().map(|c| c.0).fold(f32::MAX, f32::min);
+        let right = corners.iter().map(|c| c.0).fold(f32::MIN, f32::max);
+        let top = corners.iter().map(|c| c.1).fold(f32::MAX, f32::min);
+        let bottom = corners.iter().map(|c| c.1).fold(f32::MIN, f32::max);
+        BBox {
+            x: left / width,
+            y: top / height,
+            w: (right - left) / width,
+            h: (bottom - top) / height,
+        }
+    }
+
+    pub(crate) fn caption(&self, parts: &CaptionParts, name: Option<&str>) -> Option<String> {
+        let described = parts.text(name, self.track_id, self.detection.confidence);
+        match (&self.recognized_text, described) {
+            (Some(text), Some(described)) => Some(format!("{text} {described}")),
+            (Some(text), None) => Some(text.clone()),
+            (None, described) => described,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -261,21 +310,44 @@ impl AnalyticsShapes {
             ..Default::default()
         };
         let mut slot_of_node: Vec<Option<u32>> = alloc::vec![None; meta.nodes.len()];
+        let mut painted_of_node: Vec<Option<usize>> = alloc::vec![None; meta.nodes.len()];
         for (index, node) in meta.nodes.iter().enumerate() {
-            match node {
-                AnalyticsNode::Detection(detection) => shapes.detections.push(PaintedDetection {
-                    detection: *detection,
-                    track_id: meta.tracking_id(index),
-                }),
-                AnalyticsNode::Pose(pose) => {
-                    shapes.detections.push(PaintedDetection {
-                        detection: ObjectDetection {
-                            bbox: pose.bbox,
-                            label: pose.label,
-                            confidence: pose.confidence,
+            let painted = match node {
+                AnalyticsNode::Detection(detection) => Some((*detection, None)),
+                AnalyticsNode::OrientedDetection(turned) => Some((
+                    ObjectDetection {
+                        bbox: BBox {
+                            x: turned.cx - turned.w / 2.0,
+                            y: turned.cy - turned.h / 2.0,
+                            w: turned.w,
+                            h: turned.h,
                         },
-                        track_id: meta.tracking_id(index),
-                    });
+                        label: turned.label,
+                        confidence: turned.confidence,
+                    },
+                    Some(*turned),
+                )),
+                AnalyticsNode::Pose(pose) => Some((
+                    ObjectDetection {
+                        bbox: pose.bbox,
+                        label: pose.label,
+                        confidence: pose.confidence,
+                    },
+                    None,
+                )),
+                _ => None,
+            };
+            if let Some((detection, turned)) = painted {
+                painted_of_node[index] = Some(shapes.detections.len());
+                shapes.detections.push(PaintedDetection {
+                    detection,
+                    track_id: meta.tracking_id(index),
+                    turned,
+                    recognized_text: None,
+                });
+            }
+            match node {
+                AnalyticsNode::Pose(pose) => {
                     shapes.poses.push(PaintedPose {
                         keypoints: pose.keypoints.clone(),
                         label: pose.label,
@@ -298,6 +370,24 @@ impl AnalyticsShapes {
                     });
                 }
                 _ => {}
+            }
+        }
+        for relation in &meta.relations {
+            let Some(AnalyticsNode::RecognizedText(text)) = meta.nodes.get(relation.to) else {
+                continue;
+            };
+            let container = painted_of_node.get(relation.from).copied().flatten();
+            let Some(painted) = container.filter(|_| relation.kind == RelationKind::Contains)
+            else {
+                continue;
+            };
+            let recognized = &mut shapes.detections[painted].recognized_text;
+            match recognized {
+                Some(earlier) => {
+                    earlier.push(' ');
+                    earlier.push_str(&text.text);
+                }
+                None => *recognized = Some(text.text.clone()),
             }
         }
         // A second pass, because a containment relation may name a segmentation
@@ -642,13 +732,14 @@ impl AnalyticsOverlay {
         }
         for painted in &shapes.detections {
             let color = palette_color(painted.detection.label);
-            self.outline(buf, painted.detection.bbox, color, false);
+            match painted.turned_corners(self.width, self.height) {
+                Some(corners) => self.outline_turned(buf, corners, color),
+                None => self.outline(buf, painted.detection.bbox, color, false),
+            }
             let name = shapes.class_name(painted.detection.label);
-            let caption = self
-                .caption
-                .text(name, painted.track_id, painted.detection.confidence);
-            if let Some(text) = caption {
-                self.draw_caption(buf, painted.detection.bbox, &text, color);
+            if let Some(text) = painted.caption(&self.caption, name) {
+                let anchor = painted.caption_box(self.width, self.height);
+                self.draw_caption(buf, anchor, &text, color);
             }
         }
         if let Some((text, label)) = shapes.frame_caption(&self.caption) {
@@ -822,6 +913,15 @@ impl AnalyticsOverlay {
 
     /// Stroke the outline of a normalized box, `dashed` for an ROI so it reads
     /// apart from a detection box.
+    fn outline_turned(&self, buf: &mut [u8], corners: [(f32, f32); 4], color: [u8; 4]) {
+        let half = self.thickness as i32 / 2;
+        let pixel = |(x, y): (f32, f32)| ((x + 0.5) as i32, (y + 0.5) as i32);
+        for (index, corner) in corners.iter().enumerate() {
+            let next = corners[(index + 1) % corners.len()];
+            self.segment(buf, pixel(*corner), pixel(next), half, color, 255);
+        }
+    }
+
     fn outline(&self, buf: &mut [u8], bbox: BBox, color: [u8; 4], dashed: bool) {
         let w = self.width as i32;
         let h = self.height as i32;
@@ -1360,6 +1460,57 @@ mod tests {
                 painted.detection.confidence
             ),
             Some(String::from("0.90"))
+        );
+    }
+
+    #[test]
+    fn recognized_text_leads_the_caption_of_the_box_containing_it() {
+        let mut meta = AnalyticsMeta::new();
+        meta.add_detection(det(0.0, 0.0, 0.5, 0.5, 0));
+        let sign = meta.add_detection(det(0.5, 0.5, 0.5, 0.5, 0));
+        let text = meta.push(AnalyticsNode::RecognizedText(g2g_core::RecognizedText {
+            text: String::from("EXIT"),
+            confidence: 0.8,
+        }));
+        meta.relate(sign, text, RelationKind::Contains);
+        let shapes = AnalyticsShapes::collect(&meta);
+        let ov = overlay(64, 64, 1).with_score(true);
+        assert_eq!(
+            shapes.detections[0].caption(&ov.caption, None),
+            Some(String::from("0.90"))
+        );
+        assert_eq!(
+            shapes.detections[1].caption(&ov.caption, None),
+            Some(String::from("EXIT 0.90"))
+        );
+    }
+
+    #[test]
+    fn render_outlines_a_turned_box_along_its_edges() {
+        // a 12 x 2 pixel box turned a quarter turn about the centre of a 16 x 16 canvas
+        let mut meta = AnalyticsMeta::new();
+        meta.push(AnalyticsNode::OrientedDetection(OrientedDetection {
+            cx: 0.5,
+            cy: 0.5,
+            w: 0.75,
+            h: 0.125,
+            angle_radians: core::f32::consts::FRAC_PI_2,
+            label: 0,
+            confidence: 0.9,
+        }));
+        let mut buf = solid(16, 16, [0, 0, 0, 255]);
+        overlay(16, 16, 1).render(&mut buf, &AnalyticsShapes::collect(&meta));
+        let red = palette_color(0);
+        assert_eq!(
+            px(&buf, 16, 7, 2),
+            red,
+            "the turned box runs down the canvas"
+        );
+        assert_eq!(px(&buf, 16, 7, 13), red);
+        assert_eq!(
+            px(&buf, 16, 2, 7),
+            [0, 0, 0, 255],
+            "the unturned box would reach here"
         );
     }
 

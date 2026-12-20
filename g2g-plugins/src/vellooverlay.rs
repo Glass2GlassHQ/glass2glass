@@ -54,7 +54,7 @@ use crate::analyticsoverlay::{
 };
 use crate::gpu::{gpu_err, GpuContext, WgpuTextureKeepAlive};
 use crate::textshape::{FontId, TextShaper};
-use vello::kurbo::{Affine, Circle, Line, Point, Rect, Stroke};
+use vello::kurbo::{Affine, BezPath, Circle, Line, Point, Rect, Stroke};
 use vello::peniko::{Blob, Color, Fill, FontData, ImageAlphaType, ImageData, ImageFormat};
 use vello::wgpu;
 use vello::Glyph;
@@ -407,16 +407,31 @@ impl VelloAnalyticsOverlay {
         }
         let stroke = Stroke::new(thickness);
         for painted in &shapes.detections {
-            let Some(rect) = pixel_rect(painted.detection.bbox, w, h) else {
+            let Some(rect) = pixel_rect(painted.caption_box(w, h), w, h) else {
                 continue;
             };
             let label = painted.detection.label;
-            scene.stroke(&stroke, Affine::IDENTITY, palette_color(label), None, &rect);
-            let caption = self.caption.text(
-                shapes.class_name(label),
-                painted.track_id,
-                painted.detection.confidence,
-            );
+            match painted.turned_corners(w, h) {
+                Some(corners) => {
+                    let mut outline = BezPath::new();
+                    outline.move_to((corners[0].0 as f64, corners[0].1 as f64));
+                    for corner in &corners[1..] {
+                        outline.line_to((corner.0 as f64, corner.1 as f64));
+                    }
+                    outline.close_path();
+                    scene.stroke(
+                        &stroke,
+                        Affine::IDENTITY,
+                        palette_color(label),
+                        None,
+                        &outline,
+                    );
+                }
+                None => {
+                    scene.stroke(&stroke, Affine::IDENTITY, palette_color(label), None, &rect);
+                }
+            }
+            let caption = painted.caption(&self.caption, shapes.class_name(label));
             if let Some(text) = caption {
                 let bar_color = crate::analyticsoverlay::palette_color(label);
                 self.caption_fonts

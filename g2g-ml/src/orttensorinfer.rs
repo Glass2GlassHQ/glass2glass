@@ -24,14 +24,14 @@ use g2g_core::{
 };
 
 #[derive(Debug)]
-struct TensorModel {
+struct TensorSession {
     session: Session,
     input_name: String,
     output_names: Vec<String>,
     takes_one_row: bool,
 }
 
-impl TensorModel {
+impl TensorSession {
     fn load(session: Session) -> Result<Self, G2gError> {
         let [input] = session.inputs() else {
             return Err(G2gError::CapsMismatch);
@@ -43,7 +43,7 @@ impl TensorModel {
         for output in session.outputs() {
             f32_tensor_dims(output.dtype())?;
         }
-        Ok(TensorModel {
+        Ok(TensorSession {
             input_name: input.name().to_owned(),
             output_names: session
                 .outputs()
@@ -134,7 +134,7 @@ fn stack_rows(
 #[derive(Debug, Default)]
 pub struct OrtTensorInference {
     backend: OrtBackend,
-    model: Option<TensorModel>,
+    model: Option<TensorSession>,
     model_path: Option<String>,
     input_tensor: String,
     tensor_name: String,
@@ -146,7 +146,7 @@ impl OrtTensorInference {
     }
 
     pub fn load_model(&mut self, path: &str) -> Result<(), G2gError> {
-        self.model = Some(TensorModel::load(self.backend.session(path)?)?);
+        self.model = Some(TensorSession::load(self.backend.session(path)?)?);
         self.model_path = Some(path.to_owned());
         Ok(())
     }
@@ -249,7 +249,7 @@ impl AsyncElement for OrtTensorInference {
                         return Ok(());
                     };
                     let model = self.model.take().ok_or(G2gError::NotConfigured)?;
-                    let run = move |mut model: TensorModel| {
+                    let run = move |mut model: TensorSession| {
                         let result = model.run(&input);
                         (model, input, result)
                     };

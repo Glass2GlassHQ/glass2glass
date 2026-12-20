@@ -520,5 +520,11 @@ unless it says otherwise.
 - `ortinfer execution-provider=migraphx` on `ball11n.onnx` aborts at process exit
   with heap corruption in libgcc's frame deregistration, on both the GPU-tensor
   and the system-memory input. Find the cause.
+- Crop and normalize in `videotensorpreproc` on the GPU (wgpu and HIP), so a
+  decoder's GPU frame reaches `orttensorinfer` without a readback.
+- Beam-search decoding in `ctctexttensordec`.
+- Draw a `RecognizedText` that no box contains, as a frame caption.
+- Run `crafttensordec` on per-region tensors (text inside detected signs), with
+  each box placed back in its region.
 - Choose the GPU `wgpupreprocess` opens for system-memory input, so a hybrid host
   can preprocess on its AMD GPU for MIGraphX without `VK_DRIVER_FILES`.

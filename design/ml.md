@@ -880,6 +880,31 @@ bounds. An upright box becomes an `ObjectDetection` and a turned one an
 peak region score as confidence. The score map has to cover the whole frame, so
 `videotensorpreproc` feeds the detector the stretched frame with `label` unset.
 
+The four elements read text in one straight chain on the full-resolution
+frame, no `tee`:
+
+```
+cargo run -p g2g-ml --example ml_launch --features ml-launch,ort,g2g-plugins/png -- \
+  'filesrc location=sign.png ! pngdec ! videoconvert ! video/x-raw,format=RGBA
+    ! videotensorpreproc width=640 height=352 mean="0.485,0.456,0.406"
+        std="0.229,0.224,0.225" tensor-name=craft-input
+    ! orttensorinfer model=craft.onnx input-tensor=craft-input tensor-name=craft
+    ! crafttensordec tensor-name=craft.0
+    ! videotensorpreproc label=0 width=320 height=48 keep-aspect=true mean=0.5 std=0.5
+        tensor-name=crops
+    ! orttensorinfer model=rec.onnx input-tensor=crops tensor-name=ctc
+    ! ctctexttensordec dictionary-file=dict.txt implicit-space=true tensor-name=ctc
+    ! analyticsoverlay show-score=true ! videoconvert ! pngenc ! filesink location=out.png'
+```
+
+`tools/ocr-fixture.sh` fetches the models, pinned by revision and checksum, into
+`g2g-ml/tests/fixtures/ocr`: a CRAFT ONNX export (`craft.0` is its score map,
+`craft.1` a feature map nothing reads) and the PP-OCRv5 English recogniser,
+which takes a 48-pixel-high crop of any width and has 438 classes, the 436
+dictionary tokens plus a space and the blank at 0. It also renders a 640x360
+test picture, and `m2758_ocr_pipeline` runs the chain on it and checks that each
+of its four words is read once, the turned word from an `OrientedDetection`.
+
 ### Following a region
 
 `g2g-plugins::trackcrop::TrackCrop` (`trackcrop`, `analytics` feature) cuts a
@@ -1198,7 +1223,9 @@ default) and every limb touching it are left out. A mask spans
 exactly its instance's box at the model's own grid resolution, which is the whole
 placement rule either backend needs, and an ROI takes the palette slot of the
 segmentation that `Contains` it, so a mask and its tight box read as one instance
-rather than two findings.
+rather than two findings. An `OrientedDetection` is outlined along its four
+turned edges, its width and height scaled by the frame before the turn, as
+`videotensorpreproc` reads it.
 
 Two backends. The CPU `g2g-plugins::analyticsoverlay::AnalyticsOverlay`
 (`analytics` feature) paints onto RGBA8 with the compositor's integer source-over
@@ -1212,7 +1239,9 @@ the result in the `MemoryDomain::WgpuTexture` domain.
 Both backends draw the same caption above a detection box when `show-label`,
 `show-track` or `show-score` is set: the class name from the meta's name table,
 `ID:n` and the two-decimal confidence, in a bar of the box colour with black or
-white text. The CPU backend draws the 8x8 bitmap font. The Vello backend shapes
+white text. Text in a `RecognizedText` node that the box `Contains` leads the
+caption, and shows even with all three off. A turned box takes its caption above
+its upright bounds. The CPU backend draws the 8x8 bitmap font. The Vello backend shapes
 the text with cosmic-text from the system fonts, which is why `vello-overlay`
 pulls in `text-shaping`, and draws the glyph outlines as Vello glyph runs.
 

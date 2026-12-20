@@ -1,0 +1,6 @@
+# Built on demand by tools/ocr-fixture.sh, not committed.
+craft.onnx
+rec.onnx
+dict.txt
+sign.rgba
+sign.png
