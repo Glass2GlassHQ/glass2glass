@@ -845,6 +845,13 @@ zeros, which is the input a CTC text recogniser expects. Each sample is
 `(value / 255 - mean) / std` per channel, with `mean` and `std` given as one
 value or three comma-separated (`mean="0.485,0.456,0.406"`).
 
+These settings are properties, where GStreamer's `videotensorpreproc` reads them
+from a `.modelinfo` file kept next to the model. Most of that file repeats the
+ONNX model's input shape and type, which `ortinfer`, `ortsegment` and
+`orttensorinfer` read from the model itself. The rest is the normalization and
+the labels, a few properties. A second source would need a rule for which one
+applies when a property and the file differ.
+
 `g2g-ml::orttensorinfer::OrtTensorInference` (`orttensorinfer`, `ort` and
 `analytics` features) runs an ONNX model on a tensor attached to the frame
 instead of on the picture. `input-tensor` names the tensor (empty takes the only
