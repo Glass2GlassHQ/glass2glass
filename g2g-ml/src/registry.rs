@@ -31,7 +31,7 @@ use g2g_core::runtime::Registry;
 
 /// Register the text-constructible ML elements under their launch names:
 /// `ortinfer` (`ort`), `executorchinfer` (`executorch`), `ovxinference` (`openvx`), `wgpupreprocess`
-/// (`wgpu`), `detectionpostprocess`, `videotensorpreproc` and `ctctexttensordec` (`analytics`), `orttensorinfer` (`ort` and `analytics`), `whispertranscribe`
+/// (`wgpu`), `detectionpostprocess`, `videotensorpreproc`, `crafttensordec` and `ctctexttensordec` (`analytics`), `orttensorinfer` (`ort` and `analytics`), `whispertranscribe`
 /// (`whisper`), `llamachat` (`llama`). Each is present only when the
 /// feature that builds the element is on, so this is a no-op in a build with none
 /// of them. `WgpuInference` is excluded: it is constructed from weight tensors and
@@ -104,6 +104,13 @@ pub fn register(reg: &mut Registry) -> &mut Registry {
             "videotensorpreproc",
             || Box::new(crate::videotensorpreproc::VideoTensorPreproc::new()),
         )
+        .with_experimental(),
+    );
+    #[cfg(feature = "analytics")]
+    reg.register_launch(
+        LaunchFactory::of::<crate::craftdecode::CraftDecoder>("crafttensordec", || {
+            Box::new(crate::craftdecode::CraftDecoder::new())
+        })
         .with_experimental(),
     );
     #[cfg(feature = "analytics")]

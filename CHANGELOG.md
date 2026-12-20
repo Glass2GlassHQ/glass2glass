@@ -6,6 +6,7 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M2757: `crafttensordec` turns a CRAFT text detector's score map into upright and turned text boxes.
 - M2756: `ctctexttensordec` reads text out of a CTC recogniser's output and ties it to the box it came from.
 - M2755: `orttensorinfer` runs an ONNX model on a tensor attached to the frame, at that tensor's own shape.
 - M2754: `videotensorpreproc` crops the detections of one class into a batched model input tensor attached to the frame.

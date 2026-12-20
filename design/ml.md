@@ -866,6 +866,20 @@ order without the blank, `blank-index` places the blank (0 by default), and
 `implicit-space=true` adds a space class after the tokens. A class count that
 differs from the dictionary fails the frame.
 
+`g2g-ml::craftdecode::CraftDecoder` (`crafttensordec`, `analytics` feature)
+turns the `[1, H, W, 2]` score map of a CRAFT text detector (region score, then
+affinity score, per pixel) into boxes, following EasyOCR's `getDetBoxes`. Pixels
+above `low-text` in region score or `link-threshold` in affinity are grouped
+into 4-connected areas. An area under 10 pixels, or whose peak region score is
+under `text-threshold`, is dropped. Each area loses its affinity-only pixels, is
+grown by a margin that scales with how much of its bounding box it fills, and
+is boxed by its minimum-area rectangle, turned so its width is within 45 degrees
+of horizontal. A rectangle within 10% of square is replaced by its upright
+bounds. An upright box becomes an `ObjectDetection` and a turned one an
+`OrientedDetection`, both label 0, normalized to the score map, with the area's
+peak region score as confidence. The score map has to cover the whole frame, so
+`videotensorpreproc` feeds the detector the stretched frame with `label` unset.
+
 ### Following a region
 
 `g2g-plugins::trackcrop::TrackCrop` (`trackcrop`, `analytics` feature) cuts a
