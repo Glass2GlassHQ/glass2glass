@@ -37,7 +37,9 @@ use crate::aacparse::audio_specific_config_info;
 use crate::mpeg4videoparse::Mpeg4VideoCodec;
 use crate::mpegvideoparse::MpegVideoCodec;
 use crate::ogg::VORBIS_MAGIC;
-use crate::opusparse::{is_opus_config, parse_opus_head, OPUS_RATE_HZ};
+use crate::opusparse::{
+    is_opus_config, parse_opus_head, synth_opus_head, OPUS_ENCODER_PRE_SKIP, OPUS_RATE_HZ,
+};
 use crate::startcodeparse::StartCodeCodec;
 use crate::vorbiscomment::empty_vorbis_comment;
 
@@ -323,7 +325,6 @@ pub(crate) struct AudioTrackParams {
     pub(crate) sample_rate: u32,
 }
 
-#[cfg(feature = "std")]
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct AudioTrackInit {
     pub(crate) format: AudioFormat,
@@ -358,7 +359,6 @@ pub(crate) fn aac_track_init(
 }
 
 // the config is a leading in-band `OpusHead`, else empty, and None while an `OpusTags` leads instead
-#[cfg(feature = "std")]
 pub(crate) fn opus_track_init(
     muxer: &'static str,
     channels: u8,
@@ -376,6 +376,26 @@ pub(crate) fn opus_track_init(
         params,
         config,
     }))
+}
+
+// an Opus track whose config is the stream's `OpusHead`, or one with libopus' lookahead for a freshly encoded stream
+pub(crate) fn opus_head_track_init(
+    muxer: &'static str,
+    channels: u8,
+    sample_rate: u32,
+    packet: &[u8],
+) -> Result<Option<AudioTrackInit>, G2gError> {
+    let Some(mut init) = opus_track_init(muxer, channels, sample_rate, packet)? else {
+        return Ok(None);
+    };
+    if init.config.is_empty() {
+        init.config = synth_opus_head(
+            init.params.channels,
+            init.params.sample_rate,
+            OPUS_ENCODER_PRE_SKIP,
+        );
+    }
+    Ok(Some(init))
 }
 
 #[derive(Debug)]

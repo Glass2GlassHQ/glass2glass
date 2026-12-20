@@ -1616,17 +1616,32 @@ and a fourcc names the codec. Packet type 5 is multitrack. Its next byte gives t
 multitrack mode (one track, many tracks of one codec, or many tracks each with its
 own fourcc) and the inner packet type, and each track carries a one-byte track id,
 with a 24-bit size when the tag holds several. `FlvDemuxer` reads all three modes
-for AAC (`mp4a`) and MP3 (`.mp3`), and skips other fourccs. It keeps the
-sequence-start `AudioSpecificConfig` per track id, and each `FlvUnit` has a
-`track_id`, 0 for legacy tags.
+for AAC (`mp4a`), MP3 (`.mp3`), Opus (`Opus`), FLAC (`fLaC`) and AC-3 (`ac-3`),
+and skips other fourccs, E-AC-3's `ec-3` among them. It keeps each track's
+sequence start by track id, and each `FlvUnit` has a `track_id`, 0 for legacy
+tags. Opus's sequence start is its `OpusHead`, FLAC's the 34-byte STREAMINFO
+body, and AC-3's is empty. `flvdemux` leads an Opus stream with the `OpusHead`
+and a FLAC stream with a native `fLaC` header built around the STREAMINFO, the
+in-band convention the other demuxers follow, and reads AC-3's layout from the
+first frame's header. Multichannel config packets (packet type 4) are skipped.
 
 `eflvmux` is `FlvMuxN` in multitrack mode, after gst 1.28's element of that name.
 Its `audio` pad writes legacy tags as track 0, and `audio_N` writes one-track
-multitrack tags as track N, AAC or MP3 only. This is the layout gst's `eflvmux`
-and ffmpeg 8 both write. Muxers do not see pad names, only the parsed
-`PadRequest`, so `eflvmux` places `audio_N` at input N and video last, and track
-ids therefore run below the input count. The `flv-track-mode` pad property is not
-offered: the `audio` pad is always legacy.
+multitrack tags as track N. This is the layout gst's `eflvmux` and ffmpeg 8 both
+write. Muxers do not see pad names, only the parsed `PadRequest`, so `eflvmux`
+places `audio_N` at input N and video last, and track ids therefore run below the
+input count. The `flv-track-mode` pad property is not offered: the `audio` pad
+writes legacy tags for every codec that has a legacy sound format.
+
+Opus, FLAC and AC-3 have no legacy sound format, so on `audio` they go as
+single-track ex-header tags, as ffmpeg writes them, and `flvmux` refuses them.
+Their sequence start carries the stream's `OpusHead` (for a fresh encode, one
+with libopus' lookahead as pre-skip) or the STREAMINFO of its leading `fLaC`
+header, and AC-3 writes none. No multichannel config tag is written, because
+ffmpeg takes the channel layout from the codec. `m2775_enhanced_flv_audio`
+checks that ffmpeg decodes `eflvmux` remuxes of ffmpeg's files, one track and
+three, and a `flvdemux ! matroskamux` remux, to the same samples as the source.
+gst 1.28's `flvdemux` and `eflvmux` carry no Opus, FLAC or AC-3.
 
 Enhanced RTMP video tags set the top bit of the first byte. The next three bits
 are the frame type, the low nibble a packet type, and a fourcc names the codec.

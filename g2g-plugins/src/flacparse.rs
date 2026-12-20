@@ -331,15 +331,36 @@ pub(crate) fn complete_header_len(
     }
 }
 
+const STREAMINFO_LEN: usize = 34;
+const STREAMINFO_BLOCK_TYPE: u8 = 0;
+const LAST_METADATA_BLOCK: u8 = 0x80;
+
+// the STREAMINFO block body of a native `fLaC` header, `None` when its first block is not a whole STREAMINFO
+pub(crate) fn streaminfo_body(header: &[u8]) -> Option<&[u8]> {
+    let block = header.get(4..)?;
+    if block.first()? & 0x7F != STREAMINFO_BLOCK_TYPE {
+        return None;
+    }
+    block.get(4..4 + STREAMINFO_LEN)
+}
+
+// a native `fLaC` header holding `streaminfo` as its only metadata block, `None` when `streaminfo` is not a whole block body
+pub(crate) fn native_header_from_streaminfo(streaminfo: &[u8]) -> Option<Vec<u8>> {
+    if streaminfo.len() != STREAMINFO_LEN {
+        return None;
+    }
+    let mut header = Vec::from(*FLAC_MARKER);
+    header.push(LAST_METADATA_BLOCK | STREAMINFO_BLOCK_TYPE);
+    header.extend_from_slice(&(STREAMINFO_LEN as u32).to_be_bytes()[1..]);
+    header.extend_from_slice(streaminfo);
+    Some(header)
+}
+
 /// Sample rate / channels out of the header's STREAMINFO block (type 0, the
 /// mandatory first metadata block). `None` if absent or malformed. Shared with
 /// the Ogg-FLAC mapping in [`crate::ogg`] (its first packet embeds this header).
 pub(crate) fn parse_streaminfo(header: &[u8]) -> Option<StreamInfo> {
-    let block = header.get(4..)?;
-    if block.first()? & 0x7F != 0 {
-        return None; // STREAMINFO must be the first block
-    }
-    let body = block.get(4..38)?;
+    let body = streaminfo_body(header)?;
     // 20-bit sample rate at byte 10, then 3 bits of channels-1.
     let sample_rate =
         (u32::from(body[10]) << 12) | (u32::from(body[11]) << 4) | (u32::from(body[12]) >> 4);

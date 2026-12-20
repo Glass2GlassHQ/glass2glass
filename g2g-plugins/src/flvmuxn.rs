@@ -31,7 +31,8 @@
 //! Scope: FLV's one-video + one-audio model; a second pad of either kind is
 //! rejected, except under `eflvmux`, where each `audio_N` pad is Enhanced RTMP
 //! multitrack audio track N and each `video_N` pad video track N. `eflvmux`
-//! also writes H.265, AV1 and VP9 (std builds only) as Enhanced RTMP video. The
+//! also writes H.265, AV1 and VP9 (std builds only) as Enhanced RTMP video, and
+//! Opus, FLAC and AC-3 as Enhanced RTMP audio. The
 //! legacy Flash codecs have no sequence header, so their tracks are ready to
 //! write from the first access unit.
 
@@ -51,14 +52,16 @@ use g2g_core::{
 
 use crate::aacparse::{is_leading_aac_config, muxer_access_unit, muxer_audio_specific_config};
 use crate::annexb::{au_is_keyframe, avcc_record, avcc_sample, split_annexb};
+use crate::flacparse::streaminfo_body;
 use crate::flv::{tag_flags_declare, FlvCodec, FlvMuxer, FlvTrack, LEGACY_AUDIO_TRACK};
 #[cfg(feature = "std")]
 use crate::fmp4mux::{av1c_record, hvcc_record, video_sample, vp9_vpcc_record};
 use crate::livemux::{wall_clock_ns, LiveMuxDeadline, LIVE_MUX_PROPS};
 use crate::mux::{
-    audio_header_config, audio_track_params, every_track_header_ready, keyframe_codec_config,
-    push_muxed_bytes, push_muxed_overwrite, refused_input, refused_input_because,
-    require_header_config_at_end, video_header_config, ConfigChanges, CODEC_CONFIG,
+    audio_header_config, audio_track_params, every_track_header_ready, is_audio_config_packet,
+    keyframe_codec_config, opus_head_track_init, push_muxed_bytes, push_muxed_overwrite,
+    refused_input, refused_input_because, require_header_config_at_end, video_header_config,
+    ConfigChanges, CODEC_CONFIG,
 };
 use g2g_core::log::short_type_name;
 
@@ -73,16 +76,17 @@ enum TrackInit {
         record: Vec<u8>,
     },
     Audio {
-        asc: Vec<u8>,
+        // the AAC `AudioSpecificConfig`, the `OpusHead` or the FLAC STREAMINFO
+        config: Vec<u8>,
     },
     /// A codec with no sequence header to wait for.
     None,
 }
 
 impl TrackInit {
-    fn asc(&self) -> Option<&[u8]> {
+    fn audio_config(&self) -> Option<&[u8]> {
         match self {
-            TrackInit::Audio { asc } => Some(asc),
+            TrackInit::Audio { config } => Some(config),
             _ => None,
         }
     }
@@ -219,6 +223,9 @@ impl FlvMuxN {
                 AudioFormat::PcmS16Le => Some(FlvCodec::PcmS16Le),
                 AudioFormat::Alaw => Some(FlvCodec::Alaw),
                 AudioFormat::Mulaw => Some(FlvCodec::Mulaw),
+                AudioFormat::Opus => Some(FlvCodec::Opus),
+                AudioFormat::Flac => Some(FlvCodec::Flac),
+                AudioFormat::Ac3 => Some(FlvCodec::Ac3),
                 _ => None,
             },
             _ => None,
@@ -229,6 +236,7 @@ impl FlvMuxN {
     fn header_config(&self, input: usize) -> &'static str {
         match self.kinds[input] {
             Some(FlvCodec::Aac) => audio_header_config(AudioFormat::Aac),
+            Some(FlvCodec::Flac) => audio_header_config(AudioFormat::Flac),
             Some(codec) => fourcc_video_codec(codec).map_or(CODEC_CONFIG, video_header_config),
             None => CODEC_CONFIG,
         }
@@ -263,7 +271,26 @@ impl FlvMuxN {
                 None => None,
             },
             Some(FlvCodec::Aac) => muxer_audio_specific_config(au, short_type_name::<Self>())?
-                .map(|asc| TrackInit::Audio { asc }),
+                .map(|config| TrackInit::Audio { config }),
+            Some(FlvCodec::Opus) => {
+                let Some(Caps::Audio {
+                    channels,
+                    sample_rate,
+                    ..
+                }) = self.configured_caps[input]
+                else {
+                    return Err(G2gError::NotConfigured);
+                };
+                opus_head_track_init(short_type_name::<Self>(), channels, sample_rate, au)?.map(
+                    |init| TrackInit::Audio {
+                        config: init.config,
+                    },
+                )
+            }
+            // FLV carries the STREAMINFO body without the native header around it
+            Some(FlvCodec::Flac) => streaminfo_body(au).map(|streaminfo| TrackInit::Audio {
+                config: streaminfo.to_vec(),
+            }),
             Some(_) => Some(TrackInit::None),
             None => None,
         })
@@ -307,7 +334,7 @@ impl FlvMuxN {
         let mut video_config = Vec::new();
         let mut audio = None;
         let mut audio_config = Vec::new();
-        let mut multitrack_audio = Vec::new();
+        let mut enhanced_audio = Vec::new();
         let mut enhanced_video = Vec::new();
         // a pad that ended with no frames has no init and writes no track
         let written = self
@@ -317,7 +344,7 @@ impl FlvMuxN {
             .enumerate()
             .filter_map(|(input, (kind, init))| Some((input, (*kind)?, init.as_ref()?)));
         for (input, codec, init) in written {
-            let config = init.asc().map(<[u8]>::to_vec).unwrap_or_default();
+            let config = init.audio_config().map(<[u8]>::to_vec).unwrap_or_default();
             let video_track = match codec.track() {
                 FlvTrack::Video => Some(self.video_track_id(input)?),
                 FlvTrack::Audio => None,
@@ -342,17 +369,17 @@ impl FlvMuxN {
                     enhanced_video.push((track, codec, record.clone()))
                 }
                 _ if codec.track() == FlvTrack::Video => video = Some(codec),
-                _ if self.audio_track_id(input) == LEGACY_AUDIO_TRACK => {
+                _ if self.audio_track_id(input) == LEGACY_AUDIO_TRACK && codec.has_legacy_id() => {
                     audio = Some(codec);
                     audio_config = config;
                 }
-                _ => multitrack_audio.push((self.audio_track_id(input), codec, config)),
+                _ => enhanced_audio.push((self.audio_track_id(input), codec, config)),
             }
         }
         let mut mux =
             FlvMuxer::new_av(video, video_config, audio, audio_config).with_tags(self.tags.clone());
-        for (track_id, codec, config) in multitrack_audio {
-            mux.add_multitrack_audio(track_id, codec, config);
+        for (track_id, codec, config) in enhanced_audio {
+            mux.add_enhanced_audio(track_id, codec, config);
         }
         for (track_id, codec, config) in enhanced_video {
             mux.add_enhanced_video(track_id, codec, config);
@@ -412,7 +439,9 @@ impl FlvMuxN {
                 TrackInit::Video { record } => {
                     mux.change_video_config(track_id, record.clone(), dts_ms)
                 }
-                TrackInit::Audio { asc } => mux.change_audio_config(track_id, asc.clone(), pts_ms),
+                TrackInit::Audio { config } => {
+                    mux.change_audio_config(track_id, config.clone(), pts_ms)
+                }
                 TrackInit::None => Vec::new(),
             };
             self.inits[input] = Some(init);
@@ -431,16 +460,20 @@ impl FlvMuxN {
                 mux.push_video(slice, dts_ms, cts_ms, frame.timing.keyframe)
             }
             // AAC access units are raw frames once any ADTS header is stripped;
-            // MP3 and Speex frames need no unwrapping.
+            // the other audio codecs' frames need no unwrapping.
             _ => {
-                let au = match self.inits[input].as_ref().and_then(TrackInit::asc) {
+                let aac_config = self.inits[input]
+                    .as_ref()
+                    .and_then(TrackInit::audio_config)
+                    .filter(|_| codec == FlvCodec::Aac);
+                let au = match aac_config {
                     Some(config) => muxer_access_unit(config, slice),
                     None => slice,
                 };
-                if track_id == LEGACY_AUDIO_TRACK {
+                if track_id == LEGACY_AUDIO_TRACK && codec.has_legacy_id() {
                     mux.push_audio(au, pts_ms)
                 } else {
-                    mux.push_multitrack_audio(track_id, au, pts_ms)
+                    mux.push_enhanced_audio(track_id, au, pts_ms)
                 }
             }
         };
@@ -499,10 +532,16 @@ impl FlvMuxN {
                         .config_changes
                         .latest_pending(input)
                         .or(self.inits[input].as_ref());
-                    if latest_init
-                        .and_then(TrackInit::asc)
-                        .is_some_and(|config| is_leading_aac_config(config, s))
-                    {
+                    let aac_config = latest_init
+                        .and_then(TrackInit::audio_config)
+                        .is_some_and(|config| is_leading_aac_config(config, s));
+                    // an in-band `OpusHead`, `OpusTags` or `fLaC` header is codec config, not audio
+                    let header_packet = match self.kinds[input] {
+                        Some(FlvCodec::Opus) => is_audio_config_packet(AudioFormat::Opus, s),
+                        Some(FlvCodec::Flac) => is_audio_config_packet(AudioFormat::Flac, s),
+                        _ => false,
+                    };
+                    if aac_config || header_packet {
                         return Ok(());
                     }
                 }
@@ -629,11 +668,11 @@ impl MultiInputElement for FlvMuxN {
                 "FLV holds one video and one audio track",
             ));
         }
-        if !self.multitrack && matches!(kind, FlvCodec::H265 | FlvCodec::Av1 | FlvCodec::Vp9) {
+        if !self.multitrack && !kind.has_legacy_id() {
             return Err(refused_input_because(
                 short_type_name::<Self>(),
                 absolute_caps,
-                "legacy FLV has no H.265, AV1 or VP9, which eflvmux writes",
+                "legacy FLV has no H.265, AV1, VP9, Opus, FLAC or AC-3, which eflvmux writes",
             ));
         }
         let multitrack_audio = kind.track() == FlvTrack::Audio
@@ -643,7 +682,7 @@ impl MultiInputElement for FlvMuxN {
             return Err(refused_input_because(
                 short_type_name::<Self>(),
                 absolute_caps,
-                "Enhanced RTMP audio tracks 1 to 255 carry AAC or MP3",
+                "Enhanced RTMP audio tracks 1 to 255 carry AAC, MP3, Opus, FLAC or AC-3",
             ));
         }
         if let Caps::Audio {

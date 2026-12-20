@@ -75,13 +75,12 @@ use crate::matroska::{
 };
 use crate::mux::{
     aac_track_init, audio_header_config, audio_layout_changed, audio_track_params,
-    every_track_header_ready, is_audio_config_packet, keyframe_codec_config, opus_track_init,
+    every_track_header_ready, is_audio_config_packet, keyframe_codec_config, opus_head_track_init,
     push_muxed_bytes, refused_input, refused_input_because, require_header_config_at_end,
     video_header_config, vorbis_headers, xiph_header, AudioTrackInit, AudioTrackParams,
     InputPriming, CODEC_CONFIG,
 };
 use crate::ogg::{is_theora_header, THEORA_HEADER_TYPES, THEORA_MAGIC};
-use crate::opusparse::{synth_opus_head, OPUS_ENCODER_PRE_SKIP};
 use crate::subparse::frame_subtitle_block;
 use crate::uncompressedvideo::raw_video_fourcc;
 use crate::waveformat::wave_format_ex;
@@ -590,18 +589,11 @@ impl MkvMuxN {
                 // encoded one has none, so the header is synthesized with
                 // libopus' lookahead (M792).
                 AudioFormat::Opus => {
-                    let Some(mut init) =
-                        opus_track_init(short_type_name::<Self>(), channels, rate, au)?
+                    let Some(init) =
+                        opus_head_track_init(short_type_name::<Self>(), channels, rate, au)?
                     else {
                         return Ok(());
                     };
-                    if init.config.is_empty() {
-                        init.config = synth_opus_head(
-                            init.params.channels,
-                            init.params.sample_rate,
-                            OPUS_ENCODER_PRE_SKIP,
-                        );
-                    }
                     self.inits[input] = Some(TrackInit::Audio(init));
                 }
                 // Remux only: without the codebooks there is no decodable stream

@@ -6,6 +6,7 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M2775: `flvdemux` and `eflvmux` carry Enhanced RTMP Opus, FLAC and AC-3 audio.
 - M2774: `eflvmux` writes Enhanced RTMP H.265, AV1 and VP9 video and multitrack `video_N` tracks.
 - M2773: `flvdemux` reads Enhanced RTMP H.265, AV1 and VP9 video and multitrack `video_N` tracks.
 - M2772: the fragmented `mp4mux` writes its `moov` again at EOS with each edit list's duration, so gst trims the Opus end padding.

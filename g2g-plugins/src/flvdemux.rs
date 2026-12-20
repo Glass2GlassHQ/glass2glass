@@ -50,11 +50,14 @@ use crate::aacparse::{adts_from_asc, audio_specific_config_info, is_raw_aac_conf
 use crate::annexb::{
     length_prefixed_nal_units, parse_avcc, parse_hvcc, prepend_param_sets, starts_with_param_set,
 };
+use crate::audioframe::ac3_header;
 use crate::av1parse::{has_sequence_header, parse_av1c_config};
 use crate::avidemux::{is_pcm, pcm_alternatives};
 use crate::bereader::{take_be_u16, take_be_u32};
 use crate::demuxseek::{DemuxSeek, SharedSegment, TailRead};
+use crate::flacparse::{native_header_from_streaminfo, parse_streaminfo};
 use crate::flv::{tail_duration_ns, FlvCodec, FlvDemuxer, FlvTrack, FlvUnit, LEGACY_AUDIO_TRACK};
+use crate::opusparse::{parse_opus_head, OPUS_RATE_HZ};
 
 /// Which elementary stream an [`FlvDemux`] instance forwards. An FLV stream
 /// interleaves one video and one audio track; this element has one output pad, so
@@ -90,6 +93,12 @@ pub enum FlvStream {
     Av1,
     // the Enhanced RTMP `vp09` video track
     Vp9,
+    // the Enhanced RTMP `Opus` audio track
+    Opus,
+    // the Enhanced RTMP `fLaC` audio track
+    Flac,
+    // the Enhanced RTMP `ac-3` audio track
+    Ac3,
 }
 
 /// The video track's decoder config, parsed from the `avcC` side channel.
@@ -150,8 +159,8 @@ struct StreamEmitter {
     track_id: u8,
     /// Video decoder config from the AVC sequence-header tag, once seen.
     video_init: Option<VideoInit>,
-    /// AAC `AudioSpecificConfig` from the track's sequence start.
-    audio_asc: Option<Vec<u8>>,
+    // the AAC `AudioSpecificConfig`, `OpusHead` or native `fLaC` header from the track's sequence start
+    audio_config: Option<Vec<u8>>,
     /// Prepend the parameter sets to the next video access unit (the first, and
     /// the resume point after a flush, so a decoder can (re-)initialize).
     need_param_sets: bool,
@@ -172,7 +181,7 @@ impl StreamEmitter {
             stream,
             track_id,
             video_init: None,
-            audio_asc: None,
+            audio_config: None,
             need_param_sets: true,
             audio_caps_announced: false,
         }
@@ -189,8 +198,13 @@ impl StreamEmitter {
                 .video_config(self.track_id)
                 .and_then(|config| video_init(FlvDemux::selected_codec(self.stream), config));
         }
-        if self.audio_asc.is_none() {
-            self.audio_asc = demux.audio_config(self.track_id).map(|c| c.to_vec());
+        if self.audio_config.is_none() {
+            let config = demux.audio_config(self.track_id);
+            // FLV carries FLAC's STREAMINFO body, and the decoders take the native header
+            self.audio_config = match FlvDemux::selected_codec(self.stream) {
+                FlvCodec::Flac => config.and_then(native_header_from_streaminfo),
+                _ => config.map(<[u8]>::to_vec),
+            };
         }
     }
 
@@ -266,22 +280,33 @@ impl StreamEmitter {
             | FlvCodec::PcmU8
             | FlvCodec::PcmS16Le
             | FlvCodec::Alaw
-            | FlvCodec::Mulaw => {
+            | FlvCodec::Mulaw
+            | FlvCodec::Opus
+            | FlvCodec::Flac
+            | FlvCodec::Ac3 => {
                 // Announce the concrete channel layout / sample rate once,
                 // refining the sentinel negotiation caps, before the first
-                // audio frame (the MP4-demuxer pattern). AAC's real layout is
-                // in the ASC, the others' in the legacy audio tag flags.
+                // audio frame (the MP4-demuxer pattern). AAC, Opus and FLAC
+                // state theirs in the config, AC-3 in each frame, and the legacy
+                // codecs in the audio tag flags.
                 if !self.audio_caps_announced {
                     self.audio_caps_announced = true;
-                    let params = if unit.codec == FlvCodec::Aac {
-                        self.audio_asc
-                            .as_deref()
+                    let config = self.audio_config.as_deref();
+                    let params = match unit.codec {
+                        FlvCodec::Aac => config
                             .and_then(audio_specific_config_info)
-                            .map(|info| (info.channels, info.sample_rate))
-                    } else {
-                        demux
+                            .map(|info| (info.channels, info.sample_rate)),
+                        FlvCodec::Opus => config
+                            .and_then(parse_opus_head)
+                            .map(|(channels, _)| (channels, OPUS_RATE_HZ)),
+                        FlvCodec::Flac => config
+                            .and_then(parse_streaminfo)
+                            .map(|info| (info.channels, info.sample_rate)),
+                        FlvCodec::Ac3 => ac3_header(&unit.data)
+                            .map(|header| (header.channels(), header.sample_rate)),
+                        _ => demux
                             .audio_params()
-                            .filter(|_| self.track_id == LEGACY_AUDIO_TRACK)
+                            .filter(|_| self.track_id == LEGACY_AUDIO_TRACK),
                     };
                     if let (Caps::Audio { format, .. }, Some((channels, sample_rate))) =
                         (FlvDemux::output_caps(self.stream), params)
@@ -294,12 +319,14 @@ impl StreamEmitter {
                         });
                     }
                     // ADTS cannot carry ER AAC, ELD or USAC, so their config
-                    // leads the raw units as a frame of its own.
-                    if let Some(config) = self
-                        .audio_asc
-                        .as_ref()
-                        .filter(|asc| unit.codec == FlvCodec::Aac && is_raw_aac_config(asc))
-                    {
+                    // leads the raw units as a frame of its own, as an Opus or
+                    // FLAC stream's header always does.
+                    let leads_stream = |config: &&Vec<u8>| match unit.codec {
+                        FlvCodec::Aac => is_raw_aac_config(config),
+                        FlvCodec::Opus | FlvCodec::Flac => true,
+                        _ => false,
+                    };
+                    if let Some(config) = self.audio_config.as_ref().filter(leads_stream) {
                         emitted
                             .payloads
                             .push((config.clone(), FrameTiming::default()));
@@ -311,7 +338,7 @@ impl StreamEmitter {
                     // ADTS-frame each raw AAC access unit so the elementary
                     // stream is self-describing; forwarded raw without an ASC.
                     match self
-                        .audio_asc
+                        .audio_config
                         .as_deref()
                         .and_then(|asc| adts_from_asc(asc, &unit.data))
                     {
@@ -453,6 +480,9 @@ impl FlvDemux {
             FlvStream::H265 => video(VideoCodec::H265),
             FlvStream::Av1 => video(VideoCodec::Av1),
             FlvStream::Vp9 => video(VideoCodec::Vp9),
+            FlvStream::Opus => audio(AudioFormat::Opus),
+            FlvStream::Flac => audio(AudioFormat::Flac),
+            FlvStream::Ac3 => audio(AudioFormat::Ac3),
         }
     }
 
@@ -473,6 +503,9 @@ impl FlvDemux {
             FlvStream::H265 => FlvCodec::H265,
             FlvStream::Av1 => FlvCodec::Av1,
             FlvStream::Vp9 => FlvCodec::Vp9,
+            FlvStream::Opus => FlvCodec::Opus,
+            FlvStream::Flac => FlvCodec::Flac,
+            FlvStream::Ac3 => FlvCodec::Ac3,
         }
     }
 
@@ -934,7 +967,7 @@ impl MultiOutputElement for FlvDemuxN {
 static FLVDEMUX_PROPS: &[PropertySpec] = &[PropertySpec::new(
     "stream",
     PropKind::Str,
-    "elementary stream to emit: h264 | h265 | av1 | vp9 | sorenson | vp6 | vp6a | aac | mp3 | speex | pcm-u8 | pcm-s16le | alaw | mulaw",
+    "elementary stream to emit: h264 | h265 | av1 | vp9 | sorenson | vp6 | vp6a | aac | mp3 | opus | flac | ac3 | speex | pcm-u8 | pcm-s16le | alaw | mulaw",
 )];
 
 /// The stream each codec an FLV tag names is forwarded on, the inverse of
@@ -955,6 +988,9 @@ fn stream_of_codec(codec: FlvCodec) -> FlvStream {
         FlvCodec::H265 => FlvStream::H265,
         FlvCodec::Av1 => FlvStream::Av1,
         FlvCodec::Vp9 => FlvStream::Vp9,
+        FlvCodec::Opus => FlvStream::Opus,
+        FlvCodec::Flac => FlvStream::Flac,
+        FlvCodec::Ac3 => FlvStream::Ac3,
     }
 }
 
@@ -988,6 +1024,9 @@ fn flv_stream_from_str(s: &str) -> Option<FlvStream> {
         "h265" => Some(FlvStream::H265),
         "av1" => Some(FlvStream::Av1),
         "vp9" => Some(FlvStream::Vp9),
+        "opus" => Some(FlvStream::Opus),
+        "flac" => Some(FlvStream::Flac),
+        "ac3" => Some(FlvStream::Ac3),
         _ => None,
     }
 }
@@ -1009,12 +1048,15 @@ pub(crate) fn flv_stream_to_str(stream: FlvStream) -> &'static str {
         FlvStream::H265 => "h265",
         FlvStream::Av1 => "av1",
         FlvStream::Vp9 => "vp9",
+        FlvStream::Opus => "opus",
+        FlvStream::Flac => "flac",
+        FlvStream::Ac3 => "ac3",
     }
 }
 
 // H.264 first: the auto-plugger prefers the leading alternative, and it is the codec a
 // modern FLV carries
-const FLV_STREAMS: [FlvStream; 14] = [
+const FLV_STREAMS: [FlvStream; 17] = [
     FlvStream::H264,
     FlvStream::Aac,
     FlvStream::H265,
@@ -1029,6 +1071,9 @@ const FLV_STREAMS: [FlvStream; 14] = [
     FlvStream::PcmS16Le,
     FlvStream::Alaw,
     FlvStream::Mulaw,
+    FlvStream::Opus,
+    FlvStream::Flac,
+    FlvStream::Ac3,
 ];
 
 // the first stream a consumer with sink caps `accepted` takes

@@ -3,11 +3,12 @@
 #
 # SPDX-License-Identifier: MPL-2.0
 
-# Regenerate the Enhanced RTMP video fixtures in g2g-plugins/tests/fixtures.
+# Regenerate the Enhanced RTMP fixtures in g2g-plugins/tests/fixtures.
 #
 # ffmpeg writes the single-track hvc1, av01 and vp09 files, gst's eflvmux the
 # two-track file (legacy H.264 on track 0, multitrack hvc1 on track 1). ffmpeg's
 # framemd5 of each decoded track, in I420, is what g2g's decode must match.
+# ffmpeg also writes the single-track Opus, fLaC and ac-3 audio files.
 set -euo pipefail
 
 fixtures="$(cd "$(dirname "$0")/.." && pwd)/g2g-plugins/tests/fixtures"
@@ -36,4 +37,10 @@ gst-launch-1.0 -q eflvmux name=m ! filesink location="$fixtures/flv_two_video_tr
     ! video/x-h265,stream-format=hvc1 ! m.video_1
 for track in 0 1; do
     framemd5 flv_two_video_tracks_gst.flv "$track" "flv_two_video_tracks_gst.flv.track$track.framemd5"
+done
+
+tone="sine=frequency=440:duration=0.2:sample_rate=48000"
+for codec in libopus flac ac3; do
+    ffmpeg -hide_banner -loglevel error -y -f lavfi -i "$tone" -ac 2 -c:a "$codec" \
+        "$fixtures/flv_${codec#lib}_48k.flv"
 done
