@@ -997,16 +997,26 @@
             <div class="feature-card">
                 <span class="f-icon">&#128225;</span>
                 <h3>Broadcast and pro AV</h3>
-                <p class="f-lead">Send and receive SMPTE ST 2110 uncompressed video, PCM audio, captions and JPEG XS over IP, timed by a PTP grandmaster. g2g can lock to PTP itself or follow a ptp4l already running on the host. DeckLink cards capture and play out SDI on Linux, and SAP announces RTP streams on the network.</p>
+                <p class="f-lead">Send and receive SMPTE ST 2110 uncompressed video, PCM audio, captions and JPEG XS over IP, timed by a PTP grandmaster. g2g can lock to PTP itself or follow a ptp4l already running on the host. DeckLink cards capture and play out SDI on Linux, and SAP announces RTP streams on the network and receives the ones others announce.</p>
                 <div class="chip-group">
                     <span class="chip-label">ST 2110</span>
                     <div class="chip-row"><span class="chip">St2110VideoSrc</span><span class="chip">St2110VideoSink</span><span class="chip">St2110AudioSink</span><span class="chip">St2110AncSink</span><span class="chip">St2110JxsSink</span><span class="chip">SvtJpegXsEnc</span></div>
                 </div>
                 <div class="chip-group">
                     <span class="chip-label">Clock and SDI</span>
-                    <div class="chip-row"><span class="chip">PtpClient</span><span class="chip">PtpSystemClock</span><span class="chip">DeckLinkVideoSrc</span><span class="chip">DeckLinkVideoSink</span><span class="chip">SapSink</span></div>
+                    <div class="chip-row"><span class="chip">PtpClient</span><span class="chip">PtpSystemClock</span><span class="chip">DeckLinkVideoSrc</span><span class="chip">DeckLinkVideoSink</span><span class="chip">SapSink</span><span class="chip">SapSrc</span></div>
                 </div>
                 <span class="feature-tag tag-core">Core</span>
+            </div>
+            <div class="feature-card">
+                <span class="f-icon">&#128172;</span>
+                <h3>Live captions</h3>
+                <p class="f-lead">Turn speech into TV captions as it is spoken. whisper.cpp transcribes the audio, and the words go into the H.264 or H.265 stream as CEA-608 roll-up captions, the kind players and TVs already show. Each line appears as it is spoken and scrolls up, like live broadcast captions.</p>
+                <div class="chip-group">
+                    <span class="chip-label">Elements</span>
+                    <div class="chip-row"><span class="chip">WhisperTranscribe</span><span class="chip">CcInsert</span><span class="chip">CcExtract</span></div>
+                </div>
+                <span class="feature-tag tag-ml">ML</span>
             </div>
             <div class="feature-card">
                 <span class="f-icon">&#128279;</span>
