@@ -12,7 +12,7 @@ use hls_mux_fixture::{bytestream, h264_caps, synthetic_aus, NullSink, GOP};
 mod dash_fixture;
 use dash_fixture::{
     aac_caps, audio_access_units, cmaf_mux, concat, feed, ffmpeg_encode, listed_bytes, mux,
-    package, read_mpd, split_access_units, Body,
+    package, read_mpd, split_access_units, text_cues, Body,
 };
 #[path = "common/ffprobe_tool.rs"]
 mod ffprobe_tool;
@@ -158,22 +158,6 @@ async fn each_language_gets_its_own_adaptation_set() {
     assert_eq!(languages, [Some("eng"), Some("fra")]);
 }
 
-fn cues() -> Vec<(Vec<u8>, FrameTiming)> {
-    (0..GOPS as u64)
-        .map(|second| {
-            (
-                format!("cue {second}").into_bytes(),
-                FrameTiming {
-                    pts_ns: second * 1_000_000_000,
-                    dts_ns: second * 1_000_000_000,
-                    duration_ns: 500_000_000,
-                    ..FrameTiming::default()
-                },
-            )
-        })
-        .collect()
-}
-
 #[tokio::test]
 async fn a_webvtt_track_gets_a_text_adaptation_set() {
     let dir = work_dir("text");
@@ -181,7 +165,7 @@ async fn a_webvtt_track_gets_a_text_adaptation_set() {
     let text_caps = Caps::Text {
         format: TextFormat::Utf8,
     };
-    let text = mux(cmaf_mux(), &text_caps, &cues()).await;
+    let text = mux(cmaf_mux(), &text_caps, &text_cues(GOPS)).await;
     let mut sink = dash_sink(&dir, 2);
     package(&mut sink, &[video, text.clone()]).await;
 

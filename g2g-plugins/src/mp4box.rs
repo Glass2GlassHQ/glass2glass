@@ -304,6 +304,11 @@ fn box_at(data: &[u8], i: usize) -> Option<(&[u8; 4], &[u8], usize)> {
     Some((kind, &data[i + header_len..i + size], i + size))
 }
 
+// the stsd entry list of a trak, past the stsd's version, flags and entry count
+pub(crate) fn sample_entries(trak: &[u8]) -> Option<&[u8]> {
+    find_path(trak, &[b"mdia", b"minf", b"stbl", b"stsd"])?.get(8..)
+}
+
 pub(crate) fn find_entry_child<'a>(children: &'a [u8], kind: &[u8; 4]) -> Option<&'a [u8]> {
     let mut i = 0usize;
     loop {
@@ -320,7 +325,6 @@ pub(crate) fn find_entry_child<'a>(children: &'a [u8], kind: &[u8; 4]) -> Option
     }
 }
 
-#[cfg(any(feature = "dash", feature = "moqt"))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum SampleEntryInfo {
     Video {
@@ -354,7 +358,7 @@ pub(crate) fn protected_entry_sinf(entries: &[u8]) -> Option<&[u8]> {
 }
 
 // the RFC 6381 codecs string and geometry of the first entry in an stsd's entry list
-#[cfg(any(feature = "dash", feature = "moqt"))]
+
 pub(crate) fn sample_entry_info(entries: &[u8]) -> Result<SampleEntryInfo, G2gError> {
     let (stored_fourcc, entry) = boxes(entries).next().ok_or(G2gError::CapsMismatch)?;
     let fourcc: &[u8; 4] = match protected_entry_sinf(entries) {
@@ -1011,7 +1015,6 @@ fn itunes_atom(tag: &Tag) -> Option<(&'static [u8; 4], &str)> {
 mod tests {
     use super::*;
 
-    #[cfg(any(feature = "dash", feature = "moqt"))]
     fn video_entry(fourcc: &[u8; 4], config: &[u8]) -> Vec<u8> {
         let geometry = crate::fmp4mux::VideoGeometry {
             width: 320,
@@ -1021,7 +1024,6 @@ mod tests {
         crate::fmp4mux::visual_sample_entry(fourcc, &geometry, config, None)
     }
 
-    #[cfg(any(feature = "dash", feature = "moqt"))]
     #[test]
     fn sample_entry_info_names_each_codec_mp4mux_writes() {
         let stream = include_bytes!("../tests/fixtures/h264_320x192.h264");

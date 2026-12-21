@@ -29,8 +29,7 @@ use alloc::vec::Vec;
 // Only the RFC 6381 codec string needs an owned String.
 #[cfg(any(
     test,
-    feature = "dash",
-    feature = "moqt",
+    feature = "std",
     all(target_arch = "wasm32", feature = "web-codecs")
 ))]
 use alloc::string::String;
@@ -200,8 +199,7 @@ pub(crate) fn h265_codec_string(au: &[u8]) -> Option<String> {
 // RFC 6381 / ISO 14496-15 E.3: the sample entry fourcc, then profile, compatibility, tier and level
 #[cfg(any(
     test,
-    feature = "dash",
-    feature = "moqt",
+    feature = "std",
     all(target_arch = "wasm32", feature = "web-codecs")
 ))]
 pub(crate) fn hevc_codec_string(
@@ -906,8 +904,7 @@ pub(crate) struct GeneralProfileTierLevel {
     #[cfg_attr(
         not(any(
             test,
-            feature = "dash",
-            feature = "moqt",
+            feature = "std",
             all(target_arch = "wasm32", feature = "web-codecs")
         )),
         allow(dead_code)
@@ -919,8 +916,7 @@ pub(crate) struct GeneralProfileTierLevel {
     #[cfg_attr(
         not(any(
             test,
-            feature = "dash",
-            feature = "moqt",
+            feature = "std",
             all(target_arch = "wasm32", feature = "web-codecs")
         )),
         allow(dead_code)

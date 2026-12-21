@@ -2044,6 +2044,11 @@ pub fn default_registry() -> Registry {
         "hlssink",
         || Box::new(crate::hlssink::HlsSink::default()),
     ));
+    // HLS multivariant packager, one CMAF track file per input:
+    // `... ! mp4mux cmaf=true ! h.  ... ! mp4mux cmaf=true ! h.  hlsmultivariantsink name=h`.
+    reg.register_muxer(MuxerFactory::new("hlsmultivariantsink", |inputs| {
+        Box::new(crate::hlsmultivariantsink::HlsMultivariantSink::new(inputs))
+    }));
     // DASH packager, one CMAF track file per input:
     // `... ! mp4mux cmaf=true ! d.  ... ! mp4mux cmaf=true ! d.  dashsink name=d`.
     #[cfg(feature = "dash")]

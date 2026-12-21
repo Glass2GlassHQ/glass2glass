@@ -2268,6 +2268,35 @@ the key format is `identity` (RFC 8216), so the app serves the 16-byte key at
 method and `hlssrc` does not play it. `key-uri` on MPEG-TS input fails configure.
 `hlssrc` plays the result back to the clear access units (`m2784_cenc_packaging`).
 
+A `Caps::Text{Utf8}` input, such as `subparse` output, is segmented into WebVTT
+files on fixed `target-duration` windows, so the playlist also covers the time
+between cues. A cue goes into the window it starts in. Each segment opens with
+`WEBVTT` and `X-TIMESTAMP-MAP=MPEGTS:0,LOCAL:00:00:00.000`, which maps cue time 0
+to media time 0, as an fMP4 track starting at `tfdt` 0 has it.
+
+### hlsmultivariantsink
+
+`hlsmultivariantsink::HlsMultivariantSink` (`std`) writes an HLS multivariant
+playlist over one media playlist per input, as gst-plugins-rs's
+`hlsmultivariantsink` does over `hlscmafsink`. Each input is an `HlsSink`, so
+segmenting, the playlist window, `max-files`, `key-uri` and HTTP publishing are
+the same code. Inputs take CMAF track files from `mp4mux cmaf=true`, except a
+subtitle rendition, which takes timed text cues and writes WebVTT segments:
+ffmpeg's HLS demuxer reads a SUBTITLES rendition only as WebVTT text and rejects
+`wvtt` fMP4 segments. The per-input settings are `sinkN-*` properties for inputs
+0 to 7, as `compositor` spells gst's request-pad properties: `uri`, `bandwidth`
+(0 writes the measured peak segment bit rate), `rendition` (`audio` or
+`subtitles`, empty for a variant), `group-id`, `name`, `language`, `default`,
+`autoselect`, `audio-group` and `subtitles-group`. Configure fails without a
+variant, on a rendition missing `group-id` or `name`, on a duplicate name in a
+group, and on a variant naming a group with no rendition. The playlist is written
+once every input has a segment and rewritten when a measured `BANDWIDTH` grows.
+`CODECS` lists the variant's codec and those of the renditions it names, read
+from each init segment, and `RESOLUTION` comes from the video sample entry.
+`hlssrc` plays the variant its bandwidth cap allows, and ffprobe reads the
+multivariant playlist with its audio and WebVTT renditions
+(`m2788_hlsmultivariantsink`).
+
 ### dashsink
 
 `dashsink::DashSink` (`dash`) writes a DASH MPD and its segments. Each input pad

@@ -22,10 +22,10 @@ use g2g_core::{
 };
 
 use crate::filesink::path_io_err;
-use crate::fmp4segment::{Fmp4Segment, Fmp4Segmenter, TrackTimescale};
+use crate::fmp4segment::{segment_bits_per_second, Fmp4Segment, Fmp4Segmenter, TrackTimescale};
 use crate::mp4box::{
-    boxes, find_box, find_path, full_box, mp4_box, protected_entry_sinf, sample_entry_info,
-    SampleEntryInfo,
+    boxes, find_box, find_path, full_box, mp4_box, protected_entry_sinf, sample_entries,
+    sample_entry_info, SampleEntryInfo,
 };
 use crate::mpd::{
     write_mpd, AdaptationSet, ByteRange, ContentProtection, Mpd, Period, Representation,
@@ -249,7 +249,9 @@ impl DashSink {
     #[cfg(feature = "http-server")]
     fn publish(&self, name: &str, content_type: &'static str) {
         if let Some(server) = &self.file_server {
-            server.publish(name, &self.path(name), content_type);
+            server
+                .publisher()
+                .publish(name, &self.path(name), content_type);
         }
     }
 
@@ -259,7 +261,7 @@ impl DashSink {
     #[cfg(feature = "http-server")]
     fn withdraw(&self, name: &str) {
         if let Some(server) = &self.file_server {
-            server.withdraw(name);
+            server.publisher().withdraw(name);
         }
     }
 
@@ -311,10 +313,9 @@ impl DashSink {
             );
             return Err(G2gError::CapsMismatch);
         }
-        let mdia = find_path(moov, &[b"trak", b"mdia"]).ok_or(G2gError::CapsMismatch)?;
-        let mdhd = find_box(mdia, b"mdhd").ok_or(G2gError::CapsMismatch)?;
-        let stsd = find_path(mdia, &[b"minf", b"stbl", b"stsd"]).ok_or(G2gError::CapsMismatch)?;
-        let entries = stsd.get(8..).ok_or(G2gError::CapsMismatch)?;
+        let trak = find_box(moov, b"trak").ok_or(G2gError::CapsMismatch)?;
+        let mdhd = find_path(trak, &[b"mdia", b"mdhd"]).ok_or(G2gError::CapsMismatch)?;
+        let entries = sample_entries(trak).ok_or(G2gError::CapsMismatch)?;
         let entry = sample_entry_info(entries).inspect_err(|_| {
             g2g_error!(
                 self,
@@ -393,9 +394,9 @@ impl DashSink {
             size_bytes: segment.bytes.len() as u64,
         });
         state.next_number += 1;
-        if segment.duration_ns > 0 {
-            let bits = segment.bytes.len() as u128 * 8 * 1_000_000_000;
-            let bits_per_second = (bits / u128::from(segment.duration_ns)) as u64;
+        if let Some(bits_per_second) =
+            segment_bits_per_second(segment.bytes.len(), segment.duration_ns)
+        {
             state.peak_bits_per_second = state.peak_bits_per_second.max(bits_per_second);
         }
         self.prune(input)?;

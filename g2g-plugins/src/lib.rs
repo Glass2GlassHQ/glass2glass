@@ -1132,6 +1132,9 @@ pub mod edlsrc;
 mod fmp4segment;
 #[cfg(feature = "std")]
 pub mod hlssink;
+// HLS multivariant packager: one CMAF track file per input, one media playlist each.
+#[cfg(feature = "std")]
+pub mod hlsmultivariantsink;
 // Subtitle/text file source: a .srt/.vtt/.ssa/.ttml file as a Text stream.
 #[cfg(feature = "std")]
 mod audio;

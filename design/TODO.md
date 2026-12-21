@@ -263,6 +263,7 @@ libraries installed.
   progressive (`fragmented=false`) files.
 - `hlssink` SAMPLE-AES for MPEG-TS segments, which needs a TS sample encryptor.
 - `mp4mux` TTML (`stpp`) text tracks, which need a TTML writer.
+- `hlsmultivariantsink` MPEG-TS variants, and I-frame playlists.
 - **HLS / CENC:** the multi-key shapes (`senc` v1/v2, multi-key `seig`
   entries) stay declined fail-loud: the 23001-7:2023 syntax is paywalled and
   the two available sources (the MPEG proposal and GPAC) contradict each

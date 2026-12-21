@@ -699,6 +699,63 @@ fn parse_secs_ms(value: &str) -> Option<u32> {
 /// derived from the features used (6 for an `#EXT-X-MAP`, 4 for byte ranges,
 /// else 3 for the fractional `#EXTINF` durations), and `#EXT-X-KEY` is written
 /// only where the key in effect changes, including a `METHOD=NONE` to clear it.
+fn media_type_name(media_type: MediaType) -> &'static str {
+    match media_type {
+        MediaType::Audio => "AUDIO",
+        MediaType::Video => "VIDEO",
+        MediaType::Subtitles => "SUBTITLES",
+        MediaType::ClosedCaptions => "CLOSED-CAPTIONS",
+    }
+}
+
+// RFC 8216 4.3.4: the renditions, then each variant's EXT-X-STREAM-INF and URI
+pub fn write_master(playlist: &MasterPlaylist) -> String {
+    let mut out = String::from("#EXTM3U\n#EXT-X-VERSION:6\n#EXT-X-INDEPENDENT-SEGMENTS\n");
+    for rendition in &playlist.renditions {
+        let _ = write!(
+            out,
+            "#EXT-X-MEDIA:TYPE={},GROUP-ID=\"{}\",NAME=\"{}\"",
+            media_type_name(rendition.media_type),
+            rendition.group_id,
+            rendition.name
+        );
+        if let Some(language) = &rendition.language {
+            let _ = write!(out, ",LANGUAGE=\"{language}\"");
+        }
+        if rendition.default {
+            out.push_str(",DEFAULT=YES");
+        }
+        if rendition.autoselect {
+            out.push_str(",AUTOSELECT=YES");
+        }
+        if let Some(uri) = &rendition.uri {
+            let _ = write!(out, ",URI=\"{uri}\"");
+        }
+        out.push('\n');
+    }
+    for variant in &playlist.variants {
+        let _ = write!(out, "#EXT-X-STREAM-INF:BANDWIDTH={}", variant.bandwidth);
+        if let Some(codecs) = &variant.codecs {
+            let _ = write!(out, ",CODECS=\"{codecs}\"");
+        }
+        if let Some((width, height)) = variant.resolution {
+            let _ = write!(out, ",RESOLUTION={width}x{height}");
+        }
+        let groups = [
+            ("AUDIO", &variant.audio_group),
+            ("VIDEO", &variant.video_group),
+            ("SUBTITLES", &variant.subtitles_group),
+        ];
+        for (name, group) in groups {
+            if let Some(group) = group {
+                let _ = write!(out, ",{name}=\"{group}\"");
+            }
+        }
+        let _ = writeln!(out, "\n{}", variant.uri);
+    }
+    out
+}
+
 pub fn write_media(playlist: &MediaPlaylist) -> String {
     let mut out = String::from("#EXTM3U\n");
     let version = if playlist.first_init_segment().is_some() {
@@ -1384,6 +1441,45 @@ mod tests {
                 offset: 1000,
                 length: 300
             })
+        );
+    }
+
+    #[test]
+    fn a_written_master_playlist_parses_back_to_itself() {
+        let master = MasterPlaylist {
+            variants: Vec::from([Variant {
+                bandwidth: 2_400_000,
+                resolution: Some((1280, 720)),
+                codecs: Some(String::from("avc1.64001F,mp4a.40.2,wvtt")),
+                uri: String::from("video_0.m3u8"),
+                audio_group: Some(String::from("audio")),
+                subtitles_group: Some(String::from("subtitles")),
+                video_group: None,
+            }]),
+            renditions: Vec::from([
+                Rendition {
+                    media_type: MediaType::Audio,
+                    group_id: String::from("audio"),
+                    name: String::from("English"),
+                    language: Some(String::from("en")),
+                    uri: Some(String::from("audio_1.m3u8")),
+                    default: true,
+                    autoselect: true,
+                },
+                Rendition {
+                    media_type: MediaType::Subtitles,
+                    group_id: String::from("subtitles"),
+                    name: String::from("English"),
+                    language: None,
+                    uri: Some(String::from("text_2.m3u8")),
+                    default: false,
+                    autoselect: false,
+                },
+            ]),
+        };
+        assert_eq!(
+            parse(&write_master(&master)).unwrap(),
+            Playlist::Master(master)
         );
     }
 }

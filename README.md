@@ -67,6 +67,21 @@ g2g-launch 'filesrc location=clip.mp4 ! qtdemux name=d
     location=segment-%05d.ts playlist-location=clip.m3u8'
 ```
 
+**Package HLS with alternate audio and subtitles**
+
+`hlsmultivariantsink` writes a multivariant playlist over one media playlist per input. Each CMAF track gets its own `mp4mux cmaf=true`, and subtitle cues go in as text and come out as WebVTT segments. The `sinkN-*` properties make input N a variant or a rendition.
+
+```sh
+g2g-launch 'filesrc location=clip.mp4 ! qtdemux name=d
+  d.video_0 ! h264parse ! mp4mux cmaf=true fragment-duration=2000 ! h.
+  d.audio_0 ! aacparse ! mp4mux cmaf=true ! h.
+  filesrc location=clip.srt ! subparse ! h.
+  hlsmultivariantsink name=h multivariant-playlist-location=out/clip.m3u8 target-duration=4
+    sink0-audio-group=aud sink0-subtitles-group=subs
+    sink1-rendition=audio sink1-group-id=aud sink1-name=English sink1-default=true
+    sink2-rendition=subtitles sink2-group-id=subs sink2-name=English'
+```
+
 **Package both tracks as DASH**
 
 `dashsink` takes one CMAF track per input, so each track gets its own `mp4mux cmaf=true`. Encodes of one codec with keyframes at the same positions share an AdaptationSet, so a player switches between them. `profile=on-demand` writes one indexed file per track instead of a file per segment.

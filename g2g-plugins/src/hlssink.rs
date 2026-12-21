@@ -46,17 +46,18 @@ use std::io::Write;
 use g2g_core::{
     AsyncElement, ByteStreamEncoding, Caps, CapsConstraint, CapsSet, ConfigureOutcome,
     ElementMetadata, G2gError, OutputSink, PadTemplate, PadTemplates, PipelinePacket, PropError,
-    PropKind, PropValue, PropertySpec,
+    PropKind, PropValue, PropertySpec, TextFormat,
 };
 
 use crate::cenc::{parse_sinf, CencScheme};
 use crate::filesink::{io_err, path_io_err};
-use crate::fmp4segment::Fmp4Segmenter;
+use crate::fmp4segment::{segment_bits_per_second, Fmp4Segmenter};
 use crate::hls::{
     write_media, ByteRange, InitSegment, KeyMethod, MediaPlaylist, Segment, SegmentKey,
 };
-use crate::mp4box::{boxes, find_box, find_path, protected_entry_sinf};
+use crate::mp4box::{boxes, find_box, protected_entry_sinf, sample_entries};
 use crate::multifilesink::expand;
+use crate::subparse::{write_cue_block, WEBVTT_HEADER};
 use g2g_core::log::short_type_name;
 
 /// # Example
@@ -81,8 +82,8 @@ pub struct HlsSink {
     target_duration_secs: u64,
     playlist_length: u64,
     max_files: u64,
-    /// Which container the muxer upstream is producing, from the negotiated caps.
-    encoding: Option<ByteStreamEncoding>,
+    /// What the segments hold, from the negotiated caps.
+    segment_format: Option<SegmentFormat>,
     /// Index of the next segment file (the `location` pattern's printf field).
     index: u64,
     /// MPEG-TS only: bytes of the segment being cut, and its duration so far.
@@ -96,10 +97,13 @@ pub struct HlsSink {
     segment_start_pts_ns: u64,
     last_pts_ns: Option<u64>,
     frame_duration_ns: u64,
+    // WebVTT only: where the latest cue of the open window ends
+    last_cue_end_ns: u64,
     playlist: MediaPlaylist,
     /// Segment files on disk in write order, for `max-files` pruning.
     on_disk: VecDeque<String>,
     segments_written: u64,
+    peak_bits_per_second: u64,
     // empty when the stream is clear
     key_uri: String,
     // the #EXT-X-KEY an encrypted init segment puts in effect
@@ -111,6 +115,9 @@ pub struct HlsSink {
     http_port: Option<u16>,
     #[cfg(feature = "http-server")]
     file_server: Option<crate::httpserver::FileServer>,
+    // this sink's own server's file table, or one shared with other sinks
+    #[cfg(feature = "http-server")]
+    publisher: Option<crate::httpserver::FilePublisher>,
 }
 
 impl core::fmt::Debug for HlsSink {
@@ -147,7 +154,7 @@ impl HlsSink {
             target_duration_secs: 15,
             playlist_length: 5,
             max_files: 10,
-            encoding: None,
+            segment_format: None,
             index: 0,
             open_segment: Vec::new(),
             open_duration_ns: 0,
@@ -157,6 +164,7 @@ impl HlsSink {
             segment_key: None,
             segment_start_pts_ns: 0,
             last_pts_ns: None,
+            last_cue_end_ns: 0,
             frame_duration_ns: 0,
             playlist: MediaPlaylist {
                 target_duration_secs: 0,
@@ -168,13 +176,31 @@ impl HlsSink {
             },
             on_disk: VecDeque::new(),
             segments_written: 0,
+            peak_bits_per_second: 0,
             #[cfg(feature = "http-server")]
             http_address: String::from(HTTP_DEFAULT_ADDRESS),
             #[cfg(feature = "http-server")]
             http_port: None,
             #[cfg(feature = "http-server")]
             file_server: None,
+            #[cfg(feature = "http-server")]
+            publisher: None,
         }
+    }
+
+    #[cfg(feature = "http-server")]
+    pub(crate) fn with_publisher(mut self, publisher: crate::httpserver::FilePublisher) -> Self {
+        self.publisher = Some(publisher);
+        self
+    }
+
+    pub(crate) fn init_segment(&self) -> &[u8] {
+        self.fmp4.init()
+    }
+
+    // RFC 8216 4.3.4.2 BANDWIDTH: the highest segment bit rate
+    pub(crate) fn peak_bits_per_second(&self) -> u64 {
+        self.peak_bits_per_second
     }
 
     /// Serve the playlist, init segment and listed segments over HTTP on
@@ -194,8 +220,8 @@ impl HlsSink {
 
     #[cfg(feature = "http-server")]
     fn publish(&self, path: &str, content_type: &'static str) {
-        if let Some(server) = &self.file_server {
-            server.publish(basename(path), path, content_type);
+        if let Some(publisher) = &self.publisher {
+            publisher.publish(basename(path), path, content_type);
         }
     }
 
@@ -204,20 +230,13 @@ impl HlsSink {
 
     #[cfg(feature = "http-server")]
     fn withdraw(&self, path: &str) {
-        if let Some(server) = &self.file_server {
-            server.withdraw(basename(path));
+        if let Some(publisher) = &self.publisher {
+            publisher.withdraw(basename(path));
         }
     }
 
     #[cfg(not(feature = "http-server"))]
     fn withdraw(&self, _path: &str) {}
-
-    fn segment_content_type(&self) -> &'static str {
-        match self.encoding {
-            Some(ByteStreamEncoding::IsoBmff) => FMP4_CONTENT_TYPE,
-            _ => TS_CONTENT_TYPE,
-        }
-    }
 
     /// Where the `.m3u8` media playlist is written.
     pub fn with_playlist_location(mut self, path: impl Into<String>) -> Self {
@@ -331,9 +350,7 @@ impl HlsSink {
         let moov = find_box(init, b"moov").ok_or(G2gError::CapsMismatch)?;
         let mut key_id = None;
         for (_, trak) in boxes(moov).filter(|(kind, _)| *kind == b"trak") {
-            let sinf = find_path(trak, &[b"mdia", b"minf", b"stbl", b"stsd"])
-                .and_then(|stsd| stsd.get(8..))
-                .and_then(protected_entry_sinf);
+            let sinf = sample_entries(trak).and_then(protected_entry_sinf);
             let Some(sinf) = sinf else {
                 continue;
             };
@@ -400,9 +417,16 @@ impl HlsSink {
         if !self.fmp4.init().is_empty() && self.written_init_segment.is_none() {
             self.write_init()?;
         }
+        let content_type = self
+            .segment_format
+            .ok_or(G2gError::NotConfigured)?
+            .content_type();
         let (path, byte_range) = self.write_segment(segment)?;
         self.segments_written += 1;
-        self.publish(&path, self.segment_content_type());
+        if let Some(bits_per_second) = segment_bits_per_second(segment.len(), duration_ns) {
+            self.peak_bits_per_second = self.peak_bits_per_second.max(bits_per_second);
+        }
+        self.publish(&path, content_type);
 
         self.playlist.segments.push(Segment {
             uri: self.playlist_uri(&path),
@@ -499,6 +523,45 @@ impl HlsSink {
         self.close_segment(&segment, duration_ns)
     }
 
+    // RFC 8216 3.5: X-TIMESTAMP-MAP maps cue time 0 to media time 0, which holds for an fMP4 track starting at tfdt 0
+    fn close_cue_window(&mut self, duration_ns: u64) -> Result<(), G2gError> {
+        let mut segment =
+            alloc::format!("{WEBVTT_HEADER}\nX-TIMESTAMP-MAP=MPEGTS:0,LOCAL:00:00:00.000\n\n")
+                .into_bytes();
+        segment.append(&mut self.open_segment);
+        self.segment_start_pts_ns += duration_ns;
+        self.close_segment(&segment, duration_ns)
+    }
+
+    // windows are cut on time, not on cues, so the playlist also covers the gaps between cues
+    fn push_cue(&mut self, text: &[u8], pts_ns: u64, duration_ns: u64) -> Result<(), G2gError> {
+        let target = self.target_duration_ns();
+        while target > 0 && pts_ns >= self.segment_start_pts_ns.saturating_add(target) {
+            self.close_cue_window(target)?;
+        }
+        let end_ns = pts_ns.saturating_add(duration_ns);
+        let block = write_cue_block(
+            0,
+            pts_ns,
+            end_ns,
+            &String::from_utf8_lossy(text),
+            TextFormat::WebVtt,
+        );
+        self.open_segment.extend_from_slice(block.as_bytes());
+        self.last_cue_end_ns = self.last_cue_end_ns.max(end_ns);
+        Ok(())
+    }
+
+    fn close_open_cue_window(&mut self) -> Result<(), G2gError> {
+        if self.open_segment.is_empty() {
+            return Ok(());
+        }
+        let duration_ns = self
+            .last_cue_end_ns
+            .saturating_sub(self.segment_start_pts_ns);
+        self.close_cue_window(duration_ns)
+    }
+
     /// One fMP4 input frame: whole top-level boxes (an init segment, a fragment,
     /// or a CMAF chunk).
     fn push_bmff(&mut self, bytes: &[u8]) -> Result<(), G2gError> {
@@ -509,13 +572,32 @@ impl HlsSink {
     }
 }
 
-const PLAYLIST_CONTENT_TYPE: &str = "application/vnd.apple.mpegurl";
+pub(crate) const PLAYLIST_CONTENT_TYPE: &str = "application/vnd.apple.mpegurl";
 const TS_CONTENT_TYPE: &str = "video/mp2t";
 const FMP4_CONTENT_TYPE: &str = "video/mp4";
+const WEBVTT_CONTENT_TYPE: &str = "text/vtt";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SegmentFormat {
+    MpegTs,
+    Fmp4,
+    // timed text cues in, WebVTT segment files out
+    WebVtt,
+}
+
+impl SegmentFormat {
+    fn content_type(self) -> &'static str {
+        match self {
+            SegmentFormat::MpegTs => TS_CONTENT_TYPE,
+            SegmentFormat::Fmp4 => FMP4_CONTENT_TYPE,
+            SegmentFormat::WebVtt => WEBVTT_CONTENT_TYPE,
+        }
+    }
+}
 #[cfg(feature = "http-server")]
 const HTTP_DEFAULT_ADDRESS: &str = "localhost";
 
-fn basename(path: &str) -> &str {
+pub(crate) fn basename(path: &str) -> &str {
     path.rsplit(['/', '\\']).next().unwrap_or(path)
 }
 
@@ -526,6 +608,9 @@ fn accepted_caps() -> Vec<Caps> {
         },
         Caps::ByteStream {
             encoding: ByteStreamEncoding::IsoBmff,
+        },
+        Caps::Text {
+            format: TextFormat::Utf8,
         },
     ])
 }
@@ -543,7 +628,7 @@ impl AsyncElement for HlsSink {
     }
 
     fn intercept_caps(&self, upstream_caps: &Caps) -> Result<Caps, G2gError> {
-        encoding_of(upstream_caps)?;
+        segment_format_of(upstream_caps)?;
         Ok(upstream_caps.clone())
     }
 
@@ -552,18 +637,17 @@ impl AsyncElement for HlsSink {
     }
 
     fn configure_pipeline(&mut self, absolute_caps: &Caps) -> Result<ConfigureOutcome, G2gError> {
-        let encoding = encoding_of(absolute_caps)?;
-        // MPEG-TS SAMPLE-AES needs a TS encryptor, which g2g has not got
-        if encoding == ByteStreamEncoding::MpegTs && !self.key_uri.is_empty() {
+        let segment_format = segment_format_of(absolute_caps)?;
+        // MPEG-TS SAMPLE-AES needs a TS encryptor, which g2g has not got, and WebVTT has no encryption
+        if segment_format != SegmentFormat::Fmp4 && !self.key_uri.is_empty() {
             return Err(G2gError::CapsMismatch);
         }
-        self.encoding = Some(encoding);
+        self.segment_format = Some(segment_format);
         #[cfg(feature = "http-server")]
         if let (Some(port), None) = (self.http_port, &self.file_server) {
-            self.file_server = Some(crate::httpserver::FileServer::bind(
-                &self.http_address,
-                port,
-            )?);
+            let server = crate::httpserver::FileServer::bind(&self.http_address, port)?;
+            self.publisher = Some(server.publisher().clone());
+            self.file_server = Some(server);
         }
         Ok(ConfigureOutcome::Accepted)
     }
@@ -583,24 +667,32 @@ impl AsyncElement for HlsSink {
                     let slice = frame
                         .domain
                         .require_system_slice(g2g_core::log::short_type_name::<Self>())?;
-                    match self.encoding.ok_or(G2gError::NotConfigured)? {
-                        ByteStreamEncoding::MpegTs => {
-                            self.push_ts(slice, frame.timing.pts_ns, frame.timing.keyframe)?
+                    let timing = frame.timing;
+                    match self.segment_format.ok_or(G2gError::NotConfigured)? {
+                        SegmentFormat::MpegTs => {
+                            self.push_ts(slice, timing.pts_ns, timing.keyframe)?
                         }
-                        ByteStreamEncoding::IsoBmff => self.push_bmff(slice)?,
-                        _ => return Err(G2gError::CapsMismatch),
+                        SegmentFormat::Fmp4 => self.push_bmff(slice)?,
+                        SegmentFormat::WebVtt => {
+                            self.push_cue(slice, timing.pts_ns, timing.duration_ns)?
+                        }
                     }
                 }
                 PipelinePacket::Eos => {
-                    self.close_open_ts_segment()?;
-                    if let Some(segment) = self.fmp4.finish() {
-                        self.close_segment(&segment.bytes, segment.duration_ns)?;
+                    match self.segment_format.ok_or(G2gError::NotConfigured)? {
+                        SegmentFormat::MpegTs => self.close_open_ts_segment()?,
+                        SegmentFormat::Fmp4 => {
+                            if let Some(segment) = self.fmp4.finish() {
+                                self.close_segment(&segment.bytes, segment.duration_ns)?;
+                            }
+                        }
+                        SegmentFormat::WebVtt => self.close_open_cue_window()?,
                     }
                     self.playlist.end_list = true;
                     self.write_playlist()?;
                 }
                 PipelinePacket::CapsChanged(c) => {
-                    self.encoding = Some(encoding_of(&c)?);
+                    self.segment_format = Some(segment_format_of(&c)?);
                 }
                 _ => {}
             }
@@ -677,11 +769,17 @@ impl AsyncElement for HlsSink {
 
 /// The container a byte-stream caps names, rejecting anything this sink cannot
 /// segment.
-fn encoding_of(caps: &Caps) -> Result<ByteStreamEncoding, G2gError> {
+fn segment_format_of(caps: &Caps) -> Result<SegmentFormat, G2gError> {
     match caps {
         Caps::ByteStream {
-            encoding: encoding @ (ByteStreamEncoding::MpegTs | ByteStreamEncoding::IsoBmff),
-        } => Ok(*encoding),
+            encoding: ByteStreamEncoding::MpegTs,
+        } => Ok(SegmentFormat::MpegTs),
+        Caps::ByteStream {
+            encoding: ByteStreamEncoding::IsoBmff,
+        } => Ok(SegmentFormat::Fmp4),
+        Caps::Text {
+            format: TextFormat::Utf8,
+        } => Ok(SegmentFormat::WebVtt),
         _ => Err(G2gError::CapsMismatch),
     }
 }

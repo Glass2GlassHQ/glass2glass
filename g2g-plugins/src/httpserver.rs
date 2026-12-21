@@ -118,31 +118,11 @@ struct PublishedFile {
 
 type PublishedFiles = Arc<Mutex<BTreeMap<String, PublishedFile>>>;
 
-// answers GET and HEAD for the files published under their names, nothing else
-#[derive(Debug)]
-pub(crate) struct FileServer {
-    port: u16,
-    listener: Option<StdTcpListener>,
-    files: PublishedFiles,
-    task: Option<AbortOnDrop>,
-}
+// the file table a FileServer answers from, shared by every sink writing into one server
+#[derive(Debug, Clone, Default)]
+pub(crate) struct FilePublisher(PublishedFiles);
 
-impl FileServer {
-    pub(crate) fn bind(address: &str, port: u16) -> Result<Self, G2gError> {
-        let listener = bind(address, port)?;
-        let port = listener.local_addr().map_err(io_err)?.port();
-        Ok(Self {
-            port,
-            listener: Some(listener),
-            files: PublishedFiles::default(),
-            task: None,
-        })
-    }
-
-    pub(crate) fn port(&self) -> u16 {
-        self.port
-    }
-
+impl FilePublisher {
     pub(crate) fn publish(&self, name: &str, path: &str, content_type: &'static str) {
         let file = PublishedFile {
             path: path.into(),
@@ -156,7 +136,37 @@ impl FileServer {
     }
 
     fn published(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, PublishedFile>> {
-        self.files.lock().expect("published file map lock")
+        self.0.lock().expect("published file map lock")
+    }
+}
+
+// answers GET and HEAD for the files published under their names, nothing else
+#[derive(Debug)]
+pub(crate) struct FileServer {
+    port: u16,
+    listener: Option<StdTcpListener>,
+    files: FilePublisher,
+    task: Option<AbortOnDrop>,
+}
+
+impl FileServer {
+    pub(crate) fn bind(address: &str, port: u16) -> Result<Self, G2gError> {
+        let listener = bind(address, port)?;
+        let port = listener.local_addr().map_err(io_err)?.port();
+        Ok(Self {
+            port,
+            listener: Some(listener),
+            files: FilePublisher::default(),
+            task: None,
+        })
+    }
+
+    pub(crate) fn port(&self) -> u16 {
+        self.port
+    }
+
+    pub(crate) fn publisher(&self) -> &FilePublisher {
+        &self.files
     }
 
     // needs the tokio runtime, so it runs from `process` rather than configure
@@ -167,7 +177,7 @@ impl FileServer {
         let listener = TcpListener::from_std(listener).map_err(io_err)?;
         self.task = Some(AbortOnDrop(tokio::spawn(accept_file_requests(
             listener,
-            self.files.clone(),
+            self.files.0.clone(),
         ))));
         Ok(())
     }

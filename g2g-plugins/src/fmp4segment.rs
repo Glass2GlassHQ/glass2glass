@@ -9,6 +9,11 @@ use g2g_core::G2gError;
 use crate::fmp4::{parse_trun, tfdt_base_decode_time, tfhd_defaults, trun_first_sample_is_sync};
 use crate::mp4box::{be32, boxes, find_box, find_path};
 
+pub(crate) fn segment_bits_per_second(length_bytes: usize, duration_ns: u64) -> Option<u64> {
+    let bits = length_bytes as u128 * 8 * 1_000_000_000;
+    Some((bits / u128::from((duration_ns > 0).then_some(duration_ns)?)) as u64)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct FragmentInfo {
     pub(crate) track_id: u32,

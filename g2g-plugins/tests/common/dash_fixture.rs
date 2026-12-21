@@ -212,3 +212,20 @@ pub(crate) fn ffmpeg_encode(dir: &Path, name: &str, args: &[&str]) -> Vec<u8> {
     assert!(status.success(), "ffmpeg wrote {name}");
     std::fs::read(path).unwrap()
 }
+
+// one half-second cue at the start of every second
+pub(crate) fn text_cues(seconds: usize) -> Vec<(Vec<u8>, FrameTiming)> {
+    (0..seconds as u64)
+        .map(|second| {
+            (
+                format!("cue {second}").into_bytes(),
+                FrameTiming {
+                    pts_ns: second * 1_000_000_000,
+                    dts_ns: second * 1_000_000_000,
+                    duration_ns: 500_000_000,
+                    ..FrameTiming::default()
+                },
+            )
+        })
+        .collect()
+}
