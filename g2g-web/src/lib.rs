@@ -25,9 +25,10 @@ use wasm_bindgen_futures::spawn_local;
 
 use g2g_core::element::DynAsyncElement;
 use g2g_core::runtime::{
-    run_linear_chain, run_simple_pipeline, run_source_transform_sink, SourceLoop,
+    run_graph, run_linear_chain, run_simple_pipeline, run_source_transform_sink, GraphNodeRef,
+    SourceLoop,
 };
-use g2g_core::{AsyncElement, Caps, Dim, PropValue, Rate, VideoCodec};
+use g2g_core::{AsyncElement, Caps, Dim, Graph, LinkPolicy, PropValue, Rate, VideoCodec};
 
 use g2g_plugins::analyticsoverlay::AnalyticsOverlay;
 use g2g_plugins::canvassink::CanvasSink;
@@ -240,6 +241,11 @@ pub fn run_websocket_ortdetect_to_canvas(url: String, canvas_id: String, model_u
 }
 
 #[wasm_bindgen]
+pub async fn load_detector(model_url: String) -> Result<(), JsValue> {
+    webortdetect::ort_init(&model_url).await
+}
+
+#[wasm_bindgen]
 pub async fn run_clip_detect_to_canvas(
     clip_url: String,
     canvas_id: String,
@@ -281,10 +287,25 @@ pub fn run_camera_detect_to_canvas(canvas_id: String, model_url: String) {
         // is still the newest one there is
         let mut sink = present_on_arrival(CanvasSink::new(canvas_id));
         let clock = WasmClock::new();
-        let transforms: Vec<&mut dyn DynAsyncElement> = vec![&mut det, &mut overlay];
+        let mut graph: Graph<GraphNodeRef<'_>> = Graph::new();
+        let camera = graph.add_source(GraphNodeRef::source_ref(&mut src));
+        let detector = graph.add_transform(GraphNodeRef::element_ref(&mut det));
+        let boxes = graph.add_transform(GraphNodeRef::element_ref(&mut overlay));
+        let canvas = graph.add_sink(GraphNodeRef::element_ref(&mut sink));
+        // the camera keeps capturing while the detector runs, and a blocking link
+        // queues those frames into seconds of lag
+        graph
+            .link_with(camera, detector, LinkPolicy::DropOldest)
+            .expect("the camera feeds the detector");
+        graph
+            .link(detector, boxes)
+            .expect("the detector feeds the overlay");
+        graph
+            .link(boxes, canvas)
+            .expect("the overlay feeds the canvas");
         report(
             "camera->ortdetect->overlay->canvas",
-            run_linear_chain(&mut src, transforms, &mut sink, &clock, 2).await,
+            run_graph(graph, &clock, 1).await,
         );
     });
 }

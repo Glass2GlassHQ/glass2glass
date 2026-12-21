@@ -1190,8 +1190,12 @@ behind it: `run_clip_detect_to_canvas` plays a committed MP4 through
 and `run_camera_detect_to_canvas` runs
 `WebCameraSrc -> WebOrtDetect -> AnalyticsOverlay -> CanvasSink`. The clip sink
 never drops late frames, so a detector slower than the clip plays it in slow
-motion rather than freezing on the last on-time frame, and the camera sink runs
-with `sync=false`, since its newest frame is the one to show. The pages workflow
+motion rather than freezing on the last on-time frame. The camera graph links
+the source to the detector with `LinkPolicy::DropOldest` at capacity 1, so the
+detector always takes the newest frame, and its sink runs with `sync=false`. The
+page calls `load_detector` on start, so the model downloads while the source
+opens, and `ort-shim.js` fetches the model and the ONNX Runtime binary itself to
+report download progress to the page as `g2g-progress` events. The pages workflow
 builds `g2g-web` with wasm-pack into `docs/demo/pkg`.
 
 ### QNX

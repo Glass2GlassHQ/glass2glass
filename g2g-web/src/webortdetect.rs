@@ -51,7 +51,7 @@ use wasm_bindgen::JsCast;
 #[wasm_bindgen(module = "/ort-shim.js")]
 extern "C" {
     #[wasm_bindgen(js_name = ort_init, catch)]
-    async fn ort_init(model_url: &str) -> Result<(), JsValue>;
+    pub(crate) async fn ort_init(model_url: &str) -> Result<(), JsValue>;
 
     #[wasm_bindgen(js_name = ort_run, catch)]
     async fn ort_run(data: Vec<f32>, n: u32, c: u32, h: u32, w: u32) -> Result<JsValue, JsValue>;

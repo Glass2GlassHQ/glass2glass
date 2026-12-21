@@ -36,6 +36,8 @@
             background: var(--accent); color: var(--bg-primary); border: none;
         }
         button:disabled { opacity: 0.4; cursor: default; }
+        progress { width: 100%; height: 8px; accent-color: var(--accent); margin-bottom: 4px; }
+        progress[hidden] { display: none; }
         #status { min-height: 1.6em; color: var(--text-tertiary); font-family: 'JetBrains Mono', monospace; font-size: 0.85rem; }
         #status.error { color: var(--rose); }
         .stage {
@@ -56,13 +58,15 @@
 <main>
     <h1>Object detection in the browser</h1>
     <p>This page runs a glass2glass pipeline compiled to WebAssembly. The browser's own decoder decodes the video, a YOLOv8n model finds people, cars and other objects in each frame, and the pipeline draws the boxes onto the canvas. No server is involved: every frame stays in this tab.</p>
-    <p>The model runs on the GPU through WebGPU when the browser has it, and on the CPU otherwise. The first start downloads the 13 MB model, so it takes a few seconds.</p>
+    <p>The model runs on the GPU through WebGPU when the browser has it, and on the CPU otherwise. The first start downloads about 20 MB: the 13 MB model and ONNX Runtime.</p>
 
     <div class="controls">
         <button id="clip" disabled>Play the clip</button>
         <button id="camera" disabled>Use my camera</button>
     </div>
+    <progress id="progress" max="1" hidden></progress>
     <div id="status">Loading the pipeline...</div>
+    <div id="device" class="note"></div>
     <div class="stage"><canvas id="video"></canvas></div>
 
     <p style="margin-top: 24px">The clip runs this graph:</p>
@@ -72,12 +76,13 @@
     <p class="note"><a href="../">Back to glass2glass</a></p>
 </main>
 <script type="module">
-    import init, { run_clip_detect_to_canvas, run_camera_detect_to_canvas } from "./pkg/g2g_web.js";
+    import init, { load_detector, run_clip_detect_to_canvas, run_camera_detect_to_canvas } from "./pkg/g2g_web.js";
 
     const MODEL_URL = "https://huggingface.co/Serotina/sentis-YOLOv8n-image/resolve/main/yolov8n.onnx";
     const CLIP_URL = "clip.mp4";
 
     const status = document.getElementById("status");
+    const progress = document.getElementById("progress");
     const clipButton = document.getElementById("clip");
     const cameraButton = document.getElementById("camera");
 
@@ -86,13 +91,44 @@
         status.className = isError ? "error" : "";
     }
 
+    const megabytes = (bytes) => (bytes / 1e6).toFixed(1);
+    const downloaded = { runtime: 0, model: 0 };
+    let modelTotal = 0;
+    let loading = false;
+
+    // the model and the ONNX runtime download in parallel. The runtime arrives
+    // compressed, so only the model has a known size to fill the bar with.
+    window.addEventListener("g2g-progress", ({ detail }) => {
+        if (detail.stage === "runtime" || detail.stage === "model") {
+            downloaded[detail.stage] = detail.loaded;
+            if (detail.stage === "model") modelTotal = detail.total;
+            progress.hidden = false;
+            if (modelTotal) progress.value = downloaded.model / modelTotal;
+            else progress.removeAttribute("value");
+            const model = modelTotal
+                ? `${megabytes(downloaded.model)} of ${megabytes(modelTotal)} MB`
+                : `${megabytes(downloaded.model)} MB`;
+            show(`Downloading the YOLOv8n model (${model}) and ONNX Runtime (${megabytes(downloaded.runtime)} MB)...`);
+        } else if (detail.stage === "session") {
+            progress.removeAttribute("value");
+            const device = detail.providers[0] === "webgpu" ? "the GPU (WebGPU)" : "the CPU";
+            show(`Starting the model on ${device}...`);
+        } else if (detail.stage === "ready") {
+            progress.hidden = true;
+            loading = false;
+            document.getElementById("device").textContent = detail.providers[0] === "webgpu"
+                ? "Detection runs on the GPU through WebGPU."
+                : "This browser has no WebGPU, so detection runs on the CPU at a few frames per second.";
+        }
+    });
+
     // the pipeline reports progress and errors on the console
     for (const level of ["log", "error"]) {
         const original = console[level];
         console[level] = (...args) => {
             original(...args);
             const text = args.join(" ");
-            if (text.startsWith("g2g[")) show(text, level === "error");
+            if (text.startsWith("g2g[") && (!loading || level === "error")) show(text, level === "error");
         };
     }
 
@@ -113,9 +149,21 @@
         }
     }
 
+    function startDetector() {
+        loading = true;
+        progress.hidden = false;
+        progress.removeAttribute("value");
+        show("Loading the model...");
+        load_detector(MODEL_URL).catch((error) => {
+            loading = false;
+            progress.hidden = true;
+            show("Could not load the model: " + error, true);
+        });
+    }
+
     clipButton.addEventListener("click", async () => {
         setRunning(true);
-        show("Loading the model and the clip...");
+        startDetector();
         try {
             await run_clip_detect_to_canvas(CLIP_URL, "video", MODEL_URL);
             show("The clip finished.");
@@ -127,7 +175,7 @@
 
     cameraButton.addEventListener("click", () => {
         setRunning(true);
-        show("Loading the model and opening the camera...");
+        startDetector();
         run_camera_detect_to_canvas("video", MODEL_URL);
     });
 </script>
