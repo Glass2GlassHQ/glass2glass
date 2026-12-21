@@ -66,7 +66,7 @@ async fn live_window_lists_only_the_segments_still_on_disk() {
     assert_eq!(mpd.suggested_presentation_delay_secs, Some(0.5));
     assert_eq!(mpd.time_shift_buffer_depth_secs, Some(2.0));
     assert_eq!(mpd.utc_timings[0].value, "https://time.example/");
-    let representation = &mpd.periods[0].representations[0];
+    let representation = &mpd.periods[0].adaptation_sets[0].representations[0];
     let live = template(representation);
     let ticks_per_segment = TARGET_DURATION_SECS * u64::from(live.timescale);
     assert_eq!(live.start_number, 4);
@@ -78,7 +78,7 @@ async fn live_window_lists_only_the_segments_still_on_disk() {
     assert!(!mpd.dynamic);
     assert_eq!(mpd.duration_secs, GOPS as f64);
     assert!(mpd.utc_timings.is_empty());
-    let ended = template(&mpd.periods[0].representations[0]);
+    let ended = template(&mpd.periods[0].adaptation_sets[0].representations[0]);
     assert_eq!(ended.start_number, 5);
     let listed = ended.segments(mpd.duration_secs);
     assert_eq!(listed.len(), MAX_FILES as usize);

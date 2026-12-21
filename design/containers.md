@@ -2271,8 +2271,8 @@ method and `hlssrc` does not play it. `key-uri` on MPEG-TS input fails configure
 ### dashsink
 
 `dashsink::DashSink` (`dash`) writes a DASH MPD and its segments. Each input pad
-takes one CMAF track file from `mp4mux cmaf=true` and becomes one Representation
-in its own AdaptationSet, named `video_N` or `audio_N` after the pad index. The
+takes one CMAF track file from `mp4mux cmaf=true` and becomes one Representation,
+named `video_N`, `audio_N` or `text_N` after the pad index. The
 muxers stay upstream, as with `hlssink`, so a GStreamer `dashsink` line needs an
 `mp4mux cmaf=true` added per stream. The first `ftyp` on each pad must list the
 `cmfc` brand and the `moov` must hold one `trak`. Any other input fails the
@@ -2303,6 +2303,19 @@ with `startNumber` and the first `t` advanced to match and
 reached EOS the MPD turns static with a `mediaPresentationDuration`, as gst's
 `dashsink2` does. The `http-server` feature serves the MPD, init segments and
 segments through the same `FileServer` as `hlssink` (`m2782_dashsink_live`).
+
+Inputs share an AdaptationSet, in pad order, when their content type, sample
+entry fourcc (the `frma` format when encrypted), `mdhd` language and
+ContentProtection all match, so a bitrate ladder of one codec forms one set and
+each audio language its own. A player switching Representations skips or repeats
+media unless segment N starts at the same instant in each, so every MPD write
+compares the listed segment starts across a set, to one tick of the coarser
+timescale, and at EOS the segment counts. A mismatch fails the push, naming both
+inputs. `segmentAlignment="true"` is written only on a set of more than one
+Representation. A `wvtt` input (M2785) becomes a `text` set with
+`mimeType="application/mp4"` and `codecs="wvtt"`. `Period::select`, which
+`dashsrc` uses, picks from the video set. ffprobe lists every rendition of a
+ladder (`m2786_dashsink_ladder`).
 
 An init segment with an `encv` or `enca` sample entry gets ContentProtection on
 its AdaptationSet: `urn:mpeg:dash:mp4protection:2011` with the scheme as `value`

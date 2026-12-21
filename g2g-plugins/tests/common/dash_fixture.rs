@@ -5,6 +5,7 @@
 #![allow(dead_code)] // each test file uses a different part of this
 
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use g2g_core::frame::{FrameTiming, PipelinePacket};
 use g2g_core::{
@@ -164,4 +165,50 @@ impl OutputSink for Body {
         }
         core::task::Poll::Ready(Ok(PushOutcome::Accepted))
     }
+}
+
+// ffmpeg writes an access unit delimiter ahead of every access unit with aud=1
+pub(crate) fn split_access_units(stream: &[u8], frame_ns: u64) -> Vec<(Vec<u8>, FrameTiming)> {
+    const DELIMITER: [u8; 5] = [0, 0, 0, 1, 0x09];
+    let starts: Vec<usize> = stream
+        .windows(DELIMITER.len())
+        .enumerate()
+        .filter(|(_, window)| *window == DELIMITER)
+        .map(|(at, _)| at)
+        .collect();
+    let ends = starts.iter().skip(1).copied().chain([stream.len()]);
+    starts
+        .iter()
+        .zip(ends)
+        .enumerate()
+        .map(|(index, (&start, end))| {
+            let bytes = stream[start..end].to_vec();
+            let idr = bytes
+                .windows(4)
+                .any(|window| window[..3] == [0, 0, 1] && window[3] & 0x1F == 5);
+            let pts_ns = index as u64 * frame_ns;
+            (
+                bytes,
+                FrameTiming {
+                    pts_ns,
+                    dts_ns: pts_ns,
+                    duration_ns: frame_ns,
+                    keyframe: idr,
+                    ..FrameTiming::default()
+                },
+            )
+        })
+        .collect()
+}
+
+pub(crate) fn ffmpeg_encode(dir: &Path, name: &str, args: &[&str]) -> Vec<u8> {
+    let path = dir.join(name);
+    let status = Command::new("ffmpeg")
+        .args(["-y", "-loglevel", "error"])
+        .args(args)
+        .arg(&path)
+        .status()
+        .unwrap();
+    assert!(status.success(), "ffmpeg wrote {name}");
+    std::fs::read(path).unwrap()
 }

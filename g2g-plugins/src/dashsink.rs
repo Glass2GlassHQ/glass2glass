@@ -26,8 +26,8 @@ use crate::mp4box::{
     boxes, find_box, find_path, mp4_box, protected_entry_sinf, sample_entry_info, SampleEntryInfo,
 };
 use crate::mpd::{
-    write_mpd, ContentProtection, Mpd, Period, Representation, SegmentSource, SegmentTemplate,
-    TimelineEntry, TimelineRepeat, UtcTiming, MP4_PROTECTION_SCHEME,
+    write_mpd, AdaptationSet, ContentProtection, Mpd, Period, Representation, SegmentSource,
+    SegmentTemplate, TimelineEntry, TimelineRepeat, UtcTiming, MP4_PROTECTION_SCHEME,
 };
 use crate::textencoding::{base64_encode, uuid_text};
 
@@ -43,6 +43,7 @@ struct RepresentationTrack {
     id: String,
     entry: SampleEntryInfo,
     timescale: u32,
+    lang: Option<String>,
     content_protections: Vec<ContentProtection>,
 }
 
@@ -75,11 +76,28 @@ fn content_protections(moov: &[u8], entries: &[u8]) -> Result<Vec<ContentProtect
 }
 
 impl RepresentationTrack {
-    fn content_type(&self) -> &'static str {
+    fn mime_type(&self) -> &'static str {
         match self.entry {
             SampleEntryInfo::Video { .. } => "video/mp4",
             SampleEntryInfo::Audio { .. } => "audio/mp4",
+            SampleEntryInfo::Text { .. } => "application/mp4",
         }
+    }
+
+    fn codecs(&self) -> &str {
+        match &self.entry {
+            SampleEntryInfo::Video { codecs, .. }
+            | SampleEntryInfo::Audio { codecs, .. }
+            | SampleEntryInfo::Text { codecs } => codecs,
+        }
+    }
+
+    // a player switches only between Representations of one codec, language and key
+    fn switchable_with(&self, other: &RepresentationTrack) -> bool {
+        content_type(&self.entry) == content_type(&other.entry)
+            && self.codecs().split('.').next() == other.codecs().split('.').next()
+            && self.lang == other.lang
+            && self.content_protections == other.content_protections
     }
 
     fn segment_name(&self, number: u64) -> String {
@@ -214,7 +232,8 @@ impl DashSink {
         &self,
         input: usize,
         init: &[u8],
-    ) -> Result<(SampleEntryInfo, Vec<ContentProtection>), G2gError> {
+        timescale: u32,
+    ) -> Result<RepresentationTrack, G2gError> {
         let ftyp = find_box(init, b"ftyp").ok_or(G2gError::CapsMismatch)?;
         // ftyp: major brand, minor version, then the compatible brands
         let is_cmaf = ftyp
@@ -232,8 +251,9 @@ impl DashSink {
             );
             return Err(G2gError::CapsMismatch);
         }
-        let stsd = find_path(moov, &[b"trak", b"mdia", b"minf", b"stbl", b"stsd"])
-            .ok_or(G2gError::CapsMismatch)?;
+        let mdia = find_path(moov, &[b"trak", b"mdia"]).ok_or(G2gError::CapsMismatch)?;
+        let mdhd = find_box(mdia, b"mdhd").ok_or(G2gError::CapsMismatch)?;
+        let stsd = find_path(mdia, &[b"minf", b"stbl", b"stsd"]).ok_or(G2gError::CapsMismatch)?;
         let entries = stsd.get(8..).ok_or(G2gError::CapsMismatch)?;
         let entry = sample_entry_info(entries).inspect_err(|_| {
             g2g_error!(
@@ -247,7 +267,13 @@ impl DashSink {
                 "input {input}: the track's protection boxes are malformed"
             );
         })?;
-        Ok((entry, protections))
+        Ok(RepresentationTrack {
+            id: alloc::format!("{}_{input}", content_type(&entry)),
+            entry,
+            timescale,
+            lang: crate::fmp4::read_mdhd(mdhd)?.language,
+            content_protections: protections,
+        })
     }
 
     fn start_representation(&mut self, input: usize) -> Result<(), G2gError> {
@@ -256,21 +282,11 @@ impl DashSink {
             return Ok(());
         };
         let init = state.segmenter.init().to_vec();
-        let (entry, content_protections) = self.check_cmaf_init(input, &init)?;
-        let kind = match entry {
-            SampleEntryInfo::Video { .. } => "video",
-            SampleEntryInfo::Audio { .. } => "audio",
-        };
-        let track = RepresentationTrack {
-            id: alloc::format!("{kind}_{input}"),
-            entry,
-            timescale,
-            content_protections,
-        };
+        let track = self.check_cmaf_init(input, &init, timescale)?;
         self.write_file(
             &alloc::format!("{}_init.mp4", track.id),
             &init,
-            track.content_type(),
+            track.mime_type(),
         )?;
         self.representations[input].track = Some(track);
         Ok(())
@@ -286,7 +302,7 @@ impl DashSink {
         self.write_file(
             &track.segment_name(state.next_number),
             &segment.bytes,
-            track.content_type(),
+            track.mime_type(),
         )?;
 
         let state = &mut self.representations[input];
@@ -330,10 +346,109 @@ impl DashSink {
         Ok(())
     }
 
+    // pad order decides set order, and each input joins the first set it can switch within
+    fn adaptation_set_inputs(&self) -> Result<Vec<Vec<usize>>, G2gError> {
+        let mut sets: Vec<Vec<usize>> = Vec::new();
+        for (input, state) in self.representations.iter().enumerate() {
+            let track = state.track.as_ref().ok_or(G2gError::NotConfigured)?;
+            let joined = sets.iter_mut().find(|set| {
+                let first = self.representations[set[0]].track.as_ref();
+                first.is_some_and(|first| first.switchable_with(track))
+            });
+            match joined {
+                Some(set) => set.push(input),
+                None => sets.push(Vec::from([input])),
+            }
+        }
+        Ok(sets)
+    }
+
+    // a player switching Representations mid-stream skips or repeats media unless segment N starts at the same instant in each
+    fn check_segment_alignment(&self, inputs: &[usize]) -> Result<(), G2gError> {
+        let Some((&first, others)) = inputs.split_first() else {
+            return Ok(());
+        };
+        let reference = &self.representations[first];
+        let reference_timescale = reference
+            .track
+            .as_ref()
+            .ok_or(G2gError::NotConfigured)?
+            .timescale;
+        for &input in others {
+            let state = &self.representations[input];
+            let timescale = state
+                .track
+                .as_ref()
+                .ok_or(G2gError::NotConfigured)?
+                .timescale;
+            let misaligned = state.listed.iter().find(|segment| {
+                reference
+                    .listed
+                    .iter()
+                    .find(|other| other.number == segment.number)
+                    .is_some_and(|other| {
+                        !same_instant(
+                            (other.start_ticks, reference_timescale),
+                            (segment.start_ticks, timescale),
+                        )
+                    })
+            });
+            let both_ended = reference.ended && state.ended;
+            if let Some(segment) = misaligned {
+                g2g_error!(
+                    self,
+                    "inputs {first} and {input}: segment {} starts at different times, so their encoders need keyframes at the same positions",
+                    segment.number
+                );
+                return Err(G2gError::CapsMismatch);
+            }
+            if both_ended && reference.next_number != state.next_number {
+                g2g_error!(
+                    self,
+                    "inputs {first} and {input} were cut into different numbers of segments, so their encoders need keyframes at the same positions"
+                );
+                return Err(G2gError::CapsMismatch);
+            }
+        }
+        Ok(())
+    }
+
+    fn representation(&self, input: usize) -> Result<Representation, G2gError> {
+        let state = &self.representations[input];
+        let track = state.track.as_ref().ok_or(G2gError::NotConfigured)?;
+        let mut timeline = Vec::new();
+        for segment in &state.listed {
+            append_to_timeline(&mut timeline, segment.start_ticks, segment.duration_ticks);
+        }
+        let (width, height) = match &track.entry {
+            SampleEntryInfo::Video { width, height, .. } => {
+                (Some(u32::from(*width)), Some(u32::from(*height)))
+            }
+            SampleEntryInfo::Audio { .. } | SampleEntryInfo::Text { .. } => (None, None),
+        };
+        Ok(Representation {
+            id: track.id.clone(),
+            bandwidth: state.peak_bits_per_second,
+            width,
+            height,
+            codecs: Some(String::from(track.codecs())),
+            mime_type: Some(String::from(track.mime_type())),
+            source: SegmentSource::Template(SegmentTemplate {
+                initialization: Some(String::from(INIT_TEMPLATE)),
+                media: String::from(MEDIA_TEMPLATE),
+                start_number: state.listed.front().map_or(state.next_number, |s| s.number),
+                duration: 0,
+                timescale: track.timescale,
+                presentation_time_offset: 0,
+                availability_time_offset: None,
+                timeline,
+            }),
+        })
+    }
+
     fn manifest(&self) -> Result<Mpd, G2gError> {
         // a live MPD turns static once every input has ended
         let dynamic = self.dynamic && !self.representations.iter().all(|state| state.ended);
-        let mut representations = Vec::new();
         let mut end_secs = 0.0f64;
         let mut shortest_listed_secs = f64::INFINITY;
         for state in &self.representations {
@@ -345,42 +460,23 @@ impl DashSink {
             }
             let listed_ticks: u64 = state.listed.iter().map(|s| s.duration_ticks).sum();
             shortest_listed_secs = shortest_listed_secs.min(listed_ticks as f64 / timescale);
-            let mut timeline = Vec::new();
-            for segment in &state.listed {
-                append_to_timeline(&mut timeline, segment.start_ticks, segment.duration_ticks);
-            }
-            let (codecs, width, height, mime_type) = match &track.entry {
-                SampleEntryInfo::Video {
-                    codecs,
-                    width,
-                    height,
-                } => (
-                    codecs,
-                    Some(u32::from(*width)),
-                    Some(u32::from(*height)),
-                    "video/mp4",
-                ),
-                SampleEntryInfo::Audio { codecs, .. } => (codecs, None, None, "audio/mp4"),
-            };
-            let start_number = state.listed.front().map_or(state.next_number, |s| s.number);
-            representations.push(Representation {
-                id: track.id.clone(),
-                bandwidth: state.peak_bits_per_second,
-                width,
-                height,
-                codecs: Some(codecs.clone()),
-                mime_type: Some(String::from(mime_type)),
-                content_protections: track.content_protections.clone(),
-                source: SegmentSource::Template(SegmentTemplate {
-                    initialization: Some(String::from(INIT_TEMPLATE)),
-                    media: String::from(MEDIA_TEMPLATE),
-                    start_number,
-                    duration: 0,
-                    timescale: track.timescale,
-                    presentation_time_offset: 0,
-                    availability_time_offset: None,
-                    timeline,
-                }),
+        }
+        let mut adaptation_sets = Vec::new();
+        for inputs in self.adaptation_set_inputs()? {
+            self.check_segment_alignment(&inputs)?;
+            let first = self.representations[inputs[0]]
+                .track
+                .as_ref()
+                .ok_or(G2gError::NotConfigured)?;
+            adaptation_sets.push(AdaptationSet {
+                content_type: Some(String::from(content_type(&first.entry))),
+                lang: first.lang.clone(),
+                segment_alignment: inputs.len() > 1,
+                content_protections: first.content_protections.clone(),
+                representations: inputs
+                    .iter()
+                    .map(|&input| self.representation(input))
+                    .collect::<Result<_, _>>()?,
             });
         }
         let milliseconds = |ms: u64| (ms > 0).then_some(ms as f64 / 1000.0);
@@ -403,7 +499,7 @@ impl DashSink {
                 start_secs: 0.0,
                 duration_secs: None,
                 base_url: None,
-                representations,
+                adaptation_sets,
             }]),
             utc_timings: if dynamic && !self.utc_timing_url.is_empty() {
                 Vec::from([UtcTiming {
@@ -460,6 +556,24 @@ impl DashSink {
 
 // ISO/IEC 23009-1 UTCTiming scheme: an HTTP GET returning an xs:dateTime
 const UTC_TIMING_HTTP_XSDATE: &str = "urn:mpeg:dash:utc:http-xsdate:2014";
+
+// ISO/IEC 23009-1 AdaptationSet@contentType
+fn content_type(entry: &SampleEntryInfo) -> &'static str {
+    match entry {
+        SampleEntryInfo::Video { .. } => "video",
+        SampleEntryInfo::Audio { .. } => "audio",
+        SampleEntryInfo::Text { .. } => "text",
+    }
+}
+
+// equal to within one tick of the coarser timescale
+fn same_instant(a: (u64, u32), b: (u64, u32)) -> bool {
+    let (a_ticks, a_timescale) = a;
+    let (b_ticks, b_timescale) = b;
+    let a_scaled = u128::from(a_ticks) * u128::from(b_timescale);
+    let b_scaled = u128::from(b_ticks) * u128::from(a_timescale);
+    a_scaled.abs_diff(b_scaled) <= u128::from(a_timescale.max(b_timescale))
+}
 
 fn unix_now() -> f64 {
     std::time::SystemTime::now()

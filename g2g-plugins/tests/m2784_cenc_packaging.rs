@@ -255,13 +255,14 @@ async fn the_mpd_names_the_scheme_key_id_and_original_codec() {
         let mut sink = dash_sink(&dir, 1, TARGET_DURATION_SECS);
         package(&mut sink, &[cmaf_track(scheme).await]).await;
         let mpd = read_mpd(&dir);
-        let representation = &mpd.periods[0].representations[0];
+        let set = &mpd.periods[0].adaptation_sets[0];
+        let representation = &set.representations[0];
         assert!(representation
             .codecs
             .as_deref()
             .unwrap()
             .starts_with("avc1."));
-        let protections = &representation.content_protections;
+        let protections = &set.content_protections;
         let mp4protection = protections
             .iter()
             .find(|p| p.scheme_id_uri == MP4_PROTECTION_SCHEME)

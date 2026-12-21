@@ -11,8 +11,8 @@ use hls_mux_fixture::{bytestream, frame, h264_caps, synthetic_aus, CaptureSink, 
 #[path = "common/dash_fixture.rs"]
 mod dash_fixture;
 use dash_fixture::{
-    aac_caps, audio_access_units, cmaf_mux, concat, listed_bytes, media_files, mux, package,
-    read_mpd, template, Body,
+    aac_caps, audio_access_units, cmaf_mux, concat, ffmpeg_encode, listed_bytes, media_files, mux,
+    package, read_mpd, split_access_units, template, Body,
 };
 
 const TARGET_DURATION_SECS: u64 = 2;
@@ -52,9 +52,15 @@ async fn av_vod_timeline_lists_every_segment_on_disk() {
     let mpd = read_mpd(&dir);
     assert!(!mpd.dynamic);
     assert_eq!(mpd.min_buffer_time_secs, Some(2.0));
-    let representations = &mpd.periods[0].representations;
-    assert_eq!(representations.len(), 2);
-    let (video_rep, audio_rep) = (&representations[0], &representations[1]);
+    let sets = &mpd.periods[0].adaptation_sets;
+    assert_eq!(
+        sets.len(),
+        2,
+        "audio and video cannot switch into each other"
+    );
+    assert_eq!(sets[0].content_type.as_deref(), Some("video"));
+    assert_eq!(sets[1].content_type.as_deref(), Some("audio"));
+    let (video_rep, audio_rep) = (&sets[0].representations[0], &sets[1].representations[0]);
     assert_eq!(video_rep.id, "video_0");
     assert_eq!(video_rep.codecs.as_deref(), Some("avc1.42001E"));
     assert_eq!(video_rep.mime_type.as_deref(), Some("video/mp4"));
@@ -151,40 +157,6 @@ async fn rejects_input_that_is_not_a_cmaf_track_file() {
         .is_err());
 }
 
-// ffmpeg writes an access unit delimiter ahead of every access unit with aud=1
-fn split_access_units(stream: &[u8], frame_ns: u64) -> Vec<(Vec<u8>, FrameTiming)> {
-    const DELIMITER: [u8; 5] = [0, 0, 0, 1, 0x09];
-    let starts: Vec<usize> = stream
-        .windows(DELIMITER.len())
-        .enumerate()
-        .filter(|(_, window)| *window == DELIMITER)
-        .map(|(at, _)| at)
-        .collect();
-    let ends = starts.iter().skip(1).copied().chain([stream.len()]);
-    starts
-        .iter()
-        .zip(ends)
-        .enumerate()
-        .map(|(index, (&start, end))| {
-            let bytes = stream[start..end].to_vec();
-            let idr = bytes
-                .windows(4)
-                .any(|window| window[..3] == [0, 0, 1] && window[3] & 0x1F == 5);
-            let pts_ns = index as u64 * frame_ns;
-            (
-                bytes,
-                FrameTiming {
-                    pts_ns,
-                    dts_ns: pts_ns,
-                    duration_ns: frame_ns,
-                    keyframe: idr,
-                    ..FrameTiming::default()
-                },
-            )
-        })
-        .collect()
-}
-
 // ADTS frame_length is 13 bits starting at bit 30 of the header
 fn split_adts(stream: &[u8], frame_ns: u64) -> Vec<(Vec<u8>, FrameTiming)> {
     let mut frames = Vec::new();
@@ -207,18 +179,6 @@ fn split_adts(stream: &[u8], frame_ns: u64) -> Vec<(Vec<u8>, FrameTiming)> {
         at += length;
     }
     frames
-}
-
-fn ffmpeg_encode(dir: &Path, name: &str, args: &[&str]) -> Vec<u8> {
-    let path = dir.join(name);
-    let status = Command::new("ffmpeg")
-        .args(["-y", "-loglevel", "error"])
-        .args(args)
-        .arg(&path)
-        .status()
-        .unwrap();
-    assert!(status.success(), "ffmpeg wrote {name}");
-    std::fs::read(path).unwrap()
 }
 
 // CI runners have no ffmpeg or ffprobe, so this skips there

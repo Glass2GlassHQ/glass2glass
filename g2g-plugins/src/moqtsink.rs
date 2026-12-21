@@ -2059,6 +2059,9 @@ fn selection_params(entries: &[u8]) -> String {
         }) => format!(
             ",\"selectionParams\":{{\"codec\":\"{codecs}\",\"samplerate\":{sample_rate},\"channelConfig\":\"{channels}\"}}"
         ),
+        Ok(SampleEntryInfo::Text { codecs }) => {
+            format!(",\"selectionParams\":{{\"codec\":\"{codecs}\"}}")
+        }
         Err(_) => String::new(),
     }
 }

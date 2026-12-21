@@ -45,8 +45,28 @@ pub struct Representation {
     pub mime_type: Option<String>,
     /// How this Representation's segments are addressed.
     pub source: SegmentSource,
-    // its own ContentProtection descriptors and its AdaptationSet's
+}
+
+// ISO/IEC 23009-1 5.3.3: Representations a player can switch between
+#[derive(Debug, Clone, PartialEq)]
+pub struct AdaptationSet {
+    pub content_type: Option<String>,
+    pub lang: Option<String>,
+    pub segment_alignment: bool,
     pub content_protections: Vec<ContentProtection>,
+    pub representations: Vec<Representation>,
+}
+
+impl AdaptationSet {
+    fn is_video(&self) -> bool {
+        self.content_type.as_deref() == Some("video")
+            || self.representations.iter().any(|representation| {
+                representation
+                    .mime_type
+                    .as_deref()
+                    .is_some_and(|mime_type| mime_type.starts_with("video/"))
+            })
+    }
 }
 
 // ISO/IEC 23009-1 5.8.4.1 with the ISO/IEC 23001-7 cenc attributes
@@ -374,7 +394,7 @@ pub struct Period {
     /// The nearest `BaseURL` inside this Period (Period / AdaptationSet /
     /// Representation level), resolved against the MPD base by the source.
     pub base_url: Option<String>,
-    pub representations: Vec<Representation>,
+    pub adaptation_sets: Vec<AdaptationSet>,
 }
 
 /// The wall-clock parameters of a dynamic presentation, resolved for one Period.
@@ -873,9 +893,15 @@ pub fn parse_sidx(data: &[u8]) -> Option<Sidx> {
 
 impl Period {
     /// Pick the highest-bandwidth Representation at or below `max_bandwidth`
-    /// (the overall highest when `None`, the lowest when nothing fits).
+    /// (the overall highest when `None`, the lowest when nothing fits), from the
+    /// video AdaptationSet, or the first one when there is no video.
     pub fn select(&self, max_bandwidth: Option<u64>) -> Option<&Representation> {
-        select_by_bandwidth(&self.representations, |r| r.bandwidth, max_bandwidth)
+        let set = self
+            .adaptation_sets
+            .iter()
+            .find(|set| set.is_video())
+            .or_else(|| self.adaptation_sets.first())?;
+        select_by_bandwidth(&set.representations, |r| r.bandwidth, max_bandwidth)
     }
 }
 
@@ -944,7 +970,7 @@ pub fn parse(xml: &str) -> Result<Mpd, MpdError> {
             start_secs: period.start_secs,
             duration_secs: period.duration_secs,
         });
-        if !period.representations.is_empty() {
+        if !period.adaptation_sets.is_empty() {
             periods.push(period);
         }
     }
@@ -1036,8 +1062,8 @@ pub fn write_mpd(mpd: &Mpd) -> Result<String, MpdError> {
     let protected = mpd
         .periods
         .iter()
-        .flat_map(|period| &period.representations)
-        .any(|representation| !representation.content_protections.is_empty());
+        .flat_map(|period| &period.adaptation_sets)
+        .any(|set| !set.content_protections.is_empty());
     if protected {
         let _ = write!(out, " xmlns:cenc=\"{CENC_NAMESPACE}\"");
     }
@@ -1074,14 +1100,33 @@ fn write_period(out: &mut String, period: &Period) -> Result<(), MpdError> {
     if let Some(base_url) = &period.base_url {
         let _ = writeln!(out, "    <BaseURL>{}</BaseURL>", xml_escape(base_url));
     }
-    for representation in &period.representations {
+    for set in &period.adaptation_sets {
+        write_adaptation_set(out, set)?;
+    }
+    out.push_str("  </Period>\n");
+    Ok(())
+}
+
+fn write_adaptation_set(out: &mut String, set: &AdaptationSet) -> Result<(), MpdError> {
+    use core::fmt::Write;
+    out.push_str("    <AdaptationSet");
+    if let Some(content_type) = &set.content_type {
+        let _ = write!(out, " contentType=\"{}\"", xml_escape(content_type));
+    }
+    if let Some(lang) = &set.lang {
+        let _ = write!(out, " lang=\"{}\"", xml_escape(lang));
+    }
+    if set.segment_alignment {
+        out.push_str(" segmentAlignment=\"true\"");
+    }
+    out.push_str(">\n");
+    for protection in &set.content_protections {
+        write_content_protection(out, protection);
+    }
+    for representation in &set.representations {
         let SegmentSource::Template(template) = &representation.source else {
             return Err(MpdError::Invalid);
         };
-        out.push_str("    <AdaptationSet segmentAlignment=\"true\">\n");
-        for protection in &representation.content_protections {
-            write_content_protection(out, protection);
-        }
         let _ = write!(
             out,
             "      <Representation id=\"{}\" bandwidth=\"{}\"",
@@ -1102,9 +1147,9 @@ fn write_period(out: &mut String, period: &Period) -> Result<(), MpdError> {
         }
         out.push_str(">\n");
         write_segment_template(out, template);
-        out.push_str("      </Representation>\n    </AdaptationSet>\n");
+        out.push_str("      </Representation>\n");
     }
-    out.push_str("  </Period>\n");
+    out.push_str("    </AdaptationSet>\n");
     Ok(())
 }
 
@@ -1210,32 +1255,25 @@ fn period_start_secs(
     }
 }
 
-/// Parse one `Period` and its Representations.
+/// Parse one `Period` and its AdaptationSets. A set with no usable
+/// Representation is dropped.
 fn parse_period(node: Node, start_secs: f64) -> Period {
-    let mut representations = Vec::new();
-    for rep in node
-        .descendants()
-        .filter(|n| n.has_tag_name("Representation"))
-    {
-        let Some(id) = rep.attribute("id") else {
-            continue;
-        };
-        let Some(source) = segment_source(rep) else {
-            continue;
-        };
-        representations.push(Representation {
-            id: String::from(id),
-            bandwidth: inherited(rep, "bandwidth")
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(0),
-            width: inherited(rep, "width").and_then(|s| s.parse().ok()),
-            height: inherited(rep, "height").and_then(|s| s.parse().ok()),
-            codecs: inherited(rep, "codecs").map(String::from),
-            mime_type: inherited(rep, "mimeType").map(String::from),
-            source,
-            content_protections: content_protections(rep),
-        });
-    }
+    let adaptation_sets = node
+        .children()
+        .filter(|n| n.has_tag_name("AdaptationSet"))
+        .map(|set| AdaptationSet {
+            content_type: set.attribute("contentType").map(String::from),
+            lang: set.attribute("lang").map(String::from),
+            segment_alignment: set.attribute("segmentAlignment") == Some("true"),
+            content_protections: content_protections(set),
+            representations: set
+                .children()
+                .filter(|n| n.has_tag_name("Representation"))
+                .filter_map(parse_representation)
+                .collect(),
+        })
+        .filter(|set| !set.representations.is_empty())
+        .collect();
     Period {
         id: node.attribute("id").map(String::from),
         start_secs,
@@ -1245,15 +1283,27 @@ fn parse_period(node: Node, start_secs: f64) -> Period {
             .find(|n| n.has_tag_name("BaseURL"))
             .and_then(|n| n.text())
             .map(|s| String::from(s.trim())),
-        representations,
+        adaptation_sets,
     }
 }
 
+fn parse_representation(rep: Node) -> Option<Representation> {
+    Some(Representation {
+        id: String::from(rep.attribute("id")?),
+        bandwidth: inherited(rep, "bandwidth")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0),
+        width: inherited(rep, "width").and_then(|s| s.parse().ok()),
+        height: inherited(rep, "height").and_then(|s| s.parse().ok()),
+        codecs: inherited(rep, "codecs").map(String::from),
+        mime_type: inherited(rep, "mimeType").map(String::from),
+        source: segment_source(rep)?,
+    })
+}
+
 // a descriptor without the mandatory schemeIdUri names no scheme, so it is skipped
-fn content_protections(rep: Node) -> Vec<ContentProtection> {
-    rep.ancestors()
-        .take_while(|node| !node.has_tag_name("Period"))
-        .flat_map(|node| node.children())
+fn content_protections(set: Node) -> Vec<ContentProtection> {
+    set.children()
         .filter(|node| node.has_tag_name("ContentProtection"))
         .filter_map(|node| {
             Some(ContentProtection {
@@ -1616,7 +1666,7 @@ mod tests {
     fn parses_representations_with_inherited_template_and_geometry() {
         let mpd = parse(MPD).unwrap();
         assert!((mpd.duration_secs - 12.0).abs() < 1e-6);
-        assert_eq!(mpd.periods[0].representations.len(), 2);
+        assert_eq!(mpd.periods[0].adaptation_sets[0].representations.len(), 2);
         let high = mpd.periods[0].select(None).unwrap();
         assert_eq!(high.id, "high");
         assert_eq!(high.bandwidth, 2_400_000);
@@ -1842,7 +1892,7 @@ mod tests {
           <Representation id="r" bandwidth="1"/>
         </AdaptationSet></Period></MPD>"#;
         let mpd = parse(xml).unwrap();
-        let segs = mpd.periods[0].representations[0]
+        let segs = mpd.periods[0].adaptation_sets[0].representations[0]
             .template()
             .unwrap()
             .segments(0.0);
@@ -1889,7 +1939,7 @@ mod tests {
     #[test]
     fn presentation_time_offset_maps_media_time_onto_the_period_timeline() {
         let mpd = parse(PTO_MPD).unwrap();
-        let rep = &mpd.periods[0].representations[0];
+        let rep = &mpd.periods[0].adaptation_sets[0].representations[0];
         let tmpl = rep.template().unwrap();
         assert_eq!(tmpl.presentation_time_offset, 90_000);
 
@@ -1919,7 +1969,7 @@ mod tests {
           <Representation id="r" bandwidth="1"/>
         </AdaptationSet></Period></MPD>"#;
         let mpd = parse(xml).unwrap();
-        let rep = &mpd.periods[0].representations[0];
+        let rep = &mpd.periods[0].adaptation_sets[0].representations[0];
         let segs = rep.template().unwrap().segments(mpd.duration_secs);
         assert_eq!(
             segs.iter().map(|s| s.time).collect::<Vec<_>>(),
@@ -1938,7 +1988,7 @@ mod tests {
 
     #[test]
     fn missing_timing_offsets_default_to_none() {
-        let tmpl = parse(TIMELINE_MPD).unwrap().periods[0].representations[0]
+        let tmpl = parse(TIMELINE_MPD).unwrap().periods[0].adaptation_sets[0].representations[0]
             .template()
             .unwrap()
             .clone();
@@ -2254,7 +2304,9 @@ mod tests {
         assert_eq!(mpd.max_segment_duration_secs, Some(1.0));
         assert_eq!(mpd.periods.len(), 1);
         assert_eq!(mpd.periods[0].start_secs, 0.0);
-        let tmpl = mpd.periods[0].representations[0].template().unwrap();
+        let tmpl = mpd.periods[0].adaptation_sets[0].representations[0]
+            .template()
+            .unwrap();
         assert_eq!(tmpl.availability_time_offset, Some(0.967));
         assert_eq!(tmpl.presentation_time_offset, 0);
         let edge = mpd.live_edge(&mpd.periods[0], 1.0).unwrap();
@@ -2265,7 +2317,7 @@ mod tests {
     #[test]
     fn live_window_is_the_complete_segments_inside_the_time_shift_depth() {
         let mpd = parse(FFMPEG_LIVE_MPD).unwrap();
-        let rep = &mpd.periods[0].representations[0];
+        let rep = &mpd.periods[0].adaptation_sets[0].representations[0];
         let tmpl = rep.template().unwrap();
         let edge = mpd.live_edge(&mpd.periods[0], 1.0).unwrap();
 
@@ -2311,7 +2363,9 @@ mod tests {
     #[test]
     fn availability_time_offset_publishes_the_in_progress_segment_early() {
         let mpd = parse(FFMPEG_LIVE_MPD).unwrap();
-        let tmpl = mpd.periods[0].representations[0].template().unwrap();
+        let tmpl = mpd.periods[0].adaptation_sets[0].representations[0]
+            .template()
+            .unwrap();
         let edge = mpd.live_edge(&mpd.periods[0], 1.0).unwrap();
 
         // 6.98s in, 1s segments: segment 6 (0-based) completes at 7s, but the
@@ -2351,7 +2405,9 @@ mod tests {
     #[test]
     fn live_window_without_time_shift_depth_runs_back_to_the_period_start() {
         let mpd = parse(FFMPEG_LIVE_MPD).unwrap();
-        let tmpl = mpd.periods[0].representations[0].template().unwrap();
+        let tmpl = mpd.periods[0].adaptation_sets[0].representations[0]
+            .template()
+            .unwrap();
         let edge = LiveEdge {
             anchor_unix: AST_UNIX,
             time_shift_secs: None,
@@ -2366,7 +2422,9 @@ mod tests {
     #[test]
     fn a_period_start_offsets_the_live_anchor() {
         let mpd = parse(FFMPEG_LIVE_MPD).unwrap();
-        let tmpl = mpd.periods[0].representations[0].template().unwrap();
+        let tmpl = mpd.periods[0].adaptation_sets[0].representations[0]
+            .template()
+            .unwrap();
         // The same wall clock, but a Period starting 5s into the presentation:
         // only 2s of it exist, so one segment is complete.
         let edge = LiveEdge {
@@ -2383,7 +2441,9 @@ mod tests {
     #[test]
     fn a_period_end_caps_the_live_window() {
         let mpd = parse(FFMPEG_LIVE_MPD).unwrap();
-        let tmpl = mpd.periods[0].representations[0].template().unwrap();
+        let tmpl = mpd.periods[0].adaptation_sets[0].representations[0]
+            .template()
+            .unwrap();
         let edge = mpd.live_edge(&mpd.periods[0], 1.0).unwrap();
         let now = AST_UNIX + 7.0;
         let (_, open_last) = tmpl.live_available(&edge, now, None).unwrap();
@@ -2407,7 +2467,7 @@ mod tests {
     #[test]
     fn live_start_offset_sits_a_presentation_delay_behind_the_edge() {
         let mpd = parse(FFMPEG_LIVE_MPD).unwrap();
-        let rep = &mpd.periods[0].representations[0];
+        let rep = &mpd.periods[0].adaptation_sets[0].representations[0];
         let edge = mpd.live_edge(&mpd.periods[0], 1.0).unwrap();
         let segs = rep.live_segments(&edge, AST_UNIX + 7.0, None).unwrap(); // indices 4..=6
         let ts = rep.timescale();
@@ -2439,7 +2499,7 @@ mod tests {
 
     fn live_urls(mpd: &Mpd, now_unix: f64, period_secs: Option<f64>) -> Vec<String> {
         let edge = mpd.live_edge(&mpd.periods[0], 1.0).unwrap();
-        mpd.periods[0].representations[0]
+        mpd.periods[0].adaptation_sets[0].representations[0]
             .live_segments(&edge, now_unix, period_secs)
             .unwrap()
             .into_iter()
@@ -2449,7 +2509,11 @@ mod tests {
 
     fn lists_live_period_end(mpd: &Mpd, now_unix: f64, period_secs: Option<f64>) -> bool {
         let edge = mpd.live_edge(&mpd.periods[0], 1.0).unwrap();
-        mpd.periods[0].representations[0].lists_period_end(&edge, now_unix, period_secs)
+        mpd.periods[0].adaptation_sets[0].representations[0].lists_period_end(
+            &edge,
+            now_unix,
+            period_secs,
+        )
     }
 
     // two 2s entries then three 1s entries, the whole timeline listed ahead of the clock
@@ -2501,7 +2565,7 @@ mod tests {
     fn live_negative_repeat_runs_on_with_the_clock() {
         let mpd = live_mpd_with(OPEN_ENDED_TIMELINE);
         assert_eq!(
-            mpd.periods[0].representations[0]
+            mpd.periods[0].adaptation_sets[0].representations[0]
                 .template()
                 .unwrap()
                 .timeline[0]
@@ -2546,7 +2610,9 @@ mod tests {
     #[test]
     fn vod_negative_repeat_fills_the_period() {
         let mpd = live_mpd_with(OPEN_ENDED_TIMELINE);
-        let template = mpd.periods[0].representations[0].template().unwrap();
+        let template = mpd.periods[0].adaptation_sets[0].representations[0]
+            .template()
+            .unwrap();
         let numbers: Vec<u64> = template.segments(4.0).iter().map(|s| s.number).collect();
         assert_eq!(numbers, [1, 2, 3, 4]);
         assert_eq!(
@@ -2571,7 +2637,7 @@ mod tests {
         assert_eq!(live_urls(&mpd, AST_UNIX + 6.5, None), ["s2.m4s"]);
         assert!(!lists_live_period_end(&mpd, AST_UNIX + 6.5, None));
         let edge = mpd.live_edge(&mpd.periods[0], 1.0).unwrap();
-        let segments = mpd.periods[0].representations[0]
+        let segments = mpd.periods[0].adaptation_sets[0].representations[0]
             .live_segments(&edge, AST_UNIX + 8.0, None)
             .unwrap();
         let times: Vec<u64> = segments.iter().map(|s| s.time).collect();
@@ -2626,7 +2692,7 @@ mod tests {
             Some(MpdError::Invalid)
         );
         let mpd = parse_live_with(&template(MAX_PAD_WIDTH)).unwrap();
-        let rep = &mpd.periods[0].representations[0];
+        let rep = &mpd.periods[0].adaptation_sets[0].representations[0];
         let url = rep.template().unwrap().media_url(
             &rep.id,
             SegmentRef {
@@ -2718,6 +2784,47 @@ mod tests {
         assert_eq!(mpd.periods[0].id.as_deref(), Some("main"));
     }
 
+    fn written_representation(
+        id: &str,
+        bandwidth: u64,
+        height: Option<u32>,
+        codecs: &str,
+    ) -> Representation {
+        Representation {
+            id: String::from(id),
+            bandwidth,
+            width: height.map(|height| height * 16 / 9),
+            height,
+            codecs: Some(String::from(codecs)),
+            mime_type: Some(String::from(if height.is_some() {
+                "video/mp4"
+            } else {
+                "application/mp4"
+            })),
+            source: SegmentSource::Template(SegmentTemplate {
+                initialization: Some(String::from("$RepresentationID$_init.mp4")),
+                media: String::from("$RepresentationID$_$Number%05d$.m4s"),
+                start_number: 1,
+                duration: 0,
+                timescale: 90_000,
+                presentation_time_offset: 0,
+                availability_time_offset: None,
+                timeline: Vec::from([
+                    TimelineEntry {
+                        t: Some(0),
+                        d: 180_000,
+                        r: TimelineRepeat::Times(4),
+                    },
+                    TimelineEntry {
+                        t: None,
+                        d: 225_000,
+                        r: TimelineRepeat::Times(0),
+                    },
+                ]),
+            }),
+        }
+    }
+
     #[test]
     fn write_mpd_parses_back_to_the_same_manifest() {
         let mpd = Mpd {
@@ -2736,51 +2843,44 @@ mod tests {
                 start_secs: 0.0,
                 duration_secs: None,
                 base_url: None,
-                representations: Vec::from([Representation {
-                    id: String::from("video_0"),
-                    bandwidth: 1_200_000,
-                    width: Some(1280),
-                    height: Some(720),
-                    codecs: Some(String::from("avc1.64001F")),
-                    mime_type: Some(String::from("video/mp4")),
-                    content_protections: Vec::from([
-                        ContentProtection {
-                            scheme_id_uri: String::from(MP4_PROTECTION_SCHEME),
-                            value: Some(String::from("cbcs")),
-                            default_kid: Some(String::from("10213243-5465-7687-98a9-bacbdcedfe0f")),
-                            pssh: None,
-                        },
-                        ContentProtection {
-                            scheme_id_uri: String::from(
-                                "urn:uuid:1077efec-c0b2-4d02-ace3-3c1e52e2fb4b",
-                            ),
-                            value: None,
-                            default_kid: None,
-                            pssh: Some(String::from("AAAANHBzc2g=")),
-                        },
-                    ]),
-                    source: SegmentSource::Template(SegmentTemplate {
-                        initialization: Some(String::from("$RepresentationID$_init.mp4")),
-                        media: String::from("$RepresentationID$_$Number%05d$.m4s"),
-                        start_number: 1,
-                        duration: 0,
-                        timescale: 90_000,
-                        presentation_time_offset: 0,
-                        availability_time_offset: None,
-                        timeline: Vec::from([
-                            TimelineEntry {
-                                t: Some(0),
-                                d: 180_000,
-                                r: TimelineRepeat::Times(4),
+                adaptation_sets: Vec::from([
+                    AdaptationSet {
+                        content_type: Some(String::from("video")),
+                        lang: None,
+                        segment_alignment: true,
+                        content_protections: Vec::from([
+                            ContentProtection {
+                                scheme_id_uri: String::from(MP4_PROTECTION_SCHEME),
+                                value: Some(String::from("cbcs")),
+                                default_kid: Some(String::from(
+                                    "10213243-5465-7687-98a9-bacbdcedfe0f",
+                                )),
+                                pssh: None,
                             },
-                            TimelineEntry {
-                                t: None,
-                                d: 225_000,
-                                r: TimelineRepeat::Times(0),
+                            ContentProtection {
+                                scheme_id_uri: String::from(
+                                    "urn:uuid:1077efec-c0b2-4d02-ace3-3c1e52e2fb4b",
+                                ),
+                                value: None,
+                                default_kid: None,
+                                pssh: Some(String::from("AAAANHBzc2g=")),
                             },
                         ]),
-                    }),
-                }]),
+                        representations: Vec::from([
+                            written_representation("video_0", 1_200_000, Some(720), "avc1.64001F"),
+                            written_representation("video_1", 400_000, Some(360), "avc1.64001E"),
+                        ]),
+                    },
+                    AdaptationSet {
+                        content_type: Some(String::from("text")),
+                        lang: Some(String::from("eng")),
+                        segment_alignment: false,
+                        content_protections: Vec::new(),
+                        representations: Vec::from([written_representation(
+                            "text_2", 900, None, "wvtt",
+                        )]),
+                    },
+                ]),
             }]),
             utc_timings: Vec::new(),
         };

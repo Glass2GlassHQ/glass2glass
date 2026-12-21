@@ -236,13 +236,13 @@ fn read_tkhd(tkhd: &[u8]) -> Result<TrackHeaderBox, G2gError> {
 }
 
 #[derive(Debug)]
-struct MediaHeaderBox {
+pub(crate) struct MediaHeaderBox {
     timescale: u32,
     duration: u64,
-    language: Option<String>,
+    pub(crate) language: Option<String>,
 }
 
-fn read_mdhd(mdhd: &[u8]) -> Result<MediaHeaderBox, G2gError> {
+pub(crate) fn read_mdhd(mdhd: &[u8]) -> Result<MediaHeaderBox, G2gError> {
     let (timescale, duration, language_at) = match mdhd.first() {
         Some(0) => (be32(mdhd, 12)?, u64::from(be32(mdhd, 16)?), 20),
         Some(1) => (

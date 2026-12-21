@@ -333,6 +333,9 @@ pub(crate) enum SampleEntryInfo {
         sample_rate: u32,
         channels: u16,
     },
+    Text {
+        codecs: String,
+    },
 }
 
 // ISO/IEC 14496-12 VisualSampleEntry and AudioSampleEntry fixed parts, ahead of the child boxes
@@ -467,6 +470,9 @@ pub(crate) fn sample_entry_info(entries: &[u8]) -> Result<SampleEntryInfo, G2gEr
         }
         b"Opus" => audio(String::from("opus")),
         b"ac-3" => audio(String::from("ac-3")),
+        b"wvtt" => Ok(SampleEntryInfo::Text {
+            codecs: String::from("wvtt"),
+        }),
         _ => Err(G2gError::CapsMismatch),
     }
 }

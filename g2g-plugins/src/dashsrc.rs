@@ -1125,7 +1125,7 @@ mod tests {
           <Representation id="r" bandwidth="1"/>
         </AdaptationSet></Period></MPD>"#;
         let mpd = parse(xml).unwrap();
-        let representation = &mpd.periods[0].representations[0];
+        let representation = &mpd.periods[0].adaptation_sets[0].representations[0];
         let segments = representation.resolved_segments(mpd.duration_secs);
         let timescale = representation.timescale();
         let index_at = |milliseconds: u64| {
