@@ -11,9 +11,12 @@
 
 #[path = "common/hls_mux_fixture.rs"]
 mod hls_mux_fixture;
+#[path = "common/http_client.rs"]
+mod http_client;
 use hls_mux_fixture::{
     bytestream, frame, mux_fmp4, mux_live_mkv, mux_ts, synthetic_aus, NullSink, GOP,
 };
+use http_client::{request, send_request, HEAD_END, LOOPBACK};
 
 use std::path::{Path, PathBuf};
 
@@ -23,11 +26,9 @@ use g2g_core::ByteStreamEncoding;
 use g2g_plugins::hlssink::HlsSink;
 use g2g_plugins::httpserver::HttpServerSink;
 use g2g_plugins::matroska::{MatroskaDemuxer, MkvFrame};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncReadExt;
 use tokio::net::TcpStream;
 
-const LOOPBACK: &str = "127.0.0.1";
-const HEAD_END: &[u8] = b"\r\n\r\n";
 const MATROSKA_CLUSTER_ID: [u8; 4] = [0x1F, 0x43, 0xB6, 0x75];
 
 fn work_dir(name: &str) -> PathBuf {
@@ -39,31 +40,6 @@ fn work_dir(name: &str) -> PathBuf {
 
 fn at(dir: &Path, name: &str) -> String {
     dir.join(name).to_string_lossy().into_owned()
-}
-
-async fn send_request(port: u16, method: &str, path: &str) -> TcpStream {
-    let mut stream = TcpStream::connect((LOOPBACK, port)).await.expect("connect");
-    stream
-        .write_all(format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes())
-        .await
-        .expect("send request");
-    stream
-}
-
-fn split_response(response: &[u8]) -> (String, Vec<u8>) {
-    let head_end = response
-        .windows(HEAD_END.len())
-        .position(|window| window == HEAD_END)
-        .expect("response head");
-    let head = String::from_utf8(response[..head_end].to_vec()).expect("ascii head");
-    (head, response[head_end + HEAD_END.len()..].to_vec())
-}
-
-async fn request(port: u16, method: &str, path: &str) -> (String, Vec<u8>) {
-    let mut stream = send_request(port, method, path).await;
-    let mut response = Vec::new();
-    stream.read_to_end(&mut response).await.expect("read");
-    split_response(&response)
 }
 
 // reads up to the end of the head, so the server has handed the connection to the sink

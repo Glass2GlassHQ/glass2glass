@@ -223,6 +223,8 @@ pub struct MediaPlaylist {
     /// publishes partial segments.
     pub part_target_ms: Option<u32>,
     pub server_control: Option<ServerControl>,
+    // `#EXT-X-PRELOAD-HINT:TYPE=PART`: the part the server publishes next
+    pub preload_hint_uri: Option<String>,
 }
 
 /// Three part targets is the `PART-HOLD-BACK` a client assumes when the server
@@ -379,6 +381,7 @@ pub fn parse(text: &str) -> Result<Playlist, HlsError> {
     let mut pending_discontinuity = false;
     let mut part_target_ms = None;
     let mut server_control = None;
+    let mut preload_hint_uri = None;
     // `#EXT-X-PART`s seen since the last segment: they precede the `#EXTINF` of
     // the segment they belong to, and a run left over at the end is the segment
     // still being produced.
@@ -435,6 +438,12 @@ pub fn parse(text: &str) -> Result<Playlist, HlsError> {
                 can_block_reload: find("CAN-BLOCK-RELOAD") == Some("YES"),
                 part_hold_back_ms: find("PART-HOLD-BACK").and_then(parse_secs_ms),
             });
+        } else if let Some(attrs) = line.strip_prefix("#EXT-X-PRELOAD-HINT:") {
+            let pairs = attr_pairs(attrs);
+            let find = |name: &str| pairs.iter().find(|(k, _)| *k == name).map(|(_, v)| *v);
+            if find("TYPE") == Some("PART") {
+                preload_hint_uri = find("URI").map(|uri| String::from(uri.trim_matches('"')));
+            }
         } else if line == "#EXT-X-ENDLIST" {
             end_list = true;
         } else if line == "#EXT-X-GAP" {
@@ -512,6 +521,7 @@ pub fn parse(text: &str) -> Result<Playlist, HlsError> {
             end_list,
             part_target_ms,
             server_control,
+            preload_hint_uri,
         }))
     }
 }
@@ -772,6 +782,27 @@ pub fn write_media(playlist: &MediaPlaylist) -> String {
         playlist.target_duration_secs
     );
     let _ = writeln!(out, "#EXT-X-MEDIA-SEQUENCE:{}", playlist.media_sequence);
+    if let Some(control) = playlist.server_control {
+        out.push_str("#EXT-X-SERVER-CONTROL:");
+        let mut attributes = Vec::new();
+        if control.can_block_reload {
+            attributes.push(String::from("CAN-BLOCK-RELOAD=YES"));
+        }
+        if let Some(hold_back_ms) = control.part_hold_back_ms {
+            attributes.push(alloc::format!(
+                "PART-HOLD-BACK={}",
+                seconds_text(hold_back_ms)
+            ));
+        }
+        let _ = writeln!(out, "{}", attributes.join(","));
+    }
+    if let Some(part_target_ms) = playlist.part_target_ms {
+        let _ = writeln!(
+            out,
+            "#EXT-X-PART-INF:PART-TARGET={}",
+            seconds_text(part_target_ms)
+        );
+    }
     let mut key_in_effect: Option<&SegmentKey> = None;
     let mut map_in_effect: Option<&InitSegment> = None;
     for segment in &playlist.segments {
@@ -794,17 +825,45 @@ pub fn write_media(playlist: &MediaPlaylist) -> String {
             out.push('\n');
             map_in_effect = Some(map);
         }
-        let (secs, millis) = (segment.duration_ms / 1000, segment.duration_ms % 1000);
-        let _ = writeln!(out, "#EXTINF:{secs}.{millis:03},");
+        for part in &segment.parts {
+            let _ = write!(
+                out,
+                "#EXT-X-PART:DURATION={},URI=\"{}\"",
+                seconds_text(part.duration_ms),
+                part.uri
+            );
+            if let Some(r) = part.byte_range {
+                let _ = write!(out, ",BYTERANGE=\"{}@{}\"", r.length, r.offset);
+            }
+            if part.independent {
+                out.push_str(",INDEPENDENT=YES");
+            }
+            if part.gap {
+                out.push_str(",GAP=YES");
+            }
+            out.push('\n');
+        }
+        // the segment still being produced lists only its parts
+        if segment.incomplete() {
+            continue;
+        }
+        let _ = writeln!(out, "#EXTINF:{},", seconds_text(segment.duration_ms));
         if let Some(r) = segment.byte_range {
             let _ = writeln!(out, "#EXT-X-BYTERANGE:{}@{}", r.length, r.offset);
         }
         let _ = writeln!(out, "{}", segment.uri);
     }
+    if let Some(uri) = &playlist.preload_hint_uri {
+        let _ = writeln!(out, "#EXT-X-PRELOAD-HINT:TYPE=PART,URI=\"{uri}\"");
+    }
     if playlist.end_list {
         out.push_str("#EXT-X-ENDLIST\n");
     }
     out
+}
+
+fn seconds_text(milliseconds: u32) -> String {
+    alloc::format!("{}.{:03}", milliseconds / 1000, milliseconds % 1000)
 }
 
 /// The `#EXT-X-KEY` line putting `key` in effect (`METHOD=NONE` for `None`).
@@ -1239,6 +1298,7 @@ mod tests {
             end_list: true,
             part_target_ms: None,
             server_control: None,
+            preload_hint_uri: None,
         };
         let text = write_media(&original);
         assert!(
@@ -1481,5 +1541,50 @@ mod tests {
             parse(&write_master(&master)).unwrap(),
             Playlist::Master(master)
         );
+    }
+
+    #[test]
+    fn a_written_low_latency_playlist_parses_back_to_itself() {
+        let part = |uri: &str, independent: bool| Part {
+            uri: String::from(uri),
+            duration_ms: 500,
+            byte_range: None,
+            independent,
+            gap: false,
+        };
+        let segment = |uri: &str, parts: Vec<Part>| Segment {
+            uri: String::from(uri),
+            duration_ms: 500 * parts.len() as u32,
+            key: None,
+            byte_range: None,
+            gap: false,
+            discontinuity: false,
+            parts,
+            map: None,
+        };
+        let playlist = MediaPlaylist {
+            target_duration_secs: 1,
+            media_sequence: 7,
+            segments: Vec::from([
+                segment(
+                    "seg7.m4s",
+                    Vec::from([part("seg7.part0.m4s", true), part("seg7.part1.m4s", false)]),
+                ),
+                segment("", Vec::from([part("seg8.part0.m4s", true)])),
+            ]),
+            end_list: false,
+            part_target_ms: Some(500),
+            server_control: Some(ServerControl {
+                can_block_reload: true,
+                part_hold_back_ms: Some(1500),
+            }),
+            preload_hint_uri: Some(String::from("seg8.part1.m4s")),
+        };
+        let text = write_media(&playlist);
+        let Playlist::Media(parsed) = parse(&text).unwrap() else {
+            panic!("a media playlist: {text}");
+        };
+        assert_eq!(parsed, playlist, "{text}");
+        assert!(parsed.low_latency());
     }
 }

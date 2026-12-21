@@ -6,6 +6,7 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M2789: `hlssink part-target=` writes LL-HLS parts, and its HTTP server holds blocking playlist reloads.
 - M2788: `hlsmultivariantsink` writes an HLS multivariant playlist with audio and WebVTT subtitle renditions.
 - M2787: `dashsink profile=on-demand` writes one `sidx`-indexed file per Representation.
 - M2786: `dashsink` groups a bitrate ladder into one AdaptationSet and writes WebVTT text sets.

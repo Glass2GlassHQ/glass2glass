@@ -67,6 +67,8 @@ g2g-launch 'filesrc location=clip.mp4 ! qtdemux name=d
     location=segment-%05d.ts playlist-location=clip.m3u8'
 ```
 
+For low-latency HLS, feed `hlssink` from `mp4mux cmaf=true chunk-duration=400` and set `part-target=500 http-port=8080`: each chunk becomes a part, and the built-in server holds blocking playlist reloads.
+
 **Package HLS with alternate audio and subtitles**
 
 `hlsmultivariantsink` writes a multivariant playlist over one media playlist per input. Each CMAF track gets its own `mp4mux cmaf=true`, and subtitle cues go in as text and come out as WebVTT segments. The `sinkN-*` properties make input N a variant or a rendition.

@@ -51,9 +51,10 @@ use g2g_core::{
 
 use crate::cenc::{parse_sinf, CencScheme};
 use crate::filesink::{io_err, path_io_err};
-use crate::fmp4segment::{segment_bits_per_second, Fmp4Segmenter};
+use crate::fmp4segment::{fragment_info, segment_bits_per_second, Fmp4Segmenter};
 use crate::hls::{
-    write_media, ByteRange, InitSegment, KeyMethod, MediaPlaylist, Segment, SegmentKey,
+    write_media, ByteRange, InitSegment, KeyMethod, MediaPlaylist, Part, Segment, SegmentKey,
+    ServerControl,
 };
 use crate::mp4box::{boxes, find_box, protected_entry_sinf, sample_entries};
 use crate::multifilesink::expand;
@@ -104,6 +105,11 @@ pub struct HlsSink {
     on_disk: VecDeque<String>,
     segments_written: u64,
     peak_bits_per_second: u64,
+    // 0 writes no partial segments
+    part_target_ms: u64,
+    // LL-HLS: the parts of the segment being written, and the part files of the newest whole segments
+    open_parts: Vec<Part>,
+    part_paths: VecDeque<Vec<String>>,
     // empty when the stream is clear
     key_uri: String,
     // the #EXT-X-KEY an encrypted init segment puts in effect
@@ -160,6 +166,9 @@ impl HlsSink {
             open_duration_ns: 0,
             fmp4: Fmp4Segmenter::default(),
             written_init_segment: None,
+            part_target_ms: 0,
+            open_parts: Vec::new(),
+            part_paths: VecDeque::new(),
             key_uri: String::new(),
             segment_key: None,
             segment_start_pts_ns: 0,
@@ -173,6 +182,7 @@ impl HlsSink {
                 end_list: false,
                 part_target_ms: None,
                 server_control: None,
+                preload_hint_uri: None,
             },
             on_disk: VecDeque::new(),
             segments_written: 0,
@@ -428,6 +438,10 @@ impl HlsSink {
         }
         self.publish(&path, content_type);
 
+        let parts = core::mem::take(&mut self.open_parts);
+        let part_paths = (0..parts.len())
+            .map(|part| part_path(&path, part))
+            .collect();
         self.playlist.segments.push(Segment {
             uri: self.playlist_uri(&path),
             duration_ms: (duration_ns / 1_000_000) as u32,
@@ -435,9 +449,12 @@ impl HlsSink {
             byte_range,
             gap: false,
             discontinuity: false,
-            parts: Vec::new(),
+            parts,
             map: self.written_init_segment.clone(),
         });
+        if self.part_target_ms > 0 {
+            self.prune_parts(part_paths)?;
+        }
 
         if self.playlist_length > 0 {
             while self.playlist.segments.len() as u64 > self.playlist_length {
@@ -469,10 +486,95 @@ impl HlsSink {
         self.write_playlist()
     }
 
+    // RFC 8216bis 6.2.2: parts stay listed for the last three segments, so older part files go
+    fn prune_parts(&mut self, closed_part_paths: Vec<String>) -> Result<(), G2gError> {
+        self.part_paths.push_back(closed_part_paths);
+        while self.part_paths.len() > PARTED_SEGMENTS_KEPT {
+            for path in self.part_paths.pop_front().unwrap_or_default() {
+                self.withdraw(&path);
+                fs::remove_file(&path)
+                    .map_err(|e| path_io_err(short_type_name::<Self>(), "remove", &path, e))?;
+            }
+        }
+        let segments = self.playlist.segments.len();
+        for segment in &mut self.playlist.segments[..segments.saturating_sub(PARTED_SEGMENTS_KEPT)]
+        {
+            segment.parts.clear();
+        }
+        Ok(())
+    }
+
+    fn next_part_path(&self) -> String {
+        part_path(&expand(&self.location, self.index), self.open_parts.len())
+    }
+
+    // one CMAF chunk, its moof and mdat, becomes one part of the segment being written
+    fn write_part(&mut self, bytes: &[u8], duration_ns: u64) -> Result<(), G2gError> {
+        let media: Vec<u8> = boxes(bytes)
+            .filter(|(kind, _)| *kind != b"ftyp" && *kind != b"moov")
+            .flat_map(|(kind, payload)| crate::mp4box::mp4_box(kind, payload))
+            .collect();
+        let Some(moof) = find_box(&media, b"moof") else {
+            return Ok(());
+        };
+        if self.fmp4.timescales().len() != 1 {
+            g2g_core::g2g_error!(
+                g2g_core::log::Target::category(short_type_name::<Self>()),
+                "part-target needs a CMAF track file: set cmaf=true on the mp4mux feeding it"
+            );
+            return Err(G2gError::CapsMismatch);
+        }
+        if duration_ns > self.part_target_ms.saturating_mul(1_000_000) {
+            g2g_core::g2g_error!(
+                g2g_core::log::Target::category(short_type_name::<Self>()),
+                "a {duration_ns} ns chunk is longer than part-target: set mp4mux chunk-duration at or below it"
+            );
+            return Err(G2gError::CapsMismatch);
+        }
+        if !self.fmp4.init().is_empty() && self.written_init_segment.is_none() {
+            self.write_init()?;
+        }
+        let independent = fragment_info(moof, media.len())?.starts_with_sync_sample;
+        let path = self.next_part_path();
+        fs::write(&path, &media)
+            .map_err(|e| path_io_err(short_type_name::<Self>(), "write", &path, e))?;
+        self.publish(&path, FMP4_CONTENT_TYPE);
+        self.open_parts.push(Part {
+            uri: self.playlist_uri(&path),
+            duration_ms: (duration_ns / 1_000_000) as u32,
+            byte_range: None,
+            independent,
+            gap: false,
+        });
+        self.write_playlist()
+    }
+
+    // the playlist as written: the whole segments, then the parts of the one being written and a hint at the next part
+    fn published_playlist(&self) -> MediaPlaylist {
+        let mut playlist = self.playlist.clone();
+        if self.part_target_ms == 0 || playlist.end_list {
+            return playlist;
+        }
+        if !self.open_parts.is_empty() {
+            playlist.segments.push(Segment {
+                uri: String::new(),
+                duration_ms: self.open_parts.iter().map(|part| part.duration_ms).sum(),
+                key: self.segment_key.clone(),
+                byte_range: None,
+                gap: false,
+                discontinuity: false,
+                parts: self.open_parts.clone(),
+                map: self.written_init_segment.clone(),
+            });
+        }
+        playlist.preload_hint_uri = Some(self.playlist_uri(&self.next_part_path()));
+        playlist
+    }
+
     // a reader polling the live playlist never sees it half written, rename replaces it whole
     fn write_playlist(&self) -> Result<(), G2gError> {
         let staging = alloc::format!("{}.tmp", self.playlist_location);
-        fs::write(&staging, write_media(&self.playlist))
+        fs::write(&staging, write_media(&self.published_playlist()))
             .map_err(|e| path_io_err(short_type_name::<Self>(), "write", &staging, e))?;
         fs::rename(&staging, &self.playlist_location).map_err(|e| {
             path_io_err(
@@ -482,9 +584,32 @@ impl HlsSink {
                 e,
             )
         })?;
-        self.publish(&self.playlist_location, PLAYLIST_CONTENT_TYPE);
+        self.publish_playlist();
         Ok(())
     }
+
+    #[cfg(feature = "http-server")]
+    fn publish_playlist(&self) {
+        let Some(publisher) = &self.publisher else {
+            return;
+        };
+        let name = basename(&self.playlist_location);
+        if self.part_target_ms == 0 {
+            publisher.publish(name, &self.playlist_location, PLAYLIST_CONTENT_TYPE);
+            return;
+        }
+        let edge = crate::httpserver::LivePlaylistEdge {
+            next_msn: self.playlist.media_sequence + self.playlist.segments.len() as u64,
+            next_part: self.open_parts.len() as u64,
+            target_duration_ms: u64::from(self.playlist.target_duration_secs.max(1)) * 1000,
+            preload_hint: Some(String::from(basename(&self.next_part_path()))),
+            ended: self.playlist.end_list,
+        };
+        publisher.publish_live_playlist(name, &self.playlist_location, PLAYLIST_CONTENT_TYPE, edge);
+    }
+
+    #[cfg(not(feature = "http-server"))]
+    fn publish_playlist(&self) {}
 
     /// One MPEG-TS input frame: a whole access unit's packets. The keyframe flag
     /// says whether it may open a segment.
@@ -565,14 +690,36 @@ impl HlsSink {
     /// One fMP4 input frame: whole top-level boxes (an init segment, a fragment,
     /// or a CMAF chunk).
     fn push_bmff(&mut self, bytes: &[u8]) -> Result<(), G2gError> {
-        for segment in self.fmp4.push(bytes, self.target_duration_ns())? {
+        let open_before_ns = self.fmp4.open_duration_ns();
+        let closed = self.fmp4.push(bytes, self.target_duration_ns())?;
+        // a chunk that opened a new segment is all of that segment so far
+        let chunk_ns = match closed.is_empty() {
+            true => self.fmp4.open_duration_ns().saturating_sub(open_before_ns),
+            false => self.fmp4.open_duration_ns(),
+        };
+        for segment in closed {
             self.close_segment(&segment.bytes, segment.duration_ns)?;
+        }
+        if self.part_target_ms > 0 {
+            self.write_part(bytes, chunk_ns)?;
         }
         Ok(())
     }
 }
 
+#[cfg(feature = "http-server")]
 pub(crate) const PLAYLIST_CONTENT_TYPE: &str = "application/vnd.apple.mpegurl";
+const PARTED_SEGMENTS_KEPT: usize = 3;
+// RFC 8216bis 4.4.3.8: PART-HOLD-BACK is at least three part targets
+const PART_HOLD_BACK_TARGETS: u64 = 3;
+
+// seg00003.m4s has parts seg00003.part0.m4s, seg00003.part1.m4s and on, keeping the extension players check
+fn part_path(segment_path: &str, part: usize) -> String {
+    match segment_path.rsplit_once('.') {
+        Some((stem, extension)) => alloc::format!("{stem}.part{part}.{extension}"),
+        None => alloc::format!("{segment_path}.part{part}"),
+    }
+}
 const TS_CONTENT_TYPE: &str = "video/mp2t";
 const FMP4_CONTENT_TYPE: &str = "video/mp4";
 const WEBVTT_CONTENT_TYPE: &str = "text/vtt";
@@ -643,6 +790,24 @@ impl AsyncElement for HlsSink {
             return Err(G2gError::CapsMismatch);
         }
         self.segment_format = Some(segment_format);
+        if self.part_target_ms > 0 {
+            if segment_format != SegmentFormat::Fmp4 || !self.single_media_file.is_empty() {
+                g2g_core::g2g_error!(
+                    g2g_core::log::Target::category(short_type_name::<Self>()),
+                    "part-target writes CMAF parts, so it takes fMP4 input and no single-media-file"
+                );
+                return Err(G2gError::CapsMismatch);
+            }
+            let part_target_ms =
+                u32::try_from(self.part_target_ms).map_err(|_| G2gError::CapsMismatch)?;
+            self.playlist.part_target_ms = Some(part_target_ms);
+            self.playlist.server_control = Some(ServerControl {
+                can_block_reload: true,
+                part_hold_back_ms: Some(
+                    part_target_ms.saturating_mul(PART_HOLD_BACK_TARGETS as u32),
+                ),
+            });
+        }
         #[cfg(feature = "http-server")]
         if let (Some(port), None) = (self.http_port, &self.file_server) {
             let server = crate::httpserver::FileServer::bind(&self.http_address, port)?;
@@ -734,6 +899,7 @@ impl AsyncElement for HlsSink {
             "playlist-length" => self.playlist_length = value.as_uint().ok_or(PropError::Type)?,
             "max-files" => self.max_files = value.as_uint().ok_or(PropError::Type)?,
             "key-uri" => self.key_uri = value.as_str().ok_or(PropError::Type)?.into(),
+            "part-target" => self.part_target_ms = value.as_uint().ok_or(PropError::Type)?,
             #[cfg(feature = "http-server")]
             "http-address" => self.http_address = value.as_str().ok_or(PropError::Type)?.into(),
             #[cfg(feature = "http-server")]
@@ -758,6 +924,7 @@ impl AsyncElement for HlsSink {
             "playlist-length" => Some(PropValue::Uint(self.playlist_length)),
             "max-files" => Some(PropValue::Uint(self.max_files)),
             "key-uri" => Some(PropValue::Str(self.key_uri.clone())),
+            "part-target" => Some(PropValue::Uint(self.part_target_ms)),
             #[cfg(feature = "http-server")]
             "http-address" => Some(PropValue::Str(self.http_address.clone())),
             #[cfg(feature = "http-server")]
@@ -830,6 +997,12 @@ static HLSSINK_PROPS: &[PropertySpec] = &[
         PropKind::Str,
         "URI of the content key, written as the SAMPLE-AES #EXT-X-KEY of a cbcs-encrypted fMP4 stream; the app serves the key there (empty = clear stream)",
     ),
+    PropertySpec::new(
+        "part-target",
+        PropKind::Uint,
+        "LL-HLS part target in milliseconds: each CMAF chunk from mp4mux chunk-duration becomes an EXT-X-PART, and the HTTP server holds blocking reloads (0 = no parts)",
+    )
+    .with_default("0"),
     #[cfg(feature = "http-server")]
     PropertySpec::new(
         "http-address",

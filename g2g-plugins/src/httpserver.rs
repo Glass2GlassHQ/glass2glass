@@ -44,6 +44,7 @@ pub(crate) enum Status {
     NotFound,
     MethodNotAllowed,
     RangeNotSatisfiable { total: u64 },
+    ServiceUnavailable,
 }
 
 impl Status {
@@ -55,6 +56,7 @@ impl Status {
             Status::NotFound => (404, "Not Found"),
             Status::MethodNotAllowed => (405, "Method Not Allowed"),
             Status::RangeNotSatisfiable { .. } => (416, "Range Not Satisfiable"),
+            Status::ServiceUnavailable => (503, "Service Unavailable"),
         }
     }
 }
@@ -110,25 +112,80 @@ pub(crate) fn requested_name(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
 
+// where a low-latency HLS media playlist stands, for answering RFC 8216bis 6.2.5.2 blocking requests
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LivePlaylistEdge {
+    // the media sequence number and part index of the first part not yet published
+    pub(crate) next_msn: u64,
+    pub(crate) next_part: u64,
+    pub(crate) target_duration_ms: u64,
+    // the EXT-X-PRELOAD-HINT part, whose request is held until it is published
+    pub(crate) preload_hint: Option<String>,
+    pub(crate) ended: bool,
+}
+
+// the _HLS_msn and _HLS_part delivery directives of a playlist request
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RequestedPart {
+    msn: u64,
+    part: Option<u64>,
+}
+
+impl LivePlaylistEdge {
+    fn has_published(&self, requested: RequestedPart) -> bool {
+        match requested.part {
+            Some(part) => (requested.msn, part) < (self.next_msn, self.next_part),
+            None => requested.msn < self.next_msn,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct PublishedFile {
     path: String,
     content_type: &'static str,
+    live_edge: Option<LivePlaylistEdge>,
 }
 
 type PublishedFiles = Arc<Mutex<BTreeMap<String, PublishedFile>>>;
 
 // the file table a FileServer answers from, shared by every sink writing into one server
 #[derive(Debug, Clone, Default)]
-pub(crate) struct FilePublisher(PublishedFiles);
+pub(crate) struct FilePublisher {
+    files: PublishedFiles,
+    // wakes the requests held for a part that is not published yet
+    changed: Arc<tokio::sync::Notify>,
+}
 
 impl FilePublisher {
     pub(crate) fn publish(&self, name: &str, path: &str, content_type: &'static str) {
+        self.insert(name, path, content_type, None);
+    }
+
+    pub(crate) fn publish_live_playlist(
+        &self,
+        name: &str,
+        path: &str,
+        content_type: &'static str,
+        edge: LivePlaylistEdge,
+    ) {
+        self.insert(name, path, content_type, Some(edge));
+    }
+
+    fn insert(
+        &self,
+        name: &str,
+        path: &str,
+        content_type: &'static str,
+        live_edge: Option<LivePlaylistEdge>,
+    ) {
         let file = PublishedFile {
             path: path.into(),
             content_type,
+            live_edge,
         };
         self.published().insert(name.into(), file);
+        self.changed.notify_waiters();
     }
 
     pub(crate) fn withdraw(&self, name: &str) {
@@ -136,7 +193,104 @@ impl FilePublisher {
     }
 
     fn published(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, PublishedFile>> {
-        self.0.lock().expect("published file map lock")
+        self.files.lock().expect("published file map lock")
+    }
+
+    // the file, or how long a request for it may be held: a blocked playlist reload or an unpublished preload hint
+    fn lookup(
+        &self,
+        name: &str,
+        requested: Option<RequestedPart>,
+    ) -> Result<PublishedFile, HeldRequest> {
+        let files = self.published();
+        let Some(file) = files.get(name) else {
+            let hinted_by = files.values().find_map(|file| {
+                let edge = file.live_edge.as_ref()?;
+                (edge.preload_hint.as_deref() == Some(name)).then_some(edge.target_duration_ms)
+            });
+            return match hinted_by {
+                Some(target_duration_ms) => Err(HeldRequest::Wait {
+                    target_duration_ms,
+                    on_timeout: Status::NotFound,
+                }),
+                None => Err(HeldRequest::Refuse(Status::NotFound)),
+            };
+        };
+        let (Some(edge), Some(requested)) = (&file.live_edge, requested) else {
+            return Ok(file.clone());
+        };
+        // RFC 8216bis 6.2.5.2: a request more than two segments ahead is refused at once
+        if requested.msn > edge.next_msn.saturating_add(2) {
+            return Err(HeldRequest::Refuse(Status::BadRequest));
+        }
+        if edge.ended || edge.has_published(requested) {
+            return Ok(file.clone());
+        }
+        Err(HeldRequest::Wait {
+            target_duration_ms: edge.target_duration_ms,
+            on_timeout: Status::ServiceUnavailable,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HeldRequest {
+    Refuse(Status),
+    Wait {
+        target_duration_ms: u64,
+        on_timeout: Status,
+    },
+}
+
+// RFC 8216bis 6.2.5.2: a server answers a held request within three target durations
+const HELD_REQUEST_TARGET_DURATIONS: u64 = 3;
+
+async fn published_file(
+    publisher: &FilePublisher,
+    name: &str,
+    requested: Option<RequestedPart>,
+) -> Result<PublishedFile, Status> {
+    let mut deadline = None;
+    loop {
+        let changed = publisher.changed.notified();
+        tokio::pin!(changed);
+        // registered before the lookup, so a publish between the two still wakes it
+        changed.as_mut().enable();
+        let (target_duration_ms, on_timeout) = match publisher.lookup(name, requested) {
+            Ok(file) => return Ok(file),
+            Err(HeldRequest::Refuse(status)) => return Err(status),
+            Err(HeldRequest::Wait {
+                target_duration_ms,
+                on_timeout,
+            }) => (target_duration_ms, on_timeout),
+        };
+        let deadline = *deadline.get_or_insert_with(|| {
+            let held_ms = target_duration_ms.saturating_mul(HELD_REQUEST_TARGET_DURATIONS);
+            tokio::time::Instant::now() + core::time::Duration::from_millis(held_ms)
+        });
+        if tokio::time::timeout_at(deadline, changed).await.is_err() {
+            return Err(on_timeout);
+        }
+    }
+}
+
+// RFC 8216bis 6.2.5.2: _HLS_part without _HLS_msn is malformed
+fn requested_part(path: &str) -> Result<Option<RequestedPart>, Status> {
+    let Some((_, query)) = path.split_once('?') else {
+        return Ok(None);
+    };
+    let value = |key: &str| {
+        query
+            .split('&')
+            .filter_map(|pair| pair.split_once('='))
+            .find(|(name, _)| *name == key)
+            .map(|(_, value)| value.parse::<u64>().map_err(|_| Status::BadRequest))
+            .transpose()
+    };
+    match (value("_HLS_msn")?, value("_HLS_part")?) {
+        (Some(msn), part) => Ok(Some(RequestedPart { msn, part })),
+        (None, Some(_)) => Err(Status::BadRequest),
+        (None, None) => Ok(None),
     }
 }
 
@@ -177,40 +331,40 @@ impl FileServer {
         let listener = TcpListener::from_std(listener).map_err(io_err)?;
         self.task = Some(AbortOnDrop(tokio::spawn(accept_file_requests(
             listener,
-            self.files.0.clone(),
+            self.files.clone(),
         ))));
         Ok(())
     }
 }
 
-async fn accept_file_requests(listener: TcpListener, files: PublishedFiles) {
+async fn accept_file_requests(listener: TcpListener, publisher: FilePublisher) {
     while let Ok((stream, _peer)) = listener.accept().await {
-        tokio::spawn(answer_file_request(stream, files.clone()));
+        tokio::spawn(answer_file_request(stream, publisher.clone()));
     }
 }
 
-async fn answer_file_request(mut stream: TcpStream, files: PublishedFiles) {
+async fn answer_file_request(mut stream: TcpStream, publisher: FilePublisher) {
     let response = match read_request(&mut stream).await {
         Err(_) => response_head(Status::BadRequest, None, BodyLength::Exact(0)),
-        Ok(request) => file_response(&request, &files).await,
+        Ok(request) => file_response(&request, &publisher).await,
     };
     // the client hung up, nothing left to tell it
     let _ = stream.write_all(&response).await;
 }
 
-async fn file_response(request: &HttpRequest, files: &PublishedFiles) -> Vec<u8> {
+async fn file_response(request: &HttpRequest, publisher: &FilePublisher) -> Vec<u8> {
     let head_only = request.method == "HEAD";
     if request.method != "GET" && !head_only {
         return response_head(Status::MethodNotAllowed, None, BodyLength::Exact(0));
     }
     let name = requested_name(&request.path);
-    let file = files
-        .lock()
-        .expect("published file map lock")
-        .get(name)
-        .cloned();
-    let Some(file) = file else {
-        return response_head(Status::NotFound, None, BodyLength::Exact(0));
+    let file = match requested_part(&request.path) {
+        Ok(requested) => published_file(publisher, name, requested).await,
+        Err(status) => Err(status),
+    };
+    let file = match file {
+        Ok(file) => file,
+        Err(status) => return response_head(status, None, BodyLength::Exact(0)),
     };
     // pruned from disk between the lookup and the read
     let Ok(mut opened) = tokio::fs::File::open(&file.path).await else {

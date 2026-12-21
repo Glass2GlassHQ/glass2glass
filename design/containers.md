@@ -2274,6 +2274,22 @@ between cues. A cue goes into the window it starts in. Each segment opens with
 `WEBVTT` and `X-TIMESTAMP-MAP=MPEGTS:0,LOCAL:00:00:00.000`, which maps cue time 0
 to media time 0, as an fMP4 track starting at `tfdt` 0 has it.
 
+With `part-target` (milliseconds) `hlssink` writes LL-HLS (RFC 8216bis). Each
+CMAF chunk from `mp4mux chunk-duration` becomes one part file,
+`seg00003.part0.m4s` beside `seg00003.m4s`, listed as `#EXT-X-PART` with
+`INDEPENDENT=YES` on a sync start. A chunk longer than the part target, a
+multi-track fMP4, MPEG-TS, WebVTT and `single-media-file` all fail. The playlist
+adds `#EXT-X-PART-INF`, `#EXT-X-SERVER-CONTROL:CAN-BLOCK-RELOAD=YES` with a
+`PART-HOLD-BACK` of three part targets, the parts of the segment being written
+after the last `#EXTINF`, and `#EXT-X-PRELOAD-HINT` naming the next part. Parts
+stay listed for the newest three segments, and older part files are deleted. The
+`http-server` `FileServer` holds a playlist request carrying `_HLS_msn` and
+`_HLS_part` until that part is published, answers 400 at once for a sequence
+number more than two past the live edge, and 503 after three target durations.
+It holds a request for the hinted part the same way, answering 404 at the
+deadline. A playlist with `#EXT-X-ENDLIST` is answered at once. `hlssrc` plays
+the parts as they are published (`m2789_ll_hls`).
+
 ### hlsmultivariantsink
 
 `hlsmultivariantsink::HlsMultivariantSink` (`std`) writes an HLS multivariant

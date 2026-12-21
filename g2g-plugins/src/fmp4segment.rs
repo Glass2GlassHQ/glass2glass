@@ -98,9 +98,12 @@ impl Fmp4Segmenter {
         &self.init
     }
 
-    #[cfg(feature = "dash")]
     pub(crate) fn timescales(&self) -> &[TrackTimescale] {
         &self.timescales
+    }
+
+    pub(crate) fn open_duration_ns(&self) -> u64 {
+        self.open_duration_ns
     }
 
     fn take_open(&mut self) -> Option<Fmp4Segment> {

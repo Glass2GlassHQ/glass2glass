@@ -85,6 +85,8 @@ pub struct HlsMultivariantSink {
     playlist_length: u64,
     max_files: u64,
     key_uri: String,
+    // LL-HLS parts for the CMAF inputs, 0 for none
+    part_target_ms: u64,
     settings: Vec<StreamSettings>,
     // built at each input's first configure, once every property is set
     streams: Vec<Option<HlsSink>>,
@@ -107,6 +109,7 @@ impl HlsMultivariantSink {
             playlist_length: 5,
             max_files: 10,
             key_uri: String::new(),
+            part_target_ms: 0,
             settings: alloc::vec![StreamSettings::default(); inputs],
             streams: (0..inputs).map(|_| None).collect(),
             written_multivariant: String::new(),
@@ -193,6 +196,11 @@ impl HlsMultivariantSink {
             .with_max_files(self.max_files);
         sink.set_property("key-uri", PropValue::Str(self.key_uri.clone()))
             .map_err(|_| G2gError::CapsMismatch)?;
+        // WebVTT segments have no parts
+        if settings.rendition != Some(MediaType::Subtitles) {
+            sink.set_property("part-target", PropValue::Uint(self.part_target_ms))
+                .map_err(|_| G2gError::CapsMismatch)?;
+        }
         #[cfg(feature = "http-server")]
         if let Some(server) = &self.file_server {
             sink = sink.with_publisher(server.publisher().clone());
@@ -483,6 +491,7 @@ impl MultiInputElement for HlsMultivariantSink {
             "playlist-length" => self.playlist_length = value.as_uint().ok_or(PropError::Type)?,
             "max-files" => self.max_files = value.as_uint().ok_or(PropError::Type)?,
             "key-uri" => self.key_uri = value.as_str().ok_or(PropError::Type)?.into(),
+            "part-target" => self.part_target_ms = value.as_uint().ok_or(PropError::Type)?,
             #[cfg(feature = "http-server")]
             "http-address" => self.http_address = value.as_str().ok_or(PropError::Type)?.into(),
             #[cfg(feature = "http-server")]
@@ -508,6 +517,7 @@ impl MultiInputElement for HlsMultivariantSink {
             "playlist-length" => Some(PropValue::Uint(self.playlist_length)),
             "max-files" => Some(PropValue::Uint(self.max_files)),
             "key-uri" => Some(PropValue::Str(self.key_uri.clone())),
+            "part-target" => Some(PropValue::Uint(self.part_target_ms)),
             #[cfg(feature = "http-server")]
             "http-address" => Some(PropValue::Str(self.http_address.clone())),
             #[cfg(feature = "http-server")]
@@ -564,6 +574,12 @@ macro_rules! hlsmultivariantsink_props {
                 PropKind::Str,
                 "URI of the content key for cbcs-encrypted inputs (empty = clear streams)",
             ),
+            PropertySpec::new(
+                "part-target",
+                PropKind::Uint,
+                "LL-HLS part target in milliseconds for the CMAF inputs (0 = no parts)",
+            )
+            .with_default("0"),
             #[cfg(feature = "http-server")]
             PropertySpec::new(
                 "http-address",
