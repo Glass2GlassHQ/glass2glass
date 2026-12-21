@@ -30,8 +30,9 @@
 //! av2C) or MPEG-4 Part 2 (mp4v/esds); audio is AAC, MP2 or MP3 (mp4a/esds), Opus (Opus/dOps),
 //! AC-3 (ac-3/dac3) or ALAC (alac/alac), sync-sample audio. A
 //! `Caps::Text{Utf8}` pad adds a `tx3g` timed-text track (ffmpeg's
-//! `mov_text`): one cue per sample, with the runs between cues filled by empty
-//! samples, since a text sample presents where the durations before it end.
+//! `mov_text`), or a `wvtt` WebVTT track with `cmaf`: one cue per sample, with
+//! the runs between cues filled by empty samples, since a text sample presents
+//! where the durations before it end.
 
 use core::future::Future;
 use core::pin::Pin;
@@ -69,9 +70,9 @@ use crate::fmp4mux::{
 use crate::livemux::{wall_clock_ns, LiveMuxDeadline, LIVE_MUX_LATENCY_PROPERTY};
 use crate::mp4audiosink::{esds, AAC_OBJECT_TYPE, AUDIO_STREAM_TYPE, VISUAL_STREAM_TYPE};
 use crate::mp4box::{
-    audio_sample_entry, ftyp, ftyp_av2, ftyp_cmaf, ftyp_cmaf_av2, ftyp_generic_compression,
-    full_box, mp4_box, orientation_matrix, packed_mdhd_language, prft, put_box_header, styp_cmaf,
-    udta_with_tags, BOX_HEADER_LEN, ISO_AUDIO_SAMPLE_SIZE, MATRIX, UNDETERMINED_MDHD_LANGUAGE,
+    audio_sample_entry, ftyp, ftyp_av2, ftyp_cmaf, ftyp_generic_compression, full_box, mp4_box,
+    orientation_matrix, packed_mdhd_language, prft, put_box_header, styp_cmaf, udta_with_tags,
+    BOX_HEADER_LEN, ISO_AUDIO_SAMPLE_SIZE, MATRIX, UNDETERMINED_MDHD_LANGUAGE,
 };
 use crate::mux::{
     aac_track_init, audio_header_config, audio_layout_changed, audio_track_params,
@@ -117,7 +118,7 @@ enum PadKind {
     ClosedCaption(ClosedCaptionFormat),
     /// A timed-text subtitle track: the pad carries one plain-UTF-8 cue per
     /// frame, which goes into a `tx3g` (3GPP timed text, ffmpeg's `mov_text`)
-    /// sample.
+    /// sample, or a `wvtt` one with `cmaf`.
     Text,
     // raw video frames, or raw frames a lossless compressor wrapped, stored whole as ISO/IEC 23001-17 samples
     Uncompressed {
@@ -558,6 +559,16 @@ impl Mp4MuxN {
             pssh: self.encryptor.as_ref().map(CencEncryptor::pssh),
             #[cfg(not(feature = "mp4-cenc"))]
             pssh: None,
+            text_sample_entry: self.text_sample_entry(),
+        }
+    }
+
+    // CMAF (ISO/IEC 23000-19) allows WebVTT and IMSC1 text tracks, not tx3g
+    fn text_sample_entry(&self) -> TextSampleEntry {
+        if self.cmaf {
+            TextSampleEntry::WebVtt
+        } else {
+            TextSampleEntry::Tx3g
         }
     }
 
@@ -990,7 +1001,7 @@ impl Mp4MuxN {
                 self.cdp_seq[input] = seq.wrapping_add(1);
                 (cc_sample(au, format, seq), true)
             }
-            Some(PadKind::Text) => (tx3g_sample(au), true),
+            Some(PadKind::Text) => (self.text_sample_entry().sample(au), true),
             _ => (au.to_vec(), true),
         }
     }
@@ -1134,13 +1145,13 @@ impl Mp4MuxN {
         // the durations before it end, so the run between two cues (and any before
         // the first) must be filled with an empty sample, or every cue after a gap
         // shows early. This is what "no subtitle on screen" is in a tx3g track, and
-        // what ffmpeg writes.
+        // what ffmpeg writes. A wvtt track writes an empty vtte box there.
         if matches!(self.kinds[input], Some(PadKind::Text)) {
             let end_ns = self.text_end_ns[input];
             let gap = ns_to_ticks(pts_ns.saturating_sub(end_ns), timescale) as u32;
             if gap > 0 {
                 let filler = TimedSample {
-                    bytes: tx3g_sample(&[]),
+                    bytes: self.text_sample_entry().sample(&[]),
                     is_sync: true,
                     pts_ns: end_ns,
                     dts_ns: end_ns,
@@ -1394,12 +1405,24 @@ impl Mp4MuxN {
                 }
             )
         });
-        match (self.cmaf, generic_compression, has_av2) {
-            (true, _, true) => ftyp_cmaf_av2(),
-            (true, _, false) => ftyp_cmaf(),
-            (false, true, _) => ftyp_generic_compression(),
-            (false, false, true) => ftyp_av2(),
-            (false, false, false) => ftyp(),
+        let has_text = self
+            .inits
+            .iter()
+            .flatten()
+            .any(|init| matches!(init, TrackInit::Text));
+        if self.cmaf {
+            // cwvt: the CMAF WebVTT media profile brand
+            let track_brand: Option<&[u8; 4]> = match (has_av2, has_text) {
+                (true, _) => Some(b"av02"),
+                (false, true) => Some(b"cwvt"),
+                (false, false) => None,
+            };
+            return ftyp_cmaf(track_brand);
+        }
+        match (generic_compression, has_av2) {
+            (true, _) => ftyp_generic_compression(),
+            (false, true) => ftyp_av2(),
+            (false, false) => ftyp(),
         }
     }
 
@@ -1959,6 +1982,7 @@ pub(crate) struct MoovMetadata {
     // the tenc defaults of each encrypted pad slot
     protections: Vec<Option<CencDefaults>>,
     pssh: Option<Vec<u8>>,
+    text_sample_entry: TextSampleEntry,
 }
 
 /// Build a multi-track `moov`: `mvhd` + one `trak` per track + `mvex` (one
@@ -2221,7 +2245,11 @@ fn presentation_size(geometry: &VideoGeometry) -> (u32, u32) {
     )
 }
 
-fn trak_media(init: &TrackInit, clean_aperture: Option<CropRectangle>) -> TrakMedia {
+fn trak_media(
+    init: &TrackInit,
+    clean_aperture: Option<CropRectangle>,
+    text_sample_entry: TextSampleEntry,
+) -> TrakMedia {
     match init {
         TrackInit::Video {
             codec,
@@ -2296,16 +2324,23 @@ fn trak_media(init: &TrackInit, clean_aperture: Option<CropRectangle>) -> TrakMe
             presentation_size: (0, 0),
             is_video: false,
         },
-        // `sbtl` + `nmhd` is what ffmpeg writes for a `tx3g` track, and one of the
-        // handlers the g2g demuxer reads a text sample entry under.
-        TrackInit::Text => TrakMedia {
-            handler: b"sbtl",
-            media_header: full_box(b"nmhd", 0, 0, &[]),
-            sample_entry: tx3g_sample_entry(),
-            timescale: TEXT_TIMESCALE,
-            presentation_size: (0, 0),
-            is_video: false,
-        },
+        TrackInit::Text => {
+            let (handler, sample_entry) = match text_sample_entry {
+                // `sbtl` + `nmhd` is what ffmpeg writes for a `tx3g` track, and one of the
+                // handlers the g2g demuxer reads a text sample entry under.
+                TextSampleEntry::Tx3g => (b"sbtl", tx3g_sample_entry()),
+                // ISO/IEC 14496-30 puts WebVTT under the `text` handler
+                TextSampleEntry::WebVtt => (b"text", wvtt_sample_entry()),
+            };
+            TrakMedia {
+                handler,
+                media_header: full_box(b"nmhd", 0, 0, &[]),
+                sample_entry,
+                timescale: TEXT_TIMESCALE,
+                presentation_size: (0, 0),
+                is_video: false,
+            }
+        }
         TrackInit::Audio(AudioTrackInit {
             format,
             params:
@@ -2415,6 +2450,39 @@ fn cc_sample_entry(format: ClosedCaptionFormat) -> Vec<u8> {
 /// default style. An empty text is the "no subtitle on screen" sample that spans
 /// the gap between cues. A cue past what the length field can count is truncated
 /// (a reader would mis-frame the sample otherwise).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum TextSampleEntry {
+    #[default]
+    Tx3g,
+    WebVtt,
+}
+
+impl TextSampleEntry {
+    fn sample(self, text: &[u8]) -> Vec<u8> {
+        match self {
+            TextSampleEntry::Tx3g => tx3g_sample(text),
+            TextSampleEntry::WebVtt => wvtt_sample(text),
+        }
+    }
+}
+
+// ISO/IEC 14496-30: a cue is a vttc holding its text in payl, and the time between cues is an empty vtte
+fn wvtt_sample(text: &[u8]) -> Vec<u8> {
+    if text.is_empty() {
+        return mp4_box(b"vtte", &[]);
+    }
+    mp4_box(b"vttc", &mp4_box(b"payl", text))
+}
+
+// ISO/IEC 14496-30 WVTTSampleEntry: the plain SampleEntry header, then a vttC holding the WebVTT file header
+fn wvtt_sample_entry() -> Vec<u8> {
+    let mut p = Vec::new();
+    p.extend_from_slice(&[0u8; 6]); // reserved
+    p.extend_from_slice(&1u16.to_be_bytes()); // data reference index
+    p.extend_from_slice(&mp4_box(b"vttC", b"WEBVTT"));
+    mp4_box(b"wvtt", &p)
+}
+
 fn tx3g_sample(text: &[u8]) -> Vec<u8> {
     let len = text.len().min(u16::MAX as usize);
     let mut out = (len as u16).to_be_bytes().to_vec();
@@ -2559,7 +2627,7 @@ fn trak(
         timescale,
         presentation_size,
         is_video,
-    } = trak_media(init, clean_aperture);
+    } = trak_media(init, clean_aperture, metadata.text_sample_entry);
     let protected_format = if is_video { b"encv" } else { b"enca" };
     let sample_entry = match protection {
         Some(defaults) => protected_sample_entry(&sample_entry, protected_format, defaults),
@@ -2627,7 +2695,9 @@ fn trak(
             p.extend_from_slice(&(later_sample_entries.len() as u32 + 1).to_be_bytes());
             p.extend_from_slice(&sample_entry);
             for init in later_sample_entries {
-                p.extend_from_slice(&trak_media(init, clean_aperture).sample_entry);
+                p.extend_from_slice(
+                    &trak_media(init, clean_aperture, metadata.text_sample_entry).sample_entry,
+                );
             }
             full_box(b"stsd", 0, 0, &p)
         };

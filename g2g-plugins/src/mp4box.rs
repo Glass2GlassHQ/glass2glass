@@ -197,13 +197,10 @@ pub(crate) fn ftyp_generic_compression() -> Vec<u8> {
 /// fragment" rule is not something this writer's per-sample `trun` demonstrably
 /// satisfies, and ffmpeg / shaka-packager declare only `cmfc` too. `iso6` covers
 /// the `tfdt` a plain ISO-BMFF reader needs to know about.
-pub(crate) fn ftyp_cmaf() -> Vec<u8> {
-    brand_box(b"ftyp", b"cmfc", 0, &[b"cmfc", b"iso6", b"isom", b"mp41"])
-}
-
-pub(crate) fn ftyp_cmaf_av2() -> Vec<u8> {
-    let compatible: &[&[u8; 4]] = &[b"cmfc", b"iso6", b"isom", b"mp41", b"av02"];
-    brand_box(b"ftyp", b"cmfc", 0, compatible)
+pub(crate) fn ftyp_cmaf(track_brand: Option<&[u8; 4]>) -> Vec<u8> {
+    let mut compatible: Vec<&[u8; 4]> = Vec::from([b"cmfc", b"iso6", b"isom", b"mp41"]);
+    compatible.extend(track_brand);
+    brand_box(b"ftyp", b"cmfc", 0, &compatible)
 }
 
 /// The `styp` that opens each CMAF segment, so one fragment of a track

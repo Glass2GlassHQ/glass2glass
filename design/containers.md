@@ -1285,6 +1285,13 @@ the entry's sample size, as ffmpeg writes it. ffmpeg
 reads 0x6B as MP3, so it decodes an MP2 track through its float decoder, where
 the source decodes through the fixed-point one.
 
+`mp4mux` writes a `Caps::Text{Utf8}` pad as `tx3g` under an `sbtl` handler, as
+ffmpeg's `mov_text` does. With `cmaf=true` it writes `wvtt` (ISO/IEC 14496-30)
+under a `text` handler, because CMAF allows only WebVTT and IMSC1 text. Each cue
+is a `vttc` holding a `payl`, the time between cues is an empty `vtte`, and the
+`ftyp` lists the `cwvt` brand. ffmpeg 9 reads a `wvtt` track as an unknown data
+stream, so only g2g's demuxer reads it back (`m2785_mp4mux_wvtt`).
+
 The intra-only editing codecs come from the QuickTime sample entry: `apco`,
 `apcs`, `apcn`, `apch`, `ap4h` and `ap4x` are `VideoCodec::ProRes` with the
 matching `ProResVariant`, `AVdn` and `AVdh` are `VideoCodec::DnxHd`. The variant
