@@ -2379,10 +2379,8 @@ pub(crate) fn moof_samples<'a, 't>(
                     let previous = track_starts
                         .iter()
                         .position(|start| start.track_id == track_id);
-                    let base_time = match find_box(traf, b"tfdt").map(|tfdt| (tfdt.first(), tfdt)) {
-                        Some((Some(1), tfdt)) => be64(tfdt, 4)?,
-                        Some((Some(0), tfdt)) => be32(tfdt, 4)? as u64,
-                        Some(_) => return Err(G2gError::CapsMismatch),
+                    let base_time = match tfdt_base_decode_time(traf)? {
+                        Some(time) => time,
                         None => previous.map_or(0, |at| track_starts[at].next_decode_ticks),
                     };
                     // The `tfhd` is where a CMAF fragment declares the sample duration
@@ -3600,6 +3598,16 @@ impl SampleDefaults {
             size: if self.size == 0 { trex.size } else { self.size },
             flags: self.flags.or(trex.flags),
         }
+    }
+}
+
+// `None` when the traf carries no tfdt
+pub(crate) fn tfdt_base_decode_time(traf: &[u8]) -> Result<Option<u64>, G2gError> {
+    match find_box(traf, b"tfdt").map(|tfdt| (tfdt.first(), tfdt)) {
+        Some((Some(1), tfdt)) => Ok(Some(be64(tfdt, 4)?)),
+        Some((Some(0), tfdt)) => Ok(Some(u64::from(be32(tfdt, 4)?))),
+        Some(_) => Err(G2gError::CapsMismatch),
+        None => Ok(None),
     }
 }
 

@@ -67,6 +67,17 @@ g2g-launch 'filesrc location=clip.mp4 ! qtdemux name=d
     location=segment-%05d.ts playlist-location=clip.m3u8'
 ```
 
+**Package both tracks as DASH**
+
+`dashsink` takes one CMAF track per input, so each track gets its own `mp4mux cmaf=true`.
+
+```sh
+g2g-launch 'filesrc location=clip.mp4 ! qtdemux name=d
+  d.video_0 ! h264parse ! mp4mux cmaf=true fragment-duration=2000 ! s.
+  d.audio_0 ! aacparse ! mp4mux cmaf=true ! s.
+  dashsink name=s mpd-root-path=out target-duration=4'
+```
+
 ### Detect objects with ONNX Runtime
 
 Run from a checkout with `clip.mp4` and a YOLOv8 or YOLO11 detection export

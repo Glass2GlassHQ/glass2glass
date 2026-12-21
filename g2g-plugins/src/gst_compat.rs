@@ -299,10 +299,6 @@ static GST_MAP: &[(&str, GstEquivalent)] = &[
          (`tsdemux name=d  d.video_0 ! ...`), and `output-selector` switches one input between \
          output pads at run time",
     )),
-    ("dashsink", GstEquivalent::Unsupported(
-        "no DASH packager; `hlssink` is the packaging sink (`... ! tsmux ! hlssink`) and \
-         `dashsrc` is the DASH client",
-    )),
     ("sdpsrc", GstEquivalent::Unsupported(SDP_HINT)),
     ("sdpdemux", GstEquivalent::Unsupported(SDP_HINT)),
     // `av1dec` is also a registry alias (like `avdec_av1`), so this row only
@@ -1263,7 +1259,6 @@ mod tests {
             ("subparse_typefind", "typefind"),
             ("onnxinference", "ortinfer"),
             ("streamiddemux", "output-selector"),
-            ("dashsink", "hlssink"),
             ("sdpdemux", "udpsrc sdp="),
             ("dtlsenc", "dtlssrtpenc"),
             ("dynudpsink", "udpsink"),

@@ -1,0 +1,179 @@
+// Copyright (C) 2026 Aaron Boxer <boxerab@protonmail.com>
+//
+// SPDX-License-Identifier: MPL-2.0
+
+use alloc::vec::Vec;
+
+use g2g_core::G2gError;
+
+use crate::fmp4::{parse_trun, tfdt_base_decode_time, tfhd_defaults, trun_first_sample_is_sync};
+use crate::mp4box::{be32, boxes, find_box, find_path};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FragmentInfo {
+    pub(crate) track_id: u32,
+    pub(crate) starts_with_sync_sample: bool,
+    pub(crate) duration_ticks: u64,
+    pub(crate) base_decode_time: Option<u64>,
+}
+
+// read from the moof's first traf
+pub(crate) fn fragment_info(moof: &[u8], frame_len: usize) -> Result<FragmentInfo, G2gError> {
+    let traf = find_box(moof, b"traf").ok_or(G2gError::CapsMismatch)?;
+    let tfhd = find_box(traf, b"tfhd").ok_or(G2gError::CapsMismatch)?;
+    let trun = find_box(traf, b"trun").ok_or(G2gError::CapsMismatch)?;
+    let samples = parse_trun(trun, tfhd_defaults(tfhd)?, frame_len)?;
+    Ok(FragmentInfo {
+        track_id: be32(tfhd, 4)?,
+        starts_with_sync_sample: trun_first_sample_is_sync(trun)?,
+        duration_ticks: samples
+            .iter()
+            .map(|sample| u64::from(sample.duration))
+            .sum(),
+        base_decode_time: tfdt_base_decode_time(traf)?,
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TrackTimescale {
+    pub(crate) track_id: u32,
+    pub(crate) timescale: u32,
+}
+
+// only tkhd and mdhd are read, so a sample entry naming an unknown codec still passes
+pub(crate) fn track_timescales(moov: &[u8]) -> Result<Vec<TrackTimescale>, G2gError> {
+    let mut out = Vec::new();
+    for (kind, trak) in boxes(moov) {
+        if kind != b"trak" {
+            continue;
+        }
+        let tkhd = find_box(trak, b"tkhd").ok_or(G2gError::CapsMismatch)?;
+        // tkhd v0: track_ID at payload offset 12 (4 version/flags + 8 times).
+        let track_id = be32(tkhd, 12)?;
+        let mdhd = find_path(trak, &[b"mdia", b"mdhd"]).ok_or(G2gError::CapsMismatch)?;
+        // mdhd v0: timescale at payload offset 12.
+        let timescale = be32(mdhd, 12)?;
+        if tkhd.first() != Some(&0) || mdhd.first() != Some(&0) || timescale == 0 {
+            return Err(G2gError::CapsMismatch);
+        }
+        out.push(TrackTimescale {
+            track_id,
+            timescale,
+        });
+    }
+    if out.is_empty() {
+        return Err(G2gError::CapsMismatch);
+    }
+    Ok(out)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Fmp4Segment {
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) duration_ns: u64,
+    // the lead track's first tfdt and summed sample durations, in its timescale
+    pub(crate) start_ticks: Option<u64>,
+    pub(crate) duration_ticks: u64,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct Fmp4Segmenter {
+    init: Vec<u8>,
+    timescales: Vec<TrackTimescale>,
+    // styp and prft boxes wait here until the next moof decides which segment they open
+    pending_header: Vec<u8>,
+    open: Vec<u8>,
+    open_duration_ns: u64,
+    open_start_ticks: Option<u64>,
+    open_duration_ticks: u64,
+}
+
+impl Fmp4Segmenter {
+    pub(crate) fn init(&self) -> &[u8] {
+        &self.init
+    }
+
+    #[cfg(feature = "dash")]
+    pub(crate) fn timescales(&self) -> &[TrackTimescale] {
+        &self.timescales
+    }
+
+    fn take_open(&mut self) -> Option<Fmp4Segment> {
+        if self.open.is_empty() {
+            return None;
+        }
+        let segment = Fmp4Segment {
+            bytes: core::mem::take(&mut self.open),
+            duration_ns: self.open_duration_ns,
+            start_ticks: self.open_start_ticks,
+            duration_ticks: self.open_duration_ticks,
+        };
+        self.open_duration_ns = 0;
+        self.open_start_ticks = None;
+        self.open_duration_ticks = 0;
+        Some(segment)
+    }
+
+    // A frame that is not a whole number of boxes is a malformed stream and fails the push.
+    pub(crate) fn push(
+        &mut self,
+        bytes: &[u8],
+        target_duration_ns: u64,
+    ) -> Result<Vec<Fmp4Segment>, G2gError> {
+        let mut closed = Vec::new();
+        let mut consumed = 0usize;
+        for (kind, payload) in boxes(bytes) {
+            let whole = &bytes[consumed..consumed + payload.len() + 8];
+            consumed += whole.len();
+            match kind {
+                b"ftyp" | b"moov" => {
+                    if kind == b"moov" {
+                        self.timescales = track_timescales(payload)?;
+                    }
+                    self.init.extend_from_slice(whole);
+                }
+                b"styp" | b"prft" => self.pending_header.extend_from_slice(whole),
+                b"moof" => {
+                    let fragment = fragment_info(payload, bytes.len())?;
+                    let due = !self.open.is_empty() && self.open_duration_ns >= target_duration_ns;
+                    if fragment.starts_with_sync_sample && due {
+                        closed.extend(self.take_open());
+                    }
+                    self.open.append(&mut self.pending_header);
+                    self.open.extend_from_slice(whole);
+                    let timescale = self
+                        .timescales
+                        .iter()
+                        .find(|track| track.track_id == fragment.track_id)
+                        .map(|track| track.timescale)
+                        .ok_or(G2gError::CapsMismatch)?;
+                    // The segment lasts as long as the moov's first track (the
+                    // video, in an A/V file): the other tracks' fragments straddle
+                    // the cut, and adding every track would double the duration.
+                    let lead_track = self.timescales.first().map(|track| track.track_id);
+                    if lead_track == Some(fragment.track_id) {
+                        if self.open_duration_ticks == 0 {
+                            self.open_start_ticks = fragment.base_decode_time;
+                        }
+                        self.open_duration_ticks = self
+                            .open_duration_ticks
+                            .saturating_add(fragment.duration_ticks);
+                        self.open_duration_ns = self.open_duration_ns.saturating_add(
+                            (fragment.duration_ticks as u128 * 1_000_000_000 / timescale as u128)
+                                as u64,
+                        );
+                    }
+                }
+                _ => self.open.extend_from_slice(whole),
+            }
+        }
+        if consumed != bytes.len() {
+            return Err(G2gError::CapsMismatch);
+        }
+        Ok(closed)
+    }
+
+    pub(crate) fn finish(&mut self) -> Option<Fmp4Segment> {
+        self.take_open()
+    }
+}

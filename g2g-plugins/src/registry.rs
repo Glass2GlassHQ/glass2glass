@@ -2044,6 +2044,12 @@ pub fn default_registry() -> Registry {
         "hlssink",
         || Box::new(crate::hlssink::HlsSink::default()),
     ));
+    // DASH packager, one CMAF track file per input:
+    // `... ! mp4mux cmaf=true ! d.  ... ! mp4mux cmaf=true ! d.  dashsink name=d`.
+    #[cfg(feature = "dash")]
+    reg.register_muxer(MuxerFactory::new("dashsink", |inputs| {
+        Box::new(crate::dashsink::DashSink::new(inputs))
+    }));
     #[cfg(feature = "icecast")]
     {
         reg.register_launch(LaunchFactory::of::<crate::icecastsink::IcecastSink>(
@@ -3432,6 +3438,7 @@ pub static FEATURE_GATED_ELEMENTS: &[FeatureGatedElement] = &{
         "httpsrc" => "http-src";
         "hlssrc" => "hls";
         "dashsrc" => "dash";
+        "dashsink" => "dash";
         "rtmpsrc" => "rtmp";
         "rtmpsink" => "rtmp";
         "icecastsink" => "icecast";

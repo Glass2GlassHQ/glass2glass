@@ -32,7 +32,7 @@ use roxmltree::{Document, Node};
 use crate::bereader::{take_be_u16, take_be_u32, take_be_u64};
 use crate::hls::select_by_bandwidth;
 pub use crate::hls::ByteRange;
-use crate::xmlutil::days_from_civil;
+use crate::xmlutil::{days_from_civil, xml_escape};
 
 /// One selectable Representation (a single quality rendition).
 #[derive(Debug, Clone, PartialEq)]
@@ -318,6 +318,7 @@ pub struct Mpd {
     pub dynamic: bool,
     /// `@minimumUpdatePeriod` in seconds: how often a live manifest is reloaded.
     pub minimum_update_period_secs: Option<f64>,
+    pub min_buffer_time_secs: Option<f64>,
     /// `@availabilityStartTime` as unix seconds: wall-clock zero of a dynamic
     /// presentation, the anchor the live segment window is computed from.
     pub availability_start_unix: Option<f64>,
@@ -939,6 +940,7 @@ pub fn parse(xml: &str) -> Result<Mpd, MpdError> {
         duration_secs,
         dynamic,
         minimum_update_period_secs,
+        min_buffer_time_secs: root.attribute("minBufferTime").and_then(parse_iso_duration),
         availability_start_unix: root
             .attribute("availabilityStartTime")
             .and_then(parse_xs_datetime),
@@ -963,6 +965,164 @@ pub fn parse(xml: &str) -> Result<Mpd, MpdError> {
             })
             .collect(),
     })
+}
+
+// ISO/IEC 23009-1 profile for SegmentTemplate addressing
+const ISOFF_LIVE_PROFILE: &str = "urn:mpeg:dash:profile:isoff-live:2011";
+
+fn iso_duration(secs: f64) -> String {
+    alloc::format!("PT{secs:.3}S")
+}
+
+// MpdError::Invalid for a Representation addressed by SegmentList or SegmentBase, which nothing writes
+pub fn write_mpd(mpd: &Mpd) -> Result<String, MpdError> {
+    use core::fmt::Write;
+    let mut out = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+    let presentation_type = if mpd.dynamic { "dynamic" } else { "static" };
+    let _ = write!(
+        out,
+        "<MPD xmlns=\"urn:mpeg:dash:schema:mpd:2011\" profiles=\"{ISOFF_LIVE_PROFILE}\" type=\"{presentation_type}\""
+    );
+    let durations = [
+        (
+            "mediaPresentationDuration",
+            (mpd.duration_secs > 0.0).then_some(mpd.duration_secs),
+        ),
+        ("minBufferTime", mpd.min_buffer_time_secs),
+        ("minimumUpdatePeriod", mpd.minimum_update_period_secs),
+        ("timeShiftBufferDepth", mpd.time_shift_buffer_depth_secs),
+        (
+            "suggestedPresentationDelay",
+            mpd.suggested_presentation_delay_secs,
+        ),
+        ("maxSegmentDuration", mpd.max_segment_duration_secs),
+    ];
+    for (name, secs) in durations {
+        if let Some(secs) = secs {
+            let _ = write!(out, " {name}=\"{}\"", iso_duration(secs));
+        }
+    }
+    if let Some(start) = mpd.availability_start_unix {
+        let _ = write!(
+            out,
+            " availabilityStartTime=\"{}\"",
+            crate::xmlutil::iso8601_utc(start as u64)
+        );
+    }
+    out.push_str(">\n");
+    if let Some(base_url) = &mpd.base_url {
+        let _ = writeln!(out, "  <BaseURL>{}</BaseURL>", xml_escape(base_url));
+    }
+    for period in &mpd.periods {
+        write_period(&mut out, period)?;
+    }
+    for timing in &mpd.utc_timings {
+        let _ = writeln!(
+            out,
+            "  <UTCTiming schemeIdUri=\"{}\" value=\"{}\"/>",
+            xml_escape(&timing.scheme_id_uri),
+            xml_escape(&timing.value)
+        );
+    }
+    out.push_str("</MPD>\n");
+    Ok(out)
+}
+
+fn write_period(out: &mut String, period: &Period) -> Result<(), MpdError> {
+    use core::fmt::Write;
+    out.push_str("  <Period");
+    if let Some(id) = &period.id {
+        let _ = write!(out, " id=\"{}\"", xml_escape(id));
+    }
+    let _ = write!(out, " start=\"{}\"", iso_duration(period.start_secs));
+    if let Some(duration) = period.duration_secs {
+        let _ = write!(out, " duration=\"{}\"", iso_duration(duration));
+    }
+    out.push_str(">\n");
+    if let Some(base_url) = &period.base_url {
+        let _ = writeln!(out, "    <BaseURL>{}</BaseURL>", xml_escape(base_url));
+    }
+    for representation in &period.representations {
+        let SegmentSource::Template(template) = &representation.source else {
+            return Err(MpdError::Invalid);
+        };
+        out.push_str("    <AdaptationSet segmentAlignment=\"true\">\n");
+        let _ = write!(
+            out,
+            "      <Representation id=\"{}\" bandwidth=\"{}\"",
+            xml_escape(&representation.id),
+            representation.bandwidth
+        );
+        if let Some(width) = representation.width {
+            let _ = write!(out, " width=\"{width}\"");
+        }
+        if let Some(height) = representation.height {
+            let _ = write!(out, " height=\"{height}\"");
+        }
+        if let Some(codecs) = &representation.codecs {
+            let _ = write!(out, " codecs=\"{}\"", xml_escape(codecs));
+        }
+        if let Some(mime_type) = &representation.mime_type {
+            let _ = write!(out, " mimeType=\"{}\"", xml_escape(mime_type));
+        }
+        out.push_str(">\n");
+        write_segment_template(out, template);
+        out.push_str("      </Representation>\n    </AdaptationSet>\n");
+    }
+    out.push_str("  </Period>\n");
+    Ok(())
+}
+
+fn write_segment_template(out: &mut String, template: &SegmentTemplate) {
+    use core::fmt::Write;
+    let _ = write!(
+        out,
+        "        <SegmentTemplate timescale=\"{}\" media=\"{}\" startNumber=\"{}\"",
+        template.timescale,
+        xml_escape(&template.media),
+        template.start_number
+    );
+    if let Some(initialization) = &template.initialization {
+        let _ = write!(out, " initialization=\"{}\"", xml_escape(initialization));
+    }
+    if template.duration != 0 {
+        let _ = write!(out, " duration=\"{}\"", template.duration);
+    }
+    if template.presentation_time_offset != 0 {
+        let _ = write!(
+            out,
+            " presentationTimeOffset=\"{}\"",
+            template.presentation_time_offset
+        );
+    }
+    if let Some(offset) = template.availability_time_offset {
+        if offset.is_infinite() {
+            out.push_str(" availabilityTimeOffset=\"INF\"");
+        } else {
+            let _ = write!(out, " availabilityTimeOffset=\"{offset}\"");
+        }
+    }
+    if template.timeline.is_empty() {
+        out.push_str("/>\n");
+        return;
+    }
+    out.push_str(">\n          <SegmentTimeline>\n");
+    for entry in &template.timeline {
+        out.push_str("            <S");
+        if let Some(t) = entry.t {
+            let _ = write!(out, " t=\"{t}\"");
+        }
+        let _ = write!(out, " d=\"{}\"", entry.d);
+        match entry.r {
+            TimelineRepeat::Times(0) => {}
+            TimelineRepeat::Times(repeats) => {
+                let _ = write!(out, " r=\"{repeats}\"");
+            }
+            TimelineRepeat::UntilNextEntryOrPeriodEnd => out.push_str(" r=\"-1\""),
+        }
+        out.push_str("/>\n");
+    }
+    out.push_str("          </SegmentTimeline>\n        </SegmentTemplate>\n");
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -2472,5 +2632,58 @@ mod tests {
         let mpd = parse(xml).unwrap();
         assert_eq!(mpd.periods.len(), 1);
         assert_eq!(mpd.periods[0].id.as_deref(), Some("main"));
+    }
+
+    #[test]
+    fn write_mpd_parses_back_to_the_same_manifest() {
+        let mpd = Mpd {
+            base_url: Some(String::from("https://cdn.example/live/")),
+            duration_secs: 12.5,
+            dynamic: false,
+            minimum_update_period_secs: None,
+            min_buffer_time_secs: Some(2.0),
+            availability_start_unix: None,
+            time_shift_buffer_depth_secs: None,
+            suggested_presentation_delay_secs: None,
+            max_segment_duration_secs: None,
+            periods: Vec::from([Period {
+                id: Some(String::from("0")),
+                start_secs: 0.0,
+                duration_secs: None,
+                base_url: None,
+                representations: Vec::from([Representation {
+                    id: String::from("video_0"),
+                    bandwidth: 1_200_000,
+                    width: Some(1280),
+                    height: Some(720),
+                    codecs: Some(String::from("avc1.64001F")),
+                    mime_type: Some(String::from("video/mp4")),
+                    source: SegmentSource::Template(SegmentTemplate {
+                        initialization: Some(String::from("$RepresentationID$_init.mp4")),
+                        media: String::from("$RepresentationID$_$Number%05d$.m4s"),
+                        start_number: 1,
+                        duration: 0,
+                        timescale: 90_000,
+                        presentation_time_offset: 0,
+                        availability_time_offset: None,
+                        timeline: Vec::from([
+                            TimelineEntry {
+                                t: Some(0),
+                                d: 180_000,
+                                r: TimelineRepeat::Times(4),
+                            },
+                            TimelineEntry {
+                                t: None,
+                                d: 225_000,
+                                r: TimelineRepeat::Times(0),
+                            },
+                        ]),
+                    }),
+                }]),
+            }]),
+            utc_timings: Vec::new(),
+        };
+        let xml = write_mpd(&mpd).unwrap();
+        assert_eq!(parse(&xml).unwrap(), mpd);
     }
 }

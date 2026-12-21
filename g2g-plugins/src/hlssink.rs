@@ -50,9 +50,8 @@ use g2g_core::{
 };
 
 use crate::filesink::{io_err, path_io_err};
-use crate::fmp4::{parse_trun, tfhd_defaults, trun_first_sample_is_sync};
+use crate::fmp4segment::Fmp4Segmenter;
 use crate::hls::{write_media, ByteRange, InitSegment, MediaPlaylist, Segment};
-use crate::mp4box::{be32, boxes, find_box, find_path};
 use crate::multifilesink::expand;
 use g2g_core::log::short_type_name;
 
@@ -82,16 +81,11 @@ pub struct HlsSink {
     encoding: Option<ByteStreamEncoding>,
     /// Index of the next segment file (the `location` pattern's printf field).
     index: u64,
-    /// Bytes of the segment being cut, and its duration so far.
+    /// MPEG-TS only: bytes of the segment being cut, and its duration so far.
     open_segment: Vec<u8>,
     open_duration_ns: u64,
-    /// fMP4 only: the init segment (`ftyp`+`moov`), the media timescale per
-    /// track it declares, and the boxes (`styp` / `prft`) that belong ahead of
-    /// the next `moof` rather than to the segment already open.
-    init: Vec<u8>,
+    fmp4: Fmp4Segmenter,
     written_init_segment: Option<InitSegment>,
-    timescales: Vec<(u32, u32)>,
-    pending_header: Vec<u8>,
     /// MPEG-TS only: the PTS the open segment starts at, the last PTS seen, and
     /// the last inter-frame delta (the final frame's duration is not carried, so
     /// the previous delta stands in for it).
@@ -149,10 +143,8 @@ impl HlsSink {
             index: 0,
             open_segment: Vec::new(),
             open_duration_ns: 0,
-            init: Vec::new(),
+            fmp4: Fmp4Segmenter::default(),
             written_init_segment: None,
-            timescales: Vec::new(),
-            pending_header: Vec::new(),
             segment_start_pts_ns: 0,
             last_pts_ns: None,
             frame_duration_ns: 0,
@@ -288,12 +280,8 @@ impl HlsSink {
         alloc::format!("{}{sep}{name}", self.playlist_root)
     }
 
-    /// Whether the open segment has reached the target, i.e. the next keyframe
-    /// should start a new one. An empty segment never cuts (that would write a
-    /// zero-length file at the very first keyframe).
-    fn segment_due(&self) -> bool {
-        !self.open_segment.is_empty()
-            && self.open_duration_ns >= self.target_duration_secs.saturating_mul(1_000_000_000)
+    fn target_duration_ns(&self) -> u64 {
+        self.target_duration_secs.saturating_mul(1_000_000_000)
     }
 
     fn append_to_single_file(&mut self, bytes: &[u8]) -> Result<ByteRange, G2gError> {
@@ -322,7 +310,7 @@ impl HlsSink {
     }
 
     fn write_init(&mut self) -> Result<(), G2gError> {
-        let init = core::mem::take(&mut self.init);
+        let init = self.fmp4.init().to_vec();
         let (path, byte_range) = if self.single_media_file.is_empty() {
             fs::write(&self.init_location, &init).map_err(|e| {
                 path_io_err(short_type_name::<Self>(), "write", &self.init_location, e)
@@ -332,7 +320,6 @@ impl HlsSink {
             let range = self.append_to_single_file(&init)?;
             (self.single_media_file.clone(), Some(range))
         };
-        self.init = init;
         self.written_init_segment = Some(InitSegment {
             uri: self.playlist_uri(&path),
             byte_range,
@@ -342,37 +329,33 @@ impl HlsSink {
     }
 
     // the path the segment went to, and its range when every segment shares one file
-    fn write_segment(&mut self) -> Result<(String, Option<ByteRange>), G2gError> {
-        let segment = core::mem::take(&mut self.open_segment);
+    fn write_segment(&mut self, segment: &[u8]) -> Result<(String, Option<ByteRange>), G2gError> {
         if !self.single_media_file.is_empty() {
-            let range = self.append_to_single_file(&segment)?;
+            let range = self.append_to_single_file(segment)?;
             return Ok((self.single_media_file.clone(), Some(range)));
         }
         let path = expand(&self.location, self.index);
         let mut file = fs::File::create(&path)
             .map_err(|e| path_io_err(short_type_name::<Self>(), "create", &path, e))?;
-        file.write_all(&segment).map_err(io_err)?;
+        file.write_all(segment).map_err(io_err)?;
         file.flush().map_err(io_err)?;
         self.index += 1;
         self.on_disk.push_back(path.clone());
         Ok((path, None))
     }
 
-    /// Write the open segment out, list it, and republish the playlist.
-    fn close_segment(&mut self) -> Result<(), G2gError> {
-        if self.open_segment.is_empty() {
-            return Ok(());
-        }
-        if !self.init.is_empty() && self.written_init_segment.is_none() {
+    /// Write a finished segment out, list it, and republish the playlist.
+    fn close_segment(&mut self, segment: &[u8], duration_ns: u64) -> Result<(), G2gError> {
+        if !self.fmp4.init().is_empty() && self.written_init_segment.is_none() {
             self.write_init()?;
         }
-        let (path, byte_range) = self.write_segment()?;
+        let (path, byte_range) = self.write_segment(segment)?;
         self.segments_written += 1;
         self.publish(&path, self.segment_content_type());
 
         self.playlist.segments.push(Segment {
             uri: self.playlist_uri(&path),
-            duration_ms: (self.open_duration_ns / 1_000_000) as u32,
+            duration_ms: (duration_ns / 1_000_000) as u32,
             key: None,
             byte_range,
             gap: false,
@@ -380,7 +363,6 @@ impl HlsSink {
             parts: Vec::new(),
             map: self.written_init_segment.clone(),
         });
-        self.open_duration_ns = 0;
 
         if self.playlist_length > 0 {
             while self.playlist.segments.len() as u64 > self.playlist_length {
@@ -432,8 +414,12 @@ impl HlsSink {
     /// One MPEG-TS input frame: a whole access unit's packets. The keyframe flag
     /// says whether it may open a segment.
     fn push_ts(&mut self, bytes: &[u8], pts_ns: u64, keyframe: bool) -> Result<(), G2gError> {
-        if keyframe && self.segment_due() {
-            self.close_segment()?;
+        // an empty segment never cuts, that would write a zero-length file at the first keyframe
+        if keyframe
+            && !self.open_segment.is_empty()
+            && self.open_duration_ns >= self.target_duration_ns()
+        {
+            self.close_open_ts_segment()?;
         }
         if self.open_segment.is_empty() {
             self.segment_start_pts_ns = pts_ns;
@@ -453,52 +439,20 @@ impl HlsSink {
         Ok(())
     }
 
-    /// One fMP4 input frame: whole top-level boxes (an init segment, a fragment,
-    /// or a CMAF chunk). A frame that is not a whole number of boxes is a
-    /// malformed stream and fails the push.
-    fn push_bmff(&mut self, bytes: &[u8]) -> Result<(), G2gError> {
-        let mut consumed = 0usize;
-        for (kind, payload) in boxes(bytes) {
-            let whole = &bytes[consumed..consumed + payload.len() + 8];
-            consumed += whole.len();
-            match kind {
-                b"ftyp" | b"moov" => {
-                    if kind == b"moov" {
-                        self.timescales = track_timescales(payload)?;
-                    }
-                    self.init.extend_from_slice(whole);
-                }
-                // The segment header sits ahead of the `moof` it opens, so it is
-                // held until that `moof` has decided where the cut goes.
-                b"styp" | b"prft" => self.pending_header.extend_from_slice(whole),
-                b"moof" => {
-                    let (track_id, sync, ticks) = fragment_info(payload, bytes.len())?;
-                    if sync && self.segment_due() {
-                        self.close_segment()?;
-                    }
-                    self.open_segment.append(&mut self.pending_header);
-                    self.open_segment.extend_from_slice(whole);
-                    let timescale = self
-                        .timescales
-                        .iter()
-                        .find(|(id, _)| *id == track_id)
-                        .map(|(_, ts)| *ts)
-                        .ok_or(G2gError::CapsMismatch)?;
-                    // The segment lasts as long as the moov's first track (the
-                    // video, in an A/V file): the other tracks' fragments straddle
-                    // the cut, and adding every track would double the EXTINF.
-                    let lead_track = self.timescales.first().map(|(id, _)| *id);
-                    if lead_track == Some(track_id) {
-                        self.open_duration_ns = self.open_duration_ns.saturating_add(
-                            (ticks as u128 * 1_000_000_000 / timescale as u128) as u64,
-                        );
-                    }
-                }
-                _ => self.open_segment.extend_from_slice(whole),
-            }
+    fn close_open_ts_segment(&mut self) -> Result<(), G2gError> {
+        if self.open_segment.is_empty() {
+            return Ok(());
         }
-        if consumed != bytes.len() {
-            return Err(G2gError::CapsMismatch);
+        let segment = core::mem::take(&mut self.open_segment);
+        let duration_ns = core::mem::take(&mut self.open_duration_ns);
+        self.close_segment(&segment, duration_ns)
+    }
+
+    /// One fMP4 input frame: whole top-level boxes (an init segment, a fragment,
+    /// or a CMAF chunk).
+    fn push_bmff(&mut self, bytes: &[u8]) -> Result<(), G2gError> {
+        for segment in self.fmp4.push(bytes, self.target_duration_ns())? {
+            self.close_segment(&segment.bytes, segment.duration_ns)?;
         }
         Ok(())
     }
@@ -512,47 +466,6 @@ const HTTP_DEFAULT_ADDRESS: &str = "localhost";
 
 fn basename(path: &str) -> &str {
     path.rsplit(['/', '\\']).next().unwrap_or(path)
-}
-
-/// A fragment's (track id, whether its first sample is a sync sample, total
-/// sample duration in the track timescale), read from the first `traf`.
-pub(crate) fn fragment_info(moof: &[u8], frame_len: usize) -> Result<(u32, bool, u64), G2gError> {
-    let traf = find_box(moof, b"traf").ok_or(G2gError::CapsMismatch)?;
-    let tfhd = find_box(traf, b"tfhd").ok_or(G2gError::CapsMismatch)?;
-    let trun = find_box(traf, b"trun").ok_or(G2gError::CapsMismatch)?;
-    let track_id = be32(tfhd, 4)?;
-    let samples = parse_trun(trun, tfhd_defaults(tfhd)?, frame_len)?;
-    let ticks = samples
-        .iter()
-        .map(|sample| u64::from(sample.duration))
-        .sum();
-    Ok((track_id, trun_first_sample_is_sync(trun)?, ticks))
-}
-
-/// Each track's (track id, media timescale) from a `moov`. Only the two header
-/// boxes are read: unlike the demuxer's header parse this must not care whether
-/// the sample entry names a codec we can decode.
-pub(crate) fn track_timescales(moov: &[u8]) -> Result<Vec<(u32, u32)>, G2gError> {
-    let mut out = Vec::new();
-    for (kind, trak) in boxes(moov) {
-        if kind != b"trak" {
-            continue;
-        }
-        let tkhd = find_box(trak, b"tkhd").ok_or(G2gError::CapsMismatch)?;
-        // tkhd v0: track_ID at payload offset 12 (4 version/flags + 8 times).
-        let track_id = be32(tkhd, 12)?;
-        let mdhd = find_path(trak, &[b"mdia", b"mdhd"]).ok_or(G2gError::CapsMismatch)?;
-        // mdhd v0: timescale at payload offset 12.
-        let timescale = be32(mdhd, 12)?;
-        if tkhd.first() != Some(&0) || mdhd.first() != Some(&0) || timescale == 0 {
-            return Err(G2gError::CapsMismatch);
-        }
-        out.push((track_id, timescale));
-    }
-    if out.is_empty() {
-        return Err(G2gError::CapsMismatch);
-    }
-    Ok(out)
 }
 
 fn accepted_caps() -> Vec<Caps> {
@@ -623,7 +536,10 @@ impl AsyncElement for HlsSink {
                     }
                 }
                 PipelinePacket::Eos => {
-                    self.close_segment()?;
+                    self.close_open_ts_segment()?;
+                    if let Some(segment) = self.fmp4.finish() {
+                        self.close_segment(&segment.bytes, segment.duration_ns)?;
+                    }
                     self.playlist.end_list = true;
                     self.write_playlist()?;
                 }

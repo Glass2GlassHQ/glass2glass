@@ -1129,6 +1129,8 @@ pub mod edlsrc;
 // HLS packager: cuts a muxed byte stream into segment files plus a rolling
 // m3u8 media playlist (M896).
 #[cfg(feature = "std")]
+mod fmp4segment;
+#[cfg(feature = "std")]
 pub mod hlssink;
 // Subtitle/text file source: a .srt/.vtt/.ssa/.ttml file as a Text stream.
 #[cfg(feature = "std")]
@@ -1886,6 +1888,9 @@ mod dashclock;
 pub mod dashsrc;
 #[cfg(feature = "dash")]
 pub mod mpd;
+// DASH packager: CMAF track files in, MPD plus segment files out.
+#[cfg(feature = "dash")]
+pub mod dashsink;
 
 // Fragmented-MP4 / CMAF parsing (shared) and the byte-stream demuxer. In the
 // std MP4 family (shares mp4box with mp4src/fmp4mux).

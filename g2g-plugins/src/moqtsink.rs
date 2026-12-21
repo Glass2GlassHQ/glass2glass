@@ -78,7 +78,6 @@ use g2g_core::{
 
 use g2g_core::log::LogSource;
 
-use crate::bereader::{be_u16, be_u32};
 use crate::fmp4::trun_first_sample_is_sync;
 use crate::moqt::catalog;
 use crate::moqt::coding::{Params, TrackName, TrackNamespace};
@@ -92,7 +91,7 @@ use crate::moqt::message::{
 use crate::moqt::session::{implementation_name, MoqtSession};
 use crate::moqt::v18;
 use crate::moqt::{coding_err, negotiated_version, parse_versions, session_err, MoqtVersion};
-use crate::mp4box::{be32, boxes, find_box, find_path};
+use crate::mp4box::{be32, boxes, find_box, find_path, sample_entry_info, SampleEntryInfo};
 use crate::remotewtio::wt_err;
 
 /// The reference publisher writes every subgroup with an explicit subgroup id
@@ -2045,35 +2044,23 @@ fn finish_streams(streams: Vec<SubgroupStream>) {
 /// follows a comma. Empty when the entry names a codec we cannot describe: the
 /// track is still listed, just without its parameters.
 fn selection_params(entries: &[u8]) -> String {
-    if let Some(avc1) = find_box(entries, b"avc1") {
-        // Visual sample entry: width/height are 16-bit at payload offsets 24/26,
-        // and the avcC follows the 78-byte fixed part.
-        let (Some(width), Some(height)) = (be_u16(avc1, 24), be_u16(avc1, 26)) else {
-            return String::new();
-        };
-        let Some(avcc) = avc1.get(78..).and_then(|c| find_box(c, b"avcC")) else {
-            return String::new();
-        };
-        // avcC: configurationVersion, profile, compatibility, level.
-        let Some(p) = avcc.get(1..4) else {
-            return String::new();
-        };
-        return format!(
-            ",\"selectionParams\":{{\"codec\":\"avc1.{:02X}{:02X}{:02X}\",\"width\":{width},\"height\":{height}}}",
-            p[0], p[1], p[2]
-        );
+    match sample_entry_info(entries) {
+        Ok(SampleEntryInfo::Video {
+            codecs,
+            width,
+            height,
+        }) => format!(
+            ",\"selectionParams\":{{\"codec\":\"{codecs}\",\"width\":{width},\"height\":{height}}}"
+        ),
+        Ok(SampleEntryInfo::Audio {
+            codecs,
+            sample_rate,
+            channels,
+        }) => format!(
+            ",\"selectionParams\":{{\"codec\":\"{codecs}\",\"samplerate\":{sample_rate},\"channelConfig\":\"{channels}\"}}"
+        ),
+        Err(_) => String::new(),
     }
-    if let Some(mp4a) = find_box(entries, b"mp4a") {
-        // Audio sample entry: channel count at 16, sample rate as 16.16 at 24.
-        let (Some(channels), Some(rate)) = (be_u16(mp4a, 16), be_u32(mp4a, 24)) else {
-            return String::new();
-        };
-        return format!(
-            ",\"selectionParams\":{{\"codec\":\"mp4a.40.2\",\"samplerate\":{},\"channelConfig\":\"{channels}\"}}",
-            rate >> 16
-        );
-    }
-    String::new()
 }
 
 fn accepted_caps() -> Vec<Caps> {

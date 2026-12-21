@@ -323,6 +323,142 @@ pub(crate) fn find_entry_child<'a>(children: &'a [u8], kind: &[u8; 4]) -> Option
     }
 }
 
+#[cfg(any(feature = "dash", feature = "moqt"))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SampleEntryInfo {
+    Video {
+        codecs: String,
+        width: u16,
+        height: u16,
+    },
+    Audio {
+        codecs: String,
+        sample_rate: u32,
+        channels: u16,
+    },
+}
+
+// ISO/IEC 14496-12 VisualSampleEntry and AudioSampleEntry fixed parts, ahead of the child boxes
+#[cfg(any(feature = "dash", feature = "moqt"))]
+const VISUAL_SAMPLE_ENTRY_LEN: usize = 78;
+#[cfg(any(feature = "dash", feature = "moqt"))]
+const AUDIO_SAMPLE_ENTRY_LEN: usize = 28;
+
+// the RFC 6381 codecs string and geometry of the first entry in an stsd's entry list
+#[cfg(any(feature = "dash", feature = "moqt"))]
+pub(crate) fn sample_entry_info(entries: &[u8]) -> Result<SampleEntryInfo, G2gError> {
+    let (fourcc, entry) = boxes(entries).next().ok_or(G2gError::CapsMismatch)?;
+    let video_child = |kind: &[u8; 4]| {
+        entry
+            .get(VISUAL_SAMPLE_ENTRY_LEN..)
+            .and_then(|children| find_entry_child(children, kind))
+            .ok_or(G2gError::CapsMismatch)
+    };
+    let audio_child = |kind: &[u8; 4]| {
+        entry
+            .get(AUDIO_SAMPLE_ENTRY_LEN..)
+            .and_then(|children| find_entry_child(children, kind))
+            .ok_or(G2gError::CapsMismatch)
+    };
+    let name = core::str::from_utf8(fourcc).map_err(|_| G2gError::CapsMismatch)?;
+    let video = |codecs: String| -> Result<SampleEntryInfo, G2gError> {
+        Ok(SampleEntryInfo::Video {
+            codecs,
+            width: be_u16(entry, 24).ok_or(G2gError::CapsMismatch)?,
+            height: be_u16(entry, 26).ok_or(G2gError::CapsMismatch)?,
+        })
+    };
+    let audio = |codecs: String| -> Result<SampleEntryInfo, G2gError> {
+        Ok(SampleEntryInfo::Audio {
+            codecs,
+            sample_rate: be_u32(entry, 24).ok_or(G2gError::CapsMismatch)? >> 16,
+            channels: be_u16(entry, 16).ok_or(G2gError::CapsMismatch)?,
+        })
+    };
+    match fourcc {
+        b"avc1" | b"avc3" => {
+            // avcC: configurationVersion, then profile, compatibility and level
+            let avcc = video_child(b"avcC")?;
+            let profile = avcc.get(1..4).ok_or(G2gError::CapsMismatch)?;
+            video(alloc::format!(
+                "{name}.{:02X}{:02X}{:02X}",
+                profile[0],
+                profile[1],
+                profile[2]
+            ))
+        }
+        b"hvc1" | b"hev1" => {
+            let hvcc = video_child(b"hvcC")?;
+            if hvcc.len() < 13 {
+                return Err(G2gError::CapsMismatch);
+            }
+            let ptl = crate::h265parse::GeneralProfileTierLevel {
+                profile_space: hvcc[1] >> 6,
+                tier_flag: (hvcc[1] >> 5) & 1,
+                profile_idc: hvcc[1] & 0x1F,
+                compatibility_flags: be32(hvcc, 2)?,
+                constraint_bytes: hvcc[6..12].try_into().expect("6 bytes"),
+                level_idc: hvcc[12],
+            };
+            video(crate::h265parse::hevc_codec_string(name, &ptl).ok_or(G2gError::CapsMismatch)?)
+        }
+        b"av01" => {
+            // av1C: marker and version, then seq_profile and seq_level_idx_0,
+            // then seq_tier_0, high_bitdepth and twelve_bit
+            let av1c = video_child(b"av1C")?;
+            let (profile_level, flags) = (
+                *av1c.get(1).ok_or(G2gError::CapsMismatch)?,
+                *av1c.get(2).ok_or(G2gError::CapsMismatch)?,
+            );
+            let tier = if flags & 0x80 != 0 { 'H' } else { 'M' };
+            let bit_depth = match (flags & 0x40 != 0, flags & 0x20 != 0) {
+                (true, true) => 12,
+                (true, false) => 10,
+                _ => 8,
+            };
+            video(alloc::format!(
+                "av01.{}.{:02}{tier}.{bit_depth:02}",
+                profile_level >> 5,
+                profile_level & 0x1F
+            ))
+        }
+        b"vp09" => {
+            // vpcC v1: version and flags, then profile, level, and bitDepth in the high nibble
+            let vpcc = video_child(b"vpcC")?;
+            let fields = vpcc.get(4..7).ok_or(G2gError::CapsMismatch)?;
+            video(alloc::format!(
+                "vp09.{:02}.{:02}.{:02}",
+                fields[0],
+                fields[1],
+                fields[2] >> 4
+            ))
+        }
+        b"mp4a" => {
+            let (object_type, decoder_specific_info) =
+                parse_esds_decoder_config(audio_child(b"esds")?)?;
+            // MPEG-4 audio: the AudioSpecificConfig's audioObjectType, 31 escaping to six more bits
+            const MPEG4_AUDIO: u8 = 0x40;
+            if object_type != MPEG4_AUDIO {
+                return audio(alloc::format!("mp4a.{object_type:02X}"));
+            }
+            let first = *decoder_specific_info
+                .first()
+                .ok_or(G2gError::CapsMismatch)?;
+            let audio_object_type = match first >> 3 {
+                31 => {
+                    let second = *decoder_specific_info.get(1).ok_or(G2gError::CapsMismatch)?;
+                    32 + (((first & 0x07) << 3) | (second >> 5))
+                }
+                aot => aot,
+            };
+            audio(alloc::format!("mp4a.40.{audio_object_type}"))
+        }
+        b"Opus" => audio(String::from("opus")),
+        b"ac-3" => audio(String::from("ac-3")),
+        _ => Err(G2gError::CapsMismatch),
+    }
+}
+
 pub(crate) fn find_box<'a>(data: &'a [u8], kind: &[u8; 4]) -> Option<&'a [u8]> {
     boxes(data).find(|(k, _)| *k == kind).map(|(_, p)| p)
 }
@@ -856,6 +992,79 @@ fn itunes_atom(tag: &Tag) -> Option<(&'static [u8; 4], &str)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(feature = "dash", feature = "moqt"))]
+    fn video_entry(fourcc: &[u8; 4], config: &[u8]) -> Vec<u8> {
+        let geometry = crate::fmp4mux::VideoGeometry {
+            width: 320,
+            height: 192,
+            pixel_aspect: g2g_core::PixelAspect::Any,
+        };
+        crate::fmp4mux::visual_sample_entry(fourcc, &geometry, config, None)
+    }
+
+    #[cfg(any(feature = "dash", feature = "moqt"))]
+    #[test]
+    fn sample_entry_info_names_each_codec_mp4mux_writes() {
+        let stream = include_bytes!("../tests/fixtures/h264_320x192.h264");
+        let nalus = crate::fmp4mux::split_annexb(stream);
+        let sets = crate::annexb::parameter_sets(VideoCodec::H264, &nalus).unwrap();
+        let sps = sets[0];
+        let (fourcc, avcc) = crate::fmp4mux::h26x_sample_config(VideoCodec::H264, &sets);
+        assert_eq!(
+            sample_entry_info(&video_entry(fourcc, &avcc)).unwrap(),
+            SampleEntryInfo::Video {
+                codecs: alloc::format!("avc1.{:02X}{:02X}{:02X}", sps[1], sps[2], sps[3]),
+                width: 320,
+                height: 192,
+            }
+        );
+
+        let stream = include_bytes!("../tests/fixtures/h265_320x192_main10.hevc");
+        let nalus = crate::fmp4mux::split_annexb(stream);
+        let sets = crate::annexb::parameter_sets(VideoCodec::H265, &nalus).unwrap();
+        let (fourcc, hvcc) = crate::fmp4mux::h26x_sample_config(VideoCodec::H265, &sets);
+        let from_sps = crate::h265parse::h265_codec_string(stream).unwrap();
+        let SampleEntryInfo::Video { codecs, .. } =
+            sample_entry_info(&video_entry(fourcc, &hvcc)).unwrap()
+        else {
+            panic!("hvc1 is a video entry");
+        };
+        assert_eq!(codecs, from_sps.replacen("hev1", "hvc1", 1));
+
+        // seq_profile 0, seq_level_idx_0 8, main tier, high_bitdepth
+        let av1c = mp4_box(b"av1C", &[0x81, 0x08, 0x40, 0x00]);
+        let SampleEntryInfo::Video { codecs, .. } =
+            sample_entry_info(&video_entry(b"av01", &av1c)).unwrap()
+        else {
+            panic!("av01 is a video entry");
+        };
+        assert_eq!(codecs, "av01.0.08M.10");
+
+        let vpcc = full_box(b"vpcC", 1, 0, &[0, 31, 8 << 4, 2, 2, 2, 0, 0]);
+        let SampleEntryInfo::Video { codecs, .. } =
+            sample_entry_info(&video_entry(b"vp09", &vpcc)).unwrap()
+        else {
+            panic!("vp09 is a video entry");
+        };
+        assert_eq!(codecs, "vp09.00.31.08");
+
+        // AudioSpecificConfig for AAC-LC (object type 2), 48 kHz, stereo
+        let esds = crate::mp4audiosink::esds(
+            crate::mp4audiosink::AAC_OBJECT_TYPE,
+            crate::mp4audiosink::AUDIO_STREAM_TYPE,
+            &[0x11, 0x90],
+        );
+        assert_eq!(
+            sample_entry_info(&audio_sample_entry(b"mp4a", 2, 16, 48_000, &esds)).unwrap(),
+            SampleEntryInfo::Audio {
+                codecs: String::from("mp4a.40.2"),
+                sample_rate: 48_000,
+                channels: 2,
+            }
+        );
+        assert!(sample_entry_info(&video_entry(b"mp4v", &[])).is_err());
+    }
 
     #[test]
     fn every_orientation_round_trips_through_a_tkhd_matrix() {

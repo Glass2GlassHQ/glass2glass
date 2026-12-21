@@ -70,7 +70,7 @@ pub(crate) fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
 
 /// Format a UNIX timestamp as an ISO-8601 UTC `xsd:dateTime` (no fractional
 /// seconds, `Z` zone), the form ONVIF expects for `Created`.
-#[cfg(feature = "onvif")]
+#[cfg(any(feature = "onvif", feature = "dash"))]
 pub(crate) fn iso8601_utc(secs: u64) -> String {
     let (year, m, d, hh, mm, ss) = civil(secs);
     format!("{year:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}Z")

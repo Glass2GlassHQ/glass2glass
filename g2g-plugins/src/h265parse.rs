@@ -26,8 +26,13 @@
 
 use alloc::vec::Vec;
 
-// Only `h265_codec_string` (WebCodecs / wasm) needs an owned String.
-#[cfg(any(test, all(target_arch = "wasm32", feature = "web-codecs")))]
+// Only the RFC 6381 codec string needs an owned String.
+#[cfg(any(
+    test,
+    feature = "dash",
+    feature = "moqt",
+    all(target_arch = "wasm32", feature = "web-codecs")
+))]
 use alloc::string::String;
 
 use g2g_core::caps::framerate_q16_from_fraction;
@@ -189,6 +194,20 @@ pub(crate) fn h265_codec_string(au: &[u8]) -> Option<String> {
     let ptl = with_sps_rbsp(crate::annexb::nal_units_any(au), |rbsp| {
         parse_h265_sps_head(rbsp).map(|(head, _)| head.ptl)
     })?;
+    hevc_codec_string("hev1", &ptl)
+}
+
+// RFC 6381 / ISO 14496-15 E.3: the sample entry fourcc, then profile, compatibility, tier and level
+#[cfg(any(
+    test,
+    feature = "dash",
+    feature = "moqt",
+    all(target_arch = "wasm32", feature = "web-codecs")
+))]
+pub(crate) fn hevc_codec_string(
+    sample_entry: &str,
+    ptl: &GeneralProfileTierLevel,
+) -> Option<String> {
     let space = match ptl.profile_space {
         0 => "",
         1 => "A",
@@ -200,7 +219,8 @@ pub(crate) fn h265_codec_string(au: &[u8]) -> Option<String> {
     let compatibility = ptl.compatibility_flags.reverse_bits();
     let profile_idc = ptl.profile_idc;
     let level_idc = ptl.level_idc;
-    let mut codec = alloc::format!("hev1.{space}{profile_idc}.{compatibility:X}.{tier}{level_idc}");
+    let mut codec =
+        alloc::format!("{sample_entry}.{space}{profile_idc}.{compatibility:X}.{tier}{level_idc}");
     // trailing zero constraint bytes are omitted, so an all-zero set ends the
     // string at the level
     if let Some(last) = ptl.constraint_bytes.iter().rposition(|byte| *byte != 0) {
@@ -882,17 +902,27 @@ const GENERAL_CONSTRAINT_BYTES: usize = 6;
 )]
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct GeneralProfileTierLevel {
-    // only the WebCodecs codec string reads it
+    // only the RFC 6381 codec string reads it
     #[cfg_attr(
-        not(any(test, all(target_arch = "wasm32", feature = "web-codecs"))),
+        not(any(
+            test,
+            feature = "dash",
+            feature = "moqt",
+            all(target_arch = "wasm32", feature = "web-codecs")
+        )),
         allow(dead_code)
     )]
     pub profile_space: u8,
     pub tier_flag: u8,
     pub profile_idc: u8,
-    // only the WebCodecs codec string reads it
+    // only the RFC 6381 codec string reads it
     #[cfg_attr(
-        not(any(test, all(target_arch = "wasm32", feature = "web-codecs"))),
+        not(any(
+            test,
+            feature = "dash",
+            feature = "moqt",
+            all(target_arch = "wasm32", feature = "web-codecs")
+        )),
         allow(dead_code)
     )]
     pub compatibility_flags: u32,

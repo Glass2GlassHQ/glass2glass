@@ -63,6 +63,36 @@ fn dashsrc_low_latency() {
     assert_eq!(e.get_property("low-latency"), Some(PropValue::Bool(true)));
 }
 
+/// M2781: the DASH packager's MPD location, segment duration and buffer time.
+#[cfg(feature = "dash")]
+#[test]
+fn dashsink_mpd_and_segment_properties() {
+    use g2g_core::MultiInputElement;
+    use g2g_plugins::dashsink::DashSink;
+    let mut e = DashSink::new(1);
+    let specs = e.properties();
+    for (name, default) in [
+        ("mpd-root-path", PropValue::Str(".".into())),
+        ("mpd-filename", PropValue::Str("dash.mpd".into())),
+        ("target-duration", PropValue::Uint(15)),
+        ("min-buffer-time", PropValue::Uint(2000)),
+    ] {
+        assert_eq!(declared_default(specs, name), default, "{name}");
+        assert_eq!(e.get_property(name), Some(default), "{name}");
+    }
+    assert!(declares(specs, "mpd-baseurl"));
+    for (name, value) in [
+        ("mpd-root-path", PropValue::Str("/srv/dash".into())),
+        ("mpd-filename", PropValue::Str("live.mpd".into())),
+        ("mpd-baseurl", PropValue::Str("https://cdn.example/".into())),
+        ("target-duration", PropValue::Uint(4)),
+        ("min-buffer-time", PropValue::Uint(1500)),
+    ] {
+        e.set_property(name, value.clone()).unwrap();
+        assert_eq!(e.get_property(name), Some(value), "{name}");
+    }
+}
+
 #[cfg(feature = "av1-encode")]
 #[test]
 fn av1enc_bitrate_speed_and_quantizer() {

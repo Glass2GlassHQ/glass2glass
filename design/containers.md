@@ -2223,6 +2223,30 @@ never sees a partial one.
 file is the muxer's byte stream unchanged, and `max-files` deletes nothing.
 ffmpeg plays both carriers from disk and over HTTP (`m896_hlssink`).
 
+### dashsink
+
+`dashsink::DashSink` (`dash`) writes a DASH MPD and its segments. Each input pad
+takes one CMAF track file from `mp4mux cmaf=true` and becomes one Representation
+in its own AdaptationSet, named `video_N` or `audio_N` after the pad index. The
+muxers stay upstream, as with `hlssink`, so a GStreamer `dashsink` line needs an
+`mp4mux cmaf=true` added per stream. The first `ftyp` on each pad must list the
+`cmfc` brand and the `moov` must hold one `trak`. Any other input fails the
+push, because plain fragmented MP4 can mix tracks in one file and start
+fragments on non-sync samples.
+
+`fmp4segment::Fmp4Segmenter` cuts the segments for both packagers, with the same
+keyframe and `target-duration` rule as `hlssink`. The init segment goes to
+`<rep>_init.mp4` and the segments to `<rep>_NNNNN.m4s`, numbered from 1. The MPD
+addresses them with a `SegmentTemplate` and a `SegmentTimeline` in the track
+timescale. Each entry's `t` is the segment's first `tfdt` and `d` is its summed
+`trun` durations, and equal back-to-back durations fold into `@r`. Segments cut
+on keyframes vary in length, so a fixed `@duration` drifts from the real segment
+times. `@codecs` comes from the init segment's sample entry
+(`mp4box::sample_entry_info`), and `@bandwidth` is the peak per-segment bit
+rate. The static MPD is written once every input has reached EOS, through
+`mpd::write_mpd`, the parser's twin. `dashsrc` plays the output back byte for
+byte, and ffprobe counts every frame through the MPD (`m2781_dashsink`).
+
 ### HTTP serving
 
 The `http-server` feature serves pipeline output over plain HTTP/1.1, one
