@@ -59,10 +59,10 @@
     <p>The model runs on the GPU through WebGPU when the browser has it, and on the CPU otherwise. The first start downloads the 13 MB model, so it takes a few seconds.</p>
 
     <div class="controls">
-        <button id="clip">Play the clip</button>
-        <button id="camera">Use my camera</button>
+        <button id="clip" disabled>Play the clip</button>
+        <button id="camera" disabled>Use my camera</button>
     </div>
-    <div id="status"></div>
+    <div id="status">Loading the pipeline...</div>
     <div class="stage"><canvas id="video"></canvas></div>
 
     <p style="margin-top: 24px">The clip runs this graph:</p>
@@ -102,10 +102,11 @@
     }
 
     if (!("VideoDecoder" in window)) {
-        setRunning(true);
         show("This browser has no WebCodecs, so the pipeline cannot decode video.", true);
     } else {
         await init();
+        show("");
+        setRunning(false);
         if (!("MediaStreamTrackProcessor" in window)) {
             cameraButton.disabled = true;
             cameraButton.title = "This browser has no MediaStreamTrackProcessor";
