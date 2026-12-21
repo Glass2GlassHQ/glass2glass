@@ -177,6 +177,17 @@ drawn, and that the wider window spends less time per transform call. It needs
 G2G_CHROME=/usr/bin/chromium-browser node headless/run-remotedetect.mjs  # -> PASS
 ```
 
+## Project site demo
+
+`docs/demo/` is the serverless demo on the project site: YOLOv8n detection on a
+committed clip or the camera. The pages workflow builds it. To run it locally:
+
+```sh
+./build.sh && cp -r pkg ../../docs/demo/pkg
+python3 -m http.server 8000 --directory ../../docs   # open http://127.0.0.1:8000/demo/
+node headless/run-pages-demo.mjs                     # headless check of both sources
+```
+
 ## Pieces
 
 | File | Role |

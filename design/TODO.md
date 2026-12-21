@@ -21,12 +21,11 @@ Highest leverage first:
    `VulkanVideoDec` residuals: Intel validation runs (see "Receive / decode").
 4. **Embeddable player.** Qt, Flutter and Android hosts (see "Embeddable
    player").
-5. **Browser demo (speculative product path).** A deployed reference app for the
-   in-browser `ort-web` ONNX chain, plus a native sibling running the same graph.
-   The GPU-resident in-browser chain is not achievable from idiomatic Rust (wgpu
-   can't import a WebCodecs `VideoFrame` as an external texture or adopt ORT's
-   device on wasm); it would need raw `web_sys` WebGPU + hand-rolled
-   onnxruntime-web bindings.
+5. **Browser demo (speculative product path).** A native sibling of the
+   in-browser `ort-web` ONNX chain, running the same graph. The GPU-resident
+   in-browser chain is not achievable from idiomatic Rust (wgpu can't import a
+   WebCodecs `VideoFrame` as an external texture or adopt ORT's device on wasm);
+   it would need raw `web_sys` WebGPU + hand-rolled onnxruntime-web bindings.
 
 ## Remote desktop
 

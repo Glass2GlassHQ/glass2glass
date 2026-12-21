@@ -6,6 +6,7 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M2780: the project site runs YOLOv8 object detection on a clip or the camera in the browser, with `WebHttpSrc` and a paced `CanvasSink`.
 - `whispertranscribe` negotiates its 16 kHz mono f32 input through `audioconvert ! audioresample` with no caps filter.
 - M2779: `WgpuSink` presents HDR on a PQ or scRGB surface and replaces `VulkanHdrSink`.
 - M2778: `sapsrc` receives the RTP session a SAP announcement describes.

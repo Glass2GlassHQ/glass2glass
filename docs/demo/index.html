@@ -1,0 +1,134 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>glass2glass: object detection in the browser</title>
+    <meta name="description" content="A glass2glass pipeline compiled to WebAssembly runs YOLOv8 object detection on a video clip or your camera, in the browser.">
+    <style>
+        :root {
+            color-scheme: dark;
+            --bg-primary: #0A0E14;
+            --bg-card: #1A2230;
+            --border: #232D3D;
+            --accent: #22D3EE;
+            --text-primary: #F1F5F9;
+            --text-secondary: #94A3B8;
+            --text-tertiary: #64748B;
+            --rose: #FB7185;
+        }
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body {
+            font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+            background: var(--bg-primary);
+            color: var(--text-secondary);
+            line-height: 1.6;
+        }
+        main { max-width: 960px; margin: 0 auto; padding: 48px 24px; }
+        h1 { color: var(--text-primary); font-size: 2rem; margin-bottom: 12px; }
+        p { margin-bottom: 12px; }
+        a { color: var(--accent); }
+        code { font-family: 'JetBrains Mono', monospace; color: var(--text-primary); }
+        .controls { display: flex; gap: 12px; margin: 24px 0 12px; flex-wrap: wrap; }
+        button {
+            font: inherit; font-weight: 600;
+            padding: 10px 20px; border-radius: 8px; cursor: pointer;
+            background: var(--accent); color: var(--bg-primary); border: none;
+        }
+        button:disabled { opacity: 0.4; cursor: default; }
+        #status { min-height: 1.6em; color: var(--text-tertiary); font-family: 'JetBrains Mono', monospace; font-size: 0.85rem; }
+        #status.error { color: var(--rose); }
+        .stage {
+            margin-top: 12px; background: var(--bg-card);
+            border: 1px solid var(--border); border-radius: 12px;
+            min-height: 240px; display: flex; align-items: center; justify-content: center;
+        }
+        canvas { max-width: 100%; max-height: 70vh; display: block; }
+        pre {
+            margin: 12px 0; padding: 12px 16px; overflow-x: auto;
+            background: var(--bg-card); border: 1px solid var(--border); border-radius: 8px;
+            font-family: 'JetBrains Mono', monospace; font-size: 0.85rem; color: var(--text-primary);
+        }
+        .note { font-size: 0.85rem; color: var(--text-tertiary); }
+    </style>
+</head>
+<body>
+<main>
+    <h1>Object detection in the browser</h1>
+    <p>This page runs a glass2glass pipeline compiled to WebAssembly. The browser's own decoder decodes the video, a YOLOv8n model finds people, cars and other objects in each frame, and the pipeline draws the boxes onto the canvas. No server is involved: every frame stays in this tab.</p>
+    <p>The model runs on the GPU through WebGPU when the browser has it, and on the CPU otherwise. The first start downloads the 13 MB model, so it takes a few seconds.</p>
+
+    <div class="controls">
+        <button id="clip">Play the clip</button>
+        <button id="camera">Use my camera</button>
+    </div>
+    <div id="status"></div>
+    <div class="stage"><canvas id="video"></canvas></div>
+
+    <p style="margin-top: 24px">The clip runs this graph:</p>
+    <pre>WebHttpSrc ! Mp4Demux ! WebCodecsDecode ! WebOrtDetect ! AnalyticsOverlay ! CanvasSink</pre>
+    <p>The camera swaps the first three elements for <code>WebCameraSrc</code>. The elements, the caps negotiation and the runner are the same ones a native glass2glass pipeline uses. The source is <a href="https://github.com/Glass2GlassHQ/glass2glass/tree/master/g2g-web">g2g-web</a>.</p>
+    <p class="note">Needs a browser with WebCodecs. The camera also needs <code>MediaStreamTrackProcessor</code>, which Chrome and Edge have. Model: YOLOv8n (AGPL-3.0, Ultralytics). Clip: the first 20 seconds of <a href="https://commons.wikimedia.org/wiki/File:DiagonalCrosswalkYongeDundas.webm">Diagonal crosswalk at Yonge and Dundas</a> by Raysonho, CC0.</p>
+    <p class="note"><a href="../">Back to glass2glass</a></p>
+</main>
+<script type="module">
+    import init, { run_clip_detect_to_canvas, run_camera_detect_to_canvas } from "./pkg/g2g_web.js";
+
+    const MODEL_URL = "https://huggingface.co/Serotina/sentis-YOLOv8n-image/resolve/main/yolov8n.onnx";
+    const CLIP_URL = "clip.mp4";
+
+    const status = document.getElementById("status");
+    const clipButton = document.getElementById("clip");
+    const cameraButton = document.getElementById("camera");
+
+    function show(text, isError) {
+        status.textContent = text;
+        status.className = isError ? "error" : "";
+    }
+
+    // the pipeline reports progress and errors on the console
+    for (const level of ["log", "error"]) {
+        const original = console[level];
+        console[level] = (...args) => {
+            original(...args);
+            const text = args.join(" ");
+            if (text.startsWith("g2g[")) show(text, level === "error");
+        };
+    }
+
+    function setRunning(running) {
+        clipButton.disabled = running;
+        cameraButton.disabled = running;
+    }
+
+    if (!("VideoDecoder" in window)) {
+        setRunning(true);
+        show("This browser has no WebCodecs, so the pipeline cannot decode video.", true);
+    } else {
+        await init();
+        if (!("MediaStreamTrackProcessor" in window)) {
+            cameraButton.disabled = true;
+            cameraButton.title = "This browser has no MediaStreamTrackProcessor";
+        }
+    }
+
+    clipButton.addEventListener("click", async () => {
+        setRunning(true);
+        show("Loading the model and the clip...");
+        try {
+            await run_clip_detect_to_canvas(CLIP_URL, "video", MODEL_URL);
+            show("The clip finished.");
+        } catch (error) {
+            show("Pipeline error: " + error, true);
+        }
+        setRunning(false);
+    });
+
+    cameraButton.addEventListener("click", () => {
+        setRunning(true);
+        show("Loading the model and opening the camera...");
+        run_camera_detect_to_canvas("video", MODEL_URL);
+    });
+</script>
+</body>
+</html>

@@ -10,6 +10,13 @@ on:
     paths:
       - "docs/**"
       - ".github/workflows/pages.yml"
+      # docs/demo runs these crates compiled to wasm
+      - "g2g-core/**"
+      - "g2g-plugins/**"
+      - "g2g-ml/**"
+      - "g2g-web/**"
+      - "examples/portability-core/**"
+      - "tools/wasm-demo/build.sh"
   workflow_dispatch:
 
 permissions:
@@ -29,6 +36,21 @@ jobs:
     runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: g2g-web
+      - name: install wasm-pack
+        run: |
+          curl -sSfL -o wasm-pack.tar.gz https://github.com/wasm-bindgen/wasm-pack/releases/download/v0.15.2/wasm-pack-v0.15.2-x86_64-unknown-linux-musl.tar.gz
+          echo "2de6f571dc0dcaa5e141930310b2ac63be16d93712f74897c110399a16203adf  wasm-pack.tar.gz" | sha256sum -c
+          tar xzf wasm-pack.tar.gz --strip-components=1 -C "$HOME/.cargo/bin" wasm-pack-v0.15.2-x86_64-unknown-linux-musl/wasm-pack
+      - name: build the browser demo
+        run: |
+          tools/wasm-demo/build.sh
+          cp -r tools/wasm-demo/pkg docs/demo/pkg
       - uses: actions/configure-pages@v6
       - uses: actions/upload-pages-artifact@v5
         with:

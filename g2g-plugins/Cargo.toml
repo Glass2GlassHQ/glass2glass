@@ -594,8 +594,6 @@ web-codecs = [
     "web-sys/MediaStreamConstraints",
     "web-sys/MediaStreamTrackProcessor",
     "web-sys/MediaStreamTrackProcessorInit",
-    "web-sys/ReadableStream",
-    "web-sys/ReadableStreamDefaultReader",
 ]
 # WebGPU zero-copy presentation (M541): WebGpuCanvasSink imports a decoded
 # VideoFrame (WebCodecsDecode's WebGPUExternalTexture output) as a GPUExternalTexture
@@ -1457,6 +1455,9 @@ web-sys = { version = "0.3", optional = true, features = [
     "ImageData",
     "RtcDataChannel",
     "RtcDataChannelType",
+    "Response",
+    "ReadableStream",
+    "ReadableStreamDefaultReader",
 ] }
 
 # Build the `gstwrap` C helper (csrc/gstwrap_host.c) when the `gstreamer` feature

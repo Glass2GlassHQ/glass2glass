@@ -72,7 +72,12 @@ impl AsyncClock for WasmClock {
 /// `wasm32-unknown-unknown`).
 pub async fn wait_to_present(pace: Pace) -> bool {
     match pace {
-        Pace::Now => true,
+        Pace::Now => {
+            // browsers repaint only between tasks, so a sink that is always behind
+            // never shows a frame and the page stops responding
+            sleep_ms(0.0).await;
+            true
+        }
         Pace::Wait(ns) => {
             sleep_ms((ns as f64) / 1.0e6).await;
             true

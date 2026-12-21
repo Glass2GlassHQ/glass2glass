@@ -26,12 +26,13 @@ use alloc::vec::Vec;
 use g2g_core::element::QosMessage;
 use g2g_core::frame::Frame;
 use g2g_core::{
-    AsyncElement, BusHandle, Caps, CapsConstraint, CapsSet, ClockSync, ConfigureOutcome, Dim,
-    G2gError, HardwareError, Interlace, OutputSink, PadTemplate, PadTemplates, PipelinePacket,
-    PresentationPacer, PropError, PropValue, PropertySpec, Rate, RawVideoFormat, PACING_PROPERTIES,
+    AsyncElement, BusHandle, Caps, CapsConstraint, CapsSet, ClockCandidate, ClockPriority,
+    ClockSync, ConfigureOutcome, Dim, G2gError, HardwareError, Interlace, OutputSink, PadTemplate,
+    PadTemplates, PipelinePacket, PresentationPacer, PropError, PropValue, PropertySpec, Rate,
+    RawVideoFormat, PACING_PROPERTIES,
 };
 
-use crate::wasmclock::wait_to_present;
+use crate::wasmclock::{wait_to_present, WasmClock};
 use crate::webutil::{Canvas, CanvasTarget};
 
 use wasm_bindgen::{Clamped, JsCast};
@@ -49,6 +50,7 @@ use web_sys::{
 #[derive(Debug)]
 pub struct CanvasSink {
     target: CanvasTarget,
+    canvas: Option<Canvas>,
     ctx: Option<Context2d>,
     width: u32,
     height: u32,
@@ -77,6 +79,7 @@ impl CanvasSink {
     fn with_target(target: CanvasTarget) -> Self {
         Self {
             target,
+            canvas: None,
             ctx: None,
             width: 0,
             height: 0,
@@ -149,6 +152,13 @@ impl AsyncElement for CanvasSink {
     where
         Self: 'a;
 
+    fn provide_clock(&self) -> Option<ClockCandidate> {
+        Some(ClockCandidate::new(
+            ClockPriority::Provider,
+            alloc::sync::Arc::new(WasmClock::new()),
+        ))
+    }
+
     /// Reads host memory, so it takes system frames only. The allocation
     /// cascade turns that into a download demand on a GPU producer.
     fn input_domains(&self) -> g2g_core::memory::DomainSet {
@@ -198,6 +208,7 @@ impl AsyncElement for CanvasSink {
             Canvas::Element(_) => Context2d::Element(object.dyn_into().map_err(|_| err())?),
             Canvas::Offscreen(_) => Context2d::Offscreen(object.dyn_into().map_err(|_| err())?),
         });
+        self.canvas = Some(canvas);
         self.configured = true;
         Ok(ConfigureOutcome::Accepted)
     }
@@ -221,8 +232,14 @@ impl AsyncElement for CanvasSink {
                     height,
                     ..
                 }) => {
-                    self.width = width.fixed().unwrap_or(0);
-                    self.height = height.fixed().unwrap_or(0);
+                    let size = (width.fixed().unwrap_or(0), height.fixed().unwrap_or(0));
+                    // html canvases clear their bitmap whenever the width or height is set
+                    if size != (self.width, self.height) {
+                        (self.width, self.height) = size;
+                        if let Some(canvas) = &self.canvas {
+                            canvas.set_size(self.width, self.height);
+                        }
+                    }
                 }
                 // A non-RGBA caps change is a negotiation error for this sink.
                 PipelinePacket::CapsChanged(_) => return Err(G2gError::CapsMismatch),

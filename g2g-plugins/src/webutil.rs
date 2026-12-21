@@ -183,6 +183,13 @@ impl GlobalScope {
         };
     }
 
+    pub(crate) fn fetch(&self, url: &str) -> js_sys::Promise {
+        match self {
+            Self::Window(window) => window.fetch_with_str(url),
+            Self::Worker(worker) => worker.fetch_with_str(url),
+        }
+    }
+
     /// `navigator.gpu`, which both scopes expose.
     #[cfg(feature = "web-gpu")]
     pub(crate) fn navigator_gpu(&self) -> web_sys::Gpu {
@@ -191,6 +198,25 @@ impl GlobalScope {
             Self::Worker(worker) => worker.navigator().gpu(),
         }
     }
+}
+
+#[cfg(all(target_arch = "wasm32", feature = "web"))]
+pub(crate) async fn read_next(
+    reader: &web_sys::ReadableStreamDefaultReader,
+) -> Result<Option<wasm_bindgen::JsValue>, g2g_core::G2gError> {
+    use wasm_bindgen::JsValue;
+
+    let hw = |_| g2g_core::G2gError::Hardware(g2g_core::HardwareError::Other);
+    let result = wasm_bindgen_futures::JsFuture::from(reader.read())
+        .await
+        .map_err(hw)?;
+    let done = js_sys::Reflect::get(&result, &JsValue::from_str("done")).map_err(hw)?;
+    if done.as_bool() != Some(false) {
+        return Ok(None);
+    }
+    js_sys::Reflect::get(&result, &JsValue::from_str("value"))
+        .map(Some)
+        .map_err(hw)
 }
 
 /// Where a browser sink presents: a `<canvas>` on the page, named by its `id`
@@ -250,10 +276,8 @@ impl Canvas {
         .ok_or_else(err)
     }
 
-    /// Size the drawing buffer to the video. Only the WebGPU sink needs it: the
-    /// swap-chain texture is sized from these, while the 2D sink keeps whatever
-    /// size the page declared.
-    #[cfg(feature = "web-gpu")]
+    /// Size the drawing buffer to the video. The WebGPU swap-chain texture is
+    /// sized from these, and `putImageData` crops a frame larger than the buffer.
     pub(crate) fn set_size(&self, width: u32, height: u32) {
         match self {
             Self::Element(canvas) => {

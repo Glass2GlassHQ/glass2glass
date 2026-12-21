@@ -1118,6 +1118,13 @@ satisfy the empty `ElementBound`.
   `WallClock`.
 - `WebSocketSrc`: ingest over a browser `WebSocket`, parallel to `FileSrc` and
   `RtspSrc`.
+- `WebHttpSrc`: a `fetch` response body as a byte stream in the caller's caps, the
+  browser analog of `HttpSrc`, so `WebHttpSrc -> Mp4Demux -> WebCodecsDecode`
+  plays an MP4 served next to the page.
+- `WebCameraSrc` (`web-codecs` feature): `getUserMedia` frames through a
+  `MediaStreamTrackProcessor` as `System` RGBA. A `VideoFrame` timestamp counts
+  from the browser's capture origin, so the source stamps PTS on running time
+  through a `CaptureAnchor`, as the native capture sources do.
 - `WebRtcSrc` (`web` feature): ingest over a provided `RtcDataChannel`.
 - `WebCodecsDecode` (`web-codecs` feature): wraps the browser `VideoDecoder`, with
   H.264 or H.265 Annex-B access units in and a `VideoFrame` copied to `System` RGBA
@@ -1125,7 +1132,11 @@ satisfy the empty `ElementBound`.
   string built from the in-band SPS (`avc1.` or `hev1.`, ISO/IEC 14496-15 Annex
   E.3), and chunks stay Annex-B, which is what a config without a `description`
   means. The build needs `--cfg=web_sys_unstable_apis`.
-- `CanvasSink`: presents decoded RGBA to an HTML canvas via the 2D context.
+- `CanvasSink`: presents decoded RGBA to an HTML canvas via the 2D context. It
+  sizes the canvas to the video and offers a `WasmClock` candidate, so a browser
+  graph with no other clock provider paces presentation on PTS like a native video
+  sink. A browser repaints only between tasks, so a frame judged due now still
+  yields to the event loop before it is drawn.
   `WebGpuCanvasSink` (`web-gpu` feature) is the zero-copy variant, importing the
   decoded `VideoFrame` as a `GPUExternalTexture` and sampling it in a render pass
   with no readback into wasm memory.
@@ -1157,10 +1168,12 @@ YOLOv8 decode and NMS the native chain uses, while a small `ort-shim.js`, a
 wasm-bindgen module bundled into the pkg, owns only `session.run` over
 onnxruntime-web.
 
-onnxruntime-web runs single-threaded (`numThreads = 1`,
-`executionProviders: ['wasm']`), so it needs no SharedArrayBuffer and the demo
-serves from plain static HTTP with no COOP or COEP headers, and the `.onnx` is
-fetched same-origin, the same model format the native ORT path loads. The chain
+onnxruntime-web runs single-threaded (`numThreads = 1`), so it needs no
+SharedArrayBuffer and the demo serves from plain static HTTP with no COOP or COEP
+headers. The shim picks the WebGPU execution provider when the browser offers a
+hardware adapter, and the wasm CPU provider otherwise: Chrome's software adapter
+(SwiftShader, `isFallbackAdapter`) runs YOLOv8n far slower than the CPU provider.
+The `.onnx` is the same model format the native ORT path loads. The chain
 runs on the single browser thread via `run_linear_chain`. It is validated headless
 by `tools/wasm-demo/headless/run-ortdetect.mjs`, a WebCodecs-capable Chromium,
 against a committed deterministic fixture
@@ -1170,6 +1183,16 @@ two decoded detections, and the overlay boxes render to the canvas. Finite and
 unbounded sources both run clean end to end, `WebSocketSrc` detaches its callback
 on every exit, and `tools/wasm-demo/headless/repro-unbounded.mjs` checks the
 unbounded case.
+
+`docs/demo/` on the project site runs YOLOv8n from the browser with no server
+behind it: `run_clip_detect_to_canvas` plays a committed MP4 through
+`WebHttpSrc -> Mp4Demux -> WebCodecsDecode -> WebOrtDetect -> AnalyticsOverlay -> CanvasSink`,
+and `run_camera_detect_to_canvas` runs
+`WebCameraSrc -> WebOrtDetect -> AnalyticsOverlay -> CanvasSink`. The clip sink
+never drops late frames, so a detector slower than the clip plays it in slow
+motion rather than freezing on the last on-time frame, and the camera sink runs
+with `sync=false`, since its newest frame is the one to show. The pages workflow
+builds `g2g-web` with wasm-pack into `docs/demo/pkg`.
 
 ### QNX
 

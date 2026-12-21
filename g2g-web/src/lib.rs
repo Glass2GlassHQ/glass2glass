@@ -62,6 +62,14 @@ fn report<T: core::fmt::Debug>(n: &str, r: Result<T, g2g_core::G2gError>) {
     }
 }
 
+// network ingest is not stamped on this pipeline's running time (raw ingest
+// leaves every frame at pts 0), so a paced sink drops its frames as late
+fn present_on_arrival(mut sink: CanvasSink) -> CanvasSink {
+    AsyncElement::set_property(&mut sink, "sync", PropValue::Bool(false))
+        .expect("CanvasSink has a sync property");
+    sink
+}
+
 /// H.264 elementary-stream caps with unknown geometry: the decoder derives the
 /// real dimensions from the in-band SPS, announced mid-stream via `CapsChanged`.
 /// Shared by every ingest entry point.
@@ -142,7 +150,7 @@ pub fn run_websocket_to_canvas(url: String, canvas_id: String) {
     spawn_local(async move {
         let mut src = WebSocketSrc::new(url, h264_ingest_caps());
         let mut dec = WebCodecsDecode::new();
-        let mut sink = CanvasSink::new(canvas_id);
+        let mut sink = present_on_arrival(CanvasSink::new(canvas_id));
         let clock = WasmClock::new();
         report(
             "ws->decode->canvas",
@@ -167,7 +175,7 @@ pub fn run_websocket_to_canvas_with_codec(url: String, canvas_id: String, codec:
         };
         let mut src = WebSocketSrc::new(url, ingest_caps(video_codec));
         let mut dec = WebCodecsDecode::new();
-        let mut sink = CanvasSink::new(canvas_id);
+        let mut sink = present_on_arrival(CanvasSink::new(canvas_id));
         let clock = WasmClock::new();
         report(
             "ws->decode->canvas",
@@ -194,7 +202,7 @@ pub fn run_websocket_detect_to_canvas(url: String, canvas_id: String) {
         // The detect + overlay stages come from the SHARED portability core, the
         // exact same `overlay_stages()` the native runner uses.
         let mut stages = overlay_stages(3);
-        let mut sink = CanvasSink::new(canvas_id);
+        let mut sink = present_on_arrival(CanvasSink::new(canvas_id));
         let clock = WasmClock::new();
         let transforms: Vec<&mut dyn DynAsyncElement> =
             vec![&mut dec, &mut stages.detect, &mut stages.overlay];
@@ -221,12 +229,62 @@ pub fn run_websocket_ortdetect_to_canvas(url: String, canvas_id: String, model_u
         let mut dec = WebCodecsDecode::new();
         let mut det = WebOrtDetect::new(model_url);
         let mut overlay = AnalyticsOverlay::new().with_thickness(3);
-        let mut sink = CanvasSink::new(canvas_id);
+        let mut sink = present_on_arrival(CanvasSink::new(canvas_id));
         let clock = WasmClock::new();
         let transforms: Vec<&mut dyn DynAsyncElement> = vec![&mut dec, &mut det, &mut overlay];
         report(
             "ws->decode->ortdetect->overlay->canvas",
             run_linear_chain(&mut src, transforms, &mut sink, &clock, 4).await,
+        );
+    });
+}
+
+#[wasm_bindgen]
+pub async fn run_clip_detect_to_canvas(
+    clip_url: String,
+    canvas_id: String,
+    model_url: String,
+) -> Result<(), JsValue> {
+    use g2g_core::ByteStreamEncoding;
+    use g2g_plugins::mp4demux::Mp4Demux;
+    use g2g_plugins::webhttpsrc::WebHttpSrc;
+
+    let mp4 = Caps::ByteStream {
+        encoding: ByteStreamEncoding::Mp4,
+    };
+    let mut src = WebHttpSrc::new(clip_url, mp4);
+    let mut demux = Mp4Demux::new();
+    let mut dec = WebCodecsDecode::new();
+    let mut det = WebOrtDetect::new(model_url);
+    let mut overlay = AnalyticsOverlay::new().with_thickness(3);
+    // a detector slower than the clip's frame rate makes every later frame late,
+    // and dropping late frames then leaves the canvas frozen
+    let mut sink = CanvasSink::new(canvas_id).with_max_lateness_ns(u64::MAX);
+    let clock = WasmClock::new();
+    let transforms: Vec<&mut dyn DynAsyncElement> =
+        vec![&mut demux, &mut dec, &mut det, &mut overlay];
+    run_linear_chain(&mut src, transforms, &mut sink, &clock, 4)
+        .await
+        .map(|_| ())
+        .map_err(|e| JsValue::from_str(&format!("{e:?}")))
+}
+
+#[wasm_bindgen]
+pub fn run_camera_detect_to_canvas(canvas_id: String, model_url: String) {
+    use g2g_plugins::webcamerasrc::WebCameraSrc;
+
+    spawn_local(async move {
+        let mut src = WebCameraSrc::new(640, 480, 0);
+        let mut det = WebOrtDetect::new(model_url);
+        let mut overlay = AnalyticsOverlay::new().with_thickness(3);
+        // inference takes longer than a camera frame on the cpu, and a late frame
+        // is still the newest one there is
+        let mut sink = present_on_arrival(CanvasSink::new(canvas_id));
+        let clock = WasmClock::new();
+        let transforms: Vec<&mut dyn DynAsyncElement> = vec![&mut det, &mut overlay];
+        report(
+            "camera->ortdetect->overlay->canvas",
+            run_linear_chain(&mut src, transforms, &mut sink, &clock, 2).await,
         );
     });
 }
@@ -267,7 +325,7 @@ pub fn run_websocket_remotedetect_to_canvas(
         let mut src = WebSocketSrc::new(url, h264_ingest_caps());
         let mut dec = WebCodecsDecode::new();
         let mut overlay = AnalyticsOverlay::new().with_thickness(3);
-        let mut sink = CanvasSink::new(canvas_id);
+        let mut sink = present_on_arrival(CanvasSink::new(canvas_id));
         let clock = WasmClock::new();
         let transforms: Vec<&mut dyn DynAsyncElement> = vec![&mut dec, &mut det, &mut overlay];
         report(
@@ -331,7 +389,7 @@ pub fn run_wire_ingest_to_canvas(wire_url: String, canvas_id: String, passphrase
             .expect("the passphrase has 10 to 79 characters");
     }
     spawn_local(async move {
-        let mut sink = CanvasSink::new(canvas_id);
+        let mut sink = present_on_arrival(CanvasSink::new(canvas_id));
         let clock = WasmClock::new();
         report(
             "wire-ingest->canvas",
@@ -391,7 +449,7 @@ pub fn run_worker_graph(mode: String, url: String, canvas: web_sys::OffscreenCan
             }
             "detect" => {
                 let mut stages = overlay_stages(3);
-                let mut sink = CanvasSink::from_offscreen_canvas(canvas);
+                let mut sink = present_on_arrival(CanvasSink::from_offscreen_canvas(canvas));
                 let transforms: Vec<&mut dyn DynAsyncElement> =
                     vec![&mut dec, &mut stages.detect, &mut stages.overlay];
                 report(
@@ -400,7 +458,7 @@ pub fn run_worker_graph(mode: String, url: String, canvas: web_sys::OffscreenCan
                 );
             }
             "canvas" => {
-                let mut sink = CanvasSink::from_offscreen_canvas(canvas);
+                let mut sink = present_on_arrival(CanvasSink::from_offscreen_canvas(canvas));
                 report(
                     "worker ws->decode->canvas",
                     run_source_transform_sink(&mut src, &mut dec, &mut sink, &clock, 8).await,
@@ -513,7 +571,7 @@ pub fn run_datachannel_to_canvas(channel: web_sys::RtcDataChannel, canvas_id: St
     spawn_local(async move {
         let mut src = WebRtcSrc::new(channel, h264_ingest_caps());
         let mut dec = WebCodecsDecode::new();
-        let mut sink = CanvasSink::new(canvas_id);
+        let mut sink = present_on_arrival(CanvasSink::new(canvas_id));
         let clock = WasmClock::new();
         report(
             "ws->decode->canvas",

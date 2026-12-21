@@ -29,8 +29,8 @@ use g2g_core::frame::Frame;
 use g2g_core::query::LatencyReport;
 use g2g_core::runtime::SourceLoop;
 use g2g_core::{
-    Caps, CapsConstraint, CapsSet, ConfigureOutcome, Dim, FrameTiming, G2gError, HardwareError,
-    Interlace, OutputSink, PipelinePacket, Rate, RawVideoFormat,
+    Caps, CapsConstraint, CapsSet, CaptureAnchor, ClockSync, ConfigureOutcome, Dim, FrameTiming,
+    G2gError, HardwareError, Interlace, OutputSink, PipelinePacket, Rate, RawVideoFormat,
 };
 
 use wasm_bindgen::prelude::*;
@@ -42,6 +42,7 @@ use web_sys::{
 };
 
 use crate::webcodecsdecode::copy_out_rgba;
+use crate::webutil::read_next;
 
 const NOMINAL_FPS: u32 = 30;
 
@@ -60,6 +61,7 @@ pub struct WebCameraSrc {
     frames: u64,
     configured: bool,
     last_dims: Option<(u32, u32)>,
+    clock_sync: Option<ClockSync>,
 }
 
 impl WebCameraSrc {
@@ -72,6 +74,7 @@ impl WebCameraSrc {
             frames,
             configured: false,
             last_dims: None,
+            clock_sync: None,
         }
     }
 
@@ -121,6 +124,10 @@ impl SourceLoop for WebCameraSrc {
         = core::future::Ready<Result<Caps, G2gError>>
     where
         Self: 'a;
+
+    fn set_clock_sync(&mut self, sync: ClockSync) {
+        self.clock_sync = Some(sync);
+    }
 
     fn latency(&self) -> LatencyReport {
         LatencyReport::live(g2g_core::caps::fps_period_ns(NOMINAL_FPS), None)
@@ -195,30 +202,34 @@ impl SourceLoop for WebCameraSrc {
                 .map_err(|_| hw())?;
 
             let mut sequence = 0u64;
+            let mut first_capture_ns: Option<u64> = None;
+            let mut anchor = CaptureAnchor::new();
+            let frame_period_ns = g2g_core::caps::fps_period_ns(NOMINAL_FPS);
             let result = async {
                 loop {
-                    // { value: VideoFrame, done: bool }
-                    let res = JsFuture::from(reader.read()).await.map_err(|_| hw())?;
-                    let done = js_sys::Reflect::get(&res, &JsValue::from_str("done"))
-                        .map(|v| v.as_bool().unwrap_or(false))
-                        .unwrap_or(true);
-                    if done {
+                    let Some(value) = read_next(&reader).await? else {
                         break;
-                    }
-                    let value = js_sys::Reflect::get(&res, &JsValue::from_str("value"))
-                        .map_err(|_| hw())?;
+                    };
                     let frame: VideoFrame = value.dyn_into().map_err(|_| hw())?;
 
-                    let (bytes, w, h, pts_ns) = copy_out_rgba(&frame).await?;
+                    let (bytes, w, h, capture_ns) = copy_out_rgba(&frame).await?;
                     frame.close();
 
+                    // VideoFrame timestamps count from the browser's capture origin,
+                    // not from the pipeline start
+                    let elapsed_ns =
+                        capture_ns.saturating_sub(*first_capture_ns.get_or_insert(capture_ns));
+                    let pts_ns = match &self.clock_sync {
+                        Some(sync) => anchor.stamp(sync, elapsed_ns, frame_period_ns),
+                        None => elapsed_ns,
+                    };
                     self.announce(w, h, out).await?;
                     let out_frame = Frame::from_system_bytes(
                         bytes,
                         FrameTiming {
                             pts_ns,
                             dts_ns: pts_ns,
-                            capture_ns: pts_ns,
+                            capture_ns,
                             ..FrameTiming::default()
                         },
                         sequence,

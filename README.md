@@ -7,6 +7,9 @@ Windows, Linux, macOS, WebAssembly (WASM), bare-metal microcontrollers, and
 RTOS targets. Build typed, async pipelines in Rust, through the CLI, or with the
 [Python, C, C++, C#, Kotlin, and Swift bindings](https://github.com/Glass2GlassHQ/glass2glass/blob/master/docs/getting-started.md#other-languages).
 
+[Run a pipeline in your browser](https://glass2glasshq.github.io/glass2glass/demo/):
+YOLOv8 object detection on a video clip or your camera, compiled to WebAssembly.
+
 ## Quick start
 
 Get `g2g-launch` and `g2g-inspect` from the

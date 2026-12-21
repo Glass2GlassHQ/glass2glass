@@ -167,7 +167,9 @@ impl WebCodecsDecode {
         // constructor takes only i32 (~35 min of microseconds), so set the field
         // as f64, which is exact across the full microsecond range (2^53 us is
         // ~285 years), instead of saturating long streams to a constant.
-        let timestamp_us = (pts_ns / 1000) as f64;
+        // Rounding down puts a frame that starts the segment before the segment
+        // start, and the segment check then drops it.
+        let timestamp_us = pts_ns.div_ceil(1000) as f64;
         let init = EncodedVideoChunkInit::new_with_u8_array(&data, 0, chunk_type);
         init.set_timestamp_f64(timestamp_us);
         let chunk =

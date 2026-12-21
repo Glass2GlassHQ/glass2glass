@@ -2475,6 +2475,8 @@ pub mod cudatowgpu;
 #[cfg(all(target_arch = "wasm32", feature = "web"))]
 pub mod wasmclock;
 #[cfg(all(target_arch = "wasm32", feature = "web"))]
+pub mod webhttpsrc;
+#[cfg(all(target_arch = "wasm32", feature = "web"))]
 pub mod websocketsrc;
 
 // WebSocketSink (M542): browser egress, send frame bytes over a WebSocket.
