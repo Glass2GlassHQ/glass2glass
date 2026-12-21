@@ -550,8 +550,9 @@ tensor contract, each on the ggml runtime its model family ships with.
 `WhisperTranscribe` (`g2g-ml/src/whispertranscribe.rs`, `whisper` feature,
 launch name `whispertranscribe`) takes 16 kHz mono f32 `Caps::Audio` and emits
 one UTF-8 `Caps::Text` frame per transcribed segment, stamped with the segment's
-start and length on the input timeline: `audioconvert format=F32LE channels=1 !
-audioresample samplerate=16000 ! whispertranscribe model=ggml-tiny.en.bin`.
+start and length on the input timeline: `audioconvert ! audioresample !
+whispertranscribe model=ggml-tiny.en.bin`, where the converters take that format
+from whisper's one input-output pair (`CapsConstraint::Mapping`).
 Audio is gathered into `chunk-seconds` windows and each full window is
 transcribed in one whisper call, so text arrives one window late; the remainder
 is transcribed at EOS, padded to the one second whisper.cpp needs. `language`

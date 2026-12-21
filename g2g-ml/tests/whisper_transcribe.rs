@@ -548,3 +548,43 @@ async fn live_words_become_roll_up_captions_in_h264() {
     let text = lines.join(" ").to_lowercase();
     assert!(text.contains(EXPECTED_PHRASE), "captions read: {text}");
 }
+
+struct ZeroClock;
+impl g2g_core::PipelineClock for ZeroClock {
+    fn now_ns(&self) -> u64 {
+        0
+    }
+}
+
+// a gst-style line converts the WAV with no caps filter, so whisper's input has to be negotiated through the converters
+#[cfg(feature = "launch")]
+#[tokio::test]
+async fn a_wav_reaches_whisper_through_audioconvert_and_audioresample() {
+    use g2g_core::runtime::{parse_launch, run_graph};
+
+    let Some((model, _)) = fixtures() else {
+        return;
+    };
+    let text_path =
+        std::env::temp_dir().join(format!("g2g-whisper-launch-{}.txt", std::process::id()));
+    let mut registry = g2g_plugins::registry::default_registry();
+    g2g_ml::register(&mut registry);
+    let line = format!(
+        "filesrc location={} ! wavparse ! audioconvert ! audioresample \
+         ! whispertranscribe model={} ! filesink location={}",
+        fixture_dir().join(SAMPLE).display(),
+        model.display(),
+        text_path.display()
+    );
+    let graph =
+        parse_launch(&registry, &line).unwrap_or_else(|error| panic!("parses `{line}`: {error}"));
+    run_graph(graph, &ZeroClock, 4)
+        .await
+        .unwrap_or_else(|error| panic!("runs `{line}`: {error:?}"));
+    let text = std::fs::read_to_string(&text_path).expect("transcript written");
+    std::fs::remove_file(&text_path).ok();
+    assert!(
+        text.to_lowercase().contains(EXPECTED_PHRASE),
+        "transcript: {text}"
+    );
+}

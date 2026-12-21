@@ -643,13 +643,10 @@ impl AsyncElement for WhisperTranscribe {
     }
 
     fn caps_constraint_as_transform(&self) -> CapsConstraint<'_> {
-        CapsConstraint::DerivedOutput(Box::new(|input: &Caps| {
-            if WhisperTranscribe::accepts_input(input) {
-                CapsSet::one(WhisperTranscribe::text_caps())
-            } else {
-                CapsSet::from_alternatives(Vec::new())
-            }
-        }))
+        CapsConstraint::Mapping(Vec::from([(
+            CapsSet::one(Self::input_caps()),
+            CapsSet::one(Self::text_caps()),
+        )]))
     }
 
     fn configure_pipeline(&mut self, absolute_caps: &Caps) -> Result<ConfigureOutcome, G2gError> {

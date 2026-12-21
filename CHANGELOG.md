@@ -6,6 +6,7 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- `whispertranscribe` negotiates its 16 kHz mono f32 input through `audioconvert ! audioresample` with no caps filter.
 - M2779: `WgpuSink` presents HDR on a PQ or scRGB surface and replaces `VulkanHdrSink`.
 - M2778: `sapsrc` receives the RTP session a SAP announcement describes.
 - M2777: `eflvmux` takes gst's `flv-track-mode` as `audio-flv-track-mode` and `video-flv-track-mode`.
