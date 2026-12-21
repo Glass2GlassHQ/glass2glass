@@ -78,6 +78,12 @@ async function runSource(button) {
   });
   if (canvas.opaque !== canvas.pixels) fail(`${button}: canvas not fully drawn ${JSON.stringify(canvas)}`);
   log(`${button}: ${frames} frames with detections, ${canvas.width}x${canvas.height} canvas drawn`);
+
+  // Stop must end the pipeline, which is also what releases the camera
+  await page.click("#stop");
+  await page.waitForFunction(() => document.getElementById("status").textContent === "Stopped.", null, { timeout: 10000 })
+    .catch(() => fail(`${button}: Stop did not end the pipeline`));
+  log(`${button}: stopped`);
   await page.close();
 }
 

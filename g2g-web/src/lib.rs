@@ -21,14 +21,16 @@
 #![cfg(target_arch = "wasm32")]
 
 use wasm_bindgen::prelude::*;
-use wasm_bindgen_futures::spawn_local;
+use wasm_bindgen_futures::{future_to_promise, spawn_local};
 
 use g2g_core::element::DynAsyncElement;
 use g2g_core::runtime::{
-    run_graph, run_linear_chain, run_simple_pipeline, run_source_transform_sink, GraphNodeRef,
-    SourceLoop,
+    run_graph_stateful, run_linear_chain, run_simple_pipeline, run_source_transform_sink,
+    GraphNodeRef, SourceLoop, StateController,
 };
-use g2g_core::{AsyncElement, Caps, Dim, Graph, LinkPolicy, PropValue, Rate, VideoCodec};
+use g2g_core::{
+    AsyncElement, Caps, Dim, Graph, LinkPolicy, PipelineState, PropValue, Rate, VideoCodec,
+};
 
 use g2g_plugins::analyticsoverlay::AnalyticsOverlay;
 use g2g_plugins::canvassink::CanvasSink;
@@ -246,40 +248,111 @@ pub async fn load_detector(model_url: String) -> Result<(), JsValue> {
 }
 
 #[wasm_bindgen]
-pub async fn run_clip_detect_to_canvas(
+#[derive(Debug)]
+pub struct PipelineControl {
+    state: StateController,
+}
+
+#[wasm_bindgen]
+impl PipelineControl {
+    #[wasm_bindgen(constructor)]
+    pub fn new() -> Self {
+        Self {
+            state: StateController::new(PipelineState::Playing),
+        }
+    }
+
+    pub fn pause(&self) {
+        self.state.set_state(PipelineState::Paused);
+    }
+
+    pub fn play(&self) {
+        self.state.set_state(PipelineState::Playing);
+    }
+
+    pub fn stop(&self) {
+        self.state.set_state(PipelineState::Null);
+    }
+}
+
+impl Default for PipelineControl {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn linear_graph<'a>(
+    source: &'a mut dyn g2g_core::runtime::DynSourceLoop,
+    transforms: Vec<&'a mut dyn DynAsyncElement>,
+    sink: &'a mut dyn DynAsyncElement,
+    source_link: LinkPolicy,
+) -> Graph<GraphNodeRef<'a>> {
+    let mut graph = Graph::new();
+    let mut previous = graph.add_source(GraphNodeRef::source_ref(source));
+    let mut policy = source_link;
+    for transform in transforms {
+        let node = graph.add_transform(GraphNodeRef::element_ref(transform));
+        graph
+            .link_with(previous, node, policy)
+            .expect("a new linear graph links");
+        policy = LinkPolicy::Block;
+        previous = node;
+    }
+    let sink = graph.add_sink(GraphNodeRef::element_ref(sink));
+    graph
+        .link_with(previous, sink, policy)
+        .expect("a new linear graph links");
+    graph
+}
+
+#[wasm_bindgen]
+pub fn run_clip_detect_to_canvas(
     clip_url: String,
     canvas_id: String,
     model_url: String,
-) -> Result<(), JsValue> {
+    control: &PipelineControl,
+) -> js_sys::Promise {
     use g2g_core::ByteStreamEncoding;
     use g2g_plugins::mp4demux::Mp4Demux;
     use g2g_plugins::webhttpsrc::WebHttpSrc;
 
-    let mp4 = Caps::ByteStream {
-        encoding: ByteStreamEncoding::Mp4,
-    };
-    let mut src = WebHttpSrc::new(clip_url, mp4);
-    let mut demux = Mp4Demux::new();
-    let mut dec = WebCodecsDecode::new();
-    let mut det = WebOrtDetect::new(model_url);
-    let mut overlay = AnalyticsOverlay::new().with_thickness(3);
-    // a detector slower than the clip's frame rate makes every later frame late,
-    // and dropping late frames then leaves the canvas frozen
-    let mut sink = CanvasSink::new(canvas_id).with_max_lateness_ns(u64::MAX);
-    let clock = WasmClock::new();
-    let transforms: Vec<&mut dyn DynAsyncElement> =
-        vec![&mut demux, &mut dec, &mut det, &mut overlay];
-    run_linear_chain(&mut src, transforms, &mut sink, &clock, 4)
-        .await
-        .map(|_| ())
-        .map_err(|e| JsValue::from_str(&format!("{e:?}")))
+    let state = control.state.clone();
+    future_to_promise(async move {
+        let mp4 = Caps::ByteStream {
+            encoding: ByteStreamEncoding::Mp4,
+        };
+        let mut src = WebHttpSrc::new(clip_url, mp4);
+        let mut demux = Mp4Demux::new();
+        let mut dec = WebCodecsDecode::new();
+        let mut det = WebOrtDetect::new(model_url);
+        let mut overlay = AnalyticsOverlay::new().with_thickness(3);
+        // a detector slower than the clip's frame rate makes every later frame late,
+        // and dropping late frames then leaves the canvas frozen
+        let mut sink = CanvasSink::new(canvas_id).with_max_lateness_ns(u64::MAX);
+        let clock = WasmClock::new();
+        let graph = linear_graph(
+            &mut src,
+            vec![&mut demux, &mut dec, &mut det, &mut overlay],
+            &mut sink,
+            LinkPolicy::Block,
+        );
+        run_graph_stateful(graph, &clock, 4, &state)
+            .await
+            .map(|_| JsValue::UNDEFINED)
+            .map_err(|e| JsValue::from_str(&format!("{e:?}")))
+    })
 }
 
 #[wasm_bindgen]
-pub fn run_camera_detect_to_canvas(canvas_id: String, model_url: String) {
+pub fn run_camera_detect_to_canvas(
+    canvas_id: String,
+    model_url: String,
+    control: &PipelineControl,
+) -> js_sys::Promise {
     use g2g_plugins::webcamerasrc::WebCameraSrc;
 
-    spawn_local(async move {
+    let state = control.state.clone();
+    future_to_promise(async move {
         let mut src = WebCameraSrc::new(640, 480, 0);
         let mut det = WebOrtDetect::new(model_url);
         let mut overlay = AnalyticsOverlay::new().with_thickness(3);
@@ -287,27 +360,19 @@ pub fn run_camera_detect_to_canvas(canvas_id: String, model_url: String) {
         // is still the newest one there is
         let mut sink = present_on_arrival(CanvasSink::new(canvas_id));
         let clock = WasmClock::new();
-        let mut graph: Graph<GraphNodeRef<'_>> = Graph::new();
-        let camera = graph.add_source(GraphNodeRef::source_ref(&mut src));
-        let detector = graph.add_transform(GraphNodeRef::element_ref(&mut det));
-        let boxes = graph.add_transform(GraphNodeRef::element_ref(&mut overlay));
-        let canvas = graph.add_sink(GraphNodeRef::element_ref(&mut sink));
         // the camera keeps capturing while the detector runs, and a blocking link
         // queues those frames into seconds of lag
-        graph
-            .link_with(camera, detector, LinkPolicy::DropOldest)
-            .expect("the camera feeds the detector");
-        graph
-            .link(detector, boxes)
-            .expect("the detector feeds the overlay");
-        graph
-            .link(boxes, canvas)
-            .expect("the overlay feeds the canvas");
-        report(
-            "camera->ortdetect->overlay->canvas",
-            run_graph(graph, &clock, 1).await,
+        let graph = linear_graph(
+            &mut src,
+            vec![&mut det, &mut overlay],
+            &mut sink,
+            LinkPolicy::DropOldest,
         );
-    });
+        run_graph_stateful(graph, &clock, 1, &state)
+            .await
+            .map(|_| JsValue::UNDEFINED)
+            .map_err(|e| JsValue::from_str(&format!("{e:?}")))
+    })
 }
 
 /// WebSocket ingest -> decode -> **remote detect** -> overlay -> canvas

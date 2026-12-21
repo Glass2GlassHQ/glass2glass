@@ -35,6 +35,7 @@
             padding: 10px 20px; border-radius: 8px; cursor: pointer;
             background: var(--accent); color: var(--bg-primary); border: none;
         }
+        button.secondary { background: var(--bg-card); color: var(--text-primary); border: 1px solid var(--border); }
         button:disabled { opacity: 0.4; cursor: default; }
         progress { width: 100%; height: 8px; accent-color: var(--accent); margin-bottom: 4px; }
         progress[hidden] { display: none; }
@@ -63,6 +64,8 @@
     <div class="controls">
         <button id="clip" disabled>Play the clip</button>
         <button id="camera" disabled>Use my camera</button>
+        <button id="pause" class="secondary" disabled>Pause</button>
+        <button id="stop" class="secondary" disabled>Stop</button>
     </div>
     <progress id="progress" max="1" hidden></progress>
     <div id="status">Loading the pipeline...</div>
@@ -76,7 +79,7 @@
     <p class="note"><a href="../">Back to glass2glass</a></p>
 </main>
 <script type="module">
-    import init, { load_detector, run_clip_detect_to_canvas, run_camera_detect_to_canvas } from "./pkg/g2g_web.js";
+    import init, { PipelineControl, load_detector, run_clip_detect_to_canvas, run_camera_detect_to_canvas } from "./pkg/g2g_web.js";
 
     const MODEL_URL = "https://huggingface.co/Serotina/sentis-YOLOv8n-image/resolve/main/yolov8n.onnx";
     const CLIP_URL = "clip.mp4";
@@ -85,6 +88,8 @@
     const progress = document.getElementById("progress");
     const clipButton = document.getElementById("clip");
     const cameraButton = document.getElementById("camera");
+    const pauseButton = document.getElementById("pause");
+    const stopButton = document.getElementById("stop");
 
     function show(text, isError) {
         status.textContent = text;
@@ -132,21 +137,14 @@
         };
     }
 
-    function setRunning(running) {
-        clipButton.disabled = running;
-        cameraButton.disabled = running;
-    }
-
     if (!("VideoDecoder" in window)) {
         show("This browser has no WebCodecs, so the pipeline cannot decode video.", true);
     } else {
         await init();
         show("");
-        setRunning(false);
-        if (!("MediaStreamTrackProcessor" in window)) {
-            cameraButton.disabled = true;
-            cameraButton.title = "This browser has no MediaStreamTrackProcessor";
-        }
+        clipButton.disabled = false;
+        cameraButton.disabled = !("MediaStreamTrackProcessor" in window);
+        if (cameraButton.disabled) cameraButton.title = "This browser has no MediaStreamTrackProcessor";
     }
 
     function startDetector() {
@@ -154,30 +152,66 @@
         progress.hidden = false;
         progress.removeAttribute("value");
         show("Loading the model...");
-        load_detector(MODEL_URL).catch((error) => {
+        load_detector(MODEL_URL).then(() => {
+            loading = false;
+            progress.hidden = true;
+        }, (error) => {
             loading = false;
             progress.hidden = true;
             show("Could not load the model: " + error, true);
         });
     }
 
-    clipButton.addEventListener("click", async () => {
-        setRunning(true);
+    // the demo that is running: its control and the promise its pipeline settles
+    let running = null;
+
+    function showPaused(paused) {
+        pauseButton.textContent = paused ? "Resume" : "Pause";
+    }
+
+    async function stopRunning() {
+        if (!running) return;
+        running.stopped = true;
+        running.control.stop();
+        await running.done;
+    }
+
+    async function start(run, finishedText) {
+        await stopRunning();
+        const control = new PipelineControl();
+        const demo = { control, paused: false, stopped: false };
+        running = demo;
+        showPaused(false);
+        pauseButton.disabled = false;
+        stopButton.disabled = false;
         startDetector();
-        try {
-            await run_clip_detect_to_canvas(CLIP_URL, "video", MODEL_URL);
-            show("The clip finished.");
-        } catch (error) {
-            show("Pipeline error: " + error, true);
-        }
-        setRunning(false);
+        demo.done = run(control).then(
+            () => show(demo.stopped ? "Stopped." : finishedText),
+            (error) => show("Pipeline error: " + error, true),
+        ).finally(() => {
+            control.free();
+            if (running !== demo) return;
+            running = null;
+            pauseButton.disabled = true;
+            stopButton.disabled = true;
+            showPaused(false);
+        });
+    }
+
+    clipButton.addEventListener("click", () =>
+        start((control) => run_clip_detect_to_canvas(CLIP_URL, "video", MODEL_URL, control), "The clip finished."));
+
+    cameraButton.addEventListener("click", () =>
+        start((control) => run_camera_detect_to_canvas("video", MODEL_URL, control), "The camera stopped."));
+
+    pauseButton.addEventListener("click", () => {
+        running.paused = !running.paused;
+        if (running.paused) running.control.pause();
+        else running.control.play();
+        showPaused(running.paused);
     });
 
-    cameraButton.addEventListener("click", () => {
-        setRunning(true);
-        startDetector();
-        run_camera_detect_to_canvas("video", MODEL_URL);
-    });
+    stopButton.addEventListener("click", stopRunning);
 </script>
 </body>
 </html>

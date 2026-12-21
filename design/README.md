@@ -1194,8 +1194,10 @@ and `run_camera_detect_to_canvas` runs
 never drops late frames, so a detector slower than the clip plays it in slow
 motion rather than freezing on the last on-time frame. The camera graph links
 the source to the detector with `LinkPolicy::DropOldest` at capacity 1, so the
-detector always takes the newest frame, and its sink runs with `sync=false`. The
-page calls `load_detector` on start, so the model downloads while the source
+detector always takes the newest frame, and its sink runs with `sync=false`. Both
+graphs run under a `StateController` the page holds as a `PipelineControl`, so
+the page pauses, resumes and stops them, and starting one demo stops the other.
+The page calls `load_detector` on start, so the model downloads while the source
 opens, and `ort-shim.js` fetches the model and the ONNX Runtime binary itself to
 report download progress to the page as `g2g-progress` events. The pages workflow
 builds `g2g-web` with wasm-pack into `docs/demo/pkg`.
