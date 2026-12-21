@@ -91,6 +91,20 @@ pub struct WebCodecsDecode {
     segment: Segment,
 }
 
+impl Drop for WebCodecsDecode {
+    fn drop(&mut self) {
+        // the output callback is freed with this element, so the decoder must stop
+        // calling it. close() fails only on a decoder the browser already closed.
+        if let Some(decoder) = &self.decoder {
+            let _ = decoder.close();
+        }
+        // chrome stalls a decoder whose output frames are never closed
+        while let Some(frame) = self.inbox.as_ref().and_then(|inbox| inbox.try_pop()) {
+            frame.close();
+        }
+    }
+}
+
 impl Default for WebCodecsDecode {
     fn default() -> Self {
         Self::new()
