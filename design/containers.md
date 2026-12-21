@@ -2194,6 +2194,36 @@ scoped. A subsample map that overruns its sample is an error, never a partial
 decrypt. A clear track stays a normal demux, and an encrypted track with no key
 fails loud.
 
+### mp4mux encryption
+
+`mp4mux` (`mp4-cenc`) writes Common Encryption in the fragmented layout, as
+ffmpeg's mov muxer does, with one clear key set by `encryption-scheme`,
+`encryption-key`, `encryption-kid` and `encryption-iv`. `cenc` takes an 8-byte
+IV per sample, one more than the last, so no counter block repeats under the key
+across tracks. `cbcs` takes one 16-byte constant IV. An unset IV is drawn from
+`getrandom`. The IV state is built at the first configure and survives a caps
+change.
+
+Samples split as Shaka Packager splits them. H.264 and H.265 get one subsample
+per NAL, with the length prefix, the NAL header and every non-VCL NAL clear. `cenc`
+moves the protected size down to a whole number of blocks. `cbcs` keeps the slice
+header clear too, with a 1:9 pattern. The header length comes from
+`h264_slice_header_len` and `h265_slice_header_len`, which read every slice
+header field on the parameter sets the track has carried so far, and match the
+lengths ffmpeg's `trace_headers` measures (`tools/slice-header-fixture.py`). H.265
+with screen content coding is refused. Audio is protected whole, with a 0:0
+pattern under `cbcs`.
+
+The sample entry becomes `encv` or `enca` with a `sinf` (`frma`, `schm`, `tenc`)
+appended, and the `moov` carries a version 1 `pssh` under the W3C common system
+id listing the key id. Each `traf` carries `saiz`, `saio` and `senc` after its
+`trun`, with `saio` relative to the `moof`. A track whose samples carry no IV and
+no subsample map, `cbcs` audio, writes none of them, and readers protect the
+whole sample under the constant IV. `saiz` sizes an entry in one byte, so a sample
+whose entry passes 255 bytes, about 40 subsamples, fails. Other codecs, progressive files, a key per
+track and key rotation fail `configure`. Mp4DemuxN and ffmpeg's `-decryption_key`
+both read the output back to the clear packets (`m2783_mp4mux_cenc`).
+
 ### hlssink
 
 `hlssink::HlsSink` (`std`) is the publishing side. It cuts the byte stream a

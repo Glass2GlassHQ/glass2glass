@@ -6,6 +6,7 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M2783: `mp4mux` writes `cenc` and `cbcs` Common Encryption for H.264, H.265, AAC, Opus and AC-3 under one clear key.
 - M2782: `dashsink dynamic=true` writes a live MPD after every segment, prunes with `max-files`, and serves over HTTP.
 - M2781: `dashsink` packages CMAF track files from `mp4mux cmaf=true` into a static DASH MPD.
 - M2780: the project site runs YOLOv8 object detection on a clip or the camera in the browser, with `WebHttpSrc` and a paced `CanvasSink`.

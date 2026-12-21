@@ -58,6 +58,9 @@ use g2g_core::time::{ns_to_ticks, ticks_to_ns};
 use crate::aacparse::{is_leading_aac_config, muxer_access_unit};
 use crate::av2container::DecoderConfig;
 use crate::cea::{build_cdp, parse_cc_data, CcTriple};
+use crate::cenc::{sinf_box, CencDefaults, SampleEncryption};
+#[cfg(feature = "mp4-cenc")]
+use crate::cenc::{CencEncryptor, EncryptionScheme, ProtectedTrack, SliceParameterSets};
 use crate::fmp4::{MPEG1_AUDIO_OBJECT_TYPE, MPEG4_VISUAL_OBJECT_TYPE};
 use crate::fmp4mux::{
     av1c_record, av2_config_boxes, h26x_sample_config, video_sample, visual_sample_entry,
@@ -238,6 +241,93 @@ pub struct Mp4MuxN {
     sample_entry_changes: ConfigChanges<TrackInit>,
     later_sample_entries: Vec<Vec<TrackInit>>,
     leading_moov: Option<LeadingMoov>,
+    #[cfg(feature = "mp4-cenc")]
+    encryption_settings: EncryptionSettings,
+    // built at the first configure, so the IV state survives a caps change
+    #[cfg(feature = "mp4-cenc")]
+    encryptor: Option<CencEncryptor>,
+    #[cfg(feature = "mp4-cenc")]
+    protected_tracks: Vec<Option<ProtectedTrack>>,
+}
+
+#[cfg(feature = "mp4-cenc")]
+#[derive(Default)]
+struct EncryptionSettings {
+    scheme: Option<EncryptionSchemeName>,
+    key: Option<[u8; 16]>,
+    kid: Option<[u8; 16]>,
+    iv: Option<Vec<u8>>,
+}
+
+#[cfg(feature = "mp4-cenc")]
+impl core::fmt::Debug for EncryptionSettings {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("EncryptionSettings")
+            .field("scheme", &self.scheme)
+            .field("kid", &self.kid)
+            .finish_non_exhaustive()
+    }
+}
+
+// the encryption-scheme property values
+#[cfg(feature = "mp4-cenc")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EncryptionSchemeName {
+    Cenc,
+    Cbcs,
+}
+
+#[cfg(feature = "mp4-cenc")]
+impl EncryptionSchemeName {
+    fn as_str(self) -> &'static str {
+        match self {
+            EncryptionSchemeName::Cenc => "cenc",
+            EncryptionSchemeName::Cbcs => "cbcs",
+        }
+    }
+}
+
+#[cfg(feature = "mp4-cenc")]
+const CENC_IV_LEN: usize = 8;
+#[cfg(feature = "mp4-cenc")]
+const CBCS_IV_LEN: usize = 16;
+
+#[cfg(feature = "mp4-cenc")]
+impl EncryptionSettings {
+    fn encryptor(&self, scheme: EncryptionSchemeName) -> Result<CencEncryptor, &'static str> {
+        let key = self.key.ok_or("encryption-key is not set")?;
+        let kid = self.kid.ok_or("encryption-kid is not set")?;
+        let iv_len = match scheme {
+            EncryptionSchemeName::Cenc => CENC_IV_LEN,
+            EncryptionSchemeName::Cbcs => CBCS_IV_LEN,
+        };
+        let iv = match &self.iv {
+            Some(iv) if iv.len() == iv_len => iv.clone(),
+            Some(_) => return Err("encryption-iv is 16 hex digits for cenc and 32 for cbcs"),
+            None => {
+                // Shaka Packager also draws a random IV when none is given
+                let mut iv = alloc::vec![0u8; iv_len];
+                getrandom::getrandom(&mut iv).map_err(|_| "the system random source failed")?;
+                iv
+            }
+        };
+        let scheme = match scheme {
+            EncryptionSchemeName::Cenc => EncryptionScheme::Cenc {
+                next_iv: u64::from_be_bytes(iv.try_into().expect("8 bytes")),
+            },
+            EncryptionSchemeName::Cbcs => EncryptionScheme::Cbcs {
+                constant_iv: iv.try_into().expect("16 bytes"),
+            },
+        };
+        Ok(CencEncryptor { scheme, key, kid })
+    }
+}
+
+#[cfg(feature = "mp4-cenc")]
+fn hex_bytes<const N: usize>(value: &PropValue) -> Result<[u8; N], PropError> {
+    let text = value.as_str().ok_or(PropError::Type)?;
+    let bytes = crate::textencoding::hex_decode(text).ok_or(PropError::Value)?;
+    bytes.try_into().map_err(|_| PropError::Value)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -298,6 +388,7 @@ pub(crate) struct PendingSample {
     pub(crate) is_sync: bool,
     /// `pts - dts` in the track's timescale (0 without reordering).
     pub(crate) composition_offset: u32,
+    pub(crate) encryption: Option<SampleEncryption>,
 }
 
 impl PendingSample {
@@ -307,6 +398,7 @@ impl PendingSample {
             duration: self.duration,
             is_sync: self.is_sync,
             composition_offset: self.composition_offset,
+            encryption: self.encryption.as_ref(),
         }
     }
 }
@@ -321,6 +413,7 @@ pub(crate) struct FragmentSample<'a> {
     /// `pts - dts` in the track's timescale, written to the `trun` when any
     /// sample of the fragment has one (B-frame reorder).
     pub(crate) composition_offset: u32,
+    pub(crate) encryption: Option<&'a SampleEncryption>,
 }
 
 /// One finished sample on its way into the file: its bytes and the timing the
@@ -333,6 +426,7 @@ struct TimedSample {
     pts_ns: u64,
     dts_ns: u64,
     duration: u32,
+    encryption: Option<SampleEncryption>,
 }
 
 /// A track's in-progress `moof`+`mdat` fragment: the samples buffered so far, the
@@ -403,6 +497,12 @@ impl Mp4MuxN {
             sample_entry_changes: ConfigChanges::new(inputs),
             later_sample_entries: alloc::vec![Vec::new(); inputs],
             leading_moov: None,
+            #[cfg(feature = "mp4-cenc")]
+            encryption_settings: EncryptionSettings::default(),
+            #[cfg(feature = "mp4-cenc")]
+            encryptor: None,
+            #[cfg(feature = "mp4-cenc")]
+            protected_tracks: (0..inputs).map(|_| None).collect(),
         }
     }
 
@@ -446,7 +546,67 @@ impl Mp4MuxN {
             per_track,
             chapters: self.chapters.clone(),
             clean_apertures: self.clean_apertures.clone(),
+            #[cfg(feature = "mp4-cenc")]
+            protections: self
+                .protected_tracks
+                .iter()
+                .map(|track| Some(self.encryptor.as_ref()?.track_defaults(track.as_ref()?)))
+                .collect(),
+            #[cfg(not(feature = "mp4-cenc"))]
+            protections: Vec::new(),
+            #[cfg(feature = "mp4-cenc")]
+            pssh: self.encryptor.as_ref().map(CencEncryptor::pssh),
+            #[cfg(not(feature = "mp4-cenc"))]
+            pssh: None,
         }
+    }
+
+    #[cfg(feature = "mp4-cenc")]
+    fn configure_encryption(
+        &mut self,
+        input: usize,
+        kind: PadKind,
+        caps: &Caps,
+    ) -> Result<(), G2gError> {
+        let Some(scheme) = self.encryption_settings.scheme else {
+            return Ok(());
+        };
+        let refuse = |reason| refused_input_because(short_type_name::<Self>(), caps, reason);
+        if !self.fragmented {
+            return Err(refuse("encryption writes the fragmented layout only"));
+        }
+        let track = match kind {
+            PadKind::Video {
+                codec: VideoCodec::H264,
+                ..
+            } => ProtectedTrack::Nal(SliceParameterSets::H264 {
+                sps: Vec::new(),
+                pps: Vec::new(),
+            }),
+            PadKind::Video {
+                codec: VideoCodec::H265,
+                ..
+            } => ProtectedTrack::Nal(SliceParameterSets::H265 {
+                sps: Vec::new(),
+                pps: Vec::new(),
+            }),
+            PadKind::Audio {
+                format: AudioFormat::Aac | AudioFormat::Opus | AudioFormat::Ac3,
+                ..
+            } => ProtectedTrack::WholeSample,
+            _ => {
+                return Err(refuse(
+                    "encryption covers H.264, H.265, AAC, Opus and AC-3 only",
+                ))
+            }
+        };
+        if self.encryptor.is_none() {
+            self.encryptor = Some(self.encryption_settings.encryptor(scheme).map_err(refuse)?);
+        }
+        if self.protected_tracks[input].is_none() {
+            self.protected_tracks[input] = Some(track);
+        }
+        Ok(())
     }
 
     /// Batch access units into fragments of at least `ms` milliseconds (`0` keeps
@@ -917,7 +1077,15 @@ impl Mp4MuxN {
         let au = frame
             .domain
             .require_system_slice(g2g_core::log::short_type_name::<Self>())?;
-        let (sample, is_sync) = self.sample_for(input, au);
+        #[cfg_attr(not(feature = "mp4-cenc"), allow(unused_mut))]
+        let (mut sample, is_sync) = self.sample_for(input, au);
+        #[cfg(feature = "mp4-cenc")]
+        let encryption = match (&mut self.encryptor, &mut self.protected_tracks[input]) {
+            (Some(encryptor), Some(track)) => Some(encryptor.encrypt(track, &mut sample)?),
+            _ => None,
+        };
+        #[cfg(not(feature = "mp4-cenc"))]
+        let encryption = None;
 
         let timescale = self.timescale(input);
         let default_dur_ns = match self.kinds[input] {
@@ -977,6 +1145,7 @@ impl Mp4MuxN {
                     pts_ns: end_ns,
                     dts_ns: end_ns,
                     duration: gap,
+                    encryption: None,
                 };
                 self.push_sample(input, filler, timescale, out).await?;
             }
@@ -989,6 +1158,7 @@ impl Mp4MuxN {
             pts_ns,
             dts_ns,
             duration,
+            encryption,
         };
         self.push_sample(input, timed, timescale, out).await
     }
@@ -1010,6 +1180,7 @@ impl Mp4MuxN {
             pts_ns,
             dts_ns,
             duration,
+            encryption,
         } = sample;
         // Progressive mode: hold every sample until EOS, where the `mdat` and the
         // sample tables are written together. A frame with no decode timestamp of
@@ -1060,6 +1231,7 @@ impl Mp4MuxN {
             duration,
             is_sync,
             composition_offset: ns_to_ticks(pts_ns - dts_ns, timescale) as u32,
+            encryption,
         });
         pend.accum_ticks += duration as u64;
         pend.chunk_ticks += duration as u64;
@@ -1459,6 +1631,8 @@ impl MultiInputElement for Mp4MuxN {
                 _ => self.inits[input] = Some(init),
             }
         }
+        #[cfg(feature = "mp4-cenc")]
+        self.configure_encryption(input, kind, absolute_caps)?;
         self.kinds[input] = Some(kind);
         Ok(ConfigureOutcome::Accepted)
     }
@@ -1526,6 +1700,31 @@ impl MultiInputElement for Mp4MuxN {
                 "write a producer reference time box (prft) ahead of each fragment, mapping its decode time to the wall clock",
             )
             .with_default("false"),
+            #[cfg(feature = "mp4-cenc")]
+            PropertySpec::new(
+                "encryption-scheme",
+                PropKind::Str,
+                "Common Encryption scheme: none, cenc (AES-CTR) or cbcs (AES-CBC, 1:9 video pattern); fragmented layout only",
+            )
+            .with_default("none"),
+            #[cfg(feature = "mp4-cenc")]
+            PropertySpec::new(
+                "encryption-key",
+                PropKind::Str,
+                "16-byte content key, 32 hex digits",
+            ),
+            #[cfg(feature = "mp4-cenc")]
+            PropertySpec::new(
+                "encryption-kid",
+                PropKind::Str,
+                "16-byte key id, 32 hex digits",
+            ),
+            #[cfg(feature = "mp4-cenc")]
+            PropertySpec::new(
+                "encryption-iv",
+                PropKind::Str,
+                "cenc: first 8-byte per-sample IV (16 hex digits), cbcs: 16-byte constant IV (32 hex digits); unset draws a random one",
+            ),
             LIVE_MUX_LATENCY_PROPERTY,
             TagsProperty::SPEC,
         ];
@@ -1565,6 +1764,36 @@ impl MultiInputElement for Mp4MuxN {
                 Ok(())
             }
             "tags" => self.tags.set(value.as_str().ok_or(PropError::Type)?),
+            #[cfg(feature = "mp4-cenc")]
+            "encryption-scheme" => {
+                self.encryption_settings.scheme = match value.as_str().ok_or(PropError::Type)? {
+                    "none" => None,
+                    "cenc" => Some(EncryptionSchemeName::Cenc),
+                    "cbcs" => Some(EncryptionSchemeName::Cbcs),
+                    _ => return Err(PropError::Value),
+                };
+                Ok(())
+            }
+            #[cfg(feature = "mp4-cenc")]
+            "encryption-key" => {
+                self.encryption_settings.key = Some(hex_bytes(&value)?);
+                Ok(())
+            }
+            #[cfg(feature = "mp4-cenc")]
+            "encryption-kid" => {
+                self.encryption_settings.kid = Some(hex_bytes(&value)?);
+                Ok(())
+            }
+            #[cfg(feature = "mp4-cenc")]
+            "encryption-iv" => {
+                let text = value.as_str().ok_or(PropError::Type)?;
+                let iv = crate::textencoding::hex_decode(text).ok_or(PropError::Value)?;
+                if iv.len() != CENC_IV_LEN && iv.len() != CBCS_IV_LEN {
+                    return Err(PropError::Value);
+                }
+                self.encryption_settings.iv = Some(iv);
+                Ok(())
+            }
             _ => self.deadline.set_property(name, value),
         }
     }
@@ -1578,6 +1807,24 @@ impl MultiInputElement for Mp4MuxN {
             "chunk-duration" => Some(PropValue::Uint(self.chunk_duration_ms)),
             "write-prft" => Some(PropValue::Bool(self.write_prft)),
             "tags" => self.tags.value(),
+            #[cfg(feature = "mp4-cenc")]
+            "encryption-scheme" => Some(PropValue::Str(
+                self.encryption_settings
+                    .scheme
+                    .map_or("none", EncryptionSchemeName::as_str)
+                    .into(),
+            )),
+            #[cfg(feature = "mp4-cenc")]
+            "encryption-kid" => self
+                .encryption_settings
+                .kid
+                .map(|kid| PropValue::Str(crate::textencoding::hex_encode(&kid))),
+            #[cfg(feature = "mp4-cenc")]
+            "encryption-iv" => self
+                .encryption_settings
+                .iv
+                .as_ref()
+                .map(|iv| PropValue::Str(crate::textencoding::hex_encode(iv))),
             _ => self.deadline.get_property(name),
         }
     }
@@ -1709,6 +1956,9 @@ pub(crate) struct MoovMetadata {
     pub(crate) per_track: Vec<TagList>,
     pub(crate) chapters: Vec<Chapter>,
     clean_apertures: Vec<Option<CropRectangle>>,
+    // the tenc defaults of each encrypted pad slot
+    protections: Vec<Option<CencDefaults>>,
+    pssh: Option<Vec<u8>>,
 }
 
 /// Build a multi-track `moov`: `mvhd` + one `trak` per track + `mvex` (one
@@ -1752,24 +2002,16 @@ pub(crate) fn av_moov(
     let mut body = mvhd;
     for (i, track) in tracks.iter().enumerate() {
         let Some(track) = track else { continue };
-        let track_tags = metadata.per_track.get(i);
-        // the mdhd language and tkhd matrix take a file-wide tag too, which split_tags moved off the track
-        let header_tags = resolve_tags(&metadata.global, track_tags.unwrap_or(&TagList::new()));
         // A track's presentation start: what the muxer learned per input, or
         // the codec's own delay (Opus pre-skip) when it has nothing better.
         let edit = edits.get(i).copied().unwrap_or(TrackEdit {
             media_time: u64::from(track_pre_skip(track)),
             segment_duration: 0,
         });
-        body.extend_from_slice(&trak(
-            i as u32 + 1,
-            track,
-            table_of(i),
-            track_tags,
-            &header_tags,
-            edit,
-            metadata.clean_apertures.get(i).copied().flatten(),
-        ));
+        body.extend_from_slice(&trak(i, track, table_of(i), metadata, edit));
+    }
+    if let Some(pssh) = &metadata.pssh {
+        body.extend_from_slice(pssh);
     }
     // A progressive file has no fragments, so no `mvex` to announce them.
     if tables.is_none() {
@@ -2280,18 +2522,36 @@ fn edts(edit: TrackEdit) -> Vec<u8> {
     mp4_box(b"edts", &full_box(b"elst", 0, 0, &p))
 }
 
+// ISO/IEC 23001-7 8.2: encv / enca replaces the fourcc, which the sinf's frma keeps
+fn protected_sample_entry(
+    entry: &[u8],
+    protected_format: &[u8; 4],
+    defaults: &CencDefaults,
+) -> Vec<u8> {
+    let original_format: [u8; 4] = entry[4..BOX_HEADER_LEN]
+        .try_into()
+        .expect("a sample entry starts with its box header");
+    let mut payload = entry[BOX_HEADER_LEN..].to_vec();
+    payload.extend_from_slice(&sinf_box(&original_format, defaults));
+    mp4_box(protected_format, &payload)
+}
+
 /// One `trak` for a track (`track_ID` 1-based). `tables` carries the
 /// progressive layout's sample tables and durations; `None` writes the
 /// fragmented form (empty tables, zero durations, the fragments carry timing).
 fn trak(
-    track_id: u32,
+    index: usize,
     init: &TrackInit,
     tables: Option<&TrackTables>,
-    tags: Option<&TagList>,
-    header_tags: &TagList,
+    metadata: &MoovMetadata,
     edit: TrackEdit,
-    clean_aperture: Option<CropRectangle>,
 ) -> Vec<u8> {
+    let track_id = index as u32 + 1;
+    let tags = metadata.per_track.get(index);
+    // the mdhd language and tkhd matrix take a file-wide tag too, which split_tags moved off the track
+    let header_tags = &resolve_tags(&metadata.global, tags.unwrap_or(&TagList::new()));
+    let clean_aperture = metadata.clean_apertures.get(index).copied().flatten();
+    let protection = metadata.protections.get(index).and_then(Option::as_ref);
     let TrakMedia {
         handler,
         media_header: header,
@@ -2300,6 +2560,11 @@ fn trak(
         presentation_size,
         is_video,
     } = trak_media(init, clean_aperture);
+    let protected_format = if is_video { b"encv" } else { b"enca" };
+    let sample_entry = match protection {
+        Some(defaults) => protected_sample_entry(&sample_entry, protected_format, defaults),
+        None => sample_entry,
+    };
     let orientation = header_tags
         .tags()
         .iter()
@@ -2414,6 +2679,51 @@ fn tfhd(track_id: u32, cmaf: bool) -> Vec<u8> {
     full_box(b"tfhd", 0, 0x020002, &p)
 }
 
+// a fragment's saiz and senc, which a track whose samples carry no IV or subsample map goes without
+struct FragmentAuxBoxes {
+    saiz: Vec<u8>,
+    senc: Vec<u8>,
+}
+
+fn fragment_aux_boxes(samples: &[FragmentSample<'_>]) -> Option<FragmentAuxBoxes> {
+    let entries: Vec<&SampleEncryption> = samples.iter().filter_map(|s| s.encryption).collect();
+    let aux_info: Vec<Vec<u8>> = entries.iter().map(|entry| entry.aux_info()).collect();
+    if aux_info.iter().all(Vec::is_empty) {
+        return None;
+    }
+    let sample_count = (aux_info.len() as u32).to_be_bytes();
+    let sizes: Vec<u8> = aux_info.iter().map(|aux| aux.len() as u8).collect();
+    let mut saiz = Vec::new();
+    match sizes.first() {
+        Some(&size) if sizes.iter().all(|&other| other == size) => {
+            saiz.push(size);
+            saiz.extend_from_slice(&sample_count);
+        }
+        _ => {
+            // default_sample_info_size 0 means a size per sample follows
+            saiz.push(0);
+            saiz.extend_from_slice(&sample_count);
+            saiz.extend_from_slice(&sizes);
+        }
+    }
+    // senc flag 2 says every entry carries a subsample map
+    let senc_flags = if entries.iter().any(|entry| entry.subsamples.is_some()) {
+        2
+    } else {
+        0
+    };
+    let senc = full_box(
+        b"senc",
+        0,
+        senc_flags,
+        &[sample_count.to_vec(), aux_info.concat()].concat(),
+    );
+    Some(FragmentAuxBoxes {
+        saiz: full_box(b"saiz", 0, 0, &saiz),
+        senc,
+    })
+}
+
 /// Append one `moof`+`mdat` fragment holding `samples` for `track_id`, with a
 /// multi-sample `trun` (a single sample in the default per-AU mode). `tfdt` is the
 /// track's decode time at the first sample.
@@ -2425,7 +2735,8 @@ pub(crate) fn av_fragment(
     cmaf: bool,
     samples: &[FragmentSample<'_>],
 ) {
-    let build_moof = |data_offset: u32| -> Vec<u8> {
+    let aux = fragment_aux_boxes(samples);
+    let build_moof = |data_offset: u32, aux_offset: u32| -> Vec<u8> {
         let mfhd = full_box(b"mfhd", 0, 0, &(sequence as u32).to_be_bytes());
         let tfhd = tfhd(track_id, cmaf);
         let tfdt = full_box(b"tfdt", 1, 0, &base_decode_time.to_be_bytes());
@@ -2453,13 +2764,31 @@ pub(crate) fn av_fragment(
                 };
             full_box(b"trun", 0, trun_flags, &p)
         };
-        let traf = mp4_box(b"traf", &[tfhd, tfdt, trun].concat());
+        let mut traf = [tfhd, tfdt, trun].concat();
+        if let Some(aux) = &aux {
+            traf.extend_from_slice(&aux.saiz);
+            traf.extend_from_slice(&full_box(
+                b"saio",
+                0,
+                0,
+                &[1u32, aux_offset].map(u32::to_be_bytes).concat(),
+            ));
+            traf.extend_from_slice(&aux.senc);
+        }
+        let traf = mp4_box(b"traf", &traf);
         mp4_box(b"moof", &[mfhd, traf].concat())
     };
-    let moof_len = build_moof(0).len();
+    let moof_len = build_moof(0, 0).len();
+    // senc closes the moof, and its entries follow its version, flags and sample count
+    let aux_offset = aux
+        .as_ref()
+        .map_or(0, |aux| moof_len - aux.senc.len() + BOX_HEADER_LEN + 8);
     let payload_len: usize = samples.iter().map(|s| s.bytes.len()).sum();
     out.reserve(moof_len + BOX_HEADER_LEN + payload_len);
-    out.extend_from_slice(&build_moof((moof_len + BOX_HEADER_LEN) as u32));
+    out.extend_from_slice(&build_moof(
+        (moof_len + BOX_HEADER_LEN) as u32,
+        aux_offset as u32,
+    ));
     put_box_header(out, b"mdat", payload_len);
     for s in samples {
         out.extend_from_slice(s.bytes);
@@ -2669,6 +2998,7 @@ mod tests {
             let samples: Vec<FragmentSample<'_>> = composition_offsets
                 .iter()
                 .map(|&composition_offset| FragmentSample {
+                    encryption: None,
                     bytes: &payload,
                     duration: 3000,
                     is_sync: false,
@@ -2703,6 +3033,7 @@ mod tests {
     fn trun_data_offset_points_at_the_mdat_payload() {
         let payload = [9u8, 9, 9, 9];
         let sample = FragmentSample {
+            encryption: None,
             bytes: &payload,
             duration: 3000,
             is_sync: true,

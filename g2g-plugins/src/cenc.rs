@@ -27,7 +27,7 @@ use g2g_core::G2gError;
 
 #[cfg(any(feature = "hls", feature = "mp4-cenc"))]
 use crate::aes_ctr::apply_aes128_ctr;
-use crate::mp4box::{be32, be64, find_box};
+use crate::mp4box::{be32, be64, find_box, full_box, mp4_box};
 
 /// The Common Encryption scheme a track's `schm` names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -840,6 +840,17 @@ fn protected_ranges(len: usize, subsamples: &[Subsample]) -> Option<Vec<(usize, 
     Some(out)
 }
 
+// the whole 16-byte blocks of a run a crypt:skip pattern covers, every whole block under a zero pattern
+#[cfg(any(feature = "hls", feature = "mp4-cenc"))]
+fn cbc_pattern_ranges(len: usize, crypt: u8, skip: u8) -> Vec<(usize, usize)> {
+    let patterned = crypt != 0 && skip != 0;
+    let span = usize::from(crypt) + usize::from(skip);
+    (0..len / 16)
+        .filter(|block| !patterned || block % span < usize::from(crypt))
+        .map(|block| (block * 16, block * 16 + 16))
+        .collect()
+}
+
 /// AES-CBC over a protected run: with a `crypt`:`skip` pattern only the crypt
 /// blocks of each span are deciphered (the `cbcs` shape), with a zero pattern
 /// every whole block is. Chaining runs over the deciphered blocks only, from the
@@ -849,27 +860,553 @@ fn cbc_decrypt_blocks(run: &mut [u8], key: &[u8; 16], iv: &[u8; 16], crypt: u8, 
     use aes::cipher::{block_padding::NoPadding, BlockDecryptMut, KeyIvInit};
     type Dec = cbc::Decryptor<aes::Aes128>;
 
-    let block_count = run.len() / 16;
-    let offsets: Vec<usize> = if crypt != 0 && skip != 0 {
-        let span = (crypt as usize) + (skip as usize);
-        (0..block_count)
-            .filter(|b| b % span < crypt as usize)
-            .map(|b| b * 16)
-            .collect()
-    } else {
-        (0..block_count).map(|b| b * 16).collect()
-    };
-    if offsets.is_empty() {
-        return;
+    let blocks = cbc_pattern_ranges(run.len(), crypt, skip);
+    gathered(run, &blocks, |g| {
+        Dec::new(&(*key).into(), &(*iv).into())
+            .decrypt_padded_mut::<NoPadding>(g)
+            .expect("gathered whole blocks");
+    });
+}
+
+#[cfg(feature = "mp4-cenc")]
+fn cbc_encrypt_blocks(run: &mut [u8], key: &[u8; 16], iv: &[u8; 16], crypt: u8, skip: u8) {
+    use aes::cipher::{block_padding::NoPadding, BlockEncryptMut, KeyIvInit};
+    type Enc = cbc::Encryptor<aes::Aes128>;
+
+    let blocks = cbc_pattern_ranges(run.len(), crypt, skip);
+    gathered(run, &blocks, |g| {
+        let len = g.len();
+        Enc::new(&(*key).into(), &(*iv).into())
+            .encrypt_padded_mut::<NoPadding>(g, len)
+            .expect("gathered whole blocks");
+    });
+}
+
+// -- encryption -------------------------------------------------------------
+
+// W3C "common" PSSH system id, which EME clear key players read key ids from
+#[cfg(feature = "mp4-cenc")]
+const COMMON_SYSTEM_ID: [u8; 16] = [
+    0x10, 0x77, 0xef, 0xec, 0xc0, 0xb2, 0x4d, 0x02, 0xac, 0xe3, 0x3c, 0x1e, 0x52, 0xe2, 0xfb, 0x4b,
+];
+const SCHEME_VERSION: u32 = 0x0001_0000;
+// Shaka Packager's cbcs pattern for video, audio is encrypted whole
+#[cfg(feature = "mp4-cenc")]
+const CBCS_VIDEO_PATTERN: (u8, u8) = (1, 9);
+#[cfg(feature = "mp4-cenc")]
+const CENC_IV_SIZE: u8 = 8;
+// 23001-7 9.2: BytesOfClearData is 16 bits
+#[cfg(feature = "mp4-cenc")]
+const MAX_SUBSAMPLE_CLEAR_BYTES: usize = u16::MAX as usize;
+#[cfg(feature = "mp4-cenc")]
+const AVCC_LENGTH_SIZE: usize = 4;
+
+impl CencScheme {
+    fn fourcc(self) -> &'static [u8; 4] {
+        match self {
+            CencScheme::Cenc => b"cenc",
+            CencScheme::Cens => b"cens",
+            CencScheme::Cbc1 => b"cbc1",
+            CencScheme::Cbcs => b"cbcs",
+        }
     }
-    let mut g: Vec<u8> = offsets
-        .iter()
-        .flat_map(|&o| run[o..o + 16].iter().copied())
-        .collect();
-    Dec::new(&(*key).into(), &(*iv).into())
-        .decrypt_padded_mut::<NoPadding>(&mut g)
-        .expect("gathered whole blocks");
-    for (i, &o) in offsets.iter().enumerate() {
-        run[o..o + 16].copy_from_slice(&g[i * 16..i * 16 + 16]);
+}
+
+#[cfg_attr(
+    not(feature = "mp4-cenc"),
+    allow(dead_code, reason = "constructed only by the feature-gated encryptor")
+)]
+#[derive(Debug, Clone)]
+pub(crate) struct SampleEncryption {
+    pub(crate) iv: Vec<u8>,
+    pub(crate) subsamples: Option<Vec<Subsample>>,
+}
+
+impl SampleEncryption {
+    // the CencSampleAuxiliaryDataFormat bytes that saiz sizes and senc holds
+    pub(crate) fn aux_info(&self) -> Vec<u8> {
+        let mut out = self.iv.clone();
+        if let Some(subsamples) = &self.subsamples {
+            out.extend_from_slice(&(subsamples.len() as u16).to_be_bytes());
+            for subsample in subsamples {
+                out.extend_from_slice(&(subsample.clear as u16).to_be_bytes());
+                out.extend_from_slice(&subsample.protected.to_be_bytes());
+            }
+        }
+        out
+    }
+}
+
+#[cfg_attr(not(feature = "mp4-cenc"), allow(dead_code))]
+pub(crate) fn sinf_box(original_format: &[u8; 4], defaults: &CencDefaults) -> Vec<u8> {
+    let frma = mp4_box(b"frma", original_format);
+    let mut schm_payload = defaults.scheme.fourcc().to_vec();
+    schm_payload.extend_from_slice(&SCHEME_VERSION.to_be_bytes());
+    let schm = full_box(b"schm", 0, 0, &schm_payload);
+    // tenc version 0 has no pattern byte
+    let has_pattern = defaults.scheme == CencScheme::Cbcs;
+    let mut tenc = alloc::vec![0u8];
+    tenc.push(if has_pattern {
+        (defaults.crypt_byte_block << 4) | defaults.skip_byte_block
+    } else {
+        0
+    });
+    tenc.push(u8::from(defaults.is_protected));
+    tenc.push(defaults.per_sample_iv_size);
+    tenc.extend_from_slice(&defaults.kid);
+    if defaults.per_sample_iv_size == 0 {
+        tenc.push(defaults.constant_iv.len() as u8);
+        tenc.extend_from_slice(&defaults.constant_iv);
+    }
+    let tenc = full_box(b"tenc", u8::from(has_pattern), 0, &tenc);
+    let schi = mp4_box(b"schi", &tenc);
+    mp4_box(b"sinf", &[frma, schm, schi].concat())
+}
+
+#[cfg(feature = "mp4-cenc")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EncryptionScheme {
+    Cenc { next_iv: u64 },
+    Cbcs { constant_iv: [u8; 16] },
+}
+
+#[cfg(feature = "mp4-cenc")]
+#[derive(Debug)]
+pub(crate) enum ProtectedTrack {
+    Nal(SliceParameterSets),
+    WholeSample,
+}
+
+#[cfg(feature = "mp4-cenc")]
+#[derive(Debug)]
+pub(crate) enum SliceParameterSets {
+    H264 {
+        sps: Vec<crate::h264parse::H264SpsHead>,
+        pps: Vec<crate::h264parse::H264PpsHead>,
+    },
+    H265 {
+        sps: Vec<crate::h265parse::H265SliceSps>,
+        pps: Vec<crate::h265parse::H265PpsFields>,
+    },
+}
+
+// H.264 7.4.2.1.1 and H.265 7.4.3.2.1 / 7.4.3.3.1
+#[cfg(feature = "mp4-cenc")]
+const H264_MAX_SPS_ID: u32 = 31;
+#[cfg(feature = "mp4-cenc")]
+const H265_MAX_SPS_ID: u32 = 15;
+#[cfg(feature = "mp4-cenc")]
+const H265_MAX_PPS_ID: u8 = 63;
+
+// a parameter set replaces the one with its id, so the table stays as long as the id range
+#[cfg(feature = "mp4-cenc")]
+fn remember_parameter_set<T>(sets: &mut Vec<T>, set: T, id: impl Fn(&T) -> u32) {
+    let new_id = id(&set);
+    sets.retain(|kept| id(kept) != new_id);
+    sets.push(set);
+}
+
+#[cfg(feature = "mp4-cenc")]
+impl SliceParameterSets {
+    // the NAL header plus the slice header, or None for a NAL that is not a slice
+    fn clear_header_len(
+        &mut self,
+        nal: &[u8],
+        scheme: EncryptionScheme,
+    ) -> Result<Option<usize>, G2gError> {
+        use crate::annexb::strip_emulation_prevention;
+        let malformed = || G2gError::CapsMismatch;
+        match self {
+            SliceParameterSets::H264 { sps, pps } => {
+                let nal_unit_type = nal.first().ok_or_else(malformed)? & 0x1F;
+                match nal_unit_type {
+                    crate::h264parse::H264_NAL_SPS => {
+                        let rbsp = strip_emulation_prevention(&nal[1..]);
+                        let (head, _) = crate::h264parse::parse_h264_sps_head(&rbsp)
+                            .filter(|(head, _)| head.seq_parameter_set_id <= H264_MAX_SPS_ID)
+                            .ok_or_else(malformed)?;
+                        remember_parameter_set(sps, head, |set| set.seq_parameter_set_id);
+                        Ok(None)
+                    }
+                    crate::h264parse::H264_NAL_PPS => {
+                        let rbsp = strip_emulation_prevention(&nal[1..]);
+                        let (head, _) =
+                            crate::h264parse::parse_h264_pps_head(&rbsp).ok_or_else(malformed)?;
+                        remember_parameter_set(pps, head, |set| {
+                            u32::from(set.poc.pic_parameter_set_id)
+                        });
+                        Ok(None)
+                    }
+                    1 | 5 => match scheme {
+                        EncryptionScheme::Cenc { .. } => Ok(Some(1)),
+                        EncryptionScheme::Cbcs { .. } => {
+                            crate::h264parse::h264_slice_header_len(nal, sps, pps)
+                                .map(Some)
+                                .ok_or_else(malformed)
+                        }
+                    },
+                    _ => Ok(None),
+                }
+            }
+            SliceParameterSets::H265 { sps, pps } => {
+                let nal_unit_type = (nal.first().ok_or_else(malformed)? >> 1) & 0x3F;
+                let ebsp = nal.get(2..).ok_or_else(malformed)?;
+                match nal_unit_type {
+                    crate::h265parse::SPS_NUT => {
+                        let parsed = crate::h265parse::parse_h265_slice_sps(
+                            &strip_emulation_prevention(ebsp),
+                        )
+                        .filter(|set| set.sps_seq_parameter_set_id <= H265_MAX_SPS_ID)
+                        .ok_or_else(malformed)?;
+                        remember_parameter_set(sps, parsed, |set| set.sps_seq_parameter_set_id);
+                        Ok(None)
+                    }
+                    crate::h265parse::PPS_NUT => {
+                        let parsed = crate::h265parse::parse_h265_pps_fields(
+                            &strip_emulation_prevention(ebsp),
+                        )
+                        .filter(|set| set.head.poc.pps_pic_parameter_set_id <= H265_MAX_PPS_ID)
+                        .ok_or_else(malformed)?;
+                        remember_parameter_set(pps, parsed, |set| {
+                            u32::from(set.head.poc.pps_pic_parameter_set_id)
+                        });
+                        Ok(None)
+                    }
+                    // VCL types 10..=15 and 22..=31 are reserved and carry no slice
+                    0..=9 | 16..=21 => match scheme {
+                        EncryptionScheme::Cenc { .. } => Ok(Some(2)),
+                        EncryptionScheme::Cbcs { .. } => {
+                            crate::h265parse::h265_slice_header_len(nal, sps, pps)
+                                .map(Some)
+                                .ok_or_else(malformed)
+                        }
+                    },
+                    _ => Ok(None),
+                }
+            }
+        }
+    }
+}
+
+// splits a clear run past 16 bits into subsamples that protect nothing
+#[cfg(feature = "mp4-cenc")]
+fn push_subsample(subsamples: &mut Vec<Subsample>, mut clear: usize, protected: usize) {
+    while clear > MAX_SUBSAMPLE_CLEAR_BYTES {
+        subsamples.push(Subsample {
+            clear: MAX_SUBSAMPLE_CLEAR_BYTES as u32,
+            protected: 0,
+        });
+        clear -= MAX_SUBSAMPLE_CLEAR_BYTES;
+    }
+    subsamples.push(Subsample {
+        clear: clear as u32,
+        protected: protected as u32,
+    });
+}
+
+#[cfg(feature = "mp4-cenc")]
+impl ProtectedTrack {
+    fn pattern(&self, scheme: EncryptionScheme) -> (u8, u8) {
+        match (self, scheme) {
+            (ProtectedTrack::Nal(_), EncryptionScheme::Cbcs { .. }) => CBCS_VIDEO_PATTERN,
+            _ => (0, 0),
+        }
+    }
+
+    // Shaka Packager's split: length prefix, NAL header, non-VCL NALs and (cbcs) the slice header stay clear
+    fn subsamples(
+        &mut self,
+        sample: &[u8],
+        scheme: EncryptionScheme,
+    ) -> Result<Option<Vec<Subsample>>, G2gError> {
+        let ProtectedTrack::Nal(parameter_sets) = self else {
+            return Ok(None);
+        };
+        let mut subsamples = Vec::new();
+        let mut clear = 0usize;
+        let mut at = 0usize;
+        while at < sample.len() {
+            let nal_len = be32(sample, at)? as usize;
+            let nal_start = at + AVCC_LENGTH_SIZE;
+            let nal_end = nal_start
+                .checked_add(nal_len)
+                .filter(|&end| end <= sample.len())
+                .ok_or(G2gError::CapsMismatch)?;
+            let nal = &sample[nal_start..nal_end];
+            at = nal_end;
+            let Some(header_len) = parameter_sets.clear_header_len(nal, scheme)? else {
+                clear += AVCC_LENGTH_SIZE + nal_len;
+                continue;
+            };
+            let mut protected = nal_len
+                .checked_sub(header_len)
+                .ok_or(G2gError::CapsMismatch)?;
+            let mut nal_clear = AVCC_LENGTH_SIZE + header_len;
+            // cenc keeps the protected size a whole number of blocks, as Shaka does
+            if let EncryptionScheme::Cenc { .. } = scheme {
+                nal_clear += protected % 16;
+                protected -= protected % 16;
+            }
+            clear += nal_clear;
+            if protected > 0 {
+                push_subsample(&mut subsamples, clear, protected);
+                clear = 0;
+            }
+        }
+        if clear > 0 {
+            push_subsample(&mut subsamples, clear, 0);
+        }
+        Ok(Some(subsamples))
+    }
+}
+
+#[cfg(feature = "mp4-cenc")]
+pub(crate) struct CencEncryptor {
+    pub(crate) scheme: EncryptionScheme,
+    pub(crate) key: [u8; 16],
+    pub(crate) kid: [u8; 16],
+}
+
+#[cfg(feature = "mp4-cenc")]
+impl core::fmt::Debug for CencEncryptor {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("CencEncryptor")
+            .field("scheme", &self.scheme)
+            .field("kid", &self.kid)
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(feature = "mp4-cenc")]
+impl CencEncryptor {
+    pub(crate) fn track_defaults(&self, track: &ProtectedTrack) -> CencDefaults {
+        let (crypt_byte_block, skip_byte_block) = track.pattern(self.scheme);
+        let (scheme, per_sample_iv_size, constant_iv) = match self.scheme {
+            EncryptionScheme::Cenc { .. } => (CencScheme::Cenc, CENC_IV_SIZE, Vec::new()),
+            EncryptionScheme::Cbcs { constant_iv } => (CencScheme::Cbcs, 0, constant_iv.to_vec()),
+        };
+        CencDefaults {
+            scheme,
+            is_protected: true,
+            crypt_byte_block,
+            skip_byte_block,
+            per_sample_iv_size,
+            constant_iv,
+            kid: self.kid,
+        }
+    }
+
+    pub(crate) fn pssh(&self) -> Vec<u8> {
+        let mut payload = COMMON_SYSTEM_ID.to_vec();
+        payload.extend_from_slice(&1u32.to_be_bytes());
+        payload.extend_from_slice(&self.kid);
+        payload.extend_from_slice(&0u32.to_be_bytes()); // DataSize
+        full_box(b"pssh", 1, 0, &payload)
+    }
+
+    pub(crate) fn encrypt(
+        &mut self,
+        track: &mut ProtectedTrack,
+        sample: &mut [u8],
+    ) -> Result<SampleEncryption, G2gError> {
+        let subsamples = track.subsamples(sample, self.scheme)?;
+        let ranges = protected_ranges(sample.len(), subsamples.as_deref().unwrap_or_default())
+            .ok_or(G2gError::CapsMismatch)?;
+        let (crypt, skip) = track.pattern(self.scheme);
+        let iv = match &mut self.scheme {
+            EncryptionScheme::Cenc { next_iv } => {
+                let iv = next_iv.to_be_bytes();
+                // cenc counter blocks must never repeat under one key, across tracks too
+                *next_iv = next_iv.wrapping_add(1);
+                let mut counter_block = [0u8; 16];
+                counter_block[..8].copy_from_slice(&iv);
+                apply_aes128_ctr(sample, ranges, &self.key, &counter_block);
+                iv.to_vec()
+            }
+            EncryptionScheme::Cbcs { constant_iv } => {
+                for (start, end) in ranges {
+                    cbc_encrypt_blocks(
+                        &mut sample[start..end],
+                        &self.key,
+                        constant_iv,
+                        crypt,
+                        skip,
+                    );
+                }
+                Vec::new()
+            }
+        };
+        let encryption = SampleEncryption { iv, subsamples };
+        // saiz sizes each sample's aux info in 8 bits
+        if encryption.aux_info().len() > usize::from(u8::MAX) {
+            return Err(G2gError::CapsMismatch);
+        }
+        Ok(encryption)
+    }
+}
+
+#[cfg(all(test, feature = "mp4-cenc"))]
+mod tests {
+    use super::*;
+    use crate::annexb::{avcc_sample, nal_units, split_annexb};
+
+    const KEY: [u8; 16] = [0x11; 16];
+    const KID: [u8; 16] = [0x22; 16];
+    const CBCS_IV: [u8; 16] = [0x33; 16];
+
+    fn cbcs() -> EncryptionScheme {
+        EncryptionScheme::Cbcs {
+            constant_iv: CBCS_IV,
+        }
+    }
+
+    fn h264_track() -> SliceParameterSets {
+        SliceParameterSets::H264 {
+            sps: Vec::new(),
+            pps: Vec::new(),
+        }
+    }
+
+    fn h265_track() -> SliceParameterSets {
+        SliceParameterSets::H265 {
+            sps: Vec::new(),
+            pps: Vec::new(),
+        }
+    }
+
+    fn assert_slice_header_lengths(
+        fixtures: &[(&[u8], &str)],
+        new_track: fn() -> SliceParameterSets,
+    ) {
+        for (stream, expected) in fixtures {
+            let mut parameter_sets = new_track();
+            let lengths: Vec<usize> = nal_units(stream)
+                .filter_map(|nal| parameter_sets.clear_header_len(nal, cbcs()).unwrap())
+                .collect();
+            let expected: Vec<usize> = expected.lines().map(|line| line.parse().unwrap()).collect();
+            assert_eq!(lengths, expected);
+        }
+    }
+
+    // tools/slice-header-fixture.py writes the expected lengths from ffmpeg's trace_headers
+    #[test]
+    fn h264_slice_header_lengths_match_ffmpeg() {
+        assert_slice_header_lengths(
+            &[
+                (
+                    include_bytes!("../tests/fixtures/h264_640x480_bframes.h264"),
+                    include_str!(
+                        "../tests/fixtures/h264_640x480_bframes.h264.slice_header_lengths"
+                    ),
+                ),
+                (
+                    include_bytes!("../tests/fixtures/h264_bpyramid_320x240.h264"),
+                    include_str!(
+                        "../tests/fixtures/h264_bpyramid_320x240.h264.slice_header_lengths"
+                    ),
+                ),
+                (
+                    include_bytes!("../tests/fixtures/h264_reconfig_profile_640x480.h264"),
+                    include_str!(
+                        "../tests/fixtures/h264_reconfig_profile_640x480.h264.slice_header_lengths"
+                    ),
+                ),
+            ],
+            h264_track,
+        );
+    }
+
+    #[test]
+    fn h265_slice_header_lengths_match_ffmpeg() {
+        assert_slice_header_lengths(
+            &[
+                (
+                    include_bytes!("../tests/fixtures/h265_640x480_bframes.h265"),
+                    include_str!(
+                        "../tests/fixtures/h265_640x480_bframes.h265.slice_header_lengths"
+                    ),
+                ),
+                (
+                    include_bytes!("../tests/fixtures/h265_320x192_main12.hevc"),
+                    include_str!("../tests/fixtures/h265_320x192_main12.hevc.slice_header_lengths"),
+                ),
+                (
+                    include_bytes!("../tests/fixtures/h265_640x480_opengop.hevc"),
+                    include_str!(
+                        "../tests/fixtures/h265_640x480_opengop.hevc.slice_header_lengths"
+                    ),
+                ),
+            ],
+            h265_track,
+        );
+    }
+
+    #[test]
+    fn the_sinf_reads_back_as_the_track_defaults() {
+        let encryptors = [
+            CencEncryptor {
+                scheme: EncryptionScheme::Cenc { next_iv: 7 },
+                key: KEY,
+                kid: KID,
+            },
+            CencEncryptor {
+                scheme: cbcs(),
+                key: KEY,
+                kid: KID,
+            },
+        ];
+        for encryptor in &encryptors {
+            for track in [
+                ProtectedTrack::Nal(h264_track()),
+                ProtectedTrack::WholeSample,
+            ] {
+                let defaults = encryptor.track_defaults(&track);
+                let sinf = sinf_box(b"avc1", &defaults);
+                let read = parse_sinf(&sinf[8..]).unwrap();
+                assert_eq!(read.scheme, defaults.scheme);
+                assert_eq!(read.kid, KID);
+                assert_eq!(
+                    (read.crypt_byte_block, read.skip_byte_block),
+                    track.pattern(encryptor.scheme)
+                );
+                assert_eq!(read.per_sample_iv_size, defaults.per_sample_iv_size);
+                assert_eq!(read.constant_iv, defaults.constant_iv);
+            }
+        }
+    }
+
+    #[test]
+    fn video_subsamples_leave_lengths_headers_and_parameter_sets_clear() {
+        let stream = include_bytes!("../tests/fixtures/h264_640x480_bframes.h264");
+        let nals = split_annexb(stream);
+        let sample = avcc_sample(&nals);
+        let mut track = ProtectedTrack::Nal(h264_track());
+        let subsamples = track.subsamples(&sample, cbcs()).unwrap().unwrap();
+        let mut header_track = h264_track();
+        let mut protected_starts = Vec::new();
+        let mut at = 0;
+        for nal in &nals {
+            if let Some(header_len) = header_track.clear_header_len(nal, cbcs()).unwrap() {
+                protected_starts.push(at + AVCC_LENGTH_SIZE + header_len);
+            }
+            at += AVCC_LENGTH_SIZE + nal.len();
+        }
+        let mut position = 0;
+        let mut starts = Vec::new();
+        for subsample in &subsamples {
+            position += subsample.clear as usize;
+            if subsample.protected > 0 {
+                starts.push(position);
+            }
+            position += subsample.protected as usize;
+        }
+        assert_eq!(position, sample.len());
+        assert_eq!(starts, protected_starts);
+
+        let mut track = ProtectedTrack::Nal(h264_track());
+        let cenc = EncryptionScheme::Cenc { next_iv: 0 };
+        let subsamples = track.subsamples(&sample, cenc).unwrap().unwrap();
+        assert!(subsamples.iter().all(|s| s.protected % 16 == 0));
+        assert!(subsamples.iter().any(|s| s.protected > 0));
     }
 }

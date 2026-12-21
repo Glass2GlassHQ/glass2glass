@@ -39,7 +39,7 @@ use g2g_core::caps::framerate_q16_from_fraction;
 use g2g_core::{Colorimetry, PixelAspect, PropKind, PropertySpec, VideoCodec};
 
 use crate::access_unit::StartCodeRole;
-use crate::annexb::{h265_nal_type, strip_emulation_prevention, BitReader};
+use crate::annexb::{ceil_log2, h265_nal_type, strip_emulation_prevention, BitReader};
 use crate::nalparse::{NalCodec, NalParse, SpsGeometry};
 
 /// H.265 (HEVC) access-unit parser: `CompressedVideo{H265}` in and out, refining
@@ -101,7 +101,7 @@ impl NalCodec for H265Codec {
 }
 
 /// H.265 NAL unit type for a sequence parameter set (SPS_NUT).
-const SPS_NUT: u8 = 33;
+pub(crate) const SPS_NUT: u8 = 33;
 /// H.265 NAL unit types for the video and picture parameter sets.
 const VPS_NUT: u8 = 32;
 pub(crate) const PPS_NUT: u8 = 34;
@@ -1153,6 +1153,596 @@ pub(crate) fn parse_h265_short_term_rps(
         rps.num_positive_pics = num_positive_pics as u8;
     }
     Some((rps, ref_num_delta_pocs))
+}
+
+/// One long-term reference entry from a slice header (H.265 7.3.6.1), with the
+/// MSB-cycle delta already accumulated per 7.4.7.1.
+#[derive(Debug, Clone, Copy)]
+pub struct H265LtEntry {
+    /// `PocLsbLt[i]`: from the SPS table (the first `num_long_term_sps` entries)
+    /// or coded inline in the slice.
+    pub poc_lsb: u32,
+    /// `UsedByCurrPicLt[i]`: referenced by the current picture (vs kept only).
+    pub used_by_curr: bool,
+    /// `delta_poc_msb_present_flag[i]`: the entry identifies its picture by full
+    /// POC; otherwise by POC lsb alone.
+    pub has_msb_cycle: bool,
+    /// `DeltaPocMsbCycleLt[i]` (accumulated).
+    pub delta_poc_msb_cycle: u32,
+}
+
+// the SPS reference picture sets a slice header indexes into or predicts from
+#[cfg_attr(
+    not(any(feature = "vulkan-video", feature = "mp4-cenc")),
+    allow(dead_code)
+)]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct H265SpsReferenceSets<'a> {
+    pub short_term_rps: &'a [H265ShortTermRps],
+    pub long_term_ref_pics_present_flag: bool,
+    // one entry per SPS long-term candidate
+    pub lt_ref_pic_poc_lsb_sps: &'a [u32],
+    pub used_by_curr_pic_lt_sps_flag: &'a [bool],
+    pub log2_max_pic_order_cnt_lsb: u32,
+}
+
+// a slice header's short-term and long-term reference picture syntax (H.265 7.3.6.1)
+#[cfg_attr(
+    not(any(feature = "vulkan-video", feature = "mp4-cenc")),
+    allow(dead_code)
+)]
+#[derive(Debug, Clone, Default)]
+pub(crate) struct H265SliceReferences {
+    pub short_term_ref_pic_set_sps_flag: bool,
+    pub st_rps: H265ShortTermRps,
+    // NumBitsForSTRefPicSetInSlice, 0 when the set came from the SPS
+    pub num_bits_for_st_rps: u16,
+    // NumDeltaPocs[RefRpsIdx] of an inter-predicted inline set, else 0
+    pub num_delta_pocs_of_ref_rps_idx: u8,
+    pub lt: Vec<H265LtEntry>,
+}
+
+impl H265SliceReferences {
+    // NumPicTotalCurr (7-55), screen content coding's current picture reference left out
+    #[cfg_attr(not(feature = "mp4-cenc"), allow(dead_code))]
+    fn num_pic_total_curr(&self) -> u32 {
+        let rps = &self.st_rps;
+        let used_s0 = rps.used_s0[..usize::from(rps.num_negative_pics)].iter();
+        let used_s1 = rps.used_s1[..usize::from(rps.num_positive_pics)].iter();
+        let used_lt = self.lt.iter().map(|entry| &entry.used_by_curr);
+        used_s0
+            .chain(used_s1)
+            .chain(used_lt)
+            .filter(|&&used| used)
+            .count() as u32
+    }
+}
+
+// starts at short_term_ref_pic_set_sps_flag of a non-IDR slice
+#[cfg_attr(
+    not(any(feature = "vulkan-video", feature = "mp4-cenc")),
+    allow(dead_code)
+)]
+pub(crate) fn read_h265_slice_references(
+    br: &mut BitReader,
+    sps: &H265SpsReferenceSets<'_>,
+) -> Option<H265SliceReferences> {
+    let mut references = H265SliceReferences {
+        short_term_ref_pic_set_sps_flag: br.read_bit()? == 1,
+        ..H265SliceReferences::default()
+    };
+    let num_short_term_ref_pic_sets = sps.short_term_rps.len();
+    if !references.short_term_ref_pic_set_sps_flag {
+        // the driver re-parses the inline set and needs its bit length
+        let before = br.bit_pos();
+        let (parsed, ref_delta_pocs) = parse_h265_short_term_rps(
+            br,
+            num_short_term_ref_pic_sets,
+            num_short_term_ref_pic_sets,
+            sps.short_term_rps,
+        )?;
+        references.st_rps = parsed;
+        references.num_delta_pocs_of_ref_rps_idx = ref_delta_pocs;
+        references.num_bits_for_st_rps = u16::try_from(br.bit_pos() - before).ok()?;
+    } else if num_short_term_ref_pic_sets > 1 {
+        let bits = ceil_log2(num_short_term_ref_pic_sets as u32);
+        let idx = br.read_bits(bits)? as usize;
+        references.st_rps = sps.short_term_rps.get(idx)?.clone();
+    } else if num_short_term_ref_pic_sets == 1 {
+        references.st_rps = sps.short_term_rps.first()?.clone();
+    }
+    if !sps.long_term_ref_pics_present_flag {
+        return Some(references);
+    }
+    let num_long_term_ref_pics_sps = sps.lt_ref_pic_poc_lsb_sps.len() as u32;
+    let num_long_term_sps = if num_long_term_ref_pics_sps > 0 {
+        br.read_ue()?
+    } else {
+        0
+    };
+    let num_long_term_pics = br.read_ue()?;
+    let total = num_long_term_sps.checked_add(num_long_term_pics)?;
+    let st_rps = &references.st_rps;
+    let short_term = u32::from(st_rps.num_negative_pics) + u32::from(st_rps.num_positive_pics);
+    // 7.4.7.1: every reference plus the current picture fits in the DPB
+    if num_long_term_sps > num_long_term_ref_pics_sps
+        || total.checked_add(short_term)? >= H265_MAX_DPB_SIZE
+    {
+        return None;
+    }
+    let mut prev_cycle = 0u32;
+    for i in 0..total {
+        let (poc_lsb, used_by_curr) = if i < num_long_term_sps {
+            // An index into the SPS long-term table.
+            let idx = if num_long_term_ref_pics_sps > 1 {
+                br.read_bits(ceil_log2(num_long_term_ref_pics_sps))? as usize
+            } else {
+                0
+            };
+            (
+                *sps.lt_ref_pic_poc_lsb_sps.get(idx)?,
+                *sps.used_by_curr_pic_lt_sps_flag.get(idx)?,
+            )
+        } else {
+            let lsb = br.read_bits(sps.log2_max_pic_order_cnt_lsb)?;
+            (lsb, br.read_bit()? == 1)
+        };
+        let has_msb_cycle = br.read_bit()? == 1;
+        let mut cycle = if has_msb_cycle { br.read_ue()? } else { 0 };
+        // 7.4.7.1: the MSB cycle is delta-coded against the previous
+        // entry, except at i == 0 and at the first slice-coded entry.
+        if i != 0 && i != num_long_term_sps {
+            cycle = cycle.checked_add(prev_cycle)?;
+        }
+        prev_cycle = cycle;
+        references.lt.push(H265LtEntry {
+            poc_lsb,
+            used_by_curr,
+            has_msb_cycle,
+            delta_poc_msb_cycle: cycle,
+        });
+    }
+    Some(references)
+}
+
+// Table A-8 at level 6.2
+pub const H265_MAX_TILE_COLUMNS: usize = 20;
+pub const H265_MAX_TILE_ROWS: usize = 22;
+
+// the H.265 PPS (7.3.2.3.1) as coded, through the range extension's chroma_qp_offset_list_enabled_flag
+#[cfg_attr(not(feature = "vulkan-video"), allow(dead_code))]
+#[derive(Debug, Clone)]
+pub(crate) struct H265PpsFields {
+    pub head: H265PpsHead,
+    pub num_tile_columns_minus1: u8,
+    pub num_tile_rows_minus1: u8,
+    pub uniform_spacing_flag: bool,
+    pub column_width_minus1: Vec<u16>,
+    pub row_height_minus1: Vec<u16>,
+    pub loop_filter_across_tiles_enabled_flag: bool,
+    pub pps_loop_filter_across_slices_enabled_flag: bool,
+    pub deblocking_filter_control_present_flag: bool,
+    pub deblocking_filter_override_enabled_flag: bool,
+    pub pps_deblocking_filter_disabled_flag: bool,
+    pub pps_beta_offset_div2: i8,
+    pub pps_tc_offset_div2: i8,
+    // replaces the SPS lists when present
+    pub scaling_lists: Option<H265ScalingLists>,
+    pub lists_modification_present_flag: bool,
+    pub log2_parallel_merge_level_minus2: u8,
+    pub slice_segment_header_extension_present_flag: bool,
+    pub pps_range_extension_flag: bool,
+    pub chroma_qp_offset_list_enabled_flag: bool,
+    pub pps_scc_extension_flag: bool,
+}
+
+#[cfg_attr(
+    not(any(feature = "vulkan-video", feature = "mp4-cenc")),
+    allow(dead_code)
+)]
+pub(crate) fn parse_h265_pps_fields(rbsp: &[u8]) -> Option<H265PpsFields> {
+    let (head, mut br) = parse_h265_pps_head(rbsp)?;
+    let mut num_tile_columns_minus1 = 0u8;
+    let mut num_tile_rows_minus1 = 0u8;
+    let mut uniform_spacing_flag = true;
+    let mut column_width_minus1 = Vec::new();
+    let mut row_height_minus1 = Vec::new();
+    let mut loop_filter_across_tiles_enabled_flag = true;
+    if head.tiles_enabled_flag == 1 {
+        let columns_minus1 = br.read_ue()? as usize;
+        let rows_minus1 = br.read_ue()? as usize;
+        if columns_minus1 >= H265_MAX_TILE_COLUMNS || rows_minus1 >= H265_MAX_TILE_ROWS {
+            return None;
+        }
+        num_tile_columns_minus1 = columns_minus1 as u8;
+        num_tile_rows_minus1 = rows_minus1 as u8;
+        uniform_spacing_flag = br.read_bit()? == 1;
+        if !uniform_spacing_flag {
+            for _ in 0..columns_minus1 {
+                column_width_minus1.push(u16::try_from(br.read_ue()?).ok()?);
+            }
+            for _ in 0..rows_minus1 {
+                row_height_minus1.push(u16::try_from(br.read_ue()?).ok()?);
+            }
+        }
+        loop_filter_across_tiles_enabled_flag = br.read_bit()? == 1;
+    }
+    let pps_loop_filter_across_slices_enabled_flag = br.read_bit()? == 1;
+    let deblocking_filter_control_present_flag = br.read_bit()? == 1;
+    let mut deblocking_filter_override_enabled_flag = false;
+    let mut pps_deblocking_filter_disabled_flag = false;
+    let mut pps_beta_offset_div2 = 0i8;
+    let mut pps_tc_offset_div2 = 0i8;
+    if deblocking_filter_control_present_flag {
+        deblocking_filter_override_enabled_flag = br.read_bit()? == 1;
+        pps_deblocking_filter_disabled_flag = br.read_bit()? == 1;
+        if !pps_deblocking_filter_disabled_flag {
+            pps_beta_offset_div2 = br.read_se()? as i8;
+            pps_tc_offset_div2 = br.read_se()? as i8;
+        }
+    }
+    let pps_scaling_list_data_present_flag = br.read_bit()? == 1;
+    let scaling_lists = if pps_scaling_list_data_present_flag {
+        Some(read_scaling_list_data(&mut br)?)
+    } else {
+        None
+    };
+    let lists_modification_present_flag = br.read_bit()? == 1;
+    let log2_parallel_merge_level_minus2 = br.read_ue()? as u8;
+    let slice_segment_header_extension_present_flag = br.read_bit()? == 1;
+    let mut pps_range_extension_flag = false;
+    let mut chroma_qp_offset_list_enabled_flag = false;
+    let mut pps_scc_extension_flag = false;
+    // pps_extension_present_flag
+    if br.read_bit()? == 1 {
+        pps_range_extension_flag = br.read_bit()? == 1;
+        br.read_bit()?; // pps_multilayer_extension_flag
+        br.read_bit()?; // pps_3d_extension_flag
+        pps_scc_extension_flag = br.read_bit()? == 1;
+        br.read_bits(4)?; // pps_extension_4bits
+        if pps_range_extension_flag {
+            if head.transform_skip_enabled_flag == 1 {
+                br.read_ue()?; // log2_max_transform_skip_block_size_minus2
+            }
+            br.read_bit()?; // cross_component_prediction_enabled_flag
+            chroma_qp_offset_list_enabled_flag = br.read_bit()? == 1;
+        }
+    }
+    Some(H265PpsFields {
+        head,
+        num_tile_columns_minus1,
+        num_tile_rows_minus1,
+        uniform_spacing_flag,
+        column_width_minus1,
+        row_height_minus1,
+        loop_filter_across_tiles_enabled_flag,
+        pps_loop_filter_across_slices_enabled_flag,
+        deblocking_filter_control_present_flag,
+        deblocking_filter_override_enabled_flag,
+        pps_deblocking_filter_disabled_flag,
+        pps_beta_offset_div2,
+        pps_tc_offset_div2,
+        scaling_lists,
+        lists_modification_present_flag,
+        log2_parallel_merge_level_minus2,
+        slice_segment_header_extension_present_flag,
+        pps_range_extension_flag,
+        chroma_qp_offset_list_enabled_flag,
+        pps_scc_extension_flag,
+    })
+}
+
+// starts at vui_parameters_present_flag and ends after the extension flags
+#[cfg_attr(
+    not(any(feature = "vulkan-video", feature = "mp4-cenc")),
+    allow(dead_code)
+)]
+pub(crate) fn read_h265_sps_vui_and_extensions(
+    br: &mut BitReader,
+    sps_max_sub_layers_minus1: u32,
+) -> Option<(Option<crate::vui::VideoSignalType>, H265SpsExtensions)> {
+    let mut signal_type = None;
+    if br.read_bit()? == 1 {
+        signal_type = crate::vui::read_vui_head(br)?.signal_type;
+        skip_h265_vui_tail(br, sps_max_sub_layers_minus1)?;
+    }
+    Some((signal_type, read_h265_sps_extensions(br)?))
+}
+
+// H.265 7.4.3.2.1 limits CtbLog2SizeY to 4..=6
+const H265_MAX_CTB_LOG2_SIZE: u32 = 6;
+
+// the H.265 SPS fields a slice segment header is sized by
+#[cfg_attr(not(feature = "mp4-cenc"), allow(dead_code))]
+#[derive(Debug, Clone)]
+pub(crate) struct H265SliceSps {
+    pub sps_seq_parameter_set_id: u32,
+    pub separate_colour_plane_flag: bool,
+    pub chroma_array_type: u32,
+    pub pic_size_in_ctbs_y: u32,
+    pub log2_max_pic_order_cnt_lsb: u32,
+    pub short_term_rps: Vec<H265ShortTermRps>,
+    pub long_term_ref_pics_present_flag: bool,
+    pub lt_ref_pic_poc_lsb_sps: Vec<u32>,
+    pub used_by_curr_pic_lt_sps_flag: Vec<bool>,
+    pub sps_temporal_mvp_enabled_flag: bool,
+    pub sample_adaptive_offset_enabled_flag: bool,
+}
+
+// screen content coding adds slice header syntax that h265_slice_header_len does not read
+#[cfg_attr(not(feature = "mp4-cenc"), allow(dead_code))]
+pub(crate) fn parse_h265_slice_sps(rbsp: &[u8]) -> Option<H265SliceSps> {
+    let (head, mut br) = parse_h265_sps_head(rbsp)?;
+    let sps_max_sub_layers_minus1 = u32::from(head.sps_max_sub_layers_minus1);
+    let mut middle = H265SpsMiddle::default();
+    read_h265_sps_middle(&mut br, sps_max_sub_layers_minus1, &mut middle)?;
+    let (_, extensions) = read_h265_sps_vui_and_extensions(&mut br, sps_max_sub_layers_minus1)?;
+    if extensions.screen_content_coding {
+        return None;
+    }
+    let ctb_log2_size = middle
+        .log2_min_luma_coding_block_size_minus3
+        .checked_add(3)?
+        .checked_add(middle.log2_diff_max_min_luma_coding_block_size)?;
+    if ctb_log2_size > H265_MAX_CTB_LOG2_SIZE {
+        return None;
+    }
+    let ctb_size = 1u32 << ctb_log2_size;
+    let pic_size_in_ctbs_y = head
+        .pic_width_in_luma_samples
+        .div_ceil(ctb_size)
+        .checked_mul(head.pic_height_in_luma_samples.div_ceil(ctb_size))?;
+    let num_long_term_ref_pics_sps = middle.num_long_term_ref_pics_sps as usize;
+    Some(H265SliceSps {
+        sps_seq_parameter_set_id: head.sps_seq_parameter_set_id,
+        separate_colour_plane_flag: head.separate_colour_plane_flag,
+        chroma_array_type: if head.separate_colour_plane_flag {
+            0
+        } else {
+            head.chroma_format_idc
+        },
+        pic_size_in_ctbs_y,
+        log2_max_pic_order_cnt_lsb: middle.log2_max_pic_order_cnt_lsb_minus4? + 4,
+        short_term_rps: middle.short_term_rps,
+        long_term_ref_pics_present_flag: middle.long_term_ref_pics_present_flag,
+        lt_ref_pic_poc_lsb_sps: middle
+            .lt_ref_pic_poc_lsb_sps
+            .get(..num_long_term_ref_pics_sps)?
+            .to_vec(),
+        used_by_curr_pic_lt_sps_flag: middle
+            .used_by_curr_pic_lt_sps_flag
+            .get(..num_long_term_ref_pics_sps)?
+            .to_vec(),
+        sps_temporal_mvp_enabled_flag: middle.sps_temporal_mvp_enabled_flag,
+        sample_adaptive_offset_enabled_flag: middle.sample_adaptive_offset_enabled_flag,
+    })
+}
+
+// H.265 7.4.7.1
+const H265_MAX_NUM_REF_IDX_ACTIVE_MINUS1: u32 = 14;
+// H.265 7.4.7.1
+const H265_MAX_SLICE_SEGMENT_HEADER_EXTENSION_LENGTH: u32 = 256;
+const H265_SLICE_TYPE_B: u32 = 0;
+const H265_SLICE_TYPE_P: u32 = 1;
+
+// the escaped length of the whole slice segment header, NAL header included
+#[cfg_attr(not(feature = "mp4-cenc"), allow(dead_code))]
+pub(crate) fn h265_slice_header_len(
+    nal: &[u8],
+    sps: &[H265SliceSps],
+    pps: &[H265PpsFields],
+) -> Option<usize> {
+    let nal_unit_type = (nal.first()? >> 1) & 0x3F;
+    let is_irap = (16..=23).contains(&nal_unit_type);
+    let is_idr = nal_unit_type == 19 || nal_unit_type == 20;
+    let mut br = BitReader::skipping_emulation_prevention(nal.get(2..)?);
+    let first_slice_segment_in_pic_flag = br.read_bit()? == 1;
+    if is_irap {
+        br.read_bit()?; // no_output_of_prior_pics_flag
+    }
+    let slice_pic_parameter_set_id = br.read_ue()?;
+    let pps = pps.iter().find(|pps| {
+        u32::from(pps.head.poc.pps_pic_parameter_set_id) == slice_pic_parameter_set_id
+    })?;
+    let sps = sps
+        .iter()
+        .find(|sps| sps.sps_seq_parameter_set_id == pps.head.pps_seq_parameter_set_id)?;
+    if pps.pps_scc_extension_flag {
+        return None;
+    }
+    let mut dependent_slice_segment_flag = false;
+    if !first_slice_segment_in_pic_flag {
+        if pps.head.dependent_slice_segments_enabled_flag == 1 {
+            dependent_slice_segment_flag = br.read_bit()? == 1;
+        }
+        br.read_bits(ceil_log2(sps.pic_size_in_ctbs_y))?; // slice_segment_address
+    }
+    if !dependent_slice_segment_flag {
+        read_h265_independent_slice_fields(&mut br, sps, pps, is_idr)?;
+    }
+    if pps.head.tiles_enabled_flag == 1 || pps.head.entropy_coding_sync_enabled_flag == 1 {
+        let num_entry_point_offsets = br.read_ue()?;
+        if num_entry_point_offsets > 0 {
+            let offset_len = br.read_ue()?.checked_add(1).filter(|&len| len <= 32)?;
+            for _ in 0..num_entry_point_offsets {
+                br.read_bits(offset_len)?; // entry_point_offset_minus1
+            }
+        }
+    }
+    if pps.slice_segment_header_extension_present_flag {
+        let extension_length = br
+            .read_ue()
+            .filter(|&len| len <= H265_MAX_SLICE_SEGMENT_HEADER_EXTENSION_LENGTH)?;
+        br.skip_bits(extension_length as usize * 8)?;
+    }
+    // byte_alignment() is a one bit then zeros to the end of that byte
+    if br.read_bit()? != 1 {
+        return None;
+    }
+    Some(2 + br.bytes_read())
+}
+
+// the slice segment header fields from slice_reserved_flag through slice_loop_filter_across_slices_enabled_flag
+#[cfg_attr(not(feature = "mp4-cenc"), allow(dead_code))]
+fn read_h265_independent_slice_fields(
+    br: &mut BitReader,
+    sps: &H265SliceSps,
+    pps: &H265PpsFields,
+    is_idr: bool,
+) -> Option<()> {
+    let poc_context = crate::poc::H265PocContext {
+        log2_max_pic_order_cnt_lsb: sps.log2_max_pic_order_cnt_lsb,
+        separate_colour_plane_flag: sps.separate_colour_plane_flag,
+    };
+    let slice_type =
+        crate::poc::read_h265_slice_type_fields(br, &pps.head.poc, &poc_context, is_idr)?
+            .slice_type;
+    let mut references = H265SliceReferences::default();
+    let mut slice_temporal_mvp_enabled_flag = false;
+    if !is_idr {
+        let reference_sets = H265SpsReferenceSets {
+            short_term_rps: &sps.short_term_rps,
+            long_term_ref_pics_present_flag: sps.long_term_ref_pics_present_flag,
+            lt_ref_pic_poc_lsb_sps: &sps.lt_ref_pic_poc_lsb_sps,
+            used_by_curr_pic_lt_sps_flag: &sps.used_by_curr_pic_lt_sps_flag,
+            log2_max_pic_order_cnt_lsb: sps.log2_max_pic_order_cnt_lsb,
+        };
+        references = read_h265_slice_references(br, &reference_sets)?;
+        slice_temporal_mvp_enabled_flag = sps.sps_temporal_mvp_enabled_flag && br.read_bit()? == 1;
+    }
+    let mut slice_sao_luma_flag = false;
+    let mut slice_sao_chroma_flag = false;
+    if sps.sample_adaptive_offset_enabled_flag {
+        slice_sao_luma_flag = br.read_bit()? == 1;
+        slice_sao_chroma_flag = sps.chroma_array_type != 0 && br.read_bit()? == 1;
+    }
+    let is_b = slice_type == H265_SLICE_TYPE_B;
+    if is_b || slice_type == H265_SLICE_TYPE_P {
+        let mut num_ref_idx_l0_active_minus1 =
+            u32::from(pps.head.num_ref_idx_l0_default_active_minus1);
+        let mut num_ref_idx_l1_active_minus1 =
+            u32::from(pps.head.num_ref_idx_l1_default_active_minus1);
+        // num_ref_idx_active_override_flag
+        if br.read_bit()? == 1 {
+            num_ref_idx_l0_active_minus1 = br.read_ue()?;
+            if is_b {
+                num_ref_idx_l1_active_minus1 = br.read_ue()?;
+            }
+        }
+        if num_ref_idx_l0_active_minus1 > H265_MAX_NUM_REF_IDX_ACTIVE_MINUS1
+            || num_ref_idx_l1_active_minus1 > H265_MAX_NUM_REF_IDX_ACTIVE_MINUS1
+        {
+            return None;
+        }
+        let active_minus1 = [num_ref_idx_l0_active_minus1, num_ref_idx_l1_active_minus1];
+        let lists = if is_b {
+            &active_minus1[..]
+        } else {
+            &active_minus1[..1]
+        };
+        let num_pic_total_curr = references.num_pic_total_curr();
+        if pps.lists_modification_present_flag && num_pic_total_curr > 1 {
+            let list_entry_bits = ceil_log2(num_pic_total_curr);
+            for &list_minus1 in lists {
+                // ref_pic_list_modification_flag_lX
+                if br.read_bit()? == 1 {
+                    for _ in 0..=list_minus1 {
+                        br.read_bits(list_entry_bits)?; // list_entry_lX
+                    }
+                }
+            }
+        }
+        if is_b {
+            br.read_bit()?; // mvd_l1_zero_flag
+        }
+        if pps.head.cabac_init_present_flag == 1 {
+            br.read_bit()?; // cabac_init_flag
+        }
+        if slice_temporal_mvp_enabled_flag {
+            let collocated_from_l0_flag = !is_b || br.read_bit()? == 1;
+            let collocated_list_minus1 = if collocated_from_l0_flag {
+                num_ref_idx_l0_active_minus1
+            } else {
+                num_ref_idx_l1_active_minus1
+            };
+            if collocated_list_minus1 > 0 {
+                br.read_ue()?; // collocated_ref_idx
+            }
+        }
+        let weighted = if is_b {
+            pps.head.weighted_bipred_flag == 1
+        } else {
+            pps.head.weighted_pred_flag == 1
+        };
+        if weighted {
+            skip_h265_pred_weight_table(br, sps.chroma_array_type, lists)?;
+        }
+        br.read_ue()?; // five_minus_max_num_merge_cand
+    }
+    br.read_se()?; // slice_qp_delta
+    if pps.head.pps_slice_chroma_qp_offsets_present_flag == 1 {
+        br.read_se()?; // slice_cb_qp_offset
+        br.read_se()?; // slice_cr_qp_offset
+    }
+    if pps.chroma_qp_offset_list_enabled_flag {
+        br.read_bit()?; // cu_chroma_qp_offset_enabled_flag
+    }
+    let deblocking_filter_override_flag =
+        pps.deblocking_filter_override_enabled_flag && br.read_bit()? == 1;
+    let mut slice_deblocking_filter_disabled_flag = pps.pps_deblocking_filter_disabled_flag;
+    if deblocking_filter_override_flag {
+        slice_deblocking_filter_disabled_flag = br.read_bit()? == 1;
+        if !slice_deblocking_filter_disabled_flag {
+            br.read_se()?; // slice_beta_offset_div2
+            br.read_se()?; // slice_tc_offset_div2
+        }
+    }
+    let filters_slice_edges =
+        slice_sao_luma_flag || slice_sao_chroma_flag || !slice_deblocking_filter_disabled_flag;
+    if pps.pps_loop_filter_across_slices_enabled_flag && filters_slice_edges {
+        br.read_bit()?; // slice_loop_filter_across_slices_enabled_flag
+    }
+    Some(())
+}
+
+// pred_weight_table() (H.265 7.3.6.3), one entry of `lists` per reference list
+#[cfg_attr(not(feature = "mp4-cenc"), allow(dead_code))]
+fn skip_h265_pred_weight_table(
+    br: &mut BitReader,
+    chroma_array_type: u32,
+    lists: &[u32],
+) -> Option<()> {
+    br.read_ue()?; // luma_log2_weight_denom
+    if chroma_array_type != 0 {
+        br.read_se()?; // delta_chroma_log2_weight_denom
+    }
+    for &list_minus1 in lists {
+        let count = list_minus1 as usize + 1;
+        // without screen content coding no reference has the current picture's order count, so every flag is coded
+        let mut luma_weight_flags = [false; H265_MAX_NUM_REF_IDX_ACTIVE_MINUS1 as usize + 1];
+        let mut chroma_weight_flags = luma_weight_flags;
+        for flag in &mut luma_weight_flags[..count] {
+            *flag = br.read_bit()? == 1;
+        }
+        if chroma_array_type != 0 {
+            for flag in &mut chroma_weight_flags[..count] {
+                *flag = br.read_bit()? == 1;
+            }
+        }
+        for (luma, chroma) in luma_weight_flags[..count].iter().zip(&chroma_weight_flags) {
+            if *luma {
+                br.read_se()?; // delta_luma_weight
+                br.read_se()?; // luma_offset
+            }
+            if *chroma {
+                for _ in 0..2 {
+                    br.read_se()?; // delta_chroma_weight
+                    br.read_se()?; // delta_chroma_offset
+                }
+            }
+        }
+    }
+    Some(())
 }
 
 /// Fuzzing entry: walk an H.265 access unit for the SPS and parse its geometry

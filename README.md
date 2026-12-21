@@ -78,6 +78,18 @@ g2g-launch 'filesrc location=clip.mp4 ! qtdemux name=d
   dashsink name=s mpd-root-path=out target-duration=4'
 ```
 
+**Encrypt an MP4 with Common Encryption**
+
+The build needs the `mp4-cenc` feature. Players decrypt it with the same key, for example `ffmpeg -decryption_key <key> -i clip-cbcs.mp4`.
+
+```sh
+g2g-launch 'filesrc location=clip.mp4 ! qtdemux name=d
+  d.video_0 ! h264parse ! m.video_0
+  d.audio_0 ! aacparse ! m.audio_0
+  mp4mux name=m encryption-scheme=cbcs encryption-key=<32 hex digits> encryption-kid=<32 hex digits>
+  ! filesink location=clip-cbcs.mp4'
+```
+
 ### Detect objects with ONNX Runtime
 
 Run from a checkout with `clip.mp4` and a YOLOv8 or YOLO11 detection export

@@ -819,7 +819,7 @@ hls = ["http-src", "dep:aes", "dep:cbc", "dep:ctr"]
 # MPEG-CENC decryption for the multi-track MP4 demuxer (Mp4DemuxN): decrypt
 # clear-key encrypted fragmented MP4 with an app-supplied key. Shares the cipher
 # primitives with `hls`; standalone so a plain MP4 build need not pull HLS.
-mp4-cenc = ["std", "dep:aes", "dep:cbc", "dep:ctr"]
+mp4-cenc = ["std", "dep:aes", "dep:cbc", "dep:ctr", "dep:getrandom"]
 # DASH source (DashSrc): parses an MPD manifest (roxmltree), selects a
 # Representation (simple ABR), and streams its fMP4 init + media segments as a
 # `Caps::ByteStream{IsoBmff}` for `fmp4demux`. Builds on the http-src fetch layer,

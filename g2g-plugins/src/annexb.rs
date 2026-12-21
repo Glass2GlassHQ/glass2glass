@@ -906,6 +906,11 @@ impl<'a> BitReader<'a> {
         self.bit_pos
     }
 
+    // escaped bytes, so emulation prevention bytes count, and a partly read byte counts whole
+    pub(crate) fn bytes_read(&self) -> usize {
+        self.next_byte
+    }
+
     /// Advance past `n` bits without decoding them (e.g. H.265's fixed-size
     /// `profile_tier_level`). `None` if that would run past the end.
     pub(crate) fn skip_bits(&mut self, n: usize) -> Option<()> {
@@ -964,6 +969,15 @@ impl<'a> BitReader<'a> {
         } else {
             -((ue >> 1) as i32)
         })
+    }
+}
+
+/// `Ceil(Log2(n))`, the bit width of an index into `n` values (n >= 1).
+pub(crate) fn ceil_log2(n: u32) -> u32 {
+    if n <= 1 {
+        0
+    } else {
+        32 - (n - 1).leading_zeros()
     }
 }
 

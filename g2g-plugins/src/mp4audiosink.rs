@@ -196,6 +196,7 @@ impl AsyncElement for Mp4AudioSink {
                         AAC_FRAME_SAMPLES
                     };
                     let sample = FragmentSample {
+                        encryption: None,
                         bytes: au,
                         duration,
                         is_sync: true,

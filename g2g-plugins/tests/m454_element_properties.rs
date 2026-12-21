@@ -94,7 +94,10 @@ fn dashsink_mpd_and_segment_properties() {
         ("dynamic", PropValue::Bool(true)),
         ("minimum-update-period", PropValue::Uint(2000)),
         ("suggested-presentation-delay", PropValue::Uint(3000)),
-        ("utc-timing-url", PropValue::Str("https://time.example/".into())),
+        (
+            "utc-timing-url",
+            PropValue::Str("https://time.example/".into()),
+        ),
         ("max-files", PropValue::Uint(5)),
     ] {
         e.set_property(name, value.clone()).unwrap();
@@ -5301,4 +5304,31 @@ fn livekitdatasrc_properties() {
         .is_ok(),
         "a launch line setting the data knobs parses"
     );
+}
+
+#[cfg(feature = "mp4-cenc")]
+#[test]
+fn mp4mux_encryption_properties() {
+    use g2g_core::MultiInputElement;
+    use g2g_plugins::mp4muxn::Mp4MuxN;
+    let mut e = Mp4MuxN::new(1);
+    let specs = e.properties();
+    let scheme_default = PropValue::Str("none".into());
+    assert_eq!(declared_default(specs, "encryption-scheme"), scheme_default);
+    assert_eq!(e.get_property("encryption-scheme"), Some(scheme_default));
+    assert!(declares(specs, "encryption-key"));
+    e.set_property(
+        "encryption-key",
+        PropValue::Str("00112233445566778899aabbccddeeff".into()),
+    )
+    .unwrap();
+    for (name, value) in [
+        ("encryption-scheme", "cbcs"),
+        ("encryption-kid", "102132435465768798a9bacbdcedfe0f"),
+        ("encryption-iv", "0123456789abcdef0123456789abcdef"),
+    ] {
+        let value = PropValue::Str(value.into());
+        e.set_property(name, value.clone()).unwrap();
+        assert_eq!(e.get_property(name), Some(value), "{name}");
+    }
 }

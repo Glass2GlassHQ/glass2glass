@@ -303,7 +303,7 @@ pub fn parse_h264_slice_marking(
 
 /// Read past `redundant_pic_cnt` .. `pred_weight_table()`, leaving `br` at
 /// `dec_ref_pic_marking()` (H.264 7.3.3).
-fn skip_to_ref_pic_marking(
+pub(crate) fn skip_to_ref_pic_marking(
     br: &mut BitReader<'_>,
     slice: &H264SlicePoc,
     pps: &H264PpsRefMarking,
@@ -398,7 +398,7 @@ fn read_weight_list(
 
 /// `dec_ref_pic_marking()` (H.264 7.3.3.3). A non-reference picture codes none,
 /// which reads as the default marking.
-fn read_dec_ref_pic_marking(
+pub(crate) fn read_dec_ref_pic_marking(
     br: &mut BitReader<'_>,
     slice: &H264SlicePoc,
 ) -> Option<H264RefPicMarking> {
@@ -793,20 +793,11 @@ pub(crate) fn parse_h265_slice_poc_bits(
     })?;
     // dependent_slice_segment_flag / slice_segment_address only appear on a
     // segment that is not the picture's first, which returned above.
-    for _ in 0..active.num_extra_slice_header_bits {
-        br.read_bit()?; // slice_reserved_flag[i]
-    }
-    let slice_type = br.read_ue()?;
-    let pic_output_flag = !active.output_flag_present_flag || br.read_bit()? == 1;
-    if sps.separate_colour_plane_flag {
-        br.read_bits(2)?; // colour_plane_id
-    }
-    // An IDR resets the count, so it codes no lsb.
-    let slice_pic_order_cnt_lsb = if is_idr {
-        0
-    } else {
-        br.read_bits(sps.log2_max_pic_order_cnt_lsb)?
-    };
+    let H265SliceTypeFields {
+        slice_type,
+        pic_output_flag,
+        slice_pic_order_cnt_lsb,
+    } = read_h265_slice_type_fields(br, &active, sps, is_idr)?;
 
     Some(H265SlicePoc {
         first_slice_segment_in_pic_flag: true,
@@ -819,6 +810,40 @@ pub(crate) fn parse_h265_slice_poc_bits(
         temporal_id,
         no_output_of_prior_pics_flag,
         pic_output_flag,
+    })
+}
+
+// slice_reserved_flag through slice_pic_order_cnt_lsb, which every independent slice segment codes
+pub(crate) struct H265SliceTypeFields {
+    pub slice_type: u32,
+    pub pic_output_flag: bool,
+    pub slice_pic_order_cnt_lsb: u32,
+}
+
+pub(crate) fn read_h265_slice_type_fields(
+    br: &mut BitReader<'_>,
+    pps: &H265PpsPoc,
+    sps: &H265PocContext,
+    is_idr: bool,
+) -> Option<H265SliceTypeFields> {
+    for _ in 0..pps.num_extra_slice_header_bits {
+        br.read_bit()?; // slice_reserved_flag[i]
+    }
+    let slice_type = br.read_ue()?;
+    let pic_output_flag = !pps.output_flag_present_flag || br.read_bit()? == 1;
+    if sps.separate_colour_plane_flag {
+        br.read_bits(2)?; // colour_plane_id
+    }
+    // An IDR resets the count, so it codes no lsb.
+    let slice_pic_order_cnt_lsb = if is_idr {
+        0
+    } else {
+        br.read_bits(sps.log2_max_pic_order_cnt_lsb)?
+    };
+    Some(H265SliceTypeFields {
+        slice_type,
+        pic_output_flag,
+        slice_pic_order_cnt_lsb,
     })
 }
 

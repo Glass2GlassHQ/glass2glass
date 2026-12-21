@@ -23,7 +23,9 @@
 use g2g_core::{PropKind, PropertySpec, VideoCodec};
 
 use crate::access_unit::StartCodeRole;
-use crate::annexb::{h264_nal_type, nal_units_any, strip_emulation_prevention, BitReader};
+use crate::annexb::{
+    ceil_log2, h264_nal_type, nal_units_any, strip_emulation_prevention, BitReader,
+};
 use crate::nalparse::{NalCodec, NalParse, SpsGeometry};
 use crate::vui::{read_h264_vui_tail, read_vui_head, H264VuiTail, VideoSignalType, VuiHead};
 
@@ -651,32 +653,103 @@ pub fn parse_h264_pps(rbsp: &[u8]) -> Result<H264Pps, H264StreamRefused> {
     parse_h264_pps_fields(rbsp).ok_or(MALFORMED_PPS)?
 }
 
-/// The bit walk of [`parse_h264_pps`]: `None` when the RBSP is truncated, an
-/// inner error when it parses but uses a refused feature.
-fn parse_h264_pps_fields(rbsp: &[u8]) -> Option<Result<H264Pps, H264StreamRefused>> {
+// H.264 7.4.2.2 and A.2: at most eight slice groups
+const H264_MAX_SLICE_GROUPS_MINUS1: u32 = 7;
+
+// the H.264 PPS fields up to redundant_pic_cnt_present_flag (7.3.2.2), as coded
+#[cfg_attr(not(feature = "mp4-cenc"), allow(dead_code))]
+#[derive(Debug, Clone)]
+pub(crate) struct H264PpsHead {
+    pub poc: crate::poc::H264PpsPoc,
+    pub seq_parameter_set_id: u32,
+    pub entropy_coding_mode_flag: bool,
+    pub num_slice_groups_minus1: u32,
+    pub slice_group_map_type: u32,
+    pub slice_group_change_rate_minus1: u32,
+    pub num_ref_idx_l0_default_active_minus1: u32,
+    pub num_ref_idx_l1_default_active_minus1: u32,
+    pub weighted_pred_flag: bool,
+    pub weighted_bipred_idc: u8,
+    pub pic_init_qp_minus26: i32,
+    pub pic_init_qs_minus26: i32,
+    pub chroma_qp_index_offset: i32,
+    pub deblocking_filter_control_present_flag: bool,
+    pub constrained_intra_pred_flag: bool,
+    pub redundant_pic_cnt_present_flag: bool,
+}
+
+// takes the RBSP after the NAL header and returns the reader at transform_8x8_mode_flag
+pub(crate) fn parse_h264_pps_head(rbsp: &[u8]) -> Option<(H264PpsHead, BitReader<'_>)> {
     let mut br = BitReader::new(rbsp);
     let (poc, seq_parameter_set_id, entropy_coding_mode_flag, num_slice_groups_minus1) =
         crate::poc::parse_h264_pps_poc_bits(&mut br)?;
-    // the Std PPS has no slice group map
+    if num_slice_groups_minus1 > H264_MAX_SLICE_GROUPS_MINUS1 {
+        return None;
+    }
+    let mut slice_group_map_type = 0;
+    let mut slice_group_change_rate_minus1 = 0;
+    if num_slice_groups_minus1 > 0 {
+        slice_group_map_type = br.read_ue()?;
+        match slice_group_map_type {
+            0 => {
+                for _ in 0..=num_slice_groups_minus1 {
+                    br.read_ue()?; // run_length_minus1
+                }
+            }
+            2 => {
+                for _ in 0..num_slice_groups_minus1 {
+                    br.read_ue()?; // top_left
+                    br.read_ue()?; // bottom_right
+                }
+            }
+            3..=5 => {
+                br.read_bit()?; // slice_group_change_direction_flag
+                slice_group_change_rate_minus1 = br.read_ue()?;
+            }
+            6 => {
+                let pic_size_in_map_units_minus1 = br.read_ue()?;
+                let id_bits = ceil_log2(num_slice_groups_minus1 + 1);
+                for _ in 0..=pic_size_in_map_units_minus1 {
+                    br.read_bits(id_bits)?; // slice_group_id
+                }
+            }
+            _ => {}
+        }
+    }
+    let head = H264PpsHead {
+        poc,
+        seq_parameter_set_id,
+        entropy_coding_mode_flag: entropy_coding_mode_flag == 1,
+        num_slice_groups_minus1,
+        slice_group_map_type,
+        slice_group_change_rate_minus1,
+        num_ref_idx_l0_default_active_minus1: br.read_ue()?,
+        num_ref_idx_l1_default_active_minus1: br.read_ue()?,
+        weighted_pred_flag: br.read_bit()? == 1,
+        weighted_bipred_idc: br.read_bits(2)? as u8,
+        pic_init_qp_minus26: br.read_se()?,
+        pic_init_qs_minus26: br.read_se()?,
+        chroma_qp_index_offset: br.read_se()?,
+        deblocking_filter_control_present_flag: br.read_bit()? == 1,
+        constrained_intra_pred_flag: br.read_bit()? == 1,
+        redundant_pic_cnt_present_flag: br.read_bit()? == 1,
+    };
+    Some((head, br))
+}
+
+/// The bit walk of [`parse_h264_pps`]: `None` when the RBSP is truncated, an
+/// inner error when it parses but uses a refused feature.
+fn parse_h264_pps_fields(rbsp: &[u8]) -> Option<Result<H264Pps, H264StreamRefused>> {
+    // the Std PPS has no slice group map, so FMO is refused before the map is read
+    let (_, _, _, num_slice_groups_minus1) =
+        crate::poc::parse_h264_pps_poc_bits(&mut BitReader::new(rbsp))?;
     if num_slice_groups_minus1 != 0 {
         return Some(Err(H264StreamRefused(
             "H.264 slice groups (FMO) are not supported",
         )));
     }
-    let pic_parameter_set_id = u32::from(poc.pic_parameter_set_id);
-    let bottom_field_pic_order_in_frame_present_flag =
-        u32::from(poc.bottom_field_pic_order_in_frame_present_flag);
-    let num_ref_idx_l0_default_active_minus1 = br.read_ue()?;
-    let num_ref_idx_l1_default_active_minus1 = br.read_ue()?;
-    let weighted_pred_flag = br.read_bit()?;
-    let weighted_bipred_idc = br.read_bits(2)?;
-    let pic_init_qp_minus26 = br.read_se()?;
-    let pic_init_qs_minus26 = br.read_se()?;
-    let chroma_qp_index_offset = br.read_se()?;
-    let deblocking_filter_control_present_flag = br.read_bit()?;
-    let constrained_intra_pred_flag = br.read_bit()?;
-    let redundant_pic_cnt_present_flag = br.read_bit()?;
-    if seq_parameter_set_id > H264_MAX_SPS_ID {
+    let (head, mut br) = parse_h264_pps_head(rbsp)?;
+    if head.seq_parameter_set_id > H264_MAX_SPS_ID {
         return None;
     }
 
@@ -687,7 +760,7 @@ fn parse_h264_pps_fields(rbsp: &[u8]) -> Option<Result<H264Pps, H264StreamRefuse
     // coefficient parse. Guarding on `more_rbsp_data()` keeps both fields at
     // their (correct) defaults for baseline.
     let mut transform_8x8_mode_flag = 0u32;
-    let mut second_chroma_qp_index_offset = chroma_qp_index_offset;
+    let mut second_chroma_qp_index_offset = head.chroma_qp_index_offset;
     if br.more_rbsp_data() {
         transform_8x8_mode_flag = br.read_bit()?;
         if br.read_bit()? == 1 {
@@ -697,21 +770,24 @@ fn parse_h264_pps_fields(rbsp: &[u8]) -> Option<Result<H264Pps, H264StreamRefuse
     }
 
     Some(Ok(H264Pps {
-        pic_parameter_set_id: pic_parameter_set_id as u8,
-        seq_parameter_set_id: seq_parameter_set_id as u8,
-        entropy_coding_mode_flag: entropy_coding_mode_flag as u8,
-        bottom_field_pic_order_in_frame_present_flag: bottom_field_pic_order_in_frame_present_flag
-            as u8,
-        num_ref_idx_l0_default_active_minus1: num_ref_idx_l0_default_active_minus1 as u8,
-        num_ref_idx_l1_default_active_minus1: num_ref_idx_l1_default_active_minus1 as u8,
-        weighted_pred_flag: weighted_pred_flag as u8,
-        weighted_bipred_idc: weighted_bipred_idc as u8,
-        pic_init_qp_minus26: pic_init_qp_minus26 as i8,
-        pic_init_qs_minus26: pic_init_qs_minus26 as i8,
-        chroma_qp_index_offset: chroma_qp_index_offset as i8,
-        deblocking_filter_control_present_flag: deblocking_filter_control_present_flag as u8,
-        constrained_intra_pred_flag: constrained_intra_pred_flag as u8,
-        redundant_pic_cnt_present_flag: redundant_pic_cnt_present_flag as u8,
+        pic_parameter_set_id: head.poc.pic_parameter_set_id,
+        seq_parameter_set_id: head.seq_parameter_set_id as u8,
+        entropy_coding_mode_flag: u8::from(head.entropy_coding_mode_flag),
+        bottom_field_pic_order_in_frame_present_flag: u8::from(
+            head.poc.bottom_field_pic_order_in_frame_present_flag,
+        ),
+        num_ref_idx_l0_default_active_minus1: head.num_ref_idx_l0_default_active_minus1 as u8,
+        num_ref_idx_l1_default_active_minus1: head.num_ref_idx_l1_default_active_minus1 as u8,
+        weighted_pred_flag: u8::from(head.weighted_pred_flag),
+        weighted_bipred_idc: head.weighted_bipred_idc,
+        pic_init_qp_minus26: head.pic_init_qp_minus26 as i8,
+        pic_init_qs_minus26: head.pic_init_qs_minus26 as i8,
+        chroma_qp_index_offset: head.chroma_qp_index_offset as i8,
+        deblocking_filter_control_present_flag: u8::from(
+            head.deblocking_filter_control_present_flag,
+        ),
+        constrained_intra_pred_flag: u8::from(head.constrained_intra_pred_flag),
+        redundant_pic_cnt_present_flag: u8::from(head.redundant_pic_cnt_present_flag),
         transform_8x8_mode_flag: transform_8x8_mode_flag as u8,
         second_chroma_qp_index_offset: second_chroma_qp_index_offset as i8,
     }))
@@ -782,6 +858,80 @@ pub(crate) fn h264_poc_context(sps: &H264Sps) -> crate::poc::H264PocContext<'_> 
 
 const H264_SLICE_TYPE_SP: u32 = 3;
 pub(crate) const H264_SLICE_TYPE_SI: u32 = 4;
+
+// the header ends mid byte, so the byte holding its last bit counts as header
+#[cfg_attr(not(feature = "mp4-cenc"), allow(dead_code))]
+pub(crate) fn h264_slice_header_len(
+    nal: &[u8],
+    sps: &[H264SpsHead],
+    pps: &[H264PpsHead],
+) -> Option<usize> {
+    let (&nal_header, ebsp) = nal.split_first()?;
+    let nal_ref_idc = (nal_header >> 5) & 0x3;
+    let nal_unit_type = nal_header & 0x1F;
+    // first_mb_in_slice and slice_type come ahead of the PPS id
+    let mut id_reader = BitReader::skipping_emulation_prevention(ebsp);
+    id_reader.read_ue()?;
+    id_reader.read_ue()?;
+    let pic_parameter_set_id = id_reader.read_ue()?;
+    let pps = pps
+        .iter()
+        .find(|pps| u32::from(pps.poc.pic_parameter_set_id) == pic_parameter_set_id)?;
+    let sps = sps
+        .iter()
+        .find(|sps| sps.seq_parameter_set_id == pps.seq_parameter_set_id)?;
+
+    let mut br = BitReader::skipping_emulation_prevention(ebsp);
+    let slice = crate::poc::parse_h264_slice_poc_bits(
+        &mut br,
+        nal_ref_idc,
+        nal_unit_type == 5,
+        &sps.poc.h264_context(),
+        &[pps.poc],
+    )?;
+    let chroma_array_type = if sps.poc.separate_colour_plane_flag {
+        0
+    } else {
+        sps.chroma_format_idc as u8
+    };
+    let marking = crate::poc::H264PpsRefMarking {
+        redundant_pic_cnt_present_flag: pps.redundant_pic_cnt_present_flag,
+        weighted_pred_flag: pps.weighted_pred_flag,
+        weighted_bipred_idc: pps.weighted_bipred_idc,
+        num_ref_idx_l0_default_active_minus1: pps.num_ref_idx_l0_default_active_minus1,
+        num_ref_idx_l1_default_active_minus1: pps.num_ref_idx_l1_default_active_minus1,
+        chroma_array_type,
+    };
+    crate::poc::skip_to_ref_pic_marking(&mut br, &slice, &marking)?;
+    crate::poc::read_dec_ref_pic_marking(&mut br, &slice)?;
+
+    let slice_type = slice.slice_type % 5;
+    let is_intra = slice_type == 2 || slice_type == H264_SLICE_TYPE_SI;
+    if pps.entropy_coding_mode_flag && !is_intra {
+        br.read_ue()?; // cabac_init_idc
+    }
+    br.read_se()?; // slice_qp_delta
+    if slice_type == H264_SLICE_TYPE_SP {
+        br.read_bit()?; // sp_for_switch_flag
+    }
+    if slice_type == H264_SLICE_TYPE_SP || slice_type == H264_SLICE_TYPE_SI {
+        br.read_se()?; // slice_qs_delta
+    }
+    if pps.deblocking_filter_control_present_flag && br.read_ue()? != 1 {
+        br.read_se()?; // slice_alpha_c0_offset_div2
+        br.read_se()?; // slice_beta_offset_div2
+    }
+    if pps.num_slice_groups_minus1 > 0 && (3..=5).contains(&pps.slice_group_map_type) {
+        let pic_size_in_map_units = (u128::from(sps.pic_width_in_mbs_minus1) + 1)
+            * (u128::from(sps.pic_height_in_map_units_minus1) + 1);
+        let change_rate = u128::from(pps.slice_group_change_rate_minus1) + 1;
+        // H.264 7.4.3 divides exactly here, so the width is the least b with 2^b * rate >= size + rate
+        let bits =
+            (0..=32).find(|&bits| change_rate << bits >= pic_size_in_map_units + change_rate)?;
+        br.read_bits(bits)?; // slice_group_change_cycle
+    }
+    Some(1 + br.bytes_read())
+}
 
 /// Parse the slice-header prefix of a VCL NAL (type 1 or 5). `sps`/`pps` supply
 /// the variable-length field widths and POC type. Refused on truncation, a
