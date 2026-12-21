@@ -97,7 +97,7 @@ g2g-launch 'filesrc location=clip.mp4 ! qtdemux name=d
 
 **Encrypt an MP4 with Common Encryption**
 
-The build needs the `mp4-cenc` feature. Players decrypt it with the same key, for example `ffmpeg -decryption_key <key> -i clip-cbcs.mp4`. With `cmaf=true`, `dashsink` lists the key id in the MPD, and `hlssink key-uri=<url>` writes the `cbcs` key tag. Serve the key at that URL yourself.
+The build needs the `mp4-cenc` feature. Players decrypt it with the same key, for example `ffmpeg -decryption_key <key> -i clip-cbcs.mp4`. With `cmaf=true`, `dashsink` lists the key id in the MPD, and `hlssink key-uri=<url>` writes the key tag. Serve the key at that URL yourself. For a commercial DRM, pass the Widevine or PlayReady `pssh` boxes from your key server as `mp4mux encryption-pssh=<base64>`. `dashsink` and `hlssink` then signal each system, `dashsink widevine-license-url=` and `playready-license-url=` name the license servers, and `hlssink fairplay-key-uri=skd://...` adds FairPlay.
 
 ```sh
 g2g-launch 'filesrc location=clip.mp4 ! qtdemux name=d

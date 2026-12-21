@@ -886,7 +886,7 @@ fn cbc_encrypt_blocks(run: &mut [u8], key: &[u8; 16], iv: &[u8; 16], crypt: u8, 
 
 // W3C "common" PSSH system id, which EME clear key players read key ids from
 #[cfg(feature = "mp4-cenc")]
-const COMMON_SYSTEM_ID: [u8; 16] = [
+pub(crate) const COMMON_SYSTEM_ID: [u8; 16] = [
     0x10, 0x77, 0xef, 0xec, 0xc0, 0xb2, 0x4d, 0x02, 0xac, 0xe3, 0x3c, 0x1e, 0x52, 0xe2, 0xfb, 0x4b,
 ];
 const SCHEME_VERSION: u32 = 0x0001_0000;
@@ -1161,11 +1161,77 @@ impl ProtectedTrack {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SystemPssh {
+    pub(crate) system_id: [u8; 16],
+    // the key ids a version 1 pssh lists, empty for version 0
+    pub(crate) kids: Vec<[u8; 16]>,
+    // the system-specific Data field
+    pub(crate) data: Vec<u8>,
+    pub(crate) bytes: Vec<u8>,
+}
+
+#[cfg(feature = "mp4-cenc")]
+pub(crate) fn parse_pssh_boxes(data: &[u8]) -> Option<Vec<SystemPssh>> {
+    let mut parsed = Vec::new();
+    let mut at = 0usize;
+    while at < data.len() {
+        let size = usize::try_from(be32(data, at).ok()?).ok()?;
+        let bytes = data.get(at..at.checked_add(size)?)?;
+        if size < crate::mp4box::BOX_HEADER_LEN || &bytes[4..8] != b"pssh" {
+            return None;
+        }
+        parsed.push(parse_pssh(bytes)?);
+        at += size;
+    }
+    Some(parsed)
+}
+
+pub(crate) const WIDEVINE_SYSTEM_ID: [u8; 16] = [
+    0xed, 0xef, 0x8b, 0xa9, 0x79, 0xd6, 0x4a, 0xce, 0xa3, 0xc8, 0x27, 0xdc, 0xd5, 0x1d, 0x21, 0xed,
+];
+pub(crate) const PLAYREADY_SYSTEM_ID: [u8; 16] = [
+    0x9a, 0x04, 0xf0, 0x79, 0x98, 0x40, 0x42, 0x86, 0xab, 0x92, 0xe6, 0x5b, 0xe0, 0x88, 0x5f, 0x95,
+];
+
+// ISO/IEC 23001-7 8.1.2: version and flags, SystemID, a KID list in version 1, then the sized data
+pub(crate) fn parse_pssh(bytes: &[u8]) -> Option<SystemPssh> {
+    const KID_LIST_VERSION: u8 = 1;
+    let payload = &bytes[crate::mp4box::BOX_HEADER_LEN..];
+    let version = *payload.first()?;
+    let system_id: [u8; 16] = payload.get(4..20)?.try_into().ok()?;
+    let mut at = 20usize;
+    let mut kids = Vec::new();
+    match version {
+        0 => {}
+        KID_LIST_VERSION => {
+            let count = usize::try_from(be32(payload, at).ok()?).ok()?;
+            at += 4;
+            let list = payload.get(at..at.checked_add(count.checked_mul(16)?)?)?;
+            kids = list.as_chunks::<16>().0.to_vec();
+            at += list.len();
+        }
+        _ => return None,
+    }
+    let data_size = usize::try_from(be32(payload, at).ok()?).ok()?;
+    let data_start = at.checked_add(4)?;
+    if data_start.checked_add(data_size)? != payload.len() {
+        return None;
+    }
+    Some(SystemPssh {
+        system_id,
+        kids,
+        data: payload[data_start..].to_vec(),
+        bytes: bytes.to_vec(),
+    })
+}
+
 #[cfg(feature = "mp4-cenc")]
 pub(crate) struct CencEncryptor {
     pub(crate) scheme: EncryptionScheme,
     pub(crate) key: [u8; 16],
     pub(crate) kid: [u8; 16],
+    pub(crate) system_pssh: Vec<SystemPssh>,
 }
 
 #[cfg(feature = "mp4-cenc")]
@@ -1202,7 +1268,11 @@ impl CencEncryptor {
         payload.extend_from_slice(&1u32.to_be_bytes());
         payload.extend_from_slice(&self.kid);
         payload.extend_from_slice(&0u32.to_be_bytes()); // DataSize
-        full_box(b"pssh", 1, 0, &payload)
+        let mut boxes = full_box(b"pssh", 1, 0, &payload);
+        for system in &self.system_pssh {
+            boxes.extend_from_slice(&system.bytes);
+        }
+        boxes
     }
 
     pub(crate) fn encrypt(
@@ -1349,11 +1419,13 @@ mod tests {
                 scheme: EncryptionScheme::Cenc { next_iv: 7 },
                 key: KEY,
                 kid: KID,
+                system_pssh: Vec::new(),
             },
             CencEncryptor {
                 scheme: cbcs(),
                 key: KEY,
                 kid: KID,
+                system_pssh: Vec::new(),
             },
         ];
         for encryptor in &encryptors {

@@ -27,7 +27,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use g2g_core::time::ticks_to_ns;
-use roxmltree::{Document, Node};
+use roxmltree::{Document, ExpandedName, Node};
 
 use crate::bereader::{take_be_u16, take_be_u32, take_be_u64};
 use crate::hls::select_by_bandwidth;
@@ -80,10 +80,17 @@ pub struct ContentProtection {
     pub default_kid: Option<String>,
     // cenc:pssh, a whole pssh box in base64
     pub pssh: Option<String>,
+    // mspr:pro, the PlayReady Object (the PlayReady pssh's data) in base64
+    pub playready_object: Option<String>,
+    // dashif:Laurl, the DRM system's license server
+    pub license_url: Option<String>,
 }
 
 pub const MP4_PROTECTION_SCHEME: &str = "urn:mpeg:dash:mp4protection:2011";
 const CENC_NAMESPACE: &str = "urn:mpeg:cenc:2013";
+const PLAYREADY_NAMESPACE: &str = "urn:microsoft:playready";
+// DASH-IF IOP part 6 clause 4.3
+const DASHIF_CPS_NAMESPACE: &str = "https://dashif.org/CPS";
 
 /// How a Representation addresses its segments.
 #[derive(Debug, Clone, PartialEq)]
@@ -1080,13 +1087,20 @@ pub fn write_mpd(mpd: &Mpd) -> Result<String, MpdError> {
             );
         }
     }
-    let protected = mpd
+    let protections: Vec<&ContentProtection> = mpd
         .periods
         .iter()
         .flat_map(|period| &period.adaptation_sets)
-        .any(|set| !set.content_protections.is_empty());
-    if protected {
+        .flat_map(|set| &set.content_protections)
+        .collect();
+    if !protections.is_empty() {
         let _ = write!(out, " xmlns:cenc=\"{CENC_NAMESPACE}\"");
+    }
+    if protections.iter().any(|p| p.playready_object.is_some()) {
+        let _ = write!(out, " xmlns:mspr=\"{PLAYREADY_NAMESPACE}\"");
+    }
+    if protections.iter().any(|p| p.license_url.is_some()) {
+        let _ = write!(out, " xmlns:dashif=\"{DASHIF_CPS_NAMESPACE}\"");
     }
     out.push_str(">\n");
     if let Some(base_url) = &mpd.base_url {
@@ -1191,16 +1205,22 @@ fn write_content_protection(out: &mut String, protection: &ContentProtection) {
     if let Some(default_kid) = &protection.default_kid {
         let _ = write!(out, " cenc:default_KID=\"{}\"", xml_escape(default_kid));
     }
-    match &protection.pssh {
-        Some(pssh) => {
-            let _ = writeln!(
-                out,
-                "><cenc:pssh>{}</cenc:pssh></ContentProtection>",
-                xml_escape(pssh)
-            );
-        }
-        None => out.push_str("/>\n"),
+    let children = [
+        ("cenc:pssh", &protection.pssh),
+        ("mspr:pro", &protection.playready_object),
+        ("dashif:Laurl", &protection.license_url),
+    ];
+    if children.iter().all(|(_, text)| text.is_none()) {
+        out.push_str("/>\n");
+        return;
     }
+    out.push_str(">\n");
+    for (tag, text) in children {
+        if let Some(text) = text {
+            let _ = writeln!(out, "        <{tag}>{}</{tag}>", xml_escape(text));
+        }
+    }
+    out.push_str("      </ContentProtection>\n");
 }
 
 fn dash_range(range: ByteRange) -> String {
@@ -1329,16 +1349,17 @@ fn parse_period(node: Node, start_secs: f64) -> Period {
         id: node.attribute("id").map(String::from),
         start_secs,
         duration_secs: node.attribute("duration").and_then(parse_iso_duration),
-        base_url: own_base_url(node),
+        base_url: child_text(node, "BaseURL"),
         adaptation_sets,
     }
 }
 
-fn own_base_url(node: Node) -> Option<String> {
+fn child_text<'a, 'b>(node: Node, name: impl Into<ExpandedName<'a, 'b>>) -> Option<String> {
+    let name = name.into();
     node.children()
-        .find(|n| n.has_tag_name("BaseURL"))
-        .and_then(|n| n.text())
-        .map(|s| String::from(s.trim()))
+        .find(|child| child.has_tag_name(name))
+        .and_then(|child| child.text())
+        .map(|text| String::from(text.trim()))
 }
 
 fn parse_representation(rep: Node) -> Option<Representation> {
@@ -1352,7 +1373,7 @@ fn parse_representation(rep: Node) -> Option<Representation> {
         codecs: inherited(rep, "codecs").map(String::from),
         mime_type: inherited(rep, "mimeType").map(String::from),
         source: segment_source(rep)?,
-        base_url: own_base_url(rep).or_else(|| own_base_url(rep.parent()?)),
+        base_url: child_text(rep, "BaseURL").or_else(|| child_text(rep.parent()?, "BaseURL")),
     })
 }
 
@@ -1367,11 +1388,9 @@ fn content_protections(set: Node) -> Vec<ContentProtection> {
                 default_kid: node
                     .attribute((CENC_NAMESPACE, "default_KID"))
                     .map(String::from),
-                pssh: node
-                    .children()
-                    .find(|child| child.has_tag_name((CENC_NAMESPACE, "pssh")))
-                    .and_then(|child| child.text())
-                    .map(|text| String::from(text.trim())),
+                pssh: child_text(node, (CENC_NAMESPACE, "pssh")),
+                playready_object: child_text(node, (PLAYREADY_NAMESPACE, "pro")),
+                license_url: child_text(node, (DASHIF_CPS_NAMESPACE, "Laurl")),
             })
         })
         .collect()
@@ -2912,6 +2931,8 @@ mod tests {
                                     "10213243-5465-7687-98a9-bacbdcedfe0f",
                                 )),
                                 pssh: None,
+                                playready_object: None,
+                                license_url: None,
                             },
                             ContentProtection {
                                 scheme_id_uri: String::from(
@@ -2920,6 +2941,8 @@ mod tests {
                                 value: None,
                                 default_kid: None,
                                 pssh: Some(String::from("AAAANHBzc2g=")),
+                                playready_object: Some(String::from("vgEAAA==")),
+                                license_url: Some(String::from("https://license.example/acquire")),
                             },
                         ]),
                         representations: Vec::from([

@@ -6,6 +6,9 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M2792: `hlssink` writes one key tag per DRM system (Widevine, PlayReady, FairPlay) and `SAMPLE-AES-CTR` for `cenc`, and `hlsmultivariantsink` lists them as session keys.
+- M2791: `dashsink` writes `dashif:Laurl` license URLs and PlayReady's `mspr:pro`.
+- M2790: `mp4mux encryption-pssh=` writes DRM key servers' `pssh` boxes into the `moov`.
 - M2789: `hlssink part-target=` writes LL-HLS parts, and its HTTP server holds blocking playlist reloads.
 - M2788: `hlsmultivariantsink` writes an HLS multivariant playlist with audio and WebVTT subtitle renditions.
 - M2787: `dashsink profile=on-demand` writes one `sidx`-indexed file per Representation.

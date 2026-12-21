@@ -2223,7 +2223,11 @@ pattern under `cbcs`.
 
 The sample entry becomes `encv` or `enca` with a `sinf` (`frma`, `schm`, `tenc`)
 appended, and the `moov` carries a version 1 `pssh` under the W3C common system
-id listing the key id. Each `traf` carries `saiz`, `saio` and `senc` after its
+id listing the key id. `encryption-pssh` takes base64 of whole `pssh` boxes from
+DRM key servers (Widevine, PlayReady, ...) and writes them after it unchanged.
+Each box must parse whole. A box under the common system id, or a version 1 box
+whose KID list leaves out `encryption-kid`, fails configure. The Widevine and
+PlayReady fixtures are Shaka Packager's boxes (`tools/drm-pssh-fixtures.sh`). Each `traf` carries `saiz`, `saio` and `senc` after its
 `trun`, with `saio` relative to the `moof`. A track whose samples carry no IV and
 no subsample map, `cbcs` audio, writes none of them, and readers protect the
 whole sample under the constant IV. `saiz` sizes an entry in one byte, so a sample
@@ -2260,13 +2264,22 @@ never sees a partial one.
 file is the muxer's byte stream unchanged, and `max-files` deletes nothing.
 ffmpeg plays both carriers from disk and over HTTP (`m896_hlssink`).
 
-An fMP4 init segment whose sample entry carries a `cbcs` `sinf` gets
-`#EXT-X-KEY:METHOD=SAMPLE-AES,URI=<key-uri>,KEYID=0x<kid>`. With no `KEYFORMAT`
-the key format is `identity` (RFC 8216), so the app serves the 16-byte key at
-`key-uri`, and `hlssink` never writes it. A protected init segment without
-`key-uri` fails, and so does a `cenc` one, because HLS has no SAMPLE-AES-CTR
-method and `hlssrc` does not play it. `key-uri` on MPEG-TS input fails configure.
-`hlssrc` plays the result back to the clear access units (`m2784_cenc_packaging`).
+An fMP4 init segment whose sample entry carries a `sinf` gets one `#EXT-X-KEY` per
+key format, `METHOD=SAMPLE-AES` for `cbcs` and `SAMPLE-AES-CTR` for `cenc`
+(RFC 8216bis 4.4.4.4). `key-uri` writes the `identity` key,
+`URI=<key-uri>,KEYID=0x<kid>`, so the app serves the 16-byte key there, and
+`hlssink` never writes it. A Widevine `pssh` in the `moov` becomes a
+`urn:uuid:edef8ba9-...` key whose URI is the box as a base64 data URI, a PlayReady
+one a `com.microsoft.playready` key carrying the PlayReady Object as a UTF-16
+data URI, and `fairplay-key-uri` (an `skd://` URI, `cbcs` only) a
+`com.apple.streamingkeydelivery` key, each with `KEYFORMATVERSIONS="1"`, in Shaka
+Packager's form. A protected init segment with none of these fails, and
+`key-uri` or `fairplay-key-uri` on MPEG-TS input fails configure. The playlist
+model keeps one key per format for each segment, a key staying in effect until one
+with its format replaces it, so the writer puts `METHOD=NONE` first when a format
+drops out. `hlssrc` decrypts with the `identity` key, fails a segment that has only
+DRM keys, and plays both schemes back to the clear access units
+(`m2784_cenc_packaging`, `m2792_hls_drm_keys`).
 
 A `Caps::Text{Utf8}` input, such as `subparse` output, is segmented into WebVTT
 files on fixed `target-duration` windows, so the playlist also covers the time
@@ -2295,8 +2308,9 @@ the parts as they are published (`m2789_ll_hls`).
 `hlsmultivariantsink::HlsMultivariantSink` (`std`) writes an HLS multivariant
 playlist over one media playlist per input, as gst-plugins-rs's
 `hlsmultivariantsink` does over `hlscmafsink`. Each input is an `HlsSink`, so
-segmenting, the playlist window, `max-files`, `key-uri` and HTTP publishing are
-the same code. Inputs take CMAF track files from `mp4mux cmaf=true`, except a
+segmenting, the playlist window, `max-files`, `key-uri`, `fairplay-key-uri` and
+HTTP publishing are the same code. Every distinct key the inputs use is listed
+once as an `#EXT-X-SESSION-KEY`. Inputs take CMAF track files from `mp4mux cmaf=true`, except a
 subtitle rendition, which takes timed text cues and writes WebVTT segments:
 ffmpeg's HLS demuxer reads a SUBTITLES rendition only as WebVTT text and rejects
 `wvtt` fMP4 segments. The per-input settings are `sinkN-*` properties for inputs
@@ -2375,7 +2389,12 @@ the file and the MPD (`m2787_dashsink_on_demand`).
 An init segment with an `encv` or `enca` sample entry gets ContentProtection on
 its AdaptationSet: `urn:mpeg:dash:mp4protection:2011` with the scheme as `value`
 and `cenc:default_KID`, both read by `parse_sinf`, then one descriptor per `pssh`
-in the `moov`, named by its SystemID, with the box in `cenc:pssh`. `@codecs`
+in the `moov`, named by its SystemID, with the box in `cenc:pssh`. The PlayReady
+descriptor also gets `value="MSPR 2.0"` and the PlayReady Object (the box's data)
+in `mspr:pro`, as Shaka Packager writes it. `widevine-license-url` and
+`playready-license-url` add a `dashif:Laurl` (DASH-IF IOP part 6,
+`https://dashif.org/CPS`) to that system's descriptor, and fail the track when its
+`moov` has no `pssh` for the system (`m2791_dash_license_urls`). `@codecs`
 names the codec in the `sinf`'s `frma`. The key never goes into the MPD. ffmpeg's
 DASH demuxer takes no `-decryption_key`, so the presentation is checked only
 through the parsed MPD.

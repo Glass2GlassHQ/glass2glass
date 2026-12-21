@@ -67,10 +67,10 @@ use g2g_core::runtime::{
     eos_then_wait_for_seek, flushing_only, SeekController, SeekFormat, SeekRefusal, SourceLoop,
 };
 use g2g_core::{
-    g2g_debug, g2g_warn, AudioFormat, BusHandle, ByteStreamEncoding, Caps, CapsConstraint, CapsSet,
-    ConfigureOutcome, Dim, ElementMetadata, G2gError, HardwareError, OutputSink, PipelinePacket,
-    PropError, PropKind, PropValue, PropertySpec, Rate, Seek, Segment, StreamType, TextFormat,
-    VideoCodec,
+    g2g_debug, g2g_error, g2g_warn, AudioFormat, BusHandle, ByteStreamEncoding, Caps,
+    CapsConstraint, CapsSet, ConfigureOutcome, Dim, ElementMetadata, G2gError, HardwareError,
+    OutputSink, PipelinePacket, PropError, PropKind, PropValue, PropertySpec, Rate, Seek, Segment,
+    StreamType, TextFormat, VideoCodec,
 };
 
 use crate::abr::BandwidthEstimator;
@@ -661,9 +661,9 @@ pub(crate) async fn first_segment_clear_bytes(
     let url = resolve_url(media_url, &segment.uri);
     let bytes = media_bytes(client, &url, segment.byte_range).await?;
     let Some(key) = segment
-        .key
-        .as_ref()
-        .filter(|key| matches!(key.method, KeyMethod::Aes128))
+        .keys
+        .iter()
+        .find(|key| matches!(key.method, KeyMethod::Aes128))
     else {
         return Ok(bytes);
     };
@@ -1248,7 +1248,7 @@ impl SourceLoop for HlsSrc {
                         // reloads mid-segment must not leave a hole.
                         let joined_part_way = seg_seq == next_seq && next_part > 0;
                         let use_parts = !segment.parts.is_empty()
-                            && segment.key.is_none()
+                            && segment.keys.is_empty()
                             && (joined_part_way || (ll && segment.incomplete()));
                         // RFC 8216bis 4.4.4.7: an `#EXT-X-GAP` segment has no media
                         // behind its URI, so step over it instead of fetching a 404.
@@ -1394,7 +1394,17 @@ impl SourceLoop for HlsSrc {
                             // through the window, so it is published when those
                             // bytes are emitted, not now: fetching runs ahead.
                             let mut sample_key = None;
-                            let bytes = match &segment.key {
+                            // DRM KEYFORMATs (Widevine, PlayReady, FairPlay) need that system's license server
+                            let identity_key =
+                                segment.keys.iter().find(|key| key.key_format.is_none());
+                            if identity_key.is_none() && !segment.keys.is_empty() {
+                                g2g_error!(
+                                    self,
+                                    "segment {seg_seq} has only DRM KEYFORMAT keys, HlsSrc fetches identity keys only"
+                                );
+                                return Err(G2gError::CapsMismatch);
+                            }
+                            let bytes = match identity_key {
                                 None => bytes,
                                 Some(key) => {
                                     let key_url = resolve_url(&media_url, &key.uri);
@@ -1407,7 +1417,7 @@ impl SourceLoop for HlsSrc {
                                         }
                                         // Per-sample: hand the key to the decryptor
                                         // (TS) / demuxer (fMP4) and forward as-is.
-                                        KeyMethod::SampleAes => {
+                                        KeyMethod::SampleAes | KeyMethod::SampleAesCtr => {
                                             let handle = self
                                                 .sample_aes_key
                                                 .as_ref()

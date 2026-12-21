@@ -59,9 +59,12 @@ use g2g_core::time::{ns_to_ticks, ticks_to_ns};
 use crate::aacparse::{is_leading_aac_config, muxer_access_unit};
 use crate::av2container::DecoderConfig;
 use crate::cea::{build_cdp, parse_cc_data, CcTriple};
-use crate::cenc::{sinf_box, CencDefaults, SampleEncryption};
 #[cfg(feature = "mp4-cenc")]
-use crate::cenc::{CencEncryptor, EncryptionScheme, ProtectedTrack, SliceParameterSets};
+use crate::cenc::{
+    parse_pssh_boxes, CencEncryptor, EncryptionScheme, ProtectedTrack, SliceParameterSets,
+    SystemPssh, COMMON_SYSTEM_ID,
+};
+use crate::cenc::{sinf_box, CencDefaults, SampleEncryption};
 use crate::fmp4::{MPEG1_AUDIO_OBJECT_TYPE, MPEG4_VISUAL_OBJECT_TYPE};
 use crate::fmp4mux::{
     av1c_record, av2_config_boxes, h26x_sample_config, video_sample, visual_sample_entry,
@@ -258,6 +261,7 @@ struct EncryptionSettings {
     key: Option<[u8; 16]>,
     kid: Option<[u8; 16]>,
     iv: Option<Vec<u8>>,
+    system_pssh: Vec<SystemPssh>,
 }
 
 #[cfg(feature = "mp4-cenc")]
@@ -320,7 +324,20 @@ impl EncryptionSettings {
                 constant_iv: iv.try_into().expect("16 bytes"),
             },
         };
-        Ok(CencEncryptor { scheme, key, kid })
+        for system in &self.system_pssh {
+            if system.system_id == COMMON_SYSTEM_ID {
+                return Err("encryption-pssh repeats the common system pssh mp4mux writes");
+            }
+            if !system.kids.is_empty() && !system.kids.contains(&kid) {
+                return Err("a version 1 encryption-pssh box does not list encryption-kid");
+            }
+        }
+        Ok(CencEncryptor {
+            scheme,
+            key,
+            kid,
+            system_pssh: self.system_pssh.clone(),
+        })
     }
 }
 
@@ -1748,6 +1765,12 @@ impl MultiInputElement for Mp4MuxN {
                 PropKind::Str,
                 "cenc: first 8-byte per-sample IV (16 hex digits), cbcs: 16-byte constant IV (32 hex digits); unset draws a random one",
             ),
+            #[cfg(feature = "mp4-cenc")]
+            PropertySpec::new(
+                "encryption-pssh",
+                PropKind::Str,
+                "base64 of one or more whole pssh boxes from DRM key servers (Widevine, PlayReady, ...), written after the common system pssh",
+            ),
             LIVE_MUX_LATENCY_PROPERTY,
             TagsProperty::SPEC,
         ];
@@ -1817,6 +1840,14 @@ impl MultiInputElement for Mp4MuxN {
                 self.encryption_settings.iv = Some(iv);
                 Ok(())
             }
+            #[cfg(feature = "mp4-cenc")]
+            "encryption-pssh" => {
+                let text = value.as_str().ok_or(PropError::Type)?;
+                let bytes = crate::textencoding::base64_decode(text).ok_or(PropError::Value)?;
+                self.encryption_settings.system_pssh =
+                    parse_pssh_boxes(&bytes).ok_or(PropError::Value)?;
+                Ok(())
+            }
             _ => self.deadline.set_property(name, value),
         }
     }
@@ -1848,6 +1879,16 @@ impl MultiInputElement for Mp4MuxN {
                 .iv
                 .as_ref()
                 .map(|iv| PropValue::Str(crate::textencoding::hex_encode(iv))),
+            #[cfg(feature = "mp4-cenc")]
+            "encryption-pssh" => {
+                let boxes: Vec<u8> = self
+                    .encryption_settings
+                    .system_pssh
+                    .iter()
+                    .flat_map(|system| system.bytes.iter().copied())
+                    .collect();
+                Some(PropValue::Str(crate::textencoding::base64_encode(&boxes)))
+            }
             _ => self.deadline.get_property(name),
         }
     }

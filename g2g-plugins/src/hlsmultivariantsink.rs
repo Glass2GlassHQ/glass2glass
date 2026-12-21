@@ -85,6 +85,7 @@ pub struct HlsMultivariantSink {
     playlist_length: u64,
     max_files: u64,
     key_uri: String,
+    fairplay_key_uri: String,
     // LL-HLS parts for the CMAF inputs, 0 for none
     part_target_ms: u64,
     settings: Vec<StreamSettings>,
@@ -109,6 +110,7 @@ impl HlsMultivariantSink {
             playlist_length: 5,
             max_files: 10,
             key_uri: String::new(),
+            fairplay_key_uri: String::new(),
             part_target_ms: 0,
             settings: alloc::vec![StreamSettings::default(); inputs],
             streams: (0..inputs).map(|_| None).collect(),
@@ -196,6 +198,11 @@ impl HlsMultivariantSink {
             .with_max_files(self.max_files);
         sink.set_property("key-uri", PropValue::Str(self.key_uri.clone()))
             .map_err(|_| G2gError::CapsMismatch)?;
+        sink.set_property(
+            "fairplay-key-uri",
+            PropValue::Str(self.fairplay_key_uri.clone()),
+        )
+        .map_err(|_| G2gError::CapsMismatch)?;
         // WebVTT segments have no parts
         if settings.rendition != Some(MediaType::Subtitles) {
             sink.set_property("part-target", PropValue::Uint(self.part_target_ms))
@@ -239,7 +246,15 @@ impl HlsMultivariantSink {
         let mut playlist = MasterPlaylist {
             variants: Vec::new(),
             renditions: Vec::new(),
+            session_keys: Vec::new(),
         };
+        for sink in self.streams.iter().flatten() {
+            for key in sink.segment_keys() {
+                if !playlist.session_keys.contains(key) {
+                    playlist.session_keys.push(key.clone());
+                }
+            }
+        }
         for (input, settings) in self.settings.iter().enumerate() {
             let (entry, peak_bits_per_second) = &entries[input];
             let uri = settings.playlist_name(input);
@@ -491,6 +506,9 @@ impl MultiInputElement for HlsMultivariantSink {
             "playlist-length" => self.playlist_length = value.as_uint().ok_or(PropError::Type)?,
             "max-files" => self.max_files = value.as_uint().ok_or(PropError::Type)?,
             "key-uri" => self.key_uri = value.as_str().ok_or(PropError::Type)?.into(),
+            "fairplay-key-uri" => {
+                self.fairplay_key_uri = value.as_str().ok_or(PropError::Type)?.into()
+            }
             "part-target" => self.part_target_ms = value.as_uint().ok_or(PropError::Type)?,
             #[cfg(feature = "http-server")]
             "http-address" => self.http_address = value.as_str().ok_or(PropError::Type)?.into(),
@@ -517,6 +535,7 @@ impl MultiInputElement for HlsMultivariantSink {
             "playlist-length" => Some(PropValue::Uint(self.playlist_length)),
             "max-files" => Some(PropValue::Uint(self.max_files)),
             "key-uri" => Some(PropValue::Str(self.key_uri.clone())),
+            "fairplay-key-uri" => Some(PropValue::Str(self.fairplay_key_uri.clone())),
             "part-target" => Some(PropValue::Uint(self.part_target_ms)),
             #[cfg(feature = "http-server")]
             "http-address" => Some(PropValue::Str(self.http_address.clone())),
@@ -572,7 +591,12 @@ macro_rules! hlsmultivariantsink_props {
             PropertySpec::new(
                 "key-uri",
                 PropKind::Str,
-                "URI of the content key for cbcs-encrypted inputs (empty = clear streams)",
+                "URI of the content key for encrypted inputs, the identity #EXT-X-KEY (empty = not written)",
+            ),
+            PropertySpec::new(
+                "fairplay-key-uri",
+                PropKind::Str,
+                "FairPlay key URI (skd://...) for cbcs-encrypted inputs (empty = not written)",
             ),
             PropertySpec::new(
                 "part-target",

@@ -49,16 +49,17 @@ use g2g_core::{
     PropKind, PropValue, PropertySpec, TextFormat,
 };
 
-use crate::cenc::{parse_sinf, CencScheme};
+use crate::cenc::{parse_pssh, parse_sinf, CencScheme, PLAYREADY_SYSTEM_ID, WIDEVINE_SYSTEM_ID};
 use crate::filesink::{io_err, path_io_err};
 use crate::fmp4segment::{fragment_info, segment_bits_per_second, Fmp4Segmenter};
 use crate::hls::{
     write_media, ByteRange, InitSegment, KeyMethod, MediaPlaylist, Part, Segment, SegmentKey,
     ServerControl,
 };
-use crate::mp4box::{boxes, find_box, protected_entry_sinf, sample_entries};
+use crate::mp4box::{boxes, find_box, mp4_box, protected_entry_sinf, sample_entries};
 use crate::multifilesink::expand;
 use crate::subparse::{write_cue_block, WEBVTT_HEADER};
+use crate::textencoding::base64_encode;
 use g2g_core::log::short_type_name;
 
 /// # Example
@@ -112,8 +113,9 @@ pub struct HlsSink {
     part_paths: VecDeque<Vec<String>>,
     // empty when the stream is clear
     key_uri: String,
+    fairplay_key_uri: String,
     // the #EXT-X-KEY an encrypted init segment puts in effect
-    segment_key: Option<SegmentKey>,
+    segment_keys: Vec<SegmentKey>,
     #[cfg(feature = "http-server")]
     http_address: String,
     // `None` serves nothing, `Some(0)` lets the OS pick the port
@@ -170,7 +172,8 @@ impl HlsSink {
             open_parts: Vec::new(),
             part_paths: VecDeque::new(),
             key_uri: String::new(),
-            segment_key: None,
+            fairplay_key_uri: String::new(),
+            segment_keys: Vec::new(),
             segment_start_pts_ns: 0,
             last_pts_ns: None,
             last_cue_end_ns: 0,
@@ -206,6 +209,10 @@ impl HlsSink {
 
     pub(crate) fn init_segment(&self) -> &[u8] {
         self.fmp4.init()
+    }
+
+    pub(crate) fn segment_keys(&self) -> &[SegmentKey] {
+        &self.segment_keys
     }
 
     // RFC 8216 4.3.4.2 BANDWIDTH: the highest segment bit rate
@@ -348,8 +355,11 @@ impl HlsSink {
         Ok(range)
     }
 
-    // RFC 8216 4.3.2.4: SAMPLE-AES over fMP4 is cbcs, and HLS has no method for cenc
-    fn segment_key(&self, init: &[u8]) -> Result<Option<SegmentKey>, G2gError> {
+    // RFC 8216bis 4.4.4.4: SAMPLE-AES over fMP4 is cbcs and SAMPLE-AES-CTR is cenc, one key line per DRM system
+    fn init_segment_keys(&self, init: &[u8]) -> Result<Vec<SegmentKey>, G2gError> {
+        const WIDEVINE_KEY_FORMAT: &str = "urn:uuid:edef8ba9-79d6-4ace-a3c8-27dcd51d21ed";
+        const PLAYREADY_KEY_FORMAT: &str = "com.microsoft.playready";
+        const FAIRPLAY_KEY_FORMAT: &str = "com.apple.streamingkeydelivery";
         let refuse = |reason: &str| {
             g2g_core::g2g_error!(
                 g2g_core::log::Target::category(short_type_name::<Self>()),
@@ -358,37 +368,75 @@ impl HlsSink {
             G2gError::CapsMismatch
         };
         let moov = find_box(init, b"moov").ok_or(G2gError::CapsMismatch)?;
-        let mut key_id = None;
+        let mut protection = None;
         for (_, trak) in boxes(moov).filter(|(kind, _)| *kind == b"trak") {
             let sinf = sample_entries(trak).and_then(protected_entry_sinf);
-            let Some(sinf) = sinf else {
-                continue;
-            };
-            let defaults = parse_sinf(sinf)?;
-            if defaults.scheme != CencScheme::Cbcs {
-                return Err(refuse(
-                    "HLS signals cbcs only, there is no SAMPLE-AES method for cenc",
-                ));
+            if let Some(sinf) = sinf {
+                protection = Some(parse_sinf(sinf)?);
             }
-            key_id = Some(defaults.kid);
         }
-        let Some(key_id) = key_id else {
-            return Ok(None);
+        let Some(protection) = protection else {
+            return Ok(Vec::new());
         };
-        if self.key_uri.is_empty() {
-            return Err(refuse("an encrypted init segment needs key-uri"));
-        }
-        Ok(Some(SegmentKey {
-            method: KeyMethod::SampleAes,
-            uri: self.key_uri.clone(),
+        let method = match protection.scheme {
+            CencScheme::Cbcs => KeyMethod::SampleAes,
+            CencScheme::Cenc => KeyMethod::SampleAesCtr,
+            _ => return Err(refuse("HLS signals the cbcs and cenc schemes only")),
+        };
+        let key = |uri: String, key_id: Option<[u8; 16]>, key_format: Option<&str>| SegmentKey {
+            method,
+            uri,
             iv: None,
-            key_id: Some(key_id),
-        }))
+            key_id,
+            key_format: key_format.map(String::from),
+        };
+        let mut keys = Vec::new();
+        if !self.key_uri.is_empty() {
+            keys.push(key(self.key_uri.clone(), Some(protection.kid), None));
+        }
+        for (_, payload) in boxes(moov).filter(|(kind, _)| *kind == b"pssh") {
+            let bytes = mp4_box(b"pssh", payload);
+            let pssh =
+                parse_pssh(&bytes).ok_or_else(|| refuse("a pssh box in the moov is malformed"))?;
+            // Shaka Packager's KEYFORMAT and data URI for each system
+            match pssh.system_id {
+                WIDEVINE_SYSTEM_ID => keys.push(key(
+                    alloc::format!("data:text/plain;base64,{}", base64_encode(&bytes)),
+                    Some(protection.kid),
+                    Some(WIDEVINE_KEY_FORMAT),
+                )),
+                PLAYREADY_SYSTEM_ID => keys.push(key(
+                    alloc::format!(
+                        "data:text/plain;charset=UTF-16;base64,{}",
+                        base64_encode(&pssh.data)
+                    ),
+                    None,
+                    Some(PLAYREADY_KEY_FORMAT),
+                )),
+                _ => {}
+            }
+        }
+        if !self.fairplay_key_uri.is_empty() {
+            if method != KeyMethod::SampleAes {
+                return Err(refuse("FairPlay decrypts cbcs only, not cenc"));
+            }
+            keys.push(key(
+                self.fairplay_key_uri.clone(),
+                None,
+                Some(FAIRPLAY_KEY_FORMAT),
+            ));
+        }
+        if keys.is_empty() {
+            return Err(refuse(
+                "an encrypted init segment needs key-uri, fairplay-key-uri or a Widevine or PlayReady pssh",
+            ));
+        }
+        Ok(keys)
     }
 
     fn write_init(&mut self) -> Result<(), G2gError> {
         let init = self.fmp4.init().to_vec();
-        self.segment_key = self.segment_key(&init)?;
+        self.segment_keys = self.init_segment_keys(&init)?;
         let (path, byte_range) = if self.single_media_file.is_empty() {
             fs::write(&self.init_location, &init).map_err(|e| {
                 path_io_err(short_type_name::<Self>(), "write", &self.init_location, e)
@@ -445,7 +493,7 @@ impl HlsSink {
         self.playlist.segments.push(Segment {
             uri: self.playlist_uri(&path),
             duration_ms: (duration_ns / 1_000_000) as u32,
-            key: self.segment_key.clone(),
+            keys: self.segment_keys.clone(),
             byte_range,
             gap: false,
             discontinuity: false,
@@ -559,7 +607,7 @@ impl HlsSink {
             playlist.segments.push(Segment {
                 uri: String::new(),
                 duration_ms: self.open_parts.iter().map(|part| part.duration_ms).sum(),
-                key: self.segment_key.clone(),
+                keys: self.segment_keys.clone(),
                 byte_range: None,
                 gap: false,
                 discontinuity: false,
@@ -786,7 +834,8 @@ impl AsyncElement for HlsSink {
     fn configure_pipeline(&mut self, absolute_caps: &Caps) -> Result<ConfigureOutcome, G2gError> {
         let segment_format = segment_format_of(absolute_caps)?;
         // MPEG-TS SAMPLE-AES needs a TS encryptor, which g2g has not got, and WebVTT has no encryption
-        if segment_format != SegmentFormat::Fmp4 && !self.key_uri.is_empty() {
+        let keyed = !self.key_uri.is_empty() || !self.fairplay_key_uri.is_empty();
+        if segment_format != SegmentFormat::Fmp4 && keyed {
             return Err(G2gError::CapsMismatch);
         }
         self.segment_format = Some(segment_format);
@@ -899,6 +948,9 @@ impl AsyncElement for HlsSink {
             "playlist-length" => self.playlist_length = value.as_uint().ok_or(PropError::Type)?,
             "max-files" => self.max_files = value.as_uint().ok_or(PropError::Type)?,
             "key-uri" => self.key_uri = value.as_str().ok_or(PropError::Type)?.into(),
+            "fairplay-key-uri" => {
+                self.fairplay_key_uri = value.as_str().ok_or(PropError::Type)?.into()
+            }
             "part-target" => self.part_target_ms = value.as_uint().ok_or(PropError::Type)?,
             #[cfg(feature = "http-server")]
             "http-address" => self.http_address = value.as_str().ok_or(PropError::Type)?.into(),
@@ -924,6 +976,7 @@ impl AsyncElement for HlsSink {
             "playlist-length" => Some(PropValue::Uint(self.playlist_length)),
             "max-files" => Some(PropValue::Uint(self.max_files)),
             "key-uri" => Some(PropValue::Str(self.key_uri.clone())),
+            "fairplay-key-uri" => Some(PropValue::Str(self.fairplay_key_uri.clone())),
             "part-target" => Some(PropValue::Uint(self.part_target_ms)),
             #[cfg(feature = "http-server")]
             "http-address" => Some(PropValue::Str(self.http_address.clone())),
@@ -995,7 +1048,12 @@ static HLSSINK_PROPS: &[PropertySpec] = &[
     PropertySpec::new(
         "key-uri",
         PropKind::Str,
-        "URI of the content key, written as the SAMPLE-AES #EXT-X-KEY of a cbcs-encrypted fMP4 stream; the app serves the key there (empty = clear stream)",
+        "URI of the content key, written as the identity #EXT-X-KEY of an encrypted fMP4 stream (SAMPLE-AES for cbcs, SAMPLE-AES-CTR for cenc); the app serves the key there (empty = not written)",
+    ),
+    PropertySpec::new(
+        "fairplay-key-uri",
+        PropKind::Str,
+        "FairPlay key URI (skd://...), written as the com.apple.streamingkeydelivery #EXT-X-KEY of a cbcs-encrypted fMP4 stream (empty = not written)",
     ),
     PropertySpec::new(
         "part-target",

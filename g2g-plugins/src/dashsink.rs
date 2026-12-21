@@ -21,6 +21,7 @@ use g2g_core::{
     PropValue, PropertySpec,
 };
 
+use crate::cenc::{parse_pssh, parse_sinf, PLAYREADY_SYSTEM_ID, WIDEVINE_SYSTEM_ID};
 use crate::filesink::path_io_err;
 use crate::fmp4segment::{segment_bits_per_second, Fmp4Segment, Fmp4Segmenter, TrackTimescale};
 use crate::mp4box::{
@@ -59,33 +60,8 @@ struct RepresentationTrack {
     content_protections: Vec<ContentProtection>,
 }
 
-// ISO/IEC 23001-7 11.2: the scheme and key id from the sinf, plus one descriptor per pssh carrying the box, never the key
-fn content_protections(moov: &[u8], entries: &[u8]) -> Result<Vec<ContentProtection>, G2gError> {
-    let Some(sinf) = protected_entry_sinf(entries) else {
-        return Ok(Vec::new());
-    };
-    let defaults = crate::cenc::parse_sinf(sinf)?;
-    let mut protections = Vec::from([ContentProtection {
-        scheme_id_uri: String::from(MP4_PROTECTION_SCHEME),
-        value: Some(String::from(defaults.scheme.scheme_type())),
-        default_kid: Some(uuid_text(&defaults.kid)),
-        pssh: None,
-    }]);
-    for (_, pssh) in boxes(moov).filter(|(kind, _)| *kind == b"pssh") {
-        // pssh: version and flags, then the 16-byte SystemID
-        let system_id: &[u8; 16] = pssh
-            .get(4..20)
-            .and_then(|id| id.try_into().ok())
-            .ok_or(G2gError::CapsMismatch)?;
-        protections.push(ContentProtection {
-            scheme_id_uri: alloc::format!("urn:uuid:{}", uuid_text(system_id)),
-            value: None,
-            default_kid: None,
-            pssh: Some(base64_encode(&mp4_box(b"pssh", pssh))),
-        });
-    }
-    Ok(protections)
-}
+// Microsoft's PlayReady DASH content protection spec: the descriptor value names the PlayReady version
+const PLAYREADY_DESCRIPTOR_VALUE: &str = "MSPR 2.0";
 
 impl RepresentationTrack {
     fn mime_type(&self) -> &'static str {
@@ -158,6 +134,8 @@ pub struct DashSink {
     suggested_presentation_delay_ms: u64,
     // empty writes no UTCTiming
     utc_timing_url: String,
+    widevine_license_url: String,
+    playready_license_url: String,
     max_files: u64,
     profile: DashProfile,
     // wall clock at the first frame, presentation time zero of a dynamic MPD
@@ -222,6 +200,8 @@ impl DashSink {
             minimum_update_period_ms: 0,
             suggested_presentation_delay_ms: 0,
             utc_timing_url: String::new(),
+            widevine_license_url: String::new(),
+            playready_license_url: String::new(),
             max_files: 0,
             profile: DashProfile::Live,
             availability_start_unix: None,
@@ -288,6 +268,56 @@ impl DashSink {
         Ok(())
     }
 
+    // ISO/IEC 23001-7 11.2: the scheme and key id from the sinf, plus one descriptor per pssh carrying the box, never the key
+    fn content_protections(
+        &self,
+        moov: &[u8],
+        entries: &[u8],
+    ) -> Result<Vec<ContentProtection>, &'static str> {
+        let Some(sinf) = protected_entry_sinf(entries) else {
+            return Ok(Vec::new());
+        };
+        let defaults = parse_sinf(sinf).map_err(|_| "the track's sinf is malformed")?;
+        let mut protections = Vec::from([ContentProtection {
+            scheme_id_uri: String::from(MP4_PROTECTION_SCHEME),
+            value: Some(String::from(defaults.scheme.scheme_type())),
+            default_kid: Some(uuid_text(&defaults.kid)),
+            pssh: None,
+            playready_object: None,
+            license_url: None,
+        }]);
+        let mut systems = Vec::new();
+        for (_, payload) in boxes(moov).filter(|(kind, _)| *kind == b"pssh") {
+            let bytes = mp4_box(b"pssh", payload);
+            let pssh = parse_pssh(&bytes).ok_or("a pssh box in the moov is malformed")?;
+            let (value, playready_object, license_url) = match pssh.system_id {
+                WIDEVINE_SYSTEM_ID => (None, None, self.widevine_license_url.as_str()),
+                PLAYREADY_SYSTEM_ID => (
+                    Some(String::from(PLAYREADY_DESCRIPTOR_VALUE)),
+                    Some(base64_encode(&pssh.data)),
+                    self.playready_license_url.as_str(),
+                ),
+                _ => (None, None, ""),
+            };
+            protections.push(ContentProtection {
+                scheme_id_uri: alloc::format!("urn:uuid:{}", uuid_text(&pssh.system_id)),
+                value,
+                default_kid: None,
+                pssh: Some(base64_encode(&bytes)),
+                playready_object,
+                license_url: (!license_url.is_empty()).then(|| String::from(license_url)),
+            });
+            systems.push(pssh.system_id);
+        }
+        if !self.widevine_license_url.is_empty() && !systems.contains(&WIDEVINE_SYSTEM_ID) {
+            return Err("widevine-license-url is set but the track has no Widevine pssh");
+        }
+        if !self.playready_license_url.is_empty() && !systems.contains(&PLAYREADY_SYSTEM_ID) {
+            return Err("playready-license-url is set but the track has no PlayReady pssh");
+        }
+        Ok(protections)
+    }
+
     // CMAF track files only: mp4mux without cmaf=true can mux several tracks into one
     // file and start fragments on non-sync samples, which DASH players cannot switch on
     fn check_cmaf_init(
@@ -322,11 +352,9 @@ impl DashSink {
                 "input {input}: the track's codec has no DASH codecs string"
             );
         })?;
-        let protections = content_protections(moov, entries).inspect_err(|_| {
-            g2g_error!(
-                self,
-                "input {input}: the track's protection boxes are malformed"
-            );
+        let protections = self.content_protections(moov, entries).map_err(|reason| {
+            g2g_error!(self, "input {input}: {reason}");
+            G2gError::CapsMismatch
         })?;
         Ok(RepresentationTrack {
             id: alloc::format!("{}_{input}", content_type(&entry)),
@@ -899,6 +927,12 @@ impl MultiInputElement for DashSink {
                 self.suggested_presentation_delay_ms = value.as_uint().ok_or(PropError::Type)?
             }
             "utc-timing-url" => self.utc_timing_url = value.as_str().ok_or(PropError::Type)?.into(),
+            "widevine-license-url" => {
+                self.widevine_license_url = value.as_str().ok_or(PropError::Type)?.into()
+            }
+            "playready-license-url" => {
+                self.playready_license_url = value.as_str().ok_or(PropError::Type)?.into()
+            }
             "max-files" => self.max_files = value.as_uint().ok_or(PropError::Type)?,
             "profile" => {
                 self.profile = match value.as_str().ok_or(PropError::Type)? {
@@ -933,6 +967,8 @@ impl MultiInputElement for DashSink {
                 Some(PropValue::Uint(self.suggested_presentation_delay_ms))
             }
             "utc-timing-url" => Some(PropValue::Str(self.utc_timing_url.clone())),
+            "widevine-license-url" => Some(PropValue::Str(self.widevine_license_url.clone())),
+            "playready-license-url" => Some(PropValue::Str(self.playready_license_url.clone())),
             "max-files" => Some(PropValue::Uint(self.max_files)),
             "profile" => Some(PropValue::Str(String::from(match self.profile {
                 DashProfile::Live => "live",
@@ -1007,6 +1043,16 @@ static DASHSINK_PROPS: &[PropertySpec] = &[
         "utc-timing-url",
         PropKind::Str,
         "live MPD UTCTiming http-xsdate URL (empty = not written)",
+    ),
+    PropertySpec::new(
+        "widevine-license-url",
+        PropKind::Str,
+        "Widevine license server, written as dashif:Laurl in the Widevine ContentProtection (empty = not written)",
+    ),
+    PropertySpec::new(
+        "playready-license-url",
+        PropKind::Str,
+        "PlayReady license server, written as dashif:Laurl in the PlayReady ContentProtection (empty = not written)",
     ),
     PropertySpec::new(
         "max-files",

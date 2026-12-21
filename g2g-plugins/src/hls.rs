@@ -91,6 +91,8 @@ pub struct Rendition {
 pub enum KeyMethod {
     Aes128,
     SampleAes,
+    // RFC 8216bis 4.4.4.4: fMP4 segments under the cenc scheme
+    SampleAesCtr,
 }
 
 /// The decryption context a preceding `#EXT-X-KEY` puts in effect for a segment.
@@ -108,6 +110,8 @@ pub struct SegmentKey {
     /// `tenc` / `seig` KID an fMP4 segment names, which is what lets a re-keyed
     /// stream pick the right key per sample.
     pub key_id: Option<[u8; 16]>,
+    /// `KEYFORMAT`, the DRM system the URI is for, `None` for the default "identity".
+    pub key_format: Option<String>,
 }
 
 /// A byte sub-range of a resource: HLS `#EXT-X-BYTERANGE` /
@@ -149,8 +153,8 @@ pub struct Segment {
     /// Segment duration in milliseconds (from `#EXTINF`, seconds * 1000), or the
     /// summed part durations for a segment still being produced.
     pub duration_ms: u32,
-    /// Decryption context from the `#EXT-X-KEY` in effect, `None` if unencrypted.
-    pub key: Option<SegmentKey>,
+    /// The `#EXT-X-KEY`s in effect, one per `KEYFORMAT`, empty if unencrypted.
+    pub keys: Vec<SegmentKey>,
     /// `#EXT-X-BYTERANGE` sub-range of `uri`, `None` for a whole-resource segment.
     pub byte_range: Option<ByteRange>,
     /// `#EXT-X-GAP`: the segment is missing and its URI must not be fetched
@@ -199,6 +203,8 @@ pub struct MasterPlaylist {
     /// grouped by `group_id`; a variant binds a group via its `audio_group` /
     /// `subtitles_group` / `video_group`.
     pub renditions: Vec<Rendition>,
+    /// `#EXT-X-SESSION-KEY`s, the keys the media playlists use, so a player can start DRM early.
+    pub session_keys: Vec<SegmentKey>,
 }
 
 impl MasterPlaylist {
@@ -366,9 +372,10 @@ pub fn parse(text: &str) -> Result<Playlist, HlsError> {
     let mut media_sequence = 0u64;
     let mut current_map: Option<InitSegment> = None;
     let mut end_list = false;
-    // The `#EXT-X-KEY` carries forward to every following segment until the next
-    // one changes or clears it.
-    let mut current_key: Option<SegmentKey> = None;
+    // RFC 8216bis 4.4.4.4: an `#EXT-X-KEY` applies until the next one with the same
+    // KEYFORMAT or a METHOD of NONE
+    let mut current_keys: Vec<SegmentKey> = Vec::new();
+    let mut session_keys = Vec::new();
     // A tag carries over to the next URI line: Some(duration_ms) for a segment,
     // or the variant being built for a stream-inf.
     let mut pending_segment: Option<u32> = None;
@@ -423,7 +430,15 @@ pub fn parse(text: &str) -> Result<Playlist, HlsError> {
                 });
             current_map = uri.map(|uri| InitSegment { uri, byte_range });
         } else if let Some(attrs) = line.strip_prefix("#EXT-X-KEY:") {
-            current_key = parse_key(attrs)?;
+            match parse_key(attrs)? {
+                Some(key) => {
+                    current_keys.retain(|current| current.key_format != key.key_format);
+                    current_keys.push(key);
+                }
+                None => current_keys.clear(),
+            }
+        } else if let Some(attrs) = line.strip_prefix("#EXT-X-SESSION-KEY:") {
+            session_keys.push(parse_key(attrs)?.ok_or(HlsError::MalformedKey)?);
         } else if let Some(attrs) = line.strip_prefix("#EXT-X-PART:") {
             pending_parts.push(parse_part(attrs, &pending_parts).ok_or(HlsError::MalformedPart)?);
         } else if let Some(attrs) = line.strip_prefix("#EXT-X-PART-INF:") {
@@ -472,7 +487,7 @@ pub fn parse(text: &str) -> Result<Playlist, HlsError> {
             segments.push(Segment {
                 uri,
                 duration_ms,
-                key: current_key.clone(),
+                keys: current_keys.clone(),
                 byte_range,
                 gap: core::mem::take(&mut pending_gap),
                 discontinuity: core::mem::take(&mut pending_discontinuity),
@@ -496,7 +511,7 @@ pub fn parse(text: &str) -> Result<Playlist, HlsError> {
         segments.push(Segment {
             uri: String::new(),
             duration_ms,
-            key: current_key.clone(),
+            keys: current_keys.clone(),
             byte_range: None,
             gap: pending_gap,
             discontinuity: pending_discontinuity,
@@ -509,6 +524,7 @@ pub fn parse(text: &str) -> Result<Playlist, HlsError> {
         Ok(Playlist::Master(MasterPlaylist {
             variants,
             renditions,
+            session_keys,
         }))
     } else {
         if media_sequence.checked_add(segments.len() as u64).is_none() {
@@ -613,6 +629,8 @@ fn parse_media(attrs: &str) -> Option<Rendition> {
     })
 }
 
+const IDENTITY_KEY_FORMAT: &str = "identity";
+
 /// Parse an `#EXT-X-KEY` attribute list. `METHOD=NONE` yields `None`, clearing
 /// encryption.
 fn parse_key(attrs: &str) -> Result<Option<SegmentKey>, HlsError> {
@@ -622,6 +640,7 @@ fn parse_key(attrs: &str) -> Result<Option<SegmentKey>, HlsError> {
         Some("NONE") => return Ok(None),
         Some("AES-128") => KeyMethod::Aes128,
         Some("SAMPLE-AES") => KeyMethod::SampleAes,
+        Some("SAMPLE-AES-CTR") => KeyMethod::SampleAesCtr,
         _ => return Err(HlsError::MalformedKey),
     };
     let uri = String::from(find("URI").ok_or(HlsError::MalformedKey)?.trim_matches('"'));
@@ -635,6 +654,10 @@ fn parse_key(attrs: &str) -> Result<Option<SegmentKey>, HlsError> {
         uri,
         iv: hex_attribute("IV")?,
         key_id: hex_attribute("KEYID")?,
+        key_format: find("KEYFORMAT")
+            .map(|format| format.trim_matches('"'))
+            .filter(|format| *format != IDENTITY_KEY_FORMAT)
+            .map(String::from),
     }))
 }
 
@@ -721,6 +744,9 @@ fn media_type_name(media_type: MediaType) -> &'static str {
 // RFC 8216 4.3.4: the renditions, then each variant's EXT-X-STREAM-INF and URI
 pub fn write_master(playlist: &MasterPlaylist) -> String {
     let mut out = String::from("#EXTM3U\n#EXT-X-VERSION:6\n#EXT-X-INDEPENDENT-SEGMENTS\n");
+    for key in &playlist.session_keys {
+        let _ = writeln!(out, "#EXT-X-SESSION-KEY:{}", key_attributes(key));
+    }
     for rendition in &playlist.renditions {
         let _ = write!(
             out,
@@ -803,12 +829,12 @@ pub fn write_media(playlist: &MediaPlaylist) -> String {
             seconds_text(part_target_ms)
         );
     }
-    let mut key_in_effect: Option<&SegmentKey> = None;
+    let mut keys_in_effect: &[SegmentKey] = &[];
     let mut map_in_effect: Option<&InitSegment> = None;
     for segment in &playlist.segments {
-        if segment.key.as_ref() != key_in_effect {
-            out.push_str(&key_tag(segment.key.as_ref()));
-            key_in_effect = segment.key.as_ref();
+        if segment.keys != keys_in_effect {
+            out.push_str(&key_tags(keys_in_effect, &segment.keys));
+            keys_in_effect = &segment.keys;
         }
         if segment.discontinuity {
             out.push_str("#EXT-X-DISCONTINUITY\n");
@@ -866,25 +892,44 @@ fn seconds_text(milliseconds: u32) -> String {
     alloc::format!("{}.{:03}", milliseconds / 1000, milliseconds % 1000)
 }
 
-/// The `#EXT-X-KEY` line putting `key` in effect (`METHOD=NONE` for `None`).
-fn key_tag(key: Option<&SegmentKey>) -> String {
-    let Some(key) = key else {
-        return String::from("#EXT-X-KEY:METHOD=NONE\n");
-    };
+// RFC 8216bis 4.4.4.4: a key stays in effect until a tag with its KEYFORMAT replaces it, so dropping a format needs a METHOD=NONE first
+fn key_tags(previous: &[SegmentKey], next: &[SegmentKey]) -> String {
+    let mut tags = String::new();
+    let replaces_every_format = previous
+        .iter()
+        .all(|old| next.iter().any(|new| new.key_format == old.key_format));
+    if !replaces_every_format {
+        tags.push_str("#EXT-X-KEY:METHOD=NONE\n");
+    }
+    for key in next {
+        tags.push_str("#EXT-X-KEY:");
+        tags.push_str(&key_attributes(key));
+        tags.push('\n');
+    }
+    tags
+}
+
+fn key_attributes(key: &SegmentKey) -> String {
     let method = match key.method {
         KeyMethod::Aes128 => "AES-128",
         KeyMethod::SampleAes => "SAMPLE-AES",
+        KeyMethod::SampleAesCtr => "SAMPLE-AES-CTR",
     };
-    let mut line = String::new();
-    let _ = write!(line, "#EXT-X-KEY:METHOD={method},URI=\"{}\"", key.uri);
+    let mut attributes = String::new();
+    let _ = write!(attributes, "METHOD={method},URI=\"{}\"", key.uri);
     if let Some(iv) = key.iv {
-        let _ = write!(line, ",IV=0x{}", hex_encode(&iv));
+        let _ = write!(attributes, ",IV=0x{}", hex_encode(&iv));
     }
     if let Some(kid) = key.key_id {
-        let _ = write!(line, ",KEYID=0x{}", hex_encode(&kid));
+        let _ = write!(attributes, ",KEYID=0x{}", hex_encode(&kid));
     }
-    line.push('\n');
-    line
+    if let Some(format) = &key.key_format {
+        let _ = write!(
+            attributes,
+            ",KEYFORMAT=\"{format}\",KEYFORMATVERSIONS=\"1\""
+        );
+    }
+    attributes
 }
 
 #[cfg(test)]
@@ -933,7 +978,7 @@ mod tests {
             Segment {
                 uri: "seg0.ts".into(),
                 duration_ms: 9009,
-                key: None,
+                keys: Vec::new(),
                 byte_range: None,
                 gap: false,
                 discontinuity: false,
@@ -1203,34 +1248,67 @@ mod tests {
         let mut iv1 = [0u8; 16];
         iv1[15] = 1;
         assert_eq!(
-            m.segments[0].key,
-            Some(SegmentKey {
+            m.segments[0].keys,
+            [SegmentKey {
                 method: KeyMethod::Aes128,
                 uri: "k1.key".into(),
                 iv: Some(iv1),
-                key_id: None
-            }),
+                key_id: None,
+                key_format: None,
+            }],
         );
         // The key carries forward to the next segment unchanged.
-        assert_eq!(m.segments[1].key, m.segments[0].key);
+        assert_eq!(m.segments[1].keys, m.segments[0].keys);
         // METHOD=NONE clears it.
-        assert_eq!(m.segments[2].key, None);
+        assert!(m.segments[2].keys.is_empty());
         // A new key with no IV defaults to a sequence-derived IV (resolved later).
         assert_eq!(
-            m.segments[3].key,
-            Some(SegmentKey {
+            m.segments[3].keys,
+            [SegmentKey {
                 method: KeyMethod::Aes128,
                 uri: "k2.key".into(),
                 iv: None,
-                key_id: None
-            }),
+                key_id: None,
+                key_format: None,
+            }],
         );
+    }
+
+    #[test]
+    fn keys_with_different_keyformats_apply_together_until_their_own_format_replaces_them() {
+        let text = "#EXTM3U\n\
+            #EXT-X-KEY:METHOD=SAMPLE-AES-CTR,URI=\"k1.key\",KEYFORMAT=\"identity\"\n\
+            #EXT-X-KEY:METHOD=SAMPLE-AES-CTR,URI=\"data:text/plain;base64,AAAA\",KEYFORMAT=\"urn:uuid:edef8ba9-79d6-4ace-a3c8-27dcd51d21ed\",KEYFORMATVERSIONS=\"1\"\n\
+            #EXTINF:4.0,\n\
+            seg0.m4s\n\
+            #EXT-X-KEY:METHOD=SAMPLE-AES-CTR,URI=\"k2.key\"\n\
+            #EXTINF:4.0,\n\
+            seg1.m4s\n";
+        let Playlist::Media(m) = parse(text).unwrap() else {
+            panic!("expected media playlist");
+        };
+        let uris = |segment: &Segment| -> Vec<String> {
+            segment.keys.iter().map(|key| key.uri.clone()).collect()
+        };
+        assert_eq!(
+            uris(&m.segments[0]),
+            ["k1.key", "data:text/plain;base64,AAAA"]
+        );
+        assert_eq!(m.segments[0].keys[0].key_format, None);
+        assert_eq!(
+            uris(&m.segments[1]),
+            ["data:text/plain;base64,AAAA", "k2.key"]
+        );
+        assert!(m.segments[1]
+            .keys
+            .iter()
+            .all(|key| key.method == KeyMethod::SampleAesCtr));
     }
 
     #[test]
     fn a_key_that_cannot_be_applied_fails_the_playlist() {
         for key in [
-            "METHOD=SAMPLE-AES-CTR,URI=\"k.key\"",
+            "METHOD=SAMPLE-AES-CBC,URI=\"k.key\"",
             "URI=\"k.key\"",
             "METHOD=AES-128",
             "METHOD=AES-128,URI=\"k.key\",IV=0x01",
@@ -1252,6 +1330,14 @@ mod tests {
             uri: "k.key".into(),
             iv: Some(iv),
             key_id: None,
+            key_format: None,
+        };
+        let drm_key = SegmentKey {
+            method: KeyMethod::Aes128,
+            uri: "skd://key".into(),
+            iv: None,
+            key_id: Some([7; 16]),
+            key_format: Some("com.apple.streamingkeydelivery".into()),
         };
         let init = InitSegment {
             uri: "init.mp4".into(),
@@ -1264,7 +1350,7 @@ mod tests {
                 Segment {
                     uri: "seg0.m4s".into(),
                     duration_ms: 4000,
-                    key: None,
+                    keys: Vec::new(),
                     byte_range: None,
                     gap: false,
                     discontinuity: false,
@@ -1274,7 +1360,7 @@ mod tests {
                 Segment {
                     uri: "seg1.m4s".into(),
                     duration_ms: 3960,
-                    key: Some(key.clone()),
+                    keys: alloc::vec![key.clone(), drm_key],
                     byte_range: Some(ByteRange {
                         offset: 900,
                         length: 250,
@@ -1287,7 +1373,7 @@ mod tests {
                 Segment {
                     uri: "seg2.m4s".into(),
                     duration_ms: 120,
-                    key: Some(key),
+                    keys: alloc::vec![key],
                     byte_range: None,
                     gap: false,
                     discontinuity: true,
@@ -1536,6 +1622,13 @@ mod tests {
                     autoselect: false,
                 },
             ]),
+            session_keys: Vec::from([SegmentKey {
+                method: KeyMethod::SampleAes,
+                uri: String::from("skd://key"),
+                iv: None,
+                key_id: None,
+                key_format: Some(String::from("com.apple.streamingkeydelivery")),
+            }]),
         };
         assert_eq!(
             parse(&write_master(&master)).unwrap(),
@@ -1555,7 +1648,7 @@ mod tests {
         let segment = |uri: &str, parts: Vec<Part>| Segment {
             uri: String::from(uri),
             duration_ms: 500 * parts.len() as u32,
-            key: None,
+            keys: Vec::new(),
             byte_range: None,
             gap: false,
             discontinuity: false,
