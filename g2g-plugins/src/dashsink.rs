@@ -22,11 +22,14 @@ use g2g_core::{
 
 use crate::filesink::path_io_err;
 use crate::fmp4segment::{Fmp4Segment, Fmp4Segmenter};
-use crate::mp4box::{boxes, find_box, find_path, sample_entry_info, SampleEntryInfo};
-use crate::mpd::{
-    write_mpd, Mpd, Period, Representation, SegmentSource, SegmentTemplate, TimelineEntry,
-    TimelineRepeat, UtcTiming,
+use crate::mp4box::{
+    boxes, find_box, find_path, mp4_box, protected_entry_sinf, sample_entry_info, SampleEntryInfo,
 };
+use crate::mpd::{
+    write_mpd, ContentProtection, Mpd, Period, Representation, SegmentSource, SegmentTemplate,
+    TimelineEntry, TimelineRepeat, UtcTiming, MP4_PROTECTION_SCHEME,
+};
+use crate::textencoding::{base64_encode, uuid_text};
 
 const INIT_TEMPLATE: &str = "$RepresentationID$_init.mp4";
 const MEDIA_TEMPLATE: &str = "$RepresentationID$_$Number%05d$.m4s";
@@ -40,6 +43,35 @@ struct RepresentationTrack {
     id: String,
     entry: SampleEntryInfo,
     timescale: u32,
+    content_protections: Vec<ContentProtection>,
+}
+
+// ISO/IEC 23001-7 11.2: the scheme and key id from the sinf, plus one descriptor per pssh carrying the box, never the key
+fn content_protections(moov: &[u8], entries: &[u8]) -> Result<Vec<ContentProtection>, G2gError> {
+    let Some(sinf) = protected_entry_sinf(entries) else {
+        return Ok(Vec::new());
+    };
+    let defaults = crate::cenc::parse_sinf(sinf)?;
+    let mut protections = Vec::from([ContentProtection {
+        scheme_id_uri: String::from(MP4_PROTECTION_SCHEME),
+        value: Some(String::from(defaults.scheme.scheme_type())),
+        default_kid: Some(uuid_text(&defaults.kid)),
+        pssh: None,
+    }]);
+    for (_, pssh) in boxes(moov).filter(|(kind, _)| *kind == b"pssh") {
+        // pssh: version and flags, then the 16-byte SystemID
+        let system_id: &[u8; 16] = pssh
+            .get(4..20)
+            .and_then(|id| id.try_into().ok())
+            .ok_or(G2gError::CapsMismatch)?;
+        protections.push(ContentProtection {
+            scheme_id_uri: alloc::format!("urn:uuid:{}", uuid_text(system_id)),
+            value: None,
+            default_kid: None,
+            pssh: Some(base64_encode(&mp4_box(b"pssh", pssh))),
+        });
+    }
+    Ok(protections)
 }
 
 impl RepresentationTrack {
@@ -178,7 +210,11 @@ impl DashSink {
 
     // CMAF track files only: mp4mux without cmaf=true can mux several tracks into one
     // file and start fragments on non-sync samples, which DASH players cannot switch on
-    fn check_cmaf_init(&self, input: usize, init: &[u8]) -> Result<SampleEntryInfo, G2gError> {
+    fn check_cmaf_init(
+        &self,
+        input: usize,
+        init: &[u8],
+    ) -> Result<(SampleEntryInfo, Vec<ContentProtection>), G2gError> {
         let ftyp = find_box(init, b"ftyp").ok_or(G2gError::CapsMismatch)?;
         // ftyp: major brand, minor version, then the compatible brands
         let is_cmaf = ftyp
@@ -199,12 +235,19 @@ impl DashSink {
         let stsd = find_path(moov, &[b"trak", b"mdia", b"minf", b"stbl", b"stsd"])
             .ok_or(G2gError::CapsMismatch)?;
         let entries = stsd.get(8..).ok_or(G2gError::CapsMismatch)?;
-        sample_entry_info(entries).inspect_err(|_| {
+        let entry = sample_entry_info(entries).inspect_err(|_| {
             g2g_error!(
                 self,
                 "input {input}: the track's codec has no DASH codecs string"
             );
-        })
+        })?;
+        let protections = content_protections(moov, entries).inspect_err(|_| {
+            g2g_error!(
+                self,
+                "input {input}: the track's protection boxes are malformed"
+            );
+        })?;
+        Ok((entry, protections))
     }
 
     fn start_representation(&mut self, input: usize) -> Result<(), G2gError> {
@@ -213,7 +256,7 @@ impl DashSink {
             return Ok(());
         };
         let init = state.segmenter.init().to_vec();
-        let entry = self.check_cmaf_init(input, &init)?;
+        let (entry, content_protections) = self.check_cmaf_init(input, &init)?;
         let kind = match entry {
             SampleEntryInfo::Video { .. } => "video",
             SampleEntryInfo::Audio { .. } => "audio",
@@ -222,6 +265,7 @@ impl DashSink {
             id: alloc::format!("{kind}_{input}"),
             entry,
             timescale,
+            content_protections,
         };
         self.write_file(
             &alloc::format!("{}_init.mp4", track.id),
@@ -326,6 +370,7 @@ impl DashSink {
                 height,
                 codecs: Some(codecs.clone()),
                 mime_type: Some(String::from(mime_type)),
+                content_protections: track.content_protections.clone(),
                 source: SegmentSource::Template(SegmentTemplate {
                     initialization: Some(String::from(INIT_TEMPLATE)),
                     media: String::from(MEDIA_TEMPLATE),

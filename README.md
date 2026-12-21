@@ -80,7 +80,7 @@ g2g-launch 'filesrc location=clip.mp4 ! qtdemux name=d
 
 **Encrypt an MP4 with Common Encryption**
 
-The build needs the `mp4-cenc` feature. Players decrypt it with the same key, for example `ffmpeg -decryption_key <key> -i clip-cbcs.mp4`.
+The build needs the `mp4-cenc` feature. Players decrypt it with the same key, for example `ffmpeg -decryption_key <key> -i clip-cbcs.mp4`. With `cmaf=true`, `dashsink` lists the key id in the MPD, and `hlssink key-uri=<url>` writes the `cbcs` key tag. Serve the key at that URL yourself.
 
 ```sh
 g2g-launch 'filesrc location=clip.mp4 ! qtdemux name=d

@@ -45,7 +45,23 @@ pub struct Representation {
     pub mime_type: Option<String>,
     /// How this Representation's segments are addressed.
     pub source: SegmentSource,
+    // its own ContentProtection descriptors and its AdaptationSet's
+    pub content_protections: Vec<ContentProtection>,
 }
+
+// ISO/IEC 23009-1 5.8.4.1 with the ISO/IEC 23001-7 cenc attributes
+#[derive(Debug, Clone, PartialEq)]
+pub struct ContentProtection {
+    pub scheme_id_uri: String,
+    pub value: Option<String>,
+    // cenc:default_KID, the key id in UUID form
+    pub default_kid: Option<String>,
+    // cenc:pssh, a whole pssh box in base64
+    pub pssh: Option<String>,
+}
+
+pub const MP4_PROTECTION_SCHEME: &str = "urn:mpeg:dash:mp4protection:2011";
+const CENC_NAMESPACE: &str = "urn:mpeg:cenc:2013";
 
 /// How a Representation addresses its segments.
 #[derive(Debug, Clone, PartialEq)]
@@ -1017,6 +1033,14 @@ pub fn write_mpd(mpd: &Mpd) -> Result<String, MpdError> {
             );
         }
     }
+    let protected = mpd
+        .periods
+        .iter()
+        .flat_map(|period| &period.representations)
+        .any(|representation| !representation.content_protections.is_empty());
+    if protected {
+        let _ = write!(out, " xmlns:cenc=\"{CENC_NAMESPACE}\"");
+    }
     out.push_str(">\n");
     if let Some(base_url) = &mpd.base_url {
         let _ = writeln!(out, "  <BaseURL>{}</BaseURL>", xml_escape(base_url));
@@ -1055,6 +1079,9 @@ fn write_period(out: &mut String, period: &Period) -> Result<(), MpdError> {
             return Err(MpdError::Invalid);
         };
         out.push_str("    <AdaptationSet segmentAlignment=\"true\">\n");
+        for protection in &representation.content_protections {
+            write_content_protection(out, protection);
+        }
         let _ = write!(
             out,
             "      <Representation id=\"{}\" bandwidth=\"{}\"",
@@ -1079,6 +1106,31 @@ fn write_period(out: &mut String, period: &Period) -> Result<(), MpdError> {
     }
     out.push_str("  </Period>\n");
     Ok(())
+}
+
+fn write_content_protection(out: &mut String, protection: &ContentProtection) {
+    use core::fmt::Write;
+    let _ = write!(
+        out,
+        "      <ContentProtection schemeIdUri=\"{}\"",
+        xml_escape(&protection.scheme_id_uri)
+    );
+    if let Some(value) = &protection.value {
+        let _ = write!(out, " value=\"{}\"", xml_escape(value));
+    }
+    if let Some(default_kid) = &protection.default_kid {
+        let _ = write!(out, " cenc:default_KID=\"{}\"", xml_escape(default_kid));
+    }
+    match &protection.pssh {
+        Some(pssh) => {
+            let _ = writeln!(
+                out,
+                "><cenc:pssh>{}</cenc:pssh></ContentProtection>",
+                xml_escape(pssh)
+            );
+        }
+        None => out.push_str("/>\n"),
+    }
 }
 
 fn write_segment_template(out: &mut String, template: &SegmentTemplate) {
@@ -1181,6 +1233,7 @@ fn parse_period(node: Node, start_secs: f64) -> Period {
             codecs: inherited(rep, "codecs").map(String::from),
             mime_type: inherited(rep, "mimeType").map(String::from),
             source,
+            content_protections: content_protections(rep),
         });
     }
     Period {
@@ -1194,6 +1247,29 @@ fn parse_period(node: Node, start_secs: f64) -> Period {
             .map(|s| String::from(s.trim())),
         representations,
     }
+}
+
+// a descriptor without the mandatory schemeIdUri names no scheme, so it is skipped
+fn content_protections(rep: Node) -> Vec<ContentProtection> {
+    rep.ancestors()
+        .take_while(|node| !node.has_tag_name("Period"))
+        .flat_map(|node| node.children())
+        .filter(|node| node.has_tag_name("ContentProtection"))
+        .filter_map(|node| {
+            Some(ContentProtection {
+                scheme_id_uri: String::from(node.attribute("schemeIdUri")?),
+                value: node.attribute("value").map(String::from),
+                default_kid: node
+                    .attribute((CENC_NAMESPACE, "default_KID"))
+                    .map(String::from),
+                pssh: node
+                    .children()
+                    .find(|child| child.has_tag_name((CENC_NAMESPACE, "pssh")))
+                    .and_then(|child| child.text())
+                    .map(|text| String::from(text.trim())),
+            })
+        })
+        .collect()
 }
 
 /// The addressing for a Representation: its nearest `SegmentList` (preferred when
@@ -2667,6 +2743,22 @@ mod tests {
                     height: Some(720),
                     codecs: Some(String::from("avc1.64001F")),
                     mime_type: Some(String::from("video/mp4")),
+                    content_protections: Vec::from([
+                        ContentProtection {
+                            scheme_id_uri: String::from(MP4_PROTECTION_SCHEME),
+                            value: Some(String::from("cbcs")),
+                            default_kid: Some(String::from("10213243-5465-7687-98a9-bacbdcedfe0f")),
+                            pssh: None,
+                        },
+                        ContentProtection {
+                            scheme_id_uri: String::from(
+                                "urn:uuid:1077efec-c0b2-4d02-ace3-3c1e52e2fb4b",
+                            ),
+                            value: None,
+                            default_kid: None,
+                            pssh: Some(String::from("AAAANHBzc2g=")),
+                        },
+                    ]),
                     source: SegmentSource::Template(SegmentTemplate {
                         initialization: Some(String::from("$RepresentationID$_init.mp4")),
                         media: String::from("$RepresentationID$_$Number%05d$.m4s"),

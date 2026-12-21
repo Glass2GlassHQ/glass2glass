@@ -256,6 +256,12 @@ libraries installed.
 
 ## Adaptive streaming (HLS / DASH)
 
+- `dashsrc` decrypts CENC with a `CencKeyHandle`, as `hlssrc`, `fmp4demux` and
+  `mp4demuxn` do.
+- `mp4mux` encryption: subsample rules for AV1, VP9 and the other codecs it
+  writes, a key per track, key rotation through `seig` sample groups, and
+  progressive (`fragmented=false`) files.
+- `hlssink` SAMPLE-AES for MPEG-TS segments, which needs a TS sample encryptor.
 - **HLS / CENC:** the multi-key shapes (`senc` v1/v2, multi-key `seig`
   entries) stay declined fail-loud: the 23001-7:2023 syntax is paywalled and
   the two available sources (the MPEG proposal and GPAC) contradict each

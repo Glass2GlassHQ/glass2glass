@@ -902,12 +902,13 @@ const MAX_SUBSAMPLE_CLEAR_BYTES: usize = u16::MAX as usize;
 const AVCC_LENGTH_SIZE: usize = 4;
 
 impl CencScheme {
-    fn fourcc(self) -> &'static [u8; 4] {
+    // the schm scheme_type, also the DASH mp4protection value
+    pub(crate) fn scheme_type(self) -> &'static str {
         match self {
-            CencScheme::Cenc => b"cenc",
-            CencScheme::Cens => b"cens",
-            CencScheme::Cbc1 => b"cbc1",
-            CencScheme::Cbcs => b"cbcs",
+            CencScheme::Cenc => "cenc",
+            CencScheme::Cens => "cens",
+            CencScheme::Cbc1 => "cbc1",
+            CencScheme::Cbcs => "cbcs",
         }
     }
 }
@@ -940,7 +941,7 @@ impl SampleEncryption {
 #[cfg_attr(not(feature = "mp4-cenc"), allow(dead_code))]
 pub(crate) fn sinf_box(original_format: &[u8; 4], defaults: &CencDefaults) -> Vec<u8> {
     let frma = mp4_box(b"frma", original_format);
-    let mut schm_payload = defaults.scheme.fourcc().to_vec();
+    let mut schm_payload = defaults.scheme.scheme_type().as_bytes().to_vec();
     schm_payload.extend_from_slice(&SCHEME_VERSION.to_be_bytes());
     let schm = full_box(b"schm", 0, 0, &schm_payload);
     // tenc version 0 has no pattern byte

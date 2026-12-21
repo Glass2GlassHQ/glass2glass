@@ -2253,6 +2253,14 @@ never sees a partial one.
 file is the muxer's byte stream unchanged, and `max-files` deletes nothing.
 ffmpeg plays both carriers from disk and over HTTP (`m896_hlssink`).
 
+An fMP4 init segment whose sample entry carries a `cbcs` `sinf` gets
+`#EXT-X-KEY:METHOD=SAMPLE-AES,URI=<key-uri>,KEYID=0x<kid>`. With no `KEYFORMAT`
+the key format is `identity` (RFC 8216), so the app serves the 16-byte key at
+`key-uri`, and `hlssink` never writes it. A protected init segment without
+`key-uri` fails, and so does a `cenc` one, because HLS has no SAMPLE-AES-CTR
+method and `hlssrc` does not play it. `key-uri` on MPEG-TS input fails configure.
+`hlssrc` plays the result back to the clear access units (`m2784_cenc_packaging`).
+
 ### dashsink
 
 `dashsink::DashSink` (`dash`) writes a DASH MPD and its segments. Each input pad
@@ -2288,6 +2296,14 @@ with `startNumber` and the first `t` advanced to match and
 reached EOS the MPD turns static with a `mediaPresentationDuration`, as gst's
 `dashsink2` does. The `http-server` feature serves the MPD, init segments and
 segments through the same `FileServer` as `hlssink` (`m2782_dashsink_live`).
+
+An init segment with an `encv` or `enca` sample entry gets ContentProtection on
+its AdaptationSet: `urn:mpeg:dash:mp4protection:2011` with the scheme as `value`
+and `cenc:default_KID`, both read by `parse_sinf`, then one descriptor per `pssh`
+in the `moov`, named by its SystemID, with the box in `cenc:pssh`. `@codecs`
+names the codec in the `sinf`'s `frma`. The key never goes into the MPD. ffmpeg's
+DASH demuxer takes no `-decryption_key`, so the presentation is checked only
+through the parsed MPD.
 
 ### HTTP serving
 

@@ -23,6 +23,19 @@ pub fn hex_encode(bytes: &[u8]) -> String {
     text
 }
 
+// RFC 9562 text form: lowercase hex in 8-4-4-4-12 groups
+pub fn uuid_text(bytes: &[u8; 16]) -> String {
+    let hex = hex_encode(bytes);
+    alloc::format!(
+        "{}-{}-{}-{}-{}",
+        &hex[..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..]
+    )
+}
+
 pub fn hex_decode(text: &str) -> Option<Vec<u8>> {
     let mut bytes = Vec::new();
     hex_decode_into(text, &mut bytes)?;

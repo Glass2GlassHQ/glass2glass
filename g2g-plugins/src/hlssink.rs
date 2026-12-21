@@ -49,9 +49,13 @@ use g2g_core::{
     PropKind, PropValue, PropertySpec,
 };
 
+use crate::cenc::{parse_sinf, CencScheme};
 use crate::filesink::{io_err, path_io_err};
 use crate::fmp4segment::Fmp4Segmenter;
-use crate::hls::{write_media, ByteRange, InitSegment, MediaPlaylist, Segment};
+use crate::hls::{
+    write_media, ByteRange, InitSegment, KeyMethod, MediaPlaylist, Segment, SegmentKey,
+};
+use crate::mp4box::{boxes, find_box, find_path, protected_entry_sinf};
 use crate::multifilesink::expand;
 use g2g_core::log::short_type_name;
 
@@ -96,6 +100,10 @@ pub struct HlsSink {
     /// Segment files on disk in write order, for `max-files` pruning.
     on_disk: VecDeque<String>,
     segments_written: u64,
+    // empty when the stream is clear
+    key_uri: String,
+    // the #EXT-X-KEY an encrypted init segment puts in effect
+    segment_key: Option<SegmentKey>,
     #[cfg(feature = "http-server")]
     http_address: String,
     // `None` serves nothing, `Some(0)` lets the OS pick the port
@@ -145,6 +153,8 @@ impl HlsSink {
             open_duration_ns: 0,
             fmp4: Fmp4Segmenter::default(),
             written_init_segment: None,
+            key_uri: String::new(),
+            segment_key: None,
             segment_start_pts_ns: 0,
             last_pts_ns: None,
             frame_duration_ns: 0,
@@ -309,8 +319,49 @@ impl HlsSink {
         Ok(range)
     }
 
+    // RFC 8216 4.3.2.4: SAMPLE-AES over fMP4 is cbcs, and HLS has no method for cenc
+    fn segment_key(&self, init: &[u8]) -> Result<Option<SegmentKey>, G2gError> {
+        let refuse = |reason: &str| {
+            g2g_core::g2g_error!(
+                g2g_core::log::Target::category(short_type_name::<Self>()),
+                "{reason}"
+            );
+            G2gError::CapsMismatch
+        };
+        let moov = find_box(init, b"moov").ok_or(G2gError::CapsMismatch)?;
+        let mut key_id = None;
+        for (_, trak) in boxes(moov).filter(|(kind, _)| *kind == b"trak") {
+            let sinf = find_path(trak, &[b"mdia", b"minf", b"stbl", b"stsd"])
+                .and_then(|stsd| stsd.get(8..))
+                .and_then(protected_entry_sinf);
+            let Some(sinf) = sinf else {
+                continue;
+            };
+            let defaults = parse_sinf(sinf)?;
+            if defaults.scheme != CencScheme::Cbcs {
+                return Err(refuse(
+                    "HLS signals cbcs only, there is no SAMPLE-AES method for cenc",
+                ));
+            }
+            key_id = Some(defaults.kid);
+        }
+        let Some(key_id) = key_id else {
+            return Ok(None);
+        };
+        if self.key_uri.is_empty() {
+            return Err(refuse("an encrypted init segment needs key-uri"));
+        }
+        Ok(Some(SegmentKey {
+            method: KeyMethod::SampleAes,
+            uri: self.key_uri.clone(),
+            iv: None,
+            key_id: Some(key_id),
+        }))
+    }
+
     fn write_init(&mut self) -> Result<(), G2gError> {
         let init = self.fmp4.init().to_vec();
+        self.segment_key = self.segment_key(&init)?;
         let (path, byte_range) = if self.single_media_file.is_empty() {
             fs::write(&self.init_location, &init).map_err(|e| {
                 path_io_err(short_type_name::<Self>(), "write", &self.init_location, e)
@@ -356,7 +407,7 @@ impl HlsSink {
         self.playlist.segments.push(Segment {
             uri: self.playlist_uri(&path),
             duration_ms: (duration_ns / 1_000_000) as u32,
-            key: None,
+            key: self.segment_key.clone(),
             byte_range,
             gap: false,
             discontinuity: false,
@@ -501,7 +552,12 @@ impl AsyncElement for HlsSink {
     }
 
     fn configure_pipeline(&mut self, absolute_caps: &Caps) -> Result<ConfigureOutcome, G2gError> {
-        self.encoding = Some(encoding_of(absolute_caps)?);
+        let encoding = encoding_of(absolute_caps)?;
+        // MPEG-TS SAMPLE-AES needs a TS encryptor, which g2g has not got
+        if encoding == ByteStreamEncoding::MpegTs && !self.key_uri.is_empty() {
+            return Err(G2gError::CapsMismatch);
+        }
+        self.encoding = Some(encoding);
         #[cfg(feature = "http-server")]
         if let (Some(port), None) = (self.http_port, &self.file_server) {
             self.file_server = Some(crate::httpserver::FileServer::bind(
@@ -585,6 +641,7 @@ impl AsyncElement for HlsSink {
             }
             "playlist-length" => self.playlist_length = value.as_uint().ok_or(PropError::Type)?,
             "max-files" => self.max_files = value.as_uint().ok_or(PropError::Type)?,
+            "key-uri" => self.key_uri = value.as_str().ok_or(PropError::Type)?.into(),
             #[cfg(feature = "http-server")]
             "http-address" => self.http_address = value.as_str().ok_or(PropError::Type)?.into(),
             #[cfg(feature = "http-server")]
@@ -608,6 +665,7 @@ impl AsyncElement for HlsSink {
             "target-duration" => Some(PropValue::Uint(self.target_duration_secs)),
             "playlist-length" => Some(PropValue::Uint(self.playlist_length)),
             "max-files" => Some(PropValue::Uint(self.max_files)),
+            "key-uri" => Some(PropValue::Str(self.key_uri.clone())),
             #[cfg(feature = "http-server")]
             "http-address" => Some(PropValue::Str(self.http_address.clone())),
             #[cfg(feature = "http-server")]
@@ -668,6 +726,11 @@ static HLSSINK_PROPS: &[PropertySpec] = &[
         "max-files",
         PropKind::Uint,
         "segment files kept on disk (0 = all)",
+    ),
+    PropertySpec::new(
+        "key-uri",
+        PropKind::Str,
+        "URI of the content key, written as the SAMPLE-AES #EXT-X-KEY of a cbcs-encrypted fMP4 stream; the app serves the key there (empty = clear stream)",
     ),
     #[cfg(feature = "http-server")]
     PropertySpec::new(

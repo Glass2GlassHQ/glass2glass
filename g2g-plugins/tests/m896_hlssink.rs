@@ -331,6 +331,7 @@ fn properties_round_trip_and_the_registry_resolves_the_gst_names() {
         ("playlist-location", "/tmp/p.m3u8"),
         ("init-location", "/tmp/init.mp4"),
         ("playlist-root", "https://cdn/hls"),
+        ("key-uri", "https://keys/clip.key"),
     ];
     for (name, value) in string_props {
         assert!(declares(sink.properties(), name), "{name} is declared");

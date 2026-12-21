@@ -339,15 +339,30 @@ pub(crate) enum SampleEntryInfo {
 }
 
 // ISO/IEC 14496-12 VisualSampleEntry and AudioSampleEntry fixed parts, ahead of the child boxes
-#[cfg(any(feature = "dash", feature = "moqt"))]
 const VISUAL_SAMPLE_ENTRY_LEN: usize = 78;
-#[cfg(any(feature = "dash", feature = "moqt"))]
 const AUDIO_SAMPLE_ENTRY_LEN: usize = 28;
+
+// ISO/IEC 23001-7 8.2: encv and enca carry a sinf whose frma keeps the original format
+pub(crate) fn protected_entry_sinf(entries: &[u8]) -> Option<&[u8]> {
+    let (fourcc, entry) = boxes(entries).next()?;
+    let children_at = match fourcc {
+        b"encv" => VISUAL_SAMPLE_ENTRY_LEN,
+        b"enca" => AUDIO_SAMPLE_ENTRY_LEN,
+        _ => return None,
+    };
+    find_entry_child(entry.get(children_at..)?, b"sinf")
+}
 
 // the RFC 6381 codecs string and geometry of the first entry in an stsd's entry list
 #[cfg(any(feature = "dash", feature = "moqt"))]
 pub(crate) fn sample_entry_info(entries: &[u8]) -> Result<SampleEntryInfo, G2gError> {
-    let (fourcc, entry) = boxes(entries).next().ok_or(G2gError::CapsMismatch)?;
+    let (stored_fourcc, entry) = boxes(entries).next().ok_or(G2gError::CapsMismatch)?;
+    let fourcc: &[u8; 4] = match protected_entry_sinf(entries) {
+        Some(sinf) => find_box(sinf, b"frma")
+            .and_then(|frma| frma.try_into().ok())
+            .ok_or(G2gError::CapsMismatch)?,
+        None => stored_fourcc,
+    };
     let video_child = |kind: &[u8; 4]| {
         entry
             .get(VISUAL_SAMPLE_ENTRY_LEN..)
@@ -1064,6 +1079,32 @@ mod tests {
             }
         );
         assert!(sample_entry_info(&video_entry(b"mp4v", &[])).is_err());
+    }
+
+    #[cfg(all(feature = "dash", feature = "mp4-cenc"))]
+    #[test]
+    fn sample_entry_info_reads_an_encrypted_entry_as_its_original_codec() {
+        let stream = include_bytes!("../tests/fixtures/h264_320x192.h264");
+        let nalus = crate::fmp4mux::split_annexb(stream);
+        let sets = crate::annexb::parameter_sets(VideoCodec::H264, &nalus).unwrap();
+        let (fourcc, avcc) = crate::fmp4mux::h26x_sample_config(VideoCodec::H264, &sets);
+        let clear = video_entry(fourcc, &avcc);
+        let defaults = crate::cenc::CencDefaults {
+            scheme: crate::cenc::CencScheme::Cbcs,
+            is_protected: true,
+            crypt_byte_block: 1,
+            skip_byte_block: 9,
+            per_sample_iv_size: 0,
+            constant_iv: alloc::vec![0; 16],
+            kid: [0; 16],
+        };
+        let mut encrypted = clear[BOX_HEADER_LEN..].to_vec();
+        encrypted.extend_from_slice(&crate::cenc::sinf_box(fourcc, &defaults));
+        let encrypted = mp4_box(b"encv", &encrypted);
+        assert_eq!(
+            sample_entry_info(&encrypted).unwrap(),
+            sample_entry_info(&clear).unwrap()
+        );
     }
 
     #[test]
