@@ -11,6 +11,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use std::fs;
+use std::io::Write;
 use std::path::Path;
 
 use g2g_core::log::{short_type_name, LogName, LogSource};
@@ -21,13 +22,15 @@ use g2g_core::{
 };
 
 use crate::filesink::path_io_err;
-use crate::fmp4segment::{Fmp4Segment, Fmp4Segmenter};
+use crate::fmp4segment::{Fmp4Segment, Fmp4Segmenter, TrackTimescale};
 use crate::mp4box::{
-    boxes, find_box, find_path, mp4_box, protected_entry_sinf, sample_entry_info, SampleEntryInfo,
+    boxes, find_box, find_path, full_box, mp4_box, protected_entry_sinf, sample_entry_info,
+    SampleEntryInfo,
 };
 use crate::mpd::{
-    write_mpd, AdaptationSet, ContentProtection, Mpd, Period, Representation, SegmentSource,
-    SegmentTemplate, TimelineEntry, TimelineRepeat, UtcTiming, MP4_PROTECTION_SCHEME,
+    write_mpd, AdaptationSet, ByteRange, ContentProtection, Mpd, Period, Representation,
+    SegmentBase, SegmentSource, SegmentTemplate, TimelineEntry, TimelineRepeat, UtcTiming,
+    MP4_PROTECTION_SCHEME,
 };
 use crate::textencoding::{base64_encode, uuid_text};
 
@@ -38,10 +41,19 @@ const MPD_CONTENT_TYPE: &str = "application/dash+xml";
 #[cfg(feature = "http-server")]
 const HTTP_DEFAULT_ADDRESS: &str = "localhost";
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DashProfile {
+    // ISO/IEC 23009-1 isoff-live: a file per segment, addressed by SegmentTemplate
+    Live,
+    // isoff-on-demand: one file per Representation, its segments indexed by a sidx
+    OnDemand,
+}
+
 #[derive(Debug)]
 struct RepresentationTrack {
     id: String,
     entry: SampleEntryInfo,
+    track_id: u32,
     timescale: u32,
     lang: Option<String>,
     content_protections: Vec<ContentProtection>,
@@ -103,6 +115,14 @@ impl RepresentationTrack {
     fn segment_name(&self, number: u64) -> String {
         alloc::format!("{}_{number:05}.m4s", self.id)
     }
+
+    fn on_demand_name(&self) -> String {
+        alloc::format!("{}.mp4", self.id)
+    }
+
+    fn staged_segments_name(&self) -> String {
+        alloc::format!("{}.mp4.part", self.id)
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -110,6 +130,7 @@ struct ListedSegment {
     number: u64,
     start_ticks: u64,
     duration_ticks: u64,
+    size_bytes: u64,
 }
 
 #[derive(Debug, Default)]
@@ -138,6 +159,7 @@ pub struct DashSink {
     // empty writes no UTCTiming
     utc_timing_url: String,
     max_files: u64,
+    profile: DashProfile,
     // wall clock at the first frame, presentation time zero of a dynamic MPD
     availability_start_unix: Option<f64>,
     representations: Vec<RepresentationState>,
@@ -149,6 +171,43 @@ pub struct DashSink {
     http_port: Option<u16>,
     #[cfg(feature = "http-server")]
     file_server: Option<crate::httpserver::FileServer>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SidxReference {
+    size: u32,
+    duration: u32,
+}
+
+// sidx referenced_size has 31 bits
+const SIDX_MAX_REFERENCED_SIZE: u32 = 0x7FFF_FFFF;
+// starts_with_SAP set and SAP_type 1, a closed GOP start
+const SIDX_STARTS_WITH_SAP_TYPE_1: u32 = 0x9000_0000;
+
+// ISO/IEC 14496-12 8.16.3 sidx v1 with first_offset 0: one media reference per segment, the segments following the box back to back
+fn sidx_box(
+    reference_id: u32,
+    timescale: u32,
+    earliest_presentation_time: u64,
+    references: &[SidxReference],
+) -> Result<Vec<u8>, G2gError> {
+    let count = u16::try_from(references.len()).map_err(|_| G2gError::CapsMismatch)?;
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&reference_id.to_be_bytes());
+    payload.extend_from_slice(&timescale.to_be_bytes());
+    payload.extend_from_slice(&earliest_presentation_time.to_be_bytes());
+    payload.extend_from_slice(&0u64.to_be_bytes()); // first_offset
+    payload.extend_from_slice(&0u16.to_be_bytes()); // reserved
+    payload.extend_from_slice(&count.to_be_bytes());
+    for reference in references {
+        if reference.size > SIDX_MAX_REFERENCED_SIZE {
+            return Err(G2gError::CapsMismatch);
+        }
+        payload.extend_from_slice(&reference.size.to_be_bytes());
+        payload.extend_from_slice(&reference.duration.to_be_bytes());
+        payload.extend_from_slice(&SIDX_STARTS_WITH_SAP_TYPE_1.to_be_bytes());
+    }
+    Ok(full_box(b"sidx", 1, 0, &payload))
 }
 
 impl DashSink {
@@ -164,6 +223,7 @@ impl DashSink {
             suggested_presentation_delay_ms: 0,
             utc_timing_url: String::new(),
             max_files: 0,
+            profile: DashProfile::Live,
             availability_start_unix: None,
             representations: (0..inputs)
                 .map(|_| RepresentationState {
@@ -232,7 +292,7 @@ impl DashSink {
         &self,
         input: usize,
         init: &[u8],
-        timescale: u32,
+        track_timescale: TrackTimescale,
     ) -> Result<RepresentationTrack, G2gError> {
         let ftyp = find_box(init, b"ftyp").ok_or(G2gError::CapsMismatch)?;
         // ftyp: major brand, minor version, then the compatible brands
@@ -270,7 +330,8 @@ impl DashSink {
         Ok(RepresentationTrack {
             id: alloc::format!("{}_{input}", content_type(&entry)),
             entry,
-            timescale,
+            track_id: track_timescale.track_id,
+            timescale: track_timescale.timescale,
             lang: crate::fmp4::read_mdhd(mdhd)?.language,
             content_protections: protections,
         })
@@ -278,16 +339,23 @@ impl DashSink {
 
     fn start_representation(&mut self, input: usize) -> Result<(), G2gError> {
         let state = &self.representations[input];
-        let Some(timescale) = state.segmenter.timescales().first().map(|t| t.timescale) else {
+        let Some(&track_timescale) = state.segmenter.timescales().first() else {
             return Ok(());
         };
         let init = state.segmenter.init().to_vec();
-        let track = self.check_cmaf_init(input, &init, timescale)?;
-        self.write_file(
-            &alloc::format!("{}_init.mp4", track.id),
-            &init,
-            track.mime_type(),
-        )?;
+        let track = self.check_cmaf_init(input, &init, track_timescale)?;
+        match self.profile {
+            DashProfile::Live => self.write_file(
+                &alloc::format!("{}_init.mp4", track.id),
+                &init,
+                track.mime_type(),
+            )?,
+            DashProfile::OnDemand => {
+                let staged = self.path(&track.staged_segments_name());
+                fs::write(&staged, [])
+                    .map_err(|e| path_io_err(short_type_name::<Self>(), "create", &staged, e))?;
+            }
+        }
         self.representations[input].track = Some(track);
         Ok(())
     }
@@ -299,17 +367,30 @@ impl DashSink {
             g2g_error!(self, "input {input}: a fragment carries no tfdt");
             G2gError::CapsMismatch
         })?;
-        self.write_file(
-            &track.segment_name(state.next_number),
-            &segment.bytes,
-            track.mime_type(),
-        )?;
+        match self.profile {
+            DashProfile::Live => self.write_file(
+                &track.segment_name(state.next_number),
+                &segment.bytes,
+                track.mime_type(),
+            )?,
+            DashProfile::OnDemand => {
+                let staged = self.path(&track.staged_segments_name());
+                let io_err = |op, e| path_io_err(short_type_name::<Self>(), op, &staged, e);
+                fs::OpenOptions::new()
+                    .append(true)
+                    .open(&staged)
+                    .map_err(|e| io_err("open", e))?
+                    .write_all(&segment.bytes)
+                    .map_err(|e| io_err("append", e))?;
+            }
+        }
 
         let state = &mut self.representations[input];
         state.listed.push_back(ListedSegment {
             number: state.next_number,
             start_ticks: start,
             duration_ticks: segment.duration_ticks,
+            size_bytes: segment.bytes.len() as u64,
         });
         state.next_number += 1;
         if segment.duration_ns > 0 {
@@ -413,13 +494,101 @@ impl DashSink {
         Ok(())
     }
 
-    fn representation(&self, input: usize) -> Result<Representation, G2gError> {
+    fn sidx(&self, input: usize) -> Result<Vec<u8>, G2gError> {
+        let state = &self.representations[input];
+        let track = state.track.as_ref().ok_or(G2gError::NotConfigured)?;
+        let references = state
+            .listed
+            .iter()
+            .map(|segment| {
+                Ok(SidxReference {
+                    size: u32::try_from(segment.size_bytes).map_err(|_| G2gError::CapsMismatch)?,
+                    duration: u32::try_from(segment.duration_ticks)
+                        .map_err(|_| G2gError::CapsMismatch)?,
+                })
+            })
+            .collect::<Result<Vec<_>, G2gError>>()?;
+        let earliest = state
+            .listed
+            .front()
+            .map_or(0, |segment| segment.start_ticks);
+        sidx_box(track.track_id, track.timescale, earliest, &references).inspect_err(|_| {
+            g2g_error!(
+                self,
+                "input {input}: a segment is too large or too long for the sidx"
+            );
+        })
+    }
+
+    // the init segment, the sidx, then the staged segments in order
+    fn write_on_demand_file(&self, input: usize) -> Result<(), G2gError> {
+        let state = &self.representations[input];
+        let track = state.track.as_ref().ok_or(G2gError::NotConfigured)?;
+        let (name, staged) = (
+            track.on_demand_name(),
+            self.path(&track.staged_segments_name()),
+        );
+        let path = self.path(&name);
+        let io_err = |op, path: &str, e| path_io_err(short_type_name::<Self>(), op, path, e);
+        let sidx = self.sidx(input)?;
+        let mut file = fs::File::create(&path).map_err(|e| io_err("create", &path, e))?;
+        file.write_all(state.segmenter.init())
+            .and_then(|()| file.write_all(&sidx))
+            .map_err(|e| io_err("write", &path, e))?;
+        let mut segments = fs::File::open(&staged).map_err(|e| io_err("open", &staged, e))?;
+        std::io::copy(&mut segments, &mut file).map_err(|e| io_err("copy", &path, e))?;
+        fs::remove_file(&staged).map_err(|e| io_err("remove", &staged, e))?;
+        self.publish(&name, track.mime_type());
+        Ok(())
+    }
+
+    fn segment_base(&self, input: usize) -> Result<SegmentBase, G2gError> {
+        let state = &self.representations[input];
+        let track = state.track.as_ref().ok_or(G2gError::NotConfigured)?;
+        let init_length = state.segmenter.init().len() as u64;
+        Ok(SegmentBase {
+            index_range: ByteRange {
+                offset: init_length,
+                length: self.sidx(input)?.len() as u64,
+            },
+            timescale: track.timescale,
+            init_range: Some(ByteRange {
+                offset: 0,
+                length: init_length,
+            }),
+            init_present: true,
+        })
+    }
+
+    fn segment_template(&self, input: usize) -> Result<SegmentTemplate, G2gError> {
         let state = &self.representations[input];
         let track = state.track.as_ref().ok_or(G2gError::NotConfigured)?;
         let mut timeline = Vec::new();
         for segment in &state.listed {
             append_to_timeline(&mut timeline, segment.start_ticks, segment.duration_ticks);
         }
+        Ok(SegmentTemplate {
+            initialization: Some(String::from(INIT_TEMPLATE)),
+            media: String::from(MEDIA_TEMPLATE),
+            start_number: state.listed.front().map_or(state.next_number, |s| s.number),
+            duration: 0,
+            timescale: track.timescale,
+            presentation_time_offset: 0,
+            availability_time_offset: None,
+            timeline,
+        })
+    }
+
+    fn representation(&self, input: usize) -> Result<Representation, G2gError> {
+        let state = &self.representations[input];
+        let track = state.track.as_ref().ok_or(G2gError::NotConfigured)?;
+        let (source, base_url) = match self.profile {
+            DashProfile::Live => (SegmentSource::Template(self.segment_template(input)?), None),
+            DashProfile::OnDemand => (
+                SegmentSource::Base(self.segment_base(input)?),
+                Some(track.on_demand_name()),
+            ),
+        };
         let (width, height) = match &track.entry {
             SampleEntryInfo::Video { width, height, .. } => {
                 (Some(u32::from(*width)), Some(u32::from(*height)))
@@ -433,16 +602,8 @@ impl DashSink {
             height,
             codecs: Some(String::from(track.codecs())),
             mime_type: Some(String::from(track.mime_type())),
-            source: SegmentSource::Template(SegmentTemplate {
-                initialization: Some(String::from(INIT_TEMPLATE)),
-                media: String::from(MEDIA_TEMPLATE),
-                start_number: state.listed.front().map_or(state.next_number, |s| s.number),
-                duration: 0,
-                timescale: track.timescale,
-                presentation_time_offset: 0,
-                availability_time_offset: None,
-                timeline,
-            }),
+            source,
+            base_url,
         })
     }
 
@@ -547,10 +708,15 @@ impl DashSink {
             self.close_segment(input, segment)?;
         }
         self.representations[input].ended = true;
-        if self.representations.iter().all(|state| state.ended) {
-            self.write_manifest()?;
+        if !self.representations.iter().all(|state| state.ended) {
+            return Ok(());
         }
-        Ok(())
+        if self.profile == DashProfile::OnDemand {
+            for input in 0..self.representations.len() {
+                self.write_on_demand_file(input)?;
+            }
+        }
+        self.write_manifest()
     }
 }
 
@@ -647,6 +813,14 @@ impl MultiInputElement for DashSink {
         if *absolute_caps != accepted_caps() {
             return Err(G2gError::CapsMismatch);
         }
+        let on_demand = self.profile == DashProfile::OnDemand;
+        if on_demand && (self.dynamic || self.max_files > 0) {
+            g2g_error!(
+                self,
+                "profile=on-demand writes one file per Representation at EOS, so it takes neither dynamic nor max-files"
+            );
+            return Err(G2gError::CapsMismatch);
+        }
         #[cfg(feature = "http-server")]
         if let (Some(port), None) = (self.http_port, &self.file_server) {
             self.file_server = Some(crate::httpserver::FileServer::bind(
@@ -725,6 +899,13 @@ impl MultiInputElement for DashSink {
             }
             "utc-timing-url" => self.utc_timing_url = value.as_str().ok_or(PropError::Type)?.into(),
             "max-files" => self.max_files = value.as_uint().ok_or(PropError::Type)?,
+            "profile" => {
+                self.profile = match value.as_str().ok_or(PropError::Type)? {
+                    "live" => DashProfile::Live,
+                    "on-demand" => DashProfile::OnDemand,
+                    _ => return Err(PropError::Value),
+                }
+            }
             #[cfg(feature = "http-server")]
             "http-address" => self.http_address = value.as_str().ok_or(PropError::Type)?.into(),
             #[cfg(feature = "http-server")]
@@ -752,6 +933,10 @@ impl MultiInputElement for DashSink {
             }
             "utc-timing-url" => Some(PropValue::Str(self.utc_timing_url.clone())),
             "max-files" => Some(PropValue::Uint(self.max_files)),
+            "profile" => Some(PropValue::Str(String::from(match self.profile {
+                DashProfile::Live => "live",
+                DashProfile::OnDemand => "on-demand",
+            }))),
             #[cfg(feature = "http-server")]
             "http-address" => Some(PropValue::Str(self.http_address.clone())),
             #[cfg(feature = "http-server")]
@@ -828,6 +1013,12 @@ static DASHSINK_PROPS: &[PropertySpec] = &[
         "segment files kept on disk per representation (0 = all)",
     )
     .with_default("0"),
+    PropertySpec::new(
+        "profile",
+        PropKind::Str,
+        "live: a file per segment addressed by SegmentTemplate; on-demand: one sidx-indexed file per representation, written at EOS",
+    )
+    .with_default("live"),
     #[cfg(feature = "http-server")]
     PropertySpec::new(
         "http-address",

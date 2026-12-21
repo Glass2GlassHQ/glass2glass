@@ -533,6 +533,13 @@ impl DashSrc {
     }
 }
 
+fn representation_base(period_base: &str, representation: &Representation) -> String {
+    match &representation.base_url {
+        Some(url) => resolve_url(period_base, url),
+        None => String::from(period_base),
+    }
+}
+
 impl SourceLoop for DashSrc {
     type RunFuture<'a>
         = Pin<Box<dyn Future<Output = Result<u64, G2gError>> + 'a>>
@@ -638,12 +645,12 @@ impl SourceLoop for DashSrc {
                 let period_start_ns = (period.start_secs * 1_000_000_000.0) as u64;
                 // Segment URIs resolve against the Period's BaseURL, itself
                 // resolved against the MPD BaseURL / the manifest URL.
-                let mut base = match &mpd.base_url {
+                let mut period_base = match &mpd.base_url {
                     Some(b) => resolve_url(&self.url, b),
                     None => self.url.clone(),
                 };
                 if let Some(b) = &period.base_url {
-                    base = resolve_url(&base, b);
+                    period_base = resolve_url(&period_base, b);
                 }
                 let delay_secs = self.presentation_delay_secs(&mpd);
                 let edge = mpd.live_edge(period, delay_secs);
@@ -661,6 +668,7 @@ impl SourceLoop for DashSrc {
                 }
                 let span_secs = period_span_secs(&mpd, period_idx);
                 let loaded_unix = clock.now_unix();
+                let mut base = representation_base(&period_base, rep);
                 let (mut segs, mut timescale, mut init) =
                     load_rep(&client, &base, rep, span_secs, edge.as_ref(), loaded_unix).await?;
                 // the next live Period can be listed before this one has ended
@@ -893,6 +901,7 @@ impl SourceLoop for DashSrc {
                                 {
                                     if playing_rep_id.as_deref() != Some(best.id.as_str()) {
                                         playing_rep_id = Some(best.id.clone());
+                                        base = representation_base(&period_base, best);
                                         let switched_unix = clock.now_unix();
                                         let (s, ts, ini) = load_rep(
                                             &client,

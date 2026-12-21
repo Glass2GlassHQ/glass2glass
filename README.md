@@ -69,7 +69,7 @@ g2g-launch 'filesrc location=clip.mp4 ! qtdemux name=d
 
 **Package both tracks as DASH**
 
-`dashsink` takes one CMAF track per input, so each track gets its own `mp4mux cmaf=true`. Encodes of one codec with keyframes at the same positions share an AdaptationSet, so a player switches between them.
+`dashsink` takes one CMAF track per input, so each track gets its own `mp4mux cmaf=true`. Encodes of one codec with keyframes at the same positions share an AdaptationSet, so a player switches between them. `profile=on-demand` writes one indexed file per track instead of a file per segment.
 
 ```sh
 g2g-launch 'filesrc location=clip.mp4 ! qtdemux name=d

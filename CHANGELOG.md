@@ -6,6 +6,7 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M2787: `dashsink profile=on-demand` writes one `sidx`-indexed file per Representation.
 - M2786: `dashsink` groups a bitrate ladder into one AdaptationSet and writes WebVTT text sets.
 - M2785: `mp4mux cmaf=true` writes text pads as WebVTT (`wvtt`) tracks.
 - M2784: `dashsink` writes ContentProtection for encrypted tracks, and `hlssink key-uri=` writes the SAMPLE-AES key tag for `cbcs`.

@@ -2317,6 +2317,16 @@ Representation. A `wvtt` input (M2785) becomes a `text` set with
 `dashsrc` uses, picks from the video set. ffprobe lists every rendition of a
 ladder (`m2786_dashsink_ladder`).
 
+With `profile=on-demand` (ISO/IEC 23009-1 isoff-on-demand) each Representation
+is one file, `<rep>.mp4`: the init segment, a `sidx` v1 with one SAP type 1
+reference per segment, then the segments. Segments are appended to
+`<rep>.mp4.part` while streaming, and the file is assembled at EOS once every
+segment size is known, so the profile refuses `dynamic` and `max-files`. The MPD
+names the file in a Representation `BaseURL` and addresses it with `SegmentBase`
+`indexRange` and `Initialization range`. `dashsrc` resolves a Representation's
+own `BaseURL` against the Period's, and ffprobe counts every frame through both
+the file and the MPD (`m2787_dashsink_on_demand`).
+
 An init segment with an `encv` or `enca` sample entry gets ContentProtection on
 its AdaptationSet: `urn:mpeg:dash:mp4protection:2011` with the scheme as `value`
 and `cenc:default_KID`, both read by `parse_sinf`, then one descriptor per `pssh`

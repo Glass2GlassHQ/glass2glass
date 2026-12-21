@@ -45,6 +45,8 @@ pub struct Representation {
     pub mime_type: Option<String>,
     /// How this Representation's segments are addressed.
     pub source: SegmentSource,
+    // its own BaseURL, else its AdaptationSet's, resolved against the Period's
+    pub base_url: Option<String>,
 }
 
 // ISO/IEC 23009-1 5.3.3: Representations a player can switch between
@@ -391,8 +393,7 @@ pub struct Period {
     pub start_secs: f64,
     /// `@duration` in seconds, when declared.
     pub duration_secs: Option<f64>,
-    /// The nearest `BaseURL` inside this Period (Period / AdaptationSet /
-    /// Representation level), resolved against the MPD base by the source.
+    /// The Period's own `BaseURL`, resolved against the MPD base by the source.
     pub base_url: Option<String>,
     pub adaptation_sets: Vec<AdaptationSet>,
 }
@@ -1013,19 +1014,39 @@ pub fn parse(xml: &str) -> Result<Mpd, MpdError> {
 
 // ISO/IEC 23009-1 profile for SegmentTemplate addressing
 const ISOFF_LIVE_PROFILE: &str = "urn:mpeg:dash:profile:isoff-live:2011";
+const ISOFF_ON_DEMAND_PROFILE: &str = "urn:mpeg:dash:profile:isoff-on-demand:2011";
+
+// isoff-live addresses media by SegmentTemplate, isoff-on-demand by one sidx-indexed file per Representation
+fn profile(mpd: &Mpd) -> Result<&'static str, MpdError> {
+    let sources = || {
+        mpd.periods
+            .iter()
+            .flat_map(|period| &period.adaptation_sets)
+            .flat_map(|set| &set.representations)
+            .map(|representation| &representation.source)
+    };
+    if sources().all(|source| matches!(source, SegmentSource::Template(_))) {
+        return Ok(ISOFF_LIVE_PROFILE);
+    }
+    if sources().all(|source| matches!(source, SegmentSource::Base(_))) {
+        return Ok(ISOFF_ON_DEMAND_PROFILE);
+    }
+    Err(MpdError::Invalid)
+}
 
 fn iso_duration(secs: f64) -> String {
     alloc::format!("PT{secs:.3}S")
 }
 
-// MpdError::Invalid for a Representation addressed by SegmentList or SegmentBase, which nothing writes
+// MpdError::Invalid for a SegmentList, which nothing writes, or for templates and SegmentBase mixed in one MPD
 pub fn write_mpd(mpd: &Mpd) -> Result<String, MpdError> {
     use core::fmt::Write;
     let mut out = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
     let presentation_type = if mpd.dynamic { "dynamic" } else { "static" };
+    let profile = profile(mpd)?;
     let _ = write!(
         out,
-        "<MPD xmlns=\"urn:mpeg:dash:schema:mpd:2011\" profiles=\"{ISOFF_LIVE_PROFILE}\" type=\"{presentation_type}\""
+        "<MPD xmlns=\"urn:mpeg:dash:schema:mpd:2011\" profiles=\"{profile}\" type=\"{presentation_type}\""
     );
     let durations = [
         (
@@ -1124,9 +1145,6 @@ fn write_adaptation_set(out: &mut String, set: &AdaptationSet) -> Result<(), Mpd
         write_content_protection(out, protection);
     }
     for representation in &set.representations {
-        let SegmentSource::Template(template) = &representation.source else {
-            return Err(MpdError::Invalid);
-        };
         let _ = write!(
             out,
             "      <Representation id=\"{}\" bandwidth=\"{}\"",
@@ -1146,7 +1164,14 @@ fn write_adaptation_set(out: &mut String, set: &AdaptationSet) -> Result<(), Mpd
             let _ = write!(out, " mimeType=\"{}\"", xml_escape(mime_type));
         }
         out.push_str(">\n");
-        write_segment_template(out, template);
+        if let Some(base_url) = &representation.base_url {
+            let _ = writeln!(out, "        <BaseURL>{}</BaseURL>", xml_escape(base_url));
+        }
+        match &representation.source {
+            SegmentSource::Template(template) => write_segment_template(out, template),
+            SegmentSource::Base(base) => write_segment_base(out, base),
+            SegmentSource::List(_) => return Err(MpdError::Invalid),
+        }
         out.push_str("      </Representation>\n");
     }
     out.push_str("    </AdaptationSet>\n");
@@ -1175,6 +1200,32 @@ fn write_content_protection(out: &mut String, protection: &ContentProtection) {
             );
         }
         None => out.push_str("/>\n"),
+    }
+}
+
+fn dash_range(range: ByteRange) -> String {
+    let last = range.offset + range.length.saturating_sub(1);
+    alloc::format!("{}-{last}", range.offset)
+}
+
+fn write_segment_base(out: &mut String, base: &SegmentBase) {
+    use core::fmt::Write;
+    let _ = write!(
+        out,
+        "        <SegmentBase timescale=\"{}\" indexRange=\"{}\"",
+        base.timescale,
+        dash_range(base.index_range)
+    );
+    match (base.init_range, base.init_present) {
+        (Some(init), _) => {
+            let _ = writeln!(
+                out,
+                "><Initialization range=\"{}\"/></SegmentBase>",
+                dash_range(init)
+            );
+        }
+        (None, true) => out.push_str("><Initialization/></SegmentBase>\n"),
+        (None, false) => out.push_str("/>\n"),
     }
 }
 
@@ -1278,13 +1329,16 @@ fn parse_period(node: Node, start_secs: f64) -> Period {
         id: node.attribute("id").map(String::from),
         start_secs,
         duration_secs: node.attribute("duration").and_then(parse_iso_duration),
-        base_url: node
-            .descendants()
-            .find(|n| n.has_tag_name("BaseURL"))
-            .and_then(|n| n.text())
-            .map(|s| String::from(s.trim())),
+        base_url: own_base_url(node),
         adaptation_sets,
     }
+}
+
+fn own_base_url(node: Node) -> Option<String> {
+    node.children()
+        .find(|n| n.has_tag_name("BaseURL"))
+        .and_then(|n| n.text())
+        .map(|s| String::from(s.trim()))
 }
 
 fn parse_representation(rep: Node) -> Option<Representation> {
@@ -1298,6 +1352,7 @@ fn parse_representation(rep: Node) -> Option<Representation> {
         codecs: inherited(rep, "codecs").map(String::from),
         mime_type: inherited(rep, "mimeType").map(String::from),
         source: segment_source(rep)?,
+        base_url: own_base_url(rep).or_else(|| own_base_url(rep.parent()?)),
     })
 }
 
@@ -2822,6 +2877,7 @@ mod tests {
                     },
                 ]),
             }),
+            base_url: None,
         }
     }
 
