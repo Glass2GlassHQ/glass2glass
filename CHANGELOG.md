@@ -6,6 +6,7 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M2782: `dashsink dynamic=true` writes a live MPD after every segment, prunes with `max-files`, and serves over HTTP.
 - M2781: `dashsink` packages CMAF track files from `mp4mux cmaf=true` into a static DASH MPD.
 - M2780: the project site runs YOLOv8 object detection on a clip or the camera in the browser, with `WebHttpSrc` and a paced `CanvasSink`.
 - `whispertranscribe` negotiates its 16 kHz mono f32 input through `audioconvert ! audioresample` with no caps filter.

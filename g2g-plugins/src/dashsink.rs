@@ -6,6 +6,7 @@ use core::future::Future;
 use core::pin::Pin;
 
 use alloc::boxed::Box;
+use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -24,12 +25,15 @@ use crate::fmp4segment::{Fmp4Segment, Fmp4Segmenter};
 use crate::mp4box::{boxes, find_box, find_path, sample_entry_info, SampleEntryInfo};
 use crate::mpd::{
     write_mpd, Mpd, Period, Representation, SegmentSource, SegmentTemplate, TimelineEntry,
-    TimelineRepeat,
+    TimelineRepeat, UtcTiming,
 };
 
 const INIT_TEMPLATE: &str = "$RepresentationID$_init.mp4";
 const MEDIA_TEMPLATE: &str = "$RepresentationID$_$Number%05d$.m4s";
 const FIRST_SEGMENT_NUMBER: u64 = 1;
+const MPD_CONTENT_TYPE: &str = "application/dash+xml";
+#[cfg(feature = "http-server")]
+const HTTP_DEFAULT_ADDRESS: &str = "localhost";
 
 #[derive(Debug)]
 struct RepresentationTrack {
@@ -38,14 +42,34 @@ struct RepresentationTrack {
     timescale: u32,
 }
 
+impl RepresentationTrack {
+    fn content_type(&self) -> &'static str {
+        match self.entry {
+            SampleEntryInfo::Video { .. } => "video/mp4",
+            SampleEntryInfo::Audio { .. } => "audio/mp4",
+        }
+    }
+
+    fn segment_name(&self, number: u64) -> String {
+        alloc::format!("{}_{number:05}.m4s", self.id)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ListedSegment {
+    number: u64,
+    start_ticks: u64,
+    duration_ticks: u64,
+}
+
 #[derive(Debug, Default)]
 struct RepresentationState {
     segmenter: Fmp4Segmenter,
     // set once the pad's init segment has passed the CMAF check and been written
     track: Option<RepresentationTrack>,
-    timeline: Vec<TimelineEntry>,
+    // the segments still on disk, oldest first
+    listed: VecDeque<ListedSegment>,
     next_number: u64,
-    duration_ticks: u64,
     peak_bits_per_second: u64,
     ended: bool,
 }
@@ -58,8 +82,23 @@ pub struct DashSink {
     mpd_baseurl: String,
     target_duration_secs: u64,
     min_buffer_time_ms: u64,
+    dynamic: bool,
+    minimum_update_period_ms: u64,
+    suggested_presentation_delay_ms: u64,
+    // empty writes no UTCTiming
+    utc_timing_url: String,
+    max_files: u64,
+    // wall clock at the first frame, presentation time zero of a dynamic MPD
+    availability_start_unix: Option<f64>,
     representations: Vec<RepresentationState>,
     log_name: LogName,
+    #[cfg(feature = "http-server")]
+    http_address: String,
+    // `None` serves nothing, `Some(0)` lets the OS pick the port
+    #[cfg(feature = "http-server")]
+    http_port: Option<u16>,
+    #[cfg(feature = "http-server")]
+    file_server: Option<crate::httpserver::FileServer>,
 }
 
 impl DashSink {
@@ -70,6 +109,12 @@ impl DashSink {
             mpd_baseurl: String::new(),
             target_duration_secs: 15,
             min_buffer_time_ms: 2000,
+            dynamic: false,
+            minimum_update_period_ms: 0,
+            suggested_presentation_delay_ms: 0,
+            utc_timing_url: String::new(),
+            max_files: 0,
+            availability_start_unix: None,
             representations: (0..inputs)
                 .map(|_| RepresentationState {
                     next_number: FIRST_SEGMENT_NUMBER,
@@ -77,8 +122,39 @@ impl DashSink {
                 })
                 .collect(),
             log_name: LogName::default(),
+            #[cfg(feature = "http-server")]
+            http_address: String::from(HTTP_DEFAULT_ADDRESS),
+            #[cfg(feature = "http-server")]
+            http_port: None,
+            #[cfg(feature = "http-server")]
+            file_server: None,
         }
     }
+
+    #[cfg(feature = "http-server")]
+    pub fn http_port(&self) -> Option<u16> {
+        self.file_server.as_ref().map(|server| server.port())
+    }
+
+    #[cfg(feature = "http-server")]
+    fn publish(&self, name: &str, content_type: &'static str) {
+        if let Some(server) = &self.file_server {
+            server.publish(name, &self.path(name), content_type);
+        }
+    }
+
+    #[cfg(not(feature = "http-server"))]
+    fn publish(&self, _name: &str, _content_type: &'static str) {}
+
+    #[cfg(feature = "http-server")]
+    fn withdraw(&self, name: &str) {
+        if let Some(server) = &self.file_server {
+            server.withdraw(name);
+        }
+    }
+
+    #[cfg(not(feature = "http-server"))]
+    fn withdraw(&self, _name: &str) {}
 
     fn path(&self, name: &str) -> String {
         Path::new(&self.mpd_root_path)
@@ -87,10 +163,17 @@ impl DashSink {
             .into_owned()
     }
 
-    fn write_file(&self, name: &str, bytes: &[u8]) -> Result<(), G2gError> {
+    fn write_file(
+        &self,
+        name: &str,
+        bytes: &[u8],
+        content_type: &'static str,
+    ) -> Result<(), G2gError> {
         let path = self.path(name);
         fs::write(&path, bytes)
-            .map_err(|e| path_io_err(short_type_name::<Self>(), "write", &path, e))
+            .map_err(|e| path_io_err(short_type_name::<Self>(), "write", &path, e))?;
+        self.publish(name, content_type);
+        Ok(())
     }
 
     // CMAF track files only: mp4mux without cmaf=true can mux several tracks into one
@@ -135,13 +218,17 @@ impl DashSink {
             SampleEntryInfo::Video { .. } => "video",
             SampleEntryInfo::Audio { .. } => "audio",
         };
-        let id = alloc::format!("{kind}_{input}");
-        self.write_file(&alloc::format!("{id}_init.mp4"), &init)?;
-        self.representations[input].track = Some(RepresentationTrack {
-            id,
+        let track = RepresentationTrack {
+            id: alloc::format!("{kind}_{input}"),
             entry,
             timescale,
-        });
+        };
+        self.write_file(
+            &alloc::format!("{}_init.mp4", track.id),
+            &init,
+            track.content_type(),
+        )?;
+        self.representations[input].track = Some(track);
         Ok(())
     }
 
@@ -152,28 +239,72 @@ impl DashSink {
             g2g_error!(self, "input {input}: a fragment carries no tfdt");
             G2gError::CapsMismatch
         })?;
-        let name = alloc::format!("{}_{:05}.m4s", track.id, state.next_number);
-        self.write_file(&name, &segment.bytes)?;
+        self.write_file(
+            &track.segment_name(state.next_number),
+            &segment.bytes,
+            track.content_type(),
+        )?;
 
         let state = &mut self.representations[input];
+        state.listed.push_back(ListedSegment {
+            number: state.next_number,
+            start_ticks: start,
+            duration_ticks: segment.duration_ticks,
+        });
         state.next_number += 1;
-        state.duration_ticks = state.duration_ticks.saturating_add(segment.duration_ticks);
         if segment.duration_ns > 0 {
             let bits = segment.bytes.len() as u128 * 8 * 1_000_000_000;
             let bits_per_second = (bits / u128::from(segment.duration_ns)) as u64;
             state.peak_bits_per_second = state.peak_bits_per_second.max(bits_per_second);
         }
-        append_to_timeline(&mut state.timeline, start, segment.duration_ticks);
+        self.prune(input)?;
+        let every_track_started = self.representations.iter().all(|s| s.track.is_some());
+        if self.dynamic && every_track_started {
+            self.write_manifest()?;
+        }
+        Ok(())
+    }
+
+    fn prune(&mut self, input: usize) -> Result<(), G2gError> {
+        if self.max_files == 0 {
+            return Ok(());
+        }
+        let state = &mut self.representations[input];
+        let track = state.track.as_ref().ok_or(G2gError::NotConfigured)?;
+        let excess = (state.listed.len() as u64).saturating_sub(self.max_files) as usize;
+        let pruned: Vec<String> = state
+            .listed
+            .drain(..excess)
+            .map(|segment| track.segment_name(segment.number))
+            .collect();
+        for name in pruned {
+            self.withdraw(&name);
+            let path = self.path(&name);
+            fs::remove_file(&path)
+                .map_err(|e| path_io_err(short_type_name::<Self>(), "remove", &path, e))?;
+        }
         Ok(())
     }
 
     fn manifest(&self) -> Result<Mpd, G2gError> {
+        // a live MPD turns static once every input has ended
+        let dynamic = self.dynamic && !self.representations.iter().all(|state| state.ended);
         let mut representations = Vec::new();
-        let mut duration_secs = 0.0f64;
+        let mut end_secs = 0.0f64;
+        let mut shortest_listed_secs = f64::INFINITY;
         for state in &self.representations {
             let track = state.track.as_ref().ok_or(G2gError::NotConfigured)?;
-            duration_secs =
-                duration_secs.max(state.duration_ticks as f64 / f64::from(track.timescale));
+            let timescale = f64::from(track.timescale);
+            if let Some(last) = state.listed.back() {
+                let end_ticks = last.start_ticks.saturating_add(last.duration_ticks);
+                end_secs = end_secs.max(end_ticks as f64 / timescale);
+            }
+            let listed_ticks: u64 = state.listed.iter().map(|s| s.duration_ticks).sum();
+            shortest_listed_secs = shortest_listed_secs.min(listed_ticks as f64 / timescale);
+            let mut timeline = Vec::new();
+            for segment in &state.listed {
+                append_to_timeline(&mut timeline, segment.start_ticks, segment.duration_ticks);
+            }
             let (codecs, width, height, mime_type) = match &track.entry {
                 SampleEntryInfo::Video {
                     codecs,
@@ -187,6 +318,7 @@ impl DashSink {
                 ),
                 SampleEntryInfo::Audio { codecs, .. } => (codecs, None, None, "audio/mp4"),
             };
+            let start_number = state.listed.front().map_or(state.next_number, |s| s.number);
             representations.push(Representation {
                 id: track.id.clone(),
                 bandwidth: state.peak_bits_per_second,
@@ -197,24 +329,29 @@ impl DashSink {
                 source: SegmentSource::Template(SegmentTemplate {
                     initialization: Some(String::from(INIT_TEMPLATE)),
                     media: String::from(MEDIA_TEMPLATE),
-                    start_number: FIRST_SEGMENT_NUMBER,
+                    start_number,
                     duration: 0,
                     timescale: track.timescale,
                     presentation_time_offset: 0,
                     availability_time_offset: None,
-                    timeline: state.timeline.clone(),
+                    timeline,
                 }),
             });
         }
+        let milliseconds = |ms: u64| (ms > 0).then_some(ms as f64 / 1000.0);
         Ok(Mpd {
             base_url: (!self.mpd_baseurl.is_empty()).then(|| self.mpd_baseurl.clone()),
-            duration_secs,
-            dynamic: false,
-            minimum_update_period_secs: None,
+            duration_secs: if dynamic { 0.0 } else { end_secs },
+            dynamic,
+            minimum_update_period_secs: milliseconds(self.minimum_update_period_ms)
+                .filter(|_| dynamic),
             min_buffer_time_secs: Some(self.min_buffer_time_ms as f64 / 1000.0),
-            availability_start_unix: None,
-            time_shift_buffer_depth_secs: None,
-            suggested_presentation_delay_secs: None,
+            availability_start_unix: self.availability_start_unix.filter(|_| dynamic),
+            publish_time_unix: dynamic.then(unix_now),
+            time_shift_buffer_depth_secs: (dynamic && self.max_files > 0)
+                .then_some(shortest_listed_secs),
+            suggested_presentation_delay_secs: milliseconds(self.suggested_presentation_delay_ms)
+                .filter(|_| dynamic),
             max_segment_duration_secs: None,
             periods: Vec::from([Period {
                 id: Some(String::from("0")),
@@ -223,7 +360,14 @@ impl DashSink {
                 base_url: None,
                 representations,
             }]),
-            utc_timings: Vec::new(),
+            utc_timings: if dynamic && !self.utc_timing_url.is_empty() {
+                Vec::from([UtcTiming {
+                    scheme_id_uri: String::from(UTC_TIMING_HTTP_XSDATE),
+                    value: self.utc_timing_url.clone(),
+                }])
+            } else {
+                Vec::new()
+            },
         })
     }
 
@@ -235,10 +379,15 @@ impl DashSink {
         fs::write(&staging, xml)
             .map_err(|e| path_io_err(short_type_name::<Self>(), "write", &staging, e))?;
         fs::rename(&staging, &path)
-            .map_err(|e| path_io_err(short_type_name::<Self>(), "rename", &path, e))
+            .map_err(|e| path_io_err(short_type_name::<Self>(), "rename", &path, e))?;
+        self.publish(&self.mpd_filename, MPD_CONTENT_TYPE);
+        Ok(())
     }
 
     fn push(&mut self, input: usize, bytes: &[u8]) -> Result<(), G2gError> {
+        if self.availability_start_unix.is_none() {
+            self.availability_start_unix = Some(unix_now());
+        }
         let target_ns = self.target_duration_secs.saturating_mul(1_000_000_000);
         let closed = self.representations[input]
             .segmenter
@@ -262,6 +411,16 @@ impl DashSink {
         }
         Ok(())
     }
+}
+
+// ISO/IEC 23009-1 UTCTiming scheme: an HTTP GET returning an xs:dateTime
+const UTC_TIMING_HTTP_XSDATE: &str = "urn:mpeg:dash:utc:http-xsdate:2014";
+
+fn unix_now() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("system clock reads after 1970")
+        .as_secs_f64()
 }
 
 // equal back-to-back durations fold into the previous entry's repeat count
@@ -329,6 +488,13 @@ impl MultiInputElement for DashSink {
         if *absolute_caps != accepted_caps() {
             return Err(G2gError::CapsMismatch);
         }
+        #[cfg(feature = "http-server")]
+        if let (Some(port), None) = (self.http_port, &self.file_server) {
+            self.file_server = Some(crate::httpserver::FileServer::bind(
+                &self.http_address,
+                port,
+            )?);
+        }
         Ok(ConfigureOutcome::Accepted)
     }
 
@@ -356,6 +522,10 @@ impl MultiInputElement for DashSink {
         _out: &'a mut dyn OutputSink,
     ) -> Self::ProcessFuture<'a> {
         Box::pin(async move {
+            #[cfg(feature = "http-server")]
+            if let Some(server) = &mut self.file_server {
+                server.start()?;
+            }
             match packet {
                 PipelinePacket::DataFrame(frame) => {
                     let slice = frame
@@ -387,6 +557,23 @@ impl MultiInputElement for DashSink {
             "min-buffer-time" => {
                 self.min_buffer_time_ms = value.as_uint().ok_or(PropError::Type)?
             }
+            "dynamic" => self.dynamic = value.as_bool().ok_or(PropError::Type)?,
+            "minimum-update-period" => {
+                self.minimum_update_period_ms = value.as_uint().ok_or(PropError::Type)?
+            }
+            "suggested-presentation-delay" => {
+                self.suggested_presentation_delay_ms = value.as_uint().ok_or(PropError::Type)?
+            }
+            "utc-timing-url" => self.utc_timing_url = value.as_str().ok_or(PropError::Type)?.into(),
+            "max-files" => self.max_files = value.as_uint().ok_or(PropError::Type)?,
+            #[cfg(feature = "http-server")]
+            "http-address" => self.http_address = value.as_str().ok_or(PropError::Type)?.into(),
+            #[cfg(feature = "http-server")]
+            "http-port" => {
+                let port = value.as_uint().ok_or(PropError::Type)?;
+                let port = u16::try_from(port).map_err(|_| PropError::Value)?;
+                self.http_port = (port != 0).then_some(port);
+            }
             _ => return Err(PropError::Unknown),
         }
         Ok(())
@@ -399,6 +586,17 @@ impl MultiInputElement for DashSink {
             "mpd-baseurl" => Some(PropValue::Str(self.mpd_baseurl.clone())),
             "target-duration" => Some(PropValue::Uint(self.target_duration_secs)),
             "min-buffer-time" => Some(PropValue::Uint(self.min_buffer_time_ms)),
+            "dynamic" => Some(PropValue::Bool(self.dynamic)),
+            "minimum-update-period" => Some(PropValue::Uint(self.minimum_update_period_ms)),
+            "suggested-presentation-delay" => {
+                Some(PropValue::Uint(self.suggested_presentation_delay_ms))
+            }
+            "utc-timing-url" => Some(PropValue::Str(self.utc_timing_url.clone())),
+            "max-files" => Some(PropValue::Uint(self.max_files)),
+            #[cfg(feature = "http-server")]
+            "http-address" => Some(PropValue::Str(self.http_address.clone())),
+            #[cfg(feature = "http-server")]
+            "http-port" => Some(PropValue::Uint(u64::from(self.http_port.unwrap_or(0)))),
             _ => None,
         }
     }
@@ -442,6 +640,50 @@ static DASHSINK_PROPS: &[PropertySpec] = &[
         "MPD minBufferTime, milliseconds",
     )
     .with_default("2000"),
+    PropertySpec::new(
+        "dynamic",
+        PropKind::Bool,
+        "write a live MPD after every segment, turned static at EOS",
+    )
+    .with_default("false"),
+    PropertySpec::new(
+        "minimum-update-period",
+        PropKind::Uint,
+        "live MPD minimumUpdatePeriod, milliseconds (0 = not written)",
+    )
+    .with_default("0"),
+    PropertySpec::new(
+        "suggested-presentation-delay",
+        PropKind::Uint,
+        "live MPD suggestedPresentationDelay, milliseconds (0 = not written)",
+    )
+    .with_default("0"),
+    PropertySpec::new(
+        "utc-timing-url",
+        PropKind::Str,
+        "live MPD UTCTiming http-xsdate URL (empty = not written)",
+    ),
+    PropertySpec::new(
+        "max-files",
+        PropKind::Uint,
+        "segment files kept on disk per representation (0 = all)",
+    )
+    .with_default("0"),
+    #[cfg(feature = "http-server")]
+    PropertySpec::new(
+        "http-address",
+        PropKind::Str,
+        "address the HTTP server listens on when http-port is set",
+    )
+    .with_default(HTTP_DEFAULT_ADDRESS),
+    #[cfg(feature = "http-server")]
+    PropertySpec::new(
+        "http-port",
+        PropKind::Uint,
+        "serve the MPD and segments over HTTP on this port (0 = no server)",
+    )
+    .with_default("0")
+    .with_range("0", "65535"),
 ];
 
 #[cfg(test)]

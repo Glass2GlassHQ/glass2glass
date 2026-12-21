@@ -2247,6 +2247,18 @@ rate. The static MPD is written once every input has reached EOS, through
 `mpd::write_mpd`, the parser's twin. `dashsrc` plays the output back byte for
 byte, and ffprobe counts every frame through the MPD (`m2781_dashsink`).
 
+With `dynamic=true` the MPD is rewritten after every closed segment once every
+pad has its init segment, as `type="dynamic"` with `availabilityStartTime` (the
+wall clock at the first frame), `publishTime`, and `minimumUpdatePeriod`,
+`suggestedPresentationDelay` and an http-xsdate `UTCTiming` when their
+properties are set. `max-files` deletes the oldest segment files per
+Representation, and the SegmentTimeline lists exactly the files still on disk,
+with `startNumber` and the first `t` advanced to match and
+`timeShiftBufferDepth` set to the shortest listed span. When every input has
+reached EOS the MPD turns static with a `mediaPresentationDuration`, as gst's
+`dashsink2` does. The `http-server` feature serves the MPD, init segments and
+segments through the same `FileServer` as `hlssink` (`m2782_dashsink_live`).
+
 ### HTTP serving
 
 The `http-server` feature serves pipeline output over plain HTTP/1.1, one

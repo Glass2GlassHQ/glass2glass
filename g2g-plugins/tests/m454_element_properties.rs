@@ -63,7 +63,6 @@ fn dashsrc_low_latency() {
     assert_eq!(e.get_property("low-latency"), Some(PropValue::Bool(true)));
 }
 
-/// M2781: the DASH packager's MPD location, segment duration and buffer time.
 #[cfg(feature = "dash")]
 #[test]
 fn dashsink_mpd_and_segment_properties() {
@@ -76,17 +75,27 @@ fn dashsink_mpd_and_segment_properties() {
         ("mpd-filename", PropValue::Str("dash.mpd".into())),
         ("target-duration", PropValue::Uint(15)),
         ("min-buffer-time", PropValue::Uint(2000)),
+        ("dynamic", PropValue::Bool(false)),
+        ("minimum-update-period", PropValue::Uint(0)),
+        ("suggested-presentation-delay", PropValue::Uint(0)),
+        ("max-files", PropValue::Uint(0)),
     ] {
         assert_eq!(declared_default(specs, name), default, "{name}");
         assert_eq!(e.get_property(name), Some(default), "{name}");
     }
     assert!(declares(specs, "mpd-baseurl"));
+    assert!(declares(specs, "utc-timing-url"));
     for (name, value) in [
         ("mpd-root-path", PropValue::Str("/srv/dash".into())),
         ("mpd-filename", PropValue::Str("live.mpd".into())),
         ("mpd-baseurl", PropValue::Str("https://cdn.example/".into())),
         ("target-duration", PropValue::Uint(4)),
         ("min-buffer-time", PropValue::Uint(1500)),
+        ("dynamic", PropValue::Bool(true)),
+        ("minimum-update-period", PropValue::Uint(2000)),
+        ("suggested-presentation-delay", PropValue::Uint(3000)),
+        ("utc-timing-url", PropValue::Str("https://time.example/".into())),
+        ("max-files", PropValue::Uint(5)),
     ] {
         e.set_property(name, value.clone()).unwrap();
         assert_eq!(e.get_property(name), Some(value), "{name}");

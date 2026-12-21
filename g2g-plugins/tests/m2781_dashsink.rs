@@ -7,9 +7,24 @@
 
 #[path = "common/hls_mux_fixture.rs"]
 mod hls_mux_fixture;
-use hls_mux_fixture::{
-    bytestream, frame, h264_caps, synthetic_aus, CaptureSink, NullSink, FRAME_25FPS_NS, GOP,
+use hls_mux_fixture::{bytestream, frame, h264_caps, synthetic_aus, CaptureSink, NullSink, GOP};
+#[path = "common/dash_fixture.rs"]
+mod dash_fixture;
+use dash_fixture::{
+    aac_caps, audio_access_units, cmaf_mux, concat, listed_bytes, media_files, mux, package,
+    read_mpd, template, Body,
 };
+
+const TARGET_DURATION_SECS: u64 = 2;
+const GOPS: usize = 6;
+
+fn work_dir(name: &str) -> PathBuf {
+    dash_fixture::work_dir("m2781", name)
+}
+
+fn dash_sink(dir: &Path, inputs: usize) -> DashSink {
+    dash_fixture::dash_sink(dir, inputs, TARGET_DURATION_SECS)
+}
 #[path = "common/ffprobe_tool.rs"]
 mod ffprobe_tool;
 use ffprobe_tool::have_ffprobe;
@@ -20,142 +35,11 @@ use std::process::Command;
 use g2g_core::frame::{FrameTiming, PipelinePacket};
 use g2g_core::graph::NodeKind;
 use g2g_core::runtime::{parse_launch, SourceLoop};
-use g2g_core::{
-    AudioFormat, ByteStreamEncoding, Caps, MultiInputElement, OutputSink, PropValue, PushOutcome,
-};
+use g2g_core::{ByteStreamEncoding, Caps, MultiInputElement};
 use g2g_plugins::dashsink::DashSink;
 use g2g_plugins::dashsrc::DashSrc;
 use g2g_plugins::mp4muxn::Mp4MuxN;
-use g2g_plugins::mpd::{parse, Mpd, Representation, SegmentSource, SegmentTemplate};
 use g2g_plugins::registry::default_registry;
-
-const ADTS_FRAME: [u8; 8] = [0xFF, 0xF1, 0x4C, 0x80, 0x01, 0x00, 0xFC, 0x00];
-const TARGET_DURATION_SECS: u64 = 2;
-const GOPS: usize = 6;
-
-fn aac_caps() -> Caps {
-    Caps::Audio {
-        format: AudioFormat::Aac,
-        channels: 2,
-        sample_rate: 48_000,
-        channel_layout: g2g_core::ChannelLayout::UNSPECIFIED,
-    }
-}
-
-fn work_dir(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("g2g-m2781-{}-{name}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
-}
-
-async fn mux(
-    mut mux: Mp4MuxN,
-    caps: &Caps,
-    access_units: &[(Vec<u8>, FrameTiming)],
-) -> Vec<(Vec<u8>, FrameTiming)> {
-    mux.configure_pipeline(0, caps).unwrap();
-    let mut sink = CaptureSink::default();
-    for (bytes, timing) in access_units {
-        mux.process(0, frame(bytes.clone(), *timing), &mut sink)
-            .await
-            .unwrap();
-    }
-    mux.process(0, PipelinePacket::Eos, &mut sink)
-        .await
-        .unwrap();
-    sink.frames
-}
-
-fn cmaf_mux() -> Mp4MuxN {
-    Mp4MuxN::new(1)
-        .with_cmaf(true)
-        .with_fragment_duration_ms(1000)
-}
-
-fn audio_access_units(count: usize) -> Vec<(Vec<u8>, FrameTiming)> {
-    (0..count as u64)
-        .map(|index| {
-            (
-                ADTS_FRAME.to_vec(),
-                FrameTiming {
-                    pts_ns: index * FRAME_25FPS_NS,
-                    duration_ns: FRAME_25FPS_NS,
-                    keyframe: true,
-                    ..FrameTiming::default()
-                },
-            )
-        })
-        .collect()
-}
-
-async fn package(sink: &mut DashSink, inputs: &[Vec<(Vec<u8>, FrameTiming)>]) {
-    let mut out = NullSink;
-    for (input, frames) in inputs.iter().enumerate() {
-        sink.configure_pipeline(input, &bytestream(ByteStreamEncoding::IsoBmff))
-            .unwrap();
-        for (bytes, timing) in frames {
-            sink.process(input, frame(bytes.clone(), *timing), &mut out)
-                .await
-                .unwrap();
-        }
-    }
-    for input in 0..inputs.len() {
-        sink.process(input, PipelinePacket::Eos, &mut out)
-            .await
-            .unwrap();
-    }
-}
-
-fn dash_sink(dir: &Path, inputs: usize) -> DashSink {
-    let mut sink = DashSink::new(inputs);
-    sink.set_property(
-        "mpd-root-path",
-        PropValue::Str(dir.to_string_lossy().into_owned()),
-    )
-    .unwrap();
-    sink.set_property("target-duration", PropValue::Uint(TARGET_DURATION_SECS))
-        .unwrap();
-    sink
-}
-
-fn read_mpd(dir: &Path) -> Mpd {
-    parse(&std::fs::read_to_string(dir.join("dash.mpd")).unwrap()).unwrap()
-}
-
-fn template(representation: &Representation) -> &SegmentTemplate {
-    let SegmentSource::Template(template) = &representation.source else {
-        panic!("dashsink addresses segments by template");
-    };
-    template
-}
-
-// the init segment then every segment the timeline lists, in order
-fn listed_bytes(dir: &Path, mpd: &Mpd, representation: &Representation) -> Vec<u8> {
-    let template = template(representation);
-    let init = template.init_url(&representation.id).unwrap();
-    let mut bytes = std::fs::read(dir.join(init)).unwrap();
-    for segment in template.segments(mpd.duration_secs) {
-        let url = template.media_url(&representation.id, segment);
-        bytes.extend(std::fs::read(dir.join(url)).unwrap());
-    }
-    bytes
-}
-
-fn media_files(dir: &Path, id: &str) -> usize {
-    std::fs::read_dir(dir)
-        .unwrap()
-        .filter_map(Result::ok)
-        .filter(|entry| {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            name.starts_with(&format!("{id}_")) && name.ends_with(".m4s")
-        })
-        .count()
-}
-
-fn concat(frames: &[(Vec<u8>, FrameTiming)]) -> Vec<u8> {
-    frames.iter().flat_map(|(bytes, _)| bytes.clone()).collect()
-}
 
 #[tokio::test]
 async fn av_vod_timeline_lists_every_segment_on_disk() {
@@ -196,23 +80,6 @@ async fn av_vod_timeline_lists_every_segment_on_disk() {
     }
     assert_eq!(media_files(&dir, "audio_1"), audio_segments.len());
     assert_eq!(listed_bytes(&dir, &mpd, audio_rep), concat(&audio));
-}
-
-#[derive(Default)]
-struct Body(Vec<u8>);
-
-impl OutputSink for Body {
-    fn poll_push(
-        &mut self,
-        _cx: &mut core::task::Context<'_>,
-        packet_slot: &mut Option<PipelinePacket>,
-    ) -> core::task::Poll<Result<PushOutcome, g2g_core::G2gError>> {
-        if let Some(PipelinePacket::DataFrame(frame)) = packet_slot.take() {
-            self.0
-                .extend_from_slice(frame.domain.as_system_slice().unwrap());
-        }
-        core::task::Poll::Ready(Ok(PushOutcome::Accepted))
-    }
 }
 
 #[tokio::test]

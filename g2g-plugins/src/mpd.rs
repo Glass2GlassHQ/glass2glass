@@ -322,6 +322,7 @@ pub struct Mpd {
     /// `@availabilityStartTime` as unix seconds: wall-clock zero of a dynamic
     /// presentation, the anchor the live segment window is computed from.
     pub availability_start_unix: Option<f64>,
+    pub publish_time_unix: Option<f64>,
     /// `@timeShiftBufferDepth` in seconds: how far back of the live edge media
     /// stays available (`None` = unbounded).
     pub time_shift_buffer_depth_secs: Option<f64>,
@@ -944,6 +945,7 @@ pub fn parse(xml: &str) -> Result<Mpd, MpdError> {
         availability_start_unix: root
             .attribute("availabilityStartTime")
             .and_then(parse_xs_datetime),
+        publish_time_unix: root.attribute("publishTime").and_then(parse_xs_datetime),
         time_shift_buffer_depth_secs: root
             .attribute("timeShiftBufferDepth")
             .and_then(parse_iso_duration),
@@ -1002,12 +1004,18 @@ pub fn write_mpd(mpd: &Mpd) -> Result<String, MpdError> {
             let _ = write!(out, " {name}=\"{}\"", iso_duration(secs));
         }
     }
-    if let Some(start) = mpd.availability_start_unix {
-        let _ = write!(
-            out,
-            " availabilityStartTime=\"{}\"",
-            crate::xmlutil::iso8601_utc(start as u64)
-        );
+    let times = [
+        ("availabilityStartTime", mpd.availability_start_unix),
+        ("publishTime", mpd.publish_time_unix),
+    ];
+    for (name, unix) in times {
+        if let Some(unix) = unix {
+            let _ = write!(
+                out,
+                " {name}=\"{}\"",
+                crate::xmlutil::iso8601_utc(unix as u64)
+            );
+        }
     }
     out.push_str(">\n");
     if let Some(base_url) = &mpd.base_url {
@@ -2643,6 +2651,7 @@ mod tests {
             minimum_update_period_secs: None,
             min_buffer_time_secs: Some(2.0),
             availability_start_unix: None,
+            publish_time_unix: None,
             time_shift_buffer_depth_secs: None,
             suggested_presentation_delay_secs: None,
             max_segment_duration_secs: None,
