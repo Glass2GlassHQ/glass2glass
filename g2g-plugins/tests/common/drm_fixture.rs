@@ -104,6 +104,13 @@ impl OutputSink for ByteQueue {
 }
 
 pub(crate) async fn demux_first_stream(file: &[u8], keys: Option<CencKeyHandle>) -> Vec<Vec<u8>> {
+    try_demux_first_stream(file, keys).await.unwrap()
+}
+
+pub(crate) async fn try_demux_first_stream(
+    file: &[u8],
+    keys: Option<CencKeyHandle>,
+) -> Result<Vec<Vec<u8>>, G2gError> {
     let video = forwardable_streams(file).remove(0);
     let mut demux = Mp4DemuxN::new(vec![Mp4Port {
         track_id: video.track_id,
@@ -119,10 +126,9 @@ pub(crate) async fn demux_first_stream(file: &[u8], keys: Option<CencKeyHandle>)
     let bytes = Frame::from_system_bytes(file.to_vec(), FrameTiming::default(), 0);
     demux
         .process(PipelinePacket::DataFrame(bytes), &mut out)
-        .await
-        .unwrap();
-    demux.process(PipelinePacket::Eos, &mut out).await.unwrap();
-    out.0
+        .await?;
+    demux.process(PipelinePacket::Eos, &mut out).await?;
+    Ok(out.0)
 }
 
 pub(crate) fn hls_sink(dir: &Path) -> HlsSink {

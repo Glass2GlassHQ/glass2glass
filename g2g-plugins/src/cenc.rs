@@ -58,7 +58,7 @@ pub(crate) struct CencTrack {
 /// Protection defaults for a track (`tenc`) or for a `seig` sample group. The IV
 /// is either per-sample (`per_sample_iv_size` bytes in the sample aux info) or
 /// the `constant_iv` here (`per_sample_iv_size == 0`, the cbcs shape).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CencDefaults {
     pub(crate) scheme: CencScheme,
     pub(crate) is_protected: bool,
@@ -938,6 +938,26 @@ impl SampleEncryption {
     }
 }
 
+// the writer twin of parse_protection_fields
+#[cfg_attr(not(feature = "mp4-cenc"), allow(dead_code))]
+fn protection_fields(defaults: &CencDefaults) -> Vec<u8> {
+    let has_pattern = defaults.scheme == CencScheme::Cbcs;
+    let mut fields = alloc::vec![0u8];
+    fields.push(if has_pattern {
+        (defaults.crypt_byte_block << 4) | defaults.skip_byte_block
+    } else {
+        0
+    });
+    fields.push(u8::from(defaults.is_protected));
+    fields.push(defaults.per_sample_iv_size);
+    fields.extend_from_slice(&defaults.kid);
+    if defaults.per_sample_iv_size == 0 {
+        fields.push(defaults.constant_iv.len() as u8);
+        fields.extend_from_slice(&defaults.constant_iv);
+    }
+    fields
+}
+
 #[cfg_attr(not(feature = "mp4-cenc"), allow(dead_code))]
 pub(crate) fn sinf_box(original_format: &[u8; 4], defaults: &CencDefaults) -> Vec<u8> {
     let frma = mp4_box(b"frma", original_format);
@@ -946,20 +966,12 @@ pub(crate) fn sinf_box(original_format: &[u8; 4], defaults: &CencDefaults) -> Ve
     let schm = full_box(b"schm", 0, 0, &schm_payload);
     // tenc version 0 has no pattern byte
     let has_pattern = defaults.scheme == CencScheme::Cbcs;
-    let mut tenc = alloc::vec![0u8];
-    tenc.push(if has_pattern {
-        (defaults.crypt_byte_block << 4) | defaults.skip_byte_block
-    } else {
-        0
-    });
-    tenc.push(u8::from(defaults.is_protected));
-    tenc.push(defaults.per_sample_iv_size);
-    tenc.extend_from_slice(&defaults.kid);
-    if defaults.per_sample_iv_size == 0 {
-        tenc.push(defaults.constant_iv.len() as u8);
-        tenc.extend_from_slice(&defaults.constant_iv);
-    }
-    let tenc = full_box(b"tenc", u8::from(has_pattern), 0, &tenc);
+    let tenc = full_box(
+        b"tenc",
+        u8::from(has_pattern),
+        0,
+        &protection_fields(defaults),
+    );
     let schi = mp4_box(b"schi", &tenc);
     mp4_box(b"sinf", &[frma, schm, schi].concat())
 }
@@ -1187,6 +1199,22 @@ pub(crate) fn parse_pssh_boxes(data: &[u8]) -> Option<Vec<SystemPssh>> {
     Some(parsed)
 }
 
+// Shaka Packager's in-band key rotation leaves the tenc KID zero, and each fragment's seig names the key
+pub(crate) const ROTATING_DEFAULT_KID: [u8; 16] = [0; 16];
+
+impl CencDefaults {
+    pub(crate) fn rotates_keys(&self) -> bool {
+        self.kid == ROTATING_DEFAULT_KID
+    }
+}
+
+// the KID of a moof's first seig sample group entry, the key of a fragment under key rotation
+pub(crate) fn fragment_seig_kid(moof: &[u8], scheme: CencScheme) -> Option<[u8; 16]> {
+    let traf = find_box(moof, b"traf")?;
+    let sgpd = find_grouping(traf, b"sgpd", b"seig")?;
+    Some(parse_sgpd_entries(sgpd, scheme).ok()?.first()?.kid)
+}
+
 pub(crate) const WIDEVINE_SYSTEM_ID: [u8; 16] = [
     0xed, 0xef, 0x8b, 0xa9, 0x79, 0xd6, 0x4a, 0xce, 0xa3, 0xc8, 0x27, 0xdc, 0xd5, 0x1d, 0x21, 0xed,
 ];
@@ -1227,10 +1255,28 @@ pub(crate) fn parse_pssh(bytes: &[u8]) -> Option<SystemPssh> {
 }
 
 #[cfg(feature = "mp4-cenc")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct KeyWithId {
+    pub(crate) kid: [u8; 16],
+    pub(crate) key: [u8; 16],
+}
+
+#[cfg(feature = "mp4-cenc")]
+impl core::fmt::Debug for KeyWithId {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("KeyWithId")
+            .field("kid", &self.kid)
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(feature = "mp4-cenc")]
 pub(crate) struct CencEncryptor {
     pub(crate) scheme: EncryptionScheme,
-    pub(crate) key: [u8; 16],
-    pub(crate) kid: [u8; 16],
+    // one key, or under key rotation one per crypto period
+    pub(crate) keys: Vec<KeyWithId>,
+    // 0 encrypts the whole stream under keys[0]
+    pub(crate) crypto_period_ms: u64,
     pub(crate) system_pssh: Vec<SystemPssh>,
 }
 
@@ -1239,14 +1285,28 @@ impl core::fmt::Debug for CencEncryptor {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("CencEncryptor")
             .field("scheme", &self.scheme)
-            .field("kid", &self.kid)
+            .field("keys", &self.keys)
+            .field("crypto_period_ms", &self.crypto_period_ms)
             .finish_non_exhaustive()
     }
 }
 
 #[cfg(feature = "mp4-cenc")]
 impl CencEncryptor {
+    pub(crate) fn rotates_keys(&self) -> bool {
+        self.crypto_period_ms > 0
+    }
+
     pub(crate) fn track_defaults(&self, track: &ProtectedTrack) -> CencDefaults {
+        let kid = if self.rotates_keys() {
+            ROTATING_DEFAULT_KID
+        } else {
+            self.keys[0].kid
+        };
+        self.defaults_with_kid(track, kid)
+    }
+
+    fn defaults_with_kid(&self, track: &ProtectedTrack, kid: [u8; 16]) -> CencDefaults {
         let (crypt_byte_block, skip_byte_block) = track.pattern(self.scheme);
         let (scheme, per_sample_iv_size, constant_iv) = match self.scheme {
             EncryptionScheme::Cenc { .. } => (CencScheme::Cenc, CENC_IV_SIZE, Vec::new()),
@@ -1259,17 +1319,37 @@ impl CencEncryptor {
             skip_byte_block,
             per_sample_iv_size,
             constant_iv,
-            kid: self.kid,
+            kid,
         }
     }
 
-    pub(crate) fn pssh(&self) -> Vec<u8> {
+    // ISO/IEC 23001-7 6: a seig sample group entry, laid out as the tenc fields
+    pub(crate) fn seig_entry(&self, track: &ProtectedTrack, key_index: usize) -> Vec<u8> {
+        protection_fields(&self.defaults_with_kid(track, self.keys[key_index].kid))
+    }
+
+    // None once the stream passes the last crypto period encryption-keys covers
+    pub(crate) fn key_index_at(&self, decode_ms: u64) -> Option<usize> {
+        if !self.rotates_keys() {
+            return Some(0);
+        }
+        let period = usize::try_from(decode_ms / self.crypto_period_ms).ok()?;
+        (period < self.keys.len()).then_some(period)
+    }
+
+    // the common system pssh naming the key, then the DRM systems' boxes for it
+    pub(crate) fn pssh(&self, key_index: usize) -> Vec<u8> {
+        let kid = self.keys[key_index].kid;
         let mut payload = COMMON_SYSTEM_ID.to_vec();
         payload.extend_from_slice(&1u32.to_be_bytes());
-        payload.extend_from_slice(&self.kid);
+        payload.extend_from_slice(&kid);
         payload.extend_from_slice(&0u32.to_be_bytes()); // DataSize
         let mut boxes = full_box(b"pssh", 1, 0, &payload);
-        for system in &self.system_pssh {
+        let for_key = self
+            .system_pssh
+            .iter()
+            .filter(|system| !self.rotates_keys() || system.kids.contains(&kid));
+        for system in for_key {
             boxes.extend_from_slice(&system.bytes);
         }
         boxes
@@ -1279,7 +1359,9 @@ impl CencEncryptor {
         &mut self,
         track: &mut ProtectedTrack,
         sample: &mut [u8],
+        key_index: usize,
     ) -> Result<SampleEncryption, G2gError> {
+        let key = self.keys[key_index].key;
         let subsamples = track.subsamples(sample, self.scheme)?;
         let ranges = protected_ranges(sample.len(), subsamples.as_deref().unwrap_or_default())
             .ok_or(G2gError::CapsMismatch)?;
@@ -1291,18 +1373,12 @@ impl CencEncryptor {
                 *next_iv = next_iv.wrapping_add(1);
                 let mut counter_block = [0u8; 16];
                 counter_block[..8].copy_from_slice(&iv);
-                apply_aes128_ctr(sample, ranges, &self.key, &counter_block);
+                apply_aes128_ctr(sample, ranges, &key, &counter_block);
                 iv.to_vec()
             }
             EncryptionScheme::Cbcs { constant_iv } => {
                 for (start, end) in ranges {
-                    cbc_encrypt_blocks(
-                        &mut sample[start..end],
-                        &self.key,
-                        constant_iv,
-                        crypt,
-                        skip,
-                    );
+                    cbc_encrypt_blocks(&mut sample[start..end], &key, constant_iv, crypt, skip);
                 }
                 Vec::new()
             }
@@ -1417,14 +1493,14 @@ mod tests {
         let encryptors = [
             CencEncryptor {
                 scheme: EncryptionScheme::Cenc { next_iv: 7 },
-                key: KEY,
-                kid: KID,
+                keys: Vec::from([KeyWithId { kid: KID, key: KEY }]),
+                crypto_period_ms: 0,
                 system_pssh: Vec::new(),
             },
             CencEncryptor {
                 scheme: cbcs(),
-                key: KEY,
-                kid: KID,
+                keys: Vec::from([KeyWithId { kid: KID, key: KEY }]),
+                crypto_period_ms: 0,
                 system_pssh: Vec::new(),
             },
         ];
@@ -1444,6 +1520,11 @@ mod tests {
                 );
                 assert_eq!(read.per_sample_iv_size, defaults.per_sample_iv_size);
                 assert_eq!(read.constant_iv, defaults.constant_iv);
+                let seig = encryptor.seig_entry(&track, 0);
+                assert_eq!(
+                    parse_protection_fields(&seig, defaults.scheme).unwrap(),
+                    defaults
+                );
             }
         }
     }

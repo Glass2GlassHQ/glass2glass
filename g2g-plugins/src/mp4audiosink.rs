@@ -210,6 +210,7 @@ impl AsyncElement for Mp4AudioSink {
                         self.decode_time,
                         false,
                         &[sample],
+                        None,
                     );
                     let w = self.writer.as_mut().expect("checked above");
                     w.write_all(&frag).map_err(io_err)?;

@@ -278,10 +278,12 @@ impl DashSink {
             return Ok(Vec::new());
         };
         let defaults = parse_sinf(sinf).map_err(|_| "the track's sinf is malformed")?;
+        // DASH-IF IOP part 6 9.3: under in-band key rotation the MPD names no key and carries no pssh
+        let rotating = defaults.rotates_keys();
         let mut protections = Vec::from([ContentProtection {
             scheme_id_uri: String::from(MP4_PROTECTION_SCHEME),
             value: Some(String::from(defaults.scheme.scheme_type())),
-            default_kid: Some(uuid_text(&defaults.kid)),
+            default_kid: (!rotating).then(|| uuid_text(&defaults.kid)),
             pssh: None,
             playready_object: None,
             license_url: None,
@@ -303,8 +305,8 @@ impl DashSink {
                 scheme_id_uri: alloc::format!("urn:uuid:{}", uuid_text(&pssh.system_id)),
                 value,
                 default_kid: None,
-                pssh: Some(base64_encode(&bytes)),
-                playready_object,
+                pssh: (!rotating).then(|| base64_encode(&bytes)),
+                playready_object: playready_object.filter(|_| !rotating),
                 license_url: (!license_url.is_empty()).then(|| String::from(license_url)),
             });
             systems.push(pssh.system_id);

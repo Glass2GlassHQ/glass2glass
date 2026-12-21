@@ -61,8 +61,8 @@ use crate::av2container::DecoderConfig;
 use crate::cea::{build_cdp, parse_cc_data, CcTriple};
 #[cfg(feature = "mp4-cenc")]
 use crate::cenc::{
-    parse_pssh_boxes, CencEncryptor, EncryptionScheme, ProtectedTrack, SliceParameterSets,
-    SystemPssh, COMMON_SYSTEM_ID,
+    parse_pssh_boxes, CencEncryptor, EncryptionScheme, KeyWithId, ProtectedTrack,
+    SliceParameterSets, SystemPssh, COMMON_SYSTEM_ID,
 };
 use crate::cenc::{sinf_box, CencDefaults, SampleEncryption};
 use crate::fmp4::{MPEG1_AUDIO_OBJECT_TYPE, MPEG4_VISUAL_OBJECT_TYPE};
@@ -262,6 +262,8 @@ struct EncryptionSettings {
     kid: Option<[u8; 16]>,
     iv: Option<Vec<u8>>,
     system_pssh: Vec<SystemPssh>,
+    rotation_keys: Vec<KeyWithId>,
+    crypto_period_ms: u64,
 }
 
 #[cfg(feature = "mp4-cenc")]
@@ -270,6 +272,8 @@ impl core::fmt::Debug for EncryptionSettings {
         f.debug_struct("EncryptionSettings")
             .field("scheme", &self.scheme)
             .field("kid", &self.kid)
+            .field("rotation_keys", &self.rotation_keys)
+            .field("crypto_period_ms", &self.crypto_period_ms)
             .finish_non_exhaustive()
     }
 }
@@ -300,8 +304,7 @@ const CBCS_IV_LEN: usize = 16;
 #[cfg(feature = "mp4-cenc")]
 impl EncryptionSettings {
     fn encryptor(&self, scheme: EncryptionSchemeName) -> Result<CencEncryptor, &'static str> {
-        let key = self.key.ok_or("encryption-key is not set")?;
-        let kid = self.kid.ok_or("encryption-kid is not set")?;
+        let keys = self.keys()?;
         let iv_len = match scheme {
             EncryptionSchemeName::Cenc => CENC_IV_LEN,
             EncryptionSchemeName::Cbcs => CBCS_IV_LEN,
@@ -324,28 +327,65 @@ impl EncryptionSettings {
                 constant_iv: iv.try_into().expect("16 bytes"),
             },
         };
+        let rotating = self.crypto_period_ms > 0;
         for system in &self.system_pssh {
             if system.system_id == COMMON_SYSTEM_ID {
                 return Err("encryption-pssh repeats the common system pssh mp4mux writes");
             }
-            if !system.kids.is_empty() && !system.kids.contains(&kid) {
-                return Err("a version 1 encryption-pssh box does not list encryption-kid");
+            if rotating && system.kids.is_empty() {
+                return Err("key rotation matches encryption-pssh boxes to keys by the KID list of version 1 boxes, and a box is version 0");
+            }
+            if !system.kids.is_empty() && !keys.iter().any(|key| system.kids.contains(&key.kid)) {
+                return Err("a version 1 encryption-pssh box lists none of the encryption key ids");
             }
         }
         Ok(CencEncryptor {
             scheme,
-            key,
-            kid,
+            keys,
+            crypto_period_ms: self.crypto_period_ms,
             system_pssh: self.system_pssh.clone(),
         })
     }
+
+    fn keys(&self) -> Result<Vec<KeyWithId>, &'static str> {
+        let rotating = self.crypto_period_ms > 0;
+        let single_key = self.key.is_some() || self.kid.is_some();
+        if single_key && !self.rotation_keys.is_empty() {
+            return Err(
+                "encryption-keys replaces encryption-key and encryption-kid, set one or the other",
+            );
+        }
+        if rotating != !self.rotation_keys.is_empty() {
+            return Err("key rotation takes both crypto-period-duration and encryption-keys");
+        }
+        if rotating {
+            return Ok(self.rotation_keys.clone());
+        }
+        Ok(Vec::from([KeyWithId {
+            kid: self.kid.ok_or("encryption-kid is not set")?,
+            key: self.key.ok_or("encryption-key is not set")?,
+        }]))
+    }
+}
+
+// an encryption-keys entry, kid:key
+#[cfg(feature = "mp4-cenc")]
+fn rotation_key(pair: &str) -> Option<KeyWithId> {
+    let (kid, key) = pair.split_once(':')?;
+    Some(KeyWithId {
+        kid: hex_array(kid)?,
+        key: hex_array(key)?,
+    })
+}
+
+#[cfg(feature = "mp4-cenc")]
+fn hex_array<const N: usize>(text: &str) -> Option<[u8; N]> {
+    crate::textencoding::hex_decode(text)?.try_into().ok()
 }
 
 #[cfg(feature = "mp4-cenc")]
 fn hex_bytes<const N: usize>(value: &PropValue) -> Result<[u8; N], PropError> {
-    let text = value.as_str().ok_or(PropError::Type)?;
-    let bytes = crate::textencoding::hex_decode(text).ok_or(PropError::Value)?;
-    bytes.try_into().map_err(|_| PropError::Value)
+    hex_array(value.as_str().ok_or(PropError::Type)?).ok_or(PropError::Value)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -444,7 +484,6 @@ struct TimedSample {
     pts_ns: u64,
     dts_ns: u64,
     duration: u32,
-    encryption: Option<SampleEncryption>,
 }
 
 /// A track's in-progress `moof`+`mdat` fragment: the samples buffered so far, the
@@ -467,6 +506,9 @@ struct PendingFragment {
     /// Producer wall clock (NTP) sampled at the fragment's first sample, written
     /// in its `prft`.
     ntp: u64,
+    // the encryption key of the fragment, an index into the encryptor's keys
+    #[cfg(feature = "mp4-cenc")]
+    key_index: usize,
 }
 
 fn frame_period_ns(framerate: &Rate) -> u64 {
@@ -573,7 +615,7 @@ impl Mp4MuxN {
             #[cfg(not(feature = "mp4-cenc"))]
             protections: Vec::new(),
             #[cfg(feature = "mp4-cenc")]
-            pssh: self.encryptor.as_ref().map(CencEncryptor::pssh),
+            pssh: self.encryptor.as_ref().map(|encryptor| encryptor.pssh(0)),
             #[cfg(not(feature = "mp4-cenc"))]
             pssh: None,
             text_sample_entry: self.text_sample_entry(),
@@ -1105,15 +1147,7 @@ impl Mp4MuxN {
         let au = frame
             .domain
             .require_system_slice(g2g_core::log::short_type_name::<Self>())?;
-        #[cfg_attr(not(feature = "mp4-cenc"), allow(unused_mut))]
-        let (mut sample, is_sync) = self.sample_for(input, au);
-        #[cfg(feature = "mp4-cenc")]
-        let encryption = match (&mut self.encryptor, &mut self.protected_tracks[input]) {
-            (Some(encryptor), Some(track)) => Some(encryptor.encrypt(track, &mut sample)?),
-            _ => None,
-        };
-        #[cfg(not(feature = "mp4-cenc"))]
-        let encryption = None;
+        let (sample, is_sync) = self.sample_for(input, au);
 
         let timescale = self.timescale(input);
         let default_dur_ns = match self.kinds[input] {
@@ -1173,7 +1207,6 @@ impl Mp4MuxN {
                     pts_ns: end_ns,
                     dts_ns: end_ns,
                     duration: gap,
-                    encryption: None,
                 };
                 self.push_sample(input, filler, timescale, out).await?;
             }
@@ -1186,7 +1219,6 @@ impl Mp4MuxN {
             pts_ns,
             dts_ns,
             duration,
-            encryption,
         };
         self.push_sample(input, timed, timescale, out).await
     }
@@ -1202,13 +1234,13 @@ impl Mp4MuxN {
         timescale: u32,
         out: &mut dyn OutputSink,
     ) -> Result<(), G2gError> {
+        #[cfg_attr(not(feature = "mp4-cenc"), allow(unused_mut))]
         let TimedSample {
-            bytes: sample,
+            bytes: mut sample,
             is_sync,
             pts_ns,
             dts_ns,
             duration,
-            encryption,
         } = sample;
         // Progressive mode: hold every sample until EOS, where the `mdat` and the
         // sample tables are written together. A frame with no decode timestamp of
@@ -1244,6 +1276,10 @@ impl Mp4MuxN {
 
         let write_prft = self.write_prft;
         let decode_time = self.decode_time[input];
+        #[cfg(feature = "mp4-cenc")]
+        let encryption = self.encrypt(input, &mut sample, decode_time, timescale)?;
+        #[cfg(not(feature = "mp4-cenc"))]
+        let encryption = None;
         let pend = &mut self.pending[input];
         if pend.samples.is_empty() {
             pend.base_decode_time = decode_time;
@@ -1278,6 +1314,34 @@ impl Mp4MuxN {
             self.flush_track(input, out).await?;
         }
         Ok(())
+    }
+
+    // a fragment keeps the key of the crypto period it opens in
+    #[cfg(feature = "mp4-cenc")]
+    fn encrypt(
+        &mut self,
+        input: usize,
+        sample: &mut [u8],
+        decode_time: u64,
+        timescale: u32,
+    ) -> Result<Option<SampleEncryption>, G2gError> {
+        let (Some(encryptor), Some(track)) =
+            (&mut self.encryptor, &mut self.protected_tracks[input])
+        else {
+            return Ok(None);
+        };
+        let pend = &mut self.pending[input];
+        if pend.samples.is_empty() && !pend.started {
+            let decode_ms = decode_time.saturating_mul(1000) / u64::from(timescale);
+            pend.key_index = encryptor.key_index_at(decode_ms).ok_or_else(|| {
+                g2g_core::g2g_error!(
+                    g2g_core::log::Target::category(short_type_name::<Self>()),
+                    "encryption-keys has no key for the crypto period at {decode_ms} ms"
+                );
+                G2gError::CapsMismatch
+            })?;
+        }
+        encryptor.encrypt(track, sample, pend.key_index).map(Some)
     }
 
     /// The fragment-duration target in a track's timescale (`0` = per-AU mode).
@@ -1328,6 +1392,8 @@ impl Mp4MuxN {
             !pend.started,
             pend.ntp,
         );
+        #[cfg(feature = "mp4-cenc")]
+        let key_index = pend.key_index;
         pend.chunk_ticks = 0;
         pend.started = true;
 
@@ -1361,6 +1427,18 @@ impl Mp4MuxN {
             .iter()
             .map(PendingSample::as_fragment_sample)
             .collect();
+        #[cfg(feature = "mp4-cenc")]
+        let key_group = self
+            .encryptor
+            .as_ref()
+            .filter(|encryptor| encryptor.rotates_keys())
+            .zip(self.protected_tracks[input].as_ref())
+            .map(|(encryptor, track)| FragmentKeyGroup {
+                seig_entry: encryptor.seig_entry(track, key_index),
+                pssh: encryptor.pssh(key_index),
+            });
+        #[cfg(not(feature = "mp4-cenc"))]
+        let key_group = None;
         av_fragment(
             &mut bytes,
             track_id,
@@ -1368,6 +1446,7 @@ impl Mp4MuxN {
             base_decode_time,
             self.cmaf,
             &fragment_samples,
+            key_group.as_ref(),
         );
 
         push_muxed_bytes(
@@ -1769,8 +1848,21 @@ impl MultiInputElement for Mp4MuxN {
             PropertySpec::new(
                 "encryption-pssh",
                 PropKind::Str,
-                "base64 of one or more whole pssh boxes from DRM key servers (Widevine, PlayReady, ...), written after the common system pssh",
+                "base64 of one or more whole pssh boxes from DRM key servers (Widevine, PlayReady, ...), written after the common system pssh; with key rotation, version 1 boxes, each written with the keys its KID list names",
             ),
+            #[cfg(feature = "mp4-cenc")]
+            PropertySpec::new(
+                "encryption-keys",
+                PropKind::Str,
+                "key rotation: one kid:key pair (32 hex digits each) per crypto period, comma separated, in place of encryption-kid and encryption-key",
+            ),
+            #[cfg(feature = "mp4-cenc")]
+            PropertySpec::new(
+                "crypto-period-duration",
+                PropKind::Uint,
+                "key rotation: milliseconds each key of encryption-keys covers, the key changing at the first fragment of each period (0 = no rotation)",
+            )
+            .with_default("0"),
             LIVE_MUX_LATENCY_PROPERTY,
             TagsProperty::SPEC,
         ];
@@ -1841,6 +1933,23 @@ impl MultiInputElement for Mp4MuxN {
                 Ok(())
             }
             #[cfg(feature = "mp4-cenc")]
+            "encryption-keys" => {
+                let text = value.as_str().ok_or(PropError::Type)?;
+                self.encryption_settings.rotation_keys = text
+                    .split(',')
+                    .filter(|pair| !pair.is_empty())
+                    .map(rotation_key)
+                    .collect::<Option<_>>()
+                    .ok_or(PropError::Value)?;
+                Ok(())
+            }
+            #[cfg(feature = "mp4-cenc")]
+            "crypto-period-duration" => {
+                self.encryption_settings.crypto_period_ms =
+                    value.as_uint().ok_or(PropError::Type)?;
+                Ok(())
+            }
+            #[cfg(feature = "mp4-cenc")]
             "encryption-pssh" => {
                 let text = value.as_str().ok_or(PropError::Type)?;
                 let bytes = crate::textencoding::base64_decode(text).ok_or(PropError::Value)?;
@@ -1879,6 +1988,10 @@ impl MultiInputElement for Mp4MuxN {
                 .iv
                 .as_ref()
                 .map(|iv| PropValue::Str(crate::textencoding::hex_encode(iv))),
+            #[cfg(feature = "mp4-cenc")]
+            "crypto-period-duration" => {
+                Some(PropValue::Uint(self.encryption_settings.crypto_period_ms))
+            }
             #[cfg(feature = "mp4-cenc")]
             "encryption-pssh" => {
                 let boxes: Vec<u8> = self
@@ -2835,6 +2948,32 @@ fn fragment_aux_boxes(samples: &[FragmentSample<'_>]) -> Option<FragmentAuxBoxes
     })
 }
 
+// under key rotation, the fragment's seig sample group entry and the pssh boxes for its key
+#[cfg_attr(not(feature = "mp4-cenc"), allow(dead_code))]
+pub(crate) struct FragmentKeyGroup {
+    seig_entry: Vec<u8>,
+    pssh: Vec<u8>,
+}
+
+// ISO/IEC 14496-12 8.9: every sample of the traf in the fragment-local seig entry 1
+fn seig_group_boxes(group: &FragmentKeyGroup, sample_count: usize) -> Vec<u8> {
+    const FIRST_FRAGMENT_LOCAL_ENTRY: u32 = 0x1_0001;
+    let mut sbgp = b"seig".to_vec();
+    sbgp.extend_from_slice(&1u32.to_be_bytes());
+    sbgp.extend_from_slice(&(sample_count as u32).to_be_bytes());
+    sbgp.extend_from_slice(&FIRST_FRAGMENT_LOCAL_ENTRY.to_be_bytes());
+    // sgpd version 1 states the entry length
+    let mut sgpd = b"seig".to_vec();
+    sgpd.extend_from_slice(&(group.seig_entry.len() as u32).to_be_bytes());
+    sgpd.extend_from_slice(&1u32.to_be_bytes());
+    sgpd.extend_from_slice(&group.seig_entry);
+    [
+        full_box(b"sbgp", 0, 0, &sbgp),
+        full_box(b"sgpd", 1, 0, &sgpd),
+    ]
+    .concat()
+}
+
 /// Append one `moof`+`mdat` fragment holding `samples` for `track_id`, with a
 /// multi-sample `trun` (a single sample in the default per-AU mode). `tfdt` is the
 /// track's decode time at the first sample.
@@ -2845,8 +2984,10 @@ pub(crate) fn av_fragment(
     base_decode_time: u64,
     cmaf: bool,
     samples: &[FragmentSample<'_>],
+    key_group: Option<&FragmentKeyGroup>,
 ) {
     let aux = fragment_aux_boxes(samples);
+    let moof_pssh = key_group.map_or(&[][..], |group| &group.pssh[..]);
     let build_moof = |data_offset: u32, aux_offset: u32| -> Vec<u8> {
         let mfhd = full_box(b"mfhd", 0, 0, &(sequence as u32).to_be_bytes());
         let tfhd = tfhd(track_id, cmaf);
@@ -2876,6 +3017,9 @@ pub(crate) fn av_fragment(
             full_box(b"trun", 0, trun_flags, &p)
         };
         let mut traf = [tfhd, tfdt, trun].concat();
+        if let Some(group) = key_group {
+            traf.extend_from_slice(&seig_group_boxes(group, samples.len()));
+        }
         if let Some(aux) = &aux {
             traf.extend_from_slice(&aux.saiz);
             traf.extend_from_slice(&full_box(
@@ -2887,13 +3031,13 @@ pub(crate) fn av_fragment(
             traf.extend_from_slice(&aux.senc);
         }
         let traf = mp4_box(b"traf", &traf);
-        mp4_box(b"moof", &[mfhd, traf].concat())
+        mp4_box(b"moof", &[&mfhd[..], &traf, moof_pssh].concat())
     };
     let moof_len = build_moof(0, 0).len();
-    // senc closes the moof, and its entries follow its version, flags and sample count
-    let aux_offset = aux
-        .as_ref()
-        .map_or(0, |aux| moof_len - aux.senc.len() + BOX_HEADER_LEN + 8);
+    // senc closes the traf and the moof's pssh boxes follow the traf, senc's entries start past its version, flags and sample count
+    let aux_offset = aux.as_ref().map_or(0, |aux| {
+        moof_len - moof_pssh.len() - aux.senc.len() + BOX_HEADER_LEN + 8
+    });
     let payload_len: usize = samples.iter().map(|s| s.bytes.len()).sum();
     out.reserve(moof_len + BOX_HEADER_LEN + payload_len);
     out.extend_from_slice(&build_moof(
@@ -3117,7 +3261,7 @@ mod tests {
                 })
                 .collect();
             let mut fragment = Vec::new();
-            av_fragment(&mut fragment, 1, 1, 0, false, &samples);
+            av_fragment(&mut fragment, 1, 1, 0, false, &samples, None);
             let moof_len = u32::from_be_bytes(fragment[..4].try_into().unwrap()) as usize;
             let moof = &fragment[BOX_HEADER_LEN..moof_len];
             let trun = find_box(find_box(moof, b"traf").unwrap(), b"trun").unwrap();
@@ -3151,7 +3295,7 @@ mod tests {
             composition_offset: 0,
         };
         let mut fragment = Vec::new();
-        av_fragment(&mut fragment, 1, 1, 0, false, &[sample]);
+        av_fragment(&mut fragment, 1, 1, 0, false, &[sample], None);
         let moof_len = u32::from_be_bytes(fragment[..4].try_into().unwrap()) as usize;
         let payload_at = moof_len + BOX_HEADER_LEN;
         assert_eq!(&fragment[payload_at..], &payload);

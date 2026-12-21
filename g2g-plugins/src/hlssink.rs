@@ -49,7 +49,10 @@ use g2g_core::{
     PropKind, PropValue, PropertySpec, TextFormat,
 };
 
-use crate::cenc::{parse_pssh, parse_sinf, CencScheme, PLAYREADY_SYSTEM_ID, WIDEVINE_SYSTEM_ID};
+use crate::cenc::{
+    fragment_seig_kid, parse_pssh, parse_sinf, CencDefaults, CencScheme, PLAYREADY_SYSTEM_ID,
+    WIDEVINE_SYSTEM_ID,
+};
 use crate::filesink::{io_err, path_io_err};
 use crate::fmp4segment::{fragment_info, segment_bits_per_second, Fmp4Segmenter};
 use crate::hls::{
@@ -114,8 +117,10 @@ pub struct HlsSink {
     // empty when the stream is clear
     key_uri: String,
     fairplay_key_uri: String,
-    // the #EXT-X-KEY an encrypted init segment puts in effect
+    // the #EXT-X-KEYs of the last segment written
     segment_keys: Vec<SegmentKey>,
+    // the init segment's encrypted track
+    protection: Option<CencDefaults>,
     #[cfg(feature = "http-server")]
     http_address: String,
     // `None` serves nothing, `Some(0)` lets the OS pick the port
@@ -147,6 +152,24 @@ impl Default for HlsSink {
     }
 }
 
+fn refusal<T>(reason: &str) -> G2gError {
+    g2g_core::g2g_error!(
+        g2g_core::log::Target::category(short_type_name::<T>()),
+        "{reason}"
+    );
+    G2gError::CapsMismatch
+}
+
+fn track_protection(moov: &[u8]) -> Result<Option<CencDefaults>, G2gError> {
+    let mut protection = None;
+    for (_, trak) in boxes(moov).filter(|(kind, _)| *kind == b"trak") {
+        if let Some(sinf) = sample_entries(trak).and_then(protected_entry_sinf) {
+            protection = Some(parse_sinf(sinf)?);
+        }
+    }
+    Ok(protection)
+}
+
 impl HlsSink {
     /// `location` is a printf-style segment pattern with one integer field, e.g.
     /// `segment%05d.ts`; without a field the index is appended.
@@ -174,6 +197,7 @@ impl HlsSink {
             key_uri: String::new(),
             fairplay_key_uri: String::new(),
             segment_keys: Vec::new(),
+            protection: None,
             segment_start_pts_ns: 0,
             last_pts_ns: None,
             last_cue_end_ns: 0,
@@ -211,7 +235,15 @@ impl HlsSink {
         self.fmp4.init()
     }
 
-    pub(crate) fn segment_keys(&self) -> &[SegmentKey] {
+    // a rotating key belongs to its segments, so no session key covers it
+    pub(crate) fn session_keys(&self) -> &[SegmentKey] {
+        let rotating = self
+            .protection
+            .as_ref()
+            .is_some_and(CencDefaults::rotates_keys);
+        if rotating {
+            return &[];
+        }
         &self.segment_keys
     }
 
@@ -356,32 +388,23 @@ impl HlsSink {
     }
 
     // RFC 8216bis 4.4.4.4: SAMPLE-AES over fMP4 is cbcs and SAMPLE-AES-CTR is cenc, one key line per DRM system
-    fn init_segment_keys(&self, init: &[u8]) -> Result<Vec<SegmentKey>, G2gError> {
+    fn segment_keys_for(
+        &self,
+        protection: &CencDefaults,
+        kid: [u8; 16],
+        moov_or_moof: &[u8],
+    ) -> Result<Vec<SegmentKey>, G2gError> {
         const WIDEVINE_KEY_FORMAT: &str = "urn:uuid:edef8ba9-79d6-4ace-a3c8-27dcd51d21ed";
         const PLAYREADY_KEY_FORMAT: &str = "com.microsoft.playready";
         const FAIRPLAY_KEY_FORMAT: &str = "com.apple.streamingkeydelivery";
-        let refuse = |reason: &str| {
-            g2g_core::g2g_error!(
-                g2g_core::log::Target::category(short_type_name::<Self>()),
-                "{reason}"
-            );
-            G2gError::CapsMismatch
-        };
-        let moov = find_box(init, b"moov").ok_or(G2gError::CapsMismatch)?;
-        let mut protection = None;
-        for (_, trak) in boxes(moov).filter(|(kind, _)| *kind == b"trak") {
-            let sinf = sample_entries(trak).and_then(protected_entry_sinf);
-            if let Some(sinf) = sinf {
-                protection = Some(parse_sinf(sinf)?);
-            }
-        }
-        let Some(protection) = protection else {
-            return Ok(Vec::new());
-        };
         let method = match protection.scheme {
             CencScheme::Cbcs => KeyMethod::SampleAes,
             CencScheme::Cenc => KeyMethod::SampleAesCtr,
-            _ => return Err(refuse("HLS signals the cbcs and cenc schemes only")),
+            _ => {
+                return Err(refusal::<Self>(
+                    "HLS signals the cbcs and cenc schemes only",
+                ))
+            }
         };
         let key = |uri: String, key_id: Option<[u8; 16]>, key_format: Option<&str>| SegmentKey {
             method,
@@ -392,17 +415,17 @@ impl HlsSink {
         };
         let mut keys = Vec::new();
         if !self.key_uri.is_empty() {
-            keys.push(key(self.key_uri.clone(), Some(protection.kid), None));
+            keys.push(key(self.key_uri.clone(), Some(kid), None));
         }
-        for (_, payload) in boxes(moov).filter(|(kind, _)| *kind == b"pssh") {
+        for (_, payload) in boxes(moov_or_moof).filter(|(kind, _)| *kind == b"pssh") {
             let bytes = mp4_box(b"pssh", payload);
             let pssh =
-                parse_pssh(&bytes).ok_or_else(|| refuse("a pssh box in the moov is malformed"))?;
+                parse_pssh(&bytes).ok_or_else(|| refusal::<Self>("a pssh box is malformed"))?;
             // Shaka Packager's KEYFORMAT and data URI for each system
             match pssh.system_id {
                 WIDEVINE_SYSTEM_ID => keys.push(key(
                     alloc::format!("data:text/plain;base64,{}", base64_encode(&bytes)),
-                    Some(protection.kid),
+                    Some(kid),
                     Some(WIDEVINE_KEY_FORMAT),
                 )),
                 PLAYREADY_SYSTEM_ID => keys.push(key(
@@ -418,7 +441,7 @@ impl HlsSink {
         }
         if !self.fairplay_key_uri.is_empty() {
             if method != KeyMethod::SampleAes {
-                return Err(refuse("FairPlay decrypts cbcs only, not cenc"));
+                return Err(refusal::<Self>("FairPlay decrypts cbcs only, not cenc"));
             }
             keys.push(key(
                 self.fairplay_key_uri.clone(),
@@ -427,7 +450,7 @@ impl HlsSink {
             ));
         }
         if keys.is_empty() {
-            return Err(refuse(
+            return Err(refusal::<Self>(
                 "an encrypted init segment needs key-uri, fairplay-key-uri or a Widevine or PlayReady pssh",
             ));
         }
@@ -436,7 +459,23 @@ impl HlsSink {
 
     fn write_init(&mut self) -> Result<(), G2gError> {
         let init = self.fmp4.init().to_vec();
-        self.segment_keys = self.init_segment_keys(&init)?;
+        let moov = find_box(&init, b"moov").ok_or(G2gError::CapsMismatch)?;
+        self.protection = track_protection(moov)?;
+        self.segment_keys = match &self.protection {
+            None => Vec::new(),
+            Some(protection) if protection.rotates_keys() => {
+                if !self.key_uri.is_empty() || !self.fairplay_key_uri.is_empty() {
+                    return Err(refusal::<Self>(
+                        "key-uri and fairplay-key-uri name one key, and key rotation changes it",
+                    ));
+                }
+                if self.part_target_ms > 0 {
+                    return Err(refusal::<Self>("part-target does not cover key rotation"));
+                }
+                Vec::new()
+            }
+            Some(protection) => self.segment_keys_for(protection, protection.kid, moov)?,
+        };
         let (path, byte_range) = if self.single_media_file.is_empty() {
             fs::write(&self.init_location, &init).map_err(|e| {
                 path_io_err(short_type_name::<Self>(), "write", &self.init_location, e)
@@ -479,6 +518,14 @@ impl HlsSink {
             .segment_format
             .ok_or(G2gError::NotConfigured)?
             .content_type();
+        let rotating_protection = self.protection.clone().filter(CencDefaults::rotates_keys);
+        if let Some(protection) = rotating_protection {
+            let moof = find_box(segment, b"moof").ok_or(G2gError::CapsMismatch)?;
+            let kid = fragment_seig_kid(moof, protection.scheme).ok_or_else(|| {
+                refusal::<Self>("a segment under key rotation names no key in a seig sample group")
+            })?;
+            self.segment_keys = self.segment_keys_for(&protection, kid, moof)?;
+        }
         let (path, byte_range) = self.write_segment(segment)?;
         self.segments_written += 1;
         if let Some(bits_per_second) = segment_bits_per_second(segment.len(), duration_ns) {

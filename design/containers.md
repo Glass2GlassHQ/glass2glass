@@ -2231,8 +2231,24 @@ PlayReady fixtures are Shaka Packager's boxes (`tools/drm-pssh-fixtures.sh`). Ea
 `trun`, with `saio` relative to the `moof`. A track whose samples carry no IV and
 no subsample map, `cbcs` audio, writes none of them, and readers protect the
 whole sample under the constant IV. `saiz` sizes an entry in one byte, so a sample
-whose entry passes 255 bytes, about 40 subsamples, fails. Other codecs, progressive files, a key per
-track and key rotation fail `configure`. Mp4DemuxN and ffmpeg's `-decryption_key`
+whose entry passes 255 bytes, about 40 subsamples, fails. Other codecs, progressive files and a key per
+track fail `configure`.
+
+Key rotation takes `encryption-keys`, one `kid:key` pair per crypto period, and
+`crypto-period-duration` in milliseconds, in place of `encryption-kid` and
+`encryption-key`. A fragment takes the key of the period its first decode time
+falls in, so the key changes at the first fragment of each period, and a stream
+that outlasts the list fails. The layout is Shaka Packager's in-band rotation
+(DASH-IF IOP part 6 9.3): the `tenc` KID is zero, and every `traf` carries an
+`sbgp` and a version 1 `sgpd` with one fragment-local `seig` entry naming the
+fragment's key, laid out as the `tenc` fields. Each `moof` ends with the common
+system `pssh` for that key and the `encryption-pssh` boxes whose KID list names it,
+and the `moov` carries the first key's boxes. Under rotation `encryption-pssh` takes
+version 1 boxes only, since version 0 lists no key, and a box naming a key outside
+`encryption-keys` fails configure. Mp4DemuxN decrypts each period with its key and
+fails without it (`m2793_cenc_key_rotation`). Shaka Packager's and ffmpeg's
+decryptors look up only the `tenc` KID, so they decrypt neither their own rotated
+output nor this one. Mp4DemuxN and ffmpeg's `-decryption_key`
 both read the output back to the clear packets (`m2783_mp4mux_cenc`).
 
 ### hlssink
@@ -2279,7 +2295,11 @@ model keeps one key per format for each segment, a key staying in effect until o
 with its format replaces it, so the writer puts `METHOD=NONE` first when a format
 drops out. `hlssrc` decrypts with the `identity` key, fails a segment that has only
 DRM keys, and plays both schemes back to the clear access units
-(`m2784_cenc_packaging`, `m2792_hls_drm_keys`).
+(`m2784_cenc_packaging`, `m2792_hls_drm_keys`). Under key rotation (a zero `tenc`
+KID) each segment's keys come from its first `moof`, the KID from its `seig` entry
+and the Widevine and PlayReady data from its `pssh` boxes, so the key lines change
+with the crypto period. `key-uri`, `fairplay-key-uri` and `part-target` fail with
+rotation, and `hlsmultivariantsink` writes no session key for it.
 
 A `Caps::Text{Utf8}` input, such as `subparse` output, is segmented into WebVTT
 files on fixed `target-duration` windows, so the playlist also covers the time
@@ -2394,7 +2414,10 @@ descriptor also gets `value="MSPR 2.0"` and the PlayReady Object (the box's data
 in `mspr:pro`, as Shaka Packager writes it. `widevine-license-url` and
 `playready-license-url` add a `dashif:Laurl` (DASH-IF IOP part 6,
 `https://dashif.org/CPS`) to that system's descriptor, and fail the track when its
-`moov` has no `pssh` for the system (`m2791_dash_license_urls`). `@codecs`
+`moov` has no `pssh` for the system (`m2791_dash_license_urls`). A zero `tenc` KID
+marks in-band key rotation, and the descriptors then carry no `cenc:default_KID`,
+`cenc:pssh` or `mspr:pro`, as DASH-IF IOP part 6 9.3 has it, keeping only the
+license URLs. `@codecs`
 names the codec in the `sinf`'s `frma`. The key never goes into the MPD. ffmpeg's
 DASH demuxer takes no `-decryption_key`, so the presentation is checked only
 through the parsed MPD.

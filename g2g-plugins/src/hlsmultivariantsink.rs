@@ -249,7 +249,7 @@ impl HlsMultivariantSink {
             session_keys: Vec::new(),
         };
         for sink in self.streams.iter().flatten() {
-            for key in sink.segment_keys() {
+            for key in sink.session_keys() {
                 if !playlist.session_keys.contains(key) {
                     playlist.session_keys.push(key.clone());
                 }

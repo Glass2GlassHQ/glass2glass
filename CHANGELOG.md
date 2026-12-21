@@ -6,6 +6,7 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M2793: `mp4mux encryption-keys=` and `crypto-period-duration=` rotate the CENC key in-band through `seig` sample groups.
 - M2792: `hlssink` writes one key tag per DRM system (Widevine, PlayReady, FairPlay) and `SAMPLE-AES-CTR` for `cenc`, and `hlsmultivariantsink` lists them as session keys.
 - M2791: `dashsink` writes `dashif:Laurl` license URLs and PlayReady's `mspr:pro`.
 - M2790: `mp4mux encryption-pssh=` writes DRM key servers' `pssh` boxes into the `moov`.
