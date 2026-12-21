@@ -320,7 +320,7 @@ impl WebGpuCanvasSink {
 
         // Configure the canvas' WebGPU context with the device's preferred format.
         let context = canvas
-            .context(CONTEXT_WEBGPU)?
+            .context(CONTEXT_WEBGPU, &wasm_bindgen::JsValue::UNDEFINED)?
             .dyn_into::<GpuCanvasContext>()
             .map_err(|_| err())?;
         let format: GpuTextureFormat = gpu.get_preferred_canvas_format();

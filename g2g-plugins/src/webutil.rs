@@ -265,12 +265,16 @@ impl CanvasTarget {
 
 #[cfg(all(target_arch = "wasm32", feature = "web"))]
 impl Canvas {
-    /// `canvas.getContext(context_id)`, whichever canvas kind this is.
-    pub(crate) fn context(&self, context_id: &str) -> Result<js_sys::Object, g2g_core::G2gError> {
+    /// `canvas.getContext(context_id, options)`, whichever canvas kind this is.
+    pub(crate) fn context(
+        &self,
+        context_id: &str,
+        options: &wasm_bindgen::JsValue,
+    ) -> Result<js_sys::Object, g2g_core::G2gError> {
         let err = || g2g_core::G2gError::Hardware(g2g_core::HardwareError::Other);
         match self {
-            Self::Element(canvas) => canvas.get_context(context_id),
-            Self::Offscreen(canvas) => canvas.get_context(context_id),
+            Self::Element(canvas) => canvas.get_context_with_context_options(context_id, options),
+            Self::Offscreen(canvas) => canvas.get_context_with_context_options(context_id, options),
         }
         .map_err(|_| err())?
         .ok_or_else(err)

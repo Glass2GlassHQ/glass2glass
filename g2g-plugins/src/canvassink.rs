@@ -203,7 +203,17 @@ impl AsyncElement for CanvasSink {
         self.pacer.adopt_framerate(absolute_caps);
         let err = || G2gError::Hardware(HardwareError::Other);
         let canvas = self.target.resolve()?;
-        let object = canvas.context(CONTEXT_2D)?;
+        // chrome's gpu-accelerated 2d canvas draws nothing on some linux vulkan
+        // setups, and willReadFrequently keeps the canvas in cpu memory, where
+        // putImageData writes anyway
+        let options = js_sys::Object::new();
+        js_sys::Reflect::set(
+            &options,
+            &wasm_bindgen::JsValue::from_str("willReadFrequently"),
+            &wasm_bindgen::JsValue::TRUE,
+        )
+        .map_err(|_| err())?;
+        let object = canvas.context(CONTEXT_2D, &options)?;
         self.ctx = Some(match canvas {
             Canvas::Element(_) => Context2d::Element(object.dyn_into().map_err(|_| err())?),
             Canvas::Offscreen(_) => Context2d::Offscreen(object.dyn_into().map_err(|_| err())?),

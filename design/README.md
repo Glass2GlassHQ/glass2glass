@@ -1132,7 +1132,9 @@ satisfy the empty `ElementBound`.
   string built from the in-band SPS (`avc1.` or `hev1.`, ISO/IEC 14496-15 Annex
   E.3), and chunks stay Annex-B, which is what a config without a `description`
   means. The build needs `--cfg=web_sys_unstable_apis`.
-- `CanvasSink`: presents decoded RGBA to an HTML canvas via the 2D context. It
+- `CanvasSink`: presents decoded RGBA to an HTML canvas via a 2D context created
+  with `willReadFrequently`, which keeps the canvas in CPU memory: Chrome's
+  GPU-accelerated 2D canvas draws nothing on some Linux Vulkan setups. It
   sizes the canvas to the video and offers a `WasmClock` candidate, so a browser
   graph with no other clock provider paces presentation on PTS like a native video
   sink. A browser repaints only between tasks, so a frame judged due now still
