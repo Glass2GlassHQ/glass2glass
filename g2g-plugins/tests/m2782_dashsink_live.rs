@@ -6,15 +6,15 @@
 
 #[path = "common/hls_mux_fixture.rs"]
 mod hls_mux_fixture;
-use hls_mux_fixture::{bytestream, h264_caps, synthetic_aus};
+use hls_mux_fixture::{h264_caps, synthetic_aus};
 #[path = "common/dash_fixture.rs"]
 mod dash_fixture;
-use dash_fixture::{cmaf_mux, concat, dash_sink, end_inputs, feed, mux, read_mpd, template};
+use dash_fixture::{cmaf_mux, dash_sink, end_inputs, feed, mux, read_mpd, template};
 
 use std::path::Path;
 
+use g2g_core::MultiInputElement;
 use g2g_core::PropValue;
-use g2g_core::{ByteStreamEncoding, MultiInputElement};
 use g2g_plugins::dashsink::DashSink;
 
 const TARGET_DURATION_SECS: u64 = 1;
@@ -89,9 +89,11 @@ async fn live_window_lists_only_the_segments_still_on_disk() {
 #[cfg(feature = "http-server")]
 #[tokio::test]
 async fn dashsrc_plays_the_live_mpd_over_http_until_it_turns_static() {
-    use dash_fixture::Body;
+    use dash_fixture::{concat, Body};
     use g2g_core::runtime::SourceLoop;
+    use g2g_core::ByteStreamEncoding;
     use g2g_plugins::dashsrc::DashSrc;
+    use hls_mux_fixture::bytestream;
 
     let dir = dash_fixture::work_dir("m2782", "http");
     let video = mux(cmaf_mux(), &h264_caps(), &synthetic_aus(GOPS)).await;
