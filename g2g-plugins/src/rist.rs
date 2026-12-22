@@ -556,13 +556,14 @@ impl RistExtensionRemover {
     }
 }
 
-/// A random 32-bit value from the OS, for an SSRC or a first sequence number.
+/// A random 32-bit value from the OS, for an SSRC, a first sequence number or a back-off.
 #[cfg(any(
     feature = "rist",
     feature = "rtsp-client-sink",
     feature = "udp-ingress",
     feature = "udp-egress",
-    feature = "rtsp-server"
+    feature = "rtsp-server",
+    feature = "route"
 ))]
 pub(crate) fn random_u32() -> u32 {
     let mut bytes = [0u8; 4];

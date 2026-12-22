@@ -2083,7 +2083,7 @@ ROUTE elements, so the reference peer is GPAC's `routeout` and `routein`. g2g
 carries a DASH session over it: `dashsink route-address` sends the files it
 writes, and `routesrc` streams one representation of a received session for
 `fmp4demux`, or plays its video and audio from two pads. Both are behind the
-`route` feature. FEC repair packets and HTTP repair are not built.
+`route` feature. FEC repair packets are not built.
 
 `route.rs` holds the wire format and the receiver, `routesender.rs` the sender.
 `routesettings.rs` holds `dashsink`'s `route-*` and `atsc-*` properties. Every
@@ -2155,9 +2155,25 @@ started. It has a `ServiceComponentIdentifier` for each Period the
 representation has media in, with the ids of the MPD, and is sent again when
 `splice-periods` starts a Period. Its carousel lists the MPD once there is one,
 which changes the configuration, because `routein` looks for the MPD only while
-it reads a new one. `mabr-service-id` sets the `serviceIdentifier`. A signalling file gets a new TOI when its bytes change. With
+it reads a new one. `mabr-service-id` sets the `serviceIdentifier`, and
+`mabr-repair-urls` the HTTP directories that have the same files, as
+`UnicastRepairParameters`. A signalling file gets a new TOI when its bytes change. With
 `route-low-latency` each fragment is a file named `segment#offset`, the last one
 `segment?isLast#offset`, as TS 103 769 clause F.2.2 names them.
+
+`routesrc unicast-repair-hosts` fetches the bytes a DVB-MABR session lost over HTTP
+(`unicastrepair.rs`, TS 103 769 clause 9). Anyone who can send to the group can
+write a configuration, so only servers in that list, as `host` or `host:port`,
+are asked, redirects included, and nothing is fetched while it is empty. A file
+is repaired when it or a later file of its session has had a packet and none has
+come for the configuration's reception timeout and back-off periods. Its missing
+ranges are requested from one `BaseURL`, picked by weight, then from the others
+if that fails. One file is fetched at a time, and the session never fetches more
+bytes than the multicast has brought. Later segments of the representation are
+held until the file is whole, or given up five seconds after its last packet. A
+chunk of a growing segment is a range of that segment's file. Test captures from
+`routeout` lose a packet of each kind (`m2920_mabr_unicast_repair`), and `routein
+repair=full` repairs a `dashsink` session.
 
 Both protocols carry `splice-periods` and `scte-35`, whose Periods and events are
 in the MPD and segments they send. MPEG-TS inputs are refused.

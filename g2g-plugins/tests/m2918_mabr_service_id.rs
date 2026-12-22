@@ -18,11 +18,12 @@ use g2g_core::{ByteStreamEncoding, MultiInputElement, PropError, PropValue};
 
 const GOPS: usize = 2;
 const SERVICE_ID: &str = "tag:example.com,2026:service?a&b";
+const REPAIR_URLS: [&str; 2] = ["http://one.example.com/a/", "https://two.example.com/"];
 const LOOPBACK: &str = "127.0.0.1";
 const RECEIVE_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[tokio::test]
-async fn the_gateway_configuration_has_the_service_id_asked_for() {
+async fn the_gateway_configuration_has_the_service_id_and_repair_servers() {
     let dir = dash_fixture::work_dir("m2918", "configured");
     let socket = UdpSocket::bind((LOOPBACK, 0)).unwrap();
     let port = socket.local_addr().unwrap().port();
@@ -41,6 +42,7 @@ async fn the_gateway_configuration_has_the_service_id_asked_for() {
         ("route-address", PropValue::Str(LOOPBACK.into())),
         ("route-port", PropValue::Uint(u64::from(port))),
         ("mabr-service-id", PropValue::Str(SERVICE_ID.into())),
+        ("mabr-repair-urls", PropValue::Str(REPAIR_URLS.join(","))),
     ] {
         sink.set_property(name, value).unwrap();
     }
@@ -48,6 +50,9 @@ async fn the_gateway_configuration_has_the_service_id_asked_for() {
     package(&mut sink, &inputs).await;
 
     let sent = recorder.join().unwrap();
+    for url in REPAIR_URLS {
+        assert!(sent.contains(&format!("<BaseURL>{url}</BaseURL>")));
+    }
     let escaped = SERVICE_ID.replace('&', "&amp;");
     for attribute in ["serviceIdentifier", "serviceIdRef"] {
         let ids: Vec<&str> = sent

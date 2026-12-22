@@ -4,6 +4,7 @@
 
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
+use core::ops::Range;
 
 use crate::fetch::MAX_SEGMENT_BYTES;
 use crate::route::AlcPacket;
@@ -146,6 +147,21 @@ impl ObjectAssembly {
             .iter()
             .find(|object| object.tsi == tsi && object.toi == toi)
             .map_or(&[], PartialObject::leading_bytes)
+    }
+
+    // the byte ranges of an object of this length that no packet has brought
+    pub(crate) fn missing(&self, tsi: u32, toi: u32, length: usize) -> Vec<Range<usize>> {
+        let received = self
+            .objects
+            .iter()
+            .find(|object| object.tsi == tsi && object.toi == toi)
+            .map_or(&[][..], |object| &object.received);
+        let starts = received.iter().map(|(start, _)| *start).chain([length]);
+        let ends = [0].into_iter().chain(received.iter().map(|(_, end)| *end));
+        ends.zip(starts)
+            .map(|(end, start)| end..start)
+            .filter(|gap| !gap.is_empty())
+            .collect()
     }
 
     pub(crate) fn discard(&mut self, tsi: u32, toi: u32) {

@@ -119,7 +119,7 @@ g2g-launch 'filesrc location=clip.mp4 ! qtdemux ! h264parse ! clocksync
 
 **Broadcast DASH over ROUTE (ATSC 3.0)**
 
-The build needs the `route` feature. `dashsink route-address=<group> route-port=<port>` also sends its files as a ROUTE session, which GPAC receives with `gpac -i route://239.255.1.1:6000`. `routesrc address=<group> port=<port>` receives a session from g2g or GPAC's `routeout` and streams one representation to `fmp4demux`. With `name=r`, its pads `r.video_0` and `r.audio_0` play video and audio together. `route-protocol=dvb-mabr` on `dashsink` and `protocol=dvb-mabr` on `routesrc` use DVB-MABR instead.
+The build needs the `route` feature. `dashsink route-address=<group> route-port=<port>` also sends its files as a ROUTE session, which GPAC receives with `gpac -i route://239.255.1.1:6000`. `routesrc address=<group> port=<port>` receives a session from g2g or GPAC's `routeout` and streams one representation to `fmp4demux`. With `name=r`, its pads `r.video_0` and `r.audio_0` play video and audio together. `route-protocol=dvb-mabr` on `dashsink` and `protocol=dvb-mabr` on `routesrc` use DVB-MABR instead, where `routesrc unicast-repair-hosts=<host>` fetches lost bytes over HTTP.
 
 ```sh
 g2g-launch 'filesrc location=clip.mp4 ! qtdemux ! h264parse ! clocksync

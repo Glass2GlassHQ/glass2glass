@@ -2764,6 +2764,8 @@ static DASHSINK_PROPS: &[PropertySpec] = &[
     #[cfg(feature = "route")]
     crate::routesettings::MABR_SERVICE_ID_PROPERTY,
     #[cfg(feature = "route")]
+    crate::routesettings::MABR_REPAIR_URLS_PROPERTY,
+    #[cfg(feature = "route")]
     crate::routesettings::ATSC_SERVICE_ID_PROPERTY,
     #[cfg(feature = "route")]
     crate::routesettings::ATSC_SERVICE_NAME_PROPERTY,

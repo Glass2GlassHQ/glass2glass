@@ -13,6 +13,8 @@
 # mabr_gpac_av.pcap: that clip as a DVB-MABR session, its configuration on port 6000 and
 # its media on port 6001.
 # mabr_gpac_two_services.pcap: the 160x120 picture as one service, and the 320x240 one with audio as another.
+# mabr_gpac_repair.pcap: route_gpac_av.pcap's clip with an HTTP server for lost bytes in its configuration.
+# mabr_gpac_repair_low_latency.pcap: its picture alone, each fragment sent as a file.
 #
 # GPAC names the gpac binary (tested with 26.07), with its libraries on LD_LIBRARY_PATH.
 set -euo pipefail
@@ -56,3 +58,11 @@ cp route-ladder.pcap "$fixtures/route_gpac_ladder.pcap"
     -i large_av.mp4:#ServiceID=2 dasher:FID=TWO:SID=#ServiceID=2:profile=live:segdur=1:mname=two.mpd \
     -o mabr://239.255.1.1:6000/manifest.mpd:SID=ONE,TWO
 cp mabr-two.pcap "$fixtures/mabr_gpac_two_services.pcap"
+
+repair_server="gpac::#MABRBaseURLs=-1;src,http://127.0.0.1:18080/cdn"
+"$gpac" -netcap=dst=mabr-repair.pcap -i "av.mp4:$repair_server" dasher:profile=live:segdur=1 \
+    -o mabr://239.255.1.1:6000/manifest.mpd
+cp mabr-repair.pcap "$fixtures/mabr_gpac_repair.pcap"
+"$gpac" -netcap=dst=mabr-repair-ll.pcap -i "small.mp4:$repair_server" \
+    dasher:profile=live:segdur=1:cdur=0.2:asto=0.8 -o mabr://239.255.1.1:6000/manifest.mpd:llmode
+cp mabr-repair-ll.pcap "$fixtures/mabr_gpac_repair_low_latency.pcap"

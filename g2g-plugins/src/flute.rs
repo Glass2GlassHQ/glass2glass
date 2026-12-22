@@ -5,6 +5,9 @@
 use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::ops::Range;
+
+use std::time::Instant;
 
 use crate::fetch::MAX_SEGMENT_BYTES;
 use crate::losslesscompress::inflate_gzip;
@@ -33,6 +36,7 @@ pub(crate) const FEC_PAYLOAD_ID_LEN: usize = 4;
 const DEFAULT_MAX_SOURCE_BLOCK_LEN: u64 = u16::MAX as u64;
 const MAX_FILES_LISTED: usize = 1024;
 const MAX_TRANSPORT_SESSIONS: usize = 64;
+const MAX_UNFINISHED_FILES: usize = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Transmission {
@@ -206,6 +210,60 @@ struct TransportSession {
     // each with its number, in the order they were listed
     files: VecDeque<(u32, ListedFile)>,
     listed_count: u32,
+    newest_started: Option<u32>,
+    unfinished: VecDeque<UnfinishedNumber>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct UnfinishedNumber {
+    number: u32,
+    last_packet: Instant,
+}
+
+// a listed file that lacks bytes, once a packet of it or of a later one has arrived
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct IncompleteFile {
+    pub(crate) number: u32,
+    pub(crate) location: String,
+    pub(crate) length: usize,
+    pub(crate) missing: Vec<Range<usize>>,
+    pub(crate) last_packet: Instant,
+}
+
+impl TransportSession {
+    fn packet_arrived(&mut self, number: u32) {
+        let last_packet = Instant::now();
+        if let Some(known) = self
+            .unfinished
+            .iter_mut()
+            .find(|known| known.number == number)
+        {
+            known.last_packet = last_packet;
+            return;
+        }
+        // the files listed before the first one received are not missed
+        let first_new = self.newest_started.map_or(number, |newest| newest + 1);
+        let started = self
+            .files
+            .iter()
+            // an empty file has no packets to wait for
+            .filter(|(_, file)| file.transmission.transfer_length > 0)
+            .map(|(listed, _)| *listed)
+            .filter(|listed| (first_new..=number).contains(listed))
+            .map(|number| UnfinishedNumber {
+                number,
+                last_packet,
+            });
+        self.unfinished.extend(started);
+        let surplus = self.unfinished.len().saturating_sub(MAX_UNFINISHED_FILES);
+        self.unfinished.drain(..surplus);
+        self.newest_started = self.newest_started.max(Some(number));
+    }
+
+    fn finished(&mut self, number: u32) {
+        self.unfinished
+            .retain(|unfinished| unfinished.number != number);
+    }
 }
 
 #[derive(Debug, Default)]
@@ -234,6 +292,8 @@ impl FluteReceiver {
                     applied_fdt: None,
                     files: VecDeque::new(),
                     listed_count: 0,
+                    newest_started: None,
+                    unfinished: VecDeque::new(),
                 });
                 self.sessions.len() - 1
             }
@@ -241,13 +301,19 @@ impl FluteReceiver {
         self.sessions.get_mut(index)
     }
 
-    fn assemble(&mut self, packet: &FlutePacket, transmission: Transmission) -> Option<Vec<u8>> {
+    fn assemble(
+        &mut self,
+        (tsi, toi): (u32, u32),
+        transfer_length: u64,
+        start_offset: u32,
+        payload: &[u8],
+    ) -> Option<Vec<u8>> {
         let assembled = self.objects.add(&AlcPacket {
-            tsi: packet.tsi,
-            toi: packet.toi,
-            transfer_length: Some(transmission.transfer_length),
-            start_offset: transmission.start_offset(packet.source_block, packet.symbol)?,
-            payload: packet.payload,
+            tsi,
+            toi,
+            transfer_length: Some(transfer_length),
+            start_offset,
+            payload,
         })?;
         match assembled {
             Assembled::Whole(bytes) => Some(bytes),
@@ -269,7 +335,13 @@ impl FluteReceiver {
         let transmission = packet
             .transmission
             .filter(|fdt| fdt.transfer_length <= MAX_SIGNALLING_LEN as u64)?;
-        let bytes = unpacked(self.assemble(packet, transmission)?, packet.gzipped)?;
+        let fdt = self.assemble(
+            (packet.tsi, FDT_TOI),
+            transmission.transfer_length,
+            transmission.start_offset(packet.source_block, packet.symbol)?,
+            packet.payload,
+        )?;
+        let bytes = unpacked(fdt, packet.gzipped)?;
         let listed = parse_fdt(core::str::from_utf8(&bytes).ok()?)?;
         self.session(packet.tsi)?.applied_fdt = Some(instance);
         let mut empty_file = None;
@@ -313,26 +385,104 @@ impl FluteReceiver {
         if packet.toi == FDT_TOI {
             return self.receive_fdt(&packet);
         }
-        let (number, file) = self
-            .session(packet.tsi)?
+        let session = self.session(packet.tsi)?;
+        let (number, file) = session
             .files
             .iter()
             .find(|(_, file)| file.toi == packet.toi)
             .cloned()?;
-        let bytes = self.assemble(&packet, file.transmission)?;
+        session.packet_arrived(number);
+        let start_offset = file
+            .transmission
+            .start_offset(packet.source_block, packet.symbol)?;
+        self.add_bytes(packet.tsi, number, file, start_offset, packet.payload)
+    }
+
+    // the file, once these bytes complete it
+    fn add_bytes(
+        &mut self,
+        tsi: u32,
+        number: u32,
+        file: ListedFile,
+        start_offset: u32,
+        payload: &[u8],
+    ) -> Option<FluteFile> {
+        let transfer_length = file.transmission.transfer_length;
+        let bytes = self.assemble((tsi, file.toi), transfer_length, start_offset, payload)?;
+        self.session(tsi)?.finished(number);
         Some(FluteFile {
-            tsi: packet.tsi,
+            tsi,
             number,
             location: file.location,
             content_type: file.content_type,
             bytes: unpacked(bytes, file.gzipped)?,
         })
     }
+
+    // bytes of a file that came another way than by multicast
+    pub(crate) fn patch(
+        &mut self,
+        tsi: u32,
+        number: u32,
+        start: usize,
+        bytes: &[u8],
+    ) -> Option<FluteFile> {
+        let (_, file) = self
+            .session(tsi)?
+            .files
+            .iter()
+            .find(|(listed, _)| *listed == number)
+            .cloned()?;
+        self.add_bytes(tsi, number, file, u32::try_from(start).ok()?, bytes)
+    }
+
+    pub(crate) fn give_up(&mut self, tsi: u32, number: u32) {
+        if let Some(session) = self.session(tsi) {
+            session.finished(number);
+        }
+    }
+
+    fn unfinished_numbers(&self, tsi: u32) -> impl Iterator<Item = (u32, Instant, &ListedFile)> {
+        self.sessions
+            .iter()
+            .filter(move |session| session.tsi == tsi)
+            .flat_map(|session| {
+                session.unfinished.iter().filter_map(|unfinished| {
+                    let (_, file) = session
+                        .files
+                        .iter()
+                        .find(|(number, _)| *number == unfinished.number)?;
+                    // an HTTP server's byte positions are not those of the compressed file
+                    (!file.gzipped).then_some((unfinished.number, unfinished.last_packet, file))
+                })
+            })
+    }
+
+    pub(crate) fn has_unfinished_before(&self, tsi: u32, number: u32) -> bool {
+        self.unfinished_numbers(tsi)
+            .any(|(unfinished, ..)| unfinished < number)
+    }
+
+    pub(crate) fn unfinished(&self, tsi: u32) -> impl Iterator<Item = IncompleteFile> + '_ {
+        self.unfinished_numbers(tsi)
+            .map(move |(number, last_packet, file)| {
+                // within MAX_SEGMENT_BYTES
+                let length = file.transmission.transfer_length as usize;
+                IncompleteFile {
+                    number,
+                    location: file.location.clone(),
+                    length,
+                    missing: self.objects.missing(tsi, file.toi, length),
+                    last_packet,
+                }
+            })
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::flutewrite::{fdt_packets, FdtEntry, FluteObject};
 
     #[test]
     fn symbols_split_into_blocks_larger_ones_first() {
@@ -361,5 +511,50 @@ mod tests {
             parse_fdt(&listing(MAX_SEGMENT_BYTES as u64 + 1, 10)).unwrap(),
             []
         );
+    }
+
+    #[test]
+    fn listed_files_ahead_of_a_received_one_are_unfinished() {
+        const TSI: u16 = 5;
+        let file = [7u8; 2 * FluteObject::MAX_PAYLOAD_LEN];
+        let names = ["received", "lost", "started"];
+        let tois = 1u16..;
+        let entries: Vec<FdtEntry> = tois
+            .zip(names)
+            .map(|(toi, location)| FdtEntry {
+                toi,
+                location,
+                content_type: "video/mp4",
+                length: file.len(),
+            })
+            .collect();
+        let mut receiver = FluteReceiver::default();
+        for packet in fdt_packets(TSI, 1, &entries) {
+            assert_eq!(receiver.receive(&packet), None);
+        }
+        let packets = |toi| FluteObject { tsi: TSI, toi }.packets(&file);
+        let received: Vec<FluteFile> = packets(1)
+            .filter_map(|packet| receiver.receive(&packet))
+            .collect();
+        assert_eq!(received.len(), 1);
+        assert_eq!(receiver.receive(&packets(3).next().unwrap()), None);
+
+        let tsi = u32::from(TSI);
+        let unfinished: Vec<(String, Vec<Range<usize>>)> = receiver
+            .unfinished(tsi)
+            .map(|file| (file.location, file.missing))
+            .collect();
+        let half = FluteObject::MAX_PAYLOAD_LEN;
+        assert_eq!(
+            unfinished,
+            [
+                ("lost".into(), core::iter::once(0..2 * half).collect()),
+                ("started".into(), core::iter::once(half..2 * half).collect()),
+            ]
+        );
+        assert!(receiver.has_unfinished_before(tsi, 3));
+        let patched = receiver.patch(tsi, 2, 0, &file).unwrap();
+        assert_eq!(patched.location, "lost");
+        assert!(!receiver.has_unfinished_before(tsi, 3));
     }
 }

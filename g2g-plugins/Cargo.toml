@@ -836,7 +836,7 @@ dash = ["http-src", "dep:roxmltree", "dep:serde_json", "tokio/net"]
 # ROUTE (ATSC 3.0 A/331) delivery of a DASH session over UDP multicast:
 # `dashsink route-address` sends its files as LCT objects with S-TSID signalling,
 # and RouteSrc receives one representation for `fmp4demux`.
-route = ["dash", "dep:socket2"]
+route = ["dash", "dep:socket2", "dep:getrandom"]
 # Linux ALSA render sink (AlsaSink): plays interleaved PCM (PcmS16Le / PcmF32Le)
 # on an ALSA PCM device (`default` by default) via libasound. The Linux analog of
 # WasapiSink; blocking writes run on a dedicated worker thread. libasound is

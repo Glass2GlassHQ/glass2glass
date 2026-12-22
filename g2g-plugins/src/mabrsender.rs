@@ -19,6 +19,10 @@ const MEDIA_CONTENT_TYPE: &str = "video/mp4";
 const MANIFEST_ID: &str = "manifest";
 // GPAC's routeout tells gateways to leave a silent transport session after the same time
 const SESSION_IDLE_TIMEOUT_MS: u64 = 60_000;
+// the values of the example configuration in ETSI TS 103 769 clause C.1
+const RECEPTION_TIMEOUT_MS: u64 = 500;
+const FIXED_BACK_OFF_MS: u64 = 10;
+const RANDOM_BACK_OFF_MS: u64 = 20;
 
 // a Representation of one Period, as the MPD names it
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,6 +59,8 @@ pub(crate) struct MabrSignalling {
     endpoint: SocketAddr,
     manifest_name: String,
     service_id: String,
+    // HTTP directories with the same files
+    repair_urls: Vec<String>,
     // each fragment of a segment is a file of its own
     chunked: bool,
     components: Vec<ServiceComponent>,
@@ -90,12 +96,14 @@ impl MabrSignalling {
         endpoint: SocketAddr,
         manifest_name: String,
         service_id: String,
+        repair_urls: Vec<String>,
         chunked: bool,
     ) -> Self {
         Self {
             endpoint,
             manifest_name,
             service_id,
+            repair_urls,
             chunked,
             components: Vec::new(),
             sessions: Vec::new(),
@@ -116,6 +124,20 @@ impl MabrSignalling {
         self.components
             .iter()
             .filter(|component| component.representation_id == session.representation_id)
+    }
+
+    fn write_repair_parameters(&self, out: &mut String) {
+        if self.repair_urls.is_empty() {
+            return;
+        }
+        let _ = writeln!(
+            out,
+            "   <UnicastRepairParameters transportObjectReceptionTimeout=\"{RECEPTION_TIMEOUT_MS}\" fixedBackOffPeriod=\"{FIXED_BACK_OFF_MS}\" randomBackOffPeriod=\"{RANDOM_BACK_OFF_MS}\">",
+        );
+        for url in &self.repair_urls {
+            let _ = writeln!(out, "    <BaseURL>{}</BaseURL>", xml_escape(url));
+        }
+        out.push_str("   </UnicastRepairParameters>\n");
     }
 
     // ETSI TS 103 769 clause 10.2
@@ -174,6 +196,7 @@ impl MabrSignalling {
                 session.tsi,
                 session.bits_per_second,
             );
+            self.write_repair_parameters(&mut out);
             for component in self.components_of(session) {
                 let _ = writeln!(
                     out,

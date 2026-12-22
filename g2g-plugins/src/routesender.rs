@@ -120,6 +120,7 @@ pub(crate) struct RouteDestination {
     pub(crate) session: SocketAddr,
     pub(crate) manifest_name: String,
     pub(crate) mabr_service_id: String,
+    pub(crate) mabr_repair_urls: Vec<String>,
     // the fragments of a segment are sent as they are muxed
     pub(crate) chunked: bool,
     pub(crate) multicast_ttl: u8,
@@ -147,6 +148,7 @@ impl RouteDestination {
                 self.session,
                 self.manifest_name.clone(),
                 self.mabr_service_id.clone(),
+                self.mabr_repair_urls.clone(),
                 self.chunked,
             )),
         }

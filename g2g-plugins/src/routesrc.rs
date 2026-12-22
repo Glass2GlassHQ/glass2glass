@@ -35,6 +35,7 @@ use crate::oneport::OnePortSink;
 use crate::route::{ReceivedObject, RouteFlow, RouteReceiver, MAX_DATAGRAM_LEN};
 use crate::routesettings::{SessionProtocol, DEFAULT_PORT, ROUTE_PROTOCOL};
 use crate::udpsocket::{bind_udp_socket, comma_list, unspecified_address, MulticastJoin, UdpBind};
+use crate::unicastrepair::{RepairOutcome, RepairParameters, UnfinishedFile, UnicastRepair};
 
 #[derive(Debug, Clone)]
 struct RouteSession {
@@ -48,6 +49,8 @@ struct RouteSession {
     atsc_service_id: u16,
     // empty takes the first service listed
     mabr_service_id: String,
+    // empty fetches nothing
+    unicast_repair_hosts: Vec<String>,
 }
 
 impl Default for RouteSession {
@@ -60,6 +63,7 @@ impl Default for RouteSession {
             low_latency: false,
             atsc_service_id: 0,
             mabr_service_id: String::new(),
+            unicast_repair_hosts: Vec::new(),
         }
     }
 }
@@ -91,6 +95,17 @@ fn output_caps() -> Caps {
 }
 
 impl RouteSession {
+    fn check(&self) -> Result<(), G2gError> {
+        if self.protocol == SessionProtocol::Route && !self.unicast_repair_hosts.is_empty() {
+            g2g_error!(
+                Target::category("routesrc"),
+                "unicast-repair-hosts needs protocol=dvb-mabr, ROUTE sessions are not repaired"
+            );
+            return Err(G2gError::NotConfigured);
+        }
+        Ok(())
+    }
+
     // the ROUTE session itself, or the address its service list table is sent to
     fn first_endpoint(&self) -> Result<SocketAddr, G2gError> {
         if self.address.is_empty() && self.protocol == SessionProtocol::Route {
@@ -161,6 +176,9 @@ impl RouteSession {
             "mabr-service-id" => {
                 self.mabr_service_id = value.as_str().ok_or(PropError::Type)?.into();
             }
+            "unicast-repair-hosts" => {
+                self.unicast_repair_hosts = comma_list(value.as_str().ok_or(PropError::Type)?);
+            }
             _ => return Err(PropError::Unknown),
         }
         Ok(())
@@ -175,6 +193,7 @@ impl RouteSession {
             "low-latency" => PropValue::Bool(self.low_latency),
             "atsc-service-id" => PropValue::Uint(u64::from(self.atsc_service_id)),
             "mabr-service-id" => PropValue::Str(self.mabr_service_id.clone()),
+            "unicast-repair-hosts" => PropValue::Str(self.unicast_repair_hosts.join(",")),
             _ => return None,
         })
     }
@@ -350,6 +369,45 @@ impl SessionReceiver {
         }
     }
 
+    fn has_unfinished_before(&self, tsi: u32, toi: u32) -> bool {
+        match self {
+            Self::Route(_) => false,
+            Self::Mabr(receiver) => receiver.has_unfinished_before(tsi, toi),
+        }
+    }
+
+    fn unfinished(&self, flows: &[&RouteFlow]) -> Vec<(UnfinishedFile, RepairParameters)> {
+        match self {
+            Self::Route(_) => Vec::new(),
+            Self::Mabr(receiver) => flows
+                .iter()
+                .flat_map(|flow| receiver.unfinished(flow.tsi))
+                .collect(),
+        }
+    }
+
+    // the objects the fetched bytes complete
+    fn repair(&mut self, outcome: RepairOutcome) -> Vec<ReceivedObject> {
+        let Self::Mabr(receiver) = self else {
+            return Vec::new();
+        };
+        match outcome {
+            RepairOutcome::Fetched(file, parts) => {
+                let patched = parts
+                    .iter()
+                    .filter_map(|(start, bytes)| receiver.patch(file, *start, bytes))
+                    .collect();
+                // no second try for a file that still lacks bytes
+                receiver.give_up(file);
+                patched
+            }
+            RepairOutcome::GivenUp(file) => {
+                receiver.give_up(file);
+                Vec::new()
+            }
+        }
+    }
+
     // a DVB-MABR configuration can put a flow on another group or port than its own
     fn endpoint(&self, flow: &RouteFlow) -> Option<SocketAddr> {
         match self {
@@ -373,10 +431,13 @@ struct Reception {
     receiver: SessionReceiver,
     streamed: StreamedFlows,
     datagram: Vec<u8>,
+    repair: Option<UnicastRepair>,
+    // what arrived after a file that is still being repaired, in the order it goes downstream
+    held: VecDeque<ReceivedObject>,
 }
 
 impl Reception {
-    fn start(tuned: TunedSocket, settings: &RouteSession) -> Self {
+    fn start(tuned: TunedSocket, settings: &RouteSession) -> Result<Self, G2gError> {
         let receiver = match settings.protocol {
             SessionProtocol::Route => SessionReceiver::Route(RouteReceiver::new(tuned.session)),
             SessionProtocol::DvbMabr => {
@@ -387,13 +448,17 @@ impl Reception {
                 )))
             }
         };
-        Self {
+        let hosts = &settings.unicast_repair_hosts;
+        let repair = (!hosts.is_empty()).then(|| UnicastRepair::new(hosts));
+        Ok(Self {
             settings: settings.clone(),
             sockets: Vec::from([tuned]),
             receiver,
             streamed: StreamedFlows::default(),
             datagram: alloc::vec![0; MAX_DATAGRAM_LEN],
-        }
+            repair: repair.transpose()?,
+            held: VecDeque::new(),
+        })
     }
 
     // `select` answers `None` until the signalling lists what it looks for
@@ -402,22 +467,74 @@ impl Reception {
         cx: &mut Context<'_>,
         select: &FlowSelection<'_>,
     ) -> Poll<Result<StreamedFile, G2gError>> {
-        let mut index = 0;
-        while index < self.sockets.len() {
-            let mut datagram = tokio::io::ReadBuf::new(&mut self.datagram);
-            match self.sockets[index].socket.poll_recv(cx, &mut datagram) {
-                Poll::Pending => index += 1,
-                Poll::Ready(received) => {
-                    received.map_err(io_err)?;
-                    let length = datagram.filled().len();
-                    let endpoint = self.sockets[index].session;
-                    if let Some(file) = self.take_datagram(endpoint, length, select)? {
-                        return Poll::Ready(Ok(file));
+        loop {
+            if let Some(file) = self.release_held(select) {
+                return Poll::Ready(Ok(file));
+            }
+            let mut index = 0;
+            while index < self.sockets.len() {
+                let mut datagram = tokio::io::ReadBuf::new(&mut self.datagram);
+                match self.sockets[index].socket.poll_recv(cx, &mut datagram) {
+                    Poll::Pending => index += 1,
+                    Poll::Ready(received) => {
+                        received.map_err(io_err)?;
+                        let length = datagram.filled().len();
+                        let endpoint = self.sockets[index].session;
+                        if let Some(file) = self.take_datagram(endpoint, length, select)? {
+                            return Poll::Ready(Ok(file));
+                        }
                     }
                 }
             }
+            core::task::ready!(self.poll_repair(cx, select));
         }
-        Poll::Pending
+    }
+
+    // ready when a file was repaired or given up, so held objects can go downstream
+    fn poll_repair(&mut self, cx: &mut Context<'_>, select: &FlowSelection<'_>) -> Poll<()> {
+        let Some(repair) = &mut self.repair else {
+            return Poll::Pending;
+        };
+        let selected = select(self.receiver.flows()).unwrap_or_default();
+        let unfinished = self.receiver.unfinished(&selected);
+        let outcome = core::task::ready!(repair.poll(cx, &unfinished));
+        for object in self.receiver.repair(outcome) {
+            self.hold(object);
+        }
+        Poll::Ready(())
+    }
+
+    fn hold(&mut self, object: ReceivedObject) {
+        let later = self
+            .held
+            .iter()
+            .position(|held| held.tsi == object.tsi && held.toi > object.toi);
+        self.held.insert(later.unwrap_or(self.held.len()), object);
+    }
+
+    fn awaits_repair(&self, object: &ReceivedObject) -> bool {
+        let held_bytes: usize = self
+            .held
+            .iter()
+            .filter_map(|held| held.complete_bytes.as_ref())
+            .map(Vec::len)
+            .sum();
+        self.repair.is_some()
+            && held_bytes < MAX_SEGMENT_BYTES
+            && self.receiver.has_unfinished_before(object.tsi, object.toi)
+    }
+
+    fn release_held(&mut self, select: &FlowSelection<'_>) -> Option<StreamedFile> {
+        loop {
+            let at = self
+                .held
+                .iter()
+                .position(|held| !self.awaits_repair(held))?;
+            let object = self.held.remove(at)?;
+            if let Some(file) = self.stream_object(object, select) {
+                return Some(file);
+            }
+        }
     }
 
     fn take_datagram(
@@ -426,6 +543,9 @@ impl Reception {
         length: usize,
         select: &FlowSelection<'_>,
     ) -> Result<Option<StreamedFile>, G2gError> {
+        if let Some(repair) = &mut self.repair {
+            repair.datagram_received(length);
+        }
         let object = self.receiver.receive(endpoint, &self.datagram[..length]);
         let Some(selected) = select(self.receiver.flows()) else {
             return Ok(None);
@@ -440,13 +560,29 @@ impl Reception {
                 self.sockets.push(TunedSocket::new(socket, endpoint)?);
             }
         }
-        let Some(object) = object else {
+        let is_selected =
+            |object: &ReceivedObject| selected.iter().any(|flow| flow.tsi == object.tsi);
+        let Some(object) = object.filter(is_selected) else {
             return Ok(None);
         };
+        if !self.awaits_repair(&object) {
+            return Ok(self.stream_object(object, select));
+        }
+        // the leading bytes of a growing segment are read when it is released, whichever object holds its place
+        if !self.held.contains(&object) {
+            self.held.push_back(object);
+        }
+        Ok(None)
+    }
+
+    fn stream_object(
+        &mut self,
+        object: ReceivedObject,
+        select: &FlowSelection<'_>,
+    ) -> Option<StreamedFile> {
+        let selected = select(self.receiver.flows())?;
         let (tsi, toi) = (object.tsi, object.toi);
-        let Some(track) = selected.iter().position(|flow| flow.tsi == tsi) else {
-            return Ok(None);
-        };
+        let track = selected.iter().position(|flow| flow.tsi == tsi)?;
         self.streamed.follow(&selected);
         let is_init = toi == selected[track].init_toi;
         let streamed = match object.complete_bytes {
@@ -458,13 +594,13 @@ impl Reception {
             }
             None => Ok(None),
         };
-        Ok(streamed.unwrap_or_else(|_| {
+        streamed.unwrap_or_else(|_| {
             g2g_warn!(
                 Target::category("routesrc"),
                 "TSI {tsi} TOI {toi} is not a single-track fMP4 file, dropping it"
             );
             None
-        }))
+        })
     }
 }
 
@@ -663,6 +799,7 @@ impl SourceLoop for RouteSrc {
     }
 
     fn configure_pipeline(&mut self, _absolute_caps: &Caps) -> Result<ConfigureOutcome, G2gError> {
+        self.session.check()?;
         if self.socket.is_none() {
             // bound before run, so the packets a sender sends in between are queued
             self.socket = Some(self.session.bind(self.session.first_endpoint()?)?);
@@ -677,7 +814,7 @@ impl SourceLoop for RouteSrc {
             }
             let socket = self.socket.take().ok_or(G2gError::NotConfigured)?;
             let playback = Playback {
-                reception: Reception::start(self.session.tune(socket).await?, &self.session),
+                reception: Reception::start(self.session.tune(socket).await?, &self.session)?,
                 first_file: None,
                 unpacker: Unpacker::WholeFiles,
                 files: self.num_buffers,
@@ -751,6 +888,11 @@ const MABR_SERVICE_ID_PROPERTY: PropertySpec = PropertySpec::new(
     PropKind::Str,
     "service to receive from a DVB-MABR gateway configuration, by its serviceIdentifier (empty = the first one)",
 );
+const UNICAST_REPAIR_HOSTS_PROPERTY: PropertySpec = PropertySpec::new(
+    "unicast-repair-hosts",
+    PropKind::Str,
+    "comma-separated HTTP servers, as host or host:port, that bytes lost from a DVB-MABR session may be fetched from when its gateway configuration lists them (empty = fetch nothing)",
+);
 const LOW_LATENCY_PROPERTY: PropertySpec = PropertySpec::new(
     "low-latency",
     PropKind::Bool,
@@ -769,6 +911,7 @@ static ROUTESRC_PROPS: &[PropertySpec] = &[
     LOW_LATENCY_PROPERTY,
     ATSC_SERVICE_ID_PROPERTY,
     MABR_SERVICE_ID_PROPERTY,
+    UNICAST_REPAIR_HOSTS_PROPERTY,
     PropertySpec::new(
         "representation",
         PropKind::Str,
@@ -878,8 +1021,9 @@ impl MultiOutputSource for RouteSrcN {
         if self.tuned.is_some() || self.num_buffers == 0 {
             return Ok(());
         }
+        self.session.check()?;
         let socket = self.session.bind(self.session.first_endpoint()?)?;
-        let mut reception = Reception::start(self.session.tune(socket).await?, &self.session);
+        let mut reception = Reception::start(self.session.tune(socket).await?, &self.session)?;
         let init = loop {
             let file = core::future::poll_fn(|cx| {
                 reception.poll_next_file(cx, &|flows| self.selected(flows))
@@ -985,6 +1129,7 @@ static ROUTESRCN_PROPS: &[PropertySpec] = &[
     LOW_LATENCY_PROPERTY,
     ATSC_SERVICE_ID_PROPERTY,
     MABR_SERVICE_ID_PROPERTY,
+    UNICAST_REPAIR_HOSTS_PROPERTY,
     PropertySpec::new(
         "streams",
         PropKind::Str,

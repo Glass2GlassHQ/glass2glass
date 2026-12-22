@@ -12,6 +12,7 @@ use crate::flute::{FluteFile, FluteReceiver};
 use crate::mpd::{parse, AdaptationSet, Mpd, Representation};
 use crate::objectassembly::{Assembled, ObjectAssembly};
 use crate::route::{child, AlcPacket, ReceivedObject, RouteFlow, INIT_TOI, MPD_CONTENT_TYPE};
+use crate::unicastrepair::{repair_parameters, FileNumber, RepairParameters, UnfinishedFile};
 
 // ETSI TS 103 769 8.3.5: how the FDT names the gateway configuration
 pub(crate) const CONFIGURATION_LOCATION: &str =
@@ -27,6 +28,7 @@ struct MediaSession {
     endpoint: SocketAddr,
     tsi: u32,
     representation_id: String,
+    repair: Option<RepairParameters>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,6 +61,7 @@ fn media_session(node: roxmltree::Node) -> Option<MediaSession> {
         representation_id: child(node, "ServiceComponentIdentifier")?
             .attribute("representationIdentifier")?
             .into(),
+        repair: repair_parameters(node),
     })
 }
 
@@ -220,9 +223,84 @@ impl MabrReceiver {
             .map_or(&[], |configuration| &configuration.sessions)
     }
 
+    fn session_of(&self, flow_tsi: u32) -> Option<&MediaSession> {
+        let index = usize::try_from(flow_tsi).ok()?.checked_sub(1)?;
+        self.sessions().get(index)
+    }
+
     pub(crate) fn endpoint(&self, flow: &RouteFlow) -> Option<SocketAddr> {
-        let index = usize::try_from(flow.tsi).ok()?.checked_sub(1)?;
-        self.sessions().get(index).map(|session| session.endpoint)
+        self.session_of(flow.tsi).map(|session| session.endpoint)
+    }
+
+    // the session of a flow whose lost bytes a server has, and the receiver of its packets
+    fn repairable(
+        &self,
+        flow_tsi: u32,
+    ) -> Option<(&MediaSession, &RepairParameters, &FluteReceiver)> {
+        let session = self.session_of(flow_tsi)?;
+        let (_, receiver) = self
+            .receivers
+            .iter()
+            .find(|(endpoint, _)| *endpoint == session.endpoint)?;
+        Some((session, session.repair.as_ref()?, receiver))
+    }
+
+    pub(crate) fn has_unfinished_before(&self, flow_tsi: u32, number: u32) -> bool {
+        self.repairable(flow_tsi)
+            .is_some_and(|(session, _, receiver)| {
+                receiver.has_unfinished_before(session.tsi, number)
+            })
+    }
+
+    pub(crate) fn unfinished(&self, flow_tsi: u32) -> Vec<(UnfinishedFile, RepairParameters)> {
+        let Some((session, parameters, receiver)) = self.repairable(flow_tsi) else {
+            return Vec::new();
+        };
+        receiver
+            .unfinished(session.tsi)
+            .map(|file| {
+                let (uri, offset) = match chunk_name(&file.location) {
+                    Some(chunk) => (chunk.segment.into(), chunk.offset as usize),
+                    None => (file.location, 0),
+                };
+                let unfinished = UnfinishedFile {
+                    file: FileNumber {
+                        tsi: flow_tsi,
+                        number: file.number,
+                    },
+                    uri,
+                    offset,
+                    length: file.length,
+                    missing: file.missing,
+                    last_packet: file.last_packet,
+                };
+                (unfinished, parameters.clone())
+            })
+            .collect()
+    }
+
+    fn receiver_of(&mut self, flow_tsi: u32) -> Option<(SocketAddr, u32, &mut FluteReceiver)> {
+        let session = self.session_of(flow_tsi)?;
+        let (endpoint, tsi) = (session.endpoint, session.tsi);
+        let (_, receiver) = self.receivers.iter_mut().find(|(at, _)| *at == endpoint)?;
+        Some((endpoint, tsi, receiver))
+    }
+
+    pub(crate) fn patch(
+        &mut self,
+        file: FileNumber,
+        start: usize,
+        bytes: &[u8],
+    ) -> Option<ReceivedObject> {
+        let (endpoint, tsi, receiver) = self.receiver_of(file.tsi)?;
+        let patched = receiver.patch(tsi, file.number, start, bytes)?;
+        self.take_file(endpoint, patched)
+    }
+
+    pub(crate) fn give_up(&mut self, file: FileNumber) {
+        if let Some((_, tsi, receiver)) = self.receiver_of(file.tsi) {
+            receiver.give_up(tsi, file.number);
+        }
     }
 
     fn update_flows(&mut self) {
@@ -304,6 +382,10 @@ impl MabrReceiver {
             }
         };
         let file = self.receivers[index].1.receive(datagram)?;
+        self.take_file(endpoint, file)
+    }
+
+    fn take_file(&mut self, endpoint: SocketAddr, file: FluteFile) -> Option<ReceivedObject> {
         if endpoint == self.configuration_endpoint && self.take_signalling(&file).is_some() {
             return None;
         }

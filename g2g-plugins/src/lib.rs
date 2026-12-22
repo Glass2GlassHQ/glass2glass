@@ -1973,6 +1973,8 @@ mod routesender;
 mod routesettings;
 #[cfg(feature = "route")]
 pub mod routesrc;
+#[cfg(feature = "route")]
+mod unicastrepair;
 
 // Fragmented-MP4 / CMAF parsing (shared) and the byte-stream demuxer. In the
 // std MP4 family (shares mp4box with mp4src/fmp4mux).

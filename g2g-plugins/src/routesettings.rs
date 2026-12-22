@@ -57,6 +57,7 @@ pub(crate) struct RouteSettings {
     multicast_ifaces: Vec<String>,
     // `None` sends the default one
     mabr_service_id: Option<String>,
+    mabr_repair_urls: Vec<String>,
     // 0 announces no service
     atsc_service_id: u16,
     atsc_service_name: String,
@@ -73,6 +74,7 @@ impl Default for RouteSettings {
             multicast_ttl: 1,
             multicast_ifaces: Vec::new(),
             mabr_service_id: None,
+            mabr_repair_urls: Vec::new(),
             atsc_service_id: 0,
             atsc_service_name: String::from("g2g"),
             atsc_broadcast_stream_id: DEFAULT_BROADCAST_STREAM_ID,
@@ -119,10 +121,11 @@ impl RouteSettings {
             );
             return Err(G2gError::CapsMismatch);
         }
-        if self.mabr_service_id.is_some() && !self.sends_mabr() {
+        let has_mabr_settings = self.mabr_service_id.is_some() || !self.mabr_repair_urls.is_empty();
+        if has_mabr_settings && !self.sends_mabr() {
             g2g_error!(
                 Target::category("dashsink"),
-                "mabr-service-id identifies a dvb-mabr session, route-protocol={}",
+                "mabr-service-id and mabr-repair-urls are for a dvb-mabr session, route-protocol={}",
                 self.protocol.name()
             );
             return Err(G2gError::CapsMismatch);
@@ -132,6 +135,7 @@ impl RouteSettings {
             manifest_name: manifest_name.into(),
             chunked: self.low_latency,
             mabr_service_id: self.mabr_service_id().into(),
+            mabr_repair_urls: self.mabr_repair_urls.clone(),
             session: SocketAddr::new(address, self.port),
             multicast_ttl: self.multicast_ttl,
             multicast_ifaces: self.multicast_ifaces.clone(),
@@ -158,6 +162,7 @@ impl RouteSettings {
                 }
                 self.mabr_service_id = Some(id.into());
             }
+            "mabr-repair-urls" => self.mabr_repair_urls = comma_list(text(value)?),
             "atsc-service-id" => self.atsc_service_id = narrow(value)?,
             "atsc-service-name" => {
                 let name = text(value)?;
@@ -181,6 +186,7 @@ impl RouteSettings {
             "route-ttl-mc" => PropValue::Uint(u64::from(self.multicast_ttl)),
             "route-multicast-iface" => PropValue::Str(self.multicast_ifaces.join(",")),
             "mabr-service-id" => PropValue::Str(self.mabr_service_id().into()),
+            "mabr-repair-urls" => PropValue::Str(self.mabr_repair_urls.join(",")),
             "atsc-service-id" => PropValue::Uint(u64::from(self.atsc_service_id)),
             "atsc-service-name" => PropValue::Str(self.atsc_service_name.clone()),
             "atsc-bsid" => PropValue::Uint(u64::from(self.atsc_broadcast_stream_id)),
@@ -231,6 +237,11 @@ pub(crate) const MABR_SERVICE_ID_PROPERTY: PropertySpec = PropertySpec::new(
     "URI that identifies the service in the gateway configuration of route-protocol=dvb-mabr",
 )
 .with_default(DEFAULT_MABR_SERVICE_ID);
+pub(crate) const MABR_REPAIR_URLS_PROPERTY: PropertySpec = PropertySpec::new(
+    "mabr-repair-urls",
+    PropKind::Str,
+    "comma-separated HTTP directories, each ending in a slash, with the files dashsink writes, for the receivers of route-protocol=dvb-mabr to fetch lost bytes from (empty = none)",
+);
 pub(crate) const ATSC_SERVICE_ID_PROPERTY: PropertySpec = PropertySpec::new(
     "atsc-service-id",
     PropKind::Uint,
