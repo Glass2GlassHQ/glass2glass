@@ -6,6 +6,11 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M2860: `sampleaesdecrypt` is a launch element and takes the key `hlssrc` fetches.
+- M2859: `hlssrc ! fmp4demux` plays encrypted fMP4 with the playlist's key, or with `decryption-keys` when the playlist has only DRM keys.
+- M2858: `decodebin`, `parsebin`, `uridecodebin` and `playbin` take `decryption-key` and `decryption-keys`.
+- M2857: `parse_launch` applies the properties set on a multi-branch demuxer, and `qtdemux name=d` takes `decryption-key` and `decryption-keys`.
+- M2856: `dashsrc` fetches ClearKey licenses from the MPD's `dashif:Laurl` for the demuxer behind it.
 - M2850: `dashsrc` fetches a live segment when it becomes available instead of after the next MPD reload.
 - M2849: `dashsink low-latency` writes `availabilityTimeOffset` and serves each segment over HTTP while it is being written.
 - M2866: `mp4mux` takes SPEKE keys encrypted for its certificate, signs requests with SigV4, and keeps KIDs and crypto periods across a restart.
