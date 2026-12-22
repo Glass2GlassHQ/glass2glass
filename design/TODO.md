@@ -289,8 +289,6 @@ libraries installed.
 - `dashsink atsc-service-id`: the other low level signalling tables a receiver
   expects (SystemTime), and the service attributes a broadcaster sets (channel
   numbers, global service id, category).
-- `routesrc` with a video and an audio pad plays the first representation of each:
-  choose one by ID, and follow an init segment that changes mid-session.
 - `hlsmultivariantsink` `VIDEO-RANGE=HLG` for a backward compatible HLG stream,
   whose SPS says BT.2020 and only its alternative transfer characteristics SEI
   says HLG.

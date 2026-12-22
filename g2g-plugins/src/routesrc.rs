@@ -208,6 +208,8 @@ struct StreamedFlow {
     tsi: u32,
     init: Option<Vec<u8>>,
     segment: Option<SegmentInProgress>,
+    // set by a changed init segment, as a restarted sender numbers the segments of every flow from the start
+    numbers_may_restart: bool,
 }
 
 #[derive(Debug, Default)]
@@ -236,6 +238,7 @@ impl StreamedFlows {
                 tsi: flow.tsi,
                 init: None,
                 segment: None,
+                numbers_may_restart: false,
             })
             .collect();
     }
@@ -246,6 +249,9 @@ impl StreamedFlows {
             return Ok(None);
         }
         self.0[track].init = Some(init);
+        for streamed in &mut self.0 {
+            streamed.numbers_may_restart = true;
+        }
         let inits: Option<Vec<&[u8]>> = self
             .0
             .iter()
@@ -269,8 +275,9 @@ impl StreamedFlows {
         if self.0.iter().any(|streamed| streamed.init.is_none()) {
             return Ok(None);
         }
-        let streamed_bytes = match self.0[track].segment {
-            Some(segment) if segment.toi > toi => return Ok(None),
+        let flow = &mut self.0[track];
+        let streamed_bytes = match flow.segment {
+            Some(segment) if segment.toi > toi && !flow.numbers_may_restart => return Ok(None),
             Some(segment) if segment.toi == toi && segment.complete => return Ok(None),
             Some(segment) if segment.toi == toi => segment.streamed_bytes,
             _ => 0,
@@ -284,7 +291,8 @@ impl StreamedFlows {
                 None => return Ok(None),
             }
         };
-        self.0[track].segment = Some(SegmentInProgress {
+        flow.numbers_may_restart = false;
+        flow.segment = Some(SegmentInProgress {
             toi,
             streamed_bytes: streamed_bytes + length,
             complete,
@@ -558,12 +566,6 @@ impl Unpacker {
         sequence: u64,
         waiting: &mut WaitingPackets,
     ) -> Result<(), G2gError> {
-        if sequence > 0 && matches!((&self, &file), (Self::Demux(_), StreamedFile::Init(_))) {
-            g2g_warn!(
-                Target::category("routesrc"),
-                "an init segment changed, restart the source to play the new one"
-            );
-        }
         let (StreamedFile::Init(bytes) | StreamedFile::Media(bytes)) = file;
         let frame = PipelinePacket::DataFrame(byte_frame(bytes, sequence));
         match self {
@@ -786,6 +788,9 @@ impl MediaStream {
 pub struct RouteSrcN {
     session: RouteSession,
     streams: Vec<MediaStream>,
+    // empty takes the first one listed
+    video_representation: String,
+    audio_representation: String,
     num_buffers: u64,
     tuned: Option<TunedSession>,
 }
@@ -802,24 +807,35 @@ impl Default for RouteSrcN {
         Self {
             session: RouteSession::default(),
             streams: Vec::from([MediaStream::Video, MediaStream::Audio]),
+            video_representation: String::new(),
+            audio_representation: String::new(),
             num_buffers: u64::MAX,
             tuned: None,
         }
     }
 }
 
-fn first_of_each<'a>(
-    streams: &[MediaStream],
-    flows: &'a [RouteFlow],
-) -> Option<Vec<&'a RouteFlow>> {
-    streams
-        .iter()
-        .map(|stream| {
-            flows
-                .iter()
-                .find(|flow| flow.content_type == stream.content_type())
-        })
-        .collect()
+impl RouteSrcN {
+    fn representation(&self, stream: MediaStream) -> &str {
+        match stream {
+            MediaStream::Video => &self.video_representation,
+            MediaStream::Audio => &self.audio_representation,
+        }
+    }
+
+    // one flow per pad, `None` until the signalling lists them all
+    fn selected<'a>(&self, flows: &'a [RouteFlow]) -> Option<Vec<&'a RouteFlow>> {
+        self.streams
+            .iter()
+            .map(|&stream| {
+                let wanted = self.representation(stream);
+                flows.iter().find(|flow| {
+                    flow.content_type == stream.content_type()
+                        && (wanted.is_empty() || flow.representation_id == wanted)
+                })
+            })
+            .collect()
+    }
 }
 
 impl MultiOutputSource for RouteSrcN {
@@ -849,7 +865,7 @@ impl MultiOutputSource for RouteSrcN {
         let mut reception = Reception::start(self.session.tune(socket).await?, &self.session);
         let init = loop {
             let file = core::future::poll_fn(|cx| {
-                reception.poll_next_file(cx, &|flows| first_of_each(&self.streams, flows))
+                reception.poll_next_file(cx, &|flows| self.selected(flows))
             })
             .await?;
             if let StreamedFile::Init(init) = file {
@@ -900,9 +916,7 @@ impl MultiOutputSource for RouteSrcN {
                 unpacker: Unpacker::Demux(Box::new(demux)),
                 files: self.num_buffers,
             };
-            playback
-                .run(&|flows| first_of_each(&self.streams, flows), out)
-                .await
+            playback.run(&|flows| self.selected(flows), out).await
         })
     }
 
@@ -920,6 +934,12 @@ impl MultiOutputSource for RouteSrcN {
                     _ => return Err(PropError::Value),
                 };
             }
+            "video-representation" => {
+                self.video_representation = value.as_str().ok_or(PropError::Type)?.into();
+            }
+            "audio-representation" => {
+                self.audio_representation = value.as_str().ok_or(PropError::Type)?.into();
+            }
             "num-buffers" => set_num_buffers(&mut self.num_buffers, &value)?,
             _ => return self.session.set_property(name, &value),
         }
@@ -932,6 +952,8 @@ impl MultiOutputSource for RouteSrcN {
                 let names: Vec<&str> = self.streams.iter().map(|s| s.content_type()).collect();
                 PropValue::Str(names.join(","))
             }
+            "video-representation" => PropValue::Str(self.video_representation.clone()),
+            "audio-representation" => PropValue::Str(self.audio_representation.clone()),
             "num-buffers" => get_num_buffers(self.num_buffers),
             _ => return self.session.get_property(name),
         })
@@ -948,8 +970,18 @@ static ROUTESRCN_PROPS: &[PropertySpec] = &[
     PropertySpec::new(
         "streams",
         PropKind::Str,
-        "the pads and the first representation each one plays: video,audio, video or audio",
+        "the pads: video,audio, video or audio",
     )
     .with_default("video,audio"),
+    PropertySpec::new(
+        "video-representation",
+        PropKind::Str,
+        "DASH representation ID the video pad plays (empty = the first video one)",
+    ),
+    PropertySpec::new(
+        "audio-representation",
+        PropKind::Str,
+        "DASH representation ID the audio pad plays (empty = the first audio one)",
+    ),
     NUM_BUFFERS_PROPERTY,
 ];

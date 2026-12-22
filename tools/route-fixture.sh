@@ -8,6 +8,8 @@
 # route_gpac.pcap: GPAC's dasher cuts a 4 s, 25 fps H.264 clip into four one-second
 # segments and routeout sends them to 239.255.1.1:6000, recorded by GPAC's netcap.
 # route_gpac_av.pcap: the same for a 2 s H.264 and AAC clip.
+# route_gpac_av_large.pcap: a clip like it, with a picture of 320x240 where the others have 160x120.
+# route_gpac_ladder.pcap: both pictures and the audio as three representations.
 # mabr_gpac_av.pcap: that clip as a DVB-MABR session, its configuration on port 6000 and
 # its media on port 6001.
 #
@@ -35,3 +37,15 @@ cp route-av.pcap "$fixtures/route_gpac_av.pcap"
 "$gpac" -netcap=dst=mabr-av.pcap -i av.mp4 dasher:profile=live:segdur=1 \
     -o mabr://239.255.1.1:6000/manifest.mpd
 cp mabr-av.pcap "$fixtures/mabr_gpac_av.pcap"
+
+ffmpeg -hide_banner -loglevel error -f lavfi -i testsrc=size=320x240:rate=25 -t 2 \
+    -c:v libx264 -g 25 -keyint_min 25 -sc_threshold 0 -pix_fmt yuv420p large.mp4
+ffmpeg -hide_banner -loglevel error -i av.mp4 -map 0:v -c copy small.mp4
+ffmpeg -hide_banner -loglevel error -i av.mp4 -map 0:a -c copy audio.mp4
+ffmpeg -hide_banner -loglevel error -i large.mp4 -i audio.mp4 -map 0 -map 1 -c copy large_av.mp4
+"$gpac" -netcap=dst=route-av-large.pcap -i large_av.mp4 dasher:profile=live:segdur=1 \
+    -o route://239.255.1.1:6000/manifest.mpd
+cp route-av-large.pcap "$fixtures/route_gpac_av_large.pcap"
+"$gpac" -netcap=dst=route-ladder.pcap -i small.mp4 -i large.mp4 -i audio.mp4 \
+    dasher:profile=live:segdur=1 -o route://239.255.1.1:6000/manifest.mpd
+cp route-ladder.pcap "$fixtures/route_gpac_ladder.pcap"

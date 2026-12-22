@@ -2183,7 +2183,12 @@ representation of each content type in `streams` and their init segments have
 arrived, so the pads are negotiated with the real codecs. `fmp4merge.rs` joins
 those init segments into one `moov`, renumbering the tracks because DASH init
 segments all use track 1, and the segments' `tfhd` boxes to match, and one
-`Mp4DemuxN` demuxes the result, which puts both streams on one timeline.
+`Mp4DemuxN` demuxes the result, which puts both streams on one timeline. Each
+pad plays the first representation of its type, or the one named by
+`video-representation` or `audio-representation`. When an init segment changes,
+the joined `moov` is built again, and the pad whose track changed gets its new
+caps. The segments of every flow can then start from a lower TOI once, as a
+restarted sender's do (`m2917_route_representations`).
 
 Both forms keep reading the socket while downstream is busy. Files or frames
 wait in a queue per pad, up to 256 MiB, so a branch that plays in real time
