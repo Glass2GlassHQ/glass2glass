@@ -833,6 +833,8 @@ pub struct TsStreamInfo {
     /// `true` for a video stream, `false` for audio (picks the auto sink).
     pub video: bool,
     pub pid: u16,
+    // the PMT lists it under its HLS SAMPLE-AES type
+    pub encrypted: bool,
 }
 
 /// The forwardable elementary streams a parsed transport stream carries, in PMT
@@ -848,12 +850,16 @@ pub fn forwardable_streams(demux: &mut TsDemuxer) -> Vec<TsStreamInfo> {
     demux
         .streams()
         .iter()
-        .filter_map(|es| Some(stream_info(es_to_ts_stream(es)?, es.pid, &units)))
+        .filter_map(|es| Some(stream_info(es, es_to_ts_stream(es)?, &units)))
         .collect()
 }
 
 // the first SPS in the stream's PES units lets auto-plug weigh decoders by cost
-fn stream_info(stream: TsStream, pid: u16, units: &[EsUnit]) -> TsStreamInfo {
+fn stream_info(
+    es: &crate::mpegts::ElementaryStream,
+    stream: TsStream,
+    units: &[EsUnit],
+) -> TsStreamInfo {
     let video = matches!(
         stream,
         TsStream::H264
@@ -866,14 +872,15 @@ fn stream_info(stream: TsStream, pid: u16, units: &[EsUnit]) -> TsStreamInfo {
     let placeholder = output_caps(stream);
     let caps = units
         .iter()
-        .filter(|unit| unit.pid == pid)
+        .filter(|unit| unit.pid == es.pid)
         .find_map(|unit| sized_by_sps(&placeholder, &unit.data))
         .unwrap_or(placeholder);
     TsStreamInfo {
         stream,
         caps,
         video,
-        pid,
+        pid: es.pid,
+        encrypted: es.sample_aes,
     }
 }
 
@@ -898,7 +905,7 @@ pub fn probe_streams(demux: &mut TsDemuxer) -> TsProbedStreams {
         if let Some(codec) = unsupported_codec(es, first_payload(es.pid)) {
             probed.unsupported.push(codec);
         } else if let Some(stream) = es_to_ts_stream(es) {
-            let info = stream_info(stream, es.pid, &units);
+            let info = stream_info(es, stream, &units);
             probed.forwardable.push(info);
         }
     }
@@ -2670,6 +2677,7 @@ mod tests {
             caps: output_caps(TsStream::H264),
             video: true,
             pid: TRACK_PID,
+            encrypted: false,
         }])
     }
 

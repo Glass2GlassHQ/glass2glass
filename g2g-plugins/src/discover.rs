@@ -253,7 +253,7 @@ pub async fn discover(reg: &Registry, uri: &str) -> Result<Discovery, DiscoverEr
     // forward: the same probe `decodebin` runs, so an audio-only file plugs an
     // audio port instead of failing on the default video one.
     let primary = reg
-        .container_streams(&path, &sniffed)
+        .container_streams_with_encrypted(&path, &sniffed)
         .and_then(|streams| streams.streams.into_iter().next());
     let demux_name = primary
         .as_ref()

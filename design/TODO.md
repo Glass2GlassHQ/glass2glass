@@ -277,7 +277,6 @@ libraries installed.
 - `mp4mux key-server-aws-region`: credentials from an AWS profile or an instance
   role, beside the environment variables.
 - `mpegtsmux` SAMPLE-AES for E-AC-3, once `mpegtsmux` carries E-AC-3.
-- SAMPLE-AES MPEG-TS through `decodebin`, `uridecodebin` and `playbin`.
 - `hlssrc ! tsdemux name=d d.video_0 ! filesink d.audio_0 ! filesink`: give
   `d.audio_0` the audio stream. Both pads get the H.264 stream when a pad's consumer
   takes any caps.

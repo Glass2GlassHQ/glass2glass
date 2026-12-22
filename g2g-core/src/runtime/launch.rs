@@ -951,7 +951,7 @@ fn autoplug_bin(name: &str) -> Option<AutoplugBin> {
 }
 
 // the properties a `decodebin`, `parsebin`, `uridecodebin` or `playbin` hands to the demuxer it plugs
-const CONTENT_KEY_PROPS: [&str; 2] = ["decryption-key", "decryption-keys"];
+const CONTENT_KEY_PROPS: [&str; 3] = ["decryption-key", "decryption-keys", "decryption-iv"];
 
 fn content_keys(spec: &ElementSpec) -> Vec<(String, String)> {
     spec.props
@@ -1667,8 +1667,12 @@ fn named_demux_selection(
     file_props: &[(String, String)],
     consumer: &str,
 ) -> Result<Option<Vec<(String, String)>>, ParseError> {
-    let Some((_, streams)) =
-        demuxed_file_streams(registry, file, file_props, Registry::container_streams)?
+    let Some((_, streams)) = demuxed_file_streams(
+        registry,
+        file,
+        file_props,
+        Registry::container_streams_with_encrypted,
+    )?
     else {
         return Ok(None);
     };

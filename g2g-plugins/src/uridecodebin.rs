@@ -2620,7 +2620,7 @@ pub fn ts_primary_stream(location: &str, caps: &Caps) -> Option<ContainerStreams
             caps: info.caps,
             has_clean_aperture: false,
             has_tile_grid: false,
-            encrypted: false,
+            encrypted: info.encrypted,
         })
         .collect();
     Some(ContainerStreams {

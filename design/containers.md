@@ -2613,13 +2613,16 @@ property after a builder's store, or after the other property, fails
 them too, as every demuxer fan-out takes the properties its line sets
 (`m2857_demux_fanout_properties`).
 
-`decodebin`, `parsebin`, `uridecodebin` and `playbin` take both properties and set
+`decodebin`, `parsebin`, `uridecodebin` and `playbin` take both properties, and
+`decryption-iv` for `tsdemux`, and set
 them on the demuxer they plug, and a bin whose demuxer takes no key fails the
-parse. A container hook marks each encrypted track of a file
+parse. A container hook marks each encrypted track of an MP4 or MPEG-TS file
 (`PrimaryStream::encrypted`). `decodebin` picks such a track only when it was
 given a key, and without one names it in the parse error. `Mp4Src` decrypts
 nothing, so its probe refuses an encrypted file and `uridecodebin` plugs `qtdemux`
-for it (`m2858_bin_content_keys`).
+for it (`m2858_bin_content_keys`). Behind `hlssrc` a bin's `tsdemux` takes the
+playlist's keys, so an encrypted MPEG-TS playlist needs no property
+(`m2896_bin_ts_sample_aes`).
 
 ### mp4mux encryption
 

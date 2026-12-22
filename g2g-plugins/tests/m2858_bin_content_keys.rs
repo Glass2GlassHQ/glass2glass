@@ -150,7 +150,7 @@ async fn decodebin_decodes_an_encrypted_dash_stream() {
 #[test]
 fn a_bin_refuses_keys_no_element_of_it_takes() {
     let clip = format!(
-        "{}/tests/fixtures/h264_64x48_25fps_gop10.ts",
+        "{}/tests/fixtures/avi_yuy2_64x48.avi",
         env!("CARGO_MANIFEST_DIR").replace('\\', "/")
     );
     for line in [

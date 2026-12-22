@@ -2175,8 +2175,8 @@ mod factory {
             Some(listed)
         }
 
-        // for a caller with content keys, which `container_streams` lists encrypted streams as unsupported without
-        pub(crate) fn container_streams_with_encrypted(
+        // `container_streams` lists encrypted streams as unsupported, for a caller with no content key
+        pub fn container_streams_with_encrypted(
             &self,
             location: &str,
             caps: &Caps,

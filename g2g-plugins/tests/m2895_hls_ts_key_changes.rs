@@ -32,43 +32,13 @@ use g2g_plugins::tsdemux::TsDemux;
 
 use hls_mux_fixture::{bytestream, CaptureSink};
 use hls_ts_fixture::{
-    key_tag, serve_playlist, ts_bytes, TsSegment, FIRST_KEY, FIRST_KEY_FILE, SECOND_KEY,
-    SECOND_KEY_FILE,
+    changing_segments, clear_segments, clear_units, serve_playlist, ts_bytes, TsSegment, FIRST_KEY,
 };
 use launch::{launch, try_launch, try_launch_sinks};
-use sample_aes_fixture::{demux, unit_bytes, CLEAR_TS, IV};
-
-const MEDIA_SEQUENCE: u64 = 7;
-const NO_KEY_TAG: &str = "#EXT-X-KEY:METHOD=NONE\n";
-
-// RFC 8216 5.2: the media sequence number, big-endian, is the IV of a key line without one
-fn sequence_iv(segment: u64) -> [u8; 16] {
-    u128::from(MEDIA_SEQUENCE + segment).to_be_bytes()
-}
-
-// a clear lead, two segments with an IV each from their sequence number, another key, then clear again
-async fn changing_segments() -> Vec<TsSegment> {
-    let mut segments = Vec::new();
-    for (tags, encryption) in [
-        (String::new(), None),
-        (
-            key_tag(FIRST_KEY_FILE, None),
-            Some((FIRST_KEY, sequence_iv(1))),
-        ),
-        (String::new(), Some((FIRST_KEY, sequence_iv(2)))),
-        (key_tag(SECOND_KEY_FILE, Some(IV)), Some((SECOND_KEY, IV))),
-        (String::from(NO_KEY_TAG), None),
-    ] {
-        segments.push(TsSegment {
-            tags,
-            bytes: ts_bytes(encryption).await,
-        });
-    }
-    segments
-}
+use sample_aes_fixture::{unit_bytes, IV};
 
 async fn play_both_streams(segments: Vec<TsSegment>) -> Vec<Vec<Vec<u8>>> {
-    let origin = serve_playlist(MEDIA_SEQUENCE, segments);
+    let origin = serve_playlist(segments);
     try_launch_sinks(&format!(
         "hlssrc location={origin}/index.m3u8 ! tsdemux name=d d.video_0 ! h264parse ! {{sink}} d.audio_0 ! aacparse ! {{sink}}"
     ))
@@ -79,11 +49,7 @@ async fn play_both_streams(segments: Vec<TsSegment>) -> Vec<Vec<Vec<u8>>> {
 #[tokio::test]
 async fn each_segment_plays_under_its_own_key() {
     let segments = changing_segments().await;
-    let clear_segment = TsSegment {
-        tags: String::new(),
-        bytes: ts_bytes(None).await,
-    };
-    let clear = play_both_streams(vec![clear_segment; segments.len()]).await;
+    let clear = play_both_streams(clear_segments(segments.len()).await).await;
     assert!(clear.iter().all(|units| units.len() > segments.len()));
     assert!(play_both_streams(segments).await == clear);
 }
@@ -92,7 +58,7 @@ async fn each_segment_plays_under_its_own_key() {
 async fn an_encrypted_segment_the_playlist_names_no_key_for_fails() {
     let mut segments = changing_segments().await;
     segments[1].tags = String::new();
-    let origin = serve_playlist(MEDIA_SEQUENCE, segments);
+    let origin = serve_playlist(segments);
     let line = format!("hlssrc location={origin}/index.m3u8 ! tsdemux");
     assert!(try_launch(&line).await.is_err());
 }
@@ -106,14 +72,14 @@ async fn a_playlist_with_only_a_fairplay_key_plays_under_the_demuxers_key() {
         tags: fairplay,
         bytes: ts_bytes(Some((FIRST_KEY, IV))).await,
     };
-    let origin = serve_playlist(MEDIA_SEQUENCE, vec![segment]);
+    let origin = serve_playlist(vec![segment]);
     let line = format!("hlssrc location={origin}/index.m3u8 ! tsdemux");
     let keys = format!(
         "decryption-key={} decryption-iv={}",
         hex_encode(&FIRST_KEY),
         hex_encode(&IV)
     );
-    let clear = demux(&std::fs::read(CLEAR_TS).unwrap());
+    let clear = clear_units();
     assert!(launch(&format!("{line} {keys}")).await == unit_bytes(&clear.video));
     assert!(try_launch(&line).await.is_err());
 }
@@ -158,7 +124,7 @@ impl OutputSink for SeekingDemux {
 async fn a_seek_back_to_the_clear_lead_plays_every_segment_again() {
     let segments = changing_segments().await;
     let count = segments.len();
-    let origin = serve_playlist(MEDIA_SEQUENCE, segments);
+    let origin = serve_playlist(segments);
     let keys = new_key_handle();
     let seek = SeekController::new();
     let mut src = HlsSrc::new(format!("{origin}/index.m3u8"))
@@ -182,6 +148,6 @@ async fn a_seek_back_to_the_clear_lead_plays_every_segment_again() {
         .into_iter()
         .map(|(bytes, _)| bytes)
         .collect();
-    let clear = unit_bytes(&demux(&std::fs::read(CLEAR_TS).unwrap()).video);
+    let clear = unit_bytes(&clear_units().video);
     assert!(played == vec![clear; count].concat());
 }
