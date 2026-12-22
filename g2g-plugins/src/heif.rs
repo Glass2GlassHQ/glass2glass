@@ -429,18 +429,22 @@ fn take_sized(data: &[u8], at: &mut usize, size: usize) -> Option<u64> {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct ImageInput {
-    codec: VideoCodec,
-    width: u32,
-    height: u32,
-    colorimetry: Colorimetry,
-    pixel_aspect: PixelAspect,
+pub(crate) struct ImageInput {
+    pub(crate) codec: VideoCodec,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) colorimetry: Colorimetry,
+    pub(crate) pixel_aspect: PixelAspect,
 }
+
+// the major brand, then the compatible brands
+type Brands = (&'static [u8; 4], &'static [&'static [u8; 4]]);
 
 #[derive(Debug)]
 struct CodedImage {
     item_type: &'static [u8; 4],
-    brands: (&'static [u8; 4], &'static [&'static [u8; 4]]),
+    still_brands: Brands,
+    sequence_brands: Brands,
     config: Vec<u8>,
     // bits per channel, one entry per channel
     bit_depths: Vec<u8>,
@@ -473,9 +477,14 @@ fn coded_hevc(picture: &[u8]) -> Option<CodedImage> {
         .collect();
     Some(CodedImage {
         item_type: b"hvc1",
-        brands: match brand {
+        still_brands: match brand {
             b"heic" => (b"heic", &[b"mif1", b"heic"]),
             _ => (b"heix", &[b"mif1", b"heix"]),
+        },
+        // hevc and hevx are the sequence brands matching heic and heix
+        sequence_brands: match brand {
+            b"heic" => (b"hevc", &[b"hevc", b"heic", b"msf1", b"iso8", b"mif1"]),
+            _ => (b"hevx", &[b"hevx", b"heix", b"msf1", b"iso8", b"mif1"]),
         },
         config,
         bit_depths,
@@ -494,7 +503,12 @@ fn coded_av1(picture: &[u8]) -> Option<CodedImage> {
     let channels = if sequence_header.monochrome { 1 } else { 3 };
     Some(CodedImage {
         item_type: b"av01",
-        brands: (b"avif", &[b"avif", b"mif1", b"miaf"]),
+        still_brands: (b"avif", &[b"avif", b"mif1", b"miaf"]),
+        // ffmpeg's avif muxer writes these for an animated AVIF
+        sequence_brands: (
+            b"avis",
+            &[b"avis", b"avif", b"msf1", b"iso8", b"mif1", b"miaf"],
+        ),
         config,
         bit_depths: alloc::vec![depth; channels],
         // the item is the content of a sync sample
@@ -504,7 +518,7 @@ fn coded_av1(picture: &[u8]) -> Option<CodedImage> {
 
 const ITEM_ID: u16 = 1;
 
-fn heif_file(input: &ImageInput, picture: &[u8]) -> Result<Vec<u8>, G2gError> {
+fn coded_image(input: &ImageInput, picture: &[u8]) -> Result<CodedImage, G2gError> {
     let keyframe = match input.codec {
         VideoCodec::Av1 => crate::av1parse::av1_keyframe(picture),
         codec => au_is_keyframe(codec, picture),
@@ -522,6 +536,26 @@ fn heif_file(input: &ImageInput, picture: &[u8]) -> Result<Vec<u8>, G2gError> {
         );
         return Err(G2gError::CapsMismatch);
     };
+    Ok(coded)
+}
+
+fn heif_file(input: &ImageInput, picture: &[u8]) -> Result<Vec<u8>, G2gError> {
+    let coded = coded_image(input, picture)?;
+    let brands = coded.still_brands;
+    image_item_file(input, coded, brands)
+}
+
+pub(crate) fn image_sequence_head(input: &ImageInput, picture: &[u8]) -> Result<Vec<u8>, G2gError> {
+    let coded = coded_image(input, picture)?;
+    let brands = coded.sequence_brands;
+    image_item_file(input, coded, brands)
+}
+
+fn image_item_file(
+    input: &ImageInput,
+    coded: CodedImage,
+    brands: Brands,
+) -> Result<Vec<u8>, G2gError> {
     let data_len = u32::try_from(coded.data.len()).map_err(|_| G2gError::CapsMismatch)?;
 
     let ispe = full_box(
@@ -598,7 +632,7 @@ fn heif_file(input: &ImageInput, picture: &[u8]) -> Result<Vec<u8>, G2gError> {
         ];
         full_box(b"meta", 0, 0, &children.concat())
     };
-    let (major, compatible) = coded.brands;
+    let (major, compatible) = brands;
     let ftyp = brand_box(b"ftyp", major, 0, compatible);
     let data_offset = ftyp.len() + meta(0).len() + BOX_HEADER_LEN;
     let data_offset = u32::try_from(data_offset).map_err(|_| G2gError::CapsMismatch)?;

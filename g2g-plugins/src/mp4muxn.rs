@@ -77,6 +77,7 @@ use crate::fmp4mux::{
 use crate::h265parse::{
     read_h265_slice_segment_start, H265SliceParameterSets, H265TileGrid, H265TileRegion,
 };
+use crate::heif::ImageInput;
 use crate::livemux::{wall_clock_ns, LiveMuxDeadline, LIVE_MUX_LATENCY_PROPERTY};
 use crate::mp4audiosink::{esds, AAC_OBJECT_TYPE, AUDIO_STREAM_TYPE, VISUAL_STREAM_TYPE};
 use crate::mp4box::{
@@ -298,6 +299,9 @@ pub struct Mp4MuxN {
     sample_entry_changes: ConfigChanges<TrackInit>,
     later_sample_entries: Vec<Vec<TrackInit>>,
     leading_moov: Option<LeadingMoov>,
+    image_sequence: bool,
+    // the first access unit of an image sequence, written again as the primary image item
+    primary_picture: Option<Vec<u8>>,
     #[cfg(feature = "mp4-cenc")]
     encryption_settings: EncryptionSettings,
     // built at the first configure, so the IV state survives a caps change
@@ -672,6 +676,8 @@ impl Mp4MuxN {
             sample_entry_changes: ConfigChanges::new(inputs),
             later_sample_entries: alloc::vec![Vec::new(); inputs],
             leading_moov: None,
+            image_sequence: false,
+            primary_picture: None,
             #[cfg(feature = "mp4-cenc")]
             encryption_settings: EncryptionSettings {
                 track_keys: alloc::vec![KeySetting::default(); inputs],
@@ -739,6 +745,7 @@ impl Mp4MuxN {
             #[cfg(not(feature = "mp4-cenc"))]
             pssh: None,
             tile_base: self.has_tiles().then(|| self.tile_base().ok()).flatten(),
+            image_sequence: self.image_sequence,
         }
     }
 
@@ -1381,6 +1388,9 @@ impl Mp4MuxN {
         let au = frame
             .domain
             .require_system_slice(g2g_core::log::short_type_name::<Self>())?;
+        if self.image_sequence && self.primary_picture.is_none() {
+            self.primary_picture = Some(au.to_vec());
+        }
         let (sample, is_sync) = self.sample_for(input, au);
         // tile base samples hold no slice to read a sync point from
         let is_sync = if self.has_tiles() && self.tile_base() == Ok(input) {
@@ -1797,6 +1807,33 @@ impl Mp4MuxN {
         ftyp(&track_brands)
     }
 
+    fn image_sequence_head(&self) -> Result<Vec<u8>, G2gError> {
+        let Some(PadKind::Video { codec, .. }) = self.kinds[0] else {
+            return Err(G2gError::NotConfigured);
+        };
+        // AVIF allows one sample description in an image sequence track
+        if !self.later_sample_entries[0].is_empty() {
+            g2g_error!(
+                Target::category("mp4mux"),
+                "an image sequence keeps one picture size and codec configuration"
+            );
+            return Err(G2gError::CapsMismatch);
+        }
+        let picture = self
+            .primary_picture
+            .as_deref()
+            .ok_or(G2gError::NotConfigured)?;
+        let geometry = self.geometry[0];
+        let input = ImageInput {
+            codec,
+            width: geometry.width,
+            height: geometry.height,
+            colorimetry: self.colorimetry[0],
+            pixel_aspect: geometry.pixel_aspect,
+        };
+        crate::heif::image_sequence_head(&input, picture)
+    }
+
     /// Progressive mode's finalize: write `ftyp` + one `mdat` holding
     /// every buffered sample + a `moov` whose sample tables index them, and emit
     /// the whole file as one frame. With `faststart` the `moov` goes
@@ -1807,7 +1844,11 @@ impl Mp4MuxN {
             return Ok(());
         }
         let samples = core::mem::take(&mut self.samples);
-        let head = self.file_type();
+        let head = if self.image_sequence {
+            self.image_sequence_head()?
+        } else {
+            self.file_type()
+        };
 
         // The mdat payload is the samples in the order they were released, so
         // each sample's offset inside the mdat is known once its header size is.
@@ -1943,6 +1984,12 @@ macro_rules! mp4mux_props {
                 "write-prft",
                 PropKind::Bool,
                 "write a producer reference time box (prft) ahead of each fragment, mapping its decode time to the wall clock",
+            )
+            .with_default("false"),
+            PropertySpec::new(
+                "image-sequence",
+                PropKind::Bool,
+                "write a HEIF or AVIF image sequence: a pict track, the hevc or avis brands, and the first picture as the primary image item (one H.265 or AV1 input, progressive layout)",
             )
             .with_default("false"),
             #[cfg(feature = "mp4-cenc")]
@@ -2106,6 +2153,20 @@ impl MultiInputElement for Mp4MuxN {
                 ));
             }
         }
+        let image_sequence_codec = matches!(
+            kind,
+            PadKind::Video {
+                codec: VideoCodec::H265 | VideoCodec::Av1,
+                ..
+            }
+        );
+        if self.image_sequence && (self.inputs > 1 || self.fragmented || !image_sequence_codec) {
+            return Err(refused_input_because(
+                short_type_name::<Self>(),
+                absolute_caps,
+                "an image sequence holds one H.265 or AV1 stream, progressive",
+            ));
+        }
         let audio_layout_changed = match (self.kinds[input], kind) {
             (
                 Some(PadKind::Audio {
@@ -2234,6 +2295,10 @@ impl MultiInputElement for Mp4MuxN {
                 self.write_prft = value.as_bool().ok_or(PropError::Type)?;
                 Ok(())
             }
+            "image-sequence" => {
+                self.image_sequence = value.as_bool().ok_or(PropError::Type)?;
+                Ok(())
+            }
             "tags" => self.tags.set(value.as_str().ok_or(PropError::Type)?),
             "dolby-vision-profile" => {
                 self.dolby_vision =
@@ -2334,6 +2399,7 @@ impl MultiInputElement for Mp4MuxN {
             "cmaf" => Some(PropValue::Bool(self.cmaf)),
             "chunk-duration" => Some(PropValue::Uint(self.chunk_duration_ms)),
             "write-prft" => Some(PropValue::Bool(self.write_prft)),
+            "image-sequence" => Some(PropValue::Bool(self.image_sequence)),
             "tags" => self.tags.value(),
             "dolby-vision-profile" => Some(PropValue::Str(self.dolby_vision.name())),
             #[cfg(feature = "mp4-cenc")]
@@ -2523,6 +2589,7 @@ pub(crate) struct MoovMetadata {
     protections: Vec<Option<CencDefaults>>,
     pssh: Option<Vec<u8>>,
     tile_base: Option<usize>,
+    image_sequence: bool,
 }
 
 /// Build a multi-track `moov`: `mvhd` + one `trak` per track + `mvex` (one
@@ -3185,12 +3252,35 @@ fn protected_sample_entry(
     protected_format: &[u8; 4],
     defaults: &CencDefaults,
 ) -> Vec<u8> {
-    let original_format: [u8; 4] = entry[4..BOX_HEADER_LEN]
-        .try_into()
-        .expect("a sample entry starts with its box header");
+    let original_format = sample_entry_format(entry);
     let mut payload = entry[BOX_HEADER_LEN..].to_vec();
     payload.extend_from_slice(&sinf_box(&original_format, defaults));
     mp4_box(protected_format, &payload)
+}
+
+fn sample_entry_format(entry: &[u8]) -> [u8; 4] {
+    entry[4..BOX_HEADER_LEN]
+        .try_into()
+        .expect("a sample entry starts with its box header")
+}
+
+fn sample_entry_with_child(entry: &[u8], child: &[u8]) -> Vec<u8> {
+    mp4_box(
+        &sample_entry_format(entry),
+        &[&entry[BOX_HEADER_LEN..], child].concat(),
+    )
+}
+
+fn coding_constraints() -> Vec<u8> {
+    // ffmpeg's avif muxer values: inter prediction allowed, intra prediction used, up to 15 references
+    const INTRA_PREDICTION_USED: u32 = 1 << 30;
+    const MAX_REFERENCES_PER_PICTURE: u32 = 15 << 26;
+    full_box(
+        b"ccst",
+        0,
+        0,
+        &(INTRA_PREDICTION_USED | MAX_REFERENCES_PER_PICTURE).to_be_bytes(),
+    )
 }
 
 /// One `trak` for a track (`track_ID` 1-based). `tables` carries the
@@ -3222,6 +3312,13 @@ fn trak(
     let mut sample_entry = match protection {
         Some(defaults) => protected_sample_entry(&sample_entry, protected_format, defaults),
         None => sample_entry,
+    };
+    // HEIF requires a CodingConstraintsBox in a pict track's sample entry
+    let handler = if metadata.image_sequence {
+        sample_entry = sample_entry_with_child(&sample_entry, &coding_constraints());
+        b"pict"
+    } else {
+        handler
     };
     // ISO/IEC 14496-15 gives a tile base track hvc2, since its samples form a picture only with the tile tracks
     if metadata.tile_base == Some(index) {

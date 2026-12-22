@@ -1560,6 +1560,19 @@ are `heic` for the Main and Main Still Picture profiles, `heix` for the others,
 and `avif`, `mif1` and `miaf` for AV1. The file goes out at Eos, and a second
 frame fails the run.
 
+`mp4mux image-sequence=true` writes an image sequence: the progressive file
+with its one H.265 or AV1 track under the `pict` handler, with a `ccst` in the
+sample entry holding ffmpeg's values. The first access unit also becomes the
+primary item, as ffmpeg's avif muxer writes it, because the `mif1`, `heic`,
+`avif` and `miaf` brands require one. The item is written by `heifmux`'s item
+writer, in its own `mdat` after the `meta`, so the file is `ftyp`, `meta`,
+`mdat`, then the track's `mdat` and `moov` as `faststart` orders them. The
+brands are `avis` major with `avis`, `avif`, `msf1`, `iso8`, `mif1` and `miaf`
+for AV1 (ffmpeg's set without its profile brand), and
+`hevc` major with `hevc`, `heic`, `msf1`, `iso8` and `mif1` for HEVC Main, or
+`hevx` and `heix` for the other profiles. A fragmented layout, a second input,
+another codec and a mid-stream sample entry change are refused.
+
 ## H.265 tiles
 
 `h265tilesplit` is GPAC's `tilesplit`: one H.265 stream in, the tile base on

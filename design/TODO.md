@@ -375,8 +375,12 @@ libraries installed.
   shift that keeps dts at or before pts.
 - **MXF essences:** DV-DIF pictures, A-law sound, and uncompressed pictures
   (the generic container's mapping and Avid's RGBA OP-Atom) in `mxfdemux`.
-- **HEIF / AVIF:** reading and writing `grid` items, and writing image
-  sequences (`avis`, `msf1`).
+- **HEIF / AVIF:** reading and writing `grid` items.
+- **`mp4mux` decode times:** a frame without a decode time is stored as
+  decoding at its presentation time, so a raw H.265 stream with B-frames from
+  `filesrc ! h265parse ! mp4mux fragmented=false` is written in presentation
+  order and ffmpeg fails to decode it. Give such frames decode times in
+  arrival order.
 - **H.265 tiles:** read `hvc2` tile base and `hvt1` tile tracks back in
   `Mp4DemuxN` and rebuild the picture from the tiles kept (GPAC's `tileagg`),
   drop chosen tiles in `h265tilesplit` (GPAC's `tiledrop`), and set the `trif`
