@@ -6,6 +6,8 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M2941: `tsparse` cuts MPEG-TS into aligned buffers and stamps them from the PCR.
+- M2940: `flacenc` encodes 16 and 24-bit PCM to FLAC, one to eight channels.
 - M2939: `#audio-lang`, `#subtitle-lang` and `dashsrc audio-lang` match two and three letter language codes.
 - M2932: `qtdemux` and `fmp4demux` decrypt an encrypted H.265 tile set.
 - M2931: `dashsrc tile-mode` chooses which tiles of an H.265 tile set get the bandwidth first, with the values of GPAC's `dashin`.
