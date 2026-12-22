@@ -6,6 +6,10 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M2946: `g2g-discover --boxes` prints each `seig` entry and each `trun` sample.
+- M2945: `mp4mux` writes FLAC tracks and the MP4 demuxers read them.
+- M2944: the MP4 demuxers end an audio track on its last sample.
+- M2943: gst's `qtdemux` plays the whole audio track of a fragmented `mp4mux` file with encoder delay.
 - M2942: `lamemp3enc` encodes MP3 with the system's libmp3lame, and `encodebin` takes `audio/mpeg,mpegversion=1,layer=3`.
 - `mp4mux` no longer cuts up to a millisecond off the end of an audio track.
 - M2941: `tsparse` cuts MPEG-TS into aligned buffers and stamps them from the PCR.
