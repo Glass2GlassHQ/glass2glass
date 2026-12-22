@@ -6,6 +6,7 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M3020: a demuxer linked to a muxer by reference (`qtdemux ! m.`, `m.audio_0`) picks a stream the file has and the pad takes.
 - M2946: `g2g-discover --boxes` prints each `seig` entry and each `trun` sample.
 - M2945: `mp4mux` writes FLAC tracks and the MP4 demuxers read them.
 - M2944: the MP4 demuxers end an audio track on its last sample.

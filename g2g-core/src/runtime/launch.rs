@@ -1429,6 +1429,14 @@ fn expand_decodebin(
     let referenced = referenced_names(&chains);
     let is_fanout_decodebin =
         |spec: &ElementSpec| autoplug_bin(&spec.name).is_some() && is_referenced(spec, &referenced);
+    let element_of_instance: alloc::collections::BTreeMap<String, String> = chains
+        .iter()
+        .flatten()
+        .filter_map(|item| match item {
+            Item::Element(spec) => Some((spec.instance.clone()?, spec.name.clone())),
+            _ => None,
+        })
+        .collect();
 
     let mut out = Vec::with_capacity(chains.len());
     for chain in chains {
@@ -1442,6 +1450,34 @@ fn expand_decodebin(
         let mut before_upstream: Option<(String, Vec<(String, String)>)> = None;
         let mut items = chain.into_iter().peekable();
         while let Some(item) = items.next() {
+            let linked = match &item {
+                Item::Element(spec) => Some((spec.name.as_str(), PadKind::Any)),
+                Item::Ref { name, pad } => element_of_instance
+                    .get(name)
+                    .map(|element| (element.as_str(), parse_pad_request(pad, 0).kind)),
+                Item::Prebuilt { .. } => None,
+            }
+            .filter(|(consumer, _)| autoplug_bin(consumer).is_none());
+            let selection = match (linked, new_chain.last(), &before_upstream) {
+                (
+                    Some((consumer, pad_kind)),
+                    Some(Item::Element(demux)),
+                    Some((file, file_props)),
+                ) if demux.props.is_empty() && !is_referenced(demux, &referenced) => {
+                    named_demux_selection(
+                        registry,
+                        &demux.name,
+                        file,
+                        file_props,
+                        consumer,
+                        pad_kind,
+                    )?
+                }
+                _ => None,
+            };
+            if let (Some(props), Some(Item::Element(demux))) = (selection, new_chain.last_mut()) {
+                demux.props = props;
+            }
             match item {
                 // A fan-out `decodebin name=d` is left for `build_graph`'s
                 // decodebin-select path; it is not linearly expandable.
@@ -1609,25 +1645,6 @@ fn expand_decodebin(
                     before_upstream = None;
                 }
                 Item::Element(spec) => {
-                    let selection = match (new_chain.last(), &before_upstream) {
-                        (Some(Item::Element(demux)), Some((file, file_props)))
-                            if demux.props.is_empty() && !is_referenced(demux, &referenced) =>
-                        {
-                            named_demux_selection(
-                                registry,
-                                &demux.name,
-                                file,
-                                file_props,
-                                &spec.name,
-                            )?
-                        }
-                        _ => None,
-                    };
-                    if let (Some(props), Some(Item::Element(demux))) =
-                        (selection, new_chain.last_mut())
-                    {
-                        demux.props = props;
-                    }
                     before_upstream = upstream.replace((spec.name.clone(), spec.props.clone()));
                     new_chain.push(Item::Element(spec));
                 }
@@ -1693,6 +1710,7 @@ fn named_demux_selection(
     file: &str,
     file_props: &[(String, String)],
     consumer: &str,
+    pad_kind: PadKind,
 ) -> Result<Option<Vec<(String, String)>>, ParseError> {
     let Some((_, streams)) = demuxed_file_streams(
         registry,
@@ -1710,6 +1728,8 @@ fn named_demux_selection(
         .into_iter()
         .find(|stream| {
             stream.demux == demux
+                && stream_type_of_pad(pad_kind)
+                    .is_none_or(|stream_type| StreamType::of(&stream.caps) == stream_type)
                 && accepted
                     .as_ref()
                     .is_none_or(|accepted| accepted.accepts(&stream.caps))
@@ -4621,6 +4641,15 @@ fn consumer_takes(registry: &Registry, consumer: Consumer<'_>, kind: StreamType)
         })
 }
 
+fn stream_type_of_pad(kind: PadKind) -> Option<StreamType> {
+    match kind {
+        PadKind::Video => Some(StreamType::Video),
+        PadKind::Audio => Some(StreamType::Audio),
+        PadKind::Text => Some(StreamType::Text),
+        PadKind::Any => None,
+    }
+}
+
 // `d.video_1` reads the second video port and `d.src_1` the second port. A bare `d.` takes
 // the first free port its consumer takes, as gst-launch's delayed link picks a pad by caps.
 fn fanout_link_ports(
@@ -4638,12 +4667,7 @@ fn fanout_link_ports(
             named.push(None);
             continue;
         }
-        let kind = match request.kind {
-            PadKind::Video => Some(StreamType::Video),
-            PadKind::Audio => Some(StreamType::Audio),
-            PadKind::Text => Some(StreamType::Text),
-            PadKind::Any => None,
-        };
+        let kind = stream_type_of_pad(request.kind);
         let port = kinds
             .iter()
             .enumerate()
