@@ -1919,10 +1919,10 @@ pub mod rtmpsrc;
 mod dashclock;
 #[cfg(feature = "dash")]
 pub mod dashsrc;
-#[cfg(all(feature = "hls", feature = "dash"))]
-pub mod hlstompd;
 #[cfg(feature = "dash")]
 pub mod dashtiles;
+#[cfg(all(feature = "hls", feature = "dash"))]
+pub mod hlstompd;
 #[cfg(feature = "dash")]
 pub mod mpd;
 // DASH packager: CMAF track files in, MPD plus segment files out.
