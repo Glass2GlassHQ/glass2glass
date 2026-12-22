@@ -43,7 +43,7 @@ use crate::mp4box::next_box_len;
 use crate::mp4box::{
     be32, be64, boxes, boxes_at, find_box, find_entry_child, find_path, itunes_gapless,
     matrix_orientation, parse_chpl, parse_esds, parse_esds_decoder_config, parse_ilst_tags,
-    sample_entries, unpacked_mdhd_language, FULL_BOX_HEADER_LEN,
+    protected_entry_sinf, sample_entries, unpacked_mdhd_language, FULL_BOX_HEADER_LEN,
 };
 use crate::opusparse::{opus_head_from_dops, parse_opus_head};
 use crate::pcmclip::clip_pcm_to_segment;
@@ -1866,15 +1866,25 @@ fn visual_sample_entry(entries: &[u8]) -> bool {
     boxes(entries).any(|(_, payload)| payload.len() >= 78)
 }
 
-/// Read an audio sample entry into a [`TrackKind::Audio`] plus the cbcs `cenc`
-/// defaults for an encrypted track: AAC (`mp4a`/`esds`, or the encrypted
-/// `enca`) or Opus (`Opus`/`dOps`). The sample rate is the media
+/// Read an audio sample entry into a [`TrackKind::Audio`] plus the `cenc`
+/// defaults for an encrypted track, whose `enca` entry is read as the format
+/// its `frma` names. The sample rate is the media
 /// timescale (matching `Mp4AudioSrc`). `None` for a well-formed entry naming a
 /// codec with no reader here, so that track is skipped.
 fn parse_audio_entry(
     entries: &[u8],
     timescale: u32,
 ) -> Result<Option<(TrackKind, Option<CencDefaults>)>, G2gError> {
+    if let Some(sinf) = protected_entry_sinf(entries) {
+        let (_, entry) = boxes(entries).next().ok_or(G2gError::CapsMismatch)?;
+        let original: &[u8; 4] = find_box(sinf, b"frma")
+            .and_then(|frma| frma.try_into().ok())
+            .filter(|original| *original != b"enca")
+            .ok_or(G2gError::CapsMismatch)?;
+        let cenc = parse_sinf(sinf)?;
+        let track = parse_audio_entry(&crate::mp4box::mp4_box(original, entry), timescale)?;
+        return Ok(track.map(|(kind, _)| (kind, Some(cenc))));
+    }
     // Opus: the `dOps` carries the same fields as an `OpusHead`, so it is
     // rebuilt into one and forwarded in-band (M791), the convention `OggDemux`
     // already uses, so the decoder trims the pre-skip and a remux keeps it. The
@@ -1983,18 +1993,12 @@ fn parse_audio_entry(
             None,
         )));
     }
-    let (entry, cenc) = match (find_box(entries, b"mp4a"), find_box(entries, b"enca")) {
-        (Some(mp4a), _) => (mp4a, None),
-        (None, Some(enca)) => {
-            let children = enca.get(28..).ok_or(G2gError::CapsMismatch)?;
-            let sinf = find_entry_child(children, b"sinf").ok_or(G2gError::CapsMismatch)?;
-            (enca, Some(parse_sinf(sinf)?))
-        }
+    let Some(entry) = find_box(entries, b"mp4a") else {
         // a codec we have no reader for (ALAC, ...): skip the track
-        (None, None) if boxes(entries).next().is_some() => {
-            return unread_audio_entry(entries, timescale)
+        if boxes(entries).next().is_some() {
+            return unread_audio_entry(entries, timescale);
         }
-        (None, None) => return Err(G2gError::CapsMismatch),
+        return Err(G2gError::CapsMismatch);
     };
     let declared_channels = sound_entry_channels(entry).ok();
     let children = entry
@@ -2028,7 +2032,7 @@ fn parse_audio_entry(
                 config: config.to_vec(),
                 stored_pcm: None,
             },
-            cenc,
+            None,
         )));
     };
     if MPEG_AUDIO_OBJECT_TYPES.contains(&parse_esds_decoder_config(esds)?.0) {
@@ -2041,7 +2045,7 @@ fn parse_audio_entry(
                 config: Vec::new(),
                 stored_pcm: None,
             },
-            cenc,
+            None,
         )));
     }
     let config = parse_esds(esds)?;
@@ -2057,7 +2061,7 @@ fn parse_audio_entry(
             config,
             stored_pcm: None,
         },
-        cenc,
+        None,
     )))
 }
 

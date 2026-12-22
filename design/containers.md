@@ -1441,7 +1441,8 @@ count samples through the millisecond block stamps instead of re-basing on each.
 An `mp4v` entry's objectTypeIndication picks the codec in one parse shared by
 every MP4 reader: 0x20 is MPEG-4 Part 2, 0x60-0x65 and 0x6A are MPEG-2 / MPEG-1.
 An `ac-3` entry is AC-3 and an `ec-3` entry E-AC-3, the channel count read from the
-`dac3` or `dec3`. An `alac`
+`dac3` or `dec3`. An encrypted `enca` entry is read as the format its `frma` names
+(`m2953_encrypted_mp4_audio`). An `alac`
 entry is `AudioFormat::Alac`, with channels and rate from the `alac` atom's
 ALACSpecificConfig, and the whole atom leads the stream in-band, which is the
 extradata libavcodec's decoder takes. A `fLaC` entry is FLAC, with channels and
