@@ -28,15 +28,15 @@ fn with_33_bits(flags: u8, secs: f64) -> [u8; 5] {
     [flags | (ticks >> 32) as u8, low[0], low[1], low[2], low[3]]
 }
 
-fn section(command_type: u8, command: &[u8]) -> Vec<u8> {
+fn section(command_type: u8, command: &[u8], descriptors: &[u8]) -> Vec<u8> {
     // unencrypted, pts_adjustment 0, cw_index 0xFF, tier 0xFFF
     let mut body = vec![0, 0, 0, 0, 0, 0, 0xFF, 0xFF];
     body.push(0xF0 | (command.len() >> 8) as u8);
     body.push(command.len() as u8);
     body.push(command_type);
     body.extend_from_slice(command);
-    // descriptor_loop_length
-    body.extend_from_slice(&[0, 0]);
+    body.extend_from_slice(&(descriptors.len() as u16).to_be_bytes());
+    body.extend_from_slice(descriptors);
     let section_length = body.len() + 4;
     let mut section = vec![
         0xFC,
@@ -61,17 +61,44 @@ pub(crate) fn splice_insert(event_id: u32, at_secs: f64, splice_break: Option<Br
     }
     // unique_program_id, avail_num, avails_expected
     command.extend_from_slice(&[0, 1, 0, 0]);
-    section(0x05, &command)
+    section(0x05, &command, &[])
 }
 
 pub(crate) fn splice_cancel(event_id: u32) -> Vec<u8> {
     let mut command = event_id.to_be_bytes().to_vec();
     command.push(0xFF);
-    section(0x05, &command)
+    section(0x05, &command, &[])
 }
 
 pub(crate) fn time_signal(at_secs: f64) -> Vec<u8> {
-    section(0x06, &with_33_bits(0xFE, at_secs))
+    section(0x06, &with_33_bits(0xFE, at_secs), &[])
+}
+
+pub(crate) fn time_signal_with(at_secs: f64, descriptors: &[Vec<u8>]) -> Vec<u8> {
+    section(0x06, &with_33_bits(0xFE, at_secs), &descriptors.concat())
+}
+
+// a provider placement opportunity start, with component entries when `components` is not 0
+pub(crate) fn segmentation_descriptor(duration_secs: Option<f64>, components: u8) -> Vec<u8> {
+    let mut body = b"CUEI".to_vec();
+    // segmentation_event_id 77, not cancelled
+    body.extend_from_slice(&[0, 0, 0, 77, 0x7F]);
+    let program_segmentation = if components == 0 { 0x80 } else { 0 };
+    let has_duration = if duration_secs.is_some() { 0x40 } else { 0 };
+    body.push(program_segmentation | has_duration | 0x3F);
+    if components > 0 {
+        body.push(components);
+        body.extend((0..components).flat_map(|tag| [tag, 0xFE, 0, 0, 0, 0]));
+    }
+    if let Some(duration_secs) = duration_secs {
+        let ticks = (duration_secs * TICKS_PER_SECOND).round() as u64;
+        body.extend_from_slice(&ticks.to_be_bytes()[3..]);
+    }
+    // no upid, segmentation_type_id 0x34, segment 1 of 1
+    body.extend_from_slice(&[0, 0, 0x34, 1, 1]);
+    let mut descriptor = vec![0x02, body.len() as u8];
+    descriptor.extend_from_slice(&body);
+    descriptor
 }
 
 pub(crate) fn splice_packet(section: Vec<u8>, pts_ns: u64) -> PipelinePacket {

@@ -3208,7 +3208,9 @@ open when the cue arrives, announced by an `InbandEventStream` on each video set
 and fails configure with the other two. DASH-IF IOP 4.3 clause 5.5.3.3
 lists both schemes, and names SCTE 214-1 and 214-3 as their source. An event's `id`
 counts distinct sections, since a cue-out and its cue-in share a splice event id,
-and its duration is the `splice_insert` break duration. An MPD event is listed in
+and its duration is the `splice_insert` break duration, or for a `time_signal` the
+longest `segmentation_duration` of its segmentation descriptors
+(`m2904_time_signal_durations`). An MPD event is listed in
 the Period that holds its splice time, at 0 in the Period it starts. A live MPD
 drops an event once it ends before the oldest listed segment. MP4Box decodes the
 `emsg` boxes, and dash.js plays all Periods and fires both forms of the event at

@@ -8,7 +8,7 @@ use alloc::vec::Vec;
 use g2g_core::time::{ns_to_ticks, ticks_to_ns};
 
 #[cfg(feature = "dash")]
-use crate::bereader::take_be_u32;
+use crate::bereader::{take_be_u16, take_be_u32};
 use crate::mpegcrc::{crc32_mpeg2, PSI_SECTION_CRC_INIT};
 
 pub const TABLE_ID_SPLICE_INFO: u8 = 0xFC;
@@ -30,6 +30,8 @@ const SPLICE_NULL_COMMAND: u8 = 0x00;
 const SPLICE_INSERT_COMMAND: u8 = 0x05;
 #[cfg(feature = "dash")]
 const TIME_SIGNAL_COMMAND: u8 = 0x06;
+#[cfg(feature = "dash")]
+const SEGMENTATION_DESCRIPTOR_TAG: u8 = 0x02;
 // section_syntax_indicator 0, private_indicator 0, sap_type 3 (not specified)
 const SAP_TYPE_UNSPECIFIED_FLAGS: u8 = 0x30;
 // cw_index 0xFF, tier 0xFFF, splice_command_length 0
@@ -107,6 +109,50 @@ fn take_splice_time(data: &[u8], at: &mut usize) -> Option<Option<u64>> {
     take_33_bits(data, at).map(Some)
 }
 
+// one time_signal can open several nested segments, each with a descriptor, and `loop_field` starts at descriptor_loop_length
+#[cfg(feature = "dash")]
+fn longest_segmentation_ticks(loop_field: &[u8]) -> Option<u64> {
+    let mut at = 0usize;
+    let loop_length = usize::from(take_be_u16(loop_field, &mut at)?);
+    let mut descriptors = loop_field.get(at..at + loop_length)?;
+    let mut longest = None;
+    while let [tag, length, rest @ ..] = descriptors {
+        let (body, after) = rest.split_at_checked(usize::from(*length))?;
+        if *tag == SEGMENTATION_DESCRIPTOR_TAG {
+            longest = longest.max(segmentation_ticks(body));
+        }
+        descriptors = after;
+    }
+    longest
+}
+
+// `None` for a cancelled segment, and for one that states no duration
+#[cfg(feature = "dash")]
+fn segmentation_ticks(body: &[u8]) -> Option<u64> {
+    const EVENT_CANCELLED: u8 = 0x80;
+    const PROGRAM_SEGMENTATION: u8 = 0x80;
+    const HAS_DURATION: u8 = 0x40;
+    // component_tag, then seven reserved bits and a 33-bit pts_offset
+    const COMPONENT_LEN: usize = 6;
+
+    // segmentation_event_id
+    let after_event_id = body.strip_prefix(b"CUEI")?.get(4..)?;
+    let [cancel, flags, rest @ ..] = after_event_id else {
+        return None;
+    };
+    if cancel & EVENT_CANCELLED != 0 || flags & HAS_DURATION == 0 {
+        return None;
+    }
+    let duration_at = match flags & PROGRAM_SEGMENTATION {
+        0 => 1 + usize::from(*rest.first()?) * COMPONENT_LEN,
+        _ => 0,
+    };
+    let [top, low @ ..] = rest.get(duration_at..duration_at + 5)? else {
+        return None;
+    };
+    Some((u64::from(*top) << 32) | u64::from(take_be_u32(low, &mut 0)?))
+}
+
 // `None` for a malformed or encrypted section and for a command that splices nothing
 #[cfg(feature = "dash")]
 pub(crate) fn splice_command(section: &[u8]) -> Option<SpliceCommand> {
@@ -127,11 +173,18 @@ pub(crate) fn splice_command(section: &[u8]) -> Option<SpliceCommand> {
     let command = &section[COMMAND_TYPE_AT + 1..section.len() - CRC_LEN];
     let mut at = 0usize;
     match section[COMMAND_TYPE_AT] {
-        TIME_SIGNAL_COMMAND => Some(SpliceCommand::Splice {
-            event_id: None,
-            pts: take_splice_time(command, &mut at)?.map(adjusted),
-            break_duration: None,
-        }),
+        TIME_SIGNAL_COMMAND => {
+            let pts = take_splice_time(command, &mut at)?;
+            let duration = longest_segmentation_ticks(&command[at..]);
+            Some(SpliceCommand::Splice {
+                event_id: None,
+                pts: pts.map(adjusted),
+                break_duration: duration.map(|ticks| BreakDuration {
+                    ticks,
+                    auto_return: false,
+                }),
+            })
+        }
         SPLICE_INSERT_COMMAND => {
             let event_id = take_be_u32(command, &mut at)?;
             if command.get(at)? & EVENT_CANCELLED != 0 {

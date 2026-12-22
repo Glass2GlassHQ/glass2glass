@@ -258,8 +258,6 @@ libraries installed.
   `dashsink splice-periods=true` starts the Period on the splice frame.
 - `dashsink scte-35=inband` for MPEG-TS segments: `emsg` boxes in TS packets on PID 4
   (ISO/IEC 23009-1).
-- `dashsink` event durations for a `time_signal`, from the `segmentation_duration`
-  of its segmentation descriptor.
 - `dashsrc`: keep to the target latency of a `ServiceDescription` while playing, by
   changing the playback rate between `PlaybackRate@min` and `@max`, and measure the
   latency from the `ProducerReferenceTime`.
