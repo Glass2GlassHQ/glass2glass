@@ -2263,7 +2263,7 @@ label is one of the AVC profiles, MPEG-4 Visual for its coding label, MPEG-2
 otherwise), D-10, AVC, JPEG 2000, VC-3 (`DnxHd`), ProRes (the variant from the
 picture coding label), A-law, and PCM (16, 24 or 32-bit from `QuantizationBits`). A
 WAVE descriptor under Avid's private container label is PCM too. The hook names
-every other essence (DV-DIF, uncompressed picture) to `decodebin`, which
+every other essence (uncompressed picture) to `decodebin`, which
 fails with no decoder for it. A run-in of under 64 KiB before the header
 partition is skipped. Partition offsets in the random index pack count from the
 header partition, so the demuxer adds the run-in to them. A KLV key is either a
@@ -2295,7 +2295,14 @@ source it holds the file for an index pass at `Eos`, then emits it in 64 KiB
 pieces as if it were streamed. An index stream offset maps to the partition
 with the matching `BodySID` and the largest `BodyOffset` at or below the offset.
 The byte count begins at the first essence key, or after that key and length
-for clip-wrapped and OP-Atom essence.
+for clip-wrapped and OP-Atom essence. A segment of constant-size edit units with an `IndexDuration` of
+0, as ffmpeg's OP-Atom muxer writes, covers the whole essence.
+
+DV-DIF pictures go out under the RIFF tag `dvsd`, as DV from an AVI file does,
+with a `BITMAPINFOHEADER` as a frame of its own ahead of the first one. The tag is
+the same for DV25, DV50 and DV100, since a decoder reads the profile from the DIF
+blocks. `ffmpegdec` decodes them with the `ffmpeg-long-tail` feature, and
+`matroskamux` stores them without it.
 
 Pictures go out in stored order, with the stored position as the dts. The pts
 comes from the index: the temporal offset of display position `n` names the

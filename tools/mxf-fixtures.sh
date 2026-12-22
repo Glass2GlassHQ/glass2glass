@@ -68,3 +68,8 @@ gst-launch-1.0 -q audiotestsrc num-buffers=3 samplesperbuffer=1600 \
     ! audio/x-raw,rate=8000,channels=1 ! alawenc ! mxfmux ! filesink location="$alaw"
 copy "$alaw" a
 ffmpeg -v error -y -i "$alaw" -f s16le "$alaw.s16le"
+
+# DV frames are 120000 bytes, so these are short: one frame-wrapped, two in an OP-Atom clip
+dv=(-f lavfi -i testsrc2=size=720x480:rate=30000/1001 -c:v dvvideo -pix_fmt yuv411p)
+ffmpeg -v error -y "${dv[@]}" -frames:v 1 -f mxf "$fixtures/mxf_dv25.mxf"
+ffmpeg -v error -y "${dv[@]}" -frames:v 2 -f mxf_opatom "$fixtures/mxf_dv25_opatom.mxf"

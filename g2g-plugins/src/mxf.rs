@@ -6,7 +6,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use g2g_core::{AudioFormat, ProResVariant, VideoCodec};
+use g2g_core::{AudioFormat, CodecTag, ProResVariant, TagNamespace, VideoCodec};
 
 use crate::bereader::{be_u16, be_u32, be_u64};
 
@@ -394,6 +394,13 @@ const AUDIO_SAMPLING_RATE_TAG: u16 = 0x3d03;
 const CHANNEL_COUNT_TAG: u16 = 0x3d07;
 const QUANTIZATION_BITS_TAG: u16 = 0x3d01;
 
+// the fourcc avi and matroska give every dv stream
+pub(crate) const DV_FOURCC: [u8; 4] = *b"dvsd";
+pub(crate) const DV_CODEC: VideoCodec = VideoCodec::Tagged(CodecTag {
+    namespace: TagNamespace::Riff,
+    tag: u32::from_le_bytes(DV_FOURCC),
+});
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Essence {
     Video {
@@ -568,6 +575,7 @@ const CONTAINER_LABEL: [u8; 13] = [
     0x06, 0x0e, 0x2b, 0x34, 0x04, 0x01, 0x01, 0x01, 0x0d, 0x01, 0x03, 0x01, 0x02,
 ];
 const D10_MAPPING: u8 = 0x01;
+const DV_MAPPING: u8 = 0x02;
 const MPEG_ES_MAPPING: u8 = 0x04;
 const PCM_MAPPING: u8 = 0x06;
 const ALAW_MAPPING: u8 = 0x0a;
@@ -576,7 +584,7 @@ const AVC_MAPPING: u8 = 0x10;
 const VC3_MAPPING: u8 = 0x11;
 const PRORES_MAPPING: u8 = 0x1c;
 // the generic container mappings the demuxer reads no essence from, by the name decodebin reports
-const UNREAD_MAPPINGS: [(u8, &str); 2] = [(0x02, "DV-DIF"), (0x05, "uncompressed picture")];
+const UNREAD_MAPPINGS: [(u8, &str); 1] = [(0x05, "uncompressed picture")];
 
 pub(crate) fn essence_container_name(label: &Label) -> String {
     if *label == AVID_ESSENCE_CONTAINER {
@@ -601,11 +609,14 @@ pub(crate) fn essence_container_name(label: &Label) -> String {
 // byte 14 of the sound mappings: bwf and aes3, each frame then clip wrapped
 const PCM_CLIP_WRAPPINGS: [u8; 2] = [0x02, 0x04];
 const ALAW_CLIP_WRAPPING: u8 = 0x02;
+// byte 15 of the dv mapping, smpte st 383
+const PICTURE_CLIP_WRAPPING: u8 = 0x02;
 
 fn names_clip_wrapping(container: &Label) -> bool {
     match container[13] {
         PCM_MAPPING => PCM_CLIP_WRAPPINGS.contains(&container[14]),
         ALAW_MAPPING => container[14] == ALAW_CLIP_WRAPPING,
+        DV_MAPPING => container[15] == PICTURE_CLIP_WRAPPING,
         _ => false,
     }
 }
@@ -647,6 +658,7 @@ fn essence(descriptor: &LocalSet) -> Option<Essence> {
     let coding_bytes = coding.map(|coding| [coding[12], coding[13]]);
     let codec = match mapping {
         D10_MAPPING => VideoCodec::Mpeg2,
+        DV_MAPPING => DV_CODEC,
         MPEG_ES_MAPPING if coding_bytes.is_some_and(|bytes| AVC_CODINGS.contains(&bytes)) => {
             VideoCodec::H264
         }
@@ -809,14 +821,20 @@ pub(crate) fn index_segment(value: &[u8]) -> Option<IndexSegment> {
         .item(INDEX_ENTRY_ARRAY_TAG)
         .map(index_entries)
         .unwrap_or(Some(Vec::new()))?;
+    let edit_unit_byte_count = set.u32(EDIT_UNIT_BYTE_COUNT_TAG).unwrap_or(0);
+    let duration = set
+        .i64(INDEX_DURATION_TAG)
+        .and_then(|duration| u64::try_from(duration).ok())
+        .unwrap_or(0);
     Some(IndexSegment {
         edit_rate: set.rational(INDEX_EDIT_RATE_TAG)?,
         start: u64::try_from(set.i64(INDEX_START_TAG)?).ok()?,
-        duration: set
-            .i64(INDEX_DURATION_TAG)
-            .and_then(|duration| u64::try_from(duration).ok())
-            .unwrap_or(0),
-        edit_unit_byte_count: set.u32(EDIT_UNIT_BYTE_COUNT_TAG).unwrap_or(0),
+        // smpte st 377-1: a segment of constant-size edit units with duration 0 covers the whole essence
+        duration: match (edit_unit_byte_count, duration) {
+            (1.., 0) => u64::MAX,
+            _ => duration,
+        },
+        edit_unit_byte_count,
         body_sid: set.u32(INDEX_BODY_SID_TAG).unwrap_or(0),
         entries,
     })
@@ -1098,16 +1116,17 @@ mod tests {
 
     #[test]
     fn an_unread_mapping_is_named() {
-        const DV_MAPPING: u8 = 0x02;
+        const UNCOMPRESSED_MAPPING: u8 = 0x05;
         let mpeg_container = [CONTAINER_LABEL.as_slice(), &[MPEG_ES_MAPPING]].concat();
-        let dv = with_labels_rewritten(MPEG2_PCM, &mpeg_container, 13, &[DV_MAPPING]);
-        let metadata = header_partition_metadata(&dv).unwrap();
+        let uncompressed =
+            with_labels_rewritten(MPEG2_PCM, &mpeg_container, 13, &[UNCOMPRESSED_MAPPING]);
+        let metadata = header_partition_metadata(&uncompressed).unwrap();
         let names: Vec<String> = metadata
             .unsupported
             .iter()
             .map(essence_container_name)
             .collect();
-        assert_eq!(names, ["DV-DIF"]);
+        assert_eq!(names, ["uncompressed picture"]);
     }
 
     #[test]

@@ -29,8 +29,8 @@ use crate::mkvdemux::{prores_stream_from_str, prores_stream_str};
 use crate::mxf::{
     d10_pcm, header_partition_metadata, index_segment, key_kind, partition_pack, random_index_pack,
     random_index_pack_len, read_klv, whole_klv, Essence, EssenceTrack, IndexEntry, IndexSegment,
-    KeyKind, Klv, KlvError, PartitionPack, PcmPacking, Rational, MAX_D10_SOUND_BYTES,
-    QUANTIZATION_FORMATS,
+    KeyKind, Klv, KlvError, PartitionPack, PcmPacking, Rational, DV_CODEC, DV_FOURCC,
+    MAX_D10_SOUND_BYTES, QUANTIZATION_FORMATS,
 };
 use crate::oneport::OnePortElement;
 use crate::typefind::container_video_caps;
@@ -75,6 +75,23 @@ pub(crate) fn track_caps(track: &EssenceTrack) -> Caps {
     }
 }
 
+// what the decoder of a tagged codec reads ahead of the first picture, as `avidemux` sends it
+fn leading_config(essence: Essence) -> Option<Vec<u8>> {
+    match essence {
+        Essence::Video {
+            codec: DV_CODEC,
+            width,
+            height,
+        } => Some(crate::avi::bitmap_info_header(
+            DV_FOURCC,
+            width,
+            height,
+            &[],
+        )),
+        _ => None,
+    }
+}
+
 fn is_video(track: &EssenceTrack) -> bool {
     matches!(track.essence, Essence::Video { .. })
 }
@@ -89,12 +106,13 @@ const ALAW_STREAM: &str = "alaw";
 const DEFAULT_STREAM: MxfStream = MxfStream::Video(VideoCodec::H264);
 
 // the `stream=` names of the picture codecs besides prores, which goes by its profile
-const VIDEO_STREAM_NAMES: [(&str, VideoCodec); 5] = [
+const VIDEO_STREAM_NAMES: [(&str, VideoCodec); 6] = [
     ("h264", VideoCodec::H264),
     ("mpeg2", VideoCodec::Mpeg2),
     ("mpeg4", VideoCodec::Mpeg4Part2),
     ("jpeg2000", VideoCodec::Jpeg2000),
     ("dnxhd", VideoCodec::DnxHd),
+    ("dv", DV_CODEC),
 ];
 
 impl MxfStream {
@@ -519,6 +537,7 @@ pub struct MxfDemuxN {
     own_seek_landing: Option<u64>,
     indexed_seek_landing: Option<Landing>,
     duration_ns: Option<u64>,
+    config_sent: Vec<bool>,
     // the one port's track, found once the header is read
     selection: Option<TrackSelection>,
 }
@@ -556,6 +575,7 @@ impl MxfDemuxN {
             buf_at: 0,
             run_in: 0,
             positions: alloc::vec![0; port_caps.len()],
+            config_sent: alloc::vec![false; port_caps.len()],
             port_caps,
             tracks,
             bus: None,
@@ -1031,6 +1051,7 @@ impl MxfDemuxN {
                 .index
                 .entry(stored)
                 .is_some_and(|entry| entry.random_access))
+            || codec == DV_CODEC
             || crate::annexb::au_is_keyframe(codec, &data);
         let data = if keyframe
             && track.mpeg4_config.is_some()
@@ -1168,6 +1189,14 @@ impl MxfDemuxN {
             }
         }
         for unit in admitted {
+            if !core::mem::replace(&mut self.config_sent[unit.port], true) {
+                if let Some(config) = leading_config(self.tracks[unit.port].essence) {
+                    let frame = Frame::from_system_bytes(config, unit.timing, self.emitted);
+                    self.emitted += 1;
+                    out.push_to(unit.port, PipelinePacket::DataFrame(frame))
+                        .await?;
+                }
+            }
             let frame = Frame::from_system_bytes(unit.data, unit.timing, self.emitted);
             self.emitted += 1;
             out.push_to(unit.port, PipelinePacket::DataFrame(frame))
@@ -1454,6 +1483,7 @@ impl MultiOutputElement for MxfDemuxN {
                     let forward = self.seek.on_flush();
                     self.restart_read(landing);
                     if forward {
+                        self.config_sent.fill(false);
                         for port in 0..self.port_caps.len() {
                             out.push_to(port, PipelinePacket::Flush).await?;
                         }
@@ -1475,7 +1505,7 @@ static ONE_PORT_PROPS: &[PropertySpec] = &[
     PropertySpec::new(
         "stream",
         PropKind::Str,
-        "essence to emit: h264 | mpeg2 | mpeg4 | jpeg2000 | dnxhd | prores-proxy | prores-lt | prores-standard | prores-hq | prores-4444 | prores-4444xq | S16LE | S24LE | S32LE | alaw",
+        "essence to emit: h264 | mpeg2 | mpeg4 | jpeg2000 | dnxhd | dv | prores-proxy | prores-lt | prores-standard | prores-hq | prores-4444 | prores-4444xq | S16LE | S24LE | S32LE | alaw",
     )
     .with_default("h264"),
     PropertySpec::new(
