@@ -9,6 +9,9 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 - M2941: `tsparse` cuts MPEG-TS into aligned buffers and stamps them from the PCR.
 - M2940: `flacenc` encodes 16 and 24-bit PCM to FLAC, one to eight channels.
 - M2939: `#audio-lang`, `#subtitle-lang` and `dashsrc audio-lang` match two and three letter language codes.
+- M2938: `d3d12h264dec`, `d3d12h265dec` and `d3d12av1dec` start a new decode session when a stream changes size or bit depth.
+- M2937: `d3d12av1dec` decodes 8 and 10-bit AV1 on the GPU through D3D12, film grain included.
+- M2936: `d3d12h265dec` decodes H.265 Main and Main 10 on the GPU through D3D12.
 - M2935: `jpeg2000enc` encodes JPEG 2000, lossless or to a bitrate, with `openjpegenc`'s layer, resolution, progression and tile properties.
 - M2934: `jpeg2000parse` frames JPEG 2000 codestreams, takes them out of JP2 files, and `decodebin` types `.jp2` and `.j2k` files.
 - M2933: `jpeg2000dec` decodes JPEG 2000 with the pure-Rust `primejpeg` crate, with `lowres`, and `decodebin` prefers it to `ffmpegdec`.
