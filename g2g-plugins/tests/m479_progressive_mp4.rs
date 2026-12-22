@@ -41,9 +41,6 @@ fn qtdemux_single_output_is_a_linear_transform() {
     );
 }
 
-/// The `d.video_0` named-pad form on a single branch also resolves to the
-/// single-output demuxer (the video-only file case, #2): the demux-select fan-out
-/// needs 2+ branches, so one branch falls to the `qtdemux` launch element.
 #[test]
 fn qtdemux_named_video_pad_single_branch_parses() {
     let reg = default_registry();
@@ -54,10 +51,10 @@ fn qtdemux_named_video_pad_single_branch_parses() {
     .expect("single-branch named video pad parses");
     let vg = graph.finish().expect("valid graph");
     assert!(
-        !vg.topo()
+        vg.topo()
             .iter()
-            .any(|&n| matches!(vg.kind(n), NodeKind::Tee(_))),
-        "one branch resolves to the single-output demux, not a fan-out"
+            .any(|&n| matches!(vg.kind(n), NodeKind::Tee(1))),
+        "the pad name picks the track, so the demuxer has a port for it"
     );
 }
 
