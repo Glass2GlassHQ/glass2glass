@@ -35,7 +35,8 @@ use g2g_core::{
 };
 
 pub use crate::cea::CcSource;
-use crate::cea::{parse_cc_data, CaptionDecoder, Cea608Channel};
+use crate::cea::{extract_cc_data, parse_cc_data, CaptionDecoder, CcTriple, Cea608Channel};
+use crate::presentationorder::PresentationOrder;
 use crate::subparse::Cue;
 #[cfg(feature = "metadata")]
 use crate::subparse::TextCueMeta;
@@ -64,6 +65,9 @@ pub struct CcExtract {
     decoder: CaptionDecoder,
     /// Where the caption triples come from, fixed at `configure_pipeline`.
     input: Option<CcInput>,
+    /// In-band captions follow decode order in the bitstream, and a caption's
+    /// bytes are spread over the pictures in display order.
+    order: Option<PresentationOrder<TimedTriples>>,
     /// Whether the output `Caps::Text{Utf8}` has been announced downstream.
     caps_emitted: bool,
     /// The most recent access unit's PTS, the end time used to flush a still-shown
@@ -80,6 +84,11 @@ const CCEXTRACT_PROPS: &[PropertySpec] = &[PropertySpec::new(
      its duration once it is erased",
 )
 .with_default("false")];
+#[derive(Debug)]
+struct TimedTriples {
+    pts_ns: u64,
+    triples: Vec<CcTriple>,
+}
 
 /// Where a frame's caption triples are mined from, decided by the caps the sink
 /// pad negotiated: the SEI of a coded video stream, or a raw-caption track whose
@@ -120,6 +129,7 @@ impl CcExtract {
         Self {
             decoder: CaptionDecoder::new(source),
             input: None,
+            order: None,
             caps_emitted: false,
             last_pts: 0,
             sequence: 0,
@@ -174,6 +184,12 @@ impl CcExtract {
     fn output_caps() -> Caps {
         Caps::Text {
             format: TextFormat::Utf8,
+        }
+    }
+
+    fn decode(&mut self, shown: Vec<TimedTriples>) {
+        for picture in shown {
+            self.decoder.push_triples(&picture.triples, picture.pts_ns);
         }
     }
 }
@@ -257,11 +273,16 @@ impl AsyncElement for CcExtract {
                 codec: codec @ (VideoCodec::H264 | VideoCodec::H265 | VideoCodec::Mpeg2),
                 ..
             } => {
-                self.input = Some(CcInput::InBand(*codec));
+                let input = Some(CcInput::InBand(*codec));
+                if self.input != input {
+                    self.order = Some(PresentationOrder::new(*codec));
+                }
+                self.input = input;
                 Ok(ConfigureOutcome::Accepted)
             }
             Caps::ClosedCaption { .. } => {
                 self.input = Some(CcInput::CcData);
+                self.order = None;
                 Ok(ConfigureOutcome::Accepted)
             }
             _ => Err(G2gError::CapsMismatch),
@@ -305,19 +326,19 @@ impl AsyncElement for CcExtract {
             };
             let cues = match packet {
                 PipelinePacket::DataFrame(frame) => {
-                    self.last_pts = frame.timing.pts_ns;
-                    if let MemoryDomain::System(slice) = &frame.domain {
+                    let pts_ns = frame.timing.pts_ns;
+                    self.last_pts = self.last_pts.max(pts_ns);
+                    if let Some(data) = frame.domain.as_system_slice() {
+                        let timed = |triples| TimedTriples { pts_ns, triples };
                         // Drive the decoder from this frame's bytes; any newly
                         // finished cue is drained and emitted below.
-                        let data = slice.as_slice().to_vec();
-                        match input {
-                            CcInput::InBand(codec) => {
-                                self.decoder.push_au(&data, codec, frame.timing.pts_ns)
+                        let shown = match (input, &mut self.order) {
+                            (CcInput::InBand(codec), Some(order)) => {
+                                order.push(data, &frame.timing, timed(extract_cc_data(data, codec)))
                             }
-                            CcInput::CcData => self
-                                .decoder
-                                .push_triples(&parse_cc_data(&data), frame.timing.pts_ns),
-                        }
+                            _ => Vec::from([timed(parse_cc_data(data))]),
+                        };
+                        self.decode(shown);
                     }
                     self.decoder.take_cues()
                 }
@@ -331,12 +352,18 @@ impl AsyncElement for CcExtract {
                 }
                 PipelinePacket::Flush => {
                     self.decoder.reset();
+                    if let Some(order) = &mut self.order {
+                        order.clear();
+                    }
+                    self.last_pts = 0;
                     out.push(PipelinePacket::Flush).await?;
                     Vec::new()
                 }
                 // Finalize a still-shown caption at the last access unit's PTS; the
                 // runner arm forwards the trailing Eos.
                 PipelinePacket::Eos => {
+                    let still_waiting = self.order.as_mut().map(PresentationOrder::flush);
+                    self.decode(still_waiting.unwrap_or_default());
                     self.decoder.flush(self.last_pts);
                     self.decoder.take_cues()
                 }

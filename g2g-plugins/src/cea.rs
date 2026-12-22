@@ -1651,9 +1651,9 @@ enum Decoder {
 /// Drives a CEA-608 or CEA-708 decoder for one selected service from caption
 /// triples: the shared core behind [`crate::ccextract::CcExtract`] (triples mined
 /// from H.264 / H.265 SEI) and the ST 2110-40 source (triples carried in a CDP on
-/// the wire). Feed it triples with [`push_au`](Self::push_au) (a compressed access
-/// unit) or [`push_triples`](Self::push_triples) (already extracted), then drain
-/// finished cues with [`take_cues`](Self::take_cues).
+/// the wire). Feed it triples in display order with
+/// [`push_triples`](Self::push_triples), then drain finished cues with
+/// [`take_cues`](Self::take_cues).
 #[derive(Debug)]
 pub struct CaptionDecoder {
     source: CcSource,
@@ -1729,15 +1729,8 @@ impl CaptionDecoder {
         self.source
     }
 
-    /// Mine one compressed access unit's SEI caption triples and feed them in, each
-    /// cue stamped with the access unit's `pts`.
-    pub fn push_au(&mut self, au: &[u8], codec: VideoCodec, pts: u64) {
-        let triples = extract_cc_data(au, codec);
-        self.push_triples(&triples, pts);
-    }
-
     /// Feed already-extracted caption triples (e.g. a -40 CDP's ccdata section) in
-    /// transmission order, each cue stamped with `pts`.
+    /// display order, each cue stamped with `pts`.
     pub fn push_triples(&mut self, triples: &[CcTriple], pts: u64) {
         match &mut self.decoder {
             Decoder::Cea608(dec) => {

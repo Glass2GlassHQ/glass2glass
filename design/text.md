@@ -281,6 +281,19 @@ access unit, so the overlay's PTS merge releases the picture at once. `TextOverl
 keeps text without a duration until the next text arrives, as gst's `textoverlay` does.
 `playbin` sets the property. A CEA-708 caption appears when the last packet of its
 commands is in.
+A caption's bytes are spread over the pictures in display order while access units
+arrive in decode order, so the element puts each unit's triples through
+`PresentationOrder` first. That buffer sorts by PTS and releases a picture once
+more pictures wait than the stream may reorder: the depth the SPS declares, the
+size of the picture buffer for an H.264 SPS without one, one frame for MPEG-2. In
+the last two cases a picture that follows the last one by a frame period is
+released at once, so a stream without B-frames waits for nothing after its first
+picture.
+
+`h264ccextractor` and `h265ccextractor` (`CodecCcExtractor`) do the same reordering
+and send the triples on undecoded, as a `Caps::ClosedCaption` stream in the
+`cc_data` layout with one frame per captioned picture and a `Gap` for each other
+one. That is the stream `ccconverter`, `cccombiner` and an MP4 caption track take.
 
 In the `playbin` auto-fan-out it sits on a tee of the parsed video: one tee branch
 decodes for display, the other reframes to access units, so a TS PES does not

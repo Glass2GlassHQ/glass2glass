@@ -1202,6 +1202,16 @@ pub fn default_registry() -> Registry {
         "ccextract",
         || Box::new(crate::ccextract::CcExtract::new()),
     ));
+    reg.register_launch(
+        LaunchFactory::of::<crate::codecccextractor::H264CcExtractor>("h264ccextractor", || {
+            Box::new(crate::codecccextractor::H264CcExtractor::new())
+        }),
+    );
+    reg.register_launch(
+        LaunchFactory::of::<crate::codecccextractor::H265CcExtractor>("h265ccextractor", || {
+            Box::new(crate::codecccextractor::H265CcExtractor::new())
+        }),
+    );
     // MISP time stamp elements (M809): the video-side half of STANAG 4609 time
     // correlation. `misptimeinsert` writes an ST 0604 microsecond time SEI into
     // each access unit; `misptimeextract` mines it back out as `ts=` text on a

@@ -508,7 +508,7 @@ impl<C: NalCodec> NalParse<C> {
     /// The `CompressedVideo` caps at any geometry that this parser accepts and
     /// emits (it refines geometry mid-stream from the SPS but never changes media
     /// type).
-    fn any_caps() -> Caps {
+    pub(crate) fn any_caps() -> Caps {
         Caps::CompressedVideo {
             codec: C::CODEC,
             width: Dim::Any,

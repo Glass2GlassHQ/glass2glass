@@ -472,6 +472,9 @@ unless it says otherwise.
   and multi-Y 4:1:1.
 - **Bayer:** Bayer formats from `libcamerasrc`, and `v4l2src` Bayer capture
   when the driver row stride is under the width rounded up to four pixels.
+- **Subtitles / captions:** `ttmlparse` / `ttmlrender`, `assrender`,
+  `textrender`, `dvbsubenc`, `dvdsubparse`, `cea608mux` / `cc708overlay`,
+  `h264ccinserter` / `h265ccinserter`.
 - **Containers:** `mxfmux`, `mpegpsmux`, `atscmux`, `3gppmux` (an mp4mux brand),
   `qtmoovrecover`, `pcapparse`.
 - **Subtitles / captions:** `ttmlparse` / `ttmlrender`, `assrender`,
