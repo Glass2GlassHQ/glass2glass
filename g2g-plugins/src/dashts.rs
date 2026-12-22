@@ -74,9 +74,11 @@ impl TsInput {
         timing: FrameTiming,
         target_duration_ns: u64,
     ) -> Result<(), &'static str> {
-        self.probe
-            .push(bytes)
-            .map_err(|_| "codecs names H.264, H.265 and ADTS AAC streams only")?;
+        if self.probe.tracks.is_none() {
+            self.probe
+                .push(bytes)
+                .map_err(|_| "codecs names H.264, H.265 and ADTS AAC streams only")?;
+        }
         if self.probe.streams().any(|stream| stream.sample_aes) {
             return Err("DASH signals no SAMPLE-AES, so MPEG-TS segments must be clear");
         }

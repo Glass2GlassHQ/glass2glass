@@ -13,7 +13,10 @@ use g2g_core::{
 
 use crate::annexb::{h265_nal_type, split_annexb};
 use crate::fmp4mux::VideoGeometry;
+use crate::h264parse::H264Codec;
+use crate::h265parse::H265Codec;
 use crate::mp4box::{find_entry_child, mp4_box};
+use crate::nalparse::NalCodec;
 
 // Dolby Vision puts its RPU and enhancement layer in NAL types H.265 leaves unspecified
 const RPU_NAL_TYPE: u8 = 62;
@@ -73,6 +76,15 @@ impl DolbyVisionConfig {
             .iter()
             .find_map(|kind| find_entry_child(children, kind))
             .and_then(Self::from_record)
+    }
+
+    // the base layer's transfer, and PQ for a stream that only a Dolby Vision decoder reads
+    pub(crate) fn transfer(&self) -> TransferCharacteristics {
+        match self.compatibility_id {
+            HLG_COMPATIBLE => TransferCharacteristics::Hlg,
+            SDR_COMPATIBLE => TransferCharacteristics::Bt709,
+            _ => TransferCharacteristics::Pq,
+        }
     }
 
     // Dolby's ISO-BMFF spec names the box by profile range
@@ -349,12 +361,10 @@ impl DolbyVisionSignalling {
     }
 }
 
-fn keyframe_colorimetry(codec: VideoCodec, keyframe: &[u8]) -> Option<Colorimetry> {
+pub(crate) fn keyframe_colorimetry(codec: VideoCodec, keyframe: &[u8]) -> Option<Colorimetry> {
     match codec {
-        VideoCodec::H265 => {
-            use crate::nalparse::NalCodec;
-            crate::h265parse::H265Codec::extract_sps_info(keyframe).map(|sps| sps.colorimetry)
-        }
+        VideoCodec::H264 => H264Codec::extract_sps_info(keyframe).map(|sps| sps.colorimetry),
+        VideoCodec::H265 => H265Codec::extract_sps_info(keyframe).map(|sps| sps.colorimetry),
         _ => crate::av1parse::extract_seq_header(keyframe).map(|seq| seq.colorimetry),
     }
 }

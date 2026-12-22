@@ -16,23 +16,31 @@ use g2g_core::log::{short_type_name, LogName, LogSource};
 use g2g_core::{
     g2g_error, AsyncElement, ByteStreamEncoding, Caps, CapsConstraint, CapsSet, ConfigureOutcome,
     ElementMetadata, G2gError, MultiInputElement, OutputSink, PipelinePacket, PropError, PropKind,
-    PropValue, PropertySpec, TextFormat,
+    PropValue, PropertySpec, TextFormat, TransferCharacteristics,
 };
 
 use crate::aacparse::adts_header;
-use crate::dolbyvision::SupplementalCodec;
+use crate::annexb::prepend_param_sets;
+use crate::dolbyvision::{keyframe_colorimetry, DolbyVisionConfig, SupplementalCodec};
 use crate::filesink::path_io_err;
+use crate::fmp4::{nclx_colorimetry, parse_all_tracks, TrackKind};
+use crate::fmp4segment::{fragment_info, track_timescales, TrackTimescale};
 use crate::h264parse::H264Codec;
 use crate::h264util::h264_codec_string;
 use crate::h265parse::{h265_codec_string, H265Codec};
-use crate::hls::{write_master, IFrameVariant, MasterPlaylist, MediaType, Rendition, Variant};
+use crate::hls::{
+    write_master, IFrameVariant, MasterPlaylist, MediaType, Rendition, Variant, VideoRange,
+};
 use crate::hlssink::HlsSink;
 #[cfg(feature = "http-server")]
 use crate::hlssink::{basename, PLAYLIST_CONTENT_TYPE};
-use crate::mp4box::{find_box, sample_entries, sample_entry_info, SampleEntryInfo};
+use crate::mp4box::{
+    boxes, find_box, find_entry_child, sample_entries, sample_entry_info, SampleEntryInfo,
+    VISUAL_SAMPLE_ENTRY_LEN,
+};
 use crate::mpegts::{
-    ElementaryStream, TsDemuxer, TsPacketSplitter, STREAM_TYPE_AAC, STREAM_TYPE_H264,
-    STREAM_TYPE_H265,
+    video_codec, ElementaryStream, TsDemuxer, TsPacketSplitter, PES_CLOCK_HZ, STREAM_TYPE_AAC,
+    STREAM_TYPE_H264, STREAM_TYPE_H265,
 };
 use crate::nalparse::{NalCodec, SpsGeometry};
 use crate::padprop::split_pad_name;
@@ -102,6 +110,115 @@ fn segment_extension(caps: &Caps) -> &'static str {
     }
 }
 
+// RFC 8216bis 4.4.6.2: an absent VIDEO-RANGE means SDR, so a stream with no colour description is SDR
+fn video_range(transfer: TransferCharacteristics) -> VideoRange {
+    match transfer {
+        TransferCharacteristics::Pq => VideoRange::Pq,
+        TransferCharacteristics::Hlg => VideoRange::Hlg,
+        _ => VideoRange::Sdr,
+    }
+}
+
+// from the Dolby Vision record, the colr or vpcC box, or the parameter sets, whichever the sample entry has first
+fn init_segment_transfer(init: &[u8]) -> Result<TransferCharacteristics, G2gError> {
+    let moov = find_box(init, b"moov").ok_or(G2gError::CapsMismatch)?;
+    let trak = find_box(moov, b"trak").ok_or(G2gError::CapsMismatch)?;
+    let entries = sample_entries(trak).ok_or(G2gError::CapsMismatch)?;
+    let children = boxes(entries)
+        .next()
+        .and_then(|(_, entry)| entry.get(VISUAL_SAMPLE_ENTRY_LEN..))
+        .ok_or(G2gError::CapsMismatch)?;
+    if let Some(dolby_vision) = DolbyVisionConfig::from_sample_entry_children(children) {
+        return Ok(dolby_vision.transfer());
+    }
+    if let Some(colorimetry) = find_entry_child(children, b"colr").and_then(nclx_colorimetry) {
+        return Ok(colorimetry.transfer);
+    }
+    if let Some(vpcc) = find_entry_child(children, b"vpcC") {
+        const VPCC_TRANSFER_AT: usize = 8;
+        let codepoint = *vpcc.get(VPCC_TRANSFER_AT).ok_or(G2gError::CapsMismatch)?;
+        return Ok(TransferCharacteristics::from_cicp(codepoint));
+    }
+    let tracks = parse_all_tracks(init)?;
+    let Some(TrackKind::Video {
+        codec, param_sets, ..
+    }) = tracks.first().map(|track| &track.kind)
+    else {
+        return Err(G2gError::CapsMismatch);
+    };
+    let keyframe_head = prepend_param_sets(&[], param_sets, *codec);
+    Ok(keyframe_colorimetry(*codec, &keyframe_head)
+        .map_or(TransferCharacteristics::Unknown, |colorimetry| {
+            colorimetry.transfer
+        }))
+}
+
+// frames and the time they last, in the timescale's ticks
+#[derive(Debug, Default)]
+struct FrameCount {
+    frames: u64,
+    ticks: u64,
+}
+
+impl FrameCount {
+    fn rate_millihertz(&self, timescale: u32) -> Option<u32> {
+        let scaled = u128::from(self.frames) * u128::from(timescale) * 1000;
+        let ticks = u128::from(self.ticks);
+        let rounded = (scaled + ticks / 2).checked_div(ticks)?;
+        u32::try_from(rounded).ok().filter(|rate| *rate > 0)
+    }
+}
+
+#[derive(Debug, Default)]
+struct CmafFrameRate {
+    lead_track: Option<TrackTimescale>,
+    count: FrameCount,
+}
+
+impl CmafFrameRate {
+    fn push(&mut self, bytes: &[u8]) -> Result<(), G2gError> {
+        for (kind, payload) in boxes(bytes) {
+            match kind {
+                b"moov" => self.lead_track = track_timescales(payload)?.first().copied(),
+                b"moof" => {
+                    let fragment = fragment_info(payload, bytes.len())?;
+                    if self.lead_track.map(|track| track.track_id) == Some(fragment.track_id) {
+                        self.count.frames += fragment.sample_count;
+                        self.count.ticks += fragment.duration_ticks;
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+enum StreamProbe {
+    Cmaf(CmafFrameRate),
+    MpegTs(Box<TsCodecProbe>),
+}
+
+impl StreamProbe {
+    fn for_caps(caps: &Caps) -> Option<Self> {
+        match caps {
+            Caps::ByteStream {
+                encoding: ByteStreamEncoding::MpegTs,
+            } => Some(Self::MpegTs(Box::default())),
+            Caps::ByteStream { .. } => Some(Self::Cmaf(CmafFrameRate::default())),
+            _ => None,
+        }
+    }
+
+    fn frame_rate_millihertz(&self) -> Option<u32> {
+        match self {
+            Self::Cmaf(rate) => rate.count.rate_millihertz(rate.lead_track?.timescale),
+            Self::MpegTs(probe) => probe.later_video_units.rate_millihertz(PES_CLOCK_HZ),
+        }
+    }
+}
+
 pub(crate) fn ts_track_info(
     stream_type: u8,
     unit: &[u8],
@@ -141,6 +258,10 @@ pub(crate) struct TsCodecProbe {
     found: Vec<(u16, SampleEntryInfo)>,
     // in PMT order, once every stream is found
     pub(crate) tracks: Option<Vec<SampleEntryInfo>>,
+    video_range: Option<VideoRange>,
+    // the video units after the first one, and its decode time
+    first_decode_time: Option<u64>,
+    later_video_units: FrameCount,
 }
 
 impl TsCodecProbe {
@@ -153,11 +274,12 @@ impl TsCodecProbe {
     }
 
     pub(crate) fn push(&mut self, bytes: &[u8]) -> Result<(), G2gError> {
-        if self.tracks.is_some() {
-            return Ok(());
-        }
         self.splitter.push(bytes, &mut self.demuxer);
         for unit in self.demuxer.take_units() {
+            let video_codec = video_codec(unit.stream_type);
+            if video_codec.is_some() {
+                self.count_video_unit(unit.dts_90khz.or(unit.pts_90khz));
+            }
             if self.found.iter().any(|(pid, _)| *pid == unit.pid) {
                 continue;
             }
@@ -168,6 +290,11 @@ impl TsCodecProbe {
                 continue;
             }
             if let Some(info) = ts_track_info(unit.stream_type, &unit.data)? {
+                if let Some(codec) = video_codec {
+                    let transfer = keyframe_colorimetry(codec, &unit.data)
+                        .map_or(TransferCharacteristics::Unknown, |color| color.transfer);
+                    self.video_range = Some(video_range(transfer));
+                }
                 self.found.push((unit.pid, info));
             }
         }
@@ -182,6 +309,18 @@ impl TsCodecProbe {
             .collect();
         self.tracks = tracks.filter(|tracks| !tracks.is_empty());
         Ok(())
+    }
+
+    fn count_video_unit(&mut self, decode_time: Option<u64>) {
+        let Some(decode_time) = decode_time else {
+            return;
+        };
+        let Some(first) = self.first_decode_time else {
+            self.first_decode_time = Some(decode_time);
+            return;
+        };
+        self.later_video_units.frames += 1;
+        self.later_video_units.ticks = decode_time.saturating_sub(first);
     }
 }
 
@@ -198,8 +337,8 @@ pub struct HlsMultivariantSink {
     settings: Vec<StreamSettings>,
     // built at each input's first configure, once every property is set
     streams: Vec<Option<HlsSink>>,
-    // `Some` for an MPEG-TS input
-    ts_probes: Vec<Option<TsCodecProbe>>,
+    // `None` for a WebVTT input
+    probes: Vec<Option<StreamProbe>>,
     written_multivariant: String,
     log_name: LogName,
     #[cfg(feature = "http-server")]
@@ -223,7 +362,7 @@ impl HlsMultivariantSink {
             part_target_ms: 0,
             settings: alloc::vec![StreamSettings::default(); inputs],
             streams: (0..inputs).map(|_| None).collect(),
-            ts_probes: (0..inputs).map(|_| None).collect(),
+            probes: (0..inputs).map(|_| None).collect(),
             written_multivariant: String::new(),
             log_name: LogName::default(),
             #[cfg(feature = "http-server")]
@@ -341,18 +480,18 @@ impl HlsMultivariantSink {
     // None until every input has written a segment and named its codecs, since BANDWIDTH and CODECS come from them
     fn multivariant(&self) -> Result<Option<MasterPlaylist>, G2gError> {
         let mut entries = Vec::new();
-        for (sink, probe) in self.streams.iter().zip(&self.ts_probes) {
+        for (sink, probe) in self.streams.iter().zip(&self.probes) {
             let Some(sink) = sink.as_ref().filter(|sink| sink.segments_written() > 0) else {
                 return Ok(None);
             };
             // WebVTT segments have no init segment, and CODECS names no sample entry for them
             let tracks = match (probe, sink.init_segment()) {
-                (Some(probe), _) => match &probe.tracks {
+                (Some(StreamProbe::MpegTs(probe)), _) => match &probe.tracks {
                     Some(tracks) => tracks.clone(),
                     None => return Ok(None),
                 },
-                (None, []) => Vec::new(),
-                (None, init) => {
+                (_, []) => Vec::new(),
+                (_, init) => {
                     let moov = find_box(init, b"moov").ok_or(G2gError::CapsMismatch)?;
                     let trak = find_box(moov, b"trak").ok_or(G2gError::CapsMismatch)?;
                     let entries_box = sample_entries(trak).ok_or(G2gError::CapsMismatch)?;
@@ -424,6 +563,11 @@ impl HlsMultivariantSink {
                 _ => None,
             });
             let resolution = video.map(|(_, resolution, _)| resolution);
+            let video_range = match (&self.probes[input], video) {
+                (_, None) => None,
+                (Some(StreamProbe::MpegTs(probe)), _) => probe.video_range,
+                _ => Some(video_range(init_segment_transfer(sink.init_segment())?)),
+            };
             let supplemental_codecs = video.and_then(|(_, _, supplemental_codec)| {
                 supplemental_codec
                     .as_ref()
@@ -441,6 +585,7 @@ impl HlsMultivariantSink {
                     bandwidth: sink.i_frame_peak_bits_per_second(),
                     resolution,
                     codecs: Some(video_codecs.clone()),
+                    video_range,
                     uri: settings.i_frame_uri.clone(),
                 });
             }
@@ -452,6 +597,12 @@ impl HlsMultivariantSink {
                 resolution,
                 codecs: Some(variant_codecs.join(",")),
                 supplemental_codecs,
+                frame_rate_millihertz: video.and(
+                    self.probes[input]
+                        .as_ref()
+                        .and_then(StreamProbe::frame_rate_millihertz),
+                ),
+                video_range,
                 uri,
                 audio_group: non_empty(&settings.audio_group),
                 subtitles_group: non_empty(&settings.subtitles_group),
@@ -595,15 +746,7 @@ impl MultiInputElement for HlsMultivariantSink {
         }
         if self.streams[input].is_none() {
             self.streams[input] = Some(self.stream_sink(input, absolute_caps)?);
-        }
-        let mpeg_ts = matches!(
-            absolute_caps,
-            Caps::ByteStream {
-                encoding: ByteStreamEncoding::MpegTs
-            }
-        );
-        if mpeg_ts != self.ts_probes[input].is_some() {
-            self.ts_probes[input] = mpeg_ts.then(TsCodecProbe::default);
+            self.probes[input] = StreamProbe::for_caps(absolute_caps);
         }
         let sink = self.streams[input]
             .as_mut()
@@ -646,23 +789,31 @@ impl MultiInputElement for HlsMultivariantSink {
                     return Err(G2gError::CapsMismatch);
                 }
             }
-            if let (PipelinePacket::DataFrame(frame), Some(probe)) =
-                (&packet, &mut self.ts_probes[input])
-            {
+            // the frame rate is the one of the input's first segment
+            let first_segment = self.streams[input]
+                .as_ref()
+                .is_some_and(|sink| sink.segments_written() == 0);
+            if let PipelinePacket::DataFrame(frame) = &packet {
                 let bytes = frame
                     .domain
                     .require_system_slice(short_type_name::<Self>())?;
-                if let Err(error) = probe.push(bytes) {
-                    g2g_error!(
-                        self,
-                        "input {input}: CODECS names H.264, H.265 and ADTS AAC streams only"
-                    );
-                    return Err(error);
+                match &mut self.probes[input] {
+                    Some(StreamProbe::MpegTs(probe)) if first_segment || probe.tracks.is_none() => {
+                        if let Err(error) = probe.push(bytes) {
+                            g2g_error!(
+                                self,
+                                "input {input}: CODECS names H.264, H.265 and ADTS AAC streams only"
+                            );
+                            return Err(error);
+                        }
+                    }
+                    Some(StreamProbe::Cmaf(rate)) if first_segment => rate.push(bytes)?,
+                    _ => {}
                 }
             }
             let codecs_unnamed = matches!(
-                self.ts_probes[input],
-                Some(TsCodecProbe { tracks: None, .. })
+                &self.probes[input],
+                Some(StreamProbe::MpegTs(probe)) if probe.tracks.is_none()
             );
             if matches!(packet, PipelinePacket::Eos) && codecs_unnamed {
                 g2g_error!(

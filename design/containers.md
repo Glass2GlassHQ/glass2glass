@@ -2689,6 +2689,15 @@ A Dolby Vision entry with a compatible base layer adds `SUPPLEMENTAL-CODECS`,
 the Dolby Vision codec and the base layer's brand (`dvh1.08.01/db1p`), and a
 `dvh1` / `dav1` entry names its Dolby Vision codec in `CODECS` (`dvh1.05.01`), as
 GPAC's dasher writes them (`m2815_dolby_vision_codecs`).
+Every video variant has a `VIDEO-RANGE`, and so does its I-frame entry. `PQ` or
+`HLG` comes from the Dolby Vision compatibility id (a stream without a compatible
+base layer is `PQ`), the `colr` or `vpcC` box, or the parameter sets, in that
+order, and from the SPS in an MPEG-TS input. A stream without a colour
+description is `SDR`, which RFC 8216bis defines as the meaning of an absent
+attribute. `FRAME-RATE` is the average of the first segment, from the `trun`
+durations of an fMP4 input or the decode times of an MPEG-TS one. Shaka Packager
+writes the same two values for the same clips, except that it leaves
+`VIDEO-RANGE` out for an untagged stream (`m2880_hls_video_range`).
 `hlssrc` plays the variant its bandwidth cap allows, and ffprobe reads the
 multivariant playlist with its audio and WebVTT renditions
 (`m2788_hlsmultivariantsink`, `m2827_hls_ts_variants`).

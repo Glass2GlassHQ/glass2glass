@@ -301,9 +301,9 @@ libraries installed.
   and FEC repair packets.
 - `routesrc` streams one representation: play a received session's audio and
   video together, for example by handing its MPD and segments to `dashsrc`.
-- `hlsmultivariantsink` `VIDEO-RANGE` (`PQ` / `HLG`) from the init segment's
-  colour description or Dolby Vision compatibility id, which Apple's HLS
-  authoring spec requires for HDR variants, and `FRAME-RATE`.
+- `hlsmultivariantsink` `VIDEO-RANGE=HLG` for a backward compatible HLG stream,
+  whose SPS says BT.2020 and only its alternative transfer characteristics SEI
+  says HLG.
 - **HLS / CENC:** the multi-key shapes (`senc` v1/v2, multi-key `seig`
   entries) stay declined fail-loud: the 23001-7:2023 syntax is paywalled and
   the two available sources (the MPEG proposal and GPAC) contradict each

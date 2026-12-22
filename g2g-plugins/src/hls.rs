@@ -21,6 +21,30 @@ use alloc::vec::Vec;
 use crate::textencoding::{hex_array, hex_encode};
 use core::fmt::Write as _;
 
+// RFC 8216bis 4.4.6.2 VIDEO-RANGE
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VideoRange {
+    Sdr,
+    Hlg,
+    Pq,
+}
+
+impl VideoRange {
+    fn name(self) -> &'static str {
+        match self {
+            VideoRange::Sdr => "SDR",
+            VideoRange::Hlg => "HLG",
+            VideoRange::Pq => "PQ",
+        }
+    }
+
+    fn from_name(name: &str) -> Option<Self> {
+        [VideoRange::Sdr, VideoRange::Hlg, VideoRange::Pq]
+            .into_iter()
+            .find(|range| range.name() == name)
+    }
+}
+
 /// One variant stream in a master playlist.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Variant {
@@ -29,6 +53,9 @@ pub struct Variant {
     pub codecs: Option<String>,
     // SUPPLEMENTAL-CODECS, a codec a player may decode in place of one in CODECS with its compatibility brand, `dvh1.08.06/db1p`
     pub supplemental_codecs: Option<String>,
+    // FRAME-RATE in thousandths of a frame per second, the three decimals it is written with
+    pub frame_rate_millihertz: Option<u32>,
+    pub video_range: Option<VideoRange>,
     pub uri: String,
     /// `AUDIO` group-id this variant binds (its alternate-audio renditions live in
     /// [`MasterPlaylist::renditions`] under this group), `None` when audio is
@@ -61,6 +88,7 @@ pub struct IFrameVariant {
     pub bandwidth: u64,
     pub resolution: Option<(u32, u32)>,
     pub codecs: Option<String>,
+    pub video_range: Option<VideoRange>,
     pub uri: String,
 }
 
@@ -464,13 +492,13 @@ pub fn parse(text: &str) -> Result<Playlist, HlsError> {
             part_target_ms = attr_pairs(attrs)
                 .iter()
                 .find(|(k, _)| *k == "PART-TARGET")
-                .and_then(|(_, v)| parse_secs_ms(v));
+                .and_then(|(_, v)| parse_thousandths(v));
         } else if let Some(attrs) = line.strip_prefix("#EXT-X-SERVER-CONTROL:") {
             let pairs = attr_pairs(attrs);
             let find = |name: &str| pairs.iter().find(|(k, _)| *k == name).map(|(_, v)| *v);
             server_control = Some(ServerControl {
                 can_block_reload: find("CAN-BLOCK-RELOAD") == Some("YES"),
-                part_hold_back_ms: find("PART-HOLD-BACK").and_then(parse_secs_ms),
+                part_hold_back_ms: find("PART-HOLD-BACK").and_then(parse_thousandths),
             });
         } else if let Some(attrs) = line.strip_prefix("#EXT-X-PRELOAD-HINT:") {
             let pairs = attr_pairs(attrs);
@@ -572,7 +600,7 @@ pub fn parse(text: &str) -> Result<Playlist, HlsError> {
 fn parse_part(attrs: &str, prev_parts: &[Part]) -> Option<Part> {
     let pairs = attr_pairs(attrs);
     let find = |name: &str| pairs.iter().find(|(k, _)| *k == name).map(|(_, v)| *v);
-    let duration_ms = parse_secs_ms(find("DURATION")?)?;
+    let duration_ms = parse_thousandths(find("DURATION")?)?;
     let uri = String::from(find("URI")?.trim_matches('"'));
     let byte_range = find("BYTERANGE").and_then(|v| {
         let (length, offset) = parse_byterange(v.trim_matches('"'));
@@ -602,6 +630,8 @@ fn parse_stream_inf(attrs: &str) -> Variant {
     let mut resolution = None;
     let mut codecs = None;
     let mut supplemental_codecs = None;
+    let mut frame_rate_millihertz = None;
+    let mut video_range = None;
     let mut audio_group = None;
     let mut subtitles_group = None;
     let mut video_group = None;
@@ -612,6 +642,8 @@ fn parse_stream_inf(attrs: &str) -> Variant {
             "RESOLUTION" => resolution = parse_resolution(value),
             "CODECS" => codecs = Some(unquote(value)),
             "SUPPLEMENTAL-CODECS" => supplemental_codecs = Some(unquote(value)),
+            "FRAME-RATE" => frame_rate_millihertz = parse_thousandths(value),
+            "VIDEO-RANGE" => video_range = VideoRange::from_name(value),
             "AUDIO" => audio_group = Some(unquote(value)),
             "SUBTITLES" => subtitles_group = Some(unquote(value)),
             "VIDEO" => video_group = Some(unquote(value)),
@@ -623,6 +655,8 @@ fn parse_stream_inf(attrs: &str) -> Variant {
         resolution,
         codecs,
         supplemental_codecs,
+        frame_rate_millihertz,
+        video_range,
         uri: String::new(),
         audio_group,
         subtitles_group,
@@ -641,6 +675,7 @@ fn parse_i_frame_stream_inf(attrs: &str) -> Option<IFrameVariant> {
         bandwidth: variant.bandwidth,
         resolution: variant.resolution,
         codecs: variant.codecs,
+        video_range: variant.video_range,
         uri,
     })
 }
@@ -753,7 +788,7 @@ fn parse_byterange(rest: &str) -> (u64, Option<u64>) {
 
 /// `#EXTINF:<seconds>[,<title>]` -> duration in ms. Seconds may be fractional.
 fn parse_extinf_ms(rest: &str) -> u32 {
-    parse_secs_ms(rest.split(',').next().unwrap_or("")).unwrap_or(0)
+    parse_thousandths(rest.split(',').next().unwrap_or("")).unwrap_or(0)
 }
 
 /// A fractional-seconds attribute (`#EXTINF`, `PART-TARGET`, `PART-HOLD-BACK`,
@@ -761,7 +796,7 @@ fn parse_extinf_ms(rest: &str) -> u32 {
 /// number, and a value beyond `u32::MAX` ms saturates rather than wrapping. The
 /// `+ 0.5` rounds: `9.009` is not exactly representable, and truncating it would
 /// lose a millisecond off every segment duration (`round` is std-only).
-fn parse_secs_ms(value: &str) -> Option<u32> {
+fn parse_thousandths(value: &str) -> Option<u32> {
     match value.trim().parse::<f64>() {
         Ok(s) if s.is_finite() && s >= 0.0 => Some((s * 1000.0 + 0.5).min(u32::MAX as f64) as u32),
         _ => None,
@@ -818,6 +853,17 @@ pub fn write_master(playlist: &MasterPlaylist) -> String {
         if let Some((width, height)) = variant.resolution {
             let _ = write!(out, ",RESOLUTION={width}x{height}");
         }
+        if let Some(millihertz) = variant.frame_rate_millihertz {
+            let _ = write!(
+                out,
+                ",FRAME-RATE={}.{:03}",
+                millihertz / 1000,
+                millihertz % 1000
+            );
+        }
+        if let Some(video_range) = variant.video_range {
+            let _ = write!(out, ",VIDEO-RANGE={}", video_range.name());
+        }
         if let Some(supplemental_codecs) = &variant.supplemental_codecs {
             let _ = write!(out, ",SUPPLEMENTAL-CODECS=\"{supplemental_codecs}\"");
         }
@@ -844,6 +890,9 @@ pub fn write_master(playlist: &MasterPlaylist) -> String {
         }
         if let Some((width, height)) = variant.resolution {
             let _ = write!(out, ",RESOLUTION={width}x{height}");
+        }
+        if let Some(video_range) = variant.video_range {
+            let _ = write!(out, ",VIDEO-RANGE={}", video_range.name());
         }
         let _ = writeln!(out, ",URI=\"{}\"", variant.uri);
     }
@@ -1661,6 +1710,8 @@ mod tests {
                 resolution: Some((1280, 720)),
                 codecs: Some(String::from("hvc1.2.4.L93.90,mp4a.40.2,wvtt")),
                 supplemental_codecs: Some(String::from("dvh1.08.04/db1p")),
+                frame_rate_millihertz: Some(23_976),
+                video_range: Some(VideoRange::Pq),
                 uri: String::from("video_0.m3u8"),
                 audio_group: Some(String::from("audio")),
                 subtitles_group: Some(String::from("subtitles")),
@@ -1697,6 +1748,7 @@ mod tests {
                 bandwidth: 86_000,
                 resolution: Some((1280, 720)),
                 codecs: Some(String::from("avc1.64001F")),
+                video_range: Some(VideoRange::Hlg),
                 uri: String::from("video_0_iframes.m3u8"),
             }]),
         };

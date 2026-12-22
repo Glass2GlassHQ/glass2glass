@@ -21,6 +21,7 @@ pub(crate) struct FragmentInfo {
     pub(crate) track_id: u32,
     pub(crate) starts_with_sync_sample: bool,
     pub(crate) duration_ticks: u64,
+    pub(crate) sample_count: u64,
     pub(crate) base_decode_time: Option<u64>,
     // counted from the moof start, `None` without a trun data offset or with a tfhd base data offset
     pub(crate) first_sample_end: Option<u64>,
@@ -48,6 +49,7 @@ pub(crate) fn fragment_info(moof: &[u8], frame_len: usize) -> Result<FragmentInf
             .iter()
             .map(|sample| u64::from(sample.duration))
             .sum(),
+        sample_count: samples.len() as u64,
         base_decode_time: tfdt_base_decode_time(traf)?,
         first_sample_end,
     })

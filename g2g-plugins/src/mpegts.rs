@@ -578,7 +578,7 @@ struct VideoStreamTiming {
     leading: LeadingUnits<EsUnit>,
 }
 
-fn video_codec(stream_type: u8) -> Option<VideoCodec> {
+pub(crate) fn video_codec(stream_type: u8) -> Option<VideoCodec> {
     match stream_type {
         STREAM_TYPE_H264 => Some(VideoCodec::H264),
         STREAM_TYPE_H265 => Some(VideoCodec::H265),

@@ -372,7 +372,7 @@ impl SampleEntryInfo {
 }
 
 // ISO/IEC 14496-12 VisualSampleEntry and AudioSampleEntry fixed parts, ahead of the child boxes
-const VISUAL_SAMPLE_ENTRY_LEN: usize = 78;
+pub(crate) const VISUAL_SAMPLE_ENTRY_LEN: usize = 78;
 const AUDIO_SAMPLE_ENTRY_LEN: usize = 28;
 
 // ISO/IEC 23001-7 8.2: encv and enca carry a sinf whose frma keeps the original format
