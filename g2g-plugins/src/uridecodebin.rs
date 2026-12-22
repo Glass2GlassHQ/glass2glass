@@ -1837,7 +1837,7 @@ fn wire_cc_overlay(
     // the overlay text pad, fed in turn by a re-framing parser when the codec has
     // one (the same parser `decodebin` auto-plugs before the decoder).
     let cc_in = graph.add_transform(GraphNodeRef::element(
-        crate::ccextract::CcExtract::for_source(cc),
+        crate::ccextract::CcExtract::for_source(cc).with_open_ended(true),
     ));
     graph
         .link(cc_in, overlay.input(1))

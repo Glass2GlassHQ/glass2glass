@@ -268,8 +268,10 @@ libraries installed.
   ahead of its Segment's start and be dropped: keep the input timestamp.
 - `hlssrc ! decodebin` and `hlssrc ! tsdemux ! decodebin` on a playlist without video
   decode nothing: `ManifestSource` lists the streams of an MPD only.
-- `CcExtract` sends a CEA-608 or 708 caption once it is erased, so `playbin`'s overlay
-  draws it only on pictures still waiting in the decode branch: send it when it appears.
+- `TextOverlayN` holds decoded pictures until the next subtitle arrives, without a
+  limit: the demuxers and `SubParse` need to send a `Gap` while a text track is silent.
+- The ST 2110-40 caption source sends a caption once it is erased: send it when it
+  appears, as `ccextract open-ended=true` does.
 - Properties that can change while a source runs (`SourceLoop::running_properties`)
   in the other sources, only `dashsrc` has one.
 - ROUTE: FEC repair packets.

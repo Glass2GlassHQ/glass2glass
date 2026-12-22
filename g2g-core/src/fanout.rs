@@ -891,8 +891,10 @@ pub trait MultiInputElement: ElementBound {
     /// presentation-timestamp order. Default `false` (arrival-order round-robin,
     /// the historical behavior). When `true`, the runner merges the per-input
     /// streams by `DataFrame` PTS, releasing the globally-earliest only once every
-    /// still-open input has one queued, so `process(pad, DataFrame(..))` arrives in
-    /// non-decreasing PTS across all pads.
+    /// still-open input has one queued or a `Gap` past it, so
+    /// `process(pad, DataFrame(..))` arrives in non-decreasing PTS across all pads.
+    /// Of frames with one PTS, that of the
+    /// [`output_follows_input`](Self::output_follows_input) pad arrives last.
     ///
     /// An element wanting time-aligned input without hand-rolling an
     /// [`InputAggregator`](crate::InputAggregator) (a muxer, a multi-camera grid, a

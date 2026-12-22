@@ -2330,6 +2330,9 @@ pub struct TextOverlayN {
     video_caps: Option<Caps>,
 }
 
+// text without a duration stays until the next text, as in GStreamer's `textoverlay`
+const OPEN_END: u64 = u64::MAX;
+
 impl TextOverlayN {
     /// Input pad indices: video on 0, the text stream on 1.
     const VIDEO: usize = 0;
@@ -2490,7 +2493,14 @@ impl MultiInputElement for TextOverlayN {
                             if let Some(slice) = frame.domain.as_system_slice() {
                                 let text = String::from_utf8_lossy(slice).into_owned();
                                 let start = frame.timing.pts_ns;
-                                let end = start.saturating_add(frame.timing.duration_ns);
+                                let end = match frame.timing.duration_ns {
+                                    0 => OPEN_END,
+                                    duration_ns => start.saturating_add(duration_ns),
+                                };
+                                self.inner.cues.retain(|cue| cue.end_ns != OPEN_END);
+                                if text.is_empty() {
+                                    return Ok(());
+                                }
                                 // Recover the cue placement from frame-meta (M406)
                                 // if `SubParse` attached it; default otherwise (and
                                 // always on the ZST baseline).

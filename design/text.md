@@ -273,6 +273,15 @@ the existing overlay consumes either. The in-band case taps
 container caption track arrives on `Caps::ClosedCaption` instead. The element
 selects one service at construction through `CcSource`, defaulting to CEA-608 CC1.
 
+By default a cue is sent once its caption is erased, with its duration, which is what
+`srtenc`, `matroskamux` and `mp4mux` need. With `open-ended=true` a cue is sent
+whenever the text on screen changes, without a duration, and an empty one when it is
+erased. That covers pop-on, roll-up and paint-on captions alike. A `Gap` follows each
+access unit, so the overlay's PTS merge releases the picture at once. `TextOverlayN`
+keeps text without a duration until the next text arrives, as gst's `textoverlay` does.
+`playbin` sets the property. A CEA-708 caption appears when the last packet of its
+commands is in.
+
 In the `playbin` auto-fan-out it sits on a tee of the parsed video: one tee branch
 decodes for display, the other reframes to access units, so a TS PES does not
 split an SEI NAL, and runs `CcExtract` into the video's `TextOverlayN` text pad.

@@ -440,6 +440,10 @@ impl Cea608 {
         self.disp_start = None;
     }
 
+    fn visible_text(&self) -> Option<(String, CueSettings)> {
+        (!self.disp.is_empty()).then(|| (self.disp.text(), self.disp.settings(self.color)))
+    }
+
     /// Decode one `(cc_data_1, cc_data_2)` pair seen at running time `pts_ns`. The
     /// caller routes only this channel's field to it. Parity bits are stripped;
     /// control codes set the channel context and are interpreted for the selected
@@ -1654,6 +1658,39 @@ enum Decoder {
 pub struct CaptionDecoder {
     source: CcSource,
     decoder: Decoder,
+    open_ended: Option<OpenEndedCues>,
+}
+
+// a cue whenever the text on screen changes, its end unset (equal to its start), and one without text when it is erased
+#[derive(Debug, Default)]
+struct OpenEndedCues {
+    on_screen: Option<(String, CueSettings)>,
+    cues: Vec<Cue>,
+    decoded_through_ns: Option<u64>,
+}
+
+impl OpenEndedCues {
+    fn update(&mut self, visible: Option<(String, CueSettings)>, pts_ns: u64) {
+        self.decoded_through_ns = self.decoded_through_ns.max(Some(pts_ns));
+        // CEA-608 has one pen colour, so a caption being loaded recolours the settings of the one on screen
+        let is_same = match (&visible, &self.on_screen) {
+            (Some((text, new)), Some((shown_text, shown))) => {
+                text == shown_text && new.line == shown.line && new.position == shown.position
+            }
+            (new, shown) => new.is_none() && shown.is_none(),
+        };
+        if is_same {
+            return;
+        }
+        let (text, settings) = visible.clone().unwrap_or_default();
+        self.cues.push(Cue {
+            start_ns: pts_ns,
+            end_ns: pts_ns,
+            text,
+            settings,
+        });
+        self.on_screen = visible;
+    }
 }
 
 impl CaptionDecoder {
@@ -1663,7 +1700,28 @@ impl CaptionDecoder {
             CcSource::Cea608(ch) => Decoder::Cea608(Box::new(Cea608::for_channel(ch))),
             CcSource::Cea708(svc) => Decoder::Cea708(Box::new(Cea708::for_service(svc))),
         };
-        Self { source, decoder }
+        Self {
+            source,
+            decoder,
+            open_ended: None,
+        }
+    }
+
+    pub fn with_open_ended(mut self, open_ended: bool) -> Self {
+        self.open_ended = open_ended.then(OpenEndedCues::default);
+        self
+    }
+
+    pub fn is_open_ended(&self) -> bool {
+        self.open_ended.is_some()
+    }
+
+    pub(crate) fn decoded_through_ns(&self) -> Option<u64> {
+        self.open_ended.as_ref()?.decoded_through_ns
+    }
+
+    pub(crate) fn reset(&mut self) {
+        *self = Self::new(self.source).with_open_ended(self.is_open_ended());
     }
 
     /// The service this driver renders.
@@ -1702,10 +1760,26 @@ impl CaptionDecoder {
                 }
             }
         }
+        if let Some(open_ended) = &mut self.open_ended {
+            let visible = match &mut self.decoder {
+                Decoder::Cea608(dec) => {
+                    dec.out.clear();
+                    dec.visible_text()
+                }
+                Decoder::Cea708(dec) => {
+                    dec.out.clear();
+                    dec.visible_text()
+                }
+            };
+            open_ended.update(visible, pts);
+        }
     }
 
-    /// Drain the cues the decoder has finished.
+    /// Drain the cues the decoder has finished, or the open-ended ones.
     pub fn take_cues(&mut self) -> Vec<Cue> {
+        if let Some(open_ended) = &mut self.open_ended {
+            return core::mem::take(&mut open_ended.cues);
+        }
         match &mut self.decoder {
             Decoder::Cea608(dec) => dec.take_cues(),
             Decoder::Cea708(dec) => dec.take_cues(),

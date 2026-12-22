@@ -31,7 +31,7 @@ use g2g_core::memory::SystemSlice;
 use g2g_core::{
     AsyncElement, Caps, CapsConstraint, CapsSet, ClosedCaptionFormat, ConfigureOutcome,
     ElementMetadata, FrameTiming, G2gError, MemoryDomain, OutputSink, PadTemplate, PadTemplates,
-    PipelinePacket, TextFormat, VideoCodec,
+    PipelinePacket, PropError, PropKind, PropValue, PropertySpec, TextFormat, VideoCodec,
 };
 
 pub use crate::cea::CcSource;
@@ -71,6 +71,15 @@ pub struct CcExtract {
     last_pts: u64,
     sequence: u64,
 }
+
+const CCEXTRACT_PROPS: &[PropertySpec] = &[PropertySpec::new(
+    "open-ended",
+    PropKind::Bool,
+    "send a caption when it appears, without a duration, and an empty one when it is erased, \
+     which an overlay on a live stream needs. A subtitle writer needs the default, one with \
+     its duration once it is erased",
+)
+.with_default("false")];
 
 /// Where a frame's caption triples are mined from, decided by the caps the sink
 /// pad negotiated: the SEI of a coded video stream, or a raw-caption track whose
@@ -115,6 +124,11 @@ impl CcExtract {
             last_pts: 0,
             sequence: 0,
         }
+    }
+
+    pub fn with_open_ended(mut self, open_ended: bool) -> Self {
+        self.decoder = CaptionDecoder::new(self.decoder.source()).with_open_ended(open_ended);
+        self
     }
 
     /// What this element's sink pad takes: the compressed-video codecs whose SEI it
@@ -263,6 +277,23 @@ impl AsyncElement for CcExtract {
         )
     }
 
+    fn properties(&self) -> &'static [PropertySpec] {
+        CCEXTRACT_PROPS
+    }
+
+    fn set_property(&mut self, name: &str, value: PropValue) -> Result<(), PropError> {
+        if name != "open-ended" {
+            return Err(PropError::Unknown);
+        }
+        let open_ended = value.as_bool().ok_or(PropError::Type)?;
+        self.decoder = CaptionDecoder::new(self.decoder.source()).with_open_ended(open_ended);
+        Ok(())
+    }
+
+    fn get_property(&self, name: &str) -> Option<PropValue> {
+        (name == "open-ended").then_some(PropValue::Bool(self.decoder.is_open_ended()))
+    }
+
     fn process<'a>(
         &'a mut self,
         packet: PipelinePacket,
@@ -299,6 +330,7 @@ impl AsyncElement for CcExtract {
                     Vec::new()
                 }
                 PipelinePacket::Flush => {
+                    self.decoder.reset();
                     out.push(PipelinePacket::Flush).await?;
                     Vec::new()
                 }
@@ -313,7 +345,16 @@ impl AsyncElement for CcExtract {
                     Vec::new()
                 }
             };
-            push_cue_frames(out, cues, &mut self.caps_emitted, &mut self.sequence).await
+            push_cue_frames(out, cues, &mut self.caps_emitted, &mut self.sequence).await?;
+            if let Some(pts_ns) = self.decoder.decoded_through_ns() {
+                // the next picture can change the caption, so only this one's time is covered
+                out.push(PipelinePacket::Gap {
+                    pts_ns,
+                    duration_ns: 1,
+                })
+                .await?;
+            }
+            Ok(())
         })
     }
 }

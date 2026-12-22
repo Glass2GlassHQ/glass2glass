@@ -753,7 +753,10 @@ The same PTS merge is also available **at the runner level**: a
 `MultiInputElement` returning `input_pts_ordered() == true` is driven by
 `muxer_arm_pts` instead of the default arrival-order `muxer_arm`. That arm owns an
 `InputAggregator<Frame>` and calls `process(pad, DataFrame(..))` in global PTS
-order (the same collect-and-pick-earliest rule), so an element wanting time-aligned
+order (the same collect-and-pick-earliest rule). An input with nothing queued does not
+hold back frames ahead of the end of its last `Gap`, and of frames with one PTS that of
+the `output_follows_input` pad comes last, so a cue reaches an overlay before the
+picture it starts at. An element wanting time-aligned
 input, a multi-camera grid or PTS-synchronized compositor, gets it without
 hand-rolling its own aggregator. Per-input `Eos` (flush + the merged-EOS
 aggregation) and `CapsChanged` (MX-1 / MX-2 re-solve) are handled exactly as in

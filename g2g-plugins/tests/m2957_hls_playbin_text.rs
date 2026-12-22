@@ -22,7 +22,6 @@ use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
 
 use g2g_core::frame::FrameTiming;
 use g2g_core::runtime::{run_graph, LaunchFactory, Registry, SourceLoop};
@@ -56,8 +55,6 @@ const CUE_NS: u64 = 300_000_000;
 const CUE_INTERVAL_NS: u64 = 500_000_000;
 const CUE_TEXT: &str = "HELLO";
 const LIT_LUMA: u8 = 200;
-// slower than the text branch, so a cue reaches the overlay ahead of pictures it covers
-const SINK_DELAY: Duration = Duration::from_millis(10);
 
 static PICTURES_WITH_TEXT: AtomicUsize = AtomicUsize::new(0);
 static PICTURES: AtomicUsize = AtomicUsize::new(0);
@@ -105,7 +102,6 @@ impl AsyncElement for CountingSink {
                 SOUND_BUFFERS.fetch_add(1, Ordering::Relaxed);
                 return Ok(());
             };
-            tokio::time::sleep(SINK_DELAY).await;
             PICTURES.fetch_add(1, Ordering::Relaxed);
             let luma = &frame.domain.as_system_slice().unwrap()[..luma_bytes];
             if luma.iter().any(|&sample| sample > LIT_LUMA) {

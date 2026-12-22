@@ -2931,7 +2931,8 @@ impl AsyncElement for SubParse {
                     Vec::new()
                 }
             };
-            for cue in cues {
+            // a frame without a duration is text without an end
+            for cue in cues.into_iter().filter(|cue| cue.end_ns > cue.start_ns) {
                 if !self.caps_emitted {
                     out.push(PipelinePacket::CapsChanged(Self::output_caps()))
                         .await?;
