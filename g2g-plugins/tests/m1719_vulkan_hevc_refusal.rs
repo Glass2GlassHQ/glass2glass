@@ -20,7 +20,7 @@ use g2g_core::memory::{MemoryDomain, SystemSlice};
 use g2g_core::runtime::block_on;
 use g2g_core::{Caps, Dim, G2gError, Rate, VideoCodec};
 use g2g_plugins::vulkanvideo::{
-    open_h265_decode_device, parse_h265_sps, VulkanVideoDec, VulkanVideoError,
+    open_h265_decode_device, parse_h265_sps, StreamRefused, VulkanVideoDec, VulkanVideoError,
 };
 
 // tests in this file open the same device, one at a time
@@ -86,7 +86,7 @@ fn twelve_bit_sps_is_refused_with_the_bit_depth_named() {
         rbsp.push(byte);
     }
     match parse_h265_sps(&rbsp) {
-        Err(VulkanVideoError::StreamRefused(reason)) => assert!(
+        Err(StreamRefused(reason)) => assert!(
             reason.contains(REFUSAL_REASON),
             "the refusal names the bit depth: {reason}"
         ),

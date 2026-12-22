@@ -263,8 +263,24 @@ mod h264dpb;
 ))]
 pub mod h264hardwaredec;
 pub mod h264parse;
+#[cfg(any(
+    all(
+        any(target_os = "linux", target_os = "windows"),
+        feature = "vulkan-video"
+    ),
+    all(target_os = "windows", feature = "d3d12-decode")
+))]
+mod h265dpb;
 #[cfg(feature = "std")]
 mod h265greytile;
+#[cfg(any(
+    all(
+        any(target_os = "linux", target_os = "windows"),
+        feature = "vulkan-video"
+    ),
+    all(target_os = "windows", feature = "d3d12-decode")
+))]
+mod h265parametersets;
 pub mod h265parse;
 #[cfg(feature = "std")]
 mod h265tilejoin;
