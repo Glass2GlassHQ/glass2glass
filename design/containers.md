@@ -3184,8 +3184,7 @@ numbers of the old one, and `dashsrc` skips the ones it has played that way
 (`m2907_dash_low_latency_periods`).
 
 On a `.ts` pad each frame of `mpegtsmux` is a chunk, so `availabilityTimeOffset`
-is the segment length less one frame. `dashsrc` pushes such a segment on once it is
-whole. A text track has media only where a cue is, so its segments have no fixed
+is the segment length less one frame. A text track has media only where a cue is, so its segments have no fixed
 length. Each fragment of it becomes a whole segment as it arrives, listed in a
 SegmentTimeline, which players find at the next MPD reload. `mp4mux` sends a cue at
 once when the cue is at least `chunk-duration` long. `availabilityTimeOffset` on the
@@ -3452,8 +3451,7 @@ init and media segments into `fmp4demux`.
 
 A Representation whose `mimeType` subtype is `mp2t` streams into `tsdemux`
 instead, with `MpegTs` caps set from the first MPD fetch
-(`m2852_dashsrc_mpeg_ts`). A Period that changes the container fails, and
-`low-latency` fetches `.ts` segments whole. It plays both `dashsink`'s and
+(`m2852_dashsrc_mpeg_ts`). A Period that changes the container fails. It plays both `dashsink`'s and
 GPAC's MPEG-TS packages.
 
 A Representation addresses its segments by a `SegmentSource`, one of three:
@@ -3558,7 +3556,9 @@ still writing flows at chunk latency instead of segment latency. The split is
 both a declared box size and its pending run by the segment cap, so a hostile
 length fails the fetch instead of buffering on it. Every byte comes out exactly
 once in order, so the demuxer sees the same byte stream a whole-response fetch
-delivers. Byte-range segments and a set `prebuffer-ms`, which owns emission
+delivers. An MPEG-TS segment goes on in runs of whole packets as they arrive, the
+first run once it includes a PES timestamp, which places the segment on the timeline
+(`m2961_dash_low_latency_mpeg_ts_playback`). Byte-range segments and a set `prebuffer-ms`, which owns emission
 order, stay on the whole-response path.
 
 ## Still images

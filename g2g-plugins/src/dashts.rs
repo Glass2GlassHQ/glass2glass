@@ -10,12 +10,13 @@ use g2g_core::FrameTiming;
 
 use crate::fmp4segment::MediaSegment;
 use crate::hlsmultivariantsink::{TsCodecProbe, NO_TS_CODECS, UNNAMED_TS_CODEC};
-use crate::mp4box::SampleEntryInfo;
+use crate::mp4box::{boxes, SampleEntryInfo};
 use crate::mpegts::{
     packet_payload, packet_pid, pes_start_pts, starts_unit, unit_packets, PES_CLOCK_HZ,
     TS_PACKET_LEN,
 };
 use crate::scte35::SPLICE_TOLERANCE_NS;
+use crate::tsdemux::earliest_pts_ns;
 use crate::tssegment::{TsSegment, TsSegmenter};
 
 // ISO/IEC 13818-1 table 2-3 reserves this PID, and ISO/IEC 23009-1 5.10.3.3.5 puts emsg boxes on it
@@ -42,6 +43,65 @@ pub(crate) fn event_message_units(segment: &[u8]) -> Vec<Vec<u8>> {
         }
     }
     units
+}
+
+// the event units of a transport stream segment that arrives in pieces
+#[derive(Debug, Default)]
+pub(crate) struct EventUnitReader {
+    // one unit can span several packets
+    packets: Vec<u8>,
+}
+
+impl EventUnitReader {
+    // the units whose emsg box `media` completes, `media` being whole packets
+    pub(crate) fn completed_by(&mut self, media: &[u8]) -> Vec<Vec<u8>> {
+        let mut completed = Vec::new();
+        for packet in media.as_chunks::<TS_PACKET_LEN>().0 {
+            if packet_pid(packet) != PID_ADAPTIVE_STREAMING {
+                continue;
+            }
+            if starts_unit(packet) {
+                self.packets.clear();
+            }
+            self.packets.extend_from_slice(packet);
+            let unit = event_message_units(&self.packets).pop();
+            if let Some(unit) = unit.filter(|unit| boxes(unit).next().is_some()) {
+                completed.push(unit);
+                self.packets.clear();
+            }
+        }
+        completed
+    }
+}
+
+// cuts a transport stream segment that is still arriving into runs of whole packets
+#[derive(Debug, Default)]
+pub(crate) struct TsChunker {
+    arrived: Vec<u8>,
+    first_timestamp_seen: bool,
+}
+
+impl TsChunker {
+    pub(crate) fn feed(&mut self, bytes: &[u8]) {
+        self.arrived.extend_from_slice(bytes);
+    }
+
+    // the first run goes up to a timestamp, which places the segment on the timeline
+    pub(crate) fn next_chunk(&mut self) -> Option<Vec<u8>> {
+        let whole = self.arrived.len() / TS_PACKET_LEN * TS_PACKET_LEN;
+        if whole == 0 {
+            return None;
+        }
+        if !self.first_timestamp_seen {
+            earliest_pts_ns(&self.arrived[..whole])?;
+            self.first_timestamp_seen = true;
+        }
+        Some(self.arrived.drain(..whole).collect())
+    }
+
+    pub(crate) fn finish(&mut self) -> Option<Vec<u8>> {
+        (!self.arrived.is_empty()).then(|| core::mem::take(&mut self.arrived))
+    }
 }
 
 #[derive(Debug)]

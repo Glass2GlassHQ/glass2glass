@@ -101,7 +101,6 @@ async fn a_ts_representation_plays_back_byte_for_byte() {
     let dir = dash_fixture::work_dir("m2852", "static");
     let package = serve_ts_package(&dir).await;
     assert_eq!(play(DashSrc::new(&package.url)).await.bytes, package.stream);
-    // low-latency splits CMAF chunks only, so the segments still arrive whole
     let low_latency = DashSrc::new(&package.url).with_low_latency();
     assert_eq!(play(low_latency).await.bytes, package.stream);
 }
@@ -117,10 +116,13 @@ async fn a_second_ts_period_starts_at_its_first_pes_timestamp() {
     mpd.periods.push(second);
     std::fs::write(dir.join("dash.mpd"), write_mpd(&mpd).unwrap()).unwrap();
 
-    let received = play(DashSrc::new(&package.url)).await;
-    assert_eq!(received.bytes, package.stream.repeat(2));
-    assert_eq!(received.segments.len(), 1);
-    let segment = &received.segments[0];
-    assert_eq!(segment.base, GOPS as u64 * 1_000_000_000);
-    assert_eq!(segment.start, DECODER_DELAY_NS);
+    let low_latency = DashSrc::new(&package.url).with_low_latency();
+    for source in [DashSrc::new(&package.url), low_latency] {
+        let received = play(source).await;
+        assert_eq!(received.bytes, package.stream.repeat(2));
+        assert_eq!(received.segments.len(), 1);
+        let segment = &received.segments[0];
+        assert_eq!(segment.base, GOPS as u64 * 1_000_000_000);
+        assert_eq!(segment.start, DECODER_DELAY_NS);
+    }
 }

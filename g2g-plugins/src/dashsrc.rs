@@ -91,7 +91,7 @@ use crate::dashtiles::{
     state_absent_tiles, BaseSegment, Selection, SelectionId, TileMode, TileView,
     VisibleRegionController,
 };
-use crate::dashts::event_message_units;
+use crate::dashts::{EventUnitReader, TsChunker};
 use crate::fetch::{
     body_read_err, byte_frame, get_bytes_retrying, get_range_bytes_retrying, get_response_retrying,
     get_text, get_text_retrying, is_file_url, is_origin_failure, resolve_url, FetchRetry,
@@ -311,41 +311,96 @@ async fn push_cues(
     Ok(())
 }
 
-/// Consume a segment response chunk by chunk, pushing each complete CMAF
-/// chunk (`styp` / `moof`+`mdat`) downstream as it arrives instead of waiting for
+enum SegmentChunker {
+    Cmaf(CmafChunker),
+    MpegTs(TsChunker),
+}
+
+impl SegmentChunker {
+    fn feed(&mut self, bytes: &[u8]) -> Result<(), G2gError> {
+        match self {
+            Self::Cmaf(chunker) => chunker.feed(bytes),
+            Self::MpegTs(chunker) => {
+                chunker.feed(bytes);
+                Ok(())
+            }
+        }
+    }
+
+    fn next_chunk(&mut self) -> Result<Option<Vec<u8>>, G2gError> {
+        match self {
+            Self::Cmaf(chunker) => chunker.next_chunk(),
+            Self::MpegTs(chunker) => Ok(chunker.next_chunk()),
+        }
+    }
+
+    fn finish(&mut self) -> Option<Vec<u8>> {
+        match self {
+            Self::Cmaf(chunker) => chunker.finish(),
+            Self::MpegTs(chunker) => chunker.finish(),
+        }
+    }
+}
+
+struct SegmentRequest<'a> {
+    client: &'a reqwest::Client,
+    url: &'a str,
+    retry: FetchRetry,
+}
+
+struct AheadOfChunk {
+    segment: Option<Segment>,
+    cues: Vec<SpliceCue>,
+}
+
+/// Consume a segment response as it arrives, pushing each complete CMAF
+/// chunk (`styp` / `moof`+`mdat`), or each run of whole transport stream packets,
+/// downstream instead of waiting for
 /// the whole body, which is what a low-latency packager writing an open segment
 /// serves. Returns the total body length (what the ABR estimator measures). The
 /// frames pushed concatenate to exactly the response body, so the demuxer sees
 /// the same byte stream the whole-response path hands it.
 async fn stream_segment_chunks(
-    client: &reqwest::Client,
-    url: &str,
+    request: SegmentRequest<'_>,
     out: &mut dyn OutputSink,
     sequence: &mut u64,
     licenses: &mut Option<LicenseClient>,
-    retry: FetchRetry,
-    mut cues_ahead_of: impl FnMut(&[u8]) -> Vec<SpliceCue>,
+    mut chunker: SegmentChunker,
+    mut ahead_of: impl FnMut(&[u8]) -> AheadOfChunk,
 ) -> Result<usize, G2gError> {
+    let SegmentRequest { client, url, retry } = request;
     let mut resp = get_response_retrying(client, url, MAX_SEGMENT_BYTES, retry).await?;
-    let mut chunker = CmafChunker::new(MAX_SEGMENT_BYTES);
     let mut total = 0usize;
-    while let Some(bytes) = resp.chunk().await.map_err(|e| body_read_err(url, e))? {
-        total = total.saturating_add(bytes.len());
-        chunker.feed(&bytes)?;
-        while let Some(chunk) = chunker.next_chunk()? {
+    let mut body_ended = false;
+    while !body_ended {
+        match resp.chunk().await.map_err(|e| body_read_err(url, e))? {
+            Some(bytes) => {
+                total = total.saturating_add(bytes.len());
+                chunker.feed(&bytes)?;
+            }
+            None => body_ended = true,
+        }
+        loop {
+            // A response that ends mid-chunk (or carries no `mdat` at all) still forwards
+            // its bytes: the demuxer, not the fetch loop, judges the box structure.
+            let chunk = match chunker.next_chunk()? {
+                Some(chunk) => chunk,
+                None if body_ended => match chunker.finish() {
+                    Some(tail) => tail,
+                    None => break,
+                },
+                None => break,
+            };
             fetch_named_keys(client, licenses, &chunk).await;
-            push_cues(cues_ahead_of(&chunk), out, *sequence).await?;
+            let ahead = ahead_of(&chunk);
+            if let Some(segment) = ahead.segment {
+                out.push(PipelinePacket::Segment(segment)).await?;
+            }
+            push_cues(ahead.cues, out, *sequence).await?;
             out.push(PipelinePacket::DataFrame(byte_frame(chunk, *sequence)))
                 .await?;
             *sequence += 1;
         }
-    }
-    // A response that ends mid-chunk (or carries no `mdat` at all) still forwards
-    // its bytes: the demuxer, not the fetch loop, judges the box structure.
-    if let Some(tail) = chunker.finish() {
-        out.push(PipelinePacket::DataFrame(byte_frame(tail, *sequence)))
-            .await?;
-        *sequence += 1;
     }
     Ok(total)
 }
@@ -532,7 +587,9 @@ impl DashSrc {
     /// low-latency packager is still writing plays from its first chunk instead of
     /// its last. The byte stream downstream is unchanged, only its timing.
     ///
-    /// Ignored for MPEG-TS segments, for a byte-range segment (single-file `SegmentList` / `SegmentBase`,
+    /// An MPEG-TS segment goes on in runs of whole packets.
+    ///
+    /// Ignored for a byte-range segment (single-file `SegmentList` / `SegmentBase`,
     /// where a server may answer a `Range` with the whole resource) and while
     /// `prebuffer-ms` is set (prebuffering deliberately trades latency for
     /// robustness and owns emission order), and for an H.265 tile set, whose
@@ -1190,6 +1247,7 @@ impl SourceLoop for DashSrc {
                                         timeline.set_rate(rate);
                                     }
                                 }
+                                let mut event_units = EventUnitReader::default();
                                 let mut cues_ahead_of = |media: &[u8]| {
                                     if !sends_events {
                                         return Vec::new();
@@ -1200,7 +1258,7 @@ impl SourceLoop for DashSrc {
                                         place,
                                     );
                                     if mpeg_ts {
-                                        for unit in event_message_units(media) {
+                                        for unit in event_units.completed_by(media) {
                                             cues.extend(
                                                 splice_events.inband_cues(&*self, &unit, place),
                                             );
@@ -1214,7 +1272,6 @@ impl SourceLoop for DashSrc {
                                 };
                                 let pushed_in_chunks = tiles.is_none()
                                     && self.low_latency
-                                    && !mpeg_ts
                                     && self.prebuffer_ms == 0
                                     && seg.byte_range.is_none()
                                     && !is_file_url(&url);
@@ -1246,25 +1303,44 @@ impl SourceLoop for DashSrc {
                                         window.admit(media, duration_ns);
                                         Ok(len)
                                     } else if pushed_in_chunks {
-                                        // no bytes yet, so the media time is taken as the Period-relative time past what the edit list skips
                                         let skipped_ns =
                                             init_timeline.map_or(0, |track| track.media_start_ns());
-                                        if let Some(segment) = timeline.segment_ahead(
-                                            &*self,
-                                            presentation_start_ns,
-                                            core::mem::take(&mut boundary_pending),
-                                            || Some(period_time_ns.saturating_add(skipped_ns)),
-                                        ) {
-                                            out.push(PipelinePacket::Segment(segment)).await?;
-                                        }
+                                        let chunker = if mpeg_ts {
+                                            SegmentChunker::MpegTs(TsChunker::default())
+                                        } else {
+                                            SegmentChunker::Cmaf(CmafChunker::new(
+                                                MAX_SEGMENT_BYTES,
+                                            ))
+                                        };
+                                        let ahead_of = |chunk: &[u8]| AheadOfChunk {
+                                            segment: timeline.segment_ahead(
+                                                &*self,
+                                                presentation_start_ns,
+                                                core::mem::take(&mut boundary_pending),
+                                                || {
+                                                    if mpeg_ts {
+                                                        return crate::tsdemux::earliest_pts_ns(
+                                                            chunk,
+                                                        )
+                                                        .map(past_period_start);
+                                                    }
+                                                    // the media time is the Period-relative time past what the edit list skips
+                                                    Some(period_time_ns.saturating_add(skipped_ns))
+                                                },
+                                            ),
+                                            cues: cues_ahead_of(chunk),
+                                        };
                                         stream_segment_chunks(
-                                            &client,
-                                            &url,
+                                            SegmentRequest {
+                                                client: &client,
+                                                url: &url,
+                                                retry,
+                                            },
                                             out,
                                             &mut sequence,
                                             &mut licenses,
-                                            retry,
-                                            cues_ahead_of,
+                                            chunker,
+                                            ahead_of,
                                         )
                                         .await
                                     } else {
@@ -1668,7 +1744,7 @@ static DASHSRC_PROPS: &[PropertySpec] = &[
     PropertySpec::new(
         "low-latency",
         PropKind::Bool,
-        "consume a CMAF segment chunk by chunk as the packager writes it, MPEG-TS segments arrive whole",
+        "push a segment on while the packager still writes it, by CMAF chunk or by MPEG-TS packets",
     )
     .with_default("false"),
     PropertySpec::new(
