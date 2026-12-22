@@ -128,6 +128,7 @@ impl FfmpegAudioDec {
                     | AudioFormat::Ac3
                     | AudioFormat::Eac3
                     | AudioFormat::Dts
+                    | AudioFormat::Wavpack
                     | AudioFormat::Flac
                     | AudioFormat::Alac
             ),
@@ -167,6 +168,7 @@ impl FfmpegAudioDec {
             AudioFormat::Ac3 => Id::AC3,
             AudioFormat::Eac3 => Id::EAC3,
             AudioFormat::Dts => Id::DTS,
+            AudioFormat::Wavpack => Id::WAVPACK,
             AudioFormat::Flac => Id::FLAC,
             AudioFormat::Alac => Id::ALAC,
             _ => Id::AAC,
@@ -481,7 +483,9 @@ impl AsyncElement for FfmpegAudioDec {
                             AudioFormat::Eac3 => split_frames(buf, |rest| {
                                 crate::audioframe::eac3_access_unit(rest).map(|unit| unit.len)
                             }),
-                            AudioFormat::Alac | AudioFormat::Dts => alloc::vec![buf],
+                            AudioFormat::Alac | AudioFormat::Dts | AudioFormat::Wavpack => {
+                                alloc::vec![buf]
+                            }
                             _ if self.loas => split_frames(buf, crate::aacparse::loas_frame_len),
                             _ if self.lead_config.is_some() => alloc::vec![buf],
                             _ => split_frames(buf, crate::aacparse::adts_frame_len),
@@ -547,6 +551,7 @@ impl PadTemplates for FfmpegAudioDec {
             AudioFormat::Flac,
             AudioFormat::Alac,
             AudioFormat::Dts,
+            AudioFormat::Wavpack,
         ]
         .map(crate::typefind::elementary_audio_caps);
         Vec::from([

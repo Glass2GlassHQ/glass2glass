@@ -50,6 +50,7 @@ use crate::id3::ID3V2_HEADER_LEN;
 use crate::mpegts::{sniff_packet_stride, SYNC_BYTE, TS_PACKET_LEN};
 use crate::nalparse::NalCodec;
 use crate::stillframe::{JP2_SIGNATURE, JPEG_2000_CODESTREAM_SIGNATURE};
+use crate::wavpackparse::WavpackHeader;
 
 /// MPEG-TS packet stride; the sync byte recurs at this interval.
 /// EBML magic (Matroska / WebM): the leading bytes of the EBML header element.
@@ -144,6 +145,9 @@ pub fn sniff_caps(header: &[u8]) -> Option<Caps> {
         .unwrap_or_default();
     if behind_id3v2.starts_with(b"fLaC") {
         return Some(elementary_audio_caps(AudioFormat::Flac));
+    }
+    if WavpackHeader::parse(header).is_some() {
+        return Some(elementary_audio_caps(AudioFormat::Wavpack));
     }
     if header.starts_with(AMR_NB_MAGIC) {
         return Some(elementary_audio_caps(AudioFormat::Tagged(AMR_NB_TAG)));

@@ -511,6 +511,7 @@ fn audio_format_to_u8(f: AudioFormat) -> u8 {
         AudioFormat::Eac3 => 20,
         AudioFormat::Ac4 => 21,
         AudioFormat::Dts => 24,
+        AudioFormat::Wavpack => 25,
     }
 }
 fn audio_format_from_u8(v: u8) -> Result<AudioFormat, WireError> {
@@ -537,6 +538,7 @@ fn audio_format_from_u8(v: u8) -> Result<AudioFormat, WireError> {
         20 => AudioFormat::Eac3,
         21 => AudioFormat::Ac4,
         24 => AudioFormat::Dts,
+        25 => AudioFormat::Wavpack,
         _ => return Err(WireError::BadTag),
     })
 }
@@ -2079,6 +2081,7 @@ mod tests {
             AudioFormat::Alac,
             AudioFormat::MpeghMhas,
             AudioFormat::Dts,
+            AudioFormat::Wavpack,
             AudioFormat::MpeghRaw,
             AudioFormat::Eac3,
             AudioFormat::Ac4,

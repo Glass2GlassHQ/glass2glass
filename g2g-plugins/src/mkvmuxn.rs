@@ -434,6 +434,7 @@ impl MkvMuxN {
             AudioFormat::Ac3 => MkvCodec::Ac3,
             AudioFormat::Eac3 => MkvCodec::Eac3,
             AudioFormat::Dts => MkvCodec::Dts,
+            AudioFormat::Wavpack => MkvCodec::Wavpack,
             AudioFormat::Alaw | AudioFormat::Mulaw | AudioFormat::ImaAdpcm => {
                 MkvCodec::AcmAudio(format)
             }
@@ -697,6 +698,8 @@ impl MkvMuxN {
                             })?;
                             wave_format.to_bytes(Some(&extension))
                         }
+                        Some(MkvCodec::Wavpack) => crate::wavpackparse::matroska_codec_private(au)
+                            .ok_or_else(not_a_wavpack_frame)?,
                         _ => Vec::new(),
                     };
                     self.inits[input] = Some(TrackInit::Audio(AudioTrackInit {
@@ -723,11 +726,11 @@ impl MkvMuxN {
     /// header or is stored raw behind its config; Opus packets are stored raw.
     /// Audio frames are always sync samples. A text cue is framed in the track's
     /// `S_TEXT/*` syntax.
-    fn sample_for(&mut self, input: usize, au: &[u8]) -> (Vec<u8>, bool) {
+    fn sample_for(&mut self, input: usize, au: &[u8]) -> Result<(Vec<u8>, bool), G2gError> {
         if let Some(config) = self.aac_config(input) {
-            return (muxer_access_unit(config, au).to_vec(), true);
+            return Ok((muxer_access_unit(config, au).to_vec(), true));
         }
-        match self.kinds[input] {
+        Ok(match self.kinds[input] {
             Some(PadKind::Video(VideoCodec::ProRes { .. })) => {
                 (prores_frame_without_header(au).to_vec(), true)
             }
@@ -742,8 +745,16 @@ impl MkvMuxN {
                 true,
             ),
             Some(PadKind::SubPicture(format)) => (subpicture_block(format, au), true),
+            Some(PadKind::Audio {
+                format: AudioFormat::Wavpack,
+                ..
+            }) => {
+                let block =
+                    crate::wavpackparse::matroska_block(au).ok_or_else(not_a_wavpack_frame)?;
+                (block, true)
+            }
             _ => (au.to_vec(), true),
-        }
+        })
     }
 
     /// Take an in-band config blob as the pad's `CodecPrivate`. `true` when the
@@ -778,7 +789,7 @@ impl MkvMuxN {
             .domain
             .require_system_slice(g2g_core::log::short_type_name::<Self>())?;
         let pts_ns = frame.timing.pts_ns;
-        let (sample, is_key) = self.sample_for(input, slice);
+        let (sample, is_key) = self.sample_for(input, slice)?;
         let track = self.track_index(input);
         // a frame running past the segment stop or carrying an end discard is written short, which the muxer turns into DiscardPadding
         let end_trim_ns = self
@@ -806,6 +817,14 @@ impl MkvMuxN {
         .await?;
         Ok(())
     }
+}
+
+fn not_a_wavpack_frame() -> G2gError {
+    refused_input_because(
+        short_type_name::<MkvMuxN>(),
+        &crate::typefind::elementary_audio_caps(AudioFormat::Wavpack),
+        "a buffer is not one whole WavPack frame, which wavpackparse makes",
+    )
 }
 
 /// The muxer track config (spec + `CodecPrivate`) for a captured init: the avcC /

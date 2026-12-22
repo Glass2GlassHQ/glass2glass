@@ -300,7 +300,7 @@ use crate::{opusdec::OpusDec, opusenc::OpusEnc};
 /// video to one picture (a transport stream's PES packets need not align to
 /// pictures); FLAC frame-aligns via `flacparse` (a bare `.flac` byte
 /// stream carries no frame lengths), and MPEG audio, AAC and AC-3 frame-align via
-/// `mpegaudioparse` / `aacparse` / `ac3parse` / `dcaparse` (one self-syncing
+/// `mpegaudioparse` / `aacparse` / `ac3parse` / `dcaparse` / `wavpackparse` (one self-syncing
 /// frame per packet); other audio decodes directly. JPEG, PNG and JPEG 2000 frame
 /// into whole images via `jpegparse` / `pngparse` / `jpeg2000parse`, which the still-image
 /// decoders need: they take one complete image per buffer.
@@ -354,6 +354,10 @@ fn decode_parser_provider(input: &Caps) -> Option<&'static str> {
             format: AudioFormat::Dts,
             ..
         } => Some("dcaparse"),
+        Caps::Audio {
+            format: AudioFormat::Wavpack,
+            ..
+        } => Some("wavpackparse"),
         Caps::Audio {
             format: AudioFormat::Tagged(tag),
             ..
@@ -1624,6 +1628,10 @@ pub fn default_registry() -> Registry {
         "dcaparse",
         || Box::new(crate::dcaparse::DcaParse::new()),
     ));
+    reg.register_launch(LaunchFactory::of::<crate::wavpackparse::WavpackParse>(
+        "wavpackparse",
+        || Box::new(crate::wavpackparse::WavpackParse::new()),
+    ));
     reg.register_launch(LaunchFactory::of::<AmrParse>("amrparse", || {
         Box::new(AmrParse::new())
     }));
@@ -2556,6 +2564,10 @@ fn register_autoplug_candidates(reg: &mut Registry) {
         "dcaparse",
         |_| Box::new(crate::dcaparse::DcaParse::new()),
     ));
+    reg.register(ElementFactory::of::<crate::wavpackparse::WavpackParse>(
+        "wavpackparse",
+        |_| Box::new(crate::wavpackparse::WavpackParse::new()),
+    ));
     reg.register(ElementFactory::of::<AmrParse>("amrparse", |_| {
         Box::new(AmrParse::new())
     }));
@@ -3454,6 +3466,8 @@ fn register_aliases(reg: &mut Registry) {
         "avdec_flac",
         "dtsdec",
         "avdec_dca",
+        "wavpackdec",
+        "avdec_wavpack",
     ] {
         reg.register_alias(name, &["ffmpegaudiodec"]);
     }

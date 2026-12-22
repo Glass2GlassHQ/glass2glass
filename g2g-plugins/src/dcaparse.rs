@@ -164,13 +164,13 @@ impl SyncFrameHeader for DcaHeader {
 }
 
 impl AudioFrameHeader for DcaHeader {
-    fn caps(&self) -> Caps {
-        Caps::Audio {
+    fn caps(&self) -> Result<Caps, &'static str> {
+        Ok(Caps::Audio {
             format: AudioFormat::Dts,
             channels: self.channels,
             sample_rate: self.sample_rate,
             channel_layout: ChannelLayout::UNSPECIFIED,
-        }
+        })
     }
 
     fn sample_rate(&self) -> u32 {

@@ -10,7 +10,7 @@ use g2g_core::frame::Frame;
 use g2g_core::log::Target;
 use g2g_core::runtime::SeekController;
 use g2g_core::time::ticks_to_ns;
-use g2g_core::{g2g_warn, Caps, FrameTiming, G2gError, OutputSink, PipelinePacket};
+use g2g_core::{g2g_error, g2g_warn, Caps, FrameTiming, G2gError, OutputSink, PipelinePacket};
 
 use crate::audioframe::{locate_frame, Located, SyncFrameHeader};
 use crate::compressed_audio_passthrough::{push_admitted, OVERLAP_PREROLL_FRAMES};
@@ -18,7 +18,8 @@ use crate::demuxseek::DemuxSeek;
 use crate::frame_clock::FrameClock;
 
 pub(crate) trait AudioFrameHeader: SyncFrameHeader {
-    fn caps(&self) -> Caps;
+    // the error is why nothing here handles the stream
+    fn caps(&self) -> Result<Caps, &'static str>;
     fn sample_rate(&self) -> u32;
     // per channel, 0 for a frame that has metadata and no audio
     fn samples(&self) -> u64;
@@ -127,7 +128,7 @@ impl<H: AudioFrameHeader> SyncFrameParser<H> {
             let start_offset = self.buf_offset;
             let data = self.consume(len);
             if header.samples() > 0 {
-                self.emit(data, &header, start_offset, out).await?;
+                self.emit(element, data, &header, start_offset, out).await?;
             }
         }
     }
@@ -139,12 +140,16 @@ impl<H: AudioFrameHeader> SyncFrameParser<H> {
 
     async fn emit(
         &mut self,
+        element: &'static str,
         data: Vec<u8>,
         header: &H,
         start_offset: u64,
         out: &mut dyn OutputSink,
     ) -> Result<(), G2gError> {
-        let caps = header.caps();
+        let caps = header.caps().map_err(|reason| {
+            g2g_error!(Target::category(element), "{reason}");
+            G2gError::CapsMismatch
+        })?;
         if self.last_caps.as_ref() != Some(&caps) {
             out.push(PipelinePacket::CapsChanged(caps.clone())).await?;
             self.last_caps = Some(caps);

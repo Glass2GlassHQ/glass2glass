@@ -701,7 +701,8 @@ An application seeks a pipeline built from a launch string through
 `Mp4Src` and `Bytes` for `FileSrc`. A transform or a multi-output demux reports
 `seek_route()`: `Buffered` when it serves a time seek from the whole stream it holds,
 `UpstreamBytes` when it byte-seeks the source that feeds it (the byte-stream
-demuxers, and the audio parsers `flacparse`, `mpegaudioparse`, `aacparse` and `ac3parse`,
+demuxers, and the audio parsers `flacparse`, `mpegaudioparse`, `aacparse`, `ac3parse`,
+`dcaparse` and `wavpackparse`,
 which rescan a bare file from its start and restart their sample count there), and
 `ByteRelay` when it passes the byte stream on with a leading tag cut off (`id3demux`).
 `attach_seek` looks through relays to the byte source, and the byte positions a demuxer

@@ -143,6 +143,8 @@ static GST_MAP: &[(&str, GstEquivalent)] = &[
     ("avdec_flac", GstEquivalent::Renamed("ffmpegaudiodec")),
     ("dtsdec", GstEquivalent::Renamed("ffmpegaudiodec")),
     ("avdec_dca", GstEquivalent::Renamed("ffmpegaudiodec")),
+    ("wavpackdec", GstEquivalent::Renamed("ffmpegaudiodec")),
+    ("avdec_wavpack", GstEquivalent::Renamed("ffmpegaudiodec")),
     ("theoradec", GstEquivalent::Unsupported(
         "no Theora decoder; `oggdemux` reads the container but only its Opus / Vorbis / \
          FLAC audio decodes, so transcode Theora video to VP9 (`vpxenc`) or AV1 first",

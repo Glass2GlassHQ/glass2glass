@@ -75,6 +75,7 @@ pub mod aacparse;
 pub mod ac3parse;
 pub mod dcaparse;
 mod syncframeparser;
+pub mod wavpackparse;
 // AMR storage files split into frames for the libavcodec AMR decoders
 pub mod adpcm;
 #[cfg(feature = "std")]

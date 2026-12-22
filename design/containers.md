@@ -117,6 +117,17 @@ dependent substream only within one packet. The caps count the channels of the
 first independent substream and the speakers its dependent substreams' `chanmap`
 adds, so a 7.1 Blu-ray stream, whose core is an AC-3 syncframe, is 8 channels.
 
+`dcaparse` and `wavpackparse` share `SyncFrameParser`, which is that search plus the
+sample count clock, caps and byte seek. A DTS frame is the core in any of its four
+word formats (16 or 14 bits, either byte order) and each DTS-HD extension substream
+behind it, at the core's rate and channel count, as gst's `dcaparse` cuts it. A
+WavPack frame is every block up to the one flagged last, so a 5.1 frame is four
+blocks. A block without samples, such as the MD5 block `wavpack -m` adds, is dropped.
+A WavPack header is trusted alone, since an APE tag often follows the last frame.
+`matroskamux` stores DTS frames as they are, and WavPack under `A_WAVPACK4` without
+the block header fields the track implies, which `matroskademux` rebuilds with a
+zero position and total length, as ffmpeg does.
+
 `amrparse` splits an AMR-NB or AMR-WB storage file (`#!AMR\n` or `#!AMR-WB\n`)
 into frames sized by each frame's TOC byte, carried as the `samr` / `sawb`
 `AudioFormat::Tagged` caps an MP4 track has. It sends an MP4 sample entry ahead

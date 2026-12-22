@@ -448,14 +448,15 @@ unless it says otherwise.
   on Linux, `webpenc`, `speexenc`, `wavpackenc`, `gsmenc`, `amrnbenc`
   / `voamrwbenc`, `sbcenc`, `lc3enc`, `ldacenc` (Bluetooth codecs pair with
   `a2dpsink` / `avdtpsink` / `avdtpsrc`).
-- **Audio decoders:** `speexdec`, `wavpackdec`, `gsmdec`, `amrnbdec` / `amrwbdec`,
+- **Audio decoders:** `speexdec`, `gsmdec`, `amrnbdec` / `amrwbdec`,
   `sbcdec`, `lc3dec`, `musepackdec`, `sfdec`, `gmedec` / `openmptdec` / `modplug`,
   `dvdlpcmdec`, `dsdconvert`, `sirendec` / `isacdec`.
-- **Audio parsers:** `dcaparse`, `sbcparse`, `wavpackparse`,
-  `vorbisparse`, `theoraparse`, `icydemux` (SHOUTcast metadata in `httpsrc`).
-- **Audio filters:** `audiointerleave`, `audiolatency`, `rganalysis`,
-  `bs2b`, `freeverb`, `pitch` / `bpmdetect`,
+- **Audio parsers:** `sbcparse`, `vorbisparse`, `theoraparse`, `icydemux` (SHOUTcast metadata in `httpsrc`).
+- **Audio filters:** `audiointerleave`, `audiolatency`, `bs2b`, `freeverb`, `pitch` / `bpmdetect`,
   `spanplc`, `accurip`, `chromaprint`.
+- **DTS:** in `tsdemux`, `mpegtsmux` and `mpegpsdemux`, and as `audio/x-dts` from an
+  MP4 `dtsc` track or a WAV file with format tag 0x2001.
+- **WavPack:** DSD audio in `wavpackparse`, and `.wvc` correction files.
 - **ReplayGain:** `rgvolume` takes the gain from the tags a demuxer or parser
   read, with no `tags` property set by hand. Tags reach the application on the
   bus and no element downstream.

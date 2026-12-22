@@ -248,6 +248,8 @@ pub enum MkvCodec {
     Eac3,
     // `A_DTS`, with or without a profile suffix such as `/LOSSLESS`
     Dts,
+    // `A_WAVPACK4`, its `CodecPrivate` the WavPack version and its blocks without most header fields
+    Wavpack,
 }
 
 impl MkvCodec {
@@ -291,6 +293,8 @@ impl MkvCodec {
             MkvCodec::Eac3
         } else if id.starts_with(b"A_DTS") {
             MkvCodec::Dts
+        } else if id == b"A_WAVPACK4" {
+            MkvCodec::Wavpack
         } else if id == b"A_FLAC" {
             MkvCodec::Flac
         } else if id == b"A_MPEG/L2" {
@@ -338,6 +342,7 @@ impl MkvCodec {
             MkvCodec::Ac3 => b"A_AC3",
             MkvCodec::Eac3 => b"A_EAC3",
             MkvCodec::Dts => b"A_DTS",
+            MkvCodec::Wavpack => b"A_WAVPACK4",
             MkvCodec::Flac => b"A_FLAC",
             MkvCodec::Mp2 => b"A_MPEG/L2",
             MkvCodec::Mp3 => b"A_MPEG/L3",
@@ -396,6 +401,7 @@ impl MkvCodec {
             | MkvCodec::Ac3
             | MkvCodec::Eac3
             | MkvCodec::Dts
+            | MkvCodec::Wavpack
             | MkvCodec::Flac
             | MkvCodec::Vorbis
             | MkvCodec::Pcm { .. }

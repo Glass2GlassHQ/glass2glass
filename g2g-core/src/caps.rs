@@ -1091,6 +1091,7 @@ fn audio_gst_media_type(f: AudioFormat) -> (String, Option<&'static str>) {
         AudioFormat::MpeghMhas => ("audio/x-mpeg-h,stream-format=mhas", None),
         AudioFormat::MpeghRaw => ("audio/x-mpeg-h,stream-format=raw", None),
         AudioFormat::Dts => ("audio/x-dts", None),
+        AudioFormat::Wavpack => ("audio/x-wavpack", None),
         // Named in `PCM_FORMATS`, but still listed so a format added to the enum
         // has to be given a media type here rather than falling into a wildcard.
         AudioFormat::PcmS16Le
@@ -3515,6 +3516,8 @@ pub enum AudioFormat {
     Ac4,
     // DTS Coherent Acoustics (GStreamer `audio/x-dts`, Matroska `A_DTS`), self-syncing frames with any DTS-HD extension behind the core
     Dts,
+    // WavPack (GStreamer `audio/x-wavpack`, Matroska `A_WAVPACK4`), each frame the blocks of every channel with their 32-byte headers
+    Wavpack,
 }
 
 impl AudioFormat {
@@ -3542,6 +3545,7 @@ impl AudioFormat {
             | AudioFormat::Eac3
             | AudioFormat::Ac4
             | AudioFormat::Dts
+            | AudioFormat::Wavpack
             | AudioFormat::Tagged(_) => None,
         }
     }

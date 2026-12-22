@@ -466,6 +466,9 @@ pub(crate) trait SyncFrameHeader: Sized {
     /// Bytes of header [`SyncFrameHeader::parse`] reads.
     const HEADER_LEN: usize;
 
+    // false for a header long enough to be trusted without another behind its frame
+    const NEEDS_NEXT_HEADER: bool = true;
+
     /// Decode the header at the start of `buf`, or `None` when `buf` does not
     /// open on a usable one.
     fn parse(buf: &[u8]) -> Option<Self>;
@@ -553,6 +556,7 @@ pub(crate) fn locate_frame<H: SyncFrameHeader>(buf: &[u8], eos: bool) -> Located
         }
         let after = &buf[end..];
         let confirmed = match H::parse(after) {
+            _ if !H::NEEDS_NEXT_HEADER => true,
             Some(next) => header.confirms_sync(&next),
             None if after.starts_with(&ID3V2_MAGIC) && after.len() < ID3V2_HEADER_LEN => {
                 if !eos {
