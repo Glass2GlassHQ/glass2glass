@@ -724,7 +724,7 @@ mod tests {
                 mode: TileMode::from_nick(mode).unwrap(),
             };
             let period = &mpd.periods[0];
-            let base = period.adaptation_set(None).unwrap();
+            let base = period.adaptation_set(None, "").unwrap();
             let SelectionId(ids) = Selection::of(period, base, max_bandwidth, view)
                 .unwrap()
                 .id();

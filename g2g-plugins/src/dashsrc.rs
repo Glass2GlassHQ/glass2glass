@@ -931,7 +931,7 @@ impl SourceLoop for DashSrc {
                 };
                 // the events go out once when one source plays the video and another the audio
                 let sends_events = period
-                    .adaptation_set(None)
+                    .adaptation_set(None, &self.audio_language)
                     .is_some_and(|lead| core::ptr::eq(lead, set));
                 let selection = Selection::of(period, set, sel_cap(&estimator), self.tile_view())
                     .ok_or(G2gError::CapsMismatch)?;
