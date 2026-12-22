@@ -258,8 +258,7 @@ impl RepresentationState {
 
 // one push of the muxer, added to the open segment
 #[derive(Debug, Clone, Copy)]
-struct MediaChunk<'a> {
-    bytes: &'a [u8],
+struct MediaChunk {
     end_ticks: u64,
     duration_ticks: u64,
 }
@@ -1793,7 +1792,6 @@ impl DashSink {
             };
             if let Some(start_ticks) = segmenter.open_start_ticks() {
                 let chunk = MediaChunk {
-                    bytes: run,
                     end_ticks: start_ticks.saturating_add(open_ticks),
                     duration_ticks: chunk_ticks,
                 };
@@ -1818,7 +1816,7 @@ impl DashSink {
             self.close_segment(index, segment)?;
         }
         match route_chunk {
-            Some(chunk) => self.send_route_chunk(index, chunk),
+            Some(chunk) => self.send_route_chunk(index, run, chunk),
             None => Ok(()),
         }
     }
@@ -1865,6 +1863,7 @@ impl DashSink {
     fn send_route_chunk(
         &mut self,
         index: RepresentationIndex,
+        bytes: &[u8],
         chunk: MediaChunk,
     ) -> Result<(), G2gError> {
         self.name_route_components()?;
@@ -1877,7 +1876,7 @@ impl DashSink {
             crate::routesender::RouteSegment {
                 name: state.track.segment_name(state.next_number),
                 number: state.next_number,
-                bytes: chunk.bytes,
+                bytes,
                 start_ns: ticks_to_ns(start_ticks, timescale),
                 duration_ns: ticks_to_ns(chunk.duration_ticks, timescale),
             },
@@ -1888,6 +1887,7 @@ impl DashSink {
     fn send_route_chunk(
         &mut self,
         _index: RepresentationIndex,
+        _bytes: &[u8],
         _chunk: MediaChunk,
     ) -> Result<(), G2gError> {
         Err(G2gError::NotConfigured)
