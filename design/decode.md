@@ -51,7 +51,11 @@ previous picture's last bytes while some PES still open on a picture by chance.
 `cfg(target_os = "windows")`) wraps `CLSID_MSH264DecoderMFT` via `windows-rs` in
 an MTA COM apartment. Input `Caps::CompressedVideo { codec: H264, .. }`, rejected
 at `intercept_caps` otherwise. Output `Caps::RawVideo { format: Nv12, .. }` in
-`MemoryDomain::System`, a CPU copy out of the MFT output buffer.
+`MemoryDomain::System`, a CPU copy out of the MFT output buffer. The MFT outputs the
+coded picture, 1088 rows for 1080p, and the copy takes the part its media type names
+as the display aperture. A stream cropped at its left or top edge is refused, because
+the MFT leaves the far edge of such a picture unwritten. The H.265 decoder of the
+Store's HEVC Video Extensions is found with `MFTEnumEx`.
 `PipelinePacket::Flush` forwards `MFT_MESSAGE_COMMAND_FLUSH` downstream, and EOS
 sends `MFT_MESSAGE_COMMAND_DRAIN` to flush the B-frame reorder buffer before
 emitting `Eos`. The type is `!Send` by default because of COM, and

@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 //! Windows H.264 / H.265 decode element wrapping a Media Foundation decoder
-//! MFT (`CLSID_MSH264DecoderMFT` or `CLSID_MSH265DecoderMFT`, an
+//! MFT (`CLSID_MSH264DecoderMFT`, or the HEVC decoder `MFTEnumEx` finds, an
 //! `IMFTransform`). Codec is selected with [`MfDecode::with_codec`]; the
 //! default is H.264.
 //!
@@ -15,7 +15,7 @@
 //!
 //! The same pipeline carries H.265/HEVC when constructed with
 //! `with_codec(VideoCodec::H265)`. The MS HEVC decoder MFT ships as the
-//! Store "HEVC Video Extensions" on many SKUs, so its `CoCreateInstance` can
+//! Store "HEVC Video Extensions" on many SKUs, so opening it can
 //! fail with `REGDB_E_CLASSNOTREG` when absent; that surfaces as a loud
 //! `Hardware` error at `configure_pipeline` rather than a silent fallback.
 //!
@@ -27,6 +27,10 @@
 //! reported `MF_MT_DEFAULT_STRIDE` exceeds the width (hardware MFTs align rows
 //! up; the MS software decoder packs tightly). `pack_nv12` strips that
 //! padding so downstream always sees tightly-packed NV12.
+//!
+//! Crop: the MFT outputs whole macroblocks or coding blocks, and the picture the
+//! stream shows is `MF_MT_MINIMUM_DISPLAY_APERTURE` of them. `pack_nv12` copies
+//! that part only.
 
 use core::future::Future;
 use core::pin::Pin;
@@ -36,11 +40,13 @@ use alloc::vec::Vec;
 
 use windows::Win32::Foundation::REGDB_E_CLASSNOTREG;
 use windows::Win32::Media::MediaFoundation::{
-    CLSID_MSH264DecoderMFT, CLSID_MSH265DecoderMFT, IMFTransform, MFCreateMediaType,
-    MFMediaType_Video, MFShutdown, MFStartup, MFVideoFormat_H264, MFVideoFormat_HEVC,
-    MFVideoFormat_NV12, MFSTARTUP_FULL, MFT_MESSAGE_COMMAND_FLUSH,
-    MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM, MF_MT_DEFAULT_STRIDE,
-    MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_VERSION,
+    CLSID_MSH264DecoderMFT, IMFMediaType, IMFTransform, MFCreateMediaType, MFMediaType_Video,
+    MFShutdown, MFStartup, MFVideoArea, MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12,
+    MFSTARTUP_FULL, MFT_CATEGORY_VIDEO_DECODER, MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT,
+    MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
+    MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_REGISTER_TYPE_INFO, MF_E_ATTRIBUTENOTFOUND,
+    MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_MINIMUM_DISPLAY_APERTURE,
+    MF_MT_SUBTYPE, MF_VERSION,
 };
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
@@ -49,7 +55,7 @@ use windows::Win32::System::Com::{
 use crate::heldpictures::HeldPictures;
 use crate::inputstamp::{InputStamp, PendingInputStamps};
 use crate::mfcommon::{
-    feed_sample, make_input_sample, mf_err, mf_ticks_to_ns, ns_to_mf_ticks,
+    enumerate_transforms, feed_sample, make_input_sample, mf_err, mf_ticks_to_ns, ns_to_mf_ticks,
     output_provides_samples, pack_u32_pair, process_output, read_sample_bytes, sample_time_ns,
     send_drain_command, unpack_u32_pair, OutputPull,
 };
@@ -68,20 +74,26 @@ use g2g_core::{
 #[derive(Debug)]
 struct DecoderState {
     transform: IMFTransform,
-    width: u32,
-    height: u32,
+    layout: Nv12Layout,
     out_size: u32,
-    /// Row pitch in bytes of the MFT's NV12 output (`MF_MT_DEFAULT_STRIDE`),
-    /// `>= width`. The MS software decoder packs tightly (`stride == width`),
-    /// but a DXVA / hardware MFT aligns rows up, so the contiguous output
-    /// buffer carries per-row padding that must be stripped before the packed
-    /// NV12 the downstream sinks expect.
-    stride: u32,
     /// True when the MFT allocates its own output samples
     /// (`MFT_OUTPUT_STREAM_PROVIDES_SAMPLES`): `ProcessOutput` is then called
     /// with a null sample and the MFT fills it. Otherwise a system-memory
     /// output sample is pre-allocated.
     provides_samples: bool,
+}
+
+/// Where the shown picture is in the MFT's NV12 output buffer.
+#[derive(Debug, Clone, Copy)]
+struct Nv12Layout {
+    /// Row pitch in bytes (`MF_MT_DEFAULT_STRIDE`), at least the coded width.
+    /// The MS software decoder packs tightly, but a DXVA / hardware MFT aligns
+    /// rows up, so the contiguous output buffer carries per-row padding.
+    stride: u32,
+    /// Luma rows ahead of the chroma plane.
+    coded_height: u32,
+    width: u32,
+    height: u32,
 }
 
 /// One decoded picture, packed system NV12, plus its geometry and timestamp.
@@ -242,18 +254,11 @@ impl MfDecode {
             OutputPull::StreamChange => return Ok(OutputStep::StreamChange),
         };
         let pts_ns = sample_time_ns(&sample);
-        let nv12 = read_sample_bytes(&sample, |src| {
-            pack_nv12(
-                src,
-                st.width as usize,
-                st.height as usize,
-                st.stride as usize,
-            )
-        })??;
+        let nv12 = read_sample_bytes(&sample, |src| pack_nv12(src, &st.layout))??;
         Ok(OutputStep::Frame(DecodedPicture {
             nv12,
-            width: st.width,
-            height: st.height,
+            width: st.layout.width,
+            height: st.layout.height,
             pts_ns,
         }))
     }
@@ -262,12 +267,9 @@ impl MfDecode {
     /// cached geometry / output buffer size from it.
     fn renegotiate(&mut self) -> Result<(), G2gError> {
         let st = self.state.as_mut().ok_or(G2gError::NotConfigured)?;
-        let (w, h, stride) = set_nv12_output(&st.transform)?;
-        st.out_size = output_buffer_size(&st.transform, w, h)?;
+        st.layout = set_nv12_output(&st.transform)?;
+        st.out_size = output_buffer_size(&st.transform, &st.layout)?;
         st.provides_samples = output_provides_samples(&st.transform)?;
-        st.width = w;
-        st.height = h;
-        st.stride = stride;
         Ok(())
     }
 }
@@ -554,34 +556,48 @@ impl Drop for MfDecode {
     }
 }
 
-/// Decoder MFT CLSID and input media subtype for a codec. Only H.264 and H.265
-/// map to a Media Foundation decoder; any other codec is rejected loud.
-fn decoder_ids(codec: VideoCodec) -> Result<(windows::core::GUID, windows::core::GUID), G2gError> {
+fn input_subtype(codec: VideoCodec) -> Result<windows::core::GUID, G2gError> {
     match codec {
-        VideoCodec::H264 => Ok((CLSID_MSH264DecoderMFT, MFVideoFormat_H264)),
-        VideoCodec::H265 => Ok((CLSID_MSH265DecoderMFT, MFVideoFormat_HEVC)),
+        VideoCodec::H264 => Ok(MFVideoFormat_H264),
+        VideoCodec::H265 => Ok(MFVideoFormat_HEVC),
         _ => Err(G2gError::CapsMismatch),
     }
+}
+
+fn create_h265_decoder() -> Result<IMFTransform, G2gError> {
+    let input = MFT_REGISTER_TYPE_INFO {
+        guidMajorType: MFMediaType_Video,
+        guidSubtype: MFVideoFormat_HEVC,
+    };
+    // the Store's HEVC Video Extensions register no class CoCreateInstance finds
+    let decoders = enumerate_transforms(
+        MFT_CATEGORY_VIDEO_DECODER,
+        MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER,
+        Some(&input),
+        None,
+    )?;
+    let Some(decoder) = decoders.first() else {
+        g2g_core::g2g_error!(
+            g2g_core::log::Target::category(g2g_core::log::short_type_name::<MfDecode>()),
+            "no HEVC decoder is installed, install the HEVC Video Extensions from the Microsoft Store"
+        );
+        return Err(mf_err(REGDB_E_CLASSNOTREG.into()));
+    };
+    // SAFETY: COM object creation on the owning thread.
+    unsafe { decoder.ActivateObject() }.map_err(mf_err)
 }
 
 /// Create the decoder MFT, set the bitstream input type and an NV12 output
 /// type, and put it into streaming mode.
 fn init_decoder(codec: VideoCodec, width: u32, height: u32) -> Result<DecoderState, G2gError> {
-    let (clsid, subtype) = decoder_ids(codec)?;
-    // SAFETY: COM object creation on the owning thread.
-    let transform: IMFTransform = unsafe {
-        CoCreateInstance(&clsid, None, CLSCTX_INPROC_SERVER)
-    }
-    .map_err(|error| {
-        // windows ships the HEVC decoder MFT only with the Store's HEVC Video Extensions
-        if codec == VideoCodec::H265 && error.code() == REGDB_E_CLASSNOTREG {
-            g2g_core::g2g_error!(
-                g2g_core::log::Target::category(g2g_core::log::short_type_name::<MfDecode>()),
-                "no HEVC decoder is installed, install the HEVC Video Extensions from the Microsoft Store"
-            );
-        }
-        mf_err(error)
-    })?;
+    let subtype = input_subtype(codec)?;
+    let transform = if codec == VideoCodec::H265 {
+        create_h265_decoder()?
+    } else {
+        // SAFETY: COM object creation on the owning thread.
+        unsafe { CoCreateInstance(&CLSID_MSH264DecoderMFT, None, CLSCTX_INPROC_SERVER) }
+            .map_err(mf_err)?
+    };
 
     // SAFETY: media-type configuration on the owning thread; all arguments are
     // valid for the duration of each call.
@@ -599,8 +615,8 @@ fn init_decoder(codec: VideoCodec, width: u32, height: u32) -> Result<DecoderSta
         transform.SetInputType(0, &input, 0).map_err(mf_err)?;
     }
 
-    let (w, h, stride) = set_nv12_output(&transform)?;
-    let out_size = output_buffer_size(&transform, w, h)?;
+    let layout = set_nv12_output(&transform)?;
+    let out_size = output_buffer_size(&transform, &layout)?;
     let provides_samples = output_provides_samples(&transform)?;
 
     // SAFETY: streaming-mode messages on the owning thread.
@@ -615,19 +631,42 @@ fn init_decoder(codec: VideoCodec, width: u32, height: u32) -> Result<DecoderSta
 
     Ok(DecoderState {
         transform,
-        width: w,
-        height: h,
+        layout,
         out_size,
-        stride,
         provides_samples,
     })
 }
 
-/// Select the first NV12 output type the MFT offers and return its geometry
-/// and row stride. The stride (`MF_MT_DEFAULT_STRIDE`) is the source row pitch
-/// for the de-pad in [`pack_nv12`]; it is floored at `width` so a missing or
-/// bottom-up attribute degrades to the tightly-packed assumption.
-fn set_nv12_output(transform: &IMFTransform) -> Result<(u32, u32, u32), G2gError> {
+// the size of the picture the stream shows, `coded` when the type names no aperture
+fn displayed_size(media_type: &IMFMediaType, coded: (u32, u32)) -> Result<(u32, u32), G2gError> {
+    let mut area = [0u8; core::mem::size_of::<MFVideoArea>()];
+    // SAFETY: reading an optional attribute into a buffer of its exact size.
+    let read = unsafe { media_type.GetBlob(&MF_MT_MINIMUM_DISPLAY_APERTURE, &mut area, None) };
+    match read {
+        Ok(()) => {}
+        Err(error) if error.code() == MF_E_ATTRIBUTENOTFOUND => return Ok(coded),
+        Err(error) => return Err(mf_err(error)),
+    }
+    // SAFETY: `MFVideoArea` is plain integers, and the blob has its size.
+    let area: MFVideoArea = unsafe { core::ptr::read_unaligned(area.as_ptr().cast()) };
+    if (area.OffsetX.value, area.OffsetY.value) != (0, 0) {
+        // the MFT writes as many samples as the aperture has, but from the coded picture's top left corner
+        g2g_core::g2g_error!(
+            g2g_core::log::Target::category(g2g_core::log::short_type_name::<MfDecode>()),
+            "Media Foundation cannot decode a picture cropped at its left or top edge"
+        );
+        return Err(G2gError::CapsMismatch);
+    }
+    let length = |length: i32, coded: u32| u32::try_from(length).ok().filter(|&l| l <= coded);
+    length(area.Area.cx, coded.0)
+        .zip(length(area.Area.cy, coded.1))
+        .ok_or(G2gError::Hardware(HardwareError::Other))
+}
+
+/// Select the first NV12 output type the MFT offers and return where its
+/// pictures are. The stride (`MF_MT_DEFAULT_STRIDE`) is floored at the width, so
+/// a missing or bottom-up attribute degrades to the tightly-packed assumption.
+fn set_nv12_output(transform: &IMFTransform) -> Result<Nv12Layout, G2gError> {
     let mut i = 0u32;
     loop {
         // SAFETY: type enumeration on the owning thread.
@@ -646,7 +685,13 @@ fn set_nv12_output(transform: &IMFTransform) -> Result<(u32, u32, u32), G2gError
                     // Absent on the packed software path; present (>= width)
                     // when a hardware MFT aligns rows up.
                     let stride = unsafe { t.GetUINT32(&MF_MT_DEFAULT_STRIDE) }.unwrap_or(0);
-                    return Ok((w, h, stride.max(w)));
+                    let (width, height) = displayed_size(&t, (w, h))?;
+                    return Ok(Nv12Layout {
+                        stride: stride.max(w),
+                        coded_height: h,
+                        width,
+                        height,
+                    });
                 }
                 i += 1;
             }
@@ -659,39 +704,40 @@ fn set_nv12_output(transform: &IMFTransform) -> Result<(u32, u32, u32), G2gError
 /// Output buffer bytes to allocate per `ProcessOutput`: the MFT's reported
 /// size, floored at a tightly-packed NV12 frame so a zero/early estimate
 /// never under-allocates.
-fn output_buffer_size(transform: &IMFTransform, w: u32, h: u32) -> Result<u32, G2gError> {
+fn output_buffer_size(transform: &IMFTransform, layout: &Nv12Layout) -> Result<u32, G2gError> {
     // SAFETY: stream-info query on the owning thread.
     let info = unsafe { transform.GetOutputStreamInfo(0) }.map_err(mf_err)?;
     let nv12 = RawVideoFormat::Nv12
-        .unpadded_frame_bytes(w, h)
+        .unpadded_frame_bytes(layout.stride, layout.coded_height)
         .map_or(u32::MAX, |bytes| u32::try_from(bytes).unwrap_or(u32::MAX));
     Ok(info.cbSize.max(nv12))
 }
 
-/// De-pad a strided NV12 source buffer into a tightly-packed
-/// `width * height * 3 / 2` buffer: the Y plane is `height` rows and the
-/// interleaved UV plane `height / 2` rows, each `width` bytes wide read from a
-/// `stride`-byte source pitch. When `stride == width` this is a single
-/// contiguous copy. Rows beyond what the source actually holds are skipped
-/// (left zero) rather than panicking, so a short buffer fails safe.
-fn pack_nv12(
-    src: &[u8],
-    width: usize,
-    height: usize,
-    stride: usize,
-) -> Result<Box<[u8]>, G2gError> {
+/// Copy the shown picture of a strided NV12 source buffer into a
+/// tightly-packed `width * height * 3 / 2` buffer: the Y rows, then the
+/// half-height interleaved UV rows, which start after `coded_height` luma rows.
+/// Rows beyond what the source actually holds are skipped (left zero) rather
+/// than panicking, so a short buffer fails safe.
+fn pack_nv12(src: &[u8], layout: &Nv12Layout) -> Result<Box<[u8]>, G2gError> {
+    let [stride, coded_height, width, height] = [
+        layout.stride,
+        layout.coded_height,
+        layout.width,
+        layout.height,
+    ]
+    .map(|size| size as usize);
     if width == 0 || height == 0 || stride < width {
         return Err(G2gError::Hardware(HardwareError::Other));
     }
-    let rows = height + height / 2; // Y plane + half-height interleaved UV
-    let mut dst = alloc::vec![0u8; width * rows].into_boxed_slice();
-    for row in 0..rows {
-        let src_start = row * stride;
-        let dst_start = row * width;
-        let Some(src_row) = src.get(src_start..src_start + width) else {
+    let chroma_rows = coded_height..coded_height + height / 2;
+    let mut dst = alloc::vec![0u8; width * (height + height / 2)].into_boxed_slice();
+    let destinations = dst.chunks_exact_mut(width);
+    for (row, destination) in (0..height).chain(chroma_rows).zip(destinations) {
+        let start = row * stride;
+        let Some(source) = src.get(start..start + width) else {
             break; // source shorter than advertised; leave the rest zeroed
         };
-        dst[dst_start..dst_start + width].copy_from_slice(src_row);
+        destination.copy_from_slice(source);
     }
     Ok(dst)
 }
@@ -829,16 +875,10 @@ mod tests {
     }
 
     #[test]
-    fn decoder_ids_map_supported_codecs() {
-        assert_eq!(
-            decoder_ids(VideoCodec::H264).unwrap(),
-            (CLSID_MSH264DecoderMFT, MFVideoFormat_H264)
-        );
-        assert_eq!(
-            decoder_ids(VideoCodec::H265).unwrap(),
-            (CLSID_MSH265DecoderMFT, MFVideoFormat_HEVC)
-        );
-        assert_eq!(decoder_ids(VideoCodec::Av1), Err(G2gError::CapsMismatch));
+    fn input_subtypes_map_supported_codecs() {
+        assert_eq!(input_subtype(VideoCodec::H264), Ok(MFVideoFormat_H264));
+        assert_eq!(input_subtype(VideoCodec::H265), Ok(MFVideoFormat_HEVC));
+        assert_eq!(input_subtype(VideoCodec::Av1), Err(G2gError::CapsMismatch));
     }
 
     #[test]
@@ -872,12 +912,40 @@ mod tests {
         assert!(f(&h264).is_empty());
     }
 
+    fn uncropped(width: u32, height: u32, stride: u32) -> Nv12Layout {
+        Nv12Layout {
+            stride,
+            coded_height: height,
+            width,
+            height,
+        }
+    }
+
+    #[test]
+    fn pack_nv12_leaves_out_the_padding_of_both_planes() {
+        const STRIDE: u8 = 6;
+        let layout = Nv12Layout {
+            stride: STRIDE.into(),
+            coded_height: 4,
+            width: 4,
+            height: 2,
+        };
+        // four luma rows and two chroma rows
+        let src: Vec<u8> = (0..STRIDE * 6).collect();
+        let out = pack_nv12(&src, &layout).unwrap();
+        let expected: Vec<u8> = [0, 1, 4]
+            .into_iter()
+            .flat_map(|row| row * STRIDE..row * STRIDE + 4)
+            .collect();
+        assert_eq!(&out[..], &expected[..]);
+    }
+
     #[test]
     fn pack_nv12_packed_source_is_identity() {
         // stride == width: a 4x2 NV12 frame (Y=8 bytes, UV=4 bytes) copies
         // through unchanged.
         let src: Vec<u8> = (0..12).collect();
-        let out = pack_nv12(&src, 4, 2, 4).unwrap();
+        let out = pack_nv12(&src, &uncropped(4, 2, 4)).unwrap();
         assert_eq!(&out[..], &src[..]);
         assert_eq!(out.len(), 4 * 2 * 3 / 2);
     }
@@ -898,7 +966,7 @@ mod tests {
             src.push(0xFF); // pad
             src.push(0xFF); // pad
         }
-        let out = pack_nv12(&src, width, height, stride).unwrap();
+        let out = pack_nv12(&src, &uncropped(width as u32, height as u32, stride)).unwrap();
         let expected: Vec<u8> = vec![
             0, 1, 2, 3, // Y row 0
             10, 11, 12, 13, // Y row 1
@@ -911,8 +979,8 @@ mod tests {
     #[test]
     fn pack_nv12_rejects_bad_geometry() {
         // stride < width is impossible NV12; zero dims have no pixels.
-        assert!(pack_nv12(&[0; 16], 8, 2, 4).is_err());
-        assert!(pack_nv12(&[0; 16], 0, 2, 4).is_err());
+        assert!(pack_nv12(&[0; 16], &uncropped(8, 2, 4)).is_err());
+        assert!(pack_nv12(&[0; 16], &uncropped(0, 2, 4)).is_err());
     }
 
     #[test]
@@ -920,7 +988,7 @@ mod tests {
         // A source shorter than advertised leaves the missing tail zeroed
         // rather than panicking. 4x2 needs 3 rows; supply only the first.
         let src: Vec<u8> = vec![1, 2, 3, 4];
-        let out = pack_nv12(&src, 4, 2, 4).unwrap();
+        let out = pack_nv12(&src, &uncropped(4, 2, 4)).unwrap();
         assert_eq!(&out[0..4], &[1, 2, 3, 4]);
         assert_eq!(&out[4..], &[0; 8]); // remaining rows zeroed
     }

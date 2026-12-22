@@ -50,7 +50,7 @@ use windows::Win32::Media::MediaFoundation::{
     IMFActivate, IMFDXGIDeviceManager, IMFMediaEventGenerator, IMFSample, IMFTransform,
     METransformDrainComplete, METransformHaveOutput, METransformNeedInput,
     MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer, MFCreateMediaType, MFCreateSample,
-    MFMediaType_Video, MFShutdown, MFStartup, MFTEnumEx, MFVideoFormat_H264, MFVideoFormat_HEVC,
+    MFMediaType_Video, MFShutdown, MFStartup, MFVideoFormat_H264, MFVideoFormat_HEVC,
     MFVideoFormat_NV12, MFVideoInterlace_Progressive, MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS,
     MFSTARTUP_FULL, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_ASYNCMFT, MFT_ENUM_FLAG_HARDWARE,
     MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_COMMAND_DRAIN,
@@ -62,8 +62,7 @@ use windows::Win32::Media::MediaFoundation::{
     MF_SA_D3D11_AWARE, MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION,
 };
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER,
-    COINIT_MULTITHREADED,
+    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
 };
 use windows::Win32::System::Variant::{VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_UI4};
 
@@ -74,7 +73,7 @@ use crate::annexb::au_is_keyframe;
 use crate::d3d11texture::{texture_objects, texture_proposal};
 use crate::inputstamp::{InputStamp, PendingInputStamps};
 use crate::mfcommon::{
-    feed_sample, make_input_sample, mf_err, mf_ticks_to_ns, ns_to_mf_ticks,
+    enumerate_transforms, feed_sample, make_input_sample, mf_err, mf_ticks_to_ns, ns_to_mf_ticks,
     output_provides_samples, pack_u32_pair, process_output, read_sample_bytes, sample_time_ns,
     send_drain_command, OutputPull,
 };
@@ -1056,44 +1055,13 @@ fn enumerate_encoder(
         | MFT_ENUM_FLAG_HARDWARE
         | MFT_ENUM_FLAG_SORTANDFILTER;
 
-    let mut activates: *mut Option<IMFActivate> = core::ptr::null_mut();
-    let mut count = 0u32;
-    // SAFETY: MFTEnumEx allocates a CoTaskMem array of `count` activation
-    // objects, freed below. We pass our output type-info and no input
-    // constraint.
-    unsafe {
-        MFTEnumEx(
-            MFT_CATEGORY_VIDEO_ENCODER,
-            flags,
-            None,
-            Some(&out_info),
-            &mut activates,
-            &mut count,
-        )
-        .map_err(mf_err)?;
-    }
-
-    let mut chosen: Option<Result<(IMFTransform, bool), G2gError>> = None;
-    // SAFETY: `activates` points to `count` initialised `Option<IMFActivate>`
-    // entries when count > 0. We take ownership of each entry (releasing the
-    // COM ref on drop), activating the first one.
-    unsafe {
-        for i in 0..count as usize {
-            let entry = core::ptr::read(activates.add(i));
-            if let Some(activate) = entry {
-                if chosen.is_none() {
-                    let is_async = activate.GetUINT32(&MF_TRANSFORM_ASYNC).unwrap_or(0) != 0;
-                    chosen = Some(activate_encoder(&activate, is_async));
-                }
-                // `activate` drops here, releasing the enumerated ref.
-            }
-        }
-        if !activates.is_null() {
-            CoTaskMemFree(Some(activates.cast()));
-        }
-    }
-
-    chosen.unwrap_or(Err(G2gError::Hardware(HardwareError::Other)))
+    let encoders = enumerate_transforms(MFT_CATEGORY_VIDEO_ENCODER, flags, None, Some(&out_info))?;
+    let encoder = encoders
+        .first()
+        .ok_or(G2gError::Hardware(HardwareError::Other))?;
+    // SAFETY: attribute read on the owning thread.
+    let is_async = unsafe { encoder.GetUINT32(&MF_TRANSFORM_ASYNC) }.unwrap_or(0) != 0;
+    activate_encoder(encoder, is_async)
 }
 
 /// Activate one enumerated encoder, unlocking it first when asynchronous so the

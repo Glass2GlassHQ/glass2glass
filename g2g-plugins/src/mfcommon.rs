@@ -5,6 +5,13 @@
 #[cfg(any(feature = "mf-decode", feature = "mf-encode", feature = "mf-aac"))]
 use core::mem::ManuallyDrop;
 
+#[cfg(any(feature = "mf-decode", feature = "mf-encode"))]
+use alloc::vec::Vec;
+
+#[cfg(any(feature = "mf-decode", feature = "mf-encode"))]
+use windows::Win32::Media::MediaFoundation::{
+    IMFActivate, MFTEnumEx, MFT_ENUM_FLAG, MFT_REGISTER_TYPE_INFO,
+};
 #[cfg(any(feature = "mf-decode", feature = "mf-encode", feature = "mf-aac"))]
 use windows::Win32::Media::MediaFoundation::{
     IMFSample, IMFTransform, MFCreateMemoryBuffer, MFCreateSample, MFT_MESSAGE_COMMAND_DRAIN,
@@ -13,6 +20,8 @@ use windows::Win32::Media::MediaFoundation::{
 };
 #[cfg(feature = "mf-video-src")]
 use windows::Win32::Media::MediaFoundation::{MFShutdown, MFStartup, MFSTARTUP_FULL, MF_VERSION};
+#[cfg(any(feature = "mf-decode", feature = "mf-encode"))]
+use windows::Win32::System::Com::CoTaskMemFree;
 #[cfg(feature = "mf-video-src")]
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 
@@ -73,6 +82,36 @@ pub(crate) fn with_media_foundation<R>(
         let _ = MFShutdown();
         CoUninitialize();
         result
+    }
+}
+
+// preferred ones first when `flags` sorts them
+#[cfg(any(feature = "mf-decode", feature = "mf-encode"))]
+pub(crate) fn enumerate_transforms(
+    category: windows::core::GUID,
+    flags: MFT_ENUM_FLAG,
+    input: Option<&MFT_REGISTER_TYPE_INFO>,
+    output: Option<&MFT_REGISTER_TYPE_INFO>,
+) -> Result<Vec<IMFActivate>, G2gError> {
+    let mut activates: *mut Option<IMFActivate> = core::ptr::null_mut();
+    let mut count = 0u32;
+    // SAFETY: MFTEnumEx allocates a CoTaskMem array of `count` activation
+    // objects. Each is moved out once, and the array is freed after.
+    unsafe {
+        MFTEnumEx(
+            category,
+            flags,
+            input.map(core::ptr::from_ref),
+            output.map(core::ptr::from_ref),
+            &mut activates,
+            &mut count,
+        )
+        .map_err(mf_err)?;
+        let transforms = (0..count as usize)
+            .filter_map(|index| core::ptr::read(activates.add(index)))
+            .collect();
+        CoTaskMemFree(Some(activates.cast()));
+        Ok(transforms)
     }
 }
 
