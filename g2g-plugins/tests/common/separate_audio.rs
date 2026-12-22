@@ -9,6 +9,7 @@ use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::Mutex;
+use std::time::Duration;
 
 use g2g_core::frame::FrameTiming;
 use g2g_core::runtime::LaunchFactory;
@@ -37,13 +38,14 @@ pub(crate) struct FirstFrame {
     pub(crate) pts_ns: u64,
 }
 
-static FIRST_FRAMES: Mutex<BTreeMap<&str, FirstFrame>> = Mutex::new(BTreeMap::new());
+static FIRST_FRAMES: Mutex<BTreeMap<&str, Vec<FirstFrame>>> = Mutex::new(BTreeMap::new());
 
-// records the first video or audio frame inside its segment
+// records the first video or audio frame inside its segment, and again each time that frame comes back
 #[derive(Default)]
-struct FirstFrameClock {
+pub(crate) struct FirstFrameClock {
     kind: &'static str,
     segment: Segment,
+    first_pts_ns: Option<u64>,
 }
 
 impl AsyncElement for FirstFrameClock {
@@ -75,10 +77,13 @@ impl AsyncElement for FirstFrameClock {
             PipelinePacket::DataFrame(frame) => {
                 let pts_ns = frame.timing.pts_ns;
                 if let Some(running_ns) = self.segment.to_running_time(pts_ns) {
-                    let mut first = FIRST_FRAMES.lock().unwrap();
-                    first
-                        .entry(self.kind)
-                        .or_insert(FirstFrame { running_ns, pts_ns });
+                    if *self.first_pts_ns.get_or_insert(pts_ns) == pts_ns {
+                        let mut first = FIRST_FRAMES.lock().unwrap();
+                        first
+                            .entry(self.kind)
+                            .or_default()
+                            .push(FirstFrame { running_ns, pts_ns });
+                    }
                 }
             }
             _ => {}
@@ -187,9 +192,42 @@ pub(crate) async fn late_video_tracks() -> [Track; 2] {
     [video, audio]
 }
 
+static ONE_RUN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+// the first frame of each kind in each of its lives, from a `run` that never ends, once `kinds` have had `lives`
+pub(crate) async fn first_frames_of_lives(
+    kinds: &[&str],
+    lives: usize,
+    run: impl Future<Output = ()>,
+) -> BTreeMap<&'static str, Vec<FirstFrame>> {
+    const RUN_BOUND: Duration = Duration::from_secs(20);
+    const POLL_INTERVAL: Duration = Duration::from_millis(20);
+    let _one_run = ONE_RUN.lock().await;
+    FIRST_FRAMES.lock().unwrap().clear();
+    let all_lived = async {
+        while kinds.iter().any(|kind| {
+            let first = FIRST_FRAMES.lock().unwrap();
+            first.get(kind).map_or(0, Vec::len) < lives
+        }) {
+            tokio::time::sleep(POLL_INTERVAL).await;
+        }
+    };
+    tokio::time::timeout(RUN_BOUND, async {
+        tokio::select! {
+            () = run => panic!("the run ended"),
+            () = all_lived => {}
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        let first = FIRST_FRAMES.lock().unwrap().clone();
+        panic!("{first:?}")
+    });
+    FIRST_FRAMES.lock().unwrap().clone()
+}
+
 // the first frame of each kind that `line`, with {sink} for each sink, presents
 pub(crate) async fn first_frames(line: &str) -> BTreeMap<&'static str, FirstFrame> {
-    static ONE_RUN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _one_run = ONE_RUN.lock().await;
     let mut registry = registry();
     registry.register_launch(LaunchFactory::new(CLOCK_SINK, Vec::new(), || {
@@ -199,21 +237,28 @@ pub(crate) async fn first_frames(line: &str) -> BTreeMap<&'static str, FirstFram
     try_run(&registry, &line.replace("{sink}", CLOCK_SINK))
         .await
         .unwrap();
-    FIRST_FRAMES.lock().unwrap().clone()
+    let first = FIRST_FRAMES.lock().unwrap();
+    first
+        .iter()
+        .map(|(kind, lives)| (*kind, lives[0]))
+        .collect()
 }
 
 // `line` presents its first frames as far apart as `tracks` has them
 pub(crate) async fn assert_runs_in_time(line: &str, tracks: &[Track; 2]) {
+    assert_in_time(&first_frames(line).await, tracks);
+}
+
+pub(crate) fn assert_in_time(first: &BTreeMap<&str, FirstFrame>, tracks: &[Track; 2]) {
     let [first_video_ns, first_audio_ns] = tracks.each_ref().map(|track| {
         let times = track.frames.iter().map(|(_, timing)| timing.pts_ns);
         times.min().unwrap()
     });
     let packaged_lateness_ns = first_video_ns - first_audio_ns;
-    let first = first_frames(line).await;
     let [video_ns, audio_ns] = ["video", "audio"].map(|kind| first[kind].running_ns);
     assert!(
         video_ns > audio_ns && (video_ns - audio_ns).abs_diff(packaged_lateness_ns) <= TOLERANCE_NS,
-        "{line}: {first:?}, packaged {packaged_lateness_ns}"
+        "{first:?}, packaged {packaged_lateness_ns}"
     );
 }
 

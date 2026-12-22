@@ -305,6 +305,23 @@ fn build_audio_stub(_: &Caps) -> Box<dyn DynAsyncElement> {
 /// video and audio decoders, the dummy generators and their pacer, the audio
 /// tail, the switch, and a counting sink under each automatic-sink name.
 pub(crate) fn registry(container: StubContainer) -> Registry {
+    let mut reg = registry_without_sinks(container);
+    reg.register_launch(LaunchFactory::of::<CountingSink>("autovideosink", || {
+        Box::new(CountingSink {
+            accepts: source_caps(dummy_video()),
+            frames: &VIDEO_FRAMES,
+        })
+    }));
+    reg.register_launch(LaunchFactory::of::<CountingSink>("autoaudiosink", || {
+        Box::new(CountingSink {
+            accepts: source_caps(dummy_audio()),
+            frames: &AUDIO_FRAMES,
+        })
+    }));
+    reg
+}
+
+pub(crate) fn registry_without_sinks(container: StubContainer) -> Registry {
     let stubs = CONTAINER.get_or_init(|| container.clone());
     assert_eq!(
         (&stubs.bytes, &stubs.video, &stubs.audio),
@@ -315,6 +332,7 @@ pub(crate) fn registry(container: StubContainer) -> Registry {
     let mut reg = Registry::new();
     reg.register_uri_fanout(container.fanout);
     reg.register_restart_source(g2g_plugins::fallbacksrc::restart_source);
+    reg.register_restart_fanout_source(g2g_plugins::fallbacksrc::restart_fanout_source);
     reg.register_uri(g2g_plugins::uridecodebin::file_handler());
     reg.register(ElementFactory::new(
         "demuxstub",
@@ -365,18 +383,6 @@ pub(crate) fn registry(container: StubContainer) -> Registry {
     );
     reg.register_muxer(MuxerFactory::new("fallbackswitch", |inputs| {
         Box::new(g2g_plugins::fallbackswitch::FallbackSwitch::new(inputs))
-    }));
-    reg.register_launch(LaunchFactory::of::<CountingSink>("autovideosink", || {
-        Box::new(CountingSink {
-            accepts: source_caps(dummy_video()),
-            frames: &VIDEO_FRAMES,
-        })
-    }));
-    reg.register_launch(LaunchFactory::of::<CountingSink>("autoaudiosink", || {
-        Box::new(CountingSink {
-            accepts: source_caps(dummy_audio()),
-            frames: &AUDIO_FRAMES,
-        })
     }));
     reg
 }

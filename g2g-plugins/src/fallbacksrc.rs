@@ -586,6 +586,13 @@ struct LifeSink<'o> {
     /// Whether the packet in the caller's slot has already been shifted, so a
     /// re-poll under backpressure never shifts twice.
     shifted: bool,
+    waiting_for_room: Vec<bool>,
+}
+
+impl LifeSink<'_> {
+    fn is_waiting(&self) -> bool {
+        self.waiting_for_room.contains(&true)
+    }
 }
 
 impl MultiOutputSink for LifeSink<'_> {
@@ -621,14 +628,20 @@ impl MultiOutputSink for LifeSink<'_> {
         if result.is_ready() {
             self.activity.set(Activity {
                 last: Instant::now(),
-                pushing: false,
+                pushing: self.is_waiting(),
             });
         }
         result
     }
 
     fn poll_port_ready(&mut self, cx: &mut Context<'_>, port: usize) -> Poll<Result<(), G2gError>> {
-        self.out.poll_port_ready(cx, port)
+        let ready = self.out.poll_port_ready(cx, port);
+        self.waiting_for_room[port] = ready.is_pending();
+        self.activity.set(Activity {
+            pushing: self.is_waiting(),
+            ..self.activity.get()
+        });
+        ready
     }
 
     fn port_count(&self) -> usize {
@@ -711,6 +724,7 @@ impl MultiOutputSource for RestartFanoutSrc {
                                 max_end: state.offset,
                                 frames: 0,
                                 shifted: false,
+                                waiting_for_room: alloc::vec![false; self.ports.len()],
                             };
                             let outcome = select2(
                                 source.run(&mut adapter),

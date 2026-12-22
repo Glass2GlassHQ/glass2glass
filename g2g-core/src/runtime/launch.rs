@@ -85,9 +85,11 @@ use crate::runtime::autoplug::{
     UriError, UriFanout, UriFanoutHead, UriFanoutPort, UriRebuild, UriSource, UriStage,
 };
 use crate::runtime::content_keys::share_content_keys;
+use crate::runtime::joined_sources::JoinedSources;
 use crate::runtime::parse_scope::ParseScope;
 use crate::runtime::{
-    DynSourceLoop, GraphMutator, GraphNode, GraphNodeRef, MutationError, UnblockHandle,
+    DynMultiOutputElement, DynSourceLoop, GraphMutator, GraphNode, GraphNodeRef, MutationError,
+    UnblockHandle,
 };
 use crate::stream::StreamType;
 
@@ -4748,6 +4750,60 @@ fn uri_fanout(registry: &Registry, uri: &str) -> Result<Option<UriFanout>, Parse
     Ok(None)
 }
 
+struct DemuxedSource {
+    source: Box<dyn DynSourceLoop>,
+    rebuild: UriRebuild,
+    demux: Box<dyn DynMultiOutputElement>,
+    ports: usize,
+}
+
+enum FallbackHead {
+    One(UriFanoutHead),
+    // restarted together, so the streams of one presentation stay in time with each other
+    Joined(Vec<DemuxedSource>),
+}
+
+struct FallbackFanout {
+    head: FallbackHead,
+    ports: Vec<UriFanoutPort>,
+}
+
+impl FallbackFanout {
+    // `None` when a session is one of several sources, which has no byte stream to join
+    fn new(mut fanout: UriFanout) -> Option<Self> {
+        let others = core::mem::take(&mut fanout.other_sources);
+        if others.is_empty() {
+            return Some(Self {
+                head: FallbackHead::One(fanout.head),
+                ports: fanout.ports,
+            });
+        }
+        let mut sources = Vec::new();
+        let mut ports = Vec::new();
+        for fanout in core::iter::once(fanout).chain(others) {
+            let UriFanoutHead::Demux {
+                source,
+                rebuild,
+                demux,
+            } = fanout.head
+            else {
+                return None;
+            };
+            sources.push(DemuxedSource {
+                source,
+                rebuild,
+                demux,
+                ports: fanout.ports.len(),
+            });
+            ports.extend(fanout.ports);
+        }
+        Some(Self {
+            head: FallbackHead::Joined(sources),
+            ports,
+        })
+    }
+}
+
 /// The branch shape per port of a fan-out, or `None` when any port's kind is one
 /// a `fallbacksrc` has no generator and no sink for (text, unclassified), which
 /// leaves the caller the single-stream expansion.
@@ -4756,10 +4812,10 @@ fn uri_fanout(registry: &Registry, uri: &str) -> Result<Option<UriFanout>, Parse
 /// audio branches. `ordinal` is how many earlier ports carried the same kind, so
 /// each switch takes a distinct name and each main port pairs with the matching
 /// fallback port rather than all of them with the first of their kind.
-fn fallback_kinds(fanout: &UriFanout) -> Option<Vec<FanoutBranch>> {
-    let mut seen: Vec<StreamType> = Vec::with_capacity(fanout.ports.len());
-    let mut branches = Vec::with_capacity(fanout.ports.len());
-    for port in &fanout.ports {
+fn fallback_kinds(ports: &[UriFanoutPort]) -> Option<Vec<FanoutBranch>> {
+    let mut seen: Vec<StreamType> = Vec::with_capacity(ports.len());
+    let mut branches = Vec::with_capacity(ports.len());
+    for port in ports {
         let ordinal = seen.iter().filter(|t| **t == port.stream_type).count();
         seen.push(port.stream_type);
         branches.push(FanoutBranch {
@@ -4852,24 +4908,25 @@ impl FanoutBranch {
 /// answer the pad each port is read off. A file container's head is a
 /// byte source into a demuxer, so the name goes on the source and the pads come
 /// off the demuxer; a session's head is one multi-output source, so both are the
-/// same node.
+/// same node. Joined sources are one multi-output source with a demuxer behind
+/// each output.
 #[allow(clippy::too_many_arguments)]
 fn add_fanout_head(
     registry: &Registry,
     graph: &mut Graph<GraphNode>,
     names: &mut Vec<String>,
-    head: UriFanoutHead,
+    head: FallbackHead,
     ports: usize,
     settings: &FallbackSettings<'_>,
     role: FallbackSourceRole,
     name: String,
 ) -> Result<Vec<PadId>, ParseError> {
     match head {
-        UriFanoutHead::Demux {
+        FallbackHead::One(UriFanoutHead::Demux {
             source,
             rebuild,
             demux,
-        } => {
+        }) => {
             let source = restartable_source(
                 registry,
                 source,
@@ -4884,7 +4941,7 @@ fn add_fanout_head(
             graph.link(src, demux.input())?;
             Ok((0..ports).map(|i| demux.out(i as u8)).collect())
         }
-        UriFanoutHead::FanoutSource { source, rebuild } => {
+        FallbackHead::One(UriFanoutHead::FanoutSource { source, rebuild }) => {
             let source = restartable_fanout_source(
                 registry,
                 source,
@@ -4896,6 +4953,41 @@ fn add_fanout_head(
             let src = graph.add_fanout_src(GraphNodeRef::FanoutSource(source), ports as u8);
             name_node(graph, names, src.node(), name)?;
             Ok((0..ports).map(|i| src.output(i as u8)).collect())
+        }
+        FallbackHead::Joined(demuxed) => {
+            let mut sources = Vec::new();
+            let mut rebuilds = Vec::new();
+            let mut demuxers = Vec::new();
+            for part in demuxed {
+                sources.push(part.source);
+                rebuilds.push(part.rebuild);
+                demuxers.push((part.demux, part.ports as u8));
+            }
+            let rebuild: FanoutRebuild = Box::new(move || {
+                let sources = rebuilds
+                    .iter()
+                    .map(|rebuild| rebuild().map(|(source, _)| source))
+                    .collect::<Result<_, _>>()?;
+                Ok(Box::new(JoinedSources::new(sources)))
+            });
+            let source = restartable_fanout_source(
+                registry,
+                Box::new(JoinedSources::new(sources)),
+                rebuild,
+                settings.restart,
+                role,
+                settings.unblock.clone(),
+            );
+            let src =
+                graph.add_fanout_src(GraphNodeRef::FanoutSource(source), demuxers.len() as u8);
+            name_node(graph, names, src.node(), name)?;
+            let mut pads = Vec::new();
+            for (output, (demux, ports)) in demuxers.into_iter().enumerate() {
+                let demux = graph.add_demux(GraphNodeRef::Demux(demux), ports);
+                graph.link(src.output(output as u8), demux.input())?;
+                pads.extend((0..ports).map(|i| demux.out(i)));
+            }
+            Ok(pads)
         }
     }
 }
@@ -4921,10 +5013,10 @@ fn build_fallbacksrc_fanout(
     let FallbacksrcSourceOrigin::Uri(uri) = &settings.main else {
         return Ok(None);
     };
-    let Some(main) = uri_fanout(registry, uri)? else {
+    let Some(main) = uri_fanout(registry, uri)?.and_then(FallbackFanout::new) else {
         return Ok(None);
     };
-    let Some(branches) = fallback_kinds(&main) else {
+    let Some(branches) = fallback_kinds(&main.ports) else {
         return Ok(None);
     };
     if branches.len() < 2 {
@@ -4943,7 +5035,10 @@ fn build_fallbacksrc_fanout(
     // so a two-audio-track fallback behind a one-audio-track main is refused.
     let fallback_fanout = match &settings.fallback {
         Some(FallbacksrcSourceOrigin::Uri(uri)) => uri_fanout(registry, uri)?
-            .filter(|f| fallback_kinds(f).is_some() && covers_every_port(&main.ports, &f.ports)),
+            .and_then(FallbackFanout::new)
+            .filter(|f| {
+                fallback_kinds(&f.ports).is_some() && covers_every_port(&main.ports, &f.ports)
+            }),
         Some(FallbacksrcSourceOrigin::Factory(_)) | None => None,
     };
 

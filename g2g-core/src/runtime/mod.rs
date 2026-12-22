@@ -22,6 +22,8 @@ mod coordinator;
 mod flight_recorder;
 mod instrument;
 mod join;
+#[cfg(feature = "std")]
+mod joined_sources;
 mod passthrough;
 mod runner;
 mod seek;

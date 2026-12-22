@@ -1425,8 +1425,7 @@ grouped file's ports are all audio ports. An HLS variant fans out through the
 demuxer its packaging needs, `TsDemuxN` for muxed MPEG-TS segments and
 `Mp4DemuxN` for fMP4 and CMAF, with the tracks read from the `#EXT-X-MAP` init
 segment. A rendition with its own playlist is a second `UriFanout` in
-`other_sources`, as an MPD's audio AdaptationSet is. `fallbacksrc` reads the
-first source's ports, so a separate-audio variant falls back to single-stream. A hook declines a container it does not parse, and
+`other_sources`, as an MPD's audio AdaptationSet is. A hook declines a container it does not parse, and
 the fan-out declines one whose ports are fewer than two or include a kind it has
 no generator and no sink for, so either way the line falls back to the
 single-stream expansion plus one automatic sink.
@@ -1446,6 +1445,12 @@ configure to repeat, since a multi-output source answers `output_caps` itself,
 and the terminal EOS goes to every port. The port count and each port's caps are
 read once from the first session and answered from there, because between a
 death and the next life there is no inner session to ask.
+
+The sources of a URI with separate audio run as one session, `JoinedSources`: a
+multi-output source with one output per byte source and a demuxer behind each.
+`RestartFanoutSrc` wraps it, so a failed video source restarts the audio too and
+both play from the same presentation time. A stall is counted for the session,
+not for each source.
 
 ### Keeping a source alive
 

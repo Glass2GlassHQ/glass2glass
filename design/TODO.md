@@ -267,8 +267,10 @@ libraries installed.
 - `mp4mux key-server-aws-credentials`: profiles with `role_arn`, `sso_session` or
   `credential_process`, and the container credentials of ECS and EKS.
 - `mpegtsmux` SAMPLE-AES for E-AC-3, once `mpegtsmux` carries E-AC-3.
-- `fallbacksrc` on an MPD or an HLS playlist with separate audio: it plays the video
-  only, since it reads the first source of `UriFanout`.
+- `fallbacksrc` on a container: the media of a rebuilt source starts again at running
+  time 0, since `ShiftSink` moves the byte frames ahead of the demuxer and not its Segment.
+- `fallbacksrc restart-on-eos=true` on an MP4 file without fragments plays nothing: the
+  demuxer parses it at `Eos`, which `RestartSrc` drops.
 - `mfh264dec` rounds timestamps down to 100 ns, so the first picture can come out
   ahead of its Segment's start and be dropped: keep the input timestamp.
 - `dashsrc content-type=audio ! tsdemux stream=aac ! decodebin` fails to negotiate
