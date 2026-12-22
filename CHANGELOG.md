@@ -6,6 +6,8 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M2850: `dashsrc` fetches a live segment when it becomes available instead of after the next MPD reload.
+- M2849: `dashsink low-latency` writes `availabilityTimeOffset` and serves each segment over HTTP while it is being written.
 - M2866: `mp4mux` takes SPEKE keys encrypted for its certificate, signs requests with SigV4, and keeps KIDs and crypto periods across a restart.
 - M2865: `mp4mux key-usage-rules` requests a SPEKE key per track type, and `key-server-headers` adds HTTP headers to the request.
 - M2864: `mp4mux` encrypts VP8, and AV1 streams with a decoder model or frame ids.
