@@ -1824,6 +1824,9 @@ pub fn default_registry() -> Registry {
     reg.register_launch(LaunchFactory::new("errorignore", Vec::new(), || {
         Box::new(crate::errorignore::ErrorIgnore::new())
     }));
+    reg.register_launch(LaunchFactory::new("gopbuffer", Vec::new(), || {
+        Box::new(crate::gopbuffer::GopBuffer::new())
+    }));
     // A/V offset (M385): shifts PTS/DTS by `offset=` ns; the av-offset sync knob.
     reg.register_launch(LaunchFactory::new("avoffset", Vec::new(), || {
         Box::new(crate::avoffset::AvOffset::new(0))

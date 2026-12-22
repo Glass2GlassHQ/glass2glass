@@ -217,6 +217,7 @@ pub mod ebur128;
 pub mod equalizer;
 // Pass-through that turns a failure from downstream into a dropped buffer.
 pub mod errorignore;
+pub mod gopbuffer;
 // The media-typed fake sinks: raw video only, raw audio only.
 pub mod fakemediasink;
 pub mod fakesink;
