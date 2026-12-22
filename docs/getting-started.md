@@ -164,7 +164,8 @@ parse error: unknown element: theoraenc
   codec and shape, duration, and metadata, read from the demuxer's stream
   collection without decoding. `--json` for tooling. Local files only, any
   other URI scheme is refused. `--boxes` prints an MP4 file's box tree with
-  each box's offset and size, like `MP4Box -diso`.
+  each box's offset and size, like `MP4Box -diso`. `--units <track-id>` lists
+  each sample's H.264 / H.265 NAL units or AV1 OBUs, like `MP4Box -dnal`.
 - **`g2g-device-monitor`** is `gst-device-monitor-1.0`: cameras, audio
   devices, PipeWire nodes, and `Compute/GPU` devices, each with probed caps and
   the launch fragment that opens it. Filter by class

@@ -399,6 +399,16 @@ and the demuxers' field readers. Nesting stops at 32 levels, a box that fails
 to decode is marked `malformed`, and a box cut short by the end of its parent or
 the file is reported as truncated with its declared size.
 
+`g2g-discover --units <track-id>` lists every sample of an H.264, H.265 or AV1
+track (`mp4dump::track_units`), the analog of `MP4Box -dnald`: the parameter sets
+of the `avcC`/`hvcC`, then per sample its size, sync flag, and each NAL unit's type
+and size (the slice type for a slice) or each OBU's type and size. Samples come
+from the stored bytes, without de-framing or decryption, through the sample
+tables (`progressive_track_indexes`) and then the fragments from the first `moof`
+(`moof_samples`). A unit that overlaps a range common encryption protects is
+marked `encrypted` and gets no slice type, as MP4Box does. H.265 slice types are
+read from a picture's first slice segment only, after the SPS and PPS seen so far.
+
 It feeds two consumers. The visual pipeline builder (`tools/builder/`) is a React
 Flow app (Vite plus pnpm) that loads a `registry.json` snapshot, offers a typed
 drag-drop canvas with pan and zoom and either-direction linking, and imports and

@@ -406,20 +406,20 @@ pub(crate) fn read_leb128(data: &[u8], pos: &mut usize) -> Option<u32> {
 
 /// One OBU located in a temporal unit: its type, the whole-OBU byte range
 /// (header through payload), and the payload's start offset.
-struct ObuRange {
-    obu_type: u8,
+pub(crate) struct ObuRange {
+    pub(crate) obu_type: u8,
     // whole-OBU start: only the std-gated muxer helpers slice from it.
     #[cfg_attr(not(feature = "std"), allow(dead_code))]
-    start: usize,
+    pub(crate) start: usize,
     payload: usize,
-    end: usize,
+    pub(crate) end: usize,
 }
 
 /// Walk the OBUs of one temporal unit (low-overhead format: size-delimited).
 /// `None` on malformed framing (a forbidden bit, a truncated size). Shared by
 /// the caps parse, the muxers' `av1C` extraction, and temporal-delimiter
 /// stripping.
-fn obu_ranges(data: &[u8]) -> Option<Vec<ObuRange>> {
+pub(crate) fn obu_ranges(data: &[u8]) -> Option<Vec<ObuRange>> {
     let mut out = Vec::new();
     let mut pos = 0;
     while pos < data.len() {

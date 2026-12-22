@@ -6,6 +6,8 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M2802: `g2g-discover --units` lists each sample's H.264/H.265 NAL units or AV1 OBUs with slice types.
+- M2801: `g2g-discover --boxes` prints the MP4 box tree with offsets, sizes and decoded packaging fields.
 - M2800: `tools/drm-rotation-chromium.sh` checks `mp4mux` key rotation against Chromium's ClearKey CDM for `cenc` and `cbcs`.
 - M2795: `hlssink` gives each rotated key its own `key-uri` and `fairplay-key-uri` through `$KID$`, and writes LL-HLS parts under key rotation.
 - M2794: `hlssink` writes key tags after `#EXT-X-MAP`, leaving the init segment clear as RFC 8216bis requires.

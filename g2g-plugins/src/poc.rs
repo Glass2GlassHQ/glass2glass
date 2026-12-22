@@ -1040,10 +1040,7 @@ impl AccessUnitPoc {
                 self.h265.end_of_sequence();
             }
             if nal_unit_type == 34 {
-                let rbsp = strip_emulation_prevention(&nal[2..]);
-                if let Some((pps, _, _)) = parse_h265_pps_poc_bits(&mut BitReader::new(&rbsp)) {
-                    remember(&mut self.h265_pps, pps, |p| p.pps_pic_parameter_set_id);
-                }
+                remember_h265_pps(&mut self.h265_pps, nal);
             }
             if nal_unit_type <= 31 && poc.is_none() {
                 let sps = self.sps.as_ref()?;
@@ -1055,6 +1052,13 @@ impl AccessUnitPoc {
             }
         }
         poc
+    }
+}
+
+pub(crate) fn remember_h265_pps(sets: &mut Vec<H265PpsPoc>, pps_nal: &[u8]) {
+    let rbsp = strip_emulation_prevention(&pps_nal[2..]);
+    if let Some((pps, _, _)) = parse_h265_pps_poc_bits(&mut BitReader::new(&rbsp)) {
+        remember(sets, pps, |p| p.pps_pic_parameter_set_id);
     }
 }
 

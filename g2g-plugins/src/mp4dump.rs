@@ -5,20 +5,28 @@
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::ops::Range;
 
-use g2g_core::G2gError;
+use g2g_core::{G2gError, VideoCodec};
 
-use crate::annexb::{parse_avcc, parse_hvcc};
+use crate::annexb::{
+    h264_nal_type, h265_nal_type, length_prefixed_nal_units, parse_avcc, parse_hvcc, BitReader,
+};
+use crate::av1parse::obu_ranges;
 use crate::bereader::be_u16;
-use crate::cenc::{parse_pssh, parse_sinf, CencDefaults};
+use crate::cenc::{parse_pssh, parse_sinf, CencDefaults, SampleCrypt};
 use crate::fmp4::{
-    entry_dimensions, read_mdhd, read_tfdt, read_tkhd, tfhd_defaults, trun_data_offset,
-    SoundDescription, VISUAL_SAMPLE_ENTRY_CHILDREN_AT,
+    entry_dimensions, find_trak_by_id, moof_samples, moov_holds_samples, parse_all_tracks,
+    progressive_track_indexes, read_mdhd, read_tfdt, read_tkhd, tfhd_defaults, trun_data_offset,
+    FragmentStarts, SoundDescription, TrackKind, VISUAL_SAMPLE_ENTRY_CHILDREN_AT,
 };
+use crate::h265parse::{H265Codec, PPS_NUT, SPS_NUT};
 use crate::mp4box::{
-    be32, be64, box_spans, find_box, next_box_len, parse_esds_decoder_config, sample_entry_info,
-    BoxSpan, SampleEntryInfo,
+    be32, be64, box_spans, boxes, find_box, find_entry_child, next_box_len,
+    parse_esds_decoder_config, sample_entries, sample_entry_info, BoxSpan, SampleEntryInfo,
 };
+use crate::nalparse::NalCodec;
+use crate::poc::{parse_h265_slice_poc, remember_h265_pps, H265PpsPoc, SpsPocParams};
 use crate::textencoding::hex_encode;
 
 // moov/trak/mdia/minf/stbl/stsd/encv/sinf/schi/tenc is the deepest chain real files carry
@@ -197,8 +205,10 @@ fn box_fields(
             let compatible: Vec<String> = payload
                 .get(8..)
                 .ok_or(G2gError::CapsMismatch)?
-                .chunks_exact(4)
-                .map(fourcc_text)
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|brand| fourcc_text(brand))
                 .collect();
             format!(
                 " major_brand={} minor_version={} compatible_brands={}",
@@ -500,5 +510,401 @@ fn emsg_fields(payload: &[u8]) -> Result<String, G2gError> {
                 payload.len().saturating_sub(message_at)
             ))
         }
+    }
+}
+
+#[derive(Debug)]
+pub enum UnitDumpError {
+    NoMovie,
+    NoTrack(u32),
+    NotNalOrObuTrack(u32),
+    Malformed,
+}
+
+impl core::fmt::Display for UnitDumpError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            UnitDumpError::NoMovie => write!(f, "no moov box"),
+            UnitDumpError::NoTrack(track_id) => {
+                write!(f, "no track {track_id} with a readable sample entry")
+            }
+            UnitDumpError::NotNalOrObuTrack(track_id) => {
+                write!(f, "track {track_id} is not H.264, H.265 or AV1")
+            }
+            UnitDumpError::Malformed => write!(f, "malformed sample entry or sample tables"),
+        }
+    }
+}
+
+impl From<G2gError> for UnitDumpError {
+    fn from(_: G2gError) -> Self {
+        UnitDumpError::Malformed
+    }
+}
+
+pub fn track_units(file: &[u8], track_id: u32) -> Result<String, UnitDumpError> {
+    let moov = find_box(file, b"moov").ok_or(UnitDumpError::NoMovie)?;
+    let tracks = parse_all_tracks(file)?;
+    let track = tracks
+        .iter()
+        .find(|track| track.track_id == track_id)
+        .ok_or(UnitDumpError::NoTrack(track_id))?;
+    let TrackKind::Video { codec, .. } = &track.kind else {
+        return Err(UnitDumpError::NotNalOrObuTrack(track_id));
+    };
+    let trak = find_trak_by_id(moov, track_id).ok_or(UnitDumpError::NoTrack(track_id))?;
+    let entry_children = sample_entries(trak)
+        .and_then(|entries| boxes(entries).next())
+        .and_then(|(_, entry)| entry.get(VISUAL_SAMPLE_ENTRY_CHILDREN_AT..))
+        .ok_or(UnitDumpError::Malformed)?;
+    let config =
+        |kind: &[u8; 4]| find_entry_child(entry_children, kind).ok_or(UnitDumpError::Malformed);
+    let (mut units, parameter_sets) = match codec {
+        VideoCodec::H264 => {
+            let record = parse_avcc(config(b"avcC")?)?;
+            let units = CodedUnits::H264 {
+                nal_length_size: record.nal_length_size,
+            };
+            (units, record.parameter_sets)
+        }
+        VideoCodec::H265 => {
+            let record = parse_hvcc(config(b"hvcC")?)?;
+            let units = CodedUnits::H265 {
+                nal_length_size: record.nal_length_size,
+                slice_headers: H265SliceHeaders::default(),
+            };
+            (units, record.parameter_sets)
+        }
+        VideoCodec::Av1 => (CodedUnits::Av1, Vec::new()),
+        _ => return Err(UnitDumpError::NotNalOrObuTrack(track_id)),
+    };
+    let mut out = format!("track {track_id} codec={}\n", units.codec_name());
+    for nal in &parameter_sets {
+        out.push_str("config");
+        units.write_unit(&mut out, nal, false);
+    }
+
+    let mut number = 0usize;
+    if find_box(moov, b"mvex").is_none() || moov_holds_samples(moov) {
+        let indexes =
+            progressive_track_indexes(moov, core::slice::from_ref(track), file.len() as u64)?;
+        for stored in indexes.iter().flat_map(|(_, index)| &index.samples) {
+            number += 1;
+            let Some(sample) = stored_sample_bytes(file, stored.offset, stored.len) else {
+                out.push_str(&format!(
+                    "sample {number} offset={} size={} runs past the end of the file\n",
+                    stored.offset, stored.len
+                ));
+                return Ok(out);
+            };
+            write_sample(
+                &mut out,
+                number,
+                sample,
+                Some(stored.keyframe),
+                &[],
+                &mut units,
+            );
+        }
+    }
+    let first_moof = box_spans(file).find_map(|span| (span.kind == b"moof").then_some(span.start));
+    let Some(first_moof) = first_moof else {
+        return Ok(out);
+    };
+    // the moov's own samples sit in an mdat no moof describes
+    let fragment_samples = moof_samples(
+        &file[first_moof..],
+        first_moof as u64,
+        &mut FragmentStarts::default(),
+        |id| {
+            (id == Some(track_id)).then_some((
+                track.timescale,
+                track.cenc.as_ref(),
+                track.trex_defaults,
+            ))
+        },
+    )?;
+    for sample in fragment_samples {
+        number += 1;
+        let protected = protected_ranges(sample.crypt.as_ref(), sample.bytes.len());
+        write_sample(
+            &mut out,
+            number,
+            sample.bytes,
+            sample.timing.sync,
+            &protected,
+            &mut units,
+        );
+    }
+    Ok(out)
+}
+
+fn stored_sample_bytes(file: &[u8], offset: u64, len: u64) -> Option<&[u8]> {
+    let start = usize::try_from(offset).ok()?;
+    let end = start.checked_add(usize::try_from(len).ok()?)?;
+    file.get(start..end)
+}
+
+fn protected_ranges(crypt: Option<&SampleCrypt>, sample_len: usize) -> Vec<Range<usize>> {
+    let Some(crypt) = crypt.filter(|crypt| crypt.protected) else {
+        return Vec::new();
+    };
+    if crypt.subsamples.is_empty() {
+        return alloc::vec![0..sample_len];
+    }
+    let mut ranges = Vec::new();
+    let mut at = 0usize;
+    for subsample in &crypt.subsamples {
+        let start = at.saturating_add(subsample.clear as usize);
+        at = start.saturating_add(subsample.protected as usize);
+        if at > start {
+            ranges.push(start..at);
+        }
+    }
+    ranges
+}
+
+fn write_sample(
+    out: &mut String,
+    number: usize,
+    sample: &[u8],
+    sync: Option<bool>,
+    protected: &[Range<usize>],
+    units: &mut CodedUnits,
+) {
+    let sync = match sync {
+        Some(true) => " sync",
+        _ => "",
+    };
+    out.push_str(&format!("sample {number} size={}{sync}\n", sample.len()));
+    let unit_ranges = match units.nal_length_size() {
+        Some(nal_length_size) => length_prefixed_ranges(sample, nal_length_size),
+        None => obu_ranges(sample).map_or_else(Vec::new, |obus| {
+            obus.iter().map(|obu| obu.start..obu.end).collect()
+        }),
+    };
+    for range in &unit_ranges {
+        let encrypted = protected
+            .iter()
+            .any(|protected| protected.start < range.end && range.start < protected.end);
+        out.push(' ');
+        units.write_unit(out, &sample[range.clone()], encrypted);
+    }
+    let parsed_end = unit_ranges.last().map_or(0, |range| range.end);
+    if parsed_end < sample.len() {
+        out.push_str(&format!(
+            "  {} bytes after the last whole unit\n",
+            sample.len() - parsed_end
+        ));
+    }
+}
+
+fn length_prefixed_ranges(sample: &[u8], nal_length_size: usize) -> Vec<Range<usize>> {
+    let mut at = 0usize;
+    // each range leaves out the unit's length prefix
+    length_prefixed_nal_units(sample, nal_length_size)
+        .map(|nal| {
+            let start = at + nal_length_size;
+            at = start + nal.len();
+            start..at
+        })
+        .collect()
+}
+
+#[derive(Debug)]
+enum CodedUnits {
+    H264 {
+        nal_length_size: usize,
+    },
+    H265 {
+        nal_length_size: usize,
+        slice_headers: H265SliceHeaders,
+    },
+    Av1,
+}
+
+impl CodedUnits {
+    fn codec_name(&self) -> &'static str {
+        match self {
+            CodedUnits::H264 { .. } => "h264",
+            CodedUnits::H265 { .. } => "h265",
+            CodedUnits::Av1 => "av1",
+        }
+    }
+
+    fn nal_length_size(&self) -> Option<usize> {
+        match self {
+            CodedUnits::H264 { nal_length_size }
+            | CodedUnits::H265 {
+                nal_length_size, ..
+            } => Some(*nal_length_size),
+            CodedUnits::Av1 => None,
+        }
+    }
+
+    fn write_unit(&mut self, out: &mut String, unit: &[u8], encrypted: bool) {
+        let (kind, unit_type, name, slice_type) = match self {
+            CodedUnits::H264 { .. } => {
+                let nal_type = h264_nal_type(unit);
+                let slice_type = nal_type
+                    .filter(|nal_type| matches!(nal_type, 1 | 5) && !encrypted)
+                    .and_then(|_| h264_slice_type(unit));
+                (
+                    "nal",
+                    nal_type,
+                    nal_type.map_or("", h264_nal_name),
+                    slice_type,
+                )
+            }
+            CodedUnits::H265 { slice_headers, .. } => {
+                let nal_type = h265_nal_type(unit).filter(|_| unit.len() >= 2);
+                if let Some(nal_type) = nal_type {
+                    slice_headers.learn(nal_type, unit);
+                }
+                let slice_type = nal_type
+                    .filter(|nal_type| *nal_type <= H265_LAST_VCL_NAL_TYPE && !encrypted)
+                    .and_then(|_| slice_headers.slice_type(unit));
+                (
+                    "nal",
+                    nal_type,
+                    nal_type.map_or("", h265_nal_name),
+                    slice_type,
+                )
+            }
+            CodedUnits::Av1 => {
+                let obu_type = unit.first().map(|header| (header >> 3) & 0x0F);
+                ("obu", obu_type, obu_type.map_or("", av1_obu_name), None)
+            }
+        };
+        let unit_type =
+            unit_type.map_or_else(|| String::from("?"), |unit_type| format!("{unit_type}"));
+        out.push_str(&format!(
+            " {kind} type={unit_type} {name} size={}",
+            unit.len()
+        ));
+        if let Some(slice_type) = slice_type {
+            out.push_str(&format!(" slice={slice_type}"));
+        }
+        if encrypted {
+            out.push_str(" encrypted");
+        }
+        out.push('\n');
+    }
+}
+
+// H.265 table 7-1: types up to 31 are VCL NAL units
+const H265_LAST_VCL_NAL_TYPE: u8 = 31;
+
+fn h264_slice_type(nal: &[u8]) -> Option<&'static str> {
+    let mut slice_header = BitReader::skipping_emulation_prevention(nal.get(1..)?);
+    slice_header.read_ue()?; // first_mb_in_slice
+    let slice_type = slice_header.read_ue()?;
+    // H.264 table 7-6: 5 to 9 repeat 0 to 4 for a picture whose slices share one type
+    ["P", "B", "I", "SP", "SI"]
+        .get(slice_type as usize % 5)
+        .filter(|_| slice_type <= 9)
+        .copied()
+}
+
+#[derive(Debug, Default)]
+struct H265SliceHeaders {
+    sps: Option<SpsPocParams>,
+    pps: Vec<H265PpsPoc>,
+}
+
+impl H265SliceHeaders {
+    fn learn(&mut self, nal_type: u8, nal: &[u8]) {
+        match nal_type {
+            SPS_NUT => {
+                if let Some(poc) = H265Codec::sps_info(&[nal]).and_then(|sps| sps.poc) {
+                    self.sps = Some(poc);
+                }
+            }
+            PPS_NUT => remember_h265_pps(&mut self.pps, nal),
+            _ => {}
+        }
+    }
+
+    fn slice_type(&self, nal: &[u8]) -> Option<&'static str> {
+        let sps = self.sps.as_ref()?;
+        let slice = parse_h265_slice_poc(nal, &sps.h265_context(), &self.pps)?;
+        // later slice segments code slice_segment_address ahead of slice_type, which needs the SPS geometry
+        if !slice.first_slice_segment_in_pic_flag {
+            return None;
+        }
+        ["B", "P", "I"].get(slice.slice_type as usize).copied()
+    }
+}
+
+fn h264_nal_name(nal_type: u8) -> &'static str {
+    match nal_type {
+        1 => "non_idr_slice",
+        2 => "slice_data_partition_a",
+        3 => "slice_data_partition_b",
+        4 => "slice_data_partition_c",
+        5 => "idr_slice",
+        6 => "sei",
+        7 => "sps",
+        8 => "pps",
+        9 => "access_unit_delimiter",
+        10 => "end_of_sequence",
+        11 => "end_of_stream",
+        12 => "filler",
+        13 => "sps_extension",
+        14 => "prefix",
+        15 => "subset_sps",
+        16 => "depth_parameter_set",
+        19 => "auxiliary_slice",
+        20 => "slice_extension",
+        21 => "depth_slice_extension",
+        0 | 24.. => "unspecified",
+        _ => "reserved",
+    }
+}
+
+fn h265_nal_name(nal_type: u8) -> &'static str {
+    match nal_type {
+        0 => "TRAIL_N",
+        1 => "TRAIL_R",
+        2 => "TSA_N",
+        3 => "TSA_R",
+        4 => "STSA_N",
+        5 => "STSA_R",
+        6 => "RADL_N",
+        7 => "RADL_R",
+        8 => "RASL_N",
+        9 => "RASL_R",
+        16 => "BLA_W_LP",
+        17 => "BLA_W_RADL",
+        18 => "BLA_N_LP",
+        19 => "IDR_W_RADL",
+        20 => "IDR_N_LP",
+        21 => "CRA_NUT",
+        32 => "VPS_NUT",
+        33 => "SPS_NUT",
+        34 => "PPS_NUT",
+        35 => "AUD_NUT",
+        36 => "EOS_NUT",
+        37 => "EOB_NUT",
+        38 => "FD_NUT",
+        39 => "PREFIX_SEI_NUT",
+        40 => "SUFFIX_SEI_NUT",
+        48.. => "UNSPEC",
+        _ => "RSV",
+    }
+}
+
+fn av1_obu_name(obu_type: u8) -> &'static str {
+    match obu_type {
+        1 => "sequence_header",
+        2 => "temporal_delimiter",
+        3 => "frame_header",
+        4 => "tile_group",
+        5 => "metadata",
+        6 => "frame",
+        7 => "redundant_frame_header",
+        8 => "tile_list",
+        15 => "padding",
+        _ => "reserved",
     }
 }

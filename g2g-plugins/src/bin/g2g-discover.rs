@@ -12,6 +12,7 @@
 //! g2g-discover <path-or-uri>          # human-readable report
 //! g2g-discover <path-or-uri> --json   # the same as JSON
 //! g2g-discover <file.mp4> --boxes     # the ISOBMFF box tree, like `MP4Box -diso`
+//! g2g-discover <file.mp4> --units 1   # track 1's NAL units or OBUs per sample, like `MP4Box -dnal 1`
 //! g2g-discover --plugin <path> ...    # load a plugin first
 //! g2g-discover --trusted-key <path>   # only load plugins signed by this key
 //! ```
@@ -30,7 +31,7 @@ use std::process;
 
 use g2g_plugins::cli_stdout::write_stdout;
 use g2g_plugins::discover::{discover, to_text, Discovery};
-use g2g_plugins::mp4dump::box_tree;
+use g2g_plugins::mp4dump::{box_tree, track_units};
 use g2g_plugins::registry::default_registry;
 
 /// The plugin arguments, split out of the command line so what is left is the
@@ -154,17 +155,26 @@ fn print_json(_info: &Discovery) {
     process::exit(1);
 }
 
-const USAGE: &str = "usage: g2g-discover <path-or-uri> [--json | --boxes]";
+const USAGE: &str = "usage: g2g-discover <path-or-uri> [--json | --boxes | --units <track-id>]";
 
 fn main() {
     let (plugin_args, rest) = split_plugin_args(std::env::args().skip(1).collect());
     let mut json = false;
     let mut boxes = false;
+    let mut units_track = None;
     let mut uri = None;
-    for arg in rest {
+    let mut args = rest.into_iter();
+    while let Some(arg) = args.next() {
         match arg.as_str() {
             "--json" => json = true,
             "--boxes" => boxes = true,
+            "--units" => {
+                let Some(track_id) = args.next().and_then(|id| id.parse::<u32>().ok()) else {
+                    eprintln!("g2g-discover: --units needs a track id");
+                    process::exit(2);
+                };
+                units_track = Some(track_id);
+            }
             "--help" | "-h" => {
                 println!("{USAGE}");
                 return;
@@ -176,12 +186,23 @@ fn main() {
         eprintln!("{USAGE}");
         process::exit(2);
     };
-    if boxes {
+    if boxes || units_track.is_some() {
         let file = std::fs::read(&uri).unwrap_or_else(|err| {
             eprintln!("g2g-discover: {uri}: {err}");
             process::exit(1)
         });
-        write_stdout(format_args!("{}", box_tree(&file)));
+        if boxes {
+            write_stdout(format_args!("{}", box_tree(&file)));
+        }
+        if let Some(track_id) = units_track {
+            match track_units(&file, track_id) {
+                Ok(units) => write_stdout(format_args!("{units}")),
+                Err(err) => {
+                    eprintln!("g2g-discover: {uri}: {err}");
+                    process::exit(1);
+                }
+            }
+        }
         return;
     }
 
