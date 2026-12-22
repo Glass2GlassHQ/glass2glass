@@ -6,6 +6,20 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M2870: `mp4mux` writes `trif` `independent_idc` 1 for motion-constrained tiles.
+- M2868: `dashsrc` plays H.265 tile sets, fetching only the tiles `visible-region` overlaps.
+- M2867: `mp4demuxn` and `qtdemux` rebuild H.265 from `hvc2` and `hvt1` tile tracks, with `tile-drop`.
+- M2869: `h265tilesplit tile-drop` leaves chosen tiles out.
+- M2855: `g2g-discover --mpd` writes a DASH MPD for the segments of an HLS playlist.
+- M2854: the MPD writer emits `SegmentList`, and `dashsrc` reads its `SegmentTimeline` and `presentationTimeOffset`.
+- M2885: `hlssink fairplay-key-uri` writes a FairPlay key for SAMPLE-AES MPEG-TS segments.
+- M2884: `ttmlenc single-document=true` writes every cue into one TTML document, for `filesink`.
+- M2883: `hlssink` lists fMP4 keyframes inside a fragment in its I-frame playlist.
+- M2882: `hlsmultivariantsink` and `dashsink` name AC-3, E-AC-3 and MP3 streams of an MPEG-TS input in their codecs.
+- M2881: `mp4mux` no longer loses a 90 kHz tick every few frames when upstream durations are cut to whole nanoseconds.
+- M2880: `hlsmultivariantsink` writes `VIDEO-RANGE` and `FRAME-RATE` for each video variant.
+- M2852: `dashsrc` plays MPEG-TS Representations into `tsdemux`.
+- M2851: `dashsink` takes `mpegtsmux` output and writes MPEG-TS segments, with mp2t-simple MPDs.
 - M2843: `h264parse` and `h265parse` post `SphericalProjection::OmafCubemap` for a cubemap projection SEI.
 - M2841: `h264parse`, `h265parse` and `h266parse` post a `Tag::SphericalMapping` on the bus for an equirectangular projection SEI.
 - M2840: `mp4mux` writes spherical video v2 `st3d` and `sv3d` boxes from `Tag::SphericalMapping` and `Tag::StereoMode`, and the MP4 demuxers read them back.
