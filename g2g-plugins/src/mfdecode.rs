@@ -53,6 +53,7 @@ use crate::mfcommon::{
     output_provides_samples, pack_u32_pair, process_output, read_sample_bytes, sample_time_ns,
     send_drain_command, unpack_u32_pair, OutputPull,
 };
+use crate::ptsmap::PendingByPts;
 use g2g_core::frame::Frame;
 use g2g_core::memory::SystemSlice;
 use g2g_core::{
@@ -124,6 +125,8 @@ pub struct MfDecode {
     /// geometry. See `ffmpegdec.rs` for the same field with full notes.
     input_caps: Option<Caps>,
     input_stamps: PendingInputStamps,
+    // keyed by the pts media foundation gives back
+    input_times: PendingByPts<u64>,
     held: HeldPictures,
     emitted: u64,
     segment: Segment,
@@ -156,6 +159,7 @@ impl MfDecode {
             last_caps: None,
             input_caps: None,
             input_stamps: PendingInputStamps::default(),
+            input_times: PendingByPts::default(),
             held: HeldPictures::default(),
             emitted: 0,
             segment: Segment::new(),
@@ -191,9 +195,10 @@ impl MfDecode {
         decoded: &mut Vec<DecodedPicture>,
     ) -> Result<(), G2gError> {
         let sample = make_input_sample(data, pts_ns)?;
-        // the decoded sample carries the pts back rounded down to 100 ns ticks
+        // media foundation gives the pts back rounded down to 100 ns ticks
         let decoded_pts_ns = mf_ticks_to_ns(ns_to_mf_ticks(pts_ns));
         self.input_stamps.insert(decoded_pts_ns, stamp);
+        self.input_times.insert(decoded_pts_ns, pts_ns);
         if pts_ns != FrameTiming::PTS_NONE {
             self.held.fed(decoded_pts_ns);
         }
@@ -409,6 +414,7 @@ impl AsyncElement for MfDecode {
                         }
                     }
                     self.input_stamps = PendingInputStamps::default();
+                    self.input_times = PendingByPts::default();
                     self.held.clear();
                     self.last_caps = None;
                     out.push(PipelinePacket::Flush).await?;
@@ -443,11 +449,12 @@ impl AsyncElement for MfDecode {
             for d in decoded {
                 let input = self.input_stamps.take(d.pts_ns);
                 self.held.output(d.pts_ns);
-                if !self.segment.presents(d.pts_ns) {
+                let pts_ns = self.input_times.take(d.pts_ns).unwrap_or(d.pts_ns);
+                if !self.segment.presents(pts_ns) {
                     g2g_core::g2g_log!(
                         g2g_core::log::Target::category(g2g_core::AsyncElement::log_category(self)),
                         "dropping frame pts {} outside the segment",
-                        g2g_core::log::ClockTime(d.pts_ns)
+                        g2g_core::log::ClockTime(pts_ns)
                     );
                     continue;
                 }
@@ -480,10 +487,10 @@ impl AsyncElement for MfDecode {
                 let frame = Frame {
                     domain: MemoryDomain::System(SystemSlice::from_boxed(d.nv12)),
                     timing: FrameTiming {
-                        pts_ns: d.pts_ns,
-                        dts_ns: d.pts_ns,
+                        pts_ns,
+                        dts_ns: pts_ns,
                         duration_ns: 0,
-                        capture_ns: d.pts_ns,
+                        capture_ns: pts_ns,
                         arrival_ns: input.arrival_ns,
                         ..FrameTiming::default()
                     },

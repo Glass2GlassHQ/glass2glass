@@ -263,8 +263,6 @@ libraries installed.
   inside an `mdat`, which needs new segment files with one whole fragment each.
 - `mp4mux key-server-aws-credentials`: profiles with `role_arn`, `sso_session` or
   `credential_process`, and the container credentials of ECS and EKS.
-- `mfh264dec` rounds timestamps down to 100 ns, so the first picture can come out
-  ahead of its Segment's start and be dropped: keep the input timestamp.
 - `TextOverlayN` holds decoded pictures until the next subtitle arrives, without a
   limit: the demuxers and `SubParse` need to send a `Gap` while a text track is silent.
 - The ST 2110-40 caption source sends a caption once it is erased: send it when it
