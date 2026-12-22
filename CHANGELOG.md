@@ -6,6 +6,8 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M2795: `hlssink` gives each rotated key its own `key-uri` and `fairplay-key-uri` through `$KID$`, and writes LL-HLS parts under key rotation.
+- M2794: `hlssink` writes key tags after `#EXT-X-MAP`, leaving the init segment clear as RFC 8216bis requires.
 - M2799: `dashsrc` streams encrypted with `cenc` or `cbcs`, key rotation included, decrypt in `qtdemux` and `fmp4demux` from a `CencKeyHandle`.
 - M2793: `mp4mux encryption-keys=` and `crypto-period-duration=` rotate the CENC key in-band through `seig` sample groups.
 - M2792: `hlssink` writes one key tag per DRM system (Widevine, PlayReady, FairPlay) and `SAMPLE-AES-CTR` for `cenc`, and `hlsmultivariantsink` lists them as session keys.

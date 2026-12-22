@@ -62,7 +62,7 @@ use crate::hls::{
 use crate::mp4box::{boxes, find_box, mp4_box, protected_entry_sinf, sample_entries};
 use crate::multifilesink::expand;
 use crate::subparse::{write_cue_block, WEBVTT_HEADER};
-use crate::textencoding::base64_encode;
+use crate::textencoding::{base64_encode, hex_encode};
 use g2g_core::log::short_type_name;
 
 /// # Example
@@ -159,6 +159,9 @@ fn refusal<T>(reason: &str) -> G2gError {
     );
     G2gError::CapsMismatch
 }
+
+// the key-uri and fairplay-key-uri placeholder for the hex KID, one URI per key under key rotation
+const KID_PLACEHOLDER: &str = "$KID$";
 
 fn track_protection(moov: &[u8]) -> Result<Option<CencDefaults>, G2gError> {
     let mut protection = None;
@@ -413,9 +416,10 @@ impl HlsSink {
             key_id,
             key_format: key_format.map(String::from),
         };
+        let key_uri = |template: &str| template.replace(KID_PLACEHOLDER, &hex_encode(&kid));
         let mut keys = Vec::new();
         if !self.key_uri.is_empty() {
-            keys.push(key(self.key_uri.clone(), Some(kid), None));
+            keys.push(key(key_uri(&self.key_uri), Some(kid), None));
         }
         for (_, payload) in boxes(moov_or_moof).filter(|(kind, _)| *kind == b"pssh") {
             let bytes = mp4_box(b"pssh", payload);
@@ -444,7 +448,7 @@ impl HlsSink {
                 return Err(refusal::<Self>("FairPlay decrypts cbcs only, not cenc"));
             }
             keys.push(key(
-                self.fairplay_key_uri.clone(),
+                key_uri(&self.fairplay_key_uri),
                 None,
                 Some(FAIRPLAY_KEY_FORMAT),
             ));
@@ -457,6 +461,32 @@ impl HlsSink {
         Ok(keys)
     }
 
+    // RFC 8216bis 4.4.4.4: key lines apply to whole segments, so every fragment of one must name the same key
+    fn rotating_keys(
+        &self,
+        protection: &CencDefaults,
+        media: &[u8],
+        segment_keys_so_far: Option<&[SegmentKey]>,
+    ) -> Result<Vec<SegmentKey>, G2gError> {
+        let mut signalled = segment_keys_so_far.map(<[SegmentKey]>::to_vec);
+        for (_, moof) in boxes(media).filter(|(kind, _)| *kind == b"moof") {
+            let kid = fragment_seig_kid(moof, protection.scheme).ok_or_else(|| {
+                refusal::<Self>("a segment under key rotation names no key in a seig sample group")
+            })?;
+            let keys = self.segment_keys_for(protection, kid, moof)?;
+            if signalled
+                .as_ref()
+                .is_some_and(|signalled| *signalled != keys)
+            {
+                return Err(refusal::<Self>(
+                    "the key changes inside a segment: make crypto-period-duration a multiple of the segment length",
+                ));
+            }
+            signalled = Some(keys);
+        }
+        signalled.ok_or(G2gError::CapsMismatch)
+    }
+
     fn write_init(&mut self) -> Result<(), G2gError> {
         let init = self.fmp4.init().to_vec();
         let moov = find_box(&init, b"moov").ok_or(G2gError::CapsMismatch)?;
@@ -464,13 +494,12 @@ impl HlsSink {
         self.segment_keys = match &self.protection {
             None => Vec::new(),
             Some(protection) if protection.rotates_keys() => {
-                if !self.key_uri.is_empty() || !self.fairplay_key_uri.is_empty() {
+                let names_one_key =
+                    |uri: &String| !uri.is_empty() && !uri.contains(KID_PLACEHOLDER);
+                if names_one_key(&self.key_uri) || names_one_key(&self.fairplay_key_uri) {
                     return Err(refusal::<Self>(
-                        "key-uri and fairplay-key-uri name one key, and key rotation changes it",
+                        "under key rotation key-uri and fairplay-key-uri need $KID$, so each key gets its own URI",
                     ));
-                }
-                if self.part_target_ms > 0 {
-                    return Err(refusal::<Self>("part-target does not cover key rotation"));
                 }
                 Vec::new()
             }
@@ -518,13 +547,8 @@ impl HlsSink {
             .segment_format
             .ok_or(G2gError::NotConfigured)?
             .content_type();
-        let rotating_protection = self.protection.clone().filter(CencDefaults::rotates_keys);
-        if let Some(protection) = rotating_protection {
-            let moof = find_box(segment, b"moof").ok_or(G2gError::CapsMismatch)?;
-            let kid = fragment_seig_kid(moof, protection.scheme).ok_or_else(|| {
-                refusal::<Self>("a segment under key rotation names no key in a seig sample group")
-            })?;
-            self.segment_keys = self.segment_keys_for(&protection, kid, moof)?;
+        if let Some(protection) = self.protection.clone().filter(CencDefaults::rotates_keys) {
+            self.segment_keys = self.rotating_keys(&protection, segment, None)?;
         }
         let (path, byte_range) = self.write_segment(segment)?;
         self.segments_written += 1;
@@ -628,6 +652,10 @@ impl HlsSink {
         }
         if !self.fmp4.init().is_empty() && self.written_init_segment.is_none() {
             self.write_init()?;
+        }
+        if let Some(protection) = self.protection.clone().filter(CencDefaults::rotates_keys) {
+            let open_segment_keys = (!self.open_parts.is_empty()).then_some(&self.segment_keys[..]);
+            self.segment_keys = self.rotating_keys(&protection, &media, open_segment_keys)?;
         }
         let independent = fragment_info(moof, media.len())?.starts_with_sync_sample;
         let path = self.next_part_path();
@@ -1095,12 +1123,12 @@ static HLSSINK_PROPS: &[PropertySpec] = &[
     PropertySpec::new(
         "key-uri",
         PropKind::Str,
-        "URI of the content key, written as the identity #EXT-X-KEY of an encrypted fMP4 stream (SAMPLE-AES for cbcs, SAMPLE-AES-CTR for cenc); the app serves the key there (empty = not written)",
+        "URI of the content key, written as the identity #EXT-X-KEY of an encrypted fMP4 stream (SAMPLE-AES for cbcs, SAMPLE-AES-CTR for cenc); $KID$ becomes the hex key ID, which key rotation requires; the app serves the key there (empty = not written)",
     ),
     PropertySpec::new(
         "fairplay-key-uri",
         PropKind::Str,
-        "FairPlay key URI (skd://...), written as the com.apple.streamingkeydelivery #EXT-X-KEY of a cbcs-encrypted fMP4 stream (empty = not written)",
+        "FairPlay key URI (skd://...), written as the com.apple.streamingkeydelivery #EXT-X-KEY of a cbcs-encrypted fMP4 stream; $KID$ becomes the hex key ID, which key rotation requires (empty = not written)",
     ),
     PropertySpec::new(
         "part-target",

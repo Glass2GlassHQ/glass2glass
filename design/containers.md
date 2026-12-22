@@ -2297,7 +2297,8 @@ key format, `METHOD=SAMPLE-AES` for `cbcs` and `SAMPLE-AES-CTR` for `cenc`
 (RFC 8216bis 4.4.4.4), written after the `#EXT-X-MAP` as Shaka Packager does,
 since a key line before it also covers the init segment, which stays clear.
 `key-uri` writes the `identity` key, `URI=<key-uri>,KEYID=0x<kid>`, so the app
-serves the 16-byte key there, and `hlssink` never writes it. A Widevine `pssh` in the `moov` becomes a
+serves the 16-byte key there, and `hlssink` never writes it. `$KID$` in
+`key-uri` or `fairplay-key-uri` becomes the hex KID. A Widevine `pssh` in the `moov` becomes a
 `urn:uuid:edef8ba9-...` key whose URI is the box as a base64 data URI, a PlayReady
 one a `com.microsoft.playready` key carrying the PlayReady Object as a UTF-16
 data URI, and `fairplay-key-uri` (an `skd://` URI, `cbcs` only) a
@@ -2311,8 +2312,12 @@ DRM keys, and plays both schemes back to the clear access units
 (`m2784_cenc_packaging`, `m2792_hls_drm_keys`). Under key rotation (a zero `tenc`
 KID) each segment's keys come from its first `moof`, the KID from its `seig` entry
 and the Widevine and PlayReady data from its `pssh` boxes, so the key lines change
-with the crypto period. `key-uri`, `fairplay-key-uri` and `part-target` fail with
-rotation, and `hlsmultivariantsink` writes no session key for it.
+with the crypto period. A `key-uri` or `fairplay-key-uri` without `$KID$` fails
+under rotation, so each key gets its own URI, where Shaka Packager writes one URI
+for every period. A key line covers whole segments, so a segment whose fragments
+name two keys fails, and with `part-target` the key line of the segment being
+written comes before its first part. `hlsmultivariantsink` writes no session key
+for rotation (`m2795_hls_key_rotation`).
 
 A `Caps::Text{Utf8}` input, such as `subparse` output, is segmented into WebVTT
 files on fixed `target-duration` windows, so the playlist also covers the time
