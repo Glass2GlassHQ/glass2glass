@@ -213,6 +213,42 @@ fn expand_text_format(fv: Option<&FieldVal>) -> Option<Vec<TextFormat>> {
     })
 }
 
+// gst tells AAC (`mpegversion` 2 or 4) from MP2 and MP3 (`mpegversion` 1) by these fields
+fn mpeg_audio_formats(mpegversion: Option<&str>, layer: Option<&str>) -> Option<Vec<AudioFormat>> {
+    match (mpegversion, layer) {
+        (None | Some("2" | "4"), None) => Some(alloc::vec![AudioFormat::Aac]),
+        (Some("1"), None) => Some(alloc::vec![AudioFormat::Mp2, AudioFormat::Mp3]),
+        (None | Some("1"), Some("2")) => Some(alloc::vec![AudioFormat::Mp2]),
+        (None | Some("1"), Some("3")) => Some(alloc::vec![AudioFormat::Mp3]),
+        _ => None,
+    }
+}
+
+fn expand_mpeg_audio(
+    mpegversion: Option<&FieldVal>,
+    layer: Option<&FieldVal>,
+) -> Option<Vec<AudioFormat>> {
+    fn choices<'a>(field: Option<&'a FieldVal<'a>>) -> Option<Vec<Option<&'a str>>> {
+        match field {
+            None => Some(alloc::vec![None]),
+            Some(FieldVal::One(value)) => Some(alloc::vec![Some(*value)]),
+            Some(FieldVal::List(values)) => Some(values.iter().map(|value| Some(*value)).collect()),
+            Some(FieldVal::Range(..) | FieldVal::Caps(_)) => None,
+        }
+    }
+    let mut formats = Vec::new();
+    for mpegversion in choices(mpegversion)? {
+        for layer in choices(layer)? {
+            for format in mpeg_audio_formats(mpegversion, layer)? {
+                if !formats.contains(&format) {
+                    formats.push(format);
+                }
+            }
+        }
+    }
+    Some(formats)
+}
+
 fn parse_mpegh_stream_format(s: &str) -> Option<AudioFormat> {
     match s {
         "mhas" => Some(AudioFormat::MpeghMhas),
@@ -577,8 +613,7 @@ impl CapsSet {
             "audio/x-vorbis" => audio_set(&[AudioFormat::Vorbis]),
             "audio/x-alac" => audio_set(&[AudioFormat::Alac]),
             "audio/x-mpeg-h" => audio_set(&expand_mpegh_stream_format(fv("stream-format"))?),
-            // gst names AAC `audio/mpeg` (with mpegversion=4, which we don't require).
-            "audio/mpeg" => audio_set(&[AudioFormat::Aac]),
+            "audio/mpeg" => audio_set(&expand_mpeg_audio(fv("mpegversion"), fv("layer"))?),
             // The text media types `Caps::to_gst_string` prints, so a caps a g2g
             // element announced parses back into the same set.
             "text/x-raw" => Some(CapsSet::from_alternatives(
@@ -833,6 +868,42 @@ fn parse_rate(s: &str) -> Option<Rate> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mpeg_audio_is_told_apart_by_version_and_layer() {
+        let formats = |text: &str| -> Option<Vec<AudioFormat>> {
+            let set = CapsSet::from_gst_string(text)?;
+            let format_of = |caps: &Caps| match caps {
+                Caps::Audio { format, .. } => *format,
+                other => panic!("{text} parses to {other:?}"),
+            };
+            Some(set.alternatives().iter().map(format_of).collect())
+        };
+        use AudioFormat::{Aac, Mp2, Mp3};
+        for (text, expected) in [
+            ("audio/mpeg", &[Aac][..]),
+            ("audio/mpeg,mpegversion=4", &[Aac]),
+            ("audio/mpeg,mpegversion=(int)2", &[Aac]),
+            ("audio/mpeg,mpegversion={2,4}", &[Aac]),
+            ("audio/mpeg,mpegversion=(int)1,layer=(int)3", &[Mp3]),
+            ("audio/mpeg,mpegversion=1,layer=2", &[Mp2]),
+            ("audio/mpeg,mpegversion=1", &[Mp2, Mp3]),
+        ] {
+            assert_eq!(formats(text).as_deref(), Some(expected), "{text}");
+        }
+        assert_eq!(formats("audio/mpeg,mpegversion=1,layer=1"), None);
+        assert_eq!(formats("audio/mpeg,mpegversion=4,layer=3"), None);
+        for format in [Aac, Mp2, Mp3] {
+            let caps = Caps::Audio {
+                format,
+                channels: 2,
+                sample_rate: 44_100,
+                channel_layout: ChannelLayout::UNSPECIFIED,
+            };
+            let parsed = CapsSet::from_gst_string(&caps.to_gst_string()).unwrap();
+            assert_eq!(parsed.alternatives(), [caps]);
+        }
+    }
 
     #[test]
     fn every_pcm_format_parses_back_from_what_it_prints() {

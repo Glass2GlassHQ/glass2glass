@@ -993,8 +993,7 @@ pub(crate) fn codec_gst_media_type(c: VideoCodec) -> String {
         VideoCodec::WebP => "image/webp",
         // GStreamer distinguishes MPEG versions with a `mpegversion` field on
         // `video/mpeg`; g2g's media-type string carries no fields, so MPEG-1/2
-        // video and MPEG-4 Part 2 share it here the way mp2 and AAC share
-        // `audio/mpeg` below (the codec split lives in the caps).
+        // video and MPEG-4 Part 2 share it here (the codec split lives in the caps).
         VideoCodec::Mpeg4Part2 | VideoCodec::Mpeg2 => "video/mpeg",
         // JPEG XS codestream (GStreamer's `jpegxsdec` / `jpegxsenc` caps).
         VideoCodec::JpegXs => "image/x-jxsc",
@@ -1079,12 +1078,8 @@ fn audio_gst_media_type(f: AudioFormat) -> (String, Option<&'static str>) {
     let (media_type, format) = match f {
         AudioFormat::Aac => ("audio/mpeg", None),
         AudioFormat::Opus => ("audio/x-opus", None),
-        // gst distinguishes mp2 from AAC by mpegversion/layer on audio/mpeg; the
-        // bare media type is the same. This helper carries no version field, so
-        // mp2 shares the AAC media type here (the codec split lives in the caps).
-        AudioFormat::Mp2 => ("audio/mpeg", None),
-        // Same story as mp2: gst separates mp3 by mpegversion/layer fields.
-        AudioFormat::Mp3 => ("audio/mpeg", None),
+        AudioFormat::Mp2 => ("audio/mpeg,mpegversion=1,layer=2", None),
+        AudioFormat::Mp3 => ("audio/mpeg,mpegversion=1,layer=3", None),
         AudioFormat::Speex => ("audio/x-speex", None),
         AudioFormat::Ac3 => ("audio/x-ac3", None),
         AudioFormat::Flac => ("audio/x-flac", None),

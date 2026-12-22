@@ -387,7 +387,8 @@ GStreamer caps strings parse to the typed `Caps` enum and back:
 - **string → `Caps`**: `g2g_plugins::capsfilter::parse_caps("video/x-raw,format=NV12,width=640,height=480,framerate=30/1")`
   ([g2g-plugins/src/capsfilter.rs](g2g-plugins/src/capsfilter.rs)). Media types:
   `video/x-raw`, `video/x-h264`/`h265`/`vp8`/`vp9`/`av1`, `image/jpeg`,
-  `audio/x-raw`, `audio/x-opus`, `audio/mpeg` (AAC). Format names are
+  `audio/x-raw`, `audio/x-opus`, `audio/mpeg` (AAC, or MP2 / MP3 with
+  `mpegversion=1,layer=2` / `layer=3`). Format names are
   case-insensitive (`NV12` or `nv12`). A `video/x-raw` with no `format` expands
   to all raw formats and is narrowed at negotiation.
 - **`Caps` → string**: `caps.to_gst_string()` ([g2g-core/src/caps.rs](g2g-core/src/caps.rs))

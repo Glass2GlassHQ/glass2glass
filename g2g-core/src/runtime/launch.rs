@@ -70,7 +70,7 @@ use alloc::boxed::Box;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
-use crate::caps::{Caps, CapsSet};
+use crate::caps::{AudioFormat, Caps, CapsSet};
 use crate::caps_transform::CapsTransform;
 use crate::element::DynAsyncElement;
 use crate::fanout::DynMultiOutputSource;
@@ -1806,6 +1806,13 @@ fn parse_profile_stream(part: &str) -> Result<ProfileStream, ParseError> {
     let kind = single_caps(media_type).ok_or_else(unknown_stream)?;
     let video = matches!(kind, Caps::CompressedVideo { .. } | Caps::RawVideo { .. });
     let audio = matches!(kind, Caps::Audio { .. });
+    let is_mpeg_audio = matches!(
+        kind,
+        Caps::Audio {
+            format: AudioFormat::Aac,
+            ..
+        }
+    );
     let mut stream = ProfileStream {
         caps: kind,
         width: None,
@@ -1834,6 +1841,8 @@ fn parse_profile_stream(part: &str) -> Result<ProfileStream, ParseError> {
             "rate" if audio => {
                 stream.sample_rate = Some(profile_number(part, key, value, MAX_PROFILE_VALUE)? as u32)
             }
+            // the fields that tell MP2 and MP3 from AAC, read with the caps below
+            "mpegversion" | "layer" if is_mpeg_audio => {}
             "channels" if audio => {
                 stream.channels = Some(profile_number(part, key, value, MAX_CHANNELS)? as u8)
             }
