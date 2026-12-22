@@ -78,6 +78,7 @@ use ffmpeg::Rational;
 use ffmpeg_next as ffmpeg;
 
 use crate::ffmpegdec::{open_hw_device, AvBufferRef};
+use crate::scte35::SpliceKeyframes;
 use g2g_core::caps::framerate_q16_to_fraction;
 use g2g_core::log::short_type_name;
 use g2g_core::{
@@ -322,6 +323,7 @@ pub struct FfmpegVideoEnc {
     input_arrivals: crate::ptsmap::PendingByPts<u64>,
     /// A downstream PLI latched a keyframe request; the next encode forces an IDR.
     force_keyframe: bool,
+    splice_keyframes: SpliceKeyframes,
     /// Shed-layer idle (`Bitrate(0)`): most frames are skipped unencoded;
     /// a sparse 1-in-32 keep-alive encode keeps the push cadence (and thus the
     /// reverse-signal path that will deliver the resume target) alive.
@@ -383,6 +385,7 @@ impl FfmpegVideoEnc {
             caps_sent: false,
             input_arrivals: Default::default(),
             force_keyframe: false,
+            splice_keyframes: SpliceKeyframes::default(),
             idle: false,
             idle_skip: 0,
             pending: Vec::new(),
@@ -1276,6 +1279,7 @@ impl AsyncElement for FfmpegVideoEnc {
             if !self.configured {
                 return Err(G2gError::NotConfigured);
             }
+            self.force_keyframe |= self.splice_keyframes.starts_at(&packet)?;
             match packet {
                 PipelinePacket::DataFrame(frame) => {
                     self.input_arrivals

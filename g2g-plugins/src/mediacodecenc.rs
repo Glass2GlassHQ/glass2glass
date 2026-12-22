@@ -57,6 +57,7 @@ use crate::mediacodec_common::{
     queue_input, BUFFER_FLAG_CODEC_CONFIG, BUFFER_FLAG_END_OF_STREAM, BUFFER_FLAG_KEY_FRAME,
     MAX_OUTPUT_POLLS,
 };
+use crate::scte35::SpliceKeyframes;
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
@@ -124,6 +125,7 @@ pub struct MediaCodecEnc {
     last_caps: Option<Caps>,
     emitted: u64,
     force_keyframe: bool,
+    splice_keyframes: SpliceKeyframes,
 }
 
 // SAFETY: like `MediaCodecDec`, the codec pointer is only ever touched from the
@@ -163,6 +165,7 @@ impl MediaCodecEnc {
             last_caps: None,
             emitted: 0,
             force_keyframe: false,
+            splice_keyframes: SpliceKeyframes::default(),
         }
     }
 
@@ -463,6 +466,7 @@ impl AsyncElement for MediaCodecEnc {
                 return Err(G2gError::NotConfigured);
             }
             let mut encoded = Vec::new();
+            self.force_keyframe |= self.splice_keyframes.starts_at(&packet)?;
             match packet {
                 PipelinePacket::DataFrame(frame) => {
                     let slice = frame

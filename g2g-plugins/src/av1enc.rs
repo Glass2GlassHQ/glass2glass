@@ -48,6 +48,8 @@ use g2g_core::{
     PropValue, PropertySpec, Rate, RawVideoFormat, VideoCodec,
 };
 
+use crate::scte35::SpliceKeyframes;
+
 use rav1e::prelude::{
     ChromaSampling, ColorDescription, ColorPrimaries as RavPrimaries, Config, Context,
     EncoderConfig, EncoderStatus, FrameParameters, FrameTypeOverride,
@@ -111,6 +113,7 @@ pub struct Av1Enc {
     /// A downstream element (e.g. a WebRTC sink on a remote PLI) asked for a
     /// keyframe; the next `encode` overrides the frame type to Key and clears it.
     force_keyframe: bool,
+    splice_keyframes: SpliceKeyframes,
     /// Target bitrate (bits/second) from a property or downstream congestion
     /// control, or `None` when not rate-targeted. A change rebuilds the rav1e
     /// context. Mutually exclusive with `quantizer`.
@@ -164,6 +167,7 @@ impl Av1Enc {
             caps_sent: false,
             input_arrivals: Default::default(),
             force_keyframe: false,
+            splice_keyframes: SpliceKeyframes::default(),
             bitrate_bps: None,
             quantizer: None,
             max_key_frame_interval: DEFAULT_MAX_KEY_FRAME_INTERVAL,
@@ -744,6 +748,7 @@ impl AsyncElement for Av1Enc {
             if !self.configured {
                 return Err(G2gError::NotConfigured);
             }
+            self.force_keyframe |= self.splice_keyframes.starts_at(&packet)?;
             match packet {
                 PipelinePacket::DataFrame(frame) => {
                     self.input_arrivals

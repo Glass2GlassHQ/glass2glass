@@ -87,6 +87,7 @@ use g2g_core::{
 };
 
 use crate::display_aspect::display_aspect;
+use crate::scte35::SpliceKeyframes;
 
 /// Default constant target bitrate (bits/second). 4 Mbps, a 1080p30 default that
 /// matches [`crate::ffmpegenc`].
@@ -157,6 +158,7 @@ pub struct NvEnc {
     /// Latched IDR request. Starts `true` so the very first frame is a keyframe;
     /// a downstream PLI re-latches it.
     force_keyframe: bool,
+    splice_keyframes: SpliceKeyframes,
     configured: bool,
 }
 
@@ -342,6 +344,7 @@ impl NvEnc {
             caps_sent: false,
             input_arrivals: Default::default(),
             force_keyframe: true,
+            splice_keyframes: SpliceKeyframes::default(),
             reference_pts: alloc::collections::VecDeque::new(),
             invalidate_from_pts_ns: None,
             configured: false,
@@ -1392,6 +1395,7 @@ impl AsyncElement for NvEnc {
             if !self.configured {
                 return Err(G2gError::NotConfigured);
             }
+            self.force_keyframe |= self.splice_keyframes.starts_at(&packet)?;
             match packet {
                 PipelinePacket::DataFrame(frame) => {
                     self.input_arrivals

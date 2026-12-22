@@ -25,6 +25,7 @@ use v4l::v4l_sys::{
 use crate::dmabufmap::dmabuf_len;
 use crate::h264parse::H264_MACROBLOCK_SIZE;
 use crate::paddedrows::dmabuf_plane_layout;
+use crate::scte35::SpliceKeyframes;
 use crate::v4l2ioctl::{v4l2_ioctl, zeroed_arg};
 use crate::v4l2stateless::{
     buffer_arg, buffer_timestamp, find_m2m_nodes, open_node, planes_buffer_arg, request_buffers,
@@ -590,6 +591,7 @@ pub struct V4l2StatelessEnc<C: V4l2StatelessEncoder> {
     session: Option<EncodeSession>,
     bitrate_control: Option<BitrateControl>,
     force_keyframe: bool,
+    splice_keyframes: SpliceKeyframes,
     emitted: u64,
     caps_sent: bool,
     input_arrivals: crate::ptsmap::PendingByPts<u64>,
@@ -610,6 +612,7 @@ impl<C: V4l2StatelessEncoder> V4l2StatelessEnc<C> {
             session: None,
             bitrate_control: None,
             force_keyframe: false,
+            splice_keyframes: SpliceKeyframes::default(),
             emitted: 0,
             caps_sent: false,
             input_arrivals: Default::default(),
@@ -933,6 +936,7 @@ impl<C: V4l2StatelessEncoder> AsyncElement for V4l2StatelessEnc<C> {
         out: &'a mut dyn OutputSink,
     ) -> Self::ProcessFuture<'a> {
         Box::pin(async move {
+            self.force_keyframe |= self.splice_keyframes.starts_at(&packet)?;
             match packet {
                 PipelinePacket::DataFrame(frame) => {
                     self.input_arrivals

@@ -124,3 +124,8 @@ pub(crate) fn splice_ticks(section: &[u8]) -> u64 {
     let time_at = 14 + if section[13] == SPLICE_INSERT { 6 } else { 0 };
     (field_33_bits(4) + field_33_bits(time_at)) % (1 << 33)
 }
+
+// its splice_time specifies no time
+pub(crate) fn immediate_time_signal() -> Vec<u8> {
+    section(0x06, &[0x7F], &[])
+}

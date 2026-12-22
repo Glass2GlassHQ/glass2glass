@@ -38,6 +38,7 @@ use objc2_core_foundation::{CFBoolean, CFDictionary, CFRetained, CFString, CFTyp
 // matches the FFI signatures exactly (same as VtDecode).
 #[allow(non_camel_case_types)]
 type OSStatus = i32;
+use crate::scte35::SpliceKeyframes;
 use crate::videotoolbox_common::{cm_time, cm_time_invalid, cmtime_to_ns};
 use objc2_core_media::{
     kCMVideoCodecType_H264, kCMVideoCodecType_HEVC, kCMVideoCodecType_HEVCWithAlpha, CMBlockBuffer,
@@ -168,6 +169,7 @@ pub struct VtEncode {
     last_caps: Option<Caps>,
     emitted: u64,
     force_keyframe: bool,
+    splice_keyframes: SpliceKeyframes,
 }
 
 // SAFETY: a `VTCompressionSession` and the CoreMedia objects are CoreFoundation
@@ -213,6 +215,7 @@ impl VtEncode {
             last_caps: None,
             emitted: 0,
             force_keyframe: false,
+            splice_keyframes: SpliceKeyframes::default(),
         }
     }
 
@@ -436,6 +439,7 @@ impl AsyncElement for VtEncode {
             if !self.configured {
                 return Err(G2gError::NotConfigured);
             }
+            self.force_keyframe |= self.splice_keyframes.starts_at(&packet)?;
             match packet {
                 PipelinePacket::DataFrame(frame) => {
                     match &frame.domain {

@@ -9,11 +9,10 @@ use g2g_core::time::{ns_to_ticks, ticks_to_ns};
 
 use crate::mpd::{EventStream, PresentationEvent};
 use crate::mpegts::PES_CLOCK_HZ;
-use crate::scte35::{splice_command, splice_time_ns, SpliceCommand};
+use crate::scte35::{
+    splice_command, splice_time_ns, SpliceCommand, SplicePoints, SPLICE_TOLERANCE_NS,
+};
 use crate::textencoding::base64_encode;
-
-// a frame stamped by a coarser clock than the cue starts a few ticks to either side of its splice time
-pub(crate) const SPLICE_TOLERANCE_NS: u64 = 1_000_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct MediaTime {
@@ -40,13 +39,6 @@ impl MediaTime {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct SplicePoint {
-    // `None` for a time_signal
-    event_id: Option<u32>,
-    media_ns: u64,
-}
-
 // SCTE 214-1 and DASH-IF IOP 4.3 clause 5.5.3.3
 pub(crate) const SCTE35_INBAND_SCHEME: &str = "urn:scte:scte35:2013:bin";
 pub(crate) const SCTE35_MPD_SCHEME: &str = "urn:scte:scte35:2014:xml+bin";
@@ -64,8 +56,7 @@ pub(crate) struct SpliceEvent {
 pub(crate) struct SpliceSchedule {
     // the input whose keyframes decide where a Period starts, the first one a cue arrives on
     pub(crate) lead_input: Option<usize>,
-    // soonest first
-    points: Vec<SplicePoint>,
+    points: SplicePoints,
     // never empty
     period_starts: Vec<MediaTime>,
     events: Vec<SpliceEvent>,
@@ -76,7 +67,7 @@ impl Default for SpliceSchedule {
     fn default() -> Self {
         Self {
             lead_input: None,
-            points: Vec::new(),
+            points: SplicePoints::default(),
             period_starts: Vec::from([MediaTime::ZERO]),
             events: Vec::new(),
             last_event_id: 0,
@@ -97,7 +88,7 @@ impl SpliceSchedule {
         let to_media = |ns: u64| u64::try_from(i128::from(ns) - media_lag_ns).unwrap_or(0);
         let (event_ns, duration_ns) = match command {
             SpliceCommand::Cancel { event_id } => {
-                self.points.retain(|point| point.event_id != Some(event_id));
+                self.points.cancel(event_id);
                 (to_media(cue_pts_ns), None)
             }
             SpliceCommand::Splice {
@@ -107,18 +98,8 @@ impl SpliceSchedule {
             } => {
                 let splice_ns = pts.map_or(cue_pts_ns, |pts| splice_time_ns(pts, cue_pts_ns));
                 let media_ns = to_media(splice_ns);
-                if event_id.is_some() {
-                    self.points.retain(|point| point.event_id != event_id);
-                }
-                self.points.push(SplicePoint { event_id, media_ns });
-                if let Some(ended) = break_duration.filter(|ended| ended.auto_return) {
-                    self.points.push(SplicePoint {
-                        event_id,
-                        media_ns: media_ns.saturating_add(ticks_to_ns(ended.ticks, PES_CLOCK_HZ)),
-                    });
-                }
+                self.points.add(event_id, media_ns, break_duration);
                 self.drop_points_up_to_last_period();
-                self.points.sort_by_key(|point| point.media_ns);
                 let duration_ns = break_duration
                     .map(|splice_break| ticks_to_ns(splice_break.ticks, PES_CLOCK_HZ));
                 (media_ns, duration_ns)
@@ -135,7 +116,7 @@ impl SpliceSchedule {
 
     fn drop_points_up_to_last_period(&mut self) {
         let started = self.last_period_start().as_ns() + SPLICE_TOLERANCE_NS;
-        self.points.retain(|point| point.media_ns > started);
+        self.points.drop_up_to(started);
     }
 
     fn last_period_start(&self) -> MediaTime {
@@ -146,7 +127,7 @@ impl SpliceSchedule {
     }
 
     pub(crate) fn next_splice_ns(&self) -> Option<u64> {
-        self.points.first().map(|point| point.media_ns)
+        self.points.next_ns()
     }
 
     pub(crate) fn cancel_all(&mut self) {
@@ -156,10 +137,8 @@ impl SpliceSchedule {
     pub(crate) fn start_period(&mut self, start: MediaTime) {
         // the splice happens on the keyframe that starts the Period
         for event in &mut self.events {
-            let starts_period = self.points.iter().any(|point| {
-                point.media_ns == event.media_ns
-                    && point.media_ns <= start.as_ns() + SPLICE_TOLERANCE_NS
-            });
+            let starts_period = self.points.contains(event.media_ns)
+                && event.media_ns <= start.as_ns() + SPLICE_TOLERANCE_NS;
             if starts_period {
                 event.media_ns = start.as_ns();
             }

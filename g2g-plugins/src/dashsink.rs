@@ -24,9 +24,7 @@ use g2g_core::{
 
 use crate::cenc::{parse_pssh, parse_sinf, PLAYREADY_SYSTEM_ID, WIDEVINE_SYSTEM_ID};
 use crate::dashlowlatency::{share_availability_time_offset, ChunkedTrack, ListedSegment};
-use crate::dashsplice::{
-    MediaTime, SpliceEvent, SpliceSchedule, SCTE35_INBAND_SCHEME, SPLICE_TOLERANCE_NS,
-};
+use crate::dashsplice::{MediaTime, SpliceEvent, SpliceSchedule, SCTE35_INBAND_SCHEME};
 use crate::dashts::{TsFrame, TsInput, TsProgram};
 use crate::filesink::path_io_err;
 use crate::fmp4segment::{
@@ -47,6 +45,7 @@ use crate::mpd::{
     SPATIAL_RELATIONSHIP_SCHEME,
 };
 use crate::mpegts::PES_CLOCK_HZ;
+use crate::scte35::SPLICE_TOLERANCE_NS;
 use crate::textencoding::{base64_encode, uuid_text};
 
 const MEDIA_TEMPLATE: &str = "$RepresentationID$_$Number%05d$.m4s";

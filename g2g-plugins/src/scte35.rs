@@ -4,12 +4,13 @@
 
 use alloc::vec::Vec;
 
-#[cfg(feature = "dash")]
+use g2g_core::log::short_type_name;
 use g2g_core::time::{ns_to_ticks, ticks_to_ns};
+use g2g_core::{G2gError, PipelinePacket};
 
-#[cfg(feature = "dash")]
 use crate::bereader::{take_be_u16, take_be_u32};
 use crate::mpegcrc::{crc32_mpeg2, PSI_SECTION_CRC_INIT};
+use crate::mpegts::PES_CLOCK_HZ;
 
 pub const TABLE_ID_SPLICE_INFO: u8 = 0xFC;
 // the registration descriptor SCTE 35 puts in the PMT program_info loop
@@ -26,11 +27,8 @@ const PTS_ADJUSTMENT_AT: usize = 4;
 const PTS_ADJUSTMENT_TOP_BIT: u8 = 0x01;
 const PTS_MODULUS: i128 = 1 << 33;
 const SPLICE_NULL_COMMAND: u8 = 0x00;
-#[cfg(feature = "dash")]
 const SPLICE_INSERT_COMMAND: u8 = 0x05;
-#[cfg(feature = "dash")]
 const TIME_SIGNAL_COMMAND: u8 = 0x06;
-#[cfg(feature = "dash")]
 const SEGMENTATION_DESCRIPTOR_TAG: u8 = 0x02;
 // section_syntax_indicator 0, private_indicator 0, sap_type 3 (not specified)
 const SAP_TYPE_UNSPECIFIED_FLAGS: u8 = 0x30;
@@ -67,17 +65,15 @@ pub fn shift_pts_adjustment(section: &[u8], ticks: i64) -> Option<Vec<u8>> {
     Some(out)
 }
 
-#[cfg(feature = "dash")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct BreakDuration {
-    pub(crate) ticks: u64,
+pub struct BreakDuration {
+    pub ticks: u64,
     // the break ends by itself, with no second cue
-    pub(crate) auto_return: bool,
+    pub auto_return: bool,
 }
 
-#[cfg(feature = "dash")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SpliceCommand {
+pub enum SpliceCommand {
     Cancel {
         event_id: u32,
     },
@@ -91,7 +87,6 @@ pub(crate) enum SpliceCommand {
 }
 
 // 33 bits, the top one in the low bit of the first byte
-#[cfg(feature = "dash")]
 fn take_33_bits(data: &[u8], at: &mut usize) -> Option<u64> {
     let top = u64::from(*data.get(*at)? & 0x01);
     *at += 1;
@@ -99,7 +94,6 @@ fn take_33_bits(data: &[u8], at: &mut usize) -> Option<u64> {
 }
 
 // the outer `None` is a truncated section, the inner one a splice_time without a time
-#[cfg(feature = "dash")]
 fn take_splice_time(data: &[u8], at: &mut usize) -> Option<Option<u64>> {
     const TIME_SPECIFIED: u8 = 0x80;
     if data.get(*at)? & TIME_SPECIFIED == 0 {
@@ -110,7 +104,6 @@ fn take_splice_time(data: &[u8], at: &mut usize) -> Option<Option<u64>> {
 }
 
 // one time_signal can open several nested segments, each with a descriptor, and `loop_field` starts at descriptor_loop_length
-#[cfg(feature = "dash")]
 fn longest_segmentation_ticks(loop_field: &[u8]) -> Option<u64> {
     let mut at = 0usize;
     let loop_length = usize::from(take_be_u16(loop_field, &mut at)?);
@@ -127,7 +120,6 @@ fn longest_segmentation_ticks(loop_field: &[u8]) -> Option<u64> {
 }
 
 // `None` for a cancelled segment, and for one that states no duration
-#[cfg(feature = "dash")]
 fn segmentation_ticks(body: &[u8]) -> Option<u64> {
     const EVENT_CANCELLED: u8 = 0x80;
     const PROGRAM_SEGMENTATION: u8 = 0x80;
@@ -154,8 +146,7 @@ fn segmentation_ticks(body: &[u8]) -> Option<u64> {
 }
 
 // `None` for a malformed or encrypted section and for a command that splices nothing
-#[cfg(feature = "dash")]
-pub(crate) fn splice_command(section: &[u8]) -> Option<SpliceCommand> {
+pub fn splice_command(section: &[u8]) -> Option<SpliceCommand> {
     const ENCRYPTED_PACKET: u8 = 0x80;
     const COMMAND_TYPE_AT: usize = 13;
     const EVENT_CANCELLED: u8 = 0x80;
@@ -230,9 +221,7 @@ pub(crate) fn splice_command(section: &[u8]) -> Option<SpliceCommand> {
 }
 
 // the 33-bit `pts` as the pipeline time nearest `reference_ns`
-#[cfg(feature = "dash")]
-pub(crate) fn splice_time_ns(pts: u64, reference_ns: u64) -> u64 {
-    use crate::mpegts::PES_CLOCK_HZ;
+pub fn splice_time_ns(pts: u64, reference_ns: u64) -> u64 {
     let modulus = PTS_MODULUS as i64;
     let reference = ns_to_ticks(reference_ns, PES_CLOCK_HZ);
     let ahead = (pts as i64 - (reference % modulus as u64) as i64).rem_euclid(modulus);
@@ -259,6 +248,118 @@ pub fn splice_null() -> Vec<u8> {
     let crc = crc32_mpeg2(PSI_SECTION_CRC_INIT, &section);
     section.extend_from_slice(&crc.to_be_bytes());
     section
+}
+
+// a frame stamped by a coarser clock than the cue starts a few ticks to either side of its splice time
+pub(crate) const SPLICE_TOLERANCE_NS: u64 = 1_000_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SplicePoint {
+    // `None` for a time_signal
+    event_id: Option<u32>,
+    at_ns: u64,
+}
+
+// the splices still ahead, soonest first
+#[derive(Debug, Default)]
+pub(crate) struct SplicePoints(Vec<SplicePoint>);
+
+impl SplicePoints {
+    // a later cue for the same event moves its splices
+    pub(crate) fn add(
+        &mut self,
+        event_id: Option<u32>,
+        splice_ns: u64,
+        break_duration: Option<BreakDuration>,
+    ) {
+        if let Some(event_id) = event_id {
+            self.cancel(event_id);
+        }
+        let break_end_ns = break_duration
+            .filter(|splice_break| splice_break.auto_return)
+            .map(|ended| splice_ns.saturating_add(ticks_to_ns(ended.ticks, PES_CLOCK_HZ)));
+        self.0.extend(
+            core::iter::once(splice_ns)
+                .chain(break_end_ns)
+                .map(|at_ns| SplicePoint { event_id, at_ns }),
+        );
+        self.0.sort_by_key(|point| point.at_ns);
+    }
+
+    pub(crate) fn cancel(&mut self, event_id: u32) {
+        self.0.retain(|point| point.event_id != Some(event_id));
+    }
+
+    pub(crate) fn drop_up_to(&mut self, ns: u64) {
+        self.0.retain(|point| point.at_ns > ns);
+    }
+
+    pub(crate) fn next_ns(&self) -> Option<u64> {
+        self.0.first().map(|point| point.at_ns)
+    }
+
+    #[cfg(feature = "dash")]
+    pub(crate) fn contains(&self, ns: u64) -> bool {
+        self.0.iter().any(|point| point.at_ns == ns)
+    }
+
+    #[cfg(feature = "dash")]
+    pub(crate) fn clear(&mut self) {
+        self.0.clear();
+    }
+}
+
+// tells a video encoder which frames open at a splice, from the cues arriving with them
+#[derive(Debug, Default)]
+pub struct SpliceKeyframes {
+    points: SplicePoints,
+    last_splice_ns: Option<u64>,
+}
+
+impl SpliceKeyframes {
+    // whether `packet` is the first frame at or after a splice time, which has to be a keyframe
+    pub fn starts_at(&mut self, packet: &PipelinePacket) -> Result<bool, G2gError> {
+        match packet {
+            PipelinePacket::SpliceInfo(cue) => {
+                let section = cue.domain.require_system_slice(short_type_name::<Self>())?;
+                self.note_cue(section, cue.timing.pts_ns);
+                Ok(false)
+            }
+            PipelinePacket::DataFrame(frame) => Ok(frame.timing.pts().is_some_and(|pts_ns| {
+                let reached_ns = pts_ns.saturating_add(SPLICE_TOLERANCE_NS);
+                let due = self.points.next_ns().is_some_and(|ns| ns <= reached_ns);
+                if due {
+                    self.points.drop_up_to(reached_ns);
+                    self.last_splice_ns = Some(reached_ns);
+                }
+                due
+            })),
+            PipelinePacket::Flush => {
+                *self = Self::default();
+                Ok(false)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    fn note_cue(&mut self, section: &[u8], cue_pts_ns: u64) {
+        match splice_command(section) {
+            Some(SpliceCommand::Splice {
+                event_id,
+                pts,
+                break_duration,
+            }) => {
+                let splice_ns = pts.map_or(cue_pts_ns, |pts| splice_time_ns(pts, cue_pts_ns));
+                self.points.add(event_id, splice_ns, break_duration);
+                // a cue can be repeated after its splice
+                if let Some(last_splice_ns) = self.last_splice_ns {
+                    self.points.drop_up_to(last_splice_ns);
+                }
+            }
+            Some(SpliceCommand::Cancel { event_id }) => self.points.cancel(event_id),
+            None => {}
+        }
+    }
 }
 
 #[cfg(test)]
@@ -307,7 +408,6 @@ mod tests {
         assert!(shift_pts_adjustment(&whole[..whole.len() - 1], 0).is_none());
     }
 
-    #[cfg(feature = "dash")]
     #[test]
     fn a_splice_insert_command_gives_its_adjusted_time() {
         assert_eq!(
@@ -324,7 +424,6 @@ mod tests {
         assert_eq!(splice_command(&splice_null()), None);
     }
 
-    #[cfg(feature = "dash")]
     #[test]
     fn a_splice_time_lands_beside_its_cue_across_the_33_bit_wrap() {
         const WRAP: u64 = 1 << 33;

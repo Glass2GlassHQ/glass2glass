@@ -78,6 +78,7 @@ use crate::mfcommon::{
     output_provides_samples, pack_u32_pair, process_output, read_sample_bytes, sample_time_ns,
     send_drain_command, OutputPull,
 };
+use crate::scte35::SpliceKeyframes;
 use g2g_core::caps::framerate_q16_to_fraction;
 use g2g_core::frame::Frame;
 use g2g_core::log::Target;
@@ -223,6 +224,7 @@ pub struct MfEncode {
     /// buffers, so the request is informational.
     requested_alloc: Option<AllocationParams>,
     force_keyframe: bool,
+    splice_keyframes: SpliceKeyframes,
 }
 
 // SAFETY: `IMFTransform` is a COM interface and thus `!Send` by default. Same
@@ -255,6 +257,7 @@ impl MfEncode {
             input_stamps: PendingInputStamps::default(),
             requested_alloc: None,
             force_keyframe: false,
+            splice_keyframes: SpliceKeyframes::default(),
         }
     }
 
@@ -791,6 +794,7 @@ impl AsyncElement for MfEncode {
                 return Err(G2gError::NotConfigured);
             }
             let mut encoded = Vec::new();
+            self.force_keyframe |= self.splice_keyframes.starts_at(&packet)?;
             match packet {
                 PipelinePacket::DataFrame(frame) => {
                     // the encoded sample carries the pts back rounded down to 100 ns ticks

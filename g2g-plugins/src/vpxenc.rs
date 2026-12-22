@@ -29,6 +29,8 @@ use g2g_core::{
     PropKind, PropValue, PropertySpec, Rate, RawVideoFormat, VideoCodec,
 };
 
+use crate::scte35::SpliceKeyframes;
+
 #[allow(non_camel_case_types, dead_code, unreachable_pub)]
 mod ffi {
     include!(concat!(env!("OUT_DIR"), "/vpx_ffi.rs"));
@@ -64,6 +66,7 @@ pub struct VpxEnc {
     emitted: u64,
     caps_sent: bool,
     input_arrivals: crate::ptsmap::PendingByPts<u64>,
+    splice_keyframes: SpliceKeyframes,
     configured: bool,
 }
 
@@ -102,6 +105,7 @@ impl VpxEnc {
             emitted: 0,
             caps_sent: false,
             input_arrivals: Default::default(),
+            splice_keyframes: SpliceKeyframes::default(),
             configured: false,
         }
     }
@@ -551,6 +555,9 @@ impl AsyncElement for VpxEnc {
         Box::pin(async move {
             if !self.configured {
                 return Err(G2gError::NotConfigured);
+            }
+            if self.splice_keyframes.starts_at(&packet)? && self.enc.is_some() {
+                self.build_encoder()?;
             }
             match packet {
                 PipelinePacket::DataFrame(frame) => {

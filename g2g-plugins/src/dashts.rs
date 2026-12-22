@@ -8,7 +8,6 @@ use alloc::vec::Vec;
 use g2g_core::time::ns_to_ticks;
 use g2g_core::FrameTiming;
 
-use crate::dashsplice::SPLICE_TOLERANCE_NS;
 use crate::fmp4segment::MediaSegment;
 use crate::hlsmultivariantsink::{TsCodecProbe, NO_TS_CODECS, UNNAMED_TS_CODEC};
 use crate::mp4box::SampleEntryInfo;
@@ -16,6 +15,7 @@ use crate::mpegts::{
     packet_payload, packet_pid, pes_start_pts, starts_unit, unit_packets, PES_CLOCK_HZ,
     TS_PACKET_LEN,
 };
+use crate::scte35::SPLICE_TOLERANCE_NS;
 use crate::tssegment::{TsSegment, TsSegmenter};
 
 // ISO/IEC 13818-1 table 2-3 reserves this PID, and ISO/IEC 23009-1 5.10.3.3.5 puts emsg boxes on it

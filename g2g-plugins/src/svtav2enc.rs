@@ -13,6 +13,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::av2obu::{stamp_decode_times, TemporalUnitSplitter, TimedUnit};
+use crate::scte35::SpliceKeyframes;
 use g2g_core::caps::{framerate_q16_to_fraction, ASSUMED_FRAMERATE_Q16};
 use g2g_core::log::short_type_name;
 use g2g_core::memory::{DomainSet, MemoryDomainKind};
@@ -107,6 +108,7 @@ pub struct SvtAv2Enc {
     emitted: u64,
     input_arrivals: crate::ptsmap::PendingByPts<u64>,
     keyframe_requested: bool,
+    splice_keyframes: SpliceKeyframes,
 }
 
 impl SvtAv2Enc {
@@ -654,6 +656,7 @@ impl AsyncElement for SvtAv2Enc {
         out: &'a mut dyn OutputSink,
     ) -> Self::ProcessFuture<'a> {
         Box::pin(async move {
+            self.keyframe_requested |= self.splice_keyframes.starts_at(&packet)?;
             match packet {
                 PipelinePacket::DataFrame(frame) => {
                     let picture = frame

@@ -592,6 +592,13 @@ is sparse, minutes between sections, and a pad of its own would hold back the
 muxer's merge until the next one. The packet passes through parsers, decoders
 and encoders unchanged, so a transcode keeps its cues.
 
+A video encoder that answers keyframe requests also starts a keyframe at the first
+frame at or after each splice time, and at the end of an auto-return break
+(`scte35::SpliceKeyframes`). It sets the same flag as a request from downstream, so
+`dashsink splice-periods=true` after a transcode starts the Period on the splice frame.
+A cancelled splice, and a cue repeated after its splice, start none
+(`m2906_splice_keyframes`).
+
 `tsdemux` reassembles sections on any PMT stream of type 0x86, keeps those
 whose CRC checks out, and sends each on its video port just before the next
 access unit. A section's splice time plus its `pts_adjustment` lands on the
@@ -3208,8 +3215,9 @@ open when the cue arrives, announced by an `InbandEventStream` on each video set
 `emsg` boxes in transport packets of PID 0x0004, which ISO/IEC 13818-1 reserves for
 adaptive streaming. Each box starts a payload unit and adaptation field stuffing fills
 its last packet. They are version 0, whose time counts from the segment's start, since
-version 1 counts on a movie timeline (`m2905_ts_inband_events`). DASH-IF IOP 4.3 clause 5.5.3.3
-lists both schemes, and names SCTE 214-1 and 214-3 as their source. An event's `id`
+version 1 counts on a movie timeline (`m2905_ts_inband_events`). DASH-IF IOP 4.3
+clause 5.5.3.3 lists both schemes, and names SCTE 214-1 and 214-3 as their source. An
+event's `id`
 counts distinct sections, since a cue-out and its cue-in share a splice event id,
 and its duration is the `splice_insert` break duration, or for a `time_signal` the
 longest `segmentation_duration` of its segmentation descriptors

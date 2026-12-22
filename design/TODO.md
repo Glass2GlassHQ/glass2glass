@@ -254,8 +254,8 @@ libraries installed.
 
 ## Adaptive streaming (HLS / DASH)
 
-- Video encoders open an IDR at an SCTE-35 splice time, so a transcode with
-  `dashsink splice-periods=true` starts the Period on the splice frame.
+- `v4l2h264enc`, `v4l2vp8enc` and the WebCodecs encoder answer keyframe requests and
+  open a keyframe at an SCTE-35 splice time.
 - `dashsrc`: keep to the target latency of a `ServiceDescription` while playing, by
   changing the playback rate between `PlaybackRate@min` and `@max`, and measure the
   latency from the `ProducerReferenceTime`.

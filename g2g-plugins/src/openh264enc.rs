@@ -24,6 +24,7 @@ use openh264::formats::YUVSlices;
 use openh264::{OpenH264API, Timestamp};
 
 use crate::h264parse::H264_MAX_QP;
+use crate::scte35::SpliceKeyframes;
 
 // gst openh264enc defaults
 const DEFAULT_BITRATE_BPS: u32 = 128_000;
@@ -177,6 +178,7 @@ pub struct OpenH264Enc {
     emitted: u64,
     caps_sent: bool,
     input_arrivals: crate::ptsmap::PendingByPts<u64>,
+    splice_keyframes: SpliceKeyframes,
 }
 
 impl core::fmt::Debug for OpenH264Enc {
@@ -209,6 +211,7 @@ impl OpenH264Enc {
             emitted: 0,
             caps_sent: false,
             input_arrivals: Default::default(),
+            splice_keyframes: SpliceKeyframes::default(),
         }
     }
 
@@ -586,6 +589,11 @@ impl AsyncElement for OpenH264Enc {
         Box::pin(async move {
             if self.encoder.is_none() {
                 return Err(G2gError::NotConfigured);
+            }
+            if self.splice_keyframes.starts_at(&packet)? {
+                if let Some(encoder) = self.encoder.as_mut() {
+                    encoder.force_intra_frame();
+                }
             }
             match packet {
                 PipelinePacket::DataFrame(frame) => {
