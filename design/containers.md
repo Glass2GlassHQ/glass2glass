@@ -2372,7 +2372,10 @@ table resolves alongside it, with indices below 0x10001 resolving against the
 track's `stbl` table and fragment-local ones above it, per 14496-12, strictly
 scoped. A subsample map that overruns its sample is an error, never a partial
 decrypt. A clear track stays a normal demux, and an encrypted track with no key
-fails loud.
+fails loud. `mp4demuxn` decrypts a progressive file too, reading the `senc` in
+each encrypted track's `stbl` through the same per-sample crypto resolution as a
+`traf`. A progressive file whose aux info sits only behind `saiz` and `saio`,
+with no `senc`, fails.
 
 ### DASH encryption
 
@@ -2401,8 +2404,8 @@ property after a builder's store, or after the other property, fails
 
 ### mp4mux encryption
 
-`mp4mux` (`mp4-cenc`) writes Common Encryption in the fragmented layout, as
-ffmpeg's mov muxer does, with clear keys set by `encryption-scheme`,
+`mp4mux` (`mp4-cenc`) writes Common Encryption in both layouts, as ffmpeg's mov
+muxer does, with clear keys set by `encryption-scheme`,
 `encryption-key`, `encryption-kid` and `encryption-iv`. `sinkN-encryption-kid`
 and `sinkN-encryption-key` give input pad N its own key, as a GPAC DRM file's
 `CrypTrack` or a Shaka Packager `--keys` label does, for pads 0 to 7. A track
@@ -2444,7 +2447,16 @@ PlayReady fixtures are Shaka Packager's boxes (`tools/drm-pssh-fixtures.sh`). Ea
 no subsample map, `cbcs` audio, writes none of them, and readers protect the
 whole sample under the constant IV. `saiz` sizes an entry in one byte, so a sample
 whose entry passes 255 bytes, about 40 subsamples, fails. Other codecs (VP8,
-AV2, MPEG-4 Part 2, MP3, ALAC) and progressive files fail `configure`. `ivfdemux` negotiates a VP8 placeholder before it reads its file
+AV2, MPEG-4 Part 2, MP3, ALAC) fail `configure`.
+
+The progressive layout (`fragmented=false`) puts `saiz`, a version 1 `saio` and
+`senc` in each encrypted track's `stbl`, after the chunk offsets, as ffmpeg's mov
+muxer does (GPAC puts the `senc` in the `trak`). The `saio` holds the absolute
+file offset of the first `senc` entry, written once the `moov` has its place in
+the file, ahead of the `mdat` under `faststart` or after it otherwise. Key
+rotation stays fragmented and fails configure here. MP4Box `-decrypt`, ffmpeg's
+`-decryption_key` and `mp4demuxn` read the output back to the clear packets
+(`m2798_cenc_progressive`). Shaka Packager reads no encrypted progressive file. `ivfdemux` negotiates a VP8 placeholder before it reads its file
 header, so an encrypting line puts `vp9parse` or `av1parse` after it.
 
 Key rotation takes `encryption-keys`, one `kid:key` pair per crypto period, and

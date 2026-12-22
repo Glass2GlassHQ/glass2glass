@@ -6,6 +6,7 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M2798: `mp4mux` writes Common Encryption in progressive files, and `mp4demuxn` decrypts them.
 - M2836: `dashsink` writes the subtitle Role on wvtt and stpp AdaptationSets.
 - M2835: `mp4mux image-sequence` writes HEIF and AVIF image sequences.
 - M2837: `dashsink` packages H.265 tile sets, with one shared init segment, a segment stream per track, and GPAC's SRD descriptors and dependencyId.

@@ -2593,14 +2593,29 @@ fn clear_sample_bytes<'a>(
     if !encrypted {
         return Ok(Cow::Borrowed(sample.bytes));
     }
+    decrypted_sample_bytes(
+        sample.bytes,
+        sample.crypt.as_ref(),
+        sample.fragment_at,
+        decrypt,
+    )
+}
+
+// an encrypted track's sample, in a copy unless its crypto marks it clear
+fn decrypted_sample_bytes<'a>(
+    bytes: &'a [u8],
+    crypt: Option<&SampleCrypt>,
+    stream_at: u64,
+    decrypt: &mut Option<SampleDecrypt<'_>>,
+) -> Result<Cow<'a, [u8]>, G2gError> {
     // Fewer crypto records than samples: fail rather than emit ciphertext.
-    let crypt = sample.crypt.as_ref().ok_or(G2gError::CapsMismatch)?;
+    let crypt = crypt.ok_or(G2gError::CapsMismatch)?;
     if !crypt.protected {
-        return Ok(Cow::Borrowed(sample.bytes));
+        return Ok(Cow::Borrowed(bytes));
     }
     let decrypt = decrypt.as_deref_mut().ok_or(G2gError::CapsMismatch)?;
-    let mut buf = sample.bytes.to_vec();
-    decrypt(crypt, sample.fragment_at, &mut buf)?;
+    let mut buf = bytes.to_vec();
+    decrypt(crypt, stream_at, &mut buf)?;
     Ok(Cow::Owned(buf))
 }
 
@@ -2915,7 +2930,8 @@ fn parse_progressive_track(
     timescale: u32,
     framing: SampleFraming,
 ) -> Result<Vec<Sample>, G2gError> {
-    ProgressiveTrackIndex::read(stbl, timescale, framing, data.len() as u64)?.unpack_all(data)
+    ProgressiveTrackIndex::read(stbl, timescale, framing, data.len() as u64)?
+        .unpack_all(data, &mut None)
 }
 
 #[derive(Debug, Clone)]
@@ -2951,6 +2967,8 @@ pub(crate) struct ProgressiveTrackIndex {
     framing: SampleFraming,
     timescale: u32,
     pub(crate) samples: Vec<StoredSample>,
+    // an encrypted track's crypto per stsz sample, from the senc in its stbl
+    crypts: Option<Vec<SampleCrypt>>,
     description_param_sets: Vec<Option<EntryParamSets>>,
     // libavformat parses the keyframes from the video headers when the stss lists no sample
     keyframes_unlisted: bool,
@@ -2979,6 +2997,7 @@ impl ProgressiveTrackIndex {
                     framing,
                     timescale,
                     samples: quicktime_chunk_samples(&chunks, timescale, sound, default_size),
+                    crypts: None,
                     description_param_sets: Vec::new(),
                     keyframes_unlisted: false,
                     stts_runs: Vec::new(),
@@ -3088,6 +3107,7 @@ impl ProgressiveTrackIndex {
             framing,
             timescale,
             samples: Vec::new(),
+            crypts: None,
             description_param_sets: Vec::new(),
             keyframes_unlisted: false,
             stts_runs,
@@ -3144,14 +3164,18 @@ impl ProgressiveTrackIndex {
     }
 
     // every sample `data` holds, in decode order: a truncated file ends the track at its last whole sample
-    fn unpack_all(&self, data: &[u8]) -> Result<Vec<Sample>, G2gError> {
+    fn unpack_all(
+        &self,
+        data: &[u8],
+        decrypt: &mut Option<SampleDecrypt<'_>>,
+    ) -> Result<Vec<Sample>, G2gError> {
         let mut samples = Vec::with_capacity(self.samples.len());
         for stored in &self.samples {
             let bytes = usize::try_from(stored.offset)
                 .ok()
                 .and_then(|offset| data.get(offset..))
                 .unwrap_or_default();
-            if let Some(sample) = self.unpack(stored, bytes)? {
+            if let Some(sample) = self.unpack(stored, bytes, decrypt)? {
                 samples.push(sample);
             }
             if (bytes.len() as u64) < stored.len {
@@ -3166,6 +3190,7 @@ impl ProgressiveTrackIndex {
         &self,
         stored: &StoredSample,
         bytes: &[u8],
+        decrypt: &mut Option<SampleDecrypt<'_>>,
     ) -> Result<Option<Sample>, G2gError> {
         if let SampleFraming::Pcm(pcm) = self.framing {
             return Ok(self.unpack_pcm_frames(stored, pcm, bytes));
@@ -3184,9 +3209,18 @@ impl ProgressiveTrackIndex {
         let Some(raw) = whole.or(cut) else {
             return Ok(None);
         };
+        let raw = match &self.crypts {
+            Some(crypts) => decrypted_sample_bytes(
+                raw,
+                crypts.get(stored.first_sample),
+                stored.offset,
+                decrypt,
+            )?,
+            None => Cow::Borrowed(raw),
+        };
         let annexb = match self.framing {
             SampleFraming::Video(codec) => {
-                let annexb = elementary_video_sample(codec, raw.into())?;
+                let annexb = elementary_video_sample(codec, raw)?;
                 let switched_sets = stored.switched_description.and_then(|description| {
                     self.description_param_sets
                         .get(description.wrapping_sub(1) as usize)
@@ -3196,17 +3230,17 @@ impl ProgressiveTrackIndex {
                     _ => annexb,
                 }
             }
-            SampleFraming::PassThrough | SampleFraming::TaggedVideo => raw.to_vec(),
-            SampleFraming::Tx3gText => deframe_tx3g(raw),
-            SampleFraming::WvttText => deframe_wvtt(raw),
-            SampleFraming::ClosedCaption(format) => deframe_cc(raw, format),
-            SampleFraming::RawVideo(framing) => match raw_video_sample(raw, framing) {
+            SampleFraming::PassThrough | SampleFraming::TaggedVideo => raw.into_owned(),
+            SampleFraming::Tx3gText => deframe_tx3g(&raw),
+            SampleFraming::WvttText => deframe_wvtt(&raw),
+            SampleFraming::ClosedCaption(format) => deframe_cc(&raw, format),
+            SampleFraming::RawVideo(framing) => match raw_video_sample(&raw, framing) {
                 Some(frame) => frame,
                 None => return Ok(None),
             },
             SampleFraming::Pcm(_) => unreachable!("PCM tracks return per chunk above"),
             #[cfg(feature = "ffmpeg-long-tail")]
-            SampleFraming::QuickTimeChunks(_) => raw.to_vec(),
+            SampleFraming::QuickTimeChunks(_) => raw.into_owned(),
         };
         let keyframe = match self.framing {
             SampleFraming::Video(codec) if self.keyframes_unlisted => {
@@ -3483,13 +3517,14 @@ pub(crate) fn moov_holds_samples(moov: &[u8]) -> bool {
 pub(crate) fn parse_progressive_multi(
     data: &[u8],
     tracks: &[TrackHeader],
+    mut decrypt: Option<SampleDecrypt<'_>>,
 ) -> Result<Vec<(u32, Sample)>, G2gError> {
     let moov = find_box(data, b"moov").ok_or(G2gError::CapsMismatch)?;
     let mut out = Vec::new();
     for (track_id, index) in progressive_track_indexes(moov, tracks, data.len() as u64)? {
         out.extend(
             index
-                .unpack_all(data)?
+                .unpack_all(data, &mut decrypt)?
                 .into_iter()
                 .map(|sample| (track_id, sample)),
         );
@@ -3514,6 +3549,9 @@ pub(crate) fn progressive_track_indexes(
         let stbl = find_path(mdia, &[b"minf", b"stbl"]).ok_or(G2gError::CapsMismatch)?;
         let framing = SampleFraming::of(&track.kind);
         let mut index = ProgressiveTrackIndex::read(stbl, track.timescale, framing, stream_len)?;
+        if let Some(cenc) = &track.cenc {
+            index.crypts = Some(fragment_sample_crypt(stbl, &[], cenc, index.samples.len())?);
+        }
         // an stss listing only some samples does not make an intra-only codec's other samples depend on them
         let every_sample_sync = match &track.kind {
             TrackKind::Video { codec, .. } => intra_only(*codec),
@@ -4725,7 +4763,7 @@ mod tests {
         let file = include_bytes!("../tests/fixtures/h264_64x48_negative_cts.mp4");
         let tracks = parse_all_tracks(file).expect("moov parses");
         let start_ns = tracks[0].presentation_segment().start;
-        let samples = parse_progressive_multi(file, &tracks).expect("samples parse");
+        let samples = parse_progressive_multi(file, &tracks, None).expect("samples parse");
         let running: Vec<u64> = samples
             .iter()
             .map(|(_, sample)| sample.pts_ns - start_ns)
@@ -5500,7 +5538,8 @@ mod tests {
         assert!(find_box(&file, b"moof").is_none(), "fixture is progressive");
         let tracks = parse_all_tracks(&file).expect("two tracks");
         assert_eq!(tracks.len(), 2);
-        let samples = parse_progressive_multi(&file, &tracks).expect("progressive multi parse");
+        let samples =
+            parse_progressive_multi(&file, &tracks, None).expect("progressive multi parse");
         assert_eq!(samples.len(), 4, "two video + two audio samples");
         let order: Vec<u32> = samples.iter().map(|(id, _)| *id).collect();
         assert_eq!(order, [1, 2, 2, 1], "interleaved by decode time");
@@ -5815,10 +5854,13 @@ mod tests {
             timescale: u32::from(SAMPLE_RATE),
             samples: quicktime_chunk_samples(&chunks, u32::from(SAMPLE_RATE), sound, 1),
             description_param_sets: Vec::new(),
+            crypts: None,
             keyframes_unlisted: false,
             stts_runs: Vec::new(),
         };
-        let samples = index.unpack_all(&data).expect("the chunks unpack");
+        let samples = index
+            .unpack_all(&data, &mut None)
+            .expect("the chunks unpack");
         assert_eq!(samples.len(), 2);
         assert_eq!(samples[1].annexb, data[stored_bytes..]);
         assert_eq!(
@@ -5894,10 +5936,13 @@ mod tests {
                 })
                 .collect(),
             description_param_sets: Vec::new(),
+            crypts: None,
             keyframes_unlisted: false,
             stts_runs: Vec::new(),
         };
-        let samples = index.unpack_all(&[short, &stored].concat()).unwrap();
+        let samples = index
+            .unpack_all(&[short, &stored].concat(), &mut None)
+            .unwrap();
         assert_eq!(samples.len(), 1);
         assert_eq!(samples[0].pts_ns, 1_000_000);
         assert_eq!(samples[0].annexb, expected);

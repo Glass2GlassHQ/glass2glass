@@ -46,6 +46,8 @@ use g2g_core::{
 };
 
 use crate::demuxseek::{with_stream_time, DemuxSeek};
+#[cfg(feature = "mp4-cenc")]
+use crate::fmp4::SampleDecrypt;
 use crate::fmp4::{
     clip_stored_pcm, edit_track_samples, moov_holds_samples, movie_duration_ns, parse_all_tracks,
     parse_chapters, parse_fragments_multi, parse_progressive_multi, prepend_param_sets,
@@ -928,24 +930,30 @@ impl Mp4DemuxN {
         fragment_starts: &mut FragmentStarts,
     ) -> Result<Vec<(u32, Sample)>, G2gError> {
         #[cfg(feature = "mp4-cenc")]
-        if let Some(keys) = self.cenc_keys.store().cloned() {
-            let mut decrypt = move |sc: &crate::cenc::SampleCrypt, at: u64, buf: &mut [u8]| {
+        let mut decryptor = self.decryptor();
+        #[cfg(feature = "mp4-cenc")]
+        let decrypt = decryptor.as_mut().map(|d| d as SampleDecrypt<'_>);
+        #[cfg(not(feature = "mp4-cenc"))]
+        let decrypt = None;
+        parse_fragments_multi(data, tracks, base_offset, fragment_starts, decrypt)
+    }
+
+    // decrypts a sample under the key its KID or stream position names, None without keys
+    #[cfg(feature = "mp4-cenc")]
+    fn decryptor(
+        &self,
+    ) -> Option<impl FnMut(&crate::cenc::SampleCrypt, u64, &mut [u8]) -> Result<(), G2gError>> {
+        let keys = self.cenc_keys.store().cloned()?;
+        Some(
+            move |sc: &crate::cenc::SampleCrypt, at: u64, buf: &mut [u8]| {
                 let key = keys
                     .lock()
                     .expect("key handle poisoned")
                     .resolve(&sc.kid, at)
                     .ok_or(G2gError::CapsMismatch)?;
                 crate::cenc::decrypt_sample(buf, sc, &key)
-            };
-            return parse_fragments_multi(
-                data,
-                tracks,
-                base_offset,
-                fragment_starts,
-                Some(&mut decrypt),
-            );
-        }
-        parse_fragments_multi(data, tracks, base_offset, fragment_starts, None)
+            },
+        )
     }
 
     // a source parked at the end of the stream can still seek back to the mdat after the moov is read
@@ -1220,7 +1228,15 @@ impl Mp4DemuxN {
         let mut forwarded = self.forwarded_tracks(&tracks);
         let moov = find_box(&self.buf, b"moov").ok_or(G2gError::CapsMismatch)?;
         let mut samples = if find_box(moov, b"mvex").is_none() || moov_holds_samples(moov) {
-            parse_progressive_multi(&self.buf, &forwarded)?
+            {
+                #[cfg(feature = "mp4-cenc")]
+                let mut decryptor = self.decryptor();
+                #[cfg(feature = "mp4-cenc")]
+                let decrypt = decryptor.as_mut().map(|d| d as SampleDecrypt<'_>);
+                #[cfg(not(feature = "mp4-cenc"))]
+                let decrypt = None;
+                parse_progressive_multi(&self.buf, &forwarded, decrypt)?
+            }
         } else {
             Vec::new()
         };
@@ -1366,7 +1382,15 @@ impl Mp4DemuxN {
             if !complete && input == ByteInput::Open {
                 break;
             }
-            let sample = index.unpack(stored, available)?;
+            let sample = {
+                #[cfg(feature = "mp4-cenc")]
+                let mut decryptor = self.decryptor();
+                #[cfg(feature = "mp4-cenc")]
+                let mut decrypt = decryptor.as_mut().map(|d| d as SampleDecrypt<'_>);
+                #[cfg(not(feature = "mp4-cenc"))]
+                let mut decrypt = None;
+                index.unpack(stored, available, &mut decrypt)?
+            };
             stream.ended[track] = !complete;
             stream.next += 1;
             let Some(sample) = sample else {

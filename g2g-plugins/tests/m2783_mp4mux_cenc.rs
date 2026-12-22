@@ -175,7 +175,6 @@ async fn bad_encryption_settings_fail_configure() {
             .unwrap();
         mux
     };
-    let progressive = encrypting_mux(1, "cenc").with_fragmented(false);
     let cbcs_with_a_cenc_iv = {
         let mut mux = encrypting_mux(1, "cbcs");
         mux.set_property("encryption-iv", PropValue::Str("0011223344556677".into()))
@@ -185,7 +184,6 @@ async fn bad_encryption_settings_fail_configure() {
     for (name, mut mux) in [
         ("missing key", missing_key),
         ("missing kid", missing_kid),
-        ("progressive", progressive),
         ("cbcs with an 8-byte iv", cbcs_with_a_cenc_iv),
     ] {
         assert!(mux.configure_pipeline(0, video_caps).is_err(), "{name}");

@@ -81,7 +81,7 @@ use crate::heif::ImageInput;
 use crate::livemux::{wall_clock_ns, LiveMuxDeadline, LIVE_MUX_LATENCY_PROPERTY};
 use crate::mp4audiosink::{esds, AAC_OBJECT_TYPE, AUDIO_STREAM_TYPE, VISUAL_STREAM_TYPE};
 use crate::mp4box::{
-    audio_sample_entry, ftyp, ftyp_cmaf, full_box, mp4_box, orientation_matrix,
+    audio_sample_entry, be32, boxes_at, ftyp, ftyp_cmaf, full_box, mp4_box, orientation_matrix,
     packed_mdhd_language, prft, put_box_header, styp_cmaf, udta_with_tags, BOX_HEADER_LEN,
     ISO_AUDIO_SAMPLE_SIZE, MATRIX, UNDETERMINED_MDHD_LANGUAGE,
 };
@@ -553,6 +553,7 @@ struct ProgSample {
     /// constant instead of dithering by a tick.
     composition_offset: u32,
     sample_description_index: u32,
+    encryption: Option<SampleEncryption>,
 }
 
 /// One buffered sample of an in-progress fragment (batched mode).
@@ -769,8 +770,8 @@ impl Mp4MuxN {
             return Ok(());
         };
         let refuse = |reason| refused_input_because(short_type_name::<Self>(), caps, reason);
-        if !self.fragmented {
-            return Err(refuse("encryption writes the fragmented layout only"));
+        if !self.fragmented && self.encryption_settings.crypto_period_ms > 0 {
+            return Err(refuse("key rotation writes the fragmented layout only"));
         }
         let rule = match kind {
             PadKind::Video {
@@ -1497,7 +1498,14 @@ impl Mp4MuxN {
         // sample tables are written together. A frame with no decode timestamp of
         // its own (or one past its PTS, which `ctts` version 0 cannot express)
         // decodes when it presents, the common no-reorder case.
+        let decode_time = self.decode_time[input];
         if !self.fragmented {
+            #[cfg(feature = "mp4-cenc")]
+            let encryption = self
+                .encrypt(input, &mut sample, decode_time, timescale)
+                .await?;
+            #[cfg(not(feature = "mp4-cenc"))]
+            let encryption = None;
             self.samples.push(ProgSample {
                 input,
                 bytes: sample,
@@ -1506,6 +1514,7 @@ impl Mp4MuxN {
                 dts: ns_to_ticks(dts_ns, timescale),
                 composition_offset: ns_to_ticks(pts_ns - dts_ns, timescale) as u32,
                 sample_description_index: self.later_sample_entries[input].len() as u32 + 1,
+                encryption,
             });
             return Ok(());
         }
@@ -1526,7 +1535,6 @@ impl Mp4MuxN {
         }
 
         let write_prft = self.write_prft;
-        let decode_time = self.decode_time[input];
         #[cfg(feature = "mp4-cenc")]
         let encryption = self
             .encrypt(input, &mut sample, decode_time, timescale)
@@ -1867,6 +1875,7 @@ impl Mp4MuxN {
         }
 
         let metadata = self.moov_metadata();
+        let head_len = head.len() as u64;
         // The sample tables address the mdat by absolute file offset, so the
         // moov's contents depend on where the mdat lands. `force_co64` pins the
         // chunk-offset entry width, which is the only thing that can change the
@@ -1893,10 +1902,16 @@ impl Mp4MuxN {
                     segment_duration: tables.as_ref().map_or(0, |t| t.track_duration),
                 })
                 .collect();
-            av_moov(&self.inits, Some(&tables), &metadata, &edits)
+            let mut moov = av_moov(&self.inits, Some(&tables), &metadata, &edits);
+            let moov_start = if self.faststart {
+                head_len
+            } else {
+                mdat_start.saturating_add(mdat_len)
+            };
+            patch_stbl_aux_offsets(&mut moov, moov_start);
+            moov
         };
 
-        let head_len = head.len() as u64;
         let (moov, mdat_start) = if self.faststart {
             // moov first: its size shifts the mdat, which changes the offsets the
             // moov itself stores. Pin the entry width from an upper bound on the
@@ -1996,7 +2011,7 @@ macro_rules! mp4mux_props {
             PropertySpec::new(
                 "encryption-scheme",
                 PropKind::Str,
-                "Common Encryption scheme: none, cenc (AES-CTR) or cbcs (AES-CBC, 1:9 video pattern); fragmented layout only",
+                "Common Encryption scheme: none, cenc (AES-CTR) or cbcs (AES-CBC, 1:9 video pattern)",
             )
             .with_default("none"),
             #[cfg(feature = "mp4-cenc")]
@@ -2827,6 +2842,21 @@ fn track_tables(
     }
     let chunk_box = full_box(if needs_co64 { b"co64" } else { b"stco" }, 0, 0, &chunks);
 
+    let encryptions: Vec<&SampleEncryption> = idx
+        .iter()
+        .filter_map(|&i| samples[i].encryption.as_ref())
+        .collect();
+    let aux_boxes = sample_aux_boxes(&encryptions).map_or_else(Vec::new, |aux| {
+        // saio version 1 holds a 64-bit offset, written by patch_stbl_aux_offsets
+        let saio = full_box(
+            b"saio",
+            1,
+            0,
+            &[1u32.to_be_bytes(), [0; 4], [0; 4]].concat(),
+        );
+        [aux.saiz, saio, aux.senc].concat()
+    });
+
     TrackTables {
         tables: [
             full_box(b"stts", 0, 0, &stts),
@@ -2835,11 +2865,54 @@ fn track_tables(
             full_box(b"stsc", 0, 0, &stsc),
             full_box(b"stsz", 0, 0, &stsz),
             chunk_box,
+            aux_boxes,
         ]
         .concat(),
         media_duration,
         track_duration: presentation_duration(media_duration, media_time, init.timescale()),
         later_sample_entries: Vec::new(),
+    }
+}
+
+// the absolute start of the first `kind` child in data[start..end], a box this muxer built
+fn child_box_start(data: &[u8], start: usize, end: usize, kind: &[u8; 4]) -> Option<usize> {
+    boxes_at(&data[start..end])
+        .find(|(child, _, _)| *child == kind)
+        .map(|(_, _, at)| start + at)
+}
+
+// saio's offset is absolute in a progressive file, so it is known only once the moov is placed
+fn patch_stbl_aux_offsets(moov: &mut [u8], moov_file_offset: u64) {
+    // saio version 1: version and flags, entry_count, then the 64-bit offset
+    const SAIO_OFFSET_AT: usize = BOX_HEADER_LEN + 8;
+    let box_end = |data: &[u8], at: usize| at + be32(data, at).expect("a built box") as usize;
+    let mut trak_at = BOX_HEADER_LEN;
+    while let Some(trak) = child_box_start(moov, trak_at, moov.len(), b"trak") {
+        let trak_end = box_end(moov, trak);
+        trak_at = trak_end;
+        let stbl = [b"mdia", b"minf", b"stbl"]
+            .iter()
+            .try_fold(trak, |container, kind| {
+                child_box_start(
+                    moov,
+                    container + BOX_HEADER_LEN,
+                    box_end(moov, container),
+                    kind,
+                )
+            });
+        let Some(stbl) = stbl else {
+            continue;
+        };
+        let stbl_end = box_end(moov, stbl);
+        let (Some(saio), Some(senc)) = (
+            child_box_start(moov, stbl + BOX_HEADER_LEN, stbl_end, b"saio"),
+            child_box_start(moov, stbl + BOX_HEADER_LEN, stbl_end, b"senc"),
+        ) else {
+            continue;
+        };
+        let entries = moov_file_offset + (senc + SENC_ENTRIES_AT) as u64;
+        moov[saio + SAIO_OFFSET_AT..saio + SAIO_OFFSET_AT + 8]
+            .copy_from_slice(&entries.to_be_bytes());
     }
 }
 
@@ -3474,14 +3547,16 @@ fn tfhd(track_id: u32, cmaf: bool) -> Vec<u8> {
     full_box(b"tfhd", 0, 0x020002, &p)
 }
 
-// a fragment's saiz and senc, which a track whose samples carry no IV or subsample map goes without
-struct FragmentAuxBoxes {
+// a run of samples' saiz and senc, which a track whose samples carry no IV or subsample map goes without
+struct SampleAuxBoxes {
     saiz: Vec<u8>,
     senc: Vec<u8>,
 }
 
-fn fragment_aux_boxes(samples: &[FragmentSample<'_>]) -> Option<FragmentAuxBoxes> {
-    let entries: Vec<&SampleEncryption> = samples.iter().filter_map(|s| s.encryption).collect();
+// senc's entries start past its header, version, flags and sample count
+const SENC_ENTRIES_AT: usize = BOX_HEADER_LEN + 8;
+
+fn sample_aux_boxes(entries: &[&SampleEncryption]) -> Option<SampleAuxBoxes> {
     let aux_info: Vec<Vec<u8>> = entries.iter().map(|entry| entry.aux_info()).collect();
     if aux_info.iter().all(Vec::is_empty) {
         return None;
@@ -3513,7 +3588,7 @@ fn fragment_aux_boxes(samples: &[FragmentSample<'_>]) -> Option<FragmentAuxBoxes
         senc_flags,
         &[sample_count.to_vec(), aux_info.concat()].concat(),
     );
-    Some(FragmentAuxBoxes {
+    Some(SampleAuxBoxes {
         saiz: full_box(b"saiz", 0, 0, &saiz),
         senc,
     })
@@ -3557,7 +3632,8 @@ pub(crate) fn av_fragment(
     samples: &[FragmentSample<'_>],
     key_group: Option<&FragmentKeyGroup>,
 ) {
-    let aux = fragment_aux_boxes(samples);
+    let encryptions: Vec<&SampleEncryption> = samples.iter().filter_map(|s| s.encryption).collect();
+    let aux = sample_aux_boxes(&encryptions);
     let moof_pssh = key_group.map_or(&[][..], |group| &group.pssh[..]);
     let build_moof = |data_offset: u32, aux_offset: u32| -> Vec<u8> {
         let mfhd = full_box(b"mfhd", 0, 0, &(sequence as u32).to_be_bytes());
@@ -3607,7 +3683,7 @@ pub(crate) fn av_fragment(
     let moof_len = build_moof(0, 0).len();
     // senc closes the traf and the moof's pssh boxes follow the traf, senc's entries start past its version, flags and sample count
     let aux_offset = aux.as_ref().map_or(0, |aux| {
-        moof_len - moof_pssh.len() - aux.senc.len() + BOX_HEADER_LEN + 8
+        moof_len - moof_pssh.len() - aux.senc.len() + SENC_ENTRIES_AT
     });
     let payload_len: usize = samples.iter().map(|s| s.bytes.len()).sum();
     out.reserve(moof_len + BOX_HEADER_LEN + payload_len);
