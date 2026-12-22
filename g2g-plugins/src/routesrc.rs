@@ -33,18 +33,12 @@ use crate::numbuffers::{
 };
 use crate::oneport::OnePortSink;
 use crate::route::{ReceivedObject, RouteFlow, RouteReceiver, MAX_DATAGRAM_LEN};
-use crate::routesettings::{DEFAULT_PORT, DVB_MABR_PROTOCOL, ROUTE_PROTOCOL};
+use crate::routesettings::{SessionProtocol, DEFAULT_PORT, ROUTE_PROTOCOL};
 use crate::udpsocket::{bind_udp_socket, comma_list, unspecified_address, MulticastJoin, UdpBind};
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Protocol {
-    Route,
-    DvbMabr,
-}
 
 #[derive(Debug, Clone)]
 struct RouteSession {
-    protocol: Protocol,
+    protocol: SessionProtocol,
     // empty finds the session in an ATSC 3.0 service list table
     address: String,
     port: u16,
@@ -57,7 +51,7 @@ struct RouteSession {
 impl Default for RouteSession {
     fn default() -> Self {
         Self {
-            protocol: Protocol::Route,
+            protocol: SessionProtocol::Route,
             address: String::new(),
             port: DEFAULT_PORT,
             multicast_ifaces: Vec::new(),
@@ -96,7 +90,7 @@ fn output_caps() -> Caps {
 impl RouteSession {
     // the ROUTE session itself, or the address its service list table is sent to
     fn first_endpoint(&self) -> Result<SocketAddr, G2gError> {
-        if self.address.is_empty() && self.protocol == Protocol::Route {
+        if self.address.is_empty() && self.protocol == SessionProtocol::Route {
             return Ok(LLS_ENDPOINT);
         }
         let address: IpAddr = self.address.parse().map_err(|_| {
@@ -147,13 +141,7 @@ impl RouteSession {
 
     fn set_property(&mut self, name: &str, value: &PropValue) -> Result<(), PropError> {
         match name {
-            "protocol" => {
-                self.protocol = match value.as_str().ok_or(PropError::Type)? {
-                    ROUTE_PROTOCOL => Protocol::Route,
-                    DVB_MABR_PROTOCOL => Protocol::DvbMabr,
-                    _ => return Err(PropError::Value),
-                };
-            }
+            "protocol" => self.protocol = SessionProtocol::from_property(value)?,
             "address" => self.address = value.as_str().ok_or(PropError::Type)?.into(),
             "port" => {
                 let port = value.as_uint().ok_or(PropError::Type)?;
@@ -174,10 +162,7 @@ impl RouteSession {
 
     fn get_property(&self, name: &str) -> Option<PropValue> {
         Some(match name {
-            "protocol" => PropValue::Str(String::from(match self.protocol {
-                Protocol::Route => ROUTE_PROTOCOL,
-                Protocol::DvbMabr => DVB_MABR_PROTOCOL,
-            })),
+            "protocol" => PropValue::Str(self.protocol.name().into()),
             "address" => PropValue::Str(self.address.clone()),
             "port" => PropValue::Uint(u64::from(self.port)),
             "multicast-iface" => PropValue::Str(self.multicast_ifaces.join(",")),
@@ -361,8 +346,7 @@ impl SessionReceiver {
     fn leading_bytes(&self, tsi: u32, toi: u32) -> &[u8] {
         match self {
             Self::Route(receiver) => receiver.leading_bytes(tsi, toi),
-            // FLUTE sends the chunks of a growing segment as files of their own
-            Self::Mabr(_) => &[],
+            Self::Mabr(receiver) => receiver.leading_bytes(tsi, toi),
         }
     }
 }
@@ -379,8 +363,10 @@ struct Reception {
 impl Reception {
     fn start(tuned: TunedSocket, settings: &RouteSession) -> Self {
         let receiver = match settings.protocol {
-            Protocol::Route => SessionReceiver::Route(RouteReceiver::new(tuned.session)),
-            Protocol::DvbMabr => SessionReceiver::Mabr(Box::new(MabrReceiver::new(tuned.session))),
+            SessionProtocol::Route => SessionReceiver::Route(RouteReceiver::new(tuned.session)),
+            SessionProtocol::DvbMabr => {
+                SessionReceiver::Mabr(Box::new(MabrReceiver::new(tuned.session)))
+            }
         };
         Self {
             settings: settings.clone(),

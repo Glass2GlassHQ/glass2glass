@@ -4,18 +4,22 @@
 
 use core::net::SocketAddr;
 
+use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::flute::{FluteFile, FluteReceiver};
 use crate::mpd::{parse, AdaptationSet, Mpd, Representation};
-use crate::route::{child, ReceivedObject, RouteFlow, INIT_TOI, MPD_CONTENT_TYPE};
+use crate::objectassembly::{Assembled, ObjectAssembly};
+use crate::route::{child, AlcPacket, ReceivedObject, RouteFlow, INIT_TOI, MPD_CONTENT_TYPE};
 
 // ETSI TS 103 769 8.3.5: how the FDT names the gateway configuration
-const CONFIGURATION_LOCATION: &str =
+pub(crate) const CONFIGURATION_LOCATION: &str =
     "urn:dvb:metadata:cs:MulticastTransportObjectTypeCS:2021:gateway-configuration";
-const CONFIGURATION_CONTENT_TYPE: &str = "application/xml+dvb-mabr-session-configuration";
-const FLUTE_PROTOCOL: &str = "urn:dvb:metadata:cs:MulticastTransportProtocolCS:2019:FLUTE";
+pub(crate) const CONFIGURATION_CONTENT_TYPE: &str =
+    "application/xml+dvb-mabr-session-configuration";
+pub(crate) const FLUTE_PROTOCOL: &str =
+    "urn:dvb:metadata:cs:MulticastTransportProtocolCS:2019:FLUTE";
 const MAX_MEDIA_SESSIONS: usize = 64;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -91,6 +95,34 @@ fn names_file(location: &str, name: &str) -> bool {
         .is_some_and(|directory| directory.is_empty() || directory.ends_with('/'))
 }
 
+// ETSI TS 103 769 F.2.2: a chunk's URI ends with its offset, and the last one has an isLast query component
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ChunkName<'a> {
+    segment: &'a str,
+    offset: u32,
+    last: bool,
+}
+
+fn chunk_name(location: &str) -> Option<ChunkName<'_>> {
+    let (name, offset) = location.rsplit_once('#')?;
+    let (segment, query) = name.rsplit_once('?').unwrap_or((name, ""));
+    Some(ChunkName {
+        segment,
+        offset: offset.parse().ok()?,
+        last: query.split('&').any(|component| component == "isLast"),
+    })
+}
+
+const MAX_GROWING_SEGMENTS: usize = 16;
+
+#[derive(Debug)]
+struct GrowingSegment {
+    tsi: u32,
+    name: String,
+    // the number of its first chunk
+    number: u32,
+}
+
 #[derive(Debug)]
 pub(crate) struct MabrReceiver {
     configuration_endpoint: SocketAddr,
@@ -99,6 +131,8 @@ pub(crate) struct MabrReceiver {
     manifest: Option<Mpd>,
     // the flow of the configuration's session at index N has TSI N + 1, as sessions on two endpoints can share one
     flows: Vec<RouteFlow>,
+    growing_segments: VecDeque<GrowingSegment>,
+    chunks: ObjectAssembly,
 }
 
 impl MabrReceiver {
@@ -109,7 +143,56 @@ impl MabrReceiver {
             configuration: None,
             manifest: None,
             flows: Vec::new(),
+            growing_segments: VecDeque::new(),
+            chunks: ObjectAssembly::default(),
         }
+    }
+
+    pub(crate) fn leading_bytes(&self, tsi: u32, toi: u32) -> &[u8] {
+        self.chunks.leading_bytes(tsi, toi)
+    }
+
+    fn add_chunk(
+        &mut self,
+        tsi: u32,
+        file: &FluteFile,
+        chunk: ChunkName,
+    ) -> Option<ReceivedObject> {
+        let known = self
+            .growing_segments
+            .iter()
+            .find(|segment| segment.tsi == tsi && segment.name == chunk.segment)
+            .map(|segment| segment.number);
+        let toi = known.unwrap_or_else(|| {
+            if self.growing_segments.len() == MAX_GROWING_SEGMENTS {
+                self.growing_segments.pop_front();
+            }
+            self.growing_segments.push_back(GrowingSegment {
+                tsi,
+                name: chunk.segment.into(),
+                number: file.number,
+            });
+            file.number
+        });
+        let end = u64::from(chunk.offset) + file.bytes.len() as u64;
+        // an empty chunk ends its segment too
+        let last = chunk.last || file.bytes.is_empty();
+        let assembled = self.chunks.add(&AlcPacket {
+            tsi,
+            toi,
+            transfer_length: last.then_some(end),
+            start_offset: chunk.offset,
+            payload: &file.bytes,
+        })?;
+        let complete_bytes = match assembled {
+            Assembled::Partly => None,
+            Assembled::Whole(bytes) => Some(bytes),
+        };
+        Some(ReceivedObject {
+            tsi,
+            toi,
+            complete_bytes,
+        })
     }
 
     pub(crate) fn flows(&self) -> &[RouteFlow] {
@@ -216,7 +299,11 @@ impl MabrReceiver {
                     .sessions()
                     .iter()
                     .position(|session| (session.endpoint, session.tsi) == (endpoint, file.tsi))?;
-                (session as u32 + 1, file.number)
+                let tsi = session as u32 + 1;
+                if let Some(chunk) = chunk_name(&file.location) {
+                    return self.add_chunk(tsi, &file, chunk);
+                }
+                (tsi, file.number)
             }
         };
         Some(ReceivedObject {
@@ -224,5 +311,32 @@ impl MabrReceiver {
             toi,
             complete_bytes: Some(file.bytes),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chunk_names_state_the_segment_the_offset_and_the_end() {
+        let chunk = |segment, offset, last| {
+            Some(ChunkName {
+                segment,
+                offset,
+                last,
+            })
+        };
+        assert_eq!(chunk_name("a/1.m4s#140"), chunk("a/1.m4s", 140, false));
+        assert_eq!(chunk_name("1.m4s?isLast#99"), chunk("1.m4s", 99, true));
+        assert_eq!(
+            chunk_name("1.m4s?isLast&hasRandomAccessPoint#0"),
+            chunk("1.m4s", 0, true)
+        );
+        assert_eq!(
+            chunk_name("1.m4s?hasRandomAccessPoint#0"),
+            chunk("1.m4s", 0, false)
+        );
+        assert_eq!(chunk_name("1.m4s"), None);
     }
 }

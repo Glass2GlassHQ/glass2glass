@@ -2989,7 +2989,7 @@ go out as a ROUTE session, described in [transports.md](transports.md#route).
 
 `low-latency=true` serves each segment while it is being written. It needs
 `dynamic`, `http-port` and `chunk-duration` on the `mp4mux`, and refuses
-`route-address`, whose receivers get only whole segments, `splice-periods`,
+`route-address` without `route-low-latency`, `splice-periods`,
 `scte-35=inband`, text tracks and MPEG-TS inputs. Each CMAF chunk is appended to
 the open segment file and sent at once as an HTTP chunk to every client that has
 requested the file (`growingfile`). The segment ends when the chunk opening the

@@ -17,7 +17,7 @@ const LCT_VERSION_1_SOURCE: u8 = 0x12;
 // S=1 and O=01 select a 32-bit TSI and TOI, H=0
 const LCT_TSI_TOI_32_BIT: u8 = 0xA0;
 const LCT_TSI_TOI_MASK: u8 = 0xF0;
-const LCT_CLOSE_OBJECT: u8 = 0x01;
+pub(crate) const LCT_CLOSE_OBJECT: u8 = 0x01;
 // the first word, then CCI, TSI and TOI
 const LCT_FIXED_HEADER_WORDS: usize = 4;
 pub(crate) const LCT_WORD_LEN: usize = 4;
@@ -30,7 +30,7 @@ const LAST_VARIABLE_LENGTH_EXTENSION: u8 = 127;
 // A/331 compact no-code FEC: the FEC payload ID is the 32-bit start offset of the payload
 const START_OFFSET_LEN: usize = 4;
 // an Ethernet MTU less the IPv4 and UDP headers, the datagram size GPAC's routeout sends
-const SEND_DATAGRAM_LEN: usize = 1472;
+pub(crate) const SEND_DATAGRAM_LEN: usize = 1472;
 pub(crate) const MAX_DATAGRAM_LEN: usize = 65_507;
 
 pub(crate) const SIGNALLING_TSI: u32 = 0;

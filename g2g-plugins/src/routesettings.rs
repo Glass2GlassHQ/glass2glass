@@ -17,9 +17,32 @@ use crate::udpsocket::comma_list;
 // the port GPAC's routeout sends a ROUTE session to when its URL names none
 pub(crate) const DEFAULT_PORT: u16 = 6000;
 pub(crate) const ROUTE_PROTOCOL: &str = "route";
-pub(crate) const DVB_MABR_PROTOCOL: &str = "dvb-mabr";
+const DVB_MABR_PROTOCOL: &str = "dvb-mabr";
 // the ATSC broadcast stream id of GPAC's routeout
 const DEFAULT_BROADCAST_STREAM_ID: u16 = 800;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SessionProtocol {
+    Route,
+    DvbMabr,
+}
+
+impl SessionProtocol {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Route => ROUTE_PROTOCOL,
+            Self::DvbMabr => DVB_MABR_PROTOCOL,
+        }
+    }
+
+    pub(crate) fn from_property(value: &PropValue) -> Result<Self, PropError> {
+        match value.as_str().ok_or(PropError::Type)? {
+            ROUTE_PROTOCOL => Ok(Self::Route),
+            DVB_MABR_PROTOCOL => Ok(Self::DvbMabr),
+            _ => Err(PropError::Value),
+        }
+    }
+}
 
 // `dashsink`'s route-* and atsc-* properties
 #[derive(Debug)]
@@ -27,6 +50,7 @@ pub(crate) struct RouteSettings {
     // empty sends no ROUTE session
     address: String,
     port: u16,
+    protocol: SessionProtocol,
     pub(crate) low_latency: bool,
     multicast_ttl: u8,
     multicast_ifaces: Vec<String>,
@@ -41,6 +65,7 @@ impl Default for RouteSettings {
         Self {
             address: String::new(),
             port: DEFAULT_PORT,
+            protocol: SessionProtocol::Route,
             low_latency: false,
             multicast_ttl: 1,
             multicast_ifaces: Vec::new(),
@@ -64,7 +89,11 @@ impl RouteSettings {
         !self.address.is_empty()
     }
 
-    pub(crate) fn destination(&self) -> Result<RouteDestination, G2gError> {
+    pub(crate) fn sends_mabr(&self) -> bool {
+        self.protocol == SessionProtocol::DvbMabr
+    }
+
+    pub(crate) fn destination(&self, manifest_name: &str) -> Result<RouteDestination, G2gError> {
         let address: IpAddr = self.address.parse().map_err(|_| {
             g2g_error!(
                 Target::category("dashsink"),
@@ -73,7 +102,17 @@ impl RouteSettings {
             );
             G2gError::CapsMismatch
         })?;
+        if self.sends_mabr() && self.atsc_service_id != 0 {
+            g2g_error!(
+                Target::category("dashsink"),
+                "atsc-service-id announces a ROUTE session, not a dvb-mabr one"
+            );
+            return Err(G2gError::CapsMismatch);
+        }
         Ok(RouteDestination {
+            protocol: self.protocol,
+            manifest_name: manifest_name.into(),
+            chunked: self.low_latency,
             session: SocketAddr::new(address, self.port),
             multicast_ttl: self.multicast_ttl,
             multicast_ifaces: self.multicast_ifaces.clone(),
@@ -87,6 +126,7 @@ impl RouteSettings {
 
     pub(crate) fn set_property(&mut self, name: &str, value: &PropValue) -> Result<(), PropError> {
         match name {
+            "route-protocol" => self.protocol = SessionProtocol::from_property(value)?,
             "route-address" => self.address = text(value)?.into(),
             "route-port" => self.port = narrow(value)?,
             "route-low-latency" => self.low_latency = value.as_bool().ok_or(PropError::Type)?,
@@ -108,6 +148,7 @@ impl RouteSettings {
 
     pub(crate) fn get_property(&self, name: &str) -> Option<PropValue> {
         Some(match name {
+            "route-protocol" => PropValue::Str(self.protocol.name().into()),
             "route-address" => PropValue::Str(self.address.clone()),
             "route-port" => PropValue::Uint(u64::from(self.port)),
             "route-low-latency" => PropValue::Bool(self.low_latency),
@@ -121,10 +162,16 @@ impl RouteSettings {
     }
 }
 
+pub(crate) const PROTOCOL_PROPERTY: PropertySpec = PropertySpec::new(
+    "route-protocol",
+    PropKind::Str,
+    "what the session is sent as, route: ATSC 3.0 ROUTE; dvb-mabr: DVB-MABR FLUTE with a multicast gateway configuration",
+)
+.with_default(ROUTE_PROTOCOL);
 pub(crate) const ADDRESS_PROPERTY: PropertySpec = PropertySpec::new(
     "route-address",
     PropKind::Str,
-    "also send the MPD and segments as a ROUTE (ATSC 3.0) session to this multicast group or unicast address (empty = no ROUTE)",
+    "also send the MPD and segments as a multicast session to this group or unicast address (empty = none)",
 );
 pub(crate) const PORT_PROPERTY: PropertySpec = PropertySpec::new(
     "route-port",

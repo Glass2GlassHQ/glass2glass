@@ -2087,35 +2087,35 @@ writes, and `routesrc` streams one representation of a received session for
 
 `route.rs` holds the wire format and the receiver, `routesender.rs` the sender.
 `routesettings.rs` holds `dashsink`'s `route-*` and `atsc-*` properties. Every
-packet is ALC with a 32-bit TSI and TOI, PSI `b10`, an `EXT_TOL` (24 bits, or 48 past 16 MiB) and a
-32-bit start offset, at most 1472 bytes. TSI 0 carries the signalling package,
-a `multipart/related` body with the MPD and the S-TSID. Its TOI has bit 17 set
-for the S-TSID, bit 18 for an MPD and bit 31 when the package is gzipped, and
-the version in the low byte. The S-TSID has one `LS` per representation, with
-an EFDT naming the init segment at TOI `0xFFFFFFFF` and `afdt:fileTemplate`
-mapping the other TOIs to segment names, and a `MediaInfo` with the
-representation ID and content type.
+packet is ALC with a 32-bit TSI and TOI, PSI `b10`, an `EXT_TOL` (24 bits, or 48
+past 16 MiB) and a 32-bit start offset, at most 1472 bytes. TSI 0 carries the
+signalling package, a `multipart/related` body with the MPD and the S-TSID. Its
+TOI has bit 17 set for the S-TSID, bit 18 for an MPD and bit 31 when the package
+is gzipped, and the version in the low byte. The S-TSID has one `LS` per
+representation, with an EFDT naming the init segment at TOI `0xFFFFFFFF` and
+`afdt:fileTemplate` mapping the other TOIs to segment names, and a `MediaInfo`
+with the representation ID and content type.
 
 The sender numbers the representations from TSI 1, in the order their init
 segments arrive. The tracks of an H.265 tile set are one flow each, and every
 one of those flows repeats the init segment they share. It sends the signalling
 and init segment when a representation starts, then the signalling (unless a
 copy went out in the last 100 ms), the init segment and the segment for every
-segment, so a receiver that tunes in mid-session has both
-before the next segment, and the signalling again after every MPD write. The
-version moves on whenever the S-TSID or MPD changes. `profile=on-demand` fails
-configure, as its files are written at EOS.
+segment, so a receiver that tunes in mid-session has both before the next
+segment, and the signalling again after every MPD write. The version moves on
+whenever the S-TSID or MPD changes. `profile=on-demand` fails configure, as its
+files are written at EOS.
 
 A thread owns the socket and paces the packets, so no input of `dashsink` waits
-for another's. Each representation is a flow with its own queue. The packets of a
-segment are spread over 90 percent of its duration, and the next segment starts
-at its media time after the previous one, or at once when it arrives later than
-that, so a late segment is caught up over the following ones (GPAC's `routeout`
-spreads over the whole duration and sends late packets in a burst). The
-signalling and init segments are not paced. An MPD is held until every segment
-it lists has been sent. A source faster than real time is held to it: `process`
-waits once a flow has more than two unsent segments. The last EOS returns when
-the final MPD has gone out.
+for another's. Each representation is a flow with its own queue. The packets of
+a segment are spread over 90 percent of its duration, and the next segment
+starts at its media time after the previous one, or at once when it arrives
+later than that, so a late segment is caught up over the following ones (GPAC's
+`routeout` spreads over the whole duration and sends late packets in a burst).
+The signalling and init segments are not paced. An MPD is held until every
+segment it lists has been sent. A source faster than real time is held to it:
+`process` waits once a flow has more than two unsent segments. The last EOS
+returns when the final MPD has gone out.
 
 `dashsink route-low-latency` queues each fragment of a segment as it is muxed
 (`mp4mux chunk-duration` sets their length) instead of the closed segment. Those
@@ -2131,30 +2131,50 @@ chunk.
 `routesrc protocol=dvb-mabr` receives a DVB-MABR session (ETSI TS 103 769) over
 FLUTE (RFC 6726) instead. `flute.rs` parses the packets and the File Delivery
 Tables: TOI 0 of each transport session is an FDT naming the other TOIs, and a
-packet's source block and symbol numbers give its offset. `dvbmabr.rs` reads what
-`address` and `port` carry: the multicast gateway configuration, the MPD and the
-init segments. The configuration gives the group, port and TSI of each
-representation, and the MPD its content type and init segment, so the source joins
-the groups of the pads it plays once both have arrived. Media files are numbered
-in the order their FDTs list them, as TOIs wrap at 16 bits. `objectassembly.rs`
-rebuilds the objects of both protocols. GPAC's `routeout` capture in
-`mabr_gpac_av.pcap` plays from both pads (`m2877_dvb_mabr_source`).
+packet's source block and symbol numbers give its offset. `dvbmabr.rs` reads
+what `address` and `port` carry: the multicast gateway configuration, the MPD
+and the init segments. The configuration gives the group, port and TSI of each
+representation, and the MPD its content type and init segment, so the source
+joins the groups of the pads it plays once both have arrived. Media files are
+numbered in the order their FDTs list them, as TOIs wrap at 16 bits. A growing
+segment arrives as files named after it and their offset, which are joined
+again. `objectassembly.rs` rebuilds the objects of both protocols. GPAC's
+`routeout` capture in `mabr_gpac_av.pcap` plays from both pads
+(`m2877_dvb_mabr_source`).
 
-ATSC 3.0 service discovery is in `atsclls.rs`. `dashsink atsc-service-id` sends a
-service list table, gzipped XML after a four-byte header, to 224.0.23.60:4937
+`dashsink route-protocol=dvb-mabr` sends one, from the same paced queues.
+`flutewrite.rs` writes the packets, in one source block, which caps a file at
+65535 symbols of 1424 bytes. `mabrsender.rs` sends everything to
+`route-address`: the signalling files with TSI 1, and each representation with a
+TSI of its own and an FDT ahead of each file. The configuration states bitrates,
+so a representation joins it with its first segment, once every input has
+started. It has a `ServiceComponentIdentifier` for each Period the
+representation has media in, with the ids of the MPD, and is sent again when
+`splice-periods` starts a Period. Its carousel lists the MPD once there is one,
+which changes the configuration, because `routein` looks for the MPD only while
+it reads a new one. A signalling file gets a new TOI when its bytes change. With
+`route-low-latency` each fragment is a file named `segment#offset`, the last one
+`segment?isLast#offset`, as TS 103 769 clause F.2.2 names them.
+
+Both protocols carry `splice-periods` and `scte-35`, whose Periods and events are
+in the MPD and segments they send. MPEG-TS inputs are refused.
+
+ATSC 3.0 service discovery is in `atsclls.rs`. `dashsink atsc-service-id` sends
+a service list table, gzipped XML after a four-byte header, to 224.0.23.60:4937
 every second, naming the ROUTE session of the service. `routesrc` with an empty
 `address` waits for a table listing the service in its own `atsc-service-id`, or
 any ROUTE service, and joins the session named there. `route-ttl-mc=0` keeps the
 session and its announcement on the host.
 
 The receiver keeps sixteen partial objects at most, with their declared or
-received lengths summed under the 256 MiB segment cap, dropping the oldest. An object is complete
-when its received byte ranges cover its transfer length, and a packet past that
-length is dropped. Media TSIs are dropped until an S-TSID names them, and an S-TSID
-`RS` for another port, or for another group when the source joined a multicast
-group, is skipped. `routesrc` streams the `representation` it is given, or the
-first video one, pushing the init segment when its bytes change and segments in
-rising TOI order. The socket is bound at configure.
+received lengths summed under the 256 MiB segment cap, dropping the oldest. An
+object is complete when its received byte ranges cover its transfer length, and
+a packet past that length is dropped. Media TSIs are dropped until an S-TSID
+names them, and an S-TSID `RS` for another port, or for another group when the
+source joined a multicast group, is skipped. `routesrc` streams the
+`representation` it is given, or the first video one, pushing the init segment
+when its bytes change and segments in rising TOI order. The socket is bound at
+configure.
 
 With more than one linked pad, or one that takes audio (`routesrc name=r
 r.video_0 ! h264parse ... r.audio_0 ! aacparse ...`), the parser builds
@@ -2165,14 +2185,14 @@ those init segments into one `moov`, renumbering the tracks because DASH init
 segments all use track 1, and the segments' `tfhd` boxes to match, and one
 `Mp4DemuxN` demuxes the result, which puts both streams on one timeline.
 
-Both forms keep reading the socket while downstream is busy. Files or frames wait
-in a queue per pad, up to 256 MiB, so a branch that plays in real time holds up
-neither the socket nor the other branch.
+Both forms keep reading the socket while downstream is busy. Files or frames
+wait in a queue per pad, up to 256 MiB, so a branch that plays in real time
+holds up neither the socket nor the other branch.
 
 GPAC's `routeout` capture in `tests/fixtures/route_gpac.pcap` (gzipped
 signalling, `tools/route-fixture.sh`) replays into `routesrc`, and its four
 segments demux to all 100 frames (`m2807_routesrc`). A second capture with video
-and audio plays from both pads on one timeline (`m2874_route_av`). A `dashsink` session
-replayed into `routein odir=` is written out byte for byte, and ffprobe counts
-every frame through the MPD it receives. `routesrc` receives the files
+and audio plays from both pads on one timeline (`m2874_route_av`). A `dashsink`
+session replayed into `routein odir=` is written out byte for byte, and ffprobe
+counts every frame through the MPD it receives. `routesrc` receives the files
 `dashsink` writes, by representation (`m2808_dashsink_route`).

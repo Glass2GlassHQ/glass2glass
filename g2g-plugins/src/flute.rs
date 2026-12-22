@@ -18,18 +18,18 @@ const LCT_VERSION: u8 = 1;
 const LCT_TSI_WORD: u8 = 0x80;
 const LCT_TOI_WORDS_SHIFT: u8 = 5;
 const LCT_TOI_WORDS_MASK: u8 = 0x03;
-const LCT_HALF_WORDS: u8 = 0x10;
+pub(crate) const LCT_HALF_WORDS: u8 = 0x10;
 // RFC 6726: the FDT is the object with TOI 0, and EXT_FDT carries its instance id in the low 20 bits
 pub(crate) const FDT_TOI: u32 = 0;
-const EXT_FDT: u8 = 192;
-const FDT_INSTANCE_ID_MASK: u64 = 0xF_FFFF;
+pub(crate) const EXT_FDT: u8 = 192;
+pub(crate) const FDT_INSTANCE_ID_MASK: u64 = 0xF_FFFF;
 const EXT_CENC: u8 = 193;
 const CENC_GZIP: u8 = 3;
 // RFC 5445 EXT_FTI of the compact no-code FEC scheme, whose encoding id 0 is the codepoint
-const EXT_FTI: u8 = 64;
-const EXT_FTI_LEN: usize = 16;
+pub(crate) const EXT_FTI: u8 = 64;
+pub(crate) const EXT_FTI_LEN: usize = 16;
 const COMPACT_NO_CODE_FEC: u8 = 0;
-const FEC_PAYLOAD_ID_LEN: usize = 4;
+pub(crate) const FEC_PAYLOAD_ID_LEN: usize = 4;
 const DEFAULT_MAX_SOURCE_BLOCK_LEN: u64 = u16::MAX as u64;
 const MAX_FILES_LISTED: usize = 1024;
 const MAX_TRANSPORT_SESSIONS: usize = 64;
@@ -54,8 +54,7 @@ impl Transmission {
     }
 
     fn within_caps(self) -> Option<Self> {
-        let valid = self.transfer_length > 0
-            && self.transfer_length <= MAX_SEGMENT_BYTES as u64
+        let valid = self.transfer_length <= MAX_SEGMENT_BYTES as u64
             && self.symbol_len > 0
             && self.max_source_block_len > 0;
         valid.then_some(self)
@@ -256,7 +255,8 @@ impl FluteReceiver {
         }
     }
 
-    fn receive_fdt(&mut self, packet: &FlutePacket) -> Option<()> {
+    // the first empty file a new FDT lists, as no packet follows for it
+    fn receive_fdt(&mut self, packet: &FlutePacket) -> Option<FluteFile> {
         let instance = packet.fdt_instance?;
         let session = self.session(packet.tsi)?;
         if session.applied_fdt == Some(instance) {
@@ -272,18 +272,29 @@ impl FluteReceiver {
         let bytes = unpacked(self.assemble(packet, transmission)?, packet.gzipped)?;
         let listed = parse_fdt(core::str::from_utf8(&bytes).ok()?)?;
         self.session(packet.tsi)?.applied_fdt = Some(instance);
+        let mut empty_file = None;
         for file in listed {
-            self.list(packet.tsi, file);
+            let (location, content_type) = (file.location.clone(), file.content_type.clone());
+            let is_empty = file.transmission.transfer_length == 0;
+            let number = self.list(packet.tsi, file);
+            if let (None, true, Some(number)) = (&empty_file, is_empty, number) {
+                empty_file = Some(FluteFile {
+                    tsi: packet.tsi,
+                    number,
+                    location,
+                    content_type,
+                    bytes: Vec::new(),
+                });
+            }
         }
-        Some(())
+        empty_file
     }
 
-    fn list(&mut self, tsi: u32, file: ListedFile) {
-        let Some(session) = self.session(tsi) else {
-            return;
-        };
+    // the number of a file that was not listed yet
+    fn list(&mut self, tsi: u32, file: ListedFile) -> Option<u32> {
+        let session = self.session(tsi)?;
         if session.files.iter().any(|(_, known)| *known == file) {
-            return;
+            return None;
         }
         let toi = file.toi;
         session.files.retain(|(_, known)| known.toi != toi);
@@ -291,15 +302,16 @@ impl FluteReceiver {
             session.files.pop_front();
         }
         session.listed_count = session.listed_count.saturating_add(1);
-        session.files.push_back((session.listed_count, file));
+        let number = session.listed_count;
+        session.files.push_back((number, file));
         self.objects.discard(tsi, toi);
+        Some(number)
     }
 
     pub(crate) fn receive(&mut self, datagram: &[u8]) -> Option<FluteFile> {
         let packet = parse_flute_packet(datagram)?;
         if packet.toi == FDT_TOI {
-            self.receive_fdt(&packet);
-            return None;
+            return self.receive_fdt(&packet);
         }
         let (number, file) = self
             .session(packet.tsi)?

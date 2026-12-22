@@ -590,7 +590,7 @@ impl DashSink {
             );
             return Err(G2gError::CapsMismatch);
         }
-        let destination = self.route.destination()?;
+        let destination = self.route.destination(&self.mpd_filename)?;
         crate::routesender::RouteSender::start(&destination)
     }
 
@@ -993,10 +993,14 @@ impl DashSink {
             state.peak_bits_per_second = state.peak_bits_per_second.max(bits_per_second);
         }
         #[cfg(feature = "route")]
+        self.name_route_components()?;
+        #[cfg(feature = "route")]
         if let Some(sender) = &mut self.route_sender {
+            let state = &self.inputs[index.input].representations[index.track];
             sender.send_segment(
                 &state.track.id,
                 crate::routesender::RouteSegment {
+                    name: state.track.segment_name(state.next_number - 1),
                     number: state.next_number - 1,
                     bytes: &segment.bytes,
                     start_ns: g2g_core::time::ticks_to_ns(start, state.track.timescale),
@@ -1438,7 +1442,7 @@ impl DashSink {
                 previous.duration_secs = Some(start_secs - previous.start_secs);
             }
             periods.push(Period {
-                id: Some(alloc::format!("{period}")),
+                id: Some(period_id(period)),
                 start_secs,
                 duration_secs: None,
                 base_url: None,
@@ -1828,12 +1832,41 @@ impl DashSink {
         false
     }
 
+    // the Periods and AdaptationSets of the media sent, known once every input has its tracks
+    #[cfg(feature = "route")]
+    fn name_route_components(&mut self) -> Result<(), G2gError> {
+        let every_input_started = self.inputs.iter().all(|i| !i.representations.is_empty());
+        if !self.route.sends_mabr() || !every_input_started {
+            return Ok(());
+        }
+        let mut components = Vec::new();
+        for (set, members) in self.adaptation_set_members().iter().enumerate() {
+            for &index in members {
+                let state = self.representation_state(index);
+                let listed = state.listed.iter().map(|segment| segment.period);
+                let periods: BTreeSet<usize> = listed.chain([state.period]).collect();
+                components.extend(periods.into_iter().map(|period| {
+                    crate::mabrsender::ServiceComponent {
+                        period_id: period_id(period),
+                        adaptation_set_id: adaptation_set_id(set),
+                        representation_id: state.track.id.clone(),
+                    }
+                }));
+            }
+        }
+        match &mut self.route_sender {
+            Some(sender) => sender.set_components(components),
+            None => Ok(()),
+        }
+    }
+
     #[cfg(feature = "route")]
     fn send_route_chunk(
         &mut self,
         index: RepresentationIndex,
         chunk: MediaChunk,
     ) -> Result<(), G2gError> {
+        self.name_route_components()?;
         let state = &self.inputs[index.input].representations[index.track];
         let sender = self.route_sender.as_mut().ok_or(G2gError::NotConfigured)?;
         let timescale = state.track.timescale;
@@ -1841,6 +1874,7 @@ impl DashSink {
         sender.send_chunk(
             &state.track.id,
             crate::routesender::RouteSegment {
+                name: state.track.segment_name(state.next_number),
                 number: state.next_number,
                 bytes: chunk.bytes,
                 start_ns: ticks_to_ns(start_ticks, timescale),
@@ -2003,6 +2037,16 @@ pub(crate) fn content_type(entry: &SampleEntryInfo) -> &'static str {
         SampleEntryInfo::Audio { .. } => "audio",
         SampleEntryInfo::Text { .. } => "text",
     }
+}
+
+fn period_id(period: usize) -> String {
+    alloc::format!("{period}")
+}
+
+// counted over the whole presentation from 1, as GPAC's dasher does, so a set keeps its id in every Period
+#[cfg(feature = "route")]
+fn adaptation_set_id(set: usize) -> u32 {
+    set as u32 + 1
 }
 
 // equal to within one tick of the coarser timescale
@@ -2429,6 +2473,8 @@ static DASHSINK_PROPS: &[PropertySpec] = &[
     )
     .with_default("0")
     .with_range("0", "65535"),
+    #[cfg(feature = "route")]
+    crate::routesettings::PROTOCOL_PROPERTY,
     #[cfg(feature = "route")]
     crate::routesettings::ADDRESS_PROPERTY,
     #[cfg(feature = "route")]

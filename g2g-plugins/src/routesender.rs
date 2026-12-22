@@ -20,11 +20,15 @@ use g2g_core::G2gError;
 
 use crate::atsclls::{service_list_table, AtscService, LLS_ENDPOINT};
 use crate::filesink::io_err;
+use crate::flutewrite::FluteObject;
+use crate::fmp4segment::segment_bits_per_second;
+use crate::mabrsender::{MabrSignalling, ServiceComponent};
 use crate::route::{
     alc_packets, signalling_package, write_stsid, ObjectHeader, RouteFlow, RouteManifest,
     CODEPOINT_INIT_SEGMENT, CODEPOINT_MEDIA_SEGMENT, CODEPOINT_SIGNALLING_PACKAGE, INIT_TOI,
     SIGNALLING_HAS_MPD, SIGNALLING_HAS_STSID, SIGNALLING_TSI,
 };
+use crate::routesettings::SessionProtocol;
 use crate::udpsocket::{bind_udp_socket, set_multicast_ttl, unspecified_address, UdpBind};
 
 // GPAC's routeout raises a stream's bitrate by the same ten percent, so a segment that arrives late is caught up
@@ -40,6 +44,7 @@ const SIGNALLING_REPEAT: Duration = Duration::from_millis(100);
 // a segment, or the next chunk of one still being filled
 #[derive(Debug)]
 pub(crate) struct RouteSegment<'a> {
+    pub(crate) name: String,
     pub(crate) number: u64,
     pub(crate) bytes: &'a [u8],
     pub(crate) start_ns: u64,
@@ -49,6 +54,7 @@ pub(crate) struct RouteSegment<'a> {
 // a whole segment, or the bytes a growing one gained
 #[derive(Debug)]
 struct QueuedPart {
+    segment_name: String,
     toi: u32,
     offset: usize,
     bytes: Vec<u8>,
@@ -71,6 +77,7 @@ impl QueuedPart {
         // start offsets are 32 bits
         u32::try_from(offset + segment.bytes.len()).map_err(|_| G2gError::CapsMismatch)?;
         Ok(Self {
+            segment_name: segment.name.clone(),
             toi,
             offset,
             bytes: segment.bytes.to_vec(),
@@ -93,6 +100,7 @@ enum Job {
     StartFlows(Vec<PacedFlow>),
     Part { flow: usize, part: QueuedPart },
     Manifest(QueuedManifest),
+    Components(Vec<ServiceComponent>),
     Finish,
 }
 
@@ -108,7 +116,11 @@ struct FlowProgress {
 
 #[derive(Debug, Clone)]
 pub(crate) struct RouteDestination {
+    pub(crate) protocol: SessionProtocol,
     pub(crate) session: SocketAddr,
+    pub(crate) manifest_name: String,
+    // the fragments of a segment are sent as they are muxed
+    pub(crate) chunked: bool,
     pub(crate) multicast_ttl: u8,
     pub(crate) multicast_ifaces: Vec<String>,
     // announced on the ATSC 3.0 low level signalling address
@@ -125,6 +137,17 @@ impl RouteDestination {
         })?;
         set_multicast_ttl(&socket, address.ip(), u32::from(self.multicast_ttl))?;
         Ok(socket.into())
+    }
+
+    fn signalling(&self) -> Signalling {
+        match self.protocol {
+            SessionProtocol::Route => Signalling::Route { version: 0 },
+            SessionProtocol::DvbMabr => Signalling::Mabr(MabrSignalling::new(
+                self.session,
+                self.manifest_name.clone(),
+                self.chunked,
+            )),
+        }
     }
 
     fn announcement(&self) -> Result<Option<Announcement>, G2gError> {
@@ -167,6 +190,7 @@ pub(crate) struct RouteSender {
     outcome: oneshot::Receiver<io::Result<()>>,
     flows: Vec<FlowProgress>,
     queued_segments: u64,
+    components: Vec<ServiceComponent>,
 }
 
 impl RouteSender {
@@ -176,7 +200,7 @@ impl RouteSender {
         let announcement = destination.announcement()?;
         let (jobs, received_jobs) = mpsc::channel();
         let (outcome_sender, outcome) = oneshot::channel();
-        let mut pacer = Pacer::new(socket, session, announcement);
+        let mut pacer = Pacer::new(socket, session, announcement, destination.signalling());
         std::thread::Builder::new()
             .name("g2g-route-sender".into())
             .spawn(move || {
@@ -189,6 +213,7 @@ impl RouteSender {
             outcome,
             flows: Vec::new(),
             queued_segments: 0,
+            components: Vec::new(),
         })
     }
 
@@ -272,6 +297,7 @@ impl RouteSender {
             .max(core::mem::take(&mut progress.chunks_end_ns));
         let end_ns = segment.start_ns.saturating_add(segment.duration_ns);
         let rest = RouteSegment {
+            name: segment.name,
             number: segment.number,
             bytes: &segment.bytes[offset..],
             start_ns,
@@ -282,6 +308,18 @@ impl RouteSender {
         progress.queued_segments += 1;
         self.queued_segments += 1;
         self.queue(Job::Part { flow, part })
+    }
+
+    // what a DVB-MABR gateway configuration calls the Representations
+    pub(crate) fn set_components(
+        &mut self,
+        components: Vec<ServiceComponent>,
+    ) -> Result<(), G2gError> {
+        if self.components == components {
+            return Ok(());
+        }
+        self.components.clone_from(&components);
+        self.queue(Job::Components(components))
     }
 
     pub(crate) fn send_manifest(&mut self, name: &str, xml: String) -> Result<(), G2gError> {
@@ -344,8 +382,58 @@ impl FlowClock {
 }
 
 #[derive(Debug)]
+enum Signalling {
+    Route { version: u8 },
+    Mabr(MabrSignalling),
+}
+
+#[derive(Debug)]
+enum MediaObject {
+    // one object per segment
+    Route {
+        header: ObjectHeader,
+        part_offset: usize,
+    },
+    // one object per part
+    Flute(FluteObject),
+}
+
+impl MediaObject {
+    fn max_payload_len(&self) -> usize {
+        match self {
+            Self::Route { header, .. } => header.max_payload_len(),
+            Self::Flute(_) => FluteObject::MAX_PAYLOAD_LEN,
+        }
+    }
+
+    // `None` for the empty end of a growing segment, which the FDT alone states
+    fn packet(&self, start: usize, payload: &[u8], segment_sent: bool) -> Option<Vec<u8>> {
+        match self {
+            Self::Route {
+                header,
+                part_offset,
+            } => Some(header.packet((part_offset + start) as u32, payload, segment_sent)),
+            Self::Flute(_) if payload.is_empty() => None,
+            Self::Flute(object) => Some(object.packet(start, payload, segment_sent)),
+        }
+    }
+}
+
+// ETSI TS 103 769 F.2.2 names the chunks of a growing segment, and GPAC's routeout does too
+fn part_name(part: &QueuedPart) -> String {
+    let (name, offset) = (&part.segment_name, part.offset);
+    match part.closes {
+        Some(_) if offset == 0 => name.clone(),
+        Some(_) => alloc::format!("{name}?isLast#{offset}"),
+        None => alloc::format!("{name}#{offset}"),
+    }
+}
+
+#[derive(Debug)]
 struct PartOnWire {
-    header: ObjectHeader,
+    // sent ahead of the part's first packet
+    description: Vec<Vec<u8>>,
+    object: MediaObject,
     part: QueuedPart,
     started: Instant,
     sent_bytes: usize,
@@ -390,13 +478,18 @@ struct Pacer {
     flows: Vec<PacedFlow>,
     waiting_manifests: VecDeque<QueuedManifest>,
     manifest: Option<RouteManifest>,
-    signalling_version: u8,
+    signalling: Signalling,
     signalling_sent: Option<Instant>,
     finishing: bool,
 }
 
 impl Pacer {
-    fn new(socket: UdpSocket, session: SocketAddr, announcement: Option<Announcement>) -> Self {
+    fn new(
+        socket: UdpSocket,
+        session: SocketAddr,
+        announcement: Option<Announcement>,
+        signalling: Signalling,
+    ) -> Self {
         Self {
             socket,
             session,
@@ -404,7 +497,7 @@ impl Pacer {
             flows: Vec::new(),
             waiting_manifests: VecDeque::new(),
             manifest: None,
-            signalling_version: 0,
+            signalling,
             signalling_sent: None,
             finishing: false,
         }
@@ -423,7 +516,34 @@ impl Pacer {
         Ok(())
     }
 
+    fn send_packets(&self, packets: &[Vec<u8>]) -> io::Result<()> {
+        for packet in packets {
+            self.socket.send_to(packet, self.session)?;
+        }
+        Ok(())
+    }
+
     fn send_signalling(&mut self) -> io::Result<()> {
+        match &mut self.signalling {
+            Signalling::Route { version } => {
+                let toi = SIGNALLING_HAS_STSID | u32::from(*version);
+                self.send_route_signalling(toi)?;
+            }
+            Signalling::Mabr(mabr) => {
+                let inits: Vec<(&RouteFlow, &[u8])> = self
+                    .flows
+                    .iter()
+                    .map(|paced| (&paced.flow, &*paced.init))
+                    .collect();
+                let packets = mabr.packets(&inits, self.manifest.as_ref());
+                self.send_packets(&packets)?;
+            }
+        }
+        self.signalling_sent = Some(Instant::now());
+        Ok(())
+    }
+
+    fn send_route_signalling(&self, toi: u32) -> io::Result<()> {
         let flows: Vec<RouteFlow> = self.flows.iter().map(|paced| paced.flow.clone()).collect();
         let stsid = write_stsid(self.session, &flows);
         let package = signalling_package(&stsid, self.manifest.as_ref());
@@ -432,15 +552,12 @@ impl Pacer {
         } else {
             0
         };
-        let toi = SIGNALLING_HAS_STSID | mpd_flag | u32::from(self.signalling_version);
         self.send_object(
             SIGNALLING_TSI,
-            toi,
+            toi | mpd_flag,
             CODEPOINT_SIGNALLING_PACKAGE,
             package.as_bytes(),
-        )?;
-        self.signalling_sent = Some(Instant::now());
-        Ok(())
+        )
     }
 
     // the segments of a tile set start together, and one package serves them all
@@ -455,11 +572,17 @@ impl Pacer {
     }
 
     fn send_new_signalling(&mut self) -> io::Result<()> {
-        self.signalling_version = self.signalling_version.wrapping_add(1);
+        if let Signalling::Route { version } = &mut self.signalling {
+            *version = version.wrapping_add(1);
+        }
         self.send_signalling()
     }
 
     fn send_init(&self, flow: usize) -> io::Result<()> {
+        // DVB-MABR sends the init segments with its signalling
+        if matches!(self.signalling, Signalling::Mabr(_)) {
+            return Ok(());
+        }
         let paced = &self.flows[flow];
         self.send_object(
             paced.flow.tsi,
@@ -491,6 +614,46 @@ impl Pacer {
         Ok(())
     }
 
+    fn put_on_wire(&mut self, flow: usize, part: QueuedPart, started: Instant) -> io::Result<()> {
+        let paced = &mut self.flows[flow];
+        let (description, object) = match &mut self.signalling {
+            Signalling::Route { .. } => {
+                let header = ObjectHeader {
+                    tsi: paced.flow.tsi,
+                    toi: part.toi,
+                    codepoint: CODEPOINT_MEDIA_SEGMENT,
+                    transfer_length: part.closes.map(|_| (part.offset + part.bytes.len()) as u64),
+                };
+                let part_offset = part.offset;
+                let object = MediaObject::Route {
+                    header,
+                    part_offset,
+                };
+                (Vec::new(), object)
+            }
+            Signalling::Mabr(mabr) => {
+                let duration_ns = part.duration.as_nanos() as u64;
+                let rate = segment_bits_per_second(part.bytes.len(), duration_ns);
+                if mabr.describe(&paced.flow, rate.unwrap_or_default()) {
+                    // the next segment start sends the new gateway configuration
+                    self.signalling_sent = None;
+                }
+                let (description, object) = mabr
+                    .media_file(&paced.flow, &part_name(&part), part.bytes.len())
+                    .ok_or(io::ErrorKind::FileTooLarge)?;
+                (description, MediaObject::Flute(object))
+            }
+        };
+        paced.on_wire = Some(PartOnWire {
+            description,
+            object,
+            started,
+            part,
+            sent_bytes: 0,
+        });
+        Ok(())
+    }
+
     // sends what the flow has due, and returns when its next packet is
     fn advance_flow(&mut self, flow: usize) -> io::Result<Option<Instant>> {
         loop {
@@ -500,19 +663,8 @@ impl Pacer {
                 let Some(part) = paced.waiting.pop_front() else {
                     return Ok(None);
                 };
-                paced.on_wire = Some(PartOnWire {
-                    header: ObjectHeader {
-                        tsi: paced.flow.tsi,
-                        toi: part.toi,
-                        codepoint: CODEPOINT_MEDIA_SEGMENT,
-                        transfer_length: part
-                            .closes
-                            .map(|_| (part.offset + part.bytes.len()) as u64),
-                    },
-                    started: paced.clock.start_time(part.start_ns, now),
-                    part,
-                    sent_bytes: 0,
-                });
+                let started = paced.clock.start_time(part.start_ns, now);
+                self.put_on_wire(flow, part, started)?;
                 continue;
             };
             let due = on_wire.next_packet_due();
@@ -535,15 +687,16 @@ impl Pacer {
         };
         let part = &on_wire.part;
         let start = on_wire.sent_bytes;
-        let end = (start + on_wire.header.max_payload_len()).min(part.bytes.len());
+        let end = (start + on_wire.object.max_payload_len()).min(part.bytes.len());
         let part_sent = end == part.bytes.len();
         let segment_sent = part_sent && part.closes.is_some();
-        let packet = on_wire.header.packet(
-            (part.offset + start) as u32,
-            &part.bytes[start..end],
-            segment_sent,
-        );
-        self.socket.send_to(&packet, self.session)?;
+        let description = core::mem::take(&mut on_wire.description);
+        let packet = on_wire
+            .object
+            .packet(start, &part.bytes[start..end], segment_sent);
+        for packet in description.iter().chain(&packet) {
+            self.socket.send_to(packet, self.session)?;
+        }
         on_wire.sent_bytes = end;
         if part_sent {
             paced.on_wire = None;
@@ -573,6 +726,14 @@ impl Pacer {
             Job::Manifest(queued) => {
                 self.waiting_manifests.push_back(queued);
                 self.send_due_manifest()
+            }
+            Job::Components(components) => {
+                if let Signalling::Mabr(mabr) = &mut self.signalling {
+                    mabr.set_components(components);
+                    // the next segment start sends the new gateway configuration
+                    self.signalling_sent = None;
+                }
+                Ok(())
             }
             Job::Finish => {
                 self.finishing = true;

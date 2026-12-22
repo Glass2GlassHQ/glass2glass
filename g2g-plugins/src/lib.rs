@@ -1959,7 +1959,11 @@ mod dvbmabr;
 #[cfg(feature = "route")]
 mod flute;
 #[cfg(feature = "route")]
+mod flutewrite;
+#[cfg(feature = "route")]
 mod fmp4merge;
+#[cfg(feature = "route")]
+mod mabrsender;
 #[cfg(feature = "route")]
 mod objectassembly;
 #[cfg(feature = "route")]
