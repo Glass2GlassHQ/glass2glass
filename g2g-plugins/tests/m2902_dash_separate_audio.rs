@@ -124,6 +124,11 @@ async fn playbin_plays_separate_audio_in_time_with_the_video() {
         timing.dts_ns += VIDEO_LATENESS_NS;
     }
     let tracks = [video, audio];
+    let [first_video_ns, first_audio_ns] = tracks.each_ref().map(|track| {
+        let times = track.frames.iter().map(|(_, timing)| timing.pts_ns);
+        times.min().unwrap()
+    });
+    let packaged_lateness_ns = first_video_ns - first_audio_ns;
     let mut registry = registry();
     registry.register_launch(LaunchFactory::new(CLOCK_SINK, Vec::new(), || {
         Box::new(FirstFrameClock::default())
@@ -138,8 +143,8 @@ async fn playbin_plays_separate_audio_in_time_with_the_video() {
         let lateness_ns = first["video"].abs_diff(first["audio"]);
         assert!(
             first["video"] > first["audio"]
-                && lateness_ns.abs_diff(VIDEO_LATENESS_NS) <= TOLERANCE_NS,
-            "{encoding:?}: {first:?}"
+                && lateness_ns.abs_diff(packaged_lateness_ns) <= TOLERANCE_NS,
+            "{encoding:?}: {first:?}, packaged {packaged_lateness_ns}"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
