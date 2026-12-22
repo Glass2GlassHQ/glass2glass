@@ -486,10 +486,12 @@ unless it says otherwise.
   segment against the newer segment and drops it. Pair each picture with the
   segment its access unit arrived under, in every decoder that calls
   `Segment::presents`.
-- **Flow / bins:** `uritranscodebin` (a URI in, an encoding profile out),
-  encoder presets (a named quality / speed set an encoding profile's stream part
-  selects, which needs a `preset` property on the encoders first), `autoconvert`
-  / `autovideoconvert` / `autodeinterlace` / `autovideoflip`, `switchbin`,
+- **Encoding profiles:** `opusenc` and `ffmpegaacenc` refuse a decoder's caps
+  while the channel count is unknown, so `uritranscodebin` and `encodebin` need
+  `channels=` on an Opus or AAC part after a decoder.
+- **Flow / bins:** encoder presets (a named quality / speed set an encoding profile's stream part
+  selects, which needs a `preset` property on the encoders first), `autoconvert`,
+  `switchbin`,
   `insertbin`, `playsink` / `streamsynchronizer` (playbin
   internals), `nlecomposition` /
   `nlesource` / `nleoperation` / `nleurisource` and `gessrc` / `gesdemux`

@@ -2314,6 +2314,27 @@ fn expand_togglerecord(chains: Vec<Chain>) -> Result<Vec<Chain>, ParseError> {
     Ok(chains)
 }
 
+// the elements a property describes in launch syntax, as gst builds an element property from a string
+fn described_chain(
+    element: &str,
+    key: &str,
+    description: &str,
+    knows_element: &dyn Fn(&str) -> bool,
+) -> Result<Chain, ParseError> {
+    let mut chains = parse_chains_with(description, knows_element)?;
+    chains
+        .pop()
+        .filter(|chain| {
+            chains.is_empty() && chain.iter().all(|item| matches!(item, Item::Element(_)))
+        })
+        .ok_or_else(|| ParseError::BadValue {
+            element: element.to_string(),
+            key: key.to_string(),
+            value: description.to_string(),
+            range: None,
+        })
+}
+
 // gst's mpegtslivesrc is a bin around its `source`, a graph has no runtime bins so the source runs ahead of it
 fn expand_mpegtslivesrc(
     chains: Vec<Chain>,
@@ -2334,24 +2355,12 @@ fn expand_mpegtslivesrc(
                 .filter(|_| spec.name == "mpegtslivesrc");
             if let Some(index) = source {
                 let (key, description) = spec.props.remove(index);
-                let bad_source = || ParseError::BadValue {
-                    element: spec.name.clone(),
-                    key: key.clone(),
-                    value: description.clone(),
-                    range: None,
-                };
-                let mut inner = parse_chains_with(&description, knows_element)?;
-                let source_chain = inner
-                    .pop()
-                    .filter(|_| inner.is_empty())
-                    .ok_or_else(bad_source)?;
-                if !source_chain
-                    .iter()
-                    .all(|item| matches!(item, Item::Element(_)))
-                {
-                    return Err(bad_source());
-                }
-                new_chain.extend(source_chain);
+                new_chain.extend(described_chain(
+                    &spec.name,
+                    &key,
+                    &description,
+                    knows_element,
+                )?);
             }
             new_chain.push(Item::Element(spec));
         }
@@ -2434,6 +2443,180 @@ fn expand_transcodebin(chains: Vec<Chain>) -> Vec<Chain> {
         out.push(new_chain);
     }
     out
+}
+
+const URI_TRANSCODE_BIN: &str = "uritranscodebin";
+const URI_TRANSCODE_BIN_PROPS: &[&str] = &[
+    "source-uri",
+    "dest-uri",
+    "profile",
+    "video-filter",
+    "audio-filter",
+];
+
+// gst's `uritranscodebin` is a whole pipeline: `uridecodebin`, a filter and an encoder for
+// each stream both the URI and the profile have, the profile's muxer, and the URI's sink
+fn expand_uritranscodebin(
+    registry: &Registry,
+    chains: Vec<Chain>,
+    knows_element: &dyn Fn(&str) -> bool,
+) -> Result<Vec<Chain>, ParseError> {
+    let is_bin =
+        |item: &Item| matches!(item, Item::Element(spec) if spec.name == URI_TRANSCODE_BIN);
+    if !chains.iter().flatten().any(is_bin) {
+        return Ok(chains);
+    }
+    let [chain] = chains.as_slice() else {
+        return Err(uritranscodebin_not_alone());
+    };
+    let [Item::Element(spec)] = chain.as_slice() else {
+        return Err(uritranscodebin_not_alone());
+    };
+    if let Some((key, _)) = spec
+        .props
+        .iter()
+        .find(|(key, _)| !URI_TRANSCODE_BIN_PROPS.contains(&key.as_str()))
+    {
+        return Err(ParseError::UnknownProperty {
+            element: spec.name.clone(),
+            key: key.clone(),
+        });
+    }
+    let required = |key: &str| {
+        prop(spec, key).ok_or_else(|| ParseError::Uri(alloc::format!("{}: no {key}", spec.name)))
+    };
+    let source_uri = required("source-uri")?;
+    let dest_uri = required("dest-uri")?;
+    let profile = parse_encoding_profile(
+        prop(spec, "profile").ok_or_else(|| ParseError::EncodingProfile("missing".to_string()))?,
+    )?;
+    let base = spec.instance.as_deref().unwrap_or(URI_TRANSCODE_BIN);
+    let source_name = alloc::format!("{base}-source");
+    let muxer_name = alloc::format!("{base}-muxer");
+    let element =
+        |name: &str, props: Vec<(String, String)>, instance: Option<String>| ElementSpec {
+            name: name.to_string(),
+            props,
+            instance,
+            log_category: spec.log_category.clone(),
+            built: None,
+        };
+    let muxer = muxer_spec(
+        registry,
+        &profile,
+        &element(URI_TRANSCODE_BIN, Vec::new(), Some(muxer_name.clone())),
+    )?;
+    let sink = uri_token_element(element(dest_uri, Vec::new(), None), |scheme| {
+        registry.uri_sink(scheme)
+    })?;
+    if sink.name == dest_uri {
+        return Err(ParseError::Uri(alloc::format!(
+            "{dest_uri}: no sink writes to this URI"
+        )));
+    }
+
+    let fanout = uri_fanout(registry, source_uri)?.map(|mut fanout| {
+        let mut fanouts = core::mem::take(&mut fanout.other_sources);
+        fanouts.insert(0, fanout);
+        fanouts
+    });
+    let source_streams: Vec<StreamType> = match &fanout {
+        Some(fanouts) => fanouts
+            .iter()
+            .flat_map(|fanout| fanout.ports.iter().map(|port| port.stream_type))
+            .collect(),
+        None => {
+            let built = registry
+                .build_uri_source(source_uri)
+                .map_err(|e: UriError| ParseError::Uri(alloc::format!("{source_uri}: {e:?}")))?;
+            Vec::from([match decodes_only_to_audio(registry, &built.caps, &[]) {
+                true => StreamType::Audio,
+                false => StreamType::Video,
+            }])
+        }
+    };
+
+    let mut branches: Vec<Chain> = Vec::new();
+    let mut encoded: Vec<bool> = alloc::vec![false; profile.streams.len()];
+    for (port, stream_type) in source_streams.iter().enumerate() {
+        let Some(index) = profile
+            .streams
+            .iter()
+            .enumerate()
+            .position(|(index, stream)| {
+                !encoded[index] && StreamType::of(&stream.caps) == *stream_type
+            })
+        else {
+            continue;
+        };
+        encoded[index] = true;
+        let mut branch: Chain = Vec::new();
+        if fanout.is_some() {
+            branch.push(Item::Ref {
+                name: source_name.clone(),
+                pad: alloc::format!("src_{port}"),
+            });
+        }
+        let filter_key = match stream_type {
+            StreamType::Video => "video-filter",
+            _ => "audio-filter",
+        };
+        if let Some(filter) = prop(spec, filter_key) {
+            branch.extend(described_chain(
+                &spec.name,
+                filter_key,
+                filter,
+                knows_element,
+            )?);
+        }
+        let encoder = stream_specs(registry, &profile.streams[index], None)?;
+        branch.extend(encoder.into_iter().map(Item::Element));
+        branches.push(branch);
+    }
+    let Some(last) = branches.last_mut() else {
+        return Err(ParseError::EncodebinInput(alloc::format!(
+            "{source_uri} has no stream of a kind the profile encodes"
+        )));
+    };
+    let has_muxer = muxer.is_some();
+    last.extend(muxer.map(Item::Element));
+    last.push(Item::Element(sink));
+    let feeders = branches.len() - 1;
+    if feeders > 0 && !has_muxer {
+        return Err(ParseError::EncodingProfile(
+            "several streams need a container".to_string(),
+        ));
+    }
+    for branch in &mut branches[..feeders] {
+        branch.push(Item::Ref {
+            name: muxer_name.clone(),
+            pad: String::new(),
+        });
+    }
+    match fanout {
+        Some(fanouts) => branches.insert(
+            0,
+            Vec::from([Item::Prebuilt {
+                node: PrebuiltNode::UriFanout(fanouts),
+                name: Some(source_name),
+            }]),
+        ),
+        None => branches[0].insert(
+            0,
+            Item::Element(element(
+                "uridecodebin",
+                Vec::from([("uri".to_string(), source_uri.to_string())]),
+                None,
+            )),
+        ),
+    }
+    Ok(branches)
+}
+
+fn uritranscodebin_not_alone() -> ParseError {
+    ParseError::Uri(alloc::format!(
+        "{URI_TRANSCODE_BIN} is a whole pipeline, so it links to no other element: use `uridecodebin ! encodebin`"
+    ))
 }
 
 /// Expand every `encodebin` into `<encoder> ! <muxer>`: the encoder for the
@@ -4415,11 +4598,13 @@ pub fn parse_launch_avoiding(
                     | "encodebin"
                     | "encodebin2"
                     | "transcodebin"
+                    | URI_TRANSCODE_BIN
             )
     };
     let chains = parse_chains_with(pipeline, &knows)?;
     let chains = expand_mpegtslivesrc(chains, &knows)?;
     let chains = expand_uri_tokens(registry, chains)?;
+    let chains = expand_uritranscodebin(registry, chains, &knows)?;
     // playbin uri=X auto-fan-out (M382): a lone `playbin uri=` probes the
     // container via the registered hook and auto-builds source -> demux ->
     // per-stream decode -> auto sinks (multi-stream). Without a hook (or if it

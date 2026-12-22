@@ -61,6 +61,13 @@ splices the converter an encoder needs, asked of the encoder itself: a profile
 is written against codecs, so the pixel format or sample rate a source happens
 to produce is the macro's problem, not the caller's.
 
+`uritranscodebin source-uri=X dest-uri=Y profile=P` is a whole launch line, as
+gst's is a pipeline. It expands into the fan-out `uridecodebin name=d` builds for
+X, one encoder per stream that both X and the profile have, the profile's muxer,
+and the sink registered for Y's scheme (`file://`, `udp://`, `srt://`, `rtmp://`).
+`video-filter` and `audio-filter` take elements in launch syntax, which go ahead of
+that stream's encoder. A stream with no part in the profile is dropped.
+
 ## splitfilesrc and dataurisrc
 
 Two sources have no single file behind them and so derive their own type.

@@ -51,6 +51,7 @@ static LAUNCH_KEYWORDS: &[&str] = &[
     "encodebin",
     "encodebin2",
     "transcodebin",
+    "uritranscodebin",
     "uridecodebin",
     "uriplaylistbin",
     "playbin",
