@@ -150,17 +150,8 @@ impl AsyncElement for SrtEnc {
             }
             match packet {
                 PipelinePacket::DataFrame(frame) => {
-                    let Some(block) = self.writer.cue_block(&frame, TextFormat::Srt) else {
-                        return Ok(());
-                    };
                     self.writer
-                        .push_text(
-                            out,
-                            block,
-                            frame.timing,
-                            frame.sequence,
-                            Self::output_caps(),
-                        )
+                        .push_cue_block(out, &frame, TextFormat::Srt)
                         .await
                 }
                 PipelinePacket::CapsChanged(caps) => {

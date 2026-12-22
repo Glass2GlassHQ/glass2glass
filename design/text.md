@@ -400,6 +400,13 @@ subtitle file. The block is written by `subparse::write_cue_block`, the inverse 
 the parsers and the same code the HLS WebVTT segment writer uses, so the two
 halves cannot drift.
 
+`TtmlEnc` (`ttmlenc`) writes each cue as a whole IMSC1 text profile document
+(`Text{Ttml}`), its one paragraph timed by the cue window and placed in a region
+along the bottom of the frame. That is the per-sample form of an `stpp` track,
+so `... ! ttmlenc ! mp4mux` writes one. The document comes from the same
+`write_cue_block`, and `SubParse` reads it back. Concatenated frames are not one
+TTML file.
+
 The `timestamp` and `duration` properties shift the written cue window without
 moving the frame the block rides on. A WebVTT document opens with its `WEBVTT`
 signature, written even for a stream that carries no cue, and a cue whose text is

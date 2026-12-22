@@ -1292,6 +1292,17 @@ is a `vttc` holding a `payl`, the time between cues is an empty `vtte`, and the
 `ftyp` lists the `cwvt` brand. ffmpeg 9 reads a `wvtt` track as an unknown data
 stream, so only g2g's demuxer reads it back (`m2785_mp4mux_wvtt`).
 
+A `Caps::Text{Ttml}` pad, one TTML document per frame as `ttmlenc` writes and
+`mp4demux` reads, becomes an `stpp` track under a `subt` handler with an `sthd`
+media header (ISO/IEC 14496-30). The `stpp` entry names the TTML namespace and
+holds a `mime` box with `application/ttml+xml;codecs=im1t`, the IMSC1 text
+profile, and with `cmaf=true` the `ftyp` lists the `im1t` brand. Each frame is
+stored as is, and a document with an empty body fills the lead-in and the gaps
+between cues, as GPAC's TTML import does. The `begin` and `end` times in each
+document are on the track timeline, the same times the sample table gives.
+GPAC extracts the samples as well-formed documents at the written times and
+ffprobe reads the track as `ttml` (`m2812_mp4mux_stpp`).
+
 The intra-only editing codecs come from the QuickTime sample entry: `apco`,
 `apcs`, `apcn`, `apch`, `ap4h` and `ap4x` are `VideoCodec::ProRes` with the
 matching `ProResVariant`, `AVdn` and `AVdh` are `VideoCodec::DnxHd`. The variant

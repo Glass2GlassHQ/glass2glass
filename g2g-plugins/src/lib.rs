@@ -592,9 +592,10 @@ pub mod bitmapfont;
 pub mod subparse;
 pub mod textoverlay;
 // The writers that invert `subparse`: timed cues out as a SubRip / WebVTT
-// document, over the cue bookkeeping both share.
+// document or per-cue TTML documents, over the cue bookkeeping they share.
 pub mod srtenc;
 pub mod subenc;
+pub mod ttmlenc;
 pub mod webvttenc;
 // Shaping / bidi / system-font discovery behind the overlay's horizontal path.
 #[cfg(feature = "text-shaping")]

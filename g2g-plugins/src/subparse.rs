@@ -2592,6 +2592,8 @@ pub const WEBVTT_MILLISECOND_SEPARATOR: char = '.';
 /// Render one cue as the SRT / WebVTT block [`parse_srt`] / [`parse_webvtt`] read
 /// back: an SRT sequence number line (WebVTT has none), the
 /// `start --> end` timing line, the text, then the blank line ending the block.
+/// For TTML it is a whole document holding the cue as one paragraph, the
+/// per-sample form an `stpp` track stores.
 ///
 /// `text` is cue text, not a document: a blank line inside it would end the block
 /// early when re-parsed, so blank lines are dropped and a cue whose text is
@@ -2606,6 +2608,15 @@ pub fn write_cue_block(
     let mut lines = text.lines().filter(|l| !l.trim().is_empty()).peekable();
     if lines.peek().is_none() {
         return String::new();
+    }
+    if matches!(format, TextFormat::Ttml) {
+        let lines: Vec<String> = lines.map(crate::xmlutil::xml_escape).collect();
+        return ttml_document(&alloc::format!(
+            "<p begin=\"{}\" end=\"{}\">{}</p>",
+            format_timestamp(start_ns, WEBVTT_MILLISECOND_SEPARATOR),
+            format_timestamp(end_ns, WEBVTT_MILLISECOND_SEPARATOR),
+            lines.join("<br/>")
+        ));
     }
     let separator = if matches!(format, TextFormat::Srt) {
         SRT_MILLISECOND_SEPARATOR
@@ -2630,6 +2641,20 @@ pub fn write_cue_block(
     }
     out.push('\n');
     out
+}
+
+// W3C IMSC1: the text profile designator, and a region along the bottom of the root container
+pub(crate) fn ttml_document(paragraphs: &str) -> String {
+    alloc::format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+<tt xmlns=\"http://www.w3.org/ns/ttml\" xmlns:ttp=\"http://www.w3.org/ns/ttml#parameter\" \
+xmlns:tts=\"http://www.w3.org/ns/ttml#styling\" \
+ttp:profile=\"http://www.w3.org/ns/ttml/profile/imsc1/text\" xml:lang=\"\">\n\
+<head><layout><region xml:id=\"bottom\" tts:origin=\"10% 80%\" tts:extent=\"80% 20%\" \
+tts:displayAlign=\"after\" tts:textAlign=\"center\"/></layout></head>\n\
+<body region=\"bottom\"><div>{paragraphs}</div></body>\n\
+</tt>\n"
+    )
 }
 
 /// Append `line` to `out` with any `<...>` markup removed. Handles `<i>`, `<b>`,

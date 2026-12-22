@@ -266,7 +266,8 @@ libraries installed.
 - `mp4mux` key rotation for live streams: fetch each crypto period's key from a
   key server instead of a fixed `encryption-keys` list, which a long stream outlasts.
 - `hlssink` SAMPLE-AES for MPEG-TS segments, which needs a TS sample encryptor.
-- `mp4mux` TTML (`stpp`) text tracks, which need a TTML writer.
+- A `.ttml` file writer: `ttmlenc` writes one document per cue, so
+  `ttmlenc ! filesink` does not make one TTML file.
 - `hlsmultivariantsink` MPEG-TS variants, and I-frame playlists.
 - **HLS / CENC:** the multi-key shapes (`senc` v1/v2, multi-key `seig`
   entries) stay declined fail-loud: the 23001-7:2023 syntax is paywalled and

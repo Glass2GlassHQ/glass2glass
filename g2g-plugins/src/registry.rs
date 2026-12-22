@@ -1077,6 +1077,11 @@ pub fn default_registry() -> Registry {
         "webvttenc",
         || Box::new(crate::webvttenc::WebVttEnc::new()),
     ));
+    // one TTML document per cue, the stpp sample form: `... ! ttmlenc ! mp4mux`
+    reg.register_launch(LaunchFactory::of::<crate::ttmlenc::TtmlEnc>(
+        "ttmlenc",
+        || Box::new(crate::ttmlenc::TtmlEnc::new()),
+    ));
     // Closed-caption transport converter (M1096): the same triples re-laid from
     // one byte layout into another, e.g. an MP4 caption track's packed `cc_data`
     // out as the CDPs an ancillary-data packetizer sends:

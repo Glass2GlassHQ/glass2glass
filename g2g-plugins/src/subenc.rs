@@ -2,11 +2,11 @@
 //
 // SPDX-License-Identifier: MPL-2.0
 
-//! Machinery shared by the subtitle writers, [`crate::srtenc`] and
-//! [`crate::webvttenc`] (the two elements of GStreamer's `subenc` plugin). Both
-//! take timed `Caps::Text{Utf8}` cues and emit one document block per cue; they
-//! differ only in the block dialect ([`write_cue_block`]), the output caps, and
-//! WebVTT's file header.
+//! Machinery shared by the subtitle writers, [`crate::srtenc`],
+//! [`crate::webvttenc`] (the two elements of GStreamer's `subenc` plugin) and
+//! [`crate::ttmlenc`]. All take timed `Caps::Text{Utf8}` cues and emit one
+//! document block per cue; they differ only in the block dialect
+//! ([`write_cue_block`]), the output caps, and WebVTT's file header.
 
 use alloc::string::String;
 
@@ -130,6 +130,25 @@ impl CueWriter {
         }
         self.next_number += 1;
         Some(block)
+    }
+
+    pub async fn push_cue_block(
+        &mut self,
+        out: &mut dyn OutputSink,
+        frame: &Frame,
+        format: TextFormat,
+    ) -> Result<(), G2gError> {
+        let Some(block) = self.cue_block(frame, format) else {
+            return Ok(());
+        };
+        self.push_text(
+            out,
+            block,
+            frame.timing,
+            frame.sequence,
+            Caps::Text { format },
+        )
+        .await
     }
 
     /// Emit `text` as one output frame carrying `timing`, announcing `caps`
