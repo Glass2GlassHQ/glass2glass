@@ -28,7 +28,7 @@
 //! the way gst's request sink pads do. Video is H.264/H.265 (avc1/hvc1), VP8/VP9
 //! (vp08/vp09 + vpcC), AV1 (av01 + av1C from the sequence header), AV2 (av02 +
 //! av2C) or MPEG-4 Part 2 (mp4v/esds); audio is AAC, MP2 or MP3 (mp4a/esds), Opus (Opus/dOps),
-//! AC-3 (ac-3/dac3) or ALAC (alac/alac), sync-sample audio. A
+//! AC-3 (ac-3/dac3), ALAC (alac/alac) or FLAC (fLaC/dfLa), sync-sample audio. A
 //! `Caps::Text{Utf8}` pad adds a `tx3g` timed-text track (ffmpeg's
 //! `mov_text`), or a `wvtt` WebVTT track with `cmaf`, and a `Caps::Text{Ttml}`
 //! pad of per-cue documents (`ttmlenc`) an `stpp` TTML track: one cue per
@@ -78,6 +78,10 @@ use crate::compositiondelay::{CompositionDelay, OpeningFrames, StreamReorder};
 #[cfg(feature = "speke")]
 use crate::dolbyvision::keyframe_colorimetry;
 use crate::dolbyvision::{DolbyVisionConfig, DolbyVisionSignalling};
+use crate::flacparse::{
+    native_header_from_streaminfo, parse_frame_header, parse_streaminfo, streaminfo_body,
+};
+use crate::flactag::FLAC_MARKER;
 use crate::fmp4::{MPEG1_AUDIO_OBJECT_TYPE, MPEG4_VISUAL_OBJECT_TYPE};
 use crate::fmp4mux::{
     av1c_record, av2_config_boxes, h26x_sample_config, video_sample, visual_sample_entry,
@@ -1090,7 +1094,8 @@ impl Mp4MuxN {
                     | AudioFormat::Mp2
                     | AudioFormat::Mp3
                     | AudioFormat::Ac3
-                    | AudioFormat::Alac),
+                    | AudioFormat::Alac
+                    | AudioFormat::Flac),
                 channels,
                 sample_rate,
                 ..
@@ -1427,6 +1432,23 @@ impl Mp4MuxN {
                         config: au.to_vec(),
                     })));
                 }
+                AudioFormat::Flac => {
+                    let Some(info) = parse_streaminfo(au) else {
+                        return Ok(None);
+                    };
+                    // comments and pictures reach the muxer as tags, and ffmpeg writes STREAMINFO alone too
+                    let config = streaminfo_body(au)
+                        .and_then(native_header_from_streaminfo)
+                        .expect("its STREAMINFO was just read");
+                    return Ok(Some(TrackInit::Audio(AudioTrackInit {
+                        format,
+                        params: AudioTrackParams {
+                            channels: info.channels,
+                            sample_rate: info.sample_rate,
+                        },
+                        config,
+                    })));
+                }
                 // MP2 and MP3 frames describe themselves, and an AC-3 frame's header fills the `dac3`
                 _ => {
                     let config = match format {
@@ -1615,6 +1637,11 @@ impl Mp4MuxN {
                 let samples = u64::from(crate::opusparse::packet_samples(au)).max(1);
                 samples * 1_000_000_000 / rate.max(1) as u64
             }
+            Some(PadKind::Audio {
+                format: AudioFormat::Flac,
+                ..
+            }) => parse_frame_header(au)
+                .map_or(0, |header| ticks_to_ns(header.block_size.into(), timescale)),
             Some(PadKind::Audio { rate, .. }) => 1024 * 1_000_000_000 / rate.max(1) as u64,
             Some(PadKind::Video { frame_ns, .. }) | Some(PadKind::Uncompressed { frame_ns }) => {
                 frame_ns
@@ -2921,7 +2948,7 @@ impl MultiInputElement for Mp4MuxN {
                     // Capture this track's init from its first AU before queueing.
                     if let Some(s) = frame.domain.as_system_slice() {
                         self.capture_init(input, s)?;
-                        // An in-band Opus header, ALAC atom or a raw AAC stream's
+                        // An in-band Opus or FLAC header, ALAC atom or a raw AAC stream's
                         // config is codec config, not audio: it built the sample
                         // entry above and must never reach the `mdat`.
                         let header_packet = match self.kinds[input] {
@@ -2980,6 +3007,8 @@ impl MultiInputElement for Mp4MuxN {
                     return Ok(());
                 }
                 PipelinePacket::Tick => {}
+                // `flacenc` patches its own stream header, not the muxed bytes
+                PipelinePacket::Overwrite { .. } => return Ok(()),
                 other => {
                     out.push(other).await?;
                     return Ok(());
@@ -3556,6 +3585,15 @@ fn trak_media(
                             .bit_depth,
                     ),
                     config.clone(),
+                ),
+                AudioFormat::Flac => (
+                    b"fLaC",
+                    u16::from(
+                        parse_streaminfo(config)
+                            .expect("capture_init takes only a whole STREAMINFO")
+                            .bits_per_sample,
+                    ),
+                    full_box(b"dfLa", 0, 0, &config[FLAC_MARKER.len()..]),
                 ),
                 _ => (
                     b"mp4a",

@@ -131,7 +131,13 @@ pub(crate) fn audio_sample_entry(
     p.extend_from_slice(&sample_size.to_be_bytes());
     p.extend_from_slice(&0u16.to_be_bytes()); // pre_defined
     p.extend_from_slice(&0u16.to_be_bytes()); // reserved
-    p.extend_from_slice(&(rate << 16).to_be_bytes()); // 16.16 sample rate
+                                              // the 16.16 rate stops at 65535 Hz, where the FLAC mapping gives a higher rate's largest half that fits
+    let integer_rate = core::iter::successors(Some(rate), |rate| {
+        rate.is_multiple_of(2).then_some(rate / 2)
+    })
+    .find_map(|rate| u16::try_from(rate).ok())
+    .unwrap_or(u16::MAX);
+    p.extend_from_slice(&(u32::from(integer_rate) << 16).to_be_bytes());
     p.extend_from_slice(config);
     mp4_box(fourcc, &p)
 }
@@ -620,6 +626,7 @@ pub(crate) fn sample_entry_info(entries: &[u8]) -> Result<SampleEntryInfo, G2gEr
         }
         b"Opus" => audio(String::from("opus")),
         b"ac-3" => audio(String::from("ac-3")),
+        b"fLaC" => audio(String::from("fLaC")),
         b"wvtt" => Ok(SampleEntryInfo::Text {
             codecs: String::from("wvtt"),
         }),

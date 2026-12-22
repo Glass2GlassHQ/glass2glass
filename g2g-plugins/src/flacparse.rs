@@ -54,6 +54,8 @@ use crate::vorbiscomment::{
 pub(crate) struct StreamInfo {
     pub(crate) sample_rate: u32,
     pub(crate) channels: u8,
+    #[cfg(feature = "std")]
+    pub(crate) bits_per_sample: u8,
 }
 
 /// A validated frame header at a sync candidate: the frame's per-channel
@@ -361,13 +363,15 @@ pub(crate) fn native_header_from_streaminfo(streaminfo: &[u8]) -> Option<Vec<u8>
 /// the Ogg-FLAC mapping in [`crate::ogg`] (its first packet embeds this header).
 pub(crate) fn parse_streaminfo(header: &[u8]) -> Option<StreamInfo> {
     let body = streaminfo_body(header)?;
-    // 20-bit sample rate at byte 10, then 3 bits of channels-1.
+    // 20-bit sample rate at byte 10, then 3 bits of channels-1 and 5 of bits per sample-1.
     let sample_rate =
         (u32::from(body[10]) << 12) | (u32::from(body[11]) << 4) | (u32::from(body[12]) >> 4);
     let channels = ((body[12] >> 1) & 0x07) + 1;
     (sample_rate > 0).then_some(StreamInfo {
         sample_rate,
         channels,
+        #[cfg(feature = "std")]
+        bits_per_sample: (((body[12] & 0x01) << 4) | (body[13] >> 4)) + 1,
     })
 }
 

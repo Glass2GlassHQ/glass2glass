@@ -156,6 +156,7 @@ fn codec_to_stream(codec: &str) -> Option<(StreamType, Caps, bool)> {
         c if c.starts_with("vp08") => video(VideoCodec::Vp8),
         c if c.starts_with("mp4a") => audio(AudioFormat::Aac),
         c if c.starts_with("opus") || c.starts_with("Opus") => audio(AudioFormat::Opus),
+        c if c.eq_ignore_ascii_case("flac") => audio(AudioFormat::Flac),
         _ => return None,
     })
 }

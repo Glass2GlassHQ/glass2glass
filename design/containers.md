@@ -126,8 +126,8 @@ libFLAC search switches (`exhaustive-model-search`, `qlp-coeff-prec-search`,
 `escape-coding`, `loose-mid-side-stereo`, `rice-parameter-search-dist`) and
 `seekpoints` are not properties here.
 
-The first frame out is the `fLaC` header, which `matroskamux`, `oggmux` and
-`eflvmux` take as codec config. `mp4mux` takes no FLAC. The sample count, the
+The first frame out is the `fLaC` header, which `matroskamux`, `oggmux`,
+`eflvmux` and `mp4mux` take as codec config. The sample count, the
 frame sizes and the MD5 of the samples are known only at the end, so STREAMINFO
 opens with zeros and a `PipelinePacket::Overwrite` fills them in at EOS, which
 `filesink` applies. The muxers drop that packet, because its offset counts bytes
@@ -1423,14 +1423,18 @@ every MP4 reader: 0x20 is MPEG-4 Part 2, 0x60-0x65 and 0x6A are MPEG-2 / MPEG-1.
 An `ac-3` entry is AC-3, its channel count read from the `dac3`. An `alac`
 entry is `AudioFormat::Alac`, with channels and rate from the `alac` atom's
 ALACSpecificConfig, and the whole atom leads the stream in-band, which is the
-extradata libavcodec's decoder takes.
+extradata libavcodec's decoder takes. A `fLaC` entry is FLAC, with channels and
+rate from the STREAMINFO of its `dfLa` box, whose metadata blocks lead the
+stream in-band as a native header.
 
 `mp4mux` writes MPEG-4 Part 2 as `mp4v` with objectTypeIndication 0x20 and the
 VOS, VO and VOL headers of the first keyframe as the decoder config, MP2 and
 MP3 as `mp4a` with 0x6B and no decoder config, and AC-3 as `ac-3` with a `dac3`
 filled from the first syncframe header, as ffmpeg and gst write them. ALAC
 goes out as `alac` with the in-band atom as its child box and the bit depth as
-the entry's sample size, as ffmpeg writes it. ffmpeg
+the entry's sample size, as ffmpeg writes it. FLAC goes out as `fLaC` with the
+STREAMINFO alone in the `dfLa`. An entry's 16-bit rate field cannot state a rate
+above 65535 Hz, so it gets the largest half that fits, 48 kHz for 96 kHz. ffmpeg
 reads 0x6B as MP3, so it decodes an MP2 track through its float decoder, where
 the source decodes through the fixed-point one.
 

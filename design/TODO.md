@@ -347,8 +347,6 @@ libraries installed.
   edit's whole milliseconds, in the demuxers.
 - `tsparse program_%u` pads: one pad per program of a multi-program stream, with
   the packets of that program's PIDs.
-- FLAC tracks in MP4 (the `fLaC` sample entry with its `dfLa` box): `mp4mux`
-  writes none and the MP4 demuxers read none.
 - **FLV:** Speex decode (no Speex encoder exists anywhere to build a validated
   decode vector, and gst's header-in-tag layout is rejected by libavcodec, so
   wiring a decoder would be an unvalidated claim).

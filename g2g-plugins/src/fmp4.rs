@@ -36,12 +36,14 @@ use crate::cenc::{
     fragment_sample_crypt, parse_movie_seig, parse_sinf, stored_sample_crypt, CencDefaults,
     CencTrack, FileWindow, SampleCrypt,
 };
+use crate::flacparse::parse_streaminfo;
+use crate::flactag::{metadata_blocks, FLAC_MARKER};
 #[cfg(any(test, feature = "dash"))]
 use crate::mp4box::next_box_len;
 use crate::mp4box::{
     be32, be64, boxes, boxes_at, find_box, find_entry_child, find_path, itunes_gapless,
     matrix_orientation, parse_chpl, parse_esds, parse_esds_decoder_config, parse_ilst_tags,
-    sample_entries, unpacked_mdhd_language,
+    sample_entries, unpacked_mdhd_language, FULL_BOX_HEADER_LEN,
 };
 use crate::opusparse::{opus_head_from_dops, parse_opus_head};
 use crate::pcmclip::clip_pcm_to_segment;
@@ -1952,6 +1954,9 @@ fn parse_audio_entry(
             None,
         )));
     }
+    if let Some(entry) = find_box(entries, b"fLaC") {
+        return Ok(Some((flac_track(entry)?, None)));
+    }
     for (entry_type, format) in [
         (b"mha1", AudioFormat::MpeghRaw),
         (b"mhm1", AudioFormat::MpeghMhas),
@@ -2275,6 +2280,27 @@ pub(crate) const MPEG1_AUDIO_OBJECT_TYPE: u8 = 0x6B;
 const SOUND_ENTRY_V0_CHILDREN_AT: usize = 28;
 const SOUND_ENTRY_V1_CHILDREN_AT: usize = 44;
 const SOUND_ENTRY_V2_CHILDREN_AT: usize = 64;
+
+fn flac_track(entry: &[u8]) -> Result<TrackKind, G2gError> {
+    // dfLa: version and flags, then the metadata blocks of a native header without its marker
+    let blocks = entry
+        .get(sound_entry_children_at(entry)?..)
+        .and_then(|children| find_entry_child(children, b"dfLa"))
+        .and_then(|dfla| dfla.get(FULL_BOX_HEADER_LEN..))
+        .ok_or(G2gError::CapsMismatch)?;
+    let config = [FLAC_MARKER.as_slice(), blocks].concat();
+    if metadata_blocks(&config).is_none() {
+        return Err(G2gError::CapsMismatch);
+    }
+    let info = parse_streaminfo(&config).ok_or(G2gError::CapsMismatch)?;
+    Ok(TrackKind::Audio {
+        format: AudioFormat::Flac,
+        channels: info.channels,
+        sample_rate: info.sample_rate,
+        config,
+        stored_pcm: None,
+    })
+}
 
 // `mha1` samples are raw access units whose decoder config is only in the `mhaC`, `mhm1`
 // samples are MHAS packets carrying their own config, so their `mhaC` is optional
