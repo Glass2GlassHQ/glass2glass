@@ -390,7 +390,7 @@ libraries installed.
   emit (VideoToolbox, MediaCodec), so a tagged stream
   survives a re-encode there too.
 - Tag the raw output of the platform decoders that still leave colorimetry
-  unknown (Media Foundation, VideoToolbox, MediaCodec).
+  unknown (VideoToolbox, MediaCodec).
 
 ## Pixel aspect ratio
 

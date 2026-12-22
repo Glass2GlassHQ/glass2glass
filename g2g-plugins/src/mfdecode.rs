@@ -345,6 +345,10 @@ impl AsyncElement for MfDecode {
         self.com_started = true;
 
         self.state = Some(init_decoder(self.codec, w, h)?);
+        // the graph runner hands a mid-stream input change to configure_pipeline only, and its first call has placeholder caps
+        if self.configured {
+            self.input_caps = Some(absolute_caps.clone());
+        }
         self.configured = true;
         Ok(ConfigureOutcome::Accepted)
     }
@@ -423,13 +427,18 @@ impl AsyncElement for MfDecode {
             }
 
             // `Any` when the stream declared no rate, never a guess.
-            let (out_framerate, out_pixel_aspect) = match &self.input_caps {
+            let (out_framerate, out_colorimetry, out_pixel_aspect) = match &self.input_caps {
                 Some(Caps::CompressedVideo {
                     framerate,
+                    colorimetry,
                     pixel_aspect,
                     ..
-                }) => (framerate.clone(), *pixel_aspect),
-                _ => (Rate::Any, g2g_core::PixelAspect::Any),
+                }) => (framerate.clone(), *colorimetry, *pixel_aspect),
+                _ => (
+                    Rate::Any,
+                    g2g_core::Colorimetry::UNKNOWN,
+                    g2g_core::PixelAspect::Any,
+                ),
             };
             for d in decoded {
                 let input = self.input_stamps.take(d.pts_ns);
@@ -442,8 +451,13 @@ impl AsyncElement for MfDecode {
                     );
                     continue;
                 }
-                let new_caps =
-                    nv12_caps(d.width, d.height, out_framerate.clone(), out_pixel_aspect);
+                let new_caps = nv12_caps(
+                    d.width,
+                    d.height,
+                    out_framerate.clone(),
+                    out_colorimetry,
+                    out_pixel_aspect,
+                );
                 if self.last_caps.as_ref() != Some(&new_caps) {
                     // M16 workaround #3 Phase A debug assertion:
                     // decode-time output must overlap the closure's
@@ -675,14 +689,20 @@ fn pack_nv12(
     Ok(dst)
 }
 
-fn nv12_caps(w: u32, h: u32, framerate: Rate, pixel_aspect: g2g_core::PixelAspect) -> Caps {
+fn nv12_caps(
+    w: u32,
+    h: u32,
+    framerate: Rate,
+    colorimetry: g2g_core::Colorimetry,
+    pixel_aspect: g2g_core::PixelAspect,
+) -> Caps {
     Caps::RawVideo {
         format: RawVideoFormat::Nv12,
         width: Dim::Fixed(w),
         height: Dim::Fixed(h),
         framerate,
         interlace: Interlace::Any,
-        colorimetry: g2g_core::Colorimetry::UNKNOWN,
+        colorimetry,
         pixel_aspect,
     }
 }
@@ -699,6 +719,7 @@ fn derive_output_caps(codec: VideoCodec, input: &Caps) -> CapsSet {
             width,
             height,
             framerate,
+            colorimetry,
             pixel_aspect,
             ..
         } if *c == codec => CapsSet::one(Caps::RawVideo {
@@ -707,7 +728,7 @@ fn derive_output_caps(codec: VideoCodec, input: &Caps) -> CapsSet {
             height: height.clone(),
             framerate: framerate.clone(),
             interlace: Interlace::Any,
-            colorimetry: g2g_core::Colorimetry::UNKNOWN,
+            colorimetry: *colorimetry,
             pixel_aspect: *pixel_aspect,
         }),
         _ => CapsSet::from_alternatives(Vec::new()),
@@ -742,14 +763,20 @@ mod tests {
     #[test]
     fn nv12_caps_are_fixed() {
         assert_eq!(
-            nv12_caps(640, 480, Rate::Fixed(30 << 16), g2g_core::PixelAspect::Any),
+            nv12_caps(
+                640,
+                480,
+                Rate::Fixed(30 << 16),
+                g2g_core::Colorimetry::BT709,
+                g2g_core::PixelAspect::Any
+            ),
             Caps::RawVideo {
                 format: RawVideoFormat::Nv12,
                 width: Dim::Fixed(640),
                 height: Dim::Fixed(480),
                 framerate: Rate::Fixed(30 << 16),
                 interlace: Interlace::Any,
-                colorimetry: g2g_core::Colorimetry::UNKNOWN,
+                colorimetry: g2g_core::Colorimetry::BT709,
                 pixel_aspect: g2g_core::PixelAspect::Any,
             }
         );
