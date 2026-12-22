@@ -21,6 +21,13 @@ impl InputStamp {
             meta: frame.meta.clone(),
         }
     }
+
+    // keeps the metadata that still describes the picture after `transform`
+    #[cfg(all(feature = "metadata", target_os = "windows", feature = "mf-encode"))]
+    pub(crate) fn through(mut self, transform: g2g_core::meta::Transform) -> Self {
+        self.meta.propagate(transform);
+        self
+    }
 }
 
 #[derive(Debug, Default)]

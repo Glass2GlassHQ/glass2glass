@@ -1135,7 +1135,11 @@ empties the set clears the stash so nothing stale leaks.
 `None`, the default, opts out: a pass-through that forwards the same frame already
 carries its meta, and an element that produces none wants nothing added. The stash
 is recomputed per input frame, so association is exact for a 1-in-1-out transform
-and most-recent-input for a pipelined one such as an encoder with lookahead. The
+and most-recent-input for a pipelined one such as an encoder with lookahead.
+`mfencode` leaves it at `None` and matches metadata to its output by PTS
+(`PendingInputStamps`), dropping what `Transform::Encode` drops: a hardware MFT can
+emit a frame while a later one is fed, and the stash would then repeat that later
+frame's captions. The
 standard elements declare the obvious mapping: videoconvert `Copy`, videoscale
 `Scale`, videocrop `Crop`, and the software video encoders (av1enc, vpxenc,
 ffmpegenc, mjpegenc) `Encode`. It is still a no-op when the `metadata` feature is

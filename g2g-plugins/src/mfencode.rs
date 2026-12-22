@@ -830,10 +830,11 @@ impl AsyncElement for MfEncode {
             match packet {
                 PipelinePacket::DataFrame(frame) => {
                     // the encoded sample carries the pts back rounded down to 100 ns ticks
-                    self.input_stamps.insert(
-                        mf_ticks_to_ns(ns_to_mf_ticks(frame.timing.pts_ns)),
-                        InputStamp::of(&frame),
-                    );
+                    let stamp = InputStamp::of(&frame);
+                    #[cfg(feature = "metadata")]
+                    let stamp = stamp.through(g2g_core::meta::Transform::Encode);
+                    self.input_stamps
+                        .insert(mf_ticks_to_ns(ns_to_mf_ticks(frame.timing.pts_ns)), stamp);
                     self.feed(&frame.domain, &frame.timing, &mut encoded)?;
                 }
                 PipelinePacket::CapsChanged(c) => {
