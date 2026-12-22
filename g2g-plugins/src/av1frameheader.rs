@@ -1289,6 +1289,56 @@ pub(crate) fn av1_relative_dist(order_hint_bits: u32, a: i32, b: i32) -> i32 {
     (diff & (m - 1)) - (diff & m)
 }
 
+/// The leading fields of an AV1 frame header (spec 5.9.2), enough to classify a
+/// coded frame by type and whether it is shown. The full uncompressed header
+/// (frame size, tile info, quant, loop filter, ...) belongs to the DPB decode
+/// path.
+#[derive(Debug, Clone, Copy)]
+pub struct Av1FrameLead {
+    pub show_existing_frame: bool,
+    /// Frame type when directly coded; `0xff` for a `show_existing_frame` (the
+    /// type comes from the referenced slot, unknown from the header alone).
+    pub frame_type: u8,
+    pub show_frame: bool,
+}
+
+/// Parse the leading fields of a frame header / frame OBU payload. `seq` gives
+/// the context (reduced header, frame-id presence) needed to place the reader.
+pub fn parse_av1_frame_lead(payload: &[u8], seq: &Av1SequenceHeader) -> Option<Av1FrameLead> {
+    let mut br = BitReader::new(payload);
+    if seq.reduced_still_picture_header {
+        return Some(Av1FrameLead {
+            show_existing_frame: false,
+            frame_type: AV1_FRAME_TYPE_KEY,
+            show_frame: true,
+        });
+    }
+    let show_existing_frame = br.read_bit()? == 1;
+    if show_existing_frame {
+        br.read_bits(3)?; // frame_to_show_map_idx
+                          // decoder_model temporal_point_info is skipped: this classifier does
+                          // not target streams that carry a decoder model.
+        if seq.frame_id_numbers_present_flag {
+            let id_len = seq.additional_frame_id_length_minus_1 as u32
+                + seq.delta_frame_id_length_minus_2 as u32
+                + 3;
+            br.read_bits(id_len)?; // display_frame_id
+        }
+        return Some(Av1FrameLead {
+            show_existing_frame: true,
+            frame_type: 0xff,
+            show_frame: true,
+        });
+    }
+    let frame_type = br.read_bits(2)? as u8;
+    let show_frame = br.read_bit()? == 1;
+    Some(Av1FrameLead {
+        show_existing_frame: false,
+        frame_type,
+        show_frame,
+    })
+}
+
 /// Parse the AV1 uncompressed frame header (spec 5.9.2) from a frame /
 /// frame-header OBU payload, with the sequence header and current reference
 /// state for context. Returns the parsed header including the byte length of the

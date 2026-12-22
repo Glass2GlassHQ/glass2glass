@@ -418,7 +418,7 @@ pub fn aligned_extent(extent: (u32, u32), granularity: (u32, u32)) -> (u32, u32)
 // early because `vkCreateVideoSessionParametersKHR` validates the SPS/PPS.
 // ============================================================================
 
-use crate::annexb::{h264_nal_type, h265_nal_type, nal_units_any, BitReader};
+use crate::annexb::{h264_nal_type, h265_nal_type, nal_units_any};
 
 use crate::displayorder::ReorderBuffer;
 pub use crate::displayorder::{H265DpbOccupancy, PictureMeta};
@@ -1095,17 +1095,15 @@ fn to_std_h265_vps(
 // a malformed unit returns `None` rather than panicking or over-reading.
 
 use crate::av1dpb::{
-    av1_operating_point_obus, av1_operations, av1_ref_frame_sign_bias, Av1CodedFrame, Av1Op,
+    av1_operating_point_obus, av1_operations, Av1CodedFrame, Av1Op, Av1PictureSlots, Av1References,
     Av1SlotState,
 };
-pub use crate::av1dpb::{parse_av1_frame_lead, Av1FrameLead};
-use crate::av1frameheader::{
-    av1_tile_layout, AV1_FRAME_TYPE_KEY, AV1_NUM_REF_FRAMES, AV1_REFS_PER_FRAME,
-};
+use crate::av1frameheader::{av1_relative_dist, av1_tile_layout, AV1_NUM_REF_FRAMES};
 pub use crate::av1frameheader::{
-    parse_av1_frame_header, parse_av1_sequence_header, Av1Cdef, Av1ColorConfig, Av1FilmGrain,
-    Av1FrameHeader, Av1GlobalMotion, Av1InheritedParams, Av1LoopFilter, Av1LoopRestoration,
-    Av1Quantization, Av1RefFrames, Av1Segmentation, Av1SequenceHeader, Av1TileInfo,
+    parse_av1_frame_header, parse_av1_frame_lead, parse_av1_sequence_header, Av1Cdef,
+    Av1ColorConfig, Av1FilmGrain, Av1FrameHeader, Av1FrameLead, Av1GlobalMotion,
+    Av1InheritedParams, Av1LoopFilter, Av1LoopRestoration, Av1Quantization, Av1RefFrames,
+    Av1Segmentation, Av1SequenceHeader, Av1TileInfo,
 };
 use crate::av1parse::{obus as av1_obus, OBU_FRAME, OBU_FRAME_HEADER, OBU_SEQUENCE_HEADER};
 
@@ -6829,8 +6827,9 @@ impl VulkanVideoDevice {
         Ok(Av1DpbDecoder {
             core,
             profile,
-            ref_slot: [None; AV1_NUM_REF_FRAMES],
-            phys_state: alloc::vec![None; num_slots],
+            references: Av1References::new(num_slots),
+            // SAFETY: bitfield POD, valid all-zero.
+            reference_infos: alloc::vec![unsafe { core::mem::zeroed() }; num_slots],
             seq: seq.clone(),
             smallest_frame_extent: self.caps.min_coded_extent,
         })
@@ -9205,10 +9204,9 @@ pub struct Av1DpbDecoder {
     core: DpbCore,
     /// Kept alive: the DPB-image and bitstream-buffer profile lists point into it.
     profile: Av1Profile,
-    /// AV1 virtual reference slot (0..8) -> physical `core.slots` index (`None` = empty).
-    ref_slot: [Option<usize>; AV1_NUM_REF_FRAMES],
-    /// Per physical slot, the decoded frame's reference bookkeeping (`None` = free).
-    phys_state: alloc::vec::Vec<Option<Av1SlotState>>,
+    references: Av1References,
+    /// What the driver is told of the frame in each DPB slot.
+    reference_infos: alloc::vec::Vec<vk::native::StdVideoDecodeAV1ReferenceInfo>,
     seq: Av1SequenceHeader,
     smallest_frame_extent: (u32, u32),
 }
@@ -9284,8 +9282,7 @@ impl Av1DpbDecoder {
     pub fn reset(&mut self) {
         // Discard any pipelined system-path decodes still in flight before reuse.
         self.core.abort_ring();
-        self.ref_slot.fill(None);
-        self.phys_state.fill(None);
+        self.references.reset();
         self.core.first = true;
     }
 
@@ -9382,9 +9379,7 @@ impl Av1DpbDecoder {
                     }
                     let extent = self.decoded_extent(phys);
                     let mut frame = self.core.read_picture_nv12(phys, extent)?;
-                    let fg = self.phys_state[phys]
-                        .map(|s| s.film_grain)
-                        .unwrap_or_default();
+                    let fg = self.references.state(phys).film_grain;
                     apply_film_grain_nv12(&mut frame, &fg, is_id);
                     out.push(frame);
                 }
@@ -9465,9 +9460,7 @@ impl Av1DpbDecoder {
                     if !output {
                         continue;
                     }
-                    let fg = self.phys_state[phys]
-                        .map(|s| s.film_grain)
-                        .unwrap_or_default();
+                    let fg = self.references.state(phys).film_grain;
                     (phys, fg)
                 }
             };
@@ -9487,27 +9480,10 @@ impl Av1DpbDecoder {
         Ok(out)
     }
 
-    /// Resolve a `show_existing_frame` header to the physical DPB slot it displays,
-    /// applying the reference refresh AV1 requires when the shown frame is a key
-    /// frame (`refresh_frame_flags = allFrames`; spec 7.4 / 5.9.2). No decode.
     fn show_existing_slot(&mut self, payload: &[u8]) -> Result<usize, VulkanVideoError> {
-        let refs = self.ref_frames();
-        let fh = parse_av1_frame_header(payload, &self.seq, &refs)
-            .ok_or(VulkanVideoError::UnsupportedStream)?;
-        let vbi = fh.frame_to_show_map_idx as usize;
-        let phys = self
-            .ref_slot
-            .get(vbi)
-            .copied()
-            .flatten()
-            .ok_or(VulkanVideoError::UnsupportedStream)?;
-        // Showing a stored KEY_FRAME refreshes every reference slot to it.
-        if fh.frame_type == AV1_FRAME_TYPE_KEY {
-            for v in 0..AV1_NUM_REF_FRAMES {
-                self.ref_slot[v] = Some(phys);
-            }
-        }
-        Ok(phys)
+        self.references
+            .show_existing_slot(payload, &self.seq)
+            .ok_or(VulkanVideoError::UnsupportedStream)
     }
 
     /// Collect the frame OBU payloads (decoding order) of operating point 0 for the
@@ -9536,30 +9512,7 @@ impl Av1DpbDecoder {
 
     // the size the picture in `slot` was coded at, which is also its output size
     fn decoded_extent(&self, slot: usize) -> (u32, u32) {
-        self.phys_state[slot]
-            .expect("a decoded slot has state")
-            .coded_extent()
-    }
-
-    /// Build the reference-frame context the frame-header parse needs from the
-    /// current DPB mapping.
-    fn ref_frames(&self) -> Av1RefFrames {
-        let mut r = Av1RefFrames::default();
-        for v in 0..AV1_NUM_REF_FRAMES {
-            if let Some(p) = self.ref_slot[v] {
-                if let Some(st) = self.phys_state[p] {
-                    r.valid[v] = true;
-                    r.order_hint[v] = st.order_hint;
-                    r.frame_type[v] = st.frame_type;
-                    r.upscaled_width[v] = st.upscaled_width;
-                    r.frame_height[v] = st.frame_height;
-                    r.render_width[v] = st.render_width;
-                    r.render_height[v] = st.render_height;
-                    r.inherited[v] = st.inherited;
-                }
-            }
-        }
-        r
+        self.references.state(slot).coded_extent()
     }
 
     /// Parse + decode one coded frame into a free DPB slot; returns the decoded slot
@@ -9569,8 +9522,9 @@ impl Av1DpbDecoder {
         frame: &Av1CodedFrame<'_>,
         to_system: bool,
     ) -> Result<Option<(usize, Av1FrameHeader)>, VulkanVideoError> {
-        let refs = self.ref_frames();
-        let mut fh = parse_av1_frame_header(frame.header(), &self.seq, &refs)
+        let fh = self
+            .references
+            .parse_frame_header(frame, &self.seq)
             .ok_or(VulkanVideoError::UnsupportedStream)?;
         // a frame can be coded smaller than its sequence's maximum size
         let (min_width, min_height) = self.smallest_frame_extent;
@@ -9584,73 +9538,24 @@ impl Av1DpbDecoder {
             return Err(VulkanVideoError::UnsupportedStream);
         }
 
-        // Resolve film grain: an `update_grain == 0` frame copies its coefficients
-        // from a reference frame (keeping only its own seed + apply flag). Resolve
-        // against the stored per-slot grain so the params are complete for synthesis
-        // and for a later frame that copies from this one.
-        if fh.film_grain.apply_grain && !fh.film_grain.update_grain {
-            if let Some(p) = self
-                .ref_slot
-                .get(fh.film_grain.ref_idx as usize)
-                .copied()
-                .flatten()
-            {
-                if let Some(st) = self.phys_state[p] {
-                    let seed = fh.film_grain.seed;
-                    fh.film_grain = st.film_grain;
-                    fh.film_grain.apply_grain = true;
-                    fh.film_grain.update_grain = false;
-                    fh.film_grain.seed = seed;
-                }
-            }
-        }
-
-        // A coded frame carries tile data, so it can never be a show_existing_frame
-        // (that is a bare OBU_FRAME_HEADER, routed to `show_existing_slot` by the
-        // reorder path). Guard defensively.
-        if fh.show_existing_frame {
-            return Err(VulkanVideoError::UnsupportedStream);
-        }
-
+        let slots = self
+            .references
+            .begin_frame(&fh)
+            .ok_or(VulkanVideoError::UnsupportedStream)?;
         // OrderHints[refName] for the picture info (0 = intra/unused).
         let mut order_hints = [0u8; AV1_NUM_REF_FRAMES];
-        if !fh.frame_is_intra {
-            for i in 0..AV1_REFS_PER_FRAME {
-                let v = fh.ref_frame_idx[i] as usize;
-                order_hints[i + 1] = refs.order_hint[v];
+        for (hint, slot) in order_hints[1..].iter_mut().zip(slots.name_slots) {
+            if let Some(slot) = slot {
+                *hint = self.references.state(slot).order_hint;
             }
         }
-        let ref_frame_sign_bias = if fh.frame_is_intra {
-            0
-        } else {
-            av1_ref_frame_sign_bias(
-                &order_hints,
-                fh.order_hint,
-                u32::from(self.seq.order_hint_bits),
-            )
-        };
         let std_pic = to_std_av1_picture_info(&fh, order_hints);
-
-        // Physical slot for this frame: one not currently a reference.
-        let in_use: alloc::vec::Vec<usize> = self.ref_slot.iter().flatten().copied().collect();
-        let target = (0..self.core.slots.len())
-            .find(|p| !in_use.contains(p))
-            .ok_or(VulkanVideoError::UnsupportedStream)?;
-
-        // Active reference physical slots used by this frame (unique), plus the
-        // per-name slot indices the driver maps.
-        let mut name_slots = [-1i32; 7]; // MAX_VIDEO_AV1_REFERENCES_PER_FRAME_KHR
-        let mut active: alloc::vec::Vec<usize> = alloc::vec::Vec::new();
-        if !fh.frame_is_intra {
-            for (slot, &idx) in name_slots.iter_mut().zip(fh.ref_frame_idx.iter()) {
-                if let Some(p) = self.ref_slot[idx as usize] {
-                    *slot = p as i32;
-                    if !active.contains(&p) {
-                        active.push(p);
-                    }
-                }
-            }
-        }
+        let ref_frame_sign_bias = av1_ref_frame_sign_bias(
+            &order_hints,
+            fh.order_hint,
+            u32::from(self.seq.order_hint_bits),
+        );
+        let reference_info = av1_ref_info(&fh, order_hints, ref_frame_sign_bias);
 
         // Tile data: the frame's bytes go into the bitstream buffer back to back,
         // and the per-tile offsets + sizes come from the tile-group size prefixes.
@@ -9660,42 +9565,19 @@ impl Av1DpbDecoder {
         let (tile_offsets, tile_sizes) =
             av1_tile_layout(&tile_groups, &fh.tile).ok_or(VulkanVideoError::UnsupportedStream)?;
 
-        // The decoded slot's reference state.
-        let state = Av1SlotState {
-            order_hint: fh.order_hint,
-            frame_type: fh.frame_type,
-            saved_order_hints: order_hints,
-            ref_frame_sign_bias,
-            inherited: fh.inherited_params(),
-            disable_frame_end_update_cdf: fh.disable_frame_end_update_cdf,
-            segmentation_enabled: fh.seg.enabled,
-            upscaled_width: fh.upscaled_width,
-            frame_height: fh.frame_height,
-            render_width: fh.render_width,
-            render_height: fh.render_height,
-            film_grain: fh.film_grain,
-        };
-
         self.submit_decode_av1(
-            &state,
+            &slots,
             &std_pic,
-            target,
-            &active,
-            &name_slots,
+            &reference_info,
             &bitstream_units,
             &tile_offsets,
             &tile_sizes,
             to_system,
         )?;
 
-        // Apply refresh_frame_flags.
-        self.phys_state[target] = Some(state);
-        for v in 0..AV1_NUM_REF_FRAMES {
-            if fh.refresh_frame_flags & (1 << v) != 0 {
-                self.ref_slot[v] = Some(target);
-            }
-        }
-        Ok(Some((target, fh)))
+        self.references.end_frame(&fh, &slots);
+        self.reference_infos[slots.target] = reference_info;
+        Ok(Some((slots.target, fh)))
     }
 
     fn decode_frame_to_texture(
@@ -9725,16 +9607,26 @@ impl Av1DpbDecoder {
     #[allow(clippy::too_many_arguments)]
     fn submit_decode_av1(
         &mut self,
-        state: &Av1SlotState,
+        slots: &Av1PictureSlots,
         std_pic: &StdAv1PictureInfo,
-        target: usize,
-        active: &[usize],
-        name_slots: &[i32; 7],
+        reference_info: &vk::native::StdVideoDecodeAV1ReferenceInfo,
         bitstream_units: &[&[u8]],
         tile_offsets: &[u32],
         tile_sizes: &[u32],
         to_system: bool,
     ) -> Result<(), VulkanVideoError> {
+        let Av1PictureSlots {
+            target,
+            name_slots,
+            ref state,
+        } = *slots;
+        // Active reference slots used by this frame (unique).
+        let mut active: alloc::vec::Vec<usize> = alloc::vec::Vec::new();
+        for slot in name_slots.into_iter().flatten() {
+            if !active.contains(&slot) {
+                active.push(slot);
+            }
+        }
         let num_refs = active.len();
 
         // The frame's OBU payloads as they came, no start code.
@@ -9748,23 +9640,22 @@ impl Av1DpbDecoder {
             .tile_offsets(tile_offsets)
             .tile_sizes(tile_sizes);
         av1_pic.frame_header_offset = 0;
-        av1_pic.reference_name_slot_indices = *name_slots;
+        av1_pic.reference_name_slot_indices =
+            name_slots.map(|slot| slot.map_or(-1, |slot| slot as i32));
 
         // Reference info for each active reference slot + the setup (current) slot.
         let mut std_refs: alloc::vec::Vec<vk::native::StdVideoDecodeAV1ReferenceInfo> =
             alloc::vec::Vec::with_capacity(num_refs);
-        for &p in active {
-            let st = self.phys_state[p].expect("active reference has state");
-            std_refs.push(av1_ref_info(&st));
+        for &p in &active {
+            std_refs.push(self.reference_infos[p]);
         }
-        let cur_state = Av1SlotState {
+        let std_cur = vk::native::StdVideoDecodeAV1ReferenceInfo {
             // The setup slot's SavedOrderHints are left zero (ffmpeg passes NULL
             // for the current frame); they matter only when the slot is later
             // used as a reference, where they are filled from the saved state.
-            saved_order_hints: [0; AV1_NUM_REF_FRAMES],
-            ..*state
+            SavedOrderHints: [0; AV1_NUM_REF_FRAMES],
+            ..*reference_info
         };
-        let std_cur = av1_ref_info(&cur_state);
 
         let mut dpb_infos: alloc::vec::Vec<vk::VideoDecodeAV1DpbSlotInfoKHR> =
             alloc::vec::Vec::with_capacity(num_refs);
@@ -9781,8 +9672,8 @@ impl Av1DpbDecoder {
 
         let mut picres: alloc::vec::Vec<vk::VideoPictureResourceInfoKHR> =
             alloc::vec::Vec::with_capacity(num_refs);
-        for &p in active {
-            let reference = self.phys_state[p].expect("active reference has state");
+        for &p in &active {
+            let reference = self.references.state(p);
             picres.push(
                 vk::VideoPictureResourceInfoKHR::default()
                     .coded_offset(vk::Offset2D { x: 0, y: 0 })
@@ -9861,19 +9752,44 @@ impl Av1DpbDecoder {
     }
 }
 
-/// Build a `StdVideoDecodeAV1ReferenceInfo` for a DPB slot from its saved state.
-fn av1_ref_info(st: &Av1SlotState) -> vk::native::StdVideoDecodeAV1ReferenceInfo {
+/// Build the `StdVideoDecodeAV1ReferenceInfo` later frames reference the frame of
+/// `fh` with.
+fn av1_ref_info(
+    fh: &Av1FrameHeader,
+    order_hints: [u8; AV1_NUM_REF_FRAMES],
+    ref_frame_sign_bias: u8,
+) -> vk::native::StdVideoDecodeAV1ReferenceInfo {
     // SAFETY: bitfield POD, valid all-zero.
     let mut flags: vk::native::StdVideoDecodeAV1ReferenceInfoFlags = unsafe { core::mem::zeroed() };
-    flags.set_disable_frame_end_update_cdf(st.disable_frame_end_update_cdf as u32);
-    flags.set_segmentation_enabled(st.segmentation_enabled as u32);
+    flags.set_disable_frame_end_update_cdf(fh.disable_frame_end_update_cdf as u32);
+    flags.set_segmentation_enabled(fh.seg.enabled as u32);
     vk::native::StdVideoDecodeAV1ReferenceInfo {
         flags,
-        frame_type: st.frame_type,
-        RefFrameSignBias: st.ref_frame_sign_bias,
-        OrderHint: st.order_hint,
-        SavedOrderHints: st.saved_order_hints,
+        frame_type: fh.frame_type,
+        RefFrameSignBias: ref_frame_sign_bias,
+        OrderHint: fh.order_hint,
+        SavedOrderHints: order_hints,
     }
+}
+
+// RefFrameSignBias as the Vulkan bitmask, `order_hints` indexed by reference name
+fn av1_ref_frame_sign_bias(
+    order_hints: &[u8; AV1_NUM_REF_FRAMES],
+    current_order_hint: u8,
+    order_hint_bits: u32,
+) -> u8 {
+    let mut mask = 0u8;
+    for (name, &hint) in order_hints.iter().enumerate().skip(1) {
+        let distance = av1_relative_dist(
+            order_hint_bits,
+            i32::from(hint),
+            i32::from(current_order_hint),
+        );
+        if distance > 0 {
+            mask |= 1 << name;
+        }
+    }
+    mask
 }
 
 /// A random-access ("pull") H.264 / H.265 player over a Vulkan Video decoder: it
@@ -12524,11 +12440,11 @@ static VULKANVIDEODEC_PROPS: &[PropertySpec] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::annexb::BitWriter;
+    use crate::annexb::{BitReader, BitWriter};
     use crate::av1frameheader::{
         av1_default_warp_params, parse_av1_cdef, parse_av1_global_motion, parse_av1_loop_filter,
-        parse_av1_segmentation, parse_av1_tile_info, AV1_GM_IDENTITY, AV1_GM_ROTZOOM,
-        AV1_MAX_TILE_COLS, AV1_PRIMARY_REF_NONE, AV1_WARPEDMODEL_PREC_BITS,
+        parse_av1_segmentation, parse_av1_tile_info, AV1_FRAME_TYPE_KEY, AV1_GM_IDENTITY,
+        AV1_GM_ROTZOOM, AV1_MAX_TILE_COLS, AV1_PRIMARY_REF_NONE, AV1_WARPEDMODEL_PREC_BITS,
     };
     use crate::av1parse::{OBU_TEMPORAL_DELIMITER, OBU_TILE_GROUP};
     use crate::h264dpb::{h264_field_order_counts, H264PictureOrder};
@@ -12975,6 +12891,20 @@ mod tests {
 
     // ------------------------------------------------------------------------
     // AV1 OBU parse (M504)
+
+    #[test]
+    fn av1_sign_bias_marks_the_references_after_the_current_frame() {
+        let order_hint_bits = 7;
+        let current_order_hint = 4;
+        // INTRA, then LAST..ALTREF: four references before the frame, three after
+        let order_hints = [0, 3, 2, 1, 0, 5, 6, 8];
+        // bits 5, 6 and 7: BWDREF, ALTREF2 and ALTREF
+        let expected = 0b1110_0000;
+        assert_eq!(
+            av1_ref_frame_sign_bias(&order_hints, current_order_hint, order_hint_bits),
+            expected
+        );
+    }
 
     const AV1_CLIP: &[u8] = include_bytes!("../tests/fixtures/av1_640x480.obu");
     const AV1_FRAME_TYPE_INTER: u8 = 1;
@@ -13482,20 +13412,6 @@ mod tests {
             .expect("segmentation parses");
         assert_eq!(seg.feature_enabled, previous.segmentation_feature_enabled);
         assert_eq!(seg.feature_data, previous.segmentation_feature_data);
-    }
-
-    #[test]
-    fn av1_sign_bias_marks_the_references_after_the_current_frame() {
-        let order_hint_bits = 7;
-        let current_order_hint = 4;
-        // INTRA, then LAST..ALTREF: four references before the frame, three after
-        let order_hints = [0, 3, 2, 1, 0, 5, 6, 8];
-        // bits 5, 6 and 7: BWDREF, ALTREF2 and ALTREF
-        let expected = 0b1110_0000;
-        assert_eq!(
-            av1_ref_frame_sign_bias(&order_hints, current_order_hint, order_hint_bits),
-            expected
-        );
     }
 
     #[test]

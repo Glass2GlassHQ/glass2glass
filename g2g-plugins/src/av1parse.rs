@@ -910,7 +910,14 @@ pub(crate) const OBU_TEMPORAL_DELIMITER: u8 = 2;
 /// `OBU_FRAME_HEADER` / `OBU_FRAME` types (the ones opening a coded frame).
 pub(crate) const OBU_FRAME_HEADER: u8 = 3;
 pub(crate) const OBU_FRAME: u8 = 6;
-#[cfg(feature = "mp4-cenc")]
+#[cfg(any(
+    all(
+        any(target_os = "linux", target_os = "windows"),
+        feature = "vulkan-video"
+    ),
+    all(target_os = "windows", feature = "d3d12-decode"),
+    feature = "mp4-cenc"
+))]
 pub(crate) const OBU_TILE_GROUP: u8 = 4;
 
 /// A temporal unit with its temporal-delimiter OBUs stripped, as the ISOBMFF /

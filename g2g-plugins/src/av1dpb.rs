@@ -2,11 +2,15 @@
 //
 // SPDX-License-Identifier: MPL-2.0
 
-use crate::annexb::BitReader;
+#[cfg(all(target_os = "windows", feature = "d3d12-decode"))]
+use crate::av1frameheader::parse_av1_sequence_header;
 use crate::av1frameheader::{
-    av1_relative_dist, Av1FilmGrain, Av1InheritedParams, Av1SequenceHeader, Av1TileGroupBytes,
-    AV1_FRAME_TYPE_KEY, AV1_NUM_REF_FRAMES,
+    parse_av1_frame_header, parse_av1_frame_lead, Av1FilmGrain, Av1FrameHeader, Av1InheritedParams,
+    Av1RefFrames, Av1SequenceHeader, Av1TileGroupBytes, AV1_FRAME_TYPE_KEY, AV1_NUM_REF_FRAMES,
+    AV1_REFS_PER_FRAME,
 };
+#[cfg(all(target_os = "windows", feature = "d3d12-decode"))]
+use crate::av1parse::OBU_SEQUENCE_HEADER;
 use crate::av1parse::{Obu, OBU_FRAME, OBU_FRAME_HEADER, OBU_TEMPORAL_DELIMITER, OBU_TILE_GROUP};
 use crate::streamrefused::StreamRefused;
 
@@ -25,68 +29,13 @@ pub(crate) fn av1_operating_point_obus<'s>(
         .filter(move |obu| obu.in_operating_point(operating_point_idc))
 }
 
-/// The leading fields of an AV1 frame header (spec 5.9.2), enough to classify a
-/// coded frame by type and whether it is shown. The full uncompressed header
-/// (frame size, tile info, quant, loop filter, ...) belongs to the DPB decode
-/// path.
-#[derive(Debug, Clone, Copy)]
-pub struct Av1FrameLead {
-    pub show_existing_frame: bool,
-    /// Frame type when directly coded; `0xff` for a `show_existing_frame` (the
-    /// type comes from the referenced slot, unknown from the header alone).
-    pub frame_type: u8,
-    pub show_frame: bool,
-}
-
-/// Parse the leading fields of a frame header / frame OBU payload. `seq` gives
-/// the context (reduced header, frame-id presence) needed to place the reader.
-pub fn parse_av1_frame_lead(payload: &[u8], seq: &Av1SequenceHeader) -> Option<Av1FrameLead> {
-    let mut br = BitReader::new(payload);
-    if seq.reduced_still_picture_header {
-        return Some(Av1FrameLead {
-            show_existing_frame: false,
-            frame_type: AV1_FRAME_TYPE_KEY,
-            show_frame: true,
-        });
-    }
-    let show_existing_frame = br.read_bit()? == 1;
-    if show_existing_frame {
-        br.read_bits(3)?; // frame_to_show_map_idx
-                          // decoder_model temporal_point_info is skipped: this classifier does
-                          // not target streams that carry a decoder model.
-        if seq.frame_id_numbers_present_flag {
-            let id_len = seq.additional_frame_id_length_minus_1 as u32
-                + seq.delta_frame_id_length_minus_2 as u32
-                + 3;
-            br.read_bits(id_len)?; // display_frame_id
-        }
-        return Some(Av1FrameLead {
-            show_existing_frame: true,
-            frame_type: 0xff,
-            show_frame: true,
-        });
-    }
-    let frame_type = br.read_bits(2)? as u8;
-    let show_frame = br.read_bit()? == 1;
-    Some(Av1FrameLead {
-        show_existing_frame: false,
-        frame_type,
-        show_frame,
-    })
-}
-
 /// Reference-slot bookkeeping for one physical DPB image holding a decoded AV1
 /// frame usable as a reference.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Av1SlotState {
     pub(crate) order_hint: u8,
     pub(crate) frame_type: u8,
-    pub(crate) saved_order_hints: [u8; AV1_NUM_REF_FRAMES],
-    // bit n set when reference name n lies after this frame in display order
-    pub(crate) ref_frame_sign_bias: u8,
     pub(crate) inherited: Av1InheritedParams,
-    pub(crate) disable_frame_end_update_cdf: bool,
-    pub(crate) segmentation_enabled: bool,
     pub(crate) upscaled_width: u32,
     pub(crate) frame_height: u32,
     pub(crate) render_width: u32,
@@ -110,6 +59,7 @@ impl Av1SlotState {
 /// frame to decode; an `OBU_FRAME_HEADER` with `show_existing_frame` re-displays a
 /// stored reference without decoding. `output` is set on the last shown frame of
 /// each temporal unit, the only one emitted.
+#[derive(Debug)]
 pub(crate) enum Av1Op<'s> {
     Decode {
         frame: Av1CodedFrame<'s>,
@@ -121,6 +71,7 @@ pub(crate) enum Av1Op<'s> {
     },
 }
 
+#[derive(Debug)]
 pub(crate) enum Av1CodedFrame<'s> {
     // an `OBU_FRAME` payload, the tile group follows the byte-aligned header
     Combined(&'s [u8]),
@@ -285,22 +236,220 @@ pub(crate) fn av1_operations<'s>(
     Ok(ops)
 }
 
-// RefFrameSignBias as the Vulkan bitmask, `order_hints` indexed by reference name
-pub(crate) fn av1_ref_frame_sign_bias(
-    order_hints: &[u8; AV1_NUM_REF_FRAMES],
-    current_order_hint: u8,
-    order_hint_bits: u32,
-) -> u8 {
-    let mut mask = 0u8;
-    for (name, &hint) in order_hints.iter().enumerate().skip(1) {
-        let distance = av1_relative_dist(
-            order_hint_bits,
-            i32::from(hint),
-            i32::from(current_order_hint),
-        );
-        if distance > 0 {
-            mask |= 1 << name;
+/// One display-order step of an AV1 stream and the sequence header it follows.
+#[cfg(all(target_os = "windows", feature = "d3d12-decode"))]
+#[derive(Debug)]
+pub struct Av1Picture<'s> {
+    pub(crate) sequence: alloc::sync::Arc<Av1SequenceHeader>,
+    pub(crate) op: Av1Op<'s>,
+}
+
+#[cfg(all(target_os = "windows", feature = "d3d12-decode"))]
+pub(crate) const MISSING_AV1_SEQUENCE_HEADER: StreamRefused =
+    StreamRefused("AV1 frame before the first sequence header");
+#[cfg(all(target_os = "windows", feature = "d3d12-decode"))]
+const MALFORMED_AV1_SEQUENCE_HEADER: StreamRefused = StreamRefused("malformed AV1 sequence header");
+#[cfg(all(target_os = "windows", feature = "d3d12-decode"))]
+pub(crate) const MISSING_AV1_REFERENCE: StreamRefused =
+    StreamRefused("AV1 frame names a reference frame the stream never sent");
+#[cfg(all(target_os = "windows", feature = "d3d12-decode"))]
+// what a lost or corrupt packet leaves behind, which the next keyframe repairs
+pub(crate) const AV1_DAMAGE_REFUSALS: [StreamRefused; 4] = [
+    MALFORMED_AV1_FRAME_HEADER,
+    STRAY_AV1_TILE_GROUP,
+    MISSING_AV1_SEQUENCE_HEADER,
+    MISSING_AV1_REFERENCE,
+];
+
+/// Split a buffer into its display-order steps. `sequence` is the newest
+/// sequence header of the stream, which a sequence header in `stream` replaces.
+#[cfg(all(target_os = "windows", feature = "d3d12-decode"))]
+pub(crate) fn split_av1_pictures<'s>(
+    sequence: &mut Option<alloc::sync::Arc<Av1SequenceHeader>>,
+    stream: &'s [u8],
+) -> Result<alloc::vec::Vec<Av1Picture<'s>>, StreamRefused> {
+    let mut pictures = alloc::vec::Vec::new();
+    let obus = crate::av1parse::obus(stream);
+    for run in obus.chunk_by(|_, next| next.obu_type != OBU_SEQUENCE_HEADER) {
+        if let Some(header) = run.iter().find(|obu| obu.obu_type == OBU_SEQUENCE_HEADER) {
+            let parsed =
+                parse_av1_sequence_header(header.payload).ok_or(MALFORMED_AV1_SEQUENCE_HEADER)?;
+            *sequence = Some(alloc::sync::Arc::new(parsed));
+        }
+        let Some(sequence) = sequence.as_ref() else {
+            let codes_a_frame = run
+                .iter()
+                .any(|obu| matches!(obu.obu_type, OBU_FRAME | OBU_FRAME_HEADER | OBU_TILE_GROUP));
+            if codes_a_frame {
+                return Err(MISSING_AV1_SEQUENCE_HEADER);
+            }
+            continue;
+        };
+        let ops = av1_operations(run.iter().copied(), sequence)?;
+        pictures.extend(ops.into_iter().map(|op| Av1Picture {
+            sequence: sequence.clone(),
+            op,
+        }));
+    }
+    Ok(pictures)
+}
+
+// `RefFrameName` LAST_FRAME..ALTREF_FRAME of an inter frame, as DPB slots
+pub(crate) type Av1ReferenceNameSlots = [Option<usize>; AV1_REFS_PER_FRAME];
+
+/// The DPB slots one frame decodes with, and the state its slot takes.
+#[derive(Debug)]
+pub(crate) struct Av1PictureSlots {
+    pub(crate) target: usize,
+    pub(crate) name_slots: Av1ReferenceNameSlots,
+    pub(crate) state: Av1SlotState,
+}
+
+/// The AV1 reference state of a DPB: the slot each of the eight reference frames
+/// is in, and what a later frame header reads of it. Holds no GPU state.
+#[derive(Debug)]
+pub(crate) struct Av1References {
+    /// AV1 virtual reference slot (0..8) -> DPB slot (`None` = empty).
+    frame_slots: [Option<usize>; AV1_NUM_REF_FRAMES],
+    /// Per DPB slot, the decoded frame's reference bookkeeping (`None` = free).
+    states: alloc::vec::Vec<Option<Av1SlotState>>,
+}
+
+impl Av1References {
+    pub(crate) fn new(num_slots: usize) -> Self {
+        Self {
+            frame_slots: [None; AV1_NUM_REF_FRAMES],
+            states: alloc::vec![None; num_slots],
         }
     }
-    mask
+
+    pub(crate) fn reset(&mut self) {
+        self.frame_slots.fill(None);
+        self.states.fill(None);
+    }
+
+    #[cfg(all(target_os = "windows", feature = "d3d12-decode"))]
+    pub(crate) fn frame_slots(&self) -> [Option<usize>; AV1_NUM_REF_FRAMES] {
+        self.frame_slots
+    }
+
+    pub(crate) fn state(&self, slot: usize) -> &Av1SlotState {
+        self.states[slot]
+            .as_ref()
+            .expect("a decoded slot has state")
+    }
+
+    /// Resolve a `show_existing_frame` header to the DPB slot it displays,
+    /// applying the reference refresh AV1 requires when the shown frame is a key
+    /// frame (`refresh_frame_flags = allFrames`; spec 7.4 / 5.9.2).
+    pub(crate) fn show_existing_slot(
+        &mut self,
+        payload: &[u8],
+        seq: &Av1SequenceHeader,
+    ) -> Option<usize> {
+        let fh = parse_av1_frame_header(payload, seq, &self.ref_frames())?;
+        let slot = self
+            .frame_slots
+            .get(usize::from(fh.frame_to_show_map_idx))
+            .copied()
+            .flatten()?;
+        // Showing a stored KEY_FRAME refreshes every reference slot to it.
+        if fh.frame_type == AV1_FRAME_TYPE_KEY {
+            self.frame_slots = [Some(slot); AV1_NUM_REF_FRAMES];
+        }
+        Some(slot)
+    }
+
+    /// Build the reference-frame context the frame-header parse needs from the
+    /// current DPB mapping.
+    fn ref_frames(&self) -> Av1RefFrames {
+        let mut r = Av1RefFrames::default();
+        for (v, slot) in self.frame_slots.iter().enumerate() {
+            let Some(st) = slot.and_then(|slot| self.states[slot]) else {
+                continue;
+            };
+            r.valid[v] = true;
+            r.order_hint[v] = st.order_hint;
+            r.frame_type[v] = st.frame_type;
+            r.upscaled_width[v] = st.upscaled_width;
+            r.frame_height[v] = st.frame_height;
+            r.render_width[v] = st.render_width;
+            r.render_height[v] = st.render_height;
+            r.inherited[v] = st.inherited;
+        }
+        r
+    }
+
+    /// Parse the header of a coded frame, with its film grain resolved.
+    pub(crate) fn parse_frame_header(
+        &self,
+        frame: &Av1CodedFrame<'_>,
+        seq: &Av1SequenceHeader,
+    ) -> Option<Av1FrameHeader> {
+        let mut fh = parse_av1_frame_header(frame.header(), seq, &self.ref_frames())?;
+        // Resolve film grain: an `update_grain == 0` frame copies its coefficients
+        // from a reference frame (keeping only its own seed + apply flag). Resolve
+        // against the stored per-slot grain so the params are complete for synthesis
+        // and for a later frame that copies from this one.
+        if fh.film_grain.apply_grain && !fh.film_grain.update_grain {
+            let reference = self
+                .frame_slots
+                .get(usize::from(fh.film_grain.ref_idx))
+                .copied()
+                .flatten()
+                .and_then(|slot| self.states[slot]);
+            if let Some(st) = reference {
+                fh.film_grain = Av1FilmGrain {
+                    apply_grain: true,
+                    update_grain: false,
+                    seed: fh.film_grain.seed,
+                    ..st.film_grain
+                };
+            }
+        }
+        // A coded frame carries tile data, so it can never be a show_existing_frame
+        // (that is a bare OBU_FRAME_HEADER, routed to `show_existing_slot`).
+        (!fh.show_existing_frame).then_some(fh)
+    }
+
+    /// Pick a DPB slot for the frame `fh` opens. `None` when every slot holds a
+    /// reference.
+    pub(crate) fn begin_frame(&self, fh: &Av1FrameHeader) -> Option<Av1PictureSlots> {
+        // The slot for this frame: one not currently a reference.
+        let target = (0..self.states.len()).find(|&slot| !self.holds(slot))?;
+        let mut name_slots = [None; AV1_REFS_PER_FRAME];
+        if !fh.frame_is_intra {
+            for (name_slot, &idx) in name_slots.iter_mut().zip(&fh.ref_frame_idx) {
+                *name_slot = self.frame_slots[idx as usize];
+            }
+        }
+        Some(Av1PictureSlots {
+            target,
+            name_slots,
+            state: Av1SlotState {
+                order_hint: fh.order_hint,
+                frame_type: fh.frame_type,
+                inherited: fh.inherited_params(),
+                upscaled_width: fh.upscaled_width,
+                frame_height: fh.frame_height,
+                render_width: fh.render_width,
+                render_height: fh.render_height,
+                film_grain: fh.film_grain,
+            },
+        })
+    }
+
+    /// Store the decoded frame and apply its `refresh_frame_flags`.
+    pub(crate) fn end_frame(&mut self, fh: &Av1FrameHeader, slots: &Av1PictureSlots) {
+        self.states[slots.target] = Some(slots.state);
+        for (v, frame_slot) in self.frame_slots.iter_mut().enumerate() {
+            if fh.refresh_frame_flags & (1 << v) != 0 {
+                *frame_slot = Some(slots.target);
+            }
+        }
+    }
+
+    fn holds(&self, slot: usize) -> bool {
+        self.frame_slots.contains(&Some(slot))
+    }
 }
