@@ -87,7 +87,8 @@ use crate::clearkey::{default_kids, LicenseClient};
 use crate::dashclock::{local_now_unix, RequestSpan, ServerClock};
 use crate::dashevents::{SegmentPlace, SpliceCue, SpliceEventReader};
 use crate::dashtiles::{
-    state_absent_tiles, BaseSegment, Selection, SelectionId, TileView, VisibleRegionController,
+    state_absent_tiles, BaseSegment, Selection, SelectionId, TileMode, TileView,
+    VisibleRegionController,
 };
 use crate::dashts::event_message_units;
 use crate::fetch::{
@@ -457,6 +458,7 @@ pub struct DashSrc {
     low_latency: bool,
     visible_region: VisibleRegionController,
     skip_hidden_tiles: bool,
+    tile_mode: TileMode,
     // None plays the video, or the first AdaptationSet without video
     content: Option<StreamType>,
     shared_origin: Option<SharedOrigin>,
@@ -483,6 +485,7 @@ impl DashSrc {
             low_latency: false,
             visible_region: VisibleRegionController::default(),
             skip_hidden_tiles: false,
+            tile_mode: TileMode::default(),
             content: None,
             shared_origin: None,
             cookies: String::new(),
@@ -522,6 +525,11 @@ impl DashSrc {
         self
     }
 
+    pub fn with_tile_mode(mut self, mode: TileMode) -> Self {
+        self.tile_mode = mode;
+        self
+    }
+
     /// Play the first AdaptationSet of `content`, for a second source beside
     /// the one playing the video.
     pub fn with_content(mut self, content: StreamType) -> Self {
@@ -539,6 +547,7 @@ impl DashSrc {
         TileView {
             visible: self.visible_region.visible_region(),
             skip_hidden: self.skip_hidden_tiles,
+            mode: self.tile_mode,
         }
     }
 
@@ -1456,6 +1465,11 @@ impl SourceLoop for DashSrc {
                 }
                 _ => Err(PropError::Type),
             },
+            "tile-mode" => {
+                let nick = value.as_str().ok_or(PropError::Type)?;
+                self.tile_mode = TileMode::from_nick(nick).ok_or(PropError::Value)?;
+                Ok(())
+            }
             "cookies" => {
                 let cookies = value.as_str().ok_or(PropError::Type)?;
                 validate_cookies(cookies)?;
@@ -1485,6 +1499,7 @@ impl SourceLoop for DashSrc {
             "prebuffer-ms" => Some(PropValue::Uint(self.prebuffer_ms)),
             "low-latency" => Some(PropValue::Bool(self.low_latency)),
             "skip-hidden-tiles" => Some(PropValue::Bool(self.skip_hidden_tiles)),
+            "tile-mode" => Some(PropValue::Str(String::from(self.tile_mode.nick()))),
             "cookies" => Some(PropValue::Str(self.cookies.clone())),
             CONTENT_TYPE => Some(PropValue::Str(String::from(
                 self.content.map_or("auto", StreamType::name),
@@ -1549,6 +1564,7 @@ static DASHSRC_PROPS: &[PropertySpec] = &[
         "leave the tiles outside visible-region grey instead of fetching their lowest quality",
     )
     .with_default("false"),
+    TileMode::PROPERTY,
     COOKIES_PROPERTY,
 ];
 

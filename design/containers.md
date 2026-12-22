@@ -3288,7 +3288,11 @@ their qualities. A hidden tile plays at its lowest quality, as in GPAC's `dashin
 so a viewer who turns sees a picture before the next segment.
 `skip-hidden-tiles` leaves the hidden tiles out, like `dashin`'s `skip_lqt`, and a
 tile with one quality is always left out when hidden, because fetching it saves
-nothing. The step is the highest whose base, visible tiles and fetched hidden
+`tile-mode` is `dashin`'s `tile_mode`, with its values: it ranks the tiles by row or
+column, and the tiles of the first rank go up their qualities together as far as the
+bandwidth allows, then the next rank's. Without `max-bandwidth` or `abr` a tile plays
+one quality lower per rank (`m2931_dashsrc_tile_mode`).
+nothing. A step is taken when the base, the visible tiles and the fetched hidden
 tiles fit `max-bandwidth` or the `abr` estimate. The region is read before each
 segment, so a `VisibleRegionController` clone or
 `GraphMutator::set_property` moves it during playback, and segments start at

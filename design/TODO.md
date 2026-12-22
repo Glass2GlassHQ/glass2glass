@@ -279,7 +279,6 @@ libraries installed.
 - `playbin` on an MPD: choose the audio AdaptationSet by language.
 - `playbin` on an HLS playlist with separate audio: one time origin for the two
   sources, as the two `dashsrc` of an MPD have.
-- `dashsrc` H.265 tile sets: `dashin`'s `tile_mode` patterns.
 - Properties that can change while a source runs (`SourceLoop::running_properties`)
   in the other sources, only `dashsrc` has one.
 - ROUTE: FEC repair packets.

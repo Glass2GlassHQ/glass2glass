@@ -143,6 +143,99 @@ pub(crate) struct TileView {
     // None hides no tile
     pub visible: Option<VisibleRegion>,
     pub skip_hidden: bool,
+    pub mode: TileMode,
+}
+
+// GPAC's `dashin` tile_mode: which visible tiles get the bandwidth first
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TileMode {
+    #[default]
+    None,
+    Rows,
+    ReversedRows,
+    MiddleRows,
+    Columns,
+    ReversedColumns,
+    MiddleColumns,
+    Center,
+    Edges,
+}
+
+const TILE_MODES: [(TileMode, &str); 9] = [
+    (TileMode::None, "none"),
+    (TileMode::Rows, "rows"),
+    (TileMode::ReversedRows, "rrows"),
+    (TileMode::MiddleRows, "mrows"),
+    (TileMode::Columns, "cols"),
+    (TileMode::ReversedColumns, "rcols"),
+    (TileMode::MiddleColumns, "mcols"),
+    (TileMode::Center, "center"),
+    (TileMode::Edges, "edges"),
+];
+
+impl TileMode {
+    pub(crate) const PROPERTY: PropertySpec = PropertySpec::new(
+        "tile-mode",
+        PropKind::Str,
+        "which tiles of an H.265 tile set get the bandwidth first: the top (rows), bottom (rrows) or middle (mrows) row, the left (cols), right (rcols) or middle (mcols) column, the center, the edges, or none in particular. With no bandwidth limit, each row or column further away plays one quality lower",
+    )
+    .with_enum_values("none | rows | rrows | mrows | cols | rcols | mcols | center | edges")
+    .with_default("none");
+
+    pub(crate) fn from_nick(nick: &str) -> Option<Self> {
+        TILE_MODES
+            .iter()
+            .find(|(_, name)| *name == nick)
+            .map(|(mode, _)| *mode)
+    }
+
+    pub(crate) fn nick(self) -> &'static str {
+        TILE_MODES
+            .iter()
+            .find(|(mode, _)| *mode == self)
+            .map(|(_, name)| *name)
+            .expect("every mode has a nick")
+    }
+
+    // 0 gets the bandwidth first, as does a tile without SRD
+    fn ranks(self, ladders: &[QualityLadder<'_>]) -> Vec<usize> {
+        let sorted = |position: fn(&VisibleRegion) -> u32| {
+            let mut positions: Vec<u32> = ladders
+                .iter()
+                .filter_map(|ladder| ladder.region.as_ref().map(position))
+                .collect();
+            positions.sort_unstable();
+            positions.dedup();
+            positions
+        };
+        let (row_starts, column_starts) = (sorted(|region| region.y), sorted(|region| region.x));
+        let (rows, columns) = (row_starts.len(), column_starts.len());
+        ladders
+            .iter()
+            .map(|ladder| {
+                let Some(region) = ladder.region else {
+                    return 0;
+                };
+                let row = row_starts.partition_point(|&start| start < region.y);
+                let column = column_starts.partition_point(|&start| start < region.x);
+                let from_middle_row = row.abs_diff(rows / 2);
+                let from_middle_column = column.abs_diff(columns / 2);
+                match self {
+                    Self::None => 0,
+                    Self::Rows => row,
+                    Self::ReversedRows => rows - 1 - row,
+                    Self::MiddleRows => from_middle_row,
+                    Self::Columns => column,
+                    Self::ReversedColumns => columns - 1 - column,
+                    Self::MiddleColumns => from_middle_column,
+                    Self::Center => from_middle_row.max(from_middle_column),
+                    Self::Edges => {
+                        (rows / 2 - from_middle_row).min(columns / 2 - from_middle_column)
+                    }
+                }
+            })
+            .collect()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -176,7 +269,7 @@ pub(crate) struct Selection<'a> {
 }
 
 impl<'a> Selection<'a> {
-    // a tile set costs its base and the tiles it fetches, whose visible ones play at one step of their quality ladders
+    // a tile set costs its base and the tiles it fetches
     pub(crate) fn of(
         period: &'a Period,
         set: &'a AdaptationSet,
@@ -187,7 +280,10 @@ impl<'a> Selection<'a> {
         let tile_sets: Vec<Self> = set
             .representations
             .iter()
-            .flat_map(|representation| tile_set_qualities(period, representation))
+            .filter_map(|base| {
+                let ladders = quality_ladders(period, base);
+                (!ladders.is_empty()).then(|| tile_set_within(base, &ladders, max_bandwidth, view))
+            })
             .collect();
         if tile_sets.is_empty() {
             return Some(Self {
@@ -195,15 +291,20 @@ impl<'a> Selection<'a> {
                 tiles: Vec::new(),
             });
         }
-        let bandwidth = |candidate: &Self| {
-            candidate
-                .tiles
-                .iter()
-                .filter_map(|tile| tile.fetched(view))
-                .map(|representation| representation.bandwidth)
-                .fold(candidate.representation.bandwidth, u64::saturating_add)
-        };
-        select_by_bandwidth(&tile_sets, bandwidth, max_bandwidth).cloned()
+        select_by_bandwidth(
+            &tile_sets,
+            |tile_set| tile_set.bandwidth(view),
+            max_bandwidth,
+        )
+        .cloned()
+    }
+
+    fn bandwidth(&self, view: TileView) -> u64 {
+        self.tiles
+            .iter()
+            .filter_map(|tile| tile.fetched(view))
+            .map(|representation| representation.bandwidth)
+            .fold(self.representation.bandwidth, u64::saturating_add)
     }
 
     pub(crate) fn id(&self) -> SelectionId {
@@ -252,34 +353,88 @@ impl SelectionId {
     }
 }
 
-// one tile set per quality step, empty when `base` has no tiles
-fn tile_set_qualities<'a>(period: &'a Period, base: &'a Representation) -> Vec<Selection<'a>> {
-    let mut ladders: Vec<(Option<VisibleRegion>, Vec<&Representation>)> = Vec::new();
+// one tile of the picture and its Representations, lowest bandwidth first
+#[derive(Debug)]
+struct QualityLadder<'a> {
+    region: Option<VisibleRegion>,
+    qualities: Vec<&'a Representation>,
+}
+
+impl<'a> QualityLadder<'a> {
+    fn tile(&self, step: usize) -> Tile<'a> {
+        Tile {
+            representation: self.qualities[step],
+            lowest_quality: (self.qualities.len() > 1).then(|| self.qualities[0]),
+            region: self.region,
+        }
+    }
+
+    fn highest_step(&self) -> usize {
+        self.qualities.len() - 1
+    }
+}
+
+fn quality_ladders<'a>(period: &'a Period, base: &'a Representation) -> Vec<QualityLadder<'a>> {
+    let mut ladders = Vec::new();
     for set in &period.adaptation_sets {
-        let mut ladder: Vec<&Representation> = set
+        let mut qualities: Vec<&Representation> = set
             .representations
             .iter()
             .filter(|representation| is_tile_of(representation, base))
             .collect();
-        if !ladder.is_empty() {
-            ladder.sort_by_key(|representation| representation.bandwidth);
-            ladders.push((spatial_region(set), ladder));
+        if !qualities.is_empty() {
+            qualities.sort_by_key(|representation| representation.bandwidth);
+            ladders.push(QualityLadder {
+                region: spatial_region(set),
+                qualities,
+            });
         }
     }
-    let steps = ladders.iter().map(|(_, ladder)| ladder.len()).max();
-    (0..steps.unwrap_or(0))
-        .map(|step| Selection {
-            representation: base,
-            tiles: ladders
+    ladders
+}
+
+// The tiles of the best rank go up their ladders together as far as `max_bandwidth` allows, then the next rank's.
+fn tile_set_within<'a>(
+    base: &'a Representation,
+    ladders: &[QualityLadder<'a>],
+    max_bandwidth: Option<u64>,
+    view: TileView,
+) -> Selection<'a> {
+    let ranks = view.mode.ranks(ladders);
+    let selection = |steps: &[usize]| Selection {
+        representation: base,
+        tiles: ladders
+            .iter()
+            .zip(steps)
+            .map(|(ladder, &step)| ladder.tile(step))
+            .collect(),
+    };
+    let Some(max_bandwidth) = max_bandwidth else {
+        let steps: Vec<usize> = ladders
+            .iter()
+            .zip(&ranks)
+            .map(|(ladder, &rank)| ladder.highest_step().saturating_sub(rank))
+            .collect();
+        return selection(&steps);
+    };
+    let mut steps = alloc::vec![0; ladders.len()];
+    for rank in 0..=ranks.iter().copied().max().unwrap_or(0) {
+        loop {
+            let raised: Vec<usize> = ladders
                 .iter()
-                .map(|(region, ladder)| Tile {
-                    representation: ladder[step.min(ladder.len() - 1)],
-                    lowest_quality: (ladder.len() > 1).then(|| ladder[0]),
-                    region: *region,
+                .zip(steps.iter().zip(&ranks))
+                .map(|(ladder, (&step, &tile_rank))| {
+                    let raise = usize::from(tile_rank == rank);
+                    (step + raise).min(ladder.highest_step())
                 })
-                .collect(),
-        })
-        .collect()
+                .collect();
+            if raised == steps || selection(&raised).bandwidth(view) > max_bandwidth {
+                break;
+            }
+            steps = raised;
+        }
+    }
+    selection(&steps)
 }
 
 fn is_tile_of(representation: &Representation, base: &Representation) -> bool {
@@ -517,6 +672,7 @@ mod tests {
             let view = TileView {
                 visible,
                 skip_hidden,
+                mode: TileMode::None,
             };
             let period = &mpd.periods[0];
             let base = period.adaptation_set(None).unwrap();
@@ -532,6 +688,66 @@ mod tests {
         assert_eq!(played(Some(510), left_tile, false), high);
         assert_eq!(played(Some(509), left_tile, false), low);
         assert_eq!(played(Some(509), left_tile, true), high);
+    }
+
+    #[test]
+    fn the_first_ranks_take_the_bandwidth() {
+        const COLUMNS: u32 = 3;
+        const TILES: usize = 9;
+        // two qualities a tile, 100 and 400
+        let tile_sets: String = (0..TILES as u32)
+            .map(|tile| {
+                let (x, y) = (tile % COLUMNS * 64, tile / COLUMNS * 64);
+                alloc::format!(
+                    r#"<AdaptationSet mimeType="video/mp4">
+                    <SupplementalProperty schemeIdUri="urn:mpeg:dash:srd:2014" value="1,{x},{y},64,64"/>
+                    <SegmentTemplate media="$RepresentationID$_$Number$.m4s" duration="1"/>
+                    <Representation id="high" codecs="hvt1" bandwidth="400" dependencyId="base"/>
+                    <Representation id="low" codecs="hvt1" bandwidth="100" dependencyId="base"/>
+                    </AdaptationSet>"#
+                )
+            })
+            .collect();
+        let mpd = crate::mpd::parse(&alloc::format!(
+            r#"<MPD type="static" mediaPresentationDuration="PT2S"><Period>
+            <AdaptationSet mimeType="video/mp4">
+            <SegmentTemplate media="base_$Number$.m4s" duration="1"/>
+            <Representation id="base" codecs="hvc2" bandwidth="100"/></AdaptationSet>
+            {tile_sets}</Period></MPD>"#
+        ))
+        .unwrap();
+        // the tiles at the high quality, a digit a tile in raster order
+        let high = |mode, max_bandwidth| -> String {
+            let view = TileView {
+                visible: None,
+                skip_hidden: false,
+                mode: TileMode::from_nick(mode).unwrap(),
+            };
+            let period = &mpd.periods[0];
+            let base = period.adaptation_set(None).unwrap();
+            let SelectionId(ids) = Selection::of(period, base, max_bandwidth, view)
+                .unwrap()
+                .id();
+            ids[1..]
+                .iter()
+                .map(|id| if id == "high" { '1' } else { '0' })
+                .collect()
+        };
+        // room above the lowest qualities for this many higher ones
+        let room_for = |tiles: u64| Some(100 + 100 * TILES as u64 + 300 * tiles);
+        assert_eq!(high("none", room_for(8)), "000000000");
+        assert_eq!(high("none", room_for(9)), "111111111");
+        assert_eq!(high("rows", room_for(3)), "111000000");
+        assert_eq!(high("rows", room_for(6)), "111111000");
+        assert_eq!(high("rrows", room_for(3)), "000000111");
+        assert_eq!(high("mrows", room_for(3)), "000111000");
+        assert_eq!(high("cols", room_for(3)), "100100100");
+        assert_eq!(high("rcols", room_for(3)), "001001001");
+        assert_eq!(high("mcols", room_for(3)), "010010010");
+        assert_eq!(high("center", room_for(1)), "000010000");
+        assert_eq!(high("edges", room_for(8)), "111101111");
+        assert_eq!(high("center", None), "000010000");
+        assert_eq!(high("none", None), "111111111");
     }
 
     #[test]

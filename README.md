@@ -173,7 +173,7 @@ g2g-launch 'filesrc location=tiled.hevc ! h265parse ! h265tilesplit name=s
   mp4mux name=m ! dashsink mpd-root-path=out target-duration=2'
 ```
 
-`dashsrc` plays that MPD. `visible-region` is the part of the picture you show, as x, y, width and height, and only the tiles it touches are downloaded at full quality. The others come at their lowest quality, or grey if the MPD has one quality or you set `skip-hidden-tiles=true`.
+`dashsrc` plays that MPD. `visible-region` is the part of the picture you show, as x, y, width and height, and only the tiles it touches are downloaded at full quality. The others come at their lowest quality, or grey if the MPD has one quality or you set `skip-hidden-tiles=true`. `tile-mode` picks the tiles that get the bandwidth first, such as `center` or `rows`.
 
 ```sh
 g2g-launch 'dashsrc location=https://example.com/out/dash.mpd visible-region=0,0,960,540
