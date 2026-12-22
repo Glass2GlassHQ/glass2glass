@@ -1592,7 +1592,7 @@ pub(crate) struct SystemPssh {
     pub(crate) bytes: Vec<u8>,
 }
 
-#[cfg(feature = "mp4-cenc")]
+#[cfg(any(feature = "mp4-cenc", all(feature = "hls", feature = "dash")))]
 pub(crate) fn parse_pssh_boxes(data: &[u8]) -> Option<Vec<SystemPssh>> {
     let mut parsed = Vec::new();
     let mut at = 0usize;

@@ -2960,9 +2960,27 @@ GPAC writes one Period and no offset. WebVTT cue times go through
 `X-TIMESTAMP-MAP`, and a map that puts cue time 0 after the start of the media is
 refused, since the offset cannot be negative.
 
-Refused with an error naming the playlist: a live playlist, encrypted segments,
-`EXT-X-GAP`, and packed audio. GPAC writes an MPD for the first two, which its
-own player reads no packets from.
+A `SAMPLE-AES` or `SAMPLE-AES-CTR` fMP4 playlist gets the `ContentProtection`
+descriptors `dashsink` writes for the same init segment, plus the Widevine and
+PlayReady data that only its `EXT-X-KEY` lines have. An identity or FairPlay key URI
+has no DASH form, so a player of that MPD takes the key another way. Variants under
+different keys are separate AdaptationSets, each listing the others in an
+`adaptation-set-switching:2016` property.
+
+An `EXT-X-I-FRAME-STREAM-INF` playlist becomes an AdaptationSet with the DASH-IF
+`trickmode` EssentialProperty, whose value is the id of the video set, and
+`@codingDependency="false"`. A DASH segment is whole boxes, so this takes I-frame
+ranges that each cover a whole fragment, as `mp4mux chunk-duration` of one picture
+gives. The ranges `hlssink` and Shaka Packager write for longer fragments end inside
+the `mdat`. A playlist of those is left out with a warning, as is any I-frame
+playlist the MPD cannot describe (`m2924_hls_to_mpd_protection`). ffmpeg reads such a
+set over HTTP and decodes the source's keyframes from it. It ignores
+`@mediaRange` in a local file.
+
+Refused with an error naming the playlist: a live playlist, whole-segment `AES-128`,
+MPEG-TS `SAMPLE-AES`, a key that changes while the `tenc` names one key id,
+`EXT-X-GAP`, and packed audio. GPAC writes an MPD for a live or encrypted
+playlist, which its own player reads no packets from.
 
 ffprobe decodes as many video frames from the MPD as from the playlist, except
 that ffmpeg's DASH demuxer plays only the first Period, and GPAC's `inspect`

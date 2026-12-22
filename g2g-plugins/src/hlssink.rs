@@ -172,6 +172,8 @@ const KID_PLACEHOLDER: &str = "$KID$";
 
 const FAIRPLAY_KEY_FORMAT: &str = "com.apple.streamingkeydelivery";
 
+pub(crate) const PLAYREADY_KEY_FORMAT: &str = "com.microsoft.playready";
+
 fn track_protection(moov: &[u8]) -> Result<Option<CencDefaults>, G2gError> {
     let mut protection = None;
     for (_, trak) in boxes(moov).filter(|(kind, _)| *kind == b"trak") {
@@ -420,7 +422,6 @@ impl HlsSink {
         moov_or_moof: &[u8],
     ) -> Result<Vec<SegmentKey>, G2gError> {
         const WIDEVINE_KEY_FORMAT: &str = "urn:uuid:edef8ba9-79d6-4ace-a3c8-27dcd51d21ed";
-        const PLAYREADY_KEY_FORMAT: &str = "com.microsoft.playready";
         let method = match protection.scheme {
             CencScheme::Cbcs => KeyMethod::SampleAes,
             CencScheme::Cenc => KeyMethod::SampleAesCtr,

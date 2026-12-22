@@ -139,6 +139,57 @@ struct RepresentationTrack {
 // Microsoft's PlayReady DASH content protection spec: the descriptor value names the PlayReady version
 const PLAYREADY_DESCRIPTOR_VALUE: &str = "MSPR 2.0";
 
+pub(crate) fn drm_system_urn(system_id: &[u8; 16]) -> String {
+    alloc::format!("urn:uuid:{}", uuid_text(system_id))
+}
+
+pub(crate) fn drm_system_protection(
+    system_id: [u8; 16],
+    pssh: Option<&[u8]>,
+    playready_object: Option<&[u8]>,
+) -> ContentProtection {
+    ContentProtection {
+        scheme_id_uri: drm_system_urn(&system_id),
+        value: (system_id == PLAYREADY_SYSTEM_ID).then(|| String::from(PLAYREADY_DESCRIPTOR_VALUE)),
+        default_kid: None,
+        pssh: pssh.map(base64_encode),
+        playready_object: playready_object.map(base64_encode),
+        license_url: None,
+    }
+}
+
+// ISO/IEC 23001-7 11.2: the scheme and key id from the sinf, plus one descriptor per pssh carrying the box, never the key
+pub(crate) fn content_protections(
+    moov: &[u8],
+    entries: &[u8],
+) -> Result<Vec<ContentProtection>, &'static str> {
+    let Some(sinf) = protected_entry_sinf(entries) else {
+        return Ok(Vec::new());
+    };
+    let defaults = parse_sinf(sinf).map_err(|_| "the track's sinf is malformed")?;
+    // DASH-IF IOP part 6 9.3: under in-band key rotation the MPD names no key and carries no pssh
+    let rotating = defaults.rotates_keys();
+    let mut protections = Vec::from([ContentProtection {
+        scheme_id_uri: String::from(MP4_PROTECTION_SCHEME),
+        value: Some(String::from(defaults.scheme.scheme_type())),
+        default_kid: (!rotating).then(|| uuid_text(&defaults.kid)),
+        pssh: None,
+        playready_object: None,
+        license_url: None,
+    }]);
+    for (_, payload) in boxes(moov).filter(|(kind, _)| *kind == b"pssh") {
+        let bytes = mp4_box(b"pssh", payload);
+        let pssh = parse_pssh(&bytes).ok_or("a pssh box in the moov is malformed")?;
+        let playready_object = (pssh.system_id == PLAYREADY_SYSTEM_ID).then_some(&pssh.data[..]);
+        protections.push(drm_system_protection(
+            pssh.system_id,
+            (!rotating).then_some(&bytes[..]),
+            playready_object.filter(|_| !rotating),
+        ));
+    }
+    Ok(protections)
+}
+
 impl RepresentationTrack {
     fn timeline(&self) -> TrackTimeline {
         TrackTimeline {
@@ -622,54 +673,38 @@ impl DashSink {
         Ok(())
     }
 
-    // ISO/IEC 23001-7 11.2: the scheme and key id from the sinf, plus one descriptor per pssh carrying the box, never the key
     fn content_protections(
         &self,
         moov: &[u8],
         entries: &[u8],
     ) -> Result<Vec<ContentProtection>, &'static str> {
-        let Some(sinf) = protected_entry_sinf(entries) else {
-            return Ok(Vec::new());
-        };
-        let defaults = parse_sinf(sinf).map_err(|_| "the track's sinf is malformed")?;
-        // DASH-IF IOP part 6 9.3: under in-band key rotation the MPD names no key and carries no pssh
-        let rotating = defaults.rotates_keys();
-        let mut protections = Vec::from([ContentProtection {
-            scheme_id_uri: String::from(MP4_PROTECTION_SCHEME),
-            value: Some(String::from(defaults.scheme.scheme_type())),
-            default_kid: (!rotating).then(|| uuid_text(&defaults.kid)),
-            pssh: None,
-            playready_object: None,
-            license_url: None,
-        }]);
-        let mut systems = Vec::new();
-        for (_, payload) in boxes(moov).filter(|(kind, _)| *kind == b"pssh") {
-            let bytes = mp4_box(b"pssh", payload);
-            let pssh = parse_pssh(&bytes).ok_or("a pssh box in the moov is malformed")?;
-            let (value, playready_object, license_url) = match pssh.system_id {
-                WIDEVINE_SYSTEM_ID => (None, None, self.widevine_license_url.as_str()),
-                PLAYREADY_SYSTEM_ID => (
-                    Some(String::from(PLAYREADY_DESCRIPTOR_VALUE)),
-                    Some(base64_encode(&pssh.data)),
-                    self.playready_license_url.as_str(),
-                ),
-                _ => (None, None, ""),
-            };
-            protections.push(ContentProtection {
-                scheme_id_uri: alloc::format!("urn:uuid:{}", uuid_text(&pssh.system_id)),
-                value,
-                default_kid: None,
-                pssh: (!rotating).then(|| base64_encode(&bytes)),
-                playready_object: playready_object.filter(|_| !rotating),
-                license_url: (!license_url.is_empty()).then(|| String::from(license_url)),
-            });
-            systems.push(pssh.system_id);
+        let mut protections = content_protections(moov, entries)?;
+        if protections.is_empty() {
+            return Ok(protections);
         }
-        if !self.widevine_license_url.is_empty() && !systems.contains(&WIDEVINE_SYSTEM_ID) {
-            return Err("widevine-license-url is set but the track has no Widevine pssh");
-        }
-        if !self.playready_license_url.is_empty() && !systems.contains(&PLAYREADY_SYSTEM_ID) {
-            return Err("playready-license-url is set but the track has no PlayReady pssh");
+        let license_urls = [
+            (
+                &self.widevine_license_url,
+                WIDEVINE_SYSTEM_ID,
+                "widevine-license-url is set but the track has no Widevine pssh",
+            ),
+            (
+                &self.playready_license_url,
+                PLAYREADY_SYSTEM_ID,
+                "playready-license-url is set but the track has no PlayReady pssh",
+            ),
+        ];
+        for (license_url, system_id, without_pssh) in license_urls {
+            if license_url.is_empty() {
+                continue;
+            }
+            let system_urn = drm_system_urn(&system_id);
+            let mut of_system = protections
+                .iter_mut()
+                .filter(|protection| protection.scheme_id_uri == system_urn)
+                .peekable();
+            of_system.peek().ok_or(without_pssh)?;
+            of_system.for_each(|protection| protection.license_url = Some(license_url.clone()));
         }
         Ok(protections)
     }
@@ -1375,6 +1410,7 @@ impl DashSink {
             source,
             base_url,
             dependency_ids: track.dependency_id.iter().cloned().collect(),
+            coding_dependency: None,
         })
     }
 

@@ -7,25 +7,31 @@ use core::ops::Range;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
+use g2g_core::log::Target;
 use g2g_core::time::{ns_to_ticks, ticks_to_ns};
-use g2g_core::{ByteStreamEncoding, G2gError};
+use g2g_core::{g2g_warn, ByteStreamEncoding, G2gError};
 
-use crate::dashsink::content_type;
+use crate::cenc::{parse_pssh_boxes, PLAYREADY_SYSTEM_ID};
+use crate::dashsink::{content_protections, content_type, drm_system_protection};
+use crate::dataurisrc::decode_data_uri;
 use crate::fetch::{get_text, resolve_url, MAX_MANIFEST_BYTES};
 use crate::fmp4::{moof_samples, parse_all_tracks, FragmentStarts, TrackKind};
 use crate::fmp4segment::segment_bits_per_second;
 use crate::hls::{
-    parse, HlsError, InitSegment, MasterPlaylist, MediaPlaylist, MediaType, Playlist, Segment,
+    parse, HlsError, InitSegment, KeyMethod, MasterPlaylist, MediaPlaylist, MediaType, Playlist,
+    Segment, SegmentKey,
 };
 use crate::hlsmultivariantsink::TsCodecProbe;
+use crate::hlssink::PLAYREADY_KEY_FORMAT;
 use crate::hlssrc::media_bytes;
 use crate::mp4box::{boxes, find_box, sample_entries, sample_entry_info, SampleEntryInfo};
 use crate::mpd::{
-    AdaptationSet, Mpd, Period, Representation, SegmentList, SegmentSource, SegmentUrl,
-    TimelineEntry, TimelineRepeat,
+    AdaptationSet, ContentProtection, Mpd, Period, PropertyDescriptor, Representation, SegmentList,
+    SegmentSource, SegmentUrl, TimelineEntry, TimelineRepeat,
 };
 use crate::mpegts::{ticks_90khz_to_ns, PES_CLOCK_HZ};
 use crate::subparse::{block_timestamp_offset, WEBVTT_HEADER};
+use crate::textencoding::uuid_bytes;
 use crate::tsdemux::demux_segment;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,6 +52,8 @@ pub enum HlsToMpdFailure {
     TooManyPlaylists,
     Live,
     Encrypted,
+    KeyChange,
+    CutFragment,
     NoSegments,
     SegmentWithoutFile,
     SegmentWithoutDuration,
@@ -72,8 +80,12 @@ impl core::fmt::Display for HlsToMpdError {
             HlsToMpdFailure::TooManyPlaylists => "too many variant and rendition playlists",
             HlsToMpdFailure::Live => "a live playlist, convert it once it has EXT-X-ENDLIST",
             HlsToMpdFailure::Encrypted => {
-                "encrypted segments, which this conversion does not describe"
+                "whole-segment AES-128 or MPEG-TS SAMPLE-AES, which DASH players do not read, or keys for an unencrypted init segment"
             }
+            HlsToMpdFailure::KeyChange => {
+                "EXT-X-KEY changes while the init segment names one key id for every segment"
+            }
+            HlsToMpdFailure::CutFragment => "a byte range that ends inside an fMP4 mdat box",
             HlsToMpdFailure::NoSegments => "no segments",
             HlsToMpdFailure::SegmentWithoutFile => {
                 "an EXT-X-GAP or unfinished segment, which has no file to point at"
@@ -116,7 +128,7 @@ struct SourcePlaylist {
     bandwidth: Option<u64>,
     // `None` for a variant
     rendition: Option<RenditionTrack>,
-    subtitles: bool,
+    kind: PlaylistKind,
     media: MediaPlaylist,
     // the segments of each Period
     periods: Vec<Range<usize>>,
@@ -127,7 +139,14 @@ struct ListedPlaylist {
     uri: String,
     bandwidth: Option<u64>,
     rendition: Option<RenditionTrack>,
-    subtitles: bool,
+    kind: PlaylistKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PlaylistKind {
+    AudioVideo,
+    Subtitles,
+    IFrames,
 }
 
 // a playlist listed under several groups is one Representation
@@ -152,7 +171,7 @@ fn listed_playlists(master: &MasterPlaylist) -> Vec<ListedPlaylist> {
                 uri: variant.uri.clone(),
                 bandwidth: Some(variant.bandwidth),
                 rendition: None,
-                subtitles: false,
+                kind: PlaylistKind::AudioVideo,
             }),
         }
     }
@@ -167,7 +186,21 @@ fn listed_playlists(master: &MasterPlaylist) -> Vec<ListedPlaylist> {
                 name: rendition.name.clone(),
                 language: rendition.language.clone(),
             }),
-            subtitles: rendition.media_type == MediaType::Subtitles,
+            kind: match rendition.media_type {
+                MediaType::Subtitles => PlaylistKind::Subtitles,
+                _ => PlaylistKind::AudioVideo,
+            },
+        });
+    }
+    for variant in &master.i_frame_variants {
+        if listed.iter().any(|entry| entry.uri == variant.uri) {
+            continue;
+        }
+        listed.push(ListedPlaylist {
+            uri: variant.uri.clone(),
+            bandwidth: Some(variant.bandwidth),
+            rendition: None,
+            kind: PlaylistKind::IFrames,
         });
     }
     listed
@@ -192,7 +225,12 @@ fn check_convertible(media: &MediaPlaylist) -> Result<(), HlsToMpdFailure> {
         return Err(HlsToMpdFailure::NoSegments);
     }
     for segment in &media.segments {
-        if !segment.keys.is_empty() {
+        let sample_encrypted_fmp4 = segment.map.is_some()
+            && segment
+                .keys
+                .iter()
+                .all(|key| key.method != KeyMethod::Aes128);
+        if !segment.keys.is_empty() && !sample_encrypted_fmp4 {
             return Err(HlsToMpdFailure::Encrypted);
         }
         if segment.gap || segment.incomplete() {
@@ -236,6 +274,7 @@ struct PeriodMedia {
     // `None` for tracks of more than one kind
     content_type: Option<&'static str>,
     tracks: Vec<SampleEntryInfo>,
+    protections: Vec<ContentProtection>,
     first_segment_len: usize,
     start: MediaStart,
 }
@@ -289,15 +328,17 @@ fn fmp4_media(
 ) -> Result<PeriodMedia, HlsToMpdFailure> {
     let unsupported = |_: G2gError| HlsToMpdFailure::UnsupportedMedia;
     let headers = parse_all_tracks(init).map_err(unsupported)?;
-    if headers.iter().any(|header| header.cenc.is_some()) {
-        return Err(HlsToMpdFailure::Encrypted);
-    }
     let moov = find_box(init, b"moov").ok_or(HlsToMpdFailure::UnsupportedMedia)?;
-    let tracks = boxes(moov)
-        .filter(|(kind, _)| *kind == b"trak")
-        .map(|(_, trak)| sample_entry_info(sample_entries(trak).ok_or(G2gError::CapsMismatch)?))
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(unsupported)?;
+    let mut tracks = Vec::new();
+    let mut protections = Vec::new();
+    for (_, trak) in boxes(moov).filter(|(kind, _)| *kind == b"trak") {
+        let entries = sample_entries(trak).ok_or(HlsToMpdFailure::UnsupportedMedia)?;
+        tracks.push(sample_entry_info(entries).map_err(unsupported)?);
+        if protections.is_empty() {
+            protections = content_protections(moov, entries)
+                .map_err(|_| HlsToMpdFailure::UnsupportedMedia)?;
+        }
+    }
 
     let timed_track = headers
         .iter()
@@ -331,6 +372,7 @@ fn fmp4_media(
         mime_type,
         content_type,
         tracks,
+        protections,
         first_segment_len: segment.len(),
         start: MediaStart::FirstPresentationNs(first_presentation_ns),
     })
@@ -361,6 +403,7 @@ fn ts_media(segment: &[u8]) -> Result<PeriodMedia, HlsToMpdFailure> {
         },
         content_type,
         tracks,
+        protections: Vec::new(),
         first_segment_len: segment.len(),
         start: MediaStart::FirstPresentationNs(first_presentation_ns),
     })
@@ -380,10 +423,61 @@ fn webvtt_media(segment: &[u8]) -> Result<PeriodMedia, HlsToMpdFailure> {
         mime_type: "text/vtt",
         content_type: Some("text"),
         tracks: Vec::new(),
+        protections: Vec::new(),
         first_segment_len: segment.len(),
         // RFC 8216 3.5: without X-TIMESTAMP-MAP, cue time 0 is MPEG-2 timestamp 0
         start: MediaStart::CueOffsetNs(block_timestamp_offset(&header).unwrap_or(0)),
     })
+}
+
+// packagers can write a DRM system's data in EXT-X-KEY and leave it out of the init segment
+fn add_playlist_protections(
+    protections: &mut Vec<ContentProtection>,
+    segments: &[Segment],
+) -> Result<(), HlsToMpdFailure> {
+    // segments ahead of the first key are clear
+    let mut keyed = segments
+        .iter()
+        .map(|segment| &segment.keys)
+        .filter(|keys| !keys.is_empty());
+    let Some(keys) = keyed.next() else {
+        return Ok(());
+    };
+    let mp4_protection = protections.first().ok_or(HlsToMpdFailure::Encrypted)?;
+    let rotating = mp4_protection.default_kid.is_none();
+    if !rotating && keyed.any(|later| later != keys) {
+        return Err(HlsToMpdFailure::KeyChange);
+    }
+    for protection in keys.iter().filter_map(|key| key_protection(key, rotating)) {
+        let described = protections
+            .iter()
+            .any(|known| known.scheme_id_uri == protection.scheme_id_uri);
+        if !described {
+            protections.push(protection);
+        }
+    }
+    Ok(())
+}
+
+// a KEYFORMAT whose data is not in the playlist, as FairPlay's and identity's, has no DASH descriptor
+fn key_protection(key: &SegmentKey, rotating: bool) -> Option<ContentProtection> {
+    let format = key.key_format.as_deref()?;
+    let data = decode_data_uri(&key.uri)?;
+    if format == PLAYREADY_KEY_FORMAT {
+        return Some(drm_system_protection(
+            PLAYREADY_SYSTEM_ID,
+            None,
+            (!rotating).then_some(&data),
+        ));
+    }
+    uuid_bytes(format.strip_prefix("urn:uuid:")?)?;
+    let boxes = parse_pssh_boxes(&data)?;
+    let pssh = boxes.first()?;
+    Some(drm_system_protection(
+        pssh.system_id,
+        (!rotating).then_some(&pssh.bytes),
+        None,
+    ))
 }
 
 struct Converter {
@@ -415,12 +509,13 @@ impl Converter {
         let Playlist::Media(media) = self.playlist(&url).await? else {
             return Err(failure(&url, HlsToMpdFailure::NestedMultivariantPlaylist));
         };
+        check_convertible(&media).map_err(|reason| failure(&url, reason))?;
         Ok(SourcePlaylist {
             periods: period_ranges(&media.segments),
             base_url: directory(&listed.uri),
             bandwidth: listed.bandwidth,
             rendition: listed.rendition,
-            subtitles: listed.subtitles,
+            kind: listed.kind,
             url,
             media,
         })
@@ -431,7 +526,8 @@ impl Converter {
         source: &SourcePlaylist,
         period: usize,
     ) -> Result<PeriodMedia, HlsToMpdError> {
-        let segment = &source.media.segments[source.periods[period].start];
+        let segments = &source.media.segments[source.periods[period].clone()];
+        let segment = &segments[0];
         let url = resolve_url(&source.url, &segment.uri);
         let bytes = media_bytes(&self.client, &url, segment.byte_range)
             .await
@@ -443,14 +539,23 @@ impl Converter {
                     .await
                     .map_err(|error| failure(&init_url, HlsToMpdFailure::Fetch(error)))?;
                 let segment_offset = segment.byte_range.map_or(0, |range| range.offset);
-                fmp4_media(&init, &bytes, segment_offset)
+                if source.kind == PlaylistKind::IFrames && find_box(&bytes, b"mdat").is_none() {
+                    Err(HlsToMpdFailure::CutFragment)
+                } else {
+                    fmp4_media(&init, &bytes, segment_offset)
+                }
             }
             None if crate::typefind::sniff(&bytes) == Some(ByteStreamEncoding::MpegTs) => {
                 ts_media(&bytes)
             }
             None => webvtt_media(&bytes),
         };
-        media.map_err(|reason| failure(&url, reason))
+        media
+            .and_then(|mut media| {
+                add_playlist_protections(&mut media.protections, segments)?;
+                Ok(media)
+            })
+            .map_err(|reason| failure(&url, reason))
     }
 }
 
@@ -552,19 +657,78 @@ fn representation(
         source: SegmentSource::List(segment_list(segments, ns_to_ticks(start_ns, TIMESCALE))),
         base_url: source.base_url.clone(),
         dependency_ids: Vec::new(),
+        coding_dependency: (source.kind == PlaylistKind::IFrames).then_some(false),
     })
 }
 
-// a player switches between Representations of one set, so each has the same track, container and codecs
+// DASH-IF IOP: players use a trick mode set only to seek and scrub in the set its value names
+fn link_trick_mode_sets(sets: &mut Vec<(&SourcePlaylist, &PeriodMedia, AdaptationSet)>) {
+    const TRICK_MODE_SCHEME: &str = "http://dashif.org/guidelines/trickmode";
+    let main_video: Vec<(Vec<&str>, Option<u32>)> = sets
+        .iter()
+        .filter(|(source, media, _)| source.kind == PlaylistKind::AudioVideo && media.has_video())
+        .map(|(_, media, set)| (media.codec_families(), set.id))
+        .collect();
+    sets.retain_mut(|(source, media, set)| {
+        if source.kind != PlaylistKind::IFrames {
+            return true;
+        }
+        let families = media.codec_families();
+        let same_codec = main_video
+            .iter()
+            .find(|(main, _)| families.iter().all(|family| main.contains(family)));
+        let Some((_, Some(main_id))) = same_codec.or(main_video.first()) else {
+            return false;
+        };
+        set.essential_properties.push(PropertyDescriptor {
+            scheme_id_uri: String::from(TRICK_MODE_SCHEME),
+            value: Some(main_id.to_string()),
+        });
+        true
+    });
+}
+
+fn same_track(
+    (first, first_media): (&SourcePlaylist, &PeriodMedia),
+    (second, second_media): (&SourcePlaylist, &PeriodMedia),
+) -> bool {
+    first.rendition == second.rendition
+        && first.kind == second.kind
+        && first_media.mime_type == second_media.mime_type
+        && first_media.codec_families() == second_media.codec_families()
+}
+
+// ISO/IEC 23009-1 5.3.3.5: players switch between sets of one track that differ in their keys only when each names the others
+fn link_sets_of_other_keys(sets: &mut [(&SourcePlaylist, &PeriodMedia, AdaptationSet)]) {
+    const SET_SWITCHING_SCHEME: &str = "urn:mpeg:dash:adaptation-set-switching:2016";
+    let tracks: Vec<_> = sets
+        .iter()
+        .map(|(source, media, set)| ((*source, *media), set.id))
+        .collect();
+    for (source, media, set) in sets {
+        let others: Vec<String> = tracks
+            .iter()
+            .filter(|(track, id)| *id != set.id && same_track(*track, (source, media)))
+            .filter_map(|(_, id)| Some((*id)?.to_string()))
+            .collect();
+        if !others.is_empty() {
+            set.supplemental_properties.push(PropertyDescriptor {
+                scheme_id_uri: String::from(SET_SWITCHING_SCHEME),
+                value: Some(others.join(",")),
+            });
+        }
+    }
+}
+
+// a player switches between Representations of one set, so each has the same track, container, codecs and keys
 fn adaptation_sets(
     representations: Vec<(&SourcePlaylist, &PeriodMedia, Representation)>,
 ) -> Vec<AdaptationSet> {
     let mut sets: Vec<(&SourcePlaylist, &PeriodMedia, AdaptationSet)> = Vec::new();
     for (source, media, representation) in representations {
         let switchable = sets.iter_mut().find(|(first, first_media, _)| {
-            first.rendition == source.rendition
-                && first_media.mime_type == media.mime_type
-                && first_media.codec_families() == media.codec_families()
+            same_track((first, first_media), (source, media))
+                && first_media.protections == media.protections
         });
         if let Some((_, _, set)) = switchable {
             set.representations.push(representation);
@@ -590,13 +754,15 @@ fn adaptation_sets(
                     .map(|track| String::from(content_type(track)))
                     .collect(),
             },
-            content_protections: Vec::new(),
+            content_protections: media.protections.clone(),
             essential_properties: Vec::new(),
             supplemental_properties: Vec::new(),
             representations: Vec::from([representation]),
         };
         sets.push((source, media, set));
     }
+    link_sets_of_other_keys(&mut sets);
+    link_trick_mode_sets(&mut sets);
     sets.into_iter().map(|(_, _, set)| set).collect()
 }
 
@@ -611,6 +777,13 @@ fn location_url(location: &str) -> Result<String, HlsToMpdError> {
         .ok_or_else(|| failure(location, HlsToMpdFailure::NotALocation))
 }
 
+fn warn_left_out(error: &HlsToMpdError) {
+    g2g_warn!(
+        Target::category("hlstompd"),
+        "no trick mode set for an I-frame playlist: {error}"
+    );
+}
+
 // each one costs a playlist and a segment request
 const MAX_PLAYLISTS: usize = 256;
 
@@ -622,37 +795,46 @@ pub async fn mpd_from_hls(location: &str) -> Result<Mpd, HlsToMpdError> {
     };
     let mut sources = Vec::new();
     match converter.playlist(&url).await? {
-        Playlist::Media(media) => sources.push(SourcePlaylist {
-            url: url.clone(),
-            base_url: None,
-            bandwidth: None,
-            rendition: None,
-            subtitles: false,
-            periods: period_ranges(&media.segments),
-            media,
-        }),
+        Playlist::Media(media) => {
+            check_convertible(&media).map_err(|reason| failure(&url, reason))?;
+            sources.push(SourcePlaylist {
+                url: url.clone(),
+                base_url: None,
+                bandwidth: None,
+                rendition: None,
+                kind: PlaylistKind::AudioVideo,
+                periods: period_ranges(&media.segments),
+                media,
+            });
+        }
         Playlist::Master(master) => {
             let listed = listed_playlists(&master);
             if listed.len() > MAX_PLAYLISTS {
                 return Err(failure(&url, HlsToMpdFailure::TooManyPlaylists));
             }
             for playlist in listed {
-                sources.push(converter.source_playlist(&url, playlist).await?);
+                let kind = playlist.kind;
+                match converter.source_playlist(&url, playlist).await {
+                    Ok(source) => sources.push(source),
+                    Err(error) if kind == PlaylistKind::IFrames => warn_left_out(&error),
+                    Err(error) => return Err(error),
+                }
             }
         }
-    }
-    for source in &sources {
-        check_convertible(&source.media).map_err(|reason| failure(&source.url, reason))?;
     }
     let period_count = sources
         .first()
         .map(|source| source.periods.len())
         .ok_or_else(|| failure(&url, HlsToMpdFailure::NoVariants))?;
-    if let Some(source) = sources
-        .iter()
-        .find(|source| source.periods.len() != period_count)
-    {
-        return Err(failure(&source.url, HlsToMpdFailure::PeriodsDiffer));
+    let (sources, periods_differ): (Vec<_>, Vec<_>) = sources
+        .into_iter()
+        .partition(|source| source.periods.len() == period_count);
+    for source in periods_differ {
+        let error = failure(&source.url, HlsToMpdFailure::PeriodsDiffer);
+        if source.kind != PlaylistKind::IFrames {
+            return Err(error);
+        }
+        warn_left_out(&error);
     }
 
     let mut periods = Vec::new();
@@ -660,7 +842,11 @@ pub async fn mpd_from_hls(location: &str) -> Result<Mpd, HlsToMpdError> {
     for index in 0..period_count {
         let mut described = Vec::new();
         for (id, source) in sources.iter().enumerate() {
-            described.push((id, source, converter.period_media(source, index).await?));
+            match converter.period_media(source, index).await {
+                Ok(media) => described.push((id, source, media)),
+                Err(error) if source.kind == PlaylistKind::IFrames => warn_left_out(&error),
+                Err(error) => return Err(error),
+            }
         }
         // an audio-only variant replaces the others in HLS, and a DASH player adds its set to theirs
         let variants_have_video = described
@@ -673,13 +859,17 @@ pub async fn mpd_from_hls(location: &str) -> Result<Mpd, HlsToMpdError> {
         let media_start_ns = described
             .iter()
             .find_map(|(_, source, media)| match media.start {
-                MediaStart::FirstPresentationNs(start_ns) if !source.subtitles => Some(start_ns),
+                MediaStart::FirstPresentationNs(start_ns)
+                    if source.kind == PlaylistKind::AudioVideo =>
+                {
+                    Some(start_ns)
+                }
                 _ => None,
             })
             .ok_or_else(|| failure(&url, HlsToMpdFailure::NoVariants))?;
         let duration_ms = described
             .iter()
-            .filter(|(_, source, _)| !source.subtitles)
+            .filter(|(_, source, _)| source.kind == PlaylistKind::AudioVideo)
             .map(|(_, source, _)| total_ms(&source.media.segments[source.periods[index].clone()]))
             .max()
             .unwrap_or(0);

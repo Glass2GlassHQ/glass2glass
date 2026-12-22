@@ -110,7 +110,7 @@ impl DataUriSrc {
 }
 
 /// The payload bytes of a `data:` URI, or `None` when it is not one.
-fn decode_data_uri(uri: &str) -> Option<Vec<u8>> {
+pub(crate) fn decode_data_uri(uri: &str) -> Option<Vec<u8>> {
     let rest = uri.strip_prefix(SCHEME)?;
     let (header, payload) = rest.split_once(PAYLOAD_SEPARATOR)?;
     if header.to_ascii_lowercase().ends_with(BASE64_PARAMETER) {

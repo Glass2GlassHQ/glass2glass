@@ -269,9 +269,8 @@ libraries installed.
 - `dashsink dynamic=true`: write the MPD before a text track's first cue. `mp4mux`
   sends the track's init segment with its first sample.
 - `dashsrc low-latency`: push an MPEG-TS segment on while it is being fetched.
-- `g2g-discover --mpd`: a `ContentProtection` for `SAMPLE-AES` and
-  `SAMPLE-AES-CTR` fMP4 playlists, and a trick mode AdaptationSet for
-  `EXT-X-I-FRAME-STREAM-INF`.
+- `g2g-discover --mpd`: a trick mode AdaptationSet for fMP4 I-frame ranges that end
+  inside an `mdat`, which needs new segment files with one whole fragment each.
 - `mp4mux key-usage-rules`: rules that filter on frame rate or HDR, and rules
   with several filters.
 - `mp4mux key-server-aws-region`: credentials from an AWS profile or an instance

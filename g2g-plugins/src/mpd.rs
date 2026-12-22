@@ -53,6 +53,8 @@ pub struct Representation {
     pub base_url: Option<String>,
     // ISO/IEC 23009-1 5.3.5.2: the Representations whose segments this one decodes with
     pub dependency_ids: Vec<String>,
+    // ISO/IEC 23009-1 5.3.5.2: false when every picture decodes alone
+    pub coding_dependency: Option<bool>,
 }
 
 // ISO/IEC 23009-1 5.3.3: Representations a player can switch between
@@ -1606,6 +1608,9 @@ fn write_adaptation_set(out: &mut String, set: &AdaptationSet) -> Result<(), Mpd
                 xml_escape(&representation.dependency_ids.join(" "))
             );
         }
+        if let Some(coding_dependency) = representation.coding_dependency {
+            let _ = write!(out, " codingDependency=\"{coding_dependency}\"");
+        }
         out.push_str(">\n");
         if let Some(base_url) = &representation.base_url {
             let _ = writeln!(out, "        <BaseURL>{}</BaseURL>", xml_escape(base_url));
@@ -1936,6 +1941,7 @@ fn parse_representation(rep: Node) -> Option<Representation> {
             .attribute("dependencyId")
             .map(|ids| ids.split_whitespace().map(String::from).collect())
             .unwrap_or_default(),
+        coding_dependency: inherited(rep, "codingDependency").and_then(|s| s.parse().ok()),
     })
 }
 
@@ -3494,6 +3500,7 @@ mod tests {
             }),
             base_url: None,
             dependency_ids: Vec::new(),
+            coding_dependency: None,
         }
     }
 

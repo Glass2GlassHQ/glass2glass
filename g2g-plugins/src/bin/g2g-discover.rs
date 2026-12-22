@@ -231,6 +231,7 @@ fn main() {
         .build()
         .expect("build tokio runtime");
     if mpd {
+        g2g_core::log::init_from_env();
         match rt.block_on(mpd_text(&uri)) {
             Ok(text) => write_stdout(format_args!("{text}")),
             Err(err) => {

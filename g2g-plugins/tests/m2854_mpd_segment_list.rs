@@ -101,6 +101,7 @@ fn mpd(list: SegmentList) -> Mpd {
                     source: SegmentSource::List(list),
                     base_url: None,
                     dependency_ids: Vec::new(),
+                    coding_dependency: None,
                 }],
             }],
         }],
