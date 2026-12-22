@@ -1468,7 +1468,8 @@ AV1 spec codepoints, so they cast directly. `av1_frame_infos` classifies each
 coded frame from its frame-header lead. GPU-free unit tests cover a real libaom
 640x480 fixture. The full uncompressed frame header parses through
 `parse_av1_frame_header` plus all sub-parses, validated field-by-field against
-ffmpeg `trace_headers`.
+ffmpeg `trace_headers`. The sequence and frame header parse lives in
+`av1frameheader`, which `mp4mux` encryption also uses to find each tile.
 
 The session is `open_av1_decode_device` plus `av1_profile` plus
 `create_av1_session`, the last carrying the Std sequence header in

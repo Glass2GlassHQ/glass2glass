@@ -432,6 +432,209 @@ pub(crate) fn frame_header(frame: &[u8]) -> Option<Vp9FrameHeader> {
     })
 }
 
+// VP9 spec 3: the decoder keeps eight reference frames
+#[cfg(feature = "mp4-cenc")]
+const NUM_REF_FRAMES: usize = 8;
+
+// the coded size each reference slot holds, which frame_size_with_refs copies
+#[cfg(feature = "mp4-cenc")]
+pub(crate) type Vp9ReferenceSizes = [Option<(u32, u32)>; NUM_REF_FRAMES];
+
+// VP9 spec 6.2: the bytes of uncompressed_header() and its trailing_bits(), updating the
+// reference sizes the frame refreshes. A show_existing_frame header is the whole frame.
+#[cfg(feature = "mp4-cenc")]
+pub(crate) fn uncompressed_header_len(
+    frame: &[u8],
+    reference_sizes: &mut Vp9ReferenceSizes,
+) -> Option<usize> {
+    const KEY_FRAME_REFRESHES_EVERY_SLOT: u8 = 0xFF;
+    let mut br = BitReader::new(frame);
+    if br.read_bits(2)? != 2 {
+        return None;
+    }
+    let profile_low = br.read_bit()?;
+    let profile_high = br.read_bit()?;
+    let profile = ((profile_high << 1) | profile_low) as u8;
+    if profile == 3 {
+        br.read_bit()?; // reserved_zero
+    }
+    if br.read_bit()? == 1 {
+        return Some(frame.len());
+    }
+    let key_frame = br.read_bit()? == 0;
+    let shown = br.read_bit()? == 1;
+    let error_resilient = br.read_bit()? == 1;
+    let (refresh_slots, frame_size) = if key_frame {
+        read_sync_code(&mut br)?;
+        read_color_config(&mut br, profile)?;
+        let frame_size = read_frame_size(&mut br)?;
+        read_render_size(&mut br)?;
+        (KEY_FRAME_REFRESHES_EVERY_SLOT, frame_size)
+    } else {
+        let intra_only = !shown && br.read_bit()? == 1;
+        if !error_resilient {
+            br.read_bits(2)?; // reset_frame_context
+        }
+        if intra_only {
+            read_sync_code(&mut br)?;
+            if profile > 0 {
+                read_color_config(&mut br, profile)?;
+            }
+            let refresh_slots = br.read_bits(8)? as u8;
+            let frame_size = read_frame_size(&mut br)?;
+            read_render_size(&mut br)?;
+            (refresh_slots, frame_size)
+        } else {
+            let refresh_slots = br.read_bits(8)? as u8;
+            let mut reference_slots = [0usize; 3];
+            for slot in &mut reference_slots {
+                *slot = br.read_bits(3)? as usize;
+                br.read_bit()?; // ref_frame_sign_bias
+            }
+            let frame_size = frame_size_with_refs(&mut br, &reference_slots, reference_sizes)?;
+            br.read_bit()?; // allow_high_precision_mv
+            if br.read_bit()? == 0 {
+                br.read_bits(2)?; // raw_interpolation_filter
+            }
+            (refresh_slots, frame_size)
+        }
+    };
+    if !error_resilient {
+        br.read_bits(2)?; // refresh_frame_context, frame_parallel_decoding_mode
+    }
+    br.read_bits(2)?; // frame_context_idx
+    skip_loop_filter_params(&mut br)?;
+    skip_quantization_params(&mut br)?;
+    skip_segmentation_params(&mut br)?;
+    skip_tile_info(&mut br, frame_size.0)?;
+    br.read_bits(16)?; // header_size_in_bytes
+    for (slot, size) in reference_sizes.iter_mut().enumerate() {
+        if refresh_slots & (1 << slot) != 0 {
+            *size = Some(frame_size);
+        }
+    }
+    Some(br.bit_pos().div_ceil(8))
+}
+
+#[cfg(feature = "mp4-cenc")]
+fn read_render_size(br: &mut BitReader) -> Option<()> {
+    if br.read_bit()? == 1 {
+        br.read_bits(32)?; // render_width_minus_1, render_height_minus_1
+    }
+    Some(())
+}
+
+#[cfg(feature = "mp4-cenc")]
+fn frame_size_with_refs(
+    br: &mut BitReader,
+    reference_slots: &[usize; 3],
+    reference_sizes: &Vp9ReferenceSizes,
+) -> Option<(u32, u32)> {
+    let mut found = None;
+    for &slot in reference_slots {
+        if br.read_bit()? == 1 {
+            found = Some(reference_sizes[slot]?);
+            break;
+        }
+    }
+    let frame_size = match found {
+        Some(size) => size,
+        None => read_frame_size(br)?,
+    };
+    read_render_size(br)?;
+    Some(frame_size)
+}
+
+#[cfg(feature = "mp4-cenc")]
+fn skip_loop_filter_params(br: &mut BitReader) -> Option<()> {
+    // VP9 spec 6.2.8: four reference deltas then two mode deltas, each an su(6)
+    const LOOP_FILTER_DELTAS: usize = 4 + 2;
+    br.read_bits(6 + 3)?; // loop_filter_level, loop_filter_sharpness
+    if br.read_bit()? == 1 && br.read_bit()? == 1 {
+        for _ in 0..LOOP_FILTER_DELTAS {
+            if br.read_bit()? == 1 {
+                br.read_bits(6 + 1)?;
+            }
+        }
+    }
+    Some(())
+}
+
+#[cfg(feature = "mp4-cenc")]
+fn skip_quantization_params(br: &mut BitReader) -> Option<()> {
+    br.read_bits(8)?; // base_q_idx
+                      // delta_q_y_dc, delta_q_uv_dc and delta_q_uv_ac, each an optional su(4)
+    for _ in 0..3 {
+        if br.read_bit()? == 1 {
+            br.read_bits(4 + 1)?;
+        }
+    }
+    Some(())
+}
+
+#[cfg(feature = "mp4-cenc")]
+fn skip_segmentation_params(br: &mut BitReader) -> Option<()> {
+    // VP9 spec 6.2.11 and the segmentation_feature_bits / _signed tables of 10.3
+    const TREE_PROBS: usize = 7;
+    const PRED_PROBS: usize = 3;
+    const MAX_SEGMENTS: usize = 8;
+    const FEATURE_BITS: [u32; 4] = [8, 6, 2, 0];
+    const FEATURE_SIGNED: [bool; 4] = [true, true, false, false];
+    if br.read_bit()? == 0 {
+        return Some(());
+    }
+    let skip_probs = |br: &mut BitReader, count: usize| -> Option<()> {
+        for _ in 0..count {
+            if br.read_bit()? == 1 {
+                br.read_bits(8)?;
+            }
+        }
+        Some(())
+    };
+    if br.read_bit()? == 1 {
+        skip_probs(br, TREE_PROBS)?;
+        if br.read_bit()? == 1 {
+            skip_probs(br, PRED_PROBS)?;
+        }
+    }
+    if br.read_bit()? == 1 {
+        br.read_bit()?; // segmentation_abs_or_delta_update
+        for _ in 0..MAX_SEGMENTS {
+            for (bits, signed) in FEATURE_BITS.into_iter().zip(FEATURE_SIGNED) {
+                if br.read_bit()? == 1 {
+                    br.read_bits(bits + u32::from(signed))?;
+                }
+            }
+        }
+    }
+    Some(())
+}
+
+#[cfg(feature = "mp4-cenc")]
+fn skip_tile_info(br: &mut BitReader, frame_width: u32) -> Option<()> {
+    // VP9 spec 6.2.12: MAX_TILE_WIDTH_B64 and MIN_TILE_WIDTH_B64
+    const MAX_TILE_WIDTH_B64: u32 = 64;
+    const MIN_TILE_WIDTH_B64: u32 = 4;
+    let mi_cols = frame_width.div_ceil(8);
+    let sb64_cols = mi_cols.div_ceil(8);
+    let mut min_log2 = 0;
+    while (MAX_TILE_WIDTH_B64 << min_log2) < sb64_cols {
+        min_log2 += 1;
+    }
+    let mut max_log2 = 1;
+    while (sb64_cols >> max_log2) >= MIN_TILE_WIDTH_B64 {
+        max_log2 += 1;
+    }
+    let mut tile_cols_log2 = min_log2;
+    while tile_cols_log2 < max_log2 - 1 && br.read_bit()? == 1 {
+        tile_cols_log2 += 1;
+    }
+    if br.read_bit()? == 1 {
+        br.read_bit()?; // increment_tile_rows_log2
+    }
+    Some(())
+}
+
 const SUPERFRAME_MARKER: u8 = 0b1100_0000;
 const SUPERFRAME_MARKER_BITS: u8 = 0b1110_0000;
 const SUPERFRAME_COUNT_BITS: u8 = 0b111;

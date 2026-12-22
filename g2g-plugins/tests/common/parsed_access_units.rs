@@ -4,6 +4,7 @@
 
 use g2g_core::frame::{Frame, PipelinePacket};
 use g2g_core::{AsyncElement, VideoCodec};
+use g2g_plugins::av1parse::Av1Parse;
 use g2g_plugins::h264parse::H264Parse;
 use g2g_plugins::h265parse::H265Parse;
 use g2g_plugins::typefind::elementary_video_caps;
@@ -30,7 +31,8 @@ pub(crate) async fn parsed_access_units(codec: VideoCodec, stream: &[u8]) -> Vec
     match codec {
         VideoCodec::H264 => parse(H264Parse::reframing(), codec, stream, &mut sink).await,
         VideoCodec::H265 => parse(H265Parse::reframing(), codec, stream, &mut sink).await,
-        other => panic!("no Annex-B parser for {other:?}"),
+        VideoCodec::Av1 => parse(Av1Parse::reframing(), codec, stream, &mut sink).await,
+        other => panic!("no reframing parser for {other:?}"),
     }
     let access_units: Vec<Frame> = sink
         .packets

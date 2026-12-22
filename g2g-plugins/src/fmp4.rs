@@ -171,21 +171,7 @@ pub(crate) fn parse_header(data: &[u8]) -> Result<Header, G2gError> {
         let sinf = find_entry_child(children, b"sinf").ok_or(G2gError::CapsMismatch)?;
         let cenc = parse_sinf(sinf)?;
         let frma = find_box(sinf, b"frma").ok_or(G2gError::CapsMismatch)?;
-        let (codec, param_sets) = match frma.get(0..4) {
-            Some(b"avc1") => {
-                let avcc = find_entry_child(children, b"avcC").ok_or(G2gError::CapsMismatch)?;
-                (VideoCodec::H264, parse_avcc(avcc)?.parameter_sets)
-            }
-            Some(fourcc)
-                if HEVC_SAMPLE_ENTRIES
-                    .iter()
-                    .any(|entry| entry.as_slice() == fourcc) =>
-            {
-                let hvcc = find_entry_child(children, b"hvcC").ok_or(G2gError::CapsMismatch)?;
-                (VideoCodec::H265, parse_hvcc(hvcc)?.parameter_sets)
-            }
-            _ => return Err(G2gError::CapsMismatch),
-        };
+        let (codec, param_sets) = encrypted_video_codec(encv, frma)?;
         (codec, param_sets, Some(cenc))
     } else {
         return Err(G2gError::CapsMismatch);
@@ -1223,6 +1209,28 @@ fn find_sample_entry<'a>(entries: &'a [u8], fourccs: &[&[u8; 4]]) -> Option<&'a 
     fourccs.iter().find_map(|fourcc| find_box(entries, fourcc))
 }
 
+// an encv entry keeps the codec config of the entry its frma names
+fn encrypted_video_codec(encv: &[u8], frma: &[u8]) -> Result<(VideoCodec, Vec<Vec<u8>>), G2gError> {
+    let children = encv.get(78..).ok_or(G2gError::CapsMismatch)?;
+    Ok(match frma.get(0..4) {
+        Some(b"avc1") => {
+            let avcc = find_entry_child(children, b"avcC").ok_or(G2gError::CapsMismatch)?;
+            (VideoCodec::H264, parse_avcc(avcc)?.parameter_sets)
+        }
+        Some(fourcc)
+            if HEVC_SAMPLE_ENTRIES
+                .iter()
+                .any(|entry| entry.as_slice() == fourcc) =>
+        {
+            let hvcc = find_entry_child(children, b"hvcC").ok_or(G2gError::CapsMismatch)?;
+            (VideoCodec::H265, parse_hvcc(hvcc)?.parameter_sets)
+        }
+        Some(b"av01") => (VideoCodec::Av1, parse_av1c_config(encv)?),
+        Some(b"vp09") => (VideoCodec::Vp9, Vec::new()),
+        _ => return Err(G2gError::CapsMismatch),
+    })
+}
+
 /// The out-of-band config from an `av01` sample entry's `av1C` record:
 /// the trailing configOBUs (typically the sequence header), verbatim, as the
 /// one "parameter set". Samples are plain low-overhead OBUs, so an empty
@@ -1280,21 +1288,7 @@ fn parse_video_entry(
         let sinf = find_entry_child(children, b"sinf").ok_or(G2gError::CapsMismatch)?;
         let cenc = parse_sinf(sinf)?;
         let frma = find_box(sinf, b"frma").ok_or(G2gError::CapsMismatch)?;
-        let (codec, param_sets) = match frma.get(0..4) {
-            Some(b"avc1") => {
-                let avcc = find_entry_child(children, b"avcC").ok_or(G2gError::CapsMismatch)?;
-                (VideoCodec::H264, parse_avcc(avcc)?.parameter_sets)
-            }
-            Some(fourcc)
-                if HEVC_SAMPLE_ENTRIES
-                    .iter()
-                    .any(|entry| entry.as_slice() == fourcc) =>
-            {
-                let hvcc = find_entry_child(children, b"hvcC").ok_or(G2gError::CapsMismatch)?;
-                (VideoCodec::H265, parse_hvcc(hvcc)?.parameter_sets)
-            }
-            _ => return Err(G2gError::CapsMismatch),
-        };
+        let (codec, param_sets) = encrypted_video_codec(encv, frma)?;
         (codec, param_sets, Some(cenc))
     } else if let Some(avc1) = find_box(entries, b"avc1").or_else(|| find_box(entries, b"avc3")) {
         let children = avc1.get(78..).ok_or(G2gError::CapsMismatch)?;

@@ -2193,6 +2193,15 @@ mod timelinesemaphore;
 #[cfg(all(target_os = "linux", feature = "dmabuf-wgpu"))]
 pub mod wgpudmabuf;
 
+#[cfg(any(
+    all(
+        any(target_os = "linux", target_os = "windows"),
+        feature = "vulkan-video"
+    ),
+    feature = "mp4-cenc"
+))]
+pub mod av1frameheader;
+
 // Vendor-neutral GPU-resident hardware video decode via Vulkan Video
 // (VK_KHR_video_queue). Linux + Windows (both expose the extensions on RADV /
 // ANV / the NVIDIA proprietary driver). See design/decode.md.

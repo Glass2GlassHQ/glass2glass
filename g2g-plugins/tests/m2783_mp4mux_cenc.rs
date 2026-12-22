@@ -13,9 +13,6 @@ mod hls_mux_fixture;
 #[path = "common/parsed_access_units.rs"]
 mod parsed_access_units;
 
-use std::path::Path;
-use std::process::Command;
-
 use g2g_core::frame::{Frame, FrameTiming, PipelinePacket};
 use g2g_core::{
     ByteStreamEncoding, Caps, Dim, G2gError, MultiInputElement, MultiOutputElement,
@@ -24,7 +21,7 @@ use g2g_core::{
 use g2g_plugins::mp4demuxn::{forwardable_streams, Mp4DemuxN, Mp4Port};
 use g2g_plugins::mp4muxn::Mp4MuxN;
 
-use ffmpeg_tool::have_ffmpeg;
+use ffmpeg_tool::{framemd5, have_ffmpeg};
 use hls_mux_fixture::{frame, CaptureSink};
 use parsed_access_units::parsed_access_units;
 
@@ -320,8 +317,8 @@ async fn bad_encryption_settings_fail_configure() {
     ] {
         assert!(mux.configure_pipeline(0, video_caps).is_err(), "{name}");
     }
-    let vp9 = Caps::CompressedVideo {
-        codec: VideoCodec::Vp9,
+    let vp8 = Caps::CompressedVideo {
+        codec: VideoCodec::Vp8,
         width: Dim::Fixed(64),
         height: Dim::Fixed(48),
         framerate: Rate::Fixed(25 << 16),
@@ -330,7 +327,7 @@ async fn bad_encryption_settings_fail_configure() {
         alignment: g2g_core::BitstreamAlignment::Unspecified,
     };
     assert!(encrypting_mux(1, "cenc")
-        .configure_pipeline(0, &vp9)
+        .configure_pipeline(0, &vp8)
         .is_err());
 
     let mut mux = Mp4MuxN::new(1);
@@ -346,27 +343,6 @@ async fn bad_encryption_settings_fail_configure() {
             "{name}"
         );
     }
-}
-
-fn framemd5(path: &Path, decryption_key: Option<&str>) -> String {
-    let mut command = Command::new("ffmpeg");
-    command.args(["-v", "error"]);
-    if let Some(key) = decryption_key {
-        command.args(["-decryption_key", key]);
-    }
-    let out = command
-        .arg("-i")
-        .arg(path)
-        .args(["-map", "0", "-c", "copy", "-f", "framemd5", "-"])
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "ffmpeg reads {}: {}",
-        path.display(),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8(out.stdout).unwrap()
 }
 
 // CI runners have no ffmpeg

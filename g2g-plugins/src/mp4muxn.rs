@@ -704,13 +704,21 @@ impl Mp4MuxN {
                 codec: VideoCodec::H265,
                 ..
             } => ProtectedTrack::Nal(SliceParameterSets::H265(Default::default())),
+            PadKind::Video {
+                codec: VideoCodec::Av1,
+                ..
+            } => ProtectedTrack::Av1(Box::default()),
+            PadKind::Video {
+                codec: VideoCodec::Vp9,
+                ..
+            } => ProtectedTrack::Vp9(Default::default()),
             PadKind::Audio {
                 format: AudioFormat::Aac | AudioFormat::Opus | AudioFormat::Ac3,
                 ..
             } => ProtectedTrack::WholeSample,
             _ => {
                 return Err(refuse(
-                    "encryption covers H.264, H.265, AAC, Opus and AC-3 only",
+                    "encryption covers H.264, H.265, AV1, VP9, AAC, Opus and AC-3 only",
                 ))
             }
         };

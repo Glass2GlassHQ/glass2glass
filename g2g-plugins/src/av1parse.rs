@@ -51,7 +51,7 @@ use crate::access_unit::CapsRefinement;
 use crate::annexb::BitReader;
 
 /// `OBU_SEQUENCE_HEADER` type, the only OBU carrying frame geometry.
-const OBU_SEQUENCE_HEADER: u8 = 1;
+pub(crate) const OBU_SEQUENCE_HEADER: u8 = 1;
 
 /// What every CICP colour field spells "unspecified", the value `color_config`
 /// leaves its fields at when it codes no colour description.
@@ -411,7 +411,7 @@ pub(crate) struct ObuRange {
     // whole-OBU start: only the std-gated muxer helpers slice from it.
     #[cfg_attr(not(feature = "std"), allow(dead_code))]
     pub(crate) start: usize,
-    payload: usize,
+    pub(crate) payload: usize,
     pub(crate) end: usize,
 }
 
@@ -884,8 +884,10 @@ pub(crate) fn seq_header_obu(data: &[u8]) -> Option<(Av1SeqHeader, &[u8])> {
 /// `OBU_TEMPORAL_DELIMITER` type.
 const OBU_TEMPORAL_DELIMITER: u8 = 2;
 /// `OBU_FRAME_HEADER` / `OBU_FRAME` types (the ones opening a coded frame).
-const OBU_FRAME_HEADER: u8 = 3;
-const OBU_FRAME: u8 = 6;
+pub(crate) const OBU_FRAME_HEADER: u8 = 3;
+pub(crate) const OBU_FRAME: u8 = 6;
+#[cfg(feature = "mp4-cenc")]
+pub(crate) const OBU_TILE_GROUP: u8 = 4;
 
 /// A temporal unit with its temporal-delimiter OBUs stripped, as the ISOBMFF /
 /// Matroska AV1 mappings store samples (the container frames the units, so the

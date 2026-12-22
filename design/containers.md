@@ -2403,8 +2403,18 @@ header clear too, with a 1:9 pattern. The header length comes from
 `h264_slice_header_len` and `h265_slice_header_len`, which read every slice
 header field on the parameter sets the track has carried so far, and match the
 lengths ffmpeg's `trace_headers` measures (`tools/slice-header-fixture.py`). H.265
-with screen content coding is refused. Audio is protected whole, with a 0:0
-pattern under `cbcs`.
+with screen content coding is refused. AV1 protects each tile's `decode_tile()`
+and keeps every OBU header, frame header and non-tile OBU clear, one subsample per
+tile under `cbcs` (AV1-ISOBMFF 4). Finding the tiles takes the whole uncompressed
+frame header, parsed by `av1frameheader` (shared with the Vulkan AV1 decoder) on
+reference frame state the track carries from sample to sample. A stream with a
+decoder model or frame ids is refused. VP9 keeps each frame's uncompressed header
+and the superframe index clear, and moves each frame's protected size down to
+whole blocks under both schemes (the VP codec ISOBMFF binding). The header length
+comes from `uncompressed_header_len`, which keeps the reference frame sizes an
+inter frame copies. Audio is protected whole, with a 0:0 pattern under `cbcs`.
+The subsample maps match Shaka Packager's for the AV1 and VP9 fixtures, and
+Shaka Packager, MP4Box and ffmpeg decrypt the output to the clear packets.
 
 The sample entry becomes `encv` or `enca` with a `sinf` (`frma`, `schm`, `tenc`)
 appended, and the `moov` carries a version 1 `pssh` under the W3C common system
@@ -2416,8 +2426,10 @@ PlayReady fixtures are Shaka Packager's boxes (`tools/drm-pssh-fixtures.sh`). Ea
 `trun`, with `saio` relative to the `moof`. A track whose samples carry no IV and
 no subsample map, `cbcs` audio, writes none of them, and readers protect the
 whole sample under the constant IV. `saiz` sizes an entry in one byte, so a sample
-whose entry passes 255 bytes, about 40 subsamples, fails. Other codecs, progressive files and a key per
-track fail `configure`.
+whose entry passes 255 bytes, about 40 subsamples, fails. Other codecs (VP8,
+AV2, MPEG-4 Part 2, MP3, ALAC), progressive files and a key per track fail
+`configure`. `ivfdemux` negotiates a VP8 placeholder before it reads its file
+header, so an encrypting line puts `vp9parse` or `av1parse` after it.
 
 Key rotation takes `encryption-keys`, one `kid:key` pair per crypto period, and
 `crypto-period-duration` in milliseconds, in place of `encryption-kid` and

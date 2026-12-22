@@ -1089,7 +1089,140 @@ pub(crate) enum EncryptionScheme {
 #[derive(Debug)]
 pub(crate) enum ProtectedTrack {
     Nal(SliceParameterSets),
+    Av1(alloc::boxed::Box<Av1References>),
+    Vp9(crate::vp9parse::Vp9ReferenceSizes),
     WholeSample,
+}
+
+// what an AV1 frame header parse needs from the frames before it
+#[cfg(feature = "mp4-cenc")]
+#[derive(Debug, Default)]
+pub(crate) struct Av1References {
+    sequence_header: Option<crate::av1frameheader::Av1SequenceHeader>,
+    frames: crate::av1frameheader::Av1RefFrames,
+}
+
+// an AV1 frame whose tile groups are still arriving
+#[cfg(feature = "mp4-cenc")]
+struct Av1PendingFrame<'s> {
+    header: crate::av1frameheader::Av1FrameHeader,
+    header_payload: &'s [u8],
+    tile_groups: Vec<crate::av1frameheader::Av1TileGroupBytes<'s>>,
+}
+
+#[cfg(feature = "mp4-cenc")]
+impl Av1References {
+    // AV1-ISOBMFF 4: every decode_tile() is protected, every header and non-tile OBU stays clear
+    fn tile_ranges(&mut self, sample: &[u8]) -> Result<Vec<(usize, usize)>, G2gError> {
+        use crate::av1frameheader::{parse_av1_frame_header, parse_av1_sequence_header};
+        use crate::av1parse::{
+            obu_ranges, OBU_FRAME, OBU_FRAME_HEADER, OBU_SEQUENCE_HEADER, OBU_TILE_GROUP,
+        };
+        let malformed = || G2gError::CapsMismatch;
+        let mut tiles = Vec::new();
+        let mut frame: Option<Av1PendingFrame<'_>> = None;
+        for obu in obu_ranges(sample).ok_or_else(malformed)? {
+            let payload = &sample[obu.payload..obu.end];
+            match obu.obu_type {
+                OBU_SEQUENCE_HEADER => {
+                    self.sequence_header =
+                        Some(parse_av1_sequence_header(payload).ok_or_else(malformed)?);
+                }
+                OBU_FRAME_HEADER | OBU_FRAME => {
+                    // AV1 spec 7.5: a frame header repeated before the frame's tiles is a copy
+                    let repeats_header = obu.obu_type == OBU_FRAME_HEADER
+                        && frame.as_ref().is_some_and(|pending| {
+                            pending.tile_groups.is_empty() || pending.header_payload == payload
+                        });
+                    if repeats_header {
+                        continue;
+                    }
+                    self.finish_frame(frame.take(), &mut tiles)?;
+                    let sequence_header = self.sequence_header.as_ref().ok_or_else(malformed)?;
+                    let header = parse_av1_frame_header(payload, sequence_header, &self.frames)
+                        .ok_or_else(malformed)?;
+                    if header.show_existing_frame {
+                        self.frames
+                            .show_existing(usize::from(header.frame_to_show_map_idx));
+                        continue;
+                    }
+                    let mut tile_groups = Vec::new();
+                    if obu.obu_type == OBU_FRAME {
+                        tile_groups.push(crate::av1frameheader::Av1TileGroupBytes {
+                            buffer_offset: obu.payload + header.header_byte_len,
+                            bytes: payload
+                                .get(header.header_byte_len..)
+                                .ok_or_else(malformed)?,
+                        });
+                    }
+                    frame = Some(Av1PendingFrame {
+                        header,
+                        header_payload: payload,
+                        tile_groups,
+                    });
+                }
+                OBU_TILE_GROUP => {
+                    let pending = frame.as_mut().ok_or_else(malformed)?;
+                    pending
+                        .tile_groups
+                        .push(crate::av1frameheader::Av1TileGroupBytes {
+                            buffer_offset: obu.payload,
+                            bytes: payload,
+                        });
+                }
+                _ => {}
+            }
+        }
+        self.finish_frame(frame, &mut tiles)?;
+        let mut ranges = Vec::with_capacity(tiles.len() + 1);
+        let mut tiles_end = 0usize;
+        for (start, len) in tiles {
+            ranges.push((start.checked_sub(tiles_end).ok_or_else(malformed)?, len));
+            tiles_end = start + len;
+        }
+        ranges.push((sample.len() - tiles_end, 0));
+        Ok(ranges)
+    }
+
+    // each tile's sample offset and length, then the reference update the decoded frame makes
+    fn finish_frame(
+        &mut self,
+        frame: Option<Av1PendingFrame<'_>>,
+        tiles: &mut Vec<(usize, usize)>,
+    ) -> Result<(), G2gError> {
+        let Some(frame) = frame else {
+            return Ok(());
+        };
+        let (offsets, sizes) =
+            crate::av1frameheader::av1_tile_layout(&frame.tile_groups, &frame.header.tile)
+                .ok_or(G2gError::CapsMismatch)?;
+        tiles.extend(
+            offsets
+                .into_iter()
+                .zip(sizes)
+                .map(|(offset, size)| (offset as usize, size as usize)),
+        );
+        self.frames.refresh(&frame.header);
+        Ok(())
+    }
+}
+
+// VP codec ISOBMFF binding: each frame's uncompressed header and the superframe index stay clear
+#[cfg(feature = "mp4-cenc")]
+fn vp9_frame_ranges(
+    sample: &[u8],
+    reference_sizes: &mut crate::vp9parse::Vp9ReferenceSizes,
+) -> Result<Vec<(usize, usize)>, G2gError> {
+    let mut ranges = Vec::new();
+    let mut frames_len = 0usize;
+    for frame in crate::vp9parse::superframe_frames(sample) {
+        let header_len = crate::vp9parse::uncompressed_header_len(frame, reference_sizes)
+            .ok_or(G2gError::CapsMismatch)?;
+        ranges.push((header_len, frame.len() - header_len));
+        frames_len += frame.len();
+    }
+    ranges.push((sample.len() - frames_len, 0));
+    Ok(ranges)
 }
 
 #[cfg(feature = "mp4-cenc")]
@@ -1187,59 +1320,87 @@ fn push_subsample(subsamples: &mut Vec<Subsample>, mut clear: usize, protected: 
     });
 }
 
+// Shaka Packager's subsample merge: a clear run joins the next protected range, and an
+// aligned protected range moves its partial block into the clear bytes before it
+#[cfg(feature = "mp4-cenc")]
+fn merged_subsamples(ranges: Vec<(usize, usize)>, align_to_blocks: bool) -> Vec<Subsample> {
+    let mut subsamples = Vec::new();
+    let mut clear = 0usize;
+    for (range_clear, mut protected) in ranges {
+        clear += range_clear;
+        if align_to_blocks {
+            clear += protected % 16;
+            protected -= protected % 16;
+        }
+        if protected > 0 {
+            push_subsample(&mut subsamples, clear, protected);
+            clear = 0;
+        }
+    }
+    if clear > 0 {
+        push_subsample(&mut subsamples, clear, 0);
+    }
+    subsamples
+}
+
+// length prefix, NAL header, non-VCL NALs and (cbcs) the slice header stay clear
+#[cfg(feature = "mp4-cenc")]
+fn nal_ranges(
+    sample: &[u8],
+    parameter_sets: &mut SliceParameterSets,
+    scheme: EncryptionScheme,
+) -> Result<Vec<(usize, usize)>, G2gError> {
+    let mut ranges = Vec::new();
+    let mut at = 0usize;
+    while at < sample.len() {
+        let nal_len = be32(sample, at)? as usize;
+        let nal_start = at + AVCC_LENGTH_SIZE;
+        let nal_end = nal_start
+            .checked_add(nal_len)
+            .filter(|&end| end <= sample.len())
+            .ok_or(G2gError::CapsMismatch)?;
+        let nal = &sample[nal_start..nal_end];
+        at = nal_end;
+        let Some(header_len) = parameter_sets.clear_header_len(nal, scheme)? else {
+            ranges.push((AVCC_LENGTH_SIZE + nal_len, 0));
+            continue;
+        };
+        let protected = nal_len
+            .checked_sub(header_len)
+            .ok_or(G2gError::CapsMismatch)?;
+        ranges.push((AVCC_LENGTH_SIZE + header_len, protected));
+    }
+    Ok(ranges)
+}
+
 #[cfg(feature = "mp4-cenc")]
 impl ProtectedTrack {
     fn pattern(&self, scheme: EncryptionScheme) -> (u8, u8) {
         match (self, scheme) {
-            (ProtectedTrack::Nal(_), EncryptionScheme::Cbcs { .. }) => CBCS_VIDEO_PATTERN,
-            _ => (0, 0),
+            (ProtectedTrack::WholeSample, _) | (_, EncryptionScheme::Cenc { .. }) => (0, 0),
+            (_, EncryptionScheme::Cbcs { .. }) => CBCS_VIDEO_PATTERN,
         }
     }
 
-    // Shaka Packager's split: length prefix, NAL header, non-VCL NALs and (cbcs) the slice header stay clear
+    // the subsample split Shaka Packager writes, None for a sample protected whole
     fn subsamples(
         &mut self,
         sample: &[u8],
         scheme: EncryptionScheme,
     ) -> Result<Option<Vec<Subsample>>, G2gError> {
-        let ProtectedTrack::Nal(parameter_sets) = self else {
-            return Ok(None);
+        let cenc_aligns = matches!(scheme, EncryptionScheme::Cenc { .. });
+        let (ranges, align_to_blocks) = match self {
+            ProtectedTrack::Nal(parameter_sets) => {
+                (nal_ranges(sample, parameter_sets, scheme)?, cenc_aligns)
+            }
+            ProtectedTrack::Av1(references) => (references.tile_ranges(sample)?, cenc_aligns),
+            // the VP binding block-aligns each frame under every scheme
+            ProtectedTrack::Vp9(reference_sizes) => {
+                (vp9_frame_ranges(sample, reference_sizes)?, true)
+            }
+            ProtectedTrack::WholeSample => return Ok(None),
         };
-        let mut subsamples = Vec::new();
-        let mut clear = 0usize;
-        let mut at = 0usize;
-        while at < sample.len() {
-            let nal_len = be32(sample, at)? as usize;
-            let nal_start = at + AVCC_LENGTH_SIZE;
-            let nal_end = nal_start
-                .checked_add(nal_len)
-                .filter(|&end| end <= sample.len())
-                .ok_or(G2gError::CapsMismatch)?;
-            let nal = &sample[nal_start..nal_end];
-            at = nal_end;
-            let Some(header_len) = parameter_sets.clear_header_len(nal, scheme)? else {
-                clear += AVCC_LENGTH_SIZE + nal_len;
-                continue;
-            };
-            let mut protected = nal_len
-                .checked_sub(header_len)
-                .ok_or(G2gError::CapsMismatch)?;
-            let mut nal_clear = AVCC_LENGTH_SIZE + header_len;
-            // cenc keeps the protected size a whole number of blocks, as Shaka does
-            if let EncryptionScheme::Cenc { .. } = scheme {
-                nal_clear += protected % 16;
-                protected -= protected % 16;
-            }
-            clear += nal_clear;
-            if protected > 0 {
-                push_subsample(&mut subsamples, clear, protected);
-                clear = 0;
-            }
-        }
-        if clear > 0 {
-            push_subsample(&mut subsamples, clear, 0);
-        }
-        Ok(Some(subsamples))
+        Ok(Some(merged_subsamples(ranges, align_to_blocks)))
     }
 }
 
