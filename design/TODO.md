@@ -343,10 +343,6 @@ libraries installed.
 
 ## Containers
 
-- `mp4mux` fragmented files with encoder priming: gst's `qtdemux` adds the edit
-  list's start again at each fragment and drops nearly all of an MP3 or AAC
-  track, and ffmpeg plays the priming of an MP3 one. `fragmented=false` has
-  neither problem.
 - MP4 audio edit lists: end a track on its last sample's duration, not on the
   edit's whole milliseconds, in the demuxers.
 - `tsparse program_%u` pads: one pad per program of a multi-program stream, with

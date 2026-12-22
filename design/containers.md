@@ -1278,9 +1278,14 @@ carries the `edts`/`elst` the Opus-in-ISOBMFF binding requires, with
 `media_time` = pre-skip. The fragmented layout writes its `moov` before the
 length is known, so its `segment_duration` is 0 and the end trim is only in the
 last sample's duration, which gst's `qtdemux` ignores. At EOS the muxer sends
-the same `moov` with each edit's duration filled in as a
+the same `moov` with the edit, `tkhd` and `mvhd` durations filled in, as a
 `PipelinePacket::Overwrite` at the first `moov`'s offset, which `filesink`
-applies. A `moov` written again after a sample entry change is not rewritten.
+applies. The `mvhd` duration there includes the media the edit skips. When it
+is missing or shorter than a track's media, `qtdemux` ends the edit at each
+fragment, and drops nearly all of an audio track or the last B frames of a
+video one. ffmpeg skips the priming of a fragmented AAC track only, so an MP3
+one plays its encoder delay there, also from ffmpeg's own muxer. A `moov`
+written again after a sample entry change is not rewritten.
 
 AAC leaves the MP4, FLV, AVI and Matroska demuxers ADTS-framed from the track's
 AudioSpecificConfig.

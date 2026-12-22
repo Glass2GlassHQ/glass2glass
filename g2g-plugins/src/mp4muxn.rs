@@ -1989,7 +1989,7 @@ impl Mp4MuxN {
         Ok(())
     }
 
-    async fn overwrite_edit_durations(&mut self, out: &mut dyn OutputSink) -> Result<(), G2gError> {
+    async fn overwrite_moov_durations(&mut self, out: &mut dyn OutputSink) -> Result<(), G2gError> {
         let Some(moov) = self.leading_moov.take() else {
             return Ok(());
         };
@@ -3024,7 +3024,7 @@ impl MultiInputElement for Mp4MuxN {
             if self.agg.is_drained() {
                 if self.fragmented {
                     self.flush_all(out).await?;
-                    self.overwrite_edit_durations(out).await?;
+                    self.overwrite_moov_durations(out).await?;
                 } else {
                     self.finish_progressive(out).await?;
                 }
@@ -3055,8 +3055,8 @@ pub(crate) struct MoovMetadata {
 /// slot, so it matches the `track_ID` each fragment carries even when a pad slot
 /// is empty (no AU yet).
 ///
-/// `tables` is `None` for the fragmented layout (empty sample tables, zero
-/// durations, `mvex` declares the movie extends into fragments) and `Some` for
+/// `tables` is `None` for the fragmented layout (empty sample tables, durations
+/// from the edits, `mvex` declares the movie extends into fragments) and `Some` for
 /// the progressive one (real tables and durations, no `mvex`), one entry per
 /// pad slot in the same order as `tracks`.
 pub(crate) fn av_moov(
@@ -3067,16 +3067,44 @@ pub(crate) fn av_moov(
 ) -> Vec<u8> {
     let table_of = |i: usize| tables.and_then(|t| t.get(i)).and_then(Option::as_ref);
     let next_track_id = (tracks.len() + 1) as u32;
+    let track_edits: Vec<TrackEdit> = tracks
+        .iter()
+        .enumerate()
+        .map(|(i, track)| {
+            // A track's presentation start: what the muxer learned per input, or
+            // the codec's own delay (Opus pre-skip) when it has nothing better.
+            edits.get(i).copied().unwrap_or(TrackEdit {
+                delay: 0,
+                media_time: track
+                    .as_ref()
+                    .map_or(0, |track| u64::from(track_pre_skip(track))),
+                segment_duration: 0,
+            })
+        })
+        .collect();
+    let track_duration =
+        |i: usize| table_of(i).map_or(track_edits[i].segment_duration, |t| t.track_duration);
     // The movie lasts as long as its longest track's presentation.
-    let movie_duration = (0..tracks.len())
-        .filter_map(|i| table_of(i).map(|t| t.track_duration))
-        .max()
-        .unwrap_or(0);
+    let movie_duration = if tables.is_some() {
+        (0..tracks.len()).map(track_duration).max().unwrap_or(0)
+    } else {
+        // gst's qtdemux cuts the tracks of a fragmented movie that ends ahead of the media its edits skip into
+        tracks
+            .iter()
+            .zip(&track_edits)
+            .filter(|(_, edit)| edit.segment_duration > 0)
+            .filter_map(|(track, edit)| Some((track.as_ref()?.timescale(), edit)))
+            .map(|(timescale, edit)| {
+                edit.segment_duration + presentation_duration(edit.media_time, 0, timescale)
+            })
+            .max()
+            .unwrap_or(0)
+    };
     let mvhd = {
         let mut p = Vec::new();
         p.extend_from_slice(&[0u8; 8]);
         p.extend_from_slice(&MOVIE_TIMESCALE.to_be_bytes());
-        p.extend_from_slice(&(movie_duration as u32).to_be_bytes()); // 0 when fragmented
+        p.extend_from_slice(&(movie_duration as u32).to_be_bytes());
         p.extend_from_slice(&0x00010000u32.to_be_bytes()); // rate 1.0
         p.extend_from_slice(&0x0100u16.to_be_bytes()); // volume 1.0
         p.extend_from_slice(&[0u8; 10]);
@@ -3102,19 +3130,13 @@ pub(crate) fn av_moov(
             (_, Some(base)) if base == i => Some(track_reference_box(b"sabt", &tile_track_ids)),
             _ => None,
         };
-        // A track's presentation start: what the muxer learned per input, or
-        // the codec's own delay (Opus pre-skip) when it has nothing better.
-        let edit = edits.get(i).copied().unwrap_or(TrackEdit {
-            delay: 0,
-            media_time: u64::from(track_pre_skip(track)),
-            segment_duration: 0,
-        });
         body.extend_from_slice(&trak(
             i,
             track,
             table_of(i),
             metadata,
-            edit,
+            track_edits[i],
+            track_duration(i),
             track_reference,
         ));
     }
@@ -3821,13 +3843,14 @@ fn coding_constraints() -> Vec<u8> {
 
 /// One `trak` for a track (`track_ID` 1-based). `tables` carries the
 /// progressive layout's sample tables and durations; `None` writes the
-/// fragmented form (empty tables, zero durations, the fragments carry timing).
+/// fragmented form (empty tables, the fragments carry timing).
 fn trak(
     index: usize,
     init: &TrackInit,
     tables: Option<&TrackTables>,
     metadata: &MoovMetadata,
     edit: TrackEdit,
+    track_duration: u64,
     track_reference: Option<Vec<u8>>,
 ) -> Vec<u8> {
     let track_id = index as u32 + 1;
@@ -3882,7 +3905,6 @@ fn trak(
         p.extend_from_slice(&[0u8; 8]); // times
         p.extend_from_slice(&track_id.to_be_bytes());
         p.extend_from_slice(&[0u8; 4]); // reserved
-        let track_duration = tables.map(|t| t.track_duration).unwrap_or(0);
         p.extend_from_slice(&(track_duration as u32).to_be_bytes()); // movie timescale
         p.extend_from_slice(&[0u8; 8]); // reserved
         p.extend_from_slice(&0u16.to_be_bytes()); // layer
