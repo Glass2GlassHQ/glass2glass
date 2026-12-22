@@ -106,6 +106,7 @@ pub struct ScaleTempo {
     correlation_taper: Vec<f32>,
     /// Tail of the previous output stride, crossfaded into the next one.
     overlap_tail: Vec<f32>,
+    stride_emitted: bool,
     /// The tapered overlap tail, the fixed half of the cross-correlation.
     correlation_reference: Vec<f32>,
     /// Input samples waiting to be turned into strides.
@@ -148,6 +149,7 @@ impl ScaleTempo {
             blend_ramp: Vec::new(),
             correlation_taper: Vec::new(),
             overlap_tail: Vec::new(),
+            stride_emitted: false,
             correlation_reference: Vec::new(),
             queue: Vec::new(),
             queue_capacity: 0,
@@ -213,10 +215,38 @@ impl ScaleTempo {
             .saturating_add((span as f64 / self.rate) as u64)
     }
 
+    // where the next output sample plays, the queued input before the frame at `timing` coming first
+    fn next_output_pts(&self, timing: FrameTiming, channels: usize, sample_rate: u32) -> u64 {
+        let queued_ns = |samples: usize| samples_to_ns((samples / channels) as u64, sample_rate);
+        let pts = timing
+            .pts()
+            .unwrap_or(0)
+            .saturating_add(queued_ns(self.samples_to_slide))
+            .saturating_sub(queued_ns(self.queue.len()));
+        self.map_pts(pts)
+    }
+
+    // the queued input and then `input`, faded in from the last stride
+    fn finish_stretching(&mut self, input: &[f32], channels: usize) -> Vec<f32> {
+        let queued = core::mem::take(&mut self.queue);
+        let mut samples: Vec<f32> = queued
+            .iter()
+            .chain(input)
+            .skip(self.samples_to_slide)
+            .copied()
+            .collect();
+        if self.stride_emitted {
+            for (i, (sample, tail)) in samples.iter_mut().zip(&self.overlap_tail).enumerate() {
+                *sample = tail + self.blend_ramp[i / channels] * (*sample - tail);
+            }
+        }
+        samples
+    }
+
     /// Drop everything buffered and restart the output timeline.
     fn reset_stream(&mut self) {
         self.queue.clear();
-        self.overlap_tail.fill(0.0);
+        self.stride_emitted = false;
         self.samples_to_slide = 0;
         self.stride_error = 0.0;
         self.base_pts = None;
@@ -244,6 +274,7 @@ impl ScaleTempo {
             .collect();
         let overlap_samples = self.overlap_frames * channels;
         self.overlap_tail = vec![0.0; overlap_samples];
+        self.stride_emitted = false;
         self.correlation_reference = vec![0.0; overlap_samples];
         self.queue_capacity =
             (self.search_frames + self.stride_frames + self.overlap_frames) * channels;
@@ -303,6 +334,12 @@ impl ScaleTempo {
 
     /// Append one output stride and set up the next input slide.
     fn emit_stride(&mut self, search_frames: usize, channels: usize, out: &mut Vec<f32>) {
+        if !self.stride_emitted {
+            let overlap_samples = self.overlap_frames * channels;
+            self.overlap_tail
+                .copy_from_slice(&self.queue[..overlap_samples]);
+            self.stride_emitted = true;
+        }
         let base = if search_frames > 0 {
             self.best_overlap_offset(search_frames, channels) * channels
         } else {
@@ -463,21 +500,34 @@ impl AsyncElement for ScaleTempo {
                         self.last_caps = Some(caps);
                     }
 
+                    let width = format.bytes_per_sample().ok_or(G2gError::CapsMismatch)?;
+                    let read_samples = || -> Vec<f32> {
+                        bytes
+                            .chunks_exact(width)
+                            .map(|at| read_sample(at, format))
+                            .collect()
+                    };
                     if !self.stretching() {
-                        out.push(PipelinePacket::DataFrame(frame)).await?;
+                        if self.queue.is_empty() && self.samples_to_slide == 0 {
+                            out.push(PipelinePacket::DataFrame(frame)).await?;
+                            return Ok(());
+                        }
+                        let source = frame.timing;
+                        self.base_pts = Some(self.next_output_pts(source, channels, sample_rate));
+                        let unstretched = self.finish_stretching(&read_samples(), channels);
+                        self.push_samples(unstretched, format, channels, sample_rate, source, out)
+                            .await?;
+                        self.reset_stream();
                         return Ok(());
                     }
                     if self.windows_stale {
                         self.derive_windows(channels, sample_rate);
                     }
                     if self.base_pts.is_none() {
-                        self.base_pts = Some(self.map_pts(frame.timing.pts().unwrap_or(0)));
+                        self.base_pts =
+                            Some(self.next_output_pts(frame.timing, channels, sample_rate));
                     }
-                    let width = format.bytes_per_sample().ok_or(G2gError::CapsMismatch)?;
-                    let input: Vec<f32> = bytes
-                        .chunks_exact(width)
-                        .map(|at| read_sample(at, format))
-                        .collect();
+                    let input = read_samples();
                     let source = frame.timing;
                     let stretched = self.run_strides(&input, channels, false);
                     self.push_samples(stretched, format, channels, sample_rate, source, out)
@@ -494,7 +544,8 @@ impl AsyncElement for ScaleTempo {
                 PipelinePacket::Segment(mut segment) => {
                     self.rate = segment.rate;
                     self.segment_start = segment.start;
-                    self.reset_stream();
+                    self.base_pts = None;
+                    self.emitted_frames = 0;
                     if self.stretching() {
                         segment.applied_rate = segment.rate;
                         segment.rate = 1.0;
@@ -510,7 +561,7 @@ impl AsyncElement for ScaleTempo {
                 }
                 // the runner emits the end itself; this drains what is left.
                 PipelinePacket::Eos => {
-                    if self.stretching() && !self.windows_stale {
+                    if self.base_pts.is_some() && !self.windows_stale {
                         let tail = self.run_strides(&[], channels, true);
                         let source = FrameTiming::default();
                         self.push_samples(tail, format, channels, sample_rate, source, out)

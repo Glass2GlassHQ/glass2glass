@@ -3505,6 +3505,21 @@ counts as played when it starts before the middle of the last one played, becaus
 `@duration` can put a segment up to half its length away from where a later
 SegmentTimeline lists it (`m2850_dash_low_latency_playback`).
 
+`keep-target-latency=true` holds a live presentation at its target latency, which is
+`presentation-delay-ms`, else the `Latency@target` of the `ServiceDescription`, else
+`suggestedPresentationDelay`. The latency is the time from the encoder to the
+presentation deadline on the pipeline clock. The encoder's time comes from the
+`ProducerReferenceTime` that `Latency@referenceId` names, or without one from
+`availabilityStartTime`. Before each segment the source works out the rate that
+removes the difference over that segment, within `PlaybackRate@min` and `@max`, or
+0.96 to 1.04 when the MPD has none, and sends a `Segment` with that rate. Sinks pace video by it,
+and audio needs a `scaletempo` behind its decoder, which stretches across the rate
+change without losing samples. The new `Segment` starts up to one second before its media, because a
+decoder passes it on ahead of the pictures it has not output yet. The rate goes above 1
+only while segments arrive at least 100 ms before they are due, so a target the
+download cannot meet does not stall playback. A seek ends it for the rest of the run
+(`m2960_dash_target_latency`).
+
 A reloaded live MPD whose newest segment starts before the last one played comes
 from an origin that started its timeline over. The source sends a `Flush` and
 starts again at the live edge of the Period now playing.

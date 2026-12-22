@@ -74,8 +74,8 @@ use g2g_core::runtime::{
 use g2g_core::time::ticks_to_ns;
 use g2g_core::{
     g2g_debug, g2g_error, g2g_warn, BusHandle, ByteStreamEncoding, Caps, CapsConstraint, CapsSet,
-    ConfigureOutcome, ElementMetadata, G2gError, OutputSink, PipelinePacket, PropError, PropKind,
-    PropValue, PropertySpec, RunningProperties, Seek, Segment, StreamType,
+    ClockSync, ConfigureOutcome, ElementMetadata, G2gError, OutputSink, PipelinePacket, PropError,
+    PropKind, PropValue, PropertySpec, RunningProperties, Seek, Segment, StreamType,
 };
 
 use crate::abr::BandwidthEstimator;
@@ -84,6 +84,7 @@ use crate::adaptiveseek::{
 };
 use crate::cenc::{new_key_handle, sample_kids, CencKeyHandle};
 use crate::clearkey::{default_kids, LicenseClient};
+use crate::dashcatchup::{LatencyControl, LatencyTarget, UpcomingSegment};
 use crate::dashclock::{local_now_unix, RequestSpan, ServerClock};
 use crate::dashevents::{SegmentPlace, SpliceCue, SpliceEventReader};
 use crate::dashtiles::{
@@ -473,6 +474,8 @@ pub struct DashSrc {
     probed: Option<(Mpd, RequestSpan)>,
     container: Option<ByteStreamEncoding>,
     latency: LatencyReport,
+    keep_target_latency: bool,
+    clock_sync: Option<ClockSync>,
 }
 
 impl DashSrc {
@@ -499,6 +502,8 @@ impl DashSrc {
             probed: None,
             container: None,
             latency: LatencyReport::ZERO,
+            keep_target_latency: false,
+            clock_sync: None,
         };
         source.set_url(url.into());
         source
@@ -615,6 +620,12 @@ impl DashSrc {
     /// clone to scrub.
     pub fn with_seek(mut self, controller: SeekController) -> Self {
         self.seek = Some(controller);
+        self
+    }
+
+    // audio needs a `scaletempo` behind the decoder to play at the changed rate
+    pub fn with_keep_target_latency(mut self) -> Self {
+        self.keep_target_latency = true;
         self
     }
 
@@ -827,6 +838,10 @@ impl SourceLoop for DashSrc {
         Ok(ConfigureOutcome::Accepted)
     }
 
+    fn set_clock_sync(&mut self, sync: ClockSync) {
+        self.clock_sync = Some(sync);
+    }
+
     fn seek_format(&self) -> Option<SeekFormat> {
         Some(SeekFormat::Time)
     }
@@ -909,6 +924,11 @@ impl SourceLoop for DashSrc {
                 // a track that starts late in the first Period keeps its distance from the others
                 origin.get_or_init(|| period_start_ns(first));
             }
+            let mut latency_control = self
+                .clock_sync
+                .clone()
+                .filter(|_| self.keep_target_latency && mpd.dynamic)
+                .map(LatencyControl::new);
             let mut manifest_loaded = tokio::time::Instant::now();
             'manifest: loop {
                 let period = &mpd.periods[period_idx];
@@ -916,6 +936,7 @@ impl SourceLoop for DashSrc {
                 let period_base = period_base_url(&self.url, &mpd, period);
                 let delay_secs = self.presentation_delay_secs(&mpd);
                 let edge = mpd.live_edge(period, delay_secs);
+                let latency_target = LatencyTarget::of(&mpd, period, delay_secs);
                 // `SegmentTemplate` ($Number$/$Time$, SegmentTimeline or @duration),
                 // an explicit `SegmentList`, or a `sidx`-indexed `SegmentBase` all
                 // resolve to one ordered segment list (see `load_rep`). Pick the
@@ -987,6 +1008,7 @@ impl SourceLoop for DashSrc {
                     last_dur_ns = 0;
                     init_emitted = false;
                     positioned = false;
+                    latency_control = None;
                     continue 'manifest;
                 }
 
@@ -1047,6 +1069,8 @@ impl SourceLoop for DashSrc {
                         init_emitted = false;
                         boundary_pending = false;
                         timeline.seek(seek);
+                        // the viewer chose this distance from the live edge
+                        latency_control = None;
                         continue 'manifest;
                     }
 
@@ -1143,6 +1167,29 @@ impl SourceLoop for DashSrc {
                                     skipped_media_ns: init_timeline
                                         .map_or(0, |track| track.media_start_ns()),
                                 };
+                                let upcoming = UpcomingSegment {
+                                    period_start_ns,
+                                    period_time_ns,
+                                    duration_ns: place.duration_ns,
+                                };
+                                if let (Some(control), Some(target)) =
+                                    (&latency_control, latency_target)
+                                {
+                                    if let Some(latency_ns) = control.latency_ns(
+                                        &timeline,
+                                        target,
+                                        upcoming,
+                                        clock.now_unix(),
+                                    ) {
+                                        let rate = control.rate(target, upcoming, latency_ns);
+                                        g2g_debug!(
+                                            self,
+                                            "latency {} ms, playing at {rate:.3}",
+                                            latency_ns / 1_000_000
+                                        );
+                                        timeline.set_rate(rate);
+                                    }
+                                }
                                 let mut cues_ahead_of = |media: &[u8]| {
                                     if !sends_events {
                                         return Vec::new();
@@ -1165,6 +1212,12 @@ impl SourceLoop for DashSrc {
                                     }
                                     cues
                                 };
+                                let pushed_in_chunks = tiles.is_none()
+                                    && self.low_latency
+                                    && !mpeg_ts
+                                    && self.prebuffer_ms == 0
+                                    && seg.byte_range.is_none()
+                                    && !is_file_url(&url);
                                 let download = async {
                                     if let Some(tiles) = &mut tiles {
                                         let base = BaseSegment {
@@ -1192,12 +1245,7 @@ impl SourceLoop for DashSrc {
                                         };
                                         window.admit(media, duration_ns);
                                         Ok(len)
-                                    } else if self.low_latency
-                                        && !mpeg_ts
-                                        && self.prebuffer_ms == 0
-                                        && seg.byte_range.is_none()
-                                        && !is_file_url(&url)
-                                    {
+                                    } else if pushed_in_chunks {
                                         // no bytes yet, so the media time is taken as the Period-relative time past what the edit list skips
                                         let skipped_ns =
                                             init_timeline.map_or(0, |track| track.media_start_ns());
@@ -1280,6 +1328,14 @@ impl SourceLoop for DashSrc {
                                 last_played_file = Some((url.clone(), seg.byte_range));
                                 match fetched {
                                     Ok(len) => {
+                                        if let Some(control) = &mut latency_control {
+                                            let chunked_ns = match pushed_in_chunks {
+                                                true => rep.availability_time_offset_ns(),
+                                                false => 0,
+                                            };
+                                            control
+                                                .segment_arrived(&timeline, upcoming, chunked_ns);
+                                        }
                                         measured = Some((
                                             len,
                                             g2g_core::metrics::monotonic_ns().saturating_sub(t0),
@@ -1499,6 +1555,10 @@ impl SourceLoop for DashSrc {
                 }
                 _ => Err(PropError::Type),
             },
+            KEEP_TARGET_LATENCY => {
+                self.keep_target_latency = value.as_bool().ok_or(PropError::Type)?;
+                Ok(())
+            }
             "skip-hidden-tiles" => match value {
                 PropValue::Bool(v) => {
                     self.skip_hidden_tiles = v;
@@ -1543,6 +1603,7 @@ impl SourceLoop for DashSrc {
             "abr" => Some(PropValue::Bool(self.abr)),
             "prebuffer-ms" => Some(PropValue::Uint(self.prebuffer_ms)),
             "low-latency" => Some(PropValue::Bool(self.low_latency)),
+            KEEP_TARGET_LATENCY => Some(PropValue::Bool(self.keep_target_latency)),
             "skip-hidden-tiles" => Some(PropValue::Bool(self.skip_hidden_tiles)),
             "tile-mode" => Some(PropValue::Str(String::from(self.tile_mode.nick()))),
             "cookies" => Some(PropValue::Str(self.cookies.clone())),
@@ -1561,6 +1622,7 @@ impl SourceLoop for DashSrc {
 
 const CONTENT_TYPE: &str = "content-type";
 const AUDIO_LANGUAGE: &str = "audio-lang";
+const KEEP_TARGET_LATENCY: &str = "keep-target-latency";
 
 static DASHSRC_PROPS: &[PropertySpec] = &[
     PropertySpec::new(
@@ -1607,6 +1669,12 @@ static DASHSRC_PROPS: &[PropertySpec] = &[
         "low-latency",
         PropKind::Bool,
         "consume a CMAF segment chunk by chunk as the packager writes it, MPEG-TS segments arrive whole",
+    )
+    .with_default("false"),
+    PropertySpec::new(
+        KEEP_TARGET_LATENCY,
+        PropKind::Bool,
+        "play a live MPD slightly faster or slower until it is presentation-delay-ms or the MPD's target latency behind the encoder, audio needs a scaletempo",
     )
     .with_default("false"),
     VisibleRegionController::PROPERTY,

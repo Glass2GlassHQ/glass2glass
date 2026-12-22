@@ -907,5 +907,6 @@ pub async fn mpd_from_hls(location: &str) -> Result<Mpd, HlsToMpdError> {
         periods,
         utc_timings: Vec::new(),
         service_latency: None,
+        playback_rates: None,
     })
 }

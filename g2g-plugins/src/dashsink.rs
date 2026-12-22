@@ -1696,6 +1696,7 @@ impl DashSink {
                 .filter(|_| dynamic),
             max_segment_duration_secs: None,
             service_latency: self.service_latency(&periods),
+            playback_rates: None,
             periods,
             utc_timings: self.utc_timing().filter(|_| dynamic).into_iter().collect(),
         })

@@ -255,9 +255,8 @@ libraries installed.
 
 - `v4l2h264enc`, `v4l2vp8enc` and the WebCodecs encoder answer keyframe requests and
   open a keyframe at an SCTE-35 splice time.
-- `dashsrc`: keep to the target latency of a `ServiceDescription` while playing, by
-  changing the playback rate between `PlaybackRate@min` and `@max`, and measure the
-  latency from the `ProducerReferenceTime`.
+- `playbin` and `uridecodebin` on a live MPD: set `keep-target-latency` on their
+  `dashsrc`, with a `scaletempo` behind the audio decoder.
 - `dashsink low-latency`: `scte-35=inband`.
 - `dashsink dynamic=true`: write the MPD before a text track's first cue. `mp4mux`
   sends the track's init segment with its first sample.

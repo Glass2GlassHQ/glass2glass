@@ -366,3 +366,54 @@ async fn ragged_buffer_fails_loud() {
         G2gError::CapsMismatch
     );
 }
+
+#[tokio::test]
+async fn rate_changes_while_playing_lose_no_audio() {
+    const RATES: [f64; 4] = [1.0, 1.04, 0.96, 1.0];
+    const SECTION_SAMPLES: u64 = SAMPLE_RATE as u64;
+    // the largest step between two samples of the tone, with room for the crossfades
+    let largest_step = (1.5 * TONE_AMPLITUDE * core::f64::consts::TAU * TONE_HZ as f64
+        / SAMPLE_RATE as f64) as i32;
+    let mut element = ScaleTempo::new();
+    element.configure_pipeline(&caps()).expect("s16 mono");
+    let mut out = CollectSink::default();
+    let mut base = 0u64;
+    for (section, rate) in RATES.into_iter().enumerate() {
+        let first = section as u64 * SECTION_SAMPLES;
+        let segment = Segment {
+            rate,
+            base,
+            start: pts_of(first),
+            ..Segment::new()
+        };
+        base = segment
+            .to_running_time(pts_of(first + SECTION_SAMPLES))
+            .unwrap();
+        element
+            .process(PipelinePacket::Segment(segment), &mut out)
+            .await
+            .unwrap();
+        for buffer in 0..SECTION_SAMPLES / FRAMES_PER_BUFFER {
+            let at = first + buffer * FRAMES_PER_BUFFER;
+            element
+                .process(
+                    data_packet(pts_of(at), sine_buffer(at, FRAMES_PER_BUFFER)),
+                    &mut out,
+                )
+                .await
+                .unwrap();
+        }
+    }
+    let (stride, _) = stride_and_priming(&element);
+    let expected = base * SAMPLE_RATE as u64 / NS_PER_SECOND;
+    let produced = out.sample_frames();
+    assert!(
+        produced.abs_diff(expected) <= stride,
+        "{produced} samples out, {expected} fill the running time"
+    );
+    let samples = out.samples();
+    for (index, pair) in samples.windows(2).enumerate() {
+        let step = (i32::from(pair[1]) - i32::from(pair[0])).abs();
+        assert!(step <= largest_step, "a jump of {step} at sample {index}");
+    }
+}

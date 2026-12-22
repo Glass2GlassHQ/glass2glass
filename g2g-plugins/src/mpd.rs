@@ -463,6 +463,14 @@ pub struct Mpd {
     pub utc_timings: Vec<UtcTiming>,
     // the Latency of the ServiceDescription
     pub service_latency: Option<ServiceLatency>,
+    pub playback_rates: Option<PlaybackRates>,
+}
+
+// the PlaybackRate of the ServiceDescription, the speeds a player may use to keep to the target latency
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PlaybackRates {
+    pub min: f64,
+    pub max: f64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -867,6 +875,16 @@ impl Representation {
         ticks_to_ns(offset, self.timescale())
     }
 
+    // how long before its end a segment can be requested
+    pub(crate) fn availability_time_offset_ns(&self) -> u64 {
+        let offset_secs = match &self.source {
+            SegmentSource::Template(template) => template.availability_time_offset,
+            SegmentSource::List(list) => list.availability_time_offset,
+            SegmentSource::Base(_) => None,
+        };
+        offset_secs.map_or(0, |secs| (secs * 1e9) as u64)
+    }
+
     /// The init segment, if any: its URL (empty = the `BaseURL` resource) and an
     /// optional byte range. The source loop resolves the URL against the base.
     pub fn init(&self) -> Option<(String, Option<ByteRange>)> {
@@ -1232,7 +1250,22 @@ pub fn parse(xml: &str) -> Result<Mpd, MpdError> {
                         .and_then(|id| id.parse().ok()),
                 })
             }),
+        playback_rates: root
+            .children()
+            .filter(|n| n.has_tag_name("ServiceDescription"))
+            .flat_map(|description| description.children())
+            .filter(|n| n.has_tag_name("PlaybackRate"))
+            .find_map(playback_rates),
     })
+}
+
+fn playback_rates(node: Node) -> Option<PlaybackRates> {
+    let bound = |name: &str| match node.attribute(name) {
+        Some(rate) => rate.parse::<f64>().ok(),
+        None => Some(1.0),
+    };
+    let (min, max) = (bound("min")?, bound("max")?);
+    (min > 0.0 && min <= 1.0 && max >= 1.0 && max.is_finite()).then_some(PlaybackRates { min, max })
 }
 
 fn utc_timings<'a>(parent: Node<'a, 'a>) -> impl Iterator<Item = UtcTiming> + 'a {
@@ -1440,7 +1473,15 @@ pub fn write_mpd(mpd: &Mpd) -> Result<String, MpdError> {
         if let Some(id) = latency.reference_id {
             let _ = write!(out, " referenceId=\"{id}\"");
         }
-        out.push_str("/></ServiceDescription>\n");
+        out.push_str("/>");
+        if let Some(rates) = &mpd.playback_rates {
+            let _ = write!(
+                out,
+                "<PlaybackRate min=\"{}\" max=\"{}\"/>",
+                rates.min, rates.max
+            );
+        }
+        out.push_str("</ServiceDescription>\n");
     }
     for period in &mpd.periods {
         write_period(&mut out, period)?;
@@ -3630,6 +3671,10 @@ mod tests {
             service_latency: Some(ServiceLatency {
                 target_ms: 1500,
                 reference_id: Some(1),
+            }),
+            playback_rates: Some(PlaybackRates {
+                min: 0.96,
+                max: 1.04,
             }),
         };
         let xml = write_mpd(&mpd).unwrap();

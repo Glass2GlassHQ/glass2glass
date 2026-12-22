@@ -20,9 +20,38 @@ pub(crate) struct AdaptiveTimeline {
     shared_origin: Option<SharedOrigin>,
     // a flushing seek taken, its Segment goes out with the first media fetched after it
     seek_to_open: Option<Seek>,
-    // the presentation time at running time 0, set by the first media out and by a seek
-    origin_ns: Option<u64>,
+    // set by the first media out, by a seek and by a rate change
+    pace: Option<Pace>,
+    // the rate the next media opens a Segment at
+    next_rate: Option<f64>,
 }
+
+// running time advances 1 / `rate` as fast as presentation time from here on
+#[derive(Debug, Clone, Copy)]
+struct Pace {
+    presentation_ns: u64,
+    running_ns: u64,
+    rate: f64,
+}
+
+impl Pace {
+    fn from_origin(origin_ns: u64) -> Self {
+        Self {
+            presentation_ns: origin_ns,
+            running_ns: 0,
+            rate: 1.0,
+        }
+    }
+
+    fn running_ns(self, presentation_ns: u64) -> u64 {
+        let since_ns = presentation_ns.saturating_sub(self.presentation_ns);
+        self.running_ns
+            .saturating_add((since_ns as f64 / self.rate) as u64)
+    }
+}
+
+// decoders send on a Segment ahead of the pictures they still have from before it
+const PICTURES_IN_DECODER_NS: u64 = 1_000_000_000;
 
 impl AdaptiveTimeline {
     pub(crate) fn new(shared_origin: Option<SharedOrigin>) -> Self {
@@ -34,11 +63,31 @@ impl AdaptiveTimeline {
 
     pub(crate) fn seek(&mut self, seek: Seek) {
         self.seek_to_open = Some(seek);
+        self.next_rate = None;
+    }
+
+    #[cfg(feature = "dash")]
+    pub(crate) fn set_rate(&mut self, rate: f64) {
+        self.next_rate = self
+            .pace
+            .is_some_and(|pace| pace.rate != rate)
+            .then_some(rate);
+    }
+
+    // None before the first media and after a seek, until its media is out
+    #[cfg(feature = "dash")]
+    pub(crate) fn running_ns(&self, presentation_ns: u64) -> Option<u64> {
+        self.pace
+            .filter(|_| self.seek_to_open.is_none())
+            .map(|pace| pace.running_ns(presentation_ns))
     }
 
     // false for media that plays on in the Segment already sent
     pub(crate) fn opens_segment(&self, discontinuity: bool) -> bool {
-        discontinuity || self.origin_ns.is_none() || self.seek_to_open.is_some()
+        discontinuity
+            || self.pace.is_none()
+            || self.seek_to_open.is_some()
+            || self.next_rate.is_some()
     }
 
     // `earliest_pts_ns` reads the first presented timestamp of the media, which starts at `presentation_start_ns`
@@ -61,7 +110,7 @@ impl AdaptiveTimeline {
                 Some(_) => seek.start,
                 None => position_ns,
             };
-            self.origin_ns = Some(origin_ns);
+            self.pace = Some(Pace::from_origin(origin_ns));
             let landed = seek_segment(&seek, position_ns, presentation_start_ns, media_start_ns);
             let late_ns = (position_ns - origin_ns) as f64 / landed.rate.abs();
             return Some(Segment {
@@ -69,26 +118,44 @@ impl AdaptiveTimeline {
                 ..landed
             });
         }
-        let origin_ns = match (self.origin_ns, &self.shared_origin) {
-            (Some(origin_ns), _) => origin_ns,
+        let pace = match (self.pace, &self.shared_origin) {
+            (Some(pace), _) => pace,
             (None, None) => {
                 // the demuxer opens the stream
-                self.origin_ns = Some(presentation_start_ns);
+                self.pace = Some(Pace::from_origin(presentation_start_ns));
                 return None;
             }
-            (None, Some(shared_origin)) => *self
-                .origin_ns
-                .insert(*shared_origin.get_or_init(|| presentation_start_ns)),
+            (None, Some(shared_origin)) => *self.pace.insert(Pace::from_origin(
+                *shared_origin.get_or_init(|| presentation_start_ns),
+            )),
         };
         let media_start_ns = media_start_ns(source, presentation_start_ns, earliest_pts_ns());
         // media ahead of the origin is decoded and not presented
-        let position_ns = presentation_start_ns.max(origin_ns);
+        let position_ns = presentation_start_ns.max(pace.presentation_ns);
         let start_ns = media_start_ns.saturating_add(position_ns - presentation_start_ns);
+        let base_ns = pace.running_ns(position_ns);
+        let rate = self.next_rate.take().unwrap_or(pace.rate);
+        let rate_changes = rate != pace.rate;
+        if rate_changes {
+            self.pace = Some(Pace {
+                presentation_ns: position_ns,
+                running_ns: base_ns,
+                rate,
+            });
+        }
+        let before_ns = match rate_changes && !discontinuity {
+            true => PICTURES_IN_DECODER_NS
+                .min(start_ns)
+                .min(position_ns)
+                .min((base_ns as f64 * rate) as u64),
+            false => 0,
+        };
         Some(Segment {
-            base: position_ns - origin_ns,
-            start: start_ns,
+            rate,
+            base: base_ns.saturating_sub((before_ns as f64 / rate) as u64),
+            start: start_ns - before_ns,
             position: start_ns,
-            time: stream_time_ns(position_ns),
+            time: stream_time_ns(position_ns - before_ns),
             ..Segment::new()
         })
     }

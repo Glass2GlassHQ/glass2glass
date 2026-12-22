@@ -107,6 +107,7 @@ fn mpd(list: SegmentList) -> Mpd {
         }],
         utc_timings: Vec::new(),
         service_latency: None,
+        playback_rates: None,
     }
 }
 

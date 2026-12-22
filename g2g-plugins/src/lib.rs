@@ -1971,6 +1971,8 @@ pub mod rtmpsrc;
 #[cfg(feature = "dash")]
 pub mod clearkey;
 #[cfg(feature = "dash")]
+mod dashcatchup;
+#[cfg(feature = "dash")]
 mod dashclock;
 #[cfg(feature = "dash")]
 mod dashevents;
