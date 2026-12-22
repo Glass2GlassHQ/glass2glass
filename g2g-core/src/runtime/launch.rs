@@ -3590,14 +3590,11 @@ fn build_graph(
         {
             continue;
         }
-        let wanted: Option<Vec<CapsSet>> = links
+        let wanted: Vec<Option<CapsSet>> = links
             .iter()
             .filter(|(s, _, _, _)| *s == ei)
             .map(|(_, d, _, _)| registry.declared_input_caps(&specs[*d].name))
             .collect();
-        let Some(wanted) = wanted else {
-            continue;
-        };
         demux_select_node[ei] = registry
             .demux_caps_select_hooks()
             .iter()

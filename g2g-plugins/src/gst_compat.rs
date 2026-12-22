@@ -1317,8 +1317,13 @@ mod tests {
             };
             assert_eq!(gst_equivalent(&reg, name), expected, "`{name}`");
         }
-        for name in ["mpg123audiodec", "a52dec", "faad", "avdec_flac"] {
-            let expected = if compiled {
+        for (name, has_fallback) in [
+            ("mpg123audiodec", cfg!(feature = "mpeg-audio-decode")),
+            ("a52dec", false),
+            ("faad", cfg!(feature = "aac-decode")),
+            ("avdec_flac", false),
+        ] {
+            let expected = if compiled || has_fallback {
                 GstEquivalent::Available
             } else {
                 GstEquivalent::Renamed("ffmpegaudiodec")

@@ -1076,12 +1076,13 @@ const FLV_STREAMS: [FlvStream; 17] = [
     FlvStream::Ac3,
 ];
 
-// the first stream a consumer with sink caps `accepted` takes
 #[cfg(feature = "std")]
-pub(crate) fn stream_carrying(accepted: &CapsSet) -> Option<FlvStream> {
-    FLV_STREAMS
-        .into_iter()
-        .find(|&stream| crate::demuxstream::takes(accepted, &FlvDemux::output_caps(stream)))
+pub(crate) fn stream_carrying(
+    accepted: Option<&CapsSet>,
+    pad: g2g_core::runtime::PadKind,
+) -> Option<FlvStream> {
+    let streams = FLV_STREAMS.map(|stream| (stream, FlvDemux::output_caps(stream)));
+    crate::demuxstream::stream_for_pad(streams, accepted, pad)
 }
 
 #[cfg(feature = "std")]

@@ -103,7 +103,9 @@ built at parse time with one port per branch. A file upstream is probed for its
 streams by a `DemuxSelectHook`. A network source has nothing to probe before the
 run, so a `DemuxCapsSelectHook` gets each branch's first element's sink-pad caps
 (`Registry::declared_input_caps`) and picks the stream per port by codec, the
-static form of gst linking a dynamic pad by caps. One branch from a pad that
+static form of gst linking a dynamic pad by caps. A first element that takes any
+caps, like `filesink`, gets the demuxer's first stream of the kind the pad names:
+H.264 for `d.video_0` and AAC for `d.audio_0`. One branch from a pad that
 names a kind (`d.audio_0`) is built the same way, so the pad name picks the
 stream even when the consumer, like `queue`, accepts any caps.
 

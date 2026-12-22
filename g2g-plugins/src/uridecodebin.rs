@@ -2481,7 +2481,7 @@ pub fn flv_decodebin_select(
 #[cfg(feature = "std")]
 pub fn flv_demux_caps_select(
     name: &str,
-    wanted: &[g2g_core::CapsSet],
+    wanted: &[Option<g2g_core::CapsSet>],
     pads: &[PadRequest],
 ) -> Option<Box<dyn DynMultiOutputElement>> {
     use crate::flvdemux::{stream_carrying, FlvDemuxN, FlvPort};
@@ -2497,7 +2497,7 @@ pub fn flv_demux_caps_select(
                 _ => crate::flv::LEGACY_AUDIO_TRACK,
             };
             Some(FlvPort {
-                stream: stream_carrying(accepted)?,
+                stream: stream_carrying(accepted.as_ref(), pad.kind)?,
                 track_id,
                 legacy_audio_layout: None,
             })
@@ -2555,7 +2555,7 @@ pub fn ts_demux_select(
 #[cfg(feature = "std")]
 pub fn ts_demux_caps_select(
     name: &str,
-    wanted: &[g2g_core::CapsSet],
+    wanted: &[Option<g2g_core::CapsSet>],
     pads: &[PadRequest],
 ) -> Option<Box<dyn DynMultiOutputElement>> {
     if name != "tsdemux" {
@@ -2564,7 +2564,7 @@ pub fn ts_demux_caps_select(
     let streams: Option<Vec<_>> = wanted
         .iter()
         .zip(pads)
-        .map(|(accepted, pad)| crate::tsdemux::stream_carrying(accepted, pad.kind))
+        .map(|(accepted, pad)| crate::tsdemux::stream_carrying(accepted.as_ref(), pad.kind))
         .collect();
     Some(Box::new(crate::tsdemux::TsDemuxN::new(streams?)))
 }

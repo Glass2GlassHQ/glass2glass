@@ -6,6 +6,7 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M2901: `d.audio_0` of a `tsdemux` or `flvdemux` behind a network source carries audio when its consumer takes any caps.
 - M2898: `dashsrc` fetches hidden H.265 tiles at their lowest quality.
 - M2897: a source's or a demuxer's properties can be set while the graph runs, `dashsrc visible-region` among them.
 - M2896: `decodebin`, `parsebin`, `uridecodebin` and `playbin` play SAMPLE-AES MPEG-TS and take `decryption-iv`.

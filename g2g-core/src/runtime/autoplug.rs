@@ -1697,10 +1697,11 @@ mod factory {
     ) -> Option<Box<dyn DynMultiOutputElement>>;
 
     // a demux fed by a network source, which has no file to probe: port i carries
-    // the stream `wanted[i]` (its consumer's sink caps) accepts and `pads[i]` names, `None` declines
+    // the stream `wanted[i]` (its consumer's sink caps, `None` for one that takes any)
+    // accepts and `pads[i]` names, a `None` result declines
     pub type DemuxCapsSelectHook = fn(
         name: &str,
-        wanted: &[CapsSet],
+        wanted: &[Option<CapsSet>],
         pads: &[PadRequest],
     ) -> Option<Box<dyn DynMultiOutputElement>>;
 
