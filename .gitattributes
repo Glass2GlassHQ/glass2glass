@@ -2,3 +2,5 @@
 # Windows checkout with core.autocrlf would otherwise give them.
 *.sh text eol=lf
 *.pl text eol=lf
+# git takes a raw picture with no zero byte for text.
+g2g-plugins/tests/fixtures/*.raw binary

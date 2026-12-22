@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: MPL-2.0
 
-//! Still-image parsers (`jpegparse`, `pngparse`): a JPEG / PNG byte stream in
+//! Still-image parsers (`jpegparse`, `pngparse`, `jpeg2000parse`): a byte stream in
 //! (arbitrary chunks from `filesrc`, or one image per buffer from
 //! `multifilesrc`), one whole image per buffer out with the geometry its own
 //! header declares.
@@ -35,16 +35,22 @@ use alloc::vec::Vec;
 use g2g_core::frame::Frame;
 use g2g_core::log::{short_type_name, LogName, LogSource};
 use g2g_core::{
-    g2g_warn, AsyncElement, BitstreamAlignment, Caps, CapsConstraint, CapsSet, ConfigureOutcome,
-    Dim, ElementMetadata, FrameTiming, G2gError, OutputSink, PadTemplate, PadTemplates,
-    PipelinePacket, Rate, VideoCodec,
+    g2g_warn, AsyncElement, BitstreamAlignment, Caps, CapsConstraint, CapsSet, Colorimetry,
+    ConfigureOutcome, Dim, ElementMetadata, FrameTiming, G2gError, OutputSink, PadTemplate,
+    PadTemplates, PipelinePacket, PropError, PropKind, PropValue, PropertySpec, Rate, VideoCodec,
 };
 
 use crate::compositor::frame_period_ns;
+#[cfg(feature = "std")]
+use crate::jpeg2000::{codestream_of, ImageSize, Jp2Header};
 use crate::stillframe::{
     jpeg_frame_length, jpeg_geometry, png_frame_length, png_geometry, FrameLength, ImageAssembler,
     JPEG_SIGNATURE,
 };
+#[cfg(feature = "std")]
+use crate::stillframe::{JP2_SIGNATURE, JPEG_2000_CODESTREAM_SIGNATURE};
+#[cfg(feature = "std")]
+use g2g_core::log::Target;
 
 /// One still-image format's framing and header geometry, the two things the
 /// parser needs and the only thing that differs between `jpegparse` and
@@ -56,14 +62,27 @@ pub trait StillImageFormat: Send {
     const LONG_NAME: &'static str;
     /// Length of the complete image at the start of a buffer.
     const FRAME_LENGTH: FrameLength;
-    /// The bytes every image opens with, for a format whose streams carry
-    /// padding between images that the parser skips. `None` fails the parse on
-    /// any byte outside an image.
-    const SIGNATURE_AFTER_PADDING: Option<&'static [u8]>;
+    /// The bytes an image opens with, for a format whose streams carry padding
+    /// between images that the parser skips. Empty fails the parse on any byte
+    /// outside an image.
+    const SIGNATURES_AFTER_PADDING: &'static [&'static [u8]];
     /// `(width, height)` from one whole image's header.
     fn geometry(image: &[u8]) -> Option<(u32, u32)>;
     // a container can store one interlaced frame as two half-height images, one per field
     const CARRIES_FIELD_PAIRS: bool;
+
+    // the read-only properties that describe the last image, valued by `describe`
+    const DESCRIPTION: &'static [PropertySpec] = &[];
+    fn describe(_image: &[u8]) -> Vec<(&'static str, PropValue)> {
+        Vec::new()
+    }
+    fn colorimetry(_image: &[u8], _upstream: Colorimetry) -> Colorimetry {
+        Colorimetry::UNKNOWN
+    }
+    // the bitstream decoders take, out of the file the image arrived in
+    fn bitstream(image: Vec<u8>) -> Option<Vec<u8>> {
+        Some(image)
+    }
 }
 
 /// JPEG framing: `SOI` to `EOI`, geometry from the frame header (`SOF`).
@@ -75,7 +94,7 @@ impl StillImageFormat for Jpeg {
     const LONG_NAME: &'static str = "JPEG parser";
     const FRAME_LENGTH: FrameLength = jpeg_frame_length;
     // AVI pads each MJPEG chunk with FF bytes, and files carry trailers past EOI.
-    const SIGNATURE_AFTER_PADDING: Option<&'static [u8]> = Some(&JPEG_SIGNATURE);
+    const SIGNATURES_AFTER_PADDING: &'static [&'static [u8]] = &[&JPEG_SIGNATURE];
     // interlaced motion JPEG in AVI
     const CARRIES_FIELD_PAIRS: bool = true;
 
@@ -92,11 +111,84 @@ impl StillImageFormat for Png {
     const CODEC: VideoCodec = VideoCodec::Png;
     const LONG_NAME: &'static str = "PNG parser";
     const FRAME_LENGTH: FrameLength = png_frame_length;
-    const SIGNATURE_AFTER_PADDING: Option<&'static [u8]> = None;
+    const SIGNATURES_AFTER_PADDING: &'static [&'static [u8]] = &[];
     const CARRIES_FIELD_PAIRS: bool = false;
 
     fn geometry(image: &[u8]) -> Option<(u32, u32)> {
         png_geometry(image)
+    }
+}
+
+/// JPEG 2000 framing: a bare codestream, or a JP2 file reduced to its codestream.
+#[cfg(feature = "std")]
+#[derive(Debug)]
+pub struct Jpeg2000;
+
+#[cfg(feature = "std")]
+impl StillImageFormat for Jpeg2000 {
+    const CODEC: VideoCodec = VideoCodec::Jpeg2000;
+    const LONG_NAME: &'static str = "JPEG 2000 parser";
+    const FRAME_LENGTH: FrameLength = crate::jpeg2000::jpeg2000_frame_length;
+    // JP2 files carry metadata boxes past the codestream
+    const SIGNATURES_AFTER_PADDING: &'static [&'static [u8]] =
+        &[&JPEG_2000_CODESTREAM_SIGNATURE, &JP2_SIGNATURE];
+    const CARRIES_FIELD_PAIRS: bool = false;
+    const DESCRIPTION: &'static [PropertySpec] = &[
+        PropertySpec::new(
+            "sampling",
+            PropKind::Str,
+            "component layout of the last picture, as gst's `sampling` caps field names it, or XYZ \
+             for a digital cinema profile; empty before the first picture or for another layout",
+        )
+        .read_only(),
+        PropertySpec::new(
+            "num-components",
+            PropKind::Uint,
+            "components of the last picture",
+        )
+        .read_only(),
+        PropertySpec::new(
+            "bit-depth",
+            PropKind::Uint,
+            "bits per sample of the last picture's deepest component",
+        )
+        .read_only(),
+        PropertySpec::new(
+            "profile",
+            PropKind::Uint,
+            "the last picture's Rsiz field, gst's `profile` caps field",
+        )
+        .read_only(),
+    ];
+
+    fn geometry(image: &[u8]) -> Option<(u32, u32)> {
+        let size = ImageSize::of_codestream(codestream_of(image)?)?;
+        Some((size.width, size.height))
+    }
+
+    fn describe(image: &[u8]) -> Vec<(&'static str, PropValue)> {
+        codestream_of(image)
+            .and_then(ImageSize::of_codestream)
+            .map(|size| size.describe(Jp2Header::of(image).colorimetry))
+            .unwrap_or_default()
+    }
+
+    fn colorimetry(image: &[u8], upstream: Colorimetry) -> Colorimetry {
+        match Jp2Header::of(image).colorimetry {
+            Colorimetry::UNKNOWN => upstream,
+            colorimetry => colorimetry,
+        }
+    }
+
+    fn bitstream(image: Vec<u8>) -> Option<Vec<u8>> {
+        if Jp2Header::of(&image).palette {
+            g2g_warn!(
+                Target::category("Jpeg2000Parse"),
+                "the picture's palette is outside its codestream"
+            );
+            return None;
+        }
+        codestream_of(&image).map(<[u8]>::to_vec)
     }
 }
 
@@ -116,9 +208,11 @@ pub struct StillImageParse<F: StillImageFormat> {
     assembler: ImageAssembler,
     /// The framerate negotiation fixed, which the timestamps step by.
     framerate: Rate,
-    /// The geometry and alignment last emitted, so caps are re-declared only on a
+    /// The geometry, alignment and colorimetry last emitted, so caps are re-declared only on a
     /// real change.
-    declared: Option<(u32, u32, BitstreamAlignment)>,
+    declared: Option<(u32, u32, BitstreamAlignment, Colorimetry)>,
+    upstream_colorimetry: Colorimetry,
+    description: Vec<(&'static str, PropValue)>,
     // the frame height upstream declares, a container header's
     container_height: Option<u32>,
     alignment: BitstreamAlignment,
@@ -139,6 +233,9 @@ pub struct StillImageParse<F: StillImageFormat> {
 pub type JpegParse = StillImageParse<Jpeg>;
 /// `pngparse`: a PNG byte stream framed into whole images.
 pub type PngParse = StillImageParse<Png>;
+/// `jpeg2000parse`: a JPEG 2000 byte stream framed into codestreams.
+#[cfg(feature = "std")]
+pub type Jpeg2000Parse = StillImageParse<Jpeg2000>;
 
 impl<F: StillImageFormat> Default for StillImageParse<F> {
     fn default() -> Self {
@@ -152,6 +249,8 @@ impl<F: StillImageFormat> StillImageParse<F> {
             assembler: ImageAssembler::default(),
             framerate: Rate::Any,
             declared: None,
+            upstream_colorimetry: Colorimetry::UNKNOWN,
+            description: Vec::new(),
             container_height: None,
             alignment: BitstreamAlignment::Unspecified,
             first_field: None,
@@ -178,13 +277,14 @@ impl<F: StillImageFormat> StillImageParse<F> {
         height: Dim,
         framerate: Rate,
         alignment: BitstreamAlignment,
+        colorimetry: Colorimetry,
     ) -> Caps {
         Caps::CompressedVideo {
             codec: F::CODEC,
             width,
             height,
             framerate,
-            colorimetry: g2g_core::Colorimetry::UNKNOWN,
+            colorimetry,
             pixel_aspect: g2g_core::PixelAspect::Any,
             alignment,
         }
@@ -195,10 +295,12 @@ impl<F: StillImageFormat> StillImageParse<F> {
             framerate,
             height,
             alignment,
+            colorimetry,
             ..
         } = caps
         {
             self.framerate = framerate.clone();
+            self.upstream_colorimetry = *colorimetry;
             let new_height = match height {
                 Dim::Fixed(height) => Some(*height),
                 _ => None,
@@ -227,9 +329,12 @@ impl<F: StillImageFormat> StillImageParse<F> {
         out: &mut dyn OutputSink,
     ) -> Result<(), G2gError> {
         let (width, height) = F::geometry(&image).ok_or(G2gError::CapsMismatch)?;
+        self.description = F::describe(&image);
+        let colorimetry = F::colorimetry(&image, self.upstream_colorimetry);
+        let image = F::bitstream(image).ok_or(G2gError::CapsMismatch)?;
         if !self.is_field(height) {
             self.drop_unpaired_field();
-            return self.emit(image, width, height, out).await;
+            return self.emit(image, (width, height), colorimetry, out).await;
         }
         let Some(first_field) = self.first_field.take() else {
             self.first_field = Some(image);
@@ -239,8 +344,13 @@ impl<F: StillImageFormat> StillImageParse<F> {
             return Err(G2gError::CapsMismatch);
         }
         let frame_height = height.checked_mul(2).ok_or(G2gError::CapsMismatch)?;
-        self.emit([first_field, image].concat(), width, frame_height, out)
-            .await
+        self.emit(
+            [first_field, image].concat(),
+            (width, frame_height),
+            colorimetry,
+            out,
+        )
+        .await
     }
 
     fn drop_unpaired_field(&mut self) {
@@ -253,8 +363,8 @@ impl<F: StillImageFormat> StillImageParse<F> {
     async fn emit(
         &mut self,
         access_unit: Vec<u8>,
-        width: u32,
-        height: u32,
+        (width, height): (u32, u32),
+        colorimetry: Colorimetry,
         out: &mut dyn OutputSink,
     ) -> Result<(), G2gError> {
         let alignment = if self.alignment == BitstreamAlignment::FieldPair {
@@ -262,15 +372,17 @@ impl<F: StillImageFormat> StillImageParse<F> {
         } else {
             BitstreamAlignment::Unspecified
         };
-        if self.declared != Some((width, height, alignment)) {
+        let declared = Some((width, height, alignment, colorimetry));
+        if self.declared != declared {
             out.push(PipelinePacket::CapsChanged(Self::stream_caps(
                 Dim::Fixed(width),
                 Dim::Fixed(height),
                 self.framerate.clone(),
                 alignment,
+                colorimetry,
             )))
             .await?;
-            self.declared = Some((width, height, alignment));
+            self.declared = declared;
         }
         if let Some(pts) = self.pending_pts.take() {
             self.base_ns = pts;
@@ -317,6 +429,29 @@ impl<F: StillImageFormat> AsyncElement for StillImageParse<F> {
         )
     }
 
+    fn properties(&self) -> &'static [PropertySpec] {
+        F::DESCRIPTION
+    }
+
+    fn set_property(&mut self, name: &str, _value: PropValue) -> Result<(), PropError> {
+        match F::DESCRIPTION.iter().any(|spec| spec.name == name) {
+            true => Err(PropError::ReadOnly),
+            false => Err(PropError::Unknown),
+        }
+    }
+
+    fn get_property(&self, name: &str) -> Option<PropValue> {
+        let described = self.description.iter().find(|(known, _)| *known == name);
+        if let Some((_, value)) = described {
+            return Some(value.clone());
+        }
+        let spec = F::DESCRIPTION.iter().find(|spec| spec.name == name)?;
+        Some(match spec.kind {
+            PropKind::Str => PropValue::Str(String::new()),
+            _ => PropValue::Uint(0),
+        })
+    }
+
     /// Reads host memory, so it takes system frames only.
     fn input_domains(&self) -> g2g_core::memory::DomainSet {
         g2g_core::memory::DomainSet::only(g2g_core::memory::MemoryDomainKind::System)
@@ -328,6 +463,7 @@ impl<F: StillImageFormat> AsyncElement for StillImageParse<F> {
             Dim::Any,
             Rate::Any,
             BitstreamAlignment::Unspecified,
+            Colorimetry::UNKNOWN,
         ))
     }
 
@@ -368,13 +504,13 @@ impl<F: StillImageFormat> AsyncElement for StillImageParse<F> {
                     if let Some(pts) = frame.timing.pts().filter(|pts| *pts != 0) {
                         self.pending_pts = Some(pts);
                     }
-                    let images = match F::SIGNATURE_AFTER_PADDING {
-                        Some(signature) => self.assembler.push_skipping_padding(
+                    let images = match F::SIGNATURES_AFTER_PADDING {
+                        [] => self.assembler.push(slice, F::FRAME_LENGTH)?,
+                        signatures => self.assembler.push_skipping_padding(
                             slice,
                             F::FRAME_LENGTH,
-                            signature,
+                            signatures,
                         )?,
-                        None => self.assembler.push(slice, F::FRAME_LENGTH)?,
                     };
                     for image in images {
                         self.take_image(image, out).await?;
@@ -382,9 +518,9 @@ impl<F: StillImageFormat> AsyncElement for StillImageParse<F> {
                 }
                 PipelinePacket::Eos => {
                     self.drop_unpaired_field();
-                    let finished = match F::SIGNATURE_AFTER_PADDING {
-                        Some(signature) => self.assembler.finish_skipping_padding(signature),
-                        None => self.assembler.finish(),
+                    let finished = match F::SIGNATURES_AFTER_PADDING {
+                        [] => self.assembler.finish(),
+                        signatures => self.assembler.finish_skipping_padding(signatures),
                     };
                     if let Err(e) = finished {
                         g2g_warn!(self, "stream ends inside an image");
@@ -610,12 +746,14 @@ mod tests {
                     Dim::Fixed(HEIGHT),
                     rate.clone(),
                     BitstreamAlignment::Unspecified,
+                    Colorimetry::UNKNOWN,
                 ),
                 StillImageParse::<Png>::stream_caps(
                     Dim::Fixed(WIDTH / 2),
                     Dim::Fixed(HEIGHT / 2),
                     rate,
                     BitstreamAlignment::Unspecified,
+                    Colorimetry::UNKNOWN,
                 ),
             ]
         );
@@ -683,6 +821,7 @@ mod tests {
                 Dim::Fixed(HEIGHT),
                 Rate::Fixed(FRAMERATE_FPS << 16),
                 BitstreamAlignment::Unspecified,
+                Colorimetry::UNKNOWN,
             )]
         );
     }
@@ -732,6 +871,7 @@ mod tests {
             Dim::Fixed(frame_height),
             Rate::Fixed(FRAMERATE_FPS << 16),
             BitstreamAlignment::Unspecified,
+            Colorimetry::UNKNOWN,
         );
         let mut parser = JpegParse::new();
         parser
@@ -753,6 +893,7 @@ mod tests {
                 Dim::Fixed(frame_height),
                 Rate::Fixed(FRAMERATE_FPS << 16),
                 BitstreamAlignment::Unspecified,
+                Colorimetry::UNKNOWN,
             )]
         );
     }

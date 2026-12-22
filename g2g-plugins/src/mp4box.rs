@@ -150,8 +150,8 @@ pub(crate) const BOX_HEADER_LEN: usize = 8;
 pub(crate) const FULL_BOX_HEADER_LEN: usize = 4;
 
 // a 32-bit size of 1 means a 64-bit size follows the type
-const LARGE_SIZE_MARKER: u32 = 1;
-const LARGE_BOX_HEADER_LEN: usize = 16;
+pub(crate) const LARGE_SIZE_MARKER: u32 = 1;
+pub(crate) const LARGE_BOX_HEADER_LEN: usize = 16;
 
 /// Append the header of a box whose payload is `payload_len` bytes.
 pub(crate) fn put_box_header(out: &mut Vec<u8>, kind: &[u8; 4], payload_len: usize) {

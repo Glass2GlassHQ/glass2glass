@@ -160,6 +160,7 @@ switch device while playing and take `continue-on-error`.
 | `multifilesink` / `multifilesrc` | image sequences (`imagesequencesrc` when it stamps a framerate) |
 | `splitfilesrc` | the parts of a cut recording read as one byte stream |
 | `dataurisrc` | a `data:` URI's payload |
+| `jpeg2000parse` | JPEG 2000 codestreams cut out of a byte stream or a JP2 file |
 | `vobsubsrc` | a DVD subtitle `.idx` / `.sub` sidecar pair |
 | `splitmuxsink` | segmented recording, `muxer=mp4\|matroska\|mpegts` |
 | `splitmuxsrc` | plays a `splitmuxsink` recording's parts as one stream |

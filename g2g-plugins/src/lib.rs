@@ -1171,6 +1171,9 @@ pub mod mp4audiosink;
 pub mod mp4audiosrc;
 #[cfg(feature = "std")]
 mod mp4box;
+// JPEG 2000 codestream and JP2 headers.
+#[cfg(feature = "std")]
+mod jpeg2000;
 // Dolby Vision configuration records and the sample entries and codec strings they set
 #[cfg(feature = "std")]
 mod dolbyvision;

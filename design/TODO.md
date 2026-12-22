@@ -380,8 +380,6 @@ libraries installed.
   - A decoder for JPEG 2000 and HTJ2K, with `lowres` as in `ffmpegdec`, so MXF, DCP
     and IMF pictures play without ffmpeg.
   - A JPEG 2000 encoder (gst `openjpegenc`). The crate has no HTJ2K encoder.
-  - `jpeg2000parse`: size, components, subsampling, bit depth and colorimetry from
-    the codestream header, and the codestream out of a JP2 file.
 - Run `vaav1enc` on a GPU with VA-API AV1 encode (AMD RDNA3, Intel Arc).
 - **MPEG-H:** name the speakers of the CICP target layouts with wide or height
   speakers, which need new `ChannelPosition` variants, and build and test the

@@ -94,7 +94,7 @@ use crate::rawvideoparse::RawVideoParse;
 use crate::record::{RecordSink, ReplaySrc};
 use crate::roundedcorners::RoundedCorners;
 use crate::scenechange::SceneChange;
-use crate::stillparse::{JpegParse, PngParse};
+use crate::stillparse::{Jpeg2000Parse, JpegParse, PngParse};
 use crate::tensorconvert::TensorConvert;
 use crate::textoverlay::TextOverlay;
 use crate::tonegeneratesrc::ToneGenerateSrc;
@@ -297,8 +297,8 @@ use crate::{opusdec::OpusDec, opusenc::OpusEnc};
 /// pictures); FLAC frame-aligns via `flacparse` (a bare `.flac` byte
 /// stream carries no frame lengths), and MPEG audio, AAC and AC-3 frame-align via
 /// `mpegaudioparse` / `aacparse` / `ac3parse` (one self-syncing
-/// frame per packet); other audio decodes directly. JPEG and PNG frame into
-/// whole images via `jpegparse` / `pngparse`, which the still-image
+/// frame per packet); other audio decodes directly. JPEG, PNG and JPEG 2000 frame
+/// into whole images via `jpegparse` / `pngparse` / `jpeg2000parse`, which the still-image
 /// decoders need: they take one complete image per buffer.
 fn decode_parser_provider(input: &Caps) -> Option<&'static str> {
     match input {
@@ -360,6 +360,10 @@ fn decode_parser_provider(input: &Caps) -> Option<&'static str> {
             codec: g2g_core::VideoCodec::Png,
             ..
         } => Some("pngparse"),
+        Caps::CompressedVideo {
+            codec: g2g_core::VideoCodec::Jpeg2000,
+            ..
+        } => Some("jpeg2000parse"),
         _ => None,
     }
 }
@@ -1581,6 +1585,9 @@ pub fn default_registry() -> Registry {
     }));
     reg.register_launch(LaunchFactory::of::<PngParse>("pngparse", || {
         Box::new(PngParse::new())
+    }));
+    reg.register_launch(LaunchFactory::of::<Jpeg2000Parse>("jpeg2000parse", || {
+        Box::new(Jpeg2000Parse::new())
     }));
     // Headerless raw framers (M1086): the file declares nothing, so the shape
     // comes from the properties. Named explicitly, never auto-plugged: a

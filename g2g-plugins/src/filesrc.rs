@@ -567,6 +567,9 @@ pub(crate) fn caps_from_extension(path: &std::path::Path) -> Option<Caps> {
         "jpg" | "jpeg" => return Some(crate::typefind::elementary_video_caps(VideoCodec::Mjpeg)),
         "png" => return Some(crate::typefind::elementary_video_caps(VideoCodec::Png)),
         "webp" => return Some(crate::typefind::elementary_video_caps(VideoCodec::WebP)),
+        "jp2" | "jph" | "j2k" | "j2c" | "jpc" | "jhc" => {
+            return Some(crate::typefind::elementary_video_caps(VideoCodec::Jpeg2000))
+        }
         "dpx" => return Some(crate::typefind::elementary_video_caps(VideoCodec::Dpx)),
         "tif" | "tiff" => return Some(crate::typefind::elementary_video_caps(VideoCodec::Tiff)),
         "exr" => return Some(crate::typefind::elementary_video_caps(VideoCodec::Exr)),

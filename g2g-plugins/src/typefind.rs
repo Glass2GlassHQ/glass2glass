@@ -46,6 +46,7 @@ use crate::h266parse::H266Codec;
 use crate::id3::ID3V2_HEADER_LEN;
 use crate::mpegts::{sniff_packet_stride, SYNC_BYTE, TS_PACKET_LEN};
 use crate::nalparse::NalCodec;
+use crate::stillframe::{JP2_SIGNATURE, JPEG_2000_CODESTREAM_SIGNATURE};
 
 /// MPEG-TS packet stride; the sync byte recurs at this interval.
 /// EBML magic (Matroska / WebM): the leading bytes of the EBML header element.
@@ -361,6 +362,9 @@ fn sniff_still_image(header: &[u8]) -> Option<VideoCodec> {
     }
     if header.starts_with(&JPEG_MAGIC) {
         return Some(VideoCodec::Mjpeg);
+    }
+    if header.starts_with(&JP2_SIGNATURE) || header.starts_with(&JPEG_2000_CODESTREAM_SIGNATURE) {
+        return Some(VideoCodec::Jpeg2000);
     }
     if riff_form(header) == Some(WEBP_MAGIC) {
         return Some(VideoCodec::WebP);

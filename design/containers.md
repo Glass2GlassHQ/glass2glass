@@ -3572,6 +3572,18 @@ lossless PNG per frame, `compression-level` as zlib's 0 to 9. There is no WebP
 encoder, because the only pure-Rust one does VP8L lossless alone, with none of
 `webpenc`'s quality, speed or preset knobs.
 
+`jpeg2000parse` is the same element over a third format. It takes bare JPEG 2000
+codestreams and JP2 files and emits one codestream per buffer. A codestream's
+length comes from its tile-part headers, and a tile-part with no length runs to the
+end-of-codestream marker. Boxes behind a JP2 file's codestream are skipped. The
+picture size comes from the SIZ segment, and the caps colorimetry from the JP2 `colr`
+box when it names sRGB, greyscale or sYCC. A bare codestream states no colour, so it
+keeps the upstream colorimetry. The caps have no field for the component layout, so
+the read-only properties `sampling`, `num-components`, `bit-depth` and `profile`
+give it for the last picture. A picture with over four components or over 65535
+tiles is dropped, and a JP2 file with a palette fails, since the palette is outside
+the codestream.
+
 PNM (`pnmenc` and `pnmdec`, `VideoCodec::Pnm`) is the same still-image shape with
 no extra crate: a Netpbm PBM, PGM or PPM, `P1` to `P6`. `pnmenc ascii=` writes
 ASCII P3 instead of binary P6. Decode always emits packed RGB8, with PGM and PBM

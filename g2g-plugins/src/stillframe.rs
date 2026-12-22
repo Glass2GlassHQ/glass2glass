@@ -61,13 +61,13 @@ impl ImageAssembler {
     }
 
     /// [`Self::push`] for a format whose streams carry padding between images:
-    /// bytes before the next `signature` are dropped instead of failing the
+    /// bytes before the next signature are dropped instead of failing the
     /// parse, and so is an image that turns out broken.
     pub(crate) fn push_skipping_padding(
         &mut self,
         bytes: &[u8],
         frame_length: FrameLength,
-        signature: &[u8],
+        signatures: &[&[u8]],
     ) -> Result<Vec<Vec<u8>>, G2gError> {
         if self.pending.len().saturating_add(bytes.len()) > MAX_ENCODED_BYTES {
             return Err(G2gError::CapsMismatch);
@@ -76,7 +76,7 @@ impl ImageAssembler {
 
         let mut images = Vec::new();
         loop {
-            self.drop_padding(signature);
+            self.drop_padding(signatures);
             match frame_length(&self.pending) {
                 Ok(None) => break,
                 Ok(Some(length)) => {
@@ -93,29 +93,26 @@ impl ImageAssembler {
         Ok(images)
     }
 
-    /// End of stream for [`Self::push_skipping_padding`]: a tail shorter than
-    /// `signature` is padding, anything longer is an image that never completed.
-    pub(crate) fn finish_skipping_padding(&mut self, signature: &[u8]) -> Result<(), G2gError> {
-        if self.pending.len() < signature.len() {
+    /// End of stream for [`Self::push_skipping_padding`]: a tail that opens with
+    /// no signature is padding, anything else is an image that never completed.
+    pub(crate) fn finish_skipping_padding(&mut self, signatures: &[&[u8]]) -> Result<(), G2gError> {
+        if !signatures.iter().any(|s| self.pending.starts_with(s)) {
             self.pending = Vec::new();
         }
         self.finish()
     }
 
-    /// Drop everything before the first `signature`, keeping a tail that could be
-    /// the start of one split across buffers.
-    fn drop_padding(&mut self, signature: &[u8]) {
-        let start = self
-            .pending
-            .windows(signature.len())
-            .position(|window| window == signature)
-            .unwrap_or_else(|| {
-                let split_tail = (1..signature.len())
-                    .rev()
-                    .find(|kept| self.pending.ends_with(&signature[..*kept]))
-                    .unwrap_or(0);
-                self.pending.len() - split_tail
-            });
+    /// Drop everything before the first of `signatures`, keeping a tail that
+    /// could be the start of one split across buffers.
+    fn drop_padding(&mut self, signatures: &[&[u8]]) {
+        let opens_image = |tail: &[u8]| {
+            signatures
+                .iter()
+                .any(|signature| tail.starts_with(signature) || signature.starts_with(tail))
+        };
+        let start = (0..self.pending.len())
+            .find(|start| opens_image(&self.pending[*start..]))
+            .unwrap_or(self.pending.len());
         self.pending.drain(..start);
     }
 
@@ -134,6 +131,12 @@ impl ImageAssembler {
         self.pending = Vec::new();
     }
 }
+
+// the SOC marker and the SIZ marker that always follows it
+pub(crate) const JPEG_2000_CODESTREAM_SIGNATURE: [u8; 4] = [0xFF, 0x4F, 0xFF, 0x51];
+// the whole signature box
+pub(crate) const JP2_SIGNATURE: [u8; 12] =
+    [0, 0, 0, 12, b'j', b'P', b' ', b' ', 0x0D, 0x0A, 0x87, 0x0A];
 
 /// The 8 bytes every PNG opens with.
 pub(crate) const PNG_SIGNATURE: [u8; 8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
@@ -828,7 +831,7 @@ mod tests {
             let mut stream = broken.to_vec();
             stream.extend_from_slice(&good);
             let images = ImageAssembler::default()
-                .push_skipping_padding(&stream, jpeg_frame_length, &JPEG_SIGNATURE)
+                .push_skipping_padding(&stream, jpeg_frame_length, &[&JPEG_SIGNATURE])
                 .expect("a broken image is dropped, not fatal");
             assert_eq!(images, vec![good.clone()]);
         }
