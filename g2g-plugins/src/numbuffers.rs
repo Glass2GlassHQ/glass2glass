@@ -50,6 +50,7 @@ pub async fn finished_at_zero_limit(
 /// since a branch left without one never finishes.
 #[cfg(any(
     feature = "moqt",
+    feature = "route",
     feature = "rtsp",
     feature = "rtsp-server",
     feature = "webrtc",

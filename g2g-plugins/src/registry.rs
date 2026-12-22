@@ -4436,6 +4436,12 @@ fn register_feature_gated(reg: &mut Registry) {
         },
         || Box::new(crate::routesrc::RouteSrc::default()),
     ));
+    // `routesrc name=r  r.video_0 ! h264parse ! ...  r.audio_0 ! aacparse ! ...`
+    #[cfg(feature = "route")]
+    reg.register_fanout_src(g2g_core::runtime::FanoutSrcFactory::new(
+        "routesrc",
+        |_outputs| Box::new(crate::routesrc::RouteSrcN::default()),
+    ));
     #[cfg(feature = "rtmp")]
     reg.register_source(SourceFactory::new(
         "rtmpsrc",

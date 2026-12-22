@@ -295,8 +295,8 @@ libraries installed.
 - ROUTE: ATSC 3.0 service discovery (the SLT on 224.0.23.60), DVB-MABR (FLUTE
   with an FDT), low-latency chunked objects sent before their length is known,
   and FEC repair packets.
-- `routesrc` streams one representation: play a received session's audio and
-  video together, for example by handing its MPD and segments to `dashsrc`.
+- `routesrc` with a video and an audio pad plays the first representation of each:
+  choose one by ID, and follow an init segment that changes mid-session.
 - `hlsmultivariantsink` `VIDEO-RANGE=HLG` for a backward compatible HLG stream,
   whose SPS says BT.2020 and only its alternative transfer characteristics SEI
   says HLG.

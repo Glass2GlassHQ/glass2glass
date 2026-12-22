@@ -2082,7 +2082,7 @@ file, named by a TSI (transport session) and a TOI (object). GStreamer has no
 ROUTE elements, so the reference peer is GPAC's `routeout` and `routein`. g2g
 carries a DASH session over it: `dashsink route-address` sends the files it
 writes, and `routesrc` streams one representation of a received session for
-`fmp4demux`. Both are behind the `route` feature. ATSC 3.0 service discovery
+`fmp4demux`, or plays its video and audio from two pads. Both are behind the `route` feature. ATSC 3.0 service discovery
 (the SLT on 224.0.23.60), DVB-MABR (FLUTE with an FDT), FEC repair packets and
 HTTP repair are not built.
 
@@ -2127,9 +2127,23 @@ group, is skipped. `routesrc` streams the `representation` it is given, or the
 first video one, pushing the init segment when its bytes change and segments in
 rising TOI order. The socket is bound at configure.
 
+With more than one linked pad, or one that takes audio (`routesrc name=r
+r.video_0 ! h264parse ... r.audio_0 ! aacparse ...`), the parser builds
+`RouteSrcN` under the same name. It receives until the S-TSID lists a
+representation of each content type in `streams` and their init segments have
+arrived, so the pads are negotiated with the real codecs. `fmp4merge.rs` joins
+those init segments into one `moov`, renumbering the tracks because DASH init
+segments all use track 1, and the segments' `tfhd` boxes to match, and one
+`Mp4DemuxN` demuxes the result, which puts both streams on one timeline.
+
+Both forms keep reading the socket while downstream is busy. Files or frames wait
+in a queue per pad, up to 256 MiB, so a branch that plays in real time holds up
+neither the socket nor the other branch.
+
 GPAC's `routeout` capture in `tests/fixtures/route_gpac.pcap` (gzipped
 signalling, `tools/route-fixture.sh`) replays into `routesrc`, and its four
-segments demux to all 100 frames (`m2807_routesrc`). A `dashsink` session
+segments demux to all 100 frames (`m2807_routesrc`). A second capture with video
+and audio plays from both pads on one timeline (`m2874_route_av`). A `dashsink` session
 replayed into `routein odir=` is written out byte for byte, and ffprobe counts
 every frame through the MPD it receives. `routesrc` receives the files
 `dashsink` writes, by representation (`m2808_dashsink_route`).
