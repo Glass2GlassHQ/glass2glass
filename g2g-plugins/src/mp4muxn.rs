@@ -799,6 +799,10 @@ impl Mp4MuxN {
                 ..
             } => SubsampleRule::Av1(Box::default()),
             PadKind::Video {
+                codec: VideoCodec::Vp8,
+                ..
+            } => SubsampleRule::Vp8,
+            PadKind::Video {
                 codec: VideoCodec::Vp9,
                 ..
             } => SubsampleRule::Vp9(Default::default()),
@@ -808,7 +812,7 @@ impl Mp4MuxN {
             } => SubsampleRule::WholeSample,
             _ => {
                 return Err(refuse(
-                    "encryption covers H.264, H.265, AV1, VP9, AAC, Opus and AC-3 only",
+                    "encryption covers H.264, H.265, AV1, VP8, VP9, AAC, Opus and AC-3 only",
                 ))
             }
         };

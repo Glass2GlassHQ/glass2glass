@@ -340,6 +340,7 @@ pub struct Av1SeqHeaderDetail {
     pub reduced_still_picture_header: bool,
     pub timing_info_present_flag: bool,
     pub decoder_model_info_present_flag: bool,
+    pub decoder_model: Option<Av1DecoderModel>,
     pub initial_display_delay_present_flag: bool,
     pub operating_points_cnt_minus_1: u8,
     // the layers a decoder decodes by default, 0 for a stream without layers
@@ -354,6 +355,19 @@ pub struct Av1SeqHeaderDetail {
     pub color_range: bool,
     pub separate_uv_delta_q: bool,
     pub film_grain_params_present: bool,
+}
+
+// spec 5.5.5: operating_points_cnt_minus_1 is 5 bits
+const AV1_MAX_OPERATING_POINTS: usize = 32;
+
+// the decoder model fields that size the times in each frame header (spec 5.9.2)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Av1DecoderModel {
+    // None with equal_picture_interval, when frame headers carry no presentation time
+    pub frame_presentation_time_length: Option<u8>,
+    pub buffer_removal_time_length: u8,
+    // operating_point_idc of the operating points that have a decoder model
+    pub modelled_operating_points: [Option<u16>; AV1_MAX_OPERATING_POINTS],
 }
 
 /// The flag block between the geometry and `color_config` (spec 5.5.1).
@@ -470,11 +484,26 @@ pub(crate) struct Obu<'a> {
     pub payload: &'a [u8],
 }
 
-#[cfg_attr(not(feature = "vulkan-video"), allow(dead_code))]
+#[cfg_attr(
+    not(any(feature = "vulkan-video", feature = "mp4-cenc")),
+    allow(dead_code)
+)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ObuExtension {
     pub temporal_id: u8,
     pub spatial_id: u8,
+}
+
+#[cfg_attr(
+    not(any(feature = "vulkan-video", feature = "mp4-cenc")),
+    allow(dead_code)
+)]
+impl ObuExtension {
+    pub(crate) fn in_operating_point(self, operating_point_idc: u16) -> bool {
+        let in_temporal_layer = (operating_point_idc >> self.temporal_id) & 1 == 1;
+        let in_spatial_layer = (operating_point_idc >> (self.spatial_id + 8)) & 1 == 1;
+        operating_point_idc == 0 || (in_temporal_layer && in_spatial_layer)
+    }
 }
 
 #[cfg_attr(not(feature = "vulkan-video"), allow(dead_code))]
@@ -486,12 +515,7 @@ impl Obu<'_> {
         };
         let applies_to_every_layer =
             matches!(self.obu_type, OBU_SEQUENCE_HEADER | OBU_TEMPORAL_DELIMITER);
-        if operating_point_idc == 0 || applies_to_every_layer {
-            return true;
-        }
-        let in_temporal_layer = (operating_point_idc >> extension.temporal_id) & 1 == 1;
-        let in_spatial_layer = (operating_point_idc >> (extension.spatial_id + 8)) & 1 == 1;
-        in_temporal_layer && in_spatial_layer
+        applies_to_every_layer || extension.in_operating_point(operating_point_idc)
     }
 }
 
@@ -510,7 +534,7 @@ pub(crate) fn obus(data: &[u8]) -> Vec<Obu<'_>> {
 }
 
 // `start` is an OBU `obu_ranges` accepted, so its extension byte is present
-fn obu_extension(data: &[u8], start: usize) -> Option<ObuExtension> {
+pub(crate) fn obu_extension(data: &[u8], start: usize) -> Option<ObuExtension> {
     let has_extension = (data[start] >> 2) & 1 == 1;
     has_extension.then(|| {
         let extension = data[start + 1];
@@ -1032,7 +1056,7 @@ fn parse_sequence_header_at(payload: &[u8], strict: bool) -> Option<Av1SeqHeader
     let mut level = 0u8;
     let mut tier = 0u8;
     let mut timing_info_present = 0u32;
-    let mut decoder_model_info_present = 0u32;
+    let mut decoder_model = None;
     let mut initial_display_delay_present = 0u32;
     let mut operating_points_cnt_minus_1 = 0u32;
     let mut operating_point_idc0 = 0u16;
@@ -1045,8 +1069,8 @@ fn parse_sequence_header_at(payload: &[u8], strict: bool) -> Option<Av1SeqHeader
         if timing_info_present == 1 {
             let num_units_in_display_tick = br.read_bits(32)?;
             let time_scale = br.read_bits(32)?;
-            // equal_picture_interval
-            if br.read_bit()? == 1 {
+            let equal_picture_interval = br.read_bit()? == 1;
+            if equal_picture_interval {
                 let num_ticks_per_picture_minus_1 = read_uvlc(&mut br)?;
                 framerate_q16 = num_ticks_per_picture_minus_1
                     .checked_add(1)
@@ -1058,12 +1082,18 @@ fn parse_sequence_header_at(payload: &[u8], strict: bool) -> Option<Av1SeqHeader
                     })
                     .filter(|&q16| q16 > 0);
             }
-            decoder_model_info_present = br.read_bit()?;
-            if decoder_model_info_present == 1 {
+            let decoder_model_info_present = br.read_bit()? == 1;
+            if decoder_model_info_present {
                 buffer_delay_length = br.read_bits(5)? + 1; // buffer_delay_length_minus_1
                 br.read_bits(32)?; // num_units_in_decoding_tick
-                br.read_bits(5)?; // buffer_removal_time_length_minus_1
-                br.read_bits(5)?; // frame_presentation_time_length_minus_1
+                let buffer_removal_time_length = br.read_bits(5)? as u8 + 1;
+                let frame_presentation_time_length = br.read_bits(5)? as u8 + 1;
+                decoder_model = Some(Av1DecoderModel {
+                    frame_presentation_time_length: (!equal_picture_interval)
+                        .then_some(frame_presentation_time_length),
+                    buffer_removal_time_length,
+                    modelled_operating_points: [None; AV1_MAX_OPERATING_POINTS],
+                });
             }
         }
         initial_display_delay_present = br.read_bit()?;
@@ -1082,11 +1112,15 @@ fn parse_sequence_header_at(payload: &[u8], strict: bool) -> Option<Av1SeqHeader
                 level = seq_level_idx as u8;
                 tier = seq_tier as u8;
             }
-            if decoder_model_info_present == 1 && br.read_bit()? == 1 {
-                // operating_parameters_info(i): two f(n) delays + a flag.
-                br.read_bits(buffer_delay_length)?; // decoder_buffer_delay
-                br.read_bits(buffer_delay_length)?; // encoder_buffer_delay
-                br.read_bit()?; // low_delay_mode_flag
+            if let Some(model) = &mut decoder_model {
+                let decoder_model_present_for_this_op = br.read_bit()? == 1;
+                if decoder_model_present_for_this_op {
+                    model.modelled_operating_points[i as usize] = Some(operating_point_idc);
+                    // operating_parameters_info(i): two f(n) delays + a flag.
+                    br.read_bits(buffer_delay_length)?; // decoder_buffer_delay
+                    br.read_bits(buffer_delay_length)?; // encoder_buffer_delay
+                    br.read_bit()?; // low_delay_mode_flag
+                }
             }
             if initial_display_delay_present == 1 && br.read_bit()? == 1 {
                 br.read_bits(4)?; // initial_display_delay_minus_1[i]
@@ -1142,7 +1176,8 @@ fn parse_sequence_header_at(payload: &[u8], strict: bool) -> Option<Av1SeqHeader
         still_picture,
         reduced_still_picture_header: reduced_still_picture_header == 1,
         timing_info_present_flag: timing_info_present == 1,
-        decoder_model_info_present_flag: decoder_model_info_present == 1,
+        decoder_model_info_present_flag: decoder_model.is_some(),
+        decoder_model,
         initial_display_delay_present_flag: initial_display_delay_present == 1,
         operating_points_cnt_minus_1: operating_points_cnt_minus_1 as u8,
         operating_point_idc0,
@@ -2106,6 +2141,7 @@ mod tests {
                 reduced_still_picture_header: false,
                 timing_info_present_flag: false,
                 decoder_model_info_present_flag: false,
+                decoder_model: None,
                 initial_display_delay_present_flag: false,
                 operating_points_cnt_minus_1: 0,
                 operating_point_idc0: 0,
@@ -2396,7 +2432,8 @@ mod tests {
         let buffer_delay_length_minus_1 = 9;
         w.write_bits(buffer_delay_length_minus_1, 5);
         w.write_bits(1001, 32); // num_units_in_decoding_tick
-        w.write_bits(0, 5); // buffer_removal_time_length_minus_1
+        let buffer_removal_time_length_minus_1 = 6;
+        w.write_bits(buffer_removal_time_length_minus_1, 5);
         w.write_bits(0, 5); // frame_presentation_time_length_minus_1
         w.write_bit(1); // initial_display_delay_present_flag
         w.write_bits(1, 5); // operating_points_cnt_minus_1
@@ -2431,6 +2468,14 @@ mod tests {
         expected_detail.operating_point_idc0 = first_layers as u16;
         expected_detail.timing_info_present_flag = true;
         expected_detail.decoder_model_info_present_flag = true;
+        let mut modelled_operating_points = [None; AV1_MAX_OPERATING_POINTS];
+        modelled_operating_points[..2]
+            .copy_from_slice(&[Some(first_layers as u16), Some(second_layers as u16)]);
+        expected_detail.decoder_model = Some(Av1DecoderModel {
+            frame_presentation_time_length: None,
+            buffer_removal_time_length: buffer_removal_time_length_minus_1 as u8 + 1,
+            modelled_operating_points,
+        });
         expected_detail.initial_display_delay_present_flag = true;
         expected_detail.operating_points_cnt_minus_1 = 1;
         assert_eq!(parse_written(w), expected);

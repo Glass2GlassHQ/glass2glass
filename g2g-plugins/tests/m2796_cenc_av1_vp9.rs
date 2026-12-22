@@ -269,7 +269,6 @@ async fn codecs_without_a_subsample_rule_fail_configure() {
         channel_layout: g2g_core::ChannelLayout::UNSPECIFIED,
     };
     for caps in [
-        video_caps(VideoCodec::Vp8, 64, 48),
         video_caps(VideoCodec::Av2, 64, 48),
         video_caps(VideoCodec::Mpeg4Part2, 64, 48),
         audio(AudioFormat::Mp3),

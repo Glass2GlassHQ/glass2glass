@@ -1283,6 +1283,7 @@ fn encrypted_video_codec(encv: &[u8], frma: &[u8]) -> Result<(VideoCodec, Vec<Ve
             (VideoCodec::H265, parse_hvcc(hvcc)?.parameter_sets)
         }
         Some(b"av01") => (VideoCodec::Av1, parse_av1c_config(encv)?),
+        Some(b"vp08") => (VideoCodec::Vp8, Vec::new()),
         Some(b"vp09") => (VideoCodec::Vp9, Vec::new()),
         _ => return Err(G2gError::CapsMismatch),
     })

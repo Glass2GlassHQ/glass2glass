@@ -199,6 +199,21 @@ pub(crate) fn is_keyframe(packet: &[u8]) -> bool {
     parse_keyframe(packet).is_some()
 }
 
+// RFC 6386 9.1: the frame tag, plus a key frame's start code and size words
+#[cfg(feature = "mp4-cenc")]
+pub(crate) fn uncompressed_chunk_len(frame: &[u8]) -> Option<usize> {
+    const FRAME_TAG_LEN: usize = 3;
+    const KEY_FRAME_CHUNK_LEN: usize = 10;
+    let is_key_frame = frame.first()? & 1 == 0;
+    let chunk_len = if is_key_frame {
+        parse_keyframe(frame)?;
+        KEY_FRAME_CHUNK_LEN
+    } else {
+        FRAME_TAG_LEN
+    };
+    (frame.len() >= chunk_len).then_some(chunk_len)
+}
+
 /// Decode a VP8 key-frame header. `None` when the packet is too short, is an
 /// interframe (no dimensions), lacks the start code, or codes a zero dimension.
 pub(crate) fn parse_keyframe(packet: &[u8]) -> Option<Vp8KeyFrame> {

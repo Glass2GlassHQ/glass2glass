@@ -188,8 +188,8 @@ async fn bad_encryption_settings_fail_configure() {
     ] {
         assert!(mux.configure_pipeline(0, video_caps).is_err(), "{name}");
     }
-    let vp8 = Caps::CompressedVideo {
-        codec: VideoCodec::Vp8,
+    let av2 = Caps::CompressedVideo {
+        codec: VideoCodec::Av2,
         width: Dim::Fixed(64),
         height: Dim::Fixed(48),
         framerate: Rate::Fixed(25 << 16),
@@ -198,7 +198,7 @@ async fn bad_encryption_settings_fail_configure() {
         alignment: g2g_core::BitstreamAlignment::Unspecified,
     };
     assert!(encrypting_mux(1, "cenc")
-        .configure_pipeline(0, &vp8)
+        .configure_pipeline(0, &av2)
         .is_err());
 
     let mut mux = Mp4MuxN::new(1);

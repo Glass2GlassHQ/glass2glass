@@ -1192,6 +1192,7 @@ pub(crate) struct ProtectedTrack {
 pub(crate) enum SubsampleRule {
     Nal(SliceParameterSets),
     Av1(alloc::boxed::Box<Av1References>),
+    Vp8,
     Vp9(crate::vp9parse::Vp9ReferenceSizes),
     WholeSample,
 }
@@ -1216,9 +1217,10 @@ struct Av1PendingFrame<'s> {
 impl Av1References {
     // AV1-ISOBMFF 4: every decode_tile() is protected, every header and non-tile OBU stays clear
     fn tile_ranges(&mut self, sample: &[u8]) -> Result<Vec<(usize, usize)>, G2gError> {
-        use crate::av1frameheader::{parse_av1_frame_header, parse_av1_sequence_header};
+        use crate::av1frameheader::{parse_av1_layer_frame_header, parse_av1_sequence_header};
         use crate::av1parse::{
-            obu_ranges, OBU_FRAME, OBU_FRAME_HEADER, OBU_SEQUENCE_HEADER, OBU_TILE_GROUP,
+            obu_extension, obu_ranges, OBU_FRAME, OBU_FRAME_HEADER, OBU_SEQUENCE_HEADER,
+            OBU_TILE_GROUP,
         };
         let malformed = || G2gError::CapsMismatch;
         let mut tiles = Vec::new();
@@ -1241,8 +1243,13 @@ impl Av1References {
                     }
                     self.finish_frame(frame.take(), &mut tiles)?;
                     let sequence_header = self.sequence_header.as_ref().ok_or_else(malformed)?;
-                    let header = parse_av1_frame_header(payload, sequence_header, &self.frames)
-                        .ok_or_else(malformed)?;
+                    let header = parse_av1_layer_frame_header(
+                        payload,
+                        obu_extension(sample, obu.start),
+                        sequence_header,
+                        &self.frames,
+                    )
+                    .ok_or_else(malformed)?;
                     if header.show_existing_frame {
                         self.frames
                             .show_existing(usize::from(header.frame_to_show_map_idx));
@@ -1497,6 +1504,11 @@ impl SubsampleRule {
             }
             SubsampleRule::Av1(references) => (references.tile_ranges(sample)?, cenc_aligns),
             // the VP binding block-aligns each frame under every scheme
+            SubsampleRule::Vp8 => {
+                let header_len = crate::vp8parse::uncompressed_chunk_len(sample)
+                    .ok_or(G2gError::CapsMismatch)?;
+                (Vec::from([(header_len, sample.len() - header_len)]), true)
+            }
             SubsampleRule::Vp9(reference_sizes) => {
                 (vp9_frame_ranges(sample, reference_sizes)?, true)
             }

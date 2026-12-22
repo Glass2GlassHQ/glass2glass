@@ -3,7 +3,9 @@
 // SPDX-License-Identifier: MPL-2.0
 
 use crate::annexb::BitReader;
-use crate::av1parse::{SELECT_INTEGER_MV, SELECT_SCREEN_CONTENT_TOOLS};
+use crate::av1parse::{
+    Av1DecoderModel, ObuExtension, SELECT_INTEGER_MV, SELECT_SCREEN_CONTENT_TOOLS,
+};
 
 // AV1 frame types (spec 6.8.2). KEY is the one the header parse emits directly;
 // INTER / INTRA_ONLY / SWITCH are read as raw f(2) values.
@@ -37,6 +39,7 @@ pub struct Av1SequenceHeader {
     pub reduced_still_picture_header: bool,
     pub timing_info_present_flag: bool,
     pub decoder_model_info_present_flag: bool,
+    pub decoder_model: Option<Av1DecoderModel>,
     pub initial_display_delay_present_flag: bool,
     pub operating_points_cnt_minus_1: u8,
     pub operating_point_idc0: u16,
@@ -101,6 +104,7 @@ pub fn parse_av1_sequence_header(payload: &[u8]) -> Option<Av1SequenceHeader> {
         reduced_still_picture_header: detail.reduced_still_picture_header,
         timing_info_present_flag: detail.timing_info_present_flag,
         decoder_model_info_present_flag: detail.decoder_model_info_present_flag,
+        decoder_model: detail.decoder_model,
         initial_display_delay_present_flag: detail.initial_display_delay_present_flag,
         operating_points_cnt_minus_1: detail.operating_points_cnt_minus_1,
         operating_point_idc0: detail.operating_point_idc0,
@@ -1294,12 +1298,40 @@ pub fn parse_av1_frame_header(
     seq: &Av1SequenceHeader,
     refs: &Av1RefFrames,
 ) -> Option<Av1FrameHeader> {
-    // The fixture path targets streams without a decoder model or frame ids;
-    // reject those rather than mis-parse them.
-    if seq.decoder_model_info_present_flag || seq.frame_id_numbers_present_flag {
+    let layers_have_decoder_models = seq.decoder_model.is_some_and(|model| {
+        model
+            .modelled_operating_points
+            .iter()
+            .flatten()
+            .any(|&operating_point_idc| operating_point_idc != 0)
+    });
+    // the payload alone does not name its layer, which decides how many removal times it codes
+    if layers_have_decoder_models {
         return None;
     }
+    parse_av1_layer_frame_header(payload, None, seq, refs)
+}
 
+pub(crate) fn parse_av1_layer_frame_header(
+    payload: &[u8],
+    extension: Option<ObuExtension>,
+    seq: &Av1SequenceHeader,
+    refs: &Av1RefFrames,
+) -> Option<Av1FrameHeader> {
+    // spec 5.3.1: an OBU without an extension header is in temporal and spatial layer 0
+    let layer = extension.unwrap_or(ObuExtension {
+        temporal_id: 0,
+        spatial_id: 0,
+    });
+    let frame_id_bits = seq.frame_id_numbers_present_flag.then(|| {
+        u32::from(seq.additional_frame_id_length_minus_1)
+            + u32::from(seq.delta_frame_id_length_minus_2)
+            + 3
+    });
+    let presentation_time_bits = seq
+        .decoder_model
+        .and_then(|model| model.frame_presentation_time_length)
+        .map(u32::from);
     let mut br = BitReader::new(payload);
     let order_hint_bits = seq.order_hint_bits as u32;
     let num_planes = seq.color.num_planes;
@@ -1420,6 +1452,12 @@ pub fn parse_av1_frame_header(
         fh.show_existing_frame = br.read_bit()? == 1;
         if fh.show_existing_frame {
             fh.frame_to_show_map_idx = br.read_bits(3)? as u8;
+            if let Some(bits) = presentation_time_bits {
+                br.read_bits(bits)?; // frame_presentation_time
+            }
+            if let Some(bits) = frame_id_bits {
+                br.read_bits(bits)?; // display_frame_id
+            }
             fh.frame_type = refs.frame_type[fh.frame_to_show_map_idx as usize];
             fh.header_byte_len = br.bit_pos().div_ceil(8);
             return Some(fh);
@@ -1428,7 +1466,9 @@ pub fn parse_av1_frame_header(
         fh.frame_is_intra =
             fh.frame_type == AV1_FRAME_TYPE_KEY || fh.frame_type == AV1_FRAME_TYPE_INTRA_ONLY;
         fh.show_frame = br.read_bit()? == 1;
-        // temporal_point_info: decoder-model streams are rejected above.
+        if let (true, Some(bits)) = (fh.show_frame, presentation_time_bits) {
+            br.read_bits(bits)?; // frame_presentation_time
+        }
         if fh.show_frame {
             fh.showable_frame = fh.frame_type != AV1_FRAME_TYPE_KEY;
         } else {
@@ -1461,6 +1501,10 @@ pub fn parse_av1_frame_header(
         fh.force_integer_mv = true;
     }
 
+    if let Some(bits) = frame_id_bits {
+        fh.current_frame_id = br.read_bits(bits)?;
+    }
+
     fh.frame_size_override_flag = if fh.frame_type == AV1_FRAME_TYPE_SWITCH {
         true
     } else if seq.reduced_still_picture_header {
@@ -1476,6 +1520,17 @@ pub fn parse_av1_frame_header(
     } else {
         br.read_bits(3)? as u8
     };
+
+    if let Some(model) = &seq.decoder_model {
+        let buffer_removal_time_present_flag = br.read_bit()? == 1;
+        if buffer_removal_time_present_flag {
+            for &operating_point_idc in model.modelled_operating_points.iter().flatten() {
+                if layer.in_operating_point(operating_point_idc) {
+                    br.read_bits(u32::from(model.buffer_removal_time_length))?;
+                }
+            }
+        }
+    }
 
     fh.refresh_frame_flags = if fh.frame_type == AV1_FRAME_TYPE_SWITCH
         || (fh.frame_type == AV1_FRAME_TYPE_KEY && fh.show_frame)
@@ -1555,7 +1610,10 @@ pub fn parse_av1_frame_header(
             if !frame_refs_short_signaling {
                 fh.ref_frame_idx[i] = br.read_bits(3)? as i8;
             }
-            // frame_id_numbers_present rejected above, so no delta_frame_id read.
+            if seq.frame_id_numbers_present_flag {
+                br.read_bits(u32::from(seq.delta_frame_id_length_minus_2) + 2)?;
+                // delta_frame_id_minus_1
+            }
         }
         if fh.frame_size_override_flag && !fh.error_resilient_mode {
             // frame_size_with_refs: found_ref loop. Not exercised by the fixture
