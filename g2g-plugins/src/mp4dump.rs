@@ -586,8 +586,13 @@ pub fn track_units(file: &[u8], track_id: u32) -> Result<String, UnitDumpError> 
 
     let mut number = 0usize;
     if find_box(moov, b"mvex").is_none() || moov_holds_samples(moov) {
-        let indexes =
-            progressive_track_indexes(moov, core::slice::from_ref(track), file.len() as u64)?;
+        let window = crate::cenc::FileWindow {
+            bytes: file,
+            start: 0,
+        };
+        let tracks = core::slice::from_ref(track);
+        let indexes = progressive_track_indexes(moov, window, tracks, file.len() as u64)?
+            .ok_or(G2gError::CapsMismatch)?;
         for stored in indexes.iter().flat_map(|(_, index)| &index.samples) {
             number += 1;
             let Some(sample) = stored_sample_bytes(file, stored.offset, stored.len) else {

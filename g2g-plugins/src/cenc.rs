@@ -27,7 +27,7 @@ use g2g_core::G2gError;
 
 #[cfg(any(feature = "hls", feature = "mp4-cenc"))]
 use crate::aes_ctr::apply_aes128_ctr;
-use crate::mp4box::{be32, be64, find_box, full_box, mp4_box};
+use crate::mp4box::{be32, be64, boxes, find_box, full_box, mp4_box};
 
 /// The Common Encryption scheme a track's `schm` names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -448,18 +448,66 @@ pub(crate) fn fragment_sample_crypt(
     track: &CencTrack,
     sample_count: usize,
 ) -> Result<Vec<SampleCrypt>, G2gError> {
-    let defaults = &track.defaults;
     let groups = parse_seig(traf, track, sample_count)?;
-    // Per-sample protection settings before the aux info is folded in.
-    let settings: Vec<&CencDefaults> = (0..sample_count)
+    let settings = sample_settings(&groups, track, sample_count);
+    let aux = sample_aux_info(traf, from_moof, &settings)?;
+    fold_aux_info(&settings, &aux)
+}
+
+// the bytes of a file read so far, from the one at `start` on
+#[derive(Clone, Copy)]
+pub(crate) struct FileWindow<'a> {
+    pub(crate) bytes: &'a [u8],
+    pub(crate) start: u64,
+}
+
+impl<'a> FileWindow<'a> {
+    fn get(&self, range: &core::ops::Range<u64>) -> Option<&'a [u8]> {
+        let start = usize::try_from(range.start.checked_sub(self.start)?).ok()?;
+        let end = usize::try_from(range.end.checked_sub(self.start)?).ok()?;
+        self.bytes.get(start..end)
+    }
+}
+
+// the crypto of a progressive track's samples, None when saio points outside the window
+pub(crate) fn stored_sample_crypt(
+    stbl: &[u8],
+    file: FileWindow<'_>,
+    chunk_sample_counts: &[usize],
+    track: &CencTrack,
+    sample_count: usize,
+) -> Result<Option<Vec<SampleCrypt>>, G2gError> {
+    let groups = parse_seig(stbl, track, sample_count)?;
+    let settings = sample_settings(&groups, track, sample_count);
+    let aux = match (find_box(stbl, b"senc"), find_aux_boxes(stbl)) {
+        (Some(senc), _) => aux_from_senc(senc, &settings)?,
+        (None, Some(aux_boxes)) => {
+            let ranges = aux_boxes.ranges(chunk_sample_counts, sample_count)?;
+            let Some(blobs) = ranges.iter().map(|range| file.get(range)).collect() else {
+                return Ok(None);
+            };
+            blobs
+        }
+        (None, None) => Vec::new(),
+    };
+    fold_aux_info(&settings, &aux).map(Some)
+}
+
+fn sample_settings<'a>(
+    groups: &'a [Option<CencDefaults>],
+    track: &'a CencTrack,
+    sample_count: usize,
+) -> Vec<&'a CencDefaults> {
+    (0..sample_count)
         .map(|i| match groups.get(i) {
             Some(Some(g)) => g,
-            _ => defaults,
+            _ => &track.defaults,
         })
-        .collect();
+        .collect()
+}
 
-    let aux = sample_aux_info(traf, from_moof, &settings)?;
-    let mut out = Vec::with_capacity(sample_count);
+fn fold_aux_info(settings: &[&CencDefaults], aux: &[&[u8]]) -> Result<Vec<SampleCrypt>, G2gError> {
+    let mut out = Vec::with_capacity(settings.len());
     for (i, d) in settings.iter().enumerate() {
         if !d.is_protected {
             out.push(SampleCrypt::clear());
@@ -541,8 +589,20 @@ fn sample_aux_info<'a>(
 ) -> Result<Vec<&'a [u8]>, G2gError> {
     let senc = find_box(traf, b"senc");
     if moof_anchored(traf)? {
-        if let (Some(saiz), Some(saio)) = (find_box(traf, b"saiz"), find_box(traf, b"saio")) {
-            return aux_from_saiz_saio(saiz, saio, from_moof);
+        if let Some(aux_boxes) = find_aux_boxes(traf) {
+            let run_sample_counts = boxes(traf)
+                .filter(|(kind, _)| *kind == b"trun")
+                .map(|(_, trun)| Ok(be32(trun, 4)? as usize))
+                .collect::<Result<Vec<_>, G2gError>>()?;
+            let moof = FileWindow {
+                bytes: from_moof,
+                start: 0,
+            };
+            return aux_boxes
+                .ranges(&run_sample_counts, settings.len())?
+                .iter()
+                .map(|range| moof.get(range).ok_or(G2gError::CapsMismatch))
+                .collect();
         }
     }
     match senc {
@@ -573,33 +633,86 @@ fn after_aux_info_type(b: &[u8]) -> Result<&[u8], G2gError> {
     b.get(at..).ok_or(G2gError::CapsMismatch)
 }
 
-/// Per-sample aux blobs located by `saiz` (sizes) and `saio` (offsets from the
-/// start of the enclosing `moof`). `saio` carries either one offset (the blobs
-/// run contiguously from it) or one per sample (a non-contiguous layout).
-fn aux_from_saiz_saio<'a>(
-    saiz: &[u8],
-    saio: &[u8],
-    from_moof: &'a [u8],
-) -> Result<Vec<&'a [u8]>, G2gError> {
-    let sizes = {
-        let b = after_aux_info_type(saiz)?;
-        let default_size = *b.first().ok_or(G2gError::CapsMismatch)? as usize;
-        let count = be32(b, 1)? as usize;
-        if default_size == 0 {
-            // One size byte per sample must actually be present.
-            let raw = b.get(5..5 + count).ok_or(G2gError::CapsMismatch)?;
-            raw.iter().map(|&s| s as usize).collect::<Vec<_>>()
-        } else {
-            // A uniform size still has to fit the fragment, checked below per entry.
-            if count > from_moof.len() {
-                return Err(G2gError::CapsMismatch);
-            }
-            Vec::from_iter(core::iter::repeat_n(default_size, count))
-        }
+struct AuxInfoBoxes<'a> {
+    saiz: &'a [u8],
+    saio: &'a [u8],
+}
+
+fn find_aux_boxes(container: &[u8]) -> Option<AuxInfoBoxes<'_>> {
+    let find = |wanted: &[u8; 4]| {
+        boxes(container)
+            .filter(|(kind, _)| *kind == wanted)
+            .map(|(_, payload)| payload)
+            .find(|payload| names_common_encryption(payload))
     };
-    let offsets = {
-        let b = after_aux_info_type(saio)?;
-        let version = *saio.first().ok_or(G2gError::CapsMismatch)?;
+    Some(AuxInfoBoxes {
+        saiz: find(b"saiz")?,
+        saio: find(b"saio")?,
+    })
+}
+
+// ISO/IEC 14496-12 8.7.8: without an aux_info_type the boxes describe the protection scheme's info
+fn names_common_encryption(payload: &[u8]) -> bool {
+    let typed = payload.get(3).is_some_and(|flags| flags & 1 != 0);
+    !typed
+        || matches!(
+            payload.get(4..8),
+            Some(b"cenc" | b"cens" | b"cbc1" | b"cbcs")
+        )
+}
+
+impl AuxInfoBoxes<'_> {
+    // ISO/IEC 14496-12 8.7.9: one saio offset covers every sample, else each covers a chunk or track run
+    fn ranges(
+        &self,
+        run_sample_counts: &[usize],
+        sample_count: usize,
+    ) -> Result<Vec<core::ops::Range<u64>>, G2gError> {
+        let sizes = self.sizes(sample_count)?;
+        let offsets = self.offsets()?;
+        let runs = if offsets.len() == 1 {
+            Vec::from([sizes.len()])
+        } else if offsets.len() == run_sample_counts.len() {
+            run_sample_counts.to_vec()
+        } else if offsets.len() == sizes.len() {
+            alloc::vec![1; sizes.len()]
+        } else {
+            return Err(G2gError::CapsMismatch);
+        };
+        let mut ranges = Vec::with_capacity(sizes.len());
+        let mut remaining_sizes = sizes.iter();
+        for (mut at, run) in offsets.into_iter().zip(runs) {
+            for &size in remaining_sizes.by_ref().take(run) {
+                let end = at
+                    .checked_add(u64::from(size))
+                    .ok_or(G2gError::CapsMismatch)?;
+                ranges.push(at..end);
+                at = end;
+            }
+        }
+        if ranges.len() != sizes.len() {
+            return Err(G2gError::CapsMismatch);
+        }
+        Ok(ranges)
+    }
+
+    fn sizes(&self, sample_count: usize) -> Result<Vec<u8>, G2gError> {
+        let b = after_aux_info_type(self.saiz)?;
+        let default_size = *b.first().ok_or(G2gError::CapsMismatch)?;
+        let count = be32(b, 1)? as usize;
+        if count > sample_count {
+            return Err(G2gError::CapsMismatch);
+        }
+        if default_size != 0 {
+            return Ok(alloc::vec![default_size; count]);
+        }
+        let sizes = b.get(5..).and_then(|sizes| sizes.get(..count));
+        Ok(sizes.ok_or(G2gError::CapsMismatch)?.to_vec())
+    }
+
+    fn offsets(&self) -> Result<Vec<u64>, G2gError> {
+        let b = after_aux_info_type(self.saio)?;
+        let version = *self.saio.first().ok_or(G2gError::CapsMismatch)?;
         let count = be32(b, 0)? as usize;
         let width = if version == 0 { 4 } else { 8 };
         if count
@@ -617,27 +730,8 @@ fn aux_from_saiz_saio<'a>(
                     be64(b, at)
                 }
             })
-            .collect::<Result<Vec<u64>, _>>()?
-    };
-    // One offset covers all samples contiguously; otherwise there must be one
-    // offset per sample. Anything else is a layout we cannot address safely.
-    if offsets.len() != 1 && offsets.len() != sizes.len() {
-        return Err(G2gError::CapsMismatch);
+            .collect()
     }
-    let mut out = Vec::with_capacity(sizes.len());
-    let mut running = *offsets.first().ok_or(G2gError::CapsMismatch)?;
-    for (i, &size) in sizes.iter().enumerate() {
-        let at = if offsets.len() == 1 {
-            running
-        } else {
-            offsets[i]
-        };
-        let start = usize::try_from(at).map_err(|_| G2gError::CapsMismatch)?;
-        let end = start.checked_add(size).ok_or(G2gError::CapsMismatch)?;
-        out.push(from_moof.get(start..end).ok_or(G2gError::CapsMismatch)?);
-        running = at.checked_add(size as u64).ok_or(G2gError::CapsMismatch)?;
-    }
-    Ok(out)
 }
 
 /// Per-sample aux blobs read straight out of a `senc`: version/flags, sample
@@ -1812,5 +1906,36 @@ mod tests {
         let subsamples = rule.subsamples(&sample, cenc).unwrap().unwrap();
         assert!(subsamples.iter().all(|s| s.protected % 16 == 0));
         assert!(subsamples.iter().any(|s| s.protected > 0));
+    }
+
+    #[test]
+    fn a_saio_offset_per_chunk_covers_that_chunks_samples() {
+        const SIZES: [u8; 3] = [8, 14, 20];
+        let mut saiz = alloc::vec![0u8; 5];
+        saiz.extend_from_slice(&(SIZES.len() as u32).to_be_bytes());
+        saiz.extend_from_slice(&SIZES);
+        let saio_of = |offsets: &[u32]| {
+            let mut saio = alloc::vec![0u8; 4];
+            saio.extend_from_slice(&(offsets.len() as u32).to_be_bytes());
+            saio.extend(offsets.iter().flat_map(|offset| offset.to_be_bytes()));
+            saio
+        };
+        let ranges = |offsets: &[u32], chunk_sample_counts: &[usize]| {
+            AuxInfoBoxes {
+                saiz: &saiz,
+                saio: &saio_of(offsets),
+            }
+            .ranges(chunk_sample_counts, SIZES.len())
+        };
+        assert_eq!(
+            ranges(&[100, 900], &[2, 1]).unwrap(),
+            [100..108, 108..122, 900..920]
+        );
+        assert_eq!(
+            ranges(&[100], &[2, 1]).unwrap(),
+            [100..108, 108..122, 122..142]
+        );
+        assert!(ranges(&[100, 900], &[1, 1]).is_err());
+        assert!(ranges(&[100, 900], &[2, 1, 1]).is_err());
     }
 }

@@ -45,6 +45,7 @@ use g2g_core::{
     Segment, Stream, StreamCollection, StreamType, VideoCodec,
 };
 
+use crate::cenc::FileWindow;
 use crate::demuxseek::{with_stream_time, DemuxSeek};
 #[cfg(feature = "mp4-cenc")]
 use crate::fmp4::SampleDecrypt;
@@ -511,9 +512,16 @@ struct ProgressiveStream {
 }
 
 impl ProgressiveStream {
-    fn new(data: &[u8], tracks: &[TrackHeader], stream_len: u64) -> Result<Self, G2gError> {
-        let moov = find_box(data, b"moov").ok_or(G2gError::CapsMismatch)?;
-        let indexes = progressive_track_indexes(moov, tracks, stream_len)?;
+    // None when an encrypted track's sample aux info is not in the bytes read so far
+    fn new(
+        file: FileWindow<'_>,
+        tracks: &[TrackHeader],
+        stream_len: u64,
+    ) -> Result<Option<Self>, G2gError> {
+        let moov = find_box(file.bytes, b"moov").ok_or(G2gError::CapsMismatch)?;
+        let Some(indexes) = progressive_track_indexes(moov, file, tracks, stream_len)? else {
+            return Ok(None);
+        };
         let stored = |(track, sample): (usize, usize)| &indexes[track].1.samples[sample];
         let mut order: Vec<(usize, usize)> = indexes
             .iter()
@@ -528,11 +536,11 @@ impl ProgressiveStream {
         for (at, &position) in order.iter().enumerate().rev() {
             lowest_offset_from[at] = lowest_offset_from[at + 1].min(stored(position).offset);
         }
-        Ok(Self {
+        Ok(Some(Self {
             ended: alloc::vec![false; indexes.len()],
             framerates_q16: tracks
                 .iter()
-                .map(|track| track_framerate_q16(data, track))
+                .map(|track| track_framerate_q16(file.bytes, track))
                 .collect(),
             indexes,
             order,
@@ -540,7 +548,7 @@ impl ProgressiveStream {
             next: 0,
             skip_below: 0,
             landing: None,
-        })
+        }))
     }
 
     // each sample's track_ID and its pts on the timeline its track's edit list presents
@@ -1043,9 +1051,14 @@ impl Mp4DemuxN {
                 .filter(|_| sample_tables_only)
                 .filter(|_| tracks.iter().all(|track| track.replayed_edits.is_empty()));
             if let Some(stream_len) = streamed_len {
-                let stream = ProgressiveStream::new(&self.buf, &tracks, stream_len)?;
-                self.learn_presentation_start(&tracks, stream.presented_pts(&tracks));
-                self.progressive = Some(stream);
+                let file = FileWindow {
+                    bytes: &self.buf,
+                    start: self.drained,
+                };
+                if let Some(stream) = ProgressiveStream::new(file, &tracks, stream_len)? {
+                    self.learn_presentation_start(&tracks, stream.presented_pts(&tracks));
+                    self.progressive = Some(stream);
+                }
             }
             self.fragmented = Some(fragmented);
             let moov_at = boxes_at(&self.buf)

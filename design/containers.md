@@ -2466,8 +2466,12 @@ scoped. A subsample map that overruns its sample is an error, never a partial
 decrypt. A clear track stays a normal demux, and an encrypted track with no key
 fails loud. `mp4demuxn` decrypts a progressive file too, reading the `senc` in
 each encrypted track's `stbl` through the same per-sample crypto resolution as a
-`traf`. A progressive file whose aux info sits only behind `saiz` and `saio`,
-with no `senc`, fails.
+`traf`. Without a `senc` there it reads the entries at the file offsets `saio`
+holds, one for the whole track or one per chunk, which covers GPAC's files: its
+`senc` sits in the `trak`, or in a PIFF `uuid` box under `saiSavedBox="uuid_psec"`
+(`tools/gpac-cenc-progressive-fixtures.sh`, `m2863_cenc_saiz_saio`). When those
+offsets are outside the bytes read with the `moov`, the track cannot stream by
+sample offset, and the file is parsed whole at `Eos`.
 
 ### DASH encryption
 

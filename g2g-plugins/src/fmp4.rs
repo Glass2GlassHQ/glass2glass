@@ -33,7 +33,8 @@ use crate::annexb::{au_is_keyframe, intra_only};
 use crate::avidemux::is_pcm;
 use crate::cea::{parse_cdp, write_cc_data, CcTriple};
 use crate::cenc::{
-    fragment_sample_crypt, parse_movie_seig, parse_sinf, CencDefaults, CencTrack, SampleCrypt,
+    fragment_sample_crypt, parse_movie_seig, parse_sinf, stored_sample_crypt, CencDefaults,
+    CencTrack, FileWindow, SampleCrypt,
 };
 #[cfg(any(test, feature = "dash"))]
 use crate::mp4box::next_box_len;
@@ -3027,7 +3028,7 @@ pub(crate) struct ProgressiveTrackIndex {
     framing: SampleFraming,
     timescale: u32,
     pub(crate) samples: Vec<StoredSample>,
-    // an encrypted track's crypto per stsz sample, from the senc in its stbl
+    // an encrypted track's crypto per stsz sample
     crypts: Option<Vec<SampleCrypt>>,
     description_param_sets: Vec<Option<EntryParamSets>>,
     // libavformat parses the keyframes from the video headers when the stss lists no sample
@@ -3408,7 +3409,6 @@ fn chunk_offsets(stbl: &[u8]) -> Result<Vec<u64>, G2gError> {
 }
 
 // each chunk's file offset and the samples stsc puts in it
-#[cfg(feature = "ffmpeg-long-tail")]
 fn chunk_sample_counts(stbl: &[u8], offsets: &[u64]) -> Result<Vec<(u64, usize)>, G2gError> {
     const STSC_ENTRY_LEN: usize = 12;
     let stsc = find_box(stbl, b"stsc").ok_or(G2gError::CapsMismatch)?;
@@ -3583,7 +3583,13 @@ pub(crate) fn parse_progressive_multi(
 ) -> Result<Vec<(u32, Sample)>, G2gError> {
     let moov = find_box(data, b"moov").ok_or(G2gError::CapsMismatch)?;
     let mut out = Vec::new();
-    for (track_id, index) in progressive_track_indexes(moov, tracks, data.len() as u64)? {
+    let file = FileWindow {
+        bytes: data,
+        start: 0,
+    };
+    let indexes = progressive_track_indexes(moov, file, tracks, data.len() as u64)?
+        .ok_or(G2gError::CapsMismatch)?;
+    for (track_id, index) in indexes {
         out.extend(
             index
                 .unpack_all(data, &mut decrypt)?
@@ -3597,11 +3603,13 @@ pub(crate) fn parse_progressive_multi(
 }
 
 // in `tracks` order, without the tracks the moov has no trak for
+// None when an encrypted track's sample aux info lies outside the window
 pub(crate) fn progressive_track_indexes(
     moov: &[u8],
+    file: FileWindow<'_>,
     tracks: &[TrackHeader],
     stream_len: u64,
-) -> Result<Vec<(u32, ProgressiveTrackIndex)>, G2gError> {
+) -> Result<Option<Vec<(u32, ProgressiveTrackIndex)>>, G2gError> {
     let mut indexes = Vec::new();
     for track in tracks {
         let Some(trak) = find_trak_by_id(moov, track.track_id) else {
@@ -3612,7 +3620,16 @@ pub(crate) fn progressive_track_indexes(
         let framing = SampleFraming::of(&track.kind);
         let mut index = ProgressiveTrackIndex::read(stbl, track.timescale, framing, stream_len)?;
         if let Some(cenc) = &track.cenc {
-            index.crypts = Some(fragment_sample_crypt(stbl, &[], cenc, index.samples.len())?);
+            let chunk_sample_counts: Vec<usize> = chunk_sample_counts(stbl, &chunk_offsets(stbl)?)?
+                .into_iter()
+                .map(|(_, count)| count)
+                .collect();
+            let crypts =
+                stored_sample_crypt(stbl, file, &chunk_sample_counts, cenc, index.samples.len())?;
+            let Some(crypts) = crypts else {
+                return Ok(None);
+            };
+            index.crypts = Some(crypts);
         }
         // an stss listing only some samples does not make an intra-only codec's other samples depend on them
         let every_sample_sync = match &track.kind {
@@ -3625,7 +3642,7 @@ pub(crate) fn progressive_track_indexes(
         }
         indexes.push((track.track_id, index));
     }
-    Ok(indexes)
+    Ok(Some(indexes))
 }
 
 /// Cap on the chapters a QuickTime chapter track yields. Its sample count is
