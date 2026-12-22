@@ -261,8 +261,8 @@ impl Fmp4Segmenter {
     }
 
     #[cfg(feature = "dash")]
-    pub(crate) fn cut_next_at(&mut self, presentation_time: u64) {
-        self.next_cut_ticks = Some(presentation_time);
+    pub(crate) fn cut_next_at(&mut self, presentation_time: Option<u64>) {
+        self.next_cut_ticks = presentation_time;
     }
 
     #[cfg(feature = "dash")]

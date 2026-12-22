@@ -3008,8 +3008,8 @@ go out as a ROUTE session, described in [transports.md](transports.md#route).
 
 `low-latency=true` serves each segment while it is being written. It needs
 `dynamic`, `http-port` and `chunk-duration` on the `mp4mux`, and refuses
-`route-address` without `route-low-latency`, `splice-periods`,
-`scte-35=inband`, text tracks and MPEG-TS inputs. Each CMAF chunk is appended to
+`route-address` without `route-low-latency`, `splice-periods` without
+`minimum-update-period`, `scte-35=inband`, text tracks and MPEG-TS inputs. Each CMAF chunk is appended to
 the open segment file and sent at once as an HTTP chunk to every client that has
 requested the file (`growingfile`). The segment ends when the chunk opening the
 next one arrives, and later requests get a `Content-Length`. A request for the
@@ -3027,9 +3027,22 @@ segment's availability time is the arrival of its first chunk, on the input that
 arrives last. `presentationTimeOffset` is the earliest first `tfdt`. After the
 first segment each cut goes to the sync chunk nearest the segment's computed
 start, so AAC frames, which do not fill a segment exactly, never add up to a
-drift. A segment that starts over half a duration from its computed time fails
-the push, since DASH allows no more, and so does a stream with one chunk per
-segment. `timeShiftBufferDepth` is written without `max-files` too, because
+drift. A stream with one chunk per segment fails the push.
+
+DASH lets a segment start at most half a duration from its computed time. With
+`minimum-update-period` set, a video keyframe later than that, as after a forced
+keyframe, starts a new Period, and so does a splice point with `splice-periods`.
+The other inputs' media past that limit waits in `dashsink` until the keyframe is
+known, so every track is cut at the same instant. `@duration` is measured again on
+the new Period's first segment, and the live MPD lists the Period from then on.
+The Periods before it get a SegmentTimeline, because their last segment can be
+shorter or longer than `@duration`. Without `minimum-update-period` players never
+reload the MPD, so the late keyframe fails the push. Segment numbers run on, so a
+player that has not reloaded the MPD yet requests the new Period's segments by the
+numbers of the old one, and `dashsrc` skips the ones it has played that way
+(`m2907_dash_low_latency_periods`).
+
+`timeShiftBufferDepth` is written without `max-files` too, because
 ffmpeg takes a missing one as zero and requests segments twice. At EOS the
 static MPD has a SegmentTimeline. There is no `ServiceDescription`, since
 dash.js takes `suggestedPresentationDelay` as its target latency without one

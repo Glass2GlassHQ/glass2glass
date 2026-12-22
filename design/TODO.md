@@ -262,8 +262,6 @@ libraries installed.
   (ISO/IEC 23009-1).
 - `dashsink` event durations for a `time_signal`, from the `segmentation_duration`
   of its segmentation descriptor.
-- `dashsink low-latency`: start a new Period when a segment's length changes,
-  as after a forced keyframe, and at splice points (`splice-periods`).
 - `dashsink low-latency`: the DASH-IF low-latency profile, with
   `ServiceDescription`, `ProducerReferenceTime` and `Resync`.
 - `dashsink low-latency`: text tracks, MPEG-TS inputs and `scte-35=inband`.

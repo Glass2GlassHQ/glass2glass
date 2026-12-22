@@ -789,6 +789,7 @@ impl SourceLoop for DashSrc {
             // Largest segment start time already played; on a live reload only
             // segments past it are new (SegmentTimeline times are monotonic).
             let mut last_played: Option<PlayedSegment> = None;
+            let mut last_played_file: Option<(String, Option<ByteRange>)> = None;
             let mut playing: Option<SelectionId> = None;
             // ABR throughput estimate, persisted across live reloads. The effective
             // selection cap is the estimate (when ABR is on and a sample exists),
@@ -877,7 +878,9 @@ impl SourceLoop for DashSrc {
                 let mut tiles = selection.tile_playback(&period_base, span_secs, edge, loaded_unix);
 
                 // a restarted origin starts its timeline over
+                // a Period that has ended can list fewer segments than its open form offered
                 let timeline_went_back = mpd.dynamic
+                    && period_idx + 1 == mpd.periods.len()
                     && last_played.is_some_and(|played| {
                         segs.last()
                             .is_some_and(|newest| newest.time < played.time_in(timescale))
@@ -891,12 +894,20 @@ impl SourceLoop for DashSrc {
                     out.push(PipelinePacket::Flush).await?;
                     period_idx = mpd.live_period_index(clock.now_unix(), delay_secs);
                     last_played = None;
+                    last_played_file = None;
                     last_dur_ns = 0;
                     init_emitted = false;
                     positioned = false;
                     continue 'manifest;
                 }
 
+                // the first segments of a new Period can have been offered by the open form of the one before
+                let played_in_last_period = segs
+                    .iter()
+                    .find(|seg| {
+                        Some((seg_url(&base, &seg.url), seg.byte_range)) == last_played_file
+                    })
+                    .filter(|_| mpd.dynamic && !positioned);
                 let mut idx = 0usize;
                 if let Some(target_ns) = seek_target_ns.take() {
                     idx = segment_for_time(
@@ -904,6 +915,13 @@ impl SourceLoop for DashSrc {
                         timescale,
                         target_ns.saturating_sub(period_start_ns),
                     );
+                    positioned = true;
+                } else if let Some(played) = played_in_last_period {
+                    last_played = Some(PlayedSegment {
+                        time: played.time,
+                        duration: played.duration,
+                        timescale,
+                    });
                     positioned = true;
                 } else if mpd.dynamic && !positioned && !segs.is_empty() {
                     // Live: start near the live edge rather than replaying the whole
@@ -934,6 +952,7 @@ impl SourceLoop for DashSrc {
                         // Jumped by index; clear the reload-dedup watermark so
                         // the target segment is not skipped as "already played".
                         last_played = None;
+                        last_played_file = None;
                         last_dur_ns = 0;
                         init_emitted = false;
                         boundary_pending = false;
@@ -1104,6 +1123,7 @@ impl SourceLoop for DashSrc {
                                     duration: seg.duration,
                                     timescale,
                                 });
+                                last_played_file = Some((url.clone(), seg.byte_range));
                                 match fetched {
                                     Ok(len) => {
                                         measured = Some((

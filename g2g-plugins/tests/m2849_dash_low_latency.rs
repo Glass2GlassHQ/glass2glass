@@ -12,12 +12,17 @@ mod dash_fixture;
 use dash_fixture::{
     aac_caps, cmaf_mux, concat, dash_sink, end_inputs, feed, mux, read_mpd, template, ADTS_FRAME,
 };
+#[path = "common/low_latency_dash.rs"]
+mod low_latency_dash;
+use low_latency_dash::{
+    feed_interleaved, low_latency_sink, CHUNK_DURATION_MS, TARGET_DURATION_SECS,
+};
 #[path = "common/http_client.rs"]
 mod http_client;
-use http_client::{dechunk, request, send_request, split_response, LOOPBACK};
+use http_client::{dechunk, request, send_request, split_response};
 
 use core::time::Duration;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use g2g_core::frame::FrameTiming;
 use g2g_core::{ByteStreamEncoding, G2gError, MultiInputElement, PropValue};
@@ -26,8 +31,6 @@ use g2g_plugins::mp4muxn::Mp4MuxN;
 use tokio::io::AsyncReadExt;
 use tokio::net::TcpStream;
 
-const TARGET_DURATION_SECS: u64 = 1;
-const CHUNK_DURATION_MS: u64 = 200;
 const CHUNKS_PER_SEGMENT: usize = 5;
 const WAIT: Duration = Duration::from_secs(5);
 
@@ -40,24 +43,6 @@ fn work_dir(name: &str) -> PathBuf {
 async fn chunked_track(access_units: &[(Vec<u8>, FrameTiming)]) -> MuxedFrames {
     let muxer = cmaf_mux().with_chunk_duration_ms(CHUNK_DURATION_MS);
     mux(muxer, &h264_caps(), access_units).await
-}
-
-fn low_latency_sink(dir: &Path, inputs: usize) -> (DashSink, u16) {
-    let port = std::net::TcpListener::bind((LOOPBACK, 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    let mut sink = dash_sink(dir, inputs, TARGET_DURATION_SECS);
-    for (name, value) in [
-        ("dynamic", PropValue::Bool(true)),
-        ("low-latency", PropValue::Bool(true)),
-        ("http-address", PropValue::Str(LOOPBACK.into())),
-        ("http-port", PropValue::Uint(u64::from(port))),
-    ] {
-        sink.set_property(name, value).unwrap();
-    }
-    (sink, port)
 }
 
 async fn push(sink: &mut DashSink, frames: &[(Vec<u8>, FrameTiming)]) -> Result<(), G2gError> {
@@ -251,18 +236,11 @@ async fn aac_beside_video_stays_on_schedule_for_ten_minutes() {
     ];
     let dir = work_dir("audio-video");
     let (mut sink, _) = low_latency_sink(&dir, tracks.len());
-    let mut chunks = Vec::new();
-    for (input, track) in tracks.iter().enumerate() {
+    for input in 0..tracks.len() {
         sink.configure_pipeline(input, &bytestream(ByteStreamEncoding::IsoBmff))
             .unwrap();
-        chunks.extend(track.iter().map(|chunk| (input, chunk)));
     }
-    chunks.sort_by_key(|(_, (_, timing))| timing.pts_ns);
-    for (input, (bytes, timing)) in chunks {
-        sink.process(input, frame(bytes.clone(), *timing), &mut NullSink)
-            .await
-            .unwrap();
-    }
+    feed_interleaved(&mut sink, &tracks).await;
     let live = read_mpd(&dir);
     end_inputs(&mut sink, tracks.len()).await;
     let ended = read_mpd(&dir);

@@ -2,24 +2,36 @@
 //
 // SPDX-License-Identifier: MPL-2.0
 
+use alloc::collections::BTreeMap;
+
 use crate::dashsplice::MediaTime;
 use crate::mpd::SegmentTemplate;
 
-// every segment of a low-latency Representation starts a whole number of durations after the first
+// every segment of a low-latency Representation starts a whole number of durations after the first of its Period
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SegmentGrid {
+    first_number: u64,
     start_ticks: u64,
     duration_ticks: u64,
     longest_chunk_ticks: u64,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ListedSegment {
+    pub(crate) period: usize,
+    pub(crate) number: u64,
+    pub(crate) start_ticks: u64,
+    pub(crate) duration_ticks: u64,
+    pub(crate) size_bytes: u64,
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct ChunkedTrack {
     // wall clock of media time zero, had every chunk arrived at the instant its last sample ended
-    media_zero_unix: Option<f64>,
+    pub(crate) media_zero_unix: Option<f64>,
     longest_chunk_ticks: u64,
-    // measured on the first segment
-    pub(crate) grid: Option<SegmentGrid>,
+    // by Period, measured on its first segment
+    grids: BTreeMap<usize, SegmentGrid>,
 }
 
 impl ChunkedTrack {
@@ -35,12 +47,18 @@ impl ChunkedTrack {
         self.longest_chunk_ticks = self.longest_chunk_ticks.max(duration_ticks);
     }
 
-    pub(crate) fn segment_closed(&mut self, start_ticks: u64, duration_ticks: u64) {
-        self.grid.get_or_insert(SegmentGrid {
-            start_ticks,
-            duration_ticks,
+    pub(crate) fn segment_closed(&mut self, segment: &ListedSegment) {
+        self.grids.entry(segment.period).or_insert(SegmentGrid {
+            first_number: segment.number,
+            start_ticks: segment.start_ticks,
+            duration_ticks: segment.duration_ticks,
             longest_chunk_ticks: self.longest_chunk_ticks,
         });
+    }
+
+    // `None` until the Period has a whole segment
+    pub(crate) fn grid(&self, period: usize) -> Option<&SegmentGrid> {
+        self.grids.get(&period)
     }
 }
 
@@ -49,22 +67,38 @@ impl SegmentGrid {
         self.longest_chunk_ticks < self.duration_ticks
     }
 
+    // where @duration puts a segment
+    fn expected_ticks(&self, period_start: MediaTime, number: u64, timescale: u32) -> f64 {
+        period_start.as_secs() * f64::from(timescale)
+            + (number - self.first_number) as f64 * self.duration_ticks as f64
+    }
+
     // DASH-IF IOP: a segment starts at most half of @duration away from where @duration puts it
     pub(crate) fn allows(
         &self,
-        presentation_start: MediaTime,
-        segments_before: u64,
-        start_ticks: u64,
+        period_start: MediaTime,
+        segment: &ListedSegment,
         timescale: u32,
     ) -> bool {
-        let expected_ticks = presentation_start.as_secs() * f64::from(timescale)
-            + segments_before as f64 * self.duration_ticks as f64;
-        (start_ticks as f64 - expected_ticks).abs() <= self.duration_ticks as f64 / 2.0
+        let expected_ticks = self.expected_ticks(period_start, segment.number, timescale);
+        (segment.start_ticks as f64 - expected_ticks).abs() <= self.duration_ticks as f64 / 2.0
     }
 
-    pub(crate) fn start_ticks(&self, segments_before: u64) -> u64 {
+    // the last instant `allows` takes, rounded down
+    pub(crate) fn latest_start_ns(
+        &self,
+        period_start: MediaTime,
+        number: u64,
+        timescale: u32,
+    ) -> u64 {
+        let latest_ticks =
+            self.expected_ticks(period_start, number, timescale) + self.duration_ticks as f64 / 2.0;
+        (latest_ticks / f64::from(timescale) * 1_000_000_000.0) as u64
+    }
+
+    pub(crate) fn start_ticks(&self, number: u64) -> u64 {
         self.start_ticks
-            .saturating_add(segments_before.saturating_mul(self.duration_ticks))
+            .saturating_add((number - self.first_number).saturating_mul(self.duration_ticks))
     }
 
     // a segment can be requested once its first chunk exists, rounded to a later millisecond
@@ -73,13 +107,9 @@ impl SegmentGrid {
         (ahead_ticks as f64 / f64::from(timescale) * 1000.0).floor() / 1000.0
     }
 
-    pub(crate) fn segment_template(
-        &self,
-        listed: SegmentTemplate,
-        first_number: u64,
-    ) -> SegmentTemplate {
+    pub(crate) fn segment_template(&self, listed: SegmentTemplate) -> SegmentTemplate {
         SegmentTemplate {
-            start_number: first_number,
+            start_number: self.first_number,
             duration: self.duration_ticks,
             availability_time_offset: Some(self.availability_time_offset_secs(listed.timescale)),
             availability_time_complete: false,
@@ -87,40 +117,4 @@ impl SegmentGrid {
             ..listed
         }
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) struct LowLatencyPresentation {
-    // the media time the Period starts at
-    pub(crate) start: MediaTime,
-    pub(crate) availability_start_unix: f64,
-}
-
-// `None` until a track has a whole segment
-pub(crate) fn low_latency_presentation<'a>(
-    tracks: impl Iterator<Item = (&'a ChunkedTrack, u32)>,
-) -> Option<LowLatencyPresentation> {
-    tracks
-        .filter_map(|(track, timescale)| {
-            Some(LowLatencyPresentation {
-                start: MediaTime {
-                    ticks: track.grid?.start_ticks,
-                    timescale,
-                },
-                availability_start_unix: track.media_zero_unix?,
-            })
-        })
-        .reduce(|a, b| LowLatencyPresentation {
-            start: if b.start.as_secs() < a.start.as_secs() {
-                b.start
-            } else {
-                a.start
-            },
-            // the track that arrives last decides when every segment exists
-            availability_start_unix: a.availability_start_unix.max(b.availability_start_unix),
-        })
-        .map(|media| LowLatencyPresentation {
-            availability_start_unix: media.availability_start_unix + media.start.as_secs(),
-            ..media
-        })
 }

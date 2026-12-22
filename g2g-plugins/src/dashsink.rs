@@ -23,7 +23,7 @@ use g2g_core::{
 };
 
 use crate::cenc::{parse_pssh, parse_sinf, PLAYREADY_SYSTEM_ID, WIDEVINE_SYSTEM_ID};
-use crate::dashlowlatency::{low_latency_presentation, ChunkedTrack, LowLatencyPresentation};
+use crate::dashlowlatency::{ChunkedTrack, ListedSegment};
 use crate::dashsplice::{MediaTime, SpliceSchedule, SCTE35_INBAND_SCHEME, SPLICE_TOLERANCE_NS};
 use crate::dashts::{TsFrame, TsInput, TsProgram};
 use crate::filesink::path_io_err;
@@ -212,15 +212,6 @@ impl RepresentationTrack {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-struct ListedSegment {
-    period: usize,
-    number: u64,
-    start_ticks: u64,
-    duration_ticks: u64,
-    size_bytes: u64,
-}
-
 #[derive(Debug)]
 enum MediaRun {
     // one fragment, with the styp and prft ahead of it and the boxes after it
@@ -256,6 +247,13 @@ impl RepresentationState {
             .iter()
             .filter(move |segment| segment.period == period)
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SegmentEnd {
+    // the next keyframe, or the next audio frame, that is due
+    Keyframe,
+    PeriodOrStream,
 }
 
 // one push of the muxer, added to the open segment
@@ -574,8 +572,8 @@ impl DashSink {
         if mpeg_ts {
             return Some("low-latency sends CMAF chunks, which MPEG-TS does not have");
         }
-        if self.splice_periods {
-            return Some("low-latency needs segments of one length, and splice-periods cuts them at splice points");
+        if self.splice_periods && self.minimum_update_period_ms == 0 {
+            return Some("low-latency players request segments without reloading the MPD, so splice-periods needs minimum-update-period for them to find the new Periods");
         }
         if self.scte35.in_segments() {
             return Some("scte-35=inband and scte-35=all write emsg boxes at the start of a finished segment, and low-latency has sent it by then: use scte-35=xmlbin");
@@ -948,6 +946,7 @@ impl DashSink {
         &mut self,
         index: RepresentationIndex,
         mut segment: MediaSegment,
+        end: SegmentEnd,
     ) -> Result<(), G2gError> {
         self.insert_events(index, &mut segment);
         let state = self.representation_state(index);
@@ -980,15 +979,18 @@ impl DashSink {
         }
 
         let state = &mut self.inputs[index.input].representations[index.track];
-        state.listed.push_back(ListedSegment {
+        let listed = ListedSegment {
             period: state.period,
             number: state.next_number,
             start_ticks: start,
             duration_ticks: segment.duration_ticks,
             size_bytes: segment.bytes.len() as u64,
-        });
+        };
+        state.listed.push_back(listed);
         state.next_number += 1;
-        state.chunks.segment_closed(start, segment.duration_ticks);
+        if end == SegmentEnd::Keyframe {
+            state.chunks.segment_closed(&listed);
+        }
         if let Some(bits_per_second) =
             segment_bits_per_second(segment.bytes.len(), segment.duration_ns)
         {
@@ -1017,9 +1019,10 @@ impl DashSink {
             .all(|state| !state.representations.is_empty());
         // a low-latency MPD states the measured length of each Representation's first segment
         let every_length_known = !self.low_latency
-            || self
-                .representation_indices()
-                .all(|index| self.representation_state(index).chunks.grid.is_some());
+            || self.representation_indices().all(|index| {
+                let state = self.representation_state(index);
+                state.chunks.grid(0).is_some() || state.period > 0
+            });
         if self.dynamic && every_input_started && every_length_known {
             self.write_manifest()?;
         }
@@ -1030,19 +1033,22 @@ impl DashSink {
         self.dynamic && !self.inputs.iter().all(|state| state.ended)
     }
 
-    fn low_latency_presentation(&self) -> Option<LowLatencyPresentation> {
-        let tracks = self.representation_indices().map(|index| {
-            let state = self.representation_state(index);
-            (&state.chunks, state.track.timescale)
-        });
-        low_latency_presentation(tracks).filter(|_| self.low_latency)
+    // the track that arrives last decides when every segment exists
+    fn low_latency_availability_start(&self) -> Option<f64> {
+        self.representation_indices()
+            .filter_map(|index| self.representation_state(index).chunks.media_zero_unix)
+            .reduce(f64::max)
+            .map(|media_zero_unix| media_zero_unix + self.presentation_start().as_secs())
     }
 
     // a client computes every segment's time and number from @duration, without waiting for an MPD that lists it
-    fn check_segment_lengths(&self, presentation_start: MediaTime) -> Result<(), G2gError> {
+    fn check_segment_lengths(&self) -> Result<(), G2gError> {
         for index in self.representation_indices() {
             let state = self.representation_state(index);
-            let (Some(grid), Some(newest)) = (state.chunks.grid, state.listed.back()) else {
+            let Some(newest) = state.listed.back() else {
+                continue;
+            };
+            let Some(grid) = state.chunks.grid(newest.period) else {
                 continue;
             };
             if !grid.is_chunked() {
@@ -1053,15 +1059,11 @@ impl DashSink {
                 );
                 return Err(G2gError::CapsMismatch);
             }
-            if !grid.allows(
-                presentation_start,
-                newest.number - FIRST_SEGMENT_NUMBER,
-                newest.start_ticks,
-                state.track.timescale,
-            ) {
+            let period_start = self.period_start(newest.period);
+            if !grid.allows(period_start, newest, state.track.timescale) {
                 g2g_error!(
                     self,
-                    "{}: segment {} starts over half a segment away from where equal lengths put it, so low-latency needs an encoder with a fixed keyframe interval",
+                    "{}: segment {} starts over half a segment away from where equal lengths put it: set minimum-update-period so a new Period can start there, or use an encoder with a fixed keyframe interval",
                     state.track.id,
                     newest.number
                 );
@@ -1300,9 +1302,12 @@ impl DashSink {
             availability_time_complete: true,
             timeline,
         };
-        match state.chunks.grid {
-            Some(grid) if self.low_latency && self.is_live() => {
-                grid.segment_template(listed, FIRST_SEGMENT_NUMBER)
+        // a Period that has ended lists its segments, since @duration miscounts one whose last segment is longer or shorter
+        match state.chunks.grid(period) {
+            Some(grid)
+                if self.low_latency && self.is_live() && period == self.newest_listed_period() =>
+            {
+                grid.segment_template(listed)
             }
             _ => listed,
         }
@@ -1428,23 +1433,35 @@ impl DashSink {
     }
 
     // pruned Periods drop off the front
+    fn oldest_listed_period(&self) -> usize {
+        self.representation_indices()
+            .filter_map(|index| self.representation_state(index).listed.front())
+            .map(|segment| segment.period)
+            .min()
+            .unwrap_or(0)
+    }
+
+    fn newest_listed_period(&self) -> usize {
+        let oldest = self.oldest_listed_period();
+        (oldest + 1..self.splices.period_count())
+            .take_while(|&period| self.period_is_complete(period))
+            .last()
+            .unwrap_or(oldest)
+    }
+
     fn listed_periods(&self, dynamic: bool) -> Result<Vec<Period>, G2gError> {
         let sets = self.adaptation_set_members();
         for members in &sets {
             self.check_segment_alignment(members)?;
         }
-        let first = self
-            .representation_indices()
-            .filter_map(|index| self.representation_state(index).listed.front())
-            .map(|segment| segment.period)
-            .min()
-            .unwrap_or(0);
+        let newest = if dynamic {
+            self.newest_listed_period()
+        } else {
+            self.splices.period_count() - 1
+        };
         let mut periods: Vec<Period> = Vec::new();
         let mut starts: Vec<MediaTime> = Vec::new();
-        for period in first..self.splices.period_count() {
-            if dynamic && period > first && !self.period_is_complete(period) {
-                break;
-            }
+        for period in self.oldest_listed_period()..=newest {
             let adaptation_sets = self.adaptation_sets(&sets, period)?;
             if adaptation_sets.is_empty() {
                 continue;
@@ -1486,9 +1503,8 @@ impl DashSink {
         }
         // a live MPD turns static once every input has ended
         let dynamic = self.is_live();
-        let low_latency = self.low_latency_presentation();
-        if let Some(presentation) = low_latency.filter(|_| dynamic) {
-            self.check_segment_lengths(presentation.start)?;
+        if self.low_latency && dynamic {
+            self.check_segment_lengths()?;
         }
         let mut end_secs = 0.0f64;
         let mut shortest_listed_secs = f64::INFINITY;
@@ -1515,8 +1531,8 @@ impl DashSink {
             minimum_update_period_secs: milliseconds(self.minimum_update_period_ms)
                 .filter(|_| dynamic),
             min_buffer_time_secs: Some(self.min_buffer_time_ms as f64 / 1000.0),
-            availability_start_unix: low_latency
-                .map(|presentation| presentation.availability_start_unix)
+            availability_start_unix: self
+                .low_latency_availability_start()
                 .or(self.availability_start_unix)
                 .filter(|_| dynamic),
             publish_time_unix: dynamic.then(unix_now),
@@ -1672,29 +1688,89 @@ impl DashSink {
         if !state.held.is_empty() || self.inputs.iter().any(|i| !i.early_cues.is_empty()) {
             return Ok(true);
         }
-        let Some(splice_ns) = self.splices.next_splice_ns() else {
+        let length_limit_ns = match state.track.entry {
+            SampleEntryInfo::Video { .. } => None,
+            _ => self.latest_video_cut_ns(),
+        };
+        let Some(limit_ns) = self
+            .splices
+            .next_splice_ns()
+            .into_iter()
+            .chain(length_limit_ns)
+            .min()
+        else {
             return Ok(false);
         };
         let timeline = state.track.timeline();
         Ok(run.presented(&timeline)?.is_some_and(|span| {
-            ticks_to_ns(span.end, timeline.timescale) > splice_ns + SPLICE_TOLERANCE_NS
+            ticks_to_ns(span.end, timeline.timescale) > limit_ns + SPLICE_TOLERANCE_NS
         }))
+    }
+
+    // the latest its open segment can end without the next one starting a new Period
+    fn latest_cut_ns(&self, index: RepresentationIndex) -> Option<u64> {
+        let state = self.representation_state(index);
+        let decides = self.low_latency
+            && self.minimum_update_period_ms > 0
+            && matches!(state.track.entry, SampleEntryInfo::Video { .. })
+            && state.track.dependency_id.is_none()
+            && state.period + 1 == self.splices.period_count();
+        let grid = state.chunks.grid(state.period).filter(|_| decides)?;
+        Some(grid.latest_start_ns(
+            self.period_start(state.period),
+            state.next_number + 1,
+            state.track.timescale,
+        ))
+    }
+
+    // the other inputs wait there, since only the next video keyframe tells whether a new Period starts
+    fn latest_video_cut_ns(&self) -> Option<u64> {
+        self.representation_indices()
+            .filter(|index| !self.inputs[index.input].upstream_ended)
+            .filter_map(|index| self.latest_cut_ns(index))
+            .min()
+    }
+
+    // feeds the media ahead of `sample`, and returns the rest
+    fn start_period(
+        &mut self,
+        index: RepresentationIndex,
+        run: MediaRun,
+        sample: SyncSample,
+    ) -> Result<MediaRun, G2gError> {
+        self.splices.start_period(MediaTime {
+            ticks: sample.presentation_time,
+            timescale: self.representation_state(index).track.timescale,
+        });
+        let MediaRun::Fmp4(fragment) = run else {
+            return Ok(run);
+        };
+        let split = split_fragment(fragment, sample.index)?;
+        if !split.before.is_empty() {
+            self.feed(index, MediaRun::Fmp4(split.before))?;
+        }
+        Ok(MediaRun::Fmp4(split.after))
     }
 
     // a new Period starts at the lead input's first keyframe at or after the splice time, and media of the other inputs past the splice time waits for it
     fn admit(&mut self, index: RepresentationIndex, mut run: MediaRun) -> Result<(), G2gError> {
-        if !self.decides_periods(index) {
-            if self.must_hold(index, &run)? {
-                self.inputs[index.input].representations[index.track]
-                    .held
-                    .push_back(run);
-                return Ok(());
-            }
-            return self.feed(index, run);
+        let decides = self.decides_periods(index);
+        if !decides && self.must_hold(index, &run)? {
+            self.inputs[index.input].representations[index.track]
+                .held
+                .push_back(run);
+            return Ok(());
         }
         let timeline = self.representation_state(index).track.timeline();
         let mut started = false;
-        while let Some(splice_ns) = self.splices.next_splice_ns() {
+        let video_cut_ns = self.latest_video_cut_ns();
+        if let Some(latest_ns) = self.latest_cut_ns(index) {
+            if let Some(sample) = run.sync_sample_at_or_after(latest_ns, &timeline)? {
+                run = self.start_period(index, run, sample)?;
+                started = true;
+            }
+        }
+        while let Some(splice_ns) = self.splices.next_splice_ns().filter(|_| decides) {
             // an input that is already past the splice time cannot be cut there
             let earliest_ns = self
                 .representation_indices()
@@ -1705,21 +1781,11 @@ impl DashSink {
             let Some(sample) = run.sync_sample_at_or_after(earliest_ns, &timeline)? else {
                 break;
             };
-            self.splices.start_period(MediaTime {
-                ticks: sample.presentation_time,
-                timescale: timeline.timescale,
-            });
+            run = self.start_period(index, run, sample)?;
             started = true;
-            if let MediaRun::Fmp4(fragment) = run {
-                let split = split_fragment(fragment, sample.index)?;
-                if !split.before.is_empty() {
-                    self.feed(index, MediaRun::Fmp4(split.before))?;
-                }
-                run = MediaRun::Fmp4(split.after);
-            }
         }
         self.feed(index, run)?;
-        if started {
+        if started || self.latest_video_cut_ns() != video_cut_ns {
             self.release_held()?;
         }
         Ok(())
@@ -1794,10 +1860,10 @@ impl DashSink {
         let mut route_chunk = None;
         let closed = if low_latency || sends_route_chunks {
             let state = &mut input.representations[index.track];
-            if let Some(grid) = state.chunks.grid.filter(|_| low_latency) {
+            if low_latency {
                 // aac frames do not fill a segment exactly, so cuts counted from the last cut drift
-                let next_segment = state.next_number + 1 - FIRST_SEGMENT_NUMBER;
-                segmenter.cut_next_at(grid.start_ticks(next_segment));
+                let grid = state.chunks.grid(state.period);
+                segmenter.cut_next_at(grid.map(|grid| grid.start_ticks(state.next_number + 1)));
             }
             let ticks_before = segmenter.open_duration_ticks();
             let closed = segmenter.push(run, target_ns)?;
@@ -1830,7 +1896,7 @@ impl DashSink {
             segmenter.push(run, target_ns)?
         };
         for segment in closed {
-            self.close_segment(index, segment)?;
+            self.close_segment(index, segment, SegmentEnd::Keyframe)?;
         }
         match route_chunk {
             Some(chunk) => self.send_route_chunk(index, run, chunk),
@@ -1944,13 +2010,19 @@ impl DashSink {
             .segment(&frame, target_ns)
             .map_err(|reason| self.input_refusal(input, reason))?;
         if let Some(segment) = closed {
-            self.close_segment(index, segment)?;
+            let end = if starts_period {
+                SegmentEnd::PeriodOrStream
+            } else {
+                SegmentEnd::Keyframe
+            };
+            self.close_segment(index, segment, end)?;
         }
         self.inputs[input].representations[track].period = period;
         Ok(())
     }
 
     fn finish_segment(&mut self, index: RepresentationIndex) -> Result<(), G2gError> {
+        self.complete_growing_file(index);
         let state = &mut self.inputs[index.input];
         let open = match &mut state.mpeg_ts {
             Some(ts) => ts
@@ -1959,7 +2031,7 @@ impl DashSink {
             None => state.fmp4_segmenters[index.track].finish(),
         };
         match open {
-            Some(segment) => self.close_segment(index, segment),
+            Some(segment) => self.close_segment(index, segment, SegmentEnd::PeriodOrStream),
             None => Ok(()),
         }
     }
@@ -1981,7 +2053,6 @@ impl DashSink {
     fn finish_input(&mut self, input: usize) -> Result<(), G2gError> {
         for track in 0..self.inputs[input].representations.len() {
             let index = RepresentationIndex { input, track };
-            self.complete_growing_file(index);
             self.finish_segment(index)?;
             if self.low_latency {
                 let state = self.representation_state(index);
