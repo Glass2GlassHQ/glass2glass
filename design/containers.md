@@ -1540,6 +1540,16 @@ remux of B-frame video keeps its place against the audio.
 The progressive layout sorts the track's pts instead, which also covers a stream
 that has no dts at all.
 
+A track whose first frame comes after its `Segment` start keeps that distance: its
+first `tfdt` is later, or it has a leading empty edit in the progressive layout,
+which the MP4 demuxers add to the track's timestamps.
+The media edit of a progressive track starts at its first presented frame, and a
+reorder delay ahead of that frame is part of the empty edit. ffmpeg drops the delay
+when the media edit starts earlier.
+Several tracks in one muxer count from the earliest one, as in gst's `qtmux`. With
+`cmaf` each track counts from its `Segment` start, because the other tracks of the
+presentation come from other muxers (`m2900_mp4_late_tracks`).
+
 Negative composition offsets move a track's presentation times up until the
 most negative one lands on its decode time, as gst's `qtdemux` does with its
 `cslg_shift`, and `Mp4DemuxN` moves the track's edit-list segment by the same

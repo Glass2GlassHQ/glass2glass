@@ -12,6 +12,7 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 - M2889: `matroskamux` writes the `Projection` and `StereoMode` elements, and `matroskademux` reads them back.
 - M2888: the H.26x parsers read the sphere rotation SEI into the pose, and `h265parse spherical-projection` writes projection and rotation SEIs.
 - M2887: raw H.26x with B frames gets decode times, and `dashsink` and `hlssink` count presentation time from the edit list.
+- M2900: `mp4mux` keeps the offset between tracks that start apart, and the MP4 demuxers read it from a leading empty edit.
 - M2879: `dashsink` and HLS-derived MPDs write `AdaptationSet@id`.
 - M2878: `dashsink route-protocol=dvb-mabr` sends its session as DVB-MABR.
 - M2877: `routesrc protocol=dvb-mabr` receives a DVB-MABR session over FLUTE.

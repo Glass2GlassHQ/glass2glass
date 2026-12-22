@@ -441,6 +441,8 @@ pub(crate) struct TrackHeader {
     /// 1024-sample priming. `0` when there is no edit list or it has no media
     /// edit.
     pub(crate) media_start: u64,
+    // how long after the movie the track starts, the elst's leading empty edits
+    delay_ns: u64,
     // timescale ticks, exclusive: the end of the elst's last edit
     pub(crate) media_stop: Option<u64>,
     // the media between consecutive edits that neither presents, in order
@@ -511,6 +513,7 @@ impl TrackHeader {
             cenc: None,
             tags: track_tags(&[], None, Some(orientation)),
             media_start: 0,
+            delay_ns: 0,
             media_stop: None,
             edit_gaps: Vec::new(),
             replayed_edits: Vec::new(),
@@ -548,7 +551,7 @@ impl TrackHeader {
             start: ticks_to_ns(self.media_start, self.timescale),
             stop: self.media_stop.map(|stop| {
                 let stop_ns = ticks_to_ns(stop, self.timescale);
-                stop_ns - self.cut_before_ns(stop_ns)
+                (stop_ns - self.cut_before_ns(stop_ns)).saturating_add(self.delay_ns)
             }),
             ..Segment::new()
         }
@@ -573,19 +576,24 @@ impl TrackHeader {
     // them cut out. A sample no edit presents still has to be decoded, as a
     // reference, so it goes past the segment's stop, where the decoder drops it.
     pub(crate) fn edited_sample(&self, sample: Sample) -> Sample {
+        let delay_ns = self.delay_ns;
         let Some(stop) = self.presentation_segment().stop else {
-            return sample;
+            return Sample {
+                pts_ns: sample.pts_ns.saturating_add(delay_ns),
+                dts_ns: sample.dts_ns.saturating_add(delay_ns),
+                ..sample
+            };
         };
         let gap = self
             .gap_from(sample.pts_ns)
             .filter(|gap| sample.pts_ns < gap.media_ns.end);
         let pts_ns = match gap {
             Some(gap) => stop.saturating_add(sample.pts_ns - gap.media_ns.start),
-            None => sample.pts_ns - self.cut_before_ns(sample.pts_ns),
+            None => (sample.pts_ns - self.cut_before_ns(sample.pts_ns)).saturating_add(delay_ns),
         };
         Sample {
             pts_ns,
-            dts_ns: sample.dts_ns - self.cut_before_ns(sample.dts_ns),
+            dts_ns: (sample.dts_ns - self.cut_before_ns(sample.dts_ns)).saturating_add(delay_ns),
             ..sample
         }
     }
@@ -603,7 +611,8 @@ impl TrackHeader {
             let presented_ns = ticks_to_ns(
                 self.media_start.saturating_add(edit.presented_from),
                 self.timescale,
-            );
+            )
+            .saturating_add(self.delay_ns);
             let overlaps = |sample: &Sample| {
                 sample.pts_ns < media_ns.end
                     && sample.pts_ns.saturating_add(sample.duration_ns) > media_ns.start
@@ -651,15 +660,15 @@ impl TrackHeader {
     // keyframe before them. The ones decoded only as references go past the
     // segment's stop, where the decoder drops them.
     pub(crate) fn edited_samples(&self, samples: Vec<Sample>) -> Vec<Sample> {
-        let Some(stop_ns) = self.presentation_segment().stop else {
-            return samples;
-        };
         if self.replayed_edits.is_empty() {
             return samples
                 .into_iter()
                 .map(|sample| self.edited_sample(sample))
                 .collect();
         }
+        let Some(stop_ns) = self.presentation_segment().stop else {
+            return samples;
+        };
         if matches!(self.kind, TrackKind::Audio { .. }) {
             return self.edited_audio_samples(samples);
         }
@@ -670,7 +679,8 @@ impl TrackHeader {
             let presented_ns = ticks_to_ns(
                 self.media_start.saturating_add(edit.presented_from),
                 self.timescale,
-            );
+            )
+            .saturating_add(self.delay_ns);
             let presented = |sample: &Sample| media_ns.contains(&sample.pts_ns);
             let (Some(first), Some(last)) = (
                 samples.iter().position(presented),
@@ -829,6 +839,9 @@ pub(crate) fn parse_all_tracks(data: &[u8]) -> Result<Vec<TrackHeader>, G2gError
                     ..edit
                 })
                 .collect();
+            if let Some(movie) = movie_timescale {
+                header.delay_ns = ticks_to_ns(leading_empty_ticks(&edits), movie);
+            }
             let spans =
                 movie_timescale.and_then(|movie| presented_spans(&edits, movie, header.timescale));
             let is_video = matches!(header.kind, TrackKind::Video { .. });
@@ -947,6 +960,7 @@ fn parse_trak(trak: &[u8]) -> Result<Option<TrackHeader>, G2gError> {
         cenc: cenc_track(cenc, stbl)?,
         tags,
         media_start: edit_media_start(&edit_list(trak)),
+        delay_ns: 0,
         media_stop: None,
         edit_gaps: Vec::new(),
         replayed_edits: Vec::new(),
@@ -1010,6 +1024,14 @@ pub(crate) fn edit_media_start(edits: &[Edit]) -> u64 {
         .iter()
         .find(|edit| edit.media_time >= 0)
         .map_or(0, |edit| edit.media_time as u64)
+}
+
+// movie timescale
+fn leading_empty_ticks(edits: &[Edit]) -> u64 {
+    edits
+        .iter()
+        .take_while(|edit| edit.media_time < 0)
+        .fold(0, |total, edit| total.saturating_add(edit.segment_duration))
 }
 
 // The media spans the edits after the leading empty ones present, in media
@@ -4299,6 +4321,7 @@ mod tests {
             cenc: None,
             tags: TagList::default(),
             media_start: edit_media_start(&edits),
+            delay_ns: 0,
             media_stop: Some(second_end),
             edit_gaps: edit_gaps(&spans, MEDIA_TIMESCALE),
             replayed_edits: Vec::new(),
@@ -4379,6 +4402,7 @@ mod tests {
             cenc: None,
             tags: TagList::default(),
             media_start: edit_media_start(&edits),
+            delay_ns: 0,
             media_stop: replayed_media_stop(edit_media_start(&edits), &replayed),
             edit_gaps: Vec::new(),
             replayed_edits: replayed,

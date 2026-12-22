@@ -198,6 +198,16 @@ impl InputPriming {
         self.first_media_ns[input].is_some()
     }
 
+    // how long after its segment start an input's first frame comes, `None` before that frame
+    pub(crate) fn lateness_ns(&self, input: usize) -> Option<u64> {
+        self.first_media_ns[input].map(|first| first.saturating_sub(self.segment_start_ns[input]))
+    }
+
+    // the timestamp an input's track counts its media from, priming included
+    pub(crate) fn media_zero_ns(&self, input: usize) -> u64 {
+        self.segment_start_ns[input].saturating_sub(self.priming_ns(input))
+    }
+
     pub(crate) fn priming_ns(&self, input: usize) -> u64 {
         let first = self.first_media_ns[input].unwrap_or(0);
         self.segment_start_ns[input].saturating_sub(first)

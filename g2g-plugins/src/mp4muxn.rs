@@ -272,6 +272,10 @@ pub struct Mp4MuxN {
     /// Per-track end (ns) of the last text cue written, so the run before the next
     /// one can be filled with an empty sample (see the gap note in `emit_au`).
     text_end_ns: Vec<u64>,
+    // the lateness every track shares, which the file leaves out
+    shared_lateness_ns: u64,
+    // where each track's first sample presents, `None` until it is written
+    track_delay_ns: Vec<Option<u64>>,
     header_written: bool,
     /// Global moof sequence number (1-based, increasing across the movie).
     sequence: u64,
@@ -580,6 +584,8 @@ impl LeadingMoov {
             .iter()
             .enumerate()
             .map(|(input, &media_time)| TrackEdit {
+                // a fragmented track's first tfdt has its delay
+                delay: 0,
                 media_time,
                 segment_duration: segment_duration(input),
             })
@@ -713,6 +719,8 @@ impl Mp4MuxN {
             composition_delays: None,
             cdp_seq: alloc::vec![0; inputs],
             text_end_ns: alloc::vec![0; inputs],
+            shared_lateness_ns: 0,
+            track_delay_ns: alloc::vec![None; inputs],
             header_written: false,
             sequence: 0,
             emitted: 0,
@@ -1138,6 +1146,36 @@ impl Mp4MuxN {
             .map_or(0, |delays| delays[input].delay_ns)
     }
 
+    fn shared_lateness_ns(&self) -> u64 {
+        if self.cmaf {
+            // the other tracks of a CMAF presentation come from other muxers
+            return 0;
+        }
+        (0..self.inputs)
+            .filter(|&input| !matches!(self.kinds[input], Some(PadKind::Text(_))))
+            .filter_map(|input| self.priming.lateness_ns(input))
+            .min()
+            .unwrap_or(0)
+    }
+
+    fn start_track(&mut self, input: usize, first_dts_ns: u64) {
+        let zero_ns = self
+            .priming
+            .media_zero_ns(input)
+            .saturating_add(self.shared_lateness_ns);
+        if matches!(self.kinds[input], Some(PadKind::Text(_))) {
+            // an empty sample fills the time ahead of the first cue
+            self.text_end_ns[input] = zero_ns;
+            self.track_delay_ns[input] = Some(0);
+            return;
+        }
+        let delay_ns = first_dts_ns.saturating_sub(zero_ns);
+        self.track_delay_ns[input] = Some(delay_ns);
+        if self.fragmented {
+            self.decode_time[input] = ns_to_ticks(delay_ns, self.timescale(input));
+        }
+    }
+
     // `None` while a reordered track's opening frames wait for the first decode time behind them
     fn settled_composition_delays(&self) -> Option<Vec<CompositionDelay>> {
         if !self.fragmented {
@@ -1506,6 +1544,9 @@ impl Mp4MuxN {
         }
         let pts_ns = frame.timing.pts_ns;
         let dts_ns = decode_time_ns(&frame.timing);
+        if self.track_delay_ns[input].is_none() {
+            self.start_track(input, dts_ns);
+        }
         self.measure_last_duration(input, dts_ns);
         if let Some(init) = self
             .sample_entry_changes
@@ -2054,9 +2095,27 @@ impl Mp4MuxN {
             return Ok(());
         }
         let mut samples = core::mem::take(&mut self.samples);
-        let presentation_delays: Vec<u64> = (0..self.inputs)
-            .map(|input| Self::restore_decode_order(&mut samples, input))
-            .collect();
+        let mut media_times = self.media_starts();
+        let mut track_delays_ns = Vec::with_capacity(self.inputs);
+        for (input, media_time) in media_times.iter_mut().enumerate() {
+            *media_time += Self::restore_decode_order(&mut samples, input);
+            let track = || samples.iter().filter(|sample| sample.input == input);
+            let first_decoded = track().map(|sample| sample.dts).min();
+            let first_presented = track()
+                .map(|sample| sample.dts + u64::from(sample.composition_offset))
+                .min();
+            let (Some(first_decoded), Some(first_presented)) = (first_decoded, first_presented)
+            else {
+                track_delays_ns.push(None);
+                continue;
+            };
+            // ffmpeg skips the time between the start of an edit and its first frame
+            let skipped = (first_presented - first_decoded).saturating_sub(*media_time);
+            *media_time += skipped;
+            let delay_ns = self.track_delay_ns[input].unwrap_or(0);
+            track_delays_ns.push(Some(delay_ns + ticks_to_ns(skipped, self.timescale(input))));
+        }
+        let shared_delay_ns = track_delays_ns.iter().flatten().min().copied().unwrap_or(0);
         let head = if self.image_sequence {
             self.image_sequence_head()?
         } else {
@@ -2090,8 +2149,7 @@ impl Mp4MuxN {
                 .iter()
                 .map(|w| mdat_start.saturating_add(*w))
                 .collect();
-            let starts = self.media_starts();
-            let tables: Vec<Option<TrackTables>> = (0..self.inputs)
+            let mut tables: Vec<Option<TrackTables>> = (0..self.inputs)
                 .map(|input| {
                     self.inits[input].as_ref().map(|init| TrackTables {
                         later_sample_entries: self.later_sample_entries[input].clone(),
@@ -2101,20 +2159,29 @@ impl Mp4MuxN {
                             &samples,
                             &offsets,
                             force_co64,
-                            starts[input] + presentation_delays[input],
+                            media_times[input],
                         )
                     })
                 })
                 .collect();
-            let edits: Vec<TrackEdit> = starts
+            let edits: Vec<TrackEdit> = media_times
                 .iter()
-                .zip(&presentation_delays)
                 .zip(&tables)
-                .map(|((&media_time, &delay), tables)| TrackEdit {
-                    media_time: media_time + delay,
+                .zip(&track_delays_ns)
+                .map(|((&media_time, tables), delay_ns)| TrackEdit {
+                    delay: ns_to_ticks(
+                        delay_ns.map_or(0, |delay_ns| delay_ns - shared_delay_ns),
+                        MOVIE_TIMESCALE,
+                    ),
+                    media_time,
                     segment_duration: tables.as_ref().map_or(0, |t| t.track_duration),
                 })
                 .collect();
+            for (table, edit) in tables.iter_mut().zip(&edits) {
+                if let Some(table) = table {
+                    table.track_duration += edit.delay;
+                }
+            }
             let mut moov = av_moov(&self.inits, Some(&tables), &metadata, &edits);
             let moov_start = if self.faststart {
                 head_len
@@ -2868,9 +2935,10 @@ impl MultiInputElement for Mp4MuxN {
             }
             if self.composition_delays.is_none() {
                 self.composition_delays = self.settled_composition_delays();
-            }
-            if self.composition_delays.is_none() {
-                return Ok(());
+                if self.composition_delays.is_none() {
+                    return Ok(());
+                }
+                self.shared_lateness_ns = self.shared_lateness_ns();
             }
             // Release AUs now safe to emit, in global PTS order.
             while let Some((track, frame)) = self
@@ -2967,6 +3035,7 @@ pub(crate) fn av_moov(
         // A track's presentation start: what the muxer learned per input, or
         // the codec's own delay (Opus pre-skip) when it has nothing better.
         let edit = edits.get(i).copied().unwrap_or(TrackEdit {
+            delay: 0,
             media_time: u64::from(track_pre_skip(track)),
             segment_duration: 0,
         });
@@ -3603,6 +3672,8 @@ fn track_pre_skip(init: &TrackInit) -> u32 {
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct TrackEdit {
+    // movie timescale, how long after the movie the track starts
+    delay: u64,
     media_time: u64,
     // movie timescale, 0 means to the end of the media
     segment_duration: u64,
@@ -3620,11 +3691,19 @@ fn presentation_duration(presentation_end: u64, media_time: u64, timescale: u32)
 /// fragmented layout's `moov` until it is written again at EOS. Empty for a
 /// track with no delay to trim.
 fn edts(edit: TrackEdit) -> Vec<u8> {
-    if edit.media_time == 0 {
+    if edit.media_time == 0 && edit.delay == 0 {
         return Vec::new();
     }
+    // media_time -1 marks an empty edit
+    const EMPTY_EDIT: i32 = -1;
     let mut p = Vec::new();
-    p.extend_from_slice(&1u32.to_be_bytes()); // entry count
+    let entry_count = 1 + u32::from(edit.delay > 0);
+    p.extend_from_slice(&entry_count.to_be_bytes());
+    if edit.delay > 0 {
+        p.extend_from_slice(&(edit.delay as u32).to_be_bytes());
+        p.extend_from_slice(&EMPTY_EDIT.to_be_bytes());
+        p.extend_from_slice(&0x0001_0000u32.to_be_bytes()); // media rate 1.0
+    }
     p.extend_from_slice(&(edit.segment_duration as u32).to_be_bytes());
     // elst v0 media_time is an i32.
     p.extend_from_slice(&(edit.media_time.min(i32::MAX as u64) as u32).to_be_bytes());

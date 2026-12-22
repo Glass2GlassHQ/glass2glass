@@ -381,9 +381,6 @@ libraries installed.
   as fields and for streams whose VUI declares no reorder depth, and in
   `mpegtsmux` and `flvmux` for the opening frames the parsers leave without a
   dts.
-- **Late tracks in `mp4mux`:** a track whose first sample comes after its `Segment`
-  start is written from 0, so MPEG-TS video and audio that start apart lose that
-  offset. Write a later first `tfdt`, or an empty edit in the progressive layout.
 - **MXF essences:** DV-DIF pictures, A-law sound, and uncompressed pictures
   (the generic container's mapping and Avid's RGBA OP-Atom) in `mxfdemux`.
 - **H.265 tiles:** read encrypted tile sets, and let `fmp4demux` and a bare `decodebin`
