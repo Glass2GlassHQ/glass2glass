@@ -2041,6 +2041,7 @@ async fn prepare_graph<'a>(
                     Some(GraphNodeRef::FanoutSource(src)) => src.set_bus(bus.clone()),
                     Some(GraphNodeRef::Element(elem)) => elem.set_bus(bus.clone()),
                     Some(GraphNodeRef::Demux(demux)) => demux.set_bus(bus.clone()),
+                    Some(GraphNodeRef::Muxer(mux)) => mux.set_bus(bus.clone()),
                     _ => {}
                 }
             }

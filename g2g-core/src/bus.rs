@@ -301,6 +301,12 @@ pub enum BusMessage {
         action_event: alloc::string::String,
         outcome: Result<(), i32>,
     },
+    // gst videocompare's `videocompare` element message: how far each input after the first is from the first one's frame
+    VideoCompare {
+        element: alloc::string::String,
+        pts_ns: u64,
+        distances: alloc::vec::Vec<f64>,
+    },
 }
 
 /// What a restarting source is doing, gst `fallbacksrc`'s `status`.

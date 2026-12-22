@@ -580,6 +580,9 @@ pub trait DynMultiInputElement: ElementBound {
     /// Dyn-safe mirror of [`MultiInputElement::set_log_category`].
     fn set_log_category(&mut self, _category: alloc::string::String) {}
 
+    /// Dyn-safe mirror of [`MultiInputElement::set_bus`].
+    fn set_bus(&mut self, _bus: BusHandle) {}
+
     /// Consume this element into its graph-runner muxer arm, the fan-in
     /// analog of
     /// [`DynAsyncElement::drive_transform_arm`](crate::element::DynAsyncElement::drive_transform_arm).
@@ -754,6 +757,10 @@ impl<T: MultiInputElement> DynMultiInputElement for T {
 
     fn set_log_category(&mut self, category: alloc::string::String) {
         MultiInputElement::set_log_category(self, category)
+    }
+
+    fn set_bus(&mut self, bus: BusHandle) {
+        MultiInputElement::set_bus(self, bus)
     }
 
     fn drive_muxer_arm<'s>(
@@ -955,6 +962,10 @@ impl MultiInputElement for MuxRef<'_> {
     fn set_log_category(&mut self, category: alloc::string::String) {
         self.0.set_log_category(category)
     }
+
+    fn set_bus(&mut self, bus: BusHandle) {
+        self.0.set_bus(bus)
+    }
 }
 
 /// Forwarding impl so a borrowed `&mut dyn DynMultiInputElement` can be boxed
@@ -1101,6 +1112,10 @@ impl<'b> DynMultiInputElement for &'b mut (dyn DynMultiInputElement + 'b) {
 
     fn set_log_category(&mut self, category: alloc::string::String) {
         (**self).set_log_category(category)
+    }
+
+    fn set_bus(&mut self, bus: BusHandle) {
+        (**self).set_bus(bus)
     }
 
     fn drive_muxer_arm<'s>(

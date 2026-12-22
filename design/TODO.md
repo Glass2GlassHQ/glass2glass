@@ -526,7 +526,7 @@ unless it says otherwise.
   `flitetestsrc` / `festival`, `ssdobjectdetector`.
 - **gst-plugins-rs:** `gifenc` / `gifdec`, `gopbuffer`, `textwrap`,
   `jsongstenc` / `jsongstparse`, `gstregex`,
-  `colordetect`, `videocompare`, `uriplaylistbin`, `ndisrc` / `ndisink`,
+  `colordetect`, `uriplaylistbin`, `ndisrc` / `ndisink`,
   `originalbuffersave` / `originalbufferrestore`.
 
 ## Browser / Wasm

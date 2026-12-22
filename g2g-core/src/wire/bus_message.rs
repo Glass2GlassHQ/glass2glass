@@ -28,6 +28,7 @@ const BUS_RECEIVE_TIMEOUT: u8 = 10;
 const BUS_SOURCE_RESTART: u8 = 11;
 const BUS_METADATA_RECORD: u8 = 12;
 const BUS_CUSTOM: u8 = 13;
+const BUS_VIDEO_COMPARE: u8 = 14;
 
 pub fn encode_bus_message(message: &BusMessage) -> Result<Vec<u8>, WireError> {
     let mut w = Writer::with_capacity(32);
@@ -144,6 +145,16 @@ pub fn encode_bus_message(message: &BusMessage) -> Result<Vec<u8>, WireError> {
             w.u8(BUS_CUSTOM);
             w.u64(*code);
         }
+        BusMessage::VideoCompare {
+            element,
+            pts_ns,
+            distances,
+        } => {
+            w.u8(BUS_VIDEO_COMPARE);
+            w.str(element);
+            w.u64(*pts_ns);
+            put_f64s(&mut w, distances);
+        }
         _ => return Err(WireError::BadTag),
     }
     Ok(w.buf)
@@ -203,6 +214,11 @@ pub fn decode_bus_message(bytes: &[u8]) -> Result<BusMessage, WireError> {
             record: r.str()?,
         },
         BUS_CUSTOM => BusMessage::Custom(r.u64()?),
+        BUS_VIDEO_COMPARE => BusMessage::VideoCompare {
+            element: r.str()?,
+            pts_ns: r.u64()?,
+            distances: get_f64s(&mut r)?,
+        },
         _ => return Err(WireError::BadTag),
     };
     if r.pos != bytes.len() {
@@ -682,6 +698,11 @@ mod tests {
             pts_ns: 5,
             peak_db: Vec::from([-1.5, f64::NEG_INFINITY]),
             rms_db: Vec::from([-3.0, f64::NEG_INFINITY]),
+        });
+        roundtrip(BusMessage::VideoCompare {
+            element: "compare".into(),
+            pts_ns: 6,
+            distances: Vec::from([0.0, 12.0]),
         });
         roundtrip(BusMessage::SourceRestart {
             element: "src".into(),

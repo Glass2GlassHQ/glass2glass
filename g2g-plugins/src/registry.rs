@@ -1923,6 +1923,13 @@ pub fn default_registry() -> Registry {
         MuxerFactory::new("smpte", |_inputs| Box::new(crate::smpte::Smpte::new()))
             .with_input_kinds(&[StreamType::Video]),
     );
+    #[cfg(feature = "videocompare")]
+    reg.register_muxer(
+        MuxerFactory::new("videocompare", |inputs| {
+            Box::new(crate::videocompare::VideoCompare::new(inputs))
+        })
+        .with_input_kinds(&[StreamType::Video]),
+    );
     // The GPU sibling, same property surface (RGBA8 only, no `format`).
     #[cfg(feature = "wgpu-sink")]
     reg.register_muxer(
@@ -3485,6 +3492,7 @@ pub static FEATURE_GATED_ELEMENTS: &[FeatureGatedElement] = &{
         "jpeg2000dec" => "jpeg2000";
         "jpeg2000enc" => "jpeg2000";
         "hqdn3d" => "hqdn3d";
+        "videocompare" => "videocompare";
         "dav1ddec" => "dav1d";
         "rav1ddec" => "rav1d";
         "dav2ddec" => "dav2d";

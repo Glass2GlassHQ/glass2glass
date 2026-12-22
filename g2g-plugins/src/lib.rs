@@ -516,6 +516,8 @@ pub mod timecodestamper;
 pub mod timeoverlay;
 pub mod videobalance;
 pub mod videobox;
+#[cfg(feature = "videocompare")]
+pub mod videocompare;
 pub mod videoconvert;
 pub mod videoconvertscale;
 pub mod videocrop;

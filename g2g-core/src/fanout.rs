@@ -1162,6 +1162,9 @@ pub trait MultiInputElement: ElementBound {
     /// See [`set_instance_name`](Self::set_instance_name).
     fn set_log_category(&mut self, _category: alloc::string::String) {}
 
+    /// The run's bus, mirroring [`AsyncElement::set_bus`]. Default: ignore.
+    fn set_bus(&mut self, _bus: crate::bus::BusHandle) {}
+
     /// Runtime properties this muxer exposes, mirroring
     /// [`AsyncElement::properties`]. Default:
     /// none. A muxer overrides this (with `set_property` / `get_property`) to be

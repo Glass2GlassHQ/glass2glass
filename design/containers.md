@@ -2467,6 +2467,18 @@ At 512x384 the masks are within 8 of 255 of gst's on a 48-point grid, for every
 transition. gst leaves the last row of its triangle-drawn masks unwritten, g2g
 fills it. An input that ends before the other is replaced with black.
 
+## videocompare
+
+`videocompare` passes its first input through and compares each frame with the
+frame every other input shows at that time, by perceptual hash. The hashes come
+from the `image_hasher` crate that gst's element uses, so `hash-algo` and
+`max-dist-threshold` mean the same and the distances are equal. When one distance
+is at or below the threshold it posts `BusMessage::VideoCompare` with the distance
+of every input. A reference frame waits until each other input has reached its
+timestamp or ended, and an input that ended keeps its last frame, so one still
+image can be looked for in a whole stream without `imagefreeze`. All inputs must
+have one size. gst's `dssim` algorithm is left out: `dssim-core` is AGPL.
+
 ## Adaptive streaming
 
 Adaptive streaming sits one layer above the demuxers: an HTTP byte source feeds
