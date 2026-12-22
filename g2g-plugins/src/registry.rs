@@ -67,6 +67,7 @@ use crate::fakesink::FakeSink;
 use crate::fakesrc::FakeSrc;
 use crate::filesink::FileSink;
 use crate::filesrc::FileSrc;
+use crate::flacenc::FlacEnc;
 use crate::flacparse::FlacParse;
 use crate::flvdemux::FlvDemux;
 use crate::g711::{AlawDec, AlawEnc, MulawDec, MulawEnc};
@@ -399,6 +400,7 @@ fn encode_provider(target: &Caps) -> Option<&'static [EncoderChoice]> {
         EncoderChoice::plain("atenc"),
     ];
     static OPUS: &[EncoderChoice] = &[EncoderChoice::plain("opusenc")];
+    static FLAC: &[EncoderChoice] = &[EncoderChoice::plain("flacenc")];
     static MULAW: &[EncoderChoice] = &[EncoderChoice::plain("mulawenc")];
     static ALAW: &[EncoderChoice] = &[EncoderChoice::plain("alawenc")];
     static ADPCM: &[EncoderChoice] = &[EncoderChoice::plain("adpcmenc")];
@@ -419,6 +421,7 @@ fn encode_provider(target: &Caps) -> Option<&'static [EncoderChoice]> {
         Caps::Audio { format, .. } => match format {
             AudioFormat::Aac => AAC,
             AudioFormat::Opus => OPUS,
+            AudioFormat::Flac => FLAC,
             AudioFormat::Mulaw => MULAW,
             AudioFormat::Alaw => ALAW,
             AudioFormat::ImaAdpcm => ADPCM,
@@ -857,6 +860,9 @@ pub fn default_registry() -> Registry {
         "videoconvertscale",
         || Box::new(VideoConvertScale::auto()),
     ));
+    reg.register_launch(LaunchFactory::of::<FlacEnc>("flacenc", || {
+        Box::new(FlacEnc::new())
+    }));
     reg.register_launch(LaunchFactory::of::<WavEnc>("wavenc", || {
         Box::new(WavEnc::new())
     }));

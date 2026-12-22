@@ -640,6 +640,8 @@ impl FlvMuxN {
             // than forwarded into the byte stream.
             PipelinePacket::Segment(_) => return Ok(()),
             PipelinePacket::Tick => {}
+            // `flacenc` patches its own stream header, not the muxed bytes
+            PipelinePacket::Overwrite { .. } => return Ok(()),
             other => {
                 out.push(other).await?;
                 return Ok(());

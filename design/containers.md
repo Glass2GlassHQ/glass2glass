@@ -116,6 +116,27 @@ into frames sized by each frame's TOC byte, carried as the `samr` / `sawb`
 of the first frame, since `ffmpegaudiodec` opens a tagged stream on one. Input
 that does not open on the magic, an MP4 track's samples, passes through.
 
+## flacenc
+
+`flacenc` writes a native FLAC stream (RFC 9639) from `PcmS16Le` or `PcmS24Le`,
+one to eight channels. `flacframe.rs` codes one block: it tries the constant,
+verbatim, fixed and linear predictor subframes and the four stereo assignments,
+and keeps the smallest. `quality` sets the same values gst's `flacenc` does. The
+libFLAC search switches (`exhaustive-model-search`, `qlp-coeff-prec-search`,
+`escape-coding`, `loose-mid-side-stereo`, `rice-parameter-search-dist`) and
+`seekpoints` are not properties here.
+
+The first frame out is the `fLaC` header, which `matroskamux`, `oggmux` and
+`eflvmux` take as codec config. `mp4mux` takes no FLAC. The sample count, the
+frame sizes and the MD5 of the samples are known only at the end, so STREAMINFO
+opens with zeros and a `PipelinePacket::Overwrite` fills them in at EOS, which
+`filesink` applies. The muxers drop that packet, because its offset counts bytes
+of the FLAC stream. New caps finish the stream and start another one, with its
+own header.
+
+A channel layout other than the FLAC default for its channel count goes into the
+`WAVEFORMATEXTENSIBLE_CHANNEL_MASK` comment, as ffmpeg and libFLAC write it.
+
 ## Uncompressed video in containers
 
 `avidemux`, `matroskademux` and `qtdemux` emit an uncompressed video stream as

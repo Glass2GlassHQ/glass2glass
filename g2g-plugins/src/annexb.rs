@@ -1124,6 +1124,10 @@ impl BitWriter {
         }
     }
 
+    pub(crate) fn as_bytes(&self) -> &[u8] {
+        &self.buf
+    }
+
     pub(crate) fn into_bytes(self) -> Vec<u8> {
         self.buf
     }

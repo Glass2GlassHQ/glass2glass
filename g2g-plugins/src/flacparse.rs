@@ -331,8 +331,8 @@ pub(crate) fn complete_header_len(
     }
 }
 
-const STREAMINFO_LEN: usize = 34;
-const STREAMINFO_BLOCK_TYPE: u8 = 0;
+pub(crate) const STREAMINFO_LEN: usize = 34;
+pub(crate) const STREAMINFO_BLOCK_TYPE: u8 = 0;
 const LAST_METADATA_BLOCK: u8 = 0x80;
 
 // the STREAMINFO block body of a native `fLaC` header, `None` when its first block is not a whole STREAMINFO
@@ -372,7 +372,7 @@ pub(crate) fn parse_streaminfo(header: &[u8]) -> Option<StreamInfo> {
 }
 
 /// CRC-8 (polynomial 0x07, init 0), the FLAC frame-header checksum.
-fn crc8(data: &[u8]) -> u8 {
+pub(crate) fn crc8(data: &[u8]) -> u8 {
     let mut crc = 0u8;
     for &b in data {
         crc ^= b;
@@ -390,7 +390,7 @@ fn crc8(data: &[u8]) -> u8 {
 // the FLAC frame footer checksum starts from zero
 const FLAC_CRC16_POLYNOMIAL: u16 = 0x8005;
 
-fn crc16(data: &[u8]) -> u16 {
+pub(crate) fn crc16(data: &[u8]) -> u16 {
     data.iter()
         .fold(0, |crc, &b| crc16_update(FLAC_CRC16_POLYNOMIAL, crc, b))
 }

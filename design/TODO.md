@@ -342,6 +342,8 @@ libraries installed.
 
 ## Containers
 
+- FLAC tracks in MP4 (the `fLaC` sample entry with its `dfLa` box): `mp4mux`
+  writes none and the MP4 demuxers read none.
 - **FLV:** Speex decode (no Speex encoder exists anywhere to build a validated
   decode vector, and gst's header-in-tag layout is rejected by libavcodec, so
   wiring a decoder would be an unvalidated claim).
@@ -450,8 +452,8 @@ The GStreamer names `g2g-inspect --gst` still answers with "unknown" or a hint,
 grouped by what a port would need. Each line is a future element (or family)
 unless it says otherwise.
 
-- **Audio encoders:** `flacenc`, `vorbisenc`, `lamemp3enc` / `twolamemp2enc`,
-  `fdkaacenc` on Linux, `webpenc`, `speexenc`, `wavpackenc`, `gsmenc`, `amrnbenc`
+- **Audio encoders:** `vorbisenc`, `lamemp3enc` / `twolamemp2enc`, `fdkaacenc`
+  on Linux, `webpenc`, `speexenc`, `wavpackenc`, `gsmenc`, `amrnbenc`
   / `voamrwbenc`, `sbcenc`, `lc3enc`, `ldacenc` (Bluetooth codecs pair with
   `a2dpsink` / `avdtpsink` / `avdtpsrc`).
 - **Audio decoders:** `speexdec`, `wavpackdec`, `gsmdec`, `amrnbdec` / `amrwbdec`,

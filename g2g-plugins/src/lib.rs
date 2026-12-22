@@ -71,6 +71,8 @@ pub mod ac3parse;
 pub mod adpcm;
 #[cfg(feature = "std")]
 pub mod amrparse;
+pub mod flacenc;
+mod flacframe;
 // Native FLAC stream parser (M774): frame-splits a `.flac` byte stream (the
 // re-framing `h264parse` analog for audio) and refines caps from STREAMINFO.
 pub mod flacparse;

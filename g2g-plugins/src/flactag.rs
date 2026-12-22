@@ -56,7 +56,7 @@ pub(crate) const FLAC_MARKER: &[u8; 4] = b"fLaC";
 /// Metadata block header bit 7: this is the last block before the audio.
 pub(crate) const FLAC_LAST_BLOCK: u8 = 0x80;
 /// A metadata block's length field is 24 bits, so nothing longer can be written.
-const MAX_FLAC_BLOCK_LEN: usize = (1 << 24) - 1;
+pub(crate) const MAX_FLAC_BLOCK_LEN: usize = (1 << 24) - 1;
 
 /// # Example
 ///
@@ -191,13 +191,14 @@ fn rewrite_header(header: &[u8], tags: &TagList) -> Option<Vec<u8>> {
             );
         }
     }
-    if bodies.is_empty() {
-        return None; // no STREAMINFO: not a FLAC header
-    }
+    native_header(&bodies)
+}
 
+// a native FLAC header of `(block type, body)` metadata blocks, `None` without a block or with one too long to write
+pub(crate) fn native_header(blocks: &[(u8, &[u8])]) -> Option<Vec<u8>> {
     let mut out = Vec::from(*FLAC_MARKER);
-    let last = bodies.len() - 1;
-    for (i, (kind, body)) in bodies.iter().enumerate() {
+    let last = blocks.len().checked_sub(1)?;
+    for (i, (kind, body)) in blocks.iter().enumerate() {
         if body.len() > MAX_FLAC_BLOCK_LEN {
             return None;
         }
