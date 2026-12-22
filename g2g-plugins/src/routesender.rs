@@ -11,7 +11,7 @@ use alloc::vec::Vec;
 
 use std::io;
 use std::net::UdpSocket;
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc};
 use std::time::Instant;
 
 use tokio::sync::{oneshot, watch};
@@ -32,6 +32,7 @@ const SEND_TIME_PERCENT: u32 = 90;
 const MEDIA_CLOCK_SPEEDUP_PER_THOUSAND: u64 = 1;
 // one segment on the wire and one waiting, past that the source is faster than real time
 const MAX_UNSENT_SEGMENTS: u64 = 2;
+const SIGNALLING_REPEAT: Duration = Duration::from_millis(100);
 
 #[derive(Debug)]
 pub(crate) struct RouteSegment {
@@ -60,15 +61,8 @@ struct QueuedManifest {
 
 #[derive(Debug)]
 enum Job {
-    StartFlow {
-        flow: RouteFlow,
-        init: Vec<u8>,
-        sent_segments: watch::Sender<u64>,
-    },
-    Segment {
-        flow: usize,
-        segment: QueuedSegment,
-    },
+    StartFlows(Vec<PacedFlow>),
+    Segment { flow: usize, segment: QueuedSegment },
     Manifest(QueuedManifest),
     Finish,
 }
@@ -120,18 +114,36 @@ impl RouteSender {
         self.jobs.send(job).map_err(|_| self.sender_failure())
     }
 
-    pub(crate) fn start_flow(&mut self, flow: RouteFlow, init: &[u8]) -> Result<(), G2gError> {
-        let (sent_segments, received) = watch::channel(0);
-        self.flows.push(FlowProgress {
-            representation_id: flow.representation_id.clone(),
-            queued_segments: 0,
-            sent_segments: received,
-        });
-        self.queue(Job::StartFlow {
-            flow,
-            init: init.to_vec(),
-            sent_segments,
-        })
+    // TSI 0 carries the signalling
+    pub(crate) fn next_tsi(&self) -> u32 {
+        self.flows.len() as u32 + 1
+    }
+
+    // the representations of one input, which share its init segment
+    pub(crate) fn start_flows(
+        &mut self,
+        flows: Vec<RouteFlow>,
+        init: &[u8],
+    ) -> Result<(), G2gError> {
+        let init: Arc<[u8]> = init.into();
+        let mut paced_flows = Vec::new();
+        for flow in flows {
+            let (sent_segments, received) = watch::channel(0);
+            self.flows.push(FlowProgress {
+                representation_id: flow.representation_id.clone(),
+                queued_segments: 0,
+                sent_segments: received,
+            });
+            paced_flows.push(PacedFlow {
+                flow,
+                init: init.clone(),
+                clock: FlowClock::default(),
+                waiting: VecDeque::new(),
+                on_wire: None,
+                sent_segments,
+            });
+        }
+        self.queue(Job::StartFlows(paced_flows))
     }
 
     pub(crate) fn send_segment(
@@ -246,7 +258,7 @@ impl SegmentOnWire {
 #[derive(Debug)]
 struct PacedFlow {
     flow: RouteFlow,
-    init: Vec<u8>,
+    init: Arc<[u8]>,
     clock: FlowClock,
     waiting: VecDeque<QueuedSegment>,
     on_wire: Option<SegmentOnWire>,
@@ -270,6 +282,7 @@ struct Pacer {
     waiting_manifests: VecDeque<QueuedManifest>,
     manifest: Option<RouteManifest>,
     signalling_version: u8,
+    signalling_sent: Option<Instant>,
     finishing: bool,
 }
 
@@ -282,6 +295,7 @@ impl Pacer {
             waiting_manifests: VecDeque::new(),
             manifest: None,
             signalling_version: 0,
+            signalling_sent: None,
             finishing: false,
         }
     }
@@ -299,7 +313,7 @@ impl Pacer {
         Ok(())
     }
 
-    fn send_signalling(&self) -> io::Result<()> {
+    fn send_signalling(&mut self) -> io::Result<()> {
         let flows: Vec<RouteFlow> = self.flows.iter().map(|paced| paced.flow.clone()).collect();
         let stsid = write_stsid(self.session, &flows);
         let package = signalling_package(&stsid, self.manifest.as_ref());
@@ -314,7 +328,20 @@ impl Pacer {
             toi,
             CODEPOINT_SIGNALLING_PACKAGE,
             package.as_bytes(),
-        )
+        )?;
+        self.signalling_sent = Some(Instant::now());
+        Ok(())
+    }
+
+    // the segments of a tile set start together, and one package serves them all
+    fn repeat_signalling(&mut self) -> io::Result<()> {
+        let recent = self
+            .signalling_sent
+            .is_some_and(|sent| sent.elapsed() < SIGNALLING_REPEAT);
+        if recent {
+            return Ok(());
+        }
+        self.send_signalling()
     }
 
     fn send_new_signalling(&mut self) -> io::Result<()> {
@@ -382,7 +409,7 @@ impl Pacer {
             }
             if on_wire.sent_bytes == 0 {
                 // receivers tuning in mid-session get the signalling and init segment before the segment
-                self.send_signalling()?;
+                self.repeat_signalling()?;
                 self.send_init(flow)?;
             }
             self.send_next_packet(flow)?;
@@ -414,21 +441,14 @@ impl Pacer {
 
     fn apply(&mut self, job: Job) -> io::Result<()> {
         match job {
-            Job::StartFlow {
-                flow,
-                init,
-                sent_segments,
-            } => {
-                self.flows.push(PacedFlow {
-                    flow,
-                    init,
-                    clock: FlowClock::default(),
-                    waiting: VecDeque::new(),
-                    on_wire: None,
-                    sent_segments,
-                });
+            Job::StartFlows(flows) => {
+                let started = self.flows.len();
+                self.flows.extend(flows);
                 self.send_new_signalling()?;
-                self.send_init(self.flows.len() - 1)
+                for flow in started..self.flows.len() {
+                    self.send_init(flow)?;
+                }
+                Ok(())
             }
             Job::Segment { flow, segment } => {
                 self.flows[flow].waiting.push_back(segment);

@@ -2097,9 +2097,12 @@ an EFDT naming the init segment at TOI `0xFFFFFFFF` and `afdt:fileTemplate`
 mapping the other TOIs to segment names, and a `MediaInfo` with the
 representation ID and content type.
 
-The sender gives input N TSI N + 1. It sends the signalling and init segment
-when a representation starts, then the signalling, the init segment and the
-segment for every segment, so a receiver that tunes in mid-session has both
+The sender numbers the representations from TSI 1, in the order their init
+segments arrive. The tracks of an H.265 tile set are one flow each, and every
+one of those flows repeats the init segment they share. It sends the signalling
+and init segment when a representation starts, then the signalling (unless a
+copy went out in the last 100 ms), the init segment and the segment for every
+segment, so a receiver that tunes in mid-session has both
 before the next segment, and the signalling again after every MPD write. The
 version moves on whenever the S-TSID or MPD changes. `profile=on-demand` fails
 configure, as its files are written at EOS.

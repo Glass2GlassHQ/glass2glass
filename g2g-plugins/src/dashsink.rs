@@ -782,28 +782,22 @@ impl DashSink {
                 let init_name = tracks[0].init_name();
                 self.write_file(&init_name, &self.inputs[input].init, tracks[0].mime_type())?;
                 #[cfg(feature = "route")]
-                if self.route_sender.is_some() && tracks.len() > 1 {
-                    g2g_error!(
-                        self,
-                        "input {input}: route-address does not send H.265 tile sets"
-                    );
-                    return Err(G2gError::CapsMismatch);
-                }
-                #[cfg(feature = "route")]
                 if let Some(sender) = &mut self.route_sender {
-                    let track = &tracks[0];
-                    let flow = crate::route::RouteFlow {
-                        // TSI 0 carries the signalling
-                        tsi: u32::try_from(input + 1).map_err(|_| G2gError::CapsMismatch)?,
-                        representation_id: track.id.clone(),
-                        content_type: content_type(&track.entry).into(),
-                        init_name,
-                        init_toi: crate::route::INIT_TOI,
-                        file_template: MEDIA_TEMPLATE
-                            .replace("$RepresentationID$", &track.id)
-                            .replace("$Number", "$TOI"),
-                    };
-                    sender.start_flow(flow, &self.inputs[input].init)?;
+                    let flows = tracks
+                        .iter()
+                        .zip(sender.next_tsi()..)
+                        .map(|(track, tsi)| crate::route::RouteFlow {
+                            tsi,
+                            representation_id: track.id.clone(),
+                            content_type: content_type(&track.entry).into(),
+                            init_name: init_name.clone(),
+                            init_toi: crate::route::INIT_TOI,
+                            file_template: MEDIA_TEMPLATE
+                                .replace("$RepresentationID$", &track.id)
+                                .replace("$Number", "$TOI"),
+                        })
+                        .collect();
+                    sender.start_flows(flows, &self.inputs[input].init)?;
                 }
             }
             DashProfile::OnDemand => {

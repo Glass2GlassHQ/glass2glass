@@ -292,7 +292,6 @@ libraries installed.
 - Setting a source's or a demuxer's property by name while the graph runs
   (`GraphMutator::set_property` refuses both), which `dashsrc visible-region`
   and `qtdemux tile-drop` need.
-- ROUTE: send `dashsink`'s H.265 tile sets, one flow per track.
 - ROUTE: ATSC 3.0 service discovery (the SLT on 224.0.23.60), DVB-MABR (FLUTE
   with an FDT), low-latency chunked objects sent before their length is known,
   and FEC repair packets.
