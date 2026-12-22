@@ -433,6 +433,7 @@ impl MkvMuxN {
             AudioFormat::Mp3 => MkvCodec::Mp3,
             AudioFormat::Ac3 => MkvCodec::Ac3,
             AudioFormat::Eac3 => MkvCodec::Eac3,
+            AudioFormat::Dts => MkvCodec::Dts,
             AudioFormat::Alaw | AudioFormat::Mulaw | AudioFormat::ImaAdpcm => {
                 MkvCodec::AcmAudio(format)
             }

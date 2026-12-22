@@ -615,6 +615,7 @@ impl CapsSet {
             "audio/x-adpcm" => audio_set(&[AudioFormat::ImaAdpcm]),
             "audio/x-vorbis" => audio_set(&[AudioFormat::Vorbis]),
             "audio/x-alac" => audio_set(&[AudioFormat::Alac]),
+            "audio/x-dts" => audio_set(&[AudioFormat::Dts]),
             "audio/x-mpeg-h" => audio_set(&expand_mpegh_stream_format(fv("stream-format"))?),
             "audio/mpeg" => audio_set(&expand_mpeg_audio(fv("mpegversion"), fv("layer"))?),
             // The text media types `Caps::to_gst_string` prints, so a caps a g2g

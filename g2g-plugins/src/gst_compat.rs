@@ -141,12 +141,11 @@ static GST_MAP: &[(&str, GstEquivalent)] = &[
     ("avdec_ac3", GstEquivalent::Renamed("ffmpegaudiodec")),
     ("avdec_eac3", GstEquivalent::Renamed("ffmpegaudiodec")),
     ("avdec_flac", GstEquivalent::Renamed("ffmpegaudiodec")),
+    ("dtsdec", GstEquivalent::Renamed("ffmpegaudiodec")),
+    ("avdec_dca", GstEquivalent::Renamed("ffmpegaudiodec")),
     ("theoradec", GstEquivalent::Unsupported(
         "no Theora decoder; `oggdemux` reads the container but only its Opus / Vorbis / \
          FLAC audio decodes, so transcode Theora video to VP9 (`vpxenc`) or AV1 first",
-    )),
-    ("dtsdec", GstEquivalent::Unsupported(
-        "no DTS decoder; `ffmpegaudiodec` covers AAC, MP2, MP3, AC-3, E-AC-3 and FLAC only",
     )),
     // Adaptive streaming: g2g's clients fetch the manifest themselves, so there is
     // no separate demuxer to place after an HTTP source.
