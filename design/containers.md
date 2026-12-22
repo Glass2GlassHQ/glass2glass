@@ -1645,6 +1645,15 @@ size differs from the layout, a layout that does not cover its output, a tile
 size that splits chroma samples, and an end of stream mid-picture fail the
 stream. It needs the `metadata` feature.
 
+`tilegridsplitter` is the reverse, ahead of the encoder: it cuts each raw picture
+into tiles of `tile-width` by `tile-height` (512 by default, 64 at least as MIAF
+asks), one frame per tile in raster order, each with its `GridTile`. A tile that
+reaches past the picture repeats the last column and row there. Both elements take
+the tile geometry from `TilePlane`. Every tile has the picture's timestamp. A tile
+size that splits chroma samples, or needs more than 256 rows or columns, is
+refused. The encoder has to code each tile as a keyframe, with `gop-size=1` on
+`nvenc` or `max-key-frame-interval=1` on `av1enc`.
+
 The `decodebin` hook reads the same `meta`, so a bare `filesrc ! decodebin`
 plugs `qtdemux stream=h265` or `stream=av1` for the item, then
 `tilegridassembler` for a grid and `videocrop` for a clean aperture. The hook
@@ -1661,6 +1670,15 @@ The VPS, SPS, PPS and access unit delimiters stay out of an HEVC item. The brand
 are `heic` for the Main and Main Still Picture profiles, `heix` for the others,
 and `avif`, `mif1` and `miaf` for AV1. The file goes out at Eos, and a second
 frame fails the run.
+
+When the first frame has a `GridTile`, `heifmux` writes a `grid` item instead. Item
+1 is the grid and the primary item, with the output size in its `ispe` and an
+`ImageGrid` payload in the `mdat`. Its `dimg` reference names the hidden `hvc1` or
+`av01` items after it, one per tile, which share one decoder configuration, `ispe`,
+`pixi` and `colr`. `pasp` is on the grid only. Tiles go by arrival, because an
+encoder with lookahead gives a frame the meta of a later input. An incomplete grid,
+a frame past the last tile, tiles of another size than the grid's, more than 4096
+tiles, and tiles whose decoder configurations differ fail the run.
 
 `mp4mux image-sequence=true` writes an image sequence: the progressive file
 with its one H.265 or AV1 track under the `pict` handler, with a `ccst` in the

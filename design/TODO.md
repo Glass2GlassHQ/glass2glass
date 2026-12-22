@@ -385,8 +385,6 @@ libraries installed.
   offset. Write a later first `tfdt`, or an empty edit in the progressive layout.
 - **MXF essences:** DV-DIF pictures, A-law sound, and uncompressed pictures
   (the generic container's mapping and Avid's RGBA OP-Atom) in `mxfdemux`.
-- **HEIF / AVIF:** writing `grid` items (a tile splitter before the encoder
-  and grid output in `heifmux`).
 - **H.265 tiles:** read encrypted tile sets, and let `fmp4demux` and a bare `decodebin`
   after `dashsrc` read a tile set, as `qtdemux` does.
 

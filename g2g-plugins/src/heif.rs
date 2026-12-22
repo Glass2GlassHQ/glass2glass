@@ -19,7 +19,7 @@ use g2g_core::{
 
 use crate::annexb::{
     au_is_keyframe, avcc_sample, h265_nal_type, hvcc_sps_fields, length_prefixed_to_annexb,
-    parse_hvcc, split_annexb,
+    parse_hvcc, prepend_param_sets, split_annexb,
 };
 use crate::bereader::{be_u16, be_u24, be_u32, take_be_u16, take_be_u32};
 use crate::fmp4::{
@@ -739,7 +739,7 @@ fn coded_av1(picture: &[u8]) -> Option<CodedImage> {
     })
 }
 
-const ITEM_ID: u16 = 1;
+const PRIMARY_ITEM_ID: u16 = 1;
 
 fn coded_image(input: &ImageInput, picture: &[u8]) -> Result<CodedImage, G2gError> {
     let keyframe = match input.codec {
@@ -779,46 +779,172 @@ fn image_item_file(
     coded: CodedImage,
     brands: Brands,
 ) -> Result<Vec<u8>, G2gError> {
-    let data_len = u32::try_from(coded.data.len()).map_err(|_| G2gError::CapsMismatch)?;
-
-    let ispe = full_box(
-        b"ispe",
-        0,
-        0,
-        &[input.width.to_be_bytes(), input.height.to_be_bytes()].concat(),
-    );
-    let channel_count = u8::try_from(coded.bit_depths.len()).expect("one or three channels");
-    let pixi = full_box(
-        b"pixi",
-        0,
-        0,
-        &[&[channel_count], &coded.bit_depths[..]].concat(),
-    );
     // the decoder config is essential, so a reader that cannot apply it skips the item
     let mut properties = Vec::from([
         (coded.config, true),
-        (ispe, false),
-        (pixi, false),
+        (ispe(input.width, input.height), false),
+        (pixi(&coded.bit_depths), false),
         (nclx_colr(input.colorimetry), false),
     ]);
     if let PixelAspect::Exact(ratio) = input.pixel_aspect {
         properties.push((pasp(ratio), false));
     }
-    let ipco = mp4_box(
-        b"ipco",
-        &properties
-            .iter()
-            .map(|(property, _)| property.as_slice())
-            .collect::<Vec<_>>()
-            .concat(),
-    );
-    const ESSENTIAL: u8 = 0x80;
-    let mut ipma = Vec::from(1u32.to_be_bytes());
-    ipma.extend(ITEM_ID.to_be_bytes());
-    ipma.push(properties.len() as u8);
-    for (index, (_, essential)) in (1u8..).zip(&properties) {
-        ipma.push(if *essential { ESSENTIAL | index } else { index });
+    let (boxes, essential): (Vec<_>, Vec<_>) = properties.into_iter().unzip();
+    let item = ImageItem {
+        id: PRIMARY_ITEM_ID,
+        item_type: coded.item_type,
+        hidden: false,
+        properties: (1u8..).zip(essential).collect(),
+        data: &coded.data,
+    };
+    write_items(brands, &boxes, &[item], None)
+}
+
+// item 1 is the grid, and the hidden items after it are its tiles in raster order
+fn grid_file(input: &ImageInput, grid: TileGrid, tiles: &[Vec<u8>]) -> Result<Vec<u8>, G2gError> {
+    let refused = |reason: &str| {
+        g2g_error!(Target::category("heifmux"), "{reason}");
+        G2gError::CapsMismatch
+    };
+    if tiles.len() != grid.tile_count() as usize {
+        return Err(refused(&alloc::format!(
+            "the stream ended after {} of {} tiles",
+            tiles.len(),
+            grid.tile_count()
+        )));
     }
+    if (input.width, input.height) != (grid.tile_width, grid.tile_height) {
+        return Err(refused(&alloc::format!(
+            "{}x{} pictures in a grid of {}x{} tiles",
+            input.width,
+            input.height,
+            grid.tile_width,
+            grid.tile_height
+        )));
+    }
+    // a demuxer puts the parameter sets on the first tile only
+    let first_config = keyframe_codec_config(input.codec, &tiles[0]).unwrap_or_default();
+    let coded: Vec<CodedImage> = tiles
+        .iter()
+        .map(|tile| match keyframe_codec_config(input.codec, tile) {
+            None if input.codec == VideoCodec::H265 => {
+                coded_image(input, &prepend_param_sets(tile, &first_config, input.codec))
+            }
+            _ => coded_image(input, tile),
+        })
+        .collect::<Result<_, _>>()?;
+    let first = coded.first().ok_or(G2gError::NotConfigured)?;
+    if coded.iter().any(|tile| tile.config != first.config) {
+        return Err(refused("the tiles differ in their decoder config"));
+    }
+    let layout = image_grid_payload(&grid).ok_or(G2gError::CapsMismatch)?;
+
+    const CONFIG: u8 = 1;
+    const TILE_SIZE: u8 = 2;
+    const OUTPUT_SIZE: u8 = 3;
+    const BIT_DEPTHS: u8 = 4;
+    const COLOUR: u8 = 5;
+    const PIXEL_ASPECT: u8 = 6;
+    let mut properties = Vec::from([
+        first.config.clone(),
+        ispe(grid.tile_width, grid.tile_height),
+        ispe(grid.output_width, grid.output_height),
+        pixi(&first.bit_depths),
+        nclx_colr(input.colorimetry),
+    ]);
+    let mut grid_properties =
+        Vec::from([(OUTPUT_SIZE, false), (BIT_DEPTHS, false), (COLOUR, false)]);
+    if let PixelAspect::Exact(ratio) = input.pixel_aspect {
+        properties.push(pasp(ratio));
+        grid_properties.push((PIXEL_ASPECT, false));
+    }
+    let mut items = Vec::from([ImageItem {
+        id: PRIMARY_ITEM_ID,
+        item_type: b"grid",
+        hidden: false,
+        properties: grid_properties,
+        data: &layout,
+    }]);
+    items.extend(
+        (PRIMARY_ITEM_ID + 1..)
+            .zip(&coded)
+            .map(|(id, tile)| ImageItem {
+                id,
+                item_type: tile.item_type,
+                hidden: true,
+                properties: Vec::from([
+                    (CONFIG, true),
+                    (TILE_SIZE, false),
+                    (BIT_DEPTHS, false),
+                    (COLOUR, false),
+                ]),
+                data: &tile.data,
+            }),
+    );
+    let tile_count = u16::try_from(coded.len()).map_err(|_| G2gError::CapsMismatch)?;
+    let mut dimg = Vec::from(PRIMARY_ITEM_ID.to_be_bytes());
+    dimg.extend(tile_count.to_be_bytes());
+    dimg.extend(items[1..].iter().flat_map(|tile| tile.id.to_be_bytes()));
+    let iref = full_box(b"iref", 0, 0, &mp4_box(b"dimg", &dimg));
+    write_items(first.still_brands, &properties, &items, Some(iref))
+}
+
+// ISO/IEC 23008-12 6.6.2.3.2, the inverse of `image_grid`
+fn image_grid_payload(grid: &TileGrid) -> Option<Vec<u8>> {
+    let less_one = |count: u16| u8::try_from(count.checked_sub(1)?).ok();
+    let mut payload = Vec::from([0, 0, less_one(grid.rows)?, less_one(grid.columns)?]);
+    // `primary_image` reads an ispe of 16 bits a side
+    payload.extend(u16::try_from(grid.output_width).ok()?.to_be_bytes());
+    payload.extend(u16::try_from(grid.output_height).ok()?.to_be_bytes());
+    Some(payload)
+}
+
+fn ispe(width: u32, height: u32) -> Vec<u8> {
+    let size = [width.to_be_bytes(), height.to_be_bytes()].concat();
+    full_box(b"ispe", 0, 0, &size)
+}
+
+fn pixi(bit_depths: &[u8]) -> Vec<u8> {
+    let channel_count = u8::try_from(bit_depths.len()).expect("one or three channels");
+    full_box(b"pixi", 0, 0, &[&[channel_count], bit_depths].concat())
+}
+
+#[derive(Debug)]
+struct ImageItem<'a> {
+    id: u16,
+    item_type: &'static [u8; 4],
+    hidden: bool,
+    // the 1-based index of each property box, and whether it is essential
+    properties: Vec<(u8, bool)>,
+    data: &'a [u8],
+}
+
+// the first item is the primary one
+fn write_items(
+    (major, compatible): Brands,
+    property_boxes: &[Vec<u8>],
+    items: &[ImageItem<'_>],
+    iref: Option<Vec<u8>>,
+) -> Result<Vec<u8>, G2gError> {
+    const ESSENTIAL: u8 = 0x80;
+    const HIDDEN_ITEM_FLAG: u32 = 1;
+    let item_count = u16::try_from(items.len()).map_err(|_| G2gError::CapsMismatch)?;
+    let mut ipma = Vec::from(u32::from(item_count).to_be_bytes());
+    let mut infes = Vec::new();
+    for item in items {
+        ipma.extend(item.id.to_be_bytes());
+        ipma.push(item.properties.len() as u8);
+        for &(index, essential) in &item.properties {
+            ipma.push(if essential { ESSENTIAL | index } else { index });
+        }
+        let mut infe = Vec::from(item.id.to_be_bytes());
+        infe.extend(0u16.to_be_bytes());
+        infe.extend(item.item_type);
+        infe.push(0);
+        let flags = if item.hidden { HIDDEN_ITEM_FLAG } else { 0 };
+        infes.extend(full_box(b"infe", 2, flags, &infe));
+    }
+    let ipco = mp4_box(b"ipco", &property_boxes.concat());
     let iprp = mp4_box(b"iprp", &[ipco, full_box(b"ipma", 0, 0, &ipma)].concat());
 
     let mut hdlr = Vec::from(0u32.to_be_bytes());
@@ -826,40 +952,51 @@ fn image_item_file(
     hdlr.extend([0; 12]);
     // an empty handler name, null terminated
     hdlr.push(0);
-    let pitm = full_box(b"pitm", 0, 0, &ITEM_ID.to_be_bytes());
-    let mut infe = Vec::from(ITEM_ID.to_be_bytes());
-    infe.extend(0u16.to_be_bytes());
-    infe.extend(coded.item_type);
-    infe.push(0);
+    let pitm = full_box(b"pitm", 0, 0, &items[0].id.to_be_bytes());
     let iinf = full_box(
         b"iinf",
         0,
         0,
-        &[&1u16.to_be_bytes()[..], &full_box(b"infe", 2, 0, &infe)].concat(),
+        &[&item_count.to_be_bytes()[..], &infes].concat(),
     );
+    let lengths: Vec<u32> = items
+        .iter()
+        .map(|item| u32::try_from(item.data.len()).map_err(|_| G2gError::CapsMismatch))
+        .collect::<Result<_, _>>()?;
+    let total: u64 = lengths.iter().copied().map(u64::from).sum();
     let meta = |data_offset: u32| {
-        // version 0, 4-byte extent offsets and lengths, no base offset, one item of one extent
+        // version 0, 4-byte extent offsets and lengths, no base offset, one extent an item
         let mut iloc = Vec::from([0x44, 0x00]);
-        iloc.extend(1u16.to_be_bytes());
-        iloc.extend(ITEM_ID.to_be_bytes());
-        iloc.extend(0u16.to_be_bytes());
-        iloc.extend(1u16.to_be_bytes());
-        iloc.extend(data_offset.to_be_bytes());
-        iloc.extend(data_len.to_be_bytes());
+        iloc.extend(item_count.to_be_bytes());
+        let mut offset = data_offset;
+        for (item, &length) in items.iter().zip(&lengths) {
+            iloc.extend(item.id.to_be_bytes());
+            iloc.extend(0u16.to_be_bytes());
+            iloc.extend(1u16.to_be_bytes());
+            iloc.extend(offset.to_be_bytes());
+            iloc.extend(length.to_be_bytes());
+            offset += length;
+        }
         let children = [
             full_box(b"hdlr", 0, 0, &hdlr),
             pitm.clone(),
             full_box(b"iloc", 0, 0, &iloc),
             iinf.clone(),
+            iref.clone().unwrap_or_default(),
             iprp.clone(),
         ];
         full_box(b"meta", 0, 0, &children.concat())
     };
-    let (major, compatible) = brands;
     let ftyp = brand_box(b"ftyp", major, 0, compatible);
+    if u32::try_from(total).is_err() {
+        return Err(G2gError::CapsMismatch);
+    }
     let data_offset = ftyp.len() + meta(0).len() + BOX_HEADER_LEN;
-    let data_offset = u32::try_from(data_offset).map_err(|_| G2gError::CapsMismatch)?;
-    Ok([ftyp, meta(data_offset), mp4_box(b"mdat", &coded.data)].concat())
+    let data_offset = u32::try_from(data_offset as u64 + total)
+        .map(|end| end - total as u32)
+        .map_err(|_| G2gError::CapsMismatch)?;
+    let data: Vec<&[u8]> = items.iter().map(|item| item.data).collect();
+    Ok([ftyp, meta(data_offset), mp4_box(b"mdat", &data.concat())].concat())
 }
 
 fn heif_caps() -> Caps {
@@ -881,12 +1018,44 @@ fn image_codec(caps: &Caps) -> Option<VideoCodec> {
 #[derive(Debug, Default)]
 pub struct HeifMux {
     input: Option<ImageInput>,
-    picture: Option<Vec<u8>>,
+    // one picture, or the tiles of `grid` in raster order
+    pictures: Vec<Vec<u8>>,
+    grid: Option<TileGrid>,
 }
 
 impl HeifMux {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    fn take_picture(&mut self, frame: &Frame) -> Result<(), G2gError> {
+        // encoders with lookahead give a tile the meta of a later one, so tiles go by arrival
+        #[cfg(feature = "metadata")]
+        if self.pictures.is_empty() {
+            self.grid = frame.meta.get::<GridTile>().map(|tile| tile.grid);
+        }
+        let expected = self.grid.map_or(1, |grid| grid.tile_count() as usize);
+        if self.pictures.len() == expected || expected > MAX_GRID_TILES {
+            g2g_error!(
+                Target::category("heifmux"),
+                "a HEIF file holds one picture here, of at most {MAX_GRID_TILES} tiles, and frame {} arrived for one of {expected}",
+                self.pictures.len() + 1
+            );
+            return Err(G2gError::CapsMismatch);
+        }
+        let picture = frame.domain.require_system_slice("heifmux")?;
+        self.pictures.push(picture.to_vec());
+        Ok(())
+    }
+
+    fn write_file(&mut self) -> Result<Vec<u8>, G2gError> {
+        let input = self.input.ok_or(G2gError::NotConfigured)?;
+        let pictures = core::mem::take(&mut self.pictures);
+        match (self.grid, pictures.as_slice()) {
+            (Some(grid), tiles) => grid_file(&input, grid, tiles),
+            (None, [picture]) => heif_file(&input, picture),
+            (None, _) => Err(G2gError::NotConfigured),
+        }
     }
 }
 
@@ -944,7 +1113,7 @@ impl AsyncElement for HeifMux {
         ElementMetadata::new(
             "HEIF muxer",
             "Codec/Muxer/Image",
-            "Writes one HEVC or AV1 picture as the primary item of a HEIF or AVIF file",
+            "Writes one HEVC or AV1 picture, or the tiles of one, as the primary item of a HEIF or AVIF file",
             crate::AARON_BOXER,
         )
     }
@@ -956,21 +1125,9 @@ impl AsyncElement for HeifMux {
     ) -> Self::ProcessFuture<'a> {
         Box::pin(async move {
             match packet {
-                PipelinePacket::DataFrame(frame) => {
-                    if self.picture.is_some() {
-                        g2g_error!(
-                            Target::category("heifmux"),
-                            "a HEIF file holds one picture here, and a second frame arrived"
-                        );
-                        return Err(G2gError::CapsMismatch);
-                    }
-                    let picture = frame.domain.require_system_slice("heifmux")?;
-                    self.picture = Some(picture.to_vec());
-                }
+                PipelinePacket::DataFrame(frame) => self.take_picture(&frame)?,
                 PipelinePacket::Eos => {
-                    let input = self.input.ok_or(G2gError::NotConfigured)?;
-                    let picture = self.picture.take().ok_or(G2gError::NotConfigured)?;
-                    let file = heif_file(&input, &picture)?;
+                    let file = self.write_file()?;
                     out.push(PipelinePacket::CapsChanged(heif_caps())).await?;
                     let frame = Frame::from_system_bytes(file, FrameTiming::default(), 0);
                     out.push(PipelinePacket::DataFrame(frame)).await?;
