@@ -345,12 +345,20 @@ impl Fmp4Demux {
                         return Err(G2gError::CapsMismatch);
                     };
                     if let Some(tile_set) = &mut self.tile_set {
+                        #[cfg(any(feature = "hls", feature = "mp4-cenc"))]
+                        let mut decryptor = self.decryption_keys.decryptor();
+                        #[cfg(any(feature = "hls", feature = "mp4-cenc"))]
+                        let decrypt = decryptor
+                            .as_mut()
+                            .map(|d| d as crate::fmp4::SampleDecrypt<'_>);
+                        #[cfg(not(any(feature = "hls", feature = "mp4-cenc")))]
+                        let decrypt = None;
                         let stored = parse_fragments_multi(
                             &frag,
                             &tile_set.tracks,
                             frag_at,
                             &mut self.fragment_starts,
-                            None,
+                            decrypt,
                         )?;
                         let joined = tile_set.samples.join(stored)?;
                         self.emit_samples(track_samples(joined), out).await?;

@@ -1776,7 +1776,9 @@ same decode time, for ten seconds of media at most, which is `tileagg`'s
 delivered, so a sender can state that a tile is missing. `h265tilejoin` then
 orders the slices by tile and address, whatever track they came from, and keeps
 the base's suffix SEI after them. Extractors (NAL type 49) and aggregators are
-refused.
+refused. An encrypted tile set, whose `encv` entries have `hvc2`, `hev2` or `hvt1` in
+their `frma`, is decrypted track by track before the tiles are joined. GPAC encrypts
+the tile samples whole and the base's by subsample (`m2932_encrypted_hevc_tiles`).
 
 A tile of the grid with no slice, because `tile-drop` lists it or its track is
 missing, gets a grey intra slice from `h265greytile`. `tileagg` leaves the
@@ -3286,12 +3288,12 @@ several encodes around one base. `visible-region` (`x,y,width,height` in SRD
 coordinates) is GPAC's visibility hint. The tiles it overlaps play at one step of
 their qualities. A hidden tile plays at its lowest quality, as in GPAC's `dashin`,
 so a viewer who turns sees a picture before the next segment.
-`skip-hidden-tiles` leaves the hidden tiles out, like `dashin`'s `skip_lqt`, and a
-tile with one quality is always left out when hidden, because fetching it saves
 `tile-mode` is `dashin`'s `tile_mode`, with its values: it ranks the tiles by row or
 column, and the tiles of the first rank go up their qualities together as far as the
 bandwidth allows, then the next rank's. Without `max-bandwidth` or `abr` a tile plays
 one quality lower per rank (`m2931_dashsrc_tile_mode`).
+`skip-hidden-tiles` leaves the hidden tiles out, like `dashin`'s `skip_lqt`, and a
+tile with one quality is always left out when hidden, because fetching it saves
 nothing. A step is taken when the base, the visible tiles and the fetched hidden
 tiles fit `max-bandwidth` or the `abr` estimate. The region is read before each
 segment, so a `VisibleRegionController` clone or

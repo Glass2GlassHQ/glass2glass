@@ -27,6 +27,29 @@ encode_tiles 40 "$fixtures/h265_320x192_tiles_2x2.hevc"
 # The same stream split into tile tracks by GPAC's MP4 muxer.
 gpac -i "$fixtures/h265_320x192_tiles_2x2.hevc" tilesplit @ -o "$fixtures/h265_320x192_tiles_2x2_gpac.mp4"
 
+# The GPAC file encrypted, for tests that decrypt it.
+encrypt_tiles() {
+    local scheme=$1 initialization_vector=$2 output=$3
+    local drm
+    drm="$(mktemp --suffix=.xml)"
+    cat >"$drm" <<XML
+<?xml version="1.0" encoding="UTF-8"?>
+<GPACDRM type="$scheme">
+<CrypTrack trackID="*" IsEncrypted="1" $initialization_vector saiSavedBox="senc">
+<key KID="0x279926496a7f5d25da69f2b3b2799a7f" value="0xccc0f2b3b279926496a7f5d25da692f6"/>
+</CrypTrack></GPACDRM>
+XML
+    gpac -i "$fixtures/h265_320x192_tiles_2x2_gpac.mp4" cecrypt:cfile="$drm" @ -o "$fixtures/$output"
+    rm "$drm"
+}
+counter_iv='IV_size="8" first_IV="0x0a610676cb88f302"'
+encrypt_tiles "CENC AES-CTR" "$counter_iv" h265_320x192_tiles_2x2_cenc_gpac.mp4
+encrypt_tiles "CENC AES-CTR" "$counter_iv" h265_320x192_tiles_2x2_cenc_frag_gpac.mp4:frag
+# GPAC 26.07 never finishes a tile track with a skip_byte_block above 0
+encrypt_tiles "CENC AES-CBC Pattern" \
+    'constant_IV_size="16" constant_IV="0x0a610676cb88f3020a610676cb88f302" crypt_byte_block="10" skip_byte_block="0"' \
+    h265_320x192_tiles_2x2_cbcs_gpac.mp4
+
 # The same stream as GPAC's DASH package, a segment per IDR.
 rm -rf "$fixtures/h265_tiles_dash_gpac"
 mkdir "$fixtures/h265_tiles_dash_gpac"

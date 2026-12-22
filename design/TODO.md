@@ -367,7 +367,6 @@ libraries installed.
 - **`h264parse` pts for fields with POC type 2:** each counts a whole frame period.
 - **MXF essences:** DV-DIF pictures, A-law sound, and uncompressed pictures
   (the generic container's mapping and Avid's RGBA OP-Atom) in `mxfdemux`.
-- **H.265 tiles:** read encrypted tile sets.
 
 ## Codecs
 

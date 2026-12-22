@@ -157,6 +157,10 @@ fn first_track_header(data: &[u8], hevc_entries: &[&[u8; 4]]) -> Result<Header, 
     let stsd = find_box(stbl, b"stsd").ok_or(G2gError::CapsMismatch)?;
     // full box: version/flags + entry count, then the first sample entry.
     let entries = stsd.get(8..).ok_or(G2gError::CapsMismatch)?;
+    let format_of_a_tile_set = [&HEVC_TILE_BASE_SAMPLE_ENTRIES[..], &[b"hvt1"]].concat();
+    if has_format(entries, &format_of_a_tile_set) && !has_format(entries, hevc_entries) {
+        return Err(G2gError::CapsMismatch);
+    }
     // visual sample entry: 78 bytes of fixed fields before the nested boxes. An
     // encrypted track uses `encv`, carrying the original codec config plus a
     // `sinf` (frma original format + cbcs scheme + tenc defaults).
@@ -840,8 +844,7 @@ pub(crate) fn starts_with_tile_base(data: &[u8]) -> bool {
     find_box(data, b"moov")
         .and_then(|moov| find_box(moov, b"trak"))
         .and_then(sample_entries)
-        .and_then(|entries| find_sample_entry(entries, &HEVC_TILE_BASE_SAMPLE_ENTRIES))
-        .is_some()
+        .is_some_and(|entries| has_format(entries, &HEVC_TILE_BASE_SAMPLE_ENTRIES))
 }
 
 /// Parse every forwardable (`vide` / `soun` / timed-text) track out of a `moov`
@@ -867,8 +870,7 @@ pub(crate) fn parse_all_tracks(data: &[u8]) -> Result<Vec<TrackHeader>, G2gError
         }
         if let Some(mut header) = parse_trak(trak)? {
             if sample_entries(trak)
-                .and_then(|entries| find_sample_entry(entries, &HEVC_TILE_BASE_SAMPLE_ENTRIES))
-                .is_some()
+                .is_some_and(|entries| has_format(entries, &HEVC_TILE_BASE_SAMPLE_ENTRIES))
             {
                 needs_tiles.push(header.track_id);
             }
@@ -1023,7 +1025,9 @@ fn parse_trak(trak: &[u8]) -> Result<Option<TrackHeader>, G2gError> {
 
 // ISO/IEC 14496-15 10.4.1: the tbas reference of an hvt1 track names the track with its parameter sets
 fn tile_base_track(trak: &[u8], entries: &[u8]) -> Option<u32> {
-    find_box(entries, b"hvt1")?;
+    if !has_format(entries, &[b"hvt1"]) {
+        return None;
+    }
     be32(find_path(trak, &[b"tref", b"tbas"])?, 0).ok()
 }
 
@@ -1337,6 +1341,17 @@ fn find_sample_entry<'a>(entries: &'a [u8], fourccs: &[&[u8; 4]]) -> Option<&'a 
     fourccs.iter().find_map(|fourcc| find_box(entries, fourcc))
 }
 
+// whether the samples have one of these formats, which an encv entry has in its frma
+fn has_format(entries: &[u8], fourccs: &[&[u8; 4]]) -> bool {
+    let encrypted_format = || {
+        let children = find_box(entries, b"encv")?.get(VISUAL_SAMPLE_ENTRY_CHILDREN_AT..)?;
+        find_box(find_entry_child(children, b"sinf")?, b"frma")?.get(..4)
+    };
+    find_sample_entry(entries, fourccs).is_some()
+        || encrypted_format()
+            .is_some_and(|format| fourccs.iter().any(|fourcc| fourcc.as_slice() == format))
+}
+
 // an encv entry keeps the codec config of the entry its frma names
 fn encrypted_video_codec(encv: &[u8], frma: &[u8]) -> Result<(VideoCodec, Vec<Vec<u8>>), G2gError> {
     let children = encv.get(78..).ok_or(G2gError::CapsMismatch)?;
@@ -1348,11 +1363,13 @@ fn encrypted_video_codec(encv: &[u8], frma: &[u8]) -> Result<(VideoCodec, Vec<Ve
         Some(fourcc)
             if HEVC_SAMPLE_ENTRIES
                 .iter()
+                .chain(&HEVC_TILE_BASE_SAMPLE_ENTRIES)
                 .any(|entry| entry.as_slice() == fourcc) =>
         {
             let hvcc = find_entry_child(children, b"hvcC").ok_or(G2gError::CapsMismatch)?;
             (VideoCodec::H265, parse_hvcc(hvcc)?.parameter_sets)
         }
+        Some(b"hvt1") => (VideoCodec::H265Tile, Vec::new()),
         Some(b"av01") => (VideoCodec::Av1, parse_av1c_config(encv)?),
         Some(b"vp08") => (VideoCodec::Vp8, Vec::new()),
         Some(b"vp09") => (VideoCodec::Vp9, Vec::new()),
