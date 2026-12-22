@@ -86,20 +86,53 @@ candidates.
 
 ## D3D12 video decode (Windows)
 
-`D3D12H264Dec` (`g2g-plugins/src/d3d12videodec.rs`, launch name `d3d12h264dec`,
-feature `d3d12-decode`, `cfg(target_os = "windows")`) decodes H.264 with the
-D3D12 video decode API on wgpu's own `ID3D12Device`, reached through
-`wgpu_hal::dx12::Device::raw_device`. The DXVA picture parameter and slice
-structs are hand-written `#[repr(C)]` in `dxva.rs`, and the parameter-set,
-slice-header, reference marking and picture order code is shared with
-`vulkanvideodec` through `h264parse` and `h264dpb`. Only 8-bit 4:2:0 is accepted,
-and a device below decode tier 2 or one that needs reference-only allocations is
-refused.
+`D3D12H264Dec`, `D3D12H265Dec` and `D3D12Av1Dec` (`g2g-plugins/src/d3d12videodec.rs`,
+launch names `d3d12h264dec`, `d3d12h265dec` and `d3d12av1dec`, feature
+`d3d12-decode`, `cfg(target_os = "windows")`) decode with the D3D12 video decode
+API on wgpu's own `ID3D12Device`, reached through
+`wgpu_hal::dx12::Device::raw_device`. `D3D12Backend<C>` is the device, textures
+and submission, and the `D3D12Codec` trait is what differs per codec: the session
+shape, the reference state and the driver arguments of a picture. The DXVA structs
+are hand-written `#[repr(C)]` in `dxva.rs`, `dxvah265.rs` and `dxvaav1.rs`, because
+the `windows` crate has none, with sizes and offsets asserted against a C program
+built on `dxva.h`. The parsing and reference code is shared with `vulkanvideodec`:
+`h264parse` and `h264dpb`, `h265parametersets` and `h265dpb`, `av1frameheader` and
+`av1dpb`.
 
-Each picture decodes into its own NV12 texture from a growing pool. A texture
+| codec | accepted |
+| :--- | :--- |
+| H.264 | 8-bit 4:2:0, frames |
+| H.265 | Main and Main 10 |
+| AV1 | Main profile in 8 and 10 bits, not monochrome, up to 256 tiles |
+
+A device below decode tier 2, or one that needs reference-only allocations, is
+refused. H.265 parameter sets are checked against the ranges of the specification
+before their values reach a driver struct.
+
+NVIDIA's `CheckFeatureSupport` accepts every picture size, and decoding one outside
+the range its Vulkan driver reports removes the device, `wgpusink`'s included. On an
+NVIDIA GPU the decoders refuse such a size, and `decodebin` picks another decoder:
+below 48x16 for H.264, 144x144 for H.265 and 128x128 for AV1, or above 4096x4096 for
+H.264 and 8192x8192 for the others. An AV1 frame can be below the minimum in a
+sequence that is not.
+
+A change of coded size, bit depth or DPB size starts a new session: the pictures
+waiting in the reorder buffer go out, the decodes in flight finish, and the decoder,
+heap and textures are created again on the same device. Textures downstream keep the
+old size. AV1 frames of several sizes within one sequence share the session, each
+with its own caps.
+
+Each picture decodes into its own NV12 or P010 texture from a growing pool. A texture
 goes back to the pool once the DPB no longer references it and downstream
 dropped the frame. The decode queue waits on a fence that wgpu's queue signals,
 so a recycled texture is not overwritten while wgpu still reads it.
+
+The GPU applies AV1 film grain. Such a frame decodes into two textures through the
+decode conversion arguments, the one later frames reference and the grained one that
+is shown, and a later `show_existing_frame` shows the grained one again. For a frame
+with superres, the DXVA reference widths are scaled down by the frame's superres
+denominator. The RTX 3090 needs that to match dav1d, and neither the upscaled width
+ffmpeg sends nor the reference's own coded width that gst sends does.
 
 Up to four decodes are in flight. Each has its own command allocator and
 bitstream upload buffer, and the CPU waits only before reusing them, for the
@@ -113,40 +146,46 @@ Output is either domain. In `WgpuTexture` the texture is wrapped through
 `texture_from_raw` with no copy. It keeps the padded coded size, and the caps
 carry the visible size, as GStreamer's d3d12 decoders do. A crop with a nonzero
 left or top offset is copied on a D3D12 copy queue into a pooled texture of the
-visible size, because wgpu does not copy one plane of an NV12 texture into
-another. In `System` the visible rectangle is read back to tight NV12, as
-`vulkanvideodec` does. Pictures leave in display order through the
-`ReorderBuffer` in `displayorder.rs`, shared with `vulkanvideodec`. Under
-`low-latency` it also releases a picture before the reorder depth fills in the
+visible size, because wgpu does not copy one plane of a two-plane texture into
+another. In `System` the visible rectangle is read back to tight NV12 or P010, as
+`vulkanvideodec` does. H.264 and H.265 pictures leave in display order through the
+`ReorderBuffer` in `displayorder.rs`, shared with `vulkanvideodec`, and AV1 pictures
+in the order the stream shows them. Under
+`low-latency` the reorder buffer also releases a picture before the reorder depth
+fills in the
 cases gst's `gst_h264_dpb_needs_bump` does: consecutive non-reference pictures,
 a non-reference lowest picture, a negative POC once a positive one arrives, and
-the picture after an IDR.
+the picture after an IDR. `d3d12av1dec` has no `low-latency`.
 
 The decoder publishes its `GpuContext` as the producer context, so `wgpusink`
 presents on the same device. On Windows `wgpusink` builds its surface over a
-Win32 window from `win32window.rs`, which `d3d11videosink` uses too. Verified on
-screen on an Intel UHD 620 and offscreen on an RTX 3090.
+Win32 window from `win32window.rs`, which `d3d11videosink` uses too. H.264 is verified
+on screen on an Intel UHD 620, and all three codecs offscreen on an RTX 3090.
 
 wgpu-hal unloads `d3d12.dll` when its last instance, adapter and device drop. Every
 raw D3D12 object must be released before that, so `D3D12DecodeDevice` and
-`D3D12H264Decoder` declare the wgpu handles last, and each pooled texture holds a
+`D3D12Backend` declare the wgpu handles last, and each pooled texture holds a
 `wgpu::Device` clone.
 
-`decodebin` offers `d3d12h264dec` for H.264 when a probe at 1920x1088 finds D3D12
-video decode support, with the cost in the next section.
+`decodebin` offers each decoder when a probe at 1920x1088 finds D3D12 video decode
+support for its codec, with the cost in the next section. The probe opens one device
+for all three. Caps carry no bit depth, so `d3d12h265dec` and `d3d12av1dec` are
+offered only where the GPU decodes both 8 and 10 bits.
 
-## Shared H.264 hardware decoder element
+## Shared hardware decoder element
 
-`d3d12h264dec` and `v4l2slh264dec` are both `H264HardwareDec<B>`
-(`h264hardwaredec.rs`), generic over an `H264HardwareDecoder` backend. The element
-owns what does not depend on the API: the SPS colorimetry and reorder depth, the
+The D3D12 decoders and `v4l2slh264dec` are all `HardwareDec<B>` (`hardwaredec.rs`),
+generic over a `HardwareDecoder` backend, whose `HardwareCodec` (`H264`, `H265` or
+`Av1`) splits an input buffer into pictures and reads the format, colorimetry and
+reorder depth from their parameter sets. The element
+owns what does not depend on the API: the newest parameter sets, the
 keyframe recovery after a damaged access unit, input timestamps, the
-`ReorderBuffer`, segment clipping, NV12 caps and the `low-latency` property. Its
-log category is the backend's `LOG_CATEGORY`, so `G2G_DEBUG` keeps the old
+`ReorderBuffer`, segment clipping, output caps and the `low-latency` property. Its
+log category is the backend's `LOG_CATEGORY`, so `G2G_DEBUG` keeps the
 per-decoder names. The backend opens the device in `configure_pipeline`, starts a
-session on the first SPS, splits an input buffer into pictures, decodes one
+session for the first picture and for one of another size or DPB, decodes one
 picture into its `PictureMeta` and output picture, and turns a picture into the
-output memory domain. The element waits for a free picture buffer before each
+output memory domain. `v4l2slh264dec` refuses the second session. The element waits for a free picture buffer before each
 picture and emits what the reorder buffer releases right after it, so a buffer
 holding a whole stream needs no more picture buffers than one picture does.
 Each picture leaving the reorder buffer takes the earliest input PTS still held,
@@ -154,14 +193,15 @@ not the PTS of its own access unit, as gst's video decoder base class does. MP4s
 written with no composition offsets stamp a B-frame stream in decode order, and
 pictures taking their own PTS would leave with timestamps going backwards, which
 a sink drops as late. `openh264dec` and `mediacodecdec` stamp their pictures the same
-way, all three through `HeldPictures`, which counts repeated PTS values.
+way, all through `HeldPictures`, which counts repeated PTS values.
 
-`H264DecodeSession` in `h264dpb.rs` is the per-picture reference state both
-backends share: the parameter-set table, the POC state, the `H264References`
-slots and the session shape check. `begin_picture` returns the order counts, the
+`H264DecodeSession` in `h264dpb.rs` is the H.264 reference state both backends
+share: the POC state and the `H264References`
+slots. `begin_picture` returns the order counts, the
 active references and the target slot, and `end_picture` runs the reference
-marking. `tests/common/h264_hardware_decode.rs` holds the decode tests both
-backends run.
+marking. `H265References` in `h265dpb.rs` and `Av1References` in `av1dpb.rs` are the
+same for the other codecs, shared with `vulkanvideodec`.
+`tests/common/hardware_decode.rs` holds the decode tests the backends run.
 
 ## V4L2 stateless decode (Linux)
 
@@ -709,6 +749,10 @@ in software against 0.5 s with `nvdec`.
 per frame to system memory on a 300-frame 1080p clip. Its constant is 5800 us
 per frame, the measurement minus the `wgpudownload` price of one 1080p NV12
 frame.
+`d3d12h265dec` and `d3d12av1dec` measured 5.2 ms and 5.4 ms per frame there, with
+constants of 4300 us and 4500 us. All three cost more than software decode for a
+System-memory consumer at 1080p, and a `WgpuTexture` consumer takes them because
+their output needs no transfer.
 
 `v4l2slh264dec` was measured the same way on an STM32MP257F-EV1 (Hantro G1, two
 Cortex-A35 cores, kernel 6.6): 12.9 ms per frame at 1280x720 and 28.6 ms at

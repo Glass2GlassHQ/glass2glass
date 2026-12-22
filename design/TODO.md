@@ -168,16 +168,15 @@ libraries installed.
 ## Receive / decode
 
 - **`VulkanVideoDec` residuals.** Run the `vulkanvideo` GPU tests on Intel ANV.
-- **Windows GPU decode on D3D12:** `d3d12h265dec` and `d3d12av1dec` on the D3D12
-  video decode API, with their DXVA structs sized against `dxva.h`.
-  - Move the H.265 and AV1 parsing and reference state out of `vulkanvideo.rs`
-    with their decoders, as the H.264 code is in `h264parse` and `h264dpb`.
+- **Windows GPU decode on D3D12:**
+  - Run `d3d12h265dec` and `d3d12av1dec` on an AMD and an Intel GPU, superres and
+    film grain included, and find the picture sizes those GPUs decode.
   - Run the JVT conformance streams through `d3d12h264dec` with a calliope
     adapter on japan.
-  - Rebuild the decoder and heap on a mid-stream size change instead of
-    refusing the stream.
   - The Media Foundation decoder MFT with a DXGI device manager stops producing
     output after about 120 frames, so `MfDecode` decodes in software only.
+- `v4l2slh264dec` sets up its queues again on a mid-stream size change instead of
+  refusing the stream.
 - **Decoder features:**
   - H.264 field pictures (PAFF) on `VulkanVideoDec` and `d3d12h264dec`.
   - Field-coded H.265 (`field_seq_flag`): an alternate-field interlace mode in
@@ -323,6 +322,8 @@ libraries installed.
 
 ## Sinks
 
+- `wgpusink` renders a P010 texture up to 3 of 255 darker than the same frame
+  uploaded: its plane samples divide by 65535, the upload's words by 65280.
 - Validate `wasapisink` U8, S24, and S32 acceptance on a Windows host.
 - Run `wasapisink` on a Windows host with a `device` set while it plays and
   with `continue-on-error` against an unplugged endpoint.
