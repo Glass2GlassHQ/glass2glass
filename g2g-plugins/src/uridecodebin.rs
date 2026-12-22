@@ -33,7 +33,7 @@ use g2g_core::Caps;
 
 #[cfg(feature = "dash")]
 use crate::dashsrc::{DashSrc, FirstMedia, DASHSRC};
-#[cfg(feature = "dash")]
+#[cfg(any(feature = "hls", feature = "dash"))]
 use g2g_core::runtime::apply_props;
 
 #[cfg(feature = "std")]
@@ -3756,6 +3756,35 @@ pub fn dash_streams(uri: &str, props: &[(String, String)]) -> Option<ContainerSt
         _ => movie_streams(uri, &media.bytes),
     }
     .filter(|listed| listed.streams.iter().all(|stream| !stream.encrypted))
+}
+
+// None also for an encrypted stream, whose keys the playlist names during the run
+#[cfg(feature = "hls")]
+pub fn hls_streams(uri: &str, props: &[(String, String)]) -> Option<ContainerStreams> {
+    use crate::hlssrc::{HlsSrc, HLSSRC};
+
+    let parsed = Uri::parse(uri)?;
+    if parsed.rest.contains('#') || hls_url(parsed.scheme, parsed.rest)? != uri {
+        return None;
+    }
+    let mut source = HlsSrc::new(uri);
+    apply_props(&mut source, HLSSRC, props).ok()?;
+    let (encoding, bytes) =
+        block_on_own_thread(|| crate::hlssrc::container_and_first_bytes(source))
+            .ok()?
+            .ok()?;
+    let mut listed = match encoding {
+        ByteStreamEncoding::MpegTs => ts_streams(&bytes),
+        _ => movie_streams(uri, &bytes),
+    }?;
+    if listed.streams.iter().any(|stream| stream.encrypted) {
+        return None;
+    }
+    // another variant or an ad can carry the codec under another PID or track id
+    for stream in &mut listed.streams {
+        stream.props.retain(|(key, _)| key == "stream");
+    }
+    Some(listed)
 }
 
 // a separate audio AdaptationSet plays from a second source

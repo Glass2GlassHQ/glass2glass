@@ -955,6 +955,12 @@ stream's selection properties go onto the named demuxer and the decode chain
 plugs from that stream's caps. `fmp4demux` also accepts the whole-file
 `ByteStream{Mp4}` filesrc gives every ISO-BMFF file, but its pad template stays on
 `IsoBmff`, so auto-plugging still picks `qtdemux` for files.
+
+`dashsrc` and `hlssrc` have a `ManifestSource` hook in place of a file's: it fetches the
+init segment or the first MPEG-TS segment under the element's properties and lists its
+streams. For a playlist the selection has the codec and no PID or track ID, since
+another variant or an ad can carry the codec under another one. A playlist or MPD with
+encrypted streams is not listed.
 A `wav_primary_stream` hook plugs `wavparse` from the `fmt ` chunk's real format,
 so an IMA ADPCM WAV gets `adpcmdec`. A `mp4_primary_stream` sibling does the
 same for MP4, sniffing the `moov` and naming `qtdemux stream=aac` so an audio-only

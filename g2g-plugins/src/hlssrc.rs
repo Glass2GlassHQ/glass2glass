@@ -68,7 +68,7 @@ use alloc::vec::Vec;
 use g2g_core::log::LogSource;
 use g2g_core::query::LatencyReport;
 use g2g_core::runtime::{
-    eos_then_wait_for_seek, flushing_only, ContentKeyStore, SeekController, SeekFormat,
+    eos_then_wait_for_seek, flushing_only, ContentKeyStore, PropTarget, SeekController, SeekFormat,
     SeekRefusal, SourceLoop,
 };
 use g2g_core::{
@@ -549,6 +549,22 @@ fn is_data_uri(uri: &str) -> bool {
 
 fn is_client_error(status: u16) -> bool {
     reqwest::StatusCode::from_u16(status).is_ok_and(|code| code.is_client_error())
+}
+
+pub(crate) const HLSSRC: &str = "hlssrc";
+
+// the container of the playlist `source` plays, and its init segment or first MPEG-TS segment
+pub(crate) async fn container_and_first_bytes(
+    mut source: HlsSrc,
+) -> Result<(ByteStreamEncoding, Vec<u8>), G2gError> {
+    let encoding = source.probe().await?;
+    let client = source.http_client()?;
+    let (media, media_url) = source.probed.as_ref().ok_or(G2gError::NotConfigured)?;
+    let bytes = match init_segment_bytes(&client, media_url, media).await? {
+        Some(init) => init,
+        None => first_segment_clear_bytes(&client, media_url, media).await?,
+    };
+    Ok((encoding, bytes))
 }
 
 // the init segment, or the first segment of an MPEG-TS playlist, and when the first segment plays
@@ -1103,7 +1119,17 @@ impl PlaylistStall {
 
 impl LogSource for HlsSrc {
     fn log_category(&self) -> &'static str {
-        "hlssrc"
+        HLSSRC
+    }
+}
+
+impl PropTarget for HlsSrc {
+    fn specs(&self) -> &'static [PropertySpec] {
+        self.properties()
+    }
+
+    fn set(&mut self, name: &str, value: PropValue) -> Result<(), PropError> {
+        self.set_property(name, value)
     }
 }
 

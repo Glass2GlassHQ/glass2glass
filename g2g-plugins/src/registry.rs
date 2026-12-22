@@ -30,7 +30,7 @@ use core::time::Duration;
 use g2g_core::element::DynAsyncElement;
 #[cfg(feature = "script-rhai")]
 use g2g_core::runtime::DemuxFactory;
-#[cfg(feature = "dash")]
+#[cfg(any(feature = "hls", feature = "dash"))]
 use g2g_core::runtime::ManifestSource;
 use g2g_core::runtime::{
     ConverterFactory, ElementFactory, EncoderChoice, GraphMutator, LaunchFactory, MuxerFactory,
@@ -2434,6 +2434,10 @@ fn register_uri_handlers(reg: &mut Registry) {
         reg.register_uri(crate::uridecodebin::hls_handler());
         reg.register_playbin(crate::uridecodebin::hls_playbin);
         reg.register_uri_fanout(crate::uridecodebin::hls_uri_fanout);
+        reg.register_manifest_source(ManifestSource {
+            element: crate::hlssrc::HLSSRC,
+            streams: crate::uridecodebin::hls_streams,
+        });
     }
     #[cfg(feature = "dash")]
     {

@@ -266,8 +266,6 @@ libraries installed.
   demuxer parses it at `Eos`, which `RestartSrc` drops.
 - `mfh264dec` rounds timestamps down to 100 ns, so the first picture can come out
   ahead of its Segment's start and be dropped: keep the input timestamp.
-- `hlssrc ! decodebin` and `hlssrc ! tsdemux ! decodebin` on a playlist without video
-  decode nothing: `ManifestSource` lists the streams of an MPD only.
 - `TextOverlayN` holds decoded pictures until the next subtitle arrives, without a
   limit: the demuxers and `SubParse` need to send a `Gap` while a text track is silent.
 - The ST 2110-40 caption source sends a caption once it is erased: send it when it
