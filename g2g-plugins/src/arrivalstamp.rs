@@ -20,7 +20,7 @@ use g2g_core::memory::SystemSlice;
         any(feature = "local-ipc", feature = "local-dmabuf")
     ),
     all(target_arch = "wasm32", feature = "web"),
-    all(target_os = "linux", feature = "shm")
+    all(any(target_os = "linux", windows), feature = "shm")
 ))]
 use g2g_core::FrameTiming;
 #[cfg(feature = "webrtc")]
@@ -50,7 +50,10 @@ impl ArrivalStamp {
         }
     }
 
-    #[cfg(any(feature = "webrtc", all(target_os = "linux", feature = "shm")))]
+    #[cfg(any(
+        feature = "webrtc",
+        all(any(target_os = "linux", windows), feature = "shm")
+    ))]
     pub(crate) fn stamp(&mut self, timing: FrameTiming) -> FrameTiming {
         let pts_ns = self.running_time_ns(timing.arrival_ns);
         FrameTiming {

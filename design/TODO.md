@@ -242,8 +242,8 @@ libraries installed.
 - **`remotewtsink max-bitrate` on a busy CPU.** Late acknowledgements raise the
   round trip, which counts as congestion, so the target sits near `min-bitrate`
   on a clear link. Tell a late acknowledgement from a queue on the link.
-- Pass video and audio between processes on Windows. `shmsink`, `unixfdsink`
-  and the DMABUF / CUDA IPC elements are Linux only.
+- Pass D3D11 and D3D12 textures between processes on Windows, as gst's
+  `d3d11ipcsink` and `d3d12ipcsink` do. `shmsink` copies system memory there.
 - **io_uring receive for ST 2110.** Profile an uncompressed 1080p60 receive
   (about 200k packets a second) on the `recvmmsg` path first. If system calls
   still show up, try multishot receive into provided buffer rings on Linux,

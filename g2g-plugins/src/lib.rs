@@ -1383,7 +1383,7 @@ pub mod udpsink;
     feature = "st2110",
     feature = "rtsp",
     all(target_arch = "wasm32", feature = "web"),
-    all(target_os = "linux", feature = "shm")
+    all(any(target_os = "linux", windows), feature = "shm")
 ))]
 mod arrivalstamp;
 #[cfg(feature = "webrtc")]
@@ -1519,11 +1519,16 @@ mod dmabufimport;
 // Shared-memory IPC pair (M1081): ShmSink serves frames through a POSIX shm
 // area announced over a unix control socket, ShmSrc maps that area and copies
 // each announced block out. The wire is GStreamer's shmpipe protocol, so either
-// end can be a gst shmsink / shmsrc.
-#[cfg(all(target_os = "linux", feature = "shm"))]
+// end can be a gst shmsink / shmsrc. On Windows a named pipe and a file mapping
+// stand in for the socket and the area.
+#[cfg(all(any(target_os = "linux", windows), feature = "shm"))]
 pub mod shm;
-#[cfg(all(target_os = "linux", feature = "shm"))]
+#[cfg(all(any(target_os = "linux", windows), feature = "shm"))]
 pub mod shmpipe;
+#[cfg(all(target_os = "linux", feature = "shm"))]
+mod shmposix;
+#[cfg(all(windows, feature = "shm"))]
+mod shmwindows;
 
 // Distributed-graph transport pair (M551): RemoteSink (TCP client) serializes
 // the PipelinePacket stream (g2g-core wire codec) and RemoteSrc (TCP listener)
@@ -1678,7 +1683,7 @@ mod rtpcapturetime;
     feature = "udp-ingress",
     feature = "udp-egress",
     feature = "http-src",
-    all(target_os = "linux", feature = "shm"),
+    all(any(target_os = "linux", windows), feature = "shm"),
 ))]
 pub mod bytestream;
 

@@ -57,7 +57,7 @@ release-binary-macos = ["release-binary", "vtdecode", "vtencode", "metal-sink", 
 release-aar = ["release-binary", "camera2", "mediacodec-wgpu", "aaudio"]
 release-binary-windows = [
     "release-binary", "mf-decode", "mf-encode", "mf-aac", "wasapi-sink", "wasapi-src", "d3d11-sink", "d3d11-screen-capture", "d3d11-convert", "mf-video-src",
-    "cuda", "nvenc", "nvdec", "vpx", "ffmpeg-long-tail", "d3d12-decode", "wgpu-present",
+    "cuda", "nvenc", "nvdec", "vpx", "ffmpeg-long-tail", "d3d12-decode", "wgpu-present", "shm",
 ]
 # libc lets g2g-launch die on a closed stdout the way gst-launch does
 std = ["g2g-core/std", "dep:tokio", "dep:libc"]
@@ -158,10 +158,11 @@ http-server = ["tcp", "tokio/fs"]
 icecast = ["std", "tokio/net", "tokio/io-util", "tokio/time", "dep:url", "dep:tokio-rustls", "dep:rustls-native-certs"]
 # Shared-memory IPC pair (M1081): ShmSink / ShmSrc speak the `shmpipe` protocol
 # of GStreamer's `shm` plugin, a unix control socket plus a POSIX shm area, so
-# either end can be a gst `shmsink` / `shmsrc`. Linux only (macOS rejects the
-# area setup); libc supplies the shm_open / mmap calls. Implies std + tokio
+# either end can be a gst `shmsink` / `shmsrc`; libc supplies the shm_open / mmap
+# calls. On Windows, a named pipe plus a named file mapping between two g2g
+# processes. Not macOS, which rejects the area setup. Implies std + tokio
 # net/io-util.
-shm = ["std", "dep:libc", "tokio/net", "tokio/io-util"]
+shm = ["std", "dep:libc", "dep:windows", "tokio/net", "tokio/io-util"]
 # GStreamer's fd-passing IPC pair (M1216): UnixFdSink / UnixFdSrc send each
 # frame as memfd or dma-buf descriptors over a unix socket, the wire of gst
 # `unixfdsink` / `unixfdsrc`, so either end can be a gst process. Linux only.
@@ -1212,6 +1213,8 @@ windows = { version = "0.62", optional = true, features = [
     "Win32_Graphics_Direct3D12",
     "Win32_System_Threading",
     "Win32_Security",
+    # the shm pair grants its named pipe and file mapping to the current user alone
+    "Win32_Security_Authorization",
     # d3d11screencapturesrc reads monitor geometry in physical pixels
     "Win32_UI_HiDpi",
     # wgpupresentsink's window syncs the clipboard

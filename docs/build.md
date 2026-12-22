@@ -68,7 +68,7 @@ cargo check -p g2g-plugins --no-default-features
 | `TcpServerSrc` / `TcpClientSrc` / `TcpServerSink` / `TcpClientSink` | `tcp` | none |
 | `HttpServerSink` (`httpserversink`: streams MPEG-TS, fMP4 or Matroska to HTTP clients, a late client starting at the next keyframe) | `http-server` | none |
 | `IcecastSink` (`icecastsink`: MP3, AAC, FLAC or Ogg audio to an Icecast mount over `ice+http` or `ice+https`, reconnecting with the stream headers resent) | `icecast` | url, rustls |
-| `ShmSink` / `ShmSrc` (GStreamer's `shm` protocol: shared-memory frames + unix control socket) | `shm` | Linux |
+| `ShmSink` / `ShmSrc` (GStreamer's `shm` protocol: shared-memory frames + unix control socket; on Windows a named pipe + file mapping between g2g processes) | `shm` | Linux, Windows |
 | `UnixFdSink` / `UnixFdSrc` (GStreamer's `unixfd` protocol: memfd / dma-buf descriptors over a unix socket) | `unixfd` | Linux |
 | `IpcPipelineSink` / `IpcPipelineSrc` (run part of a graph in a child process over a socket descriptor, the child following the parent's state, everything it sends validated) | `ipcpipeline` | unix |
 | `RtmpSrc` (RTMP publisher ingest) | `rtmp` | none |

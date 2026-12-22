@@ -285,6 +285,8 @@ can process frames and send results back, such as detections. On one machine,
 part of a graph can run in another process, sandboxed with Landlock and seccomp
 on Linux, and DMABUF or CUDA handles pass GPU frames between processes without a
 copy. `unixfdsink` and `unixfdsrc` talk to GStreamer's unixfd elements.
+`shmsink` and `shmsrc` pass video and audio between processes on Linux and
+Windows.
 Listeners bind to loopback unless given a passphrase.
 
 [Distributed pipelines](https://github.com/Glass2GlassHQ/glass2glass/blob/master/docs/guide.md#10-distributed-pipelines)

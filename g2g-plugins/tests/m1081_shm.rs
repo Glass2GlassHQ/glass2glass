@@ -14,7 +14,7 @@
 //! ```sh
 //! cargo test -p g2g-plugins --features shm --test m1081_shm -- --ignored --nocapture
 //! ```
-#![cfg(all(target_os = "linux", feature = "shm"))]
+#![cfg(all(any(target_os = "linux", windows), feature = "shm"))]
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
@@ -88,6 +88,22 @@ fn unique_path(name: &str) -> PathBuf {
     path
 }
 
+#[cfg(unix)]
+fn unique_socket_path(name: &str) -> PathBuf {
+    unique_path(name)
+}
+
+/// On Windows the control socket is a named pipe, which has no directory.
+#[cfg(windows)]
+fn unique_socket_path(name: &str) -> PathBuf {
+    PathBuf::from(unique_path(name).file_name().expect("a file name"))
+}
+
+/// `path` as a launch line takes it, where a backslash escapes the next character.
+fn launch_path(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
+
 fn rgba_caps_text() -> String {
     format!(
         "video/x-raw,format=rgba,width={TEST_WIDTH},height={TEST_HEIGHT},framerate={TEST_FRAMERATE}/1"
@@ -107,7 +123,7 @@ fn opened_sink(socket_path: &Path, shm_size: usize) -> ShmSink {
 #[tokio::test]
 async fn shmsink_feeds_shmsrc_byte_exactly() {
     let fixture = fixture_path();
-    let socket_path = unique_path("loopback.sock");
+    let socket_path = unique_socket_path("loopback.sock");
     let out = unique_path("loopback.ts");
     let registry = default_registry();
 
@@ -116,7 +132,7 @@ async fn shmsink_feeds_shmsrc_byte_exactly() {
             &registry,
             &format!(
                 "filesrc location={} ! shmsink socket-path={} shm-size={TEST_SHM_SIZE}",
-                fixture.display(),
+                launch_path(&fixture),
                 socket_path.display()
             ),
         )
@@ -130,7 +146,7 @@ async fn shmsink_feeds_shmsrc_byte_exactly() {
             &format!(
                 "shmsrc socket-path={} bytestream-format=mpegts ! filesink location={}",
                 socket_path.display(),
-                out.display()
+                launch_path(&out)
             ),
         )
         .expect("the receiver pipeline parses");
@@ -164,7 +180,7 @@ async fn shmsink_feeds_shmsrc_byte_exactly() {
 /// assertion: the graph would not solve if `shmsrc` declared anything else.
 #[tokio::test]
 async fn shmsrc_declares_its_caps_downstream() {
-    let socket_path = unique_path("caps.sock");
+    let socket_path = unique_socket_path("caps.sock");
     let registry = default_registry();
     let caps_text = rgba_caps_text();
 
@@ -210,7 +226,7 @@ async fn shmsrc_declares_its_caps_downstream() {
 /// The area holds only three, so the run turns the allocator over.
 #[tokio::test]
 async fn shmsrc_emits_whole_frames() {
-    let socket_path = unique_path("frames.sock");
+    let socket_path = unique_socket_path("frames.sock");
     let out = unique_path("frames.rgba");
     let registry = default_registry();
 
@@ -234,7 +250,7 @@ async fn shmsrc_emits_whole_frames() {
                 "shmsrc socket-path={} caps={} ! filesink location={}",
                 socket_path.display(),
                 rgba_caps_text(),
-                out.display()
+                launch_path(&out)
             ),
         )
         .expect("the receiver pipeline parses");
@@ -261,7 +277,7 @@ async fn shmsrc_emits_whole_frames() {
 
 #[tokio::test]
 async fn a_live_shmsrc_stamps_each_frame_at_its_arrival() {
-    let socket_path = unique_path("live.sock");
+    let socket_path = unique_socket_path("live.sock");
     let registry = default_registry();
 
     let send = async {
@@ -315,7 +331,7 @@ async fn a_live_shmsrc_stamps_each_frame_at_its_arrival() {
 #[test]
 fn both_elements_build_from_a_launch_line() {
     let registry = default_registry();
-    let socket_path = unique_path("launch.sock");
+    let socket_path = unique_socket_path("launch.sock");
     for line in [
         format!(
             "shmsrc socket-path={} bytestream-format=mpegts num-buffers=1 ! fakesink",
@@ -323,7 +339,7 @@ fn both_elements_build_from_a_launch_line() {
         ),
         format!(
             "videotestsrc num-buffers=1 ! shmsink socket-path={} shm-size=65536 \
-             wait-for-connection=false perms=384 buffer-time=1000000",
+             wait-for-connection=false buffer-time=1000000",
             socket_path.display()
         ),
     ] {
@@ -430,9 +446,9 @@ fn wait_for_gst(mut child: Child) {
 
 /// gst serves, g2g reads: `gst videotestsrc ! shmsink` -> `shmsrc ! fakesink`.
 #[tokio::test]
-#[ignore = "needs gst-launch-1.0 with gst-plugins-bad"]
+#[ignore = "needs gst-launch-1.0 with the shm plugin, which gst builds on unix only"]
 async fn shmsrc_reads_gst_shmsink() {
-    let socket_path = unique_path("gst_sink.sock");
+    let socket_path = unique_socket_path("gst_sink.sock");
     let frame_bytes = TEST_WIDTH as usize * TEST_HEIGHT as usize * I420_HALF_BYTES_PER_PIXEL / 2;
 
     let peer = spawn_gst(&format!(
@@ -471,9 +487,9 @@ async fn shmsrc_reads_gst_shmsink() {
 
 /// g2g serves, gst reads: `videotestsrc ! shmsink` -> `gst shmsrc ! filesink`.
 #[tokio::test]
-#[ignore = "needs gst-launch-1.0 with gst-plugins-bad"]
+#[ignore = "needs gst-launch-1.0 with the shm plugin, which gst builds on unix only"]
 async fn shmsink_feeds_gst_shmsrc() {
-    let socket_path = unique_path("gst_src.sock");
+    let socket_path = unique_socket_path("gst_src.sock");
     let out = unique_path("gst_src.rgba");
     let mut sink = opened_sink(&socket_path, VIDEO_SHM_SIZE);
     let peer = spawn_gst(&format!(

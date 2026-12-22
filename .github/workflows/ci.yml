@@ -855,12 +855,17 @@ jobs:
       - name: check g2g-plugins (windows feature set)
         run: >
           cargo check -p g2g-plugins --locked --all-targets --features
-          mf-decode,mf-encode,mf-aac,wasapi-sink,wasapi-src,d3d11-sink,d3d11-screen-capture,mf-video-src,wgpu-sink,hip
+          mf-decode,mf-encode,mf-aac,wasapi-sink,wasapi-src,d3d11-sink,d3d11-screen-capture,mf-video-src,wgpu-sink,hip,shm
       - name: libvpx
         shell: bash
         run: tools/libvpx-build.sh "$HOME/g2g-codecs" | sed 's/^export //' >> "$GITHUB_ENV"
       - name: release binary feature set
         run: cargo check -p g2g-plugins --locked --bin g2g-launch --features release-binary-windows
+      - name: test g2g-plugins (shm)
+        shell: bash
+        run: |
+          cargo test -p g2g-plugins --locked --features shm --lib shm
+          cargo test -p g2g-plugins --locked --features shm --test m1081_shm --test m3016_shm_windows_peer
       # the runner has no render endpoint, so the tone test skips and only negotiation runs
       - name: test g2g-plugins (wasapi sink)
         shell: bash
@@ -869,7 +874,9 @@ jobs:
           cargo test -p g2g-plugins --locked --features wasapi-sink --test m29_wasapi
       # the MS software H.264 encoder MFT, no GPU needed
       - name: test g2g-plugins (mf encode)
-        run: cargo test -p g2g-plugins --locked --features mf-encode,mf-decode --test m19_mfencode
+        run: >
+          cargo test -p g2g-plugins --locked --features mf-encode,mf-decode,metadata --test m19_mfencode
+          --test m3013_mf_encoder_vui --test m3014_mf_decoder_colorimetry --test m3015_mf_encoder_meta
       - name: test g2g-plugins (d3d11 sink)
         run: cargo test -p g2g-plugins --locked --features d3d11-sink --test m2064_d3d11_autovideosink
       # the runner has no GPU, so the decode tests skip and the parsing, DXVA struct and autoplug ones run

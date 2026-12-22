@@ -1698,6 +1698,25 @@ validates the whole path cross-process with a genuine `udmabuf`, a CPU-mappable
 dma-buf built from a sealed memfd, so it needs no GPU, and each frame's bytes
 are mmap-verified in the receiving process.
 
+### Shared memory on Linux and Windows
+
+`ShmSink` / `ShmSrc` (the `shm` feature) speak gst's `shmpipe` protocol: a control
+channel carries fixed-size commands, and each frame is copied into a block of a
+shared area that is reused once every client has acknowledged it. The protocol has
+no caps or timestamps, so `shmsrc` declares its caps and `is-live=true` stamps
+frames at arrival. `shmpipe.rs` has the commands and the allocator, `shmposix.rs`
+the unix socket and POSIX shared memory, `shmwindows.rs` the named pipe and the
+file mapping.
+
+GStreamer has no `shm` plugin on Windows, so both ends there are g2g. Its
+`win32ipcvideosink` uses a different protocol. `socket-path` is a pipe name, with
+or without the `\\.\pipe\` prefix. A path to another machine is refused. The pipe and
+the mapping are granted to the current user's SID alone, the pipe refuses remote
+clients and a name that is already served, and both processes must be in one logon
+session, since the area name is in the `Local\` namespace. The source maps the area
+read-only and refuses a name outside that namespace, a size past the end of the
+mapping, pages with no memory committed behind them, and a buffer outside the area.
+
 ### GStreamer's unixfd wire
 
 `UnixFdSink` / `UnixFdSrc` (the `unixfd` feature) speak the protocol of gst's

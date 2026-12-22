@@ -13,11 +13,14 @@ use g2g_core::{ByteStreamEncoding, Caps};
     feature = "tcp",
     feature = "udp-ingress",
     feature = "http-src",
-    all(target_os = "linux", feature = "shm")
+    all(any(target_os = "linux", windows), feature = "shm")
 ))]
 use g2g_core::{PropError, PropKind, PropValue, PropertySpec};
 
-#[cfg(any(feature = "tcp", all(target_os = "linux", feature = "shm")))]
+#[cfg(any(
+    feature = "tcp",
+    all(any(target_os = "linux", windows), feature = "shm")
+))]
 pub(crate) const BYTESTREAM_FORMAT_PROPERTY: PropertySpec = PropertySpec::new(
     "bytestream-format",
     PropKind::Str,
@@ -29,7 +32,7 @@ pub(crate) const BYTESTREAM_FORMAT_PROPERTY: PropertySpec = PropertySpec::new(
     feature = "tcp",
     feature = "udp-ingress",
     feature = "http-src",
-    all(target_os = "linux", feature = "shm")
+    all(any(target_os = "linux", windows), feature = "shm")
 ))]
 pub(crate) const CAPS_PROPERTY: PropertySpec = PropertySpec::new(
     "caps",
@@ -41,7 +44,7 @@ pub(crate) const CAPS_PROPERTY: PropertySpec = PropertySpec::new(
     feature = "tcp",
     feature = "udp-ingress",
     feature = "http-src",
-    all(target_os = "linux", feature = "shm")
+    all(any(target_os = "linux", windows), feature = "shm")
 ))]
 #[derive(Debug, Clone)]
 pub(crate) struct DeclaredSourceCaps {
@@ -54,7 +57,7 @@ pub(crate) struct DeclaredSourceCaps {
     feature = "tcp",
     feature = "udp-ingress",
     feature = "http-src",
-    all(target_os = "linux", feature = "shm")
+    all(any(target_os = "linux", windows), feature = "shm")
 ))]
 impl Default for DeclaredSourceCaps {
     fn default() -> Self {
@@ -68,7 +71,7 @@ impl Default for DeclaredSourceCaps {
     feature = "tcp",
     feature = "udp-ingress",
     feature = "http-src",
-    all(target_os = "linux", feature = "shm")
+    all(any(target_os = "linux", windows), feature = "shm")
 ))]
 impl DeclaredSourceCaps {
     pub(crate) fn of(caps: Caps) -> Self {
@@ -208,7 +211,10 @@ pub(crate) fn byte_frame(bytes: Vec<u8>, sequence: u64) -> g2g_core::frame::Fram
 mod tests {
     use super::*;
 
-    #[cfg(any(feature = "tcp", all(target_os = "linux", feature = "shm")))]
+    #[cfg(any(
+        feature = "tcp",
+        all(any(target_os = "linux", windows), feature = "shm")
+    ))]
     #[test]
     fn caps_and_bytestream_format_each_replace_the_declared_caps() {
         let gdp = "application/x-gdp,original-caps=(caps)[meta/x-klv]";

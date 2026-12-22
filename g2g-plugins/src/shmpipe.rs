@@ -5,7 +5,9 @@
 //! GStreamer's `shmpipe` control protocol (`sys/shm/shmpipe.c` in
 //! gst-plugins-bad), the wire the `shmsink` / `shmsrc` pair speaks. A unix
 //! socket carries fixed-size commands; the buffers themselves live in a POSIX
-//! shared-memory area whose name travels in the first command.
+//! shared-memory area whose name travels in the first command. On Windows, where
+//! there is no gst `shm` plugin, a named pipe and a named file mapping take
+//! their place.
 //!
 //! A command is the C `struct CommandBuffer` sent raw, so it is native-endian
 //! and native-width and both ends must share an ABI. The offsets here come from
@@ -18,7 +20,7 @@
 //! land inside the mapped area, and [`valid_area_name`] rejects a shm name that
 //! is not a single path component.
 
-use core::ffi::{c_int, c_uint, c_ulong, c_void};
+use core::ffi::{c_int, c_uint};
 use core::mem::{offset_of, size_of};
 use core::ops::Range;
 use core::sync::atomic::{AtomicUsize, Ordering};
@@ -27,8 +29,12 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use std::ffi::CString;
 use std::io::{Error as IoError, ErrorKind};
+
+#[cfg(unix)]
+use crate::shmposix as platform;
+#[cfg(windows)]
+use crate::shmwindows as platform;
 
 /// Server to client: a shared-memory area exists, here are its id, size and
 /// name. The name follows the command as `path_size` further bytes.
@@ -77,14 +83,14 @@ struct NewShmAreaPayload {
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct BufferPayload {
-    offset: c_ulong,
-    size: c_ulong,
+    offset: usize,
+    size: usize,
 }
 
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct AckBufferPayload {
-    offset: c_ulong,
+    offset: usize,
 }
 
 /// Bytes in one command, the whole struct including its tail padding: the C
@@ -103,12 +109,12 @@ const ACK_OFFSET_OFFSET: usize = PAYLOAD_OFFSET + offset_of!(AckBufferPayload, o
 /// Bytes in a `c_uint` / `c_int` field. The `u32` codec below only compiles
 /// while this is 4, which is the assert that it matches the C type.
 const UINT_BYTES: usize = size_of::<c_uint>();
-/// Bytes in a `size_t` / `unsigned long` field.
+/// Bytes in a `size_t` field.
 const NATIVE_BYTES: usize = size_of::<usize>();
 
-// size_t and unsigned long are the same width on every unix ABI this builds
-// for, so one native reader covers both payload shapes.
-const _: () = assert!(size_of::<usize>() == size_of::<c_ulong>());
+// shmpipe.c declares offsets and buffer sizes unsigned long, which is as wide as size_t on unix
+#[cfg(unix)]
+const _: () = assert!(size_of::<usize>() == size_of::<core::ffi::c_ulong>());
 // the layout a C probe of shmpipe.c's struct reports on a 64-bit ABI
 #[cfg(target_pointer_width = "64")]
 const _: () = assert!(COMMAND_BYTES == 24 && PAYLOAD_OFFSET == 8);
@@ -237,15 +243,16 @@ pub fn buffer_range(area_len: usize, offset: u64, size: u64) -> Option<Range<usi
     Some(offset as usize..end as usize)
 }
 
-/// Whether `name` is a shm name safe to hand `shm_open`: one leading slash and
-/// a single path component after it, so a peer cannot walk out of `/dev/shm`.
+/// Whether `name` is a shared memory name safe to open: the platform's prefix
+/// and a single path component after it, so a peer cannot name an object
+/// outside the area names.
 pub fn valid_area_name(name: &str) -> bool {
-    let Some(component) = name.strip_prefix('/') else {
+    let Some(component) = name.strip_prefix(platform::AREA_NAME_PREFIX) else {
         return false;
     };
     !component.is_empty()
         && name.len() <= MAX_AREA_NAME_BYTES
-        && !component.contains('/')
+        && !component.contains(platform::AREA_NAME_SEPARATOR)
         && !component.contains('\0')
         && component != "."
         && component != ".."
@@ -258,78 +265,50 @@ static NEXT_AREA_SERIAL: AtomicUsize = AtomicUsize::new(0);
 /// The name template `sp_open_shm` generates, `%5d` widths included, so a gst
 /// reader sees the names it would see from a gst writer.
 fn generated_area_name(serial: usize) -> String {
-    // SAFETY: getpid takes no arguments and only reads the calling process id.
-    let pid = unsafe { libc::getpid() };
-    format!("/shmpipe.{pid:5}.{serial:5}")
+    let prefix = platform::AREA_NAME_PREFIX;
+    let pid = std::process::id();
+    format!("{prefix}shmpipe.{pid:5}.{serial:5}")
 }
 
-/// A POSIX shared-memory area mapped into this process. The writer creates and
-/// unlinks it; a reader opens the announced name read-only.
+/// A shared-memory area mapped into this process. The writer creates it and
+/// removes its name; a reader opens the announced name read-only.
 #[derive(Debug)]
 pub struct MappedArea {
     id: i32,
     name: String,
-    fd: c_int,
-    address: *mut c_void,
     len: usize,
     writer: bool,
+    mapping: platform::Mapping,
 }
 
-// SAFETY: the area owns its mapping and its descriptor exclusively, and neither
-// is bound to the thread that made them, so moving one between threads leaves
-// every access still going through this owner.
+// SAFETY: the area owns its mapping exclusively, and the mapping is not bound to
+// the thread that made it, so moving one between threads leaves every access
+// still going through this owner.
 unsafe impl Send for MappedArea {}
 
 impl MappedArea {
-    /// Create a fresh area of `len` bytes with mode `perms`, retrying the name
-    /// while one is taken, and map it read-write.
-    pub fn create(id: i32, len: usize, perms: u32) -> Result<Self, IoError> {
+    /// Create a fresh area of `len` bytes that `access` opens up, retrying the
+    /// name while one is taken, and map it read-write.
+    pub(crate) fn create(id: i32, len: usize, access: platform::Access) -> Result<Self, IoError> {
         if len == 0 {
             return Err(IoError::new(ErrorKind::InvalidInput, "shm-size is zero"));
         }
-        let flags = libc::O_RDWR | libc::O_CREAT | libc::O_TRUNC | libc::O_EXCL;
-        let (name, fd) = loop {
-            let serial = NEXT_AREA_SERIAL.fetch_add(1, Ordering::Relaxed);
-            let name = generated_area_name(serial);
-            let c_name = CString::new(name.as_str())
-                .map_err(|_| IoError::new(ErrorKind::InvalidInput, "shm name holds a NUL"))?;
-            // SAFETY: c_name is a NUL-terminated C string valid for the call,
-            // and the flags are the create flags shm_open documents.
-            let fd = unsafe { libc::shm_open(c_name.as_ptr(), flags, perms as libc::mode_t) };
-            if fd >= 0 {
-                break (name, fd);
+        loop {
+            let name = generated_area_name(NEXT_AREA_SERIAL.fetch_add(1, Ordering::Relaxed));
+            if let Some(mapping) = platform::Mapping::create(&name, len, access)? {
+                return Ok(Self {
+                    id,
+                    name,
+                    len,
+                    writer: true,
+                    mapping,
+                });
             }
-            let error = IoError::last_os_error();
-            if error.raw_os_error() != Some(libc::EEXIST) {
-                return Err(error);
-            }
-        };
-
-        let mut area = Self {
-            id,
-            name,
-            fd,
-            address: libc::MAP_FAILED,
-            len,
-            writer: true,
-        };
-        // shm_open's mode is masked by the umask, so fchmod is what actually
-        // applies `perms`.
-        // SAFETY: fd is the descriptor just returned by shm_open.
-        if unsafe { libc::fchmod(fd, perms as libc::mode_t) } < 0 {
-            return Err(IoError::last_os_error());
         }
-        // SAFETY: fd is a fresh shm descriptor and len is the size just checked
-        // to be nonzero.
-        if unsafe { libc::ftruncate(fd, len as libc::off_t) } < 0 {
-            return Err(IoError::last_os_error());
-        }
-        area.map(libc::PROT_READ | libc::PROT_WRITE)?;
-        Ok(area)
     }
 
     /// Open the area a peer announced, read-only. `name` is peer-supplied, so it
-    /// is checked against [`valid_area_name`] before it reaches `shm_open`.
+    /// is checked against [`valid_area_name`] before it is opened.
     pub fn open_readonly(id: i32, name: &str, len: usize) -> Result<Self, IoError> {
         if !valid_area_name(name) {
             return Err(IoError::new(
@@ -343,65 +322,13 @@ impl MappedArea {
                 "peer announced an out of range shm area size",
             ));
         }
-        let c_name = CString::new(name)
-            .map_err(|_| IoError::new(ErrorKind::InvalidInput, "shm name holds a NUL"))?;
-        // SAFETY: c_name is a NUL-terminated C string valid for the call; a mode
-        // is ignored without O_CREAT.
-        let fd = unsafe { libc::shm_open(c_name.as_ptr(), libc::O_RDONLY, 0) };
-        if fd < 0 {
-            return Err(IoError::last_os_error());
-        }
-        let mut area = Self {
+        Ok(Self {
             id,
             name: String::from(name),
-            fd,
-            address: libc::MAP_FAILED,
             len,
             writer: false,
-        };
-        // A peer that announces more than it created would leave the tail of the
-        // mapping unbacked, and touching it raises SIGBUS.
-        if area.file_size()? < len as u64 {
-            return Err(IoError::new(
-                ErrorKind::InvalidInput,
-                "shm area is smaller than the announced size",
-            ));
-        }
-        area.map(libc::PROT_READ)?;
-        Ok(area)
-    }
-
-    fn file_size(&self) -> Result<u64, IoError> {
-        // SAFETY: stat is a plain out parameter the call fills, and self.fd is
-        // the open shm descriptor.
-        let mut stat = unsafe { core::mem::zeroed::<libc::stat>() };
-        // SAFETY: fd is open and stat is a valid, writable libc::stat.
-        if unsafe { libc::fstat(self.fd, &mut stat) } < 0 {
-            return Err(IoError::last_os_error());
-        }
-        Ok(stat.st_size.max(0) as u64)
-    }
-
-    fn map(&mut self, protection: c_int) -> Result<(), IoError> {
-        // SAFETY: a null hint lets the kernel place the mapping, self.fd is an
-        // open shm descriptor sized to self.len by create (or announced as that
-        // size by the peer, in which case a short file makes the later access
-        // fault rather than read out of the mapping).
-        let address = unsafe {
-            libc::mmap(
-                core::ptr::null_mut(),
-                self.len,
-                protection,
-                libc::MAP_SHARED,
-                self.fd,
-                0,
-            )
-        };
-        if address == libc::MAP_FAILED {
-            return Err(IoError::last_os_error());
-        }
-        self.address = address;
-        Ok(())
+            mapping: platform::Mapping::open_readonly(name, len)?,
+        })
     }
 
     pub fn id(&self) -> i32 {
@@ -426,7 +353,7 @@ impl MappedArea {
         debug_assert!(range.end <= self.len);
         // SAFETY: the mapping is len bytes of readable memory for as long as
         // self lives, and range was bounded against len.
-        let all = unsafe { core::slice::from_raw_parts(self.address as *const u8, self.len) };
+        let all = unsafe { core::slice::from_raw_parts(self.mapping.address(), self.len) };
         &all[range]
     }
 
@@ -439,33 +366,12 @@ impl MappedArea {
                 "write lands outside the shm area",
             ));
         }
-        // SAFETY: the mapping is len bytes of writable memory (writer areas map
-        // PROT_WRITE) for as long as self lives, and the destination was just
-        // bounded against len.
-        let all = unsafe { core::slice::from_raw_parts_mut(self.address as *mut u8, self.len) };
+        // SAFETY: the mapping is len bytes of writable memory (writer areas are
+        // mapped read-write) for as long as self lives, and the destination was
+        // just bounded against len.
+        let all = unsafe { core::slice::from_raw_parts_mut(self.mapping.address(), self.len) };
         all[offset..offset + bytes.len()].copy_from_slice(bytes);
         Ok(())
-    }
-}
-
-impl Drop for MappedArea {
-    fn drop(&mut self) {
-        if self.address != libc::MAP_FAILED {
-            // SAFETY: address and len are the pair mmap returned and nothing
-            // else holds a reference into the mapping at drop.
-            unsafe { libc::munmap(self.address, self.len) };
-        }
-        if self.fd >= 0 {
-            // SAFETY: fd came from shm_open and is closed once.
-            unsafe { libc::close(self.fd) };
-        }
-        if self.writer {
-            if let Ok(c_name) = CString::new(self.name.as_str()) {
-                // SAFETY: c_name is a NUL-terminated C string valid for the
-                // call; only the creator unlinks.
-                unsafe { libc::shm_unlink(c_name.as_ptr()) };
-            }
-        }
     }
 }
 

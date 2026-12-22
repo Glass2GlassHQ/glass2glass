@@ -21,6 +21,10 @@
 //! through `bytestream-format` for a container or `caps` for anything the
 //! `capsfilter` syntax can name.
 //!
+//! GStreamer has no `shm` plugin on Windows. There the pair speaks the same
+//! protocol over a named pipe, and the area is a named file mapping. Only the
+//! user running the sink can open either.
+//!
 //! Two deviations from the gst elements, both noted on the properties: gst's
 //! `buffer-time` blocks until the oldest unacknowledged buffer is within that
 //! much stream time of the new one and never drops, while here it bounds the
@@ -29,6 +33,7 @@
 //! of a pipeline can start in either order.
 
 use core::future::Future;
+use core::pin::pin;
 use core::pin::Pin;
 use core::task::{Context, Poll, Waker};
 use core::time::Duration;
@@ -38,11 +43,9 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use std::io::{Error as IoError, ErrorKind};
-use std::os::unix::net::UnixListener as StdUnixListener;
 use std::path::{Path, PathBuf};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{UnixListener, UnixStream};
 
 use g2g_core::frame::Frame;
 use g2g_core::log::io_err;
@@ -60,11 +63,13 @@ use crate::shmpipe::{
     buffer_range, AreaAllocator, Command, MappedArea, COMMAND_BYTES, MAX_AREA_BYTES,
     MAX_AREA_NAME_BYTES,
 };
+#[cfg(unix)]
+use crate::shmposix as platform;
+#[cfg(windows)]
+use crate::shmwindows as platform;
 
 /// gst `shmsink`'s `shm-size` default, 64 MiB.
 const DEFAULT_SHM_SIZE: usize = 67_108_864;
-/// gst `shmsink`'s `perms` default, 0640.
-const DEFAULT_PERMS: u32 = 0o640;
 /// The id of the one area a sink creates. gst counts from 1 as well.
 const FIRST_AREA_ID: i32 = 1;
 /// Areas a source will hold mapped at once. A sink announces a second one only
@@ -84,10 +89,13 @@ const ACK_READ_CHUNK: usize = COMMAND_BYTES;
 
 /// [`DEFAULT_SHM_SIZE`] as text, since a property spec takes a `&'static str`.
 const DEFAULT_SHM_SIZE_TEXT: &str = "67108864";
-/// [`DEFAULT_PERMS`] as text, in the decimal gst prints.
+/// [`platform::DEFAULT_ACCESS`] as text, in the decimal gst prints.
+#[cfg(unix)]
 const DEFAULT_PERMS_TEXT: &str = "416";
 /// Every mode bit, the top of the 0 - 4095 range gst's `perms` declares.
+#[cfg(unix)]
 const MAX_PERMS: u32 = 0o7777;
+#[cfg(unix)]
 const MAX_PERMS_TEXT: &str = "4095";
 /// The `shm-size` ceiling: gst's property is a `guint`, so no gst peer can name
 /// a larger area either.
@@ -113,29 +121,11 @@ fn byte_frame(bytes: Vec<u8>, sequence: u64) -> Frame {
     )
 }
 
-/// Bind `path`, taking over a socket file left behind by a process that is gone.
-/// gst falls back to `path.0`, `path.1` and so on instead, which moves the
-/// socket out from under the peer that was told `path`.
-fn bind_control_socket(path: &Path) -> Result<StdUnixListener, G2gError> {
-    match StdUnixListener::bind(path) {
-        Ok(listener) => Ok(listener),
-        Err(error) if error.kind() == ErrorKind::AddrInUse => {
-            let stale = std::os::unix::net::UnixStream::connect(path).is_err();
-            if !stale {
-                return Err(io_err(error));
-            }
-            std::fs::remove_file(path).map_err(io_err)?;
-            StdUnixListener::bind(path).map_err(io_err)
-        }
-        Err(error) => Err(io_err(error)),
-    }
-}
-
 /// A client attached to the sink's control socket.
 #[derive(Debug)]
 struct Client {
     id: u64,
-    stream: UnixStream,
+    stream: platform::ServerStream,
     /// Acknowledgement bytes that did not complete a command yet.
     partial: Vec<u8>,
 }
@@ -151,9 +141,7 @@ struct SentBuffer {
 /// allocator over it, and the buffers still in flight.
 #[derive(Debug)]
 struct ShmServer {
-    socket_path: PathBuf,
-    bound: Option<StdUnixListener>,
-    listener: Option<UnixListener>,
+    listener: platform::ControlListener,
     area: MappedArea,
     allocator: AreaAllocator,
     sent: Vec<SentBuffer>,
@@ -162,19 +150,15 @@ struct ShmServer {
 }
 
 impl ShmServer {
-    fn create(socket_path: &Path, shm_size: usize, perms: u32) -> Result<Self, G2gError> {
-        let bound = bind_control_socket(socket_path)?;
-        bound.set_nonblocking(true).map_err(io_err)?;
-        std::fs::set_permissions(
-            socket_path,
-            std::os::unix::fs::PermissionsExt::from_mode(perms),
-        )
-        .map_err(io_err)?;
-        let area = MappedArea::create(FIRST_AREA_ID, shm_size, perms).map_err(io_err)?;
+    fn create(
+        socket_path: &Path,
+        shm_size: usize,
+        access: platform::Access,
+    ) -> Result<Self, G2gError> {
+        let listener = platform::ControlListener::bind(socket_path, access)?;
+        let area = MappedArea::create(FIRST_AREA_ID, shm_size, access).map_err(io_err)?;
         Ok(Self {
-            socket_path: socket_path.to_path_buf(),
-            bound: Some(bound),
-            listener: None,
+            listener,
             allocator: AreaAllocator::new(area.len()),
             area,
             sent: Vec::new(),
@@ -183,19 +167,9 @@ impl ShmServer {
         })
     }
 
-    /// Hand the bound socket to tokio. Only callable from inside the runtime,
-    /// which is why the bind itself happens in `configure_pipeline`.
-    fn adopt(&mut self) -> Result<(), G2gError> {
-        if self.listener.is_none() {
-            let bound = self.bound.take().ok_or(G2gError::NotConfigured)?;
-            self.listener = Some(UnixListener::from_std(bound).map_err(io_err)?);
-        }
-        Ok(())
-    }
-
     /// Greet a new client with the area it is to map, and keep it if that got
     /// through.
-    async fn attach(&mut self, mut stream: UnixStream) {
+    async fn attach(&mut self, mut stream: platform::ServerStream) {
         let mut name = Vec::from(self.area.name().as_bytes());
         name.push(0);
         let command = Command::NewShmArea {
@@ -220,15 +194,13 @@ impl ShmServer {
     /// Take every client already waiting in the listen backlog, without ever
     /// blocking on there being one.
     async fn accept_pending(&mut self) -> Result<(), G2gError> {
-        self.adopt()?;
         loop {
-            let listener = self.listener.as_ref().ok_or(G2gError::NotConfigured)?;
             let mut cx = Context::from_waker(Waker::noop());
-            let stream = match listener.poll_accept(&mut cx) {
-                Poll::Ready(Ok((stream, _peer))) => stream,
-                Poll::Ready(Err(e)) => return Err(io_err(e)),
-                Poll::Pending => return Ok(()),
+            let accepted = pin!(self.listener.accept()).poll(&mut cx);
+            let Poll::Ready(stream) = accepted else {
+                return Ok(());
             };
+            let stream = stream?;
             self.attach(stream).await;
         }
     }
@@ -307,23 +279,18 @@ impl ShmServer {
     /// client, or a client arriving. An accepted client is attached here, so a
     /// caller waiting for its first one gets it by waiting.
     async fn wait_for_progress(&mut self) -> Result<(), G2gError> {
-        self.adopt()?;
         let accepted = {
             let Self {
                 listener, clients, ..
             } = self;
-            let listener = listener.as_ref().ok_or(G2gError::NotConfigured)?;
+            let mut accept = pin!(listener.accept());
             core::future::poll_fn(|cx| {
                 for client in clients.iter() {
                     if client.stream.poll_read_ready(cx).is_ready() {
                         return Poll::Ready(Ok(None));
                     }
                 }
-                match listener.poll_accept(cx) {
-                    Poll::Ready(Ok((stream, _peer))) => Poll::Ready(Ok(Some(stream))),
-                    Poll::Ready(Err(e)) => Poll::Ready(Err(io_err(e))),
-                    Poll::Pending => Poll::Pending,
-                }
+                accept.as_mut().poll(cx).map(|stream| stream.map(Some))
             })
             .await?
         };
@@ -390,12 +357,6 @@ impl ShmServer {
     }
 }
 
-impl Drop for ShmServer {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.socket_path);
-    }
-}
-
 /// # Example
 ///
 /// ```no_run
@@ -408,7 +369,7 @@ impl Drop for ShmServer {
 pub struct ShmSink {
     socket_path: PathBuf,
     shm_size: usize,
-    perms: u32,
+    access: platform::Access,
     wait_for_connection: bool,
     /// `None` is gst's `-1`: wait for space as long as it takes.
     buffer_time_ns: Option<u64>,
@@ -422,7 +383,7 @@ impl Default for ShmSink {
         Self {
             socket_path: PathBuf::new(),
             shm_size: DEFAULT_SHM_SIZE,
-            perms: DEFAULT_PERMS,
+            access: platform::DEFAULT_ACCESS,
             wait_for_connection: true,
             buffer_time_ns: None,
             server: None,
@@ -464,7 +425,7 @@ impl ShmSink {
         self.server = Some(ShmServer::create(
             &self.socket_path,
             self.shm_size,
-            self.perms,
+            self.access,
         )?);
         Ok(())
     }
@@ -599,7 +560,7 @@ impl AsyncElement for ShmSink {
         ElementMetadata::new(
             "Shared memory sink",
             "Sink/IPC",
-            "Sends frames over POSIX shared memory to a GStreamer-compatible shmsrc",
+            "Sends frames over shared memory to a shmsrc, GStreamer's included",
             crate::AARON_BOXER,
         )
     }
@@ -618,12 +579,13 @@ impl AsyncElement for ShmSink {
                 self.shm_size = bytes as usize;
                 Ok(())
             }
+            #[cfg(unix)]
             "perms" => {
                 let perms = value.as_uint().ok_or(PropError::Type)?;
                 if perms > MAX_PERMS as u64 {
                     return Err(PropError::Value);
                 }
-                self.perms = perms as u32;
+                self.access = perms as u32;
                 Ok(())
             }
             "wait-for-connection" => {
@@ -645,7 +607,8 @@ impl AsyncElement for ShmSink {
                 self.socket_path.to_string_lossy().into_owned(),
             )),
             "shm-size" => Some(PropValue::Uint(self.shm_size as u64)),
-            "perms" => Some(PropValue::Uint(self.perms as u64)),
+            #[cfg(unix)]
+            "perms" => Some(PropValue::Uint(u64::from(self.access))),
             "wait-for-connection" => Some(PropValue::Bool(self.wait_for_connection)),
             "buffer-time" => Some(PropValue::Int(
                 self.buffer_time_ns.map_or(-1, |ns| ns as i64),
@@ -662,7 +625,7 @@ static SINK_PROPS: &[PropertySpec] = &[
     PropertySpec::new(
         "socket-path",
         PropKind::Str,
-        "path of the unix control socket the clients connect to",
+        "path of the unix control socket the clients connect to, on Windows the name of a named pipe",
     ),
     PropertySpec::new(
         "shm-size",
@@ -671,6 +634,7 @@ static SINK_PROPS: &[PropertySpec] = &[
     )
     .with_default(DEFAULT_SHM_SIZE_TEXT)
     .with_range("1", MAX_SHM_SIZE_TEXT),
+    #[cfg(unix)]
     PropertySpec::new(
         "perms",
         PropKind::Uint,
@@ -760,10 +724,10 @@ impl ShmSrc {
         self.area_name.as_deref()
     }
 
-    async fn connect(&self) -> Result<UnixStream, G2gError> {
+    async fn connect(&self) -> Result<platform::ClientStream, G2gError> {
         let deadline = tokio::time::Instant::now() + CONNECT_RETRY_WINDOW;
         loop {
-            match UnixStream::connect(&self.socket_path).await {
+            match platform::connect(&self.socket_path).await {
                 Ok(stream) => return Ok(stream),
                 Err(error) if tokio::time::Instant::now() >= deadline => return Err(io_err(error)),
                 Err(_) => tokio::time::sleep(CONNECT_RETRY_GAP).await,
@@ -774,7 +738,7 @@ impl ShmSrc {
     /// Read the area name that follows a `NewShmArea` command and map it.
     async fn map_area(
         &mut self,
-        stream: &mut UnixStream,
+        stream: &mut platform::ClientStream,
         area_id: i32,
         size: u64,
         path_size: u32,
@@ -922,7 +886,7 @@ impl SourceLoop for ShmSrc {
         ElementMetadata::new(
             "Shared memory source",
             "Source/IPC",
-            "Reads frames a GStreamer-compatible shmsink serves over POSIX shared memory",
+            "Reads the frames a shmsink, GStreamer's included, serves over shared memory",
             crate::AARON_BOXER,
         )
     }
@@ -968,7 +932,7 @@ static SRC_PROPS: &[PropertySpec] = &[
     PropertySpec::new(
         "socket-path",
         PropKind::Str,
-        "path of the unix control socket the sink serves on",
+        "path of the unix control socket the sink serves on, on Windows the name of its named pipe",
     ),
     BYTESTREAM_FORMAT_PROPERTY,
     CAPS_PROPERTY,
