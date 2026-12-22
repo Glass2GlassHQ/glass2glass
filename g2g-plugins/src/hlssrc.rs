@@ -1173,7 +1173,7 @@ impl SourceLoop for HlsSrc {
             } else {
                 SegmentTimestamps::MpegTs
             };
-            let mut timeline = crate::adaptiveseek::AdaptiveTimeline::default();
+            let mut timeline = crate::adaptiveseek::AdaptiveTimeline::new(None);
             // the playlist time of `media.segments[0]`, 0 in the first playlist loaded
             let mut window_start_ns = 0u64;
             // a seek taken while a download was in flight
