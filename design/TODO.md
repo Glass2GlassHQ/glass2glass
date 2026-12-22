@@ -475,6 +475,9 @@ unless it says otherwise.
 - **Subtitles / captions:** `assrender`, `textrender`, `dvbsubenc`, `dvdsubparse`.
 - **TTML:** ruby, `textOutline`, padding and `ebutts:linePadding`, `<set>`, `seq`
   time containers and the IMSC image profile.
+- **Sparse sidecar pads:** let `PipelinePacket::Gap` move a pad on in the
+  PTS-ordered fan-in, so `cccombiner` and `textoverlay` stop queuing video frames
+  while the caption or text pad has nothing to send.
 - **CEA-708 styling:** draw the pen colours, window fill and row justification of a
   caption stream in `cea708overlay`.
 - **Containers:** `mxfmux`, `mpegpsmux`, `atscmux`, `3gppmux` (an mp4mux brand),

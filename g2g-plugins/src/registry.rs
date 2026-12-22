@@ -3379,8 +3379,9 @@ fn register_aliases(reg: &mut Registry) {
     reg.register_alias("autovideoflip", &["videoflip"]);
     // gst's name for the DVD subpicture decoder.
     reg.register_alias("dvdsubdec", &["vobsubdec"]);
-    // `subparse` reads TTML with its styles and regions.
+    // `subparse` reads TTML with its styles and regions, and `textoverlay` draws the cues it sends.
     reg.register_alias("ttmlparse", &["subparse"]);
+    reg.register_alias("ttmlrender", &["textoverlay"]);
     // gst ships the ID3v2 writer twice under two names.
     reg.register_alias("id3mux", &["id3v2mux"]);
     // gst's older names for the raw framers, and its `unaligned*parse` bins:
