@@ -6,6 +6,8 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M2830: `mp4mux key-server-url=` without key rotation fetches one key at the start, and `dashsink` and `hlssink` signal its `pssh`.
+- M2829: `mp4mux key-server-url=` fetches each crypto period's key and `pssh` from a SPEKE v2 key server, one period ahead.
 - M2821: `mp4mux` writes H.265 tiles as `hvt1` tracks with `trif` regions and `tbas`/`sabt` references.
 - M2820: `h265tilesplit` splits a tiled H.265 stream into its tile base and one stream per tile.
 - M2813: `dashsink` and `hlsmultivariantsink` carry IMSC1 (`stpp.ttml.im1t`) subtitle tracks.

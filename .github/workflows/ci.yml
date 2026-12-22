@@ -554,6 +554,8 @@ jobs:
         run: |
           cargo test -p g2g-plugins --locked --features std,hls,mp4-cenc --test m835_hls_cenc --test m164_fmp4_cbcs
           cargo test -p g2g-plugins --locked --features std,hls,mp4-cenc --lib cenc
+          cargo test -p g2g-plugins --locked --features speke,dash,hls --test m2829_speke_key_rotation --test m2830_speke_single_key
+          cargo test -p g2g-plugins --locked --features speke --lib speke
       # MJPEG codec paths (M152 / M153 / M871), incl. the mozjpeg FFI backend
       # (needs nasm above) so the feature-gated C path cannot rot silently.
       - name: test g2g-plugins (mjpeg codecs)

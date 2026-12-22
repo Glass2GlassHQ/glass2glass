@@ -2340,6 +2340,29 @@ output nor this one, and GPAC's `MP4Box -decrypt` decrypts only the period whose
 key its DRM file maps to the zero KID. Mp4DemuxN and ffmpeg's `-decryption_key`
 both read the output back to the clear packets (`m2783_mp4mux_cenc`).
 
+`key-server-url` (`speke`) fetches the keys from a SPEKE v2 key server instead
+of `encryption-key` or `encryption-keys`, with `content-id` and `drm-system-ids`
+naming the CPIX `contentId` and the DRM systems. Each request is a CPIX 2.3
+document sent by HTTP POST with `X-Speke-Version: 2.0`. It asks for one content
+key under a random KID, with the scheme as `commonEncryptionScheme`, a `PSSH`
+for each system, and one usage rule with `intendedTrackType="ALL"`, so every
+track takes the key. Under key rotation it adds a `ContentKeyPeriod`, indexed by
+the crypto period's number from the stream start, and a `KeyPeriodFilter`
+naming it. The response must keep the content id and scheme and hold exactly
+one key in a `pskc:PlainValue`, and one `pssh` box per requested system, which
+lists the key if it is version 1. The key server may override the KID. The body
+is capped at 1 MiB and 10 000 XML nodes. The first key is fetched when the first
+fragment opens, and under rotation each later key is requested as the period
+before it starts. A fragment whose key has not arrived waits until one crypto
+period after the request went out, which in a live stream is the moment the
+fragment opens, and then fails with `G2gError::Timeout`. A failed request or a
+malformed response fails the stream too. The fetched boxes follow the common
+system `pssh` in the `moov` and each `moof`, so `dashsink` and `hlssink` signal
+them as they do `encryption-pssh` boxes (`m2829_speke_key_rotation`,
+`m2830_speke_single_key`, against a loopback key server answering in the layout
+of SPEKE's examples). GPAC's MP4Box decrypts each period of a `g2g-launch`
+output with the key AWS's `speke-reference-server` returned for it.
+
 ### hlssink
 
 `hlssink::HlsSink` (`std`) is the publishing side. It cuts the byte stream a
