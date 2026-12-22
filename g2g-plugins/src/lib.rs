@@ -927,7 +927,6 @@ pub mod mpegtslivesrc;
 pub mod mpeg2video;
 pub mod psdemux;
 // Presentation times for video access units a container or byte source left unstamped.
-#[cfg(feature = "std")]
 mod compositiondelay;
 mod video_pts_synth;
 // Frame headers of the self-syncing audio bitstreams (AC-3, MPEG audio), shared

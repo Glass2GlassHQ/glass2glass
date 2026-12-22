@@ -52,6 +52,7 @@ use g2g_core::{
 
 use crate::aacparse::{is_leading_aac_config, muxer_access_unit, muxer_audio_specific_config};
 use crate::annexb::{au_is_keyframe, avcc_record, avcc_sample, split_annexb};
+use crate::compositiondelay::SharedCompositionDelay;
 use crate::flacparse::streaminfo_body;
 use crate::flv::{
     tag_flags_declare, EnhancedTrack, FlvCodec, FlvMuxer, FlvTrack, LEGACY_AUDIO_TRACK,
@@ -201,6 +202,7 @@ pub struct FlvMuxN {
     /// Per-pad track init, captured from the first AU.
     inits: Vec<Option<TrackInit>>,
     agg: InputAggregator<Frame>,
+    composition_delay: SharedCompositionDelay,
     /// Built lazily once every track has its init (the sequence headers need it).
     mux: Option<FlvMuxer>,
     tags: TagList,
@@ -234,6 +236,7 @@ impl FlvMuxN {
             audio_params: None,
             inits: alloc::vec![None; inputs],
             agg: InputAggregator::new(inputs),
+            composition_delay: SharedCompositionDelay::new(inputs),
             mux: None,
             tags: TagList::new(),
             emitted: 0,
@@ -616,17 +619,18 @@ impl FlvMuxN {
                     }
                 }
                 self.config_changes.note_received(input);
-                self.agg.push(input, frame);
+                self.composition_delay.push(input, frame);
             }
             PipelinePacket::Eos => {
                 require_header_config_at_end(
                     short_type_name::<Self>(),
                     input,
                     &self.inits,
-                    self.agg.queued(input),
+                    self.agg.queued(input) + self.composition_delay.waiting(input),
                     self.header_config(input),
                 )?;
-                self.agg.mark_ended(input)
+                self.composition_delay.mark_ended(input);
+                self.agg.mark_ended(input);
             }
             // CapsChanged is consumed by the runner's muxer arm; the sequence
             // headers are fixed from the first AU's in-band init.
@@ -650,6 +654,8 @@ impl FlvMuxN {
         if self.mux.is_none() {
             self.mux = Some(self.build_mux()?);
         }
+        self.composition_delay
+            .release_into(&mut self.agg, |f| self.deadline.is_due(f, now_ns));
         // FLV tag timestamps are decode times, and `None` sorts first, so a frame with no timestamp is muxed as soon as it reaches the head
         while let Some((track, frame)) = self.agg.take_earliest_or_due_by(
             |f| f.timing.dts().or(f.timing.pts()),
@@ -773,6 +779,7 @@ impl MultiInputElement for FlvMuxN {
         }
         self.configured_caps[input] = Some(absolute_caps.clone());
         self.kinds[input] = Some(kind);
+        self.composition_delay.configure(input, absolute_caps);
         Ok(ConfigureOutcome::Accepted)
     }
 

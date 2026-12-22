@@ -16,7 +16,6 @@ use collect_sink::{feed_in_chunks, CollectSink};
 #[path = "common/fragmented_mp4.rs"]
 mod fragmented_mp4;
 use fragmented_mp4::{be32, child, fragment_samples, mux_raw_video};
-#[allow(dead_code)] // the transport stream tests use the rest
 mod ts_video_pts_common;
 use ts_video_pts_common::{h264_field_coded_stream, h264_stream, PictureKind, PERIOD};
 

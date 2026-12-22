@@ -58,6 +58,7 @@ use crate::aacparse::{
     is_leading_aac_config, is_raw_aac_config, is_usac_config, loas_from_asc,
     muxer_audio_specific_config, opens_loas_frame,
 };
+use crate::compositiondelay::SharedCompositionDelay;
 use crate::dvbsub::{parse_page_ids, PageIds, DEFAULT_PAGE_ID, DEFAULT_SUBTITLING_TYPE};
 use crate::jpegxs::JxsVideoDescriptor;
 use crate::livemux::{wall_clock_ns, LiveMuxDeadline, LIVE_MUX_LATENCY_PROPERTY};
@@ -660,6 +661,7 @@ pub struct TsMux {
     mux: Option<TsMuxer>,
     /// Per-input AU buffer; releases the globally earliest-decode-time AU.
     agg: InputAggregator<Frame>,
+    composition_delay: SharedCompositionDelay,
     deadline: LiveMuxDeadline,
     emitted: u64,
     /// The cadences, bitrate and identity knobs, applied to the inner `TsMuxer`
@@ -716,6 +718,7 @@ impl TsMux {
             stream_types: alloc::vec![None; inputs],
             mux: None,
             agg: InputAggregator::new(inputs),
+            composition_delay: SharedCompositionDelay::new(inputs),
             deadline: LiveMuxDeadline::default(),
             emitted: 0,
             settings: TsMuxSettings::default(),
@@ -1054,12 +1057,18 @@ impl TsMux {
             }
             let muxer = short_type_name::<Self>();
             let section = frame.domain.require_system_slice(muxer)?;
-            let pts_90khz = ns_to_ticks(frame.timing.pts_ns, PES_CLOCK_HZ);
+            self.composition_delay.release_into(&mut self.agg, |_| true);
+            let delay_ns = self.composition_delay.delay_ns();
+            let delay_90khz = ns_to_ticks(delay_ns, PES_CLOCK_HZ) as i64;
+            // the muxer below reports a malformed section
+            let section = crate::scte35::shift_pts_adjustment(section, delay_90khz)
+                .map_or(Cow::Borrowed(section), Cow::Owned);
+            let pts_90khz = ns_to_ticks(frame.timing.pts_ns.saturating_add(delay_ns), PES_CLOCK_HZ);
             let ts = self
                 .mux
                 .as_mut()
                 .expect("built above")
-                .push_splice_info(section, pts_90khz)?;
+                .push_splice_info(&section, pts_90khz)?;
             let timing = FrameTiming {
                 pts_ns: frame.timing.pts_ns,
                 ..FrameTiming::default()
@@ -1144,6 +1153,7 @@ impl MultiInputElement for TsMux {
             self.aac[input] = (stream_type == STREAM_TYPE_AAC).then(AacCarriage::default);
         }
         self.stream_types[input] = Some(stream_type);
+        self.composition_delay.configure(input, absolute_caps);
         if is_dvbsub(absolute_caps) {
             self.dvbsub[input] = Some(DvbSubDecl::on_page(self.dvbsub_page_id));
         }
@@ -1342,14 +1352,17 @@ impl MultiInputElement for TsMux {
                             &[],
                         )?;
                     }
-                    self.agg.push(input, frame);
+                    self.composition_delay.push(input, frame);
                 }
                 PipelinePacket::SpliceInfo(frame) => {
                     return self.write_splice_info(frame, out).await
                 }
                 // M22: a per-input Eos lets the merge release AUs held waiting on
                 // this input, and flush its tail; the runner emits the merged Eos.
-                PipelinePacket::Eos => self.agg.mark_ended(input),
+                PipelinePacket::Eos => {
+                    self.composition_delay.mark_ended(input);
+                    self.agg.mark_ended(input);
+                }
                 // CapsChanged is consumed by the runner's muxer arm; geometry /
                 // params do not change the TS framing.
                 PipelinePacket::CapsChanged(_) => return Ok(()),
@@ -1368,6 +1381,8 @@ impl MultiInputElement for TsMux {
                 return Ok(());
             }
 
+            self.composition_delay
+                .release_into(&mut self.agg, |f| self.deadline.is_due(f, now_ns));
             let carries_video = (0..self.inputs).any(|i| self.is_video(i));
             // Drain every AU now safe to emit, in global decode order, writing each
             // to its stream's PID.
@@ -1416,7 +1431,10 @@ impl MultiInputElement for TsMux {
                     frame.timing.keyframe,
                 );
                 let timing = FrameTiming {
-                    pts_ns: frame.timing.pts_ns,
+                    // segmenters time segments by the pts the stream came in with
+                    pts_ns: frame.timing.pts().map_or(FrameTiming::PTS_NONE, |pts_ns| {
+                        pts_ns - self.composition_delay.delay_ns()
+                    }),
                     duration_ns: frame.timing.duration_ns,
                     // one output frame is one access unit's packets, so the
                     // AU's sync flag still describes it and a downstream

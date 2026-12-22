@@ -1549,6 +1549,11 @@ bitstream switching sets need, start the video late in ffmpeg by the delay.
 (`TrackTimeline::presentation_time`), as those two packagers do, in the
 `SegmentTimeline`, the `presentationTimeOffset`, the `sidx`, the Period starts and
 the `emsg` times. An audio track's priming comes off the first segment the same way.
+`mpegtsmux` and `flvmux` count the opening frames back the same way
+(`SharedCompositionDelay`). Neither format has an edit list, so every stream of the
+file moves later by the longest of those delays, as ffmpeg does, and SCTE-35 splice
+times with them. `mpegtsmux` output buffers keep the pts the streams came in with, so
+`hlssink` and `dashsink` cut and time their segments as before.
 A track whose first dts is ahead of its `Segment` start gets the edit list too, so a
 remux of B-frame video keeps its place against the audio.
 The progressive layout sorts the track's pts instead, which also covers a stream
