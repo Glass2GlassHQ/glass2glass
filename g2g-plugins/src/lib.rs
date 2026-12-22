@@ -989,6 +989,7 @@ pub mod mpegtslivesrc;
 // elementary stream, the `.mpg` / `.vob` sibling of tsdemux.
 pub mod mpeg2video;
 pub mod psdemux;
+pub mod psmux;
 // Presentation times for video access units a container or byte source left unstamped.
 mod compositiondelay;
 mod presentationorder;

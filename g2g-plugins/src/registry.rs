@@ -460,6 +460,7 @@ fn container_muxer_provider(container: &Caps) -> Option<&'static [&'static str]>
     };
     Some(match encoding {
         ByteStreamEncoding::MpegTs => &["mpegtsmux"],
+        ByteStreamEncoding::MpegPs => &["mpegpsmux"],
         ByteStreamEncoding::Matroska => &["matroskamux"],
         ByteStreamEncoding::Mp4 | ByteStreamEncoding::IsoBmff => &["mp4mux"],
         ByteStreamEncoding::Avi => &["avimux"],
@@ -2068,6 +2069,12 @@ pub fn default_registry() -> Registry {
             Box::new(crate::tsmuxn::TsMux::new(inputs))
         })
         .with_input_kinds(&[StreamType::Video, StreamType::Audio, StreamType::Text]),
+    );
+    reg.register_muxer(
+        MuxerFactory::new("mpegpsmux", |inputs| {
+            Box::new(crate::psmux::PsMux::new(inputs))
+        })
+        .with_input_kinds(&[StreamType::Video, StreamType::Audio]),
     );
     // Multi-track MP4 fan-in (M293), registered only as a muxer, so the parser
     // builds it at any link degree: `! mp4mux !` and `v.! m.  a.! m.  mp4mux name=m`.

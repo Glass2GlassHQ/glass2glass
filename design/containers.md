@@ -2257,8 +2257,23 @@ the pad opens on a synthesized `.idx` holding only the video's `size:` line and
 `VobSubDec`'s default palette renders the cues, see
 [text.md](text.md).
 
-Out of scope: LPCM and DTS substreams, the program stream map, a PS muxer, and
-seeking.
+Out of scope: DTS substreams, the program stream map and seeking.
+
+### mpegpsmux
+
+`mpegpsmux` (`g2g-plugins::psmux::PsMux`) writes an MPEG-2 program stream from
+MPEG-2 and H.264 video with MP2, MP3, AC-3 and ADTS AAC audio. Access units are
+interleaved by decode time as in `mpegtsmux`, with the same shared composition
+delay. Every PTS and DTS is written 100 ms later than its input, and the SCR
+runs on the input clock.
+
+A pack is at most 2048 bytes and has one PES packet. The system header and the
+program stream map go into the first pack, into the first pack of each video
+keyframe, and at least every 100 ms. Video uses stream ids from 0xE0, MPEG audio
+and AAC from 0xC0. AC-3 uses DVD's `private_stream_1` substreams from 0x80 with
+the frame count and the pointer to the first frame. The stream map has no entry
+for it, since a map entry names a `stream_id` and all AC-3 streams share one.
+The last input's end writes the program end code.
 
 ## IV8
 

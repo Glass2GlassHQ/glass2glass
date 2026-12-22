@@ -53,12 +53,12 @@ use crate::video_pts_synth::{backfill_leading_pts_90khz, LeadingUnits};
 use crate::vobsub::MAX_SPU_BYTES;
 
 /// Pack header start code id: `00 00 01 BA` opens every pack.
-const PS_PACK: u8 = 0xBA;
+pub(crate) const PS_PACK: u8 = 0xBA;
 /// Program end code.
-const PS_END: u8 = 0xB9;
+pub(crate) const PS_END: u8 = 0xB9;
 /// `private_stream_1`: AC-3, DTS, LPCM and DVD subpictures, told apart by the
 /// substream id byte that opens the PES payload.
-const PS_PRIVATE_1: u8 = 0xBD;
+pub(crate) const PS_PRIVATE_1: u8 = 0xBD;
 const PS_CLOCK_HZ: u32 = g2g_core::mediaclock::MediaClock::VIDEO_RATE_HZ;
 
 /// Largest number of distinct elementary streams recorded from one file. A

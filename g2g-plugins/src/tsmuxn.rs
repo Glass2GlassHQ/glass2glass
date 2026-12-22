@@ -1188,7 +1188,7 @@ impl TsMux {
     }
 }
 
-fn decode_time_ns(frame: &Frame) -> u64 {
+pub(crate) fn decode_time_ns(frame: &Frame) -> u64 {
     frame.timing.dts().unwrap_or(frame.timing.pts_ns)
 }
 

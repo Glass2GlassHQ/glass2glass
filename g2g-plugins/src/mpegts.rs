@@ -2615,7 +2615,7 @@ const PID_NULL: u16 = 0x1FFF;
 const NULL_PAYLOAD_BYTE: u8 = 0xFF;
 const AF_STUFFING_BYTE: u8 = 0xFF;
 
-const VBR_DECODER_DELAY_90KHZ: u64 = 9_000;
+pub(crate) const VBR_DECODER_DELAY_90KHZ: u64 = 9_000;
 // ffmpeg's default mux delay
 const CBR_DECODER_DELAY_90KHZ: u64 = 63_000;
 
@@ -3756,7 +3756,11 @@ fn pid_span(start: u16, count: usize) -> Option<core::ops::RangeInclusive<u16>> 
 }
 
 // a 0 interval or a missing clock never repeats
-fn cadence_due(now_27mhz: Option<u64>, last_27mhz: Option<u64>, interval_90khz: u64) -> bool {
+pub(crate) fn cadence_due(
+    now_27mhz: Option<u64>,
+    last_27mhz: Option<u64>,
+    interval_90khz: u64,
+) -> bool {
     let Some(now) = now_27mhz else {
         return false;
     };
@@ -4023,7 +4027,7 @@ fn pat_entry(program_number: u16, pmt_pid: u16) -> [u8; 4] {
 }
 
 /// The MPEG-2 systems CRC-32 a PSI section ends with.
-fn mpeg_crc32(data: &[u8]) -> u32 {
+pub(crate) fn mpeg_crc32(data: &[u8]) -> u32 {
     crate::mpegcrc::crc32_mpeg2(crate::mpegcrc::PSI_SECTION_CRC_INIT, data)
 }
 

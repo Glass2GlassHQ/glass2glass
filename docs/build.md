@@ -137,7 +137,7 @@ switch device while playing and take `continue-on-error`.
 
 | Group | Elements |
 | :--- | :--- |
-| Container demuxers and muxers | `qtdemux` / `mp4mux`, `tsdemux` / `mpegtsmux` (188, 192 and 204-byte packets in, constant bitrate out), `matroskademux` / `matroskamux`, `flvdemux` / `flvmux` / `eflvmux` (Enhanced RTMP H.265, AV1 and VP9 video, Opus, FLAC, AC-3 and E-AC-3 audio, and multitrack audio and video), `oggdemux` / `oggmux`, `avidemux` / `avimux`, `mxfdemux`, `fmp4demux`, `mpegpsdemux`, `multipartdemux` / `multipartmux`, `y4mdec` / `y4menc`, `aiffparse` / `aiffmux`, `auparse` / `avmux_au` |
+| Container demuxers and muxers | `qtdemux` / `mp4mux`, `tsdemux` / `mpegtsmux` (188, 192 and 204-byte packets in, constant bitrate out), `matroskademux` / `matroskamux`, `flvdemux` / `flvmux` / `eflvmux` (Enhanced RTMP H.265, AV1 and VP9 video, Opus, FLAC, AC-3 and E-AC-3 audio, and multitrack audio and video), `oggdemux` / `oggmux`, `avidemux` / `avimux`, `mxfdemux`, `fmp4demux`, `mpegpsdemux` / `mpegpsmux`, `multipartdemux` / `multipartmux`, `y4mdec` / `y4menc`, `aiffparse` / `aiffmux`, `auparse` / `avmux_au` |
 | Bitstream parsers | `h264parse`, `h265parse`, `aacparse`, `mpegaudioparse` + `id3demux` / `apedemux`, `ac3parse`, `dcaparse`, `wavpackparse`, `amrparse`, `opusparse`, `vorbisparse`, `vp8parse`, `vp9parse`, `av1parse`, `av2parse`, `jpegparse`, `pngparse` |
 | Headerless framers | `rawvideoparse` / `rawaudioparse`: a `.yuv` / `.pcm` dump cut into buffers from declared properties |
 | Bayer sensors | `bayer2rgb` / `rgb2bayer` (byte for byte as in GStreamer); `v4l2src` and `rawvideoparse` carry `video/x-bayer` |

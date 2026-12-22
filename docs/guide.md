@@ -93,6 +93,7 @@ muxer's input caps require it.
 | MPEG-TS | `mpegtsmux` | `tsdemux` |
 | Matroska and WebM | `matroskamux` | `matroskademux` |
 | Ogg / FLV / AVI | `oggmux` / `flvmux` / `avimux` | `oggdemux` / `flvdemux` / `avidemux` |
+| MPEG-PS | `mpegpsmux` | `mpegpsdemux` |
 | WAV | `wavenc` | `wavparse` |
 
 `mp4mux` defaults to fragmented output. With `fragmented=false`, it buffers the
