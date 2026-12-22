@@ -2294,9 +2294,10 @@ ffmpeg plays both carriers from disk and over HTTP (`m896_hlssink`).
 
 An fMP4 init segment whose sample entry carries a `sinf` gets one `#EXT-X-KEY` per
 key format, `METHOD=SAMPLE-AES` for `cbcs` and `SAMPLE-AES-CTR` for `cenc`
-(RFC 8216bis 4.4.4.4). `key-uri` writes the `identity` key,
-`URI=<key-uri>,KEYID=0x<kid>`, so the app serves the 16-byte key there, and
-`hlssink` never writes it. A Widevine `pssh` in the `moov` becomes a
+(RFC 8216bis 4.4.4.4), written after the `#EXT-X-MAP` as Shaka Packager does,
+since a key line before it also covers the init segment, which stays clear.
+`key-uri` writes the `identity` key, `URI=<key-uri>,KEYID=0x<kid>`, so the app
+serves the 16-byte key there, and `hlssink` never writes it. A Widevine `pssh` in the `moov` becomes a
 `urn:uuid:edef8ba9-...` key whose URI is the box as a base64 data URI, a PlayReady
 one a `com.microsoft.playready` key carrying the PlayReady Object as a UTF-16
 data URI, and `fairplay-key-uri` (an `skd://` URI, `cbcs` only) a

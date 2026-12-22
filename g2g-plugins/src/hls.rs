@@ -832,10 +832,6 @@ pub fn write_media(playlist: &MediaPlaylist) -> String {
     let mut keys_in_effect: &[SegmentKey] = &[];
     let mut map_in_effect: Option<&InitSegment> = None;
     for segment in &playlist.segments {
-        if segment.keys != keys_in_effect {
-            out.push_str(&key_tags(keys_in_effect, &segment.keys));
-            keys_in_effect = &segment.keys;
-        }
         if segment.discontinuity {
             out.push_str("#EXT-X-DISCONTINUITY\n");
         }
@@ -850,6 +846,11 @@ pub fn write_media(playlist: &MediaPlaylist) -> String {
             }
             out.push('\n');
             map_in_effect = Some(map);
+        }
+        // RFC 8216bis 4.4.4.4: EXT-X-KEY tags before an EXT-X-MAP also cover its init section, which sample encryption leaves clear
+        if segment.keys != keys_in_effect {
+            out.push_str(&key_tags(keys_in_effect, &segment.keys));
+            keys_in_effect = &segment.keys;
         }
         for part in &segment.parts {
             let _ = write!(
