@@ -134,6 +134,19 @@ async fn audio_outside_atsc_is_refused() {
         .is_ok());
 }
 
+#[tokio::test]
+async fn programs_that_count_past_the_last_minor_channel_are_refused() {
+    let audio = fixture("ac3_stereo_48000.ac3");
+    let two_programs = |minor: u16| {
+        format!(
+            "filesrc location={audio} ! ac3parse ! m.  filesrc location={audio} ! ac3parse ! m.  \
+             atscmux name=m prog-map=1,2 minor-channel={minor}"
+        )
+    };
+    assert!(muxed("minor_998.ts", &two_programs(998)).await.is_ok());
+    assert!(muxed("minor_999.ts", &two_programs(999)).await.is_err());
+}
+
 #[test]
 fn each_muxer_takes_only_its_properties() {
     let parses = |mux: &str| {

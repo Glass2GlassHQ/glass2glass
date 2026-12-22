@@ -26,7 +26,9 @@ use alloc::vec::Vec;
 
 use g2g_core::{G2gError, VideoCodec};
 
-use crate::atscpsip::{AtscSettings, ChannelElement, TableIdentity, VirtualChannel, PID_PSIP};
+use crate::atscpsip::{
+    AtscSettings, ChannelElement, TableIdentity, VirtualChannel, MAX_MINOR_CHANNEL, PID_PSIP,
+};
 use crate::jpegxs::JxsVideoDescriptor;
 use crate::klv::KLV_UL_PREFIX;
 use crate::video_pts_synth::{backfill_leading_pts_90khz, LeadingUnits, VideoPtsSynth};
@@ -3698,6 +3700,16 @@ impl TsMuxer {
 
     // called once the services and the PIDs are final
     pub(crate) fn set_atsc(&mut self, settings: AtscSettings) -> Result<(), G2gError> {
+        let last_minor = usize::from(settings.minor_channel) + self.programs.len() - 1;
+        if last_minor > usize::from(MAX_MINOR_CHANNEL) {
+            g2g_core::g2g_error!(
+                self,
+                "{} programs from minor channel {} end at {last_minor}, past the limit of {MAX_MINOR_CHANNEL}",
+                self.programs.len(),
+                settings.minor_channel
+            );
+            return Err(G2gError::CapsMismatch);
+        }
         self.psip = Some(Psip {
             settings,
             start_unix_seconds: crate::atscpsip::unix_seconds(),
