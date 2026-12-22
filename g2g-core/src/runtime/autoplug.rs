@@ -1585,6 +1585,10 @@ mod factory {
     /// [`Registry::register_uri_fanout`].
     pub type UriFanoutHook = fn(&Registry, &str) -> Result<Option<UriFanout>, ParseError>;
 
+    // the streams of a list of URIs played one after the other, `iterations` times over (0 for ever)
+    pub type UriPlaylistHook =
+        fn(uris: &[String], iterations: u32) -> Result<UriFanout, ParseError>;
+
     pub type DomainConverterHook =
         fn(MemoryDomainKind, MemoryDomainKind, Option<GpuDevice>) -> Option<GraphNode>;
 
@@ -1859,6 +1863,7 @@ mod factory {
         /// claims the container, then puts a `fallbackswitch` between every port
         /// and its sink. Empty (the default) leaves `fallbacksrc` single-stream.
         uri_fanout: Vec<UriFanoutHook>,
+        uri_playlist: Option<UriPlaylistHook>,
         /// Explicit-demux fan-out hooks: a named demux element with several
         /// output-pad references and a file source upstream tries each in order
         /// until one builds the multi-output demuxer (`Some`); each declines
@@ -2033,6 +2038,15 @@ mod factory {
         /// to chain calls.
         pub fn register_uri_fanout(&mut self, hook: UriFanoutHook) -> &mut Self {
             self.uri_fanout.push(hook);
+            self
+        }
+
+        pub fn uri_playlist_hook(&self) -> Option<UriPlaylistHook> {
+            self.uri_playlist
+        }
+
+        pub fn register_uri_playlist(&mut self, hook: UriPlaylistHook) -> &mut Self {
+            self.uri_playlist = Some(hook);
             self
         }
 
@@ -3760,7 +3774,7 @@ pub use factory::{
     MuxerFactory, PlaybinError, PlaybinGraphError, PlaybinHook, PlaybinPort, PlaybinSinks,
     PrimaryStream, PrimaryStreamHook, PropertyDoc, RankOverride, RankSpecError, Registry,
     RestartFanoutSourceHook, RestartPolicy, RestartSourceHook, SourceFactory, Uri, UriError,
-    UriFanout, UriFanoutHead, UriFanoutHook, UriFanoutPort, UriRebuild, UriSource,
+    UriFanout, UriFanoutHead, UriFanoutHook, UriFanoutPort, UriPlaylistHook, UriRebuild, UriSource,
     UriSourceFactory, UriStage,
 };
 

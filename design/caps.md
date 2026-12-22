@@ -1278,6 +1278,25 @@ as before.
   ns (positive delays, negative advances, clamped at 0), the `av-offset` analog,
   placed on the audio (or video) branch of a multi-stream graph to re-align it.
 
+- **`uriplaylistbin`** (`std`). `uriplaylistbin uris="<uri> <uri>" iterations=N`
+  (or gst's `uris="<uri, uri>"`) plays a list of URIs one after the other, 0
+  iterations repeating it for ever. The parser expands it into one
+  `UriPlaylistSrc` with a pad per stream of the first item, each decoded once as a
+  `uridecodebin` pad is. The source opens an item when its turn comes, through the
+  same fan-out hooks as `uridecodebin`, and runs that item's byte source and
+  demuxer itself, so a list costs one open file however long it is. A lone audio
+  file has its framing element (`wavparse`, `mpegaudioparse`) in place of the
+  demuxer. Every item starts, on all its pads, at the running time where the
+  longest pad of the item before it ended. A segment with an edit list or a
+  nonzero first timestamp is moved with its frames. Each pad needs a stream of the
+  same codec in every later item, because the decoders stay in place, and a stream
+  the first item lacks is dropped. An item that does not open, or lacks a
+  stream, ends the run with an error that includes its URI, after the items before
+  it have played, as gst's does. A video pad's segment reaches back to the start
+  of the stream (`start` and `base` lowered together, which keeps every running
+  time), because a decoder checks the pictures it still holds against the newest
+  segment.
+
 - **Memory-feature-aware selection**. The `Caps` algebra encodes media
   type, format, and geometry but *not* the memory domain a producer emits, so a
   GPU-resident decoder (`NvDec` → NV12 in `MemoryDomain::Cuda`) is

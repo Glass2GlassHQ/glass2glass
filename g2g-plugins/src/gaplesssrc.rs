@@ -40,8 +40,11 @@ use g2g_core::runtime::{
     UriSource,
 };
 use g2g_core::{
-    AsyncElement, Caps, ConfigureOutcome, G2gError, Graph, OutputSink, PipelinePacket, PushOutcome,
+    AsyncElement, Caps, ConfigureOutcome, Frame, G2gError, Graph, OutputSink, PipelinePacket,
+    PushOutcome,
 };
+
+use crate::audioframe::framed_duration_ns;
 
 /// A source that plays a playlist of sources back-to-back as one gapless stream.
 /// See the module docs. Driven by any runner that accepts a [`SourceLoop`].
@@ -258,6 +261,39 @@ pub(crate) enum Shifted {
 
 // a playlist item or a restarted source starts its own timeline at zero
 pub(crate) const INNER_TIMELINE_START: u64 = 0;
+
+#[derive(Debug, Default)]
+pub(crate) struct FrameEnds {
+    // smallest gap between neighbouring frames, the duration of a frame that declares none
+    spacing_ns: Option<u64>,
+    previous_pts_ns: Option<u64>,
+}
+
+impl FrameEnds {
+    pub(crate) fn start_stream(&mut self) {
+        self.previous_pts_ns = None;
+    }
+
+    pub(crate) fn end_of(&mut self, frame: &Frame, caps: Option<&Caps>) -> u64 {
+        let pts_ns = frame.timing.pts_ns;
+        if let Some(previous) = self.previous_pts_ns.replace(pts_ns) {
+            let gap = pts_ns.abs_diff(previous);
+            if gap > 0 {
+                self.spacing_ns = Some(self.spacing_ns.map_or(gap, |spacing| spacing.min(gap)));
+            }
+        }
+        // the last PES of an MPEG-TS audio stream can have fewer frames than the ones before it
+        let framed_ns = match (caps, frame.domain.as_system_slice()) {
+            (Some(Caps::Audio { format, .. }), Some(unit)) => framed_duration_ns(*format, unit),
+            _ => None,
+        };
+        let duration_ns = match frame.timing.duration_ns {
+            0 => framed_ns.or(self.spacing_ns).unwrap_or_default(),
+            declared => declared,
+        };
+        pts_ns.saturating_add(duration_ns)
+    }
+}
 
 /// Move one packet onto the outer timeline in place, inner time `origin`
 /// landing at `offset`: the rule [`ShiftSink`], `fallbacksrc`'s multi-output

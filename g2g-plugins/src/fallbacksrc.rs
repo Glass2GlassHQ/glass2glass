@@ -771,7 +771,10 @@ impl MultiOutputSource for RestartFanoutSrc {
 
 /// End the wrapper's own stream: every port gets the terminal `Eos` the lives'
 /// own were swallowed in favour of, so no downstream branch is stranded.
-async fn finish_ports(out: &mut dyn MultiOutputSink, total: u64) -> Result<u64, G2gError> {
+pub(crate) async fn finish_ports(
+    out: &mut dyn MultiOutputSink,
+    total: u64,
+) -> Result<u64, G2gError> {
     for port in 0..out.port_count() {
         out.push_to(port, PipelinePacket::Eos).await?;
     }

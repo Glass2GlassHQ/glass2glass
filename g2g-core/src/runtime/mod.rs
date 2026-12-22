@@ -206,7 +206,7 @@ pub use autoplug::{
     MuxerFactory, PlaybinError, PlaybinGraphError, PlaybinHook, PlaybinPort, PlaybinSinks,
     PrimaryStream, PrimaryStreamHook, PropertyDoc, RankOverride, RankSpecError, Registry,
     RestartFanoutSourceHook, RestartPolicy, RestartSourceHook, SourceFactory, Uri, UriError,
-    UriFanout, UriFanoutHead, UriFanoutHook, UriFanoutPort, UriRebuild, UriSource,
+    UriFanout, UriFanoutHead, UriFanoutHook, UriFanoutPort, UriPlaylistHook, UriRebuild, UriSource,
     UriSourceFactory, UriStage,
 };
 

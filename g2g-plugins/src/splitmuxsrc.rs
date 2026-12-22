@@ -34,7 +34,7 @@ use g2g_core::{
 
 use crate::filesink::path_io_err;
 use crate::filesrc::sniff_file_caps;
-use crate::gaplesssrc::{shift_packet, Shifted, INNER_TIMELINE_START};
+use crate::gaplesssrc::{shift_packet, FrameEnds, Shifted, INNER_TIMELINE_START};
 use crate::mkvdemux::MkvDemux;
 use crate::mp4src::Mp4Src;
 use crate::splitfilesrc::{matching_parts, read_block, DEFAULT_BLOCKSIZE};
@@ -199,7 +199,7 @@ fn unsupported_part(path: &Path, container: &Caps) -> G2gError {
 }
 
 // a decode chain built for `first` can take `part` without being rebuilt
-fn same_stream(first: &Caps, part: &Caps) -> bool {
+pub(crate) fn same_stream(first: &Caps, part: &Caps) -> bool {
     match (first, part) {
         (Caps::CompressedVideo { codec: a, .. }, Caps::CompressedVideo { codec: b, .. }) => a == b,
         (Caps::Audio { format: a, .. }, Caps::Audio { format: b, .. }) => a == b,
@@ -212,8 +212,7 @@ fn same_stream(first: &Caps, part: &Caps) -> bool {
 struct Timeline {
     // highest pts + duration sent so far, where the next part starts
     end: u64,
-    // smallest gap between neighbouring frames, the duration of a frame that declares none
-    frame_spacing: Option<u64>,
+    frame_ends: FrameEnds,
     caps: Option<Caps>,
     // frames sent so far, the next frame's sequence number
     frames: u64,
@@ -226,7 +225,6 @@ struct PartSink<'o> {
     // `None` until the first frame of a continuing part names it
     origin: Option<u64>,
     offset: u64,
-    previous_pts: Option<u64>,
     // the packet in the caller's slot is already rebased, so a re-poll leaves it alone
     decided: bool,
 }
@@ -237,13 +235,13 @@ impl<'o> PartSink<'o> {
             true => (Some(INNER_TIMELINE_START), INNER_TIMELINE_START),
             false => (None, timeline.end),
         };
+        timeline.frame_ends.start_stream();
         Self {
             out,
             timeline,
             continues_timeline: !first_part,
             origin,
             offset,
-            previous_pts: None,
             decided: false,
         }
     }
@@ -262,19 +260,11 @@ impl<'o> PartSink<'o> {
         };
         // every part numbers its frames from zero
         frame.sequence = self.timeline.frames;
-        let pts = frame.timing.pts_ns;
-        if let Some(previous) = self.previous_pts.replace(pts) {
-            let gap = pts.abs_diff(previous);
-            if gap > 0 {
-                let spacing = self.timeline.frame_spacing.map_or(gap, |s| s.min(gap));
-                self.timeline.frame_spacing = Some(spacing);
-            }
-        }
-        let duration = match frame.timing.duration_ns {
-            0 => self.timeline.frame_spacing.unwrap_or_default(),
-            declared => declared,
-        };
-        self.timeline.end = self.timeline.end.max(pts.saturating_add(duration));
+        let end = self
+            .timeline
+            .frame_ends
+            .end_of(frame, self.timeline.caps.as_ref());
+        self.timeline.end = self.timeline.end.max(end);
         self.timeline.frames = self.timeline.frames.saturating_add(1);
     }
 }

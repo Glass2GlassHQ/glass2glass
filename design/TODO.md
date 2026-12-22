@@ -479,6 +479,13 @@ unless it says otherwise.
   `videoframe-audiolevel`, `avwait`.
 - **Timecode:** add wall-clock, LTC and ST 12 ancillary sources, caption input,
   upstream timecode rate scaling, and timecode bus messages to `timecodestamper`.
+- **Playlists:** in `uriplaylistbin`, items whose codecs differ, items with their
+  audio in a separate source (HLS renditions, MPDs), `cache` / `cache-dir`, and
+  `current-iteration` / `current-uri-index` while it plays.
+- **Segments:** a video decoder checks a picture it held across a mid-stream
+  segment against the newer segment and drops it. Pair each picture with the
+  segment its access unit arrived under, in every decoder that calls
+  `Segment::presents`.
 - **Flow / bins:** `uritranscodebin` (a URI in, an encoding profile out),
   encoder presets (a named quality / speed set an encoding profile's stream part
   selects, which needs a `preset` property on the encoders first), `autoconvert`
@@ -495,6 +502,10 @@ unless it says otherwise.
   `insertbin`, `roundrobin`, `msesrc`.
 - **IPC:** `proxysink` / `proxysrc`, `intervideosink` / `intervideosrc` /
   `interaudiosink` / `interaudiosrc` / `intersubsink` / `intersubsrc`.
+- **gst-plugins-rs:** `gifenc` / `gifdec`, `gopbuffer`, `textwrap`,
+  `jsongstenc` / `jsongstparse`, `gstregex`,
+  `colordetect`, `videocompare`, `ndisrc` / `ndisink`,
+  `originalbuffersave` / `originalbufferrestore`.
 - **Network:** `curlhttpsrc` and the `curl*sink` uploaders, HTTP Digest
   authentication in `httpclientsink`, `sctpenc` / `sctpdec` outside WebRTC,
   `netsim`, `avtp*` (IEEE 1722), `aesenc` / `aesdec`.

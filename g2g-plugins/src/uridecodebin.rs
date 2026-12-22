@@ -400,7 +400,7 @@ fn open_file_prefix(uri: &str) -> Option<(alloc::string::String, Vec<u8>)> {
 }
 
 #[cfg(feature = "std")]
-fn file_uri_path(uri: &str) -> Option<String> {
+pub(crate) fn file_uri_path(uri: &str) -> Option<String> {
     let parsed = Uri::parse(uri)?;
     if parsed.scheme != "file" || parsed.rest.is_empty() {
         return None;

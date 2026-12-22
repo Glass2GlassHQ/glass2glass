@@ -17,6 +17,13 @@
 //! free-format, or otherwise unusable yields `None` rather than a guessed
 //! length, so a caller resynchronizes instead of mis-framing.
 
+#[cfg(feature = "std")]
+use g2g_core::AudioFormat;
+
+#[cfg(feature = "std")]
+use crate::aacparse::{adts_frame_len, adts_header, SAMPLES_PER_ACCESS_UNIT};
+#[cfg(feature = "std")]
+use crate::audioconvert::samples_to_ns;
 use crate::bereader::{be_u24, be_u32};
 use crate::id3::{id3v2_len, ID3V1_LEN, ID3V2_HEADER_LEN, ID3V2_MAGIC};
 
@@ -851,7 +858,8 @@ pub(crate) fn mpa_frame_len(buf: &[u8]) -> Option<usize> {
         feature = "ffmpeg"
     ),
     feature = "aac-decode",
-    feature = "mpeg-audio-decode"
+    feature = "mpeg-audio-decode",
+    feature = "std"
 ))]
 pub(crate) fn split_frames(
     buf: &[u8],
@@ -865,6 +873,33 @@ pub(crate) fn split_frames(
         rest = &rest[frame.len()..];
     }
     frames
+}
+
+#[cfg(feature = "std")]
+type FrameLength = fn(&[u8]) -> Option<usize>;
+
+// `None` for a unit whose bytes do not frame themselves
+#[cfg(feature = "std")]
+pub(crate) fn framed_duration_ns(format: AudioFormat, unit: &[u8]) -> Option<u64> {
+    let (frame_len, samples_per_frame, sample_rate): (FrameLength, _, _) = match format {
+        AudioFormat::Aac => (
+            adts_frame_len,
+            SAMPLES_PER_ACCESS_UNIT,
+            adts_header(unit)?.sample_rate,
+        ),
+        AudioFormat::Ac3 => (
+            ac3_frame_len,
+            AC3_SAMPLES_PER_FRAME,
+            ac3_header(unit)?.sample_rate,
+        ),
+        AudioFormat::Mp2 | AudioFormat::Mp3 => {
+            let header = mpa_header(unit)?;
+            (mpa_frame_len, header.samples_per_frame, header.sample_rate)
+        }
+        _ => return None,
+    };
+    let samples = split_frames(unit, frame_len).len() as u64 * u64::from(samples_per_frame);
+    Some(samples_to_ns(samples, sample_rate))
 }
 
 /// Synthetic MPEG audio and AC-3 frames, shared by the tests of the parsers and

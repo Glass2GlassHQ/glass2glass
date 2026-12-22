@@ -2662,7 +2662,10 @@ fn resolve_upstream_caps(
 /// `fallbacksrc uri=X` is `uridecodebin` plus a second branch, both feeding a
 /// `fallbackswitch`.
 fn is_uri_source(name: &str) -> bool {
-    matches!(name, "uridecodebin" | "playbin" | "fallbacksrc")
+    matches!(
+        name,
+        "uridecodebin" | "uriplaylistbin" | "playbin" | "fallbacksrc"
+    )
 }
 
 /// The value of a spec property by key, if present.
@@ -3158,6 +3161,49 @@ fn decodes_only_to_audio(registry: &Registry, caps: &Caps, avoided: &[&str]) -> 
     !reaches(&is_raw_video) && reaches(&is_raw_audio)
 }
 
+// a URI has no raw space, so the list is separated by them, or by the commas of gst's `<a, b>`
+fn playlist_uris(text: &str) -> Vec<String> {
+    let array = text
+        .trim()
+        .strip_prefix('<')
+        .and_then(|rest| rest.strip_suffix('>'));
+    let separates = |c: char| c.is_whitespace() || (array.is_some() && c == ',');
+    array
+        .unwrap_or(text)
+        .split(separates)
+        .map(|uri| uri.trim_matches('"'))
+        .filter(|uri| !uri.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn uri_playlist(registry: &Registry, spec: &ElementSpec) -> Result<UriFanout, ParseError> {
+    if let Some((key, _)) = spec
+        .props
+        .iter()
+        .find(|(key, _)| !matches!(key.as_str(), "uris" | "iterations"))
+    {
+        return Err(ParseError::UnknownProperty {
+            element: spec.name.clone(),
+            key: key.clone(),
+        });
+    }
+    let iterations = keyword_uint(spec, "iterations", 1)?;
+    let iterations = u32::try_from(iterations).map_err(|_| ParseError::BadValue {
+        element: spec.name.clone(),
+        key: "iterations".to_string(),
+        value: iterations.to_string(),
+        range: None,
+    })?;
+    let build = registry
+        .uri_playlist_hook()
+        .ok_or_else(|| ParseError::UnknownSource(spec.name.clone()))?;
+    build(
+        &playlist_uris(prop(spec, "uris").unwrap_or_default()),
+        iterations,
+    )
+}
+
 /// Expand every `uridecodebin` / `playbin` / `fallbacksrc` (a source position
 /// element) into the `uri=` scheme handler's source plus the auto-plugged decode
 /// chain, as pre-built nodes spliced straight into the chain. `playbin`
@@ -3213,6 +3259,13 @@ fn expand_uri_sources(
                 )?;
                 new_chain.extend(main);
                 fallback_chains.push(fallback);
+                continue;
+            }
+            if spec.name == "uriplaylistbin" {
+                new_chain.push(Item::Prebuilt {
+                    node: PrebuiltNode::UriFanout(Vec::from([uri_playlist(registry, &spec)?])),
+                    name: spec.instance,
+                });
                 continue;
             }
             let is_playbin = spec.name.starts_with("playbin");
@@ -4357,6 +4410,7 @@ pub fn parse_launch_avoiding(
                     | "decodebin"
                     | "parsebin"
                     | "uridecodebin"
+                    | "uriplaylistbin"
                     | "playbin"
                     | "encodebin"
                     | "encodebin2"
