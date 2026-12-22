@@ -432,6 +432,9 @@ impl<C: NalCodec> NalParse<C> {
                 .stream_pts
                 .decode_time(&timing)
                 .unwrap_or(FrameTiming::DTS_NONE);
+            if timing.duration_ns == 0 {
+                timing.duration_ns = self.stream_pts.field_duration_ns().unwrap_or(0);
+            }
         }
         // Re-insert cached parameter sets before this AU when config-interval calls
         // for it (no-op at interval 0 or when the AU already carries them).

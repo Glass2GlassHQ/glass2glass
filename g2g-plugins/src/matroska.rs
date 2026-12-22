@@ -2567,21 +2567,8 @@ fn reorder_depth(codec: MkvCodec, codec_private: &[u8]) -> Option<usize> {
     };
     let record = record.ok()?;
     let nals: Vec<&[u8]> = record.parameter_sets.iter().map(Vec::as_slice).collect();
-    let declared =
-        crate::video_pts_synth::sps_geometry(video_codec, &nals)?.declared_reorder_frames;
-    let depth = match (declared, codec) {
-        (Some(declared), _) => declared,
-        (None, MkvCodec::H264) => {
-            let parameter_sets = crate::annexb::prepend_param_sets(
-                &[],
-                &record.parameter_sets,
-                g2g_core::VideoCodec::H264,
-            );
-            crate::h264parse::sps_reorder_frames(&parameter_sets)?
-        }
-        (None, _) => return None,
-    };
-    Some(usize::from(depth))
+    let depth = crate::video_pts_synth::reorder_depth(video_codec, &nals)?;
+    Some(usize::from(depth.most_frames()))
 }
 
 /// Split a laced block body (`[frame_count-1][size headers][frame data]`) into

@@ -365,10 +365,9 @@ libraries installed.
   7 (an enhancement layer in its own track, linked by `vdep`), H.264 profile 9
   (`dva1` / `dvav`), compatibility id 6 from the VUI chroma siting, and the
   CMAF Dolby Vision brands (`dv58`, `chd1`, `clg1`).
-- **Decode times for raw H.26x:** time decoding in `h264parse` for streams coded
-  as fields and for streams whose VUI declares no reorder depth, and in
-  `mpegtsmux` and `flvmux` for the opening frames the parsers leave without a
-  dts.
+- **Decode times for raw H.26x:** `mpegtsmux` and `flvmux` for the opening frames the
+  parsers leave without a dts, and `h264parse` pts for fields with POC type 2, which
+  count a whole frame period each.
 - **MXF essences:** DV-DIF pictures, A-law sound, and uncompressed pictures
   (the generic container's mapping and Avid's RGBA OP-Atom) in `mxfdemux`.
 - **H.265 tiles:** read encrypted tile sets.

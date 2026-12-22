@@ -1067,12 +1067,13 @@ pub struct AccessUnitPoc {
     h264: H264PocState,
     h265: H265PocState,
     h266: H266PocState,
-    codes_h264_fields: bool,
+    latest_h264_is_field: bool,
 }
 
 impl AccessUnitPoc {
-    pub(crate) fn codes_h264_fields(&self) -> bool {
-        self.codes_h264_fields
+    // H.264 fields are access units of their own
+    pub(crate) fn latest_unit_is_field(&self) -> bool {
+        self.latest_h264_is_field
     }
 
     /// Adopt the order-count fields of a newly parsed sequence parameter set.
@@ -1155,7 +1156,7 @@ impl AccessUnitPoc {
                     if slice.first_mb_in_slice != 0 {
                         continue;
                     }
-                    self.codes_h264_fields |= slice.field_pic_flag;
+                    self.latest_h264_is_field = slice.field_pic_flag;
                     poc = Some(self.h264.compute(&sps.h264_context(), &slice));
                 }
                 _ => {}

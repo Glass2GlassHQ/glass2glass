@@ -17,8 +17,12 @@ pub(crate) struct ElementaryStreamPts {
     synth: VideoPtsSynth,
     started: bool,
     latest_pts_90khz: Option<u64>,
+    // of the unit shown at `latest_pts_90khz`
+    latest_fields: u64,
     source_timed: bool,
-    elapsed_90khz: u64,
+    // half 90 kHz ticks, so a field of any frame period is a whole number
+    elapsed_180khz: u64,
+    undeclared_reorder: UndeclaredReorder,
     packed_vops: crate::mpeg4videoparse::PackedVops,
 }
 
@@ -56,13 +60,15 @@ impl ElementaryStreamPts {
             pts_90khz = self
                 .latest_pts_90khz
                 .zip(self.synth.period_90)
-                .map(|(latest, period)| latest.saturating_add(period));
+                .map(|(latest, period)| {
+                    latest.saturating_add(period.saturating_mul(self.latest_fields) / 2)
+                });
         }
         let mut dts_90khz = None;
         self.synth.stamp(codec, au, &mut pts_90khz, &mut dts_90khz);
-        if let Some(pts) = pts_90khz {
-            self.latest_pts_90khz =
-                Some(self.latest_pts_90khz.map_or(pts, |latest| latest.max(pts)));
+        if let Some(pts) = pts_90khz.filter(|pts| self.latest_pts_90khz.is_none_or(|l| *pts >= l)) {
+            self.latest_pts_90khz = Some(pts);
+            self.latest_fields = self.synth.latest_unit_fields();
         }
         source_pts_ns
             .or(pts_90khz.map(|ticks| ticks_to_ns(ticks, PES_CLOCK_HZ)))
@@ -76,20 +82,124 @@ impl ElementaryStreamPts {
             return Some(source_dts_ns);
         }
         let period = self.synth.period_90?;
-        let decoded_90khz = self.elapsed_90khz;
-        self.elapsed_90khz = decoded_90khz.saturating_add(period);
-        let reorder_depth = u64::from(self.synth.declared_reorder_frames?);
-        // H.264 fields are access units of their own, so a count of units is not a count of frames
-        let units_are_frames = !self.synth.poc.codes_h264_fields();
-        if reorder_depth == 0 || self.source_timed || !units_are_frames {
+        let decoded_90khz = self.elapsed_180khz / 2;
+        self.elapsed_180khz = self
+            .elapsed_180khz
+            .saturating_add(period.saturating_mul(self.synth.latest_unit_fields()));
+        let reorder_depth = self.synth.reorder_depth?;
+        if reorder_depth.most_frames() == 0 || self.source_timed {
             return None;
         }
         let pts_ns = timing.pts()?;
-        decoded_90khz
-            .checked_sub(period.saturating_mul(reorder_depth))
+        let dts_90khz = match reorder_depth {
+            ReorderDepth::Declared(frames) => {
+                decoded_90khz.checked_sub(period.saturating_mul(u64::from(frames)))
+            }
+            ReorderDepth::AtMost(frames) => self.undeclared_reorder.decode_time_90khz(
+                decoded_90khz,
+                ns_to_ticks(pts_ns, PES_CLOCK_HZ),
+                period,
+                u64::from(frames),
+            ),
+        };
+        dts_90khz
             .map(|ticks| ticks_to_ns(ticks, PES_CLOCK_HZ))
             .filter(|&dts_ns| dts_ns <= pts_ns)
     }
+
+    // half a frame period for a unit that is an H.264 field, `None` for a frame
+    pub(crate) fn field_duration_ns(&self) -> Option<u64> {
+        let period = self.synth.period_90?;
+        (self.synth.latest_unit_fields() == 1)
+            .then(|| ticks_to_ns(period, PES_CLOCK_HZ * FIELDS_PER_FRAME as u32))
+    }
+}
+
+pub(crate) const FIELDS_PER_FRAME: u64 = 2;
+
+// how many frames a picture may be decoded ahead of ones shown before it
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReorderDepth {
+    Declared(u8),
+    // an H.264 SPS without the declaration only bounds it by the size of the picture buffer
+    AtMost(u8),
+}
+
+impl ReorderDepth {
+    pub(crate) fn most_frames(self) -> u8 {
+        match self {
+            Self::Declared(frames) | Self::AtMost(frames) => frames,
+        }
+    }
+}
+
+pub(crate) fn reorder_depth(codec: VideoCodec, nals: &[&[u8]]) -> Option<ReorderDepth> {
+    let sps = sps_geometry(codec, nals)?;
+    if let Some(frames) = sps.declared_reorder_frames {
+        return Some(ReorderDepth::Declared(frames));
+    }
+    if codec != VideoCodec::H264 {
+        return None;
+    }
+    let nals: Vec<Vec<u8>> = nals.iter().map(|nal| nal.to_vec()).collect();
+    let access_unit = crate::annexb::prepend_param_sets(&[], &nals, codec);
+    crate::h264parse::sps_reorder_frames(&access_unit).map(ReorderDepth::AtMost)
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum OpeningOrder {
+    #[default]
+    Unknown,
+    AsDecoded,
+    Reordered,
+}
+
+// Measures the reorder depth from the units themselves, as libavformat does.
+#[derive(Debug, Default)]
+struct UndeclaredReorder {
+    opening: OpeningOrder,
+    // the furthest a unit's place in decode order was behind its pts
+    lateness_90khz: u64,
+    latest_dts_90khz: u64,
+}
+
+impl UndeclaredReorder {
+    fn decode_time_90khz(
+        &mut self,
+        decoded_90khz: u64,
+        pts_90khz: u64,
+        period: u64,
+        most_frames: u64,
+    ) -> Option<u64> {
+        self.lateness_90khz = self
+            .lateness_90khz
+            .max(decoded_90khz.saturating_sub(pts_90khz));
+        if self.opening == OpeningOrder::Unknown && decoded_90khz >= period {
+            self.opening = if pts_90khz > decoded_90khz.saturating_add(period / 2) {
+                OpeningOrder::Reordered
+            } else {
+                OpeningOrder::AsDecoded
+            };
+        }
+        let measured_90khz = period.saturating_mul(frames_to_measure_reorder(most_frames));
+        let measuring = match self.opening {
+            OpeningOrder::Unknown => true,
+            OpeningOrder::AsDecoded => false,
+            OpeningOrder::Reordered => decoded_90khz < measured_90khz,
+        };
+        if measuring {
+            return None;
+        }
+        self.latest_dts_90khz = decoded_90khz
+            .saturating_sub(self.lateness_90khz)
+            .max(self.latest_dts_90khz);
+        Some(self.latest_dts_90khz)
+    }
+}
+
+// the first picture shown between two others comes at most a full picture buffer after the later one
+pub(crate) fn frames_to_measure_reorder(most_frames: u64) -> u64 {
+    most_frames + 1
 }
 
 // A muxer stamps video at least every 700 ms (13818-1 2.7.4), far fewer units than this at any frame rate.
@@ -249,7 +359,7 @@ pub(crate) struct VideoPtsSynth {
     /// Whether the SPS proved coded order is display order. `None` until one
     /// parses; the per-unit period path runs only on `Some(true)`.
     presents_in_decode_order: Option<bool>,
-    declared_reorder_frames: Option<u8>,
+    reorder_depth: Option<ReorderDepth>,
     /// Frame period in 90 kHz ticks.
     period_90: Option<u64>,
     /// Whether `period_90` came from the SPS VUI timing info. A measured period
@@ -273,6 +383,14 @@ pub(crate) struct VideoPtsSynth {
 }
 
 impl VideoPtsSynth {
+    fn latest_unit_fields(&self) -> u64 {
+        if self.poc.latest_unit_is_field() {
+            1
+        } else {
+            FIELDS_PER_FRAME
+        }
+    }
+
     /// Stamp one access unit, filling `pts_90khz` (and, for MPEG-2, `dts_90khz`)
     /// in place when it is unstamped and this stream qualifies. On the
     /// coded-order path the decode timestamp equals the presentation one and
@@ -343,7 +461,7 @@ impl VideoPtsSynth {
         let Some(info) = sps_geometry(codec, &nals) else {
             return;
         };
-        self.declared_reorder_frames = info.declared_reorder_frames;
+        self.reorder_depth = reorder_depth(codec, &nals);
         self.presents_in_decode_order = Some(info.presents_in_decode_order);
         if let Some(poc) = info.poc {
             self.poc.set_sps(poc);

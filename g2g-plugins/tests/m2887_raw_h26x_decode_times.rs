@@ -8,17 +8,18 @@
 #![cfg(feature = "std")]
 
 use g2g_core::frame::{FrameTiming, PipelinePacket};
-use g2g_core::runtime::{parse_launch, run_graph};
-use g2g_core::{AsyncElement, Frame, PipelineClock, VideoCodec};
+use g2g_core::{AsyncElement, Frame, VideoCodec};
 use g2g_plugins::h264parse::H264Parse;
 use g2g_plugins::h265parse::H265Parse;
 use g2g_plugins::h266parse::H266Parse;
-use g2g_plugins::registry::default_registry;
 use g2g_plugins::typefind::elementary_video_caps;
 
 #[path = "common/collect_sink.rs"]
 mod collect_sink;
 use collect_sink::{feed_in_chunks, CollectSink};
+#[path = "common/fragmented_mp4.rs"]
+mod fragmented_mp4;
+use fragmented_mp4::{be32, child, fragment_samples, mux_raw_video};
 
 const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
 const MP4_TIMESCALE: i64 = 90_000;
@@ -55,13 +56,6 @@ const H266: Stream = Stream {
     reorder_depth: 5,
     frame_period_ns: NANOS_PER_SECOND / 25,
 };
-
-struct ZeroClock;
-impl PipelineClock for ZeroClock {
-    fn now_ns(&self) -> u64 {
-        0
-    }
-}
 
 fn frame_timings(sink: CollectSink) -> Vec<FrameTiming> {
     sink.packets
@@ -167,81 +161,10 @@ async fn an_upstream_decode_time_is_kept() {
     );
 }
 
-fn boxes(mut data: &[u8]) -> Vec<([u8; 4], &[u8])> {
-    let mut children = Vec::new();
-    while data.len() >= 8 {
-        let size = u32::from_be_bytes(data[..4].try_into().unwrap()) as usize;
-        children.push((data[4..8].try_into().unwrap(), &data[8..size]));
-        data = &data[size..];
-    }
-    children
-}
-
-fn child<'a>(data: &'a [u8], path: &[&[u8; 4]]) -> &'a [u8] {
-    path.iter().fold(data, |data, kind| {
-        boxes(data)
-            .into_iter()
-            .find(|(found, _)| found == *kind)
-            .unwrap_or_else(|| panic!("no {} box", String::from_utf8_lossy(*kind)))
-            .1
-    })
-}
-
-fn be32(data: &[u8], offset: usize) -> i64 {
-    i64::from(u32::from_be_bytes(
-        data[offset..offset + 4].try_into().unwrap(),
-    ))
-}
-
-struct Sample {
-    decode: i64,
-    presentation: i64,
-}
-
-// reads the tfdt version 1 and the trun rows of duration, size, flags and composition offset mp4mux writes
-fn fragment_samples(file: &[u8]) -> Vec<Sample> {
-    const COMPOSITION_OFFSETS: u8 = 0x08;
-    let mut samples = Vec::new();
-    for (_, moof) in boxes(file).into_iter().filter(|(kind, _)| kind == b"moof") {
-        let mut decode = be32(child(moof, &[b"traf", b"tfdt"]), 8);
-        let trun = child(moof, &[b"traf", b"trun"]);
-        let has_offsets = trun[2] & COMPOSITION_OFFSETS != 0;
-        let row_len = if has_offsets { 16 } else { 12 };
-        for row in trun[12..].chunks_exact(row_len) {
-            let offset = if has_offsets { be32(row, 12) } else { 0 };
-            samples.push(Sample {
-                decode,
-                presentation: decode + offset,
-            });
-            decode += be32(row, 0);
-        }
-    }
-    samples
-}
-
-async fn mux_fragmented(stream: &Stream, mux: &str) -> Vec<u8> {
-    let out = std::env::temp_dir().join(format!(
-        "g2g-m2887-{}-{}-{}.mp4",
-        stream.parser,
-        mux.len(),
-        std::process::id()
-    ));
-    let line = format!(
-        "filesrc location={FIXTURES}/{} ! {} ! {mux} ! filesink location={}",
-        stream.fixture,
-        stream.parser,
-        out.display()
-    );
-    let graph = parse_launch(&default_registry(), &line).unwrap();
-    run_graph(graph, &ZeroClock, 4).await.unwrap();
-    let file = std::fs::read(&out).unwrap();
-    std::fs::remove_file(&out).unwrap();
-    file
-}
-
 async fn check_fragmented(stream: &Stream, mux: &str) {
     let parsed = parsed(stream).await;
-    let file = mux_fragmented(stream, mux).await;
+    let bytes = std::fs::read(format!("{FIXTURES}/{}", stream.fixture)).unwrap();
+    let file = mux_raw_video(&bytes, stream.parser, mux).await;
     let samples = fragment_samples(&file);
     assert_eq!(samples.len(), parsed.len(), "{}", stream.fixture);
     let ticks = |ns: i64| (ns * MP4_TIMESCALE + NANOS_PER_SECOND / 2) / NANOS_PER_SECOND;

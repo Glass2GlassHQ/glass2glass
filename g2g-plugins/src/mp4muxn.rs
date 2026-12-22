@@ -1224,8 +1224,7 @@ impl Mp4MuxN {
                 match self.stream_reorder(input) {
                     None => Some(CompositionDelay::default()),
                     Some(reorder)
-                        if opening.may_still_be_timed(reorder.depth)
-                            && !self.agg.is_ended(input) =>
+                        if opening.may_still_be_timed(reorder) && !self.agg.is_ended(input) =>
                     {
                         None
                     }
@@ -1250,7 +1249,7 @@ impl Mp4MuxN {
             return None;
         };
         let parameter_sets: Vec<&[u8]> = param_sets.iter().map(Vec::as_slice).collect();
-        StreamReorder::declared(*codec, &parameter_sets).filter(|reorder| reorder.depth > 0)
+        StreamReorder::of(*codec, &parameter_sets)
     }
 
     fn is_opus_pad(&self, input: usize) -> bool {

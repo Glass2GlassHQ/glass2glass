@@ -1530,8 +1530,15 @@ coded ahead of it decode before 0. `h264parse`, `h265parse` and `h266parse` coun
 one frame period per access unit, less the reorder depth the SPS declares, and
 leave the dts unset on the frames that fall before 0. No frame is held, and a
 stream that does not reorder, or arrives with a pts or dts, is left as it is.
+An H.264 field is an access unit of its own, so it counts half a frame period and
+gets that as its duration. An H.264 SPS that declares no reorder depth only bounds
+it by the picture buffer size at its level. When the second frame's pts is ahead of
+its place in decode order, `h264parse` leaves the dts unset for one frame more than
+that bound and measures the depth over those frames. A stream that opens in order
+gets a dts from the second frame on, which never goes back when B frames start later.
 gst's `h264timestamper` moves the whole stream later instead. Fragmented `mp4mux`
-holds a reordering track until its first dts arrives (the reorder depth at most),
+holds a reordering track until its first dts arrives (the reorder depth at most), or for an
+undeclared depth until its second and third frames show that it does not reorder,
 counts the opening frames back from it, and moves the track later by the time that
 falls before 0. The track's edit list skips that delay, so the first frame
 presents at 0. `composition_delay` in `compositiondelay.rs` is that arithmetic.
