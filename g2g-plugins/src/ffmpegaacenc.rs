@@ -70,6 +70,8 @@ pub struct FfmpegAacEnc {
     /// Total input samples (per channel) consumed, the next frame's PTS in
     /// sample units (`time_base` = 1/rate).
     samples_in: u64,
+    // input pts of the encoder's first sample
+    first_pts_ns: Option<u64>,
     caps_sent: bool,
     configured: bool,
     emitted: u64,
@@ -108,6 +110,7 @@ impl FfmpegAacEnc {
             frame_size: 1024,
             pending: Vec::new(),
             samples_in: 0,
+            first_pts_ns: None,
             caps_sent: false,
             configured: false,
             emitted: 0,
@@ -169,6 +172,8 @@ impl FfmpegAacEnc {
         let fs = opened.frame_size() as usize;
         self.frame_size = if fs > 0 { fs } else { 1024 };
         self.encoder = Some(opened);
+        self.samples_in = 0;
+        self.first_pts_ns = None;
         Ok(())
     }
 
@@ -254,14 +259,16 @@ impl FfmpegAacEnc {
     fn drain(&mut self) -> Result<Vec<(Vec<u8>, u64)>, G2gError> {
         let sr_index = sample_rate_index(self.sample_rate).ok_or(G2gError::CapsMismatch)?;
         let mut out = Vec::new();
+        let first_pts_ns = self.first_pts_ns.unwrap_or(0);
         let enc = self.encoder.as_mut().ok_or(G2gError::NotConfigured)?;
         loop {
             let mut packet = Packet::empty();
             match enc.receive_packet(&mut packet) {
                 Ok(()) => {
                     let pts_units = packet.pts().unwrap_or(0).max(0) as u128;
-                    let pts_ns =
+                    let encoded_ns =
                         (pts_units * 1_000_000_000 / self.sample_rate.max(1) as u128) as u64;
+                    let pts_ns = first_pts_ns.saturating_add(encoded_ns);
                     if let Some(data) = packet.data() {
                         let au = adts_frame(ADTS_PROFILE_AAC_LC, sr_index, self.channels, data)
                             .ok_or(G2gError::Hardware(HardwareError::Other))?;
@@ -389,6 +396,8 @@ impl AsyncElement for FfmpegAacEnc {
                     let slice = frame
                         .domain
                         .require_system_slice(g2g_core::log::short_type_name::<Self>())?;
+                    self.first_pts_ns
+                        .get_or_insert(frame.timing.pts().unwrap_or(0));
                     self.ingest(slice)?;
                     let ch = self.channels as usize;
                     let frame_len = self.frame_size * ch;

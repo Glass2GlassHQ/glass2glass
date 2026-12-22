@@ -91,6 +91,9 @@ pub struct MfAacEncode {
     /// AudioSpecificConfig of the negotiated stream, read from the output type.
     asc: Option<Vec<u8>>,
     last_caps: Option<Caps>,
+    // input pts of the encoder's first sample
+    first_pts_ns: Option<u64>,
+    units_since_first_pts: u64,
     emitted: u64,
 }
 
@@ -115,6 +118,8 @@ impl MfAacEncode {
             bytes_per_sec: DEFAULT_BYTES_PER_SEC,
             asc: None,
             last_caps: None,
+            first_pts_ns: None,
+            units_since_first_pts: 0,
             emitted: 0,
         }
     }
@@ -291,6 +296,8 @@ impl AsyncElement for MfAacEncode {
         let (state, asc) = init_encoder(channels, sample_rate, self.bytes_per_sec)?;
         self.state = Some(state);
         self.asc = Some(asc);
+        self.first_pts_ns = None;
+        self.units_since_first_pts = 0;
         self.channels = channels;
         self.sample_rate = sample_rate;
         self.configured = true;
@@ -312,6 +319,8 @@ impl AsyncElement for MfAacEncode {
                     let slice = frame
                         .domain
                         .require_system_slice(g2g_core::log::short_type_name::<Self>())?;
+                    self.first_pts_ns
+                        .get_or_insert(frame.timing.pts().unwrap_or(0));
                     self.feed(slice, frame.timing.pts_ns, &mut encoded)?;
                 }
                 PipelinePacket::CapsChanged(c) => {
@@ -344,6 +353,8 @@ impl AsyncElement for MfAacEncode {
                         }
                     }
                     self.last_caps = None;
+                    self.first_pts_ns = None;
+                    self.units_since_first_pts = 0;
                     out.push(PipelinePacket::Flush).await?;
                     return Ok(());
                 }
@@ -364,8 +375,8 @@ impl AsyncElement for MfAacEncode {
                 sample_rate: self.sample_rate,
                 channel_layout: g2g_core::ChannelLayout::UNSPECIFIED,
             };
-            // Each access unit covers AAC_FRAME_SAMPLES; derive pts from the
-            // emitted-frame count so the stream is monotonic and gap-free.
+            // Each access unit covers AAC_FRAME_SAMPLES; count pts from the first
+            // input's so the stream is monotonic and gap-free.
             let ns_per_frame = ticks_to_ns(AAC_FRAME_SAMPLES, self.sample_rate.max(1));
             let rate_index = crate::aacparse::sample_rate_index(self.sample_rate)
                 .ok_or(G2gError::CapsMismatch)?;
@@ -382,7 +393,8 @@ impl AsyncElement for MfAacEncode {
                         .await?;
                     self.last_caps = Some(aac_caps.clone());
                 }
-                let pts_ns = self.emitted * ns_per_frame;
+                let pts_ns =
+                    self.first_pts_ns.unwrap_or(0) + self.units_since_first_pts * ns_per_frame;
                 let frame = Frame::from_system_bytes(
                     au,
                     FrameTiming {
@@ -394,6 +406,7 @@ impl AsyncElement for MfAacEncode {
                     },
                     self.emitted,
                 );
+                self.units_since_first_pts += 1;
                 self.emitted += 1;
                 out.push(PipelinePacket::DataFrame(frame)).await?;
             }
