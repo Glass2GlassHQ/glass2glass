@@ -6,6 +6,16 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M3033: an audio sink's clock keeps the right rate and time when the device's first position reading is late.
+- M3027: `atscmux` writes an ATSC transport stream with the PSIP channel and time tables.
+- M3026: `mpegpsmux` muxes H.264, MPEG-2, MPEG audio, AAC and AC-3 into an MPEG program stream.
+- M3021: `ccextract open-ended=true` sends a caption when it appears, and `playbin` draws live captions on time.
+- M2990: `ttmlrender` draws TTML with its colours, sizes and regions.
+- M2989: `ttmlparse` reads TTML styles, nested times, frame and tick times, and sends the cues of an MP4 TTML track as they arrive.
+- M2988: `cea708overlay` draws the CEA-708 or CEA-608 captions a video frame carries.
+- M2987: `cea608mux` joins the two CEA-608 fields into one S334-1A stream.
+- M2986: `h264ccinserter` and `h265ccinserter` write caption meta into the SEI, and `ccinsert` orders captions correctly on B-frame streams.
+- M2985: `h264ccextractor` and `h265ccextractor` send in-band captions as a caption stream, and `ccextract` reads B-frame streams in display order.
 - M3010: `autovideoconvert`, `autodeinterlace` and `autovideoflip` resolve to `videoconvertscale`, `deinterlace` and `videoflip`, and `videoflip` takes `video-direction`.
 - M3009: `uritranscodebin` transcodes a URI to an encoding profile and writes it to another URI.
 - M3008: the audio parsers send the frame they hold before a new segment.

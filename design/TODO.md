@@ -472,19 +472,13 @@ unless it says otherwise.
   and multi-Y 4:1:1.
 - **Bayer:** Bayer formats from `libcamerasrc`, and `v4l2src` Bayer capture
   when the driver row stride is under the width rounded up to four pixels.
-- **Subtitles / captions:** `assrender`, `textrender`, `dvbsubenc`, `dvdsubparse`.
+- **Subtitles / captions:** `assrender`, `textrender`, `dvbsubenc`.
 - **TTML:** ruby, `textOutline`, padding and `ebutts:linePadding`, `<set>`, `seq`
   time containers and the IMSC image profile.
-- **Sparse sidecar pads:** let `PipelinePacket::Gap` move a pad on in the
-  PTS-ordered fan-in, so `cccombiner` and `textoverlay` stop queuing video frames
-  while the caption or text pad has nothing to send.
 - **CEA-708 styling:** draw the pen colours, window fill and row justification of a
   caption stream in `cea708overlay`.
-- **Containers:** `mxfmux`, `mpegpsmux`, `atscmux`, `3gppmux` (an mp4mux brand),
-  `qtmoovrecover`, `pcapparse`.
-- **Subtitles / captions:** `ttmlparse` / `ttmlrender`, `assrender`,
-  `textrender`, `dvbsubenc`, `cea608mux` / `cc708overlay`,
-  `h264ccinserter` / `h265ccinserter` / `h264ccextractor` / `h265ccextractor`.
+- **Containers:** `mxfmux`, `3gppmux` (an mp4mux brand), `qtmoovrecover`,
+  `pcapparse`.
 - **Overlays:** `rsvgoverlay`, `qroverlay` / `debugqroverlay`, `zxing`,
   `objectdetectionoverlay` (vs `analyticsoverlay`).
 - **Video transforms:** `ivtc` / `combdetect`, `fieldanalysis`,
