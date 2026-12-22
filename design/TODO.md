@@ -389,6 +389,12 @@ libraries installed.
 - **V4L2 mem2mem decode and encode**, the hardware codec path on Raspberry Pi
   and most ARM SoCs: stateful decode and encode (gst `v4l2h264dec`,
   `v4l2h264enc`), and stateless H.265 and VP8 decode.
+- **JPEG 2000** on the pure-Rust `primejpeg` crate:
+  - A decoder for JPEG 2000 and HTJ2K, with `lowres` as in `ffmpegdec`, so MXF, DCP
+    and IMF pictures play without ffmpeg.
+  - A JPEG 2000 encoder (gst `openjpegenc`). The crate has no HTJ2K encoder.
+  - `jpeg2000parse`: size, components, subsampling, bit depth and colorimetry from
+    the codestream header, and the codestream out of a JP2 file.
 - Run `vaav1enc` on a GPU with VA-API AV1 encode (AMD RDNA3, Intel Arc).
 - **MPEG-H:** name the speakers of the CICP target layouts with wide or height
   speakers, which need new `ChannelPosition` variants, and build and test the
@@ -475,11 +481,10 @@ unless it says otherwise.
   `spanplc`, `accurip`, `chromaprint`.
 - **Audio visualisers:** `wavescope`, `spacescope`, `spectrascope`, `synaescope`,
   `goom` / `goom2k1`.
-- **Video parsers:** `h263parse`, `diracparse`, `jpeg2000parse`,
-  `jifmux`, `h264timestamper` / `h265timestamper`, `codec2json`
+- **Video parsers:** `h263parse`, `diracparse`, `jifmux`, `h264timestamper` / `h265timestamper`, `codec2json`
   (`h2642json` ...).
 - **Video codecs:** `openh264enc` / `openh264dec`, `svtav1enc`, `mpeg2enc`,
-  `openjpegenc` / `openjpegdec`, `openexrdec`,
+  `openexrdec`,
   `gdkpixbufdec`, `rsvgdec`, `flxdec`, `vmncdec`,
   `codecalpha` (`alphacombine`, `codecalphademux`,
   `vp8alphadecodebin`), `jp2kdecimator`.
