@@ -801,7 +801,7 @@ impl HardwareDecoder for V4l2H264Decoder {
         )
     }
 
-    fn is_supported() -> bool {
+    fn is_supported(_picture: Option<(u32, u32)>) -> bool {
         static DECODES_H264: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *DECODES_H264.get_or_init(|| find_v4l2_h264_decoder().is_ok())
     }

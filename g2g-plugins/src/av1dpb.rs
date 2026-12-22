@@ -236,7 +236,6 @@ pub(crate) fn av1_operations<'s>(
     Ok(ops)
 }
 
-/// One display-order step of an AV1 stream and the sequence header it follows.
 #[cfg(all(target_os = "windows", feature = "d3d12-decode"))]
 #[derive(Debug)]
 pub struct Av1Picture<'s> {
@@ -261,8 +260,6 @@ pub(crate) const AV1_DAMAGE_REFUSALS: [StreamRefused; 4] = [
     MISSING_AV1_REFERENCE,
 ];
 
-/// Split a buffer into its display-order steps. `sequence` is the newest
-/// sequence header of the stream, which a sequence header in `stream` replaces.
 #[cfg(all(target_os = "windows", feature = "d3d12-decode"))]
 pub(crate) fn split_av1_pictures<'s>(
     sequence: &mut Option<alloc::sync::Arc<Av1SequenceHeader>>,
@@ -297,7 +294,6 @@ pub(crate) fn split_av1_pictures<'s>(
 // `RefFrameName` LAST_FRAME..ALTREF_FRAME of an inter frame, as DPB slots
 pub(crate) type Av1ReferenceNameSlots = [Option<usize>; AV1_REFS_PER_FRAME];
 
-/// The DPB slots one frame decodes with, and the state its slot takes.
 #[derive(Debug)]
 pub(crate) struct Av1PictureSlots {
     pub(crate) target: usize,
@@ -305,8 +301,6 @@ pub(crate) struct Av1PictureSlots {
     pub(crate) state: Av1SlotState,
 }
 
-/// The AV1 reference state of a DPB: the slot each of the eight reference frames
-/// is in, and what a later frame header reads of it. Holds no GPU state.
 #[derive(Debug)]
 pub(crate) struct Av1References {
     /// AV1 virtual reference slot (0..8) -> DPB slot (`None` = empty).
@@ -380,7 +374,6 @@ impl Av1References {
         r
     }
 
-    /// Parse the header of a coded frame, with its film grain resolved.
     pub(crate) fn parse_frame_header(
         &self,
         frame: &Av1CodedFrame<'_>,
@@ -412,8 +405,6 @@ impl Av1References {
         (!fh.show_existing_frame).then_some(fh)
     }
 
-    /// Pick a DPB slot for the frame `fh` opens. `None` when every slot holds a
-    /// reference.
     pub(crate) fn begin_frame(&self, fh: &Av1FrameHeader) -> Option<Av1PictureSlots> {
         // The slot for this frame: one not currently a reference.
         let target = (0..self.states.len()).find(|&slot| !self.holds(slot))?;
@@ -439,7 +430,6 @@ impl Av1References {
         })
     }
 
-    /// Store the decoded frame and apply its `refresh_frame_flags`.
     pub(crate) fn end_frame(&mut self, fh: &Av1FrameHeader, slots: &Av1PictureSlots) {
         self.states[slots.target] = Some(slots.state);
         for (v, frame_slot) in self.frame_slots.iter_mut().enumerate() {
@@ -451,5 +441,47 @@ impl Av1References {
 
     fn holds(&self, slot: usize) -> bool {
         self.frame_slots.contains(&Some(slot))
+    }
+}
+
+#[cfg(all(test, target_os = "windows", feature = "d3d12-decode"))]
+mod tests {
+    use super::*;
+
+    const SMALL: &[u8] = include_bytes!("../tests/fixtures/av1_320x180_globalmotion.obu");
+    const LARGE: &[u8] = include_bytes!("../tests/fixtures/av1_640x480.obu");
+
+    #[test]
+    fn frames_follow_the_sequence_header_before_them() {
+        let joined = [SMALL, LARGE].concat();
+        let mut sequence = None;
+        let pictures = split_av1_pictures(&mut sequence, &joined).expect("split");
+        let widths: alloc::vec::Vec<u32> = pictures
+            .iter()
+            .map(|picture| picture.sequence.max_frame_width_minus_1 + 1)
+            .collect();
+        let first_large = widths
+            .iter()
+            .position(|&width| width == 640)
+            .expect("the second sequence");
+        assert!(first_large > 0);
+        assert!(widths[..first_large].iter().all(|&width| width == 320));
+        assert!(widths[first_large..].iter().all(|&width| width == 640));
+
+        // a later buffer without a sequence header keeps the newest one
+        let without_header = crate::av1parse::obus(LARGE)
+            .iter()
+            .rfind(|obu| obu.obu_type == OBU_FRAME)
+            .expect("a frame")
+            .payload;
+        let mut frame = alloc::vec![(OBU_FRAME << 3) | 0b10];
+        crate::av1parse::write_leb128(without_header.len(), &mut frame);
+        frame.extend_from_slice(without_header);
+        let later = split_av1_pictures(&mut sequence, &frame).expect("split");
+        assert_eq!(later[0].sequence.max_frame_width_minus_1 + 1, 640);
+        assert_eq!(
+            split_av1_pictures(&mut None, &frame).unwrap_err(),
+            MISSING_AV1_SEQUENCE_HEADER
+        );
     }
 }

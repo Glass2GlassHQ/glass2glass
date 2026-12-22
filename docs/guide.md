@@ -226,7 +226,7 @@ compatible memory domain. Check the planned transitions with `--copy-plan`.
 | --- | --- |
 | NVIDIA, Linux and Windows | Native `nvdec` and `nvenc`, CUDA memory and scaling |
 | Linux | Vulkan Video H.264/H.265/AV1 decode on capable GPUs, VA-API through libavcodec, V4L2 stateless codecs on supported SoCs, HIP compute |
-| Windows | Media Foundation, D3D12 H.264 decode, D3D11 texture conversion and presentation, HIP compute |
+| Windows | Media Foundation, D3D12 H.264/H.265/AV1 decode, D3D11 texture conversion and presentation, HIP compute |
 | macOS | VideoToolbox H.264/H.265, Core Video buffers, Metal presentation |
 | Android | MediaCodec H.264/H.265, optional Vulkan/wgpu output |
 

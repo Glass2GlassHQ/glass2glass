@@ -7,11 +7,26 @@ use core::mem::{offset_of, size_of};
 use crate::h264dpb::{H264PictureOrder, RefPic};
 use crate::h264parse::{H264Pps, H264SliceHeader, H264Sps};
 
-/// A `dxva.h` struct the driver reads as bytes.
-///
 /// # Safety
 /// The type has no padding bytes.
 pub(crate) unsafe trait DxvaStruct: Copy {}
+
+// packs (value, bit width) fields from the least significant bit up, as MSVC allocates bitfields
+pub(crate) fn pack_bitfields(fields: &[(u32, u32)]) -> u32 {
+    let (packed, _) = fields
+        .iter()
+        .fold((0, 0), |(packed, shift), &(value, width)| {
+            debug_assert!(
+                value < 1 << width,
+                "a parsed field fits its dxva.h bitfield"
+            );
+            (
+                packed | (value & ((1 << width) - 1)) << shift,
+                shift + width,
+            )
+        });
+    packed
+}
 
 // SAFETY: a packed struct has no padding.
 unsafe impl DxvaStruct for DxvaPictureParametersH264 {}
@@ -271,5 +286,15 @@ pub(crate) fn h264_flat_scaling_matrices() -> DxvaScalingMatricesH264 {
     DxvaScalingMatricesH264 {
         scaling_lists_4x4: [[FLAT_SCALING_WEIGHT; 16]; 6],
         scaling_lists_8x8: [[FLAT_SCALING_WEIGHT; 64]; 2],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bitfields_fill_from_the_least_significant_bit() {
+        assert_eq!(pack_bitfields(&[(1, 2), (0, 1), (5, 3)]), 0b10_1001);
     }
 }

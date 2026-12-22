@@ -230,8 +230,9 @@ negotiate.
 When the input's picture size is known, as for a raw `.h264` / `.hevc` file,
 `decodebin` picks the decoder with the lowest measured per-frame cost, download
 included, so 4K HEVC into a CPU sink takes `nvdec` and 1080p keeps `ffmpegdec`.
-On Windows, `decodebin ! autovideosink` decodes H.264 with `d3d12h264dec` and
-`wgpusink` presents the decoded texture with no copy.
+On Windows, `decodebin ! autovideosink` decodes H.264, H.265 and AV1 with
+`d3d12h264dec`, `d3d12h265dec` and `d3d12av1dec`, and `wgpusink` presents the
+decoded texture with no copy.
 
 `G2G_PLUGIN_FEATURE_RANK` steers auto-plugging with the syntax of GStreamer's
 `GST_PLUGIN_FEATURE_RANK`. `G2G_PLUGIN_FEATURE_RANK=vulkanvideodec:max` makes

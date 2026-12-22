@@ -6,6 +6,12 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::task::{Context, Poll};
 
+#[cfg(all(target_os = "windows", feature = "d3d12-decode"))]
+use crate::av1dpb::{
+    split_av1_pictures, Av1Picture, AV1_DAMAGE_REFUSALS, MISSING_AV1_SEQUENCE_HEADER,
+};
+#[cfg(all(target_os = "windows", feature = "d3d12-decode"))]
+use crate::av1frameheader::Av1SequenceHeader;
 use crate::decoderecovery::DecodeErrorRecovery;
 use crate::displayorder::{PictureMeta, ReorderBuffer};
 use crate::h264dpb::{
@@ -32,7 +38,6 @@ use g2g_core::{
     PropValue, PropertySpec, Rate, RawVideoFormat, Segment, VideoCodec,
 };
 
-/// What a stream's parameter sets say about its decoded pictures.
 #[derive(Debug, Clone, Copy)]
 pub struct StreamProperties {
     pub format: RawVideoFormat,
@@ -40,7 +45,6 @@ pub struct StreamProperties {
     pub reorder_depth: usize,
 }
 
-/// The parts of [`HardwareDec`] that depend on the codec and not on the decode API.
 pub trait HardwareCodec: Send + 'static {
     const CODEC: VideoCodec;
     const OUTPUT_FORMATS: &'static [RawVideoFormat];
@@ -48,9 +52,7 @@ pub trait HardwareCodec: Send + 'static {
     const DAMAGE_REFUSALS: &'static [StreamRefused];
     const MISSING_PARAMETER_SET: StreamRefused;
     const PROPERTIES: &'static [PropertySpec];
-    /// The newest parameter sets of the stream, kept across decode sessions.
     type ParameterSets: Default + Send;
-    /// The parameter sets one picture was coded with.
     type Parameters;
     type Picture<'s>;
 
@@ -170,7 +172,61 @@ impl HardwareCodec for H265 {
     }
 }
 
-/// One decode API behind [`HardwareDec`], for the codec `Codec`.
+#[cfg(all(target_os = "windows", feature = "d3d12-decode"))]
+#[derive(Debug)]
+pub struct Av1;
+
+#[cfg(all(target_os = "windows", feature = "d3d12-decode"))]
+#[derive(Debug, Default)]
+pub struct Av1StreamSequence(Option<alloc::sync::Arc<Av1SequenceHeader>>);
+
+#[cfg(all(target_os = "windows", feature = "d3d12-decode"))]
+impl HardwareCodec for Av1 {
+    const CODEC: VideoCodec = VideoCodec::Av1;
+    const OUTPUT_FORMATS: &'static [RawVideoFormat] = &[RawVideoFormat::Nv12, RawVideoFormat::P010];
+    const DAMAGE_REFUSALS: &'static [StreamRefused] = &AV1_DAMAGE_REFUSALS;
+    const MISSING_PARAMETER_SET: StreamRefused = MISSING_AV1_SEQUENCE_HEADER;
+    const PROPERTIES: &'static [PropertySpec] = &[];
+    type ParameterSets = Av1StreamSequence;
+    type Parameters = Av1SequenceHeader;
+    type Picture<'s> = Av1Picture<'s>;
+
+    fn has_parameter_sets(sequence: &Av1StreamSequence) -> bool {
+        sequence.0.is_some()
+    }
+
+    fn split_pictures<'s>(
+        sequence: &mut Av1StreamSequence,
+        access_unit: &'s [u8],
+    ) -> Result<Vec<Av1Picture<'s>>, StreamRefused> {
+        split_av1_pictures(&mut sequence.0, access_unit)
+    }
+
+    fn parameters<'p>(picture: &'p Av1Picture<'_>) -> &'p Av1SequenceHeader {
+        &picture.sequence
+    }
+
+    fn stream_properties(sequence: &Av1SequenceHeader) -> StreamProperties {
+        // the pictures of an AV1 stream are shown in the order it codes them
+        const NO_REORDER: usize = 0;
+        let color = &sequence.color;
+        StreamProperties {
+            format: if color.bit_depth == 8 {
+                RawVideoFormat::Nv12
+            } else {
+                RawVideoFormat::P010
+            },
+            colorimetry: Colorimetry::from_cicp(
+                color.color_primaries,
+                color.transfer_characteristics,
+                color.matrix_coefficients,
+                color.color_range,
+            ),
+            reorder_depth: NO_REORDER,
+        }
+    }
+}
+
 pub trait HardwareDecoder: Sized + Send + core::fmt::Debug {
     type Codec: HardwareCodec;
     type Picture: Send;
@@ -179,7 +235,8 @@ pub trait HardwareDecoder: Sized + Send + core::fmt::Debug {
     const OUTPUT_DOMAINS: DomainSet;
 
     fn metadata() -> ElementMetadata;
-    fn is_supported() -> bool;
+    // `picture` is the size the stream shows, when its caps have one
+    fn is_supported(picture: Option<(u32, u32)>) -> bool;
     fn open() -> Result<Self, Self::Error>;
     // true before the first picture and once a picture has another size or DPB
     fn needs_new_session(
@@ -299,7 +356,20 @@ impl<B: HardwareDecoder> HardwareDec<B> {
     }
 
     pub fn accepts_input(input: &Caps) -> bool {
-        input.intersect(&compressed_caps(B::Codec::CODEC)).is_ok() && B::is_supported()
+        let Caps::CompressedVideo {
+            codec,
+            width,
+            height,
+            ..
+        } = input
+        else {
+            return false;
+        };
+        let picture = match (width, height) {
+            (Dim::Fixed(width), Dim::Fixed(height)) => Some((*width, *height)),
+            _ => None,
+        };
+        *codec == B::Codec::CODEC && B::is_supported(picture)
     }
 
     #[cfg(all(target_os = "windows", feature = "d3d12-decode"))]
@@ -389,6 +459,10 @@ impl<B: HardwareDecoder> HardwareDec<B> {
         if !damaged {
             return Err(B::refused(error));
         }
+        g2g_core::g2g_warn!(
+            Target::category(B::LOG_CATEGORY),
+            "dropping pictures up to the next keyframe: {error:?}"
+        );
         self.recovery.failed().map_err(|_| B::refused(error))?;
         self.decoder
             .as_mut()

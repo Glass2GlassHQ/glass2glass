@@ -42,6 +42,8 @@ FIXTURES=(
   "h265_320x192_main10.hevc yuv420p10le"
   "h265_320x192_tiles_2x2.hevc yuv420p"
   "LTRPSPS_A_Qualcomm_1.bit yuv420p"
+  "av1_320x192_superres.obu yuv420p"
+  "av1_640x384_resize.obu yuv420p"
   "av1-1-b8-22-svc-L2T2_2tu.ivf yuv420p"
   "av1_320x256_l2t3_op0_base.ivf yuv420p"
   "av1_192x192_coded_96x96.ivf yuv420p"

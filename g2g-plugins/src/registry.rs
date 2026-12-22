@@ -2411,7 +2411,12 @@ const D3D12H264DEC_FRAME_COST: g2g_core::runtime::FrameCost = g2g_core::runtime:
 };
 #[cfg(all(target_os = "windows", feature = "d3d12-decode"))]
 const D3D12H265DEC_FRAME_COST: g2g_core::runtime::FrameCost = g2g_core::runtime::FrameCost {
-    fixed_us: 5800,
+    fixed_us: 4300,
+    per_megapixel_us: 0,
+};
+#[cfg(all(target_os = "windows", feature = "d3d12-decode"))]
+const D3D12AV1DEC_FRAME_COST: g2g_core::runtime::FrameCost = g2g_core::runtime::FrameCost {
+    fixed_us: 4500,
     per_megapixel_us: 0,
 };
 #[cfg(all(target_os = "linux", feature = "v4l2"))]
@@ -2809,6 +2814,16 @@ fn register_autoplug_candidates(reg: &mut Registry) {
         .accepting_input(crate::d3d12videodec::D3D12H265Dec::accepts_input)
         .cost(D3D12H265DEC_FRAME_COST),
     );
+    #[cfg(all(target_os = "windows", feature = "d3d12-decode"))]
+    reg.register(
+        ElementFactory::of::<crate::d3d12videodec::D3D12Av1Dec>("d3d12av1dec", |_| {
+            Box::new(crate::d3d12videodec::D3D12Av1Dec::new())
+        })
+        .produces(g2g_core::MemoryDomainKind::WgpuTexture)
+        .hardware()
+        .accepting_input(crate::d3d12videodec::D3D12Av1Dec::accepts_input)
+        .cost(D3D12AV1DEC_FRAME_COST),
+    );
     #[cfg(all(target_os = "linux", feature = "v4l2"))]
     reg.register(
         ElementFactory::of::<crate::v4l2h264dec::V4l2SlH264Dec>("v4l2slh264dec", |_| {
@@ -2947,6 +2962,13 @@ fn register_autoplug_candidates(reg: &mut Registry) {
     reg.register_launch(
         LaunchFactory::of::<crate::d3d12videodec::D3D12H265Dec>("d3d12h265dec", || {
             Box::new(crate::d3d12videodec::D3D12H265Dec::new())
+        })
+        .with_experimental(),
+    );
+    #[cfg(all(target_os = "windows", feature = "d3d12-decode"))]
+    reg.register_launch(
+        LaunchFactory::of::<crate::d3d12videodec::D3D12Av1Dec>("d3d12av1dec", || {
+            Box::new(crate::d3d12videodec::D3D12Av1Dec::new())
         })
         .with_experimental(),
     );
@@ -3654,6 +3676,7 @@ pub static FEATURE_GATED_ELEMENTS: &[FeatureGatedElement] = &{
         "d3d11convert" => "d3d11-convert" on "windows";
         "d3d12h264dec" => "d3d12-decode" on "windows";
         "d3d12h265dec" => "d3d12-decode" on "windows";
+        "d3d12av1dec" => "d3d12-decode" on "windows";
         "wasapisink" => "wasapi-sink" on "windows";
     }
 };

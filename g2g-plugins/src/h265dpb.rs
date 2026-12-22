@@ -127,8 +127,6 @@ pub(crate) const H265_NO_REFERENCE_PICTURE: u8 = 0xff;
 // the entries of each current reference picture set in the Vulkan and DXVA picture structs
 pub(crate) const H265_CURRENT_REFERENCES: usize = 8;
 
-/// The DPB slots one picture decodes with. The three lists are its reference
-/// picture sets (8.3.2) in order, as slot indices.
 #[derive(Debug)]
 pub(crate) struct H265PictureSlots {
     pub(crate) pic_order_cnt: i32,
@@ -140,8 +138,6 @@ pub(crate) struct H265PictureSlots {
     meta: PictureMeta,
 }
 
-/// The H.265 reference state of a DPB: which slots hold reference pictures, by
-/// picture order count (8.3.1, 8.3.2). Holds no GPU state.
 #[derive(Debug)]
 pub(crate) struct H265References {
     slots: alloc::vec::Vec<Option<H265RefPic>>,
@@ -227,8 +223,6 @@ impl H265References {
             .position(|r| matches!(r, Some(rp) if rp.poc == poc))
     }
 
-    /// Apply the reference picture set of `picture` to the DPB and pick a free
-    /// slot for it. `None` when every slot holds a reference.
     pub(crate) fn begin_picture(&mut self, picture: &H265Picture<'_>) -> Option<H265PictureSlots> {
         let hdr = &picture.header;
         let (meta, order) = self.picture_meta(picture);
@@ -357,7 +351,6 @@ impl H265References {
         })
     }
 
-    /// Store the decoded picture as a reference and return its metadata.
     pub(crate) fn end_picture(
         &mut self,
         picture: &H265Picture<'_>,

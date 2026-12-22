@@ -2099,6 +2099,8 @@ mod desktopcapture;
 #[cfg(all(target_os = "windows", feature = "d3d12-decode"))]
 mod dxva;
 #[cfg(all(target_os = "windows", feature = "d3d12-decode"))]
+mod dxvaav1;
+#[cfg(all(target_os = "windows", feature = "d3d12-decode"))]
 mod dxvah265;
 #[cfg(all(
     target_os = "windows",

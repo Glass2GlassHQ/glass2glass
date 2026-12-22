@@ -4,7 +4,7 @@
 
 use core::mem::{offset_of, size_of};
 
-use crate::dxva::{picture_entry, DxvaStruct, DXVA_PICTURE_ENTRY_UNUSED};
+use crate::dxva::{pack_bitfields, picture_entry, DxvaStruct, DXVA_PICTURE_ENTRY_UNUSED};
 use crate::h265dpb::{H265PictureSlots, H265_CURRENT_REFERENCES, H265_NO_REFERENCE_PICTURE};
 use crate::h265parametersets::{H265ParameterSets, H265Picture, H265Pps, H265Sps};
 use crate::h265parse::{H265ScalingLists, H265_MAX_TILE_COLUMNS, H265_MAX_TILE_ROWS};
@@ -105,23 +105,6 @@ const _: () = assert!(offset_of!(DxvaScalingMatricesH265, dc_coefficients_32x32)
 unsafe impl DxvaStruct for DxvaPictureParametersH265 {}
 // SAFETY: a packed struct has no padding.
 unsafe impl DxvaStruct for DxvaScalingMatricesH265 {}
-
-// packs (value, bit width) fields from the least significant bit up, as MSVC allocates bitfields
-pub(crate) fn pack_bitfields(fields: &[(u32, u32)]) -> u32 {
-    let (packed, _) = fields
-        .iter()
-        .fold((0, 0), |(packed, shift), &(value, width)| {
-            debug_assert!(
-                value < 1 << width,
-                "a parsed field fits its dxva.h bitfield"
-            );
-            (
-                packed | (value & ((1 << width) - 1)) << shift,
-                shift + width,
-            )
-        });
-    packed
-}
 
 fn format_and_sequence_flags(sps: &H265Sps) -> u16 {
     const NO_SEPARATE_COLOUR_PLANES: u32 = 0;
@@ -394,11 +377,6 @@ mod tests {
                 parameters
             })
             .collect()
-    }
-
-    #[test]
-    fn bitfields_fill_from_the_least_significant_bit() {
-        assert_eq!(pack_bitfields(&[(1, 2), (0, 1), (5, 3)]), 0b101_0_01);
     }
 
     #[test]

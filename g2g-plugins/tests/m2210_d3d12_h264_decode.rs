@@ -7,32 +7,23 @@
 #[path = "common/annexb.rs"]
 mod annexb;
 mod decode_ref;
+#[path = "common/decoded_texture.rs"]
+mod decoded_texture;
 #[path = "common/hardware_decode.rs"]
 mod hardware_decode;
 
 #[cfg(feature = "wgpu-sink")]
-use g2g_core::frame::Frame;
+use decoded_texture::render_matches_upload;
+use decoded_texture::{decoded_texture, read_texture};
 use g2g_core::memory::MemoryDomainKind;
-use g2g_core::runtime::block_on;
-#[cfg(feature = "wgpu-sink")]
-use g2g_core::{AsyncElement, PipelinePacket};
 use g2g_plugins::d3d12videodec::{D3D12DecodeSupport, D3D12H264Dec, D3D12VideoError};
 use g2g_plugins::gpu::{texture_holds_picture, texture_layout};
 use g2g_plugins::hardwaredec::H264;
-#[cfg(feature = "wgpu-sink")]
-use g2g_plugins::wgpusink::WgpuSink;
-#[cfg(feature = "wgpu-sink")]
-use hardware_decode::Collect;
 use hardware_decode::{
-    decode, decoded_texture, h264_caps, read_texture, system_frames, Fixture, BFRAMES,
-    BOTTOM_PADDED, CROPPED_TOP_LEFT,
+    decode, h264_caps, system_frames, Fixture, BFRAMES, BOTTOM_PADDED, CROPPED_TOP_LEFT,
 };
 
 type D3D12Backend = g2g_plugins::d3d12videodec::D3D12Backend<H264>;
-
-// the render target quantizes the shader's float result differently per NV12 layout
-#[cfg(feature = "wgpu-sink")]
-const MAX_CHANNEL_DELTA: i32 = 1;
 
 // libtest runs these in parallel and concurrent device creation crashes some drivers
 static GPU_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -160,13 +151,6 @@ fn texture_output_copies_a_picture_cropped_from_the_top_left() {
 }
 
 #[cfg(feature = "wgpu-sink")]
-fn render(sink: &mut WgpuSink, frame: Frame) -> Vec<u8> {
-    block_on(sink.process(PipelinePacket::DataFrame(frame), &mut Collect::default()))
-        .expect("present");
-    sink.read_target().expect("read offscreen target")
-}
-
-#[cfg(feature = "wgpu-sink")]
 #[test]
 fn wgpusink_renders_the_decoded_textures_on_the_decode_device() {
     let _gpu = gpu_lock();
@@ -175,42 +159,7 @@ fn wgpusink_renders_the_decoded_textures_on_the_decode_device() {
         return;
     }
     for fixture in [BOTTOM_PADDED, CROPPED_TOP_LEFT] {
-        render_matches_upload(&fixture);
-    }
-}
-
-#[cfg(feature = "wgpu-sink")]
-fn render_matches_upload(fixture: &Fixture) {
-    let (_, system, decoded) = decode::<D3D12Backend>(fixture, MemoryDomainKind::System);
-    decoded.expect("decode to system memory");
-    let (decoder, textures, decoded) =
-        decode::<D3D12Backend>(fixture, MemoryDomainKind::WgpuTexture);
-    decoded.expect("decode to textures");
-    let context = decoder.gpu_context().expect("device open").clone();
-    let (width, height) = fixture.picture;
-    let caps = textures.caps_changes()[0].clone();
-    let mut sink = WgpuSink::offscreen(context, width, height);
-    sink.configure_pipeline(&caps)
-        .expect("the sink takes the decoder's caps");
-    let system_frames = system.into_frames();
-    let texture_frames = textures.into_frames();
-    assert_eq!(system_frames.len(), texture_frames.len());
-    for (index, (system_frame, texture_frame)) in
-        system_frames.into_iter().zip(texture_frames).enumerate()
-    {
-        let uploaded = render(&mut sink, system_frame);
-        let shared = render(&mut sink, texture_frame);
-        let delta = uploaded
-            .iter()
-            .zip(&shared)
-            .map(|(a, b)| (i32::from(*a) - i32::from(*b)).abs())
-            .max()
-            .expect("a rendered picture");
-        assert!(
-            delta <= MAX_CHANNEL_DELTA,
-            "{} frame {index}: the texture render differs from the upload render by {delta}",
-            fixture.name
-        );
+        render_matches_upload::<H264>(&fixture);
     }
 }
 

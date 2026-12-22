@@ -872,6 +872,14 @@ jobs:
         run: cargo test -p g2g-plugins --locked --features mf-encode,mf-decode --test m19_mfencode
       - name: test g2g-plugins (d3d11 sink)
         run: cargo test -p g2g-plugins --locked --features d3d11-sink --test m2064_d3d11_autovideosink
+      # the runner has no GPU, so the decode tests skip and the parsing, DXVA struct and autoplug ones run
+      - name: test g2g-plugins (d3d12 decode)
+        shell: bash
+        run: |
+          cargo test -p g2g-plugins --locked --features d3d12-decode,wgpu-sink,rav1d --lib -- dxva h264dpb h265 av1
+          cargo test -p g2g-plugins --locked --features d3d12-decode,wgpu-sink,rav1d \
+            --test m2210_d3d12_h264_decode --test m2936_d3d12_h265_decode \
+            --test m2937_d3d12_av1_decode --test m2938_d3d12_size_change -- --nocapture
       # the runner has no ffmpeg CLI, so these are files that need only the libraries
       - name: test g2g-plugins (ffmpeg)
         shell: bash

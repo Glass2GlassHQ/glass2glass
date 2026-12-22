@@ -7,17 +7,20 @@
 #[path = "common/annexb.rs"]
 mod annexb;
 mod decode_ref;
+#[path = "common/decoded_texture.rs"]
+mod decoded_texture;
 #[path = "common/hardware_decode.rs"]
 mod hardware_decode;
 
+use decoded_texture::{decoded_texture, read_texture};
 use g2g_core::memory::MemoryDomainKind;
 use g2g_core::runtime::block_on;
 use g2g_core::{AsyncElement, PipelinePacket, VideoCodec};
 use g2g_plugins::d3d12videodec::{D3D12Backend, D3D12DecodeSupport, D3D12H265Dec, D3D12VideoError};
 use g2g_plugins::hardwaredec::H265;
 use hardware_decode::{
-    assert_system_output_matches_reference, compressed_caps, decode, decoded_texture, read_texture,
-    system_frame, system_frames, Collect, Fixture, EIGHT_BIT, TEN_BIT,
+    assert_system_output_matches_reference, compressed_caps, decode, system_frame, system_frames,
+    Collect, Fixture, EIGHT_BIT, TEN_BIT,
 };
 
 const BFRAMES: Fixture = Fixture {
@@ -175,6 +178,16 @@ fn a_ten_bit_picture_reaches_wgpu_in_its_decode_texture() {
                 &read_texture(texture, MAIN10.picture) == expected,
                 "frame {index}: the texture differs from the system output"
             );
+        }
+    });
+}
+
+#[cfg(feature = "wgpu-sink")]
+#[test]
+fn wgpusink_renders_the_decoded_textures_on_the_decode_device() {
+    on_a_d3d12_gpu(|| {
+        for fixture in [BOTTOM_PADDED, MAIN10_CROPPED] {
+            decoded_texture::render_matches_upload::<H265>(&fixture);
         }
     });
 }

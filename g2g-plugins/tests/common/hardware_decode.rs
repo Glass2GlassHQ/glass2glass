@@ -212,54 +212,6 @@ pub(crate) fn system_frames_of<B: HardwareDecoder>(
     collect.into_system_bytes()
 }
 
-#[cfg(target_os = "windows")]
-pub(crate) fn decoded_texture(frame: &Frame) -> &g2g_plugins::gpu::WgpuNv12Texture {
-    let g2g_core::MemoryDomain::WgpuTexture(owned) = &frame.domain else {
-        panic!("expected a WgpuTexture frame, got {:?}", frame.domain);
-    };
-    owned
-        .keep_alive()
-        .as_any()
-        .downcast_ref()
-        .expect("the keep-alive is a WgpuNv12Texture")
-}
-
-// tight NV12 or P010 of the picture at the texture's top left
-#[cfg(target_os = "windows")]
-pub(crate) fn read_texture(
-    decoded: &g2g_plugins::gpu::WgpuNv12Texture,
-    (width, height): (u32, u32),
-) -> Vec<u8> {
-    use g2g_plugins::gpu::{read_texture_plane, whole_texture};
-    let bytes_per_sample = if decoded.texture().format() == wgpu::TextureFormat::P010 {
-        2
-    } else {
-        1
-    };
-    let read = |aspect, region, bytes_per_texel| {
-        read_texture_plane(
-            decoded.device(),
-            decoded.queue(),
-            decoded.texture(),
-            aspect,
-            region,
-            bytes_per_texel,
-        )
-        .expect("read plane")
-    };
-    let mut bytes = read(
-        wgpu::TextureAspect::Plane0,
-        whole_texture(width, height),
-        bytes_per_sample,
-    );
-    bytes.extend(read(
-        wgpu::TextureAspect::Plane1,
-        whole_texture(width.div_ceil(2), height.div_ceil(2)),
-        2 * bytes_per_sample,
-    ));
-    bytes
-}
-
 pub(crate) fn system_output_is_bit_exact_in_display_order<B: HardwareDecoder<Codec = H264>>() {
     for fixture in [BFRAMES, BOTTOM_PADDED, CROPPED_TOP_LEFT] {
         assert_system_output_matches_reference::<B>(&fixture);
