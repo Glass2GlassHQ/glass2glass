@@ -9,6 +9,9 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 - M2941: `tsparse` cuts MPEG-TS into aligned buffers and stamps them from the PCR.
 - M2940: `flacenc` encodes 16 and 24-bit PCM to FLAC, one to eight channels.
 - M2939: `#audio-lang`, `#subtitle-lang` and `dashsrc audio-lang` match two and three letter language codes.
+- M2935: `jpeg2000enc` encodes JPEG 2000, lossless or to a bitrate, with `openjpegenc`'s layer, resolution, progression and tile properties.
+- M2934: `jpeg2000parse` frames JPEG 2000 codestreams, takes them out of JP2 files, and `decodebin` types `.jp2` and `.j2k` files.
+- M2933: `jpeg2000dec` decodes JPEG 2000 with the pure-Rust `primejpeg` crate, with `lowres`, and `decodebin` prefers it to `ffmpegdec`.
 - M2932: `qtdemux` and `fmp4demux` decrypt an encrypted H.265 tile set.
 - M2931: `dashsrc tile-mode` chooses which tiles of an H.265 tile set get the bandwidth first, with the values of GPAC's `dashin`.
 - M2930: `mpegtsmux` and `flvmux` write decode times for the opening frames of a raw B-frame stream and move every stream later by the same delay.
