@@ -12,13 +12,13 @@ mod drm_fixture;
 mod hls_mux_fixture;
 #[path = "common/http_routes.rs"]
 mod http_routes;
+#[path = "common/launch.rs"]
+mod launch;
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
 
-use g2g_core::runtime::{parse_launch, run_graph, ParseError};
-use g2g_core::{AsyncElement, PipelineClock, PropError, PropValue};
-use g2g_plugins::appsink::{register_appsink_pull, AppSinkPull};
+use g2g_core::runtime::{parse_launch, ParseError};
+use g2g_core::{AsyncElement, PropError, PropValue};
 use g2g_plugins::cenc::new_key_handle;
 use g2g_plugins::fmp4demux::Fmp4Demux;
 use g2g_plugins::mp4demux::Mp4Demux;
@@ -29,40 +29,9 @@ use dash_fixture::{dash_sink, package, work_dir};
 use drm_fixture::{
     cmaf_track, key_pairs, rotating_track, video_source, KEY, KID, SECOND_KEY, TARGET_DURATION_SECS,
 };
+use launch::{launch, try_launch};
 
 const SCHEMES: [&str; 2] = ["cenc", "cbcs"];
-const LINK_CAPACITY: usize = 4;
-
-struct ZeroClock;
-impl PipelineClock for ZeroClock {
-    fn now_ns(&self) -> u64 {
-        0
-    }
-}
-
-async fn collect(pull: AppSinkPull) -> Vec<Vec<u8>> {
-    let mut packets = Vec::new();
-    while let Some(frame) = pull.pull().await {
-        packets.push(frame.domain.as_system_slice().unwrap().to_vec());
-    }
-    packets
-}
-
-// `source` is the launch line up to the appsink
-async fn try_launch(source: &str) -> Result<Vec<Vec<u8>>, String> {
-    static NEXT_CHANNEL: AtomicUsize = AtomicUsize::new(0);
-    let channel = format!("m2831-{}", NEXT_CHANNEL.fetch_add(1, Ordering::Relaxed));
-    let pull = register_appsink_pull(&channel);
-    let line = format!("{source} ! appsink channel={channel}");
-    let graph = parse_launch(&default_registry(), &line).map_err(|e| format!("{line}: {e}"))?;
-    let (run, packets) = tokio::join!(run_graph(graph, &ZeroClock, LINK_CAPACITY), collect(pull));
-    run.map_err(|e| format!("{line}: {e:?}"))?;
-    Ok(packets)
-}
-
-async fn launch(source: &str) -> Vec<Vec<u8>> {
-    try_launch(source).await.unwrap()
-}
 
 fn write_file(dir: &Path, name: &str, track: &[(Vec<u8>, g2g_core::FrameTiming)]) -> String {
     let path = dir.join(name);

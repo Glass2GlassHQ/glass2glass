@@ -84,6 +84,7 @@ use crate::runtime::autoplug::{
     FanoutRebuild, PadKind, PadRequest, PlaybinSinks, PrimaryStream, Registry, RestartPolicy, Uri,
     UriError, UriFanout, UriFanoutHead, UriFanoutPort, UriRebuild, UriSource, UriStage,
 };
+use crate::runtime::content_keys::share_content_keys;
 use crate::runtime::parse_scope::ParseScope;
 use crate::runtime::{
     DynSourceLoop, GraphMutator, GraphNode, GraphNodeRef, MutationError, UnblockHandle,
@@ -4140,7 +4141,7 @@ pub fn parse_launch_avoiding(
         // URI; a hook returns Ok(None) to decline a container it does not parse.
         for hook in registry.playbin_hooks() {
             if let Some(graph) = hook(registry, &sinks, uri)? {
-                return Ok(registry.splice_domain_converters(graph));
+                return Ok(finish_graph(registry, graph));
             }
         }
     }
@@ -4150,10 +4151,18 @@ pub fn parse_launch_avoiding(
     // single-stream form plus one automatic sink.
     if let Some(spec) = lone_fallbacksrc_spec(&chains) {
         if let Some(graph) = build_fallbacksrc_fanout(registry, spec)? {
-            return Ok(registry.splice_domain_converters(graph));
+            return Ok(finish_graph(registry, graph));
         }
     }
-    Ok(registry.splice_domain_converters(build_graph(registry, chains, avoided)?))
+    Ok(finish_graph(
+        registry,
+        build_graph(registry, chains, avoided)?,
+    ))
+}
+
+fn finish_graph(registry: &Registry, mut graph: Graph<GraphNode>) -> Graph<GraphNode> {
+    share_content_keys(&mut graph);
+    registry.splice_domain_converters(graph)
 }
 
 /// The factory to bar from the auto-plug search after a run ended in

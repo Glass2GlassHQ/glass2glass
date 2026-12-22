@@ -219,6 +219,11 @@ impl CencKeyStore {
         }
     }
 
+    #[cfg(feature = "dash")]
+    pub(crate) fn has_kid(&self, kid: &[u8; 16]) -> bool {
+        self.by_kid.iter().any(|(known, _)| known == kid)
+    }
+
     /// The key for a sample with `kid` at stream byte `offset`: KID first, then
     /// the rotation timeline, then the current key.
     #[cfg_attr(
@@ -286,6 +291,15 @@ enum DecryptionKeyProperty {
 pub(crate) struct DecryptionKeys {
     store: Option<CencKeyHandle>,
     set_by_property: Option<DecryptionKeyProperty>,
+    // the keys a source in the same pipeline fetches
+    from_source: Option<g2g_core::runtime::ContentKeyStore>,
+}
+
+#[cfg(any(feature = "hls", feature = "mp4-cenc"))]
+pub(crate) fn source_key_handle(store: g2g_core::runtime::ContentKeyStore) -> CencKeyHandle {
+    store
+        .downcast()
+        .expect("sources share their content keys in a CencKeyStore")
 }
 
 #[cfg(any(feature = "hls", feature = "mp4-cenc"))]
@@ -301,8 +315,42 @@ impl DecryptionKeys {
         "content keys by the key id the tenc or seig box names: kid:key pairs (32 hex digits each), comma separated, as mp4mux encryption-keys takes them",
     );
 
-    pub(crate) fn store(&self) -> Option<&CencKeyHandle> {
-        self.store.as_ref()
+    pub(crate) fn content_key_slot(&mut self) -> &mut Option<g2g_core::runtime::ContentKeyStore> {
+        &mut self.from_source
+    }
+
+    // decrypts a sample under the key its KID or stream position names, `None` without any key store
+    pub(crate) fn decryptor(
+        &self,
+    ) -> Option<impl FnMut(&SampleCrypt, u64, &mut [u8]) -> Result<(), G2gError>> {
+        let stores: Vec<CencKeyHandle> = self
+            .store
+            .iter()
+            .cloned()
+            .chain(self.from_source.clone().map(source_key_handle))
+            .collect();
+        if stores.is_empty() {
+            return None;
+        }
+        Some(move |crypt: &SampleCrypt, at: u64, buf: &mut [u8]| {
+            let key = stores
+                .iter()
+                .find_map(|store| {
+                    store
+                        .lock()
+                        .expect("key handle poisoned")
+                        .resolve(&crypt.kid, at)
+                })
+                .ok_or_else(|| {
+                    g2g_core::g2g_error!(
+                        g2g_core::log::Target::category("cenc"),
+                        "no content key for key id {}",
+                        crate::textencoding::uuid_text(&crypt.kid)
+                    );
+                    G2gError::CapsMismatch
+                })?;
+            decrypt_sample(buf, crypt, &key)
+        })
     }
 
     pub(crate) fn share(&mut self, store: CencKeyHandle) {
@@ -1601,7 +1649,7 @@ pub(crate) fn parse_pssh(bytes: &[u8]) -> Option<SystemPssh> {
     })
 }
 
-#[cfg(any(feature = "hls", feature = "mp4-cenc"))]
+#[cfg(any(feature = "hls", feature = "mp4-cenc", feature = "dash"))]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct KeyWithId {
     pub(crate) kid: [u8; 16],

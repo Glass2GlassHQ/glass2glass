@@ -277,8 +277,6 @@ libraries installed.
   `KEYFORMAT`s, so `fmp4demux decryption-keys` never sees the segments.
 - The `qtdemux name=d` fan-out, `decodebin`, `uridecodebin` and `playbin` take
   content keys for an encrypted MP4, HLS or DASH stream.
-- `dashsrc` fetches ClearKey licenses from the MPD's `dashif:Laurl` into the
-  demuxer's `CencKeyHandle`.
 - `mp4mux key-usage-rules`: rules that filter on frame rate or HDR, and rules
   with several filters.
 - `mp4mux key-server-aws-region`: credentials from an AWS profile or an instance

@@ -453,6 +453,10 @@ pub trait DynMultiOutputElement: ElementBound {
     }
 
     fn set_buffered_seek(&mut self, _app: crate::runtime::SeekController) {}
+
+    fn content_key_slot(&mut self) -> Option<&mut Option<crate::runtime::ContentKeyStore>> {
+        None
+    }
 }
 
 impl<T: MultiOutputElement> DynMultiOutputElement for T {
@@ -545,6 +549,10 @@ impl<T: MultiOutputElement> DynMultiOutputElement for T {
         upstream: crate::runtime::SeekController,
     ) {
         MultiOutputElement::set_seek(self, app, upstream)
+    }
+
+    fn content_key_slot(&mut self) -> Option<&mut Option<crate::runtime::ContentKeyStore>> {
+        MultiOutputElement::content_key_slot(self)
     }
 
     fn set_buffered_seek(&mut self, app: crate::runtime::SeekController) {
@@ -661,6 +669,10 @@ impl MultiOutputElement for DemuxRef<'_> {
         self.0.set_seek(app, upstream)
     }
 
+    fn content_key_slot(&mut self) -> Option<&mut Option<crate::runtime::ContentKeyStore>> {
+        self.0.content_key_slot()
+    }
+
     fn set_buffered_seek(&mut self, app: crate::runtime::SeekController) {
         self.0.set_buffered_seek(app)
     }
@@ -763,6 +775,10 @@ impl<'b> DynMultiOutputElement for &'b mut (dyn DynMultiOutputElement + 'b) {
         upstream: crate::runtime::SeekController,
     ) {
         (**self).set_seek(app, upstream)
+    }
+
+    fn content_key_slot(&mut self) -> Option<&mut Option<crate::runtime::ContentKeyStore>> {
+        (**self).content_key_slot()
     }
 
     fn set_buffered_seek(&mut self, app: crate::runtime::SeekController) {

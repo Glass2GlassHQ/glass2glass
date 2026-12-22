@@ -1921,6 +1921,8 @@ pub mod rtmpsrc;
 
 // DASH MPD parser and the DashSrc segment source.
 #[cfg(feature = "dash")]
+pub mod clearkey;
+#[cfg(feature = "dash")]
 mod dashclock;
 #[cfg(feature = "dash")]
 pub mod dashsrc;

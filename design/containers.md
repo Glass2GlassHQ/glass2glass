@@ -2478,13 +2478,30 @@ sample offset, and the file is parsed whole at `Eos`.
 `dashsrc` forwards encrypted segments unchanged. An MPD names the key id in
 `cenc:default_KID` but never carries the key, so the demuxer behind `dashsrc`
 takes the content keys (see Demuxer content keys), as ffmpeg's dash demuxer
-takes `cenc_decryption_keys`. The demuxer picks each
+takes `cenc_decryption_keys`. When the MPD has a ClearKey `ContentProtection`
+(system id `e2719d58-a985-b3c9-781a-b030af78d30e`) with a `dashif:Laurl`, or the
+older `ck:Laurl` that GPAC's `ckurl` writes, `dashsrc` POSTs the
+`cenc:default_KID`s of the playing `AdaptationSet` to it as a W3C EME ClearKey
+license request and puts the license's keys in the store the demuxer reads. A
+request ends after 10 seconds or 64 KiB. A failed request is a warning, and the
+demuxer then refuses the encrypted samples unless its properties hold the key.
+A stream under in-band key rotation has no `cenc:default_KID`, so no license is
+requested for it. The demuxer picks each
 sample's key by the `tenc` or `seig` key id, so `cenc`, `cbcs` and in-band key
 rotation all decrypt. `Fmp4Demux` decrypts under `hls` or `mp4-cenc`. Shaka
 Packager's raw-key `cenc` and `cbcs` DASH output plays back to the source packets
-(`tools/shaka-dash-cenc-fixtures.sh`, `m2799_dashsrc_cenc`).
+(`tools/shaka-dash-cenc-fixtures.sh`, `m2799_dashsrc_cenc`), and GPAC's `cenc`
+and `cbcs` output plays through a license server named by `ckurl`
+(`m2856_dash_clearkey_license`).
 
 ### Demuxer content keys
+
+`parse_launch` joins the keys a source fetches to the elements that decrypt
+behind it. `SourceLoop::share_content_keys` returns the source's store as a
+`ContentKeyStore`, and `content_key_slot` on a transform or a demuxer is where it
+goes. A source with a branch that has no such element gets no store, so it
+requests no keys. The demuxer looks a key up in its properties first, then in
+the source's store.
 
 `qtdemux` (`mp4-cenc`) and `fmp4demux` (`hls` or `mp4-cenc`) take clear keys as
 properties, named after ffmpeg's mov demuxer options. `decryption-key` is one key

@@ -615,6 +615,12 @@ pub trait AsyncElement: ElementBound {
     #[cfg(feature = "runtime")]
     fn set_buffered_seek(&mut self, _app: crate::runtime::SeekController) {}
 
+    // where the runtime puts the content keys a source upstream fetches, `None` when this element decrypts nothing
+    #[cfg(feature = "runtime")]
+    fn content_key_slot(&mut self) -> Option<&mut Option<crate::runtime::ContentKeyStore>> {
+        None
+    }
+
     // called only when `seek_route` is `ByteRelay` and a demuxer behind this element seeks
     #[cfg(feature = "runtime")]
     fn set_byte_relay(&mut self, _upstream: crate::runtime::SeekController) {}
@@ -875,6 +881,11 @@ pub trait DynAsyncElement: ElementBound {
 
     #[cfg(feature = "runtime")]
     fn set_buffered_seek(&mut self, _app: crate::runtime::SeekController) {}
+
+    #[cfg(feature = "runtime")]
+    fn content_key_slot(&mut self) -> Option<&mut Option<crate::runtime::ContentKeyStore>> {
+        None
+    }
 
     #[cfg(feature = "runtime")]
     fn set_byte_relay(&mut self, _upstream: crate::runtime::SeekController) {}
@@ -1154,6 +1165,11 @@ impl<T: AsyncElement> DynAsyncElement for T {
         AsyncElement::set_seek(self, app, upstream)
     }
 
+    #[cfg(feature = "runtime")]
+    fn content_key_slot(&mut self) -> Option<&mut Option<crate::runtime::ContentKeyStore>> {
+        AsyncElement::content_key_slot(self)
+    }
+
     fn set_log_category(&mut self, category: alloc::string::String) {
         AsyncElement::set_log_category(self, category)
     }
@@ -1412,6 +1428,11 @@ impl<'b> DynAsyncElement for &'b mut (dyn DynAsyncElement + 'b) {
         upstream: crate::runtime::SeekController,
     ) {
         (**self).set_seek(app, upstream)
+    }
+
+    #[cfg(feature = "runtime")]
+    fn content_key_slot(&mut self) -> Option<&mut Option<crate::runtime::ContentKeyStore>> {
+        (**self).content_key_slot()
     }
 
     fn set_log_category(&mut self, category: alloc::string::String) {

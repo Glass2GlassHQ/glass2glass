@@ -34,8 +34,6 @@ use g2g_core::{
 use g2g_core::{PropError, PropValue, PropertySpec};
 
 use crate::cenc::CencTrack;
-#[cfg(any(feature = "hls", feature = "mp4-cenc"))]
-use crate::cenc::SampleCrypt;
 use crate::demuxseek::DemuxSeek;
 use crate::fifobuffer::FifoBuffer;
 use crate::fmp4::{
@@ -164,15 +162,10 @@ impl Fmp4Demux {
                 None,
             );
         };
-        let keys = self.decryption_keys.store().ok_or(G2gError::CapsMismatch)?;
-        let mut decrypt = move |sc: &SampleCrypt, at: u64, buf: &mut [u8]| {
-            let key = keys
-                .lock()
-                .expect("key handle poisoned")
-                .resolve(&sc.kid, at)
-                .ok_or(G2gError::CapsMismatch)?;
-            crate::cenc::decrypt_sample(buf, sc, &key)
-        };
+        let mut decrypt = self
+            .decryption_keys
+            .decryptor()
+            .ok_or(G2gError::CapsMismatch)?;
         parse_fragments(
             frag,
             timescale,
@@ -426,6 +419,11 @@ impl AsyncElement for Fmp4Demux {
     #[cfg(any(feature = "hls", feature = "mp4-cenc"))]
     fn set_property(&mut self, name: &str, value: PropValue) -> Result<(), PropError> {
         self.decryption_keys.set_property(name, &value)
+    }
+
+    #[cfg(any(feature = "hls", feature = "mp4-cenc"))]
+    fn content_key_slot(&mut self) -> Option<&mut Option<g2g_core::runtime::ContentKeyStore>> {
+        Some(self.decryption_keys.content_key_slot())
     }
 
     fn process<'a>(

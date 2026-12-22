@@ -10,7 +10,7 @@ use core::task::{Context, Poll};
 use g2g_core::element::BoxFuture;
 use g2g_core::memory::DomainSet;
 use g2g_core::query::LatencyReport;
-use g2g_core::runtime::{ElementSeekRoute, SeekController, SourceLoop};
+use g2g_core::runtime::{ContentKeyStore, ElementSeekRoute, SeekController, SourceLoop};
 use g2g_core::{
     AsyncElement, Caps, CapsConstraint, CapsSet, ConfigureOutcome, ElementMetadata, G2gError,
     MultiOutputElement, MultiOutputSink, MultiOutputSource, OutputSink, PipelinePacket, PropError,
@@ -176,6 +176,10 @@ impl<E: MultiOutputElement> AsyncElement for OnePortElement<E> {
 
     fn set_buffered_seek(&mut self, app: SeekController) {
         self.element.set_buffered_seek(app);
+    }
+
+    fn content_key_slot(&mut self) -> Option<&mut Option<ContentKeyStore>> {
+        self.element.content_key_slot()
     }
 
     fn metadata(&self) -> ElementMetadata {

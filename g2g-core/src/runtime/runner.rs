@@ -289,6 +289,11 @@ pub trait SourceLoop: ElementBound {
     // called only on a source whose `seek_format` is `Some`
     fn set_seek(&mut self, _controller: SeekController) {}
 
+    // called once, before the run, when every branch after this source takes content keys
+    fn share_content_keys(&mut self) -> Option<crate::runtime::ContentKeyStore> {
+        None
+    }
+
     /// Override this instance's log category, mirroring
     /// [`AsyncElement::set_log_category`](crate::AsyncElement::set_log_category).
     /// Default: ignore. A source that logs about itself stores it in a

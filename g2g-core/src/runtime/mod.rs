@@ -38,6 +38,8 @@ mod device;
 #[cfg(feature = "std")]
 mod fanin;
 
+mod content_keys;
+
 #[cfg(feature = "std")]
 mod gapless;
 
@@ -213,6 +215,8 @@ pub use launch::{
     FALLBACK_FALLBACK_SOURCE_SUFFIX, FALLBACK_MAIN_SOURCE_SUFFIX, FALLBACK_SWITCH_NAME,
     FALLBACK_VIDEO_SUFFIX,
 };
+
+pub use content_keys::ContentKeyStore;
 
 #[cfg(feature = "std")]
 pub use parse_scope::current_parse_id;

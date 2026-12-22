@@ -1,0 +1,90 @@
+// Copyright (C) 2026 Aaron Boxer <boxerab@protonmail.com>
+//
+// SPDX-License-Identifier: MPL-2.0
+
+#![allow(dead_code)] // each test file uses a different part of this
+
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use g2g_core::runtime::{parse_launch, run_graph};
+use g2g_core::PipelineClock;
+use g2g_plugins::appsink::{register_appsink_pull, AppSinkPull};
+use g2g_plugins::registry::default_registry;
+
+use crate::drm_fixture::{KEY, KID};
+
+const LINK_CAPACITY: usize = 4;
+
+struct ZeroClock;
+impl PipelineClock for ZeroClock {
+    fn now_ns(&self) -> u64 {
+        0
+    }
+}
+
+async fn collect(pull: AppSinkPull) -> Vec<Vec<u8>> {
+    let mut packets = Vec::new();
+    while let Some(frame) = pull.pull().await {
+        packets.push(frame.domain.as_system_slice().unwrap().to_vec());
+    }
+    packets
+}
+
+// runs `line` with an `appsink` for each `{sink}` in it, and gives what each one received
+pub(crate) async fn try_launch_sinks(line: &str) -> Result<Vec<Vec<Vec<u8>>>, String> {
+    static NEXT_CHANNEL: AtomicUsize = AtomicUsize::new(0);
+    let mut line = line.to_string();
+    let mut collectors = Vec::new();
+    while line.contains("{sink}") {
+        let channel = format!("launch-{}", NEXT_CHANNEL.fetch_add(1, Ordering::Relaxed));
+        collectors.push(tokio::spawn(collect(register_appsink_pull(&channel))));
+        line = line.replacen("{sink}", &format!("appsink channel={channel}"), 1);
+    }
+    let graph = parse_launch(&default_registry(), &line).map_err(|e| format!("{line}: {e}"));
+    let run = match graph {
+        Ok(graph) => run_graph(graph, &ZeroClock, LINK_CAPACITY)
+            .await
+            .map_err(|e| format!("{line}: {e:?}")),
+        Err(error) => Err(error),
+    };
+    if let Err(error) = run {
+        for collector in collectors {
+            collector.abort();
+        }
+        return Err(error);
+    }
+    let mut received = Vec::new();
+    for collector in collectors {
+        received.push(collector.await.unwrap());
+    }
+    Ok(received)
+}
+
+// `source` is the launch line up to its one appsink
+pub(crate) async fn try_launch(source: &str) -> Result<Vec<Vec<u8>>, String> {
+    let mut received = try_launch_sinks(&format!("{source} ! {{sink}}")).await?;
+    Ok(received.remove(0))
+}
+
+pub(crate) async fn launch(source: &str) -> Vec<Vec<u8>> {
+    try_launch(source).await.unwrap()
+}
+
+// av_h264_aac.mp4's tracks muxed by mp4mux under `scheme`, "none" for clear, as the path a launch line takes
+pub(crate) async fn av_file(dir: &Path, scheme: &str) -> String {
+    let forward_slashes = |path: &Path| path.to_string_lossy().replace('\\', "/");
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/av_h264_aac.mp4");
+    let file = forward_slashes(&dir.join(format!("{scheme}.mp4")));
+    let encryption = match scheme {
+        "none" => String::new(),
+        scheme => format!("encryption-scheme={scheme} encryption-key={KEY} encryption-kid={KID}"),
+    };
+    try_launch_sinks(&format!(
+        "filesrc location={} ! qtdemux name=d d.video_0 ! m. d.audio_0 ! m. mp4mux name=m {encryption} ! filesink location={file}",
+        forward_slashes(&source)
+    ))
+    .await
+    .unwrap();
+    file
+}

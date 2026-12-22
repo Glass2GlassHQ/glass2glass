@@ -404,6 +404,34 @@ pub(crate) async fn get_text(
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
+#[cfg(feature = "dash")]
+pub(crate) async fn post_json(
+    client: &reqwest::Client,
+    url: &str,
+    body: String,
+    timeout: Duration,
+    max: usize,
+) -> Result<Vec<u8>, G2gError> {
+    // reqwest puts the URL in its errors, and a license URL can carry a token
+    let request_failed = |error: reqwest::Error| net_err(error.without_url());
+    let response = client
+        .post(url)
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .timeout(timeout)
+        .body(body)
+        .send()
+        .await
+        .map_err(request_failed)?
+        .error_for_status()
+        .map_err(request_failed)?;
+    read_capped(response, max)
+        .await
+        .map_err(|failure| match failure {
+            FetchFailure::Request(error) => request_failed(error),
+            other => other.into_error(),
+        })
+}
+
 // for a live playlist reload, which a failure must not end
 pub(crate) async fn get_text_retrying(
     client: &reqwest::Client,

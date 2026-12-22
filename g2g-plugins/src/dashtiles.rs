@@ -200,6 +200,14 @@ impl<'a> Selection<'a> {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct SelectionId(Vec<String>);
 
+impl SelectionId {
+    pub(crate) fn plays(&self, set: &AdaptationSet) -> bool {
+        set.representations
+            .iter()
+            .any(|representation| self.0.contains(&representation.id))
+    }
+}
+
 // one tile set per quality step, empty when `base` has no tiles
 fn tile_set_qualities<'a>(period: &'a Period, base: &'a Representation) -> Vec<Selection<'a>> {
     let mut ladders: Vec<(Option<VisibleRegion>, Vec<&Representation>)> = Vec::new();

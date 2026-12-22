@@ -171,6 +171,10 @@ pub trait DynSourceLoop: ElementBound {
 
     fn set_seek(&mut self, _controller: SeekController) {}
 
+    fn share_content_keys(&mut self) -> Option<crate::runtime::ContentKeyStore> {
+        None
+    }
+
     /// Dyn-safe mirror of [`SourceLoop::set_log_category`].
     fn set_log_category(&mut self, _category: alloc::string::String) {}
 
@@ -296,6 +300,10 @@ impl<T: SourceLoop> DynSourceLoop for T {
         SourceLoop::set_seek(self, controller)
     }
 
+    fn share_content_keys(&mut self) -> Option<crate::runtime::ContentKeyStore> {
+        SourceLoop::share_content_keys(self)
+    }
+
     fn set_log_category(&mut self, category: alloc::string::String) {
         SourceLoop::set_log_category(self, category)
     }
@@ -408,6 +416,10 @@ impl<'b> DynSourceLoop for &'b mut (dyn DynSourceLoop + 'b) {
 
     fn set_seek(&mut self, controller: SeekController) {
         (**self).set_seek(controller)
+    }
+
+    fn share_content_keys(&mut self) -> Option<crate::runtime::ContentKeyStore> {
+        (**self).share_content_keys()
     }
 
     fn set_log_category(&mut self, category: alloc::string::String) {

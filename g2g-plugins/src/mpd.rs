@@ -122,6 +122,8 @@ const PLAYREADY_NAMESPACE: &str = "urn:microsoft:playready";
 // DASH-IF IOP part 6 clause 4.3
 const DASHIF_CPS_NAMESPACE: &str = "https://dashif.org/CPS";
 const SCTE35_NAMESPACE: &str = "http://www.scte.org/schemas/35/2016";
+// the ClearKey-only Laurl that IOP part 6 replaced, which GPAC's dasher writes
+const CLEAR_KEY_NAMESPACE: &str = "http://dashif.org/guidelines/clearKey";
 const SCTE214_NAMESPACE: &str = "urn:scte:dash:scte214-extensions";
 
 /// How a Representation addresses its segments.
@@ -1783,7 +1785,8 @@ fn content_protections(set: Node) -> Vec<ContentProtection> {
                     .map(String::from),
                 pssh: child_text(node, (CENC_NAMESPACE, "pssh")),
                 playready_object: child_text(node, (PLAYREADY_NAMESPACE, "pro")),
-                license_url: child_text(node, (DASHIF_CPS_NAMESPACE, "Laurl")),
+                license_url: child_text(node, (DASHIF_CPS_NAMESPACE, "Laurl"))
+                    .or_else(|| child_text(node, (CLEAR_KEY_NAMESPACE, "Laurl"))),
             })
         })
         .collect()

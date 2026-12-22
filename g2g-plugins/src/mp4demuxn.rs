@@ -967,30 +967,12 @@ impl Mp4DemuxN {
         fragment_starts: &mut FragmentStarts,
     ) -> Result<Vec<(u32, Sample)>, G2gError> {
         #[cfg(feature = "mp4-cenc")]
-        let mut decryptor = self.decryptor();
+        let mut decryptor = self.cenc_keys.decryptor();
         #[cfg(feature = "mp4-cenc")]
         let decrypt = decryptor.as_mut().map(|d| d as SampleDecrypt<'_>);
         #[cfg(not(feature = "mp4-cenc"))]
         let decrypt = None;
         parse_fragments_multi(data, tracks, base_offset, fragment_starts, decrypt)
-    }
-
-    // decrypts a sample under the key its KID or stream position names, None without keys
-    #[cfg(feature = "mp4-cenc")]
-    fn decryptor(
-        &self,
-    ) -> Option<impl FnMut(&crate::cenc::SampleCrypt, u64, &mut [u8]) -> Result<(), G2gError>> {
-        let keys = self.cenc_keys.store().cloned()?;
-        Some(
-            move |sc: &crate::cenc::SampleCrypt, at: u64, buf: &mut [u8]| {
-                let key = keys
-                    .lock()
-                    .expect("key handle poisoned")
-                    .resolve(&sc.kid, at)
-                    .ok_or(G2gError::CapsMismatch)?;
-                crate::cenc::decrypt_sample(buf, sc, &key)
-            },
-        )
     }
 
     // a source parked at the end of the stream can still seek back to the mdat after the moov is read
@@ -1341,7 +1323,7 @@ impl Mp4DemuxN {
         let mut samples = if find_box(moov, b"mvex").is_none() || moov_holds_samples(moov) {
             {
                 #[cfg(feature = "mp4-cenc")]
-                let mut decryptor = self.decryptor();
+                let mut decryptor = self.cenc_keys.decryptor();
                 #[cfg(feature = "mp4-cenc")]
                 let decrypt = decryptor.as_mut().map(|d| d as SampleDecrypt<'_>);
                 #[cfg(not(feature = "mp4-cenc"))]
@@ -1506,7 +1488,7 @@ impl Mp4DemuxN {
             }
             let sample = {
                 #[cfg(feature = "mp4-cenc")]
-                let mut decryptor = self.decryptor();
+                let mut decryptor = self.cenc_keys.decryptor();
                 #[cfg(feature = "mp4-cenc")]
                 let mut decrypt = decryptor.as_mut().map(|d| d as SampleDecrypt<'_>);
                 #[cfg(not(feature = "mp4-cenc"))]
@@ -1930,6 +1912,11 @@ impl MultiOutputElement for Mp4DemuxN {
             "Demuxes an MP4 / QuickTime byte stream into the tracks its ports select",
             crate::AARON_BOXER,
         )
+    }
+
+    #[cfg(feature = "mp4-cenc")]
+    fn content_key_slot(&mut self) -> Option<&mut Option<g2g_core::runtime::ContentKeyStore>> {
+        Some(self.cenc_keys.content_key_slot())
     }
 
     fn properties(&self) -> &'static [PropertySpec] {

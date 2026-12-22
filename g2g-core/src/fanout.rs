@@ -865,6 +865,11 @@ pub trait MultiOutputElement: ElementBound {
 
     // called only when `seek_route` is `Buffered`
     fn set_buffered_seek(&mut self, _app: crate::runtime::SeekController) {}
+
+    // where the runtime puts the content keys a source upstream fetches, `None` when this element decrypts nothing
+    fn content_key_slot(&mut self) -> Option<&mut Option<crate::runtime::ContentKeyStore>> {
+        None
+    }
 }
 
 /// Multi-input element trait variant: an N-input, 1-output element (a

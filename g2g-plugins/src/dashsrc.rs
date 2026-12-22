@@ -67,7 +67,8 @@ use alloc::vec::Vec;
 use g2g_core::log::LogSource;
 use g2g_core::query::LatencyReport;
 use g2g_core::runtime::{
-    eos_then_wait_for_seek, flushing_only, SeekController, SeekFormat, SeekRefusal, SourceLoop,
+    eos_then_wait_for_seek, flushing_only, ContentKeyStore, SeekController, SeekFormat,
+    SeekRefusal, SourceLoop,
 };
 use g2g_core::time::ticks_to_ns;
 use g2g_core::{
@@ -78,6 +79,8 @@ use g2g_core::{
 
 use crate::abr::BandwidthEstimator;
 use crate::adaptiveseek::{unless_seek, FinishedOrSeek, LiveWindow};
+use crate::cenc::{new_key_handle, CencKeyHandle};
+use crate::clearkey::fetch_licenses;
 use crate::dashclock::{local_now_unix, RequestSpan, ServerClock};
 use crate::dashtiles::{
     state_absent_tiles, BaseSegment, Selection, SelectionId, VisibleRegion, VisibleRegionController,
@@ -334,6 +337,8 @@ pub struct DashSrc {
     visible_region: VisibleRegionController,
     cookies: String,
     bus: Option<BusHandle>,
+    // without a store no license is requested
+    content_keys: Option<CencKeyHandle>,
     configured: bool,
     probed: Option<(Mpd, RequestSpan)>,
     container: Option<ByteStreamEncoding>,
@@ -354,6 +359,7 @@ impl DashSrc {
             visible_region: VisibleRegionController::default(),
             cookies: String::new(),
             bus: None,
+            content_keys: None,
             configured: false,
             probed: None,
             container: None,
@@ -394,6 +400,14 @@ impl DashSrc {
     /// [`g2g_core::BusMessage::Buffering`] level reports.
     pub fn with_bus(mut self, bus: BusHandle) -> Self {
         self.bus = Some(bus);
+        self
+    }
+
+    /// Fetch the ClearKey licenses the MPD's `dashif:Laurl` offers into `keys`,
+    /// the store the demuxer after this source decrypts with.
+    /// [`parse_launch`](g2g_core::runtime::parse_launch) shares one by itself.
+    pub fn with_content_keys(mut self, keys: CencKeyHandle) -> Self {
+        self.content_keys = Some(keys);
         self
     }
 
@@ -616,6 +630,10 @@ impl SourceLoop for DashSrc {
         self.seek = Some(controller);
     }
 
+    fn share_content_keys(&mut self) -> Option<ContentKeyStore> {
+        Some(self.content_keys.get_or_insert_with(new_key_handle).clone())
+    }
+
     fn run<'a>(&'a mut self, out: &'a mut dyn OutputSink) -> Self::RunFuture<'a> {
         Box::pin(async move {
             if !self.configured {
@@ -801,6 +819,16 @@ impl SourceLoop for DashSrc {
                     if !init_emitted {
                         init_header = None;
                         init_tracks.clear();
+                        if let (Some(keys), Some(playing)) = (&self.content_keys, &playing) {
+                            for set in period
+                                .adaptation_sets
+                                .iter()
+                                .filter(|set| playing.plays(set))
+                            {
+                                fetch_licenses(&client, &self.url, &set.content_protections, keys)
+                                    .await;
+                            }
+                        }
                         if let Some((init_url, init_range)) = &init {
                             let url = seg_url(&base, init_url);
                             g2g_debug!(self, "init segment {url}");
