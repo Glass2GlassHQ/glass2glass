@@ -1463,6 +1463,7 @@ impl TsDemuxN {
             STREAM_TYPE_H264 => SampleAesCodec::H264,
             STREAM_TYPE_AAC => SampleAesCodec::Aac,
             STREAM_TYPE_AC3 => SampleAesCodec::Ac3,
+            STREAM_TYPE_EAC3 => SampleAesCodec::Eac3,
             other => unreachable!("stream type {other:#x} has no SAMPLE-AES form"),
         };
         self.sample_aes_keys

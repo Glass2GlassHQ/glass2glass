@@ -17,6 +17,7 @@ pub(crate) enum SampleAesCodec {
     H264,
     Aac,
     Ac3,
+    Eac3,
 }
 
 pub(crate) fn sample_aes_codec(caps: &Caps) -> Option<SampleAesCodec> {
@@ -33,6 +34,10 @@ pub(crate) fn sample_aes_codec(caps: &Caps) -> Option<SampleAesCodec> {
             format: AudioFormat::Ac3,
             ..
         } => Some(SampleAesCodec::Ac3),
+        Caps::Audio {
+            format: AudioFormat::Eac3,
+            ..
+        } => Some(SampleAesCodec::Eac3),
         _ => None,
     }
 }
@@ -159,6 +164,7 @@ fn cipher_access_unit(
         SampleAesCodec::H264 => cipher_avc(access_unit, key, iv, cipher),
         SampleAesCodec::Aac => cipher_audio_frames(access_unit, adts_frame, key, iv, cipher),
         SampleAesCodec::Ac3 => cipher_audio_frames(access_unit, ac3_frame, key, iv, cipher),
+        SampleAesCodec::Eac3 => cipher_eac3(access_unit, key, iv, cipher),
     }
 }
 
@@ -196,24 +202,14 @@ fn cipher_avc_nal(nal: &[u8], key: &[u8; 16], iv: &[u8; 16], cipher: BlockCipher
 /// Apply the 16-encrypted / 144-clear pattern from offset 32 of the de-escaped
 /// NAL. CBC chains across the encrypted blocks only; the IV is the segment IV.
 fn cipher_avc_pattern(buf: &mut [u8], key: &[u8; 16], iv: &[u8; 16], cipher: BlockCipher) {
-    let mut block_offsets = Vec::new();
+    let mut blocks = Vec::new();
     let mut pos = 32;
     while buf.len().saturating_sub(pos) > 16 {
-        block_offsets.push(pos);
+        blocks.push(pos..pos + 16);
         pos += 16;
         pos += core::cmp::min(144, buf.len() - pos);
     }
-    if block_offsets.is_empty() {
-        return;
-    }
-    let mut gathered = Vec::with_capacity(block_offsets.len() * 16);
-    for &b in &block_offsets {
-        gathered.extend_from_slice(&buf[b..b + 16]);
-    }
-    cipher(&mut gathered, key, iv);
-    for (i, &b) in block_offsets.iter().enumerate() {
-        buf[b..b + 16].copy_from_slice(&gathered[i * 16..i * 16 + 16]);
-    }
+    cipher_chained(buf, &blocks, key, iv, cipher);
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -237,6 +233,52 @@ fn ac3_frame(buf: &[u8]) -> Option<AudioFrame> {
     })
 }
 
+// Apple's spec 2.3.1.3: each syncframe has a clear leader, and CBC chains across the ones of an audio frame
+fn cipher_eac3(buf: &[u8], key: &[u8; 16], iv: &[u8; 16], cipher: BlockCipher) -> Vec<u8> {
+    let mut out = buf.to_vec();
+    let mut unit_start = 0;
+    while let Some(unit) = crate::audioframe::eac3_access_unit(&buf[unit_start..]) {
+        let unit_end = unit_start + unit.len;
+        let mut protected = Vec::new();
+        let mut frame_start = unit_start;
+        while let Some(header) = crate::audioframe::eac3_header(&buf[frame_start..unit_end]) {
+            let start = frame_start + CLEAR_LEADER_LEN;
+            frame_start += header.frame_len;
+            let block_count = frame_start.saturating_sub(start) / 16;
+            protected.push(start..start + block_count * 16);
+        }
+        cipher_chained(&mut out, &protected, key, iv, cipher);
+        unit_start = unit_end;
+    }
+    out
+}
+
+// one CBC chain over the whole blocks of `ranges`
+fn cipher_chained(
+    buf: &mut [u8],
+    ranges: &[core::ops::Range<usize>],
+    key: &[u8; 16],
+    iv: &[u8; 16],
+    cipher: BlockCipher,
+) {
+    let mut gathered = Vec::new();
+    for range in ranges {
+        gathered.extend_from_slice(&buf[range.clone()]);
+    }
+    if gathered.is_empty() {
+        return;
+    }
+    cipher(&mut gathered, key, iv);
+    let mut at = 0;
+    for range in ranges {
+        buf[range.clone()].copy_from_slice(&gathered[at..at + range.len()]);
+        at += range.len();
+    }
+}
+
+// the clear bytes every audio frame opens with
+const CLEAR_LEADER_LEN: usize = 16;
+
 /// Cipher each audio frame of a buffer (a PES payload may carry several).
 /// Bytes past the last whole frame pass through unchanged.
 fn cipher_audio_frames(
@@ -252,7 +294,7 @@ fn cipher_audio_frames(
         let Some(frame_end) = pos.checked_add(frame.len).filter(|&end| end <= buf.len()) else {
             break;
         };
-        let protected_start = pos + frame.clear_header_len + 16;
+        let protected_start = pos + frame.clear_header_len + CLEAR_LEADER_LEN;
         let block_count = frame_end.saturating_sub(protected_start) / 16;
         if block_count > 0 {
             cipher(
@@ -403,5 +445,32 @@ mod tests {
             decrypt_access_unit(SampleAesCodec::Ac3, &ciphertext, &KEY, &IV),
             frame
         );
+    }
+
+    #[test]
+    fn eac3_syncframes_of_one_access_unit_share_a_cbc_chain() {
+        const FRAME_LEN: usize = 3000;
+        let stream: &[u8] = include_bytes!("../tests/fixtures/eac3_two_blocks_32000.eac3");
+        let ciphertext = encrypt_access_unit(SampleAesCodec::Eac3, stream, &KEY, &IV);
+        let protected = |frame: usize| {
+            let start = frame * FRAME_LEN + CLEAR_LEADER_LEN;
+            start..start + (FRAME_LEN - CLEAR_LEADER_LEN) / 16 * 16
+        };
+        let expected = |frame: usize, iv: &[u8; 16]| {
+            let mut blocks = stream[protected(frame)].to_vec();
+            cbc_encrypt_blocks(&mut blocks, &KEY, iv);
+            blocks
+        };
+        let first = expected(0, &IV);
+        assert!(ciphertext[protected(0)] == first);
+        let chained_iv = first.last_chunk().unwrap();
+        assert!(ciphertext[protected(1)] == expected(1, chained_iv));
+        assert!(
+            ciphertext[protected(3)] == expected(3, &IV),
+            "the second access unit starts from the IV"
+        );
+        let clear_from = protected(0).end;
+        let clear = clear_from..FRAME_LEN + CLEAR_LEADER_LEN;
+        assert_eq!(ciphertext[clear.clone()], stream[clear]);
     }
 }

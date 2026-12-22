@@ -261,7 +261,6 @@ libraries installed.
   inside an `mdat`, which needs new segment files with one whole fragment each.
 - `mp4mux key-server-aws-credentials`: profiles with `role_arn`, `sso_session` or
   `credential_process`, and the container credentials of ECS and EKS.
-- `mpegtsmux` SAMPLE-AES for E-AC-3, once `mpegtsmux` carries E-AC-3.
 - `fallbacksrc` on a container: the media of a rebuilt source starts again at running
   time 0, since `ShiftSink` moves the byte frames ahead of the demuxer and not its Segment.
 - `fallbacksrc restart-on-eos=true` on an MP4 file without fragments plays nothing: the

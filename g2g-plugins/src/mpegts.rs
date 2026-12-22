@@ -190,6 +190,7 @@ pub const STREAM_TYPE_SCTE35: u8 = 0x86;
 pub const STREAM_TYPE_SAMPLE_AES_H264: u8 = 0xDB;
 pub const STREAM_TYPE_SAMPLE_AES_AAC: u8 = 0xCF;
 pub const STREAM_TYPE_SAMPLE_AES_AC3: u8 = 0xC1;
+pub const STREAM_TYPE_SAMPLE_AES_EAC3: u8 = 0xC2;
 
 #[derive(Debug, Clone, Copy)]
 struct SampleAesCarriage {
@@ -201,7 +202,7 @@ struct SampleAesCarriage {
 }
 
 // Apple "MPEG-2 Stream Encryption Format for HTTP Live Streaming" 2.3.2 and 3
-const SAMPLE_AES_CARRIAGES: [SampleAesCarriage; 3] = [
+const SAMPLE_AES_CARRIAGES: [SampleAesCarriage; 4] = [
     SampleAesCarriage {
         clear: STREAM_TYPE_H264,
         encrypted: STREAM_TYPE_SAMPLE_AES_H264,
@@ -219,6 +220,12 @@ const SAMPLE_AES_CARRIAGES: [SampleAesCarriage; 3] = [
         encrypted: STREAM_TYPE_SAMPLE_AES_AC3,
         private_data_indicator: *b"ac3d",
         audio_type: Some(*b"zac3"),
+    },
+    SampleAesCarriage {
+        clear: STREAM_TYPE_EAC3,
+        encrypted: STREAM_TYPE_SAMPLE_AES_EAC3,
+        private_data_indicator: *b"ec3d",
+        audio_type: Some(*b"zec3"),
     },
 ];
 const DESC_TAG_PRIVATE_DATA_INDICATOR: u8 = 0x0F;

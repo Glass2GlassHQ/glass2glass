@@ -2675,9 +2675,10 @@ or derived from the media-sequence number.
 it routes to a port. Per the Apple TS sample-encryption
 format it AES-128-CBC decrypts H.264 slice NALs (32-byte clear leader, a
 16-encrypted and 144-clear pattern, emulation-prevention aware, IV reset per NAL),
-AAC ADTS frames (ADTS header plus 16 clear bytes, then whole-block CBC) and AC-3
-syncframes (16 clear bytes, then whole-block CBC). The parser reads the
-encrypted stream types 0xDB, 0xCF and 0xC1 as H.264, AAC and AC-3 and marks the
+AAC ADTS frames (ADTS header plus 16 clear bytes, then whole-block CBC) AC-3
+and E-AC-3 syncframes (16 clear bytes, then whole-block CBC). The IV is reset per AC-3
+syncframe and per E-AC-3 access unit, whose syncframes share one CBC chain. The parser reads the
+encrypted stream types 0xDB, 0xCF, 0xC1 and 0xC2 as H.264, AAC, AC-3 and E-AC-3 and marks the
 `ElementaryStream` `sample_aes`.
 
 The PMT in force where a PES starts decides whether its unit is encrypted
@@ -2700,17 +2701,19 @@ SAMPLE-AES MPEG-TS output, with `--clear_lead` and with `--crypto_period_duratio
 
 `mpegtsmux encryption-key=<32 hex> encryption-iv=<32 hex>` (the `sample-aes`
 feature) writes the same format, sharing the `sampleaes` sample walk with
-`tsdemux`: the H.264, AAC and AC-3 samples are encrypted before PES packetisation,
+`tsdemux`: the H.264, AAC, AC-3 and E-AC-3 samples are encrypted before PES packetisation,
 and the PMT lists each stream under its encrypted type with the
-`private_data_indicator_descriptor` (`zavc`, `aacd`, `ac3d`) and, for audio, an
+`private_data_indicator_descriptor` (`zavc`, `aacd`, `ac3d`, `ec3d`) and, for audio, an
 `apad` `registration_descriptor` holding the audio setup information (the
-AudioSpecificConfig or the first 10 bytes of the AC-3 syncframe, priming 0),
+AudioSpecificConfig, the first 10 bytes of the AC-3 syncframe or the E-AC-3
+`dec3` payload, priming 0),
 built from the pad's first frame. Other audio and video codecs, and LOAS AAC,
 fail configure. Metadata and subtitle streams stay clear. ffmpeg 8.1 decrypts
 the output through the playlist, though it resets the IV per PES rather than per
 audio frame and leaves the emulation-prevention bytes out after decrypting a NAL,
 so a NAL whose clear bytes hold an escaped `00 00 01` or `00 00 02` decodes wrong
-there. A spec decryptor gets the clear H.264, AAC and AC-3 streams back byte for byte.
+there. It also resets the IV at each E-AC-3 syncframe of fewer than six blocks,
+and leaves the last E-AC-3 PES of a playlist encrypted. A spec decryptor gets the clear H.264, AAC, AC-3 and E-AC-3 streams back byte for byte.
 
 For fMP4 and CMAF, SAMPLE-AES maps to the `cbcs` Common Encryption scheme
 (ISO/IEC 23001-7), handled inside `fmp4demux`. The init segment's `encv`, `sinf`

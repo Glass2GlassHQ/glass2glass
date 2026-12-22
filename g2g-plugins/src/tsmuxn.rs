@@ -1000,7 +1000,7 @@ impl TsMux {
             None if media => {
                 g2g_error!(
                     Target::category(muxer),
-                    "SAMPLE-AES encrypts H.264, AAC and AC-3 only"
+                    "SAMPLE-AES encrypts H.264, AAC, AC-3 and E-AC-3 only"
                 );
                 return Err(G2gError::CapsMismatch);
             }
@@ -1042,6 +1042,10 @@ impl TsMux {
                 .get(..AC3_SETUP_DATA_LEN)
                 .ok_or(G2gError::CapsMismatch)?
                 .to_vec(),
+            // the dec3 box payload
+            SampleAesCodec::Eac3 => {
+                crate::audioframe::eac3_specific_box(frame).ok_or(G2gError::CapsMismatch)?
+            }
         };
         if let Some(mux) = self.mux.as_mut() {
             mux.set_stream_sample_aes(input, &setup_data)?;
