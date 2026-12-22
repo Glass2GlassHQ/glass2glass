@@ -35,19 +35,10 @@ use g2g_plugins::textencoding::hex_encode;
 
 use dash_fixture::work_dir;
 use hls_ts_fixture::{changing_segments, clear_segments, serve_playlist, ts_bytes};
-use launch::{launch, registry, try_launch, try_launch_sinks};
+use launch::{
+    file_uri, launch, launch_path, registry, try_launch, try_launch_sinks, APPSINK_SPACER,
+};
 use sample_aes_fixture::{IV, KEY};
-
-// decodebin builds the element after it once to read its caps, which uses up an appsink's channel registration
-const APPSINK_SPACER: &str = "identity";
-
-fn launch_path(path: &Path) -> String {
-    path.to_string_lossy().replace('\\', "/")
-}
-
-fn file_uri(path: &Path) -> String {
-    format!("file:///{}", launch_path(path).trim_start_matches('/'))
-}
 
 fn keys() -> String {
     format!(

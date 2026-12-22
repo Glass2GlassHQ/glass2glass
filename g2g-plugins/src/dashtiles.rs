@@ -179,15 +179,11 @@ impl<'a> Selection<'a> {
     // a tile set costs its base and the tiles it fetches, whose visible ones play at one step of their quality ladders
     pub(crate) fn of(
         period: &'a Period,
+        set: &'a AdaptationSet,
         max_bandwidth: Option<u64>,
         view: TileView,
     ) -> Option<Self> {
-        let selected = period.select(max_bandwidth)?;
-        let set = period.adaptation_sets.iter().find(|set| {
-            set.representations
-                .iter()
-                .any(|representation| core::ptr::eq(representation, selected))
-        })?;
+        let selected = set.select(max_bandwidth)?;
         let tile_sets: Vec<Self> = set
             .representations
             .iter()
@@ -522,7 +518,9 @@ mod tests {
                 visible,
                 skip_hidden,
             };
-            let SelectionId(ids) = Selection::of(&mpd.periods[0], max_bandwidth, view)
+            let period = &mpd.periods[0];
+            let base = period.adaptation_set(None).unwrap();
+            let SelectionId(ids) = Selection::of(period, base, max_bandwidth, view)
                 .unwrap()
                 .id();
             ids

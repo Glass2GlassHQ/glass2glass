@@ -283,9 +283,13 @@ libraries installed.
   element after `decodebin` once to read its caps, and that copy takes the channel.
 - `Mp4Src` (`uridecodebin uri=file://`) fails on a fragmented file whose first
   fragment is audio, since `parse_fragments` takes the first `moof`'s track.
-- `dashsrc` plays one AdaptationSet, so `playbin` on an MPD with separate audio has
-  no sound: play the audio AdaptationSet too.
-- `decodebin` after `dashsrc` with MPEG-TS segments plugs `fmp4demux`: plug `tsdemux`.
+- `uridecodebin name=d d.video_0 ! ... d.audio_0 ! ...` on an MPD or an HLS playlist
+  with separate audio: a fan-out has one source, so only the video stream has a port.
+- `dashsrc content-type=audio ! decodebin`: the hook that lists an MPD's streams reads
+  the video AdaptationSet, whatever `content-type` says.
+- `playbin` on an MPD: choose the audio AdaptationSet by language.
+- `playbin` on an HLS playlist with separate audio: one time origin for the two
+  sources, as the two `dashsrc` of an MPD have.
 - `dashsrc` H.265 tile sets: `dashin`'s `tile_mode` patterns.
 - Properties that can change while a source runs (`SourceLoop::running_properties`)
   in the other sources, only `dashsrc` has one.

@@ -76,8 +76,16 @@ pub(crate) fn audio_access_units(count: usize) -> Vec<(Vec<u8>, FrameTiming)> {
 }
 
 pub(crate) async fn feed(sink: &mut DashSink, inputs: &[Vec<(Vec<u8>, FrameTiming)>]) {
+    feed_segments(sink, ByteStreamEncoding::IsoBmff, inputs).await;
+}
+
+pub(crate) async fn feed_segments(
+    sink: &mut DashSink,
+    encoding: ByteStreamEncoding,
+    inputs: &[Vec<(Vec<u8>, FrameTiming)>],
+) {
     for (input, frames) in inputs.iter().enumerate() {
-        sink.configure_pipeline(input, &bytestream(ByteStreamEncoding::IsoBmff))
+        sink.configure_pipeline(input, &bytestream(encoding))
             .unwrap();
         for (bytes, timing) in frames {
             sink.process(input, frame(bytes.clone(), *timing), &mut NullSink)

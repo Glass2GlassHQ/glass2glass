@@ -6,6 +6,7 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M2902: `playbin` plays an MPD's separate audio, `dashsrc content-type` picks an AdaptationSet, and `decodebin` after `dashsrc` reads MPEG-TS segments.
 - M2901: `d.audio_0` of a `tsdemux` or `flvdemux` behind a network source carries that stream, whatever its codec, when its consumer takes any caps.
 - M2899: `decodebin` after `dashsrc`, `uridecodebin` and `playbin` play an MPD's tile set, and `fmp4demux` joins one.
 - M2898: `dashsrc` fetches hidden H.265 tiles at their lowest quality.

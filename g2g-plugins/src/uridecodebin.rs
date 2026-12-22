@@ -31,6 +31,9 @@ use g2g_core::runtime::{DynMultiOutputElement, PadKind, PadRequest};
 use g2g_core::runtime::{DynSourceLoop, Uri, UriError, UriSource, UriSourceFactory};
 use g2g_core::Caps;
 
+#[cfg(feature = "dash")]
+use crate::dashsrc::FirstMedia;
+
 #[cfg(feature = "std")]
 #[path = "playbin_tracks.rs"]
 mod tracks;
@@ -2651,8 +2654,12 @@ pub fn ts_primary_stream(location: &str, caps: &Caps) -> Option<ContainerStreams
     ) {
         return None;
     }
-    let prefix = read_prefix(location)?;
-    let mut probed = crate::tsdemux::probe_streams(&mut ts_demuxer_from_prefix(&prefix));
+    ts_streams(&read_prefix(location)?)
+}
+
+#[cfg(feature = "std")]
+fn ts_streams(prefix: &[u8]) -> Option<ContainerStreams> {
+    let mut probed = crate::tsdemux::probe_streams(&mut ts_demuxer_from_prefix(prefix));
     if probed.forwardable.is_empty() && probed.unsupported.is_empty() {
         return None;
     }
@@ -3409,6 +3416,29 @@ pub fn build_hls_fmp4_fanout(
     .map(Some)
 }
 
+// one graph with a source and a demuxer for each fan-out, None without any
+#[cfg(any(feature = "hls", feature = "dash"))]
+fn merge_av_fanouts(
+    reg: &Registry,
+    sinks: &PlaybinSinks<'_>,
+    fanouts: impl IntoIterator<Item = UriFanout>,
+) -> Result<Option<Graph<GraphNode>>, ParseError> {
+    let mut merged: Option<Graph<GraphNode>> = None;
+    for UriFanout { head, ports } in fanouts {
+        let UriFanoutHead::Demux { source, demux, .. } = head else {
+            continue;
+        };
+        let graph = build_av_fanout(reg, sinks, source, demux, &ports)?;
+        match &mut merged {
+            Some(merged) => {
+                merged.merge(graph);
+            }
+            None => merged = Some(graph),
+        }
+    }
+    Ok(merged)
+}
+
 /// Assemble a *multi-source* HLS fan-out for a variant with a separate audio
 /// rendition: the video rides the variant's own (video-only) TS segments
 /// while the audio is a distinct `#EXT-X-MEDIA` rendition playlist, so two
@@ -3433,30 +3463,29 @@ pub fn build_hls_separate_fanout(
     let Some(vts) = hls_ts_stream(video) else {
         return Ok(None);
     };
-    let mut graph = build_av_fanout(
-        reg,
-        sinks,
-        Box::new(crate::hlssrc::HlsSrc::new(master_url)),
-        Box::new(TsDemuxN::new(Vec::from([vts]))),
-        &[uncropped_port(video.caps.clone(), true)],
-    )?;
-    // The separate audio rendition playlist, its own source -> demux -> audio
-    // branch (decode -> convert -> resample -> sink), merged into the graph.
     let audio_caps = Caps::Audio {
         format: AudioFormat::Aac,
         channels: 0,
         sample_rate: 0,
         channel_layout: g2g_core::ChannelLayout::UNSPECIFIED,
     };
-    let audio_graph = build_av_fanout(
+    let rendition = |url: &str, stream: TsStream, port: UriFanoutPort| {
+        let url = url.to_string();
+        byte_fanout(
+            move || Box::new(crate::hlssrc::HlsSrc::new(&url)),
+            ByteStreamEncoding::MpegTs,
+            Box::new(TsDemuxN::new(Vec::from([stream]))),
+            &[port],
+        )
+    };
+    merge_av_fanouts(
         reg,
         sinks,
-        Box::new(crate::hlssrc::HlsSrc::new(audio_url)),
-        Box::new(TsDemuxN::new(Vec::from([TsStream::Aac]))),
-        &[uncropped_port(audio_caps, false)],
-    )?;
-    graph.merge(audio_graph);
-    Ok(Some(graph))
+        [
+            rendition(master_url, vts, uncropped_port(video.caps.clone(), true)),
+            rendition(audio_url, TsStream::Aac, uncropped_port(audio_caps, false)),
+        ],
+    )
 }
 
 /// The `playbin uri=X` auto-fan-out hook for HLS (TS and fMP4): probe a
@@ -3901,6 +3930,18 @@ impl HlsPlaylists {
 /// stream. Network-free assembly.
 #[cfg(feature = "hls")]
 pub fn hls_ts_uri_fanout(source_url: &str, first_segment: &[u8]) -> Option<UriFanout> {
+    let url = source_url.to_string();
+    ts_segment_fanout(first_segment, move || {
+        Box::new(crate::hlssrc::HlsSrc::new(&url))
+    })
+}
+
+// None when the segment has no stream a branch can take
+#[cfg(any(feature = "hls", feature = "dash"))]
+fn ts_segment_fanout(
+    first_segment: &[u8],
+    make_source: impl Fn() -> Box<dyn DynSourceLoop> + Send + 'static,
+) -> Option<UriFanout> {
     let infos = crate::tsdemux::forwardable_streams(&mut ts_demuxer_from_prefix(first_segment));
     if infos.is_empty() {
         return None;
@@ -3909,9 +3950,8 @@ pub fn hls_ts_uri_fanout(source_url: &str, first_segment: &[u8]) -> Option<UriFa
         .iter()
         .map(|info| uncropped_port(info.caps.clone(), info.video))
         .collect();
-    let url = source_url.to_string();
     Some(byte_fanout(
-        move || Box::new(crate::hlssrc::HlsSrc::new(&url)),
+        make_source,
         ByteStreamEncoding::MpegTs,
         Box::new(crate::tsdemux::TsDemuxN::from_stream_infos(&infos)),
         &ports,
@@ -3958,46 +3998,76 @@ fn init_segment_fanout(
 }
 
 #[cfg(feature = "dash")]
-fn dash_init_segment(uri: &str) -> Option<Vec<u8>> {
-    if !names_mpd(&Uri::parse(uri)?) {
-        return None;
+fn dash_first_media(uri: &str) -> Vec<FirstMedia> {
+    if !Uri::parse(uri).is_some_and(|parsed| names_mpd(&parsed)) {
+        return Vec::new();
     }
-    block_on_own_thread(|| crate::dashsrc::first_init_segment(uri))
-        .ok()?
-        .ok()?
+    block_on_own_thread(|| crate::dashsrc::first_media(uri))
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or_default()
 }
 
 // None also for an encrypted stream, whose keys can come from the license server the MPD names during the run
 #[cfg(feature = "dash")]
 pub fn dash_streams(uri: &str) -> Option<ContainerStreams> {
-    movie_streams(uri, &dash_init_segment(uri)?)
-        .filter(|listed| listed.streams.iter().all(|stream| !stream.encrypted))
+    let media = dash_first_media(uri).into_iter().next()?;
+    match media.encoding {
+        ByteStreamEncoding::MpegTs => ts_streams(&media.bytes),
+        _ => movie_streams(uri, &media.bytes),
+    }
+    .filter(|listed| listed.streams.iter().all(|stream| !stream.encrypted))
+}
+
+#[cfg(feature = "dash")]
+fn dash_media_fanout(
+    uri: &str,
+    media: &FirstMedia,
+    make_source: impl Fn() -> Box<dyn DynSourceLoop> + Send + 'static,
+) -> Option<UriFanout> {
+    match media.encoding {
+        ByteStreamEncoding::MpegTs => ts_segment_fanout(&media.bytes, make_source),
+        _ => init_segment_fanout(uri, &media.bytes, make_source),
+    }
 }
 
 #[cfg(feature = "dash")]
 pub fn dash_uri_fanout(_reg: &Registry, uri: &str) -> Result<Option<UriFanout>, ParseError> {
-    Ok(dash_init_segment(uri).and_then(|init| {
-        let url = uri.to_string();
-        init_segment_fanout(uri, &init, move || {
+    let url = uri.to_string();
+    Ok(dash_first_media(uri).first().and_then(|media| {
+        dash_media_fanout(uri, media, move || {
             Box::new(crate::dashsrc::DashSrc::new(&*url))
         })
     }))
 }
 
+// a separate audio AdaptationSet plays from a second source
 #[cfg(feature = "dash")]
 pub fn dash_playbin(
     reg: &Registry,
     sinks: &PlaybinSinks<'_>,
     uri: &str,
 ) -> Result<Option<Graph<GraphNode>>, ParseError> {
-    let Some(UriFanout {
-        head: UriFanoutHead::Demux { source, demux, .. },
-        ports,
-    }) = dash_uri_fanout(reg, uri)?
-    else {
-        return Ok(None);
-    };
-    build_av_fanout(reg, sinks, source, demux, &ports).map(Some)
+    let origin = crate::adaptiveseek::SharedOrigin::default();
+    let mut fanouts: Vec<UriFanout> = Vec::new();
+    for media in dash_first_media(uri) {
+        let has_audio = fanouts
+            .iter()
+            .flat_map(|fanout| &fanout.ports)
+            .any(|port| port.stream_type == StreamType::Audio);
+        if has_audio {
+            break;
+        }
+        let (url, content, origin) = (uri.to_string(), media.content, origin.clone());
+        fanouts.extend(dash_media_fanout(uri, &media, move || {
+            let source = crate::dashsrc::DashSrc::new(&*url).with_shared_origin(origin.clone());
+            Box::new(match content {
+                Some(content) => source.with_content(content),
+                None => source,
+            })
+        }));
+    }
+    merge_av_fanouts(reg, sinks, fanouts)
 }
 
 #[cfg(feature = "hls")]

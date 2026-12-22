@@ -27,6 +27,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use g2g_core::time::ticks_to_ns;
+use g2g_core::StreamType;
 use roxmltree::{Document, ExpandedName, Node};
 
 use crate::bereader::{take_be_u16, take_be_u32, take_be_u64};
@@ -91,13 +92,18 @@ impl Representation {
 }
 
 impl AdaptationSet {
-    fn is_video(&self) -> bool {
-        self.content_type.as_deref() == Some("video")
+    pub(crate) fn select(&self, max_bandwidth: Option<u64>) -> Option<&Representation> {
+        select_by_bandwidth(&self.representations, |r| r.bandwidth, max_bandwidth)
+    }
+
+    fn carries(&self, content: StreamType) -> bool {
+        self.content_type.as_deref() == Some(content.name())
             || self.representations.iter().any(|representation| {
                 representation
                     .mime_type
                     .as_deref()
-                    .is_some_and(|mime_type| mime_type.starts_with("video/"))
+                    .and_then(|mime_type| mime_type.split_once('/'))
+                    .is_some_and(|(kind, _)| kind == content.name())
             })
     }
 }
@@ -1044,12 +1050,18 @@ impl Period {
     /// (the overall highest when `None`, the lowest when nothing fits), from the
     /// video AdaptationSet, or the first one when there is no video.
     pub fn select(&self, max_bandwidth: Option<u64>) -> Option<&Representation> {
-        let set = self
-            .adaptation_sets
-            .iter()
-            .find(|set| set.is_video())
-            .or_else(|| self.adaptation_sets.first())?;
-        select_by_bandwidth(&set.representations, |r| r.bandwidth, max_bandwidth)
+        self.adaptation_set(None)?.select(max_bandwidth)
+    }
+
+    // the first set of `content`, or the video, else the first set, for `None`
+    pub(crate) fn adaptation_set(&self, content: Option<StreamType>) -> Option<&AdaptationSet> {
+        let mut sets = self.adaptation_sets.iter();
+        match content {
+            Some(content) => sets.find(|set| set.carries(content)),
+            None => sets
+                .find(|set| set.carries(StreamType::Video))
+                .or_else(|| self.adaptation_sets.first()),
+        }
     }
 }
 

@@ -75,11 +75,13 @@ use g2g_core::time::ticks_to_ns;
 use g2g_core::{
     g2g_debug, g2g_error, g2g_warn, BusHandle, ByteStreamEncoding, Caps, CapsConstraint, CapsSet,
     ConfigureOutcome, ElementMetadata, G2gError, OutputSink, PipelinePacket, PropError, PropKind,
-    PropValue, PropertySpec, RunningProperties, Seek,
+    PropValue, PropertySpec, RunningProperties, Seek, StreamType,
 };
 
 use crate::abr::BandwidthEstimator;
-use crate::adaptiveseek::{unless_seek, FinishedOrSeek, LiveWindow};
+use crate::adaptiveseek::{
+    unless_seek, AdaptiveTimeline, FinishedOrSeek, LiveWindow, SharedOrigin,
+};
 use crate::cenc::{new_key_handle, CencKeyHandle};
 use crate::clearkey::fetch_licenses;
 use crate::dashclock::{local_now_unix, RequestSpan, ServerClock};
@@ -96,8 +98,8 @@ use crate::fmp4segment::{earliest_media_ns, first_track_timeline, TrackTimeline}
 use crate::httperror::http_err;
 use crate::httpsrc::{cookie_jar, validate_cookies, COOKIES_PROPERTY};
 use crate::mpd::{
-    live_start_offset, parse, parse_sidx, ByteRange, LiveEdge, Mpd, Period, Representation,
-    ResolvedSegment,
+    live_start_offset, parse, parse_sidx, AdaptationSet, ByteRange, LiveEdge, Mpd, Period,
+    Representation, ResolvedSegment,
 };
 
 /// Fallback distance behind the live edge when the MPD suggests none, in ms.
@@ -146,28 +148,75 @@ fn period_base_url(manifest_url: &str, mpd: &Mpd, period: &Period) -> String {
     }
 }
 
-// the init segment a DashSrc without properties sends first, None when it plays MPEG-TS or a file with no init segment
-pub(crate) async fn first_init_segment(manifest_url: &str) -> Result<Option<Vec<u8>>, G2gError> {
+// what a DashSrc sends first: the init segment, or the first segment of an MPEG-TS Representation
+#[derive(Debug)]
+pub(crate) struct FirstMedia {
+    // the DashSrc content that plays it
+    pub(crate) content: Option<StreamType>,
+    pub(crate) encoding: ByteStreamEncoding,
+    pub(crate) bytes: Vec<u8>,
+}
+
+// the AdaptationSet a DashSrc plays by default, then the audio one when that is another, without those that have no init segment
+pub(crate) async fn first_media(manifest_url: &str) -> Result<Vec<FirstMedia>, G2gError> {
     let client = reqwest::Client::new();
     let (mpd, _) = fetch_manifest(&client, manifest_url).await?;
-    let first = mpd
-        .periods
-        .iter()
-        .find_map(|period| Some((period, period.select(None)?)));
-    let Some((period, representation)) = first else {
-        return Ok(None);
-    };
-    let init = representation
-        .init()
-        .filter(|_| !representation.is_mpeg_ts());
-    let Some((init_url, init_range)) = init else {
-        return Ok(None);
-    };
-    let base = representation_base(&period_base_url(manifest_url, &mpd, period), representation);
-    let url = seg_url(&base, &init_url);
-    fetch_segment(&client, &url, init_range, FetchRetry::BUDGETED)
-        .await
-        .map(Some)
+    let mut media: Vec<FirstMedia> = Vec::new();
+    let mut default_set: Option<&AdaptationSet> = None;
+    for content in [None, Some(StreamType::Audio)] {
+        let first = mpd.periods.iter().enumerate().find_map(|(index, period)| {
+            let set = period.adaptation_set(content)?;
+            Some((index, set, set.select(None)?))
+        });
+        let Some((index, set, representation)) = first else {
+            continue;
+        };
+        if default_set.is_some_and(|default_set| core::ptr::eq(default_set, set)) {
+            continue;
+        }
+        default_set.get_or_insert(set);
+        let period = &mpd.periods[index];
+        let base =
+            representation_base(&period_base_url(manifest_url, &mpd, period), representation);
+        let encoding = container_of(representation);
+        let first_file = match encoding {
+            ByteStreamEncoding::MpegTs => {
+                let span_secs = period_span_secs(&mpd, index);
+                let edge = mpd.live_edge(period, 0.0);
+                let (segments, ..) = load_rep(
+                    &client,
+                    &base,
+                    representation,
+                    span_secs,
+                    edge.as_ref(),
+                    local_now_unix(),
+                )
+                .await?;
+                // the oldest segment of a live window can be gone by the time it is requested
+                let segment = match mpd.dynamic {
+                    true => segments.last(),
+                    false => segments.first(),
+                };
+                segment.map(|segment| (segment.url.clone(), segment.byte_range))
+            }
+            _ => representation.init(),
+        };
+        let Some((url, range)) = first_file else {
+            continue;
+        };
+        let bytes =
+            fetch_segment(&client, &seg_url(&base, &url), range, FetchRetry::BUDGETED).await?;
+        media.push(FirstMedia {
+            content,
+            encoding,
+            bytes,
+        });
+    }
+    Ok(media)
+}
+
+fn period_start_ns(period: &Period) -> u64 {
+    (period.start_secs * 1_000_000_000.0) as u64
 }
 
 /// Convert a time in `timescale` units to nanoseconds.
@@ -374,6 +423,9 @@ pub struct DashSrc {
     low_latency: bool,
     visible_region: VisibleRegionController,
     skip_hidden_tiles: bool,
+    // None plays the video, or the first AdaptationSet without video
+    content: Option<StreamType>,
+    shared_origin: Option<SharedOrigin>,
     cookies: String,
     bus: Option<BusHandle>,
     // without a store no license is requested
@@ -397,6 +449,8 @@ impl DashSrc {
             low_latency: false,
             visible_region: VisibleRegionController::default(),
             skip_hidden_tiles: false,
+            content: None,
+            shared_origin: None,
             cookies: String::new(),
             bus: None,
             content_keys: None,
@@ -431,6 +485,19 @@ impl DashSrc {
     // leaves the hidden tiles of an H.265 tile set grey instead of fetching their lowest quality
     pub fn without_hidden_tiles(mut self) -> Self {
         self.skip_hidden_tiles = true;
+        self
+    }
+
+    /// Play the first AdaptationSet of `content`, for a second source beside
+    /// the one playing the video.
+    pub fn with_content(mut self, content: StreamType) -> Self {
+        self.content = Some(content);
+        self
+    }
+
+    // every source on one origin keeps the presentation's offsets between its AdaptationSets
+    pub(crate) fn with_shared_origin(mut self, origin: SharedOrigin) -> Self {
+        self.shared_origin = Some(origin);
         self
     }
 
@@ -628,7 +695,11 @@ impl DashSrc {
         self.container = mpd
             .periods
             .iter()
-            .find_map(|period| period.select(self.bandwidth_cap()))
+            .find_map(|period| {
+                period
+                    .adaptation_set(self.content)?
+                    .select(self.bandwidth_cap())
+            })
             .map(container_of);
         self.probed = Some((mpd, manifest_request));
         Ok(())
@@ -745,15 +816,18 @@ impl SourceLoop for DashSrc {
             let mut init_header: Option<crate::fmp4::Header> = None;
             let mut init_timeline: Option<TrackTimeline> = None;
             let mut init_tracks: Vec<crate::fmp4::TrackHeader> = Vec::new();
-            let mut timeline = crate::adaptiveseek::AdaptiveTimeline::default();
+            let mut timeline = AdaptiveTimeline::new(self.shared_origin.clone());
             if mpd.dynamic {
                 period_idx =
                     mpd.live_period_index(clock.now_unix(), self.presentation_delay_secs(&mpd));
+            } else if let (Some(origin), Some(first)) = (&self.shared_origin, mpd.periods.first()) {
+                // a track that starts late in the first Period keeps its distance from the others
+                origin.get_or_init(|| period_start_ns(first));
             }
             let mut manifest_loaded = tokio::time::Instant::now();
             'manifest: loop {
                 let period = &mpd.periods[period_idx];
-                let period_start_ns = (period.start_secs * 1_000_000_000.0) as u64;
+                let period_start_ns = period_start_ns(period);
                 let period_base = period_base_url(&self.url, &mpd, period);
                 let delay_secs = self.presentation_delay_secs(&mpd);
                 let edge = mpd.live_edge(period, delay_secs);
@@ -761,7 +835,16 @@ impl SourceLoop for DashSrc {
                 // an explicit `SegmentList`, or a `sidx`-indexed `SegmentBase` all
                 // resolve to one ordered segment list (see `load_rep`). Pick the
                 // Representation fitting the current estimate (or the user cap).
-                let selection = Selection::of(period, sel_cap(&estimator), self.tile_view())
+                let Some(set) = period.adaptation_set(self.content) else {
+                    if period_idx + 1 < mpd.periods.len() {
+                        // an ad Period can lack the audio or the video of the others
+                        period_idx += 1;
+                        boundary_pending = true;
+                        continue 'manifest;
+                    }
+                    return Err(G2gError::CapsMismatch);
+                };
+                let selection = Selection::of(period, set, sel_cap(&estimator), self.tile_view())
                     .ok_or(G2gError::CapsMismatch)?;
                 let mut rep = selection.representation;
                 let mpeg_ts = rep.is_mpeg_ts();
@@ -1051,9 +1134,12 @@ impl SourceLoop for DashSrc {
                         if self.abr {
                             if let Some((len, elapsed)) = measured {
                                 estimator.sample(len, elapsed);
-                                if let Some(selection) =
-                                    Selection::of(period, sel_cap(&estimator), self.tile_view())
-                                {
+                                if let Some(selection) = Selection::of(
+                                    period,
+                                    set,
+                                    sel_cap(&estimator),
+                                    self.tile_view(),
+                                ) {
                                     let best = selection.representation;
                                     let selection_id = Some(selection.id());
                                     if playing != selection_id {
@@ -1251,6 +1337,15 @@ impl SourceLoop for DashSrc {
                 self.cookies = String::from(cookies);
                 Ok(())
             }
+            CONTENT_TYPE => {
+                self.content = match value.as_str().ok_or(PropError::Type)? {
+                    "auto" => None,
+                    "video" => Some(StreamType::Video),
+                    "audio" => Some(StreamType::Audio),
+                    _ => return Err(PropError::Value),
+                };
+                Ok(())
+            }
             _ => self.visible_region.set_property(name, value),
         }
     }
@@ -1266,6 +1361,9 @@ impl SourceLoop for DashSrc {
             "low-latency" => Some(PropValue::Bool(self.low_latency)),
             "skip-hidden-tiles" => Some(PropValue::Bool(self.skip_hidden_tiles)),
             "cookies" => Some(PropValue::Str(self.cookies.clone())),
+            CONTENT_TYPE => Some(PropValue::Str(String::from(
+                self.content.map_or("auto", StreamType::name),
+            ))),
             _ => self.visible_region.get_property(name),
         }
     }
@@ -1275,7 +1373,15 @@ impl SourceLoop for DashSrc {
     }
 }
 
+const CONTENT_TYPE: &str = "content-type";
+
 static DASHSRC_PROPS: &[PropertySpec] = &[
+    PropertySpec::new(
+        CONTENT_TYPE,
+        PropKind::Str,
+        "which AdaptationSet to play: video, audio, or auto for the video and else the first one",
+    )
+    .with_default("auto"),
     PropertySpec::new("location", PropKind::Str, "MPD manifest URL (.mpd)"),
     PropertySpec::new(
         "max-bandwidth",

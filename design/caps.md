@@ -1086,12 +1086,14 @@ as before.
   container caps alone ends at the demuxer with no decoder. A manifest URI has no
   file to list, so `Registry::register_manifest_source` names the source element
   that reads it and a hook that lists the streams behind it. `dash_streams` fetches
-  the MPD and the init segment of the Representation `dashsrc` picks, and
-  `dashsrc location=X ! decodebin` and `uridecodebin uri=X` then plug `qtdemux` with
-  that track, an H.265 tile set included. It declines MPEG-TS segments and an
-  encrypted track, whose keys can come from the MPD's license server during the
+  the MPD and the init segment of the Representation `dashsrc` picks, or its first
+  segment when that is MPEG-TS, and `dashsrc location=X ! decodebin` and
+  `uridecodebin uri=X` then plug `qtdemux` or `tsdemux` with that track, an H.265
+  tile set included. It declines an encrypted track, whose keys can come from the MPD's license server during the
   run, and both then plug `fmp4demux`. `dash_playbin` and `dash_uri_fanout` build
-  the `playbin` and named-pad forms from the same init segment. When nothing
+  the `playbin` and named-pad forms from the same media. `playbin` plays a separate
+  audio AdaptationSet from a second `dashsrc`. The two share the presentation time at
+  running time 0, so a track that starts late keeps its distance. When nothing
   matches at the first byte, the sniff scans the header for an ADTS, AC-3,
   MPEG audio or MPEG-PS stream that starts later (a file cut mid-frame, or
   padded after its ID3v2 tag). An audio stream found there needs five frame

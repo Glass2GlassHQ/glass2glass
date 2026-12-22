@@ -4,14 +4,20 @@
 
 use core::future::Future;
 use core::task::Poll;
+use std::sync::{Arc, OnceLock};
 
 use g2g_core::log::{ClockTime, LogSource};
 use g2g_core::runtime::{SeekController, SeekRefusal};
 use g2g_core::{g2g_warn, stream_time_ns, Seek, SeekFlags, SeekType, Segment};
 
+// the presentation time at running time 0, from the first source that plays
+pub(crate) type SharedOrigin = Arc<OnceLock<u64>>;
+
 // the Segments an adaptive source sends ahead of its media, so running time follows presentation time
 #[derive(Debug, Default)]
 pub(crate) struct AdaptiveTimeline {
+    // several sources playing one presentation open at the same presentation time
+    shared_origin: Option<SharedOrigin>,
     // a flushing seek taken, its Segment goes out with the first media fetched after it
     seek_to_open: Option<Seek>,
     // the presentation time at running time 0, set by the first media out and by a seek
@@ -19,6 +25,13 @@ pub(crate) struct AdaptiveTimeline {
 }
 
 impl AdaptiveTimeline {
+    pub(crate) fn new(shared_origin: Option<SharedOrigin>) -> Self {
+        Self {
+            shared_origin,
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn seek(&mut self, seek: Seek) {
         self.seek_to_open = Some(seek);
     }
@@ -43,20 +56,27 @@ impl AdaptiveTimeline {
                 media_start_ns,
             ));
         }
-        let Some(origin_ns) = self.origin_ns else {
-            // the demuxer opens the stream
-            self.origin_ns = Some(presentation_start_ns);
-            return None;
+        let origin_ns = match (self.origin_ns, &self.shared_origin) {
+            (Some(_), _) if !discontinuity => return None,
+            (Some(origin_ns), _) => origin_ns,
+            (None, None) => {
+                // the demuxer opens the stream
+                self.origin_ns = Some(presentation_start_ns);
+                return None;
+            }
+            (None, Some(shared_origin)) => *self
+                .origin_ns
+                .insert(*shared_origin.get_or_init(|| presentation_start_ns)),
         };
-        if !discontinuity {
-            return None;
-        }
         let media_start_ns = media_start_ns(source, presentation_start_ns, earliest_pts_ns());
+        // media ahead of the origin is decoded and not presented
+        let position_ns = presentation_start_ns.max(origin_ns);
+        let start_ns = media_start_ns.saturating_add(position_ns - presentation_start_ns);
         Some(Segment {
-            base: presentation_start_ns.saturating_sub(origin_ns),
-            start: media_start_ns,
-            position: media_start_ns,
-            time: stream_time_ns(presentation_start_ns),
+            base: position_ns - origin_ns,
+            start: start_ns,
+            position: start_ns,
+            time: stream_time_ns(position_ns),
             ..Segment::new()
         })
     }

@@ -48,6 +48,14 @@ async fn collect(pull: AppSinkPull) -> Vec<Vec<u8>> {
     packets
 }
 
+pub(crate) async fn try_run(registry: &Registry, line: &str) -> Result<(), String> {
+    let graph = parse_launch(registry, line).map_err(|e| format!("{line}: {e}"))?;
+    run_graph(graph, &ZeroClock, LINK_CAPACITY)
+        .await
+        .map(|_| ())
+        .map_err(|e| format!("{line}: {e:?}"))
+}
+
 // runs `line` with an `appsink` for each `{sink}` in it, and gives what each one received
 pub(crate) async fn try_launch_sinks(line: &str) -> Result<Vec<Vec<Vec<u8>>>, String> {
     static NEXT_CHANNEL: AtomicUsize = AtomicUsize::new(0);
@@ -58,14 +66,7 @@ pub(crate) async fn try_launch_sinks(line: &str) -> Result<Vec<Vec<Vec<u8>>>, St
         collectors.push(tokio::spawn(collect(register_appsink_pull(&channel))));
         line = line.replacen("{sink}", &format!("appsink channel={channel}"), 1);
     }
-    let graph = parse_launch(&registry(), &line).map_err(|e| format!("{line}: {e}"));
-    let run = match graph {
-        Ok(graph) => run_graph(graph, &ZeroClock, LINK_CAPACITY)
-            .await
-            .map_err(|e| format!("{line}: {e:?}")),
-        Err(error) => Err(error),
-    };
-    if let Err(error) = run {
+    if let Err(error) = try_run(&registry(), &line).await {
         for collector in collectors {
             collector.abort();
         }
@@ -84,15 +85,27 @@ pub(crate) async fn try_launch(source: &str) -> Result<Vec<Vec<u8>>, String> {
     Ok(received.remove(0))
 }
 
+// decodebin builds the element after it once to read its caps, which uses up an appsink's channel registration
+pub(crate) const APPSINK_SPACER: &str = "identity";
+
+pub(crate) fn launch_path(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
+
+pub(crate) fn file_uri(path: &Path) -> String {
+    format!("file:///{}", launch_path(path).trim_start_matches('/'))
+}
+
 pub(crate) async fn launch(source: &str) -> Vec<Vec<u8>> {
     try_launch(source).await.unwrap()
 }
 
 pub(crate) fn fixture(name: &str) -> String {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures")
-        .join(name);
-    path.to_string_lossy().replace('\\', "/")
+    launch_path(
+        &Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures")
+            .join(name),
+    )
 }
 
 // av_h264_aac.mp4 encrypted under KEY by GPAC with no senc in the stbl, from tools/gpac-cenc-progressive-fixtures.sh
