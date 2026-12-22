@@ -181,6 +181,46 @@ pub const STREAM_TYPE_METADATA_PES: u8 = 0x15;
 pub const STREAM_TYPE_MPEGH_MHAS: u8 = 0x2D;
 // SCTE 35 splice information, carried as sections rather than PES
 pub const STREAM_TYPE_SCTE35: u8 = 0x86;
+// Apple's HLS SAMPLE-AES stream types, each the encrypted form of one clear type
+pub const STREAM_TYPE_SAMPLE_AES_H264: u8 = 0xDB;
+pub const STREAM_TYPE_SAMPLE_AES_AAC: u8 = 0xCF;
+pub const STREAM_TYPE_SAMPLE_AES_AC3: u8 = 0xC1;
+
+#[derive(Debug, Clone, Copy)]
+struct SampleAesCarriage {
+    clear: u8,
+    encrypted: u8,
+    private_data_indicator: [u8; 4],
+    // the audio_setup_information audio_type of an audio stream
+    audio_type: Option<[u8; 4]>,
+}
+
+// Apple "MPEG-2 Stream Encryption Format for HTTP Live Streaming" 2.3.2 and 3
+const SAMPLE_AES_CARRIAGES: [SampleAesCarriage; 3] = [
+    SampleAesCarriage {
+        clear: STREAM_TYPE_H264,
+        encrypted: STREAM_TYPE_SAMPLE_AES_H264,
+        private_data_indicator: *b"zavc",
+        audio_type: None,
+    },
+    SampleAesCarriage {
+        clear: STREAM_TYPE_AAC,
+        encrypted: STREAM_TYPE_SAMPLE_AES_AAC,
+        private_data_indicator: *b"aacd",
+        audio_type: Some(*b"zaac"),
+    },
+    SampleAesCarriage {
+        clear: STREAM_TYPE_AC3,
+        encrypted: STREAM_TYPE_SAMPLE_AES_AC3,
+        private_data_indicator: *b"ac3d",
+        audio_type: Some(*b"zac3"),
+    },
+];
+const DESC_TAG_PRIVATE_DATA_INDICATOR: u8 = 0x0F;
+const AUDIO_SETUP_REGISTRATION_ID: &[u8; 4] = b"apad";
+// audio_type, priming, version and setup_data_length ahead of the setup_data
+const AUDIO_SETUP_HEADER_LEN: usize = 8;
+const AUDIO_SETUP_VERSION: u8 = 1;
 
 /// PMT ES-info for a synchronous-KLV (0x15) stream: a `metadata_descriptor`
 /// (tag 0x26) naming 'KLVA' as both the application format and the metadata
@@ -342,6 +382,8 @@ pub struct ElementaryStream {
     pub jpeg_xs: Option<JxsVideoDescriptor>,
     // a metadata-in-PES (0x15) stream whose metadata_descriptor or registration names 'ID3 '
     pub id3: bool,
+    // an HLS SAMPLE-AES stream, whose `stream_type` is the clear type its encrypted one stands for
+    pub sample_aes: bool,
 }
 
 /// One entry of a DVB `teletext_descriptor`: which teletext page a stream
@@ -1454,7 +1496,10 @@ impl TsDemuxer {
         self.programs[prog_idx].pmt_version = Some(version);
         self.programs[prog_idx].pcr_pid = Some((((body[8] & 0x1F) as u16) << 8) | body[9] as u16);
         while i + 5 <= body.len() {
-            let stream_type = body[i];
+            let sample_aes = SAMPLE_AES_CARRIAGES
+                .iter()
+                .find(|carriage| carriage.encrypted == body[i]);
+            let stream_type = sample_aes.map_or(body[i], |carriage| carriage.clear);
             let pid = (((body[i + 1] & 0x1F) as u16) << 8) | body[i + 2] as u16;
             let es_info_length = (((body[i + 3] & 0x0F) as usize) << 8) | body[i + 4] as usize;
             // Bounds-check the descriptor slice: a bogus es_info_length must not
@@ -1494,6 +1539,7 @@ impl TsDemuxer {
                     .filter(|_| stream_type == STREAM_TYPE_JPEG_XS)
                     .and_then(parse_jxs_video_descriptor),
                 id3,
+                sample_aes: sample_aes.is_some(),
             };
             let streams = &mut self.programs[prog_idx].streams;
             // a PID listed twice takes its last entry's type, as ffmpeg does
@@ -2854,6 +2900,43 @@ impl TsMuxer {
         }
     }
 
+    // the PMT goes out with the first access unit, so this only takes effect before it
+    pub fn set_stream_sample_aes(
+        &mut self,
+        index: usize,
+        audio_setup_data: &[u8],
+    ) -> Result<(), G2gError> {
+        let stream = &mut self.streams[index];
+        let carriage = SAMPLE_AES_CARRIAGES
+            .iter()
+            .find(|c| c.clear == stream.stream_type || c.encrypted == stream.stream_type)
+            .ok_or(G2gError::CapsMismatch)?;
+        let mut descriptors = Vec::from([
+            DESC_TAG_PRIVATE_DATA_INDICATOR,
+            carriage.private_data_indicator.len() as u8,
+        ]);
+        descriptors.extend_from_slice(&carriage.private_data_indicator);
+        if let Some(audio_type) = carriage.audio_type {
+            let setup_data_len =
+                u8::try_from(audio_setup_data.len()).map_err(|_| G2gError::CapsMismatch)?;
+            let registration_len = u8::try_from(
+                AUDIO_SETUP_REGISTRATION_ID.len() + AUDIO_SETUP_HEADER_LEN + audio_setup_data.len(),
+            )
+            .map_err(|_| G2gError::CapsMismatch)?;
+            descriptors.extend_from_slice(&[DESC_TAG_REGISTRATION, registration_len]);
+            descriptors.extend_from_slice(AUDIO_SETUP_REGISTRATION_ID);
+            descriptors.extend_from_slice(&audio_type);
+            // Apple's spec has non-Apple encoders write priming 0
+            let priming = [0, 0];
+            descriptors.extend_from_slice(&priming);
+            descriptors.extend_from_slice(&[AUDIO_SETUP_VERSION, setup_data_len]);
+            descriptors.extend_from_slice(audio_setup_data);
+        }
+        stream.stream_type = carriage.encrypted;
+        stream.replace_identity(&descriptors);
+        Ok(())
+    }
+
     /// Replace a private-PES stream's identifying descriptor. A bare 0x06 means
     /// nothing on its own, so this muxer writes the 'KLVA' registration by
     /// default; a stream that is teletext, DVB subtitles or AV1 instead says so
@@ -3478,6 +3561,7 @@ pub(crate) fn mux_stream_type_is_video(stream_type: u8) -> bool {
             | STREAM_TYPE_MPEG4P2
             | STREAM_TYPE_MPEG2_VIDEO
             | STREAM_TYPE_JPEG_XS
+            | STREAM_TYPE_SAMPLE_AES_H264
     )
 }
 
@@ -3945,6 +4029,7 @@ pub(crate) mod tests {
                 st2038: false,
                 jpeg_xs: None,
                 id3: false,
+                sample_aes: false,
             }]
         );
         assert_eq!(d.video_pid(), Some(es_pid));

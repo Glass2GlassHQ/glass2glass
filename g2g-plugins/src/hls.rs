@@ -18,7 +18,7 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use crate::textencoding::{hex_decode, hex_encode};
+use crate::textencoding::{hex_array, hex_encode};
 use core::fmt::Write as _;
 
 /// One variant stream in a master playlist.
@@ -666,7 +666,7 @@ fn parse_iv(value: &str) -> Option<[u8; 16]> {
     let hex = value
         .strip_prefix("0x")
         .or_else(|| value.strip_prefix("0X"))?;
-    hex_decode(hex)?.try_into().ok()
+    hex_array(hex)
 }
 
 /// Split a comma-separated `KEY=VALUE` attribute list, respecting double-quoted

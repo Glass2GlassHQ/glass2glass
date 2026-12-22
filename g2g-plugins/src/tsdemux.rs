@@ -1941,6 +1941,7 @@ mod tests {
             st2038: false,
             jpeg_xs: None,
             id3: false,
+            sample_aes: false,
         };
         let stream = es_to_stream(&es).expect("0x10 is forwarded");
         assert_eq!(stream.stream_type, StreamType::Video);
@@ -1969,6 +1970,7 @@ mod tests {
                 st2038: false,
                 jpeg_xs: None,
                 id3: false,
+                sample_aes: false,
             }),
             Some(TsStream::Mpeg4Part2)
         );

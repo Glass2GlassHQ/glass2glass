@@ -1876,6 +1876,9 @@ pub mod hlssrc;
 // HLS SAMPLE-AES per-sample decryptor (runs after the demuxer).
 #[cfg(feature = "hls")]
 pub mod sampleaesdecrypt;
+// HLS SAMPLE-AES sample encryption, shared by tsmux and sampleaesdecrypt.
+#[cfg(feature = "sample-aes")]
+mod sampleaes;
 
 // RTMP: the sans-IO protocol (always compiled) and the tokio TCP source (ingest)
 // + sink (egress).

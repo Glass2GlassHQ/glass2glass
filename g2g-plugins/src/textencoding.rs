@@ -47,7 +47,18 @@ pub fn uuid_bytes(text: &str) -> Option<[u8; 16]> {
         return None;
     }
     let hex: String = text.chars().filter(|&c| c != '-').collect();
-    hex_decode(&hex)?.try_into().ok()
+    hex_array(&hex)
+}
+
+pub fn hex_array<const N: usize>(text: &str) -> Option<[u8; N]> {
+    hex_decode(text)?.try_into().ok()
+}
+
+#[cfg(any(feature = "std", feature = "sample-aes"))]
+pub(crate) fn hex_bytes<const N: usize>(
+    value: &g2g_core::PropValue,
+) -> Result<[u8; N], g2g_core::PropError> {
+    hex_array(value.as_str().ok_or(g2g_core::PropError::Type)?).ok_or(g2g_core::PropError::Value)
 }
 
 pub fn hex_decode(text: &str) -> Option<Vec<u8>> {

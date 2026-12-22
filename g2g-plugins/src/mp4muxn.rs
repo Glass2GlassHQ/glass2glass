@@ -434,19 +434,9 @@ impl EncryptionSettings {
 fn rotation_key(pair: &str) -> Option<KeyWithId> {
     let (kid, key) = pair.split_once(':')?;
     Some(KeyWithId {
-        kid: hex_array(kid)?,
-        key: hex_array(key)?,
+        kid: crate::textencoding::hex_array(kid)?,
+        key: crate::textencoding::hex_array(key)?,
     })
-}
-
-#[cfg(feature = "mp4-cenc")]
-fn hex_array<const N: usize>(text: &str) -> Option<[u8; N]> {
-    crate::textencoding::hex_decode(text)?.try_into().ok()
-}
-
-#[cfg(feature = "mp4-cenc")]
-fn hex_bytes<const N: usize>(value: &PropValue) -> Result<[u8; N], PropError> {
-    hex_array(value.as_str().ok_or(PropError::Type)?).ok_or(PropError::Value)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -2075,12 +2065,12 @@ impl MultiInputElement for Mp4MuxN {
             }
             #[cfg(feature = "mp4-cenc")]
             "encryption-key" => {
-                self.encryption_settings.key = Some(hex_bytes(&value)?);
+                self.encryption_settings.key = Some(crate::textencoding::hex_bytes(&value)?);
                 Ok(())
             }
             #[cfg(feature = "mp4-cenc")]
             "encryption-kid" => {
-                self.encryption_settings.kid = Some(hex_bytes(&value)?);
+                self.encryption_settings.kid = Some(crate::textencoding::hex_bytes(&value)?);
                 Ok(())
             }
             #[cfg(feature = "mp4-cenc")]

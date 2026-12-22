@@ -71,6 +71,8 @@ use crate::mpegts::{
 };
 use crate::mux::{audio_track_params, push_muxed_bytes, refused_input};
 use crate::opusparse::{is_opus_config, parse_opus_head, OPUS_RATE_HZ};
+#[cfg(feature = "sample-aes")]
+use crate::sampleaes::SampleAesCodec;
 use g2g_core::log::{short_type_name, Target};
 
 /// The language a `subtitling_descriptor` declares when the stream's tags name
@@ -127,7 +129,7 @@ impl DvbSubDecl {
 // gst mpegtsmux's default, five minutes
 const DEFAULT_SCTE35_NULL_INTERVAL_90KHZ: u64 = 27_000_000;
 
-const PROPERTIES: [PropertySpec; 16] = [
+static PROPERTIES: &[PropertySpec] = &[
     PropertySpec::new(
         "pat-interval",
         PropKind::Uint,
@@ -226,6 +228,18 @@ const PROPERTIES: [PropertySpec; 16] = [
         "program number per input, comma separated in pad order (e.g. 1,1,2; default all in program 1)",
     )
     .with_default("1"),
+    #[cfg(feature = "sample-aes")]
+    PropertySpec::new(
+        "encryption-key",
+        PropKind::Str,
+        "HLS SAMPLE-AES content key, 32 hex digits: encrypts the H.264, AAC and AC-3 samples and marks their streams encrypted in the PMT (empty = clear)",
+    ),
+    #[cfg(feature = "sample-aes")]
+    PropertySpec::new(
+        "encryption-iv",
+        PropKind::Str,
+        "HLS SAMPLE-AES IV, 32 hex digits, the IV hlssink writes into #EXT-X-KEY",
+    ),
     LIVE_MUX_LATENCY_PROPERTY,
 ];
 
@@ -374,6 +388,34 @@ impl TsMuxSettings {
         Ok(())
     }
 }
+
+#[cfg(feature = "sample-aes")]
+#[derive(Default)]
+struct EncryptionSettings {
+    key: Option<[u8; 16]>,
+    iv: Option<[u8; 16]>,
+}
+
+#[cfg(feature = "sample-aes")]
+impl core::fmt::Debug for EncryptionSettings {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("EncryptionSettings")
+            .field("encrypting", &self.key.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(feature = "sample-aes")]
+#[derive(Debug)]
+struct SampleAesPad {
+    codec: SampleAesCodec,
+    // the PMT's audio_setup_information setup_data (empty for video), from the pad's first frame
+    setup_data: Option<Vec<u8>>,
+}
+
+// Apple's AC-3 audio setup is the syncinfo and the head of the bsi
+#[cfg(feature = "sample-aes")]
+const AC3_SETUP_DATA_LEN: usize = 10;
 
 // how an AAC pad's frames enter the multiplex, fixed by the pad's first frame
 #[derive(Debug, Clone, Default)]
@@ -652,6 +694,11 @@ pub struct TsMux {
     // per input, how an AAC pad's frames are multiplexed, `None` for any other pad
     aac: Vec<Option<AacCarriage>>,
     jpeg_xs: Vec<Option<JpegXsPad>>,
+    #[cfg(feature = "sample-aes")]
+    encryption: EncryptionSettings,
+    // per input, `None` for a pad left clear
+    #[cfg(feature = "sample-aes")]
+    sample_aes: Vec<Option<SampleAesPad>>,
 }
 
 impl TsMux {
@@ -681,6 +728,10 @@ impl TsMux {
             id3: alloc::vec![false; inputs],
             aac: alloc::vec![None; inputs],
             jpeg_xs: alloc::vec![None; inputs],
+            #[cfg(feature = "sample-aes")]
+            encryption: EncryptionSettings::default(),
+            #[cfg(feature = "sample-aes")]
+            sample_aes: (0..inputs).map(|_| None).collect(),
         }
     }
 
@@ -887,6 +938,13 @@ impl TsMux {
             if self.aac[i].as_ref().is_some_and(AacCarriage::is_loas) {
                 mux.set_stream_latm(i);
             }
+            #[cfg(feature = "sample-aes")]
+            if let Some(setup_data) = self.sample_aes[i]
+                .as_ref()
+                .and_then(|pad| pad.setup_data.as_deref())
+            {
+                mux.set_stream_sample_aes(i, setup_data)?;
+            }
             let effective = self.effective_tags(i);
             let language = language_from_tags(&effective);
             // A DVB subtitle stream's language rides its
@@ -908,6 +966,77 @@ impl TsMux {
         }
         self.mux = Some(mux);
         Ok(true)
+    }
+
+    #[cfg(feature = "sample-aes")]
+    fn configure_sample_aes(&mut self, input: usize, caps: &Caps) -> Result<(), G2gError> {
+        let muxer = short_type_name::<Self>();
+        match (self.encryption.key, self.encryption.iv) {
+            (None, None) => return Ok(()),
+            (Some(_), Some(_)) => {}
+            _ => {
+                // hlssink writes the IV into #EXT-X-KEY, so it is never drawn at random
+                g2g_error!(
+                    Target::category(muxer),
+                    "encryption-key and encryption-iv are set together"
+                );
+                return Err(G2gError::CapsMismatch);
+            }
+        }
+        let media = matches!(caps, Caps::CompressedVideo { .. } | Caps::Audio { .. });
+        let codec = match crate::sampleaes::sample_aes_codec(caps) {
+            Some(codec) => codec,
+            None if media => {
+                g2g_error!(
+                    Target::category(muxer),
+                    "SAMPLE-AES encrypts H.264, AAC and AC-3 only"
+                );
+                return Err(G2gError::CapsMismatch);
+            }
+            // Apple's spec leaves streams other than audio and video clear
+            None => return Ok(()),
+        };
+        if self.sample_aes[input].as_ref().map(|pad| pad.codec) != Some(codec) {
+            self.sample_aes[input] = Some(SampleAesPad {
+                codec,
+                setup_data: None,
+            });
+        }
+        Ok(())
+    }
+
+    // the PMT names an encrypted stream's audio setup, which comes from the stream's first frame
+    #[cfg(feature = "sample-aes")]
+    fn declare_sample_aes(&mut self, input: usize, frame: &[u8]) -> Result<(), G2gError> {
+        let muxer = short_type_name::<Self>();
+        let Some(pad) = self.sample_aes[input]
+            .as_mut()
+            .filter(|pad| pad.setup_data.is_none())
+        else {
+            return Ok(());
+        };
+        let setup_data = match pad.codec {
+            SampleAesCodec::H264 => Vec::new(),
+            SampleAesCodec::Aac => {
+                if self.aac[input].as_ref().is_some_and(AacCarriage::is_loas) {
+                    g2g_error!(
+                        Target::category(muxer),
+                        "SAMPLE-AES encrypts ADTS AAC only, not LOAS"
+                    );
+                    return Err(G2gError::CapsMismatch);
+                }
+                muxer_audio_specific_config(frame, muxer)?.ok_or(G2gError::CapsMismatch)?
+            }
+            SampleAesCodec::Ac3 => frame
+                .get(..AC3_SETUP_DATA_LEN)
+                .ok_or(G2gError::CapsMismatch)?
+                .to_vec(),
+        };
+        if let Some(mux) = self.mux.as_mut() {
+            mux.set_stream_sample_aes(input, &setup_data)?;
+        }
+        pad.setup_data = Some(setup_data);
+        Ok(())
     }
 
     async fn write_splice_info(
@@ -1021,6 +1150,8 @@ impl MultiInputElement for TsMux {
             caps: absolute_caps.clone(),
             descriptor: None,
         });
+        #[cfg(feature = "sample-aes")]
+        self.configure_sample_aes(input, absolute_caps)?;
         Ok(ConfigureOutcome::Accepted)
     }
 
@@ -1046,7 +1177,7 @@ impl MultiInputElement for TsMux {
     }
 
     fn properties(&self) -> &'static [PropertySpec] {
-        &PROPERTIES
+        PROPERTIES
     }
 
     fn set_property(&mut self, name: &str, value: PropValue) -> Result<(), PropError> {
@@ -1077,6 +1208,23 @@ impl MultiInputElement for TsMux {
                 self.klv_sync = value.as_bool().ok_or(PropError::Type)?;
                 Ok(())
             }
+            #[cfg(feature = "sample-aes")]
+            "encryption-key" | "encryption-iv" => {
+                // the PMT declares the streams encrypted when the muxer is built
+                if self.mux.is_some() {
+                    return Err(PropError::ReadOnly);
+                }
+                let text = value.as_str().ok_or(PropError::Type)?;
+                let bytes = match text {
+                    "" => None,
+                    _ => Some(crate::textencoding::hex_bytes(&value)?),
+                };
+                match name {
+                    "encryption-key" => self.encryption.key = bytes,
+                    _ => self.encryption.iv = bytes,
+                }
+                Ok(())
+            }
             "dvbsub-page-id" => {
                 let v = u16::try_from(value.as_uint().ok_or(PropError::Type)?)
                     .map_err(|_| PropError::Value)?;
@@ -1101,6 +1249,13 @@ impl MultiInputElement for TsMux {
             "prog-map" => Some(PropValue::Str(self.prog_map_string())),
             "klv-sync" => Some(PropValue::Bool(self.klv_sync)),
             "dvbsub-page-id" => Some(PropValue::Uint(self.dvbsub_page_id as u64)),
+            #[cfg(feature = "sample-aes")]
+            "encryption-iv" => Some(PropValue::Str(
+                self.encryption
+                    .iv
+                    .map(|iv| crate::textencoding::hex_encode(&iv))
+                    .unwrap_or_default(),
+            )),
             _ => self.deadline.get_property(name),
         }
     }
@@ -1168,6 +1323,10 @@ impl MultiInputElement for TsMux {
                             return Ok(());
                         }
                     }
+                    #[cfg(feature = "sample-aes")]
+                    if let Some(s) = frame.domain.as_system_slice() {
+                        self.declare_sample_aes(input, s)?;
+                    }
                     // the PMT's Opus descriptor states the channel count
                     if let Some(channels) = self.opus[input] {
                         audio_track_params(
@@ -1221,6 +1380,17 @@ impl MultiInputElement for TsMux {
                     (Some(aac), _) => aac.access_unit(slice, muxer)?,
                     (None, Some(jxes_box)) => Cow::Owned([&jxes_box[..], slice].concat()),
                     (None, None) => Cow::Borrowed(slice),
+                };
+                #[cfg(feature = "sample-aes")]
+                let access_unit = match (
+                    &self.sample_aes[stream],
+                    self.encryption.key,
+                    self.encryption.iv,
+                ) {
+                    (Some(pad), Some(key), Some(iv)) => Cow::Owned(
+                        crate::sampleaes::encrypt_access_unit(pad.codec, &access_unit, &key, &iv),
+                    ),
+                    _ => access_unit,
                 };
                 let pts_90khz = ns_to_ticks(frame.timing.pts_ns, PES_CLOCK_HZ);
                 // a DTS equal to the PTS adds nothing to the PES

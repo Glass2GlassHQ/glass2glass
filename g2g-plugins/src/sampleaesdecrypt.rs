@@ -8,20 +8,20 @@
 //! container, leaving the PES / codec framing in the clear, so it must run after
 //! the demuxer, per access unit: `tsdemux ! sampleaesdecrypt ! h264parse`.
 //!
-//! Scope: MPEG-2 TS H.264 (Annex-B) and AAC (ADTS), per the Apple "MPEG-2 Stream
+//! Scope: MPEG-2 TS H.264 (Annex-B), AAC (ADTS) and AC-3, per the Apple "MPEG-2 Stream
 //! Encryption Format for HTTP Live Streaming" spec, cross-checked against hls.js
 //! and FFmpeg. The key and IV are either configured on the element or read from
 //! the shared store [`HlsSrc`](crate::hlssrc) publishes the playlist's
 //! `#EXT-X-KEY` material into. This element reads the key in force; the fMP4
 //! path resolves a rotating key per fragment instead (see [`crate::cenc`]).
-//! AC-3 sample encryption is a follow-up (design/TODO.md).
 //!
 //! H.264: for each slice NAL (type 1 / 5) longer than 48 bytes, the
 //! emulation-prevention bytes are stripped, the first 32 bytes stay clear, then a
 //! 16-encrypted / 144-clear block pattern is AES-128-CBC decrypted (chaining over
 //! the encrypted blocks only, IV reset per NAL), and the bytes are re-escaped.
 //! AAC: per ADTS frame, the header plus 16 leader bytes stay clear and the whole
-//! 16-byte blocks after them are CBC decrypted (IV reset per frame).
+//! 16-byte blocks after them are CBC decrypted (IV reset per frame). AC-3: the
+//! same per syncframe, with no header ahead of the leader.
 
 use core::future::Future;
 use core::pin::Pin;
@@ -29,32 +29,14 @@ use core::pin::Pin;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
-use aes::cipher::{block_padding::NoPadding, BlockDecryptMut, KeyIvInit};
 use g2g_core::frame::Frame;
 use g2g_core::memory::SystemSlice;
 use g2g_core::{
-    AsyncElement, AudioFormat, Caps, CapsConstraint, CapsSet, ConfigureOutcome, G2gError,
-    MemoryDomain, OutputSink, PipelinePacket, VideoCodec,
+    AsyncElement, Caps, CapsConstraint, CapsSet, ConfigureOutcome, G2gError, MemoryDomain,
+    OutputSink, PipelinePacket,
 };
 
-use crate::annexb::{add_emulation_prevention, next_start_code, strip_emulation_prevention};
-
-type Aes128CbcDec = cbc::Decryptor<aes::Aes128>;
-
-/// AES-128-CBC decrypt a block-aligned buffer in place, no padding (the
-/// SAMPLE-AES protected region is always a whole number of 16-byte blocks).
-fn cbc_decrypt_blocks(buf: &mut [u8], key: &[u8; 16], iv: &[u8; 16]) {
-    Aes128CbcDec::new(&(*key).into(), &(*iv).into())
-        .decrypt_padded_mut::<NoPadding>(buf)
-        .expect("SAMPLE-AES region is block-aligned");
-}
-
-/// Which codec's sample-encryption rule to apply, resolved from the input caps.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Codec {
-    H264,
-    Aac,
-}
+use crate::sampleaes::{decrypt_access_unit, sample_aes_codec, SampleAesCodec};
 
 /// SAMPLE-AES key material: the 16-byte AES key (the one `#EXT-X-KEY` names) and
 /// the constant segment IV, reset at each NAL unit / audio frame. The same key
@@ -82,7 +64,7 @@ pub struct SampleAesDecrypt {
     /// Shared key source (the [`from_key_handle`](Self::from_key_handle) path);
     /// takes precedence when set.
     key_handle: Option<SampleAesKeyHandle>,
-    codec: Option<Codec>,
+    codec: Option<SampleAesCodec>,
     configured: bool,
 }
 
@@ -131,20 +113,6 @@ impl SampleAesDecrypt {
     }
 }
 
-/// Whether `caps` is a stream SAMPLE-AES encrypts: H.264 video or AAC audio.
-fn decryptable(caps: &Caps) -> bool {
-    matches!(
-        caps,
-        Caps::CompressedVideo {
-            codec: VideoCodec::H264,
-            ..
-        } | Caps::Audio {
-            format: AudioFormat::Aac,
-            ..
-        }
-    )
-}
-
 impl AsyncElement for SampleAesDecrypt {
     type ProcessFuture<'a>
         = Pin<Box<dyn Future<Output = Result<(), G2gError>> + 'a>>
@@ -152,7 +120,7 @@ impl AsyncElement for SampleAesDecrypt {
         Self: 'a;
 
     fn intercept_caps(&self, upstream_caps: &Caps) -> Result<Caps, G2gError> {
-        if !decryptable(upstream_caps) {
+        if sample_aes_codec(upstream_caps).is_none() {
             return Err(G2gError::CapsMismatch);
         }
         Ok(upstream_caps.clone())
@@ -161,7 +129,7 @@ impl AsyncElement for SampleAesDecrypt {
     // a caps set cannot say "AAC at any rate", so the predicate drives the pass-through
     fn caps_constraint_as_transform(&self) -> CapsConstraint<'_> {
         CapsConstraint::DerivedOutput(Box::new(|input: &Caps| {
-            let outputs = if decryptable(input) {
+            let outputs = if sample_aes_codec(input).is_some() {
                 alloc::vec![input.clone()]
             } else {
                 Vec::new()
@@ -171,17 +139,7 @@ impl AsyncElement for SampleAesDecrypt {
     }
 
     fn configure_pipeline(&mut self, absolute_caps: &Caps) -> Result<ConfigureOutcome, G2gError> {
-        self.codec = match absolute_caps {
-            Caps::CompressedVideo {
-                codec: VideoCodec::H264,
-                ..
-            } => Some(Codec::H264),
-            Caps::Audio {
-                format: AudioFormat::Aac,
-                ..
-            } => Some(Codec::Aac),
-            _ => return Err(G2gError::CapsMismatch),
-        };
+        self.codec = Some(sample_aes_codec(absolute_caps).ok_or(G2gError::CapsMismatch)?);
         self.configured = true;
         Ok(ConfigureOutcome::Accepted)
     }
@@ -199,11 +157,8 @@ impl AsyncElement for SampleAesDecrypt {
                 PipelinePacket::DataFrame(frame) => {
                     let key = self.current_key();
                     let decrypted = match (&frame.domain, self.codec, key) {
-                        (MemoryDomain::System(s), Some(Codec::H264), Some(k)) => {
-                            Some(decrypt_avc(s.as_slice(), &k.key, &k.iv))
-                        }
-                        (MemoryDomain::System(s), Some(Codec::Aac), Some(k)) => {
-                            Some(decrypt_aac(s.as_slice(), &k.key, &k.iv))
+                        (MemoryDomain::System(s), Some(codec), Some(k)) => {
+                            Some(decrypt_access_unit(codec, s.as_slice(), &k.key, &k.iv))
                         }
                         // No key yet (or non-system domain): forward unchanged.
                         _ => None,
@@ -239,299 +194,25 @@ impl AsyncElement for SampleAesDecrypt {
     }
 }
 
-/// Decrypt the SAMPLE-AES-protected slice NALs of an Annex-B access unit,
-/// preserving the original start codes and all non-slice / short NALs verbatim.
-fn decrypt_avc(au: &[u8], key: &[u8; 16], iv: &[u8; 16]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(au.len());
-    let mut pos = 0;
-    let mut found = false;
-    while let Some((_, nal_start)) = next_start_code(au, pos) {
-        found = true;
-        // Copy any leading bytes plus the start code itself, unchanged.
-        out.extend_from_slice(&au[pos..nal_start]);
-        let nal_end = next_start_code(au, nal_start).map_or(au.len(), |(sc, _)| sc);
-        out.extend_from_slice(&decrypt_avc_nal(&au[nal_start..nal_end], key, iv));
-        pos = nal_end;
-    }
-    if !found {
-        return au.to_vec();
-    }
-    out
-}
-
-/// One NAL: encrypted only for slice types (1 non-IDR, 5 IDR) over 48 bytes.
-fn decrypt_avc_nal(nal: &[u8], key: &[u8; 16], iv: &[u8; 16]) -> Vec<u8> {
-    let nal_type = nal.first().map_or(0, |b| b & 0x1F);
-    if nal.len() <= 48 || (nal_type != 1 && nal_type != 5) {
-        return nal.to_vec();
-    }
-    let mut rbsp = strip_emulation_prevention(nal);
-    decrypt_avc_pattern(&mut rbsp, key, iv);
-    add_emulation_prevention(&rbsp)
-}
-
-/// Apply the 16-encrypted / 144-clear pattern from offset 32 of the de-escaped
-/// NAL. CBC chains across the encrypted blocks only; the IV is the segment IV.
-fn decrypt_avc_pattern(buf: &mut [u8], key: &[u8; 16], iv: &[u8; 16]) {
-    let mut block_offsets = Vec::new();
-    let mut pos = 32;
-    while buf.len().saturating_sub(pos) > 16 {
-        block_offsets.push(pos);
-        pos += 16;
-        pos += core::cmp::min(144, buf.len() - pos);
-    }
-    if block_offsets.is_empty() {
-        return;
-    }
-    let mut gathered = Vec::with_capacity(block_offsets.len() * 16);
-    for &b in &block_offsets {
-        gathered.extend_from_slice(&buf[b..b + 16]);
-    }
-    cbc_decrypt_blocks(&mut gathered, key, iv);
-    for (i, &b) in block_offsets.iter().enumerate() {
-        buf[b..b + 16].copy_from_slice(&gathered[i * 16..i * 16 + 16]);
-    }
-}
-
-/// Decrypt the SAMPLE-AES-protected AAC frames in an ADTS buffer (a PES payload
-/// may carry several). Non-ADTS or trailing bytes pass through unchanged.
-fn decrypt_aac(buf: &[u8], key: &[u8; 16], iv: &[u8; 16]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(buf.len());
-    let mut pos = 0;
-    while let Some(header) = crate::aacparse::adts_header(&buf[pos..]) {
-        let frame_len = header.frame_len;
-        if pos + frame_len > buf.len() {
-            break;
-        }
-        out.extend_from_slice(&decrypt_aac_frame(
-            &buf[pos..pos + frame_len],
-            header.header_len,
-            key,
-            iv,
-        ));
-        pos += frame_len;
-    }
-    out.extend_from_slice(&buf[pos..]);
-    out
-}
-
-/// One ADTS frame: header + 16 leader bytes clear, whole 16-byte blocks after
-/// them CBC decrypted with the segment IV.
-fn decrypt_aac_frame(frame: &[u8], header_len: usize, key: &[u8; 16], iv: &[u8; 16]) -> Vec<u8> {
-    let enc_start = header_len + 16;
-    let block_count = frame.len().saturating_sub(enc_start) / 16;
-    if block_count == 0 {
-        return frame.to_vec();
-    }
-    let mut out = frame.to_vec();
-    cbc_decrypt_blocks(&mut out[enc_start..enc_start + block_count * 16], key, iv);
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sampleaes::encrypt_access_unit;
+    use crate::sampleaes::test_access_units::{annexb, make_nal};
     use crate::testutil::{data_bytes, CollectSink};
-    use aes::cipher::{BlockEncryptMut, KeyIvInit};
-    use alloc::vec;
 
     const KEY: [u8; 16] = *b"sample-aes-key!!";
     const IV: [u8; 16] = [9, 8, 7, 6, 5, 4, 3, 2, 1, 0, 1, 2, 3, 4, 5, 6];
 
-    type Aes128CbcEnc = cbc::Encryptor<aes::Aes128>;
-
-    fn cbc_encrypt_blocks(buf: &mut [u8], key: &[u8; 16], iv: &[u8; 16]) {
-        let n = buf.len();
-        Aes128CbcEnc::new(&(*key).into(), &(*iv).into())
-            .encrypt_padded_mut::<NoPadding>(buf, n)
-            .unwrap();
-    }
-
-    // The encrypt side mirrors decrypt exactly, so the round-trip exercises the
-    // real decrypt path against independently produced ciphertext.
-    fn encrypt_avc_pattern(buf: &mut [u8], key: &[u8; 16], iv: &[u8; 16]) {
-        let mut offsets = Vec::new();
-        let mut pos = 32;
-        while buf.len().saturating_sub(pos) > 16 {
-            offsets.push(pos);
-            pos += 16;
-            pos += core::cmp::min(144, buf.len() - pos);
-        }
-        if offsets.is_empty() {
-            return;
-        }
-        let mut gathered = Vec::with_capacity(offsets.len() * 16);
-        for &b in &offsets {
-            gathered.extend_from_slice(&buf[b..b + 16]);
-        }
-        cbc_encrypt_blocks(&mut gathered, key, iv);
-        for (i, &b) in offsets.iter().enumerate() {
-            buf[b..b + 16].copy_from_slice(&gathered[i * 16..i * 16 + 16]);
-        }
-    }
-
-    fn encrypt_avc_nal(nal: &[u8], key: &[u8; 16], iv: &[u8; 16]) -> Vec<u8> {
-        let t = nal[0] & 0x1F;
-        if nal.len() <= 48 || (t != 1 && t != 5) {
-            return nal.to_vec();
-        }
-        let mut rbsp = strip_emulation_prevention(nal);
-        encrypt_avc_pattern(&mut rbsp, key, iv);
-        add_emulation_prevention(&rbsp)
-    }
-
-    fn encrypt_avc(au: &[u8], key: &[u8; 16], iv: &[u8; 16]) -> Vec<u8> {
-        let mut out = Vec::new();
-        let mut pos = 0;
-        while let Some((_, nal_start)) = next_start_code(au, pos) {
-            out.extend_from_slice(&au[pos..nal_start]);
-            let nal_end = next_start_code(au, nal_start).map_or(au.len(), |(sc, _)| sc);
-            out.extend_from_slice(&encrypt_avc_nal(&au[nal_start..nal_end], key, iv));
-            pos = nal_end;
-        }
-        out
-    }
-
-    /// Build a NAL of `nal_type` whose RBSP is `header_byte` + `len` payload
-    /// bytes, escaped to a canonical bytestream NAL (so strip/add round-trips).
-    fn make_nal(nal_type: u8, len: usize) -> Vec<u8> {
-        let mut rbsp = vec![nal_type & 0x1F];
-        // Seed some 0x00 0x00 runs in the clear leader so emulation-prevention
-        // is exercised, then varied bytes for the encrypted region.
-        rbsp.extend_from_slice(&[0, 0, 1, 0, 0, 2, 0, 0, 3]);
-        rbsp.extend((0..len).map(|i| (i as u8).wrapping_mul(31).wrapping_add(7)));
-        add_emulation_prevention(&rbsp)
-    }
-
-    fn annexb(nals: &[Vec<u8>]) -> Vec<u8> {
-        let mut au = Vec::new();
-        for nal in nals {
-            au.extend_from_slice(&[0, 0, 0, 1]);
-            au.extend_from_slice(nal);
-        }
-        au
-    }
-
-    #[test]
-    fn avc_idr_slice_roundtrips_through_decrypt() {
-        let cleartext = annexb(&[make_nal(5, 300), make_nal(1, 200)]);
-        let ciphertext = encrypt_avc(&cleartext, &KEY, &IV);
-        assert_ne!(ciphertext, cleartext, "encryption must change the bytes");
-        let recovered = decrypt_avc(&ciphertext, &KEY, &IV);
-        assert_eq!(
-            recovered, cleartext,
-            "SAMPLE-AES AVC decrypt recovers the cleartext AU"
-        );
-    }
-
-    #[test]
-    fn avc_pattern_encrypts_only_the_spec_offsets() {
-        // Pin the SAMPLE-AES AVC pattern to literal spec offsets, independent of
-        // the offset loop the encrypt oracle and decrypt share: a 32-byte clear
-        // leader, then a 16-byte encrypted block every 160 bytes, the trailing
-        // short run left clear. For a 452-byte de-escaped RBSP that is exactly
-        // blocks at 32, 192, 352. A geometry bug shared by both sides would still
-        // round-trip cleanly, so the round-trip test alone cannot catch it; this
-        // checks the actual encrypted positions against the hand-derived spec.
-        let n = 452usize;
-        let clear: Vec<u8> = (0..n)
-            .map(|i| (i as u8).wrapping_mul(31).wrapping_add(7))
-            .collect();
-        let mut buf = clear.clone();
-        encrypt_avc_pattern(&mut buf, &KEY, &IV);
-
-        const ENCRYPTED: [usize; 3] = [32, 192, 352];
-        for off in 0..n {
-            let in_block = ENCRYPTED.iter().any(|&b| off >= b && off < b + 16);
-            if !in_block {
-                assert_eq!(
-                    buf[off], clear[off],
-                    "byte {off} outside the pattern must stay clear"
-                );
-            }
-        }
-        for &b in &ENCRYPTED {
-            assert_ne!(
-                buf[b..b + 16],
-                clear[b..b + 16],
-                "the spec block at {b} must be encrypted"
-            );
-        }
-    }
-
-    #[test]
-    fn avc_leaves_short_and_non_slice_nals_clear() {
-        // SPS (type 7), a short slice (<= 48), and a parameter-set NAL must pass
-        // through untouched.
-        let sps = make_nal(7, 300);
-        let short_slice = annexb(&[vec![0x65, 1, 2, 3]]); // type 5 but only 4 bytes
-        let aud = make_nal(9, 100);
-        let au = annexb(&[sps.clone(), aud.clone()]);
-        let unchanged = encrypt_avc(&au, &KEY, &IV);
-        assert_eq!(unchanged, au, "non-slice NALs are never encrypted");
-        assert_eq!(
-            decrypt_avc(&short_slice, &KEY, &IV),
-            short_slice,
-            "<=48-byte slice is clear"
-        );
-    }
-
-    use crate::aacparse::test_frames::adts_au as adts_frame;
-
-    fn encrypt_aac_frame(
-        frame: &[u8],
-        header_len: usize,
-        key: &[u8; 16],
-        iv: &[u8; 16],
-    ) -> Vec<u8> {
-        let enc_start = header_len + 16;
-        let blocks = frame.len().saturating_sub(enc_start) / 16;
-        if blocks == 0 {
-            return frame.to_vec();
-        }
-        let mut out = frame.to_vec();
-        cbc_encrypt_blocks(&mut out[enc_start..enc_start + blocks * 16], key, iv);
-        out
-    }
-
-    #[test]
-    fn aac_adts_frames_roundtrip_through_decrypt() {
-        let payload0: Vec<u8> = (0..80u32).map(|i| (i % 251) as u8).collect();
-        let payload1: Vec<u8> = (0..67u32).map(|i| (i % 233) as u8 ^ 0x44).collect();
-        let clear0 = adts_frame(&payload0);
-        let clear1 = adts_frame(&payload1);
-        let cleartext = [clear0.clone(), clear1.clone()].concat();
-
-        let cipher = [
-            encrypt_aac_frame(&clear0, 7, &KEY, &IV),
-            encrypt_aac_frame(&clear1, 7, &KEY, &IV),
-        ]
-        .concat();
-        assert_ne!(cipher, cleartext, "encryption must change the bytes");
-
-        let recovered = decrypt_aac(&cipher, &KEY, &IV);
-        assert_eq!(
-            recovered, cleartext,
-            "both ADTS frames decrypt back, IV reset per frame"
-        );
-    }
-
-    #[test]
-    fn aac_short_frame_is_left_clear() {
-        // Payload <= 16 leaves no whole block to encrypt.
-        let frame = adts_frame(&[1, 2, 3, 4, 5, 6, 7, 8]);
-        assert_eq!(decrypt_aac(&frame, &KEY, &IV), frame);
-    }
-
     // -- element-level: drive process() like the chain would ----------------
 
     use g2g_core::frame::FrameTiming;
-    use g2g_core::{Dim, Rate};
+    use g2g_core::{Dim, Rate, VideoCodec};
 
     #[tokio::test]
     async fn element_decrypts_avc_data_frame() {
         let cleartext = annexb(&[make_nal(5, 256)]);
-        let ciphertext = encrypt_avc(&cleartext, &KEY, &IV);
+        let ciphertext = encrypt_access_unit(SampleAesCodec::H264, &cleartext, &KEY, &IV);
 
         let mut elem = SampleAesDecrypt::new(KEY, IV);
         elem.configure_pipeline(&Caps::CompressedVideo {
@@ -560,7 +241,7 @@ mod tests {
     #[tokio::test]
     async fn element_reads_key_from_shared_handle() {
         let cleartext = annexb(&[make_nal(5, 256)]);
-        let ciphertext = encrypt_avc(&cleartext, &KEY, &IV);
+        let ciphertext = encrypt_access_unit(SampleAesCodec::H264, &cleartext, &KEY, &IV);
 
         // Publisher fills the handle (as HlsSrc would) before the frame flows.
         let handle = new_key_handle();

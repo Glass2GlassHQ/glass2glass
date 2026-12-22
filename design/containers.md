@@ -2249,12 +2249,29 @@ or derived from the media-sequence number.
 is handled after demux by the `sampleaesdecrypt::SampleAesDecrypt` transform,
 `tsdemux ! sampleaesdecrypt ! h264parse`. Per the Apple TS sample-encryption
 format it AES-128-CBC decrypts H.264 slice NALs (32-byte clear leader, a
-16-encrypted and 144-clear pattern, emulation-prevention aware, IV reset per NAL)
-and AAC ADTS frames (ADTS header plus 16 clear bytes, then whole-block CBC). The
+16-encrypted and 144-clear pattern, emulation-prevention aware, IV reset per NAL),
+AAC ADTS frames (ADTS header plus 16 clear bytes, then whole-block CBC) and AC-3
+syncframes (16 clear bytes, then whole-block CBC). The demuxer reads the
+encrypted stream types 0xDB, 0xCF and 0xC1 as H.264, AAC and AC-3 and marks the
+`ElementaryStream` `sample_aes`. The
 key and IV reach it either configured directly or, in the HLS chain, auto-wired:
 `HlsSrc` fetches the `#EXT-X-KEY` material and publishes it into a shared key
 handle the decryptor reads, forwarding the sample-encrypted segments undecrypted
 because the demuxer needs the clear framing.
+
+`mpegtsmux encryption-key=<32 hex> encryption-iv=<32 hex>` (the `sample-aes`
+feature) writes the same format, sharing the `sampleaes` sample walk with the
+decryptor: the H.264, AAC and AC-3 samples are encrypted before PES packetisation,
+and the PMT lists each stream under its encrypted type with the
+`private_data_indicator_descriptor` (`zavc`, `aacd`, `ac3d`) and, for audio, an
+`apad` `registration_descriptor` holding the audio setup information (the
+AudioSpecificConfig or the first 10 bytes of the AC-3 syncframe, priming 0),
+built from the pad's first frame. Other audio and video codecs, and LOAS AAC,
+fail configure. Metadata and subtitle streams stay clear. ffmpeg 8.1 decrypts
+the output through the playlist, though it resets the IV per PES rather than per
+audio frame and leaves the emulation-prevention bytes out after decrypting a NAL,
+so a NAL whose clear bytes hold an escaped `00 00 01` or `00 00 02` decodes wrong
+there. A spec decryptor gets the clear H.264, AAC and AC-3 streams back byte for byte.
 
 For fMP4 and CMAF, SAMPLE-AES maps to the `cbcs` Common Encryption scheme
 (ISO/IEC 23001-7), handled inside `fmp4demux`. The init segment's `encv`, `sinf`

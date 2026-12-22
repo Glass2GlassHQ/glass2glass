@@ -815,7 +815,10 @@ http-src = ["std", "dep:reqwest", "reqwest/cookies", "tokio/time"]
 # pure no_std and always compiled; only the fetching element needs this feature.
 # aes/cbc/ctr decrypt AES-128 `#EXT-X-KEY` segments and the Common Encryption
 # schemes (cbcs / cbc1 / cenc) of a SAMPLE-AES fMP4 rendition.
-hls = ["http-src", "dep:aes", "dep:cbc", "dep:ctr"]
+hls = ["http-src", "sample-aes", "dep:aes", "dep:cbc", "dep:ctr"]
+# HLS SAMPLE-AES for MPEG-TS: tsmux encryption-key / encryption-iv encrypt the
+# H.264, AAC and AC-3 samples. no_std.
+sample-aes = ["dep:aes", "dep:cbc"]
 # MPEG-CENC decryption for the multi-track MP4 demuxer (Mp4DemuxN): decrypt
 # clear-key encrypted fragmented MP4 with an app-supplied key. Shares the cipher
 # primitives with `hls`; standalone so a plain MP4 build need not pull HLS.
