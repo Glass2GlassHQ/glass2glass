@@ -2258,9 +2258,12 @@ system `pssh` for that key and the `encryption-pssh` boxes whose KID list names 
 and the `moov` carries the first key's boxes. Under rotation `encryption-pssh` takes
 version 1 boxes only, since version 0 lists no key, and a box naming a key outside
 `encryption-keys` fails configure. Mp4DemuxN decrypts each period with its key and
-fails without it (`m2793_cenc_key_rotation`). Shaka Packager's and ffmpeg's
+fails without it (`m2793_cenc_key_rotation`). Chromium's ClearKey CDM takes each
+sample's key from its `seig` entry and plays `cenc` and `cbcs` output through the
+key switch (`tools/drm-rotation-chromium.sh`). Shaka Packager's and ffmpeg's
 decryptors look up only the `tenc` KID, so they decrypt neither their own rotated
-output nor this one. Mp4DemuxN and ffmpeg's `-decryption_key`
+output nor this one, and GPAC's `MP4Box -decrypt` decrypts only the period whose
+key its DRM file maps to the zero KID. Mp4DemuxN and ffmpeg's `-decryption_key`
 both read the output back to the clear packets (`m2783_mp4mux_cenc`).
 
 ### hlssink

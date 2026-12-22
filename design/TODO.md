@@ -265,8 +265,6 @@ libraries installed.
   writes, a key per track, and progressive (`fragmented=false`) files.
 - `mp4mux` key rotation for live streams: fetch each crypto period's key from a
   key server instead of a fixed `encryption-keys` list, which a long stream outlasts.
-- Verify `mp4mux` key rotation against a `seig`-aware decryptor (GPAC's MP4Box or
-  a browser's ClearKey CDM).
 - `hlssink` SAMPLE-AES for MPEG-TS segments, which needs a TS sample encryptor.
 - `mp4mux` TTML (`stpp`) text tracks, which need a TTML writer.
 - `hlsmultivariantsink` MPEG-TS variants, and I-frame playlists.

@@ -6,6 +6,7 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M2800: `tools/drm-rotation-chromium.sh` checks `mp4mux` key rotation against Chromium's ClearKey CDM for `cenc` and `cbcs`.
 - M2795: `hlssink` gives each rotated key its own `key-uri` and `fairplay-key-uri` through `$KID$`, and writes LL-HLS parts under key rotation.
 - M2794: `hlssink` writes key tags after `#EXT-X-MAP`, leaving the init segment clear as RFC 8216bis requires.
 - M2799: `dashsrc` streams encrypted with `cenc` or `cbcs`, key rotation included, decrypt in `qtdemux` and `fmp4demux` from a `CencKeyHandle`.
