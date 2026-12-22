@@ -260,10 +260,6 @@ libraries installed.
   inside an `mdat`, which needs new segment files with one whole fragment each.
 - `mp4mux key-server-aws-credentials`: profiles with `role_arn`, `sso_session` or
   `credential_process`, and the container credentials of ECS and EKS.
-- `fallbacksrc` on a container: the media of a rebuilt source starts again at running
-  time 0, since `ShiftSink` moves the byte frames ahead of the demuxer and not its Segment.
-- `fallbacksrc restart-on-eos=true` on an MP4 file without fragments plays nothing: the
-  demuxer parses it at `Eos`, which `RestartSrc` drops.
 - `mfh264dec` rounds timestamps down to 100 ns, so the first picture can come out
   ahead of its Segment's start and be dropped: keep the input timestamp.
 - `TextOverlayN` holds decoded pictures until the next subtitle arrives, without a
@@ -355,6 +351,16 @@ libraries installed.
   names appears, once a launch line can link a pad that appears at run time.
 - **AVC-Intra in MOV:** files whose samples carry no SPS and PPS, which ffmpeg fills
   in from its own table.
+- **Program stream map in `mpegpsdemux`:** read it, so H.264 video and AAC audio
+  are recognized. Every video id is taken for MPEG-2 and every audio id for MPEG audio.
+- **`atscmux`:** E-AC-3 audio with its PMT descriptor (tag 0xCC), the event tables
+  (EIT, ETT), a rating table (RRT), and the day and hour of the next daylight
+  saving change in the STT.
+- **`mxfmux`:** JPEG 2000, ProRes, VC-3 and D-10 pictures, A-law and AES3 sound,
+  VANC, OP-Atom, the picture's colorimetry labels, start timecode from the
+  frames, one edit unit for the two fields of an H.264 field picture pair, and
+  the AVC-Intra picture coding labels.
+- **`3gppmux`:** AMR-NB and AMR-WB tracks (`samr` / `sawb` with their `damr` box).
 - **AC-4:** a parser that types an `.ac4` file and reads channels, rate and frame
   duration from the TOC, and `ac-4` tracks with a `dac4` in MP4.
 - **Dolby Vision:** dual-layer profiles 4 and 7 (an enhancement layer in its own
@@ -475,8 +481,7 @@ unless it says otherwise.
   time containers and the IMSC image profile.
 - **CEA-708 styling:** draw the pen colours, window fill and row justification of a
   caption stream in `cea708overlay`.
-- **Containers:** `mxfmux`, `3gppmux` (an mp4mux brand), `qtmoovrecover`,
-  `pcapparse`.
+- **Containers:** `qtmoovrecover`, `pcapparse`.
 - **Overlays:** `rsvgoverlay`, `qroverlay` / `debugqroverlay`, `zxing`,
   `objectdetectionoverlay` (vs `analyticsoverlay`).
 - **Video transforms:** `ivtc` / `combdetect`, `fieldanalysis`,
@@ -499,7 +504,7 @@ unless it says otherwise.
   `switchbin`, `insertbin`, `msesrc`.
 - **IPC:** `proxysink` / `proxysrc`, `intervideosink` / `intervideosrc` /
   `interaudiosink` / `interaudiosrc` / `intersubsink` / `intersubsrc`.
-- **gst-plugins-rs:** `gopbuffer`, `textwrap`, `jsongstenc` / `jsongstparse`,
+- **gst-plugins-rs:** `textwrap`, `jsongstenc` / `jsongstparse`,
   `gstregex`, `ndisrc` / `ndisink`, `originalbuffersave` / `originalbufferrestore`.
 - **Network:** `curlhttpsrc` and the `curl*sink` uploaders, HTTP Digest
   authentication in `httpclientsink`, `sctpenc` / `sctpdec` outside WebRTC,

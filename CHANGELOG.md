@@ -6,6 +6,12 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M3030: `gopbuffer` holds a minimum duration of encoded video, cut at keyframes.
+- M3029: `3gppmux` writes 3GP files.
+- M3028: `mxfmux` writes OP1a MXF files with H.264 or MPEG-2 video and PCM audio.
+- M3024: `decodebin` behind `hlssrc` decodes an audio-only playlist.
+- M3023: `fallbacksrc restart-on-eos=true` plays an MP4 file without fragments.
+- M3022: a container restarted by `fallbacksrc` plays on from the running time it stopped at.
 - M3016: `shmsink` and `shmsrc` pass system memory between processes on Windows.
 - M3015: `mfencode` drops pixel-derived metadata and keeps captions on their own frame.
 - M3014: `mfdecode` tags its raw output with the stream's colorimetry.
