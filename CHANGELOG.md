@@ -6,6 +6,8 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M2826: `hlssink key-uri` with `encryption-iv` writes `#EXT-X-KEY:METHOD=SAMPLE-AES` for MPEG-TS segments.
+- M2825: `mpegtsmux encryption-key` and `encryption-iv` encrypt H.264, AAC and AC-3 samples with HLS SAMPLE-AES, and `tsdemux` reads the encrypted stream types.
 - M2830: `mp4mux key-server-url=` without key rotation fetches one key at the start, and `dashsink` and `hlssink` signal its `pssh`.
 - M2829: `mp4mux key-server-url=` fetches each crypto period's key and `pssh` from a SPEKE v2 key server, one period ahead.
 - M2821: `mp4mux` writes H.265 tiles as `hvt1` tracks with `trif` regions and `tbas`/`sabt` references.

@@ -117,6 +117,8 @@ pub struct HlsSink {
     // empty when the stream is clear
     key_uri: String,
     fairplay_key_uri: String,
+    // the IV of SAMPLE-AES MPEG-TS segments, which tsmux encrypts with
+    encryption_iv: Option<[u8; 16]>,
     // the #EXT-X-KEYs of the last segment written
     segment_keys: Vec<SegmentKey>,
     // the init segment's encrypted track
@@ -199,6 +201,7 @@ impl HlsSink {
             part_paths: VecDeque::new(),
             key_uri: String::new(),
             fairplay_key_uri: String::new(),
+            encryption_iv: None,
             segment_keys: Vec::new(),
             protection: None,
             segment_start_pts_ns: 0,
@@ -908,10 +911,34 @@ impl AsyncElement for HlsSink {
 
     fn configure_pipeline(&mut self, absolute_caps: &Caps) -> Result<ConfigureOutcome, G2gError> {
         let segment_format = segment_format_of(absolute_caps)?;
-        // MPEG-TS SAMPLE-AES needs a TS encryptor, which g2g has not got, and WebVTT has no encryption
         let keyed = !self.key_uri.is_empty() || !self.fairplay_key_uri.is_empty();
-        if segment_format != SegmentFormat::Fmp4 && keyed {
-            return Err(G2gError::CapsMismatch);
+        if self.encryption_iv.is_some() && !(keyed && segment_format == SegmentFormat::MpegTs) {
+            return Err(refusal::<Self>(
+                "encryption-iv is the IV of SAMPLE-AES MPEG-TS segments named by key-uri",
+            ));
+        }
+        match segment_format {
+            SegmentFormat::MpegTs if keyed => {
+                if !self.fairplay_key_uri.is_empty() {
+                    return Err(refusal::<Self>(
+                        "fairplay-key-uri covers fMP4 segments only",
+                    ));
+                }
+                let iv = self.encryption_iv.ok_or_else(|| {
+                    refusal::<Self>("SAMPLE-AES MPEG-TS segments take the tsmux encryption-iv")
+                })?;
+                self.segment_keys = Vec::from([SegmentKey {
+                    method: KeyMethod::SampleAes,
+                    uri: self.key_uri.clone(),
+                    iv: Some(iv),
+                    key_id: None,
+                    key_format: None,
+                }]);
+            }
+            SegmentFormat::WebVtt if keyed => {
+                return Err(refusal::<Self>("WebVTT segments carry no encryption"));
+            }
+            _ => {}
         }
         self.segment_format = Some(segment_format);
         if self.part_target_ms > 0 {
@@ -1026,6 +1053,12 @@ impl AsyncElement for HlsSink {
             "fairplay-key-uri" => {
                 self.fairplay_key_uri = value.as_str().ok_or(PropError::Type)?.into()
             }
+            "encryption-iv" => {
+                self.encryption_iv = match value.as_str().ok_or(PropError::Type)? {
+                    "" => None,
+                    _ => Some(crate::textencoding::hex_bytes(&value)?),
+                }
+            }
             "part-target" => self.part_target_ms = value.as_uint().ok_or(PropError::Type)?,
             #[cfg(feature = "http-server")]
             "http-address" => self.http_address = value.as_str().ok_or(PropError::Type)?.into(),
@@ -1052,6 +1085,11 @@ impl AsyncElement for HlsSink {
             "max-files" => Some(PropValue::Uint(self.max_files)),
             "key-uri" => Some(PropValue::Str(self.key_uri.clone())),
             "fairplay-key-uri" => Some(PropValue::Str(self.fairplay_key_uri.clone())),
+            "encryption-iv" => Some(PropValue::Str(
+                self.encryption_iv
+                    .map(|iv| crate::textencoding::hex_encode(&iv))
+                    .unwrap_or_default(),
+            )),
             "part-target" => Some(PropValue::Uint(self.part_target_ms)),
             #[cfg(feature = "http-server")]
             "http-address" => Some(PropValue::Str(self.http_address.clone())),
@@ -1123,12 +1161,17 @@ static HLSSINK_PROPS: &[PropertySpec] = &[
     PropertySpec::new(
         "key-uri",
         PropKind::Str,
-        "URI of the content key, written as the identity #EXT-X-KEY of an encrypted fMP4 stream (SAMPLE-AES for cbcs, SAMPLE-AES-CTR for cenc); $KID$ becomes the hex key ID, which key rotation requires; the app serves the key there (empty = not written)",
+        "URI of the content key, written as the identity #EXT-X-KEY of an encrypted stream (SAMPLE-AES for cbcs fMP4 and for MPEG-TS, SAMPLE-AES-CTR for cenc); $KID$ becomes the hex key ID, which key rotation requires; the app serves the key there (empty = not written)",
     ),
     PropertySpec::new(
         "fairplay-key-uri",
         PropKind::Str,
         "FairPlay key URI (skd://...), written as the com.apple.streamingkeydelivery #EXT-X-KEY of a cbcs-encrypted fMP4 stream; $KID$ becomes the hex key ID, which key rotation requires (empty = not written)",
+    ),
+    PropertySpec::new(
+        "encryption-iv",
+        PropKind::Str,
+        "IV of SAMPLE-AES MPEG-TS segments, 32 hex digits, written into the key-uri #EXT-X-KEY: the tsmux encryption-iv",
     ),
     PropertySpec::new(
         "part-target",

@@ -2420,8 +2420,11 @@ serves the 16-byte key there, and `hlssink` never writes it. `$KID$` in
 one a `com.microsoft.playready` key carrying the PlayReady Object as a UTF-16
 data URI, and `fairplay-key-uri` (an `skd://` URI, `cbcs` only) a
 `com.apple.streamingkeydelivery` key, each with `KEYFORMATVERSIONS="1"`, in Shaka
-Packager's form. A protected init segment with none of these fails, and
-`key-uri` or `fairplay-key-uri` on MPEG-TS input fails configure. The playlist
+Packager's form. A protected init segment with none of these fails. On MPEG-TS
+input `key-uri` writes `#EXT-X-KEY:METHOD=SAMPLE-AES,URI=<key-uri>,IV=0x<iv>`
+with the IV from `hlssink encryption-iv`, which must equal the `mpegtsmux`
+`encryption-iv` the segments were encrypted with, since the TS carries no IV.
+`fairplay-key-uri` on MPEG-TS input fails configure (`m2826_hlssink_ts_sample_aes`). The playlist
 model keeps one key per format for each segment, a key staying in effect until one
 with its format replaces it, so the writer puts `METHOD=NONE` first when a format
 drops out. `hlssrc` decrypts with the `identity` key, fails a segment that has only

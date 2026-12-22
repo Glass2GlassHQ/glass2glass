@@ -114,6 +114,16 @@ g2g-launch 'filesrc location=clip.mp4 ! qtdemux name=d
   ! filesink location=clip-cbcs.mp4'
 ```
 
+For HLS SAMPLE-AES over MPEG-TS, build with the `sample-aes` feature and give `mpegtsmux` the key and IV. Pass `hlssink` the same IV, since the IV goes in the playlist and not in the segments.
+
+```sh
+g2g-launch 'filesrc location=clip.mp4 ! qtdemux name=d
+  d.video_0 ! h264parse ! m.video_0
+  d.audio_0 ! aacparse ! m.audio_0
+  mpegtsmux name=m encryption-key=<32 hex digits> encryption-iv=<32 hex digits>
+  ! hlssink location=segment-%05d.ts playlist-location=clip.m3u8 key-uri=key.bin encryption-iv=<32 hex digits>'
+```
+
 **Store HEVC tiles as separate tracks**
 
 `h265tilesplit` gives the tile base on its first pad and one stream per tile after it, in raster order, so link one branch per tile. `mp4mux` writes them as an `hvc2` base track and `hvt1` tile tracks, which GPAC decodes with `gpac -i tiles.mp4 tileagg @ ffdec @ -o tiles.yuv`. The stream has to be encoded with tiles, for example with kvazaar's `tiles=2x2,slices=tiles,mv-constraint=frametilemargin`.
