@@ -30,6 +30,8 @@ use core::time::Duration;
 use g2g_core::element::DynAsyncElement;
 #[cfg(feature = "script-rhai")]
 use g2g_core::runtime::DemuxFactory;
+#[cfg(feature = "dash")]
+use g2g_core::runtime::ManifestSource;
 use g2g_core::runtime::{
     ConverterFactory, ElementFactory, EncoderChoice, GraphMutator, LaunchFactory, MuxerFactory,
     Registry, SourceFactory, Uri, UriStage,
@@ -2269,11 +2271,21 @@ fn register_uri_handlers(reg: &mut Registry) {
     #[cfg(feature = "hls")]
     {
         reg.register_uri(crate::uridecodebin::hls_handler());
-        for handler in crate::uridecodebin::hls_http_handlers() {
-            reg.register_uri(handler);
-        }
         reg.register_playbin(crate::uridecodebin::hls_playbin);
         reg.register_uri_fanout(crate::uridecodebin::hls_uri_fanout);
+    }
+    #[cfg(feature = "dash")]
+    {
+        reg.register_playbin(crate::uridecodebin::dash_playbin);
+        reg.register_uri_fanout(crate::uridecodebin::dash_uri_fanout);
+        reg.register_manifest_source(ManifestSource {
+            element: "dashsrc",
+            streams: crate::uridecodebin::dash_streams,
+        });
+    }
+    #[cfg(any(feature = "hls", feature = "dash"))]
+    for handler in crate::uridecodebin::adaptive_http_handlers() {
+        reg.register_uri(handler);
     }
     #[cfg(feature = "udp-ingress")]
     reg.register_uri(crate::uridecodebin::udp_handler());

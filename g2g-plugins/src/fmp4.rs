@@ -127,6 +127,15 @@ pub(crate) fn every_sample_ends_by(samples: &[Sample], target_ns: u64) -> bool {
 /// parameter sets). `data` must contain the `moov` (a whole init segment or a
 /// whole file).
 pub(crate) fn parse_header(data: &[u8]) -> Result<Header, G2gError> {
+    first_track_header(data, &HEVC_SAMPLE_ENTRIES)
+}
+
+// apart from parse_header, whose callers read one track and would take a base without its tiles for a picture
+pub(crate) fn parse_tile_base_header(data: &[u8]) -> Result<Header, G2gError> {
+    first_track_header(data, &HEVC_TILE_BASE_SAMPLE_ENTRIES)
+}
+
+fn first_track_header(data: &[u8], hevc_entries: &[&[u8; 4]]) -> Result<Header, G2gError> {
     let moov = find_box(data, b"moov").ok_or(G2gError::CapsMismatch)?;
     let trak = find_box(moov, b"trak").ok_or(G2gError::CapsMismatch)?;
 
@@ -155,7 +164,7 @@ pub(crate) fn parse_header(data: &[u8]) -> Result<Header, G2gError> {
         let children = avc1.get(78..).ok_or(G2gError::CapsMismatch)?;
         let avcc = find_entry_child(children, b"avcC").ok_or(G2gError::CapsMismatch)?;
         (VideoCodec::H264, parse_avcc(avcc)?.parameter_sets, None)
-    } else if let Some(hvc1) = find_sample_entry(entries, &HEVC_SAMPLE_ENTRIES) {
+    } else if let Some(hvc1) = find_sample_entry(entries, hevc_entries) {
         let children = hvc1.get(78..).ok_or(G2gError::CapsMismatch)?;
         let hvcc = find_entry_child(children, b"hvcC").ok_or(G2gError::CapsMismatch)?;
         (VideoCodec::H265, parse_hvcc(hvcc)?.parameter_sets, None)
@@ -793,6 +802,15 @@ pub(crate) fn movie_duration_ns(moov: &[u8]) -> Option<u64> {
     // mvhd lays out its version, timescale and duration the way mdhd does
     let mvhd = read_mdhd(find_box(moov, b"mvhd")?).ok()?;
     (mvhd.duration != 0).then(|| ticks_to_ns(mvhd.duration, mvhd.timescale))
+}
+
+// whether the first track, the one parse_header reads, is the base of an H.265 tile set
+pub(crate) fn starts_with_tile_base(data: &[u8]) -> bool {
+    find_box(data, b"moov")
+        .and_then(|moov| find_box(moov, b"trak"))
+        .and_then(sample_entries)
+        .and_then(|entries| find_sample_entry(entries, &HEVC_TILE_BASE_SAMPLE_ENTRIES))
+        .is_some()
 }
 
 /// Parse every forwardable (`vide` / `soun` / timed-text) track out of a `moov`

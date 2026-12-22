@@ -285,6 +285,9 @@ libraries installed.
   element after `decodebin` once to read its caps, and that copy takes the channel.
 - `Mp4Src` (`uridecodebin uri=file://`) fails on a fragmented file whose first
   fragment is audio, since `parse_fragments` takes the first `moof`'s track.
+- `dashsrc` plays one AdaptationSet, so `playbin` on an MPD with separate audio has
+  no sound: play the audio AdaptationSet too.
+- `decodebin` after `dashsrc` with MPEG-TS segments plugs `fmp4demux`: plug `tsdemux`.
 - `dashsrc` H.265 tile sets: `dashin`'s `tile_mode` patterns.
 - Properties that can change while a source runs (`SourceLoop::running_properties`)
   in the other sources, only `dashsrc` has one.
@@ -379,8 +382,7 @@ libraries installed.
   dts.
 - **MXF essences:** DV-DIF pictures, A-law sound, and uncompressed pictures
   (the generic container's mapping and Avid's RGBA OP-Atom) in `mxfdemux`.
-- **H.265 tiles:** read encrypted tile sets, and let `fmp4demux` and a bare `decodebin`
-  after `dashsrc` read a tile set, as `qtdemux` does.
+- **H.265 tiles:** read encrypted tile sets.
 
 ## Codecs
 

@@ -1769,6 +1769,13 @@ mod factory {
     /// via [`Registry::register_primary_stream`].
     pub type PrimaryStreamHook = fn(location: &str, caps: &Caps) -> Option<ContainerStreams>;
 
+    // a source element whose `location` is a manifest URI, and the streams behind such a URI, `None` for any other
+    #[derive(Debug, Clone, Copy)]
+    pub struct ManifestSource {
+        pub element: &'static str,
+        pub streams: fn(uri: &str) -> Option<ContainerStreams>,
+    }
+
     const CLEAN_APERTURE_CROP: &str = "videocrop";
     const TILE_GRID_ASSEMBLER: &str = "tilegridassembler";
 
@@ -1882,6 +1889,7 @@ mod factory {
         /// stream. Empty (the default) keeps the demux's declared default port, so
         /// an audio-only container plugs the wrong (video) decoder.
         primary_stream: Vec<PrimaryStreamHook>,
+        manifest_sources: Vec<ManifestSource>,
         /// Optional parser injector: given a decode-chain input caps,
         /// returns a parser element to splice in just before the decoder (e.g. an
         /// access-unit-re-framing `h264parse` for `CompressedVideo { H264, .. }`),
@@ -2157,6 +2165,20 @@ mod factory {
             self
         }
 
+        pub fn register_manifest_source(&mut self, source: ManifestSource) -> &mut Self {
+            self.manifest_sources.push(source);
+            self
+        }
+
+        pub(crate) fn manifest_streams(
+            &self,
+            uri: &str,
+        ) -> Option<(&'static str, ContainerStreams)> {
+            self.manifest_sources
+                .iter()
+                .find_map(|source| Some((source.element, (source.streams)(uri)?)))
+        }
+
         /// The single-stream demux selections for a bare `decodebin` on the
         /// container at `location` with `caps`, from the first hook that parses it;
         /// `None` when none applies (an unreadable file, or no hook
@@ -2182,9 +2204,9 @@ mod factory {
             location: &str,
             caps: &Caps,
         ) -> Option<ContainerStreams> {
-            // a network source's location is a URI, which the hooks would open as a file path
+            // a network source's location is a URI, which the file hooks would open as a path
             if Uri::parse(location).is_some() {
-                return None;
+                return self.manifest_streams(location).map(|(_, streams)| streams);
             }
             self.primary_stream
                 .iter()
@@ -3724,9 +3746,9 @@ pub use factory::{
     declared_source_caps, AutoplugError, AutoplugParams, CapsTarget, ContainerStreams,
     DecodebinError, DecodebinSelectHook, DemuxCapsSelectHook, DemuxFactory, DemuxSelectHook,
     DemuxStreamHook, DomainConverterHook, ElementDoc, ElementFactory, FallbacksrcSourceFactory,
-    FanoutRebuild, FanoutSrcFactory, LaunchFactory, MuxerFactory, PlaybinError, PlaybinGraphError,
-    PlaybinHook, PlaybinPort, PlaybinSinks, PrimaryStream, PrimaryStreamHook, PropertyDoc,
-    RankOverride, RankSpecError, Registry, RestartFanoutSourceHook, RestartPolicy,
+    FanoutRebuild, FanoutSrcFactory, LaunchFactory, ManifestSource, MuxerFactory, PlaybinError,
+    PlaybinGraphError, PlaybinHook, PlaybinPort, PlaybinSinks, PrimaryStream, PrimaryStreamHook,
+    PropertyDoc, RankOverride, RankSpecError, Registry, RestartFanoutSourceHook, RestartPolicy,
     RestartSourceHook, SourceFactory, Uri, UriError, UriFanout, UriFanoutHead, UriFanoutHook,
     UriFanoutPort, UriRebuild, UriSource, UriSourceFactory, UriStage,
 };

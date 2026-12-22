@@ -209,6 +209,10 @@ pub fn file_handler() -> UriSourceFactory {
         if hls_url(uri.scheme, uri.rest).is_some() {
             return hls_source(uri);
         }
+        #[cfg(feature = "dash")]
+        if names_mpd(uri) {
+            return Ok(dash_source(uri));
+        }
         let path = file_uri_rest_to_path(uri.rest).ok_or(UriError::Malformed)?;
         let path = path.as_str();
         let prefix = read_sniff_window(path).ok_or(UriError::Unreadable)?;
@@ -254,13 +258,50 @@ pub fn hls_handler() -> UriSourceFactory {
     UriSourceFactory::new("hls", hls_source)
 }
 
-// gst's `uridecodebin` plays an http playlist URL, any other http URL is refused
-#[cfg(feature = "hls")]
-pub fn hls_http_handlers() -> [UriSourceFactory; 2] {
+// gst's `uridecodebin` plays an http playlist or MPD URL, any other http URL is refused
+#[cfg(any(feature = "hls", feature = "dash"))]
+pub fn adaptive_http_handlers() -> [UriSourceFactory; 2] {
     [
-        UriSourceFactory::new("http", hls_source),
-        UriSourceFactory::new("https", hls_source),
+        UriSourceFactory::new("http", adaptive_source),
+        UriSourceFactory::new("https", adaptive_source),
     ]
+}
+
+#[cfg(any(feature = "hls", feature = "dash"))]
+fn adaptive_source(uri: &Uri) -> Result<UriSource, UriError> {
+    #[cfg(feature = "dash")]
+    if names_mpd(uri) {
+        return Ok(dash_source(uri));
+    }
+    #[cfg(feature = "hls")]
+    return hls_source(uri);
+    #[cfg(not(feature = "hls"))]
+    Err(UriError::UnknownContent)
+}
+
+#[cfg(any(feature = "hls", feature = "dash"))]
+fn names_file_type(path_and_query: &str, extension: &str) -> bool {
+    let path = path_and_query
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(path_and_query);
+    path.to_ascii_lowercase().ends_with(extension)
+}
+
+#[cfg(feature = "dash")]
+fn names_mpd(uri: &Uri) -> bool {
+    matches!(uri.scheme, "http" | "https" | "file") && names_file_type(uri.rest, ".mpd")
+}
+
+#[cfg(feature = "dash")]
+fn dash_source(uri: &Uri) -> UriSource {
+    UriSource {
+        source: Box::new(crate::dashsrc::DashSrc::new(uri.raw)),
+        caps: Caps::ByteStream {
+            encoding: ByteStreamEncoding::IsoBmff,
+        },
+        has_clean_aperture: false,
+    }
 }
 
 #[cfg(feature = "hls")]
@@ -284,8 +325,7 @@ const HLS_PLAYLIST_EXTENSION: &str = ".m3u8";
 // `hls://` fetches over https, an http(s) or file URL plays only when its path names a playlist
 #[cfg(feature = "hls")]
 fn hls_url(scheme: &str, rest: &str) -> Option<String> {
-    let path = rest.split(['?', '#']).next().unwrap_or(rest);
-    let names_playlist = path.to_ascii_lowercase().ends_with(HLS_PLAYLIST_EXTENSION);
+    let names_playlist = names_file_type(rest, HLS_PLAYLIST_EXTENSION);
     match scheme {
         "hls" => Some(alloc::format!("https://{rest}")),
         "http" | "https" | "file" if names_playlist => Some(alloc::format!("{scheme}://{rest}")),
@@ -2691,9 +2731,15 @@ pub fn mp4_primary_stream(location: &str, caps: &Caps) -> Option<ContainerStream
         return read_mp4_top_level_box(location, b"meta")
             .map(|meta| heif_primary_stream(location, &meta));
     };
-    let mut infos = crate::mp4demuxn::forwardable_streams(&moov);
-    let mut unsupported = crate::mp4demuxn::unsupported_sample_entries(&moov);
-    if crate::mp4box::find_box(&moov, b"moov")
+    movie_streams(location, &moov)
+}
+
+// `moov` is any stretch of the file with the whole box in it
+#[cfg(feature = "std")]
+fn movie_streams(location: &str, moov: &[u8]) -> Option<ContainerStreams> {
+    let mut infos = crate::mp4demuxn::forwardable_streams(moov);
+    let mut unsupported = crate::mp4demuxn::unsupported_sample_entries(moov);
+    if crate::mp4box::find_box(moov, b"moov")
         .and_then(|body| crate::mp4box::find_box(body, b"cmov"))
         .is_some()
     {
@@ -2703,8 +2749,8 @@ pub fn mp4_primary_stream(location: &str, caps: &Caps) -> Option<ContainerStream
         return None;
     }
     infos.sort_by_key(|i| !i.video);
-    let cropped = crate::mp4demuxn::clean_aperture_tracks(&moov);
-    let encrypted = crate::mp4demuxn::encrypted_tracks(&moov);
+    let cropped = crate::mp4demuxn::clean_aperture_tracks(moov);
+    let encrypted = crate::mp4demuxn::encrypted_tracks(moov);
     let streams = infos
         .into_iter()
         .filter_map(|info| {
@@ -3240,7 +3286,7 @@ fn blocking_get_text(url: &str) -> Option<alloc::string::String> {
 }
 
 // parse-time hooks can run inside the caller's runtime, where block_on panics
-#[cfg(any(feature = "rtsp", feature = "hls"))]
+#[cfg(any(feature = "rtsp", feature = "hls", feature = "dash"))]
 pub(crate) fn block_on_own_thread<F: core::future::Future>(
     make_future: impl FnOnce() -> F + Send,
 ) -> std::io::Result<F::Output>
@@ -3867,11 +3913,24 @@ pub fn hls_ts_uri_fanout(source_url: &str, first_segment: &[u8]) -> Option<UriFa
 /// forwardable track. Network-free assembly, unit-testable on an init segment.
 #[cfg(feature = "hls")]
 pub fn hls_fmp4_uri_fanout(source_url: &str, init: &[u8]) -> Option<UriFanout> {
+    let url = source_url.to_string();
+    init_segment_fanout(source_url, init, move || {
+        Box::new(crate::hlssrc::HlsSrc::new(&url))
+    })
+}
+
+// None when the init segment has no track a branch can take
+#[cfg(any(feature = "hls", feature = "dash"))]
+fn init_segment_fanout(
+    location: &str,
+    init: &[u8],
+    make_source: impl Fn() -> Box<dyn DynSourceLoop> + Send + 'static,
+) -> Option<UriFanout> {
     let infos = crate::mp4demuxn::forwardable_streams(init);
     if infos.is_empty() {
         return None;
     }
-    let av = mp4_ports(source_url, init, &infos);
+    let av = mp4_ports(location, init, &infos);
     let ports: Vec<_> = infos
         .iter()
         .map(|i| crate::mp4demuxn::Mp4Port {
@@ -3879,13 +3938,55 @@ pub fn hls_fmp4_uri_fanout(source_url: &str, init: &[u8]) -> Option<UriFanout> {
             caps: i.caps.clone(),
         })
         .collect();
-    let url = source_url.to_string();
     Some(byte_fanout(
-        move || Box::new(crate::hlssrc::HlsSrc::new(&url)),
+        make_source,
         ByteStreamEncoding::IsoBmff,
         Box::new(crate::mp4demuxn::Mp4DemuxN::new(ports)),
         &av,
     ))
+}
+
+#[cfg(feature = "dash")]
+fn dash_init_segment(uri: &str) -> Option<Vec<u8>> {
+    if !names_mpd(&Uri::parse(uri)?) {
+        return None;
+    }
+    block_on_own_thread(|| crate::dashsrc::first_init_segment(uri))
+        .ok()?
+        .ok()?
+}
+
+// None also for an encrypted stream, whose keys can come from the license server the MPD names during the run
+#[cfg(feature = "dash")]
+pub fn dash_streams(uri: &str) -> Option<ContainerStreams> {
+    movie_streams(uri, &dash_init_segment(uri)?)
+        .filter(|listed| listed.streams.iter().all(|stream| !stream.encrypted))
+}
+
+#[cfg(feature = "dash")]
+pub fn dash_uri_fanout(_reg: &Registry, uri: &str) -> Result<Option<UriFanout>, ParseError> {
+    Ok(dash_init_segment(uri).and_then(|init| {
+        let url = uri.to_string();
+        init_segment_fanout(uri, &init, move || {
+            Box::new(crate::dashsrc::DashSrc::new(&*url))
+        })
+    }))
+}
+
+#[cfg(feature = "dash")]
+pub fn dash_playbin(
+    reg: &Registry,
+    sinks: &PlaybinSinks<'_>,
+    uri: &str,
+) -> Result<Option<Graph<GraphNode>>, ParseError> {
+    let Some(UriFanout {
+        head: UriFanoutHead::Demux { source, demux, .. },
+        ports,
+    }) = dash_uri_fanout(reg, uri)?
+    else {
+        return Ok(None);
+    };
+    build_av_fanout(reg, sinks, source, demux, &ports).map(Some)
 }
 
 #[cfg(feature = "hls")]

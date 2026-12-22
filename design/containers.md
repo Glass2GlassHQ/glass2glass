@@ -3177,8 +3177,9 @@ apply. For each tile track without samples the frame ends in a `moof` with a
 duration-is-empty `tfhd`, so `qtdemux` finishes the pictures without waiting for
 the next segment. A tile segment a live origin does not serve makes that tile
 grey. `Mp4DemuxN` reads a further `moov` in a fragmented stream as new tracks,
-since `dashsrc` sends the init segment again when the quality changes. A tile set
-needs `qtdemux` after `dashsrc`, because `fmp4demux` reads one track. Played from
+since `dashsrc` sends the init segment again when the quality changes. `fmp4demux`
+joins a tile set with the same `TileSets` when the file's first track is the tile
+base, without `tile-drop`. Played from
 GPAC's package, from `dashsink`'s and from a two-quality GPAC package, the visible
 tiles decode to the source's samples in ffmpeg (`m2868_dashsrc_hevc_tiles`), and
 the hidden ones to the samples of the low quality encode

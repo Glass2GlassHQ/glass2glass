@@ -177,7 +177,7 @@ g2g-launch 'filesrc location=tiled.hevc ! h265parse ! h265tilesplit name=s
 
 ```sh
 g2g-launch 'dashsrc location=https://example.com/out/dash.mpd visible-region=0,0,960,540
-  ! qtdemux ! h265parse ! decodebin ! autovideosink'
+  ! decodebin ! autovideosink'
 ```
 
 ### Detect objects with ONNX Runtime

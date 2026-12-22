@@ -37,10 +37,37 @@ use crate::cenc::CencTrack;
 use crate::demuxseek::DemuxSeek;
 use crate::fifobuffer::FifoBuffer;
 use crate::fmp4::{
-    fragment_framerate_q16, parse_fragments, parse_header, prepend_param_sets,
-    starts_with_param_set, FragmentStarts, Header, Sample,
+    fragment_framerate_q16, parse_all_tracks, parse_fragments, parse_fragments_multi, parse_header,
+    parse_tile_base_header, prepend_param_sets, starts_with_param_set, starts_with_tile_base,
+    FragmentStarts, Header, Sample, TrackHeader,
 };
 use crate::mp4box::{find_box, next_box_len};
+use crate::mp4tileset::{absent_samples, TileSets};
+
+// what its pad template lists, and negotiation picks from
+const OUTPUT_CODECS: [VideoCodec; 2] = [VideoCodec::H264, VideoCodec::H265];
+
+// an H.265 tile base with its tile tracks, whose samples join into the base's pictures
+#[derive(Debug)]
+struct TileSetTracks {
+    tracks: Vec<TrackHeader>,
+    samples: TileSets,
+}
+
+impl TileSetTracks {
+    fn read(moov: &[u8]) -> Result<Self, G2gError> {
+        let mut tracks = parse_all_tracks(moov)?;
+        let base = tracks.first().ok_or(G2gError::CapsMismatch)?.track_id;
+        tracks.retain(|track| track.track_id == base || track.tile_base == Some(base));
+        let mut samples = TileSets::default();
+        samples.read_tracks(&tracks)?;
+        Ok(Self { tracks, samples })
+    }
+}
+
+fn track_samples(samples: Vec<(u32, Sample)>) -> Vec<Sample> {
+    samples.into_iter().map(|(_, sample)| sample).collect()
+}
 
 /// # Example
 ///
@@ -53,6 +80,7 @@ use crate::mp4box::{find_box, next_box_len};
 pub struct Fmp4Demux {
     buffer: FifoBuffer<u8>,
     header: Option<Header>,
+    tile_set: Option<TileSetTracks>,
     /// A `moof` box awaiting its following `mdat` to form a complete fragment,
     /// with its byte offset in the stream (which keys the content key in force).
     pending_moof: Option<(u64, Vec<u8>)>,
@@ -90,6 +118,7 @@ impl Fmp4Demux {
         Self {
             buffer: FifoBuffer::default(),
             header: None,
+            tile_set: None,
             pending_moof: None,
             fragment_starts: FragmentStarts::default(),
             out_codec: VideoCodec::H264,
@@ -125,6 +154,9 @@ impl Fmp4Demux {
         self.pending_moof = None;
         self.fragment_starts = FragmentStarts::default();
         self.need_param_sets = true;
+        if let Some(tile_set) = &mut self.tile_set {
+            tile_set.samples.discard();
+        }
     }
 
     /// Share the cbcs key handle a `HlsSrc` publishes into (the auto-wired HLS
@@ -274,13 +306,28 @@ impl Fmp4Demux {
                 .expect("8-byte box header");
             match &kind {
                 b"moov" => {
-                    let header = parse_header(&self.buffer.as_slice()[..total]);
-                    self.buffer.discard(total);
-                    self.header = Some(header?);
+                    let moov = self.buffer.take_front(total);
+                    self.finish_tile_set(out).await?;
+                    (self.header, self.tile_set) = match starts_with_tile_base(&moov) {
+                        true => (
+                            Some(parse_tile_base_header(&moov)?),
+                            Some(TileSetTracks::read(&moov)?),
+                        ),
+                        false => (Some(parse_header(&moov)?), None),
+                    };
                 }
                 b"moof" => {
                     let moof = self.buffer.take_front(total);
                     self.announce_caps(&moof, out).await?;
+                    if let Some(tile_set) = &mut self.tile_set {
+                        let absent = find_box(&moof, b"moof").and_then(absent_samples);
+                        if let Some(absent) = absent {
+                            let joined =
+                                tile_set.samples.join_without(&absent, &tile_set.tracks)?;
+                            self.emit_samples(track_samples(joined), out).await?;
+                            continue;
+                        }
+                    }
                     self.pending_moof = Some((box_at, moof));
                 }
                 b"mdat" => {
@@ -297,8 +344,19 @@ impl Fmp4Demux {
                     let Some(header) = self.header.as_ref() else {
                         return Err(G2gError::CapsMismatch);
                     };
+                    if let Some(tile_set) = &mut self.tile_set {
+                        let stored = parse_fragments_multi(
+                            &frag,
+                            &tile_set.tracks,
+                            frag_at,
+                            &mut self.fragment_starts,
+                            None,
+                        )?;
+                        let joined = tile_set.samples.join(stored)?;
+                        self.emit_samples(track_samples(joined), out).await?;
+                        continue;
+                    }
                     let (timescale, codec) = (header.timescale, header.codec);
-                    let param_sets = header.param_sets.clone();
                     let cenc = header.cenc.clone();
 
                     let samples = self.parse_fragment_samples(
@@ -308,43 +366,66 @@ impl Fmp4Demux {
                         codec,
                         cenc.as_ref(),
                     )?;
-                    for s in samples {
-                        // M362 seek: hold samples from the keyframe at/before the
-                        // target until the target, then a fresh segment and them.
-                        let admitted = self.seek.admit(0, s.pts_ns, s.keyframe, s);
-                        if let Some(seg) = admitted.segment {
-                            out.push(PipelinePacket::Segment(seg)).await?;
-                        }
-                        for s in admitted {
-                            let opening = self.seek.opening_segment(s.pts_ns);
-                            if let Some(seg) = self.seek.lowered_segment(s.pts_ns).or(opening) {
-                                out.push(PipelinePacket::Segment(seg)).await?;
-                            }
-                            let mut annexb = s.annexb;
-                            if self.need_param_sets && !starts_with_param_set(&annexb, codec) {
-                                annexb = prepend_param_sets(&annexb, &param_sets, codec);
-                            }
-                            self.need_param_sets = false;
-                            let frame = Frame::from_system_bytes(
-                                annexb,
-                                FrameTiming {
-                                    pts_ns: s.pts_ns,
-                                    dts_ns: s.dts_ns,
-                                    duration_ns: s.duration_ns,
-                                    capture_ns: s.pts_ns,
-                                    arrival_ns: g2g_core::metrics::monotonic_ns(),
-                                    keyframe: s.keyframe, // fMP4 trun keyframe flag
-                                    ..FrameTiming::default()
-                                },
-                                self.sequence,
-                            );
-                            self.sequence += 1;
-                            out.push(PipelinePacket::DataFrame(frame)).await?;
-                        }
-                    }
+                    self.emit_samples(samples, out).await?;
                 }
                 // ftyp / styp / sidx / free / etc.: not needed for demux
                 _ => self.buffer.discard(total),
+            }
+        }
+        Ok(())
+    }
+
+    // the pictures still held go out with the tiles they have
+    async fn finish_tile_set(&mut self, out: &mut dyn OutputSink) -> Result<(), G2gError> {
+        let Some(tile_set) = &mut self.tile_set else {
+            return Ok(());
+        };
+        let joined = tile_set.samples.finish()?;
+        self.emit_samples(track_samples(joined), out).await
+    }
+
+    async fn emit_samples(
+        &mut self,
+        samples: Vec<Sample>,
+        out: &mut dyn OutputSink,
+    ) -> Result<(), G2gError> {
+        let Some(header) = &self.header else {
+            return Ok(());
+        };
+        let codec = header.codec;
+        let param_sets = header.param_sets.clone();
+        for s in samples {
+            // M362 seek: hold samples from the keyframe at/before the
+            // target until the target, then a fresh segment and them.
+            let admitted = self.seek.admit(0, s.pts_ns, s.keyframe, s);
+            if let Some(seg) = admitted.segment {
+                out.push(PipelinePacket::Segment(seg)).await?;
+            }
+            for s in admitted {
+                let opening = self.seek.opening_segment(s.pts_ns);
+                if let Some(seg) = self.seek.lowered_segment(s.pts_ns).or(opening) {
+                    out.push(PipelinePacket::Segment(seg)).await?;
+                }
+                let mut annexb = s.annexb;
+                if self.need_param_sets && !starts_with_param_set(&annexb, codec) {
+                    annexb = prepend_param_sets(&annexb, &param_sets, codec);
+                }
+                self.need_param_sets = false;
+                let frame = Frame::from_system_bytes(
+                    annexb,
+                    FrameTiming {
+                        pts_ns: s.pts_ns,
+                        dts_ns: s.dts_ns,
+                        duration_ns: s.duration_ns,
+                        capture_ns: s.pts_ns,
+                        arrival_ns: g2g_core::metrics::monotonic_ns(),
+                        keyframe: s.keyframe, // fMP4 trun keyframe flag
+                        ..FrameTiming::default()
+                    },
+                    self.sequence,
+                );
+                self.sequence += 1;
+                out.push(PipelinePacket::DataFrame(frame)).await?;
             }
         }
         Ok(())
@@ -379,12 +460,15 @@ impl AsyncElement for Fmp4Demux {
     }
 
     fn caps_constraint_as_transform(&self) -> CapsConstraint<'_> {
-        // ByteStream{IsoBmff} or a file's Mp4 in -> the video track out. The default codec is
-        // refined from the moov via CapsChanged at runtime (like tsdemux).
-        let codec = self.out_codec;
+        // ByteStream{IsoBmff} or a file's Mp4 in -> the video track out. The default codec, or the one
+        // downstream takes, is refined from the moov via CapsChanged at runtime (like tsdemux).
+        let mut codecs = OUTPUT_CODECS;
+        codecs.sort_by_key(|codec| *codec != self.out_codec);
         CapsConstraint::DerivedOutput(Box::new(move |input: &Caps| {
             if Self::accepts_input(input) {
-                CapsSet::one(crate::typefind::elementary_video_caps(codec))
+                CapsSet::from_alternatives(
+                    codecs.map(crate::typefind::elementary_video_caps).to_vec(),
+                )
             } else {
                 CapsSet::from_alternatives(Vec::new())
             }
@@ -460,7 +544,7 @@ impl AsyncElement for Fmp4Demux {
                         out.push(PipelinePacket::Flush).await?;
                     }
                 }
-                // Nothing to flush (incomplete trailing boxes are dropped); the
+                // Incomplete trailing boxes are dropped. The
                 // runner's transform arm forwards the EOS itself.
                 PipelinePacket::Eos => {
                     if self
@@ -470,6 +554,7 @@ impl AsyncElement for Fmp4Demux {
                     {
                         return Ok(());
                     }
+                    self.finish_tile_set(out).await?;
                     self.seek.end_and_wait_for_seek(out).await?;
                 }
                 PipelinePacket::CapsChanged(_) => {}
@@ -495,10 +580,9 @@ impl PadTemplates for Fmp4Demux {
         };
         Vec::from([
             PadTemplate::sink(CapsSet::one(Self::input_caps())),
-            PadTemplate::source(CapsSet::from_alternatives(Vec::from([
-                video(VideoCodec::H264),
-                video(VideoCodec::H265),
-            ]))),
+            PadTemplate::source(CapsSet::from_alternatives(
+                OUTPUT_CODECS.map(video).to_vec(),
+            )),
         ])
     }
 }

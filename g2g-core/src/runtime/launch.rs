@@ -3158,6 +3158,28 @@ fn expand_uri_sources(
                     continue;
                 }
             }
+            let source_and_decodebin = |source: &str, location: String| {
+                [
+                    Item::Element(ElementSpec {
+                        name: source.to_string(),
+                        props: alloc::vec![("location".to_string(), location)],
+                        instance: None,
+                        log_category: None,
+                    }),
+                    Item::Element(ElementSpec {
+                        name: "decodebin".to_string(),
+                        props: keys.clone(),
+                        instance: spec.instance.clone(),
+                        log_category: None,
+                    }),
+                ]
+            };
+            if !is_playbin {
+                if let Some((source, _)) = registry.manifest_streams(uri) {
+                    new_chain.extend(source_and_decodebin(source, uri.to_string()));
+                    continue;
+                }
+            }
             let built = registry
                 .build_uri_source(uri)
                 .map_err(|e: UriError| ParseError::Uri(alloc::format!("{uri}: {e:?}")))?;
@@ -3165,18 +3187,7 @@ fn expand_uri_sources(
                 .source_container_streams(built.source.as_ref(), &built.caps)
                 .filter(|_| !is_playbin);
             if let Some((location, _)) = local_container {
-                new_chain.push(Item::Element(ElementSpec {
-                    name: "filesrc".to_string(),
-                    props: alloc::vec![("location".to_string(), location)],
-                    instance: None,
-                    log_category: None,
-                }));
-                new_chain.push(Item::Element(ElementSpec {
-                    name: "decodebin".to_string(),
-                    props: keys,
-                    instance: spec.instance.clone(),
-                    log_category: None,
-                }));
+                new_chain.extend(source_and_decodebin("filesrc", location));
                 continue;
             }
             let caps = built.caps;

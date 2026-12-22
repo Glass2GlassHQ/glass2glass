@@ -96,7 +96,8 @@ use crate::fmp4segment::{earliest_media_ns, first_track_timeline, TrackTimeline}
 use crate::httperror::http_err;
 use crate::httpsrc::{cookie_jar, validate_cookies, COOKIES_PROPERTY};
 use crate::mpd::{
-    live_start_offset, parse, parse_sidx, ByteRange, LiveEdge, Mpd, Representation, ResolvedSegment,
+    live_start_offset, parse, parse_sidx, ByteRange, LiveEdge, Mpd, Period, Representation,
+    ResolvedSegment,
 };
 
 /// Fallback distance behind the live edge when the MPD suggests none, in ms.
@@ -132,6 +133,41 @@ fn parse_manifest(text: &str, sent_unix: f64) -> Result<(Mpd, RequestSpan), G2gE
     };
     let mpd = parse(text).map_err(|_| G2gError::CapsMismatch)?;
     Ok((mpd, request))
+}
+
+fn period_base_url(manifest_url: &str, mpd: &Mpd, period: &Period) -> String {
+    let mpd_base = match &mpd.base_url {
+        Some(base) => resolve_url(manifest_url, base),
+        None => String::from(manifest_url),
+    };
+    match &period.base_url {
+        Some(base) => resolve_url(&mpd_base, base),
+        None => mpd_base,
+    }
+}
+
+// the init segment a DashSrc without properties sends first, None when it plays MPEG-TS or a file with no init segment
+pub(crate) async fn first_init_segment(manifest_url: &str) -> Result<Option<Vec<u8>>, G2gError> {
+    let client = reqwest::Client::new();
+    let (mpd, _) = fetch_manifest(&client, manifest_url).await?;
+    let first = mpd
+        .periods
+        .iter()
+        .find_map(|period| Some((period, period.select(None)?)));
+    let Some((period, representation)) = first else {
+        return Ok(None);
+    };
+    let init = representation
+        .init()
+        .filter(|_| !representation.is_mpeg_ts());
+    let Some((init_url, init_range)) = init else {
+        return Ok(None);
+    };
+    let base = representation_base(&period_base_url(manifest_url, &mpd, period), representation);
+    let url = seg_url(&base, &init_url);
+    fetch_segment(&client, &url, init_range, FetchRetry::BUDGETED)
+        .await
+        .map(Some)
 }
 
 /// Convert a time in `timescale` units to nanoseconds.
@@ -718,15 +754,7 @@ impl SourceLoop for DashSrc {
             'manifest: loop {
                 let period = &mpd.periods[period_idx];
                 let period_start_ns = (period.start_secs * 1_000_000_000.0) as u64;
-                // Segment URIs resolve against the Period's BaseURL, itself
-                // resolved against the MPD BaseURL / the manifest URL.
-                let mut period_base = match &mpd.base_url {
-                    Some(b) => resolve_url(&self.url, b),
-                    None => self.url.clone(),
-                };
-                if let Some(b) = &period.base_url {
-                    period_base = resolve_url(&period_base, b);
-                }
+                let period_base = period_base_url(&self.url, &mpd, period);
                 let delay_secs = self.presentation_delay_secs(&mpd);
                 let edge = mpd.live_edge(period, delay_secs);
                 // `SegmentTemplate` ($Number$/$Time$, SegmentTimeline or @duration),

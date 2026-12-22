@@ -1083,7 +1083,15 @@ as before.
   plugs the hook's single-stream demuxer for the first stream that reaches
   `target`, and the `uridecodebin` launch macro expands to `filesrc location=X !
   decodebin`. A demuxer's pad template lists raw video, so a search from the
-  container caps alone ends at the demuxer with no decoder. When nothing
+  container caps alone ends at the demuxer with no decoder. A manifest URI has no
+  file to list, so `Registry::register_manifest_source` names the source element
+  that reads it and a hook that lists the streams behind it. `dash_streams` fetches
+  the MPD and the init segment of the Representation `dashsrc` picks, and
+  `dashsrc location=X ! decodebin` and `uridecodebin uri=X` then plug `qtdemux` with
+  that track, an H.265 tile set included. It declines MPEG-TS segments and an
+  encrypted track, whose keys can come from the MPD's license server during the
+  run, and both then plug `fmp4demux`. `dash_playbin` and `dash_uri_fanout` build
+  the `playbin` and named-pad forms from the same init segment. When nothing
   matches at the first byte, the sniff scans the header for an ADTS, AC-3,
   MPEG audio or MPEG-PS stream that starts later (a file cut mid-frame, or
   padded after its ID3v2 tag). An audio stream found there needs five frame

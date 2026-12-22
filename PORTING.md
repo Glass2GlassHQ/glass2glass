@@ -739,8 +739,8 @@ to hit.
   (str0m carries no FEC payload, so loss recovery is NACK/RTX only), and a run
   against LiveKit Cloud over a real TURN relay.
 - `playbin uri=hls://...` probes a master playlist and fans the variant out to its
-  elementary streams, but there is no DASH URI handler: point `dashsrc` at the
-  MPD and wire the demuxer and decoders explicitly.
+  elementary streams. `playbin uri=https://.../x.mpd` plays the one video or audio
+  track `dashsrc` picks, so a separate audio AdaptationSet stays silent.
 - Native dynamic-plugin loading (§7c) has two ABIs. The `declare_plugin!` path
   needs plugin and host to share a `g2g-core` version, a `rustc`, and the
   layout-affecting features; the frozen C ABI v2 loads across toolchains and from
