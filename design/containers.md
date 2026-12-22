@@ -2607,7 +2607,10 @@ Packager's form. A protected init segment with none of these fails. On MPEG-TS
 input `key-uri` writes `#EXT-X-KEY:METHOD=SAMPLE-AES,URI=<key-uri>,IV=0x<iv>`
 with the IV from `hlssink encryption-iv`, which must equal the `mpegtsmux`
 `encryption-iv` the segments were encrypted with, since the TS carries no IV.
-`fairplay-key-uri` on MPEG-TS input fails configure (`m2826_hlssink_ts_sample_aes`). The playlist
+`fairplay-key-uri` there writes a `com.apple.streamingkeydelivery` key with no
+`IV`, as Shaka Packager does, because the FairPlay license carries the IV, so the
+key server needs the `mpegtsmux` key and IV (`m2826_hlssink_ts_sample_aes`,
+`m2885_hls_ts_fairplay`). The playlist
 model keeps one key per format for each segment, a key staying in effect until one
 with its format replaces it, so the writer puts `METHOD=NONE` first when a format
 drops out. `hlssrc` decrypts with the `identity` key, fails a segment that has only

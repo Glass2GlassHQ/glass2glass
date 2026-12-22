@@ -282,7 +282,6 @@ libraries installed.
   `ALL`), encrypted content keys (`DeliveryDataList`), request headers or SigV4
   signing for key servers that authenticate other than by URL, and KIDs and
   period indexes that stay the same across an encoder restart.
-- `hlssink` FairPlay keys for SAMPLE-AES MPEG-TS segments.
 - `mpegtsmux` SAMPLE-AES for E-AC-3, once `mpegtsmux` carries E-AC-3.
 - SAMPLE-AES playback from a launch line: register `sampleaesdecrypt` and wire the
   `hlssrc` key handle to it and to `fmp4demux`.
