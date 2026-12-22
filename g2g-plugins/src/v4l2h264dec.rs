@@ -22,7 +22,7 @@ use crate::annexb::START_CODE_PREFIX;
 use crate::displayorder::PictureMeta;
 use crate::h264dpb::{
     chroma_rectangle, h264_dpb_slots, h264_frame_num_wrap, h264_max_frame_num,
-    h264_visible_picture, H264DecodeSession, H264Picture, H264PictureSlots, H264SessionShape,
+    h264_visible_picture, H264DpbState, H264Picture, H264PictureSlots, H264SessionShape,
     SESSION_SHAPE_CHANGED,
 };
 use crate::h264parse::{H264Pps, H264Sps, MALFORMED_SLICE_HEADER};
@@ -391,7 +391,7 @@ pub struct CapturePicture {
 #[derive(Debug)]
 struct V4l2Session {
     shape: H264SessionShape,
-    h264: H264DecodeSession,
+    h264: H264DpbState,
     request: MediaRequest,
     bitstream: Mapping,
     pictures: Vec<Mapping>,
@@ -553,7 +553,7 @@ impl V4l2Session {
 
         Ok(Self {
             shape: sps.session_shape(),
-            h264: H264DecodeSession::new(sps),
+            h264: H264DpbState::new(slots, usize::from(sps.max_num_ref_frames)),
             request,
             bitstream,
             pictures,
@@ -618,6 +618,11 @@ impl V4l2Session {
                 "H.264 scaling matrices are not supported",
             ));
         }
+        if picture.header.field_pic_flag {
+            return Err(V4l2DecodeError::StreamRefused(
+                "H.264 interlaced field pictures are not supported",
+            ));
+        }
         let slots = self.h264.begin_picture(picture)?;
         self.release_unreferenced_buffers();
         let buffer = free_capture_buffer(&self.exports, &self.slot_buffers)
@@ -672,7 +677,10 @@ impl V4l2Session {
         if done.flags & V4L2_BUF_FLAG_ERROR != 0 {
             return Err(V4l2DecodeError::CorruptPicture);
         }
-        let meta = self.h264.end_picture(picture, &slots)?;
+        let meta = self
+            .h264
+            .end_picture(picture, &slots)?
+            .expect("a frame picture has no second field to wait for");
         self.release_unreferenced_buffers();
         Ok((
             meta,

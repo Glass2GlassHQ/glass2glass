@@ -103,13 +103,21 @@ built on `dxva.h`. The parsing and reference code is shared with `vulkanvideodec
 
 | codec | accepted |
 | :--- | :--- |
-| H.264 | 8-bit 4:2:0, frames |
+| H.264 | 8-bit 4:2:0, frames and field pictures |
 | H.265 | Main and Main 10 |
 | AV1 | Main profile in 8 and 10 bits, not monochrome, up to 256 tiles |
 
 The scaling lists of an H.264 SPS and PPS are read in `h264scalinglists.rs`, which
 fills the lists a parameter set leaves out by the fall-back rules of table 7-2. Both
 this decoder and `vulkanvideodec` give the driver complete lists.
+
+Two H.264 field pictures (PAFF) decode into one texture, the second one into the
+lines the first left, and the frame leaves with the first field's timestamp.
+`H264DpbState` in `h264dpb.rs` pairs the fields and marks each field of a frame as a
+short-term or long-term reference by itself. `vulkanvideodec` uses the same state. It
+opens a field-coded stream with the interleaved-lines picture layout, and refuses
+field pictures on a driver without that layout. A field whose other field never
+comes is still a reference, but its frame is not shown.
 
 A device below decode tier 2, or one that needs reference-only allocations, is
 refused. H.265 parameter sets are checked against the ranges of the specification
@@ -243,8 +251,8 @@ Each capture buffer is exported once with `VIDIOC_EXPBUF`. A consumer that takes
 sample in both planes. A system-memory consumer gets the visible picture copied
 to tight NV12 in a buffer from a pool sized for the reorder depth and the frames
 downstream. When a consumer keeps every pooled copy, the copy goes to a fresh
-heap buffer. Only 8-bit 4:2:0 is accepted, and a stream
-with scaling matrices is refused.
+heap buffer. Only 8-bit 4:2:0 frame pictures are accepted, and a
+stream with scaling matrices or field pictures is refused.
 
 ## V4L2 stateless encode (Linux)
 
@@ -1724,10 +1732,9 @@ official one.
 
 The H.264 failures every backend shares are the Extended-profile FMO and SP
 slice vectors, which ffmpeg does not decode either. Every `vulkanvideodec`
-H.264 failure is a nonzero exit naming the coding tool: field pictures are
-refused at the slice header (MBAFF frame pictures decode), FMO at the PPS and
-SP slices at the slice header, so a stream the decoder cannot handle never ends
-as an empty or wrong success.
+H.264 failure is a nonzero exit naming the coding tool: FMO at the PPS and SP
+slices at the slice header, so a stream the decoder cannot handle never ends as
+an empty or wrong success.
 
 `vulkanvideodec` decodes AV1-TEST-VECTORS at 204 / 240 on the RTX 3060 (NVIDIA)
 and 240 / 240 on RADV (Rembrandt), 2026-10-21. The NVIDIA gap is the 36

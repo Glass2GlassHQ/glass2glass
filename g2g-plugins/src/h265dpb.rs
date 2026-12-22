@@ -212,6 +212,7 @@ impl H265References {
             discards_prior_pictures: starts_sequence
                 && (hdr.no_output_of_prior_pics_flag || hdr.is_cra()),
             dpb: None,
+            is_field_pair: false,
         };
         (meta, order)
     }

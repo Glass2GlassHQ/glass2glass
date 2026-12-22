@@ -26,7 +26,7 @@ mod hardware_decode;
 
 use g2g_core::memory::MemoryDomainKind;
 use g2g_core::AsyncElement;
-use h264_gpu_decoders::{decode, ffmpeg_md5s, md5s};
+use h264_gpu_decoders::{decode, ffmpeg_md5s, md5s, StampedUnit};
 
 // x264 with lists in the PPS: 4x4 and 8x8 weights, and two chroma lists left out
 const FIXTURE: &str = "h264_320x192_scaling_lists.h264";
@@ -34,9 +34,13 @@ const STREAM: &[u8] = include_bytes!("fixtures/h264_320x192_scaling_lists.h264")
 const PICTURE: (u32, u32) = (320, 192);
 
 fn pictures_match_ffmpeg<E: AsyncElement>(mut decoder: E) {
+    let access_units: Vec<StampedUnit> = annexb::access_units(STREAM)
+        .into_iter()
+        .map(|bytes| StampedUnit { bytes, pts_ns: 0 })
+        .collect();
     let pictures = decode(
         &mut decoder,
-        &annexb::access_units(STREAM),
+        &access_units,
         PICTURE,
         MemoryDomainKind::System,
     );

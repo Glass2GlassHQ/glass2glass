@@ -223,13 +223,19 @@ pub(crate) fn h264_picture_parameters(picture: &DxvaH264Picture<'_>) -> DxvaPict
     let mut frame_num_list = [0; DXVA_H264_REFERENCE_FRAMES];
     let mut used_for_reference_flags = 0u32;
     let mut non_existing_frame_flags = 0u16;
+    let of_fields = |counts: [i32; 2], fields: [bool; 2]| {
+        core::array::from_fn(|field| if fields[field] { counts[field] } else { 0 })
+    };
     for (entry, (slot, reference)) in picture.references.iter().enumerate() {
+        let reference_fields = reference.reference_fields();
         let long_term = reference.long_term_frame_idx.is_some();
         reference_frame_list[entry] = picture_entry(*slot, long_term);
-        field_order_count_list[entry] = reference.field_order_counts;
+        field_order_count_list[entry] = of_fields(reference.field_order_counts, reference_fields);
         frame_num_list[entry] = reference.long_term_frame_idx.unwrap_or(reference.frame_num) as u16;
         // dxva.h: bit 2i marks the top field of entry i used for reference, bit 2i+1 the bottom
-        used_for_reference_flags |= 0b11 << (2 * entry);
+        for (field, used) in reference_fields.into_iter().enumerate() {
+            used_for_reference_flags |= u32::from(used) << (2 * entry + field);
+        }
         if reference.non_existing {
             non_existing_frame_flags |= 1 << entry;
         }
@@ -248,7 +254,10 @@ pub(crate) fn h264_picture_parameters(picture: &DxvaH264Picture<'_>) -> DxvaPict
         reserved_16_bits: 3,
         status_report_feedback_number: 1,
         reference_frame_list,
-        current_field_order_count: picture.order.field_order_counts,
+        current_field_order_count: of_fields(
+            picture.order.field_order_counts,
+            header.coded_fields(),
+        ),
         field_order_count_list,
         pic_init_qs_minus26: pps.pic_init_qs_minus26,
         chroma_qp_index_offset: pps.chroma_qp_index_offset,

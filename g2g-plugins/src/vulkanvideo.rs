@@ -124,6 +124,8 @@ pub struct VulkanVideoDecodeCaps {
     /// The decoded picture is written into its DPB reference image. When false the
     /// decoder pairs each slot with a separate output image.
     pub dpb_and_output_coincide: bool,
+    // H.264 field pictures decode into the alternate lines of a frame
+    pub h264_interleaved_fields: bool,
     // false means every reference slot of a session must be a layer of one image
     pub separate_reference_images: bool,
     pub(crate) h265_one_ctb_wide_wavefront_decodes_wrong: bool,
@@ -373,6 +375,10 @@ pub unsafe fn probe_physical_device(
     let h265_one_ctb_wide_wavefront_decodes_wrong =
         h265_one_ctb_wide_wavefront_decodes_wrong(driver.driver_id, driver_version);
 
+    let h264_interleaved_fields = codec == VulkanVideoCodec::H264
+        // SAFETY: `phys` is enumerated from `raw_instance`, and the driver has the decode extensions
+        && unsafe { supports_h264_interleaved_fields(&video_instance, phys) };
+
     Ok(VulkanVideoDecodeCaps {
         decode_queue_family,
         min_coded_extent,
@@ -383,10 +389,35 @@ pub unsafe fn probe_physical_device(
         min_bitstream_buffer_size_alignment,
         picture_access_granularity,
         dpb_and_output_coincide,
+        h264_interleaved_fields,
         separate_reference_images,
         h265_one_ctb_wide_wavefront_decodes_wrong,
         std_header_version,
     })
+}
+
+/// # Safety
+/// `phys` must be a physical device of `video_instance`'s instance with the
+/// H.264 decode extensions.
+unsafe fn supports_h264_interleaved_fields(
+    video_instance: &ash::khr::video_queue::Instance,
+    phys: vk::PhysicalDevice,
+) -> bool {
+    let interleaved = h264_profile(INTERLEAVED_FIELDS);
+    let mut decode_caps = vk::VideoDecodeCapabilitiesKHR::default();
+    let mut h264_caps = vk::VideoDecodeH264CapabilitiesKHR::default();
+    let mut caps = vk::VideoCapabilitiesKHR::default()
+        .push_next(&mut decode_caps)
+        .push_next(&mut h264_caps);
+    // SAFETY: contract above, and the profile and capability chains outlive the call.
+    let ret = unsafe {
+        (video_instance
+            .fp()
+            .get_physical_device_video_capabilities_khr)(
+            phys, &interleaved.profile, &mut caps
+        )
+    };
+    ret == vk::Result::SUCCESS
 }
 
 /// Round a coded picture extent up to whole `granularity` blocks. The device
@@ -423,9 +454,8 @@ use crate::annexb::{h264_nal_type, h265_nal_type, nal_units_any};
 use crate::displayorder::ReorderBuffer;
 pub use crate::displayorder::{H265DpbOccupancy, PictureMeta};
 use crate::h264dpb::{
-    crop_rectangle, h264_max_frame_num, h264_picture_meta, h264_picture_order, split_h264_pictures,
-    H264ParameterSetTable, H264Picture, H264References, H264SessionShape, RefPic,
-    CHROMA_420_CROP_UNIT, DPB_FULL,
+    crop_rectangle, split_h264_pictures, FieldMark, H264DpbState, H264ParameterSetTable,
+    H264Picture, H264SessionShape, RefPic, CHROMA_420_CROP_UNIT,
 };
 pub use crate::h264parse::{
     extract_h264_parameter_sets, parse_h264_pps, parse_h264_slice_header, parse_h264_sps,
@@ -2428,7 +2458,10 @@ struct H264Profile {
     _h264: alloc::boxed::Box<vk::VideoDecodeH264ProfileInfoKHR<'static>>,
 }
 
-fn h264_profile() -> H264Profile {
+const INTERLEAVED_FIELDS: vk::VideoDecodeH264PictureLayoutFlagsKHR =
+    vk::VideoDecodeH264PictureLayoutFlagsKHR::INTERLACED_INTERLEAVED_LINES;
+
+fn h264_profile(picture_layout: vk::VideoDecodeH264PictureLayoutFlagsKHR) -> H264Profile {
     let mut usage = alloc::boxed::Box::new(
         vk::VideoDecodeUsageInfoKHR::default()
             .video_usage_hints(vk::VideoDecodeUsageFlagsKHR::DEFAULT),
@@ -2436,7 +2469,7 @@ fn h264_profile() -> H264Profile {
     let h264 = alloc::boxed::Box::new(
         vk::VideoDecodeH264ProfileInfoKHR::default()
             .std_profile_idc(vk::native::StdVideoH264ProfileIdc_STD_VIDEO_H264_PROFILE_IDC_HIGH)
-            .picture_layout(vk::VideoDecodeH264PictureLayoutFlagsKHR::PROGRESSIVE),
+            .picture_layout(picture_layout),
     );
     let mut profile = vk::VideoProfileInfoKHR::default()
         .video_codec_operation(vk::VideoCodecOperationFlagsKHR::DECODE_H264)
@@ -4485,6 +4518,7 @@ pub struct H264DecodeSession {
     /// when the stream's pictures are below the device's minimum coded extent.
     pub output_extent: (u32, u32),
     pub output_offset: (u32, u32),
+    picture_layout: vk::VideoDecodeH264PictureLayoutFlagsKHR,
 }
 
 impl core::fmt::Debug for H264DecodeSession {
@@ -5016,7 +5050,13 @@ impl VulkanVideoDevice {
     ) -> Result<H264DecodeSession, VulkanVideoError> {
         self.refuse_undecodable_extent(max_w, max_h)?;
         self.refuse_oversized_extent(max_w, max_h)?;
-        let prof = h264_profile();
+        let picture_layout = if ps.sps.fields_per_frame() == 2 && self.caps.h264_interleaved_fields
+        {
+            INTERLEAVED_FIELDS
+        } else {
+            vk::VideoDecodeH264PictureLayoutFlagsKHR::PROGRESSIVE
+        };
+        let prof = h264_profile(picture_layout);
         // H.264 decode is 8-bit here (High profile, NV12); High 10 is out of scope.
         let (picture_format, reference_format) = self.session_picture_formats(&prof.profile, 8)?;
 
@@ -5120,6 +5160,7 @@ impl VulkanVideoDevice {
             coded_extent: (w, h),
             output_extent: (out_w, out_h),
             output_offset: (output_left, output_top),
+            picture_layout,
         })
     }
 
@@ -5478,7 +5519,7 @@ impl VulkanVideoDevice {
         let (w, h) = session.coded_extent;
         let image_extent = self.picture_image_extent((w, h));
         let slice = extract_first_idr_slice(idr_au).ok_or(VulkanVideoError::NoDecodableSlice)?;
-        let prof = h264_profile();
+        let prof = h264_profile(session.picture_layout);
         let (dpb, output) = self.create_picture_pair(
             image_extent,
             session.picture_format,
@@ -5711,7 +5752,7 @@ impl VulkanVideoDevice {
     ) -> Result<(), VulkanVideoError> {
         let picture = output.unwrap_or(dpb);
         let dev = &self.raw_device;
-        let prof = h264_profile();
+        let prof = h264_profile(session.picture_layout);
 
         let size_align = self.caps.min_bitstream_buffer_size_alignment.max(1);
         let buf_size = round_up(slice.len() as u64, size_align);
@@ -5773,9 +5814,11 @@ impl VulkanVideoDevice {
             .picture_resource(&picres);
         let std_cur = std_ref_info(&RefPic {
             frame_num: 0,
+            field_marks: [FieldMark::ShortTerm; 2],
             field_order_counts: [0, 0],
             long_term_frame_idx: None,
             non_existing: false,
+            coded_as_fields: false,
         });
         let mut dpb_cur = vk::VideoDecodeH264DpbSlotInfoKHR::default().std_reference_info(&std_cur);
         let setup_slot = vk::VideoReferenceSlotInfoKHR::default()
@@ -5873,7 +5916,7 @@ impl VulkanVideoDevice {
         let (w, h) = session.coded_extent;
         let (image_w, image_h) = self.picture_image_extent((w, h));
         let slice = extract_first_idr_slice(idr_au).ok_or(VulkanVideoError::NoDecodableSlice)?;
-        let prof = h264_profile();
+        let prof = h264_profile(session.picture_layout);
 
         // NV12 decode target, shared CONCURRENT between the decode and compute
         // families so the compute pass samples it with no ownership transfer.
@@ -6658,7 +6701,7 @@ impl VulkanVideoDevice {
         // being decoded (raised by a `set_dpb_slots` request, capped by the device).
         let num_slots = self.dpb_slot_count(max_num_ref_frames + 1);
 
-        let profile = h264_profile();
+        let profile = h264_profile(session.picture_layout);
         let color = VideoColorSpace::from_cicp(
             ps.sps.matrix_coefficients,
             ps.sps.transfer_characteristics,
@@ -6684,12 +6727,12 @@ impl VulkanVideoDevice {
         Ok(H264DpbDecoder {
             core,
             profile,
-            references: H264References::new(num_slots, max_num_ref_frames),
+            dpb: H264DpbState::new(num_slots, max_num_ref_frames),
+            decodes_fields: session.picture_layout == INTERLEAVED_FIELDS,
             session_shape: ps.sps.session_shape(),
             parsed_sets: H264ParameterSetTable::of(ps),
             session_sets: H264ParameterSetTable::of(ps),
             replaced_parameters: None,
-            poc: crate::poc::H264PocState::default(),
         })
     }
 
@@ -7051,7 +7094,8 @@ pub struct H264DpbDecoder {
     core: DpbCore,
     /// Kept alive: the DPB-image and bitstream-buffer profile lists point into it.
     profile: H264Profile,
-    references: H264References,
+    dpb: H264DpbState,
+    decodes_fields: bool,
     /// The SPS shape the session and DPB were built for.
     session_shape: H264SessionShape,
     /// The newest parameter set of each id seen in the stream, which slices are
@@ -7061,8 +7105,6 @@ pub struct H264DpbDecoder {
     session_sets: H264ParameterSetTable,
     // after `core`, so the decodes still using it finish before it is destroyed
     replaced_parameters: Option<ReplacedSessionParameters>,
-    /// Picture-order-count derivation, carried across pictures in decoding order.
-    poc: crate::poc::H264PocState,
 }
 
 /// GPU-texture mode context for the `*DpbDecoder`s: the persistent NV12 -> RGBA
@@ -7151,7 +7193,36 @@ unsafe impl Send for MappedPointer {}
 #[derive(Debug)]
 struct InFlightDecode {
     dpb_slot: usize,
-    region: ReadbackRegion,
+    // `None` for a first field, which is read back with its second one
+    region: Option<ReadbackRegion>,
+}
+
+/// Where a submitted picture goes besides its DPB slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DecodeOutput {
+    /// Stays on the GPU, and the submission is waited or chained.
+    Texture,
+    /// Pipelined through the ring and read back at this size.
+    Readback((u32, u32)),
+    /// Pipelined through the ring, not read back.
+    ReadbackLater,
+}
+
+/// The DPB slot a picture decodes into.
+#[derive(Debug, Clone, Copy)]
+struct DecodeTarget {
+    slot: usize,
+    /// The slot already has the first field of this frame, which must survive.
+    adds_second_field: bool,
+}
+
+impl DecodeTarget {
+    fn new_picture(slot: usize) -> Self {
+        Self {
+            slot,
+            adds_second_field: false,
+        }
+    }
 }
 
 /// Codec-independent Vulkan Video decode plumbing shared by every `*DpbDecoder`
@@ -7484,8 +7555,8 @@ impl DpbCore {
 
     /// Record one picture's decode into `cb`: the UNDEFINED -> DPB barrier on the
     /// slot image (plus UNDEFINED -> DST on the paired output image in the
-    /// distinct model), begin/decode/end video coding, the session `RESET` control
-    /// when `issue_reset`, and, for the system path, an NV12 copy out of the
+    /// distinct model), a second field keeping what the images have,
+    /// begin/decode/end video coding, the session `RESET` control when `issue_reset`, and, for the system path, an NV12 copy out of the
     /// picture image into `self.readback` at `readback`. A coincide slot is
     /// returned to DPB layout after that copy so it stays a reference; a distinct
     /// output image is never a reference and is left as the copy found it.
@@ -7502,13 +7573,20 @@ impl DpbCore {
         cb: vk::CommandBuffer,
         begin_info: &vk::VideoBeginCodingInfoKHR,
         decode_info: &vk::VideoDecodeInfoKHR,
-        target: usize,
+        target: DecodeTarget,
         issue_reset: bool,
         readback: Option<ReadbackRegion>,
     ) -> Result<(), vk::Result> {
         let dev = &self.raw_device;
-        let slot = &self.slots[target];
-        let picture = self.decoded_picture(target);
+        let slot = &self.slots[target.slot];
+        let picture = self.decoded_picture(target.slot);
+        let previous_layout = |decoded: vk::ImageLayout| {
+            if target.adds_second_field {
+                decoded
+            } else {
+                vk::ImageLayout::UNDEFINED
+            }
+        };
         let control_info =
             vk::VideoCodingControlInfoKHR::default().flags(vk::VideoCodingControlFlagsKHR::RESET);
         let end_info = vk::VideoEndCodingInfoKHR::default();
@@ -7534,7 +7612,7 @@ impl DpbCore {
                 .src_access_mask(src_access)
                 .dst_stage_mask(vk::PipelineStageFlags2::VIDEO_DECODE_KHR)
                 .dst_access_mask(DECODE_READ_WRITE)
-                .old_layout(vk::ImageLayout::UNDEFINED)
+                .old_layout(previous_layout(vk::ImageLayout::VIDEO_DECODE_DPB_KHR))
                 .new_layout(vk::ImageLayout::VIDEO_DECODE_DPB_KHR)
                 .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                 .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
@@ -7545,7 +7623,7 @@ impl DpbCore {
                 .src_access_mask(src_access)
                 .dst_stage_mask(vk::PipelineStageFlags2::VIDEO_DECODE_KHR)
                 .dst_access_mask(DECODE_READ_WRITE)
-                .old_layout(vk::ImageLayout::UNDEFINED)
+                .old_layout(previous_layout(vk::ImageLayout::VIDEO_DECODE_DST_KHR))
                 .new_layout(vk::ImageLayout::VIDEO_DECODE_DST_KHR)
                 .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                 .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
@@ -7609,28 +7687,30 @@ impl DpbCore {
     /// control on the first operation (or after a reset). This is the shared,
     /// codec-agnostic GPU command path for all `*DpbDecoder`s.
     ///
-    /// `readback_extent == None` (texture path) is synchronous: it waits the decode
-    /// fence before returning, leaving the slot in `VIDEO_DECODE_DPB_KHR` layout
-    /// for the compute pass. `readback_extent == Some` (NV12 path, the picture's
-    /// size) is pipelined through the decode ring: it retires the oldest in-flight
-    /// slot if the ring is full (reading its frame into `self.ready`) and records +
-    /// submits this picture without waiting.
+    /// [`DecodeOutput::Texture`] is synchronous: it waits the decode fence before
+    /// returning, leaving the slot in `VIDEO_DECODE_DPB_KHR` layout for the compute
+    /// pass. The other outputs are pipelined through the decode ring: it retires the
+    /// oldest in-flight slot if the ring is full (reading its frame into
+    /// `self.ready`) and records + submits this picture without waiting.
     fn record_and_submit(
         &mut self,
         begin_info: &vk::VideoBeginCodingInfoKHR,
         decode_info: &vk::VideoDecodeInfoKHR,
-        target: usize,
-        readback_extent: Option<(u32, u32)>,
+        target: DecodeTarget,
+        output: DecodeOutput,
     ) -> Result<(), VulkanVideoError> {
         let resets_session = self.first;
-        match readback_extent {
-            Some(extent) => self.submit_ring(begin_info, decode_info, target, extent),
-            None => self.submit_texture(begin_info, decode_info, target),
+        match output {
+            DecodeOutput::Readback(extent) => {
+                self.submit_ring(begin_info, decode_info, target, Some(extent))
+            }
+            DecodeOutput::ReadbackLater => self.submit_ring(begin_info, decode_info, target, None),
+            DecodeOutput::Texture => self.submit_texture(begin_info, decode_info, target),
         }?;
         if resets_session {
             self.set_up_slots.fill(false);
         }
-        self.set_up_slots[target] = true;
+        self.set_up_slots[target.slot] = true;
         Ok(())
     }
 
@@ -7643,7 +7723,7 @@ impl DpbCore {
         &mut self,
         begin_info: &vk::VideoBeginCodingInfoKHR,
         decode_info: &vk::VideoDecodeInfoKHR,
-        target: usize,
+        target: DecodeTarget,
     ) -> Result<(), VulkanVideoError> {
         if self.chain_next {
             self.chain_next = false;
@@ -7698,7 +7778,7 @@ impl DpbCore {
         &mut self,
         begin_info: &vk::VideoBeginCodingInfoKHR,
         decode_info: &vk::VideoDecodeInfoKHR,
-        target: usize,
+        target: DecodeTarget,
     ) -> Result<(), VulkanVideoError> {
         let issue_reset = self.first;
         let sem_dc = self
@@ -7756,13 +7836,15 @@ impl DpbCore {
         &mut self,
         begin_info: &vk::VideoBeginCodingInfoKHR,
         decode_info: &vk::VideoDecodeInfoKHR,
-        target: usize,
-        extent: (u32, u32),
+        target: DecodeTarget,
+        readback_extent: Option<(u32, u32)>,
     ) -> Result<(), VulkanVideoError> {
-        let layout = self.readback_layout_at(extent)?;
+        let layout = readback_extent
+            .map(|extent| self.readback_layout_at(extent))
+            .transpose()?;
         // a copy on another queue may still be reading the picture this decode overwrites
         if self.copy_pool.is_some() {
-            let mut waited_slots = alloc::vec![target];
+            let mut waited_slots = alloc::vec![target.slot];
             // on a coincide driver that copy also moves each reference out of the decode layout
             if !self.distinct() {
                 waited_slots.extend(reference_slot_indices(begin_info));
@@ -7774,13 +7856,13 @@ impl DpbCore {
             self.retire_slot(idx)?;
         }
         let issue_reset = self.first;
-        let region = ReadbackRegion {
+        let region = layout.map(|layout| ReadbackRegion {
             offset: idx as u64 * self.readback_stride,
             layout,
-        };
+        });
         let cb = self.ring[idx].cb;
         let fence = self.ring[idx].fence;
-        let copy = self.ring[idx].copy;
+        let copy = self.ring[idx].copy.zip(region);
 
         // SAFETY: the slot's command buffers are in the reset state (their previous
         // submission was waited when the slot was retired above, or they are
@@ -7791,7 +7873,7 @@ impl DpbCore {
             // The copy rides in the decode's own command buffer unless it has to run
             // on another queue, where it becomes a second submission chained on the
             // slot's semaphore.
-            let inline_region = copy.is_none().then_some(region);
+            let inline_region = region.filter(|_| copy.is_none());
             self.record_decode(
                 cb,
                 begin_info,
@@ -7810,8 +7892,8 @@ impl DpbCore {
                     let submit = vk::SubmitInfo::default().command_buffers(&cbs);
                     dev.queue_submit(self.decode_queue, core::slice::from_ref(&submit), fence)
                 }
-                Some((copy_cb, sem)) => {
-                    self.record_copy_command_buffer(copy_cb, target, region)
+                Some(((copy_cb, sem), region)) => {
+                    self.record_copy_command_buffer(copy_cb, target.slot, region)
                         .map_err(VulkanVideoError::QueryFailed)?;
                     let signal = [sem];
                     let decode_submit = vk::SubmitInfo::default()
@@ -7849,7 +7931,7 @@ impl DpbCore {
             submitted.map_err(VulkanVideoError::QueryFailed)?;
         }
         self.ring[idx].in_flight = Some(InFlightDecode {
-            dpb_slot: target,
+            dpb_slot: target.slot,
             region,
         });
         self.ring_next = (idx + 1) % DECODE_RING_DEPTH;
@@ -7896,8 +7978,10 @@ impl DpbCore {
             dev.wait_for_fences(&[fence], true, u64::MAX)
                 .map_err(VulkanVideoError::QueryFailed)?
         };
-        let frame = self.read_back_nv12(inf.region);
-        self.ready.push_back(frame);
+        if let Some(region) = inf.region {
+            let frame = self.read_back_nv12(region);
+            self.ready.push_back(frame);
+        }
         Ok(())
     }
 
@@ -8136,9 +8220,39 @@ impl core::fmt::Debug for H264DpbDecoder {
         f.debug_struct("H264DpbDecoder")
             .field("coded_extent", &self.core.coded_extent)
             .field("dpb_slots", &self.core.slots.len())
-            .field("max_num_ref_frames", &self.references.max_num_ref_frames)
             .finish_non_exhaustive()
     }
+}
+
+// the one or two pictures that code a frame, and what they decode to
+#[derive(Debug)]
+struct CodedH264Frame<'p, 's> {
+    pictures: &'p [H264Picture<'s>],
+    meta: PictureMeta,
+}
+
+// a field without its other field joins the pictures of the frame after it
+fn coded_h264_frames<'p, 's>(
+    pictures: &'p [H264Picture<'s>],
+    dpb_slots: usize,
+) -> Result<alloc::vec::Vec<CodedH264Frame<'p, 's>>, StreamRefused> {
+    let mut frames = alloc::vec::Vec::with_capacity(pictures.len());
+    let Some(first) = pictures.first() else {
+        return Ok(frames);
+    };
+    let mut dpb = H264DpbState::new(dpb_slots, usize::from(first.sps.max_num_ref_frames));
+    let mut start = 0;
+    for (index, picture) in pictures.iter().enumerate() {
+        let slots = dpb.begin_picture(picture)?;
+        if let Some(meta) = dpb.end_picture(picture, &slots)? {
+            frames.push(CodedH264Frame {
+                pictures: &pictures[start..=index],
+                meta,
+            });
+            start = index + 1;
+        }
+    }
+    Ok(frames)
 }
 
 impl H264DpbDecoder {
@@ -8203,8 +8317,9 @@ impl H264DpbDecoder {
         let mut metas = alloc::vec::Vec::with_capacity(pictures.len());
         let mut frames = alloc::vec::Vec::new();
         for picture in pictures {
-            let (_target, meta) = self.decode_into_slot(&picture, true)?;
-            metas.push(meta);
+            if let Some((_target, meta)) = self.decode_into_slot(&picture, true)? {
+                metas.push(meta);
+            }
             while let Some(f) = self.core.ready.pop_front() {
                 frames.push(f);
             }
@@ -8268,13 +8383,15 @@ impl H264DpbDecoder {
         let pictures = split_h264_pictures(&mut self.parsed_sets, stream)?;
         let mut textures = alloc::vec::Vec::with_capacity(pictures.len());
         for picture in pictures {
-            textures.push(self.decode_picture_to_texture(&picture)?);
+            if let Some((texture, _meta)) = self.decode_picture_to_texture(&picture)? {
+                textures.push(texture);
+            }
         }
         Ok(reorder_to_display_order(textures, &metas))
     }
 
     /// Streaming decode of one access unit to GPU-resident RGBA textures: one
-    /// `(PictureMeta, wgpu::Texture)` per coded picture, in CODING order, with
+    /// `(PictureMeta, wgpu::Texture)` per frame it completes, in CODING order, with
     /// the DPB / POC state left intact across calls (unlike
     /// [`decode_all_to_textures`](Self::decode_all_to_textures), whose indexing
     /// pass resets it, making it whole-stream-only). A streaming caller reorders
@@ -8292,14 +8409,10 @@ impl H264DpbDecoder {
         let mut metas = alloc::vec::Vec::with_capacity(pictures.len());
         let mut textures = alloc::vec::Vec::with_capacity(pictures.len());
         for picture in pictures {
-            let (w, h) = self.core.output_extent;
-            self.core.chain_next = true;
-            let (target, meta) = self.decode_into_slot(&picture, false)?;
-            // SAFETY: same contract as `decode_picture_to_texture` (the slot was
-            // just decoded, SAMPLED + CONCURRENT, chained via `sem_dc`).
-            let texture = unsafe { self.core.convert_picture_chained(target, w, h) }?;
-            metas.push(meta);
-            textures.push(texture);
+            if let Some((texture, meta)) = self.decode_picture_to_texture(&picture)? {
+                metas.push(meta);
+                textures.push(texture);
+            }
         }
         Ok((metas, textures))
     }
@@ -8313,16 +8426,15 @@ impl H264DpbDecoder {
         // Discard any pipelined system-path decodes still in flight (a seek drops
         // pending output) before reusing the ring.
         self.core.abort_ring();
-        self.references.clear();
-        self.poc = crate::poc::H264PocState::default();
+        self.dpb.reset();
         // Re-issue the session RESET control on the next decode (a discontinuity).
         self.core.first = true;
     }
 
-    /// Index every coded picture in the stream without decoding: one
-    /// [`PictureMeta`] per picture in decoding order (keyframe flag, `frame_num`,
-    /// POC). Runs the same POC state machine `decode_all` uses, then [`reset`]s
-    /// the tracking state so a subsequent decode starts clean. This is the GOP /
+    /// Index every coded frame in the stream without decoding: one
+    /// [`PictureMeta`] per frame in decoding order (keyframe flag, `frame_num`,
+    /// POC), the two field pictures of a frame counting once. Runs the same POC
+    /// state machine `decode_all` uses, then [`reset`]s the tracking state so a subsequent decode starts clean. This is the GOP /
     /// keyframe map a random-access player seeks against.
     ///
     /// [`reset`]: Self::reset
@@ -8331,14 +8443,10 @@ impl H264DpbDecoder {
         stream: &[u8],
     ) -> Result<alloc::vec::Vec<PictureMeta>, VulkanVideoError> {
         let pictures = split_h264_pictures(&mut self.parsed_sets, stream)?;
-        let mut metas = alloc::vec::Vec::with_capacity(pictures.len());
-        for picture in &pictures {
-            let order = h264_picture_order(&mut self.poc, &picture.header, &picture.sps);
-            metas.push(h264_picture_meta(&picture.header, &order));
-        }
-        // Computing POC advanced the tracking state; reset it for a real decode.
+        let frames = coded_h264_frames(&pictures, self.core.slots.len())?;
+        // a decode of these pictures starts over at the first one
         self.reset();
-        Ok(metas)
+        Ok(frames.into_iter().map(|frame| frame.meta).collect())
     }
 
     /// Decode the run of pictures `start..=target` (decoding order) and return
@@ -8358,14 +8466,18 @@ impl H264DpbDecoder {
             return Err(VulkanVideoError::NoComputeQueue);
         }
         let pictures = split_h264_pictures(&mut self.parsed_sets, stream)?;
-        if start > target || target >= pictures.len() {
+        let frames = coded_h264_frames(&pictures, self.core.slots.len())?;
+        if start > target || target >= frames.len() {
             return Err(VulkanVideoError::UnsupportedStream);
         }
         // The run-up references (start..target): decode into DPB slots, no texture.
-        for picture in &pictures[start..target] {
+        for picture in frames[start..target]
+            .iter()
+            .flat_map(|frame| frame.pictures)
+        {
             self.decode_into_slot(picture, false)?;
         }
-        self.decode_picture_to_texture(&pictures[target])
+        self.decode_frame_to_texture(&frames[target])
     }
 
     /// Like [`decode_range_to_texture`](Self::decode_range_to_texture) but
@@ -8387,12 +8499,13 @@ impl H264DpbDecoder {
             return Err(VulkanVideoError::NoComputeQueue);
         }
         let pictures = split_h264_pictures(&mut self.parsed_sets, stream)?;
-        if start > target || target >= pictures.len() {
+        let frames = coded_h264_frames(&pictures, self.core.slots.len())?;
+        if start > target || target >= frames.len() {
             return Err(VulkanVideoError::UnsupportedStream);
         }
         let mut out = alloc::vec::Vec::with_capacity(target - start + 1);
-        for (offset, picture) in pictures[start..=target].iter().enumerate() {
-            out.push((start + offset, self.decode_picture_to_texture(picture)?));
+        for (offset, frame) in frames[start..=target].iter().enumerate() {
+            out.push((start + offset, self.decode_frame_to_texture(frame)?));
         }
         Ok(out)
     }
@@ -8441,52 +8554,56 @@ impl H264DpbDecoder {
     /// display-order key without re-running the POC state machine.
     /// `to_system == true` pipelines the decode through the ring and reads the
     /// NV12 back (system-memory path); `false` leaves the frame on the GPU (the
-    /// texture path).
+    /// texture path). `None` for the first field of a frame.
     fn decode_into_slot(
         &mut self,
         picture: &H264Picture<'_>,
         to_system: bool,
-    ) -> Result<(usize, PictureMeta), VulkanVideoError> {
+    ) -> Result<Option<(usize, PictureMeta)>, VulkanVideoError> {
         let header = &picture.header;
-        let max_frame_num = h264_max_frame_num(&picture.sps);
-        self.bind_parameter_sets(&picture.sps, &picture.pps)?;
-        let order = h264_picture_order(&mut self.poc, header, &picture.sps);
-
-        // An IDR resets the reference state: all DPB slots are freed before the
-        // picture is decoded (it uses no references).
-        if header.is_idr {
-            self.references.clear();
+        if header.field_pic_flag && !self.decodes_fields {
+            return Err(VulkanVideoError::StreamRefused(
+                "the GPU decodes no H.264 interlaced field pictures",
+            ));
         }
-        self.references.fill_frame_num_gap(header, &picture.sps)?;
+        self.bind_parameter_sets(&picture.sps, &picture.pps)?;
+        let slots = self.dpb.begin_picture(picture)?;
 
         // The active references for this decode are every slot currently holding
         // a reference picture. The driver builds the actual RefPicList from the
         // slice headers; we just supply the candidate set + their FrameNum/POC.
         // Vulkan rejects a reference slot no decode has set up since the session reset,
         // which a stream that does not start at an IDR can still hit.
-        let active: alloc::vec::Vec<(usize, RefPic)> = self
+        let active: alloc::vec::Vec<(usize, RefPic)> = slots
             .references
-            .active()
-            .into_iter()
+            .iter()
+            .copied()
             .filter(|(slot, reference)| !reference.non_existing || self.core.set_up_slots[*slot])
             .collect();
-        let target = self.references.free_slot().ok_or(DPB_FULL)?;
 
         let gaps_allowed = picture.sps.gaps_in_frame_num_value_allowed_flag != 0;
         if self.core.first && header.is_idr && gaps_allowed {
-            self.set_up_every_slot(picture, order.field_order_counts, target)?;
+            self.set_up_every_slot(picture, slots.order.field_order_counts, slots.target)?;
         }
+        let completes_a_frame = slots.completes_a_frame(header);
+        // only the picture a conversion follows signals its semaphore
+        self.core.chain_next &= completes_a_frame;
         self.submit_decode(
             picture,
-            order.field_order_counts,
-            target,
+            slots.order.field_order_counts,
+            DecodeTarget {
+                slot: slots.target,
+                adds_second_field: slots.first_field.is_some(),
+            },
             &active,
-            to_system,
+            match (to_system, completes_a_frame) {
+                (false, _) => DecodeOutput::Texture,
+                (true, true) => DecodeOutput::Readback(self.core.output_extent),
+                (true, false) => DecodeOutput::ReadbackLater,
+            },
         )?;
-        self.references
-            .mark_current(target, header, max_frame_num, &order)?;
-
-        Ok((target, h264_picture_meta(header, &order)))
+        let meta = self.dpb.end_picture(picture, &slots)?;
+        Ok(meta.map(|meta| (slots.target, meta)))
     }
 
     // decodes the session's first IDR into every other slot, so a later frame_num
@@ -8500,7 +8617,8 @@ impl H264DpbDecoder {
         // these decodes are not the picture the texture path chains its conversion to
         let chain_next = core::mem::take(&mut self.core.chain_next);
         for slot in (0..self.core.slots.len()).filter(|&slot| slot != target) {
-            self.submit_decode(idr, field_order_counts, slot, &[], false)?;
+            let target = DecodeTarget::new_picture(slot);
+            self.submit_decode(idr, field_order_counts, target, &[], DecodeOutput::Texture)?;
         }
         self.core.chain_next = chain_next;
         Ok(())
@@ -8509,35 +8627,49 @@ impl H264DpbDecoder {
     /// Decode one picture and convert it, GPU-resident, into an RGBA
     /// `wgpu::Texture` via the ycbcr compute pass, restoring the slot to the DPB
     /// layout so it remains a valid reference. Requires the decoder to have been
-    /// built in GPU-texture mode ([`create_h264_dpb_decoder_gpu`]).
+    /// built in GPU-texture mode ([`create_h264_dpb_decoder_gpu`]). `None` for the
+    /// first field of a frame.
     fn decode_picture_to_texture(
         &mut self,
         picture: &H264Picture<'_>,
-    ) -> Result<wgpu::Texture, VulkanVideoError> {
+    ) -> Result<Option<(wgpu::Texture, PictureMeta)>, VulkanVideoError> {
         let (w, h) = self.core.output_extent;
         // Chain the decode to its ycbcr conversion via `sem_dc` (no CPU stall
         // between them); the decode is submitted async and its bitstream held until
         // the conversion completes.
         self.core.chain_next = true;
-        let (target, _meta) = self.decode_into_slot(picture, false)?;
+        let Some((target, meta)) = self.decode_into_slot(picture, false)? else {
+            return Ok(None);
+        };
         // SAFETY: the target slot was just decoded; its picture image is SAMPLED +
         // CONCURRENT (GPU mode) and its decode signals `sem_dc`, which the chained
         // convert waits before sampling.
-        unsafe { self.core.convert_picture_chained(target, w, h) }
+        let texture = unsafe { self.core.convert_picture_chained(target, w, h) }?;
+        Ok(Some((texture, meta)))
     }
 
-    /// Record + submit the decode of one picture into `self.core.slots[target]`,
+    fn decode_frame_to_texture(
+        &mut self,
+        frame: &CodedH264Frame<'_, '_>,
+    ) -> Result<wgpu::Texture, VulkanVideoError> {
+        let mut decoded = None;
+        for picture in frame.pictures {
+            decoded = self.decode_picture_to_texture(picture)?;
+        }
+        let (texture, _meta) = decoded.ok_or(VulkanVideoError::NoDecodableSlice)?;
+        Ok(texture)
+    }
+
+    /// Record + submit the decode of one picture into `target`'s DPB slot,
     /// leaving that image decoded in `VIDEO_DECODE_DPB_KHR` layout (so it can
-    /// serve as a future reference). `to_system == true` pipelines the decode
-    /// through the ring and copies the NV12 planes into the readback buffer;
-    /// `false` is the synchronous texture path, leaving the frame on the GPU.
+    /// serve as a future reference).
     fn submit_decode(
         &mut self,
         picture: &H264Picture<'_>,
         field_order_counts: [i32; 2],
-        target: usize,
+        target: DecodeTarget,
         active: &[(usize, RefPic)],
-        to_system: bool,
+        output: DecodeOutput,
     ) -> Result<(), VulkanVideoError> {
         let hdr = &picture.header;
         let (w, h) = self.core.coded_extent;
@@ -8545,7 +8677,7 @@ impl H264DpbDecoder {
 
         // ANV starts reading three bytes past each slice offset
         let (bitstream, buf_size, slice_offsets) = self.core.write_bitstream(
-            to_system,
+            output != DecodeOutput::Texture,
             &crate::annexb::START_CODE_PREFIX,
             &picture.slices,
             &self.profile.profile,
@@ -8555,7 +8687,9 @@ impl H264DpbDecoder {
         // SAFETY: bitfield POD, valid all-zero.
         let mut pic_flags: vk::native::StdVideoDecodeH264PictureInfoFlags =
             unsafe { core::mem::zeroed() };
-        pic_flags.set_field_pic_flag(0);
+        pic_flags.set_field_pic_flag(hdr.field_pic_flag as u32);
+        pic_flags.set_bottom_field_flag(hdr.bottom_field_flag as u32);
+        pic_flags.set_complementary_field_pair(target.adds_second_field as u32);
         pic_flags.set_is_intra((hdr.is_idr || hdr.is_intra_slice()) as u32);
         pic_flags.set_IdrPicFlag(hdr.is_idr as u32);
         pic_flags.set_is_reference((hdr.nal_ref_idc != 0) as u32);
@@ -8583,11 +8717,24 @@ impl H264DpbDecoder {
         for (_, rp) in active {
             std_refs.push(std_ref_info(rp));
         }
+        let decoded_fields = if target.adds_second_field {
+            [true, true]
+        } else {
+            hdr.coded_fields()
+        };
         let std_cur = std_ref_info(&RefPic {
             frame_num: hdr.frame_num,
+            field_marks: decoded_fields.map(|decoded| {
+                if decoded {
+                    FieldMark::ShortTerm
+                } else {
+                    FieldMark::Unused
+                }
+            }),
             field_order_counts,
             long_term_frame_idx: None,
             non_existing: false,
+            coded_as_fields: hdr.field_pic_flag,
         });
 
         let mut dpb_infos: alloc::vec::Vec<vk::VideoDecodeH264DpbSlotInfoKHR> =
@@ -8624,7 +8771,7 @@ impl H264DpbDecoder {
                 height: h,
             })
             .base_array_layer(0)
-            .image_view_binding(self.core.slots[target].view);
+            .image_view_binding(self.core.slots[target.slot].view);
         // The image the driver writes the picture to: the slot itself on the
         // coincide model, the slot's paired output image on the distinct one.
         let picres_output = vk::VideoPictureResourceInfoKHR::default()
@@ -8634,7 +8781,7 @@ impl H264DpbDecoder {
                 height: h,
             })
             .base_array_layer(0)
-            .image_view_binding(self.core.picture_view(target));
+            .image_view_binding(self.core.picture_view(target.slot));
 
         // Active reference slots for the decode (real slot indices + Std info).
         let mut ref_slots: alloc::vec::Vec<vk::VideoReferenceSlotInfoKHR> =
@@ -8651,7 +8798,7 @@ impl H264DpbDecoder {
         // The setup slot: where the decoded picture is stored, carrying its own
         // (current) Std reference info.
         let setup_slot = vk::VideoReferenceSlotInfoKHR {
-            slot_index: target as i32,
+            slot_index: target.slot as i32,
             p_picture_resource: &picres_target as *const _,
             p_next: (&dpb_cur as *const vk::VideoDecodeH264DpbSlotInfoKHR).cast(),
             ..Default::default()
@@ -8669,11 +8816,19 @@ impl H264DpbDecoder {
                 ..Default::default()
             });
         }
-        begin_slots.push(vk::VideoReferenceSlotInfoKHR {
-            slot_index: -1,
-            p_picture_resource: &picres_target as *const _,
-            ..Default::default()
-        });
+        // a slot is bound once, and a second field can reference the first one in its own slot
+        let already_bound = active.iter().any(|(slot, _)| *slot == target.slot);
+        if !already_bound {
+            begin_slots.push(vk::VideoReferenceSlotInfoKHR {
+                slot_index: if target.adds_second_field {
+                    target.slot as i32
+                } else {
+                    -1
+                },
+                p_picture_resource: &picres_target as *const _,
+                ..Default::default()
+            });
+        }
 
         let begin_info = vk::VideoBeginCodingInfoKHR::default()
             .video_session(self.core.session)
@@ -8690,12 +8845,8 @@ impl H264DpbDecoder {
 
         // Record + submit the decode (barriers, begin/decode/end coding, optional
         // NV12 readback) via the shared codec-agnostic core.
-        self.core.record_and_submit(
-            &begin_info,
-            &decode_info,
-            target,
-            to_system.then_some(self.core.output_extent),
-        )
+        self.core
+            .record_and_submit(&begin_info, &decode_info, target, output)
     }
 }
 
@@ -9223,8 +9374,12 @@ impl H265DpbDecoder {
         self.core.record_and_submit(
             &begin_info,
             &decode_info,
-            target,
-            to_system.then_some(self.core.output_extent),
+            DecodeTarget::new_picture(target),
+            if to_system {
+                DecodeOutput::Readback(self.core.output_extent)
+            } else {
+                DecodeOutput::Texture
+            },
         )
     }
 }
@@ -9788,8 +9943,12 @@ impl Av1DpbDecoder {
         self.core.record_and_submit(
             &begin_info,
             &decode_info,
-            target,
-            to_system.then_some(state.coded_extent()),
+            DecodeTarget::new_picture(target),
+            if to_system {
+                DecodeOutput::Readback(state.coded_extent())
+            } else {
+                DecodeOutput::Texture
+            },
         )
     }
 }
@@ -10299,12 +10458,16 @@ impl VulkanVideoPlayer {
 /// Build a `StdVideoDecodeH264ReferenceInfo` for a frame reference. A long-term
 /// one carries its `LongTermFrameIdx` where a short-term one carries `frame_num`.
 fn std_ref_info(reference: &RefPic) -> vk::native::StdVideoDecodeH264ReferenceInfo {
-    // SAFETY: bitfield POD, valid all-zero (progressive frame: no field flags,
-    // short-term, existing).
+    // SAFETY: bitfield POD, valid all-zero.
     let mut flags: vk::native::StdVideoDecodeH264ReferenceInfoFlags =
         unsafe { core::mem::zeroed() };
-    flags.set_top_field_flag(0);
-    flags.set_bottom_field_flag(0);
+    // nvidia's driver decodes B fields wrong when neither flag is set for a pair of fields
+    let fields = reference.reference_fields();
+    if reference.coded_as_fields || fields != [true, true] {
+        let [top, bottom] = fields;
+        flags.set_top_field_flag(top as u32);
+        flags.set_bottom_field_flag(bottom as u32);
+    }
     flags.set_used_for_long_term_reference(reference.long_term_frame_idx.is_some() as u32);
     flags.set_is_non_existing(reference.non_existing as u32);
     vk::native::StdVideoDecodeH264ReferenceInfo {
@@ -10969,6 +11132,13 @@ impl DpbDecoderKind {
     /// DPB image count, a safe upper bound on the display-order reorder depth
     /// (the number of frames the reorder buffer may need to hold before the
     /// earliest-display picture of a group is known).
+    fn awaits_second_field(&self) -> bool {
+        match self {
+            Self::H264(decoder) => decoder.dpb.awaits_second_field(),
+            Self::H265(_) | Self::Av1(_) => false,
+        }
+    }
+
     fn dpb_slots(&self) -> usize {
         match self {
             DpbDecoderKind::H264(d) => d.dpb_slots(),
@@ -11193,6 +11363,8 @@ pub struct VulkanVideoDec {
     /// ring retirement order). Drained by `Eos`, cleared by `Flush`. Unused on the
     /// GPU-texture path, which stays synchronous (one picture in, its frames out).
     pending_timings: alloc::collections::VecDeque<FrameTiming>,
+    // the unit whose last picture was the first field of a frame
+    first_field_unit: Option<FrameTiming>,
     input_stamps: PendingInputStamps,
     recovery: crate::decoderecovery::DecodeErrorRecovery,
     /// A mid-stream reconfig (`ensure_decoder` rebuilding for a new resolution)
@@ -11370,6 +11542,7 @@ impl VulkanVideoDec {
             out_format: None,
             emit_wgpu: false,
             pending_timings: alloc::collections::VecDeque::new(),
+            first_field_unit: None,
             input_stamps: PendingInputStamps::default(),
             recovery: crate::decoderecovery::DecodeErrorRecovery::default(),
             reconfig_tail: alloc::vec::Vec::new(),
@@ -11697,6 +11870,32 @@ impl VulkanVideoDec {
         }
     }
 
+    // one timing per frame the unit completed, a frame begun in the unit before is shown at that unit's time
+    fn frame_timings(
+        &mut self,
+        metas: &[PictureMeta],
+        unit: FrameTiming,
+    ) -> alloc::vec::Vec<FrameTiming> {
+        let first_field_unit = self
+            .first_field_unit
+            .take()
+            .filter(|_| metas.first().is_some_and(|meta| meta.is_field_pair));
+        let awaits_second_field = self
+            .decoder
+            .as_ref()
+            .is_some_and(DpbDecoderKind::awaits_second_field);
+        self.first_field_unit = awaits_second_field.then_some(unit);
+        let mut timings = alloc::vec![unit; metas.len()];
+        if let Some(first_field_unit) = first_field_unit {
+            timings[0] = first_field_unit;
+            if metas.len() == 1 && !awaits_second_field {
+                // no frame leaves at the time of the second field
+                self.input_stamps.take(unit.pts_ns);
+            }
+        }
+        timings
+    }
+
     /// Push one retired NV12 frame downstream with the given (its own AU's)
     /// timing, emitting a `CapsChanged` first when the geometry changes.
     async fn emit_one_nv12(
@@ -11783,6 +11982,7 @@ impl VulkanVideoDec {
                     is_reference: true,
                     discards_prior_pictures: false,
                     dpb: None,
+                    is_field_pair: false,
                 },
             ));
             let release = self.reorder.push(&meta, (timing, f));
@@ -12294,15 +12494,17 @@ impl AsyncElement for VulkanVideoDec {
                                 Err(error) if is_stream_damage(&error) => {
                                     self.recovery.failed().map_err(|_| decode_refused(error))?;
                                     decoder.reset();
+                                    self.first_field_unit = None;
                                     self.input_stamps.take(src_timing.pts_ns);
                                     return Ok(());
                                 }
                                 Err(error) => return Err(decode_refused(error)),
                             };
                             self.recovery.decoded();
+                            let timings = self.frame_timings(&metas, src_timing);
                             let mut ready = alloc::vec::Vec::new();
-                            for (meta, tex) in metas.into_iter().zip(textures) {
-                                let release = self.reorder_tex.push(&meta, (src_timing, tex));
+                            for ((meta, tex), timing) in metas.iter().zip(textures).zip(timings) {
+                                let release = self.reorder_tex.push(meta, (timing, tex));
                                 for (dropped_timing, _) in release.dropped {
                                     self.input_stamps.take(dropped_timing.pts_ns);
                                 }
@@ -12328,15 +12530,15 @@ impl AsyncElement for VulkanVideoDec {
                                 // pictures already in the decode ring decoded fine
                                 let in_flight = decoder.decode_flush().map_err(decode_refused)?;
                                 decoder.reset();
+                                self.first_field_unit = None;
                                 self.input_stamps.take(src_timing.pts_ns);
                                 return self.emit_reordered(in_flight, out).await;
                             }
                             Err(error) => return Err(decode_refused(error)),
                         };
                         self.recovery.decoded();
-                        for meta in metas {
-                            self.pending_meta.push_back((src_timing, meta));
-                        }
+                        let timings = self.frame_timings(&metas, src_timing);
+                        self.pending_meta.extend(timings.into_iter().zip(metas));
                         if self.low_latency {
                             // Retire this AU's own picture now instead of letting
                             // it sit in the decode ring: one AU in, its frame out.
@@ -12435,6 +12637,7 @@ impl AsyncElement for VulkanVideoDec {
                         dec.reset();
                     }
                     self.pending_timings.clear();
+                    self.first_field_unit = None;
                     self.input_stamps = PendingInputStamps::default();
                     self.pending_meta.clear();
                     self.reorder.reset();
@@ -12489,7 +12692,10 @@ mod tests {
         AV1_GM_ROTZOOM, AV1_MAX_TILE_COLS, AV1_PRIMARY_REF_NONE, AV1_WARPEDMODEL_PREC_BITS,
     };
     use crate::av1parse::{OBU_TEMPORAL_DELIMITER, OBU_TILE_GROUP};
-    use crate::h264dpb::{h264_field_order_counts, H264PictureOrder};
+    use crate::h264dpb::{
+        h264_field_order_counts, h264_picture_meta, h264_picture_order, H264PictureOrder,
+        H264References,
+    };
     use crate::h264parse::H264_SLICE_TYPE_SI;
     use crate::h265parse::parse_h265_short_term_rps;
 
@@ -13817,6 +14023,7 @@ mod tests {
         frame_num: u32,
         pic_order_cnt_lsb: u32,
         field_pic: bool,
+        bottom_field: bool,
         marking: TestMarking,
     }
 
@@ -13831,7 +14038,7 @@ mod tests {
         if sps.frame_mbs_only_flag == 0 {
             w.write_bit(spec.field_pic as u32);
             if spec.field_pic {
-                w.write_bit(0); // bottom_field_flag
+                w.write_bit(spec.bottom_field as u32);
             }
         }
         if matches!(spec.marking, TestMarking::Idr { .. }) {
@@ -13874,6 +14081,7 @@ mod tests {
                 frame_num,
                 pic_order_cnt_lsb: frame_num,
                 field_pic: false,
+                bottom_field: false,
                 marking,
             },
         );
@@ -13890,6 +14098,7 @@ mod tests {
                 frame_num: 0,
                 pic_order_cnt_lsb: 0,
                 field_pic: false,
+                bottom_field: false,
                 marking: TestMarking::Idr {
                     long_term_reference: false,
                 },
@@ -13912,36 +14121,6 @@ mod tests {
     }
 
     #[test]
-    fn h264_field_picture_is_refused_as_interlaced_and_a_frame_picture_is_not() {
-        let sps = test_sps(TestSps {
-            field_coding: true,
-            max_num_ref_frames: 1,
-            ..TestSps::default()
-        });
-        let pps = test_pps(TestPps::default());
-        let slice = |field_pic| {
-            slice_nal(
-                &sps,
-                TestSlice {
-                    nal_header: NAL_HEADER_IDR_SLICE,
-                    slice_type: SLICE_TYPE_I,
-                    frame_num: 0,
-                    pic_order_cnt_lsb: 0,
-                    field_pic,
-                    marking: TestMarking::Idr {
-                        long_term_reference: false,
-                    },
-                },
-            )
-        };
-        assert_refused(
-            parse_h264_slice_header(&slice(true), &sps, &pps),
-            "interlaced field pictures",
-        );
-        assert!(parse_h264_slice_header(&slice(false), &sps, &pps).is_ok());
-    }
-
-    #[test]
     fn h264_sp_slice_is_refused_by_name() {
         let sps = test_sps(TestSps {
             max_num_ref_frames: 1,
@@ -13955,6 +14134,7 @@ mod tests {
                 frame_num: 1,
                 pic_order_cnt_lsb: 2,
                 field_pic: false,
+                bottom_field: false,
                 marking: TestMarking::SlidingWindow,
             },
         );
@@ -14299,5 +14479,130 @@ mod tests {
         );
         assert!(held.contains(&(FRAME_NUM_AFTER_GAP - 1, true)));
         assert!(held.contains(&(FRAME_NUM_AFTER_GAP, false)));
+    }
+
+    // decodes the two fields of one frame, each with its marking
+    fn mark_field_pair(
+        references: &mut H264References,
+        sps: &H264Sps,
+        frame_num: u32,
+        markings: [TestMarking; 2],
+    ) {
+        let slot = references.free_slot().expect("a free slot");
+        for (bottom_field, marking) in [false, true].into_iter().zip(markings) {
+            let nal = slice_nal(
+                sps,
+                TestSlice {
+                    nal_header: NAL_HEADER_REFERENCE_SLICE,
+                    slice_type: SLICE_TYPE_P,
+                    frame_num,
+                    pic_order_cnt_lsb: 0,
+                    field_pic: true,
+                    bottom_field,
+                    marking,
+                },
+            );
+            let header = parse_h264_slice_header(&nal, sps, &test_pps(TestPps::default()))
+                .expect("test field slice parses");
+            references
+                .mark_current(slot, &header, TEST_MAX_FRAME_NUM, &plain_order())
+                .expect("marking runs");
+        }
+    }
+
+    fn held_field_marks(references: &H264References) -> alloc::vec::Vec<(u32, [FieldMark; 2])> {
+        let mut held: alloc::vec::Vec<_> = references
+            .active()
+            .into_iter()
+            .map(|(_, r)| (r.frame_num, r.field_marks))
+            .collect();
+        held.sort_by_key(|(frame_num, _)| *frame_num);
+        held
+    }
+
+    #[test]
+    fn h264_sliding_window_counts_two_fields_as_one_frame() {
+        const MAX_NUM_REF_FRAMES: u32 = 2;
+        let sps = test_sps(TestSps {
+            field_coding: true,
+            max_num_ref_frames: MAX_NUM_REF_FRAMES,
+            ..TestSps::default()
+        });
+        let mut references = H264References::new(3, MAX_NUM_REF_FRAMES as usize);
+        for frame_num in 1..=3 {
+            let markings = [TestMarking::SlidingWindow, TestMarking::SlidingWindow];
+            mark_field_pair(&mut references, &sps, frame_num, markings);
+        }
+        let both_fields = [FieldMark::ShortTerm; 2];
+        assert_eq!(
+            held_field_marks(&references),
+            [(2, both_fields), (3, both_fields)]
+        );
+    }
+
+    #[test]
+    fn h264_field_marking_names_single_fields() {
+        const MAX_NUM_REF_FRAMES: u32 = 4;
+        let sps = test_sps(TestSps {
+            field_coding: true,
+            max_num_ref_frames: MAX_NUM_REF_FRAMES,
+            ..TestSps::default()
+        });
+        let mut references = H264References::new(5, MAX_NUM_REF_FRAMES as usize);
+        for frame_num in 1..=2 {
+            let markings = [TestMarking::SlidingWindow, TestMarking::SlidingWindow];
+            mark_field_pair(&mut references, &sps, frame_num, markings);
+        }
+        // the fields of frame 3 are picture 7, a field of frame n is 2n + 1 or 2n with the other parity
+        let markings = [
+            // picture 4, the bottom field of frame 2
+            TestMarking::Adaptive(&[(MMCO_SHORT_TERM_UNUSED, &[2])]),
+            // pictures 3 and 2, both fields of frame 1
+            TestMarking::Adaptive(&[
+                (MMCO_MAX_LONG_TERM_INDEX, &[1]),
+                (MMCO_ASSIGN_LONG_TERM, &[3, 0]),
+                (MMCO_ASSIGN_LONG_TERM, &[4, 0]),
+            ]),
+        ];
+        mark_field_pair(&mut references, &sps, 3, markings);
+        assert_eq!(
+            held_field_marks(&references),
+            [
+                (1, [FieldMark::LongTerm; 2]),
+                (2, [FieldMark::ShortTerm, FieldMark::Unused]),
+                (3, [FieldMark::ShortTerm; 2]),
+            ]
+        );
+        let top_field_only = references
+            .active()
+            .into_iter()
+            .map(|(_, r)| std_ref_info(&r))
+            .find(|info| info.FrameNum == 2)
+            .expect("frame 2");
+        assert_eq!(top_field_only.flags.top_field_flag(), 1);
+        assert_eq!(top_field_only.flags.bottom_field_flag(), 0);
+    }
+
+    #[test]
+    fn h264_memory_reset_continues_from_a_top_field_shown_last() {
+        const RESET_FRAME_POC_LSB: u32 = 6;
+        const NEXT_POC_LSB: u32 = 11;
+        let sps = test_sps(TestSps {
+            max_num_ref_frames: 2,
+            ..TestSps::default()
+        });
+        let mut poc = crate::poc::H264PocState::default();
+        let mut reset = reference_slice(&sps, 1, TestMarking::Adaptive(&[(MMCO_ALL_UNUSED, &[])]));
+        reset.pic_order_cnt_lsb = RESET_FRAME_POC_LSB;
+        reset.delta_pic_order_cnt_bottom = -4;
+        let order = h264_picture_order(&mut poc, &reset, &sps);
+        assert_eq!(order.stored_field_order_counts, [4, 0]);
+        let mut next = reference_slice(&sps, 1, TestMarking::SlidingWindow);
+        next.pic_order_cnt_lsb = NEXT_POC_LSB;
+        // 11 is within half a cycle of 4, and more than half a cycle after 0
+        assert_eq!(
+            h264_picture_order(&mut poc, &next, &sps).field_order_counts,
+            [NEXT_POC_LSB as i32; 2]
+        );
     }
 }

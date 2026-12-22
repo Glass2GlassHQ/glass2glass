@@ -32,6 +32,8 @@ pub struct PictureMeta {
     // the H.265 DPB once this picture is decoded, which bumps waiting pictures
     // out when it is full (C.5.2.3)
     pub dpb: Option<H265DpbOccupancy>,
+    // an H.264 frame decoded from two field pictures, which can be in two access units
+    pub is_field_pair: bool,
 }
 
 /// The reference pictures an H.265 DPB holds right after a picture decodes,
@@ -280,6 +282,7 @@ mod tests {
             is_reference,
             discards_prior_pictures: false,
             dpb: None,
+            is_field_pair: false,
         }
     }
 

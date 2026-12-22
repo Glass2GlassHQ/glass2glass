@@ -136,21 +136,49 @@ pub(crate) fn h264_frame_num_wrap(
     }
 }
 
-/// `picNumX` of a marking operation on a frame (8.2.5.4.1), whose `CurrPicNum`
-/// is its `frame_num`.
-fn h264_pic_num(frame_num: u32, difference_of_pic_nums_minus1: u32) -> i64 {
-    i64::from(frame_num) - i64::from(difference_of_pic_nums_minus1) - 1
+/// `picNumX` of a marking operation (8.2.5.4.1) in the picture `header` opens.
+fn h264_pic_num(header: &H264SliceHeader, difference_of_pic_nums_minus1: u32) -> i64 {
+    let frame_num = i64::from(header.frame_num);
+    let current_pic_num = if header.field_pic_flag {
+        2 * frame_num + 1
+    } else {
+        frame_num
+    };
+    current_pic_num - i64::from(difference_of_pic_nums_minus1) - 1
 }
 
-/// `TopFieldOrderCnt` and `BottomFieldOrderCnt` of a frame (8.2.1), from its
+#[derive(Debug, Clone, Copy)]
+struct NumberedPicture {
+    // `FrameNumWrap` or `LongTermFrameIdx`
+    frame: i64,
+    fields: [bool; 2],
+}
+
+// what a `PicNum` or `LongTermPicNum` stands for in the picture `header` opens (8.2.4.1)
+fn h264_numbered_picture(pic_num: i64, header: &H264SliceHeader) -> NumberedPicture {
+    if !header.field_pic_flag {
+        return NumberedPicture {
+            frame: pic_num,
+            fields: [true, true],
+        };
+    }
+    let same_parity = pic_num & 1 == 1;
+    NumberedPicture {
+        frame: pic_num >> 1,
+        fields: header.coded_fields().map(|coded| coded == same_parity),
+    }
+}
+
+/// `TopFieldOrderCnt` and `BottomFieldOrderCnt` of a picture (8.2.1), from its
 /// `PicOrderCnt` (the smaller of the two) and the syntax that codes their
-/// difference.
+/// difference. A field has its one count in both places.
 pub(crate) fn h264_field_order_counts(
     pic_order_cnt: i32,
     header: &H264SliceHeader,
     sps: &H264Sps,
 ) -> [i32; 2] {
     let bottom_minus_top = match sps.pic_order_cnt_type {
+        _ if header.field_pic_flag => 0,
         0 => i64::from(header.delta_pic_order_cnt_bottom),
         1 => {
             i64::from(sps.offset_for_top_to_bottom_field) + i64::from(header.delta_pic_order_cnt[1])
@@ -189,8 +217,9 @@ pub(crate) fn h264_picture_order(
         .ref_pic_marking
         .is_some_and(|marking| marking.ops().contains(&crate::poc::H264Mmco::AllUnused));
     let stored_field_order_counts = if memory_reset {
-        *poc = crate::poc::H264PocState::default();
-        field_order_counts.map(|count| count.saturating_sub(pic_order_cnt))
+        let stored = field_order_counts.map(|count| count.saturating_sub(pic_order_cnt));
+        *poc = crate::poc::H264PocState::after_memory_reset(stored[0]);
+        stored
     } else {
         field_order_counts
     };
@@ -216,12 +245,56 @@ pub(crate) fn h264_slice_pic_parameter_set_id(nal: &[u8]) -> Result<u8, StreamRe
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct RefPic {
     pub(crate) frame_num: u32,
+    // top first, at least one of them is marked
+    pub(crate) field_marks: [FieldMark; 2],
     /// `TopFieldOrderCnt`, `BottomFieldOrderCnt` (8.2.1).
     pub(crate) field_order_counts: [i32; 2],
-    /// `LongTermFrameIdx` once the picture is marked long-term (8.2.5.4).
+    /// `LongTermFrameIdx` once a field is marked long-term (8.2.5.4).
     pub(crate) long_term_frame_idx: Option<u32>,
     // a frame a frame_num gap inferred (8.2.5.2): it holds a slot but was never decoded
     pub(crate) non_existing: bool,
+    #[cfg(feature = "vulkan-video")]
+    pub(crate) coded_as_fields: bool,
+}
+
+// how one field of a frame is marked for reference (8.2.5)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FieldMark {
+    Unused,
+    ShortTerm,
+    LongTerm,
+}
+
+impl RefPic {
+    #[cfg(any(
+        feature = "vulkan-video",
+        all(target_os = "windows", feature = "d3d12-decode")
+    ))]
+    pub(crate) fn reference_fields(&self) -> [bool; 2] {
+        self.field_marks.map(|mark| mark != FieldMark::Unused)
+    }
+
+    fn has_mark(&self, mark: FieldMark, fields: [bool; 2]) -> bool {
+        self.field_marks
+            .iter()
+            .zip(fields)
+            .all(|(&field_mark, named)| !named || field_mark == mark)
+    }
+}
+
+fn unmark(reference: &mut Option<RefPic>, mark: FieldMark, fields: [bool; 2]) {
+    let Some(picture) = reference else { return };
+    for (field_mark, named) in picture.field_marks.iter_mut().zip(fields) {
+        if named && *field_mark == mark {
+            *field_mark = FieldMark::Unused;
+        }
+    }
+    if !picture.field_marks.contains(&FieldMark::LongTerm) {
+        picture.long_term_frame_idx = None;
+    }
+    if picture.field_marks == [FieldMark::Unused; 2] {
+        *reference = None;
+    }
 }
 
 pub(crate) const DPB_FULL: StreamRefused =
@@ -283,7 +356,8 @@ impl H264References {
     /// Run the marking for the picture just decoded into `target` (8.2.5.1) and
     /// store it as a reference, after the stream's own marking operations or the
     /// sliding window have made room. A non-reference picture (`nal_ref_idc ==
-    /// 0`) leaves its slot free.
+    /// 0`) leaves its slot free. The second field of a reference frame goes into
+    /// the slot its first field already has.
     pub(crate) fn mark_current(
         &mut self,
         target: usize,
@@ -295,17 +369,23 @@ impl H264References {
             return Ok(());
         }
         let marking = header.ref_pic_marking.ok_or(MALFORMED_SLICE_HEADER)?;
+        // the first field made the room (8.2.5.3)
+        let needs_room = self.slots[target].is_none();
         let long_term_frame_idx = if header.is_idr {
             self.max_long_term_frame_idx = marking.long_term_reference.then_some(0);
             self.max_long_term_frame_idx
         } else if marking.adaptive {
             let long_term_frame_idx =
-                self.apply_ref_pic_marking(header.frame_num, max_frame_num, &marking);
+                self.apply_ref_pic_marking(target, header, max_frame_num, &marking);
             // gst's h264decoder slides the window too when a broken MMCO leaves the DPB full
-            self.slide_window(header.frame_num, max_frame_num);
+            if needs_room {
+                self.slide_window(header.frame_num, max_frame_num);
+            }
             long_term_frame_idx
         } else {
-            self.slide_window(header.frame_num, max_frame_num);
+            if needs_room {
+                self.slide_window(header.frame_num, max_frame_num);
+            }
             None
         };
         let frame_num = if order.memory_reset {
@@ -314,11 +394,28 @@ impl H264References {
             header.frame_num
         };
         self.prev_ref_frame_num = frame_num;
+        let mark = if long_term_frame_idx.is_some() {
+            FieldMark::LongTerm
+        } else {
+            FieldMark::ShortTerm
+        };
+        let first_field = self.slots[target];
+        let mut field_marks =
+            first_field.map_or([FieldMark::Unused; 2], |reference| reference.field_marks);
+        for (field_mark, coded) in field_marks.iter_mut().zip(header.coded_fields()) {
+            if coded {
+                *field_mark = mark;
+            }
+        }
         self.slots[target] = Some(RefPic {
             frame_num,
+            field_marks,
             field_order_counts: order.stored_field_order_counts,
-            long_term_frame_idx,
+            long_term_frame_idx: long_term_frame_idx
+                .or(first_field.and_then(|reference| reference.long_term_frame_idx)),
             non_existing: false,
+            #[cfg(feature = "vulkan-video")]
+            coded_as_fields: header.field_pic_flag,
         });
         Ok(())
     }
@@ -329,7 +426,8 @@ impl H264References {
     /// current picture takes (operation 6), if any.
     fn apply_ref_pic_marking(
         &mut self,
-        frame_num: u32,
+        target: usize,
+        header: &H264SliceHeader,
         max_frame_num: u32,
         marking: &crate::poc::H264RefPicMarking,
     ) -> Option<u32> {
@@ -339,21 +437,40 @@ impl H264References {
                 crate::poc::H264Mmco::ShortTermUnused {
                     difference_of_pic_nums_minus1,
                 } => {
-                    let pic_num = h264_pic_num(frame_num, difference_of_pic_nums_minus1);
-                    self.unmark_short_term(pic_num, frame_num, max_frame_num);
+                    let picture = h264_numbered_picture(
+                        h264_pic_num(header, difference_of_pic_nums_minus1),
+                        header,
+                    );
+                    if let Some(slot) = self.short_term_slot(picture, header, max_frame_num) {
+                        unmark(&mut self.slots[slot], FieldMark::ShortTerm, picture.fields);
+                    }
                 }
                 crate::poc::H264Mmco::LongTermUnused { long_term_pic_num } => {
-                    self.unmark_long_term(long_term_pic_num);
+                    let picture = h264_numbered_picture(i64::from(long_term_pic_num), header);
+                    for reference in &mut self.slots {
+                        let index = reference.and_then(|r| r.long_term_frame_idx);
+                        if index.map(i64::from) == Some(picture.frame) {
+                            unmark(reference, FieldMark::LongTerm, picture.fields);
+                        }
+                    }
                 }
                 crate::poc::H264Mmco::AssignLongTerm {
                     difference_of_pic_nums_minus1,
                     long_term_frame_idx,
                 } => {
-                    self.unmark_long_term(long_term_frame_idx);
-                    let pic_num = h264_pic_num(frame_num, difference_of_pic_nums_minus1);
-                    if let Some(slot) = self.short_term_slot(pic_num, frame_num, max_frame_num) {
-                        if let Some(reference) = &mut self.slots[slot] {
-                            reference.long_term_frame_idx = Some(long_term_frame_idx);
+                    let picture = h264_numbered_picture(
+                        h264_pic_num(header, difference_of_pic_nums_minus1),
+                        header,
+                    );
+                    let slot = self.short_term_slot(picture, header, max_frame_num);
+                    // the other field of the frame keeps the index it was given first
+                    self.free_long_term_index(long_term_frame_idx, slot);
+                    if let Some(reference) = slot.and_then(|slot| self.slots[slot].as_mut()) {
+                        reference.long_term_frame_idx = Some(long_term_frame_idx);
+                        for (mark, named) in reference.field_marks.iter_mut().zip(picture.fields) {
+                            if named {
+                                *mark = FieldMark::LongTerm;
+                            }
                         }
                     }
                 }
@@ -367,7 +484,7 @@ impl H264References {
                             .and_then(|r| r.long_term_frame_idx)
                             .is_some_and(|idx| max.is_none_or(|max| idx > max));
                         if beyond {
-                            *reference = None;
+                            unmark(reference, FieldMark::LongTerm, [true, true]);
                         }
                     }
                 }
@@ -378,7 +495,7 @@ impl H264References {
                 crate::poc::H264Mmco::CurrentAsLongTerm {
                     long_term_frame_idx,
                 } => {
-                    self.unmark_long_term(long_term_frame_idx);
+                    self.free_long_term_index(long_term_frame_idx, Some(target));
                     current_long_term_frame_idx = Some(long_term_frame_idx);
                 }
             }
@@ -386,29 +503,27 @@ impl H264References {
         current_long_term_frame_idx
     }
 
-    /// The slot of the short-term reference whose `PicNum` (its `FrameNumWrap`,
-    /// 8.2.4.1) is `pic_num`.
-    fn short_term_slot(&self, pic_num: i64, frame_num: u32, max_frame_num: u32) -> Option<usize> {
+    fn short_term_slot(
+        &self,
+        picture: NumberedPicture,
+        header: &H264SliceHeader,
+        max_frame_num: u32,
+    ) -> Option<usize> {
         self.slots.iter().position(|reference| {
             reference.is_some_and(|r| {
-                r.long_term_frame_idx.is_none()
-                    && h264_frame_num_wrap(r.frame_num, frame_num, max_frame_num) == pic_num
+                r.has_mark(FieldMark::ShortTerm, picture.fields)
+                    && h264_frame_num_wrap(r.frame_num, header.frame_num, max_frame_num)
+                        == picture.frame
             })
         })
     }
 
-    fn unmark_short_term(&mut self, pic_num: i64, frame_num: u32, max_frame_num: u32) {
-        if let Some(slot) = self.short_term_slot(pic_num, frame_num, max_frame_num) {
-            self.slots[slot] = None;
-        }
-    }
-
-    /// Unmark the long-term reference whose `LongTermFrameIdx` is `idx`; for a
-    /// frame it is also its `LongTermPicNum` (8.2.4.1).
-    fn unmark_long_term(&mut self, idx: u32) {
-        for reference in &mut self.slots {
-            if reference.is_some_and(|r| r.long_term_frame_idx == Some(idx)) {
-                *reference = None;
+    // takes `LongTermFrameIdx` `index` from every frame but the one in `kept_slot`
+    fn free_long_term_index(&mut self, index: u32, kept_slot: Option<usize>) {
+        for (slot, reference) in self.slots.iter_mut().enumerate() {
+            let has_index = reference.is_some_and(|r| r.long_term_frame_idx == Some(index));
+            if has_index && Some(slot) != kept_slot {
+                unmark(reference, FieldMark::LongTerm, [true, true]);
             }
         }
     }
@@ -424,7 +539,7 @@ impl H264References {
                 .iter()
                 .enumerate()
                 .filter_map(|(slot, r)| {
-                    r.filter(|r| r.long_term_frame_idx.is_none())
+                    r.filter(|r| r.field_marks.contains(&FieldMark::ShortTerm))
                         .map(|r| (slot, r))
                 })
                 .min_by_key(|(_, r)| wrap(r.frame_num));
@@ -458,9 +573,12 @@ impl H264References {
             let slot = self.free_slot().ok_or(DPB_FULL)?;
             self.slots[slot] = Some(RefPic {
                 frame_num: unused,
+                field_marks: [FieldMark::ShortTerm; 2],
                 field_order_counts: [0, 0],
                 long_term_frame_idx: None,
                 non_existing: true,
+                #[cfg(feature = "vulkan-video")]
+                coded_as_fields: false,
             });
             unused = (unused + 1) % max_frame_num;
         }
@@ -526,6 +644,7 @@ pub(crate) fn h264_picture_meta(header: &H264SliceHeader, order: &H264PictureOrd
                 .ref_pic_marking
                 .is_some_and(|marking| marking.no_output_of_prior_pics),
         dpb: None,
+        is_field_pair: false,
     }
 }
 
@@ -619,45 +738,70 @@ pub(crate) fn h264_dpb_slots(sps: &H264Sps) -> usize {
     usize::from(sps.max_num_ref_frames) + 1
 }
 
-#[cfg(any(
-    all(target_os = "windows", feature = "d3d12-decode"),
-    all(target_os = "linux", feature = "v4l2")
-))]
+// the first field of a frame whose second field has not come yet
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct FirstField {
+    slot: usize,
+    is_bottom: bool,
+    is_idr: bool,
+    // `frame_num` as the second field codes it, 0 after a memory reset
+    frame_num: u32,
+    order: H264PictureOrder,
+    meta: PictureMeta,
+}
+
+impl FirstField {
+    // H.264 3.30: opposite parity and one frame_num, and a reference field does not follow a non-reference one
+    fn pairs_with(&self, header: &H264SliceHeader) -> bool {
+        header.field_pic_flag
+            && header.bottom_field_flag != self.is_bottom
+            && header.frame_num == self.frame_num
+            && (self.meta.is_reference || header.nal_ref_idc == 0)
+            && (self.is_idr || !header.is_idr)
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct H264PictureSlots {
     pub(crate) order: H264PictureOrder,
     pub(crate) references: alloc::vec::Vec<(usize, RefPic)>,
     pub(crate) target: usize,
+    // set for the second field of a frame, whose first field is in `target`
+    pub(crate) first_field: Option<FirstField>,
 }
 
-#[cfg(any(
-    all(target_os = "windows", feature = "d3d12-decode"),
-    all(target_os = "linux", feature = "v4l2")
-))]
+impl H264PictureSlots {
+    pub(crate) fn completes_a_frame(&self, header: &H264SliceHeader) -> bool {
+        !header.field_pic_flag || self.first_field.is_some()
+    }
+}
+
+/// The reference and order state of an H.264 stream, without its pictures.
 #[derive(Debug)]
-pub(crate) struct H264DecodeSession {
+pub(crate) struct H264DpbState {
     poc: crate::poc::H264PocState,
     references: H264References,
+    first_field: Option<FirstField>,
 }
 
-#[cfg(any(
-    all(target_os = "windows", feature = "d3d12-decode"),
-    all(target_os = "linux", feature = "v4l2")
-))]
-impl H264DecodeSession {
-    pub(crate) fn new(sps: &H264Sps) -> Self {
+impl H264DpbState {
+    pub(crate) fn new(num_slots: usize, max_num_ref_frames: usize) -> Self {
         Self {
             poc: crate::poc::H264PocState::default(),
-            references: H264References::new(
-                h264_dpb_slots(sps),
-                usize::from(sps.max_num_ref_frames),
-            ),
+            references: H264References::new(num_slots, max_num_ref_frames),
+            first_field: None,
         }
     }
 
     pub(crate) fn reset(&mut self) {
         self.references.clear();
         self.poc = crate::poc::H264PocState::default();
+        self.first_field = None;
+    }
+
+    #[cfg(feature = "vulkan-video")]
+    pub(crate) fn awaits_second_field(&self) -> bool {
+        self.first_field.is_some()
     }
 
     pub(crate) fn begin_picture(
@@ -665,37 +809,89 @@ impl H264DecodeSession {
         picture: &H264Picture<'_>,
     ) -> Result<H264PictureSlots, StreamRefused> {
         let header = &picture.header;
-        let order = h264_picture_order(&mut self.poc, header, &picture.sps);
-        if header.is_idr {
-            self.references.clear();
+        let first_field = self
+            .first_field
+            .take()
+            .filter(|first_field| first_field.pairs_with(header));
+        let mut order = h264_picture_order(&mut self.poc, header, &picture.sps);
+        if header.field_pic_flag {
+            let other_field = usize::from(!header.bottom_field_flag);
+            let other_count = first_field.map_or(0, |first_field| {
+                first_field.order.stored_field_order_counts[other_field]
+            });
+            order.field_order_counts[other_field] = other_count;
+            order.stored_field_order_counts[other_field] = other_count;
         }
-        self.references.fill_frame_num_gap(header, &picture.sps)?;
+        let target = match first_field {
+            Some(first_field) => first_field.slot,
+            None => {
+                if header.is_idr {
+                    self.references.clear();
+                }
+                self.references.fill_frame_num_gap(header, &picture.sps)?;
+                self.references.free_slot().ok_or(DPB_FULL)?
+            }
+        };
         Ok(H264PictureSlots {
             order,
             references: self.references.active(),
-            target: self.references.free_slot().ok_or(DPB_FULL)?,
+            target,
+            first_field,
         })
     }
 
+    // `None` after the first field of a frame
     pub(crate) fn end_picture(
         &mut self,
         picture: &H264Picture<'_>,
         slots: &H264PictureSlots,
-    ) -> Result<PictureMeta, StreamRefused> {
+    ) -> Result<Option<PictureMeta>, StreamRefused> {
+        let header = &picture.header;
         self.references.mark_current(
             slots.target,
-            &picture.header,
+            header,
             h264_max_frame_num(&picture.sps),
             &slots.order,
         )?;
-        Ok(h264_picture_meta(&picture.header, &slots.order))
+        let meta = h264_picture_meta(header, &slots.order);
+        if !slots.completes_a_frame(header) {
+            self.first_field = Some(FirstField {
+                slot: slots.target,
+                is_bottom: header.bottom_field_flag,
+                is_idr: header.is_idr,
+                frame_num: if slots.order.memory_reset {
+                    0
+                } else {
+                    header.frame_num
+                },
+                order: slots.order,
+                meta,
+            });
+            return Ok(None);
+        }
+        Ok(Some(match slots.first_field {
+            None => meta,
+            Some(FirstField { meta: first, .. }) => PictureMeta {
+                is_keyframe: first.is_keyframe || meta.is_keyframe,
+                is_random_access: first.is_random_access,
+                is_reference: first.is_reference || meta.is_reference,
+                discards_prior_pictures: first.discards_prior_pictures,
+                is_field_pair: true,
+                ..meta
+            },
+        }))
     }
 
+    #[cfg(any(
+        all(target_os = "windows", feature = "d3d12-decode"),
+        all(target_os = "linux", feature = "v4l2")
+    ))]
     pub(crate) fn held_slots(&self) -> alloc::vec::Vec<usize> {
-        self.references
-            .active()
+        let references = self.references.active();
+        references
             .iter()
             .map(|(slot, _)| *slot)
+            .chain(self.first_field.map(|first_field| first_field.slot))
             .collect()
     }
 }

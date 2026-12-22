@@ -252,6 +252,23 @@ impl H264SlicePoc {
     pub fn is_intra_slice(&self) -> bool {
         self.slice_type % 5 == 2
     }
+
+    // which fields of its frame the picture codes, top first
+    #[cfg(any(
+        all(
+            any(target_os = "linux", target_os = "windows"),
+            feature = "vulkan-video"
+        ),
+        all(target_os = "windows", feature = "d3d12-decode"),
+        all(target_os = "linux", feature = "v4l2")
+    ))]
+    pub(crate) fn coded_fields(&self) -> [bool; 2] {
+        if self.field_pic_flag {
+            [!self.bottom_field_flag, self.bottom_field_flag]
+        } else {
+            [true, true]
+        }
+    }
 }
 
 /// Parse the picture-order-count prefix of an H.264 slice NAL (type 1 or 5),
@@ -554,6 +571,22 @@ pub struct H264PocState {
 }
 
 impl H264PocState {
+    // H.264 8.2.1.1: after a memory reset the count continues from the picture's own reset top field count
+    #[cfg(any(
+        all(
+            any(target_os = "linux", target_os = "windows"),
+            feature = "vulkan-video"
+        ),
+        all(target_os = "windows", feature = "d3d12-decode"),
+        all(target_os = "linux", feature = "v4l2")
+    ))]
+    pub(crate) fn after_memory_reset(top_field_order_count: i32) -> Self {
+        Self {
+            prev_poc_lsb: top_field_order_count,
+            ..Self::default()
+        }
+    }
+
     /// The picture order count of the picture `slice` opens, advancing the state.
     pub fn compute(&mut self, sps: &H264PocContext<'_>, slice: &H264SlicePoc) -> i32 {
         match sps.pic_order_cnt_type {

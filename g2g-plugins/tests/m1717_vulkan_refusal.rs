@@ -27,17 +27,16 @@ use g2g_plugins::vulkanvideo::{open_h264_decode_device, VulkanVideoDec, VulkanVi
 // tests in this file open the same device, one at a time
 static GPU_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-// One access unit, 176x128 Main profile with frame_mbs_only_flag = 0: an SPS, a
-// PPS, and an IDR slice whose header sets field_pic_flag = 1 (a top field),
-// followed by filler slice data the refusal never reaches.
-const FIELD_PICTURE_ACCESS_UNIT: &[u8] = &[
+// One access unit, 176x128 Main profile: an SPS, a PPS with
+// num_slice_groups_minus1 = 1, and an IDR slice the refusal never reaches.
+const SLICE_GROUP_ACCESS_UNIT: &[u8] = &[
     0x00, 0x00, 0x00, 0x01, 0x67, 0x4d, 0x00, 0x1e, 0xf4, 0x16, 0x42, 0x40, 0x00, 0x00, 0x00, 0x01,
-    0x68, 0xce, 0x3c, 0x80, 0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x85, 0x02, 0xa4, 0x92, 0x49, 0x24,
+    0x68, 0xc5, 0xf1, 0xe4, 0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x85, 0x02, 0xa4, 0x92, 0x49, 0x24,
     0x92, 0x49, 0x24, 0x92, 0x60,
 ];
-const FIELD_PICTURE_WIDTH: u32 = 176;
-const FIELD_PICTURE_HEIGHT: u32 = 128;
-const REFUSAL_REASON: &str = "interlaced field pictures";
+const PICTURE_WIDTH: u32 = 176;
+const PICTURE_HEIGHT: u32 = 128;
+const REFUSAL_REASON: &str = "slice groups";
 
 fn has_h264_decode() -> bool {
     match block_on(open_h264_decode_device()) {
@@ -63,7 +62,7 @@ impl LogSink for ErrorMessages {
 }
 
 #[test]
-fn field_coded_h264_fails_with_a_named_error_and_no_pictures() {
+fn h264_with_slice_groups_fails_with_a_named_error_and_no_pictures() {
     let _gpu = GPU_TEST_LOCK.blocking_lock();
     if !has_h264_decode() {
         eprintln!("skipping: no Vulkan H.264 decode adapter");
@@ -76,8 +75,8 @@ fn field_coded_h264_fails_with_a_named_error_and_no_pictures() {
     decoder
         .configure_pipeline(&Caps::CompressedVideo {
             codec: VideoCodec::H264,
-            width: Dim::Fixed(FIELD_PICTURE_WIDTH),
-            height: Dim::Fixed(FIELD_PICTURE_HEIGHT),
+            width: Dim::Fixed(PICTURE_WIDTH),
+            height: Dim::Fixed(PICTURE_HEIGHT),
             framerate: Rate::Any,
             colorimetry: g2g_core::Colorimetry::UNKNOWN,
             pixel_aspect: g2g_core::PixelAspect::Any,
@@ -86,7 +85,7 @@ fn field_coded_h264_fails_with_a_named_error_and_no_pictures() {
         .expect("configure opens the decode device");
     let mut out = CollectSink::default();
     let access_unit = Frame::new(
-        MemoryDomain::System(SystemSlice::from_boxed(FIELD_PICTURE_ACCESS_UNIT.into())),
+        MemoryDomain::System(SystemSlice::from_boxed(SLICE_GROUP_ACCESS_UNIT.into())),
         FrameTiming::default(),
         0,
     );

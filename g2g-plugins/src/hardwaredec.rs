@@ -249,7 +249,7 @@ pub trait HardwareDecoder: Sized + Send + core::fmt::Debug {
         reorder_depth: usize,
     ) -> Result<(), Self::Error>;
     fn poll_free_picture(&self, cx: &mut Context<'_>) -> Poll<()>;
-    // `None` for a picture the stream never shows
+    // `None` for a picture the stream never shows, or not until its second field
     fn decode_picture(
         &mut self,
         picture: &<Self::Codec as HardwareCodec>::Picture<'_>,
@@ -277,6 +277,8 @@ pub struct HardwareDec<B: HardwareDecoder> {
     stream: StreamProperties,
     reorder: ReorderBuffer<(FrameTiming, B::Picture)>,
     low_latency: bool,
+    // of the last access unit, when its last picture was not shown
+    unshown_unit: Option<(FrameTiming, InputStamp)>,
     input_stamps: PendingInputStamps,
     held_pictures: HeldPictures,
     recovery: DecodeErrorRecovery,
@@ -346,6 +348,7 @@ impl<B: HardwareDecoder> HardwareDec<B> {
             },
             reorder: ReorderBuffer::new(),
             low_latency: false,
+            unshown_unit: None,
             input_stamps: PendingInputStamps::default(),
             held_pictures: HeldPictures::default(),
             recovery: DecodeErrorRecovery::default(),
@@ -425,6 +428,7 @@ impl<B: HardwareDecoder> HardwareDec<B> {
         };
         let timing = frame.timing;
         let mut input_stamp = Some(InputStamp::of(&frame));
+        let mut ends_unshown = false;
         for picture in &pictures {
             self.prepare_session(B::Codec::parameters(picture), out)
                 .await?;
@@ -432,10 +436,20 @@ impl<B: HardwareDecoder> HardwareDec<B> {
             core::future::poll_fn(|cx| decoder.poll_free_picture(cx)).await;
             let (meta, decoded) = match decoder.decode_picture(picture) {
                 Ok(Some(decoded)) => decoded,
-                Ok(None) => continue,
+                Ok(None) => {
+                    ends_unshown = true;
+                    continue;
+                }
                 Err(error) => return self.decode_failed(error),
             };
-            if let Some(stamp) = input_stamp.take() {
+            ends_unshown = false;
+            // a frame whose first field came in the unit before is shown at that field's time
+            let first_field_unit = self.unshown_unit.take().filter(|_| meta.is_field_pair);
+            let (timing, stamp) = match first_field_unit {
+                Some((timing, stamp)) => (timing, Some(stamp)),
+                None => (timing, input_stamp.take()),
+            };
+            if let Some(stamp) = stamp {
                 self.input_stamps.insert(timing.pts_ns, stamp);
             }
             self.held_pictures.fed(timing.pts_ns);
@@ -449,6 +463,7 @@ impl<B: HardwareDecoder> HardwareDec<B> {
             }
             self.emit(release.output, out).await?;
         }
+        self.unshown_unit = ends_unshown.then(|| (timing, input_stamp.take().unwrap_or_default()));
         self.recovery.decoded();
         Ok(())
     }
@@ -464,6 +479,7 @@ impl<B: HardwareDecoder> HardwareDec<B> {
             "dropping pictures up to the next keyframe: {error:?}"
         );
         self.recovery.failed().map_err(|_| B::refused(error))?;
+        self.unshown_unit = None;
         self.decoder
             .as_mut()
             .ok_or(G2gError::NotConfigured)?
@@ -712,6 +728,7 @@ impl<B: HardwareDecoder> AsyncElement for HardwareDec<B> {
                         decoder.reset();
                     }
                     self.reorder.reset();
+                    self.unshown_unit = None;
                     self.input_stamps = PendingInputStamps::default();
                     self.held_pictures.clear();
                     self.recovery = DecodeErrorRecovery::default();

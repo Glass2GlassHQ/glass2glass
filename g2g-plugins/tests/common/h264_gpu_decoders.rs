@@ -16,18 +16,21 @@ use crate::decode_ref::two_plane_to_planar;
 use crate::decoded_texture::{decoded_texture, read_texture};
 use crate::framemd5_common::{ffmpeg_frame_md5s, frame_md5};
 
-pub(crate) const ACCESS_UNIT_PERIOD_NS: u64 = 20_000_000;
-
 #[derive(Debug)]
 pub(crate) struct DecodedPicture {
     pub(crate) pts_ns: u64,
     pub(crate) md5: String,
 }
 
-// each unit is stamped `ACCESS_UNIT_PERIOD_NS` after the one before
+#[derive(Debug)]
+pub(crate) struct StampedUnit {
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) pts_ns: u64,
+}
+
 pub(crate) fn decode<E: AsyncElement>(
     decoder: &mut E,
-    access_units: &[Vec<u8>],
+    access_units: &[StampedUnit],
     picture: (u32, u32),
     domain: MemoryDomainKind,
 ) -> Vec<DecodedPicture> {
@@ -63,10 +66,14 @@ pub(crate) fn decode<E: AsyncElement>(
     });
     let frames = access_units.iter().enumerate().map(|(index, unit)| {
         let timing = FrameTiming {
-            pts_ns: index as u64 * ACCESS_UNIT_PERIOD_NS,
+            pts_ns: unit.pts_ns,
             ..FrameTiming::default()
         };
-        PipelinePacket::DataFrame(Frame::from_system_bytes(unit.clone(), timing, index as u64))
+        PipelinePacket::DataFrame(Frame::from_system_bytes(
+            unit.bytes.clone(),
+            timing,
+            index as u64,
+        ))
     });
     let mut sink = CollectSink::default();
     for packet in [output_caps]

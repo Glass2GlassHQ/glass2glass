@@ -879,7 +879,7 @@ pub(crate) fn h264_parameter_sets_in(
 // up to the POC syntax is parsed (the parts before `ref_pic_list_modification`);
 // the driver re-parses the full slice for the actual decode, so we read just
 // enough to run the DPB. Attacker-controlled: every read is checked and an
-// unsupported tool (field pictures) returns `None`.
+// unsupported tool (SP and SI slices) is refused.
 // ============================================================================
 
 /// The H.264 slice-header prefix the DPB loop keys on: the shared picture
@@ -982,7 +982,7 @@ pub(crate) fn h264_slice_header_len(
 
 /// Parse the slice-header prefix of a VCL NAL (type 1 or 5). `sps`/`pps` supply
 /// the variable-length field widths and POC type. Refused on truncation, a
-/// non-VCL NAL, or an unsupported tool (field pictures, SP / SI slices).
+/// non-VCL NAL, or an unsupported tool (SP / SI slices).
 pub fn parse_h264_slice_header(
     nal: &[u8],
     sps: &H264Sps,
@@ -1009,12 +1009,6 @@ pub fn parse_h264_slice_header(
     let slice =
         crate::poc::parse_h264_slice_marking(nal, &h264_poc_context(sps), &pps_poc, &marking)
             .ok_or(MALFORMED_SLICE_HEADER)?;
-    // the DPB here holds frames only, a field picture would need field pairing
-    if slice.field_pic_flag {
-        return Err(StreamRefused(
-            "H.264 interlaced field pictures are not supported",
-        ));
-    }
     if matches!(
         slice.slice_type % 5,
         H264_SLICE_TYPE_SP | H264_SLICE_TYPE_SI

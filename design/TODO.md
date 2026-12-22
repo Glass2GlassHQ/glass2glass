@@ -178,7 +178,9 @@ libraries installed.
 - `v4l2slh264dec` sets up its queues again on a mid-stream size change instead of
   refusing the stream.
 - **Decoder features:**
-  - H.264 field pictures (PAFF) on `VulkanVideoDec` and `d3d12h264dec`.
+  - H.264 field pictures (PAFF) on `v4l2slh264dec`.
+  - `d3d12h264dec` and `VulkanVideoDec` show an H.264 field whose other field
+    never comes, with its lines doubled as ffmpeg does.
   - Field-coded H.265 (`field_seq_flag`): an alternate-field interlace mode in
     caps, full-frame height and frame rate from the parsers, and decoders that
     pair fields.
