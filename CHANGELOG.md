@@ -6,6 +6,11 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M2898: `dashsrc` fetches hidden H.265 tiles at their lowest quality.
+- M2897: a source's or a demuxer's properties can be set while the graph runs, `dashsrc visible-region` among them.
+- M2896: `decodebin`, `parsebin`, `uridecodebin` and `playbin` play SAMPLE-AES MPEG-TS and take `decryption-iv`.
+- M2895: `hlssrc ! tsdemux` plays SAMPLE-AES MPEG-TS with a clear lead, key or IV changes and sequence-number IVs.
+- M2894: `tsdemux` decrypts HLS SAMPLE-AES streams, with `decryption-key` and `decryption-iv` for a file, and `sampleaesdecrypt` is removed.
 - M2893: `hlssink` fails when an MPEG-TS segment starts without an SPS.
 - M2891: `heifmux` writes HEIF and AVIF `grid` items from the tiles of `tilegridsplitter`.
 - M2890: `tilegridsplitter` cuts raw pictures into tiles ahead of the encoder.
