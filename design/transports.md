@@ -2135,7 +2135,10 @@ packet's source block and symbol numbers give its offset. `dvbmabr.rs` reads
 what `address` and `port` carry: the multicast gateway configuration, the MPD
 and the init segments. The configuration gives the group, port and TSI of each
 representation, and the MPD its content type and init segment, so the source
-joins the groups of the pads it plays once both have arrived. Media files are
+joins the groups of the pads it plays once both have arrived. A configuration
+can list several services, each with an MPD and sessions of its own:
+`mabr-service-id` picks one by its `serviceIdentifier`, the default being the
+first (`m2919_mabr_service_selection`). Media files are
 numbered in the order their FDTs list them, as TOIs wrap at 16 bits. A growing
 segment arrives as files named after it and their offset, which are joined
 again. `objectassembly.rs` rebuilds the objects of both protocols. GPAC's

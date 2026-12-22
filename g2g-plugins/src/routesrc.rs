@@ -46,6 +46,8 @@ struct RouteSession {
     low_latency: bool,
     // 0 takes the first service listed
     atsc_service_id: u16,
+    // empty takes the first service listed
+    mabr_service_id: String,
 }
 
 impl Default for RouteSession {
@@ -57,6 +59,7 @@ impl Default for RouteSession {
             multicast_ifaces: Vec::new(),
             low_latency: false,
             atsc_service_id: 0,
+            mabr_service_id: String::new(),
         }
     }
 }
@@ -155,6 +158,9 @@ impl RouteSession {
                 let id = value.as_uint().ok_or(PropError::Type)?;
                 self.atsc_service_id = u16::try_from(id).map_err(|_| PropError::Value)?;
             }
+            "mabr-service-id" => {
+                self.mabr_service_id = value.as_str().ok_or(PropError::Type)?.into();
+            }
             _ => return Err(PropError::Unknown),
         }
         Ok(())
@@ -168,6 +174,7 @@ impl RouteSession {
             "multicast-iface" => PropValue::Str(self.multicast_ifaces.join(",")),
             "low-latency" => PropValue::Bool(self.low_latency),
             "atsc-service-id" => PropValue::Uint(u64::from(self.atsc_service_id)),
+            "mabr-service-id" => PropValue::Str(self.mabr_service_id.clone()),
             _ => return None,
         })
     }
@@ -373,7 +380,11 @@ impl Reception {
         let receiver = match settings.protocol {
             SessionProtocol::Route => SessionReceiver::Route(RouteReceiver::new(tuned.session)),
             SessionProtocol::DvbMabr => {
-                SessionReceiver::Mabr(Box::new(MabrReceiver::new(tuned.session)))
+                let service_id = Some(&settings.mabr_service_id).filter(|id| !id.is_empty());
+                SessionReceiver::Mabr(Box::new(MabrReceiver::new(
+                    tuned.session,
+                    service_id.cloned(),
+                )))
             }
         };
         Self {
@@ -735,6 +746,11 @@ const ATSC_SERVICE_ID_PROPERTY: PropertySpec = PropertySpec::new(
 )
 .with_default("0")
 .with_range("0", "65535");
+const MABR_SERVICE_ID_PROPERTY: PropertySpec = PropertySpec::new(
+    "mabr-service-id",
+    PropKind::Str,
+    "service to receive from a DVB-MABR gateway configuration, by its serviceIdentifier (empty = the first one)",
+);
 const LOW_LATENCY_PROPERTY: PropertySpec = PropertySpec::new(
     "low-latency",
     PropKind::Bool,
@@ -752,6 +768,7 @@ static ROUTESRC_PROPS: &[PropertySpec] = &[
     MULTICAST_IFACE_PROPERTY,
     LOW_LATENCY_PROPERTY,
     ATSC_SERVICE_ID_PROPERTY,
+    MABR_SERVICE_ID_PROPERTY,
     PropertySpec::new(
         "representation",
         PropKind::Str,
@@ -967,6 +984,7 @@ static ROUTESRCN_PROPS: &[PropertySpec] = &[
     MULTICAST_IFACE_PROPERTY,
     LOW_LATENCY_PROPERTY,
     ATSC_SERVICE_ID_PROPERTY,
+    MABR_SERVICE_ID_PROPERTY,
     PropertySpec::new(
         "streams",
         PropKind::Str,

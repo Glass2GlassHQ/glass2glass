@@ -283,8 +283,8 @@ libraries installed.
 - Properties that can change while a source runs (`SourceLoop::running_properties`)
   in the other sources, only `dashsrc` has one.
 - ROUTE: FEC repair packets.
-- `routesrc protocol=dvb-mabr`: choose one of several multicast sessions, and
-  fetch lost byte ranges from the configuration's `UnicastRepairParameters`.
+- `routesrc protocol=dvb-mabr`: fetch lost byte ranges from the configuration's
+  `UnicastRepairParameters`.
 - `dashsink atsc-service-id`: the other low level signalling tables a receiver
   expects (SystemTime), and the service attributes a broadcaster sets (channel
   numbers, global service id, category).

@@ -36,6 +36,14 @@ struct GatewayConfiguration {
     sessions: Vec<MediaSession>,
 }
 
+impl GatewayConfiguration {
+    fn lists_manifest(&self, location: &str) -> bool {
+        self.manifest_location
+            .as_deref()
+            .is_none_or(|listed| listed == location)
+    }
+}
+
 fn media_session(node: roxmltree::Node) -> Option<MediaSession> {
     let protocol = child(node, "TransportProtocol")?.attribute("protocolIdentifier")?;
     if protocol != FLUTE_PROTOCOL {
@@ -54,8 +62,8 @@ fn media_session(node: roxmltree::Node) -> Option<MediaSession> {
     })
 }
 
-// the first multicast session sent over FLUTE
-fn parse_configuration(xml: &str) -> Option<GatewayConfiguration> {
+// the multicast session of the service asked for, or the first one sent over FLUTE
+fn parse_configuration(xml: &str, service_id: Option<&str>) -> Option<GatewayConfiguration> {
     let document = roxmltree::Document::parse(xml).ok()?;
     let root = document.root_element();
     if root.tag_name().name() != "MulticastGatewayConfiguration" {
@@ -63,6 +71,9 @@ fn parse_configuration(xml: &str) -> Option<GatewayConfiguration> {
     }
     root.children()
         .filter(|node| node.tag_name().name() == "MulticastSession")
+        .filter(|service| {
+            service_id.is_none_or(|wanted| service.attribute("serviceIdentifier") == Some(wanted))
+        })
         .map(|service| GatewayConfiguration {
             manifest_location: child(service, "PresentationManifestLocator")
                 .and_then(|locator| locator.attribute("transportObjectURI"))
@@ -126,9 +137,12 @@ struct GrowingSegment {
 #[derive(Debug)]
 pub(crate) struct MabrReceiver {
     configuration_endpoint: SocketAddr,
+    // `None` takes the first service sent over FLUTE
+    service_id: Option<String>,
     receivers: Vec<(SocketAddr, FluteReceiver)>,
     configuration: Option<GatewayConfiguration>,
-    manifest: Option<Mpd>,
+    // with the Content-Location it was sent under
+    manifest: Option<(String, Mpd)>,
     // the flow of the configuration's session at index N has TSI N + 1, as sessions on two endpoints can share one
     flows: Vec<RouteFlow>,
     growing_segments: VecDeque<GrowingSegment>,
@@ -136,9 +150,10 @@ pub(crate) struct MabrReceiver {
 }
 
 impl MabrReceiver {
-    pub(crate) fn new(configuration_endpoint: SocketAddr) -> Self {
+    pub(crate) fn new(configuration_endpoint: SocketAddr, service_id: Option<String>) -> Self {
         Self {
             configuration_endpoint,
+            service_id,
             receivers: Vec::new(),
             configuration: None,
             manifest: None,
@@ -211,7 +226,7 @@ impl MabrReceiver {
     }
 
     fn update_flows(&mut self) {
-        let Some(manifest) = &self.manifest else {
+        let Some((_, manifest)) = &self.manifest else {
             return;
         };
         let listed = |id: &str| {
@@ -244,8 +259,7 @@ impl MabrReceiver {
             && self
                 .configuration
                 .as_ref()
-                .and_then(|configuration| configuration.manifest_location.as_ref())
-                .is_none_or(|location| *location == file.location)
+                .is_none_or(|configuration| configuration.lists_manifest(&file.location))
     }
 
     fn take_signalling(&mut self, file: &FluteFile) -> Option<()> {
@@ -253,7 +267,7 @@ impl MabrReceiver {
         if file.location == CONFIGURATION_LOCATION
             || file.content_type == CONFIGURATION_CONTENT_TYPE
         {
-            let configuration = parse_configuration(xml)?;
+            let configuration = parse_configuration(xml, self.service_id.as_deref())?;
             let listens_at = |endpoint: &SocketAddr| {
                 *endpoint == self.configuration_endpoint
                     || configuration
@@ -262,9 +276,14 @@ impl MabrReceiver {
                         .any(|session| session.endpoint == *endpoint)
             };
             self.receivers.retain(|(endpoint, _)| listens_at(endpoint));
+            // an MPD that arrived first can be another service's
+            self.manifest = self
+                .manifest
+                .take()
+                .filter(|(location, _)| configuration.lists_manifest(location));
             self.configuration = Some(configuration);
         } else if self.is_manifest(file) {
-            self.manifest = Some(parse(xml).ok()?);
+            self.manifest = Some((file.location.clone(), parse(xml).ok()?));
         } else {
             return None;
         }

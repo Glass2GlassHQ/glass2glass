@@ -12,6 +12,7 @@
 # route_gpac_ladder.pcap: both pictures and the audio as three representations.
 # mabr_gpac_av.pcap: that clip as a DVB-MABR session, its configuration on port 6000 and
 # its media on port 6001.
+# mabr_gpac_two_services.pcap: the 160x120 picture as one service, and the 320x240 one with audio as another.
 #
 # GPAC names the gpac binary (tested with 26.07), with its libraries on LD_LIBRARY_PATH.
 set -euo pipefail
@@ -49,3 +50,9 @@ cp route-av-large.pcap "$fixtures/route_gpac_av_large.pcap"
 "$gpac" -netcap=dst=route-ladder.pcap -i small.mp4 -i large.mp4 -i audio.mp4 \
     dasher:profile=live:segdur=1 -o route://239.255.1.1:6000/manifest.mpd
 cp route-ladder.pcap "$fixtures/route_gpac_ladder.pcap"
+
+"$gpac" -netcap=dst=mabr-two.pcap \
+    -i small.mp4:#ServiceID=1 dasher:FID=ONE:profile=live:segdur=1:mname=one.mpd \
+    -i large_av.mp4:#ServiceID=2 dasher:FID=TWO:SID=#ServiceID=2:profile=live:segdur=1:mname=two.mpd \
+    -o mabr://239.255.1.1:6000/manifest.mpd:SID=ONE,TWO
+cp mabr-two.pcap "$fixtures/mabr_gpac_two_services.pcap"
