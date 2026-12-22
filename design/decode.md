@@ -56,6 +56,13 @@ coded picture, 1088 rows for 1080p, and the copy takes the part its media type n
 as the display aperture. A stream cropped at its left or top edge is refused, because
 the MFT leaves the far edge of such a picture unwritten. The H.265 decoder of the
 Store's HEVC Video Extensions is found with `MFTEnumEx`.
+
+`MF_LOW_LATENCY` is set by default: the MFT then holds only the pictures the stream
+reorders. With `low-latency=false` it decodes frames on several threads and holds about
+40 pictures back on a 64-thread EPYC 7542, 1.6 s at 25 fps, which goes into the pipeline
+latency of a live source. A 1080p picture takes about 7 ms with it on and 2.5 ms with it
+off on that CPU.
+
 `PipelinePacket::Flush` forwards `MFT_MESSAGE_COMMAND_FLUSH` downstream, and EOS
 sends `MFT_MESSAGE_COMMAND_DRAIN` to flush the B-frame reorder buffer before
 emitting `Eos`. The type is `!Send` by default because of COM, and

@@ -45,8 +45,8 @@ use windows::Win32::Media::MediaFoundation::{
     MFSTARTUP_FULL, MFT_CATEGORY_VIDEO_DECODER, MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT,
     MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
     MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_REGISTER_TYPE_INFO, MF_E_ATTRIBUTENOTFOUND,
-    MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_MINIMUM_DISPLAY_APERTURE,
-    MF_MT_SUBTYPE, MF_VERSION,
+    MF_LOW_LATENCY, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE,
+    MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_SUBTYPE, MF_VERSION,
 };
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
@@ -65,7 +65,7 @@ use g2g_core::memory::SystemSlice;
 use g2g_core::{
     AsyncElement, Caps, CapsConstraint, CapsSet, ConfigureOutcome, Dim, FrameTiming, G2gError,
     HardwareError, Interlace, MemoryDomain, OutputSink, PadTemplate, PadTemplates, PipelinePacket,
-    Rate, RawVideoFormat, Segment, VideoCodec,
+    PropError, PropKind, PropValue, PropertySpec, Rate, RawVideoFormat, Segment, VideoCodec,
 };
 
 /// Live MFT plus the negotiated output geometry. Recreated nowhere — the
@@ -126,6 +126,7 @@ pub struct MfDecode {
     /// Bitstream codec the MFT decodes (`H264` default, or `H265`). Selects the
     /// decoder CLSID and the input media subtype.
     codec: VideoCodec,
+    low_latency: bool,
     state: Option<DecoderState>,
     com_started: bool,
     configured: bool,
@@ -165,6 +166,7 @@ impl MfDecode {
     pub fn new() -> Self {
         Self {
             codec: VideoCodec::H264,
+            low_latency: true,
             state: None,
             com_started: false,
             configured: false,
@@ -325,6 +327,25 @@ impl AsyncElement for MfDecode {
         )
     }
 
+    fn properties(&self) -> &'static [PropertySpec] {
+        MF_DECODE_PROPERTIES
+    }
+
+    fn set_property(&mut self, name: &str, value: PropValue) -> Result<(), PropError> {
+        match name {
+            "low-latency" => self.low_latency = value.as_bool().ok_or(PropError::Type)?,
+            _ => return Err(PropError::Unknown),
+        }
+        Ok(())
+    }
+
+    fn get_property(&self, name: &str) -> Option<PropValue> {
+        match name {
+            "low-latency" => Some(PropValue::Bool(self.low_latency)),
+            _ => None,
+        }
+    }
+
     fn latency(&self) -> g2g_core::query::LatencyReport {
         self.held
             .latency(self.input_caps.as_ref().map_or(Rate::Any, Caps::framerate))
@@ -351,7 +372,7 @@ impl AsyncElement for MfDecode {
         }
         self.com_started = true;
 
-        self.state = Some(init_decoder(self.codec, w, h)?);
+        self.state = Some(init_decoder(self.codec, w, h, self.low_latency)?);
         // the graph runner hands a mid-stream input change to configure_pipeline only, and its first call has placeholder caps
         if self.configured {
             self.input_caps = Some(absolute_caps.clone());
@@ -507,6 +528,12 @@ impl AsyncElement for MfDecode {
     }
 }
 
+static MF_DECODE_PROPERTIES: &[PropertySpec] = &[PropertySpec::new(
+    "low-latency",
+    PropKind::Bool,
+    "decode one picture at a time (default); off decodes frames on several threads, which is faster and holds about 40 pictures back",
+)];
+
 impl PadTemplates for MfDecode {
     /// Consumes H.264 or H.265 and produces NV12, both at any geometry (the
     /// MFT derives the output dims from the stream). The static superset
@@ -589,7 +616,12 @@ fn create_h265_decoder() -> Result<IMFTransform, G2gError> {
 
 /// Create the decoder MFT, set the bitstream input type and an NV12 output
 /// type, and put it into streaming mode.
-fn init_decoder(codec: VideoCodec, width: u32, height: u32) -> Result<DecoderState, G2gError> {
+fn init_decoder(
+    codec: VideoCodec,
+    width: u32,
+    height: u32,
+    low_latency: bool,
+) -> Result<DecoderState, G2gError> {
     let subtype = input_subtype(codec)?;
     let transform = if codec == VideoCodec::H265 {
         create_h265_decoder()?
@@ -598,6 +630,15 @@ fn init_decoder(codec: VideoCodec, width: u32, height: u32) -> Result<DecoderSta
         unsafe { CoCreateInstance(&CLSID_MSH264DecoderMFT, None, CLSCTX_INPROC_SERVER) }
             .map_err(mf_err)?
     };
+
+    // the MFT otherwise decodes frames on several threads and starts after about 40 pictures on a 64-thread CPU
+    // SAFETY: attribute access on the owning thread, ahead of the media types.
+    unsafe {
+        transform
+            .GetAttributes()
+            .and_then(|attributes| attributes.SetUINT32(&MF_LOW_LATENCY, low_latency.into()))
+            .map_err(mf_err)?;
+    }
 
     // SAFETY: media-type configuration on the owning thread; all arguments are
     // valid for the duration of each call.
