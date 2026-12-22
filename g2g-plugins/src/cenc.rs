@@ -243,6 +243,108 @@ pub fn new_key_handle() -> CencKeyHandle {
     Arc::new(Mutex::new(CencKeyStore::default()))
 }
 
+// mp4mux encryption-keys and the demuxers' decryption-keys: kid:key pairs, comma separated
+#[cfg(any(feature = "hls", feature = "mp4-cenc"))]
+pub(crate) fn parse_key_list(text: &str) -> Option<Vec<KeyWithId>> {
+    text.split(',')
+        .filter(|pair| !pair.is_empty())
+        .map(|pair| {
+            let (kid, key) = pair.split_once(':')?;
+            Some(KeyWithId {
+                kid: crate::textencoding::hex_array(kid)?,
+                key: crate::textencoding::hex_array(key)?,
+            })
+        })
+        .collect()
+}
+
+#[cfg(any(feature = "hls", feature = "mp4-cenc"))]
+pub(crate) fn single_key_store(key: [u8; 16]) -> CencKeyHandle {
+    let mut store = CencKeyStore::default();
+    store.set_current(ContentKey { key, iv: [0; 16] });
+    Arc::new(Mutex::new(store))
+}
+
+#[cfg(any(feature = "hls", feature = "mp4-cenc"))]
+pub(crate) fn kid_key_store(keys: impl IntoIterator<Item = KeyWithId>) -> CencKeyHandle {
+    let mut store = CencKeyStore::default();
+    for KeyWithId { kid, key } in keys {
+        store.insert_kid(kid, key);
+    }
+    Arc::new(Mutex::new(store))
+}
+
+#[cfg(any(feature = "hls", feature = "mp4-cenc"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DecryptionKeyProperty {
+    DecryptionKey,
+    DecryptionKeys,
+}
+
+#[cfg(any(feature = "hls", feature = "mp4-cenc"))]
+#[derive(Debug, Default)]
+pub(crate) struct DecryptionKeys {
+    store: Option<CencKeyHandle>,
+    set_by_property: Option<DecryptionKeyProperty>,
+}
+
+#[cfg(any(feature = "hls", feature = "mp4-cenc"))]
+impl DecryptionKeys {
+    pub(crate) const KEY_SPEC: g2g_core::PropertySpec = g2g_core::PropertySpec::new(
+        "decryption-key",
+        g2g_core::PropKind::Str,
+        "16-byte content key for every key id, 32 hex digits, in place of decryption-keys",
+    );
+    pub(crate) const KEYS_SPEC: g2g_core::PropertySpec = g2g_core::PropertySpec::new(
+        "decryption-keys",
+        g2g_core::PropKind::Str,
+        "content keys by the key id the tenc or seig box names: kid:key pairs (32 hex digits each), comma separated, as mp4mux encryption-keys takes them",
+    );
+
+    pub(crate) fn store(&self) -> Option<&CencKeyHandle> {
+        self.store.as_ref()
+    }
+
+    pub(crate) fn share(&mut self, store: CencKeyHandle) {
+        assert!(
+            self.set_by_property.is_none(),
+            "decryption-key or decryption-keys already set the content keys"
+        );
+        self.store = Some(store);
+    }
+
+    pub(crate) fn set_property(
+        &mut self,
+        name: &str,
+        value: &g2g_core::PropValue,
+    ) -> Result<(), g2g_core::PropError> {
+        use g2g_core::PropError;
+        let property = match name {
+            "decryption-key" => DecryptionKeyProperty::DecryptionKey,
+            "decryption-keys" => DecryptionKeyProperty::DecryptionKeys,
+            _ => return Err(PropError::Unknown),
+        };
+        let given_another_way = self.store.is_some() && self.set_by_property != Some(property);
+        if given_another_way {
+            return Err(PropError::Value);
+        }
+        let text = value.as_str().ok_or(PropError::Type)?;
+        let store = match property {
+            DecryptionKeyProperty::DecryptionKey => {
+                single_key_store(crate::textencoding::hex_array(text).ok_or(PropError::Value)?)
+            }
+            DecryptionKeyProperty::DecryptionKeys => kid_key_store(
+                parse_key_list(text)
+                    .filter(|keys| !keys.is_empty())
+                    .ok_or(PropError::Value)?,
+            ),
+        };
+        self.store = Some(store);
+        self.set_by_property = Some(property);
+        Ok(())
+    }
+}
+
 // -- box parsing ------------------------------------------------------------
 
 /// Read the protection defaults out of a `sinf`: `schm` names the scheme and
@@ -1222,14 +1324,14 @@ pub(crate) fn parse_pssh(bytes: &[u8]) -> Option<SystemPssh> {
     })
 }
 
-#[cfg(feature = "mp4-cenc")]
+#[cfg(any(feature = "hls", feature = "mp4-cenc"))]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct KeyWithId {
     pub(crate) kid: [u8; 16],
     pub(crate) key: [u8; 16],
 }
 
-#[cfg(feature = "mp4-cenc")]
+#[cfg(any(feature = "hls", feature = "mp4-cenc"))]
 impl core::fmt::Debug for KeyWithId {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("KeyWithId")

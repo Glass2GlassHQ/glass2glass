@@ -436,7 +436,7 @@ pub struct Mp4DemuxN {
     /// material into. The scheme, IV and pattern come from the file's own
     /// protection metadata. Without a key an encrypted track fails loud.
     #[cfg(feature = "mp4-cenc")]
-    cenc_keys: Option<crate::cenc::CencKeyHandle>,
+    cenc_keys: crate::cenc::DecryptionKeys,
     /// Bytes already drained from `buf`, so a fragment's offset in the source
     /// stream survives the incremental parse (it selects the key in force when a
     /// playlist rotates keys mid-stream).
@@ -647,7 +647,7 @@ impl Mp4DemuxN {
             tags_posted: false,
             stream_select: None,
             #[cfg(feature = "mp4-cenc")]
-            cenc_keys: None,
+            cenc_keys: crate::cenc::DecryptionKeys::default(),
             drained: 0,
             emitted: 0,
             held_fragment_ns,
@@ -730,12 +730,7 @@ impl Mp4DemuxN {
     /// an encrypted track fails loud.
     #[cfg(feature = "mp4-cenc")]
     pub fn with_cenc_key(mut self, key: [u8; 16]) -> Self {
-        let handle = crate::cenc::new_key_handle();
-        handle
-            .lock()
-            .expect("fresh key handle")
-            .set_current(crate::cenc::ContentKey { key, iv: [0; 16] });
-        self.cenc_keys = Some(handle);
+        self.cenc_keys.share(crate::cenc::single_key_store(key));
         self
     }
 
@@ -744,14 +739,10 @@ impl Mp4DemuxN {
     /// is how content that re-keys mid-stream is decrypted.
     #[cfg(feature = "mp4-cenc")]
     pub fn with_cenc_keys(mut self, keys: &[([u8; 16], [u8; 16])]) -> Self {
-        let handle = crate::cenc::new_key_handle();
-        {
-            let mut store = handle.lock().expect("fresh key handle");
-            for (kid, key) in keys {
-                store.insert_kid(*kid, *key);
-            }
-        }
-        self.cenc_keys = Some(handle);
+        let keys = keys
+            .iter()
+            .map(|&(kid, key)| crate::cenc::KeyWithId { kid, key });
+        self.cenc_keys.share(crate::cenc::kid_key_store(keys));
         self
     }
 
@@ -762,7 +753,7 @@ impl Mp4DemuxN {
     /// resolves the key covering its own byte position in the stream.
     #[cfg(feature = "mp4-cenc")]
     pub fn with_cenc_key_handle(mut self, keys: crate::cenc::CencKeyHandle) -> Self {
-        self.cenc_keys = Some(keys);
+        self.cenc_keys.share(keys);
         self
     }
 
@@ -937,7 +928,7 @@ impl Mp4DemuxN {
         fragment_starts: &mut FragmentStarts,
     ) -> Result<Vec<(u32, Sample)>, G2gError> {
         #[cfg(feature = "mp4-cenc")]
-        if let Some(keys) = self.cenc_keys.clone() {
+        if let Some(keys) = self.cenc_keys.store().cloned() {
             let mut decrypt = move |sc: &crate::cenc::SampleCrypt, at: u64, buf: &mut [u8]| {
                 let key = keys
                     .lock()
@@ -1801,6 +1792,8 @@ impl MultiOutputElement for Mp4DemuxN {
                 };
                 Ok(())
             }
+            #[cfg(feature = "mp4-cenc")]
+            "decryption-key" | "decryption-keys" => self.cenc_keys.set_property(name, &value),
             _ => Err(PropError::Unknown),
         }
     }

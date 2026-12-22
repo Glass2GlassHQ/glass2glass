@@ -2295,14 +2295,27 @@ fails loud.
 ### DASH encryption
 
 `dashsrc` forwards encrypted segments unchanged. An MPD names the key id in
-`cenc:default_KID` but never carries the key, so the application registers each
-content key by key id in a `CencKeyHandle` and gives it to the demuxer behind
-`dashsrc`, `Mp4DemuxN::with_cenc_key_handle` or `Fmp4Demux::with_cbcs_key_handle`,
-as ffmpeg's dash demuxer takes `cenc_decryption_keys`. The demuxer picks each
+`cenc:default_KID` but never carries the key, so the demuxer behind `dashsrc`
+takes the content keys (see Demuxer content keys), as ffmpeg's dash demuxer
+takes `cenc_decryption_keys`. The demuxer picks each
 sample's key by the `tenc` or `seig` key id, so `cenc`, `cbcs` and in-band key
 rotation all decrypt. `Fmp4Demux` decrypts under `hls` or `mp4-cenc`. Shaka
 Packager's raw-key `cenc` and `cbcs` DASH output plays back to the source packets
 (`tools/shaka-dash-cenc-fixtures.sh`, `m2799_dashsrc_cenc`).
+
+### Demuxer content keys
+
+`qtdemux` (`mp4-cenc`) and `fmp4demux` (`hls` or `mp4-cenc`) take clear keys as
+properties, named after ffmpeg's mov demuxer options. `decryption-key` is one key
+for every key id. `decryption-keys` is `kid:key` pairs, the form `mp4mux
+encryption-keys` takes, read by the same `parse_key_list`. Both fill a
+`CencKeyStore`, the store `Mp4DemuxN::with_cenc_key_handle` and
+`Fmp4Demux::with_cbcs_key_handle` share from code. The keys come one way: a
+property after a builder's store, or after the other property, fails
+`set_property`, and a builder after a property panics. Malformed hex fails
+`set_property`. `qtdemux` takes them in its single-output form only, since
+`parse_launch` applies no properties to the `qtdemux name=d` fan-out
+(`m2831_demux_decryption_keys`).
 
 ### mp4mux encryption
 

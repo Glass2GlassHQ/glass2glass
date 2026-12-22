@@ -304,6 +304,10 @@ pub(crate) static MP4DEMUX_PROPS: &[PropertySpec] = &[
         PropKind::Uint,
         "tkhd track_ID of the track to emit among those `stream` matches (0 = the first of them)",
     ),
+    #[cfg(feature = "mp4-cenc")]
+    crate::cenc::DecryptionKeys::KEY_SPEC,
+    #[cfg(feature = "mp4-cenc")]
+    crate::cenc::DecryptionKeys::KEYS_SPEC,
 ];
 
 impl PadTemplates for Mp4Demux {

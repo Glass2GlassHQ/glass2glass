@@ -256,9 +256,11 @@ libraries installed.
 
 ## Adaptive streaming (HLS / DASH)
 
-- `qtdemux` and `fmp4demux` take content keys as properties
-  (`decryption-key`, `decryption-keys`), so an encrypted MP4, HLS or DASH stream
-  plays from a launch line.
+- An encrypted HLS fMP4 stream plays from a launch line: `hlssrc` refuses
+  `SAMPLE-AES` without a key store wired in code and refuses DRM-only
+  `KEYFORMAT`s, so `fmp4demux decryption-keys` never sees the segments.
+- The `qtdemux name=d` fan-out, `decodebin`, `uridecodebin` and `playbin` take
+  content keys for an encrypted MP4, HLS or DASH stream.
 - `dashsrc` fetches ClearKey licenses from the MPD's `dashif:Laurl` into the
   demuxer's `CencKeyHandle`.
 - `mp4mux` encryption: subsample rules for AV1, VP9 and the other codecs it

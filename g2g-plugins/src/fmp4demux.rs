@@ -30,6 +30,8 @@ use g2g_core::{
     ElementMetadata, FrameTiming, G2gError, OutputSink, PadTemplate, PadTemplates, PipelinePacket,
     Rate, VideoCodec,
 };
+#[cfg(any(feature = "hls", feature = "mp4-cenc"))]
+use g2g_core::{PropError, PropValue, PropertySpec};
 
 use crate::cenc::CencTrack;
 #[cfg(any(feature = "hls", feature = "mp4-cenc"))]
@@ -61,10 +63,11 @@ pub struct Fmp4Demux {
     out_codec: VideoCodec,
     /// Prepend the config-record parameter sets to the first access unit.
     need_param_sets: bool,
-    /// cbcs decryption key (shared with `HlsSrc`); the constant IV comes from the
-    /// init segment's `tenc`. Without it an encrypted track fails loud.
+    /// Content keys (a store shared with `HlsSrc`, or the `decryption-key(s)`
+    /// properties); the IV comes from the init segment's `tenc` or the sample aux
+    /// info. Without them an encrypted track fails loud.
     #[cfg(any(feature = "hls", feature = "mp4-cenc"))]
-    cbcs_key: Option<crate::cenc::CencKeyHandle>,
+    decryption_keys: crate::cenc::DecryptionKeys,
     caps_sent: bool,
     /// Byte offset of the next box to leave `buffer`, in the stream as received.
     /// A rotating `#EXT-X-KEY` publishes its key against this coordinate, so a
@@ -94,7 +97,7 @@ impl Fmp4Demux {
             out_codec: VideoCodec::H264,
             need_param_sets: true,
             #[cfg(any(feature = "hls", feature = "mp4-cenc"))]
-            cbcs_key: None,
+            decryption_keys: crate::cenc::DecryptionKeys::default(),
             caps_sent: false,
             stream_pos: 0,
             sequence: 0,
@@ -131,7 +134,7 @@ impl Fmp4Demux {
     /// IV from the segment's `tenc`.
     #[cfg(any(feature = "hls", feature = "mp4-cenc"))]
     pub fn with_cbcs_key_handle(mut self, handle: crate::cenc::CencKeyHandle) -> Self {
-        self.cbcs_key = Some(handle);
+        self.decryption_keys.share(handle);
         self
     }
 
@@ -161,7 +164,7 @@ impl Fmp4Demux {
                 None,
             );
         };
-        let keys = self.cbcs_key.as_ref().ok_or(G2gError::CapsMismatch)?;
+        let keys = self.decryption_keys.store().ok_or(G2gError::CapsMismatch)?;
         let mut decrypt = move |sc: &SampleCrypt, at: u64, buf: &mut [u8]| {
             let key = keys
                 .lock()
@@ -410,6 +413,19 @@ impl AsyncElement for Fmp4Demux {
             "Demuxes a fragmented-MP4 / CMAF byte stream",
             crate::AARON_BOXER,
         )
+    }
+
+    #[cfg(any(feature = "hls", feature = "mp4-cenc"))]
+    fn properties(&self) -> &'static [PropertySpec] {
+        &[
+            crate::cenc::DecryptionKeys::KEY_SPEC,
+            crate::cenc::DecryptionKeys::KEYS_SPEC,
+        ]
+    }
+
+    #[cfg(any(feature = "hls", feature = "mp4-cenc"))]
+    fn set_property(&mut self, name: &str, value: PropValue) -> Result<(), PropError> {
+        self.decryption_keys.set_property(name, &value)
     }
 
     fn process<'a>(

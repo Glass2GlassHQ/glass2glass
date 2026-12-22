@@ -64,7 +64,7 @@ use crate::av2container::DecoderConfig;
 use crate::cea::{build_cdp, parse_cc_data, CcTriple};
 #[cfg(feature = "mp4-cenc")]
 use crate::cenc::{
-    parse_pssh_boxes, CencEncryptor, EncryptionScheme, KeyWithId, ProtectedTrack,
+    parse_key_list, parse_pssh_boxes, CencEncryptor, EncryptionScheme, KeyWithId, ProtectedTrack,
     SliceParameterSets, SystemPssh, COMMON_SYSTEM_ID,
 };
 use crate::cenc::{sinf_box, CencDefaults, SampleEncryption};
@@ -94,9 +94,9 @@ use crate::opusparse::{
     dops_from_opus_head, parse_opus_head, synth_opus_head, OPUS_ENCODER_PRE_SKIP,
 };
 use crate::rtcp;
-use crate::subparse::ttml_document;
 #[cfg(feature = "speke")]
 use crate::speke::{KeyFetcher, KeyServerSettings};
+use crate::subparse::ttml_document;
 use crate::tagproperty::TagsProperty;
 use crate::uncv::{self, UncvSampleEntry};
 
@@ -427,16 +427,6 @@ impl EncryptionSettings {
             key: self.key.ok_or("encryption-key is not set")?,
         }]))
     }
-}
-
-// an encryption-keys entry, kid:key
-#[cfg(feature = "mp4-cenc")]
-fn rotation_key(pair: &str) -> Option<KeyWithId> {
-    let (kid, key) = pair.split_once(':')?;
-    Some(KeyWithId {
-        kid: crate::textencoding::hex_array(kid)?,
-        key: crate::textencoding::hex_array(key)?,
-    })
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -2086,12 +2076,8 @@ impl MultiInputElement for Mp4MuxN {
             #[cfg(feature = "mp4-cenc")]
             "encryption-keys" => {
                 let text = value.as_str().ok_or(PropError::Type)?;
-                self.encryption_settings.rotation_keys = text
-                    .split(',')
-                    .filter(|pair| !pair.is_empty())
-                    .map(rotation_key)
-                    .collect::<Option<_>>()
-                    .ok_or(PropError::Value)?;
+                self.encryption_settings.rotation_keys =
+                    parse_key_list(text).ok_or(PropError::Value)?;
                 Ok(())
             }
             #[cfg(feature = "mp4-cenc")]
