@@ -2647,8 +2647,12 @@ MPEG-TS the range is the keyframe's input frame, which `tsmux` opens with the
 PAT and PMT, so a cut decodes alone. Shaka Packager's ranges start one packet
 pair later, past the tables, and are otherwise the same bytes. For fMP4 the
 range runs from a keyframe fragment's `moof` to the end of its first sample,
-as Shaka Packager writes it, so only fragments that open on a sync sample are
-listed. ffmpeg plays the MPEG-TS form and seeks in it as in Shaka's, and reads
+as Shaka Packager writes it. A keyframe further into the fragment gets a range
+from the same `moof` to the end of that keyframe, since RFC 8216bis lets an entry
+leave out only the `mdat` past the I-frame. Such a cut decodes to the keyframe as
+its last picture, so it is larger, and a `mp4mux fragment-duration` of one GOP
+keeps every entry to one picture (`m2883_hls_i_frames_inside_fragments`). Shaka
+Packager lists only the keyframe that opens each fragment. ffmpeg plays the MPEG-TS form and seeks in it as in Shaka's, and reads
 neither packager's fMP4 form past the first entry, since it reads the whole
 `trun` across the cut (`m2828_hls_i_frames`).
 

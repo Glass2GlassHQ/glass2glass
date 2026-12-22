@@ -288,7 +288,6 @@ libraries installed.
   `hlssrc` key handle to it and to `fmp4demux`.
 - A `.ttml` file writer: `ttmlenc` writes one document per cue, so
   `ttmlenc ! filesink` does not make one TTML file.
-- `hlssink` I-frame entries for fMP4 keyframes that do not open a fragment.
 - Tile-adaptive playback of an H.265 tile set MPD in `dashsrc`: fetch the tile
   base and only the chosen tiles' segment streams, once `Mp4DemuxN` rebuilds a
   picture from the tiles kept.

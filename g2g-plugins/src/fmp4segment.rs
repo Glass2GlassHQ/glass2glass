@@ -17,6 +17,13 @@ pub(crate) fn segment_bits_per_second(length_bytes: usize, duration_ns: u64) -> 
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FragmentKeyframe {
+    // counted from the first sample's decode time and first byte
+    start_ticks: u64,
+    data_end: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct FragmentInfo {
     pub(crate) track_id: u32,
     pub(crate) starts_with_sync_sample: bool,
@@ -24,7 +31,8 @@ pub(crate) struct FragmentInfo {
     pub(crate) sample_count: u64,
     pub(crate) base_decode_time: Option<u64>,
     // counted from the moof start, `None` without a trun data offset or with a tfhd base data offset
-    pub(crate) first_sample_end: Option<u64>,
+    pub(crate) sample_data_offset: Option<u64>,
+    pub(crate) keyframes: Vec<FragmentKeyframe>,
 }
 
 // read from the moof's first traf
@@ -36,22 +44,35 @@ pub(crate) fn fragment_info(moof: &[u8], frame_len: usize) -> Result<FragmentInf
     // ISO/IEC 14496-12 8.8.7: without base-data-offset-present, the first traf's data offset counts from the moof
     const BASE_DATA_OFFSET_PRESENT: u32 = 0x01;
     let moof_relative = be32(tfhd, 0)? & BASE_DATA_OFFSET_PRESENT == 0;
-    let first_sample_end = match (trun_data_offset(trun)?, samples.first()) {
-        (Some(data_offset), Some(first)) if moof_relative => u64::try_from(data_offset)
-            .ok()
-            .map(|data_offset| data_offset + u64::from(first.size)),
-        _ => None,
-    };
+    let sample_data_offset = trun_data_offset(trun)?
+        .filter(|_| moof_relative)
+        .and_then(|offset| u64::try_from(offset).ok());
+    let starts_with_sync_sample = trun_first_sample_is_sync(trun)?;
+    let mut keyframes = Vec::new();
+    let mut duration_ticks = 0u64;
+    let mut data_end = 0u64;
+    for (index, sample) in samples.iter().enumerate() {
+        data_end += u64::from(sample.size);
+        let sync = match index {
+            0 => starts_with_sync_sample,
+            _ => sample.sync == Some(true),
+        };
+        if sync {
+            keyframes.push(FragmentKeyframe {
+                start_ticks: duration_ticks,
+                data_end,
+            });
+        }
+        duration_ticks += u64::from(sample.duration);
+    }
     Ok(FragmentInfo {
         track_id: be32(tfhd, 4)?,
-        starts_with_sync_sample: trun_first_sample_is_sync(trun)?,
-        duration_ticks: samples
-            .iter()
-            .map(|sample| u64::from(sample.duration))
-            .sum(),
+        starts_with_sync_sample,
+        duration_ticks,
         sample_count: samples.len() as u64,
         base_decode_time: tfdt_base_decode_time(traf)?,
-        first_sample_end,
+        sample_data_offset,
+        keyframes,
     })
 }
 
@@ -77,17 +98,19 @@ pub(crate) fn keyframe_ranges(
         if fragment.track_id != lead_track.track_id {
             continue;
         }
-        // Shaka Packager lists a keyframe fragment from its moof to the end of its first sample
-        if fragment.starts_with_sync_sample {
+        for keyframe in &fragment.keyframes {
+            // RFC 8216bis 3.1.2: an I-frame entry may leave out the mdat past the keyframe, and its moof is needed to decode it
             let length = fragment
-                .first_sample_end
+                .sample_data_offset
+                .and_then(|data_offset| data_offset.checked_add(keyframe.data_end))
                 .filter(|&end| end <= (segment.len() - start) as u64)
                 .ok_or(G2gError::CapsMismatch)?;
+            let start_ticks = elapsed_ticks.saturating_add(keyframe.start_ticks);
             ranges.push(KeyframeRange {
                 offset: start as u64,
                 length,
-                start_ns: (elapsed_ticks as u128 * 1_000_000_000 / u128::from(lead_track.timescale))
-                    as u64,
+                start_ns: (u128::from(start_ticks) * 1_000_000_000
+                    / u128::from(lead_track.timescale)) as u64,
             });
         }
         elapsed_ticks = elapsed_ticks.saturating_add(fragment.duration_ticks);
