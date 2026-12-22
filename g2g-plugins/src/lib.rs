@@ -1163,8 +1163,11 @@ pub mod mp4dump;
 pub mod mp4demuxn;
 #[cfg(feature = "std")]
 pub mod mp4muxn;
+// spherical video v2 st3d / sv3d boxes for the MP4 muxer and demuxer
 #[cfg(feature = "std")]
 pub mod mp4src;
+#[cfg(feature = "std")]
+mod spherical;
 #[cfg(feature = "std")]
 pub mod subtitlesrc;
 #[cfg(feature = "std")]

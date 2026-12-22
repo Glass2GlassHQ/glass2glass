@@ -2983,7 +2983,11 @@ fn presentation_size(geometry: &VideoGeometry) -> (u32, u32) {
     )
 }
 
-fn trak_media(init: &TrackInit, clean_aperture: Option<CropRectangle>) -> TrakMedia {
+fn trak_media(
+    init: &TrackInit,
+    clean_aperture: Option<CropRectangle>,
+    spherical_video: &[u8],
+) -> TrakMedia {
     match init {
         TrackInit::Video {
             codec,
@@ -3036,6 +3040,7 @@ fn trak_media(init: &TrackInit, clean_aperture: Option<CropRectangle>) -> TrakMe
                 }
                 None => fourcc,
             };
+            config.extend_from_slice(spherical_video);
             TrakMedia {
                 handler: b"vide",
                 media_header: full_box(b"vmhd", 0, 1, &[0u8; 8]),
@@ -3059,7 +3064,7 @@ fn trak_media(init: &TrackInit, clean_aperture: Option<CropRectangle>) -> TrakMe
             sample_entry: visual_sample_entry(
                 &entry.fourcc,
                 geometry,
-                &entry.boxes,
+                &[entry.boxes.as_slice(), spherical_video].concat(),
                 clean_aperture,
             ),
             timescale: VIDEO_TIMESCALE,
@@ -3413,6 +3418,7 @@ fn trak(
     let header_tags = &resolve_tags(&metadata.global, tags.unwrap_or(&TagList::new()));
     let clean_aperture = metadata.clean_apertures.get(index).copied().flatten();
     let protection = metadata.protections.get(index).and_then(Option::as_ref);
+    let spherical_video = crate::spherical::spherical_video_boxes(header_tags);
     let TrakMedia {
         handler,
         media_header: header,
@@ -3420,7 +3426,7 @@ fn trak(
         timescale,
         presentation_size,
         is_video,
-    } = trak_media(init, clean_aperture);
+    } = trak_media(init, clean_aperture, &spherical_video);
     let protected_format = if is_video { b"encv" } else { b"enca" };
     let mut sample_entry = match protection {
         Some(defaults) => protected_sample_entry(&sample_entry, protected_format, defaults),
@@ -3499,7 +3505,9 @@ fn trak(
             p.extend_from_slice(&(later_sample_entries.len() as u32 + 1).to_be_bytes());
             p.extend_from_slice(&sample_entry);
             for init in later_sample_entries {
-                p.extend_from_slice(&trak_media(init, clean_aperture).sample_entry);
+                p.extend_from_slice(
+                    &trak_media(init, clean_aperture, &spherical_video).sample_entry,
+                );
             }
             full_box(b"stsd", 0, 0, &p)
         };

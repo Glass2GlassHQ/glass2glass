@@ -146,6 +146,8 @@ pub(crate) fn mp4_box(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
 
 /// A compact box header: 32-bit size, then the type.
 pub(crate) const BOX_HEADER_LEN: usize = 8;
+// full boxes open their payload with a version byte and 24 bits of flags
+pub(crate) const FULL_BOX_HEADER_LEN: usize = 4;
 
 // a 32-bit size of 1 means a 64-bit size follows the type
 const LARGE_SIZE_MARKER: u32 = 1;
@@ -577,7 +579,6 @@ pub(crate) fn tile_region(trak: &[u8]) -> Option<crate::h265parse::H265TileRegio
 fn stpp_codecs(entry: &[u8]) -> String {
     const SAMPLE_ENTRY_HEADER_LEN: usize = 8;
     const XML_SUBTITLE_STRINGS: usize = 3;
-    const FULL_BOX_HEADER_LEN: usize = 4;
     let children = entry.get(SAMPLE_ENTRY_HEADER_LEN..).and_then(|strings| {
         let (last, _) = strings
             .iter()

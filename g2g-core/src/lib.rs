@@ -288,7 +288,9 @@ pub use supervise::{
     RunOutcome, SkipBounded, Supervised, SupervisorReport, Watchdog, MAX_ATTEMPTS,
 };
 #[cfg(feature = "alloc")]
-pub use tag::{resolve_tags, split_tags, Tag, TagList};
+pub use tag::{
+    resolve_tags, split_tags, SphericalMapping, SphericalProjection, StereoMode, Tag, TagList,
+};
 pub use tensor::{TensorView, MAX_TENSOR_RANK};
 pub use time::{
     ntp_from_unix_nanos, unix_nanos_from_ntp, RefNs, RtpTs, TaiNs, NTP_TO_UNIX_EPOCH_SECS,

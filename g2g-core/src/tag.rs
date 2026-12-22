@@ -46,6 +46,113 @@ const IMAGE_MEDIA_TYPES: [(VideoCodec, &str); 3] = [
     (VideoCodec::WebP, "image/webp"),
 ];
 
+const STEREO_MODE_NAMES: [(StereoMode, &str); 5] = [
+    (StereoMode::Mono, "mono"),
+    (StereoMode::TopBottom, "top-bottom"),
+    (StereoMode::LeftRight, "left-right"),
+    (StereoMode::Custom, "custom"),
+    (StereoMode::RightLeft, "right-left"),
+];
+
+const EQUIRECTANGULAR_NAME: &str = "equirectangular";
+const CUBEMAP_NAME: &str = "cubemap";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SphericalMapping {
+    pub projection: SphericalProjection,
+    // degrees in 16.16 fixed point, the pose the spherical video v2 prhd box stores
+    pub yaw: i32,
+    pub pitch: i32,
+    pub roll: i32,
+}
+
+impl SphericalMapping {
+    pub const fn unrotated(projection: SphericalProjection) -> Self {
+        SphericalMapping {
+            projection,
+            yaw: 0,
+            pitch: 0,
+            roll: 0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SphericalProjection {
+    // each bound is the 0.32 fixed point fraction of the full projection cropped from that edge
+    Equirectangular {
+        bound_top: u32,
+        bound_bottom: u32,
+        bound_left: u32,
+        bound_right: u32,
+    },
+    // the spherical video v2 cbmp layout, where 0 is right, left, up over down, front, back
+    Cubemap {
+        layout: u32,
+        padding: u32,
+    },
+}
+
+impl SphericalProjection {
+    pub const WHOLE_EQUIRECTANGULAR: SphericalProjection = SphericalProjection::Equirectangular {
+        bound_top: 0,
+        bound_bottom: 0,
+        bound_left: 0,
+        bound_right: 0,
+    };
+
+    fn name(&self) -> &'static str {
+        match self {
+            SphericalProjection::Equirectangular { .. } => EQUIRECTANGULAR_NAME,
+            SphericalProjection::Cubemap { .. } => CUBEMAP_NAME,
+        }
+    }
+
+    fn from_name(name: &str) -> Option<SphericalProjection> {
+        // a name alone gives the whole equirectangular picture or the unpadded layout 0 cubemap
+        if name.eq_ignore_ascii_case(EQUIRECTANGULAR_NAME) {
+            Some(SphericalProjection::WHOLE_EQUIRECTANGULAR)
+        } else if name.eq_ignore_ascii_case(CUBEMAP_NAME) {
+            Some(SphericalProjection::Cubemap {
+                layout: 0,
+                padding: 0,
+            })
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum StereoMode {
+    Mono,
+    // left eye in the top half
+    TopBottom,
+    // left eye in the left half
+    LeftRight,
+    // the views are laid out by something else, such as per-eye meshes
+    Custom,
+    // right eye in the left half
+    RightLeft,
+}
+
+impl StereoMode {
+    pub(crate) fn name(self) -> &'static str {
+        STEREO_MODE_NAMES
+            .iter()
+            .find_map(|(mode, name)| (*mode == self).then_some(*name))
+            .expect("every stereo mode has a name")
+    }
+
+    pub(crate) fn from_name(name: &str) -> Option<StereoMode> {
+        STEREO_MODE_NAMES
+            .iter()
+            .find_map(|(mode, known)| known.eq_ignore_ascii_case(name).then_some(*mode))
+    }
+}
+
 /// One stream-metadata tag. The typed variants are the cross-container common
 /// keys (VorbisComment / Matroska / FLV `onMetaData` all define them under the
 /// same names); [`Tag::Number`] carries an integer-valued key (an MP4 `trkn` /
@@ -90,6 +197,10 @@ pub enum Tag {
     },
     // how a video track is turned for display, GStreamer's `image-orientation` tag
     ImageOrientation(Orientation),
+    // how a 360 video track maps onto the sphere, ffmpeg's spherical mapping side data
+    SphericalMapping(SphericalMapping),
+    // how a stereoscopic video track packs its two views into each picture, ffmpeg's stereo 3D side data
+    StereoMode(StereoMode),
 }
 
 impl Tag {
@@ -106,6 +217,8 @@ impl Tag {
     pub const BEATS_PER_MINUTE: &'static str = "beats-per-minute";
     /// Part of a compilation, `0` or `1` (MP4 `cpil`).
     pub const COMPILATION: &'static str = "compilation";
+    pub const SPHERICAL_MAPPING: &'static str = "spherical-mapping";
+    pub const STEREO_MODE: &'static str = "stereo-mode";
 
     /// The tag's key: the conventional lowercase name of a typed variant, the
     /// stored key of a [`Number`](Tag::Number) / [`Other`](Tag::Other), or the
@@ -124,6 +237,8 @@ impl Tag {
             Tag::Freeform { namespace, key, .. } => Cow::Owned(format!("{namespace}:{key}")),
             Tag::Image { .. } => Cow::Borrowed("image"),
             Tag::ImageOrientation(_) => Cow::Borrowed(Tag::IMAGE_ORIENTATION),
+            Tag::SphericalMapping(_) => Cow::Borrowed(Tag::SPHERICAL_MAPPING),
+            Tag::StereoMode(_) => Cow::Borrowed(Tag::STEREO_MODE),
         }
     }
 
@@ -149,6 +264,8 @@ impl Tag {
             Tag::ImageOrientation(orientation) => {
                 Cow::Borrowed(orientation.image_orientation_name())
             }
+            Tag::SphericalMapping(mapping) => Cow::Borrowed(mapping.projection.name()),
+            Tag::StereoMode(mode) => Cow::Borrowed(mode.name()),
         }
     }
 
@@ -199,6 +316,18 @@ impl Tag {
             .flatten()
         {
             Tag::ImageOrientation(orientation)
+        } else if let Some(projection) = key
+            .eq_ignore_ascii_case(Tag::SPHERICAL_MAPPING)
+            .then(|| SphericalProjection::from_name(value))
+            .flatten()
+        {
+            Tag::SphericalMapping(SphericalMapping::unrotated(projection))
+        } else if let Some(mode) = key
+            .eq_ignore_ascii_case(Tag::STEREO_MODE)
+            .then(|| StereoMode::from_name(value))
+            .flatten()
+        {
+            Tag::StereoMode(mode)
         } else {
             Tag::Other {
                 key: String::from(key),
@@ -326,6 +455,31 @@ mod tests {
             Tag::Other {
                 key: Tag::IMAGE_ORIENTATION.into(),
                 value: "rotate-45".into()
+            }
+        );
+    }
+
+    #[test]
+    fn spherical_tags_read_back_their_own_names() {
+        let tags = [
+            Tag::SphericalMapping(SphericalMapping::unrotated(
+                SphericalProjection::WHOLE_EQUIRECTANGULAR,
+            )),
+            Tag::SphericalMapping(SphericalMapping::unrotated(SphericalProjection::Cubemap {
+                layout: 0,
+                padding: 0,
+            })),
+            Tag::StereoMode(StereoMode::TopBottom),
+            Tag::StereoMode(StereoMode::RightLeft),
+        ];
+        for tag in tags {
+            assert_eq!(Tag::from_key_value(&tag.key(), &tag.value_string()), tag);
+        }
+        assert_eq!(
+            Tag::from_key_value(Tag::STEREO_MODE, "checkerboard"),
+            Tag::Other {
+                key: Tag::STEREO_MODE.into(),
+                value: "checkerboard".into()
             }
         );
     }

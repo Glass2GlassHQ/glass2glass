@@ -878,6 +878,18 @@ fn parse_trak(trak: &[u8]) -> Result<Option<TrackHeader>, G2gError> {
         b"vide" | b"pict" => clean_aperture(entries),
         _ => None,
     };
+    let mut tags = track_tags(trak, language, orientation);
+    if handler == b"vide" {
+        let children = boxes(entries)
+            .next()
+            .and_then(|(_, entry)| entry.get(VISUAL_SAMPLE_ENTRY_CHILDREN_AT..));
+        for tag in children
+            .map(crate::spherical::spherical_video_tags)
+            .unwrap_or_default()
+        {
+            tags.push(tag);
+        }
+    }
     let (kind, cenc) = match handler {
         // A video sample entry we have no reader for is skipped like an unknown
         // handler: one unsupported track must not fail the whole file.
@@ -910,7 +922,7 @@ fn parse_trak(trak: &[u8]) -> Result<Option<TrackHeader>, G2gError> {
         timescale,
         kind,
         cenc: cenc_track(cenc, stbl)?,
-        tags: track_tags(trak, language, orientation),
+        tags,
         media_start: edit_media_start(&edit_list(trak)),
         media_stop: None,
         edit_gaps: Vec::new(),

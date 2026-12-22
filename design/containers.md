@@ -942,6 +942,23 @@ The MP4 readers take `dvh1`, `dvhe` and `dav1` as H.265 and AV1. The RPUs stay
 in the samples, so a remux derives the same record again, which
 `m2814_dolby_vision_mp4` checks against GPAC's files byte for byte.
 
+### MP4 spherical video
+
+`Tag::SphericalMapping` and `Tag::StereoMode` carry a 360 video track's
+projection and stereo layout, the fields of ffmpeg's spherical mapping and
+stereo 3D side data. GStreamer has no tag for either. `mp4mux` writes them as
+the spherical video v2 `st3d` and `sv3d` boxes (`svhd`, then `proj` with `prhd`
+and `equi` or `cbmp`) after the codec configuration box of the visual sample
+entry, from the track's tags or the file's. The `prhd` pose is 16.16 degrees and
+the `equi` bounds are 0.32 fractions, stored as the tag carries them. The `tags`
+property takes `spherical-mapping=equirectangular` or `cubemap` with no pose or
+bounds, and `stereo-mode=mono`, `top-bottom`, `left-right`, `right-left` or
+`custom`. The MP4 demuxers read both boxes back into the video track's
+`StreamTag`, skipping a box that is not version 0 and an `equi` whose opposite
+bounds leave no picture. `m2840_spherical_video` checks that a remux of GPAC's
+files writes GPAC's boxes byte for byte. ffmpeg reads `st3d` modes 0 to 2 only,
+so it reports nothing for `right-left` and `custom`.
+
 ### Mid-stream caps changes in muxers
 
 When a video input's caps change size mid-stream, `mp4mux` starts a new sample

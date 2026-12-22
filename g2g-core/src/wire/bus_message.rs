@@ -12,7 +12,7 @@ use crate::bus::{BusMessage, SourceRestartReason, SourceRestartStatus};
 use crate::error::{G2gError, HardwareError, HttpTransportFailure, NetworkFailure};
 use crate::meta::Orientation;
 use crate::runtime::FallbackSourceRole;
-use crate::tag::{Tag, TagList};
+use crate::tag::{SphericalMapping, SphericalProjection, StereoMode, Tag, TagList};
 
 const BUS_INFO: u8 = 0;
 const BUS_WARNING: u8 = 1;
@@ -439,6 +439,11 @@ const TAG_FREEFORM: u8 = 7;
 const TAG_OTHER: u8 = 8;
 const TAG_IMAGE: u8 = 9;
 const TAG_IMAGE_ORIENTATION: u8 = 10;
+const TAG_SPHERICAL_MAPPING: u8 = 11;
+const TAG_STEREO_MODE: u8 = 12;
+
+const PROJECTION_EQUIRECTANGULAR: u8 = 0;
+const PROJECTION_CUBEMAP: u8 = 1;
 
 fn put_tags(w: &mut Writer, tags: &TagList) {
     w.u32(tags.len() as u32);
@@ -502,7 +507,64 @@ fn put_tag(w: &mut Writer, tag: &Tag) {
             w.u8(TAG_IMAGE_ORIENTATION);
             w.str(orientation.image_orientation_name());
         }
+        Tag::SphericalMapping(mapping) => {
+            w.u8(TAG_SPHERICAL_MAPPING);
+            put_spherical_mapping(w, mapping);
+        }
+        Tag::StereoMode(mode) => {
+            w.u8(TAG_STEREO_MODE);
+            w.str(mode.name());
+        }
     }
+}
+
+fn put_spherical_mapping(w: &mut Writer, mapping: &SphericalMapping) {
+    for angle in [mapping.yaw, mapping.pitch, mapping.roll] {
+        w.u32(angle as u32);
+    }
+    match mapping.projection {
+        SphericalProjection::Equirectangular {
+            bound_top,
+            bound_bottom,
+            bound_left,
+            bound_right,
+        } => {
+            w.u8(PROJECTION_EQUIRECTANGULAR);
+            for bound in [bound_top, bound_bottom, bound_left, bound_right] {
+                w.u32(bound);
+            }
+        }
+        SphericalProjection::Cubemap { layout, padding } => {
+            w.u8(PROJECTION_CUBEMAP);
+            w.u32(layout);
+            w.u32(padding);
+        }
+    }
+}
+
+fn get_spherical_mapping(r: &mut Reader) -> Result<SphericalMapping, WireError> {
+    let yaw = r.u32()? as i32;
+    let pitch = r.u32()? as i32;
+    let roll = r.u32()? as i32;
+    let projection = match r.u8()? {
+        PROJECTION_EQUIRECTANGULAR => SphericalProjection::Equirectangular {
+            bound_top: r.u32()?,
+            bound_bottom: r.u32()?,
+            bound_left: r.u32()?,
+            bound_right: r.u32()?,
+        },
+        PROJECTION_CUBEMAP => SphericalProjection::Cubemap {
+            layout: r.u32()?,
+            padding: r.u32()?,
+        },
+        _ => return Err(WireError::BadTag),
+    };
+    Ok(SphericalMapping {
+        projection,
+        yaw,
+        pitch,
+        roll,
+    })
 }
 
 fn get_tags(r: &mut Reader) -> Result<TagList, WireError> {
@@ -542,6 +604,10 @@ fn get_tag(r: &mut Reader) -> Result<Tag, WireError> {
         TAG_IMAGE_ORIENTATION => Tag::ImageOrientation(
             Orientation::from_image_orientation_name(&r.str()?).ok_or(WireError::BadTag)?,
         ),
+        TAG_SPHERICAL_MAPPING => Tag::SphericalMapping(get_spherical_mapping(r)?),
+        TAG_STEREO_MODE => {
+            Tag::StereoMode(StereoMode::from_name(&r.str()?).ok_or(WireError::BadTag)?)
+        }
         _ => return Err(WireError::BadTag),
     })
 }
@@ -568,6 +634,22 @@ mod tests {
                 data: Vec::from([1, 2, 3]),
             },
             Tag::ImageOrientation(Orientation::Rotate90Cw),
+            Tag::SphericalMapping(SphericalMapping {
+                projection: SphericalProjection::Equirectangular {
+                    bound_top: 1,
+                    bound_bottom: 2,
+                    bound_left: 3,
+                    bound_right: u32::MAX,
+                },
+                yaw: -90 << 16,
+                pitch: 1,
+                roll: 2,
+            }),
+            Tag::SphericalMapping(SphericalMapping::unrotated(SphericalProjection::Cubemap {
+                layout: 0,
+                padding: 4,
+            })),
+            Tag::StereoMode(StereoMode::RightLeft),
         ]
         .into_iter()
         .collect();

@@ -381,8 +381,7 @@ libraries installed.
   `Mp4DemuxN` and rebuild the picture from the tiles kept (GPAC's `tileagg`),
   drop chosen tiles in `h265tilesplit` (GPAC's `tiledrop`), and set the `trif`
   `independent_idc` to 1 when the stream signals motion-constrained tile sets.
-- **360 video:** write and read the spherical video v2 `sv3d` / `st3d` / `proj`
-  boxes and the H.265 equirectangular projection SEI.
+- **360 video:** read the H.265 equirectangular projection SEI.
 
 ## Codecs
 
