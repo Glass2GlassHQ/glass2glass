@@ -116,6 +116,7 @@ impl ElementaryStreamPts {
 }
 
 pub(crate) const FIELDS_PER_FRAME: u64 = 2;
+const HALF_TICKS: u64 = 2;
 
 // how many frames a picture may be decoded ahead of ones shown before it
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -346,7 +347,7 @@ fn mpeg2_first_display_offset_90khz(au: &[u8]) -> u64 {
 /// leave most access units unstamped, and forwarding those unstamped lands them
 /// all at 0: a pacing sink plays that as a burst then a freeze.
 ///
-/// An unstamped unit gets `last + frame_period` when the stream presents
+/// An unstamped unit gets `last + frame_period`, half of it after a field, when the stream presents
 /// pictures in the order it codes them, which an SPS proves (H.264 POC type 2,
 /// H.265 `sps_max_num_reorder_pics` 0). Every real stamp re-anchors, so a period
 /// that is slightly off never drifts past one stamping interval.
@@ -365,15 +366,16 @@ pub(crate) struct VideoPtsSynth {
     /// Whether `period_90` came from the SPS VUI timing info. A measured period
     /// keeps being refined; a declared one is not overridden.
     period_from_sps: bool,
-    /// The last PTS this stream carried, real or synthesized.
-    last_pts_90: Option<u64>,
-    /// Units seen since `last_pts_90` was set, so a unit that could not be
-    /// stamped still costs its display slot.
-    units_since_last_pts: u64,
-    /// The last real PES stamp, and the units seen since, for measuring the
+    /// The last PTS this stream carried, real or synthesized, in half 90 kHz
+    /// ticks so a field of any frame period is a whole number.
+    last_pts_180: Option<u64>,
+    /// Fields coded since `last_pts_180` was set, two per frame, so a unit that
+    /// could not be stamped still costs its display slot.
+    fields_since_last_pts: u64,
+    /// The last real PES stamp, and the fields coded since, for measuring the
     /// period from the two nearest real stamps when the SPS declares none.
     last_real_pts_90: Option<u64>,
-    units_since_last_real: u64,
+    fields_since_last_real: u64,
     /// Picture order count per access unit, for a stream that may reorder.
     poc: AccessUnitPoc,
     /// Where those counts sit on the presentation timeline.
@@ -406,8 +408,13 @@ impl VideoPtsSynth {
             self.stamp_mpeg2(au, pts_90khz, dts_90khz);
             return;
         }
-        self.units_since_last_pts = self.units_since_last_pts.saturating_add(1);
-        self.units_since_last_real = self.units_since_last_real.saturating_add(1);
+        let previous_unit_fields = self.latest_unit_fields();
+        self.fields_since_last_pts = self
+            .fields_since_last_pts
+            .saturating_add(previous_unit_fields);
+        self.fields_since_last_real = self
+            .fields_since_last_real
+            .saturating_add(previous_unit_fields);
         match codec {
             VideoCodec::H264 | VideoCodec::H265 | VideoCodec::H266 => self.read_sps(codec, au),
             _ => self.read_sequence_header(codec, au),
@@ -416,34 +423,38 @@ impl VideoPtsSynth {
             self.stamp_by_poc(codec, au, pts_90khz);
             return;
         }
+        if codec == VideoCodec::H264 {
+            self.poc.push_access_unit(codec, au);
+        }
 
         if let Some(real) = *pts_90khz {
             self.measure_period(real);
-            self.last_pts_90 = Some(real);
-            self.units_since_last_pts = 0;
+            self.last_pts_180 = Some(real.saturating_mul(HALF_TICKS));
+            self.fields_since_last_pts = 0;
             return;
         }
         if self.presents_in_decode_order != Some(true) {
             return;
         }
-        let (Some(last), Some(period)) = (self.last_pts_90, self.period_90) else {
+        let (Some(last), Some(period)) = (self.last_pts_180, self.period_90) else {
             return;
         };
-        let synthesized = last.saturating_add(period.saturating_mul(self.units_since_last_pts));
-        *pts_90khz = Some(synthesized);
-        self.last_pts_90 = Some(synthesized);
-        self.units_since_last_pts = 0;
+        let synthesized = last.saturating_add(period.saturating_mul(self.fields_since_last_pts));
+        *pts_90khz = Some(synthesized / HALF_TICKS);
+        self.last_pts_180 = Some(synthesized);
+        self.fields_since_last_pts = 0;
     }
 
     /// Take the frame period from the span between this real stamp and the
-    /// previous one, divided by the units in between. Only for a stream whose
+    /// previous one, divided by the frames in between. Only for a stream whose
     /// SPS declared no timing info; a backwards or repeated stamp yields nothing.
     fn measure_period(&mut self, real: u64) {
         if !self.period_from_sps {
             if let Some(previous) = self.last_real_pts_90 {
                 let span = real.saturating_sub(previous);
                 if let Some(measured) = span
-                    .checked_div(self.units_since_last_real)
+                    .saturating_mul(FIELDS_PER_FRAME)
+                    .checked_div(self.fields_since_last_real)
                     .filter(|period| *period > 0)
                 {
                     self.period_90 = Some(measured);
@@ -451,7 +462,7 @@ impl VideoPtsSynth {
             }
         }
         self.last_real_pts_90 = Some(real);
-        self.units_since_last_real = 0;
+        self.fields_since_last_real = 0;
     }
 
     /// Re-read the SPS this access unit carries, if any. Every unit is scanned,

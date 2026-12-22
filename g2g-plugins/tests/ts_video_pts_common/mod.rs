@@ -141,17 +141,22 @@ pub(crate) fn demux_pts(
 /// An H.264 SPS NAL: baseline geometry, POC type 0 (what any B-frame stream
 /// codes), frames only, and VUI `timing_info` at 25 fps when `with_timing`.
 pub(crate) fn h264_sps(with_timing: bool) -> Vec<u8> {
-    h264_sps_bits(with_timing, true)
+    h264_sps_bits(with_timing, true, true)
 }
 
 /// The same with `frame_mbs_only_flag` under the caller's control, so a stream
-/// whose access units are single fields can be built.
-fn h264_sps_bits(with_timing: bool, frame_mbs_only: bool) -> Vec<u8> {
+/// whose access units are single fields can be built, and POC type 2 without
+/// `codes_poc_lsb`.
+fn h264_sps_bits(with_timing: bool, frame_mbs_only: bool, codes_poc_lsb: bool) -> Vec<u8> {
     let mut b = Bits::default();
     b.ue(0); // seq_parameter_set_id
     b.ue(0); // log2_max_frame_num_minus4
-    b.ue(0); // pic_order_cnt_type
-    b.ue(0); // log2_max_pic_order_cnt_lsb_minus4 -> 16 counts before a wrap
+    if codes_poc_lsb {
+        b.ue(0); // pic_order_cnt_type
+        b.ue(0); // log2_max_pic_order_cnt_lsb_minus4 -> 16 counts before a wrap
+    } else {
+        b.ue(2); // pic_order_cnt_type
+    }
     b.ue(2); // max_num_ref_frames
     b.bit(0); // gaps_in_frame_num_value_allowed_flag
     b.ue(79); // pic_width_in_mbs_minus1 -> 1280
@@ -210,17 +215,23 @@ pub(crate) fn h264_pps() -> Vec<u8> {
 /// One coded picture: an IDR, a reference P, or a non-reference B, carrying the
 /// order-count lsb that fixes its display slot.
 pub(crate) fn h264_slice(kind: PictureKind, frame_num: u32, pic_order_cnt_lsb: u32) -> Vec<u8> {
-    h264_slice_bits(kind, frame_num, pic_order_cnt_lsb, None)
+    h264_slice_bits(kind, frame_num, Some(pic_order_cnt_lsb), None)
 }
 
-/// The same, `bottom_field` naming which field this access unit codes. Only a
-/// stream whose SPS allows fields carries those flags, so `None` is the
-/// frames-only case.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Structure {
+    Frame,
+    TopField,
+    BottomField,
+}
+
+/// The same with the picture structure, which only a stream whose SPS allows
+/// fields codes, so `None` is the frames-only case. POC type 2 codes no lsb.
 fn h264_slice_bits(
     kind: PictureKind,
     frame_num: u32,
-    pic_order_cnt_lsb: u32,
-    bottom_field: Option<bool>,
+    pic_order_cnt_lsb: Option<u32>,
+    structure: Option<Structure>,
 ) -> Vec<u8> {
     let (header, slice_type) = match kind {
         PictureKind::Idr => (0x65u8, 7),     // nal_ref_idc 3, IDR, I slice
@@ -232,14 +243,19 @@ fn h264_slice_bits(
     b.ue(slice_type);
     b.ue(0); // pic_parameter_set_id
     b.bits(frame_num, 4);
-    if let Some(bottom) = bottom_field {
-        b.bit(1); // field_pic_flag
-        b.bit(u32::from(bottom));
+    if let Some(structure) = structure {
+        let field_pic_flag = structure != Structure::Frame;
+        b.bit(u32::from(field_pic_flag));
+        if field_pic_flag {
+            b.bit(u32::from(structure == Structure::BottomField));
+        }
     }
     if kind == PictureKind::Idr {
         b.ue(0); // idr_pic_id
     }
-    b.bits(pic_order_cnt_lsb, 4);
+    if let Some(pic_order_cnt_lsb) = pic_order_cnt_lsb {
+        b.bits(pic_order_cnt_lsb, 4);
+    }
     let mut nal = Vec::from([header]);
     nal.extend(b.finish());
     annexb_nal(&nal)
@@ -291,7 +307,7 @@ pub(crate) fn h264_field_coded_stream(field_counts: &[u32], with_timing: bool) -
         .map(|(index, &count)| {
             let mut au = Vec::new();
             if index == 0 {
-                au.extend(h264_sps_bits(with_timing, false));
+                au.extend(h264_sps_bits(with_timing, false, true));
                 au.extend(h264_pps());
             }
             let kind = if index == 0 {
@@ -303,9 +319,42 @@ pub(crate) fn h264_field_coded_stream(field_counts: &[u32], with_timing: bool) -
             au.extend(h264_slice_bits(
                 kind,
                 frame_num,
-                count,
-                Some(!count.is_multiple_of(2)),
+                Some(count),
+                Some(if count.is_multiple_of(2) {
+                    Structure::TopField
+                } else {
+                    Structure::BottomField
+                }),
             ));
+            au
+        })
+        .collect()
+}
+
+/// A POC type 2 stream that mixes frame and field pictures, one access unit per
+/// picture.
+pub(crate) fn h264_poc_type_2_stream(structures: &[Structure], with_timing: bool) -> Vec<Vec<u8>> {
+    let mut frame_num = 0;
+    structures
+        .iter()
+        .enumerate()
+        .map(|(index, &structure)| {
+            let mut au = Vec::new();
+            let kind = if index == 0 {
+                au.extend(h264_sps_bits(with_timing, false, false));
+                au.extend(h264_pps());
+                PictureKind::Idr
+            } else {
+                PictureKind::Reference
+            };
+            au.extend(h264_slice_bits(
+                kind,
+                frame_num & 0xF,
+                None,
+                Some(structure),
+            ));
+            // the bottom field shares its frame's frame_num
+            frame_num += u32::from(structure != Structure::TopField);
             au
         })
         .collect()

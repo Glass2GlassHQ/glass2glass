@@ -370,7 +370,6 @@ libraries installed.
   track, linked by `vdep`, or on its own MPEG-TS PID), H.264 profile 9
   (`dva1` / `dvav`), compatibility id 6 from the VUI chroma siting, and the
   CMAF Dolby Vision brands (`dv58`, `chd1`, `clg1`).
-- **`h264parse` pts for fields with POC type 2:** each counts a whole frame period.
 - **MXF essences:** 10-bit and 4:4:4 YCbCr uncompressed pictures, pictures stored
   as separate fields, and Avid's uncompressed RGBA OP-Atom in `mxfdemux`.
 
