@@ -6,6 +6,8 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M2942: `lamemp3enc` encodes MP3 with the system's libmp3lame, and `encodebin` takes `audio/mpeg,mpegversion=1,layer=3`.
+- `mp4mux` no longer cuts up to a millisecond off the end of an audio track.
 - M2941: `tsparse` cuts MPEG-TS into aligned buffers and stamps them from the PCR.
 - M2940: `flacenc` encodes 16 and 24-bit PCM to FLAC, one to eight channels.
 - M2939: `#audio-lang`, `#subtitle-lang` and `dashsrc audio-lang` match two and three letter language codes.
