@@ -1095,7 +1095,8 @@ as before.
   the `playbin` and named-pad forms from the same media. Both play a separate
   audio AdaptationSet from a second `dashsrc`, which `uridecodebin name=d` leaves out
   when no branch reads its pad. `#audio-lang=fr` on the URI picks
-  its language, as it picks an HLS rendition, and `dashsrc` has it as `audio-lang`. The
+  its language, as it picks an HLS rendition, and `dashsrc` has it as `audio-lang`. Two and three letter
+  codes match, so `fr` picks `fra` or `fre`. The
   first audio set plays when none is in that language. The two
   `dashsrc` share the presentation time at running time 0, so a track that starts late keeps its distance. When nothing
   matches at the first byte, the sniff scans the header for an ADTS, AC-3,

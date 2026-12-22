@@ -18,6 +18,7 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use crate::language::select_by_language;
 use crate::textencoding::{hex_array, hex_encode};
 use core::fmt::Write as _;
 
@@ -376,32 +377,6 @@ impl MasterPlaylist {
             .or_else(|| group.first())
             .copied()
     }
-}
-
-// the entry in `wanted`, else one in a regional form of it
-pub(crate) fn select_by_language<'a, T>(
-    entries: &'a [T],
-    language: impl Fn(&T) -> Option<&str>,
-    wanted: &str,
-) -> Option<&'a T> {
-    let wanted = wanted.trim();
-    if wanted.is_empty() {
-        return None;
-    }
-    let find = |matches: fn(&str, &str) -> bool| {
-        entries
-            .iter()
-            .find(|entry| language(entry).is_some_and(|listed| matches(listed, wanted)))
-    };
-    find(str::eq_ignore_ascii_case).or_else(|| find(lang_prefix_match))
-}
-
-/// True when `lang` is a regional refinement of the primary subtag `pref`, e.g.
-/// `lang_prefix_match("en-US", "en")`. A bare equal is handled by the caller's
-/// case-insensitive exact check, so this only matches the `pref-` prefix form.
-fn lang_prefix_match(lang: &str, pref: &str) -> bool {
-    let (lb, pb) = (lang.as_bytes(), pref.as_bytes());
-    lb.len() > pb.len() && lb[pb.len()] == b'-' && lb[..pb.len()].eq_ignore_ascii_case(pb)
 }
 
 /// Parse a `.m3u8` playlist. Returns master or media form.

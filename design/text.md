@@ -291,7 +291,8 @@ wins over an auto-selected subtitle track, since there is one overlay text pad.
 
 `HlsSrc::variant_streams` surfaces a master playlist's `SUBTITLES` renditions as
 `Caps::Text`, and `MasterPlaylist::pick_rendition` selects one by the
-`#audio-lang=` or `#subtitle-lang=` URI hint, which the audio fan-out honours too.
+`#audio-lang=` or `#subtitle-lang=` URI hint, which the audio fan-out honours too. Two and three
+letter codes match (`language.rs`).
 `HlsSrc::with_text` emits `Caps::Text { WebVtt }` from a raw `.vtt` rendition, and
 `build_hls_subtitle_overlay` joins it through `SubParse` into the video's
 `TextOverlayN` across sources, wired by `hls_playbin` for a muxed A/V TS variant

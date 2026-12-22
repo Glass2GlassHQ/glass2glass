@@ -31,8 +31,9 @@ use g2g_core::StreamType;
 use roxmltree::{Document, ExpandedName, Node};
 
 use crate::bereader::{take_be_u16, take_be_u32, take_be_u64};
+use crate::hls::select_by_bandwidth;
 pub use crate::hls::ByteRange;
-use crate::hls::{select_by_bandwidth, select_by_language};
+use crate::language::select_by_language;
 use crate::xmlutil::{parse_xs_datetime, xml_escape};
 
 /// One selectable Representation (a single quality rendition).

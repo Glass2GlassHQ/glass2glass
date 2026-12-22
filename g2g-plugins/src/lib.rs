@@ -1902,6 +1902,7 @@ mod segprebuf;
 pub mod hls;
 #[cfg(feature = "hls")]
 pub mod hlssrc;
+mod language;
 // HLS SAMPLE-AES sample encryption, shared by tsmux and tsdemux.
 #[cfg(feature = "sample-aes")]
 mod sampleaes;
