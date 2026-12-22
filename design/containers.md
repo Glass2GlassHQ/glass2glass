@@ -1635,8 +1635,11 @@ another codec and a mid-stream sample entry change are refused.
 
 `h265tilesplit` is GPAC's `tilesplit`: one H.265 stream in, the tile base on
 port 0 and one stream per tile on the later ports, in raster order. GStreamer
-has no equivalent. The port count comes from the linked branches, and a stream
-whose PPS has another tile count fails with `PortCountMismatch`. Each slice
+has no equivalent. `tile-drop` lists tiles to leave out, `tilesplit`'s
+`tiledrop`, and the tiles kept then take the ports in raster order. A list set
+while running applies at the next keyframe and must keep the same number of
+tiles. The port count comes from the linked branches, and a stream whose PPS has
+another number of kept tiles fails with `PortCountMismatch`. Each slice
 segment goes to the tile holding its `slice_segment_address`, and every other
 NAL unit, parameter sets and SEI included, goes to the base, as GPAC splits
 them. A picture where some tile has no slice starting at its first coding tree
