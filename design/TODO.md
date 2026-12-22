@@ -377,7 +377,6 @@ libraries installed.
   and most ARM SoCs: stateful decode and encode (gst `v4l2h264dec`,
   `v4l2h264enc`), and stateless H.265 and VP8 decode.
 - **JPEG 2000** (`jpeg2000dec`, `jpeg2000enc`):
-  - Check HTJ2K decoding against another decoder and store a fixture.
   - Output RGB deeper than 10 bits, once `videoconvert` takes `RGBA64_LE`.
   - 4:1:1, 4:1:0 and grey-with-alpha pictures, JP2 palettes and Part 2 streams.
   - Encode the digital cinema and IMF profiles, which needs an XYZ raw format.

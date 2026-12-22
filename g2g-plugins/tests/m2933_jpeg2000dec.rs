@@ -106,6 +106,13 @@ async fn reversible_pictures_match_ffmpeg_exactly() {
 }
 
 #[tokio::test]
+async fn a_high_throughput_picture_matches_its_source() {
+    let picture = decode("jpeg2000_ht_rgb.j2k").await;
+    assert_eq!(picture.format, RawVideoFormat::Rgb8);
+    assert!(picture.samples == fixture("jpeg2000_rgb.jp2.raw"));
+}
+
+#[tokio::test]
 async fn grey_decodes_to_full_range_luma_with_neutral_chroma() {
     let picture = decode("jpeg2000_grey.jp2").await;
     let luma = fixture("jpeg2000_grey.jp2.raw");
