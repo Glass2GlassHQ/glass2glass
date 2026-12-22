@@ -150,7 +150,9 @@ impl SampleTable {
             true => 1 << (self.layout.precision - 1),
             false => 0,
         };
-        (sample + offset).clamp(0, self.values.len() as i32 - 1) as usize
+        sample
+            .saturating_add(offset)
+            .clamp(0, self.values.len() as i32 - 1) as usize
     }
 
     fn value(&self, sample: i32) -> u16 {
