@@ -374,31 +374,26 @@ impl Av1References {
         r
     }
 
+    fn copied_film_grain(&self, coded: &Av1FilmGrain) -> Option<Av1FilmGrain> {
+        let slot = self.frame_slots[usize::from(coded.ref_idx)]?;
+        // `load_grain_params` (AV1 spec 5.9.30) copies `apply_grain` too, so a reference without grain turns it off
+        Some(Av1FilmGrain {
+            seed: coded.seed,
+            ..self.state(slot).film_grain
+        })
+    }
+
     pub(crate) fn parse_frame_header(
         &self,
         frame: &Av1CodedFrame<'_>,
         seq: &Av1SequenceHeader,
     ) -> Option<Av1FrameHeader> {
         let mut fh = parse_av1_frame_header(frame.header(), seq, &self.ref_frames())?;
-        // Resolve film grain: an `update_grain == 0` frame copies its coefficients
-        // from a reference frame (keeping only its own seed + apply flag). Resolve
-        // against the stored per-slot grain so the params are complete for synthesis
-        // and for a later frame that copies from this one.
+        // Resolve film grain: an `update_grain == 0` frame copies its params from a
+        // reference frame. Resolve against the stored per-slot grain so the params
+        // are complete for synthesis and for a later frame that copies from this one.
         if fh.film_grain.apply_grain && !fh.film_grain.update_grain {
-            let reference = self
-                .frame_slots
-                .get(usize::from(fh.film_grain.ref_idx))
-                .copied()
-                .flatten()
-                .and_then(|slot| self.states[slot]);
-            if let Some(st) = reference {
-                fh.film_grain = Av1FilmGrain {
-                    apply_grain: true,
-                    update_grain: false,
-                    seed: fh.film_grain.seed,
-                    ..st.film_grain
-                };
-            }
+            fh.film_grain = self.copied_film_grain(&fh.film_grain)?;
         }
         // A coded frame carries tile data, so it can never be a show_existing_frame
         // (that is a bare OBU_FRAME_HEADER, routed to `show_existing_slot`).
@@ -483,5 +478,60 @@ mod tests {
             split_av1_pictures(&mut None, &frame).unwrap_err(),
             MISSING_AV1_SEQUENCE_HEADER
         );
+    }
+}
+
+#[cfg(test)]
+mod film_grain_tests {
+    use super::*;
+
+    const REFERENCE_SEED: u16 = 1;
+    const CODED_SEED: u16 = 7;
+
+    fn grain_copied_from(reference: Option<Av1FilmGrain>) -> Option<Av1FilmGrain> {
+        let mut references = Av1References::new(1);
+        if let Some(film_grain) = reference {
+            references.frame_slots[0] = Some(0);
+            references.states[0] = Some(Av1SlotState {
+                order_hint: 0,
+                frame_type: AV1_FRAME_TYPE_KEY,
+                inherited: Av1RefFrames::default().inherited[0],
+                upscaled_width: 0,
+                frame_height: 0,
+                render_width: 0,
+                render_height: 0,
+                film_grain,
+            });
+        }
+        references.copied_film_grain(&Av1FilmGrain {
+            apply_grain: true,
+            seed: CODED_SEED,
+            ..Av1FilmGrain::default()
+        })
+    }
+
+    #[test]
+    fn copied_grain_keeps_only_the_coded_seed() {
+        let copied = grain_copied_from(Some(Av1FilmGrain {
+            apply_grain: true,
+            seed: REFERENCE_SEED,
+            scaling_shift: 9,
+            ..Av1FilmGrain::default()
+        }))
+        .expect("the reference exists");
+        assert!(copied.apply_grain);
+        assert_eq!((copied.seed, copied.scaling_shift), (CODED_SEED, 9));
+    }
+
+    #[test]
+    fn a_reference_without_grain_turns_grain_off() {
+        let copied =
+            grain_copied_from(Some(Av1FilmGrain::default())).expect("the reference exists");
+        assert!(!copied.apply_grain);
+    }
+
+    #[test]
+    fn grain_from_a_missing_reference_is_refused() {
+        assert!(grain_copied_from(None).is_none());
     }
 }
