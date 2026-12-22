@@ -353,9 +353,8 @@ libraries installed.
   and cannot write WebVTT into MP4 at all; reading both stays supported.
 - **ST 2038 elements:** `st2038ancdemux` should add a port when a stream no pad
   names appears, once a launch line can link a pad that appears at run time.
-- **Demuxer features:** AC-4 and E-AC-3 in MPEG-TS, and AVC-Intra MOV files
-  whose samples carry no SPS and PPS, which ffmpeg fills in from its own table.
-- **Demuxer features:** AVC-Intra fourccs in MOV.
+- **AVC-Intra in MOV:** files whose samples carry no SPS and PPS, which ffmpeg fills
+  in from its own table.
 - **AC-4:** a parser that types an `.ac4` file and reads channels, rate and frame
   duration from the TOC, and `ac-4` tracks with a `dac4` in MP4.
 - **Dolby Vision:** dual-layer profiles 4 and 7 (an enhancement layer in its own
@@ -445,16 +444,9 @@ The GStreamer names `g2g-inspect --gst` still answers with "unknown" or a hint,
 grouped by what a port would need. Each line is a future element (or family)
 unless it says otherwise.
 
-- **Audio encoders:** `vorbisenc`, `twolamemp2enc`, `fdkaacenc`
-  on Linux, `webpenc`, `speexenc`, `wavpackenc`, `gsmenc`, `amrnbenc`
-  / `voamrwbenc`, `sbcenc`, `lc3enc`, `ldacenc` (Bluetooth codecs pair with
-  `a2dpsink` / `avdtpsink` / `avdtpsrc`).
-- **Audio decoders:** `speexdec`, `gsmdec`, `amrnbdec` / `amrwbdec`,
-  `sbcdec`, `lc3dec`, `musepackdec`, `sfdec`, `gmedec` / `openmptdec` / `modplug`,
-  `dvdlpcmdec`, `dsdconvert`, `sirendec` / `isacdec`.
-- **Audio parsers:** `sbcparse`, `theoraparse`.
-- **Audio filters:** `audiointerleave`, `audiolatency`, `bs2b`, `freeverb`, `pitch` / `bpmdetect`,
-  `spanplc`, `accurip`, `chromaprint`.
+- **Audio encoders:** `vorbisenc`, `fdkaacenc` on Linux, `webpenc`, `lc3enc`.
+- **Audio decoders:** `lc3dec`.
+- **Audio filters:** `audiointerleave`, `audiolatency`.
 - **Internet radio:** `httpsrc` on a SHOUTcast 1 server, whose response opens on
   `ICY 200 OK` where `reqwest` takes only `HTTP/1.x`, and the caps of an `httpsrc`
   from the response's `Content-Type`.
@@ -464,70 +456,41 @@ unless it says otherwise.
 - **ReplayGain:** `rgvolume` takes the gain from the tags a demuxer or parser
   read, with no `tags` property set by hand. Tags reach the application on the
   bus and no element downstream.
-- **Audio visualisers:** `wavescope`, `spacescope`, `spectrascope`, `synaescope`,
-  `goom` / `goom2k1`.
-- **Video parsers:** `h263parse`, `diracparse`, `jifmux`, `h264timestamper` / `h265timestamper`, `codec2json`
-  (`h2642json` ...).
-- **Video codecs:** `openh264enc` / `openh264dec`, `svtav1enc`, `mpeg2enc`,
-  `openexrdec`,
-  `gdkpixbufdec`, `rsvgdec`, `flxdec`, `vmncdec`,
+- **Video parsers:** `jifmux`, `h264timestamper` / `h265timestamper`.
+- **Video codecs:** `openh264enc` / `openh264dec`, `svtav1enc`,
+  `openexrdec`, `rsvgdec`,
   `vp8alphadecodebin` / `vp9alphadecodebin` and `decodebin` on WebM video
-  with alpha, `jp2kdecimator`.
+  with alpha.
 - **Lossless compression:** compress and decompress frames on a worker pool so
   4K capture keeps up (one core compresses 4K NV12 at level 6 in about 180 ms);
   read tiled `uncv`, multi-Y 4:2:2 with sample blocks or higher bit depths,
   and multi-Y 4:1:1.
 - **Bayer:** Bayer formats from `libcamerasrc`, and `v4l2src` Bayer capture
   when the driver row stride is under the width rounded up to four pixels.
-- **Containers:** `mxfmux`, `asfdemux` / `asfmux` / `asfparse`,
-  `rmdemux` / `rademux`, `mpegpsmux`, `mplex`, `atscmux`,
-  `matroskaparse`, `oggparse` / `ogmaudioparse` / `ogmvideoparse` /
-  `ogmtextparse` / `oggaviparse`, `3gppmux` / `ismlmux` / `mj2mux` (mp4mux
-  brands), `qtmoovrecover`, `avisubtitle`, `pcapparse` /
-  `irtspparse`, `bz2enc` / `bz2dec`, `midiparse`.
+- **Containers:** `mxfmux`, `mpegpsmux`, `atscmux`, `3gppmux` (an mp4mux brand),
+  `qtmoovrecover`, `pcapparse`.
 - **Subtitles / captions:** `ttmlparse` / `ttmlrender`, `assrender`,
-  `textrender`, `dvbsubenc`, `dvdsubparse`, `cea608mux` / `cc708overlay`,
+  `textrender`, `dvbsubenc`, `cea608mux` / `cc708overlay`,
   `h264ccinserter` / `h265ccinserter` / `h264ccextractor` / `h265ccextractor`.
-- **Line-21 VBI captions:** `line21encoder` / `line21decoder`. Writing the
-  waveform means the biphase signal itself (7 clock run-in cycles at 32x the
-  line rate, 240 ns rise/fall shaping, a 50 IRE swing) and reading it back means
-  a bit slicer with threshold tracking. Both also need a raw-video convention
-  that includes the VBI lines: `Caps::RawVideo` here is active picture, and no
-  source produces the 720x525 interleaved frame line 21 sits in.
-- **Overlays:** `cairooverlay`, `rsvgoverlay`, `gdkpixbufoverlay`, `qroverlay` /
-  `debugqroverlay`, `faceoverlay`, `zxing`,
+- **Overlays:** `rsvgoverlay`, `qroverlay` / `debugqroverlay`, `zxing`,
   `objectdetectionoverlay` (vs `analyticsoverlay`).
 - **Video transforms:** `ivtc` / `combdetect`, `fieldanalysis`,
   I420 input in `smptealpha`, `shapewipe`, `alphacolor`, `lcms`,
-  `simplevideomark` / `simplevideomarkdetect`,
-  `videoframe-audiolevel`, `avwait`, `navigationtest`.
+  `videoframe-audiolevel`, `avwait`.
 - **Timecode:** add wall-clock, LTC and ST 12 ancillary sources, caption input,
   upstream timecode rate scaling, and timecode bus messages to `timecodestamper`.
 - **Flow / bins:** `uritranscodebin` (a URI in, an encoding profile out),
   encoder presets (a named quality / speed set an encoding profile's stream part
-  selects, which needs a `preset` property on the encoders first), `autoconvert`
-  / `autovideoconvert` / `autodeinterlace` / `autovideoflip`, `switchbin`,
-  `insertbin`, `roundrobin`, `playsink` / `streamsynchronizer` (playbin
-  internals), `nlecomposition` /
-  `nlesource` / `nleoperation` / `nleurisource` and `gessrc` / `gesdemux`
-  (editing), `camerabin` / `viewfinderbin` / `wrappercamerabinsrc`, `bin` /
-  `pipeline` as launch keywords, `msesrc`.
+  selects, which needs a `preset` property on the encoders first),
+  `autovideoconvert` / `autodeinterlace` / `autovideoflip`, `switchbin`,
+  `insertbin`, `roundrobin`, `msesrc`.
 - **IPC:** `proxysink` / `proxysrc`, `intervideosink` / `intervideosrc` /
   `interaudiosink` / `interaudiosrc` / `intersubsink` / `intersubsrc`.
 - **Network:** `curlhttpsrc` and the `curl*sink` uploaders, HTTP Digest
-  authentication in `httpclientsink`, `giosrc` /
-  `giosink` / `giostreamsrc` / `giostreamsink`, `shout2send`, `sctpenc` /
-  `sctpdec` outside WebRTC, `multifdsink` / `multisocketsink` / `socketsrc`,
-  `netsim`, `avtp*` (IEEE 1722), `rtspwms`, `asteriskh263`, `aesenc` / `aesdec`.
-- **Devices:** `dvbsrc` / `dvbbasebin`, `dvdreadsrc` / `rsndvdbin`, `cdparanoiasrc`
-  / `cdiocddasrc`, `dc1394src`, `rfbsrc`, `uvch264src` / `uvch264mjpgdemux`,
-  `uvcsink`, `v4l2sink`, `v4l2radio`, `fbdevsink`, `osssrc` / `osssink` /
-  `oss4src` / `oss4sink`, `openalsrc` / `openalsink`, `alsamidisrc`,
-  `vaapisink` / `vaapipostproc` / `vapostproc` / `vacompositor` /
-  `vadeinterlace` / `vaapidecodebin`.
-- **Debug:** `fakevideodec`, `testsink` / `testsrcbin` / `videocodectestsink`,
-  `clockselect`, `compare`, `cpureport`, `navseek`, `pushfilesrc`,
-  `flitetestsrc` / `festival`, `ssdobjectdetector`.
+  authentication in `httpclientsink`, `sctpenc` / `sctpdec` outside WebRTC,
+  `netsim`, `avtp*` (IEEE 1722), `aesenc` / `aesdec`.
+- **Devices:** `dvbsrc` / `dvbbasebin`, `rfbsrc`, `uvcsink`, `v4l2sink`,
+  `vapostproc` / `vacompositor` / `vadeinterlace`.
 - **gst-plugins-rs:** `gopbuffer`, `textwrap`,
   `jsongstenc` / `jsongstparse`, `gstregex`,
   `uriplaylistbin`, `ndisrc` / `ndisink`,
