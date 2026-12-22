@@ -307,6 +307,15 @@ pub enum BusMessage {
         pts_ns: u64,
         distances: alloc::vec::Vec<f64>,
     },
+    // gst colordetect's `colordetect` element message, posted when the name of the dominant color changes
+    ColorDetect {
+        element: alloc::string::String,
+        pts_ns: u64,
+        // a lower case CSS color name
+        dominant_color: alloc::string::String,
+        // red, green and blue of each color, the dominant one first
+        palette: alloc::vec::Vec<[u8; 3]>,
+    },
 }
 
 /// What a restarting source is doing, gst `fallbacksrc`'s `status`.

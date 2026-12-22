@@ -29,6 +29,7 @@ const BUS_SOURCE_RESTART: u8 = 11;
 const BUS_METADATA_RECORD: u8 = 12;
 const BUS_CUSTOM: u8 = 13;
 const BUS_VIDEO_COMPARE: u8 = 14;
+const BUS_COLOR_DETECT: u8 = 15;
 
 pub fn encode_bus_message(message: &BusMessage) -> Result<Vec<u8>, WireError> {
     let mut w = Writer::with_capacity(32);
@@ -155,6 +156,21 @@ pub fn encode_bus_message(message: &BusMessage) -> Result<Vec<u8>, WireError> {
             w.u64(*pts_ns);
             put_f64s(&mut w, distances);
         }
+        BusMessage::ColorDetect {
+            element,
+            pts_ns,
+            dominant_color,
+            palette,
+        } => {
+            w.u8(BUS_COLOR_DETECT);
+            w.str(element);
+            w.u64(*pts_ns);
+            w.str(dominant_color);
+            w.u32(palette.len() as u32);
+            for channel in palette.iter().flatten() {
+                w.u8(*channel);
+            }
+        }
         _ => return Err(WireError::BadTag),
     }
     Ok(w.buf)
@@ -218,6 +234,14 @@ pub fn decode_bus_message(bytes: &[u8]) -> Result<BusMessage, WireError> {
             element: r.str()?,
             pts_ns: r.u64()?,
             distances: get_f64s(&mut r)?,
+        },
+        BUS_COLOR_DETECT => BusMessage::ColorDetect {
+            element: r.str()?,
+            pts_ns: r.u64()?,
+            dominant_color: r.str()?,
+            palette: (0..r.u32()?)
+                .map(|_| Ok([r.u8()?, r.u8()?, r.u8()?]))
+                .collect::<Result<_, WireError>>()?,
         },
         _ => return Err(WireError::BadTag),
     };
@@ -703,6 +727,12 @@ mod tests {
             element: "compare".into(),
             pts_ns: 6,
             distances: Vec::from([0.0, 12.0]),
+        });
+        roundtrip(BusMessage::ColorDetect {
+            element: "detect".into(),
+            pts_ns: 7,
+            dominant_color: "tomato".into(),
+            palette: Vec::from([[255, 99, 71], [1, 2, 3]]),
         });
         roundtrip(BusMessage::SourceRestart {
             element: "src".into(),

@@ -3493,6 +3493,7 @@ pub static FEATURE_GATED_ELEMENTS: &[FeatureGatedElement] = &{
         "jpeg2000enc" => "jpeg2000";
         "hqdn3d" => "hqdn3d";
         "videocompare" => "videocompare";
+        "colordetect" => "colordetect";
         "dav1ddec" => "dav1d";
         "rav1ddec" => "rav1d";
         "dav2ddec" => "dav2d";
@@ -3893,6 +3894,11 @@ fn register_feature_gated(reg: &mut Registry) {
     reg.register_launch(LaunchFactory::of::<WebPDec>("webpdec", || {
         Box::new(WebPDec::new())
     }));
+    #[cfg(feature = "colordetect")]
+    reg.register_launch(LaunchFactory::of::<crate::colordetect::ColorDetect>(
+        "colordetect",
+        || Box::new(crate::colordetect::ColorDetect::new()),
+    ));
     #[cfg(feature = "hqdn3d")]
     reg.register_launch(LaunchFactory::of::<crate::hqdn3d::Hqdn3d>("hqdn3d", || {
         Box::new(crate::hqdn3d::Hqdn3d::new())

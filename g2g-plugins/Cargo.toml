@@ -29,7 +29,7 @@ linux-full = [
     "remote", "remote-ws", "webtransport", "moqt", "ipcpipeline",
     "http-src", "hls", "dash", "route",
     "ffmpeg", "ffmpeg-long-tail", "v4l2",
-    "opus", "vorbis", "aac-decode", "mpeg-audio-decode", "mp3-encode", "openh264", "webrtcdsp", "vpx", "av1-encode", "mjpeg", "mjpeg-encode", "png", "webp", "jpeg2000", "hqdn3d", "videocompare",
+    "opus", "vorbis", "aac-decode", "mpeg-audio-decode", "mp3-encode", "openh264", "webrtcdsp", "vpx", "av1-encode", "mjpeg", "mjpeg-encode", "png", "webp", "jpeg2000", "hqdn3d", "videocompare", "colordetect",
     "alsa-sink", "alsa-src", "pulse-sink", "pulse-src", "pipewire", "portal", "decklink",
     "wayland-sink", "gl-sink", "kms-sink", "x11", "wgpu-sink", "wgpu-present", "vello-overlay", "analytics",
     "analytics-json", "mqtt", "zenoh", "embedding-index",
@@ -44,7 +44,7 @@ release-binary = [
     "remote", "remote-ws", "webtransport", "moqt",
     "http-src", "hls", "dash", "route",
     "vorbis", "aac-decode", "mpeg-audio-decode", "mp3-encode", "opus", "webrtcdsp", "av1-encode", "rav1d", "mjpeg",
-    "mjpeg-encode", "png", "webp", "jpeg2000", "hqdn3d", "videocompare", "wgpu-sink", "vello-overlay", "analytics", "analytics-json", "mqtt", "zenoh", "embedding-index",
+    "mjpeg-encode", "png", "webp", "jpeg2000", "hqdn3d", "videocompare", "colordetect", "wgpu-sink", "vello-overlay", "analytics", "analytics-json", "mqtt", "zenoh", "embedding-index",
     "declarative-yaml", "script-rhai", "observe", "mcp", "tui",
     "matroska-compression", "matroska-decrypt", "mp4-cenc", "speke",
 ]
@@ -779,6 +779,7 @@ webp = ["std", "dep:image-webp"]
 # hqdn3d crate.
 hqdn3d = ["std", "dep:hqdn3d"]
 videocompare = ["std", "dep:image", "dep:image_hasher"]
+colordetect = ["std", "dep:color-thief", "dep:color-name"]
 # libjpeg-turbo / mozjpeg backend for MjpegDec + MjpegEnc, selected at runtime by
 # `decoder=mozjpeg` / `encoder=mozjpeg` (the pure-Rust crates stay the default, so
 # the feature alone changes no behavior). NOT pure Rust: `mozjpeg-sys` builds the
@@ -1010,6 +1011,8 @@ image-webp = { version = "0.2", optional = true }
 hqdn3d = { version = "0.1", optional = true }
 image = { version = "0.25", default-features = false, optional = true }
 image_hasher = { version = "3.1", optional = true }
+color-thief = { version = "0.2.2", optional = true }
+color-name = { version = "1.2", optional = true }
 # libopus bindings (opus feature) for OpusEnc / OpusDec. There is no mature
 # pure-Rust Opus codec. `bundled` (the default) builds the libopus source the
 # crate ships with cmake and links it statically.

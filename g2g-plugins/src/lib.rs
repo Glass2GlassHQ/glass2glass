@@ -491,6 +491,8 @@ pub mod bayer;
 pub mod chromahold;
 #[cfg(feature = "std")]
 pub mod clockoverlay;
+#[cfg(feature = "colordetect")]
+pub mod colordetect;
 pub mod coloreffects;
 pub mod losslesscompress;
 // GStreamer Data Protocol payloading, wire-compatible with gst's gdppay and gdpdepay

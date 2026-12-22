@@ -104,6 +104,7 @@ cargo check -p g2g-plugins --no-default-features
 | `PngDec` / `PngEnc` (pure Rust) | `png` | none |
 | `WebPDec` (lossy + lossless, pure Rust) | `webp` | none |
 | `VideoCompare` (perceptual hash distance between streams, posted on the bus) | `videocompare` | none |
+| `ColorDetect` (dominant color of each picture, posted on the bus) | `colordetect` | none |
 | `Jpeg2000Dec` / `Jpeg2000Enc` (`jpeg2000dec`, `jpeg2000enc`, pure Rust) | `jpeg2000` | none |
 | `AnalyticsOverlay` (CPU) / `VelloAnalyticsOverlay` (GPU) (detection boxes, segmentation masks, ROIs) / `WgpuSink` | `analytics`, `vello-overlay`, `wgpu-sink` | wgpu (GPU variants) |
 | `H264SeiInserter` / `H265SeiInserter` (write a frame's SEI user data metadata into its access unit) | `metadata` | none |

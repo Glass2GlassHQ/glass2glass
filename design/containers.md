@@ -2479,6 +2479,13 @@ timestamp or ended, and an input that ended keeps its last frame, so one still
 image can be looked for in a whole stream without `imagefreeze`. All inputs must
 have one size. gst's `dssim` algorithm is left out: `dssim-core` is AGPL.
 
+## colordetect
+
+`colordetect` posts `BusMessage::ColorDetect` when the CSS name nearest to the
+dominant color changes, with a palette of up to `max-colors`. It uses the
+`color-thief` and `color-name` crates of gst's element, and the palettes are
+equal. `quality` starts at 1, because `color-thief` panics on gst's minimum of 0.
+
 ## Adaptive streaming
 
 Adaptive streaming sits one layer above the demuxers: an HTTP byte source feeds
