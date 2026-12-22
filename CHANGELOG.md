@@ -7,6 +7,11 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 ## Unreleased
 
 - M2893: `hlssink` fails when an MPEG-TS segment starts without an SPS.
+- M2891: `heifmux` writes HEIF and AVIF `grid` items from the tiles of `tilegridsplitter`.
+- M2890: `tilegridsplitter` cuts raw pictures into tiles ahead of the encoder.
+- M2889: `matroskamux` writes the `Projection` and `StereoMode` elements, and `matroskademux` reads them back.
+- M2888: the H.26x parsers read the sphere rotation SEI into the pose, and `h265parse spherical-projection` writes projection and rotation SEIs.
+- M2887: raw H.26x with B frames gets decode times, and `dashsink` and `hlssink` count presentation time from the edit list.
 - M2860: `sampleaesdecrypt` is a launch element and takes the key `hlssrc` fetches.
 - M2859: `hlssrc ! fmp4demux` plays encrypted fMP4 with the playlist's key, or with `decryption-keys` when the playlist has only DRM keys.
 - M2858: `decodebin`, `parsebin`, `uridecodebin` and `playbin` take `decryption-key` and `decryption-keys`.
