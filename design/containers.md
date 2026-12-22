@@ -2444,6 +2444,18 @@ is known only once caps arrive. When it weaves a dma-buf frame on Linux, it
 maps the buffer and copies its planes tight, reading plane offsets and strides
 from the frame's `PlaneLayout`.
 
+## interlace
+
+`interlace` weaves progressive frames into interlaced ones, one field per row
+parity, in the eleven field patterns of gst's element, from `1:1` (60p to 60i)
+over `2:3` telecine to the Euro pulldowns. The output matches gst's byte for byte
+in each pattern and field order. The output caps carry the rate the pattern gives
+and `Interleaved` or `InterleavedBottomFieldFirst`, where gst writes
+`interlace-mode=mixed` for the telecine patterns. Timestamps are even within one
+pattern and restart from the input frame that opens the next one. Both fields of
+an output that come from one input frame leave in that frame's own buffer. A last
+field without a partner is dropped. Interlaced input fails negotiation.
+
 ## Adaptive streaming
 
 Adaptive streaming sits one layer above the demuxers: an HTTP byte source feeds

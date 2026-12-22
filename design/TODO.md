@@ -494,7 +494,7 @@ unless it says otherwise.
 - **Overlays:** `cairooverlay`, `rsvgoverlay`, `gdkpixbufoverlay`, `qroverlay` /
   `debugqroverlay`, `faceoverlay`, `zxing`,
   `objectdetectionoverlay` (vs `analyticsoverlay`).
-- **Video transforms:** `interlace`, `ivtc` / `combdetect`, `fieldanalysis`,
+- **Video transforms:** `ivtc` / `combdetect`, `fieldanalysis`,
   `smpte` / `smptealpha`, `shapewipe`, `alphacolor`, `lcms`,
   `simplevideomark` / `simplevideomarkdetect`,
   `videoframe-audiolevel`, `avwait`, `navigationtest`.

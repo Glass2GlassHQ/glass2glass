@@ -501,6 +501,7 @@ pub mod colorspace;
 pub mod deinterlace;
 pub mod gamma;
 pub mod gaussianblur;
+pub mod interlace;
 #[cfg(feature = "metadata")]
 pub mod overlaycomposition;
 pub mod smooth;

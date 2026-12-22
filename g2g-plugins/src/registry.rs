@@ -1059,6 +1059,10 @@ pub fn default_registry() -> Registry {
         "deinterlace",
         || Box::new(crate::deinterlace::Deinterlace::new()),
     ));
+    reg.register_launch(LaunchFactory::of::<crate::interlace::Interlacer>(
+        "interlace",
+        || Box::new(crate::interlace::Interlacer::new()),
+    ));
     reg.register_launch(LaunchFactory::of::<crate::timeoverlay::TimeOverlay>(
         "timeoverlay",
         || Box::new(crate::timeoverlay::TimeOverlay::new()),

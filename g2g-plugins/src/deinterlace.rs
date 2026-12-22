@@ -62,7 +62,7 @@ use g2g_core::{
 
 use crate::pixel::{frame_byte_size, planar_planes};
 
-const FORMATS: [RawVideoFormat; 13] = [
+pub(crate) const FORMATS: [RawVideoFormat; 13] = [
     RawVideoFormat::Rgba8,
     RawVideoFormat::Bgra8,
     RawVideoFormat::Nv12,
