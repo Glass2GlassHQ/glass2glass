@@ -1483,6 +1483,8 @@ fn expand_decodebin(
                         && primary
                             .as_ref()
                             .is_some_and(|stream| stream.has_clean_aperture);
+                    let assembles_tile_grid = bin == AutoplugBin::Decode
+                        && primary.as_ref().is_some_and(|stream| stream.has_tile_grid);
                     let chain_input = match primary {
                         Some(primary) if demux_in_line => {
                             if let Some(Item::Element(demux)) = new_chain.last_mut() {
@@ -1524,8 +1526,11 @@ fn expand_decodebin(
                             name: None,
                         });
                     }
+                    if assembles_tile_grid {
+                        new_chain.push(decoded_picture_item(registry.tile_grid_assembler()?));
+                    }
                     if crops_to_clean_aperture {
-                        new_chain.push(clean_aperture_crop_item(registry)?);
+                        new_chain.push(decoded_picture_item(registry.clean_aperture_crop()?));
                     }
                     upstream = None;
                     before_upstream = None;
@@ -2926,7 +2931,7 @@ fn expand_fallbacksrc(
         });
     }
     if main_source.has_clean_aperture {
-        main.push(clean_aperture_crop_item(registry)?);
+        main.push(decoded_picture_item(registry.clean_aperture_crop()?));
     }
     main.push(Item::Element(ElementSpec {
         name: FALLBACK_SWITCH.to_string(),
@@ -2962,7 +2967,7 @@ fn expand_fallbacksrc(
                 });
             }
             if built.has_clean_aperture {
-                fallback.push(clean_aperture_crop_item(registry)?);
+                fallback.push(decoded_picture_item(registry.clean_aperture_crop()?));
             }
         }
         None => {
@@ -3145,7 +3150,7 @@ fn expand_uri_sources(
                 });
             }
             if built.has_clean_aperture {
-                new_chain.push(clean_aperture_crop_item(registry)?);
+                new_chain.push(decoded_picture_item(registry.clean_aperture_crop()?));
             }
             // `d.` references read the decoded stream, so the name goes on the last node
             if !is_playbin {
@@ -4833,12 +4838,11 @@ fn plug_port_decode(
     Ok(())
 }
 
-// a bare `videocrop` for after the decoder of a stream whose pictures carry a crop rectangle
-fn clean_aperture_crop_item(registry: &Registry) -> Result<Item, ParseError> {
-    Ok(Item::Prebuilt {
-        node: PrebuiltNode::Element(registry.clean_aperture_crop()?),
+fn decoded_picture_item(element: Box<dyn DynAsyncElement>) -> Item {
+    Item::Prebuilt {
+        node: PrebuiltNode::Element(element),
         name: None,
-    })
+    }
 }
 
 /// Build the dummy fallback branch for one kind (black frames or silence behind

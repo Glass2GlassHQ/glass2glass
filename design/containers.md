@@ -1536,17 +1536,44 @@ both layouts get the same rising decode times and no timestamp moves.
 A HEIF or AVIF file (ISO/IEC 23008-12) has a top-level `meta` and no `moov`.
 `qtdemux` emits its primary item as one keyframe at time zero, with `track-id`
 set to the item ID, as GPAC's `mp4dmx` and ffmpeg's mov demuxer read items. Only
-`hvc1` and `av01` items are read. Their `iloc` entry can be version 0, 1 or 2,
-with construction method 0 (file offsets) or 1 (`idat`). The `hvcC` parameter sets
-lead the Annex-B picture. The caps take their size from `ispe`, colour from an
-`nclx` `colr`, and pixel aspect from `pasp`. `irot` and `imir` become an
-`image-orientation` stream tag, and `clap` becomes the crop rectangle. The parse
-fails for any other item type, such as `grid`, for a protected item, for
-construction method 2, and for an essential property outside that list and
-`pixi`, as the standard requires.
+`hvc1`, `av01` and `grid` items are read. Their `iloc` entry can be version 0, 1
+or 2, with construction method 0 (file offsets) or 1 (`idat`). The `hvcC`
+parameter sets lead the Annex-B picture. The caps take their size from `ispe`,
+colour from an `nclx` `colr`, and pixel aspect from `pasp`. `irot` and `imir`
+become an `image-orientation` stream tag, and `clap` becomes the crop rectangle.
+The parse fails for any other item type, for a protected item, for construction
+method 2, and for an essential property outside that list and `pixi`, as the
+standard requires.
+
+A `grid` item (ISO/IEC 23008-12 6.6.2.3) comes out as its tiles, the items its
+`dimg` reference names, as consecutive frames of one coded stream at time zero.
+The caps describe one tile. The grid item's own `ispe`, `pasp`, `irot`, `imir`
+and `clap` apply to the output picture, and its `colr` wins over the tiles'.
+Each frame carries a `GridTile` meta with its raster index and the layout: rows,
+columns, tile size and output size. The parse fails when the tiles differ in
+type, size or decoder configuration, when there are more than 4096 of them, when
+the `ImageGrid` rows times columns differ from the `dimg` count, when its output
+size differs from the grid's `ispe`, and when the output leaves a whole column or
+row of tiles outside it or reaches past the tiles. Tiles that share their bytes
+cannot add up to more than the file. Decoders hand each input's meta to the
+picture it decodes to in input order when inputs share a pts, so the tiles keep
+their index through a decoder that delays its output.
+
+`tilegridassembler` follows the decoder and joins the tiles into the output
+picture, cutting the last column and row to the output size, the way ffmpeg's
+command line stacks the tiles of its tile grid stream group. GPAC's `mp4dmx`
+gives each tile its own stream and joins nothing. The element keeps a
+picture's tiles until the last one arrives, then emits the picture with the
+first tile's timing and meta, so a `clap` crop rectangle reaches the `videocrop`
+after it. A frame without a `GridTile`, a tile out of order, a tile whose caps
+size differs from the layout, a layout that does not cover its output, a tile
+size that splits chroma samples, and an end of stream mid-picture fail the
+stream. It needs the `metadata` feature.
 
 The `decodebin` hook reads the same `meta`, so a bare `filesrc ! decodebin`
-plugs `qtdemux stream=h265` or `stream=av1` for the item.
+plugs `qtdemux stream=h265` or `stream=av1` for the item, then
+`tilegridassembler` for a grid and `videocrop` for a clean aperture. The hook
+reads only the `meta` box, so the `ImageGrid` itself is read in `qtdemux`.
 An image sequence (`avis`, `msf1`) is a `pict` track in a `moov`, which
 `qtdemux` reads as a video track, so the primary item next to it is not read.
 

@@ -6,6 +6,9 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M2834: `decodebin` plugs `tilegridassembler` after the decoder of a HEIF or AVIF grid image.
+- M2833: `tilegridassembler` joins the decoded tiles of a grid image into the output picture.
+- M2832: `qtdemux` reads HEIF and AVIF grid images as their tiles in raster order, each carrying its place in the grid.
 - M2842: `mp4mux fragmented=false` keeps a reordered stream without decode times in decode order, with `ctts` and an edit list for its presentation times.
 - M2798: `mp4mux` writes Common Encryption in progressive files, and `mp4demuxn` decrypts them.
 - M2836: `dashsink` writes the subtitle Role on wvtt and stpp AdaptationSets.

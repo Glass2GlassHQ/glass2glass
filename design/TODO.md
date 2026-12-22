@@ -370,18 +370,13 @@ libraries installed.
   (`dva1` / `dvav`), compatibility id 6 from the VUI chroma siting, and the
   CMAF Dolby Vision brands (`dv58`, `chd1`, `clg1`).
 - **Decode times for raw H.26x:** `h264parse`, `h265parse` and `h266parse`
-  stamp a reordering elementary stream's pts only, so `mp4mux` writes decode
-  times out of order. Give the parsers a rising dts (as gst's
-  `h264timestamper` / `h265timestamper` do) and the muxer an edit list for the
-  shift that keeps dts at or before pts.
+  stamp a reordering elementary stream's pts only, so fragmented `mp4mux`
+  output presents its frames in decode order. Give the parsers a rising dts (as
+  gst's `h264timestamper` / `h265timestamper` do).
 - **MXF essences:** DV-DIF pictures, A-law sound, and uncompressed pictures
   (the generic container's mapping and Avid's RGBA OP-Atom) in `mxfdemux`.
-- **HEIF / AVIF:** reading and writing `grid` items.
-- **`mp4mux` decode times:** a frame without a decode time is stored as
-  decoding at its presentation time, so a raw H.265 stream with B-frames from
-  `filesrc ! h265parse ! mp4mux fragmented=false` is written in presentation
-  order and ffmpeg fails to decode it. Give such frames decode times in
-  arrival order.
+- **HEIF / AVIF:** writing `grid` items (a tile splitter before the encoder
+  and grid output in `heifmux`).
 - **H.265 tiles:** read `hvc2` tile base and `hvt1` tile tracks back in
   `Mp4DemuxN` and rebuild the picture from the tiles kept (GPAC's `tileagg`),
   drop chosen tiles in `h265tilesplit` (GPAC's `tiledrop`), and set the `trif`

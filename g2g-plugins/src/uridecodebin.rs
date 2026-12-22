@@ -1327,6 +1327,7 @@ pub fn mxf_primary_stream(location: &str, caps: &Caps) -> Option<ContainerStream
             ),
             caps: info.caps,
             has_clean_aperture: false,
+            has_tile_grid: false,
         })
         .collect();
     Some(ContainerStreams {
@@ -1368,6 +1369,7 @@ pub fn ps_primary_stream(location: &str, caps: &Caps) -> Option<ContainerStreams
             ),
             caps: info.caps,
             has_clean_aperture: false,
+            has_tile_grid: false,
         })
         .collect();
     Some(ContainerStreams {
@@ -2611,6 +2613,7 @@ pub fn ts_primary_stream(location: &str, caps: &Caps) -> Option<ContainerStreams
             ),
             caps: info.caps,
             has_clean_aperture: false,
+            has_tile_grid: false,
         })
         .collect();
     Some(ContainerStreams {
@@ -2643,6 +2646,7 @@ pub fn flv_primary_stream(location: &str, caps: &Caps) -> Option<ContainerStream
             props: stream_selection(crate::flvdemux::flv_stream_to_str(stream)),
             caps,
             has_clean_aperture: false,
+            has_tile_grid: false,
         })
         .collect();
     let unsupported = crate::flv::unsupported_codecs(&prefix);
@@ -2719,6 +2723,7 @@ pub fn mp4_primary_stream(location: &str, caps: &Caps) -> Option<ContainerStream
                 props: pinned_stream_selection(&stream, "track-id", info.track_id.into()),
                 caps: info.caps,
                 has_clean_aperture,
+                has_tile_grid: false,
             })
         })
         .collect();
@@ -2752,6 +2757,7 @@ fn heif_primary_stream(location: &str, meta: &[u8]) -> ContainerStreams {
                 location,
                 image.track.clean_aperture.is_some(),
             ),
+            has_tile_grid: image.is_grid(),
         })
     });
     match stream {
@@ -2811,6 +2817,7 @@ pub fn mkv_primary_stream(location: &str, caps: &Caps) -> Option<ContainerStream
             ),
             caps: info.caps,
             has_clean_aperture: false,
+            has_tile_grid: false,
         })
         .collect();
     #[cfg(all(
@@ -2854,6 +2861,7 @@ pub fn wav_primary_stream(location: &str, caps: &Caps) -> Option<ContainerStream
                 props: wav_stream_selection(&caps),
                 caps,
                 has_clean_aperture: false,
+                has_tile_grid: false,
             }],
             unsupported: Vec::new(),
         },
@@ -2889,6 +2897,7 @@ pub fn ivf_primary_stream(location: &str, caps: &Caps) -> Option<ContainerStream
         props: Vec::new(),
         caps: crate::ivfdemux::IvfDemux::stream_caps(&prefix)?,
         has_clean_aperture: false,
+        has_tile_grid: false,
     };
     Some(ContainerStreams {
         streams: alloc::vec![stream],
@@ -2987,6 +2996,7 @@ pub fn ogg_primary_stream(location: &str, caps: &Caps) -> Option<ContainerStream
                 // refines the concrete header values via CapsChanged at runtime).
                 caps: crate::oggdemux::OggDemux::output_caps(ogg.port.codec),
                 has_clean_aperture: false,
+                has_tile_grid: false,
             })
         })
         .collect();
@@ -3163,6 +3173,7 @@ pub fn avi_primary_stream(location: &str, caps: &Caps) -> Option<ContainerStream
                 props: stream_selection(&stream),
                 caps: info.caps,
                 has_clean_aperture: false,
+                has_tile_grid: false,
             })
         })
         .collect();

@@ -1745,6 +1745,8 @@ mod factory {
         pub caps: Caps,
         // each decoded picture carries a crop rectangle, which a `videocrop` after the decoder applies
         pub has_clean_aperture: bool,
+        // each decoded picture is one tile of a grid, which a `tilegridassembler` after the decoder joins
+        pub has_tile_grid: bool,
     }
 
     #[derive(Debug, Clone, Default)]
@@ -1765,6 +1767,7 @@ mod factory {
     pub type PrimaryStreamHook = fn(location: &str, caps: &Caps) -> Option<ContainerStreams>;
 
     const CLEAN_APERTURE_CROP: &str = "videocrop";
+    const TILE_GRID_ASSEMBLER: &str = "tilegridassembler";
 
     const RANK_SPEC_EXCLUDED: &str = "none";
     const RANK_SPEC_MAX: &str = "max";
@@ -3148,6 +3151,11 @@ mod factory {
         pub(crate) fn clean_aperture_crop(&self) -> Result<Box<dyn DynAsyncElement>, ParseError> {
             self.make_element(CLEAN_APERTURE_CROP)
                 .ok_or_else(|| ParseError::UnknownElement(CLEAN_APERTURE_CROP.to_string()))
+        }
+
+        pub(crate) fn tile_grid_assembler(&self) -> Result<Box<dyn DynAsyncElement>, ParseError> {
+            self.make_element(TILE_GRID_ASSEMBLER)
+                .ok_or_else(|| ParseError::UnknownElement(TILE_GRID_ASSEMBLER.to_string()))
         }
 
         /// The memory domain the decode chain's consumer wants, read off the
