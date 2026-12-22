@@ -6,6 +6,8 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M2836: `dashsink` writes the subtitle Role on wvtt and stpp AdaptationSets.
+- M2835: `mp4mux image-sequence` writes HEIF and AVIF image sequences.
 - M2837: `dashsink` packages H.265 tile sets, with one shared init segment, a segment stream per track, and GPAC's SRD descriptors and dependencyId.
 - M2797: `mp4mux sinkN-encryption-kid` and `sinkN-encryption-key` give each track its own content key.
 - M2796: `mp4mux` encrypts AV1 and VP9 with their codec subsample rules, and the MP4 demuxers read encrypted `av01` and `vp09` entries.

@@ -2682,7 +2682,10 @@ Representation. A `wvtt` input (M2785) becomes a `text` set with
 `text` set with `codecs="stpp.ttml."` and the profile named by the `codecs`
 parameter of the entry's `mime` box, so `stpp.ttml.im1t` for `ttmlenc`. GPAC
 reads the samples through the MPD, and dash.js adds each cue at its written time
-(`m2813_dash_hls_stpp`). `Period::select`, which
+(`m2813_dash_hls_stpp`). Every `text` set gets
+`<Role schemeIdUri="urn:mpeg:dash:role:2011" value="subtitle"/>`, as Shaka
+Packager writes it, because dash.js gives a text set without a Role the
+`captions` kind (`m2836_dashsink_subtitle_role`). `Period::select`, which
 `dashsrc` uses, picks from the video set. ffprobe lists every rendition of a
 ladder (`m2786_dashsink_ladder`).
 

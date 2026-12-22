@@ -1200,6 +1200,10 @@ fn write_adaptation_set(out: &mut String, set: &AdaptationSet) -> Result<(), Mpd
             out.push_str("/>\n");
         }
     }
+    // dash.js labels a text set without a Role as captions
+    if set.content_type.as_deref() == Some("text") {
+        out.push_str("      <Role schemeIdUri=\"urn:mpeg:dash:role:2011\" value=\"subtitle\"/>\n");
+    }
     for representation in &set.representations {
         let _ = write!(
             out,
