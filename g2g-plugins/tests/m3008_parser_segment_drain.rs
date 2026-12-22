@@ -9,12 +9,14 @@ mod collect_sink;
 
 use collect_sink::CollectSink;
 use g2g_core::{
-    AsyncElement, AudioFormat, Caps, ChannelLayout, Frame, FrameTiming, PipelinePacket, Segment,
+    AsyncElement, AudioFormat, Bus, BusMessage, Caps, ChannelLayout, Frame, FrameTiming,
+    PipelinePacket, Segment,
 };
 use g2g_plugins::aacparse::AacParse;
 use g2g_plugins::ac3parse::Ac3Parse;
 use g2g_plugins::dcaparse::DcaParse;
 use g2g_plugins::mpegaudioparse::MpegAudioParse;
+use g2g_plugins::typefind::elementary_audio_caps;
 
 fn frames(packets: &[PipelinePacket]) -> usize {
     packets
@@ -76,4 +78,24 @@ async fn audio_parsers_finish_the_held_frame_before_a_new_segment() {
         "mp3_stereo_44100_id3v2.mp3",
     )
     .await;
+}
+
+#[tokio::test]
+async fn a_segment_ahead_of_the_first_byte_keeps_the_id3_tags() {
+    let fixture = "mp3_stereo_44100_id3v2.mp3";
+    let path = format!("{}/tests/fixtures/{fixture}", env!("CARGO_MANIFEST_DIR"));
+    let bytes = std::fs::read(path).unwrap();
+    let (bus, handle) = Bus::new(4);
+    let mut parser = MpegAudioParse::new().with_bus(handle);
+    parser
+        .configure_pipeline(&elementary_audio_caps(AudioFormat::Mp3))
+        .unwrap();
+    let mut sink = CollectSink::default();
+    for packet in [
+        PipelinePacket::Segment(Segment::new()),
+        PipelinePacket::DataFrame(Frame::from_system_bytes(bytes, FrameTiming::default(), 0)),
+    ] {
+        parser.process(packet, &mut sink).await.unwrap();
+    }
+    assert!(matches!(bus.try_recv(), Some(BusMessage::Tag { .. })));
 }
