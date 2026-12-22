@@ -251,6 +251,7 @@ async fn a_packaged_cue_names_the_same_keyframe_after_dashsrc() {
         (ByteStreamEncoding::IsoBmff, "inband"),
         (ByteStreamEncoding::IsoBmff, "all"),
         (ByteStreamEncoding::MpegTs, "xmlbin"),
+        (ByteStreamEncoding::MpegTs, "all"),
     ] {
         for (index, section) in sections.iter().enumerate() {
             let context = format!("{encoding:?}-{signalling}-{index}");
@@ -269,6 +270,7 @@ async fn an_event_at_a_period_start_goes_out_ahead_of_the_period() {
         (ByteStreamEncoding::IsoBmff, "xmlbin"),
         (ByteStreamEncoding::IsoBmff, "all"),
         (ByteStreamEncoding::MpegTs, "xmlbin"),
+        (ByteStreamEncoding::MpegTs, "all"),
     ] {
         let context = format!("periods-{encoding:?}-{signalling}");
         let dir = work_dir("m2903", &context);

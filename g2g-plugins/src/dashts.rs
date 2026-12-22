@@ -12,13 +12,37 @@ use crate::dashsplice::SPLICE_TOLERANCE_NS;
 use crate::fmp4segment::MediaSegment;
 use crate::hlsmultivariantsink::{TsCodecProbe, NO_TS_CODECS, UNNAMED_TS_CODEC};
 use crate::mp4box::SampleEntryInfo;
-use crate::mpegts::{pes_start_pts, PES_CLOCK_HZ, TS_PACKET_LEN};
+use crate::mpegts::{
+    packet_payload, packet_pid, pes_start_pts, starts_unit, unit_packets, PES_CLOCK_HZ,
+    TS_PACKET_LEN,
+};
 use crate::tssegment::{TsSegment, TsSegmenter};
 
+// ISO/IEC 13818-1 table 2-3 reserves this PID, and ISO/IEC 23009-1 5.10.3.3.5 puts emsg boxes on it
+const PID_ADAPTIVE_STREAMING: u16 = 0x0004;
 // PES timestamps have 33 bits
 const PES_PTS_MASK: u64 = (1 << 33) - 1;
 // ffmpeg reads five seconds of a transport stream for its codecs by default
 const CODEC_PROBE_LIMIT_NS: u64 = 5_000_000_000;
+
+// each payload unit on the event PID, which starts with an emsg box
+pub(crate) fn event_message_units(segment: &[u8]) -> Vec<Vec<u8>> {
+    let mut units: Vec<Vec<u8>> = Vec::new();
+    for packet in segment.as_chunks::<TS_PACKET_LEN>().0 {
+        if packet_pid(packet) != PID_ADAPTIVE_STREAMING {
+            continue;
+        }
+        let Some(payload) = packet_payload(packet) else {
+            continue;
+        };
+        if starts_unit(packet) {
+            units.push(payload.to_vec());
+        } else if let Some(unit) = units.last_mut() {
+            unit.extend_from_slice(payload);
+        }
+    }
+    units
+}
 
 #[derive(Debug)]
 pub(crate) struct TsProgram {
@@ -62,6 +86,8 @@ pub(crate) struct TsInput {
     segmenter: TsSegmenter,
     probe: TsCodecProbe,
     pts_offset_ticks: Option<u64>,
+    // the next packet of PID_ADAPTIVE_STREAMING
+    event_continuity_counter: u8,
     // frames that arrived before every stream's codec is known
     waiting: Vec<TsFrame>,
 }
@@ -132,6 +158,17 @@ impl TsInput {
             streams,
             pts_offset_ticks: self.pts_offset_ticks?,
         })
+    }
+
+    pub(crate) fn event_packets(&mut self, message: &[u8]) -> Vec<u8> {
+        let mut packets = Vec::new();
+        self.event_continuity_counter = unit_packets(
+            PID_ADAPTIVE_STREAMING,
+            message,
+            self.event_continuity_counter,
+            &mut packets,
+        );
+        packets
     }
 
     // returns the segment this frame closed

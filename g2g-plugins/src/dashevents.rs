@@ -125,7 +125,7 @@ impl SpliceEventReader {
         cues
     }
 
-    // the emsg boxes of an fMP4 segment, or of a chunk of one
+    // the emsg boxes of an fMP4 segment, of a chunk of one, or of a transport stream's event unit
     pub(crate) fn inband_cues(
         &mut self,
         source: &impl LogSource,

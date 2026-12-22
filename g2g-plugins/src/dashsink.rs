@@ -24,7 +24,9 @@ use g2g_core::{
 
 use crate::cenc::{parse_pssh, parse_sinf, PLAYREADY_SYSTEM_ID, WIDEVINE_SYSTEM_ID};
 use crate::dashlowlatency::{share_availability_time_offset, ChunkedTrack, ListedSegment};
-use crate::dashsplice::{MediaTime, SpliceSchedule, SCTE35_INBAND_SCHEME, SPLICE_TOLERANCE_NS};
+use crate::dashsplice::{
+    MediaTime, SpliceEvent, SpliceSchedule, SCTE35_INBAND_SCHEME, SPLICE_TOLERANCE_NS,
+};
 use crate::dashts::{TsFrame, TsInput, TsProgram};
 use crate::filesink::path_io_err;
 use crate::fmp4segment::{
@@ -36,7 +38,7 @@ use crate::h265parse::H265TileRegion;
 use crate::mp4box::{
     be32, box_spans, boxes, emsg, find_box, find_path, full_box, mp4_box, protected_entry_sinf,
     sample_entries, sample_entry_info, tile_region, tile_sample_entry_info, EventMessage,
-    SampleEntryInfo,
+    EventStart, SampleEntryInfo,
 };
 use crate::mpd::{
     write_mpd, AdaptationSet, ByteRange, ContentProtection, Mpd, Period, ProducerReferenceTime,
@@ -956,22 +958,35 @@ impl DashSink {
                     .any(|index| is_video(&self.representation_state(index).track)))
     }
 
-    // the events that arrived since the last segment, as emsg boxes ahead of the first moof
+    // the events that arrived since the last segment, as emsg boxes ahead of the first moof or in packets ahead of the first one
     fn insert_events(&mut self, index: RepresentationIndex, segment: &mut MediaSegment) {
         let state = self.representation_state(index);
         if !self.carries_inband_events(&state.track) {
             return;
         }
         let timescale = state.track.timescale;
-        let boxes: Vec<u8> = self
+        let mpeg_ts = matches!(state.track.container, SegmentContainer::MpegTs(_));
+        let start_of = |event: &SpliceEvent| {
+            let time = ns_to_ticks(event.media_ns, timescale);
+            if !mpeg_ts {
+                return EventStart::MediaTime(time);
+            }
+            // the time of version 1 counts on a movie timeline, which a transport stream does not have
+            let segment_start = segment
+                .start_ticks
+                .expect("a transport stream segment has a start time");
+            let delta = time.saturating_sub(segment_start);
+            EventStart::AfterSegmentStart(u32::try_from(delta).unwrap_or(u32::MAX))
+        };
+        let messages: Vec<Vec<u8>> = self
             .splices
             .events_after(state.sent_event_id)
-            .flat_map(|event| {
+            .map(|event| {
                 emsg(EventMessage {
                     scheme_id_uri: SCTE35_INBAND_SCHEME,
                     id: event.id,
                     timescale,
-                    presentation_time: ns_to_ticks(event.media_ns, timescale),
+                    start: start_of(event),
                     duration: event
                         .duration_ns
                         .and_then(|duration| u32::try_from(ns_to_ticks(duration, timescale)).ok()),
@@ -979,10 +994,19 @@ impl DashSink {
                 })
             })
             .collect();
-        let moof_at = box_spans(&segment.bytes)
-            .find(|span| span.kind == b"moof")
-            .map_or(0, |span| span.start);
-        segment.bytes.splice(moof_at..moof_at, boxes);
+        let (at, bytes) = match &mut self.inputs[index.input].mpeg_ts {
+            Some(input) => {
+                let packets = messages.iter().map(|message| input.event_packets(message));
+                (0, packets.collect::<Vec<_>>().concat())
+            }
+            None => {
+                let moof_at = box_spans(&segment.bytes)
+                    .find(|span| span.kind == b"moof")
+                    .map_or(0, |span| span.start);
+                (moof_at, messages.concat())
+            }
+        };
+        segment.bytes.splice(at..at, bytes);
         self.inputs[index.input].representations[index.track].sent_event_id =
             self.splices.last_event_id();
     }
@@ -2390,12 +2414,6 @@ impl MultiInputElement for DashSink {
         if let Some(reason) = self.low_latency_refusal() {
             return Err(self.input_refusal(input, reason));
         }
-        if mpeg_ts && self.scte35.in_segments() {
-            return Err(self.input_refusal(
-                input,
-                "scte-35=inband and scte-35=all write emsg boxes, which MPEG-TS segments have no place for: use scte-35=xmlbin",
-            ));
-        }
         if let Some(reason) = self.route_refusal(mpeg_ts) {
             return Err(self.input_refusal(input, reason));
         }
@@ -2714,7 +2732,7 @@ static DASHSINK_PROPS: &[PropertySpec] = &[
     PropertySpec::new(
         "scte-35",
         PropKind::Str,
-        "where the SCTE-35 sections arriving with the video go. none: dropped; xmlbin: an EventStream in the MPD; inband: emsg boxes in the video segments, CMAF only; all: both",
+        "where the SCTE-35 sections arriving with the video go. none: dropped; xmlbin: an EventStream in the MPD; inband: emsg boxes in the video segments; all: both",
     )
     .with_default("none"),
     #[cfg(feature = "http-server")]

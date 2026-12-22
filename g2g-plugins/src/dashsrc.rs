@@ -89,6 +89,7 @@ use crate::dashevents::{SegmentPlace, SpliceCue, SpliceEventReader};
 use crate::dashtiles::{
     state_absent_tiles, BaseSegment, Selection, SelectionId, TileView, VisibleRegionController,
 };
+use crate::dashts::event_message_units;
 use crate::fetch::{
     body_read_err, byte_frame, get_bytes_retrying, get_range_bytes_retrying, get_response_retrying,
     get_text, get_text_retrying, is_file_url, is_origin_failure, resolve_url, FetchRetry,
@@ -1103,7 +1104,13 @@ impl SourceLoop for DashSrc {
                                         &period.event_streams,
                                         place,
                                     );
-                                    if !mpeg_ts {
+                                    if mpeg_ts {
+                                        for unit in event_message_units(media) {
+                                            cues.extend(
+                                                splice_events.inband_cues(&*self, &unit, place),
+                                            );
+                                        }
+                                    } else {
                                         cues.extend(
                                             splice_events.inband_cues(&*self, media, place),
                                         );

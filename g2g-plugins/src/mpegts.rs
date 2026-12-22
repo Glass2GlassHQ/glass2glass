@@ -938,7 +938,7 @@ impl TsDemuxer {
             return;
         }
         let pusi = pkt[1] & 0x40 != 0;
-        let pid = (((pkt[1] & 0x1F) as u16) << 8) | pkt[2] as u16;
+        let pid = packet_pid(pkt);
         let afc = (pkt[3] >> 4) & 0x03;
         let continuity_counter = pkt[3] & 0x0F;
         let has_adaptation_field = afc & 0x02 != 0;
@@ -1924,9 +1924,24 @@ pub(crate) fn latest_pts_90khz(ts: &[u8]) -> Option<u64> {
 }
 
 pub(crate) fn pes_start_pts(packet: &[u8; TS_PACKET_LEN]) -> Option<u64> {
-    let pusi = packet[1] & 0x40 != 0;
+    if !starts_unit(packet) {
+        return None;
+    }
+    parse_pes_header(packet_payload(packet)?).0
+}
+
+pub(crate) fn starts_unit(packet: &[u8; TS_PACKET_LEN]) -> bool {
+    packet[1] & PUSI_FLAG != 0
+}
+
+pub(crate) fn packet_pid(packet: &[u8; TS_PACKET_LEN]) -> u16 {
+    u16::from_be_bytes([packet[1] & 0x1F, packet[2]])
+}
+
+// `None` for a packet without a payload or a sync byte
+pub(crate) fn packet_payload(packet: &[u8; TS_PACKET_LEN]) -> Option<&[u8]> {
     let afc = (packet[3] >> 4) & 0x03;
-    if packet[0] != SYNC_BYTE || !pusi || afc & 0x01 == 0 {
+    if packet[0] != SYNC_BYTE || afc & 0x01 == 0 {
         return None;
     }
     let payload_at = if afc & 0x02 != 0 {
@@ -1934,7 +1949,7 @@ pub(crate) fn pes_start_pts(packet: &[u8; TS_PACKET_LEN]) -> Option<u64> {
     } else {
         4
     };
-    parse_pes_header(packet.get(payload_at..)?).0
+    packet.get(payload_at..)
 }
 
 fn confirmed_syncs(packet_start: &[u8], stride: usize) -> Option<usize> {
@@ -3817,12 +3832,16 @@ fn psi_packet(pid: u16, table_id: u8, body: &[u8], cc: u8, out: &mut Vec<u8>) ->
 }
 
 // a whole section as TS packets on `pid`, returning the PID's next continuity counter
-fn section_packets(pid: u16, section: &[u8], mut cc: u8, out: &mut Vec<u8>) -> u8 {
+fn section_packets(pid: u16, section: &[u8], cc: u8, out: &mut Vec<u8>) -> u8 {
     let mut payload = alloc::vec![0u8]; // pointer_field = 0 (first packet only)
     payload.extend_from_slice(section);
+    unit_packets(pid, &payload, cc, out)
+}
 
+// one payload unit in as many packets as it takes, returning the next continuity counter
+pub(crate) fn unit_packets(pid: u16, payload: &[u8], mut cc: u8, out: &mut Vec<u8>) -> u8 {
     const ROOM: usize = TS_PACKET_LEN - 4;
-    let mut rest = &payload[..];
+    let mut rest = payload;
     let mut pusi = true;
     loop {
         let n = rest.len().min(ROOM);

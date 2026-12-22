@@ -3204,8 +3204,11 @@ of scheme `urn:scte:scte35:2014:xml+bin` with the section in base64 in
 `Signal/Binary`, and `inband` writes `emsg` version 1 boxes of scheme
 `urn:scte:scte35:2013:bin` ahead of the first `moof` of the video segment that is
 open when the cue arrives, announced by an `InbandEventStream` on each video set.
-`all` does both and `none`, the default, drops them. A `.ts` pad takes `xmlbin` only
-and fails configure with the other two. DASH-IF IOP 4.3 clause 5.5.3.3
+`all` does both and `none`, the default, drops them. A `.ts` segment opens on its
+`emsg` boxes in transport packets of PID 0x0004, which ISO/IEC 13818-1 reserves for
+adaptive streaming. Each box starts a payload unit and adaptation field stuffing fills
+its last packet. They are version 0, whose time counts from the segment's start, since
+version 1 counts on a movie timeline (`m2905_ts_inband_events`). DASH-IF IOP 4.3 clause 5.5.3.3
 lists both schemes, and names SCTE 214-1 and 214-3 as their source. An event's `id`
 counts distinct sections, since a cue-out and its cue-in share a splice event id,
 and its duration is the `splice_insert` break duration, or for a `time_signal` the

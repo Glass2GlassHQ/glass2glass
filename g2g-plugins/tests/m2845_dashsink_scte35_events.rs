@@ -203,35 +203,30 @@ async fn a_live_window_forgets_the_events_it_has_left() {
 }
 
 #[tokio::test]
-async fn a_transport_stream_takes_mpd_events_and_refuses_inband_ones() {
-    for (signalling, accepted) in [("xmlbin", true), ("inband", false), ("all", false)] {
-        let dir = dash_fixture::work_dir("m2845", &format!("ts-{signalling}"));
-        let mut sink = dash_sink(&dir, 1, 2);
-        sink.set_property("scte-35", PropValue::Str(signalling.into()))
+async fn a_transport_stream_takes_mpd_events() {
+    let dir = dash_fixture::work_dir("m2845", "ts");
+    let mut sink = dash_sink(&dir, 1, 2);
+    sink.set_property("scte-35", PropValue::Str("xmlbin".into()))
+        .unwrap();
+    sink.configure_pipeline(0, &bytestream(ByteStreamEncoding::MpegTs))
+        .unwrap();
+    let section = ad_break();
+    let cue = splice_packet(section.clone(), 0);
+    sink.process(0, cue, &mut NullSink).await.unwrap();
+    let units = with_parameter_sets(synthetic_aus(GOPS));
+    for (bytes, timing) in mux_av_ts(&units, &audio_access_units(GOPS * GOP)).await {
+        sink.process(0, frame(bytes, timing), &mut NullSink)
+            .await
             .unwrap();
-        let configured = sink.configure_pipeline(0, &bytestream(ByteStreamEncoding::MpegTs));
-        assert_eq!(configured.is_ok(), accepted, "{signalling}");
-        if !accepted {
-            continue;
-        }
-        let section = ad_break();
-        let cue = splice_packet(section.clone(), 0);
-        sink.process(0, cue, &mut NullSink).await.unwrap();
-        let units = with_parameter_sets(synthetic_aus(GOPS));
-        for (bytes, timing) in mux_av_ts(&units, &audio_access_units(GOPS * GOP)).await {
-            sink.process(0, frame(bytes, timing), &mut NullSink)
-                .await
-                .unwrap();
-        }
-        end_inputs(&mut sink, 1).await;
-        assert_eq!(
-            read_mpd(&dir).periods[0].event_streams,
-            mpd_events(vec![PresentationEvent {
-                id: 1,
-                presentation_time: 270_000,
-                duration: Some(180_000),
-                scte35_section: Some(base64_encode(&section)),
-            }])
-        );
     }
+    end_inputs(&mut sink, 1).await;
+    assert_eq!(
+        read_mpd(&dir).periods[0].event_streams,
+        mpd_events(vec![PresentationEvent {
+            id: 1,
+            presentation_time: 270_000,
+            duration: Some(180_000),
+            scte35_section: Some(base64_encode(&section)),
+        }])
+    );
 }
