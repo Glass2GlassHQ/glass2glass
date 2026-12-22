@@ -136,7 +136,8 @@ async fn the_offered_clock_follows_the_board_clock() {
             FrameTiming::PTS_NONE,
         );
         sink.process(packet, &mut NullOutput).await.expect("frame");
-        std::thread::sleep(Duration::from_millis(5));
+        // DriftClock estimates a rate once its observations span 300 ms
+        std::thread::sleep(Duration::from_millis(30));
     }
 
     assert_eq!(log.lock().expect("log").pictures.len(), frames);

@@ -187,6 +187,10 @@ async fn captioned_tracks() -> [Track; 2] {
             .await
             .unwrap();
     }
+    inserter
+        .process(0, PipelinePacket::Eos, &mut captioned)
+        .await
+        .unwrap();
     video.frames = captioned.0;
     let (sound, first_timing) = audio.frames[0].clone();
     audio.frames = (0..AUDIO_FRAMES)
