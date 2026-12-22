@@ -26,6 +26,9 @@ use crate::access_unit::StartCodeRole;
 use crate::annexb::{
     ceil_log2, h264_nal_type, nal_units_any, strip_emulation_prevention, BitReader,
 };
+use crate::h264scalinglists::{
+    h264_coded_8x8_lists, read_h264_scaling_lists, H264CodedScalingLists,
+};
 use crate::nalparse::{NalCodec, NalParse, SpsGeometry};
 use crate::streamrefused::StreamRefused;
 use crate::vui::{read_h264_vui_tail, read_vui_head, H264VuiTail, VideoSignalType, VuiHead};
@@ -124,7 +127,7 @@ pub(crate) struct H264SpsHead {
     pub chroma_format_idc: u32,
     pub bit_depth_luma_minus8: u32,
     pub bit_depth_chroma_minus8: u32,
-    pub seq_scaling_matrix_present: bool,
+    pub scaling_lists: Option<H264CodedScalingLists>,
     /// The picture-order-count fields, `frame_mbs_only_flag` and
     /// `separate_colour_plane_flag` included.
     pub poc: crate::poc::SpsPocParams,
@@ -141,6 +144,7 @@ pub(crate) struct H264SpsHead {
 
 // H.264 7.4.2.1.1 and H.265 7.4.3.2.1: 0 monochrome, 1 4:2:0, 2 4:2:2, 3 4:4:4
 pub(crate) const MAX_CHROMA_FORMAT_IDC: u32 = 3;
+const YUV_420_CHROMA_FORMAT_IDC: u32 = 1;
 
 // profile_idc, the constraint flags and level_idc, which the reader `parse_h264_sps_head` returns starts after
 pub(crate) const H264_SPS_FIXED_BYTES: usize = 3;
@@ -160,7 +164,7 @@ pub(crate) fn parse_h264_sps_head(rbsp: &[u8]) -> Option<(H264SpsHead, BitReader
     let mut separate_colour_plane_flag = false;
     let mut bit_depth_luma_minus8 = 0;
     let mut bit_depth_chroma_minus8 = 0;
-    let mut seq_scaling_matrix_present = false;
+    let mut scaling_lists = None;
     if is_high_profile(profile_idc) {
         chroma_format_idc = br.read_ue().filter(|&idc| idc <= MAX_CHROMA_FORMAT_IDC)?;
         if chroma_format_idc == 3 {
@@ -169,11 +173,10 @@ pub(crate) fn parse_h264_sps_head(rbsp: &[u8]) -> Option<(H264SpsHead, BitReader
         bit_depth_luma_minus8 = br.read_ue()?;
         bit_depth_chroma_minus8 = br.read_ue()?;
         br.read_bit()?; // qpprime_y_zero_transform_bypass_flag
-        seq_scaling_matrix_present = br.read_bit()? == 1;
-        if seq_scaling_matrix_present {
-            // variable length, so the walk has to cross them to reach the fields after
-            let lists = if chroma_format_idc == 3 { 12 } else { 8 };
-            crate::poc::skip_h264_scaling_lists(&mut br, lists)?;
+        let seq_scaling_matrix_present_flag = br.read_bit()? == 1;
+        if seq_scaling_matrix_present_flag {
+            let coded_8x8_lists = h264_coded_8x8_lists(chroma_format_idc);
+            scaling_lists = Some(read_h264_scaling_lists(&mut br, coded_8x8_lists)?);
         }
     }
 
@@ -210,7 +213,7 @@ pub(crate) fn parse_h264_sps_head(rbsp: &[u8]) -> Option<(H264SpsHead, BitReader
         chroma_format_idc,
         bit_depth_luma_minus8,
         bit_depth_chroma_minus8,
-        seq_scaling_matrix_present,
+        scaling_lists,
         poc,
         max_num_ref_frames,
         gaps_in_frame_num_value_allowed_flag,
@@ -478,9 +481,9 @@ fn max_dpb_mbs(level_idc: u8) -> u32 {
 }
 
 /// Parsed H.264 sequence parameter set, the fields the `Std*` SPS needs. Plain
-/// data, no bitstream cursor. Baseline / main / high 4:2:0 8-bit; scaling
-/// matrices and separate colour planes are rejected
-/// ([`StreamRefused`]) rather than silently mis-decoded.
+/// data, no bitstream cursor. Baseline / main / high 4:2:0 8-bit; separate
+/// colour planes are rejected ([`StreamRefused`]) rather than silently
+/// mis-decoded.
 #[derive(Debug, Clone, PartialEq)]
 pub struct H264Sps {
     pub profile_idc: u8,
@@ -489,6 +492,7 @@ pub struct H264Sps {
     pub chroma_format_idc: u8,
     pub bit_depth_luma_minus8: u8,
     pub bit_depth_chroma_minus8: u8,
+    pub scaling_lists: Option<H264CodedScalingLists>,
     pub log2_max_frame_num_minus4: u8,
     pub pic_order_cnt_type: u8,
     pub log2_max_pic_order_cnt_lsb_minus4: u8,
@@ -573,6 +577,7 @@ pub struct H264Pps {
     pub constrained_intra_pred_flag: u8,
     pub redundant_pic_cnt_present_flag: u8,
     pub transform_8x8_mode_flag: u8,
+    pub scaling_lists: Option<H264CodedScalingLists>,
     pub second_chroma_qp_index_offset: i8,
 }
 
@@ -597,22 +602,17 @@ pub(crate) const MALFORMED_SPS: StreamRefused = StreamRefused("malformed H.264 S
 const MALFORMED_PPS: StreamRefused = StreamRefused("malformed H.264 PPS");
 pub(crate) const MALFORMED_SLICE_HEADER: StreamRefused =
     StreamRefused("malformed H.264 slice header");
-const SCALING_MATRICES_REFUSED: StreamRefused =
-    StreamRefused("H.264 scaling matrices are not supported");
 
 /// Parse an SPS RBSP (the bytes after the NAL header, emulation-prevention
 /// already stripped). [`StreamRefused`] on truncation or an
 /// unsupported feature.
 pub fn parse_h264_sps(rbsp: &[u8]) -> Result<H264Sps, StreamRefused> {
     let (head, mut br) = parse_h264_sps_head(rbsp).ok_or(MALFORMED_SPS)?;
-    // we pass no scaling lists or colour plane ids to the driver
+    // we pass no colour plane ids to the driver
     if head.poc.separate_colour_plane_flag {
         return Err(StreamRefused(
             "H.264 separate colour planes are not supported",
         ));
-    }
-    if head.seq_scaling_matrix_present {
-        return Err(SCALING_MATRICES_REFUSED);
     }
     // `to_std_sps` carries the cycle length in a byte
     u8::try_from(head.poc.offsets_for_ref_frame.len()).map_err(|_| MALFORMED_SPS)?;
@@ -654,6 +654,7 @@ pub fn parse_h264_sps(rbsp: &[u8]) -> Result<H264Sps, StreamRefused> {
         chroma_format_idc: head.chroma_format_idc as u8,
         bit_depth_luma_minus8: head.bit_depth_luma_minus8 as u8,
         bit_depth_chroma_minus8: head.bit_depth_chroma_minus8 as u8,
+        scaling_lists: head.scaling_lists,
         log2_max_frame_num_minus4: (head.poc.log2_max_frame_num - 4) as u8,
         pic_order_cnt_type: head.poc.pic_order_cnt_type,
         log2_max_pic_order_cnt_lsb_minus4: head.poc.log2_max_pic_order_cnt_lsb.saturating_sub(4)
@@ -685,7 +686,7 @@ pub fn parse_h264_sps(rbsp: &[u8]) -> Result<H264Sps, StreamRefused> {
 
 /// Parse a PPS RBSP (bytes after the NAL header, de-emulated).
 /// [`StreamRefused`] on truncation or an unsupported feature
-/// (slice groups, scaling matrices).
+/// (slice groups).
 pub fn parse_h264_pps(rbsp: &[u8]) -> Result<H264Pps, StreamRefused> {
     parse_h264_pps_fields(rbsp).ok_or(MALFORMED_PPS)?
 }
@@ -797,11 +798,19 @@ fn parse_h264_pps_fields(rbsp: &[u8]) -> Option<Result<H264Pps, StreamRefused>> 
     // coefficient parse. Guarding on `more_rbsp_data()` keeps both fields at
     // their (correct) defaults for baseline.
     let mut transform_8x8_mode_flag = 0u32;
+    let mut scaling_lists = None;
     let mut second_chroma_qp_index_offset = head.chroma_qp_index_offset;
     if br.more_rbsp_data() {
         transform_8x8_mode_flag = br.read_bit()?;
-        if br.read_bit()? == 1 {
-            return Some(Err(SCALING_MATRICES_REFUSED));
+        let pic_scaling_matrix_present_flag = br.read_bit()? == 1;
+        if pic_scaling_matrix_present_flag {
+            let coded_8x8_lists = if transform_8x8_mode_flag == 1 {
+                // a PPS has no chroma format, and `H264ParameterSetTable::active` refuses 4:4:4
+                h264_coded_8x8_lists(YUV_420_CHROMA_FORMAT_IDC)
+            } else {
+                0
+            };
+            scaling_lists = Some(read_h264_scaling_lists(&mut br, coded_8x8_lists)?);
         }
         second_chroma_qp_index_offset = br.read_se()?;
     }
@@ -826,6 +835,7 @@ fn parse_h264_pps_fields(rbsp: &[u8]) -> Option<Result<H264Pps, StreamRefused>> 
         constrained_intra_pred_flag: u8::from(head.constrained_intra_pred_flag),
         redundant_pic_cnt_present_flag: u8::from(head.redundant_pic_cnt_present_flag),
         transform_8x8_mode_flag: transform_8x8_mode_flag as u8,
+        scaling_lists,
         second_chroma_qp_index_offset: second_chroma_qp_index_offset as i8,
     }))
 }
@@ -2390,7 +2400,7 @@ mod tests {
             w.write_ue(head.bit_depth_luma_minus8);
             w.write_ue(head.bit_depth_chroma_minus8);
             w.write_bit(0); // qpprime_y_zero_transform_bypass_flag
-            w.write_bit(u32::from(head.seq_scaling_matrix_present));
+            w.write_bit(u32::from(!scaling_lists_present.is_empty()));
             for &present in scaling_lists_present {
                 w.write_bit(u32::from(present));
                 if present {
@@ -2441,7 +2451,7 @@ mod tests {
             chroma_format_idc: 2,
             bit_depth_luma_minus8: 2,
             bit_depth_chroma_minus8: 2,
-            seq_scaling_matrix_present: false,
+            scaling_lists: None,
             poc: crate::poc::SpsPocParams {
                 pic_order_cnt_type: 0,
                 log2_max_pic_order_cnt_lsb: 6,
@@ -2517,7 +2527,6 @@ mod tests {
         let mut head = interlaced_422_head();
         head.profile_idc = 244;
         head.chroma_format_idc = 3;
-        head.seq_scaling_matrix_present = true;
         head.frame_crop_offsets = [0; 4];
         head.frame_cropping_flag = false;
         let lists = [true; 12];

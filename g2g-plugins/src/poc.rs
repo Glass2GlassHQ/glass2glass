@@ -11,11 +11,10 @@
 //! nothing else.
 //!
 //! They are deliberately permissive. A stream the Vulkan decoder refuses
-//! (scaling matrices, 4:4:4, POC type 1, field pictures) still yields a picture
+//! (separate colour planes, slice groups, SP slices) still yields a picture
 //! order count, because timing such a stream is useful even when this tree
 //! cannot decode it. A strict caller wraps these and applies its own rejections
-//! on top: `vulkanvideo` parses the slice-header prefix here and then refuses
-//! the field pictures its DPB loop cannot run.
+//! on top.
 //!
 //! Every field comes off the wire, so counts are bounded before they drive a
 //! loop and the order-count arithmetic is folded in `i64` with saturating ops:
@@ -1244,33 +1243,6 @@ pub(crate) fn read_h264_poc_block(br: &mut BitReader<'_>, out: &mut SpsPocParams
             }
         }
         _ => {}
-    }
-    Some(())
-}
-
-/// Skip an H.264 `scaling_list()` block (7.3.2.1.1.1): `count` lists, each
-/// either absent or a run of `delta_scale` values whose running scale the loop
-/// has to follow to know where the list ends.
-pub(crate) fn skip_h264_scaling_lists(br: &mut BitReader<'_>, count: usize) -> Option<()> {
-    for i in 0..count {
-        if br.read_bit()? == 0 {
-            continue;
-        }
-        let size = if i < 6 { 16 } else { 64 };
-        let mut last_scale = 8i32;
-        let mut next_scale = 8i32;
-        for _ in 0..size {
-            if next_scale != 0 {
-                let delta = br.read_se()?;
-                next_scale = last_scale
-                    .saturating_add(delta)
-                    .saturating_add(256)
-                    .rem_euclid(256);
-            }
-            if next_scale != 0 {
-                last_scale = next_scale;
-            }
-        }
     }
     Some(())
 }

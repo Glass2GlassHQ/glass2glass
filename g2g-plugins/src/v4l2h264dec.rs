@@ -613,6 +613,11 @@ impl V4l2Session {
         video: &OwnedFd,
         picture: &H264Picture<'_>,
     ) -> Result<(PictureMeta, CapturePicture), V4l2DecodeError> {
+        if picture.sps.scaling_lists.is_some() || picture.pps.scaling_lists.is_some() {
+            return Err(V4l2DecodeError::StreamRefused(
+                "H.264 scaling matrices are not supported",
+            ));
+        }
         let slots = self.h264.begin_picture(picture)?;
         self.release_unreferenced_buffers();
         let buffer = free_capture_buffer(&self.exports, &self.slot_buffers)

@@ -107,6 +107,10 @@ built on `dxva.h`. The parsing and reference code is shared with `vulkanvideodec
 | H.265 | Main and Main 10 |
 | AV1 | Main profile in 8 and 10 bits, not monochrome, up to 256 tiles |
 
+The scaling lists of an H.264 SPS and PPS are read in `h264scalinglists.rs`, which
+fills the lists a parameter set leaves out by the fall-back rules of table 7-2. Both
+this decoder and `vulkanvideodec` give the driver complete lists.
+
 A device below decode tier 2, or one that needs reference-only allocations, is
 refused. H.265 parameter sets are checked against the ranges of the specification
 before their values reach a driver struct.
@@ -239,8 +243,8 @@ Each capture buffer is exported once with `VIDIOC_EXPBUF`. A consumer that takes
 sample in both planes. A system-memory consumer gets the visible picture copied
 to tight NV12 in a buffer from a pool sized for the reorder depth and the frames
 downstream. When a consumer keeps every pooled copy, the copy goes to a fresh
-heap buffer. Only 8-bit 4:2:0 is accepted, and the SPS scaling matrices
-`h264parse` refuses are never sent.
+heap buffer. Only 8-bit 4:2:0 is accepted, and a stream
+with scaling matrices is refused.
 
 ## V4L2 stateless encode (Linux)
 

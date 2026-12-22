@@ -502,6 +502,11 @@ impl H264ParameterSetTable {
             .sps
             .get(&pps.seq_parameter_set_id)
             .ok_or(MISSING_PARAMETER_SET)?;
+        if sps.chroma_format_idc == 3 && pps.scaling_lists.is_some() {
+            return Err(StreamRefused(
+                "H.264 4:4:4 scaling matrices are not supported",
+            ));
+        }
         Ok((sps, pps))
     }
 }

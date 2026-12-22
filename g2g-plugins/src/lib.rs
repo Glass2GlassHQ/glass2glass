@@ -269,6 +269,7 @@ pub mod gopreverse;
 ))]
 mod h264dpb;
 pub mod h264parse;
+pub mod h264scalinglists;
 #[cfg(any(
     all(
         any(target_os = "linux", target_os = "windows"),

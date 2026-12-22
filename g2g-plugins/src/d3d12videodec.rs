@@ -60,8 +60,7 @@ use crate::av1frameheader::{
 use crate::d3d11device::create_device;
 pub use crate::displayorder::PictureMeta;
 use crate::dxva::{
-    h264_flat_scaling_matrices, h264_picture_parameters, DxvaH264Picture, DxvaSliceShort,
-    DxvaStruct,
+    h264_picture_parameters, h264_scaling_matrices, DxvaH264Picture, DxvaSliceShort, DxvaStruct,
 };
 use crate::dxvaav1::{av1_picture_parameters, av1_tiles};
 use crate::dxvah265::{
@@ -798,7 +797,10 @@ impl D3D12Codec for H264 {
                 coded_extent: picture.sps.coded_extent(),
                 visible,
                 picture_parameters: dxva_bytes(&[parameters]),
-                scaling_matrices: Some(dxva_bytes(&[h264_flat_scaling_matrices()])),
+                scaling_matrices: Some(dxva_bytes(&[h264_scaling_matrices(
+                    &picture.sps,
+                    &picture.pps,
+                )])),
                 slice_controls: slices.slice_controls,
                 bitstream: slices.bitstream,
                 shown_differs_from_reference: false,

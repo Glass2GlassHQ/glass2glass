@@ -432,6 +432,7 @@ pub use crate::h264parse::{
     H264ParameterSets, H264Pps, H264SliceHeader, H264Sps,
 };
 use crate::h264parse::{h264_parameter_sets_in, H264_MACROBLOCK_SIZE, MALFORMED_SPS};
+use crate::h264scalinglists::{h264_pps_scaling_lists, h264_sps_scaling_lists, H264ScalingLists};
 use crate::h265dpb::{split_h265_pictures, H265PictureSlots, H265References, H265SessionShape};
 pub use crate::h265parametersets::{
     extract_h265_parameter_sets, parse_h265_pps, parse_h265_slice_header, parse_h265_sps,
@@ -504,10 +505,24 @@ fn std_chroma_format_idc(chroma: u8) -> vk::native::StdVideoH264ChromaFormatIdc 
     }
 }
 
-/// Build the `Std*` SPS from our parsed [`H264Sps`]. The only pointer set is
-/// `pOffsetForRefFrame`, into `sps.offsets_for_ref_frame` (scaling lists and VUI
-/// are rejected or not needed), so the result must not outlive `sps`.
-pub fn to_std_sps(sps: &H264Sps) -> vk::native::StdVideoH264SequenceParameterSet {
+fn to_std_h264_scaling_lists(lists: &H264ScalingLists) -> vk::native::StdVideoH264ScalingLists {
+    // the lists `h264scalinglists` resolved are complete, so every one counts as coded
+    const EVERY_LIST: u16 = 0xfff;
+    vk::native::StdVideoH264ScalingLists {
+        scaling_list_present_mask: EVERY_LIST,
+        use_default_scaling_matrix_mask: 0,
+        ScalingList4x4: lists.lists_4x4,
+        ScalingList8x8: lists.lists_8x8,
+    }
+}
+
+/// Build the `Std*` SPS from our parsed [`H264Sps`]. The result points into
+/// `sps.offsets_for_ref_frame` and to `scaling_lists`, so it must not outlive
+/// either.
+pub fn to_std_sps(
+    sps: &H264Sps,
+    scaling_lists: Option<&vk::native::StdVideoH264ScalingLists>,
+) -> vk::native::StdVideoH264SequenceParameterSet {
     // The `Std*` flag structs are bindgen bitfield unions with no `Default`; a
     // zeroed value is the all-flags-clear starting point.
     // SAFETY: `StdVideoH264SpsFlags` is a plain `repr(C)` bitfield POD, valid
@@ -519,8 +534,8 @@ pub fn to_std_sps(sps: &H264Sps) -> vk::native::StdVideoH264SequenceParameterSet
     flags.set_gaps_in_frame_num_value_allowed_flag(sps.gaps_in_frame_num_value_allowed_flag as u32);
     flags.set_frame_cropping_flag(sps.frame_cropping_flag as u32);
     flags.set_delta_pic_order_always_zero_flag(sps.delta_pic_order_always_zero_flag as u32);
-    // No scaling matrix / VUI / separate colour plane (rejected at parse).
-    flags.set_seq_scaling_matrix_present_flag(0);
+    flags.set_seq_scaling_matrix_present_flag(scaling_lists.is_some() as u32);
+    // No VUI / separate colour plane (rejected at parse).
     flags.set_vui_parameters_present_flag(0);
     flags.set_separate_colour_plane_flag(0);
 
@@ -553,13 +568,17 @@ pub fn to_std_sps(sps: &H264Sps) -> vk::native::StdVideoH264SequenceParameterSet
         } else {
             sps.offsets_for_ref_frame.as_ptr()
         },
-        pScalingLists: core::ptr::null(),
+        pScalingLists: scaling_lists.map_or(core::ptr::null(), |lists| lists as *const _),
         pSequenceParameterSetVui: core::ptr::null(),
     }
 }
 
-/// Build the `Std*` PPS from our parsed [`H264Pps`].
-pub fn to_std_pps(pps: &H264Pps) -> vk::native::StdVideoH264PictureParameterSet {
+/// Build the `Std*` PPS from our parsed [`H264Pps`]. The result points to
+/// `scaling_lists` and must not outlive it.
+pub fn to_std_pps(
+    pps: &H264Pps,
+    scaling_lists: Option<&vk::native::StdVideoH264ScalingLists>,
+) -> vk::native::StdVideoH264PictureParameterSet {
     // SAFETY: `StdVideoH264PpsFlags` is a plain `repr(C)` bitfield POD, valid
     // when all-zero (all flags clear).
     let mut flags: vk::native::StdVideoH264PpsFlags = unsafe { core::mem::zeroed() };
@@ -574,7 +593,7 @@ pub fn to_std_pps(pps: &H264Pps) -> vk::native::StdVideoH264PictureParameterSet 
         pps.bottom_field_pic_order_in_frame_present_flag as u32,
     );
     flags.set_entropy_coding_mode_flag(pps.entropy_coding_mode_flag as u32);
-    flags.set_pic_scaling_matrix_present_flag(0);
+    flags.set_pic_scaling_matrix_present_flag(scaling_lists.is_some() as u32);
 
     vk::native::StdVideoH264PictureParameterSet {
         flags,
@@ -587,7 +606,7 @@ pub fn to_std_pps(pps: &H264Pps) -> vk::native::StdVideoH264PictureParameterSet 
         pic_init_qs_minus26: pps.pic_init_qs_minus26,
         chroma_qp_index_offset: pps.chroma_qp_index_offset,
         second_chroma_qp_index_offset: pps.second_chroma_qp_index_offset,
-        pScalingLists: core::ptr::null(),
+        pScalingLists: scaling_lists.map_or(core::ptr::null(), |lists| lists as *const _),
     }
 }
 
@@ -4503,15 +4522,38 @@ impl Drop for H264DecodeSession {
 }
 
 /// Create session parameters for `session` holding every SPS and PPS in `sets`.
-/// This is where the driver validates the `Std*` mapping.
+/// This is where the driver validates the `Std*` mapping. A PPS whose SPS is
+/// absent cannot be decoded with and is left out.
 fn create_h264_session_parameters(
     raw_device: &ash::Device,
     video_fns: &ash::khr::video_queue::Device,
     session: vk::VideoSessionKHR,
     sets: &H264ParameterSetTable,
 ) -> Result<vk::VideoSessionParametersKHR, VulkanVideoError> {
-    let std_sps: alloc::vec::Vec<_> = sets.sps.values().map(to_std_sps).collect();
-    let std_pps: alloc::vec::Vec<_> = sets.pps.values().map(to_std_pps).collect();
+    let std_lists = |lists: Option<H264ScalingLists>| lists.as_ref().map(to_std_h264_scaling_lists);
+    let sps_lists: alloc::vec::Vec<_> = sets
+        .sps
+        .values()
+        .map(|sps| std_lists(h264_sps_scaling_lists(sps)))
+        .collect();
+    let std_sps: alloc::vec::Vec<_> = sets
+        .sps
+        .values()
+        .zip(&sps_lists)
+        .map(|(sps, lists)| to_std_sps(sps, lists.as_ref()))
+        .collect();
+    let pps_lists: alloc::vec::Vec<_> = sets
+        .pps
+        .values()
+        .filter_map(|pps| {
+            let sps = sets.sps.get(&pps.seq_parameter_set_id)?;
+            Some((pps, std_lists(h264_pps_scaling_lists(sps, pps))))
+        })
+        .collect();
+    let std_pps: alloc::vec::Vec<_> = pps_lists
+        .iter()
+        .map(|(pps, lists)| to_std_pps(pps, lists.as_ref()))
+        .collect();
     let add = vk::VideoDecodeH264SessionParametersAddInfoKHR::default()
         .std_sp_ss(&std_sps)
         .std_pp_ss(&std_pps);
@@ -4526,7 +4568,7 @@ fn create_h264_session_parameters(
 
     let mut parameters = vk::VideoSessionParametersKHR::null();
     // SAFETY: `params_ci` and its chained H.264 add-info (referencing the local
-    // Std arrays, whose `pOffsetForRefFrame` points into `sets`) outlive the call.
+    // Std arrays, which point into `sets` and the scaling lists) outlive the call.
     let ret = unsafe {
         (video_fns.fp().create_video_session_parameters_khr)(
             raw_device.handle(),
@@ -12547,8 +12589,8 @@ mod tests {
     #[test]
     fn std_mapping_preserves_geometry_and_ids() {
         let ps = extract_h264_parameter_sets(CLIP).unwrap();
-        let std_sps = to_std_sps(&ps.sps);
-        let std_pps = to_std_pps(&ps.pps);
+        let std_sps = to_std_sps(&ps.sps, None);
+        let std_pps = to_std_pps(&ps.pps, None);
         // The mapping must carry the geometry + ids the driver keys on, and set
         // no scaling-list / VUI pointers (we reject those at parse).
         assert_eq!(std_sps.pic_width_in_mbs_minus1, 39);
@@ -12619,7 +12661,7 @@ mod tests {
             ps.pps.transform_8x8_mode_flag, 0,
             "baseline has no 8x8 transform"
         );
-        let std_pps = to_std_pps(&ps.pps);
+        let std_pps = to_std_pps(&ps.pps, None);
         assert_eq!(std_pps.flags.transform_8x8_mode_flag(), 0);
         // CAVLC (not CABAC) for baseline.
         assert_eq!(std_pps.flags.entropy_coding_mode_flag(), 0);
@@ -13729,9 +13771,8 @@ mod tests {
         pic_parameter_set_id: u32,
         num_slice_groups_minus1: u32,
         chroma_qp_index_offset: i32,
-        // pic_scaling_matrix_present_flag and second_chroma_qp_index_offset,
         // written behind transform_8x8_mode_flag = 1
-        high_profile_tail: Option<(bool, i32)>,
+        second_chroma_qp_index_offset: Option<i32>,
     }
 
     fn pps_rbsp(spec: TestPps) -> alloc::vec::Vec<u8> {
@@ -13751,12 +13792,10 @@ mod tests {
         w.write_bit(1); // deblocking_filter_control_present_flag
         w.write_bit(0); // constrained_intra_pred_flag
         w.write_bit(0); // redundant_pic_cnt_present_flag
-        if let Some((scaling_matrix, second_chroma_qp_index_offset)) = spec.high_profile_tail {
+        if let Some(second_chroma_qp_index_offset) = spec.second_chroma_qp_index_offset {
             w.write_bit(1); // transform_8x8_mode_flag
-            w.write_bit(scaling_matrix as u32);
-            if !scaling_matrix {
-                write_se(&mut w, second_chroma_qp_index_offset);
-            }
+            w.write_bit(0); // pic_scaling_matrix_present_flag
+            write_se(&mut w, second_chroma_qp_index_offset);
         }
         finish_rbsp(w, &[])
     }
@@ -13935,21 +13974,12 @@ mod tests {
     }
 
     #[test]
-    fn h264_pps_with_a_scaling_matrix_is_refused_by_name() {
-        let pps = pps_rbsp(TestPps {
-            high_profile_tail: Some((true, 0)),
-            ..TestPps::default()
-        });
-        assert_refused(parse_h264_pps(&pps), "scaling matrices");
-    }
-
-    #[test]
     fn h264_pps_reads_the_second_chroma_qp_offset_behind_the_8x8_flag() {
         const CHROMA_QP_INDEX_OFFSET: i32 = -2;
         const SECOND_CHROMA_QP_INDEX_OFFSET: i32 = -5;
         let pps = test_pps(TestPps {
             chroma_qp_index_offset: CHROMA_QP_INDEX_OFFSET,
-            high_profile_tail: Some((false, SECOND_CHROMA_QP_INDEX_OFFSET)),
+            second_chroma_qp_index_offset: Some(SECOND_CHROMA_QP_INDEX_OFFSET),
             ..TestPps::default()
         });
         assert_eq!(pps.transform_8x8_mode_flag, 1);
@@ -13957,7 +13987,7 @@ mod tests {
             i32::from(pps.chroma_qp_index_offset),
             CHROMA_QP_INDEX_OFFSET
         );
-        let std_pps = to_std_pps(&pps);
+        let std_pps = to_std_pps(&pps, None);
         assert_eq!(
             i32::from(std_pps.second_chroma_qp_index_offset),
             SECOND_CHROMA_QP_INDEX_OFFSET
@@ -13974,7 +14004,7 @@ mod tests {
         });
         assert_eq!(sps.pic_order_cnt_type, 1);
         assert_eq!(sps.offsets_for_ref_frame, CYCLE);
-        let std_sps = to_std_sps(&sps);
+        let std_sps = to_std_sps(&sps, None);
         assert_eq!(std_sps.flags.delta_pic_order_always_zero_flag(), 1);
         assert_eq!(std_sps.offset_for_non_ref_pic, TEST_OFFSET_FOR_NON_REF_PIC);
         assert_eq!(

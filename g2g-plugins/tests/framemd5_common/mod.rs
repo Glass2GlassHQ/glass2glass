@@ -5,6 +5,8 @@
 //! A bare `decodebin` decode checked frame by frame against ffmpeg's
 //! `-f framemd5` checksums of the same fixture, kept beside it as `<fixture>.framemd5`.
 
+#![allow(dead_code)] // no one test file uses every helper here
+
 use g2g_core::runtime::{parse_launch, run_graph};
 use g2g_plugins::registry::default_registry;
 use md5::{Digest, Md5};
@@ -60,13 +62,12 @@ pub(crate) async fn pipeline_md5s(decode: &str, format: &str, frame_size: usize)
         .unwrap_or_else(|e| panic!("runs `{line}`: {e:?}"));
     let decoded = std::fs::read(&yuv).expect("decoded yuv");
     std::fs::remove_file(&yuv).ok();
-    decoded
-        .chunks(frame_size)
-        .map(|frame| {
-            Md5::digest(frame)
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect()
-        })
+    decoded.chunks(frame_size).map(frame_md5).collect()
+}
+
+pub(crate) fn frame_md5(frame: &[u8]) -> String {
+    Md5::digest(frame)
+        .iter()
+        .map(|b| format!("{b:02x}"))
         .collect()
 }

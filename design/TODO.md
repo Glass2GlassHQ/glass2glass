@@ -182,7 +182,8 @@ libraries installed.
   - Field-coded H.265 (`field_seq_flag`): an alternate-field interlace mode in
     caps, full-frame height and frame rate from the parsers, and decoders that
     pair fields.
-  - H.264 custom scaling matrices on `VulkanVideoDec` and `d3d12h264dec`.
+  - H.264 custom scaling matrices on `v4l2slh264dec`
+    (`V4L2_CID_STATELESS_H264_SCALING_MATRIX`).
   - AV1 and VP9 on `mediacodecdec`.
   - HEVC 4:4:4 and 12-bit on `nvdec`.
 - **RTSP:**

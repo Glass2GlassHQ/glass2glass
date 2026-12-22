@@ -5,19 +5,19 @@
 #![allow(dead_code)] // no one test file uses every helper here
 
 use g2g_core::frame::Frame;
-#[cfg(feature = "wgpu-sink")]
+#[cfg(all(target_os = "windows", feature = "d3d12-decode", feature = "wgpu-sink"))]
 use g2g_core::memory::MemoryDomainKind;
-#[cfg(feature = "wgpu-sink")]
+#[cfg(all(target_os = "windows", feature = "d3d12-decode", feature = "wgpu-sink"))]
 use g2g_core::runtime::block_on;
-#[cfg(feature = "wgpu-sink")]
+#[cfg(all(target_os = "windows", feature = "d3d12-decode", feature = "wgpu-sink"))]
 use g2g_core::{AsyncElement, PipelinePacket};
-#[cfg(feature = "wgpu-sink")]
+#[cfg(all(target_os = "windows", feature = "d3d12-decode", feature = "wgpu-sink"))]
 use g2g_plugins::d3d12videodec::{D3D12Backend, D3D12Codec};
 use g2g_plugins::gpu::{read_texture_plane, whole_texture, WgpuNv12Texture};
-#[cfg(feature = "wgpu-sink")]
+#[cfg(all(target_os = "windows", feature = "d3d12-decode", feature = "wgpu-sink"))]
 use g2g_plugins::wgpusink::WgpuSink;
 
-#[cfg(feature = "wgpu-sink")]
+#[cfg(all(target_os = "windows", feature = "d3d12-decode", feature = "wgpu-sink"))]
 use crate::hardware_decode::{decode, Collect, Fixture, EIGHT_BIT};
 
 pub(crate) fn decoded_texture(frame: &Frame) -> &WgpuNv12Texture {
@@ -63,20 +63,20 @@ pub(crate) fn read_texture(decoded: &WgpuNv12Texture, (width, height): (u32, u32
 }
 
 // the render target quantizes the shader's float result differently per NV12 layout
-#[cfg(feature = "wgpu-sink")]
+#[cfg(all(target_os = "windows", feature = "d3d12-decode", feature = "wgpu-sink"))]
 const MAX_CHANNEL_DELTA: i32 = 1;
 // wgpusink divides a P010 plane's samples by 65535 and an uploaded P010 frame's words by 65280
-#[cfg(feature = "wgpu-sink")]
+#[cfg(all(target_os = "windows", feature = "d3d12-decode", feature = "wgpu-sink"))]
 const MAX_TEN_BIT_CHANNEL_DELTA: i32 = 3;
 
-#[cfg(feature = "wgpu-sink")]
+#[cfg(all(target_os = "windows", feature = "d3d12-decode", feature = "wgpu-sink"))]
 fn render(sink: &mut WgpuSink, frame: Frame) -> Vec<u8> {
     block_on(sink.process(PipelinePacket::DataFrame(frame), &mut Collect::default()))
         .expect("present");
     sink.read_target().expect("read offscreen target")
 }
 
-#[cfg(feature = "wgpu-sink")]
+#[cfg(all(target_os = "windows", feature = "d3d12-decode", feature = "wgpu-sink"))]
 pub(crate) fn render_matches_upload<C: D3D12Codec>(fixture: &Fixture) {
     let (_, system, decoded) = decode::<D3D12Backend<C>>(fixture, MemoryDomainKind::System);
     decoded.expect("decode to system memory");

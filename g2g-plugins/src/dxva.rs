@@ -6,6 +6,7 @@ use core::mem::{offset_of, size_of};
 
 use crate::h264dpb::{H264PictureOrder, RefPic};
 use crate::h264parse::{H264Pps, H264SliceHeader, H264Sps};
+use crate::h264scalinglists::{h264_pps_scaling_lists, h264_sps_scaling_lists};
 
 /// # Safety
 /// The type has no padding bytes.
@@ -282,10 +283,16 @@ pub(crate) fn h264_picture_parameters(picture: &DxvaH264Picture<'_>) -> DxvaPict
 // H.264 8.5.6: without a coded scaling matrix every weight is the flat sixteen
 const FLAT_SCALING_WEIGHT: u8 = 16;
 
-pub(crate) fn h264_flat_scaling_matrices() -> DxvaScalingMatricesH264 {
-    DxvaScalingMatricesH264 {
-        scaling_lists_4x4: [[FLAT_SCALING_WEIGHT; 16]; 6],
-        scaling_lists_8x8: [[FLAT_SCALING_WEIGHT; 64]; 2],
+pub(crate) fn h264_scaling_matrices(sps: &H264Sps, pps: &H264Pps) -> DxvaScalingMatricesH264 {
+    match h264_pps_scaling_lists(sps, pps).or_else(|| h264_sps_scaling_lists(sps)) {
+        Some(lists) => DxvaScalingMatricesH264 {
+            scaling_lists_4x4: lists.lists_4x4,
+            scaling_lists_8x8: [lists.lists_8x8[0], lists.lists_8x8[1]],
+        },
+        None => DxvaScalingMatricesH264 {
+            scaling_lists_4x4: [[FLAT_SCALING_WEIGHT; 16]; 6],
+            scaling_lists_8x8: [[FLAT_SCALING_WEIGHT; 64]; 2],
+        },
     }
 }
 
