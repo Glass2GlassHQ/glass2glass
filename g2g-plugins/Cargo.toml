@@ -27,7 +27,7 @@ linux-full = [
     "multi-thread", "plugin-loader", "plugin-signing",
     "rtsp", "rtsp-server", "rtsp-client-sink", "srt", "rist", "srtp", "dtls-srtp", "tcp", "http-server", "icecast", "shm", "unixfd", "udp-egress", "udp-ingress", "rtmp", "webrtc",
     "remote", "remote-ws", "webtransport", "moqt", "ipcpipeline",
-    "http-src", "hls", "dash", "route",
+    "http-src", "http-client-sink", "hls", "dash", "route",
     "ffmpeg", "ffmpeg-long-tail", "v4l2",
     "opus", "vorbis", "aac-decode", "mpeg-audio-decode", "mp3-encode", "openh264", "webrtcdsp", "vpx", "av1-encode", "mjpeg", "mjpeg-encode", "png", "webp", "jpeg2000", "hqdn3d", "videocompare", "colordetect", "gif",
     "alsa-sink", "alsa-src", "pulse-sink", "pulse-src", "pipewire", "portal", "decklink",
@@ -42,7 +42,7 @@ release-binary = [
     "multi-thread", "plugin-loader",
     "rtsp", "rtsp-server", "rtsp-client-sink", "srt", "rist", "srtp", "dtls-srtp", "tcp", "http-server", "icecast", "udp-egress", "udp-ingress", "rtmp", "webrtc",
     "remote", "remote-ws", "webtransport", "moqt",
-    "http-src", "hls", "dash", "route",
+    "http-src", "http-client-sink", "hls", "dash", "route",
     "vorbis", "aac-decode", "mpeg-audio-decode", "mp3-encode", "opus", "webrtcdsp", "av1-encode", "rav1d", "mjpeg",
     "mjpeg-encode", "png", "webp", "jpeg2000", "hqdn3d", "videocompare", "colordetect", "gif", "wgpu-sink", "vello-overlay", "analytics", "analytics-json", "mqtt", "zenoh", "embedding-index",
     "declarative-yaml", "script-rhai", "observe", "mcp", "tui",
@@ -818,6 +818,8 @@ mp3-encode = ["std", "dep:libloading"]
 # souphttpsrc analog and the fetch layer under HLS/DASH. Implies std + tokio.
 # TLS is rustls on ring with the OS root certificates.
 http-src = ["std", "dep:reqwest", "reqwest/cookies", "tokio/time"]
+# `httpclientsink`: sends a byte stream to an HTTP server with PUT requests.
+http-client-sink = ["http-src", "dep:bytes", "dep:url"]
 # HLS source (HlsSrc): fetches an .m3u8 playlist, selects a variant (simple ABR),
 # and streams its MPEG-TS media segments downstream as a `Caps::ByteStream` for
 # `tsdemux`. Builds on the http-src fetch layer. The playlist parser (`hls`) is

@@ -2135,6 +2135,11 @@ pub fn default_registry() -> Registry {
     reg.register_muxer(MuxerFactory::new("dashsink", |inputs| {
         Box::new(crate::dashsink::DashSink::new(inputs))
     }));
+    #[cfg(feature = "http-client-sink")]
+    reg.register_launch(LaunchFactory::of::<crate::httpclientsink::HttpClientSink>(
+        "httpclientsink",
+        || Box::new(crate::httpclientsink::HttpClientSink::default()),
+    ));
     #[cfg(feature = "icecast")]
     {
         reg.register_launch(LaunchFactory::of::<crate::icecastsink::IcecastSink>(
@@ -3358,6 +3363,7 @@ fn register_aliases(reg: &mut Registry) {
     reg.register_alias("rspngenc", &["pngenc"]);
     reg.register_alias("rav1enc", &["av1enc"]);
     reg.register_alias("reqwesthttpsrc", &["httpsrc"]);
+    reg.register_alias("souphttpclientsink", &["httpclientsink"]);
     reg.register_alias("rsfilesrc", &["filesrc"]);
     reg.register_alias("rsfilesink", &["filesink"]);
     reg.register_alias("rsflvdemux", &["flvdemux"]);
@@ -3602,6 +3608,7 @@ pub static FEATURE_GATED_ELEMENTS: &[FeatureGatedElement] = &{
         "livekitdatasink" => "webrtc-livekit";
         "livekitdatasrc" => "webrtc-livekit";
         "httpsrc" => "http-src";
+        "httpclientsink" => "http-client-sink";
         "hlssrc" => "hls";
         "dashsrc" => "dash";
         "dashsink" => "dash";

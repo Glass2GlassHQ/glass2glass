@@ -98,6 +98,7 @@ static GST_MAP: &[(&str, GstEquivalent)] = &[
     // gst AAC encoder names point at it.
     ("faac", GstEquivalent::Renamed("avenc_aac")),
     ("souphttpsrc", GstEquivalent::Renamed("httpsrc")),
+    ("souphttpclientsink", GstEquivalent::Renamed("httpclientsink")),
     // appsrc / appsink are registered elements, so gst_equivalent resolves them
     // to Available before this table; no row is needed (and an Unsupported one
     // would contradict reality).

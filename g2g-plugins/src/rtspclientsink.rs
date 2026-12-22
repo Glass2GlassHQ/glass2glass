@@ -56,8 +56,8 @@ use crate::servervalidation::{
     ServerValidation, TLS_CA_FILE_PROPERTY, TLS_VALIDATION_FLAGS_PROPERTY,
 };
 use crate::tlsstream::{tls_stream, DuplexStream};
+use crate::USER_AGENT;
 
-const DEFAULT_USER_AGENT: &str = concat!("g2g/", env!("CARGO_PKG_VERSION"));
 const DEFAULT_RTSP_PORT: u16 = 554;
 const DEFAULT_RTSPS_PORT: u16 = 322;
 const DEFAULT_TCP_TIMEOUT_US: u64 = 20_000_000;
@@ -844,7 +844,7 @@ static RTSP_CLIENT_SINK_PROPS: &[PropertySpec] = &[
         PropKind::Str,
         "User-Agent header sent on every request",
     )
-    .with_default(DEFAULT_USER_AGENT),
+    .with_default(USER_AGENT),
     PropertySpec::new(
         "tcp-timeout",
         PropKind::Uint,
@@ -1098,7 +1098,7 @@ impl RtspClientSink {
                 transports: Vec::from([LowerTransport::Tcp]),
                 user_id: None,
                 user_pw: String::new(),
-                user_agent: DEFAULT_USER_AGENT.to_string(),
+                user_agent: USER_AGENT.to_string(),
                 tcp_timeout_us: DEFAULT_TCP_TIMEOUT_US,
                 keep_alive: true,
                 report_interval_ms: DEFAULT_REPORT_INTERVAL_MS,

@@ -31,13 +31,13 @@ use crate::rtspserver::RtspMessage;
 use crate::textencoding::base64_encode;
 use crate::tlsstream::{tls_stream, DuplexStream};
 use crate::typefind::elementary_audio_caps;
+use crate::USER_AGENT;
 
 const PLAIN_SCHEME: &str = "ice+http";
 const TLS_SCHEME: &str = "ice+https";
 const DEFAULT_PORT: u16 = 8000;
 const DEFAULT_TIMEOUT_MS: u64 = 10_000;
 const MAX_TIMEOUT_MS: u64 = 60_000;
-const USER_AGENT: &str = concat!("g2g/", env!("CARGO_PKG_VERSION"));
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StreamFormat {

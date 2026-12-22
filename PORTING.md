@@ -249,7 +249,7 @@ g2g-inspect videoconvert         # one element's properties + pad templates
 ```
 
 Common mappings: `jpegenc`/`jpegdec` → `mjpegenc`/`mjpegdec`; `souphttpsrc` →
-`httpsrc`; `udpsrc caps="application/x-rtp,..." ! rtph264depay` works as in
+`httpsrc`; `souphttpclientsink` → `httpclientsink`; `udpsrc caps="application/x-rtp,..." ! rtph264depay` works as in
 gst, and `udpsrc encoding-name=H264` depayloads inside the source with a jitter
 buffer, RTCP and NACK, its `wait-for-keyframe` and `request-keyframe` on by
 default where gst's are off. RIST keeps its gst

@@ -194,7 +194,11 @@ pub struct Credentials {
 
 // Move an `rtsp://user:password@host` location's userinfo out of `url`, so it
 // never reaches a request line. `Err` on a malformed `%` escape.
-#[cfg(any(feature = "rtsp", feature = "rtsp-client-sink"))]
+#[cfg(any(
+    feature = "rtsp",
+    feature = "rtsp-client-sink",
+    feature = "http-client-sink"
+))]
 pub(crate) fn take_location_credentials(url: &mut url::Url) -> Result<Option<Credentials>, ()> {
     if url.username().is_empty() && url.password().is_none() {
         return Ok(None);

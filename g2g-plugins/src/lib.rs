@@ -19,6 +19,12 @@
 extern crate alloc;
 
 pub const AARON_BOXER: &str = "Aaron Boxer <boxerab@protonmail.com>";
+#[cfg(any(
+    feature = "icecast",
+    feature = "rtsp-client-sink",
+    feature = "http-client-sink"
+))]
+pub(crate) const USER_AGENT: &str = concat!("g2g/", env!("CARGO_PKG_VERSION"));
 
 // runs the rust blocks in AUTHORING.md as doc tests
 #[cfg(all(doctest, feature = "std"))]
@@ -1945,6 +1951,8 @@ mod vorbischannels;
 pub mod webrtcdsp;
 
 // HTTP(S) byte-stream source via reqwest (the fetch layer under HLS/DASH).
+#[cfg(feature = "http-client-sink")]
+pub mod httpclientsink;
 #[cfg(any(
     feature = "http-src",
     feature = "webrtc",

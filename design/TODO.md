@@ -188,7 +188,8 @@ libraries installed.
 - **RTSP:**
   - retina joins an absolute `a=control:/path` onto the base URL. Report it
     upstream.
-  - RTSPS in `rtspsrcn` (retina has no TLS).
+  - RTSPS in `rtspsrcn`. retina 0.4 opens only plain TCP, and the client core on
+    its 0.5 prototype branch takes a TLS stream from the caller.
 ## CUDA / display
 
 - Run `CudaKmsSink` from a bare VT with DRM master and verify the in-tree
@@ -506,7 +507,8 @@ unless it says otherwise.
   `pipeline` as launch keywords, `msesrc`.
 - **IPC:** `proxysink` / `proxysrc`, `intervideosink` / `intervideosrc` /
   `interaudiosink` / `interaudiosrc` / `intersubsink` / `intersubsrc`.
-- **Network:** `curlhttpsrc` and the `curl*sink` uploaders, `souphttpclientsink`, `giosrc` /
+- **Network:** `curlhttpsrc` and the `curl*sink` uploaders, HTTP Digest
+  authentication in `httpclientsink`, `giosrc` /
   `giosink` / `giostreamsrc` / `giostreamsink`, `shout2send`, `sctpenc` /
   `sctpdec` outside WebRTC, `multifdsink` / `multisocketsink` / `socketsrc`,
   `netsim`, `avtp*` (IEEE 1722), `rtspwms`, `asteriskh263`, `aesenc` / `aesdec`.

@@ -2563,6 +2563,17 @@ accept `Range`. Its `bytestream-format` names containers as `filesrc` does, so
 `mp4` is the whole-file `ByteStream{Mp4}` the one-port `qtdemux` reads, and
 `isobmff`, `fmp4` or `cmaf` the streaming `ByteStream{IsoBmff}`.
 
+`HttpClientSink` (`httpclientsink.rs`, `http-client-sink` feature) is gst's
+`souphttpclientsink`, whose name is an alias, and sends the stream with PUT
+requests to one URL. A task sends one request for everything queued while the
+last one was in flight. The first has no range, the later ones carry
+`Content-Range: bytes FIRST-LAST/*`. The queue is 64 frames, and past it the
+pipeline waits, where gst's grows. EOS waits for the last answer, where gst drops
+what is still queued. A failed request is sent again `retries` times,
+`retry-delay` seconds or the server's `Retry-After` apart. Redirects are followed
+in the element, because reqwest repeats a PUT answered with 301 or 302 as a GET.
+Credentials go out as HTTP Basic with every request to the location's origin.
+
 `httpsrc`, `hlssrc` and `dashsrc` take `cookies`, a Cookie header value. Its
 pairs go into a reqwest cookie jar for the location's host with `Path=/`, and the
 jar also keeps the servers' `Set-Cookie` answers, so a session cookie set on a
