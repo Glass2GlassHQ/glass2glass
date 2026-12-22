@@ -90,6 +90,16 @@ fn deflate(bytes: &[u8], mut deflate: Deflate) -> Result<Vec<u8>, G2gError> {
     }
 }
 
+#[cfg(feature = "route")]
+pub(crate) fn gzip(bytes: &[u8]) -> Result<Vec<u8>, G2gError> {
+    // zlib writes the gzip wrapper when 16 is added to the window size
+    const GZIP_WINDOW_BITS: u8 = WINDOW_BITS + 16;
+    deflate(
+        bytes,
+        Deflate::new(DEFAULT_LEVEL as i32, true, GZIP_WINDOW_BITS),
+    )
+}
+
 fn brotli_compress(bytes: &[u8], level: u32) -> Result<Vec<u8>, G2gError> {
     let mut encoder = BrotliEncoderStateStruct::new(HeapAllocator);
     encoder.params.quality = level as i32;

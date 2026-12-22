@@ -52,9 +52,6 @@ const FIRST_SEGMENT_NUMBER: u64 = 1;
 const MPD_CONTENT_TYPE: &str = "application/dash+xml";
 #[cfg(feature = "http-server")]
 const HTTP_DEFAULT_ADDRESS: &str = "localhost";
-// the port GPAC's routeout sends a ROUTE session to when its URL names none
-#[cfg(feature = "route")]
-const ROUTE_DEFAULT_PORT: u16 = 6000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DashProfile {
@@ -351,13 +348,8 @@ pub struct DashSink {
     http_port: Option<u16>,
     #[cfg(feature = "http-server")]
     file_server: Option<crate::httpserver::FileServer>,
-    // empty sends no ROUTE session
     #[cfg(feature = "route")]
-    route_address: String,
-    #[cfg(feature = "route")]
-    route_port: u16,
-    #[cfg(feature = "route")]
-    route_low_latency: bool,
+    route: crate::routesettings::RouteSettings,
     #[cfg(feature = "route")]
     route_sender: Option<crate::routesender::RouteSender>,
 }
@@ -429,11 +421,7 @@ impl DashSink {
             #[cfg(feature = "http-server")]
             file_server: None,
             #[cfg(feature = "route")]
-            route_address: String::new(),
-            #[cfg(feature = "route")]
-            route_port: ROUTE_DEFAULT_PORT,
-            #[cfg(feature = "route")]
-            route_low_latency: false,
+            route: crate::routesettings::RouteSettings::default(),
             #[cfg(feature = "route")]
             route_sender: None,
         }
@@ -540,7 +528,7 @@ impl DashSink {
 
     #[cfg(feature = "route")]
     fn sends_route(&self) -> bool {
-        !self.route_address.is_empty()
+        self.route.enabled()
     }
 
     #[cfg(not(feature = "route"))]
@@ -550,7 +538,7 @@ impl DashSink {
 
     #[cfg(feature = "route")]
     fn route_low_latency(&self) -> bool {
-        self.route_low_latency
+        self.route.low_latency
     }
 
     #[cfg(not(feature = "route"))]
@@ -602,16 +590,8 @@ impl DashSink {
             );
             return Err(G2gError::CapsMismatch);
         }
-        let address: core::net::IpAddr = self.route_address.parse().map_err(|_| {
-            g2g_error!(
-                self,
-                "route-address {:?} is not an IP address",
-                self.route_address
-            );
-            G2gError::CapsMismatch
-        })?;
-        let session = core::net::SocketAddr::new(address, self.route_port);
-        crate::routesender::RouteSender::start(session)
+        let destination = self.route.destination()?;
+        crate::routesender::RouteSender::start(&destination)
     }
 
     fn path(&self, name: &str) -> String {
@@ -2151,7 +2131,7 @@ impl MultiInputElement for DashSink {
             )?);
         }
         #[cfg(feature = "route")]
-        if !self.route_address.is_empty() && self.route_sender.is_none() {
+        if self.route.enabled() && self.route_sender.is_none() {
             self.route_sender = Some(self.route_sender()?);
         }
         Ok(ConfigureOutcome::Accepted)
@@ -2286,16 +2266,8 @@ impl MultiInputElement for DashSink {
                 self.http_port = (port != 0).then_some(port);
             }
             #[cfg(feature = "route")]
-            "route-address" => self.route_address = value.as_str().ok_or(PropError::Type)?.into(),
-            #[cfg(feature = "route")]
-            "route-port" => {
-                let port = value.as_uint().ok_or(PropError::Type)?;
-                self.route_port = u16::try_from(port).map_err(|_| PropError::Value)?;
-            }
-            #[cfg(feature = "route")]
-            "route-low-latency" => {
-                self.route_low_latency = value.as_bool().ok_or(PropError::Type)?
-            }
+            _ => return self.route.set_property(name, &value),
+            #[cfg(not(feature = "route"))]
             _ => return Err(PropError::Unknown),
         }
         Ok(())
@@ -2334,11 +2306,8 @@ impl MultiInputElement for DashSink {
             #[cfg(feature = "http-server")]
             "http-port" => Some(PropValue::Uint(u64::from(self.http_port.unwrap_or(0)))),
             #[cfg(feature = "route")]
-            "route-address" => Some(PropValue::Str(self.route_address.clone())),
-            #[cfg(feature = "route")]
-            "route-port" => Some(PropValue::Uint(u64::from(self.route_port))),
-            #[cfg(feature = "route")]
-            "route-low-latency" => Some(PropValue::Bool(self.route_low_latency)),
+            _ => self.route.get_property(name),
+            #[cfg(not(feature = "route"))]
             _ => None,
         }
     }
@@ -2461,26 +2430,21 @@ static DASHSINK_PROPS: &[PropertySpec] = &[
     .with_default("0")
     .with_range("0", "65535"),
     #[cfg(feature = "route")]
-    PropertySpec::new(
-        "route-address",
-        PropKind::Str,
-        "also send the MPD and segments as a ROUTE (ATSC 3.0) session to this multicast group or unicast address (empty = no ROUTE)",
-    ),
+    crate::routesettings::ADDRESS_PROPERTY,
     #[cfg(feature = "route")]
-    PropertySpec::new(
-        "route-port",
-        PropKind::Uint,
-        "UDP port of the ROUTE session",
-    )
-    .with_default("6000")
-    .with_range("1", "65535"),
+    crate::routesettings::PORT_PROPERTY,
     #[cfg(feature = "route")]
-    PropertySpec::new(
-        "route-low-latency",
-        PropKind::Bool,
-        "send each fragment of a segment over ROUTE as it is muxed, before the segment is complete",
-    )
-    .with_default("false"),
+    crate::routesettings::LOW_LATENCY_PROPERTY,
+    #[cfg(feature = "route")]
+    crate::routesettings::TTL_PROPERTY,
+    #[cfg(feature = "route")]
+    crate::routesettings::MULTICAST_IFACE_PROPERTY,
+    #[cfg(feature = "route")]
+    crate::routesettings::ATSC_SERVICE_ID_PROPERTY,
+    #[cfg(feature = "route")]
+    crate::routesettings::ATSC_SERVICE_NAME_PROPERTY,
+    #[cfg(feature = "route")]
+    crate::routesettings::ATSC_BSID_PROPERTY,
 ];
 
 #[cfg(test)]

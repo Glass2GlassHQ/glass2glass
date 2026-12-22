@@ -2082,13 +2082,13 @@ file, named by a TSI (transport session) and a TOI (object). GStreamer has no
 ROUTE elements, so the reference peer is GPAC's `routeout` and `routein`. g2g
 carries a DASH session over it: `dashsink route-address` sends the files it
 writes, and `routesrc` streams one representation of a received session for
-`fmp4demux`, or plays its video and audio from two pads. Both are behind the `route` feature. ATSC 3.0 service discovery
-(the SLT on 224.0.23.60), DVB-MABR (FLUTE with an FDT), FEC repair packets and
-HTTP repair are not built.
+`fmp4demux`, or plays its video and audio from two pads. Both are behind the
+`route` feature. DVB-MABR (FLUTE with an FDT), FEC repair packets and HTTP repair
+are not built.
 
 `route.rs` holds the wire format and the receiver, `routesender.rs` the sender.
-Every packet is ALC with a
-32-bit TSI and TOI, PSI `b10`, an `EXT_TOL` (24 bits, or 48 past 16 MiB) and a
+`routesettings.rs` holds `dashsink`'s `route-*` and `atsc-*` properties. Every
+packet is ALC with a 32-bit TSI and TOI, PSI `b10`, an `EXT_TOL` (24 bits, or 48 past 16 MiB) and a
 32-bit start offset, at most 1472 bytes. TSI 0 carries the signalling package,
 a `multipart/related` body with the MPD and the S-TSID. Its TOI has bit 17 set
 for the S-TSID, bit 18 for an MPD and bit 31 when the package is gzipped, and
@@ -2128,6 +2128,13 @@ low-latency`, which serves the same fragments over HTTP, and not with
 whole `moof` and `mdat` pairs of a segment as its leading bytes arrive. A segment
 with a lost packet stops at the gap and is given up when a later one has a whole
 chunk.
+
+ATSC 3.0 service discovery is in `atsclls.rs`. `dashsink atsc-service-id` sends a
+service list table, gzipped XML after a four-byte header, to 224.0.23.60:4937
+every second, naming the ROUTE session of the service. `routesrc` with an empty
+`address` waits for a table listing the service in its own `atsc-service-id`, or
+any ROUTE service, and joins the session named there. `route-ttl-mc=0` keeps the
+session and its announcement on the host.
 
 The receiver keeps sixteen partial objects at most, with their declared or
 received lengths summed under the 256 MiB segment cap, dropping the oldest. An object is complete

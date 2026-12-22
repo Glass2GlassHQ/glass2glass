@@ -18,13 +18,14 @@ use tokio::sync::{oneshot, watch};
 
 use g2g_core::G2gError;
 
+use crate::atsclls::{service_list_table, AtscService, LLS_ENDPOINT};
 use crate::filesink::io_err;
 use crate::route::{
     alc_packets, signalling_package, write_stsid, ObjectHeader, RouteFlow, RouteManifest,
     CODEPOINT_INIT_SEGMENT, CODEPOINT_MEDIA_SEGMENT, CODEPOINT_SIGNALLING_PACKAGE, INIT_TOI,
     SIGNALLING_HAS_MPD, SIGNALLING_HAS_STSID, SIGNALLING_TSI,
 };
-use crate::udpsocket::unspecified_address;
+use crate::udpsocket::{bind_udp_socket, set_multicast_ttl, unspecified_address, UdpBind};
 
 // GPAC's routeout raises a stream's bitrate by the same ten percent, so a segment that arrives late is caught up
 const SEND_TIME_PERCENT: u32 = 90;
@@ -32,6 +33,8 @@ const SEND_TIME_PERCENT: u32 = 90;
 const MEDIA_CLOCK_SPEEDUP_PER_THOUSAND: u64 = 1;
 // one segment on the wire and one waiting, past that the source is faster than real time
 const MAX_UNSENT_SEGMENTS: u64 = 2;
+// A/331 6.3 repeats the service list table at least every five seconds, GPAC sends it every second
+const ANNOUNCEMENT_PERIOD: Duration = Duration::from_secs(1);
 const SIGNALLING_REPEAT: Duration = Duration::from_millis(100);
 
 // a segment, or the next chunk of one still being filled
@@ -103,6 +106,61 @@ struct FlowProgress {
     sent_segments: watch::Receiver<u64>,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct RouteDestination {
+    pub(crate) session: SocketAddr,
+    pub(crate) multicast_ttl: u8,
+    pub(crate) multicast_ifaces: Vec<String>,
+    // announced on the ATSC 3.0 low level signalling address
+    pub(crate) service: Option<AtscService>,
+}
+
+impl RouteDestination {
+    fn socket(&self, address: SocketAddr) -> io::Result<UdpSocket> {
+        let socket = bind_udp_socket(UdpBind {
+            local: unspecified_address(address, 0),
+            ifaces: &self.multicast_ifaces,
+            multicast: &[],
+            reuse: false,
+        })?;
+        set_multicast_ttl(&socket, address.ip(), u32::from(self.multicast_ttl))?;
+        Ok(socket.into())
+    }
+
+    fn announcement(&self) -> Result<Option<Announcement>, G2gError> {
+        let Some(service) = &self.service else {
+            return Ok(None);
+        };
+        // connecting sends nothing, it selects the address packets to the session leave from
+        let probe = self.socket(self.session).map_err(io_err)?;
+        probe.connect(self.session).map_err(io_err)?;
+        let source = probe.local_addr().map_err(io_err)?.ip();
+        Ok(Some(Announcement {
+            socket: self.socket(LLS_ENDPOINT).map_err(io_err)?,
+            table: service_list_table(service, self.session, source)?,
+            next_send: Instant::now(),
+        }))
+    }
+}
+
+#[derive(Debug)]
+struct Announcement {
+    socket: UdpSocket,
+    table: Vec<u8>,
+    next_send: Instant,
+}
+
+impl Announcement {
+    fn send_due(&mut self) -> io::Result<Instant> {
+        let now = Instant::now();
+        if now >= self.next_send {
+            self.socket.send_to(&self.table, LLS_ENDPOINT)?;
+            self.next_send = now + ANNOUNCEMENT_PERIOD;
+        }
+        Ok(self.next_send)
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct RouteSender {
     jobs: mpsc::Sender<Job>,
@@ -112,11 +170,13 @@ pub(crate) struct RouteSender {
 }
 
 impl RouteSender {
-    pub(crate) fn start(session: SocketAddr) -> Result<Self, G2gError> {
-        let socket = UdpSocket::bind(unspecified_address(session, 0)).map_err(io_err)?;
+    pub(crate) fn start(destination: &RouteDestination) -> Result<Self, G2gError> {
+        let session = destination.session;
+        let socket = destination.socket(session).map_err(io_err)?;
+        let announcement = destination.announcement()?;
         let (jobs, received_jobs) = mpsc::channel();
         let (outcome_sender, outcome) = oneshot::channel();
-        let mut pacer = Pacer::new(socket, session);
+        let mut pacer = Pacer::new(socket, session, announcement);
         std::thread::Builder::new()
             .name("g2g-route-sender".into())
             .spawn(move || {
@@ -326,6 +386,7 @@ impl PacedFlow {
 struct Pacer {
     socket: UdpSocket,
     session: SocketAddr,
+    announcement: Option<Announcement>,
     flows: Vec<PacedFlow>,
     waiting_manifests: VecDeque<QueuedManifest>,
     manifest: Option<RouteManifest>,
@@ -335,10 +396,11 @@ struct Pacer {
 }
 
 impl Pacer {
-    fn new(socket: UdpSocket, session: SocketAddr) -> Self {
+    fn new(socket: UdpSocket, session: SocketAddr, announcement: Option<Announcement>) -> Self {
         Self {
             socket,
             session,
+            announcement,
             flows: Vec::new(),
             waiting_manifests: VecDeque::new(),
             manifest: None,
@@ -527,8 +589,14 @@ impl Pacer {
                     next_due = Some(next_due.map_or(due, |earliest| earliest.min(due)));
                 }
             }
+            if next_due.is_none() && self.finishing {
+                return Ok(());
+            }
+            if let Some(announcement) = &mut self.announcement {
+                let due = announcement.send_due()?;
+                next_due = Some(next_due.map_or(due, |earliest| earliest.min(due)));
+            }
             let received = match next_due {
-                None if self.finishing => return Ok(()),
                 Some(due) if self.finishing => {
                     std::thread::sleep(due.saturating_duration_since(Instant::now()));
                     continue;

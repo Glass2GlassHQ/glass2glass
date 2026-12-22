@@ -71,7 +71,7 @@ pub(crate) fn bind_udp_socket(bind: UdpBind<'_>) -> io::Result<Socket> {
     Ok(socket)
 }
 
-#[cfg(any(feature = "rist", feature = "udp-egress"))]
+#[cfg(any(feature = "rist", feature = "udp-egress", feature = "route"))]
 pub(crate) fn set_multicast_ttl(socket: &Socket, destination: IpAddr, ttl: u32) -> io::Result<()> {
     match destination {
         IpAddr::V4(_) => socket.set_multicast_ttl_v4(ttl),

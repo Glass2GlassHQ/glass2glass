@@ -21,6 +21,7 @@ use g2g_core::{
     PushOutcome, VideoCodec,
 };
 
+use crate::atsclls::{service_session, LLS_ENDPOINT};
 use crate::fetch::{byte_frame, MAX_SEGMENT_BYTES};
 use crate::filesink::io_err;
 use crate::fmp4merge::{merge_init_segments, set_fragment_track_ids};
@@ -31,17 +32,18 @@ use crate::numbuffers::{
 };
 use crate::oneport::OnePortSink;
 use crate::route::{RouteFlow, RouteReceiver, MAX_DATAGRAM_LEN};
+use crate::routesettings::DEFAULT_PORT;
 use crate::udpsocket::{bind_udp_socket, comma_list, unspecified_address, MulticastJoin, UdpBind};
-
-// the port GPAC's routeout sends a ROUTE session to when its URL names none
-const DEFAULT_PORT: u16 = 6000;
 
 #[derive(Debug)]
 struct RouteSession {
+    // empty finds the session in an ATSC 3.0 service list table
     address: String,
     port: u16,
     multicast_ifaces: Vec<String>,
     low_latency: bool,
+    // 0 takes the first service listed
+    atsc_service_id: u16,
 }
 
 impl Default for RouteSession {
@@ -51,6 +53,7 @@ impl Default for RouteSession {
             port: DEFAULT_PORT,
             multicast_ifaces: Vec::new(),
             low_latency: false,
+            atsc_service_id: 0,
         }
     }
 }
@@ -82,7 +85,11 @@ fn output_caps() -> Caps {
 }
 
 impl RouteSession {
-    fn endpoint(&self) -> Result<SocketAddr, G2gError> {
+    // the ROUTE session itself, or the address its service list table is sent to
+    fn first_endpoint(&self) -> Result<SocketAddr, G2gError> {
+        if self.address.is_empty() {
+            return Ok(LLS_ENDPOINT);
+        }
         let address: IpAddr = self.address.parse().map_err(|_| {
             g2g_error!(
                 Target::category("routesrc"),
@@ -94,8 +101,23 @@ impl RouteSession {
         Ok(SocketAddr::new(address, self.port))
     }
 
-    fn bind(&self) -> Result<std::net::UdpSocket, G2gError> {
-        let session = self.endpoint()?;
+    async fn tune(&self, socket: std::net::UdpSocket) -> Result<TunedSocket, G2gError> {
+        let first_endpoint = self.first_endpoint()?;
+        if first_endpoint != LLS_ENDPOINT {
+            return TunedSocket::new(socket, first_endpoint);
+        }
+        let service_id = (self.atsc_service_id != 0).then_some(self.atsc_service_id);
+        let tables = TunedSocket::new(socket, first_endpoint)?.socket;
+        let mut datagram = alloc::vec![0; MAX_DATAGRAM_LEN];
+        loop {
+            let length = tables.recv(&mut datagram).await.map_err(io_err)?;
+            if let Some(session) = service_session(&datagram[..length], service_id) {
+                return TunedSocket::new(self.bind(session)?, session);
+            }
+        }
+    }
+
+    fn bind(&self, session: SocketAddr) -> Result<std::net::UdpSocket, G2gError> {
         let group = session.ip().is_multicast().then_some(MulticastJoin {
             group: session.ip(),
             sources: &[],
@@ -125,6 +147,10 @@ impl RouteSession {
                 self.multicast_ifaces = comma_list(value.as_str().ok_or(PropError::Type)?);
             }
             "low-latency" => self.low_latency = value.as_bool().ok_or(PropError::Type)?,
+            "atsc-service-id" => {
+                let id = value.as_uint().ok_or(PropError::Type)?;
+                self.atsc_service_id = u16::try_from(id).map_err(|_| PropError::Value)?;
+            }
             _ => return Err(PropError::Unknown),
         }
         Ok(())
@@ -136,6 +162,7 @@ impl RouteSession {
             "port" => PropValue::Uint(u64::from(self.port)),
             "multicast-iface" => PropValue::Str(self.multicast_ifaces.join(",")),
             "low-latency" => PropValue::Bool(self.low_latency),
+            "atsc-service-id" => PropValue::Uint(u64::from(self.atsc_service_id)),
             _ => return None,
         })
     }
@@ -269,6 +296,20 @@ impl StreamedFlows {
 }
 
 #[derive(Debug)]
+struct TunedSocket {
+    socket: tokio::net::UdpSocket,
+    session: SocketAddr,
+}
+
+impl TunedSocket {
+    fn new(socket: std::net::UdpSocket, session: SocketAddr) -> Result<Self, G2gError> {
+        socket.set_nonblocking(true).map_err(io_err)?;
+        let socket = tokio::net::UdpSocket::from_std(socket).map_err(io_err)?;
+        Ok(Self { socket, session })
+    }
+}
+
+#[derive(Debug)]
 struct Reception {
     socket: tokio::net::UdpSocket,
     receiver: RouteReceiver,
@@ -278,15 +319,14 @@ struct Reception {
 }
 
 impl Reception {
-    fn start(socket: std::net::UdpSocket, session: &RouteSession) -> Result<Self, G2gError> {
-        socket.set_nonblocking(true).map_err(io_err)?;
-        Ok(Self {
-            socket: tokio::net::UdpSocket::from_std(socket).map_err(io_err)?,
-            receiver: RouteReceiver::new(session.endpoint()?),
+    fn start(tuned: TunedSocket, low_latency: bool) -> Self {
+        Self {
+            socket: tuned.socket,
+            receiver: RouteReceiver::new(tuned.session),
             streamed: StreamedFlows::default(),
             datagram: alloc::vec![0; MAX_DATAGRAM_LEN],
-            low_latency: session.low_latency,
-        })
+            low_latency,
+        }
     }
 
     // `select` answers `None` until the S-TSID lists what it looks for
@@ -534,7 +574,7 @@ impl SourceLoop for RouteSrc {
     fn configure_pipeline(&mut self, _absolute_caps: &Caps) -> Result<ConfigureOutcome, G2gError> {
         if self.socket.is_none() {
             // bound before run, so the packets a sender sends in between are queued
-            self.socket = Some(self.session.bind()?);
+            self.socket = Some(self.session.bind(self.session.first_endpoint()?)?);
         }
         Ok(ConfigureOutcome::Accepted)
     }
@@ -546,7 +586,10 @@ impl SourceLoop for RouteSrc {
             }
             let socket = self.socket.take().ok_or(G2gError::NotConfigured)?;
             let playback = Playback {
-                reception: Reception::start(socket, &self.session)?,
+                reception: Reception::start(
+                    self.session.tune(socket).await?,
+                    self.session.low_latency,
+                ),
                 first_file: None,
                 unpacker: Unpacker::WholeFiles,
                 files: self.num_buffers,
@@ -591,7 +634,7 @@ impl SourceLoop for RouteSrc {
 const ADDRESS_PROPERTY: PropertySpec = PropertySpec::new(
     "address",
     PropKind::Str,
-    "multicast group of the ROUTE session, or the local address unicast ROUTE arrives on",
+    "multicast group of the ROUTE session, or the local address unicast ROUTE arrives on (empty = find it through ATSC 3.0 service discovery)",
 );
 const PORT_PROPERTY: PropertySpec =
     PropertySpec::new("port", PropKind::Uint, "UDP port of the ROUTE session")
@@ -602,6 +645,13 @@ const MULTICAST_IFACE_PROPERTY: PropertySpec = PropertySpec::new(
     PropKind::Str,
     "comma-separated network interfaces to join the multicast group on",
 );
+const ATSC_SERVICE_ID_PROPERTY: PropertySpec = PropertySpec::new(
+    "atsc-service-id",
+    PropKind::Uint,
+    "service to find in the ATSC 3.0 service list table when address is empty (0 = the first one)",
+)
+.with_default("0")
+.with_range("0", "65535");
 const LOW_LATENCY_PROPERTY: PropertySpec = PropertySpec::new(
     "low-latency",
     PropKind::Bool,
@@ -617,6 +667,7 @@ static ROUTESRC_PROPS: &[PropertySpec] = &[
     PORT_PROPERTY,
     MULTICAST_IFACE_PROPERTY,
     LOW_LATENCY_PROPERTY,
+    ATSC_SERVICE_ID_PROPERTY,
     PropertySpec::new(
         "representation",
         PropKind::Str,
@@ -712,7 +763,9 @@ impl MultiOutputSource for RouteSrcN {
         if self.tuned.is_some() || self.num_buffers == 0 {
             return Ok(());
         }
-        let mut reception = Reception::start(self.session.bind()?, &self.session)?;
+        let socket = self.session.bind(self.session.first_endpoint()?)?;
+        let mut reception =
+            Reception::start(self.session.tune(socket).await?, self.session.low_latency);
         let init = loop {
             let file = core::future::poll_fn(|cx| {
                 reception.poll_next_file(cx, &|flows| first_of_each(&self.streams, flows))
@@ -809,6 +862,7 @@ static ROUTESRCN_PROPS: &[PropertySpec] = &[
     PORT_PROPERTY,
     MULTICAST_IFACE_PROPERTY,
     LOW_LATENCY_PROPERTY,
+    ATSC_SERVICE_ID_PROPERTY,
     PropertySpec::new(
         "streams",
         PropKind::Str,

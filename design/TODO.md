@@ -292,8 +292,10 @@ libraries installed.
 - Setting a source's or a demuxer's property by name while the graph runs
   (`GraphMutator::set_property` refuses both), which `dashsrc visible-region`
   and `qtdemux tile-drop` need.
-- ROUTE: ATSC 3.0 service discovery (the SLT on 224.0.23.60), DVB-MABR (FLUTE
-  with an FDT), and FEC repair packets.
+- ROUTE: DVB-MABR (FLUTE with an FDT), and FEC repair packets.
+- `dashsink atsc-service-id`: the other low level signalling tables a receiver
+  expects (SystemTime), and the service attributes a broadcaster sets (channel
+  numbers, global service id, category).
 - `routesrc` with a video and an audio pad plays the first representation of each:
   choose one by ID, and follow an init segment that changes mid-session.
 - `hlsmultivariantsink` `VIDEO-RANGE=HLG` for a backward compatible HLG stream,

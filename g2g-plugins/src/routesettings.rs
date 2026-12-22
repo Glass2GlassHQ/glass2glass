@@ -1,0 +1,171 @@
+// Copyright (C) 2026 Aaron Boxer <boxerab@protonmail.com>
+//
+// SPDX-License-Identifier: MPL-2.0
+
+use core::net::{IpAddr, SocketAddr};
+
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use g2g_core::log::Target;
+use g2g_core::{g2g_error, G2gError, PropError, PropKind, PropValue, PropertySpec};
+
+use crate::atsclls::{AtscService, MAX_SHORT_SERVICE_NAME_LEN};
+use crate::routesender::RouteDestination;
+use crate::udpsocket::comma_list;
+
+// the port GPAC's routeout sends a ROUTE session to when its URL names none
+pub(crate) const DEFAULT_PORT: u16 = 6000;
+// the ATSC broadcast stream id of GPAC's routeout
+const DEFAULT_BROADCAST_STREAM_ID: u16 = 800;
+
+// `dashsink`'s route-* and atsc-* properties
+#[derive(Debug)]
+pub(crate) struct RouteSettings {
+    // empty sends no ROUTE session
+    address: String,
+    port: u16,
+    pub(crate) low_latency: bool,
+    multicast_ttl: u8,
+    multicast_ifaces: Vec<String>,
+    // 0 announces no service
+    atsc_service_id: u16,
+    atsc_service_name: String,
+    atsc_broadcast_stream_id: u16,
+}
+
+impl Default for RouteSettings {
+    fn default() -> Self {
+        Self {
+            address: String::new(),
+            port: DEFAULT_PORT,
+            low_latency: false,
+            multicast_ttl: 1,
+            multicast_ifaces: Vec::new(),
+            atsc_service_id: 0,
+            atsc_service_name: String::from("g2g"),
+            atsc_broadcast_stream_id: DEFAULT_BROADCAST_STREAM_ID,
+        }
+    }
+}
+
+fn narrow<T: TryFrom<u64>>(value: &PropValue) -> Result<T, PropError> {
+    T::try_from(value.as_uint().ok_or(PropError::Type)?).map_err(|_| PropError::Value)
+}
+
+fn text(value: &PropValue) -> Result<&str, PropError> {
+    value.as_str().ok_or(PropError::Type)
+}
+
+impl RouteSettings {
+    pub(crate) fn enabled(&self) -> bool {
+        !self.address.is_empty()
+    }
+
+    pub(crate) fn destination(&self) -> Result<RouteDestination, G2gError> {
+        let address: IpAddr = self.address.parse().map_err(|_| {
+            g2g_error!(
+                Target::category("dashsink"),
+                "route-address {:?} is not an IP address",
+                self.address
+            );
+            G2gError::CapsMismatch
+        })?;
+        Ok(RouteDestination {
+            session: SocketAddr::new(address, self.port),
+            multicast_ttl: self.multicast_ttl,
+            multicast_ifaces: self.multicast_ifaces.clone(),
+            service: (self.atsc_service_id != 0).then(|| AtscService {
+                id: self.atsc_service_id,
+                short_name: self.atsc_service_name.clone(),
+                broadcast_stream_id: self.atsc_broadcast_stream_id,
+            }),
+        })
+    }
+
+    pub(crate) fn set_property(&mut self, name: &str, value: &PropValue) -> Result<(), PropError> {
+        match name {
+            "route-address" => self.address = text(value)?.into(),
+            "route-port" => self.port = narrow(value)?,
+            "route-low-latency" => self.low_latency = value.as_bool().ok_or(PropError::Type)?,
+            "route-ttl-mc" => self.multicast_ttl = narrow(value)?,
+            "route-multicast-iface" => self.multicast_ifaces = comma_list(text(value)?),
+            "atsc-service-id" => self.atsc_service_id = narrow(value)?,
+            "atsc-service-name" => {
+                let name = text(value)?;
+                if name.chars().count() > MAX_SHORT_SERVICE_NAME_LEN {
+                    return Err(PropError::Value);
+                }
+                self.atsc_service_name = name.into();
+            }
+            "atsc-bsid" => self.atsc_broadcast_stream_id = narrow(value)?,
+            _ => return Err(PropError::Unknown),
+        }
+        Ok(())
+    }
+
+    pub(crate) fn get_property(&self, name: &str) -> Option<PropValue> {
+        Some(match name {
+            "route-address" => PropValue::Str(self.address.clone()),
+            "route-port" => PropValue::Uint(u64::from(self.port)),
+            "route-low-latency" => PropValue::Bool(self.low_latency),
+            "route-ttl-mc" => PropValue::Uint(u64::from(self.multicast_ttl)),
+            "route-multicast-iface" => PropValue::Str(self.multicast_ifaces.join(",")),
+            "atsc-service-id" => PropValue::Uint(u64::from(self.atsc_service_id)),
+            "atsc-service-name" => PropValue::Str(self.atsc_service_name.clone()),
+            "atsc-bsid" => PropValue::Uint(u64::from(self.atsc_broadcast_stream_id)),
+            _ => return None,
+        })
+    }
+}
+
+pub(crate) const ADDRESS_PROPERTY: PropertySpec = PropertySpec::new(
+    "route-address",
+    PropKind::Str,
+    "also send the MPD and segments as a ROUTE (ATSC 3.0) session to this multicast group or unicast address (empty = no ROUTE)",
+);
+pub(crate) const PORT_PROPERTY: PropertySpec = PropertySpec::new(
+    "route-port",
+    PropKind::Uint,
+    "UDP port of the ROUTE session",
+)
+.with_default("6000")
+.with_range("1", "65535");
+pub(crate) const LOW_LATENCY_PROPERTY: PropertySpec = PropertySpec::new(
+    "route-low-latency",
+    PropKind::Bool,
+    "send each fragment of a segment over ROUTE as it is muxed, before the segment is complete",
+)
+.with_default("false");
+pub(crate) const TTL_PROPERTY: PropertySpec = PropertySpec::new(
+    "route-ttl-mc",
+    PropKind::Uint,
+    "time to live of the ROUTE session's multicast packets (0 = this host only)",
+)
+.with_default("1")
+.with_range("0", "255");
+pub(crate) const MULTICAST_IFACE_PROPERTY: PropertySpec = PropertySpec::new(
+    "route-multicast-iface",
+    PropKind::Str,
+    "network interface the ROUTE session's multicast packets leave from (empty = the system picks)",
+);
+pub(crate) const ATSC_SERVICE_ID_PROPERTY: PropertySpec = PropertySpec::new(
+    "atsc-service-id",
+    PropKind::Uint,
+    "announce the ROUTE session as this ATSC 3.0 service in a service list table on 224.0.23.60:4937 (0 = not announced)",
+)
+.with_default("0")
+.with_range("0", "65535");
+pub(crate) const ATSC_SERVICE_NAME_PROPERTY: PropertySpec = PropertySpec::new(
+    "atsc-service-name",
+    PropKind::Str,
+    "short name of the announced ATSC 3.0 service, up to 7 characters",
+)
+.with_default("g2g");
+pub(crate) const ATSC_BSID_PROPERTY: PropertySpec = PropertySpec::new(
+    "atsc-bsid",
+    PropKind::Uint,
+    "broadcast stream id in the ATSC 3.0 service list table",
+)
+.with_default("800")
+.with_range("0", "65535");
