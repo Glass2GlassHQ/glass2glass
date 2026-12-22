@@ -491,6 +491,28 @@ pub(crate) fn clean_aperture_meta(_clean_aperture: Option<CropRectangle>) -> Fra
 }
 
 impl TrackHeader {
+    pub(crate) fn image_item(
+        item_id: u32,
+        kind: TrackKind,
+        orientation: Orientation,
+        clean_aperture: Option<CropRectangle>,
+    ) -> Self {
+        Self {
+            track_id: item_id,
+            timescale: 1,
+            kind,
+            cenc: None,
+            tags: track_tags(&[], None, Some(orientation)),
+            media_start: 0,
+            media_stop: None,
+            edit_gaps: Vec::new(),
+            replayed_edits: Vec::new(),
+            trex_defaults: SampleDefaults::default(),
+            clean_aperture,
+            composition_shift: 0,
+        }
+    }
+
     // gst's qtdemux moves a track's segment by the shift its samples take, so A/V stay in sync
     pub(crate) fn follow_composition_shift(&mut self, shift: u64) {
         let added = shift as i64 - self.composition_shift as i64;
@@ -1070,10 +1092,14 @@ pub(crate) const VISUAL_SAMPLE_ENTRY_CHILDREN_AT: usize = 78;
 // the first sample entry's `clap` against the entry's own size, None for no box or one that cuts nothing
 // pasp holds hSpacing then vSpacing, a pixel's relative width and height
 fn pixel_aspect(entry: &[u8]) -> PixelAspect {
-    let spacing = entry
+    entry
         .get(VISUAL_SAMPLE_ENTRY_CHILDREN_AT..)
         .and_then(|children| find_entry_child(children, b"pasp"))
-        .and_then(|pasp| Some((be32(pasp, 0).ok()?, be32(pasp, 4).ok()?)));
+        .map_or(PixelAspect::Any, pasp_pixel_aspect)
+}
+
+pub(crate) fn pasp_pixel_aspect(pasp: &[u8]) -> PixelAspect {
+    let spacing = be32(pasp, 0).ok().zip(be32(pasp, 4).ok());
     spacing
         .and_then(|(horizontal, vertical)| AspectRatio::new(horizontal, vertical))
         .map_or(PixelAspect::Any, PixelAspect::Exact)
@@ -1087,20 +1113,28 @@ fn first_entry_pixel_aspect(entries: &[u8]) -> PixelAspect {
 
 // UNKNOWN for an entry that is not AV2, whose samples have no colour description of their own
 fn av2_colorimetry(entries: &[u8]) -> Colorimetry {
-    let nclx = find_box(entries, b"av02")
+    find_box(entries, b"av02")
         .and_then(|av02| av02.get(VISUAL_SAMPLE_ENTRY_CHILDREN_AT..))
         .and_then(|children| {
             boxes(children).find_map(|(kind, colr)| {
-                (kind == b"colr")
-                    .then(|| colr.strip_prefix(b"nclx"))
-                    .flatten()
+                (kind == b"colr").then(|| nclx_colorimetry(colr)).flatten()
             })
-        });
-    let Some([0, primaries, 0, transfer, 0, matrix, range, ..]) = nclx else {
-        return Colorimetry::UNKNOWN;
+        })
+        .unwrap_or(Colorimetry::UNKNOWN)
+}
+
+// None for a colr that carries an ICC profile instead of nclx code points
+pub(crate) fn nclx_colorimetry(colr: &[u8]) -> Option<Colorimetry> {
+    let [0, primaries, 0, transfer, 0, matrix, range, ..] = colr.strip_prefix(b"nclx")? else {
+        return None;
     };
     const FULL_RANGE_FLAG: u8 = 0x80;
-    Colorimetry::from_cicp(*primaries, *transfer, *matrix, range & FULL_RANGE_FLAG != 0)
+    Some(Colorimetry::from_cicp(
+        *primaries,
+        *transfer,
+        *matrix,
+        range & FULL_RANGE_FLAG != 0,
+    ))
 }
 
 fn clean_aperture(entries: &[u8]) -> Option<CropRectangle> {
@@ -1125,7 +1159,11 @@ fn clean_aperture(entries: &[u8]) -> Option<CropRectangle> {
 }
 
 // clap holds numerator and denominator pairs: aperture width, aperture height, horizontal and vertical centre offset
-fn clap_rectangle(clap: &[u8], width: u32, height: u32) -> Result<Option<CropRectangle>, G2gError> {
+pub(crate) fn clap_rectangle(
+    clap: &[u8],
+    width: u32,
+    height: u32,
+) -> Result<Option<CropRectangle>, G2gError> {
     let field = |index: usize| be32(clap, index * 4).map(|value| value as i32);
     let fraction =
         |index: usize| -> Result<(i32, i32), G2gError> { Ok((field(index)?, field(index + 1)?)) };

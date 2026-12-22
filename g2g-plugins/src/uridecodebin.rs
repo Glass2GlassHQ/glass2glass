@@ -2676,10 +2676,8 @@ pub fn mp4_primary_stream(location: &str, caps: &Caps) -> Option<ContainerStream
     }
     let Some(moov) = read_mp4_top_level_box(location, b"moov") else {
         // HEIF and AVIF keep their pictures as items in a top-level `meta`, with no track
-        return read_mp4_top_level_box(location, b"meta").map(|_| ContainerStreams {
-            streams: Vec::new(),
-            unsupported: alloc::vec![String::from("HEIF image items")],
-        });
+        return read_mp4_top_level_box(location, b"meta")
+            .map(|meta| heif_primary_stream(location, &meta));
     };
     let mut infos = crate::mp4demuxn::decodable_streams(&moov);
     let mut unsupported = crate::mp4demuxn::unsupported_sample_entries(&moov);
@@ -2733,6 +2731,39 @@ pub fn mp4_primary_stream(location: &str, caps: &Caps) -> Option<ContainerStream
         streams,
         unsupported,
     })
+}
+
+#[cfg(feature = "std")]
+fn heif_primary_stream(location: &str, meta: &[u8]) -> ContainerStreams {
+    let stream = crate::heif::primary_image(meta).ok().and_then(|image| {
+        let caps = crate::mp4demuxn::real_caps(&image.track.kind);
+        let Caps::CompressedVideo { codec, .. } = caps else {
+            return None;
+        };
+        Some(PrimaryStream {
+            demux: "qtdemux",
+            props: pinned_stream_selection(
+                &crate::mp4demux::mp4_video_stream_str(codec)?,
+                "track-id",
+                image.track.track_id.into(),
+            ),
+            caps,
+            has_clean_aperture: crops_clean_aperture(
+                location,
+                image.track.clean_aperture.is_some(),
+            ),
+        })
+    });
+    match stream {
+        Some(stream) => ContainerStreams {
+            streams: alloc::vec![stream],
+            unsupported: Vec::new(),
+        },
+        None => ContainerStreams {
+            streams: Vec::new(),
+            unsupported: alloc::vec![String::from("HEIF image items")],
+        },
+    }
 }
 
 /// Bare-`decodebin` primary-stream hook for Matroska: the mkv sibling of

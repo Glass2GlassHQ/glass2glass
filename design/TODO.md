@@ -338,6 +338,7 @@ libraries installed.
   AC-4 and E-AC-3 in MPEG-TS.
 - **MXF essences:** DV-DIF pictures, A-law sound, and uncompressed pictures
   (the generic container's mapping and Avid's RGBA OP-Atom) in `mxfdemux`.
+- **HEIF / AVIF:** a muxer for single images, and reading `grid` items.
 
 ## Codecs
 

@@ -1216,6 +1216,9 @@ impl Mp4DemuxN {
         &mut self,
         out: &mut dyn MultiOutputSink,
     ) -> Result<(), G2gError> {
+        if find_box(&self.buf, b"moov").is_none() {
+            return self.emit_primary_image(out).await;
+        }
         let tracks = parse_all_tracks(&self.buf)?;
         self.resolve_ports(&tracks)?;
         if self.bus.is_some() {
@@ -1253,6 +1256,19 @@ impl Mp4DemuxN {
             .collect::<Vec<_>>();
         self.emit_samples(&forwarded, &framerates, samples, out)
             .await
+    }
+
+    // a HEIF or AVIF file keeps its picture as an item of a top-level meta and has no moov
+    async fn emit_primary_image(&mut self, out: &mut dyn MultiOutputSink) -> Result<(), G2gError> {
+        let image = crate::heif::primary_image(&self.buf)?;
+        let sample = image.sample(&self.buf)?;
+        let tracks = [image.track];
+        self.resolve_ports(&tracks)?;
+        if self.bus.is_some() {
+            self.post_metadata(&tracks);
+        }
+        let samples = alloc::vec![(tracks[0].track_id, sample)];
+        self.emit_samples(&tracks, &[None], samples, out).await
     }
 
     /// The tracks some port forwards, the only ones worth de-framing.
@@ -1566,7 +1582,8 @@ fn leading_mdat_end(buf: &[u8]) -> Option<usize> {
         let size = crate::mp4box::next_box_len(rest).ok().flatten()?;
         match rest.get(4..8)? {
             b"mdat" => return off.checked_add(size),
-            b"moov" | b"moof" => return None,
+            // HEIF image items index the mdat after a top-level meta
+            b"moov" | b"moof" | b"meta" => return None,
             _ => off = off.checked_add(size)?,
         }
     }

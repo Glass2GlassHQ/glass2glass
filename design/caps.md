@@ -937,7 +937,7 @@ default port. The probes also read content the stream type leaves ambiguous:
 the first TS PES payload (DTS in a bare private
 PES), the first PS video payload (AVS), a WAV `fmt ` chunk's format tag, an
 undoable Matroska `ContentEncoding`, an encrypted or unframable-AAC MP4 track, a
-compressed `cmov` or a track-less HEIF file. An `unsupported_codec_primary_stream`
+compressed `cmov` or a HEIF file whose primary item `qtdemux` cannot read. An `unsupported_codec_primary_stream`
 hook runs first and names content `typefind::unsupported_codec` recognizes but
 nothing decodes (JPEG-LS, MxPEG, a raw AVS stream) whatever caps the extension
 gave it. Separately, when the element after the `decodebin` takes only raw video

@@ -1473,6 +1473,23 @@ started. Millisecond timestamps make the times in the first such block wrong by 
 a millisecond per picture. It holds one-unit blocks until the same picture, so
 both layouts get the same rising decode times and no timestamp moves.
 
+### HEIF and AVIF image items
+
+A HEIF or AVIF file (ISO/IEC 23008-12) has a top-level `meta` and no `moov`.
+`qtdemux` emits its primary item as one keyframe at time zero, with `track-id`
+set to the item ID, as GPAC's `mp4dmx` and ffmpeg's mov demuxer read items. Only
+`hvc1` and `av01` items are read. Their `iloc` entry can be version 0, 1 or 2,
+with construction method 0 (file offsets) or 1 (`idat`). The `hvcC` parameter sets
+lead the Annex-B picture. The caps take their size from `ispe`, colour from an
+`nclx` `colr`, and pixel aspect from `pasp`. `irot` and `imir` become an
+`image-orientation` stream tag, and `clap` becomes the crop rectangle. The parse
+fails for any other item type, such as `grid`, for a protected item, for
+construction method 2, and for an essential property outside that list and
+`pixi`, as the standard requires.
+
+The `decodebin` hook reads the same `meta`, so a bare `filesrc ! decodebin`
+plugs `qtdemux stream=h265` or `stream=av1` for the item.
+
 ## Channel count negotiation and audioconvert
 
 An audio decoder fixates its output caps even when a demuxer only knows the

@@ -1904,6 +1904,8 @@ pub mod dashsink;
 mod fmp4;
 #[cfg(feature = "std")]
 pub mod fmp4demux;
+#[cfg(feature = "std")]
+mod heif;
 // Progressive / whole-file MP4 demuxer (M479): the single-output, buffer-to-Eos
 // sibling of fmp4demux, for a bare `filesrc location=X.mp4 ! decodebin`.
 #[cfg(feature = "std")]
