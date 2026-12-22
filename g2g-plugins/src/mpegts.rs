@@ -75,6 +75,9 @@ pub(crate) const DESC_TAG_EAC3: u8 = 0x7A;
 const DESC_TAG_EXTENSION: u8 = 0x7F;
 const DESC_EXT_TAG_OPUS: u8 = 0x80;
 const DESC_EXT_TAG_AC4: u8 = 0x15;
+// Dolby's DOVI_video_stream_descriptor
+const DESC_TAG_DOLBY_VISION: u8 = 0xB0;
+const DOLBY_VISION_REGISTRATION_ID: &[u8; 4] = b"DOVI";
 const OPUS_REGISTRATION_ID: &[u8; 4] = b"Opus";
 /// DVB `service_descriptor` tag: service_type, then the length-prefixed provider
 /// and service name.
@@ -230,6 +233,7 @@ const SAMPLE_AES_CARRIAGES: [SampleAesCarriage; 4] = [
     },
 ];
 const DESC_TAG_PRIVATE_DATA_INDICATOR: u8 = 0x0F;
+const VIDEO_STREAM_IDS: core::ops::RangeInclusive<u8> = 0xE0..=0xEF;
 const AUDIO_SETUP_REGISTRATION_ID: &[u8; 4] = b"apad";
 // audio_type, priming, version and setup_data_length ahead of the setup_data
 const AUDIO_SETUP_HEADER_LEN: usize = 8;
@@ -1571,11 +1575,13 @@ impl TsDemuxer {
                 && !id3
                 && metadata_format.is_none_or(|format| format == KLVA_REGISTRATION_ID))
                 || private.is_some_and(|d| has_registration(d, &[KLVA_REGISTRATION_ID]));
-            // DVB E-AC-3 goes on under the ATSC type, so a reader has one type to match
+            // DVB E-AC-3 and incompatible Dolby Vision go on under the codec's own type, so a reader has one type to match
             let stream_type = if private
                 .is_some_and(|d| has_dolby_descriptor(d, DESC_TAG_EAC3, EAC3_REGISTRATION_ID))
             {
                 STREAM_TYPE_EAC3
+            } else if private.is_some_and(carries_dolby_vision_hevc) {
+                STREAM_TYPE_H265
             } else {
                 stream_type
             };
@@ -2199,6 +2205,27 @@ fn has_dolby_descriptor(mut desc: &[u8], dvb_tag: u8, registration: &[u8; 4]) ->
     false
 }
 
+// Dolby puts H.265 with no backward-compatible base layer in a private PES, so other decoders skip it
+fn carries_dolby_vision_hevc(mut desc: &[u8]) -> bool {
+    const HEVC_PROFILES: core::ops::RangeInclusive<u8> = 4..=8;
+    if !has_registration(desc, &[DOLBY_VISION_REGISTRATION_ID]) {
+        return false;
+    }
+    while let [tag, len, rest @ ..] = desc {
+        let Some((body, following)) = rest.split_at_checked(usize::from(*len)) else {
+            return false;
+        };
+        if let (DESC_TAG_DOLBY_VISION, [_, _, profile_and_level, level_and_flags, ..]) =
+            (*tag, body)
+        {
+            let base_layer_present = level_and_flags & 1 == 1;
+            return base_layer_present && HEVC_PROFILES.contains(&(profile_and_level >> 1));
+        }
+        desc = following;
+    }
+    false
+}
+
 fn has_ac4_descriptor(mut desc: &[u8]) -> bool {
     if has_registration(desc, &[AC4_REGISTRATION_ID]) {
         return true;
@@ -2776,7 +2803,7 @@ impl TsMuxer {
                 *audio_n += 1;
                 id
             } else {
-                let id = 0xE0 + *video_n;
+                let id = VIDEO_STREAM_IDS.start() + *video_n;
                 *video_n += 1;
                 id
             };
@@ -2978,6 +3005,28 @@ impl TsMuxer {
         ]);
         descriptor.extend_from_slice(AV1_REGISTRATION_ID_GSTREAMER);
         self.set_private_identity(index, &descriptor);
+    }
+
+    #[cfg(feature = "std")]
+    pub(crate) fn set_stream_dolby_vision(
+        &mut self,
+        index: usize,
+        config: &crate::dolbyvision::DolbyVisionConfig,
+    ) {
+        let stream = &mut self.streams[index];
+        let mut descriptors = Vec::new();
+        if stream.stream_type == STREAM_TYPE_PRIVATE_PES {
+            descriptors.extend(registration_descriptor(AV1_REGISTRATION_ID_GSTREAMER));
+        } else if !config.has_compatible_base_layer() {
+            stream.stream_type = STREAM_TYPE_PRIVATE_PES;
+        }
+        if stream.stream_type == STREAM_TYPE_PRIVATE_PES {
+            descriptors.extend(registration_descriptor(DOLBY_VISION_REGISTRATION_ID));
+        }
+        let fields = config.stream_descriptor_fields();
+        descriptors.extend([DESC_TAG_DOLBY_VISION, fields.len() as u8]);
+        descriptors.extend(fields);
+        stream.replace_identity(&descriptors);
     }
 
     // gst reads the DVB AC-4_descriptor, ffmpeg and GPAC the registration
@@ -3641,7 +3690,7 @@ impl TsMuxer {
             let video = self
                 .streams
                 .iter()
-                .any(|s| s.program == idx && mux_stream_type_is_video(s.stream_type));
+                .any(|s| s.program == idx && VIDEO_STREAM_IDS.contains(&s.stream_id));
             body.extend_from_slice(&[
                 (p.number >> 8) as u8,
                 p.number as u8,

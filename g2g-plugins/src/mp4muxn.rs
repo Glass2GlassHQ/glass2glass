@@ -77,7 +77,7 @@ use crate::cenc::{sinf_box, CencDefaults, SampleEncryption};
 use crate::compositiondelay::{CompositionDelay, OpeningFrames, StreamReorder};
 #[cfg(feature = "speke")]
 use crate::dolbyvision::keyframe_colorimetry;
-use crate::dolbyvision::{DolbyVisionConfig, DolbyVisionSignalling};
+use crate::dolbyvision::{DolbyVisionConfig, DolbyVisionSignalling, PROFILE_OF_ANOTHER_CODEC};
 use crate::flacparse::{
     native_header_from_streaminfo, parse_frame_header, parse_streaminfo, streaminfo_body,
 };
@@ -723,7 +723,7 @@ struct PendingFragment {
     key_index: usize,
 }
 
-fn frame_period_ns(framerate: &Rate) -> u64 {
+pub(crate) fn frame_period_ns(framerate: &Rate) -> u64 {
     match framerate {
         Rate::Fixed(q16) => framerate_q16_period_ns(*q16).unwrap_or(DEFAULT_VIDEO_DURATION_NS),
         _ => DEFAULT_VIDEO_DURATION_NS,
@@ -2472,12 +2472,7 @@ macro_rules! mp4mux_props {
                 "key server: where crypto period 0 starts, stream (the first sample) or unix-epoch (1970, so an encoder restarted within a period requests the same key again)",
             )
             .with_default("stream"),
-            PropertySpec::new(
-                "dolby-vision-profile",
-                PropKind::Str,
-                "Dolby Vision signalling, as MP4Box's dvp: auto (when the keyframe carries an RPU), none, or a profile and base-layer compatibility id (5, 8.1, 8.2, 8.4, 10.0, 10.1, 10.2, 10.4)",
-            )
-            .with_default("auto"),
+            DolbyVisionSignalling::SPEC,
             LIVE_MUX_LATENCY_PROPERTY,
             TagsProperty::SPEC,
             $(
@@ -2567,7 +2562,7 @@ impl MultiInputElement for Mp4MuxN {
                 return Err(refused_input_because(
                     short_type_name::<Self>(),
                     absolute_caps,
-                    "dolby-vision-profile names a profile defined for another codec",
+                    PROFILE_OF_ANOTHER_CODEC,
                 ));
             }
         }
@@ -2726,9 +2721,7 @@ impl MultiInputElement for Mp4MuxN {
             }
             "tags" => self.tags.set(value.as_str().ok_or(PropError::Type)?),
             "dolby-vision-profile" => {
-                self.dolby_vision =
-                    DolbyVisionSignalling::parse(value.as_str().ok_or(PropError::Type)?)
-                        .ok_or(PropError::Value)?;
+                self.dolby_vision = DolbyVisionSignalling::from_property(&value)?;
                 Ok(())
             }
             #[cfg(feature = "mp4-cenc")]

@@ -37,7 +37,7 @@
 //! Opus (an in-band `OpusHead` verbatim, else a synthesised one, plus the
 //! `CodecDelay` / `SeekPreRoll` its mapping needs), Vorbis (the in-band
 //! identification, comment and setup headers Xiph-laced), FLAC (the in-band
-//! `fLaC` header), MP2, MP3, AC-3, PCM (`A_PCM/*` with its `BitDepth`), or
+//! `fLaC` header), MP2, MP3, AC-3, E-AC-3, PCM (`A_PCM/*` with its `BitDepth`), or
 //! A-law, mu-law, IMA ADPCM and RIFF-tagged audio (`A_MS/ACM` behind a WAVEFORMATEX), so VP9 + Opus
 //! muxes a WebM. A `Caps::Text{Utf8}` pad adds a subtitle track: one cue per frame,
 //! written as a `BlockGroup` whose `BlockDuration` is the cue's display window, in
@@ -65,6 +65,7 @@ use g2g_core::{
 };
 
 use crate::aacparse::{is_leading_aac_config, muxer_access_unit};
+use crate::dolbyvision::{DolbyVisionConfig, DolbyVisionSignalling, PROFILE_OF_ANOTHER_CODEC};
 use crate::dvbsub::DEFAULT_PAGE_ID;
 use crate::fmp4mux::{avcc_record, hvcc_record, video_sample, VideoGeometry};
 use crate::livemux::{wall_clock_ns, LiveMuxDeadline, LIVE_MUX_LATENCY_PROPERTY};
@@ -73,6 +74,7 @@ use crate::matroska::{
     subpicture_config, subpicture_mkv_codec, subtitle_format_from_str, subtitle_format_str,
     text_codec_private, xiph_codec_private, MatroskaMuxer, MkvCodec, MkvTrackConfig, MkvTrackSpec,
 };
+use crate::mp4muxn::frame_period_ns;
 use crate::mux::{
     aac_track_init, audio_header_config, audio_layout_changed, audio_track_params,
     every_track_header_ready, is_audio_config_packet, keyframe_codec_config, opus_head_track_init,
@@ -112,6 +114,7 @@ pub(crate) struct MkvMuxSettings {
     /// `S_DVBSUB` track's `CodecPrivate` names when the stream carries no page-id
     /// config blob of its own.
     pub(crate) dvbsub_page_id: u16,
+    pub(crate) dolby_vision: DolbyVisionSignalling,
 }
 
 impl Default for MkvMuxSettings {
@@ -121,6 +124,7 @@ impl Default for MkvMuxSettings {
             seekable: false,
             subtitle_format: TextFormat::Utf8,
             dvbsub_page_id: DEFAULT_PAGE_ID,
+            dolby_vision: DolbyVisionSignalling::default(),
         }
     }
 }
@@ -150,6 +154,7 @@ pub(crate) const MKV_MUX_PROPS: &[PropertySpec] = &[
         "composition and ancillary page an S_DVBSUB track declares when the stream carries no page-id config",
     )
     .with_default("1"),
+    DolbyVisionSignalling::SPEC,
     TagsProperty::SPEC,
     LIVE_MUX_LATENCY_PROPERTY,
 ];
@@ -181,6 +186,9 @@ impl MkvMuxSettings {
                 self.dvbsub_page_id = u16::try_from(value.as_uint().ok_or(PropError::Type)?)
                     .map_err(|_| PropError::Value)?;
             }
+            "dolby-vision-profile" => {
+                self.dolby_vision = DolbyVisionSignalling::from_property(&value)?;
+            }
             _ => return Err(PropError::Unknown),
         }
         Ok(())
@@ -196,6 +204,7 @@ impl MkvMuxSettings {
                     .into(),
             )),
             "dvbsub-page-id" => Some(PropValue::Uint(self.dvbsub_page_id as u64)),
+            "dolby-vision-profile" => Some(PropValue::Str(self.dolby_vision.name())),
             _ => None,
         }
     }
@@ -290,6 +299,9 @@ pub struct MkvMuxN {
     inits: Vec<Option<TrackInit>>,
     /// Per-pad video caps geometry, recorded at configure.
     geometry: Vec<VideoGeometry>,
+    frame_ns: Vec<u64>,
+    // per input, from the video keyframe its CodecPrivate came from
+    dolby_vision: Vec<Option<DolbyVisionConfig>>,
     agg: InputAggregator<Frame>,
     deadline: LiveMuxDeadline,
     /// Built lazily once every track has its init (the Tracks element needs all).
@@ -322,6 +334,8 @@ impl MkvMuxN {
             kinds: alloc::vec![None; inputs],
             inits: alloc::vec![None; inputs],
             geometry: alloc::vec![VideoGeometry::default(); inputs],
+            frame_ns: alloc::vec![0; inputs],
+            dolby_vision: alloc::vec![None; inputs],
             agg: InputAggregator::new(inputs),
             deadline: LiveMuxDeadline::default(),
             mux: None,
@@ -530,6 +544,12 @@ impl MkvMuxN {
                     | VideoCodec::Mpeg2
                     | VideoCodec::Mpeg4Part2 => {
                         if let Some(param_sets) = keyframe_codec_config(codec, au) {
+                            self.dolby_vision[input] = self.settings.dolby_vision.stream_config(
+                                codec,
+                                au,
+                                &geometry,
+                                self.frame_ns[input],
+                            );
                             self.inits[input] = Some(TrackInit::Video {
                                 codec,
                                 geometry,
@@ -1027,8 +1047,18 @@ impl MultiInputElement for MkvMuxN {
                 ));
             }
         }
+        if let PadKind::Video(codec) = kind {
+            if !self.settings.dolby_vision.fits(codec) {
+                return Err(refused_input_because(
+                    short_type_name::<Self>(),
+                    absolute_caps,
+                    PROFILE_OF_ANOTHER_CODEC,
+                ));
+            }
+        }
         if let Some(geometry) = geometry {
             self.geometry[input] = geometry;
+            self.frame_ns[input] = frame_period_ns(&absolute_caps.framerate());
         }
         // A text track's `TrackEntry` needs nothing from the stream, so it is
         // ready now: the first cue can be many seconds in, and the Tracks element
@@ -1225,6 +1255,9 @@ impl MultiInputElement for MkvMuxN {
                     }
                 }
                 for input in 0..self.inputs {
+                    if let Some(config) = &self.dolby_vision[input] {
+                        mux = mux.with_dolby_vision(self.track_index(input), config);
+                    }
                     if matches!(self.inits[input], Some(TrackInit::Audio(_))) {
                         let delay_ns = self.priming.priming_ns(input);
                         mux = mux.with_codec_delay(self.track_index(input), delay_ns);

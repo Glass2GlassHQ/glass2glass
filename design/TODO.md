@@ -360,9 +360,8 @@ libraries installed.
   `metx` tracks and `cstb` start times in MP4, and AVC-Intra fourccs in MOV.
 - **AC-4:** a parser that types an `.ac4` file and reads channels, rate and frame
   duration from the TOC, and `ac-4` tracks with a `dac4` in MP4.
-- **Dolby Vision:** the `dvcC` / `dvvC` BlockAdditionMapping in `matroskamux`
-  and `mkvdemux` and the DOVI descriptor in MPEG-TS, dual-layer profiles 4 and
-  7 (an enhancement layer in its own track, linked by `vdep`), H.264 profile 9
+- **Dolby Vision:** dual-layer profiles 4 and 7 (an enhancement layer in its own
+  track, linked by `vdep`, or on its own MPEG-TS PID), H.264 profile 9
   (`dva1` / `dvav`), compatibility id 6 from the VUI chroma siting, and the
   CMAF Dolby Vision brands (`dv58`, `chd1`, `clg1`).
 - **`h264parse` pts for fields with POC type 2:** each counts a whole frame period.

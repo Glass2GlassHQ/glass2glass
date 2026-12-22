@@ -1002,7 +1002,7 @@ omitted. Every sample entry of the track carries the first frame's aperture.
 Fragmented output waits for each raw video input's first frame or end of stream
 before writing the `moov`.
 
-### MP4 Dolby Vision
+### Dolby Vision
 
 `mp4mux` derives a single-layer Dolby Vision configuration from each H.265 and
 AV1 track's first keyframe, as GPAC's NAL reframer does. An H.265 RPU is NAL
@@ -1024,6 +1024,15 @@ base layer, so its entry is `dvh1` / `dvhe` / `dav1` in place of `hvc1` /
 The MP4 readers take `dvh1`, `dvhe` and `dav1` as H.265 and AV1. The RPUs stay
 in the samples, so a remux derives the same record again, which
 `m2814_dolby_vision_mp4` checks against GPAC's files byte for byte.
+
+`matroskamux` and `mpegtsmux` take `dolby-vision-profile` too and derive the same
+record. Matroska has it in a `BlockAdditionMapping` typed `dvcC`, `dvvC` or `dvwC`,
+as ffmpeg writes it. MPEG-TS has the first five bytes in Dolby's
+`DOVI_video_stream_descriptor` (tag 0xB0), as GPAC writes it. H.265 with no
+compatible base layer goes out as a private PES (0x06) with a `DOVI`
+registration, so a decoder without Dolby Vision skips it, and `TsDemuxer` lists
+such a stream as H.265. The demuxers read no profile, because the muxers derive it
+from the RPUs (`m2952_dolby_vision_mkv_ts`).
 
 ### Spherical video tags
 

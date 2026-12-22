@@ -7,8 +7,8 @@ use alloc::vec::Vec;
 
 use g2g_core::time::NANOS_PER_SECOND;
 use g2g_core::{
-    ColorPrimaries, ColorRange, Colorimetry, MatrixCoefficients, TransferCharacteristics,
-    VideoCodec,
+    ColorPrimaries, ColorRange, Colorimetry, MatrixCoefficients, PropError, PropKind, PropValue,
+    PropertySpec, TransferCharacteristics, VideoCodec,
 };
 
 use crate::annexb::{h265_nal_type, split_annexb};
@@ -29,6 +29,9 @@ const AV1_RPU_T35_PREFIX: [u8; 7] = [0xB5, 0x00, 0x3B, 0x00, 0x00, 0x08, 0x00];
 const RECORD_LEN: usize = 24;
 const RECORD_VERSION_MAJOR: u8 = 1;
 const CONFIG_BOXES: [&[u8; 4]; 3] = [b"dvcC", b"dvvC", b"dvwC"];
+
+pub(crate) const PROFILE_OF_ANOTHER_CODEC: &str =
+    "dolby-vision-profile names a profile defined for another codec";
 
 const HDR10_COMPATIBLE: u8 = 1;
 const SDR_COMPATIBLE: u8 = 2;
@@ -87,15 +90,28 @@ impl DolbyVisionConfig {
         }
     }
 
-    // Dolby's ISO-BMFF spec names the box by profile range
-    pub(crate) fn config_box(&self) -> Vec<u8> {
+    pub(crate) fn has_compatible_base_layer(&self) -> bool {
+        self.compatibility_id != 0
+    }
+
+    // the fields of the MPEG-TS DOVI_video_stream_descriptor of a stream with its base layer on its PID
+    pub(crate) fn stream_descriptor_fields(&self) -> [u8; 5] {
+        let record = self.record();
+        *record.first_chunk().expect("the record is longer")
+    }
+
+    // Dolby's ISO-BMFF spec names the box by profile range, and Matroska its BlockAddIDType
+    pub(crate) fn config_fourcc(&self) -> &'static [u8; 4] {
         let [up_to_profile_7, up_to_profile_10, above] = CONFIG_BOXES;
-        let fourcc = match self.profile {
+        match self.profile {
             0..=7 => up_to_profile_7,
             8..=10 => up_to_profile_10,
             _ => above,
-        };
-        mp4_box(fourcc, &self.record())
+        }
+    }
+
+    pub(crate) fn config_box(&self) -> Vec<u8> {
+        mp4_box(self.config_fourcc(), &self.record())
     }
 
     // a stream with no backward-compatible base layer gets a Dolby Vision sample entry
@@ -259,7 +275,7 @@ fn profile_compatibility_ids(codec: VideoCodec, profile: u8) -> Option<&'static 
     }
 }
 
-// what `mp4mux` signals for a stream's Dolby Vision, the `dolby-vision-profile` property
+// what a muxer signals for a stream's Dolby Vision, the `dolby-vision-profile` property
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum DolbyVisionSignalling {
     // signal it when the keyframe carries an RPU, deriving the profile from its colour description
@@ -273,6 +289,17 @@ pub(crate) enum DolbyVisionSignalling {
 }
 
 impl DolbyVisionSignalling {
+    pub(crate) const SPEC: PropertySpec = PropertySpec::new(
+        "dolby-vision-profile",
+        PropKind::Str,
+        "Dolby Vision signalling, as MP4Box's dvp: auto (when the keyframe carries an RPU), none, or a profile and base-layer compatibility id (5, 8.1, 8.2, 8.4, 10.0, 10.1, 10.2, 10.4)",
+    )
+    .with_default("auto");
+
+    pub(crate) fn from_property(value: &PropValue) -> Result<Self, PropError> {
+        Self::parse(value.as_str().ok_or(PropError::Type)?).ok_or(PropError::Value)
+    }
+
     // `auto`, `none`, or a profile with an optional compatibility id as MP4Box's `dvp=` takes them: `8.1`, `5`, `10.4`
     pub(crate) fn parse(text: &str) -> Option<Self> {
         match text {

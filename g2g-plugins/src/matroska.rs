@@ -2917,6 +2917,8 @@ pub struct MatroskaMuxer {
     /// The table of contents, written as a `Chapters` element.
     chapters: Vec<Chapter>,
     codec_delays_ns: Vec<u64>,
+    // per track, its encoded BlockAdditionMapping, empty for a track without one
+    block_addition_mappings: Vec<Vec<u8>>,
     max_cluster_span_ms: u64,
     header_written: bool,
     /// The open Cluster's base Timestamp (ms), or `None` before the first frame.
@@ -3015,6 +3017,7 @@ impl MatroskaMuxer {
             track_tags: Vec::new(),
             chapters: Vec::new(),
             codec_delays_ns: alloc::vec![0; track_count],
+            block_addition_mappings: alloc::vec![Vec::new(); track_count],
             max_cluster_span_ms: DEFAULT_MAX_CLUSTER_SPAN_MS,
             header_written: false,
             cluster_base_ms: None,
@@ -3073,6 +3076,16 @@ impl MatroskaMuxer {
 
     pub fn with_codec_delay(mut self, track: usize, delay_ns: u64) -> Self {
         self.codec_delays_ns[track] = delay_ns;
+        self
+    }
+
+    #[cfg(feature = "std")]
+    pub(crate) fn with_dolby_vision(
+        mut self,
+        track: usize,
+        config: &crate::dolbyvision::DolbyVisionConfig,
+    ) -> Self {
+        self.block_addition_mappings[track] = dolby_vision_mapping(config);
         self
     }
 
@@ -3141,6 +3154,7 @@ impl MatroskaMuxer {
                 &self.tags,
                 &self.track_tags,
                 &self.codec_delays_ns,
+                &self.block_addition_mappings,
             );
             let chapters = chapters_element(&self.chapters);
             // Empty when every per-track tag went into its TrackEntry instead.
@@ -3482,6 +3496,7 @@ fn tracks_element(
     file_tags: &TagList,
     track_tags: &[(usize, TagList)],
     codec_delays_ns: &[u64],
+    block_addition_mappings: &[Vec<u8>],
 ) -> Vec<u8> {
     let display_elements = if is_webm(tracks) {
         display_pixel_elements
@@ -3546,6 +3561,7 @@ fn tracks_element(
                 }
                 v.extend_from_slice(&spherical_video_elements(file_tags, track_tags, i));
                 entry.extend_from_slice(&elem_vec(ID_VIDEO, &v));
+                entry.extend_from_slice(&block_addition_mappings[i]);
             }
             2 => {
                 let mut a = elem_vec(ID_CHANNELS, &uint_bytes(spec.channels.max(1) as u64));
@@ -3570,6 +3586,19 @@ fn tracks_element(
 // WebM only when every track is a WebM-subset codec, else matroska
 fn is_webm(tracks: &[MkvTrackConfig]) -> bool {
     tracks.iter().all(|t| t.spec.codec.is_webm())
+}
+
+// the Matroska codec specification puts the record in a BlockAdditionMapping, and no block has BlockAdditions
+#[cfg(feature = "std")]
+fn dolby_vision_mapping(config: &crate::dolbyvision::DolbyVisionConfig) -> Vec<u8> {
+    const ID_BLOCK_ADDITION_MAPPING: u32 = 0x41E4;
+    const ID_BLOCK_ADD_ID_NAME: u32 = 0x41A4;
+    const ID_BLOCK_ADD_ID_TYPE: u32 = 0x41E7;
+    const ID_BLOCK_ADD_ID_EXTRA_DATA: u32 = 0x41ED;
+    let mut mapping = elem_vec(ID_BLOCK_ADD_ID_NAME, b"Dolby Vision configuration");
+    mapping.extend_from_slice(&elem_vec(ID_BLOCK_ADD_ID_TYPE, config.config_fourcc()));
+    mapping.extend_from_slice(&elem_vec(ID_BLOCK_ADD_ID_EXTRA_DATA, &config.record()));
+    elem_vec(ID_BLOCK_ADDITION_MAPPING, &mapping)
 }
 
 const DISPLAY_UNIT_ASPECT_RATIO: u64 = 3;

@@ -59,9 +59,15 @@ use crate::aacparse::{
     muxer_audio_specific_config, opens_loas_frame,
 };
 use crate::compositiondelay::SharedCompositionDelay;
+#[cfg(feature = "std")]
+use crate::dolbyvision::{DolbyVisionConfig, DolbyVisionSignalling, PROFILE_OF_ANOTHER_CODEC};
 use crate::dvbsub::{parse_page_ids, PageIds, DEFAULT_PAGE_ID, DEFAULT_SUBTITLING_TYPE};
+#[cfg(feature = "std")]
+use crate::fmp4mux::VideoGeometry;
 use crate::jpegxs::JxsVideoDescriptor;
 use crate::livemux::{wall_clock_ns, LiveMuxDeadline, LIVE_MUX_LATENCY_PROPERTY};
+#[cfg(feature = "std")]
+use crate::mp4muxn::frame_period_ns;
 use crate::mpegts::{
     mux_stream_type_is_video, TsMuxer, DEFAULT_ORIGINAL_NETWORK_ID, DEFAULT_PCR_INTERVAL_90KHZ,
     DEFAULT_TABLE_INTERVAL_90KHZ, DEFAULT_TRANSPORT_STREAM_ID, MAX_TABLES_VERSION, MUX_ES_PID,
@@ -71,6 +77,8 @@ use crate::mpegts::{
     STREAM_TYPE_MPEG4P2, STREAM_TYPE_PRIVATE_PES, TAG_KEY_SERVICE_NAME, TAG_KEY_SERVICE_PROVIDER,
 };
 use crate::mux::{audio_track_params, push_muxed_bytes, refused_input};
+#[cfg(feature = "std")]
+use crate::mux::{keyframe_codec_config, refused_input_because};
 use crate::opusparse::{is_opus_config, parse_opus_head, OPUS_RATE_HZ};
 #[cfg(feature = "sample-aes")]
 use crate::sampleaes::SampleAesCodec;
@@ -131,6 +139,8 @@ impl DvbSubDecl {
 const DEFAULT_SCTE35_NULL_INTERVAL_90KHZ: u64 = 27_000_000;
 
 static PROPERTIES: &[PropertySpec] = &[
+    #[cfg(feature = "std")]
+    DolbyVisionSignalling::SPEC,
     PropertySpec::new(
         "pat-interval",
         PropKind::Uint,
@@ -417,6 +427,23 @@ struct SampleAesPad {
 // Apple's AC-3 audio setup is the syncinfo and the head of the bsi
 #[cfg(feature = "sample-aes")]
 const AC3_SETUP_DATA_LEN: usize = 10;
+
+#[cfg(feature = "std")]
+#[derive(Debug, Clone)]
+enum DolbyVisionPad {
+    // the codec, picture size and frame period of a video pad whose keyframe has not arrived
+    Undecided {
+        video: Option<(VideoCodec, VideoGeometry, u64)>,
+    },
+    Known(Option<DolbyVisionConfig>),
+}
+
+#[cfg(feature = "std")]
+impl Default for DolbyVisionPad {
+    fn default() -> Self {
+        Self::Undecided { video: None }
+    }
+}
 
 // how an AAC pad's frames enter the multiplex, fixed by the pad's first frame
 #[derive(Debug, Clone, Default)]
@@ -706,6 +733,10 @@ pub struct TsMux {
     opus: Vec<Option<u8>>,
     st2038: Vec<bool>,
     ac4: Vec<bool>,
+    #[cfg(feature = "std")]
+    dolby_vision_signalling: DolbyVisionSignalling,
+    #[cfg(feature = "std")]
+    dolby_vision: Vec<DolbyVisionPad>,
     id3: Vec<bool>,
     // per input, how an AAC pad's frames are multiplexed, `None` for any other pad
     aac: Vec<Option<AacCarriage>>,
@@ -743,6 +774,10 @@ impl TsMux {
             opus: alloc::vec![None; inputs],
             st2038: alloc::vec![false; inputs],
             ac4: alloc::vec![false; inputs],
+            #[cfg(feature = "std")]
+            dolby_vision_signalling: DolbyVisionSignalling::default(),
+            #[cfg(feature = "std")]
+            dolby_vision: alloc::vec![DolbyVisionPad::default(); inputs],
             id3: alloc::vec![false; inputs],
             aac: alloc::vec![None; inputs],
             jpeg_xs: alloc::vec![None; inputs],
@@ -944,6 +979,10 @@ impl TsMux {
             if let Some(channels) = self.opus[i] {
                 mux.set_stream_opus(i, channels);
             }
+            #[cfg(feature = "std")]
+            if let DolbyVisionPad::Known(Some(config)) = &self.dolby_vision[i] {
+                mux.set_stream_dolby_vision(i, config);
+            }
             if self.ac4[i] {
                 mux.set_stream_ac4(i);
             }
@@ -987,6 +1026,57 @@ impl TsMux {
         }
         self.mux = Some(mux);
         Ok(true)
+    }
+
+    #[cfg(feature = "std")]
+    fn configure_dolby_vision(&mut self, input: usize, caps: &Caps) -> Result<(), G2gError> {
+        let Caps::CompressedVideo { codec, .. } = caps else {
+            return Ok(());
+        };
+        if !self.dolby_vision_signalling.fits(*codec) {
+            return Err(refused_input_because(
+                short_type_name::<Self>(),
+                caps,
+                PROFILE_OF_ANOTHER_CODEC,
+            ));
+        }
+        if !matches!(codec, VideoCodec::H265 | VideoCodec::Av1) {
+            return Ok(());
+        }
+        if let (DolbyVisionPad::Undecided { .. }, Some(geometry)) =
+            (&self.dolby_vision[input], VideoGeometry::from_caps(caps))
+        {
+            self.dolby_vision[input] = DolbyVisionPad::Undecided {
+                video: Some((*codec, geometry, frame_period_ns(&caps.framerate()))),
+            };
+        }
+        Ok(())
+    }
+
+    // the PMT names the profile, which comes from the stream's first keyframe
+    #[cfg(feature = "std")]
+    fn declare_dolby_vision(&mut self, input: usize, frame: &Frame) {
+        let DolbyVisionPad::Undecided {
+            video: Some((codec, geometry, frame_ns)),
+        } = &self.dolby_vision[input]
+        else {
+            return;
+        };
+        // av1parse leaves the keyframe flag unset, so the parameter sets mark the keyframe
+        let Some(keyframe) = frame
+            .domain
+            .as_system_slice()
+            .filter(|unit| keyframe_codec_config(*codec, unit).is_some())
+        else {
+            return;
+        };
+        let config = self
+            .dolby_vision_signalling
+            .stream_config(*codec, keyframe, geometry, *frame_ns);
+        if let (Some(mux), Some(config)) = (self.mux.as_mut(), &config) {
+            mux.set_stream_dolby_vision(input, config);
+        }
+        self.dolby_vision[input] = DolbyVisionPad::Known(config);
     }
 
     #[cfg(feature = "sample-aes")]
@@ -1185,6 +1275,8 @@ impl MultiInputElement for TsMux {
                 ..
             }
         );
+        #[cfg(feature = "std")]
+        self.configure_dolby_vision(input, absolute_caps)?;
         self.id3[input] = matches!(absolute_caps, Caps::Id3);
         self.jpeg_xs[input] = (stream_type == STREAM_TYPE_JPEG_XS).then(|| JpegXsPad {
             caps: absolute_caps.clone(),
@@ -1248,6 +1340,14 @@ impl MultiInputElement for TsMux {
                 self.klv_sync = value.as_bool().ok_or(PropError::Type)?;
                 Ok(())
             }
+            #[cfg(feature = "std")]
+            "dolby-vision-profile" => {
+                if self.mux.is_some() {
+                    return Err(PropError::ReadOnly);
+                }
+                self.dolby_vision_signalling = DolbyVisionSignalling::from_property(&value)?;
+                Ok(())
+            }
             #[cfg(feature = "sample-aes")]
             "encryption-key" | "encryption-iv" => {
                 // the PMT declares the streams encrypted when the muxer is built
@@ -1288,6 +1388,8 @@ impl MultiInputElement for TsMux {
         match name {
             "prog-map" => Some(PropValue::Str(self.prog_map_string())),
             "klv-sync" => Some(PropValue::Bool(self.klv_sync)),
+            #[cfg(feature = "std")]
+            "dolby-vision-profile" => Some(PropValue::Str(self.dolby_vision_signalling.name())),
             "dvbsub-page-id" => Some(PropValue::Uint(self.dvbsub_page_id as u64)),
             #[cfg(feature = "sample-aes")]
             "encryption-iv" => Some(PropValue::Str(
@@ -1363,6 +1465,8 @@ impl MultiInputElement for TsMux {
                             return Ok(());
                         }
                     }
+                    #[cfg(feature = "std")]
+                    self.declare_dolby_vision(input, &frame);
                     #[cfg(feature = "sample-aes")]
                     if let Some(s) = frame.domain.as_system_slice() {
                         self.declare_sample_aes(input, s)?;
