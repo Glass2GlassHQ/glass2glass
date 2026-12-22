@@ -505,6 +505,8 @@ pub mod interlace;
 #[cfg(feature = "metadata")]
 pub mod overlaycomposition;
 pub mod smooth;
+pub mod smpte;
+pub mod smptealpha;
 pub mod tensorconvert;
 pub mod tilegridassembler;
 #[cfg(feature = "metadata")]
@@ -518,6 +520,7 @@ pub mod videoconvert;
 pub mod videoconvertscale;
 pub mod videocrop;
 pub mod videodiff;
+pub mod wipe;
 // `videoanalyse`: luma average / variance of each frame.
 pub mod videoanalyse;
 // `scenechange`: SAD-based shot-change detector.

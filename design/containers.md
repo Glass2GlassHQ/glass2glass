@@ -2456,6 +2456,17 @@ pattern and restart from the input frame that opens the next one. Both fields of
 an output that come from one input frame leave in that frame's own buffer. A last
 field without a partner is dropped. Interlaced input fails negotiation.
 
+## SMPTE wipes
+
+`smpte` wipes from `sink1` to `sink2` over `duration`, frame by frame in I420, and
+`smptealpha` writes one wipe `position` into the alpha of RGBA, BGRA or ARGB for a
+compositor to blend. Both share `wipe.rs`: a table of the 70 transitions, each a
+function from a pixel to the time it changes, rendered once per frame size to a
+mask of `depth` bits. `border` is the width of the blended edge in mask levels.
+At 512x384 the masks are within 8 of 255 of gst's on a 48-point grid, for every
+transition. gst leaves the last row of its triangle-drawn masks unwritten, g2g
+fills it. An input that ends before the other is replaced with black.
+
 ## Adaptive streaming
 
 Adaptive streaming sits one layer above the demuxers: an HTTP byte source feeds

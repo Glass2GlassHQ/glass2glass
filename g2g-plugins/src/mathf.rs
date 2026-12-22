@@ -190,6 +190,32 @@ pub(crate) fn tan(x: f64) -> f64 {
     sin(x) / cos(x)
 }
 
+fn atan(x: f64) -> f64 {
+    // atan(x) = 2 atan(x / (1 + sqrt(1 + x^2))), so two halvings bring |x| <= 1 under 0.2
+    let halved = |x: f64| x / (1.0 + sqrt(1.0 + x * x));
+    let reduced = halved(halved(x));
+    let squared = reduced * reduced;
+    let series = (0..8).rev().fold(0.0, |sum, term| {
+        1.0 / f64::from(2 * term + 1) - squared * sum
+    });
+    4.0 * reduced * series
+}
+
+// 0.0 for a point straight above the origin, 0.25 to its right, `y` growing downwards
+pub(crate) fn clockwise_turns_from_up(x: f64, y: f64) -> f64 {
+    if x == 0.0 && y == 0.0 {
+        return 0.0;
+    }
+    let turns = |ratio: f64| atan(ratio) / core::f64::consts::TAU;
+    match x.abs() > y.abs() {
+        true if x > 0.0 => 0.25 + turns(y / x),
+        true => 0.75 + turns(y / x),
+        false if y > 0.0 => 0.5 - turns(x / y),
+        false if x < 0.0 => 1.0 - turns(x / y),
+        false => -turns(x / y),
+    }
+}
+
 pub(crate) fn sinh(x: f64) -> f64 {
     0.5 * (exp(x) - exp(-x))
 }
@@ -242,7 +268,7 @@ pub(crate) fn median(mut values: alloc::vec::Vec<u64>) -> u64 {
 
 #[cfg(test)]
 mod transcendental_tests {
-    use super::{asinh, cos, cosh, exp, ln, sin, sinh, tan};
+    use super::{asinh, clockwise_turns_from_up, cos, cosh, exp, ln, sin, sinh, tan};
 
     #[test]
     fn sin_cos_match_known_angles() {
@@ -273,6 +299,27 @@ mod transcendental_tests {
         assert!((tan(x) - sin(x) / cos(x)).abs() < 1e-15);
         // tan(pi/4) == 1.
         assert!((tan(core::f64::consts::FRAC_PI_4) - 1.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn clockwise_turns_match_atan2() {
+        for (x, y) in [
+            (1.0, 0.0),
+            (3.0, 1.0),
+            (1.0, 1.0),
+            (1.0, 3.0),
+            (0.0, 1.0),
+            (-1.0, 4.0),
+            (-1.0, 1.0),
+            (-5.0, 0.5),
+            (-1.0, -0.9),
+            (-0.1, -2.0),
+            (0.2, -1.0),
+        ] {
+            let expected = f64::atan2(x, -y) / core::f64::consts::TAU;
+            let turns = clockwise_turns_from_up(x, y);
+            assert!((turns - expected.rem_euclid(1.0)).abs() < 1e-12, "{x},{y}");
+        }
     }
 
     #[test]

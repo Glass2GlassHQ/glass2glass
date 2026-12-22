@@ -1063,6 +1063,10 @@ pub fn default_registry() -> Registry {
         "interlace",
         || Box::new(crate::interlace::Interlacer::new()),
     ));
+    reg.register_launch(LaunchFactory::of::<crate::smptealpha::SmpteAlpha>(
+        "smptealpha",
+        || Box::new(crate::smptealpha::SmpteAlpha::new()),
+    ));
     reg.register_launch(LaunchFactory::of::<crate::timeoverlay::TimeOverlay>(
         "timeoverlay",
         || Box::new(crate::timeoverlay::TimeOverlay::new()),
@@ -1914,6 +1918,10 @@ pub fn default_registry() -> Registry {
             ))
         })
         .with_input_kinds(&[StreamType::Video]),
+    );
+    reg.register_muxer(
+        MuxerFactory::new("smpte", |_inputs| Box::new(crate::smpte::Smpte::new()))
+            .with_input_kinds(&[StreamType::Video]),
     );
     // The GPU sibling, same property surface (RGBA8 only, no `format`).
     #[cfg(feature = "wgpu-sink")]

@@ -495,7 +495,7 @@ unless it says otherwise.
   `debugqroverlay`, `faceoverlay`, `zxing`,
   `objectdetectionoverlay` (vs `analyticsoverlay`).
 - **Video transforms:** `ivtc` / `combdetect`, `fieldanalysis`,
-  `smpte` / `smptealpha`, `shapewipe`, `alphacolor`, `lcms`,
+  I420 input in `smptealpha`, `shapewipe`, `alphacolor`, `lcms`,
   `simplevideomark` / `simplevideomarkdetect`,
   `videoframe-audiolevel`, `avwait`, `navigationtest`.
 - **Timecode:** add wall-clock, LTC and ST 12 ancillary sources, caption input,

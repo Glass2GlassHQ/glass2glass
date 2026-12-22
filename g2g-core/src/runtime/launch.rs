@@ -564,9 +564,14 @@ fn as_ref_name(tok: &str) -> Option<&str> {
 /// `{ Text, 0 }`, `"caption"` / `"st2038"` -> `{ Text, 0 }`, `"src_2"` -> `{ Any, 2 }`. A bare `d.` (empty suffix) or an
 /// unrecognized prefix is `{ Any, ordinal }`, i.e. positional by reference order.
 fn parse_pad_request(pad: &str, ordinal: usize) -> PadRequest {
-    let (prefix, index) = match pad.rsplit_once('_') {
-        Some((p, n)) => (p, n.parse::<usize>().ok()),
-        None => (pad, None),
+    // gst's `smpte` counts its two static pads from one, `sink1` and `sink2`
+    let numbered_from_one = pad
+        .strip_prefix("sink")
+        .and_then(|number| number.parse::<usize>().ok()?.checked_sub(1));
+    let (prefix, index) = match (pad.rsplit_once('_'), numbered_from_one) {
+        (Some((p, n)), _) => (p, n.parse::<usize>().ok()),
+        (None, Some(index)) => ("sink", Some(index)),
+        (None, None) => (pad, None),
     };
     let kind = match prefix {
         "video" => PadKind::Video,
