@@ -21,11 +21,8 @@ use g2g_core::{
     PadTemplate, PadTemplates, Rate, StreamType, VideoCodec,
 };
 
-use g2g_plugins::hls::{parse, Playlist};
-use g2g_plugins::hlssrc::variant_streams;
 use g2g_plugins::uridecodebin::{
-    build_hls_fmp4_fanout, build_hls_separate_fanout, build_hls_ts_fanout, hls_fmp4_uri_fanout,
-    hls_ts_uri_fanout,
+    build_hls_fmp4_fanout, build_hls_ts_fanout, hls_fmp4_uri_fanout, hls_ts_uri_fanout,
 };
 
 const AV_SEGMENT: &str = "av_h264_aac44100.ts";
@@ -172,68 +169,6 @@ fn declines_a_single_stream_segment() {
     )
     .unwrap();
     assert!(graph.is_none(), "a lone video stream does not fan out");
-}
-
-/// A variant with a separate audio rendition fans out as two independent sources
-/// merged into one graph: the video variant (own TS) and the audio rendition
-/// playlist, each `HlsSrc -> TsDemuxN -> decode -> sink`.
-#[test]
-fn separate_audio_rendition_builds_two_source_chains() {
-    let master_text = "#EXTM3U\n\
-        #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aud\",NAME=\"en\",LANGUAGE=\"en\",DEFAULT=YES,URI=\"a/en.m3u8\"\n\
-        #EXT-X-STREAM-INF:BANDWIDTH=2400000,CODECS=\"avc1.4d401e,mp4a.40.2\",AUDIO=\"aud\"\n\
-        v.m3u8\n";
-    let Playlist::Master(master) = parse(master_text).unwrap() else {
-        panic!("expected master");
-    };
-    let streams = variant_streams(&master, &master.variants[0]);
-    // One muxed video + one separate-rendition audio (its own playlist URI).
-    assert_eq!(streams.len(), 2);
-    assert!(streams[0].video && streams[0].uri.is_none());
-    assert_eq!(streams[1].uri.as_deref(), Some("a/en.m3u8"));
-
-    let reg = registry();
-    let graph = build_hls_separate_fanout(
-        &reg,
-        &g2g_core::runtime::PlaybinSinks::AUTO,
-        "https://example.com/master.m3u8",
-        &streams,
-        "https://example.com/a/en.m3u8",
-    )
-    .expect("separate fan-out builds")
-    .expect("video + audio chains");
-    // Two chains: video = HlsSrc -> TsDemuxN -> decoder -> deinterlace -> sink
-    // (5 nodes, 4 edges, with the M935 auto deinterlace); audio = HlsSrc ->
-    // TsDemuxN -> decoder -> audioconvert -> audioresample -> sink (6 nodes,
-    // 5 edges, the M422+ audio branch). Total 11 nodes, 9 edges.
-    assert_eq!(
-        graph.node_count(),
-        11,
-        "video chain (5, with deinterlace) + audio chain (6, with convert+resample)"
-    );
-    assert_eq!(graph.edges().len(), 9);
-}
-
-#[test]
-fn a_separate_audio_rendition_seeks_with_the_variant() {
-    let master_text = "#EXTM3U\n\
-        #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aud\",NAME=\"en\",LANGUAGE=\"en\",DEFAULT=YES,URI=\"a/en.m3u8\"\n\
-        #EXT-X-STREAM-INF:BANDWIDTH=2400000,CODECS=\"avc1.4d401e,mp4a.40.2\",AUDIO=\"aud\"\n\
-        v.m3u8\n";
-    let Playlist::Master(master) = parse(master_text).unwrap() else {
-        panic!("expected master");
-    };
-    let streams = variant_streams(&master, &master.variants[0]);
-    let mut graph = build_hls_separate_fanout(
-        &registry(),
-        &g2g_core::runtime::PlaybinSinks::AUTO,
-        "https://example.com/master.m3u8",
-        &streams,
-        "https://example.com/a/en.m3u8",
-    )
-    .unwrap()
-    .unwrap();
-    attach_seek_controller(&mut graph).expect("both HlsSrc take the seek");
 }
 
 /// The `#EXT-X-MAP` init segment of a two-track (H.264 + AAC) fragmented MP4:

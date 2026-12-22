@@ -261,6 +261,8 @@ impl MasterPlaylist {
 pub struct MediaPlaylist {
     pub target_duration_secs: u32,
     pub media_sequence: u64,
+    // `#EXT-X-DISCONTINUITY-SEQUENCE`: how many discontinuities the segments no longer listed had
+    pub discontinuity_sequence: u64,
     pub segments: Vec<Segment>,
     /// `#EXT-X-ENDLIST` present: a complete VOD playlist (no live reload).
     pub end_list: bool,
@@ -329,6 +331,7 @@ pub enum HlsError {
     /// An `#EXT-X-MEDIA-SEQUENCE` that is not a number, or that numbers the last
     /// segment past `u64::MAX`.
     MalformedMediaSequence,
+    MalformedDiscontinuitySequence,
 }
 
 // the lowest is the fallback when every entry exceeds the cap
@@ -412,6 +415,7 @@ pub fn parse(text: &str) -> Result<Playlist, HlsError> {
     let mut segments = Vec::new();
     let mut target_duration_secs = 0u32;
     let mut media_sequence = 0u64;
+    let mut discontinuity_sequence = 0u64;
     let mut current_map: Option<InitSegment> = None;
     let mut end_list = false;
     let mut i_frames_only = false;
@@ -459,6 +463,11 @@ pub fn parse(text: &str) -> Result<Playlist, HlsError> {
                 .trim()
                 .parse()
                 .map_err(|_| HlsError::MalformedMediaSequence)?;
+        } else if let Some(rest) = line.strip_prefix("#EXT-X-DISCONTINUITY-SEQUENCE:") {
+            discontinuity_sequence = rest
+                .trim()
+                .parse()
+                .map_err(|_| HlsError::MalformedDiscontinuitySequence)?;
         } else if let Some(attrs) = line.strip_prefix("#EXT-X-MAP:") {
             let pairs = attr_pairs(attrs);
             let uri = pairs
@@ -583,6 +592,7 @@ pub fn parse(text: &str) -> Result<Playlist, HlsError> {
         Ok(Playlist::Media(MediaPlaylist {
             target_duration_secs,
             media_sequence,
+            discontinuity_sequence,
             segments,
             end_list,
             part_target_ms,
@@ -915,6 +925,13 @@ pub fn write_media(playlist: &MediaPlaylist) -> String {
         playlist.target_duration_secs
     );
     let _ = writeln!(out, "#EXT-X-MEDIA-SEQUENCE:{}", playlist.media_sequence);
+    if playlist.discontinuity_sequence > 0 {
+        let _ = writeln!(
+            out,
+            "#EXT-X-DISCONTINUITY-SEQUENCE:{}",
+            playlist.discontinuity_sequence
+        );
+    }
     if playlist.i_frames_only {
         out.push_str("#EXT-X-I-FRAMES-ONLY\n");
     }
@@ -1457,6 +1474,7 @@ mod tests {
         let original = MediaPlaylist {
             target_duration_secs: 4,
             media_sequence: 12,
+            discontinuity_sequence: 3,
             segments: alloc::vec![
                 Segment {
                     uri: "seg0.m4s".into(),
@@ -1780,6 +1798,7 @@ mod tests {
         let playlist = MediaPlaylist {
             target_duration_secs: 1,
             media_sequence: 7,
+            discontinuity_sequence: 0,
             segments: Vec::from([
                 segment(
                     "seg7.m4s",

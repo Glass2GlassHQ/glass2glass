@@ -48,13 +48,18 @@ impl AdaptiveTimeline {
             let media_start_ns = media_start_ns(source, presentation_start_ns, earliest_pts_ns());
             // a target before the segment the seek landed in plays from that segment's start
             let position_ns = seek.start.max(presentation_start_ns);
-            self.origin_ns = Some(position_ns);
-            return Some(seek_segment(
-                &seek,
-                position_ns,
-                presentation_start_ns,
-                media_start_ns,
-            ));
+            // sources of one presentation can land on either side of the target, which is running time 0 in each
+            let origin_ns = match &self.shared_origin {
+                Some(_) => seek.start,
+                None => position_ns,
+            };
+            self.origin_ns = Some(origin_ns);
+            let landed = seek_segment(&seek, position_ns, presentation_start_ns, media_start_ns);
+            let late_ns = (position_ns - origin_ns) as f64 / landed.rate.abs();
+            return Some(Segment {
+                base: late_ns as u64,
+                ..landed
+            });
         }
         let origin_ns = match (self.origin_ns, &self.shared_origin) {
             (Some(_), _) if !discontinuity => return None,
@@ -280,5 +285,33 @@ mod tests {
             .admit(accurate(Seek::reverse(BEFORE_WINDOW_NS, INSIDE_WINDOW_NS)))
             .unwrap();
         assert_eq!(admitted.start, WINDOW.start_ns);
+    }
+
+    struct Source;
+
+    impl LogSource for Source {
+        fn log_category(&self) -> &'static str {
+            "adaptiveseek"
+        }
+    }
+
+    #[test]
+    fn sources_on_one_origin_seek_to_one_running_time() {
+        const LATE_NS: u64 = 100_000_000;
+        const MEDIA_OFFSET_NS: u64 = 10_000_000_000;
+        let origin = SharedOrigin::default();
+        let landed = [INSIDE_WINDOW_NS - LATE_NS, INSIDE_WINDOW_NS + LATE_NS].map(|start_ns| {
+            let mut timeline = AdaptiveTimeline::new(Some(origin.clone()));
+            timeline.seek(Seek::flush_to(INSIDE_WINDOW_NS));
+            timeline
+                .segment_ahead(&Source, start_ns, false, || {
+                    Some(start_ns + MEDIA_OFFSET_NS)
+                })
+                .unwrap()
+        });
+        let after_target_ns = INSIDE_WINDOW_NS + MEDIA_OFFSET_NS + 2 * LATE_NS;
+        for segment in landed {
+            assert_eq!(segment.to_running_time(after_target_ns), Some(2 * LATE_NS));
+        }
     }
 }

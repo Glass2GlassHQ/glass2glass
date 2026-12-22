@@ -1228,7 +1228,14 @@ as before.
   removed), reads its PMT and assembles `HlsSrc → TsDemuxN → {decode → sink}` with
   one port per forwardable stream, pinned to its PID, since `CODECS` names a codec
   once however many tracks carry it (the network-free assembly factored into
-  `build_hls_ts_fanout`).
+  `build_hls_ts_fanout`). A variant whose audio rendition has a playlist plays from
+  two `HlsSrc`, each with the demuxer its first segment or init segment calls for, and
+  `merge_av_fanouts` joins them as it does the two `dashsrc` of an MPD. Two playlists
+  can time their first segments alike while the media timestamps differ, so the two
+  sources share a `SharedPlaylistClock`: the media time less the playlist time of each
+  discontinuity, set from the earlier track's first segment for a complete playlist and
+  by the first source there otherwise. After a seek, the target is at running time 0 in
+  every source of the presentation, wherever its segment starts.
   It declines to a single-stream `hls_handler` for a media-only / fMP4 / single-
   stream variant or a probe failure. The master probe is network-coupled
   (validated live, not CI).

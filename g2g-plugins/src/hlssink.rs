@@ -191,6 +191,7 @@ impl HlsSink {
         let empty_playlist = MediaPlaylist {
             target_duration_secs: 0,
             media_sequence: 0,
+            discontinuity_sequence: 0,
             segments: Vec::new(),
             end_list: false,
             part_target_ms: None,

@@ -3441,55 +3441,6 @@ fn merge_av_fanouts(
     Ok(merged)
 }
 
-/// Assemble a *multi-source* HLS fan-out for a variant with a separate audio
-/// rendition: the video rides the variant's own (video-only) TS segments
-/// while the audio is a distinct `#EXT-X-MEDIA` rendition playlist, so two
-/// independent `HlsSrc -> TsDemuxN -> decode -> sink` chains are built and merged
-/// into one graph (each rendition is its own source, unlike the single-demuxer
-/// muxed fan-out). `streams` supplies the muxed video stream; `audio_url` is the
-/// resolved rendition playlist. `Ok(None)` (decline) when there is no routable
-/// muxed video stream. Network-free assembly (the two sources probe at run).
-#[cfg(feature = "hls")]
-pub fn build_hls_separate_fanout(
-    reg: &Registry,
-    sinks: &PlaybinSinks<'_>,
-    master_url: &str,
-    streams: &[crate::hlssrc::HlsStreamInfo],
-    audio_url: &str,
-) -> Result<Option<Graph<GraphNode>>, ParseError> {
-    use crate::tsdemux::{TsDemuxN, TsStream};
-    // The variant's own (video-only) TS stream.
-    let Some(video) = streams.iter().find(|s| s.video && s.uri.is_none()) else {
-        return Ok(None);
-    };
-    let Some(vts) = hls_ts_stream(video) else {
-        return Ok(None);
-    };
-    let audio_caps = Caps::Audio {
-        format: AudioFormat::Aac,
-        channels: 0,
-        sample_rate: 0,
-        channel_layout: g2g_core::ChannelLayout::UNSPECIFIED,
-    };
-    let rendition = |url: &str, stream: TsStream, port: UriFanoutPort| {
-        let url = url.to_string();
-        byte_fanout(
-            move || Box::new(crate::hlssrc::HlsSrc::new(&url)),
-            ByteStreamEncoding::MpegTs,
-            Box::new(TsDemuxN::new(Vec::from([stream]))),
-            &[port],
-        )
-    };
-    merge_av_fanouts(
-        reg,
-        sinks,
-        [
-            rendition(master_url, vts, uncropped_port(video.caps.clone(), true)),
-            rendition(audio_url, TsStream::Aac, uncropped_port(audio_caps, false)),
-        ],
-    )
-}
-
 /// The `playbin uri=X` auto-fan-out hook for HLS (TS and fMP4): probe a
 /// `hls://` master playlist, discover its selected variant's renditions, and
 /// assemble `HlsSrc -> {TsDemuxN | Mp4DemuxN} -> {decode -> auto sink}`, one branch
@@ -3579,7 +3530,7 @@ pub fn build_hls_subtitle_overlay(
 /// `#EXT-X-MEDIA` rendition (`HlsSrc -> TsDemuxN -> decode -> auto audio sink`); the
 /// subtitle is another distinct WebVTT rendition (`HlsSrc(text) -> SubParse ->
 /// overlay text pad`). Three independent sources in one graph, the union of
-/// [`build_hls_separate_fanout`] (separate audio) and [`build_hls_subtitle_overlay`]
+/// the separate audio fan-out and [`build_hls_subtitle_overlay`]
 /// (cross-source text join). `streams` supplies the muxed video stream; `audio_url`
 /// / `subtitle_url` are the resolved rendition playlists. `Ok(None)` (decline) when
 /// there is no routable muxed video to overlay onto.
@@ -3602,8 +3553,11 @@ pub fn build_hls_separate_subtitle_overlay(
         return Ok(None);
     };
 
+    let clock = crate::hlssrc::SharedPlaylistClock::default();
     let mut graph: Graph<GraphNode> = Graph::new();
-    let src = graph.add_source(GraphNodeRef::source(crate::hlssrc::HlsSrc::new(master_url)));
+    let src = graph.add_source(GraphNodeRef::source(
+        crate::hlssrc::HlsSrc::new(master_url).with_shared_clock(clock.clone()),
+    ));
     let demux = graph.add_demux(GraphNodeRef::demux(TsDemuxN::new(Vec::from([vts]))), 1);
     graph.link(src, demux.input()).map_err(ParseError::Graph)?;
 
@@ -3620,7 +3574,9 @@ pub fn build_hls_separate_subtitle_overlay(
     )?;
 
     // The separate audio rendition: its own source -> demux -> decode -> auto sink.
-    let audio_src = graph.add_source(GraphNodeRef::source(crate::hlssrc::HlsSrc::new(audio_url)));
+    let audio_src = graph.add_source(GraphNodeRef::source(
+        crate::hlssrc::HlsSrc::new(audio_url).with_shared_clock(clock),
+    ));
     let audio_demux = graph.add_demux(
         GraphNodeRef::demux(TsDemuxN::new(Vec::from([TsStream::Aac]))),
         1,
@@ -3745,7 +3701,7 @@ pub fn build_hls_fmp4_cc_overlay(
 /// rendition: the video-only TS feeds the caption overlay (tee -> {decode for
 /// display, `CcExtract` for the text pad} -> `TextOverlayN`) and the audio rendition
 /// is its own `HlsSrc -> TsDemuxN -> decode -> auto sink` chain merged in, the
-/// caption analog of [`build_hls_separate_fanout`]. `Ok(None)` (decline) when there
+/// caption analog of the separate audio fan-out. `Ok(None)` (decline) when there
 /// is no routable muxed video.
 #[cfg(feature = "hls")]
 pub fn build_hls_separate_cc_overlay(
@@ -3766,8 +3722,11 @@ pub fn build_hls_separate_cc_overlay(
         return Ok(None);
     };
 
+    let clock = crate::hlssrc::SharedPlaylistClock::default();
     let mut graph: Graph<GraphNode> = Graph::new();
-    let src = graph.add_source(GraphNodeRef::source(crate::hlssrc::HlsSrc::new(master_url)));
+    let src = graph.add_source(GraphNodeRef::source(
+        crate::hlssrc::HlsSrc::new(master_url).with_shared_clock(clock.clone()),
+    ));
     let demux = graph.add_demux(GraphNodeRef::demux(TsDemuxN::new(Vec::from([vts]))), 1);
     graph.link(src, demux.input()).map_err(ParseError::Graph)?;
     let av = [uncropped_port(video.caps.clone(), true)];
@@ -3783,7 +3742,7 @@ pub fn build_hls_separate_cc_overlay(
     let audio_graph = build_av_fanout(
         reg,
         sinks,
-        Box::new(crate::hlssrc::HlsSrc::new(audio_url)),
+        Box::new(crate::hlssrc::HlsSrc::new(audio_url).with_shared_clock(clock)),
         Box::new(TsDemuxN::new(Vec::from([TsStream::Aac]))),
         &[uncropped_port(audio_caps, false)],
     )?;
@@ -3849,10 +3808,35 @@ fn hls_lang_hints(rest: &str) -> (&str, HlsHints) {
 #[cfg(feature = "hls")]
 struct HlsPlaylists {
     source_url: alloc::string::String,
-    media_url: alloc::string::String,
     master: crate::hls::MasterPlaylist,
     variant: crate::hls::Variant,
-    media: crate::hls::MediaPlaylist,
+    media: HlsMedia,
+}
+
+#[cfg(feature = "hls")]
+struct HlsMedia {
+    url: String,
+    playlist: crate::hls::MediaPlaylist,
+}
+
+#[cfg(feature = "hls")]
+impl HlsMedia {
+    fn fetch(url: String) -> Option<Self> {
+        let text = blocking_get_text(&url)?;
+        let Ok(crate::hls::Playlist::Media(playlist)) = crate::hls::parse(&text) else {
+            return None; // a master pointing at a master, or a parse error
+        };
+        Some(Self { url, playlist })
+    }
+
+    fn first_media(&self) -> Option<crate::hlssrc::FirstMedia> {
+        block_on_own_thread(|| async {
+            let client = reqwest::Client::new();
+            crate::hlssrc::first_media(&client, &self.url, &self.playlist).await
+        })
+        .ok()?
+        .ok()
+    }
 }
 
 /// Fetch and parse the master at `source_url` plus its chosen variant's media
@@ -3871,14 +3855,9 @@ fn hls_playlists(source_url: alloc::string::String) -> Option<HlsPlaylists> {
     // segment means fMP4 / CMAF (fan out via Mp4DemuxN, tracks from the init's
     // moov), otherwise muxed MPEG-TS (fan out via TsDemuxN, ports from the first
     // segment's PMT).
-    let media_url = crate::fetch::resolve_url(&source_url, &variant.uri);
-    let media_text = blocking_get_text(&media_url)?;
-    let Ok(crate::hls::Playlist::Media(media)) = crate::hls::parse(&media_text) else {
-        return None; // a master pointing at a master, or a parse error
-    };
+    let media = HlsMedia::fetch(crate::fetch::resolve_url(&source_url, &variant.uri))?;
     Some(HlsPlaylists {
         source_url,
-        media_url,
         master,
         variant,
         media,
@@ -3892,7 +3871,7 @@ impl HlsPlaylists {
     fn init_segment(&self) -> Option<Vec<u8>> {
         block_on_own_thread(|| async {
             let client = reqwest::Client::new();
-            crate::hlssrc::init_segment_bytes(&client, &self.media_url, &self.media).await
+            crate::hlssrc::init_segment_bytes(&client, &self.media.url, &self.media.playlist).await
         })
         .ok()?
         .ok()?
@@ -3902,7 +3881,8 @@ impl HlsPlaylists {
     fn first_segment(&self) -> Option<Vec<u8>> {
         block_on_own_thread(|| async {
             let client = reqwest::Client::new();
-            crate::hlssrc::first_segment_clear_bytes(&client, &self.media_url, &self.media).await
+            crate::hlssrc::first_segment_clear_bytes(&client, &self.media.url, &self.media.playlist)
+                .await
         })
         .ok()?
         .ok()
@@ -3915,10 +3895,36 @@ impl HlsPlaylists {
     /// network-free [`hls_fmp4_uri_fanout`] / [`hls_ts_uri_fanout`]; the fetch
     /// is here.
     fn fanout(&self) -> Option<UriFanout> {
-        if self.media.first_init_segment().is_some() {
+        if self.media.playlist.first_init_segment().is_some() {
             return hls_fmp4_uri_fanout(&self.source_url, &self.init_segment()?);
         }
         hls_ts_uri_fanout(&self.source_url, &self.first_segment()?)
+    }
+
+    // the variant's video, and `audio_url`'s audio from a second source in time with it
+    fn separate_audio_fanouts(&self, audio_url: String) -> Option<[UriFanout; 2]> {
+        use crate::hlssrc::{HlsSrc, SharedPlaylistClock};
+
+        let audio = HlsMedia::fetch(audio_url)?;
+        let first = [self.media.first_media()?, audio.first_media()?];
+        let clock = match self.media.playlist.end_list && audio.playlist.end_list {
+            true => SharedPlaylistClock::of_complete_playlists(&first),
+            false => SharedPlaylistClock::default(),
+        };
+        let fanout = |url: &str, media: &crate::hlssrc::FirstMedia, content| {
+            let (source_url, clock) = (url.to_string(), clock.clone());
+            segmented_fanout(
+                url,
+                media.encoding,
+                &media.bytes,
+                Some(content),
+                move || Box::new(HlsSrc::new(&source_url).with_shared_clock(clock.clone())),
+            )
+        };
+        Some([
+            fanout(&self.source_url, &first[0], StreamType::Video)?,
+            fanout(&audio.url, &first[1], StreamType::Audio)?,
+        ])
     }
 }
 
@@ -3933,18 +3939,34 @@ impl HlsPlaylists {
 #[cfg(feature = "hls")]
 pub fn hls_ts_uri_fanout(source_url: &str, first_segment: &[u8]) -> Option<UriFanout> {
     let url = source_url.to_string();
-    ts_segment_fanout(first_segment, move || {
+    ts_segment_fanout(first_segment, None, move || {
         Box::new(crate::hlssrc::HlsSrc::new(&url))
     })
 }
 
-// None when the segment has no stream a branch can take
+// a source of segments behind a demuxer for the streams of `content`, all of them for None, or None without any
+#[cfg(any(feature = "hls", feature = "dash"))]
+fn segmented_fanout(
+    location: &str,
+    encoding: ByteStreamEncoding,
+    first_bytes: &[u8],
+    content: Option<StreamType>,
+    make_source: impl Fn() -> Box<dyn DynSourceLoop> + Send + 'static,
+) -> Option<UriFanout> {
+    match encoding {
+        ByteStreamEncoding::MpegTs => ts_segment_fanout(first_bytes, content, make_source),
+        _ => init_segment_fanout(location, first_bytes, content, make_source),
+    }
+}
+
 #[cfg(any(feature = "hls", feature = "dash"))]
 fn ts_segment_fanout(
     first_segment: &[u8],
+    content: Option<StreamType>,
     make_source: impl Fn() -> Box<dyn DynSourceLoop> + Send + 'static,
 ) -> Option<UriFanout> {
-    let infos = crate::tsdemux::forwardable_streams(&mut ts_demuxer_from_prefix(first_segment));
+    let mut infos = crate::tsdemux::forwardable_streams(&mut ts_demuxer_from_prefix(first_segment));
+    infos.retain(|info| content.is_none_or(|content| StreamType::of(&info.caps) == content));
     if infos.is_empty() {
         return None;
     }
@@ -3967,19 +3989,20 @@ fn ts_segment_fanout(
 #[cfg(feature = "hls")]
 pub fn hls_fmp4_uri_fanout(source_url: &str, init: &[u8]) -> Option<UriFanout> {
     let url = source_url.to_string();
-    init_segment_fanout(source_url, init, move || {
+    init_segment_fanout(source_url, init, None, move || {
         Box::new(crate::hlssrc::HlsSrc::new(&url))
     })
 }
 
-// None when the init segment has no track a branch can take
 #[cfg(any(feature = "hls", feature = "dash"))]
 fn init_segment_fanout(
     location: &str,
     init: &[u8],
+    content: Option<StreamType>,
     make_source: impl Fn() -> Box<dyn DynSourceLoop> + Send + 'static,
 ) -> Option<UriFanout> {
-    let infos = crate::mp4demuxn::forwardable_streams(init);
+    let mut infos = crate::mp4demuxn::forwardable_streams(init);
+    infos.retain(|info| content.is_none_or(|content| StreamType::of(&info.caps) == content));
     if infos.is_empty() {
         return None;
     }
@@ -4029,24 +4052,14 @@ pub fn dash_streams(uri: &str, props: &[(String, String)]) -> Option<ContainerSt
 }
 
 #[cfg(feature = "dash")]
-fn dash_media_fanout(
-    uri: &str,
-    media: &FirstMedia,
-    make_source: impl Fn() -> Box<dyn DynSourceLoop> + Send + 'static,
-) -> Option<UriFanout> {
-    match media.encoding {
-        ByteStreamEncoding::MpegTs => ts_segment_fanout(&media.bytes, make_source),
-        _ => init_segment_fanout(uri, &media.bytes, make_source),
-    }
-}
-
-#[cfg(feature = "dash")]
 pub fn dash_uri_fanout(_reg: &Registry, uri: &str) -> Result<Option<UriFanout>, ParseError> {
     let url = uri.to_string();
     let media = mpd_source(uri).map(dash_first_media).unwrap_or_default();
-    Ok(media
-        .first()
-        .and_then(|media| dash_media_fanout(uri, media, move || Box::new(DashSrc::new(&*url)))))
+    Ok(media.first().and_then(|media| {
+        segmented_fanout(uri, media.encoding, &media.bytes, None, move || {
+            Box::new(DashSrc::new(&*url))
+        })
+    }))
 }
 
 // a separate audio AdaptationSet plays from a second source
@@ -4067,13 +4080,19 @@ pub fn dash_playbin(
             break;
         }
         let (url, content, origin) = (uri.to_string(), media.content, origin.clone());
-        fanouts.extend(dash_media_fanout(uri, &media, move || {
-            let source = DashSrc::new(&*url).with_shared_origin(origin.clone());
-            Box::new(match content {
-                Some(content) => source.with_content(content),
-                None => source,
-            })
-        }));
+        fanouts.extend(segmented_fanout(
+            uri,
+            media.encoding,
+            &media.bytes,
+            None,
+            move || {
+                let source = DashSrc::new(&*url).with_shared_origin(origin.clone());
+                Box::new(match content {
+                    Some(content) => source.with_content(content),
+                    None => source,
+                })
+            },
+        ));
     }
     merge_av_fanouts(reg, sinks, fanouts)
 }
@@ -4104,7 +4123,18 @@ pub fn hls_playbin(
         media,
         ..
     } = &playlists;
-    if media.first_init_segment().is_some() {
+    let audio_url = resolve_rendition(
+        master,
+        source_url,
+        variant.audio_group.as_deref(),
+        crate::hls::MediaType::Audio,
+        audio_lang.as_deref(),
+    );
+    let separate_audio = |audio_url: String| {
+        let fanouts = playlists.separate_audio_fanouts(audio_url);
+        merge_av_fanouts(reg, sinks, fanouts.into_iter().flatten())
+    };
+    if media.playlist.first_init_segment().is_some() {
         let Some(init) = playlists.init_segment() else {
             return Ok(None);
         };
@@ -4115,7 +4145,10 @@ pub fn hls_playbin(
                 return Ok(Some(g));
             }
         }
-        return build_hls_fmp4_fanout(reg, sinks, source_url, &init);
+        return match audio_url {
+            Some(audio_url) => separate_audio(audio_url),
+            None => build_hls_fmp4_fanout(reg, sinks, source_url, &init),
+        };
     }
     let streams = crate::hlssrc::variant_streams(master, variant);
     // Resolve the chosen renditions (M418 language pick): a SUBTITLES WebVTT
@@ -4128,13 +4161,6 @@ pub fn hls_playbin(
         variant.subtitles_group.as_deref(),
         crate::hls::MediaType::Subtitles,
         subtitle_lang.as_deref(),
-    );
-    let audio_url = resolve_rendition(
-        master,
-        source_url,
-        variant.audio_group.as_deref(),
-        crate::hls::MediaType::Audio,
-        audio_lang.as_deref(),
     );
 
     // An explicit `#closed-captions=` request overlays the in-SEI captions (M436),
@@ -4173,8 +4199,8 @@ pub fn hls_playbin(
     }
     // A separate audio rendition (no subtitle): the two-source A/V fan-out, the
     // variant carries video, the audio is a distinct rendition (M397).
-    if let Some(a) = &audio_url {
-        return build_hls_separate_fanout(reg, sinks, source_url, &streams, a);
+    if let Some(audio_url) = audio_url {
+        return separate_audio(audio_url);
     }
     let Some(first_segment) = playlists.first_segment() else {
         return Ok(None);

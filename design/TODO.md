@@ -275,8 +275,8 @@ libraries installed.
 - `uridecodebin name=d d.video_0 ! ... d.audio_0 ! ...` on an MPD or an HLS playlist
   with separate audio: a fan-out has one source, so only the video stream has a port.
 - `playbin` on an MPD: choose the audio AdaptationSet by language.
-- `playbin` on an HLS playlist with separate audio: one time origin for the two
-  sources, as the two `dashsrc` of an MPD have.
+- `playbin` on an fMP4 HLS playlist with separate audio: play the audio beside
+  `#closed-captions=`, and overlay a `SUBTITLES` rendition.
 - Properties that can change while a source runs (`SourceLoop::running_properties`)
   in the other sources, only `dashsrc` has one.
 - ROUTE: FEC repair packets.

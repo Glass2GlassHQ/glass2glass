@@ -58,8 +58,10 @@
 
 use core::future::Future;
 use core::pin::Pin;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -77,7 +79,9 @@ use g2g_core::{
 };
 
 use crate::abr::BandwidthEstimator;
-use crate::adaptiveseek::{unless_seek, FinishedOrSeek, LiveWindow};
+use crate::adaptiveseek::{
+    unless_seek, AdaptiveTimeline, FinishedOrSeek, LiveWindow, SharedOrigin,
+};
 use crate::cenc::{new_key_handle, CencKeyHandle, ContentKey};
 use crate::fetch::{
     byte_frame, get_bytes, get_bytes_retrying, get_range_bytes_retrying, get_text, get_text_query,
@@ -327,8 +331,9 @@ pub struct HlsSrc {
     low_latency: bool,
     cookies: String,
     // shared by the probe and the run, so a cookie the playlist response set reaches the segments
-    cookie_jar: Option<alloc::sync::Arc<reqwest::cookie::Jar>>,
+    cookie_jar: Option<Arc<reqwest::cookie::Jar>>,
     bus: Option<BusHandle>,
+    shared_clock: Option<SharedPlaylistClock>,
     configured: bool,
     latency: LatencyReport,
 }
@@ -351,9 +356,41 @@ impl HlsSrc {
             cookies: String::new(),
             cookie_jar: None,
             bus: None,
+            shared_clock: None,
             configured: false,
             latency: LatencyReport::ZERO,
         }
+    }
+
+    // every source on one clock plays in time with the others, whose playlists time their segments apart
+    pub(crate) fn with_shared_clock(mut self, clock: SharedPlaylistClock) -> Self {
+        self.shared_clock = Some(clock);
+        self
+    }
+
+    fn segment_ahead(
+        &self,
+        timeline: &mut AdaptiveTimeline,
+        media: &FetchedMedia<'_>,
+        discontinuity: bool,
+    ) -> Option<Segment> {
+        let pts_ns = || {
+            media
+                .timestamps
+                .earliest_pts_ns(media.bytes, media.playlist_start_ns)
+        };
+        let clocked = self.shared_clock.as_ref().zip(pts_ns());
+        let Some((clock, pts_ns)) = clocked else {
+            return timeline.segment_ahead(self, media.playlist_start_ns, discontinuity, pts_ns);
+        };
+        let placed = clock.place(
+            media.discontinuity_sequence,
+            media.playlist_start_ns,
+            pts_ns,
+        );
+        timeline.segment_ahead(self, placed.presentation_ns, discontinuity, || {
+            Some(placed.media_ns)
+        })
     }
 
     fn plays_parts(&self, media: &MediaPlaylist) -> bool {
@@ -657,18 +694,60 @@ fn is_client_error(status: u16) -> bool {
     reqwest::StatusCode::from_u16(status).is_ok_and(|code| code.is_client_error())
 }
 
+// the init segment, or the first segment of an MPEG-TS playlist, and when the first segment plays
+#[derive(Debug)]
+pub(crate) struct FirstMedia {
+    pub(crate) encoding: ByteStreamEncoding,
+    pub(crate) bytes: Vec<u8>,
+    discontinuity_sequence: u64,
+    // the first segment's media time less its playlist time, `None` without a timestamp
+    offset_ns: Option<i128>,
+}
+
+pub(crate) async fn first_media(
+    client: &reqwest::Client,
+    media_url: &str,
+    media: &MediaPlaylist,
+) -> Result<FirstMedia, G2gError> {
+    let init = init_segment_bytes(client, media_url, media).await?;
+    let index = first_segment_index(media)?;
+    let segment = first_segment_clear_bytes(client, media_url, media).await?;
+    let timestamps = init.as_deref().map_or(
+        SegmentTimestamps::MpegTs,
+        SegmentTimestamps::of_init_segment,
+    );
+    let playlist_start_ns = segment_start_ns(media, index);
+    let offset_ns = timestamps
+        .earliest_pts_ns(&segment, playlist_start_ns)
+        .map(|pts_ns| media_offset_ns(playlist_start_ns, pts_ns));
+    let (encoding, bytes) = match init {
+        Some(init) => (ByteStreamEncoding::IsoBmff, init),
+        None => (ByteStreamEncoding::MpegTs, segment),
+    };
+    Ok(FirstMedia {
+        encoding,
+        bytes,
+        discontinuity_sequence: discontinuity_sequence(media, index),
+        offset_ns,
+    })
+}
+
+fn first_segment_index(media: &MediaPlaylist) -> Result<usize, G2gError> {
+    media
+        .segments
+        .iter()
+        .position(|segment| !segment.gap && !segment.incomplete())
+        .ok_or(G2gError::CapsMismatch)
+}
+
 // SAMPLE-AES leaves the container clear, so only AES-128 is undone here
 pub(crate) async fn first_segment_clear_bytes(
     client: &reqwest::Client,
     media_url: &str,
     media: &MediaPlaylist,
 ) -> Result<Vec<u8>, G2gError> {
-    let (index, segment) = media
-        .segments
-        .iter()
-        .enumerate()
-        .find(|(_, segment)| !segment.gap && !segment.incomplete())
-        .ok_or(G2gError::CapsMismatch)?;
+    let index = first_segment_index(media)?;
+    let segment = &media.segments[index];
     let url = resolve_url(media_url, &segment.uri);
     let bytes = media_bytes(client, &url, segment.byte_range).await?;
     let Some(key) = segment
@@ -804,6 +883,15 @@ fn segment_start_ns(media: &MediaPlaylist, index: usize) -> u64 {
         .fold(0, u64::saturating_add)
 }
 
+// numbered alike in every playlist of a presentation
+fn discontinuity_sequence(media: &MediaPlaylist, index: usize) -> u64 {
+    let listed = media.segments[..=index]
+        .iter()
+        .filter(|segment| segment.discontinuity)
+        .count();
+    media.discontinuity_sequence.saturating_add(listed as u64)
+}
+
 // the playlist time of `reloaded`'s first segment, carried over the reload by media sequence as gst's hlsdemux does
 fn reloaded_window_start_ns(
     source: &impl LogSource,
@@ -885,6 +973,81 @@ struct QueuedMedia {
     segment: Option<Segment>,
 }
 
+// a payload and where its playlist lists it
+struct FetchedMedia<'a> {
+    bytes: &'a [u8],
+    timestamps: &'a SegmentTimestamps,
+    playlist_start_ns: u64,
+    discontinuity_sequence: u64,
+}
+
+// one clock for the HlsSrc of each playlist of a presentation
+#[derive(Debug, Default, Clone)]
+pub(crate) struct SharedPlaylistClock {
+    origin: SharedOrigin,
+    // media time less playlist time, by discontinuity sequence
+    media_offsets_ns: Arc<Mutex<BTreeMap<u64, i128>>>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct PlacedMedia {
+    presentation_ns: u64,
+    media_ns: u64,
+}
+
+impl SharedPlaylistClock {
+    // complete playlists play from their front, so the earliest of their tracks is at running time 0
+    pub(crate) fn of_complete_playlists<'a>(
+        first_media: impl IntoIterator<Item = &'a FirstMedia>,
+    ) -> Self {
+        let clock = Self::default();
+        clock.origin.get_or_init(|| 0);
+        for media in first_media {
+            let Some(offset_ns) = media.offset_ns else {
+                continue;
+            };
+            clock
+                .offsets()
+                .entry(media.discontinuity_sequence)
+                .and_modify(|earliest_ns| *earliest_ns = offset_ns.min(*earliest_ns))
+                .or_insert(offset_ns);
+        }
+        clock
+    }
+
+    fn offsets(&self) -> MutexGuard<'_, BTreeMap<u64, i128>> {
+        self.media_offsets_ns.lock().expect("clock poisoned")
+    }
+
+    // the first source into a discontinuity fixes its offset for the others
+    fn place(
+        &self,
+        discontinuity_sequence: u64,
+        playlist_start_ns: u64,
+        pts_ns: u64,
+    ) -> PlacedMedia {
+        let offset_ns = *self
+            .offsets()
+            .entry(discontinuity_sequence)
+            .or_insert_with(|| media_offset_ns(playlist_start_ns, pts_ns));
+        match u64::try_from(i128::from(pts_ns) - offset_ns) {
+            Ok(presentation_ns) => PlacedMedia {
+                presentation_ns,
+                media_ns: pts_ns,
+            },
+            // media ahead of the presentation's start is decoded and not presented
+            Err(_) => PlacedMedia {
+                presentation_ns: 0,
+                media_ns: offset_ns as u64,
+            },
+        }
+    }
+}
+
+fn media_offset_ns(playlist_start_ns: u64, pts_ns: u64) -> i128 {
+    i128::from(pts_ns) - i128::from(playlist_start_ns)
+}
+
 // how the demuxer after this source reads the timestamps of a media segment
 #[derive(Debug)]
 enum SegmentTimestamps {
@@ -896,6 +1059,13 @@ enum SegmentTimestamps {
 }
 
 impl SegmentTimestamps {
+    fn of_init_segment(init: &[u8]) -> Self {
+        crate::fmp4::parse_header(init).map_or(
+            Self::Fmp4WithoutVideo(first_track_timeline(init)),
+            Self::Fmp4,
+        )
+    }
+
     fn earliest_pts_ns(&self, segment: &[u8], playlist_start_ns: u64) -> Option<u64> {
         match self {
             Self::MpegTs => crate::tsdemux::earliest_pts_ns(segment),
@@ -1173,7 +1343,8 @@ impl SourceLoop for HlsSrc {
             } else {
                 SegmentTimestamps::MpegTs
             };
-            let mut timeline = crate::adaptiveseek::AdaptiveTimeline::new(None);
+            let mut timeline =
+                AdaptiveTimeline::new(self.shared_clock.as_ref().map(|clock| clock.origin.clone()));
             // the playlist time of `media.segments[0]`, 0 in the first playlist loaded
             let mut window_start_ns = 0u64;
             // a seek taken while a download was in flight
@@ -1243,10 +1414,7 @@ impl SourceLoop for HlsSrc {
                         if text_mode {
                             init_tracks = tracks;
                         } else if !bytes.is_empty() {
-                            segment_timestamps = crate::fmp4::parse_header(&bytes).map_or(
-                                SegmentTimestamps::Fmp4WithoutVideo(first_track_timeline(&bytes)),
-                                SegmentTimestamps::Fmp4,
-                            );
+                            segment_timestamps = SegmentTimestamps::of_init_segment(&bytes);
                             window.admit(
                                 QueuedMedia {
                                     bytes,
@@ -1338,11 +1506,17 @@ impl SourceLoop for HlsSrc {
                                 );
                                 if !bytes.is_empty() {
                                     let start_ns = window_start_ns + segment_start_ns(&media, idx);
-                                    let segment_ahead = timeline.segment_ahead(
-                                        &*self,
-                                        start_ns,
+                                    let segment_ahead = self.segment_ahead(
+                                        &mut timeline,
+                                        &FetchedMedia {
+                                            bytes: &bytes,
+                                            timestamps: &segment_timestamps,
+                                            playlist_start_ns: start_ns,
+                                            discontinuity_sequence: discontinuity_sequence(
+                                                &media, idx,
+                                            ),
+                                        },
                                         segment.discontinuity && part_index == 0,
-                                        || segment_timestamps.earliest_pts_ns(&bytes, start_ns),
                                     );
                                     window.admit(
                                         QueuedMedia {
@@ -1529,11 +1703,15 @@ impl SourceLoop for HlsSrc {
                             };
                             if !bytes.is_empty() {
                                 let start_ns = window_start_ns + segment_start_ns(&media, idx);
-                                let segment_ahead = timeline.segment_ahead(
-                                    &*self,
-                                    start_ns,
+                                let segment_ahead = self.segment_ahead(
+                                    &mut timeline,
+                                    &FetchedMedia {
+                                        bytes: &bytes,
+                                        timestamps: &segment_timestamps,
+                                        playlist_start_ns: start_ns,
+                                        discontinuity_sequence: discontinuity_sequence(&media, idx),
+                                    },
                                     segment.discontinuity,
-                                    || segment_timestamps.earliest_pts_ns(&bytes, start_ns),
                                 );
                                 window.admit(
                                     QueuedMedia {
@@ -2188,5 +2366,29 @@ mod tests {
         assert_eq!(subs[0].language.as_deref(), Some("en"));
         assert_eq!(subs[1].uri.as_deref(), Some("s/fr.m3u8"));
         assert!(subs.iter().all(|s| !s.video));
+    }
+
+    #[test]
+    fn a_shared_clock_keeps_the_tracks_of_a_discontinuity_together() {
+        const PLAYLIST_START_NS: u64 = 6_000_000_000;
+        const VIDEO_PTS_NS: u64 = 1_200_000_000;
+        const AUDIO_PTS_NS: u64 = 1_000_000_000;
+        let clock = SharedPlaylistClock::default();
+        let video = clock.place(1, PLAYLIST_START_NS, VIDEO_PTS_NS);
+        let audio = clock.place(1, PLAYLIST_START_NS, AUDIO_PTS_NS);
+        assert_eq!(video.presentation_ns, PLAYLIST_START_NS);
+        assert_eq!(
+            video.presentation_ns - audio.presentation_ns,
+            VIDEO_PTS_NS - AUDIO_PTS_NS
+        );
+        // the first track in is at presentation time 0, so the media ahead of it is cut
+        clock.place(0, 0, VIDEO_PTS_NS);
+        assert_eq!(
+            clock.place(0, 0, AUDIO_PTS_NS),
+            PlacedMedia {
+                presentation_ns: 0,
+                media_ns: VIDEO_PTS_NS
+            }
+        );
     }
 }

@@ -10,16 +10,19 @@ use std::path::Path;
 use std::pin::Pin;
 use std::sync::Mutex;
 
+use g2g_core::frame::FrameTiming;
 use g2g_core::runtime::LaunchFactory;
 use g2g_core::{
-    AsyncElement, ByteStreamEncoding, Caps, CapsConstraint, ConfigureOutcome, G2gError, OutputSink,
-    PipelinePacket, Segment, StreamType,
+    AsyncElement, ByteStreamEncoding, Caps, CapsConstraint, ConfigureOutcome, G2gError,
+    MultiInputElement, OutputSink, PipelinePacket, PropValue, Segment, StreamType,
 };
+use g2g_plugins::hlsmultivariantsink::HlsMultivariantSink;
 use g2g_plugins::tsmuxn::TsMux;
 
 use crate::cenc_fixture::{demux, fixture, Track};
 use crate::dash_fixture::{cmaf_mux, dash_sink, end_inputs, feed_segments, mux};
-use crate::launch::{file_uri, registry, try_run};
+use crate::hls_mux_fixture::{bytestream, frame, NullSink};
+use crate::launch::{file_uri, launch_path, registry, try_run};
 
 pub(crate) const CONTAINERS: [ByteStreamEncoding; 2] =
     [ByteStreamEncoding::IsoBmff, ByteStreamEncoding::MpegTs];
@@ -81,12 +84,10 @@ pub(crate) async fn source_tracks() -> [Track; 2] {
     tracks.try_into().unwrap()
 }
 
-// an AdaptationSet for the video and one for the audio
-pub(crate) async fn package(
-    dir: &Path,
+async fn mux_tracks(
     encoding: ByteStreamEncoding,
-    tracks: &[Track; 2],
-) -> String {
+    tracks: &[Track],
+) -> Vec<Vec<(Vec<u8>, FrameTiming)>> {
     let mut inputs = Vec::new();
     for Track { caps, frames } in tracks {
         inputs.push(match encoding {
@@ -94,6 +95,62 @@ pub(crate) async fn package(
             _ => mux(cmaf_mux(), caps, frames).await,
         });
     }
+    inputs
+}
+
+const AUDIO_GROUP: &str = "audio";
+
+// a variant for the first track, and an audio rendition for each track after it with its language
+pub(crate) async fn package_hls(
+    dir: &Path,
+    encoding: ByteStreamEncoding,
+    tracks: &[Track],
+    audio_languages: &[&str],
+) -> String {
+    let master = dir.join("master.m3u8");
+    let inputs = mux_tracks(encoding, tracks).await;
+    let mut sink = HlsMultivariantSink::new(inputs.len());
+    let mut set = |name: &str, value| sink.set_property(name, value).unwrap();
+    let text = |value: &str| PropValue::Str(value.to_string());
+    set(
+        "multivariant-playlist-location",
+        text(&launch_path(&master)),
+    );
+    set("target-duration", PropValue::Uint(1));
+    set("playlist-length", PropValue::Uint(0));
+    set("max-files", PropValue::Uint(0));
+    set("sink0-audio-group", text(AUDIO_GROUP));
+    for (rendition, language) in audio_languages.iter().enumerate() {
+        let input = rendition + 1;
+        set(&format!("sink{input}-rendition"), text("audio"));
+        set(&format!("sink{input}-group-id"), text(AUDIO_GROUP));
+        set(&format!("sink{input}-name"), text(language));
+        set(&format!("sink{input}-language"), text(language));
+    }
+    for (input, frames) in inputs.iter().enumerate() {
+        sink.configure_pipeline(input, &bytestream(encoding))
+            .unwrap();
+        for (bytes, timing) in frames {
+            sink.process(input, frame(bytes.clone(), *timing), &mut NullSink)
+                .await
+                .unwrap();
+        }
+    }
+    for input in 0..inputs.len() {
+        sink.process(input, PipelinePacket::Eos, &mut NullSink)
+            .await
+            .unwrap();
+    }
+    file_uri(&master)
+}
+
+// an AdaptationSet for the video and one for the audio
+pub(crate) async fn package(
+    dir: &Path,
+    encoding: ByteStreamEncoding,
+    tracks: &[Track; 2],
+) -> String {
+    let inputs = mux_tracks(encoding, tracks).await;
     let mut sink = dash_sink(dir, inputs.len(), 1);
     feed_segments(&mut sink, encoding, &inputs).await;
     end_inputs(&mut sink, inputs.len()).await;
