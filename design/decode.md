@@ -378,6 +378,60 @@ needs none.
 streams of 90 pictures: all six formats, the default settings, a bitrate target,
 low delay and open-loop keyframes.
 
+## Jpeg2000Dec
+
+`jpeg2000dec` (feature `jpeg2000`) decodes JPEG 2000 and HTJ2K with the pure-Rust
+`primejpeg` crate, pinned to an exact version. It takes one codestream or JP2 file
+per buffer. `jpeg2000.rs` reads the headers for it and for `jpeg2000parse`, and
+only the codestream reaches the crate, so a JP2 file cannot link to other files.
+
+The picture size, component count and tile count are checked before anything is
+allocated, under the still-image budget of 16384 samples a side and 256 MiB. The
+crate's own limit, 1 GiB for one decode, bounds what precincts and code-blocks add.
+That limit is one setting for the whole process. A damaged picture decodes around
+the damage with a warning, and one that cannot be decoded fails the element.
+
+The output format follows the codestream:
+
+| Picture | Output |
+| :--- | :--- |
+| 4:2:0, 4:2:2, 4:4:4 YCbCr | the planar format of the same subsampling at 8, 10 or 12 bits, whichever holds the depth, and 12 for deeper ones |
+| RGB | `RGB` or `RGBA` up to 8 bits, `GBR_10LE` above |
+| digital cinema profile | `GBR_10LE`, converted to BT.709 primaries and the sRGB transfer |
+| grey | luma with neutral chroma, tagged full range |
+
+A codestream does not say whether three full-size components are RGB or YCbCr. The
+matrix in the caps decides, and without one they are RGB, as in ffmpeg. Cinema
+pictures are X'Y'Z' (SMPTE ST 428-1), recognised by the `Rsiz` profile. Their
+reference white of 48 cd/m2 maps to full white. swscale, and so `ffmpegdec`, leaves
+it at 96 percent, because the code range peaks at 52.37 cd/m2.
+
+`lowres` has the values it has on `ffmpegdec` (`lowres.rs`) and stops at the number
+of wavelet levels in the stream.
+
+`decodebin` prefers it to `ffmpegdec` (rank 1). Measured on 2026-12-22 on an EPYC
+7542 (32 cores, 64 threads) under Windows with ffmpeg 8.1: a release `g2g-launch`,
+`filesrc ! jpeg2000parse ! decoder ! fakesink` over 100 copies of one noisy
+`testsrc2` picture, wall time divided by pictures. The cinema picture is 1998x1080
+at 1.3 MB, the largest a 24 fps 2K DCP allows. The other is 1920x1080 10-bit 4:2:2
+at 0.49 MB.
+
+| decoder | 2K cinema | 1080p 4:2:2 |
+| :--- | ---: | ---: |
+| `jpeg2000dec` | 19 ms | 17 ms |
+| `ffmpegdec`, frame threads | 39 ms | 15 ms |
+| `ffmpegdec`, slice threads, the choice for a live source | 393 ms | 163 ms |
+| `jpeg2000dec`, 1 thread | 208 ms | 79 ms |
+| `ffmpegdec`, 1 thread | 399 ms | 158 ms |
+| `jpeg2000dec`, half size | 13 ms | 11 ms |
+| `ffmpegdec`, half size, frame threads | 16 ms | 6 ms |
+
+`jpeg2000dec` splits one picture over its threads and holds none back, while frame
+threads hold one picture each.
+
+Against ffmpeg 8.1, reversible streams decode to the same samples, and irreversible
+ones differ by at most 1 on both pictures above and on an ffmpeg-encoded one.
+
 ## FfmpegVideoEnc
 
 `FfmpegVideoEnc` (`g2g-plugins/src/ffmpegenc.rs`, feature `ffmpeg`,

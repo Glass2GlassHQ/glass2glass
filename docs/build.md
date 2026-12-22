@@ -102,6 +102,7 @@ cargo check -p g2g-plugins --no-default-features
 | `MjpegDec` / `MjpegEnc` (pure Rust) | `mjpeg`, `mjpeg-encode` | none |
 | `PngDec` / `PngEnc` (pure Rust) | `png` | none |
 | `WebPDec` (lossy + lossless, pure Rust) | `webp` | none |
+| `Jpeg2000Dec` (`jpeg2000dec`, pure Rust) | `jpeg2000` | none |
 | `AnalyticsOverlay` (CPU) / `VelloAnalyticsOverlay` (GPU) (detection boxes, segmentation masks, ROIs) / `WgpuSink` | `analytics`, `vello-overlay`, `wgpu-sink` | wgpu (GPU variants) |
 | `H264SeiInserter` / `H265SeiInserter` (write a frame's SEI user data metadata into its access unit) | `metadata` | none |
 | `Tracker` (ByteTrack: a persistent track id on each detection) | `analytics` | none |

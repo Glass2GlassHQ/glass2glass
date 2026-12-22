@@ -2232,7 +2232,7 @@ known, and otherwise reads again from byte 0. Clip-wrapped sound alone lands on
 the target's sample. Encrypted essence fails the read.
 
 `VideoCodec::Jpeg2000` is a JPEG 2000 codestream per frame, GStreamer's
-`image/x-jpc`, decoded by `ffmpegdec` through libavcodec's `JPEG2000` codec id.
+`image/x-jpc`, decoded by `jpeg2000dec` or `ffmpegdec` (see [decode.md](decode.md)).
 
 ## MPEG-1 and MPEG-2 video
 

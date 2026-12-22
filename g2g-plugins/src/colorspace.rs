@@ -527,6 +527,14 @@ impl TransferCurve {
             false => powf((value + self.alpha - 1.0) / self.alpha, 1.0 / self.exponent),
         }
     }
+
+    #[cfg(feature = "jpeg2000")]
+    fn encode(&self, light: f64) -> f64 {
+        match light <= self.linear_break {
+            true => light * self.slope,
+            false => self.alpha * powf(light, self.exponent) - (self.alpha - 1.0),
+        }
+    }
 }
 
 /// PQ's peak (SMPTE ST 2084), the light its signal 1.0 names.
@@ -804,6 +812,17 @@ fn gamut_matrix(source: ColorPrimaries, target: ColorPrimaries) -> Result<[[f32;
         }
     }
     Ok(out)
+}
+
+#[cfg(feature = "jpeg2000")]
+pub(crate) fn linear_to_srgb(light: f64) -> f64 {
+    SRGB_CURVE.encode(light)
+}
+
+#[cfg(feature = "jpeg2000")]
+pub(crate) fn xyz_to_bt709() -> Option<[[f32; 3]; 3]> {
+    let inverse = invert(&rgb_to_xyz(&chromaticities(ColorPrimaries::Bt709)?)?)?;
+    Some(inverse.map(|row| row.map(|cell| cell as f32)))
 }
 
 fn multiply_vector(matrix: &[[f64; 3]; 3], vector: [f64; 3]) -> [f64; 3] {

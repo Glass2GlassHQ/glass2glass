@@ -1500,7 +1500,7 @@ fn set_lowres_on_decoders(graph: &mut Graph<GraphNode>, lowres: Lowres) {
                     LOWRES_PROPERTY,
                     g2g_core::PropValue::Str(lowres.nick().into()),
                 )
-                .expect("ffmpegdec takes every Lowres nick");
+                .expect("lowres takes every Lowres nick");
         }
     }
 }

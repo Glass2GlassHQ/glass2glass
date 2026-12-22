@@ -113,6 +113,7 @@ use ffmpeg::Error as FfError;
 use ffmpeg_next as ffmpeg;
 
 use crate::inputstamp::{InputStamp, PendingInputStamps};
+pub use crate::lowres::Lowres;
 use crate::yuv::downsample_chroma_420;
 use g2g_core::caps::frame_period_ns_or_assumed;
 use g2g_core::frame::Frame;
@@ -407,42 +408,6 @@ impl ThreadType {
             "auto" => Some(Self::Auto),
             "frame" => Some(Self::Frame),
             "slice" => Some(Self::Slice),
-            _ => None,
-        }
-    }
-}
-
-// gst-libav's `lowres`, libavcodec halves each dimension per level
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum Lowres {
-    #[default]
-    Full,
-    Half,
-    Quarter,
-}
-
-impl Lowres {
-    fn level(self) -> i32 {
-        match self {
-            Self::Full => 0,
-            Self::Half => 1,
-            Self::Quarter => 2,
-        }
-    }
-
-    pub fn nick(self) -> &'static str {
-        match self {
-            Self::Full => "full",
-            Self::Half => "1/2-size",
-            Self::Quarter => "1/4-size",
-        }
-    }
-
-    fn from_nick(nick: &str) -> Option<Self> {
-        match nick {
-            "full" => Some(Self::Full),
-            "1/2-size" => Some(Self::Half),
-            "1/4-size" => Some(Self::Quarter),
             _ => None,
         }
     }
@@ -1331,10 +1296,7 @@ impl FfmpegVideoDec {
             (*raw).thread_count = self.max_threads as i32;
             (*raw).thread_type = self.thread_type.ff_bits(self.live);
             // avcodec_open2 logs a warning for a lowres above the decoder's max_lowres, zero for most decoders
-            (*raw).lowres = self
-                .lowres
-                .level()
-                .min(i32::from((*codec.as_ptr()).max_lowres));
+            (*raw).lowres = self.lowres.level().min((*codec.as_ptr()).max_lowres).into();
         }
         if let DecoderCodec::Typed(VideoCodec::ProRes { variant }) = target {
             // SAFETY: freshly allocated, not-yet-opened context; the ProRes

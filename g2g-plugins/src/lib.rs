@@ -1171,7 +1171,7 @@ pub mod mp4audiosink;
 pub mod mp4audiosrc;
 #[cfg(feature = "std")]
 mod mp4box;
-// JPEG 2000 codestream and JP2 headers.
+// JPEG 2000 codestream and JP2 headers, for the parser and the pure-Rust codec.
 #[cfg(feature = "std")]
 mod jpeg2000;
 // Dolby Vision configuration records and the sample entries and codec strings they set
@@ -1845,6 +1845,19 @@ pub mod pngenc;
 // WebP stills via the pure-Rust image-webp crate (no system deps).
 #[cfg(feature = "webp")]
 pub mod webpdec;
+
+// JPEG 2000 and HTJ2K decode via the pure-Rust primejpeg crate (no system deps).
+#[cfg(feature = "jpeg2000")]
+pub mod jpeg2000dec;
+
+#[cfg(any(
+    feature = "jpeg2000",
+    all(
+        any(target_os = "linux", target_os = "macos", windows),
+        feature = "ffmpeg"
+    )
+))]
+mod lowres;
 
 #[cfg(feature = "hqdn3d")]
 pub mod hqdn3d;

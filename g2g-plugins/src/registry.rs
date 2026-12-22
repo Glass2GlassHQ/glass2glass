@@ -164,6 +164,8 @@ use crate::fmp4demux::Fmp4Demux;
 use crate::hlssrc::HlsSrc;
 #[cfg(feature = "http-src")]
 use crate::httpsrc::HttpSrc;
+#[cfg(feature = "jpeg2000")]
+use crate::jpeg2000dec::Jpeg2000Dec;
 #[cfg(all(target_os = "linux", feature = "kms-sink"))]
 use crate::kmssink::KmsSink;
 #[cfg(all(target_os = "linux", feature = "libcamera"))]
@@ -2368,6 +2370,10 @@ fn ffmpegdec_pinned_output_format(out: &Caps) -> Option<crate::ffmpegdec::Output
     })
 }
 
+// measured 2026-12-22, see design/decode.md
+#[cfg(feature = "jpeg2000")]
+const PRIMEJPEG_OVER_FFMPEG_RANK: i16 = 1;
+
 // measured 2026-10-20, see design/decode.md
 #[cfg(all(target_os = "macos", feature = "vtdecode"))]
 const VIDEOTOOLBOX_OVER_FFMPEG_RANK: i16 = 1;
@@ -2628,6 +2634,11 @@ fn register_autoplug_candidates(reg: &mut Registry) {
     reg.register(ElementFactory::of::<PngDec>("pngdec", |_| {
         Box::new(PngDec::new())
     }));
+    #[cfg(feature = "jpeg2000")]
+    reg.register(
+        ElementFactory::of::<Jpeg2000Dec>("jpeg2000dec", |_| Box::new(Jpeg2000Dec::new()))
+            .rank(PRIMEJPEG_OVER_FFMPEG_RANK),
+    );
     reg.register(ElementFactory::of::<PnmDec>("pnmdec", |_| {
         Box::new(PnmDec::new())
     }));
@@ -3407,6 +3418,7 @@ pub static FEATURE_GATED_ELEMENTS: &[FeatureGatedElement] = &{
         "pngdec" => "png";
         "pngenc" => "png";
         "webpdec" => "webp";
+        "jpeg2000dec" => "jpeg2000";
         "hqdn3d" => "hqdn3d";
         "dav1ddec" => "dav1d";
         "rav1ddec" => "rav1d";
@@ -3765,6 +3777,10 @@ fn register_feature_gated(reg: &mut Registry) {
     #[cfg(feature = "dav2d")]
     reg.register_launch(LaunchFactory::of::<Dav2dDec>("dav2ddec", || {
         Box::new(Dav2dDec::new())
+    }));
+    #[cfg(feature = "jpeg2000")]
+    reg.register_launch(LaunchFactory::of::<Jpeg2000Dec>("jpeg2000dec", || {
+        Box::new(Jpeg2000Dec::new())
     }));
     #[cfg(feature = "mjpeg-encode")]
     reg.register_launch(LaunchFactory::of::<MjpegEnc>("mjpegenc", || {

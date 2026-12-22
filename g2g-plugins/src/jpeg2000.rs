@@ -26,12 +26,16 @@ const COMPONENT_BYTES: usize = 3;
 const MAX_COMPONENTS: usize = 4;
 const MAX_PRECISION: u8 = 38;
 const MAX_TILES: u64 = 65535;
+#[cfg(feature = "jpeg2000")]
+const PART_2_CAPABILITY: u16 = 0x8000;
 // ISO/IEC 15444-1 table A.10: 2K, 4K, scalable 2K, scalable 4K and long-term storage cinema
 const CINEMA_CAPABILITIES: core::ops::RangeInclusive<u16> = 3..=7;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ComponentLayout {
     pub(crate) precision: u8,
+    #[cfg(feature = "jpeg2000")]
+    pub(crate) signed: bool,
     pub(crate) horizontal_step: u8,
     pub(crate) vertical_step: u8,
 }
@@ -80,6 +84,8 @@ impl ImageSize {
             .map(|&[depth, horizontal_step, vertical_step]| {
                 let component = ComponentLayout {
                     precision: (depth & 0x7F) + 1,
+                    #[cfg(feature = "jpeg2000")]
+                    signed: depth & 0x80 != 0,
                     horizontal_step,
                     vertical_step,
                 };
@@ -95,6 +101,11 @@ impl ImageSize {
             height,
             components,
         })
+    }
+
+    #[cfg(feature = "jpeg2000")]
+    pub(crate) fn has_part_2_extensions(&self) -> bool {
+        self.capabilities & PART_2_CAPABILITY != 0
     }
 
     // digital cinema pictures are CIE XYZ, and the codestream names only the cinema profile

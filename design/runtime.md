@@ -1146,8 +1146,9 @@ their deadline and inside `max-lateness`, and `estimated-vf-fps`, from the last 
 frame durations as mpv's is. All of them clear on `stop`.
 `set_lowres` (feature `ffmpeg`), mpv's `vd-lavc-o=lowres`, sets `lowres` on every
 node that declares it when the next file loads. `ffmpegdec` caps it at the codec's
-`max_lowres`, so JPEG 2000, MPEG-1/2, MPEG-4 Part 2 and H.263 decode smaller while
-the other codecs keep their size. A timeline's clips decode inside `edlsrc`, which
+`max_lowres` and `jpeg2000dec` at the stream's wavelet levels, so JPEG 2000,
+MPEG-1/2, MPEG-4 Part 2 and H.263 decode smaller while the other codecs keep
+their size. A timeline's clips decode inside `edlsrc`, which
 the setting does not reach. A render
 context sets `osd-dimensions` from the rectangle the renderer letterboxed the
 picture into: the target's size and the bars on each side of the picture.
