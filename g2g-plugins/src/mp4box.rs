@@ -237,6 +237,9 @@ pub(crate) fn prft(reference_track_id: u32, ntp: u64, media_time: u64) -> Vec<u8
 }
 
 #[cfg(feature = "dash")]
+pub(crate) const UNKNOWN_EVENT_DURATION: u32 = u32::MAX;
+
+#[cfg(feature = "dash")]
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct EventMessage<'a> {
     pub(crate) scheme_id_uri: &'a str,
@@ -250,10 +253,14 @@ pub(crate) struct EventMessage<'a> {
 // ISO/IEC 23009-1 5.10.3.3 emsg version 1, whose time counts on the track's timeline, with an empty value
 #[cfg(feature = "dash")]
 pub(crate) fn emsg(event: EventMessage<'_>) -> Vec<u8> {
-    const UNKNOWN_DURATION: u32 = u32::MAX;
     let mut p = event.timescale.to_be_bytes().to_vec();
     p.extend_from_slice(&event.presentation_time.to_be_bytes());
-    p.extend_from_slice(&event.duration.unwrap_or(UNKNOWN_DURATION).to_be_bytes());
+    p.extend_from_slice(
+        &event
+            .duration
+            .unwrap_or(UNKNOWN_EVENT_DURATION)
+            .to_be_bytes(),
+    );
     p.extend_from_slice(&event.id.to_be_bytes());
     p.extend_from_slice(event.scheme_id_uri.as_bytes());
     // the end of scheme_id_uri, then an empty value
@@ -263,6 +270,68 @@ pub(crate) fn emsg(event: EventMessage<'_>) -> Vec<u8> {
 }
 
 // --- readers ---------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EventStart {
+    // version 0, counted from the earliest presentation time of the segment
+    AfterSegmentStart(u32),
+    // version 1, on the track's timeline
+    MediaTime(u64),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ParsedEventMessage<'a> {
+    pub(crate) scheme_id_uri: &'a [u8],
+    pub(crate) value: &'a [u8],
+    pub(crate) timescale: u32,
+    pub(crate) start: EventStart,
+    pub(crate) duration: u32,
+    pub(crate) id: u32,
+    pub(crate) message: &'a [u8],
+}
+
+// ISO/IEC 23009-1 5.10.3.3: version 0 opens on the two strings, version 1 ends its fixed fields with them
+pub(crate) fn parse_emsg(payload: &[u8]) -> Result<ParsedEventMessage<'_>, G2gError> {
+    fn c_string(payload: &[u8], at: usize) -> Result<(&[u8], usize), G2gError> {
+        let rest = payload.get(at..).ok_or(G2gError::CapsMismatch)?;
+        let len = rest
+            .iter()
+            .position(|&byte| byte == 0)
+            .ok_or(G2gError::CapsMismatch)?;
+        Ok((&rest[..len], at + len + 1))
+    }
+    const VERSION_1_STRINGS_AT: usize = 24;
+    let version = *payload.first().ok_or(G2gError::CapsMismatch)?;
+    let strings_at = match version {
+        0 => FULL_BOX_HEADER_LEN,
+        _ => VERSION_1_STRINGS_AT,
+    };
+    let (scheme_id_uri, at) = c_string(payload, strings_at)?;
+    let (value, strings_end) = c_string(payload, at)?;
+    let (timescale_at, start, duration_at, message_at) = match version {
+        0 => (
+            strings_end,
+            EventStart::AfterSegmentStart(be32(payload, strings_end + 4)?),
+            strings_end + 8,
+            strings_end + 16,
+        ),
+        _ => (
+            FULL_BOX_HEADER_LEN,
+            EventStart::MediaTime(be64(payload, 8)?),
+            16,
+            strings_end,
+        ),
+    };
+    Ok(ParsedEventMessage {
+        scheme_id_uri,
+        value,
+        timescale: be32(payload, timescale_at)?,
+        start,
+        duration: be32(payload, duration_at)?,
+        id: be32(payload, duration_at + 4)?,
+        message: payload.get(message_at..).ok_or(G2gError::CapsMismatch)?,
+    })
+}
 
 /// Total length of the box at the start of `buf`. `Ok(None)` means the 8-byte
 /// header (or the 64-bit large-size header) isn't fully buffered yet. Once the

@@ -853,6 +853,15 @@ impl Representation {
         }
     }
 
+    pub(crate) fn presentation_time_offset_ns(&self) -> u64 {
+        let offset = match &self.source {
+            SegmentSource::Template(template) => template.presentation_time_offset,
+            SegmentSource::List(list) => list.presentation_time_offset,
+            SegmentSource::Base(base) => base.presentation_time_offset,
+        };
+        ticks_to_ns(offset, self.timescale())
+    }
+
     /// The init segment, if any: its URL (empty = the `BaseURL` resource) and an
     /// optional byte range. The source loop resolves the URL against the base.
     pub fn init(&self) -> Option<(String, Option<ByteRange>)> {

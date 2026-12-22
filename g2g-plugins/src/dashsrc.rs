@@ -75,7 +75,7 @@ use g2g_core::time::ticks_to_ns;
 use g2g_core::{
     g2g_debug, g2g_error, g2g_warn, BusHandle, ByteStreamEncoding, Caps, CapsConstraint, CapsSet,
     ConfigureOutcome, ElementMetadata, G2gError, OutputSink, PipelinePacket, PropError, PropKind,
-    PropValue, PropertySpec, RunningProperties, Seek, StreamType,
+    PropValue, PropertySpec, RunningProperties, Seek, Segment, StreamType,
 };
 
 use crate::abr::BandwidthEstimator;
@@ -85,6 +85,7 @@ use crate::adaptiveseek::{
 use crate::cenc::{new_key_handle, sample_kids, CencKeyHandle};
 use crate::clearkey::{default_kids, LicenseClient};
 use crate::dashclock::{local_now_unix, RequestSpan, ServerClock};
+use crate::dashevents::{SegmentPlace, SpliceCue, SpliceEventReader};
 use crate::dashtiles::{
     state_absent_tiles, BaseSegment, Selection, SelectionId, TileView, VisibleRegionController,
 };
@@ -289,6 +290,23 @@ async fn fetch_named_keys(
     }
 }
 
+struct FetchedMedia {
+    segment_ahead: Option<Segment>,
+    cues_ahead: Vec<SpliceCue>,
+    bytes: Vec<u8>,
+}
+
+async fn push_cues(
+    cues: Vec<SpliceCue>,
+    out: &mut dyn OutputSink,
+    sequence: u64,
+) -> Result<(), G2gError> {
+    for cue in cues {
+        out.push(cue.into_packet(sequence)).await?;
+    }
+    Ok(())
+}
+
 /// Consume a segment response chunk by chunk, pushing each complete CMAF
 /// chunk (`styp` / `moof`+`mdat`) downstream as it arrives instead of waiting for
 /// the whole body, which is what a low-latency packager writing an open segment
@@ -302,6 +320,7 @@ async fn stream_segment_chunks(
     sequence: &mut u64,
     licenses: &mut Option<LicenseClient>,
     retry: FetchRetry,
+    mut cues_ahead_of: impl FnMut(&[u8]) -> Vec<SpliceCue>,
 ) -> Result<usize, G2gError> {
     let mut resp = get_response_retrying(client, url, MAX_SEGMENT_BYTES, retry).await?;
     let mut chunker = CmafChunker::new(MAX_SEGMENT_BYTES);
@@ -311,6 +330,7 @@ async fn stream_segment_chunks(
         chunker.feed(&bytes)?;
         while let Some(chunk) = chunker.next_chunk()? {
             fetch_named_keys(client, licenses, &chunk).await;
+            push_cues(cues_ahead_of(&chunk), out, *sequence).await?;
             out.push(PipelinePacket::DataFrame(byte_frame(chunk, *sequence)))
                 .await?;
             *sequence += 1;
@@ -835,6 +855,7 @@ impl SourceLoop for DashSrc {
             let mut init_tracks: Vec<crate::fmp4::TrackHeader> = Vec::new();
             // the first playing AdaptationSet's license server, for the keys its samples name
             let mut licenses: Option<LicenseClient> = None;
+            let mut splice_events = SpliceEventReader::default();
             let mut timeline = AdaptiveTimeline::new(self.shared_origin.clone());
             if mpd.dynamic {
                 period_idx =
@@ -863,6 +884,10 @@ impl SourceLoop for DashSrc {
                     }
                     return Err(G2gError::CapsMismatch);
                 };
+                // the events go out once when one source plays the video and another the audio
+                let sends_events = period
+                    .adaptation_set(None)
+                    .is_some_and(|lead| core::ptr::eq(lead, set));
                 let selection = Selection::of(period, set, sel_cap(&estimator), self.tile_view())
                     .ok_or(G2gError::CapsMismatch)?;
                 let mut rep = selection.representation;
@@ -910,6 +935,7 @@ impl SourceLoop for DashSrc {
                         self.url
                     );
                     out.push(PipelinePacket::Flush).await?;
+                    splice_events.forget_sent();
                     period_idx = mpd.live_period_index(clock.now_unix(), delay_secs);
                     last_played = None;
                     last_played_file = None;
@@ -964,6 +990,7 @@ impl SourceLoop for DashSrc {
                         // Queued lookahead is pre-seek media: drop it (and
                         // re-arm the prebuffer fill) before flushing.
                         window.clear();
+                        splice_events.forget_sent();
                         out.push(PipelinePacket::Flush).await?;
                         period_idx = mpd.period_index_at(seek.start as f64 / 1_000_000_000.0);
                         seek_target_ns = Some(seek.start);
@@ -1013,7 +1040,12 @@ impl SourceLoop for DashSrc {
                                 init_tracks = crate::fmp4::parse_all_tracks(&bytes)?;
                             }
                             if !bytes.is_empty() {
-                                window.admit((bytes, None), 0);
+                                let init = FetchedMedia {
+                                    segment_ahead: None,
+                                    cues_ahead: Vec::new(),
+                                    bytes,
+                                };
+                                window.admit(init, 0);
                             }
                         }
                         init_emitted = true;
@@ -1054,6 +1086,30 @@ impl SourceLoop for DashSrc {
                                 let period_time_ns = to_ns(seg.time, timescale);
                                 let presentation_start_ns =
                                     period_start_ns.saturating_add(period_time_ns);
+                                let place = SegmentPlace {
+                                    period_start_ns,
+                                    start_ns: period_time_ns,
+                                    duration_ns: to_ns(seg.duration, timescale),
+                                    presentation_time_offset_ns: rep.presentation_time_offset_ns(),
+                                    skipped_media_ns: init_timeline
+                                        .map_or(0, |track| track.media_start_ns()),
+                                };
+                                let mut cues_ahead_of = |media: &[u8]| {
+                                    if !sends_events {
+                                        return Vec::new();
+                                    }
+                                    let mut cues = splice_events.mpd_cues(
+                                        &*self,
+                                        &period.event_streams,
+                                        place,
+                                    );
+                                    if !mpeg_ts {
+                                        cues.extend(
+                                            splice_events.inband_cues(&*self, media, place),
+                                        );
+                                    }
+                                    cues
+                                };
                                 let download = async {
                                     if let Some(tiles) = &mut tiles {
                                         let base = BaseSegment {
@@ -1074,7 +1130,12 @@ impl SourceLoop for DashSrc {
                                             core::mem::take(&mut boundary_pending),
                                             || earliest_pts_ns,
                                         );
-                                        window.admit((bytes, segment_ahead), duration_ns);
+                                        let media = FetchedMedia {
+                                            segment_ahead,
+                                            cues_ahead: cues_ahead_of(&bytes),
+                                            bytes,
+                                        };
+                                        window.admit(media, duration_ns);
                                         Ok(len)
                                     } else if self.low_latency
                                         && !mpeg_ts
@@ -1100,6 +1161,7 @@ impl SourceLoop for DashSrc {
                                             &mut sequence,
                                             &mut licenses,
                                             retry,
+                                            cues_ahead_of,
                                         )
                                         .await
                                     } else {
@@ -1125,8 +1187,12 @@ impl SourceLoop for DashSrc {
                                                             }
                                                         },
                                                     );
-                                                    window
-                                                        .admit((bytes, segment_ahead), duration_ns);
+                                                    let media = FetchedMedia {
+                                                        segment_ahead,
+                                                        cues_ahead: cues_ahead_of(&bytes),
+                                                        bytes,
+                                                    };
+                                                    window.admit(media, duration_ns);
                                                 }
                                                 Ok(len)
                                             }
@@ -1229,11 +1295,12 @@ impl SourceLoop for DashSrc {
                     // Emit phase: push the window front downstream. An empty
                     // window with nothing left to fetch ends this pass (live
                     // reload or end of manifest).
-                    if let Some((bytes, segment_ahead)) = window.pop() {
-                        if let Some(segment) = segment_ahead {
+                    if let Some(media) = window.pop() {
+                        if let Some(segment) = media.segment_ahead {
                             out.push(PipelinePacket::Segment(segment)).await?;
                         }
-                        out.push(PipelinePacket::DataFrame(byte_frame(bytes, sequence)))
+                        push_cues(media.cues_ahead, out, sequence).await?;
+                        out.push(PipelinePacket::DataFrame(byte_frame(media.bytes, sequence)))
                             .await?;
                         sequence += 1;
                         continue;

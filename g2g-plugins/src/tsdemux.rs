@@ -1025,7 +1025,7 @@ pub struct TsDemuxN {
     // a Flush this demuxer did not seek for, sent on only if a Segment follows it
     withheld_flush: bool,
     // SCTE-35 sections waiting for the next unit on the splice port
-    splice_sections: Vec<Vec<u8>>,
+    splice_sections: Vec<SpliceSection>,
     splice_port_pts_ns: Option<u64>,
     // 13818-1 lets a PES go unstamped, and such a unit seeks as if at the last stamp
     last_stamp: Option<UnitStamp>,
@@ -1034,6 +1034,13 @@ pub struct TsDemuxN {
     tail: TailRead,
     #[cfg(feature = "sample-aes")]
     sample_aes_keys: SampleAesKeys,
+}
+
+#[derive(Debug)]
+struct SpliceSection {
+    data: Vec<u8>,
+    // the source's time for the section, `None` for one from the transport stream
+    source_pts_ns: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1085,14 +1092,16 @@ impl RestartTimeline {
         self.resume_at_ns.is_some()
     }
 
+    fn shift(&self, ns: u64) -> u64 {
+        u64::try_from((i128::from(ns) + self.offset_ns).max(0)).unwrap_or(u64::MAX)
+    }
+
     // the output pts and dts of a unit
     fn map(&mut self, pts_ns: u64, dts_ns: u64) -> (u64, u64) {
         if let Some(resume_at_ns) = self.resume_at_ns.take() {
             self.offset_ns = i128::from(resume_at_ns) - i128::from(dts_ns);
         }
-        let shift =
-            |ns: u64| u64::try_from((i128::from(ns) + self.offset_ns).max(0)).unwrap_or(u64::MAX);
-        let (pts_ns, dts_ns) = (shift(pts_ns), shift(dts_ns));
+        let (pts_ns, dts_ns) = (self.shift(pts_ns), self.shift(dts_ns));
         if let Some(step) = self
             .last_dts_ns
             .and_then(|last| dts_ns.checked_sub(last))
@@ -1405,7 +1414,10 @@ impl TsDemuxN {
     ) -> Result<(), G2gError> {
         for u in units {
             if u.stream_type == STREAM_TYPE_SCTE35 {
-                self.splice_sections.push(u.data);
+                self.splice_sections.push(SpliceSection {
+                    data: u.data,
+                    source_pts_ns: None,
+                });
                 continue;
             }
             let stamp = u.pts_90khz.map(|pts_90khz| {
@@ -1527,17 +1539,20 @@ impl TsDemuxN {
         &mut self,
         out: &mut dyn MultiOutputSink,
     ) -> Result<(), G2gError> {
-        let Some(pts_ns) = self.splice_port_pts_ns else {
+        let Some(unit_pts_ns) = self.splice_port_pts_ns else {
             return Ok(());
         };
         let offset_ticks =
             self.timeline.offset_ns * i128::from(crate::mpegts::PES_CLOCK_HZ) / 1_000_000_000;
         let offset_ticks = i64::try_from(offset_ticks).map_err(|_| G2gError::CapsMismatch)?;
         for section in core::mem::take(&mut self.splice_sections) {
-            let section = crate::scte35::shift_pts_adjustment(&section, offset_ticks)
+            let pts_ns = section
+                .source_pts_ns
+                .map_or(unit_pts_ns, |pts_ns| self.timeline.shift(pts_ns));
+            let data = crate::scte35::shift_pts_adjustment(&section.data, offset_ticks)
                 .expect("the demuxer keeps only well-formed splice sections");
             let frame = Frame::from_system_bytes(
-                section,
+                data,
                 FrameTiming {
                     pts_ns,
                     ..FrameTiming::default()
@@ -1963,6 +1978,20 @@ impl MultiOutputElement for TsDemuxN {
                 // The input's (byte-stream) CapsChanged is consumed: each port
                 // defines its own caps, announced per port above.
                 PipelinePacket::CapsChanged(_) => {}
+                PipelinePacket::SpliceInfo(frame) => {
+                    if self.seek.dropping_input() {
+                        return Ok(());
+                    }
+                    let section = frame
+                        .domain
+                        .require_system_slice(g2g_core::log::short_type_name::<Self>())?;
+                    let data = crate::scte35::shift_pts_adjustment(section, 0)
+                        .ok_or(G2gError::CapsMismatch)?;
+                    self.splice_sections.push(SpliceSection {
+                        data,
+                        source_pts_ns: Some(frame.timing.pts_ns),
+                    });
+                }
                 // future PipelinePacket variants: no-op.
                 _ => {}
             }

@@ -49,7 +49,7 @@ struct SplicePoint {
 
 // SCTE 214-1 and DASH-IF IOP 4.3 clause 5.5.3.3
 pub(crate) const SCTE35_INBAND_SCHEME: &str = "urn:scte:scte35:2013:bin";
-const SCTE35_MPD_SCHEME: &str = "urn:scte:scte35:2014:xml+bin";
+pub(crate) const SCTE35_MPD_SCHEME: &str = "urn:scte:scte35:2014:xml+bin";
 
 #[derive(Debug)]
 pub(crate) struct SpliceEvent {

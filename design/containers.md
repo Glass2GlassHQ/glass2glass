@@ -3214,6 +3214,20 @@ drops an event once it ends before the oldest listed segment. MP4Box decodes the
 `emsg` boxes, and dash.js plays all Periods and fires both forms of the event at
 the splice (`m2845_dashsink_scte35_events`).
 
+`dashsrc` sends both forms of the event on as `PipelinePacket::SpliceInfo`, ahead of
+the segment, and `qtdemux`, `fmp4demux` and `tsdemux` pass it to their video port. An
+MPD event goes out a segment before the one its time falls in, an `emsg` with the
+segment or chunk it is in. The section's own splice time counts on the clock of the
+stream that was packaged, so `dashsrc` changes its `pts_adjustment` until the splice
+time is the event's media time: the Period-relative time plus
+`presentationTimeOffset` and the media the track's edit list skips. A section goes out
+once however often the MPD, its reloads and the segments repeat it, and again after a
+seek. An event that ended before the first segment played is left out. With two
+`dashsrc` on one MPD only the one playing the video sends events. GPAC 26.07 leaves
+`presentationTimeOffset` off its `EventStream`, so the cues of its `xmlbin` MPDs are in
+place when their media starts at 0 and late by the offset otherwise
+(`m2903_dashsrc_scte35`).
+
 A pad can also take the fragmented `mp4mux` output of an H.265 tile set, one
 `hvc2` tile base and its `hvt1` tile tracks (see H.265 tiles), which `dashsink`
 lays out as GPAC's dasher does. Each track becomes a Representation with its

@@ -855,6 +855,15 @@ impl Mp4DemuxN {
         }
     }
 
+    // the first video port, else the first port, carries the source's SCTE-35 sections
+    fn splice_port(&self) -> usize {
+        (0..self.ports.len())
+            .find(|&port| {
+                StreamType::of(&self.port_caps(port).alternatives()[0]) == StreamType::Video
+            })
+            .unwrap_or(0)
+    }
+
     fn resolve_ports(&mut self, tracks: &[TrackHeader]) -> Result<(), G2gError> {
         for (port, port_track) in self.ports.iter().enumerate() {
             let PortTrack::Matching { stream, track_id } = port_track else {
@@ -1869,6 +1878,13 @@ impl MultiOutputElement for Mp4DemuxN {
                 // The input's (byte-stream) CapsChanged is consumed: each port
                 // defines its own caps, announced per port in parse_and_emit.
                 PipelinePacket::CapsChanged(_) => {}
+                PipelinePacket::SpliceInfo(frame) => {
+                    if self.seek.dropping_input() || self.own_seek_landing.is_some() {
+                        return Ok(());
+                    }
+                    out.push_to(self.splice_port(), PipelinePacket::SpliceInfo(frame))
+                        .await?;
+                }
                 // future PipelinePacket variants: no-op.
                 _ => {}
             }

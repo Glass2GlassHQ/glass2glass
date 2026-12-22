@@ -1930,6 +1930,8 @@ pub mod clearkey;
 #[cfg(feature = "dash")]
 mod dashclock;
 #[cfg(feature = "dash")]
+mod dashevents;
+#[cfg(feature = "dash")]
 pub mod dashsrc;
 #[cfg(feature = "dash")]
 pub mod dashtiles;

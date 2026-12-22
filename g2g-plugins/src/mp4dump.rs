@@ -22,8 +22,9 @@ use crate::fmp4::{
 };
 use crate::h265parse::{H265Codec, PPS_NUT, SPS_NUT};
 use crate::mp4box::{
-    be32, be64, box_spans, boxes, find_box, find_entry_child, next_box_len,
-    parse_esds_decoder_config, sample_entries, sample_entry_info, BoxSpan, SampleEntryInfo,
+    be32, be64, box_spans, boxes, find_box, find_entry_child, next_box_len, parse_emsg,
+    parse_esds_decoder_config, sample_entries, sample_entry_info, BoxSpan, EventStart,
+    SampleEntryInfo,
 };
 use crate::nalparse::NalCodec;
 use crate::poc::{parse_h265_slice_poc, remember_h265_pps, H265PpsPoc, SpsPocParams};
@@ -177,18 +178,6 @@ fn bytes_at(payload: &[u8], at: usize, len: usize) -> Result<&[u8], G2gError> {
     payload
         .get(at..at.checked_add(len).ok_or(G2gError::CapsMismatch)?)
         .ok_or(G2gError::CapsMismatch)
-}
-
-fn c_string_at(payload: &[u8], at: usize) -> Result<(String, usize), G2gError> {
-    let rest = payload.get(at..).ok_or(G2gError::CapsMismatch)?;
-    let len = rest
-        .iter()
-        .position(|&byte| byte == 0)
-        .ok_or(G2gError::CapsMismatch)?;
-    Ok((
-        String::from_utf8_lossy(&rest[..len]).into_owned(),
-        at + len + 1,
-    ))
 }
 
 fn box_fields(
@@ -483,34 +472,20 @@ fn sidx_fields(payload: &[u8]) -> Result<String, G2gError> {
 }
 
 fn emsg_fields(payload: &[u8]) -> Result<String, G2gError> {
-    // ISO/IEC 23009-1 5.10.3.3: version 0 opens on the two strings, version 1 ends its fixed fields with them
-    match byte_at(payload, 0)? {
-        0 => {
-            let (scheme_id_uri, at) = c_string_at(payload, FULL_BOX_HEADER_LEN)?;
-            let (value, at) = c_string_at(payload, at)?;
-            let message_at = at + 16;
-            Ok(format!(
-                " scheme_id_uri={scheme_id_uri} value={value} timescale={} presentation_time_delta={} event_duration={} id={} message_size={}",
-                be32(payload, at)?,
-                be32(payload, at + 4)?,
-                be32(payload, at + 8)?,
-                be32(payload, at + 12)?,
-                payload.len().saturating_sub(message_at)
-            ))
-        }
-        _ => {
-            let (scheme_id_uri, at) = c_string_at(payload, 24)?;
-            let (value, message_at) = c_string_at(payload, at)?;
-            Ok(format!(
-                " scheme_id_uri={scheme_id_uri} value={value} timescale={} presentation_time={} event_duration={} id={} message_size={}",
-                be32(payload, 4)?,
-                be64(payload, 8)?,
-                be32(payload, 16)?,
-                be32(payload, 20)?,
-                payload.len().saturating_sub(message_at)
-            ))
-        }
-    }
+    let event = parse_emsg(payload)?;
+    let start = match event.start {
+        EventStart::AfterSegmentStart(delta) => format!("presentation_time_delta={delta}"),
+        EventStart::MediaTime(time) => format!("presentation_time={time}"),
+    };
+    Ok(format!(
+        " scheme_id_uri={} value={} timescale={} {start} event_duration={} id={} message_size={}",
+        String::from_utf8_lossy(event.scheme_id_uri),
+        String::from_utf8_lossy(event.value),
+        event.timescale,
+        event.duration,
+        event.id,
+        event.message.len()
+    ))
 }
 
 #[derive(Debug)]

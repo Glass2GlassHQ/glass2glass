@@ -84,3 +84,16 @@ pub(crate) fn splice_packet(section: Vec<u8>, pts_ns: u64) -> PipelinePacket {
         0,
     ))
 }
+
+// the splice_time of an adjusted time_signal or splice_insert, in 90 kHz ticks
+pub(crate) fn splice_ticks(section: &[u8]) -> u64 {
+    const SPLICE_INSERT: u8 = 0x05;
+    let field_33_bits = |at: usize| {
+        let low = u32::from_be_bytes(section[at + 1..at + 5].try_into().unwrap());
+        (u64::from(section[at] & 1) << 32) | u64::from(low)
+    };
+    assert_eq!(crc32_mpeg2(section), 0, "the CRC covers the section");
+    // a splice_insert has its event id and two flag bytes ahead of the time
+    let time_at = 14 + if section[13] == SPLICE_INSERT { 6 } else { 0 };
+    (field_33_bits(4) + field_33_bits(time_at)) % (1 << 33)
+}
