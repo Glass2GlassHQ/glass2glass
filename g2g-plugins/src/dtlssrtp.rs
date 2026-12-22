@@ -32,6 +32,7 @@ use zeroize::Zeroizing;
 use crate::srtp::{
     SrtpAuthentication, SrtpCipher, SrtpError, SrtpKeyingMaterial, SrtpMasterKey, SrtpPolicy,
 };
+use crate::textencoding::pem_block;
 
 /// Largest DTLS record this session builds, matching `udpsink`'s `max-payload`
 /// default: a handshake flight that exceeds it is fragmented rather than sent as
@@ -588,22 +589,6 @@ pub fn format_fingerprint(fingerprint: &[u8]) -> String {
         let _ = write!(text, "{}{byte:02X}", if index == 0 { ' ' } else { ':' });
     }
     text
-}
-
-/// The DER body of the first `label` block in `pem`.
-fn pem_block(pem: &str, label: &str) -> Option<Vec<u8>> {
-    let begin = alloc::format!("-----BEGIN {label}-----");
-    let end = alloc::format!("-----END {label}-----");
-    let start = pem.find(&begin)? + begin.len();
-    let body = &pem[start..];
-    let stop = body.find(&end)?;
-    let base64_body: String = body[..stop]
-        .chars()
-        .filter(|character| !character.is_ascii_whitespace())
-        .collect();
-    base64::engine::general_purpose::STANDARD
-        .decode(base64_body)
-        .ok()
 }
 
 fn parse_certificate_pem(pem: &str) -> Result<DtlsCertificate, DtlsSrtpError> {

@@ -46,6 +46,7 @@ pub(crate) enum Answer {
     Key,
     Status(u16),
     Late(Duration),
+    Document(String),
 }
 
 pub(crate) type RequestLog = Arc<Mutex<Vec<CpixRequest>>>;
@@ -221,6 +222,7 @@ pub(crate) fn serve(
                     Answer::Status(status) => {
                         respond(stream, status, "Malformed encryption contract")
                     }
+                    Answer::Document(body) => respond(stream, 200, &body),
                     Answer::Late(delay) => {
                         thread::sleep(delay);
                         respond(stream, 200, &cpix_response(&request, &pssh));

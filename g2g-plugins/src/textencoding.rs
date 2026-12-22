@@ -50,6 +50,20 @@ pub fn uuid_bytes(text: &str) -> Option<[u8; 16]> {
     hex_array(&hex)
 }
 
+// the DER body of the first PEM block with this label
+#[cfg(any(feature = "dtls-srtp", feature = "speke"))]
+pub(crate) fn pem_block(pem: &str, label: &str) -> Option<Vec<u8>> {
+    let begin = alloc::format!("-----BEGIN {label}-----");
+    let end = alloc::format!("-----END {label}-----");
+    let (_, body) = pem.split_once(&begin)?;
+    let (body, _) = body.split_once(&end)?;
+    let body: String = body
+        .chars()
+        .filter(|character| !character.is_ascii_whitespace())
+        .collect();
+    base64_decode(&body)
+}
+
 pub fn hex_array<const N: usize>(text: &str) -> Option<[u8; N]> {
     hex_decode(text)?.try_into().ok()
 }

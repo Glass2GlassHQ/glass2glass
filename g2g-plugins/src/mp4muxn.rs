@@ -102,7 +102,8 @@ use crate::rtcp;
 use crate::sei::MotionConstrainedTiles;
 #[cfg(feature = "speke")]
 use crate::speke::{
-    parse_headers, parse_usage_rules, usage_rules_text, KeyFetcher, KeyServerSettings, TrackSize,
+    parse_headers, parse_usage_rules, usage_rules_text, KeyFetcher, KeyServerSettings,
+    PeriodOrigin, TrackSize,
 };
 use crate::subparse::ttml_document;
 use crate::tagproperty::TagsProperty;
@@ -415,6 +416,14 @@ impl EncryptionSettings {
                 iv
             }
         };
+        #[cfg(feature = "speke")]
+        let repeats_counter_blocks = scheme == EncryptionSchemeName::Cenc
+            && self.iv.is_some()
+            && !self.key_server.url.is_empty();
+        #[cfg(feature = "speke")]
+        if repeats_counter_blocks {
+            return Err("a key server returns the same key after a restart, so cenc takes a random IV and not encryption-iv");
+        }
         let scheme = match scheme {
             EncryptionSchemeName::Cenc => EncryptionScheme::Cenc {
                 next_iv: u64::from_be_bytes(iv.try_into().expect("8 bytes")),
@@ -461,10 +470,23 @@ impl EncryptionSettings {
         let keys_per_period = self.key_server.keys_per_period();
         #[cfg(not(feature = "speke"))]
         let keys_per_period = 1;
+        #[cfg(feature = "speke")]
+        let period_clock_start_ms = match self.key_server.period_origin {
+            PeriodOrigin::Stream => 0,
+            PeriodOrigin::UnixEpoch if self.key_server.url.is_empty() || !rotating => {
+                return Err("crypto-period-origin takes key-server-url and crypto-period-duration");
+            }
+            PeriodOrigin::UnixEpoch => {
+                u64::try_from(g2g_core::metrics::unix_time_ns() / 1_000_000).unwrap_or(0)
+            }
+        };
+        #[cfg(not(feature = "speke"))]
+        let period_clock_start_ms = 0;
         Ok(CencEncryptor {
             scheme,
             keys,
             keys_per_period,
+            period_clock_start_ms,
             crypto_period_ms: self.crypto_period_ms,
             system_pssh: self.system_pssh.clone(),
             #[cfg(feature = "speke")]
@@ -834,6 +856,7 @@ impl Mp4MuxN {
                         &settings.key_server,
                         scheme.as_str(),
                         settings.crypto_period_ms,
+                        encryptor.first_period(),
                     );
                     self.key_fetcher = Some(fetcher.map_err(refuse)?);
                 }
@@ -2198,6 +2221,25 @@ macro_rules! mp4mux_props {
                 PropKind::Str,
                 "key server: HTTP headers sent with each key request, for example an API key, one `Name: value` per line",
             ),
+            #[cfg(feature = "speke")]
+            PropertySpec::new(
+                "key-server-pem",
+                PropKind::Str,
+                "key server: PEM file with an X.509 certificate and its RSA PKCS#8 private key; content keys are then requested encrypted for the certificate, and a plain key is refused",
+            ),
+            #[cfg(feature = "speke")]
+            PropertySpec::new(
+                "key-server-aws-region",
+                PropKind::Str,
+                "key server: AWS region of an API Gateway key server that authenticates by SigV4, signed with AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY and AWS_SESSION_TOKEN",
+            ),
+            #[cfg(feature = "speke")]
+            PropertySpec::new(
+                "crypto-period-origin",
+                PropKind::Str,
+                "key server: where crypto period 0 starts, stream (the first sample) or unix-epoch (1970, so an encoder restarted within a period requests the same key again)",
+            )
+            .with_default("stream"),
             PropertySpec::new(
                 "dolby-vision-profile",
                 PropKind::Str,
@@ -2540,6 +2582,25 @@ impl MultiInputElement for Mp4MuxN {
                         .ok_or(PropError::Value)?;
                 Ok(())
             }
+            #[cfg(feature = "speke")]
+            "key-server-pem" => {
+                self.encryption_settings.key_server.pem_path =
+                    value.as_str().ok_or(PropError::Type)?.into();
+                Ok(())
+            }
+            #[cfg(feature = "speke")]
+            "key-server-aws-region" => {
+                self.encryption_settings.key_server.aws_region =
+                    value.as_str().ok_or(PropError::Type)?.into();
+                Ok(())
+            }
+            #[cfg(feature = "speke")]
+            "crypto-period-origin" => {
+                self.encryption_settings.key_server.period_origin =
+                    PeriodOrigin::parse(value.as_str().ok_or(PropError::Type)?)
+                        .ok_or(PropError::Value)?;
+                Ok(())
+            }
             _ => self.deadline.set_property(name, value),
         }
     }
@@ -2616,6 +2677,22 @@ impl MultiInputElement for Mp4MuxN {
             "key-usage-rules" => Some(PropValue::Str(usage_rules_text(
                 &self.encryption_settings.key_server.usage_rules,
             ))),
+            #[cfg(feature = "speke")]
+            "key-server-pem" => Some(PropValue::Str(
+                self.encryption_settings.key_server.pem_path.clone(),
+            )),
+            #[cfg(feature = "speke")]
+            "key-server-aws-region" => Some(PropValue::Str(
+                self.encryption_settings.key_server.aws_region.clone(),
+            )),
+            #[cfg(feature = "speke")]
+            "crypto-period-origin" => Some(PropValue::Str(
+                self.encryption_settings
+                    .key_server
+                    .period_origin
+                    .name()
+                    .into(),
+            )),
             _ => self.deadline.get_property(name),
         }
     }

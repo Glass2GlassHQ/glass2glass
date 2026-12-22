@@ -3,22 +3,26 @@
 // SPDX-License-Identifier: MPL-2.0
 
 use alloc::string::{String, ToString};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
 use core::time::Duration;
 
 use g2g_core::{G2gError, HardwareError, NetworkFailure};
-use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue, AUTHORIZATION};
+use sha1::{Digest, Sha1};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
+use crate::awssigv4::{AmzTime, Credentials, SigningScope};
 use crate::cenc::{parse_pssh_boxes, KeyWithId};
+use crate::cpixkeys::{DeliveryKey, DocumentKeys};
 use crate::httperror::http_err;
 use crate::textencoding::{base64_decode, uuid_bytes, uuid_text};
 use crate::xmlutil::xml_escape;
 
-const CPIX_NAMESPACE: &str = "urn:dashif:org:cpix";
-const PSKC_NAMESPACE: &str = "urn:ietf:params:xml:ns:keyprov:pskc";
+pub(crate) const CPIX_NAMESPACE: &str = "urn:dashif:org:cpix";
+pub(crate) const PSKC_NAMESPACE: &str = "urn:ietf:params:xml:ns:keyprov:pskc";
 // SPEKE v2.0 pins CPIX 2.3, and a key server refuses any other pair
 const SPEKE_VERSION: &str = "2.0";
 const CPIX_VERSION: &str = "2.3";
@@ -44,6 +48,34 @@ pub(crate) struct KeyServerSettings {
     pub(crate) headers: HeaderMap,
     // empty gives every track one key
     pub(crate) usage_rules: Vec<KeyUsageRule>,
+    // a file with the certificate and private key content keys come encrypted for, empty for plain keys
+    pub(crate) pem_path: String,
+    // signs each request with SigV4 for API Gateway in this region, empty for none
+    pub(crate) aws_region: String,
+    pub(crate) period_origin: PeriodOrigin,
+}
+
+// where crypto period 0 starts
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum PeriodOrigin {
+    #[default]
+    Stream,
+    UnixEpoch,
+}
+
+impl PeriodOrigin {
+    pub(crate) fn parse(text: &str) -> Option<Self> {
+        [PeriodOrigin::Stream, PeriodOrigin::UnixEpoch]
+            .into_iter()
+            .find(|origin| origin.name() == text)
+    }
+
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            PeriodOrigin::Stream => "stream",
+            PeriodOrigin::UnixEpoch => "unix-epoch",
+        }
+    }
 }
 
 impl core::fmt::Debug for KeyServerSettings {
@@ -296,8 +328,30 @@ pub(crate) struct FetchedKey {
 struct KeyRequest {
     client: reqwest::Client,
     server: KeyServerSettings,
+    url: reqwest::Url,
     // the CPIX commonEncryptionScheme, cenc or cbcs
     scheme: &'static str,
+    delivery_key: Option<Arc<DeliveryKey>>,
+    aws_credentials: Option<Credentials>,
+}
+
+// SPEKE v2: a KID stays the same for any given content ID and key period
+fn content_kid(content_id: &str, track_type: &str, period: Option<u64>) -> [u8; 16] {
+    const KID_NAMESPACE: [u8; 16] = [
+        0x65, 0x0e, 0xa9, 0x9e, 0x6b, 0x9a, 0x4a, 0xb6, 0x95, 0x7f, 0x98, 0xb2, 0xbe, 0x99, 0x61,
+        0x59,
+    ];
+    let period = period.map_or_else(String::new, |index| index.to_string());
+    // RFC 9562 5.5: a version 5 UUID is the SHA-1 of a namespace and a name
+    let digest = Sha1::new()
+        .chain_update(KID_NAMESPACE)
+        .chain_update(alloc::format!("{period}:{track_type}:{content_id}"))
+        .finalize();
+    let mut kid = [0u8; 16];
+    kid.copy_from_slice(&digest[..16]);
+    kid[6] = (kid[6] & 0x0F) | 0x50;
+    kid[8] = (kid[8] & 0x3F) | 0x80;
+    kid
 }
 
 fn cpix_request(request: &KeyRequest, kids: &[[u8; 16]], period: Option<u64>) -> String {
@@ -305,9 +359,13 @@ fn cpix_request(request: &KeyRequest, kids: &[[u8; 16]], period: Option<u64>) ->
     let mut xml = String::new();
     let _ = write!(
         xml,
-        r#"<?xml version="1.0" encoding="UTF-8"?><cpix:CPIX contentId="{}" version="{CPIX_VERSION}" xmlns:cpix="{CPIX_NAMESPACE}" xmlns:pskc="{PSKC_NAMESPACE}"><cpix:ContentKeyList>"#,
+        r#"<?xml version="1.0" encoding="UTF-8"?><cpix:CPIX contentId="{}" version="{CPIX_VERSION}" xmlns:cpix="{CPIX_NAMESPACE}" xmlns:pskc="{PSKC_NAMESPACE}">"#,
         xml_escape(&request.server.content_id),
     );
+    if let Some(delivery_key) = &request.delivery_key {
+        xml.push_str(&delivery_key.delivery_data_list());
+    }
+    xml.push_str("<cpix:ContentKeyList>");
     for kid in &kids {
         let _ = write!(
             xml,
@@ -354,11 +412,11 @@ fn cpix_request(request: &KeyRequest, kids: &[[u8; 16]], period: Option<u64>) ->
     xml
 }
 
-fn is_element(node: &roxmltree::Node<'_, '_>, namespace: &str, name: &str) -> bool {
+pub(crate) fn is_element(node: &roxmltree::Node<'_, '_>, namespace: &str, name: &str) -> bool {
     node.tag_name().namespace() == Some(namespace) && node.tag_name().name() == name
 }
 
-fn cpix_children<'a, 'input: 'a>(
+pub(crate) fn cpix_children<'a, 'input: 'a>(
     node: roxmltree::Node<'a, 'input>,
     name: &'a str,
 ) -> impl Iterator<Item = roxmltree::Node<'a, 'input>> + 'a {
@@ -366,7 +424,7 @@ fn cpix_children<'a, 'input: 'a>(
         .filter(move |child| is_element(child, CPIX_NAMESPACE, name))
 }
 
-fn base64_text(node: roxmltree::Node<'_, '_>) -> Option<Vec<u8>> {
+pub(crate) fn base64_text(node: roxmltree::Node<'_, '_>) -> Option<Vec<u8>> {
     // pretty printers wrap long base64 lines
     let text: String = node
         .text()?
@@ -404,6 +462,10 @@ fn read_cpix_response(xml: &str, request: &KeyRequest) -> Result<Vec<FetchedKey>
     if rules.len() != contract.len() {
         return Err("the response changes the content key usage rules");
     }
+    let document_keys = match &request.delivery_key {
+        Some(delivery_key) => Some(delivery_key.document_keys(cpix)?),
+        None => None,
+    };
     contract
         .iter()
         .map(|requested| {
@@ -420,7 +482,7 @@ fn read_cpix_response(xml: &str, request: &KeyRequest) -> Result<Vec<FetchedKey>
                 .iter()
                 .find(|key| key.attribute("kid").and_then(uuid_bytes) == Some(kid))
                 .ok_or("a content key usage rule names no content key")?;
-            read_fetched_key(cpix, *content_key, kid, request)
+            read_fetched_key(cpix, *content_key, kid, document_keys.as_ref(), request)
         })
         .collect()
 }
@@ -429,18 +491,23 @@ fn read_fetched_key(
     cpix: roxmltree::Node<'_, '_>,
     content_key: roxmltree::Node<'_, '_>,
     kid: [u8; 16],
+    document_keys: Option<&DocumentKeys>,
     request: &KeyRequest,
 ) -> Result<FetchedKey, &'static str> {
     if content_key.attribute("commonEncryptionScheme") != Some(request.scheme) {
         return Err("the response changes ContentKey@commonEncryptionScheme");
     }
-    let plain_value = content_key
-        .descendants()
-        .find(|node| is_element(node, PSKC_NAMESPACE, "PlainValue"))
-        .ok_or("the content key has no pskc:PlainValue, and mp4mux requests no encrypted keys")?;
-    let key: [u8; 16] = base64_text(plain_value)
-        .and_then(|key| key.try_into().ok())
-        .ok_or("the content key is not 16 bytes of base64")?;
+    let key = match document_keys {
+        Some(document_keys) => document_keys.content_key(content_key)?,
+        None => content_key
+            .descendants()
+            .find(|node| is_element(node, PSKC_NAMESPACE, "PlainValue"))
+            .and_then(base64_text)
+            .ok_or("the content key has no base64 pskc:PlainValue, and key-server-pem is unset")?,
+    };
+    let key: [u8; 16] = key
+        .try_into()
+        .map_err(|_| "the content key is not 16 bytes")?;
     let mut pssh = Vec::new();
     for system_id in &request.server.system_ids {
         let system = cpix_children(cpix, "DRMSystemList")
@@ -491,17 +558,32 @@ async fn response_text(mut response: reqwest::Response) -> Result<String, G2gErr
 }
 
 async fn fetch_keys(request: KeyRequest, period: Option<u64>) -> Result<Vec<FetchedKey>, G2gError> {
-    // SPEKE v2 has the encryptor create the KIDs, new ones for each crypto period
-    let mut kids = alloc::vec![[0u8; 16]; request.server.keys_per_period()];
-    getrandom::getrandom(kids.as_flattened_mut())
-        .map_err(|_| G2gError::Hardware(HardwareError::Other))?;
-    let response = request
+    let kids: Vec<[u8; 16]> = request
+        .server
+        .contract()
+        .iter()
+        .map(|rule| content_kid(&request.server.content_id, &rule.track_type, period))
+        .collect();
+    let body = cpix_request(&request, &kids, period);
+    let mut post = request
         .client
-        .post(&request.server.url)
-        .headers(request.server.headers.clone())
+        .post(request.url.clone())
+        .headers(request.server.headers.clone());
+    if let Some(credentials) = &request.aws_credentials {
+        let signing = SigningScope {
+            credentials,
+            region: &request.server.aws_region,
+            service: "execute-api",
+            time: &AmzTime::now(),
+        };
+        for (name, value) in signing.request_headers("POST", &request.url, body.as_bytes()) {
+            post = post.header(name, value);
+        }
+    }
+    let response = post
         .header(reqwest::header::CONTENT_TYPE, "application/xml")
         .header("X-Speke-Version", SPEKE_VERSION)
-        .body(cpix_request(&request, &kids, period))
+        .body(body)
         .send()
         .await
         .map_err(http_err)?;
@@ -537,6 +619,7 @@ impl KeyFetcher {
         server: &KeyServerSettings,
         scheme: &'static str,
         crypto_period_ms: u64,
+        first_period: u64,
     ) -> Result<Self, &'static str> {
         if server.content_id.is_empty() {
             return Err("key-server-url needs content-id");
@@ -544,6 +627,31 @@ impl KeyFetcher {
         if server.system_ids.is_empty() {
             return Err("key-server-url needs drm-system-ids, since a SPEKE request names at least one DRM system");
         }
+        let url = reqwest::Url::parse(&server.url).map_err(|_| "key-server-url is not a URL")?;
+        let delivery_key = if server.pem_path.is_empty() {
+            None
+        } else {
+            let pem = std::fs::read_to_string(&server.pem_path)
+                .map_err(|_| "the key-server-pem file cannot be read")?;
+            let key = DeliveryKey::from_pem(&pem).ok_or(
+                "the key-server-pem file lacks a certificate or an RSA PKCS#8 private key",
+            )?;
+            Some(Arc::new(key))
+        };
+        let aws_credentials = if server.aws_region.is_empty() {
+            None
+        } else {
+            let has_authorization =
+                !url.username().is_empty() || server.headers.contains_key(AUTHORIZATION);
+            if has_authorization {
+                return Err("key-server-aws-region writes the Authorization header, which key-server-url or key-server-headers also sets");
+            }
+            Some(
+                Credentials::from_environment().ok_or(
+                    "key-server-aws-region needs AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY",
+                )?,
+            )
+        };
         let client = reqwest::Client::builder()
             .timeout(KEY_REQUEST_TIMEOUT)
             // reqwest resends custom headers to the host a redirect names
@@ -554,10 +662,13 @@ impl KeyFetcher {
             request: KeyRequest {
                 client,
                 server: server.clone(),
+                url,
                 scheme,
+                delivery_key,
+                aws_credentials,
             },
             crypto_period: Duration::from_millis(crypto_period_ms),
-            next_period: 0,
+            next_period: first_period,
             prefetch: None,
         })
     }
@@ -610,7 +721,10 @@ mod tests {
                 system_ids: Vec::from([WIDEVINE]),
                 ..KeyServerSettings::default()
             },
+            url: reqwest::Url::parse("http://127.0.0.1/").unwrap(),
             scheme: "cbcs",
+            delivery_key: None,
+            aws_credentials: None,
         }
     }
 

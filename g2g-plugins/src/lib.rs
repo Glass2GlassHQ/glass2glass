@@ -1363,6 +1363,9 @@ pub mod janusvrsrc;
 // Amazon Kinesis Video Streams WebRTC master (sink) and viewer (source).
 #[cfg(feature = "webrtc-kvs")]
 mod kvs_signal;
+// AWS Signature Version 4 for the Kinesis signalling and SPEKE key server requests.
+#[cfg(any(feature = "webrtc-kvs", feature = "speke"))]
+mod awssigv4;
 #[cfg(feature = "webrtc-kvs")]
 pub mod kvswebrtcsink;
 #[cfg(feature = "webrtc-kvs")]
@@ -1959,6 +1962,9 @@ pub mod cenc;
 // SPEKE v2 key server client for `mp4mux` content keys.
 #[cfg(feature = "speke")]
 mod speke;
+// CPIX content keys wrapped for the encryptor's X.509 certificate.
+#[cfg(feature = "speke")]
+mod cpixkeys;
 
 // Worker-readiness latch shared by the platform display sinks below.
 #[cfg(any(

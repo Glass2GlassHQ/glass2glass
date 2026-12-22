@@ -128,6 +128,7 @@ impl IvfDemux {
     }
 
     // the `stream` value that negotiates the codec in the file header
+    #[cfg(feature = "std")]
     pub(crate) fn stream_name(file_prefix: &[u8]) -> Option<&'static str> {
         let header = Self::parse_header(file_prefix)?;
         IVF_CODECS

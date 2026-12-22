@@ -1624,6 +1624,8 @@ pub(crate) struct CencEncryptor {
     pub(crate) keys: Vec<KeyWithId>,
     // more than one when a key server returns a key per track type
     pub(crate) keys_per_period: usize,
+    // the crypto period clock at decode time 0, so the first period can start part way through
+    pub(crate) period_clock_start_ms: u64,
     // 0 encrypts each track under one key
     pub(crate) crypto_period_ms: u64,
     pub(crate) system_pssh: Vec<SystemPssh>,
@@ -1680,10 +1682,18 @@ impl CencEncryptor {
         protection_fields(&self.defaults_with_kid(&track.rule, self.keys[key_index].kid))
     }
 
+    pub(crate) fn first_period(&self) -> u64 {
+        self.period_clock_start_ms
+            .checked_div(self.crypto_period_ms)
+            .unwrap_or(0)
+    }
+
     // None once the stream passes the last crypto period the keys cover
     pub(crate) fn first_key_index_at(&self, decode_ms: u64) -> Option<usize> {
-        let period = decode_ms.checked_div(self.crypto_period_ms).unwrap_or(0);
-        let first = usize::try_from(period)
+        let clock_ms = self.period_clock_start_ms.saturating_add(decode_ms);
+        let period = clock_ms.checked_div(self.crypto_period_ms).unwrap_or(0);
+        let periods_passed = period - self.first_period();
+        let first = usize::try_from(periods_passed)
             .ok()?
             .checked_mul(self.keys_per_period)?;
         (first < self.keys.len()).then_some(first)
@@ -1854,6 +1864,7 @@ mod tests {
                 scheme: EncryptionScheme::Cenc { next_iv: 7 },
                 keys: Vec::from([KeyWithId { kid: KID, key: KEY }]),
                 keys_per_period: 1,
+                period_clock_start_ms: 0,
                 crypto_period_ms: 0,
                 system_pssh: Vec::new(),
                 #[cfg(feature = "speke")]
@@ -1863,6 +1874,7 @@ mod tests {
                 scheme: cbcs(),
                 keys: Vec::from([KeyWithId { kid: KID, key: KEY }]),
                 keys_per_period: 1,
+                period_clock_start_ms: 0,
                 crypto_period_ms: 0,
                 system_pssh: Vec::new(),
                 #[cfg(feature = "speke")]

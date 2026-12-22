@@ -825,7 +825,7 @@ sample-aes = ["dep:aes", "dep:cbc"]
 mp4-cenc = ["std", "dep:aes", "dep:cbc", "dep:ctr", "dep:getrandom"]
 # SPEKE v2 key server client for `mp4mux`: content keys and DRM pssh boxes
 # requested as CPIX 2.3 by HTTP POST (reqwest), the response read with roxmltree.
-speke = ["mp4-cenc", "dep:reqwest", "dep:roxmltree", "tokio/time"]
+speke = ["mp4-cenc", "dep:reqwest", "dep:roxmltree", "tokio/time", "dep:hmac", "dep:rsa", "dep:rsa-oaep-sha1"]
 # DASH source (DashSrc): parses an MPD manifest (roxmltree), selects a
 # Representation (simple ABR), and streams its fMP4 init + media segments as a
 # `Caps::ByteStream{IsoBmff}` for `fmp4demux`. Builds on the http-src fetch layer,
@@ -1052,6 +1052,11 @@ sha1 = { version = "0.10", default-features = false }
 # comes from the same crate.
 sha2 = { version = "0.10", default-features = false }
 hmac = { version = "0.12", optional = true }
+# RSA-OAEP decryption of the document key a CPIX key server wraps for the
+# encryptor's certificate. rsa 0.10 is the first line without RUSTSEC-2023-0071,
+# and its OAEP takes a digest-0.11 SHA-1, not the one above.
+rsa = { version = "0.10", optional = true }
+rsa-oaep-sha1 = { package = "sha1", version = "0.11", default-features = false, optional = true }
 pbkdf2 = { version = "0.12", optional = true, default-features = false }
 subtle = { version = "2.6", optional = true, default-features = false }
 # MD5 also builds the TURN long-term credential key MD5(username:realm:password)

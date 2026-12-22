@@ -6,16 +6,14 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use base64::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig, STANDARD};
 use base64::engine::DecodePaddingMode;
 use base64::Engine as _;
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{Sink, SinkExt};
-use hmac::{Hmac, Mac};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
@@ -25,15 +23,14 @@ use tokio::net::UdpSocket;
 
 use g2g_core::{PropError, PropKind, PropValue, PropertySpec};
 
+use crate::awssigv4::{
+    canonical_query, sha256_hex, AmzTime, Credentials, SigningScope, ALGORITHM, ENV_ACCESS_KEY,
+    ENV_SECRET_KEY, ENV_SESSION_TOKEN,
+};
 use crate::turn::TurnSet;
 use crate::webrtc_util::{add_ice_candidates, IceTransportPolicy};
 
-type HmacSha256 = Hmac<Sha256>;
-
 const SERVICE: &str = "kinesisvideo";
-const ALGORITHM: &str = "AWS4-HMAC-SHA256";
-const SCOPE_TERMINATOR: &str = "aws4_request";
-const SECRET_KEY_PREFIX: &str = "AWS4";
 // the javascript sdk presigns for 299 s
 const PRESIGNED_URL_EXPIRES_SECONDS: &str = "299";
 const PRESIGNED_SIGNED_HEADERS: &str = "host";
@@ -66,9 +63,6 @@ const RESERVED_CLIENT_ID_PREFIX: &str = "aws_";
 pub(crate) const OFFER_TYPE: &str = "offer";
 pub(crate) const ANSWER_TYPE: &str = "answer";
 
-pub(crate) const ENV_ACCESS_KEY: &str = "AWS_ACCESS_KEY_ID";
-pub(crate) const ENV_SECRET_KEY: &str = "AWS_SECRET_ACCESS_KEY";
-pub(crate) const ENV_SESSION_TOKEN: &str = "AWS_SESSION_TOKEN";
 pub(crate) const ENV_REGION: &str = "AWS_REGION";
 pub(crate) const ENV_DEFAULT_REGION: &str = "AWS_DEFAULT_REGION";
 
@@ -94,164 +88,6 @@ impl Role {
             Role::Master => "MASTER",
             Role::Viewer => "VIEWER",
         }
-    }
-}
-
-#[derive(Clone, PartialEq, Eq)]
-pub(crate) struct Credentials {
-    access_key: String,
-    secret_key: String,
-    session_token: Option<String>,
-}
-
-impl core::fmt::Debug for Credentials {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("Credentials")
-            .field("access_key", &self.access_key)
-            .field("session_token", &self.session_token.is_some())
-            .finish_non_exhaustive()
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct AmzTime {
-    datetime: String,
-}
-
-impl AmzTime {
-    pub(crate) fn from_unix_seconds(seconds: u64) -> Self {
-        let (year, month, day, hour, minute, second) = crate::xmlutil::civil(seconds);
-        Self {
-            datetime: format!("{year:04}{month:02}{day:02}T{hour:02}{minute:02}{second:02}Z"),
-        }
-    }
-
-    pub(crate) fn now() -> Self {
-        let since_epoch = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default();
-        Self::from_unix_seconds(since_epoch.as_secs())
-    }
-
-    fn date(&self) -> &str {
-        &self.datetime[..8]
-    }
-}
-
-fn hex(bytes: &[u8]) -> String {
-    const DIGITS: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        out.push(DIGITS[usize::from(byte >> 4)] as char);
-        out.push(DIGITS[usize::from(byte & 0x0f)] as char);
-    }
-    out
-}
-
-fn sha256_hex(data: &[u8]) -> String {
-    hex(&Sha256::digest(data))
-}
-
-fn hmac_sha256(key: &[u8], data: &str) -> [u8; 32] {
-    let mut mac = HmacSha256::new_from_slice(key).expect("HMAC accepts any key length");
-    mac.update(data.as_bytes());
-    mac.finalize().into_bytes().into()
-}
-
-// sigv4 keeps only the rfc 3986 unreserved characters
-fn uri_encode(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for byte in text.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
-            out.push(byte as char);
-        } else {
-            out.push_str(&format!("%{byte:02X}"));
-        }
-    }
-    out
-}
-
-fn canonical_query(parameters: &mut [(String, String)]) -> String {
-    parameters.sort();
-    parameters
-        .iter()
-        .map(|(name, value)| format!("{}={}", uri_encode(name), uri_encode(value)))
-        .collect::<Vec<_>>()
-        .join("&")
-}
-
-struct SigningScope<'a> {
-    credentials: &'a Credentials,
-    region: &'a str,
-    service: &'a str,
-    time: &'a AmzTime,
-}
-
-impl SigningScope<'_> {
-    fn scope(&self) -> String {
-        format!(
-            "{}/{}/{}/{SCOPE_TERMINATOR}",
-            self.time.date(),
-            self.region,
-            self.service
-        )
-    }
-
-    fn credential(&self) -> String {
-        format!("{}/{}", self.credentials.access_key, self.scope())
-    }
-
-    fn signature(&self, canonical_request: &str) -> String {
-        let string_to_sign = [
-            ALGORITHM,
-            &self.time.datetime,
-            &self.scope(),
-            &sha256_hex(canonical_request.as_bytes()),
-        ]
-        .join("\n");
-        let secret = format!("{SECRET_KEY_PREFIX}{}", self.credentials.secret_key);
-        let date_key = hmac_sha256(secret.as_bytes(), self.time.date());
-        let region_key = hmac_sha256(&date_key, self.region);
-        let service_key = hmac_sha256(&region_key, self.service);
-        let signing_key = hmac_sha256(&service_key, SCOPE_TERMINATOR);
-        hex(&hmac_sha256(&signing_key, &string_to_sign))
-    }
-
-    fn request_headers(
-        &self,
-        method: &str,
-        host: &str,
-        path: &str,
-        body: &[u8],
-    ) -> Vec<(&'static str, String)> {
-        let mut signed: Vec<(&'static str, String)> = alloc::vec![
-            ("host", host.to_string()),
-            ("x-amz-date", self.time.datetime.clone()),
-        ];
-        if let Some(token) = &self.credentials.session_token {
-            signed.push(("x-amz-security-token", token.clone()));
-        }
-        let canonical_headers: String = signed
-            .iter()
-            .map(|(name, value)| format!("{name}:{}\n", value.trim()))
-            .collect();
-        let signed_names = signed
-            .iter()
-            .map(|(name, _)| *name)
-            .collect::<Vec<_>>()
-            .join(";");
-        let canonical_request = format!(
-            "{method}\n{path}\n\n{canonical_headers}\n{signed_names}\n{}",
-            sha256_hex(body)
-        );
-        let authorization = format!(
-            "{ALGORITHM} Credential={}, SignedHeaders={signed_names}, Signature={}",
-            self.credential(),
-            self.signature(&canonical_request)
-        );
-        signed.retain(|(name, _)| *name != "host");
-        signed.push(("authorization", authorization));
-        signed
     }
 }
 
@@ -326,11 +162,6 @@ async fn post_signed(
     body: &Value,
 ) -> Result<Value, String> {
     let parsed = reqwest::Url::parse(url).map_err(|e| format!("{url}: {e}"))?;
-    let host_name = parsed.host_str().ok_or_else(|| format!("{url}: no host"))?;
-    let host = match parsed.port() {
-        Some(port) => format!("{host_name}:{port}"),
-        None => host_name.to_string(),
-    };
     let body = body.to_string();
     let signing = SigningScope {
         credentials,
@@ -338,7 +169,7 @@ async fn post_signed(
         service: SERVICE,
         time: &AmzTime::now(),
     };
-    let headers = signing.request_headers("POST", &host, parsed.path(), body.as_bytes());
+    let headers = signing.request_headers("POST", &parsed, body.as_bytes());
     let mut request = client
         .post(parsed)
         .header(reqwest::header::CONTENT_TYPE, JSON_CONTENT_TYPE)
@@ -1001,6 +832,10 @@ mod tests {
         assert_eq!(time.date(), &EXAMPLE_DATETIME[..8]);
     }
 
+    fn url(text: &str) -> reqwest::Url {
+        reqwest::Url::parse(text).unwrap()
+    }
+
     #[test]
     fn header_signing_matches_the_aws_get_vanilla_vector() {
         let credentials = example_credentials(None);
@@ -1010,7 +845,7 @@ mod tests {
             service: "service",
             time: &AmzTime::from_unix_seconds(EXAMPLE_UNIX_SECONDS),
         };
-        let headers = signing.request_headers("GET", "example.amazonaws.com", "/", b"");
+        let headers = signing.request_headers("GET", &url("https://example.amazonaws.com/"), b"");
         assert_eq!(
             authorization(&headers),
             format!("AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20150830/us-east-1/service/aws4_request, SignedHeaders=host;x-amz-date, Signature={GET_VANILLA_SIGNATURE}")
@@ -1030,8 +865,9 @@ mod tests {
         };
         let headers = signing.request_headers(
             "POST",
-            "kinesisvideo.us-west-2.amazonaws.com",
-            DESCRIBE_CHANNEL_PATH,
+            &url(&format!(
+                "https://kinesisvideo.us-west-2.amazonaws.com{DESCRIBE_CHANNEL_PATH}"
+            )),
             br#"{"ChannelName":"g2g-test"}"#,
         );
         assert!(authorization(&headers).ends_with(&format!(

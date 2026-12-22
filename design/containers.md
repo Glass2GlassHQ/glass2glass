@@ -2592,37 +2592,59 @@ key its DRM file maps to the zero KID. Mp4DemuxN and ffmpeg's `-decryption_key`
 both read the output back to the clear packets (`m2783_mp4mux_cenc`).
 
 `key-server-url` (`speke`) fetches the keys from a SPEKE v2 key server instead
-of `encryption-key` or `encryption-keys`, with `content-id` and `drm-system-ids`
-naming the CPIX `contentId` and the DRM systems. Each request is a CPIX 2.3
-document sent by HTTP POST with `X-Speke-Version: 2.0`. It asks for one content
-key under a random KID, with the scheme as `commonEncryptionScheme`, a `PSSH`
-for each system, and one usage rule with `intendedTrackType="ALL"`, so every
-track takes the key. `key-usage-rules` asks for a key per rule instead, for
-example `SD:video:maxPixels=589824,HD:video:minPixels=589825,AUDIO:audio`: each
-rule is a free track type name, `video` or `audio`, and an optional range of
-pixels or channels, one filter per rule. A track takes the last rule that covers
-the size it has at the first sample written, and one no rule covers fails the
+of `encryption-key` or `encryption-keys`, with `content-id` and
+`drm-system-ids` naming the CPIX `contentId` and the DRM systems. Each request
+is a CPIX 2.3 document sent by HTTP POST with `X-Speke-Version: 2.0`. It asks
+for one content key, with the scheme as `commonEncryptionScheme`, a `PSSH` for
+each system, and one usage rule with `intendedTrackType="ALL"`, so every track
+takes the key. `key-usage-rules` asks for a key per rule instead, for example
+`SD:video:maxPixels=589824,HD:video:minPixels=589825,AUDIO:audio`: each rule
+is a free track type name, `video` or `audio`, and an optional range of pixels
+or channels, one filter per rule. A track takes the last rule that covers the
+size it has at the first sample written, and one no rule covers fails the
 stream (`m2865_speke_track_keys`). `key-server-headers` adds HTTP headers, one
-`Name: value` per line, for servers that authenticate by API key or bearer token.
-It cannot be read back and stays out of `Debug`, and redirects are not followed,
-since `reqwest` resends custom headers to the host a redirect names. Under key rotation it adds a `ContentKeyPeriod`, indexed by
-the crypto period's number from the stream start, and a `KeyPeriodFilter`
-naming it. The response must keep the content id, scheme, usage rules and filters
-and hold exactly one key per rule in a `pskc:PlainValue`, and one `pssh` box per
-key and requested system, which lists the key if it is version 1. The key server
-may override a KID, so the response's usage rule names each track type's key. A
-box returned unchanged for several keys is written once. The body
-is capped at 1 MiB and 10 000 XML nodes. The first key is fetched when the first
-fragment opens, and under rotation each later key is requested as the period
-before it starts. A fragment whose key has not arrived waits until one crypto
-period after the request went out, which in a live stream is the moment the
-fragment opens, and then fails with `G2gError::Timeout`. A failed request or a
-malformed response fails the stream too. The fetched boxes follow the common
-system `pssh` in the `moov` and each `moof`, so `dashsink` and `hlssink` signal
-them as they do `encryption-pssh` boxes (`m2829_speke_key_rotation`,
-`m2830_speke_single_key`, against a loopback key server answering in the layout
-of SPEKE's examples). GPAC's MP4Box decrypts each period of a `g2g-launch`
-output with the key AWS's `speke-reference-server` returned for it.
+`Name: value` per line, for servers that authenticate by API key or bearer
+token. It cannot be read back and stays out of `Debug`, and redirects are not
+followed, since `reqwest` resends custom headers to the host a redirect names.
+
+Under key rotation it adds a `ContentKeyPeriod`, indexed by the crypto
+period's number, and a `KeyPeriodFilter` naming it. The KID is a version 5
+UUID of the period index, track type and content id, since SPEKE has it stay
+the same for a content id and key period. `crypto-period-origin` counts the
+periods from the stream start (`stream`) or from 1970 (`unix-epoch`), and
+under `unix-epoch` an encoder restarted within a period asks for that period's
+key again, and the first period ends where the clock says. The response must
+keep the content id, scheme, usage rules and filters and hold exactly one key
+per rule in a `pskc:PlainValue`, and one `pssh` box per key and requested
+system, which lists the key if it is version 1. The key server may override a
+KID, so the response's usage rule names each track type's key. A box returned
+unchanged for several keys is written once. The body is capped at 1 MiB and 10
+000 XML nodes.
+
+The first key is fetched when the first fragment opens, and under rotation
+each later key is requested as the period before it starts. A fragment whose
+key has not arrived waits until one crypto period after the request went out,
+which in a live stream is the moment the fragment opens, and then fails with
+`G2gError::Timeout`. A failed request or a malformed response fails the stream
+too. The fetched boxes follow the common system `pssh` in the `moov` and each
+`moof`, so `dashsink` and `hlssink` signal them as they do `encryption-pssh`
+boxes (`m2829_speke_key_rotation`, `m2830_speke_single_key`, against a
+loopback key server answering in the layout of SPEKE's examples).
+`m2866_speke_wrapped_keys` replays a wrapped reply from AWS's
+`speke-reference-server`. MP4Box and Shaka Packager decrypt `g2g-launch`
+output with the video and audio keys that server returned, plain or wrapped.
+
+`key-server-pem` names a PEM file with an X.509 certificate and its RSA PKCS#8
+private key. The request then carries the certificate in a `DeliveryDataList`,
+and `cpixkeys` unwraps the reply with CPIX 2.3's only algorithms:
+RSA-OAEP-MGF1-SHA1 for the document key and the MAC key, HMAC-SHA512 over each
+encrypted content key, checked first, then AES-256-CBC. A plain key is
+refused. `key-server-aws-region` signs each request with SigV4 for API Gateway
+(`execute-api`), under `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and
+`AWS_SESSION_TOKEN`, through the `awssigv4` module the Kinesis signalling uses
+too. A key server returns the same key for the same content id after a
+restart, so `cenc` with `encryption-iv` set is refused: it would repeat the
+counter blocks.
 
 ### hlssink
 
