@@ -1718,6 +1718,12 @@ entry with its own ID, or else the first one, which gst-plugins-rs writes for
 track 0. A progressive file read from a seekable source waits for the box behind
 the moov before the first sample goes out.
 
+### AVC-Intra in MOV
+
+The `ai12` to `ai5q` sample entries hold H.264 with start codes and in-band
+parameter sets, and no `avcC`. The samples go on unchanged. The picture size is
+the sample entry's, since class 50 stores 1440 or 960 columns.
+
 ### AV2 in MP4
 
 The mapping is the AOM draft `av2-isobmff` at commit c695318, which can still

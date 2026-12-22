@@ -352,6 +352,8 @@ libraries installed.
   and cannot write WebVTT into MP4 at all; reading both stays supported.
 - **ST 2038 elements:** `st2038ancdemux` should add a port when a stream no pad
   names appears, once a launch line can link a pad that appears at run time.
+- **Demuxer features:** AC-4 and E-AC-3 in MPEG-TS, and AVC-Intra MOV files
+  whose samples carry no SPS and PPS, which ffmpeg fills in from its own table.
 - **Demuxer features:** AVC-Intra fourccs in MOV.
 - **AC-4:** a parser that types an `.ac4` file and reads channels, rate and frame
   duration from the TOC, and `ac-4` tracks with a `dac4` in MP4.

@@ -374,6 +374,8 @@ pub(crate) enum TrackKind {
         pixel_aspect: PixelAspect,
         colorimetry: Colorimetry,
         param_sets: Vec<Vec<u8>>,
+        // the samples are stored with start codes instead of NAL lengths
+        stored_as_annexb: bool,
     },
     // geometry from the sample entry, which the stored frames follow whatever tkhd displays
     RawVideo {
@@ -1364,6 +1366,10 @@ fn clap_axis(picture: u32, aperture: (i32, i32), offset: (i32, i32)) -> Option<(
 // Dolby Vision streams with no backward-compatible base layer name the codec's config under their own fourccs
 const HEVC_SAMPLE_ENTRIES: [&[u8; 4]; 4] = [b"hvc1", b"hev1", b"dvh1", b"dvhe"];
 const HEVC_TILE_BASE_SAMPLE_ENTRIES: [&[u8; 4]; 2] = [b"hvc2", b"hev2"];
+const AVC_INTRA_SAMPLE_ENTRIES: [&[u8; 4]; 12] = [
+    b"ai12", b"ai13", b"ai15", b"ai16", b"ai1p", b"ai1q", b"ai52", b"ai53", b"ai55", b"ai56",
+    b"ai5p", b"ai5q",
+];
 const AV1_SAMPLE_ENTRIES: [&[u8; 4]; 2] = [b"av01", b"dav1"];
 
 fn find_sample_entry<'a>(entries: &'a [u8], fourccs: &[&[u8; 4]]) -> Option<&'a [u8]> {
@@ -1469,6 +1475,8 @@ fn parse_video_entry(
         let children = avc1.get(78..).ok_or(G2gError::CapsMismatch)?;
         let avcc = find_entry_child(children, b"avcC").ok_or(G2gError::CapsMismatch)?;
         (VideoCodec::H264, parse_avcc(avcc)?.parameter_sets, None)
+    } else if let Some(entry) = find_sample_entry(entries, &AVC_INTRA_SAMPLE_ENTRIES) {
+        return Ok(Some((avc_intra_track(entry)?, None)));
     } else if let Some(hvc1) = find_sample_entry(entries, &HEVC_SAMPLE_ENTRIES)
         .or_else(|| find_sample_entry(entries, &HEVC_TILE_BASE_SAMPLE_ENTRIES))
     {
@@ -1535,9 +1543,23 @@ fn parse_video_entry(
             pixel_aspect: first_entry_pixel_aspect(entries),
             colorimetry: av2_colorimetry(entries),
             param_sets,
+            stored_as_annexb: false,
         },
         cenc,
     )))
+}
+
+fn avc_intra_track(entry: &[u8]) -> Result<TrackKind, G2gError> {
+    let (width, height) = entry_dimensions(entry)?;
+    Ok(TrackKind::Video {
+        codec: VideoCodec::H264,
+        width,
+        height,
+        pixel_aspect: pixel_aspect(entry),
+        colorimetry: Colorimetry::UNKNOWN,
+        param_sets: Vec::new(),
+        stored_as_annexb: true,
+    })
 }
 
 // ISO/IEC 14496-1 objectTypeIndication values of an `mp4v` entry's decoder config
@@ -1694,6 +1716,7 @@ fn unread_video_entry(
         pixel_aspect: pixel_aspect(payload),
         colorimetry: Colorimetry::UNKNOWN,
         param_sets: Vec::from([crate::mp4box::mp4_box(fourcc, payload)]),
+        stored_as_annexb: false,
     };
     Some((kind, None))
 }
@@ -2879,8 +2902,16 @@ pub(crate) fn parse_fragments_multi(
         let track = track_of(sample.track_id).expect("the walk kept only known tracks");
         let bytes = clear_sample_bytes(sample, track.cenc.is_some(), &mut decrypt)?;
         let (annexb, keyframe) = match &track.kind {
-            TrackKind::Video { codec, .. } => {
-                let annexb = elementary_video_sample(*codec, bytes)?;
+            TrackKind::Video {
+                codec,
+                stored_as_annexb,
+                ..
+            } => {
+                let annexb = if *stored_as_annexb {
+                    bytes.into_owned()
+                } else {
+                    elementary_video_sample(*codec, bytes)?
+                };
                 let keyframe = fragment_video_keyframe(*codec, sample.timing.sync, &annexb);
                 (annexb, keyframe)
             }
@@ -3106,6 +3137,10 @@ impl SampleFraming {
     /// The de-framing a track's [`TrackKind`] selects.
     fn of(kind: &TrackKind) -> Self {
         match kind {
+            TrackKind::Video {
+                stored_as_annexb: true,
+                ..
+            } => SampleFraming::PassThrough,
             TrackKind::Video { codec, .. } if is_reframed(*codec) => SampleFraming::Video(*codec),
             TrackKind::Video {
                 codec: VideoCodec::Tagged(_),
@@ -4507,6 +4542,7 @@ mod tests {
                 pixel_aspect: PixelAspect::Any,
                 colorimetry: Colorimetry::UNKNOWN,
                 param_sets: Vec::new(),
+                stored_as_annexb: false,
             },
             cenc: None,
             tags: TagList::default(),
@@ -4598,6 +4634,7 @@ mod tests {
                 pixel_aspect: PixelAspect::Any,
                 colorimetry: Colorimetry::UNKNOWN,
                 param_sets: Vec::new(),
+                stored_as_annexb: false,
             },
             cenc: None,
             tags: TagList::default(),

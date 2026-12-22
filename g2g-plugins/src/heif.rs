@@ -160,6 +160,7 @@ pub(crate) fn primary_image(top_level: &[u8]) -> Result<PrimaryImage<'_>, G2gErr
         pixel_aspect: image.pixel_aspect,
         colorimetry,
         param_sets,
+        stored_as_annexb: false,
     };
     Ok(PrimaryImage {
         track: TrackHeader::image_item(item_id, kind, image.orientation, clean_aperture),
