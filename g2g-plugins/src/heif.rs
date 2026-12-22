@@ -2,18 +2,32 @@
 //
 // SPDX-License-Identifier: MPL-2.0
 
+use core::future::Future;
+use core::pin::Pin;
+
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 
+use g2g_core::frame::Frame;
 use g2g_core::log::Target;
 use g2g_core::meta::Orientation;
-use g2g_core::{g2g_warn, Colorimetry, G2gError, PixelAspect, VideoCodec};
+use g2g_core::{
+    g2g_error, g2g_warn, AsyncElement, ByteStreamEncoding, Caps, CapsConstraint, CapsSet,
+    Colorimetry, ConfigureOutcome, Dim, ElementMetadata, FrameTiming, G2gError, OutputSink,
+    PadTemplate, PadTemplates, PipelinePacket, PixelAspect, Rate, VideoCodec,
+};
 
-use crate::annexb::{length_prefixed_to_annexb, parse_hvcc};
+use crate::annexb::{
+    au_is_keyframe, avcc_sample, h265_nal_type, hvcc_sps_fields, length_prefixed_to_annexb,
+    parse_hvcc, split_annexb,
+};
 use crate::bereader::{be_u16, be_u24, be_u32, take_be_u16, take_be_u32};
 use crate::fmp4::{
     clap_rectangle, nclx_colorimetry, pasp_pixel_aspect, Sample, TrackHeader, TrackKind,
 };
-use crate::mp4box::{boxes, find_box};
+use crate::fmp4mux::{av1c_record, h26x_sample_config, nclx_colr, pasp, video_sample};
+use crate::mp4box::{boxes, brand_box, find_box, full_box, mp4_box, BOX_HEADER_LEN};
+use crate::mux::keyframe_codec_config;
 
 const FULL_BOX_HEADER_LEN: usize = 4;
 // hdlr payload: version and flags, pre_defined, then handler_type
@@ -412,4 +426,326 @@ fn take_sized(data: &[u8], at: &mut usize, size: usize) -> Option<u64> {
     };
     *at += size;
     Some(value)
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ImageInput {
+    codec: VideoCodec,
+    width: u32,
+    height: u32,
+    colorimetry: Colorimetry,
+    pixel_aspect: PixelAspect,
+}
+
+#[derive(Debug)]
+struct CodedImage {
+    item_type: &'static [u8; 4],
+    brands: (&'static [u8; 4], &'static [&'static [u8; 4]]),
+    config: Vec<u8>,
+    // bits per channel, one entry per channel
+    bit_depths: Vec<u8>,
+    data: Vec<u8>,
+}
+
+fn coded_hevc(picture: &[u8]) -> Option<CodedImage> {
+    const MAIN_PROFILE: u8 = 1;
+    const MAIN_STILL_PICTURE_PROFILE: u8 = 3;
+    const MONOCHROME_CHROMA_FORMAT: u8 = 0;
+    let param_sets = keyframe_codec_config(VideoCodec::H265, picture)?;
+    let sets: Vec<&[u8]> = param_sets.iter().map(Vec::as_slice).collect();
+    let sps = hvcc_sps_fields(sets.get(1)?)?;
+    let (_, config) = h26x_sample_config(VideoCodec::H265, &sets);
+    // heic covers Main and Main Still Picture, heix the range extensions and Main 10
+    let brand: &'static [u8; 4] = match sps.profile_tier_level[0] & 0x1F {
+        MAIN_PROFILE | MAIN_STILL_PICTURE_PROFILE => b"heic",
+        _ => b"heix",
+    };
+    let luma = sps.bit_depth_luma_minus8 + 8;
+    let chroma = sps.bit_depth_chroma_minus8 + 8;
+    let bit_depths = match sps.chroma_format_idc {
+        MONOCHROME_CHROMA_FORMAT => Vec::from([luma]),
+        _ => Vec::from([luma, chroma, chroma]),
+    };
+    // VPS, SPS, PPS and access unit delimiters stay out of the item, the hvcC carries the sets
+    let slices: Vec<&[u8]> = split_annexb(picture)
+        .into_iter()
+        .filter(|nal| !matches!(h265_nal_type(nal), Some(32..=35)))
+        .collect();
+    Some(CodedImage {
+        item_type: b"hvc1",
+        brands: match brand {
+            b"heic" => (b"heic", &[b"mif1", b"heic"]),
+            _ => (b"heix", &[b"mif1", b"heix"]),
+        },
+        config,
+        bit_depths,
+        data: avcc_sample(&slices),
+    })
+}
+
+fn coded_av1(picture: &[u8]) -> Option<CodedImage> {
+    let (sequence_header, obu) = crate::av1parse::seq_header_obu(picture)?;
+    let config = mp4_box(b"av1C", &av1c_record(obu)?);
+    let depth = match (sequence_header.twelve_bit, sequence_header.high_bitdepth) {
+        (true, _) => 12,
+        (false, true) => 10,
+        (false, false) => 8,
+    };
+    let channels = if sequence_header.monochrome { 1 } else { 3 };
+    Some(CodedImage {
+        item_type: b"av01",
+        brands: (b"avif", &[b"avif", b"mif1", b"miaf"]),
+        config,
+        bit_depths: alloc::vec![depth; channels],
+        // the item is the content of a sync sample
+        data: video_sample(VideoCodec::Av1, picture).0,
+    })
+}
+
+const ITEM_ID: u16 = 1;
+
+fn heif_file(input: &ImageInput, picture: &[u8]) -> Result<Vec<u8>, G2gError> {
+    let keyframe = match input.codec {
+        VideoCodec::Av1 => crate::av1parse::av1_keyframe(picture),
+        codec => au_is_keyframe(codec, picture),
+    };
+    let coded = match input.codec {
+        VideoCodec::H265 => coded_hevc(picture),
+        _ => coded_av1(picture),
+    }
+    .filter(|_| keyframe);
+    let Some(coded) = coded else {
+        g2g_error!(
+            Target::category("heifmux"),
+            "the picture is not a keyframe carrying its {:?} decoder config",
+            input.codec
+        );
+        return Err(G2gError::CapsMismatch);
+    };
+    let data_len = u32::try_from(coded.data.len()).map_err(|_| G2gError::CapsMismatch)?;
+
+    let ispe = full_box(
+        b"ispe",
+        0,
+        0,
+        &[input.width.to_be_bytes(), input.height.to_be_bytes()].concat(),
+    );
+    let channel_count = u8::try_from(coded.bit_depths.len()).expect("one or three channels");
+    let pixi = full_box(
+        b"pixi",
+        0,
+        0,
+        &[&[channel_count], &coded.bit_depths[..]].concat(),
+    );
+    // the decoder config is essential, so a reader that cannot apply it skips the item
+    let mut properties = Vec::from([
+        (coded.config, true),
+        (ispe, false),
+        (pixi, false),
+        (nclx_colr(input.colorimetry), false),
+    ]);
+    if let PixelAspect::Exact(ratio) = input.pixel_aspect {
+        properties.push((pasp(ratio), false));
+    }
+    let ipco = mp4_box(
+        b"ipco",
+        &properties
+            .iter()
+            .map(|(property, _)| property.as_slice())
+            .collect::<Vec<_>>()
+            .concat(),
+    );
+    const ESSENTIAL: u8 = 0x80;
+    let mut ipma = Vec::from(1u32.to_be_bytes());
+    ipma.extend(ITEM_ID.to_be_bytes());
+    ipma.push(properties.len() as u8);
+    for (index, (_, essential)) in (1u8..).zip(&properties) {
+        ipma.push(if *essential { ESSENTIAL | index } else { index });
+    }
+    let iprp = mp4_box(b"iprp", &[ipco, full_box(b"ipma", 0, 0, &ipma)].concat());
+
+    let mut hdlr = Vec::from(0u32.to_be_bytes());
+    hdlr.extend(b"pict");
+    hdlr.extend([0; 12]);
+    // an empty handler name, null terminated
+    hdlr.push(0);
+    let pitm = full_box(b"pitm", 0, 0, &ITEM_ID.to_be_bytes());
+    let mut infe = Vec::from(ITEM_ID.to_be_bytes());
+    infe.extend(0u16.to_be_bytes());
+    infe.extend(coded.item_type);
+    infe.push(0);
+    let iinf = full_box(
+        b"iinf",
+        0,
+        0,
+        &[&1u16.to_be_bytes()[..], &full_box(b"infe", 2, 0, &infe)].concat(),
+    );
+    let meta = |data_offset: u32| {
+        // version 0, 4-byte extent offsets and lengths, no base offset, one item of one extent
+        let mut iloc = Vec::from([0x44, 0x00]);
+        iloc.extend(1u16.to_be_bytes());
+        iloc.extend(ITEM_ID.to_be_bytes());
+        iloc.extend(0u16.to_be_bytes());
+        iloc.extend(1u16.to_be_bytes());
+        iloc.extend(data_offset.to_be_bytes());
+        iloc.extend(data_len.to_be_bytes());
+        let children = [
+            full_box(b"hdlr", 0, 0, &hdlr),
+            pitm.clone(),
+            full_box(b"iloc", 0, 0, &iloc),
+            iinf.clone(),
+            iprp.clone(),
+        ];
+        full_box(b"meta", 0, 0, &children.concat())
+    };
+    let (major, compatible) = coded.brands;
+    let ftyp = brand_box(b"ftyp", major, 0, compatible);
+    let data_offset = ftyp.len() + meta(0).len() + BOX_HEADER_LEN;
+    let data_offset = u32::try_from(data_offset).map_err(|_| G2gError::CapsMismatch)?;
+    Ok([ftyp, meta(data_offset), mp4_box(b"mdat", &coded.data)].concat())
+}
+
+fn heif_caps() -> Caps {
+    Caps::ByteStream {
+        encoding: ByteStreamEncoding::Mp4,
+    }
+}
+
+fn image_codec(caps: &Caps) -> Option<VideoCodec> {
+    match caps {
+        Caps::CompressedVideo {
+            codec: codec @ (VideoCodec::H265 | VideoCodec::Av1),
+            ..
+        } => Some(*codec),
+        _ => None,
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct HeifMux {
+    input: Option<ImageInput>,
+    picture: Option<Vec<u8>>,
+}
+
+impl HeifMux {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl AsyncElement for HeifMux {
+    type ProcessFuture<'a>
+        = Pin<Box<dyn Future<Output = Result<(), G2gError>> + 'a>>
+    where
+        Self: 'a;
+
+    fn is_format_boundary(&self) -> bool {
+        true
+    }
+
+    fn input_domains(&self) -> g2g_core::memory::DomainSet {
+        g2g_core::memory::DomainSet::only(g2g_core::memory::MemoryDomainKind::System)
+    }
+
+    fn intercept_caps(&self, upstream_caps: &Caps) -> Result<Caps, G2gError> {
+        image_codec(upstream_caps)
+            .map(|_| upstream_caps.clone())
+            .ok_or(G2gError::CapsMismatch)
+    }
+
+    fn caps_constraint_as_transform(&self) -> CapsConstraint<'_> {
+        CapsConstraint::DerivedOutput(Box::new(|input: &Caps| match image_codec(input) {
+            Some(_) => CapsSet::one(heif_caps()),
+            None => CapsSet::from_alternatives(Vec::new()),
+        }))
+    }
+
+    fn configure_pipeline(&mut self, absolute_caps: &Caps) -> Result<ConfigureOutcome, G2gError> {
+        let Caps::CompressedVideo {
+            codec,
+            width: Dim::Fixed(width),
+            height: Dim::Fixed(height),
+            colorimetry,
+            pixel_aspect,
+            ..
+        } = absolute_caps
+        else {
+            return Err(G2gError::CapsMismatch);
+        };
+        image_codec(absolute_caps).ok_or(G2gError::CapsMismatch)?;
+        self.input = Some(ImageInput {
+            codec: *codec,
+            width: *width,
+            height: *height,
+            colorimetry: *colorimetry,
+            pixel_aspect: *pixel_aspect,
+        });
+        Ok(ConfigureOutcome::Accepted)
+    }
+
+    fn metadata(&self) -> ElementMetadata {
+        ElementMetadata::new(
+            "HEIF muxer",
+            "Codec/Muxer/Image",
+            "Writes one HEVC or AV1 picture as the primary item of a HEIF or AVIF file",
+            crate::AARON_BOXER,
+        )
+    }
+
+    fn process<'a>(
+        &'a mut self,
+        packet: PipelinePacket,
+        out: &'a mut dyn OutputSink,
+    ) -> Self::ProcessFuture<'a> {
+        Box::pin(async move {
+            match packet {
+                PipelinePacket::DataFrame(frame) => {
+                    if self.picture.is_some() {
+                        g2g_error!(
+                            Target::category("heifmux"),
+                            "a HEIF file holds one picture here, and a second frame arrived"
+                        );
+                        return Err(G2gError::CapsMismatch);
+                    }
+                    let picture = frame.domain.require_system_slice("heifmux")?;
+                    self.picture = Some(picture.to_vec());
+                }
+                PipelinePacket::Eos => {
+                    let input = self.input.ok_or(G2gError::NotConfigured)?;
+                    let picture = self.picture.take().ok_or(G2gError::NotConfigured)?;
+                    let file = heif_file(&input, &picture)?;
+                    out.push(PipelinePacket::CapsChanged(heif_caps())).await?;
+                    let frame = Frame::from_system_bytes(file, FrameTiming::default(), 0);
+                    out.push(PipelinePacket::DataFrame(frame)).await?;
+                }
+                // the file is written from the caps at Eos
+                PipelinePacket::CapsChanged(_) => {}
+                other => {
+                    out.push(other).await?;
+                }
+            }
+            Ok(())
+        })
+    }
+}
+
+impl PadTemplates for HeifMux {
+    fn pad_templates() -> Vec<PadTemplate> {
+        let input = |codec| Caps::CompressedVideo {
+            codec,
+            width: Dim::Any,
+            height: Dim::Any,
+            framerate: Rate::Any,
+            colorimetry: Colorimetry::UNKNOWN,
+            pixel_aspect: PixelAspect::Any,
+            alignment: crate::annexb::sample_alignment(codec),
+        };
+        Vec::from([
+            PadTemplate::sink(CapsSet::from_alternatives(Vec::from([
+                input(VideoCodec::H265),
+                input(VideoCodec::Av1),
+            ]))),
+            PadTemplate::source(CapsSet::one(heif_caps())),
+        ])
+    }
 }

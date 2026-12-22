@@ -1505,6 +1505,10 @@ pub fn default_registry() -> Registry {
     reg.register_launch(LaunchFactory::of::<Mp4Demux>("qtdemux", || {
         Box::new(Mp4Demux::new())
     }));
+    #[cfg(feature = "std")]
+    reg.register_launch(LaunchFactory::of::<crate::heif::HeifMux>("heifmux", || {
+        Box::new(crate::heif::HeifMux::new())
+    }));
     reg.register_launch(LaunchFactory::of::<FlvDemux>("flvdemux", || {
         Box::new(FlvDemux::new())
     }));
@@ -3466,6 +3470,7 @@ pub static FEATURE_GATED_ELEMENTS: &[FeatureGatedElement] = &{
         "vellooverlay" => "vello-overlay";
         "gstwrap" => "gstreamer";
         "mp4mux" => "std";
+        "heifmux" => "std";
         "localcudasrc" => "local-ipc" on "linux";
         "localcudasink" => "local-ipc" on "linux";
         "dmabufsrc" => "local-dmabuf" on "linux";

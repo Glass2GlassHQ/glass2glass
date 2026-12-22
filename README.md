@@ -39,6 +39,13 @@ g2g-launch 'filesrc location=clip.mp4 ! decodebin ! videorate drop-only=true
   ! pngenc ! multifilesink location=thumb-%03d.png'
 ```
 
+**Convert an AVIF photo to PNG and back**
+
+```sh
+g2g-launch 'filesrc location=photo.avif ! decodebin ! videoconvert ! pngenc ! filesink location=photo.png'
+g2g-launch 'filesrc location=photo.png ! decodebin ! videoconvert ! av1enc ! heifmux ! filesink location=photo.avif'
+```
+
 **Record 120 frames from an RTSP camera to MP4**
 
 ```sh

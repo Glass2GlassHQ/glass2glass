@@ -1489,6 +1489,18 @@ construction method 2, and for an essential property outside that list and
 
 The `decodebin` hook reads the same `meta`, so a bare `filesrc ! decodebin`
 plugs `qtdemux stream=h265` or `stream=av1` for the item.
+An image sequence (`avis`, `msf1`) is a `pict` track in a `moov`, which
+`qtdemux` reads as a video track, so the primary item next to it is not read.
+
+`heifmux` writes one HEVC or AV1 keyframe as item 1, the way `MP4Box -add-image`
+and ffmpeg's avif muxer lay it out: `ftyp`, then a `meta` with `hdlr`, `pitm`,
+`iloc`, `iinf` and `iprp`, then the `mdat`. The item has the essential `hvcC` or
+`av1C`, then `ispe` from the caps size, `pixi` from the sequence parameters, an
+`nclx` `colr` from the caps colour, and `pasp` when the caps give a pixel aspect.
+The VPS, SPS, PPS and access unit delimiters stay out of an HEVC item. The brands
+are `heic` for the Main and Main Still Picture profiles, `heix` for the others,
+and `avif`, `mif1` and `miaf` for AV1. The file goes out at Eos, and a second
+frame fails the run.
 
 ## Channel count negotiation and audioconvert
 

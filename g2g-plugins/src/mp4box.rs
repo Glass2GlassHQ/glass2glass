@@ -166,7 +166,12 @@ pub(crate) fn full_box(kind: &[u8; 4], version: u8, flags: u32, payload: &[u8]) 
 }
 
 /// A brand box (`ftyp` / `styp`): major brand, minor version, compatible brands.
-fn brand_box(kind: &[u8; 4], major: &[u8; 4], minor: u32, compatible: &[&[u8; 4]]) -> Vec<u8> {
+pub(crate) fn brand_box(
+    kind: &[u8; 4],
+    major: &[u8; 4],
+    minor: u32,
+    compatible: &[&[u8; 4]],
+) -> Vec<u8> {
     let mut p = Vec::new();
     p.extend_from_slice(major);
     p.extend_from_slice(&minor.to_be_bytes());

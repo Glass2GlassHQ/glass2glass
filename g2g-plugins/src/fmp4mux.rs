@@ -11,7 +11,9 @@
 use alloc::vec::Vec;
 
 use g2g_core::meta::CropRectangle;
-use g2g_core::{Caps, ColorRange, Colorimetry, Dim, G2gError, PixelAspect, VideoCodec};
+use g2g_core::{
+    AspectRatio, Caps, ColorRange, Colorimetry, Dim, G2gError, PixelAspect, VideoCodec,
+};
 
 use crate::annexb::au_is_keyframe;
 // The Annex-B split / NAL-type / parameter-set / AVCC helpers moved to the
@@ -80,16 +82,20 @@ pub(crate) fn visual_sample_entry(
     p.extend_from_slice(&0xFFFFu16.to_be_bytes()); // pre_defined -1
     p.extend_from_slice(config);
     if let PixelAspect::Exact(ratio) = geometry.pixel_aspect {
-        let spacing = [
-            ratio.numerator().to_be_bytes(),
-            ratio.denominator().to_be_bytes(),
-        ];
-        p.extend_from_slice(&mp4_box(b"pasp", &spacing.concat()));
+        p.extend_from_slice(&pasp(ratio));
     }
     if let Some(clap) = clean_aperture.and_then(|crop| clap_box(geometry, crop)) {
         p.extend_from_slice(&clap);
     }
     mp4_box(fourcc, &p)
+}
+
+pub(crate) fn pasp(ratio: AspectRatio) -> Vec<u8> {
+    let spacing = [
+        ratio.numerator().to_be_bytes(),
+        ratio.denominator().to_be_bytes(),
+    ];
+    mp4_box(b"pasp", &spacing.concat())
 }
 
 fn clap_box(geometry: &VideoGeometry, crop: CropRectangle) -> Option<Vec<u8>> {
@@ -323,7 +329,15 @@ pub(crate) fn av2_config_boxes(
         }
     }
 
-    let colorimetry = config.colorimetry.unwrap_or(caps_colorimetry);
+    [
+        mp4_box(b"av2C", &config.record),
+        full_box(b"pixi", 0, HAS_CHANNEL_DESCRIPTIONS, &pixi),
+        nclx_colr(config.colorimetry.unwrap_or(caps_colorimetry)),
+    ]
+    .concat()
+}
+
+pub(crate) fn nclx_colr(colorimetry: Colorimetry) -> Vec<u8> {
     let mut colr = b"nclx".to_vec();
     for codepoint in [
         colorimetry.primaries.to_cicp(),
@@ -333,13 +347,7 @@ pub(crate) fn av2_config_boxes(
         colr.extend(u16::from(codepoint).to_be_bytes());
     }
     colr.push(u8::from(colorimetry.range == ColorRange::Full) << 7);
-
-    [
-        mp4_box(b"av2C", &config.record),
-        full_box(b"pixi", 0, HAS_CHANNEL_DESCRIPTIONS, &pixi),
-        mp4_box(b"colr", &colr),
-    ]
-    .concat()
+    mp4_box(b"colr", &colr)
 }
 
 #[cfg(test)]

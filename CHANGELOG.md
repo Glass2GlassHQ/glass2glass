@@ -6,6 +6,8 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M2804: `heifmux` writes one HEVC or AV1 picture as a HEIF or AVIF file.
+- M2803: `qtdemux` and `decodebin` read the primary HEVC or AV1 item of a HEIF or AVIF file.
 - M2802: `g2g-discover --units` lists each sample's H.264/H.265 NAL units or AV1 OBUs with slice types.
 - M2801: `g2g-discover --boxes` prints the MP4 box tree with offsets, sizes and decoded packaging fields.
 - M2800: `tools/drm-rotation-chromium.sh` checks `mp4mux` key rotation against Chromium's ClearKey CDM for `cenc` and `cbcs`.
