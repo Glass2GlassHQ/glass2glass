@@ -1550,6 +1550,9 @@ that has no dts at all.
 A track whose first frame comes after its `Segment` start keeps that distance: its
 first `tfdt` is later, or it has a leading empty edit in the progressive layout,
 which the MP4 demuxers add to the track's timestamps.
+When the media edit then starts inside an audio frame, that frame's
+`start_discard_ns` is the audio ahead of the edit, and the decoder drops it, as
+ffmpeg does (`m2928_mp4_delayed_audio_edit`).
 The media edit of a progressive track starts at its first presented frame, and a
 reorder delay ahead of that frame is part of the empty edit. ffmpeg drops the delay
 when the media edit starts earlier.

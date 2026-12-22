@@ -581,6 +581,18 @@ impl TrackHeader {
         })
     }
 
+    // the segment's start cuts this audio itself when no delay moves the samples past it
+    fn audio_before_first_edit_ns(&self, sample: &Sample) -> u32 {
+        if self.delay_ns == 0 || !matches!(self.kind, TrackKind::Audio { .. }) {
+            return 0;
+        }
+        let ahead_ns = self
+            .presentation_segment()
+            .start
+            .saturating_sub(sample.pts_ns);
+        u32::try_from(ahead_ns).unwrap_or(u32::MAX)
+    }
+
     // Moves a sample onto the timeline the edits present, with the gaps between
     // them cut out. A sample no edit presents still has to be decoded, as a
     // reference, so it stays ahead of the segment's start or goes past its stop,
@@ -601,6 +613,10 @@ impl TrackHeader {
                 ..sample
             };
         }
+        let sample = Sample {
+            start_discard_ns: self.audio_before_first_edit_ns(&sample),
+            ..sample
+        };
         let Some(stop) = segment.stop else {
             return Sample {
                 pts_ns: sample.pts_ns.saturating_add(delay_ns),
