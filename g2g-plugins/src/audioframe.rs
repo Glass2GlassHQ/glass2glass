@@ -360,7 +360,7 @@ pub(crate) fn eac3_access_unit(buf: &[u8]) -> Option<Eac3AccessUnit> {
         len: 0,
         samples: 0,
         sample_rate: first.sample_rate,
-        ended: false,
+        ended: true,
         programs: alloc::vec::Vec::new(),
     };
     let mut blocks = 0;
@@ -371,10 +371,10 @@ pub(crate) fn eac3_access_unit(buf: &[u8]) -> Option<Eac3AccessUnit> {
             break;
         };
         if header.leads_access_unit() && blocks >= EAC3_BLOCKS_PER_ACCESS_UNIT {
-            unit.ended = true;
             break;
         }
         let Some(frame) = rest.get(..header.frame_len) else {
+            unit.ended = false;
             break;
         };
         if header.leads_access_unit() {
@@ -1233,6 +1233,16 @@ mod locate_frame_tests {
         assert_eq!((parsed.channels(), parsed.ended), (8, true));
         let last = super::eac3_access_unit(&unit).expect("the last access unit parses");
         assert!(!last.ended, "another dependent substream could follow");
+    }
+
+    #[test]
+    fn an_endless_run_of_dependent_substreams_ends_the_access_unit() {
+        let core = [0x0B, 0x77, 0x00, 0x03, 0x34, 0x80, 0x00, 0x00];
+        let dependent = [0x0B, 0x77, 0x40, 0x03, 0x34, 0x80, 0x00, 0x00];
+        let stream = [&core[..], &dependent.repeat(1000)].concat();
+        let unit = super::eac3_access_unit(&stream).expect("the access unit parses");
+        assert!(unit.ended);
+        assert!(unit.len < stream.len());
     }
 
     #[cfg(feature = "std")]
