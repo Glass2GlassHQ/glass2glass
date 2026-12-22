@@ -77,8 +77,10 @@ use ffmpeg::Error as FfError;
 use ffmpeg::Rational;
 use ffmpeg_next as ffmpeg;
 
+use crate::annexb::H265_NAL_HEADER_BYTES;
 use crate::ffmpegdec::{open_hw_device, AvBufferRef};
 use crate::scte35::SpliceKeyframes;
+use crate::spsrewrite::{replace_rbsp_bits, rewrite_sps};
 use g2g_core::caps::framerate_q16_to_fraction;
 use g2g_core::log::short_type_name;
 use g2g_core::{
@@ -889,83 +891,45 @@ impl FfmpegVideoEnc {
     }
 }
 
-const H265_SPS_NAL_TYPE: u8 = 33;
-
 // libavcodec 7.1's hevc_vaapi codes radeonsi's 16-aligned picture size with no conformance window
 fn crop_padded_h265_sps(au: &[u8], width: u32, height: u32) -> Result<Vec<u8>, G2gError> {
-    let has_sps = crate::annexb::nal_units(au)
-        .any(|nal| crate::annexb::nalu_type(VideoCodec::H265, nal) == H265_SPS_NAL_TYPE);
-    if !has_sps {
-        return Ok(au.to_vec());
-    }
-    let mut rebuilt = Vec::with_capacity(au.len() + 8);
-    for nal in crate::annexb::nal_units(au) {
-        rebuilt.extend_from_slice(&[0, 0, 0, 1]);
-        if crate::annexb::nalu_type(VideoCodec::H265, nal) == H265_SPS_NAL_TYPE {
-            rebuilt.extend_from_slice(&crop_h265_sps(nal, width, height)?);
-        } else {
-            rebuilt.extend_from_slice(nal);
-        }
-    }
-    Ok(rebuilt)
+    rewrite_sps(VideoCodec::H265, au, |nal| {
+        crop_h265_sps(nal, width, height)
+    })
+    .ok_or(G2gError::Hardware(HardwareError::Other))
 }
 
-const H265_NAL_HEADER_BYTES: usize = 2;
-
 // adds a conformance window cropping the coded picture to width x height
-fn crop_h265_sps(nal: &[u8], width: u32, height: u32) -> Result<Vec<u8>, G2gError> {
-    let malformed = || G2gError::Hardware(HardwareError::Other);
-    let header = nal.get(..H265_NAL_HEADER_BYTES).ok_or_else(malformed)?;
-    let rbsp = crate::annexb::strip_emulation_prevention(&nal[H265_NAL_HEADER_BYTES..]);
-    let (head, reader) = crate::h265parse::parse_h265_sps_head(&rbsp).ok_or_else(malformed)?;
+fn crop_h265_sps(nal: &[u8], width: u32, height: u32) -> Option<Vec<u8>> {
+    let rbsp = crate::annexb::strip_emulation_prevention(nal.get(H265_NAL_HEADER_BYTES..)?);
+    let (head, reader) = crate::h265parse::parse_h265_sps_head(&rbsp)?;
     let (coded_width, coded_height) = (
         head.pic_width_in_luma_samples,
         head.pic_height_in_luma_samples,
     );
     if head.conformance_window_flag || (coded_width, coded_height) == (width, height) {
-        return Ok(nal.to_vec());
+        return Some(nal.to_vec());
     }
     let (chroma_step_x, chroma_step_y) = match head.chroma_format_idc {
         1 => (2, 2),
         2 => (2, 1),
         _ => (1, 1),
     };
-    let right = coded_width.checked_sub(width).ok_or_else(malformed)?;
-    let bottom = coded_height.checked_sub(height).ok_or_else(malformed)?;
+    let right = coded_width.checked_sub(width)?;
+    let bottom = coded_height.checked_sub(height)?;
     if right % chroma_step_x != 0 || bottom % chroma_step_y != 0 {
-        return Err(malformed());
+        return None;
     }
     // the reader stopped just past the zero conformance_window_flag
-    let flag_bit = reader.bit_pos() - 1;
-    let stop_bit = rbsp_stop_bit(&rbsp).ok_or_else(malformed)?;
-
-    let mut source = crate::annexb::BitReader::new(&rbsp);
-    let mut writer = crate::annexb::BitWriter::default();
-    for _ in 0..flag_bit {
-        writer.write_bit(source.read_bit().ok_or_else(malformed)?);
-    }
-    source.read_bit();
-    writer.write_bit(1);
-    for offset in [0, right / chroma_step_x, 0, bottom / chroma_step_y] {
-        writer.write_ue(offset);
-    }
-    for _ in flag_bit + 1..stop_bit {
-        writer.write_bit(source.read_bit().ok_or_else(malformed)?);
-    }
-    writer.write_bit(1);
-    writer.align_to_byte();
-
-    let mut cropped = header.to_vec();
-    cropped.extend(crate::annexb::add_emulation_prevention(
-        &writer.into_bytes(),
-    ));
-    Ok(cropped)
-}
-
-// position of rbsp_stop_one_bit, the last set bit of the RBSP
-fn rbsp_stop_bit(rbsp: &[u8]) -> Option<usize> {
-    let last = rbsp.iter().rposition(|&byte| byte != 0)?;
-    Some(last * 8 + 7 - rbsp[last].trailing_zeros() as usize)
+    let window_flag = reader.bit_pos() - 1..reader.bit_pos();
+    let rewritten = replace_rbsp_bits(&rbsp, window_flag, |writer| {
+        writer.write_bit(1);
+        for offset in [0, right / chroma_step_x, 0, bottom / chroma_step_y] {
+            writer.write_ue(offset);
+        }
+        Some(())
+    })?;
+    Some([&nal[..H265_NAL_HEADER_BYTES], &rewritten].concat())
 }
 
 // surfaces for in-flight and reference frames, the size ffmpeg's vaapi_encode example uses
@@ -2103,7 +2067,7 @@ mod tests {
     fn bits_after_window(nal: &[u8]) -> (crate::h265parse::H265SpsHead, Vec<u32>) {
         let rbsp = crate::annexb::strip_emulation_prevention(&nal[H265_NAL_HEADER_BYTES..]);
         let (head, mut reader) = crate::h265parse::parse_h265_sps_head(&rbsp).expect("SPS parses");
-        let stop = rbsp_stop_bit(&rbsp).expect("SPS has a stop bit");
+        let stop = crate::spsrewrite::rbsp_stop_bit(&rbsp).expect("SPS has a stop bit");
         let bits = (reader.bit_pos()..stop)
             .map(|_| reader.read_bit().expect("bit before the stop bit"))
             .collect();

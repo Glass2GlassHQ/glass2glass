@@ -79,15 +79,17 @@ use crate::mfcommon::{
     send_drain_command, OutputPull,
 };
 use crate::scte35::SpliceKeyframes;
+use crate::vui::sps_with_vui_head;
 use g2g_core::caps::framerate_q16_to_fraction;
 use g2g_core::frame::Frame;
 use g2g_core::log::Target;
 use g2g_core::memory::{DomainSet, MemoryDomainKind, SystemSlice};
 use g2g_core::{
     g2g_error, g2g_warn, AllocationParams, AsyncElement, Caps, CapsConstraint, CapsSet,
-    ConfigureOutcome, Dim, FrameTiming, G2gError, HardwareError, Interlace, MemoryDomain,
-    OutputSink, OwnedD3D11Texture, PadTemplate, PadTemplates, PipelinePacket, PropError, PropKind,
-    PropValue, PropertySpec, PushOutcome, Rate, RawVideoFormat, Reconfigure, VideoCodec,
+    Colorimetry, ConfigureOutcome, Dim, FrameTiming, G2gError, HardwareError, Interlace,
+    MemoryDomain, OutputSink, OwnedD3D11Texture, PadTemplate, PadTemplates, PipelinePacket,
+    PixelAspect, PropError, PropKind, PropValue, PropertySpec, PushOutcome, Rate, RawVideoFormat,
+    Reconfigure, VideoCodec,
 };
 
 /// Default target bitrate (bits/s) when the caller doesn't override it.
@@ -98,6 +100,42 @@ const MAX_QUALITY_VS_SPEED: u64 = 100;
 // the encoder types need an MF_MT_FRAME_RATE even when the caps declare none
 const ENCODER_FRAMERATE_WHEN_UNDECLARED: (u32, u32) = (30, 1);
 
+// the caps fields the encoder MFT is built for, a change of any of them rebuilds it
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct InputPicture {
+    width: u32,
+    height: u32,
+    colorimetry: Colorimetry,
+    pixel_aspect: PixelAspect,
+}
+
+impl InputPicture {
+    fn from_caps(caps: &Caps) -> Result<(Self, Rate), G2gError> {
+        let Caps::RawVideo {
+            format: RawVideoFormat::Nv12,
+            width: Dim::Fixed(width),
+            height: Dim::Fixed(height),
+            framerate,
+            colorimetry,
+            pixel_aspect,
+            ..
+        } = caps
+        else {
+            return Err(G2gError::CapsMismatch);
+        };
+        if *width == 0 || *height == 0 || width % 2 != 0 || height % 2 != 0 {
+            return Err(G2gError::CapsMismatch);
+        }
+        let input = Self {
+            width: *width,
+            height: *height,
+            colorimetry: *colorimetry,
+            pixel_aspect: *pixel_aspect,
+        };
+        Ok((input, framerate.clone()))
+    }
+}
+
 /// Live MFT plus the configured input geometry. Rebuilt (not renegotiated in
 /// place) on a mid-stream geometry change: a fresh MFT at the new dims is
 /// deterministic, while re-setting media types on a draining encoder is not.
@@ -107,8 +145,7 @@ struct EncoderState {
     /// Negotiated output media subtype (`MFVideoFormat_H264`/`_HEVC`), reused
     /// to re-pick the output type on a stream-change renegotiation.
     out_subtype: windows::core::GUID,
-    width: u32,
-    height: u32,
+    input: InputPicture,
     out_size: u32,
     /// Per-frame duration in 100-ns units, derived from the framerate the MFT
     /// was configured with. Stamped on an input sample that has no duration of
@@ -156,10 +193,8 @@ enum EncoderBackend {
 /// caps they were encoded with.
 #[derive(Debug)]
 struct EncodedChunk {
-    data: Box<[u8]>,
-    width: u32,
-    height: u32,
-    framerate: Rate,
+    data: Vec<u8>,
+    caps: Caps,
     pts_ns: u64,
     duration_ns: u64,
 }
@@ -393,14 +428,13 @@ impl MfEncode {
         {
             return Ok(());
         }
-        let (width, height, fed) = (st.width, st.height, st.fed);
+        let (input, fed) = (st.input, st.fed);
         if fed {
             self.drain_eos(encoded)?;
         }
         self.state = Some(init_encoder(
             self.codec,
-            width,
-            height,
+            input,
             rate_to_ratio(&self.framerate),
             self.bitrate,
             self.quality_vs_speed,
@@ -596,11 +630,24 @@ impl MfEncode {
         let duration_ns = unsafe { sample.GetSampleDuration() }
             .map(mf_ticks_to_ns)
             .unwrap_or(0);
+        let InputPicture {
+            colorimetry,
+            pixel_aspect,
+            ..
+        } = st.input;
+        let data = read_sample_bytes(&sample, |access_unit| {
+            sps_with_vui_head(self.codec, access_unit, colorimetry, pixel_aspect)
+        })?
+        .ok_or_else(|| {
+            g2g_error!(
+                Target::category("mfencode"),
+                "cannot write {colorimetry:?} and {pixel_aspect:?} into the encoded SPS"
+            );
+            G2gError::Hardware(HardwareError::Other)
+        })?;
         Ok(OutputStep::Frame(EncodedChunk {
-            data: read_sample_bytes(&sample, |bytes| bytes.into())?,
-            width: st.width,
-            height: st.height,
-            framerate: self.framerate.clone(),
+            data,
+            caps: compressed_caps(self.codec, st.input, self.framerate.clone()),
             pts_ns,
             duration_ns,
         }))
@@ -612,7 +659,7 @@ impl MfEncode {
     fn renegotiate(&mut self) -> Result<(), G2gError> {
         let st = self.state.as_mut().ok_or(G2gError::NotConfigured)?;
         set_output_from_available(&st.transform, st.out_subtype)?;
-        st.out_size = output_buffer_size(&st.transform, st.width, st.height)?;
+        st.out_size = output_buffer_size(&st.transform, st.input.width, st.input.height)?;
         st.provides_samples = output_provides_samples(&st.transform)?;
         Ok(())
     }
@@ -745,21 +792,7 @@ impl AsyncElement for MfEncode {
     }
 
     fn configure_pipeline(&mut self, absolute_caps: &Caps) -> Result<ConfigureOutcome, G2gError> {
-        // The encoder's media types need concrete dims up front (no
-        // bitstream to derive them from), and NV12 needs even dims.
-        let (w, h, framerate) = match absolute_caps {
-            Caps::RawVideo {
-                format: RawVideoFormat::Nv12,
-                width: Dim::Fixed(w),
-                height: Dim::Fixed(h),
-                framerate,
-                ..
-            } => (*w, *h, framerate.clone()),
-            _ => return Err(G2gError::CapsMismatch),
-        };
-        if w == 0 || h == 0 || w % 2 != 0 || h % 2 != 0 {
-            return Err(G2gError::CapsMismatch);
-        }
+        let (input, framerate) = InputPicture::from_caps(absolute_caps)?;
 
         // SAFETY: COM/MF startup on the calling thread; every later COM call
         // lands on this same thread (see the Send contract above).
@@ -772,8 +805,7 @@ impl AsyncElement for MfEncode {
 
         self.state = Some(init_encoder(
             self.codec,
-            w,
-            h,
+            input,
             rate_to_ratio(&framerate),
             self.bitrate,
             self.quality_vs_speed,
@@ -813,35 +845,19 @@ impl AsyncElement for MfEncode {
                         self.last_caps = Some(c);
                         return Ok(());
                     }
-                    let (w, h, framerate) = match &c {
-                        Caps::RawVideo {
-                            format: RawVideoFormat::Nv12,
-                            width: Dim::Fixed(w),
-                            height: Dim::Fixed(h),
-                            framerate,
-                            ..
-                        } => (*w, *h, framerate.clone()),
-                        _ => return Err(G2gError::CapsMismatch),
-                    };
-                    if w == 0 || h == 0 || w % 2 != 0 || h % 2 != 0 {
-                        return Err(G2gError::CapsMismatch);
-                    }
-                    // A geometry change rebuilds the MFT: drain the old
+                    let (input, framerate) = InputPicture::from_caps(&c)?;
+                    // An input change rebuilds the MFT: drain the old
                     // encoder first so buffered pictures emit under the caps
                     // they were encoded with (the chunks carry them), then
-                    // start fresh at the new dims. A framerate-only change is
+                    // start fresh on the new input. A framerate-only change is
                     // informational.
-                    let geometry_changed = self
-                        .state
-                        .as_ref()
-                        .is_some_and(|st| (st.width, st.height) != (w, h));
-                    if geometry_changed {
+                    let input_changed = self.state.as_ref().is_some_and(|st| st.input != input);
+                    if input_changed {
                         let backend = self.backend();
                         self.drain_eos(&mut encoded)?;
                         self.state = Some(init_encoder(
                             self.codec,
-                            w,
-                            h,
+                            input,
                             rate_to_ratio(&framerate),
                             self.bitrate,
                             self.quality_vs_speed,
@@ -884,7 +900,7 @@ impl AsyncElement for MfEncode {
             }
 
             for c in encoded {
-                let new_caps = compressed_caps(self.codec, c.width, c.height, c.framerate);
+                let new_caps = c.caps;
                 if self.last_caps.as_ref() != Some(&new_caps) {
                     // Encode-time output must overlap the closure's
                     // derivation of the recorded input (same Phase A
@@ -906,7 +922,9 @@ impl AsyncElement for MfEncode {
                 let keyframe = au_is_keyframe(self.codec, &c.data);
                 let input = self.input_stamps.take(c.pts_ns);
                 let frame = Frame {
-                    domain: MemoryDomain::System(SystemSlice::from_boxed(c.data)),
+                    domain: MemoryDomain::System(SystemSlice::from_boxed(
+                        c.data.into_boxed_slice(),
+                    )),
                     timing: FrameTiming {
                         pts_ns: c.pts_ns,
                         dts_ns: c.pts_ns,
@@ -1123,8 +1141,7 @@ fn set_codec_value(
 /// streaming mode.
 fn init_encoder(
     codec: VideoCodec,
-    width: u32,
-    height: u32,
+    picture: InputPicture,
     fps: (u32, u32),
     bitrate: u32,
     quality_vs_speed: u32,
@@ -1159,6 +1176,7 @@ fn init_encoder(
     }
 
     let (num, den) = fps;
+    let InputPicture { width, height, .. } = picture;
 
     // SAFETY: media-type configuration on the owning thread; all arguments
     // are valid for the duration of each call.
@@ -1234,8 +1252,7 @@ fn init_encoder(
     Ok(EncoderState {
         transform,
         out_subtype,
-        width,
-        height,
+        input: picture,
         out_size,
         duration_hns: frame_duration_hns(num, den),
         provides_samples,
@@ -1339,14 +1356,14 @@ fn output_buffer_size(transform: &IMFTransform, w: u32, h: u32) -> Result<u32, G
     Ok(info.cbSize.max(nv12))
 }
 
-fn compressed_caps(codec: VideoCodec, w: u32, h: u32, framerate: Rate) -> Caps {
+fn compressed_caps(codec: VideoCodec, input: InputPicture, framerate: Rate) -> Caps {
     Caps::CompressedVideo {
         codec,
-        width: Dim::Fixed(w),
-        height: Dim::Fixed(h),
+        width: Dim::Fixed(input.width),
+        height: Dim::Fixed(input.height),
         framerate,
-        colorimetry: g2g_core::Colorimetry::UNKNOWN,
-        pixel_aspect: g2g_core::PixelAspect::Any,
+        colorimetry: input.colorimetry,
+        pixel_aspect: input.pixel_aspect,
         alignment: g2g_core::BitstreamAlignment::AccessUnit,
     }
 }
@@ -1362,14 +1379,16 @@ fn derive_output_caps(codec: VideoCodec, input: &Caps) -> CapsSet {
             width,
             height,
             framerate,
+            colorimetry,
+            pixel_aspect,
             ..
         } => CapsSet::one(Caps::CompressedVideo {
             codec,
             width: width.clone(),
             height: height.clone(),
             framerate: framerate.clone(),
-            colorimetry: g2g_core::Colorimetry::UNKNOWN,
-            pixel_aspect: g2g_core::PixelAspect::Any,
+            colorimetry: *colorimetry,
+            pixel_aspect: *pixel_aspect,
             alignment: g2g_core::BitstreamAlignment::AccessUnit,
         }),
         _ => CapsSet::from_alternatives(Vec::new()),

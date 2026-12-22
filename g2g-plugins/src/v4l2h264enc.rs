@@ -205,15 +205,9 @@ fn sequence_parameter_set(picture: &Picture, settings: &Settings) -> Option<Vec<
         w.write_ue(crop_bottom);
     }
     w.write_bit(1); // vui_parameters_present_flag
-    let signal_type = (picture.colorimetry != Colorimetry::UNKNOWN).then(|| VideoSignalType {
-        color_primaries: picture.colorimetry.primaries.to_cicp(),
-        transfer_characteristics: picture.colorimetry.transfer.to_cicp(),
-        matrix_coefficients: picture.colorimetry.matrix.to_cicp(),
-        video_full_range_flag: picture.colorimetry.range == g2g_core::ColorRange::Full,
-    });
     let head = VuiHead {
         pixel_aspect: picture.pixel_aspect,
-        signal_type,
+        signal_type: VideoSignalType::of(picture.colorimetry),
     };
     write_vui_head(&mut w, &head)?;
     w.write_bit(0); // chroma_loc_info_present_flag

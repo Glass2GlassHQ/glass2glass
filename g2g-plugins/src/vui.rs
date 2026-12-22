@@ -4,12 +4,25 @@
 
 use g2g_core::caps::framerate_q16_from_fraction;
 use g2g_core::{AspectRatio, Colorimetry, PixelAspect};
+#[cfg(any(test, all(target_os = "windows", feature = "mf-encode")))]
+use {alloc::vec::Vec, g2g_core::VideoCodec};
 
 use crate::annexb::BitReader;
-#[cfg(any(test, all(target_os = "linux", feature = "v4l2")))]
+#[cfg(any(
+    test,
+    all(target_os = "linux", feature = "v4l2"),
+    all(target_os = "windows", feature = "mf-encode")
+))]
 use crate::annexb::BitWriter;
 use crate::sei::PicTimingContext;
 use crate::startcodeparse::sample_aspect;
+#[cfg(any(test, all(target_os = "windows", feature = "mf-encode")))]
+use crate::{
+    annexb::{strip_emulation_prevention, H265_NAL_HEADER_BYTES},
+    h264parse::{parse_h264_sps_head, H264_SPS_FIXED_BYTES},
+    h265parse::{parse_h265_sps_head, read_h265_sps_middle, H265SpsMiddle},
+    spsrewrite::{replace_rbsp_bits, rewrite_sps},
+};
 
 /// CICP codepoint 2, "unspecified", for a colour description the VUI omits.
 const UNSPECIFIED_CICP: u8 = 2;
@@ -42,6 +55,21 @@ impl VideoSignalType {
         matrix_coefficients: UNSPECIFIED_CICP,
         video_full_range_flag: false,
     };
+
+    // `None` for a colorimetry with nothing known, which a VUI states by omitting the signal type
+    #[cfg(any(
+        test,
+        all(target_os = "linux", feature = "v4l2"),
+        all(target_os = "windows", feature = "mf-encode")
+    ))]
+    pub(crate) fn of(colorimetry: Colorimetry) -> Option<Self> {
+        (colorimetry != Colorimetry::UNKNOWN).then(|| Self {
+            color_primaries: colorimetry.primaries.to_cicp(),
+            transfer_characteristics: colorimetry.transfer.to_cicp(),
+            matrix_coefficients: colorimetry.matrix.to_cicp(),
+            video_full_range_flag: colorimetry.range == g2g_core::ColorRange::Full,
+        })
+    }
 
     pub(crate) fn colorimetry(self) -> Colorimetry {
         Colorimetry::from_cicp(
@@ -125,11 +153,19 @@ pub(crate) fn read_sample_aspect(br: &mut BitReader) -> Option<PixelAspect> {
 }
 
 // H.264 Table E-2 and H.265 Table E.2
-#[cfg(any(test, all(target_os = "linux", feature = "v4l2")))]
+#[cfg(any(
+    test,
+    all(target_os = "linux", feature = "v4l2"),
+    all(target_os = "windows", feature = "mf-encode")
+))]
 const UNSPECIFIED_VIDEO_FORMAT: u32 = 5;
 
 // the inverse of `read_vui_head`, `None` for a sample aspect wider than the 16-bit SAR fields
-#[cfg(any(test, all(target_os = "linux", feature = "v4l2")))]
+#[cfg(any(
+    test,
+    all(target_os = "linux", feature = "v4l2"),
+    all(target_os = "windows", feature = "mf-encode")
+))]
 pub(crate) fn write_vui_head(w: &mut BitWriter, head: &VuiHead) -> Option<()> {
     match head.pixel_aspect {
         PixelAspect::Exact(ratio) => {
@@ -155,6 +191,80 @@ pub(crate) fn write_vui_head(w: &mut BitWriter, head: &VuiHead) -> Option<()> {
     w.write_bits(u32::from(signal.transfer_characteristics), 8);
     w.write_bits(u32::from(signal.matrix_coefficients), 8);
     Some(())
+}
+
+// writes the known caps fields into the VUI of every SPS, a field left unknown keeps the coded one
+#[cfg(any(test, all(target_os = "windows", feature = "mf-encode")))]
+pub(crate) fn sps_with_vui_head(
+    codec: VideoCodec,
+    access_unit: &[u8],
+    colorimetry: Colorimetry,
+    pixel_aspect: PixelAspect,
+) -> Option<Vec<u8>> {
+    let wanted = VuiHead {
+        pixel_aspect,
+        signal_type: VideoSignalType::of(colorimetry),
+    };
+    if wanted == VuiHead::ABSENT {
+        return Some(access_unit.to_vec());
+    }
+    rewrite_sps(codec, access_unit, |nal| {
+        replace_vui_head(codec, nal, wanted)
+    })
+}
+
+#[cfg(any(test, all(target_os = "windows", feature = "mf-encode")))]
+fn replace_vui_head(codec: VideoCodec, nal: &[u8], wanted: VuiHead) -> Option<Vec<u8>> {
+    const H264_NAL_HEADER_BYTES: usize = 1;
+    // H.264 E.1.1 and H.265 E.2.1, the flags from chroma_loc_info_present_flag to bitstream_restriction_flag
+    const H264_VUI_TAIL_FLAGS: u32 = 6;
+    const H265_VUI_TAIL_FLAGS: u32 = 7;
+
+    let (header_bytes, tail_flags) = match codec {
+        VideoCodec::H265 => (H265_NAL_HEADER_BYTES, H265_VUI_TAIL_FLAGS),
+        _ => (H264_NAL_HEADER_BYTES, H264_VUI_TAIL_FLAGS),
+    };
+    let rbsp = strip_emulation_prevention(nal.get(header_bytes..)?);
+    let vui_flag_bit = vui_parameters_present_flag_bit(codec, &rbsp)?;
+    let mut reader = BitReader::new(&rbsp);
+    reader.skip_bits(vui_flag_bit)?;
+    let has_vui = reader.read_bit()? == 1;
+    let coded = if has_vui {
+        read_vui_head(&mut reader)?
+    } else {
+        VuiHead::ABSENT
+    };
+    let head = VuiHead {
+        pixel_aspect: match wanted.pixel_aspect {
+            PixelAspect::Any => coded.pixel_aspect,
+            exact => exact,
+        },
+        signal_type: wanted.signal_type.or(coded.signal_type),
+    };
+    let rewritten = replace_rbsp_bits(&rbsp, vui_flag_bit..reader.bit_pos(), |writer| {
+        writer.write_bit(1);
+        write_vui_head(writer, &head)?;
+        if !has_vui {
+            writer.write_bits(0, tail_flags);
+        }
+        Some(())
+    })?;
+    Some([&nal[..header_bytes], &rewritten].concat())
+}
+
+#[cfg(any(test, all(target_os = "windows", feature = "mf-encode")))]
+fn vui_parameters_present_flag_bit(codec: VideoCodec, rbsp: &[u8]) -> Option<usize> {
+    if codec == VideoCodec::H265 {
+        let (head, mut reader) = parse_h265_sps_head(rbsp)?;
+        read_h265_sps_middle(
+            &mut reader,
+            u32::from(head.sps_max_sub_layers_minus1),
+            &mut H265SpsMiddle::default(),
+        )?;
+        return Some(reader.bit_pos());
+    }
+    let (_, reader) = parse_h264_sps_head(rbsp)?;
+    Some(H264_SPS_FIXED_BYTES * 8 + reader.bit_pos())
 }
 
 /// Walk an H.264 `hrd_parameters()` (E.1.2), returning the three delay bit
@@ -260,6 +370,9 @@ fn walk_h264_vui_tail(br: &mut BitReader, tail: &mut H264VuiTail) -> Option<()> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::h264parse::H264Codec;
+    use crate::h265parse::H265Codec;
+    use crate::nalparse::{NalCodec, SpsGeometry};
 
     fn round_trip(head: &VuiHead) -> Option<VuiHead> {
         let mut writer = BitWriter::default();
@@ -286,6 +399,82 @@ mod tests {
         for head in heads {
             assert_eq!(round_trip(&head), Some(head));
         }
+    }
+
+    const TAGGED: Colorimetry = Colorimetry::BT2100_PQ;
+    const H264_CLIP: &[u8] = include_bytes!("../tests/fixtures/h264_640x480_bt709.h264");
+    const H265_CLIP: &[u8] = include_bytes!("../tests/fixtures/h265_640x480_hlg.hevc");
+
+    fn wide_pixels() -> PixelAspect {
+        PixelAspect::Exact(AspectRatio::new(64, 45).unwrap())
+    }
+
+    fn sps_info(codec: VideoCodec, access_unit: &[u8]) -> SpsGeometry {
+        let nals: Vec<&[u8]> = crate::annexb::nal_units(access_unit).collect();
+        match codec {
+            VideoCodec::H265 => H265Codec::sps_info(&nals),
+            _ => H264Codec::sps_info(&nals),
+        }
+        .expect("the SPS parses")
+    }
+
+    fn rewrite(codec: VideoCodec, access_unit: &[u8], colorimetry: Colorimetry) -> Vec<u8> {
+        sps_with_vui_head(codec, access_unit, colorimetry, wide_pixels()).unwrap()
+    }
+
+    fn assert_described(codec: VideoCodec, original: &[u8], rewritten: &[u8]) {
+        let (before, after) = (sps_info(codec, original), sps_info(codec, rewritten));
+        assert_ne!(before.colorimetry, TAGGED);
+        assert_eq!(after.colorimetry, TAGGED);
+        assert_eq!(after.pixel_aspect, wide_pixels());
+        assert_eq!((after.width, after.height), (before.width, before.height));
+        assert_eq!(after.framerate, before.framerate, "the VUI timing stays");
+    }
+
+    #[test]
+    fn a_coded_vui_takes_the_caps_colorimetry_and_pixel_aspect() {
+        for (codec, clip) in [(VideoCodec::H264, H264_CLIP), (VideoCodec::H265, H265_CLIP)] {
+            assert!(sps_info(codec, clip).framerate.is_some());
+            assert_described(codec, clip, &rewrite(codec, clip, TAGGED));
+        }
+    }
+
+    #[test]
+    fn an_sps_without_a_vui_gets_one() {
+        for (codec, clip, header_bytes, bits_after_vui) in [
+            (VideoCodec::H264, H264_CLIP, 1, 0),
+            (VideoCodec::H265, H265_CLIP, H265_NAL_HEADER_BYTES, 1),
+        ] {
+            let bare = rewrite_sps(codec, clip, |nal| {
+                let rbsp = strip_emulation_prevention(&nal[header_bytes..]);
+                let vui_flag = vui_parameters_present_flag_bit(codec, &rbsp)?;
+                let stop = crate::spsrewrite::rbsp_stop_bit(&rbsp)?;
+                let payload = replace_rbsp_bits(&rbsp, vui_flag..stop, |writer| {
+                    writer.write_bits(0, 1 + bits_after_vui);
+                    Some(())
+                })?;
+                Some([&nal[..header_bytes], &payload].concat())
+            })
+            .unwrap();
+            assert_eq!(sps_info(codec, &bare).pixel_aspect, PixelAspect::Any);
+            assert_described(codec, &bare, &rewrite(codec, &bare, TAGGED));
+        }
+    }
+
+    #[test]
+    fn a_field_the_caps_leave_unknown_stays_as_coded() {
+        let untouched = sps_with_vui_head(
+            VideoCodec::H264,
+            H264_CLIP,
+            Colorimetry::UNKNOWN,
+            PixelAspect::Any,
+        );
+        assert_eq!(untouched.as_deref(), Some(H264_CLIP));
+        let aspect_only = rewrite(VideoCodec::H264, H264_CLIP, Colorimetry::UNKNOWN);
+        assert_eq!(
+            sps_info(VideoCodec::H264, &aspect_only).colorimetry,
+            Colorimetry::BT709
+        );
     }
 
     #[test]

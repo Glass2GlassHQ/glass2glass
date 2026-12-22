@@ -387,7 +387,7 @@ libraries installed.
 ## Colorimetry
 
 - Write the caps colorimetry into the colour description the platform encoders
-  emit (Media Foundation, VideoToolbox, MediaCodec), so a tagged stream
+  emit (VideoToolbox, MediaCodec), so a tagged stream
   survives a re-encode there too.
 - Tag the raw output of the platform decoders that still leave colorimetry
   unknown (Media Foundation, VideoToolbox, MediaCodec).
@@ -395,8 +395,8 @@ libraries installed.
 ## Pixel aspect ratio
 
 - Write the VUI sample aspect from `openh264enc` once the `openh264` crate can
-  set `bAspectRatioPresent`, and carry the caps ratio through `mfencode`,
-  `vtencode`, `mediacodecenc` and `webcodecsencode` into their bitstreams.
+  set `bAspectRatioPresent`, and carry the caps ratio through `vtencode`,
+  `mediacodecenc` and `webcodecsencode` into their bitstreams.
 
 ## Transforms and effects
 

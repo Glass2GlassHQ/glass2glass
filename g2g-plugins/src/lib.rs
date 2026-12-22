@@ -310,6 +310,15 @@ mod windowedmux;
 // Access-unit framing shared by the NAL and start-code elementary-stream parsers.
 pub mod access_unit;
 pub mod nalparse;
+#[cfg(any(
+    test,
+    all(target_os = "windows", feature = "mf-encode"),
+    all(
+        any(target_os = "linux", target_os = "macos", windows),
+        feature = "ffmpeg"
+    )
+))]
+mod spsrewrite;
 // The H.264 / H.265 VUI walk shared by the parsers and the Vulkan decoder.
 mod vui;
 // Shared access-unit framing for the start-code elementary streams that are not

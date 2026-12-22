@@ -590,7 +590,9 @@ Decoders copy the input caps' colorimetry onto their raw output caps. The encode
 side is the inverse: each field's `to_cicp` gives the codepoint the caps value
 names, with `Unknown` writing 2 for unspecified, and `ffmpegenc` puts those on the
 libavcodec context before it opens the encoder, which is where libx264 and NVENC
-both read the SPS VUI colour description from. The same colorimetry rides the
+both read the SPS VUI colour description from. `mfencode` rewrites the VUI of each
+SPS the encoder MFT emits (`vui::sps_with_vui_head`), since the MFTs drop or
+miswrite colour attributes set on their media types. The same colorimetry rides the
 compressed output caps, so an untagged input encodes to an untagged stream and a
 tagged one survives a re-encode. The caps string form is GStreamer's
 `colorimetry=` value, a preset name or the numeric
@@ -753,7 +755,8 @@ it, both through `wp_viewporter`. A caps change to a new size in the same format
 window rather than opening another. Encoders carry the input ratio to their output caps.
 `x264enc` and `ffmpegenc` set libavcodec's `sample_aspect_ratio`, which its encoders
 write as the VUI sample aspect, and `nvenc` sets NVENC's display aspect, from which
-the driver derives it. `openh264enc`, `vpxenc`, `av1enc` and `svtav2enc` carry it on
+the driver derives it. `mfencode` writes it in the same SPS rewrite as the
+colorimetry. `openh264enc`, `vpxenc`, `av1enc` and `svtav2enc` carry it on
 the caps only. `mp4mux` writes a `pasp` box for an exact ratio and widens the `tkhd` width
 by it, as qtmux and ffmpeg do. `matroskamux` writes nothing for square pixels, else
 the reduced display aspect under `DisplayUnit` 3, or in a WebM file, which allows

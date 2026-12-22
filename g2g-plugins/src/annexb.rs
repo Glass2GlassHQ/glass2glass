@@ -721,8 +721,8 @@ pub(crate) struct HvccSpsFields {
     pub temporal_id_nesting: bool,
 }
 
-#[cfg(feature = "std")]
-const H265_NAL_HEADER_BYTES: usize = 2;
+#[cfg(any(test, feature = "std"))]
+pub(crate) const H265_NAL_HEADER_BYTES: usize = 2;
 // hvcC stores each bit depth minus eight in three bits
 #[cfg(feature = "std")]
 const MAX_HVCC_BIT_DEPTH_MINUS8: u32 = 7;

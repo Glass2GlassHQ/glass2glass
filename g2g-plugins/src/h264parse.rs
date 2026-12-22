@@ -142,6 +142,9 @@ pub(crate) struct H264SpsHead {
 // H.264 7.4.2.1.1 and H.265 7.4.3.2.1: 0 monochrome, 1 4:2:0, 2 4:2:2, 3 4:4:4
 pub(crate) const MAX_CHROMA_FORMAT_IDC: u32 = 3;
 
+// profile_idc, the constraint flags and level_idc, which the reader `parse_h264_sps_head` returns starts after
+pub(crate) const H264_SPS_FIXED_BYTES: usize = 3;
+
 /// Parse an SPS RBSP (the bytes after the NAL header, emulation prevention
 /// stripped) up to `vui_parameters_present_flag`, returning the reader
 /// positioned at that flag. `None` on truncation or an out-of-range field.
@@ -149,7 +152,7 @@ pub(crate) fn parse_h264_sps_head(rbsp: &[u8]) -> Option<(H264SpsHead, BitReader
     let [profile_idc, _constraint_flags, level_idc, ..] = *rbsp else {
         return None;
     };
-    let mut br = BitReader::new(&rbsp[3..]);
+    let mut br = BitReader::new(&rbsp[H264_SPS_FIXED_BYTES..]);
     let seq_parameter_set_id = br.read_ue()?;
 
     // 4:2:0 8-bit unless a high profile signals otherwise.
