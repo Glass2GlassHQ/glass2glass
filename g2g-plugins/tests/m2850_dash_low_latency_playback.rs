@@ -110,5 +110,9 @@ async fn dashsrc_follows_the_live_edge_chunk_by_chunk_without_reloading_the_mpd(
     let received = received.0.lock().unwrap();
     let init = std::fs::read(dir.join("video_0_init.mp4")).unwrap();
     assert_eq!(received[0], init);
-    assert_eq!(received[1..].concat(), concat(&track[CHUNKS_PER_SEGMENT..]));
+    let played = received[1..].concat();
+    // the presentation delay reaches back to the boundary between the first two segments
+    let from_first_segment = &concat(&track)[init.len()..];
+    let from_second_segment = concat(&track[CHUNKS_PER_SEGMENT..]);
+    assert!(played == from_first_segment || played == from_second_segment);
 }
