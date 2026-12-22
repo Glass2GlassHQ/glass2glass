@@ -293,7 +293,7 @@ mod tests {
     #[test]
     fn an_event_unit_without_an_end_is_dropped() {
         let mut reader = EventUnitReader::default();
-        let endless = event_packets(&vec![0xFF; 2 * MAX_EVENT_UNIT_BYTES]);
+        let endless = event_packets(&alloc::vec![0xFF; 2 * MAX_EVENT_UNIT_BYTES]);
         assert!(reader.completed_by(&endless).is_empty());
         assert!(reader.packets.is_empty());
         let unit = mp4_box(b"emsg", &[0; 400]);
@@ -305,7 +305,7 @@ mod tests {
     #[test]
     fn packets_without_a_timestamp_are_not_kept_for_ever() {
         let mut chunker = TsChunker::default();
-        let packets = event_packets(&vec![0xFF; MAX_BYTES_AHEAD_OF_TIMESTAMP]);
+        let packets = event_packets(&alloc::vec![0xFF; MAX_BYTES_AHEAD_OF_TIMESTAMP]);
         let (first, rest) = packets.split_at(TS_PACKET_LEN);
         chunker.feed(first);
         assert_eq!(chunker.next_chunk(), None);

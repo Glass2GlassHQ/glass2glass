@@ -1648,7 +1648,7 @@ const ACM_STREAM_NAMES: [(&str, AudioFormat); 3] = [
 ];
 
 // the streams a name selects without a sample format, layout or tag
-const CODEC_STREAMS: [MkvStream; 24] = [
+const CODEC_STREAMS: [MkvStream; 25] = [
     MkvStream::H264,
     MkvStream::H265,
     MkvStream::H266,
