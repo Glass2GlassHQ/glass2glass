@@ -583,10 +583,25 @@ impl TrackHeader {
 
     // Moves a sample onto the timeline the edits present, with the gaps between
     // them cut out. A sample no edit presents still has to be decoded, as a
-    // reference, so it goes past the segment's stop, where the decoder drops it.
+    // reference, so it stays ahead of the segment's start or goes past its stop,
+    // where the decoder drops it.
     pub(crate) fn edited_sample(&self, sample: Sample) -> Sample {
         let delay_ns = self.delay_ns;
-        let Some(stop) = self.presentation_segment().stop else {
+        let segment = self.presentation_segment();
+        // decoders drop a picture by its pts, and cut audio at the exact sample
+        let ends_before_first_edit = match self.kind {
+            TrackKind::Audio { .. } => {
+                sample.pts_ns.saturating_add(sample.duration_ns) <= segment.start
+            }
+            _ => sample.pts_ns < segment.start,
+        };
+        if ends_before_first_edit {
+            return Sample {
+                dts_ns: sample.dts_ns.saturating_add(delay_ns),
+                ..sample
+            };
+        }
+        let Some(stop) = segment.stop else {
             return Sample {
                 pts_ns: sample.pts_ns.saturating_add(delay_ns),
                 dts_ns: sample.dts_ns.saturating_add(delay_ns),
@@ -4363,6 +4378,16 @@ mod tests {
             start_discard_ns: 0,
             end_discard_ns: 0,
         };
+        let late_track = TrackHeader {
+            delay_ns: ns(MEDIA_TIMESCALE.into()),
+            ..track.clone()
+        };
+        let first_media = u64::from(FIRST_EDIT_MEDIA);
+        assert!(late_track.edited_sample(sample(first_media - 1, 0)).pts_ns < segment.start);
+        assert_eq!(
+            late_track.edited_sample(sample(first_media, 0)).pts_ns,
+            segment.start + late_track.delay_ns
+        );
         let in_first = track.edited_sample(sample(first_end - 1, first_end - 2));
         assert_eq!(
             (in_first.pts_ns, in_first.dts_ns),
