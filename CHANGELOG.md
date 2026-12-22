@@ -12,6 +12,14 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 - M2889: `matroskamux` writes the `Projection` and `StereoMode` elements, and `matroskademux` reads them back.
 - M2888: the H.26x parsers read the sphere rotation SEI into the pose, and `h265parse spherical-projection` writes projection and rotation SEIs.
 - M2887: raw H.26x with B frames gets decode times, and `dashsink` and `hlssink` count presentation time from the edit list.
+- M2879: `dashsink` and HLS-derived MPDs write `AdaptationSet@id`.
+- M2878: `dashsink route-protocol=dvb-mabr` sends its session as DVB-MABR.
+- M2877: `routesrc protocol=dvb-mabr` receives a DVB-MABR session over FLUTE.
+- M2876: `dashsink atsc-service-id` announces its ROUTE session in an ATSC 3.0 service list table, and `routesrc` finds one there.
+- M2875: `dashsink route-low-latency` sends each fragment as it is muxed, and `routesrc low-latency` streams them as they arrive.
+- M2874: `routesrc` plays a session's video and audio from two pads.
+- M2873: `dashsink` sends H.265 tile sets over ROUTE, one flow per track.
+- M2872: `dashsink` paces its ROUTE packets to the media duration.
 - M2860: `sampleaesdecrypt` is a launch element and takes the key `hlssrc` fetches.
 - M2859: `hlssrc ! fmp4demux` plays encrypted fMP4 with the playlist's key, or with `decryption-keys` when the playlist has only DRM keys.
 - M2858: `decodebin`, `parsebin`, `uridecodebin` and `playbin` take `decryption-key` and `decryption-keys`.
