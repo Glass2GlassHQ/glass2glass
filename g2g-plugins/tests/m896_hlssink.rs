@@ -201,6 +201,8 @@ async fn real_access_units(dir: &Path) -> Vec<(Vec<u8>, FrameTiming)> {
         .args(["-y", "-loglevel", "error", "-f", "lavfi", "-i"])
         .arg(format!("testsrc2=size={WIDTH}x{HEIGHT}:rate=30:duration=2"))
         .args(["-c:v", "libx264", "-pix_fmt", "yuv420p", "-bf", "0"])
+        // hlssink refuses a TS segment that starts without an SPS
+        .args(["-bsf:v", "dump_extra=freq=keyframe"])
         .args(["-g", "15", "-movflags", "cmaf", "-f", "mp4"])
         .arg(&path)
         .status()
