@@ -892,6 +892,11 @@ pub(crate) fn framed_duration_ns(format: AudioFormat, unit: &[u8]) -> Option<u64
             AC3_SAMPLES_PER_FRAME,
             ac3_header(unit)?.sample_rate,
         ),
+        AudioFormat::Eac3 => {
+            let first = eac3_access_unit(unit)?;
+            let access_unit_len = |rest: &[u8]| Some(eac3_access_unit(rest)?.len);
+            (access_unit_len, first.samples, first.sample_rate)
+        }
         AudioFormat::Mp2 | AudioFormat::Mp3 => {
             let header = mpa_header(unit)?;
             (mpa_frame_len, header.samples_per_frame, header.sample_rate)

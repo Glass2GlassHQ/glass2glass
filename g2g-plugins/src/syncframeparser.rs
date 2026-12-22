@@ -99,6 +99,11 @@ impl<H: AudioFrameHeader> SyncFrameParser<H> {
             }
             // the caps of the frame headers replace the upstream ones
             PipelinePacket::CapsChanged(_) => Ok(()),
+            // the held frame is timed by the segment before this one
+            PipelinePacket::Segment(segment) => {
+                self.drain(element, true, out).await?;
+                out.push(PipelinePacket::Segment(segment)).await.map(|_| ())
+            }
             other => out.push(other).await.map(|_| ()),
         }
     }

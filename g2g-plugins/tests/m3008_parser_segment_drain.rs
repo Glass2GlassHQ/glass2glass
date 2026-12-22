@@ -13,6 +13,7 @@ use g2g_core::{
 };
 use g2g_plugins::aacparse::AacParse;
 use g2g_plugins::ac3parse::Ac3Parse;
+use g2g_plugins::dcaparse::DcaParse;
 use g2g_plugins::mpegaudioparse::MpegAudioParse;
 
 fn frames(packets: &[PipelinePacket]) -> usize {
@@ -64,6 +65,10 @@ async fn audio_parsers_finish_the_held_frame_before_a_new_segment() {
     assert_held_frame_precedes_segment(AacParse::new(), AudioFormat::Aac, "aac_stereo_44100.adts")
         .await;
     assert_held_frame_precedes_segment(Ac3Parse::new(), AudioFormat::Ac3, "ac3_stereo_48000.ac3")
+        .await;
+    assert_held_frame_precedes_segment(Ac3Parse::new(), AudioFormat::Eac3, "eac3_5_1_48000.eac3")
+        .await;
+    assert_held_frame_precedes_segment(DcaParse::new(), AudioFormat::Dts, "dts_stereo_48000.dts")
         .await;
     assert_held_frame_precedes_segment(
         MpegAudioParse::new(),
