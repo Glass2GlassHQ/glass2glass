@@ -1687,6 +1687,10 @@ pub fn default_registry() -> Registry {
     reg.register_launch(LaunchFactory::of::<OpusParse>("opusparse", || {
         Box::new(OpusParse::new())
     }));
+    reg.register_launch(LaunchFactory::of::<crate::vorbisparse::VorbisParse>(
+        "vorbisparse",
+        || Box::new(crate::vorbisparse::VorbisParse::new()),
+    ));
     reg.register_launch(LaunchFactory::of::<Vp8Parse>("vp8parse", || {
         Box::new(Vp8Parse::new())
     }));

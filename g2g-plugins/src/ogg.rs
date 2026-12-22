@@ -829,6 +829,11 @@ impl VorbisLapping {
         }
     }
 
+    pub(crate) fn reset(&mut self) {
+        // the next packet after a seek has no predecessor to overlap
+        self.prev_blocksize = None;
+    }
+
     pub(crate) fn packet_samples(&mut self, packet: &[u8]) -> Option<u64> {
         let cur = self.timing.packet_blocksize(packet)?;
         // The lapped Vorbis overlap: packet n outputs the second half of

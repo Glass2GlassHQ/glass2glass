@@ -2,16 +2,19 @@
 //
 // SPDX-License-Identifier: MPL-2.0
 
+#![allow(dead_code)] // each test file uses a different part of this
+
 use std::path::Path;
 
 use g2g_core::frame::Frame;
 use g2g_core::runtime::{parse_launch, run_graph};
-use g2g_core::{
-    AsyncElement, AudioFormat, Caps, FrameTiming, G2gError, OutputSink, PipelineClock,
-    PipelinePacket, PushOutcome,
-};
+use g2g_core::{AsyncElement, AudioFormat, Caps, FrameTiming, PipelineClock, PipelinePacket};
 use g2g_plugins::registry::default_registry;
 use g2g_plugins::typefind::elementary_audio_caps;
+
+#[path = "../common/collect_sink.rs"]
+pub(crate) mod collect_sink;
+use collect_sink::CollectSink;
 
 #[derive(Default)]
 pub(crate) struct Captured {
@@ -19,18 +22,17 @@ pub(crate) struct Captured {
     pub(crate) frames: Vec<Frame>,
 }
 
-impl OutputSink for Captured {
-    fn poll_push(
-        &mut self,
-        _cx: &mut core::task::Context<'_>,
-        packet_slot: &mut Option<PipelinePacket>,
-    ) -> core::task::Poll<Result<PushOutcome, G2gError>> {
-        match packet_slot.take() {
-            Some(PipelinePacket::CapsChanged(caps)) => self.caps.push(caps),
-            Some(PipelinePacket::DataFrame(frame)) => self.frames.push(frame),
-            _ => {}
+impl From<CollectSink> for Captured {
+    fn from(sink: CollectSink) -> Self {
+        let mut captured = Captured::default();
+        for packet in sink.packets {
+            match packet {
+                PipelinePacket::CapsChanged(caps) => captured.caps.push(caps),
+                PipelinePacket::DataFrame(frame) => captured.frames.push(frame),
+                _ => {}
+            }
         }
-        core::task::Poll::Ready(Ok(PushOutcome::Accepted))
+        captured
     }
 }
 
@@ -53,7 +55,7 @@ pub(crate) async fn feed(
     parser
         .configure_pipeline(&elementary_audio_caps(format))
         .unwrap();
-    let mut out = Captured::default();
+    let mut out = CollectSink::default();
     for piece in bytes.chunks(PIECE_LEN) {
         let frame = Frame::from_system_bytes(piece.to_vec(), FrameTiming::default(), 0);
         parser
@@ -62,7 +64,7 @@ pub(crate) async fn feed(
             .unwrap();
     }
     parser.process(PipelinePacket::Eos, &mut out).await.unwrap();
-    out
+    out.into()
 }
 
 struct ZeroClock;
@@ -79,7 +81,7 @@ pub(crate) async fn run_line(line: &str) {
         .unwrap_or_else(|e| panic!("{line}: {e:?}"));
 }
 
-fn slashed(path: &Path) -> String {
+pub(crate) fn slashed(path: &Path) -> String {
     path.display().to_string().replace('\\', "/")
 }
 

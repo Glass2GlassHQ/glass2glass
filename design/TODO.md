@@ -451,7 +451,7 @@ unless it says otherwise.
 - **Audio decoders:** `speexdec`, `gsmdec`, `amrnbdec` / `amrwbdec`,
   `sbcdec`, `lc3dec`, `musepackdec`, `sfdec`, `gmedec` / `openmptdec` / `modplug`,
   `dvdlpcmdec`, `dsdconvert`, `sirendec` / `isacdec`.
-- **Audio parsers:** `sbcparse`, `vorbisparse`, `theoraparse`, `icydemux` (SHOUTcast metadata in `httpsrc`).
+- **Audio parsers:** `sbcparse`, `theoraparse`, `icydemux` (SHOUTcast metadata in `httpsrc`).
 - **Audio filters:** `audiointerleave`, `audiolatency`, `bs2b`, `freeverb`, `pitch` / `bpmdetect`,
   `spanplc`, `accurip`, `chromaprint`.
 - **DTS:** in `tsdemux`, `mpegtsmux` and `mpegpsdemux`, and as `audio/x-dts` from an

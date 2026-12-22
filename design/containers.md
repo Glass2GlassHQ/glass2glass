@@ -134,6 +134,12 @@ into frames sized by each frame's TOC byte, carried as the `samr` / `sawb`
 of the first frame, since `ffmpegaudiodec` opens a tagged stream on one. Input
 that does not open on the magic, an MP4 track's samples, passes through.
 
+`vorbisparse` takes whole Vorbis packets, which only a container has. It reads the
+channels and rate from the identification header, and stamps each packet with the
+running sample count of the lapped block sizes in the setup header. That replaces the
+millisecond timestamps of Matroska. A packet's own timestamp restarts the count when
+the two are more than 20 ms apart, so a gap in the stream stays a gap.
+
 ## flacenc
 
 `flacenc` writes a native FLAC stream (RFC 9639) from `PcmS16Le` or `PcmS24Le`,
