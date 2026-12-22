@@ -102,6 +102,16 @@ g2g-launch 'filesrc location=clip.mp4 ! qtdemux name=d
   dashsink name=s mpd-root-path=out target-duration=4'
 ```
 
+**Broadcast DASH over ROUTE (ATSC 3.0)**
+
+The build needs the `route` feature. `dashsink route-address=<group> route-port=<port>` also sends its files as a ROUTE session, which GPAC receives with `gpac -i route://239.255.1.1:6000`. `routesrc address=<group> port=<port>` receives a session from g2g or GPAC's `routeout` and streams one representation to `fmp4demux`.
+
+```sh
+g2g-launch 'filesrc location=clip.mp4 ! qtdemux ! h264parse ! clocksync
+  ! mp4mux cmaf=true fragment-duration=1000
+  ! dashsink mpd-root-path=out dynamic=true target-duration=1 route-address=239.255.1.1 route-port=6000'
+```
+
 **Encrypt an MP4 with Common Encryption**
 
 The build needs the `mp4-cenc` feature. Players decrypt it with the same key, for example `ffmpeg -decryption_key <key> -i clip-cbcs.mp4` or `qtdemux decryption-key=<key>` in g2g. `qtdemux` and `fmp4demux` also take `decryption-keys=<kid:key,...>`. With `cmaf=true`, `dashsink` lists the key id in the MPD, and `hlssink key-uri=<url>` writes the key tag. Serve the key at that URL yourself. For a commercial DRM, pass the Widevine or PlayReady `pssh` boxes from your key server as `mp4mux encryption-pssh=<base64>`. `dashsink` and `hlssink` then signal each system, `dashsink widevine-license-url=` and `playready-license-url=` name the license servers, and `hlssink fairplay-key-uri=skd://...` adds FairPlay. `mp4mux encryption-keys=<kid:key,...> crypto-period-duration=<ms>` changes the key every period. With the `speke` feature, `mp4mux key-server-url=<url> content-id=<id> drm-system-ids=<uuid,...>` fetches the key and the DRM `pssh` boxes from a SPEKE v2 key server instead, a new key each crypto period when `crypto-period-duration` is set.

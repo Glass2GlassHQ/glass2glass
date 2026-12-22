@@ -3,7 +3,7 @@
 Network and cross-process carriers: the native WebRTC stack, the
 distributed-graph elements that cut a graph edge across a process or machine
 boundary, MoQ Transport, SMPTE ST 2110 media transport, in-process links
-between graphs, zero-copy local IPC for GPU memory, and RIST.
+between graphs, zero-copy local IPC for GPU memory, RIST, and ROUTE.
 Part of the design in [README.md](README.md).
 
 ## Network errors
@@ -2074,3 +2074,48 @@ skip without the peer). `ristreceiver` outputs both copies of every packet from
 two simple-profile inputs, so it is tested on one link. GStreamer's `rtpmp2tpay` never sends the last seven TS
 packets it holds at EOS, so its stream ends one RTP payload short of what
 `mpegtsmux` produced.
+
+## ROUTE
+
+ROUTE (ATSC 3.0 A/331) delivers files over UDP as LCT objects, one object per
+file, named by a TSI (transport session) and a TOI (object). GStreamer has no
+ROUTE elements, so the reference peer is GPAC's `routeout` and `routein`. g2g
+carries a DASH session over it: `dashsink route-address` sends the files it
+writes, and `routesrc` streams one representation of a received session for
+`fmp4demux`. Both are behind the `route` feature. ATSC 3.0 service discovery
+(the SLT on 224.0.23.60), DVB-MABR (FLUTE with an FDT), FEC repair packets and
+HTTP repair are not built.
+
+`route.rs` holds the wire format and both ends. Every packet is ALC with a
+32-bit TSI and TOI, PSI `b10`, an `EXT_TOL` (24 bits, or 48 past 16 MiB) and a
+32-bit start offset, at most 1472 bytes. TSI 0 carries the signalling package,
+a `multipart/related` body with the MPD and the S-TSID. Its TOI has bit 17 set
+for the S-TSID, bit 18 for an MPD and bit 31 when the package is gzipped, and
+the version in the low byte. The S-TSID has one `LS` per representation, with
+an EFDT naming the init segment at TOI `0xFFFFFFFF` and `afdt:fileTemplate`
+mapping the other TOIs to segment names, and a `MediaInfo` with the
+representation ID and content type.
+
+The sender gives input N TSI N + 1. It sends the signalling and init segment
+when a representation starts, then the signalling, the init segment and the
+segment for every segment, so a receiver that tunes in mid-session has both
+before the next segment, and the signalling again after every MPD write. The
+version moves on whenever the S-TSID or MPD changes. `profile=on-demand` fails
+configure, as its files are written at EOS. Packets go out as fast as the
+socket takes them.
+
+The receiver keeps sixteen partial objects at most, with their declared lengths
+summed under the 256 MiB segment cap, dropping the oldest. An object is complete
+when its received byte ranges cover its transfer length, and a packet past that
+length is dropped. Media TSIs are dropped until an S-TSID names them, and an S-TSID
+`RS` for another port, or for another group when the source joined a multicast
+group, is skipped. `routesrc` streams the `representation` it is given, or the
+first video one, pushing the init segment when its bytes change and segments in
+rising TOI order. The socket is bound at configure.
+
+GPAC's `routeout` capture in `tests/fixtures/route_gpac.pcap` (gzipped
+signalling, `tools/route-fixture.sh`) replays into `routesrc`, and its four
+segments demux to all 100 frames (`m2807_routesrc`). A `dashsink` session
+replayed into `routein odir=` is written out byte for byte, and ffprobe counts
+every frame through the MPD it receives. `routesrc` receives the files
+`dashsink` writes, by representation (`m2808_dashsink_route`).

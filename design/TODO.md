@@ -280,6 +280,13 @@ libraries installed.
   tracks, a segment stream per track, the SRD (`urn:mpeg:dash:srd:2014`)
   descriptors and `dependencyId` GPAC writes, and tile-adaptive playback in
   `dashsrc`.
+- ROUTE: pace `dashsink`'s ROUTE packets to the stream bitrate, as GPAC's
+  `routeout` does, instead of sending each file as fast as the socket takes it.
+- ROUTE: ATSC 3.0 service discovery (the SLT on 224.0.23.60), DVB-MABR (FLUTE
+  with an FDT), low-latency chunked objects sent before their length is known,
+  and FEC repair packets.
+- `routesrc` streams one representation: play a received session's audio and
+  video together, for example by handing its MPD and segments to `dashsrc`.
 - **HLS / CENC:** the multi-key shapes (`senc` v1/v2, multi-key `seig`
   entries) stay declined fail-loud: the 23001-7:2023 syntax is paywalled and
   the two available sources (the MPEG proposal and GPAC) contradict each

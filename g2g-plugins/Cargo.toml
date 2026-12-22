@@ -831,9 +831,9 @@ speke = ["mp4-cenc", "dep:reqwest", "dep:roxmltree", "tokio/time"]
 # `Caps::ByteStream{IsoBmff}` for `fmp4demux`. Builds on the http-src fetch layer,
 # plus a UDP socket for the NTP and SNTP `UTCTiming` schemes.
 dash = ["http-src", "dep:roxmltree", "tokio/net"]
-# ROUTE (ATSC 3.0 A/331) reception of a DASH session over UDP multicast:
-# RouteSrc rebuilds the files from their LCT objects by the S-TSID signalling
-# and streams one representation for `fmp4demux`.
+# ROUTE (ATSC 3.0 A/331) delivery of a DASH session over UDP multicast:
+# `dashsink route-address` sends its files as LCT objects with S-TSID signalling,
+# and RouteSrc receives one representation for `fmp4demux`.
 route = ["dash", "dep:socket2"]
 # Linux ALSA render sink (AlsaSink): plays interleaved PCM (PcmS16Le / PcmF32Le)
 # on an ALSA PCM device (`default` by default) via libasound. The Linux analog of

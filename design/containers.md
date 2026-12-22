@@ -2537,6 +2537,8 @@ with `startNumber` and the first `t` advanced to match and
 reached EOS the MPD turns static with a `mediaPresentationDuration`, as gst's
 `dashsink2` does. The `http-server` feature serves the MPD, init segments and
 segments through the same `FileServer` as `hlssink` (`m2782_dashsink_live`).
+With `route-address` and `route-port` the init segments, segments and MPD also
+go out as a ROUTE session, described in [transports.md](transports.md#route).
 
 Inputs share an AdaptationSet, in pad order, when their content type, sample
 entry fourcc (the `frma` format when encrypted), `mdhd` language and

@@ -41,6 +41,9 @@ const FIRST_SEGMENT_NUMBER: u64 = 1;
 const MPD_CONTENT_TYPE: &str = "application/dash+xml";
 #[cfg(feature = "http-server")]
 const HTTP_DEFAULT_ADDRESS: &str = "localhost";
+// the port GPAC's routeout sends a ROUTE session to when its URL names none
+#[cfg(feature = "route")]
+const ROUTE_DEFAULT_PORT: u16 = 6000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DashProfile {
@@ -149,6 +152,13 @@ pub struct DashSink {
     http_port: Option<u16>,
     #[cfg(feature = "http-server")]
     file_server: Option<crate::httpserver::FileServer>,
+    // empty sends no ROUTE session
+    #[cfg(feature = "route")]
+    route_address: String,
+    #[cfg(feature = "route")]
+    route_port: u16,
+    #[cfg(feature = "route")]
+    route_sender: Option<crate::route::RouteSender>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -218,6 +228,12 @@ impl DashSink {
             http_port: None,
             #[cfg(feature = "http-server")]
             file_server: None,
+            #[cfg(feature = "route")]
+            route_address: String::new(),
+            #[cfg(feature = "route")]
+            route_port: ROUTE_DEFAULT_PORT,
+            #[cfg(feature = "route")]
+            route_sender: None,
         }
     }
 
@@ -247,6 +263,27 @@ impl DashSink {
 
     #[cfg(not(feature = "http-server"))]
     fn withdraw(&self, _name: &str) {}
+
+    #[cfg(feature = "route")]
+    fn route_sender(&self) -> Result<crate::route::RouteSender, G2gError> {
+        if self.profile == DashProfile::OnDemand {
+            g2g_error!(
+                self,
+                "profile=on-demand writes its files at EOS, so it cannot send them over ROUTE"
+            );
+            return Err(G2gError::CapsMismatch);
+        }
+        let address: core::net::IpAddr = self.route_address.parse().map_err(|_| {
+            g2g_error!(
+                self,
+                "route-address {:?} is not an IP address",
+                self.route_address
+            );
+            G2gError::CapsMismatch
+        })?;
+        let session = core::net::SocketAddr::new(address, self.route_port);
+        crate::route::RouteSender::bind(session, self.representations.len())
+    }
 
     fn path(&self, name: &str) -> String {
         Path::new(&self.mpd_root_path)
@@ -376,11 +413,25 @@ impl DashSink {
         let init = state.segmenter.init().to_vec();
         let track = self.check_cmaf_init(input, &init, track_timescale)?;
         match self.profile {
-            DashProfile::Live => self.write_file(
-                &alloc::format!("{}_init.mp4", track.id),
-                &init,
-                track.mime_type(),
-            )?,
+            DashProfile::Live => {
+                let init_name = alloc::format!("{}_init.mp4", track.id);
+                self.write_file(&init_name, &init, track.mime_type())?;
+                #[cfg(feature = "route")]
+                if let Some(sender) = &mut self.route_sender {
+                    let flow = crate::route::RouteFlow {
+                        // TSI 0 carries the signalling
+                        tsi: u32::try_from(input + 1).map_err(|_| G2gError::CapsMismatch)?,
+                        representation_id: track.id.clone(),
+                        content_type: content_type(&track.entry).into(),
+                        init_name,
+                        init_toi: crate::route::INIT_TOI,
+                        file_template: MEDIA_TEMPLATE
+                            .replace("$RepresentationID$", &track.id)
+                            .replace("$Number", "$TOI"),
+                    };
+                    sender.start_flow(input, flow, &init)?;
+                }
+            }
             DashProfile::OnDemand => {
                 let staged = self.path(&track.staged_segments_name());
                 fs::write(&staged, [])
@@ -399,11 +450,17 @@ impl DashSink {
             G2gError::CapsMismatch
         })?;
         match self.profile {
-            DashProfile::Live => self.write_file(
-                &track.segment_name(state.next_number),
-                &segment.bytes,
-                track.mime_type(),
-            )?,
+            DashProfile::Live => {
+                self.write_file(
+                    &track.segment_name(state.next_number),
+                    &segment.bytes,
+                    track.mime_type(),
+                )?;
+                #[cfg(feature = "route")]
+                if let Some(sender) = &mut self.route_sender {
+                    sender.send_segment(input, state.next_number, &segment.bytes)?;
+                }
+            }
             DashProfile::OnDemand => {
                 let staged = self.path(&track.staged_segments_name());
                 let io_err = |op, e| path_io_err(short_type_name::<Self>(), op, &staged, e);
@@ -704,16 +761,20 @@ impl DashSink {
         })
     }
 
-    fn write_manifest(&self) -> Result<(), G2gError> {
+    fn write_manifest(&mut self) -> Result<(), G2gError> {
         let xml = write_mpd(&self.manifest()?).map_err(|_| G2gError::CapsMismatch)?;
         // a client polling the MPD never sees it half written, rename replaces it whole
         let path = self.path(&self.mpd_filename);
         let staging = alloc::format!("{path}.tmp");
-        fs::write(&staging, xml)
+        fs::write(&staging, &xml)
             .map_err(|e| path_io_err(short_type_name::<Self>(), "write", &staging, e))?;
         fs::rename(&staging, &path)
             .map_err(|e| path_io_err(short_type_name::<Self>(), "rename", &path, e))?;
         self.publish(&self.mpd_filename, MPD_CONTENT_TYPE);
+        #[cfg(feature = "route")]
+        if let Some(sender) = &mut self.route_sender {
+            sender.send_manifest(&self.mpd_filename, &xml)?;
+        }
         Ok(())
     }
 
@@ -859,6 +920,10 @@ impl MultiInputElement for DashSink {
                 port,
             )?);
         }
+        #[cfg(feature = "route")]
+        if !self.route_address.is_empty() && self.route_sender.is_none() {
+            self.route_sender = Some(self.route_sender()?);
+        }
         Ok(ConfigureOutcome::Accepted)
     }
 
@@ -951,6 +1016,13 @@ impl MultiInputElement for DashSink {
                 let port = u16::try_from(port).map_err(|_| PropError::Value)?;
                 self.http_port = (port != 0).then_some(port);
             }
+            #[cfg(feature = "route")]
+            "route-address" => self.route_address = value.as_str().ok_or(PropError::Type)?.into(),
+            #[cfg(feature = "route")]
+            "route-port" => {
+                let port = value.as_uint().ok_or(PropError::Type)?;
+                self.route_port = u16::try_from(port).map_err(|_| PropError::Value)?;
+            }
             _ => return Err(PropError::Unknown),
         }
         Ok(())
@@ -980,6 +1052,10 @@ impl MultiInputElement for DashSink {
             "http-address" => Some(PropValue::Str(self.http_address.clone())),
             #[cfg(feature = "http-server")]
             "http-port" => Some(PropValue::Uint(u64::from(self.http_port.unwrap_or(0)))),
+            #[cfg(feature = "route")]
+            "route-address" => Some(PropValue::Str(self.route_address.clone())),
+            #[cfg(feature = "route")]
+            "route-port" => Some(PropValue::Uint(u64::from(self.route_port))),
             _ => None,
         }
     }
@@ -1083,6 +1159,20 @@ static DASHSINK_PROPS: &[PropertySpec] = &[
     )
     .with_default("0")
     .with_range("0", "65535"),
+    #[cfg(feature = "route")]
+    PropertySpec::new(
+        "route-address",
+        PropKind::Str,
+        "also send the MPD and segments as a ROUTE (ATSC 3.0) session to this multicast group or unicast address (empty = no ROUTE)",
+    ),
+    #[cfg(feature = "route")]
+    PropertySpec::new(
+        "route-port",
+        PropKind::Uint,
+        "UDP port of the ROUTE session",
+    )
+    .with_default("6000")
+    .with_range("1", "65535"),
 ];
 
 #[cfg(test)]
