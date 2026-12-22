@@ -70,6 +70,11 @@ const DEFAULT_SPEED: u8 = 9;
 /// nor a bitrate target is set.
 const DEFAULT_QUANTIZER: usize = 100;
 
+// rav1e's default
+const DEFAULT_MAX_KEY_FRAME_INTERVAL: u32 = 240;
+// rav1e refuses a longer one
+const LONGEST_KEY_FRAME_INTERVAL: u64 = i32::MAX as u64 / 3;
+
 /// Encodes raw planar-YUV video into an AV1 elementary stream.
 ///
 /// # Example
@@ -114,6 +119,7 @@ pub struct Av1Enc {
     /// encoding, or `None` for rav1e's default. Mutually exclusive with
     /// `bitrate_bps`.
     quantizer: Option<u8>,
+    max_key_frame_interval: u32,
     /// Packets flushed out of the previous context by a property-driven rebuild.
     /// They are older than anything the new context produces, so the next `emit`
     /// leads with them rather than dropping them (a property set has no sink to
@@ -160,6 +166,7 @@ impl Av1Enc {
             force_keyframe: false,
             bitrate_bps: None,
             quantizer: None,
+            max_key_frame_interval: DEFAULT_MAX_KEY_FRAME_INTERVAL,
             pending: Vec::new(),
             configured: false,
         }
@@ -208,7 +215,11 @@ impl Av1Enc {
             (None, Some(bps)) => (bps.min(i32::MAX as u32) as i32, 255),
             (None, None) => (0, DEFAULT_QUANTIZER),
         };
+        let default_min_interval = EncoderConfig::default().min_key_frame_interval;
+        let max_key_frame_interval = u64::from(self.max_key_frame_interval);
         let enc = EncoderConfig {
+            min_key_frame_interval: default_min_interval.min(max_key_frame_interval),
+            max_key_frame_interval,
             width: self.width as usize,
             height: self.height as usize,
             bit_depth: depth,
@@ -657,6 +668,13 @@ impl AsyncElement for Av1Enc {
             )
             .with_range("0", "10")
             .with_default("9"),
+            PropertySpec::new(
+                "max-key-frame-interval",
+                PropKind::Uint,
+                "most frames from one keyframe to the next, 1 makes every frame a keyframe",
+            )
+            .with_range("1", "715827882")
+            .with_default("240"),
         ];
         PROPS
     }
@@ -691,12 +709,25 @@ impl AsyncElement for Av1Enc {
                 self.speed = (value.as_uint().ok_or(PropError::Type)? as u8).min(10);
                 Ok(())
             }
+            "max-key-frame-interval" => {
+                let frames = value.as_uint().ok_or(PropError::Type)?;
+                if !(1..=LONGEST_KEY_FRAME_INTERVAL).contains(&frames) {
+                    return Err(PropError::Value);
+                }
+                self.max_key_frame_interval = frames as u32;
+                let drained = self.rebuild();
+                self.pending.extend(drained);
+                Ok(())
+            }
             _ => Err(PropError::Unknown),
         }
     }
 
     fn get_property(&self, name: &str) -> Option<PropValue> {
         match name {
+            "max-key-frame-interval" => {
+                Some(PropValue::Uint(u64::from(self.max_key_frame_interval)))
+            }
             "bitrate" => Some(PropValue::Uint(self.bitrate_bps.unwrap_or(0) as u64)),
             "quantizer" => Some(PropValue::Uint(self.quantizer.unwrap_or(0) as u64)),
             "speed" => Some(PropValue::Uint(self.speed as u64)),

@@ -13,6 +13,29 @@ pub struct TileGrid {
 }
 
 impl TileGrid {
+    // the ImageGrid structure counts each in one byte, less one
+    pub const MAX_ROWS_OR_COLUMNS: u32 = 256;
+
+    // the smallest grid of tiles that reaches the output's edges
+    pub fn covering(output: (u32, u32), tile: (u32, u32)) -> Option<Self> {
+        let (output_width, output_height) = output;
+        let (tile_width, tile_height) = tile;
+        let count = |output: u32, tile: u32| {
+            (output > 0 && tile > 0)
+                .then(|| output.div_ceil(tile))
+                .filter(|count| *count <= Self::MAX_ROWS_OR_COLUMNS)
+                .and_then(|count| u16::try_from(count).ok())
+        };
+        Some(Self {
+            rows: count(output_height, tile_height)?,
+            columns: count(output_width, tile_width)?,
+            tile_width,
+            tile_height,
+            output_width,
+            output_height,
+        })
+    }
+
     pub fn tile_count(&self) -> u32 {
         u32::from(self.rows) * u32::from(self.columns)
     }
@@ -42,6 +65,8 @@ pub struct GridTile {
 
 #[cfg(feature = "metadata")]
 pub use assembler::TileGridAssembler;
+#[cfg(feature = "metadata")]
+pub(crate) use assembler::{any_raw_geometry, raw_tile_caps, TilePlane};
 
 #[cfg(feature = "metadata")]
 mod assembler {
@@ -83,7 +108,7 @@ mod assembler {
 
         fn propagate(&self, transform: Transform) -> Propagation {
             match transform {
-                Transform::Copy => Propagation::Keep,
+                Transform::Copy | Transform::Encode => Propagation::Keep,
                 _ => Propagation::Drop,
             }
         }
@@ -229,42 +254,76 @@ mod assembler {
         }
     }
 
+    // where one plane of a tile sits in the picture, and the part of it inside the picture's edges
+    #[derive(Debug, Clone, Copy)]
+    pub(crate) struct TilePlane {
+        pub(crate) picture_offset: usize,
+        pub(crate) picture_row_bytes: usize,
+        pub(crate) tile_offset: usize,
+        pub(crate) tile_row_bytes: usize,
+        pub(crate) tile_rows: usize,
+        pub(crate) shared_row_bytes: usize,
+        pub(crate) shared_rows: usize,
+    }
+
+    impl TilePlane {
+        pub(crate) fn of(
+            format: RawVideoFormat,
+            plane: usize,
+            grid: TileGrid,
+            index: u32,
+        ) -> Option<Self> {
+            let (plane_offset, picture_row_bytes, picture_rows) = tight_plane(
+                format,
+                plane,
+                grid.output_width as usize,
+                grid.output_height as usize,
+            )?;
+            let (tile_offset, tile_row_bytes, tile_rows) = tight_plane(
+                format,
+                plane,
+                grid.tile_width as usize,
+                grid.tile_height as usize,
+            )?;
+            let columns = u32::from(grid.columns);
+            let left = (index % columns).checked_mul(grid.tile_width)?;
+            let top = (index / columns).checked_mul(grid.tile_height)?;
+            let left_bytes = format.plane_stride(plane, left)? as usize;
+            let top_rows = format.plane_rows(plane, top)? as usize;
+            Some(Self {
+                picture_offset: plane_offset + top_rows * picture_row_bytes + left_bytes,
+                picture_row_bytes,
+                tile_offset,
+                tile_row_bytes,
+                tile_rows,
+                shared_row_bytes: tile_row_bytes.min(picture_row_bytes.checked_sub(left_bytes)?),
+                shared_rows: tile_rows.min(picture_rows.checked_sub(top_rows)?),
+            })
+        }
+    }
+
     // `None` when the output frame size overflows
     fn assemble(tiles: &[Frame], format: RawVideoFormat, grid: TileGrid) -> Option<Box<[u8]>> {
         let output_bytes =
             usize::try_from(format.unpadded_frame_bytes(grid.output_width, grid.output_height)?)
                 .ok()?;
         let mut picture = vec![0u8; output_bytes];
-        let (tile_width, tile_height) = (grid.tile_width as usize, grid.tile_height as usize);
-        let (output_width, output_height) =
-            (grid.output_width as usize, grid.output_height as usize);
-        let columns = usize::from(grid.columns);
         for plane in 0..format.plane_count() {
-            let (output_offset, output_row_bytes, output_rows) =
-                tight_plane(format, plane, output_width, output_height)?;
-            let (tile_offset, tile_row_bytes, tile_rows) =
-                tight_plane(format, plane, tile_width, tile_height)?;
-            for (index, tile) in tiles.iter().enumerate() {
-                let (row, column) = (index / columns, index % columns);
-                let left_bytes =
-                    format.plane_stride(plane, u32::try_from(column * tile_width).ok()?)? as usize;
-                let top_rows =
-                    format.plane_rows(plane, u32::try_from(row * tile_height).ok()?)? as usize;
-                let copy_bytes = tile_row_bytes.min(output_row_bytes.checked_sub(left_bytes)?);
-                let copy_rows = tile_rows.min(output_rows.checked_sub(top_rows)?);
+            for (index, tile) in (0u32..).zip(tiles) {
+                let place = TilePlane::of(format, plane, grid, index)?;
                 let source = tile.domain.as_system_slice()?;
-                for tile_row in 0..copy_rows {
-                    let from = tile_offset + tile_row * tile_row_bytes;
-                    let to = output_offset + (top_rows + tile_row) * output_row_bytes + left_bytes;
-                    picture[to..to + copy_bytes]
-                        .copy_from_slice(source.get(from..from + copy_bytes)?);
+                for row in 0..place.shared_rows {
+                    let from = place.tile_offset + row * place.tile_row_bytes;
+                    let to = place.picture_offset + row * place.picture_row_bytes;
+                    picture[to..to + place.shared_row_bytes]
+                        .copy_from_slice(source.get(from..from + place.shared_row_bytes)?);
                 }
             }
         }
         Some(picture.into_boxed_slice())
     }
 
-    fn any_geometry(format: RawVideoFormat) -> Caps {
+    pub(crate) fn any_raw_geometry(format: RawVideoFormat) -> Caps {
         Caps::RawVideo {
             format,
             width: Dim::Any,
@@ -276,8 +335,8 @@ mod assembler {
         }
     }
 
-    fn tile_caps() -> CapsSet {
-        CapsSet::from_alternatives(FORMATS.map(any_geometry).to_vec())
+    pub(crate) fn raw_tile_caps() -> CapsSet {
+        CapsSet::from_alternatives(FORMATS.map(any_raw_geometry).to_vec())
     }
 
     impl AsyncElement for TileGridAssembler {
@@ -293,13 +352,13 @@ mod assembler {
         fn intercept_caps(&self, upstream_caps: &Caps) -> Result<Caps, G2gError> {
             FORMATS
                 .into_iter()
-                .find_map(|format| upstream_caps.intersect(&any_geometry(format)).ok())
+                .find_map(|format| upstream_caps.intersect(&any_raw_geometry(format)).ok())
                 .ok_or(G2gError::CapsMismatch)
         }
 
         // the output size arrives with the first tile, so negotiation sees the tile caps through
         fn caps_constraint_as_transform(&self) -> CapsConstraint<'_> {
-            CapsConstraint::Identity(tile_caps())
+            CapsConstraint::Identity(raw_tile_caps())
         }
 
         fn configure_pipeline(
@@ -384,8 +443,8 @@ mod assembler {
     impl PadTemplates for TileGridAssembler {
         fn pad_templates() -> Vec<PadTemplate> {
             Vec::from([
-                PadTemplate::sink(tile_caps()),
-                PadTemplate::source(tile_caps()),
+                PadTemplate::sink(raw_tile_caps()),
+                PadTemplate::source(raw_tile_caps()),
             ])
         }
     }

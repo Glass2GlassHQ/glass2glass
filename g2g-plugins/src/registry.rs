@@ -1183,6 +1183,12 @@ pub fn default_registry() -> Registry {
     >("tilegridassembler", || {
         Box::new(crate::tilegridassembler::TileGridAssembler::new())
     }));
+    #[cfg(feature = "metadata")]
+    reg.register_launch(
+        LaunchFactory::of::<crate::tilegridsplitter::TileGridSplitter>("tilegridsplitter", || {
+            Box::new(crate::tilegridsplitter::TileGridSplitter::new())
+        }),
+    );
     // KLV telemetry decoder (M800): a demuxed STANAG 4609 metadata stream's ST
     // 0601 local sets become timed text lines,
     // e.g. `tsdemux stream=klv ! klvdecode ! textoverlay name=o`.
@@ -3359,6 +3365,7 @@ pub static FEATURE_GATED_ELEMENTS: &[FeatureGatedElement] = &{
         "h264seiinserter" => "metadata";
         "h265seiinserter" => "metadata";
         "tilegridassembler" => "metadata";
+        "tilegridsplitter" => "metadata";
         "opusenc" => "opus";
         "opusdec" => "opus";
         "vorbisdec" => "vorbis";
