@@ -247,6 +247,8 @@ pub struct Mp4MuxN {
     decode_time: Vec<u64>,
     /// Per-track previous decode time (ns), for the sample-duration delta.
     prev_dts_ns: Vec<Option<u64>>,
+    // ticks where the last sample upstream gave a duration for ends
+    prev_end_ticks: Vec<Option<u64>>,
     /// Per-track last sample when its duration is an estimate, which the next
     /// sample's decode time replaces.
     estimated_durations: Vec<Option<EstimatedDuration>>,
@@ -655,6 +657,7 @@ impl Mp4MuxN {
             deadline: LiveMuxDeadline::default(),
             decode_time: alloc::vec![0; inputs],
             prev_dts_ns: alloc::vec![None; inputs],
+            prev_end_ticks: alloc::vec![None; inputs],
             estimated_durations: alloc::vec![None; inputs],
             priming: InputPriming::new(inputs),
             cdp_seq: alloc::vec![0; inputs],
@@ -1436,8 +1439,14 @@ impl Mp4MuxN {
         // The difference of the rounded end and start, not the rounded length:
         // a 1024-sample AAC frame is 21333333.33 ns, and converting each length
         // on its own loses a tick a frame that piles up as A/V drift.
-        let duration = (ns_to_ticks(dts_ns.saturating_add(dur_ns), timescale)
-            - ns_to_ticks(dts_ns, timescale)) as u32;
+        let end_ticks = ns_to_ticks(dts_ns.saturating_add(dur_ns), timescale);
+        let dts_ticks = ns_to_ticks(dts_ns, timescale);
+        // a duration cut to whole ns can end one tick before the next sample starts, a loss that also piles up
+        let start_ticks = self.prev_end_ticks[input]
+            .filter(|end| end.abs_diff(dts_ticks) <= 1)
+            .unwrap_or(dts_ticks);
+        self.prev_end_ticks[input] = (frame.timing.duration_ns > 0).then_some(end_ticks);
+        let duration = end_ticks.saturating_sub(start_ticks) as u32;
         self.estimated_durations[input] = estimate_is_replaced.then_some(EstimatedDuration {
             dts_ns,
             ticks: duration,
