@@ -6,6 +6,7 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M2842: `mp4mux fragmented=false` keeps a reordered stream without decode times in decode order, with `ctts` and an edit list for its presentation times.
 - M2798: `mp4mux` writes Common Encryption in progressive files, and `mp4demuxn` decrypts them.
 - M2836: `dashsink` writes the subtitle Role on wvtt and stpp AdaptationSets.
 - M2835: `mp4mux image-sequence` writes HEIF and AVIF image sequences.

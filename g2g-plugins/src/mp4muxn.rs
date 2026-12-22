@@ -1842,6 +1842,42 @@ impl Mp4MuxN {
         crate::heif::image_sequence_head(&input, picture)
     }
 
+    // the presentation delay the rebuilt decode times add, 0 when the track's own decode times stand
+    fn restore_decode_order(samples: &mut [ProgSample], input: usize) -> u64 {
+        let track: Vec<usize> = (0..samples.len())
+            .filter(|&i| samples[i].input == input)
+            .collect();
+        // frames arrive in decode order, and a reordered stream with no DTS took its PTS as decode times
+        let decodes_backwards = track
+            .windows(2)
+            .any(|pair| samples[pair[1]].dts < samples[pair[0]].dts);
+        if !decodes_backwards {
+            return 0;
+        }
+        let presentation_times: Vec<u64> = track
+            .iter()
+            .map(|&i| samples[i].dts + u64::from(samples[i].composition_offset))
+            .collect();
+        let mut decode_times = presentation_times.clone();
+        decode_times.sort_unstable();
+        // ctts version 0 cannot present a frame before it decodes
+        let delay = presentation_times
+            .iter()
+            .zip(&decode_times)
+            .map(|(presentation, decode)| decode.saturating_sub(*presentation))
+            .max()
+            .unwrap_or(0);
+        for (n, &i) in track.iter().enumerate() {
+            let sample = &mut samples[i];
+            sample.dts = decode_times[n];
+            sample.composition_offset = (presentation_times[n] + delay - decode_times[n]) as u32;
+            if let Some(next) = decode_times.get(n + 1) {
+                sample.duration = (next - decode_times[n]) as u32;
+            }
+        }
+        delay
+    }
+
     /// Progressive mode's finalize: write `ftyp` + one `mdat` holding
     /// every buffered sample + a `moov` whose sample tables index them, and emit
     /// the whole file as one frame. With `faststart` the `moov` goes
@@ -1851,7 +1887,10 @@ impl Mp4MuxN {
         if self.samples.is_empty() {
             return Ok(());
         }
-        let samples = core::mem::take(&mut self.samples);
+        let mut samples = core::mem::take(&mut self.samples);
+        let presentation_delays: Vec<u64> = (0..self.inputs)
+            .map(|input| Self::restore_decode_order(&mut samples, input))
+            .collect();
         let head = if self.image_sequence {
             self.image_sequence_head()?
         } else {
@@ -1896,9 +1935,10 @@ impl Mp4MuxN {
                 .collect();
             let edits: Vec<TrackEdit> = starts
                 .iter()
+                .zip(&presentation_delays)
                 .zip(&tables)
-                .map(|(&media_time, tables)| TrackEdit {
-                    media_time,
+                .map(|((&media_time, &delay), tables)| TrackEdit {
+                    media_time: media_time + delay,
                     segment_duration: tables.as_ref().map_or(0, |t| t.track_duration),
                 })
                 .collect();
