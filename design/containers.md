@@ -1764,6 +1764,14 @@ the moov before the first sample goes out.
 The `ai12` to `ai5q` sample entries hold H.264 with start codes and in-band
 parameter sets, and no `avcC`. The samples go on unchanged. The picture size is
 the sample entry's, since class 50 stores 1440 or 960 columns.
+### 3gppmux
+
+`3gppmux` is `Mp4MuxN::three_gpp`: `mp4mux` with the `3gp6` brand of 3GPP
+TS 26.244 release 6, compatible with `3gp6`, `isom` and `iso2`, the brands gst's
+`3gppmux` writes. It writes a progressive file by default, as gst does, and
+`fragmented=true` adds the `iso5` brand. It takes H.264, MPEG-4 Part 2, AAC,
+MP3, AC-3 and plain text (`tx3g`) and refuses the other codecs `mp4mux` takes.
+CMAF, encryption, image sequence and Dolby Vision properties are not on it.
 
 ### AV2 in MP4
 

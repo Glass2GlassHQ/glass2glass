@@ -2095,6 +2095,13 @@ pub fn default_registry() -> Registry {
     );
     #[cfg(feature = "std")]
     reg.register_muxer(
+        MuxerFactory::new("3gppmux", |inputs| {
+            Box::new(crate::mp4muxn::Mp4MuxN::three_gpp(inputs))
+        })
+        .with_input_kinds(&[StreamType::Video, StreamType::Audio, StreamType::Text]),
+    );
+    #[cfg(feature = "std")]
+    reg.register_muxer(
         MuxerFactory::new("mxfmux", |inputs| {
             Box::new(crate::mxfmux::MxfMux::new(inputs))
         })

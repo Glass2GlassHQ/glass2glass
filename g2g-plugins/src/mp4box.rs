@@ -197,6 +197,15 @@ pub(crate) fn ftyp(track_brands: &[&[u8; 4]]) -> Vec<u8> {
     brand_box(b"ftyp", b"iso5", 512, &compatible)
 }
 
+// 3GPP TS 26.244 release 6, with the brands gst and ffmpeg pair it with
+pub(crate) fn ftyp_3gpp(fragmented: bool) -> Vec<u8> {
+    const RELEASE_6_VERSION_1: u32 = 0x100;
+    let mut compatible: Vec<&[u8; 4]> = Vec::from([b"3gp6", b"isom", b"iso2"]);
+    // iso5 covers the moof-relative data offsets of a fragment
+    compatible.extend(fragmented.then_some(b"iso5"));
+    brand_box(b"ftyp", b"3gp6", RELEASE_6_VERSION_1, &compatible)
+}
+
 /// The `ftyp` of a CMAF track file. `cmfc` is CMAF's structural brand: one
 /// media track, `mvex`/`trex`, a `tfdt` in every `traf`, `default-base-is-moof`,
 /// and every fragment starting at a stream access point. The stricter `cmf2` is

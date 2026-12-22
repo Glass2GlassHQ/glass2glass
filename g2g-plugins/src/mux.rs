@@ -43,6 +43,25 @@ use crate::opusparse::{
 use crate::startcodeparse::StartCodeCodec;
 use crate::vorbiscomment::empty_vorbis_comment;
 
+// for the property list of a muxer that is another one restricted, where a misspelled name fails the build
+pub(crate) const fn property_named(properties: &[PropertySpec], name: &str) -> PropertySpec {
+    let mut index = 0;
+    while !same_text(properties[index].name, name) {
+        index += 1;
+    }
+    properties[index]
+}
+
+// `str` equality is not const
+const fn same_text(left: &str, right: &str) -> bool {
+    let (left, right) = (left.as_bytes(), right.as_bytes());
+    let mut at = 0;
+    while at < left.len() && at < right.len() && left[at] == right[at] {
+        at += 1;
+    }
+    at == left.len() && at == right.len()
+}
+
 // the solver lets any caps onto a fan-in muxer pad and reports no refusal itself
 pub(crate) fn refused_input(muxer: &'static str, caps: &Caps) -> G2gError {
     g2g_error!(

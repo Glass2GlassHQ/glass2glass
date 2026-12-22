@@ -78,7 +78,7 @@ use crate::mpegts::{
     STREAM_TYPE_METADATA_PES, STREAM_TYPE_MPEG1_AUDIO, STREAM_TYPE_MPEG2_VIDEO,
     STREAM_TYPE_MPEG4P2, STREAM_TYPE_PRIVATE_PES, TAG_KEY_SERVICE_NAME, TAG_KEY_SERVICE_PROVIDER,
 };
-use crate::mux::{audio_track_params, push_muxed_bytes, refused_input};
+use crate::mux::{audio_track_params, property_named, push_muxed_bytes, refused_input};
 #[cfg(feature = "std")]
 use crate::mux::{keyframe_codec_config, refused_input_because};
 use crate::opusparse::{is_opus_config, parse_opus_head, OPUS_RATE_HZ};
@@ -303,23 +303,8 @@ static ATSC_PROPERTIES: &[PropertySpec] = &[
     LIVE_MUX_LATENCY_PROPERTY,
 ];
 
-// a misspelled name fails the build
 const fn shared_property(name: &str) -> PropertySpec {
-    let mut index = 0;
-    while !same_text(PROPERTIES[index].name, name) {
-        index += 1;
-    }
-    PROPERTIES[index]
-}
-
-// `str` equality is not const
-const fn same_text(left: &str, right: &str) -> bool {
-    let (left, right) = (left.as_bytes(), right.as_bytes());
-    let mut at = 0;
-    while at < left.len() && at < right.len() && left[at] == right[at] {
-        at += 1;
-    }
-    at == left.len() && at == right.len()
+    property_named(PROPERTIES, name)
 }
 
 #[derive(Debug, Clone, Copy)]

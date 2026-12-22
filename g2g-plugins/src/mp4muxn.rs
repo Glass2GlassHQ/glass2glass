@@ -95,14 +95,14 @@ use crate::heif::ImageInput;
 use crate::livemux::{wall_clock_ns, LiveMuxDeadline, LIVE_MUX_LATENCY_PROPERTY};
 use crate::mp4audiosink::{esds, AAC_OBJECT_TYPE, AUDIO_STREAM_TYPE, VISUAL_STREAM_TYPE};
 use crate::mp4box::{
-    audio_sample_entry, be32, boxes_at, ftyp, ftyp_cmaf, full_box, mp4_box, orientation_matrix,
-    packed_mdhd_language, prft, put_box_header, styp_cmaf, udta_with_tags, BOX_HEADER_LEN,
-    ISO_AUDIO_SAMPLE_SIZE, MATRIX, UNDETERMINED_MDHD_LANGUAGE,
+    audio_sample_entry, be32, boxes_at, ftyp, ftyp_3gpp, ftyp_cmaf, full_box, mp4_box,
+    orientation_matrix, packed_mdhd_language, prft, put_box_header, styp_cmaf, udta_with_tags,
+    BOX_HEADER_LEN, ISO_AUDIO_SAMPLE_SIZE, MATRIX, UNDETERMINED_MDHD_LANGUAGE,
 };
 use crate::mux::{
     aac_track_init, audio_header_config, audio_layout_changed, audio_track_params,
     every_track_header_ready, is_audio_config_packet, keyframe_codec_config, opus_track_init,
-    push_muxed_bytes, push_muxed_overwrite, refused_input, refused_input_because,
+    property_named, push_muxed_bytes, push_muxed_overwrite, refused_input, refused_input_because,
     require_header_config_at_end, video_header_config, AudioTrackInit, AudioTrackParams,
     ConfigChanges, InputPriming, CODEC_CONFIG,
 };
@@ -324,6 +324,8 @@ pub struct Mp4MuxN {
     fragment_duration_ms: u64,
     /// Per-track fragment being accumulated in batched mode (empty in per-AU mode).
     pending: Vec<PendingFragment>,
+    // a 3GPP file: its own brand, and only the codecs and layouts gst's 3gppmux has
+    three_gpp: bool,
     /// Whether to write the fragmented layout (`moof`+`mdat` per fragment, the
     /// default and the only streamable one). `false` selects the progressive
     /// layout: see [`with_fragmented`](Self::with_fragmented).
@@ -765,6 +767,7 @@ impl Mp4MuxN {
             emitted: 0,
             fragment_duration_ms: 0,
             pending: alloc::vec![PendingFragment::default(); inputs],
+            three_gpp: false,
             fragmented: true,
             faststart: false,
             cmaf: false,
@@ -792,6 +795,14 @@ impl Mp4MuxN {
             protected_tracks: (0..inputs).map(|_| None).collect(),
             #[cfg(feature = "speke")]
             key_fetcher: None,
+        }
+    }
+
+    pub fn three_gpp(inputs: usize) -> Self {
+        Self {
+            three_gpp: true,
+            fragmented: false,
+            ..Self::new(inputs)
         }
     }
 
@@ -2101,6 +2112,9 @@ impl Mp4MuxN {
         if has_dolby_vision {
             track_brands.push(b"dby1");
         }
+        if self.three_gpp {
+            return ftyp_3gpp(self.fragmented);
+        }
         if self.cmaf {
             return ftyp_cmaf(&track_brands);
         }
@@ -2495,6 +2509,27 @@ macro_rules! mp4mux_props {
 
 static MP4MUX_PROPS: &[PropertySpec] = mp4mux_props!([0 1 2 3 4 5 6 7]);
 
+static THREE_GPP_PROPS: &[PropertySpec] = &[
+    property_named(MP4MUX_PROPS, "fragment-duration"),
+    property_named(MP4MUX_PROPS, "fragmented").with_default("false"),
+    property_named(MP4MUX_PROPS, "faststart"),
+    LIVE_MUX_LATENCY_PROPERTY,
+    TagsProperty::SPEC,
+];
+
+fn in_3gpp_file(kind: PadKind) -> bool {
+    matches!(
+        kind,
+        PadKind::Video {
+            codec: VideoCodec::H264 | VideoCodec::Mpeg4Part2,
+            ..
+        } | PadKind::Audio {
+            format: AudioFormat::Aac | AudioFormat::Mp3 | AudioFormat::Ac3,
+            ..
+        } | PadKind::Text(TextFormat::Utf8)
+    )
+}
+
 impl MultiInputElement for Mp4MuxN {
     type ProcessFuture<'a>
         = Pin<Box<dyn Future<Output = Result<(), G2gError>> + 'a>>
@@ -2557,6 +2592,13 @@ impl MultiInputElement for Mp4MuxN {
         }
         let kind = Self::pad_kind_for(absolute_caps)
             .ok_or_else(|| refused_input(short_type_name::<Self>(), absolute_caps))?;
+        if self.three_gpp && !in_3gpp_file(kind) {
+            return Err(refused_input_because(
+                short_type_name::<Self>(),
+                absolute_caps,
+                "a 3GPP file has H.264, MPEG-4, AAC, MP3, AC-3 and plain text tracks",
+            ));
+        }
         if let PadKind::Video { codec, .. } = kind {
             if !self.dolby_vision.fits(codec) {
                 return Err(refused_input_because(
@@ -2659,6 +2701,14 @@ impl MultiInputElement for Mp4MuxN {
     }
 
     fn metadata(&self) -> ElementMetadata {
+        if self.three_gpp {
+            return ElementMetadata::new(
+                "3GPP muxer",
+                "Codec/Muxer",
+                "Muxes video, audio and text tracks into a 3GPP file",
+                crate::AARON_BOXER,
+            );
+        }
         ElementMetadata::new(
             "MP4 muxer",
             "Codec/Muxer",
@@ -2676,10 +2726,16 @@ impl MultiInputElement for Mp4MuxN {
     }
 
     fn properties(&self) -> &'static [PropertySpec] {
-        MP4MUX_PROPS
+        match self.three_gpp {
+            true => THREE_GPP_PROPS,
+            false => MP4MUX_PROPS,
+        }
     }
 
     fn set_property(&mut self, name: &str, value: PropValue) -> Result<(), PropError> {
+        if self.three_gpp && !THREE_GPP_PROPS.iter().any(|spec| spec.name == name) {
+            return Err(PropError::Unknown);
+        }
         #[cfg(feature = "mp4-cenc")]
         if let Some(applied) = self.set_track_key(name, &value) {
             return applied;
