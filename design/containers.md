@@ -2493,34 +2493,34 @@ segments and 200 ms parts this puts the oldest sample in an emitted frame about
 `aes` and `cbc`, the key fetched from the key URI and cached, and the IV explicit
 or derived from the media-sequence number.
 
-`METHOD=SAMPLE-AES` encrypts only the media samples inside the container, so it
-is handled after demux by the `sampleaesdecrypt::SampleAesDecrypt` transform,
-`tsdemux ! sampleaesdecrypt ! h264parse`. Per the Apple TS sample-encryption
+`METHOD=SAMPLE-AES` encrypts only the media samples inside the container, so
+`hlssrc` forwards the segments as they are and `tsdemux` decrypts each access unit
+it routes to a port. Per the Apple TS sample-encryption
 format it AES-128-CBC decrypts H.264 slice NALs (32-byte clear leader, a
 16-encrypted and 144-clear pattern, emulation-prevention aware, IV reset per NAL),
 AAC ADTS frames (ADTS header plus 16 clear bytes, then whole-block CBC) and AC-3
-syncframes (16 clear bytes, then whole-block CBC). The demuxer reads the
+syncframes (16 clear bytes, then whole-block CBC). The parser reads the
 encrypted stream types 0xDB, 0xCF and 0xC1 as H.264, AAC and AC-3 and marks the
-`ElementaryStream` `sample_aes`. The
-key and IV reach it either configured directly or, in the HLS chain, auto-wired:
-`HlsSrc` fetches the `#EXT-X-KEY` material and publishes it into a shared key
-handle the decryptor reads, forwarding the sample-encrypted segments undecrypted
-because the demuxer needs the clear framing.
+`ElementaryStream` `sample_aes`.
 
-`parse_launch` shares that handle in
-`hlssrc ! tsdemux ! sampleaesdecrypt ! h264parse`, and
-`tsdemux name=d d.video_0 ! sampleaesdecrypt ! ... d.audio_0 ! sampleaesdecrypt ! ...`
-decrypts both streams. A branch with no `sampleaesdecrypt` leaves `hlssrc` without
-the handle, and it then refuses the playlist. `decryption-key` and `decryption-iv`
-set the key for a file. The decryptor reads the key in force, which runs ahead of
-the samples still queued, so `hlssrc` refuses an MPEG-TS playlist whose encryption
-starts, stops or changes key or IV. An encrypted sample with no key fails the run.
-Shaka Packager's SAMPLE-AES MPEG-TS output plays back to the source pictures
-(`m2860_hls_ts_sample_aes`).
+The PMT in force where a PES starts decides whether its unit is encrypted
+(`EsUnit::sample_aes_at`), so the clear units of a clear lead pass unchanged. A PMT
+is read again when its CRC changes, as ffmpeg does, since a packager can keep the
+version number where the types change from clear to encrypted. An encrypted unit with
+no key fails the run, also in a build without the `sample-aes` feature.
+
+`decryption-key` and `decryption-iv` on `tsdemux` set the key for a file, and are used
+instead of a playlist's key. Behind `hlssrc` the key comes from the store it publishes
+each `#EXT-X-KEY` into, under the byte offset its segment starts at. `EsUnit::sample_aes_at`
+is the byte offset at which the unit's PES starts in the same stream, so a unit
+decrypts under the key of its own segment, however far ahead `hlssrc` has published.
+Both count from zero again after a `Flush`, which `hlssrc` sends when it seeks.
+`parse_launch` shares the store, and `with_sample_aes_key_handle` on both elements
+does it in code (`m2894_tsdemux_sample_aes`).
 
 `mpegtsmux encryption-key=<32 hex> encryption-iv=<32 hex>` (the `sample-aes`
-feature) writes the same format, sharing the `sampleaes` sample walk with the
-decryptor: the H.264, AAC and AC-3 samples are encrypted before PES packetisation,
+feature) writes the same format, sharing the `sampleaes` sample walk with
+`tsdemux`: the H.264, AAC and AC-3 samples are encrypted before PES packetisation,
 and the PMT lists each stream under its encrypted type with the
 `private_data_indicator_descriptor` (`zavc`, `aacd`, `ac3d`) and, for audio, an
 `apad` `registration_descriptor` holding the audio setup information (the

@@ -545,6 +545,7 @@ fn bcd_byte(byte: u8) -> Option<u8> {
 const MAX_EIT_SECTION_BYTES: usize = 4096;
 const MAX_PAT_PMT_SDT_SECTION_BYTES: usize = 1024;
 const PSI_SECTION_HEADER_LEN: usize = 3;
+const PSI_CRC_LEN: usize = 4;
 const PSI_STUFFING_BYTE: u8 = 0xFF;
 
 pub(crate) const PES_CLOCK_HZ: u32 = 90_000;
@@ -564,6 +565,8 @@ pub struct EsUnit {
     /// (`PTS_DTS_flags == '11'`); `None` when the PES was PTS-only. Extended
     /// past the 33-bit wrap like the PTS.
     pub dts_90khz: Option<u64>,
+    // the input byte offset at which an HLS SAMPLE-AES unit's PES starts, `None` for a clear unit
+    pub sample_aes_at: Option<u64>,
     /// The elementary stream bytes (for H.264/H.265, Annex-B).
     pub data: Vec<u8>,
 }
@@ -615,6 +618,7 @@ struct PendingPes {
     stream_type: u8,
     pts_90khz: Option<u64>,
     dts_90khz: Option<u64>,
+    sample_aes_at: Option<u64>,
     data: Vec<u8>,
     // muxers can stretch a PES header past the first TS packet with a long adaptation field
     header_read: bool,
@@ -657,7 +661,7 @@ struct TsProgram {
     pmt_pid: u16,
     streams: Vec<ElementaryStream>,
     // `None` until the first PMT parses
-    pmt_version: Option<u8>,
+    pmt_crc: Option<[u8; PSI_CRC_LEN]>,
     pcr_pid: Option<u16>,
 }
 
@@ -666,6 +670,12 @@ struct TsProgram {
 pub struct PcrSample {
     pub pcr_27mhz: u64,
     pub discontinuity: bool,
+}
+
+#[derive(Debug)]
+struct HeldPacket {
+    input_offset: u64,
+    bytes: [u8; TS_PACKET_LEN],
 }
 
 /// Incremental MPEG-TS demuxer: feed 188-byte packets, drain [`EsUnit`]s.
@@ -713,7 +723,9 @@ pub struct TsDemuxer {
     latest_pcr_90khz: Option<u64>,
     continuity: Vec<PidContinuity>,
     // replayed once the active program's PMT parses
-    packets_before_pmt: VecDeque<[u8; TS_PACKET_LEN]>,
+    packets_before_pmt: VecDeque<HeldPacket>,
+    // the input read so far, the bytes the packet splitter dropped included
+    input_bytes: u64,
     // reads only the tables and the PCR, for a reader that leaves the streams to tsdemux
     pcr_only: bool,
     pcr_samples: Vec<PcrSample>,
@@ -810,7 +822,7 @@ impl TsDemuxer {
         // spliced muxers often reuse the same PAT and PMT versions
         self.pat_version = None;
         for program in &mut self.programs {
-            program.pmt_version = None;
+            program.pmt_crc = None;
         }
     }
 
@@ -909,9 +921,19 @@ impl TsDemuxer {
     /// unless the packet starts the next one. Completed access units accumulate;
     /// drain them with [`take_units`](Self::take_units).
     pub fn push_packet(&mut self, pkt: &[u8]) {
-        let Some(pkt) = pkt.first_chunk::<TS_PACKET_LEN>() else {
-            return;
-        };
+        let input_offset = self.input_bytes;
+        self.skip_input(pkt.len());
+        if let Some(pkt) = pkt.first_chunk::<TS_PACKET_LEN>() {
+            self.read_packet(input_offset, pkt);
+        }
+    }
+
+    // counts input bytes that belong to no packet, so a unit's offset still matches the byte stream
+    fn skip_input(&mut self, bytes: usize) {
+        self.input_bytes = self.input_bytes.saturating_add(bytes as u64);
+    }
+
+    fn read_packet(&mut self, input_offset: u64, pkt: &[u8; TS_PACKET_LEN]) {
         if pkt[0] != SYNC_BYTE {
             return;
         }
@@ -941,7 +963,7 @@ impl TsDemuxer {
         }
         let stream_type = self.stream_type_of(pid);
         if table.is_none() && stream_type.is_none() {
-            self.hold_before_pmt(pid, pkt);
+            self.hold_before_pmt(pid, input_offset, pkt);
             return;
         }
         if afc & 0x01 == 0 {
@@ -973,7 +995,7 @@ impl TsDemuxer {
                 Some(PsiTable::Pat) => self.pat_version = None,
                 Some(PsiTable::Pmt(_)) => {
                     for program in self.programs.iter_mut().filter(|p| p.pmt_pid == pid) {
-                        program.pmt_version = None;
+                        program.pmt_crc = None;
                     }
                 }
                 _ => {}
@@ -996,22 +1018,25 @@ impl TsDemuxer {
             }
             if pmt_was_missing && !self.streams().is_empty() {
                 for held in core::mem::take(&mut self.packets_before_pmt) {
-                    self.push_packet(&held);
+                    self.read_packet(held.input_offset, &held.bytes);
                 }
             }
         } else if let Some(stream_type) = stream_type {
-            self.accumulate_pes(pid, stream_type, payload, pusi);
+            self.accumulate_pes(pid, stream_type, input_offset, payload, pusi);
         }
     }
 
-    fn hold_before_pmt(&mut self, pid: u16, pkt: &[u8; TS_PACKET_LEN]) {
+    fn hold_before_pmt(&mut self, pid: u16, input_offset: u64, pkt: &[u8; TS_PACKET_LEN]) {
         if pid == PID_NULL || !self.streams().is_empty() {
             return;
         }
         if self.packets_before_pmt.len() == MAX_PACKETS_BEFORE_PMT {
             self.packets_before_pmt.pop_front();
         }
-        self.packets_before_pmt.push_back(*pkt);
+        self.packets_before_pmt.push_back(HeldPacket {
+            input_offset,
+            bytes: *pkt,
+        });
     }
 
     fn check_continuity(
@@ -1087,6 +1112,7 @@ impl TsDemuxer {
             stream_type: STREAM_TYPE_SCTE35,
             pts_90khz: None,
             dts_90khz: None,
+            sample_aes_at: None,
             data: section,
         });
     }
@@ -1263,14 +1289,14 @@ impl TsDemuxer {
                     // a PMT on a new PID is read whatever its version
                     Some(known) => TsProgram {
                         pmt_pid: pid,
-                        pmt_version: None,
+                        pmt_crc: None,
                         ..known.clone()
                     },
                     None => TsProgram {
                         number: program_number,
                         pmt_pid: pid,
                         streams: Vec::new(),
-                        pmt_version: None,
+                        pmt_crc: None,
                         pcr_pid: None,
                     },
                 });
@@ -1471,9 +1497,9 @@ impl TsDemuxer {
         else {
             return;
         };
-        let known_version = self.programs[prog_idx].pmt_version;
+        let known_crc = self.programs[prog_idx].pmt_crc;
         // a repeat of the PMT in force carries nothing new, and a changed one must pass its CRC
-        let body = match known_version {
+        let body = match known_crc {
             None => Self::section_body(section),
             Some(_) => Self::checked_section_body(section),
         };
@@ -1484,11 +1510,14 @@ impl TsDemuxer {
             return;
         }
         // current_next_indicator 0 marks a version not yet in force
-        if known_version.is_some() && body[5] & 0x01 == 0 {
+        if known_crc.is_some() && body[5] & 0x01 == 0 {
             return;
         }
-        let version = (body[5] >> 1) & 0x1F;
-        if known_version == Some(version) {
+        // HLS packagers can keep the version where a clear lead ends and the types change to encrypted ones
+        let crc = *section[body.len()..]
+            .first_chunk()
+            .expect("the section body ends ahead of its CRC");
+        if known_crc == Some(crc) {
             return;
         }
         let program_info_length = (((body[10] & 0x0F) as usize) << 8) | body[11] as usize;
@@ -1497,7 +1526,7 @@ impl TsDemuxer {
         if i.saturating_add(5) > body.len() {
             return;
         }
-        self.programs[prog_idx].pmt_version = Some(version);
+        self.programs[prog_idx].pmt_crc = Some(crc);
         self.programs[prog_idx].pcr_pid = Some((((body[8] & 0x1F) as u16) << 8) | body[9] as u16);
         while i + 5 <= body.len() {
             let sample_aes = SAMPLE_AES_CARRIAGES
@@ -1558,7 +1587,14 @@ impl TsDemuxer {
         }
     }
 
-    fn accumulate_pes(&mut self, pid: u16, stream_type: u8, payload: &[u8], pusi: bool) {
+    fn accumulate_pes(
+        &mut self,
+        pid: u16,
+        stream_type: u8,
+        input_offset: u64,
+        payload: &[u8],
+        pusi: bool,
+    ) {
         if pusi {
             // A new PES starts: finalize the previous one for this PID.
             if let Some(idx) = self.pending.iter().position(|p| p.pid == pid) {
@@ -1566,11 +1602,16 @@ impl TsDemuxer {
                 let prev = self.pending.swap_remove(idx);
                 Self::finish(&mut self.completed, prev);
             }
+            let sample_aes = self
+                .streams()
+                .iter()
+                .any(|stream| stream.pid == pid && stream.sample_aes);
             self.pending.push(PendingPes {
                 pid,
                 stream_type,
                 pts_90khz: None,
                 dts_90khz: None,
+                sample_aes_at: sample_aes.then_some(input_offset),
                 data: payload.to_vec(),
                 header_read: false,
             });
@@ -1655,6 +1696,7 @@ impl TsDemuxer {
             stream_type: p.stream_type,
             pts_90khz: p.pts_90khz,
             dts_90khz: p.dts_90khz,
+            sample_aes_at: p.sample_aes_at,
             data: p.data,
         });
     }
@@ -1778,6 +1820,7 @@ impl TsPacketSplitter {
 
     fn split(&mut self, demuxer: &mut TsDemuxer, end_of_stream: bool) {
         let mut start = 0;
+        let mut read = 0;
         loop {
             let Some(skipped) = self.buffer[start..].iter().position(|&b| b == SYNC_BYTE) else {
                 start = self.buffer.len();
@@ -1822,9 +1865,12 @@ impl TsPacketSplitter {
             if packet_start.len() < stride && !end_of_stream {
                 break;
             }
+            demuxer.skip_input(start - read);
             demuxer.push_packet(&packet_start[..TS_PACKET_LEN]);
+            read = start + TS_PACKET_LEN;
             start += stride.min(packet_start.len());
         }
+        demuxer.skip_input(start - read);
         self.buffer.drain(..start);
     }
 }
@@ -3962,7 +4008,9 @@ pub(crate) mod tests {
         }
         assert_eq!(d.packets_before_pmt.len(), MAX_PACKETS_BEFORE_PMT);
         assert_eq!(
-            d.packets_before_pmt.front().map(|held| held.as_slice()),
+            d.packets_before_pmt
+                .front()
+                .map(|held| held.bytes.as_slice()),
             Some(packets[1].as_slice()),
             "the oldest packet is dropped"
         );
@@ -4197,10 +4245,10 @@ pub(crate) mod tests {
         // continuation that would exceed the cap drops the pending PES rather
         // than growing its buffer without limit.
         let mut d = TsDemuxer::new();
-        d.accumulate_pes(0x0100, STREAM_TYPE_H264, &[0u8; 8], true); // open a PES
+        d.accumulate_pes(0x0100, STREAM_TYPE_H264, 0, &[0u8; 8], true); // open a PES
         assert_eq!(d.pending.len(), 1, "the PES is open");
         let huge = alloc::vec![0u8; MAX_PES_BYTES + 1];
-        d.accumulate_pes(0x0100, STREAM_TYPE_H264, &huge, false);
+        d.accumulate_pes(0x0100, STREAM_TYPE_H264, 0, &huge, false);
         assert!(
             d.pending.is_empty(),
             "the oversized PES is dropped, not buffered"
@@ -5945,6 +5993,70 @@ pub(crate) mod tests {
         )));
         let new_stream = d.streams().iter().find(|es| es.pid == new_es_pid);
         assert_eq!(new_stream.map(|es| es.stream_type), Some(STREAM_TYPE_H265));
+    }
+
+    #[test]
+    fn a_unit_is_encrypted_when_the_pmt_ahead_of_its_pes_says_so() {
+        const PMT_PID: u16 = 0x1000;
+        const ES_PID: u16 = 0x0100;
+        // a stream joined mid-packet and an M2TS timestamp prefix, which belong to no packet
+        const JOINED_TAIL: [u8; 100] = [0; 100];
+        const TIMESTAMP_PREFIX: [u8; M2TS_TIMESTAMP_PREFIX_LEN] = [0; M2TS_TIMESTAMP_PREFIX_LEN];
+        let pmt = |stream_type| {
+            let mut packet = Vec::new();
+            super::psi_packet(
+                PMT_PID,
+                0x02,
+                &pmt_body(ES_PID, stream_type),
+                0,
+                &mut packet,
+            );
+            packet[3] = (packet[3] & 0xF0) | next_continuity_counter(PMT_PID);
+            packet
+        };
+        let unit = || ts_packet(ES_PID, true, &pes(Some(0), &[0, 0, 0, 1, 0x65]));
+        let mut input = JOINED_TAIL.to_vec();
+        let mut pes_offsets = Vec::new();
+        for packet in [
+            psi_packet(PID_PAT, 0x00, &pat_body(1, PMT_PID)),
+            unit(), // held until the PMT parses
+            pmt(STREAM_TYPE_SAMPLE_AES_H264),
+            unit(),
+            pmt(STREAM_TYPE_H264),
+            unit(),
+            pmt(STREAM_TYPE_SAMPLE_AES_H264),
+            unit(),
+        ] {
+            input.extend_from_slice(&TIMESTAMP_PREFIX);
+            if u16::from_be_bytes([packet[1] & 0x1F, packet[2]]) == ES_PID {
+                pes_offsets.push(input.len() as u64);
+            }
+            input.extend_from_slice(&packet);
+        }
+        for chunk_bytes in [1, 1000, input.len()] {
+            let mut demuxer = TsDemuxer::new();
+            let mut splitter = TsPacketSplitter::new();
+            for chunk in input.chunks(chunk_bytes) {
+                splitter.push(chunk, &mut demuxer);
+            }
+            splitter.finish(&mut demuxer);
+            demuxer.flush();
+            let encrypted_at: Vec<Option<u64>> = demuxer
+                .take_units()
+                .iter()
+                .map(|unit| unit.sample_aes_at)
+                .collect();
+            assert_eq!(
+                encrypted_at,
+                [
+                    Some(pes_offsets[0]),
+                    Some(pes_offsets[1]),
+                    None,
+                    Some(pes_offsets[3])
+                ],
+                "in chunks of {chunk_bytes}"
+            );
+        }
     }
 
     #[test]

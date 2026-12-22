@@ -21,9 +21,9 @@
 //! decrypted with the explicit `IV` or, absent one, the segment media-sequence
 //! number as a 128-bit big-endian IV. For `METHOD=SAMPLE-AES` (per-sample, not
 //! whole-segment) the fetched key/IV is published to a shared key store
-//! ([`with_sample_aes_key_handle`](HlsSrc::with_sample_aes_key_handle)) for a
-//! downstream [`SampleAesDecrypt`](crate::sampleaesdecrypt) (TS) or fMP4 demuxer
-//! (CENC), and the bytes are forwarded undecrypted. `parse_launch` shares that
+//! ([`with_sample_aes_key_handle`](HlsSrc::with_sample_aes_key_handle)) for the
+//! demuxer downstream, [`TsDemux`](crate::tsdemux) or an fMP4 one, and the bytes
+//! are forwarded undecrypted. `parse_launch` shares that
 //! store by itself. Without one, or when every key is for a DRM system, an fMP4
 //! segment is forwarded for a demuxer that has its own key, since the init
 //! segment says it is encrypted, and an MPEG-TS playlist is rejected. The init
@@ -78,6 +78,7 @@ use g2g_core::{
 
 use crate::abr::BandwidthEstimator;
 use crate::adaptiveseek::{unless_seek, FinishedOrSeek, LiveWindow};
+use crate::cenc::{new_key_handle, CencKeyHandle, ContentKey};
 use crate::fetch::{
     byte_frame, get_bytes, get_bytes_retrying, get_range_bytes_retrying, get_text, get_text_query,
     get_text_retrying, is_origin_failure, resolve_url, FetchRetry, MAX_MANIFEST_BYTES,
@@ -90,7 +91,6 @@ use crate::hls::{
 };
 use crate::httperror::http_err;
 use crate::httpsrc::{cookie_jar, validate_cookies, COOKIES_PROPERTY};
-use crate::sampleaesdecrypt::{new_key_handle, SampleAesKey, SampleAesKeyHandle};
 
 /// One decodable stream a master playlist's variant exposes, the unit the
 /// `playbin uri=hls://...` fan-out builds a branch from. The HLS analog of
@@ -286,9 +286,9 @@ pub struct HlsSrc {
     /// reuses the negotiation fetch instead of resolving the same URL again.
     probed: Option<(MediaPlaylist, String)>,
     /// SAMPLE-AES key sink: when set, a `METHOD=SAMPLE-AES` segment publishes its
-    /// fetched key/IV here (for a downstream `SampleAesDecrypt`) and the bytes are
+    /// fetched key/IV here (for the demuxer downstream) and the bytes are
     /// forwarded undecrypted. Without it a SAMPLE-AES MPEG-TS playlist is rejected.
-    sample_aes_key: Option<SampleAesKeyHandle>,
+    sample_aes_key: Option<CencKeyHandle>,
     /// Optional time-seek channel. Unlike `FileSrc` (BYTES format), an
     /// adaptive source resolves a TIME seek to the media segment containing the
     /// target by walking the playlist's `#EXTINF` durations: it emits `Flush`,
@@ -444,10 +444,10 @@ impl HlsSrc {
         self
     }
 
-    /// Share a SAMPLE-AES key handle with a downstream `SampleAesDecrypt`: HlsSrc
-    /// fetches the `#EXT-X-KEY` key/IV and publishes it here, the decryptor reads
+    /// Share a SAMPLE-AES key handle with the demuxer downstream: HlsSrc
+    /// fetches the `#EXT-X-KEY` key/IV and publishes it here, the demuxer reads
     /// it. The auto-wiring path for sample-encrypted streams.
-    pub fn with_sample_aes_key_handle(mut self, handle: SampleAesKeyHandle) -> Self {
+    pub fn with_sample_aes_key_handle(mut self, handle: CencKeyHandle) -> Self {
         self.sample_aes_key = Some(handle);
         self
     }
@@ -872,7 +872,7 @@ fn admit_seek(
 #[derive(Debug)]
 enum SampleKeyChange {
     None,
-    To(SampleAesKey),
+    To(ContentKey),
     // encrypted under a key HlsSrc has no way to fetch
     Missing,
 }
@@ -1166,7 +1166,7 @@ impl SourceLoop for HlsSrc {
             // cues out of the fragments that follow.
             let mut init_tracks: Option<Vec<TrackHeader>> = None;
             let mut init_is_protected = false;
-            let mut previous_ts_sample_key: Option<Option<SampleAesKey>> = None;
+            let mut previous_ts_sample_key: Option<Option<ContentKey>> = None;
             let mut segment_timestamps = if text_mode {
                 SegmentTimestamps::Text
             } else if media.first_init_segment().is_some() {
@@ -1491,11 +1491,10 @@ impl SourceLoop for HlsSrc {
                                                             .expect("key handle poisoned")
                                                             .insert_kid(kid, key_bytes);
                                                     }
-                                                    sample_key =
-                                                        SampleKeyChange::To(SampleAesKey {
-                                                            key: key_bytes,
-                                                            iv,
-                                                        });
+                                                    sample_key = SampleKeyChange::To(ContentKey {
+                                                        key: key_bytes,
+                                                        iv,
+                                                    });
                                                 }
                                                 Err(error) if demuxer_refuses_without_key => {
                                                     g2g_warn!(
@@ -1527,7 +1526,6 @@ impl SourceLoop for HlsSrc {
                                 SampleKeyChange::To(key) if segment.map.is_none() => Some(*key),
                                 _ => None,
                             };
-                            // SampleAesDecrypt reads the key in force, which runs ahead of the samples it decrypts
                             let ts_key_changed = previous_ts_sample_key
                                 .replace(ts_sample_key)
                                 .is_some_and(|previous| previous != ts_sample_key);

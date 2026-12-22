@@ -4,11 +4,11 @@
 
 use alloc::vec::Vec;
 
-#[cfg(any(feature = "hls", test))]
-use aes::cipher::BlockDecryptMut;
-use aes::cipher::{block_padding::NoPadding, BlockEncryptMut, KeyIvInit};
+use aes::cipher::{block_padding::NoPadding, BlockDecryptMut, BlockEncryptMut, KeyIvInit};
 
-use g2g_core::{AudioFormat, Caps, VideoCodec};
+#[cfg(feature = "hls")]
+use g2g_core::runtime::ContentKeyStore;
+use g2g_core::{AudioFormat, Caps, PropError, PropKind, PropValue, PropertySpec, VideoCodec};
 
 use crate::annexb::{add_emulation_prevention, next_start_code, strip_emulation_prevention};
 
@@ -37,6 +37,84 @@ pub(crate) fn sample_aes_codec(caps: &Caps) -> Option<SampleAesCodec> {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct SampleAesKeys {
+    decryption_key: Option<[u8; 16]>,
+    decryption_iv: Option<[u8; 16]>,
+    // the keys the source in the same pipeline fetches
+    #[cfg(feature = "hls")]
+    from_source: Option<ContentKeyStore>,
+}
+
+impl core::fmt::Debug for SampleAesKeys {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SampleAesKeys")
+            .field("has_decryption_key", &self.decryption_key.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl SampleAesKeys {
+    pub(crate) const KEY_SPEC: PropertySpec = PropertySpec::new(
+        "decryption-key",
+        PropKind::Str,
+        "HLS SAMPLE-AES content key, 32 hex digits, in place of the key hlssrc fetches",
+    );
+    pub(crate) const IV_SPEC: PropertySpec = PropertySpec::new(
+        "decryption-iv",
+        PropKind::Str,
+        "IV that goes with decryption-key, 32 hex digits, as mpegtsmux encryption-iv takes it",
+    );
+
+    #[cfg(feature = "hls")]
+    pub(crate) fn content_key_slot(&mut self) -> &mut Option<ContentKeyStore> {
+        &mut self.from_source
+    }
+
+    pub(crate) fn set_property(&mut self, name: &str, value: &PropValue) -> Result<(), PropError> {
+        let setting = match name {
+            "decryption-key" => &mut self.decryption_key,
+            "decryption-iv" => &mut self.decryption_iv,
+            _ => return Err(PropError::Unknown),
+        };
+        *setting = Some(crate::textencoding::hex_bytes(value)?);
+        Ok(())
+    }
+
+    pub(crate) fn has_key_without_iv_or_iv_without_key(&self) -> bool {
+        self.decryption_key.is_some() != self.decryption_iv.is_some()
+    }
+
+    // `None` without a key for the unit whose PES starts at `input_offset`
+    pub(crate) fn decrypt(
+        &self,
+        codec: SampleAesCodec,
+        access_unit: &[u8],
+        input_offset: u64,
+    ) -> Option<Vec<u8>> {
+        let (key, iv) = self
+            .decryption_key
+            .zip(self.decryption_iv)
+            .or_else(|| self.source_key_at(input_offset))?;
+        Some(decrypt_access_unit(codec, access_unit, &key, &iv))
+    }
+
+    #[cfg(feature = "hls")]
+    fn source_key_at(&self, input_offset: u64) -> Option<([u8; 16], [u8; 16])> {
+        let keys = crate::cenc::source_key_handle(self.from_source.clone()?);
+        let key = keys
+            .lock()
+            .expect("key handle poisoned")
+            .key_at(input_offset)?;
+        Some((key.key, key.iv))
+    }
+
+    #[cfg(not(feature = "hls"))]
+    fn source_key_at(&self, _input_offset: u64) -> Option<([u8; 16], [u8; 16])> {
+        None
+    }
+}
+
 type BlockCipher = fn(&mut [u8], &[u8; 16], &[u8; 16]);
 
 fn cbc_encrypt_blocks(buf: &mut [u8], key: &[u8; 16], iv: &[u8; 16]) {
@@ -46,7 +124,6 @@ fn cbc_encrypt_blocks(buf: &mut [u8], key: &[u8; 16], iv: &[u8; 16]) {
         .expect("SAMPLE-AES region is block-aligned");
 }
 
-#[cfg(any(feature = "hls", test))]
 fn cbc_decrypt_blocks(buf: &mut [u8], key: &[u8; 16], iv: &[u8; 16]) {
     cbc::Decryptor::<aes::Aes128>::new(key.into(), iv.into())
         .decrypt_padded_mut::<NoPadding>(buf)
@@ -62,8 +139,7 @@ pub(crate) fn encrypt_access_unit(
     cipher_access_unit(codec, access_unit, key, iv, cbc_encrypt_blocks)
 }
 
-#[cfg(any(feature = "hls", test))]
-pub(crate) fn decrypt_access_unit(
+fn decrypt_access_unit(
     codec: SampleAesCodec,
     access_unit: &[u8],
     key: &[u8; 16],

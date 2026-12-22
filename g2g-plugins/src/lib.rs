@@ -1903,10 +1903,7 @@ mod segprebuf;
 pub mod hls;
 #[cfg(feature = "hls")]
 pub mod hlssrc;
-// HLS SAMPLE-AES per-sample decryptor (runs after the demuxer).
-#[cfg(feature = "hls")]
-pub mod sampleaesdecrypt;
-// HLS SAMPLE-AES sample encryption, shared by tsmux and sampleaesdecrypt.
+// HLS SAMPLE-AES sample encryption, shared by tsmux and tsdemux.
 #[cfg(feature = "sample-aes")]
 mod sampleaes;
 

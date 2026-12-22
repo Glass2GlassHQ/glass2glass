@@ -278,8 +278,7 @@ libraries installed.
   role, beside the environment variables.
 - `mpegtsmux` SAMPLE-AES for E-AC-3, once `mpegtsmux` carries E-AC-3.
 - SAMPLE-AES MPEG-TS whose encryption, key or IV changes mid-playlist (a clear
-  lead, key rotation, an IV taken from the media sequence): decrypt in `tsdemux`,
-  which reads each stream's encrypted PMT type and the byte offset a key starts at.
+  lead, key rotation, an IV taken from the media sequence): `hlssrc` refuses it.
 - SAMPLE-AES MPEG-TS through `decodebin`, `uridecodebin` and `playbin`.
 - `dashsrc` ClearKey licenses under in-band key rotation: request the key ids of
   each segment's `pssh` or `seig` boxes, since the MPD has no `cenc:default_KID`.

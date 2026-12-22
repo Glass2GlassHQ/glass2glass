@@ -139,7 +139,7 @@ g2g-launch 'filesrc location=clip.mp4 ! qtdemux name=d
   ! filesink location=clip-cbcs.mp4'
 ```
 
-For HLS SAMPLE-AES over MPEG-TS, build with the `sample-aes` feature and give `mpegtsmux` the key and IV. Pass `hlssink` the same IV, since the IV goes in the playlist and not in the segments.
+For HLS SAMPLE-AES over MPEG-TS, build with the `sample-aes` feature and give `mpegtsmux` the key and IV. Pass `hlssink` the same IV, since the IV goes in the playlist and not in the segments. `hlssrc ! tsdemux` plays the result with the playlist's key, and `tsdemux decryption-key=<key> decryption-iv=<iv>` decrypts a file.
 
 ```sh
 g2g-launch 'filesrc location=clip.mp4 ! qtdemux name=d

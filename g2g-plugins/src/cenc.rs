@@ -150,7 +150,7 @@ impl core::fmt::Debug for CencKeyStore {
 const MAX_TIMELINE: usize = 256;
 
 /// A 16-byte AES content key plus the IV that goes with it (the HLS `#EXT-X-KEY`
-/// pair). The IV matters for the TS SAMPLE-AES decryptor; the fMP4 CENC path
+/// pair). `tsdemux` reads the IV to decrypt SAMPLE-AES; the fMP4 CENC path
 /// takes its IV from the sample aux info or the `tenc` constant IV instead.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct ContentKey {
@@ -204,17 +204,13 @@ impl CencKeyStore {
     }
 
     /// The key governing stream byte `offset`: the last entry published at or
-    /// before it.
+    /// before it, or the current key when none was.
     pub fn key_at(&self, offset: u64) -> Option<ContentKey> {
-        self.timeline_entry(offset).flatten()
-    }
-
-    fn timeline_entry(&self, offset: u64) -> Option<Option<ContentKey>> {
         self.timeline
             .iter()
             .rev()
             .find(|(at, _)| *at <= offset)
-            .map(|(_, k)| *k)
+            .map_or(self.current, |(_, key)| *key)
     }
 
     /// Drop the rotation timeline at a flush: the byte coordinate restarts at
@@ -248,9 +244,7 @@ impl CencKeyStore {
         if let Some((_, key)) = self.by_kid.iter().find(|(k, _)| k == kid) {
             return Some(*key);
         }
-        self.timeline_entry(offset)
-            .unwrap_or(self.current)
-            .map(|k: ContentKey| k.key)
+        self.key_at(offset).map(|content| content.key)
     }
 }
 

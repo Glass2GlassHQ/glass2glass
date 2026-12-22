@@ -13,15 +13,15 @@ use std::path::Path;
 
 use g2g_core::frame::PipelinePacket;
 use g2g_core::{AsyncElement, ByteStreamEncoding, PropValue};
+use g2g_plugins::cenc::{new_key_handle, ContentKey};
 use g2g_plugins::hls::{parse, KeyMethod, Playlist, SegmentKey};
 use g2g_plugins::hlssink::HlsSink;
-use g2g_plugins::sampleaesdecrypt::{new_key_handle, SampleAesDecrypt, SampleAesKey};
 use g2g_plugins::textencoding::hex_encode;
+use g2g_plugins::tsdemux::{TsDemux, TsStream};
 
-use hls_mux_fixture::{bytestream, frame, h264_caps, NullSink};
+use hls_mux_fixture::{bytestream, frame, NullSink};
 use sample_aes_fixture::{
-    aac_caps, assert_streams_encrypted, decrypt, demux, encrypting_mux, unit_bytes, CLEAR_TS, IV,
-    KEY,
+    assert_streams_encrypted, demux, encrypting_mux, tsdemux, unit_bytes, CLEAR_TS, IV, KEY,
 };
 
 const KEY_FILE: &str = "key.bin";
@@ -76,7 +76,7 @@ async fn segments_decrypt_with_the_key_and_iv_the_playlist_names() {
 
     // a player takes the IV from the playlist and the key from the key URI
     let handle = new_key_handle();
-    handle.lock().unwrap().set_current(SampleAesKey {
+    handle.lock().unwrap().set_current(ContentKey {
         key: KEY,
         iv: playlist.segments[0].keys[0].iv.unwrap(),
     });
@@ -85,22 +85,15 @@ async fn segments_decrypt_with_the_key_and_iv_the_playlist_names() {
         .iter()
         .flat_map(|segment| std::fs::read(dir.join(&segment.uri)).unwrap())
         .collect();
-    let encrypted = demux(&segments);
-    assert_streams_encrypted(&encrypted.streams);
-    let video = decrypt(
-        SampleAesDecrypt::from_key_handle(handle.clone()),
-        &h264_caps(),
-        &encrypted.video,
-    )
-    .await;
-    let audio = decrypt(
-        SampleAesDecrypt::from_key_handle(handle),
-        &aac_caps(),
-        &encrypted.audio,
-    )
-    .await;
-    assert_eq!(video, unit_bytes(&clear.video));
-    assert_eq!(audio, unit_bytes(&clear.audio));
+    assert_streams_encrypted(&demux(&segments).streams);
+    for (stream, units) in [
+        (TsStream::H264, &clear.video),
+        (TsStream::Aac, &clear.audio),
+    ] {
+        let demuxer = TsDemux::new().with_sample_aes_key_handle(handle.clone());
+        let decrypted = tsdemux(demuxer, stream, &segments).await.unwrap();
+        assert_eq!(decrypted, unit_bytes(units));
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 

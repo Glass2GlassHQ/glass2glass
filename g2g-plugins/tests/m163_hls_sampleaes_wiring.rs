@@ -4,10 +4,10 @@
 
 //! M163 HLS SAMPLE-AES key auto-wiring. A `METHOD=SAMPLE-AES` playlist makes
 //! `HlsSrc` fetch the `#EXT-X-KEY` key, publish it (with the resolved IV) into a
-//! shared handle for a downstream `SampleAesDecrypt`, and forward the segment
-//! bytes *undecrypted* (sample encryption is handled after the demuxer). Without
-//! a handle the playlist is rejected. The decrypt half is covered by the
-//! `sampleaesdecrypt` unit tests; this proves the publish + passthrough path.
+//! shared handle for the demuxer downstream, and forward the segment bytes
+//! *undecrypted* (the demuxer decrypts the samples). Without a handle the playlist
+//! is rejected. The decrypt half is covered by `m2894_tsdemux_sample_aes`, this
+//! proves the publish + passthrough path.
 
 #![cfg(feature = "hls")]
 
@@ -17,8 +17,8 @@ use std::thread;
 
 use g2g_core::runtime::SourceLoop;
 use g2g_core::{ByteStreamEncoding, Caps, G2gError, OutputSink, PipelinePacket, PushOutcome};
+use g2g_plugins::cenc::{new_key_handle, ContentKey};
 use g2g_plugins::hlssrc::HlsSrc;
-use g2g_plugins::sampleaesdecrypt::{new_key_handle, SampleAesKey};
 
 const KEY: [u8; 16] = *b"0123456789abcdef";
 const IV: [u8; 16] = [0x22; 16];
@@ -123,8 +123,8 @@ async fn publishes_key_and_forwards_sample_aes_segment_undecrypted() {
     );
     assert_eq!(
         handle.lock().unwrap().current(),
-        Some(SampleAesKey { key: KEY, iv: IV }),
-        "HlsSrc published the fetched key and explicit IV for the downstream decryptor",
+        Some(ContentKey { key: KEY, iv: IV }),
+        "HlsSrc published the fetched key and explicit IV for the downstream demuxer",
     );
 }
 

@@ -10,13 +10,12 @@ mod hls_mux_fixture;
 mod sample_aes_fixture;
 
 use g2g_core::{MultiInputElement, PropError, PropValue};
-use g2g_plugins::sampleaesdecrypt::SampleAesDecrypt;
+use g2g_plugins::tsdemux::TsStream;
 use g2g_plugins::tsmuxn::TsMux;
 
 use hls_mux_fixture::h264_caps;
 use sample_aes_fixture::{
-    aac_caps, assert_streams_encrypted, decrypt, demux, encrypting_mux, unit_bytes, CLEAR_TS, IV,
-    KEY,
+    assert_streams_encrypted, demux, encrypting_mux, keyed_demux, tsdemux, unit_bytes, CLEAR_TS,
 };
 
 // Apple's audio_setup_information for the fixture's AAC: 'zaac', priming 0,
@@ -50,18 +49,10 @@ async fn encrypted_samples_decrypt_back_to_the_clear_stream() {
     assert_ne!(unit_bytes(&encrypted.video), unit_bytes(&clear.video));
     assert_ne!(unit_bytes(&encrypted.audio), unit_bytes(&clear.audio));
 
-    let video = decrypt(
-        SampleAesDecrypt::new(KEY, IV),
-        &h264_caps(),
-        &encrypted.video,
-    )
-    .await;
-    let audio = decrypt(
-        SampleAesDecrypt::new(KEY, IV),
-        &aac_caps(),
-        &encrypted.audio,
-    )
-    .await;
+    let video = tsdemux(keyed_demux(), TsStream::H264, &muxed)
+        .await
+        .unwrap();
+    let audio = tsdemux(keyed_demux(), TsStream::Aac, &muxed).await.unwrap();
     assert_eq!(
         video,
         unit_bytes(&clear.video),

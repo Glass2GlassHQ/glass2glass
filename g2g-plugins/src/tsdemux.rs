@@ -56,6 +56,8 @@ use crate::mpegts::{
     TAG_KEY_SCHEDULE_EVENT_TEXT, TAG_KEY_SERVICE_PROVIDER,
 };
 use crate::oneport::OnePortElement;
+#[cfg(feature = "sample-aes")]
+use crate::sampleaes::{SampleAesCodec, SampleAesKeys};
 use crate::typefind::{elementary_video_caps, sized_by_sps};
 use crate::video_pts_synth::LeadingUnits;
 
@@ -412,6 +414,12 @@ impl TsDemux {
         self.map(|demux| demux.with_program_number(n))
     }
 
+    /// See [`TsDemuxN::with_sample_aes_key_handle`].
+    #[cfg(feature = "hls")]
+    pub fn with_sample_aes_key_handle(self, handle: crate::cenc::CencKeyHandle) -> Self {
+        self.map(|demux| demux.with_sample_aes_key_handle(handle))
+    }
+
     /// Attach the pipeline bus so the program's `StreamCollection` is
     /// announced once the PMT is parsed, and its SDT service text / per-stream
     /// languages post as tags, the MPEG-TS sibling of
@@ -656,10 +664,20 @@ static ONE_PORT_PROPS: &[PropertySpec] = &[
         PropKind::Uint,
         "PID of the elementary stream to emit among those carrying `stream` (0 = the first of them)",
     ),
+    #[cfg(feature = "sample-aes")]
+    SampleAesKeys::KEY_SPEC,
+    #[cfg(feature = "sample-aes")]
+    SampleAesKeys::IV_SPEC,
 ];
 
 /// `TsDemuxN`'s settable properties with several ports.
-static MULTI_PORT_PROPS: &[PropertySpec] = &[PROGRAM_NUMBER_PROP];
+static MULTI_PORT_PROPS: &[PropertySpec] = &[
+    PROGRAM_NUMBER_PROP,
+    #[cfg(feature = "sample-aes")]
+    SampleAesKeys::KEY_SPEC,
+    #[cfg(feature = "sample-aes")]
+    SampleAesKeys::IV_SPEC,
+];
 
 /// Map the `program-number` property (`-1` = first program) to the demuxer's
 /// selection.
@@ -1017,6 +1035,8 @@ pub struct TsDemuxN {
     // gst's tsdemux holds units until the program shows a timestamp
     unstamped_ahead_of_first_stamp: LeadingUnits<EsUnit>,
     tail: TailRead,
+    #[cfg(feature = "sample-aes")]
+    sample_aes_keys: SampleAesKeys,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1128,6 +1148,8 @@ impl TsDemuxN {
             last_stamp: None,
             unstamped_ahead_of_first_stamp: LeadingUnits::default(),
             tail: TailRead::default(),
+            #[cfg(feature = "sample-aes")]
+            sample_aes_keys: SampleAesKeys::default(),
             bus: None,
             collection_posted: false,
             tags: TagPoster::default(),
@@ -1161,6 +1183,14 @@ impl TsDemuxN {
     /// post as tags.
     pub fn with_bus(mut self, bus: BusHandle) -> Self {
         self.bus = Some(bus);
+        self
+    }
+
+    /// Decrypt HLS SAMPLE-AES streams with the keys
+    /// [`HlsSrc`](crate::hlssrc::HlsSrc) publishes into `handle`.
+    #[cfg(feature = "hls")]
+    pub fn with_sample_aes_key_handle(mut self, handle: crate::cenc::CencKeyHandle) -> Self {
+        *self.sample_aes_keys.content_key_slot() = Some(handle);
         self
     }
 
@@ -1380,14 +1410,47 @@ impl TsDemuxN {
         Ok(())
     }
 
+    #[cfg(feature = "sample-aes")]
+    fn decrypt(&self, unit: &EsUnit, input_offset: u64) -> Result<Vec<u8>, G2gError> {
+        let codec = match unit.stream_type {
+            STREAM_TYPE_H264 => SampleAesCodec::H264,
+            STREAM_TYPE_AAC => SampleAesCodec::Aac,
+            STREAM_TYPE_AC3 => SampleAesCodec::Ac3,
+            other => unreachable!("stream type {other:#x} has no SAMPLE-AES form"),
+        };
+        self.sample_aes_keys
+            .decrypt(codec, &unit.data, input_offset)
+            .ok_or_else(|| {
+                g2g_error!(
+                    Target::category(LOG_CATEGORY),
+                    "no content key for the SAMPLE-AES stream on pid {}",
+                    unit.pid
+                );
+                G2gError::CapsMismatch
+            })
+    }
+
+    #[cfg(not(feature = "sample-aes"))]
+    fn decrypt(&self, unit: &EsUnit, _input_offset: u64) -> Result<Vec<u8>, G2gError> {
+        g2g_error!(
+            Target::category(LOG_CATEGORY),
+            "pid {} is a SAMPLE-AES stream, which a build without the sample-aes feature cannot decrypt",
+            unit.pid
+        );
+        Err(G2gError::CapsMismatch)
+    }
+
     async fn route_unit(
         &mut self,
-        u: EsUnit,
+        mut u: EsUnit,
         out: &mut dyn MultiOutputSink,
     ) -> Result<(), G2gError> {
         let Some(port) = self.port_for_pid(u.pid)? else {
             return Ok(()); // a stream no selected port carries
         };
+        if let Some(input_offset) = u.sample_aes_at {
+            u.data = self.decrypt(&u, input_offset)?;
+        }
         let stream = self.ports[port];
         // MPEG-2 tune-in: nothing before the first sequence header can be
         // sized, let alone decoded.
@@ -1728,6 +1791,14 @@ impl MultiOutputElement for TsDemuxN {
     }
 
     fn configure_pipeline(&mut self, absolute_caps: &Caps) -> Result<ConfigureOutcome, G2gError> {
+        #[cfg(feature = "sample-aes")]
+        if self.sample_aes_keys.has_key_without_iv_or_iv_without_key() {
+            g2g_error!(
+                Target::category(LOG_CATEGORY),
+                "decryption-key and decryption-iv go together"
+            );
+            return Err(G2gError::CapsMismatch);
+        }
         absolute_caps
             .intersect(&input_caps())
             .map(|_| ConfigureOutcome::Accepted)
@@ -1864,6 +1935,11 @@ impl MultiOutputElement for TsDemuxN {
         })
     }
 
+    #[cfg(feature = "hls")]
+    fn content_key_slot(&mut self) -> Option<&mut Option<g2g_core::runtime::ContentKeyStore>> {
+        Some(self.sample_aes_keys.content_key_slot())
+    }
+
     fn seek_route(&self) -> Option<ElementSeekRoute> {
         Some(ElementSeekRoute::UpstreamBytes)
     }
@@ -1896,6 +1972,8 @@ impl MultiOutputElement for TsDemuxN {
     fn set_property(&mut self, name: &str, value: PropValue) -> Result<(), PropError> {
         let one_port = self.ports.len() == 1;
         match name {
+            #[cfg(feature = "sample-aes")]
+            "decryption-key" | "decryption-iv" => self.sample_aes_keys.set_property(name, &value),
             "program-number" => {
                 let n = program_number_from_int(value.as_int().ok_or(PropError::Type)?)?;
                 self.program_number = n;
@@ -2632,6 +2710,40 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(sink.pts_ns, session_pts_ns(FIRST_SESSION_TICKS, 2));
+    }
+
+    fn encrypted_h264_units() -> PipelinePacket {
+        const PES_LEN: usize = 100;
+        let mut unit = H264_AU.to_vec();
+        unit.resize(PES_LEN, 0xAB);
+        two_units(
+            pmt2(
+                TRACK_PID,
+                crate::mpegts::STREAM_TYPE_SAMPLE_AES_H264,
+                TRACK_PID + 1,
+                STREAM_TYPE_AAC,
+            ),
+            TRACK_PID,
+            0xE0,
+            [&unit, &unit],
+        )
+    }
+
+    #[tokio::test]
+    async fn an_encrypted_unit_without_a_key_fails_the_run() {
+        let mut video = TsDemuxN::new(Vec::from([TsStream::H264]));
+        assert!(
+            run_ports(&mut video, [encrypted_h264_units(), PipelinePacket::Eos])
+                .await
+                .is_err()
+        );
+        // the clear stream beside it still plays
+        let mut audio = TsDemuxN::new(Vec::from([TsStream::Aac]));
+        assert!(
+            run_ports(&mut audio, [encrypted_h264_units(), PipelinePacket::Eos])
+                .await
+                .is_ok()
+        );
     }
 
     async fn run_a_restart_that_lists_the_track_pid_as_aac(

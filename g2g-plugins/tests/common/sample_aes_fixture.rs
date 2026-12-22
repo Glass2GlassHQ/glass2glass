@@ -5,16 +5,18 @@
 #![allow(dead_code)] // each test file uses a different part of this
 
 use g2g_core::frame::{FrameTiming, PipelinePacket};
-use g2g_core::{AsyncElement, AudioFormat, Caps, MultiInputElement, PropValue};
+use g2g_core::{
+    AsyncElement, AudioFormat, ByteStreamEncoding, Caps, G2gError, MultiInputElement, PropValue,
+};
 use g2g_plugins::mpegts::{
     ticks_90khz_to_ns, ElementaryStream, EsUnit, TsDemuxer, TsPacketSplitter, STREAM_TYPE_AAC,
     STREAM_TYPE_H264,
 };
-use g2g_plugins::sampleaesdecrypt::SampleAesDecrypt;
 use g2g_plugins::textencoding::hex_encode;
+use g2g_plugins::tsdemux::{TsDemux, TsStream};
 use g2g_plugins::tsmuxn::TsMux;
 
-use crate::hls_mux_fixture::{frame, h264_caps, CaptureSink};
+use crate::hls_mux_fixture::{bytestream, frame, h264_caps, CaptureSink};
 
 pub(crate) const KEY: [u8; 16] = *b"g2g sample-aes k";
 pub(crate) const IV: [u8; 16] = [
@@ -78,11 +80,21 @@ fn timing(unit: &EsUnit, keyframe: bool) -> FrameTiming {
 
 // the clear fixture's access units through a two-pad TsMux encrypting with KEY and IV
 pub(crate) async fn encrypting_mux(clear: &Demuxed) -> Vec<(Vec<u8>, FrameTiming)> {
+    mux(clear, Some((KEY, IV))).await
+}
+
+// `encryption` is the content key and the IV
+pub(crate) async fn mux(
+    clear: &Demuxed,
+    encryption: Option<([u8; 16], [u8; 16])>,
+) -> Vec<(Vec<u8>, FrameTiming)> {
     let mut mux = TsMux::new(2);
-    mux.set_property("encryption-key", PropValue::Str(hex_encode(&KEY)))
-        .unwrap();
-    mux.set_property("encryption-iv", PropValue::Str(hex_encode(&IV)))
-        .unwrap();
+    if let Some((key, iv)) = encryption {
+        for (name, value) in [("encryption-key", key), ("encryption-iv", iv)] {
+            mux.set_property(name, PropValue::Str(hex_encode(&value)))
+                .unwrap();
+        }
+    }
     mux.configure_pipeline(0, &h264_caps()).unwrap();
     mux.configure_pipeline(1, &aac_caps()).unwrap();
     let mut sink = CaptureSink::default();
@@ -102,18 +114,27 @@ pub(crate) async fn encrypting_mux(clear: &Demuxed) -> Vec<(Vec<u8>, FrameTiming
     sink.frames
 }
 
-pub(crate) async fn decrypt(
-    mut decryptor: SampleAesDecrypt,
-    caps: &Caps,
-    units: &[EsUnit],
-) -> Vec<Vec<u8>> {
-    decryptor.configure_pipeline(caps).unwrap();
+pub(crate) async fn tsdemux(
+    demux: TsDemux,
+    stream: TsStream,
+    ts: &[u8],
+) -> Result<Vec<Vec<u8>>, G2gError> {
+    let mut demux = demux.with_stream(stream);
+    demux.configure_pipeline(&bytestream(ByteStreamEncoding::MpegTs))?;
     let mut sink = CaptureSink::default();
-    for unit in units {
-        let packet = frame(unit.data.clone(), FrameTiming::default());
-        decryptor.process(packet, &mut sink).await.unwrap();
+    demux
+        .process(frame(ts.to_vec(), FrameTiming::default()), &mut sink)
+        .await?;
+    demux.process(PipelinePacket::Eos, &mut sink).await?;
+    Ok(sink.frames.into_iter().map(|(bytes, _)| bytes).collect())
+}
+
+pub(crate) fn keyed_demux() -> TsDemux {
+    let mut demux = TsDemux::new();
+    for (name, value) in [("decryption-key", KEY), ("decryption-iv", IV)] {
+        AsyncElement::set_property(&mut demux, name, PropValue::Str(hex_encode(&value))).unwrap();
     }
-    sink.frames.into_iter().map(|(bytes, _)| bytes).collect()
+    demux
 }
 
 pub(crate) fn unit_bytes(units: &[EsUnit]) -> Vec<Vec<u8>> {

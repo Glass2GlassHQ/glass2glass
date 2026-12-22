@@ -15,8 +15,8 @@
 use aes::cipher::{block_padding::NoPadding, BlockEncryptMut, KeyIvInit};
 use g2g_core::element::AsyncElement;
 use g2g_core::{ByteStreamEncoding, Caps, G2gError, OutputSink, PipelinePacket, PushOutcome};
+use g2g_plugins::cenc::{new_key_handle, ContentKey};
 use g2g_plugins::fmp4demux::Fmp4Demux;
-use g2g_plugins::sampleaesdecrypt::{new_key_handle, SampleAesKey};
 
 const KEY: [u8; 16] = *b"cbcs-test-key!!!";
 const IV: [u8; 16] = [0x44; 16];
@@ -258,7 +258,7 @@ async fn fmp4_cbcs_decrypts_with_key_handle() {
     let fragment = make_fragment(&nals);
 
     let handle = new_key_handle();
-    handle.lock().unwrap().set_current(SampleAesKey {
+    handle.lock().unwrap().set_current(ContentKey {
         key: KEY,
         iv: [0; 16],
     }); // IV unused (tenc constant IV)
