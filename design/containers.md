@@ -3007,9 +3007,9 @@ With `route-address` and `route-port` the init segments, segments and MPD also
 go out as a ROUTE session, described in [transports.md](transports.md#route).
 
 `low-latency=true` serves each segment while it is being written. It needs
-`dynamic`, `http-port` and `chunk-duration` on the `mp4mux`, and refuses
-`route-address` without `route-low-latency`, `splice-periods` without
-`minimum-update-period`, `scte-35=inband`, text tracks and MPEG-TS inputs. Each CMAF chunk is appended to
+`dynamic`, `http-port` and `chunk-duration` on an `mp4mux`, and refuses
+`scte-35=inband`, `route-address` without `route-low-latency`, and
+`splice-periods` or a text track without `minimum-update-period`. Each CMAF chunk is appended to
 the open segment file and sent at once as an HTTP chunk to every client that has
 requested the file (`growingfile`). The segment ends when the chunk opening the
 next one arrives, and later requests get a `Content-Length`. A request for the
@@ -3041,6 +3041,15 @@ reload the MPD, so the late keyframe fails the push. Segment numbers run on, so 
 player that has not reloaded the MPD yet requests the new Period's segments by the
 numbers of the old one, and `dashsrc` skips the ones it has played that way
 (`m2907_dash_low_latency_periods`).
+
+On a `.ts` pad each frame of `mpegtsmux` is a chunk, so `availabilityTimeOffset`
+is the segment length less one frame. `dashsrc` pushes such a segment on once it is
+whole. A text track has media only where a cue is, so its segments have no fixed
+length. Each fragment of it becomes a whole segment as it arrives, listed in a
+SegmentTimeline, which players find at the next MPD reload. `mp4mux` sends a cue at
+once when the cue is at least `chunk-duration` long. `availabilityTimeOffset` on the
+text is its longest listed segment, so a player shows a cue without waiting for the
+cue's end (`m2908_dash_low_latency_text_and_ts`).
 
 `timeShiftBufferDepth` is written without `max-files` too, because
 ffmpeg takes a missing one as zero and requests segments twice. At EOS the

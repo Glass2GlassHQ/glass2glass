@@ -2,13 +2,15 @@
 //
 // SPDX-License-Identifier: MPL-2.0
 
+#![allow(dead_code)] // each test file uses a different part of this
+
 use std::path::Path;
 
 use g2g_core::frame::FrameTiming;
 use g2g_core::{MultiInputElement, PropValue};
 use g2g_plugins::dashsink::DashSink;
 
-use crate::dash_fixture::dash_sink;
+use crate::dash_fixture::{dash_sink, ADTS_FRAME};
 use crate::hls_mux_fixture::{frame, NullSink};
 
 pub(crate) const TARGET_DURATION_SECS: u64 = 1;
@@ -46,4 +48,23 @@ pub(crate) async fn feed_interleaved(sink: &mut DashSink, inputs: &[Vec<(Vec<u8>
             .await
             .unwrap();
     }
+}
+
+pub(crate) fn aac_access_units(first_pts_ns: u64, seconds: u64) -> Vec<(Vec<u8>, FrameTiming)> {
+    const SAMPLES_PER_FRAME: u64 = 1024;
+    const SAMPLE_RATE: u64 = 48_000;
+    let start_ns = |index: u64| index * SAMPLES_PER_FRAME * 1_000_000_000 / SAMPLE_RATE;
+    (0..seconds * SAMPLE_RATE / SAMPLES_PER_FRAME)
+        .map(|index| {
+            let pts_ns = first_pts_ns + start_ns(index);
+            let timing = FrameTiming {
+                pts_ns,
+                dts_ns: pts_ns,
+                duration_ns: start_ns(index + 1) - start_ns(index),
+                keyframe: true,
+                ..FrameTiming::default()
+            };
+            (ADTS_FRAME.to_vec(), timing)
+        })
+        .collect()
 }

@@ -10,12 +10,12 @@ use hls_mux_fixture::{bytestream, frame, h264_caps, synthetic_aus, NullSink, GOP
 #[path = "common/dash_fixture.rs"]
 mod dash_fixture;
 use dash_fixture::{
-    aac_caps, cmaf_mux, concat, dash_sink, end_inputs, feed, mux, read_mpd, template, ADTS_FRAME,
+    aac_caps, cmaf_mux, concat, dash_sink, end_inputs, feed, mux, read_mpd, template,
 };
 #[path = "common/low_latency_dash.rs"]
 mod low_latency_dash;
 use low_latency_dash::{
-    feed_interleaved, low_latency_sink, CHUNK_DURATION_MS, TARGET_DURATION_SECS,
+    aac_access_units, feed_interleaved, low_latency_sink, CHUNK_DURATION_MS, TARGET_DURATION_SECS,
 };
 #[path = "common/http_client.rs"]
 mod http_client;
@@ -167,28 +167,16 @@ async fn what_low_latency_cannot_serve_is_refused() {
         );
     }
 
-    for (name, value, encoding) in [
-        (
-            "splice-periods",
-            PropValue::Bool(true),
-            ByteStreamEncoding::IsoBmff,
-        ),
-        (
-            "scte-35",
-            PropValue::Str("inband".into()),
-            ByteStreamEncoding::IsoBmff,
-        ),
-        (
-            "splice-periods",
-            PropValue::Bool(false),
-            ByteStreamEncoding::MpegTs,
-        ),
+    for (name, value) in [
+        ("splice-periods", PropValue::Bool(true)),
+        ("scte-35", PropValue::Str("inband".into())),
     ] {
         let (mut sink, _) = low_latency_sink(&work_dir("refused"), 1);
         sink.set_property(name, value).unwrap();
         assert!(
-            sink.configure_pipeline(0, &bytestream(encoding)).is_err(),
-            "{name} {encoding:?}"
+            sink.configure_pipeline(0, &bytestream(ByteStreamEncoding::IsoBmff))
+                .is_err(),
+            "{name}"
         );
     }
 
@@ -199,25 +187,6 @@ async fn what_low_latency_cannot_serve_is_refused() {
     assert!(unserved
         .configure_pipeline(0, &bytestream(ByteStreamEncoding::IsoBmff))
         .is_err());
-}
-
-fn aac_access_units(first_pts_ns: u64, seconds: u64) -> MuxedFrames {
-    const SAMPLES_PER_FRAME: u64 = 1024;
-    const SAMPLE_RATE: u64 = 48_000;
-    let start_ns = |index: u64| index * SAMPLES_PER_FRAME * 1_000_000_000 / SAMPLE_RATE;
-    (0..seconds * SAMPLE_RATE / SAMPLES_PER_FRAME)
-        .map(|index| {
-            let pts_ns = first_pts_ns + start_ns(index);
-            let timing = FrameTiming {
-                pts_ns,
-                dts_ns: pts_ns,
-                duration_ns: start_ns(index + 1) - start_ns(index),
-                keyframe: true,
-                ..FrameTiming::default()
-            };
-            (ADTS_FRAME.to_vec(), timing)
-        })
-        .collect()
 }
 
 #[tokio::test]

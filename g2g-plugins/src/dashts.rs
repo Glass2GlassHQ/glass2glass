@@ -8,6 +8,7 @@ use alloc::vec::Vec;
 use g2g_core::time::ns_to_ticks;
 use g2g_core::FrameTiming;
 
+use crate::dashsplice::SPLICE_TOLERANCE_NS;
 use crate::fmp4segment::MediaSegment;
 use crate::hlsmultivariantsink::{TsCodecProbe, NO_TS_CODECS, UNNAMED_TS_CODEC};
 use crate::mp4box::SampleEntryInfo;
@@ -43,6 +44,17 @@ impl TsProgram {
 pub(crate) struct TsFrame {
     pub(crate) bytes: Vec<u8>,
     pub(crate) timing: FrameTiming,
+    pub(crate) arrived_unix: f64,
+}
+
+impl TsFrame {
+    pub(crate) fn presented(&self, timescale: u32) -> core::ops::Range<u64> {
+        // tsmux output can lack durations, and a frame at the splice time has to reach past it
+        const SHORTEST_FRAME_NS: u64 = 3 * SPLICE_TOLERANCE_NS;
+        let start_ns = self.timing.pts_ns;
+        let end_ns = start_ns.saturating_add(self.timing.duration_ns.max(SHORTEST_FRAME_NS));
+        ns_to_ticks(start_ns, timescale)..ns_to_ticks(end_ns, timescale)
+    }
 }
 
 #[derive(Debug, Default)]
@@ -55,7 +67,8 @@ pub(crate) struct TsInput {
 }
 
 impl TsInput {
-    pub(crate) fn probe(&mut self, bytes: &[u8], timing: FrameTiming) -> Result<(), &'static str> {
+    pub(crate) fn probe(&mut self, frame: TsFrame) -> Result<(), &'static str> {
+        let TsFrame { bytes, timing, .. } = &frame;
         if self.probe.tracks.is_none() {
             self.probe.push(bytes).map_err(|_| UNNAMED_TS_CODEC)?;
         }
@@ -72,11 +85,9 @@ impl TsInput {
             let presented = ns_to_ticks(timing.pts_ns, PES_CLOCK_HZ);
             self.pts_offset_ticks = Some(written.wrapping_sub(presented) & PES_PTS_MASK);
         }
-        self.waiting.push(TsFrame {
-            bytes: bytes.to_vec(),
-            timing,
-        });
-        let waited_ns = timing.pts_ns.saturating_sub(self.waiting[0].timing.pts_ns);
+        let pts_ns = timing.pts_ns;
+        self.waiting.push(frame);
+        let waited_ns = pts_ns.saturating_sub(self.waiting[0].timing.pts_ns);
         if self.probe.tracks.is_none() && waited_ns >= CODEC_PROBE_LIMIT_NS {
             return Err(NO_TS_CODECS);
         }
