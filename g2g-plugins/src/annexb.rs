@@ -222,7 +222,6 @@ pub(crate) fn nal_units_contain_keyframe<'a>(
     })
 }
 
-#[cfg(feature = "metadata")]
 pub(crate) fn nal_units_start_coded_video_sequence<'a>(
     codec: VideoCodec,
     mut units: impl Iterator<Item = &'a [u8]>,
@@ -892,6 +891,16 @@ pub(crate) fn vcl_start(au: &[u8], codec: VideoCodec) -> Option<usize> {
         pos = begin;
     }
     None
+}
+
+#[cfg(any(feature = "std", feature = "metadata"))]
+pub(crate) fn insert_before_first_slice(
+    au: &[u8],
+    codec: VideoCodec,
+    nals: &[Vec<u8>],
+) -> Option<Vec<u8>> {
+    let (headers, slices) = au.split_at(vcl_start(au, codec)?);
+    Some([headers, &nals.concat(), slices].concat())
 }
 
 /// MSB-first bit reader over a byte slice, the shared bitstream cursor for the

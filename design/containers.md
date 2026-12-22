@@ -968,6 +968,18 @@ type 151) posts `SphericalProjection::OmafCubemap`, whose fixed face layout no
 `cbmp` layout describes, so `mp4mux` logs a warning and writes no `sv3d` for it.
 The `tags` property names it `omaf-cubemap`.
 
+A sphere rotation SEI (payload type 154) behind a projection SEI sets the
+mapping's pose. H.265 turns the picture about fixed axes, yaw first, with pitch
+positive downwards. `prhd` turns it about the turned axes with pitch positive
+upwards, so `sphererotation.rs` converts one set of angles to the other through the
+rotation matrix. The rotation reaches over access units until it is cancelled or a
+new coded video sequence repeats the projection without it. `std` only.
+
+`h265parse` writes the same messages. `spherical-projection=equirectangular` or
+`omaf-cubemap` puts a persistent projection SEI ahead of the first slice of every
+IRAP picture that has none, and `pose-yaw`, `pose-pitch` and `pose-roll` add the
+sphere rotation SEI, in `prhd`'s degrees.
+
 ### Mid-stream caps changes in muxers
 
 When a video input's caps change size mid-stream, `mp4mux` starts a new sample

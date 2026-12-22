@@ -17,7 +17,7 @@ use g2g_core::{
     MemoryDomain, OutputSink, PadTemplate, PadTemplates, PipelinePacket, Rate, VideoCodec,
 };
 
-use crate::annexb::vcl_start;
+use crate::annexb::insert_before_first_slice;
 use crate::h264parse::H264Codec;
 use crate::h265parse::H265Codec;
 use crate::nalparse::NalCodec;
@@ -71,7 +71,6 @@ impl<C: NalCodec> SeiInsert<C> {
 
 // `au` with one SEI NAL per message placed before its first slice, `None` when it has no slice to precede
 pub fn insert_user_data(au: &[u8], codec: VideoCodec, messages: &[SeiUserData]) -> Option<Vec<u8>> {
-    let first_slice = vcl_start(au, codec)?;
     let nals: Vec<Vec<u8>> = messages
         .iter()
         .map(|message| match message {
@@ -86,13 +85,7 @@ pub fn insert_user_data(au: &[u8], codec: VideoCodec, messages: &[SeiUserData]) 
             }
         })
         .collect();
-    let mut bytes = Vec::with_capacity(au.len() + nals.iter().map(Vec::len).sum::<usize>());
-    bytes.extend_from_slice(&au[..first_slice]);
-    for nal in &nals {
-        bytes.extend_from_slice(nal);
-    }
-    bytes.extend_from_slice(&au[first_slice..]);
-    Some(bytes)
+    insert_before_first_slice(au, codec, &nals)
 }
 
 fn carries_hdr10_plus(au: &[u8], codec: VideoCodec) -> bool {

@@ -29,7 +29,7 @@ use g2g_core::{
     AsyncElement, BitstreamAlignment, BusHandle, BusMessage, Caps, CapsConstraint, CapsSet,
     Colorimetry, ConfigureOutcome, Dim, ElementMetadata, G2gError, OutputSink, PadTemplate,
     PadTemplates, PipelinePacket, PixelAspect, PropError, PropValue, PropertySpec, Rate, Segment,
-    SphericalMapping, Tag, VideoCodec,
+    Tag, VideoCodec,
 };
 
 use crate::access_unit::{
@@ -156,7 +156,9 @@ pub struct NalParse<C: NalCodec> {
     /// last SPS (the SEI may ride an access unit that carries no SPS).
     pic_timing: crate::sei::PicTimingContext,
     bus: Option<BusHandle>,
-    posted_projection: Option<SphericalMapping>,
+    spherical: crate::sei::SphericalLatch,
+    #[cfg(feature = "std")]
+    projection_writer: crate::sphererotation::ProjectionSeiWriter,
     /// Framerate the last SPS declared, stamped onto a recovered timecode so a
     /// consumer can convert the frame count to a duration.
     #[cfg(feature = "metadata")]
@@ -188,7 +190,9 @@ impl<C: NalCodec> Default for NalParse<C> {
             after_end_of_sequence: false,
             pic_timing: crate::sei::PicTimingContext::default(),
             bus: None,
-            posted_projection: None,
+            spherical: crate::sei::SphericalLatch::default(),
+            #[cfg(feature = "std")]
+            projection_writer: Default::default(),
             #[cfg(feature = "metadata")]
             sps_framerate: None,
             #[cfg(feature = "metadata")]
@@ -403,7 +407,19 @@ impl<C: NalCodec> NalParse<C> {
         self.refine_caps(&nals, out).await?;
         timing.keyframe = crate::annexb::nal_units_contain_keyframe(C::CODEC, nals.iter().copied());
         let sei = crate::sei::parse_nals(nals.iter().copied(), C::CODEC, self.pic_timing);
-        self.post_projection(sei.projection);
+        #[cfg(feature = "std")]
+        let written_mapping = self
+            .projection_writer
+            .mapping()
+            .filter(|_| timing.keyframe && sei.projection.is_none());
+        #[cfg(feature = "std")]
+        let sei = match written_mapping {
+            Some(mapping) => sei.with_mapping(mapping),
+            None => sei,
+        };
+        let starts_sequence =
+            crate::annexb::nal_units_start_coded_video_sequence(C::CODEC, nals.iter().copied());
+        self.post_projection(&sei, starts_sequence);
         #[cfg(feature = "metadata")]
         self.end_hdr_at_new_sequence(&nals);
         drop(nals);
@@ -420,6 +436,15 @@ impl<C: NalCodec> NalParse<C> {
         // Re-insert cached parameter sets before this AU when config-interval calls
         // for it (no-op at interval 0 or when the AU already carries them).
         let au = self.apply_config_interval(au, timing.pts_ns, timing.keyframe);
+        #[cfg(feature = "std")]
+        let au = match written_mapping {
+            Some(mapping) => {
+                let nals = crate::sphererotation::projection_sei_nals(&mapping, C::CODEC);
+                crate::annexb::insert_before_first_slice(&au, C::CODEC, &nals)
+                    .expect("a keyframe has a slice")
+            }
+            None => au,
+        };
         #[allow(unused_mut)]
         let mut frame = Frame::from_system_bytes(au, timing, self.seq);
         #[cfg(feature = "metadata")]
@@ -448,21 +473,15 @@ impl<C: NalCodec> NalParse<C> {
             && crate::h265parse::nal_units_end_coded_video_sequence(nals);
     }
 
-    fn post_projection(&mut self, update: Option<crate::sei::ProjectionUpdate>) {
-        match update {
-            Some(crate::sei::ProjectionUpdate::Projected(mapping))
-                if self.posted_projection != Some(mapping) =>
-            {
-                self.posted_projection = Some(mapping);
-                if let Some(bus) = &self.bus {
-                    bus.try_post(BusMessage::Tag {
-                        tags: [Tag::SphericalMapping(mapping)].into_iter().collect(),
-                        program: None,
-                    });
-                }
-            }
-            Some(crate::sei::ProjectionUpdate::Cancelled) => self.posted_projection = None,
-            _ => {}
+    fn post_projection(&mut self, sei: &crate::sei::SeiInfo, starts_sequence: bool) {
+        let Some(mapping) = self.spherical.update(sei, starts_sequence) else {
+            return;
+        };
+        if let Some(bus) = &self.bus {
+            bus.try_post(BusMessage::Tag {
+                tags: [Tag::SphericalMapping(mapping)].into_iter().collect(),
+                program: None,
+            });
         }
     }
 
@@ -547,6 +566,15 @@ impl<C: NalCodec> AsyncElement for NalParse<C> {
     }
 
     fn set_property(&mut self, name: &str, value: PropValue) -> Result<(), PropError> {
+        if !C::PROPERTIES.iter().any(|property| property.name == name) {
+            return Err(PropError::Unknown);
+        }
+        #[cfg(feature = "std")]
+        if let Some(result) = self.projection_writer.set_property(name, &value) {
+            // the SEI goes ahead of a picture's first slice, so each buffer has to be one whole access unit
+            self.reframe = true;
+            return result;
+        }
         match name {
             "config-interval" => {
                 let secs = value.as_int().ok_or(PropError::Type)?;
@@ -563,6 +591,10 @@ impl<C: NalCodec> AsyncElement for NalParse<C> {
     fn get_property(&self, name: &str) -> Option<PropValue> {
         match name {
             "config-interval" => Some(PropValue::Int(self.config_interval.seconds as i64)),
+            #[cfg(feature = "std")]
+            _ if C::PROPERTIES.iter().any(|property| property.name == name) => {
+                self.projection_writer.get_property(name)
+            }
             _ => None,
         }
     }
@@ -592,8 +624,13 @@ impl<C: NalCodec> AsyncElement for NalParse<C> {
                         self.refine_caps(&nals, out).await?;
                         let sei =
                             crate::sei::parse_nals(nals.iter().copied(), C::CODEC, self.pic_timing);
-                        self.post_projection(sei.projection);
                         // nal-aligned buffers carry the SEI ahead of the slice it describes
+                        let starts_sequence = self.input_alignment != BitstreamAlignment::Nal
+                            && crate::annexb::nal_units_start_coded_video_sequence(
+                                C::CODEC,
+                                nals.iter().copied(),
+                            );
+                        self.post_projection(&sei, starts_sequence);
                         #[cfg(feature = "metadata")]
                         if self.input_alignment != BitstreamAlignment::Nal {
                             self.end_hdr_at_new_sequence(&nals);

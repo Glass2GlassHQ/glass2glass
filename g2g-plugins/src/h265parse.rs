@@ -58,13 +58,23 @@ impl NalCodec for H265Codec {
     const NAME: &'static str = "H.265 parser";
     const DESCRIPTION: &'static str =
         "Parses an H.265 Annex-B stream and refines caps from VPS/SPS/PPS";
-    const PROPERTIES: &'static [PropertySpec] = &[PropertySpec::new(
-        "config-interval",
-        PropKind::Int,
-        "VPS/SPS/PPS re-insertion interval in seconds (0 = off, -1 = every IRAP, N = every N s)",
-    )
-    .with_range("-1", "3600")
-    .with_default("0")];
+    const PROPERTIES: &'static [PropertySpec] = &[
+        PropertySpec::new(
+            "config-interval",
+            PropKind::Int,
+            "VPS/SPS/PPS re-insertion interval in seconds (0 = off, -1 = every IRAP, N = every N s)",
+        )
+        .with_range("-1", "3600")
+        .with_default("0"),
+        #[cfg(feature = "std")]
+        crate::sphererotation::PROJECTION_PROPERTY,
+        #[cfg(feature = "std")]
+        crate::sphererotation::POSE_YAW_PROPERTY,
+        #[cfg(feature = "std")]
+        crate::sphererotation::POSE_PITCH_PROPERTY,
+        #[cfg(feature = "std")]
+        crate::sphererotation::POSE_ROLL_PROPERTY,
+    ];
     // VPS (32) then SPS (33) then PPS (34), the H.265 prepend order.
     const PARAM_SET_TYPES: &'static [u8] = &[VPS_NUT, SPS_NUT, PPS_NUT];
     const SPS_TYPE: u8 = SPS_NUT;

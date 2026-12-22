@@ -44,6 +44,7 @@ pub const PAYLOAD_MASTERING_DISPLAY: usize = 137;
 pub const PAYLOAD_CONTENT_LIGHT_LEVEL: usize = 144;
 pub const PAYLOAD_EQUIRECTANGULAR_PROJECTION: usize = 150;
 pub const PAYLOAD_CUBEMAP_PROJECTION: usize = 151;
+pub const PAYLOAD_SPHERE_ROTATION: usize = 154;
 
 /// Call `f(payload_type, payload)` for every SEI message in one access unit
 /// (`au`, Annex-B or AVCC framed) of `codec`, in bitstream order. Messages after
@@ -346,6 +347,20 @@ pub struct SeiInfo {
     #[cfg(feature = "metadata")]
     pub hdr10_plus: Option<g2g_core::meta::Hdr10PlusMeta>,
     pub projection: Option<ProjectionUpdate>,
+    #[cfg(feature = "std")]
+    pub rotation: Option<crate::sphererotation::RotationUpdate>,
+}
+
+#[cfg(feature = "std")]
+impl SeiInfo {
+    pub(crate) fn with_mapping(self, mapping: SphericalMapping) -> Self {
+        let pose = crate::sphererotation::SphericalPose::of(&mapping);
+        Self {
+            projection: Some(ProjectionUpdate::Projected(mapping)),
+            rotation: Some(crate::sphererotation::RotationUpdate::Rotated(pose)),
+            ..self
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -452,6 +467,10 @@ pub(crate) fn parse_nals<'a>(
         PAYLOAD_CUBEMAP_PROJECTION => {
             info.projection = projection_update(payload, SphericalProjection::OmafCubemap);
         }
+        #[cfg(feature = "std")]
+        PAYLOAD_SPHERE_ROTATION => {
+            info.rotation = crate::sphererotation::parse_sphere_rotation(payload);
+        }
         _ => {}
     });
     #[cfg(feature = "metadata")]
@@ -459,6 +478,52 @@ pub(crate) fn parse_nals<'a>(
         info.hdr = (!hdr.is_empty()).then_some(hdr);
     }
     info
+}
+
+// the projection and rotation messages in effect, which reach over access units until the next coded video sequence
+#[derive(Debug, Default)]
+pub(crate) struct SphericalLatch {
+    projection: Option<SphericalMapping>,
+    #[cfg(feature = "std")]
+    pose: crate::sphererotation::SphericalPose,
+    posted: Option<SphericalMapping>,
+}
+
+impl SphericalLatch {
+    // the mapping in effect when this access unit's messages change it
+    pub(crate) fn update(
+        &mut self,
+        info: &SeiInfo,
+        starts_sequence: bool,
+    ) -> Option<SphericalMapping> {
+        #[cfg(feature = "std")]
+        if starts_sequence && info.projection.is_some() {
+            self.pose = Default::default();
+        }
+        #[cfg(not(feature = "std"))]
+        let _ = starts_sequence;
+        match info.projection {
+            Some(ProjectionUpdate::Projected(mapping)) => self.projection = Some(mapping),
+            Some(ProjectionUpdate::Cancelled) => *self = Self::default(),
+            None => {}
+        }
+        let mapping = self.projection?;
+        #[cfg(feature = "std")]
+        let mapping = {
+            use crate::sphererotation::RotationUpdate;
+            match info.rotation {
+                Some(RotationUpdate::Rotated(pose)) => self.pose = pose,
+                Some(RotationUpdate::Cancelled) => self.pose = Default::default(),
+                None => {}
+            }
+            self.pose.applied_to(mapping)
+        };
+        if self.posted == Some(mapping) {
+            return None;
+        }
+        self.posted = Some(mapping);
+        Some(mapping)
+    }
 }
 
 #[cfg(feature = "metadata")]
