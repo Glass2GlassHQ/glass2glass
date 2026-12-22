@@ -1784,7 +1784,7 @@ fn write_segment_template(out: &mut String, template: &SegmentTemplate) {
     if !template.availability_time_complete {
         out.push_str(" availabilityTimeComplete=\"false\"");
     }
-    if template.timeline.is_empty() {
+    if template.duration != 0 && template.timeline.is_empty() {
         out.push_str("/>\n");
         return;
     }

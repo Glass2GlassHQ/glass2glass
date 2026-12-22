@@ -1924,6 +1924,26 @@ impl Mp4MuxN {
         pend.started = false;
     }
 
+    fn fragmented_header(&mut self) -> Vec<u8> {
+        let mut bytes = self.file_type();
+        let moov = LeadingMoov {
+            offset: bytes.len() as u64,
+            metadata: self.moov_metadata(),
+            media_starts: self.media_starts(),
+        };
+        bytes.extend_from_slice(&moov.build(&self.inits, |_| 0));
+        // fragments follow the first moov, so the offset of any later one is not known here
+        self.leading_moov = (self.sequence == 0).then_some(moov);
+        self.header_written = true;
+        bytes
+    }
+
+    fn has_only_text_tracks(&self) -> bool {
+        self.kinds
+            .iter()
+            .all(|kind| matches!(kind, Some(PadKind::Text(_))))
+    }
+
     /// Write a track's buffered samples as one `moof`+`mdat` (a multi-sample
     /// `trun`), prepending the `ftyp`+`moov` init segment on the first fragment.
     /// That is the whole fragment unless chunking is on, in which case it is the
@@ -1954,16 +1974,7 @@ impl Mp4MuxN {
         let track_id = (input + 1) as u32;
         let mut bytes = Vec::new();
         if !self.header_written {
-            bytes.extend_from_slice(&self.file_type());
-            let moov = LeadingMoov {
-                offset: bytes.len() as u64,
-                metadata: self.moov_metadata(),
-                media_starts: self.media_starts(),
-            };
-            bytes.extend_from_slice(&moov.build(&self.inits, |_| 0));
-            // fragments follow the first moov, so the offset of any later one is not known here
-            self.leading_moov = (self.sequence == 0).then_some(moov);
-            self.header_written = true;
+            bytes = self.fragmented_header();
         }
         if opens_fragment {
             if self.cmaf {
@@ -3003,6 +3014,15 @@ impl MultiInputElement for Mp4MuxN {
                 // the track's first sample becomes the track's edit list.
                 PipelinePacket::Segment(seg) => {
                     self.priming.note_segment_start(input, seg.start);
+                    // the first cue can be minutes away, and dashsink writes no MPD without the track's moov
+                    if self.fragmented && !self.header_written && self.has_only_text_tracks() {
+                        let header = self.fragmented_header();
+                        let timing = FrameTiming {
+                            pts_ns: seg.start,
+                            ..FrameTiming::default()
+                        };
+                        push_muxed_bytes(out, header, timing, &mut self.emitted).await?;
+                    }
                     return Ok(());
                 }
                 PipelinePacket::Tick => {}

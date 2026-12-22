@@ -3147,6 +3147,13 @@ segments through the same `FileServer` as `hlssink` (`m2782_dashsink_live`).
 With `route-address` and `route-port` the init segments, segments and MPD also
 go out as a ROUTE session, described in [transports.md](transports.md#route).
 
+When every track is text, `mp4mux` sends the header of a fragmented file as soon as the
+stream opens, so the live MPD does not wait for the first cue. Until a cue comes, and in every
+Period without one, the text AdaptationSet has a `SegmentTimeline` without entries,
+which the DASH schema allows. dash.js never shows a text track that a later MPD adds to
+a Period it already plays. ffmpeg cannot open the MPD before the first cue, because it
+requests a text segment that does not exist (`m2963_dash_live_text_before_first_cue`).
+
 `low-latency=true` serves each segment while it is being written. It needs
 `dynamic`, `http-port` and `chunk-duration` on an `mp4mux`, and refuses
 `route-address` without `route-low-latency`, and

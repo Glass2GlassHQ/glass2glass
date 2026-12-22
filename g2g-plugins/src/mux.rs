@@ -209,8 +209,9 @@ impl InputPriming {
     }
 
     pub(crate) fn priming_ns(&self, input: usize) -> u64 {
-        let first = self.first_media_ns[input].unwrap_or(0);
-        self.segment_start_ns[input].saturating_sub(first)
+        self.first_media_ns[input].map_or(0, |first_ns| {
+            self.segment_start_ns[input].saturating_sub(first_ns)
+        })
     }
 }
 

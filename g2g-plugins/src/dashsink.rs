@@ -1481,12 +1481,11 @@ impl DashSink {
         let mut adaptation_sets = Vec::new();
         for (set, mut members) in sets.iter().cloned().enumerate() {
             members.retain(|&index| {
+                let state = self.representation_state(index);
                 only_period
-                    || self
-                        .representation_state(index)
-                        .listed_in(period)
-                        .next()
-                        .is_some()
+                    || state.listed_in(period).next().is_some()
+                    // dash.js never shows a text track that a later MPD adds to a Period it already plays
+                    || (state.track.is_text() && self.is_live())
             });
             if members.is_empty() {
                 continue;

@@ -257,8 +257,6 @@ libraries installed.
   open a keyframe at an SCTE-35 splice time.
 - `playbin` and `uridecodebin` on a live MPD: set `keep-target-latency` on their
   `dashsrc`, with a `scaletempo` behind the audio decoder.
-- `dashsink dynamic=true`: write the MPD before a text track's first cue. `mp4mux`
-  sends the track's init segment with its first sample.
 - `g2g-discover --mpd`: a trick mode AdaptationSet for fMP4 I-frame ranges that end
   inside an `mdat`, which needs new segment files with one whole fragment each.
 - `mp4mux key-server-aws-credentials`: profiles with `role_arn`, `sso_session` or
