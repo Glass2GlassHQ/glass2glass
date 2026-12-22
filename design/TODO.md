@@ -188,8 +188,9 @@ libraries installed.
 - **RTSP:**
   - retina joins an absolute `a=control:/path` onto the base URL. Report it
     upstream.
-  - RTSPS in `rtspsrcn`. retina 0.4 opens only plain TCP, and the client core on
-    its 0.5 prototype branch takes a TLS stream from the caller.
+  - RTSPS in `rtspsrcn`, once retina 0.5 is released. retina 0.4 opens only plain
+    TCP, and the client core on the 0.5 prototype branch takes a TLS stream from
+    the caller.
 ## CUDA / display
 
 - Run `CudaKmsSink` from a bare VT with DRM master and verify the in-tree

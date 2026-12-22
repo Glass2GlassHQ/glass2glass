@@ -1235,7 +1235,9 @@ counts the sender reports in `inboundRTCPPackets`, and a `podman restart` of the
 server is followed by a new publishing session within a second, also while the
 source sends nothing. The tests run
 against `RtspServerSrc` and a scripted recorder. mediamtx also records an
-`rtsps://` publish, which ffmpeg reads back over RTSPS.
+`rtsps://` publish, which ffmpeg reads back over RTSPS. gst's `rtspsrc` cannot
+read any stream from mediamtx 1.21 over RTSPS, ffmpeg's included: mediamtx
+refuses the MIKEY key type (TEK+SALT) in its SETUP with a 400.
 
 ## SRT
 
