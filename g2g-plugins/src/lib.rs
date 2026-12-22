@@ -304,7 +304,9 @@ pub mod interleave;
 pub mod level;
 // the live deadline shared by the muxers that merge their inputs by time
 mod livemux;
+// the per-input queues of the muxers that write one frame per output period
 pub mod mux;
+mod windowedmux;
 // Access-unit framing shared by the NAL and start-code elementary-stream parsers.
 pub mod access_unit;
 pub mod nalparse;
@@ -695,6 +697,8 @@ pub mod codecccinserter;
 pub mod ccinsert;
 // Closed-caption transport converter: cc_data / CDP / S334-1A / raw CEA-608.
 pub mod ccconverter;
+// Closed-caption muxer: raw CEA-608 fields in, S334-1A line pairs at a frame rate out.
+pub mod cea608mux;
 // Closed-caption combiner: video + captions in, video carrying caption meta out.
 #[cfg(feature = "metadata")]
 pub mod cccombiner;

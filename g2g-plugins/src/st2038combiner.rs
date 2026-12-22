@@ -19,8 +19,8 @@ use g2g_core::{
 };
 
 use crate::st2038::parse_st2038;
-use crate::st2038ancmux::{LiveAnchor, MuxInput, QueuedPayload};
 use crate::st291::{sort_by_position, AncPacket, AncillaryMeta};
+use crate::windowedmux::{LiveAnchor, MuxInput, QueuedPayload};
 
 // gst st2038combiner gives a frame with no known end this long, and ticks at it with no frame rate
 const FALLBACK_FRAME_DURATION_NS: u64 = 50_000_000;
@@ -51,7 +51,7 @@ pub struct St2038Combiner {
     video_caps: Option<Caps>,
     held_video: VecDeque<PipelinePacket>,
     video_ended: bool,
-    st2038: MuxInput,
+    st2038: MuxInput<Vec<AncPacket>>,
     st2038_alignment: Option<St2038Alignment>,
     live: bool,
     live_anchor: Option<LiveAnchor>,
@@ -128,7 +128,7 @@ impl St2038Combiner {
             if self.drop_late_st2038 && queued.timing.pts_ns < window.start_ns {
                 continue;
             }
-            packets.extend(queued.packets);
+            packets.extend(queued.payload);
         }
         sort_by_position(&mut packets);
         packets
@@ -203,7 +203,7 @@ impl St2038Combiner {
                 };
                 self.st2038.queue.push_back(QueuedPayload {
                     timing: frame.timing,
-                    packets,
+                    payload: packets,
                 });
             }
             (

@@ -405,6 +405,18 @@ clears the reserved bit A/53 sets in the `cc_data` header
 (`m2986_codec_cc_inserter`, fixtures from `tools/caption-fixtures.py`).
 `remove-caption-meta` drops the meta from the frames sent on.
 
+### cea608mux
+
+`cea608mux` (`Cea608Mux`) joins the bare byte pairs of the two line-21 fields into
+one S334-1A stream: `m.cc1` takes field 1, `m.cc3` field 2. It writes one output
+frame per period of `framerate` from time zero on. Above 30 fps a frame has one
+field's pair and the fields take turns, otherwise it has both. A field with nothing
+to send gets padding, and a payload of several pairs is spread over the frames
+after it. An output frame leaves once both inputs have data or a `Gap` past its
+end, or on a live path once the `latency` past its end is over. The frames match
+gst's for the same input (`m2987_cea608mux`). Its rate is a property since
+`Caps::ClosedCaption` has none.
+
 ### SEI user data
 
 `h264seiinserter` and `h265seiinserter` (`SeiInsert`) write application data into

@@ -1944,6 +1944,10 @@ pub fn default_registry() -> Registry {
         })
         .with_input_kinds(&[StreamType::Video, StreamType::Text]),
     );
+    // `field1 ! m.cc1  field2 ! m.cc3  cea608mux name=m ! ...` joins the two line-21 fields.
+    reg.register_muxer(MuxerFactory::new("cea608mux", |inputs| {
+        Box::new(crate::cea608mux::Cea608Mux::new(inputs))
+    }));
     // Analytics join (M2093): `j.video` takes the full-resolution video and any
     // other pad name the detector branch, whose `AnalyticsMeta` lands on the video
     // frame nearest in time.

@@ -6,7 +6,7 @@ use core::future::Future;
 use core::pin::Pin;
 
 use alloc::boxed::Box;
-use alloc::collections::{BTreeMap, VecDeque};
+use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -22,6 +22,7 @@ use crate::livemux::{LIVE_MUX_LATENCY_PROPERTY, UNKNOWN_FRAME_PERIOD_TICK_NS};
 use crate::mux::push_muxed_bytes;
 use crate::st2038::{parse_st2038, write_st2038};
 use crate::st291::AncPacket;
+use crate::windowedmux::{LiveAnchor, MuxInput, QueuedPayload};
 
 static ST2038ANCMUX_PROPS: &[PropertySpec] = &[LIVE_MUX_LATENCY_PROPERTY];
 
@@ -38,35 +39,6 @@ fn output_alternatives() -> CapsSet {
     )
 }
 
-#[derive(Debug)]
-pub(crate) struct QueuedPayload {
-    pub(crate) timing: FrameTiming,
-    pub(crate) packets: Vec<AncPacket>,
-}
-
-#[derive(Debug, Default)]
-pub(crate) struct MuxInput {
-    pub(crate) queue: VecDeque<QueuedPayload>,
-    gap_until_ns: Option<u64>,
-    pub(crate) ended: bool,
-}
-
-impl MuxInput {
-    pub(crate) fn has_nothing_more_before(&self, end_ns: u64) -> bool {
-        self.ended
-            || self.queue.back().is_some_and(|q| q.timing.pts_ns >= end_ns)
-            || self.gap_until_ns.is_some_and(|gap_end| gap_end >= end_ns)
-    }
-
-    pub(crate) fn note_gap(&mut self, pts_ns: u64, duration_ns: u64) {
-        let gap_end_ns = pts_ns.saturating_add(duration_ns);
-        self.gap_until_ns = Some(
-            self.gap_until_ns
-                .map_or(gap_end_ns, |end| end.max(gap_end_ns)),
-        );
-    }
-}
-
 // a frame's packets have pts below end_ns
 #[derive(Clone, Copy, Debug)]
 struct MuxWindow {
@@ -74,23 +46,9 @@ struct MuxWindow {
     end_ns: u64,
 }
 
-// the first frame's pts and the wall time it arrived at
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct LiveAnchor {
-    pub(crate) pts_ns: u64,
-    pub(crate) wall_ns: u64,
-}
-
-impl LiveAnchor {
-    pub(crate) fn deadline_passed(&self, end_ns: u64, latency_ns: u64, now_ns: u64) -> bool {
-        let due_ns = self.wall_ns + end_ns.saturating_sub(self.pts_ns) + latency_ns;
-        now_ns >= due_ns
-    }
-}
-
 #[derive(Debug)]
 pub struct St2038AncMux {
-    inputs: Vec<MuxInput>,
+    inputs: Vec<MuxInput<Vec<AncPacket>>>,
     output_caps: Option<Caps>,
     caps_emitted: bool,
     live: bool,
@@ -196,7 +154,7 @@ impl St2038AncMux {
                 if first_timing.is_none_or(|t| queued.timing.pts_ns < t.pts_ns) {
                     first_timing = Some(queued.timing);
                 }
-                for packet in queued.packets {
+                for packet in queued.payload {
                     let line = lines.entry(packet.line_number).or_default();
                     let start = packet.horizontal_offset;
                     let end = start.saturating_add(packet.user_data.len() as u16);
@@ -297,7 +255,7 @@ impl St2038AncMux {
                 });
                 self.inputs[input].queue.push_back(QueuedPayload {
                     timing: frame.timing,
-                    packets,
+                    payload: packets,
                 });
                 self.drain(now_ns, out).await
             }

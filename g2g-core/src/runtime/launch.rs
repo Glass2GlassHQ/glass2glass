@@ -589,6 +589,9 @@ fn parse_pad_request(pad: &str, ordinal: usize) -> PadRequest {
         PadKind::Any if prefix == "src" || prefix == "sink" || prefix.is_empty() => {
             index.unwrap_or(ordinal)
         }
+        // the CEA-608 channel each line-21 field starts with, as gst's cea608mux calls its pads
+        PadKind::Any if prefix == "cc1" => 0,
+        PadKind::Any if prefix == "cc3" => 1,
         PadKind::Any => ordinal,
         _ => index.unwrap_or(0),
     };
