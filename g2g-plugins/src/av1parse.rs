@@ -906,7 +906,7 @@ pub(crate) fn seq_header_obu(data: &[u8]) -> Option<(Av1SeqHeader, &[u8])> {
 }
 
 /// `OBU_TEMPORAL_DELIMITER` type.
-const OBU_TEMPORAL_DELIMITER: u8 = 2;
+pub(crate) const OBU_TEMPORAL_DELIMITER: u8 = 2;
 /// `OBU_FRAME_HEADER` / `OBU_FRAME` types (the ones opening a coded frame).
 pub(crate) const OBU_FRAME_HEADER: u8 = 3;
 pub(crate) const OBU_FRAME: u8 = 6;

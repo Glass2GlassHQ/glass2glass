@@ -2307,6 +2307,15 @@ pub mod wgpudmabuf;
         any(target_os = "linux", target_os = "windows"),
         feature = "vulkan-video"
     ),
+    all(target_os = "windows", feature = "d3d12-decode")
+))]
+mod av1dpb;
+#[cfg(any(
+    all(
+        any(target_os = "linux", target_os = "windows"),
+        feature = "vulkan-video"
+    ),
+    all(target_os = "windows", feature = "d3d12-decode"),
     feature = "mp4-cenc"
 ))]
 pub mod av1frameheader;
