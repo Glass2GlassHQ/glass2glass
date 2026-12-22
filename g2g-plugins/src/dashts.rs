@@ -45,6 +45,10 @@ pub(crate) fn event_message_units(segment: &[u8]) -> Vec<Vec<u8>> {
     units
 }
 
+// a SCTE-35 section is at most 4096 bytes
+const MAX_EVENT_UNIT_BYTES: usize = 64 * 1024;
+const MAX_BYTES_AHEAD_OF_TIMESTAMP: usize = 1024 * 1024;
+
 // the event units of a transport stream segment that arrives in pieces
 #[derive(Debug, Default)]
 pub(crate) struct EventUnitReader {
@@ -62,8 +66,14 @@ impl EventUnitReader {
             }
             if starts_unit(packet) {
                 self.packets.clear();
+            } else if self.packets.is_empty() {
+                continue;
             }
             self.packets.extend_from_slice(packet);
+            if self.packets.len() > MAX_EVENT_UNIT_BYTES {
+                self.packets.clear();
+                continue;
+            }
             let unit = event_message_units(&self.packets).pop();
             if let Some(unit) = unit.filter(|unit| boxes(unit).next().is_some()) {
                 completed.push(unit);
@@ -93,7 +103,9 @@ impl TsChunker {
             return None;
         }
         if !self.first_timestamp_seen {
-            earliest_pts_ns(&self.arrived[..whole])?;
+            if whole < MAX_BYTES_AHEAD_OF_TIMESTAMP {
+                earliest_pts_ns(&self.arrived[..whole])?;
+            }
             self.first_timestamp_seen = true;
         }
         Some(self.arrived.drain(..whole).collect())
@@ -264,5 +276,40 @@ impl TsInput {
             // from the end's own tick, so rounding opens no gap between segments
             duration_ticks: ns_to_ticks(end_ns, PES_CLOCK_HZ).saturating_sub(start_ticks),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mp4box::mp4_box;
+
+    fn event_packets(unit: &[u8]) -> Vec<u8> {
+        let mut packets = Vec::new();
+        unit_packets(PID_ADAPTIVE_STREAMING, unit, 0, &mut packets);
+        packets
+    }
+
+    #[test]
+    fn an_event_unit_without_an_end_is_dropped() {
+        let mut reader = EventUnitReader::default();
+        let endless = event_packets(&vec![0xFF; 2 * MAX_EVENT_UNIT_BYTES]);
+        assert!(reader.completed_by(&endless).is_empty());
+        assert!(reader.packets.is_empty());
+        let unit = mp4_box(b"emsg", &[0; 400]);
+        let read = reader.completed_by(&event_packets(&unit));
+        assert_eq!(read.len(), 1);
+        assert!(read[0].starts_with(&unit));
+    }
+
+    #[test]
+    fn packets_without_a_timestamp_are_not_kept_for_ever() {
+        let mut chunker = TsChunker::default();
+        let packets = event_packets(&vec![0xFF; MAX_BYTES_AHEAD_OF_TIMESTAMP]);
+        let (first, rest) = packets.split_at(TS_PACKET_LEN);
+        chunker.feed(first);
+        assert_eq!(chunker.next_chunk(), None);
+        chunker.feed(rest);
+        assert_eq!(chunker.next_chunk(), Some(packets));
     }
 }
