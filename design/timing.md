@@ -99,7 +99,9 @@ the playout rate and smoothing the coarse, jittery per-observation readings.
 
 The fit is exponentially weighted, each sample 0.95x the weight of the one after
 it, newest first, so half of a rate step is taken up 24 samples after it rather
-than 32, at the cost of 37% more slope noise. An observation landing further from
+than 32, at the cost of 37% more slope noise. The rate stays 1.0 until the
+observations span 300 ms or fill the window, since a position one 43 ms PipeWire
+quantum late fits a rate in the hundreds over less. An observation landing further from
 the current fit than the outlier gate, 10 ms by default and 20 ms for the PTP
 servo below which sees delayed packets rather than delay jitter, is dropped rather
 than folded in, so an underrun recovery or a stale `snd_pcm_delay()` reading cannot
@@ -172,7 +174,10 @@ reading, so the clock continues from the time it already gave instead of jumping
 back by the process age. A counter that falls more than `STALL_NS` (100 ms)
 behind the projection stopped playing, through a pause, a flush or an underrun,
 and takes a fresh offset there, so the clock keeps running at its fitted rate
-through the gap as the pause accounting in `ClockSync` expects. Every audio sink, `AlsaSrc` and the DeckLink output feed
+through the gap as the pause accounting in `ClockSync` expects. During the first
+eight readings after a start or a stall, a counter that reads ahead of the
+projection also takes a fresh offset: the earlier position was late, and keeping
+its offset puts the clock ahead of the audio. Every audio sink, `AlsaSrc` and the DeckLink output feed
 their counters through it. A new PipeWire stream after a
 target switch takes a fresh offset against the clock the previous stream disciplined.
 The PTP and PCR servos feed absolute master time and do not use it.

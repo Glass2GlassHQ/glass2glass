@@ -597,7 +597,7 @@ impl core::fmt::Debug for ElectedClock {
 /// each older one [`RECENCY_DECAY`](DriftClock::RECENCY_DECAY) times its
 /// successor, so half of a rate step is taken up 24 samples after it rather
 /// than 32. The window is however many observations have arrived, up to its
-/// capacity, so the slope is usable from the second one.
+/// capacity. The slope stays 1.0 until they span 300 ms or fill the window.
 ///
 /// A sample landing further than the outlier gate from the current fit is
 /// dropped rather than folded in: an underrun recovery or a stale
@@ -689,6 +689,9 @@ impl DriftClock {
     /// glitching, so the window restarts.
     pub const MAX_CONSECUTIVE_REJECTS: u32 = 8;
 
+    // PipeWire reports a position up to one 43 ms quantum old, which over a shorter span fits a rate in the hundreds
+    const MIN_RATE_SPAN_NS: u64 = 300_000_000;
+
     /// A drift clock over `reference` with the [`DEFAULT_WINDOW`](Self::DEFAULT_WINDOW)
     /// and [`DEFAULT_OUTLIER_GATE_NS`](Self::DEFAULT_OUTLIER_GATE_NS).
     pub fn new(reference: Arc<dyn PipelineClock + Send + Sync>) -> Self {
@@ -765,13 +768,13 @@ impl DriftClock {
             st.samples.pop_front();
         }
         st.samples.push_back((local_ns, master_ns));
-        st.fit = Some(Self::compute_fit(&st.samples));
+        st.fit = Some(Self::compute_fit(&st.samples, st.capacity));
         outcome
     }
 
     /// The current playout-rate estimate: `d(master)/d(local)`. `1.0` means no
     /// drift; `1.001` means the master runs 0.1% fast relative to the
-    /// reference. `1.0` before enough samples exist to estimate it.
+    /// reference. `1.0` until the samples span long enough to estimate it.
     pub fn slope(&self) -> f64 {
         self.inner.lock().fit.map_or(1.0, |f| f.slope)
     }
@@ -813,7 +816,10 @@ impl DriftClock {
     /// baseline. Centres on the integer means so the `f64` sums stay
     /// well-conditioned, anchors the published fit on the most recent (exact
     /// `u64`) local time.
-    fn compute_fit(samples: &alloc::collections::VecDeque<(u64, u64)>) -> DriftFit {
+    fn compute_fit(
+        samples: &alloc::collections::VecDeque<(u64, u64)>,
+        capacity: usize,
+    ) -> DriftFit {
         let n = samples.len();
         let &(anchor_local, anchor_master) = samples.back().expect("observe pushed a sample");
 
@@ -862,8 +868,14 @@ impl DriftClock {
             sxy += weight * ex * ey;
             weight *= Self::RECENCY_DECAY;
         }
+        let spans_a_rate =
+            n == capacity || anchor_local.saturating_sub(samples[0].0) >= Self::MIN_RATE_SPAN_NS;
         // Degenerate spread (all local times equal): fall back to no drift.
-        let slope = if sxx > 0.0 { sxy / sxx } else { 1.0 };
+        let slope = if spans_a_rate && sxx > 0.0 {
+            sxy / sxx
+        } else {
+            1.0
+        };
 
         // Evaluate the fitted line at the anchor, in centred coordinates.
         let anchor_dx = (anchor_local as i128 - mean_x) as f64;
@@ -880,22 +892,31 @@ impl DriftClock {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DeviceClockOffset {
     offset_ns: Option<i128>,
+    readings_since_start: usize,
 }
 
 #[cfg(feature = "runtime")]
 impl DeviceClockOffset {
     // pauses and seek gaps run hundreds of milliseconds, delay readings jitter by a few
     pub const STALL_NS: u64 = 100_000_000;
+    const START_READINGS: usize = 8;
 
     pub fn master_ns(&mut self, clock: &DriftClock, local_ns: u64, device_ns: u64) -> u64 {
         let device_ns = i128::from(device_ns);
         let anchored_ns = i128::from(clock.project_ns(local_ns)) - device_ns;
+        let starting = self.readings_since_start < Self::START_READINGS;
         let offset_ns = match self.offset_ns {
+            // PipeWire's first position can be one quantum old, and no device plays ahead of real time
+            Some(offset_ns) if starting && anchored_ns < offset_ns => anchored_ns,
             // a device that stopped playing falls behind the clock, which keeps running through a pause or a flush
             Some(offset_ns) if anchored_ns - offset_ns <= i128::from(Self::STALL_NS) => offset_ns,
             // device counters start near zero, while the clock already reads the process age before its first observation
-            _ => anchored_ns,
+            _ => {
+                self.readings_since_start = 0;
+                anchored_ns
+            }
         };
+        self.readings_since_start = self.readings_since_start.saturating_add(1);
         self.offset_ns = Some(offset_ns);
         u64::try_from(device_ns + offset_ns).unwrap_or(0)
     }
