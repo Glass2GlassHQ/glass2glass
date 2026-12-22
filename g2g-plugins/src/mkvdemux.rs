@@ -2078,6 +2078,8 @@ impl MultiOutputElement for MkvDemuxN {
                     }
                     self.route_frames(out).await?;
                 }
+                // a restarted source ends a stream with a gap, and the next one follows
+                PipelinePacket::Gap { .. } => self.process(PipelinePacket::Eos, out).await?,
                 // Flush / Segment apply to every branch (the parser resets on a
                 // flush, as the single-output demuxer does).
                 PipelinePacket::Flush => {

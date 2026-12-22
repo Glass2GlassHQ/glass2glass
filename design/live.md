@@ -1448,9 +1448,8 @@ the fan-out declines one whose ports are fewer than two or include a kind it has
 no generator and no sink for, so either way the line falls back to the
 single-stream expansion plus one automatic sink.
 
-A demuxed head needs nothing new for restart: the demuxer downstream of a
-rebuilt byte source copes with the rebuilt stream, so it is the existing
-`RestartSrc` wrap with a demuxer after it. The rebuild comes from the hook
+A demuxed head is the `RestartSrc` wrap with a demuxer after it and a
+`RestartedTimeline` behind each demuxer port. The rebuild comes from the hook
 rather than from `Registry::uri_source_rebuilder`, because the container's byte
 source is not what the URI's scheme handler builds, and for `file://` that
 handler self-demuxes MP4. A session head takes `RestartFanoutSrc` instead, the
@@ -1481,7 +1480,19 @@ line over two files still runs to EOS unless it asks for the loop.
 
 Each life is stitched onto one timeline through the `ShiftSink` adapter shared
 with `gaplesssrc`, so a rebuilt file source that starts again at PTS 0 continues
-where the last life stopped, and the inner `Eos` packets are swallowed. A fixed
+where the last life stopped, and the inner `Eos` packets are swallowed.
+
+A byte source has no timestamps to shift. When one ends, `RestartSrc` sends a `Gap`,
+at which the demuxer puts out what it holds as it does at `Eos`. The next
+life starts with a `Flush`, which resets the parser. `RestartedTimeline`
+(`g2g-core/src/runtime/restarted_timeline.rs`) stops that `Flush` behind the demuxer and
+shifts the next life's timestamps to follow on from the running time reached, by one
+amount for all ports of the source, so tracks stay in time and decoders keep the
+pictures they hold. A life's segment is sent on only when it cuts frames. `tsdemux`
+keeps its own timeline over a restart and holds the `Flush` back, so nothing is shifted.
+The single-stream form has the same element behind the first element of its decode chain.
+
+A fixed
 one-second pause separates a death from its rebuild, gst's hardcoded sleep.
 `retry-timeout` (60 s) is the budget for repeated failure, counted from the first
 failure after the last delivered frame: a rebuild starts only while it would

@@ -239,6 +239,14 @@ impl RestartState {
         }
     }
 
+    // a demuxer puts out the last units it holds when a gap follows the bytes
+    fn gap_until_rebuild(&self) -> PipelinePacket {
+        PipelinePacket::Gap {
+            pts_ns: self.offset,
+            duration_ns: RETRY_DELAY.as_nanos() as u64,
+        }
+    }
+
     /// Whether another rebuild may start, charging one retry when it may. gst
     /// measures `retry-timeout` from the first failure after the last delivered
     /// frame, and a rebuild only begins while it would begin inside the budget,
@@ -314,6 +322,10 @@ async fn stalled(activity: &Cell<Activity>, timeout: Duration) {
         let wait = if pushing { timeout } else { deadline - now };
         tokio::time::sleep(wait).await;
     }
+}
+
+fn is_byte_stream(caps: &Caps) -> bool {
+    matches!(caps, Caps::ByteStream { .. })
 }
 
 /// Build a fresh source and bring it to the configured caps.
@@ -403,6 +415,10 @@ impl SourceLoop for RestartSrc {
                         if let Some(unblock) = &self.unblock {
                             unblock.wait_release().await;
                         }
+                        // a demuxer reads the bytes after a `Flush` as a new stream
+                        if state.total > 0 && is_byte_stream(&caps) {
+                            out.push(PipelinePacket::Flush).await?;
+                        }
                         self.report(SourceRestartStatus::Running, state.retries, None);
                         let activity = Cell::new(Activity {
                             last: Instant::now(),
@@ -431,7 +447,12 @@ impl SourceLoop for RestartSrc {
                                 out.push(PipelinePacket::Eos).await?;
                                 return Ok(state.total);
                             }
-                            Either::Left(Ok(_)) => Death::Eos,
+                            Either::Left(Ok(_)) => {
+                                if is_byte_stream(&caps) {
+                                    out.push(state.gap_until_rebuild()).await?;
+                                }
+                                Death::Eos
+                            }
                             Either::Left(Err(e)) => Death::Error(e),
                             Either::Right(()) => Death::Stall,
                         }
@@ -562,6 +583,13 @@ impl RestartFanoutSrc {
             retries,
             reason,
         });
+    }
+}
+
+impl RestartFanoutSrc {
+    fn byte_stream_ports(&self) -> impl Iterator<Item = usize> + '_ {
+        let ports = self.ports.iter().enumerate();
+        ports.filter_map(|(port, caps)| caps.as_ref().is_ok_and(is_byte_stream).then_some(port))
     }
 }
 
@@ -708,6 +736,11 @@ impl MultiOutputSource for RestartFanoutSrc {
                         if let Some(unblock) = &self.unblock {
                             unblock.wait_release().await;
                         }
+                        if state.total > 0 {
+                            for port in self.byte_stream_ports() {
+                                out.push_to(port, PipelinePacket::Flush).await?;
+                            }
+                        }
                         self.report(SourceRestartStatus::Running, state.retries, None);
                         let activity = Cell::new(Activity {
                             last: Instant::now(),
@@ -739,7 +772,12 @@ impl MultiOutputSource for RestartFanoutSrc {
                                 self.report(SourceRestartStatus::Stopped, state.retries, None);
                                 return finish_ports(out, state.total).await;
                             }
-                            Either::Left(Ok(_)) => Death::Eos,
+                            Either::Left(Ok(_)) => {
+                                for port in self.byte_stream_ports() {
+                                    out.push_to(port, state.gap_until_rebuild()).await?;
+                                }
+                                Death::Eos
+                            }
                             Either::Left(Err(e)) => Death::Error(e),
                             Either::Right(()) => Death::Stall,
                         }

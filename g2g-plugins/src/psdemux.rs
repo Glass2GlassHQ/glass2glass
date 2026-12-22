@@ -2387,6 +2387,8 @@ impl MultiOutputElement for PsDemuxN {
                     self.apply_stream_selection();
                     self.route_units(false, out).await?;
                 }
+                // a restarted source ends a stream with a gap, and the next one follows
+                PipelinePacket::Gap { .. } => self.process(PipelinePacket::Eos, out).await?,
                 PipelinePacket::Flush => {
                     if self.tail.takes_flush() {
                         return Ok(());

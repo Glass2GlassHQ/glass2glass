@@ -1775,6 +1775,8 @@ impl MultiOutputElement for OggDemuxN {
                         self.seek.set_duration(self.duration_ns);
                     }
                 }
+                // a restarted source ends a stream with a gap, and the next one follows
+                PipelinePacket::Gap { .. } => return self.process(PipelinePacket::Eos, out).await,
                 PipelinePacket::Flush if self.tail.takes_flush() => return Ok(()),
                 PipelinePacket::Flush => {
                     let ours = self.seek.dropping_input();

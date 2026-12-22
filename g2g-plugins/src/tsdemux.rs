@@ -1912,6 +1912,8 @@ impl MultiOutputElement for TsDemuxN {
                     let units = self.past_stream_start_probe(units, false);
                     self.route_units(units, false, out).await?;
                 }
+                // a restarted source ends a stream with a gap, and the next one follows
+                PipelinePacket::Gap { .. } => self.process(PipelinePacket::Eos, out).await?,
                 // The upstream byte-seek's flush or a source restart: reset the
                 // parser, then re-sync from the re-read stream. Broadcast it to
                 // every branch.

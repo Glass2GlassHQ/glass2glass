@@ -38,14 +38,13 @@ pub(crate) struct FirstFrame {
     pub(crate) pts_ns: u64,
 }
 
-static FIRST_FRAMES: Mutex<BTreeMap<&str, Vec<FirstFrame>>> = Mutex::new(BTreeMap::new());
+static PRESENTED: Mutex<BTreeMap<&str, Vec<FirstFrame>>> = Mutex::new(BTreeMap::new());
 
-// records the first video or audio frame inside its segment, and again each time that frame comes back
+// records each video or audio frame inside its segment
 #[derive(Default)]
 pub(crate) struct FirstFrameClock {
     kind: &'static str,
     segment: Segment,
-    first_pts_ns: Option<u64>,
 }
 
 impl AsyncElement for FirstFrameClock {
@@ -77,13 +76,11 @@ impl AsyncElement for FirstFrameClock {
             PipelinePacket::DataFrame(frame) => {
                 let pts_ns = frame.timing.pts_ns;
                 if let Some(running_ns) = self.segment.to_running_time(pts_ns) {
-                    if *self.first_pts_ns.get_or_insert(pts_ns) == pts_ns {
-                        let mut first = FIRST_FRAMES.lock().unwrap();
-                        first
-                            .entry(self.kind)
-                            .or_default()
-                            .push(FirstFrame { running_ns, pts_ns });
-                    }
+                    let mut presented = PRESENTED.lock().unwrap();
+                    presented
+                        .entry(self.kind)
+                        .or_default()
+                        .push(FirstFrame { running_ns, pts_ns });
                 }
             }
             _ => {}
@@ -206,20 +203,20 @@ pub(crate) async fn late_video_tracks() -> [Track; 2] {
 
 static ONE_RUN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-// the first frame of each kind in each of its lives, from a `run` that never ends, once `kinds` have had `lives`
+// the first frame of each kind in each of its `lives`, from a `run` that never ends, given the frames of a life
 pub(crate) async fn first_frames_of_lives(
-    kinds: &[&str],
+    frames_per_life: &[(&'static str, usize)],
     lives: usize,
     run: impl Future<Output = ()>,
 ) -> BTreeMap<&'static str, Vec<FirstFrame>> {
     const RUN_BOUND: Duration = Duration::from_secs(20);
     const POLL_INTERVAL: Duration = Duration::from_millis(20);
     let _one_run = ONE_RUN.lock().await;
-    FIRST_FRAMES.lock().unwrap().clear();
+    PRESENTED.lock().unwrap().clear();
     let all_lived = async {
-        while kinds.iter().any(|kind| {
-            let first = FIRST_FRAMES.lock().unwrap();
-            first.get(kind).map_or(0, Vec::len) < lives
+        while frames_per_life.iter().any(|(kind, frames)| {
+            let presented = PRESENTED.lock().unwrap();
+            presented.get(kind).map_or(0, Vec::len) <= frames * (lives - 1)
         }) {
             tokio::time::sleep(POLL_INTERVAL).await;
         }
@@ -232,10 +229,17 @@ pub(crate) async fn first_frames_of_lives(
     })
     .await
     .unwrap_or_else(|_| {
-        let first = FIRST_FRAMES.lock().unwrap().clone();
-        panic!("{first:?}")
+        let presented = PRESENTED.lock().unwrap().clone();
+        panic!("{presented:?}")
     });
-    FIRST_FRAMES.lock().unwrap().clone()
+    let presented = PRESENTED.lock().unwrap();
+    frames_per_life
+        .iter()
+        .map(|(kind, frames)| {
+            let every_life = presented[kind].iter().step_by(*frames).take(lives);
+            (*kind, every_life.copied().collect())
+        })
+        .collect()
 }
 
 // the first frame of each kind that `line`, with {sink} for each sink, presents
@@ -245,14 +249,14 @@ pub(crate) async fn first_frames(line: &str) -> BTreeMap<&'static str, FirstFram
     registry.register_launch(LaunchFactory::new(CLOCK_SINK, Vec::new(), || {
         Box::new(FirstFrameClock::default())
     }));
-    FIRST_FRAMES.lock().unwrap().clear();
+    PRESENTED.lock().unwrap().clear();
     try_run(&registry, &line.replace("{sink}", CLOCK_SINK))
         .await
         .unwrap();
-    let first = FIRST_FRAMES.lock().unwrap();
-    first
+    let presented = PRESENTED.lock().unwrap();
+    presented
         .iter()
-        .map(|(kind, lives)| (*kind, lives[0]))
+        .map(|(kind, frames)| (*kind, frames[0]))
         .collect()
 }
 

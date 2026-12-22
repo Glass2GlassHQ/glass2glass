@@ -87,6 +87,7 @@ use crate::runtime::autoplug::{
 use crate::runtime::content_keys::share_content_keys;
 use crate::runtime::joined_sources::JoinedSources;
 use crate::runtime::parse_scope::ParseScope;
+use crate::runtime::restarted_timeline::RestartedTimeline;
 use crate::runtime::{
     DynMultiOutputElement, DynSourceLoop, GraphMutator, GraphNode, GraphNodeRef, MutationError,
     UnblockHandle,
@@ -3046,6 +3047,25 @@ fn restartable_source(
     }
 }
 
+fn follows_restarts(registry: &Registry, caps: &Caps) -> bool {
+    registry.restart_source_hook().is_some() && matches!(caps, Caps::ByteStream { .. })
+}
+
+// the demuxer comes first in a chain that decodes a byte stream
+fn follow_restarts(
+    registry: &Registry,
+    source_caps: &Caps,
+    decoders: &mut Vec<Box<dyn DynAsyncElement>>,
+) {
+    if follows_restarts(registry, source_caps) && !decoders.is_empty() {
+        decoders.splice(
+            1..1,
+            RestartedTimeline::for_ports(1)
+                .map(|timeline| -> Box<dyn DynAsyncElement> { Box::new(timeline) }),
+        );
+    }
+}
+
 /// [`restartable_source`] for a session that produces every port itself.
 fn restartable_fanout_source(
     registry: &Registry,
@@ -3235,7 +3255,7 @@ fn expand_fallbacksrc(
     let video = enable_video
         .then(|| plug(source_caps, video_target))
         .flatten();
-    let (decoders, target, kind) = match video {
+    let (mut decoders, target, kind) = match video {
         Some(decoders) => (
             decoders,
             video_target,
@@ -3253,6 +3273,8 @@ fn expand_fallbacksrc(
             )
         }
     };
+
+    follow_restarts(registry, source_caps, &mut decoders);
 
     let mut main = Vec::with_capacity(decoders.len() + 2);
     main.push(Item::Prebuilt {
@@ -3289,8 +3311,9 @@ fn expand_fallbacksrc(
     match fallback_source {
         Some(origin) => {
             let built = origin.build(registry, restart, FallbackSourceRole::Fallback, unblock)?;
-            let decoders = plug(&built.caps, target)
+            let mut decoders = plug(&built.caps, target)
                 .ok_or_else(|| ParseError::no_decode_chain(&built.caps))?;
+            follow_restarts(registry, &built.caps, &mut decoders);
             fallback.push(Item::Prebuilt {
                 node: PrebuiltNode::Source(built.source),
                 name: Some(alloc::format!(
@@ -5192,7 +5215,8 @@ fn add_fanout_head(
             name_node(graph, names, src, name)?;
             let demux = graph.add_demux(GraphNodeRef::Demux(demux), ports as u8);
             graph.link(src, demux.input())?;
-            Ok((0..ports).map(|i| demux.out(i as u8)).collect())
+            let pads = (0..ports).map(|i| demux.out(i as u8)).collect();
+            add_restarted_timeline(registry, graph, pads)
         }
         FallbackHead::One(UriFanoutHead::FanoutSource { source, rebuild }) => {
             let source = restartable_fanout_source(
@@ -5240,9 +5264,29 @@ fn add_fanout_head(
                 graph.link(src.output(output as u8), demux.input())?;
                 pads.extend((0..ports).map(|i| demux.out(i)));
             }
-            Ok(pads)
+            add_restarted_timeline(registry, graph, pads)
         }
     }
+}
+
+fn add_restarted_timeline(
+    registry: &Registry,
+    graph: &mut Graph<GraphNode>,
+    demuxed: Vec<PadId>,
+) -> Result<Vec<PadId>, ParseError> {
+    if registry.restart_source_hook().is_none() {
+        return Ok(demuxed);
+    }
+    let ports = demuxed.len();
+    demuxed
+        .into_iter()
+        .zip(RestartedTimeline::for_ports(ports))
+        .map(|(pad, timeline)| {
+            let node = graph.add_transform(GraphNodeRef::element(timeline));
+            graph.link(pad, node)?;
+            Ok(node.into())
+        })
+        .collect()
 }
 
 /// Build the per-kind graph of a lone `fallbacksrc uri=X`: one restartable

@@ -1531,6 +1531,8 @@ impl MultiOutputElement for MxfDemuxN {
                         .await?;
                     self.poll_seek();
                 }
+                // a restarted source ends a stream with a gap, and the next one follows
+                PipelinePacket::Gap { .. } => self.process(PipelinePacket::Eos, out).await?,
                 PipelinePacket::Flush => {
                     if self.tail.takes_flush() {
                         return Ok(());

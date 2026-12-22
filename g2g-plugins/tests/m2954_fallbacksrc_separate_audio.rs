@@ -60,6 +60,8 @@ async fn separate_audio_restarts_in_time_with_the_video() {
     for track in &mut first_decoded {
         track.frames.truncate(1);
     }
+    let [video_frames, audio_frames] = tracks.each_ref().map(|track| track.frames.len());
+    let frames_per_life = [("video", video_frames), ("audio", audio_frames)];
     let registry = registry();
     for encoding in CONTAINERS {
         let dir = work_dir("m2954", &format!("{encoding:?}"));
@@ -69,7 +71,7 @@ async fn separate_audio_restarts_in_time_with_the_video() {
         ] {
             let line = format!("fallbacksrc uri={uri} restart-on-eos=true {NO_FALLBACK}");
             let graph = parsed(&registry, &line);
-            let lives = first_frames_of_lives(&["video", "audio"], 2, async {
+            let lives = first_frames_of_lives(&frames_per_life, 2, async {
                 run_graph(graph, &ZeroClock, LINK_CAPACITY).await.unwrap();
             })
             .await;
@@ -79,6 +81,16 @@ async fn separate_audio_restarts_in_time_with_the_video() {
                     .map(|(kind, lives)| (*kind, lives[life]))
                     .collect();
                 assert_in_time(&first, &first_decoded);
+            }
+            for (track, (kind, frames)) in tracks.iter().zip(frames_per_life) {
+                let [first, second] = lives[kind][..] else {
+                    panic!("{lives:?}");
+                };
+                let first_life_ns = track.frames[frames - 1].1.pts_ns - track.frames[0].1.pts_ns;
+                assert!(
+                    second.running_ns > first.running_ns + first_life_ns,
+                    "{encoding:?} {kind}: {lives:?}"
+                );
             }
         }
         let _ = std::fs::remove_dir_all(&dir);
@@ -98,7 +110,7 @@ async fn a_failed_video_restarts_the_audio_with_it() {
         }
     }
     let graph = parsed(&registry(), &format!("fallbacksrc uri={uri} {NO_FALLBACK}"));
-    first_frames_of_lives(&["audio"], 2, async {
+    first_frames_of_lives(&[("audio", tracks[1].frames.len())], 2, async {
         run_graph(graph, &ZeroClock, LINK_CAPACITY).await.unwrap();
     })
     .await;

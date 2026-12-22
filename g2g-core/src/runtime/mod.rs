@@ -25,6 +25,8 @@ mod join;
 #[cfg(feature = "std")]
 mod joined_sources;
 mod passthrough;
+#[cfg(feature = "std")]
+mod restarted_timeline;
 mod runner;
 mod seek;
 pub mod solver;
