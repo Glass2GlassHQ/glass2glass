@@ -397,6 +397,25 @@ impl MpaHeader {
     }
 }
 
+// the CBR bitrates of MP3 at `sample_rate`, lowest first, `None` at a rate MP3 does not have
+#[cfg(all(
+    any(target_os = "linux", target_os = "macos", windows),
+    feature = "mp3-encode"
+))]
+pub(crate) fn mp3_bitrates_kbps(sample_rate: u32) -> Option<&'static [u32]> {
+    // index 0 is free format and 15 is reserved
+    const MPEG1: &[u32] = MP3_V1_BITRATES_KBPS.split_at(15).0.split_at(1).1;
+    const MPEG2: &[u32] = LSF_V2_BITRATES_KBPS.split_at(15).0.split_at(1).1;
+    // LAME codes MPEG-2.5 at 64 kbit/s and below
+    const MPEG25: &[u32] = MPEG2.split_at(8).0;
+    match sample_rate {
+        32_000 | 44_100 | 48_000 => Some(MPEG1),
+        16_000 | 22_050 | 24_000 => Some(MPEG2),
+        8_000 | 11_025 | 12_000 => Some(MPEG25),
+        _ => None,
+    }
+}
+
 /// Decode the MPEG audio frame header at the start of `buf`, or `None` when
 /// `buf` does not open on one. The 4-byte header carries an 11-bit sync
 /// (`0xFFE`), version, layer, bitrate and sample-rate indices, a padding bit and
@@ -504,8 +523,8 @@ pub(crate) const XING_TOC_ENTRIES: usize = 100;
 // the encoders whose tag behind the Xing fields records the delay and padding, as ffmpeg reads them
 const LAME_TAG_ENCODERS: [&[u8; 4]; 3] = [b"LAME", b"Lavf", b"Lavc"];
 // 9 bytes of encoder version, then revision, lowpass, peak, two gains, flags and bitrate
-const LAME_DELAY_PADDING_AT: usize = 21;
-const LAME_PADDING_BITS: u32 = 12;
+pub(crate) const LAME_DELAY_PADDING_AT: usize = 21;
+pub(crate) const LAME_PADDING_BITS: u32 = 12;
 
 // samples an MP3 decoder outputs ahead of the first encoded one
 pub(crate) const MP3_DECODER_DELAY: u64 = 529;

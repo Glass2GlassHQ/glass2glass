@@ -137,6 +137,24 @@ own header.
 A channel layout other than the FLAC default for its channel count goes into the
 `WAVEFORMATEXTENSIBLE_CHANNEL_MASK` comment, as ffmpeg and libFLAC write it.
 
+## lamemp3enc
+
+`lamemp3enc` codes S16LE PCM with the system's libmp3lame, which `lame_ffi.rs`
+loads at run time. `configure_pipeline` fails with `LibraryNotFound` on a host
+without it, and `encodebin` skips the element there, as it does the NVIDIA ones.
+LAME keeps the input's sample rate. Left alone it resamples low bitrates to a
+lower rate, which gst allows when the caps downstream do not fix the rate. A
+bitrate MP3 does not have at that rate is refused, where gst rounds it.
+
+LAME's output can end inside a frame, so `Mp3Timeline` cuts it at the frame
+headers and times each frame by the samples coded before it. A `Segment` ahead
+of the first frame starts past the encoder delay and the decoder's own 529
+samples, based at the running time of the first input sample, and
+`end_discard_ns` on the last frame covers LAME's padding. A last frame that is
+padding only is dropped. `matroskamux` stores both exactly, `mp4mux`
+in an edit list that ends up to a millisecond late, and `xingmux` in a LAME tag
+behind its seek table. No Xing frame comes from the encoder. MPEG-TS, FLV and AVI have no place for the delay.
+
 ## Uncompressed video in containers
 
 `avidemux`, `matroskademux` and `qtdemux` emit an uncompressed video stream as

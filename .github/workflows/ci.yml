@@ -236,7 +236,7 @@ jobs:
       - name: codecs only
         run: >
           cargo check -p g2g-plugins --locked --all-targets --features
-          dav1d,rav1d,mjpeg,opus,vorbis,aac-decode,mpeg-audio-decode,openh264
+          dav1d,rav1d,mjpeg,opus,vorbis,aac-decode,mpeg-audio-decode,mp3-encode,openh264
       # PipeWire with neither the ALSA nor the Pulse sink: the shape that left
       # `dmabufmap::require_readable_domain` out of `pipewiresink`'s build.
       - name: pipewire only

@@ -33,6 +33,7 @@ cargo check -p g2g-plugins --no-default-features
 | `FfmpegVideoDec` (software / `NvdecCuvid` / `NvdecCuda` / `Vaapi`) | `ffmpeg` | Linux or macOS + libavcodec, or Windows + shared FFmpeg via `FFMPEG_DIR`. Hardware backends depend on the OS and FFmpeg build. |
 | `FfmpegVideoEnc` (`x264enc`, `ffmpegenc`), and `vah264enc` / `vah265enc` / `vaav1enc` on VA-API GPUs | `ffmpeg` | Linux or macOS + libavcodec, or Windows + shared FFmpeg via `FFMPEG_DIR`. VA-API encoding requires the Linux GPU driver. |
 | `OpenH264Dec` / `OpenH264Enc` (`openh264dec` / `openh264enc`, `num-slices` encodes the slices on separate threads) | `openh264` | Linux, OpenH264 built from source |
+| `LameMp3Enc` (`lamemp3enc`, MP3 at constant, average or variable bitrate) | `mp3-encode` | none to build; loads `libmp3lame` at run time and fails without it |
 | `AacDec` / `MpegAudioDec` (`aacdec` / `mpegaudiodec`, AAC-LC and MP2 / MP3 in pure Rust via symphonia) | `aac-decode`, `mpeg-audio-decode` | none |
 | `MpeghDec` / `MpeghUiManager` (`mpeghdec` / `mpeghuimanager`: MPEG-H 3D Audio from MP4 `mha1` / `mhm1` or MPEG-TS, decoded to a CICP speaker layout with loudness and DRC control, and user interactivity through ActionEvent XML) | `mpegh` | Linux + Fraunhofer's mpeghdec built from source (see [MPEG-H](#mpeg-h)) |
 | AVI / QuickTime / Matroska streams g2g has no caps type for (Cinepak, Indeo, Ut Video, QuickTime RLE, ADPCM, MACE, ...), demuxed under their container tag and decoded by `ffmpegdec` / `ffmpegaudiodec` | `ffmpeg-long-tail` | Linux, macOS, or Windows + libavcodec + libavformat |

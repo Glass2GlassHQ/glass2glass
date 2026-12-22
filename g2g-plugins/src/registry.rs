@@ -410,6 +410,7 @@ fn encode_provider(target: &Caps) -> Option<&'static [EncoderChoice]> {
     ];
     static OPUS: &[EncoderChoice] = &[EncoderChoice::plain("opusenc")];
     static FLAC: &[EncoderChoice] = &[EncoderChoice::plain("flacenc")];
+    static MP3: &[EncoderChoice] = &[EncoderChoice::plain("lamemp3enc")];
     static MULAW: &[EncoderChoice] = &[EncoderChoice::plain("mulawenc")];
     static ALAW: &[EncoderChoice] = &[EncoderChoice::plain("alawenc")];
     static ADPCM: &[EncoderChoice] = &[EncoderChoice::plain("adpcmenc")];
@@ -432,6 +433,7 @@ fn encode_provider(target: &Caps) -> Option<&'static [EncoderChoice]> {
             AudioFormat::Aac => AAC,
             AudioFormat::Opus => OPUS,
             AudioFormat::Flac => FLAC,
+            AudioFormat::Mp3 => MP3,
             AudioFormat::Mulaw => MULAW,
             AudioFormat::Alaw => ALAW,
             AudioFormat::ImaAdpcm => ADPCM,
@@ -3456,6 +3458,7 @@ pub static FEATURE_GATED_ELEMENTS: &[FeatureGatedElement] = &{
         "mpegaudiodec" => "mpeg-audio-decode";
         "openh264dec" => "openh264" on "linux";
         "openh264enc" => "openh264" on "linux";
+        "lamemp3enc" => "mp3-encode" on "linux" | "macos" | "windows";
         "webrtcdsp" => "webrtcdsp";
         "webrtcechoprobe" => "webrtcdsp";
         "av1enc" => "av1-encode";
@@ -3694,11 +3697,17 @@ pub fn feature_gated_element(name: &str) -> Option<&'static FeatureGatedElement>
 /// real value comes from a property / builder before use (the placeholder only
 /// has to be side-effect-free, since `inspect` default-builds to read metadata).
 #[allow(unused_variables)]
-#[cfg(all(
-    any(target_os = "linux", windows),
-    any(feature = "nvdec", feature = "nvenc")
+#[cfg(any(
+    all(
+        any(target_os = "linux", windows),
+        any(feature = "nvdec", feature = "nvenc")
+    ),
+    all(
+        any(target_os = "linux", target_os = "macos", windows),
+        feature = "mp3-encode"
+    )
 ))]
-fn driver_installed(missing_library: Option<&'static str>) -> Result<(), alloc::string::String> {
+fn library_installed(missing_library: Option<&'static str>) -> Result<(), alloc::string::String> {
     missing_library.map_or(Ok(()), |file| {
         Err(alloc::format!("{file} is not installed"))
     })
@@ -3791,6 +3800,16 @@ fn register_feature_gated(reg: &mut Registry) {
         "mpegaudiodec",
         || Box::new(crate::symphoniadec::MpegAudioDec::new()),
     ));
+    #[cfg(all(
+        any(target_os = "linux", target_os = "macos", windows),
+        feature = "mp3-encode"
+    ))]
+    reg.register_launch(
+        LaunchFactory::of::<crate::lamemp3enc::LameMp3Enc>("lamemp3enc", || {
+            Box::new(crate::lamemp3enc::LameMp3Enc::new())
+        })
+        .with_usable(|| library_installed(crate::lamemp3enc::missing_library())),
+    );
     #[cfg(feature = "webrtcdsp")]
     {
         reg.register_launch(LaunchFactory::of::<WebrtcDsp>("webrtcdsp", || {
@@ -4703,13 +4722,13 @@ fn register_feature_gated(reg: &mut Registry) {
     #[cfg(all(any(target_os = "linux", windows), feature = "nvdec"))]
     reg.register_launch(
         LaunchFactory::of::<NvDec>("nvdec", || Box::new(NvDec::new()))
-            .with_usable(|| driver_installed(crate::nvdec::missing_driver_library()))
+            .with_usable(|| library_installed(crate::nvdec::missing_driver_library()))
             .with_experimental(),
     );
     #[cfg(all(any(target_os = "linux", windows), feature = "nvenc"))]
     reg.register_launch(
         LaunchFactory::of::<NvEnc>("nvenc", || Box::new(NvEnc::new()))
-            .with_usable(|| driver_installed(crate::nvenc::missing_driver_library()))
+            .with_usable(|| library_installed(crate::nvenc::missing_driver_library()))
             .with_experimental(),
     );
     // JPEG XS codec (M605): the ST 2110-22 compressed essence, via SVT-JPEG-XS.

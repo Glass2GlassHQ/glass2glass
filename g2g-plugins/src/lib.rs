@@ -2465,6 +2465,16 @@ pub mod hipdeviceid;
 pub mod hipdownload;
 #[cfg(all(any(target_os = "linux", windows), feature = "hip"))]
 pub mod hipupload;
+#[cfg(all(
+    any(target_os = "linux", target_os = "macos", windows),
+    feature = "mp3-encode"
+))]
+mod lame_ffi;
+#[cfg(all(
+    any(target_os = "linux", target_os = "macos", windows),
+    feature = "mp3-encode"
+))]
+pub mod lamemp3enc;
 #[cfg(all(target_os = "linux", feature = "openvx"))]
 pub mod openvx;
 #[cfg(all(any(target_os = "linux", windows), feature = "cuda"))]
@@ -2481,6 +2491,10 @@ pub mod placement;
             feature = "hip",
             feature = "openvx"
         )
+    ),
+    all(
+        any(target_os = "linux", target_os = "macos", windows),
+        feature = "mp3-encode"
     )
 ))]
 mod shared_library;

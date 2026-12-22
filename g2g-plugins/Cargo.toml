@@ -29,7 +29,7 @@ linux-full = [
     "remote", "remote-ws", "webtransport", "moqt", "ipcpipeline",
     "http-src", "hls", "dash", "route",
     "ffmpeg", "ffmpeg-long-tail", "v4l2",
-    "opus", "vorbis", "aac-decode", "mpeg-audio-decode", "openh264", "webrtcdsp", "vpx", "av1-encode", "mjpeg", "mjpeg-encode", "png", "webp", "jpeg2000", "hqdn3d",
+    "opus", "vorbis", "aac-decode", "mpeg-audio-decode", "mp3-encode", "openh264", "webrtcdsp", "vpx", "av1-encode", "mjpeg", "mjpeg-encode", "png", "webp", "jpeg2000", "hqdn3d",
     "alsa-sink", "alsa-src", "pulse-sink", "pulse-src", "pipewire", "portal", "decklink",
     "wayland-sink", "gl-sink", "kms-sink", "x11", "wgpu-sink", "wgpu-present", "vello-overlay", "analytics",
     "analytics-json", "mqtt", "zenoh", "embedding-index",
@@ -43,7 +43,7 @@ release-binary = [
     "rtsp", "rtsp-server", "rtsp-client-sink", "srt", "rist", "srtp", "dtls-srtp", "tcp", "http-server", "icecast", "udp-egress", "udp-ingress", "rtmp", "webrtc",
     "remote", "remote-ws", "webtransport", "moqt",
     "http-src", "hls", "dash", "route",
-    "vorbis", "aac-decode", "mpeg-audio-decode", "opus", "webrtcdsp", "av1-encode", "rav1d", "mjpeg",
+    "vorbis", "aac-decode", "mpeg-audio-decode", "mp3-encode", "opus", "webrtcdsp", "av1-encode", "rav1d", "mjpeg",
     "mjpeg-encode", "png", "webp", "jpeg2000", "hqdn3d", "wgpu-sink", "vello-overlay", "analytics", "analytics-json", "mqtt", "zenoh", "embedding-index",
     "declarative-yaml", "script-rhai", "observe", "mcp", "tui",
     "matroska-compression", "matroska-decrypt", "mp4-cenc", "speke",
@@ -807,6 +807,9 @@ aac-decode = ["std", "dep:symphonia-core", "dep:symphonia-codec-aac"]
 # MPEG audio layer II / III decode (mpegaudiodec) via symphonia's pure-Rust
 # decoder. No system deps. Implies std.
 mpeg-audio-decode = ["std", "dep:symphonia-core", "dep:symphonia-bundle-mp3"]
+# MP3 encode (lamemp3enc) through the system libmp3lame, loaded at run time, so a
+# binary with it still starts on a host without the library.
+mp3-encode = ["std", "dep:libloading"]
 # HTTP(S) byte-stream source (HttpSrc) via the `reqwest` async client: a single
 # GET streamed downstream as a `Caps::ByteStream` (or declared codec), the
 # souphttpsrc analog and the fetch layer under HLS/DASH. Implies std + tokio.

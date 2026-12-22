@@ -343,6 +343,12 @@ libraries installed.
 
 ## Containers
 
+- `mp4mux` fragmented files with encoder priming: gst's `qtdemux` adds the edit
+  list's start again at each fragment and drops nearly all of an MP3 or AAC
+  track, and ffmpeg plays the priming of an MP3 one. `fragmented=false` has
+  neither problem.
+- MP4 audio edit lists: end a track on its last sample's duration, not on the
+  edit's whole milliseconds, in the demuxers.
 - `tsparse program_%u` pads: one pad per program of a multi-program stream, with
   the packets of that program's PIDs.
 - FLAC tracks in MP4 (the `fLaC` sample entry with its `dfLa` box): `mp4mux`
@@ -454,7 +460,7 @@ The GStreamer names `g2g-inspect --gst` still answers with "unknown" or a hint,
 grouped by what a port would need. Each line is a future element (or family)
 unless it says otherwise.
 
-- **Audio encoders:** `vorbisenc`, `lamemp3enc` / `twolamemp2enc`, `fdkaacenc`
+- **Audio encoders:** `vorbisenc`, `twolamemp2enc`, `fdkaacenc`
   on Linux, `webpenc`, `speexenc`, `wavpackenc`, `gsmenc`, `amrnbenc`
   / `voamrwbenc`, `sbcenc`, `lc3enc`, `ldacenc` (Bluetooth codecs pair with
   `a2dpsink` / `avdtpsink` / `avdtpsrc`).

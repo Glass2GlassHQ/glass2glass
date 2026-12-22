@@ -12,7 +12,10 @@
 //! sampled across it. Without one a VBR file seeks by guesswork.
 //!
 //! The header can only be written once the counts are known, and it goes at the
-//! head, so the whole stream is held until EOS. A leading ID3v2 tag stays where
+//! head, so the whole stream is held until EOS. A LAME tag behind the seek table
+//! records the encoder delay and padding, so players drop them. They come from
+//! the input's `Segment` and end discard, as `lamemp3enc` and `mpegaudioparse`
+//! send them, or from the header frame that is replaced. A leading ID3v2 tag stays where
 //! it is and the header goes behind it; a Xing / Info / VBRI header frame
 //! already there is replaced.
 //!
@@ -38,17 +41,19 @@ use alloc::vec::Vec;
 
 use g2g_core::frame::Frame;
 use g2g_core::log::{short_type_name, LogName, LogSource};
+use g2g_core::time::ns_to_ticks;
 use g2g_core::{
     g2g_warn, AsyncElement, AudioFormat, Caps, CapsConstraint, ConfigureOutcome, ElementMetadata,
-    G2gError, OutputSink, PadTemplate, PadTemplates, PipelinePacket,
+    FrameTiming, G2gError, OutputSink, PadTemplate, PadTemplates, PipelinePacket, Segment,
 };
 
 use crate::audioframe::{
-    is_vbr_header_frame, locate_frame, mpa_header, side_info_len, Located, MpaHeader,
-    MPA_HEADER_LEN, XING_FLAG_BYTES, XING_FLAG_FRAMES, XING_FLAG_TOC, XING_TAG_CBR, XING_TAG_VBR,
-    XING_TOC_ENTRIES,
+    is_vbr_header_frame, locate_frame, mp3_gapless, mpa_header, side_info_len, Located, Mp3Gapless,
+    MpaHeader, LAME_DELAY_PADDING_AT, LAME_PADDING_BITS, MP3_DECODER_DELAY, MPA_HEADER_LEN,
+    XING_FLAG_BYTES, XING_FLAG_FRAMES, XING_FLAG_TOC, XING_TAG_CBR, XING_TAG_VBR, XING_TOC_ENTRIES,
 };
 use crate::id3::id3v2_len;
+use crate::mpegcrc::crc16_update;
 
 /// A table entry is the byte offset scaled into a single byte, so the whole
 /// stream spans this many steps.
@@ -57,6 +62,14 @@ const XING_TOC_SCALE: u64 = 256;
 /// Bytes of Xing payload behind the side information: the 4-byte tag, the flag
 /// word, the frame count, the byte count, and the seek table.
 const XING_PAYLOAD_LEN: usize = 4 + 4 + 4 + 4 + XING_TOC_ENTRIES;
+
+const LAME_TAG_LEN: usize = 36;
+// ffmpeg and mpg123 read the delay only behind an encoder name that starts with LAME
+const LAME_TAG_ENCODER: &[u8; 9] = b"LAMEg2g  ";
+const LAME_TAG_BITRATE_AT: usize = 20;
+const LAME_TAG_MUSIC_LEN_AT: usize = 28;
+const LAME_TAG_MUSIC_CRC_AT: usize = 32;
+const LAME_TAG_CRC_AT: usize = 34;
 
 /// Bitrate indices a header may code, 1 through 14 (0 is free format and 15 is
 /// invalid). The Xing frame takes the lowest one long enough to hold the
@@ -76,7 +89,46 @@ pub struct XingMux {
     /// The whole stream: the counts the header carries are only known at EOS,
     /// and the header goes ahead of everything.
     buf: Vec<u8>,
+    presented: PresentedSpan,
     log_name: LogName,
+}
+
+// what the input's timing says a player should keep of the decoded stream
+#[derive(Debug, Default)]
+struct PresentedSpan {
+    segment: Segment,
+    first_pts_ns: Option<u64>,
+    last_end_ns: u64,
+}
+
+impl PresentedSpan {
+    fn note_frame(&mut self, timing: &FrameTiming) {
+        self.first_pts_ns.get_or_insert(timing.pts_ns);
+        self.last_end_ns =
+            (timing.pts_ns + timing.duration_ns).saturating_sub(u64::from(timing.end_discard_ns));
+    }
+
+    // `None` when the segment skips less than the decoder's own delay, so nothing upstream declared one
+    fn gapless(&self, spans: &[FrameSpan]) -> Option<Mp3Gapless> {
+        let first = &spans.first()?.header;
+        let first_pts_ns = self.first_pts_ns?;
+        let samples_from_first =
+            |time_ns: u64| ns_to_ticks(time_ns.saturating_sub(first_pts_ns), first.sample_rate);
+        let encoder_delay =
+            samples_from_first(self.segment.start).checked_sub(MP3_DECODER_DELAY)?;
+        let decoded = spans.len() as u64 * u64::from(first.samples_per_frame);
+        let end_ns = self
+            .segment
+            .stop
+            .map_or(self.last_end_ns, |stop| stop.min(self.last_end_ns));
+        let padding = (decoded + MP3_DECODER_DELAY).saturating_sub(samples_from_first(end_ns));
+        let field_max = (1 << LAME_PADDING_BITS) - 1;
+        (encoder_delay <= field_max && padding <= field_max).then_some(Mp3Gapless {
+            encoder_delay: encoder_delay as u32,
+            padding: padding as u32,
+            frames: None,
+        })
+    }
 }
 
 impl XingMux {
@@ -125,10 +177,12 @@ fn xing_frame(
     first: &MpaHeader,
     template: [u8; MPA_HEADER_LEN],
     spans: &[FrameSpan],
-    audio_bytes: usize,
+    audio: &[u8],
+    gapless: Option<Mp3Gapless>,
 ) -> Option<Vec<u8>> {
     let side_info = side_info_len(first);
-    let needed = MPA_HEADER_LEN + side_info + XING_PAYLOAD_LEN;
+    let lame_tag_len = if gapless.is_some() { LAME_TAG_LEN } else { 0 };
+    let needed = MPA_HEADER_LEN + side_info + XING_PAYLOAD_LEN + lame_tag_len;
     let (header, frame_len) = BITRATE_INDEX_RANGE.into_iter().find_map(|index| {
         let mut header = template;
         // Swap in the bitrate index and clear the padding bit: the frame's
@@ -138,7 +192,7 @@ fn xing_frame(
         (len >= needed).then_some((header, len))
     })?;
 
-    let total_bytes = frame_len.checked_add(audio_bytes)?;
+    let total_bytes = frame_len.checked_add(audio.len())?;
     let variable = spans.iter().any(|s| s.header.bitrate != first.bitrate);
     let tag: &[u8] = if variable { XING_TAG_VBR } else { XING_TAG_CBR };
     let mut frame = Vec::from(header);
@@ -148,8 +202,48 @@ fn xing_frame(
     frame.extend_from_slice(&(spans.len() as u32).to_be_bytes());
     frame.extend_from_slice(&(total_bytes as u32).to_be_bytes());
     frame.extend_from_slice(&seek_table(spans, frame_len, total_bytes));
+    if let Some(gapless) = gapless {
+        append_lame_tag(
+            &mut frame,
+            gapless,
+            first.bitrate,
+            total_bytes as u32,
+            audio,
+        );
+    }
     frame.resize(frame_len, 0);
     Some(frame)
+}
+
+// the tag's CRCs are the reflected form of the polynomial, over reflected bytes
+fn lame_crc(bytes: &[u8]) -> u16 {
+    const POLYNOMIAL: u16 = 0x8005;
+    bytes
+        .iter()
+        .fold(0, |crc, byte| {
+            crc16_update(POLYNOMIAL, crc, byte.reverse_bits())
+        })
+        .reverse_bits()
+}
+
+// ends `frame` with the tag LAME puts behind the seek table, every field but these left at zero
+fn append_lame_tag(
+    frame: &mut Vec<u8>,
+    gapless: Mp3Gapless,
+    bitrate: u32,
+    total_bytes: u32,
+    audio: &[u8],
+) {
+    let mut tag = [0u8; LAME_TAG_LEN];
+    tag[..LAME_TAG_ENCODER.len()].copy_from_slice(LAME_TAG_ENCODER);
+    tag[LAME_TAG_BITRATE_AT] = (bitrate / 1000).min(u32::from(u8::MAX)) as u8;
+    let delay_padding = (gapless.encoder_delay << LAME_PADDING_BITS) | gapless.padding;
+    tag[LAME_DELAY_PADDING_AT..][..3].copy_from_slice(&delay_padding.to_be_bytes()[1..]);
+    tag[LAME_TAG_MUSIC_LEN_AT..][..4].copy_from_slice(&total_bytes.to_be_bytes());
+    tag[LAME_TAG_MUSIC_CRC_AT..][..2].copy_from_slice(&lame_crc(audio).to_be_bytes());
+    frame.extend_from_slice(&tag[..LAME_TAG_CRC_AT]);
+    let tag_crc = lame_crc(frame);
+    frame.extend_from_slice(&tag_crc.to_be_bytes());
 }
 
 /// The 100-entry seek table: entry `i` is the byte offset of the frame `i`
@@ -180,6 +274,9 @@ impl XingMux {
             is_vbr_header_frame(&audio[first.start..], &first.header)
                 .then_some(first.start + first.header.frame_len)
         });
+        let replaced_gapless = spans.first().and_then(|first| {
+            existing.and_then(|_| mp3_gapless(&audio[first.start..], &first.header))
+        });
         if let Some(drop) = existing {
             audio = &audio[drop.min(audio.len())..];
             spans = walk_frames(audio);
@@ -191,7 +288,8 @@ impl XingMux {
                     .try_into()
                     .expect("a located frame carries a whole header");
                 let header = first.header;
-                match xing_frame(&header, template, &spans, audio.len()) {
+                let gapless = replaced_gapless.or_else(|| self.presented.gapless(&spans));
+                match xing_frame(&header, template, &spans, audio, gapless) {
                     Some(frame) => written.extend_from_slice(&frame),
                     None => g2g_warn!(
                         self,
@@ -263,10 +361,16 @@ impl AsyncElement for XingMux {
                         .domain
                         .require_system_slice(short_type_name::<Self>())?;
                     self.buf.extend_from_slice(slice);
+                    self.presented.note_frame(&frame.timing);
+                }
+                PipelinePacket::Segment(segment) => {
+                    self.presented.segment = segment;
+                    out.push(PipelinePacket::Segment(segment)).await?;
                 }
                 PipelinePacket::Eos => self.finish(out).await?,
                 PipelinePacket::Flush => {
                     self.buf.clear();
+                    self.presented = PresentedSpan::default();
                     out.push(PipelinePacket::Flush).await?;
                 }
                 other => {
