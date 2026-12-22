@@ -393,6 +393,23 @@ video pad and `input-meta-processing` says which set wins when the video frame
 already carries captions of its own. The caption meta is the `metadata` feature's
 typed container, so the element is gated on it.
 
+### cea708overlay
+
+`cea708overlay` (`Cea708Overlay`) draws the captions a raw RGBA frame carries as
+`CaptionMeta`, which is what `h264parse` attaches and the decoders keep on the
+decoded picture, so `h264parse ! avdec_h264 ! videoconvert ! cea708overlay` needs
+no caption branch. A stream that comes beside the video joins it through
+`cccombiner` first. The element shows a caption as soon as its bytes are in, where
+`ccextract` sends a cue once the caption has ended.
+
+`service` picks the CEA-708 service and `cea608-channel` the CEA-608 channel drawn
+until that service shows text, each `-1` for the first one that does and `0` for
+none. The decoders give the rows on screen in percent of the safe caption area,
+from the window's anchor point and the row's indent, and each row becomes one cue
+of a `TextOverlay` inside `safe-title-width` and `safe-title-height`, so fonts and
+shaping are `textoverlay`'s and the font properties are the same. `timeout` erases
+a caption after that long without caption data.
+
 ### Caption inserters
 
 `h264ccinserter` and `h265ccinserter` (`CodecCcInserter`) write each frame's

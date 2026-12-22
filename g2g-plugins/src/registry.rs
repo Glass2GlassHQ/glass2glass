@@ -1224,6 +1224,12 @@ pub fn default_registry() -> Registry {
         "misptimeextract",
         || Box::new(crate::misptime::MispTimeExtract::new()),
     ));
+    // the captions a frame carries as `CaptionMeta`, drawn on it: `h264parse ! avdec_h264 ! videoconvert ! cea708overlay ! ...`
+    #[cfg(feature = "metadata")]
+    reg.register_launch(LaunchFactory::of::<crate::cea708overlay::Cea708Overlay>(
+        "cea708overlay",
+        || Box::new(crate::cea708overlay::Cea708Overlay::new()),
+    ));
     #[cfg(feature = "metadata")]
     reg.register_launch(LaunchFactory::of::<crate::codecccinserter::H264CcInserter>(
         "h264ccinserter",
@@ -3571,6 +3577,7 @@ pub static FEATURE_GATED_ELEMENTS: &[FeatureGatedElement] = &{
         "st2038combiner" => "metadata";
         "st2038extractor" => "metadata";
         "analyticsjoin" => "metadata";
+        "cea708overlay" => "metadata";
         "h264ccinserter" => "metadata";
         "h265ccinserter" => "metadata";
         "h264seiinserter" => "metadata";

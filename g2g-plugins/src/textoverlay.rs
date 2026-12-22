@@ -923,6 +923,11 @@ impl TextOverlay {
         )
     }
 
+    #[cfg(feature = "metadata")]
+    pub(crate) fn derives_font_size(&self) -> bool {
+        self.font_px == 0
+    }
+
     /// Integer font scale: one source pixel per `scale` output pixels, derived
     /// from the frame height so text stays readable across resolutions (>= 1).
     /// An explicit `font-size` sets it from the requested text height instead

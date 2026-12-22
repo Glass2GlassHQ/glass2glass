@@ -702,6 +702,8 @@ pub mod cea608mux;
 // Closed-caption combiner: video + captions in, video carrying caption meta out.
 #[cfg(feature = "metadata")]
 pub mod cccombiner;
+#[cfg(feature = "metadata")]
+pub mod cea708overlay;
 // Analytics join: video + a detector branch in, video carrying the detections out.
 #[cfg(feature = "metadata")]
 pub mod analyticsjoin;

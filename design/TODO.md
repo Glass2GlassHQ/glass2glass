@@ -473,7 +473,9 @@ unless it says otherwise.
 - **Bayer:** Bayer formats from `libcamerasrc`, and `v4l2src` Bayer capture
   when the driver row stride is under the width rounded up to four pixels.
 - **Subtitles / captions:** `ttmlparse` / `ttmlrender`, `assrender`,
-  `textrender`, `dvbsubenc`, `dvdsubparse`, `cc708overlay`.
+  `textrender`, `dvbsubenc`, `dvdsubparse`.
+- **CEA-708 styling:** draw the pen colours, window fill and row justification of a
+  caption stream in `cea708overlay`.
 - **Containers:** `mxfmux`, `mpegpsmux`, `atscmux`, `3gppmux` (an mp4mux brand),
   `qtmoovrecover`, `pcapparse`.
 - **Subtitles / captions:** `ttmlparse` / `ttmlrender`, `assrender`,

@@ -317,6 +317,34 @@ fn grid_text<R: AsRef<[char]>>(rows: impl IntoIterator<Item = R>) -> String {
     out
 }
 
+#[cfg(feature = "metadata")]
+// One non-blank row of a caption that is on screen, placed by percent of the safe caption area.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ShownRow {
+    pub(crate) text: String,
+    pub(crate) line_percent: u8,
+    pub(crate) position_percent: u8,
+    pub(crate) color: Option<[u8; 4]>,
+}
+
+#[cfg(feature = "metadata")]
+// the text of each non-blank row with its row number and the columns left blank ahead of it
+fn indented_rows<R: AsRef<[char]>>(
+    rows: impl IntoIterator<Item = R>,
+) -> impl Iterator<Item = (usize, usize, String)> {
+    rows.into_iter().enumerate().filter_map(|(row, cells)| {
+        let cells = cells.as_ref();
+        let indent = cells.iter().position(|cell| *cell != ' ')?;
+        let text: String = cells[indent..].iter().collect();
+        Some((row, indent, String::from(text.trim_end())))
+    })
+}
+
+#[cfg(feature = "metadata")]
+fn percent_of(value: usize, whole: usize) -> usize {
+    value * 100 / whole
+}
+
 /// A 15x32 character grid (the CEA-608 safe-caption area); empty cells are spaces.
 #[derive(Debug, Clone)]
 struct Screen {
@@ -443,6 +471,18 @@ impl Cea608 {
     /// Take the cues finished so far, leaving the decoder ready for more pairs.
     pub fn take_cues(&mut self) -> Vec<Cue> {
         core::mem::take(&mut self.out)
+    }
+
+    #[cfg(feature = "metadata")]
+    pub(crate) fn on_screen(&self) -> Vec<ShownRow> {
+        indented_rows(self.disp.rows)
+            .map(|(row, indent, text)| ShownRow {
+                text,
+                line_percent: percent_of(row, ROWS) as u8,
+                position_percent: percent_of(indent, COLS) as u8,
+                color: self.color,
+            })
+            .collect()
     }
 
     /// Finalize any on-screen caption at running time `end_ns` (call at EOS).
@@ -1037,6 +1077,10 @@ impl Cc608Enc {
 /// The maximum number of CEA-708 caption windows.
 const NUM_WINDOWS: usize = 8;
 
+#[cfg(feature = "metadata")]
+// the columns of a CEA-708 screen at a 16:9 aspect ratio, which has CEA-608's 15 rows
+const DTVCC_COLUMNS: usize = 42;
+
 /// One CEA-708 caption window: a defined region with its own anchor / size, pen
 /// position, and a character grid. Text is written into the current window at the
 /// pen; the window is shown / hidden by the DisplayWindows family of commands.
@@ -1049,6 +1093,9 @@ struct Window {
     /// time from the anchor (absolute or relative).
     line_pct: u8,
     pos_pct: u8,
+    #[cfg(feature = "metadata")]
+    // the point of the window at `line_pct` and `pos_pct`, 0 top left to 8 bottom right by rows
+    anchor_id: u8,
     pen_row: usize,
     pen_col: usize,
     /// `row_count` x `col_count` character cells; empty cells are spaces.
@@ -1063,6 +1110,8 @@ impl Window {
             priority: 0,
             line_pct: 0,
             pos_pct: 0,
+            #[cfg(feature = "metadata")]
+            anchor_id: 0,
             pen_row: 0,
             pen_col: 0,
             grid: Vec::new(),
@@ -1071,6 +1120,29 @@ impl Window {
 
     fn is_empty(&self) -> bool {
         grid_is_empty(&self.grid)
+    }
+
+    #[cfg(feature = "metadata")]
+    fn on_screen(&self) -> impl Iterator<Item = ShownRow> + '_ {
+        let from_anchor =
+            |anchor_percent: u8, size_percent: usize, parts_before_anchor: usize| -> usize {
+                usize::from(anchor_percent).saturating_sub(size_percent * parts_before_anchor / 2)
+            };
+        let anchor_id = usize::from(self.anchor_id);
+        let columns = self.grid.first().map_or(0, Vec::len);
+        let height = percent_of(self.grid.len(), ROWS);
+        let top = from_anchor(self.line_pct, height, anchor_id / 3);
+        let left = from_anchor(
+            self.pos_pct,
+            percent_of(columns, DTVCC_COLUMNS),
+            anchor_id % 3,
+        );
+        indented_rows(&self.grid).map(move |(row, indent, text)| ShownRow {
+            text,
+            line_percent: (top + percent_of(row, ROWS)).min(100) as u8,
+            position_percent: (left + percent_of(indent, DTVCC_COLUMNS)).min(100) as u8,
+            color: None,
+        })
     }
 
     /// The window's visible text, blank rows dropped and each row trimmed.
@@ -1144,6 +1216,14 @@ impl Cea708 {
                 });
             }
         }
+    }
+
+    #[cfg(feature = "metadata")]
+    pub(crate) fn on_screen(&self) -> Vec<ShownRow> {
+        self.visible_windows()
+            .into_iter()
+            .flat_map(Window::on_screen)
+            .collect()
     }
 
     /// Feed one caption triple. `cc_type` 3 starts a new DTVCC packet and 2
@@ -1269,8 +1349,13 @@ impl Cea708 {
                 w.pen_col = 0;
             }
             0x0D => {
-                // CR: next row, first column.
-                w.pen_row += 1;
+                // CR: next row, first column, scrolling the window up from its last row.
+                if w.pen_row + 1 < w.grid.len() {
+                    w.pen_row += 1;
+                } else if let Some(first) = w.grid.first_mut() {
+                    first.fill(' ');
+                    w.grid.rotate_left(1);
+                }
                 w.pen_col = 0;
             }
             0x0E => w.pen_col = 0, // HCR: home the pen on the current row
@@ -1354,6 +1439,8 @@ impl Cea708 {
             priority,
             line_pct,
             pos_pct,
+            #[cfg(feature = "metadata")]
+            anchor_id: (p[3] >> 4).min(8),
             pen_row: 0,
             pen_col: 0,
             grid: alloc::vec![alloc::vec![' '; col_count]; row_count],
@@ -1396,18 +1483,23 @@ impl Cea708 {
         self.shown = new.map(|(text, settings)| (text, now, settings));
     }
 
-    /// Join the text of the visible, non-empty windows (top-to-bottom by anchor,
-    /// then priority) and derive placement from the topmost window.
-    fn visible_text(&self) -> Option<(String, CueSettings)> {
-        let mut wins: Vec<&Window> = self
+    fn visible_windows(&self) -> Vec<&Window> {
+        let mut windows: Vec<&Window> = self
             .windows
             .iter()
             .filter(|w| w.defined && w.visible && !w.is_empty())
             .collect();
+        windows.sort_by_key(|w| (w.line_pct, w.priority));
+        windows
+    }
+
+    /// Join the text of the visible, non-empty windows (top-to-bottom by anchor,
+    /// then priority) and derive placement from the topmost window.
+    fn visible_text(&self) -> Option<(String, CueSettings)> {
+        let wins = self.visible_windows();
         if wins.is_empty() {
             return None;
         }
-        wins.sort_by_key(|w| (w.line_pct, w.priority));
         let mut text = String::new();
         for w in &wins {
             if !text.is_empty() {
@@ -1787,6 +1879,14 @@ impl CaptionDecoder {
         match &mut self.decoder {
             Decoder::Cea608(dec) => dec.take_cues(),
             Decoder::Cea708(dec) => dec.take_cues(),
+        }
+    }
+
+    #[cfg(feature = "metadata")]
+    pub(crate) fn on_screen(&self) -> Vec<ShownRow> {
+        match &self.decoder {
+            Decoder::Cea608(decoder) => decoder.on_screen(),
+            Decoder::Cea708(decoder) => decoder.on_screen(),
         }
     }
 
@@ -2492,6 +2592,39 @@ mod tests {
         assert_eq!((cues[0].start_ns, cues[0].end_ns), (1000, 5000));
         // Anchor v=72 of 74 -> ~97% down the safe area.
         assert_eq!(cues[0].settings.line, Some(97));
+    }
+
+    #[test]
+    fn a_carriage_return_on_the_last_row_scrolls_the_window() {
+        let mut dec = Cea708::new();
+        let mut commands = vec![0x98];
+        commands.extend_from_slice(&define_params(true, 60, 0, 2, 32));
+        commands.extend_from_slice(b"ONE\rTWO\rTHREE");
+        let packet = dtvcc_packet(&service_block(1, &commands));
+        feed(&mut dec, &packet, 0);
+        dec.flush(1);
+        assert_eq!(dec.take_cues()[0].text, "TWO\nTHREE");
+    }
+
+    #[cfg(feature = "metadata")]
+    #[test]
+    fn on_screen_rows_are_placed_from_the_window_anchor() {
+        const BOTTOM_CENTER: u8 = 7;
+        let mut dec = Cea708::new();
+        // three rows of 21 columns, half the screen, whose bottom center is at 90 and 50 percent
+        let window = [0x20, 0x80 | 90, 50, BOTTOM_CENTER << 4 | 2, 20, 0];
+        let mut commands = vec![0x98];
+        commands.extend_from_slice(&window);
+        commands.extend_from_slice(b"A\r\r  B");
+        let packet = dtvcc_packet(&service_block(1, &commands));
+        feed(&mut dec, &packet, 0);
+        let row = |text: &str, line_percent, position_percent| ShownRow {
+            text: text.into(),
+            line_percent,
+            position_percent,
+            color: None,
+        };
+        assert_eq!(dec.on_screen(), [row("A", 70, 25), row("B", 83, 29)]);
     }
 
     #[test]

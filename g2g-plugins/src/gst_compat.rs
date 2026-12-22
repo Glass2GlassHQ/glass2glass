@@ -241,6 +241,12 @@ static GST_MAP: &[(&str, GstEquivalent)] = &[
          units instead of passing the video through: tee the parser output, one branch to the \
          decoder and one to `ccextract`",
     )),
+    // gst 1.28 has `cea708overlay` in its place, which reads the captions off the frames.
+    ("cc708overlay", GstEquivalent::Unsupported(
+        "attach the caption stream to the video with `cccombiner`, then draw it with \
+         `cea708overlay`; captions `h264parse` read out of the bitstream are on the decoded \
+         frames already",
+    )),
     // The line-21 VBI waveform is not written or sliced anywhere in g2g, so the
     // captions have to leave the raw picture and travel beside it.
     ("line21encoder", GstEquivalent::Unsupported(
@@ -1214,6 +1220,7 @@ mod tests {
         let reg = default_registry();
         for name in [
             "ccextractor",
+            "cc708overlay",
             "line21encoder",
             "line21decoder",
             "webrtcbin",
@@ -1255,6 +1262,7 @@ mod tests {
         let reg = default_registry();
         for (name, needle) in [
             ("ccextractor", "ccextract"),
+            ("cc708overlay", "cea708overlay"),
             ("line21encoder", "cccombiner"),
             ("line21decoder", "ccextract"),
             ("webrtcbin", "webrtcsessionsink"),
