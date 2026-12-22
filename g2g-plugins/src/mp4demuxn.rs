@@ -1922,11 +1922,22 @@ impl MultiOutputElement for Mp4DemuxN {
     fn properties(&self) -> &'static [PropertySpec] {
         match self.ports[..] {
             [PortTrack::Matching { .. }] => MP4DEMUX_PROPS,
-            _ => &[],
+            _ => FAN_OUT_PROPS,
         }
     }
 
     fn set_property(&mut self, name: &str, value: PropValue) -> Result<(), PropError> {
+        match name {
+            "tile-drop" => {
+                self.tile_sets.requested_drop = DroppedTiles::from_property(&value)?;
+                return Ok(());
+            }
+            #[cfg(feature = "mp4-cenc")]
+            "decryption-key" | "decryption-keys" => {
+                return self.cenc_keys.set_property(name, &value);
+            }
+            _ => {}
+        }
         let [PortTrack::Matching { stream, track_id }] = &mut self.ports[..] else {
             return Err(PropError::Unknown);
         };
@@ -1944,28 +1955,33 @@ impl MultiOutputElement for Mp4DemuxN {
                 };
                 Ok(())
             }
-            "tile-drop" => {
-                self.tile_sets.requested_drop = DroppedTiles::from_property(&value)?;
-                Ok(())
-            }
-            #[cfg(feature = "mp4-cenc")]
-            "decryption-key" | "decryption-keys" => self.cenc_keys.set_property(name, &value),
             _ => Err(PropError::Unknown),
         }
     }
 
     fn get_property(&self, name: &str) -> Option<PropValue> {
+        if name == "tile-drop" {
+            return Some(self.tile_sets.requested_drop.to_property());
+        }
         let [PortTrack::Matching { stream, track_id }] = &self.ports[..] else {
             return None;
         };
         match name {
             "stream" => Some(PropValue::Str(stream.name())),
             "track-id" => Some(PropValue::Uint(track_id.map_or(0, u64::from))),
-            "tile-drop" => Some(self.tile_sets.requested_drop.to_property()),
             _ => None,
         }
     }
 }
+
+// with its tracks picked by the pads a launch line links
+static FAN_OUT_PROPS: &[PropertySpec] = &[
+    DroppedTiles::PROPERTY,
+    #[cfg(feature = "mp4-cenc")]
+    crate::cenc::DecryptionKeys::KEY_SPEC,
+    #[cfg(feature = "mp4-cenc")]
+    crate::cenc::DecryptionKeys::KEYS_SPEC,
+];
 
 // the rate the sample durations give, which the negotiation span stood in for
 fn with_framerate(mut caps: Caps, rate: Rate) -> Caps {

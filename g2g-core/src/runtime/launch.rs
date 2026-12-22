@@ -3878,9 +3878,12 @@ fn build_graph(
         } else if is_select[ei] {
             // M476: a demux-select hook already built the multi-output demuxer
             // (probing the upstream file); splice it in with one port per pad.
-            let demux = demux_select_node[ei]
+            let mut demux = demux_select_node[ei]
                 .take()
                 .expect("select demux built above");
+            if autoplug_bin(&spec.name).is_none() {
+                apply_props(&mut demux, &spec.name, &spec.props)?;
+            }
             let ports = fanout_links[ei]
                 .as_ref()
                 .map_or(out_deg[ei], |fanout| fanout.ports);

@@ -2511,9 +2511,9 @@ encryption-keys` takes, read by the same `parse_key_list`. Both fill a
 `Fmp4Demux::with_cbcs_key_handle` share from code. The keys come one way: a
 property after a builder's store, or after the other property, fails
 `set_property`, and a builder after a property panics. Malformed hex fails
-`set_property`. `qtdemux` takes them in its single-output form only, since
-`parse_launch` applies no properties to the `qtdemux name=d` fan-out
-(`m2831_demux_decryption_keys`).
+`set_property` (`m2831_demux_decryption_keys`). The `qtdemux name=d` fan-out takes
+them too, as every demuxer fan-out takes the properties its line sets
+(`m2857_demux_fanout_properties`).
 
 ### mp4mux encryption
 
