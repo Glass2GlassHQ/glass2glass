@@ -152,6 +152,10 @@ pub(crate) fn video_sample(codec: VideoCodec, au: &[u8]) -> (Vec<u8>, bool) {
         VideoCodec::H264 | VideoCodec::H265 => {
             (avcc_sample(&split_annexb(au)), au_is_keyframe(codec, au))
         }
+        VideoCodec::H265Tile => (
+            avcc_sample(&split_annexb(au)),
+            au_is_keyframe(VideoCodec::H265, au),
+        ),
         VideoCodec::Mpeg4Part2 | VideoCodec::Mpeg2 => (au.to_vec(), au_is_keyframe(codec, au)),
         VideoCodec::Vp8 => (au.to_vec(), vp8_keyframe(au)),
         VideoCodec::Theora => (au.to_vec(), crate::ogg::theora_keyframe(au)),

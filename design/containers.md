@@ -1533,6 +1533,20 @@ The tile grid follows H.265 6.5.1 (`h265parse::H265TileGrid`), with uniform or
 explicit column widths and row heights, and refuses a layout that leaves a tile
 without a coding tree block.
 
+`mp4mux` writes the tiles as ISO/IEC 14496-15 clause 10 lays them out. The tile
+base is `hvc2` with a `tref/sabt` naming the tile tracks in pad order, and each
+tile is `hvt1` with a `tref/tbas` to the base and a `trif` entry, in an `sgpd`
+version 2 whose default group covers every sample, giving the tile's region.
+A file with tile inputs takes exactly one H.265 input as the base. The region
+is read from the tile's first slice against the base's parameter sets, so a
+tile track waits for the base's first access unit. The base's sync samples come
+from the frame's keyframe flag, because its samples hold no slice. The `trif`
+states `independent_idc` 2, no dependency on the picture's other tiles, where
+GPAC writes 1, because motion constraints are not checked. GPAC 26.07's
+`MP4Box -info` reads both layouts, and `gpac -i x.mp4 tileagg @ ffdec @ -o
+x.yuv` decodes them to the frames ffmpeg decodes from the source. ffmpeg reads
+neither, as with GPAC's own tiled files.
+
 ## Channel count negotiation and audioconvert
 
 An audio decoder fixates its output caps even when a demuxer only knows the

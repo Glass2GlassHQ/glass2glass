@@ -6,6 +6,8 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M2821: `mp4mux` writes H.265 tiles as `hvt1` tracks with `trif` regions and `tbas`/`sabt` references.
+- M2820: `h265tilesplit` splits a tiled H.265 stream into its tile base and one stream per tile.
 - M2813: `dashsink` and `hlsmultivariantsink` carry IMSC1 (`stpp.ttml.im1t`) subtitle tracks.
 - M2812: `ttmlenc` writes each cue as an IMSC1 TTML document, and `mp4mux` writes those as `stpp` tracks.
 - M2804: `heifmux` writes one HEVC or AV1 picture as a HEIF or AVIF file.

@@ -114,6 +114,16 @@ g2g-launch 'filesrc location=clip.mp4 ! qtdemux name=d
   ! filesink location=clip-cbcs.mp4'
 ```
 
+**Store HEVC tiles as separate tracks**
+
+`h265tilesplit` gives the tile base on its first pad and one stream per tile after it, in raster order, so link one branch per tile. `mp4mux` writes them as an `hvc2` base track and `hvt1` tile tracks, which GPAC decodes with `gpac -i tiles.mp4 tileagg @ ffdec @ -o tiles.yuv`. The stream has to be encoded with tiles, for example with kvazaar's `tiles=2x2,slices=tiles,mv-constraint=frametilemargin`.
+
+```sh
+g2g-launch 'filesrc location=tiled.hevc ! h265parse ! h265tilesplit name=s
+  s.src_0 ! m.  s.src_1 ! m.  s.src_2 ! m.  s.src_3 ! m.  s.src_4 ! m.
+  mp4mux name=m ! filesink location=tiles.mp4'
+```
+
 ### Detect objects with ONNX Runtime
 
 Run from a checkout with `clip.mp4` and a YOLOv8 or YOLO11 detection export

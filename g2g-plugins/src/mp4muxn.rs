@@ -42,22 +42,24 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 use g2g_core::frame::Frame;
-use g2g_core::log::short_type_name;
+use g2g_core::log::{short_type_name, Target};
 
 #[cfg(feature = "metadata")]
 use g2g_core::meta::CropMeta;
 use g2g_core::meta::CropRectangle;
 use g2g_core::{
-    resolve_tags, split_tags, AudioFormat, ByteStreamEncoding, Caps, CapsConstraint, CapsSet,
-    Chapter, ClosedCaptionFormat, Colorimetry, ConfigureOutcome, ElementMetadata, FrameTiming,
-    G2gError, InputAggregator, MultiInputElement, OutputSink, PipelinePacket, PixelAspect,
-    PropError, PropKind, PropValue, PropertySpec, Rate, Tag, TagList, TextFormat, VideoCodec,
+    g2g_error, resolve_tags, split_tags, AudioFormat, ByteStreamEncoding, Caps, CapsConstraint,
+    CapsSet, Chapter, ClosedCaptionFormat, Colorimetry, ConfigureOutcome, ElementMetadata,
+    FrameTiming, G2gError, InputAggregator, MultiInputElement, OutputSink, PipelinePacket,
+    PixelAspect, PropError, PropKind, PropValue, PropertySpec, Rate, Tag, TagList, TextFormat,
+    VideoCodec,
 };
 
 use g2g_core::caps::framerate_q16_period_ns;
 use g2g_core::time::{ns_to_ticks, ticks_to_ns};
 
 use crate::aacparse::{is_leading_aac_config, muxer_access_unit};
+use crate::annexb::{h265_nal_type, split_annexb, BitReader};
 use crate::av2container::DecoderConfig;
 use crate::cea::{build_cdp, parse_cc_data, CcTriple};
 #[cfg(feature = "mp4-cenc")]
@@ -70,6 +72,9 @@ use crate::fmp4::{MPEG1_AUDIO_OBJECT_TYPE, MPEG4_VISUAL_OBJECT_TYPE};
 use crate::fmp4mux::{
     av1c_record, av2_config_boxes, h26x_sample_config, video_sample, visual_sample_entry,
     vp9_vpcc_record, VideoGeometry, VP8_VPCC_RECORD, VPCC_RECORD_LEN,
+};
+use crate::h265parse::{
+    read_h265_slice_segment_start, H265SliceParameterSets, H265TileGrid, H265TileRegion,
 };
 use crate::livemux::{wall_clock_ns, LiveMuxDeadline, LIVE_MUX_LATENCY_PROPERTY};
 use crate::mp4audiosink::{esds, AAC_OBJECT_TYPE, AUDIO_STREAM_TYPE, VISUAL_STREAM_TYPE};
@@ -153,6 +158,43 @@ pub(crate) enum TrackInit {
         geometry: VideoGeometry,
         entry: UncvSampleEntry,
     },
+    H265Tile {
+        geometry: VideoGeometry,
+        region: TileRegionEntry,
+    },
+}
+
+// a tile track's ISO/IEC 14496-15 trif entry, read from the tile base's PPS and the tile's first slice
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct TileRegionEntry {
+    region: H265TileRegion,
+    loop_filter_across_tiles: bool,
+}
+
+// H.265 Table 7-1
+const LAST_VCL_NAL_TYPE: u8 = 31;
+
+fn tile_region_entry(
+    base_parameter_sets: &[Vec<u8>],
+    tile_access_unit: &[u8],
+) -> Option<TileRegionEntry> {
+    let mut sets = H265SliceParameterSets::default();
+    for nal in base_parameter_sets {
+        sets.remember(nal)?;
+    }
+    let slice = split_annexb(tile_access_unit)
+        .into_iter()
+        .find(|nal| h265_nal_type(nal).is_some_and(|nal_type| nal_type <= LAST_VCL_NAL_TYPE))?;
+    let mut reader = BitReader::skipping_emulation_prevention(slice.get(2..)?);
+    let start = read_h265_slice_segment_start(&mut reader, h265_nal_type(slice)?, &sets)?;
+    let grid = H265TileGrid::new(start.sps, start.pps)?;
+    let region = grid.region(grid.tile_of(start.slice_segment_address));
+    // trif positions and sizes are 16 bits
+    let fits = |end: u32| end <= u32::from(u16::MAX);
+    (fits(region.x + region.width) && fits(region.y + region.height)).then_some(TileRegionEntry {
+        region,
+        loop_filter_across_tiles: start.pps.loop_filter_across_tiles_enabled_flag,
+    })
 }
 
 impl TrackInit {
@@ -160,7 +202,8 @@ impl TrackInit {
         match self {
             TrackInit::Video { .. }
             | TrackInit::ClosedCaption { .. }
-            | TrackInit::Uncompressed { .. } => VIDEO_TIMESCALE,
+            | TrackInit::Uncompressed { .. }
+            | TrackInit::H265Tile { .. } => VIDEO_TIMESCALE,
             TrackInit::Audio(audio) => audio.params.sample_rate,
             TrackInit::Text(_) => TEXT_TIMESCALE,
         }
@@ -621,6 +664,7 @@ impl Mp4MuxN {
             pssh: self.encryptor.as_ref().map(|encryptor| encryptor.pssh(0)),
             #[cfg(not(feature = "mp4-cenc"))]
             pssh: None,
+            tile_base: self.has_tiles().then(|| self.tile_base().ok()).flatten(),
         }
     }
 
@@ -772,7 +816,8 @@ impl Mp4MuxN {
                     | VideoCodec::Vp9
                     | VideoCodec::Av1
                     | VideoCodec::Av2
-                    | VideoCodec::Mpeg4Part2),
+                    | VideoCodec::Mpeg4Part2
+                    | VideoCodec::H265Tile),
                 framerate,
                 ..
             } => Some(PadKind::Video {
@@ -898,6 +943,41 @@ impl Mp4MuxN {
         }
     }
 
+    fn has_tiles(&self) -> bool {
+        self.kinds.iter().any(|kind| {
+            matches!(
+                kind,
+                Some(PadKind::Video {
+                    codec: VideoCodec::H265Tile,
+                    ..
+                })
+            )
+        })
+    }
+
+    // the one H.265 input beside the tile inputs, which the tiles decode against
+    fn tile_base(&self) -> Result<usize, G2gError> {
+        let mut bases = (0..self.inputs).filter(|&input| {
+            matches!(
+                self.kinds[input],
+                Some(PadKind::Video {
+                    codec: VideoCodec::H265,
+                    ..
+                })
+            )
+        });
+        match (bases.next(), bases.next()) {
+            (Some(base), None) => Ok(base),
+            _ => {
+                g2g_error!(
+                    Target::category(short_type_name::<Self>()),
+                    "H.265 tiles need exactly one H.265 tile base input"
+                );
+                Err(G2gError::CapsMismatch)
+            }
+        }
+    }
+
     fn parse_init(&self, input: usize, au: &[u8]) -> Result<Option<TrackInit>, G2gError> {
         match self.kinds[input] {
             Some(PadKind::Video { codec, .. }) => {
@@ -915,6 +995,20 @@ impl Mp4MuxN {
                                 param_sets,
                             }));
                         }
+                    }
+                    VideoCodec::H265Tile => {
+                        let base = self.tile_base()?;
+                        let Some(TrackInit::Video { param_sets, .. }) = &self.inits[base] else {
+                            return Ok(None);
+                        };
+                        let region = tile_region_entry(param_sets, au).ok_or_else(|| {
+                            g2g_error!(
+                                Target::category(short_type_name::<Self>()),
+                                "tile on input {input} has no slice that the tile base's parameter sets place"
+                            );
+                            G2gError::CapsMismatch
+                        })?;
+                        return Ok(Some(TrackInit::H265Tile { geometry, region }));
                     }
                     VideoCodec::Av2 => {
                         if let Some(config) = DecoderConfig::from_keyframe(au) {
@@ -1147,6 +1241,12 @@ impl Mp4MuxN {
             .domain
             .require_system_slice(g2g_core::log::short_type_name::<Self>())?;
         let (sample, is_sync) = self.sample_for(input, au);
+        // tile base samples hold no slice to read a sync point from
+        let is_sync = if self.has_tiles() && self.tile_base() == Ok(input) {
+            frame.timing.keyframe
+        } else {
+            is_sync
+        };
 
         let timescale = self.timescale(input);
         let default_dur_ns = match self.kinds[input] {
@@ -2136,6 +2236,7 @@ pub(crate) struct MoovMetadata {
     // the tenc defaults of each encrypted pad slot
     protections: Vec<Option<CencDefaults>>,
     pssh: Option<Vec<u8>>,
+    tile_base: Option<usize>,
 }
 
 /// Build a multi-track `moov`: `mvhd` + one `trak` per track + `mvex` (one
@@ -2176,16 +2277,34 @@ pub(crate) fn av_moov(
         full_box(b"mvhd", 0, 0, &p)
     };
 
+    let tile_track_ids: Vec<u32> = (0..tracks.len())
+        .filter(|&i| matches!(tracks[i], Some(TrackInit::H265Tile { .. })))
+        .map(|i| i as u32 + 1)
+        .collect();
     let mut body = mvhd;
     for (i, track) in tracks.iter().enumerate() {
         let Some(track) = track else { continue };
+        let track_reference = match (track, metadata.tile_base) {
+            (TrackInit::H265Tile { .. }, Some(base)) => {
+                Some(track_reference_box(b"tbas", &[base as u32 + 1]))
+            }
+            (_, Some(base)) if base == i => Some(track_reference_box(b"sabt", &tile_track_ids)),
+            _ => None,
+        };
         // A track's presentation start: what the muxer learned per input, or
         // the codec's own delay (Opus pre-skip) when it has nothing better.
         let edit = edits.get(i).copied().unwrap_or(TrackEdit {
             media_time: u64::from(track_pre_skip(track)),
             segment_duration: 0,
         });
-        body.extend_from_slice(&trak(i, track, table_of(i), metadata, edit));
+        body.extend_from_slice(&trak(
+            i,
+            track,
+            table_of(i),
+            metadata,
+            edit,
+            track_reference,
+        ));
     }
     if let Some(pssh) = &metadata.pssh {
         body.extend_from_slice(pssh);
@@ -2452,6 +2571,14 @@ fn trak_media(init: &TrackInit, clean_aperture: Option<CropRectangle>) -> TrakMe
                 is_video: true,
             }
         }
+        TrackInit::H265Tile { geometry, .. } => TrakMedia {
+            handler: b"vide",
+            media_header: full_box(b"vmhd", 0, 1, &[0u8; 8]),
+            sample_entry: visual_sample_entry(b"hvt1", geometry, &[], clean_aperture),
+            timescale: VIDEO_TIMESCALE,
+            presentation_size: presentation_size(geometry),
+            is_video: true,
+        },
         TrackInit::Uncompressed { geometry, entry } => TrakMedia {
             handler: b"vide",
             media_header: full_box(b"vmhd", 0, 1, &[0u8; 8]),
@@ -2781,6 +2908,7 @@ fn trak(
     tables: Option<&TrackTables>,
     metadata: &MoovMetadata,
     edit: TrackEdit,
+    track_reference: Option<Vec<u8>>,
 ) -> Vec<u8> {
     let track_id = index as u32 + 1;
     let tags = metadata.per_track.get(index);
@@ -2797,10 +2925,14 @@ fn trak(
         is_video,
     } = trak_media(init, clean_aperture);
     let protected_format = if is_video { b"encv" } else { b"enca" };
-    let sample_entry = match protection {
+    let mut sample_entry = match protection {
         Some(defaults) => protected_sample_entry(&sample_entry, protected_format, defaults),
         None => sample_entry,
     };
+    // ISO/IEC 14496-15 gives a tile base track hvc2, since its samples form a picture only with the tile tracks
+    if metadata.tile_base == Some(index) {
+        sample_entry[4..BOX_HEADER_LEN].copy_from_slice(b"hvc2");
+    }
     let orientation = header_tags
         .tags()
         .iter()
@@ -2882,7 +3014,11 @@ fn trak(
                 .concat()
             }
         };
-        mp4_box(b"stbl", &[stsd, sample_tables].concat())
+        let sample_groups = match init {
+            TrackInit::H265Tile { region, .. } => tile_region_sample_group(track_id, region),
+            _ => Vec::new(),
+        };
+        mp4_box(b"stbl", &[stsd, sample_tables, sample_groups].concat())
     };
     let dinf = {
         let url = full_box(b"url ", 0, 1, &[]);
@@ -2899,7 +3035,39 @@ fn trak(
     let udta = tags
         .and_then(|t| udta_with_tags(t, &[]))
         .unwrap_or_default();
-    mp4_box(b"trak", &[tkhd, edts(edit), mdia, udta].concat())
+    let tref = track_reference
+        .map(|reference| mp4_box(b"tref", &reference))
+        .unwrap_or_default();
+    mp4_box(b"trak", &[tkhd, tref, edts(edit), mdia, udta].concat())
+}
+
+fn track_reference_box(reference_type: &[u8; 4], track_ids: &[u32]) -> Vec<u8> {
+    let ids: Vec<u8> = track_ids.iter().flat_map(|id| id.to_be_bytes()).collect();
+    mp4_box(reference_type, &ids)
+}
+
+// ISO/IEC 14496-15 10.4.2 TileRegionGroupEntry, the default group of every sample through sgpd version 2
+fn tile_region_sample_group(track_id: u32, entry: &TileRegionEntry) -> Vec<u8> {
+    const TILE_REGION_FLAG: u8 = 0x80;
+    // no coding dependency on other tiles of the same picture, which holds for every HEVC tile
+    const INDEPENDENT_WITHIN_PICTURE: u8 = 2 << 5;
+    const FILTERING_DISABLED: u8 = 0x08;
+    let region = entry.region;
+    let mut flags = TILE_REGION_FLAG | INDEPENDENT_WITHIN_PICTURE;
+    if !entry.loop_filter_across_tiles {
+        flags |= FILTERING_DISABLED;
+    }
+    let mut trif = (track_id as u16).to_be_bytes().to_vec();
+    trif.push(flags);
+    for value in [region.x, region.y, region.width, region.height] {
+        trif.extend_from_slice(&(value as u16).to_be_bytes());
+    }
+    let mut payload = b"trif".to_vec();
+    payload.extend_from_slice(&(trif.len() as u32).to_be_bytes()); // default_length
+    payload.extend_from_slice(&1u32.to_be_bytes()); // default_group_description_index
+    payload.extend_from_slice(&1u32.to_be_bytes()); // entry_count
+    payload.extend_from_slice(&trif);
+    full_box(b"sgpd", 2, 0, &payload)
 }
 
 /// A fragment's `tfhd`. Sample data always follows the `moof`

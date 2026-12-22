@@ -269,6 +269,10 @@ libraries installed.
 - A `.ttml` file writer: `ttmlenc` writes one document per cue, so
   `ttmlenc ! filesink` does not make one TTML file.
 - `hlsmultivariantsink` MPEG-TS variants, and I-frame playlists.
+- `dashsink` H.265 tile sets: one init segment holding the tile base and tile
+  tracks, a segment stream per track, the SRD (`urn:mpeg:dash:srd:2014`)
+  descriptors and `dependencyId` GPAC writes, and tile-adaptive playback in
+  `dashsrc`.
 - **HLS / CENC:** the multi-key shapes (`senc` v1/v2, multi-key `seig`
   entries) stay declined fail-loud: the 23001-7:2023 syntax is paywalled and
   the two available sources (the MPEG proposal and GPAC) contradict each
@@ -341,6 +345,12 @@ libraries installed.
   (the generic container's mapping and Avid's RGBA OP-Atom) in `mxfdemux`.
 - **HEIF / AVIF:** reading and writing `grid` items, and writing image
   sequences (`avis`, `msf1`).
+- **H.265 tiles:** read `hvc2` tile base and `hvt1` tile tracks back in
+  `Mp4DemuxN` and rebuild the picture from the tiles kept (GPAC's `tileagg`),
+  drop chosen tiles in `h265tilesplit` (GPAC's `tiledrop`), and set the `trif`
+  `independent_idc` to 1 when the stream signals motion-constrained tile sets.
+- **360 video:** write and read the spherical video v2 `sv3d` / `st3d` / `proj`
+  boxes and the H.265 equirectangular projection SEI.
 
 ## Codecs
 
