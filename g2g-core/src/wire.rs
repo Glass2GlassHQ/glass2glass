@@ -280,6 +280,7 @@ fn video_codec_to_u8(c: VideoCodec) -> u8 {
         VideoCodec::Exr => 29,
         VideoCodec::Bmp => 30,
         VideoCodec::Av2 => 31,
+        VideoCodec::H265Tile => 32,
     }
 }
 
@@ -379,6 +380,7 @@ fn video_codec_from_u8(v: u8) -> Result<VideoCodec, WireError> {
         29 => VideoCodec::Exr,
         30 => VideoCodec::Bmp,
         31 => VideoCodec::Av2,
+        32 => VideoCodec::H265Tile,
         _ => return Err(WireError::BadTag),
     })
 }
@@ -2025,6 +2027,7 @@ mod tests {
             VideoCodec::Exr,
             VideoCodec::Bmp,
             VideoCodec::Av2,
+            VideoCodec::H265Tile,
             VideoCodec::Tagged(CodecTag {
                 namespace: TagNamespace::Riff,
                 tag: u32::from_le_bytes(*b"cvid"),

@@ -658,10 +658,7 @@ impl Mp4MuxN {
             PadKind::Video {
                 codec: VideoCodec::H265,
                 ..
-            } => ProtectedTrack::Nal(SliceParameterSets::H265 {
-                sps: Vec::new(),
-                pps: Vec::new(),
-            }),
+            } => ProtectedTrack::Nal(SliceParameterSets::H265(Default::default())),
             PadKind::Audio {
                 format: AudioFormat::Aac | AudioFormat::Opus | AudioFormat::Ac3,
                 ..

@@ -38,7 +38,9 @@ use g2g_core::caps::framerate_q16_from_fraction;
 use g2g_core::{Colorimetry, PixelAspect, PropKind, PropertySpec, VideoCodec};
 
 use crate::access_unit::StartCodeRole;
-use crate::annexb::{ceil_log2, h265_nal_type, strip_emulation_prevention, BitReader};
+use crate::annexb::{
+    ceil_log2, h265_nal_type, remember_parameter_set, strip_emulation_prevention, BitReader,
+};
 use crate::nalparse::{NalCodec, NalParse, SpsGeometry};
 
 /// H.265 (HEVC) access-unit parser: `CompressedVideo{H265}` in and out, refining
@@ -314,13 +316,6 @@ pub(crate) struct H265PpsHead {
 }
 
 // takes the RBSP after the 2-byte NAL header and returns the reader at the tile layout
-#[cfg_attr(
-    not(any(
-        feature = "vulkan-video",
-        all(any(target_os = "linux", windows), feature = "nvdec")
-    )),
-    allow(dead_code)
-)]
 pub(crate) fn parse_h265_pps_head(rbsp: &[u8]) -> Option<(H265PpsHead, BitReader<'_>)> {
     let mut br = BitReader::new(rbsp);
     let (poc, pps_seq_parameter_set_id, dependent_slice_segments_enabled_flag) =
@@ -1332,10 +1327,6 @@ pub(crate) struct H265PpsFields {
     pub pps_scc_extension_flag: bool,
 }
 
-#[cfg_attr(
-    not(any(feature = "vulkan-video", feature = "mp4-cenc")),
-    allow(dead_code)
-)]
 pub(crate) fn parse_h265_pps_fields(rbsp: &[u8]) -> Option<H265PpsFields> {
     let (head, mut br) = parse_h265_pps_head(rbsp)?;
     let mut num_tile_columns_minus1 = 0u8;
@@ -1428,11 +1419,126 @@ pub(crate) fn parse_h265_pps_fields(rbsp: &[u8]) -> Option<H265PpsFields> {
     })
 }
 
+// a tile's place in the picture, in luma samples
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct H265TileRegion {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+// the tile column and row boundaries of H.265 6.5.1, in coding tree blocks
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct H265TileGrid {
+    column_boundaries: Vec<u32>,
+    row_boundaries: Vec<u32>,
+    ctb_log2_size: u32,
+    picture_width: u32,
+    picture_height: u32,
+}
+
+impl H265TileGrid {
+    pub(crate) fn new(sps: &H265SliceSps, pps: &H265PpsFields) -> Option<Self> {
+        let ctb_size = 1u32 << sps.ctb_log2_size;
+        let width_in_ctbs = sps.pic_width_in_luma_samples.div_ceil(ctb_size);
+        let height_in_ctbs = sps.pic_height_in_luma_samples.div_ceil(ctb_size);
+        let column_boundaries = tile_boundaries(
+            width_in_ctbs,
+            u32::from(pps.num_tile_columns_minus1) + 1,
+            pps.uniform_spacing_flag,
+            &pps.column_width_minus1,
+        )?;
+        let row_boundaries = tile_boundaries(
+            height_in_ctbs,
+            u32::from(pps.num_tile_rows_minus1) + 1,
+            pps.uniform_spacing_flag,
+            &pps.row_height_minus1,
+        )?;
+        Some(Self {
+            column_boundaries,
+            row_boundaries,
+            ctb_log2_size: sps.ctb_log2_size,
+            picture_width: sps.pic_width_in_luma_samples,
+            picture_height: sps.pic_height_in_luma_samples,
+        })
+    }
+
+    fn columns(&self) -> usize {
+        self.column_boundaries.len() - 1
+    }
+
+    pub(crate) fn tile_count(&self) -> usize {
+        self.columns() * (self.row_boundaries.len() - 1)
+    }
+
+    // tiles count in raster order, the order the tile scan visits them
+    pub(crate) fn tile_of(&self, ctb_address: u32) -> usize {
+        let width_in_ctbs = self.column_boundaries[self.columns()];
+        let column = boundary_index(&self.column_boundaries, ctb_address % width_in_ctbs);
+        let row = boundary_index(&self.row_boundaries, ctb_address / width_in_ctbs);
+        row * self.columns() + column
+    }
+
+    pub(crate) fn first_ctb(&self, tile: usize) -> u32 {
+        let width_in_ctbs = self.column_boundaries[self.columns()];
+        let column = self.column_boundaries[tile % self.columns()];
+        let row = self.row_boundaries[tile / self.columns()];
+        row * width_in_ctbs + column
+    }
+
+    pub(crate) fn region(&self, tile: usize) -> H265TileRegion {
+        let column = tile % self.columns();
+        let row = tile / self.columns();
+        let samples = |ctbs: u32, limit: u32| {
+            (u64::from(ctbs) << self.ctb_log2_size).min(u64::from(limit)) as u32
+        };
+        let x = samples(self.column_boundaries[column], self.picture_width);
+        let y = samples(self.row_boundaries[row], self.picture_height);
+        H265TileRegion {
+            x,
+            y,
+            width: samples(self.column_boundaries[column + 1], self.picture_width) - x,
+            height: samples(self.row_boundaries[row + 1], self.picture_height) - y,
+        }
+    }
+}
+
+// colBd or rowBd of H.265 (6-3) to (6-6): every tile one coding tree block or more
+fn tile_boundaries(
+    picture_ctbs: u32,
+    tiles: u32,
+    uniform_spacing: bool,
+    explicit_sizes_minus1: &[u16],
+) -> Option<Vec<u32>> {
+    if tiles > picture_ctbs {
+        return None;
+    }
+    let mut boundaries: Vec<u32> = Vec::with_capacity(tiles as usize + 1);
+    boundaries.push(0);
+    for tile in 0..tiles {
+        let end = if uniform_spacing {
+            ((u64::from(tile) + 1) * u64::from(picture_ctbs) / u64::from(tiles)) as u32
+        } else if tile + 1 == tiles {
+            picture_ctbs
+        } else {
+            let start = *boundaries.last()?;
+            start.checked_add(u32::from(*explicit_sizes_minus1.get(tile as usize)?) + 1)?
+        };
+        if end <= *boundaries.last()? || end > picture_ctbs {
+            return None;
+        }
+        boundaries.push(end);
+    }
+    Some(boundaries)
+}
+
+// the tile column or row holding `ctb`, which is inside the picture
+fn boundary_index(boundaries: &[u32], ctb: u32) -> usize {
+    boundaries.partition_point(|&boundary| boundary <= ctb) - 1
+}
+
 // starts at vui_parameters_present_flag and ends after the extension flags
-#[cfg_attr(
-    not(any(feature = "vulkan-video", feature = "mp4-cenc")),
-    allow(dead_code)
-)]
 pub(crate) fn read_h265_sps_vui_and_extensions(
     br: &mut BitReader,
     sps_max_sub_layers_minus1: u32,
@@ -1455,6 +1561,9 @@ pub(crate) struct H265SliceSps {
     pub sps_seq_parameter_set_id: u32,
     pub separate_colour_plane_flag: bool,
     pub chroma_array_type: u32,
+    pub pic_width_in_luma_samples: u32,
+    pub pic_height_in_luma_samples: u32,
+    pub ctb_log2_size: u32,
     pub pic_size_in_ctbs_y: u32,
     pub log2_max_pic_order_cnt_lsb: u32,
     pub short_term_rps: Vec<H265ShortTermRps>,
@@ -1466,7 +1575,6 @@ pub(crate) struct H265SliceSps {
 }
 
 // screen content coding adds slice header syntax that h265_slice_header_len does not read
-#[cfg_attr(not(feature = "mp4-cenc"), allow(dead_code))]
 pub(crate) fn parse_h265_slice_sps(rbsp: &[u8]) -> Option<H265SliceSps> {
     let (head, mut br) = parse_h265_sps_head(rbsp)?;
     let sps_max_sub_layers_minus1 = u32::from(head.sps_max_sub_layers_minus1);
@@ -1497,6 +1605,9 @@ pub(crate) fn parse_h265_slice_sps(rbsp: &[u8]) -> Option<H265SliceSps> {
         } else {
             head.chroma_format_idc
         },
+        pic_width_in_luma_samples: head.pic_width_in_luma_samples,
+        pic_height_in_luma_samples: head.pic_height_in_luma_samples,
+        ctb_log2_size,
         pic_size_in_ctbs_y,
         log2_max_pic_order_cnt_lsb: middle.log2_max_pic_order_cnt_lsb_minus4? + 4,
         short_term_rps: middle.short_term_rps,
@@ -1521,38 +1632,101 @@ const H265_MAX_SLICE_SEGMENT_HEADER_EXTENSION_LENGTH: u32 = 256;
 const H265_SLICE_TYPE_B: u32 = 0;
 const H265_SLICE_TYPE_P: u32 = 1;
 
-// the escaped length of the whole slice segment header, NAL header included
-#[cfg_attr(not(feature = "mp4-cenc"), allow(dead_code))]
-pub(crate) fn h265_slice_header_len(
-    nal: &[u8],
-    sps: &[H265SliceSps],
-    pps: &[H265PpsFields],
-) -> Option<usize> {
-    let nal_unit_type = (nal.first()? >> 1) & 0x3F;
+// H.265 7.4.3.2.1 and 7.4.3.3.1
+const H265_MAX_SPS_ID: u32 = 15;
+const H265_MAX_PPS_ID: u8 = 63;
+
+// the SPS and PPS of each id that slice segment headers are read against, newest first in effect
+#[derive(Debug, Default)]
+pub(crate) struct H265SliceParameterSets {
+    pub sps: Vec<H265SliceSps>,
+    pub pps: Vec<H265PpsFields>,
+}
+
+impl H265SliceParameterSets {
+    // takes any NAL unit with its header, keeps an SPS or PPS, and is None for a malformed one
+    pub(crate) fn remember(&mut self, nal: &[u8]) -> Option<()> {
+        let nal_unit_type = h265_nal_type(nal)?;
+        if nal_unit_type != SPS_NUT && nal_unit_type != PPS_NUT {
+            return Some(());
+        }
+        let rbsp = strip_emulation_prevention(nal.get(2..)?);
+        if nal_unit_type == SPS_NUT {
+            let sps = parse_h265_slice_sps(&rbsp)
+                .filter(|sps| sps.sps_seq_parameter_set_id <= H265_MAX_SPS_ID)?;
+            remember_parameter_set(&mut self.sps, sps, |sps| sps.sps_seq_parameter_set_id);
+        } else {
+            let pps = parse_h265_pps_fields(&rbsp)
+                .filter(|pps| pps.head.poc.pps_pic_parameter_set_id <= H265_MAX_PPS_ID)?;
+            remember_parameter_set(&mut self.pps, pps, |pps| {
+                u32::from(pps.head.poc.pps_pic_parameter_set_id)
+            });
+        }
+        Some(())
+    }
+}
+
+// the slice segment header fields through slice_segment_address, with the sets the slice names
+#[derive(Debug)]
+pub(crate) struct H265SliceSegmentStart<'a> {
+    pub sps: &'a H265SliceSps,
+    pub pps: &'a H265PpsFields,
+    pub dependent_slice_segment_flag: bool,
+    // in coding tree blocks, raster scan
+    pub slice_segment_address: u32,
+}
+
+pub(crate) fn read_h265_slice_segment_start<'a>(
+    br: &mut BitReader,
+    nal_unit_type: u8,
+    sets: &'a H265SliceParameterSets,
+) -> Option<H265SliceSegmentStart<'a>> {
     let is_irap = (16..=23).contains(&nal_unit_type);
-    let is_idr = nal_unit_type == 19 || nal_unit_type == 20;
-    let mut br = BitReader::skipping_emulation_prevention(nal.get(2..)?);
     let first_slice_segment_in_pic_flag = br.read_bit()? == 1;
     if is_irap {
         br.read_bit()?; // no_output_of_prior_pics_flag
     }
     let slice_pic_parameter_set_id = br.read_ue()?;
-    let pps = pps.iter().find(|pps| {
+    let pps = sets.pps.iter().find(|pps| {
         u32::from(pps.head.poc.pps_pic_parameter_set_id) == slice_pic_parameter_set_id
     })?;
-    let sps = sps
+    let sps = sets
+        .sps
         .iter()
         .find(|sps| sps.sps_seq_parameter_set_id == pps.head.pps_seq_parameter_set_id)?;
     if pps.pps_scc_extension_flag {
         return None;
     }
     let mut dependent_slice_segment_flag = false;
+    let mut slice_segment_address = 0;
     if !first_slice_segment_in_pic_flag {
         if pps.head.dependent_slice_segments_enabled_flag == 1 {
             dependent_slice_segment_flag = br.read_bit()? == 1;
         }
-        br.read_bits(ceil_log2(sps.pic_size_in_ctbs_y))?; // slice_segment_address
+        slice_segment_address = br
+            .read_bits(ceil_log2(sps.pic_size_in_ctbs_y))
+            .filter(|&address| address < sps.pic_size_in_ctbs_y)?;
     }
+    Some(H265SliceSegmentStart {
+        sps,
+        pps,
+        dependent_slice_segment_flag,
+        slice_segment_address,
+    })
+}
+
+// the escaped length of the whole slice segment header, NAL header included
+#[cfg_attr(not(feature = "mp4-cenc"), allow(dead_code))]
+pub(crate) fn h265_slice_header_len(nal: &[u8], sets: &H265SliceParameterSets) -> Option<usize> {
+    let nal_unit_type = (nal.first()? >> 1) & 0x3F;
+    let is_idr = nal_unit_type == 19 || nal_unit_type == 20;
+    let mut br = BitReader::skipping_emulation_prevention(nal.get(2..)?);
+    let H265SliceSegmentStart {
+        sps,
+        pps,
+        dependent_slice_segment_flag,
+        ..
+    } = read_h265_slice_segment_start(&mut br, nal_unit_type, sets)?;
     if !dependent_slice_segment_flag {
         read_h265_independent_slice_fields(&mut br, sps, pps, is_idr)?;
     }
@@ -3229,5 +3403,59 @@ mod tests {
         let bytes = inter_predicted_rps(None, shift, &flags);
         let (parsed, _) = parse_rps(&bytes, 1, 2, core::slice::from_ref(&reference));
         assert_eq!(parsed, (vec![], positive));
+    }
+
+    #[test]
+    fn uniform_tile_spacing_splits_the_picture_evenly() {
+        assert_eq!(tile_boundaries(5, 2, true, &[]), Some(vec![0, 2, 5]));
+        assert_eq!(tile_boundaries(6, 3, true, &[]), Some(vec![0, 2, 4, 6]));
+    }
+
+    #[test]
+    fn explicit_tile_sizes_leave_the_rest_to_the_last_tile() {
+        assert_eq!(tile_boundaries(5, 2, false, &[2]), Some(vec![0, 3, 5]));
+        assert_eq!(
+            tile_boundaries(10, 3, false, &[0, 3]),
+            Some(vec![0, 1, 5, 10])
+        );
+    }
+
+    #[test]
+    fn tile_layouts_that_leave_a_tile_empty_are_refused() {
+        assert_eq!(tile_boundaries(2, 3, true, &[]), None);
+        assert_eq!(tile_boundaries(5, 2, false, &[4]), None);
+        assert_eq!(tile_boundaries(5, 3, false, &[2]), None);
+        assert_eq!(tile_boundaries(5, 2, false, &[u16::MAX]), None);
+    }
+
+    // tools/h265-tiles-fixture.sh writes a non-uniform 2x2 grid, and GPAC's MP4Box -info reads these regions
+    #[test]
+    fn slices_of_the_tiled_fixture_land_in_their_tiles() {
+        let stream = include_bytes!("../tests/fixtures/h265_320x192_tiles_2x2.hevc");
+        let nals = crate::annexb::split_annexb(stream);
+        let mut sets = H265SliceParameterSets::default();
+        for nal in &nals[..3] {
+            sets.remember(nal).unwrap();
+        }
+        let expected = [
+            (0, 0, 192, 128),
+            (192, 0, 128, 128),
+            (0, 128, 192, 64),
+            (192, 128, 128, 64),
+        ];
+        for (tile, slice) in nals[4..8].iter().enumerate() {
+            let mut reader = BitReader::skipping_emulation_prevention(&slice[2..]);
+            let nal_unit_type = h265_nal_type(slice).unwrap();
+            let start = read_h265_slice_segment_start(&mut reader, nal_unit_type, &sets).unwrap();
+            let grid = H265TileGrid::new(start.sps, start.pps).unwrap();
+            assert_eq!(grid.tile_count(), expected.len());
+            assert_eq!(grid.tile_of(start.slice_segment_address), tile);
+            assert_eq!(start.slice_segment_address, grid.first_ctb(tile));
+            let region = grid.region(tile);
+            assert_eq!(
+                (region.x, region.y, region.width, region.height),
+                expected[tile]
+            );
+        }
     }
 }

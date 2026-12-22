@@ -972,6 +972,13 @@ impl<'a> BitReader<'a> {
     }
 }
 
+// a parameter set replaces the one with its id, so the table stays as long as the id range
+pub(crate) fn remember_parameter_set<T>(sets: &mut Vec<T>, set: T, id: impl Fn(&T) -> u32) {
+    let new_id = id(&set);
+    sets.retain(|kept| id(kept) != new_id);
+    sets.push(set);
+}
+
 /// `Ceil(Log2(n))`, the bit width of an index into `n` values (n >= 1).
 pub(crate) fn ceil_log2(n: u32) -> u32 {
     if n <= 1 {
@@ -1055,7 +1062,9 @@ impl BitWriter {
 // MP4, Matroska, FLV and AVI store one access unit per sample, GStreamer's `alignment=au`
 pub(crate) fn sample_alignment(codec: VideoCodec) -> g2g_core::BitstreamAlignment {
     match codec {
-        VideoCodec::H264 | VideoCodec::H265 => g2g_core::BitstreamAlignment::AccessUnit,
+        VideoCodec::H264 | VideoCodec::H265 | VideoCodec::H265Tile => {
+            g2g_core::BitstreamAlignment::AccessUnit
+        }
         _ => g2g_core::BitstreamAlignment::Unspecified,
     }
 }

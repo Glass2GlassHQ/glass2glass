@@ -997,27 +997,12 @@ pub(crate) enum SliceParameterSets {
         sps: Vec<crate::h264parse::H264SpsHead>,
         pps: Vec<crate::h264parse::H264PpsHead>,
     },
-    H265 {
-        sps: Vec<crate::h265parse::H265SliceSps>,
-        pps: Vec<crate::h265parse::H265PpsFields>,
-    },
+    H265(crate::h265parse::H265SliceParameterSets),
 }
 
-// H.264 7.4.2.1.1 and H.265 7.4.3.2.1 / 7.4.3.3.1
+// H.264 7.4.2.1.1
 #[cfg(feature = "mp4-cenc")]
 const H264_MAX_SPS_ID: u32 = 31;
-#[cfg(feature = "mp4-cenc")]
-const H265_MAX_SPS_ID: u32 = 15;
-#[cfg(feature = "mp4-cenc")]
-const H265_MAX_PPS_ID: u8 = 63;
-
-// a parameter set replaces the one with its id, so the table stays as long as the id range
-#[cfg(feature = "mp4-cenc")]
-fn remember_parameter_set<T>(sets: &mut Vec<T>, set: T, id: impl Fn(&T) -> u32) {
-    let new_id = id(&set);
-    sets.retain(|kept| id(kept) != new_id);
-    sets.push(set);
-}
 
 #[cfg(feature = "mp4-cenc")]
 impl SliceParameterSets {
@@ -1027,7 +1012,7 @@ impl SliceParameterSets {
         nal: &[u8],
         scheme: EncryptionScheme,
     ) -> Result<Option<usize>, G2gError> {
-        use crate::annexb::strip_emulation_prevention;
+        use crate::annexb::{remember_parameter_set, strip_emulation_prevention};
         let malformed = || G2gError::CapsMismatch;
         match self {
             SliceParameterSets::H264 { sps, pps } => {
@@ -1061,35 +1046,18 @@ impl SliceParameterSets {
                     _ => Ok(None),
                 }
             }
-            SliceParameterSets::H265 { sps, pps } => {
+            SliceParameterSets::H265(sets) => {
                 let nal_unit_type = (nal.first().ok_or_else(malformed)? >> 1) & 0x3F;
-                let ebsp = nal.get(2..).ok_or_else(malformed)?;
                 match nal_unit_type {
-                    crate::h265parse::SPS_NUT => {
-                        let parsed = crate::h265parse::parse_h265_slice_sps(
-                            &strip_emulation_prevention(ebsp),
-                        )
-                        .filter(|set| set.sps_seq_parameter_set_id <= H265_MAX_SPS_ID)
-                        .ok_or_else(malformed)?;
-                        remember_parameter_set(sps, parsed, |set| set.sps_seq_parameter_set_id);
-                        Ok(None)
-                    }
-                    crate::h265parse::PPS_NUT => {
-                        let parsed = crate::h265parse::parse_h265_pps_fields(
-                            &strip_emulation_prevention(ebsp),
-                        )
-                        .filter(|set| set.head.poc.pps_pic_parameter_set_id <= H265_MAX_PPS_ID)
-                        .ok_or_else(malformed)?;
-                        remember_parameter_set(pps, parsed, |set| {
-                            u32::from(set.head.poc.pps_pic_parameter_set_id)
-                        });
+                    crate::h265parse::SPS_NUT | crate::h265parse::PPS_NUT => {
+                        sets.remember(nal).ok_or_else(malformed)?;
                         Ok(None)
                     }
                     // VCL types 10..=15 and 22..=31 are reserved and carry no slice
                     0..=9 | 16..=21 => match scheme {
                         EncryptionScheme::Cenc { .. } => Ok(Some(2)),
                         EncryptionScheme::Cbcs { .. } => {
-                            crate::h265parse::h265_slice_header_len(nal, sps, pps)
+                            crate::h265parse::h265_slice_header_len(nal, sets)
                                 .map(Some)
                                 .ok_or_else(malformed)
                         }
@@ -1415,10 +1383,7 @@ mod tests {
     }
 
     fn h265_track() -> SliceParameterSets {
-        SliceParameterSets::H265 {
-            sps: Vec::new(),
-            pps: Vec::new(),
-        }
+        SliceParameterSets::H265(Default::default())
     }
 
     fn assert_slice_header_lengths(

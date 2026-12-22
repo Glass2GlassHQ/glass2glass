@@ -1766,6 +1766,11 @@ pub fn default_registry() -> Registry {
         "deinterleave",
         |outputs| Box::new(crate::deinterleave::DeinterleaveN::new(outputs)),
     ));
+    // port 0 is the tile base and each later port one tile in raster order, so a 2x2 grid links five branches
+    reg.register_demux(g2g_core::runtime::DemuxFactory::new(
+        "h265tilesplit",
+        |outputs| Box::new(crate::h265tilesplit::H265TileSplit::new(outputs)),
+    ));
     // Subtitle-overlay fan-in (M477): the launch-line sibling of the single-input
     // `textoverlay` above, the analog of GStreamer's `textoverlay` text_sink
     // request pad. A `TextOverlayN` merges an RGBA8 video pad (input 0) and a timed

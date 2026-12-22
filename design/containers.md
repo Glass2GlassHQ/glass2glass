@@ -1513,6 +1513,26 @@ are `heic` for the Main and Main Still Picture profiles, `heix` for the others,
 and `avif`, `mif1` and `miaf` for AV1. The file goes out at Eos, and a second
 frame fails the run.
 
+## H.265 tiles
+
+`h265tilesplit` is GPAC's `tilesplit`: one H.265 stream in, the tile base on
+port 0 and one stream per tile on the later ports, in raster order. GStreamer
+has no equivalent. The port count comes from the linked branches, and a stream
+whose PPS has another tile count fails with `PortCountMismatch`. Each slice
+segment goes to the tile holding its `slice_segment_address`, and every other
+NAL unit, parameter sets and SEI included, goes to the base, as GPAC splits
+them. A picture where some tile has no slice starting at its first coding tree
+block fails the push, because one of its slices crosses a tile edge. Tile ports
+carry `VideoCodec::H265Tile` at the tile's size, which no decoder accepts. Every
+output takes the access unit's timing and keyframe flag. As in GPAC, nothing
+checks that the tiles are motion-constrained, so a tile decodes alone only from
+an encoder that keeps motion vectors inside the tile (kvazaar's
+`mv-constraint=frametilemargin`, which `tools/h265-tiles-fixture.sh` uses).
+
+The tile grid follows H.265 6.5.1 (`h265parse::H265TileGrid`), with uniform or
+explicit column widths and row heights, and refuses a layout that leaves a tile
+without a coding tree block.
+
 ## Channel count negotiation and audioconvert
 
 An audio decoder fixates its output caps even when a demuxer only knows the
