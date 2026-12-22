@@ -4026,6 +4026,15 @@ pub(crate) fn trun_data_offset(trun: &[u8]) -> Result<Option<i32>, G2gError> {
     Ok(Some(be32(trun, 8)? as i32))
 }
 
+pub(crate) fn trun_first_sample_flags(trun: &[u8]) -> Result<Option<u32>, G2gError> {
+    let flags = be32(trun, 0)? & 0x00FF_FFFF;
+    if flags & 0x004 == 0 {
+        return Ok(None);
+    }
+    let at = if flags & 0x001 != 0 { 12 } else { 8 };
+    Ok(Some(be32(trun, at)?))
+}
+
 pub(crate) fn trun_first_sample_is_sync(trun: &[u8]) -> Result<bool, G2gError> {
     let flags = be32(trun, 0)? & 0x00FF_FFFF;
     // version/flags + sample_count, then the optional fields in declaration order.
@@ -4033,8 +4042,8 @@ pub(crate) fn trun_first_sample_is_sync(trun: &[u8]) -> Result<bool, G2gError> {
     if flags & 0x001 != 0 {
         at += 4; // data_offset
     }
-    if flags & 0x004 != 0 {
-        return Ok(be32(trun, at)? & NON_SYNC == 0); // first_sample_flags
+    if let Some(first_sample_flags) = trun_first_sample_flags(trun)? {
+        return Ok(first_sample_flags & NON_SYNC == 0);
     }
     if flags & 0x400 != 0 {
         if flags & 0x100 != 0 {
@@ -4058,85 +4067,93 @@ pub(crate) struct TrunSample {
     pub(crate) sync: Option<bool>,
 }
 
-/// `trun` (v0 or v1). A `trun` that omits the per-sample duration, size or
-/// flags takes them from `defaults`; a duration neither
-/// carries is `0`, but a *size* neither carries is fatal (the samples could not
-/// be split). Both versions read the per-sample composition-time offset signed,
-/// as ffmpeg does, since encoders write negative offsets into v0 too.
-pub(crate) fn parse_trun(
+pub(crate) const TRUN_SAMPLE_DURATION: u32 = 0x100;
+pub(crate) const TRUN_SAMPLE_SIZE: u32 = 0x200;
+pub(crate) const TRUN_SAMPLE_FLAGS: u32 = 0x400;
+pub(crate) const TRUN_COMPOSITION_OFFSET: u32 = 0x800;
+
+// the fields a `trun` states for one sample, the first one's flags also from its first_sample_flags
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TrunRecord {
+    pub(crate) duration: Option<u32>,
+    pub(crate) size: Option<u32>,
+    pub(crate) flags: Option<u32>,
+    pub(crate) composition_offset: Option<i64>,
+}
+
+/// The records of a `trun` (v0 or v1). Both versions read the per-sample
+/// composition-time offset signed, as ffmpeg does, since encoders write negative
+/// offsets into v0 too. A `trun` without per-sample fields does not bound its
+/// own sample count, so `fragment_len` does (each sample occupies bytes there).
+pub(crate) fn trun_records(
     trun: &[u8],
-    defaults: SampleDefaults,
     fragment_len: usize,
-) -> Result<Vec<TrunSample>, G2gError> {
+) -> Result<impl Iterator<Item = TrunRecord> + '_, G2gError> {
     if !matches!(trun.first(), Some(0 | 1)) {
         return Err(G2gError::CapsMismatch); // unknown trun version
     }
     let flags = be32(trun, 0)? & 0x00FF_FFFF;
-    if flags & 0x200 == 0 && defaults.size == 0 {
-        return Err(G2gError::CapsMismatch); // no sample sizes anywhere
-    }
     let count = be32(trun, 4)? as usize;
     let mut at = 8usize;
     if flags & 0x1 != 0 {
         at += 4; // data offset, read by `trun_data_offset`
     }
-    let mut first_sample_flags = defaults.flags;
-    if flags & 0x4 != 0 {
-        first_sample_flags = Some(be32(trun, at)?);
+    let first_sample_flags = trun_first_sample_flags(trun)?;
+    if first_sample_flags.is_some() {
         at += 4;
     }
-    // Each sample consumes at least its 4-byte size plus the optional per-sample
-    // fields, so an untrusted `count` cannot exceed the bytes that remain. Reject
-    // a lying count before reserving capacity for it.
-    let per_sample = if flags & 0x200 != 0 { 4 } else { 0 }
-        + if flags & 0x100 != 0 { 4 } else { 0 }
-        + if flags & 0x400 != 0 { 4 } else { 0 }
-        + if flags & 0x800 != 0 { 4 } else { 0 };
-    // Every field defaulted from the `tfhd` leaves the count unconstrained by the
-    // `trun`, so bound it by the fragment instead (each sample occupies bytes
-    // there); otherwise by the per-sample records the box can hold.
-    let bound = trun
+    let per_sample = [
+        TRUN_SAMPLE_DURATION,
+        TRUN_SAMPLE_SIZE,
+        TRUN_SAMPLE_FLAGS,
+        TRUN_COMPOSITION_OFFSET,
+    ]
+    .iter()
+    .filter(|&&field| flags & field != 0)
+    .count()
+        * 4;
+    let records = trun.get(at..).ok_or(G2gError::CapsMismatch)?;
+    let bound = records
         .len()
-        .saturating_sub(at)
         .checked_div(per_sample)
         .unwrap_or(fragment_len);
     if count > bound {
         return Err(G2gError::CapsMismatch);
     }
-    let mut samples = Vec::with_capacity(count);
-    for index in 0..count {
-        let mut duration = defaults.duration;
-        if flags & 0x100 != 0 {
-            duration = be32(trun, at)?;
-            at += 4;
+    Ok((0..count).map(move |index| {
+        let mut fields = records[index * per_sample..][..per_sample]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|field| u32::from_be_bytes(*field));
+        let mut stated = |field: u32| (flags & field != 0).then(|| fields.next()).flatten();
+        TrunRecord {
+            duration: stated(TRUN_SAMPLE_DURATION),
+            size: stated(TRUN_SAMPLE_SIZE),
+            flags: stated(TRUN_SAMPLE_FLAGS).or(first_sample_flags.filter(|_| index == 0)),
+            composition_offset: stated(TRUN_COMPOSITION_OFFSET).map(read_composition_offset),
         }
-        let mut size = defaults.size;
-        if flags & 0x200 != 0 {
-            size = be32(trun, at)?;
-            at += 4;
-        }
-        let mut sample_flags = if index == 0 {
-            first_sample_flags
-        } else {
-            defaults.flags
-        };
-        if flags & 0x400 != 0 {
-            sample_flags = Some(be32(trun, at)?);
-            at += 4;
-        }
-        let mut composition_offset = 0;
-        if flags & 0x800 != 0 {
-            composition_offset = read_composition_offset(be32(trun, at)?);
-            at += 4;
-        }
-        samples.push(TrunSample {
-            size,
-            duration,
-            composition_offset,
-            sync: sample_flags.map(sample_flags_sync),
-        });
+    }))
+}
+
+/// A `trun` that omits the per-sample duration, size or flags takes them from
+/// `defaults`; a duration neither carries is `0`, but a *size* neither carries is
+/// fatal (the samples could not be split).
+pub(crate) fn parse_trun(
+    trun: &[u8],
+    defaults: SampleDefaults,
+    fragment_len: usize,
+) -> Result<Vec<TrunSample>, G2gError> {
+    if be32(trun, 0)? & TRUN_SAMPLE_SIZE == 0 && defaults.size == 0 {
+        return Err(G2gError::CapsMismatch); // no sample sizes anywhere
     }
-    Ok(samples)
+    let samples = trun_records(trun, fragment_len)?.map(|record| TrunSample {
+        size: record.size.unwrap_or(defaults.size),
+        duration: record.duration.unwrap_or(defaults.duration),
+        composition_offset: record.composition_offset.unwrap_or(0),
+        sync: record.flags.or(defaults.flags).map(sample_flags_sync),
+    });
+    Ok(samples.collect())
 }
 
 #[derive(Debug, Clone, Copy)]

@@ -444,9 +444,6 @@ libraries installed.
 ## Properties / introspection / DSL
 
 - A GUI / tooling introspection surface beyond the text dump.
-- `g2g-discover --boxes`: print the KID, IV size and pattern of each `seig`
-  entry in an `sgpd`, and each `trun` sample's size, duration, flags and
-  composition offset.
 
 ## GStreamer element coverage
 

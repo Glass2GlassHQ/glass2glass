@@ -82,7 +82,7 @@ use crate::flacparse::{
     native_header_from_streaminfo, parse_frame_header, parse_streaminfo, streaminfo_body,
 };
 use crate::flactag::FLAC_MARKER;
-use crate::fmp4::{MPEG1_AUDIO_OBJECT_TYPE, MPEG4_VISUAL_OBJECT_TYPE};
+use crate::fmp4::{MPEG1_AUDIO_OBJECT_TYPE, MPEG4_VISUAL_OBJECT_TYPE, TRUN_COMPOSITION_OFFSET};
 use crate::fmp4mux::{
     av1c_record, av2_config_boxes, h26x_sample_config, video_sample, visual_sample_entry,
     vp9_vpcc_record, VideoGeometry, VP8_VPCC_RECORD, VPCC_RECORD_LEN,
@@ -131,7 +131,6 @@ const TEXT_TIMESCALE: u32 = 1_000;
 const MOVIE_TIMESCALE: u32 = 1000;
 const DEFAULT_VIDEO_DURATION_NS: u64 = 33_333_333;
 const TRUN_FLAGS: u32 = 0x000701;
-const TRUN_COMPOSITION_OFFSET: u32 = 0x000800;
 
 /// What an input pad carries, learned from its negotiated caps at configure.
 #[derive(Debug, Clone, Copy)]

@@ -14,11 +14,15 @@ use crate::annexb::{
 };
 use crate::av1parse::obu_ranges;
 use crate::bereader::be_u16;
-use crate::cenc::{parse_pssh, parse_sinf, CencDefaults, SampleCrypt};
+use crate::cenc::{
+    parse_pssh, parse_sgpd_entries, parse_sinf, CencDefaults, CencScheme, SampleCrypt,
+};
 use crate::fmp4::{
     entry_dimensions, find_trak_by_id, moof_samples, moov_holds_samples, parse_all_tracks,
     progressive_track_indexes, read_mdhd, read_tfdt, read_tkhd, tfhd_defaults, trun_data_offset,
-    FragmentStarts, SoundDescription, TrackKind, VISUAL_SAMPLE_ENTRY_CHILDREN_AT,
+    trun_first_sample_flags, trun_records, FragmentStarts, SoundDescription, TrackKind,
+    TRUN_COMPOSITION_OFFSET, TRUN_SAMPLE_DURATION, TRUN_SAMPLE_FLAGS, TRUN_SAMPLE_SIZE,
+    VISUAL_SAMPLE_ENTRY_CHILDREN_AT,
 };
 use crate::h265parse::{H265Codec, PPS_NUT, SPS_NUT};
 use crate::mp4box::{
@@ -82,11 +86,18 @@ fn write_box(
         span.end - span.start,
         indent = depth * INDENT_PER_LEVEL,
     ));
-    match box_fields(span, &data[span.start..span.end], enclosing) {
-        Ok(fields) => out.push_str(&fields),
-        Err(_) => out.push_str(" malformed"),
-    }
+    let decoded = box_fields(span, &data[span.start..span.end], enclosing)
+        .and_then(|fields| Ok((fields, box_entries(span)?)));
+    let (fields, entries) = decoded.unwrap_or_else(|_| (String::from(" malformed"), Vec::new()));
+    out.push_str(&fields);
     out.push('\n');
+    for entry in entries {
+        out.push_str(&format!(
+            "{:indent$}{entry}\n",
+            "",
+            indent = (depth + 1) * INDENT_PER_LEVEL,
+        ));
+    }
     let Some(children_at) = children_offset(span, enclosing) else {
         return;
     };
@@ -302,15 +313,7 @@ fn box_fields(
                 .sinf_protection
                 .as_ref()
                 .ok_or(G2gError::CapsMismatch)?;
-            format!(
-                " protected={} per_sample_iv_size={} pattern={}:{} kid={} constant_iv={}",
-                u8::from(protection.is_protected),
-                protection.per_sample_iv_size,
-                protection.crypt_byte_block,
-                protection.skip_byte_block,
-                hex_encode(&protection.kid),
-                hex_encode(&protection.constant_iv)
-            )
+            protection_fields(protection)
         }
         b"pssh" => {
             let pssh = parse_pssh(whole_box).ok_or(G2gError::CapsMismatch)?;
@@ -376,8 +379,12 @@ fn box_fields(
                 Some(data_offset) => format!(" data_offset={data_offset}"),
                 None => String::new(),
             };
+            let first_sample_flags = match trun_first_sample_flags(payload)? {
+                Some(sample_flags) => format!(" first_sample_flags=0x{sample_flags:x}"),
+                None => String::new(),
+            };
             format!(
-                " flags=0x{:x} sample_count={}{data_offset}",
+                " flags=0x{:x} sample_count={}{data_offset}{first_sample_flags}",
                 full_box_flags(payload)?,
                 be32(payload, 4)?
             )
@@ -398,6 +405,67 @@ fn box_fields(
         b"uuid" => format!(" extended_type={}", hex_encode(bytes_at(payload, 0, 16)?)),
         _ => String::new(),
     })
+}
+
+fn protection_fields(protection: &CencDefaults) -> String {
+    format!(
+        " protected={} per_sample_iv_size={} pattern={}:{} kid={} constant_iv={}",
+        u8::from(protection.is_protected),
+        protection.per_sample_iv_size,
+        protection.crypt_byte_block,
+        protection.skip_byte_block,
+        hex_encode(&protection.kid),
+        hex_encode(&protection.constant_iv)
+    )
+}
+
+fn box_entries(span: &BoxSpan<'_>) -> Result<Vec<String>, G2gError> {
+    match span.kind {
+        b"sgpd" => seig_entries(span.payload),
+        b"trun" => trun_sample_entries(span.payload),
+        _ => Ok(Vec::new()),
+    }
+}
+
+fn seig_entries(sgpd: &[u8]) -> Result<Vec<String>, G2gError> {
+    // ISO/IEC 14496-12 editions disagree on where the entries of a version 2 box start
+    if bytes_at(sgpd, 4, 4)? != b"seig" || byte_at(sgpd, 0)? > 1 {
+        return Ok(Vec::new());
+    }
+    // seig entries have one layout under every scheme
+    let entries = parse_sgpd_entries(sgpd, CencScheme::Cenc)?;
+    let lines = entries
+        .iter()
+        .zip(1..)
+        .map(|(entry, number)| format!("entry={number}{}", protection_fields(entry)));
+    Ok(lines.collect())
+}
+
+fn trun_sample_entries(trun: &[u8]) -> Result<Vec<String>, G2gError> {
+    const PER_SAMPLE_FIELDS: u32 =
+        TRUN_SAMPLE_DURATION | TRUN_SAMPLE_SIZE | TRUN_SAMPLE_FLAGS | TRUN_COMPOSITION_OFFSET;
+    if full_box_flags(trun)? & PER_SAMPLE_FIELDS == 0 {
+        return Ok(Vec::new());
+    }
+    let samples = trun_records(trun, trun.len())?
+        .zip(1..)
+        .map(|(record, number)| {
+            let mut fields = format!("sample={number}");
+            if let Some(size) = record.size {
+                fields.push_str(&format!(" size={size}"));
+            }
+            if let Some(duration) = record.duration {
+                fields.push_str(&format!(" duration={duration}"));
+            }
+            if let Some(sample_flags) = record.flags {
+                fields.push_str(&format!(" flags=0x{sample_flags:x}"));
+            }
+            if let Some(composition_offset) = record.composition_offset {
+                fields.push_str(&format!(" composition_offset={composition_offset}"));
+            }
+            fields
+        });
+    Ok(samples.collect())
 }
 
 fn sample_entry_fields(span: &BoxSpan<'_>, enclosing: &EnclosingBoxes) -> Result<String, G2gError> {

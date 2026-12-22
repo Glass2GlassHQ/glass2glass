@@ -923,7 +923,10 @@ fn find_grouping<'a>(container: &'a [u8], kind: &[u8; 4], grouping: &[u8; 4]) ->
 /// `default_length`(4, v1+), `default_sample_description_index`(4, v2+),
 /// entry_count(4), then the entries (each preceded by its own length when v1
 /// declares `default_length == 0`).
-fn parse_sgpd_entries(sgpd: &[u8], scheme: CencScheme) -> Result<Vec<CencDefaults>, G2gError> {
+pub(crate) fn parse_sgpd_entries(
+    sgpd: &[u8],
+    scheme: CencScheme,
+) -> Result<Vec<CencDefaults>, G2gError> {
     let version = *sgpd.first().ok_or(G2gError::CapsMismatch)?;
     if version > 1 {
         // v2 inserts a default sample description index, but the editions of

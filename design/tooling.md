@@ -394,6 +394,10 @@ the boxes used to debug packaging: `ftyp`/`styp`, `mvhd`/`tkhd`/`mdhd`/`hdlr`,
 `stsd` with its sample entries and `avcC`/`hvcC`/`av1C`/`esds`, the protection
 boxes (`frma`, `schm`, `tenc`, `pssh`, `senc`, `saiz`, `saio`, `sbgp`, `sgpd`),
 the fragment boxes (`mfhd`, `tfhd`, `tfdt`, `trun`), and `sidx`, `emsg` and `prft`.
+Under an `sgpd` of `seig` groups it prints one line per entry with the KID, IV size
+and pattern, and under a `trun` one line per sample with the fields the `trun`
+states: size, duration, flags and composition offset. A sample's other values are
+the defaults on the `tfhd` line.
 Other boxes print type, offset and size only. The walk reuses `mp4box::box_spans`
 and the demuxers' field readers. Nesting stops at 32 levels, a box that fails
 to decode is marked `malformed`, and a box cut short by the end of its parent or
