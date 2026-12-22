@@ -737,7 +737,7 @@ collection (`take_earliest_by`'s sibling `take_round`) a compositor / audio mixe
 uses, where every input contributes one item per output.
 
 In a live pipeline the muxers that merge this way (`InterleaveMux`, `flvmux`,
-`mpegtsmux`, `mpegpsmux`, `mp4mux`, `matroskamux`, `oggmux`, `avimux`) stop waiting on an input
+`mpegtsmux`, `mpegpsmux`, `mp4mux`, `matroskamux`, `oggmux`, `avimux`, `mxfmux`) stop waiting on an input
 that stalls without Eos, as `GstAggregator` does on its live timeout. They ask for
 a 40 ms deadline tick, gst's step when no frame rate is known, and drain with
 `take_earliest_or_due_by`. It releases the earliest queued frame past the empty

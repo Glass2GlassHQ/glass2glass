@@ -1,0 +1,742 @@
+// Copyright (C) 2026 Aaron Boxer <boxerab@protonmail.com>
+//
+// SPDX-License-Identifier: MPL-2.0
+
+use core::future::Future;
+use core::pin::Pin;
+
+use alloc::boxed::Box;
+use alloc::collections::VecDeque;
+use alloc::vec::Vec;
+
+use g2g_core::log::{short_type_name, Target};
+use g2g_core::memory::{DomainSet, MemoryDomainKind};
+use g2g_core::{
+    g2g_error, g2g_warn, ByteStreamEncoding, Caps, CapsConstraint, CapsSet, ConfigureOutcome, Dim,
+    ElementMetadata, Frame, FrameTiming, G2gError, MultiInputElement, OutputSink, PipelineClock,
+    PipelinePacket, PixelAspect, PropError, PropValue, PropertySpec, Rate, VideoCodec,
+};
+
+use crate::annexb::{h264_nal_type, nal_units_any, strip_emulation_prevention};
+use crate::display_aspect::display_aspect;
+use crate::h264parse::{parse_h264_sps_head, H264_NAL_SPS};
+use crate::livemux::{wall_clock_ns, LiveMuxDeadline, LIVE_MUX_PROPS};
+use crate::mpeg2video::{parse_sequence_header, sequence_profile};
+use crate::mux::{
+    missing_header_config, push_muxed_bytes, push_muxed_overwrite, refused_input,
+    refused_input_because, video_header_config,
+};
+use crate::mxf::Rational;
+use crate::mxfwrite::{
+    edit_rate, AvcProfile, ChromaSubsampling, ContentPackage, FileIdentity, MxfWriter,
+    PictureEssence, SoundEssence,
+};
+
+// sound alone is cut at ffmpeg's and gst's default picture rate
+const SOUND_ONLY_EDIT_RATE: Rational = Rational {
+    numerator: 25,
+    denominator: 1,
+};
+// gst's qtmux fills or cuts raw audio that drifts further than this from its timestamps
+const MAX_SOUND_DRIFT_NS: u64 = 40_000_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PictureFormat {
+    codec: VideoCodec,
+    width: u32,
+    height: u32,
+    pixel_aspect: PixelAspect,
+    edit_rate: Rational,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InputFormat {
+    Picture(PictureFormat),
+    Sound(SoundEssence),
+}
+
+impl InputFormat {
+    fn of(caps: &Caps) -> Option<Self> {
+        match caps {
+            Caps::CompressedVideo {
+                codec: codec @ (VideoCodec::H264 | VideoCodec::Mpeg2),
+                width: Dim::Fixed(width),
+                height: Dim::Fixed(height),
+                framerate: Rate::Fixed(framerate),
+                pixel_aspect,
+                ..
+            } => Some(Self::Picture(PictureFormat {
+                codec: *codec,
+                width: *width,
+                height: *height,
+                pixel_aspect: *pixel_aspect,
+                edit_rate: edit_rate(*framerate)?,
+            })),
+            Caps::Audio {
+                format,
+                channels,
+                sample_rate,
+                ..
+            } => SoundEssence::new(*format, *channels, *sample_rate).map(Self::Sound),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct SoundTrack {
+    essence: SoundEssence,
+    // held until the file's start time is known
+    arrived: Vec<Frame>,
+    // samples waiting for their edit unit
+    pending: VecDeque<u8>,
+    placed_samples: u64,
+    ended: bool,
+}
+
+impl SoundTrack {
+    fn pending_samples(&self) -> u64 {
+        (self.pending.len() / self.essence.block_bytes()) as u64
+    }
+
+    fn place(&mut self, bytes: &[u8], pts_ns: Option<u64>, start_ns: u64) {
+        let block = self.essence.block_bytes();
+        let samples_in = |ns: u64| {
+            let samples = u128::from(ns) * u128::from(self.essence.sample_rate);
+            ((samples + 500_000_000) / 1_000_000_000) as u64
+        };
+        // the first samples go exactly where their timestamp says
+        let drift = match self.placed_samples {
+            0 => 0,
+            _ => samples_in(MAX_SOUND_DRIFT_NS),
+        };
+        let mut skipped = 0;
+        if let Some(pts_ns) = pts_ns {
+            let early = samples_in(start_ns.saturating_sub(pts_ns));
+            let at = samples_in(pts_ns.saturating_sub(start_ns));
+            if at > self.placed_samples + drift {
+                let silence = at - self.placed_samples;
+                self.pending
+                    .extend(core::iter::repeat_n(0, silence as usize * block));
+                self.placed_samples += silence;
+            } else if at + drift < self.placed_samples + early {
+                skipped = self.placed_samples + early - at;
+            }
+        }
+        let skipped_bytes = bytes.len().min(skipped as usize * block);
+        let kept = &bytes[skipped_bytes..];
+        self.pending.extend(kept);
+        self.placed_samples += (kept.len() / block) as u64;
+    }
+
+    // silence stands in for samples that never came
+    fn take(&mut self, samples: u64) -> Vec<u8> {
+        let wanted = samples as usize * self.essence.block_bytes();
+        let mut bytes: Vec<u8> = self
+            .pending
+            .drain(..wanted.min(self.pending.len()))
+            .collect();
+        self.placed_samples += ((wanted - bytes.len()) / self.essence.block_bytes()) as u64;
+        bytes.resize(wanted, 0);
+        bytes
+    }
+}
+
+#[derive(Debug, Default)]
+struct PictureTrack {
+    frames: VecDeque<Frame>,
+    ended: bool,
+}
+
+// where an input's frames go
+#[derive(Debug, Clone, Copy)]
+enum Route {
+    Picture,
+    Sound(usize),
+}
+
+/// # Example
+///
+/// ```no_run
+/// use g2g_plugins::mxfmux::MxfMux;
+///
+/// // one picture and one sound input
+/// let mux = MxfMux::new(2);
+/// ```
+#[derive(Debug)]
+pub struct MxfMux {
+    formats: Vec<Option<InputFormat>>,
+    // set by the first packet, once every input has its format
+    routes: Vec<Route>,
+    picture: Option<PictureTrack>,
+    sounds: Vec<SoundTrack>,
+    start_ns: Option<u64>,
+    writer: Option<MxfWriter>,
+    finished: bool,
+    deadline: LiveMuxDeadline,
+    emitted: u64,
+}
+
+impl MxfMux {
+    pub fn new(inputs: usize) -> Self {
+        assert!(inputs > 0, "MxfMux needs at least one input");
+        Self {
+            formats: alloc::vec![None; inputs],
+            routes: Vec::new(),
+            picture: None,
+            sounds: Vec::new(),
+            start_ns: None,
+            writer: None,
+            finished: false,
+            deadline: LiveMuxDeadline::default(),
+            emitted: 0,
+        }
+    }
+
+    fn output_caps_value() -> Caps {
+        Caps::ByteStream {
+            encoding: ByteStreamEncoding::Mxf,
+        }
+    }
+
+    fn picture_format(&self) -> Option<PictureFormat> {
+        self.formats.iter().find_map(|format| match format {
+            Some(InputFormat::Picture(picture)) => Some(*picture),
+            _ => None,
+        })
+    }
+
+    fn route_inputs(&mut self) -> Result<(), G2gError> {
+        if !self.routes.is_empty() {
+            return Ok(());
+        }
+        for format in &self.formats {
+            let route = match format.ok_or(G2gError::NotConfigured)? {
+                InputFormat::Picture(_) => {
+                    self.picture = Some(PictureTrack::default());
+                    Route::Picture
+                }
+                InputFormat::Sound(essence) => {
+                    self.sounds.push(SoundTrack {
+                        essence,
+                        arrived: Vec::new(),
+                        pending: VecDeque::new(),
+                        placed_samples: 0,
+                        ended: false,
+                    });
+                    Route::Sound(self.sounds.len() - 1)
+                }
+            };
+            self.routes.push(route);
+        }
+        Ok(())
+    }
+
+    fn accept(&mut self, input: usize, frame: Frame) -> Result<(), G2gError> {
+        match self.routes[input] {
+            Route::Picture => {
+                if let Some(picture) = self.picture.as_mut() {
+                    picture.frames.push_back(frame);
+                }
+            }
+            Route::Sound(sound) => self.sounds[sound].arrived.push(frame),
+        }
+        self.place_sound()
+    }
+
+    // the first picture starts the file, or the earliest sound when there is no picture
+    fn start_time(&self) -> Option<u64> {
+        if let Some(picture) = &self.picture {
+            let first = picture.frames.front()?;
+            return Some(first.timing.pts().unwrap_or(0));
+        }
+        let every_sound_started = self
+            .sounds
+            .iter()
+            .all(|sound| sound.ended || !sound.arrived.is_empty());
+        let first_frames = self.sounds.iter().filter_map(|sound| sound.arrived.first());
+        every_sound_started
+            .then(|| first_frames.filter_map(|frame| frame.timing.pts()).min())
+            .map(|earliest| earliest.unwrap_or(0))
+    }
+
+    fn place_sound(&mut self) -> Result<(), G2gError> {
+        self.start_ns = self.start_ns.or_else(|| self.start_time());
+        let Some(start_ns) = self.start_ns else {
+            return Ok(());
+        };
+        for sound in &mut self.sounds {
+            for frame in core::mem::take(&mut sound.arrived) {
+                let bytes = frame
+                    .domain
+                    .require_system_slice(short_type_name::<Self>())?;
+                sound.place(bytes, frame.timing.pts(), start_ns);
+            }
+        }
+        Ok(())
+    }
+
+    fn end_input(&mut self, input: usize) -> Result<(), G2gError> {
+        match self.routes[input] {
+            Route::Picture => {
+                let started = self.start_ns.is_some();
+                match self.picture.as_mut() {
+                    // a picture input that sent nothing leaves a file of sound
+                    Some(_) if !started => self.picture = None,
+                    Some(picture) => picture.ended = true,
+                    None => {}
+                }
+            }
+            Route::Sound(sound) => self.sounds[sound].ended = true,
+        }
+        self.place_sound()
+    }
+
+    fn all_ended(&self) -> bool {
+        self.picture.as_ref().is_none_or(|picture| picture.ended)
+            && self.sounds.iter().all(|sound| sound.ended)
+    }
+
+    fn open_file(&mut self) -> Result<Vec<u8>, G2gError> {
+        let first_picture = self
+            .picture
+            .as_ref()
+            .and_then(|picture| picture.frames.front());
+        let picture = match (first_picture, self.picture_format()) {
+            (Some(frame), Some(format)) => {
+                let muxer = short_type_name::<Self>();
+                let unit = frame.domain.require_system_slice(muxer)?;
+                let input = self
+                    .routes
+                    .iter()
+                    .position(|route| matches!(route, Route::Picture));
+                Some((
+                    format.edit_rate,
+                    picture_essence(format, unit).ok_or_else(|| {
+                        missing_header_config(
+                            muxer,
+                            input.unwrap_or(0),
+                            video_header_config(format.codec),
+                        )
+                    })?,
+                ))
+            }
+            _ => None,
+        };
+        let sounds = self.sounds.iter().map(|sound| sound.essence).collect();
+        let (edit_rate, picture) = match picture {
+            Some((edit_rate, picture)) => (edit_rate, Some(picture)),
+            None => (SOUND_ONLY_EDIT_RATE, None),
+        };
+        let mut writer = MxfWriter::new(file_identity(), edit_rate, picture, sounds);
+        let opening = writer.opening();
+        self.writer = Some(writer);
+        Ok(opening)
+    }
+
+    // the samples of each sound in the next edit unit, `None` while one has to wait
+    fn next_unit_samples(&self, now_ns: Option<u64>) -> Option<Vec<u64>> {
+        let writer = self.writer.as_ref()?;
+        let unit = writer.units();
+        let mut samples: Vec<u64> = (0..self.sounds.len())
+            .map(|sound| writer.first_sample(sound, unit + 1) - writer.first_sample(sound, unit))
+            .collect();
+        let next_picture = self
+            .picture
+            .as_ref()
+            .and_then(|picture| picture.frames.front());
+        let due = next_picture.is_some_and(|frame| self.deadline.is_due(frame, now_ns));
+        let full = |(sound, wanted): (&SoundTrack, &u64)| {
+            sound.ended || due || sound.pending_samples() >= *wanted
+        };
+        let waits_for_picture = self.picture.is_some() && next_picture.is_none();
+        if waits_for_picture || !self.sounds.iter().zip(&samples).all(full) {
+            return None;
+        }
+        if self.picture.is_none() {
+            let most_left = self.sounds.iter().map(SoundTrack::pending_samples).max()?;
+            if most_left == 0 {
+                return None;
+            }
+            // the last edit unit of a file of sound is as long as its sound
+            if self.all_ended() {
+                for wanted in &mut samples {
+                    *wanted = (*wanted).min(most_left);
+                }
+            }
+        }
+        Some(samples)
+    }
+
+    async fn write_ready_units(
+        &mut self,
+        now_ns: Option<u64>,
+        out: &mut dyn OutputSink,
+    ) -> Result<(), G2gError> {
+        if self.start_ns.is_none() {
+            return Ok(());
+        }
+        let mut opening = Vec::new();
+        if self.writer.is_none() {
+            opening = self.open_file()?;
+        }
+        if !opening.is_empty() {
+            push_muxed_bytes(out, opening, FrameTiming::default(), &mut self.emitted).await?;
+        }
+        while let Some(samples) = self.next_unit_samples(now_ns) {
+            let sounds = self
+                .sounds
+                .iter_mut()
+                .zip(samples)
+                .map(|(sound, wanted)| sound.take(wanted))
+                .collect();
+            let frame = self
+                .picture
+                .as_mut()
+                .and_then(|picture| picture.frames.pop_front());
+            let muxer = short_type_name::<Self>();
+            let picture = match &frame {
+                Some(frame) => Some(frame.domain.require_system_slice(muxer)?),
+                None => None,
+            };
+            let writer = self.writer.as_mut().ok_or(G2gError::NotConfigured)?;
+            let timing = match &frame {
+                Some(frame) => FrameTiming {
+                    pts_ns: frame.timing.pts_ns,
+                    duration_ns: frame.timing.duration_ns,
+                    keyframe: frame.timing.keyframe,
+                    ..FrameTiming::default()
+                },
+                None => FrameTiming {
+                    keyframe: true,
+                    ..FrameTiming::default()
+                },
+            };
+            let package = writer.content_package(ContentPackage {
+                picture,
+                sounds,
+                pts_ns: frame.as_ref().and_then(|frame| frame.timing.pts()),
+                keyframe: timing.keyframe,
+            });
+            push_muxed_bytes(out, package, timing, &mut self.emitted).await?;
+        }
+        Ok(())
+    }
+
+    async fn finish(&mut self, out: &mut dyn OutputSink) -> Result<(), G2gError> {
+        self.finished = true;
+        let Some(writer) = &self.writer else {
+            return Ok(());
+        };
+        let muxer = short_type_name::<Self>();
+        for (index, sound) in self.sounds.iter().enumerate() {
+            let left = sound.pending_samples();
+            if left > 0 {
+                g2g_warn!(
+                    Target::category(muxer),
+                    "sound {index} is {left} samples longer than the picture, which are not written"
+                );
+            }
+        }
+        let ending = writer.ending().inspect_err(|_| {
+            g2g_error!(
+                Target::category(muxer),
+                "a picture is shown over 127 frames from where it is stored"
+            );
+        })?;
+        push_muxed_bytes(
+            out,
+            ending.footer,
+            FrameTiming::default(),
+            &mut self.emitted,
+        )
+        .await?;
+        push_muxed_overwrite(out, 0, ending.header, self.emitted).await
+    }
+}
+
+fn picture_essence(format: PictureFormat, unit: &[u8]) -> Option<PictureEssence> {
+    let PictureFormat { width, height, .. } = format;
+    let (across, down) = display_aspect(width, height, format.pixel_aspect)?;
+    let aspect_ratio = (u32::try_from(across).ok()?, u32::try_from(down).ok()?);
+    if format.codec == VideoCodec::Mpeg2 {
+        let header = parse_sequence_header(unit)?;
+        let profile = sequence_profile(unit);
+        return Some(PictureEssence {
+            width,
+            height,
+            aspect_ratio,
+            coding: mpeg2_coding(profile.as_ref().map_or(0, |found| found.profile_and_level)),
+            component_depth: 8,
+            chroma_subsampling: ChromaSubsampling::of_chroma_format(
+                profile.map_or(1, |found| found.chroma_format),
+            ),
+            interlaced: !header.progressive,
+            avc: None,
+        });
+    }
+    let sps = nal_units_any(unit).find(|nal| h264_nal_type(nal) == Some(H264_NAL_SPS))?;
+    let rbsp = strip_emulation_prevention(sps.get(1..)?);
+    let (head, _) = parse_h264_sps_head(&rbsp)?;
+    Some(PictureEssence {
+        width,
+        height,
+        aspect_ratio,
+        coding: avc_coding(head.profile_idc),
+        component_depth: head.bit_depth_luma_minus8 + 8,
+        chroma_subsampling: ChromaSubsampling::of_chroma_format(head.chroma_format_idc),
+        interlaced: !head.poc.frame_mbs_only_flag,
+        avc: Some(AvcProfile {
+            profile: head.profile_idc,
+            level: head.level_idc,
+        }),
+    })
+}
+
+// the long gop labels of iso/iec 13818-2's profile and level byte
+fn mpeg2_coding(profile_and_level: u32) -> [u8; 4] {
+    match profile_and_level {
+        0x48 => [0x01, 0x01, 0x11, 0x00],
+        0x85 => [0x01, 0x02, 0x03, 0x00],
+        0x44 => [0x01, 0x03, 0x03, 0x00],
+        0x82 => [0x01, 0x04, 0x03, 0x00],
+        0x46 => [0x01, 0x05, 0x03, 0x00],
+        // mpeg compression with no profile named
+        _ => [0x01, 0x00, 0x00, 0x00],
+    }
+}
+
+// smpte st 381-3's label for each h.264 profile_idc
+fn avc_coding(profile_idc: u8) -> [u8; 4] {
+    let profile = match profile_idc {
+        66 => 0x11,
+        77 => 0x20,
+        88 => 0x30,
+        110 => 0x50,
+        122 => 0x60,
+        244 => 0x70,
+        _ => 0x40,
+    };
+    [0x01, 0x31, profile, 0x01]
+}
+
+fn file_identity() -> FileIdentity {
+    let mut material_number = [0; 16];
+    for half in material_number.as_chunks_mut::<8>().0 {
+        *half = random_number().to_be_bytes();
+    }
+    let unix_seconds = crate::clock::UnixEpochClock.now_ns() / 1_000_000_000;
+    let (year, month, day, hour, minute, second) = crate::xmlutil::civil(unix_seconds);
+    let [year_high, year_low] = (year as u16).to_be_bytes();
+    FileIdentity {
+        material_number,
+        created: [
+            year_high,
+            year_low,
+            month as u8,
+            day as u8,
+            hour as u8,
+            minute as u8,
+            second as u8,
+            0,
+        ],
+    }
+}
+
+// std seeds each hasher from the operating system's random numbers
+fn random_number() -> u64 {
+    use std::hash::{BuildHasher, Hasher};
+    std::collections::hash_map::RandomState::new()
+        .build_hasher()
+        .finish()
+}
+
+impl MultiInputElement for MxfMux {
+    type ProcessFuture<'a>
+        = Pin<Box<dyn Future<Output = Result<(), G2gError>> + 'a>>
+    where
+        Self: 'a;
+
+    fn input_domains(&self) -> DomainSet {
+        DomainSet::only(MemoryDomainKind::System)
+    }
+
+    fn input_count(&self) -> usize {
+        self.formats.len()
+    }
+
+    // the essence comes from an input's caps, so any pad name takes the next slot
+    fn input_pad_index(
+        &self,
+        _request: &g2g_core::runtime::PadRequest,
+        ordinal: usize,
+    ) -> Option<usize> {
+        (ordinal < self.formats.len()).then_some(ordinal)
+    }
+
+    fn intercept_caps(&self, _input: usize, upstream_caps: &Caps) -> Result<Caps, G2gError> {
+        InputFormat::of(upstream_caps)
+            .map(|_| upstream_caps.clone())
+            .ok_or(G2gError::CapsMismatch)
+    }
+
+    fn caps_constraint_as_input(&self, _input: usize) -> CapsConstraint<'_> {
+        CapsConstraint::AcceptsAny
+    }
+
+    fn caps_constraint_for_output(&self) -> Result<CapsConstraint<'_>, G2gError> {
+        Ok(CapsConstraint::Produces(CapsSet::one(
+            Self::output_caps_value(),
+        )))
+    }
+
+    fn configure_pipeline(
+        &mut self,
+        input: usize,
+        absolute_caps: &Caps,
+    ) -> Result<ConfigureOutcome, G2gError> {
+        let muxer = short_type_name::<Self>();
+        let format =
+            InputFormat::of(absolute_caps).ok_or_else(|| refused_input(muxer, absolute_caps))?;
+        let refused = |reason| Err(refused_input_because(muxer, absolute_caps, reason));
+        if self.writer.is_some() && self.formats[input] != Some(format) {
+            return refused("the header is written for the format the stream started with");
+        }
+        let is_picture = |format: &InputFormat| matches!(format, InputFormat::Picture(_));
+        let other_picture = self
+            .formats
+            .iter()
+            .enumerate()
+            .any(|(other, known)| other != input && known.as_ref().is_some_and(is_picture));
+        if is_picture(&format) && other_picture {
+            return refused("the file has one picture track");
+        }
+        self.formats[input] = Some(format);
+        Ok(ConfigureOutcome::Accepted)
+    }
+
+    fn output_caps(&self) -> Result<Caps, G2gError> {
+        Ok(Self::output_caps_value())
+    }
+
+    fn metadata(&self) -> ElementMetadata {
+        ElementMetadata::new(
+            "MXF muxer",
+            "Codec/Muxer",
+            "Muxes H.264 or MPEG-2 video and PCM audio into an OP1a MXF file",
+            crate::AARON_BOXER,
+        )
+    }
+
+    fn configure_liveness(&mut self, live: bool) {
+        self.deadline.configure_liveness(live);
+    }
+
+    fn tick_interval_ns(&self) -> Option<u64> {
+        self.deadline.tick_interval_ns()
+    }
+
+    fn properties(&self) -> &'static [PropertySpec] {
+        LIVE_MUX_PROPS
+    }
+
+    fn set_property(&mut self, name: &str, value: PropValue) -> Result<(), PropError> {
+        self.deadline.set_property(name, value)
+    }
+
+    fn get_property(&self, name: &str) -> Option<PropValue> {
+        self.deadline.get_property(name)
+    }
+
+    fn process<'a>(
+        &'a mut self,
+        input: usize,
+        packet: PipelinePacket,
+        out: &'a mut dyn OutputSink,
+    ) -> Self::ProcessFuture<'a> {
+        Box::pin(async move {
+            let now_ns = wall_clock_ns();
+            match packet {
+                PipelinePacket::DataFrame(frame) => {
+                    self.route_inputs()?;
+                    self.deadline.note_arrival(input, &frame, now_ns);
+                    self.accept(input, frame)?;
+                }
+                PipelinePacket::Eos => {
+                    self.route_inputs()?;
+                    self.end_input(input)?;
+                }
+                PipelinePacket::Tick => {}
+                PipelinePacket::CapsChanged(_) | PipelinePacket::Segment(_) => return Ok(()),
+                other => {
+                    out.push(other).await?;
+                    return Ok(());
+                }
+            }
+            self.write_ready_units(now_ns, out).await?;
+            if !self.finished && !self.routes.is_empty() && self.all_ended() {
+                self.finish(out).await?;
+            }
+            Ok(())
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use g2g_core::AudioFormat;
+
+    const RATE: u32 = 48_000;
+    const MS_NS: u64 = 1_000_000;
+    const START_NS: u64 = 1_000 * MS_NS;
+
+    fn track() -> SoundTrack {
+        SoundTrack {
+            essence: SoundEssence::new(AudioFormat::PcmS16Le, 1, RATE).unwrap(),
+            arrived: Vec::new(),
+            pending: VecDeque::new(),
+            placed_samples: 0,
+            ended: false,
+        }
+    }
+
+    fn ten_ms_of(sample: u8) -> Vec<u8> {
+        alloc::vec![sample; 960]
+    }
+
+    #[test]
+    fn sound_starts_where_its_timestamp_says() {
+        let mut late = track();
+        late.place(&ten_ms_of(1), Some(START_NS + 5 * MS_NS), START_NS);
+        assert_eq!(late.take(240), alloc::vec![0; 480]);
+        assert_eq!(late.take(480), ten_ms_of(1));
+
+        let mut early = track();
+        early.place(&ten_ms_of(1), Some(START_NS - 15 * MS_NS), START_NS);
+        assert_eq!(early.pending_samples(), 0);
+        early.place(&ten_ms_of(2), Some(START_NS - 5 * MS_NS), START_NS);
+        assert_eq!(early.pending_samples(), 240);
+        early.place(&ten_ms_of(3), Some(START_NS + 5 * MS_NS), START_NS);
+        assert_eq!(early.take(240), alloc::vec![2; 480]);
+        assert_eq!(early.take(480), ten_ms_of(3));
+    }
+
+    #[test]
+    fn a_long_gap_is_filled_and_a_short_one_is_closed() {
+        let mut sound = track();
+        sound.place(&ten_ms_of(1), Some(START_NS), START_NS);
+        sound.place(&ten_ms_of(2), Some(START_NS + 30 * MS_NS), START_NS);
+        assert_eq!(sound.pending_samples(), 960);
+        sound.place(&ten_ms_of(3), Some(START_NS + 100 * MS_NS), START_NS);
+        assert_eq!(sound.pending_samples(), 4800 + 480);
+
+        // samples that come after silence was written for them are dropped
+        let mut stalled = track();
+        assert_eq!(stalled.take(4800).len(), 9600);
+        stalled.place(&ten_ms_of(1), Some(START_NS), START_NS);
+        assert_eq!(stalled.pending_samples(), 0);
+        stalled.place(&ten_ms_of(2), Some(START_NS + 100 * MS_NS), START_NS);
+        assert_eq!(stalled.pending_samples(), 480);
+    }
+}

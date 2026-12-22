@@ -2392,6 +2392,34 @@ temporal and key frame offsets, when the index and the partition holding it are
 known, and otherwise reads again from byte 0. Clip-wrapped sound alone lands on
 the target's sample. Encrypted essence fails the read.
 
+### mxfmux
+
+`mxfmux` (`g2g-plugins::mxfmux::MxfMux`) writes an OP1a file: one H.264 or
+MPEG-2 picture track and any number of 16, 24 or 32-bit little-endian PCM sound
+tracks. `mxfwrite.rs` builds the partitions, header sets and index with the keys
+and tags `mxf.rs` reads.
+
+Essence is frame-wrapped. An edit unit is one picture and each track's samples
+for its duration, so a picture track needs a frame rate in its caps. At
+30000/1001 the sample counts alternate as 1602, 1601, 1602, 1601, 1602. A file
+of sound has 25 edit units a second. The first picture's pts starts the file.
+Sound that starts later gets silence ahead of it, and samples from before it are
+dropped. A gap or overlap of over 40 ms is filled or cut. Sound that ends before
+the picture is padded, and sound past the last picture is dropped with a warning.
+A leading B-picture shown before the first stored picture moves sound early by
+its distance.
+
+The file is a header partition, one body partition with all the essence, and a
+footer partition with the header sets again, the index and the random index pack.
+The header goes out open with unknown durations. At the end a seekable sink
+overwrites it with a closed one of the same size. The index has one entry per
+edit unit: the temporal offset from the order of the timestamps, the distance to
+the keyframe, and one slice per sound track. A segment has up to 5957 entries,
+since a local set item is limited to 65535 bytes.
+
+An interlaced stream (`progressive_sequence` or `frame_mbs_only_flag` at 0) is
+described as separate fields with field heights.
+
 `VideoCodec::Jpeg2000` is a JPEG 2000 codestream per frame, GStreamer's
 `image/x-jpc`, decoded by `jpeg2000dec` or `ffmpegdec` (see [decode.md](decode.md)).
 

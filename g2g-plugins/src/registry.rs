@@ -461,6 +461,7 @@ fn container_muxer_provider(container: &Caps) -> Option<&'static [&'static str]>
     Some(match encoding {
         ByteStreamEncoding::MpegTs => &["mpegtsmux"],
         ByteStreamEncoding::MpegPs => &["mpegpsmux"],
+        ByteStreamEncoding::Mxf => &["mxfmux"],
         ByteStreamEncoding::Matroska => &["matroskamux"],
         ByteStreamEncoding::Mp4 | ByteStreamEncoding::IsoBmff => &["mp4mux"],
         ByteStreamEncoding::Avi => &["avimux"],
@@ -2091,6 +2092,13 @@ pub fn default_registry() -> Registry {
             Box::new(crate::mp4muxn::Mp4MuxN::new(inputs))
         })
         .with_input_kinds(&[StreamType::Video, StreamType::Audio, StreamType::Text]),
+    );
+    #[cfg(feature = "std")]
+    reg.register_muxer(
+        MuxerFactory::new("mxfmux", |inputs| {
+            Box::new(crate::mxfmux::MxfMux::new(inputs))
+        })
+        .with_input_kinds(&[StreamType::Video, StreamType::Audio]),
     );
     // Multi-track Matroska / WebM fan-in (M294), registered only as a muxer, so
     // the parser builds it at any link degree: `! matroskamux !` and

@@ -142,6 +142,22 @@ pub fn parse_sequence_header(au: &[u8]) -> Option<SequenceHeader> {
     })
 }
 
+#[cfg(feature = "std")]
+pub(crate) struct SequenceProfile {
+    pub(crate) profile_and_level: u32,
+    pub(crate) chroma_format: u32,
+}
+
+// `None` for MPEG-1, which has no sequence extension
+#[cfg(feature = "std")]
+pub(crate) fn sequence_profile(au: &[u8]) -> Option<SequenceProfile> {
+    let body = au.windows(4).position(|w| w == [0x00, 0x00, 0x01, 0xB3])? + 4;
+    parse_sequence_extension(au, body).map(|extension| SequenceProfile {
+        profile_and_level: extension.profile_and_level,
+        chroma_format: extension.chroma_format,
+    })
+}
+
 /// One sample's `(width, height)` for an MPEG-1 `aspect_ratio_information`: the
 /// reciprocal of the table's pel aspect ratio, which is coded height over width.
 fn mpeg1_pixel_aspect(aspect_ratio_information: u32) -> Option<AspectRatio> {
@@ -174,6 +190,8 @@ fn mpeg2_pixel_aspect(
 /// the caps.
 #[derive(Clone, Copy, Debug)]
 struct SequenceExtension {
+    profile_and_level: u32,
+    chroma_format: u32,
     progressive: bool,
     horizontal_size_extension: u32,
     vertical_size_extension: u32,
@@ -206,6 +224,8 @@ fn parse_sequence_extension(au: &[u8], body: usize) -> Option<SequenceExtension>
         return None;
     }
     let mut extension = SequenceExtension {
+        profile_and_level: 0,
+        chroma_format: 0,
         progressive: true,
         horizontal_size_extension: 0,
         vertical_size_extension: 0,
@@ -213,9 +233,9 @@ fn parse_sequence_extension(au: &[u8], body: usize) -> Option<SequenceExtension>
         frame_rate_extension_d: 0,
     };
     let mut read = || -> Option<()> {
-        bits.skip_bits(8)?; // profile_and_level_indication
+        extension.profile_and_level = bits.read_bits(8)?;
         extension.progressive = bits.read_bit()? == 1;
-        bits.skip_bits(2)?; // chroma_format
+        extension.chroma_format = bits.read_bits(2)?;
         extension.horizontal_size_extension = bits.read_bits(2)?;
         extension.vertical_size_extension = bits.read_bits(2)?;
         bits.skip_bits(12)?; // bit_rate_extension

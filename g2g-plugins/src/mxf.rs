@@ -24,22 +24,22 @@ fn label_starts_with(label: &[u8], prefix: &[u8]) -> bool {
             .all(|(at, (a, b))| at == LABEL_VERSION_BYTE || a == b)
 }
 
-const PARTITION_PACK: [u8; 13] = [
+pub(crate) const PARTITION_PACK: [u8; 13] = [
     0x06, 0x0e, 0x2b, 0x34, 0x02, 0x05, 0x01, 0x01, 0x0d, 0x01, 0x02, 0x01, 0x01,
 ];
-const PRIMER_PACK_KIND: u8 = 0x05;
-const INDEX_SEGMENT_KIND: u8 = 0x10;
-const RANDOM_INDEX_PACK_KIND: u8 = 0x11;
-const INDEX_SEGMENT: [u8; 13] = [
+pub(crate) const PRIMER_PACK_KIND: u8 = 0x05;
+pub(crate) const INDEX_SEGMENT_KIND: u8 = 0x10;
+pub(crate) const RANDOM_INDEX_PACK_KIND: u8 = 0x11;
+pub(crate) const INDEX_SEGMENT: [u8; 13] = [
     0x06, 0x0e, 0x2b, 0x34, 0x02, 0x53, 0x01, 0x01, 0x0d, 0x01, 0x02, 0x01, 0x01,
 ];
-const HEADER_SET: [u8; 14] = [
+pub(crate) const HEADER_SET: [u8; 14] = [
     0x06, 0x0e, 0x2b, 0x34, 0x02, 0x53, 0x01, 0x01, 0x0d, 0x01, 0x01, 0x01, 0x01, 0x01,
 ];
 const FILL: [u8; 16] = [
     0x06, 0x0e, 0x2b, 0x34, 0x01, 0x01, 0x01, 0x01, 0x03, 0x01, 0x02, 0x10, 0x01, 0x00, 0x00, 0x00,
 ];
-const ESSENCE_ELEMENT: [u8; 12] = [
+pub(crate) const ESSENCE_ELEMENT: [u8; 12] = [
     0x06, 0x0e, 0x2b, 0x34, 0x01, 0x02, 0x01, 0x01, 0x0d, 0x01, 0x03, 0x01,
 ];
 const ENCRYPTED_TRIPLET: [u8; 16] = [
@@ -225,9 +225,9 @@ pub(crate) fn random_index_pack_len(file_tail: &[u8]) -> Option<u64> {
 
 // ---- header metadata ----
 
-type InstanceUid = [u8; 16];
+pub(crate) type InstanceUid = [u8; 16];
 
-const INSTANCE_UID_TAG: u16 = 0x3c0a;
+pub(crate) const INSTANCE_UID_TAG: u16 = 0x3c0a;
 
 struct LocalSet<'a> {
     kind: u8,
@@ -282,7 +282,7 @@ const BATCH_HEADER_LEN: usize = 8;
 const SONY_MPEG4_CONFIG: Label = [
     0x06, 0x0e, 0x2b, 0x34, 0x04, 0x01, 0x01, 0x01, 0x0e, 0x06, 0x06, 0x02, 0x02, 0x01, 0x00, 0x00,
 ];
-const PRIMER_ENTRY_LEN: usize = 2 + core::mem::size_of::<Label>();
+pub(crate) const PRIMER_ENTRY_LEN: usize = 2 + core::mem::size_of::<Label>();
 
 fn primer_tag(value: &[u8], label: &Label) -> Option<u16> {
     let count = usize::try_from(be_u32(value, 0)?).ok()?;
@@ -362,46 +362,46 @@ impl Rational {
     }
 }
 
-const SOURCE_PACKAGE: u8 = 0x37;
-const TIMELINE_TRACK: u8 = 0x3b;
-const SEQUENCE: u8 = 0x0f;
-const ESSENCE_CONTAINER_DATA: u8 = 0x23;
-const MULTIPLE_DESCRIPTOR: u8 = 0x44;
-const CDCI_DESCRIPTOR: u8 = 0x28;
+pub(crate) const SOURCE_PACKAGE: u8 = 0x37;
+pub(crate) const TIMELINE_TRACK: u8 = 0x3b;
+pub(crate) const SEQUENCE: u8 = 0x0f;
+pub(crate) const ESSENCE_CONTAINER_DATA: u8 = 0x23;
+pub(crate) const MULTIPLE_DESCRIPTOR: u8 = 0x44;
+pub(crate) const CDCI_DESCRIPTOR: u8 = 0x28;
 const RGBA_DESCRIPTOR: u8 = 0x29;
 const PICTURE_DESCRIPTORS: [u8; 4] = [0x27, CDCI_DESCRIPTOR, RGBA_DESCRIPTOR, 0x51];
-const WAVE_DESCRIPTOR: u8 = 0x48;
+pub(crate) const WAVE_DESCRIPTOR: u8 = 0x48;
 const SOUND_DESCRIPTORS: [u8; 3] = [0x42, 0x47, WAVE_DESCRIPTOR];
 
-const PACKAGE_UID_TAG: u16 = 0x4401;
-const PACKAGE_TRACKS_TAG: u16 = 0x4403;
-const PACKAGE_DESCRIPTOR_TAG: u16 = 0x4701;
-const LINKED_PACKAGE_UID_TAG: u16 = 0x2701;
-const TRACK_ID_TAG: u16 = 0x4801;
-const TRACK_NUMBER_TAG: u16 = 0x4804;
-const TRACK_SEQUENCE_TAG: u16 = 0x4803;
-const EDIT_RATE_TAG: u16 = 0x4b01;
-const COMPONENT_DURATION_TAG: u16 = 0x0202;
-const SUB_DESCRIPTORS_TAG: u16 = 0x3f01;
-const LINKED_TRACK_ID_TAG: u16 = 0x3006;
+pub(crate) const PACKAGE_UID_TAG: u16 = 0x4401;
+pub(crate) const PACKAGE_TRACKS_TAG: u16 = 0x4403;
+pub(crate) const PACKAGE_DESCRIPTOR_TAG: u16 = 0x4701;
+pub(crate) const LINKED_PACKAGE_UID_TAG: u16 = 0x2701;
+pub(crate) const TRACK_ID_TAG: u16 = 0x4801;
+pub(crate) const TRACK_NUMBER_TAG: u16 = 0x4804;
+pub(crate) const TRACK_SEQUENCE_TAG: u16 = 0x4803;
+pub(crate) const EDIT_RATE_TAG: u16 = 0x4b01;
+pub(crate) const COMPONENT_DURATION_TAG: u16 = 0x0202;
+pub(crate) const SUB_DESCRIPTORS_TAG: u16 = 0x3f01;
+pub(crate) const LINKED_TRACK_ID_TAG: u16 = 0x3006;
 const CONTAINER_DURATION_TAG: u16 = 0x3002;
-const ESSENCE_CONTAINER_TAG: u16 = 0x3004;
-const STORED_WIDTH_TAG: u16 = 0x3203;
-const STORED_HEIGHT_TAG: u16 = 0x3202;
-const DISPLAY_WIDTH_TAG: u16 = 0x3209;
-const DISPLAY_HEIGHT_TAG: u16 = 0x3208;
-const FRAME_LAYOUT_TAG: u16 = 0x320c;
-const PICTURE_CODING_TAG: u16 = 0x3201;
+pub(crate) const ESSENCE_CONTAINER_TAG: u16 = 0x3004;
+pub(crate) const STORED_WIDTH_TAG: u16 = 0x3203;
+pub(crate) const STORED_HEIGHT_TAG: u16 = 0x3202;
+pub(crate) const DISPLAY_WIDTH_TAG: u16 = 0x3209;
+pub(crate) const DISPLAY_HEIGHT_TAG: u16 = 0x3208;
+pub(crate) const FRAME_LAYOUT_TAG: u16 = 0x320c;
+pub(crate) const PICTURE_CODING_TAG: u16 = 0x3201;
 const IMAGE_START_OFFSET_TAG: u16 = 0x3213;
 const IMAGE_END_OFFSET_TAG: u16 = 0x3214;
-const COMPONENT_DEPTH_TAG: u16 = 0x3301;
-const HORIZONTAL_SUBSAMPLING_TAG: u16 = 0x3302;
-const VERTICAL_SUBSAMPLING_TAG: u16 = 0x3308;
+pub(crate) const COMPONENT_DEPTH_TAG: u16 = 0x3301;
+pub(crate) const HORIZONTAL_SUBSAMPLING_TAG: u16 = 0x3302;
+pub(crate) const VERTICAL_SUBSAMPLING_TAG: u16 = 0x3308;
 const REVERSED_BYTE_ORDER_TAG: u16 = 0x330b;
 const PIXEL_LAYOUT_TAG: u16 = 0x3401;
-const AUDIO_SAMPLING_RATE_TAG: u16 = 0x3d03;
-const CHANNEL_COUNT_TAG: u16 = 0x3d07;
-const QUANTIZATION_BITS_TAG: u16 = 0x3d01;
+pub(crate) const AUDIO_SAMPLING_RATE_TAG: u16 = 0x3d03;
+pub(crate) const CHANNEL_COUNT_TAG: u16 = 0x3d07;
+pub(crate) const QUANTIZATION_BITS_TAG: u16 = 0x3d01;
 
 // the fourcc avi and matroska give every dv stream
 pub(crate) const DV_FOURCC: [u8; 4] = *b"dvsd";
@@ -588,16 +588,16 @@ fn file_packages<'a, 'b>(sets: &'b [LocalSet<'a>]) -> Vec<&'b LocalSet<'a>> {
 }
 
 // generic container mappings, smpte st 379-2, by byte 13 of the essence container label
-const CONTAINER_LABEL: [u8; 13] = [
+pub(crate) const CONTAINER_LABEL: [u8; 13] = [
     0x06, 0x0e, 0x2b, 0x34, 0x04, 0x01, 0x01, 0x01, 0x0d, 0x01, 0x03, 0x01, 0x02,
 ];
 const D10_MAPPING: u8 = 0x01;
 const DV_MAPPING: u8 = 0x02;
-const MPEG_ES_MAPPING: u8 = 0x04;
-const PCM_MAPPING: u8 = 0x06;
+pub(crate) const MPEG_ES_MAPPING: u8 = 0x04;
+pub(crate) const PCM_MAPPING: u8 = 0x06;
 const ALAW_MAPPING: u8 = 0x0a;
 const JPEG2000_MAPPING: u8 = 0x0c;
-const AVC_MAPPING: u8 = 0x10;
+pub(crate) const AVC_MAPPING: u8 = 0x10;
 const VC3_MAPPING: u8 = 0x11;
 const PRORES_MAPPING: u8 = 0x1c;
 const UNCOMPRESSED_MAPPING: u8 = 0x05;
@@ -629,7 +629,7 @@ fn names_clip_wrapping(container: &Label) -> bool {
     }
 }
 
-const PICTURE_CODING: [u8; 12] = [
+pub(crate) const PICTURE_CODING: [u8; 12] = [
     0x06, 0x0e, 0x2b, 0x34, 0x04, 0x01, 0x01, 0x01, 0x04, 0x01, 0x02, 0x02,
 ];
 // byte 12 then 13 of a picture coding label, the h.264 profiles under mpeg compression
@@ -777,7 +777,7 @@ fn packed_422(descriptor: &LocalSet) -> Option<RawVideoFormat> {
 
 const FULL_FRAME: u8 = 0;
 // smpte st 377-1 frame layouts whose stored height is one field's
-const SEPARATE_FIELDS: u8 = 1;
+pub(crate) const SEPARATE_FIELDS: u8 = 1;
 const MIXED_FIELDS: u8 = 3;
 
 // the sample format of each quantization bit depth a sound descriptor can state
@@ -868,15 +868,15 @@ pub(crate) fn d10_pcm(value: &[u8], format: AudioFormat, channels: u8) -> Option
 
 // ---- index tables ----
 
-const INDEX_EDIT_RATE_TAG: u16 = 0x3f0b;
-const INDEX_START_TAG: u16 = 0x3f0c;
-const INDEX_DURATION_TAG: u16 = 0x3f0d;
-const EDIT_UNIT_BYTE_COUNT_TAG: u16 = 0x3f05;
-const INDEX_BODY_SID_TAG: u16 = 0x3f07;
-const INDEX_ENTRY_ARRAY_TAG: u16 = 0x3f0a;
+pub(crate) const INDEX_EDIT_RATE_TAG: u16 = 0x3f0b;
+pub(crate) const INDEX_START_TAG: u16 = 0x3f0c;
+pub(crate) const INDEX_DURATION_TAG: u16 = 0x3f0d;
+pub(crate) const EDIT_UNIT_BYTE_COUNT_TAG: u16 = 0x3f05;
+pub(crate) const INDEX_BODY_SID_TAG: u16 = 0x3f07;
+pub(crate) const INDEX_ENTRY_ARRAY_TAG: u16 = 0x3f0a;
 // temporal offset, key frame offset, flags and stream offset
 const INDEX_ENTRY_MIN_LEN: usize = 11;
-const RANDOM_ACCESS_FLAG: u8 = 0x80;
+pub(crate) const RANDOM_ACCESS_FLAG: u8 = 0x80;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct IndexEntry {
