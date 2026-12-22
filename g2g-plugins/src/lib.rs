@@ -2070,6 +2070,11 @@ mod yuv420;
 // swapchain + D3D11 video processor. Windows-only; the analog of CudaGlSink.
 #[cfg(all(target_os = "windows", feature = "d3d11-convert"))]
 pub mod d3d11convert;
+#[cfg(all(
+    target_os = "windows",
+    any(feature = "d3d11-screen-capture", feature = "d3d12-decode")
+))]
+mod d3d11device;
 #[cfg(all(target_os = "windows", feature = "d3d11-screen-capture"))]
 pub mod d3d11screencapturesrc;
 #[cfg(all(target_os = "windows", feature = "d3d11-sink"))]

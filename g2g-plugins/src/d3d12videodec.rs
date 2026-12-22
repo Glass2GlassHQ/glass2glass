@@ -7,7 +7,10 @@ use alloc::vec::Vec;
 use core::mem::{size_of_val, ManuallyDrop};
 
 use windows::core::{Interface, GUID};
-use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, LUID};
+use windows::Win32::Graphics::Direct3D11::{
+    ID3D11VideoDevice, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_VIDEO_DECODER_DESC,
+};
 use windows::Win32::Graphics::Direct3D12::{
     ID3D12CommandAllocator, ID3D12CommandList, ID3D12CommandQueue, ID3D12Device, ID3D12Fence,
     ID3D12GraphicsCommandList, ID3D12Resource, D3D12_BOX, D3D12_COMMAND_LIST_TYPE_COPY,
@@ -26,6 +29,7 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_COLOR_SPACE_TYPE, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709, DXGI_FORMAT,
     DXGI_FORMAT_NV12, DXGI_FORMAT_P010, DXGI_FORMAT_UNKNOWN, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
 };
+use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory4};
 use windows::Win32::Media::MediaFoundation::{
     ID3D12VideoDecodeCommandList, ID3D12VideoDecoder, ID3D12VideoDecoderHeap, ID3D12VideoDevice,
     D3D12_BITSTREAM_ENCRYPTION_TYPE_NONE, D3D12_FEATURE_DATA_VIDEO_DECODE_SUPPORT,
@@ -53,6 +57,7 @@ use crate::av1dpb::{
 use crate::av1frameheader::{
     av1_tile_layout, Av1FrameHeader, Av1SequenceHeader, AV1_NUM_REF_FRAMES,
 };
+use crate::d3d11device::create_device;
 pub use crate::displayorder::PictureMeta;
 use crate::dxva::{
     h264_flat_scaling_matrices, h264_picture_parameters, DxvaH264Picture, DxvaSliceShort,
@@ -122,6 +127,7 @@ impl Drop for FenceEvent {
 pub struct D3D12DecodeDevice {
     device: ID3D12Device,
     video_device: ID3D12VideoDevice,
+    d3d11_video_device: ID3D11VideoDevice,
     wgpu_queue: ID3D12CommandQueue,
     decode_queue: ID3D12CommandQueue,
     decode_allocators: Vec<ID3D12CommandAllocator>,
@@ -194,6 +200,8 @@ pub async fn open_d3d12_decode_device() -> Result<D3D12DecodeDevice, D3D12VideoE
     let video_device: ID3D12VideoDevice = raw_device
         .cast()
         .map_err(|_| D3D12VideoError::DecodeUnsupported("D3D12 video interface"))?;
+    // SAFETY: the call only reads the adapter LUID of an open device.
+    let d3d11_video_device = open_d3d11_video_device(unsafe { raw_device.GetAdapterLuid() })?;
     let queue_desc = D3D12_COMMAND_QUEUE_DESC {
         Type: D3D12_COMMAND_LIST_TYPE_VIDEO_DECODE,
         ..Default::default()
@@ -236,6 +244,7 @@ pub async fn open_d3d12_decode_device() -> Result<D3D12DecodeDevice, D3D12VideoE
             fence_event: FenceEvent(CreateEventW(None, false, false, None)?),
             device: raw_device,
             video_device,
+            d3d11_video_device,
             wgpu_queue,
         })
     }
@@ -292,29 +301,31 @@ pub struct D3D12SessionShape {
     pub(crate) dpb_slots: usize,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct CodedExtentRange {
-    smallest: (u32, u32),
-    largest: (u32, u32),
-}
-
-impl CodedExtentRange {
-    fn contains(&self, (width, height): (u32, u32)) -> bool {
-        (self.smallest.0..=self.largest.0).contains(&width)
-            && (self.smallest.1..=self.largest.1).contains(&height)
-    }
-}
-
-const NVIDIA_VENDOR_ID: u32 = 0x10de;
-
-// the ranges the Vulkan Video driver of an RTX 3090 reports
-fn nvidia_coded_extents(profile: GUID) -> CodedExtentRange {
-    let (smallest, largest) = match profile {
-        D3D12_VIDEO_DECODE_PROFILE_H264 => ((48, 16), (4096, 4096)),
-        D3D12_VIDEO_DECODE_PROFILE_AV1_PROFILE0 => ((128, 128), (8192, 8192)),
-        _ => ((144, 144), (8192, 8192)),
+fn open_d3d11_video_device(adapter: LUID) -> windows::core::Result<ID3D11VideoDevice> {
+    // SAFETY: the calls take no pointers of ours, and `adapter` is the LUID of an open D3D12 device.
+    let adapter: IDXGIAdapter1 = unsafe {
+        let factory: IDXGIFactory4 = CreateDXGIFactory1()?;
+        factory.EnumAdapterByLuid(adapter)?
     };
-    CodedExtentRange { smallest, largest }
+    create_device(&adapter, D3D11_CREATE_DEVICE_VIDEO_SUPPORT)?.cast()
+}
+
+fn driver_decodes_size(
+    d3d11_video_device: &ID3D11VideoDevice,
+    profile: GUID,
+    format: PictureFormat,
+    (width, height): (u32, u32),
+) -> windows::core::Result<bool> {
+    // nvidia's D3D12 CheckFeatureSupport accepts every size, and decoding one out of range loses the device
+    let desc = D3D11_VIDEO_DECODER_DESC {
+        Guid: profile,
+        SampleWidth: width,
+        SampleHeight: height,
+        OutputFormat: format.dxgi(),
+    };
+    // SAFETY: the descriptor outlives the call.
+    let configurations = unsafe { d3d11_video_device.GetVideoDecoderConfigCount(&desc)? };
+    Ok(configurations > 0)
 }
 
 // gstreamer's d3d12 decoders round the coded size up to this in both directions
@@ -335,9 +346,12 @@ impl D3D12DecodeDevice {
         {
             return Err(D3D12VideoError::DecodeUnsupported("P010 textures in wgpu"));
         }
-        // nvidia's CheckFeatureSupport accepts every size, and one out of range loses the device
-        let nvidia = self.gpu.adapter.get_info().vendor == NVIDIA_VENDOR_ID;
-        if nvidia && !nvidia_coded_extents(shape.profile).contains(shape.coded_extent) {
+        if !driver_decodes_size(
+            &self.d3d11_video_device,
+            shape.profile,
+            shape.format,
+            shape.coded_extent,
+        )? {
             return Err(D3D12VideoError::DecodeUnsupported(
                 "video decode for this codec at this size",
             ));
@@ -1076,7 +1090,7 @@ const SUPPORT_PROBE_CODED_EXTENT: (u32, u32) = (1920, 1088);
 
 #[derive(Debug, Clone)]
 pub struct D3D12DecodeSupport {
-    nvidia: bool,
+    d3d11_video_device: Option<ID3D11VideoDevice>,
     pub h264: Result<(), D3D12VideoError>,
     pub h265: Result<(), D3D12VideoError>,
     pub av1: Result<(), D3D12VideoError>,
@@ -1102,11 +1116,11 @@ impl D3D12DecodeSupport {
             }
             Ok(())
         };
-        let nvidia = device
-            .as_ref()
-            .is_ok_and(|device| device.gpu.adapter.get_info().vendor == NVIDIA_VENDOR_ID);
         Self {
-            nvidia,
+            d3d11_video_device: device
+                .as_ref()
+                .ok()
+                .map(|device| device.d3d11_video_device.clone()),
             h264: decodes(&[(D3D12_VIDEO_DECODE_PROFILE_H264, PictureFormat::EightBit)]),
             h265: decodes(&[
                 (
@@ -1571,14 +1585,30 @@ impl<C: D3D12Codec> HardwareDecoder for D3D12Backend<C> {
 
     fn is_supported(picture: Option<(u32, u32)>) -> bool {
         let support = D3D12DecodeSupport::get();
+        let (Ok(()), Some(d3d11_video_device)) =
+            (C::support(support), support.d3d11_video_device.as_ref())
+        else {
+            return false;
+        };
         let align = |size: u32| size.checked_next_multiple_of(C::CODED_SIZE_ALIGNMENT);
-        let size_in_range = picture.is_none_or(|(width, height)| {
+        picture.is_none_or(|(width, height)| {
             let coded_extent = align(width).zip(align(height));
             coded_extent.is_some_and(|extent| {
-                !support.nvidia || nvidia_coded_extents(C::PROFILE).contains(extent)
+                driver_decodes_size(
+                    d3d11_video_device,
+                    C::PROFILE,
+                    PictureFormat::EightBit,
+                    extent,
+                )
+                .unwrap_or_else(|error| {
+                    g2g_error!(
+                        Target::category(C::LOG_CATEGORY),
+                        "the driver's picture size query failed: {error}"
+                    );
+                    false
+                })
             })
-        });
-        C::support(support).is_ok() && size_in_range
+        })
     }
 
     fn open() -> Result<Self, D3D12VideoError> {

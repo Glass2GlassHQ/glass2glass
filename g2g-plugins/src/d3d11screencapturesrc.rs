@@ -17,14 +17,12 @@ use alloc::vec::Vec;
 use tokio::sync::watch;
 
 use windows::core::Interface;
-use windows::Win32::Foundation::{E_ACCESSDENIED, GENERIC_ALL, HMODULE, POINT};
-use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
+use windows::Win32::Foundation::{E_ACCESSDENIED, GENERIC_ALL, POINT};
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D,
-    D3D11_BIND_FLAG, D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_READ,
-    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_FLAG, D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
-    D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE,
-    D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
+    ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D, D3D11_BIND_FLAG,
+    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_READ,
+    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_MAPPED_SUBRESOURCE,
+    D3D11_MAP_READ, D3D11_TEXTURE2D_DESC, D3D11_USAGE, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_MODE_ROTATION_IDENTITY, DXGI_MODE_ROTATION_UNSPECIFIED,
@@ -48,6 +46,7 @@ use windows::Win32::UI::HiDpi::{
 };
 
 use crate::cursorshape::CursorShape;
+use crate::d3d11device::create_device;
 use crate::d3d11texture::{texture_frame, TextureOwner};
 use crate::desktopcapture::{run_desktop_capture, DesktopCaptureSettings, DesktopGrabber};
 use crate::mfcommon::mf_err;
@@ -562,29 +561,6 @@ fn cursor_shape(info: &DXGI_OUTDUPL_POINTER_SHAPE_INFO, buffer: &[u8]) -> Option
     })
 }
 
-fn create_device(
-    adapter: &IDXGIAdapter1,
-    flags: D3D11_CREATE_DEVICE_FLAG,
-) -> Result<ID3D11Device, G2gError> {
-    let mut device = None;
-    // SAFETY: the out-param is a valid local, written by the call before it is read.
-    unsafe {
-        D3D11CreateDevice(
-            adapter,
-            D3D_DRIVER_TYPE_UNKNOWN,
-            HMODULE::default(),
-            flags,
-            None,
-            D3D11_SDK_VERSION,
-            Some(&mut device),
-            None,
-            None,
-        )
-        .map_err(mf_err)?;
-    }
-    device.ok_or(G2gError::Hardware(HardwareError::Other))
-}
-
 fn bgra_texture(
     device: &ID3D11Device,
     width: u32,
@@ -651,7 +627,7 @@ fn duplicate(
         true => D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
         false => D3D11_CREATE_DEVICE_BGRA_SUPPORT,
     };
-    let device = create_device(&selected.adapter, flags)?;
+    let device = create_device(&selected.adapter, flags).map_err(mf_err)?;
     // SAFETY: COM calls on interfaces this thread created, with out-params that are valid locals.
     unsafe {
         let context = device.GetImmediateContext().map_err(mf_err)?;

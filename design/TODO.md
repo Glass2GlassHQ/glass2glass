@@ -170,7 +170,7 @@ libraries installed.
 - **`VulkanVideoDec` residuals.** Run the `vulkanvideo` GPU tests on Intel ANV.
 - **Windows GPU decode on D3D12:**
   - Run `d3d12h265dec` and `d3d12av1dec` on an AMD and an Intel GPU, superres and
-    film grain included, and find the picture sizes those GPUs decode.
+    film grain included.
   - Run the JVT conformance streams through `d3d12h264dec` with a calliope
     adapter on japan.
   - The Media Foundation decoder MFT with a DXGI device manager stops producing

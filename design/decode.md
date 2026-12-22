@@ -109,12 +109,13 @@ A device below decode tier 2, or one that needs reference-only allocations, is
 refused. H.265 parameter sets are checked against the ranges of the specification
 before their values reach a driver struct.
 
-NVIDIA's `CheckFeatureSupport` accepts every picture size, and decoding one outside
-the range its Vulkan driver reports removes the device, `wgpusink`'s included. On an
-NVIDIA GPU the decoders refuse such a size, and `decodebin` picks another decoder:
-below 48x16 for H.264, 144x144 for H.265 and 128x128 for AV1, or above 4096x4096 for
-H.264 and 8192x8192 for the others. An AV1 frame can be below the minimum in a
-sequence that is not.
+NVIDIA's D3D12 `CheckFeatureSupport` accepts every picture size, and decoding one
+outside the driver's range removes the device, `wgpusink`'s included. The range comes
+from a D3D11 device on the same adapter: `GetVideoDecoderConfigCount` is 0 for a size
+the driver does not decode. The decoders refuse such a size, and `decodebin` picks
+another decoder. On an RTX 3090 the answers match the range its Vulkan driver reports:
+48x16 to 4096x4096 for H.264, 144x144 to 8192x8192 for H.265 and 128x128 to 8192x8192
+for AV1. An AV1 frame can be below the minimum in a sequence that is not.
 
 A change of coded size, bit depth or DPB size starts a new session: the pictures
 waiting in the reorder buffer go out, the decodes in flight finish, and the decoder,
