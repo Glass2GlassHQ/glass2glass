@@ -2488,7 +2488,7 @@ equal. `quality` starts at 1, because `color-thief` panics on gst's minimum of 0
 
 ## GIF
 
-`gifenc` writes `image/gif` through the `gif` crate, behind
+`gifenc` and `gifdec` read and write `image/gif` through the `gif` crate, behind
 the `gif` feature.
 
 `gifenc` writes one buffer per picture and the trailer at the end of the stream,
@@ -2497,6 +2497,15 @@ colors is stored exactly, others get a palette of their own, searched at `speed`
 Its delay is the time the picture is shown, rounded so that the sum stays within
 half a centisecond of the stream, where gst's `gifenc` writes each delay one
 picture late. A transparent RGBA pixel uncovers the background.
+
+`gifdec` decodes while the file arrives, composites each picture on the canvas with
+its offset, transparency, disposal and row interlacing, and outputs whole RGBA
+pictures. Uncovered canvas is transparent. The pictures of ffmpeg's and
+ImageMagick's files equal ffmpeg's. `loop` is gst's: `image` repeats as often as
+the file asks, which is forever for most animations, and the repeated file is
+decoded again from its bytes. A delay under 0.02 s is played as 0.1 s, as browsers
+do. A canvas or picture is limited to 16384 a side and 256 MiB of RGBA, a file that
+is repeated to 64 MiB, and an animation to 100000 pictures.
 
 ## Adaptive streaming
 

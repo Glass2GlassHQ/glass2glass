@@ -369,6 +369,9 @@ fn sniff_still_image(header: &[u8]) -> Option<VideoCodec> {
     if riff_form(header) == Some(WEBP_MAGIC) {
         return Some(VideoCodec::WebP);
     }
+    if header.starts_with(b"GIF87a") || header.starts_with(b"GIF89a") {
+        return Some(VideoCodec::Gif);
+    }
     // Netpbm: `P1`..`P6` then whitespace or a comment, so `PNG` / `PS` do not match.
     if header.len() >= 3
         && header[0] == b'P'

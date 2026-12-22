@@ -2678,6 +2678,11 @@ fn register_autoplug_candidates(reg: &mut Registry) {
     reg.register(ElementFactory::of::<PnmDec>("pnmdec", |_| {
         Box::new(PnmDec::new())
     }));
+    #[cfg(feature = "gif")]
+    reg.register(ElementFactory::of::<crate::gifdec::GifDec>(
+        "gifdec",
+        |_| Box::new(crate::gifdec::GifDec::new()),
+    ));
     #[cfg(feature = "webp")]
     reg.register(ElementFactory::of::<WebPDec>("webpdec", |_| {
         Box::new(WebPDec::new())
@@ -3494,6 +3499,7 @@ pub static FEATURE_GATED_ELEMENTS: &[FeatureGatedElement] = &{
         "hqdn3d" => "hqdn3d";
         "videocompare" => "videocompare";
         "gifenc" => "gif";
+        "gifdec" => "gif";
         "colordetect" => "colordetect";
         "dav1ddec" => "dav1d";
         "rav1ddec" => "rav1d";
@@ -3894,6 +3900,10 @@ fn register_feature_gated(reg: &mut Registry) {
     #[cfg(feature = "gif")]
     reg.register_launch(LaunchFactory::of::<crate::gifenc::GifEnc>("gifenc", || {
         Box::new(crate::gifenc::GifEnc::new())
+    }));
+    #[cfg(feature = "gif")]
+    reg.register_launch(LaunchFactory::of::<crate::gifdec::GifDec>("gifdec", || {
+        Box::new(crate::gifdec::GifDec::new())
     }));
     #[cfg(feature = "webp")]
     reg.register_launch(LaunchFactory::of::<WebPDec>("webpdec", || {

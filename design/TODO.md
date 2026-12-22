@@ -524,7 +524,7 @@ unless it says otherwise.
 - **Debug:** `fakevideodec`, `testsink` / `testsrcbin` / `videocodectestsink`,
   `clockselect`, `compare`, `cpureport`, `navseek`, `pushfilesrc`,
   `flitetestsrc` / `festival`, `ssdobjectdetector`.
-- **gst-plugins-rs:** `gifdec`, `gopbuffer`, `textwrap`,
+- **gst-plugins-rs:** `gopbuffer`, `textwrap`,
   `jsongstenc` / `jsongstparse`, `gstregex`,
   `uriplaylistbin`, `ndisrc` / `ndisink`,
   `originalbuffersave` / `originalbufferrestore`.
