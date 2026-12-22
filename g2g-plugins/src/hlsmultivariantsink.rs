@@ -21,6 +21,7 @@ use g2g_core::{
 
 use crate::aacparse::adts_header;
 use crate::annexb::prepend_param_sets;
+use crate::audioframe::{ac3_header, eac3_header, mpa_header, MpaLayer};
 use crate::dolbyvision::{keyframe_colorimetry, DolbyVisionConfig, SupplementalCodec};
 use crate::filesink::path_io_err;
 use crate::fmp4::{nclx_colorimetry, parse_all_tracks, TrackKind};
@@ -40,7 +41,8 @@ use crate::mp4box::{
 };
 use crate::mpegts::{
     video_codec, ElementaryStream, TsDemuxer, TsPacketSplitter, PES_CLOCK_HZ, STREAM_TYPE_AAC,
-    STREAM_TYPE_H264, STREAM_TYPE_H265,
+    STREAM_TYPE_AC3, STREAM_TYPE_EAC3, STREAM_TYPE_H264, STREAM_TYPE_H265, STREAM_TYPE_MPEG1_AUDIO,
+    STREAM_TYPE_MPEG2_AUDIO,
 };
 use crate::nalparse::{NalCodec, SpsGeometry};
 use crate::padprop::split_pad_name;
@@ -219,6 +221,12 @@ impl StreamProbe {
     }
 }
 
+// why ts_track_info fails
+pub(crate) const UNNAMED_TS_CODEC: &str =
+    "only H.264, H.265, ADTS AAC, AC-3, E-AC-3 and MP3 streams have a codecs name in MPEG-TS";
+pub(crate) const NO_TS_CODECS: &str =
+    "no SPS or audio frame header named the codecs of every stream";
+
 pub(crate) fn ts_track_info(
     stream_type: u8,
     unit: &[u8],
@@ -247,8 +255,32 @@ pub(crate) fn ts_track_info(
             sample_rate: header.sample_rate,
             channels: u16::from(header.channels),
         })),
+        STREAM_TYPE_AC3 => Ok(ac3_header(unit).map(|header| SampleEntryInfo::Audio {
+            codecs: String::from("ac-3"),
+            sample_rate: header.sample_rate,
+            channels: u16::from(header.channels()),
+        })),
+        STREAM_TYPE_EAC3 => Ok(eac3_header(unit).map(|header| SampleEntryInfo::Audio {
+            codecs: String::from("ec-3"),
+            sample_rate: header.sample_rate,
+            channels: u16::from(header.channels),
+        })),
+        STREAM_TYPE_MPEG1_AUDIO | STREAM_TYPE_MPEG2_AUDIO => match mpa_header(unit) {
+            Some(header) if header.layer != MpaLayer::Three => Err(G2gError::CapsMismatch),
+            header => Ok(header.map(|header| SampleEntryInfo::Audio {
+                // the ISO/IEC 14496-3 object type of MPEG-1/2 Layer III, which ffmpeg's HLS muxer also writes
+                codecs: String::from("mp4a.40.34"),
+                sample_rate: header.sample_rate,
+                channels: u16::from(header.channels),
+            })),
+        },
         _ => Err(G2gError::CapsMismatch),
     }
+}
+
+// tsdemux has no E-AC-3 port, so its stream map leaves that type out
+fn is_audio_or_video(stream: &ElementaryStream) -> bool {
+    stream.stream_type == STREAM_TYPE_EAC3 || es_to_ts_stream(stream).is_some()
 }
 
 #[derive(Debug, Default)]
@@ -270,11 +302,22 @@ impl TsCodecProbe {
         self.demuxer
             .streams()
             .iter()
-            .filter(|stream| es_to_ts_stream(stream).is_some())
+            .filter(|stream| is_audio_or_video(stream))
     }
 
     pub(crate) fn push(&mut self, bytes: &[u8]) -> Result<(), G2gError> {
         self.splitter.push(bytes, &mut self.demuxer);
+        self.read_units()
+    }
+
+    // a stream's last PES packet is a unit only once the stream ends
+    pub(crate) fn finish(&mut self) -> Result<(), G2gError> {
+        self.splitter.finish(&mut self.demuxer);
+        self.demuxer.flush();
+        self.read_units()
+    }
+
+    fn read_units(&mut self) -> Result<(), G2gError> {
         for unit in self.demuxer.take_units() {
             let video_codec = video_codec(unit.stream_type);
             if video_codec.is_some() {
@@ -286,7 +329,7 @@ impl TsCodecProbe {
             let Some(stream) = self.demuxer.streams().iter().find(|es| es.pid == unit.pid) else {
                 continue;
             };
-            if es_to_ts_stream(stream).is_none() {
+            if !is_audio_or_video(stream) {
                 continue;
             }
             if let Some(info) = ts_track_info(unit.stream_type, &unit.data)? {
@@ -793,33 +836,39 @@ impl MultiInputElement for HlsMultivariantSink {
             let first_segment = self.streams[input]
                 .as_ref()
                 .is_some_and(|sink| sink.segments_written() == 0);
-            if let PipelinePacket::DataFrame(frame) = &packet {
-                let bytes = frame
-                    .domain
-                    .require_system_slice(short_type_name::<Self>())?;
-                match &mut self.probes[input] {
-                    Some(StreamProbe::MpegTs(probe)) if first_segment || probe.tracks.is_none() => {
-                        if let Err(error) = probe.push(bytes) {
-                            g2g_error!(
-                                self,
-                                "input {input}: CODECS names H.264, H.265 and ADTS AAC streams only"
-                            );
-                            return Err(error);
+            let probed = match (&packet, &mut self.probes[input]) {
+                (PipelinePacket::DataFrame(frame), Some(probe)) => {
+                    let bytes = frame
+                        .domain
+                        .require_system_slice(short_type_name::<Self>())?;
+                    match probe {
+                        StreamProbe::MpegTs(probe) if first_segment || probe.tracks.is_none() => {
+                            probe.push(bytes)
                         }
+                        StreamProbe::Cmaf(rate) if first_segment => {
+                            rate.push(bytes)?;
+                            Ok(())
+                        }
+                        _ => Ok(()),
                     }
-                    Some(StreamProbe::Cmaf(rate)) if first_segment => rate.push(bytes)?,
-                    _ => {}
                 }
+                (PipelinePacket::Eos, Some(StreamProbe::MpegTs(probe)))
+                    if first_segment || probe.tracks.is_none() =>
+                {
+                    probe.finish()
+                }
+                _ => Ok(()),
+            };
+            if let Err(error) = probed {
+                g2g_error!(self, "input {input}: {UNNAMED_TS_CODEC}");
+                return Err(error);
             }
             let codecs_unnamed = matches!(
                 &self.probes[input],
                 Some(StreamProbe::MpegTs(probe)) if probe.tracks.is_none()
             );
             if matches!(packet, PipelinePacket::Eos) && codecs_unnamed {
-                g2g_error!(
-                    self,
-                    "input {input}: no SPS or ADTS header named the codecs of every stream"
-                );
+                g2g_error!(self, "input {input}: {NO_TS_CODECS}");
                 return Err(G2gError::CapsMismatch);
             }
             self.streams[input]

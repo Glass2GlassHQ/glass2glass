@@ -169,6 +169,8 @@ pub const STREAM_TYPE_PRIVATE_PES: u8 = 0x06;
 /// PMT `stream_type` for ATSC AC-3 audio (A/52). The ATSC carriage of Dolby
 /// Digital; DVB instead uses a private PES (0x06) with an AC-3 descriptor.
 pub const STREAM_TYPE_AC3: u8 = 0x81;
+// ATSC E-AC-3 (A/52 annex G), the carriage HLS takes
+pub const STREAM_TYPE_EAC3: u8 = 0x87;
 /// PMT `stream_type` for metadata carried in PES packets (0x15), the synchronous
 /// KLV carriage of MISB ST 1402 / STANAG 4609. Asynchronous KLV instead rides a
 /// private PES (0x06) with a 'KLVA' registration descriptor.

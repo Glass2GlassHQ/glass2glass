@@ -2680,8 +2680,10 @@ once every input has a segment and rewritten when a measured `BANDWIDTH` grows.
 from each init segment, and `RESOLUTION` comes from the video sample entry. An
 MPEG-TS input is read through a `TsDemuxer` until every audio and video stream
 of its PMT has named its codec, H.264 and H.265 (as `hvc1`, which gst's
-`hlsmultivariantsink` also writes) from the SPS and AAC from the ADTS header,
-and any other audio or video stream fails the input. A variant with an
+`hlsmultivariantsink` also writes) from the SPS and AAC from the ADTS header.
+AC-3 is `ac-3`, E-AC-3 (stream type 0x87, from another muxer) `ec-3` and MP3
+`mp4a.40.34`, the names ffmpeg's HLS muxer writes
+(`m2882_hls_ts_audio_codecs`). Any other audio or video stream fails the input. A variant with an
 `i-frame-uri` gets an `#EXT-X-I-FRAME-STREAM-INF` after the variants, with the
 video codec alone in `CODECS` and the highest keyframe bit rate as `BANDWIDTH`,
 as Shaka Packager writes it.
@@ -2777,7 +2779,8 @@ A pad linked to `mpegtsmux` gets `.ts` segments instead, one Representation for
 the whole program, as GPAC's dasher writes with `muxtype=ts`
 (`m2851_dashsink_mpeg_ts`). `tssegment::TsSegmenter` cuts them, shared with
 `hlssink`, and `hlsmultivariantsink`'s `TsCodecProbe` reads each stream's codec
-from its SPS or ADTS header. Segments wait in memory until every stream has a
+from its SPS or audio frame header, with the names `hlsmultivariantsink` writes
+(`m2882_hls_ts_audio_codecs`). Segments wait in memory until every stream has a
 codec, and the push fails after 5 s of media without one. A segment whose first
 keyframe has no SPS also fails, because a player can start at any segment, so
 the parser ahead of the muxer needs `config-interval=-1`. The Representation has

@@ -197,6 +197,34 @@ pub(crate) fn ac3_header(buf: &[u8]) -> Option<Ac3Header> {
     })
 }
 
+#[cfg(feature = "std")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Eac3Header {
+    pub(crate) sample_rate: u32,
+    // of the first substream, dependent substreams add more
+    pub(crate) channels: u8,
+}
+
+// ETSI TS 102 366 E.1.2.2: the syncframe header up to lfeon
+#[cfg(feature = "std")]
+pub(crate) fn eac3_header(buf: &[u8]) -> Option<Eac3Header> {
+    const EAC3_MAX_BSID: u8 = 16;
+    let bsid = ac3_bsid(buf)?;
+    if bsid <= AC3_MAX_BSID || bsid > EAC3_MAX_BSID {
+        return None;
+    }
+    let fields = buf[4];
+    let sample_rate = match AC3_RATES_HZ.get(usize::from(fields >> 6)) {
+        Some(rate) => *rate,
+        // fscod 3 moves the rate to fscod2, which selects half of each
+        None => AC3_RATES_HZ.get(usize::from(fields >> 4 & 0x03))? / 2,
+    };
+    Some(Eac3Header {
+        sample_rate,
+        channels: AC3_ACMOD_CHANNELS[usize::from(fields >> 1 & 0x07)] + (fields & 1),
+    })
+}
+
 /// The AC3SpecificBox payload (ETSI TS 102 366 F.4) an MP4 `ac-3` entry carries,
 /// from the syncframe at the start of `frame`.
 #[cfg(feature = "std")]
@@ -882,5 +910,22 @@ mod locate_frame_tests {
             panic!("no frame in junk");
         };
         assert_eq!(junk, JUNK_LEN);
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn eac3_header_reads_rate_and_channels() {
+        use super::{ac3_header, eac3_header, Eac3Header};
+        // the first bytes of ffmpeg encodes, with ffprobe's rate and channels
+        let surround = [0x0B, 0x77, 0x03, 0xCE, 0x7F, 0x87, 0xC0, 0x00];
+        let mono = [0x0B, 0x77, 0x00, 0x7F, 0x32, 0x87, 0xC0, 0x00];
+        for (frame, sample_rate, channels) in [(surround, 44_100, 6), (mono, 48_000, 1)] {
+            let expected = Eac3Header {
+                sample_rate,
+                channels,
+            };
+            assert_eq!(eac3_header(&frame), Some(expected));
+            assert_eq!(ac3_header(&frame), None);
+        }
     }
 }

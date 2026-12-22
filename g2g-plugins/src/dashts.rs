@@ -9,7 +9,7 @@ use g2g_core::time::ns_to_ticks;
 use g2g_core::FrameTiming;
 
 use crate::fmp4segment::MediaSegment;
-use crate::hlsmultivariantsink::{ts_track_info, TsCodecProbe};
+use crate::hlsmultivariantsink::{ts_track_info, TsCodecProbe, NO_TS_CODECS, UNNAMED_TS_CODEC};
 use crate::mp4box::SampleEntryInfo;
 use crate::mpegts::{pes_start_pts, TsDemuxer, TsPacketSplitter, PES_CLOCK_HZ, TS_PACKET_LEN};
 use crate::tssegment::{TsSegment, TsSegmenter};
@@ -18,8 +18,6 @@ use crate::tssegment::{TsSegment, TsSegmenter};
 const PES_PTS_MASK: u64 = (1 << 33) - 1;
 // ffmpeg reads five seconds of a transport stream for its codecs by default
 const CODEC_PROBE_LIMIT_NS: u64 = 5_000_000_000;
-
-const NO_CODECS: &str = "no SPS or ADTS header named the codecs of every stream";
 
 #[derive(Debug)]
 pub(crate) struct TsProgram {
@@ -75,9 +73,7 @@ impl TsInput {
         target_duration_ns: u64,
     ) -> Result<(), &'static str> {
         if self.probe.tracks.is_none() {
-            self.probe
-                .push(bytes)
-                .map_err(|_| "codecs names H.264, H.265 and ADTS AAC streams only")?;
+            self.probe.push(bytes).map_err(|_| UNNAMED_TS_CODEC)?;
         }
         if self.probe.streams().any(|stream| stream.sample_aes) {
             return Err("DASH signals no SAMPLE-AES, so MPEG-TS segments must be clear");
@@ -96,7 +92,7 @@ impl TsInput {
             .extend(self.segmenter.push(bytes, timing, target_duration_ns));
         let held_ns: u64 = self.closed.iter().map(|segment| segment.duration_ns).sum();
         if self.probe.tracks.is_none() && held_ns >= CODEC_PROBE_LIMIT_NS {
-            return Err(NO_CODECS);
+            return Err(NO_TS_CODECS);
         }
         Ok(())
     }
@@ -107,7 +103,10 @@ impl TsInput {
             return Ok(());
         }
         if self.probe.tracks.is_none() {
-            return Err(NO_CODECS);
+            self.probe.finish().map_err(|_| UNNAMED_TS_CODEC)?;
+        }
+        if self.probe.tracks.is_none() {
+            return Err(NO_TS_CODECS);
         }
         if self.pts_offset_ticks.is_none() {
             return Err("no frame is marked as a keyframe");
