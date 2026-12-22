@@ -2876,6 +2876,35 @@ segments through the same `FileServer` as `hlssink` (`m2782_dashsink_live`).
 With `route-address` and `route-port` the init segments, segments and MPD also
 go out as a ROUTE session, described in [transports.md](transports.md#route).
 
+`low-latency=true` serves each segment while it is being written. It needs
+`dynamic`, `http-port` and `chunk-duration` on the `mp4mux`, and refuses
+`route-address`, whose receivers get only whole segments, `splice-periods`,
+`scte-35=inband`, text tracks and MPEG-TS inputs. Each CMAF chunk is appended to
+the open segment file and sent at once as an HTTP chunk to every client that has
+requested the file (`growingfile`). The segment ends when the chunk opening the
+next one arrives, and later requests get a `Content-Length`. A request for the
+next segment is held until its first chunk arrives, up to three target
+durations, and gets 404 when the stream ends first. A `Range` on a growing file
+is ignored.
+
+The live MPD then uses `SegmentTemplate@duration` with `$Number$`, as GPAC's
+dasher does by default, so a client computes the next segment's name and time
+without an MPD reload. The first MPD is written once every Representation has a
+whole segment, and `@duration` is the measured length of that first segment.
+`availabilityTimeOffset` is that length less the longest chunk, and
+`availabilityTimeComplete` is `false`. `availabilityStartTime` is set so that a
+segment's availability time is the arrival of its first chunk, on the input that
+arrives last. `presentationTimeOffset` is the earliest first `tfdt`. After the
+first segment each cut goes to the sync chunk nearest the segment's computed
+start, so AAC frames, which do not fill a segment exactly, never add up to a
+drift. A segment that starts over half a duration from its computed time fails
+the push, since DASH allows no more, and so does a stream with one chunk per
+segment. `timeShiftBufferDepth` is written without `max-files` too, because
+ffmpeg takes a missing one as zero and requests segments twice. At EOS the
+static MPD has a SegmentTimeline. There is no `ServiceDescription`, since
+dash.js takes `suggestedPresentationDelay` as its target latency without one
+(`m2849_dash_low_latency`).
+
 Inputs share an AdaptationSet, in pad order, when their content type, sample
 entry fourcc (the `frma` format when encrypted), `mdhd` language and
 ContentProtection all match, so a bitrate ladder of one codec forms one set and

@@ -141,18 +141,26 @@ impl LivePlaylistEdge {
 }
 
 #[derive(Debug, Clone)]
-struct PublishedFile {
-    path: String,
-    content_type: &'static str,
-    live_edge: Option<LivePlaylistEdge>,
+pub(crate) struct PublishedFile {
+    pub(crate) path: String,
+    pub(crate) content_type: &'static str,
+    pub(crate) live_edge: Option<LivePlaylistEdge>,
+    // `None` once the whole file is on disk
+    #[cfg(feature = "dash")]
+    pub(crate) growth: Option<crate::growingfile::GrowthReceiver>,
 }
 
-type PublishedFiles = Arc<Mutex<BTreeMap<String, PublishedFile>>>;
+#[derive(Debug, Default)]
+pub(crate) struct PublishedNames {
+    pub(crate) files: BTreeMap<String, PublishedFile>,
+    // files a client may ask for before they are published, with the segment duration in milliseconds
+    pub(crate) expected: BTreeMap<String, u64>,
+}
 
 // the file table a FileServer answers from, shared by every sink writing into one server
 #[derive(Debug, Clone, Default)]
 pub(crate) struct FilePublisher {
-    files: PublishedFiles,
+    names: Arc<Mutex<PublishedNames>>,
     // wakes the requests held for a part that is not published yet
     changed: Arc<tokio::sync::Notify>,
 }
@@ -179,21 +187,36 @@ impl FilePublisher {
         content_type: &'static str,
         live_edge: Option<LivePlaylistEdge>,
     ) {
-        let file = PublishedFile {
-            path: path.into(),
-            content_type,
-            live_edge,
-        };
-        self.published().insert(name.into(), file);
+        self.insert_file(
+            name,
+            PublishedFile {
+                path: path.into(),
+                content_type,
+                live_edge,
+                #[cfg(feature = "dash")]
+                growth: None,
+            },
+        );
+    }
+
+    pub(crate) fn insert_file(&self, name: &str, file: PublishedFile) {
+        let mut names = self.names();
+        names.expected.remove(name);
+        names.files.insert(name.into(), file);
+        drop(names);
         self.changed.notify_waiters();
     }
 
     pub(crate) fn withdraw(&self, name: &str) {
-        self.published().remove(name);
+        let mut names = self.names();
+        names.files.remove(name);
+        names.expected.remove(name);
+        drop(names);
+        self.changed.notify_waiters();
     }
 
-    fn published(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, PublishedFile>> {
-        self.files.lock().expect("published file map lock")
+    pub(crate) fn names(&self) -> std::sync::MutexGuard<'_, PublishedNames> {
+        self.names.lock().expect("published name lock")
     }
 
     // the file, or how long a request for it may be held: a blocked playlist reload or an unpublished preload hint
@@ -202,13 +225,13 @@ impl FilePublisher {
         name: &str,
         requested: Option<RequestedPart>,
     ) -> Result<PublishedFile, HeldRequest> {
-        let files = self.published();
-        let Some(file) = files.get(name) else {
-            let hinted_by = files.values().find_map(|file| {
+        let names = self.names();
+        let Some(file) = names.files.get(name) else {
+            let hinted_by = names.files.values().find_map(|file| {
                 let edge = file.live_edge.as_ref()?;
                 (edge.preload_hint.as_deref() == Some(name)).then_some(edge.target_duration_ms)
             });
-            return match hinted_by {
+            return match hinted_by.or_else(|| names.expected.get(name).copied()) {
                 Some(target_duration_ms) => Err(HeldRequest::Wait {
                     target_duration_ms,
                     on_timeout: Status::NotFound,
@@ -344,28 +367,40 @@ async fn accept_file_requests(listener: TcpListener, publisher: FilePublisher) {
 }
 
 async fn answer_file_request(mut stream: TcpStream, publisher: FilePublisher) {
-    let response = match read_request(&mut stream).await {
-        Err(_) => response_head(Status::BadRequest, None, BodyLength::Exact(0)),
-        Ok(request) => file_response(&request, &publisher).await,
+    let requested = match read_request(&mut stream).await {
+        Err(_) => Err(Status::BadRequest),
+        Ok(request) => requested_file(&request, &publisher)
+            .await
+            .map(|file| (request, file)),
+    };
+    let response = match requested {
+        Err(status) => response_head(status, None, BodyLength::Exact(0)),
+        Ok((request, file)) => {
+            #[cfg(feature = "dash")]
+            if let Some(growth) = file.growth.clone() {
+                // the client hung up, nothing left to send it
+                let _ = crate::growingfile::send(&mut stream, &request, &file, growth).await;
+                return;
+            }
+            file_response(&request, &file).await
+        }
     };
     // the client hung up, nothing left to tell it
     let _ = stream.write_all(&response).await;
 }
 
-async fn file_response(request: &HttpRequest, publisher: &FilePublisher) -> Vec<u8> {
-    let head_only = request.method == "HEAD";
-    if request.method != "GET" && !head_only {
-        return response_head(Status::MethodNotAllowed, None, BodyLength::Exact(0));
+async fn requested_file(
+    request: &HttpRequest,
+    publisher: &FilePublisher,
+) -> Result<PublishedFile, Status> {
+    if request.method != "GET" && request.method != "HEAD" {
+        return Err(Status::MethodNotAllowed);
     }
-    let name = requested_name(&request.path);
-    let file = match requested_part(&request.path) {
-        Ok(requested) => published_file(publisher, name, requested).await,
-        Err(status) => Err(status),
-    };
-    let file = match file {
-        Ok(file) => file,
-        Err(status) => return response_head(status, None, BodyLength::Exact(0)),
-    };
+    let requested = requested_part(&request.path)?;
+    published_file(publisher, requested_name(&request.path), requested).await
+}
+
+async fn file_response(request: &HttpRequest, file: &PublishedFile) -> Vec<u8> {
     // pruned from disk between the lookup and the read
     let Ok(mut opened) = tokio::fs::File::open(&file.path).await else {
         return response_head(Status::NotFound, None, BodyLength::Exact(0));
@@ -393,7 +428,7 @@ async fn file_response(request: &HttpRequest, publisher: &FilePublisher) -> Vec<
         return response_head(Status::BadRequest, None, BodyLength::Exact(0));
     };
     let mut response = response_head(status, Some(file.content_type), BodyLength::Exact(length));
-    if head_only {
+    if request.method == "HEAD" {
         return response;
     }
     let body_start = response.len();
@@ -451,7 +486,7 @@ fn requested_range(header: &str, total: u64) -> RangeRequest {
 }
 
 const DEFAULT_HOST: &str = "localhost";
-const LAST_CHUNK: &[u8] = b"0\r\n\r\n";
+pub(crate) const LAST_CHUNK: &[u8] = b"0\r\n\r\n";
 const DEFAULT_PORT: u16 = 8080;
 
 fn content_type(encoding: ByteStreamEncoding) -> Result<&'static str, G2gError> {
@@ -677,7 +712,7 @@ fn fmp4_prefix_for(
     Ok(lead_sync_fragment.then(|| init_segment.clone()))
 }
 
-async fn write_chunk(stream: &mut TcpStream, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) async fn write_chunk(stream: &mut TcpStream, bytes: &[u8]) -> std::io::Result<()> {
     stream
         .write_all(alloc::format!("{:x}\r\n", bytes.len()).as_bytes())
         .await?;

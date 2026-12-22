@@ -23,6 +23,7 @@ use g2g_core::{
 };
 
 use crate::cenc::{parse_pssh, parse_sinf, PLAYREADY_SYSTEM_ID, WIDEVINE_SYSTEM_ID};
+use crate::dashlowlatency::{low_latency_presentation, ChunkedTrack, LowLatencyPresentation};
 use crate::dashsplice::{MediaTime, SpliceSchedule, SCTE35_INBAND_SCHEME, SPLICE_TOLERANCE_NS};
 use crate::dashts::{TsFrame, TsInput, TsProgram};
 use crate::filesink::path_io_err;
@@ -234,6 +235,10 @@ struct RepresentationState {
     sent_event_id: u32,
     // media past a splice time whose Period start is not known yet
     held: VecDeque<MediaRun>,
+    chunks: ChunkedTrack,
+    // the low-latency segment being written
+    #[cfg(feature = "http-server")]
+    growing_file: Option<crate::growingfile::GrowingFile>,
 }
 
 impl RepresentationState {
@@ -262,6 +267,9 @@ impl RepresentationState {
             fed_end_ns: 0,
             sent_event_id: 0,
             held: VecDeque::new(),
+            chunks: ChunkedTrack::default(),
+            #[cfg(feature = "http-server")]
+            growing_file: None,
         }
     }
 }
@@ -302,6 +310,7 @@ pub struct DashSink {
     target_duration_secs: u64,
     min_buffer_time_ms: u64,
     dynamic: bool,
+    low_latency: bool,
     minimum_update_period_ms: u64,
     suggested_presentation_delay_ms: u64,
     // empty writes no UTCTiming
@@ -379,6 +388,7 @@ impl DashSink {
             target_duration_secs: 15,
             min_buffer_time_ms: 2000,
             dynamic: false,
+            low_latency: false,
             minimum_update_period_ms: 0,
             suggested_presentation_delay_ms: 0,
             utc_timing_url: String::new(),
@@ -433,6 +443,110 @@ impl DashSink {
 
     #[cfg(not(feature = "http-server"))]
     fn withdraw(&self, _name: &str) {}
+
+    // a chunk reaches the clients waiting for it before the segment closed by it is listed
+    #[cfg(feature = "http-server")]
+    fn publish_chunk(
+        &mut self,
+        index: RepresentationIndex,
+        chunk: &[u8],
+        opens_next_segment: bool,
+    ) -> Result<(), G2gError> {
+        if opens_next_segment {
+            self.complete_growing_file(index);
+        }
+        let state = self.representation_state(index);
+        let number = state.next_number + u64::from(opens_next_segment);
+        let name = state.track.segment_name(number);
+        let path = self.path(&name);
+        let io_err = |op, e| path_io_err(short_type_name::<Self>(), op, &path, e);
+        let publisher = self
+            .file_server
+            .as_ref()
+            .ok_or(G2gError::NotConfigured)?
+            .publisher()
+            .clone();
+        let content_type = state.track.mime_type();
+        let next_name = state.track.segment_name(number + 1);
+        let target_duration_ms = self.target_duration_secs.max(1).saturating_mul(1000);
+        let state = &mut self.inputs[index.input].representations[index.track];
+        if state.growing_file.is_none() {
+            state.growing_file = Some(
+                publisher
+                    .publish_growing(&name, &path, content_type)
+                    .map_err(|e| io_err("create", e))?,
+            );
+            publisher.expect(&next_name, target_duration_ms);
+        }
+        let Some(file) = &mut state.growing_file else {
+            return Ok(());
+        };
+        file.append(chunk).map_err(|e| io_err("append", e))
+    }
+
+    #[cfg(not(feature = "http-server"))]
+    fn publish_chunk(
+        &mut self,
+        _index: RepresentationIndex,
+        _chunk: &[u8],
+        _opens_next_segment: bool,
+    ) -> Result<(), G2gError> {
+        Err(G2gError::NotConfigured)
+    }
+
+    #[cfg(feature = "http-server")]
+    fn complete_growing_file(&mut self, index: RepresentationIndex) {
+        let state = &mut self.inputs[index.input].representations[index.track];
+        let name = state.track.segment_name(state.next_number);
+        if let (Some(file), Some(server)) = (state.growing_file.take(), &self.file_server) {
+            server.publisher().complete(&name, file);
+        }
+    }
+
+    #[cfg(not(feature = "http-server"))]
+    fn complete_growing_file(&mut self, _index: RepresentationIndex) {}
+
+    #[cfg(feature = "http-server")]
+    fn serves_http(&self) -> bool {
+        self.http_port.is_some()
+    }
+
+    #[cfg(not(feature = "http-server"))]
+    fn serves_http(&self) -> bool {
+        false
+    }
+
+    #[cfg(feature = "route")]
+    fn sends_route(&self) -> bool {
+        !self.route_address.is_empty()
+    }
+
+    #[cfg(not(feature = "route"))]
+    fn sends_route(&self) -> bool {
+        false
+    }
+
+    fn low_latency_refusal(&self, mpeg_ts: bool) -> Option<&'static str> {
+        if !self.low_latency {
+            return None;
+        }
+        if !(self.dynamic && self.serves_http()) {
+            return Some("low-latency serves each segment while it is being written, so it needs dynamic=true and http-port");
+        }
+        if self.sends_route() {
+            return Some("low-latency tells clients to request unfinished segments, and route-address sends only whole ones");
+        }
+        if mpeg_ts {
+            return Some("low-latency sends CMAF chunks, which MPEG-TS does not have");
+        }
+        if self.splice_periods {
+            return Some("low-latency needs segments of one length, and splice-periods cuts them at splice points");
+        }
+        if self.scte35.in_segments() {
+            return Some("scte-35=inband and scte-35=all write emsg boxes at the start of a finished segment, and low-latency has sent it by then: use scte-35=xmlbin");
+        }
+        None
+    }
 
     #[cfg(feature = "route")]
     fn route_sender(&self) -> Result<crate::route::RouteSender, G2gError> {
@@ -643,6 +757,15 @@ impl DashSink {
 
     fn start_input(&mut self, input: usize) -> Result<(), G2gError> {
         let tracks = self.tracks(input)?;
+        let has_text = tracks
+            .iter()
+            .any(|track| matches!(track.entry, SampleEntryInfo::Text { .. }));
+        if self.low_latency && has_text {
+            return Err(self.input_refusal(
+                input,
+                "low-latency needs segments of one length, and a text track has media only where a cue is",
+            ));
+        }
         match self.profile {
             DashProfile::Live => {
                 let init_name = tracks[0].init_name();
@@ -817,11 +940,14 @@ impl DashSink {
         })?;
         match self.profile {
             DashProfile::Live => {
-                self.write_file(
-                    &track.segment_name(state.next_number),
-                    &segment.bytes,
-                    track.mime_type(),
-                )?;
+                // low-latency has written the segment chunk by chunk
+                if !self.low_latency {
+                    self.write_file(
+                        &track.segment_name(state.next_number),
+                        &segment.bytes,
+                        track.mime_type(),
+                    )?;
+                }
                 #[cfg(feature = "route")]
                 let number = state.next_number;
                 #[cfg(feature = "route")]
@@ -850,6 +976,7 @@ impl DashSink {
             size_bytes: segment.bytes.len() as u64,
         });
         state.next_number += 1;
+        state.chunks.segment_closed(start, segment.duration_ticks);
         if let Some(bits_per_second) =
             segment_bits_per_second(segment.bytes.len(), segment.duration_ns)
         {
@@ -860,8 +987,58 @@ impl DashSink {
             .inputs
             .iter()
             .all(|state| !state.representations.is_empty());
-        if self.dynamic && every_input_started {
+        // a low-latency MPD states the measured length of each Representation's first segment
+        let every_length_known = !self.low_latency
+            || self
+                .representation_indices()
+                .all(|index| self.representation_state(index).chunks.grid.is_some());
+        if self.dynamic && every_input_started && every_length_known {
             self.write_manifest()?;
+        }
+        Ok(())
+    }
+
+    fn is_live(&self) -> bool {
+        self.dynamic && !self.inputs.iter().all(|state| state.ended)
+    }
+
+    fn low_latency_presentation(&self) -> Option<LowLatencyPresentation> {
+        let tracks = self.representation_indices().map(|index| {
+            let state = self.representation_state(index);
+            (&state.chunks, state.track.timescale)
+        });
+        low_latency_presentation(tracks).filter(|_| self.low_latency)
+    }
+
+    // a client computes every segment's time and number from @duration, without waiting for an MPD that lists it
+    fn check_segment_lengths(&self, presentation_start: MediaTime) -> Result<(), G2gError> {
+        for index in self.representation_indices() {
+            let state = self.representation_state(index);
+            let (Some(grid), Some(newest)) = (state.chunks.grid, state.listed.back()) else {
+                continue;
+            };
+            if !grid.is_chunked() {
+                g2g_error!(
+                    self,
+                    "{}: low-latency needs segments of several chunks, set chunk-duration on the mp4mux feeding it",
+                    state.track.id
+                );
+                return Err(G2gError::CapsMismatch);
+            }
+            if !grid.allows(
+                presentation_start,
+                newest.number - FIRST_SEGMENT_NUMBER,
+                newest.start_ticks,
+                state.track.timescale,
+            ) {
+                g2g_error!(
+                    self,
+                    "{}: segment {} starts over half a segment away from where equal lengths put it, so low-latency needs an encoder with a fixed keyframe interval",
+                    state.track.id,
+                    newest.number
+                );
+                return Err(G2gError::CapsMismatch);
+            }
         }
         Ok(())
     }
@@ -1018,9 +1195,15 @@ impl DashSink {
 
     // the media time that lines up with the Period's start
     fn presentation_time_offset(&self, state: &RepresentationState, period: usize) -> u64 {
-        self.splices
-            .period_start(period)
-            .map_or(0, |start| start.ticks_in(state.track.timescale))
+        self.period_start(period).ticks_in(state.track.timescale)
+    }
+
+    fn period_start(&self, period: usize) -> MediaTime {
+        // low-latency writes one Period
+        if let Some(presentation) = self.low_latency_presentation() {
+            return presentation.start;
+        }
+        self.splices.period_start(period).unwrap_or(MediaTime::ZERO)
     }
 
     fn segment_base(
@@ -1058,7 +1241,7 @@ impl DashSink {
             let media_time = segment.start_ticks.saturating_add(pts_offset_ticks);
             append_to_timeline(&mut timeline, media_time, segment.duration_ticks);
         }
-        SegmentTemplate {
+        let listed = SegmentTemplate {
             initialization,
             media: String::from(media),
             start_number: state
@@ -1071,7 +1254,14 @@ impl DashSink {
                 .presentation_time_offset(state, period)
                 .saturating_add(pts_offset_ticks),
             availability_time_offset: None,
+            availability_time_complete: true,
             timeline,
+        };
+        match state.chunks.grid {
+            Some(grid) if self.low_latency && self.is_live() => {
+                grid.segment_template(listed, FIRST_SEGMENT_NUMBER)
+            }
+            _ => listed,
         }
     }
 
@@ -1215,8 +1405,12 @@ impl DashSink {
             if adaptation_sets.is_empty() {
                 continue;
             }
-            let start = self.splices.period_start(period).unwrap_or(MediaTime::ZERO);
-            let start_secs = start.as_secs();
+            let start = self.period_start(period);
+            let start_secs = if self.low_latency {
+                0.0
+            } else {
+                start.as_secs()
+            };
             starts.push(start);
             if let Some(previous) = periods.last_mut() {
                 previous.duration_secs = Some(start_secs - previous.start_secs);
@@ -1251,7 +1445,11 @@ impl DashSink {
             return Err(G2gError::NotConfigured);
         }
         // a live MPD turns static once every input has ended
-        let dynamic = self.dynamic && !self.inputs.iter().all(|state| state.ended);
+        let dynamic = self.is_live();
+        let low_latency = self.low_latency_presentation();
+        if let Some(presentation) = low_latency.filter(|_| dynamic) {
+            self.check_segment_lengths(presentation.start)?;
+        }
         let mut end_secs = 0.0f64;
         let mut shortest_listed_secs = f64::INFINITY;
         for index in self.representation_indices() {
@@ -1268,14 +1466,22 @@ impl DashSink {
         let milliseconds = |ms: u64| (ms > 0).then_some(ms as f64 / 1000.0);
         Ok(Mpd {
             base_url: (!self.mpd_baseurl.is_empty()).then(|| self.mpd_baseurl.clone()),
-            duration_secs: if dynamic { 0.0 } else { end_secs },
+            duration_secs: if dynamic {
+                0.0
+            } else {
+                end_secs - low_latency.map_or(0.0, |presentation| presentation.start.as_secs())
+            },
             dynamic,
             minimum_update_period_secs: milliseconds(self.minimum_update_period_ms)
                 .filter(|_| dynamic),
             min_buffer_time_secs: Some(self.min_buffer_time_ms as f64 / 1000.0),
-            availability_start_unix: self.availability_start_unix.filter(|_| dynamic),
+            availability_start_unix: low_latency
+                .map(|presentation| presentation.availability_start_unix)
+                .or(self.availability_start_unix)
+                .filter(|_| dynamic),
             publish_time_unix: dynamic.then(unix_now),
-            time_shift_buffer_depth_secs: (dynamic && self.max_files > 0)
+            // ffmpeg takes a missing depth as zero and requests @duration segments twice
+            time_shift_buffer_depth_secs: (dynamic && (self.max_files > 0 || self.low_latency))
                 .then_some(shortest_listed_secs),
             suggested_presentation_delay_secs: milliseconds(self.suggested_presentation_delay_ms)
                 .filter(|_| dynamic),
@@ -1533,7 +1739,37 @@ impl DashSink {
 
     fn segment(&mut self, index: RepresentationIndex, run: &[u8]) -> Result<(), G2gError> {
         let target_ns = self.target_duration_ns();
-        for segment in self.inputs[index.input].fmp4_segmenters[index.track].push(run, target_ns)? {
+        let input = &mut self.inputs[index.input];
+        let segmenter = &mut input.fmp4_segmenters[index.track];
+        let closed = if self.low_latency {
+            let state = &mut input.representations[index.track];
+            if let Some(grid) = state.chunks.grid {
+                // aac frames do not fill a segment exactly, so cuts counted from the last cut drift
+                let next_segment = state.next_number + 1 - FIRST_SEGMENT_NUMBER;
+                segmenter.cut_next_at(grid.start_ticks(next_segment));
+            }
+            let ticks_before = segmenter.open_duration_ticks();
+            let closed = segmenter.push(run, target_ns)?;
+            let open_ticks = segmenter.open_duration_ticks();
+            let chunk_ticks = if closed.is_empty() {
+                open_ticks - ticks_before
+            } else {
+                open_ticks
+            };
+            if let Some(start_ticks) = segmenter.open_start_ticks() {
+                state.chunks.chunk_arrived(
+                    unix_now(),
+                    start_ticks.saturating_add(open_ticks),
+                    chunk_ticks,
+                    state.track.timescale,
+                );
+            }
+            self.publish_chunk(index, run, !closed.is_empty())?;
+            closed
+        } else {
+            segmenter.push(run, target_ns)?
+        };
+        for segment in closed {
             self.close_segment(index, segment)?;
         }
         Ok(())
@@ -1610,7 +1846,12 @@ impl DashSink {
     fn finish_input(&mut self, input: usize) -> Result<(), G2gError> {
         for track in 0..self.inputs[input].representations.len() {
             let index = RepresentationIndex { input, track };
+            self.complete_growing_file(index);
             self.finish_segment(index)?;
+            if self.low_latency {
+                let state = self.representation_state(index);
+                self.withdraw(&state.track.segment_name(state.next_number));
+            }
         }
         self.inputs[input].ended = true;
         if !self.inputs.iter().all(|state| state.ended) {
@@ -1783,6 +2024,9 @@ impl MultiInputElement for DashSink {
                 "profile=on-demand takes CMAF only: MPEG-TS segments need profile=live",
             ));
         }
+        if let Some(reason) = self.low_latency_refusal(mpeg_ts) {
+            return Err(self.input_refusal(input, reason));
+        }
         if mpeg_ts && self.scte35.in_segments() {
             return Err(self.input_refusal(
                 input,
@@ -1899,6 +2143,7 @@ impl MultiInputElement for DashSink {
             "min-buffer-time" => {
                 self.min_buffer_time_ms = value.as_uint().ok_or(PropError::Type)?
             }
+            "low-latency" => self.low_latency = value.as_bool().ok_or(PropError::Type)?,
             "dynamic" => self.dynamic = value.as_bool().ok_or(PropError::Type)?,
             "minimum-update-period" => {
                 self.minimum_update_period_ms = value.as_uint().ok_or(PropError::Type)?
@@ -1958,6 +2203,7 @@ impl MultiInputElement for DashSink {
             "mpd-baseurl" => Some(PropValue::Str(self.mpd_baseurl.clone())),
             "target-duration" => Some(PropValue::Uint(self.target_duration_secs)),
             "min-buffer-time" => Some(PropValue::Uint(self.min_buffer_time_ms)),
+            "low-latency" => Some(PropValue::Bool(self.low_latency)),
             "dynamic" => Some(PropValue::Bool(self.dynamic)),
             "minimum-update-period" => Some(PropValue::Uint(self.minimum_update_period_ms)),
             "suggested-presentation-delay" => {
@@ -2033,6 +2279,12 @@ static DASHSINK_PROPS: &[PropertySpec] = &[
         "dynamic",
         PropKind::Bool,
         "write a live MPD after every segment, turned static at EOS",
+    )
+    .with_default("false"),
+    PropertySpec::new(
+        "low-latency",
+        PropKind::Bool,
+        "write availabilityTimeOffset and serve each segment chunk by chunk while it is being written (needs dynamic, http-port, and chunk-duration on the mp4mux)",
     )
     .with_default("false"),
     PropertySpec::new(

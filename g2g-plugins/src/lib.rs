@@ -1327,6 +1327,8 @@ pub use webrtc_util::IceTransportPolicy;
     all(target_os = "linux", feature = "local-dmabuf")
 ))]
 mod abortondrop;
+#[cfg(all(feature = "http-server", feature = "dash"))]
+mod growingfile;
 #[cfg(any(feature = "webrtc", feature = "http-server"))]
 pub(crate) mod httprequest;
 #[cfg(feature = "http-server")]
@@ -1929,6 +1931,8 @@ pub mod hlstompd;
 #[cfg(feature = "dash")]
 pub mod mpd;
 // DASH packager: CMAF track files in, MPD plus segment files out.
+#[cfg(feature = "dash")]
+mod dashlowlatency;
 #[cfg(feature = "dash")]
 pub mod dashsink;
 #[cfg(feature = "dash")]

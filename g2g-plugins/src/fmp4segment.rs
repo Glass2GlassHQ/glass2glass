@@ -173,6 +173,8 @@ pub(crate) struct Fmp4Segmenter {
     open_duration_ns: u64,
     open_start_ticks: Option<u64>,
     open_duration_ticks: u64,
+    // cuts at the sync fragment nearest this presentation time instead of at the target duration
+    next_cut_ticks: Option<u64>,
 }
 
 impl Fmp4Segmenter {
@@ -195,6 +197,21 @@ impl Fmp4Segmenter {
 
     pub(crate) fn open_duration_ns(&self) -> u64 {
         self.open_duration_ns
+    }
+
+    #[cfg(feature = "dash")]
+    pub(crate) fn cut_next_at(&mut self, presentation_time: u64) {
+        self.next_cut_ticks = Some(presentation_time);
+    }
+
+    #[cfg(feature = "dash")]
+    pub(crate) fn open_duration_ticks(&self) -> u64 {
+        self.open_duration_ticks
+    }
+
+    #[cfg(feature = "dash")]
+    pub(crate) fn open_start_ticks(&self) -> Option<u64> {
+        self.open_start_ticks
     }
 
     fn take_open(&mut self) -> Option<MediaSegment> {
@@ -234,8 +251,13 @@ impl Fmp4Segmenter {
                 b"styp" | b"prft" => self.pending_header.extend_from_slice(whole),
                 b"moof" => {
                     let fragment = fragment_info(payload, bytes.len())?;
-                    let due = !self.open.is_empty() && self.open_duration_ns >= target_duration_ns;
-                    if fragment.starts_with_sync_sample && due {
+                    let due = match (self.next_cut_ticks, fragment.start_presentation_time) {
+                        (Some(cut), Some(start)) => {
+                            start.saturating_add(fragment.duration_ticks / 2) >= cut
+                        }
+                        _ => self.open_duration_ns >= target_duration_ns,
+                    };
+                    if fragment.starts_with_sync_sample && due && !self.open.is_empty() {
                         closed.extend(self.take_open());
                     }
                     self.open.append(&mut self.pending_header);

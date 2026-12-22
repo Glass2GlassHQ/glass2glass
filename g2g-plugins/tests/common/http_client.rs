@@ -34,3 +34,23 @@ pub(crate) async fn request(port: u16, method: &str, path: &str) -> (String, Vec
     stream.read_to_end(&mut response).await.expect("read");
     split_response(&response)
 }
+
+pub(crate) fn dechunk(mut body: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    loop {
+        let line_end = body
+            .windows(2)
+            .position(|window| window == b"\r\n")
+            .expect("chunk size line");
+        let size_text = std::str::from_utf8(&body[..line_end]).expect("ascii size");
+        let size = usize::from_str_radix(size_text, 16).expect("hex chunk size");
+        body = &body[line_end + 2..];
+        if size == 0 {
+            assert_eq!(body, b"\r\n", "the last chunk ends the body");
+            return out;
+        }
+        out.extend_from_slice(&body[..size]);
+        assert_eq!(&body[size..size + 2], b"\r\n", "chunk data ends in CRLF");
+        body = &body[size + 2..];
+    }
+}

@@ -104,6 +104,19 @@ g2g-launch 'filesrc location=clip.mp4 ! qtdemux name=d
 
 For `.ts` segments, put `mpegtsmux` in place of each `mp4mux` and its properties, and set `config-interval=-1` on `h264parse` so every segment has the SPS and PPS.
 
+**Low-latency DASH**
+
+The build needs the `http-server` feature. `low-latency=true` serves each segment over HTTP while it is being written, one chunk at a time. The video needs a keyframe every `target-duration` seconds.
+
+```sh
+g2g-launch 'filesrc location=clip.mp4 ! qtdemux ! h264parse ! clocksync
+  ! mp4mux cmaf=true fragment-duration=1000 chunk-duration=200
+  ! dashsink mpd-root-path=out dynamic=true low-latency=true target-duration=1
+    minimum-update-period=1000 suggested-presentation-delay=1000 http-port=8080'
+```
+
+`dashsrc location=http://localhost:8080/dash.mpd low-latency=true` plays it, and ffmpeg and GPAC read it too. The player's clock must match the server's, or set `utc-timing-url`.
+
 **Broadcast DASH over ROUTE (ATSC 3.0)**
 
 The build needs the `route` feature. `dashsink route-address=<group> route-port=<port>` also sends its files as a ROUTE session, which GPAC receives with `gpac -i route://239.255.1.1:6000`. `routesrc address=<group> port=<port>` receives a session from g2g or GPAC's `routeout` and streams one representation to `fmp4demux`.

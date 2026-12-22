@@ -241,6 +241,9 @@ pub struct SegmentTemplate {
     ///
     /// [`live_available`]: Self::live_available
     pub availability_time_offset: Option<f64>,
+    /// `@availabilityTimeComplete`: `false` when a segment can be requested
+    /// before all of it exists, and the server sends the rest as it is written.
+    pub availability_time_complete: bool,
     /// `SegmentTimeline` `<S>` entries when present; empty for the `@duration`
     /// profile.
     pub timeline: Vec<TimelineEntry>,
@@ -1194,7 +1197,7 @@ pub fn write_mpd(mpd: &Mpd) -> Result<String, MpdError> {
             let _ = write!(
                 out,
                 " {name}=\"{}\"",
-                crate::xmlutil::iso8601_utc(unix as u64)
+                crate::xmlutil::iso8601_utc_us((unix * 1_000_000.0) as u64)
             );
         }
     }
@@ -1484,6 +1487,9 @@ fn write_segment_template(out: &mut String, template: &SegmentTemplate) {
         template.presentation_time_offset,
         template.availability_time_offset,
     );
+    if !template.availability_time_complete {
+        out.push_str(" availabilityTimeComplete=\"false\"");
+    }
     if template.timeline.is_empty() {
         out.push_str("/>\n");
         return;
@@ -1836,6 +1842,7 @@ fn segment_template(rep: Node) -> Option<SegmentTemplate> {
         availability_time_offset: st
             .attribute("availabilityTimeOffset")
             .and_then(parse_availability_time_offset),
+        availability_time_complete: st.attribute("availabilityTimeComplete") != Some("false"),
         timeline,
     })
 }
@@ -2181,6 +2188,7 @@ mod tests {
             timescale: 1000,
             presentation_time_offset: 0,
             availability_time_offset: None,
+            availability_time_complete: true,
             timeline: Vec::from([TimelineEntry {
                 t: Some(0),
                 d: 1000,
@@ -2198,6 +2206,7 @@ mod tests {
             timescale: u32::MAX,
             presentation_time_offset: 0,
             availability_time_offset: None,
+            availability_time_complete: true,
             timeline: Vec::new(),
         };
         assert_eq!(tiny.segments(1.0e9).len() as u64, MAX_SEGMENTS);
@@ -3246,6 +3255,7 @@ mod tests {
                 timescale: 90_000,
                 presentation_time_offset: 0,
                 availability_time_offset: None,
+                availability_time_complete: true,
                 timeline: Vec::from([
                     TimelineEntry {
                         t: Some(0),
