@@ -35,6 +35,24 @@ const DEFAULT_QUALITY: u8 = 10;
 const MAX_QUALITY: u8 = 10;
 const DEFAULT_MAX_COLORS: u8 = 2;
 
+// color-thief adds up to 252 for each pixel it reads in an i32
+const MAX_PIXELS_READ: usize = i32::MAX as usize / 252;
+
+// color-thief steps over quality times the bytes of a pixel, counted in pixels
+fn lowest_safe_quality(pixels: usize, bytes_per_pixel: usize) -> Option<u8> {
+    let quality = pixels.div_ceil(bytes_per_pixel * MAX_PIXELS_READ);
+    u8::try_from(quality)
+        .ok()
+        .filter(|quality| *quality <= MAX_QUALITY)
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Input {
+    format: ColorFormat,
+    frame_bytes: usize,
+    lowest_safe_quality: u8,
+}
+
 fn color_format(format: RawVideoFormat) -> Option<ColorFormat> {
     Some(match format {
         RawVideoFormat::Rgb8 => ColorFormat::Rgb,
@@ -57,7 +75,7 @@ fn color_format(format: RawVideoFormat) -> Option<ColorFormat> {
 pub struct ColorDetect {
     quality: u8,
     max_colors: u8,
-    input: Option<(ColorFormat, usize)>,
+    input: Option<Input>,
     dominant_color: Option<String>,
     bus: Option<BusHandle>,
     log_name: LogName,
@@ -85,14 +103,19 @@ impl ColorDetect {
         let Some(bus) = &self.bus else {
             return Ok(());
         };
-        let (format, frame_bytes) = self.input.ok_or(G2gError::NotConfigured)?;
+        let input = self.input.ok_or(G2gError::NotConfigured)?;
         let pixels = frame
             .domain
             .require_system_slice(short_type_name::<Self>())?
-            .get(..frame_bytes)
+            .get(..input.frame_bytes)
             .ok_or(G2gError::CapsMismatch)?;
-        let palette = get_palette(pixels, format, self.quality, self.max_colors)
-            .map_err(|_| G2gError::CapsMismatch)?;
+        let palette = get_palette(
+            pixels,
+            input.format,
+            self.quality.max(input.lowest_safe_quality),
+            self.max_colors,
+        )
+        .map_err(|_| G2gError::CapsMismatch)?;
         let palette: Vec<[u8; 3]> = palette.iter().map(|c| [c.r, c.g, c.b]).collect();
         let Some(dominant) = palette.first() else {
             return Ok(());
@@ -167,7 +190,14 @@ impl AsyncElement for ColorDetect {
             return Err(G2gError::CapsMismatch);
         };
         let color_format = color_format(*format).ok_or(G2gError::CapsMismatch)?;
-        self.input = Some((color_format, frame_byte_size(*format, *width, *height)));
+        let frame_bytes = frame_byte_size(*format, *width, *height);
+        let pixels = *width as usize * *height as usize;
+        self.input = Some(Input {
+            format: color_format,
+            frame_bytes,
+            lowest_safe_quality: lowest_safe_quality(pixels, frame_bytes / pixels)
+                .ok_or(G2gError::CapsMismatch)?,
+        });
         Ok(ConfigureOutcome::Accepted)
     }
 
@@ -219,7 +249,7 @@ static COLORDETECT_PROPS: &[PropertySpec] = &[
     PropertySpec::new(
         "quality",
         PropKind::Uint,
-        "distance in pixels between the ones that are read, 1 reads them all",
+        "one pixel is read in every quality times the bytes of a pixel, and fewer in pictures over 25 megapixels where a low quality reads too many",
     )
     .with_range("1", "10")
     .with_default("10"),

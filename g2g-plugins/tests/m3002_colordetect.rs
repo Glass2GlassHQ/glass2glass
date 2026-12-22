@@ -23,10 +23,14 @@ const NAVY: [u8; 3] = [0, 0, 128];
 const WHITE: [u8; 3] = [255; 3];
 
 fn caps(format: RawVideoFormat) -> Caps {
+    sized_caps(format, WIDTH as u32, HEIGHT as u32)
+}
+
+fn sized_caps(format: RawVideoFormat, width: u32, height: u32) -> Caps {
     Caps::RawVideo {
         format,
-        width: Dim::Fixed(WIDTH as u32),
-        height: Dim::Fixed(HEIGHT as u32),
+        width: Dim::Fixed(width),
+        height: Dim::Fixed(height),
         framerate: Rate::Fixed(4 << 16),
         interlace: Interlace::Any,
         colorimetry: g2g_core::Colorimetry::UNKNOWN,
@@ -134,4 +138,58 @@ fn values_color_thief_panics_on_are_refused() {
             Err(PropError::Value)
         );
     }
+}
+
+#[tokio::test]
+async fn a_bright_8k_picture_keeps_its_color_at_the_lowest_quality() {
+    const UHD_8K: (u32, u32) = (7680, 4320);
+    let pixels = UHD_8K.0 as usize * UHD_8K.1 as usize;
+    // yellow in one histogram bin of color-thief, then in two
+    for second_blue in [0, 8] {
+        let mut element = ColorDetect::new();
+        element.set_property("quality", PropValue::Uint(1)).unwrap();
+        let (bus, handle) = Bus::new(1);
+        element.set_bus(handle);
+        element
+            .configure_pipeline(&sized_caps(RawVideoFormat::Rgb8, UHD_8K.0, UHD_8K.1))
+            .unwrap();
+        // seven pixels repeat, which no sampling step here is a multiple of
+        let bytes: Vec<u8> = [[255, 255, 0].repeat(4), [255, 255, second_blue].repeat(3)]
+            .concat()
+            .into_iter()
+            .cycle()
+            .take(pixels * 3)
+            .collect();
+        let frame = Frame::from_system_bytes(bytes, FrameTiming::default(), 0);
+        element
+            .process(
+                PipelinePacket::DataFrame(frame),
+                &mut CollectSink::default(),
+            )
+            .await
+            .unwrap();
+        let Some(BusMessage::ColorDetect {
+            dominant_color,
+            palette,
+            ..
+        }) = bus.try_recv()
+        else {
+            panic!("no color for blue {second_blue}");
+        };
+        assert_eq!(dominant_color, "yellow");
+        assert_eq!(palette[0][..2], [252, 252]);
+    }
+}
+
+#[test]
+fn a_picture_too_large_for_any_quality_is_refused() {
+    let largest_side = 16384;
+    let mut element = ColorDetect::new();
+    let caps = |format| sized_caps(format, largest_side, largest_side);
+    assert!(element
+        .configure_pipeline(&caps(RawVideoFormat::Rgb8))
+        .is_err());
+    assert!(element
+        .configure_pipeline(&caps(RawVideoFormat::Rgba8))
+        .is_ok());
 }

@@ -2485,6 +2485,10 @@ have one size. gst's `dssim` algorithm is left out: `dssim-core` is AGPL.
 dominant color changes, with a palette of up to `max-colors`. It uses the
 `color-thief` and `color-name` crates of gst's element, and the palettes are
 equal. `quality` starts at 1, because `color-thief` panics on gst's minimum of 0.
+One pixel is read in every `quality` times the bytes of a pixel. `color-thief` adds
+the pixels up in an `i32`, which overflows past 8.5 million bright ones, so a
+picture that large is read at the lowest `quality` that stays under it: 2 for 8K
+RGB. RGB over 255 megapixels fails negotiation.
 
 ## GIF
 
