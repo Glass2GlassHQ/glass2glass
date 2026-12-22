@@ -12,6 +12,7 @@ use core::future::Future;
 use core::pin::Pin;
 
 use alloc::boxed::Box;
+use alloc::string::String;
 use alloc::vec::Vec;
 
 use g2g_core::frame::Frame;
@@ -21,11 +22,52 @@ use g2g_core::{
     Rate, VideoCodec,
 };
 
+use g2g_core::log::{short_type_name, Target};
+use g2g_core::{g2g_error, PropError, PropKind, PropValue, PropertySpec};
+
 use crate::av2obu::{PacketDemuxer, TimedUnit};
 use crate::fifobuffer::FifoBuffer;
 
 const FILE_HEADER_LEN: usize = 32;
 const FRAME_HEADER_LEN: usize = 12;
+
+struct IvfCodec {
+    fourcc: &'static [u8; 4],
+    codec: VideoCodec,
+    stream_name: &'static str,
+}
+
+const IVF_CODECS: [IvfCodec; 4] = [
+    IvfCodec {
+        fourcc: b"VP80",
+        codec: VideoCodec::Vp8,
+        stream_name: "vp8",
+    },
+    IvfCodec {
+        fourcc: b"VP90",
+        codec: VideoCodec::Vp9,
+        stream_name: "vp9",
+    },
+    IvfCodec {
+        fourcc: b"AV01",
+        codec: VideoCodec::Av1,
+        stream_name: "av1",
+    },
+    IvfCodec {
+        fourcc: b"AV02",
+        codec: VideoCodec::Av2,
+        stream_name: "av2",
+    },
+];
+
+const ANY_CODEC: &str = "auto";
+
+static IVFDEMUX_PROPS: &[PropertySpec] = &[PropertySpec::new(
+    "stream",
+    PropKind::Str,
+    "the codec the output negotiates as, which the file must hold: auto (whichever codec the file header has) | vp8 | vp9 | av1 | av2",
+)
+.with_default(ANY_CODEC)];
 
 /// The 32-byte `DKIF` header's fixed fields.
 #[derive(Debug, Clone, Copy)]
@@ -59,6 +101,7 @@ pub struct IvfDemux {
     caps_sent: bool,
     emitted: u64,
     av2_packets: PacketDemuxer,
+    negotiated_codec: Option<VideoCodec>,
 }
 
 impl IvfDemux {
@@ -73,15 +116,24 @@ impl IvfDemux {
         }
     }
 
-    /// The video codecs an IVF stream can carry, advertised at negotiation; the
-    /// concrete one is fixed via `CapsChanged` once the `DKIF` header is read.
-    fn output_alternatives() -> CapsSet {
-        CapsSet::from_alternatives(Vec::from([
-            crate::typefind::elementary_video_caps(VideoCodec::Vp8),
-            crate::typefind::elementary_video_caps(VideoCodec::Vp9),
-            crate::typefind::elementary_video_caps(VideoCodec::Av1),
-            crate::typefind::elementary_video_caps(VideoCodec::Av2),
-        ]))
+    fn output_alternatives(negotiated_codec: Option<VideoCodec>) -> CapsSet {
+        CapsSet::from_alternatives(
+            IVF_CODECS
+                .iter()
+                .map(|known| known.codec)
+                .filter(|codec| negotiated_codec.is_none_or(|negotiated| negotiated == *codec))
+                .map(crate::typefind::elementary_video_caps)
+                .collect(),
+        )
+    }
+
+    // the `stream` value that negotiates the codec in the file header
+    pub(crate) fn stream_name(file_prefix: &[u8]) -> Option<&'static str> {
+        let header = Self::parse_header(file_prefix)?;
+        IVF_CODECS
+            .iter()
+            .find(|known| known.codec == header.codec)
+            .map(|known| known.stream_name)
     }
 
     pub fn stream_caps(file_prefix: &[u8]) -> Option<Caps> {
@@ -104,13 +156,10 @@ impl IvfDemux {
         if buf.len() < FILE_HEADER_LEN || &buf[0..4] != b"DKIF" {
             return None;
         }
-        let codec = match &buf[8..12] {
-            b"VP80" => VideoCodec::Vp8,
-            b"VP90" => VideoCodec::Vp9,
-            b"AV01" => VideoCodec::Av1,
-            b"AV02" => VideoCodec::Av2,
-            _ => return None,
-        };
+        let codec = IVF_CODECS
+            .iter()
+            .find(|known| known.fourcc[..] == buf[8..12])?
+            .codec;
         let u16le = |o: usize| u16::from_le_bytes([buf[o], buf[o + 1]]) as u32;
         let u32le = |o: usize| u32::from_le_bytes([buf[o], buf[o + 1], buf[o + 2], buf[o + 3]]);
         Some(IvfHeader {
@@ -130,6 +179,17 @@ impl IvfDemux {
                 return Ok(());
             }
             let header = Self::parse_header(self.buf.as_slice()).ok_or(G2gError::CapsMismatch)?;
+            if self
+                .negotiated_codec
+                .is_some_and(|negotiated| negotiated != header.codec)
+            {
+                g2g_error!(
+                    Target::category(short_type_name::<Self>()),
+                    "the file holds {:?}, not the codec the stream property selects",
+                    header.codec
+                );
+                return Err(G2gError::CapsMismatch);
+            }
             self.buf.discard(FILE_HEADER_LEN);
             self.header = Some(header);
         }
@@ -233,12 +293,13 @@ impl AsyncElement for IvfDemux {
     }
 
     fn caps_constraint_as_transform(&self) -> CapsConstraint<'_> {
-        // The concrete codec is unknown until the DKIF header is read, so offer
+        // Without `stream` the codec is unknown until the DKIF header is read, so offer
         // every one an IVF file can carry and let `CapsChanged` fix it at runtime.
-        CapsConstraint::DerivedOutput(Box::new(|input: &Caps| match input {
+        let negotiated_codec = self.negotiated_codec;
+        CapsConstraint::DerivedOutput(Box::new(move |input: &Caps| match input {
             Caps::ByteStream {
                 encoding: ByteStreamEncoding::Ivf,
-            } => Self::output_alternatives(),
+            } => Self::output_alternatives(negotiated_codec),
             _ => CapsSet::from_alternatives(Vec::new()),
         }))
     }
@@ -254,6 +315,37 @@ impl AsyncElement for IvfDemux {
         }
         self.configured = true;
         Ok(ConfigureOutcome::Accepted)
+    }
+
+    fn properties(&self) -> &'static [PropertySpec] {
+        IVFDEMUX_PROPS
+    }
+
+    fn set_property(&mut self, name: &str, value: PropValue) -> Result<(), PropError> {
+        if name != "stream" {
+            return Err(PropError::Unknown);
+        }
+        let stream_name = value.as_str().ok_or(PropError::Type)?;
+        self.negotiated_codec = if stream_name == ANY_CODEC {
+            None
+        } else {
+            let known = IVF_CODECS
+                .iter()
+                .find(|known| known.stream_name == stream_name)
+                .ok_or(PropError::Value)?;
+            Some(known.codec)
+        };
+        Ok(())
+    }
+
+    fn get_property(&self, name: &str) -> Option<PropValue> {
+        (name == "stream").then(|| {
+            let stream_name = IVF_CODECS
+                .iter()
+                .find(|known| Some(known.codec) == self.negotiated_codec)
+                .map_or(ANY_CODEC, |known| known.stream_name);
+            PropValue::Str(String::from(stream_name))
+        })
     }
 
     fn process<'a>(
@@ -294,7 +386,7 @@ impl PadTemplates for IvfDemux {
     fn pad_templates() -> Vec<PadTemplate> {
         Vec::from([
             PadTemplate::sink(CapsSet::one(Self::input_caps())),
-            PadTemplate::source(Self::output_alternatives()),
+            PadTemplate::source(Self::output_alternatives(None)),
         ])
     }
 }

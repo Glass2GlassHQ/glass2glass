@@ -2548,8 +2548,15 @@ file offset of the first `senc` entry, written once the `moov` has its place in
 the file, ahead of the `mdat` under `faststart` or after it otherwise. Key
 rotation stays fragmented and fails configure here. MP4Box `-decrypt`, ffmpeg's
 `-decryption_key` and `mp4demuxn` read the output back to the clear packets
-(`m2798_cenc_progressive`). Shaka Packager reads no encrypted progressive file. `ivfdemux` negotiates a VP8 placeholder before it reads its file
-header, so an encrypting line puts `vp9parse` or `av1parse` after it.
+(`m2798_cenc_progressive`). Shaka Packager reads no encrypted progressive file.
+
+`ivfdemux stream` (`vp8`, `vp9`, `av1`, `av2`) fixes the codec the output
+negotiates as, and a file holding another codec fails. Launch-line expansion reads
+the IVF header of a `filesrc location` and sets it, as it sets `matroskademux
+stream`, so an encrypting `mp4mux` straight after it configures for the file's
+codec (`m2862_ivfdemux_codec`). At `auto`, the input of a pipe or a graph built in
+code, the output negotiates as the first codec downstream takes, and
+`CapsChanged` corrects it.
 
 Key rotation takes `encryption-keys`, one `kid:key` pair per crypto period, and
 `crypto-period-duration` in milliseconds, in place of `encryption-kid` and

@@ -2894,7 +2894,7 @@ pub fn ivf_primary_stream(location: &str, caps: &Caps) -> Option<ContainerStream
     let prefix = read_prefix(location)?;
     let stream = PrimaryStream {
         demux: "ivfdemux",
-        props: Vec::new(),
+        props: stream_selection(crate::ivfdemux::IvfDemux::stream_name(&prefix)?),
         caps: crate::ivfdemux::IvfDemux::stream_caps(&prefix)?,
         has_clean_aperture: false,
         has_tile_grid: false,

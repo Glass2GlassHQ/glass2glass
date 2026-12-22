@@ -282,8 +282,6 @@ libraries installed.
 - `mp4mux` encryption of VP8 (the VP codec binding keeps its frame header clear)
   and of AV1 streams with a decoder model or frame ids, which `av1frameheader`
   does not parse.
-- `ivfdemux` negotiates a VP8 placeholder before it reads the file header, so an
-  encrypting `mp4mux` straight after it refuses a VP9 or AV1 file.
 - `mp4mux key-server-url`: a key per track type (SPEKE usage rules other than
   `ALL`), encrypted content keys (`DeliveryDataList`), request headers or SigV4
   signing for key servers that authenticate other than by URL, and KIDs and

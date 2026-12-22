@@ -830,12 +830,20 @@ impl Mp4MuxN {
             }
         };
         let encryptor = self.encryptor.insert(encryptor);
-        if self.protected_tracks[input].is_none() {
-            let key = self
-                .encryption_settings
-                .track_key(input, encryptor)
-                .map_err(refuse)?;
-            self.protected_tracks[input] = Some(ProtectedTrack { rule, key });
+        let same_video_codec = matches!(
+            (self.kinds[input], kind),
+            (Some(PadKind::Video { codec: old, .. }), PadKind::Video { codec: new, .. }) if old == new
+        );
+        match &mut self.protected_tracks[input] {
+            Some(_) if same_video_codec => {}
+            Some(track) => track.rule = rule,
+            None => {
+                let key = self
+                    .encryption_settings
+                    .track_key(input, encryptor)
+                    .map_err(refuse)?;
+                self.protected_tracks[input] = Some(ProtectedTrack { rule, key });
+            }
         }
         Ok(())
     }
