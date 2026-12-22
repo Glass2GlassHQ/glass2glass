@@ -67,10 +67,12 @@ pub struct AdaptationSet {
     // ISO/IEC 23009-1 5.8.4.8: a player that does not know an EssentialProperty scheme skips the set
     pub essential_properties: Vec<PropertyDescriptor>,
     pub supplemental_properties: Vec<PropertyDescriptor>,
+    // the schemes of the emsg boxes in the segments
+    pub inband_event_streams: Vec<PropertyDescriptor>,
     pub representations: Vec<Representation>,
 }
 
-// ISO/IEC 23009-1 5.8.2 DescriptorType, as EssentialProperty and SupplementalProperty carry it
+// ISO/IEC 23009-1 5.8.2 DescriptorType, as EssentialProperty, SupplementalProperty and InbandEventStream carry it
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PropertyDescriptor {
     pub scheme_id_uri: String,
@@ -119,6 +121,7 @@ const CENC_NAMESPACE: &str = "urn:mpeg:cenc:2013";
 const PLAYREADY_NAMESPACE: &str = "urn:microsoft:playready";
 // DASH-IF IOP part 6 clause 4.3
 const DASHIF_CPS_NAMESPACE: &str = "https://dashif.org/CPS";
+const SCTE35_NAMESPACE: &str = "http://www.scte.org/schemas/35/2016";
 const SCTE214_NAMESPACE: &str = "urn:scte:dash:scte214-extensions";
 
 /// How a Representation addresses its segments.
@@ -437,7 +440,26 @@ pub struct Period {
     pub duration_secs: Option<f64>,
     /// The Period's own `BaseURL`, resolved against the MPD base by the source.
     pub base_url: Option<String>,
+    pub event_streams: Vec<EventStream>,
     pub adaptation_sets: Vec<AdaptationSet>,
+}
+
+// ISO/IEC 23009-1 5.10.2
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EventStream {
+    pub scheme_id_uri: String,
+    pub timescale: u32,
+    pub events: Vec<PresentationEvent>,
+}
+
+// times in the stream's timescale, `presentation_time` from the Period's start
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PresentationEvent {
+    pub id: u32,
+    pub presentation_time: u64,
+    pub duration: Option<u64>,
+    // a whole splice_info_section in base64
+    pub scte35_section: Option<String>,
 }
 
 /// The wall-clock parameters of a dynamic presentation, resolved for one Period.
@@ -1233,11 +1255,46 @@ fn write_period(out: &mut String, period: &Period) -> Result<(), MpdError> {
     if let Some(base_url) = &period.base_url {
         let _ = writeln!(out, "    <BaseURL>{}</BaseURL>", xml_escape(base_url));
     }
+    for stream in &period.event_streams {
+        write_event_stream(out, stream);
+    }
     for set in &period.adaptation_sets {
         write_adaptation_set(out, set)?;
     }
     out.push_str("  </Period>\n");
     Ok(())
+}
+
+fn write_event_stream(out: &mut String, stream: &EventStream) {
+    use core::fmt::Write;
+    let _ = writeln!(
+        out,
+        "    <EventStream schemeIdUri=\"{}\" timescale=\"{}\">",
+        xml_escape(&stream.scheme_id_uri),
+        stream.timescale
+    );
+    for event in &stream.events {
+        let _ = write!(
+            out,
+            "      <Event presentationTime=\"{}\"",
+            event.presentation_time
+        );
+        if let Some(duration) = event.duration {
+            let _ = write!(out, " duration=\"{duration}\"");
+        }
+        let _ = write!(out, " id=\"{}\"", event.id);
+        match &event.scte35_section {
+            Some(section) => {
+                let _ = writeln!(
+                    out,
+                    "><scte35:Signal xmlns:scte35=\"{SCTE35_NAMESPACE}\"><scte35:Binary>{}</scte35:Binary></scte35:Signal></Event>",
+                    xml_escape(section)
+                );
+            }
+            None => out.push_str("/>\n"),
+        }
+    }
+    out.push_str("    </EventStream>\n");
 }
 
 fn write_adaptation_set(out: &mut String, set: &AdaptationSet) -> Result<(), MpdError> {
@@ -1270,6 +1327,7 @@ fn write_adaptation_set(out: &mut String, set: &AdaptationSet) -> Result<(), Mpd
     let descriptors = [
         ("EssentialProperty", &set.essential_properties),
         ("SupplementalProperty", &set.supplemental_properties),
+        ("InbandEventStream", &set.inband_event_streams),
     ];
     for (tag, properties) in descriptors {
         for property in properties {
@@ -1565,6 +1623,7 @@ fn parse_period(node: Node, start_secs: f64) -> Period {
             content_protections: content_protections(set),
             essential_properties: property_descriptors(set, "EssentialProperty"),
             supplemental_properties: property_descriptors(set, "SupplementalProperty"),
+            inband_event_streams: property_descriptors(set, "InbandEventStream"),
             representations: set
                 .children()
                 .filter(|n| n.has_tag_name("Representation"))
@@ -1578,8 +1637,45 @@ fn parse_period(node: Node, start_secs: f64) -> Period {
         start_secs,
         duration_secs: node.attribute("duration").and_then(parse_iso_duration),
         base_url: child_text(node, "BaseURL"),
+        event_streams: node
+            .children()
+            .filter(|n| n.has_tag_name("EventStream"))
+            .filter_map(parse_event_stream)
+            .collect(),
         adaptation_sets,
     }
+}
+
+// a stream without the mandatory schemeIdUri names no scheme, so it is skipped
+fn parse_event_stream(node: Node) -> Option<EventStream> {
+    let number = |node: Node, name: &str| node.attribute(name).and_then(|s| s.parse::<u64>().ok());
+    let offset = number(node, "presentationTimeOffset").unwrap_or(0);
+    let events = node
+        .children()
+        .filter(|n| n.has_tag_name("Event"))
+        .map(|event| PresentationEvent {
+            id: event
+                .attribute("id")
+                .and_then(|id| id.parse().ok())
+                .unwrap_or(0),
+            presentation_time: number(event, "presentationTime")
+                .unwrap_or(0)
+                .saturating_sub(offset),
+            duration: number(event, "duration"),
+            scte35_section: event
+                .children()
+                .find(|n| n.has_tag_name((SCTE35_NAMESPACE, "Signal")))
+                .and_then(|signal| child_text(signal, (SCTE35_NAMESPACE, "Binary"))),
+        })
+        .collect();
+    Some(EventStream {
+        scheme_id_uri: String::from(node.attribute("schemeIdUri")?),
+        timescale: node
+            .attribute("timescale")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(1),
+        events,
+    })
 }
 
 fn child_text<'a, 'b>(node: Node, name: impl Into<ExpandedName<'a, 'b>>) -> Option<String> {
@@ -3186,6 +3282,16 @@ mod tests {
                 start_secs: 0.0,
                 duration_secs: None,
                 base_url: None,
+                event_streams: Vec::from([EventStream {
+                    scheme_id_uri: String::from("urn:scte:scte35:2014:xml+bin"),
+                    timescale: 90_000,
+                    events: Vec::from([PresentationEvent {
+                        id: 1,
+                        presentation_time: 540_000,
+                        duration: Some(2_700_000),
+                        scte35_section: Some(String::from("/DARAAAAAAAAAP/wAAAAAHpPv/8=")),
+                    }]),
+                }]),
                 adaptation_sets: Vec::from([
                     AdaptationSet {
                         content_type: Some(String::from("video")),
@@ -3220,6 +3326,10 @@ mod tests {
                             value: Some(String::from("1,0,0,0,0,1280,720")),
                         }]),
                         supplemental_properties: Vec::new(),
+                        inband_event_streams: Vec::from([PropertyDescriptor {
+                            scheme_id_uri: String::from("urn:scte:scte35:2013:bin"),
+                            value: None,
+                        }]),
                         representations: Vec::from([
                             Representation {
                                 supplemental_codecs: Some(String::from("dvh1.08.04")),
@@ -3246,6 +3356,7 @@ mod tests {
                             scheme_id_uri: String::from("urn:mpeg:dash:srd:2014"),
                             value: Some(String::from("1,640,0,640,720")),
                         }]),
+                        inband_event_streams: Vec::new(),
                         representations: Vec::from([Representation {
                             dependency_ids: Vec::from([String::from("video_0")]),
                             ..written_representation(
@@ -3265,6 +3376,7 @@ mod tests {
                         content_protections: Vec::new(),
                         essential_properties: Vec::new(),
                         supplemental_properties: Vec::new(),
+                        inband_event_streams: Vec::new(),
                         representations: Vec::from([written_representation(
                             "text_2", 900, None, "wvtt",
                         )]),

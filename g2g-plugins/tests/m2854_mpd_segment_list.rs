@@ -75,10 +75,12 @@ fn mpd(list: SegmentList) -> Mpd {
             start_secs: 0.0,
             duration_secs: Some(6.0),
             base_url: None,
+            event_streams: Vec::new(),
             adaptation_sets: vec![AdaptationSet {
                 content_type: Some(String::from("video")),
                 lang: None,
                 segment_alignment: true,
+                inband_event_streams: Vec::new(),
                 bitstream_switching: false,
                 content_components: Vec::new(),
                 content_protections: Vec::new(),

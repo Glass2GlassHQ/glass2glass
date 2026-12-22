@@ -236,6 +236,32 @@ pub(crate) fn prft(reference_track_id: u32, ntp: u64, media_time: u64) -> Vec<u8
     full_box(b"prft", 1, 0, &p)
 }
 
+#[cfg(feature = "dash")]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct EventMessage<'a> {
+    pub(crate) scheme_id_uri: &'a str,
+    pub(crate) id: u32,
+    pub(crate) timescale: u32,
+    pub(crate) presentation_time: u64,
+    pub(crate) duration: Option<u32>,
+    pub(crate) message: &'a [u8],
+}
+
+// ISO/IEC 23009-1 5.10.3.3 emsg version 1, whose time counts on the track's timeline, with an empty value
+#[cfg(feature = "dash")]
+pub(crate) fn emsg(event: EventMessage<'_>) -> Vec<u8> {
+    const UNKNOWN_DURATION: u32 = u32::MAX;
+    let mut p = event.timescale.to_be_bytes().to_vec();
+    p.extend_from_slice(&event.presentation_time.to_be_bytes());
+    p.extend_from_slice(&event.duration.unwrap_or(UNKNOWN_DURATION).to_be_bytes());
+    p.extend_from_slice(&event.id.to_be_bytes());
+    p.extend_from_slice(event.scheme_id_uri.as_bytes());
+    // the end of scheme_id_uri, then an empty value
+    p.extend_from_slice(&[0, 0]);
+    p.extend_from_slice(event.message);
+    full_box(b"emsg", 1, 0, &p)
+}
+
 // --- readers ---------------------------------------------------------------
 
 /// Total length of the box at the start of `buf`. `Ok(None)` means the 8-byte

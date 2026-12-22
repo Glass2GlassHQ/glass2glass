@@ -258,8 +258,12 @@ libraries installed.
 
 - Video encoders open an IDR at an SCTE-35 splice time, so a transcode with
   `dashsink splice-periods=true` starts the Period on the splice frame.
-- `dashsink` events: SCTE-35 splice signals as an MPD `EventStream` and as
-  in-band `emsg` boxes in the segments (GPAC issue #3342).
+- `dashsrc` reads SCTE-35 events from an MPD `EventStream` or `emsg` boxes and
+  sends them on as `PipelinePacket::SpliceInfo`.
+- `dashsink scte-35=inband` for MPEG-TS segments: `emsg` boxes in TS packets on PID 4
+  (ISO/IEC 23009-1).
+- `dashsink` event durations for a `time_signal`, from the `segmentation_duration`
+  of its segmentation descriptor.
 - `dashsink` low-latency DASH: write `availabilityTimeOffset` and
   `availabilityTimeComplete="false"` when `mp4mux chunk-duration` sends chunks
   ahead of the whole segment.

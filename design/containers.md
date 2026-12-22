@@ -2907,6 +2907,22 @@ Representation, `<rep>.mp4`, `<rep>_p1.mp4` and so on, because a `sidx` indexes 
 Period. GPAC reads every packet through both profiles. ffmpeg's DASH demuxer plays
 only the longest Period (`m2844_dashsink_splice_periods`).
 
+`scte-35` passes the cue sections to the player, with or without `splice-periods`,
+under the values of GPAC's dasher `scte35` option. `xmlbin` writes an `EventStream`
+of scheme `urn:scte:scte35:2014:xml+bin` with the section in base64 in
+`Signal/Binary`, and `inband` writes `emsg` version 1 boxes of scheme
+`urn:scte:scte35:2013:bin` ahead of the first `moof` of the video segment that is
+open when the cue arrives, announced by an `InbandEventStream` on each video set.
+`all` does both and `none`, the default, drops them. A `.ts` pad takes `xmlbin` only
+and fails configure with the other two. DASH-IF IOP 4.3 clause 5.5.3.3
+lists both schemes, and names SCTE 214-1 and 214-3 as their source. An event's `id`
+counts distinct sections, since a cue-out and its cue-in share a splice event id,
+and its duration is the `splice_insert` break duration. An MPD event is listed in
+the Period that holds its splice time, at 0 in the Period it starts. A live MPD
+drops an event once it ends before the oldest listed segment. MP4Box decodes the
+`emsg` boxes, and dash.js plays all Periods and fires both forms of the event at
+the splice (`m2845_dashsink_scte35_events`).
+
 A pad can also take the fragmented `mp4mux` output of an H.265 tile set, one
 `hvc2` tile base and its `hvt1` tile tracks (see H.265 tiles), which `dashsink`
 lays out as GPAC's dasher does. Each track becomes a Representation with its

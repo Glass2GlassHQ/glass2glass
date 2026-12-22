@@ -142,7 +142,7 @@ switch device while playing and take `continue-on-error`.
 | Audio transforms | `audioconvert` (`dithering` and `noise-shaping` on bit-depth reduction), `audioresample` (windowed sinc, `quality` 0 to 10), `audiorate`, `audiomixer`, `interleave`, `deinterleave`, `scaletempo`, `volume`, `audiopanorama`, `audioamplify`, `audioecho`, `audiodynamic`, `audiowsinclimit`, `audiocheblimit`, `audiochannelmix`, `audiomixmatrix`, `stereo`, `audiofirfilter`, `audioiirfilter`, `removesilence`, `audiobuffersplit`, `speed`, `audioreverse`, `equalizer-3bands` |
 | Audio analysis | `level`, `ebur128`, `cutter`, `spectrum` |
 | Telemetry | `klvdecode` (MISB ST 0601 / STANAG 4609) |
-| Ad markers | SCTE-35 splice sections pass from `tsdemux` to `mpegtsmux scte-35-pid` |
+| Ad markers | SCTE-35 splice sections pass from `tsdemux` to `mpegtsmux scte-35-pid` and to `dashsink splice-periods` and `scte-35` |
 | Broadcast ancillary data | SMPTE ST 2038 (`meta/x-st-2038`) passes from `tsdemux stream=st2038` to `mpegtsmux` |
 | HLS timed metadata | ID3 tags (`meta/x-id3`) pass from `tsdemux stream=id3` to `mpegtsmux` |
 | JPEG XS in MPEG-TS | `mpegtsmux` writes and `tsdemux stream=jpegxs` reads the `JXS_video_descriptor` carriage gst uses |

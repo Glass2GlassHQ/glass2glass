@@ -23,7 +23,7 @@ use g2g_core::{
 };
 
 use crate::cenc::{parse_pssh, parse_sinf, PLAYREADY_SYSTEM_ID, WIDEVINE_SYSTEM_ID};
-use crate::dashsplice::{MediaTime, SpliceSchedule, SPLICE_TOLERANCE_NS};
+use crate::dashsplice::{MediaTime, SpliceSchedule, SCTE35_INBAND_SCHEME, SPLICE_TOLERANCE_NS};
 use crate::dashts::{TsFrame, TsInput, TsProgram};
 use crate::filesink::path_io_err;
 use crate::fmp4segment::{
@@ -33,8 +33,9 @@ use crate::fmp4segment::{
 use crate::fmp4split::{split_fragment, sync_sample_at_or_after, SyncSample};
 use crate::h265parse::H265TileRegion;
 use crate::mp4box::{
-    be32, box_spans, boxes, find_box, find_path, full_box, mp4_box, protected_entry_sinf,
-    sample_entries, sample_entry_info, tile_region, tile_sample_entry_info, SampleEntryInfo,
+    be32, box_spans, boxes, emsg, find_box, find_path, full_box, mp4_box, protected_entry_sinf,
+    sample_entries, sample_entry_info, tile_region, tile_sample_entry_info, EventMessage,
+    SampleEntryInfo,
 };
 use crate::mpd::{
     write_mpd, AdaptationSet, ByteRange, ContentProtection, Mpd, Period, PropertyDescriptor,
@@ -60,6 +61,27 @@ enum DashProfile {
     Live,
     // isoff-on-demand: one file per Representation, its segments indexed by a sidx
     OnDemand,
+}
+
+// the names of GPAC's dasher `scte35` option
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Scte35Signalling {
+    None,
+    // an EventStream in the MPD
+    XmlBin,
+    // emsg boxes in the segments
+    Inband,
+    All,
+}
+
+impl Scte35Signalling {
+    fn in_mpd(self) -> bool {
+        matches!(self, Self::XmlBin | Self::All)
+    }
+
+    fn in_segments(self) -> bool {
+        matches!(self, Self::Inband | Self::All)
+    }
 }
 
 // ISO/IEC 23009-1 Annex H spatial relationship description
@@ -208,6 +230,8 @@ struct RepresentationState {
     // the Period its next segment belongs to
     period: usize,
     fed_end_ns: u64,
+    // the last splice event its segments carry
+    sent_event_id: u32,
     // media past a splice time whose Period start is not known yet
     held: VecDeque<MediaRun>,
 }
@@ -236,6 +260,7 @@ impl RepresentationState {
             peak_bits_per_second: 0,
             period: 0,
             fed_end_ns: 0,
+            sent_event_id: 0,
             held: VecDeque::new(),
         }
     }
@@ -286,6 +311,7 @@ pub struct DashSink {
     max_files: u64,
     profile: DashProfile,
     splice_periods: bool,
+    scte35: Scte35Signalling,
     splices: SpliceSchedule,
     // wall clock at the first frame, presentation time zero of a dynamic MPD
     availability_start_unix: Option<f64>,
@@ -361,6 +387,7 @@ impl DashSink {
             max_files: 0,
             profile: DashProfile::Live,
             splice_periods: false,
+            scte35: Scte35Signalling::None,
             splices: SpliceSchedule::default(),
             availability_start_unix: None,
             inputs: (0..inputs).map(|_| InputState::default()).collect(),
@@ -734,11 +761,54 @@ impl DashSink {
             })
     }
 
+    // the video sets announce events, or every set of a presentation without video
+    fn carries_inband_events(&self, track: &RepresentationTrack) -> bool {
+        let is_video =
+            |track: &RepresentationTrack| matches!(track.entry, SampleEntryInfo::Video { .. });
+        self.scte35.in_segments()
+            && (is_video(track)
+                || !self
+                    .representation_indices()
+                    .any(|index| is_video(&self.representation_state(index).track)))
+    }
+
+    // the events that arrived since the last segment, as emsg boxes ahead of the first moof
+    fn insert_events(&mut self, index: RepresentationIndex, segment: &mut MediaSegment) {
+        let state = self.representation_state(index);
+        if !self.carries_inband_events(&state.track) {
+            return;
+        }
+        let timescale = state.track.timescale;
+        let boxes: Vec<u8> = self
+            .splices
+            .events_after(state.sent_event_id)
+            .flat_map(|event| {
+                emsg(EventMessage {
+                    scheme_id_uri: SCTE35_INBAND_SCHEME,
+                    id: event.id,
+                    timescale,
+                    presentation_time: ns_to_ticks(event.media_ns, timescale),
+                    duration: event
+                        .duration_ns
+                        .and_then(|duration| u32::try_from(ns_to_ticks(duration, timescale)).ok()),
+                    message: &event.section,
+                })
+            })
+            .collect();
+        let moof_at = box_spans(&segment.bytes)
+            .find(|span| span.kind == b"moof")
+            .map_or(0, |span| span.start);
+        segment.bytes.splice(moof_at..moof_at, boxes);
+        self.inputs[index.input].representations[index.track].sent_event_id =
+            self.splices.last_event_id();
+    }
+
     fn close_segment(
         &mut self,
         index: RepresentationIndex,
-        segment: MediaSegment,
+        mut segment: MediaSegment,
     ) -> Result<(), G2gError> {
+        self.insert_events(index, &mut segment);
         let state = self.representation_state(index);
         let track = &state.track;
         let start = segment.start_ticks.ok_or_else(|| {
@@ -814,6 +884,16 @@ impl DashSink {
             fs::remove_file(&path)
                 .map_err(|e| path_io_err(short_type_name::<Self>(), "remove", &path, e))?;
         }
+        let window_start_ns = self
+            .representation_indices()
+            .filter_map(|index| {
+                let state = self.representation_state(index);
+                let oldest = state.listed.front()?;
+                Some(ticks_to_ns(oldest.start_ticks, state.track.timescale))
+            })
+            .min()
+            .unwrap_or(0);
+        self.splices.forget_events_ended_by(window_start_ns);
         Ok(())
     }
 
@@ -1085,6 +1165,14 @@ impl DashSink {
                     .into_iter()
                     .collect(),
                 supplemental_properties: tile.map(SpatialRegion::descriptor).into_iter().collect(),
+                inband_event_streams: self
+                    .carries_inband_events(first)
+                    .then(|| PropertyDescriptor {
+                        scheme_id_uri: String::from(SCTE35_INBAND_SCHEME),
+                        value: None,
+                    })
+                    .into_iter()
+                    .collect(),
                 representations: members
                     .iter()
                     .map(|&index| self.representation(index, period))
@@ -1118,6 +1206,7 @@ impl DashSink {
             .min()
             .unwrap_or(0);
         let mut periods: Vec<Period> = Vec::new();
+        let mut starts: Vec<MediaTime> = Vec::new();
         for period in first..self.splices.period_count() {
             if dynamic && period > first && !self.period_is_complete(period) {
                 break;
@@ -1126,10 +1215,9 @@ impl DashSink {
             if adaptation_sets.is_empty() {
                 continue;
             }
-            let start_secs = self
-                .splices
-                .period_start(period)
-                .map_or(0.0, MediaTime::as_secs);
+            let start = self.splices.period_start(period).unwrap_or(MediaTime::ZERO);
+            let start_secs = start.as_secs();
+            starts.push(start);
             if let Some(previous) = periods.last_mut() {
                 previous.duration_secs = Some(start_secs - previous.start_secs);
             }
@@ -1138,8 +1226,18 @@ impl DashSink {
                 start_secs,
                 duration_secs: None,
                 base_url: None,
+                event_streams: Vec::new(),
                 adaptation_sets,
             });
+        }
+        if self.scte35.in_mpd() {
+            for (at, period) in periods.iter_mut().enumerate() {
+                period.event_streams = self
+                    .splices
+                    .event_stream(starts[at], starts.get(at + 1).copied())
+                    .into_iter()
+                    .collect();
+            }
         }
         Ok(periods)
     }
@@ -1278,9 +1376,16 @@ impl DashSink {
         state.media_lag_ns = Some(media_lag_ns);
         let early_cues = core::mem::take(&mut state.early_cues);
         for cue in &early_cues {
-            self.splices.add_cue(&cue.section, cue.pts_ns, media_lag_ns);
+            self.schedule_cue(&cue.section, cue.pts_ns, media_lag_ns);
         }
         Ok(!early_cues.is_empty())
+    }
+
+    fn schedule_cue(&mut self, section: &[u8], pts_ns: u64, media_lag_ns: i128) {
+        self.splices.add_cue(section, pts_ns, media_lag_ns);
+        if !self.splice_periods {
+            self.splices.cancel_all();
+        }
     }
 
     fn note_cue(&mut self, input: usize, section: &[u8], pts_ns: u64) -> Result<(), G2gError> {
@@ -1292,7 +1397,7 @@ impl DashSink {
             self.splices.lead_input = Some(input);
         }
         match self.inputs[input].media_lag_ns {
-            Some(media_lag_ns) => self.splices.add_cue(section, pts_ns, media_lag_ns),
+            Some(media_lag_ns) => self.schedule_cue(section, pts_ns, media_lag_ns),
             None => self.inputs[input].early_cues.push(EarlyCue {
                 section: section.to_vec(),
                 pts_ns,
@@ -1678,6 +1783,12 @@ impl MultiInputElement for DashSink {
                 "profile=on-demand takes CMAF only: MPEG-TS segments need profile=live",
             ));
         }
+        if mpeg_ts && self.scte35.in_segments() {
+            return Err(self.input_refusal(
+                input,
+                "scte-35=inband and scte-35=all write emsg boxes, which MPEG-TS segments have no place for: use scte-35=xmlbin",
+            ));
+        }
         #[cfg(feature = "route")]
         if mpeg_ts && !self.route_address.is_empty() {
             return Err(self.input_refusal(input, "route-address sends CMAF only, not MPEG-TS"));
@@ -1749,7 +1860,9 @@ impl MultiInputElement for DashSink {
                         None => self.push(input, slice, frame.timing.pts_ns),
                     }
                 }
-                PipelinePacket::SpliceInfo(frame) if self.splice_periods => {
+                PipelinePacket::SpliceInfo(frame)
+                    if self.splice_periods || self.scte35 != Scte35Signalling::None =>
+                {
                     let section = frame
                         .domain
                         .require_system_slice(short_type_name::<Self>())?;
@@ -1809,6 +1922,15 @@ impl MultiInputElement for DashSink {
                     _ => return Err(PropError::Value),
                 }
             }
+            "scte-35" => {
+                self.scte35 = match value.as_str().ok_or(PropError::Type)? {
+                    "none" => Scte35Signalling::None,
+                    "xmlbin" => Scte35Signalling::XmlBin,
+                    "inband" => Scte35Signalling::Inband,
+                    "all" => Scte35Signalling::All,
+                    _ => return Err(PropError::Value),
+                }
+            }
             #[cfg(feature = "http-server")]
             "http-address" => self.http_address = value.as_str().ok_or(PropError::Type)?.into(),
             #[cfg(feature = "http-server")]
@@ -1846,6 +1968,12 @@ impl MultiInputElement for DashSink {
             "playready-license-url" => Some(PropValue::Str(self.playready_license_url.clone())),
             "max-files" => Some(PropValue::Uint(self.max_files)),
             "splice-periods" => Some(PropValue::Bool(self.splice_periods)),
+            "scte-35" => Some(PropValue::Str(String::from(match self.scte35 {
+                Scte35Signalling::None => "none",
+                Scte35Signalling::XmlBin => "xmlbin",
+                Scte35Signalling::Inband => "inband",
+                Scte35Signalling::All => "all",
+            }))),
             "profile" => Some(PropValue::Str(String::from(match self.profile {
                 DashProfile::Live => "live",
                 DashProfile::OnDemand => "on-demand",
@@ -1952,6 +2080,12 @@ static DASHSINK_PROPS: &[PropertySpec] = &[
         "start a new Period at each SCTE-35 splice point arriving with the video, on its next keyframe",
     )
     .with_default("false"),
+    PropertySpec::new(
+        "scte-35",
+        PropKind::Str,
+        "where the SCTE-35 sections arriving with the video go. none: dropped; xmlbin: an EventStream in the MPD; inband: emsg boxes in the video segments, CMAF only; all: both",
+    )
+    .with_default("none"),
     #[cfg(feature = "http-server")]
     PropertySpec::new(
         "http-address",
