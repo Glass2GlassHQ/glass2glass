@@ -218,10 +218,6 @@ libraries installed.
 
 ## Egress / transports
 
-- **sapsrc:** join the IPv6 SAP groups, end a session whose announcements
-  stop arriving, and rebuild the pads when a later announcement changes the
-  SDP, as gst's sapsrc does.
-
 - **RTMP authentication:** publish through `rtmpsink`'s Adobe and Limelight
   (llnw) auth to a real Wowza or Limelight server.
 - **RTMP:** multiple NetStreams over one connection. Deferred by design: it needs

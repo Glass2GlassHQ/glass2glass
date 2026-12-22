@@ -49,7 +49,8 @@ pub struct SdpSection {
     pub kind: String,
     pub port: u16,
     pub payload_type: u8,
-    /// `c=IN IP4 <addr>` (the TTL suffix stripped), section or session level.
+    /// `c=IN IP4 <addr>` or `c=IN IP6 <addr>` (the TTL and address count
+    /// suffixes stripped), section or session level.
     pub address: Option<String>,
     /// `a=rtpmap:` past the payload type, e.g. `H264/90000` or `opus/48000/2`.
     pub rtpmap: Option<String>,
@@ -101,6 +102,13 @@ fn source_filters(lines: &[&str]) -> Option<Vec<(String, SourceFilter)>> {
         .collect()
 }
 
+fn connection_address(line: &str) -> Option<&str> {
+    let address = line
+        .strip_prefix("c=IN IP4 ")
+        .or_else(|| line.strip_prefix("c=IN IP6 "))?;
+    address.split('/').next()
+}
+
 /// Scan every media section of an SDP document. Sections whose `m=` or
 /// `a=source-filter` line is malformed are skipped; the session-level `c=`,
 /// `a=ts-refclk` and `a=source-filter` lines (those before the first `m=`) are
@@ -120,8 +128,8 @@ pub fn scan_sections(text: &str) -> Vec<SdpSection> {
     let mut session_address = None;
     let mut session_ptp = None;
     for l in &lines[..first] {
-        if let Some(c) = l.strip_prefix("c=IN IP4 ") {
-            session_address = c.split('/').next().map(|a| a.to_string());
+        if let Some(address) = connection_address(l) {
+            session_address = Some(address.to_string());
         } else if let Some(a) = l.strip_prefix("a=ts-refclk:ptp=") {
             session_ptp = parse_refclk(a);
         }
@@ -179,8 +187,8 @@ fn scan_one(lines: &[&str]) -> Option<SdpSection> {
         ..Default::default()
     };
     for line in &lines[1..] {
-        if let Some(c) = line.strip_prefix("c=IN IP4 ") {
-            section.address = c.split('/').next().map(|a| a.to_string());
+        if let Some(address) = connection_address(line) {
+            section.address = Some(address.to_string());
         } else if let Some(a) = line.strip_prefix("a=rtpmap:") {
             if let Some(rtpmap) = for_payload_type(a, payload_type) {
                 section.rtpmap = Some(rtpmap.to_string());
@@ -847,6 +855,13 @@ mod tests {
         a=rtpmap:96 H264/90000\r\n\
         a=fmtp:96 packetization-mode=1; \
         sprop-parameter-sets=Z/QADJGWgUH7ARAAAAMAEAAAAwHg8UKq,aM4PGSA=; profile-level-id=F4000C\r\n";
+
+    #[test]
+    fn an_ipv6_connection_address_loses_its_address_count() {
+        let sdp = FFMPEG_H264_SDP.replace("c=IN IP4 127.0.0.1", "c=IN IP6 ff15::101/3");
+        let media = SdpMedia::parse(&sdp).expect("maps the H.264 section");
+        assert_eq!(media.address, "ff15::101");
+    }
 
     #[test]
     fn ffmpeg_h264_sdp_maps_to_absolute_caps() {

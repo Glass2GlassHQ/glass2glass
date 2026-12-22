@@ -3,9 +3,10 @@
 // SPDX-License-Identifier: MPL-2.0
 
 use core::future::Future;
-use core::net::{IpAddr, Ipv4Addr, SocketAddr};
+use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use core::pin::Pin;
 use core::task::{Context, Poll};
+use core::time::Duration;
 
 use alloc::boxed::Box;
 use alloc::string::{String, ToString};
@@ -17,14 +18,16 @@ use g2g_core::element::BoxFuture;
 use g2g_core::log::Target;
 use g2g_core::runtime::{bounded, join_all, SourceLoop};
 use g2g_core::{
-    g2g_error, Caps, G2gError, LatencyReport, MultiOutputSink, MultiOutputSinkExt,
-    MultiOutputSource, PipelinePacket, PropError, PropKind, PropValue, PropertySpec, PushOutcome,
+    g2g_error, g2g_info, g2g_warn, Caps, G2gError, LatencyReport, MultiOutputSink,
+    MultiOutputSinkExt, MultiOutputSource, PipelinePacket, PropError, PropKind, PropValue,
+    PropertySpec, PushOutcome,
 };
 
 use crate::filesink::io_err;
 use crate::padforward::{forward_pads, PadSink, PAD_QUEUE};
 use crate::sap::{
-    parse_sap_packet, sdp_session_id, SapMessage, SapMessageKind, ANNOUNCEMENT_GROUPS, SAP_PORT,
+    announcement_groups_v6, parse_sap_packet, sdp_session_id, SapMessage, SapMessageKind,
+    ANNOUNCEMENT_GROUPS, SAP_PORT,
 };
 use crate::sdp::{scan_sections, SdpMedia};
 use crate::udpsocket::{bind_udp_socket, comma_list, unspecified_address, MulticastJoin, UdpBind};
@@ -34,6 +37,8 @@ use crate::udpsrc::UdpSrc;
 const DEFAULT_LATENCY_MS: u64 = 200;
 // the largest UDP payload, so no announcement is cut short
 const MAX_SAP_DATAGRAM_LEN: usize = 65_507;
+// gst's SAP listener drops a session unheard for an hour, the shortest timeout RFC 2974 allows
+const SESSION_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 
 const SAPSRC_PROPS: &[PropertySpec] = &[
     PropertySpec::new(
@@ -61,30 +66,149 @@ const SAPSRC_PROPS: &[PropertySpec] = &[
     .with_default("0"),
 ];
 
-// the session an announcement selected, and the socket its deletion arrives on
+#[derive(Debug)]
+struct AnnouncementListener {
+    // one per IP version the host can join the SAP groups on
+    sockets: Vec<tokio::net::UdpSocket>,
+}
+
+impl AnnouncementListener {
+    fn bind(multicast_ifaces: &[String]) -> Result<Self, G2gError> {
+        let v4 = (
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            ANNOUNCEMENT_GROUPS.map(IpAddr::V4).to_vec(),
+        );
+        let v6 = (
+            IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+            announcement_groups_v6().map(IpAddr::V6).collect(),
+        );
+        let mut sockets = Vec::new();
+        let mut failure = None;
+        for (local, groups) in [v4, v6] {
+            match announcement_socket(local, &groups, multicast_ifaces) {
+                Ok(socket) => sockets.push(socket),
+                Err(error) => {
+                    g2g_warn!(
+                        Target::category("sapsrc"),
+                        "cannot join the SAP groups on {local}: {error}"
+                    );
+                    failure = Some(error);
+                }
+            }
+        }
+        match failure {
+            Some(error) if sockets.is_empty() => Err(io_err(error)),
+            _ => Ok(Self { sockets }),
+        }
+    }
+
+    async fn next_message(&self) -> Result<SapMessage, G2gError> {
+        let mut datagram = alloc::vec![0; MAX_SAP_DATAGRAM_LEN];
+        loop {
+            let length = core::future::poll_fn(|cx| {
+                for socket in &self.sockets {
+                    let mut buffer = tokio::io::ReadBuf::new(&mut datagram);
+                    if let Poll::Ready(received) = socket.poll_recv(cx, &mut buffer) {
+                        return Poll::Ready(received.map(|()| buffer.filled().len()));
+                    }
+                }
+                Poll::Pending
+            })
+            .await
+            .map_err(io_err)?;
+            if let Some(message) = parse_sap_packet(&datagram[..length]) {
+                return Ok(message);
+            }
+        }
+    }
+}
+
+fn announcement_socket(
+    local: IpAddr,
+    groups: &[IpAddr],
+    multicast_ifaces: &[String],
+) -> std::io::Result<tokio::net::UdpSocket> {
+    let joins: Vec<MulticastJoin<'_>> = groups
+        .iter()
+        .map(|&group| MulticastJoin {
+            group,
+            sources: &[],
+        })
+        .collect();
+    let socket = bind_udp_socket(UdpBind {
+        local: SocketAddr::new(local, SAP_PORT),
+        ifaces: multicast_ifaces,
+        multicast: &joins,
+        reuse: true,
+    })?;
+    let socket: std::net::UdpSocket = socket.into();
+    socket.set_nonblocking(true)?;
+    tokio::net::UdpSocket::from_std(socket)
+}
+
+#[derive(Debug)]
+enum SessionChange {
+    // the media of an announcement that differs from the one the pads were built from
+    Updated(Vec<SdpMedia>),
+    Ended,
+}
+
 #[derive(Debug)]
 struct AnnouncedSession {
     origin: IpAddr,
     session_id: String,
-    socket: tokio::net::UdpSocket,
+    media: Vec<SdpMedia>,
+    expires: tokio::time::Instant,
+    listener: AnnouncementListener,
 }
 
 impl AnnouncedSession {
-    async fn deleted(&self) -> Result<(), G2gError> {
-        let mut datagram = alloc::vec![0; MAX_SAP_DATAGRAM_LEN];
+    async fn next_change(&mut self) -> Result<SessionChange, G2gError> {
         loop {
-            let length = self.socket.recv(&mut datagram).await.map_err(io_err)?;
-            let Some(message) = parse_sap_packet(&datagram[..length]) else {
-                continue;
+            let next = tokio::time::timeout_at(self.expires, self.listener.next_message()).await;
+            let Ok(message) = next else {
+                g2g_warn!(
+                    Target::category("sapsrc"),
+                    "session {} expired, its announcements stopped",
+                    self.session_id
+                );
+                return Ok(SessionChange::Ended);
             };
-            let ends_session = message.kind == SapMessageKind::Deletion
-                && message.origin == self.origin
-                && sdp_session_id(&message.sdp) == Some(self.session_id.as_str());
-            if ends_session {
-                return Ok(());
+            let message = message?;
+            if message.origin != self.origin
+                || sdp_session_id(&message.sdp) != Some(self.session_id.as_str())
+            {
+                continue;
+            }
+            if message.kind == SapMessageKind::Deletion {
+                return Ok(SessionChange::Ended);
+            }
+            self.expires = tokio::time::Instant::now() + SESSION_TIMEOUT;
+            let media = session_media(&message.sdp, self.media.len())?;
+            if media != self.media {
+                return Ok(SessionChange::Updated(media));
             }
         }
     }
+}
+
+// gst's sapsrc names its pads by media line, so port N receives the session's Nth m= line
+fn session_media(sdp: &str, outputs: usize) -> Result<Vec<SdpMedia>, G2gError> {
+    let sections = scan_sections(sdp);
+    (0..outputs)
+        .map(|port| {
+            let media = sections.get(port).and_then(SdpMedia::from_section);
+            media.ok_or_else(|| unreceivable_media_line(port))
+        })
+        .collect()
+}
+
+fn unreceivable_media_line(port: usize) -> G2gError {
+    g2g_error!(
+        Target::category("sapsrc"),
+        "media line {port} of the announced session is missing or not receivable"
+    );
+    G2gError::CapsMismatch
 }
 
 #[derive(Debug)]
@@ -131,27 +255,6 @@ impl SapSrc {
         message.kind == SapMessageKind::Announcement && session_matches && origin_matches
     }
 
-    fn announcement_socket(&self) -> Result<tokio::net::UdpSocket, G2gError> {
-        let joins: Vec<MulticastJoin<'_>> = ANNOUNCEMENT_GROUPS
-            .iter()
-            .map(|&group| MulticastJoin {
-                group: IpAddr::V4(group),
-                sources: &[],
-            })
-            .collect();
-        let socket = bind_udp_socket(UdpBind {
-            local: SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), SAP_PORT),
-            ifaces: &self.multicast_ifaces,
-            multicast: &joins,
-            reuse: true,
-        })
-        .map_err(io_err)?;
-        let socket: std::net::UdpSocket = socket.into();
-        socket.set_nonblocking(true).map_err(io_err)?;
-        tokio::net::UdpSocket::from_std(socket).map_err(io_err)
-    }
-
-    // gst's sapsrc names its pads by media line, so port N receives the session's Nth m= line
     fn media_pad(&self, media: &SdpMedia) -> Result<UdpSrc, G2gError> {
         let address: IpAddr = media.address.parse().map_err(|_| G2gError::CapsMismatch)?;
         let announced = SocketAddr::new(address, media.port);
@@ -183,31 +286,57 @@ impl SapSrc {
         Ok(pad)
     }
 
-    fn media_pads(&self, sdp: &str) -> Result<Vec<UdpSrc>, G2gError> {
-        let sections = scan_sections(sdp);
-        (0..self.outputs)
-            .map(|port| {
-                let pad = sections
-                    .get(port)
-                    .and_then(SdpMedia::from_section)
-                    .ok_or(G2gError::CapsMismatch)
-                    .and_then(|media| self.media_pad(&media));
-                if pad.is_err() {
-                    g2g_error!(
-                        Target::category("sapsrc"),
-                        "media line {port} of the announced session is missing or not receivable"
-                    );
-                }
-                pad
+    fn media_pads(&self, media: &[SdpMedia]) -> Result<Vec<UdpSrc>, G2gError> {
+        media
+            .iter()
+            .enumerate()
+            .map(|(port, media)| {
+                self.media_pad(media)
+                    .map_err(|_| unreceivable_media_line(port))
             })
             .collect()
     }
+
+    async fn receive_pads(
+        &self,
+        pads: Vec<UdpSrc>,
+        session: &mut AnnouncedSession,
+        out: &mut dyn MultiOutputSink,
+    ) -> Result<SessionChange, G2gError> {
+        let (tx, rx) = bounded::<(usize, PipelinePacket)>(PAD_QUEUE * pads.len());
+        let receivers: Vec<BoxFuture<'_, Result<u64, G2gError>>> = pads
+            .into_iter()
+            .enumerate()
+            .map(|(port, mut pad)| {
+                if let Some(sync) = self.clock_sync.clone() {
+                    pad.set_clock_sync(sync);
+                }
+                if let Some(bus) = self.bus.clone() {
+                    pad.set_bus(bus);
+                }
+                pad.set_instance_name(alloc::format!("{}.src_{port}", self.instance_name));
+                let mut sink = PadSink::new(port, tx.clone());
+                Box::pin(async move { pad.run(&mut sink).await }) as BoxFuture<'_, _>
+            })
+            .collect();
+        drop(tx);
+        let producers = async {
+            tokio::select! {
+                outcomes = join_all(receivers) => {
+                    outcomes.into_iter().try_for_each(|outcome| outcome.map(|_| ()))?;
+                    Ok(SessionChange::Ended)
+                }
+                change = session.next_change() => change,
+            }
+        };
+        forward_pads(producers, &rx, out).await?
+    }
 }
 
-// counts the frames forwarded, which the receivers a deletion cancels cannot report
+// numbers the frames forwarded on each port, which the receivers of a rebuilt pad restart from zero
 struct FrameCount<'o> {
     out: &'o mut dyn MultiOutputSink,
-    frames: u64,
+    frames: Vec<u64>,
     // whether the packet in the caller's slot was counted, so a re-poll under backpressure counts it once
     counted: bool,
 }
@@ -225,8 +354,9 @@ impl MultiOutputSink for FrameCount<'_> {
         packet: &mut Option<PipelinePacket>,
     ) -> Poll<Result<PushOutcome, G2gError>> {
         if !self.counted {
-            if matches!(packet, Some(PipelinePacket::DataFrame(_))) {
-                self.frames = self.frames.saturating_add(1);
+            if let Some(PipelinePacket::DataFrame(frame)) = packet {
+                frame.sequence = self.frames[port];
+                self.frames[port] += 1;
             }
             self.counted = true;
         }
@@ -264,64 +394,62 @@ impl MultiOutputSource for SapSrc {
             );
             return Err(G2gError::NotConfigured);
         }
-        let socket = self.announcement_socket()?;
-        let mut datagram = alloc::vec![0; MAX_SAP_DATAGRAM_LEN];
+        let listener = AnnouncementListener::bind(&self.multicast_ifaces)?;
         let announcement = loop {
-            let length = socket.recv(&mut datagram).await.map_err(io_err)?;
-            if let Some(message) = parse_sap_packet(&datagram[..length]) {
-                if self.selects(&message) {
-                    break message;
-                }
+            let message = listener.next_message().await?;
+            if self.selects(&message) {
+                break message;
             }
         };
-        self.pads = self.media_pads(&announcement.sdp)?;
+        let media = session_media(&announcement.sdp, self.outputs)?;
+        self.pads = self.media_pads(&media)?;
         self.session = Some(AnnouncedSession {
             origin: announcement.origin,
             session_id: sdp_session_id(&announcement.sdp)
                 .unwrap_or_default()
                 .to_string(),
-            socket,
+            media,
+            expires: tokio::time::Instant::now() + SESSION_TIMEOUT,
+            listener,
         });
         Ok(())
     }
 
     fn run<'a>(&'a mut self, out: &'a mut dyn MultiOutputSink) -> Self::RunFuture<'a> {
         Box::pin(async move {
-            let session = self.session.take().ok_or(G2gError::NotConfigured)?;
-            let pads = core::mem::take(&mut self.pads);
-            let (tx, rx) = bounded::<(usize, PipelinePacket)>(PAD_QUEUE * pads.len());
-            let receivers: Vec<BoxFuture<'_, Result<u64, G2gError>>> = pads
-                .into_iter()
-                .enumerate()
-                .map(|(port, mut pad)| {
-                    if let Some(sync) = self.clock_sync.clone() {
-                        pad.set_clock_sync(sync);
-                    }
-                    if let Some(bus) = self.bus.clone() {
-                        pad.set_bus(bus);
-                    }
-                    pad.set_instance_name(alloc::format!("{}.src_{port}", self.instance_name));
-                    let mut sink = PadSink::new(port, tx.clone());
-                    Box::pin(async move { pad.run(&mut sink).await }) as BoxFuture<'_, _>
-                })
-                .collect();
-            drop(tx);
-            let producers = async {
-                tokio::select! {
-                    outcomes = join_all(receivers) => outcomes.into_iter().try_for_each(|outcome| outcome.map(|_| ())),
-                    deleted = session.deleted() => deleted,
-                }
-            };
+            let mut session = self.session.take().ok_or(G2gError::NotConfigured)?;
+            let mut pads = core::mem::take(&mut self.pads);
             let mut counted = FrameCount {
                 out,
-                frames: 0,
+                frames: alloc::vec![0; self.outputs],
                 counted: false,
             };
-            forward_pads(producers, &rx, &mut counted).await??;
+            loop {
+                let caps: Vec<Caps> = pads.iter().map(UdpSrc::output_caps).collect();
+                let change = self.receive_pads(pads, &mut session, &mut counted).await?;
+                let SessionChange::Updated(media) = change else {
+                    break;
+                };
+                g2g_info!(
+                    Target::category("sapsrc"),
+                    "the announcement of session {} changed, rebuilding its pads",
+                    session.session_id
+                );
+                pads = self.media_pads(&media)?;
+                session.media = media;
+                for (port, (pad, previous)) in pads.iter().zip(&caps).enumerate() {
+                    let caps = pad.output_caps();
+                    if caps != *previous {
+                        counted
+                            .push_to(port, PipelinePacket::CapsChanged(caps))
+                            .await?;
+                    }
+                }
+            }
             for port in 0..self.outputs {
                 counted.push_to(port, PipelinePacket::Eos).await?;
             }
-            Ok(counted.frames)
+            Ok(counted.frames.iter().sum())
         })
     }
 

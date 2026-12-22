@@ -1505,7 +1505,7 @@ bindgen = { version = "0.73", optional = true }
 [dev-dependencies]
 # Generate test streams with an independent zlib and deflate implementation.
 miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
-tokio = { version = "1", features = ["rt", "macros", "time", "sync", "net"] }
+tokio = { version = "1", features = ["rt", "macros", "time", "sync", "net", "test-util"] }
 # Enables the dynamic-slot path (ElementSlot/SwapHandle) for the m8_slot_swap
 # integration test only. Feature unification keeps the lib build at `runtime`.
 g2g-core = { workspace = true, features = ["dyn-slot"] }

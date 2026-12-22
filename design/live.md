@@ -689,8 +689,10 @@ the `o=` line. The message hash is the low 16 bits of FNV-1a 64 over the SDP.
 
 `SapSrc` (`sapsrc.rs`, `udp-ingress` feature) is a fan-out source with one pad
 per media line of the announced session, `src_N` for the Nth `m=` line, as gst
-names them. `resolve_output_caps` joins the four IPv4 SAP groups on port 9875
-and waits for an announcement whose `o=` session id matches `session-id` and
+names them. `resolve_output_caps` joins the four IPv4 SAP groups and the IPv6
+group of every scope (`ff01::2:7ffe` to `ff0f::2:7ffe`) on port 9875, one socket
+per IP version. A host that can join on only one of them logs a warning for the
+other. It waits for an announcement whose `o=` session id matches `session-id` and
 whose origin matches `originating-source` (at least one must be set).
 `sap::parse_sap_packet` skips authentication data, inflates zlib payloads and
 drops encrypted ones. Each pad is a `UdpSrc` built from its media section
@@ -698,7 +700,12 @@ drops encrypted ones. Each pad is a `UdpSrc` built from its media section
 `multicast-iface` and `timeout` are udpsrc's. RTCP is off, as in gst's sapsrc.
 A unicast `c=` address binds the port on every interface. The pads run
 concurrently through `padforward::forward_pads`. A deletion with the same origin
-and session id ends the run with EOS on every pad.
+and session id, or an hour without an announcement of the session, ends the run
+with EOS on every pad. gst ignores deletions, which anyone on the network can
+forge, and has the same hour. An announcement whose media sections map to
+different `SdpMedia` rebuilds every pad's `UdpSrc` in place: no EOS, a
+`CapsChanged` where the caps differ, and frame numbers that continue. gst sends
+EOS, then removes and adds its pads.
 
 ### SRTP
 

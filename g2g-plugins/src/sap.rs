@@ -55,9 +55,19 @@ pub fn announcement_group(stream_destination: IpAddr) -> IpAddr {
             } else {
                 GLOBAL_V6_SCOPE
             };
-            IpAddr::V6(Ipv6Addr::new(0xff00 | scope, 0, 0, 0, 0, 0, 2, 0x7ffe))
+            IpAddr::V6(announcement_group_v6(scope))
         }
     }
+}
+
+// RFC 2974 section 3: FF0X:0:0:0:0:0:2:7FFE
+fn announcement_group_v6(scope: u16) -> Ipv6Addr {
+    Ipv6Addr::new(0xff00 | scope, 0, 0, 0, 0, 0, 2, 0x7ffe)
+}
+
+// gst's sapsrc joins the group of every scope but the reserved zero
+pub fn announcement_groups_v6() -> impl Iterator<Item = Ipv6Addr> {
+    (1..=0xf).map(announcement_group_v6)
 }
 
 // RFC 2974 leaves the hash open, and zero means the sender gave none
