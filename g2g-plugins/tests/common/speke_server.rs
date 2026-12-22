@@ -21,11 +21,24 @@ const CPIX_NAMESPACE: &str = "urn:dashif:org:cpix";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CpixRequest {
     pub(crate) content_id: String,
+    // the first key's
     pub(crate) kid: [u8; 16],
+    pub(crate) keys: Vec<RequestedKey>,
+    // lower case names
+    pub(crate) headers: Vec<(String, String)>,
     pub(crate) scheme: String,
     pub(crate) system_ids: Vec<String>,
     pub(crate) period: Option<u64>,
     pub(crate) speke_version: Option<String>,
+}
+
+// a content key and the usage rule that names it
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RequestedKey {
+    pub(crate) kid: [u8; 16],
+    pub(crate) track_type: String,
+    // the AudioFilter and VideoFilter elements as the request wrote them
+    pub(crate) filters: String,
 }
 
 #[derive(Debug, Clone)]
@@ -49,7 +62,26 @@ fn cpix_request(body: &str) -> CpixRequest {
         })
     };
     let content_key = named("ContentKey").next().unwrap();
+    let requested_key = |kid: &str| {
+        let rule = named("ContentKeyUsageRule")
+            .find(|rule| rule.attribute("kid") == Some(kid))
+            .unwrap();
+        let filters = rule
+            .children()
+            .filter(|child| child.tag_name().name() != "KeyPeriodFilter")
+            .map(|filter| &body[filter.range()])
+            .collect();
+        RequestedKey {
+            kid: uuid_bytes(kid).unwrap(),
+            track_type: rule.attribute("intendedTrackType").unwrap().into(),
+            filters,
+        }
+    };
     CpixRequest {
+        keys: named("ContentKey")
+            .map(|key| requested_key(key.attribute("kid").unwrap()))
+            .collect(),
+        headers: Vec::new(),
         content_id: document
             .root_element()
             .attribute("contentId")
@@ -61,6 +93,7 @@ fn cpix_request(body: &str) -> CpixRequest {
             .unwrap()
             .into(),
         system_ids: named("DRMSystem")
+            .filter(|system| system.attribute("kid") == content_key.attribute("kid"))
             .map(|system| system.attribute("systemId").unwrap().into())
             .collect(),
         period: named("ContentKeyPeriod")
@@ -71,19 +104,8 @@ fn cpix_request(body: &str) -> CpixRequest {
 }
 
 fn cpix_response(request: &CpixRequest, pssh: &[u8]) -> String {
-    // SPEKE v2's live response example, cut to one key and the requested systems
-    let kid = uuid_text(&request.kid);
-    let key = base64_encode(&key_for(request.kid));
+    // SPEKE v2's live response example, cut to the requested keys and systems
     let pssh = base64_encode(pssh);
-    let systems: String = request
-        .system_ids
-        .iter()
-        .map(|system_id| {
-            format!(
-                r#"<cpix:DRMSystem kid="{kid}" systemId="{system_id}"><cpix:PSSH>{pssh}</cpix:PSSH></cpix:DRMSystem>"#
-            )
-        })
-        .collect();
     let (periods, period_filter) = match request.period {
         Some(index) => (
             format!(
@@ -93,32 +115,48 @@ fn cpix_response(request: &CpixRequest, pssh: &[u8]) -> String {
         ),
         None => (String::new(), String::new()),
     };
-    format!(
-        r#"<cpix:CPIX contentId="{content_id}" version="2.3" xmlns:cpix="urn:dashif:org:cpix" xmlns:pskc="urn:ietf:params:xml:ns:keyprov:pskc">
-	<cpix:ContentKeyList>
-		<cpix:ContentKey kid="{kid}" commonEncryptionScheme="{scheme}">
+    let mut content_keys = String::new();
+    let mut systems = String::new();
+    let mut rules = String::new();
+    for requested in &request.keys {
+        let kid = uuid_text(&requested.kid);
+        let key = base64_encode(&key_for(requested.kid));
+        content_keys.push_str(&format!(
+            r#"<cpix:ContentKey kid="{kid}" commonEncryptionScheme="{scheme}">
 			<cpix:Data>
 				<pskc:Secret>
 					<pskc:PlainValue>{key}</pskc:PlainValue>
 				</pskc:Secret>
 			</cpix:Data>
-		</cpix:ContentKey>
-	</cpix:ContentKeyList>
+		</cpix:ContentKey>"#,
+            scheme = request.scheme,
+        ));
+        for system_id in &request.system_ids {
+            systems.push_str(&format!(
+                r#"<cpix:DRMSystem kid="{kid}" systemId="{system_id}"><cpix:PSSH>{pssh}</cpix:PSSH></cpix:DRMSystem>"#
+            ));
+        }
+        rules.push_str(&format!(
+            r#"<cpix:ContentKeyUsageRule kid="{kid}" intendedTrackType="{track_type}">{period_filter}{filters}</cpix:ContentKeyUsageRule>"#,
+            track_type = requested.track_type,
+            filters = requested.filters,
+        ));
+    }
+    format!(
+        r#"<cpix:CPIX contentId="{content_id}" version="2.3" xmlns:cpix="urn:dashif:org:cpix" xmlns:pskc="urn:ietf:params:xml:ns:keyprov:pskc">
+	<cpix:ContentKeyList>{content_keys}</cpix:ContentKeyList>
 	<cpix:DRMSystemList>{systems}</cpix:DRMSystemList>
 	{periods}
-	<cpix:ContentKeyUsageRuleList>
-		<cpix:ContentKeyUsageRule kid="{kid}" intendedTrackType="ALL">{period_filter}<cpix:AudioFilter /><cpix:VideoFilter /></cpix:ContentKeyUsageRule>
-	</cpix:ContentKeyUsageRuleList>
+	<cpix:ContentKeyUsageRuleList>{rules}</cpix:ContentKeyUsageRuleList>
 </cpix:CPIX>"#,
         content_id = request.content_id,
-        scheme = request.scheme,
     )
 }
 
-fn read_request(stream: &mut TcpStream) -> (Option<String>, String) {
+fn read_request(stream: &mut TcpStream) -> (Vec<(String, String)>, String) {
     let mut reader = BufReader::new(stream);
     let mut content_length = 0usize;
-    let mut speke_version = None;
+    let mut headers = Vec::new();
     loop {
         let mut line = String::new();
         reader.read_line(&mut line).unwrap();
@@ -129,15 +167,15 @@ fn read_request(stream: &mut TcpStream) -> (Option<String>, String) {
         let Some((name, value)) = line.split_once(':') else {
             continue;
         };
-        match name.to_ascii_lowercase().as_str() {
-            "content-length" => content_length = value.trim().parse().unwrap(),
-            "x-speke-version" => speke_version = Some(value.trim().to_string()),
-            _ => {}
+        let (name, value) = (name.to_ascii_lowercase(), value.trim().to_string());
+        if name == "content-length" {
+            content_length = value.parse().unwrap();
         }
+        headers.push((name, value));
     }
     let mut body = vec![0u8; content_length];
     reader.read_exact(&mut body).unwrap();
-    (speke_version, String::from_utf8(body).unwrap())
+    (headers, String::from_utf8(body).unwrap())
 }
 
 fn respond(mut stream: TcpStream, status: u16, body: &str) {
@@ -167,9 +205,14 @@ pub(crate) fn serve(
                 Arc::clone(&pssh),
             );
             thread::spawn(move || {
-                let (speke_version, body) = read_request(&mut stream);
+                let (headers, body) = read_request(&mut stream);
+                let speke_version = headers
+                    .iter()
+                    .find(|(name, _)| name == "x-speke-version")
+                    .map(|(_, value)| value.clone());
                 let request = CpixRequest {
                     speke_version,
+                    headers,
                     ..cpix_request(&body)
                 };
                 requests.lock().unwrap().push(request.clone());

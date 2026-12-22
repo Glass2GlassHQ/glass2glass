@@ -101,7 +101,9 @@ use crate::padprop::split_pad_name;
 use crate::rtcp;
 use crate::sei::MotionConstrainedTiles;
 #[cfg(feature = "speke")]
-use crate::speke::{KeyFetcher, KeyServerSettings};
+use crate::speke::{
+    parse_headers, parse_usage_rules, usage_rules_text, KeyFetcher, KeyServerSettings, TrackSize,
+};
 use crate::subparse::ttml_document;
 use crate::tagproperty::TagsProperty;
 use crate::uncv::{self, UncvSampleEntry};
@@ -455,9 +457,14 @@ impl EncryptionSettings {
                 return Err("a version 1 encryption-pssh box lists none of the encryption key ids");
             }
         }
+        #[cfg(feature = "speke")]
+        let keys_per_period = self.key_server.keys_per_period();
+        #[cfg(not(feature = "speke"))]
+        let keys_per_period = 1;
         Ok(CencEncryptor {
             scheme,
             keys,
+            keys_per_period,
             crypto_period_ms: self.crypto_period_ms,
             system_pssh: self.system_pssh.clone(),
             #[cfg(feature = "speke")]
@@ -846,7 +853,11 @@ impl Mp4MuxN {
                     .encryption_settings
                     .track_key(input, encryptor)
                     .map_err(refuse)?;
-                self.protected_tracks[input] = Some(ProtectedTrack { rule, key });
+                self.protected_tracks[input] = Some(ProtectedTrack {
+                    rule,
+                    key,
+                    key_in_period: None,
+                });
             }
         }
         Ok(())
@@ -876,7 +887,8 @@ impl Mp4MuxN {
         let encryptor = self.encryptor.as_ref()?;
         let mut kids: Vec<[u8; 16]> = Vec::new();
         for track in self.protected_tracks.iter().flatten() {
-            let kid = track.key.unwrap_or_else(|| encryptor.keys[0]).kid;
+            let shared = track.key_in_period.unwrap_or_default();
+            let kid = track.key.unwrap_or_else(|| encryptor.keys[shared]).kid;
             if !kids.contains(&kid) {
                 kids.push(kid);
             }
@@ -1612,6 +1624,35 @@ impl Mp4MuxN {
         Ok(())
     }
 
+    // the moov names every track's key, so each track gets one before the first sample is written
+    #[cfg(feature = "speke")]
+    fn assign_period_keys(&mut self) -> Result<(), G2gError> {
+        for (input, track) in self.protected_tracks.iter_mut().enumerate() {
+            let Some(track) = track.as_mut().filter(|track| track.key_in_period.is_none()) else {
+                continue;
+            };
+            if self.inits[input].is_none() {
+                continue;
+            }
+            let size = match self.kinds[input] {
+                Some(PadKind::Audio { channels, .. }) => TrackSize::Channels(channels.into()),
+                _ => {
+                    let geometry = self.geometry[input];
+                    TrackSize::Pixels(u64::from(geometry.width) * u64::from(geometry.height))
+                }
+            };
+            let key_server = &self.encryption_settings.key_server;
+            track.key_in_period = Some(key_server.key_of_track(size).ok_or_else(|| {
+                g2g_core::g2g_error!(
+                    g2g_core::log::Target::category(short_type_name::<Self>()),
+                    "no key-usage-rules rule covers input {input}, {size:?}"
+                );
+                G2gError::CapsMismatch
+            })?);
+        }
+        Ok(())
+    }
+
     // a fragment keeps the key of the crypto period it opens in
     #[cfg(feature = "mp4-cenc")]
     async fn encrypt(
@@ -1624,16 +1665,16 @@ impl Mp4MuxN {
         let opens_fragment = self.pending[input].samples.is_empty() && !self.pending[input].started;
         let decode_ms = decode_time.saturating_mul(1000) / u64::from(timescale);
         #[cfg(feature = "speke")]
+        self.assign_period_keys()?;
+        #[cfg(feature = "speke")]
         if let (true, Some(fetcher), Some(encryptor)) =
             (opens_fragment, &mut self.key_fetcher, &mut self.encryptor)
         {
-            while encryptor
-                .key_index_at(decode_ms)
-                .is_none_or(|index| index >= encryptor.keys.len())
-            {
-                let fetched = fetcher.next_key().await?;
-                encryptor.keys.push(fetched.key);
-                encryptor.key_server_pssh.push(fetched.pssh);
+            while encryptor.first_key_index_at(decode_ms).is_none() {
+                for fetched in fetcher.next_keys().await? {
+                    encryptor.keys.push(fetched.key);
+                    encryptor.key_server_pssh.push(fetched.pssh);
+                }
             }
         }
         let (Some(encryptor), Some(track)) =
@@ -1642,14 +1683,15 @@ impl Mp4MuxN {
             return Ok(None);
         };
         let pend = &mut self.pending[input];
-        if opens_fragment {
-            pend.key_index = encryptor.key_index_at(decode_ms).ok_or_else(|| {
+        if opens_fragment && track.key.is_none() {
+            let first_key = encryptor.first_key_index_at(decode_ms).ok_or_else(|| {
                 g2g_core::g2g_error!(
                     g2g_core::log::Target::category(short_type_name::<Self>()),
                     "encryption-keys has no key for the crypto period at {decode_ms} ms"
                 );
                 G2gError::CapsMismatch
             })?;
+            pend.key_index = first_key + track.key_in_period.unwrap_or_default();
         }
         encryptor.encrypt(track, sample, pend.key_index).map(Some)
     }
@@ -2144,6 +2186,18 @@ macro_rules! mp4mux_props {
                 PropKind::Str,
                 "key server: comma separated DRM system ids (UUIDs) whose pssh boxes are requested with each key and written after the common system pssh",
             ),
+            #[cfg(feature = "speke")]
+            PropertySpec::new(
+                "key-usage-rules",
+                PropKind::Str,
+                "key server: one content key per rule instead of one for every track, as track-type:video or track-type:audio with optional :minPixels=, :maxPixels=, :minChannels= and :maxChannels= limits, comma separated, for example SD:video:maxPixels=589824,HD:video:minPixels=589825,AUDIO:audio",
+            ),
+            #[cfg(feature = "speke")]
+            PropertySpec::new(
+                "key-server-headers",
+                PropKind::Str,
+                "key server: HTTP headers sent with each key request, for example an API key, one `Name: value` per line",
+            ),
             PropertySpec::new(
                 "dolby-vision-profile",
                 PropKind::Str,
@@ -2472,6 +2526,20 @@ impl MultiInputElement for Mp4MuxN {
                     .ok_or(PropError::Value)?;
                 Ok(())
             }
+            #[cfg(feature = "speke")]
+            "key-usage-rules" => {
+                self.encryption_settings.key_server.usage_rules =
+                    parse_usage_rules(value.as_str().ok_or(PropError::Type)?)
+                        .ok_or(PropError::Value)?;
+                Ok(())
+            }
+            #[cfg(feature = "speke")]
+            "key-server-headers" => {
+                self.encryption_settings.key_server.headers =
+                    parse_headers(value.as_str().ok_or(PropError::Type)?)
+                        .ok_or(PropError::Value)?;
+                Ok(())
+            }
             _ => self.deadline.set_property(name, value),
         }
     }
@@ -2544,6 +2612,10 @@ impl MultiInputElement for Mp4MuxN {
                     .collect();
                 Some(PropValue::Str(ids.join(",")))
             }
+            #[cfg(feature = "speke")]
+            "key-usage-rules" => Some(PropValue::Str(usage_rules_text(
+                &self.encryption_settings.key_server.usage_rules,
+            ))),
             _ => self.deadline.get_property(name),
         }
     }

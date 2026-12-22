@@ -1185,6 +1185,8 @@ pub(crate) struct ProtectedTrack {
     pub(crate) rule: SubsampleRule,
     // None when each fragment takes its key from the encryptor: key rotation or a key server
     pub(crate) key: Option<KeyWithId>,
+    // which of a crypto period's keys the track takes, set before its first sample
+    pub(crate) key_in_period: Option<usize>,
 }
 
 #[cfg(feature = "mp4-cenc")]
@@ -1620,6 +1622,8 @@ pub(crate) struct CencEncryptor {
     pub(crate) scheme: EncryptionScheme,
     // under key rotation one key per crypto period, else the key of every track without its own
     pub(crate) keys: Vec<KeyWithId>,
+    // more than one when a key server returns a key per track type
+    pub(crate) keys_per_period: usize,
     // 0 encrypts each track under one key
     pub(crate) crypto_period_ms: u64,
     pub(crate) system_pssh: Vec<SystemPssh>,
@@ -1649,7 +1653,7 @@ impl CencEncryptor {
         let kid = match track.key {
             Some(key) => key.kid,
             None if self.rotates_keys() => ROTATING_DEFAULT_KID,
-            None => self.keys[0].kid,
+            None => self.keys[track.key_in_period.unwrap_or_default()].kid,
         };
         self.defaults_with_kid(&track.rule, kid)
     }
@@ -1676,13 +1680,13 @@ impl CencEncryptor {
         protection_fields(&self.defaults_with_kid(&track.rule, self.keys[key_index].kid))
     }
 
-    // None once the stream passes the last crypto period encryption-keys covers
-    pub(crate) fn key_index_at(&self, decode_ms: u64) -> Option<usize> {
-        if !self.rotates_keys() {
-            return Some(0);
-        }
-        let period = usize::try_from(decode_ms / self.crypto_period_ms).ok()?;
-        (period < self.keys.len()).then_some(period)
+    // None once the stream passes the last crypto period the keys cover
+    pub(crate) fn first_key_index_at(&self, decode_ms: u64) -> Option<usize> {
+        let period = decode_ms.checked_div(self.crypto_period_ms).unwrap_or(0);
+        let first = usize::try_from(period)
+            .ok()?
+            .checked_mul(self.keys_per_period)?;
+        (first < self.keys.len()).then_some(first)
     }
 
     // the common system pssh listing the key ids, then the DRM systems' boxes for them
@@ -1702,7 +1706,11 @@ impl CencEncryptor {
         }
         #[cfg(feature = "speke")]
         for (key, fetched) in self.keys.iter().zip(&self.key_server_pssh) {
-            if kids.contains(&key.kid) {
+            // a version 0 box can come back unchanged for several keys
+            let written = boxes
+                .windows(fetched.len().max(1))
+                .any(|window| window == fetched);
+            if kids.contains(&key.kid) && !written {
                 boxes.extend_from_slice(fetched);
             }
         }
@@ -1845,6 +1853,7 @@ mod tests {
             CencEncryptor {
                 scheme: EncryptionScheme::Cenc { next_iv: 7 },
                 keys: Vec::from([KeyWithId { kid: KID, key: KEY }]),
+                keys_per_period: 1,
                 crypto_period_ms: 0,
                 system_pssh: Vec::new(),
                 #[cfg(feature = "speke")]
@@ -1853,6 +1862,7 @@ mod tests {
             CencEncryptor {
                 scheme: cbcs(),
                 keys: Vec::from([KeyWithId { kid: KID, key: KEY }]),
+                keys_per_period: 1,
                 crypto_period_ms: 0,
                 system_pssh: Vec::new(),
                 #[cfg(feature = "speke")]
@@ -1864,6 +1874,7 @@ mod tests {
                 let track = ProtectedTrack {
                     rule,
                     key: Some(KeyWithId { kid: KID, key: KEY }),
+                    key_in_period: Some(0),
                 };
                 let defaults = encryptor.track_defaults(&track);
                 let sinf = sinf_box(b"avc1", &defaults);

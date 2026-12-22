@@ -2597,11 +2597,21 @@ naming the CPIX `contentId` and the DRM systems. Each request is a CPIX 2.3
 document sent by HTTP POST with `X-Speke-Version: 2.0`. It asks for one content
 key under a random KID, with the scheme as `commonEncryptionScheme`, a `PSSH`
 for each system, and one usage rule with `intendedTrackType="ALL"`, so every
-track takes the key. Under key rotation it adds a `ContentKeyPeriod`, indexed by
+track takes the key. `key-usage-rules` asks for a key per rule instead, for
+example `SD:video:maxPixels=589824,HD:video:minPixels=589825,AUDIO:audio`: each
+rule is a free track type name, `video` or `audio`, and an optional range of
+pixels or channels, one filter per rule. A track takes the last rule that covers
+the size it has at the first sample written, and one no rule covers fails the
+stream (`m2865_speke_track_keys`). `key-server-headers` adds HTTP headers, one
+`Name: value` per line, for servers that authenticate by API key or bearer token.
+It cannot be read back and stays out of `Debug`, and redirects are not followed,
+since `reqwest` resends custom headers to the host a redirect names. Under key rotation it adds a `ContentKeyPeriod`, indexed by
 the crypto period's number from the stream start, and a `KeyPeriodFilter`
-naming it. The response must keep the content id and scheme and hold exactly
-one key in a `pskc:PlainValue`, and one `pssh` box per requested system, which
-lists the key if it is version 1. The key server may override the KID. The body
+naming it. The response must keep the content id, scheme, usage rules and filters
+and hold exactly one key per rule in a `pskc:PlainValue`, and one `pssh` box per
+key and requested system, which lists the key if it is version 1. The key server
+may override a KID, so the response's usage rule names each track type's key. A
+box returned unchanged for several keys is written once. The body
 is capped at 1 MiB and 10 000 XML nodes. The first key is fetched when the first
 fragment opens, and under rotation each later key is requested as the period
 before it starts. A fragment whose key has not arrived waits until one crypto

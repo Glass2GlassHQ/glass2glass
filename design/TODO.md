@@ -277,10 +277,10 @@ libraries installed.
   content keys for an encrypted MP4, HLS or DASH stream.
 - `dashsrc` fetches ClearKey licenses from the MPD's `dashif:Laurl` into the
   demuxer's `CencKeyHandle`.
-- `mp4mux key-server-url`: a key per track type (SPEKE usage rules other than
-  `ALL`), encrypted content keys (`DeliveryDataList`), request headers or SigV4
-  signing for key servers that authenticate other than by URL, and KIDs and
-  period indexes that stay the same across an encoder restart.
+- `mp4mux key-server-url`: encrypted content keys (`DeliveryDataList`), SigV4
+  signing for key servers behind AWS API Gateway, KIDs and period indexes that
+  stay the same across an encoder restart, and `key-usage-rules` that filter on
+  frame rate or HDR or give one rule several filters.
 - `mpegtsmux` SAMPLE-AES for E-AC-3, once `mpegtsmux` carries E-AC-3.
 - SAMPLE-AES playback from a launch line: register `sampleaesdecrypt` and wire the
   `hlssrc` key handle to it and to `fmp4demux`.
