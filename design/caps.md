@@ -1301,10 +1301,7 @@ as before.
   same codec in every later item, because the decoders stay in place, and a stream
   the first item lacks is dropped. An item that does not open, or lacks a
   stream, ends the run with an error that includes its URI, after the items before
-  it have played, as gst's does. A video pad's segment reaches back to the start
-  of the stream (`start` and `base` lowered together, which keeps every running
-  time), because a decoder checks the pictures it still holds against the newest
-  segment.
+  it have played, as gst's does.
 
 - **Memory-feature-aware selection**. The `Caps` algebra encodes media
   type, format, and geometry but *not* the memory domain a producer emits, so a

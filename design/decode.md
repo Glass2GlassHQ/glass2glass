@@ -221,6 +221,12 @@ pictures taking their own PTS would leave with timestamps going backwards, which
 a sink drops as late. `openh264dec` and `mediacodecdec` stamp their pictures the same
 way, all through `HeldPictures`, which counts repeated PTS values.
 
+Every decoder that holds pictures keeps its inputs in `DecoderInputs`
+(`decoderinputs.rs`), each with the segment it arrived under. A picture is clipped
+to that segment. A new segment is sent on ahead of the first picture decoded
+under it, as gst's video decoder base class does, or at once when no access unit
+is inside the decoder.
+
 `H264DecodeSession` in `h264dpb.rs` is the H.264 reference state both backends
 share: the POC state and the `H264References`
 slots. `begin_picture` returns the order counts, the

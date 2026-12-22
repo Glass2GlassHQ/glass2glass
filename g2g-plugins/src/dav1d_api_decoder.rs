@@ -29,13 +29,14 @@ macro_rules! dav1d_api_decoder {
         use alloc::boxed::Box;
         use alloc::vec::Vec;
 
-        use crate::inputstamp::{InputStamp, PendingInputStamps};
+        use crate::decoderinputs::DecoderInputs;
+        use crate::inputstamp::InputStamp;
         use g2g_core::frame::{Frame, FrameTiming};
         use g2g_core::memory::SystemSlice;
         use g2g_core::{
             AsyncElement, Caps, CapsConstraint, CapsSet, ConfigureOutcome, Dim, ElementMetadata,
             G2gError, MemoryDomain, OutputSink, PadTemplate, PadTemplates, PipelinePacket,
-            RawVideoFormat, Rate, Segment, VideoCodec,
+            RawVideoFormat, Rate, VideoCodec,
         };
 
         use $backend::{Decoder, PixelLayout, PlanarImageComponent, Picture, Settings};
@@ -110,8 +111,7 @@ macro_rules! dav1d_api_decoder {
             /// Timing of the newest input unit, whose fields other than pts the
             /// EOS drain's pictures take.
             last_timing: FrameTiming,
-            input_stamps: PendingInputStamps,
-            segment: Segment,
+            input_stamps: DecoderInputs,
         }
 
         impl core::fmt::Debug for $ty {
@@ -142,8 +142,7 @@ macro_rules! dav1d_api_decoder {
                     sequence: 0,
                     configured: false,
                     last_timing: FrameTiming::default(),
-                    input_stamps: PendingInputStamps::default(),
-                    segment: Segment::new(),
+                    input_stamps: DecoderInputs::default(),
                 }
             }
 
@@ -241,7 +240,7 @@ macro_rules! dav1d_api_decoder {
             ) -> Result<(), G2gError> {
                 for picture in frames {
                     let input = self.input_stamps.take(picture.pts_ns);
-                    if !self.segment.presents(picture.pts_ns) {
+                    if !input.segment_presents(picture.pts_ns) {
                         g2g_core::g2g_log!(
                             g2g_core::log::Target::category(g2g_core::AsyncElement::log_category(self)),
                             "dropping frame pts {} outside the segment",
@@ -249,6 +248,7 @@ macro_rules! dav1d_api_decoder {
                         );
                         continue;
                     }
+                    self.input_stamps.send_segments_before(&input, out).await?;
                     let caps = self.output_caps(picture.shape);
                     if self.emitted_caps.as_ref() != Some(&caps) {
                         out.push(PipelinePacket::CapsChanged(caps.clone())).await?;
@@ -433,8 +433,7 @@ macro_rules! dav1d_api_decoder {
                         }
                         PipelinePacket::CapsChanged(_) => {}
                         PipelinePacket::Segment(segment) => {
-                            self.segment = segment;
-                            out.push(PipelinePacket::Segment(segment)).await?;
+                            self.input_stamps.add_segment(segment, out).await?;
                         }
                         PipelinePacket::Eos => {
                             // A reordering stream holds its tail pictures back
@@ -448,6 +447,7 @@ macro_rules! dav1d_api_decoder {
                                 let timing = self.last_timing;
                                 self.emit(frames, timing, out).await?;
                             }
+                            self.input_stamps.send_all_segments(out).await?;
                             out.push(PipelinePacket::Eos).await?;
                         }
                         PipelinePacket::Flush => {
@@ -456,8 +456,7 @@ macro_rules! dav1d_api_decoder {
                                 // dav1d-rs keeps flushed pictures readable, and none of them may follow the Flush
                                 Self::drain_ready(decoder, &mut DecodedFrames::new(), self.input_colorimetry)?;
                             }
-                            self.input_stamps = PendingInputStamps::default();
-                            out.push(PipelinePacket::Flush).await?;
+                            self.input_stamps.flush(out).await?;
                         }
                         other => {
                             out.push(other).await?;

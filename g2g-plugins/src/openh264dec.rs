@@ -16,15 +16,16 @@ use g2g_core::{
     g2g_warn, AsyncElement, BitstreamAlignment, Caps, CapsConstraint, CapsSet, Colorimetry,
     ConfigureOutcome, Dim, ElementMetadata, G2gError, HardwareError, Interlace, MemoryDomain,
     OutputSink, PadTemplate, PadTemplates, PipelinePacket, PixelAspect, Rate, RawVideoFormat,
-    Segment, VideoCodec,
+    VideoCodec,
 };
 
 use openh264::decoder::{DecodedYUV, Decoder, DecoderConfig, Flush};
 use openh264::formats::YUVSource;
 use openh264::OpenH264API;
 
+use crate::decoderinputs::DecoderInputs;
 use crate::heldpictures::HeldPictures;
-use crate::inputstamp::{InputStamp, PendingInputStamps};
+use crate::inputstamp::InputStamp;
 
 struct DecodedPicture {
     width: u32,
@@ -107,9 +108,8 @@ pub struct OpenH264Dec {
     last_sps: Option<Vec<u8>>,
     // openh264 hands pictures out in presentation order, so each takes the earliest pts still held
     held: HeldPictures,
-    input_stamps: PendingInputStamps,
+    input_stamps: DecoderInputs,
     last_timing: FrameTiming,
-    segment: Segment,
     sequence: u64,
     configured: bool,
 }
@@ -141,9 +141,8 @@ impl OpenH264Dec {
             emitted_caps: None,
             last_sps: None,
             held: HeldPictures::default(),
-            input_stamps: PendingInputStamps::default(),
+            input_stamps: DecoderInputs::default(),
             last_timing: FrameTiming::default(),
-            segment: Segment::new(),
             sequence: 0,
             configured: false,
         }
@@ -203,9 +202,10 @@ impl OpenH264Dec {
         for picture in pictures {
             let pts_ns = self.held.take_earliest().unwrap_or(FrameTiming::PTS_NONE);
             let input = self.input_stamps.take(pts_ns);
-            if pts_ns != FrameTiming::PTS_NONE && !self.segment.presents(pts_ns) {
+            if !input.segment_presents(pts_ns) {
                 continue;
             }
+            self.input_stamps.send_segments_before(&input, out).await?;
             let caps = output_caps(
                 Dim::Fixed(picture.width),
                 Dim::Fixed(picture.height),
@@ -355,21 +355,20 @@ impl AsyncElement for OpenH264Dec {
                 }
                 PipelinePacket::CapsChanged(_) => {}
                 PipelinePacket::Segment(segment) => {
-                    self.segment = segment;
-                    out.push(PipelinePacket::Segment(segment)).await?;
+                    self.input_stamps.add_segment(segment, out).await?;
                 }
                 // a B-frame stream holds its last pictures back until the end
                 PipelinePacket::Eos => {
                     let pictures = self.drain()?;
                     let timing = self.last_timing;
                     self.emit(pictures, timing, out).await?;
+                    self.input_stamps.send_all_segments(out).await?;
                 }
                 PipelinePacket::Flush => {
                     self.drain_and_reopen()?;
                     self.last_sps = None;
                     self.held.clear();
-                    self.input_stamps = PendingInputStamps::default();
-                    out.push(PipelinePacket::Flush).await?;
+                    self.input_stamps.flush(out).await?;
                 }
                 other => {
                     out.push(other).await?;

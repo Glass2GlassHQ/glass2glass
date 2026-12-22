@@ -38,7 +38,14 @@ impl<T> PendingByPts<T> {
         }
     }
 
+    pub(crate) fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
     pub(crate) fn take(&mut self, pts_ns: u64) -> Option<T> {
+        if self.is_empty() {
+            return None;
+        }
         let queue = self.values.get_mut(&pts_ns)?;
         let value = queue.pop_front()?;
         if queue.is_empty() {

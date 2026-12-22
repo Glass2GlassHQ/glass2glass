@@ -2,31 +2,40 @@
 //
 // SPDX-License-Identifier: MPL-2.0
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, VecDeque};
 
 #[derive(Debug, Default)]
 pub(crate) struct HeldPictures {
-    // how many units with each pts a decoder has taken and not yet output
-    pending_pts: BTreeMap<u64, usize>,
+    // how many units with each pts a decoder has taken and not yet output, before and after each jump back in time
+    pending_pts: VecDeque<BTreeMap<u64, usize>>,
+    // the last pts to leave the newest map
+    latest_output: Option<u64>,
     most_held: usize,
 }
 
 impl HeldPictures {
     fn held(&self) -> usize {
-        self.pending_pts.values().sum()
+        self.pending_pts.iter().flat_map(BTreeMap::values).sum()
     }
 
     pub(crate) fn fed(&mut self, pts_ns: u64) {
         // the count before the insert is what the decoder kept after the previous unit
         self.most_held = self.most_held.max(self.held());
-        *self.pending_pts.entry(pts_ns).or_default() += 1;
+        let jumps_back = self.latest_output.is_some_and(|latest| pts_ns < latest);
+        if jumps_back || self.pending_pts.is_empty() {
+            self.pending_pts.push_back(BTreeMap::new());
+            self.latest_output = None;
+        }
+        let newest = self.pending_pts.back_mut().expect("just filled");
+        *newest.entry(pts_ns).or_default() += 1;
     }
 
     #[cfg(all(target_os = "linux", feature = "openh264"))]
     pub(crate) fn remove(&mut self, pts_ns: u64) {
-        if let alloc::collections::btree_map::Entry::Occupied(entry) =
-            self.pending_pts.entry(pts_ns)
-        {
+        let Some(newest) = self.pending_pts.back_mut() else {
+            return;
+        };
+        if let alloc::collections::btree_map::Entry::Occupied(entry) = newest.entry(pts_ns) {
             take_one(entry);
         }
     }
@@ -39,16 +48,25 @@ impl HeldPictures {
         all(target_os = "linux", feature = "v4l2")
     ))]
     pub(crate) fn take_earliest(&mut self) -> Option<u64> {
-        let entry = self.pending_pts.first_entry()?;
+        while self.pending_pts.len() > 1 && self.pending_pts[0].is_empty() {
+            self.pending_pts.pop_front();
+        }
+        let is_newest = self.pending_pts.len() == 1;
+        let entry = self.pending_pts.front_mut()?.first_entry()?;
         let pts_ns = *entry.key();
         take_one(entry);
+        if is_newest {
+            self.latest_output = Some(pts_ns);
+        }
         Some(pts_ns)
     }
 
     // decoders output in presentation order, so any earlier pts still held was dropped
     #[cfg(any(all(target_os = "windows", feature = "mf-decode"), test))]
     pub(crate) fn output(&mut self, pts_ns: u64) {
-        self.pending_pts = self.pending_pts.split_off(&pts_ns.saturating_add(1));
+        for pending in &mut self.pending_pts {
+            *pending = pending.split_off(&pts_ns.saturating_add(1));
+        }
     }
 
     #[cfg(any(

@@ -40,7 +40,7 @@ use g2g_core::frame::Frame;
 use g2g_core::{
     AsyncElement, Caps, CapsConstraint, CapsSet, ConfigureOutcome, Dim, FrameTiming, G2gError,
     HardwareError, Interlace, MemoryDomain, OutputSink, OwnedWebGPUExternalTexture, PadTemplate,
-    PadTemplates, PipelinePacket, Rate, RawVideoFormat, Segment, VideoCodec, WebGPUKeepAlive,
+    PadTemplates, PipelinePacket, Rate, RawVideoFormat, VideoCodec, WebGPUKeepAlive,
 };
 
 use wasm_bindgen::prelude::*;
@@ -52,8 +52,10 @@ use web_sys::{
 };
 
 use crate::annexb::au_is_keyframe;
+use crate::decoderinputs::{DecoderInput, DecoderInputs};
 use crate::h264util::h264_codec_string;
 use crate::h265parse::h265_codec_string;
+use crate::inputstamp::InputStamp;
 use crate::webutil::Inbox;
 
 /// The codecs this element has a WebCodecs `codec`-string builder for. The one
@@ -88,7 +90,7 @@ pub struct WebCodecsDecode {
     decoder_configured: bool,
     last_caps: Option<Caps>,
     emitted: u64,
-    segment: Segment,
+    inputs: DecoderInputs,
 }
 
 impl Drop for WebCodecsDecode {
@@ -127,7 +129,7 @@ impl WebCodecsDecode {
             decoder_configured: false,
             last_caps: None,
             emitted: 0,
-            segment: Segment::new(),
+            inputs: DecoderInputs::default(),
         }
     }
 
@@ -146,7 +148,7 @@ impl WebCodecsDecode {
     /// Queue one access unit for decode. Configuration is lazy: the first AU
     /// carrying an SPS supplies the `codec` string; AUs before that are
     /// undecodable and skipped.
-    fn feed(&mut self, au: &[u8], pts_ns: u64) -> Result<(), G2gError> {
+    fn feed(&mut self, au: &[u8], pts_ns: u64, stamp: InputStamp) -> Result<(), G2gError> {
         let hevc = self.codec == VideoCodec::H265;
         let decoder = self.decoder.as_ref().ok_or(G2gError::NotConfigured)?;
         if !self.decoder_configured {
@@ -183,9 +185,10 @@ impl WebCodecsDecode {
         // ~285 years), instead of saturating long streams to a constant.
         // Rounding down puts a frame that starts the segment before the segment
         // start, and the segment check then drops it.
-        let timestamp_us = pts_ns.div_ceil(1000) as f64;
+        let timestamp_us = pts_ns.div_ceil(1000);
+        self.inputs.insert(timestamp_us.saturating_mul(1000), stamp);
         let init = EncodedVideoChunkInit::new_with_u8_array(&data, 0, chunk_type);
-        init.set_timestamp_f64(timestamp_us);
+        init.set_timestamp_f64(timestamp_us as f64);
         let chunk =
             EncodedVideoChunk::new(&init).map_err(|_| G2gError::Hardware(HardwareError::Other))?;
         decoder
@@ -200,7 +203,8 @@ impl WebCodecsDecode {
     /// system RGBA per the configured output mode.
     async fn drain_ready(&mut self, out: &mut dyn OutputSink) -> Result<(), G2gError> {
         while let Some(frame) = self.inbox.as_ref().and_then(|i| i.try_pop()) {
-            if !self.segment.presents(video_frame_pts_ns(&frame)) {
+            let input = self.inputs.take(video_frame_pts_ns(&frame));
+            if !input.segment_presents(video_frame_pts_ns(&frame)) {
                 g2g_core::g2g_log!(
                     g2g_core::log::Target::category(g2g_core::AsyncElement::log_category(self)),
                     "dropping frame pts {} outside the segment",
@@ -209,10 +213,11 @@ impl WebCodecsDecode {
                 frame.close();
                 continue;
             }
+            self.inputs.send_segments_before(&input, out).await?;
             if self.gpu_output {
-                self.emit_external_texture(frame, out).await?;
+                self.emit_external_texture(frame, input, out).await?;
             } else {
-                self.emit_system_rgba(frame, out).await?;
+                self.emit_system_rgba(frame, input, out).await?;
             }
         }
         Ok(())
@@ -238,21 +243,24 @@ impl WebCodecsDecode {
     async fn emit_system_rgba(
         &mut self,
         frame: VideoFrame,
+        input: DecoderInput,
         out: &mut dyn OutputSink,
     ) -> Result<(), G2gError> {
         let (bytes, w, h, pts_ns) = copy_out_rgba(&frame).await?;
         frame.close();
         self.announce_caps(w, h, out).await?;
-        let out_frame = Frame::from_system_bytes(
+        let mut out_frame = Frame::from_system_bytes(
             bytes,
             FrameTiming {
                 pts_ns,
                 dts_ns: pts_ns,
                 capture_ns: pts_ns,
+                arrival_ns: input.arrival_ns,
                 ..FrameTiming::default()
             },
             self.emitted,
         );
+        out_frame.meta = input.meta;
         self.emitted += 1;
         out.push(PipelinePacket::DataFrame(out_frame)).await?;
         Ok(())
@@ -265,6 +273,7 @@ impl WebCodecsDecode {
     async fn emit_external_texture(
         &mut self,
         frame: VideoFrame,
+        input: DecoderInput,
         out: &mut dyn OutputSink,
     ) -> Result<(), G2gError> {
         // Visible dims (see `copy_out_rgba` / `visible_dims`): the region the
@@ -285,10 +294,11 @@ impl WebCodecsDecode {
                 pts_ns,
                 dts_ns: pts_ns,
                 capture_ns: pts_ns,
+                arrival_ns: input.arrival_ns,
                 ..FrameTiming::default()
             },
             sequence: self.emitted,
-            meta: Default::default(),
+            meta: input.meta,
         };
         self.emitted += 1;
         out.push(PipelinePacket::DataFrame(out_frame)).await?;
@@ -390,7 +400,7 @@ impl AsyncElement for WebCodecsDecode {
                     let slice = frame
                         .domain
                         .require_system_slice(g2g_core::log::short_type_name::<Self>())?;
-                    self.feed(slice, frame.timing.pts_ns)?;
+                    self.feed(slice, frame.timing.pts_ns, InputStamp::of(&frame))?;
                     self.drain_ready(out).await?;
                 }
                 // The runner's transform arm hands us our *derived output* caps
@@ -411,7 +421,7 @@ impl AsyncElement for WebCodecsDecode {
                     // After a flush the next AU re-supplies the SPS/config.
                     self.decoder_configured = false;
                     self.last_caps = None;
-                    out.push(PipelinePacket::Flush).await?;
+                    self.inputs.flush(out).await?;
                     return Ok(());
                 }
                 PipelinePacket::Eos => {
@@ -424,10 +434,10 @@ impl AsyncElement for WebCodecsDecode {
                         }
                     }
                     self.drain_ready(out).await?;
+                    self.inputs.send_all_segments(out).await?;
                 }
                 PipelinePacket::Segment(seg) => {
-                    self.segment = seg;
-                    out.push(PipelinePacket::Segment(seg)).await?;
+                    self.inputs.add_segment(seg, out).await?;
                 }
                 // future PipelinePacket variants: forward unchanged.
                 other => {

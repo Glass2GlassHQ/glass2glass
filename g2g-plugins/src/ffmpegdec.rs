@@ -112,7 +112,8 @@ use ffmpeg::Dictionary;
 use ffmpeg::Error as FfError;
 use ffmpeg_next as ffmpeg;
 
-use crate::inputstamp::{InputStamp, PendingInputStamps};
+use crate::decoderinputs::{DecoderInput, DecoderInputs};
+use crate::inputstamp::InputStamp;
 pub use crate::lowres::Lowres;
 use crate::yuv::downsample_chroma_420;
 use g2g_core::caps::frame_period_ns_or_assumed;
@@ -124,7 +125,7 @@ use g2g_core::{
     ConfigureOutcome, CudaKeepAlive, Dim, ElementMetadata, FrameTiming, G2gError, HardwareError,
     Interlace, LatencyReport, MemoryDomain, OutputSink, PadTemplate, PadTemplates, PipelinePacket,
     PooledBuffer, ProResVariant, PropError, PropKind, PropValue, PropertySpec, PushOutcome,
-    QosMessage, Rate, RawVideoFormat, Segment, VideoCodec,
+    QosMessage, Rate, RawVideoFormat, VideoCodec,
 };
 
 /// Default cap on the pictures one QoS report can put into non-reference skip
@@ -460,7 +461,7 @@ struct DecodedPicture {
     /// input frame so glass-to-glass latency and frame identity survive
     /// decode. Looked up in `pts_to_input` after libavcodec echoes the input
     /// pts back.
-    input: InputStamp,
+    input: DecoderInput,
     /// Concrete output format this picture was packed as. Equals the requested
     /// format for a fixed choice; for `Auto` it is the source's native chroma
     /// resolved at decode, so the emitted output caps match the payload.
@@ -538,7 +539,7 @@ pub struct FfmpegVideoDec {
     /// Map input pts -> input arrival_ns and metadata. Survives the B-frame
     /// reordering libavcodec does internally because we key on pts,
     /// which the codec layer echoes verbatim.
-    pts_to_input: PendingInputStamps,
+    pts_to_input: DecoderInputs,
     /// `CUcontext` (as `u64`) of the CUDA hwdevice created for the
     /// `NvdecCuda` backend, extracted at `configure_pipeline`. `0` for the
     /// system-memory backends. Stamped onto every emitted `OwnedCudaBuffer`
@@ -592,8 +593,6 @@ pub struct FfmpegVideoDec {
     /// at rate stops paying the kernel's page-zeroing on a fresh multi-megabyte
     /// allocation per frame.
     pack_pool: PackPool,
-    // pictures outside the last upstream segment are decoded but not pushed
-    segment: Segment,
     // Theora's identification, comment and setup packets, held until the decoder opens on them
     theora_headers: Vec<Vec<u8>>,
     log_name: LogName,
@@ -653,7 +652,7 @@ impl FfmpegVideoDec {
             live: true,
             thread_delay_frames: 0,
             input_caps: None,
-            pts_to_input: PendingInputStamps::default(),
+            pts_to_input: DecoderInputs::default(),
             cuda_context: 0,
             requested_alloc: None,
             vaapi_device: None,
@@ -666,7 +665,6 @@ impl FfmpegVideoDec {
             skipping_nonref: false,
             qos_skipped: 0,
             pack_pool: PackPool::default(),
-            segment: Segment::new(),
             theora_headers: Vec::new(),
             log_name: LogName::default(),
             #[cfg(feature = "ffmpeg-long-tail")]
@@ -895,10 +893,15 @@ impl FfmpegVideoDec {
         out: &mut dyn OutputSink,
         packet: PipelinePacket,
     ) -> Result<(), G2gError> {
-        if let PushOutcome::Qos(report) = out.push(packet).await? {
-            self.arm_nonref_skip(&report);
-        }
+        let outcome = out.push(packet).await?;
+        self.act_on_qos(&outcome);
         Ok(())
+    }
+
+    fn act_on_qos(&mut self, outcome: &PushOutcome) {
+        if let PushOutcome::Qos(report) = outcome {
+            self.arm_nonref_skip(report);
+        }
     }
 
     /// Arm the skip budget from a downstream QoS report: skip roughly as many
@@ -1002,7 +1005,7 @@ impl FfmpegVideoDec {
 /// element on the sync path and off the moved bundle under `offload`.
 struct DecodeState<'a> {
     decoder: &'a mut ffmpeg::decoder::Video,
-    pts_to_input: &'a mut PendingInputStamps,
+    pts_to_input: &'a mut DecoderInputs,
     pack_pool: &'a mut PackPool,
     #[cfg(feature = "ffmpeg-long-tail")]
     converter: &'a mut crate::ffmpegtagged::FormatConverter,
@@ -1023,7 +1026,7 @@ struct DecodeConfig {
 #[cfg(feature = "offload")]
 struct OffloadDecode {
     decoder: Option<ffmpeg::decoder::Video>,
-    pts_to_input: PendingInputStamps,
+    pts_to_input: DecoderInputs,
     pack_pool: PackPool,
     #[cfg(feature = "ffmpeg-long-tail")]
     converter: crate::ffmpegtagged::FormatConverter,
@@ -1828,6 +1831,7 @@ impl AsyncElement for FfmpegVideoDec {
                 return Err(G2gError::NotConfigured);
             }
             let mut decoded = Vec::new();
+            let ends_stream = matches!(packet, PipelinePacket::Eos);
             let mut undecodable = 0;
             match packet {
                 PipelinePacket::DataFrame(frame) => {
@@ -2007,18 +2011,17 @@ impl AsyncElement for FfmpegVideoDec {
                     if let Some(d) = self.decoder.as_mut() {
                         d.flush();
                     }
-                    self.pts_to_input = PendingInputStamps::default();
                     self.last_caps = None;
-                    self.push_downstream(out, PipelinePacket::Flush).await?;
+                    let outcome = self.pts_to_input.flush(out).await?;
+                    self.act_on_qos(&outcome);
                     return Ok(());
                 }
                 PipelinePacket::Eos => {
                     undecodable = self.drain_eos(&mut decoded)?;
                 }
                 PipelinePacket::Segment(seg) => {
-                    self.segment = seg;
-                    self.push_downstream(out, PipelinePacket::Segment(seg))
-                        .await?;
+                    let outcome = self.pts_to_input.add_segment(seg, out).await?;
+                    self.act_on_qos(&outcome);
                 }
                 other => {
                     self.push_downstream(out, other).await?;
@@ -2045,7 +2048,7 @@ impl AsyncElement for FfmpegVideoDec {
                 _ => (g2g_core::Colorimetry::UNKNOWN, g2g_core::PixelAspect::Any),
             };
             for d in decoded {
-                if !self.segment.presents(d.pts_ns) {
+                if !d.input.segment_presents(d.pts_ns) {
                     g2g_core::g2g_log!(
                         self,
                         "dropping frame pts {} outside the segment",
@@ -2053,6 +2056,11 @@ impl AsyncElement for FfmpegVideoDec {
                     );
                     continue;
                 }
+                let outcome = self
+                    .pts_to_input
+                    .send_segments_before(&d.input, out)
+                    .await?;
+                self.act_on_qos(&outcome);
                 // `Any` (not `Progressive`) until the latch trips: it equals the
                 // runner's pre-fixed output caps, so a progressive stream causes
                 // no spurious mid-stream CapsChanged. Interleaved is the one
@@ -2139,6 +2147,9 @@ impl AsyncElement for FfmpegVideoDec {
                 // until the sink has caught up.
                 self.push_downstream(out, PipelinePacket::DataFrame(frame))
                     .await?;
+            }
+            if ends_stream {
+                self.pts_to_input.send_all_segments(out).await?;
             }
             Ok(())
         })

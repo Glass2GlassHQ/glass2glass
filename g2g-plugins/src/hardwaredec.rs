@@ -13,6 +13,7 @@ use crate::av1dpb::{
 #[cfg(all(target_os = "windows", feature = "d3d12-decode"))]
 use crate::av1frameheader::Av1SequenceHeader;
 use crate::decoderecovery::DecodeErrorRecovery;
+use crate::decoderinputs::DecoderInputs;
 use crate::displayorder::{PictureMeta, ReorderBuffer};
 use crate::h264dpb::{
     split_h264_pictures, H264ParameterSetTable, H264Picture, H264_DAMAGE_REFUSALS,
@@ -26,7 +27,7 @@ use crate::h265parametersets::{
     H265ParameterSetTable, H265ParameterSets, H265Picture, MISSING_H265_PARAMETER_SET,
 };
 use crate::heldpictures::HeldPictures;
-use crate::inputstamp::{InputStamp, PendingInputStamps};
+use crate::inputstamp::InputStamp;
 use crate::streamrefused::StreamRefused;
 use g2g_core::frame::Frame;
 use g2g_core::log::{ClockTime, Target};
@@ -35,7 +36,7 @@ use g2g_core::{
     AllocationParams, AsyncElement, BitstreamAlignment, Caps, CapsConstraint, CapsSet, Colorimetry,
     ConfigureOutcome, Dim, ElementMetadata, FrameTiming, G2gError, Interlace, MemoryDomain,
     OutputSink, PadTemplate, PadTemplates, PipelinePacket, PixelAspect, PropError, PropKind,
-    PropValue, PropertySpec, Rate, RawVideoFormat, Segment, VideoCodec,
+    PropValue, PropertySpec, Rate, RawVideoFormat, VideoCodec,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -279,10 +280,9 @@ pub struct HardwareDec<B: HardwareDecoder> {
     low_latency: bool,
     // of the last access unit, when its last picture was not shown
     unshown_unit: Option<(FrameTiming, InputStamp)>,
-    input_stamps: PendingInputStamps,
+    input_stamps: DecoderInputs,
     held_pictures: HeldPictures,
     recovery: DecodeErrorRecovery,
-    segment: Segment,
     last_caps: Option<Caps>,
     emitted: u64,
 }
@@ -349,10 +349,9 @@ impl<B: HardwareDecoder> HardwareDec<B> {
             reorder: ReorderBuffer::new(),
             low_latency: false,
             unshown_unit: None,
-            input_stamps: PendingInputStamps::default(),
+            input_stamps: DecoderInputs::default(),
             held_pictures: HeldPictures::default(),
             recovery: DecodeErrorRecovery::default(),
-            segment: Segment::new(),
             last_caps: None,
             emitted: 0,
         }
@@ -502,7 +501,7 @@ impl<B: HardwareDecoder> HardwareDec<B> {
                 ..timing
             };
             let input = self.input_stamps.take(timing.pts_ns);
-            if !self.segment.presents(timing.pts_ns) {
+            if !input.segment_presents(timing.pts_ns) {
                 g2g_core::g2g_log!(
                     Target::category(B::LOG_CATEGORY),
                     "dropping frame pts {} outside the segment",
@@ -510,6 +509,7 @@ impl<B: HardwareDecoder> HardwareDec<B> {
                 );
                 continue;
             }
+            self.input_stamps.send_segments_before(&input, out).await?;
             let (width, height) = decoder.picture_extent(&picture);
             let caps = raw_caps(
                 self.stream.format,
@@ -720,6 +720,7 @@ impl<B: HardwareDecoder> AsyncElement for HardwareDec<B> {
                     let held = self.reorder.flush();
                     self.reorder.reset();
                     self.emit(held, out).await?;
+                    self.input_stamps.send_all_segments(out).await?;
                     out.push(PipelinePacket::Eos).await?;
                     Ok(())
                 }
@@ -729,16 +730,14 @@ impl<B: HardwareDecoder> AsyncElement for HardwareDec<B> {
                     }
                     self.reorder.reset();
                     self.unshown_unit = None;
-                    self.input_stamps = PendingInputStamps::default();
                     self.held_pictures.clear();
                     self.recovery = DecodeErrorRecovery::default();
                     self.last_caps = None;
-                    out.push(PipelinePacket::Flush).await?;
+                    self.input_stamps.flush(out).await?;
                     Ok(())
                 }
                 PipelinePacket::Segment(segment) => {
-                    self.segment = segment;
-                    out.push(PipelinePacket::Segment(segment)).await?;
+                    self.input_stamps.add_segment(segment, out).await?;
                     Ok(())
                 }
                 other => {

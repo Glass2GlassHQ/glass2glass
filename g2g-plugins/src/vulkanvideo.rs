@@ -27,7 +27,8 @@
 
 use ash::vk;
 
-use crate::inputstamp::{InputStamp, PendingInputStamps};
+use crate::decoderinputs::DecoderInputs;
+use crate::inputstamp::InputStamp;
 use g2g_core::frame::Frame;
 use g2g_core::g2g_error;
 use g2g_core::memory::{DomainSet, MemoryDomainKind, OwnedWgpuTexture, SystemSlice};
@@ -36,8 +37,7 @@ use g2g_core::runtime::block_on;
 use g2g_core::{
     AllocationParams, AsyncElement, Caps, CapsConstraint, CapsSet, ConfigureOutcome, Dim,
     ElementMetadata, FrameTiming, G2gError, MemoryDomain, OutputSink, PadTemplate, PadTemplates,
-    PipelinePacket, PropError, PropKind, PropValue, PropertySpec, Rate, RawVideoFormat, Segment,
-    VideoCodec,
+    PipelinePacket, PropError, PropKind, PropValue, PropertySpec, Rate, RawVideoFormat, VideoCodec,
 };
 
 /// Compiled SPIR-V for the YCbCr -> RGBA compute shader, shared with the Android
@@ -11342,7 +11342,6 @@ pub struct VulkanVideoDec {
     last_caps: Option<Caps>,
     framerate: Rate,
     emitted: u64,
-    segment: Segment,
     /// The resolved output memory domain: `System` (NV12 readback, the default)
     /// or `WgpuTexture` (zero-copy GPU-resident RGBA), settled by
     /// [`configure_allocation`](AsyncElement::configure_allocation) against the
@@ -11365,7 +11364,7 @@ pub struct VulkanVideoDec {
     pending_timings: alloc::collections::VecDeque<FrameTiming>,
     // the unit whose last picture was the first field of a frame
     first_field_unit: Option<FrameTiming>,
-    input_stamps: PendingInputStamps,
+    input_stamps: DecoderInputs,
     recovery: crate::decoderecovery::DecodeErrorRecovery,
     /// A mid-stream reconfig (`ensure_decoder` rebuilding for a new resolution)
     /// flushes the OUTGOING decoder's pipelined tail here before it drops, so those
@@ -11535,7 +11534,6 @@ impl VulkanVideoDec {
             last_caps: None,
             framerate: Rate::Any,
             emitted: 0,
-            segment: Segment::new(),
             // Default to system NV12 (works with any sink); a WgpuTexture-capable
             // consumer flips this via `configure_allocation` (the zero-copy path).
             out_domain: MemoryDomainKind::System,
@@ -11543,7 +11541,7 @@ impl VulkanVideoDec {
             emit_wgpu: false,
             pending_timings: alloc::collections::VecDeque::new(),
             first_field_unit: None,
-            input_stamps: PendingInputStamps::default(),
+            input_stamps: DecoderInputs::default(),
             recovery: crate::decoderecovery::DecodeErrorRecovery::default(),
             reconfig_tail: alloc::vec::Vec::new(),
             reorder_enabled: false,
@@ -11905,7 +11903,7 @@ impl VulkanVideoDec {
         out: &mut dyn OutputSink,
     ) -> Result<(), G2gError> {
         let input = self.input_stamps.take(src_timing.pts_ns);
-        if !self.segment.presents(src_timing.pts_ns) {
+        if !input.segment_presents(src_timing.pts_ns) {
             g2g_core::g2g_log!(
                 g2g_core::log::Target::category(g2g_core::AsyncElement::log_category(self)),
                 "dropping frame pts {} outside the segment",
@@ -11913,6 +11911,7 @@ impl VulkanVideoDec {
             );
             return Ok(());
         }
+        self.input_stamps.send_segments_before(&input, out).await?;
         let caps = Caps::RawVideo {
             format: two_plane_raw_format(f.bit_depth),
             width: Dim::Fixed(f.width),
@@ -12017,7 +12016,7 @@ impl VulkanVideoDec {
     ) -> Result<(), G2gError> {
         for (timing, tex) in textures {
             let input = self.input_stamps.take(timing.pts_ns);
-            if !self.segment.presents(timing.pts_ns) {
+            if !input.segment_presents(timing.pts_ns) {
                 g2g_core::g2g_log!(
                     g2g_core::log::Target::category(g2g_core::AsyncElement::log_category(self)),
                     "dropping frame pts {} outside the segment",
@@ -12025,6 +12024,7 @@ impl VulkanVideoDec {
                 );
                 continue;
             }
+            self.input_stamps.send_segments_before(&input, out).await?;
             let (w, h) = (tex.width(), tex.height());
             let two_plane_format = match tex.format() {
                 wgpu::TextureFormat::NV12 => Some(RawVideoFormat::Nv12),
@@ -12608,6 +12608,7 @@ impl AsyncElement for VulkanVideoDec {
                         let held = self.reorder_tex.flush();
                         self.reorder_tex.reset();
                         self.emit_textures(held, out).await?;
+                        self.input_stamps.send_all_segments(out).await?;
                         out.push(PipelinePacket::Eos).await?;
                         return Ok(());
                     }
@@ -12624,6 +12625,7 @@ impl AsyncElement for VulkanVideoDec {
                     } else {
                         self.emit_nv12_frames(tail, out).await?;
                     }
+                    self.input_stamps.send_all_segments(out).await?;
                     out.push(PipelinePacket::Eos).await?;
                     Ok(())
                 }
@@ -12638,18 +12640,16 @@ impl AsyncElement for VulkanVideoDec {
                     }
                     self.pending_timings.clear();
                     self.first_field_unit = None;
-                    self.input_stamps = PendingInputStamps::default();
                     self.pending_meta.clear();
                     self.reorder.reset();
                     self.reorder_tex.reset();
                     self.recovery = crate::decoderecovery::DecodeErrorRecovery::default();
                     self.last_caps = None;
-                    out.push(PipelinePacket::Flush).await?;
+                    self.input_stamps.flush(out).await?;
                     Ok(())
                 }
                 PipelinePacket::Segment(segment) => {
-                    self.segment = segment;
-                    out.push(PipelinePacket::Segment(segment)).await?;
+                    self.input_stamps.add_segment(segment, out).await?;
                     Ok(())
                 }
                 other => {

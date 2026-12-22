@@ -64,7 +64,7 @@ use g2g_core::{
     AsyncElement, Caps, CapsConstraint, CapsSet, ConfigureOutcome, Dim, FrameTiming, G2gError,
     HardwareError, Interlace, MemoryDomain, MemoryDomainKind, OutputSink, OwnedCvPixelBuffer,
     PadTemplate, PadTemplates, PipelinePacket, PropError, PropKind, PropValue, PropertySpec, Rate,
-    RawVideoFormat, Segment, VideoCodec,
+    RawVideoFormat, VideoCodec,
 };
 
 use crate::annexb::{
@@ -80,7 +80,8 @@ use core::pin::Pin;
 use crate::cvnv12::{
     pack_nv12_locked, CvBufferOwner, K_CV_PIXEL_FORMAT_420F, K_CV_PIXEL_FORMAT_420V,
 };
-use crate::inputstamp::{InputStamp, PendingInputStamps};
+use crate::decoderinputs::DecoderInputs;
+use crate::inputstamp::InputStamp;
 
 /// One decoded frame the output callback captured: packed to tight NV12 bytes
 /// (the default), or the decoder's retained `CVPixelBuffer` unread (`cv-output`
@@ -198,9 +199,8 @@ pub struct VtDecode {
     /// `CVPixelBuffer`s (`MemoryDomain::CvPixelBuffer`) instead of packing NV12
     /// bytes to system memory.
     cv_output: bool,
-    input_stamps: PendingInputStamps,
+    input_stamps: DecoderInputs,
     emitted: u64,
-    segment: Segment,
     // decoded frames waiting for output, which VideoToolbox returns in decode order
     held: Vec<DecodedFrame>,
     // how many decoded frames may present before an earlier-decoded one, read from the SPS
@@ -245,9 +245,8 @@ impl VtDecode {
             input_framerate: Rate::Any,
             input_pixel_aspect: g2g_core::PixelAspect::Any,
             cv_output: false,
-            input_stamps: PendingInputStamps::default(),
+            input_stamps: DecoderInputs::default(),
             emitted: 0,
-            segment: Segment::new(),
             held: Vec::new(),
             reorder_depth: 0,
         }
@@ -507,9 +506,8 @@ impl AsyncElement for VtDecode {
                         st.collector.error = None;
                     }
                     self.held.clear();
-                    self.input_stamps = PendingInputStamps::default();
                     self.last_caps = None;
-                    out.push(PipelinePacket::Flush).await?;
+                    self.input_stamps.flush(out).await?;
                 }
                 PipelinePacket::Eos => {
                     if let Some(st) = self.state.as_ref() {
@@ -523,10 +521,10 @@ impl AsyncElement for VtDecode {
                         let earliest = self.pop_earliest();
                         self.emit(&earliest, out).await?;
                     }
+                    self.input_stamps.send_all_segments(out).await?;
                 }
                 PipelinePacket::Segment(seg) => {
-                    self.segment = seg;
-                    out.push(PipelinePacket::Segment(seg)).await?;
+                    self.input_stamps.add_segment(seg, out).await?;
                 }
                 other => {
                     out.push(other).await?;
@@ -576,7 +574,7 @@ impl VtDecode {
             } => (*width, *height, *pts_ns),
         };
         let input = self.input_stamps.take(pts_ns);
-        if !self.segment.presents(pts_ns) {
+        if !input.segment_presents(pts_ns) {
             g2g_core::g2g_log!(
                 g2g_core::log::Target::category(g2g_core::AsyncElement::log_category(self)),
                 "dropping frame pts {} outside the segment",
@@ -584,6 +582,7 @@ impl VtDecode {
             );
             return Ok(());
         }
+        self.input_stamps.send_segments_before(&input, out).await?;
         // `Any` when the stream declared no rate, never a guess.
         let framerate = self.input_framerate.clone();
         // Both '420v' and '420f' are the NV12 byte layout, so the caps are the

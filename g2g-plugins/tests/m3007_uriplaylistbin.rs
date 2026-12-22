@@ -9,7 +9,6 @@ use std::task::{Context, Poll};
 
 use g2g_core::fanout::DynMultiOutputSource;
 use g2g_core::runtime::{parse_launch, run_graph, UriFanoutHead};
-use g2g_core::stream::StreamType;
 use g2g_core::{G2gError, MultiOutputSink, PipelineClock, PipelinePacket, PushOutcome, Segment};
 use g2g_plugins::registry::default_registry;
 use g2g_plugins::uriplaylist::uri_playlist_fanout;
@@ -37,10 +36,9 @@ fn file_uri(path: &Path) -> String {
 }
 
 struct RecordedPort {
-    stream_type: StreamType,
     // running time and presentation time of each frame
     frames: Vec<(i64, i64)>,
-    segments: Vec<Segment>,
+    segment: Segment,
     ends: usize,
 }
 
@@ -56,12 +54,12 @@ impl MultiOutputSink for RecordingPorts {
         let port = &mut self.0[port];
         match packet.take().expect("poll_push without a packet") {
             PipelinePacket::DataFrame(frame) => {
-                let segment = port.segments.last().copied().unwrap_or_default();
+                let segment = port.segment;
                 let pts = frame.timing.pts_ns as i64;
                 let running = pts - segment.start as i64 + segment.base as i64;
                 port.frames.push((running, pts));
             }
-            PipelinePacket::Segment(segment) => port.segments.push(segment),
+            PipelinePacket::Segment(segment) => port.segment = segment,
             PipelinePacket::Eos => port.ends += 1,
             _ => {}
         }
@@ -79,10 +77,9 @@ async fn play(uris: &[String], iterations: u32) -> (RecordingPorts, Result<u64, 
         fanout
             .ports
             .iter()
-            .map(|port| RecordedPort {
-                stream_type: port.stream_type,
+            .map(|_| RecordedPort {
                 frames: Vec::new(),
-                segments: Vec::new(),
+                segment: Segment::new(),
                 ends: 0,
             })
             .collect(),
@@ -120,16 +117,6 @@ async fn assert_second_pass_follows_the_first(name: &str) {
         assert_eq!(first_pass, single.frames, "{name}: the first pass moved");
         shifts.extend(zip_shifts(first_pass, second_pass, |frame| frame.0));
         shifts.extend(zip_shifts(first_pass, second_pass, |frame| frame.1));
-        // a decoder with reordered pictures checks the last of one item against the segment of the next
-        let first_picture = double.frames[0].1 as u64;
-        assert!(
-            double.stream_type != StreamType::Video
-                || double
-                    .segments
-                    .iter()
-                    .all(|segment| segment.start <= first_picture),
-            "{name}: a segment cuts off pictures of the item before it"
-        );
         assert_eq!(double.ends, 1, "{name}: one end of stream per pad");
     }
     assert!(

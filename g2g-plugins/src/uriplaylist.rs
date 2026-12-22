@@ -246,7 +246,6 @@ async fn feed(
 }
 
 struct PortTimeline {
-    stream_type: StreamType,
     caps: Option<Caps>,
     // the segment downstream has
     segment: Segment,
@@ -260,9 +259,8 @@ struct PortTimeline {
 }
 
 impl PortTimeline {
-    fn new(stream_type: StreamType) -> Self {
+    fn new() -> Self {
         Self {
-            stream_type,
             caps: None,
             segment: Segment::new(),
             frame_ends: FrameEnds::default(),
@@ -285,10 +283,7 @@ struct PlaylistTimeline {
 impl PlaylistTimeline {
     fn new(ports: &[UriFanoutPort]) -> Self {
         Self {
-            ports: ports
-                .iter()
-                .map(|port| PortTimeline::new(port.stream_type))
-                .collect(),
+            ports: ports.iter().map(|_| PortTimeline::new()).collect(),
             item_start_ns: None,
             end_ns: 0,
         }
@@ -323,14 +318,9 @@ impl PlaylistTimeline {
                 }
                 let shift_ns = timeline.shift_ns;
                 let start = segment.start.saturating_add_signed(shift_ns);
-                // video decoders drop the pictures they still hold when a segment starts after them
-                let reach_back = match timeline.stream_type {
-                    StreamType::Video => base.min(start),
-                    _ => 0,
-                };
                 Segment {
-                    base: base - reach_back,
-                    start: start - reach_back,
+                    base,
+                    start,
                     stop: segment
                         .stop
                         .map(|stop| stop.saturating_add_signed(shift_ns)),

@@ -5,6 +5,10 @@
 use g2g_core::frame::Frame;
 use g2g_core::meta::FrameMetaSet;
 
+#[cfg(any(
+    feature = "metadata",
+    all(target_os = "windows", feature = "mf-encode")
+))]
 use crate::ptsmap::PendingByPts;
 
 // what an output picture inherits from the access unit it decodes
@@ -30,9 +34,17 @@ impl InputStamp {
     }
 }
 
+#[cfg(any(
+    feature = "metadata",
+    all(target_os = "windows", feature = "mf-encode")
+))]
 #[derive(Debug, Default)]
 pub(crate) struct PendingInputStamps(PendingByPts<InputStamp>);
 
+#[cfg(any(
+    feature = "metadata",
+    all(target_os = "windows", feature = "mf-encode")
+))]
 impl PendingInputStamps {
     pub(crate) fn insert(&mut self, pts_ns: u64, stamp: InputStamp) {
         if stamp.arrival_ns == 0 && stamp.meta.is_empty() {

@@ -117,6 +117,28 @@ pub mod audioresample;
 // Radix-2 FFT shared by the FIR overlap-save path and `spectrum`.
 mod fft;
 // Front-read queue shared by the elements that cut fixed-size blocks from a stream.
+#[cfg(any(
+    all(
+        any(target_os = "linux", target_os = "macos", windows),
+        feature = "ffmpeg"
+    ),
+    all(any(target_os = "linux", windows), feature = "nvdec"),
+    all(
+        any(target_os = "linux", target_os = "windows"),
+        feature = "vulkan-video"
+    ),
+    feature = "dav1d",
+    feature = "rav1d",
+    feature = "dav2d",
+    all(target_os = "android", feature = "mediacodec"),
+    all(target_os = "macos", feature = "vtdecode"),
+    all(target_os = "windows", feature = "mf-decode"),
+    all(target_os = "windows", feature = "d3d12-decode"),
+    all(target_os = "linux", feature = "openh264"),
+    all(target_os = "linux", feature = "v4l2"),
+    all(target_arch = "wasm32", feature = "web-codecs"),
+))]
+mod decoderinputs;
 mod fifobuffer;
 // Input metadata a decoder or a re-framing parser carries to the unit it emits.
 #[cfg(any(
@@ -140,6 +162,7 @@ mod fifobuffer;
     all(target_os = "windows", feature = "d3d12-decode"),
     all(target_os = "linux", feature = "openh264"),
     all(target_os = "linux", feature = "v4l2"),
+    all(target_arch = "wasm32", feature = "web-codecs"),
 ))]
 mod inputstamp;
 // The pts-keyed map behind `inputstamp` and the encoders' arrival stamps.
@@ -171,6 +194,7 @@ mod inputstamp;
     all(target_os = "windows", feature = "d3d12-decode"),
     all(target_os = "linux", feature = "openh264"),
     all(target_os = "linux", feature = "v4l2"),
+    all(target_arch = "wasm32", feature = "web-codecs"),
 ))]
 mod ptsmap;
 // `audioreverse`: the audio half of reverse playback, the analog of `areverse`.

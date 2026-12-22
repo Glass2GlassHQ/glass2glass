@@ -52,8 +52,9 @@ use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
 };
 
+use crate::decoderinputs::DecoderInputs;
 use crate::heldpictures::HeldPictures;
-use crate::inputstamp::{InputStamp, PendingInputStamps};
+use crate::inputstamp::InputStamp;
 use crate::mfcommon::{
     enumerate_transforms, feed_sample, make_input_sample, mf_err, mf_ticks_to_ns, ns_to_mf_ticks,
     output_provides_samples, pack_u32_pair, process_output, read_sample_bytes, sample_time_ns,
@@ -65,7 +66,7 @@ use g2g_core::memory::SystemSlice;
 use g2g_core::{
     AsyncElement, Caps, CapsConstraint, CapsSet, ConfigureOutcome, Dim, FrameTiming, G2gError,
     HardwareError, Interlace, MemoryDomain, OutputSink, PadTemplate, PadTemplates, PipelinePacket,
-    PropError, PropKind, PropValue, PropertySpec, Rate, RawVideoFormat, Segment, VideoCodec,
+    PropError, PropKind, PropValue, PropertySpec, Rate, RawVideoFormat, VideoCodec,
 };
 
 /// Live MFT plus the negotiated output geometry. Recreated nowhere — the
@@ -137,12 +138,11 @@ pub struct MfDecode {
     /// declared `DerivedOutput` closure and the decode-time output
     /// geometry. See `ffmpegdec.rs` for the same field with full notes.
     input_caps: Option<Caps>,
-    input_stamps: PendingInputStamps,
+    input_stamps: DecoderInputs,
     // keyed by the pts media foundation gives back
     input_times: PendingByPts<u64>,
     held: HeldPictures,
     emitted: u64,
-    segment: Segment,
 }
 
 // SAFETY: `IMFTransform` is a COM interface and thus `!Send` by default. The
@@ -172,11 +172,10 @@ impl MfDecode {
             configured: false,
             last_caps: None,
             input_caps: None,
-            input_stamps: PendingInputStamps::default(),
+            input_stamps: DecoderInputs::default(),
             input_times: PendingByPts::default(),
             held: HeldPictures::default(),
             emitted: 0,
-            segment: Segment::new(),
         }
     }
 
@@ -391,6 +390,7 @@ impl AsyncElement for MfDecode {
                 return Err(G2gError::NotConfigured);
             }
             let mut decoded = Vec::new();
+            let ends_stream = matches!(packet, PipelinePacket::Eos);
             match packet {
                 PipelinePacket::DataFrame(frame) => {
                     let slice = frame
@@ -436,19 +436,17 @@ impl AsyncElement for MfDecode {
                                 .map_err(mf_err)?;
                         }
                     }
-                    self.input_stamps = PendingInputStamps::default();
                     self.input_times = PendingByPts::default();
                     self.held.clear();
                     self.last_caps = None;
-                    out.push(PipelinePacket::Flush).await?;
+                    self.input_stamps.flush(out).await?;
                     return Ok(());
                 }
                 PipelinePacket::Eos => {
                     self.drain_eos(&mut decoded)?;
                 }
                 PipelinePacket::Segment(seg) => {
-                    self.segment = seg;
-                    out.push(PipelinePacket::Segment(seg)).await?;
+                    self.input_stamps.add_segment(seg, out).await?;
                 }
                 other => {
                     out.push(other).await?;
@@ -473,7 +471,7 @@ impl AsyncElement for MfDecode {
                 let input = self.input_stamps.take(d.pts_ns);
                 self.held.output(d.pts_ns);
                 let pts_ns = self.input_times.take(d.pts_ns).unwrap_or(d.pts_ns);
-                if !self.segment.presents(pts_ns) {
+                if !input.segment_presents(pts_ns) {
                     g2g_core::g2g_log!(
                         g2g_core::log::Target::category(g2g_core::AsyncElement::log_category(self)),
                         "dropping frame pts {} outside the segment",
@@ -481,6 +479,7 @@ impl AsyncElement for MfDecode {
                     );
                     continue;
                 }
+                self.input_stamps.send_segments_before(&input, out).await?;
                 let new_caps = nv12_caps(
                     d.width,
                     d.height,
@@ -522,6 +521,9 @@ impl AsyncElement for MfDecode {
                 };
                 self.emitted += 1;
                 out.push(PipelinePacket::DataFrame(frame)).await?;
+            }
+            if ends_stream {
+                self.input_stamps.send_all_segments(out).await?;
             }
             Ok(())
         })

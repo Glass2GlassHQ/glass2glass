@@ -495,10 +495,9 @@ unless it says otherwise.
 - **Playlists:** in `uriplaylistbin`, items whose codecs differ, items with their
   audio in a separate source (HLS renditions, MPDs), `cache` / `cache-dir`, and
   `current-iteration` / `current-uri-index` while it plays.
-- **Segments:** a video decoder checks a picture it held across a mid-stream
-  segment against the newer segment and drops it. Pair each picture with the
-  segment its access unit arrived under, in every decoder that calls
-  `Segment::presents`.
+- **Segments:** `vtdecode` orders the pictures it holds by timestamp alone, so at
+  a segment that goes back in time the newer pictures leave first. Order them
+  the way `HeldPictures` does.
 - **Encoding profiles:** `opusenc` and `ffmpegaacenc` refuse a decoder's caps
   while the channel count is unknown, so `uritranscodebin` and `encodebin` need
   `channels=` on an Opus or AAC part after a decoder.

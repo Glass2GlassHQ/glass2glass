@@ -56,15 +56,16 @@ use g2g_core::memory::SystemSlice;
 use g2g_core::{
     AsyncElement, Caps, CapsConstraint, CapsSet, ConfigureOutcome, Dim, FrameTiming, G2gError,
     HardwareError, MemoryDomain, OutputSink, PadTemplate, PadTemplates, PipelinePacket, Rate,
-    RawVideoFormat, Segment, VideoCodec,
+    RawVideoFormat, VideoCodec,
 };
 // gpu-output property surface (mediacodec-wgpu only; the underlying field is gated).
 #[cfg(feature = "mediacodec-wgpu")]
 use g2g_core::{PropError, PropKind, PropValue, PropertySpec};
 
 use crate::annexb::{h264_parameter_sets, h265_parameter_sets};
+use crate::decoderinputs::DecoderInputs;
 use crate::heldpictures::HeldPictures;
-use crate::inputstamp::{InputStamp, PendingInputStamps};
+use crate::inputstamp::InputStamp;
 use crate::mediacodec_common::{queue_input, BUFFER_FLAG_END_OF_STREAM, MAX_OUTPUT_POLLS};
 
 use alloc::boxed::Box;
@@ -139,10 +140,9 @@ pub struct MediaCodecDec {
     state: Option<CodecState>,
     last_caps: Option<Caps>,
     input_caps: Option<Caps>,
-    input_stamps: PendingInputStamps,
+    input_stamps: DecoderInputs,
     held: HeldPictures,
     emitted: u64,
-    segment: Segment,
     /// Probe hook: an owned reference to the first decoded frame's backing
     /// `AHardwareBuffer`, captured so the GPU-interop bridge can query its Vulkan
     /// format / import it without re-driving the decode. Acquired (refcount bump)
@@ -198,10 +198,9 @@ impl MediaCodecDec {
             state: None,
             last_caps: None,
             input_caps: None,
-            input_stamps: PendingInputStamps::default(),
+            input_stamps: DecoderInputs::default(),
             held: HeldPictures::default(),
             emitted: 0,
-            segment: Segment::new(),
             #[cfg(feature = "mediacodec-wgpu")]
             captured_ahb: None,
             #[cfg(feature = "mediacodec-wgpu")]
@@ -639,6 +638,7 @@ impl AsyncElement for MediaCodecDec {
                 return Err(G2gError::NotConfigured);
             }
             let mut decoded = Vec::new();
+            let ends_stream = matches!(packet, PipelinePacket::Eos);
             match packet {
                 PipelinePacket::DataFrame(frame) => {
                     let slice = frame
@@ -677,10 +677,9 @@ impl AsyncElement for MediaCodecDec {
                     if let Some(st) = self.state.as_ref() {
                         let _ = st.codec.flush();
                     }
-                    self.input_stamps = PendingInputStamps::default();
                     self.held.clear();
                     self.last_caps = None;
-                    out.push(PipelinePacket::Flush).await?;
+                    self.input_stamps.flush(out).await?;
                     return Ok(());
                 }
                 PipelinePacket::Eos => {
@@ -691,8 +690,7 @@ impl AsyncElement for MediaCodecDec {
                     }
                 }
                 PipelinePacket::Segment(seg) => {
-                    self.segment = seg;
-                    out.push(PipelinePacket::Segment(seg)).await?;
+                    self.input_stamps.add_segment(seg, out).await?;
                     return Ok(());
                 }
                 other => {
@@ -733,7 +731,7 @@ impl AsyncElement for MediaCodecDec {
                 };
                 let pts_ns = self.held.take_earliest().unwrap_or(FrameTiming::PTS_NONE);
                 let input = self.input_stamps.take(pts_ns);
-                if !self.segment.presents(pts_ns) {
+                if !input.segment_presents(pts_ns) {
                     g2g_core::g2g_log!(
                         g2g_core::log::Target::category(g2g_core::AsyncElement::log_category(self)),
                         "dropping frame pts {} outside the segment",
@@ -741,6 +739,7 @@ impl AsyncElement for MediaCodecDec {
                     );
                     continue;
                 }
+                self.input_stamps.send_segments_before(&input, out).await?;
                 if self.last_caps.as_ref() != Some(&new_caps) {
                     out.push(PipelinePacket::CapsChanged(new_caps.clone()))
                         .await?;
@@ -761,6 +760,9 @@ impl AsyncElement for MediaCodecDec {
                 };
                 self.emitted += 1;
                 out.push(PipelinePacket::DataFrame(frame)).await?;
+            }
+            if ends_stream {
+                self.input_stamps.send_all_segments(out).await?;
             }
             Ok(())
         })

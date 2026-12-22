@@ -995,7 +995,7 @@ read on the Unix clock. The shared receive loop reads the extension off each
 packet and attaches a `WallClockMeta` to the access unit with the same RTP
 timestamp. `ffmpegdec`, `nvdec`, `vulkanvideodec`, the AV1
 decoders and the platform decoders key each input's metadata and arrival time
-by PTS in `PendingInputStamps` and put them on the picture that PTS decodes
+by PTS in `DecoderInputs` and put them on the picture that PTS decodes
 to, so the capture time survives a software or hardware decode.
 
 The graph runner's sink arm reports on every frame that carries a

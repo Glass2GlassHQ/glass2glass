@@ -62,7 +62,8 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use crate::annexb::LatestParameterSets;
-use crate::inputstamp::{InputStamp, PendingInputStamps};
+use crate::decoderinputs::DecoderInputs;
+use crate::inputstamp::InputStamp;
 use crate::vp9parse::{frame_header, superframe_frames, Vp9FrameKind};
 use g2g_core::g2g_error;
 use g2g_core::log::{short_type_name, Target};
@@ -70,8 +71,7 @@ use g2g_core::memory::{CudaKeepAlive, DomainSet, GpuDevice, MemoryDomainKind, Ow
 use g2g_core::{
     AllocationParams, AsyncElement, Caps, CapsConstraint, CapsSet, ConfigureOutcome, Dim,
     ElementMetadata, G2gError, HardwareError, MemoryDomain, OutputSink, PadTemplate, PadTemplates,
-    PipelinePacket, PropError, PropKind, PropValue, PropertySpec, Rate, RawVideoFormat, Segment,
-    VideoCodec,
+    PipelinePacket, PropError, PropKind, PropValue, PropertySpec, Rate, RawVideoFormat, VideoCodec,
 };
 
 /// Number of decode surfaces the parser cycles through. Also the cap on the
@@ -111,9 +111,8 @@ pub struct NvDec {
     /// Callback shuttle on the heap so its address is stable as the runner moves
     /// the element; the parser holds a raw pointer to it as user-data.
     state: Box<DecoderState>,
-    input_stamps: PendingInputStamps,
+    input_stamps: DecoderInputs,
     emitted: u64,
-    segment: Segment,
     // the last access unit ended with an H.265 end of sequence NAL unit
     after_end_of_sequence: bool,
     vp9_outputs: PacketOutputs<ReadyFrame>,
@@ -394,9 +393,8 @@ impl NvDec {
                 error: None,
                 decoder_caps: Vec::new(),
             }),
-            input_stamps: PendingInputStamps::default(),
+            input_stamps: DecoderInputs::default(),
             emitted: 0,
-            segment: Segment::new(),
             after_end_of_sequence: false,
             vp9_outputs: PacketOutputs::default(),
             vp9_coded_size: None,
@@ -856,7 +854,7 @@ impl NvDec {
         }
         for f in frames {
             let input = self.input_stamps.take(f.pts_ns);
-            if !self.segment.presents(f.pts_ns) {
+            if !input.segment_presents(f.pts_ns) {
                 g2g_core::g2g_log!(
                     g2g_core::log::Target::category(g2g_core::AsyncElement::log_category(self)),
                     "dropping frame pts {} outside the segment",
@@ -864,6 +862,7 @@ impl NvDec {
                 );
                 continue;
             }
+            self.input_stamps.send_segments_before(&input, out).await?;
             // Announce the frame's own format / geometry, so a mid-stream
             // resolution or bit-depth change re-announces before its first frame.
             let caps = self.frame_caps(f.format, f.buffer.width, f.buffer.height);
@@ -1875,6 +1874,7 @@ impl AsyncElement for NvDec {
                         frames = self.vp9_ordered(frames)?;
                     }
                     self.emit(frames, out).await?;
+                    self.input_stamps.send_all_segments(out).await?;
                 }
                 // The decoder announces its own raw caps from the decoded frames.
                 PipelinePacket::CapsChanged(caps @ Caps::CompressedVideo { .. }) => {
@@ -1882,8 +1882,7 @@ impl AsyncElement for NvDec {
                 }
                 PipelinePacket::CapsChanged(_) => {}
                 PipelinePacket::Segment(segment) => {
-                    self.segment = segment;
-                    out.push(PipelinePacket::Segment(segment)).await?;
+                    self.input_stamps.add_segment(segment, out).await?;
                 }
                 PipelinePacket::Flush => {
                     // an end-of-stream packet resets NVDEC's parser, references and display queue included
@@ -1892,11 +1891,10 @@ impl AsyncElement for NvDec {
                     self.vp9_outputs = PacketOutputs::default();
                     self.vp9_coded_size = None;
                     self.vp9_awaiting_keyframe = false;
-                    self.input_stamps = PendingInputStamps::default();
                     self.after_end_of_sequence = false;
                     self.last_caps = None;
                     self.resend_parameter_sets = true;
-                    out.push(PipelinePacket::Flush).await?;
+                    self.input_stamps.flush(out).await?;
                 }
                 other => {
                     out.push(other).await?;
