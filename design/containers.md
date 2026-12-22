@@ -2455,6 +2455,15 @@ and the protected ranges are AES-128-CBC decrypted with the IV reset per
 subsample and chaining over the encrypted blocks only, using the same shared key
 handle `HlsSrc` fills.
 
+An fMP4 init segment says that its track is encrypted, so a demuxer without the key
+refuses it, and `HlsSrc` forwards what it has no key for: segments whose only keys
+have a DRM `KEYFORMAT`, an identity key whose URI is a `data:` URI (Shaka Packager
+puts the key id there), or a key URI that fails. The key store then has no key from
+that segment's first byte on, so the key of an earlier segment never decrypts it.
+The stream plays with `decryption-key` or `decryption-keys` on the demuxer or bin. A
+playlist that says `SAMPLE-AES` over an init segment with no encrypted track fails
+(`m2859_hls_fmp4_content_keys`).
+
 The sibling schemes decrypt through the same machinery: `cenc` (whole-range
 AES-CTR), `cbc1`, and `cens` (pattern AES-CTR, one IV per sample with the counter
 advancing only over encrypted blocks, the pattern restarting per protected

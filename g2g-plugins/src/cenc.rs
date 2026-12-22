@@ -129,7 +129,7 @@ impl SampleCrypt {
 pub struct CencKeyStore {
     current: Option<ContentKey>,
     /// `(first stream byte offset the key governs, key)`, in ascending order.
-    timeline: Vec<(u64, ContentKey)>,
+    timeline: Vec<(u64, Option<ContentKey>)>,
     by_kid: Vec<([u8; 16], [u8; 16])>,
 }
 
@@ -181,6 +181,17 @@ impl CencKeyStore {
     /// the first byte of the segment it decrypts, in the byte stream the source
     /// emits). Also becomes the current key.
     pub fn publish_at(&mut self, offset: u64, key: ContentKey) {
+        self.set_timeline_from(offset, Some(key));
+        self.current = Some(key);
+    }
+
+    // the stream from byte `offset` on is under a key the publisher has no way to fetch
+    #[cfg(feature = "hls")]
+    pub(crate) fn publish_missing_at(&mut self, offset: u64) {
+        self.set_timeline_from(offset, None);
+    }
+
+    fn set_timeline_from(&mut self, offset: u64, key: Option<ContentKey>) {
         // Re-publishing the same boundary (a re-emitted init on an ABR switch)
         // replaces rather than stacks.
         match self.timeline.last_mut() {
@@ -190,12 +201,15 @@ impl CencKeyStore {
         if self.timeline.len() > MAX_TIMELINE {
             self.timeline.remove(0);
         }
-        self.current = Some(key);
     }
 
     /// The key governing stream byte `offset`: the last entry published at or
     /// before it.
     pub fn key_at(&self, offset: u64) -> Option<ContentKey> {
+        self.timeline_entry(offset).flatten()
+    }
+
+    fn timeline_entry(&self, offset: u64) -> Option<Option<ContentKey>> {
         self.timeline
             .iter()
             .rev()
@@ -234,8 +248,8 @@ impl CencKeyStore {
         if let Some((_, key)) = self.by_kid.iter().find(|(k, _)| k == kid) {
             return Some(*key);
         }
-        self.key_at(offset)
-            .or(self.current)
+        self.timeline_entry(offset)
+            .unwrap_or(self.current)
             .map(|k: ContentKey| k.key)
     }
 }
@@ -2020,5 +2034,26 @@ mod tests {
         );
         assert!(ranges(&[100, 900], &[1, 1]).is_err());
         assert!(ranges(&[100, 900], &[2, 1, 1]).is_err());
+    }
+}
+
+#[cfg(all(test, feature = "hls"))]
+mod key_store_tests {
+    use super::*;
+
+    #[test]
+    fn a_stretch_without_its_key_does_not_fall_back_to_the_key_before_it() {
+        const KID: [u8; 16] = [7; 16];
+        let key = |byte: u8| ContentKey {
+            key: [byte; 16],
+            iv: [0; 16],
+        };
+        let mut store = CencKeyStore::default();
+        store.publish_at(0, key(1));
+        store.publish_missing_at(100);
+        store.publish_at(200, key(2));
+        assert_eq!(store.resolve(&KID, 99), Some([1; 16]));
+        assert_eq!(store.resolve(&KID, 150), None);
+        assert_eq!(store.resolve(&KID, 200), Some([2; 16]));
     }
 }

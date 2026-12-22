@@ -23,9 +23,11 @@
 //! whole-segment) the fetched key/IV is published to a shared key store
 //! ([`with_sample_aes_key_handle`](HlsSrc::with_sample_aes_key_handle)) for a
 //! downstream [`SampleAesDecrypt`](crate::sampleaesdecrypt) (TS) or fMP4 demuxer
-//! (CENC), and the bytes are forwarded undecrypted; without a handle a
-//! SAMPLE-AES playlist is rejected. The init segment (`#EXT-X-MAP`) is assumed
-//! unencrypted.
+//! (CENC), and the bytes are forwarded undecrypted. `parse_launch` shares that
+//! store by itself. Without one, or when every key is for a DRM system, an fMP4
+//! segment is forwarded for a demuxer that has its own key, since the init
+//! segment says it is encrypted, and an MPEG-TS playlist is rejected. The init
+//! segment (`#EXT-X-MAP`) is assumed unencrypted.
 //!
 //! A key is published against the byte offset at which its segment enters the
 //! emitted stream, not when it is fetched, so a mid-playlist key rotation (a new
@@ -64,7 +66,8 @@ use alloc::vec::Vec;
 use g2g_core::log::LogSource;
 use g2g_core::query::LatencyReport;
 use g2g_core::runtime::{
-    eos_then_wait_for_seek, flushing_only, SeekController, SeekFormat, SeekRefusal, SourceLoop,
+    eos_then_wait_for_seek, flushing_only, ContentKeyStore, SeekController, SeekFormat,
+    SeekRefusal, SourceLoop,
 };
 use g2g_core::{
     g2g_debug, g2g_error, g2g_warn, AudioFormat, BusHandle, ByteStreamEncoding, Caps,
@@ -86,7 +89,7 @@ use crate::hls::{
 };
 use crate::httperror::http_err;
 use crate::httpsrc::{cookie_jar, validate_cookies, COOKIES_PROPERTY};
-use crate::sampleaesdecrypt::{SampleAesKey, SampleAesKeyHandle};
+use crate::sampleaesdecrypt::{new_key_handle, SampleAesKey, SampleAesKeyHandle};
 
 /// One decodable stream a master playlist's variant exposes, the unit the
 /// `playbin uri=hls://...` fan-out builds a branch from. The HLS analog of
@@ -283,7 +286,7 @@ pub struct HlsSrc {
     probed: Option<(MediaPlaylist, String)>,
     /// SAMPLE-AES key sink: when set, a `METHOD=SAMPLE-AES` segment publishes its
     /// fetched key/IV here (for a downstream `SampleAesDecrypt`) and the bytes are
-    /// forwarded undecrypted. Without it a SAMPLE-AES playlist is rejected.
+    /// forwarded undecrypted. Without it a SAMPLE-AES MPEG-TS playlist is rejected.
     sample_aes_key: Option<SampleAesKeyHandle>,
     /// Optional time-seek channel. Unlike `FileSrc` (BYTES format), an
     /// adaptive source resolves a TIME seek to the media segment containing the
@@ -642,6 +645,13 @@ pub(crate) async fn media_bytes(
     }
 }
 
+// Shaka Packager puts the key id, not the key, in the data URI of an identity key
+fn is_data_uri(uri: &str) -> bool {
+    const DATA_SCHEME: &str = "data:";
+    uri.get(..DATA_SCHEME.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(DATA_SCHEME))
+}
+
 fn is_client_error(status: u16) -> bool {
     reqwest::StatusCode::from_u16(status).is_ok_and(|code| code.is_client_error())
 }
@@ -857,12 +867,20 @@ fn admit_seek(
     live_window(media, window_start_ns, ll)?.admit(seek)
 }
 
+// what the bytes of a payload do to the sample-encryption key in force
+#[derive(Debug)]
+enum SampleKeyChange {
+    None,
+    To(SampleAesKey),
+    // encrypted under a key HlsSrc has no way to fetch
+    Missing,
+}
+
 // a fetched payload in the prebuffer window, with what goes out ahead of it
 #[derive(Debug)]
 struct QueuedMedia {
     bytes: Vec<u8>,
-    // the sample-encryption key, `None` for an init segment or a clear one
-    key: Option<SampleAesKey>,
+    key: SampleKeyChange,
     segment: Option<Segment>,
 }
 
@@ -1067,6 +1085,14 @@ impl SourceLoop for HlsSrc {
         self.seek = Some(controller);
     }
 
+    fn share_content_keys(&mut self) -> Option<ContentKeyStore> {
+        Some(
+            self.sample_aes_key
+                .get_or_insert_with(new_key_handle)
+                .clone(),
+        )
+    }
+
     fn run<'a>(&'a mut self, out: &'a mut dyn OutputSink) -> Self::RunFuture<'a> {
         Box::pin(async move {
             if !self.configured {
@@ -1139,6 +1165,7 @@ impl SourceLoop for HlsSrc {
             // fMP4 (`wvtt`) subtitle rendition needs its `moov` to de-frame the
             // cues out of the fragments that follow.
             let mut init_tracks: Option<Vec<TrackHeader>> = None;
+            let mut init_is_protected = false;
             let mut segment_timestamps = if text_mode {
                 SegmentTimestamps::Text
             } else if media.first_init_segment().is_some() {
@@ -1210,8 +1237,11 @@ impl SourceLoop for HlsSrc {
                             idx = media.segments.len();
                             continue;
                         };
+                        let tracks = crate::fmp4::parse_all_tracks(&bytes).ok();
+                        init_is_protected =
+                            tracks.iter().flatten().any(|track| track.cenc.is_some());
                         if text_mode {
-                            init_tracks = crate::fmp4::parse_all_tracks(&bytes).ok();
+                            init_tracks = tracks;
                         } else if !bytes.is_empty() {
                             segment_timestamps = crate::fmp4::parse_header(&bytes).map_or(
                                 SegmentTimestamps::Fmp4WithoutVideo,
@@ -1220,7 +1250,7 @@ impl SourceLoop for HlsSrc {
                             window.admit(
                                 QueuedMedia {
                                     bytes,
-                                    key: None,
+                                    key: SampleKeyChange::None,
                                     segment: None,
                                 },
                                 0,
@@ -1317,7 +1347,7 @@ impl SourceLoop for HlsSrc {
                                     window.admit(
                                         QueuedMedia {
                                             bytes,
-                                            key: None,
+                                            key: SampleKeyChange::None,
                                             segment: segment_ahead,
                                         },
                                         u64::from(part.duration_ms).saturating_mul(1_000_000),
@@ -1393,47 +1423,101 @@ impl SourceLoop for HlsSrc {
                             // The sample-encryption key travels with its segment
                             // through the window, so it is published when those
                             // bytes are emitted, not now: fetching runs ahead.
-                            let mut sample_key = None;
-                            // DRM KEYFORMATs (Widevine, PlayReady, FairPlay) need that system's license server
-                            let identity_key =
-                                segment.keys.iter().find(|key| key.key_format.is_none());
-                            if identity_key.is_none() && !segment.keys.is_empty() {
+                            let mut sample_key = SampleKeyChange::None;
+                            let sample_encrypted = segment
+                                .keys
+                                .iter()
+                                .any(|key| key.method != KeyMethod::Aes128);
+                            // an fMP4 init segment names its encryption, so a demuxer without the key refuses the samples
+                            let demuxer_refuses_without_key =
+                                sample_encrypted && init_is_protected && !text_mode;
+                            let marked_clear_in_fmp4 =
+                                sample_encrypted && segment.map.is_some() && !init_is_protected;
+                            if marked_clear_in_fmp4 {
                                 g2g_error!(
                                     self,
-                                    "segment {seg_seq} has only DRM KEYFORMAT keys, HlsSrc fetches identity keys only"
+                                    "segment {seg_seq} is encrypted, and its EXT-X-MAP init segment has no encrypted track"
                                 );
                                 return Err(G2gError::CapsMismatch);
                             }
+                            // DRM KEYFORMATs (Widevine, PlayReady, FairPlay) need that system's license server
+                            let identity_key = segment
+                                .keys
+                                .iter()
+                                .find(|key| key.key_format.is_none() && !is_data_uri(&key.uri));
                             let bytes = match identity_key {
-                                None => bytes,
+                                None if segment.keys.is_empty() => bytes,
+                                None if demuxer_refuses_without_key => {
+                                    g2g_debug!(
+                                        self,
+                                        "segment {seg_seq} has no key HlsSrc can fetch, its demuxer needs one"
+                                    );
+                                    sample_key = SampleKeyChange::Missing;
+                                    bytes
+                                }
+                                None => {
+                                    g2g_error!(
+                                        self,
+                                        "segment {seg_seq} has only DRM KEYFORMAT keys, HlsSrc fetches identity keys only"
+                                    );
+                                    return Err(G2gError::CapsMismatch);
+                                }
                                 Some(key) => {
                                     let key_url = resolve_url(&media_url, &key.uri);
-                                    let key_bytes = fetch_key(&client, &mut keys, &key_url).await?;
                                     let iv = key.iv.unwrap_or_else(|| iv_from_sequence(seg_seq));
-                                    match key.method {
+                                    match (key.method, &self.sample_aes_key) {
                                         // Whole-segment: decrypt before the demuxer.
-                                        KeyMethod::Aes128 => {
+                                        (KeyMethod::Aes128, _) => {
+                                            let key_bytes =
+                                                fetch_key(&client, &mut keys, &key_url).await?;
                                             decrypt_aes128_cbc(&key_bytes, &iv, bytes)?
                                         }
                                         // Per-sample: hand the key to the decryptor
                                         // (TS) / demuxer (fMP4) and forward as-is.
-                                        KeyMethod::SampleAes | KeyMethod::SampleAesCtr => {
-                                            let handle = self
-                                                .sample_aes_key
-                                                .as_ref()
-                                                .ok_or(G2gError::CapsMismatch)?;
-                                            // A KEYID binds the key to the CENC key
-                                            // identifier the segments name, which is
-                                            // position-independent, so register it
-                                            // as soon as it is known.
-                                            if let Some(kid) = key.key_id {
-                                                handle
-                                                    .lock()
-                                                    .expect("key handle poisoned")
-                                                    .insert_kid(kid, key_bytes);
+                                        (
+                                            KeyMethod::SampleAes | KeyMethod::SampleAesCtr,
+                                            Some(handle),
+                                        ) => {
+                                            match fetch_key(&client, &mut keys, &key_url).await {
+                                                Ok(key_bytes) => {
+                                                    // A KEYID binds the key to the CENC key
+                                                    // identifier the segments name, which is
+                                                    // position-independent, so register it
+                                                    // as soon as it is known.
+                                                    if let Some(kid) = key.key_id {
+                                                        handle
+                                                            .lock()
+                                                            .expect("key handle poisoned")
+                                                            .insert_kid(kid, key_bytes);
+                                                    }
+                                                    sample_key =
+                                                        SampleKeyChange::To(SampleAesKey {
+                                                            key: key_bytes,
+                                                            iv,
+                                                        });
+                                                }
+                                                Err(error) if demuxer_refuses_without_key => {
+                                                    g2g_warn!(
+                                                        self,
+                                                        "the key of segment {seg_seq} failed with {error:?}, its demuxer needs one"
+                                                    );
+                                                    sample_key = SampleKeyChange::Missing;
+                                                }
+                                                Err(error) => return Err(error),
                                             }
-                                            sample_key = Some(SampleAesKey { key: key_bytes, iv });
                                             bytes
+                                        }
+                                        (KeyMethod::SampleAes | KeyMethod::SampleAesCtr, None)
+                                            if demuxer_refuses_without_key =>
+                                        {
+                                            bytes
+                                        }
+                                        (KeyMethod::SampleAes | KeyMethod::SampleAesCtr, None) => {
+                                            g2g_error!(
+                                                self,
+                                                "segment {seg_seq} is SAMPLE-AES encrypted, and an element after HlsSrc decrypts nothing"
+                                            );
+                                            return Err(G2gError::CapsMismatch);
                                         }
                                     }
                                 }
@@ -1526,12 +1610,12 @@ impl SourceLoop for HlsSrc {
                         // Publish this segment's key against the offset its bytes
                         // start at, so a downstream demuxer decrypts each fragment
                         // with the key its own segment carried.
-                        if let Some(key) = key {
-                            if let Some(handle) = &self.sample_aes_key {
-                                handle
-                                    .lock()
-                                    .expect("key handle poisoned")
-                                    .publish_at(emitted_bytes, key);
+                        if let Some(handle) = &self.sample_aes_key {
+                            let mut store = handle.lock().expect("key handle poisoned");
+                            match key {
+                                SampleKeyChange::None => {}
+                                SampleKeyChange::To(key) => store.publish_at(emitted_bytes, key),
+                                SampleKeyChange::Missing => store.publish_missing_at(emitted_bytes),
                             }
                         }
                         emitted_bytes = emitted_bytes.saturating_add(bytes.len() as u64);

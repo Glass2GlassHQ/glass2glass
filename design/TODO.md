@@ -272,9 +272,6 @@ libraries installed.
 - `g2g-discover --mpd`: a `ContentProtection` for `SAMPLE-AES` and
   `SAMPLE-AES-CTR` fMP4 playlists, and a trick mode AdaptationSet for
   `EXT-X-I-FRAME-STREAM-INF`.
-- An encrypted HLS fMP4 stream plays from a launch line: `hlssrc` refuses
-  `SAMPLE-AES` without a key store wired in code and refuses DRM-only
-  `KEYFORMAT`s, so `fmp4demux decryption-keys` never sees the segments.
 - `mp4mux key-usage-rules`: rules that filter on frame rate or HDR, and rules
   with several filters.
 - `mp4mux key-server-aws-region`: credentials from an AWS profile or an instance
