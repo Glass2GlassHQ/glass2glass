@@ -538,6 +538,12 @@ impl TrackHeader {
         }
     }
 
+    // what the edit list adds to a media time to present it
+    #[cfg(feature = "hls")]
+    pub(crate) fn edit_shift_ns(&self) -> i128 {
+        i128::from(self.delay_ns) - i128::from(ticks_to_ns(self.media_start, self.timescale))
+    }
+
     // gst's qtdemux moves a track's segment by the shift its samples take, so A/V stay in sync
     pub(crate) fn follow_composition_shift(&mut self, shift: u64) {
         let added = shift as i64 - self.composition_shift as i64;

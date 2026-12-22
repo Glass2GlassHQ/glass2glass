@@ -228,6 +228,8 @@ pub struct ResolvedSegment {
     /// the template's `@presentationTimeOffset`, so a Period always starts at 0
     /// however its media timeline is numbered.
     pub time: u64,
+    // how much of the segment comes ahead of the Period start, which a player does not present
+    pub ahead_of_period: u64,
     pub duration: u64,
 }
 
@@ -796,6 +798,7 @@ impl SegmentList {
             url: entry.media.clone(),
             byte_range: entry.media_range,
             time: segment.time.saturating_sub(self.presentation_time_offset),
+            ahead_of_period: self.presentation_time_offset.saturating_sub(segment.time),
             duration: segment.duration,
         })
     }
@@ -832,6 +835,7 @@ impl Sidx {
                         length: e.size,
                     }),
                     time,
+                    ahead_of_period: 0,
                     duration: e.duration,
                 });
             }
@@ -890,6 +894,7 @@ impl Representation {
                     url: t.media_url(&self.id, s),
                     byte_range: None,
                     time: t.presentation_time(s.time),
+                    ahead_of_period: t.presentation_time_offset.saturating_sub(s.time),
                     duration: s.duration,
                 })
                 .collect(),
@@ -934,6 +939,7 @@ impl Representation {
                         url: t.media_url(&self.id, s),
                         byte_range: None,
                         time: t.presentation_time(s.time),
+                        ahead_of_period: t.presentation_time_offset.saturating_sub(s.time),
                         duration: s.duration,
                     })
                     .collect(),
@@ -2697,6 +2703,7 @@ mod tests {
                     length: 200
                 }),
                 time: 0,
+                ahead_of_period: 0,
                 duration: 1000,
             }
         );

@@ -1129,6 +1129,10 @@ impl SourceLoop for DashSrc {
                                 // is empty here whenever it is disabled, so pushing
                                 // from inside the fetch keeps emission ordered.
                                 let period_time_ns = to_ns(seg.time, timescale);
+                                // the media at `period_time_ns`, past any the Period leaves out
+                                let ahead_of_period_ns = to_ns(seg.ahead_of_period, timescale);
+                                let past_period_start =
+                                    |pts_ns: u64| pts_ns.saturating_add(ahead_of_period_ns);
                                 let presentation_start_ns =
                                     period_start_ns.saturating_add(period_time_ns);
                                 let place = SegmentPlace {
@@ -1179,7 +1183,7 @@ impl SourceLoop for DashSrc {
                                             &*self,
                                             presentation_start_ns,
                                             core::mem::take(&mut boundary_pending),
-                                            || earliest_pts_ns,
+                                            || earliest_pts_ns.map(past_period_start),
                                         );
                                         let media = FetchedMedia {
                                             segment_ahead,
@@ -1229,13 +1233,15 @@ impl SourceLoop for DashSrc {
                                                         presentation_start_ns,
                                                         core::mem::take(&mut boundary_pending),
                                                         || {
-                                                            if mpeg_ts {
-                                                                return crate::tsdemux::earliest_pts_ns(&bytes);
-                                                            }
-                                                            match &init_header {
-                                                                Some(header) => crate::fmp4::earliest_fragment_pts_ns(&bytes, header),
-                                                                None => earliest_media_ns(&bytes, &init_timeline?),
-                                                            }
+                                                            let earliest_pts_ns = if mpeg_ts {
+                                                                crate::tsdemux::earliest_pts_ns(&bytes)
+                                                            } else {
+                                                                match &init_header {
+                                                                    Some(header) => crate::fmp4::earliest_fragment_pts_ns(&bytes, header),
+                                                                    None => earliest_media_ns(&bytes, &init_timeline?),
+                                                                }
+                                                            };
+                                                            earliest_pts_ns.map(past_period_start)
                                                         },
                                                     );
                                                     let media = FetchedMedia {

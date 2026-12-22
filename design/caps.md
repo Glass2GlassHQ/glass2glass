@@ -1236,7 +1236,10 @@ as before.
   can time their first segments alike while the media timestamps differ, so the two
   sources share a `SharedPlaylistClock`: the media time less the playlist time of each
   discontinuity, set from the earlier track's first segment for a complete playlist and
-  by the first source there otherwise. After a seek, the target is at running time 0 in
+  by the first source there otherwise. The offset counts the track's edit list, which the
+  demuxer leaves out of its timestamps. `dashsrc` moves a segment that starts ahead of its
+  Period by `ahead_of_period`, so the media before the Period is decoded and not
+  presented. After a seek, the target is at running time 0 in
   every source of the presentation, wherever its segment starts.
   It declines to a single-stream `hls_handler` for a media-only / fMP4 / single-
   stream variant or a probe failure. The master probe is network-coupled

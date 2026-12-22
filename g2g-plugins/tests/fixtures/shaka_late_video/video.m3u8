@@ -1,0 +1,9 @@
+#EXTM3U
+#EXT-X-VERSION:6
+## Generated with https://github.com/shaka-project/shaka-packager version v3.9.3-0a8ba4f-release
+#EXT-X-TARGETDURATION:1
+#EXT-X-PLAYLIST-TYPE:VOD
+#EXT-X-MAP:URI="video_init.mp4"
+#EXTINF:1.000,
+video_1.m4s
+#EXT-X-ENDLIST

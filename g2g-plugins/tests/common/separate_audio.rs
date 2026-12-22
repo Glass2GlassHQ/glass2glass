@@ -31,9 +31,15 @@ const CLOCK_SINK: &str = "firstframeclock";
 // one tick of the 90 kHz clock MPEG-TS counts time in
 const TOLERANCE_NS: u64 = 11_112;
 
-static FIRST_RUNNING_TIMES: Mutex<BTreeMap<&str, u64>> = Mutex::new(BTreeMap::new());
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct FirstFrame {
+    pub(crate) running_ns: u64,
+    pub(crate) pts_ns: u64,
+}
 
-// records the running time of the first video or audio frame
+static FIRST_FRAMES: Mutex<BTreeMap<&str, FirstFrame>> = Mutex::new(BTreeMap::new());
+
+// records the first video or audio frame inside its segment
 #[derive(Default)]
 struct FirstFrameClock {
     kind: &'static str,
@@ -67,9 +73,12 @@ impl AsyncElement for FirstFrameClock {
         match packet {
             PipelinePacket::Segment(segment) => self.segment = segment,
             PipelinePacket::DataFrame(frame) => {
-                if let Some(running_ns) = self.segment.to_running_time(frame.timing.pts_ns) {
-                    let mut first = FIRST_RUNNING_TIMES.lock().unwrap();
-                    first.entry(self.kind).or_insert(running_ns);
+                let pts_ns = frame.timing.pts_ns;
+                if let Some(running_ns) = self.segment.to_running_time(pts_ns) {
+                    let mut first = FIRST_FRAMES.lock().unwrap();
+                    first
+                        .entry(self.kind)
+                        .or_insert(FirstFrame { running_ns, pts_ns });
                 }
             }
             _ => {}
@@ -178,27 +187,40 @@ pub(crate) async fn late_video_tracks() -> [Track; 2] {
     [video, audio]
 }
 
-// `playbin` presents the first frames of `uri` as far apart as `tracks` has them
-pub(crate) async fn assert_plays_in_time(uri: &str, tracks: &[Track; 2]) {
+// the first frame of each kind that `line`, with {sink} for each sink, presents
+pub(crate) async fn first_frames(line: &str) -> BTreeMap<&'static str, FirstFrame> {
     static ONE_RUN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _one_run = ONE_RUN.lock().await;
+    let mut registry = registry();
+    registry.register_launch(LaunchFactory::new(CLOCK_SINK, Vec::new(), || {
+        Box::new(FirstFrameClock::default())
+    }));
+    FIRST_FRAMES.lock().unwrap().clear();
+    try_run(&registry, &line.replace("{sink}", CLOCK_SINK))
+        .await
+        .unwrap();
+    FIRST_FRAMES.lock().unwrap().clone()
+}
+
+// `line` presents its first frames as far apart as `tracks` has them
+pub(crate) async fn assert_runs_in_time(line: &str, tracks: &[Track; 2]) {
     let [first_video_ns, first_audio_ns] = tracks.each_ref().map(|track| {
         let times = track.frames.iter().map(|(_, timing)| timing.pts_ns);
         times.min().unwrap()
     });
     let packaged_lateness_ns = first_video_ns - first_audio_ns;
-    let mut registry = registry();
-    registry.register_launch(LaunchFactory::new(CLOCK_SINK, Vec::new(), || {
-        Box::new(FirstFrameClock::default())
-    }));
-    FIRST_RUNNING_TIMES.lock().unwrap().clear();
-    let line = format!("playbin uri={uri} video-sink={CLOCK_SINK} audio-sink={CLOCK_SINK}");
-    try_run(&registry, &line).await.unwrap();
-    let first = FIRST_RUNNING_TIMES.lock().unwrap().clone();
-    let lateness_ns = first["video"].abs_diff(first["audio"]);
+    let first = first_frames(line).await;
+    let [video_ns, audio_ns] = ["video", "audio"].map(|kind| first[kind].running_ns);
     assert!(
-        first["video"] > first["audio"]
-            && lateness_ns.abs_diff(packaged_lateness_ns) <= TOLERANCE_NS,
-        "{uri}: {first:?}, packaged {packaged_lateness_ns}"
+        video_ns > audio_ns && (video_ns - audio_ns).abs_diff(packaged_lateness_ns) <= TOLERANCE_NS,
+        "{line}: {first:?}, packaged {packaged_lateness_ns}"
     );
+}
+
+pub(crate) async fn assert_plays_in_time(uri: &str, tracks: &[Track; 2]) {
+    assert_runs_in_time(&playbin_line(uri), tracks).await;
+}
+
+pub(crate) fn playbin_line(uri: &str) -> String {
+    format!("playbin uri={uri} video-sink={{sink}} audio-sink={{sink}}")
 }
