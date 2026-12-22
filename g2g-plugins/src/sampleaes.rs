@@ -245,7 +245,9 @@ fn cipher_eac3(buf: &[u8], key: &[u8; 16], iv: &[u8; 16], cipher: BlockCipher) -
             let start = frame_start + CLEAR_LEADER_LEN;
             frame_start += header.frame_len;
             let block_count = frame_start.saturating_sub(start) / 16;
-            protected.push(start..start + block_count * 16);
+            if block_count > 0 {
+                protected.push(start..start + block_count * 16);
+            }
         }
         cipher_chained(&mut out, &protected, key, iv, cipher);
         unit_start = unit_end;
@@ -444,6 +446,16 @@ mod tests {
         assert_eq!(
             decrypt_access_unit(SampleAesCodec::Ac3, &ciphertext, &KEY, &IV),
             frame
+        );
+    }
+
+    #[test]
+    fn an_eac3_syncframe_shorter_than_its_clear_leader_stays_clear() {
+        let syncframe = [0x0B, 0x77, 0x00, 0x03, 0x34, 0x80, 0x00, 0x00];
+        assert!(syncframe.len() < CLEAR_LEADER_LEN);
+        assert_eq!(
+            decrypt_access_unit(SampleAesCodec::Eac3, &syncframe, &KEY, &IV),
+            syncframe
         );
     }
 
