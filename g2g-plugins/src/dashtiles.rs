@@ -229,9 +229,10 @@ impl TileMode {
                     Self::ReversedColumns => columns - 1 - column,
                     Self::MiddleColumns => from_middle_column,
                     Self::Center => from_middle_row.max(from_middle_column),
-                    Self::Edges => {
-                        (rows / 2 - from_middle_row).min(columns / 2 - from_middle_column)
-                    }
+                    Self::Edges => row
+                        .min(rows - 1 - row)
+                        .min(column)
+                        .min(columns - 1 - column),
                 }
             })
             .collect()
@@ -748,6 +749,25 @@ mod tests {
         assert_eq!(high("edges", room_for(8)), "111101111");
         assert_eq!(high("center", None), "000010000");
         assert_eq!(high("none", None), "111111111");
+    }
+
+    #[test]
+    fn every_outer_tile_of_an_even_grid_is_an_edge() {
+        let ladders: Vec<QualityLadder> = (0..16)
+            .map(|tile| QualityLadder {
+                region: Some(VisibleRegion {
+                    x: tile % 4 * 64,
+                    y: tile / 4 * 64,
+                    width: 64,
+                    height: 64,
+                }),
+                qualities: Vec::new(),
+            })
+            .collect();
+        assert_eq!(
+            TileMode::Edges.ranks(&ladders),
+            [0, 0, 0, 0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 0, 0, 0]
+        );
     }
 
     #[test]
