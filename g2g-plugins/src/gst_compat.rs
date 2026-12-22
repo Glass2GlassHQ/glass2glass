@@ -90,6 +90,7 @@ static GST_MAP: &[(&str, GstEquivalent)] = &[
     ("jpegenc", GstEquivalent::Renamed("mjpegenc")),
     ("jpegdec", GstEquivalent::Renamed("mjpegdec")),
     ("openjpegdec", GstEquivalent::Renamed("jpeg2000dec")),
+    ("openjpegenc", GstEquivalent::Renamed("jpeg2000enc")),
     // gst's IVF reader is a parser; here the same job is a demuxer, since IVF
     // frames the elementary stream it carries.
     ("ivfparse", GstEquivalent::Renamed("ivfdemux")),

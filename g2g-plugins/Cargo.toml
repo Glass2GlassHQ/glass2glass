@@ -763,8 +763,8 @@ mjpeg = ["std", "dep:zune-jpeg"]
 # RawVideo{Rgba8|I420} -> CompressedVideo{Mjpeg}). The jpegenc analog: intra-only
 # JPEG per frame for snapshot / thumbnail / low-latency capture. No system deps.
 mjpeg-encode = ["std", "dep:jpeg-encoder"]
-# JPEG 2000 and HTJ2K decode via the pure-Rust `primejpeg` crate (Jpeg2000Dec). No
-# system deps. Implies std.
+# JPEG 2000 and HTJ2K decode and JPEG 2000 encode via the pure-Rust `primejpeg`
+# crate (Jpeg2000Dec / Jpeg2000Enc). No system deps. Implies std.
 jpeg2000 = ["std", "dep:primejpeg"]
 # PNG still-image decode + encode via the pure-Rust `png` crate (PngDec / PngEnc,
 # CompressedVideo{Png} <-> RawVideo{Rgba8|Rgb8}). The pngdec / pngenc analog. No

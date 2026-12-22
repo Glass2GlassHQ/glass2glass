@@ -166,6 +166,8 @@ use crate::hlssrc::HlsSrc;
 use crate::httpsrc::HttpSrc;
 #[cfg(feature = "jpeg2000")]
 use crate::jpeg2000dec::Jpeg2000Dec;
+#[cfg(feature = "jpeg2000")]
+use crate::jpeg2000enc::Jpeg2000Enc;
 #[cfg(all(target_os = "linux", feature = "kms-sink"))]
 use crate::kmssink::KmsSink;
 #[cfg(all(target_os = "linux", feature = "libcamera"))]
@@ -400,6 +402,7 @@ fn encode_provider(target: &Caps) -> Option<&'static [EncoderChoice]> {
     static MJPEG: &[EncoderChoice] = &[EncoderChoice::plain("mjpegenc")];
     static PNG: &[EncoderChoice] = &[EncoderChoice::plain("pngenc")];
     static PNM: &[EncoderChoice] = &[EncoderChoice::plain("pnmenc")];
+    static JPEG2000: &[EncoderChoice] = &[EncoderChoice::plain("jpeg2000enc")];
     static JPEGXS: &[EncoderChoice] = &[EncoderChoice::plain("jpegxsenc")];
     static AAC: &[EncoderChoice] = &[
         EncoderChoice::plain("avenc_aac"),
@@ -421,6 +424,7 @@ fn encode_provider(target: &Caps) -> Option<&'static [EncoderChoice]> {
             V::Mjpeg => MJPEG,
             V::Png => PNG,
             V::Pnm => PNM,
+            V::Jpeg2000 => JPEG2000,
             V::JpegXs => JPEGXS,
             _ => return None,
         },
@@ -3419,6 +3423,7 @@ pub static FEATURE_GATED_ELEMENTS: &[FeatureGatedElement] = &{
         "pngenc" => "png";
         "webpdec" => "webp";
         "jpeg2000dec" => "jpeg2000";
+        "jpeg2000enc" => "jpeg2000";
         "hqdn3d" => "hqdn3d";
         "dav1ddec" => "dav1d";
         "rav1ddec" => "rav1d";
@@ -3781,6 +3786,10 @@ fn register_feature_gated(reg: &mut Registry) {
     #[cfg(feature = "jpeg2000")]
     reg.register_launch(LaunchFactory::of::<Jpeg2000Dec>("jpeg2000dec", || {
         Box::new(Jpeg2000Dec::new())
+    }));
+    #[cfg(feature = "jpeg2000")]
+    reg.register_launch(LaunchFactory::of::<Jpeg2000Enc>("jpeg2000enc", || {
+        Box::new(Jpeg2000Enc::new())
     }));
     #[cfg(feature = "mjpeg-encode")]
     reg.register_launch(LaunchFactory::of::<MjpegEnc>("mjpegenc", || {

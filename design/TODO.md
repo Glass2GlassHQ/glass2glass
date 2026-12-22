@@ -376,11 +376,11 @@ libraries installed.
 - **V4L2 mem2mem decode and encode**, the hardware codec path on Raspberry Pi
   and most ARM SoCs: stateful decode and encode (gst `v4l2h264dec`,
   `v4l2h264enc`), and stateless H.265 and VP8 decode.
-- **JPEG 2000** (`jpeg2000dec`):
+- **JPEG 2000** (`jpeg2000dec`, `jpeg2000enc`):
   - Check HTJ2K decoding against another decoder and store a fixture.
   - Output RGB deeper than 10 bits, once `videoconvert` takes `RGBA64_LE`.
   - 4:1:1, 4:1:0 and grey-with-alpha pictures, JP2 palettes and Part 2 streams.
-  - A JPEG 2000 encoder (gst `openjpegenc`). The `primejpeg` crate has no HTJ2K encoder.
+  - Encode the digital cinema and IMF profiles, which needs an XYZ raw format.
   - Tell YCbCr 4:4:4 from RGB in MXF by the picture descriptor's kind.
 - Run `vaav1enc` on a GPU with VA-API AV1 encode (AMD RDNA3, Intel Arc).
 - **MPEG-H:** name the speakers of the CICP target layouts with wide or height

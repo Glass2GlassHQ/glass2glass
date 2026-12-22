@@ -1849,6 +1849,9 @@ pub mod webpdec;
 // JPEG 2000 and HTJ2K decode via the pure-Rust primejpeg crate (no system deps).
 #[cfg(feature = "jpeg2000")]
 pub mod jpeg2000dec;
+// JPEG 2000 encode via the same crate.
+#[cfg(feature = "jpeg2000")]
+pub mod jpeg2000enc;
 
 #[cfg(any(
     feature = "jpeg2000",

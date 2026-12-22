@@ -378,7 +378,7 @@ needs none.
 streams of 90 pictures: all six formats, the default settings, a bitrate target,
 low delay and open-loop keyframes.
 
-## Jpeg2000Dec
+## Jpeg2000Dec and Jpeg2000Enc
 
 `jpeg2000dec` (feature `jpeg2000`) decodes JPEG 2000 and HTJ2K with the pure-Rust
 `primejpeg` crate, pinned to an exact version. It takes one codestream or JP2 file
@@ -431,6 +431,14 @@ threads hold one picture each.
 
 Against ffmpeg 8.1, reversible streams decode to the same samples, and irreversible
 ones differ by at most 1 on both pictures above and on an ffmpeg-encoded one.
+
+`jpeg2000enc` writes one bare codestream per picture. Without a `bitrate` it is
+lossless (the reversible wavelet), as gst's `openjpegenc` is. `bitrate` is in bits
+per second, gives every picture an equal share, and needs a fixed frame rate.
+`num-layers`, `num-resolutions`, `progression-order`, `tile-width`, `tile-height` and
+`num-threads` are `openjpegenc`'s, except that 0 threads means one per core. The caps
+always name a matrix, so a decoder can tell RGB from YCbCr 4:4:4. The crate does not
+encode HTJ2K.
 
 ## FfmpegVideoEnc
 
