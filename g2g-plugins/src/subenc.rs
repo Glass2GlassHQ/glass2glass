@@ -9,6 +9,7 @@
 //! ([`write_cue_block`]), the output caps, and WebVTT's file header.
 
 use alloc::string::String;
+use core::ops::Range;
 
 use g2g_core::frame::{Frame, FrameTiming};
 use g2g_core::{
@@ -18,22 +19,22 @@ use g2g_core::{
 
 use crate::subparse::write_cue_block;
 
+pub(crate) const TIMESTAMP_PROP: PropertySpec = PropertySpec::new(
+    "timestamp",
+    PropKind::Int,
+    "nanoseconds added to each written cue's start time",
+)
+.with_default("0");
+pub(crate) const DURATION_PROP: PropertySpec = PropertySpec::new(
+    "duration",
+    PropKind::Int,
+    "nanoseconds added to each written cue's duration",
+)
+.with_default("0");
+
 /// The offset knobs both writers expose: they shift the cue window written into
 /// the document without moving the frame the block rides on.
-pub static SUBTITLE_ENC_PROPS: &[PropertySpec] = &[
-    PropertySpec::new(
-        "timestamp",
-        PropKind::Int,
-        "nanoseconds added to each written cue's start time",
-    )
-    .with_default("0"),
-    PropertySpec::new(
-        "duration",
-        PropKind::Int,
-        "nanoseconds added to each written cue's duration",
-    )
-    .with_default("0"),
-];
+pub static SUBTITLE_ENC_PROPS: &[PropertySpec] = &[TIMESTAMP_PROP, DURATION_PROP];
 
 /// Shift a cue time by a signed nanosecond offset, clamping at zero: the offsets
 /// are signed, and a cue cannot start before the start of the stream.
@@ -110,21 +111,20 @@ impl CueWriter {
         }
     }
 
+    pub(crate) fn cue_window(&self, timing: &FrameTiming) -> Range<u64> {
+        let start = shift_ns(timing.pts_ns, self.timestamp_offset_ns);
+        let duration = shift_ns(timing.duration_ns, self.duration_offset_ns);
+        start..start.saturating_add(duration)
+    }
+
     /// The `format` block this cue frame writes, or `None` when the frame holds
     /// no host memory or its text is blank (an empty block would end the
     /// preceding cue early when the document is read back). A written SubRip
     /// block consumes the next cue number.
     pub fn cue_block(&mut self, frame: &Frame, format: TextFormat) -> Option<String> {
         let text = String::from_utf8_lossy(frame.domain.as_system_slice()?);
-        let start = shift_ns(frame.timing.pts_ns, self.timestamp_offset_ns);
-        let duration = shift_ns(frame.timing.duration_ns, self.duration_offset_ns);
-        let block = write_cue_block(
-            self.next_number,
-            start,
-            start.saturating_add(duration),
-            &text,
-            format,
-        );
+        let window = self.cue_window(&frame.timing);
+        let block = write_cue_block(self.next_number, window.start, window.end, &text, format);
         if block.is_empty() {
             return None;
         }

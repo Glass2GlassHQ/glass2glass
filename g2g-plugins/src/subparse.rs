@@ -2610,13 +2610,7 @@ pub fn write_cue_block(
         return String::new();
     }
     if matches!(format, TextFormat::Ttml) {
-        let lines: Vec<String> = lines.map(crate::xmlutil::xml_escape).collect();
-        return ttml_document(&alloc::format!(
-            "<p begin=\"{}\" end=\"{}\">{}</p>",
-            format_timestamp(start_ns, WEBVTT_MILLISECOND_SEPARATOR),
-            format_timestamp(end_ns, WEBVTT_MILLISECOND_SEPARATOR),
-            lines.join("<br/>")
-        ));
+        return ttml_document(&ttml_paragraph(start_ns, end_ns, text));
     }
     let separator = if matches!(format, TextFormat::Srt) {
         SRT_MILLISECOND_SEPARATOR
@@ -2641,6 +2635,24 @@ pub fn write_cue_block(
     }
     out.push('\n');
     out
+}
+
+// empty for a blank cue
+pub(crate) fn ttml_paragraph(start_ns: u64, end_ns: u64, text: &str) -> String {
+    let lines: Vec<String> = text
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(crate::xmlutil::xml_escape)
+        .collect();
+    if lines.is_empty() {
+        return String::new();
+    }
+    alloc::format!(
+        "<p begin=\"{}\" end=\"{}\">{}</p>",
+        format_timestamp(start_ns, WEBVTT_MILLISECOND_SEPARATOR),
+        format_timestamp(end_ns, WEBVTT_MILLISECOND_SEPARATOR),
+        lines.join("<br/>")
+    )
 }
 
 // W3C IMSC1: the text profile designator, and a region along the bottom of the root container

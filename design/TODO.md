@@ -286,8 +286,6 @@ libraries installed.
 - `mpegtsmux` SAMPLE-AES for E-AC-3, once `mpegtsmux` carries E-AC-3.
 - SAMPLE-AES playback from a launch line: register `sampleaesdecrypt` and wire the
   `hlssrc` key handle to it and to `fmp4demux`.
-- A `.ttml` file writer: `ttmlenc` writes one document per cue, so
-  `ttmlenc ! filesink` does not make one TTML file.
 - Tile-adaptive playback of an H.265 tile set MPD in `dashsrc`: fetch the tile
   base and only the chosen tiles' segment streams, once `Mp4DemuxN` rebuilds a
   picture from the tiles kept.

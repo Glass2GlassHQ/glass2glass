@@ -6,19 +6,27 @@ use core::future::Future;
 use core::pin::Pin;
 
 use alloc::boxed::Box;
+use alloc::string::String;
 use alloc::vec::Vec;
 
+use g2g_core::frame::{Frame, FrameTiming};
 use g2g_core::{
     AsyncElement, Caps, CapsConstraint, CapsSet, ConfigureOutcome, ElementMetadata, G2gError,
-    OutputSink, PadTemplate, PadTemplates, PipelinePacket, PropError, PropValue, PropertySpec,
-    TextFormat,
+    OutputSink, PadTemplate, PadTemplates, PipelinePacket, PropError, PropKind, PropValue,
+    PropertySpec, TextFormat,
 };
 
-use crate::subenc::{CueWriter, SUBTITLE_ENC_PROPS};
+use crate::subenc::{CueWriter, DURATION_PROP, TIMESTAMP_PROP};
+use crate::subparse::{ttml_document, ttml_paragraph};
 
 #[derive(Debug, Default)]
 pub struct TtmlEnc {
     writer: CueWriter,
+    // one document for the whole stream at its end, not one per cue
+    single_document: bool,
+    paragraphs: Vec<String>,
+    // from the first cue's start to the last end, only the start and duration are set
+    document_timing: FrameTiming,
 }
 
 impl TtmlEnc {
@@ -34,6 +42,26 @@ impl TtmlEnc {
     pub fn with_duration_offset(mut self, offset_ns: i64) -> Self {
         self.writer.set_duration_offset(offset_ns);
         self
+    }
+
+    fn collect_paragraph(&mut self, frame: &Frame) -> Result<(), G2gError> {
+        let bytes = frame
+            .domain
+            .require_system_slice(g2g_core::log::short_type_name::<Self>())?;
+        let window = self.writer.cue_window(&frame.timing);
+        let text = String::from_utf8_lossy(bytes);
+        let paragraph = ttml_paragraph(window.start, window.end, &text);
+        if paragraph.is_empty() {
+            return Ok(());
+        }
+        let timing = &mut self.document_timing;
+        let end_ns = timing.pts_ns.saturating_add(timing.duration_ns);
+        if self.paragraphs.is_empty() {
+            timing.pts_ns = window.start;
+        }
+        timing.duration_ns = end_ns.max(window.end).saturating_sub(timing.pts_ns);
+        self.paragraphs.push(paragraph);
+        Ok(())
     }
 
     pub(crate) fn input_caps() -> Caps {
@@ -95,15 +123,24 @@ impl AsyncElement for TtmlEnc {
     }
 
     fn properties(&self) -> &'static [PropertySpec] {
-        SUBTITLE_ENC_PROPS
+        TTMLENC_PROPS
     }
 
     fn set_property(&mut self, name: &str, value: PropValue) -> Result<(), PropError> {
-        self.writer.set_property(name, value)
+        match name {
+            "single-document" => {
+                self.single_document = value.as_bool().ok_or(PropError::Type)?;
+                Ok(())
+            }
+            _ => self.writer.set_property(name, value),
+        }
     }
 
     fn get_property(&self, name: &str) -> Option<PropValue> {
-        self.writer.get_property(name)
+        match name {
+            "single-document" => Some(PropValue::Bool(self.single_document)),
+            _ => self.writer.get_property(name),
+        }
     }
 
     fn process<'a>(
@@ -116,6 +153,9 @@ impl AsyncElement for TtmlEnc {
                 return Err(G2gError::NotConfigured);
             }
             match packet {
+                PipelinePacket::DataFrame(frame) if self.single_document => {
+                    self.collect_paragraph(&frame)
+                }
                 PipelinePacket::DataFrame(frame) => {
                     self.writer
                         .push_cue_block(out, &frame, TextFormat::Ttml)
@@ -126,12 +166,29 @@ impl AsyncElement for TtmlEnc {
                         .forward_output_caps(out, caps, &Self::output_caps())
                         .await
                 }
+                PipelinePacket::Eos if self.single_document => {
+                    let document = ttml_document(&self.paragraphs.join("\n"));
+                    self.writer
+                        .push_text(out, document, self.document_timing, 0, Self::output_caps())
+                        .await
+                }
                 PipelinePacket::Eos => Ok(()),
                 other => out.push(other).await.map(|_| ()),
             }
         })
     }
 }
+
+static TTMLENC_PROPS: &[PropertySpec] = &[
+    TIMESTAMP_PROP,
+    DURATION_PROP,
+    PropertySpec::new(
+        "single-document",
+        PropKind::Bool,
+        "write every cue into one TTML document at the end of the stream, the form of a .ttml file (false = a document per cue, the form of an MP4 stpp track)",
+    )
+    .with_default("false"),
+];
 
 impl PadTemplates for TtmlEnc {
     fn pad_templates() -> Vec<PadTemplate> {

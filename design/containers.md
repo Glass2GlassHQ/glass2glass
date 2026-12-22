@@ -1354,6 +1354,11 @@ document are on the track timeline, the same times the sample table gives.
 GPAC extracts the samples as well-formed documents at the written times and
 ffprobe reads the track as `ttml` (`m2812_mp4mux_stpp`).
 
+`ttmlenc single-document=true ! filesink` writes a `.ttml` file: every cue is a
+paragraph of one document, sent at the end of the stream. ffmpeg does this in its
+`ttml` muxer and GPAC in its file writer. GPAC reads the file back to the same
+cues (`m2884_ttml_file`).
+
 The intra-only editing codecs come from the QuickTime sample entry: `apco`,
 `apcs`, `apcn`, `apch`, `ap4h` and `ap4x` are `VideoCodec::ProRes` with the
 matching `ProResVariant`, `AVdn` and `AVdh` are `VideoCodec::DnxHd`. The variant
