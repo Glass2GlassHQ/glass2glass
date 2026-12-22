@@ -132,13 +132,13 @@ pub(crate) struct PtsWallClock {
 impl PtsWallClock {
     pub(crate) fn from_first_frame(frame: &g2g_core::frame::Frame) -> Self {
         #[cfg(feature = "metadata")]
-        let wall_clock = frame
+        let unix_ns = frame
             .meta
             .get::<g2g_core::WallClockMeta>()
-            .map(|wall_clock| wall_clock.unix_nanos);
+            .map(|wall_clock| wall_clock.unix_nanos)
+            .unwrap_or_else(g2g_core::metrics::unix_time_ns);
         #[cfg(not(feature = "metadata"))]
-        let wall_clock: Option<i64> = None;
-        let unix_ns = wall_clock.unwrap_or_else(g2g_core::metrics::unix_time_ns);
+        let unix_ns = g2g_core::metrics::unix_time_ns();
         Self {
             pts_zero_unix_ns: unix_ns.saturating_sub_unsigned(frame.timing.pts_ns),
         }
