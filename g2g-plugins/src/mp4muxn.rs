@@ -1631,6 +1631,7 @@ impl Mp4MuxN {
             (_, Some(prev)) if dts_ns > prev => dts_ns - prev,
             _ => default_dur_ns,
         };
+        let dur_ns = dur_ns.saturating_sub(u64::from(frame.timing.end_discard_ns));
         self.prev_dts_ns[input] = Some(dts_ns);
         // text gaps are filled with empty samples, and a chunk leaves before its last duration is known
         let estimate_is_replaced = frame.timing.duration_ns == 0
@@ -3749,8 +3750,9 @@ pub(crate) struct TrackEdit {
 }
 
 fn presentation_duration(presentation_end: u64, media_time: u64, timescale: u32) -> u64 {
-    presentation_end.saturating_sub(media_time) * u64::from(MOVIE_TIMESCALE)
-        / u64::from(timescale.max(1))
+    // rounded down it cuts up to a millisecond off the end of the track
+    (presentation_end.saturating_sub(media_time) * u64::from(MOVIE_TIMESCALE))
+        .div_ceil(u64::from(timescale.max(1)))
 }
 
 /// The `edts`/`elst` that trims a track's codec delay off the presentation
