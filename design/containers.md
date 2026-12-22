@@ -3023,7 +3023,9 @@ each audio language its own. A player switching Representations skips or repeats
 media unless segment N starts at the same instant in each, so every MPD write
 compares the listed segment starts across a set, to one tick of the coarser
 timescale, and at EOS the segment counts. A mismatch fails the push, naming both
-inputs. `segmentAlignment="true"` is written only on a set of more than one
+inputs. Each set has an `id`, as in GPAC's and Shaka Packager's MPDs, counted from
+1 over the whole presentation, so it stays the same across MPD updates and
+Periods (`m2879_adaptation_set_id`). `segmentAlignment="true"` is written only on a set of more than one
 Representation. A `wvtt` input (M2785) becomes a `text` set with
 `mimeType="application/mp4"` and `codecs="wvtt"`. An `stpp` input becomes a
 `text` set with `codecs="stpp.ttml."` and the profile named by the `codecs`

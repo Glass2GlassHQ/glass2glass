@@ -293,9 +293,7 @@ libraries installed.
   (`GraphMutator::set_property` refuses both), which `dashsrc visible-region`
   and `qtdemux tile-drop` need.
 - ROUTE: FEC repair packets.
-- `dashsink route-protocol=dvb-mabr`: write `AdaptationSet@id` in the MPD, which
-  the gateway configuration's `adaptationSetIdentifier` refers to, and take the
-  service identifier as a property.
+- `dashsink route-protocol=dvb-mabr`: take the service identifier as a property.
 - `routesrc protocol=dvb-mabr`: choose one of several multicast sessions, and
   fetch lost byte ranges from the configuration's `UnicastRepairParameters`.
 - `dashsink atsc-service-id`: the other low level signalling tables a receiver

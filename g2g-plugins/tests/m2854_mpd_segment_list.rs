@@ -77,6 +77,7 @@ fn mpd(list: SegmentList) -> Mpd {
             base_url: None,
             event_streams: Vec::new(),
             adaptation_sets: vec![AdaptationSet {
+                id: Some(1),
                 content_type: Some(String::from("video")),
                 lang: None,
                 segment_alignment: true,

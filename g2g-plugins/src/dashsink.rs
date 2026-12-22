@@ -1344,7 +1344,7 @@ impl DashSink {
     ) -> Result<Vec<AdaptationSet>, G2gError> {
         let only_period = self.splices.period_count() == 1;
         let mut adaptation_sets = Vec::new();
-        for mut members in sets.iter().cloned() {
+        for (set, mut members) in sets.iter().cloned().enumerate() {
             members.retain(|&index| {
                 only_period
                     || self
@@ -1365,6 +1365,7 @@ impl DashSink {
             let mpeg_ts = matches!(first.container, SegmentContainer::MpegTs(_));
             let muxed = first.streams().len() > 1;
             adaptation_sets.push(AdaptationSet {
+                id: Some(adaptation_set_id(set)),
                 content_type: (!muxed).then(|| String::from(content_type(&first.entry))),
                 lang: first.lang.clone(),
                 segment_alignment: mpeg_ts || members.len() > 1,
@@ -2044,7 +2045,6 @@ fn period_id(period: usize) -> String {
 }
 
 // counted over the whole presentation from 1, as GPAC's dasher does, so a set keeps its id in every Period
-#[cfg(feature = "route")]
 fn adaptation_set_id(set: usize) -> u32 {
     set as u32 + 1
 }

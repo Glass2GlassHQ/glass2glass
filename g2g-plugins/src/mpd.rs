@@ -57,6 +57,8 @@ pub struct Representation {
 // ISO/IEC 23009-1 5.3.3: Representations a player can switch between
 #[derive(Debug, Clone, PartialEq)]
 pub struct AdaptationSet {
+    // unique in its Period
+    pub id: Option<u32>,
     pub content_type: Option<String>,
     pub lang: Option<String>,
     pub segment_alignment: bool,
@@ -1345,6 +1347,9 @@ fn write_event_stream(out: &mut String, stream: &EventStream) {
 fn write_adaptation_set(out: &mut String, set: &AdaptationSet) -> Result<(), MpdError> {
     use core::fmt::Write;
     out.push_str("    <AdaptationSet");
+    if let Some(id) = set.id {
+        let _ = write!(out, " id=\"{id}\"");
+    }
     if let Some(content_type) = &set.content_type {
         let _ = write!(out, " contentType=\"{}\"", xml_escape(content_type));
     }
@@ -1659,6 +1664,7 @@ fn parse_period(node: Node, start_secs: f64) -> Period {
         .children()
         .filter(|n| n.has_tag_name("AdaptationSet"))
         .map(|set| AdaptationSet {
+            id: set.attribute("id").and_then(|id| id.parse().ok()),
             content_type: set.attribute("contentType").map(String::from),
             lang: set.attribute("lang").map(String::from),
             segment_alignment: set.attribute("segmentAlignment") == Some("true"),
@@ -3347,6 +3353,7 @@ mod tests {
                 }]),
                 adaptation_sets: Vec::from([
                     AdaptationSet {
+                        id: Some(1),
                         content_type: Some(String::from("video")),
                         lang: None,
                         segment_alignment: true,
@@ -3398,6 +3405,7 @@ mod tests {
                         ]),
                     },
                     AdaptationSet {
+                        id: Some(2),
                         content_type: Some(String::from("video")),
                         lang: None,
                         segment_alignment: false,
@@ -3421,6 +3429,7 @@ mod tests {
                         }]),
                     },
                     AdaptationSet {
+                        id: Some(3),
                         content_type: Some(String::from("text")),
                         lang: Some(String::from("eng")),
                         segment_alignment: false,

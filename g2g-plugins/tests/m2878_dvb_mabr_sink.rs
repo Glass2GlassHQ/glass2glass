@@ -205,23 +205,35 @@ async fn the_gateway_configuration_names_each_period_of_the_mpd() {
     });
     send_spliced(&dir, "dvb-mabr", port).await;
     let sent = recorder.join().unwrap();
-    let named: BTreeSet<(String, String)> = sent
+    // the ids of a Period, an AdaptationSet and a Representation
+    let named: BTreeSet<[String; 3]> = sent
         .split("<ServiceComponentIdentifier")
         .skip(1)
         // an element split between two packets has a header in it
         .filter_map(|rest| rest.split_once("/>"))
         .filter(|(element, _)| !element.contains('\0'))
         .map(|(element, _)| {
-            let period = attribute(element, "periodIdentifier");
-            (period, attribute(element, "representationIdentifier"))
+            [
+                "periodIdentifier",
+                "adaptationSetIdentifier",
+                "representationIdentifier",
+            ]
+            .map(|name| attribute(element, name))
         })
         .collect();
     let mpd = read_mpd(&dir);
     assert_eq!(mpd.periods.len(), 2);
-    let listed: BTreeSet<(String, String)> = mpd
+    let listed: BTreeSet<[String; 3]> = mpd
         .periods
         .iter()
-        .map(|period| (period.id.clone().unwrap(), "video_0".into()))
+        .map(|period| {
+            let set = &period.adaptation_sets[0];
+            [
+                period.id.clone().unwrap(),
+                set.id.unwrap().to_string(),
+                set.representations[0].id.clone(),
+            ]
+        })
         .collect();
     assert_eq!(named, listed);
 }

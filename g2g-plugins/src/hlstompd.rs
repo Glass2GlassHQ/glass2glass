@@ -571,6 +571,7 @@ fn adaptation_sets(
             continue;
         }
         let set = AdaptationSet {
+            id: Some(sets.len() as u32 + 1),
             content_type: media.content_type.map(String::from),
             lang: source
                 .rendition
