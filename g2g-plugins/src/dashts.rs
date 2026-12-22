@@ -183,6 +183,12 @@ impl TsInput {
             .transpose()
     }
 
+    pub(crate) fn open_start_ticks(&self) -> Option<u64> {
+        self.segmenter
+            .open_start_ns()
+            .map(|start_ns| ns_to_ticks(start_ns, PES_CLOCK_HZ))
+    }
+
     pub(crate) fn finish_segment(&mut self) -> Result<Option<MediaSegment>, &'static str> {
         self.segmenter.finish().map(Self::media_segment).transpose()
     }

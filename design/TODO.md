@@ -257,7 +257,6 @@ libraries installed.
   open a keyframe at an SCTE-35 splice time.
 - `playbin` and `uridecodebin` on a live MPD: set `keep-target-latency` on their
   `dashsrc`, with a `scaletempo` behind the audio decoder.
-- `dashsink low-latency`: `scte-35=inband`.
 - `dashsink dynamic=true`: write the MPD before a text track's first cue. `mp4mux`
   sends the track's init segment with its first sample.
 - `dashsrc low-latency`: push an MPEG-TS segment on while it is being fetched.

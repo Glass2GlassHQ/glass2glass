@@ -290,6 +290,8 @@ struct RepresentationState {
     fed_end_ns: u64,
     // the last splice event its segments carry
     sent_event_id: u32,
+    // the last one ahead of the first chunk of the open segment
+    event_id_at_segment_start: u32,
     // media past a splice time whose Period start is not known yet
     held: VecDeque<MediaRun>,
     chunks: ChunkedTrack,
@@ -338,6 +340,7 @@ impl RepresentationState {
             first_start_ticks: None,
             fed_end_ns: 0,
             sent_event_id: 0,
+            event_id_at_segment_start: 0,
             held: VecDeque::new(),
             chunks: ChunkedTrack::default(),
             #[cfg(feature = "http-server")]
@@ -634,9 +637,6 @@ impl DashSink {
         }
         if self.splice_periods && self.minimum_update_period_ms == 0 {
             return Some("low-latency players request segments without reloading the MPD, so splice-periods needs minimum-update-period for them to find the new Periods");
-        }
-        if self.scte35.in_segments() {
-            return Some("scte-35=inband and scte-35=all write emsg boxes at the start of a finished segment, and low-latency has sent it by then: use scte-35=xmlbin");
         }
         None
     }
@@ -957,8 +957,14 @@ impl DashSink {
                     .any(|index| is_video(&self.representation_state(index).track)))
     }
 
-    // the events that arrived since the last segment, as emsg boxes ahead of the first moof or in packets ahead of the first one
-    fn insert_events(&mut self, index: RepresentationIndex, segment: &mut MediaSegment) {
+    // the events after `sent_id`, as emsg boxes ahead of the first moof of `media` or in packets ahead of it
+    fn insert_events(
+        &mut self,
+        index: RepresentationIndex,
+        media: &mut Vec<u8>,
+        sent_id: u32,
+        segment_start: Option<u64>,
+    ) {
         let state = self.representation_state(index);
         if !self.carries_inband_events(&state.track) {
             return;
@@ -968,29 +974,33 @@ impl DashSink {
         let start_of = |event: &SpliceEvent| {
             let time = ns_to_ticks(event.media_ns, timescale);
             if !mpeg_ts {
-                return EventStart::MediaTime(time);
+                return Some(EventStart::MediaTime(time));
             }
             // the time of version 1 counts on a movie timeline, which a transport stream does not have
-            let segment_start = segment
-                .start_ticks
-                .expect("a transport stream segment has a start time");
+            let segment_start = segment_start.expect("a transport stream segment has a start time");
+            // version 0 has no time before the segment, and the segment before had this event
+            if time < segment_start && event.id <= state.sent_event_id {
+                return None;
+            }
             let delta = time.saturating_sub(segment_start);
-            EventStart::AfterSegmentStart(u32::try_from(delta).unwrap_or(u32::MAX))
+            Some(EventStart::AfterSegmentStart(
+                u32::try_from(delta).unwrap_or(u32::MAX),
+            ))
         };
         let messages: Vec<Vec<u8>> = self
             .splices
-            .events_after(state.sent_event_id)
-            .map(|event| {
-                emsg(EventMessage {
+            .events_after(sent_id)
+            .filter_map(|event| {
+                Some(emsg(EventMessage {
                     scheme_id_uri: SCTE35_INBAND_SCHEME,
                     id: event.id,
                     timescale,
-                    start: start_of(event),
+                    start: start_of(event)?,
                     duration: event
                         .duration_ns
                         .and_then(|duration| u32::try_from(ns_to_ticks(duration, timescale)).ok()),
                     message: &event.section,
-                })
+                }))
             })
             .collect();
         let (at, bytes) = match &mut self.inputs[index.input].mpeg_ts {
@@ -999,15 +1009,36 @@ impl DashSink {
                 (0, packets.collect::<Vec<_>>().concat())
             }
             None => {
-                let moof_at = box_spans(&segment.bytes)
+                let moof_at = box_spans(media)
                     .find(|span| span.kind == b"moof")
                     .map_or(0, |span| span.start);
                 (moof_at, messages.concat())
             }
         };
-        segment.bytes.splice(at..at, bytes);
+        media.splice(at..at, bytes);
         self.inputs[index.input].representations[index.track].sent_event_id =
             self.splices.last_event_id();
+    }
+
+    // ISO/IEC 23009-1: an emsg between two chunks is repeated ahead of the first moof of the next segment
+    fn insert_chunk_events(
+        &mut self,
+        index: RepresentationIndex,
+        chunk: &mut Vec<u8>,
+        opens_segment: bool,
+        segment_start: Option<u64>,
+    ) {
+        let state = self.representation_state(index);
+        let sent_id = if opens_segment {
+            state.event_id_at_segment_start
+        } else {
+            state.sent_event_id
+        };
+        self.insert_events(index, chunk, sent_id, segment_start);
+        if opens_segment {
+            let state = &mut self.inputs[index.input].representations[index.track];
+            state.event_id_at_segment_start = state.sent_event_id;
+        }
     }
 
     fn close_segment(
@@ -1016,7 +1047,11 @@ impl DashSink {
         mut segment: MediaSegment,
         end: SegmentEnd,
     ) -> Result<(), G2gError> {
-        self.insert_events(index, &mut segment);
+        let state = self.representation_state(index);
+        if !self.sends_chunks(&state.track) {
+            let sent_id = state.sent_event_id;
+            self.insert_events(index, &mut segment.bytes, sent_id, segment.start_ticks);
+        }
         let state = self.representation_state(index);
         let track = &state.track;
         let start = segment.start_ticks.ok_or_else(|| {
@@ -2022,6 +2057,7 @@ impl DashSink {
                 let grid = state.chunks.grid(state.period);
                 segmenter.cut_next_at(grid.map(|grid| grid.start_ticks(state.next_number + 1)));
             }
+            let opens_first_segment = segmenter.open_start_ticks().is_none();
             let ticks_before = segmenter.open_duration_ticks();
             let closed = segmenter.push(run, target_ns)?;
             let open_ticks = segmenter.open_duration_ticks();
@@ -2046,7 +2082,11 @@ impl DashSink {
                 route_chunk = sends_route_chunks.then_some(chunk);
             }
             if low_latency {
-                self.publish_chunk(index, run, !closed.is_empty())?;
+                let segment_start = segmenter.open_start_ticks();
+                let opens_segment = opens_first_segment || !closed.is_empty();
+                let mut chunk = run.to_vec();
+                self.insert_chunk_events(index, &mut chunk, opens_segment, segment_start);
+                self.publish_chunk(index, &chunk, !closed.is_empty())?;
             }
             closed
         } else {
@@ -2149,7 +2189,7 @@ impl DashSink {
     fn feed_ts_frame(
         &mut self,
         index: RepresentationIndex,
-        frame: TsFrame,
+        mut frame: TsFrame,
     ) -> Result<(), G2gError> {
         let RepresentationIndex { input, track } = index;
         let mut period = self.inputs[input].representations[track].period;
@@ -2184,10 +2224,15 @@ impl DashSink {
         let Some(ts) = &mut self.inputs[input].mpeg_ts else {
             return Err(G2gError::NotConfigured);
         };
+        let opens_first_segment = ts.open_start_ticks().is_none();
         let closed = ts
             .segment(&frame, target_ns)
             .map_err(|reason| self.input_refusal(input, reason))?;
         if self.low_latency {
+            let segment_start = self.inputs[input]
+                .mpeg_ts
+                .as_ref()
+                .and_then(TsInput::open_start_ticks);
             let presented = frame.presented(timescale);
             self.inputs[input].representations[track]
                 .chunks
@@ -2197,6 +2242,8 @@ impl DashSink {
                     presented.end - presented.start,
                     timescale,
                 );
+            let opens_segment = opens_first_segment || closed.is_some();
+            self.insert_chunk_events(index, &mut frame.bytes, opens_segment, segment_start);
             self.publish_chunk(index, &frame.bytes, closed.is_some())?;
         }
         if let Some(segment) = closed {

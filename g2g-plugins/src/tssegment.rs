@@ -114,6 +114,11 @@ impl TsSegmenter {
         closed
     }
 
+    #[cfg(feature = "dash")]
+    pub(crate) fn open_start_ns(&self) -> Option<u64> {
+        self.open.as_ref().map(|open| open.start_ns)
+    }
+
     pub(crate) fn finish(&mut self) -> Option<TsSegment> {
         self.open.take()
     }

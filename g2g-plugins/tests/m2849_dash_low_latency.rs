@@ -167,18 +167,12 @@ async fn what_low_latency_cannot_serve_is_refused() {
         );
     }
 
-    for (name, value) in [
-        ("splice-periods", PropValue::Bool(true)),
-        ("scte-35", PropValue::Str("inband".into())),
-    ] {
-        let (mut sink, _) = low_latency_sink(&work_dir("refused"), 1);
-        sink.set_property(name, value).unwrap();
-        assert!(
-            sink.configure_pipeline(0, &bytestream(ByteStreamEncoding::IsoBmff))
-                .is_err(),
-            "{name}"
-        );
-    }
+    let (mut sink, _) = low_latency_sink(&work_dir("refused"), 1);
+    sink.set_property("splice-periods", PropValue::Bool(true))
+        .unwrap();
+    assert!(sink
+        .configure_pipeline(0, &bytestream(ByteStreamEncoding::IsoBmff))
+        .is_err());
 
     let mut unserved = dash_sink(&work_dir("unserved"), 1, TARGET_DURATION_SECS);
     unserved

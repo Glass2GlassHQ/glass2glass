@@ -3149,7 +3149,7 @@ go out as a ROUTE session, described in [transports.md](transports.md#route).
 
 `low-latency=true` serves each segment while it is being written. It needs
 `dynamic`, `http-port` and `chunk-duration` on an `mp4mux`, and refuses
-`scte-35=inband`, `route-address` without `route-low-latency`, and
+`route-address` without `route-low-latency`, and
 `splice-periods` or a text track without `minimum-update-period`. Each CMAF chunk is appended to
 the open segment file and sent at once as an HTTP chunk to every client that has
 requested the file (`growingfile`). The segment ends when the chunk opening the
@@ -3191,6 +3191,13 @@ SegmentTimeline, which players find at the next MPD reload. `mp4mux` sends a cue
 once when the cue is at least `chunk-duration` long. `availabilityTimeOffset` on the
 text is its longest listed segment, so a player shows a cue without waiting for the
 cue's end (`m2908_dash_low_latency_text_and_ts`).
+
+With `scte-35=inband` a cue goes ahead of the next chunk, in the middle of the open
+segment, as ISO/IEC 23009-1 allows between an `mdat` and a `moof`. The same event is
+written again ahead of the first `moof` of the segment after it, for players that join
+there. A `.ts` segment carries it the same way in packets on PID 4, and the repeat is
+left out when the splice is already past, because an `emsg` there counts its time from
+the segment start (`m2962_dash_low_latency_inband_events`).
 
 `timeShiftBufferDepth` is written without `max-files` too, because
 ffmpeg takes a missing one as zero and requests segments twice. At EOS the
