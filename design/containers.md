@@ -1548,7 +1548,9 @@ reorder delay ahead of that frame is part of the empty edit. ffmpeg drops the de
 when the media edit starts earlier.
 Several tracks in one muxer count from the earliest one, as in gst's `qtmux`. With
 `cmaf` each track counts from its `Segment` start, because the other tracks of the
-presentation come from other muxers (`m2900_mp4_late_tracks`).
+presentation come from other muxers (`m2900_mp4_late_tracks`). `dashsink` starts its
+first Period at the earliest audio or video, through `presentationTimeOffset`, so a
+stream that joins a running pipeline late has no gap ahead of it.
 
 Negative composition offsets move a track's presentation times up until the
 most negative one lands on its decode time, as gst's `qtdemux` does with its
@@ -3089,8 +3091,8 @@ cmaf=true ! s.` is enough. A `splice_insert` with an auto-return break duration
 starts a Period at both ends of the break, any other `splice_insert` or
 `time_signal` at its own time, an immediate one at the cue's position, and a
 cancel removes the splices of its event. Repeats of a section are ignored.
-`mp4mux` starts every track's media time at 0, so the splice time is moved by the
-distance between a fragment's PTS and its media time. `mpegtsmux` passes the cue on
+Media time counts from each track's `Segment` start, so the splice time is moved by
+the distance between a fragment's PTS and its media time. `mpegtsmux` passes the cue on
 too, whatever its `scte-35-pid`, so a `.ts` pad starts its Periods the same way, and
 its `presentationTimeOffset` includes the muxer's decoder delay.
 

@@ -317,7 +317,7 @@ async fn byte_ranges_in_a_subdirectory_stay_byte_ranges() {
     assert_eq!(list.init_range.unwrap().length, init_len);
     assert_eq!(
         list.presentation_time_offset,
-        SEGMENT_SECONDS * TICKS_PER_SECOND
+        (START_NS / 1_000_000_000 + SEGMENT_SECONDS) * TICKS_PER_SECOND
     );
     let listed: Vec<ByteRange> = list
         .segments

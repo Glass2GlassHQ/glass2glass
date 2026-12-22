@@ -255,7 +255,12 @@ async fn splice_times_follow_the_pipeline_clock_of_a_stream_starting_late() {
     send_cue(&mut sink, VIDEO, cue, STREAM_START_NS + FRAME_25FPS_NS).await;
     feed_interleaved(&mut sink, &[video]).await;
     end_inputs(&mut sink, 1).await;
-    assert_eq!(period_starts(&read_mpd(&dir)), [0.0, 4.0]);
+    let mpd = read_mpd(&dir);
+    assert_eq!(period_starts(&mpd), [0.0, 4.0]);
+    assert_eq!(mpd.duration_secs, GOPS as f64);
+    let first = template(representation(&mpd, 0, VIDEO));
+    assert_eq!(first.presentation_time_offset, 40 * 90_000);
+    assert_eq!(first.segments(4.0)[0].time, first.presentation_time_offset);
 }
 
 #[tokio::test]

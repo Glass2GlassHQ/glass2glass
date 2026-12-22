@@ -237,6 +237,8 @@ struct RepresentationState {
     peak_bits_per_second: u64,
     // the Period its next segment belongs to
     period: usize,
+    // where its first media presents, `None` before that media
+    first_start_ticks: Option<u64>,
     fed_end_ns: u64,
     // the last splice event its segments carry
     sent_event_id: u32,
@@ -278,6 +280,7 @@ impl RepresentationState {
             next_number: FIRST_SEGMENT_NUMBER,
             peak_bits_per_second: 0,
             period: 0,
+            first_start_ticks: None,
             fed_end_ns: 0,
             sent_event_id: 0,
             held: VecDeque::new(),
@@ -1224,11 +1227,26 @@ impl DashSink {
     }
 
     fn period_start(&self, period: usize) -> MediaTime {
-        // low-latency writes one Period
-        if let Some(presentation) = self.low_latency_presentation() {
-            return presentation.start;
+        match self.splices.period_start(period) {
+            Some(start) if period > 0 => start,
+            _ => self.presentation_start(),
         }
-        self.splices.period_start(period).unwrap_or(MediaTime::ZERO)
+    }
+
+    // the media time of the earliest audio or video, or of the text of a presentation without them
+    fn presentation_start(&self) -> MediaTime {
+        self.representation_indices()
+            .filter_map(|index| {
+                let state = self.representation_state(index);
+                let start = MediaTime {
+                    ticks: state.first_start_ticks?,
+                    timescale: state.track.timescale,
+                };
+                let is_text = matches!(state.track.entry, SampleEntryInfo::Text { .. });
+                Some((is_text, start))
+            })
+            .min_by_key(|(is_text, start)| (*is_text, start.as_ns()))
+            .map_or(MediaTime::ZERO, |(_, start)| start)
     }
 
     fn segment_base(
@@ -1432,11 +1450,7 @@ impl DashSink {
                 continue;
             }
             let start = self.period_start(period);
-            let start_secs = if self.low_latency {
-                0.0
-            } else {
-                start.as_secs()
-            };
+            let start_secs = start.as_secs() - self.presentation_start().as_secs();
             starts.push(start);
             if let Some(previous) = periods.last_mut() {
                 previous.duration_secs = Some(start_secs - previous.start_secs);
@@ -1495,7 +1509,7 @@ impl DashSink {
             duration_secs: if dynamic {
                 0.0
             } else {
-                end_secs - low_latency.map_or(0.0, |presentation| presentation.start.as_secs())
+                end_secs - self.presentation_start().as_secs()
             },
             dynamic,
             minimum_update_period_secs: milliseconds(self.minimum_update_period_ms)
@@ -1661,9 +1675,10 @@ impl DashSink {
         let Some(splice_ns) = self.splices.next_splice_ns() else {
             return Ok(false);
         };
-        Ok(run
-            .end_ns(&state.track.timeline())?
-            .is_some_and(|end_ns| end_ns > splice_ns + SPLICE_TOLERANCE_NS))
+        let timeline = state.track.timeline();
+        Ok(run.presented(&timeline)?.is_some_and(|span| {
+            ticks_to_ns(span.end, timeline.timescale) > splice_ns + SPLICE_TOLERANCE_NS
+        }))
     }
 
     // a new Period starts at the lead input's first keyframe at or after the splice time, and media of the other inputs past the splice time waits for it
@@ -1729,8 +1744,10 @@ impl DashSink {
 
     fn feed(&mut self, index: RepresentationIndex, run: MediaRun) -> Result<(), G2gError> {
         let state = &mut self.inputs[index.input].representations[index.track];
-        if let Some(end_ns) = run.end_ns(&state.track.timeline())? {
-            state.fed_end_ns = end_ns;
+        let timeline = state.track.timeline();
+        if let Some(presented) = run.presented(&timeline)? {
+            state.first_start_ticks.get_or_insert(presented.start);
+            state.fed_end_ns = ticks_to_ns(presented.end, timeline.timescale);
         }
         match run {
             MediaRun::Fmp4(fragment) => self.feed_fragment(index, fragment),
@@ -1990,7 +2007,7 @@ impl DashSink {
 
 impl MediaRun {
     // `None` without a moof, the rest of a fragment whose moof came in an earlier frame
-    fn end_ns(&self, track: &TrackTimeline) -> Result<Option<u64>, G2gError> {
+    fn presented(&self, track: &TrackTimeline) -> Result<Option<core::ops::Range<u64>>, G2gError> {
         // tsmux output can lack durations, and a frame at the splice time has to reach past it
         const SHORTEST_FRAME_NS: u64 = 3 * SPLICE_TOLERANCE_NS;
         match self {
@@ -1998,14 +2015,17 @@ impl MediaRun {
                 let Some(moof) = find_box(fragment, b"moof") else {
                     return Ok(None);
                 };
-                let presented = fragment_info(moof, fragment.len())?.presented(track);
-                Ok(presented.map(|span| ticks_to_ns(span.end, track.timescale)))
+                Ok(fragment_info(moof, fragment.len())?.presented(track))
             }
-            MediaRun::MpegTs(TsFrame { timing, .. }) => Ok(Some(
-                timing
+            MediaRun::MpegTs(TsFrame { timing, .. }) => {
+                let end_ns = timing
                     .pts_ns
-                    .saturating_add(timing.duration_ns.max(SHORTEST_FRAME_NS)),
-            )),
+                    .saturating_add(timing.duration_ns.max(SHORTEST_FRAME_NS));
+                Ok(Some(
+                    ns_to_ticks(timing.pts_ns, track.timescale)
+                        ..ns_to_ticks(end_ns, track.timescale),
+                ))
+            }
         }
     }
 
