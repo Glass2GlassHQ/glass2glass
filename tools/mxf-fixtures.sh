@@ -61,3 +61,10 @@ copy "$opatom" a
 
 clip="$fixtures/mxf_imf_pcm_clip.mxf"
 ffmpeg -v error -y -i "$clip" -map 0:a -c copy -f data "$clip.a.data"
+
+# gst's mxfmux writes A-law sound, which ffmpeg cannot, and ffmpeg decodes it
+alaw="$fixtures/mxf_alaw_gst.mxf"
+gst-launch-1.0 -q audiotestsrc num-buffers=3 samplesperbuffer=1600 \
+    ! audio/x-raw,rate=8000,channels=1 ! alawenc ! mxfmux ! filesink location="$alaw"
+copy "$alaw" a
+ffmpeg -v error -y -i "$alaw" -f s16le "$alaw.s16le"

@@ -570,16 +570,13 @@ const CONTAINER_LABEL: [u8; 13] = [
 const D10_MAPPING: u8 = 0x01;
 const MPEG_ES_MAPPING: u8 = 0x04;
 const PCM_MAPPING: u8 = 0x06;
+const ALAW_MAPPING: u8 = 0x0a;
 const JPEG2000_MAPPING: u8 = 0x0c;
 const AVC_MAPPING: u8 = 0x10;
 const VC3_MAPPING: u8 = 0x11;
 const PRORES_MAPPING: u8 = 0x1c;
 // the generic container mappings the demuxer reads no essence from, by the name decodebin reports
-const UNREAD_MAPPINGS: [(u8, &str); 3] = [
-    (0x02, "DV-DIF"),
-    (0x05, "uncompressed picture"),
-    (0x0a, "A-law audio"),
-];
+const UNREAD_MAPPINGS: [(u8, &str); 2] = [(0x02, "DV-DIF"), (0x05, "uncompressed picture")];
 
 pub(crate) fn essence_container_name(label: &Label) -> String {
     if *label == AVID_ESSENCE_CONTAINER {
@@ -603,9 +600,14 @@ pub(crate) fn essence_container_name(label: &Label) -> String {
 
 // byte 14 of the sound mappings: bwf and aes3, each frame then clip wrapped
 const PCM_CLIP_WRAPPINGS: [u8; 2] = [0x02, 0x04];
+const ALAW_CLIP_WRAPPING: u8 = 0x02;
 
 fn names_clip_wrapping(container: &Label) -> bool {
-    container[13] == PCM_MAPPING && PCM_CLIP_WRAPPINGS.contains(&container[14])
+    match container[13] {
+        PCM_MAPPING => PCM_CLIP_WRAPPINGS.contains(&container[14]),
+        ALAW_MAPPING => container[14] == ALAW_CLIP_WRAPPING,
+        _ => false,
+    }
 }
 
 const PICTURE_CODING: [u8; 12] = [
@@ -632,6 +634,9 @@ fn essence(descriptor: &LocalSet) -> Option<Essence> {
     let mapping = container[13];
     if mapping == PCM_MAPPING {
         return pcm(descriptor, PcmPacking::Packed);
+    }
+    if mapping == ALAW_MAPPING {
+        return sound(descriptor, AudioFormat::Alaw, PcmPacking::Packed);
     }
     if mapping == D10_MAPPING && SOUND_DESCRIPTORS.contains(&descriptor.kind) {
         return pcm(descriptor, PcmPacking::D10Aes3);
@@ -690,13 +695,17 @@ pub(crate) const QUANTIZATION_FORMATS: [(u32, AudioFormat); 3] = [
 ];
 
 fn pcm(descriptor: &LocalSet, packing: PcmPacking) -> Option<Essence> {
-    if !SOUND_DESCRIPTORS.contains(&descriptor.kind) {
-        return None;
-    }
     let bits = descriptor.u32(QUANTIZATION_BITS_TAG)?;
     let (_, format) = QUANTIZATION_FORMATS
         .into_iter()
         .find(|(depth, _)| *depth == bits)?;
+    sound(descriptor, format, packing)
+}
+
+fn sound(descriptor: &LocalSet, format: AudioFormat, packing: PcmPacking) -> Option<Essence> {
+    if !SOUND_DESCRIPTORS.contains(&descriptor.kind) {
+        return None;
+    }
     let channels = descriptor.u32(CHANNEL_COUNT_TAG)?;
     let max_channels = match packing {
         PcmPacking::Packed => MAX_CHANNELS,
@@ -710,7 +719,9 @@ fn pcm(descriptor: &LocalSet, packing: PcmPacking) -> Option<Essence> {
         return None;
     }
     let sample_rate = rate.numerator / rate.denominator;
-    if packing == PcmPacking::D10Aes3 && (sample_rate != D10_SAMPLE_RATE || bits == 32) {
+    if packing == PcmPacking::D10Aes3
+        && (sample_rate != D10_SAMPLE_RATE || format == AudioFormat::PcmS32Le)
+    {
         return None;
     }
     Some(Essence::Pcm {

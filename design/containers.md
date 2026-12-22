@@ -2261,9 +2261,9 @@ sub-descriptor whose `LinkedTrackID` names it. Byte 13 of the descriptor's
 essence container label gives the codec: MPEG ES (H.264 when the picture coding
 label is one of the AVC profiles, MPEG-4 Visual for its coding label, MPEG-2
 otherwise), D-10, AVC, JPEG 2000, VC-3 (`DnxHd`), ProRes (the variant from the
-picture coding label) and PCM (16, 24 or 32-bit from `QuantizationBits`). A
+picture coding label), A-law, and PCM (16, 24 or 32-bit from `QuantizationBits`). A
 WAVE descriptor under Avid's private container label is PCM too. The hook names
-every other essence (DV-DIF, A-law, uncompressed picture) to `decodebin`, which
+every other essence (DV-DIF, uncompressed picture) to `decodebin`, which
 fails with no decoder for it. A run-in of under 64 KiB before the header
 partition is skipped. Partition offsets in the random index pack count from the
 header partition, so the demuxer adds the run-in to them. A KLV key is either a

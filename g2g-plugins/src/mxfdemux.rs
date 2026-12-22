@@ -23,7 +23,7 @@ use g2g_core::{
     PropKind, PropValue, PropertySpec, Rate, Stream, StreamCollection, StreamType, VideoCodec,
 };
 
-use crate::avidemux::pcm_alternatives;
+use crate::avidemux::{audio_caps, pcm_alternatives};
 use crate::demuxseek::{DemuxSeek, TailRead};
 use crate::mkvdemux::{prores_stream_from_str, prores_stream_str};
 use crate::mxf::{
@@ -85,6 +85,7 @@ enum MxfStream {
     Pcm(AudioFormat),
 }
 
+const ALAW_STREAM: &str = "alaw";
 const DEFAULT_STREAM: MxfStream = MxfStream::Video(VideoCodec::H264);
 
 // the `stream=` names of the picture codecs besides prores, which goes by its profile
@@ -119,6 +120,7 @@ impl MxfStream {
                     .into_iter()
                     .map(|(_, format)| MxfStream::Pcm(format)),
             )
+            .chain([MxfStream::Pcm(AudioFormat::Alaw)])
     }
 
     fn name(self) -> &'static str {
@@ -128,6 +130,7 @@ impl MxfStream {
                 .into_iter()
                 .find_map(|(name, known)| (known == codec).then_some(name))
                 .expect("the mxf header parser maps only the codecs VIDEO_STREAM_NAMES lists"),
+            MxfStream::Pcm(AudioFormat::Alaw) => ALAW_STREAM,
             MxfStream::Pcm(format) => pcm_gst_format(format).expect("mxf sound is pcm"),
         }
     }
@@ -140,6 +143,9 @@ impl MxfStream {
         if let Some(codec) = codec {
             return Some(MxfStream::Video(codec));
         }
+        if name == ALAW_STREAM {
+            return Some(MxfStream::Pcm(AudioFormat::Alaw));
+        }
         let format = pcm_from_gst_format(name)?;
         QUANTIZATION_FORMATS
             .into_iter()
@@ -150,6 +156,7 @@ impl MxfStream {
     fn placeholder_caps(self) -> Vec<Caps> {
         match self {
             MxfStream::Video(codec) => Vec::from([container_video_caps(codec)]),
+            MxfStream::Pcm(AudioFormat::Alaw) => Vec::from([audio_caps(AudioFormat::Alaw, 0, 0)]),
             // a lone rate and channel wildcard cannot fixate
             MxfStream::Pcm(format) => pcm_alternatives(format),
         }
@@ -1468,7 +1475,7 @@ static ONE_PORT_PROPS: &[PropertySpec] = &[
     PropertySpec::new(
         "stream",
         PropKind::Str,
-        "essence to emit: h264 | mpeg2 | mpeg4 | jpeg2000 | dnxhd | prores-proxy | prores-lt | prores-standard | prores-hq | prores-4444 | prores-4444xq | S16LE | S24LE | S32LE",
+        "essence to emit: h264 | mpeg2 | mpeg4 | jpeg2000 | dnxhd | prores-proxy | prores-lt | prores-standard | prores-hq | prores-4444 | prores-4444xq | S16LE | S24LE | S32LE | alaw",
     )
     .with_default("h264"),
     PropertySpec::new(

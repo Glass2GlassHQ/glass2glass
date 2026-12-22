@@ -362,8 +362,8 @@ libraries installed.
   (`dva1` / `dvav`), compatibility id 6 from the VUI chroma siting, and the
   CMAF Dolby Vision brands (`dv58`, `chd1`, `clg1`).
 - **`h264parse` pts for fields with POC type 2:** each counts a whole frame period.
-- **MXF essences:** DV-DIF pictures, A-law sound, and uncompressed pictures
-  (the generic container's mapping and Avid's RGBA OP-Atom) in `mxfdemux`.
+- **MXF essences:** DV-DIF pictures and uncompressed pictures (the generic
+  container's mapping and Avid's RGBA OP-Atom) in `mxfdemux`.
 
 ## Codecs
 
