@@ -274,7 +274,6 @@ libraries installed.
   fragment is audio, since `parse_fragments` takes the first `moof`'s track.
 - `uridecodebin name=d d.video_0 ! ... d.audio_0 ! ...` on an MPD or an HLS playlist
   with separate audio: a fan-out has one source, so only the video stream has a port.
-- `playbin` on an MPD: choose the audio AdaptationSet by language.
 - `playbin` on an fMP4 HLS playlist with separate audio: play the audio beside
   `#closed-captions=`, and overlay a `SUBTITLES` rendition.
 - Properties that can change while a source runs (`SourceLoop::running_properties`)

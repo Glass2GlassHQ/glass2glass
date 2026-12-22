@@ -3767,38 +3767,34 @@ fn resolve_rendition(
     Some(crate::fetch::resolve_url(base_url, r.uri.as_ref()?))
 }
 
-/// Parse the `playbin uri=hls://...` rendition-language hints from the URI fragment:
-/// `#audio-lang=fr&subtitle-lang=en`. Returns the playlist `rest` with the
-/// fragment stripped, plus the requested audio and subtitle languages (`None` when
-/// absent). `subtitle-lang` / `text-lang` are accepted aliases. An HLS URL has no
-/// other place to carry a preference, so the fragment (never sent to the server)
-/// holds it.
-#[cfg(feature = "hls")]
-type HlsHints = (
-    Option<alloc::string::String>,
-    Option<alloc::string::String>,
-    Option<crate::ccextract::CcSource>,
-);
+// the streams a playlist or MPD URI asks for in its fragment, which is never sent to the server
+#[cfg(any(feature = "hls", feature = "dash"))]
+#[derive(Debug, Default)]
+pub(crate) struct StreamHints {
+    pub(crate) audio_language: Option<String>,
+    #[cfg(feature = "hls")]
+    subtitle_language: Option<String>,
+    #[cfg(feature = "hls")]
+    closed_captions: Option<crate::ccextract::CcSource>,
+}
 
-#[cfg(feature = "hls")]
-fn hls_lang_hints(rest: &str) -> (&str, HlsHints) {
-    let (url, frag) = rest.split_once('#').unwrap_or((rest, ""));
-    let (mut audio, mut subtitle, mut cc) = (None, None, None);
-    for kv in frag.split('&').filter(|s| !s.is_empty()) {
-        if let Some((k, v)) = kv.split_once('=') {
-            match k {
-                "audio-lang" => audio = Some(v.to_string()),
-                "subtitle-lang" | "text-lang" => subtitle = Some(v.to_string()),
-                // The file hooks' `#closed-captions=` (alias `#cc=`) carries the same
-                // in-SEI caption opt-in for HLS: captions are not discoverable from the
-                // playlist (they ride the video SEI, not a rendition), so the fragment
-                // selects the CEA-608 channel / CEA-708 service (M436).
-                "closed-captions" | "cc" => cc = parse_cc_source(v),
-                _ => {}
-            }
+// `uri` without its fragment, and the hints of `#audio-lang=fr&subtitle-lang=en`
+#[cfg(any(feature = "hls", feature = "dash"))]
+pub(crate) fn stream_hints(uri: &str) -> (&str, StreamHints) {
+    let (url, fragment) = uri.split_once('#').unwrap_or((uri, ""));
+    let mut hints = StreamHints::default();
+    for (key, value) in fragment.split('&').filter_map(|hint| hint.split_once('=')) {
+        match key {
+            "audio-lang" => hints.audio_language = Some(value.to_string()),
+            #[cfg(feature = "hls")]
+            "subtitle-lang" | "text-lang" => hints.subtitle_language = Some(value.to_string()),
+            // captions ride the video's SEI, so no playlist lists them
+            #[cfg(feature = "hls")]
+            "closed-captions" | "cc" => hints.closed_captions = parse_cc_source(value),
+            _ => {}
         }
     }
-    (url, (audio, subtitle, cc))
+    (url, hints)
 }
 
 /// An `hls://` URI's playlists, fetched and parsed: the origin URL every branch
@@ -4109,10 +4105,7 @@ pub fn hls_playbin(
     if parsed.rest.is_empty() {
         return Ok(None);
     }
-    // A `#audio-lang=` / `#subtitle-lang=` URI fragment carries the rendition
-    // language preference (HLS URIs have no other place for it); strip it off the
-    // playlist URL (M418).
-    let (url_rest, (audio_lang, subtitle_lang, cc)) = hls_lang_hints(parsed.rest);
+    let (url_rest, hints) = stream_hints(parsed.rest);
     let Some(playlists) = hls_url(parsed.scheme, url_rest).and_then(hls_playlists) else {
         return Ok(None);
     };
@@ -4128,7 +4121,7 @@ pub fn hls_playbin(
         source_url,
         variant.audio_group.as_deref(),
         crate::hls::MediaType::Audio,
-        audio_lang.as_deref(),
+        hints.audio_language.as_deref(),
     );
     let separate_audio = |audio_url: String| {
         let fanouts = playlists.separate_audio_fanouts(audio_url);
@@ -4140,7 +4133,7 @@ pub fn hls_playbin(
         };
         // An explicit `#closed-captions=` overlays the in-SEI captions onto the
         // fMP4 video (M436), the HLS analog of the file hooks' caption auto-plug.
-        if let Some(cc) = cc {
+        if let Some(cc) = hints.closed_captions {
             if let Some(g) = build_hls_fmp4_cc_overlay(reg, sinks, source_url, &init, cc)? {
                 return Ok(Some(g));
             }
@@ -4160,7 +4153,7 @@ pub fn hls_playbin(
         source_url,
         variant.subtitles_group.as_deref(),
         crate::hls::MediaType::Subtitles,
-        subtitle_lang.as_deref(),
+        hints.subtitle_language.as_deref(),
     );
 
     // An explicit `#closed-captions=` request overlays the in-SEI captions (M436),
@@ -4169,7 +4162,7 @@ pub fn hls_playbin(
     // subtitle rendition (matching the MKV / TS / MP4 hooks). The fMP4 variant is
     // handled above; here the variant is muxed TS, with an optional separate audio
     // rendition.
-    if let Some(cc) = cc {
+    if let Some(cc) = hints.closed_captions {
         if let Some(a) = &audio_url {
             if let Some(g) = build_hls_separate_cc_overlay(reg, sinks, source_url, &streams, a, cc)?
             {
@@ -4225,45 +4218,39 @@ pub fn hls_uri_fanout(_reg: &Registry, uri: &str) -> Result<Option<UriFanout>, P
     if parsed.rest.is_empty() {
         return Ok(None);
     }
-    let (url_rest, _hints) = hls_lang_hints(parsed.rest);
+    let (url_rest, _hints) = stream_hints(parsed.rest);
     Ok(hls_url(parsed.scheme, url_rest)
         .and_then(hls_playlists)
         .and_then(|playlists| playlists.fanout()))
 }
 
 #[cfg(all(test, feature = "hls"))]
-mod hls_hint_tests {
-    use super::hls_lang_hints;
+mod stream_hint_tests {
+    use super::{parse_cc_source, stream_hints};
 
     #[test]
     fn parses_language_hints_from_the_uri_fragment() {
-        use super::parse_cc_source;
-
-        // Both hints present: the URL is returned fragment-free.
-        let (url, (a, s, cc)) = hls_lang_hints("host/master.m3u8#audio-lang=fr&subtitle-lang=en");
+        let (url, hints) = stream_hints("host/master.m3u8#audio-lang=fr&subtitle-lang=en");
         assert_eq!(url, "host/master.m3u8");
-        assert_eq!(a.as_deref(), Some("fr"));
-        assert_eq!(s.as_deref(), Some("en"));
-        assert!(cc.is_none());
+        assert_eq!(hints.audio_language.as_deref(), Some("fr"));
+        assert_eq!(hints.subtitle_language.as_deref(), Some("en"));
+        assert!(hints.closed_captions.is_none());
 
-        // `text-lang` is an accepted alias for the subtitle hint; order-independent.
-        let (_, (a, s, cc)) = hls_lang_hints("h/x.m3u8#text-lang=de");
-        assert_eq!(a, None);
-        assert_eq!(s.as_deref(), Some("de"));
-        assert!(cc.is_none());
+        let (_, hints) = stream_hints("h/x.m3u8#text-lang=de");
+        assert_eq!(hints.audio_language, None);
+        assert_eq!(hints.subtitle_language.as_deref(), Some("de"));
+        assert!(hints.closed_captions.is_none());
 
-        // A `#closed-captions=` (alias `#cc=`) opt-in selects the in-SEI caption
-        // channel / service, alongside the language hints (M436).
-        let (url, (a, _s, cc)) = hls_lang_hints("h/x.m3u8#audio-lang=fr&closed-captions=cc1");
+        let (url, hints) = stream_hints("h/x.m3u8#audio-lang=fr&closed-captions=cc1");
         assert_eq!(url, "h/x.m3u8");
-        assert_eq!(a.as_deref(), Some("fr"));
-        assert_eq!(cc, parse_cc_source("cc1"));
-        let (_, (_, _, cc)) = hls_lang_hints("h/x.m3u8#cc=service-2");
-        assert_eq!(cc, parse_cc_source("service-2"));
+        assert_eq!(hints.audio_language.as_deref(), Some("fr"));
+        assert_eq!(hints.closed_captions, parse_cc_source("cc1"));
+        let (_, hints) = stream_hints("h/x.m3u8#cc=service-2");
+        assert_eq!(hints.closed_captions, parse_cc_source("service-2"));
 
-        // No fragment: no preferences, URL unchanged.
-        let (url, (a, s, cc)) = hls_lang_hints("h/x.m3u8");
+        let (url, hints) = stream_hints("h/x.m3u8");
         assert_eq!(url, "h/x.m3u8");
-        assert!(a.is_none() && s.is_none() && cc.is_none());
+        assert!(hints.audio_language.is_none() && hints.subtitle_language.is_none());
+        assert!(hints.closed_captions.is_none());
     }
 }

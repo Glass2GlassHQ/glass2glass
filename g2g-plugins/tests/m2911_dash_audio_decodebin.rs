@@ -44,7 +44,7 @@ async fn decodebin_decodes_the_audio_adaptation_set_dashsrc_plays() {
         let dir = work_dir("m2911", &format!("{encoding:?}"));
         let source = format!(
             "dashsrc location={} content-type=audio",
-            package(&dir, encoding, &tracks).await
+            package(&dir, encoding, &tracks, &["eng"]).await
         );
         let named = launch(&format!(
             "{source} ! {demuxer} stream=aac ! aacparse ! decodebin ! {APPSINK_SPACER}"

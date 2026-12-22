@@ -368,28 +368,32 @@ impl MasterPlaylist {
         language: Option<&str>,
     ) -> Option<&Rendition> {
         let group = self.renditions_in(media_type, group_id);
-        if let Some(pref) = language.map(str::trim).filter(|p| !p.is_empty()) {
-            if let Some(r) = group.iter().find(|r| {
-                r.language
-                    .as_deref()
-                    .is_some_and(|l| l.eq_ignore_ascii_case(pref))
-            }) {
-                return Some(r);
-            }
-            if let Some(r) = group.iter().find(|r| {
-                r.language
-                    .as_deref()
-                    .is_some_and(|l| lang_prefix_match(l, pref))
-            }) {
-                return Some(r);
-            }
-        }
-        group
-            .iter()
-            .find(|r| r.default)
+        language
+            .and_then(|wanted| {
+                select_by_language(&group, |rendition| rendition.language.as_deref(), wanted)
+            })
+            .or_else(|| group.iter().find(|r| r.default))
             .or_else(|| group.first())
             .copied()
     }
+}
+
+// the entry in `wanted`, else one in a regional form of it
+pub(crate) fn select_by_language<'a, T>(
+    entries: &'a [T],
+    language: impl Fn(&T) -> Option<&str>,
+    wanted: &str,
+) -> Option<&'a T> {
+    let wanted = wanted.trim();
+    if wanted.is_empty() {
+        return None;
+    }
+    let find = |matches: fn(&str, &str) -> bool| {
+        entries
+            .iter()
+            .find(|entry| language(entry).is_some_and(|listed| matches(listed, wanted)))
+    };
+    find(str::eq_ignore_ascii_case).or_else(|| find(lang_prefix_match))
 }
 
 /// True when `lang` is a regional refinement of the primary subtag `pref`, e.g.

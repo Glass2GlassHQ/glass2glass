@@ -169,7 +169,7 @@ pub(crate) async fn first_media(source: DashSrc) -> Result<Vec<FirstMedia>, G2gE
     let mut played_set: Option<&AdaptationSet> = None;
     for content in [source.content, Some(StreamType::Audio)] {
         let first = mpd.periods.iter().enumerate().find_map(|(index, period)| {
-            let set = period.adaptation_set(content)?;
+            let set = period.adaptation_set(content, &source.audio_language)?;
             Some((index, set, set.select(source.bandwidth_cap())?))
         });
         let Some((index, set, representation)) = first else {
@@ -462,6 +462,8 @@ pub struct DashSrc {
     tile_mode: TileMode,
     // None plays the video, or the first AdaptationSet without video
     pub(crate) content: Option<StreamType>,
+    // empty plays the first audio AdaptationSet
+    audio_language: String,
     shared_origin: Option<SharedOrigin>,
     cookies: String,
     bus: Option<BusHandle>,
@@ -475,8 +477,8 @@ pub struct DashSrc {
 
 impl DashSrc {
     pub fn new(url: impl Into<String>) -> Self {
-        Self {
-            url: url.into(),
+        let mut source = Self {
+            url: String::new(),
             max_bandwidth: 0,
             reload_interval_ms: 0,
             presentation_delay_ms: 0,
@@ -488,6 +490,7 @@ impl DashSrc {
             skip_hidden_tiles: false,
             tile_mode: TileMode::default(),
             content: None,
+            audio_language: String::new(),
             shared_origin: None,
             cookies: String::new(),
             bus: None,
@@ -496,7 +499,26 @@ impl DashSrc {
             probed: None,
             container: None,
             latency: LatencyReport::ZERO,
+        };
+        source.set_url(url.into());
+        source
+    }
+
+    fn set_url(&mut self, url: String) {
+        let (location, hints) = crate::uridecodebin::stream_hints(&url);
+        if let Some(language) = hints.audio_language {
+            self.audio_language = language;
+            self.url = String::from(location);
+        } else {
+            self.url = url;
         }
+    }
+
+    /// Play the first audio AdaptationSet in `language`, or in a regional form
+    /// of it, when one is listed. A `#audio-lang=` fragment on the URL sets it too.
+    pub fn with_audio_language(mut self, language: impl Into<String>) -> Self {
+        self.audio_language = language.into();
+        self
     }
 
     /// Consume each segment chunk by chunk as it arrives: the response
@@ -756,7 +778,7 @@ impl DashSrc {
             .iter()
             .find_map(|period| {
                 period
-                    .adaptation_set(self.content)?
+                    .adaptation_set(self.content, &self.audio_language)?
                     .select(self.bandwidth_cap())
             })
             .map(container_of);
@@ -898,7 +920,7 @@ impl SourceLoop for DashSrc {
                 // an explicit `SegmentList`, or a `sidx`-indexed `SegmentBase` all
                 // resolve to one ordered segment list (see `load_rep`). Pick the
                 // Representation fitting the current estimate (or the user cap).
-                let Some(set) = period.adaptation_set(self.content) else {
+                let Some(set) = period.adaptation_set(self.content, &self.audio_language) else {
                     if period_idx + 1 < mpd.periods.len() {
                         // an ad Period can lack the audio or the video of the others
                         period_idx += 1;
@@ -1426,7 +1448,7 @@ impl SourceLoop for DashSrc {
     fn set_property(&mut self, name: &str, value: PropValue) -> Result<(), PropError> {
         match name {
             "location" => {
-                self.url = String::from(value.as_str().ok_or(PropError::Type)?);
+                self.set_url(String::from(value.as_str().ok_or(PropError::Type)?));
                 Ok(())
             }
             "max-bandwidth" => match value {
@@ -1489,6 +1511,10 @@ impl SourceLoop for DashSrc {
                 self.cookies = String::from(cookies);
                 Ok(())
             }
+            AUDIO_LANGUAGE => {
+                self.audio_language = String::from(value.as_str().ok_or(PropError::Type)?);
+                Ok(())
+            }
             CONTENT_TYPE => {
                 self.content = match value.as_str().ok_or(PropError::Type)? {
                     "auto" => None,
@@ -1514,6 +1540,7 @@ impl SourceLoop for DashSrc {
             "skip-hidden-tiles" => Some(PropValue::Bool(self.skip_hidden_tiles)),
             "tile-mode" => Some(PropValue::Str(String::from(self.tile_mode.nick()))),
             "cookies" => Some(PropValue::Str(self.cookies.clone())),
+            AUDIO_LANGUAGE => Some(PropValue::Str(self.audio_language.clone())),
             CONTENT_TYPE => Some(PropValue::Str(String::from(
                 self.content.map_or("auto", StreamType::name),
             ))),
@@ -1527,6 +1554,7 @@ impl SourceLoop for DashSrc {
 }
 
 const CONTENT_TYPE: &str = "content-type";
+const AUDIO_LANGUAGE: &str = "audio-lang";
 
 static DASHSRC_PROPS: &[PropertySpec] = &[
     PropertySpec::new(
@@ -1535,6 +1563,11 @@ static DASHSRC_PROPS: &[PropertySpec] = &[
         "which AdaptationSet to play: video, audio, or auto for the video and else the first one",
     )
     .with_default("auto"),
+    PropertySpec::new(
+        AUDIO_LANGUAGE,
+        PropKind::Str,
+        "language of the audio AdaptationSet to play, such as en, when the MPD lists it",
+    ),
     PropertySpec::new("location", PropKind::Str, "MPD manifest URL (.mpd)"),
     PropertySpec::new(
         "max-bandwidth",

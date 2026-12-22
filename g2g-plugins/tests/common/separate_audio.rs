@@ -14,7 +14,7 @@ use g2g_core::frame::FrameTiming;
 use g2g_core::runtime::LaunchFactory;
 use g2g_core::{
     AsyncElement, ByteStreamEncoding, Caps, CapsConstraint, ConfigureOutcome, G2gError,
-    MultiInputElement, OutputSink, PipelinePacket, PropValue, Segment, StreamType,
+    MultiInputElement, OutputSink, PipelinePacket, PropValue, Segment, StreamType, Tag, TagList,
 };
 use g2g_plugins::hlsmultivariantsink::HlsMultivariantSink;
 use g2g_plugins::tsmuxn::TsMux;
@@ -28,8 +28,8 @@ pub(crate) const CONTAINERS: [ByteStreamEncoding; 2] =
     [ByteStreamEncoding::IsoBmff, ByteStreamEncoding::MpegTs];
 const VIDEO_LATENESS_NS: u64 = 200_000_000;
 const CLOCK_SINK: &str = "firstframeclock";
-// a decoder can count time in units of 100 ns
-const TOLERANCE_NS: u64 = 1_000;
+// one tick of the 90 kHz clock MPEG-TS counts time in
+const TOLERANCE_NS: u64 = 11_112;
 
 static FIRST_RUNNING_TIMES: Mutex<BTreeMap<&str, u64>> = Mutex::new(BTreeMap::new());
 
@@ -87,12 +87,22 @@ pub(crate) async fn source_tracks() -> [Track; 2] {
 async fn mux_tracks(
     encoding: ByteStreamEncoding,
     tracks: &[Track],
+    audio_languages: &[&str],
 ) -> Vec<Vec<(Vec<u8>, FrameTiming)>> {
     let mut inputs = Vec::new();
-    for Track { caps, frames } in tracks {
+    for (input, Track { caps, frames }) in tracks.iter().enumerate() {
+        let language = input
+            .checked_sub(1)
+            .and_then(|rendition| audio_languages.get(rendition));
+        let tags: TagList = language
+            .map(|language| Tag::Language((*language).into()))
+            .into_iter()
+            .collect();
         inputs.push(match encoding {
-            ByteStreamEncoding::MpegTs => mux(TsMux::new(1), caps, frames).await,
-            _ => mux(cmaf_mux(), caps, frames).await,
+            ByteStreamEncoding::MpegTs => {
+                mux(TsMux::new(1).with_track_tags(0, tags), caps, frames).await
+            }
+            _ => mux(cmaf_mux().with_track_tags(0, tags), caps, frames).await,
         });
     }
     inputs
@@ -108,7 +118,7 @@ pub(crate) async fn package_hls(
     audio_languages: &[&str],
 ) -> String {
     let master = dir.join("master.m3u8");
-    let inputs = mux_tracks(encoding, tracks).await;
+    let inputs = mux_tracks(encoding, tracks, audio_languages).await;
     let mut sink = HlsMultivariantSink::new(inputs.len());
     let mut set = |name: &str, value| sink.set_property(name, value).unwrap();
     let text = |value: &str| PropValue::Str(value.to_string());
@@ -144,13 +154,14 @@ pub(crate) async fn package_hls(
     file_uri(&master)
 }
 
-// an AdaptationSet for the video and one for the audio
+// an AdaptationSet for the video and one for each audio language
 pub(crate) async fn package(
     dir: &Path,
     encoding: ByteStreamEncoding,
-    tracks: &[Track; 2],
+    tracks: &[Track],
+    audio_languages: &[&str],
 ) -> String {
-    let inputs = mux_tracks(encoding, tracks).await;
+    let inputs = mux_tracks(encoding, tracks, audio_languages).await;
     let mut sink = dash_sink(dir, inputs.len(), 1);
     feed_segments(&mut sink, encoding, &inputs).await;
     end_inputs(&mut sink, inputs.len()).await;

@@ -1093,8 +1093,10 @@ as before.
   tile set included. It declines an encrypted track, whose keys can come from the MPD's license server during the
   run, and both then plug `fmp4demux`. `dash_playbin` and `dash_uri_fanout` build
   the `playbin` and named-pad forms from the same media. `playbin` plays a separate
-  audio AdaptationSet from a second `dashsrc`. The two share the presentation time at
-  running time 0, so a track that starts late keeps its distance. When nothing
+  audio AdaptationSet from a second `dashsrc`. `#audio-lang=fr` on the URI picks
+  its language, as it picks an HLS rendition, and `dashsrc` has it as `audio-lang`. The
+  first audio set plays when none is in that language. The two
+  `dashsrc` share the presentation time at running time 0, so a track that starts late keeps its distance. When nothing
   matches at the first byte, the sniff scans the header for an ADTS, AC-3,
   MPEG audio or MPEG-PS stream that starts later (a file cut mid-frame, or
   padded after its ID3v2 tag). An audio stream found there needs five frame

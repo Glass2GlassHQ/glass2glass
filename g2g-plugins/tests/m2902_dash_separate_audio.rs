@@ -35,7 +35,7 @@ async fn playbin_plays_separate_audio_in_time_with_the_video() {
     let tracks = late_video_tracks().await;
     for encoding in CONTAINERS {
         let dir = work_dir("m2902", &format!("playbin-{encoding:?}"));
-        let uri = package(&dir, encoding, &tracks).await;
+        let uri = package(&dir, encoding, &tracks, &["eng"]).await;
         assert_plays_in_time(&uri, &tracks).await;
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -47,7 +47,7 @@ async fn decodebin_after_dashsrc_decodes_either_container() {
     let mut decoded = Vec::new();
     for encoding in CONTAINERS {
         let dir = work_dir("m2902", &format!("decodebin-{encoding:?}"));
-        let uri = package(&dir, encoding, &tracks).await;
+        let uri = package(&dir, encoding, &tracks, &["eng"]).await;
         for line in [
             format!("dashsrc location={uri} ! decodebin"),
             format!("uridecodebin uri={uri}"),
@@ -70,7 +70,7 @@ async fn content_type_picks_the_audio_adaptation_set() {
         .collect();
     for (encoding, demuxer) in CONTAINERS.into_iter().zip(["qtdemux", "tsdemux"]) {
         let dir = work_dir("m2902", &format!("audio-{encoding:?}"));
-        let uri = package(&dir, encoding, &tracks).await;
+        let uri = package(&dir, encoding, &tracks, &["eng"]).await;
         let line = format!("dashsrc location={uri} content-type=audio ! {demuxer} stream=aac");
         assert!(launch(&line).await.concat() == audio, "{encoding:?}");
         let _ = std::fs::remove_dir_all(&dir);

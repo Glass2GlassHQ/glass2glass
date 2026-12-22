@@ -31,8 +31,8 @@ use g2g_core::StreamType;
 use roxmltree::{Document, ExpandedName, Node};
 
 use crate::bereader::{take_be_u16, take_be_u32, take_be_u64};
-use crate::hls::select_by_bandwidth;
 pub use crate::hls::ByteRange;
+use crate::hls::{select_by_bandwidth, select_by_language};
 use crate::xmlutil::{parse_xs_datetime, xml_escape};
 
 /// One selectable Representation (a single quality rendition).
@@ -1090,16 +1090,29 @@ impl Period {
     /// (the overall highest when `None`, the lowest when nothing fits), from the
     /// video AdaptationSet, or the first one when there is no video.
     pub fn select(&self, max_bandwidth: Option<u64>) -> Option<&Representation> {
-        self.adaptation_set(None)?.select(max_bandwidth)
+        self.adaptation_set(None, "")?.select(max_bandwidth)
     }
 
-    // the first set of `content`, or the video, else the first set, for `None`
-    pub(crate) fn adaptation_set(&self, content: Option<StreamType>) -> Option<&AdaptationSet> {
-        let mut sets = self.adaptation_sets.iter();
+    // the first set of `content`, or the video, else the first set, for `None`, and the audio in `audio_language` if any
+    pub(crate) fn adaptation_set(
+        &self,
+        content: Option<StreamType>,
+        audio_language: &str,
+    ) -> Option<&AdaptationSet> {
+        let first_of = |content| self.adaptation_sets.iter().find(|set| set.carries(content));
+        let audio_in_language = || {
+            let audio: Vec<&AdaptationSet> = self
+                .adaptation_sets
+                .iter()
+                .filter(|set| set.carries(StreamType::Audio))
+                .collect();
+            select_by_language(&audio, |set| set.lang.as_deref(), audio_language).copied()
+        };
         match content {
-            Some(content) => sets.find(|set| set.carries(content)),
-            None => sets
-                .find(|set| set.carries(StreamType::Video))
+            Some(StreamType::Audio) => audio_in_language().or_else(|| first_of(StreamType::Audio)),
+            Some(content) => first_of(content),
+            None => first_of(StreamType::Video)
+                .or_else(audio_in_language)
                 .or_else(|| self.adaptation_sets.first()),
         }
     }
