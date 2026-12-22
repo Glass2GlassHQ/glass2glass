@@ -34,12 +34,12 @@ use crate::video_pts_synth::{backfill_leading_pts_90khz, LeadingUnits, VideoPtsS
 /// reads the 192-byte M2TS and 204-byte DVB-ASI strides around it.
 pub const TS_PACKET_LEN: usize = 188;
 // a 4-byte arrival timestamp precedes each packet
-const M2TS_PACKET_STRIDE: usize = 192;
+pub(crate) const M2TS_PACKET_STRIDE: usize = 192;
 // 16 parity bytes follow each packet
 const DVB_ASI_PACKET_STRIDE: usize = 204;
 const PACKET_STRIDES: [usize; 3] = [TS_PACKET_LEN, M2TS_PACKET_STRIDE, DVB_ASI_PACKET_STRIDE];
 const STRIDE_LOCK_PACKETS: usize = 4;
-const M2TS_TIMESTAMP_PREFIX_LEN: usize = M2TS_PACKET_STRIDE - TS_PACKET_LEN;
+pub(crate) const M2TS_TIMESTAMP_PREFIX_LEN: usize = M2TS_PACKET_STRIDE - TS_PACKET_LEN;
 
 /// The byte every TS packet starts with, what a probe resyncs to.
 pub const SYNC_BYTE: u8 = 0x47;
@@ -928,7 +928,6 @@ impl TsDemuxer {
         }
     }
 
-    // counts input bytes that belong to no packet, so a unit's offset still matches the byte stream
     fn skip_input(&mut self, bytes: usize) {
         self.input_bytes = self.input_bytes.saturating_add(bytes as u64);
     }
@@ -942,21 +941,15 @@ impl TsDemuxer {
         let afc = (pkt[3] >> 4) & 0x03;
         let continuity_counter = pkt[3] & 0x0F;
         let has_adaptation_field = afc & 0x02 != 0;
-        let discontinuity =
-            has_adaptation_field && pkt[4] > 0 && pkt[5] & DISCONTINUITY_INDICATOR != 0;
+        let discontinuity = adaptation_flag(pkt, DISCONTINUITY_INDICATOR);
         let table = self.psi_table_of(pid);
         let on_pcr_pid = self.active_program().and_then(|program| program.pcr_pid) == Some(pid);
-        let pcr_27mhz = on_pcr_pid.then(|| adaptation_field_pcr(pkt)).flatten();
-        if let Some(pcr_27mhz) = pcr_27mhz {
-            self.latest_pcr_90khz = Some(pcr_27mhz / SYSTEM_CLOCK_TICKS_PER_90KHZ);
+        let pcr = on_pcr_pid.then(|| packet_pcr(pkt)).flatten();
+        if let Some(pcr) = pcr {
+            self.latest_pcr_90khz = Some(pcr.pcr_27mhz / SYSTEM_CLOCK_TICKS_PER_90KHZ);
         }
         if self.pcr_only {
-            if let Some(pcr_27mhz) = pcr_27mhz {
-                self.pcr_samples.push(PcrSample {
-                    pcr_27mhz,
-                    discontinuity,
-                });
-            }
+            self.pcr_samples.extend(pcr);
             if table.is_none() {
                 return;
             }
@@ -1764,11 +1757,22 @@ pub fn ticks_90khz_to_ns(ticks: u64) -> u64 {
     (ticks as u128 * 1_000_000_000 / 90_000) as u64
 }
 
-// ISO/IEC 13818-1 2.4.3.5: a 33-bit 90 kHz base then a 9-bit extension, after the adaptation flags
-fn adaptation_field_pcr(pkt: &[u8; TS_PACKET_LEN]) -> Option<u64> {
+pub(crate) fn packet_pid(pkt: &[u8; TS_PACKET_LEN]) -> u16 {
+    (u16::from(pkt[1] & 0x1F) << 8) | u16::from(pkt[2])
+}
+
+fn adaptation_flag(pkt: &[u8; TS_PACKET_LEN], flag: u8) -> bool {
     let has_adaptation_field = (pkt[3] >> 4) & 0x02 != 0;
-    let af_len = pkt[4] as usize;
-    if !has_adaptation_field || af_len < 1 + PCR_FIELD_LEN || pkt[5] & AF_FLAG_PCR == 0 {
+    has_adaptation_field && pkt[4] > 0 && pkt[5] & flag != 0
+}
+
+pub(crate) fn is_random_access_point(pkt: &[u8; TS_PACKET_LEN]) -> bool {
+    adaptation_flag(pkt, AF_FLAG_RANDOM_ACCESS)
+}
+
+// ISO/IEC 13818-1 2.4.3.5: a 33-bit 90 kHz base then a 9-bit extension, after the adaptation flags
+pub(crate) fn packet_pcr(pkt: &[u8; TS_PACKET_LEN]) -> Option<PcrSample> {
+    if !adaptation_flag(pkt, AF_FLAG_PCR) || usize::from(pkt[4]) < 1 + PCR_FIELD_LEN {
         return None;
     }
     let field = &pkt[6..6 + PCR_FIELD_LEN];
@@ -1778,7 +1782,32 @@ fn adaptation_field_pcr(pkt: &[u8; TS_PACKET_LEN]) -> Option<u64> {
         | (u64::from(field[3]) << 1)
         | (u64::from(field[4]) >> 7);
     let extension = (u64::from(field[4] & 0x01) << 8) | u64::from(field[5]);
-    Some(base * SYSTEM_CLOCK_TICKS_PER_90KHZ + extension)
+    Some(PcrSample {
+        pcr_27mhz: base * SYSTEM_CLOCK_TICKS_PER_90KHZ + extension,
+        discontinuity: adaptation_flag(pkt, DISCONTINUITY_INDICATOR),
+    })
+}
+
+/// Takes a transport stream in order, cut by [`TsPacketSplitter`].
+pub trait TsPacketReader {
+    /// Bytes that belong to no packet, a 192-byte stream's first timestamp among them.
+    fn skipped(&mut self, bytes: &[u8]);
+
+    /// One packet from its sync byte up to the next packet's, so 188, 192 or 204
+    /// bytes, or fewer at the end of the stream.
+    fn packet(&mut self, stride_bytes: &[u8]);
+}
+
+impl TsPacketReader for TsDemuxer {
+    // counted, so a unit's offset still matches the byte stream
+    fn skipped(&mut self, bytes: &[u8]) {
+        self.skip_input(bytes.len());
+    }
+
+    fn packet(&mut self, stride_bytes: &[u8]) {
+        self.push_packet(&stride_bytes[..TS_PACKET_LEN]);
+        self.skip_input(stride_bytes.len() - TS_PACKET_LEN);
+    }
 }
 
 #[derive(Debug, Default)]
@@ -1803,13 +1832,13 @@ impl TsPacketSplitter {
         Self::default()
     }
 
-    pub fn push(&mut self, bytes: &[u8], demuxer: &mut TsDemuxer) {
+    pub fn push(&mut self, bytes: &[u8], reader: &mut impl TsPacketReader) {
         self.buffer.extend_from_slice(bytes);
-        self.split(demuxer, false);
+        self.split(reader, false);
     }
 
-    pub fn finish(&mut self, demuxer: &mut TsDemuxer) {
-        self.split(demuxer, true);
+    pub fn finish(&mut self, reader: &mut impl TsPacketReader) {
+        self.split(reader, true);
         self.buffer.clear();
     }
 
@@ -1818,7 +1847,7 @@ impl TsPacketSplitter {
         self.locked_stride = None;
     }
 
-    fn split(&mut self, demuxer: &mut TsDemuxer, end_of_stream: bool) {
+    fn split(&mut self, reader: &mut impl TsPacketReader, end_of_stream: bool) {
         let mut start = 0;
         let mut read = 0;
         loop {
@@ -1865,12 +1894,13 @@ impl TsPacketSplitter {
             if packet_start.len() < stride && !end_of_stream {
                 break;
             }
-            demuxer.skip_input(start - read);
-            demuxer.push_packet(&packet_start[..TS_PACKET_LEN]);
-            read = start + TS_PACKET_LEN;
-            start += stride.min(packet_start.len());
+            let end = start + stride.min(packet_start.len());
+            reader.skipped(&self.buffer[read..start]);
+            reader.packet(&self.buffer[start..end]);
+            read = end;
+            start = end;
         }
-        demuxer.skip_input(start - read);
+        reader.skipped(&self.buffer[read..start]);
         self.buffer.drain(..start);
     }
 }
@@ -3372,14 +3402,7 @@ impl TsMuxer {
                 return;
             }
             if !self.write_due_pcr_only_packets(None, out) {
-                ts_packet(
-                    PID_NULL,
-                    false,
-                    0,
-                    AdaptationField::NONE,
-                    &[NULL_PAYLOAD_BYTE; TS_PAYLOAD_MAX],
-                    out,
-                );
+                null_packet(out);
             }
         }
     }
@@ -3753,6 +3776,17 @@ impl AdaptationField {
         };
         pcr | random_access
     }
+}
+
+pub(crate) fn null_packet(out: &mut Vec<u8>) {
+    ts_packet(
+        PID_NULL,
+        false,
+        0,
+        AdaptationField::NONE,
+        &[NULL_PAYLOAD_BYTE; TS_PAYLOAD_MAX],
+        out,
+    );
 }
 
 /// Write one 188-byte TS packet to `out`: a payload of up to 184 bytes, padded
@@ -5101,7 +5135,10 @@ pub(crate) mod tests {
         packet[4] = (TS_PACKET_LEN - 5) as u8;
         packet[5] = AF_FLAG_PCR;
         packet[6..6 + PCR_FIELD_LEN].copy_from_slice(&written);
-        assert_eq!(adaptation_field_pcr(&packet), Some(PCR_27MHZ));
+        assert_eq!(
+            packet_pcr(&packet).map(|pcr| pcr.pcr_27mhz),
+            Some(PCR_27MHZ)
+        );
     }
 
     #[test]

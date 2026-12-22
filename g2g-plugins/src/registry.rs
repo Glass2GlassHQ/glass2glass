@@ -1490,6 +1490,10 @@ pub fn default_registry() -> Registry {
     reg.register_launch(LaunchFactory::of::<TsDemux>("tsdemux", || {
         Box::new(TsDemux::new())
     }));
+    reg.register_launch(LaunchFactory::of::<crate::tsparse::TsParse>(
+        "tsparse",
+        || Box::new(crate::tsparse::TsParse::new()),
+    ));
     reg.register_launch(LaunchFactory::of::<crate::mpegtslivesrc::MpegTsLiveSrc>(
         "mpegtslivesrc",
         || Box::new(crate::mpegtslivesrc::MpegTsLiveSrc::new()),

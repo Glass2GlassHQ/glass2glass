@@ -918,6 +918,10 @@ pub mod mpegts;
 mod jpegxs;
 // The CRCs MPEG-2 PSI sections, Ogg pages, FLAC frames and GDP headers carry.
 pub mod mpegcrc;
+// unwrapped PCRs mapped onto nanoseconds, for tsparse and mpegtslivesrc
+mod pcrtimeline;
+// MPEG-TS packet alignment and PCR timestamps
+pub mod tsparse;
 // MPEG-TS demuxer element (no_std): Caps::ByteStream{MpegTs} -> H.264, wrapping
 // the mpegts parser.
 pub mod tsdemux;

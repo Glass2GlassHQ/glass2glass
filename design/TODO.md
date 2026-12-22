@@ -342,6 +342,8 @@ libraries installed.
 
 ## Containers
 
+- `tsparse program_%u` pads: one pad per program of a multi-program stream, with
+  the packets of that program's PIDs.
 - FLAC tracks in MP4 (the `fLaC` sample entry with its `dfLa` box): `mp4mux`
   writes none and the MP4 demuxers read none.
 - **FLV:** Speex decode (no Speex encoder exists anywhere to build a validated
@@ -480,7 +482,7 @@ unless it says otherwise.
 - **Bayer:** Bayer formats from `libcamerasrc`, and `v4l2src` Bayer capture
   when the driver row stride is under the width rounded up to four pixels.
 - **Containers:** `mxfmux`, `asfdemux` / `asfmux` / `asfparse`,
-  `rmdemux` / `rademux`, `mpegpsmux`, `mplex`, `atscmux`, `tsparse`,
+  `rmdemux` / `rademux`, `mpegpsmux`, `mplex`, `atscmux`,
   `matroskaparse`, `oggparse` / `ogmaudioparse` / `ogmvideoparse` /
   `ogmtextparse` / `oggaviparse`, `3gppmux` / `ismlmux` / `mj2mux` (mp4mux
   brands), `qtmoovrecover`, `avisubtitle`, `pcapparse` /

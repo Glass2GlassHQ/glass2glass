@@ -308,6 +308,32 @@ and the ports send the `Flush` ahead of the `Segment`.
 Any flush also re-arms each port's `CapsChanged`, its in-band config and the
 MPEG-2 tune-in, so the restarted stream carries them again.
 
+### tsparse
+
+`tsparse` sends a transport stream on in buffers of whole packets, `alignment`
+packets each, with the bytes between packets dropped. M2TS and DVB-ASI packets
+keep their timestamp or parity. At `alignment=0` each input buffer gives one
+output buffer. At EOS the last buffer is filled up with null packets.
+`split-on-rai` starts a new buffer at each random access point.
+
+`TsPacketSplitter` hands each packet to a `TsPacketReader`, which `TsDemuxer` and
+`tsparse` implement. The PCR arithmetic is in `pcrtimeline.rs`, shared with
+`mpegtslivesrc`.
+
+`set-timestamps` holds the packets until the next PCR on `pcr-pid`, then spreads
+the time between the two PCRs evenly over the bytes between them. A buffer gets
+the time of its last packet, as in gst. With `smoothing-latency` a PCR closer than
+that to the last one used is skipped, so the spread covers a longer stretch. The
+first PCR gets the input's timestamp, and on a live path the running time at which
+it arrives. A PCR that goes back, is flagged as a discontinuity or lands more than
+15 s ahead continues from where the byte rate of the last interval puts it. So do
+the packets behind the last PCR, which gst's `tsparse` all gives that PCR's time.
+At most 16 MiB is held, so a stream without a PCR still passes.
+
+The times run at the sender's clock rate with no correction towards the local
+clock, gst's `skew-corrections`. A live pipeline that runs for hours puts
+`mpegtslivesrc` in front, which makes the sender's clock the pipeline's.
+
 ### Timestamping unstamped access units
 
 A conforming mux need only carry a PES timestamp every 700 ms, so most access
