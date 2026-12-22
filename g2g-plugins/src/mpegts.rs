@@ -1964,10 +1964,6 @@ pub(crate) fn starts_unit(packet: &[u8; TS_PACKET_LEN]) -> bool {
     packet[1] & PUSI_FLAG != 0
 }
 
-pub(crate) fn packet_pid(packet: &[u8; TS_PACKET_LEN]) -> u16 {
-    u16::from_be_bytes([packet[1] & 0x1F, packet[2]])
-}
-
 // `None` for a packet without a payload or a sync byte
 pub(crate) fn packet_payload(packet: &[u8; TS_PACKET_LEN]) -> Option<&[u8]> {
     let afc = (packet[3] >> 4) & 0x03;
