@@ -82,6 +82,7 @@ use crate::mux::{
 };
 use crate::ogg::{is_theora_header, THEORA_HEADER_TYPES, THEORA_MAGIC};
 use crate::subparse::frame_subtitle_block;
+use crate::tagproperty::TagsProperty;
 use crate::uncompressedvideo::raw_video_fourcc;
 use crate::waveformat::wave_format_ex;
 
@@ -149,6 +150,7 @@ pub(crate) const MKV_MUX_PROPS: &[PropertySpec] = &[
         "composition and ancillary page an S_DVBSUB track declares when the stream carries no page-id config",
     )
     .with_default("1"),
+    TagsProperty::SPEC,
     LIVE_MUX_LATENCY_PROPERTY,
 ];
 
@@ -299,7 +301,7 @@ pub struct MkvMuxN {
     /// The buffered file bytes in `seekable` mode.
     pending: Vec<u8>,
     /// Whole-file metadata, written as an untargeted `Tag`.
-    tags: TagList,
+    tags: TagsProperty,
     /// Per-input metadata, written as `Targets`-scoped `Tag`s in the same `Tags`
     /// element. One (possibly empty) list per input pad.
     track_tags: Vec<TagList>,
@@ -327,7 +329,7 @@ impl MkvMuxN {
             cues_emitted: false,
             settings: MkvMuxSettings::default(),
             pending: Vec::new(),
-            tags: TagList::new(),
+            tags: TagsProperty::default(),
             track_tags: alloc::vec![TagList::new(); inputs],
             chapters: Vec::new(),
             text_seq: alloc::vec![0; inputs],
@@ -338,7 +340,7 @@ impl MkvMuxN {
 
     /// Attach whole-file metadata, written as a `Tags` element in the header.
     pub fn with_tags(mut self, tags: TagList) -> Self {
-        self.tags = tags;
+        self.tags.set_list(tags);
         self
     }
 
@@ -1084,6 +1086,9 @@ impl MultiInputElement for MkvMuxN {
         if self.deadline.get_property(name).is_some() {
             return self.deadline.set_property(name, value);
         }
+        if name == TagsProperty::SPEC.name {
+            return self.tags.set(value.as_str().ok_or(PropError::Type)?);
+        }
         let stale = default_page_blob(self.settings.dvbsub_page_id);
         self.settings.set_property(name, value)?;
         if name != "dvbsub-page-id" {
@@ -1107,6 +1112,9 @@ impl MultiInputElement for MkvMuxN {
     }
 
     fn get_property(&self, name: &str) -> Option<PropValue> {
+        if name == TagsProperty::SPEC.name {
+            return self.tags.value();
+        }
         self.settings
             .get_property(name)
             .or_else(|| self.deadline.get_property(name))
@@ -1204,7 +1212,7 @@ impl MultiInputElement for MkvMuxN {
                     .flatten()
                     .map(|init| track_config(init, subtitle_format))
                     .collect();
-                let (global, per_track) = split_tags(&self.tags, &self.track_tags);
+                let (global, per_track) = split_tags(self.tags.tags(), &self.track_tags);
                 let mut mux = MatroskaMuxer::new_multi(configs)
                     .with_tags(global)
                     .with_chapters(self.chapters.clone());

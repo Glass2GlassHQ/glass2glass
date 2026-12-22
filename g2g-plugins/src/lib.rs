@@ -1041,6 +1041,8 @@ mod aes_ctr;
 mod decodetimestamper;
 // Matroska / WebM demuxer parsing core (no_std): EBML -> Tracks + Cluster frames.
 pub mod matroska;
+#[cfg(feature = "std")]
+mod matroskaspherical;
 // Matroska / WebM demuxer element (no_std): Caps::ByteStream{Matroska} -> one
 // selected elementary stream, wrapping the matroska parser.
 pub mod mkvdemux;

@@ -968,6 +968,15 @@ type 151) posts `SphericalProjection::OmafCubemap`, whose fixed face layout no
 `cbmp` layout describes, so `mp4mux` logs a warning and writes no `sv3d` for it.
 The `tags` property names it `omaf-cubemap`.
 
+`matroskamux` writes both tags in the track's `Video` element, and leaves them out
+of the `Tags` element: `StereoMode` for mono, left-right, top-bottom and
+right-left, and `Projection` with a `ProjectionPrivate` that holds the `equi` or
+`cbmp` box's payload and the pose in degrees. Its `tags` property takes the same
+text as `mp4mux`'s. `matroskademux` reads them back into the video track's
+`StreamTag`, skipping an interlaced or anaglyph `StereoMode` and a mesh or
+rectangular projection. `m2889_matroska_spherical_video` checks that the
+`Projection` element is ffmpeg's byte for byte.
+
 A sphere rotation SEI (payload type 154) behind a projection SEI sets the
 mapping's pose. H.265 turns the picture about fixed axes, yaw first, with pitch
 positive downwards. `prhd` turns it about the turned axes with pitch positive

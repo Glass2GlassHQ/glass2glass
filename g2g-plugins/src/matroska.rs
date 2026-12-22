@@ -1627,7 +1627,7 @@ fn parse_cues(body: &[u8], timestamp_scale: u64) -> Vec<CuePoint> {
 
 /// Iterate the direct child elements of a master element body, yielding
 /// `(id, contents)`. Stops at the first malformed or truncated child.
-struct EbmlChildren<'a> {
+pub(crate) struct EbmlChildren<'a> {
     body: &'a [u8],
     pos: usize,
 }
@@ -1648,7 +1648,7 @@ impl<'a> Iterator for EbmlChildren<'a> {
     }
 }
 
-fn children(body: &[u8]) -> EbmlChildren<'_> {
+pub(crate) fn children(body: &[u8]) -> EbmlChildren<'_> {
     EbmlChildren { body, pos: 0 }
 }
 
@@ -1930,6 +1930,8 @@ fn parse_track_entry(body: &[u8], content_key: ContentKeyLookup<'_>) -> Option<P
     let mut width = 0u32;
     let mut height = 0u32;
     let mut display = DisplaySize::default();
+    #[cfg(feature = "std")]
+    let mut video_tags = Vec::new();
     let mut colour_space: Option<[u8; 4]> = None;
     let mut channels = 0u8;
     let mut sample_rate = 0u32;
@@ -1954,6 +1956,10 @@ fn parse_track_entry(body: &[u8], content_key: ContentKeyLookup<'_>) -> Option<P
             ID_DEFAULT_DURATION => default_duration_ns = read_uint(data),
             ID_CODEC_DELAY => codec_delay_ns = read_uint(data),
             ID_VIDEO => {
+                #[cfg(feature = "std")]
+                {
+                    video_tags = crate::matroskaspherical::video_tags(data);
+                }
                 for (vid, vdata) in children(data) {
                     match vid {
                         ID_PIXEL_WIDTH => width = read_uint(vdata) as u32,
@@ -2006,6 +2012,10 @@ fn parse_track_entry(body: &[u8], content_key: ContentKeyLookup<'_>) -> Option<P
     // "eng" default for a missing Language is not metadata the file stated.
     if let Some(lang) = language_bcp47.or(language) {
         tags.push(Tag::Language(String::from(lang)));
+    }
+    #[cfg(feature = "std")]
+    for tag in video_tags {
+        tags.push(tag);
     }
     let codec = match MkvCodec::from_codec_id(codec_id) {
         MkvCodec::Other => pcm_codec(codec_id, bit_depth)
@@ -2697,7 +2707,7 @@ fn read_size(data: &[u8], pos: usize) -> Option<(u64, usize, bool)> {
 }
 
 /// Read a big-endian unsigned integer element body (1..8 bytes).
-fn read_uint(data: &[u8]) -> u64 {
+pub(crate) fn read_uint(data: &[u8]) -> u64 {
     let mut v = 0u64;
     for &b in data.iter().take(8) {
         v = (v << 8) | b as u64;
@@ -2720,7 +2730,7 @@ fn read_int(data: &[u8]) -> i64 {
 }
 
 /// Read an IEEE-754 float element body (4 or 8 bytes; 0 otherwise).
-fn read_float(data: &[u8]) -> f64 {
+pub(crate) fn read_float(data: &[u8]) -> f64 {
     match data.len() {
         4 => f32::from_be_bytes([data[0], data[1], data[2], data[3]]) as f64,
         8 => f64::from_be_bytes([
@@ -3133,7 +3143,12 @@ impl MatroskaMuxer {
             // Only the two-pass mode can fill a Duration in: it is not known
             // until EOS, and a streaming caller has already emitted the header.
             let (info, duration_at) = info_element(self.two_pass);
-            let tracks = tracks_element(&self.tracks, &self.track_tags, &self.codec_delays_ns);
+            let tracks = tracks_element(
+                &self.tracks,
+                &self.tags,
+                &self.track_tags,
+                &self.codec_delays_ns,
+            );
             let chapters = chapters_element(&self.chapters);
             // Empty when every per-track tag went into its TrackEntry instead.
             let tags = tags_element(&self.tags, &self.track_tags);
@@ -3471,6 +3486,7 @@ fn info_element(with_duration: bool) -> (Vec<u8>, Option<usize>) {
 /// them; the rest of its tags go to the `Tags` element.
 fn tracks_element(
     tracks: &[MkvTrackConfig],
+    file_tags: &TagList,
     track_tags: &[(usize, TagList)],
     codec_delays_ns: &[u64],
 ) -> Vec<u8> {
@@ -3535,6 +3551,7 @@ fn tracks_element(
                         .expect("a raw video track is built only for a format with a fourcc");
                     v.extend_from_slice(&elem_vec(ID_COLOUR_SPACE, &fourcc));
                 }
+                v.extend_from_slice(&spherical_video_elements(file_tags, track_tags, i));
                 entry.extend_from_slice(&elem_vec(ID_VIDEO, &v));
             }
             2 => {
@@ -3644,10 +3661,33 @@ fn track_entry_string(
         .map(String::as_str)
 }
 
+#[cfg(feature = "std")]
+fn spherical_video_elements(
+    file_tags: &TagList,
+    track_tags: &[(usize, TagList)],
+    index: usize,
+) -> Vec<u8> {
+    let own: TagList = track_tags
+        .iter()
+        .filter(|(track, _)| *track == index)
+        .flat_map(|(_, list)| list.tags().iter().cloned())
+        .collect();
+    crate::matroskaspherical::video_elements(&g2g_core::resolve_tags(file_tags, &own))
+}
+
+#[cfg(not(feature = "std"))]
+fn spherical_video_elements(_: &TagList, _: &[(usize, TagList)], _: usize) -> Vec<u8> {
+    Vec::new()
+}
+
 /// True for a tag the `TrackEntry` carries itself, so the `Tags` element skips it
 /// (no double-write).
 fn is_track_entry_tag(tag: &Tag) -> bool {
-    matches!(tag, Tag::Title(_) | Tag::Language(_))
+    matches!(tag, Tag::Title(_) | Tag::Language(_)) || is_video_element_tag(tag)
+}
+
+fn is_video_element_tag(tag: &Tag) -> bool {
+    matches!(tag, Tag::SphericalMapping(_) | Tag::StereoMode(_))
 }
 
 /// The `Tags` element: the whole-stream tags as one `Tag` with an empty
@@ -3657,7 +3697,10 @@ fn is_track_entry_tag(tag: &Tag) -> bool {
 /// are skipped here, the `TrackEntry` carries them.
 fn tags_element(tags: &TagList, track_tags: &[(usize, TagList)]) -> Vec<u8> {
     let mut body = Vec::new();
-    let whole_tags: Vec<&Tag> = tags.text_tags().collect();
+    let whole_tags: Vec<&Tag> = tags
+        .text_tags()
+        .filter(|tag| !is_video_element_tag(tag))
+        .collect();
     if !whole_tags.is_empty() {
         let mut whole = elem_vec(ID_TARGETS, &[]);
         for t in whole_tags {
@@ -3790,7 +3833,7 @@ fn put_block_group(out: &mut Vec<u8>, track: u64, rel: i16, data: &[u8], trailer
 const BLOCK_TIMESTAMP_AND_FLAGS_LEN: usize = 3;
 
 /// One EBML element: serialized id, a size VINT, then the body.
-fn elem_vec(id: u32, body: &[u8]) -> Vec<u8> {
+pub(crate) fn elem_vec(id: u32, body: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(elem_len(id, body.len()));
     put_elem_header(&mut out, id, body.len());
     out.extend_from_slice(body);
@@ -3858,7 +3901,7 @@ fn int_bytes(v: i64) -> Vec<u8> {
 }
 
 /// Minimal big-endian unsigned integer element body (`0` is one zero byte).
-fn uint_bytes(v: u64) -> Vec<u8> {
+pub(crate) fn uint_bytes(v: u64) -> Vec<u8> {
     if v == 0 {
         return alloc::vec![0];
     }

@@ -389,7 +389,6 @@ libraries installed.
   and grid output in `heifmux`).
 - **H.265 tiles:** read encrypted tile sets, and let `fmp4demux` and a bare `decodebin`
   after `dashsrc` read a tile set, as `qtdemux` does.
-- **360 video:** the Matroska `Projection` and `StereoMode` elements.
 
 ## Codecs
 

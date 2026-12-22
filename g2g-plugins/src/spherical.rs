@@ -17,26 +17,65 @@ const ST3D_STEREO_MODES: [(StereoMode, u8); 5] = [
     (StereoMode::RightLeft, 4),
 ];
 
+pub(crate) fn stereo_mode(tags: &TagList) -> Option<StereoMode> {
+    tags.tags().iter().find_map(|tag| match tag {
+        Tag::StereoMode(mode) => Some(*mode),
+        _ => None,
+    })
+}
+
+pub(crate) fn tagged_mapping(tags: &TagList) -> Option<SphericalMapping> {
+    tags.tags().iter().find_map(|tag| match tag {
+        Tag::SphericalMapping(mapping) => Some(*mapping),
+        _ => None,
+    })
+}
+
 pub(crate) fn spherical_video_boxes(tags: &TagList) -> Vec<u8> {
-    let stereo_mode_code = tags.tags().iter().find_map(|tag| match tag {
-        Tag::StereoMode(mode) => ST3D_STEREO_MODES
+    let stereo_mode_code = stereo_mode(tags).and_then(|mode| {
+        ST3D_STEREO_MODES
             .iter()
-            .find_map(|(known, code)| (known == mode).then_some(*code)),
-        _ => None,
+            .find_map(|(known, code)| (*known == mode).then_some(*code))
     });
-    let mapping = tags.tags().iter().find_map(|tag| match tag {
-        Tag::SphericalMapping(mapping) => Some(mapping),
-        _ => None,
-    });
+    let mapping = tagged_mapping(tags);
     let mut out = Vec::new();
     // spherical video v2 puts st3d ahead of sv3d
     if let Some(code) = stereo_mode_code {
         out.extend_from_slice(&full_box(b"st3d", 0, 0, &[code]));
     }
-    if let Some(sv3d) = mapping.and_then(sv3d) {
+    if let Some(sv3d) = mapping.as_ref().and_then(sv3d) {
         out.extend_from_slice(&sv3d);
     }
     out
+}
+
+pub(crate) fn warn_no_form(muxer: &'static str, element: &str, projection: &SphericalProjection) {
+    g2g_core::g2g_warn!(
+        g2g_core::log::Target::category(muxer),
+        "{element} has no form for the {projection:?} projection, so it is not written"
+    );
+}
+
+// an equi or cbmp box after its size and kind, which Matroska's ProjectionPrivate also holds
+pub(crate) fn projection_box_payload(projection: &SphericalProjection) -> Option<Vec<u8>> {
+    let fields = match *projection {
+        SphericalProjection::Equirectangular {
+            bound_top,
+            bound_bottom,
+            bound_left,
+            bound_right,
+        } => Vec::from([bound_top, bound_bottom, bound_left, bound_right]),
+        SphericalProjection::Cubemap { layout, padding } => Vec::from([layout, padding]),
+        _ => return None,
+    };
+    let version_and_flags = [0u32];
+    Some(
+        version_and_flags
+            .iter()
+            .chain(&fields)
+            .flat_map(|field| field.to_be_bytes())
+            .collect(),
+    )
 }
 
 fn sv3d(mapping: &SphericalMapping) -> Option<Vec<u8>> {
@@ -44,28 +83,15 @@ fn sv3d(mapping: &SphericalMapping) -> Option<Vec<u8>> {
     let svhd = full_box(b"svhd", 0, 0, &[0]);
     let pose = [mapping.yaw, mapping.pitch, mapping.roll].map(i32::to_be_bytes);
     let prhd = full_box(b"prhd", 0, 0, &pose.concat());
-    let projection_data = match mapping.projection {
-        SphericalProjection::Equirectangular {
-            bound_top,
-            bound_bottom,
-            bound_left,
-            bound_right,
-        } => {
-            let bounds = [bound_top, bound_bottom, bound_left, bound_right].map(u32::to_be_bytes);
-            full_box(b"equi", 0, 0, &bounds.concat())
-        }
-        SphericalProjection::Cubemap { layout, padding } => {
-            let fields = [layout, padding].map(u32::to_be_bytes);
-            full_box(b"cbmp", 0, 0, &fields.concat())
-        }
-        other => {
-            g2g_core::g2g_warn!(
-                g2g_core::log::Target::category("mp4mux"),
-                "sv3d has no form for the {other:?} projection, so it is not written"
-            );
+    let kind = match mapping.projection {
+        SphericalProjection::Equirectangular { .. } => b"equi",
+        SphericalProjection::Cubemap { .. } => b"cbmp",
+        _ => {
+            warn_no_form("mp4mux", "sv3d", &mapping.projection);
             return None;
         }
     };
+    let projection_data = mp4_box(kind, &projection_box_payload(&mapping.projection)?);
     let proj = mp4_box(b"proj", &[prhd, projection_data].concat());
     Some(mp4_box(b"sv3d", &[svhd, proj].concat()))
 }
@@ -97,15 +123,9 @@ fn spherical_mapping(sv3d: &[u8]) -> Option<SphericalMapping> {
     let proj = find_box(sv3d, b"proj")?;
     let prhd = version_zero_fields(find_box(proj, b"prhd")?)?;
     let angle = |at: usize| be_u32(prhd, at).map(|value| value as i32);
-    let projection = boxes(proj).find_map(|(kind, data)| match kind {
-        b"equi" => equirectangular(version_zero_fields(data)?),
-        b"cbmp" => {
-            let fields = version_zero_fields(data)?;
-            Some(SphericalProjection::Cubemap {
-                layout: be_u32(fields, 0)?,
-                padding: be_u32(fields, 4)?,
-            })
-        }
+    let projection = boxes(proj).find_map(|(kind, payload)| match kind {
+        b"equi" => equirectangular(payload),
+        b"cbmp" => cubemap(payload),
         _ => None,
     })?;
     Some(SphericalMapping {
@@ -116,7 +136,16 @@ fn spherical_mapping(sv3d: &[u8]) -> Option<SphericalMapping> {
     })
 }
 
-fn equirectangular(fields: &[u8]) -> Option<SphericalProjection> {
+pub(crate) fn cubemap(box_payload: &[u8]) -> Option<SphericalProjection> {
+    let fields = version_zero_fields(box_payload)?;
+    Some(SphericalProjection::Cubemap {
+        layout: be_u32(fields, 0)?,
+        padding: be_u32(fields, 4)?,
+    })
+}
+
+pub(crate) fn equirectangular(box_payload: &[u8]) -> Option<SphericalProjection> {
+    let fields = version_zero_fields(box_payload)?;
     let bound_top = be_u32(fields, 0)?;
     let bound_bottom = be_u32(fields, 4)?;
     let bound_left = be_u32(fields, 8)?;
