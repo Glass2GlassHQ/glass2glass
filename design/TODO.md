@@ -343,6 +343,9 @@ libraries installed.
 
 ## Containers
 
+- Fragmented `mp4mux` into a pipe or a socket: gst's `qtdemux` drops nearly all of an
+  audio track with encoder delay, since the `moov` durations are only filled in at
+  EOS by an overwrite, which needs a seekable output.
 - Fragmented MP4 audio: end a track on its last sample's duration, not on the
   edit's whole milliseconds, in the demuxers.
 - `tsparse program_%u` pads: one pad per program of a multi-program stream, with
