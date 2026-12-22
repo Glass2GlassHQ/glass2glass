@@ -78,7 +78,7 @@ For low-latency HLS, feed `hlssink` from `mp4mux cmaf=true chunk-duration=400` a
 
 **Package HLS with alternate audio and subtitles**
 
-`hlsmultivariantsink` writes a multivariant playlist over one media playlist per input. Each CMAF track gets its own `mp4mux cmaf=true`, and subtitle cues go in as text and come out as WebVTT segments. The `sinkN-*` properties make input N a variant or a rendition. A variant can also be MPEG-TS from `mpegtsmux` (with `h264parse config-interval=-1`, so every segment carries the SPS).
+`hlsmultivariantsink` writes a multivariant playlist over one media playlist per input. Each CMAF track gets its own `mp4mux cmaf=true`, and subtitle cues go in as text and come out as WebVTT segments. The `sinkN-*` properties make input N a variant or a rendition. A variant can also be MPEG-TS from `mpegtsmux` (with `h264parse config-interval=-1`, so every segment carries the SPS), and `sinkN-i-frame-uri` adds an I-frame playlist for trick play.
 
 ```sh
 g2g-launch 'filesrc location=clip.mp4 ! qtdemux name=d

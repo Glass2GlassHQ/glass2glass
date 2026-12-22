@@ -24,7 +24,7 @@ use crate::filesink::path_io_err;
 use crate::h264parse::H264Codec;
 use crate::h264util::h264_codec_string;
 use crate::h265parse::{h265_codec_string, H265Codec};
-use crate::hls::{write_master, MasterPlaylist, MediaType, Rendition, Variant};
+use crate::hls::{write_master, IFrameVariant, MasterPlaylist, MediaType, Rendition, Variant};
 use crate::hlssink::HlsSink;
 #[cfg(feature = "http-server")]
 use crate::hlssink::{basename, PLAYLIST_CONTENT_TYPE};
@@ -53,6 +53,8 @@ struct StreamSettings {
     autoselect: bool,
     audio_group: String,
     subtitles_group: String,
+    // empty writes no I-frame playlist
+    i_frame_uri: String,
 }
 
 impl StreamSettings {
@@ -260,6 +262,11 @@ impl HlsMultivariantSink {
                     && earlier.group_id == settings.group_id
                     && earlier.name == settings.name
             });
+            if settings.rendition.is_some() && !settings.i_frame_uri.is_empty() {
+                return Err(refuse(alloc::format!(
+                    "input {input}: an I-frame playlist belongs to a variant, not a rendition"
+                )));
+            }
             if settings.rendition.is_some() && duplicate {
                 return Err(refuse(alloc::format!(
                     "input {input}: another rendition in group {} is named {}",
@@ -305,6 +312,13 @@ impl HlsMultivariantSink {
             PropValue::Str(self.fairplay_key_uri.clone()),
         )
         .map_err(|_| G2gError::CapsMismatch)?;
+        if !settings.i_frame_uri.is_empty() {
+            sink.set_property(
+                "i-frame-playlist-location",
+                PropValue::Str(self.sibling_path(&settings.i_frame_uri)),
+            )
+            .map_err(|_| G2gError::CapsMismatch)?;
+        }
         // WebVTT segments have no parts
         if !webvtt {
             sink.set_property("part-target", PropValue::Uint(self.part_target_ms))
@@ -349,6 +363,7 @@ impl HlsMultivariantSink {
             variants: Vec::new(),
             renditions: Vec::new(),
             session_keys: Vec::new(),
+            i_frame_variants: Vec::new(),
         };
         for sink in self.streams.iter().flatten() {
             for key in sink.session_keys() {
@@ -389,12 +404,30 @@ impl HlsMultivariantSink {
                     variant_codecs.push(track_codecs);
                 }
             }
-            let resolution = tracks.iter().find_map(|track| match track {
-                SampleEntryInfo::Video { width, height, .. } => {
-                    Some((u32::from(*width), u32::from(*height)))
-                }
+            let video = tracks.iter().find_map(|track| match track {
+                SampleEntryInfo::Video {
+                    codecs,
+                    width,
+                    height,
+                } => Some((codecs, (u32::from(*width), u32::from(*height)))),
                 _ => None,
             });
+            let resolution = video.map(|(_, resolution)| resolution);
+            if !settings.i_frame_uri.is_empty() {
+                let (video_codecs, _) = video.ok_or_else(|| {
+                    g2g_error!(
+                        self,
+                        "input {input}: an I-frame playlist needs a video track"
+                    );
+                    G2gError::CapsMismatch
+                })?;
+                playlist.i_frame_variants.push(IFrameVariant {
+                    bandwidth: sink.i_frame_peak_bits_per_second(),
+                    resolution,
+                    codecs: Some(video_codecs.clone()),
+                    uri: settings.i_frame_uri.clone(),
+                });
+            }
             playlist.variants.push(Variant {
                 bandwidth: match settings.bandwidth {
                     0 => sink.peak_bits_per_second(),
@@ -462,6 +495,7 @@ impl HlsMultivariantSink {
             "autoselect" => settings.autoselect = flag()?,
             "audio-group" => settings.audio_group = text()?,
             "subtitles-group" => settings.subtitles_group = text()?,
+            "i-frame-uri" => settings.i_frame_uri = text()?,
             _ => return Err(PropError::Unknown),
         }
         Ok(())
@@ -485,6 +519,7 @@ impl HlsMultivariantSink {
             "autoselect" => Some(PropValue::Bool(settings.autoselect)),
             "audio-group" => text(&settings.audio_group),
             "subtitles-group" => text(&settings.subtitles_group),
+            "i-frame-uri" => text(&settings.i_frame_uri),
             _ => None,
         }
     }
@@ -812,6 +847,11 @@ macro_rules! hlsmultivariantsink_props {
                     concat!("sink", $i, "-subtitles-group"),
                     PropKind::Str,
                     concat!("input ", $i, ": SUBTITLES group the variant offers"),
+                ),
+                PropertySpec::new(
+                    concat!("sink", $i, "-i-frame-uri"),
+                    PropKind::Str,
+                    concat!("input ", $i, ": I-frame playlist name, listed as EXT-X-I-FRAME-STREAM-INF (empty = none)"),
                 ),
             )*
         ]

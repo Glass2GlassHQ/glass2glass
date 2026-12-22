@@ -54,6 +54,14 @@ impl Variant {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IFrameVariant {
+    pub bandwidth: u64,
+    pub resolution: Option<(u32, u32)>,
+    pub codecs: Option<String>,
+    pub uri: String,
+}
+
 /// The kind of an alternate rendition (`#EXT-X-MEDIA:TYPE=`). `ClosedCaptions`
 /// renditions carry no URI (they ride in the video stream).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -205,6 +213,7 @@ pub struct MasterPlaylist {
     pub renditions: Vec<Rendition>,
     /// `#EXT-X-SESSION-KEY`s, the keys the media playlists use, so a player can start DRM early.
     pub session_keys: Vec<SegmentKey>,
+    pub i_frame_variants: Vec<IFrameVariant>,
 }
 
 impl MasterPlaylist {
@@ -231,6 +240,8 @@ pub struct MediaPlaylist {
     pub server_control: Option<ServerControl>,
     // `#EXT-X-PRELOAD-HINT:TYPE=PART`: the part the server publishes next
     pub preload_hint_uri: Option<String>,
+    // `#EXT-X-I-FRAMES-ONLY`: each segment is one keyframe, a byte range of a media segment
+    pub i_frames_only: bool,
 }
 
 /// Three part targets is the `PART-HOLD-BACK` a client assumes when the server
@@ -366,12 +377,14 @@ pub fn parse(text: &str) -> Result<Playlist, HlsError> {
     }
 
     let mut variants = Vec::new();
+    let mut i_frame_variants = Vec::new();
     let mut renditions = Vec::new();
     let mut segments = Vec::new();
     let mut target_duration_secs = 0u32;
     let mut media_sequence = 0u64;
     let mut current_map: Option<InitSegment> = None;
     let mut end_list = false;
+    let mut i_frames_only = false;
     // RFC 8216bis 4.4.4.4: an `#EXT-X-KEY` applies until the next one with the same
     // KEYFORMAT or a METHOD of NONE
     let mut current_keys: Vec<SegmentKey> = Vec::new();
@@ -397,6 +410,10 @@ pub fn parse(text: &str) -> Result<Playlist, HlsError> {
     for line in lines {
         if let Some(attrs) = line.strip_prefix("#EXT-X-STREAM-INF:") {
             pending_variant = Some(parse_stream_inf(attrs));
+        } else if let Some(attrs) = line.strip_prefix("#EXT-X-I-FRAME-STREAM-INF:") {
+            if let Some(variant) = parse_i_frame_stream_inf(attrs) {
+                i_frame_variants.push(variant);
+            }
         } else if let Some(attrs) = line.strip_prefix("#EXT-X-MEDIA:") {
             if let Some(r) = parse_media(attrs) {
                 renditions.push(r);
@@ -461,6 +478,8 @@ pub fn parse(text: &str) -> Result<Playlist, HlsError> {
             }
         } else if line == "#EXT-X-ENDLIST" {
             end_list = true;
+        } else if line == "#EXT-X-I-FRAMES-ONLY" {
+            i_frames_only = true;
         } else if line == "#EXT-X-GAP" {
             pending_gap = true;
         } else if line == "#EXT-X-DISCONTINUITY" {
@@ -520,11 +539,12 @@ pub fn parse(text: &str) -> Result<Playlist, HlsError> {
         });
     }
 
-    if !variants.is_empty() || !renditions.is_empty() {
+    if !variants.is_empty() || !renditions.is_empty() || !i_frame_variants.is_empty() {
         Ok(Playlist::Master(MasterPlaylist {
             variants,
             renditions,
             session_keys,
+            i_frame_variants,
         }))
     } else {
         if media_sequence.checked_add(segments.len() as u64).is_none() {
@@ -538,6 +558,7 @@ pub fn parse(text: &str) -> Result<Playlist, HlsError> {
             part_target_ms,
             server_control,
             preload_hint_uri,
+            i_frames_only,
         }))
     }
 }
@@ -602,6 +623,21 @@ fn parse_stream_inf(attrs: &str) -> Variant {
         subtitles_group,
         video_group,
     }
+}
+
+fn parse_i_frame_stream_inf(attrs: &str) -> Option<IFrameVariant> {
+    // RFC 8216 4.3.4.3 requires URI, so a tag without one is skipped like a malformed EXT-X-MEDIA
+    let uri = attr_pairs(attrs)
+        .iter()
+        .find(|(key, _)| *key == "URI")
+        .map(|(_, value)| String::from(value.trim_matches('"')))?;
+    let variant = parse_stream_inf(attrs);
+    Some(IFrameVariant {
+        bandwidth: variant.bandwidth,
+        resolution: variant.resolution,
+        codecs: variant.codecs,
+        uri,
+    })
 }
 
 /// Parse an `#EXT-X-MEDIA` attribute list into a [`Rendition`]. Requires `TYPE`,
@@ -741,7 +777,7 @@ fn media_type_name(media_type: MediaType) -> &'static str {
     }
 }
 
-// RFC 8216 4.3.4: the renditions, then each variant's EXT-X-STREAM-INF and URI
+// RFC 8216 4.3.4: the renditions, each variant's EXT-X-STREAM-INF and URI, then the I-frame variants
 pub fn write_master(playlist: &MasterPlaylist) -> String {
     let mut out = String::from("#EXTM3U\n#EXT-X-VERSION:6\n#EXT-X-INDEPENDENT-SEGMENTS\n");
     for key in &playlist.session_keys {
@@ -789,6 +825,20 @@ pub fn write_master(playlist: &MasterPlaylist) -> String {
         }
         let _ = writeln!(out, "\n{}", variant.uri);
     }
+    for variant in &playlist.i_frame_variants {
+        let _ = write!(
+            out,
+            "#EXT-X-I-FRAME-STREAM-INF:BANDWIDTH={}",
+            variant.bandwidth
+        );
+        if let Some(codecs) = &variant.codecs {
+            let _ = write!(out, ",CODECS=\"{codecs}\"");
+        }
+        if let Some((width, height)) = variant.resolution {
+            let _ = write!(out, ",RESOLUTION={width}x{height}");
+        }
+        let _ = writeln!(out, ",URI=\"{}\"", variant.uri);
+    }
     out
 }
 
@@ -796,7 +846,7 @@ pub fn write_media(playlist: &MediaPlaylist) -> String {
     let mut out = String::from("#EXTM3U\n");
     let version = if playlist.first_init_segment().is_some() {
         6
-    } else if playlist.segments.iter().any(|s| s.byte_range.is_some()) {
+    } else if playlist.i_frames_only || playlist.segments.iter().any(|s| s.byte_range.is_some()) {
         4
     } else {
         3
@@ -808,6 +858,9 @@ pub fn write_media(playlist: &MediaPlaylist) -> String {
         playlist.target_duration_secs
     );
     let _ = writeln!(out, "#EXT-X-MEDIA-SEQUENCE:{}", playlist.media_sequence);
+    if playlist.i_frames_only {
+        out.push_str("#EXT-X-I-FRAMES-ONLY\n");
+    }
     if let Some(control) = playlist.server_control {
         out.push_str("#EXT-X-SERVER-CONTROL:");
         let mut attributes = Vec::new();
@@ -1386,6 +1439,7 @@ mod tests {
             part_target_ms: None,
             server_control: None,
             preload_hint_uri: None,
+            i_frames_only: false,
         };
         let text = write_media(&original);
         assert!(
@@ -1630,6 +1684,12 @@ mod tests {
                 key_id: None,
                 key_format: Some(String::from("com.apple.streamingkeydelivery")),
             }]),
+            i_frame_variants: Vec::from([IFrameVariant {
+                bandwidth: 86_000,
+                resolution: Some((1280, 720)),
+                codecs: Some(String::from("avc1.64001F")),
+                uri: String::from("video_0_iframes.m3u8"),
+            }]),
         };
         assert_eq!(
             parse(&write_master(&master)).unwrap(),
@@ -1673,6 +1733,7 @@ mod tests {
                 part_hold_back_ms: Some(1500),
             }),
             preload_hint_uri: Some(String::from("seg8.part1.m4s")),
+            i_frames_only: false,
         };
         let text = write_media(&playlist);
         let Playlist::Media(parsed) = parse(&text).unwrap() else {

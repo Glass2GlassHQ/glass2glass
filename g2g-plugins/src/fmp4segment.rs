@@ -6,8 +6,10 @@ use alloc::vec::Vec;
 
 use g2g_core::G2gError;
 
-use crate::fmp4::{parse_trun, tfdt_base_decode_time, tfhd_defaults, trun_first_sample_is_sync};
-use crate::mp4box::{be32, boxes, find_box, find_path};
+use crate::fmp4::{
+    parse_trun, tfdt_base_decode_time, tfhd_defaults, trun_data_offset, trun_first_sample_is_sync,
+};
+use crate::mp4box::{be32, boxes, boxes_at, find_box, find_path};
 
 pub(crate) fn segment_bits_per_second(length_bytes: usize, duration_ns: u64) -> Option<u64> {
     let bits = length_bytes as u128 * 8 * 1_000_000_000;
@@ -20,6 +22,8 @@ pub(crate) struct FragmentInfo {
     pub(crate) starts_with_sync_sample: bool,
     pub(crate) duration_ticks: u64,
     pub(crate) base_decode_time: Option<u64>,
+    // counted from the moof start, `None` without a trun data offset or with a tfhd base data offset
+    pub(crate) first_sample_end: Option<u64>,
 }
 
 // read from the moof's first traf
@@ -28,6 +32,15 @@ pub(crate) fn fragment_info(moof: &[u8], frame_len: usize) -> Result<FragmentInf
     let tfhd = find_box(traf, b"tfhd").ok_or(G2gError::CapsMismatch)?;
     let trun = find_box(traf, b"trun").ok_or(G2gError::CapsMismatch)?;
     let samples = parse_trun(trun, tfhd_defaults(tfhd)?, frame_len)?;
+    // ISO/IEC 14496-12 8.8.7: without base-data-offset-present, the first traf's data offset counts from the moof
+    const BASE_DATA_OFFSET_PRESENT: u32 = 0x01;
+    let moof_relative = be32(tfhd, 0)? & BASE_DATA_OFFSET_PRESENT == 0;
+    let first_sample_end = match (trun_data_offset(trun)?, samples.first()) {
+        (Some(data_offset), Some(first)) if moof_relative => u64::try_from(data_offset)
+            .ok()
+            .map(|data_offset| data_offset + u64::from(first.size)),
+        _ => None,
+    };
     Ok(FragmentInfo {
         track_id: be32(tfhd, 4)?,
         starts_with_sync_sample: trun_first_sample_is_sync(trun)?,
@@ -36,7 +49,48 @@ pub(crate) fn fragment_info(moof: &[u8], frame_len: usize) -> Result<FragmentInf
             .map(|sample| u64::from(sample.duration))
             .sum(),
         base_decode_time: tfdt_base_decode_time(traf)?,
+        first_sample_end,
     })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct KeyframeRange {
+    // offset and start time count from the start of the segment
+    pub(crate) offset: u64,
+    pub(crate) length: u64,
+    pub(crate) start_ns: u64,
+}
+
+pub(crate) fn keyframe_ranges(
+    segment: &[u8],
+    lead_track: TrackTimescale,
+) -> Result<Vec<KeyframeRange>, G2gError> {
+    let mut ranges = Vec::new();
+    let mut elapsed_ticks = 0u64;
+    for (kind, payload, start) in boxes_at(segment) {
+        if kind != b"moof" {
+            continue;
+        }
+        let fragment = fragment_info(payload, segment.len())?;
+        if fragment.track_id != lead_track.track_id {
+            continue;
+        }
+        // Shaka Packager lists a keyframe fragment from its moof to the end of its first sample
+        if fragment.starts_with_sync_sample {
+            let length = fragment
+                .first_sample_end
+                .filter(|&end| end <= (segment.len() - start) as u64)
+                .ok_or(G2gError::CapsMismatch)?;
+            ranges.push(KeyframeRange {
+                offset: start as u64,
+                length,
+                start_ns: (elapsed_ticks as u128 * 1_000_000_000 / u128::from(lead_track.timescale))
+                    as u64,
+            });
+        }
+        elapsed_ticks = elapsed_ticks.saturating_add(fragment.duration_ticks);
+    }
+    Ok(ranges)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

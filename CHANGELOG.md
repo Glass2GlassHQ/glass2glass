@@ -6,6 +6,8 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M2828: `hlssink i-frame-playlist-location=` writes an `EXT-X-I-FRAMES-ONLY` playlist of keyframe byte ranges, and `hlsmultivariantsink` lists it as `EXT-X-I-FRAME-STREAM-INF`.
+- M2827: `hlsmultivariantsink` takes MPEG-TS variants, and `tsmux` writes the PAT and PMT before every video keyframe.
 - M2808: `dashsink route-address` sends its MPD and segments as a ROUTE session that GPAC's `routein` receives.
 - M2807: `routesrc` receives a ROUTE (ATSC 3.0) session and streams one DASH representation for `fmp4demux`.
 - M2831: `qtdemux` and `fmp4demux` take content keys as `decryption-key` and `decryption-keys`, so an encrypted MP4 or DASH stream plays from a launch line.

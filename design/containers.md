@@ -342,7 +342,7 @@ Tables repeat. The PAT and every PMT go out together every `pat-interval`
 (`pmt-interval` is the same cadence), and the SDT every `si-interval`, both in
 90 kHz ticks with GStreamer's default of 9000 (100 ms). 0 writes a table once.
 `tsmux` also writes them ahead of every video keyframe, as ffmpeg does, so an
-`hlssink` segment opens with the PAT and PMT.
+`hlssink` segment and each I-frame byte range open with the PAT and PMT.
 
 The PCR cadence (`pcr-interval`, default 3600 ticks) is per program. On an
 access unit of any stream of a program whose PCR is due, the PCR rides the PES's
@@ -2478,6 +2478,19 @@ It holds a request for the hinted part the same way, answering 404 at the
 deadline. A playlist with `#EXT-X-ENDLIST` is answered at once. `hlssrc` plays
 the parts as they are published (`m2789_ll_hls`).
 
+`i-frame-playlist-location` writes an `#EXT-X-I-FRAMES-ONLY` playlist beside the
+media playlist, one entry per keyframe as an `#EXT-X-BYTERANGE` of the segment
+holding it (RFC 8216 4.3.3.6), with the segment's keys and map. Each entry lasts
+until the next keyframe, and the window follows the media playlist's. For
+MPEG-TS the range is the keyframe's input frame, which `tsmux` opens with the
+PAT and PMT, so a cut decodes alone. Shaka Packager's ranges start one packet
+pair later, past the tables, and are otherwise the same bytes. For fMP4 the
+range runs from a keyframe fragment's `moof` to the end of its first sample,
+as Shaka Packager writes it, so only fragments that open on a sync sample are
+listed. ffmpeg plays the MPEG-TS form and seeks in it as in Shaka's, and reads
+neither packager's fMP4 form past the first entry, since it reads the whole
+`trun` across the cut (`m2828_hls_i_frames`).
+
 ### hlsmultivariantsink
 
 `hlsmultivariantsink::HlsMultivariantSink` (`std`) writes an HLS multivariant
@@ -2497,16 +2510,20 @@ fails to open such a multivariant playlist, and GPAC reads both renditions
 0 to 7, as `compositor` spells gst's request-pad properties: `uri`, `bandwidth`
 (0 writes the measured peak segment bit rate), `rendition` (`audio` or
 `subtitles`, empty for a variant), `group-id`, `name`, `language`, `default`,
-`autoselect`, `audio-group` and `subtitles-group`. Configure fails without a
-variant, on a rendition missing `group-id` or `name`, on a duplicate name in a
-group, and on a variant naming a group with no rendition. The playlist is written
+`autoselect`, `audio-group`, `subtitles-group` and `i-frame-uri`. Configure
+fails without a variant, on a rendition missing `group-id` or `name`, on a
+duplicate name in a group, on a variant naming a group with no rendition, and on
+a rendition with an `i-frame-uri`. The playlist is written
 once every input has a segment and rewritten when a measured `BANDWIDTH` grows.
 `CODECS` lists the variant's codecs and those of the renditions it names, read
 from each init segment, and `RESOLUTION` comes from the video sample entry. An
 MPEG-TS input is read through a `TsDemuxer` until every audio and video stream
 of its PMT has named its codec, H.264 and H.265 (as `hvc1`, which gst's
 `hlsmultivariantsink` also writes) from the SPS and AAC from the ADTS header,
-and any other audio or video stream fails the input.
+and any other audio or video stream fails the input. A variant with an
+`i-frame-uri` gets an `#EXT-X-I-FRAME-STREAM-INF` after the variants, with the
+video codec alone in `CODECS` and the highest keyframe bit rate as `BANDWIDTH`,
+as Shaka Packager writes it.
 `hlssrc` plays the variant its bandwidth cap allows, and ffprobe reads the
 multivariant playlist with its audio and WebVTT renditions
 (`m2788_hlsmultivariantsink`, `m2827_hls_ts_variants`).

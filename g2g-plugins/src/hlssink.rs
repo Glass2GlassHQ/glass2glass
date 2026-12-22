@@ -54,7 +54,9 @@ use crate::cenc::{
     WIDEVINE_SYSTEM_ID,
 };
 use crate::filesink::{io_err, path_io_err};
-use crate::fmp4segment::{fragment_info, segment_bits_per_second, Fmp4Segmenter};
+use crate::fmp4segment::{
+    fragment_info, keyframe_ranges, segment_bits_per_second, Fmp4Segmenter, KeyframeRange,
+};
 use crate::hls::{
     write_media, ByteRange, InitSegment, KeyMethod, MediaPlaylist, Part, Segment, SegmentKey,
     ServerControl,
@@ -123,6 +125,14 @@ pub struct HlsSink {
     segment_keys: Vec<SegmentKey>,
     // the init segment's encrypted track
     protection: Option<CencDefaults>,
+    // empty writes no I-frame playlist
+    i_frame_playlist_location: String,
+    i_frame_playlist: MediaPlaylist,
+    // MPEG-TS only: the keyframes of the open segment
+    open_i_frames: Vec<KeyframeRange>,
+    // the I-frame entries of each listed segment, oldest first
+    i_frames_per_segment: VecDeque<usize>,
+    i_frame_peak_bits_per_second: u64,
     #[cfg(feature = "http-server")]
     http_address: String,
     // `None` serves nothing, `Some(0)` lets the OS pick the port
@@ -179,6 +189,16 @@ impl HlsSink {
     /// `location` is a printf-style segment pattern with one integer field, e.g.
     /// `segment%05d.ts`; without a field the index is appended.
     pub fn new(location: impl Into<String>) -> Self {
+        let empty_playlist = MediaPlaylist {
+            target_duration_secs: 0,
+            media_sequence: 0,
+            segments: Vec::new(),
+            end_list: false,
+            part_target_ms: None,
+            server_control: None,
+            preload_hint_uri: None,
+            i_frames_only: false,
+        };
         Self {
             location: location.into(),
             playlist_location: String::from("playlist.m3u8"),
@@ -204,19 +224,19 @@ impl HlsSink {
             encryption_iv: None,
             segment_keys: Vec::new(),
             protection: None,
+            i_frame_playlist_location: String::new(),
+            i_frame_playlist: MediaPlaylist {
+                i_frames_only: true,
+                ..empty_playlist.clone()
+            },
+            open_i_frames: Vec::new(),
+            i_frames_per_segment: VecDeque::new(),
+            i_frame_peak_bits_per_second: 0,
             segment_start_pts_ns: 0,
             last_pts_ns: None,
             last_cue_end_ns: 0,
             frame_duration_ns: 0,
-            playlist: MediaPlaylist {
-                target_duration_secs: 0,
-                media_sequence: 0,
-                segments: Vec::new(),
-                end_list: false,
-                part_target_ms: None,
-                server_control: None,
-                preload_hint_uri: None,
-            },
+            playlist: empty_playlist,
             on_disk: VecDeque::new(),
             segments_written: 0,
             peak_bits_per_second: 0,
@@ -256,6 +276,10 @@ impl HlsSink {
     // RFC 8216 4.3.4.2 BANDWIDTH: the highest segment bit rate
     pub(crate) fn peak_bits_per_second(&self) -> u64 {
         self.peak_bits_per_second
+    }
+
+    pub(crate) fn i_frame_peak_bits_per_second(&self) -> u64 {
+        self.i_frame_peak_bits_per_second
     }
 
     /// Serve the playlist, init segment and listed segments over HTTP on
@@ -599,6 +623,10 @@ impl HlsSink {
             .max(1)
             .min(u32::MAX as u64) as u32;
 
+        if !self.i_frame_playlist_location.is_empty() {
+            self.list_i_frames(segment, duration_ns)?;
+        }
+
         while self.max_files > 0 && self.on_disk.len() as u64 > self.max_files {
             if let Some(old) = self.on_disk.pop_front() {
                 self.withdraw(&old);
@@ -606,6 +634,59 @@ impl HlsSink {
             }
         }
         self.write_playlist()
+    }
+
+    fn list_i_frames(&mut self, segment: &[u8], duration_ns: u64) -> Result<(), G2gError> {
+        let listed = self
+            .playlist
+            .segments
+            .last()
+            .cloned()
+            .ok_or(G2gError::NotConfigured)?;
+        let keyframes = match self.segment_format {
+            Some(SegmentFormat::Fmp4) => {
+                let lead_track = *self
+                    .fmp4
+                    .timescales()
+                    .first()
+                    .ok_or(G2gError::CapsMismatch)?;
+                keyframe_ranges(segment, lead_track)?
+            }
+            _ => core::mem::take(&mut self.open_i_frames),
+        };
+        let segment_offset = listed.byte_range.map_or(0, |range| range.offset);
+        let ends_ns = keyframes
+            .iter()
+            .skip(1)
+            .map(|next| next.start_ns)
+            .chain([duration_ns]);
+        for (keyframe, end_ns) in keyframes.iter().zip(ends_ns) {
+            let keyframe_duration_ns = end_ns.saturating_sub(keyframe.start_ns);
+            if let Some(bits_per_second) =
+                segment_bits_per_second(keyframe.length as usize, keyframe_duration_ns)
+            {
+                self.i_frame_peak_bits_per_second =
+                    self.i_frame_peak_bits_per_second.max(bits_per_second);
+            }
+            self.i_frame_playlist.segments.push(Segment {
+                duration_ms: (keyframe_duration_ns / 1_000_000) as u32,
+                byte_range: Some(ByteRange {
+                    offset: segment_offset + keyframe.offset,
+                    length: keyframe.length,
+                }),
+                parts: Vec::new(),
+                ..listed.clone()
+            });
+        }
+        self.i_frames_per_segment.push_back(keyframes.len());
+        while self.i_frames_per_segment.len() > self.playlist.segments.len() {
+            if let Some(dropped) = self.i_frames_per_segment.pop_front() {
+                self.i_frame_playlist.segments.drain(..dropped);
+                self.i_frame_playlist.media_sequence += dropped as u64;
+            }
+        }
+        self.i_frame_playlist.target_duration_secs = self.playlist.target_duration_secs;
+        self.write_i_frame_playlist()
     }
 
     // RFC 8216bis 6.2.2: parts stay listed for the last three segments, so older part files go
@@ -697,20 +778,15 @@ impl HlsSink {
         playlist
     }
 
-    // a reader polling the live playlist never sees it half written, rename replaces it whole
     fn write_playlist(&self) -> Result<(), G2gError> {
-        let staging = alloc::format!("{}.tmp", self.playlist_location);
-        fs::write(&staging, write_media(&self.published_playlist()))
-            .map_err(|e| path_io_err(short_type_name::<Self>(), "write", &staging, e))?;
-        fs::rename(&staging, &self.playlist_location).map_err(|e| {
-            path_io_err(
-                short_type_name::<Self>(),
-                "rename",
-                &self.playlist_location,
-                e,
-            )
-        })?;
+        replace_playlist(&self.playlist_location, &self.published_playlist())?;
         self.publish_playlist();
+        Ok(())
+    }
+
+    fn write_i_frame_playlist(&self) -> Result<(), G2gError> {
+        replace_playlist(&self.i_frame_playlist_location, &self.i_frame_playlist)?;
+        self.publish(&self.i_frame_playlist_location, PLAYLIST_CONTENT_TYPE);
         Ok(())
     }
 
@@ -752,6 +828,13 @@ impl HlsSink {
         }
         if self.open_segment.is_empty() {
             self.segment_start_pts_ns = pts_ns;
+        }
+        if keyframe && !self.i_frame_playlist_location.is_empty() {
+            self.open_i_frames.push(KeyframeRange {
+                offset: self.open_segment.len() as u64,
+                length: bytes.len() as u64,
+                start_ns: pts_ns.saturating_sub(self.segment_start_pts_ns),
+            });
         }
         if let Some(prev) = self.last_pts_ns {
             if pts_ns > prev {
@@ -836,7 +919,6 @@ impl HlsSink {
     }
 }
 
-#[cfg(feature = "http-server")]
 pub(crate) const PLAYLIST_CONTENT_TYPE: &str = "application/vnd.apple.mpegurl";
 const PARTED_SEGMENTS_KEPT: usize = 3;
 // RFC 8216bis 4.4.3.8: PART-HOLD-BACK is at least three part targets
@@ -872,6 +954,15 @@ impl SegmentFormat {
 }
 #[cfg(feature = "http-server")]
 const HTTP_DEFAULT_ADDRESS: &str = "localhost";
+
+fn replace_playlist(path: &str, playlist: &MediaPlaylist) -> Result<(), G2gError> {
+    let staging = alloc::format!("{path}.tmp");
+    fs::write(&staging, write_media(playlist))
+        .map_err(|e| path_io_err(short_type_name::<HlsSink>(), "write", &staging, e))?;
+    // a reader polling the live playlist never sees it half written, rename replaces it whole
+    fs::rename(&staging, path)
+        .map_err(|e| path_io_err(short_type_name::<HlsSink>(), "rename", path, e))
+}
 
 pub(crate) fn basename(path: &str) -> &str {
     path.rsplit(['/', '\\']).next().unwrap_or(path)
@@ -943,6 +1034,11 @@ impl AsyncElement for HlsSink {
             }
             _ => {}
         }
+        if segment_format == SegmentFormat::WebVtt && !self.i_frame_playlist_location.is_empty() {
+            return Err(refusal::<Self>(
+                "WebVTT segments have no keyframes for an I-frame playlist",
+            ));
+        }
         self.segment_format = Some(segment_format);
         if self.part_target_ms > 0 {
             if segment_format != SegmentFormat::Fmp4 || !self.single_media_file.is_empty() {
@@ -1009,6 +1105,10 @@ impl AsyncElement for HlsSink {
                     }
                     self.playlist.end_list = true;
                     self.write_playlist()?;
+                    if !self.i_frame_playlist_location.is_empty() {
+                        self.i_frame_playlist.end_list = true;
+                        self.write_i_frame_playlist()?;
+                    }
                 }
                 PipelinePacket::CapsChanged(c) => {
                     self.segment_format = Some(segment_format_of(&c)?);
@@ -1063,6 +1163,9 @@ impl AsyncElement for HlsSink {
                 }
             }
             "part-target" => self.part_target_ms = value.as_uint().ok_or(PropError::Type)?,
+            "i-frame-playlist-location" => {
+                self.i_frame_playlist_location = value.as_str().ok_or(PropError::Type)?.into()
+            }
             #[cfg(feature = "http-server")]
             "http-address" => self.http_address = value.as_str().ok_or(PropError::Type)?.into(),
             #[cfg(feature = "http-server")]
@@ -1094,6 +1197,9 @@ impl AsyncElement for HlsSink {
                     .unwrap_or_default(),
             )),
             "part-target" => Some(PropValue::Uint(self.part_target_ms)),
+            "i-frame-playlist-location" => {
+                Some(PropValue::Str(self.i_frame_playlist_location.clone()))
+            }
             #[cfg(feature = "http-server")]
             "http-address" => Some(PropValue::Str(self.http_address.clone())),
             #[cfg(feature = "http-server")]
@@ -1182,6 +1288,11 @@ static HLSSINK_PROPS: &[PropertySpec] = &[
         "LL-HLS part target in milliseconds: each CMAF chunk from mp4mux chunk-duration becomes an EXT-X-PART, and the HTTP server holds blocking reloads (0 = no parts)",
     )
     .with_default("0"),
+    PropertySpec::new(
+        "i-frame-playlist-location",
+        PropKind::Str,
+        "path of the #EXT-X-I-FRAMES-ONLY playlist listing each keyframe as a byte range of its segment, for trick play (empty = not written)",
+    ),
     #[cfg(feature = "http-server")]
     PropertySpec::new(
         "http-address",
