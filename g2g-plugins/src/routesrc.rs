@@ -24,12 +24,13 @@ use g2g_core::{
 use crate::fetch::{byte_frame, MAX_SEGMENT_BYTES};
 use crate::filesink::io_err;
 use crate::fmp4merge::{merge_init_segments, set_fragment_track_ids};
+use crate::mp4box::box_spans;
 use crate::mp4demuxn::{forwardable_streams, Mp4DemuxN, Mp4Port};
 use crate::numbuffers::{
     finished_at_zero_limit, finished_at_zero_limit_multi, get_num_buffers, set_num_buffers,
 };
 use crate::oneport::OnePortSink;
-use crate::route::{ReceivedObject, RouteFlow, RouteReceiver, MAX_DATAGRAM_LEN};
+use crate::route::{RouteFlow, RouteReceiver, MAX_DATAGRAM_LEN};
 use crate::udpsocket::{bind_udp_socket, comma_list, unspecified_address, MulticastJoin, UdpBind};
 
 // the port GPAC's routeout sends a ROUTE session to when its URL names none
@@ -40,6 +41,7 @@ struct RouteSession {
     address: String,
     port: u16,
     multicast_ifaces: Vec<String>,
+    low_latency: bool,
 }
 
 impl Default for RouteSession {
@@ -48,6 +50,7 @@ impl Default for RouteSession {
             address: String::new(),
             port: DEFAULT_PORT,
             multicast_ifaces: Vec::new(),
+            low_latency: false,
         }
     }
 }
@@ -121,6 +124,7 @@ impl RouteSession {
             "multicast-iface" => {
                 self.multicast_ifaces = comma_list(value.as_str().ok_or(PropError::Type)?);
             }
+            "low-latency" => self.low_latency = value.as_bool().ok_or(PropError::Type)?,
             _ => return Err(PropError::Unknown),
         }
         Ok(())
@@ -131,6 +135,7 @@ impl RouteSession {
             "address" => PropValue::Str(self.address.clone()),
             "port" => PropValue::Uint(u64::from(self.port)),
             "multicast-iface" => PropValue::Str(self.multicast_ifaces.join(",")),
+            "low-latency" => PropValue::Bool(self.low_latency),
             _ => return None,
         })
     }
@@ -152,73 +157,114 @@ impl RouteSrc {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum StreamedFile {
+    Init(Vec<u8>),
+    // a whole media segment, or its next chunks with low-latency
+    Media(Vec<u8>),
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SegmentInProgress {
+    toi: u32,
+    streamed_bytes: usize,
+    complete: bool,
+}
+
 #[derive(Debug)]
 struct StreamedFlow {
     tsi: u32,
     init: Option<Vec<u8>>,
-    last_segment: Option<u32>,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum StreamedFile {
-    Init(Vec<u8>),
-    Segment(Vec<u8>),
+    segment: Option<SegmentInProgress>,
 }
 
 #[derive(Debug, Default)]
 struct StreamedFlows(Vec<StreamedFlow>);
 
+// up to the end of the last whole mdat, `None` before the first one
+fn whole_chunks_len(bytes: &[u8]) -> Option<usize> {
+    // a zero size runs to the end of the file, which is not known yet
+    box_spans(bytes)
+        .take_while(|span| bytes[span.start..span.start + 4] != [0; 4])
+        .filter(|span| span.kind == b"mdat")
+        .last()
+        .map(|span| span.end)
+}
+
 impl StreamedFlows {
-    // what goes downstream for a received object: the init segments once all are here, then the media segments in order
-    fn take(
-        &mut self,
-        selected: &[&RouteFlow],
-        object: ReceivedObject,
-    ) -> Result<Option<StreamedFile>, G2gError> {
-        let Some(track) = selected.iter().position(|flow| flow.tsi == object.tsi) else {
-            return Ok(None);
-        };
-        // a representation selected after an S-TSID update starts from its own init segment
+    // a representation selected after an S-TSID update starts from its own init segment
+    fn follow(&mut self, selected: &[&RouteFlow]) {
         let same_flows = selected.iter().map(|flow| flow.tsi);
-        if !self.0.iter().map(|streamed| streamed.tsi).eq(same_flows) {
-            self.0 = selected
-                .iter()
-                .map(|flow| StreamedFlow {
-                    tsi: flow.tsi,
-                    init: None,
-                    last_segment: None,
-                })
-                .collect();
+        if self.0.iter().map(|streamed| streamed.tsi).eq(same_flows) {
+            return;
         }
-        let merged = self.0.len() > 1;
-        if object.toi == selected[track].init_toi {
-            // the init segment repeats before every segment, and goes downstream only when it changes
-            if self.0[track].init.as_ref() == Some(&object.bytes) {
-                return Ok(None);
-            }
-            self.0[track].init = Some(object.bytes.clone());
-            if !merged {
-                return Ok(Some(StreamedFile::Init(object.bytes)));
-            }
-            let inits = self
-                .0
-                .iter()
-                .map(|streamed| streamed.init.as_deref())
-                .collect::<Option<Vec<&[u8]>>>();
-            return inits
-                .map(|inits| merge_init_segments(&inits).map(StreamedFile::Init))
-                .transpose();
-        }
-        let inits_complete = self.0.iter().all(|streamed| streamed.init.is_some());
-        if !inits_complete || self.0[track].last_segment >= Some(object.toi) {
+        self.0 = selected
+            .iter()
+            .map(|flow| StreamedFlow {
+                tsi: flow.tsi,
+                init: None,
+                segment: None,
+            })
+            .collect();
+    }
+
+    // the init segment repeats before every segment, and goes downstream only when it changes
+    fn take_init(&mut self, track: usize, init: Vec<u8>) -> Result<Option<StreamedFile>, G2gError> {
+        if self.0[track].init.as_ref() == Some(&init) {
             return Ok(None);
         }
-        self.0[track].last_segment = Some(object.toi);
-        let mut segment = object.bytes;
-        if merged {
-            set_fragment_track_ids(&mut segment, track as u32 + 1)?;
+        self.0[track].init = Some(init);
+        let inits: Option<Vec<&[u8]>> = self
+            .0
+            .iter()
+            .map(|streamed| streamed.init.as_deref())
+            .collect();
+        match inits.as_deref() {
+            None => Ok(None),
+            Some([single]) => Ok(Some(StreamedFile::Init(single.to_vec()))),
+            Some(several) => Ok(Some(StreamedFile::Init(merge_init_segments(several)?))),
         }
-        Ok(Some(StreamedFile::Segment(segment)))
+    }
+
+    // segments go downstream in rising TOI order, and an unfinished one is given up once a later one has media
+    fn take_media(
+        &mut self,
+        track: usize,
+        toi: u32,
+        arrived: &[u8],
+        complete: bool,
+    ) -> Result<Option<StreamedFile>, G2gError> {
+        if self.0.iter().any(|streamed| streamed.init.is_none()) {
+            return Ok(None);
+        }
+        let streamed_bytes = match self.0[track].segment {
+            Some(segment) if segment.toi > toi => return Ok(None),
+            Some(segment) if segment.toi == toi && segment.complete => return Ok(None),
+            Some(segment) if segment.toi == toi => segment.streamed_bytes,
+            _ => 0,
+        };
+        let new_bytes = arrived.get(streamed_bytes..).unwrap_or_default();
+        let length = if complete {
+            new_bytes.len()
+        } else {
+            match whole_chunks_len(new_bytes) {
+                Some(length) => length,
+                None => return Ok(None),
+            }
+        };
+        self.0[track].segment = Some(SegmentInProgress {
+            toi,
+            streamed_bytes: streamed_bytes + length,
+            complete,
+        });
+        if length == 0 {
+            return Ok(None);
+        }
+        let mut media = new_bytes[..length].to_vec();
+        if self.0.len() > 1 {
+            set_fragment_track_ids(&mut media, track as u32 + 1)?;
+        }
+        Ok(Some(StreamedFile::Media(media)))
     }
 }
 
@@ -228,16 +274,18 @@ struct Reception {
     receiver: RouteReceiver,
     streamed: StreamedFlows,
     datagram: Vec<u8>,
+    low_latency: bool,
 }
 
 impl Reception {
-    fn start(socket: std::net::UdpSocket, session: SocketAddr) -> Result<Self, G2gError> {
+    fn start(socket: std::net::UdpSocket, session: &RouteSession) -> Result<Self, G2gError> {
         socket.set_nonblocking(true).map_err(io_err)?;
         Ok(Self {
             socket: tokio::net::UdpSocket::from_std(socket).map_err(io_err)?,
-            receiver: RouteReceiver::new(session),
+            receiver: RouteReceiver::new(session.endpoint()?),
             streamed: StreamedFlows::default(),
             datagram: alloc::vec![0; MAX_DATAGRAM_LEN],
+            low_latency: session.low_latency,
         })
     }
 
@@ -257,7 +305,21 @@ impl Reception {
                 continue;
             };
             let (tsi, toi) = (object.tsi, object.toi);
-            match self.streamed.take(&selected, object) {
+            let Some(track) = selected.iter().position(|flow| flow.tsi == tsi) else {
+                continue;
+            };
+            self.streamed.follow(&selected);
+            let is_init = toi == selected[track].init_toi;
+            let streamed = match object.complete_bytes {
+                Some(init) if is_init => self.streamed.take_init(track, init),
+                Some(segment) => self.streamed.take_media(track, toi, &segment, true),
+                None if self.low_latency && !is_init => {
+                    let arrived = self.receiver.leading_bytes(tsi, toi);
+                    self.streamed.take_media(track, toi, arrived, false)
+                }
+                None => continue,
+            };
+            match streamed {
                 Ok(Some(file)) => return Poll::Ready(Ok(file)),
                 Ok(None) => {}
                 Err(_) => g2g_warn!(
@@ -384,7 +446,7 @@ impl Unpacker {
                 "an init segment changed, restart the source to play the new one"
             );
         }
-        let (StreamedFile::Init(bytes) | StreamedFile::Segment(bytes)) = file;
+        let (StreamedFile::Init(bytes) | StreamedFile::Media(bytes)) = file;
         let frame = PipelinePacket::DataFrame(byte_frame(bytes, sequence));
         match self {
             Self::WholeFiles => {
@@ -484,7 +546,7 @@ impl SourceLoop for RouteSrc {
             }
             let socket = self.socket.take().ok_or(G2gError::NotConfigured)?;
             let playback = Playback {
-                reception: Reception::start(socket, self.session.endpoint()?)?,
+                reception: Reception::start(socket, &self.session)?,
                 first_file: None,
                 unpacker: Unpacker::WholeFiles,
                 files: self.num_buffers,
@@ -540,14 +602,21 @@ const MULTICAST_IFACE_PROPERTY: PropertySpec = PropertySpec::new(
     PropKind::Str,
     "comma-separated network interfaces to join the multicast group on",
 );
+const LOW_LATENCY_PROPERTY: PropertySpec = PropertySpec::new(
+    "low-latency",
+    PropKind::Bool,
+    "stream each chunk of a segment as it arrives, before the segment is complete",
+)
+.with_default("false");
 const NUM_BUFFERS_PROPERTY: PropertySpec = crate::numbuffers::num_buffers_property(
-    "init and media segments to stream then EOS (-1 = forever)",
+    "init and media segments, or chunks with low-latency, to stream then EOS (-1 = forever)",
 );
 
 static ROUTESRC_PROPS: &[PropertySpec] = &[
     ADDRESS_PROPERTY,
     PORT_PROPERTY,
     MULTICAST_IFACE_PROPERTY,
+    LOW_LATENCY_PROPERTY,
     PropertySpec::new(
         "representation",
         PropKind::Str,
@@ -643,7 +712,7 @@ impl MultiOutputSource for RouteSrcN {
         if self.tuned.is_some() || self.num_buffers == 0 {
             return Ok(());
         }
-        let mut reception = Reception::start(self.session.bind()?, self.session.endpoint()?)?;
+        let mut reception = Reception::start(self.session.bind()?, &self.session)?;
         let init = loop {
             let file = core::future::poll_fn(|cx| {
                 reception.poll_next_file(cx, &|flows| first_of_each(&self.streams, flows))
@@ -739,6 +808,7 @@ static ROUTESRCN_PROPS: &[PropertySpec] = &[
     ADDRESS_PROPERTY,
     PORT_PROPERTY,
     MULTICAST_IFACE_PROPERTY,
+    LOW_LATENCY_PROPERTY,
     PropertySpec::new(
         "streams",
         PropKind::Str,

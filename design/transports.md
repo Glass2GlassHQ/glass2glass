@@ -2118,8 +2118,19 @@ it lists has been sent. A source faster than real time is held to it: `process`
 waits once a flow has more than two unsent segments. The last EOS returns when
 the final MPD has gone out.
 
-The receiver keeps sixteen partial objects at most, with their declared lengths
-summed under the 256 MiB segment cap, dropping the oldest. An object is complete
+`dashsink route-low-latency` queues each fragment of a segment as it is muxed
+(`mp4mux chunk-duration` sets their length) instead of the closed segment. Those
+packets have no `EXT_TOL`, and the ones queued when the segment closes, or one
+empty packet when nothing is left, state its length, as GPAC's `llmode` does.
+Each fragment is paced over its own duration. It works with `dashsink
+low-latency`, which serves the same fragments over HTTP, and not with
+`scte-35=inband`, whose boxes go ahead of a finished segment. `routesrc low-latency` streams the
+whole `moof` and `mdat` pairs of a segment as its leading bytes arrive. A segment
+with a lost packet stops at the gap and is given up when a later one has a whole
+chunk.
+
+The receiver keeps sixteen partial objects at most, with their declared or
+received lengths summed under the 256 MiB segment cap, dropping the oldest. An object is complete
 when its received byte ranges cover its transfer length, and a packet past that
 length is dropped. Media TSIs are dropped until an S-TSID names them, and an S-TSID
 `RS` for another port, or for another group when the source joined a multicast

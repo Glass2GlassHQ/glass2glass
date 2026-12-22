@@ -259,6 +259,14 @@ impl RepresentationState {
     }
 }
 
+// one push of the muxer, added to the open segment
+#[derive(Debug, Clone, Copy)]
+struct MediaChunk<'a> {
+    bytes: &'a [u8],
+    end_ticks: u64,
+    duration_ticks: u64,
+}
+
 // a splice section that arrived ahead of its input's first fragment
 #[derive(Debug)]
 struct EarlyCue {
@@ -349,6 +357,8 @@ pub struct DashSink {
     #[cfg(feature = "route")]
     route_port: u16,
     #[cfg(feature = "route")]
+    route_low_latency: bool,
+    #[cfg(feature = "route")]
     route_sender: Option<crate::routesender::RouteSender>,
 }
 
@@ -422,6 +432,8 @@ impl DashSink {
             route_address: String::new(),
             #[cfg(feature = "route")]
             route_port: ROUTE_DEFAULT_PORT,
+            #[cfg(feature = "route")]
+            route_low_latency: false,
             #[cfg(feature = "route")]
             route_sender: None,
         }
@@ -536,6 +548,29 @@ impl DashSink {
         false
     }
 
+    #[cfg(feature = "route")]
+    fn route_low_latency(&self) -> bool {
+        self.route_low_latency
+    }
+
+    #[cfg(not(feature = "route"))]
+    fn route_low_latency(&self) -> bool {
+        false
+    }
+
+    fn route_refusal(&self, mpeg_ts: bool) -> Option<&'static str> {
+        if !self.sends_route() {
+            return None;
+        }
+        if mpeg_ts {
+            return Some("route-address sends CMAF only, not MPEG-TS");
+        }
+        if self.route_low_latency() && self.scte35.in_segments() {
+            return Some("scte-35=inband and scte-35=all write emsg boxes at the start of a finished segment, and route-low-latency has sent it by then: use scte-35=xmlbin");
+        }
+        None
+    }
+
     fn low_latency_refusal(&self, mpeg_ts: bool) -> Option<&'static str> {
         if !self.low_latency {
             return None;
@@ -543,8 +578,8 @@ impl DashSink {
         if !(self.dynamic && self.serves_http()) {
             return Some("low-latency serves each segment while it is being written, so it needs dynamic=true and http-port");
         }
-        if self.sends_route() {
-            return Some("low-latency tells clients to request unfinished segments, and route-address sends only whole ones");
+        if self.sends_route() && !self.route_low_latency() {
+            return Some("low-latency tells clients to request unfinished segments, and route-address sends only whole ones without route-low-latency=true");
         }
         if mpeg_ts {
             return Some("low-latency sends CMAF chunks, which MPEG-TS does not have");
@@ -983,7 +1018,7 @@ impl DashSink {
                 &state.track.id,
                 crate::routesender::RouteSegment {
                     number: state.next_number - 1,
-                    bytes: segment.bytes,
+                    bytes: &segment.bytes,
                     start_ns: g2g_core::time::ticks_to_ns(start, state.track.timescale),
                     duration_ns: segment.duration_ns,
                 },
@@ -1751,11 +1786,14 @@ impl DashSink {
 
     fn segment(&mut self, index: RepresentationIndex, run: &[u8]) -> Result<(), G2gError> {
         let target_ns = self.target_duration_ns();
+        let low_latency = self.low_latency;
+        let sends_route_chunks = self.sends_route_chunks();
         let input = &mut self.inputs[index.input];
         let segmenter = &mut input.fmp4_segmenters[index.track];
-        let closed = if self.low_latency {
+        let mut route_chunk = None;
+        let closed = if low_latency || sends_route_chunks {
             let state = &mut input.representations[index.track];
-            if let Some(grid) = state.chunks.grid {
+            if let Some(grid) = state.chunks.grid.filter(|_| low_latency) {
                 // aac frames do not fill a segment exactly, so cuts counted from the last cut drift
                 let next_segment = state.next_number + 1 - FIRST_SEGMENT_NUMBER;
                 segmenter.cut_next_at(grid.start_ticks(next_segment));
@@ -1769,14 +1807,24 @@ impl DashSink {
                 open_ticks
             };
             if let Some(start_ticks) = segmenter.open_start_ticks() {
-                state.chunks.chunk_arrived(
-                    unix_now(),
-                    start_ticks.saturating_add(open_ticks),
-                    chunk_ticks,
-                    state.track.timescale,
-                );
+                let chunk = MediaChunk {
+                    bytes: run,
+                    end_ticks: start_ticks.saturating_add(open_ticks),
+                    duration_ticks: chunk_ticks,
+                };
+                if low_latency {
+                    state.chunks.chunk_arrived(
+                        unix_now(),
+                        chunk.end_ticks,
+                        chunk.duration_ticks,
+                        state.track.timescale,
+                    );
+                }
+                route_chunk = sends_route_chunks.then_some(chunk);
             }
-            self.publish_chunk(index, run, !closed.is_empty())?;
+            if low_latency {
+                self.publish_chunk(index, run, !closed.is_empty())?;
+            }
             closed
         } else {
             segmenter.push(run, target_ns)?
@@ -1784,7 +1832,50 @@ impl DashSink {
         for segment in closed {
             self.close_segment(index, segment)?;
         }
-        Ok(())
+        match route_chunk {
+            Some(chunk) => self.send_route_chunk(index, chunk),
+            None => Ok(()),
+        }
+    }
+
+    #[cfg(feature = "route")]
+    fn sends_route_chunks(&self) -> bool {
+        self.route_low_latency() && self.route_sender.is_some()
+    }
+
+    #[cfg(not(feature = "route"))]
+    fn sends_route_chunks(&self) -> bool {
+        false
+    }
+
+    #[cfg(feature = "route")]
+    fn send_route_chunk(
+        &mut self,
+        index: RepresentationIndex,
+        chunk: MediaChunk,
+    ) -> Result<(), G2gError> {
+        let state = &self.inputs[index.input].representations[index.track];
+        let sender = self.route_sender.as_mut().ok_or(G2gError::NotConfigured)?;
+        let timescale = state.track.timescale;
+        let start_ticks = chunk.end_ticks - chunk.duration_ticks;
+        sender.send_chunk(
+            &state.track.id,
+            crate::routesender::RouteSegment {
+                number: state.next_number,
+                bytes: chunk.bytes,
+                start_ns: ticks_to_ns(start_ticks, timescale),
+                duration_ns: ticks_to_ns(chunk.duration_ticks, timescale),
+            },
+        )
+    }
+
+    #[cfg(not(feature = "route"))]
+    fn send_route_chunk(
+        &mut self,
+        _index: RepresentationIndex,
+        _chunk: MediaChunk,
+    ) -> Result<(), G2gError> {
+        Err(G2gError::NotConfigured)
     }
 
     fn target_duration_ns(&self) -> u64 {
@@ -2034,9 +2125,8 @@ impl MultiInputElement for DashSink {
                 "scte-35=inband and scte-35=all write emsg boxes, which MPEG-TS segments have no place for: use scte-35=xmlbin",
             ));
         }
-        #[cfg(feature = "route")]
-        if mpeg_ts && !self.route_address.is_empty() {
-            return Err(self.input_refusal(input, "route-address sends CMAF only, not MPEG-TS"));
+        if let Some(reason) = self.route_refusal(mpeg_ts) {
+            return Err(self.input_refusal(input, reason));
         }
         if mpeg_ts != self.inputs[input].mpeg_ts.is_some() {
             if !self.inputs[input].representations.is_empty() {
@@ -2202,6 +2292,10 @@ impl MultiInputElement for DashSink {
                 let port = value.as_uint().ok_or(PropError::Type)?;
                 self.route_port = u16::try_from(port).map_err(|_| PropError::Value)?;
             }
+            #[cfg(feature = "route")]
+            "route-low-latency" => {
+                self.route_low_latency = value.as_bool().ok_or(PropError::Type)?
+            }
             _ => return Err(PropError::Unknown),
         }
         Ok(())
@@ -2243,6 +2337,8 @@ impl MultiInputElement for DashSink {
             "route-address" => Some(PropValue::Str(self.route_address.clone())),
             #[cfg(feature = "route")]
             "route-port" => Some(PropValue::Uint(u64::from(self.route_port))),
+            #[cfg(feature = "route")]
+            "route-low-latency" => Some(PropValue::Bool(self.route_low_latency)),
             _ => None,
         }
     }
@@ -2378,6 +2474,13 @@ static DASHSINK_PROPS: &[PropertySpec] = &[
     )
     .with_default("6000")
     .with_range("1", "65535"),
+    #[cfg(feature = "route")]
+    PropertySpec::new(
+        "route-low-latency",
+        PropKind::Bool,
+        "send each fragment of a segment over ROUTE as it is muxed, before the segment is complete",
+    )
+    .with_default("false"),
 ];
 
 #[cfg(test)]

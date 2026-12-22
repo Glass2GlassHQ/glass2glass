@@ -34,22 +34,48 @@ const MEDIA_CLOCK_SPEEDUP_PER_THOUSAND: u64 = 1;
 const MAX_UNSENT_SEGMENTS: u64 = 2;
 const SIGNALLING_REPEAT: Duration = Duration::from_millis(100);
 
+// a segment, or the next chunk of one still being filled
 #[derive(Debug)]
-pub(crate) struct RouteSegment {
+pub(crate) struct RouteSegment<'a> {
     pub(crate) number: u64,
-    pub(crate) bytes: Vec<u8>,
+    pub(crate) bytes: &'a [u8],
     pub(crate) start_ns: u64,
     pub(crate) duration_ns: u64,
 }
 
+// a whole segment, or the bytes a growing one gained
 #[derive(Debug)]
-struct QueuedSegment {
+struct QueuedPart {
     toi: u32,
+    offset: usize,
     bytes: Vec<u8>,
     start_ns: u64,
     duration: Duration,
-    // position among all segments of the session, in the order dashsink closed them
-    position: u64,
+    // set on a segment's last part: its place among all segments of the session, in the order dashsink closed them
+    closes: Option<u64>,
+}
+
+impl QueuedPart {
+    fn new(
+        segment: &RouteSegment<'_>,
+        offset: usize,
+        closes: Option<u64>,
+    ) -> Result<Self, G2gError> {
+        let toi = u32::try_from(segment.number)
+            .ok()
+            .filter(|&toi| toi != INIT_TOI)
+            .ok_or(G2gError::CapsMismatch)?;
+        // start offsets are 32 bits
+        u32::try_from(offset + segment.bytes.len()).map_err(|_| G2gError::CapsMismatch)?;
+        Ok(Self {
+            toi,
+            offset,
+            bytes: segment.bytes.to_vec(),
+            start_ns: segment.start_ns,
+            duration: Duration::from_nanos(segment.duration_ns),
+            closes,
+        })
+    }
 }
 
 #[derive(Debug)]
@@ -62,7 +88,7 @@ struct QueuedManifest {
 #[derive(Debug)]
 enum Job {
     StartFlows(Vec<PacedFlow>),
-    Segment { flow: usize, segment: QueuedSegment },
+    Part { flow: usize, part: QueuedPart },
     Manifest(QueuedManifest),
     Finish,
 }
@@ -70,6 +96,9 @@ enum Job {
 #[derive(Debug)]
 struct FlowProgress {
     representation_id: String,
+    // the chunks of the open segment queued so far
+    chunk_bytes: usize,
+    chunks_end_ns: u64,
     queued_segments: u64,
     sent_segments: watch::Receiver<u64>,
 }
@@ -131,6 +160,8 @@ impl RouteSender {
             let (sent_segments, received) = watch::channel(0);
             self.flows.push(FlowProgress {
                 representation_id: flow.representation_id.clone(),
+                chunk_bytes: 0,
+                chunks_end_ns: 0,
                 queued_segments: 0,
                 sent_segments: received,
             });
@@ -146,35 +177,51 @@ impl RouteSender {
         self.queue(Job::StartFlows(paced_flows))
     }
 
+    fn flow_index(&self, representation_id: &str) -> Result<usize, G2gError> {
+        self.flows
+            .iter()
+            .position(|flow| flow.representation_id == representation_id)
+            .ok_or(G2gError::NotConfigured)
+    }
+
+    pub(crate) fn send_chunk(
+        &mut self,
+        representation_id: &str,
+        chunk: RouteSegment<'_>,
+    ) -> Result<(), G2gError> {
+        let flow = self.flow_index(representation_id)?;
+        let progress = &mut self.flows[flow];
+        let offset = progress.chunk_bytes;
+        progress.chunk_bytes += chunk.bytes.len();
+        progress.chunks_end_ns = chunk.start_ns.saturating_add(chunk.duration_ns);
+        let part = QueuedPart::new(&chunk, offset, None)?;
+        self.queue(Job::Part { flow, part })
+    }
+
+    // the whole segment, of which only the bytes past its chunks are queued
     pub(crate) fn send_segment(
         &mut self,
         representation_id: &str,
-        segment: RouteSegment,
+        segment: RouteSegment<'_>,
     ) -> Result<(), G2gError> {
-        let toi = u32::try_from(segment.number)
-            .ok()
-            .filter(|&toi| toi != INIT_TOI)
-            .ok_or(G2gError::CapsMismatch)?;
-        // start offsets are 32 bits
-        u32::try_from(segment.bytes.len()).map_err(|_| G2gError::CapsMismatch)?;
-        let flow = self
-            .flows
-            .iter()
-            .position(|flow| flow.representation_id == representation_id)
-            .ok_or(G2gError::NotConfigured)?;
-        self.flows[flow].queued_segments += 1;
-        let position = self.queued_segments;
+        let flow = self.flow_index(representation_id)?;
+        let progress = &mut self.flows[flow];
+        let offset = core::mem::take(&mut progress.chunk_bytes);
+        let start_ns = segment
+            .start_ns
+            .max(core::mem::take(&mut progress.chunks_end_ns));
+        let end_ns = segment.start_ns.saturating_add(segment.duration_ns);
+        let rest = RouteSegment {
+            number: segment.number,
+            bytes: &segment.bytes[offset..],
+            start_ns,
+            // chunk ends are rounded to nanoseconds one by one, so they can pass the segment's
+            duration_ns: end_ns.saturating_sub(start_ns),
+        };
+        let part = QueuedPart::new(&rest, offset, Some(self.queued_segments))?;
+        progress.queued_segments += 1;
         self.queued_segments += 1;
-        self.queue(Job::Segment {
-            flow,
-            segment: QueuedSegment {
-                toi,
-                bytes: segment.bytes,
-                start_ns: segment.start_ns,
-                duration: Duration::from_nanos(segment.duration_ns),
-                position,
-            },
-        })
+        self.queue(Job::Part { flow, part })
     }
 
     pub(crate) fn send_manifest(&mut self, name: &str, xml: String) -> Result<(), G2gError> {
@@ -237,18 +284,18 @@ impl FlowClock {
 }
 
 #[derive(Debug)]
-struct SegmentOnWire {
+struct PartOnWire {
     header: ObjectHeader,
-    segment: QueuedSegment,
+    part: QueuedPart,
     started: Instant,
     sent_bytes: usize,
 }
 
-impl SegmentOnWire {
-    // each packet goes out at its share of the segment's duration, as GPAC's routeout sends it
+impl PartOnWire {
+    // each packet goes out at its share of the part's duration, as GPAC's routeout sends it
     fn next_packet_due(&self) -> Instant {
-        let elapsed_ns = self.segment.duration.as_nanos() * self.sent_bytes as u128
-            / self.segment.bytes.len().max(1) as u128
+        let elapsed_ns = self.part.duration.as_nanos() * self.sent_bytes as u128
+            / self.part.bytes.len().max(1) as u128
             * u128::from(SEND_TIME_PERCENT)
             / 100;
         self.started + Duration::from_nanos(elapsed_ns as u64)
@@ -260,17 +307,18 @@ struct PacedFlow {
     flow: RouteFlow,
     init: Arc<[u8]>,
     clock: FlowClock,
-    waiting: VecDeque<QueuedSegment>,
-    on_wire: Option<SegmentOnWire>,
+    waiting: VecDeque<QueuedPart>,
+    on_wire: Option<PartOnWire>,
     sent_segments: watch::Sender<u64>,
 }
 
 impl PacedFlow {
-    fn first_unsent_position(&self) -> Option<u64> {
+    fn first_unsent_segment(&self) -> Option<u64> {
         self.on_wire
-            .as_ref()
-            .map(|on_wire| on_wire.segment.position)
-            .or(self.waiting.front().map(|segment| segment.position))
+            .iter()
+            .map(|on_wire| &on_wire.part)
+            .chain(&self.waiting)
+            .find_map(|part| part.closes)
     }
 }
 
@@ -305,7 +353,7 @@ impl Pacer {
             tsi,
             toi,
             codepoint,
-            transfer_length: object.len() as u64,
+            transfer_length: Some(object.len() as u64),
         };
         for packet in alc_packets(header, object) {
             self.socket.send_to(&packet, self.session)?;
@@ -364,7 +412,7 @@ impl Pacer {
         let sent_until = self
             .flows
             .iter()
-            .filter_map(PacedFlow::first_unsent_position)
+            .filter_map(PacedFlow::first_unsent_segment)
             .min()
             .unwrap_or(u64::MAX);
         let mut due = None;
@@ -387,18 +435,20 @@ impl Pacer {
             let now = Instant::now();
             let paced = &mut self.flows[flow];
             let Some(on_wire) = &mut paced.on_wire else {
-                let Some(segment) = paced.waiting.pop_front() else {
+                let Some(part) = paced.waiting.pop_front() else {
                     return Ok(None);
                 };
-                paced.on_wire = Some(SegmentOnWire {
+                paced.on_wire = Some(PartOnWire {
                     header: ObjectHeader {
                         tsi: paced.flow.tsi,
-                        toi: segment.toi,
+                        toi: part.toi,
                         codepoint: CODEPOINT_MEDIA_SEGMENT,
-                        transfer_length: segment.bytes.len() as u64,
+                        transfer_length: part
+                            .closes
+                            .map(|_| (part.offset + part.bytes.len()) as u64),
                     },
-                    started: paced.clock.start_time(segment.start_ns, now),
-                    segment,
+                    started: paced.clock.start_time(part.start_ns, now),
+                    part,
                     sent_bytes: 0,
                 });
                 continue;
@@ -407,7 +457,7 @@ impl Pacer {
             if due > now {
                 return Ok(Some(due));
             }
-            if on_wire.sent_bytes == 0 {
+            if on_wire.part.offset + on_wire.sent_bytes == 0 {
                 // receivers tuning in mid-session get the signalling and init segment before the segment
                 self.repeat_signalling()?;
                 self.send_init(flow)?;
@@ -421,18 +471,22 @@ impl Pacer {
         let Some(on_wire) = &mut paced.on_wire else {
             return Ok(());
         };
+        let part = &on_wire.part;
         let start = on_wire.sent_bytes;
-        let length = on_wire.segment.bytes.len();
-        let end = (start + on_wire.header.max_payload_len()).min(length);
+        let end = (start + on_wire.header.max_payload_len()).min(part.bytes.len());
+        let part_sent = end == part.bytes.len();
+        let segment_sent = part_sent && part.closes.is_some();
         let packet = on_wire.header.packet(
-            start as u32,
-            &on_wire.segment.bytes[start..end],
-            end == length,
+            (part.offset + start) as u32,
+            &part.bytes[start..end],
+            segment_sent,
         );
         self.socket.send_to(&packet, self.session)?;
         on_wire.sent_bytes = end;
-        if end == length {
+        if part_sent {
             paced.on_wire = None;
+        }
+        if segment_sent {
             paced.sent_segments.send_modify(|sent| *sent += 1);
             self.send_due_manifest()?;
         }
@@ -450,8 +504,8 @@ impl Pacer {
                 }
                 Ok(())
             }
-            Job::Segment { flow, segment } => {
-                self.flows[flow].waiting.push_back(segment);
+            Job::Part { flow, part } => {
+                self.flows[flow].waiting.push_back(part);
                 Ok(())
             }
             Job::Manifest(queued) => {

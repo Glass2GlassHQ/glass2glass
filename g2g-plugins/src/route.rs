@@ -72,7 +72,8 @@ pub(crate) struct RouteFlow {
 pub(crate) struct AlcPacket<'a> {
     pub(crate) tsi: u32,
     pub(crate) toi: u32,
-    pub(crate) transfer_length: u64,
+    // absent while the sender of a growing segment does not know its length yet
+    pub(crate) transfer_length: Option<u64>,
     pub(crate) start_offset: u32,
     pub(crate) payload: &'a [u8],
 }
@@ -93,13 +94,19 @@ pub(crate) struct ObjectHeader {
     pub(crate) tsi: u32,
     pub(crate) toi: u32,
     pub(crate) codepoint: u8,
-    pub(crate) transfer_length: u64,
+    // absent in the packets of a growing segment sent before its length is known
+    pub(crate) transfer_length: Option<u64>,
 }
 
 impl ObjectHeader {
+    fn extensions(&self) -> Vec<u8> {
+        self.transfer_length
+            .map(transfer_length_extension)
+            .unwrap_or_default()
+    }
+
     fn header_words(&self) -> usize {
-        LCT_FIXED_HEADER_WORDS
-            + transfer_length_extension(self.transfer_length).len() / LCT_WORD_LEN
+        LCT_FIXED_HEADER_WORDS + self.extensions().len() / LCT_WORD_LEN
     }
 
     pub(crate) fn max_payload_len(&self) -> usize {
@@ -120,7 +127,7 @@ impl ObjectHeader {
         packet.extend_from_slice(&0u32.to_be_bytes());
         packet.extend_from_slice(&self.tsi.to_be_bytes());
         packet.extend_from_slice(&self.toi.to_be_bytes());
-        packet.extend_from_slice(&transfer_length_extension(self.transfer_length));
+        packet.extend_from_slice(&self.extensions());
         packet.extend_from_slice(&start_offset.to_be_bytes());
         packet.extend_from_slice(payload);
         packet
@@ -192,9 +199,8 @@ pub(crate) fn parse_alc_packet(datagram: &[u8]) -> Option<AlcPacket<'_>> {
     }
     let start_offset = be_u32(datagram, header_len)?;
     let payload = datagram.get(header_len + START_OFFSET_LEN..)?;
-    let transfer_length = transfer_length?;
     let end = u64::from(start_offset).checked_add(payload.len() as u64)?;
-    if end > transfer_length {
+    if transfer_length.is_some_and(|length| end > length) {
         return None;
     }
     Some(AlcPacket {
@@ -402,7 +408,7 @@ pub(crate) struct RouteManifest {
 struct PartialObject {
     tsi: u32,
     toi: u32,
-    transfer_length: usize,
+    transfer_length: Option<usize>,
     bytes: Vec<u8>,
     // received byte ranges, sorted and merged
     received: Vec<(usize, usize)>,
@@ -428,7 +434,20 @@ impl PartialObject {
     }
 
     fn complete(&self) -> bool {
-        self.received.as_slice() == [(0, self.transfer_length)]
+        self.transfer_length
+            .is_some_and(|length| self.received.as_slice() == [(0, length)])
+    }
+
+    // the bytes from the start of the object up to its first gap
+    fn leading_bytes(&self) -> &[u8] {
+        match self.received.first() {
+            Some(&(0, end)) => &self.bytes[..end],
+            _ => &[],
+        }
+    }
+
+    fn reserved_len(&self) -> usize {
+        self.transfer_length.unwrap_or(0).max(self.bytes.len())
     }
 }
 
@@ -436,13 +455,14 @@ impl PartialObject {
 pub(crate) struct ReceivedObject {
     pub(crate) tsi: u32,
     pub(crate) toi: u32,
-    pub(crate) bytes: Vec<u8>,
+    // `None` while packets are missing, `leading_bytes` has what arrived
+    pub(crate) complete_bytes: Option<Vec<u8>>,
 }
 
 #[derive(Debug)]
 pub(crate) struct RouteReceiver {
     session: SocketAddr,
-    // oldest first
+    // the one a packet last arrived for is at the back
     objects: VecDeque<PartialObject>,
     signalling_toi: Option<u32>,
     flows: Vec<RouteFlow>,
@@ -472,43 +492,57 @@ impl RouteReceiver {
     }
 
     fn object_for(&mut self, packet: &AlcPacket) -> Option<&mut PartialObject> {
-        let transfer_length = usize::try_from(packet.transfer_length)
-            .ok()
-            .filter(|&length| length <= MAX_SEGMENT_BYTES)?;
+        let within_cap = |length: u64| {
+            usize::try_from(length)
+                .ok()
+                .filter(|&length| length <= MAX_SEGMENT_BYTES)
+        };
+        let end = within_cap(u64::from(packet.start_offset) + packet.payload.len() as u64)?;
+        let transfer_length = match packet.transfer_length {
+            Some(length) => Some(within_cap(length)?),
+            None => None,
+        };
         let found = self
             .objects
             .iter()
             .position(|object| object.tsi == packet.tsi && object.toi == packet.toi);
-        let index = match found {
-            Some(index) if self.objects[index].transfer_length == transfer_length => index,
-            // a sender reusing a TOI for a file of another length restarts it
-            Some(index) => {
-                self.objects.remove(index);
-                self.start_object(packet, transfer_length)
-            }
-            None => self.start_object(packet, transfer_length),
-        };
-        self.objects.get_mut(index)
+        let past_known_length = found
+            .and_then(|index| self.objects[index].transfer_length)
+            .is_some_and(|length| transfer_length.is_none() && end > length);
+        if past_known_length {
+            return None;
+        }
+        let known = found.and_then(|index| self.objects.remove(index));
+        // a sender reusing a TOI for a file of another length restarts it
+        let same_file = known.filter(|object| match (object.transfer_length, transfer_length) {
+            (Some(known), Some(length)) => known == length,
+            (None, Some(length)) => object.bytes.len() <= length,
+            (_, None) => true,
+        });
+        let mut object = same_file.unwrap_or_else(|| PartialObject {
+            tsi: packet.tsi,
+            toi: packet.toi,
+            transfer_length: None,
+            bytes: Vec::new(),
+            received: Vec::new(),
+        });
+        object.transfer_length = object.transfer_length.or(transfer_length);
+        self.make_room(object.reserved_len().max(end));
+        // the object that packets still arrive for is the last one dropped
+        self.objects.push_back(object);
+        self.objects.back_mut()
     }
 
-    fn start_object(&mut self, packet: &AlcPacket, transfer_length: usize) -> usize {
-        let mut buffered: usize = self.objects.iter().map(|o| o.transfer_length).sum();
+    fn make_room(&mut self, length: usize) {
+        let mut buffered: usize = self.objects.iter().map(PartialObject::reserved_len).sum();
         while self.objects.len() >= MAX_OBJECTS_IN_FLIGHT
-            || buffered.saturating_add(transfer_length) > MAX_SEGMENT_BYTES
+            || buffered.saturating_add(length) > MAX_SEGMENT_BYTES
         {
             let Some(oldest) = self.objects.pop_front() else {
                 break;
             };
-            buffered -= oldest.transfer_length;
+            buffered -= oldest.reserved_len();
         }
-        self.objects.push_back(PartialObject {
-            tsi: packet.tsi,
-            toi: packet.toi,
-            transfer_length,
-            bytes: Vec::new(),
-            received: Vec::new(),
-        });
-        self.objects.len() - 1
     }
 
     fn take_complete(&mut self, tsi: u32, toi: u32) -> Option<Vec<u8>> {
@@ -546,23 +580,38 @@ impl RouteReceiver {
         self.signalling_toi = Some(toi);
     }
 
+    // the media object `datagram` belongs to, whole or as much of it as has arrived
     pub(crate) fn receive(&mut self, datagram: &[u8]) -> Option<ReceivedObject> {
         let packet = parse_alc_packet(datagram)?;
         if !self.wanted(&packet) {
             return None;
         }
+        let (tsi, toi) = (packet.tsi, packet.toi);
         let object = self.object_for(&packet)?;
         object.add(packet.start_offset as usize, packet.payload);
-        let bytes = self.take_complete(packet.tsi, packet.toi)?;
-        if packet.tsi == SIGNALLING_TSI {
-            self.apply_signalling(packet.toi, &bytes);
+        let Some(bytes) = self.take_complete(tsi, toi) else {
+            return (tsi != SIGNALLING_TSI).then_some(ReceivedObject {
+                tsi,
+                toi,
+                complete_bytes: None,
+            });
+        };
+        if tsi == SIGNALLING_TSI {
+            self.apply_signalling(toi, &bytes);
             return None;
         }
         Some(ReceivedObject {
-            tsi: packet.tsi,
-            toi: packet.toi,
-            bytes,
+            tsi,
+            toi,
+            complete_bytes: Some(bytes),
         })
+    }
+
+    pub(crate) fn leading_bytes(&self, tsi: u32, toi: u32) -> &[u8] {
+        self.objects
+            .iter()
+            .find(|object| object.tsi == tsi && object.toi == toi)
+            .map_or(&[], PartialObject::leading_bytes)
     }
 }
 
@@ -586,7 +635,7 @@ mod tests {
             tsi: 1,
             toi: 7,
             codepoint: CODEPOINT_MEDIA_SEGMENT,
-            transfer_length: object.len() as u64,
+            transfer_length: Some(object.len() as u64),
         }
     }
 
@@ -605,11 +654,11 @@ mod tests {
         receiver.flows = alloc::vec![video_flow()];
         let (last, rest) = packets.split_last().unwrap();
         for packet in rest {
-            assert_eq!(receiver.receive(packet), None);
+            assert_eq!(receiver.receive(packet).unwrap().complete_bytes, None);
         }
         let received = receiver.receive(last).unwrap();
         assert_eq!((received.tsi, received.toi), (1, 7));
-        assert_eq!(received.bytes, object);
+        assert_eq!(received.complete_bytes, Some(object));
     }
 
     #[test]
@@ -628,6 +677,45 @@ mod tests {
         packet.push(4);
         assert_eq!(parse_alc_packet(&packet), None);
         assert_eq!(parse_alc_packet(&packet[..10]), None);
+    }
+
+    #[test]
+    fn an_object_grows_until_a_packet_states_its_length() {
+        let mut receiver = RouteReceiver::new("127.0.0.1:6000".parse().unwrap());
+        receiver.flows = alloc::vec![video_flow()];
+        let growing = ObjectHeader {
+            transfer_length: None,
+            ..segment_header(&[])
+        };
+        let first = receiver.receive(&growing.packet(0, b"abc", false)).unwrap();
+        assert_eq!(first.complete_bytes, None);
+        receiver.receive(&growing.packet(6, b"ghi", false)).unwrap();
+        assert_eq!(receiver.leading_bytes(1, 7), b"abc", "up to the gap");
+        receiver.receive(&growing.packet(3, b"def", false)).unwrap();
+        assert_eq!(receiver.leading_bytes(1, 7), b"abcdefghi");
+        let last = segment_header(b"abcdefghi").packet(9, &[], true);
+        assert_eq!(
+            receiver.receive(&last).unwrap().complete_bytes,
+            Some(b"abcdefghi".to_vec())
+        );
+    }
+
+    #[test]
+    fn growing_objects_stay_under_the_segment_cap() {
+        let mut receiver = RouteReceiver::new("127.0.0.1:6000".parse().unwrap());
+        receiver.flows = alloc::vec![video_flow()];
+        for toi in 0..4 {
+            let header = ObjectHeader {
+                toi,
+                transfer_length: None,
+                ..segment_header(&[])
+            };
+            let far = MAX_SEGMENT_BYTES as u32 / 2;
+            receiver.receive(&header.packet(far, b"x", false)).unwrap();
+            assert!(receiver.objects.len() <= 1);
+            let past = MAX_SEGMENT_BYTES as u32;
+            assert_eq!(receiver.receive(&header.packet(past, b"x", false)), None);
+        }
     }
 
     #[test]
