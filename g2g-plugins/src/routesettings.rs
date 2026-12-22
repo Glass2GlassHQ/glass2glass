@@ -18,6 +18,7 @@ use crate::udpsocket::comma_list;
 pub(crate) const DEFAULT_PORT: u16 = 6000;
 pub(crate) const ROUTE_PROTOCOL: &str = "route";
 const DVB_MABR_PROTOCOL: &str = "dvb-mabr";
+const DEFAULT_MABR_SERVICE_ID: &str = "g2g:dvb-mabr:service:1";
 // the ATSC broadcast stream id of GPAC's routeout
 const DEFAULT_BROADCAST_STREAM_ID: u16 = 800;
 
@@ -54,6 +55,8 @@ pub(crate) struct RouteSettings {
     pub(crate) low_latency: bool,
     multicast_ttl: u8,
     multicast_ifaces: Vec<String>,
+    // `None` sends the default one
+    mabr_service_id: Option<String>,
     // 0 announces no service
     atsc_service_id: u16,
     atsc_service_name: String,
@@ -69,6 +72,7 @@ impl Default for RouteSettings {
             low_latency: false,
             multicast_ttl: 1,
             multicast_ifaces: Vec::new(),
+            mabr_service_id: None,
             atsc_service_id: 0,
             atsc_service_name: String::from("g2g"),
             atsc_broadcast_stream_id: DEFAULT_BROADCAST_STREAM_ID,
@@ -93,6 +97,12 @@ impl RouteSettings {
         self.protocol == SessionProtocol::DvbMabr
     }
 
+    fn mabr_service_id(&self) -> &str {
+        self.mabr_service_id
+            .as_deref()
+            .unwrap_or(DEFAULT_MABR_SERVICE_ID)
+    }
+
     pub(crate) fn destination(&self, manifest_name: &str) -> Result<RouteDestination, G2gError> {
         let address: IpAddr = self.address.parse().map_err(|_| {
             g2g_error!(
@@ -109,10 +119,19 @@ impl RouteSettings {
             );
             return Err(G2gError::CapsMismatch);
         }
+        if self.mabr_service_id.is_some() && !self.sends_mabr() {
+            g2g_error!(
+                Target::category("dashsink"),
+                "mabr-service-id identifies a dvb-mabr session, route-protocol={}",
+                self.protocol.name()
+            );
+            return Err(G2gError::CapsMismatch);
+        }
         Ok(RouteDestination {
             protocol: self.protocol,
             manifest_name: manifest_name.into(),
             chunked: self.low_latency,
+            mabr_service_id: self.mabr_service_id().into(),
             session: SocketAddr::new(address, self.port),
             multicast_ttl: self.multicast_ttl,
             multicast_ifaces: self.multicast_ifaces.clone(),
@@ -132,6 +151,13 @@ impl RouteSettings {
             "route-low-latency" => self.low_latency = value.as_bool().ok_or(PropError::Type)?,
             "route-ttl-mc" => self.multicast_ttl = narrow(value)?,
             "route-multicast-iface" => self.multicast_ifaces = comma_list(text(value)?),
+            "mabr-service-id" => {
+                let id = text(value)?;
+                if id.is_empty() {
+                    return Err(PropError::Value);
+                }
+                self.mabr_service_id = Some(id.into());
+            }
             "atsc-service-id" => self.atsc_service_id = narrow(value)?,
             "atsc-service-name" => {
                 let name = text(value)?;
@@ -154,6 +180,7 @@ impl RouteSettings {
             "route-low-latency" => PropValue::Bool(self.low_latency),
             "route-ttl-mc" => PropValue::Uint(u64::from(self.multicast_ttl)),
             "route-multicast-iface" => PropValue::Str(self.multicast_ifaces.join(",")),
+            "mabr-service-id" => PropValue::Str(self.mabr_service_id().into()),
             "atsc-service-id" => PropValue::Uint(u64::from(self.atsc_service_id)),
             "atsc-service-name" => PropValue::Str(self.atsc_service_name.clone()),
             "atsc-bsid" => PropValue::Uint(u64::from(self.atsc_broadcast_stream_id)),
@@ -198,6 +225,12 @@ pub(crate) const MULTICAST_IFACE_PROPERTY: PropertySpec = PropertySpec::new(
     PropKind::Str,
     "network interface the ROUTE session's multicast packets leave from (empty = the system picks)",
 );
+pub(crate) const MABR_SERVICE_ID_PROPERTY: PropertySpec = PropertySpec::new(
+    "mabr-service-id",
+    PropKind::Str,
+    "URI that identifies the service in the gateway configuration of route-protocol=dvb-mabr",
+)
+.with_default(DEFAULT_MABR_SERVICE_ID);
 pub(crate) const ATSC_SERVICE_ID_PROPERTY: PropertySpec = PropertySpec::new(
     "atsc-service-id",
     PropKind::Uint,

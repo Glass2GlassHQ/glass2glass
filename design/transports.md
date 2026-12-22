@@ -2152,7 +2152,7 @@ started. It has a `ServiceComponentIdentifier` for each Period the
 representation has media in, with the ids of the MPD, and is sent again when
 `splice-periods` starts a Period. Its carousel lists the MPD once there is one,
 which changes the configuration, because `routein` looks for the MPD only while
-it reads a new one. A signalling file gets a new TOI when its bytes change. With
+it reads a new one. `mabr-service-id` sets the `serviceIdentifier`. A signalling file gets a new TOI when its bytes change. With
 `route-low-latency` each fragment is a file named `segment#offset`, the last one
 `segment?isLast#offset`, as TS 103 769 clause F.2.2 names them.
 

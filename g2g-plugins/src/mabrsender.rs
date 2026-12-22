@@ -17,7 +17,6 @@ use crate::xmlutil::xml_escape;
 const SIGNALLING_TSI: u16 = 1;
 const MEDIA_CONTENT_TYPE: &str = "video/mp4";
 const MANIFEST_ID: &str = "manifest";
-const SERVICE_ID: &str = "g2g:dvb-mabr:service:1";
 // GPAC's routeout tells gateways to leave a silent transport session after the same time
 const SESSION_IDLE_TIMEOUT_MS: u64 = 60_000;
 
@@ -55,6 +54,7 @@ struct SignallingFile {
 pub(crate) struct MabrSignalling {
     endpoint: SocketAddr,
     manifest_name: String,
+    service_id: String,
     // each fragment of a segment is a file of its own
     chunked: bool,
     components: Vec<ServiceComponent>,
@@ -86,10 +86,16 @@ fn transport(out: &mut String, endpoint: SocketAddr, tsi: u16, bits_per_second: 
 }
 
 impl MabrSignalling {
-    pub(crate) fn new(endpoint: SocketAddr, manifest_name: String, chunked: bool) -> Self {
+    pub(crate) fn new(
+        endpoint: SocketAddr,
+        manifest_name: String,
+        service_id: String,
+        chunked: bool,
+    ) -> Self {
         Self {
             endpoint,
             manifest_name,
+            service_id,
             chunked,
             components: Vec::new(),
             sessions: Vec::new(),
@@ -126,13 +132,14 @@ impl MabrSignalling {
             .iter()
             .map(|session| session.bits_per_second)
             .sum();
+        let service_id = xml_escape(&self.service_id);
         transport(&mut out, self.endpoint, SIGNALLING_TSI, total);
         out.push_str("   <ObjectCarousel>\n");
         // GPAC's routein looks for the MPD only while it reads a new configuration, and this line changes it
         if carries_manifest {
             let _ = writeln!(
                 out,
-                "    <PresentationManifests serviceIdRef=\"{SERVICE_ID}\"/>"
+                "    <PresentationManifests serviceIdRef=\"{service_id}\"/>"
             );
         }
         let _ = write!(
@@ -145,7 +152,7 @@ impl MabrSignalling {
                 "  <PresentationManifestLocator manifestId=\"{manifest}\" contentType=\"{content_type}\"",
                 " transportObjectURI=\"{location}\">{location}</PresentationManifestLocator>\n",
             ),
-            service = SERVICE_ID,
+            service = service_id,
             manifest = MANIFEST_ID,
             content_type = MPD_CONTENT_TYPE,
             location = xml_escape(&self.manifest_name),
