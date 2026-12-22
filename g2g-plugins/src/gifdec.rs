@@ -25,7 +25,7 @@ use crate::videofx::any_geometry;
 const BYTES_PER_PIXEL: usize = 4;
 const TRANSPARENT: [u8; BYTES_PER_PIXEL] = [0; BYTES_PER_PIXEL];
 
-const MAX_ANIMATION_FRAMES: u32 = 100_000;
+const MAX_ANIMATION_PICTURES: u32 = 100_000;
 
 // browsers show a picture for 0.1 s when its delay is under 0.02 s
 const SHORTEST_DELAY: u16 = 2;
@@ -72,7 +72,7 @@ struct Animation {
     // color indices of the picture being read, in the order the file stores them
     indices: Vec<u8>,
     indices_read: usize,
-    frames: u32,
+    pictures: u32,
     plays: Plays,
     loop_count_follows: bool,
     has_begun: bool,
@@ -87,7 +87,7 @@ impl Animation {
             frame: gif::Frame::default(),
             indices: Vec::new(),
             indices_read: 0,
-            frames: 0,
+            pictures: 0,
             plays: Plays::Times(1),
             loop_count_follows: false,
             has_begun: false,
@@ -144,8 +144,7 @@ impl Animation {
     }
 
     fn start_picture(&mut self) -> Result<(), G2gError> {
-        self.frames += 1;
-        if self.frames > MAX_ANIMATION_FRAMES {
+        if self.pictures == MAX_ANIMATION_PICTURES {
             return Err(G2gError::CapsMismatch);
         }
         let (width, height) = (self.decoder.width().into(), self.decoder.height().into());
@@ -160,6 +159,7 @@ impl Animation {
     }
 
     fn finished_picture(&mut self) -> Picture {
+        self.pictures += 1;
         let frame = &self.frame;
         let palette = frame.palette.as_deref().unwrap_or(&self.global_palette);
         let canvas_width = usize::from(self.decoder.width());
@@ -332,7 +332,7 @@ impl GifDec {
     async fn end_animation(&mut self, out: &mut dyn OutputSink) -> Result<(), G2gError> {
         let ended = core::mem::replace(&mut self.animation, Animation::new());
         let encoded = core::mem::take(&mut self.encoded);
-        if ended.frames == 0 {
+        if ended.pictures == 0 {
             return Err(G2gError::CapsMismatch);
         }
         let plays = match self.looping {

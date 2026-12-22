@@ -177,3 +177,17 @@ async fn cut_and_corrupted_files_never_panic() {
     let out = played_once(without_trailer, 64).await.unwrap();
     assert_eq!(pictures(&out).len(), 6);
 }
+
+#[tokio::test]
+async fn a_looping_file_cut_before_its_first_picture_fails() {
+    const IMAGE_DESCRIPTOR: u8 = 0x2C;
+    const IMAGE_DESCRIPTOR_BYTES: usize = 10;
+    let header = b"GIF89a\x01\0\x01\0\x80\0\0\0\0\0\xFF\xFF\xFF";
+    let loop_forever = b"\x21\xFF\x0BNETSCAPE2.0\x03\x01\0\0\0";
+    let mut picture = [0; IMAGE_DESCRIPTOR_BYTES];
+    picture[0] = IMAGE_DESCRIPTOR;
+    picture[5] = 1;
+    picture[7] = 1;
+    let gif = [header.as_slice(), loop_forever, &picture, &[2]].concat();
+    assert!(feed(&mut GifDec::new(), &gif, gif.len()).await.is_err());
+}
