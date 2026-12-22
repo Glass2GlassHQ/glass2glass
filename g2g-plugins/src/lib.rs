@@ -321,6 +321,7 @@ pub mod opusparse;
 pub mod outputselector;
 pub mod poc;
 pub mod progressreport;
+pub mod roundrobin;
 pub mod vc1parse;
 // Headerless raw framers: a `.pcm` / `.yuv` dump cut into buffers from the
 // format and geometry its properties declare.

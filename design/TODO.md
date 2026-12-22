@@ -481,6 +481,15 @@ unless it says otherwise.
   upstream timecode rate scaling, and timecode bus messages to `timecodestamper`.
 - **Flow / bins:** `uritranscodebin` (a URI in, an encoding profile out),
   encoder presets (a named quality / speed set an encoding profile's stream part
+  selects, which needs a `preset` property on the encoders first), `autoconvert`
+  / `autovideoconvert` / `autodeinterlace` / `autovideoflip`, `switchbin`,
+  `insertbin`, `playsink` / `streamsynchronizer` (playbin
+  internals), `nlecomposition` /
+  `nlesource` / `nleoperation` / `nleurisource` and `gessrc` / `gesdemux`
+  (editing), `camerabin` / `viewfinderbin` / `wrappercamerabinsrc`, `bin` /
+  `pipeline` as launch keywords, `msesrc`.
+- **Flow / bins:** `uritranscodebin` (a URI in, an encoding profile out),
+  encoder presets (a named quality / speed set an encoding profile's stream part
   selects, which needs a `preset` property on the encoders first),
   `autovideoconvert` / `autodeinterlace` / `autovideoflip`, `switchbin`,
   `insertbin`, `roundrobin`, `msesrc`.

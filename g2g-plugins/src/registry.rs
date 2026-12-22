@@ -1851,6 +1851,10 @@ pub fn default_registry() -> Registry {
         |outputs| Box::new(crate::outputselector::OutputSelector::new(outputs)),
     ));
     reg.register_demux(g2g_core::runtime::DemuxFactory::new(
+        "roundrobin",
+        |outputs| Box::new(crate::roundrobin::RoundRobin::new(outputs)),
+    ));
+    reg.register_demux(g2g_core::runtime::DemuxFactory::new(
         "framesplit",
         |outputs| Box::new(crate::framesplit::FrameSplit::new(outputs)),
     ));

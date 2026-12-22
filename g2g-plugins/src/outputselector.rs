@@ -40,6 +40,31 @@ impl OutputSelector {
     }
 }
 
+pub(crate) async fn push_to_every_port(
+    packet: PipelinePacket,
+    out: &mut dyn MultiOutputSink,
+) -> Result<(), G2gError> {
+    for port in 0..out.port_count() {
+        let copy = match &packet {
+            PipelinePacket::CapsChanged(caps) => PipelinePacket::CapsChanged(caps.clone()),
+            PipelinePacket::Segment(segment) => PipelinePacket::Segment(*segment),
+            PipelinePacket::Flush => PipelinePacket::Flush,
+            PipelinePacket::SpliceInfo(section) => PipelinePacket::SpliceInfo(section.share()),
+            &PipelinePacket::Gap {
+                pts_ns,
+                duration_ns,
+            } => PipelinePacket::Gap {
+                pts_ns,
+                duration_ns,
+            },
+            // the runner sends the end of stream to every output after `process` returns
+            _ => return Ok(()),
+        };
+        out.push_to(port, copy).await?;
+    }
+    Ok(())
+}
+
 impl MultiOutputElement for OutputSelector {
     type ProcessFuture<'a>
         = Pin<Box<dyn Future<Output = Result<(), G2gError>> + 'a>>
@@ -103,28 +128,8 @@ impl MultiOutputElement for OutputSelector {
                 PipelinePacket::DataFrame(_) => {
                     out.push_to(self.active, packet).await?;
                 }
-                // Caps / timing / flush keep every branch in sync so a switch
-                // works. PipelinePacket is not Clone, so rebuild per port.
-                PipelinePacket::CapsChanged(caps) => {
-                    for port in 0..self.ports {
-                        out.push_to(port, PipelinePacket::CapsChanged(caps.clone()))
-                            .await?;
-                    }
-                }
-                PipelinePacket::Segment(seg) => {
-                    for port in 0..self.ports {
-                        out.push_to(port, PipelinePacket::Segment(seg)).await?;
-                    }
-                }
-                PipelinePacket::Flush => {
-                    for port in 0..self.ports {
-                        out.push_to(port, PipelinePacket::Flush).await?;
-                    }
-                }
-                // The runner broadcasts the merged Eos to every port after this
-                // returns; the element must not forward it.
-                PipelinePacket::Eos => {}
-                _ => {}
+                // an inactive branch has the current caps and segment when a switch reaches it
+                control => push_to_every_port(control, out).await?,
             }
             Ok(())
         })

@@ -205,10 +205,6 @@ static GST_MAP: &[(&str, GstEquivalent)] = &[
     ("ristrtpdeext", GstEquivalent::Unsupported(
         "`ristsrc` removes the RIST header extension and puts deleted null packets back itself",
     )),
-    ("roundrobin", GstEquivalent::Unsupported(
-        "RIST bonding is built into `ristsink`: list the links in `bonding-addresses` and set \
-         `bonding-method=round-robin`",
-    )),
     ("rtpmp2tpay", GstEquivalent::Unsupported(
         "MPEG-TS RTP payloading is built into `ristsink`, so link `mpegtsmux` to it directly \
          (`udpsink` sends TS as plain datagrams, without RTP)",

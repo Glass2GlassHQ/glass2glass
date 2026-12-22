@@ -21,6 +21,8 @@ use g2g_core::{
     PropValue, PropertySpec, Segment,
 };
 
+use crate::outputselector::push_to_every_port;
+
 const DEFAULT_DISPATCH_LOG: &str = "default";
 
 type PortsInDispatchOrder = Mutex<VecDeque<usize>>;
@@ -137,25 +139,11 @@ impl MultiOutputElement for FrameSplit {
                     self.dispatch_log.lock().push_back(port);
                     out.push_to(port, packet).await?;
                 }
-                PipelinePacket::CapsChanged(caps) => {
-                    for port in 0..self.ports {
-                        out.push_to(port, PipelinePacket::CapsChanged(caps.clone()))
-                            .await?;
-                    }
-                }
-                PipelinePacket::Segment(segment) => {
-                    for port in 0..self.ports {
-                        out.push_to(port, PipelinePacket::Segment(segment)).await?;
-                    }
-                }
                 PipelinePacket::Flush => {
                     self.dispatch_log.lock().clear();
-                    for port in 0..self.ports {
-                        out.push_to(port, PipelinePacket::Flush).await?;
-                    }
+                    push_to_every_port(PipelinePacket::Flush, out).await?;
                 }
-                // the runner sends the end of stream to every output after this returns
-                _ => {}
+                control => push_to_every_port(control, out).await?,
             }
             Ok(())
         })
