@@ -37,11 +37,13 @@ use core::fmt;
 use core::future::Future;
 use core::pin::Pin;
 use core::task::{Context, Poll};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use alloc::boxed::Box;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
+
+use tokio::time::Instant;
 
 use g2g_core::fanout::{DynMultiOutputSource, MultiOutputSink, MultiOutputSource};
 use g2g_core::log::{short_type_name, LogName, LogSource};

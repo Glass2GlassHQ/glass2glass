@@ -19,7 +19,7 @@ use core::future::Future;
 use core::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use g2g_core::error::HardwareError;
 use g2g_core::runtime::{parse_launch, run_graph, FallbacksrcSourceFactory, Registry, SourceLoop};
@@ -52,8 +52,8 @@ const FRAMES_PER_LIFE: u64 = 3;
 /// fallback quickly.
 const SHORT_TIMEOUT_NS: u64 = 50_000_000;
 
-/// Slack past the last expected event a timed run waits for.
-const SETTLE: Duration = Duration::from_millis(500);
+/// Real time a run may take, since its paused clock runs ahead of a slow machine.
+const DEADLINE: Duration = Duration::from_secs(60);
 
 /// A retry budget large enough that no test here spends it by accident.
 const GENEROUS_RETRY_NS: u64 = 60_000_000_000;
@@ -104,15 +104,25 @@ struct Delivered {
     fallback: u64,
 }
 
-/// Run `line` (which must end in `appsink channel=<channel>`) for `duration`
-/// and sort what the sink received. The fallback never ends, so the run is
-/// cancelled rather than awaited.
-async fn run_for(registry: &Registry, line: &str, channel: &str, duration: Duration) -> Delivered {
+/// Run `line` (which must end in `appsink channel=<channel>`) until `is_over`
+/// holds for what the sink received and how long the run has lasted on the paused
+/// clock `fallbacksrc` counts its retries on, and sort what the sink received. The
+/// fallback never ends, so the run is cancelled rather than awaited.
+async fn run_until(
+    registry: &Registry,
+    line: &str,
+    channel: &str,
+    is_over: impl Fn(&Delivered, Duration) -> bool,
+) -> Delivered {
     let pull = register_appsink_pull(channel);
     let graph = parse_launch(registry, line).unwrap_or_else(|e| panic!("{line}: {e}"));
     let mut delivered = Delivered::default();
+    let deadline = Instant::now() + DEADLINE;
+    let started = tokio::time::Instant::now();
     let drain = async {
-        while let Some(frame) = pull.pull().await {
+        while !is_over(&delivered, started.elapsed()) {
+            assert!(Instant::now() < deadline, "{line}: {delivered:?}");
+            let frame = pull.pull().await.expect("the fallback never ends");
             let bytes = frame
                 .domain
                 .as_system_slice()
@@ -125,10 +135,10 @@ async fn run_for(registry: &Registry, line: &str, channel: &str, duration: Durat
             }
         }
     };
-    let _ = tokio::time::timeout(duration, async {
-        tokio::join!(run_graph(graph, &ZeroClock, 4), drain)
-    })
-    .await;
+    tokio::select! {
+        stats = run_graph(graph, &ZeroClock, 4) => panic!("{line} ended: {stats:?}"),
+        () = drain => {}
+    }
     delivered
 }
 
@@ -150,12 +160,15 @@ fn the_dummy_frame_size_differs_from_the_application_frame_size() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn the_registered_source_plays_then_the_fallback_takes_over() {
     let (registry, calls) = registry_with(application_source);
     let channel = "m1198_plays_once";
     let line = format!("fallbacksrc timeout={SHORT_TIMEOUT_NS} ! appsink channel={channel}");
-    let delivered = run_for(&registry, &line, channel, RETRY_DELAY + SETTLE).await;
+    let delivered = run_until(&registry, &line, channel, |delivered, elapsed| {
+        delivered.fallback > 0 && elapsed > RETRY_DELAY * 2
+    })
+    .await;
 
     assert_eq!(
         delivered.application, FRAMES_PER_LIFE,
@@ -193,14 +206,17 @@ fn a_lone_fallbacksrc_over_the_registered_source_ends_on_a_sink() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn restart_on_eos_rebuilds_the_registered_source() {
     let (registry, calls) = registry_with(application_source);
     let channel = "m1198_restart_on_eos";
     let line = format!(
         "fallbacksrc timeout={SHORT_TIMEOUT_NS} restart-on-eos=true retry-timeout={GENEROUS_RETRY_NS} ! appsink channel={channel}"
     );
-    let delivered = run_for(&registry, &line, channel, RETRY_DELAY * 2 + SETTLE).await;
+    let delivered = run_until(&registry, &line, channel, |delivered, _| {
+        calls.load(Ordering::SeqCst) >= 3 && delivered.application > FRAMES_PER_LIFE
+    })
+    .await;
 
     let builds = calls.load(Ordering::SeqCst);
     assert!(
@@ -243,7 +259,7 @@ fn failing_source() -> DynSource {
     Box::new(FailingSrc)
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_failing_registered_source_is_rebuilt_until_the_retry_budget_is_spent() {
     let (registry, calls) = registry_with(failing_source);
     // Two rebuilds start inside the budget, the third would start past it.
@@ -253,7 +269,10 @@ async fn a_failing_registered_source_is_rebuilt_until_the_retry_budget_is_spent(
         "fallbacksrc timeout={SHORT_TIMEOUT_NS} retry-timeout={} ! appsink channel={channel}",
         retry_budget.as_nanos()
     );
-    let delivered = run_for(&registry, &line, channel, retry_budget + SETTLE).await;
+    let delivered = run_until(&registry, &line, channel, |delivered, elapsed| {
+        delivered.fallback > 0 && elapsed > retry_budget + RETRY_DELAY * 2
+    })
+    .await;
 
     assert_eq!(
         calls.load(Ordering::SeqCst),
