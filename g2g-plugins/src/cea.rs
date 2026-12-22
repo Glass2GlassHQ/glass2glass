@@ -188,13 +188,24 @@ fn append_cc_data(data: &[u8], out: &mut Vec<CcTriple>) {
 /// (0xB5 USA, with a 0xFF escape), `provider_code` (16 bits), then the ATSC
 /// user-data block [`parse_atsc_user_data`] reads.
 pub(crate) fn parse_caption_payload(p: &[u8], out: &mut Vec<CcTriple>) {
+    if let Some(block) = atsc_user_data(p) {
+        parse_atsc_user_data(block, out);
+    }
+}
+
+fn atsc_user_data(t35: &[u8]) -> Option<&[u8]> {
     // A 0xFF country code is followed by an extension byte (T.35 escape).
-    let country_len = if p.first() == Some(&0xFF) { 2usize } else { 1 };
+    let country_len = if t35.first() == Some(&0xFF) { 2 } else { 1 };
     // provider_code (16 bits) sits between the country code and the identifier.
-    let Some(block) = country_len.checked_add(2).and_then(|off| p.get(off..)) else {
-        return;
-    };
-    parse_atsc_user_data(block, out);
+    t35.get(country_len + 2..)
+}
+
+#[cfg(feature = "metadata")]
+pub(crate) fn is_cc_data_message(payload_type: usize, payload: &[u8]) -> bool {
+    payload_type == crate::sei::PAYLOAD_USER_DATA_REGISTERED
+        && atsc_user_data(payload).is_some_and(|block| {
+            block.starts_with(&USER_IDENTIFIER_GA94) && block.get(4) == Some(&USER_DATA_TYPE_CC)
+        })
 }
 
 /// Parse an ATSC A/53 user-data block from its `user_identifier` on, appending the

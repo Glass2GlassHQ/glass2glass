@@ -344,8 +344,11 @@ compressed H.264 or H.265 access-unit stream plus a timed cue stream in, a
 `MultiInputElement` merging the two pads by PTS, and the same video out with a
 `GA94` caption SEI (`cea::build_cc_sei`, the inverse of `extract_cc_data`) written
 before each access unit's first VCL slice. It encodes CEA-608 by default or
-CEA-708 via `CcInsert::cea708`. The video provides the frame clock, a cue is
-queued on arrival and erased when its window ends, and a warning fires if cues
+CEA-708 via `CcInsert::cea708`. The video provides the frame clock: the encoder's
+bytes go to the pictures in display order, a cue starting at the first picture it
+covers, so an access unit with later pictures ahead of it waits in
+`CaptionedUnits` until its picture's turn. A cue is erased when its window ends,
+and a warning fires if cues
 arrive against an untimed video source, where the merge would drop them.
 `CcInsert::cea608_roll_up(rows)` types each cue's words onto a roll-up window and
 never erases at a cue's end, so one-word cues from `whispertranscribe
@@ -383,12 +386,24 @@ it belongs with: a two-pad `MultiInputElement` shaped like `SubPictureOverlay`,
 video on pad 0, whose caps the merged output follows, and captions on pad 1, on
 the runner's `input_pts_ordered` merge. It touches no pixels. Each video frame
 leaves carrying the triples queued for it as `meta::CaptionMeta`, which is what
-`CcInsert::from_meta` writes back into the bitstream's SEI, so
-`cccombiner -> encode -> ccinsert` is the authoring path for a stream whose
+`h264ccinserter` writes back into the bitstream's SEI, so
+`cccombiner -> encode -> h264ccinserter` is the authoring path for a stream whose
 captions arrived beside it. `max-scheduled` bounds the queue against a stalled
 video pad and `input-meta-processing` says which set wins when the video frame
 already carries captions of its own. The caption meta is the `metadata` feature's
 typed container, so the element is gated on it.
+
+### Caption inserters
+
+`h264ccinserter` and `h265ccinserter` (`CodecCcInserter`) write each frame's
+`CaptionMeta` into its access unit as an A/53 SEI, after taking out the caption SEI
+messages the unit already has, so `h264parse ! h264ccinserter` leaves a captioned
+stream's captions as they were. With `caption-meta-order=display` the meta of the
+nth access unit goes to the nth displayed picture instead, for captions attached
+after the encoder. Both orders give the stream gst's elements give, except that gst
+clears the reserved bit A/53 sets in the `cc_data` header
+(`m2986_codec_cc_inserter`, fixtures from `tools/caption-fixtures.py`).
+`remove-caption-meta` drops the meta from the frames sent on.
 
 ### SEI user data
 
@@ -399,7 +414,7 @@ an encoded stream, as gst's elements of the same names do. A frame carrying
 code, or `user_data_unregistered` from a 16-byte UUID and its payload. The meta
 stays on the frame. An access unit with no slice passes unchanged. ffmpeg's
 `trace_headers` reads every message back (`m2037_sei_user_data`). Captions keep
-their own path through `ccinsert`.
+their own path through `ccinsert` and the caption inserters.
 
 `h264parse`, `h265parse` and `av1parse` attach each access unit's SMPTE ST 2094-40
 (HDR10+) T.35 message as `meta::Hdr10PlusMeta`, holding the bytes from the provider

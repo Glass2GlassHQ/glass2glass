@@ -893,7 +893,6 @@ pub(crate) fn vcl_start(au: &[u8], codec: VideoCodec) -> Option<usize> {
     None
 }
 
-#[cfg(any(feature = "std", feature = "metadata"))]
 pub(crate) fn insert_before_first_slice(
     au: &[u8],
     codec: VideoCodec,

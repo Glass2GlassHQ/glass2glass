@@ -53,28 +53,75 @@ pub fn for_each_message(au: &[u8], codec: VideoCodec, f: impl FnMut(usize, &[u8]
     for_each_message_in_nals(nal_units_any(au), codec, f);
 }
 
+// `None` for a NAL that is not an SEI
+fn sei_header_bytes(nal: &[u8], codec: VideoCodec) -> Option<usize> {
+    // SEI NAL header + RBSP offset differs by codec: H.264 SEI is NAL type 6
+    // with a 1-byte header; H.265 prefix-SEI (39) / suffix-SEI (40) carry a
+    // 2-byte header.
+    match codec {
+        VideoCodec::H265 => matches!(h265_nal_type(nal), Some(39 | 40)).then_some(2),
+        VideoCodec::H266 => matches!(crate::annexb::h266_nal_type(nal), Some(23 | 24)).then_some(2),
+        _ => (h264_nal_type(nal) == Some(6)).then_some(1),
+    }
+}
+
+// the Annex-B `au` without the SEI messages `removed` picks, `None` when it has none of them
+#[cfg(feature = "metadata")]
+pub(crate) fn without_messages(
+    au: &[u8],
+    codec: VideoCodec,
+    removed: impl Fn(usize, &[u8]) -> bool,
+) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut copied = 0;
+    let mut next = crate::annexb::next_start_code(au, 0);
+    while let Some((start, begin)) = next {
+        next = crate::annexb::next_start_code(au, begin);
+        let nal = &au[begin..next.map_or(au.len(), |(following, _)| following)];
+        let Some(header_bytes) = sei_header_bytes(nal, codec) else {
+            continue;
+        };
+        let mut found = false;
+        let mut kept = Vec::new();
+        for_each_message_in_nals(core::iter::once(nal), codec, |payload_type, payload| {
+            if removed(payload_type, payload) {
+                found = true;
+            } else {
+                write_message(&mut kept, payload_type, payload);
+            }
+        });
+        if !found {
+            continue;
+        }
+        out.extend_from_slice(&au[copied..start]);
+        copied = begin + nal.len();
+        if !kept.is_empty() {
+            kept.push(0x80); // rbsp_trailing_bits
+            out.extend_from_slice(&au[start..begin + header_bytes]);
+            out.extend_from_slice(&crate::annexb::add_emulation_prevention(&kept));
+        }
+    }
+    if copied == 0 {
+        return None;
+    }
+    out.extend_from_slice(&au[copied..]);
+    Some(out)
+}
+
+fn write_message(rbsp: &mut Vec<u8>, payload_type: usize, payload: &[u8]) {
+    write_ff_extended(rbsp, payload_type);
+    write_ff_extended(rbsp, payload.len());
+    rbsp.extend_from_slice(payload);
+}
+
 fn for_each_message_in_nals<'a>(
     nals: impl Iterator<Item = &'a [u8]>,
     codec: VideoCodec,
     mut f: impl FnMut(usize, &[u8]),
 ) {
     for nal in nals {
-        // SEI NAL header + RBSP offset differs by codec: H.264 SEI is NAL type 6
-        // with a 1-byte header; H.265 prefix-SEI (39) / suffix-SEI (40) carry a
-        // 2-byte header.
-        let rbsp_off = match codec {
-            VideoCodec::H265 => match h265_nal_type(nal) {
-                Some(39) | Some(40) => 2,
-                _ => continue,
-            },
-            VideoCodec::H266 => match crate::annexb::h266_nal_type(nal) {
-                Some(23) | Some(24) => 2,
-                _ => continue,
-            },
-            _ => match h264_nal_type(nal) {
-                Some(6) => 1,
-                _ => continue,
-            },
+        let Some(rbsp_off) = sei_header_bytes(nal, codec) else {
+            continue;
         };
         if nal.len() <= rbsp_off {
             continue;
@@ -572,9 +619,7 @@ impl BitstreamMetaLatch {
 /// ATSC header.
 pub fn build_sei_nal(payload_type: usize, payload: &[u8], codec: VideoCodec) -> Vec<u8> {
     let mut rbsp = Vec::new();
-    write_ff_extended(&mut rbsp, payload_type);
-    write_ff_extended(&mut rbsp, payload.len());
-    rbsp.extend_from_slice(payload);
+    write_message(&mut rbsp, payload_type, payload);
     rbsp.push(0x80); // rbsp_trailing_bits
 
     let mut nal = alloc::vec![0x00, 0x00, 0x00, 0x01];
@@ -600,6 +645,42 @@ pub(crate) fn write_ff_extended(out: &mut Vec<u8>, mut value: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "metadata")]
+    #[test]
+    fn removing_a_message_keeps_the_rest_of_its_nal() {
+        for (codec, sei_header, slice) in [
+            (VideoCodec::H264, &[0x06][..], &[0, 0, 0, 1, 0x65, 0x88][..]),
+            (
+                VideoCodec::H265,
+                &[0x4E, 0x01],
+                &[0, 0, 0, 1, 0x26, 0x01, 0xAF],
+            ),
+        ] {
+            let nal = |messages: &[(usize, &[u8])]| {
+                let mut rbsp = Vec::new();
+                for (payload_type, payload) in messages {
+                    write_message(&mut rbsp, *payload_type, payload);
+                }
+                rbsp.push(0x80);
+                [
+                    &[0, 0, 0, 1],
+                    sei_header,
+                    &crate::annexb::add_emulation_prevention(&rbsp),
+                ]
+                .concat()
+            };
+            let kept: (usize, &[u8]) = (PAYLOAD_USER_DATA_UNREGISTERED, &[0, 0, 0, 1, 7]);
+            let removed: (usize, &[u8]) = (PAYLOAD_USER_DATA_REGISTERED, &[0xB5, 0, 0x31]);
+            let is_removed = |payload_type, _: &[u8]| payload_type == PAYLOAD_USER_DATA_REGISTERED;
+            let au = [&nal(&[removed, kept])[..], &nal(&[removed]), slice].concat();
+            assert_eq!(
+                without_messages(&au, codec, is_removed),
+                Some([&nal(&[kept]), slice].concat())
+            );
+            assert_eq!(without_messages(slice, codec, is_removed), None);
+        }
+    }
 
     #[test]
     fn payload_size_that_counts_emulation_prevention_bytes_still_parses() {

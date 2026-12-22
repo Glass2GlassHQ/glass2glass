@@ -686,8 +686,11 @@ pub mod teletextdec;
 // plus the `cotsink` TAK egress element, which needs `udp-egress`.
 pub mod cotsink;
 // Closed-caption extraction element: compressed video in, timed text cues out.
+mod captionedunits;
 pub mod ccextract;
 pub mod codecccextractor;
+#[cfg(feature = "metadata")]
+pub mod codecccinserter;
 // Closed-caption insertion element: compressed video + cues in, SEI'd video out.
 pub mod ccinsert;
 // Closed-caption transport converter: cc_data / CDP / S334-1A / raw CEA-608.

@@ -7,7 +7,7 @@
 //! comes out with each frame carrying the caption triples that belong with it as
 //! [`CaptionMeta`]. The pixels are untouched, so this
 //! is the point where captions rejoin a decoded stream: `cccombiner ! h264enc !
-//! ccinsert` (meta-sourced) puts them back in the bitstream's SEI, and a
+//! h264ccinserter` puts them back in the bitstream's SEI, and a
 //! caption-aware sink reads them off the frame.
 //!
 //! The two pads are merged by PTS, so a caption payload lands on the video frame

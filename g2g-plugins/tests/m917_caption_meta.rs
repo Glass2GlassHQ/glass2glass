@@ -5,11 +5,11 @@
 //! M917: closed captions survive a transcode as frame metadata. `H264Parse`
 //! attaches each access unit's `cc_data` as a `CaptionMeta`; the runner carries
 //! that meta across an element declaring `Transform::Encode` (which throws the
-//! bitstream, and with it the caption SEI, away); `CcInsert::from_meta` writes it
+//! bitstream, and with it the caption SEI, away); `H264CcInserter` writes it
 //! back into the new access units.
 //!
 //! Unit under test = `NalParse`'s caption producer + `CaptionMeta::propagate` +
-//! `CcInsert`'s meta-sourced mode, end to end through the real runner. The mock
+//! `H264CcInserter`, end to end through the real runner. The mock
 //! encoder emits a caption-free access unit with an empty meta set, so a green
 //! run proves the metadata (not the bitstream) carried the captions.
 
@@ -27,8 +27,8 @@ use g2g_core::{
     AsyncElement, Caps, CapsConstraint, ConfigureOutcome, Dim, G2gError, Graph, MemoryDomain,
     OutputSink, PipelineClock, PipelinePacket, Rate, VideoCodec,
 };
-use g2g_plugins::ccinsert::CcInsert;
 use g2g_plugins::cea::{build_cc_sei, extract_cc_data, Cc608Enc, CcTriple, Cea608};
+use g2g_plugins::codecccinserter::H264CcInserter;
 use g2g_plugins::h264parse::H264Parse;
 use g2g_plugins::subparse::Cue;
 
@@ -195,7 +195,7 @@ impl AsyncElement for RecSink {
     }
 }
 
-/// Run `src -> h264parse -> mock encode -> ccinsert(from meta) -> sink` and
+/// Run `src -> h264parse -> mock encode -> h264ccinserter -> sink` and
 /// return the access units the sink saw.
 async fn run_transcode(count: u64, captioned: bool) -> Vec<Vec<u8>> {
     let aus = Arc::new(Mutex::new(Vec::new()));
@@ -203,13 +203,13 @@ async fn run_transcode(count: u64, captioned: bool) -> Vec<Vec<u8>> {
     let src = g.add_source(GraphNode::source(CaptionedSrc { count, captioned }));
     let parse = g.add_transform(GraphNode::element(H264Parse::new()));
     let encode = g.add_transform(GraphNode::element(MockEncode));
-    let insert = g.add_muxer(GraphNode::muxer(CcInsert::from_meta()), 1);
+    let insert = g.add_transform(GraphNode::element(H264CcInserter::new()));
     let sink = g.add_sink(GraphNode::element(RecSink { aus: aus.clone() }));
 
     g.link(src, parse).unwrap();
     g.link(parse, encode).unwrap();
-    g.link(encode, insert.input(0)).unwrap();
-    g.link(insert.output(), sink).unwrap();
+    g.link(encode, insert).unwrap();
+    g.link(insert, sink).unwrap();
 
     run_graph(g, &NullClock, 4).await.expect("transcode runs");
     let out = aus.lock().unwrap().clone();

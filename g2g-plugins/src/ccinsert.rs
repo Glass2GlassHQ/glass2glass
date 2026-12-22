@@ -6,23 +6,22 @@
 //! of [`CcExtract`](crate::ccextract). It takes a compressed H.264 / H.265 access
 //! unit stream and a timed `Caps::Text{Utf8}` cue stream, encodes the cues to
 //! CEA-608 `cc_data` with [`Cc608Enc`], and writes a `GA94`
-//! caption SEI ([`build_cc_sei`]) into each access unit,
+//! caption SEI ([`build_cc_sei`](crate::cea::build_cc_sei)) into each access unit,
 //! so a downstream decoder / TV recovers the captions. Compressed video in (plus a
 //! cue pad), compressed video out, the inverse of `CcExtract`'s extract.
 //!
 //! The caption channel carries two `cc_data` bytes per video frame, and the video
-//! provides that frame clock: each access unit drains the next pair from the
-//! encoder (null padding when idle). A cue is queued as a pop-on sequence when it
-//! arrives (the two pads are merged by PTS, so a cue lands just before the frame
-//! it covers), and an erase is queued when the displayed caption's window ends.
+//! provides that frame clock: each picture, in display order, drains the next pair
+//! from the encoder (null padding when idle). A cue is queued as a pop-on sequence
+//! at the first picture it covers, and an erase is queued when the displayed caption's window ends.
 //! [`CcInsert::cea608_roll_up`] types each cue's words onto a scrolling roll-up
 //! window instead, for live text such as a transcript, and leaves them on screen.
 
 use alloc::boxed::Box;
+use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use g2g_core::frame::Frame;
 use g2g_core::g2g_warn;
 use g2g_core::log::{short_type_name, LogName, LogSource};
 use g2g_core::{
@@ -31,8 +30,8 @@ use g2g_core::{
     Rate, VideoCodec,
 };
 
-use crate::annexb::vcl_start;
-use crate::cea::{build_cc_sei, Cc608Enc, Cc708Enc, CcTriple, Cea608RollUpRows};
+use crate::captionedunits::CaptionedUnits;
+use crate::cea::{Cc608Enc, Cc708Enc, CcTriple, Cea608RollUpRows};
 use crate::subparse::Cue;
 
 use core::future::Future;
@@ -123,8 +122,11 @@ impl CcEncoder {
 #[derive(Debug)]
 pub struct CcInsert {
     enc: CcEncoder,
-    /// Input codec, fixed at `configure(VIDEO)`; selects the SEI NAL framing.
-    codec: Option<VideoCodec>,
+    /// Set at `configure(VIDEO)`: the caption bytes are spread over the pictures
+    /// in display order, which differs from the order the access units come in.
+    units: Option<CaptionedUnits>,
+    /// Cues no displayed picture has reached yet.
+    cues: VecDeque<Cue>,
     /// The negotiated video caps, the merged output (it follows the video pad).
     video_caps: Option<Caps>,
     /// End PTS of the currently displayed caption; when a video access unit reaches
@@ -139,11 +141,6 @@ pub struct CcInsert {
     cues_received: u64,
     caption_emitted: bool,
     warned: bool,
-    /// Meta-sourced mode ([`from_meta`](CcInsert::from_meta)): one input pad, and
-    /// each access unit's caption bytes come from the video frame's `CaptionMeta`
-    /// rather than from an encoded cue stream.
-    #[cfg(feature = "metadata")]
-    from_meta: bool,
     /// Runner-assigned instance name plus any category override, for logging.
     log_name: LogName,
 }
@@ -175,34 +172,16 @@ impl CcInsert {
         Self::with_encoder(CcEncoder::Cea708(Cc708Enc::for_service(service)))
     }
 
-    /// A caption inserter with **no cue pad**: each access unit's caption bytes
-    /// are taken from the video frame's
-    /// [`CaptionMeta`](g2g_core::meta::CaptionMeta), which the H.264 / H.265
-    /// parser attached upstream and which survives a decode + re-encode. This is
-    /// the transcode passthrough: `h264parse ! decode ! encode ! ccinsert` keeps
-    /// the source's captions with no cue stream to author or merge.
-    ///
-    /// Frames without caption meta pass through unchanged (no SEI is written),
-    /// so a stream that never carried captions is byte-identical.
-    #[cfg(feature = "metadata")]
-    pub fn from_meta() -> Self {
-        Self {
-            from_meta: true,
-            ..Self::default()
-        }
-    }
-
     fn with_encoder(enc: CcEncoder) -> Self {
         Self {
             enc,
-            codec: None,
+            units: None,
+            cues: VecDeque::new(),
             video_caps: None,
             erase_at: None,
             cues_received: 0,
             caption_emitted: false,
             warned: false,
-            #[cfg(feature = "metadata")]
-            from_meta: false,
             log_name: LogName::new(),
         }
     }
@@ -247,62 +226,52 @@ impl CcInsert {
         ]))
     }
 
-    /// The caption triples to carry in this access unit: the frame's own
-    /// `CaptionMeta` in meta-sourced mode (empty when it carries none), else the
-    /// one triple the cue encoder has queued for this frame (null padding when
-    /// idle). Pending-before-drain marks a real caption byte vs that padding.
-    #[cfg_attr(not(feature = "metadata"), allow(unused_variables))]
-    fn au_triples(&mut self, frame: &Frame) -> Vec<CcTriple> {
-        #[cfg(feature = "metadata")]
-        if self.from_meta {
-            let Some(meta) = frame.meta.get::<g2g_core::meta::CaptionMeta>() else {
-                return Vec::new();
-            };
-            self.caption_emitted = true;
-            return meta.iter().map(|t| CcTriple::from(*t)).collect();
+    /// The one triple the picture shown at `pts_ns` carries (null padding when idle).
+    fn next_triple(&mut self, pts_ns: u64) -> Vec<CcTriple> {
+        while let Some(cue) = self.cues.pop_front_if(|cue| cue.start_ns <= pts_ns) {
+            self.enc.push_cue(&cue);
+            // The new pop-on caption supersedes any shown one; erase when this
+            // cue's window ends.
+            if self.enc.erases_at_cue_end() {
+                self.erase_at = Some(cue.end_ns);
+            }
         }
-        let real = self.enc.pending();
-        let triple = self.enc.next_triple();
-        if real {
-            self.caption_emitted = true;
+        if self.erase_at.is_some_and(|end| pts_ns >= end) {
+            self.enc.erase();
+            self.erase_at = None;
         }
-        Vec::from([triple])
+        self.caption_emitted |= self.enc.pending();
+        Vec::from([self.enc.next_triple()])
     }
 
-    /// Rewrite one access unit's bytes with the caption SEI inserted before the
-    /// first VCL slice NAL (spec position: after any AUD / parameter sets), and
-    /// emit it preserving the frame's timing / keyframe flag.
-    async fn emit_au(&mut self, frame: Frame, out: &mut dyn OutputSink) -> Result<(), G2gError> {
-        let Some(codec) = self.codec else {
-            return Err(G2gError::NotConfigured);
-        };
-        if frame.domain.as_system_slice().is_none() {
-            // A non-system buffer carries no walkable bitstream; pass it through.
-            return out.push(PipelinePacket::DataFrame(frame)).await.map(|_| ());
-        }
-        let triples = self.au_triples(&frame);
-        if triples.is_empty() {
-            // Meta-sourced mode with no captions on this frame: leave it alone.
-            return out.push(PipelinePacket::DataFrame(frame)).await.map(|_| ());
-        }
-        let au = frame
-            .domain
-            .as_system_slice()
-            .expect("system slice checked above");
-        let sei = build_cc_sei(&triples, codec);
-
-        let mut bytes = Vec::with_capacity(au.len() + sei.len());
-        match vcl_start(au, codec) {
-            Some(off) => {
-                bytes.extend_from_slice(&au[..off]);
-                bytes.extend_from_slice(&sei);
-                bytes.extend_from_slice(&au[off..]);
+    async fn process_video(
+        &mut self,
+        units: &mut CaptionedUnits,
+        packet: PipelinePacket,
+        out: &mut dyn OutputSink,
+    ) -> Result<(), G2gError> {
+        match packet {
+            PipelinePacket::DataFrame(frame) => {
+                units
+                    .push(frame, |timing| self.next_triple(timing.pts_ns), out)
+                    .await
             }
-            // No VCL slice (e.g. a parameter-set-only AU): leave it unchanged.
-            None => bytes.extend_from_slice(au),
+            PipelinePacket::Flush => {
+                units.clear();
+                self.cues.clear();
+                out.push(PipelinePacket::Flush).await.map(|_| ())
+            }
+            // The runner aggregates the per-pad Eos, so the element does not
+            // forward it.
+            PipelinePacket::Eos => {
+                units
+                    .finish(|timing| self.next_triple(timing.pts_ns), out)
+                    .await?;
+                self.warn_if_dropped();
+                Ok(())
+            }
+            other => units.push_packet(other, out).await,
         }
-        let new = Frame::from_system_bytes(bytes, frame.timing, frame.sequence);
-        out.push(PipelinePacket::DataFrame(new)).await.map(|_| ())
     }
 }
 
@@ -358,11 +327,6 @@ impl MultiInputElement for CcInsert {
     }
 
     fn input_count(&self) -> usize {
-        // Meta-sourced mode has no cue pad: the captions ride the video frames.
-        #[cfg(feature = "metadata")]
-        if self.from_meta {
-            return 1;
-        }
         2
     }
 
@@ -426,7 +390,13 @@ impl MultiInputElement for CcInsert {
                     codec: codec @ (VideoCodec::H264 | VideoCodec::H265),
                     ..
                 } => {
-                    self.codec = Some(*codec);
+                    if self
+                        .units
+                        .as_ref()
+                        .is_none_or(|units| units.codec() != *codec)
+                    {
+                        self.units = Some(CaptionedUnits::new(*codec));
+                    }
                     self.video_caps = Some(absolute_caps.clone());
                     Ok(ConfigureOutcome::Accepted)
                 }
@@ -454,26 +424,12 @@ impl MultiInputElement for CcInsert {
     ) -> Self::ProcessFuture<'a> {
         Box::pin(async move {
             match input {
-                Self::VIDEO => match packet {
-                    PipelinePacket::DataFrame(frame) => {
-                        // Erase the displayed caption once its window has elapsed and
-                        // no newer cue has replaced it.
-                        if let Some(end) = self.erase_at {
-                            if frame.timing.pts_ns >= end {
-                                self.enc.erase();
-                                self.erase_at = None;
-                            }
-                        }
-                        self.emit_au(frame, out).await
-                    }
-                    // Forward stream control as-is; the runner aggregates the per-pad
-                    // Eos, so the element does not forward it.
-                    PipelinePacket::Eos => {
-                        self.warn_if_dropped();
-                        Ok(())
-                    }
-                    other => out.push(other).await.map(|_| ()),
-                },
+                Self::VIDEO => {
+                    let mut units = self.units.take().ok_or(G2gError::NotConfigured)?;
+                    let done = self.process_video(&mut units, packet, out).await;
+                    self.units = Some(units);
+                    done
+                }
                 // The cue pad (and any other pad, defensively, though there are two).
                 _ => {
                     if let PipelinePacket::Eos = packet {
@@ -500,13 +456,8 @@ impl MultiInputElement for CcInsert {
                                 text,
                                 settings,
                             };
-                            self.enc.push_cue(&cue);
+                            self.cues.push_back(cue);
                             self.cues_received += 1;
-                            // The new pop-on caption supersedes any shown one; erase
-                            // when this cue's window ends.
-                            if self.enc.erases_at_cue_end() {
-                                self.erase_at = Some(end);
-                            }
                         }
                     }
                     // Cue pad packets do not drive the video output; nothing forwarded.
@@ -540,8 +491,10 @@ impl LogSource for CcInsert {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::annexb::vcl_start;
     use crate::cea::{extract_cc_data, Cea608, Cea708};
     use alloc::vec;
+    use g2g_core::frame::Frame;
     use g2g_core::{FrameTiming, PushOutcome, TextFormat};
 
     #[derive(Default)]

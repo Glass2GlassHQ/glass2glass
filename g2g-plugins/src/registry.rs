@@ -1225,6 +1225,16 @@ pub fn default_registry() -> Registry {
         || Box::new(crate::misptime::MispTimeExtract::new()),
     ));
     #[cfg(feature = "metadata")]
+    reg.register_launch(LaunchFactory::of::<crate::codecccinserter::H264CcInserter>(
+        "h264ccinserter",
+        || Box::new(crate::codecccinserter::H264CcInserter::new()),
+    ));
+    #[cfg(feature = "metadata")]
+    reg.register_launch(LaunchFactory::of::<crate::codecccinserter::H265CcInserter>(
+        "h265ccinserter",
+        || Box::new(crate::codecccinserter::H265CcInserter::new()),
+    ));
+    #[cfg(feature = "metadata")]
     reg.register_launch(LaunchFactory::of::<crate::seiinsert::H264SeiInserter>(
         "h264seiinserter",
         || Box::new(crate::seiinsert::H264SeiInserter::new()),
@@ -1915,7 +1925,7 @@ pub fn default_registry() -> Registry {
     // Closed-caption fan-in (M1096): a video branch on `c.video` (input 0, whose
     // caps the output follows) and a closed-caption branch on `c.caption` (input
     // 1), merged by PTS so each video frame leaves carrying the caption triples
-    // that belong with it, ready for a `ccinsert` in meta-sourced mode. Always
+    // that belong with it, ready for `h264ccinserter`. Always
     // 2-input, so link exactly the video and caption branches.
     #[cfg(feature = "metadata")]
     reg.register_muxer(
@@ -3557,6 +3567,8 @@ pub static FEATURE_GATED_ELEMENTS: &[FeatureGatedElement] = &{
         "st2038combiner" => "metadata";
         "st2038extractor" => "metadata";
         "analyticsjoin" => "metadata";
+        "h264ccinserter" => "metadata";
+        "h265ccinserter" => "metadata";
         "h264seiinserter" => "metadata";
         "h265seiinserter" => "metadata";
         "tilegridassembler" => "metadata";

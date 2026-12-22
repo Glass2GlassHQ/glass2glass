@@ -11,7 +11,7 @@
 //! - `ccconverter` re-lays caption triples between the four transport layouts;
 //!   the captions come out of `CcExtract` as the text the CEA-608 encoder put in.
 //! - `cccombiner` attaches a caption stream to the video frames it belongs with,
-//!   and `CcInsert::from_meta` + `CcExtract` read those captions back out (the
+//!   and `H264CcInserter` + `CcExtract` read those captions back out (the
 //!   caption meta needs the `metadata` feature, so those tests are gated on it).
 
 #[path = "common/collect_sink.rs"]
@@ -374,7 +374,7 @@ mod combiner {
     use g2g_core::meta::CaptionMeta;
     use g2g_core::{MultiInputElement, VideoCodec};
     use g2g_plugins::cccombiner::CcCombiner;
-    use g2g_plugins::ccinsert::CcInsert;
+    use g2g_plugins::codecccinserter::H264CcInserter;
 
     /// A minimal Annex-B access unit: one VCL IDR slice NAL, carrying no captions
     /// of its own.
@@ -465,24 +465,20 @@ mod combiner {
 
     #[tokio::test]
     async fn a_combined_stream_re_encodes_to_captions_ccextract_reads() {
-        // cccombiner puts the captions on the access units, CcInsert::from_meta
+        // cccombiner puts the captions on the access units, H264CcInserter
         // writes them into the SEI, and CcExtract decodes the text back out.
         let payloads = cea608_cc_data_payloads();
         let mut element = combiner(ClosedCaptionFormat::Cea608);
         let combined = combine(&mut element, &payloads).await;
 
-        let mut inserter = CcInsert::from_meta();
+        let mut inserter = H264CcInserter::new();
         inserter
-            .configure_pipeline(CcInsert::VIDEO, &h264_caps())
+            .configure_pipeline(&h264_caps())
             .expect("takes H.264 access units");
         let mut inserted = CollectSink::default();
         for frame in combined {
             inserter
-                .process(
-                    CcInsert::VIDEO,
-                    PipelinePacket::DataFrame(frame),
-                    &mut inserted,
-                )
+                .process(PipelinePacket::DataFrame(frame), &mut inserted)
                 .await
                 .expect("the access unit takes the caption SEI");
         }
