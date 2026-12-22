@@ -56,6 +56,7 @@ const STEREO_MODE_NAMES: [(StereoMode, &str); 5] = [
 
 const EQUIRECTANGULAR_NAME: &str = "equirectangular";
 const CUBEMAP_NAME: &str = "cubemap";
+const OMAF_CUBEMAP_NAME: &str = "omaf-cubemap";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SphericalMapping {
@@ -92,6 +93,8 @@ pub enum SphericalProjection {
         layout: u32,
         padding: u32,
     },
+    // the H.264 and H.265 cubemap projection SEI's fixed face layout, which no cbmp layout describes
+    OmafCubemap,
 }
 
 impl SphericalProjection {
@@ -106,6 +109,7 @@ impl SphericalProjection {
         match self {
             SphericalProjection::Equirectangular { .. } => EQUIRECTANGULAR_NAME,
             SphericalProjection::Cubemap { .. } => CUBEMAP_NAME,
+            SphericalProjection::OmafCubemap => OMAF_CUBEMAP_NAME,
         }
     }
 
@@ -118,6 +122,8 @@ impl SphericalProjection {
                 layout: 0,
                 padding: 0,
             })
+        } else if name.eq_ignore_ascii_case(OMAF_CUBEMAP_NAME) {
+            Some(SphericalProjection::OmafCubemap)
         } else {
             None
         }
@@ -469,6 +475,9 @@ mod tests {
                 layout: 0,
                 padding: 0,
             })),
+            Tag::SphericalMapping(SphericalMapping::unrotated(
+                SphericalProjection::OmafCubemap,
+            )),
             Tag::StereoMode(StereoMode::TopBottom),
             Tag::StereoMode(StereoMode::RightLeft),
         ];

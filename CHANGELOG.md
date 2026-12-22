@@ -6,6 +6,7 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M2843: `h264parse` and `h265parse` post `SphericalProjection::OmafCubemap` for a cubemap projection SEI.
 - M2841: `h264parse`, `h265parse` and `h266parse` post a `Tag::SphericalMapping` on the bus for an equirectangular projection SEI.
 - M2840: `mp4mux` writes spherical video v2 `st3d` and `sv3d` boxes from `Tag::SphericalMapping` and `Tag::StereoMode`, and the MP4 demuxers read them back.
 - M2834: `decodebin` plugs `tilegridassembler` after the decoder of a HEIF or AVIF grid image.

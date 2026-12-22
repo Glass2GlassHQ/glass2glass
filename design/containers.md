@@ -963,7 +963,10 @@ so it reports nothing for `right-left` and `custom`.
 bus for an equirectangular projection SEI (payload type 150): the whole
 equirectangular picture with no pose. The tag is posted again only after an
 `erp_cancel_flag` or when the mapping changes. The SEI's guard band widths have
-no spherical video v2 field and are not read.
+no spherical video v2 field and are not read. A cubemap projection SEI (payload
+type 151) posts `SphericalProjection::OmafCubemap`, whose fixed face layout no
+`cbmp` layout describes, so `mp4mux` logs a warning and writes no `sv3d` for it.
+The `tags` property names it `omaf-cubemap`.
 
 ### Mid-stream caps changes in muxers
 

@@ -444,6 +444,7 @@ const TAG_STEREO_MODE: u8 = 12;
 
 const PROJECTION_EQUIRECTANGULAR: u8 = 0;
 const PROJECTION_CUBEMAP: u8 = 1;
+const PROJECTION_OMAF_CUBEMAP: u8 = 2;
 
 fn put_tags(w: &mut Writer, tags: &TagList) {
     w.u32(tags.len() as u32);
@@ -539,6 +540,7 @@ fn put_spherical_mapping(w: &mut Writer, mapping: &SphericalMapping) {
             w.u32(layout);
             w.u32(padding);
         }
+        SphericalProjection::OmafCubemap => w.u8(PROJECTION_OMAF_CUBEMAP),
     }
 }
 
@@ -557,6 +559,7 @@ fn get_spherical_mapping(r: &mut Reader) -> Result<SphericalMapping, WireError> 
             layout: r.u32()?,
             padding: r.u32()?,
         },
+        PROJECTION_OMAF_CUBEMAP => SphericalProjection::OmafCubemap,
         _ => return Err(WireError::BadTag),
     };
     Ok(SphericalMapping {
@@ -649,6 +652,9 @@ mod tests {
                 layout: 0,
                 padding: 4,
             })),
+            Tag::SphericalMapping(SphericalMapping::unrotated(
+                SphericalProjection::OmafCubemap,
+            )),
             Tag::StereoMode(StereoMode::RightLeft),
         ]
         .into_iter()

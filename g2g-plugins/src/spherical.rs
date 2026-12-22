@@ -58,7 +58,13 @@ fn sv3d(mapping: &SphericalMapping) -> Option<Vec<u8>> {
             let fields = [layout, padding].map(u32::to_be_bytes);
             full_box(b"cbmp", 0, 0, &fields.concat())
         }
-        _ => return None,
+        other => {
+            g2g_core::g2g_warn!(
+                g2g_core::log::Target::category("mp4mux"),
+                "sv3d has no form for the {other:?} projection, so it is not written"
+            );
+            return None;
+        }
     };
     let proj = mp4_box(b"proj", &[prhd, projection_data].concat());
     Some(mp4_box(b"sv3d", &[svhd, proj].concat()))

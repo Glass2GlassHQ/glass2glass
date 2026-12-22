@@ -42,6 +42,7 @@ pub const PAYLOAD_MASTERING_DISPLAY: usize = 137;
 /// `content_light_level_info` (CTA-861.3 MaxCLL / MaxFALL).
 pub const PAYLOAD_CONTENT_LIGHT_LEVEL: usize = 144;
 pub const PAYLOAD_EQUIRECTANGULAR_PROJECTION: usize = 150;
+pub const PAYLOAD_CUBEMAP_PROJECTION: usize = 151;
 
 /// Call `f(payload_type, payload)` for every SEI message in one access unit
 /// (`au`, Annex-B or AVCC framed) of `codec`, in bitstream order. Messages after
@@ -316,6 +317,18 @@ pub fn parse_au(au: &[u8], codec: VideoCodec, pic_timing: PicTimingContext) -> S
 }
 
 /// [`parse_au`] over an access unit already split into its NAL units.
+fn projection_update(payload: &[u8], projection: SphericalProjection) -> Option<ProjectionUpdate> {
+    // erp_cancel_flag and cmp_cancel_flag are the first bit of their messages
+    const CANCEL_FLAG: u8 = 0x80;
+    payload.first().map(|first| {
+        if first & CANCEL_FLAG != 0 {
+            ProjectionUpdate::Cancelled
+        } else {
+            ProjectionUpdate::Projected(SphericalMapping::unrotated(projection))
+        }
+    })
+}
+
 pub(crate) fn parse_nals<'a>(
     nals: impl Iterator<Item = &'a [u8]>,
     codec: VideoCodec,
@@ -365,17 +378,12 @@ pub(crate) fn parse_nals<'a>(
             }
         }
         PAYLOAD_EQUIRECTANGULAR_PROJECTION => {
-            // erp_cancel_flag is the first bit, and the guard band widths after it have no spherical video v2 field
-            const ERP_CANCEL_FLAG: u8 = 0x80;
-            info.projection = payload.first().map(|first| {
-                if first & ERP_CANCEL_FLAG != 0 {
-                    ProjectionUpdate::Cancelled
-                } else {
-                    ProjectionUpdate::Projected(SphericalMapping::unrotated(
-                        SphericalProjection::WHOLE_EQUIRECTANGULAR,
-                    ))
-                }
-            });
+            // the guard band widths after the flags have no spherical video v2 field
+            info.projection =
+                projection_update(payload, SphericalProjection::WHOLE_EQUIRECTANGULAR);
+        }
+        PAYLOAD_CUBEMAP_PROJECTION => {
+            info.projection = projection_update(payload, SphericalProjection::OmafCubemap);
         }
         _ => {}
     });
