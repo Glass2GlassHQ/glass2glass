@@ -373,6 +373,8 @@ pub enum TsStream {
     Mpegh,
     // the first E-AC-3 stream, ATSC 0x87 or a DVB private PES (0x06) with an enhanced_AC-3_descriptor
     Eac3,
+    // the first AC-4 stream, a private PES (0x06) its descriptors mark, sync frames as the PES has them
+    Ac4,
 }
 
 /// Demuxes an MPEG-TS byte stream into one selected elementary stream.
@@ -475,6 +477,7 @@ fn output_caps(stream: TsStream) -> Caps {
         TsStream::Opus => compressed_audio(AudioFormat::Opus),
         TsStream::Ac3 => compressed_audio(AudioFormat::Ac3),
         TsStream::Eac3 => compressed_audio(AudioFormat::Eac3),
+        TsStream::Ac4 => compressed_audio(AudioFormat::Ac4),
         TsStream::Mpegh => compressed_audio(AudioFormat::MpeghMhas),
         TsStream::Klv => Caps::Klv,
         TsStream::St2038 => st2038_caps(),
@@ -514,6 +517,7 @@ fn selected_stream_type(stream: TsStream) -> u8 {
         TsStream::Opus => STREAM_TYPE_PRIVATE_PES,
         TsStream::Ac3 => STREAM_TYPE_AC3,
         TsStream::Eac3 => STREAM_TYPE_EAC3,
+        TsStream::Ac4 => STREAM_TYPE_PRIVATE_PES,
         TsStream::Klv => STREAM_TYPE_PRIVATE_PES,
         TsStream::DvbSub => STREAM_TYPE_PRIVATE_PES,
         TsStream::Teletext => STREAM_TYPE_PRIVATE_PES,
@@ -594,6 +598,7 @@ fn es_to_stream(es: &crate::mpegts::ElementaryStream) -> Option<Stream> {
         STREAM_TYPE_AC3 => audio(AudioFormat::Ac3),
         STREAM_TYPE_EAC3 => audio(AudioFormat::Eac3),
         STREAM_TYPE_PRIVATE_PES if es.ac3 => audio(AudioFormat::Ac3),
+        STREAM_TYPE_PRIVATE_PES if es.ac4 => audio(AudioFormat::Ac4),
         STREAM_TYPE_MPEGH_MHAS => audio(AudioFormat::MpeghMhas),
         STREAM_TYPE_PRIVATE_PES if es.subtitling.is_some() => (
             StreamType::Text,
@@ -632,6 +637,7 @@ fn is_keyframe(stream: TsStream, au: &[u8]) -> bool {
         | TsStream::Opus
         | TsStream::Ac3
         | TsStream::Eac3
+        | TsStream::Ac4
         | TsStream::Mpegh
         | TsStream::Klv
         | TsStream::DvbSub
@@ -662,7 +668,7 @@ static ONE_PORT_PROPS: &[PropertySpec] = &[
     PropertySpec::new(
         "stream",
         PropKind::Str,
-        "elementary stream to emit: h264 | h265 | h266 | av1 | mpeg2 | mpeg4part2 | aac | mp2 (or mp3) | opus | ac3 | eac3 | klv | dvbsub | teletext | st2038 | jpegxs | id3 | mpegh",
+        "elementary stream to emit: h264 | h265 | h266 | av1 | mpeg2 | mpeg4part2 | aac | mp2 (or mp3) | opus | ac3 | eac3 | ac4 | klv | dvbsub | teletext | st2038 | jpegxs | id3 | mpegh",
     ),
     PROGRAM_NUMBER_PROP,
     PropertySpec::new(
@@ -717,6 +723,7 @@ fn ts_stream_from_str(s: &str) -> Option<TsStream> {
         "opus" => Some(TsStream::Opus),
         "ac3" => Some(TsStream::Ac3),
         "eac3" => Some(TsStream::Eac3),
+        "ac4" => Some(TsStream::Ac4),
         "mpegh" => Some(TsStream::Mpegh),
         "klv" => Some(TsStream::Klv),
         "dvbsub" => Some(TsStream::DvbSub),
@@ -729,7 +736,7 @@ fn ts_stream_from_str(s: &str) -> Option<TsStream> {
 }
 
 #[cfg(feature = "std")]
-const TS_STREAMS: [TsStream; 18] = [
+const TS_STREAMS: [TsStream; 19] = [
     TsStream::H264,
     TsStream::H265,
     TsStream::H266,
@@ -741,6 +748,7 @@ const TS_STREAMS: [TsStream; 18] = [
     TsStream::Opus,
     TsStream::Ac3,
     TsStream::Eac3,
+    TsStream::Ac4,
     TsStream::Klv,
     TsStream::DvbSub,
     TsStream::Teletext,
@@ -783,6 +791,7 @@ pub(crate) fn ts_stream_to_str(stream: TsStream) -> &'static str {
         TsStream::Opus => "opus",
         TsStream::Ac3 => "ac3",
         TsStream::Eac3 => "eac3",
+        TsStream::Ac4 => "ac4",
         TsStream::Klv => "klv",
         TsStream::DvbSub => "dvbsub",
         TsStream::Teletext => "teletext",
@@ -946,6 +955,7 @@ impl PadTemplates for TsDemux {
             output_caps(TsStream::Opus),
             output_caps(TsStream::Ac3),
             output_caps(TsStream::Eac3),
+            output_caps(TsStream::Ac4),
             output_caps(TsStream::Klv),
             output_caps(TsStream::DvbSub),
             output_caps(TsStream::Teletext),
@@ -1791,6 +1801,7 @@ fn pid_carries(demux: &TsDemuxer, stream: TsStream, pid: u16, stream_type: u8) -
     match stream {
         TsStream::Opus => demux.opus_channels(pid).is_some(),
         TsStream::Ac3 => !private || demux.is_dvb_ac3(pid),
+        TsStream::Ac4 => demux.is_ac4(pid),
         TsStream::Klv => demux.is_klv(pid),
         TsStream::Av1 => demux.is_av1(pid),
         TsStream::DvbSub => demux.subtitling(pid).is_some(),
@@ -2124,6 +2135,7 @@ mod tests {
             stream_type: STREAM_TYPE_MPEG4P2,
             opus: None,
             ac3: false,
+            ac4: false,
             klv: false,
             av1: false,
             subtitling: None,
@@ -2153,6 +2165,7 @@ mod tests {
                 stream_type: STREAM_TYPE_MPEG4P2,
                 opus: None,
                 ac3: false,
+                ac4: false,
                 klv: false,
                 av1: false,
                 subtitling: None,
@@ -3008,6 +3021,31 @@ mod tests {
             .map(|info| info.stream)
             .collect();
         assert_eq!(streams, alloc::vec![TsStream::Eac3]);
+    }
+
+    #[tokio::test]
+    async fn dolbys_ac4_descriptor_marks_a_private_pes_as_ac4() {
+        const AC4_PID: u16 = 0x0101;
+        const PRIVATE_STREAM_1: u8 = 0xBD;
+        // the ES info of the transport streams in Dolby's AC-4 Online Delivery Kit
+        let descriptor = [0x7F, 0x02, 0x15, 0x00];
+        let sync_frame = [0xAC, 0x40, 0x00, 0x02, 0xBF, 0xCE];
+        let mut stream = pat(0x1000).to_vec();
+        stream.extend_from_slice(&pmt_entries(&[(
+            STREAM_TYPE_PRIVATE_PES,
+            AC4_PID,
+            &descriptor,
+        )]));
+        stream.extend_from_slice(&ts_packet(
+            AC4_PID,
+            true,
+            &pes_id(PRIVATE_STREAM_1, &sync_frame),
+        ));
+        let mut demuxer = TsDemux::new().with_stream(TsStream::Ac4);
+        demuxer.configure_pipeline(&input_caps()).unwrap();
+        let mut sink = CaptureSink::default();
+        run_demux(&mut demuxer, &stream, &mut sink).await;
+        assert_eq!(sink.frames, alloc::vec![sync_frame.to_vec()]);
     }
 
     #[tokio::test]

@@ -960,7 +960,7 @@ audio (`stream=mp2`, PMT types 0x03/0x04), Opus (`stream=opus`, a private
 0x06 PES marked by an 'Opus' registration descriptor, its control-header AUs
 unwrapped to raw packets by the demux), AC-3 (`stream=ac3`, ATSC 0x81 or a
 DVB 0x06 with an AC-3 descriptor) and E-AC-3 (`stream=eac3`, ATSC 0x87 or a DVB
-0x06 with an enhanced AC-3 descriptor). An `mkv_primary_stream` sibling covers
+0x06 with an enhanced AC-3 descriptor). AC-4 (`stream=ac4`) has no decoder. An `mkv_primary_stream` sibling covers
 audio-only Matroska (AAC / Opus / AC-3 / E-AC-3 / FLAC / MP2 / MP3; FLAC's `CodecPrivate` is
 forwarded in-band ahead of the first frame as decoder extradata). An
 `flv_primary_stream` sibling lists a `flvdemux stream=` selection for each codec

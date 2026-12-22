@@ -357,8 +357,9 @@ libraries installed.
 - **ST 2038 elements:** `st2038ancdemux` should add a port when a stream no pad
   names appears, once a launch line can link a pad that appears at run time.
 - **Demuxer features:** VP8 and VP9 alpha from Matroska BlockAdditions, ONVIF
-  `metx` tracks and `cstb` start times in MP4, AVC-Intra fourccs in MOV, and
-  AC-4 in MPEG-TS.
+  `metx` tracks and `cstb` start times in MP4, and AVC-Intra fourccs in MOV.
+- **AC-4:** a parser that types an `.ac4` file and reads channels, rate and frame
+  duration from the TOC, and `ac-4` tracks with a `dac4` in MP4.
 - **Dolby Vision:** the `dvcC` / `dvvC` BlockAdditionMapping in `matroskamux`
   and `mkvdemux` and the DOVI descriptor in MPEG-TS, dual-layer profiles 4 and
   7 (an enhancement layer in its own track, linked by `vdep`), H.264 profile 9

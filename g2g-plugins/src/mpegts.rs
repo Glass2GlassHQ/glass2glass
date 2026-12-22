@@ -74,6 +74,7 @@ pub(crate) const DESC_TAG_EAC3: u8 = 0x7A;
 // DVB extension_descriptor, whose extension tag 0x80 is the Opus channel code
 const DESC_TAG_EXTENSION: u8 = 0x7F;
 const DESC_EXT_TAG_OPUS: u8 = 0x80;
+const DESC_EXT_TAG_AC4: u8 = 0x15;
 const OPUS_REGISTRATION_ID: &[u8; 4] = b"Opus";
 /// DVB `service_descriptor` tag: service_type, then the length-prefixed provider
 /// and service name.
@@ -323,6 +324,7 @@ const AC3_REGISTRATION_ID: &[u8; 4] = b"AC-3";
 const AC3_REGISTRATION: &[u8] = &registration_descriptor(AC3_REGISTRATION_ID);
 const EAC3_REGISTRATION_ID: &[u8; 4] = b"EAC3";
 const EAC3_REGISTRATION: &[u8] = &registration_descriptor(EAC3_REGISTRATION_ID);
+const AC4_REGISTRATION_ID: &[u8; 4] = b"AC-4";
 
 const fn registration_descriptor(format: &[u8; 4]) -> [u8; 6] {
     [
@@ -367,6 +369,8 @@ pub struct ElementaryStream {
     /// DVB carriage of AC-3 (disambiguating the generic 0x06). ATSC AC-3 rides its
     /// own `stream_type` 0x81 and does not set this.
     pub ac3: bool,
+    // a private (0x06) stream with the DVB AC-4_descriptor or an 'AC-4' registration
+    pub ac4: bool,
     /// True for a KLV metadata stream (STANAG 4609 / MISB ST 1402): a private
     /// (0x06) stream carrying a 'KLVA' registration descriptor (asynchronous
     /// KLV), or any metadata-in-PES (0x15) stream (synchronous KLV).
@@ -857,6 +861,13 @@ impl TsDemuxer {
             .iter()
             .find(|s| s.pid == pid)
             .is_some_and(|s| s.ac3)
+    }
+
+    pub fn is_ac4(&self, pid: u16) -> bool {
+        self.streams()
+            .iter()
+            .find(|s| s.pid == pid)
+            .is_some_and(|s| s.ac4)
     }
 
     /// Whether `pid` is a KLV metadata stream (a private 0x06 stream with a 'KLVA'
@@ -1573,6 +1584,7 @@ impl TsDemuxer {
                 stream_type,
                 opus,
                 ac3,
+                ac4: private.is_some_and(has_ac4_descriptor),
                 klv,
                 av1: private.is_some_and(|d| {
                     has_registration(d, &[AV1_REGISTRATION_ID, AV1_REGISTRATION_ID_GSTREAMER])
@@ -2183,6 +2195,22 @@ fn has_dolby_descriptor(mut desc: &[u8], dvb_tag: u8, registration: &[u8; 4]) ->
             _ => {}
         }
         desc = &desc[2 + len..];
+    }
+    false
+}
+
+fn has_ac4_descriptor(mut desc: &[u8]) -> bool {
+    if has_registration(desc, &[AC4_REGISTRATION_ID]) {
+        return true;
+    }
+    while let [tag, len, rest @ ..] = desc {
+        let Some((body, following)) = rest.split_at_checked(usize::from(*len)) else {
+            return false;
+        };
+        if *tag == DESC_TAG_EXTENSION && body.first() == Some(&DESC_EXT_TAG_AC4) {
+            return true;
+        }
+        desc = following;
     }
     false
 }
@@ -2950,6 +2978,15 @@ impl TsMuxer {
         ]);
         descriptor.extend_from_slice(AV1_REGISTRATION_ID_GSTREAMER);
         self.set_private_identity(index, &descriptor);
+    }
+
+    // gst reads the DVB AC-4_descriptor, ffmpeg and GPAC the registration
+    pub fn set_stream_ac4(&mut self, index: usize) {
+        let mut descriptors = Vec::from(registration_descriptor(AC4_REGISTRATION_ID));
+        // neither the ac4_config nor the TOC is repeated in the descriptor
+        let flags = 0;
+        descriptors.extend_from_slice(&[DESC_TAG_EXTENSION, 2, DESC_EXT_TAG_AC4, flags]);
+        self.set_private_identity(index, &descriptors);
     }
 
     /// Declare elementary stream `index` as Opus audio in its PMT entry: the
@@ -4149,6 +4186,7 @@ pub(crate) mod tests {
                 stream_type: STREAM_TYPE_H264,
                 opus: None,
                 ac3: false,
+                ac4: false,
                 klv: false,
                 av1: false,
                 subtitling: None,

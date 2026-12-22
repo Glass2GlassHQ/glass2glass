@@ -407,7 +407,10 @@ Each input's caps pick its stream type, matching what ffmpeg and gst write:
 H.264, H.265, MPEG-2 video (0x02), MPEG-4 Part 2 (0x10), AAC, MP2 and MP3 both
 as MPEG-1 audio (0x03), and AC-3 and E-AC-3 as ATSC 0x81 and 0x87 on `private_stream_1` with an
 `AC-3` or `EAC3` registration descriptor. The parser lists a DVB E-AC-3 stream, a
-private PES, under 0x87. AV1, Opus, KLV, DVB subtitles and ST 2038 ride
+private PES, under 0x87. AC-4 (`AudioFormat::Ac4`, `audio/x-ac4`) is a private PES with
+the DVB `AC-4_descriptor`, which gst reads and Dolby's own streams have, and an
+`AC-4` registration, which ffmpeg and GPAC read. The demuxer takes either and sends
+each PES as it is, sync frames included (`m2951_ac4_ts`). AV1, Opus, KLV, DVB subtitles and ST 2038 ride
 the private PES their own sections below describe. The demuxer declares 0x03
 and 0x04 as MP2, and `mpegaudioparse` refines that to MP3 from the layer bits.
 

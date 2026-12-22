@@ -9,7 +9,7 @@
 //!
 //! A [`MultiInputElement`]: each input pad accepts one elementary stream
 //! (`Caps::CompressedVideo{H264|H265|H266|Av1|JpegXs|Mpeg2|Mpeg4Part2}`,
-//! `Caps::Audio{Aac|Opus|Mp2|Mp3|Ac3|Eac3}`, `Caps::Klv`,
+//! `Caps::Audio{Aac|Opus|Mp2|Mp3|Ac3|Eac3|Ac4}`, `Caps::Klv`,
 //! `Caps::St2038`, `Caps::Id3`, or the `Caps::SubPicture{DvbSub}` subtitle pad), and the access
 //! units are interleaved into one multiplex by decode time (the DTS when the
 //! frame carries one, else the PTS) before being written to their per-stream
@@ -539,6 +539,11 @@ fn stream_type_for(caps: &Caps, klv_sync: bool) -> Option<u8> {
             format: AudioFormat::Opus,
             ..
         } => Some(STREAM_TYPE_PRIVATE_PES),
+        // so does AC-4, told apart by its registration and DVB descriptors
+        Caps::Audio {
+            format: AudioFormat::Ac4,
+            ..
+        } => Some(STREAM_TYPE_PRIVATE_PES),
         Caps::Klv => Some(if klv_sync {
             STREAM_TYPE_METADATA_PES
         } else {
@@ -700,6 +705,7 @@ pub struct TsMux {
     /// descriptors and wraps its access units in the control header.
     opus: Vec<Option<u8>>,
     st2038: Vec<bool>,
+    ac4: Vec<bool>,
     id3: Vec<bool>,
     // per input, how an AAC pad's frames are multiplexed, `None` for any other pad
     aac: Vec<Option<AacCarriage>>,
@@ -736,6 +742,7 @@ impl TsMux {
             av1: alloc::vec![false; inputs],
             opus: alloc::vec![None; inputs],
             st2038: alloc::vec![false; inputs],
+            ac4: alloc::vec![false; inputs],
             id3: alloc::vec![false; inputs],
             aac: alloc::vec![None; inputs],
             jpeg_xs: alloc::vec![None; inputs],
@@ -936,6 +943,9 @@ impl TsMux {
             }
             if let Some(channels) = self.opus[i] {
                 mux.set_stream_opus(i, channels);
+            }
+            if self.ac4[i] {
+                mux.set_stream_ac4(i);
             }
             if self.st2038[i] {
                 mux.set_stream_st2038(i);
@@ -1168,6 +1178,13 @@ impl MultiInputElement for TsMux {
         self.av1[input] = is_av1(absolute_caps);
         self.opus[input] = opus_channels(absolute_caps);
         self.st2038[input] = matches!(absolute_caps, Caps::St2038 { .. });
+        self.ac4[input] = matches!(
+            absolute_caps,
+            Caps::Audio {
+                format: AudioFormat::Ac4,
+                ..
+            }
+        );
         self.id3[input] = matches!(absolute_caps, Caps::Id3);
         self.jpeg_xs[input] = (stream_type == STREAM_TYPE_JPEG_XS).then(|| JpegXsPad {
             caps: absolute_caps.clone(),

@@ -1084,6 +1084,7 @@ fn audio_gst_media_type(f: AudioFormat) -> (String, Option<&'static str>) {
         AudioFormat::Speex => ("audio/x-speex", None),
         AudioFormat::Ac3 => ("audio/x-ac3", None),
         AudioFormat::Eac3 => ("audio/x-eac3", None),
+        AudioFormat::Ac4 => ("audio/x-ac4", None),
         AudioFormat::Flac => ("audio/x-flac", None),
         AudioFormat::Vorbis => ("audio/x-vorbis", None),
         AudioFormat::Alac => ("audio/x-alac", None),
@@ -3509,6 +3510,8 @@ pub enum AudioFormat {
     MpeghRaw,
     // Dolby Digital Plus, ATSC A/52 annex E (GStreamer `audio/x-eac3`), the same syncword as `Ac3` with another header
     Eac3,
+    // Dolby AC-4 (GStreamer `audio/x-ac4`), each frame behind the `0xAC40` or `0xAC41` sync header of ETSI TS 103 190-2 annex C. Carriage only, no decoder exists here
+    Ac4,
 }
 
 impl AudioFormat {
@@ -3534,6 +3537,7 @@ impl AudioFormat {
             | AudioFormat::MpeghMhas
             | AudioFormat::MpeghRaw
             | AudioFormat::Eac3
+            | AudioFormat::Ac4
             | AudioFormat::Tagged(_) => None,
         }
     }
