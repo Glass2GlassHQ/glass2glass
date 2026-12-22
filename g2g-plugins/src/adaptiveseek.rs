@@ -36,6 +36,11 @@ impl AdaptiveTimeline {
         self.seek_to_open = Some(seek);
     }
 
+    // false for media that plays on in the Segment already sent
+    pub(crate) fn opens_segment(&self, discontinuity: bool) -> bool {
+        discontinuity || self.origin_ns.is_none() || self.seek_to_open.is_some()
+    }
+
     // `earliest_pts_ns` reads the first presented timestamp of the media, which starts at `presentation_start_ns`
     pub(crate) fn segment_ahead(
         &mut self,
@@ -44,6 +49,9 @@ impl AdaptiveTimeline {
         discontinuity: bool,
         earliest_pts_ns: impl FnOnce() -> Option<u64>,
     ) -> Option<Segment> {
+        if !self.opens_segment(discontinuity) {
+            return None;
+        }
         if let Some(seek) = self.seek_to_open.take() {
             let media_start_ns = media_start_ns(source, presentation_start_ns, earliest_pts_ns());
             // a target before the segment the seek landed in plays from that segment's start
@@ -62,7 +70,6 @@ impl AdaptiveTimeline {
             });
         }
         let origin_ns = match (self.origin_ns, &self.shared_origin) {
-            (Some(_), _) if !discontinuity => return None,
             (Some(origin_ns), _) => origin_ns,
             (None, None) => {
                 // the demuxer opens the stream

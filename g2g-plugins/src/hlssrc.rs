@@ -374,12 +374,18 @@ impl HlsSrc {
         media: &FetchedMedia<'_>,
         discontinuity: bool,
     ) -> Option<Segment> {
+        if !timeline.opens_segment(discontinuity) {
+            return None;
+        }
         let pts_ns = || {
             media
                 .timestamps
                 .earliest_pts_ns(media.bytes, media.playlist_start_ns)
         };
-        let clocked = self.shared_clock.as_ref().zip(pts_ns());
+        let clocked = self
+            .shared_clock
+            .as_ref()
+            .and_then(|clock| Some((clock, pts_ns()?)));
         let Some((clock, pts_ns)) = clocked else {
             return timeline.segment_ahead(self, media.playlist_start_ns, discontinuity, pts_ns);
         };

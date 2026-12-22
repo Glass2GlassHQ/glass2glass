@@ -270,6 +270,10 @@ libraries installed.
 - `mpegtsmux` SAMPLE-AES for E-AC-3, once `mpegtsmux` carries E-AC-3.
 - `fallbacksrc` on an MPD or an HLS playlist with separate audio: it plays the video
   only, since it reads the first source of `UriFanout`.
+- `mfh264dec` rounds timestamps down to 100 ns, so the first picture can come out
+  ahead of its Segment's start and be dropped: keep the input timestamp.
+- `dashsrc content-type=audio ! tsdemux stream=aac ! decodebin` fails to negotiate
+  without an `aacparse` ahead of `decodebin`.
 - `dashsrc ! qtdemux name=d d.audio_0 ! ...`: pads named by kind, as `tsdemux` and
   `flvdemux` have them behind a network source.
 - `playbin` on an fMP4 HLS playlist with separate audio: play the audio beside
