@@ -3053,9 +3053,25 @@ cue's end (`m2908_dash_low_latency_text_and_ts`).
 
 `timeShiftBufferDepth` is written without `max-files` too, because
 ffmpeg takes a missing one as zero and requests segments twice. At EOS the
-static MPD has a SegmentTimeline. There is no `ServiceDescription`, since
-dash.js takes `suggestedPresentationDelay` as its target latency without one
-(`m2849_dash_low_latency`).
+static MPD has a SegmentTimeline (`m2849_dash_low_latency`).
+
+`target-latency` (ms) writes the DASH-IF low-latency live service offering, and needs
+`utc-timing-url`. The live MPD gets a `ServiceDescription` with `Latency@target`,
+and `@referenceId` naming the video's `ProducerReferenceTime`, or the audio's
+without video. With `utc-timing-url` alone each audio and video AdaptationSet still
+gets its `ProducerReferenceTime`: `@presentationTime` is the `presentationTimeOffset`,
+`@wallClockTime` the wall clock at which the encoder had that media, and its
+`UTCTiming` is the MPD's. Its `@id` is the set's own, the same in every Period,
+because dash.js looks for `@referenceId` in each one. Each CMAF set has a
+`Resync type="0"` whose `@dT` is the longest chunk. Representations of a set share
+the smallest `availabilityTimeOffset`. `@profiles` lists
+`http://www.dashif.org/guidelines/low-latency-live-v5` only when every set of the
+MPD keeps to it, so not with a text or `.ts` input, nor with segments as long as the
+target latency in a bitrate ladder (`m2909_dash_low_latency_profile`). The wall clock
+is the host's, so it must be in step with the server at `utc-timing-url`. Without a
+`ServiceDescription` dash.js takes `suggestedPresentationDelay` as its target.
+`dashsrc` starts the target latency behind the live edge unless
+`presentation-delay-ms` is set.
 
 Inputs share an AdaptationSet, in pad order, when their content type, sample
 entry fourcc (the `frma` format when encrypted), `mdhd` language and

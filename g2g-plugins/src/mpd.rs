@@ -72,6 +72,8 @@ pub struct AdaptationSet {
     pub supplemental_properties: Vec<PropertyDescriptor>,
     // the schemes of the emsg boxes in the segments
     pub inband_event_streams: Vec<PropertyDescriptor>,
+    pub producer_reference_times: Vec<ProducerReferenceTime>,
+    pub resync_points: Vec<ResyncPoint>,
     pub representations: Vec<Representation>,
 }
 
@@ -454,6 +456,33 @@ pub struct Mpd {
     pub periods: Vec<Period>,
     /// The `UTCTiming` elements, in manifest order.
     pub utc_timings: Vec<UtcTiming>,
+    // the Latency of the ServiceDescription
+    pub service_latency: Option<ServiceLatency>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServiceLatency {
+    pub target_ms: u32,
+    // the id of the ProducerReferenceTime it is measured from
+    pub reference_id: Option<u32>,
+}
+
+// the wall clock at which the encoder had the media of `presentation_time`
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProducerReferenceTime {
+    pub id: u32,
+    pub wall_clock_unix: f64,
+    // in the timescale of the Representations
+    pub presentation_time: u64,
+    pub utc_timing: Option<UtcTiming>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResyncPoint {
+    // 0 makes no promise of random access
+    pub sap_type: u8,
+    // the longest distance between two, in the timescale of the Representations
+    pub max_distance_ticks: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1158,17 +1187,61 @@ pub fn parse(xml: &str) -> Result<Mpd, MpdError> {
             .attribute("maxSegmentDuration")
             .and_then(parse_iso_duration),
         periods,
-        utc_timings: root
+        utc_timings: utc_timings(root).collect(),
+        service_latency: root
             .children()
-            .filter(|n| n.is_element() && n.has_tag_name("UTCTiming"))
-            .filter_map(|n| {
-                Some(UtcTiming {
-                    scheme_id_uri: String::from(n.attribute("schemeIdUri")?),
-                    value: String::from(n.attribute("value")?),
+            .filter(|n| n.has_tag_name("ServiceDescription"))
+            .flat_map(|description| description.children())
+            .filter(|n| n.has_tag_name("Latency"))
+            .find_map(|latency| {
+                Some(ServiceLatency {
+                    target_ms: latency.attribute("target")?.parse().ok()?,
+                    reference_id: latency
+                        .attribute("referenceId")
+                        .and_then(|id| id.parse().ok()),
                 })
-            })
-            .collect(),
+            }),
     })
+}
+
+fn utc_timings<'a>(parent: Node<'a, 'a>) -> impl Iterator<Item = UtcTiming> + 'a {
+    parent
+        .children()
+        .filter(|n| n.has_tag_name("UTCTiming"))
+        .filter_map(|n| {
+            Some(UtcTiming {
+                scheme_id_uri: String::from(n.attribute("schemeIdUri")?),
+                value: String::from(n.attribute("value")?),
+            })
+        })
+}
+
+// a captured or application time is not the encoder's, so it is skipped
+fn producer_reference_times(set: Node) -> Vec<ProducerReferenceTime> {
+    set.children()
+        .filter(|n| n.has_tag_name("ProducerReferenceTime"))
+        .filter(|n| n.attribute("type").is_none_or(|kind| kind == "encoder"))
+        .filter_map(|n| {
+            Some(ProducerReferenceTime {
+                id: n.attribute("id")?.parse().ok()?,
+                wall_clock_unix: parse_xs_datetime(n.attribute("wallClockTime")?)?,
+                presentation_time: n.attribute("presentationTime")?.parse().ok()?,
+                utc_timing: utc_timings(n).next(),
+            })
+        })
+        .collect()
+}
+
+fn resync_points(set: Node) -> Vec<ResyncPoint> {
+    set.children()
+        .filter(|n| n.has_tag_name("Resync"))
+        .filter_map(|n| {
+            Some(ResyncPoint {
+                sap_type: n.attribute("type").unwrap_or("0").parse().ok()?,
+                max_distance_ticks: n.attribute("dT")?.parse().ok()?,
+            })
+        })
+        .collect()
 }
 
 // ISO/IEC 23009-1 profile for SegmentTemplate addressing
@@ -1177,6 +1250,45 @@ const ISOFF_ON_DEMAND_PROFILE: &str = "urn:mpeg:dash:profile:isoff-on-demand:201
 const FULL_PROFILE: &str = "urn:mpeg:dash:profile:full:2011";
 // MPEG-TS segments that each start with a PAT and PMT
 const MP2T_SIMPLE_PROFILE: &str = "urn:mpeg:dash:profile:mp2t-simple:2011";
+
+const DASHIF_LOW_LATENCY_PROFILE: &str = "http://www.dashif.org/guidelines/low-latency-live-v5";
+
+// DASH-IF Low-Latency Modes for DASH, 9.X.4.2 to 9.X.4.5, with every set a Low Latency Chunked Adaptation Set
+fn follows_low_latency_profile(mpd: &Mpd) -> bool {
+    let Some(latency) = &mpd.service_latency else {
+        return false;
+    };
+    let target_secs = f64::from(latency.target_ms) / 1000.0;
+    let mut sets = mpd
+        .periods
+        .iter()
+        .flat_map(|period| &period.adaptation_sets);
+    mpd.dynamic
+        && !mpd.utc_timings.is_empty()
+        && sets.all(|set| {
+            !set.producer_reference_times.is_empty()
+                && set.representations.iter().all(|representation| {
+                    let Some(template) = representation.template() else {
+                        return false;
+                    };
+                    let longest_ticks = template
+                        .timeline
+                        .iter()
+                        .map(|entry| entry.d)
+                        .chain([template.duration])
+                        .max()
+                        .unwrap_or(0);
+                    let longest_secs = longest_ticks as f64 / f64::from(template.timescale);
+                    !representation.is_mpeg_ts()
+                        && !template.availability_time_complete
+                        && template
+                            .availability_time_offset
+                            .is_some_and(|offset| longest_secs - offset < target_secs)
+                        // a player of a ladder switches between segments
+                        && (set.representations.len() == 1 || longest_secs < target_secs)
+                })
+        })
+}
 
 // isoff-live addresses media by SegmentTemplate, isoff-on-demand by one sidx-indexed file per Representation, and neither takes a SegmentList
 fn profile(mpd: &Mpd) -> Result<String, MpdError> {
@@ -1194,6 +1306,9 @@ fn profile(mpd: &Mpd) -> Result<String, MpdError> {
                 representations().any(Representation::is_mpeg_ts),
                 representations().all(Representation::is_mpeg_ts),
             ) {
+                (false, _) if follows_low_latency_profile(mpd) => {
+                    alloc::format!("{ISOFF_LIVE_PROFILE},{DASHIF_LOW_LATENCY_PROFILE}")
+                }
                 (false, _) => String::from(ISOFF_LIVE_PROFILE),
                 (true, true) => String::from(MP2T_SIMPLE_PROFILE),
                 (true, false) => alloc::format!("{ISOFF_LIVE_PROFILE},{MP2T_SIMPLE_PROFILE}"),
@@ -1285,19 +1400,54 @@ pub fn write_mpd(mpd: &Mpd) -> Result<String, MpdError> {
     if let Some(base_url) = &mpd.base_url {
         let _ = writeln!(out, "  <BaseURL>{}</BaseURL>", xml_escape(base_url));
     }
+    if let Some(latency) = &mpd.service_latency {
+        let _ = write!(
+            out,
+            "  <ServiceDescription id=\"0\"><Latency target=\"{}\"",
+            latency.target_ms
+        );
+        if let Some(id) = latency.reference_id {
+            let _ = write!(out, " referenceId=\"{id}\"");
+        }
+        out.push_str("/></ServiceDescription>\n");
+    }
     for period in &mpd.periods {
         write_period(&mut out, period)?;
     }
     for timing in &mpd.utc_timings {
-        let _ = writeln!(
-            out,
-            "  <UTCTiming schemeIdUri=\"{}\" value=\"{}\"/>",
-            xml_escape(&timing.scheme_id_uri),
-            xml_escape(&timing.value)
-        );
+        out.push_str("  ");
+        write_utc_timing(&mut out, timing);
     }
     out.push_str("</MPD>\n");
     Ok(out)
+}
+
+fn write_utc_timing(out: &mut String, timing: &UtcTiming) {
+    use core::fmt::Write;
+    let _ = writeln!(
+        out,
+        "<UTCTiming schemeIdUri=\"{}\" value=\"{}\"/>",
+        xml_escape(&timing.scheme_id_uri),
+        xml_escape(&timing.value)
+    );
+}
+
+fn write_producer_reference_time(out: &mut String, reference: &ProducerReferenceTime) {
+    use core::fmt::Write;
+    let _ = write!(
+        out,
+        "      <ProducerReferenceTime id=\"{}\" type=\"encoder\" wallClockTime=\"{}\" presentationTime=\"{}\"",
+        reference.id,
+        crate::xmlutil::iso8601_utc_us((reference.wall_clock_unix * 1_000_000.0) as u64),
+        reference.presentation_time
+    );
+    let Some(timing) = &reference.utc_timing else {
+        out.push_str("/>\n");
+        return;
+    };
+    out.push_str(">\n        ");
+    write_utc_timing(out, timing);
+    out.push_str("      </ProducerReferenceTime>\n");
 }
 
 fn write_period(out: &mut String, period: &Period) -> Result<(), MpdError> {
@@ -1375,14 +1525,6 @@ fn write_adaptation_set(out: &mut String, set: &AdaptationSet) -> Result<(), Mpd
         out.push_str(" bitstreamSwitching=\"true\"");
     }
     out.push_str(">\n");
-    for (index, content_type) in set.content_components.iter().enumerate() {
-        let _ = writeln!(
-            out,
-            "      <ContentComponent id=\"{}\" contentType=\"{}\"/>",
-            index + 1,
-            xml_escape(content_type)
-        );
-    }
     for protection in &set.content_protections {
         write_content_protection(out, protection);
     }
@@ -1404,9 +1546,27 @@ fn write_adaptation_set(out: &mut String, set: &AdaptationSet) -> Result<(), Mpd
             out.push_str("/>\n");
         }
     }
+    for reference in &set.producer_reference_times {
+        write_producer_reference_time(out, reference);
+    }
+    for resync in &set.resync_points {
+        let _ = writeln!(
+            out,
+            "      <Resync type=\"{}\" dT=\"{}\"/>",
+            resync.sap_type, resync.max_distance_ticks
+        );
+    }
     // dash.js labels a text set without a Role as captions
     if set.content_type.as_deref() == Some("text") {
         out.push_str("      <Role schemeIdUri=\"urn:mpeg:dash:role:2011\" value=\"subtitle\"/>\n");
+    }
+    for (index, content_type) in set.content_components.iter().enumerate() {
+        let _ = writeln!(
+            out,
+            "      <ContentComponent id=\"{}\" contentType=\"{}\"/>",
+            index + 1,
+            xml_escape(content_type)
+        );
     }
     for representation in &set.representations {
         let _ = write!(
@@ -1690,6 +1850,8 @@ fn parse_period(node: Node, start_secs: f64) -> Period {
             essential_properties: property_descriptors(set, "EssentialProperty"),
             supplemental_properties: property_descriptors(set, "SupplementalProperty"),
             inband_event_streams: property_descriptors(set, "InbandEventStream"),
+            producer_reference_times: producer_reference_times(set),
+            resync_points: resync_points(set),
             representations: set
                 .children()
                 .filter(|n| n.has_tag_name("Representation"))
@@ -3402,6 +3564,19 @@ mod tests {
                             scheme_id_uri: String::from("urn:scte:scte35:2013:bin"),
                             value: None,
                         }]),
+                        producer_reference_times: Vec::from([ProducerReferenceTime {
+                            id: 1,
+                            wall_clock_unix: 1_798_000_000.5,
+                            presentation_time: 234_000,
+                            utc_timing: Some(UtcTiming {
+                                scheme_id_uri: String::from("urn:mpeg:dash:utc:http-xsdate:2014"),
+                                value: String::from("https://time.example/?iso&ms"),
+                            }),
+                        }]),
+                        resync_points: Vec::from([ResyncPoint {
+                            sap_type: 0,
+                            max_distance_ticks: 18_000,
+                        }]),
                         representations: Vec::from([
                             Representation {
                                 supplemental_codecs: Some(String::from("dvh1.08.04")),
@@ -3430,6 +3605,8 @@ mod tests {
                             value: Some(String::from("1,640,0,640,720")),
                         }]),
                         inband_event_streams: Vec::new(),
+                        producer_reference_times: Vec::new(),
+                        resync_points: Vec::new(),
                         representations: Vec::from([Representation {
                             dependency_ids: Vec::from([String::from("video_0")]),
                             ..written_representation(
@@ -3451,6 +3628,8 @@ mod tests {
                         essential_properties: Vec::new(),
                         supplemental_properties: Vec::new(),
                         inband_event_streams: Vec::new(),
+                        producer_reference_times: Vec::new(),
+                        resync_points: Vec::new(),
                         representations: Vec::from([written_representation(
                             "text_2", 900, None, "wvtt",
                         )]),
@@ -3458,6 +3637,10 @@ mod tests {
                 ]),
             }]),
             utc_timings: Vec::new(),
+            service_latency: Some(ServiceLatency {
+                target_ms: 1500,
+                reference_id: Some(1),
+            }),
         };
         let xml = write_mpd(&mpd).unwrap();
         assert_eq!(parse(&xml).unwrap(), mpd);

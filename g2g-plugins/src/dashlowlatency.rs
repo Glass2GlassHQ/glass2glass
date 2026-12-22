@@ -5,7 +5,7 @@
 use alloc::collections::BTreeMap;
 
 use crate::dashsplice::MediaTime;
-use crate::mpd::SegmentTemplate;
+use crate::mpd::{Representation, SegmentSource, SegmentTemplate};
 
 // every segment of a low-latency Representation starts a whole number of durations after the first of its Period
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -13,7 +13,7 @@ pub(crate) struct SegmentGrid {
     first_number: u64,
     start_ticks: u64,
     duration_ticks: u64,
-    longest_chunk_ticks: u64,
+    pub(crate) longest_chunk_ticks: u64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -107,14 +107,38 @@ impl SegmentGrid {
         (ahead_ticks as f64 / f64::from(timescale) * 1000.0).floor() / 1000.0
     }
 
-    pub(crate) fn segment_template(&self, listed: SegmentTemplate) -> SegmentTemplate {
+    pub(crate) fn chunked_template(&self, listed: SegmentTemplate) -> SegmentTemplate {
+        SegmentTemplate {
+            availability_time_offset: Some(self.availability_time_offset_secs(listed.timescale)),
+            availability_time_complete: false,
+            ..listed
+        }
+    }
+
+    // for a Period that is still growing
+    pub(crate) fn open_template(&self, listed: SegmentTemplate) -> SegmentTemplate {
         SegmentTemplate {
             start_number: self.first_number,
             duration: self.duration_ticks,
-            availability_time_offset: Some(self.availability_time_offset_secs(listed.timescale)),
-            availability_time_complete: false,
             timeline: alloc::vec::Vec::new(),
-            ..listed
+            ..self.chunked_template(listed)
         }
+    }
+}
+
+// DASH-IF Low-Latency Modes for DASH, 9.X.4.5: the offset is the same for every Representation of a set
+pub(crate) fn share_availability_time_offset(representations: &mut [Representation]) {
+    let mut offsets: alloc::vec::Vec<&mut f64> = representations
+        .iter_mut()
+        .filter_map(|representation| match &mut representation.source {
+            SegmentSource::Template(template) => template.availability_time_offset.as_mut(),
+            _ => None,
+        })
+        .collect();
+    let Some(smallest) = offsets.iter().map(|offset| **offset).reduce(f64::min) else {
+        return;
+    };
+    for offset in &mut offsets {
+        **offset = smallest;
     }
 }

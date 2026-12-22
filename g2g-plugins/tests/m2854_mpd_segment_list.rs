@@ -82,6 +82,8 @@ fn mpd(list: SegmentList) -> Mpd {
                 lang: None,
                 segment_alignment: true,
                 inband_event_streams: Vec::new(),
+                producer_reference_times: Vec::new(),
+                resync_points: Vec::new(),
                 bitstream_switching: false,
                 content_components: Vec::new(),
                 content_protections: Vec::new(),
@@ -103,6 +105,7 @@ fn mpd(list: SegmentList) -> Mpd {
             }],
         }],
         utc_timings: Vec::new(),
+        service_latency: None,
     }
 }
 

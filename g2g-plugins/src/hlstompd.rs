@@ -579,6 +579,8 @@ fn adaptation_sets(
                 .and_then(|rendition| rendition.language.clone()),
             segment_alignment: true,
             inband_event_streams: Vec::new(),
+            producer_reference_times: Vec::new(),
+            resync_points: Vec::new(),
             bitstream_switching: false,
             content_components: match media.content_type {
                 Some(_) => Vec::new(),
@@ -714,5 +716,6 @@ pub async fn mpd_from_hls(location: &str) -> Result<Mpd, HlsToMpdError> {
         max_segment_duration_secs: None,
         periods,
         utc_timings: Vec::new(),
+        service_latency: None,
     })
 }

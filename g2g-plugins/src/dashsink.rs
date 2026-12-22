@@ -23,7 +23,7 @@ use g2g_core::{
 };
 
 use crate::cenc::{parse_pssh, parse_sinf, PLAYREADY_SYSTEM_ID, WIDEVINE_SYSTEM_ID};
-use crate::dashlowlatency::{ChunkedTrack, ListedSegment};
+use crate::dashlowlatency::{share_availability_time_offset, ChunkedTrack, ListedSegment};
 use crate::dashsplice::{MediaTime, SpliceSchedule, SCTE35_INBAND_SCHEME, SPLICE_TOLERANCE_NS};
 use crate::dashts::{TsFrame, TsInput, TsProgram};
 use crate::filesink::path_io_err;
@@ -39,9 +39,10 @@ use crate::mp4box::{
     SampleEntryInfo,
 };
 use crate::mpd::{
-    write_mpd, AdaptationSet, ByteRange, ContentProtection, Mpd, Period, PropertyDescriptor,
-    Representation, SegmentBase, SegmentSource, SegmentTemplate, TimelineEntry, TimelineRepeat,
-    UtcTiming, MP4_PROTECTION_SCHEME, SPATIAL_RELATIONSHIP_SCHEME,
+    write_mpd, AdaptationSet, ByteRange, ContentProtection, Mpd, Period, ProducerReferenceTime,
+    PropertyDescriptor, Representation, ResyncPoint, SegmentBase, SegmentSource, SegmentTemplate,
+    ServiceLatency, TimelineEntry, TimelineRepeat, UtcTiming, MP4_PROTECTION_SCHEME,
+    SPATIAL_RELATIONSHIP_SCHEME,
 };
 use crate::mpegts::PES_CLOCK_HZ;
 use crate::textencoding::{base64_encode, uuid_text};
@@ -330,6 +331,8 @@ pub struct DashSink {
     min_buffer_time_ms: u64,
     dynamic: bool,
     low_latency: bool,
+    // 0 writes no ServiceDescription
+    target_latency_ms: u32,
     minimum_update_period_ms: u64,
     suggested_presentation_delay_ms: u64,
     // empty writes no UTCTiming
@@ -405,6 +408,7 @@ impl DashSink {
             min_buffer_time_ms: 2000,
             dynamic: false,
             low_latency: false,
+            target_latency_ms: 0,
             minimum_update_period_ms: 0,
             suggested_presentation_delay_ms: 0,
             utc_timing_url: String::new(),
@@ -565,7 +569,10 @@ impl DashSink {
 
     fn low_latency_refusal(&self) -> Option<&'static str> {
         if !self.low_latency {
-            return None;
+            return (self.target_latency_ms > 0).then_some("target-latency needs low-latency=true");
+        }
+        if self.target_latency_ms > 0 && self.utc_timing_url.is_empty() {
+            return Some("target-latency is measured from a ProducerReferenceTime, and that names the clock at utc-timing-url");
         }
         if !(self.dynamic && self.serves_http()) {
             return Some("low-latency serves each segment while it is being written, so it needs dynamic=true and http-port");
@@ -1306,10 +1313,12 @@ impl DashSink {
         };
         // a Period that has ended lists its segments, since @duration miscounts one whose last segment is longer or shorter
         match state.chunks.grid(period) {
-            Some(grid)
-                if self.low_latency && self.is_live() && period == self.newest_listed_period() =>
-            {
-                grid.segment_template(listed)
+            Some(grid) if self.low_latency && self.is_live() => {
+                if period == self.newest_listed_period() {
+                    grid.open_template(listed)
+                } else {
+                    grid.chunked_template(listed)
+                }
             }
             // a listed text segment exists already, and players wait for its end unless told so
             _ if self.low_latency && self.is_live() && state.track.is_text() => SegmentTemplate {
@@ -1396,6 +1405,11 @@ impl DashSink {
             let tile = region.filter(|region| matches!(region, SpatialRegion::Tile(_)));
             let mpeg_ts = matches!(first.container, SegmentContainer::MpegTs(_));
             let muxed = first.streams().len() > 1;
+            let mut representations = members
+                .iter()
+                .map(|&index| self.representation(index, period))
+                .collect::<Result<Vec<_>, _>>()?;
+            share_availability_time_offset(&mut representations);
             adaptation_sets.push(AdaptationSet {
                 id: Some(adaptation_set_id(set)),
                 content_type: (!muxed).then(|| String::from(content_type(&first.entry))),
@@ -1422,13 +1436,79 @@ impl DashSink {
                     })
                     .into_iter()
                     .collect(),
-                representations: members
-                    .iter()
-                    .map(|&index| self.representation(index, period))
-                    .collect::<Result<_, _>>()?,
+                producer_reference_times: self
+                    .producer_reference_time(set, &members, period)
+                    .into_iter()
+                    .collect(),
+                resync_points: self.resync_point(&members, period).into_iter().collect(),
+                representations,
             });
         }
         Ok(adaptation_sets)
+    }
+
+    // DASH-IF Low-Latency Modes for DASH, 9.X.4.3: the reference is the start of the Period
+    fn producer_reference_time(
+        &self,
+        set: usize,
+        members: &[RepresentationIndex],
+        period: usize,
+    ) -> Option<ProducerReferenceTime> {
+        let media_zero_unix = members
+            .iter()
+            .filter_map(|&index| self.representation_state(index).chunks.media_zero_unix)
+            .reduce(f64::max)?;
+        let state = self.representation_state(members[0]);
+        let utc_timing = self.utc_timing().filter(|_| self.is_live())?;
+        Some(ProducerReferenceTime {
+            // dash.js looks for the id the Latency names in every Period
+            id: adaptation_set_id(set),
+            wall_clock_unix: media_zero_unix + self.period_start(period).as_secs(),
+            presentation_time: self
+                .segment_template(state, period)
+                .presentation_time_offset,
+            utc_timing: Some(utc_timing),
+        })
+    }
+
+    // every CMAF chunk starts with a moof
+    fn resync_point(&self, members: &[RepresentationIndex], period: usize) -> Option<ResyncPoint> {
+        let longest_ticks = members
+            .iter()
+            .map(|&index| self.representation_state(index))
+            .filter(|state| matches!(state.track.container, SegmentContainer::Cmaf))
+            .filter_map(|state| state.chunks.grid(period))
+            .map(|grid| grid.longest_chunk_ticks)
+            .max()
+            .filter(|_| self.low_latency && self.is_live())?;
+        Some(ResyncPoint {
+            sap_type: 0,
+            max_distance_ticks: u32::try_from(longest_ticks).ok()?,
+        })
+    }
+
+    fn utc_timing(&self) -> Option<UtcTiming> {
+        (!self.utc_timing_url.is_empty()).then(|| UtcTiming {
+            scheme_id_uri: String::from(UTC_TIMING_HTTP_XSDATE),
+            value: self.utc_timing_url.clone(),
+        })
+    }
+
+    // the video's reference time, or the audio's without video
+    fn service_latency(&self, periods: &[Period]) -> Option<ServiceLatency> {
+        let sets = &periods.last()?.adaptation_sets;
+        let references = || {
+            sets.iter()
+                .filter(|set| !set.producer_reference_times.is_empty())
+        };
+        let reference = references()
+            .find(|set| set.content_type.as_deref() == Some("video"))
+            .or_else(|| references().next())?;
+        Some(ServiceLatency {
+            target_ms: self.target_latency_ms,
+            reference_id: Some(reference.producer_reference_times[0].id),
+        })
+        .filter(|latency| latency.target_ms > 0)
     }
 
     // a player joins a Period once, so a live MPD lists it only when every track has media there, except text, which can go minutes without any
@@ -1556,15 +1636,9 @@ impl DashSink {
             suggested_presentation_delay_secs: milliseconds(self.suggested_presentation_delay_ms)
                 .filter(|_| dynamic),
             max_segment_duration_secs: None,
+            service_latency: self.service_latency(&periods),
             periods,
-            utc_timings: if dynamic && !self.utc_timing_url.is_empty() {
-                Vec::from([UtcTiming {
-                    scheme_id_uri: String::from(UTC_TIMING_HTTP_XSDATE),
-                    value: self.utc_timing_url.clone(),
-                }])
-            } else {
-                Vec::new()
-            },
+            utc_timings: self.utc_timing().filter(|_| dynamic).into_iter().collect(),
         })
     }
 
@@ -2406,6 +2480,10 @@ impl MultiInputElement for DashSink {
                 self.min_buffer_time_ms = value.as_uint().ok_or(PropError::Type)?
             }
             "low-latency" => self.low_latency = value.as_bool().ok_or(PropError::Type)?,
+            "target-latency" => {
+                let target_ms = value.as_uint().ok_or(PropError::Type)?;
+                self.target_latency_ms = u32::try_from(target_ms).map_err(|_| PropError::Value)?;
+            }
             "dynamic" => self.dynamic = value.as_bool().ok_or(PropError::Type)?,
             "minimum-update-period" => {
                 self.minimum_update_period_ms = value.as_uint().ok_or(PropError::Type)?
@@ -2462,6 +2540,7 @@ impl MultiInputElement for DashSink {
             "target-duration" => Some(PropValue::Uint(self.target_duration_secs)),
             "min-buffer-time" => Some(PropValue::Uint(self.min_buffer_time_ms)),
             "low-latency" => Some(PropValue::Bool(self.low_latency)),
+            "target-latency" => Some(PropValue::Uint(u64::from(self.target_latency_ms))),
             "dynamic" => Some(PropValue::Bool(self.dynamic)),
             "minimum-update-period" => Some(PropValue::Uint(self.minimum_update_period_ms)),
             "suggested-presentation-delay" => {
@@ -2544,6 +2623,13 @@ static DASHSINK_PROPS: &[PropertySpec] = &[
         "write availabilityTimeOffset and serve each segment chunk by chunk while it is being written (needs dynamic, http-port, and chunk-duration on an mp4mux)",
     )
     .with_default("false"),
+    PropertySpec::new(
+        "target-latency",
+        PropKind::Uint,
+        "latency from the encoder to the screen that low-latency players aim for, milliseconds, written as the ServiceDescription's Latency (0 = not written, needs utc-timing-url)",
+    )
+    .with_default("0")
+    .with_range("0", "4294967295"),
     PropertySpec::new(
         "minimum-update-period",
         PropKind::Uint,

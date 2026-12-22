@@ -574,8 +574,8 @@ impl DashSrc {
     }
 
     /// How far behind the live edge to start a dynamic manifest, in seconds:
-    /// the `presentation-delay-ms` override when set, else the MPD's
-    /// `suggestedPresentationDelay` (which DASH-IF says a client should prefer
+    /// the `presentation-delay-ms` override when set, else the target latency of
+    /// the MPD's `ServiceDescription`, else its `suggestedPresentationDelay` (which DASH-IF says a client should prefer
     /// over any value of its own), else [`DEFAULT_PRESENTATION_DELAY_MS`]. The
     /// available window bounds it, so a delay past the start of the
     /// `timeShiftBufferDepth` window starts at the window front.
@@ -583,7 +583,10 @@ impl DashSrc {
         if self.presentation_delay_ms != 0 {
             return self.presentation_delay_ms as f64 / 1000.0;
         }
-        mpd.suggested_presentation_delay_secs
+        mpd.service_latency
+            .as_ref()
+            .map(|latency| f64::from(latency.target_ms) / 1000.0)
+            .or(mpd.suggested_presentation_delay_secs)
             .unwrap_or(DEFAULT_PRESENTATION_DELAY_MS as f64 / 1000.0)
     }
 
@@ -1416,7 +1419,7 @@ static DASHSRC_PROPS: &[PropertySpec] = &[
     PropertySpec::new(
         "presentation-delay-ms",
         PropKind::Uint,
-        "how far behind the live edge a dynamic MPD starts, ms; 0 uses suggestedPresentationDelay",
+        "how far behind the live edge a dynamic MPD starts, ms; 0 uses the MPD's target latency or suggestedPresentationDelay",
     )
     .with_default("0"),
     PropertySpec::new(
