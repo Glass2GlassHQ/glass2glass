@@ -34,7 +34,7 @@ linux-full = [
     "wayland-sink", "gl-sink", "kms-sink", "x11", "wgpu-sink", "wgpu-present", "vello-overlay", "analytics",
     "analytics-json", "mqtt", "zenoh", "embedding-index",
     "declarative-yaml", "script-rhai", "observe", "mcp", "tui", "latency-bench",
-    "matroska-compression", "matroska-decrypt",
+    "matroska-compression", "matroska-decrypt", "mp4-cenc", "speke",
 ]
 # The g2g-launch binaries attached to a GitHub release. They link only libraries
 # the OS ships, so nothing that needs ffmpeg, libvpx, PipeWire or Pulse.
@@ -46,7 +46,7 @@ release-binary = [
     "vorbis", "aac-decode", "mpeg-audio-decode", "opus", "webrtcdsp", "av1-encode", "rav1d", "mjpeg",
     "mjpeg-encode", "png", "webp", "hqdn3d", "wgpu-sink", "vello-overlay", "analytics", "analytics-json", "mqtt", "zenoh", "embedding-index",
     "declarative-yaml", "script-rhai", "observe", "mcp", "tui",
-    "matroska-compression", "matroska-decrypt",
+    "matroska-compression", "matroska-decrypt", "mp4-cenc", "speke",
 ]
 release-binary-linux = [
     "release-binary", "plugin-signing", "shm", "unixfd", "v4l2", "vulkan-video", "hdr-present",
