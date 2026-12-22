@@ -277,9 +277,10 @@ libraries installed.
 - `mp4mux key-server-aws-region`: credentials from an AWS profile or an instance
   role, beside the environment variables.
 - `mpegtsmux` SAMPLE-AES for E-AC-3, once `mpegtsmux` carries E-AC-3.
-- SAMPLE-AES MPEG-TS whose encryption, key or IV changes mid-playlist (a clear
-  lead, key rotation, an IV taken from the media sequence): `hlssrc` refuses it.
 - SAMPLE-AES MPEG-TS through `decodebin`, `uridecodebin` and `playbin`.
+- `hlssrc ! tsdemux name=d d.video_0 ! filesink d.audio_0 ! filesink`: give
+  `d.audio_0` the audio stream. Both pads get the H.264 stream when a pad's consumer
+  takes any caps.
 - `dashsrc` ClearKey licenses under in-band key rotation: request the key ids of
   each segment's `pssh` or `seig` boxes, since the MPD has no `cenc:default_KID`.
 - `decodebin ! appsink channel=NAME` receives nothing: `parse_launch` builds the

@@ -24,9 +24,9 @@
 //! ([`with_sample_aes_key_handle`](HlsSrc::with_sample_aes_key_handle)) for the
 //! demuxer downstream, [`TsDemux`](crate::tsdemux) or an fMP4 one, and the bytes
 //! are forwarded undecrypted. `parse_launch` shares that
-//! store by itself. Without one, or when every key is for a DRM system, an fMP4
-//! segment is forwarded for a demuxer that has its own key, since the init
-//! segment says it is encrypted, and an MPEG-TS playlist is rejected. The init
+//! store by itself. Without one, or when every key is for a DRM system, the
+//! segment is forwarded for a demuxer that has its own key, since the fMP4 init
+//! segment or the MPEG-TS PMT says it is encrypted. The init
 //! segment (`#EXT-X-MAP`) is assumed unencrypted.
 //!
 //! A key is published against the byte offset at which its segment enters the
@@ -287,7 +287,7 @@ pub struct HlsSrc {
     probed: Option<(MediaPlaylist, String)>,
     /// SAMPLE-AES key sink: when set, a `METHOD=SAMPLE-AES` segment publishes its
     /// fetched key/IV here (for the demuxer downstream) and the bytes are
-    /// forwarded undecrypted. Without it a SAMPLE-AES MPEG-TS playlist is rejected.
+    /// forwarded undecrypted.
     sample_aes_key: Option<CencKeyHandle>,
     /// Optional time-seek channel. Unlike `FileSrc` (BYTES format), an
     /// adaptive source resolves a TIME seek to the media segment containing the
@@ -1166,7 +1166,6 @@ impl SourceLoop for HlsSrc {
             // cues out of the fragments that follow.
             let mut init_tracks: Option<Vec<TrackHeader>> = None;
             let mut init_is_protected = false;
-            let mut previous_ts_sample_key: Option<Option<ContentKey>> = None;
             let mut segment_timestamps = if text_mode {
                 SegmentTimestamps::Text
             } else if media.first_init_segment().is_some() {
@@ -1429,9 +1428,10 @@ impl SourceLoop for HlsSrc {
                                 .keys
                                 .iter()
                                 .any(|key| key.method != KeyMethod::Aes128);
-                            // an fMP4 init segment names its encryption, so a demuxer without the key refuses the samples
-                            let demuxer_refuses_without_key =
-                                sample_encrypted && init_is_protected && !text_mode;
+                            // the fMP4 init segment and the MPEG-TS PMT mark encrypted streams, so a demuxer without the key refuses them
+                            let demuxer_refuses_without_key = sample_encrypted
+                                && !text_mode
+                                && (segment.map.is_none() || init_is_protected);
                             let marked_clear_in_fmp4 =
                                 sample_encrypted && segment.map.is_some() && !init_is_protected;
                             if marked_clear_in_fmp4 {
@@ -1515,27 +1515,13 @@ impl SourceLoop for HlsSrc {
                                         (KeyMethod::SampleAes | KeyMethod::SampleAesCtr, None) => {
                                             g2g_error!(
                                                 self,
-                                                "segment {seg_seq} is SAMPLE-AES encrypted, and an element after HlsSrc decrypts nothing"
+                                                "segment {seg_seq} of a subtitle playlist is SAMPLE-AES encrypted, and nothing after HlsSrc decrypts subtitles"
                                             );
                                             return Err(G2gError::CapsMismatch);
                                         }
                                     }
                                 }
                             };
-                            let ts_sample_key = match &sample_key {
-                                SampleKeyChange::To(key) if segment.map.is_none() => Some(*key),
-                                _ => None,
-                            };
-                            let ts_key_changed = previous_ts_sample_key
-                                .replace(ts_sample_key)
-                                .is_some_and(|previous| previous != ts_sample_key);
-                            if ts_key_changed {
-                                g2g_error!(
-                                    self,
-                                    "SAMPLE-AES of MPEG-TS starts, stops or changes its key or IV at segment {seg_seq}, only one key for the whole stream plays"
-                                );
-                                return Err(G2gError::CapsMismatch);
-                            }
                             let bytes = if text_mode {
                                 webvtt_segment(bytes, init_tracks.as_deref())
                             } else {

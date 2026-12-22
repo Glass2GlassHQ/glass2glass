@@ -2516,7 +2516,10 @@ is the byte offset at which the unit's PES starts in the same stream, so a unit
 decrypts under the key of its own segment, however far ahead `hlssrc` has published.
 Both count from zero again after a `Flush`, which `hlssrc` sends when it seeks.
 `parse_launch` shares the store, and `with_sample_aes_key_handle` on both elements
-does it in code (`m2894_tsdemux_sample_aes`).
+does it in code (`m2894_tsdemux_sample_aes`). A clear lead, a key or IV change, an IV
+taken from the media sequence and a return to clear segments all play from
+`hlssrc ! tsdemux` (`m2895_hls_ts_key_changes`), and so does Shaka Packager's
+SAMPLE-AES MPEG-TS output, with `--clear_lead` and with `--crypto_period_duration`.
 
 `mpegtsmux encryption-key=<32 hex> encryption-iv=<32 hex>` (the `sample-aes`
 feature) writes the same format, sharing the `sampleaes` sample walk with
@@ -2540,12 +2543,13 @@ and the protected ranges are AES-128-CBC decrypted with the IV reset per
 subsample and chaining over the encrypted blocks only, using the same shared key
 handle `HlsSrc` fills.
 
-An fMP4 init segment says that its track is encrypted, so a demuxer without the key
-refuses it, and `HlsSrc` forwards what it has no key for: segments whose only keys
+An fMP4 init segment and an MPEG-TS PMT say which streams are encrypted, so a demuxer
+without the key refuses them, and `HlsSrc` forwards what it has no key for: segments whose only keys
 have a DRM `KEYFORMAT`, an identity key whose URI is a `data:` URI (Shaka Packager
 puts the key id there), or a key URI that fails. The key store then has no key from
 that segment's first byte on, so the key of an earlier segment never decrypts it.
-The stream plays with `decryption-key` or `decryption-keys` on the demuxer or bin. A
+The stream plays with `decryption-key` or `decryption-keys` on the fMP4 demuxer or bin,
+and with `decryption-key` and `decryption-iv` on `tsdemux`. A
 playlist that says `SAMPLE-AES` over an init segment with no encrypted track fails
 (`m2859_hls_fmp4_content_keys`).
 

@@ -5,8 +5,8 @@
 //! M163 HLS SAMPLE-AES key auto-wiring. A `METHOD=SAMPLE-AES` playlist makes
 //! `HlsSrc` fetch the `#EXT-X-KEY` key, publish it (with the resolved IV) into a
 //! shared handle for the demuxer downstream, and forward the segment bytes
-//! *undecrypted* (the demuxer decrypts the samples). Without a handle the playlist
-//! is rejected. The decrypt half is covered by `m2894_tsdemux_sample_aes`, this
+//! *undecrypted* (the demuxer decrypts the samples). Without a handle the bytes
+//! are forwarded for a demuxer that has its own key. The decrypt half is covered by `m2894_tsdemux_sample_aes`, this
 //! proves the publish + passthrough path.
 
 #![cfg(feature = "hls")]
@@ -129,13 +129,15 @@ async fn publishes_key_and_forwards_sample_aes_segment_undecrypted() {
 }
 
 #[tokio::test]
-async fn sample_aes_without_a_handle_is_rejected() {
-    let url = serve((0..100u32).map(|i| i as u8).collect());
+async fn sample_aes_without_a_handle_is_forwarded_undecrypted() {
+    let segment: Vec<u8> = (0..100u32).map(|i| i as u8).collect();
+    let url = serve(segment.clone());
     let mut src = HlsSrc::new(url);
     src.configure_pipeline(&Caps::ByteStream {
         encoding: ByteStreamEncoding::MpegTs,
     })
     .unwrap();
     let mut sink = CaptureSink::default();
-    assert_eq!(src.run(&mut sink).await, Err(G2gError::CapsMismatch));
+    src.run(&mut sink).await.unwrap();
+    assert_eq!(sink.body, segment);
 }
