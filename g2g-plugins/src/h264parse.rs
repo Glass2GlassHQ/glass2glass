@@ -27,6 +27,7 @@ use crate::annexb::{
     ceil_log2, h264_nal_type, nal_units_any, strip_emulation_prevention, BitReader,
 };
 use crate::nalparse::{NalCodec, NalParse, SpsGeometry};
+use crate::streamrefused::StreamRefused;
 use crate::vui::{read_h264_vui_tail, read_vui_head, H264VuiTail, VideoSignalType, VuiHead};
 
 /// H.264 access-unit parser: `CompressedVideo{H264}` in and out, refining caps
@@ -452,16 +453,10 @@ fn max_dpb_mbs(level_idc: u8) -> u32 {
     }
 }
 
-/// A bitstream an H.264 hardware decoder refuses before it reaches the GPU. The
-/// string names the coding tool the decoders do not implement or the syntax
-/// structure that failed to parse.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct H264StreamRefused(pub &'static str);
-
 /// Parsed H.264 sequence parameter set, the fields the `Std*` SPS needs. Plain
 /// data, no bitstream cursor. Baseline / main / high 4:2:0 8-bit; scaling
 /// matrices and separate colour planes are rejected
-/// ([`H264StreamRefused`]) rather than silently mis-decoded.
+/// ([`StreamRefused`]) rather than silently mis-decoded.
 #[derive(Debug, Clone, PartialEq)]
 pub struct H264Sps {
     pub profile_idc: u8,
@@ -557,21 +552,21 @@ pub(crate) const H264_NAL_PPS: u8 = 8;
 // 7.4.2.1.1
 const H264_MAX_SPS_ID: u32 = 31;
 
-pub(crate) const MALFORMED_SPS: H264StreamRefused = H264StreamRefused("malformed H.264 SPS");
-const MALFORMED_PPS: H264StreamRefused = H264StreamRefused("malformed H.264 PPS");
-pub(crate) const MALFORMED_SLICE_HEADER: H264StreamRefused =
-    H264StreamRefused("malformed H.264 slice header");
-const SCALING_MATRICES_REFUSED: H264StreamRefused =
-    H264StreamRefused("H.264 scaling matrices are not supported");
+pub(crate) const MALFORMED_SPS: StreamRefused = StreamRefused("malformed H.264 SPS");
+const MALFORMED_PPS: StreamRefused = StreamRefused("malformed H.264 PPS");
+pub(crate) const MALFORMED_SLICE_HEADER: StreamRefused =
+    StreamRefused("malformed H.264 slice header");
+const SCALING_MATRICES_REFUSED: StreamRefused =
+    StreamRefused("H.264 scaling matrices are not supported");
 
 /// Parse an SPS RBSP (the bytes after the NAL header, emulation-prevention
-/// already stripped). [`H264StreamRefused`] on truncation or an
+/// already stripped). [`StreamRefused`] on truncation or an
 /// unsupported feature.
-pub fn parse_h264_sps(rbsp: &[u8]) -> Result<H264Sps, H264StreamRefused> {
+pub fn parse_h264_sps(rbsp: &[u8]) -> Result<H264Sps, StreamRefused> {
     let (head, mut br) = parse_h264_sps_head(rbsp).ok_or(MALFORMED_SPS)?;
     // we pass no scaling lists or colour plane ids to the driver
     if head.poc.separate_colour_plane_flag {
-        return Err(H264StreamRefused(
+        return Err(StreamRefused(
             "H.264 separate colour planes are not supported",
         ));
     }
@@ -647,9 +642,9 @@ pub fn parse_h264_sps(rbsp: &[u8]) -> Result<H264Sps, H264StreamRefused> {
 }
 
 /// Parse a PPS RBSP (bytes after the NAL header, de-emulated).
-/// [`H264StreamRefused`] on truncation or an unsupported feature
+/// [`StreamRefused`] on truncation or an unsupported feature
 /// (slice groups, scaling matrices).
-pub fn parse_h264_pps(rbsp: &[u8]) -> Result<H264Pps, H264StreamRefused> {
+pub fn parse_h264_pps(rbsp: &[u8]) -> Result<H264Pps, StreamRefused> {
     parse_h264_pps_fields(rbsp).ok_or(MALFORMED_PPS)?
 }
 
@@ -739,12 +734,12 @@ pub(crate) fn parse_h264_pps_head(rbsp: &[u8]) -> Option<(H264PpsHead, BitReader
 
 /// The bit walk of [`parse_h264_pps`]: `None` when the RBSP is truncated, an
 /// inner error when it parses but uses a refused feature.
-fn parse_h264_pps_fields(rbsp: &[u8]) -> Option<Result<H264Pps, H264StreamRefused>> {
+fn parse_h264_pps_fields(rbsp: &[u8]) -> Option<Result<H264Pps, StreamRefused>> {
     // the Std PPS has no slice group map, so FMO is refused before the map is read
     let (_, _, _, num_slice_groups_minus1) =
         crate::poc::parse_h264_pps_poc_bits(&mut BitReader::new(rbsp))?;
     if num_slice_groups_minus1 != 0 {
-        return Some(Err(H264StreamRefused(
+        return Some(Err(StreamRefused(
             "H.264 slice groups (FMO) are not supported",
         )));
     }
@@ -804,7 +799,7 @@ pub fn extract_h264_parameter_sets(au: &[u8]) -> Option<H264ParameterSets> {
 /// decoder does not implement.
 pub(crate) fn h264_parameter_sets_in(
     au: &[u8],
-) -> Result<Option<H264ParameterSets>, H264StreamRefused> {
+) -> Result<Option<H264ParameterSets>, StreamRefused> {
     let mut sps = None;
     let mut pps = None;
     for nal in nal_units_any(au) {
@@ -940,7 +935,7 @@ pub fn parse_h264_slice_header(
     nal: &[u8],
     sps: &H264Sps,
     pps: &H264Pps,
-) -> Result<H264SliceHeader, H264StreamRefused> {
+) -> Result<H264SliceHeader, StreamRefused> {
     let pps_poc = [crate::poc::H264PpsPoc {
         pic_parameter_set_id: pps.pic_parameter_set_id,
         bottom_field_pic_order_in_frame_present_flag: pps
@@ -964,7 +959,7 @@ pub fn parse_h264_slice_header(
             .ok_or(MALFORMED_SLICE_HEADER)?;
     // the DPB here holds frames only, a field picture would need field pairing
     if slice.field_pic_flag {
-        return Err(H264StreamRefused(
+        return Err(StreamRefused(
             "H.264 interlaced field pictures are not supported",
         ));
     }
@@ -972,9 +967,7 @@ pub fn parse_h264_slice_header(
         slice.slice_type % 5,
         H264_SLICE_TYPE_SP | H264_SLICE_TYPE_SI
     ) {
-        return Err(H264StreamRefused(
-            "H.264 SP and SI slices are not supported",
-        ));
+        return Err(StreamRefused("H.264 SP and SI slices are not supported"));
     }
     Ok(slice)
 }

@@ -319,6 +319,8 @@ pub mod spectrum;
 pub mod speed;
 pub mod stereo;
 pub mod streamdemux;
+// Why a hardware decoder refuses a bitstream before the GPU reads it.
+pub mod streamrefused;
 // Bus tag injector: posts a hand-written tag list for a stream that carries none.
 pub mod taginject;
 // The `tags=` property, gst taglist syntax, shared by taginject and the tag writers.

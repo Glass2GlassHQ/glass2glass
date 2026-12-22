@@ -432,12 +432,13 @@ use crate::h264dpb::{
 };
 pub use crate::h264parse::{
     extract_h264_parameter_sets, parse_h264_pps, parse_h264_slice_header, parse_h264_sps,
-    H264ParameterSets, H264Pps, H264SliceHeader, H264Sps, H264StreamRefused,
+    H264ParameterSets, H264Pps, H264SliceHeader, H264Sps,
 };
 use crate::h264parse::{h264_parameter_sets_in, H264_MACROBLOCK_SIZE, MALFORMED_SPS};
+pub use crate::streamrefused::StreamRefused;
 
-impl From<H264StreamRefused> for VulkanVideoError {
-    fn from(refused: H264StreamRefused) -> Self {
+impl From<StreamRefused> for VulkanVideoError {
+    fn from(refused: StreamRefused) -> Self {
         VulkanVideoError::StreamRefused(refused.0)
     }
 }

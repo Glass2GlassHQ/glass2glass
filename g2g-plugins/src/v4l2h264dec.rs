@@ -25,7 +25,8 @@ use crate::h264dpb::{
     h264_visible_picture, H264DecodeSession, H264Picture, H264PictureSlots,
 };
 use crate::h264hardwaredec::{H264HardwareDec, H264HardwareDecoder};
-use crate::h264parse::{H264Pps, H264Sps, H264StreamRefused, MALFORMED_SLICE_HEADER};
+use crate::h264parse::{H264Pps, H264Sps, MALFORMED_SLICE_HEADER};
+use crate::streamrefused::StreamRefused;
 use crate::v4l2ioctl::{export_buffer, v4l2_ioctl, zeroed_arg};
 use crate::v4l2stateless::{
     buffer_arg, buffer_timestamp, control, find_m2m_nodes, open_node, request_buffers,
@@ -177,8 +178,8 @@ pub enum V4l2DecodeError {
     NoFreePictureBuffer,
 }
 
-impl From<H264StreamRefused> for V4l2DecodeError {
-    fn from(refused: H264StreamRefused) -> Self {
+impl From<StreamRefused> for V4l2DecodeError {
+    fn from(refused: StreamRefused) -> Self {
         Self::StreamRefused(refused.0)
     }
 }

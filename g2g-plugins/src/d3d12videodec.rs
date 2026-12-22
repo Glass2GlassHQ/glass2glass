@@ -51,7 +51,8 @@ use crate::h264dpb::{
     chroma_rectangle, h264_dpb_slots, h264_visible_picture, H264DecodeSession, H264Picture,
 };
 use crate::h264hardwaredec::{H264HardwareDec, H264HardwareDecoder};
-use crate::h264parse::{H264Sps, H264StreamRefused};
+use crate::h264parse::H264Sps;
+use crate::streamrefused::StreamRefused;
 use crate::texturepool::take_from_pool;
 use alloc::boxed::Box;
 use g2g_core::g2g_error;
@@ -76,8 +77,8 @@ impl From<windows::core::Error> for D3D12VideoError {
     }
 }
 
-impl From<H264StreamRefused> for D3D12VideoError {
-    fn from(refused: H264StreamRefused) -> Self {
+impl From<StreamRefused> for D3D12VideoError {
+    fn from(refused: StreamRefused) -> Self {
         D3D12VideoError::StreamRefused(refused.0)
     }
 }

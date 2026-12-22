@@ -6,9 +6,9 @@ use crate::annexb::{h264_nal_type, nal_units_any, strip_emulation_prevention, Bi
 use crate::displayorder::PictureMeta;
 use crate::h264parse::{
     h264_poc_context, parse_h264_pps, parse_h264_slice_header, parse_h264_sps, H264Pps,
-    H264SliceHeader, H264Sps, H264StreamRefused, H264_NAL_PPS, H264_NAL_SPS,
-    MALFORMED_SLICE_HEADER,
+    H264SliceHeader, H264Sps, H264_NAL_PPS, H264_NAL_SPS, MALFORMED_SLICE_HEADER,
 };
+use crate::streamrefused::StreamRefused;
 use g2g_core::meta::CropRectangle;
 
 /// The SPS fields a decode session and its DPB are sized from: a new SPS that
@@ -70,7 +70,7 @@ pub(crate) fn crop_rectangle(
     all(target_os = "windows", feature = "d3d12-decode"),
     all(target_os = "linux", feature = "v4l2")
 ))]
-pub(crate) fn h264_visible_picture(sps: &H264Sps) -> Result<CropRectangle, H264StreamRefused> {
+pub(crate) fn h264_visible_picture(sps: &H264Sps) -> Result<CropRectangle, StreamRefused> {
     crop_rectangle(
         sps.coded_extent(),
         (
@@ -84,7 +84,7 @@ pub(crate) fn h264_visible_picture(sps: &H264Sps) -> Result<CropRectangle, H264S
             sps.frame_crop_bottom_offset,
         ],
     )
-    .ok_or(H264StreamRefused("H.264 crop leaves no picture"))
+    .ok_or(StreamRefused("H.264 crop leaves no picture"))
 }
 
 #[cfg(any(
@@ -189,7 +189,7 @@ pub(crate) fn h264_picture_order(
 
 /// The `pic_parameter_set_id` a slice NAL selects (7.3.3), read before the rest
 /// of the header since the PPS sizes the fields after it.
-pub(crate) fn h264_slice_pic_parameter_set_id(nal: &[u8]) -> Result<u8, H264StreamRefused> {
+pub(crate) fn h264_slice_pic_parameter_set_id(nal: &[u8]) -> Result<u8, StreamRefused> {
     let mut br = BitReader::skipping_emulation_prevention(nal.get(1..).unwrap_or_default());
     br.read_ue().ok_or(MALFORMED_SLICE_HEADER)?; // first_mb_in_slice
     br.read_ue().ok_or(MALFORMED_SLICE_HEADER)?; // slice_type
@@ -210,12 +210,12 @@ pub(crate) struct RefPic {
     pub(crate) non_existing: bool,
 }
 
-pub(crate) const DPB_FULL: H264StreamRefused =
-    H264StreamRefused("H.264 stream holds more reference frames than its DPB has slots");
-const MISSING_PARAMETER_SET: H264StreamRefused =
-    H264StreamRefused("H.264 slice names an SPS or PPS the stream never sent");
+pub(crate) const DPB_FULL: StreamRefused =
+    StreamRefused("H.264 stream holds more reference frames than its DPB has slots");
+const MISSING_PARAMETER_SET: StreamRefused =
+    StreamRefused("H.264 slice names an SPS or PPS the stream never sent");
 // what a lost or corrupt packet leaves behind, which the next keyframe repairs
-pub(crate) const H264_DAMAGE_REFUSALS: [H264StreamRefused; 3] = [
+pub(crate) const H264_DAMAGE_REFUSALS: [StreamRefused; 3] = [
     crate::h264parse::MALFORMED_SLICE_HEADER,
     MISSING_PARAMETER_SET,
     DPB_FULL,
@@ -276,7 +276,7 @@ impl H264References {
         header: &H264SliceHeader,
         max_frame_num: u32,
         order: &H264PictureOrder,
-    ) -> Result<(), H264StreamRefused> {
+    ) -> Result<(), StreamRefused> {
         if header.nal_ref_idc == 0 || self.max_num_ref_frames == 0 {
             return Ok(());
         }
@@ -428,7 +428,7 @@ impl H264References {
         &mut self,
         header: &H264SliceHeader,
         sps: &H264Sps,
-    ) -> Result<(), H264StreamRefused> {
+    ) -> Result<(), StreamRefused> {
         let max_frame_num = h264_max_frame_num(sps);
         let next = (self.prev_ref_frame_num + 1) % max_frame_num;
         let no_gap = header.is_idr
@@ -479,7 +479,7 @@ impl H264ParameterSetTable {
     pub(crate) fn active(
         &self,
         pic_parameter_set_id: u8,
-    ) -> Result<(&H264Sps, &H264Pps), H264StreamRefused> {
+    ) -> Result<(&H264Sps, &H264Pps), StreamRefused> {
         let pps = self
             .pps
             .get(&pic_parameter_set_id)
@@ -546,7 +546,7 @@ pub(crate) type PictureUnits<'s> = alloc::vec::Vec<H264Picture<'s>>;
 pub(crate) fn split_h264_pictures<'s>(
     parsed_sets: &mut H264ParameterSetTable,
     stream: &'s [u8],
-) -> Result<PictureUnits<'s>, H264StreamRefused> {
+) -> Result<PictureUnits<'s>, StreamRefused> {
     let mut pictures = alloc::vec::Vec::new();
     let mut current: Option<H264Picture<'s>> = None;
 
@@ -591,8 +591,8 @@ pub(crate) fn split_h264_pictures<'s>(
     all(target_os = "windows", feature = "d3d12-decode"),
     all(target_os = "linux", feature = "v4l2")
 ))]
-pub(crate) const SESSION_SHAPE_CHANGED: H264StreamRefused =
-    H264StreamRefused("H.264 stream changes its picture size or DPB mid-stream");
+pub(crate) const SESSION_SHAPE_CHANGED: StreamRefused =
+    StreamRefused("H.264 stream changes its picture size or DPB mid-stream");
 
 #[cfg(any(
     all(target_os = "windows", feature = "d3d12-decode"),
@@ -651,14 +651,14 @@ impl H264DecodeSession {
     pub(crate) fn split_pictures<'s>(
         &mut self,
         stream: &'s [u8],
-    ) -> Result<PictureUnits<'s>, H264StreamRefused> {
+    ) -> Result<PictureUnits<'s>, StreamRefused> {
         split_h264_pictures(&mut self.parsed_sets, stream)
     }
 
     pub(crate) fn begin_picture(
         &mut self,
         picture: &H264Picture<'_>,
-    ) -> Result<H264PictureSlots, H264StreamRefused> {
+    ) -> Result<H264PictureSlots, StreamRefused> {
         // TODO: rebuild the decoder on a size change instead of refusing it
         if picture.sps.session_shape() != self.shape {
             return Err(SESSION_SHAPE_CHANGED);
@@ -680,7 +680,7 @@ impl H264DecodeSession {
         &mut self,
         picture: &H264Picture<'_>,
         slots: &H264PictureSlots,
-    ) -> Result<PictureMeta, H264StreamRefused> {
+    ) -> Result<PictureMeta, StreamRefused> {
         self.references.mark_current(
             slots.target,
             &picture.header,

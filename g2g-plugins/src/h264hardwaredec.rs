@@ -10,11 +10,10 @@ use crate::decoderecovery::DecodeErrorRecovery;
 use crate::displayorder::{PictureMeta, ReorderBuffer};
 pub use crate::h264dpb::H264Picture;
 use crate::h264dpb::H264_DAMAGE_REFUSALS;
-use crate::h264parse::{
-    h264_parameter_sets_in, sps_reorder_frames, H264Sps, H264StreamRefused, MALFORMED_SPS,
-};
+use crate::h264parse::{h264_parameter_sets_in, sps_reorder_frames, H264Sps, MALFORMED_SPS};
 use crate::heldpictures::HeldPictures;
 use crate::inputstamp::{InputStamp, PendingInputStamps};
+use crate::streamrefused::StreamRefused;
 use g2g_core::frame::Frame;
 use g2g_core::log::{ClockTime, Target};
 use g2g_core::memory::{DomainSet, MemoryDomainKind};
@@ -27,7 +26,7 @@ use g2g_core::{
 
 pub trait H264HardwareDecoder: Sized + Send + core::fmt::Debug {
     type Picture: Send;
-    type Error: core::fmt::Debug + From<H264StreamRefused>;
+    type Error: core::fmt::Debug + From<StreamRefused>;
     const LOG_CATEGORY: &'static str;
     const OUTPUT_DOMAINS: DomainSet;
 
@@ -234,7 +233,7 @@ impl<B: H264HardwareDecoder> H264HardwareDec<B> {
 
     fn decode_failed(&mut self, error: B::Error) -> Result<(), G2gError> {
         let damaged = B::stream_refusal(&error)
-            .is_some_and(|reason| H264_DAMAGE_REFUSALS.contains(&H264StreamRefused(reason)));
+            .is_some_and(|reason| H264_DAMAGE_REFUSALS.contains(&StreamRefused(reason)));
         if !damaged {
             return Err(B::refused(error));
         }
