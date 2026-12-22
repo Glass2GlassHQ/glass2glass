@@ -361,9 +361,16 @@ impl AsyncElement for FfmpegAacEnc {
         }
         ffmpeg::init().map_err(|_| G2gError::Hardware(HardwareError::Other))?;
         self.input_format = *format;
-        self.channels = *channels;
-        self.sample_rate = *sample_rate;
-        self.open_encoder()?;
+        let same_shape = *channels == self.channels && *sample_rate == self.sample_rate;
+        if self.encoder.is_none() || !same_shape {
+            // a stream that has started cannot change its shape, its timestamps count samples
+            if self.samples_in > 0 || !self.pending.is_empty() {
+                return Err(G2gError::CapsMismatch);
+            }
+            self.channels = *channels;
+            self.sample_rate = *sample_rate;
+            self.open_encoder()?;
+        }
         self.configured = true;
         Ok(ConfigureOutcome::Accepted)
     }
@@ -396,24 +403,7 @@ impl AsyncElement for FfmpegAacEnc {
                     let packets = self.flush()?;
                     self.emit(packets, out).await?;
                 }
-                // A mid-stream PCM caps change would need a re-open; reject the
-                // unsupported case, ignore an identical re-announce.
-                PipelinePacket::CapsChanged(c) => {
-                    if let Caps::Audio {
-                        format,
-                        channels,
-                        sample_rate,
-                        ..
-                    } = &c
-                    {
-                        if *channels != self.channels
-                            || *sample_rate != self.sample_rate
-                            || !matches!(format, AudioFormat::PcmS16Le | AudioFormat::PcmF32Le)
-                        {
-                            return Err(G2gError::CapsMismatch);
-                        }
-                    }
-                }
+                PipelinePacket::CapsChanged(_) => {}
                 PipelinePacket::Flush => {
                     self.pending.clear();
                     // an encoder drained at Eos refuses frames

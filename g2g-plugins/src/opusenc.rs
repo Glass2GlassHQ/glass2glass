@@ -32,7 +32,7 @@ use alloc::vec::Vec;
 use g2g_core::{
     AsyncElement, AudioFormat, Caps, CapsConstraint, CapsSet, ConfigureOutcome, ElementMetadata,
     G2gError, OutputSink, PadTemplate, PadTemplates, PipelinePacket, PropError, PropKind,
-    PropValue, PropertySpec,
+    PropValue, PropertySpec, ANY_CHANNELS,
 };
 
 use core::ffi::c_int;
@@ -562,6 +562,28 @@ impl OpusEnc {
         layout_matches.then_some((*format == AudioFormat::PcmF32Le, mapping))
     }
 
+    // decoders find the channel count in the stream, after negotiation
+    fn negotiated_output(input: &Caps) -> Option<Caps> {
+        let (channels, channel_layout) = match input {
+            Caps::Audio {
+                format: AudioFormat::PcmS16Le | AudioFormat::PcmF32Le,
+                channels: ANY_CHANNELS,
+                sample_rate: OPUS_RATE_HZ,
+                channel_layout,
+            } => (ANY_CHANNELS, *channel_layout),
+            _ => {
+                let (_, mapping) = Self::pcm_shape(input)?;
+                (mapping.channels(), mapping.layout)
+            }
+        };
+        Some(Caps::Audio {
+            format: AudioFormat::Opus,
+            channels,
+            sample_rate: OPUS_RATE_HZ,
+            channel_layout,
+        })
+    }
+
     fn output_caps(&self) -> Caps {
         Caps::Audio {
             format: AudioFormat::Opus,
@@ -703,7 +725,7 @@ impl AsyncElement for OpusEnc {
     }
 
     fn intercept_caps(&self, upstream_caps: &Caps) -> Result<Caps, G2gError> {
-        Self::pcm_shape(upstream_caps)
+        Self::negotiated_output(upstream_caps)
             .map(|_| upstream_caps.clone())
             .ok_or(G2gError::CapsMismatch)
     }
@@ -713,14 +735,8 @@ impl AsyncElement for OpusEnc {
     }
 
     fn caps_constraint_as_transform(&self) -> CapsConstraint<'_> {
-        CapsConstraint::DerivedOutput(Box::new(|input: &Caps| match Self::pcm_shape(input) {
-            Some((_, mapping)) => CapsSet::one(Caps::Audio {
-                format: AudioFormat::Opus,
-                channels: mapping.channels(),
-                sample_rate: OPUS_RATE_HZ,
-                channel_layout: mapping.layout,
-            }),
-            None => CapsSet::from_alternatives(Vec::new()),
+        CapsConstraint::DerivedOutput(Box::new(|input: &Caps| {
+            CapsSet::from_alternatives(Self::negotiated_output(input).into_iter().collect())
         }))
     }
 

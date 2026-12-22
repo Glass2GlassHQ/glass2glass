@@ -498,9 +498,11 @@ unless it says otherwise.
 - **Segments:** `vtdecode` orders the pictures it holds by timestamp alone, so at
   a segment that goes back in time the newer pictures leave first. Order them
   the way `HeldPictures` does.
-- **Encoding profiles:** `opusenc` and `ffmpegaacenc` refuse a decoder's caps
-  while the channel count is unknown, so `uritranscodebin` and `encodebin` need
-  `channels=` on an Opus or AAC part after a decoder.
+- **Encoding profiles:** a mono stream whose channel count only the decoder finds
+  (AAC in MPEG-TS) is encoded in stereo by `encodebin` and by `audioconvert !
+  audioresample ! opusenc`: `audioconvert` keeps the stereo placeholder it was
+  negotiated with, because the caps `opusenc` accepts are not known behind its
+  derived output.
 - **Flow / bins:** encoder presets (a named quality / speed set an encoding profile's
   stream part selects, which needs a `preset` property on the encoders first),
   `switchbin`, `insertbin`, `msesrc`.
