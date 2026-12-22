@@ -432,18 +432,15 @@ pub use crate::h264parse::{
     H264ParameterSets, H264Pps, H264SliceHeader, H264Sps,
 };
 use crate::h264parse::{h264_parameter_sets_in, H264_MACROBLOCK_SIZE, MALFORMED_SPS};
-use crate::h265dpb::{
-    long_term_entry_poc, split_h265_pictures, H265Picture, H265RefPic, H265SessionShape,
-};
+use crate::h265dpb::{split_h265_pictures, H265PictureSlots, H265References, H265SessionShape};
 pub use crate::h265parametersets::{
     extract_h265_parameter_sets, parse_h265_pps, parse_h265_slice_header, parse_h265_sps,
     parse_h265_vps, H265ParameterSets, H265Pps, H265ProfileTierLevel, H265SliceHeader, H265Sps,
     H265Vps,
 };
 use crate::h265parametersets::{
-    h265_is_rasl, h265_is_slice, h265_nal_layer_id, h265_poc_context,
-    h265_slice_pic_parameter_set_id, H265ParameterSetTable, H265_NAL_PPS, H265_NAL_VPS,
-    MALFORMED_H265_SLICE_HEADER, MISSING_H265_PARAMETER_SET,
+    h265_is_slice, h265_nal_layer_id, h265_slice_pic_parameter_set_id, H265ParameterSetTable,
+    H265_NAL_PPS, H265_NAL_VPS, MALFORMED_H265_SLICE_HEADER, MISSING_H265_PARAMETER_SET,
 };
 pub use crate::h265parse::{
     H265LtEntry, H265ScalingLists, H265ShortTermRps, H265_MAX_TILE_COLUMNS, H265_MAX_TILE_ROWS,
@@ -6802,15 +6799,13 @@ impl VulkanVideoDevice {
         Ok(H265DpbDecoder {
             core,
             profile,
-            refs: alloc::vec![None; num_slots],
+            references: H265References::new(num_slots),
             session_shape: ps.sps.session_shape(),
             refuses_one_ctb_wide_wavefront: self.caps.h265_one_ctb_wide_wavefront_decodes_wrong,
             parsed_sets: H265ParameterSetTable::of(ps),
             session_sets: H265ParameterSetTable::of(ps),
             replaced_parameters: None,
-            poc: crate::poc::H265PocState::default(),
             end_of_sequence_pending: false,
-            skip_rasl: false,
         })
     }
 
@@ -8745,8 +8740,7 @@ pub struct H265DpbDecoder {
     core: DpbCore,
     /// Kept alive: the DPB-image and bitstream-buffer profile lists point into it.
     profile: H265Profile,
-    /// Per-slot reference state: `Some` holds a reference picture, `None` is free.
-    refs: alloc::vec::Vec<Option<H265RefPic>>,
+    references: H265References,
     /// The SPS shape the session and DPB were built for.
     session_shape: H265SessionShape,
     refuses_one_ctb_wide_wavefront: bool,
@@ -8758,16 +8752,8 @@ pub struct H265DpbDecoder {
     // after `core`, so the decodes still using it finish before it is destroyed
     // boxed: the `ash::Device` inside would make the element's decoder enum lopsided
     replaced_parameters: Option<alloc::boxed::Box<ReplacedSessionParameters>>,
-    /// Picture-order-count derivation, carried across pictures in decoding order.
-    poc: crate::poc::H265PocState,
     // an end-of-sequence NAL unit ended the last access unit, before any next picture
     end_of_sequence_pending: bool,
-    /// Whether the RASL leading pictures associated with the most recent IRAP are
-    /// discarded (the IRAP's `NoRaslOutputFlag`). After a random-access tune-in
-    /// (a seek that reset us to a CRA), the CRA's RASL followers reference pre-CRA
-    /// pictures that are absent, so they cannot decode and are not output (H.265
-    /// 8.1.3): set true at such an IRAP, false at an IRAP in continuous decoding.
-    skip_rasl: bool,
 }
 
 impl core::fmt::Debug for H265DpbDecoder {
@@ -8804,11 +8790,8 @@ impl H265DpbDecoder {
     pub fn reset(&mut self) {
         // Discard any pipelined system-path decodes still in flight before reuse.
         self.core.abort_ring();
-        self.refs.fill(None);
-        self.poc = crate::poc::H265PocState::default();
+        self.references.reset();
         self.end_of_sequence_pending = false;
-        // The next IRAP sets this; a stray RASL before any IRAP is not skipped.
-        self.skip_rasl = false;
         self.core.first = true;
     }
 
@@ -8867,7 +8850,7 @@ impl H265DpbDecoder {
         let pictures = self.split_pictures(stream)?;
         let metas = pictures
             .iter()
-            .map(|picture| self.picture_meta(picture).0)
+            .map(|picture| self.references.picture_meta(picture).0)
             .collect();
         self.reset();
         Ok(metas)
@@ -9057,54 +9040,6 @@ impl H265DpbDecoder {
         Ok(())
     }
 
-    /// The order of `picture` and its [`PictureMeta`], advancing the POC state
-    /// (H.265 8.3.1).
-    fn picture_meta(
-        &mut self,
-        picture: &H265Picture<'_>,
-    ) -> (PictureMeta, crate::poc::H265PictureOrder) {
-        if picture.follows_end_of_sequence {
-            self.poc.end_of_sequence();
-        }
-        let hdr = &picture.header;
-        let order = self.poc.compute(
-            &h265_poc_context(&picture.sets.sps),
-            &crate::poc::H265SlicePoc {
-                first_slice_segment_in_pic_flag: hdr.first_slice_segment_in_pic_flag,
-                nal_unit_type: hdr.nal_unit_type,
-                slice_pic_parameter_set_id: hdr.slice_pic_parameter_set_id,
-                slice_type: hdr.slice_type,
-                slice_pic_order_cnt_lsb: hdr.slice_pic_order_cnt_lsb,
-                is_irap: hdr.is_irap,
-                is_idr: hdr.is_idr,
-                temporal_id: hdr.temporal_id,
-                no_output_of_prior_pics_flag: hdr.no_output_of_prior_pics_flag,
-                pic_output_flag: hdr.pic_output_flag,
-            },
-        );
-        let starts_sequence = hdr.is_irap && order.no_rasl_output_flag;
-        let meta = PictureMeta {
-            is_keyframe: starts_sequence,
-            is_random_access: hdr.is_irap,
-            frame_num: 0,
-            poc: order.pic_order_cnt,
-            pic_output_flag: hdr.pic_output_flag,
-            is_reference: true,
-            // a CRA starting a sequence infers NoOutputOfPriorPicsFlag 1 (C.5.2.2)
-            discards_prior_pictures: starts_sequence
-                && (hdr.no_output_of_prior_pics_flag || hdr.is_cra()),
-            dpb: None,
-        };
-        (meta, order)
-    }
-
-    /// The DPB slot holding the reference picture with this POC, if any.
-    fn slot_of_poc(&self, poc: i32) -> Option<usize> {
-        self.refs
-            .iter()
-            .position(|r| matches!(r, Some(rp) if rp.poc == poc))
-    }
-
     /// Decode one primary coded picture into a free DPB slot, applying the H.265
     /// reference-picture set (prune the DPB to the RPS, build the current
     /// reference slot lists), and return the slot holding it. `to_system == true`
@@ -9115,161 +9050,17 @@ impl H265DpbDecoder {
         picture: &H265Picture<'_>,
         to_system: bool,
     ) -> Result<Option<(usize, PictureMeta)>, VulkanVideoError> {
-        let hdr = &picture.header;
-        // Random-access tune-in: a RASL leading picture under an IRAP whose
-        // `NoRaslOutputFlag == 1` references pre-IRAP pictures that are absent, so
-        // it cannot decode and is not output. Skip it BEFORE the POC derivation so
-        // the discarded picture leaves no trace in the POC prediction state the
-        // trailing pictures derive against (`skip_rasl` was set by the associated
-        // IRAP).
-        if h265_is_rasl(hdr.nal_unit_type) && self.skip_rasl {
+        if self.references.skips(picture) {
             return Ok(None);
         }
         self.bind_parameter_sets(&picture.sets)?;
-        let (mut meta, order) = self.picture_meta(picture);
-        let poc = order.pic_order_cnt;
-        let no_rasl_output = order.no_rasl_output_flag;
-        // Associate this IRAP's RASL followers with its NoRaslOutputFlag: after a
-        // tune-in the flag is 1 (skip them); in continuous decoding it is 0 (keep,
-        // M577). Only IRAPs update it; a RASL only follows its own IRAP, so the
-        // association is stable until the next IRAP.
-        if hdr.is_irap {
-            self.skip_rasl = no_rasl_output;
-        }
-
-        // Apply the RPS to the DPB before decoding. An IRAP with NoRaslOutputFlag
-        // flushes it (closed-GOP / clean random access). Otherwise, including an
-        // open-GOP CRA mid-stream, keep only the pictures the current RPS lists
-        // (used or kept-for-future) and drop the rest (H.265 8.3.2): the CRA's RPS
-        // retains the pre-CRA pictures its RASL leading pictures reference.
-        // Resolve the slice's long-term entries against the DPB first (H.265
-        // 8.3.2): an entry with an MSB cycle identifies its picture by full POC;
-        // one without matches on POC lsb alone. A resolved slot is (re)marked
-        // long-term, so the driver's reference info (and its MV scaling) mirrors
-        // the slice's classification; the marking is re-derived per picture.
-        let max_lsb = 1i32 << (u32::from(picture.sets.sps.log2_max_pic_order_cnt_lsb_minus4) + 4);
-        for r in self.refs.iter_mut().flatten() {
-            r.is_long_term = false;
-        }
-        let mut lt_resolved: alloc::vec::Vec<(Option<usize>, bool)> = alloc::vec::Vec::new();
-        for e in &hdr.lt {
-            let slot = if e.has_msb_cycle {
-                long_term_entry_poc(poc, e, max_lsb, hdr.slice_pic_order_cnt_lsb)
-                    .and_then(|full| self.slot_of_poc(full))
-            } else {
-                self.refs.iter().position(
-                    |r| matches!(r, Some(rp) if rp.poc & (max_lsb - 1) == e.poc_lsb as i32),
-                )
-            };
-            if let Some(rp) = slot.and_then(|s| self.refs[s].as_mut()) {
-                rp.is_long_term = true;
-            }
-            lt_resolved.push((slot, e.used_by_curr));
-        }
-
-        if hdr.is_irap && no_rasl_output {
-            self.refs.fill(None);
-        } else {
-            let mut keep: alloc::vec::Vec<i32> = alloc::vec::Vec::new();
-            for i in 0..hdr.st_rps.num_negative_pics as usize {
-                keep.push(poc + hdr.st_rps.delta_poc_s0[i]);
-            }
-            for i in 0..hdr.st_rps.num_positive_pics as usize {
-                keep.push(poc + hdr.st_rps.delta_poc_s1[i]);
-            }
-            // Long-term-listed pictures are kept too (used-by-current or not).
-            for s in lt_resolved.iter().filter_map(|(slot, _)| *slot) {
-                if let Some(rp) = self.refs[s] {
-                    keep.push(rp.poc);
-                }
-            }
-            for r in &mut self.refs {
-                if let Some(rp) = r {
-                    if !keep.contains(&rp.poc) {
-                        *r = None;
-                    }
-                }
-            }
-        }
-
-        // The current reference slot lists (indices into the DPB), one entry per
-        // used-by-current RPS entry. H.265 8.3.2 leaves a missing picture at its
-        // index as "no reference picture" (0xff), so the slices' reference indices
-        // still name the right entries after it.
-        let slot_list = |slots: alloc::vec::Vec<Option<usize>>| {
-            let mut list = [0xffu8; 8];
-            for (entry, slot) in list.iter_mut().zip(slots) {
-                if let Some(slot) = slot {
-                    *entry = slot as u8;
-                }
-            }
-            list
-        };
-        let st_used_slots = |count: u8, used: &[bool], delta_poc: &[i32]| {
-            (0..usize::from(count))
-                .filter(|&i| used[i])
-                .map(|i| self.slot_of_poc(poc + delta_poc[i]))
-                .collect::<alloc::vec::Vec<_>>()
-        };
-        let (before, after, lt) = if hdr.is_irap {
-            ([0xffu8; 8], [0xffu8; 8], [0xffu8; 8])
-        } else {
-            (
-                slot_list(st_used_slots(
-                    hdr.st_rps.num_negative_pics,
-                    &hdr.st_rps.used_s0,
-                    &hdr.st_rps.delta_poc_s0,
-                )),
-                slot_list(st_used_slots(
-                    hdr.st_rps.num_positive_pics,
-                    &hdr.st_rps.used_s1,
-                    &hdr.st_rps.delta_poc_s1,
-                )),
-                slot_list(
-                    lt_resolved
-                        .iter()
-                        .filter(|(_, used)| *used)
-                        .map(|(slot, _)| *slot)
-                        .collect(),
-                ),
-            )
-        };
-
-        // Active references = every slot holding a picture after the prune.
-        let active: alloc::vec::Vec<(usize, H265RefPic)> = self
-            .refs
-            .iter()
-            .enumerate()
-            .filter_map(|(i, r)| r.map(|rp| (i, rp)))
-            .collect();
-        let target = self
-            .refs
-            .iter()
-            .position(|r| r.is_none())
+        let slots = self
+            .references
+            .begin_picture(picture)
             .ok_or(VulkanVideoError::UnsupportedStream)?;
-
-        self.submit_decode(
-            picture, poc, target, &active, &before, &after, &lt, to_system,
-        )?;
-
-        // every decoded picture is a short-term reference until a later RPS drops
-        // it (8.3.2): a sub-layer non-reference picture still serves higher sub-layers
-        self.refs[target] = Some(H265RefPic {
-            poc,
-            is_long_term: false,
-        });
-        let mut reference_pocs = [0; MAX_DPB_SLOTS];
-        let mut reference_count = 0;
-        for (slot, reference) in reference_pocs.iter_mut().zip(self.refs.iter().flatten()) {
-            *slot = reference.poc;
-            reference_count += 1;
-        }
-        meta.dpb = Some(H265DpbOccupancy {
-            reference_pocs,
-            reference_count,
-            capacity: picture.sets.sps.max_dec_pic_buffering(),
-        });
-        Ok(Some((target, meta)))
+        self.submit_decode(picture, &slots, to_system)?;
+        let meta = self.references.end_picture(picture, &slots);
+        Ok(Some((slots.target, meta)))
     }
 
     /// Decode one picture, GPU-resident, into an RGBA `wgpu::Texture` via the
@@ -9295,18 +9086,15 @@ impl H265DpbDecoder {
     /// Record + submit the decode of one picture into `self.slots[target]`. Same
     /// command structure as [`H264DpbDecoder::submit_decode`], with H.265 `Std*`
     /// picture / reference info and the reference-picture-set slot lists.
-    #[allow(clippy::too_many_arguments)]
     fn submit_decode(
         &mut self,
         picture: &H265Picture<'_>,
-        poc: i32,
-        target: usize,
-        active: &[(usize, H265RefPic)],
-        ref_before: &[u8; 8],
-        ref_after: &[u8; 8],
-        ref_lt: &[u8; 8],
+        decode_slots: &H265PictureSlots,
         to_system: bool,
     ) -> Result<(), VulkanVideoError> {
+        let poc = decode_slots.pic_order_cnt;
+        let target = decode_slots.target;
+        let active = &decode_slots.references;
         let hdr = &picture.header;
         let slices = &picture.slices;
         let (w, h) = self.core.coded_extent;
@@ -9341,9 +9129,9 @@ impl H265DpbDecoder {
             PicOrderCntVal: poc,
             NumBitsForSTRefPicSetInSlice: hdr.num_bits_for_st_rps,
             reserved: 0,
-            RefPicSetStCurrBefore: *ref_before,
-            RefPicSetStCurrAfter: *ref_after,
-            RefPicSetLtCurr: *ref_lt,
+            RefPicSetStCurrBefore: decode_slots.short_term_before,
+            RefPicSetStCurrAfter: decode_slots.short_term_after,
+            RefPicSetLtCurr: decode_slots.long_term,
         };
         let mut h265_pic = vk::VideoDecodeH265PictureInfoKHR::default()
             .std_picture_info(&std_pic)

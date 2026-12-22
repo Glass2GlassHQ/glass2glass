@@ -753,6 +753,18 @@ pub fn parse_h265_slice_header(
     })
 }
 
+/// One primary coded picture of an H.265 stream: its first slice segment
+/// header, its slice NALs (borrowing the input stream), and the parameter sets
+/// it was coded with.
+#[derive(Debug)]
+pub struct H265Picture<'s> {
+    pub(crate) header: H265SliceHeader,
+    pub(crate) slices: alloc::vec::Vec<&'s [u8]>,
+    pub(crate) sets: H265ParameterSets,
+    // an end-of-sequence NAL unit sits between this picture and the one before
+    pub(crate) follows_end_of_sequence: bool,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

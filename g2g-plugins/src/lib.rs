@@ -257,11 +257,6 @@ pub mod gopreverse;
     all(target_os = "linux", feature = "v4l2")
 ))]
 mod h264dpb;
-#[cfg(any(
-    all(target_os = "windows", feature = "d3d12-decode"),
-    all(target_os = "linux", feature = "v4l2")
-))]
-pub mod h264hardwaredec;
 pub mod h264parse;
 #[cfg(any(
     all(
@@ -280,12 +275,17 @@ mod h265greytile;
     ),
     all(target_os = "windows", feature = "d3d12-decode")
 ))]
-mod h265parametersets;
+pub mod h265parametersets;
 pub mod h265parse;
 #[cfg(feature = "std")]
 mod h265tilejoin;
 pub mod h265tilesplit;
 pub mod h266parse;
+#[cfg(any(
+    all(target_os = "windows", feature = "d3d12-decode"),
+    all(target_os = "linux", feature = "v4l2")
+))]
+pub mod h264hardwaredec;
 pub mod identity;
 pub mod imagefreeze;
 pub mod inputselector;
