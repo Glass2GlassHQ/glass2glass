@@ -7275,8 +7275,8 @@ pub(crate) async fn muxer_arm_pts<E: MultiInputElement>(
         input_count += admitted;
         for _ in 0..admitted {
             agg.add_input();
-            quiet_until_ns.push(0);
         }
+        quiet_until_ns.resize(input_count, 0);
         // Release every frame now safe to emit, in global PTS order: the
         // aggregator yields the earliest only once every still-contributing input
         // has a head or a `Gap` past it, so no later input can still deliver
