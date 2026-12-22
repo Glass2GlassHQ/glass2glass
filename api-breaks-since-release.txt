@@ -21,6 +21,7 @@ constructible_struct_adds_field: field NamedTensor.row_nodes
 constructible_struct_adds_field: field PrimaryStream.encrypted
 constructible_struct_adds_field: field PrimaryStream.has_tile_grid
 constructible_struct_adds_field: field StageVisit.age_ns
+constructible_struct_adds_field: field UriFanout.other_sources
 derive_trait_impl_removed: type NamedTensor no longer derives PartialEq
 derive_trait_impl_removed: type TensorMeta no longer derives PartialEq
 enum_discriminants_undefined_variant_fields: enum RawVideoFormat
