@@ -106,7 +106,8 @@ run, so a `DemuxCapsSelectHook` gets each branch's first element's sink-pad caps
 static form of gst linking a dynamic pad by caps. A first element that takes any
 caps, like `filesink`, leaves the choice to the pad name: `d.audio_1` of a
 `tsdemux` carries the second audio stream the PMT lists, and a `flvdemux` pad its
-track. The port negotiates as H.264 or AAC, and announces the stream's codec with a
+track. `d.audio_1` of a `qtdemux` is the second audio track of the `moov`, and the
+run fails when its codec is not one the consumer takes. The port negotiates as H.264 or AAC, and announces the stream's codec with a
 `CapsChanged` ahead of its first unit. One branch from a pad that
 names a kind (`d.audio_0`) is built the same way, so the pad name picks the
 stream even when the consumer, like `queue`, accepts any caps.

@@ -3150,6 +3150,19 @@ pub fn mp4_demux_select(
         .flatten()
 }
 
+#[cfg(feature = "std")]
+pub fn mp4_demux_caps_select(
+    name: &str,
+    wanted: &[Option<g2g_core::CapsSet>],
+    pads: &[PadRequest],
+) -> Option<Box<dyn DynMultiOutputElement>> {
+    if name != "qtdemux" {
+        return None;
+    }
+    let demux = crate::mp4demuxn::Mp4DemuxN::for_pads(wanted, pads)?;
+    Some(Box::new(demux))
+}
+
 /// `decodebin` fan-out over an MP4 file: the demuxer + per-port caps.
 #[cfg(feature = "std")]
 pub fn mp4_decodebin_select(

@@ -24,9 +24,10 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use g2g_core::caps::ALL_RAW_VIDEO_FORMATS;
+use g2g_core::runtime::PadKind;
 use g2g_core::{
     AudioFormat, ByteStreamEncoding, Caps, CapsSet, LosslessCompression, PadTemplate, PadTemplates,
-    ProResVariant, PropKind, PropertySpec, RawVideoFormat, VideoCodec,
+    ProResVariant, PropKind, PropertySpec, RawVideoFormat, StreamType, VideoCodec,
 };
 
 use crate::avidemux::{is_pcm, pcm_alternatives};
@@ -176,28 +177,44 @@ const AUDIO_STREAM_NAMES: &[(&str, AudioFormat)] = &[
     ("vorbis", AudioFormat::Vorbis),
 ];
 
-pub(crate) fn stream_for_consumer(accepted: &CapsSet) -> Option<String> {
-    let named = VIDEO_STREAM_NAMES
+// each codec the demuxer names, with the caps it negotiates
+fn named_streams() -> impl Iterator<Item = (StreamSelect, Caps)> {
+    let video = VIDEO_STREAM_NAMES
         .iter()
-        .map(|(_, codec)| StreamSelect::VideoNamed(*codec))
-        .chain(
-            AUDIO_STREAM_NAMES
-                .iter()
-                .map(|(_, format)| StreamSelect::Audio(*format)),
-        );
+        .map(|(_, codec)| StreamSelect::VideoNamed(*codec));
+    let audio = AUDIO_STREAM_NAMES
+        .iter()
+        .map(|(_, format)| StreamSelect::Audio(*format));
+    video.chain(audio).flat_map(|select| {
+        select
+            .nego_caps()
+            .alternatives()
+            .iter()
+            .map(|caps| (select, caps.clone()))
+            .collect::<Vec<_>>()
+    })
+}
+
+pub(crate) fn stream_for_consumer(accepted: &CapsSet) -> Option<String> {
     crate::demuxstream::stream_for_consumer(
         &StreamSelect::Video.nego_caps(),
-        named.flat_map(|select| {
-            select
-                .nego_caps()
-                .alternatives()
-                .iter()
-                .map(|caps| (select, caps.clone()))
-                .collect::<Vec<_>>()
-        }),
+        named_streams(),
         accepted,
     )
     .map(StreamSelect::name)
+}
+
+pub(crate) fn stream_carrying(accepted: &CapsSet, pad: PadKind) -> Option<StreamSelect> {
+    crate::demuxstream::stream_for_pad(named_streams(), Some(accepted), pad)
+}
+
+pub(crate) fn caps_of_kind(kind: StreamType) -> CapsSet {
+    CapsSet::from_alternatives(
+        named_streams()
+            .map(|(_, caps)| caps)
+            .filter(|caps| StreamType::of(caps) == kind)
+            .collect(),
+    )
 }
 
 fn compression_stream_prefix(compression: LosslessCompression) -> &'static str {

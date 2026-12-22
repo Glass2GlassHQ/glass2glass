@@ -60,7 +60,7 @@ async fn played(
 // a file's streams are probed before the run, a network stream's are known only during it
 #[tokio::test]
 async fn an_unprobed_demuxer_carries_the_streams_a_probed_one_does() {
-    use ByteStreamEncoding::{Flv, MpegTs};
+    use ByteStreamEncoding::{Flv, Mp4, MpegTs};
     use PadKind::{Audio, Video};
     let registry = default_registry();
     for (demuxer, encoding, name, pads) in [
@@ -77,6 +77,13 @@ async fn an_unprobed_demuxer_carries_the_streams_a_probed_one_does() {
             "multitrack_h264_aac.ts",
             vec![(Audio, 1), (Video, 1), (Audio, 0)],
         ),
+        (
+            "qtdemux",
+            Mp4,
+            "multitrack_h264_aac.mp4",
+            vec![(Audio, 1), (Video, 1), (Audio, 0)],
+        ),
+        ("qtdemux", Mp4, "av1_321x181_24fps.mp4", vec![(Video, 0)]),
         ("flvdemux", Flv, "flv_hvc1_128x96.flv", vec![(Video, 0)]),
         (
             "flvdemux",

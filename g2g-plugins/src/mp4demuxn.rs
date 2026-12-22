@@ -37,7 +37,7 @@ use alloc::vec::Vec;
 
 use g2g_core::frame::Frame;
 use g2g_core::log::Target;
-use g2g_core::runtime::{ElementSeekRoute, SeekController, StreamSelectController};
+use g2g_core::runtime::{ElementSeekRoute, PadRequest, SeekController, StreamSelectController};
 use g2g_core::{
     g2g_error, AudioFormat, BusHandle, BusMessage, ByteStreamEncoding, Caps, CapsConstraint,
     CapsSet, ConfigureOutcome, Dim, ElementMetadata, FrameTiming, G2gError, LatencyReport,
@@ -87,6 +87,12 @@ enum PortTrack {
     Matching {
         stream: StreamSelect,
         track_id: Option<u32>,
+    },
+    // a pad named `video_1` or `audio_0`, `stream` when its consumer takes one codec
+    NthOfKind {
+        kind: StreamType,
+        index: usize,
+        stream: Option<StreamSelect>,
     },
 }
 
@@ -635,6 +641,32 @@ impl Mp4DemuxN {
         self
     }
 
+    // a port for each pad of a file no hook read ahead, `None` for a pad and consumer that pick no stream
+    pub(crate) fn for_pads(wanted: &[Option<CapsSet>], pads: &[PadRequest]) -> Option<Self> {
+        let port = |(accepted, pad): (&Option<CapsSet>, &PadRequest)| {
+            let stream = match accepted {
+                Some(accepted) => Some(crate::mp4demux::stream_carrying(accepted, pad.kind)?),
+                None => None,
+            };
+            Some(match crate::demuxstream::named_stream_type(pad.kind) {
+                Some(kind) => PortTrack::NthOfKind {
+                    kind,
+                    index: pad.index,
+                    stream,
+                },
+                None => PortTrack::Matching {
+                    stream: stream?,
+                    track_id: None,
+                },
+            })
+        };
+        let ports = wanted.iter().zip(pads).map(port).collect::<Option<_>>()?;
+        Some(Self::with_ports(
+            ports,
+            &[ByteStreamEncoding::IsoBmff, ByteStreamEncoding::Mp4],
+        ))
+    }
+
     // one port emitting the first track `stream` matches
     pub(crate) fn whole_file(stream: StreamSelect) -> Self {
         Self::with_ports(
@@ -655,7 +687,7 @@ impl Mp4DemuxN {
             .iter()
             .map(|port| match port {
                 PortTrack::Track(track) => Some(track.track_id),
-                PortTrack::Matching { .. } => None,
+                PortTrack::Matching { .. } | PortTrack::NthOfKind { .. } => None,
             })
             .collect();
         let announced = alloc::vec![false; ports.len()];
@@ -851,7 +883,14 @@ impl Mp4DemuxN {
     fn port_caps(&self, port: usize) -> CapsSet {
         match &self.ports[port] {
             PortTrack::Track(track) => CapsSet::one(track.caps.clone()),
-            PortTrack::Matching { stream, .. } => stream.nego_caps(),
+            PortTrack::Matching { stream, .. }
+            | PortTrack::NthOfKind {
+                stream: Some(stream),
+                ..
+            } => stream.nego_caps(),
+            PortTrack::NthOfKind {
+                stream: None, kind, ..
+            } => crate::mp4demux::caps_of_kind(*kind),
         }
     }
 
@@ -866,14 +905,24 @@ impl Mp4DemuxN {
 
     fn resolve_ports(&mut self, tracks: &[TrackHeader]) -> Result<(), G2gError> {
         for (port, port_track) in self.ports.iter().enumerate() {
-            let PortTrack::Matching { stream, track_id } = port_track else {
-                continue;
-            };
-            let track = tracks
-                .iter()
-                .filter(|track| track_id.is_none_or(|id| track.track_id == id))
-                .find(|track| stream.matches(&track.kind))
-                .ok_or(G2gError::CapsMismatch)?;
+            let track = match port_track {
+                PortTrack::Track(_) => continue,
+                PortTrack::Matching { stream, track_id } => tracks
+                    .iter()
+                    .filter(|track| track_id.is_none_or(|id| track.track_id == id))
+                    .find(|track| stream.matches(&track.kind)),
+                PortTrack::NthOfKind {
+                    kind,
+                    index,
+                    stream,
+                } => tracks
+                    .iter()
+                    .filter(|track| track.tile_base.is_none())
+                    .filter(|track| StreamType::of(&nego_caps(&track.kind).0) == *kind)
+                    .nth(*index)
+                    .filter(|track| stream.is_none_or(|stream| stream.matches(&track.kind))),
+            }
+            .ok_or(G2gError::CapsMismatch)?;
             self.port_track_ids[port] = Some(track.track_id);
         }
         Ok(())

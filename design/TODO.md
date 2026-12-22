@@ -275,8 +275,6 @@ libraries installed.
   ahead of its Segment's start and be dropped: keep the input timestamp.
 - `hlssrc ! decodebin` and `hlssrc ! tsdemux ! decodebin` on a playlist without video
   decode nothing: `ManifestSource` lists the streams of an MPD only.
-- `dashsrc ! qtdemux name=d d.audio_0 ! ...`: pads named by kind, as `tsdemux` and
-  `flvdemux` have them behind a network source.
 - `playbin` on an fMP4 HLS playlist with separate audio: play the audio beside
   `#closed-captions=`, and overlay a `SUBTITLES` rendition.
 - Properties that can change while a source runs (`SourceLoop::running_properties`)
