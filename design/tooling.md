@@ -387,6 +387,18 @@ movie and track tags for audio-only files as well as video files. Native FLAC
 and MP3 use their elementary parsers for caps and tags. If MP3 has no leading
 ID3 tags, discovery checks the last 128 bytes for ID3v1.
 
+`g2g-discover --boxes` prints the ISOBMFF box tree of an MP4, CMAF segment or
+QuickTime file (`mp4dump::box_tree`), the analog of `MP4Box -diso`. Each line has
+the box type, its absolute file offset and its size, plus the decoded fields of
+the boxes used to debug packaging: `ftyp`/`styp`, `mvhd`/`tkhd`/`mdhd`/`hdlr`,
+`stsd` with its sample entries and `avcC`/`hvcC`/`av1C`/`esds`, the protection
+boxes (`frma`, `schm`, `tenc`, `pssh`, `senc`, `saiz`, `saio`, `sbgp`, `sgpd`),
+the fragment boxes (`mfhd`, `tfhd`, `tfdt`, `trun`), and `sidx`, `emsg` and `prft`.
+Other boxes print type, offset and size only. The walk reuses `mp4box::box_spans`
+and the demuxers' field readers. Nesting stops at 32 levels, a box that fails
+to decode is marked `malformed`, and a box cut short by the end of its parent or
+the file is reported as truncated with its declared size.
+
 It feeds two consumers. The visual pipeline builder (`tools/builder/`) is a React
 Flow app (Vite plus pnpm) that loads a `registry.json` snapshot, offers a typed
 drag-drop canvas with pan and zoom and either-direction linking, and imports and

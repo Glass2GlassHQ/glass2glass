@@ -163,7 +163,8 @@ parse error: unknown element: theoraenc
 - **`g2g-discover clip.mkv`** is `gst-discoverer-1.0`: container, each stream's
   codec and shape, duration, and metadata, read from the demuxer's stream
   collection without decoding. `--json` for tooling. Local files only, any
-  other URI scheme is refused.
+  other URI scheme is refused. `--boxes` prints an MP4 file's box tree with
+  each box's offset and size, like `MP4Box -diso`.
 - **`g2g-device-monitor`** is `gst-device-monitor-1.0`: cameras, audio
   devices, PipeWire nodes, and `Compute/GPU` devices, each with probed caps and
   the launch fragment that opens it. Filter by class

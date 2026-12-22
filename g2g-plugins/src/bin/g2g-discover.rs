@@ -11,6 +11,7 @@
 //! ```text
 //! g2g-discover <path-or-uri>          # human-readable report
 //! g2g-discover <path-or-uri> --json   # the same as JSON
+//! g2g-discover <file.mp4> --boxes     # the ISOBMFF box tree, like `MP4Box -diso`
 //! g2g-discover --plugin <path> ...    # load a plugin first
 //! g2g-discover --trusted-key <path>   # only load plugins signed by this key
 //! ```
@@ -27,7 +28,9 @@
 
 use std::process;
 
+use g2g_plugins::cli_stdout::write_stdout;
 use g2g_plugins::discover::{discover, to_text, Discovery};
+use g2g_plugins::mp4dump::box_tree;
 use g2g_plugins::registry::default_registry;
 
 /// The plugin arguments, split out of the command line so what is left is the
@@ -151,24 +154,36 @@ fn print_json(_info: &Discovery) {
     process::exit(1);
 }
 
+const USAGE: &str = "usage: g2g-discover <path-or-uri> [--json | --boxes]";
+
 fn main() {
     let (plugin_args, rest) = split_plugin_args(std::env::args().skip(1).collect());
     let mut json = false;
+    let mut boxes = false;
     let mut uri = None;
     for arg in rest {
         match arg.as_str() {
             "--json" => json = true,
+            "--boxes" => boxes = true,
             "--help" | "-h" => {
-                println!("usage: g2g-discover <path-or-uri> [--json]");
+                println!("{USAGE}");
                 return;
             }
             _ => uri = Some(arg),
         }
     }
     let Some(uri) = uri else {
-        eprintln!("usage: g2g-discover <path-or-uri> [--json]");
+        eprintln!("{USAGE}");
         process::exit(2);
     };
+    if boxes {
+        let file = std::fs::read(&uri).unwrap_or_else(|err| {
+            eprintln!("g2g-discover: {uri}: {err}");
+            process::exit(1)
+        });
+        write_stdout(format_args!("{}", box_tree(&file)));
+        return;
+    }
 
     let mut reg = default_registry();
     load_plugins(&mut reg, &plugin_args);

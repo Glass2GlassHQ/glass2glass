@@ -201,10 +201,10 @@ pub(crate) fn parse_header(data: &[u8]) -> Result<Header, G2gError> {
 }
 
 #[derive(Debug)]
-struct TrackHeaderBox {
-    track_id: u32,
-    width: u32,
-    height: u32,
+pub(crate) struct TrackHeaderBox {
+    pub(crate) track_id: u32,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
     orientation: Option<Orientation>,
 }
 
@@ -212,7 +212,7 @@ struct TrackHeaderBox {
 const VERSION_1_TIME_WIDENING: usize = 8;
 const VERSION_1_DURATION_WIDENING: usize = 4;
 
-fn read_tkhd(tkhd: &[u8]) -> Result<TrackHeaderBox, G2gError> {
+pub(crate) fn read_tkhd(tkhd: &[u8]) -> Result<TrackHeaderBox, G2gError> {
     const MATRIX_ENTRY_LEN: usize = 4;
     let (track_id_at, matrix_at) = match tkhd.first() {
         Some(0) => (12, 40),
@@ -237,8 +237,8 @@ fn read_tkhd(tkhd: &[u8]) -> Result<TrackHeaderBox, G2gError> {
 
 #[derive(Debug)]
 pub(crate) struct MediaHeaderBox {
-    timescale: u32,
-    duration: u64,
+    pub(crate) timescale: u32,
+    pub(crate) duration: u64,
     pub(crate) language: Option<String>,
 }
 
@@ -1065,7 +1065,7 @@ fn edit_list(trak: &[u8]) -> Vec<Edit> {
 }
 
 // visual sample entry: the fixed fields before its child boxes
-const VISUAL_SAMPLE_ENTRY_CHILDREN_AT: usize = 78;
+pub(crate) const VISUAL_SAMPLE_ENTRY_CHILDREN_AT: usize = 78;
 
 // the first sample entry's `clap` against the entry's own size, None for no box or one that cuts nothing
 // pasp holds hSpacing then vSpacing, a pixel's relative width and height
@@ -1369,7 +1369,7 @@ fn uncv_track(fourcc: &[u8; 4], entry: &[u8]) -> Result<Option<TrackKind>, G2gEr
     raw_video_track(frames.format, storage, frames.compression, entry).map(Some)
 }
 
-fn entry_dimensions(entry: &[u8]) -> Result<(u32, u32), G2gError> {
+pub(crate) fn entry_dimensions(entry: &[u8]) -> Result<(u32, u32), G2gError> {
     let dimension = |at: usize| -> Result<u32, G2gError> {
         let bytes = entry.get(at..at + 2).ok_or(G2gError::CapsMismatch)?;
         match u16::from_be_bytes([bytes[0], bytes[1]]) {
@@ -3566,7 +3566,7 @@ fn decode_utf16(bytes: &[u8], big_endian: bool) -> Option<String> {
 }
 
 /// The `trak` box (payload) in `moov` whose `tkhd` carries `track_id`, or `None`.
-fn find_trak_by_id(moov: &[u8], track_id: u32) -> Option<&[u8]> {
+pub(crate) fn find_trak_by_id(moov: &[u8], track_id: u32) -> Option<&[u8]> {
     boxes(moov)
         .filter(|(k, _)| *k == b"trak")
         .map(|(_, t)| t)
@@ -3603,11 +3603,14 @@ impl SampleDefaults {
 
 // `None` when the traf carries no tfdt
 pub(crate) fn tfdt_base_decode_time(traf: &[u8]) -> Result<Option<u64>, G2gError> {
-    match find_box(traf, b"tfdt").map(|tfdt| (tfdt.first(), tfdt)) {
-        Some((Some(1), tfdt)) => Ok(Some(be64(tfdt, 4)?)),
-        Some((Some(0), tfdt)) => Ok(Some(u64::from(be32(tfdt, 4)?))),
-        Some(_) => Err(G2gError::CapsMismatch),
-        None => Ok(None),
+    find_box(traf, b"tfdt").map(read_tfdt).transpose()
+}
+
+pub(crate) fn read_tfdt(tfdt: &[u8]) -> Result<u64, G2gError> {
+    match tfdt.first() {
+        Some(1) => be64(tfdt, 4),
+        Some(0) => Ok(u64::from(be32(tfdt, 4)?)),
+        _ => Err(G2gError::CapsMismatch),
     }
 }
 
@@ -3668,7 +3671,7 @@ fn sample_flags_sync(flags: u32) -> bool {
 /// states no flags at all (neither the first-sample override nor per-sample
 /// flags) is taken to open at one, which is what a fragment without sample
 /// dependency information implies.
-fn trun_data_offset(trun: &[u8]) -> Result<Option<i32>, G2gError> {
+pub(crate) fn trun_data_offset(trun: &[u8]) -> Result<Option<i32>, G2gError> {
     let flags = be32(trun, 0)? & 0x00FF_FFFF;
     if flags & 0x001 == 0 {
         return Ok(None);

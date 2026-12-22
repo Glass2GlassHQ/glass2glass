@@ -277,12 +277,29 @@ pub(crate) fn boxes(data: &[u8]) -> impl Iterator<Item = (&[u8; 4], &[u8])> {
 /// [`boxes`] plus each box's start offset in `data`, for the box whose contents
 /// are addressed by offsets relative to its own header (`saio` inside a `moof`).
 pub(crate) fn boxes_at(data: &[u8]) -> impl Iterator<Item = (&[u8; 4], &[u8], usize)> {
+    box_spans(data).map(|span| (span.kind, span.payload, span.start))
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct BoxSpan<'a> {
+    pub(crate) kind: &'a [u8; 4],
+    pub(crate) payload: &'a [u8],
+    pub(crate) start: usize,
+    pub(crate) end: usize,
+}
+
+pub(crate) fn box_spans(data: &[u8]) -> impl Iterator<Item = BoxSpan<'_>> {
     let mut i = 0usize;
     core::iter::from_fn(move || {
         let (kind, payload, end) = box_at(data, i)?;
         let start = i;
         i = end;
-        Some((kind, payload, start))
+        Some(BoxSpan {
+            kind,
+            payload,
+            start,
+            end,
+        })
     })
 }
 

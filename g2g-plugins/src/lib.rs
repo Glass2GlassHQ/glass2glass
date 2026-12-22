@@ -1148,6 +1148,9 @@ pub mod mp4audiosink;
 pub mod mp4audiosrc;
 #[cfg(feature = "std")]
 mod mp4box;
+// the MP4 box and coded-unit dumps behind `g2g-discover`
+#[cfg(feature = "std")]
+pub mod mp4dump;
 // ISO/IEC 23001-17 uncompressed video sample entries for the MP4 muxer and demuxer
 #[cfg(feature = "std")]
 pub mod mp4demuxn;
