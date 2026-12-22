@@ -45,6 +45,7 @@ use crate::mp4box::{
 use crate::opusparse::{opus_head_from_dops, parse_opus_head};
 use crate::pcmclip::clip_pcm_to_segment;
 use crate::pcmendian::convert_wire_layout;
+use crate::tilegridassembler::GridTile;
 use crate::uncompressedvideo::{
     aligned_rows_are_tight, copy_raw_video_frame, quicktime_raw_video, RawVideoStorage,
 };
@@ -449,6 +450,8 @@ pub(crate) struct TrackHeader {
     /// fragment falls back to when its `tfhd` does not declare them.
     pub(crate) trex_defaults: SampleDefaults,
     pub(crate) clean_aperture: Option<CropRectangle>,
+    // the tile of a grid image item that the samples carry
+    pub(crate) grid_tile: Option<GridTile>,
     // ticks the edit list has moved by to follow its fragments' composition shift
     composition_shift: u64,
 }
@@ -469,16 +472,25 @@ pub(crate) struct EditGap {
 }
 
 #[cfg(feature = "metadata")]
-pub(crate) fn clean_aperture_meta(clean_aperture: Option<CropRectangle>) -> FrameMetaSet {
+pub(crate) fn track_frame_meta(
+    clean_aperture: Option<CropRectangle>,
+    grid_tile: Option<GridTile>,
+) -> FrameMetaSet {
     let mut meta = FrameMetaSet::new();
     if let Some(rectangle) = clean_aperture {
         meta.attach(g2g_core::meta::CropMeta { rectangle });
+    }
+    if let Some(tile) = grid_tile {
+        meta.attach(tile);
     }
     meta
 }
 
 #[cfg(not(feature = "metadata"))]
-pub(crate) fn clean_aperture_meta(_clean_aperture: Option<CropRectangle>) -> FrameMetaSet {
+pub(crate) fn track_frame_meta(
+    _clean_aperture: Option<CropRectangle>,
+    _grid_tile: Option<GridTile>,
+) -> FrameMetaSet {
     FrameMetaSet::new()
 }
 
@@ -501,6 +513,7 @@ impl TrackHeader {
             replayed_edits: Vec::new(),
             trex_defaults: SampleDefaults::default(),
             clean_aperture,
+            grid_tile: None,
             composition_shift: 0,
         }
     }
@@ -904,6 +917,7 @@ fn parse_trak(trak: &[u8]) -> Result<Option<TrackHeader>, G2gError> {
         replayed_edits: Vec::new(),
         trex_defaults: SampleDefaults::default(),
         clean_aperture,
+        grid_tile: None,
         composition_shift: 0,
     }))
 }
@@ -4218,6 +4232,7 @@ mod tests {
             replayed_edits: Vec::new(),
             trex_defaults: SampleDefaults::default(),
             clean_aperture: None,
+            grid_tile: None,
             composition_shift: 0,
         };
         let gap_ns = ns(u64::from(SECOND_EDIT_MEDIA)) - ns(first_end);
@@ -4296,6 +4311,7 @@ mod tests {
             replayed_edits: replayed,
             trex_defaults: SampleDefaults::default(),
             clean_aperture: None,
+            grid_tile: None,
             composition_shift: 0,
         };
         let ns = |ticks: u32| ticks_to_ns(u64::from(ticks), TIMESCALE);

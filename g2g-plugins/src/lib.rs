@@ -481,6 +481,7 @@ pub mod gaussianblur;
 pub mod overlaycomposition;
 pub mod smooth;
 pub mod tensorconvert;
+pub mod tilegridassembler;
 #[cfg(feature = "metadata")]
 pub mod timecodestamper;
 pub mod timeoverlay;

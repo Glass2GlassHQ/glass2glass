@@ -1268,14 +1268,19 @@ impl Mp4DemuxN {
     // a HEIF or AVIF file keeps its picture as an item of a top-level meta and has no moov
     async fn emit_primary_image(&mut self, out: &mut dyn MultiOutputSink) -> Result<(), G2gError> {
         let image = crate::heif::primary_image(&self.buf)?;
-        let sample = image.sample(&self.buf)?;
+        let samples = image.samples(&self.buf)?;
         let tracks = [image.track];
         self.resolve_ports(&tracks)?;
         if self.bus.is_some() {
             self.post_metadata(&tracks);
         }
-        let samples = alloc::vec![(tracks[0].track_id, sample)];
-        self.emit_samples(&tracks, &[None], samples, out).await
+        // the tiles of a grid share the item's track, each with its own place in the grid
+        for (tile_track, sample) in samples {
+            let track_id = tile_track.track_id;
+            self.emit_samples(&[tile_track], &[None], alloc::vec![(track_id, sample)], out)
+                .await?;
+        }
+        Ok(())
     }
 
     /// The tracks some port forwards, the only ones worth de-framing.
@@ -1569,7 +1574,7 @@ impl Mp4DemuxN {
         };
         let mut frame = self.next_frame(data, timing);
         if let Some(track) = track {
-            frame.meta = crate::fmp4::clean_aperture_meta(track.clean_aperture);
+            frame.meta = crate::fmp4::track_frame_meta(track.clean_aperture, track.grid_tile);
         }
         out.push_to(port, PipelinePacket::DataFrame(frame)).await?;
         Ok(())

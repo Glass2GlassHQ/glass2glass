@@ -28,6 +28,7 @@ use crate::fmp4::{
 use crate::fmp4mux::{av1c_record, h26x_sample_config, nclx_colr, pasp, video_sample};
 use crate::mp4box::{boxes, brand_box, find_box, full_box, mp4_box, BOX_HEADER_LEN};
 use crate::mux::keyframe_codec_config;
+use crate::tilegridassembler::{GridTile, TileGrid};
 
 const FULL_BOX_HEADER_LEN: usize = 4;
 // hdlr payload: version and flags, pre_defined, then handler_type
@@ -35,12 +36,34 @@ const HDLR_HANDLER_TYPE_AT: usize = 8;
 
 #[derive(Debug)]
 pub(crate) struct PrimaryImage<'a> {
+    // a grid's caps describe one tile, and its clean aperture the output picture
     pub(crate) track: TrackHeader,
     // HEVC items store length-prefixed NAL units, AV1 items plain OBUs
     nal_length_size: Option<usize>,
-    location: ItemLocation,
+    item: PrimaryItem,
     idat: Option<&'a [u8]>,
 }
+
+#[derive(Debug)]
+enum PrimaryItem {
+    Coded(ItemLocation),
+    Grid(GridItem),
+}
+
+#[derive(Debug)]
+struct GridItem {
+    // the ImageGrid structure of ISO/IEC 23008-12 6.6.2.3.2
+    layout: ItemLocation,
+    tile_width: u32,
+    tile_height: u32,
+    output_width: u32,
+    output_height: u32,
+    // in raster order
+    tiles: Vec<ItemLocation>,
+}
+
+// iPhone photos use 512x512 tiles, so this covers a 32768x32768 picture
+const MAX_GRID_TILES: usize = 4096;
 
 #[derive(Debug)]
 struct ItemLocation {
@@ -69,26 +92,57 @@ pub(crate) fn primary_image(top_level: &[u8]) -> Result<PrimaryImage<'_>, G2gErr
     let item_id = find_box(meta, b"pitm")
         .and_then(primary_item_id)
         .ok_or(G2gError::CapsMismatch)?;
-    let item_type = find_box(meta, b"iinf")
-        .and_then(|iinf| item_type(iinf, item_id))
-        .ok_or(G2gError::CapsMismatch)?;
-    let properties = find_box(meta, b"iprp")
-        .and_then(|iprp| associated_properties(iprp, item_id))
-        .ok_or(G2gError::CapsMismatch)?;
-    let location = find_box(meta, b"iloc")
-        .and_then(|iloc| item_location(iloc, item_id))
-        .ok_or(G2gError::CapsMismatch)?;
-    let image = ImageProperties::read(&properties)?;
-    let (width, height) = image.size.ok_or(G2gError::CapsMismatch)?;
-    let (codec, config) = match (&item_type, image.config) {
-        (b"hvc1", Some(config @ CodecConfig::Hevc { .. })) => (VideoCodec::H265, config),
-        (b"av01", Some(config @ CodecConfig::Av1(_))) => (VideoCodec::Av1, config),
-        _ => {
-            warn_unsupported("item type", &item_type);
-            return Err(G2gError::CapsMismatch);
+    let primary = MetaItem::read(meta, item_id)?;
+    let image = ImageProperties::read(&primary.properties)?;
+    let (output_width, output_height) = image.size.ok_or(G2gError::CapsMismatch)?;
+    let (coded, item) = match &primary.item_type {
+        b"grid" => {
+            let tile_ids = find_box(meta, b"iref")
+                .and_then(|iref| derived_image_inputs(iref, item_id))
+                .filter(|tile_ids| (1..=MAX_GRID_TILES).contains(&tile_ids.len()))
+                .ok_or(G2gError::CapsMismatch)?;
+            let mut tiles = Vec::new();
+            let mut first_tile = None;
+            for tile_id in tile_ids {
+                let tile = MetaItem::read(meta, tile_id)?;
+                let coded = CodedItem::read(&tile)?;
+                match &first_tile {
+                    None => first_tile = Some(coded),
+                    Some(first) if *first == coded => {}
+                    Some(_) => {
+                        g2g_warn!(
+                            Target::category("qtdemux"),
+                            "the tiles of grid item {item_id} differ in type, size or decoder configuration"
+                        );
+                        return Err(G2gError::CapsMismatch);
+                    }
+                }
+                tiles.push(tile.location);
+            }
+            let coded = first_tile.expect("a grid has at least one tile");
+            let (tile_width, tile_height) = coded.size;
+            let item = PrimaryItem::Grid(GridItem {
+                layout: primary.location,
+                tile_width,
+                tile_height,
+                output_width,
+                output_height,
+                tiles,
+            });
+            (coded, item)
         }
+        _ => (
+            CodedItem::read(&primary)?,
+            PrimaryItem::Coded(primary.location),
+        ),
     };
-    let (param_sets, nal_length_size) = match config {
+    let colorimetry = if image.colorimetry == Colorimetry::UNKNOWN {
+        coded.colorimetry
+    } else {
+        image.colorimetry
+    };
+    let (codec, (width, height)) = (coded.codec, coded.size);
+    let (param_sets, nal_length_size) = match coded.config {
         CodecConfig::Hevc {
             parameter_sets,
             nal_length_size,
@@ -96,7 +150,7 @@ pub(crate) fn primary_image(top_level: &[u8]) -> Result<PrimaryImage<'_>, G2gErr
         CodecConfig::Av1(config_obus) => (config_obus, None),
     };
     let clean_aperture = match image.clap {
-        Some(clap) => clap_rectangle(clap, width, height)?,
+        Some(clap) => clap_rectangle(clap, output_width, output_height)?,
         None => None,
     };
     let kind = TrackKind::Video {
@@ -104,29 +158,194 @@ pub(crate) fn primary_image(top_level: &[u8]) -> Result<PrimaryImage<'_>, G2gErr
         width,
         height,
         pixel_aspect: image.pixel_aspect,
-        colorimetry: image.colorimetry,
+        colorimetry,
         param_sets,
     };
     Ok(PrimaryImage {
         track: TrackHeader::image_item(item_id, kind, image.orientation, clean_aperture),
         nal_length_size,
-        location,
+        item,
         idat: find_box(meta, b"idat"),
     })
 }
 
+#[derive(Debug)]
+struct MetaItem<'a> {
+    item_type: [u8; 4],
+    properties: Vec<Property<'a>>,
+    location: ItemLocation,
+}
+
+impl<'a> MetaItem<'a> {
+    fn read(meta: &'a [u8], item_id: u32) -> Result<Self, G2gError> {
+        let item_type = find_box(meta, b"iinf")
+            .and_then(|iinf| item_type(iinf, item_id))
+            .ok_or(G2gError::CapsMismatch)?;
+        let properties = find_box(meta, b"iprp")
+            .and_then(|iprp| associated_properties(iprp, item_id))
+            .ok_or(G2gError::CapsMismatch)?;
+        let location = find_box(meta, b"iloc")
+            .and_then(|iloc| item_location(iloc, item_id))
+            .ok_or(G2gError::CapsMismatch)?;
+        Ok(Self {
+            item_type,
+            properties,
+            location,
+        })
+    }
+}
+
+// what a decoder needs from an hvc1 or av01 item
+#[derive(Debug, PartialEq)]
+struct CodedItem {
+    codec: VideoCodec,
+    config: CodecConfig,
+    size: (u32, u32),
+    colorimetry: Colorimetry,
+}
+
+impl CodedItem {
+    fn read(item: &MetaItem<'_>) -> Result<Self, G2gError> {
+        let image = ImageProperties::read(&item.properties)?;
+        let size = image.size.ok_or(G2gError::CapsMismatch)?;
+        let (codec, config) = match (&item.item_type, image.config) {
+            (b"hvc1", Some(config @ CodecConfig::Hevc { .. })) => (VideoCodec::H265, config),
+            (b"av01", Some(config @ CodecConfig::Av1(_))) => (VideoCodec::Av1, config),
+            _ => {
+                warn_unsupported("item type", &item.item_type);
+                return Err(G2gError::CapsMismatch);
+            }
+        };
+        Ok(Self {
+            codec,
+            config,
+            size,
+            colorimetry: image.colorimetry,
+        })
+    }
+}
+
+// the items a derived image item names in its `dimg` reference, in order
+fn derived_image_inputs(iref: &[u8], item_id: u32) -> Option<Vec<u32>> {
+    // version 0 uses 16-bit item IDs, version 1 32-bit ones
+    let wide_ids = match full_box_version(iref)? {
+        0 => false,
+        1 => true,
+        _ => return None,
+    };
+    let take_id = |data: &[u8], at: &mut usize| match wide_ids {
+        true => take_be_u32(data, at),
+        false => take_be_u16(data, at).map(u32::from),
+    };
+    boxes(iref.get(FULL_BOX_HEADER_LEN..)?)
+        .filter(|(kind, _)| *kind == b"dimg")
+        .find_map(|(_, reference)| {
+            let mut at = 0;
+            if take_id(reference, &mut at)? != item_id {
+                return None;
+            }
+            let count = take_be_u16(reference, &mut at)?;
+            (0..count).map(|_| take_id(reference, &mut at)).collect()
+        })
+}
+
+fn image_grid(payload: &[u8], tile_width: u32, tile_height: u32) -> Option<TileGrid> {
+    const WIDE_FIELDS_FLAG: u8 = 1;
+    let [0, flags, rows_minus_one, columns_minus_one, ..] = *payload else {
+        return None;
+    };
+    let mut at = 4;
+    let (output_width, output_height) = match flags & WIDE_FIELDS_FLAG {
+        0 => (
+            u32::from(take_be_u16(payload, &mut at)?),
+            u32::from(take_be_u16(payload, &mut at)?),
+        ),
+        _ => (
+            take_be_u32(payload, &mut at)?,
+            take_be_u32(payload, &mut at)?,
+        ),
+    };
+    Some(TileGrid {
+        rows: u16::from(rows_minus_one) + 1,
+        columns: u16::from(columns_minus_one) + 1,
+        tile_width,
+        tile_height,
+        output_width,
+        output_height,
+    })
+}
+
 impl PrimaryImage<'_> {
+    pub(crate) fn is_grid(&self) -> bool {
+        matches!(self.item, PrimaryItem::Grid(_))
+    }
+
     // `file` starts at the file's first byte, which construction method 0 offsets count from
-    pub(crate) fn sample(&self, file: &[u8]) -> Result<Sample, G2gError> {
-        let source = match (self.location.stored_in_idat, self.idat) {
+    pub(crate) fn samples(&self, file: &[u8]) -> Result<Vec<(TrackHeader, Sample)>, G2gError> {
+        match &self.item {
+            PrimaryItem::Coded(location) => {
+                let sample = self.coded_sample(&self.item_data(location, file)?)?;
+                Ok(Vec::from([(self.track.clone(), sample)]))
+            }
+            PrimaryItem::Grid(grid) => self.tile_samples(grid, file),
+        }
+    }
+
+    // each tile's track carries its place in the grid
+    fn tile_samples(
+        &self,
+        item: &GridItem,
+        file: &[u8],
+    ) -> Result<Vec<(TrackHeader, Sample)>, G2gError> {
+        let tiles = &item.tiles;
+        let output_size = (item.output_width, item.output_height);
+        let grid = image_grid(
+            &self.item_data(&item.layout, file)?,
+            item.tile_width,
+            item.tile_height,
+        )
+        .filter(|grid| {
+            (grid.output_width, grid.output_height) == output_size
+                && grid.tile_count() as usize == tiles.len()
+                && grid.covers_output()
+        })
+        .ok_or_else(|| {
+            g2g_warn!(
+                Target::category("qtdemux"),
+                "the grid's layout does not fit its {} tiles of {}x{} and its {}x{} size",
+                tiles.len(),
+                item.tile_width,
+                item.tile_height,
+                item.output_width,
+                item.output_height
+            );
+            G2gError::CapsMismatch
+        })?;
+        let mut stored_bytes = 0usize;
+        let mut samples = Vec::with_capacity(tiles.len());
+        for (index, location) in (0u32..).zip(tiles) {
+            let stored = self.item_data(location, file)?;
+            // tiles that share their bytes would otherwise multiply a small file
+            stored_bytes = stored_bytes.saturating_add(stored.len());
+            if stored_bytes > file.len() {
+                return Err(G2gError::CapsMismatch);
+            }
+            let mut track = self.track.clone();
+            track.grid_tile = Some(GridTile { index, grid });
+            samples.push((track, self.coded_sample(&stored)?));
+        }
+        Ok(samples)
+    }
+
+    fn item_data(&self, location: &ItemLocation, file: &[u8]) -> Result<Vec<u8>, G2gError> {
+        let source = match (location.stored_in_idat, self.idat) {
             (false, _) => file,
             (true, Some(idat)) => idat,
             (true, None) => return Err(G2gError::CapsMismatch),
         };
         let mut stored = Vec::new();
-        for extent in &self.location.extents {
-            let start = self
-                .location
+        for extent in &location.extents {
+            let start = location
                 .base_offset
                 .checked_add(extent.offset)
                 .and_then(|start| usize::try_from(start).ok())
@@ -145,11 +364,15 @@ impl PrimaryImage<'_> {
             }
             stored.extend_from_slice(bytes);
         }
+        Ok(stored)
+    }
+
+    fn coded_sample(&self, stored: &[u8]) -> Result<Sample, G2gError> {
         let annexb = match self.nal_length_size {
             Some(length_size) => {
-                length_prefixed_to_annexb(&stored, length_size).ok_or(G2gError::CapsMismatch)?
+                length_prefixed_to_annexb(stored, length_size).ok_or(G2gError::CapsMismatch)?
             }
-            None => stored,
+            None => stored.to_vec(),
         };
         Ok(Sample {
             annexb,
@@ -259,7 +482,7 @@ fn associated_properties(iprp: &[u8], item_id: u32) -> Option<Vec<Property<'_>>>
     Some(associated)
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 enum CodecConfig {
     Hevc {
         parameter_sets: Vec<Vec<u8>>,

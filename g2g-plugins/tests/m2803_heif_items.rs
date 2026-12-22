@@ -174,14 +174,6 @@ async fn an_extent_past_the_end_of_the_file_fails_the_parse() {
     assert!(demux(&file, VideoCodec::H265).await.is_err());
 }
 
-#[tokio::test]
-async fn a_grid_primary_item_is_refused() {
-    let mut file = MP4BOX_HEIC.to_vec();
-    let item_type = find(&file, b"hvc1");
-    file[item_type..item_type + 4].copy_from_slice(b"grid");
-    assert!(demux(&file, VideoCodec::H265).await.is_err());
-}
-
 #[cfg(feature = "rav1d")]
 #[tokio::test]
 async fn bare_decodebin_decodes_an_avif() {
