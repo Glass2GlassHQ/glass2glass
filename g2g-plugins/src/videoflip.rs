@@ -515,6 +515,15 @@ impl AsyncElement for VideoFlip {
                 self.method = flip_method_from_str(s).ok_or(PropError::Value)?;
                 Ok(())
             }
+            "video-direction" => {
+                let direction = value.as_str().ok_or(PropError::Type)?;
+                self.method = VIDEO_DIRECTIONS
+                    .iter()
+                    .find(|(name, _)| *name == direction)
+                    .map(|(_, method)| *method)
+                    .ok_or(PropError::Value)?;
+                Ok(())
+            }
             _ => Err(PropError::Unknown),
         }
     }
@@ -522,13 +531,25 @@ impl AsyncElement for VideoFlip {
     fn get_property(&self, name: &str) -> Option<PropValue> {
         match name {
             "method" => Some(PropValue::Str(flip_method_to_str(self.method).into())),
+            "video-direction" => VIDEO_DIRECTIONS
+                .iter()
+                .find(|(_, method)| *method == self.method)
+                .map(|(name, _)| PropValue::Str((*name).into())),
             _ => None,
         }
     }
 }
 
 /// `VideoFlip`'s settable properties.
-static VIDEOFLIP_PROPS: &[PropertySpec] = &[PropertySpec::new(
+static VIDEOFLIP_PROPS: &[PropertySpec] = &[
+PropertySpec::new(
+    "video-direction",
+    PropKind::Str,
+    "flip / rotate direction, the name gst uses in place of `method`",
+)
+.with_enum_values("identity | 90r | 180 | 90l | horiz | vert | ul-lr | ur-ll")
+.with_default("identity"),
+PropertySpec::new(
     "method",
     PropKind::Str,
     "flip / rotate method",
@@ -539,6 +560,17 @@ static VIDEOFLIP_PROPS: &[PropertySpec] = &[PropertySpec::new(
      | upper-left-diagonal | transpose | upper-right-diagonal | transverse",
 )
 .with_default("none")];
+
+const VIDEO_DIRECTIONS: [(&str, Orientation); 8] = [
+    ("identity", Orientation::Identity),
+    ("90r", Orientation::Rotate90Cw),
+    ("180", Orientation::Rotate180),
+    ("90l", Orientation::Rotate90Ccw),
+    ("horiz", Orientation::HorizontalMirror),
+    ("vert", Orientation::VerticalMirror),
+    ("ul-lr", Orientation::Transpose),
+    ("ur-ll", Orientation::Transverse),
+];
 
 /// Parse a `method` property string to an [`Orientation`]. Canonical names are
 /// GStreamer's `videoflip` nicknames; the historical g2g spellings are accepted

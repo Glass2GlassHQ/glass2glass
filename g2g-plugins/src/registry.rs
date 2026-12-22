@@ -3343,6 +3343,10 @@ fn register_aliases(reg: &mut Registry) {
             "aaudiosrc",
         ],
     );
+    // gst's `auto*` bins try each converter that takes the caps, g2g has one of each for host memory
+    reg.register_alias("autovideoconvert", &["videoconvertscale"]);
+    reg.register_alias("autodeinterlace", &["deinterlace"]);
+    reg.register_alias("autovideoflip", &["videoflip"]);
     // gst's name for the DVD subpicture decoder.
     reg.register_alias("dvdsubdec", &["vobsubdec"]);
     // gst ships the ID3v2 writer twice under two names.

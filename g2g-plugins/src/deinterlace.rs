@@ -993,7 +993,7 @@ impl AsyncElement for Deinterlace {
                 let s = value.as_str().ok_or(PropError::Type)?;
                 self.fields = DeinterlaceFields::from_str(s).ok_or(PropError::Value)?;
             }
-            "tff" => {
+            "tff" | "layout" => {
                 let s = value.as_str().ok_or(PropError::Type)?;
                 self.field_order = FieldOrder::from_str(s).ok_or(PropError::Value)?;
             }
@@ -1007,7 +1007,7 @@ impl AsyncElement for Deinterlace {
             "method" => Some(PropValue::Str(self.method.as_str().into())),
             "mode" => Some(PropValue::Str(self.mode.as_str().into())),
             "fields" => Some(PropValue::Str(self.fields.as_str().into())),
-            "tff" => Some(PropValue::Str(self.field_order.as_str().into())),
+            "tff" | "layout" => Some(PropValue::Str(self.field_order.as_str().into())),
             _ => None,
         }
     }
@@ -1036,6 +1036,12 @@ static DEINTERLACE_PROPS: &[PropertySpec] = &[
         "tff",
         PropKind::Str,
         "field order: auto (top field first) | tff | bff",
+    )
+    .with_enum_values("auto | tff | bff"),
+    PropertySpec::new(
+        "layout",
+        PropKind::Str,
+        "the name gst's autodeinterlace gives `tff`",
     )
     .with_enum_values("auto | tff | bff"),
 ];

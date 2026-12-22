@@ -133,9 +133,10 @@ g2g-launch "videotestsrc num-buffers=30 ! videoconvert ! fakesink"
 Element names mostly match, with aliases where they differ (`avdec_h264` to
 `ffmpegdec`, `qtmux` to `mp4mux`, `autovideosink` to `waylandsink` / `kmssink` /
 `d3d11videosink`,
-`autovideosrc` to `v4l2src` / `libcamerasrc`). Inline caps filters,
+`autovideosrc` to `v4l2src` / `libcamerasrc`, `autovideoconvert` to
+`videoconvertscale`). Inline caps filters,
 `tee name=t` fan-out, muxer fan-in, `decodebin` / `uridecodebin` / `playbin` /
-`uriplaylistbin` / `fallbacksrc`, and `encodebin` / `transcodebin` all parse. An
+`uriplaylistbin` / `fallbacksrc`, and `encodebin` / `transcodebin` / `uritranscodebin` all parse. An
 `encodebin profile="video/x-matroska:video/x-vp8,width=1280,height=720,bitrate=2000000:audio/x-opus"`
 expands into those encoders plus `matroskamux` and splices in the scaler a
 pinned geometry needs. A line that does not port gets a hint:
