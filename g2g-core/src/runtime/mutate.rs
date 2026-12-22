@@ -39,7 +39,7 @@ use crate::graph::NodeId;
 use crate::link::LinkPolicy;
 use crate::log::ElementLogName;
 use crate::progress::PipelineProgress;
-use crate::property::PropValue;
+use crate::property::{PropError, PropValue};
 use crate::runtime::channel::{
     advertise_orientation, bounded, link, LinkReceiver, LinkSender, ProducerEndpoint, Receiver,
     Sender,
@@ -52,7 +52,7 @@ use crate::runtime::graph_runner::{
 use crate::runtime::instrument::{ElementProbe, VisitRecorder};
 use crate::runtime::join::{select2, Either};
 use crate::runtime::mutation_error::{MutationError, MutationKind};
-use crate::runtime::property_mailbox::{PropertyMailbox, PropertyRequest};
+use crate::runtime::property_mailbox::{PropertyAccess, PropertyMailbox, PropertyRequest};
 use crate::runtime::run_end::RunEndRequest;
 use crate::runtime::runner::re_solve_downstream_dyn_sink;
 use crate::runtime::solver::{resolve_forward_output, ForwardResolve};
@@ -361,11 +361,16 @@ impl<'a> GraphMutator<'a> {
     ///
     /// A value the element refuses comes back as
     /// [`MutationError::PropertyRejected`] carrying its own [`PropError`](crate::property::PropError), which
-    /// is how an unknown property name is reported too. A node whose arm hands
-    /// packets to no element (a source, a tee, a demux) is
-    /// [`MutationError::NotMutable`]: only a transform, a sink or a fan-in
-    /// position can act between packets, the same rule animated properties
-    /// follow.
+    /// is how an unknown property name is reported too. A tee has no element, so
+    /// it is [`MutationError::NotMutable`].
+    ///
+    /// A source runs in one call and has no packet boundary to act at, so the set
+    /// goes to its
+    /// [`running_properties`](crate::runtime::SourceLoop::running_properties)
+    /// at once and applies when the source next reads the value. Its other
+    /// properties are refused with
+    /// [`PropError::NotWhileRunning`](crate::property::PropError::NotWhileRunning),
+    /// and a source with none that can change is `NotMutable`.
     pub async fn set_property(
         &self,
         node: &str,
@@ -669,9 +674,9 @@ pub(crate) struct LiveNode<'a> {
     pub(crate) done: Option<Handback<'a>>,
     /// A transform: the only kind of node that can be lifted out.
     pub(crate) removable: bool,
-    /// Where a live property operation is queued for this node's arm.
-    /// `None` on a node whose arm hands packets to no element of its own.
-    pub(crate) properties: Option<PropertyMailbox>,
+    /// `None` on a node whose arm hands packets to no element of its own, and on
+    /// a source with no property that can change while it runs.
+    pub(crate) properties: Option<PropertyAccess>,
     pub(crate) growth: Growth,
 }
 
@@ -1188,7 +1193,20 @@ impl<'a, 'f, 's> MutationService<'a, 'f, 's> {
         value: PropValue,
         deadline: Option<u64>,
     ) -> Result<(), MutationError> {
-        let mailbox = self.mailbox(node)?;
+        let mailbox = match self.properties(node)? {
+            PropertyAccess::Arm(mailbox) => mailbox,
+            PropertyAccess::Source { running, declared } => {
+                let outcome = running.set_property(name, value);
+                let is_fixed = outcome == Err(PropError::Unknown)
+                    && declared.iter().any(|property| property.name == name);
+                return outcome.map_err(|error| {
+                    MutationError::PropertyRejected(match is_fixed {
+                        true => PropError::NotWhileRunning,
+                        false => error,
+                    })
+                });
+            }
+        };
         let (reply, answer) = bounded(1);
         let ticket = mailbox.push(PropertyRequest::Set {
             name: name.to_string(),
@@ -1208,7 +1226,10 @@ impl<'a, 'f, 's> MutationService<'a, 'f, 's> {
         name: &str,
         deadline: Option<u64>,
     ) -> Result<Option<PropValue>, MutationError> {
-        let mailbox = self.mailbox(node)?;
+        let mailbox = match self.properties(node)? {
+            PropertyAccess::Arm(mailbox) => mailbox,
+            PropertyAccess::Source { running, .. } => return Ok(running.get_property(name)),
+        };
         let (reply, answer) = bounded(1);
         let ticket = mailbox.push(PropertyRequest::Get {
             name: name.to_string(),
@@ -1217,12 +1238,21 @@ impl<'a, 'f, 's> MutationService<'a, 'f, 's> {
         self.await_answer(mailbox, ticket, answer, deadline).await
     }
 
-    fn mailbox(&self, node: &str) -> Result<&PropertyMailbox, MutationError> {
-        let found = self.find(node)?;
-        self.nodes[found]
+    fn properties(&self, node: &str) -> Result<&PropertyAccess, MutationError> {
+        let found = &self.nodes[self.find(node)?];
+        let access = found
             .properties
             .as_ref()
-            .ok_or_else(|| MutationError::NotMutable(node.to_string()))
+            .ok_or_else(|| MutationError::NotMutable(node.to_string()))?;
+        let source_ended = matches!(access, PropertyAccess::Source { .. })
+            && found
+                .out_edges
+                .iter()
+                .any(|&edge| self.edges[edge].endpoint.ended());
+        match source_ended {
+            true => Err(MutationError::GraphEnded),
+            false => Ok(access),
+        }
     }
 
     fn find(&self, name: &str) -> Result<usize, MutationError> {
@@ -1621,7 +1651,7 @@ impl<'a, 'f, 's> MutationService<'a, 'f, 's> {
                     total_in_edges: 1,
                     done: Some(Handback::Element(done_rx)),
                     removable: true,
-                    properties: Some(properties),
+                    properties: Some(PropertyAccess::Arm(properties)),
                     growth: Growth::Fixed,
                 },
             );
@@ -1818,7 +1848,7 @@ impl<'a, 'f, 's> MutationService<'a, 'f, 's> {
                 total_in_edges: 1,
                 done: Some(Handback::Element(done_rx)),
                 removable: false,
-                properties: Some(properties),
+                properties: Some(PropertyAccess::Arm(properties)),
                 growth: Growth::Fixed,
             },
         );
@@ -1995,6 +2025,7 @@ impl<'a, 'f, 's> MutationService<'a, 'f, 's> {
             run_end: self.run_end.clone(),
             latency: None,
         };
+        let properties = PropertyAccess::of_source(&*source);
         let arm = (self.spawn.source)(source, io, done_tx);
         if self.arms.send(arm).await.is_err() {
             return Err(MutationError::GraphEnded);
@@ -2009,8 +2040,7 @@ impl<'a, 'f, 's> MutationService<'a, 'f, 's> {
             total_in_edges: 0,
             done: Some(Handback::Source(done_rx)),
             removable: false,
-            // A source drives itself, so it has no packet boundary to act at.
-            properties: None,
+            properties,
             growth: Growth::Fixed,
         });
         self.retire_node(replaced);
@@ -2175,7 +2205,7 @@ impl<'a, 'f, 's> MutationService<'a, 'f, 's> {
                     total_in_edges: 1,
                     done: Some(Handback::Element(done_rx)),
                     removable: true,
-                    properties: Some(properties),
+                    properties: Some(PropertyAccess::Arm(properties)),
                     growth: Growth::Fixed,
                 },
             );
@@ -2347,6 +2377,7 @@ impl<'a, 'f, 's> MutationService<'a, 'f, 's> {
             run_end: self.run_end.clone(),
             latency: None,
         };
+        let properties = PropertyAccess::of_source(&*source);
         let arm = (self.spawn.source)(source, io, done_tx);
         if self.arms.send(arm).await.is_err() {
             return Err(MutationError::GraphEnded);
@@ -2369,7 +2400,7 @@ impl<'a, 'f, 's> MutationService<'a, 'f, 's> {
             total_in_edges: 0,
             done: Some(Handback::Source(done_rx)),
             removable: false,
-            properties: None,
+            properties,
             growth: Growth::Fixed,
         });
         let muxer = &mut self.nodes[muxer_node];

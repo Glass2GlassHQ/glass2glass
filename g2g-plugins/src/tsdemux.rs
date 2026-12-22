@@ -1987,6 +1987,7 @@ impl MultiOutputElement for TsDemuxN {
                 self.demux.set_program_number(n);
                 Ok(())
             }
+            "stream" | "pid" if one_port && self.announced[0] => Err(PropError::NotWhileRunning),
             "stream" if one_port => {
                 let s = value.as_str().ok_or(PropError::Type)?;
                 self.ports[0] = ts_stream_from_str(s).ok_or(PropError::Value)?;

@@ -331,15 +331,25 @@ driving it, and a value takes effect between two packets rather than inside one.
 queue is one mailbox per node, an atomic flag over a small list, so an arm with
 nothing waiting pays one acquire load per packet and allocates nothing.
 
-Only a transform, a sink or a fan-in position carries a mailbox, the rule animated
-properties follow: those are the arms that hand an element one packet at a time. A
-source drives itself and a tee carries no element, so both are `NotMutable`. A
+A transform, a sink, a fan-in or a demuxer position carries a mailbox: those are the
+arms that hand an element one packet at a time. A tee carries no element, so it is
+`NotMutable`. A property a demuxer reads only once, such as the track it picks, is
+refused with `PropError::NotWhileRunning` after that. A
 spliced element and a replacement sink get one of their own, so they are as settable
 as a negotiated element. A value the element refuses comes back as
 `PropertyRejected` carrying the element's own `PropError`, which is also how an
 unknown property name is reported. A get of a name the element does not carry is
 `Ok(None)`, again the element's answer rather than the mutator's. An arm that ended
 before it reached a boundary is `GraphEnded`.
+
+A source's `run` future borrows the source until the end of the stream, so its arm
+cannot call `set_property` on it. `SourceLoop::running_properties` instead returns
+the properties that can still change, as an `Arc<dyn RunningProperties>` whose state
+the running source also reads. The mutator sets a value through it at once, and the
+source applies it when it next reads the state: `dashsrc visible-region` picks the
+tiles of the next segment. Any other property the source declares is
+`NotWhileRunning`. A source that returns no handle is `NotMutable`, and one that has
+ended is `GraphEnded`.
 
 ## GStreamer dynamic-feature mapping
 

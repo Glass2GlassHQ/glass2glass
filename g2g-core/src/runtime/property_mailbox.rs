@@ -15,8 +15,9 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use crate::property::{PropError, PropValue};
+use crate::property::{PropError, PropValue, PropertySpec, RunningProperties};
 use crate::runtime::channel::Sender;
+use crate::runtime::DynSourceLoop;
 
 /// The property surface a mailbox drains into, implemented for the erased
 /// element traits the arms hold, so one drain path serves a transform, a sink
@@ -42,6 +43,15 @@ impl PropertyTarget for dyn crate::runtime::DynMultiInputElement + '_ {
     }
     fn get_property(&self, name: &str) -> Option<PropValue> {
         crate::runtime::DynMultiInputElement::get_property(self, name)
+    }
+}
+
+impl PropertyTarget for dyn crate::runtime::DynMultiOutputElement + '_ {
+    fn set_property(&mut self, name: &str, value: PropValue) -> Result<(), PropError> {
+        crate::runtime::DynMultiOutputElement::set_property(self, name, value)
+    }
+    fn get_property(&self, name: &str) -> Option<PropValue> {
+        crate::runtime::DynMultiOutputElement::get_property(self, name)
     }
 }
 
@@ -130,6 +140,30 @@ impl PropertyMailbox {
                     let _ = reply.try_send(elem.get_property(&name));
                 }
             }
+        }
+    }
+}
+
+pub(crate) enum PropertyAccess {
+    Arm(PropertyMailbox),
+    Source {
+        running: Arc<dyn RunningProperties>,
+        declared: &'static [PropertySpec],
+    },
+}
+
+impl PropertyAccess {
+    pub(crate) fn of_source(source: &dyn DynSourceLoop) -> Option<Self> {
+        source.running_properties().map(|running| Self::Source {
+            running,
+            declared: source.properties(),
+        })
+    }
+
+    pub(crate) fn arm_mailbox(&self) -> Option<PropertyMailbox> {
+        match self {
+            Self::Arm(mailbox) => Some(mailbox.clone()),
+            Self::Source { .. } => None,
         }
     }
 }

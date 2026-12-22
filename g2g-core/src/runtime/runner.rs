@@ -21,7 +21,7 @@ use crate::frame::PipelinePacket;
 #[cfg(feature = "std")]
 use crate::log::ElementLogName;
 use crate::memory::{DomainSet, MemoryDomainKind};
-use crate::property::{ElementMetadata, PropError, PropValue, PropertySpec};
+use crate::property::{ElementMetadata, PropError, PropValue, PropertySpec, RunningProperties};
 use crate::query::{AllocationParams, LatencyReport};
 #[cfg(feature = "std")]
 use crate::runtime::channel::{advertise_orientation, link, SenderSink};
@@ -308,6 +308,11 @@ pub trait SourceLoop: ElementBound {
 
     /// Read a property back by name. Default: `None`.
     fn get_property(&self, _name: &str) -> Option<PropValue> {
+        None
+    }
+
+    // called before the run, `None` when no property can change during it
+    fn running_properties(&self) -> Option<alloc::sync::Arc<dyn RunningProperties>> {
         None
     }
 }

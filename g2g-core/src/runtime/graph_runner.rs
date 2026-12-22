@@ -98,7 +98,7 @@ use crate::runtime::mutate::{
     LiveEdge, LiveNode, LiveTopology, MutationRequest, MutationService, MutationSpawn, PadAdd,
 };
 use crate::runtime::packet_log::log_received;
-use crate::runtime::property_mailbox::{drain_properties, PropertyMailbox};
+use crate::runtime::property_mailbox::{drain_properties, PropertyAccess, PropertyMailbox};
 use crate::runtime::run_end::RunEndRequest;
 use crate::runtime::runner::{
     re_solve_downstream_dyn_sink, LinkCapacity, NullSink, RunStats, SourceLoop,
@@ -2368,13 +2368,16 @@ fn live_topology<'a>(
             total_in_edges: vg.in_edges(node).len(),
             done: None,
             removable: matches!(vg.kind(node), NodeKind::Transform),
-            // M1175: only an arm that hands packets to its element one at a time
-            // can act between them, the rule `resolve_controllers` follows.
-            properties: matches!(
-                vg.kind(node),
-                NodeKind::Transform | NodeKind::Sink | NodeKind::Muxer(_)
-            )
-            .then(PropertyMailbox::new),
+            properties: match (vg.kind(node), vg.element(node)) {
+                (NodeKind::Transform | NodeKind::Sink | NodeKind::Muxer(_), _)
+                | (NodeKind::Tee(_), Some(GraphNodeRef::Demux(_))) => {
+                    Some(PropertyAccess::Arm(PropertyMailbox::new()))
+                }
+                (NodeKind::Source, Some(GraphNodeRef::Source(source))) => {
+                    PropertyAccess::of_source(&**source)
+                }
+                _ => None,
+            },
             growth,
         });
     }
@@ -2817,7 +2820,7 @@ fn plan_arms<'a>(
         let flush_count = seek_after_end.and_then(|seek| seek.arm_flush_count(node));
         let properties = live
             .as_ref()
-            .and_then(|t| t.nodes[index].properties.clone());
+            .and_then(|t| t.nodes[index].properties.as_ref()?.arm_mailbox());
         // M1149: a mutable run keeps every source, transform and sink element
         // reachable, so a replace or remove can hand it back once its arm ends.
         let element_done = |live: &mut Option<LiveTopology<'a>>| {
@@ -2952,6 +2955,7 @@ fn plan_arms<'a>(
                     flush_count,
                     bus: bus.cloned(),
                     progress: progress.cloned(),
+                    properties,
                 },
             },
             // Under `AllowBranchDrop` the broadcast tolerates a branch that has
@@ -5997,6 +6001,7 @@ pub struct DemuxArmIo {
     pub(crate) flush_count: Option<ArmFlushCount>,
     pub(crate) bus: Option<BusHandle>,
     pub(crate) progress: Option<PipelineProgress>,
+    pub(crate) properties: Option<PropertyMailbox>,
 }
 
 /// The demux arm: drain the single input edge and let the routing element
@@ -6021,6 +6026,7 @@ pub(crate) async fn demux_arm<E: MultiOutputElement>(
         mut flush_count,
         bus,
         progress,
+        properties,
     } = io;
     let mut published_duration_ns = None;
     let branch_count = out_txs.len();
@@ -6043,6 +6049,10 @@ pub(crate) async fn demux_arm<E: MultiOutputElement>(
         if let (Some(probe), Some(packet)) = (&probe, &packet) {
             log_received(probe.log_name(), packet);
         }
+        drain_properties(
+            properties.as_ref(),
+            &mut demux as &mut dyn DynMultiOutputElement,
+        );
         match packet {
             Some(PipelinePacket::Eos)
                 if flush_count

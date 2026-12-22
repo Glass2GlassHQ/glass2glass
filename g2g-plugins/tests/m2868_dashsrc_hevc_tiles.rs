@@ -4,36 +4,31 @@
 
 #![cfg(all(feature = "std", feature = "dash"))]
 
-#[path = "common/annexb.rs"]
-mod annexb;
-#[path = "common/http_routes.rs"]
-mod http_routes;
+#[path = "common/hevc_tiles.rs"]
+mod hevc_tiles;
 
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::path::PathBuf;
 use std::task::{Context, Poll};
 
 use g2g_core::fanout::{MultiOutputElement, MultiOutputSink};
 use g2g_core::frame::Frame;
 use g2g_core::runtime::{parse_launch, run_graph, SourceLoop};
 use g2g_core::{
-    ByteStreamEncoding, Caps, Dim, FrameTiming, G2gError, OutputSink, PipelineClock,
-    PipelinePacket, PushOutcome,
+    ByteStreamEncoding, Caps, Dim, FrameTiming, G2gError, OutputSink, PipelinePacket, PushOutcome,
 };
 use g2g_plugins::dashsrc::DashSrc;
 use g2g_plugins::dashtiles::{VisibleRegion, VisibleRegionController};
 use g2g_plugins::mp4demuxn::{forwardable_streams, Mp4DemuxN, Mp4Port};
 use g2g_plugins::registry::default_registry;
 
-use annexb::nal_payloads;
+use hevc_tiles::annexb::nal_payloads;
+use hevc_tiles::{fixture, pictures, serve, Requests, ZeroClock, TILES};
 
 // tools/h265-tiles-fixture.sh: a 2x2 grid, ten pictures, an IDR every fifth, and GPAC's DASH package of it
 const SOURCE: &str = "h265_320x192_tiles_2x2.hevc";
 const GPAC_PACKAGE: &str = "h265_tiles_dash_gpac";
 const PICTURES_PER_SEGMENT: usize = 5;
 const SEGMENTS: usize = 2;
-const LAST_VCL_TYPE: u8 = 31;
-const TILES: usize = 4;
 const INSIDE_TILE_1: VisibleRegion = VisibleRegion {
     x: 200,
     y: 10,
@@ -47,31 +42,18 @@ const INSIDE_TILE_2: VisibleRegion = VisibleRegion {
     height: 32,
 };
 
-struct ZeroClock;
-impl PipelineClock for ZeroClock {
-    fn now_ns(&self) -> u64 {
-        0
-    }
-}
-
-fn fixture(name: &str) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures")
-        .join(name)
-}
-
 struct Package {
     manifest: &'static str,
     dir: PathBuf,
-    // the number naming a tile's segments, tiles in raster order
-    tile_segment: fn(tile: usize, path: &str) -> bool,
+    // tiles in raster order
+    tile_segments: fn(tile: usize) -> String,
 }
 
 fn gpac_package() -> Package {
     Package {
         manifest: "tiles.mpd",
         dir: fixture(GPAC_PACKAGE),
-        tile_segment: |tile, path| path.starts_with(&format!("/tile_track{}_", tile + 2)),
+        tile_segments: |tile| format!("/tile_track{}_", tile + 2),
     }
 }
 
@@ -92,7 +74,7 @@ async fn g2g_package(name: &str) -> Package {
     Package {
         manifest: "dash.mpd",
         dir,
-        tile_segment: |tile, path| path.starts_with(&format!("/video_0_{}_", tile + 2)),
+        tile_segments: |tile| format!("/video_0_{}_", tile + 2),
     }
 }
 
@@ -103,26 +85,8 @@ async fn run(line: &str) {
         .expect("pipeline runs");
 }
 
-type Requests = Arc<Mutex<Vec<String>>>;
-
-// `on_request` runs before the answer is sent
-fn serve(package: &Package, on_request: impl Fn(&str) + Send + 'static) -> (String, Requests) {
-    let requests = Requests::default();
-    let (dir, seen) = (package.dir.clone(), requests.clone());
-    let origin = http_routes::serve(move |path| {
-        seen.lock().unwrap().push(path.to_string());
-        on_request(path);
-        std::fs::read(dir.join(path.trim_start_matches('/'))).ok()
-    });
-    (format!("{origin}/{}", package.manifest), requests)
-}
-
-fn tile_requests(package: &Package, requests: &Requests, tile: usize) -> usize {
-    let requests = requests.lock().unwrap();
-    requests
-        .iter()
-        .filter(|path| (package.tile_segment)(tile, path))
-        .count()
+fn requests_by_tile(package: &Package, requests: &Requests) -> [usize; TILES] {
+    core::array::from_fn(|tile| requests.starting_with(&(package.tile_segments)(tile)))
 }
 
 #[derive(Default)]
@@ -208,24 +172,8 @@ async fn pictures_by_segment(frames: Vec<Vec<u8>>) -> Vec<Vec<Vec<u8>>> {
     segments
 }
 
-fn is_slice(nal: &[u8]) -> bool {
-    (nal[0] >> 1) & 0x3F <= LAST_VCL_TYPE
-}
-
-// slices by picture, then by tile
-fn source_slices() -> Vec<Vec<Vec<u8>>> {
-    let slices: Vec<Vec<u8>> = nal_payloads(&std::fs::read(fixture(SOURCE)).unwrap())
-        .into_iter()
-        .filter(|nal| is_slice(nal))
-        .collect();
-    slices.chunks(TILES).map(<[Vec<u8>]>::to_vec).collect()
-}
-
 fn assert_only_tile_is_kept(picture: &[u8], source: &[Vec<u8>], kept: usize) {
-    let slices: Vec<Vec<u8>> = nal_payloads(picture)
-        .into_iter()
-        .filter(|nal| is_slice(nal))
-        .collect();
+    let slices = pictures(picture).remove(0);
     assert_eq!(slices.len(), TILES);
     for (tile, slice) in slices.iter().enumerate() {
         assert_eq!(*slice == source[tile], tile == kept, "tile {tile}");
@@ -235,7 +183,7 @@ fn assert_only_tile_is_kept(picture: &[u8], source: &[Vec<u8>], kept: usize) {
 #[tokio::test]
 async fn a_whole_tile_set_plays_as_the_source_stream() {
     for package in [gpac_package(), g2g_package("whole").await] {
-        let (url, _) = serve(&package, |_| {});
+        let (url, _) = serve(&package.dir, package.manifest, |_| {});
         let output = std::env::temp_dir().join(format!("g2g-m2868-{}.hevc", std::process::id()));
         run(&format!(
             "dashsrc location={url} ! qtdemux ! filesink location={}",
@@ -254,19 +202,17 @@ async fn only_the_visible_tiles_are_fetched_and_the_region_moves_while_playing()
     for package in [gpac_package(), g2g_package("visible").await] {
         let visible = VisibleRegionController::default();
         visible.show(Some(INSIDE_TILE_1));
-        let (mover, is_tile_segment) = (visible.clone(), package.tile_segment);
-        let (url, requests) = serve(&package, move |path| {
-            if is_tile_segment(1, path) {
+        let (mover, tile_1_segments) = (visible.clone(), (package.tile_segments)(1));
+        let (url, requests) = serve(&package.dir, package.manifest, move |path| {
+            if path.starts_with(&tile_1_segments) {
                 mover.show(Some(INSIDE_TILE_2));
             }
         });
         let frames = download(&url, visible).await;
-        let requested: Vec<usize> = (0..TILES)
-            .map(|tile| tile_requests(&package, &requests, tile))
-            .collect();
+        let requested = requests_by_tile(&package, &requests);
         assert_eq!(requested, [0, 1, 1, 0], "{}", package.manifest);
 
-        let source = source_slices();
+        let source = pictures(&std::fs::read(fixture(SOURCE)).unwrap());
         let segments = pictures_by_segment(frames).await;
         assert_eq!(segments.len(), SEGMENTS);
         for (segment, (pictures, kept)) in segments.iter().zip([1, 2]).enumerate() {
@@ -282,14 +228,12 @@ async fn only_the_visible_tiles_are_fetched_and_the_region_moves_while_playing()
 #[tokio::test]
 async fn visible_region_is_a_launch_property() {
     let package = gpac_package();
-    let (url, requests) = serve(&package, |_| {});
+    let (url, requests) = serve(&package.dir, package.manifest, |_| {});
     run(&format!(
         "dashsrc location={url} visible-region=100,100,50,50 ! fakesink"
     ))
     .await;
-    let requested: Vec<usize> = (0..TILES)
-        .map(|tile| tile_requests(&package, &requests, tile))
-        .collect();
+    let requested = requests_by_tile(&package, &requests);
     assert_eq!(requested, [SEGMENTS, 0, SEGMENTS, 0]);
 }
 

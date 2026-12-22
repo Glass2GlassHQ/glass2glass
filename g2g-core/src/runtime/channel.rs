@@ -645,6 +645,10 @@ impl ProducerEndpoint {
         self.state.lock().retired
     }
 
+    pub(crate) fn ended(&self) -> bool {
+        self.state.lock().gone
+    }
+
     /// Hand this endpoint to a fresh producer. Everything the retired
     /// one left behind goes: without this the endpoint still reads as ended, and
     /// the next operation on the edge would be refused as

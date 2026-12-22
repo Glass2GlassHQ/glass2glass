@@ -284,6 +284,11 @@ impl MultiOutputElement for DeinterleaveN {
     }
 
     fn set_property(&mut self, name: &str, value: PropValue) -> Result<(), PropError> {
+        if PCM_SHAPE_PROPS.iter().any(|property| property.name == name)
+            && self.announced.contains(&true)
+        {
+            return Err(PropError::NotWhileRunning);
+        }
         set_pcm_shape_property(&mut self.format, &mut self.sample_rate, name, value)
     }
 

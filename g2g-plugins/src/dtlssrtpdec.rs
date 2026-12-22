@@ -108,6 +108,7 @@ impl SrtpKeyProvider for DtlsSrtpKeys {
 pub struct DtlsSrtpDec {
     receivers: SrtpReceiverSet<DtlsSrtpKeys>,
     connection_id: String,
+    connection_open: bool,
     certificate_pem: String,
     expected_peer_fingerprint: Option<[u8; FINGERPRINT_LENGTH]>,
     announced: [bool; PORT_COUNT],
@@ -132,6 +133,7 @@ impl DtlsSrtpDec {
         Self {
             receivers: SrtpReceiverSet::new(DtlsSrtpKeys::default()),
             connection_id: String::new(),
+            connection_open: false,
             certificate_pem: String::new(),
             expected_peer_fingerprint: None,
             announced: [false; PORT_COUNT],
@@ -191,6 +193,7 @@ impl DtlsSrtpDec {
 
     /// Resolve the session and hand it the certificate, once, at configure time.
     fn open_connection(&mut self) -> Result<(), G2gError> {
+        self.connection_open = true;
         if self.connection().is_none() {
             if self.connection_id.is_empty() {
                 g2g_core::g2g_error!(
@@ -408,6 +411,9 @@ impl MultiOutputElement for DtlsSrtpDec {
 
     fn set_property(&mut self, name: &str, value: PropValue) -> Result<(), PropError> {
         match name {
+            "connection-id" | "pem" | "peer-fingerprint" if self.connection_open => {
+                Err(PropError::NotWhileRunning)
+            }
             "connection-id" => {
                 let id = value.as_str().ok_or(PropError::Type)?;
                 if self.connection().is_some() {

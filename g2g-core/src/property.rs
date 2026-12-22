@@ -478,6 +478,8 @@ pub enum PropError {
     Value,
     /// The property exists but is read-only.
     ReadOnly,
+    // set after the element read it for the last time, as a track number is once the tracks are picked
+    NotWhileRunning,
 }
 
 impl core::fmt::Display for PropError {
@@ -487,9 +489,17 @@ impl core::fmt::Display for PropError {
             PropError::Type => "property type mismatch",
             PropError::Value => "invalid property value",
             PropError::ReadOnly => "read-only property",
+            PropError::NotWhileRunning => "property cannot change while the element runs",
         };
         f.write_str(s)
     }
+}
+
+// the properties of a running source that can still change, shared because its run future borrows the source
+pub trait RunningProperties: Send + Sync {
+    // `PropError::Unknown` for every other property
+    fn set_property(&self, name: &str, value: PropValue) -> Result<(), PropError>;
+    fn get_property(&self, name: &str) -> Option<PropValue>;
 }
 
 /// The human label for a [`PropKind`], as `gst-inspect` names the type.

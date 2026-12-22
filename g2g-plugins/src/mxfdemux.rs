@@ -1325,6 +1325,7 @@ impl MultiOutputElement for MxfDemuxN {
             return Err(PropError::Unknown);
         };
         match name {
+            "stream" | "track-number" if !self.tracks.is_empty() => Err(PropError::NotWhileRunning),
             "stream" => {
                 let name = value.as_str().ok_or(PropError::Type)?;
                 selection.stream = MxfStream::from_name(name).ok_or(PropError::Value)?;

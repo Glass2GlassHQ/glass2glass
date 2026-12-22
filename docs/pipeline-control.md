@@ -81,7 +81,7 @@ refused and the element stays in.
 | `replace_source(node, source)` / `replace_sink(node, sink)` | Swaps out the element at either end and hands the old one back. The old sink gets its queued frames and an end of stream first, so a file sink finishes its file. |
 | `add_branch(tee, chain)` / `remove_branch(sink)` | Adds a branch under a tee, ending in its own sink, or drops one. |
 | `add_input(muxer, source)` | Connects a new source to a free input of a muxer. |
-| `set_property(node, name, value)` / `get_property(node, name)` | Reads or writes a property on a running transform or sink. |
+| `set_property(node, name, value)` / `get_property(node, name)` | Reads or writes a property on a running element. A source takes only the ones it can change while it runs, such as `dashsrc visible-region`, and is `NotMutable` when it has none. |
 
 The errors you'll see most are `UnknownNode` (no element has that name),
 `NotMutable` (that spot can't be edited) and `DownstreamRefused` (the elements

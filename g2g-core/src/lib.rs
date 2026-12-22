@@ -246,7 +246,7 @@ pub use meta::{
 #[cfg(feature = "alloc")]
 pub use property::{
     takes_undeclared_properties, ElementMetadata, PropError, PropFlags, PropKind, PropValue,
-    PropertySpec, ValueError, UNDECLARED_PROPERTIES,
+    PropertySpec, RunningProperties, ValueError, UNDECLARED_PROPERTIES,
 };
 #[cfg(feature = "runtime")]
 pub use ptp::{

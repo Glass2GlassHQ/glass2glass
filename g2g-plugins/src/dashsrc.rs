@@ -61,7 +61,8 @@ use core::future::Future;
 use core::pin::Pin;
 
 use alloc::boxed::Box;
-use alloc::string::{String, ToString};
+use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use g2g_core::log::LogSource;
@@ -74,7 +75,7 @@ use g2g_core::time::ticks_to_ns;
 use g2g_core::{
     g2g_debug, g2g_error, g2g_warn, BusHandle, ByteStreamEncoding, Caps, CapsConstraint, CapsSet,
     ConfigureOutcome, ElementMetadata, G2gError, OutputSink, PipelinePacket, PropError, PropKind,
-    PropValue, PropertySpec, Seek,
+    PropValue, PropertySpec, RunningProperties, Seek,
 };
 
 use crate::abr::BandwidthEstimator;
@@ -83,7 +84,7 @@ use crate::cenc::{new_key_handle, CencKeyHandle};
 use crate::clearkey::fetch_licenses;
 use crate::dashclock::{local_now_unix, RequestSpan, ServerClock};
 use crate::dashtiles::{
-    state_absent_tiles, BaseSegment, Selection, SelectionId, VisibleRegion, VisibleRegionController,
+    state_absent_tiles, BaseSegment, Selection, SelectionId, VisibleRegionController,
 };
 use crate::fetch::{
     body_read_err, byte_frame, get_bytes_retrying, get_range_bytes_retrying, get_response_retrying,
@@ -1201,22 +1202,13 @@ impl SourceLoop for DashSrc {
                 }
                 _ => Err(PropError::Type),
             },
-            "visible-region" => {
-                let region = value.as_str().ok_or(PropError::Type)?;
-                let region: Option<VisibleRegion> = match region.trim() {
-                    "" => None,
-                    region => Some(region.parse().map_err(|_| PropError::Value)?),
-                };
-                self.visible_region.show(region);
-                Ok(())
-            }
             "cookies" => {
                 let cookies = value.as_str().ok_or(PropError::Type)?;
                 validate_cookies(cookies)?;
                 self.cookies = String::from(cookies);
                 Ok(())
             }
-            _ => Err(PropError::Unknown),
+            _ => self.visible_region.set_property(name, value),
         }
     }
 
@@ -1229,15 +1221,13 @@ impl SourceLoop for DashSrc {
             "abr" => Some(PropValue::Bool(self.abr)),
             "prebuffer-ms" => Some(PropValue::Uint(self.prebuffer_ms)),
             "low-latency" => Some(PropValue::Bool(self.low_latency)),
-            "visible-region" => Some(PropValue::Str(
-                self.visible_region
-                    .visible_region()
-                    .map(|region| region.to_string())
-                    .unwrap_or_default(),
-            )),
             "cookies" => Some(PropValue::Str(self.cookies.clone())),
-            _ => None,
+            _ => self.visible_region.get_property(name),
         }
+    }
+
+    fn running_properties(&self) -> Option<Arc<dyn RunningProperties>> {
+        Some(Arc::new(self.visible_region.clone()))
     }
 }
 
@@ -1277,12 +1267,7 @@ static DASHSRC_PROPS: &[PropertySpec] = &[
         "consume a CMAF segment chunk by chunk as the packager writes it, MPEG-TS segments arrive whole",
     )
     .with_default("false"),
-    PropertySpec::new(
-        "visible-region",
-        PropKind::Str,
-        "x,y,width,height of the picture area to play from an H.265 tile set, in luma samples: only the tiles it overlaps are fetched, and the others come out grey (empty = every tile)",
-    )
-    .with_default(""),
+    VisibleRegionController::PROPERTY,
     COOKIES_PROPERTY,
 ];
 

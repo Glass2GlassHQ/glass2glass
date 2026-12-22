@@ -1937,6 +1937,7 @@ impl MultiOutputElement for Mp4DemuxN {
             return Err(PropError::Unknown);
         };
         match name {
+            "stream" | "track-id" if self.tracks.is_some() => Err(PropError::NotWhileRunning),
             "stream" => {
                 let name = value.as_str().ok_or(PropError::Type)?;
                 *stream = StreamSelect::from_name(name).ok_or(PropError::Value)?;

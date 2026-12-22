@@ -40,7 +40,7 @@ use crate::frame::PipelinePacket;
 use crate::graph::Graph;
 use crate::log::ElementLogName;
 use crate::memory::{DomainSet, GpuDevice, MemoryDomainKind};
-use crate::property::{ElementMetadata, PropError, PropValue, PropertySpec};
+use crate::property::{ElementMetadata, PropError, PropValue, PropertySpec, RunningProperties};
 use crate::query::{AllocationParams, LatencyReport};
 use crate::runtime::channel::{
     bounded, packet_bytes, ProbeAction, ProbeSlot, Receiver, SendError, Sender, SenderSink,
@@ -189,6 +189,10 @@ pub trait DynSourceLoop: ElementBound {
     fn get_property(&self, _name: &str) -> Option<PropValue> {
         None
     }
+
+    fn running_properties(&self) -> Option<alloc::sync::Arc<dyn RunningProperties>> {
+        None
+    }
 }
 
 /// Blanket adapter: every [`SourceLoop`] is usable as a [`DynSourceLoop`]
@@ -315,6 +319,10 @@ impl<T: SourceLoop> DynSourceLoop for T {
     fn get_property(&self, name: &str) -> Option<PropValue> {
         SourceLoop::get_property(self, name)
     }
+
+    fn running_properties(&self) -> Option<alloc::sync::Arc<dyn RunningProperties>> {
+        SourceLoop::running_properties(self)
+    }
 }
 
 /// Forwarding impl so a borrowed `&mut dyn DynSourceLoop` can be boxed into a
@@ -432,6 +440,10 @@ impl<'b> DynSourceLoop for &'b mut (dyn DynSourceLoop + 'b) {
 
     fn get_property(&self, name: &str) -> Option<PropValue> {
         (**self).get_property(name)
+    }
+
+    fn running_properties(&self) -> Option<alloc::sync::Arc<dyn RunningProperties>> {
+        (**self).running_properties()
     }
 }
 

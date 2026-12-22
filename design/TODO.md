@@ -288,9 +288,8 @@ libraries installed.
   fragment is audio, since `parse_fragments` takes the first `moof`'s track.
 - `dashsrc` H.265 tile sets: hidden tiles at their lowest quality instead of
   grey, and `dashin`'s `tile_mode` patterns.
-- Setting a source's or a demuxer's property by name while the graph runs
-  (`GraphMutator::set_property` refuses both), which `dashsrc visible-region`
-  and `qtdemux tile-drop` need.
+- Properties that can change while a source runs (`SourceLoop::running_properties`)
+  in the other sources, only `dashsrc` has one.
 - ROUTE: FEC repair packets.
 - `dashsink route-protocol=dvb-mabr`: take the service identifier as a property.
 - `routesrc protocol=dvb-mabr`: choose one of several multicast sessions, and

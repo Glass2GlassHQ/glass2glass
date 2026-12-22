@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 use alloc::boxed::Box;
-use alloc::string::String;
+use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::future::Future;
@@ -13,7 +13,9 @@ use std::sync::Mutex;
 use g2g_core::log::LogSource;
 use g2g_core::runtime::join_all;
 use g2g_core::time::ticks_to_ns;
-use g2g_core::{g2g_debug, g2g_warn, G2gError};
+use g2g_core::{
+    g2g_debug, g2g_warn, G2gError, PropError, PropKind, PropValue, PropertySpec, RunningProperties,
+};
 
 use crate::dashsrc::{fetch_segment, load_rep, representation_base, seg_url};
 use crate::fetch::{is_origin_failure, FetchRetry};
@@ -83,12 +85,43 @@ pub struct VisibleRegionController {
 }
 
 impl VisibleRegionController {
+    pub(crate) const PROPERTY: PropertySpec = PropertySpec::new(
+        "visible-region",
+        PropKind::Str,
+        "x,y,width,height of the picture area to play from an H.265 tile set, in luma samples: only the tiles it overlaps are fetched, and the others come out grey (empty = every tile)",
+    )
+    .with_default("");
+
     pub fn show(&self, region: Option<VisibleRegion>) {
         *self.region.lock().expect("visible region lock poisoned") = region;
     }
 
     pub fn visible_region(&self) -> Option<VisibleRegion> {
         *self.region.lock().expect("visible region lock poisoned")
+    }
+}
+
+impl RunningProperties for VisibleRegionController {
+    fn set_property(&self, name: &str, value: PropValue) -> Result<(), PropError> {
+        if name != Self::PROPERTY.name {
+            return Err(PropError::Unknown);
+        }
+        let region = value.as_str().ok_or(PropError::Type)?;
+        self.show(match region.trim() {
+            "" => None,
+            region => Some(region.parse().map_err(|_| PropError::Value)?),
+        });
+        Ok(())
+    }
+
+    fn get_property(&self, name: &str) -> Option<PropValue> {
+        (name == Self::PROPERTY.name).then(|| {
+            PropValue::Str(
+                self.visible_region()
+                    .map(|region| region.to_string())
+                    .unwrap_or_default(),
+            )
+        })
     }
 }
 
@@ -418,8 +451,6 @@ pub(crate) fn state_absent_tiles(segments: &mut Vec<u8>, tracks: &[TrackHeader])
 
 #[cfg(test)]
 mod tests {
-    use alloc::string::ToString;
-
     use super::*;
 
     #[test]

@@ -1078,6 +1078,7 @@ impl MultiOutputElement for ScriptRouter {
 
     fn set_property(&mut self, name: &str, value: PropValue) -> Result<(), PropError> {
         match name {
+            "script" | "location" if self.engine.is_some() => Err(PropError::NotWhileRunning),
             "script" => {
                 self.script = value.as_str().ok_or(PropError::Type)?.to_string();
                 Ok(())
