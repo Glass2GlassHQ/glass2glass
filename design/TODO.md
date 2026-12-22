@@ -256,8 +256,11 @@ libraries installed.
 
 ## Adaptive streaming (HLS / DASH)
 
-- `dashsrc` decrypts CENC with a `CencKeyHandle`, as `hlssrc`, `fmp4demux` and
-  `mp4demuxn` do.
+- `qtdemux` and `fmp4demux` take content keys as properties
+  (`decryption-key`, `decryption-keys`), so an encrypted MP4, HLS or DASH stream
+  plays from a launch line.
+- `dashsrc` fetches ClearKey licenses from the MPD's `dashif:Laurl` into the
+  demuxer's `CencKeyHandle`.
 - `mp4mux` encryption: subsample rules for AV1, VP9 and the other codecs it
   writes, a key per track, and progressive (`fragmented=false`) files.
 - `mp4mux` key rotation for live streams: fetch each crypto period's key from a

@@ -2201,6 +2201,18 @@ scoped. A subsample map that overruns its sample is an error, never a partial
 decrypt. A clear track stays a normal demux, and an encrypted track with no key
 fails loud.
 
+### DASH encryption
+
+`dashsrc` forwards encrypted segments unchanged. An MPD names the key id in
+`cenc:default_KID` but never carries the key, so the application registers each
+content key by key id in a `CencKeyHandle` and gives it to the demuxer behind
+`dashsrc`, `Mp4DemuxN::with_cenc_key_handle` or `Fmp4Demux::with_cbcs_key_handle`,
+as ffmpeg's dash demuxer takes `cenc_decryption_keys`. The demuxer picks each
+sample's key by the `tenc` or `seig` key id, so `cenc`, `cbcs` and in-band key
+rotation all decrypt. `Fmp4Demux` decrypts under `hls` or `mp4-cenc`. Shaka
+Packager's raw-key `cenc` and `cbcs` DASH output plays back to the source packets
+(`tools/shaka-dash-cenc-fixtures.sh`, `m2799_dashsrc_cenc`).
+
 ### mp4mux encryption
 
 `mp4mux` (`mp4-cenc`) writes Common Encryption in the fragmented layout, as

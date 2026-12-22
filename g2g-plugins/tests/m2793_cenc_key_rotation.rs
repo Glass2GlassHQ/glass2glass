@@ -11,82 +11,27 @@ mod drm_fixture;
 #[path = "common/hls_mux_fixture.rs"]
 mod hls_mux_fixture;
 
-use g2g_core::frame::FrameTiming;
 use g2g_core::{AsyncElement, MultiInputElement, PropValue};
 use g2g_plugins::cenc::new_key_handle;
 use g2g_plugins::hls::{parse, Playlist};
-use g2g_plugins::mp4muxn::Mp4MuxN;
 use g2g_plugins::mpd::MP4_PROTECTION_SCHEME;
-use g2g_plugins::textencoding::{base64_encode, hex_encode};
+use g2g_plugins::textencoding::base64_encode;
 
 use dash_fixture::{aac_caps, audio_access_units, dash_sink, package, read_mpd, work_dir};
 use drm_fixture::{
-    demux_first_stream, hls_sink, package_hls, try_demux_first_stream, KEY, KID, KID_BYTES,
-    TARGET_DURATION_SECS, WIDEVINE_SYSTEM_ID, WIDEVINE_URN,
+    demux_first_stream, hls_sink, key_pairs, package_hls, rotating_mux, rotating_track,
+    try_demux_first_stream, widevine_v1_pssh, KEY, KID, KID_BYTES, ROTATION_ACCESS_UNITS,
+    SECOND_KEY, SECOND_KID, TARGET_DURATION_SECS, WIDEVINE_URN,
 };
 
-const SECOND_KEY: [u8; 16] = [0x5a; 16];
-const SECOND_KID: [u8; 16] = [0xa5; 16];
-const CRYPTO_PERIOD_MS: u64 = 1000;
-// 40 ms access units: two one-second fragments, one per crypto period
-const ACCESS_UNITS: usize = 50;
 const WIDEVINE_KEY_FORMAT: &str = "urn:uuid:edef8ba9-79d6-4ace-a3c8-27dcd51d21ed";
-
-fn key_pairs() -> String {
-    format!(
-        "{KID}:{KEY},{}:{}",
-        hex_encode(&SECOND_KID),
-        hex_encode(&SECOND_KEY)
-    )
-}
-
-// a version 1 Widevine pssh listing one key id, with an empty data field
-fn widevine_v1_pssh(kid: [u8; 16]) -> Vec<u8> {
-    let mut payload = vec![1, 0, 0, 0];
-    payload.extend_from_slice(&WIDEVINE_SYSTEM_ID);
-    payload.extend_from_slice(&1u32.to_be_bytes());
-    payload.extend_from_slice(&kid);
-    payload.extend_from_slice(&0u32.to_be_bytes());
-    let mut pssh = ((payload.len() + 8) as u32).to_be_bytes().to_vec();
-    pssh.extend_from_slice(b"pssh");
-    pssh.extend_from_slice(&payload);
-    pssh
-}
-
-fn rotating_mux(scheme: &str, keys: &str, pssh: &[u8]) -> Mp4MuxN {
-    let mut mux = dash_fixture::cmaf_mux();
-    for (name, value) in [
-        ("encryption-scheme", scheme),
-        ("encryption-keys", keys),
-        ("encryption-pssh", &base64_encode(pssh)),
-    ] {
-        mux.set_property(name, PropValue::Str(value.into()))
-            .unwrap();
-    }
-    mux.set_property("crypto-period-duration", PropValue::Uint(CRYPTO_PERIOD_MS))
-        .unwrap();
-    mux
-}
-
-fn both_widevine_boxes() -> Vec<u8> {
-    [widevine_v1_pssh(KID_BYTES), widevine_v1_pssh(SECOND_KID)].concat()
-}
-
-async fn rotating_track(scheme: &str) -> Vec<(Vec<u8>, FrameTiming)> {
-    dash_fixture::mux(
-        rotating_mux(scheme, &key_pairs(), &both_widevine_boxes()),
-        &aac_caps(),
-        &audio_access_units(ACCESS_UNITS),
-    )
-    .await
-}
 
 #[tokio::test]
 async fn each_crypto_period_decrypts_only_with_its_own_key() {
     let clear_track = dash_fixture::mux(
         dash_fixture::cmaf_mux(),
         &aac_caps(),
-        &audio_access_units(ACCESS_UNITS),
+        &audio_access_units(ROTATION_ACCESS_UNITS),
     )
     .await;
     let clear = demux_first_stream(&dash_fixture::concat(&clear_track), None).await;
@@ -204,7 +149,7 @@ async fn rotation_refuses_settings_it_cannot_honour() {
     mux.configure_pipeline(0, &aac_caps()).unwrap();
     let mut sink = hls_mux_fixture::CaptureSink::default();
     let mut result = Ok(());
-    for (bytes, timing) in audio_access_units(ACCESS_UNITS) {
+    for (bytes, timing) in audio_access_units(ROTATION_ACCESS_UNITS) {
         result = mux
             .process(0, hls_mux_fixture::frame(bytes, timing), &mut sink)
             .await;

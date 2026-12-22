@@ -32,7 +32,7 @@ use g2g_core::{
 };
 
 use crate::cenc::CencTrack;
-#[cfg(feature = "hls")]
+#[cfg(any(feature = "hls", feature = "mp4-cenc"))]
 use crate::cenc::SampleCrypt;
 use crate::demuxseek::DemuxSeek;
 use crate::fifobuffer::FifoBuffer;
@@ -63,8 +63,8 @@ pub struct Fmp4Demux {
     need_param_sets: bool,
     /// cbcs decryption key (shared with `HlsSrc`); the constant IV comes from the
     /// init segment's `tenc`. Without it an encrypted track fails loud.
-    #[cfg(feature = "hls")]
-    cbcs_key: Option<crate::sampleaesdecrypt::SampleAesKeyHandle>,
+    #[cfg(any(feature = "hls", feature = "mp4-cenc"))]
+    cbcs_key: Option<crate::cenc::CencKeyHandle>,
     caps_sent: bool,
     /// Byte offset of the next box to leave `buffer`, in the stream as received.
     /// A rotating `#EXT-X-KEY` publishes its key against this coordinate, so a
@@ -93,7 +93,7 @@ impl Fmp4Demux {
             fragment_starts: FragmentStarts::default(),
             out_codec: VideoCodec::H264,
             need_param_sets: true,
-            #[cfg(feature = "hls")]
+            #[cfg(any(feature = "hls", feature = "mp4-cenc"))]
             cbcs_key: None,
             caps_sent: false,
             stream_pos: 0,
@@ -129,11 +129,8 @@ impl Fmp4Demux {
     /// Share the cbcs key handle a `HlsSrc` publishes into (the auto-wired HLS
     /// SAMPLE-AES path for fMP4/CMAF). The decryptor pairs it with the constant
     /// IV from the segment's `tenc`.
-    #[cfg(feature = "hls")]
-    pub fn with_cbcs_key_handle(
-        mut self,
-        handle: crate::sampleaesdecrypt::SampleAesKeyHandle,
-    ) -> Self {
+    #[cfg(any(feature = "hls", feature = "mp4-cenc"))]
+    pub fn with_cbcs_key_handle(mut self, handle: crate::cenc::CencKeyHandle) -> Self {
         self.cbcs_key = Some(handle);
         self
     }
@@ -144,7 +141,7 @@ impl Fmp4Demux {
     /// mid-stream key rotation switches at the right segment). The scheme, IV and
     /// pattern come from the sample's own crypto (`tenc` defaults folded with the
     /// fragment's aux info and `seig` groups).
-    #[cfg(feature = "hls")]
+    #[cfg(any(feature = "hls", feature = "mp4-cenc"))]
     fn parse_fragment_samples(
         &mut self,
         frag: &[u8],
@@ -184,8 +181,8 @@ impl Fmp4Demux {
         )
     }
 
-    /// Without the `hls` feature there is no AES: an encrypted track fails loud.
-    #[cfg(not(feature = "hls"))]
+    /// Without the `hls` or `mp4-cenc` feature there is no AES: an encrypted track fails loud.
+    #[cfg(not(any(feature = "hls", feature = "mp4-cenc")))]
     fn parse_fragment_samples(
         &mut self,
         frag: &[u8],

@@ -13,22 +13,17 @@ mod hls_mux_fixture;
 #[path = "common/http_routes.rs"]
 mod http_routes;
 
-use g2g_core::frame::{Frame, FrameTiming, PipelinePacket};
 use g2g_core::runtime::SourceLoop;
-use g2g_core::{
-    AsyncElement, ByteStreamEncoding, Caps, G2gError, MultiInputElement, MultiOutputElement,
-    MultiOutputSink, PropValue, PushOutcome,
-};
+use g2g_core::{AsyncElement, ByteStreamEncoding, PropValue};
 use g2g_plugins::cenc::new_key_handle;
 use g2g_plugins::hlssrc::HlsSrc;
-use g2g_plugins::mp4demuxn::{forwardable_streams, Mp4DemuxN, Mp4Port};
-use g2g_plugins::mp4muxn::Mp4MuxN;
 use g2g_plugins::mpd::MP4_PROTECTION_SCHEME;
 use g2g_plugins::textencoding::base64_decode;
 
 use dash_fixture::{dash_sink, package, read_mpd, work_dir};
 use drm_fixture::{
-    demux_first_stream, hls_sink, package_hls, ByteQueue, KEY, KID, KID_BYTES, TARGET_DURATION_SECS,
+    cmaf_track, demux_first_stream, hls_sink, package_hls, ByteQueue, KEY, KID, KID_BYTES,
+    TARGET_DURATION_SECS,
 };
 use hls_mux_fixture::bytestream;
 
@@ -38,78 +33,6 @@ const KEY_BYTES: [u8; 16] = [
 const KID_UUID: &str = "10213243-5465-7687-98a9-bacbdcedfe0f";
 const COMMON_SYSTEM_URN: &str = "urn:uuid:1077efec-c0b2-4d02-ace3-3c1e52e2fb4b";
 const KEY_FILE: &str = "k.key";
-const FRAGMENT_MS: u64 = 100;
-
-fn fixture(name: &str) -> Vec<u8> {
-    let path = format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"));
-    std::fs::read(&path).unwrap_or_else(|e| panic!("read {path}: {e}"))
-}
-
-// av_h264_aac.mp4's video track: its caps and timed access units
-async fn video_source() -> (Caps, Vec<(Vec<u8>, FrameTiming)>) {
-    let file = fixture("av_h264_aac.mp4");
-    let video = forwardable_streams(&file).remove(0);
-    let mut demux = Mp4DemuxN::new(vec![Mp4Port {
-        track_id: video.track_id,
-        caps: video.caps.clone(),
-    }]);
-    demux
-        .configure_pipeline(&bytestream(ByteStreamEncoding::IsoBmff))
-        .unwrap();
-    struct Timed(Vec<(Vec<u8>, FrameTiming)>, Option<Caps>);
-    impl MultiOutputSink for Timed {
-        fn poll_push_to(
-            &mut self,
-            _cx: &mut core::task::Context<'_>,
-            _port: usize,
-            packet_slot: &mut Option<PipelinePacket>,
-        ) -> core::task::Poll<Result<PushOutcome, G2gError>> {
-            match packet_slot.take() {
-                Some(PipelinePacket::CapsChanged(caps)) => self.1 = Some(caps),
-                Some(PipelinePacket::DataFrame(frame)) => self.0.push((
-                    frame.domain.require_system_slice("test").unwrap().to_vec(),
-                    frame.timing,
-                )),
-                _ => {}
-            }
-            core::task::Poll::Ready(Ok(PushOutcome::Accepted))
-        }
-
-        fn port_count(&self) -> usize {
-            1
-        }
-    }
-    let mut out = Timed(Vec::new(), None);
-    let bytes = Frame::from_system_bytes(file, FrameTiming::default(), 0);
-    demux
-        .process(PipelinePacket::DataFrame(bytes), &mut out)
-        .await
-        .unwrap();
-    demux.process(PipelinePacket::Eos, &mut out).await.unwrap();
-    (out.1.unwrap_or(video.caps), out.0)
-}
-
-fn cmaf_mux(scheme: &str) -> Mp4MuxN {
-    let mut mux = Mp4MuxN::new(1)
-        .with_cmaf(true)
-        .with_fragment_duration_ms(FRAGMENT_MS);
-    if scheme != "none" {
-        for (name, value) in [
-            ("encryption-scheme", scheme),
-            ("encryption-key", KEY),
-            ("encryption-kid", KID),
-        ] {
-            mux.set_property(name, PropValue::Str(value.into()))
-                .unwrap();
-        }
-    }
-    mux
-}
-
-async fn cmaf_track(scheme: &str) -> Vec<(Vec<u8>, FrameTiming)> {
-    let (caps, access_units) = video_source().await;
-    dash_fixture::mux(cmaf_mux(scheme), &caps, &access_units).await
-}
 
 #[tokio::test]
 async fn hlssrc_plays_a_cbcs_hls_stream_back_to_the_clear_access_units() {

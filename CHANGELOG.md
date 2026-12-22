@@ -6,6 +6,7 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M2799: `dashsrc` streams encrypted with `cenc` or `cbcs`, key rotation included, decrypt in `qtdemux` and `fmp4demux` from a `CencKeyHandle`.
 - M2793: `mp4mux encryption-keys=` and `crypto-period-duration=` rotate the CENC key in-band through `seig` sample groups.
 - M2792: `hlssink` writes one key tag per DRM system (Widevine, PlayReady, FairPlay) and `SAMPLE-AES-CTR` for `cenc`, and `hlsmultivariantsink` lists them as session keys.
 - M2791: `dashsink` writes `dashif:Laurl` license URLs and PlayReady's `mspr:pro`.
