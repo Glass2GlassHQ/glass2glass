@@ -256,6 +256,15 @@ libraries installed.
 
 ## Adaptive streaming (HLS / DASH)
 
+- `dashsink` multi-period MPDs: start a new Period at a splice point, so an ad
+  can replace a stretch of content (GPAC issue #3022).
+- `dashsink` events: SCTE-35 splice signals as an MPD `EventStream` and as
+  in-band `emsg` boxes in the segments (GPAC issue #3342).
+- `dashsink` low-latency DASH: write `availabilityTimeOffset` and
+  `availabilityTimeComplete="false"` when `mp4mux chunk-duration` sends chunks
+  ahead of the whole segment.
+- `dashsink` MPEG-TS segments, as GPAC's `muxtype=ts` writes them.
+- An MPD from an HLS playlist (GPAC's `MP4Box -mpd`, issue #290).
 - An encrypted HLS fMP4 stream plays from a launch line: `hlssrc` refuses
   `SAMPLE-AES` without a key store wired in code and refuses DRM-only
   `KEYFORMAT`s, so `fmp4demux decryption-keys` never sees the segments.
