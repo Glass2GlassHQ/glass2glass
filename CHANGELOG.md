@@ -6,6 +6,10 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M3016: `shmsink` and `shmsrc` pass system memory between processes on Windows.
+- M3015: `mfencode` drops pixel-derived metadata and keeps captions on their own frame.
+- M3014: `mfdecode` tags its raw output with the stream's colorimetry.
+- M3013: `mfencode` writes the caps colorimetry and pixel aspect ratio into the bitstream.
 - M3033: an audio sink's clock keeps the right rate and time when the device's first position reading is late.
 - M3027: `atscmux` writes an ATSC transport stream with the PSIP channel and time tables.
 - M3026: `mpegpsmux` muxes H.264, MPEG-2, MPEG audio, AAC and AC-3 into an MPEG program stream.
