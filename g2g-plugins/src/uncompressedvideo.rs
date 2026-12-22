@@ -37,6 +37,8 @@ const RAW_VIDEO_STREAM_NAMES: &[(&str, RawVideoFormat)] = &[
     ("raw-bgrx", RawVideoFormat::Bgrx8),
     ("raw-rgb", RawVideoFormat::Rgb8),
     ("raw-argb", RawVideoFormat::Argb8),
+    ("raw-rgba", RawVideoFormat::Rgba8),
+    ("raw-bgra", RawVideoFormat::Bgra8),
 ];
 
 const MAX_DIM: u32 = 65_535;

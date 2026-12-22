@@ -2263,7 +2263,7 @@ label is one of the AVC profiles, MPEG-4 Visual for its coding label, MPEG-2
 otherwise), D-10, AVC, JPEG 2000, VC-3 (`DnxHd`), ProRes (the variant from the
 picture coding label), A-law, and PCM (16, 24 or 32-bit from `QuantizationBits`). A
 WAVE descriptor under Avid's private container label is PCM too. The hook names
-every other essence (uncompressed picture) to `decodebin`, which
+every other essence to `decodebin`, which
 fails with no decoder for it. A run-in of under 64 KiB before the header
 partition is skipped. Partition offsets in the random index pack count from the
 header partition, so the demuxer adds the run-in to them. A KLV key is either a
@@ -2297,6 +2297,14 @@ with the matching `BodySID` and the largest `BodyOffset` at or below the offset.
 The byte count begins at the first essence key, or after that key and length
 for clip-wrapped and OP-Atom essence. A segment of constant-size edit units with an `IndexDuration` of
 0, as ffmpeg's OP-Atom muxer writes, covers the whole essence.
+
+Uncompressed pictures are `Caps::RawVideo` at the stored size: 8-bit 4:2:2 in
+UYVY or YUY2 order from a CDCI descriptor, and the 8-bit RGB orders an RGBA
+descriptor's `PixelLayout` names. The descriptor gives 4:2:2 as a horizontal
+subsampling of 2, and gst's `mxfmux` writes 1. The bytes that `ImageStartOffset`
+and `ImageEndOffset` count are cut, and a picture of any other size fails the
+read. A layout with no `RawVideoFormat` is named to `decodebin` as an uncompressed
+picture.
 
 DV-DIF pictures go out under the RIFF tag `dvsd`, as DV from an AVI file does,
 with a `BITMAPINFOHEADER` as a frame of its own ahead of the first one. The tag is

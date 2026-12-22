@@ -73,3 +73,10 @@ ffmpeg -v error -y -i "$alaw" -f s16le "$alaw.s16le"
 dv=(-f lavfi -i testsrc2=size=720x480:rate=30000/1001 -c:v dvvideo -pix_fmt yuv411p)
 ffmpeg -v error -y "${dv[@]}" -frames:v 1 -f mxf "$fixtures/mxf_dv25.mxf"
 ffmpeg -v error -y "${dv[@]}" -frames:v 2 -f mxf_opatom "$fixtures/mxf_dv25_opatom.mxf"
+
+# gst's mxfmux writes the generic container's uncompressed picture mapping, which ffmpeg cannot
+for format in UYVY YUY2 RGB BGR RGBA BGRA BGRx; do
+    gst-launch-1.0 -q videotestsrc num-buffers=2 \
+        ! "video/x-raw,format=$format,width=16,height=8,framerate=25/1" \
+        ! mxfmux ! filesink location="$fixtures/mxf_raw_$format.mxf"
+done

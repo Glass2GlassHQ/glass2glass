@@ -6,7 +6,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use g2g_core::{AudioFormat, CodecTag, ProResVariant, TagNamespace, VideoCodec};
+use g2g_core::{AudioFormat, CodecTag, ProResVariant, RawVideoFormat, TagNamespace, VideoCodec};
 
 use crate::bereader::{be_u16, be_u32, be_u64};
 
@@ -367,7 +367,9 @@ const TIMELINE_TRACK: u8 = 0x3b;
 const SEQUENCE: u8 = 0x0f;
 const ESSENCE_CONTAINER_DATA: u8 = 0x23;
 const MULTIPLE_DESCRIPTOR: u8 = 0x44;
-const PICTURE_DESCRIPTORS: [u8; 4] = [0x27, 0x28, 0x29, 0x51];
+const CDCI_DESCRIPTOR: u8 = 0x28;
+const RGBA_DESCRIPTOR: u8 = 0x29;
+const PICTURE_DESCRIPTORS: [u8; 4] = [0x27, CDCI_DESCRIPTOR, RGBA_DESCRIPTOR, 0x51];
 const WAVE_DESCRIPTOR: u8 = 0x48;
 const SOUND_DESCRIPTORS: [u8; 3] = [0x42, 0x47, WAVE_DESCRIPTOR];
 
@@ -390,6 +392,13 @@ const DISPLAY_WIDTH_TAG: u16 = 0x3209;
 const DISPLAY_HEIGHT_TAG: u16 = 0x3208;
 const FRAME_LAYOUT_TAG: u16 = 0x320c;
 const PICTURE_CODING_TAG: u16 = 0x3201;
+const IMAGE_START_OFFSET_TAG: u16 = 0x3213;
+const IMAGE_END_OFFSET_TAG: u16 = 0x3214;
+const COMPONENT_DEPTH_TAG: u16 = 0x3301;
+const HORIZONTAL_SUBSAMPLING_TAG: u16 = 0x3302;
+const VERTICAL_SUBSAMPLING_TAG: u16 = 0x3308;
+const REVERSED_BYTE_ORDER_TAG: u16 = 0x330b;
+const PIXEL_LAYOUT_TAG: u16 = 0x3401;
 const AUDIO_SAMPLING_RATE_TAG: u16 = 0x3d03;
 const CHANNEL_COUNT_TAG: u16 = 0x3d07;
 const QUANTIZATION_BITS_TAG: u16 = 0x3d01;
@@ -407,6 +416,14 @@ pub(crate) enum Essence {
         codec: VideoCodec,
         width: u32,
         height: u32,
+    },
+    RawVideo {
+        format: RawVideoFormat,
+        width: u32,
+        height: u32,
+        // bytes of each stored picture ahead of its pixels and behind them
+        padding_before: u32,
+        padding_after: u32,
     },
     Pcm {
         format: AudioFormat,
@@ -583,40 +600,31 @@ const JPEG2000_MAPPING: u8 = 0x0c;
 const AVC_MAPPING: u8 = 0x10;
 const VC3_MAPPING: u8 = 0x11;
 const PRORES_MAPPING: u8 = 0x1c;
-// the generic container mappings the demuxer reads no essence from, by the name decodebin reports
-const UNREAD_MAPPINGS: [(u8, &str); 1] = [(0x05, "uncompressed picture")];
+const UNCOMPRESSED_MAPPING: u8 = 0x05;
 
 pub(crate) fn essence_container_name(label: &Label) -> String {
     if *label == AVID_ESSENCE_CONTAINER {
         return String::from("Avid essence");
     }
-    let mapping = label_starts_with(label, &CONTAINER_LABEL)
-        .then(|| {
-            UNREAD_MAPPINGS
-                .iter()
-                .find(|(mapping, _)| *mapping == label[13])
-        })
-        .flatten();
-    match mapping {
-        Some((_, name)) => String::from(*name),
-        None => {
-            let hex: String = label.iter().map(|byte| format!("{byte:02x}")).collect();
-            format!("MXF essence container {hex}")
-        }
+    // one whose pixel layout has no raw video format here
+    if label_starts_with(label, &CONTAINER_LABEL) && label[13] == UNCOMPRESSED_MAPPING {
+        return String::from("uncompressed picture");
     }
+    let hex: String = label.iter().map(|byte| format!("{byte:02x}")).collect();
+    format!("MXF essence container {hex}")
 }
 
 // byte 14 of the sound mappings: bwf and aes3, each frame then clip wrapped
 const PCM_CLIP_WRAPPINGS: [u8; 2] = [0x02, 0x04];
 const ALAW_CLIP_WRAPPING: u8 = 0x02;
-// byte 15 of the dv mapping, smpte st 383
+// byte 15 of the dv and uncompressed picture mappings, smpte st 383 and 384
 const PICTURE_CLIP_WRAPPING: u8 = 0x02;
 
 fn names_clip_wrapping(container: &Label) -> bool {
     match container[13] {
         PCM_MAPPING => PCM_CLIP_WRAPPINGS.contains(&container[14]),
         ALAW_MAPPING => container[14] == ALAW_CLIP_WRAPPING,
-        DV_MAPPING => container[15] == PICTURE_CLIP_WRAPPING,
+        DV_MAPPING | UNCOMPRESSED_MAPPING => container[15] == PICTURE_CLIP_WRAPPING,
         _ => false,
     }
 }
@@ -651,6 +659,9 @@ fn essence(descriptor: &LocalSet) -> Option<Essence> {
     }
     if mapping == D10_MAPPING && SOUND_DESCRIPTORS.contains(&descriptor.kind) {
         return pcm(descriptor, PcmPacking::D10Aes3);
+    }
+    if mapping == UNCOMPRESSED_MAPPING {
+        return uncompressed_picture(descriptor);
     }
     let coding = descriptor
         .label(PICTURE_CODING_TAG)
@@ -695,6 +706,76 @@ fn essence(descriptor: &LocalSet) -> Option<Essence> {
     })
 }
 
+// an rgba descriptor's pixel layout: each component's letter then its bit depth
+const PIXEL_LAYOUTS: [(&[u8], RawVideoFormat); 6] = [
+    (b"R\x08G\x08B\x08", RawVideoFormat::Rgb8),
+    (b"B\x08G\x08R\x08", RawVideoFormat::Bgr8),
+    (b"R\x08G\x08B\x08A\x08", RawVideoFormat::Rgba8),
+    (b"B\x08G\x08R\x08A\x08", RawVideoFormat::Bgra8),
+    (b"A\x08R\x08G\x08B\x08", RawVideoFormat::Argb8),
+    (b"B\x08G\x08R\x08F\x08", RawVideoFormat::Bgrx8),
+];
+
+const PACKED_422_FORMATS: [RawVideoFormat; 2] = [RawVideoFormat::Uyvy, RawVideoFormat::Yuyv];
+
+pub(crate) fn uncompressed_formats() -> impl Iterator<Item = RawVideoFormat> {
+    PIXEL_LAYOUTS
+        .into_iter()
+        .map(|(_, format)| format)
+        .chain(PACKED_422_FORMATS)
+}
+
+fn uncompressed_picture(descriptor: &LocalSet) -> Option<Essence> {
+    let format = match descriptor.kind {
+        RGBA_DESCRIPTOR => {
+            let layout = descriptor.item(PIXEL_LAYOUT_TAG)?;
+            PIXEL_LAYOUTS
+                .into_iter()
+                .find(|(components, _)| {
+                    layout
+                        .strip_prefix(*components)
+                        .is_some_and(|rest| rest.first().is_none_or(|&code| code == 0))
+                })
+                .map(|(_, format)| format)?
+        }
+        CDCI_DESCRIPTOR => packed_422(descriptor)?,
+        _ => return None,
+    };
+    let stored_height = descriptor.u32(STORED_HEIGHT_TAG)?;
+    let height = match descriptor.u8(FRAME_LAYOUT_TAG) {
+        None | Some(FULL_FRAME) => stored_height,
+        Some(MIXED_FIELDS) => stored_height.checked_mul(2)?,
+        _ => return None,
+    };
+    let width = descriptor.u32(STORED_WIDTH_TAG)?;
+    (width > 0 && height > 0).then(|| Essence::RawVideo {
+        format,
+        width,
+        height,
+        padding_before: descriptor.u32(IMAGE_START_OFFSET_TAG).unwrap_or(0),
+        padding_after: descriptor.u32(IMAGE_END_OFFSET_TAG).unwrap_or(0),
+    })
+}
+
+fn packed_422(descriptor: &LocalSet) -> Option<RawVideoFormat> {
+    // gst's mxfmux writes a depth of 0
+    let eight_bit = matches!(descriptor.u32(COMPONENT_DEPTH_TAG), None | Some(0 | 8));
+    let subsampling = (
+        descriptor.u32(HORIZONTAL_SUBSAMPLING_TAG)?,
+        descriptor.u32(VERTICAL_SUBSAMPLING_TAG).unwrap_or(0),
+    );
+    // smpte st 377-1 divides the width by 2, gst's mxfmux writes the power of two
+    if !eight_bit || !matches!(subsampling, (2, 0 | 1) | (1, 0)) {
+        return None;
+    }
+    let [luma_second, luma_first] = PACKED_422_FORMATS;
+    Some(match descriptor.u8(REVERSED_BYTE_ORDER_TAG) {
+        None | Some(0) => luma_second,
+        Some(_) => luma_first,
+    })
+}
+
+const FULL_FRAME: u8 = 0;
 // smpte st 377-1 frame layouts whose stored height is one field's
 const SEPARATE_FIELDS: u8 = 1;
 const MIXED_FIELDS: u8 = 3;
@@ -1116,7 +1197,6 @@ mod tests {
 
     #[test]
     fn an_unread_mapping_is_named() {
-        const UNCOMPRESSED_MAPPING: u8 = 0x05;
         let mpeg_container = [CONTAINER_LABEL.as_slice(), &[MPEG_ES_MAPPING]].concat();
         let uncompressed =
             with_labels_rewritten(MPEG2_PCM, &mpeg_container, 13, &[UNCOMPRESSED_MAPPING]);

@@ -20,7 +20,8 @@ use g2g_core::{
     pcm_from_gst_format, pcm_gst_format, AudioFormat, BusHandle, BusMessage, ByteStreamEncoding,
     Caps, CapsConstraint, CapsSet, ConfigureOutcome, Dim, ElementMetadata, G2gError,
     MultiOutputElement, MultiOutputSink, PadTemplate, PadTemplates, ProResVariant, PropError,
-    PropKind, PropValue, PropertySpec, Rate, Stream, StreamCollection, StreamType, VideoCodec,
+    PropKind, PropValue, PropertySpec, Rate, RawVideoFormat, Stream, StreamCollection, StreamType,
+    VideoCodec,
 };
 
 use crate::avidemux::{audio_caps, pcm_alternatives};
@@ -28,17 +29,25 @@ use crate::demuxseek::{DemuxSeek, TailRead};
 use crate::mkvdemux::{prores_stream_from_str, prores_stream_str};
 use crate::mxf::{
     d10_pcm, header_partition_metadata, index_segment, key_kind, partition_pack, random_index_pack,
-    random_index_pack_len, read_klv, whole_klv, Essence, EssenceTrack, IndexEntry, IndexSegment,
-    KeyKind, Klv, KlvError, PartitionPack, PcmPacking, Rational, DV_CODEC, DV_FOURCC,
-    MAX_D10_SOUND_BYTES, QUANTIZATION_FORMATS,
+    random_index_pack_len, read_klv, uncompressed_formats, whole_klv, Essence, EssenceTrack,
+    IndexEntry, IndexSegment, KeyKind, Klv, KlvError, PartitionPack, PcmPacking, Rational,
+    DV_CODEC, DV_FOURCC, MAX_D10_SOUND_BYTES, QUANTIZATION_FORMATS,
 };
 use crate::oneport::OnePortElement;
 use crate::typefind::container_video_caps;
+use crate::uncompressedvideo::{
+    raw_video_caps, raw_video_placeholder_caps, raw_video_stream_from_str, raw_video_stream_str,
+};
 
 fn input_caps() -> Caps {
     Caps::ByteStream {
         encoding: ByteStreamEncoding::Mxf,
     }
+}
+
+fn framerate(edit_rate: Rational) -> Rate {
+    framerate_q16_from_fraction(edit_rate.numerator, edit_rate.denominator)
+        .map_or(crate::typefind::PLACEHOLDER_FRAMERATE, Rate::Fixed)
 }
 
 pub(crate) fn track_caps(track: &EssenceTrack) -> Caps {
@@ -47,20 +56,27 @@ pub(crate) fn track_caps(track: &EssenceTrack) -> Caps {
             codec,
             width,
             height,
-        } => {
-            let edit_rate = track.edit_rate;
-            let framerate = framerate_q16_from_fraction(edit_rate.numerator, edit_rate.denominator)
-                .map_or(crate::typefind::PLACEHOLDER_FRAMERATE, Rate::Fixed);
-            Caps::CompressedVideo {
-                codec,
-                width: Dim::Fixed(width),
-                height: Dim::Fixed(height),
-                framerate,
-                colorimetry: g2g_core::Colorimetry::UNKNOWN,
-                pixel_aspect: g2g_core::PixelAspect::Any,
-                alignment: crate::annexb::sample_alignment(codec),
-            }
-        }
+        } => Caps::CompressedVideo {
+            codec,
+            width: Dim::Fixed(width),
+            height: Dim::Fixed(height),
+            framerate: framerate(track.edit_rate),
+            colorimetry: g2g_core::Colorimetry::UNKNOWN,
+            pixel_aspect: g2g_core::PixelAspect::Any,
+            alignment: crate::annexb::sample_alignment(codec),
+        },
+        Essence::RawVideo {
+            format,
+            width,
+            height,
+            ..
+        } => raw_video_caps(
+            format,
+            Dim::Fixed(width),
+            Dim::Fixed(height),
+            framerate(track.edit_rate),
+            g2g_core::PixelAspect::Any,
+        ),
         Essence::Pcm {
             format,
             channels,
@@ -93,12 +109,16 @@ fn leading_config(essence: Essence) -> Option<Vec<u8>> {
 }
 
 fn is_video(track: &EssenceTrack) -> bool {
-    matches!(track.essence, Essence::Video { .. })
+    matches!(
+        track.essence,
+        Essence::Video { .. } | Essence::RawVideo { .. }
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MxfStream {
     Video(VideoCodec),
+    RawVideo(RawVideoFormat),
     Pcm(AudioFormat),
 }
 
@@ -119,6 +139,7 @@ impl MxfStream {
     fn of(track: &EssenceTrack) -> Self {
         match track.essence {
             Essence::Video { codec, .. } => MxfStream::Video(codec),
+            Essence::RawVideo { format, .. } => MxfStream::RawVideo(format),
             Essence::Pcm { format, .. } => MxfStream::Pcm(format),
         }
     }
@@ -133,6 +154,7 @@ impl MxfStream {
                     .map(|variant| VideoCodec::ProRes { variant }),
             )
             .map(MxfStream::Video)
+            .chain(uncompressed_formats().map(MxfStream::RawVideo))
             .chain(
                 QUANTIZATION_FORMATS
                     .into_iter()
@@ -148,6 +170,8 @@ impl MxfStream {
                 .into_iter()
                 .find_map(|(name, known)| (known == codec).then_some(name))
                 .expect("the mxf header parser maps only the codecs VIDEO_STREAM_NAMES lists"),
+            MxfStream::RawVideo(format) => raw_video_stream_str(format)
+                .expect("every format of uncompressed_formats has a stream name"),
             MxfStream::Pcm(AudioFormat::Alaw) => ALAW_STREAM,
             MxfStream::Pcm(format) => pcm_gst_format(format).expect("mxf sound is pcm"),
         }
@@ -160,6 +184,10 @@ impl MxfStream {
             .or_else(|| prores_stream_from_str(name).map(|variant| VideoCodec::ProRes { variant }));
         if let Some(codec) = codec {
             return Some(MxfStream::Video(codec));
+        }
+        let raw = raw_video_stream_from_str(name);
+        if let Some(format) = raw.filter(|raw| uncompressed_formats().any(|known| known == *raw)) {
+            return Some(MxfStream::RawVideo(format));
         }
         if name == ALAW_STREAM {
             return Some(MxfStream::Pcm(AudioFormat::Alaw));
@@ -174,6 +202,7 @@ impl MxfStream {
     fn placeholder_caps(self) -> Vec<Caps> {
         match self {
             MxfStream::Video(codec) => Vec::from([container_video_caps(codec)]),
+            MxfStream::RawVideo(format) => Vec::from([raw_video_placeholder_caps(format)]),
             MxfStream::Pcm(AudioFormat::Alaw) => Vec::from([audio_caps(AudioFormat::Alaw, 0, 0)]),
             // a lone rate and channel wildcard cannot fixate
             MxfStream::Pcm(format) => pcm_alternatives(format),
@@ -456,6 +485,40 @@ const LOG_CATEGORY: &str = "mxfdemux";
 fn malformed(reason: &str) -> G2gError {
     g2g_core::g2g_error!(Target::category(LOG_CATEGORY), "{reason}");
     G2gError::CapsMismatch
+}
+
+// the tight picture inside a stored uncompressed one, `None` for compressed essence
+fn picture_pixels(essence: Essence, stored: &[u8]) -> Result<Option<&[u8]>, G2gError> {
+    let Essence::RawVideo {
+        format,
+        width,
+        height,
+        padding_before,
+        padding_after,
+    } = essence
+    else {
+        return Ok(None);
+    };
+    let picture = usize::try_from(padding_before)
+        .ok()
+        .zip(usize::try_from(padding_after).ok())
+        .and_then(|(before, after)| {
+            let end = stored.len().checked_sub(after)?;
+            stored.get(before..end)
+        })
+        .filter(|picture| format.unpadded_frame_bytes(width, height) == Some(picture.len() as u64))
+        .ok_or_else(|| malformed("mxf: uncompressed picture of an unexpected size"))?;
+    Ok(Some(picture))
+}
+
+fn opens_a_gop(essence: Essence, picture: &[u8]) -> bool {
+    match essence {
+        Essence::Video { codec, .. } => {
+            codec == DV_CODEC || crate::annexb::au_is_keyframe(codec, picture)
+        }
+        Essence::RawVideo { .. } => true,
+        Essence::Pcm { .. } => false,
+    }
 }
 
 fn sample_block(essence: Essence) -> Option<u64> {
@@ -1033,8 +1096,10 @@ impl MxfDemuxN {
         out: &mut dyn MultiOutputSink,
     ) -> Result<(), G2gError> {
         let track = &self.tracks[port];
-        let Essence::Video { codec, .. } = track.essence else {
-            unreachable!("pictures come from picture tracks");
+        let essence = track.essence;
+        let data = match picture_pixels(essence, &data)? {
+            Some(pixels) => pixels.to_vec(),
+            None => data,
         };
         let stored = self.positions[port];
         self.positions[port] += 1;
@@ -1051,13 +1116,16 @@ impl MxfDemuxN {
                 .index
                 .entry(stored)
                 .is_some_and(|entry| entry.random_access))
-            || codec == DV_CODEC
-            || crate::annexb::au_is_keyframe(codec, &data);
+            || opens_a_gop(essence, &data);
         let data = if keyframe
             && track.mpeg4_config.is_some()
             && !crate::mpeg4videoparse::has_vol_header(&data)
         {
-            crate::annexb::prepend_param_sets(&data, track.mpeg4_config.as_slice(), codec)
+            crate::annexb::prepend_param_sets(
+                &data,
+                track.mpeg4_config.as_slice(),
+                VideoCodec::Mpeg4Part2,
+            )
         } else {
             data
         };
@@ -1505,7 +1573,7 @@ static ONE_PORT_PROPS: &[PropertySpec] = &[
     PropertySpec::new(
         "stream",
         PropKind::Str,
-        "essence to emit: h264 | mpeg2 | mpeg4 | jpeg2000 | dnxhd | dv | prores-proxy | prores-lt | prores-standard | prores-hq | prores-4444 | prores-4444xq | S16LE | S24LE | S32LE | alaw",
+        "essence to emit: h264 | mpeg2 | mpeg4 | jpeg2000 | dnxhd | dv | raw-<format> (uncompressed pictures: yuy2, uyvy, rgb, bgr, rgba, bgra, argb, bgrx) | prores-proxy | prores-lt | prores-standard | prores-hq | prores-4444 | prores-4444xq | S16LE | S24LE | S32LE | alaw",
     )
     .with_default("h264"),
     PropertySpec::new(
