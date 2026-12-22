@@ -271,8 +271,6 @@ libraries installed.
 - `dashsrc low-latency`: push an MPEG-TS segment on while it is being fetched.
 - `g2g-discover --mpd`: a trick mode AdaptationSet for fMP4 I-frame ranges that end
   inside an `mdat`, which needs new segment files with one whole fragment each.
-- `mp4mux key-usage-rules`: rules that filter on frame rate or HDR, and rules
-  with several filters.
 - `mp4mux key-server-aws-region`: credentials from an AWS profile or an instance
   role, beside the environment variables.
 - `mpegtsmux` SAMPLE-AES for E-AC-3, once `mpegtsmux` carries E-AC-3.

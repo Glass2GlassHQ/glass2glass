@@ -2729,10 +2729,15 @@ for one content key, with the scheme as `commonEncryptionScheme`, a `PSSH` for
 each system, and one usage rule with `intendedTrackType="ALL"`, so every track
 takes the key. `key-usage-rules` asks for a key per rule instead, for example
 `SD:video:maxPixels=589824,HD:video:minPixels=589825,AUDIO:audio`: each rule
-is a free track type name, `video` or `audio`, and an optional range of pixels
-or channels, one filter per rule. A track takes the last rule that covers the
-size it has at the first sample written, and one no rule covers fails the
-stream (`m2865_speke_track_keys`). `key-server-headers` adds HTTP headers, one
+is a free track type name, `video` or `audio`, and optional limits: a range of
+pixels or channels, `minFps` and `maxFps`, where a track at `minFps` itself is
+outside the range, and `hdr`. A rule can join filters with `+`, one per `+` in its
+track type, as in `HDR+HFR:video:hdr=true+video:minFps=30`, and covers a track that
+passes one of them. HDR is a PQ or HLG transfer from the Dolby Vision record, the
+caps or the parameter sets, and a stream with none is SDR. A track takes the last
+rule that covers what it has at the first sample written. A track no rule covers
+fails the stream, as does a frame rate limit on a track whose caps have no frame rate
+(`m2865_speke_track_keys`, `m2925_key_usage_filters`). `key-server-headers` adds HTTP headers, one
 `Name: value` per line, for servers that authenticate by API key or bearer
 token. It cannot be read back and stays out of `Debug`, and redirects are not
 followed, since `reqwest` resends custom headers to the host a redirect names.

@@ -47,6 +47,8 @@ use g2g_core::log::{short_type_name, Target};
 #[cfg(feature = "metadata")]
 use g2g_core::meta::CropMeta;
 use g2g_core::meta::CropRectangle;
+#[cfg(feature = "speke")]
+use g2g_core::TransferCharacteristics;
 use g2g_core::{
     g2g_error, resolve_tags, split_tags, AudioFormat, ByteStreamEncoding, Caps, CapsConstraint,
     CapsSet, Chapter, ClosedCaptionFormat, Colorimetry, ConfigureOutcome, ElementMetadata,
@@ -59,6 +61,8 @@ use g2g_core::caps::framerate_q16_period_ns;
 use g2g_core::time::{ns_to_ticks, ticks_to_ns};
 
 use crate::aacparse::{is_leading_aac_config, muxer_access_unit};
+#[cfg(feature = "speke")]
+use crate::annexb::prepend_param_sets;
 use crate::annexb::{h265_nal_type, split_annexb, BitReader};
 use crate::av2container::DecoderConfig;
 use crate::cea::{build_cdp, parse_cc_data, CcTriple};
@@ -69,6 +73,8 @@ use crate::cenc::{
 };
 use crate::cenc::{sinf_box, CencDefaults, SampleEncryption};
 use crate::compositiondelay::{CompositionDelay, OpeningFrames, StreamReorder};
+#[cfg(feature = "speke")]
+use crate::dolbyvision::keyframe_colorimetry;
 use crate::dolbyvision::{DolbyVisionConfig, DolbyVisionSignalling};
 use crate::fmp4::{MPEG1_AUDIO_OBJECT_TYPE, MPEG4_VISUAL_OBJECT_TYPE};
 use crate::fmp4mux::{
@@ -104,7 +110,7 @@ use crate::sei::MotionConstrainedTiles;
 #[cfg(feature = "speke")]
 use crate::speke::{
     parse_headers, parse_usage_rules, usage_rules_text, KeyFetcher, KeyServerSettings,
-    PeriodOrigin, TrackSize,
+    PeriodOrigin, TrackProperties,
 };
 use crate::subparse::ttml_document;
 use crate::tagproperty::TagsProperty;
@@ -222,6 +228,29 @@ impl TrackInit {
             TrackInit::Text(_) => TEXT_TIMESCALE,
         }
     }
+
+    // a stream that names no transfer in its caps or its parameter sets is SDR
+    #[cfg(feature = "speke")]
+    fn transfer(&self, caps_colorimetry: Colorimetry) -> TransferCharacteristics {
+        let TrackInit::Video {
+            codec,
+            param_sets,
+            dolby_vision,
+            ..
+        } = self
+        else {
+            return caps_colorimetry.transfer;
+        };
+        if let Some(dolby_vision) = dolby_vision {
+            return dolby_vision.transfer();
+        }
+        if caps_colorimetry.transfer != TransferCharacteristics::Unknown {
+            return caps_colorimetry.transfer;
+        }
+        let keyframe_head = prepend_param_sets(&[], param_sets, *codec);
+        keyframe_colorimetry(*codec, &keyframe_head)
+            .map_or(TransferCharacteristics::Unknown, |found| found.transfer)
+    }
 }
 
 /// Muxes N elementary streams into one ISO-BMFF byte stream, PTS-ordered.
@@ -246,6 +275,9 @@ pub struct Mp4MuxN {
     /// Per-pad video caps geometry, recorded at configure.
     geometry: Vec<VideoGeometry>,
     colorimetry: Vec<Colorimetry>,
+    #[cfg(feature = "speke")]
+    // None until the caps have a frame rate
+    framerates_q16: Vec<Option<u32>>,
     /// The first frame's clean aperture for each video pad.
     clean_apertures: Vec<Option<CropRectangle>>,
     agg: InputAggregator<Frame>,
@@ -702,6 +734,8 @@ impl Mp4MuxN {
             inits: alloc::vec![None; inputs],
             geometry: alloc::vec![VideoGeometry::default(); inputs],
             colorimetry: alloc::vec![Colorimetry::UNKNOWN; inputs],
+            #[cfg(feature = "speke")]
+            framerates_q16: alloc::vec![None; inputs],
             clean_apertures: if cfg!(feature = "metadata") {
                 alloc::vec![None; inputs]
             } else {
@@ -1761,21 +1795,30 @@ impl Mp4MuxN {
             let Some(track) = track.as_mut().filter(|track| track.key_in_period.is_none()) else {
                 continue;
             };
-            if self.inits[input].is_none() {
+            let Some(init) = &self.inits[input] else {
                 continue;
-            }
-            let size = match self.kinds[input] {
-                Some(PadKind::Audio { channels, .. }) => TrackSize::Channels(channels.into()),
+            };
+            let properties = match self.kinds[input] {
+                Some(PadKind::Audio { channels, .. }) => TrackProperties::Audio {
+                    channels: channels.into(),
+                },
                 _ => {
                     let geometry = self.geometry[input];
-                    TrackSize::Pixels(u64::from(geometry.width) * u64::from(geometry.height))
+                    TrackProperties::Video {
+                        pixels: u64::from(geometry.width) * u64::from(geometry.height),
+                        framerate_q16: self.framerates_q16[input],
+                        hdr: matches!(
+                            init.transfer(self.colorimetry[input]),
+                            TransferCharacteristics::Pq | TransferCharacteristics::Hlg
+                        ),
+                    }
                 }
             };
             let key_server = &self.encryption_settings.key_server;
-            track.key_in_period = Some(key_server.key_of_track(size).ok_or_else(|| {
+            track.key_in_period = Some(key_server.key_of_track(properties).map_err(|reason| {
                 g2g_core::g2g_error!(
                     g2g_core::log::Target::category(short_type_name::<Self>()),
-                    "no key-usage-rules rule covers input {input}, {size:?}"
+                    "input {input}, {properties:?}: {reason}"
                 );
                 G2gError::CapsMismatch
             })?);
@@ -2353,7 +2396,7 @@ macro_rules! mp4mux_props {
             PropertySpec::new(
                 "key-usage-rules",
                 PropKind::Str,
-                "key server: one content key per rule instead of one for every track, as track-type:video or track-type:audio with optional :minPixels=, :maxPixels=, :minChannels= and :maxChannels= limits, comma separated, for example SD:video:maxPixels=589824,HD:video:minPixels=589825,AUDIO:audio",
+                "key server: one content key per rule instead of one for every track, as track-type:video or track-type:audio with optional :minPixels=, :maxPixels=, :minFps= (exclusive), :maxFps=, :hdr=true|false, :minChannels= and :maxChannels= limits, comma separated, for example SD:video:maxPixels=589824,HD:video:minPixels=589825,AUDIO:audio. A rule joins several filters with +, one per + in its track type, as HDR+HFR:video:hdr=true+video:minFps=30",
             ),
             #[cfg(feature = "speke")]
             PropertySpec::new(
@@ -2525,6 +2568,13 @@ impl MultiInputElement for Mp4MuxN {
         }
         if let Caps::CompressedVideo { colorimetry, .. } = absolute_caps {
             self.colorimetry[input] = *colorimetry;
+        }
+        #[cfg(feature = "speke")]
+        if let Caps::CompressedVideo { framerate, .. } = absolute_caps {
+            self.framerates_q16[input] = match framerate {
+                Rate::Fixed(q16) => Some(*q16),
+                _ => None,
+            };
         }
         if let Some(geometry) = VideoGeometry::from_caps(uncv::original_caps(absolute_caps)) {
             let resized = self.geometry[input] != geometry;

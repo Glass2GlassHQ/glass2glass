@@ -108,11 +108,19 @@ pub(crate) fn parse_headers(text: &str) -> Option<HeaderMap> {
     Some(headers)
 }
 
-// what a usage rule filters on: a video track's width times height, or an audio track's channels
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum TrackSize {
-    Pixels(u64),
-    Channels(u64),
+// what a usage rule filters on
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum TrackProperties {
+    Video {
+        // width times height
+        pixels: u64,
+        // None when the caps have no frame rate
+        framerate_q16: Option<u32>,
+        hdr: bool,
+    },
+    Audio {
+        channels: u64,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -122,81 +130,174 @@ enum TrackMedia {
 }
 
 impl TrackMedia {
+    fn name(self) -> &'static str {
+        match self {
+            TrackMedia::Video => "video",
+            TrackMedia::Audio => "audio",
+        }
+    }
+
     fn filter_element(self) -> &'static str {
         match self {
             TrackMedia::Video => "VideoFilter",
             TrackMedia::Audio => "AudioFilter",
         }
     }
+}
 
-    fn limit_attributes(self) -> (&'static str, &'static str) {
+// a CPIX VideoFilter or AudioFilter attribute
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FilterLimit {
+    MinPixels(u64),
+    MaxPixels(u64),
+    MinFps(u32),
+    MaxFps(u32),
+    Hdr(bool),
+    MinChannels(u64),
+    MaxChannels(u64),
+}
+
+#[derive(Debug)]
+struct UnknownFramerate;
+
+impl FilterLimit {
+    fn parse(media: TrackMedia, text: &str) -> Option<Self> {
+        let (name, value) = text.split_once('=')?;
+        Some(match (media, name) {
+            (TrackMedia::Video, "minPixels") => FilterLimit::MinPixels(value.parse().ok()?),
+            (TrackMedia::Video, "maxPixels") => FilterLimit::MaxPixels(value.parse().ok()?),
+            (TrackMedia::Video, "minFps") => FilterLimit::MinFps(value.parse().ok()?),
+            (TrackMedia::Video, "maxFps") => FilterLimit::MaxFps(value.parse().ok()?),
+            (TrackMedia::Video, "hdr") => FilterLimit::Hdr(value.parse().ok()?),
+            (TrackMedia::Audio, "minChannels") => FilterLimit::MinChannels(value.parse().ok()?),
+            (TrackMedia::Audio, "maxChannels") => FilterLimit::MaxChannels(value.parse().ok()?),
+            _ => return None,
+        })
+    }
+
+    fn attribute(self) -> (&'static str, String) {
         match self {
-            TrackMedia::Video => ("minPixels", "maxPixels"),
-            TrackMedia::Audio => ("minChannels", "maxChannels"),
+            FilterLimit::MinPixels(pixels) => ("minPixels", pixels.to_string()),
+            FilterLimit::MaxPixels(pixels) => ("maxPixels", pixels.to_string()),
+            FilterLimit::MinFps(fps) => ("minFps", fps.to_string()),
+            FilterLimit::MaxFps(fps) => ("maxFps", fps.to_string()),
+            FilterLimit::Hdr(hdr) => ("hdr", hdr.to_string()),
+            FilterLimit::MinChannels(channels) => ("minChannels", channels.to_string()),
+            FilterLimit::MaxChannels(channels) => ("maxChannels", channels.to_string()),
         }
     }
+
+    fn admits(self, track: TrackProperties) -> Result<bool, UnknownFramerate> {
+        let (pixels, framerate_q16, hdr) = match track {
+            TrackProperties::Video {
+                pixels,
+                framerate_q16,
+                hdr,
+            } => (pixels, framerate_q16, hdr),
+            TrackProperties::Audio { channels } => {
+                return Ok(match self {
+                    FilterLimit::MinChannels(min) => channels >= min,
+                    FilterLimit::MaxChannels(max) => channels <= max,
+                    _ => false,
+                })
+            }
+        };
+        let fps_q16 = framerate_q16.map(u64::from).ok_or(UnknownFramerate);
+        Ok(match self {
+            FilterLimit::MinPixels(min) => pixels >= min,
+            FilterLimit::MaxPixels(max) => pixels <= max,
+            // CPIX: a track at minFps itself is outside the range
+            FilterLimit::MinFps(min) => fps_q16? > u64::from(min) << 16,
+            FilterLimit::MaxFps(max) => fps_q16? <= u64::from(max) << 16,
+            FilterLimit::Hdr(wanted) => hdr == wanted,
+            FilterLimit::MinChannels(_) | FilterLimit::MaxChannels(_) => false,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct UsageFilter {
+    media: TrackMedia,
+    limits: Vec<FilterLimit>,
+}
+
+impl UsageFilter {
+    fn parse(text: &str) -> Option<Self> {
+        let mut fields = text.split(':');
+        let media_name = fields.next()?;
+        let media = [TrackMedia::Video, TrackMedia::Audio]
+            .into_iter()
+            .find(|media| media.name() == media_name)?;
+        let limits: Vec<FilterLimit> = fields
+            .map(|limit| FilterLimit::parse(media, limit))
+            .collect::<Option<_>>()?;
+        let names: Vec<&str> = limits.iter().map(|limit| limit.attribute().0).collect();
+        all_distinct(&names).then_some(Self { media, limits })
+    }
+
+    fn covers(&self, track: TrackProperties) -> Result<bool, UnknownFramerate> {
+        let media = match track {
+            TrackProperties::Video { .. } => TrackMedia::Video,
+            TrackProperties::Audio { .. } => TrackMedia::Audio,
+        };
+        if self.media != media {
+            return Ok(false);
+        }
+        let mut unknown = None;
+        for limit in &self.limits {
+            match limit.admits(track) {
+                Ok(true) => {}
+                Ok(false) => return Ok(false),
+                Err(error) => unknown = Some(error),
+            }
+        }
+        unknown.map_or(Ok(true), Err)
+    }
+}
+
+fn all_distinct(names: &[&str]) -> bool {
+    names
+        .iter()
+        .enumerate()
+        .all(|(at, name)| !names[..at].contains(name))
 }
 
 // a CPIX ContentKeyUsageRule: the tracks one content key encrypts
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct KeyUsageRule {
     track_type: String,
-    media: TrackMedia,
-    min: Option<u64>,
-    max: Option<u64>,
+    // a track needs to pass one of them
+    filters: Vec<UsageFilter>,
 }
 
 impl KeyUsageRule {
-    fn filter_attributes(&self) -> Vec<(String, String)> {
-        let (min_name, max_name) = self.media.limit_attributes();
-        [(min_name, self.min), (max_name, self.max)]
-            .into_iter()
-            .filter_map(|(name, limit)| Some((name.into(), limit?.to_string())))
-            .collect()
-    }
-
-    fn covers(&self, track: TrackSize) -> bool {
-        let size = match (self.media, track) {
-            (TrackMedia::Video, TrackSize::Pixels(pixels)) => pixels,
-            (TrackMedia::Audio, TrackSize::Channels(channels)) => channels,
-            _ => return false,
-        };
-        self.min.is_none_or(|min| size >= min) && self.max.is_none_or(|max| size <= max)
+    fn covers(&self, track: TrackProperties) -> Result<bool, UnknownFramerate> {
+        let mut unknown = None;
+        for filter in &self.filters {
+            match filter.covers(track) {
+                Ok(true) => return Ok(true),
+                Ok(false) => {}
+                Err(error) => unknown = Some(error),
+            }
+        }
+        unknown.map_or(Ok(false), Err)
     }
 
     fn parse(text: &str) -> Option<Self> {
-        let mut fields = text.split(':');
-        let track_type = fields.next()?;
-        let media = match fields.next()? {
-            "video" => TrackMedia::Video,
-            "audio" => TrackMedia::Audio,
-            _ => return None,
-        };
-        let mut rule = Self {
+        let (track_type, filters) = text.split_once(':')?;
+        let components: Vec<&str> = track_type.split('+').collect();
+        let filters: Vec<UsageFilter> = filters
+            .split('+')
+            .map(UsageFilter::parse)
+            .collect::<Option<_>>()?;
+        // SPEKE v2 keeps ALL for the one key of every track, and has one filter per track type joined by +
+        let malformed = components.contains(&"")
+            || components.contains(&ALL_TRACKS)
+            || components.len() != filters.len();
+        (!malformed).then(|| Self {
             track_type: track_type.into(),
-            media,
-            min: None,
-            max: None,
-        };
-        // SPEKE v2 keeps ALL for the one rule with both filters, and + for a rule with several filters
-        let reserved =
-            track_type.is_empty() || track_type == ALL_TRACKS || track_type.contains('+');
-        if reserved {
-            return None;
-        }
-        let (min_name, max_name) = media.limit_attributes();
-        for limit in fields {
-            let (name, value) = limit.split_once('=')?;
-            let slot = match name {
-                name if name == min_name => &mut rule.min,
-                name if name == max_name => &mut rule.max,
-                _ => return None,
-            };
-            if slot.replace(value.parse().ok()?).is_some() {
-                return None;
-            }
-        }
-        Some(rule)
+            filters,
+        })
     }
 }
 
@@ -208,27 +309,24 @@ pub(crate) fn parse_usage_rules(text: &str) -> Option<Vec<KeyUsageRule>> {
         .filter(|rule| !rule.is_empty())
         .map(KeyUsageRule::parse)
         .collect::<Option<_>>()?;
-    let repeats_a_track_type = rules.iter().enumerate().any(|(at, rule)| {
-        rules[..at]
-            .iter()
-            .any(|earlier| earlier.track_type == rule.track_type)
-    });
-    (!repeats_a_track_type).then_some(rules)
+    let track_types: Vec<&str> = rules.iter().map(|rule| &rule.track_type[..]).collect();
+    all_distinct(&track_types).then_some(rules)
 }
 
 pub(crate) fn usage_rules_text(rules: &[KeyUsageRule]) -> String {
+    let filter_text = |filter: &UsageFilter| {
+        let mut text = String::from(filter.media.name());
+        for limit in &filter.limits {
+            let (name, value) = limit.attribute();
+            let _ = write!(text, ":{name}={value}");
+        }
+        text
+    };
     let rules: Vec<String> = rules
         .iter()
         .map(|rule| {
-            let media = match rule.media {
-                TrackMedia::Video => "video",
-                TrackMedia::Audio => "audio",
-            };
-            let mut text = alloc::format!("{}:{media}", rule.track_type);
-            for (name, limit) in rule.filter_attributes() {
-                let _ = write!(text, ":{name}={limit}");
-            }
-            text
+            let filters: Vec<String> = rule.filters.iter().map(filter_text).collect();
+            alloc::format!("{}:{}", rule.track_type, filters.join("+"))
         })
         .collect();
     rules.join(",")
@@ -239,13 +337,22 @@ impl KeyServerSettings {
         self.usage_rules.len().max(1)
     }
 
-    // the key of a crypto period that encrypts a track, None when no rule covers it
-    pub(crate) fn key_of_track(&self, track: TrackSize) -> Option<usize> {
+    // the key of a crypto period that encrypts a track
+    pub(crate) fn key_of_track(&self, track: TrackProperties) -> Result<usize, &'static str> {
         if self.usage_rules.is_empty() {
-            return Some(0);
+            return Ok(0);
         }
         // SPEKE v2 encryption contract: the last rule in document order that covers the track wins
-        self.usage_rules.iter().rposition(|rule| rule.covers(track))
+        for (index, rule) in self.usage_rules.iter().enumerate().rev() {
+            match rule.covers(track) {
+                Ok(true) => return Ok(index),
+                Ok(false) => {}
+                Err(UnknownFramerate) => {
+                    return Err("a key-usage-rules filter has minFps or maxFps, and the track's caps have no frame rate")
+                }
+            }
+        }
+        Err("no key-usage-rules rule covers the track")
     }
 
     fn contract(&self) -> Vec<ContractRule> {
@@ -253,8 +360,8 @@ impl KeyServerSettings {
             return Vec::from([ContractRule {
                 track_type: ALL_TRACKS.into(),
                 filters: Vec::from([
-                    TrackFilter::of(TrackMedia::Audio, Vec::new()),
-                    TrackFilter::of(TrackMedia::Video, Vec::new()),
+                    TrackFilter::of(TrackMedia::Audio, &[]),
+                    TrackFilter::of(TrackMedia::Video, &[]),
                 ]),
             }]);
         }
@@ -262,27 +369,48 @@ impl KeyServerSettings {
             .iter()
             .map(|rule| ContractRule {
                 track_type: rule.track_type.clone(),
-                filters: Vec::from([TrackFilter::of(rule.media, rule.filter_attributes())]),
+                filters: rule
+                    .filters
+                    .iter()
+                    .map(|filter| TrackFilter::of(filter.media, &filter.limits))
+                    .collect(),
             })
             .collect()
     }
 }
 
-// a usage rule as the CPIX document writes it, its filters and their attributes sorted
-#[derive(Debug, PartialEq, Eq)]
+// a usage rule as the CPIX document writes it, the attributes of each filter sorted
+#[derive(Debug)]
 struct ContractRule {
     track_type: String,
     filters: Vec<TrackFilter>,
 }
 
-#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+impl ContractRule {
+    // key servers can write the filters in another order
+    fn same_as(&self, other: &Self) -> bool {
+        let sorted = |rule: &Self| {
+            let mut filters = rule.filters.clone();
+            filters.sort();
+            filters
+        };
+        self.track_type == other.track_type && sorted(self) == sorted(other)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct TrackFilter {
     element: String,
     attributes: Vec<(String, String)>,
 }
 
 impl TrackFilter {
-    fn of(media: TrackMedia, mut attributes: Vec<(String, String)>) -> Self {
+    fn of(media: TrackMedia, limits: &[FilterLimit]) -> Self {
+        let mut attributes: Vec<(String, String)> = limits
+            .iter()
+            .map(|limit| limit.attribute())
+            .map(|(name, value)| (name.into(), value))
+            .collect();
         attributes.sort();
         Self {
             element: media.filter_element().into(),
@@ -292,7 +420,7 @@ impl TrackFilter {
 }
 
 fn read_contract_rule(rule: roxmltree::Node<'_, '_>) -> Option<ContractRule> {
-    let mut filters: Vec<TrackFilter> = rule
+    let filters: Vec<TrackFilter> = rule
         .children()
         .filter(|child| {
             is_element(child, CPIX_NAMESPACE, "AudioFilter")
@@ -310,7 +438,6 @@ fn read_contract_rule(rule: roxmltree::Node<'_, '_>) -> Option<ContractRule> {
             }
         })
         .collect();
-    filters.sort();
     Some(ContractRule {
         track_type: rule.attribute("intendedTrackType")?.into(),
         filters,
@@ -471,7 +598,9 @@ fn read_cpix_response(xml: &str, request: &KeyRequest) -> Result<Vec<FetchedKey>
         .map(|requested| {
             let rule = rules
                 .iter()
-                .find(|rule| read_contract_rule(**rule).as_ref() == Some(requested))
+                .find(|rule| {
+                    read_contract_rule(**rule).is_some_and(|answered| answered.same_as(requested))
+                })
                 .ok_or("the response changes the content key usage rules")?;
             // SPEKE v2 lets the key server override the requested KID, so the usage rule names the key
             let kid = rule
