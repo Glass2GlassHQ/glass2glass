@@ -84,7 +84,7 @@ use crate::cenc::{new_key_handle, CencKeyHandle};
 use crate::clearkey::fetch_licenses;
 use crate::dashclock::{local_now_unix, RequestSpan, ServerClock};
 use crate::dashtiles::{
-    state_absent_tiles, BaseSegment, Selection, SelectionId, VisibleRegionController,
+    state_absent_tiles, BaseSegment, Selection, SelectionId, TileView, VisibleRegionController,
 };
 use crate::fetch::{
     body_read_err, byte_frame, get_bytes_retrying, get_range_bytes_retrying, get_response_retrying,
@@ -337,6 +337,7 @@ pub struct DashSrc {
     /// of once its whole response has arrived. Off by default.
     low_latency: bool,
     visible_region: VisibleRegionController,
+    skip_hidden_tiles: bool,
     cookies: String,
     bus: Option<BusHandle>,
     // without a store no license is requested
@@ -359,6 +360,7 @@ impl DashSrc {
             prebuffer_ms: 0,
             low_latency: false,
             visible_region: VisibleRegionController::default(),
+            skip_hidden_tiles: false,
             cookies: String::new(),
             bus: None,
             content_keys: None,
@@ -388,6 +390,19 @@ impl DashSrc {
     pub fn with_visible_region(mut self, controller: VisibleRegionController) -> Self {
         self.visible_region = controller;
         self
+    }
+
+    // leaves the hidden tiles of an H.265 tile set grey instead of fetching their lowest quality
+    pub fn without_hidden_tiles(mut self) -> Self {
+        self.skip_hidden_tiles = true;
+        self
+    }
+
+    fn tile_view(&self) -> TileView {
+        TileView {
+            visible: self.visible_region.visible_region(),
+            skip_hidden: self.skip_hidden_tiles,
+        }
     }
 
     /// Buffer this many milliseconds of media (summed segment durations)
@@ -718,12 +733,8 @@ impl SourceLoop for DashSrc {
                 // an explicit `SegmentList`, or a `sidx`-indexed `SegmentBase` all
                 // resolve to one ordered segment list (see `load_rep`). Pick the
                 // Representation fitting the current estimate (or the user cap).
-                let selection = Selection::of(
-                    period,
-                    sel_cap(&estimator),
-                    self.visible_region.visible_region(),
-                )
-                .ok_or(G2gError::CapsMismatch)?;
+                let selection = Selection::of(period, sel_cap(&estimator), self.tile_view())
+                    .ok_or(G2gError::CapsMismatch)?;
                 let mut rep = selection.representation;
                 let mpeg_ts = rep.is_mpeg_ts();
                 if *container.get_or_insert(container_of(rep)) != container_of(rep) {
@@ -893,10 +904,9 @@ impl SourceLoop for DashSrc {
                                             byte_range: seg.byte_range,
                                             start_ns: period_time_ns,
                                         };
-                                        let visible = self.visible_region.visible_region();
-                                        let mut bytes = tiles
-                                            .fetch(&*self, &client, base, visible, retry)
-                                            .await?;
+                                        let view = self.tile_view();
+                                        let mut bytes =
+                                            tiles.fetch(&*self, &client, base, view, retry).await?;
                                         let len = bytes.len();
                                         let earliest_pts_ns =
                                             state_absent_tiles(&mut bytes, &init_tracks);
@@ -1013,11 +1023,9 @@ impl SourceLoop for DashSrc {
                         if self.abr {
                             if let Some((len, elapsed)) = measured {
                                 estimator.sample(len, elapsed);
-                                if let Some(selection) = Selection::of(
-                                    period,
-                                    sel_cap(&estimator),
-                                    self.visible_region.visible_region(),
-                                ) {
+                                if let Some(selection) =
+                                    Selection::of(period, sel_cap(&estimator), self.tile_view())
+                                {
                                     let best = selection.representation;
                                     let selection_id = Some(selection.id());
                                     if playing != selection_id {
@@ -1202,6 +1210,13 @@ impl SourceLoop for DashSrc {
                 }
                 _ => Err(PropError::Type),
             },
+            "skip-hidden-tiles" => match value {
+                PropValue::Bool(v) => {
+                    self.skip_hidden_tiles = v;
+                    Ok(())
+                }
+                _ => Err(PropError::Type),
+            },
             "cookies" => {
                 let cookies = value.as_str().ok_or(PropError::Type)?;
                 validate_cookies(cookies)?;
@@ -1221,6 +1236,7 @@ impl SourceLoop for DashSrc {
             "abr" => Some(PropValue::Bool(self.abr)),
             "prebuffer-ms" => Some(PropValue::Uint(self.prebuffer_ms)),
             "low-latency" => Some(PropValue::Bool(self.low_latency)),
+            "skip-hidden-tiles" => Some(PropValue::Bool(self.skip_hidden_tiles)),
             "cookies" => Some(PropValue::Str(self.cookies.clone())),
             _ => self.visible_region.get_property(name),
         }
@@ -1268,6 +1284,12 @@ static DASHSRC_PROPS: &[PropertySpec] = &[
     )
     .with_default("false"),
     VisibleRegionController::PROPERTY,
+    PropertySpec::new(
+        "skip-hidden-tiles",
+        PropKind::Bool,
+        "leave the tiles outside visible-region grey instead of fetching their lowest quality",
+    )
+    .with_default("false"),
     COOKIES_PROPERTY,
 ];
 

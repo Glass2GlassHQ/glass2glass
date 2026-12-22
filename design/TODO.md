@@ -286,8 +286,7 @@ libraries installed.
   element after `decodebin` once to read its caps, and that copy takes the channel.
 - `Mp4Src` (`uridecodebin uri=file://`) fails on a fragmented file whose first
   fragment is audio, since `parse_fragments` takes the first `moof`'s track.
-- `dashsrc` H.265 tile sets: hidden tiles at their lowest quality instead of
-  grey, and `dashin`'s `tile_mode` patterns.
+- `dashsrc` H.265 tile sets: `dashin`'s `tile_mode` patterns.
 - Properties that can change while a source runs (`SourceLoop::running_properties`)
   in the other sources, only `dashsrc` has one.
 - ROUTE: FEC repair packets.

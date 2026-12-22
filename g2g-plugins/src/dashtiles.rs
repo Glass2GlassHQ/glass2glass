@@ -88,7 +88,7 @@ impl VisibleRegionController {
     pub(crate) const PROPERTY: PropertySpec = PropertySpec::new(
         "visible-region",
         PropKind::Str,
-        "x,y,width,height of the picture area to play from an H.265 tile set, in luma samples: only the tiles it overlaps are fetched, and the others come out grey (empty = every tile)",
+        "x,y,width,height of the picture area to play from an H.265 tile set, in luma samples: the tiles outside it are fetched at their lowest quality, or come out grey if they have only one or under skip-hidden-tiles (empty = no tile is hidden)",
     )
     .with_default("");
 
@@ -137,18 +137,33 @@ fn spatial_region(set: &AdaptationSet) -> Option<VisibleRegion> {
     fields.join(",").parse().ok()
 }
 
+// what a DashSrc shows of a tile set
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TileView {
+    // None hides no tile
+    pub visible: Option<VisibleRegion>,
+    pub skip_hidden: bool,
+}
+
 #[derive(Debug, Clone)]
 struct Tile<'a> {
     representation: &'a Representation,
+    // fetched while the tile is hidden, None for a tile with one quality
+    lowest_quality: Option<&'a Representation>,
     // None in an MPD without SRD, which leaves the tile always visible
     region: Option<VisibleRegion>,
 }
 
-impl Tile<'_> {
-    fn is_visible(&self, visible: Option<VisibleRegion>) -> bool {
-        match (&self.region, visible) {
-            (Some(region), Some(visible)) => region.overlaps(&visible),
-            _ => true,
+impl<'a> Tile<'a> {
+    // None for a tile left out
+    fn fetched(&self, view: TileView) -> Option<&'a Representation> {
+        let is_hidden = match (&self.region, view.visible) {
+            (Some(region), Some(visible)) => !region.overlaps(&visible),
+            _ => false,
+        };
+        match is_hidden {
+            true => self.lowest_quality.filter(|_| !view.skip_hidden),
+            false => Some(self.representation),
         }
     }
 }
@@ -161,11 +176,11 @@ pub(crate) struct Selection<'a> {
 }
 
 impl<'a> Selection<'a> {
-    // a tile set costs its base and its visible tiles, which all play at one step of their quality ladders
+    // a tile set costs its base and the tiles it fetches, whose visible ones play at one step of their quality ladders
     pub(crate) fn of(
         period: &'a Period,
         max_bandwidth: Option<u64>,
-        visible: Option<VisibleRegion>,
+        view: TileView,
     ) -> Option<Self> {
         let selected = period.select(max_bandwidth)?;
         let set = period.adaptation_sets.iter().find(|set| {
@@ -188,8 +203,8 @@ impl<'a> Selection<'a> {
             candidate
                 .tiles
                 .iter()
-                .filter(|tile| tile.is_visible(visible))
-                .map(|tile| tile.representation.bandwidth)
+                .filter_map(|tile| tile.fetched(view))
+                .map(|representation| representation.bandwidth)
                 .fold(candidate.representation.bandwidth, u64::saturating_add)
         };
         select_by_bandwidth(&tile_sets, bandwidth, max_bandwidth).cloned()
@@ -217,11 +232,11 @@ impl<'a> Selection<'a> {
                 .tiles
                 .into_iter()
                 .map(|tile| PlayedTile {
-                    base_url: representation_base(period_base, tile.representation),
                     tile,
-                    segments: None,
+                    qualities: Vec::new(),
                 })
                 .collect(),
+            period_base: String::from(period_base),
             span_secs,
             live,
             loaded_unix,
@@ -263,6 +278,7 @@ fn tile_set_qualities<'a>(period: &'a Period, base: &'a Representation) -> Vec<S
                 .iter()
                 .map(|(region, ladder)| Tile {
                     representation: ladder[step.min(ladder.len() - 1)],
+                    lowest_quality: (ladder.len() > 1).then(|| ladder[0]),
                     region: *region,
                 })
                 .collect(),
@@ -279,12 +295,14 @@ fn is_tile_of(representation: &Representation, base: &Representation) -> bool {
 }
 
 #[derive(Debug)]
-struct TimedSegments {
+struct TimedSegments<'a> {
+    representation: &'a Representation,
+    base_url: String,
     segments: Vec<ResolvedSegment>,
     timescale: u32,
 }
 
-impl TimedSegments {
+impl TimedSegments<'_> {
     // the segment starting with the base's, since the tracks of a tile set are cut at the same pictures
     fn starting_at(&self, start_ns: u64) -> Option<&ResolvedSegment> {
         let distance = |segment: &ResolvedSegment| {
@@ -300,14 +318,14 @@ impl TimedSegments {
 #[derive(Debug)]
 struct PlayedTile<'a> {
     tile: Tile<'a>,
-    base_url: String,
-    // resolved the first time the tile is visible
-    segments: Option<TimedSegments>,
+    // each resolved the first time it is fetched
+    qualities: Vec<TimedSegments<'a>>,
 }
 
 #[derive(Debug)]
 pub(crate) struct TilePlayback<'a> {
     tiles: Vec<PlayedTile<'a>>,
+    period_base: String,
     span_secs: f64,
     live: Option<LiveEdge>,
     loaded_unix: f64,
@@ -322,55 +340,59 @@ pub(crate) struct BaseSegment {
 }
 
 impl TilePlayback<'_> {
-    // the base's segment, then each visible tile's
+    // the base's segment, then each fetched tile's
     pub(crate) async fn fetch(
         &mut self,
         source: &impl LogSource,
         client: &reqwest::Client,
         base: BaseSegment,
-        visible: Option<VisibleRegion>,
+        view: TileView,
         retry: FetchRetry,
     ) -> Result<Vec<u8>, G2gError> {
         let mut requests = Vec::from([(base.url, base.byte_range)]);
         for played in &mut self.tiles {
-            if !played.tile.is_visible(visible) {
+            let Some(representation) = played.tile.fetched(view) else {
                 continue;
-            }
-            if played.segments.is_none() {
+            };
+            let resolved = played
+                .qualities
+                .iter()
+                .position(|quality| core::ptr::eq(quality.representation, representation));
+            if resolved.is_none() {
+                let base_url = representation_base(&self.period_base, representation);
                 let (segments, timescale, _) = load_rep(
                     client,
-                    &played.base_url,
-                    played.tile.representation,
+                    &base_url,
+                    representation,
                     self.span_secs,
                     self.live.as_ref(),
                     self.loaded_unix,
                 )
                 .await?;
-                played.segments = Some(TimedSegments {
+                played.qualities.push(TimedSegments {
+                    representation,
+                    base_url,
                     segments,
                     timescale,
                 });
             }
-            let segment = played
-                .segments
-                .as_ref()
-                .and_then(|segments| segments.starting_at(base.start_ns));
-            match segment {
+            let quality = &played.qualities[resolved.unwrap_or(played.qualities.len() - 1)];
+            match quality.starting_at(base.start_ns) {
                 Some(segment) => {
-                    let url = seg_url(&played.base_url, &segment.url);
+                    let url = seg_url(&quality.base_url, &segment.url);
                     g2g_debug!(source, "tile segment {url}");
                     requests.push((url, segment.byte_range));
                 }
                 None => g2g_warn!(
                     source,
                     "tile {} has no segment at {} ns",
-                    played.tile.representation.id,
+                    representation.id,
                     base.start_ns
                 ),
             }
         }
         if requests.len() == 1 {
-            g2g_warn!(source, "no tile is visible, so there is no picture");
+            g2g_warn!(source, "no tile is fetched, so there is no picture");
         }
         let downloads = requests
             .iter()
@@ -495,16 +517,23 @@ mod tests {
             tile_set(1, 64)
         ))
         .unwrap();
-        let played = |max_bandwidth, visible| {
-            let SelectionId(ids) = Selection::of(&mpd.periods[0], max_bandwidth, visible)
+        let played = |max_bandwidth, visible, skip_hidden| {
+            let view = TileView {
+                visible,
+                skip_hidden,
+            };
+            let SelectionId(ids) = Selection::of(&mpd.periods[0], max_bandwidth, view)
                 .unwrap()
                 .id();
             ids
         };
         let left_tile = Some("0,0,64,64".parse().unwrap());
-        assert_eq!(played(None, None), ["base", "high0", "high1"]);
-        assert_eq!(played(Some(500), None), ["base", "low0", "low1"]);
-        assert_eq!(played(Some(500), left_tile), ["base", "high0", "high1"]);
+        let (low, high) = (["base", "low0", "low1"], ["base", "high0", "high1"]);
+        assert_eq!(played(None, None, false), high);
+        assert_eq!(played(Some(510), None, false), low);
+        assert_eq!(played(Some(510), left_tile, false), high);
+        assert_eq!(played(Some(509), left_tile, false), low);
+        assert_eq!(played(Some(509), left_tile, true), high);
     }
 
     #[test]
