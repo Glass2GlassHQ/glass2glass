@@ -67,6 +67,7 @@ use g2g_core::{
     PipelinePacket, PropError, PropKind, PropValue, PropertySpec, Reconfigure,
 };
 
+use crate::datachannel::DataChannelEnds;
 use crate::filesink::io_err;
 use crate::reconnect::{
     ReconnectPolicy, ReconnectState, DEFAULT_INITIAL_BACKOFF_MS, DEFAULT_MAX_BACKOFF_MS,
@@ -85,6 +86,7 @@ use crate::webrtc_util::{
     TricklePatch, TurnConfig, ICE_RESTART_TIMEOUT, STUN_SERVER_PROP, TURN_PASS_PROP,
     TURN_SERVER_PROP, TURN_USER_PROP,
 };
+use crate::webrtcdata::{stage_outgoing, DataChannelLane};
 
 /// Default bounded depth of the element->session media channel. Backpressures
 /// the pipeline if the session task falls behind the encoder.
@@ -120,6 +122,7 @@ pub struct WebRtcSink {
     /// Set on the first frame, after the WHIP handshake spawns the session task.
     tx: Option<mpsc::Sender<MediaUnit>>,
     shared: SessionShared,
+    data_channel: Option<DataChannelLane>,
     /// Last estimate `take_bitrate` forwarded, so it only reports changes (it is
     /// polled every frame; the encoder need not see the same value repeatedly).
     last_bitrate_sent: u64,
@@ -226,6 +229,7 @@ impl WebRtcSink {
             configured: false,
             tx: None,
             shared: SessionShared::default(),
+            data_channel: None,
             last_bitrate_sent: 0,
             frames_sent: 0,
         }
@@ -234,6 +238,12 @@ impl WebRtcSink {
     /// Live counters of the WHIP session, readable while it runs.
     pub fn stats_handle(&self) -> WebRtcStatsHandle {
         self.shared.stats.clone()
+    }
+
+    pub fn open_data_channel(&mut self, label: impl Into<String>) -> DataChannelEnds {
+        let (application, lane) = DataChannelLane::open(label);
+        self.data_channel = Some(lane);
+        application
     }
 
     /// Attach a bearer token, sent as `Authorization: Bearer <token>` on the
@@ -285,13 +295,21 @@ impl WebRtcSink {
     /// inside a tokio runtime, as for the other network sinks).
     async fn start_publishing(&mut self) -> Result<(), G2gError> {
         let settings = Arc::new(self.settings.clone());
-        let first = match connect(settings.clone(), self.shared.resource.clone()).await {
+        let data_channel = self.data_channel.take();
+        let resource = self.shared.resource.clone();
+        let first = match connect(settings.clone(), resource, data_channel.as_ref()).await {
             Ok(connection) => Ok(connection),
             Err(error) if settings.reconnect.max_attempts == 0 => return Err(error),
             Err(error) => Err(format!("{error:?}")),
         };
         let (tx, rx) = mpsc::channel::<MediaUnit>(self.queue_depth);
-        tokio::spawn(publish(settings, self.shared.clone(), first, rx));
+        tokio::spawn(publish(
+            settings,
+            self.shared.clone(),
+            first,
+            rx,
+            data_channel,
+        ));
         self.tx = Some(tx);
         Ok(())
     }
@@ -313,6 +331,7 @@ struct Connection {
 async fn connect(
     settings: Arc<SessionSettings>,
     resource: ResourceHandle,
+    data_channel: Option<&DataChannelLane>,
 ) -> Result<Connection, G2gError> {
     // ICE needs a routable host candidate; pick the route-local IP via the
     // UDP connect trick (no packet is sent, the OS just resolves the source
@@ -347,6 +366,9 @@ async fn connect(
             None,
             None,
         );
+        if let Some(lane) = data_channel {
+            lane.add_to_offer(&mut api);
+        }
         let (offer, pending) = api.apply().ok_or_else(|| {
             g2g_warn!(&*settings, "offer creation failed");
             G2gError::Hardware(HardwareError::Other)
@@ -397,17 +419,31 @@ async fn publish(
     shared: SessionShared,
     first: Result<Connection, String>,
     mut rx: mpsc::Receiver<MediaUnit>,
+    mut data_channel: Option<DataChannelLane>,
 ) {
     let mut next = first;
     loop {
         let connection = match next {
             Ok(connection) => connection,
-            Err(loss) => match reconnect(&settings, &shared, &mut rx, loss).await {
-                Some(connection) => connection,
-                None => return,
-            },
+            Err(loss) => {
+                if let Some(lane) = &mut data_channel {
+                    lane.detach();
+                }
+                match reconnect(&settings, &shared, &mut rx, data_channel.as_ref(), loss).await {
+                    Some(connection) => connection,
+                    None => return,
+                }
+            }
         };
-        match run_session(connection, settings.clone(), shared.clone(), &mut rx).await {
+        let end = run_session(
+            connection,
+            settings.clone(),
+            shared.clone(),
+            &mut rx,
+            data_channel.as_mut(),
+        )
+        .await;
+        match end {
             SessionEnd::ElementGone => return,
             SessionEnd::Lost(loss) => next = Err(loss),
         }
@@ -419,6 +455,7 @@ async fn reconnect(
     settings: &Arc<SessionSettings>,
     shared: &SessionShared,
     rx: &mut mpsc::Receiver<MediaUnit>,
+    data_channel: Option<&DataChannelLane>,
     mut loss: String,
 ) -> Option<Connection> {
     let mut retry = ReconnectState::new(&settings.reconnect);
@@ -439,7 +476,8 @@ async fn reconnect(
             settings.reconnect.max_attempts
         );
         dropping_units(rx, tokio::time::sleep(Duration::from_millis(delay_ms))).await?;
-        match dropping_units(rx, connect(settings.clone(), shared.resource.clone())).await? {
+        let connecting = connect(settings.clone(), shared.resource.clone(), data_channel);
+        match dropping_units(rx, connecting).await? {
             Ok(connection) => {
                 g2g_info!(
                     &**settings,
@@ -699,6 +737,7 @@ async fn run_session(
     settings: Arc<SessionSettings>,
     shared: SessionShared,
     rx: &mut mpsc::Receiver<MediaUnit>,
+    mut data_channel: Option<&mut DataChannelLane>,
 ) -> SessionEnd {
     let Connection {
         mut rtc,
@@ -722,6 +761,11 @@ async fn run_session(
     let mut disconnected_since: Option<Instant> = None;
 
     loop {
+        if let Some(Err(error)) = data_channel.as_deref_mut().map(|lane| lane.flush(&mut rtc)) {
+            resource.delete_once(bearer).await;
+            return SessionEnd::Lost(format!("data channel write failed: {error}"));
+        }
+
         // Drain pending output until str0m asks us to wait for a deadline.
         let deadline = loop {
             match rtc.poll_output() {
@@ -751,6 +795,15 @@ async fn run_session(
                     let bps = estimate_bps(&kind);
                     if let Some(bps) = bps {
                         shared.bitrate_estimate.store(bps, Ordering::Relaxed);
+                    }
+                }
+                Ok(Output::Event(
+                    event @ (Event::ChannelOpen(..)
+                    | Event::ChannelData(_)
+                    | Event::ChannelClose(_)),
+                )) => {
+                    if let Some(lane) = data_channel.as_deref_mut() {
+                        lane.handle_event(event);
                     }
                 }
                 Ok(Output::Event(event)) => shared.stats.record(&event),
@@ -786,9 +839,13 @@ async fn run_session(
             }
         }
 
-        let timeout = deadline.saturating_duration_since(Instant::now());
+        let mut timeout = deadline.saturating_duration_since(Instant::now());
+        if let Some(lane) = data_channel.as_deref() {
+            timeout = lane.limit_timeout(timeout);
+        }
 
         tokio::select! {
+            () = stage_outgoing(data_channel.as_deref_mut()) => {}
             // Incoming UDP (STUN / DTLS / RTCP from the peer, or TURN-framed
             // traffic from the relay server).
             r = socket.recv_from(&mut buf) => {

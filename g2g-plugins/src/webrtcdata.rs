@@ -43,8 +43,9 @@
 //! message across DATA chunks and reassembles it, so one `write` up to that size
 //! arrives as one `ChannelData`. Larger payloads must be chunked by the caller.
 
-use core::future::Future;
+use core::future::{poll_fn, Future};
 use core::pin::Pin;
+use core::task::{Context, Poll};
 use core::time::Duration;
 
 use alloc::boxed::Box;
@@ -58,6 +59,7 @@ use std::time::Instant;
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 
+use str0m::change::SdpApi;
 use str0m::channel::{ChannelConfig, ChannelId, Reliability};
 use str0m::crypto::from_feature_flags;
 use str0m::net::{Protocol, Receive};
@@ -69,9 +71,9 @@ use g2g_core::memory::SystemSlice;
 use g2g_core::query::LatencyReport;
 use g2g_core::runtime::SourceLoop;
 use g2g_core::{
-    AsyncElement, ByteStreamEncoding, Caps, CapsConstraint, CapsSet, ConfigureOutcome, FrameTiming,
-    G2gError, HardwareError, MemoryDomain, NetworkFailure, OutputSink, PipelinePacket, PropError,
-    PropKind, PropValue, PropertySpec,
+    g2g_warn, AsyncElement, ByteStreamEncoding, Caps, CapsConstraint, CapsSet, ConfigureOutcome,
+    FrameTiming, G2gError, HardwareError, MemoryDomain, NetworkFailure, OutputSink, PipelinePacket,
+    PropError, PropKind, PropValue, PropertySpec,
 };
 
 use crate::filesink::io_err;
@@ -81,6 +83,8 @@ use crate::webrtc_util::{
     send_transmit, wait_rtc_timeout,
 };
 use crate::webrtcduplex::{SdpChannel, SignalRole};
+
+use crate::datachannel::{data_channel, DataChannelEnds, DataChannelTransportEnds};
 
 pub use crate::datachannel::MAX_MESSAGE_SIZE;
 
@@ -92,8 +96,8 @@ const DEFAULT_QUEUE_DEPTH: usize = 256;
 /// whichever peer creates the channel (the Offerer); the Answerer inherits the
 /// peer's settings. Mirrors the browser `RTCDataChannelInit`.
 #[derive(Debug, Clone)]
-pub(crate) struct ChannelSettings {
-    pub(crate) label: String,
+struct ChannelSettings {
+    label: String,
     ordered: bool,
     /// Max retransmits before giving up (`None` = reliable, unbounded).
     max_retransmits: Option<u16>,
@@ -116,7 +120,7 @@ impl ChannelSettings {
     /// Resolve to a str0m [`ChannelConfig`]. Packet-lifetime wins over
     /// retransmits (the two SCTP reliability modes are mutually exclusive);
     /// neither set means reliable.
-    pub(crate) fn to_config(&self) -> ChannelConfig {
+    fn to_config(&self) -> ChannelConfig {
         let reliability = if let Some(lifetime) = self.max_packet_lifetime {
             Reliability::MaxPacketLifetime { lifetime }
         } else if let Some(retransmits) = self.max_retransmits {
@@ -670,9 +674,9 @@ impl AsyncElement for WebRtcDataSink {
 }
 
 // str0m rejects a channel write while its send buffer is full
-pub(crate) const CHANNEL_RETRY_INTERVAL: Duration = Duration::from_millis(5);
+const CHANNEL_RETRY_INTERVAL: Duration = Duration::from_millis(5);
 
-pub(crate) fn flush_channel_message(
+fn flush_channel_message(
     rtc: &mut Rtc,
     channel: Option<ChannelId>,
     pending: &mut Option<Vec<u8>>,
@@ -688,6 +692,109 @@ pub(crate) fn flush_channel_message(
         }
         Some(Err(error)) => Err(error),
     }
+}
+
+#[derive(Debug)]
+pub(crate) struct DataChannelLane {
+    settings: ChannelSettings,
+    ends: DataChannelTransportEnds,
+    channel: Option<ChannelId>,
+    pending: Option<Vec<u8>>,
+    application_done_sending: bool,
+}
+
+impl DataChannelLane {
+    pub(crate) fn open(label: impl Into<String>) -> (DataChannelEnds, Self) {
+        let (application, transport) = data_channel();
+        let lane = Self {
+            settings: ChannelSettings {
+                label: label.into(),
+                ..ChannelSettings::default()
+            },
+            ends: transport,
+            channel: None,
+            pending: None,
+            application_done_sending: false,
+        };
+        (application, lane)
+    }
+
+    pub(crate) fn add_to_offer(&self, api: &mut SdpApi<'_>) {
+        api.add_channel_with_config(self.settings.to_config());
+    }
+
+    pub(crate) fn detach(&mut self) {
+        self.channel = None;
+    }
+
+    pub(crate) fn handle_event(&mut self, event: Event) {
+        match event {
+            Event::ChannelOpen(id, label) if label == self.settings.label => {
+                self.channel = Some(id);
+            }
+            Event::ChannelData(data) if self.channel == Some(data.id) => {
+                // a closed receiver means the application stopped reading
+                let _ = self.ends.incoming.send(data.data);
+            }
+            Event::ChannelClose(id) if self.channel == Some(id) => self.channel = None,
+            _ => {}
+        }
+    }
+
+    pub(crate) fn flush(&mut self, rtc: &mut Rtc) -> Result<(), RtcError> {
+        flush_channel_message(rtc, self.channel, &mut self.pending)
+    }
+
+    // str0m has no event for the send buffer space a refused message waits for
+    pub(crate) fn limit_timeout(&self, timeout: Duration) -> Duration {
+        if self.channel.is_some() && self.pending.is_some() {
+            timeout.min(CHANNEL_RETRY_INTERVAL)
+        } else {
+            timeout
+        }
+    }
+
+    pub(crate) fn poll_outgoing(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        if self.channel.is_none() || self.pending.is_some() || self.application_done_sending {
+            return Poll::Pending;
+        }
+        loop {
+            match self.ends.outgoing.poll_recv(cx) {
+                Poll::Ready(Some(message)) if message.len() > MAX_MESSAGE_SIZE => {
+                    g2g_warn!(
+                        Target::category("webrtcdatachannel"),
+                        "dropped a {} byte message on data channel {}, the most is {MAX_MESSAGE_SIZE}",
+                        message.len(),
+                        self.settings.label
+                    );
+                }
+                Poll::Ready(Some(message)) => {
+                    self.pending = Some(message);
+                    return Poll::Ready(());
+                }
+                Poll::Ready(None) => {
+                    self.application_done_sending = true;
+                    return Poll::Pending;
+                }
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+    }
+}
+
+pub(crate) async fn stage_outgoing<'a>(lanes: impl IntoIterator<Item = &'a mut DataChannelLane>) {
+    let mut lanes: Vec<&mut DataChannelLane> = lanes.into_iter().collect();
+    poll_fn(|cx| {
+        if lanes
+            .iter_mut()
+            .any(|lane| lane.poll_outgoing(cx).is_ready())
+        {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    })
+    .await
 }
 
 /// The sans-IO egress loop: owns the `Rtc` + socket, writes queued messages on

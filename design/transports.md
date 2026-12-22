@@ -311,6 +311,20 @@ After a close_notify str0m runs no more timers, so every str0m poll loop checks
 one on an ICE disconnect: `whipserversrc` frees the publisher's slot and the
 sources push EOS.
 
+`open_data_channel(label)` on `WebRtcSink`, `WebRtcSessionSink`,
+`WebRtcWhepSrc` and `WebRtcWhepSessionSrc` adds a reliable ordered data channel
+to the offer they POST, and returns the application's `DataChannelEnds`.
+`WhipServerSrc::open_data_channel(slot, label)` takes the channel with that
+label from each publisher that lands on the slot. gst's `whipclientsink` also
+creates its channels before the offer, as the HTTP exchange has no later one.
+`DataChannelLane` in `webrtcdata.rs` is the session loop's side, shared with the
+duplex session. It outlives a reconnect: messages wait until the new session's
+channel opens. A message over 64 KiB is dropped with a warning. Outgoing messages
+are sent as binary, and gst's `control` and `input` channels read only text.
+mediamtx refuses a WHIP offer that has a data channel. Validated against
+Chromium publishing VP8 with a data channel to `WhipServerSrc`, messages passing
+both ways.
+
 WHIP and WHEP are unidirectional by spec, so sendrecv cannot use them. The
 duplex session exchanges SDP directly between two peers over an `SdpChannel`, an
 in-process offer/answer transport for a P2P loopback, and a real SFU signaller

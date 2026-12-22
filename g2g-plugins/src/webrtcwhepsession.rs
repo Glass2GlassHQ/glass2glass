@@ -45,6 +45,7 @@ use g2g_core::{
 };
 
 use crate::arrivalstamp::ArrivalStamp;
+use crate::datachannel::DataChannelEnds;
 use crate::filesink::io_err;
 use crate::turn::{self, TurnSet};
 use crate::webrtc_codec::{
@@ -58,6 +59,7 @@ use crate::webrtc_util::{
     select_host_ip, send_transmit, trickle_candidates, wait_rtc_timeout, TricklePatch, TurnConfig,
     ICE_RESTART_TIMEOUT, STUN_SERVER_PROP, TURN_PASS_PROP, TURN_SERVER_PROP, TURN_USER_PROP,
 };
+use crate::webrtcdata::{stage_outgoing, DataChannelLane};
 
 /// Output port for the video track.
 const VIDEO_PORT: usize = 0;
@@ -89,6 +91,7 @@ pub struct WebRtcWhepSessionSrc {
     frame_limit: u64,
     stats: WebRtcStatsHandle,
     clock_sync: Option<ClockSync>,
+    data_channel: Option<DataChannelLane>,
 }
 
 impl core::fmt::Debug for WebRtcWhepSessionSrc {
@@ -114,7 +117,14 @@ impl WebRtcWhepSessionSrc {
             frame_limit: u64::MAX,
             stats: WebRtcStatsHandle::default(),
             clock_sync: None,
+            data_channel: None,
         }
+    }
+
+    pub fn open_data_channel(&mut self, label: impl Into<String>) -> DataChannelEnds {
+        let (application, lane) = DataChannelLane::open(label);
+        self.data_channel = Some(lane);
+        application
     }
 
     /// Live counters of the WHEP session, readable during the run.
@@ -260,6 +270,7 @@ impl MultiOutputSource for WebRtcWhepSessionSrc {
             {
                 return Ok(0);
             }
+            let mut data_channel = self.data_channel.take();
             let host_ip = select_host_ip();
             let socket = UdpSocket::bind((host_ip, 0)).await.map_err(io_err)?;
             let local = socket.local_addr().map_err(io_err)?;
@@ -292,6 +303,9 @@ impl MultiOutputSource for WebRtcWhepSessionSrc {
                     None,
                     None,
                 );
+                if let Some(lane) = &data_channel {
+                    lane.add_to_offer(&mut api);
+                }
                 let (offer, pending) = api
                     .apply()
                     .ok_or(G2gError::Hardware(HardwareError::Other))?;
@@ -353,6 +367,13 @@ impl MultiOutputSource for WebRtcWhepSessionSrc {
             }
 
             loop {
+                if data_channel
+                    .as_mut()
+                    .is_some_and(|lane| lane.flush(&mut rtc).is_err())
+                {
+                    finish!();
+                }
+
                 // (port, media) collected while draining poll_output.
                 let mut frames: Vec<(usize, MediaData)> = Vec::new();
                 let deadline = loop {
@@ -380,6 +401,15 @@ impl MultiOutputSource for WebRtcWhepSessionSrc {
                             }
                             _ => {}
                         },
+                        Ok(Output::Event(
+                            event @ (Event::ChannelOpen(..)
+                            | Event::ChannelData(_)
+                            | Event::ChannelClose(_)),
+                        )) => {
+                            if let Some(lane) = &mut data_channel {
+                                lane.handle_event(event);
+                            }
+                        }
                         Ok(Output::Event(event)) => self.stats.record(&event),
                         Err(_) => finish!(),
                     }
@@ -419,8 +449,12 @@ impl MultiOutputSource for WebRtcWhepSessionSrc {
                     }
                 }
 
-                let timeout = deadline.saturating_duration_since(Instant::now());
+                let mut timeout = deadline.saturating_duration_since(Instant::now());
+                if let Some(lane) = &data_channel {
+                    timeout = lane.limit_timeout(timeout);
+                }
                 tokio::select! {
+                    () = stage_outgoing(&mut data_channel) => {}
                     r = socket.recv_from(&mut buf) => {
                         let Ok((n, source)) = r else { finish!() };
                         let _ = feed_datagram(&mut rtc, &mut turn, local, &buf[..n], source);

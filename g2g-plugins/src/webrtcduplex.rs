@@ -60,7 +60,6 @@ use tokio::sync::mpsc;
 
 use str0m::bwe::Bitrate;
 use str0m::change::SdpAnswer;
-use str0m::channel::ChannelId;
 use str0m::crypto::from_feature_flags;
 use str0m::media::{Direction, MediaKind, Mid, Pt};
 use str0m::{Event, IceConnectionState, Input, Output, RtcConfig};
@@ -75,7 +74,7 @@ use g2g_core::{
 };
 
 use crate::arrivalstamp::ArrivalStamp;
-use crate::datachannel::{data_channel, DataChannelEnds, DataChannelTransportEnds};
+use crate::datachannel::DataChannelEnds;
 use crate::filesink::io_err;
 use crate::turn::TurnSet;
 use crate::webrtc_codec::{
@@ -91,7 +90,7 @@ use crate::webrtc_util::{
     set_linger_ms_property, wait_rtc_timeout, DEFAULT_LINGER_MS, LINGER_MS_PROP, STUN_SERVER_PROP,
     TURN_PASS_PROP, TURN_SERVER_PROP, TURN_USER_PROP,
 };
-use crate::webrtcdata::{flush_channel_message, ChannelSettings, CHANNEL_RETRY_INTERVAL};
+use crate::webrtcdata::{stage_outgoing, DataChannelLane};
 use crate::webrtcsink::INITIAL_BITRATE_BPS;
 
 /// The tracks a duplex session offers at the handshake, in pad order: video on
@@ -302,12 +301,6 @@ pub struct WebRtcDuplexSession {
     clock_sync: Option<ClockSync>,
 }
 
-#[derive(Debug)]
-struct DataChannelLane {
-    label: String,
-    ends: DataChannelTransportEnds,
-}
-
 impl core::fmt::Debug for WebRtcDuplexSession {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("WebRtcDuplexSession")
@@ -355,11 +348,8 @@ impl WebRtcDuplexSession {
     }
 
     pub fn open_data_channel(&mut self, label: impl Into<String>) -> DataChannelEnds {
-        let (application, transport) = data_channel();
-        self.data_channel = Some(DataChannelLane {
-            label: label.into(),
-            ends: transport,
-        });
+        let (application, lane) = DataChannelLane::open(label);
+        self.data_channel = Some(lane);
         application
     }
 
@@ -681,7 +671,7 @@ impl MultiDuplexSession for WebRtcDuplexSession {
         // m-line routes back to the source feeding that m-line's send pad.
         let mut reverse = self.reverse.clone();
         let nacks_seen = self.nacks_seen.clone();
-        let data_channel = self.data_channel.take();
+        let mut data_channel = self.data_channel.take();
         let media_direction = self.media_direction;
         Box::pin(async move {
             let hw = || G2gError::Hardware(HardwareError::Other);
@@ -747,9 +737,7 @@ impl MultiDuplexSession for WebRtcDuplexSession {
                             });
                         }
                         if let Some(lane) = &data_channel {
-                            let mut settings = ChannelSettings::default();
-                            settings.label = lane.label.clone();
-                            api.add_channel_with_config(settings.to_config());
+                            lane.add_to_offer(&mut api);
                         }
                         let (offer, pending) = api.apply().ok_or_else(hw)?;
                         (offer.to_sdp_string(), pending)
@@ -811,17 +799,6 @@ impl MultiDuplexSession for WebRtcDuplexSession {
             // lookup cannot happen where the pad is learned: that is inside the
             // select below, which holds `inbound` borrowed for its `recv`.
             let mut pending_reverse: Vec<usize> = Vec::new();
-            let (data_channel_label, mut outgoing_messages, incoming_messages) = match data_channel
-            {
-                Some(lane) => (
-                    Some(lane.label),
-                    Some(lane.ends.outgoing),
-                    Some(lane.ends.incoming),
-                ),
-                None => (None, None, None),
-            };
-            let mut data_channel_id: Option<ChannelId> = None;
-            let mut pending_message: Option<Vec<u8>> = None;
             // tokio returns None at once from a closed receiver on every poll
             let mut signaling_open = true;
 
@@ -865,6 +842,10 @@ impl MultiDuplexSession for WebRtcDuplexSession {
                     if matches!(binding.kind, Track::Video(_)) && binding.out_pad.is_some() {
                         binding.gate.request_keyframe_if_due(&mut rtc, binding.mid);
                     }
+                }
+
+                if let Some(lane) = &mut data_channel {
+                    lane.flush(&mut rtc).map_err(|_| hw())?;
                 }
 
                 // (output port, pts_ns, data) collected while draining poll_output.
@@ -950,28 +931,19 @@ impl MultiDuplexSession for WebRtcDuplexSession {
                             }
                             frames.push((port, unit, media_capture_unix_ns(&d)));
                         }
+                        Ok(Output::Event(
+                            event @ (Event::ChannelOpen(..)
+                            | Event::ChannelData(_)
+                            | Event::ChannelClose(_)),
+                        )) => {
+                            if let Some(lane) = &mut data_channel {
+                                lane.handle_event(event);
+                            }
+                        }
                         // Loss-recovery feedback counters (cumulative): nacks sent
                         // as a receiver (ingress) and nacks received as a sender
                         // (egress). Keep the peak so a caller can confirm RTX was
                         // exercised under loss.
-                        Ok(Output::Event(Event::ChannelOpen(id, label))) => {
-                            if data_channel_label.as_deref() == Some(label.as_str()) {
-                                data_channel_id = Some(id);
-                            }
-                        }
-                        Ok(Output::Event(Event::ChannelData(data)))
-                            if data_channel_id == Some(data.id) =>
-                        {
-                            if let Some(incoming) = &incoming_messages {
-                                // a closed receiver means the caller stopped reading
-                                let _ = incoming.send(data.data);
-                            }
-                        }
-                        Ok(Output::Event(Event::ChannelClose(id)))
-                            if data_channel_id == Some(id) =>
-                        {
-                            data_channel_id = None;
-                        }
                         Ok(Output::Event(Event::MediaIngressStats(s))) => {
                             nacks_seen.fetch_max(s.nacks, Ordering::Relaxed);
                         }
@@ -1057,23 +1029,12 @@ impl MultiDuplexSession for WebRtcDuplexSession {
                     }
                 }
 
-                flush_channel_message(&mut rtc, data_channel_id, &mut pending_message)
-                    .map_err(|_| hw())?;
-
                 let mut timeout = deadline.saturating_duration_since(Instant::now());
-                if pending_message.is_some() {
-                    timeout = timeout.min(CHANNEL_RETRY_INTERVAL);
+                if let Some(lane) = &data_channel {
+                    timeout = lane.limit_timeout(timeout);
                 }
-                let outgoing_ready = data_channel_id.is_some()
-                    && pending_message.is_none()
-                    && outgoing_messages.is_some();
                 tokio::select! {
-                    message = async { outgoing_messages.as_mut()?.recv().await }, if outgoing_ready => {
-                        match message {
-                            Some(message) => pending_message = Some(message),
-                            None => outgoing_messages = None,
-                        }
-                    }
+                    () = stage_outgoing(&mut data_channel) => {}
                     msg = sig.rx.recv(), if signaling_open => {
                         match msg {
                             // Peer signalling closed: media keeps flowing (the

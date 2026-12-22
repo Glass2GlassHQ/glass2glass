@@ -54,6 +54,7 @@ use g2g_core::{
     OutputSink, PipelinePacket, PropError, PropKind, PropValue, PropertySpec, ReverseChannel,
 };
 
+use crate::datachannel::DataChannelEnds;
 use crate::filesink::io_err;
 use crate::turn::{self, TurnSet};
 use crate::webrtc_codec::{
@@ -70,6 +71,7 @@ use crate::webrtc_util::{
     TricklePatch, TurnConfig, ICE_RESTART_TIMEOUT, STUN_SERVER_PROP, TURN_PASS_PROP,
     TURN_SERVER_PROP, TURN_USER_PROP,
 };
+use crate::webrtcdata::{stage_outgoing, DataChannelLane};
 
 /// Default bounded depth of the element->session media channel (per direction).
 const DEFAULT_QUEUE_DEPTH: usize = 256;
@@ -121,6 +123,7 @@ pub struct WebRtcSessionSink {
     /// first, so exactly one DELETE goes out. See `WebRtcSink`.
     resource: ResourceHandle,
     frames_sent: u64,
+    data_channel: Option<DataChannelLane>,
 }
 
 impl core::fmt::Debug for WebRtcSessionSink {
@@ -156,6 +159,7 @@ impl WebRtcSessionSink {
             tx: None,
             resource: ResourceHandle::default(),
             frames_sent: 0,
+            data_channel: None,
         }
     }
 
@@ -184,6 +188,12 @@ impl WebRtcSessionSink {
     pub fn with_max_send_bitrate(mut self, bps: u64) -> Self {
         self.max_send_bitrate = bps;
         self
+    }
+
+    pub fn open_data_channel(&mut self, label: impl Into<String>) -> DataChannelEnds {
+        let (application, lane) = DataChannelLane::open(label);
+        self.data_channel = Some(lane);
+        application
     }
 
     /// Attach a bearer token for the WHIP POST.
@@ -277,6 +287,9 @@ impl WebRtcSessionSink {
             });
             let audio_mid = has_audio
                 .then(|| api.add_media(MediaKind::Audio, Direction::SendOnly, None, None, None));
+            if let Some(lane) = &self.data_channel {
+                lane.add_to_offer(&mut api);
+            }
             let (offer, pending) = api
                 .apply()
                 .ok_or(G2gError::Hardware(HardwareError::Other))?;
@@ -347,6 +360,7 @@ impl WebRtcSessionSink {
             etag: session.etag,
             bearer: self.bearer.clone(),
             rx,
+            data_channel: self.data_channel.take(),
         }));
         self.tx = Some(tx);
         Ok(())
@@ -569,6 +583,7 @@ struct SessionArgs {
     etag: Option<String>,
     bearer: Option<String>,
     rx: mpsc::Receiver<MediaUnit>,
+    data_channel: Option<DataChannelLane>,
 }
 
 /// The sans-IO driving loop for the multi-track session: owns the `Rtc` + socket,
@@ -590,6 +605,13 @@ async fn run_session(mut a: SessionArgs) {
     let mut alloc_tick = Instant::now() + Duration::from_secs(1);
 
     loop {
+        if a.data_channel
+            .as_mut()
+            .is_some_and(|lane| lane.flush(&mut a.rtc).is_err())
+        {
+            a.resource.delete_once(a.bearer.as_deref()).await;
+            return;
+        }
         let deadline = loop {
             match a.rtc.poll_output() {
                 // after a DTLS close_notify str0m returns a timeout that never fires
@@ -632,6 +654,15 @@ async fn run_session(mut a: SessionArgs) {
                         _ => {}
                     }
                 }
+                Ok(Output::Event(
+                    event @ (Event::ChannelOpen(..)
+                    | Event::ChannelData(_)
+                    | Event::ChannelClose(_)),
+                )) => {
+                    if let Some(lane) = &mut a.data_channel {
+                        lane.handle_event(event);
+                    }
+                }
                 Ok(Output::Event(_)) => {}
                 Err(_) => {
                     a.resource.delete_once(a.bearer.as_deref()).await;
@@ -657,8 +688,12 @@ async fn run_session(mut a: SessionArgs) {
             }
         }
 
-        let timeout = deadline.saturating_duration_since(Instant::now());
+        let mut timeout = deadline.saturating_duration_since(Instant::now());
+        if let Some(lane) = &a.data_channel {
+            timeout = lane.limit_timeout(timeout);
+        }
         tokio::select! {
+            () = stage_outgoing(&mut a.data_channel) => {}
             r = a.socket.recv_from(&mut buf) => {
                 let Ok((n, source)) = r else {
                     a.resource.delete_once(a.bearer.as_deref()).await;

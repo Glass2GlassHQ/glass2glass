@@ -54,6 +54,7 @@ use g2g_core::{
 };
 
 use crate::arrivalstamp::ArrivalStamp;
+use crate::datachannel::DataChannelEnds;
 use crate::filesink::io_err;
 use crate::reconnect::{
     ReconnectPolicy, ReconnectState, DEFAULT_INITIAL_BACKOFF_MS, DEFAULT_MAX_BACKOFF_MS,
@@ -71,6 +72,7 @@ use crate::webrtc_util::{
     select_host_ip, send_transmit, trickle_candidates, wait_rtc_timeout, TricklePatch, TurnConfig,
     ICE_RESTART_TIMEOUT, STUN_SERVER_PROP, TURN_PASS_PROP, TURN_SERVER_PROP, TURN_USER_PROP,
 };
+use crate::webrtcdata::{stage_outgoing, DataChannelLane};
 
 /// Which media this source subscribes to. WHEP offers one recv-only m-line, and
 /// a `SourceLoop` has one output pad, so the source carries a single track; the
@@ -118,6 +120,7 @@ pub struct WebRtcWhepSrc {
     stats: WebRtcStatsHandle,
     log_name: LogName,
     clock_sync: Option<ClockSync>,
+    data_channel: Option<DataChannelLane>,
 }
 
 impl core::fmt::Debug for WebRtcWhepSrc {
@@ -135,6 +138,7 @@ impl WebRtcWhepSrc {
     pub fn new(whep_url: impl Into<String>) -> Self {
         Self {
             clock_sync: None,
+            data_channel: None,
             whep_url: whep_url.into(),
             bearer: None,
             stun_server: None,
@@ -158,6 +162,12 @@ impl WebRtcWhepSrc {
     /// Live counters of the WHEP session, readable during the run.
     pub fn stats_handle(&self) -> WebRtcStatsHandle {
         self.stats.clone()
+    }
+
+    pub fn open_data_channel(&mut self, label: impl Into<String>) -> DataChannelEnds {
+        let (application, lane) = DataChannelLane::open(label);
+        self.data_channel = Some(lane);
+        application
     }
 
     /// Subscribe to video in `codec` instead of H.264 (the `video-codec`
@@ -374,10 +384,14 @@ impl SourceLoop for WebRtcWhepSrc {
             }
 
             let mut retry = ReconnectState::new(&self.reconnect);
-            let mut session = match self.open_session().await {
+            let mut data_channel = self.data_channel.take();
+            let mut session = match self.open_session(data_channel.as_ref()).await {
                 Ok(session) => session,
                 Err(error) if self.reconnect.max_attempts == 0 => return Err(error),
-                Err(error) => self.resubscribe(&mut retry, format!("{error:?}")).await?,
+                Err(error) => {
+                    self.resubscribe(&mut retry, data_channel.as_ref(), format!("{error:?}"))
+                        .await?
+                }
             };
 
             // Announce the produced caps before the first frame.
@@ -387,7 +401,10 @@ impl SourceLoop for WebRtcWhepSrc {
             let mut seq = 0u64;
             let mut stamp = ArrivalStamp::new(self.clock_sync.clone());
             loop {
-                let loss = match self.receive(&mut session, &mut buf).await {
+                let loss = match self
+                    .receive(&mut session, &mut buf, data_channel.as_mut())
+                    .await
+                {
                     Ok(units) => {
                         retry.recovered(&self.reconnect);
                         for unit in units {
@@ -412,7 +429,12 @@ impl SourceLoop for WebRtcWhepSrc {
                 }
                 // the flush resets the decoder, the next session starts at a keyframe
                 out.push(PipelinePacket::Flush).await?;
-                session = self.resubscribe(&mut retry, loss).await?;
+                if let Some(lane) = &mut data_channel {
+                    lane.detach();
+                }
+                session = self
+                    .resubscribe(&mut retry, data_channel.as_ref(), loss)
+                    .await?;
             }
         })
     }
@@ -441,7 +463,10 @@ impl WhepSession {
 }
 
 impl WebRtcWhepSrc {
-    async fn open_session(&self) -> Result<WhepSession, G2gError> {
+    async fn open_session(
+        &self,
+        data_channel: Option<&DataChannelLane>,
+    ) -> Result<WhepSession, G2gError> {
         // ICE host candidate + UDP socket (see WebRtcSink for the rationale).
         let host_ip = select_host_ip();
         let socket = UdpSocket::bind((host_ip, 0)).await.map_err(io_err)?;
@@ -462,6 +487,9 @@ impl WebRtcWhepSrc {
         let (offer_sdp, pending, mid) = {
             let mut api = rtc.sdp_api();
             let mid = api.add_media(track.media_kind(), Direction::RecvOnly, None, None, None);
+            if let Some(lane) = data_channel {
+                lane.add_to_offer(&mut api);
+            }
             let (offer, pending) = api
                 .apply()
                 .ok_or(G2gError::Hardware(HardwareError::Other))?;
@@ -518,8 +546,13 @@ impl WebRtcWhepSrc {
         &self,
         session: &mut WhepSession,
         buf: &mut [u8],
+        mut data_channel: Option<&mut DataChannelLane>,
     ) -> Result<Vec<ReceivedUnit>, String> {
         loop {
+            if let Some(lane) = data_channel.as_deref_mut() {
+                lane.flush(&mut session.rtc)
+                    .map_err(|error| format!("data channel write failed: {error}"))?;
+            }
             // Drain str0m's output to a deadline, collecting decoded access
             // units to return after (poll_output is sync; pushes are async).
             let mut frames: Vec<ReceivedUnit> = Vec::new();
@@ -550,6 +583,15 @@ impl WebRtcWhepSrc {
                         }
                         _ => {}
                     },
+                    Ok(Output::Event(
+                        event @ (Event::ChannelOpen(..)
+                        | Event::ChannelData(_)
+                        | Event::ChannelClose(_)),
+                    )) => {
+                        if let Some(lane) = data_channel.as_deref_mut() {
+                            lane.handle_event(event);
+                        }
+                    }
                     Ok(Output::Event(event)) => self.stats.record(&event),
                     Err(error) => return Err(format!("str0m output failed: {error}")),
                 }
@@ -587,8 +629,12 @@ impl WebRtcWhepSrc {
                 return Ok(frames);
             }
 
-            let timeout = deadline.saturating_duration_since(Instant::now());
+            let mut timeout = deadline.saturating_duration_since(Instant::now());
+            if let Some(lane) = data_channel.as_deref() {
+                timeout = lane.limit_timeout(timeout);
+            }
             tokio::select! {
+                () = stage_outgoing(data_channel.as_deref_mut()) => {}
                 r = session.socket.recv_from(buf) => {
                     let (n, source) = r.map_err(|error| format!("UDP receive failed: {error}"))?;
                     let _ = feed_datagram(&mut session.rtc, &mut session.turn, session.local, &buf[..n], source);
@@ -609,6 +655,7 @@ impl WebRtcWhepSrc {
     async fn resubscribe(
         &self,
         retry: &mut ReconnectState,
+        data_channel: Option<&DataChannelLane>,
         mut loss: String,
     ) -> Result<WhepSession, G2gError> {
         loop {
@@ -628,7 +675,7 @@ impl WebRtcWhepSrc {
                 self.reconnect.max_attempts
             );
             tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-            match self.open_session().await {
+            match self.open_session(data_channel).await {
                 Ok(session) => {
                     g2g_info!(
                         self,

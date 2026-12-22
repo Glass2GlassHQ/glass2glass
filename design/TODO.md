@@ -229,7 +229,8 @@ libraries installed.
 - **WebRTC.**
   - FEC is blocked upstream (str0m has no FEC payload; loss recovery is
     NACK/RTX).
-  - A data channel signalled through a WHIP / WHEP session.
+  - Text messages on a data channel: `DataChannelEnds` carries bytes and sends
+    them as binary, and gst's `control` channel reads only text.
   - Move the bevy-g2g input backchannel from its WebSocket side channel to
     `livekitdatasink` / `livekitdatasrc`.
 - **Distributed pipeline latency on a real network.** Measure glass-to-glass

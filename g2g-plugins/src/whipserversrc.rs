@@ -58,6 +58,7 @@ use g2g_core::{
 
 use crate::abortondrop::AbortOnDrop;
 use crate::arrivalstamp::ArrivalStamp;
+use crate::datachannel::DataChannelEnds;
 use crate::filesink::io_err;
 use crate::httprequest::{read_request, HttpRequest, RequestError};
 use crate::turn::TurnSet;
@@ -71,6 +72,7 @@ use crate::webrtc_util::{
     add_ice_candidates, feed_datagram, parse_restart_answer_frag, random_hex_id, select_host_ip,
     send_transmit, wait_rtc_timeout, STUN_SERVER_PROP,
 };
+use crate::webrtcdata::{stage_outgoing, DataChannelLane};
 
 // each publisher slot owns a pad pair: slot * PORTS_PER_PUBLISHER + VIDEO_PORT / AUDIO_PORT
 const VIDEO_PORT: usize = 0;
@@ -128,6 +130,8 @@ pub struct WhipServerSrc {
     stats: Vec<WebRtcStatsHandle>,
     log_name: LogName,
     clock_sync: Option<ClockSync>,
+    // one per publisher slot
+    data_channels: Vec<Option<DataChannelLane>>,
 }
 
 impl core::fmt::Debug for WhipServerSrc {
@@ -153,6 +157,7 @@ impl WhipServerSrc {
             tls_key_file: None,
             max_publishers: DEFAULT_MAX_PUBLISHERS,
             stats: alloc::vec![WebRtcStatsHandle::default()],
+            data_channels: alloc::vec![None],
             log_name: LogName::new(),
         }
     }
@@ -201,6 +206,13 @@ impl WhipServerSrc {
         self.max_publishers = n.clamp(1, MAX_PUBLISHERS);
         self.stats
             .resize_with(self.max_publishers, WebRtcStatsHandle::default);
+        self.data_channels.resize_with(self.max_publishers, || None);
+    }
+
+    pub fn open_data_channel(&mut self, slot: usize, label: impl Into<String>) -> DataChannelEnds {
+        let (application, lane) = DataChannelLane::open(label);
+        self.data_channels[slot] = Some(lane);
+        application
     }
 
     /// Live counters of the first publisher slot's connection, readable during
@@ -516,6 +528,7 @@ impl MultiOutputSource for WhipServerSrc {
             let mut sessions: Vec<Option<Session>> =
                 (0..self.max_publishers).map(|_| None).collect();
             let (datagram_tx, mut datagrams) = mpsc::channel(DATAGRAM_QUEUE_DEPTH);
+            let mut data_channels = core::mem::take(&mut self.data_channels);
             let mut turn = TurnSet::empty();
             let mut seq = 0u64;
             let mut stamp = ArrivalStamp::new(self.clock_sync.clone());
@@ -533,6 +546,9 @@ impl MultiOutputSource for WhipServerSrc {
                 ($slot:expr, $reason:expr) => {{
                     let slot: usize = $slot;
                     sessions[slot] = None;
+                    if let Some(lane) = &mut data_channels[slot] {
+                        lane.detach();
+                    }
                     g2g_info!(self, "publisher on slot {slot} left ({})", $reason);
                     if sessions.iter().all(Option::is_none) {
                         g2g_info!(self, "last publisher left, ending run");
@@ -575,6 +591,14 @@ impl MultiOutputSource for WhipServerSrc {
                 for s in sessions.iter_mut().flatten() {
                     let slot = s.slot;
                     let first_port = slot * PORTS_PER_PUBLISHER;
+                    let data_channel = &mut data_channels[slot];
+                    if data_channel
+                        .as_mut()
+                        .is_some_and(|lane| lane.flush(&mut s.rtc).is_err())
+                    {
+                        ended.push((slot, "data channel write failed"));
+                        continue;
+                    }
                     let session_deadline = loop {
                         match s.rtc.poll_output() {
                             // after a DTLS close_notify str0m returns a timeout that never fires
@@ -620,6 +644,15 @@ impl MultiOutputSource for WhipServerSrc {
                             Ok(Output::Event(Event::IceConnectionStateChange(state))) => {
                                 g2g_debug!(self, "slot {slot}: ice {state:?}")
                             }
+                            Ok(Output::Event(
+                                event @ (Event::ChannelOpen(..)
+                                | Event::ChannelData(_)
+                                | Event::ChannelClose(_)),
+                            )) => {
+                                if let Some(lane) = data_channel {
+                                    lane.handle_event(event);
+                                }
+                            }
                             Ok(Output::Event(event)) => {
                                 if let Event::PeerStats(p) = &event {
                                     g2g_debug!(
@@ -662,7 +695,12 @@ impl MultiOutputSource for WhipServerSrc {
                 let timeout = deadline
                     .unwrap_or_else(Instant::now)
                     .saturating_duration_since(Instant::now());
+                let timeout = data_channels
+                    .iter()
+                    .flatten()
+                    .fold(timeout, |timeout, lane| lane.limit_timeout(timeout));
                 tokio::select! {
+                    () = stage_outgoing(data_channels.iter_mut().flatten()) => {}
                     received = datagrams.recv() => {
                         let Some(received) = received else {
                             return Err(hw());

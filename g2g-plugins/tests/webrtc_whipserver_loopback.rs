@@ -8,22 +8,22 @@
 
 #![cfg(all(target_os = "linux", feature = "webrtc"))]
 
+mod webrtc_http_common;
 mod webrtc_streams_common;
 
 use core::future::Future;
 use core::pin::Pin;
 use core::task::{Context, Poll};
-use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use str0m::change::{SdpAnswer, SdpOffer};
+use str0m::change::SdpAnswer;
 use str0m::crypto::from_feature_flags;
 use str0m::media::{Direction, MediaKind};
 use str0m::net::{Protocol, Receive};
 use str0m::{Candidate, Event, Input, Output, Rtc, RtcConfig};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::mpsc;
 use tokio_rustls::rustls::crypto::ring;
 use tokio_rustls::rustls::pki_types::pem::PemObject;
@@ -41,6 +41,7 @@ use g2g_plugins::webrtc_stats::WebRtcStats;
 use g2g_plugins::webrtcsink::WebRtcSink;
 use g2g_plugins::webrtcwhepsrc::WebRtcWhepSrc;
 use g2g_plugins::whipserversrc::WhipServerSrc;
+use webrtc_http_common::{answer_offer, read_request};
 use webrtc_streams_common::{fixed_caps, payload, synthetic_stream, FPS};
 
 const VIDEO_PORT: usize = 0;
@@ -565,37 +566,6 @@ async fn sink_republishes_into_a_restarted_server() {
     assert!(frame.timing.keyframe);
 }
 
-// read one HTTP request from `stream` and return its request line and body
-async fn read_request(stream: &mut TcpStream) -> (String, String) {
-    let mut request = Vec::new();
-    let mut buf = [0u8; 4096];
-    let header_end = loop {
-        let n = stream.read(&mut buf).await.unwrap();
-        assert_ne!(n, 0, "the client closed before sending a request");
-        request.extend_from_slice(&buf[..n]);
-        if let Some(at) = request.windows(4).position(|w| w == b"\r\n\r\n") {
-            break at + 4;
-        }
-    };
-    let headers = String::from_utf8(request[..header_end].to_vec()).unwrap();
-    let content_length: usize = headers
-        .lines()
-        .find_map(|line| {
-            let (name, value) = line.split_once(':')?;
-            name.eq_ignore_ascii_case("content-length")
-                .then(|| value.trim().parse().unwrap())
-        })
-        .unwrap_or(0);
-    while request.len() < header_end + content_length {
-        let n = stream.read(&mut buf).await.unwrap();
-        assert_ne!(n, 0, "the client closed mid-body");
-        request.extend_from_slice(&buf[..n]);
-    }
-    let request_line = headers.lines().next().unwrap_or_default().to_string();
-    let body = String::from_utf8(request[header_end..].to_vec()).unwrap();
-    (request_line, body)
-}
-
 /// Drive `rtc` until DTLS connects, then close the session with a DTLS
 /// close_notify and drive it until the close is sent.
 async fn close_once_connected(mut rtc: Rtc, socket: UdpSocket) {
@@ -638,33 +608,7 @@ async fn close_once_connected(mut rtc: Rtc, socket: UdpSocket) {
 /// stop listening and close the session with a DTLS close_notify, the way
 /// mediamtx ends its sessions on SIGTERM.
 async fn answer_then_close(listener: TcpListener) {
-    let (mut stream, _) = listener.accept().await.unwrap();
-    let (_, offer) = read_request(&mut stream).await;
-    let candidate_ip: IpAddr = offer
-        .lines()
-        .find(|l| l.starts_with("a=candidate:"))
-        .and_then(|l| l.split_whitespace().nth(4))
-        .expect("the offer carries a host candidate")
-        .parse()
-        .unwrap();
-    let socket = UdpSocket::bind((candidate_ip, 0)).await.unwrap();
-    let local = socket.local_addr().unwrap();
-    let mut rtc = RtcConfig::new()
-        .set_crypto_provider(Arc::new(from_feature_flags()))
-        .build(Instant::now());
-    rtc.add_local_candidate(Candidate::host(local, "udp").unwrap());
-    let answer = rtc
-        .sdp_api()
-        .accept_offer(SdpOffer::from_sdp_string(&offer).unwrap())
-        .unwrap()
-        .to_sdp_string();
-    let response = format!(
-        "HTTP/1.1 201 Created\r\nContent-Type: application/sdp\r\n\
-         Location: /whip/closing\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",
-        answer.len()
-    );
-    stream.write_all(response.as_bytes()).await.unwrap();
-    drop(stream);
+    let (rtc, socket) = answer_offer(&listener).await;
     drop(listener);
     close_once_connected(rtc, socket).await;
 }
