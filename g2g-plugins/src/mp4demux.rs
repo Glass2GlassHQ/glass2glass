@@ -56,12 +56,18 @@ pub(crate) enum StreamSelect {
         compression: Option<LosslessCompression>,
     },
     Audio(AudioFormat),
+    OnvifMetadata,
 }
+
+const ONVIF_METADATA_STREAM: &str = "onvif-metadata";
 
 impl StreamSelect {
     pub(crate) fn from_name(name: &str) -> Option<Self> {
         if name == "video" {
             return Some(Self::Video);
+        }
+        if name == ONVIF_METADATA_STREAM {
+            return Some(Self::OnvifMetadata);
         }
         audio_from_stream_name(AUDIO_STREAM_NAMES, name)
             .map(Self::Audio)
@@ -83,6 +89,7 @@ impl StreamSelect {
             Self::Audio(format) => {
                 mp4_audio_stream_str(format).unwrap_or_else(|| String::from("aac"))
             }
+            Self::OnvifMetadata => String::from(ONVIF_METADATA_STREAM),
         }
     }
 
@@ -102,6 +109,7 @@ impl StreamSelect {
                 },
             ) => selected == *format && selected_compression == *compression,
             (Self::Audio(selected), TrackKind::Audio { format, .. }) => selected == *format,
+            (Self::OnvifMetadata, TrackKind::OnvifMetadata) => true,
             _ => false,
         }
     }
@@ -134,6 +142,7 @@ impl StreamSelect {
                 })
             }
             Self::Audio(format) => CapsSet::from_alternatives(audio_nego_caps(format)),
+            Self::OnvifMetadata => CapsSet::one(Caps::OnvifMetadata),
         }
     }
 }
@@ -186,7 +195,8 @@ fn named_streams() -> impl Iterator<Item = (StreamSelect, Caps)> {
     let audio = AUDIO_STREAM_NAMES
         .iter()
         .map(|(_, format)| StreamSelect::Audio(*format));
-    video.chain(audio).flat_map(|select| {
+    let named = video.chain(audio).chain([StreamSelect::OnvifMetadata]);
+    named.flat_map(|select| {
         select
             .nego_caps()
             .alternatives()
@@ -317,7 +327,7 @@ pub(crate) static MP4DEMUX_PROPS: &[PropertySpec] = &[
     PropertySpec::new(
         "stream",
         PropKind::Str,
-        "track to emit: video (the default) | h264 | h265 | h266 | av1 | av2 | mpeg4part2 | mpeg2 | vp8 | mjpeg | dnxhd | prores-proxy | prores-lt | prores-standard | prores-hq | prores-4444 | prores-4444xq (the video track by codec) | raw-<format> (the uncompressed video track by GStreamer format name: raw-i420, raw-rggb, ...) | zlib-raw-<format> | deflate-raw-<format> | brotli-raw-<format> (one a lossless compressor wrapped) | aac | opus | mp3 | ac3 | alac | flac | pcm-u8 | pcm-s16le | pcm-s24le | pcm-s32le | pcm-f32le | alaw | mulaw | vorbis | mpegh | mpegh-raw (the audio track by format) | video-mov-<fourcc> | audio-mov-<fourcc> (a codec known only by its sample entry, with ffmpeg-long-tail)",
+        "track to emit: video (the default) | h264 | h265 | h266 | av1 | av2 | mpeg4part2 | mpeg2 | vp8 | mjpeg | dnxhd | prores-proxy | prores-lt | prores-standard | prores-hq | prores-4444 | prores-4444xq (the video track by codec) | raw-<format> (the uncompressed video track by GStreamer format name: raw-i420, raw-rggb, ...) | zlib-raw-<format> | deflate-raw-<format> | brotli-raw-<format> (one a lossless compressor wrapped) | aac | opus | mp3 | ac3 | eac3 | alac | flac | pcm-u8 | pcm-s16le | pcm-s24le | pcm-s32le | pcm-f32le | alaw | mulaw | vorbis | mpegh | mpegh-raw (the audio track by format) | onvif-metadata (the ONVIF XML track) | video-mov-<fourcc> | audio-mov-<fourcc> (a codec known only by its sample entry, with ffmpeg-long-tail)",
     ),
     PropertySpec::new(
         "track-id",
@@ -359,6 +369,7 @@ impl PadTemplates for Mp4Demux {
         for (_, format) in AUDIO_STREAM_NAMES {
             source.extend(audio_nego_caps(*format));
         }
+        source.push(Caps::OnvifMetadata);
         Vec::from([
             PadTemplate::sink(CapsSet::one(Caps::ByteStream {
                 encoding: ByteStreamEncoding::Mp4,

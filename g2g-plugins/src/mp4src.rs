@@ -226,6 +226,7 @@ impl SourceLoop for Mp4Src {
                                     StreamType::Video
                                 }
                                 TrackKind::Audio { .. } => StreamType::Audio,
+                                TrackKind::OnvifMetadata => StreamType::Unknown,
                                 TrackKind::Text { .. } | TrackKind::ClosedCaption { .. } => {
                                     StreamType::Text
                                 }

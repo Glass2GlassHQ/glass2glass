@@ -3096,6 +3096,7 @@ pub fn ogg_primary_stream(location: &str, caps: &Caps) -> Option<ContainerStream
 #[cfg(feature = "std")]
 fn mp4_select(
     location: &str,
+    metadata_streams: impl FnOnce(&[u8]) -> Vec<crate::mp4demuxn::Mp4StreamInfo>,
     select: impl FnOnce(&[PadKind]) -> Option<Vec<usize>>,
 ) -> Option<(Box<dyn DynMultiOutputElement>, Vec<UriFanoutPort>)> {
     let moov = read_mp4_top_level_box(location, b"moov")?;
@@ -3114,9 +3115,12 @@ fn mp4_select(
             }
         })
         .collect();
-    for text in crate::mp4demuxn::subtitle_streams(&moov) {
+    let sidecars = crate::mp4demuxn::subtitle_streams(&moov)
+        .into_iter()
+        .chain(metadata_streams(&moov));
+    for sidecar in sidecars {
         kinds.push(PadKind::Text);
-        infos.push(text);
+        infos.push(sidecar);
     }
     if infos.is_empty() {
         return None;
@@ -3144,7 +3148,10 @@ pub fn mp4_demux_select(
     pads: &[PadRequest],
 ) -> Option<Box<dyn DynMultiOutputElement>> {
     (name == "qtdemux")
-        .then(|| mp4_select(location, |kinds| resolve_pads(kinds, pads)).map(|(d, _)| d))
+        .then(|| {
+            let onvif = crate::mp4demuxn::onvif_metadata_streams;
+            mp4_select(location, onvif, |kinds| resolve_pads(kinds, pads)).map(|(d, _)| d)
+        })
         .flatten()
 }
 
@@ -3173,7 +3180,8 @@ pub fn mp4_decodebin_select(
     ) {
         return None;
     }
-    mp4_select(location, every_stream)
+    // no decoder takes the ONVIF metadata
+    mp4_select(location, |_| Vec::new(), every_stream)
 }
 
 /// Probe an AVI file and build an [`AviDemuxN`](crate::avidemux::AviDemuxN) with

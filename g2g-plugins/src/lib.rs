@@ -1206,6 +1206,9 @@ pub mod mp4audiosink;
 pub mod mp4audiosrc;
 #[cfg(feature = "std")]
 mod mp4box;
+// the ONVIF export file format's `cstb` box, the UTC time an MP4 starts at
+#[cfg(all(feature = "std", feature = "metadata"))]
+mod correctstarttime;
 // JPEG 2000 codestream and JP2 headers, for the parser and the pure-Rust codec.
 #[cfg(feature = "std")]
 mod jpeg2000;

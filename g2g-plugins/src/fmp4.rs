@@ -409,7 +409,11 @@ pub(crate) enum TrackKind {
     /// elementary stream rather than SEI inside the video. Samples de-frame from
     /// their container atoms to the `cc_data` triple stream
     /// [`Caps::ClosedCaption`](g2g_core::Caps::ClosedCaption) carries.
-    ClosedCaption { format: ClosedCaptionFormat },
+    ClosedCaption {
+        format: ClosedCaptionFormat,
+    },
+    // one ONVIF XML document per sample
+    OnvifMetadata,
 }
 
 /// How a QuickTime PCM track's stored samples differ from its graph format.
@@ -1026,7 +1030,8 @@ fn parse_trak(trak: &[u8]) -> Result<Option<TrackHeader>, G2gError> {
             Some(kind) => (kind, None),
             None => return Ok(None),
         },
-        _ => return Ok(None), // hint / metadata / unknown handler: not forwarded
+        b"meta" if is_onvif_metadata_entry(entries) => (TrackKind::OnvifMetadata, None),
+        _ => return Ok(None), // hint / other metadata / unknown handler: not forwarded
     };
     Ok(Some(TrackHeader {
         track_id,
@@ -2394,6 +2399,27 @@ fn parse_cc_entry(entries: &[u8]) -> Option<TrackKind> {
     }
 }
 
+const ONVIF_NAMESPACE: &[u8] = b"http://www.onvif.org/ver10/schema";
+// ISO/IEC 14496-12 8.5.2: six reserved bytes and the data reference index
+const SAMPLE_ENTRY_FIELDS: usize = 8;
+
+// a `metx` entry of plain ONVIF XML documents, as gst's qtdemux accepts it
+fn is_onvif_metadata_entry(entries: &[u8]) -> bool {
+    let Some(fields) =
+        find_box(entries, b"metx").and_then(|entry| entry.get(SAMPLE_ENTRY_FIELDS..))
+    else {
+        return false;
+    };
+    let mut strings = fields.split(|&byte| byte == 0);
+    let (Some(content_encoding), Some(namespaces)) = (strings.next(), strings.next()) else {
+        return false;
+    };
+    (content_encoding.is_empty() || content_encoding.eq_ignore_ascii_case(b"xml"))
+        && namespaces
+            .split(|&byte| byte == b' ')
+            .any(|namespace| namespace == ONVIF_NAMESPACE)
+}
+
 /// De-frame one raw-caption sample to the `cc_data` triple stream a
 /// [`Caps::ClosedCaption`](g2g_core::Caps::ClosedCaption) link carries, so a
 /// container caption track and an SEI caption block feed the same decoder.
@@ -2890,7 +2916,7 @@ pub(crate) fn parse_fragments_multi(
                 stored.to_graph(&mut samples, *format);
                 (samples, true)
             }
-            TrackKind::Audio { .. } => (bytes.into_owned(), true),
+            TrackKind::Audio { .. } | TrackKind::OnvifMetadata => (bytes.into_owned(), true),
             // A caption sample de-frames to the cc_data triple stream.
             TrackKind::ClosedCaption { format } => (deframe_cc(&bytes, *format), true),
             // A timed-text cue is independent; strip its sample framing
@@ -3127,7 +3153,7 @@ impl SampleFraming {
                 Some(Ok(sound)) => SampleFraming::QuickTimeChunks(sound),
                 _ => SampleFraming::PassThrough,
             },
-            TrackKind::Audio { .. } => SampleFraming::PassThrough,
+            TrackKind::Audio { .. } | TrackKind::OnvifMetadata => SampleFraming::PassThrough,
             TrackKind::Text { sample, .. } => Self::of_text(*sample),
             TrackKind::ClosedCaption { format } => SampleFraming::ClosedCaption(*format),
         }

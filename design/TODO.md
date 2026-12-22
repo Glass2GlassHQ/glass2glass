@@ -352,10 +352,7 @@ libraries installed.
   and cannot write WebVTT into MP4 at all; reading both stays supported.
 - **ST 2038 elements:** `st2038ancdemux` should add a port when a stream no pad
   names appears, once a launch line can link a pad that appears at run time.
-- **Demuxer features:** ONVIF `metx` tracks and `cstb` start times in MP4,
-  AVC-Intra fourccs in MOV, and AC-4 and E-AC-3 in MPEG-TS.
-- **Demuxer features:** VP8 and VP9 alpha from Matroska BlockAdditions, ONVIF
-  `metx` tracks and `cstb` start times in MP4, and AVC-Intra fourccs in MOV.
+- **Demuxer features:** AVC-Intra fourccs in MOV.
 - **AC-4:** a parser that types an `.ac4` file and reads channels, rate and frame
   duration from the TOC, and `ac-4` tracks with a `dac4` in MP4.
 - **Dolby Vision:** dual-layer profiles 4 and 7 (an enhancement layer in its own

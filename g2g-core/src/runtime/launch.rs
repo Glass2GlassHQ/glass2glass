@@ -578,9 +578,9 @@ fn parse_pad_request(pad: &str, ordinal: usize) -> PadRequest {
         "audio" => PadKind::Audio,
         // `caption` is the name a closed-caption fan-in gives its second pad and
         // `st2038` the one `st2038combiner` gives its ancillary pad; they ride the
-        // text kind, which is the one every sidecar-cue pad uses, as does the
-        // `alpha` pad of `alphacombine`.
-        "text" | "subtitle" | "caption" | "st2038" | "alpha" => PadKind::Text,
+        // text kind, which is the one every sidecar-cue pad uses, as do the
+        // `alpha` pad of `alphacombine` and qtdemux's `meta_%u`.
+        "text" | "subtitle" | "caption" | "st2038" | "alpha" | "meta" => PadKind::Text,
         _ => PadKind::Any,
     };
     // `src_N` (output) / `sink_N` (input) and unrecognized prefixes select the Nth

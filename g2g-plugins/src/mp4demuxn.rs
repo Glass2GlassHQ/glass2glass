@@ -180,6 +180,7 @@ fn nego_caps(kind: &TrackKind) -> (Caps, bool) {
         // A raw-caption track plugs as the cc_data stream its sample entry
         // declared (M883); a caption decoder turns it into text.
         TrackKind::ClosedCaption { format } => (Caps::ClosedCaption { format: *format }, false),
+        TrackKind::OnvifMetadata => (Caps::OnvifMetadata, false),
     }
 }
 
@@ -191,7 +192,8 @@ pub(crate) fn real_caps(kind: &TrackKind) -> Caps {
         TrackKind::Video { .. }
         | TrackKind::RawVideo { .. }
         | TrackKind::Text { .. }
-        | TrackKind::ClosedCaption { .. } => nego_caps(kind).0,
+        | TrackKind::ClosedCaption { .. }
+        | TrackKind::OnvifMetadata => nego_caps(kind).0,
         TrackKind::Audio {
             format,
             channels,
@@ -210,6 +212,8 @@ pub(crate) fn real_caps(kind: &TrackKind) -> Caps {
 // demuxer shares it); imported so this module's uses keep reading the same.
 use crate::aacparse::{is_raw_aac_config, require_adts, unframable_object_type};
 use crate::avidemux::is_pcm;
+#[cfg(feature = "metadata")]
+use crate::correctstarttime::CorrectStartTimes;
 use g2g_core::log::short_type_name;
 
 /// The forwardable tracks an MP4 carries, in `moov` order: one
@@ -229,7 +233,9 @@ pub fn forwardable_streams(data: &[u8]) -> Vec<Mp4StreamInfo> {
                 .filter(|t| {
                     !matches!(
                         t.kind,
-                        TrackKind::Text { .. } | TrackKind::ClosedCaption { .. }
+                        TrackKind::Text { .. }
+                            | TrackKind::ClosedCaption { .. }
+                            | TrackKind::OnvifMetadata
                     )
                 })
                 .filter(|t| unframable_aac_object_type(&t.kind).is_none())
@@ -241,7 +247,8 @@ pub fn forwardable_streams(data: &[u8]) -> Vec<Mp4StreamInfo> {
                         TrackKind::Video { .. }
                         | TrackKind::RawVideo { .. }
                         | TrackKind::Text { .. }
-                        | TrackKind::ClosedCaption { .. } => Vec::new(),
+                        | TrackKind::ClosedCaption { .. }
+                        | TrackKind::OnvifMetadata => Vec::new(),
                     };
                     Mp4StreamInfo { track_id: t.track_id, caps, video, config }
                 })
@@ -352,11 +359,19 @@ const STSD_FIRST_ENTRY_TYPE: core::ops::Range<usize> = 12..16;
 /// streams to plug a `TextOverlayN` onto the video branch. `video` is always
 /// `false` and `config` empty for a text track.
 pub fn subtitle_streams(data: &[u8]) -> Vec<Mp4StreamInfo> {
+    configless_streams(data, |kind| matches!(kind, TrackKind::Text { .. }))
+}
+
+pub(crate) fn onvif_metadata_streams(data: &[u8]) -> Vec<Mp4StreamInfo> {
+    configless_streams(data, |kind| *kind == TrackKind::OnvifMetadata)
+}
+
+fn configless_streams(data: &[u8], wanted: impl Fn(&TrackKind) -> bool) -> Vec<Mp4StreamInfo> {
     parse_all_tracks(data)
         .map(|tracks| {
             tracks
                 .iter()
-                .filter(|t| matches!(t.kind, TrackKind::Text { .. }))
+                .filter(|t| wanted(&t.kind))
                 .map(|t| {
                     let (caps, video) = nego_caps(&t.kind);
                     Mp4StreamInfo {
@@ -417,6 +432,8 @@ pub struct Mp4DemuxN {
     // where the moov behind `tracks` sits in the source stream
     moov_at: u64,
     fragment_starts: FragmentStarts,
+    #[cfg(feature = "metadata")]
+    start_times: CorrectStartTimes,
     tile_sets: TileSets,
     ports: Vec<PortTrack>,
     // the track_ID port `i` forwards, `None` until the moov names a matching port's track
@@ -701,6 +718,8 @@ impl Mp4DemuxN {
             fragmented: None,
             moov_at: 0,
             fragment_starts: FragmentStarts::default(),
+            #[cfg(feature = "metadata")]
+            start_times: CorrectStartTimes::default(),
             tile_sets: TileSets::default(),
             ports,
             port_track_ids,
@@ -956,6 +975,7 @@ impl Mp4DemuxN {
                     // A caption track is a text stream to a selector, even though
                     // its samples are cc_data rather than cues.
                     TrackKind::Text { .. } | TrackKind::ClosedCaption { .. } => StreamType::Text,
+                    TrackKind::OnvifMetadata => StreamType::Unknown,
                 };
                 Stream::new(stream_id(t.track_id), ty, real_caps(&t.kind))
             })
@@ -1047,6 +1067,25 @@ impl Mp4DemuxN {
         self.read_moov_past_mdat = true;
     }
 
+    // gst-plugins-rs writes the `meta` with the start times right behind the moov
+    #[cfg(feature = "metadata")]
+    fn awaits_start_times(&self) -> bool {
+        let moov_end = crate::mp4box::box_spans(&self.buf)
+            .find(|span| span.kind == b"moov")
+            .map(|span| span.end);
+        let (Some(moov_end), Some(stream_len)) = (moov_end, self.seek.upstream_len()) else {
+            return false;
+        };
+        if self.drained.saturating_add(moov_end as u64) >= stream_len {
+            return false;
+        }
+        let kind_at = moov_end.saturating_add(4);
+        match self.buf.get(kind_at..kind_at.saturating_add(4)) {
+            Some(kind) => kind == b"meta" && next_box(&self.buf, moov_end).is_none(),
+            None => true,
+        }
+    }
+
     fn seek_byte_source(&mut self, offset: u64) {
         self.seek.seek_upstream(offset);
         self.own_seek_landing = Some(offset);
@@ -1072,6 +1111,10 @@ impl Mp4DemuxN {
             };
             let fragmented = find_box(moov, b"mvex").is_some() && !moov_holds_samples(moov);
             let sample_tables_only = find_box(moov, b"mvex").is_none();
+            #[cfg(feature = "metadata")]
+            if input == ByteInput::Open && sample_tables_only && self.awaits_start_times() {
+                return Ok(());
+            }
             self.duration_ns = movie_duration_ns(moov);
             self.seek.set_duration(self.duration_ns);
             let tracks = parse_all_tracks(&self.buf)?;
@@ -1096,6 +1139,8 @@ impl Mp4DemuxN {
                 }
             }
             self.fragmented = Some(fragmented);
+            #[cfg(feature = "metadata")]
+            self.start_times.read(&self.buf);
             let moov_at = boxes_at(&self.buf)
                 .find_map(|(kind, _, at)| (kind == b"moov").then_some(at))
                 .expect("the moov was just read");
@@ -1210,6 +1255,12 @@ impl Mp4DemuxN {
                     }
                     tracks = read;
                     forwarded = self.forwarded_tracks(&tracks);
+                    off += size;
+                    consumed = off;
+                }
+                #[cfg(feature = "metadata")]
+                b"meta" => {
+                    self.start_times.read(&self.buf[off..off + size]);
                     off += size;
                     consumed = off;
                 }
@@ -1365,6 +1416,8 @@ impl Mp4DemuxN {
             return self.emit_primary_image(out).await;
         }
         let tracks = parse_all_tracks(&self.buf)?;
+        #[cfg(feature = "metadata")]
+        self.start_times.read(&self.buf);
         self.resolve_ports(&tracks)?;
         if self.bus.is_some() {
             self.post_metadata(&tracks);
@@ -1717,6 +1770,7 @@ impl Mp4DemuxN {
             // unwrapped); forward the payload as is.
             Some(TrackKind::Text { .. })
             | Some(TrackKind::ClosedCaption { .. })
+            | Some(TrackKind::OnvifMetadata)
             | Some(TrackKind::RawVideo {
                 compression: Some(_),
                 ..
@@ -1749,6 +1803,12 @@ impl Mp4DemuxN {
         let mut frame = self.next_frame(data, timing);
         if let Some(track) = track {
             frame.meta = crate::fmp4::track_frame_meta(track.clean_aperture, track.grid_tile);
+        }
+        #[cfg(feature = "metadata")]
+        if let Some(unix_nanos) = self.start_times.unix_nanos(track_id, timing.pts_ns) {
+            frame
+                .meta
+                .attach(g2g_core::meta::WallClockMeta { unix_nanos });
         }
         out.push_to(port, PipelinePacket::DataFrame(frame)).await?;
         Ok(())
@@ -1907,6 +1967,10 @@ impl MultiOutputElement for Mp4DemuxN {
                             self.progressive = None;
                             self.tracks = None;
                             self.fragmented = None;
+                            #[cfg(feature = "metadata")]
+                            {
+                                self.start_times = CorrectStartTimes::default();
+                            }
                             self.fragment_starts = FragmentStarts::default();
                             // The byte coordinate restarts with the re-read stream, the
                             // same reset the key publisher does at this flush.

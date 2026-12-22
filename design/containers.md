@@ -1703,6 +1703,21 @@ Compressed audio negotiates with the `0/0` "unknown until parsed" caps, so
 `CapsChanged` a demuxer emits, while the `moov` is still unwritten. Without it a
 remuxed audio track would declare a zero `mdhd` timescale.
 
+### ONVIF metadata and start times in MP4
+
+A `metx` track whose namespace is ONVIF's gives one XML document per sample as
+`Caps::OnvifMetadata`, on `qtdemux`'s `d.meta_0` or with
+`stream=onvif-metadata`. `decodebin` and `playbin` leave the track out. An entry
+with a content encoding other than `xml` is skipped, as in gst.
+
+The ONVIF export format's `cstb` box, in a `meta` behind the moov, gives the UTC
+time of timestamp zero. With the `metadata` feature `Mp4DemuxN` attaches that
+time plus the pts to every frame as `WallClockMeta`, so
+`onvifmetadatacombiner` can match the documents to the video. A track takes the
+entry with its own ID, or else the first one, which gst-plugins-rs writes for
+track 0. A progressive file read from a seekable source waits for the box behind
+the moov before the first sample goes out.
+
 ### AV2 in MP4
 
 The mapping is the AOM draft `av2-isobmff` at commit c695318, which can still
