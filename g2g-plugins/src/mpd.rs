@@ -50,6 +50,8 @@ pub struct Representation {
     pub source: SegmentSource,
     // its own BaseURL, else its AdaptationSet's, resolved against the Period's
     pub base_url: Option<String>,
+    // ISO/IEC 23009-1 5.3.5.2: the Representations whose segments this one decodes with
+    pub dependency_ids: Vec<String>,
 }
 
 // ISO/IEC 23009-1 5.3.3: Representations a player can switch between
@@ -59,7 +61,17 @@ pub struct AdaptationSet {
     pub lang: Option<String>,
     pub segment_alignment: bool,
     pub content_protections: Vec<ContentProtection>,
+    // ISO/IEC 23009-1 5.8.4.8: a player that does not know an EssentialProperty scheme skips the set
+    pub essential_properties: Vec<PropertyDescriptor>,
+    pub supplemental_properties: Vec<PropertyDescriptor>,
     pub representations: Vec<Representation>,
+}
+
+// ISO/IEC 23009-1 5.8.2 DescriptorType, as EssentialProperty and SupplementalProperty carry it
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PropertyDescriptor {
+    pub scheme_id_uri: String,
+    pub value: Option<String>,
 }
 
 impl AdaptationSet {
@@ -1171,6 +1183,23 @@ fn write_adaptation_set(out: &mut String, set: &AdaptationSet) -> Result<(), Mpd
     for protection in &set.content_protections {
         write_content_protection(out, protection);
     }
+    let descriptors = [
+        ("EssentialProperty", &set.essential_properties),
+        ("SupplementalProperty", &set.supplemental_properties),
+    ];
+    for (tag, properties) in descriptors {
+        for property in properties {
+            let _ = write!(
+                out,
+                "      <{tag} schemeIdUri=\"{}\"",
+                xml_escape(&property.scheme_id_uri)
+            );
+            if let Some(value) = &property.value {
+                let _ = write!(out, " value=\"{}\"", xml_escape(value));
+            }
+            out.push_str("/>\n");
+        }
+    }
     for representation in &set.representations {
         let _ = write!(
             out,
@@ -1201,6 +1230,13 @@ fn write_adaptation_set(out: &mut String, set: &AdaptationSet) -> Result<(), Mpd
         }
         if let Some(mime_type) = &representation.mime_type {
             let _ = write!(out, " mimeType=\"{}\"", xml_escape(mime_type));
+        }
+        if !representation.dependency_ids.is_empty() {
+            let _ = write!(
+                out,
+                " dependencyId=\"{}\"",
+                xml_escape(&representation.dependency_ids.join(" "))
+            );
         }
         out.push_str(">\n");
         if let Some(base_url) = &representation.base_url {
@@ -1362,6 +1398,8 @@ fn parse_period(node: Node, start_secs: f64) -> Period {
             lang: set.attribute("lang").map(String::from),
             segment_alignment: set.attribute("segmentAlignment") == Some("true"),
             content_protections: content_protections(set),
+            essential_properties: property_descriptors(set, "EssentialProperty"),
+            supplemental_properties: property_descriptors(set, "SupplementalProperty"),
             representations: set
                 .children()
                 .filter(|n| n.has_tag_name("Representation"))
@@ -1405,7 +1443,24 @@ fn parse_representation(rep: Node) -> Option<Representation> {
         mime_type: inherited(rep, "mimeType").map(String::from),
         source: segment_source(rep)?,
         base_url: child_text(rep, "BaseURL").or_else(|| child_text(rep.parent()?, "BaseURL")),
+        dependency_ids: rep
+            .attribute("dependencyId")
+            .map(|ids| ids.split_whitespace().map(String::from).collect())
+            .unwrap_or_default(),
     })
+}
+
+// a descriptor without the mandatory schemeIdUri names no scheme, so it is skipped
+fn property_descriptors(set: Node, tag: &str) -> Vec<PropertyDescriptor> {
+    set.children()
+        .filter(|node| node.has_tag_name(tag))
+        .filter_map(|node| {
+            Some(PropertyDescriptor {
+                scheme_id_uri: String::from(node.attribute("schemeIdUri")?),
+                value: node.attribute("value").map(String::from),
+            })
+        })
+        .collect()
 }
 
 // a descriptor without the mandatory schemeIdUri names no scheme, so it is skipped
@@ -2930,6 +2985,7 @@ mod tests {
                 ]),
             }),
             base_url: None,
+            dependency_ids: Vec::new(),
         }
     }
 
@@ -2978,6 +3034,11 @@ mod tests {
                                 license_url: Some(String::from("https://license.example/acquire")),
                             },
                         ]),
+                        essential_properties: Vec::from([PropertyDescriptor {
+                            scheme_id_uri: String::from("urn:mpeg:dash:srd:2014"),
+                            value: Some(String::from("1,0,0,0,0,1280,720")),
+                        }]),
+                        supplemental_properties: Vec::new(),
                         representations: Vec::from([
                             Representation {
                                 supplemental_codecs: Some(String::from("dvh1.08.04")),
@@ -2993,10 +3054,32 @@ mod tests {
                         ]),
                     },
                     AdaptationSet {
+                        content_type: Some(String::from("video")),
+                        lang: None,
+                        segment_alignment: false,
+                        content_protections: Vec::new(),
+                        essential_properties: Vec::new(),
+                        supplemental_properties: Vec::from([PropertyDescriptor {
+                            scheme_id_uri: String::from("urn:mpeg:dash:srd:2014"),
+                            value: Some(String::from("1,640,0,640,720")),
+                        }]),
+                        representations: Vec::from([Representation {
+                            dependency_ids: Vec::from([String::from("video_0")]),
+                            ..written_representation(
+                                "video_0_2",
+                                600_000,
+                                Some(720),
+                                "hvt1.1.6.L93.90",
+                            )
+                        }]),
+                    },
+                    AdaptationSet {
                         content_type: Some(String::from("text")),
                         lang: Some(String::from("eng")),
                         segment_alignment: false,
                         content_protections: Vec::new(),
+                        essential_properties: Vec::new(),
+                        supplemental_properties: Vec::new(),
                         representations: Vec::from([written_representation(
                             "text_2", 900, None, "wvtt",
                         )]),

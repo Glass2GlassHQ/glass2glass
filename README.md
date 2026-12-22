@@ -144,6 +144,14 @@ g2g-launch 'filesrc location=tiled.hevc ! h265parse ! h265tilesplit name=s
   mp4mux name=m ! filesink location=tiles.mp4'
 ```
 
+To stream the tiles over DASH, link the same `mp4mux` to `dashsink` instead. Each track gets its own segments and AdaptationSet, with the tile positions in the MPD, so a player can fetch only the tiles it shows.
+
+```sh
+g2g-launch 'filesrc location=tiled.hevc ! h265parse ! h265tilesplit name=s
+  s.src_0 ! m.  s.src_1 ! m.  s.src_2 ! m.  s.src_3 ! m.  s.src_4 ! m.
+  mp4mux name=m ! dashsink mpd-root-path=out target-duration=2'
+```
+
 ### Detect objects with ONNX Runtime
 
 Run from a checkout with `clip.mp4` and a YOLOv8 or YOLO11 detection export

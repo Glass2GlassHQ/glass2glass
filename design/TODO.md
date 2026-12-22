@@ -281,10 +281,10 @@ libraries installed.
   `ttmlenc ! filesink` does not make one TTML file.
 - `hlsmultivariantsink` CODECS for AC-3, E-AC-3 and MP3 streams in an MPEG-TS variant.
 - `hlssink` I-frame entries for fMP4 keyframes that do not open a fragment.
-- `dashsink` H.265 tile sets: one init segment holding the tile base and tile
-  tracks, a segment stream per track, the SRD (`urn:mpeg:dash:srd:2014`)
-  descriptors and `dependencyId` GPAC writes, and tile-adaptive playback in
-  `dashsrc`.
+- Tile-adaptive playback of an H.265 tile set MPD in `dashsrc`: fetch the tile
+  base and only the chosen tiles' segment streams, once `Mp4DemuxN` rebuilds a
+  picture from the tiles kept.
+- ROUTE: send `dashsink`'s H.265 tile sets, one flow per track.
 - ROUTE: pace `dashsink`'s ROUTE packets to the stream bitrate, as GPAC's
   `routeout` does, instead of sending each file as fast as the socket takes it.
 - ROUTE: ATSC 3.0 service discovery (the SLT on 224.0.23.60), DVB-MABR (FLUTE

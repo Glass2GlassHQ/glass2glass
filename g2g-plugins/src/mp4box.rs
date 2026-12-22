@@ -428,7 +428,7 @@ pub(crate) fn sample_entry_info(entries: &[u8]) -> Result<SampleEntryInfo, G2gEr
                 profile[2]
             ))
         }
-        b"hvc1" | b"hev1" => {
+        b"hvc1" | b"hev1" | b"hvc2" => {
             let hvcc = video_child(b"hvcC")?;
             if hvcc.len() < 13 {
                 return Err(G2gError::CapsMismatch);
@@ -508,6 +508,69 @@ pub(crate) fn sample_entry_info(entries: &[u8]) -> Result<SampleEntryInfo, G2gEr
         }),
         _ => Err(G2gError::CapsMismatch),
     }
+}
+
+// ISO/IEC 14496-15 10.4: hvt1 has no hvcC, so its codecs string takes the tile base's profile, tier and level
+#[cfg(feature = "dash")]
+pub(crate) fn tile_sample_entry_info(
+    entries: &[u8],
+    tile_base: &SampleEntryInfo,
+) -> Result<SampleEntryInfo, G2gError> {
+    let (fourcc, entry) = boxes(entries).next().ok_or(G2gError::CapsMismatch)?;
+    let SampleEntryInfo::Video { codecs, .. } = tile_base else {
+        return Err(G2gError::CapsMismatch);
+    };
+    let (_, profile_tier_level) = codecs.split_once('.').ok_or(G2gError::CapsMismatch)?;
+    if fourcc != b"hvt1" {
+        return Err(G2gError::CapsMismatch);
+    }
+    Ok(SampleEntryInfo::Video {
+        codecs: alloc::format!("hvt1.{profile_tier_level}"),
+        width: be_u16(entry, 24).ok_or(G2gError::CapsMismatch)?,
+        height: be_u16(entry, 26).ok_or(G2gError::CapsMismatch)?,
+        supplemental_codec: None,
+    })
+}
+
+// ISO/IEC 14496-15 10.4.2: the region of a tile track's first TileRegionGroupEntry, None when it states no region
+#[cfg(feature = "dash")]
+pub(crate) fn tile_region(trak: &[u8]) -> Option<crate::h265parse::H265TileRegion> {
+    const TILE_REGION_FLAG: u8 = 0x80;
+    let stbl = find_path(trak, &[b"mdia", b"minf", b"stbl"])?;
+    let (_, sgpd) = boxes(stbl)
+        .find(|(kind, payload)| *kind == b"sgpd" && payload.get(4..8) == Some(&b"trif"[..]))?;
+    let version = *sgpd.first()?;
+    // version and flags, then grouping_type
+    let mut at = 8usize;
+    let mut default_length = 0;
+    if version >= 1 {
+        default_length = be_u32(sgpd, at)?;
+        at += 4;
+    }
+    if version >= 2 {
+        // default_group_description_index
+        at += 4;
+    }
+    if be_u32(sgpd, at)? == 0 {
+        return None;
+    }
+    at += 4;
+    if version == 1 && default_length == 0 {
+        // description_length
+        at += 4;
+    }
+    // groupID, then the flags byte, then the region
+    let flags = *sgpd.get(at + 2)?;
+    if flags & TILE_REGION_FLAG == 0 {
+        return None;
+    }
+    let field = |index: usize| be_u16(sgpd, at + 3 + 2 * index).map(u32::from);
+    Some(crate::h265parse::H265TileRegion {
+        x: field(0)?,
+        y: field(1)?,
+        width: field(2)?,
+        height: field(3)?,
+    })
 }
 
 // ISO/IEC 14496-30: stpp.ttml, then the profile the MIMEBox content_type names in its codecs parameter

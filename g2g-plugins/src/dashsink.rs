@@ -23,19 +23,21 @@ use g2g_core::{
 
 use crate::cenc::{parse_pssh, parse_sinf, PLAYREADY_SYSTEM_ID, WIDEVINE_SYSTEM_ID};
 use crate::filesink::path_io_err;
-use crate::fmp4segment::{segment_bits_per_second, Fmp4Segment, Fmp4Segmenter, TrackTimescale};
+use crate::fmp4segment::{
+    segment_bits_per_second, track_timescales, Fmp4Segment, Fmp4Segmenter, TrackTimescale,
+};
+use crate::h265parse::H265TileRegion;
 use crate::mp4box::{
-    boxes, find_box, find_path, full_box, mp4_box, protected_entry_sinf, sample_entries,
-    sample_entry_info, SampleEntryInfo,
+    be32, box_spans, boxes, find_box, find_path, full_box, mp4_box, protected_entry_sinf,
+    sample_entries, sample_entry_info, tile_region, tile_sample_entry_info, SampleEntryInfo,
 };
 use crate::mpd::{
-    write_mpd, AdaptationSet, ByteRange, ContentProtection, Mpd, Period, Representation,
-    SegmentBase, SegmentSource, SegmentTemplate, TimelineEntry, TimelineRepeat, UtcTiming,
-    MP4_PROTECTION_SCHEME,
+    write_mpd, AdaptationSet, ByteRange, ContentProtection, Mpd, Period, PropertyDescriptor,
+    Representation, SegmentBase, SegmentSource, SegmentTemplate, TimelineEntry, TimelineRepeat,
+    UtcTiming, MP4_PROTECTION_SCHEME,
 };
 use crate::textencoding::{base64_encode, uuid_text};
 
-const INIT_TEMPLATE: &str = "$RepresentationID$_init.mp4";
 const MEDIA_TEMPLATE: &str = "$RepresentationID$_$Number%05d$.m4s";
 const FIRST_SEGMENT_NUMBER: u64 = 1;
 const MPD_CONTENT_TYPE: &str = "application/dash+xml";
@@ -53,6 +55,38 @@ enum DashProfile {
     OnDemand,
 }
 
+// ISO/IEC 23009-1 Annex H spatial relationship description
+const SPATIAL_RELATIONSHIP_SCHEME: &str = "urn:mpeg:dash:srd:2014";
+const SPATIAL_SOURCE_ID: u32 = 1;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SpatialRegion {
+    TileBase { width: u16, height: u16 },
+    Tile(H265TileRegion),
+}
+
+impl SpatialRegion {
+    // GPAC gives the tile base no area of its own and the picture size as the total, and each tile only its area
+    fn descriptor(self) -> PropertyDescriptor {
+        let value = match self {
+            SpatialRegion::TileBase { width, height } => {
+                alloc::format!("{SPATIAL_SOURCE_ID},0,0,0,0,{width},{height}")
+            }
+            SpatialRegion::Tile(region) => alloc::format!(
+                "{SPATIAL_SOURCE_ID},{},{},{},{}",
+                region.x,
+                region.y,
+                region.width,
+                region.height
+            ),
+        };
+        PropertyDescriptor {
+            scheme_id_uri: String::from(SPATIAL_RELATIONSHIP_SCHEME),
+            value: Some(value),
+        }
+    }
+}
+
 #[derive(Debug)]
 struct RepresentationTrack {
     id: String,
@@ -61,6 +95,9 @@ struct RepresentationTrack {
     timescale: u32,
     lang: Option<String>,
     content_protections: Vec<ContentProtection>,
+    spatial_region: Option<SpatialRegion>,
+    // a tile's base, whose samples it decodes with
+    dependency_id: Option<String>,
 }
 
 // Microsoft's PlayReady DASH content protection spec: the descriptor value names the PlayReady version
@@ -83,12 +120,19 @@ impl RepresentationTrack {
         }
     }
 
-    // a player switches only between Representations of one codec, language and key
+    // a player switches only between Representations of one codec, language, key and picture region
     fn switchable_with(&self, other: &RepresentationTrack) -> bool {
         content_type(&self.entry) == content_type(&other.entry)
             && self.codecs().split('.').next() == other.codecs().split('.').next()
             && self.lang == other.lang
             && self.content_protections == other.content_protections
+            && self.spatial_region == other.spatial_region
+    }
+
+    // the tracks of one input share the init segment, named after the track that is not a tile
+    fn init_name(&self) -> String {
+        let lead_id = self.dependency_id.as_ref().unwrap_or(&self.id);
+        alloc::format!("{lead_id}_init.mp4")
     }
 
     fn segment_name(&self, number: u64) -> String {
@@ -112,16 +156,33 @@ struct ListedSegment {
     size_bytes: u64,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct RepresentationState {
     segmenter: Fmp4Segmenter,
-    // set once the pad's init segment has passed the CMAF check and been written
-    track: Option<RepresentationTrack>,
+    track: RepresentationTrack,
     // the segments still on disk, oldest first
     listed: VecDeque<ListedSegment>,
     next_number: u64,
     peak_bits_per_second: u64,
+}
+
+#[derive(Debug, Default)]
+struct InputState {
+    // the ftyp and moov every Representation of the input shares
+    init: Vec<u8>,
+    // styp and prft boxes wait here until the next moof names their track
+    pending: Vec<u8>,
+    // the Representation of the last moof's track
+    current: Option<usize>,
+    // one per track of the moov, in its order, once the moov has passed the checks
+    representations: Vec<RepresentationState>,
     ended: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RepresentationIndex {
+    input: usize,
+    track: usize,
 }
 
 #[derive(Debug)]
@@ -143,7 +204,7 @@ pub struct DashSink {
     profile: DashProfile,
     // wall clock at the first frame, presentation time zero of a dynamic MPD
     availability_start_unix: Option<f64>,
-    representations: Vec<RepresentationState>,
+    inputs: Vec<InputState>,
     log_name: LogName,
     #[cfg(feature = "http-server")]
     http_address: String,
@@ -215,12 +276,7 @@ impl DashSink {
             max_files: 0,
             profile: DashProfile::Live,
             availability_start_unix: None,
-            representations: (0..inputs)
-                .map(|_| RepresentationState {
-                    next_number: FIRST_SEGMENT_NUMBER,
-                    ..RepresentationState::default()
-                })
-                .collect(),
+            inputs: (0..inputs).map(|_| InputState::default()).collect(),
             log_name: LogName::default(),
             #[cfg(feature = "http-server")]
             http_address: String::from(HTTP_DEFAULT_ADDRESS),
@@ -282,7 +338,7 @@ impl DashSink {
             G2gError::CapsMismatch
         })?;
         let session = core::net::SocketAddr::new(address, self.route_port);
-        crate::route::RouteSender::bind(session, self.representations.len())
+        crate::route::RouteSender::bind(session, self.inputs.len())
     }
 
     fn path(&self, name: &str) -> String {
@@ -357,14 +413,14 @@ impl DashSink {
         Ok(protections)
     }
 
-    // CMAF track files only: mp4mux without cmaf=true can mux several tracks into one
-    // file and start fragments on non-sync samples, which DASH players cannot switch on
-    fn check_cmaf_init(
-        &self,
-        input: usize,
-        init: &[u8],
-        track_timescale: TrackTimescale,
-    ) -> Result<RepresentationTrack, G2gError> {
+    fn representation_state(&self, index: RepresentationIndex) -> &RepresentationState {
+        &self.inputs[index.input].representations[index.track]
+    }
+
+    // a CMAF track file, or the tile base and tile tracks of one H.265 picture: mp4mux without
+    // cmaf=true can mux unrelated tracks into one file, which DASH players cannot take apart
+    fn tracks(&self, input: usize) -> Result<Vec<RepresentationTrack>, G2gError> {
+        let init = &self.inputs[input].init;
         let ftyp = find_box(init, b"ftyp").ok_or(G2gError::CapsMismatch)?;
         // ftyp: major brand, minor version, then the compatible brands
         let is_cmaf = ftyp
@@ -374,50 +430,109 @@ impl DashSink {
             .enumerate()
             .any(|(index, brand)| index != 1 && brand == b"cmfc");
         let moov = find_box(init, b"moov").ok_or(G2gError::CapsMismatch)?;
-        let track_count = boxes(moov).filter(|(kind, _)| *kind == b"trak").count();
-        if !is_cmaf || track_count != 1 {
+        let traks: Vec<&[u8]> = boxes(moov)
+            .filter(|(kind, _)| *kind == b"trak")
+            .map(|(_, trak)| trak)
+            .collect();
+        let fourccs: Vec<Option<&[u8; 4]>> = traks
+            .iter()
+            .map(|trak| {
+                sample_entries(trak)
+                    .and_then(|entries| boxes(entries).next())
+                    .map(|(fourcc, _)| fourcc)
+            })
+            .collect();
+        let tile_count = fourccs.iter().filter(|&&f| f == Some(b"hvt1")).count();
+        let fragmented = find_box(moov, b"mvex").is_some();
+        let tile_base = fourccs
+            .iter()
+            .position(|&f| f == Some(b"hvc2"))
+            .filter(|_| fragmented && tile_count > 0 && tile_count + 1 == traks.len());
+        if tile_base.is_none() && !(is_cmaf && traks.len() == 1) {
             g2g_error!(
                 self,
-                "input {input} is not a CMAF track file: set cmaf=true on the mp4mux feeding it"
+                "input {input} is neither a CMAF track file nor a fragmented H.265 tile set: set cmaf=true or fragmented=true on the mp4mux feeding it"
             );
             return Err(G2gError::CapsMismatch);
         }
-        let trak = find_box(moov, b"trak").ok_or(G2gError::CapsMismatch)?;
-        let mdhd = find_path(trak, &[b"mdia", b"mdhd"]).ok_or(G2gError::CapsMismatch)?;
-        let entries = sample_entries(trak).ok_or(G2gError::CapsMismatch)?;
-        let entry = sample_entry_info(entries).inspect_err(|_| {
+        let lead = tile_base.unwrap_or(0);
+        let lead_entries = sample_entries(traks[lead]).ok_or(G2gError::CapsMismatch)?;
+        let lead_entry = sample_entry_info(lead_entries).inspect_err(|_| {
             g2g_error!(
                 self,
                 "input {input}: the track's codec has no DASH codecs string"
             );
         })?;
-        let protections = self.content_protections(moov, entries).map_err(|reason| {
-            g2g_error!(self, "input {input}: {reason}");
-            G2gError::CapsMismatch
-        })?;
-        Ok(RepresentationTrack {
-            id: alloc::format!("{}_{input}", content_type(&entry)),
-            entry,
-            track_id: track_timescale.track_id,
-            timescale: track_timescale.timescale,
-            lang: crate::fmp4::read_mdhd(mdhd)?.language,
-            content_protections: protections,
-        })
+        let lead_id = alloc::format!("{}_{input}", content_type(&lead_entry));
+        let picture = match (&lead_entry, tile_base) {
+            (SampleEntryInfo::Video { width, height, .. }, Some(_)) => {
+                Some(SpatialRegion::TileBase {
+                    width: *width,
+                    height: *height,
+                })
+            }
+            _ => None,
+        };
+        let timescales = track_timescales(moov)?;
+        let mut tracks = Vec::new();
+        for (index, (trak, track_timescale)) in traks.iter().zip(timescales).enumerate() {
+            let entries = sample_entries(trak).ok_or(G2gError::CapsMismatch)?;
+            let mdhd = find_path(trak, &[b"mdia", b"mdhd"]).ok_or(G2gError::CapsMismatch)?;
+            let content_protections =
+                self.content_protections(moov, entries).map_err(|reason| {
+                    g2g_error!(self, "input {input}: {reason}");
+                    G2gError::CapsMismatch
+                })?;
+            let lang = crate::fmp4::read_mdhd(mdhd)?.language;
+            let (id, entry, spatial_region, dependency_id) = if index == lead {
+                (lead_id.clone(), lead_entry.clone(), picture, None)
+            } else {
+                let region = tile_region(trak).ok_or_else(|| {
+                    g2g_error!(
+                        self,
+                        "input {input}: tile track {} states no tile region",
+                        track_timescale.track_id
+                    );
+                    G2gError::CapsMismatch
+                })?;
+                (
+                    alloc::format!("{lead_id}_{}", track_timescale.track_id),
+                    tile_sample_entry_info(entries, &lead_entry)?,
+                    Some(SpatialRegion::Tile(region)),
+                    Some(lead_id.clone()),
+                )
+            };
+            tracks.push(RepresentationTrack {
+                id,
+                entry,
+                track_id: track_timescale.track_id,
+                timescale: track_timescale.timescale,
+                lang,
+                content_protections,
+                spatial_region,
+                dependency_id,
+            });
+        }
+        Ok(tracks)
     }
 
-    fn start_representation(&mut self, input: usize) -> Result<(), G2gError> {
-        let state = &self.representations[input];
-        let Some(&track_timescale) = state.segmenter.timescales().first() else {
-            return Ok(());
-        };
-        let init = state.segmenter.init().to_vec();
-        let track = self.check_cmaf_init(input, &init, track_timescale)?;
+    fn start_input(&mut self, input: usize) -> Result<(), G2gError> {
+        let tracks = self.tracks(input)?;
         match self.profile {
             DashProfile::Live => {
-                let init_name = alloc::format!("{}_init.mp4", track.id);
-                self.write_file(&init_name, &init, track.mime_type())?;
+                let init_name = tracks[0].init_name();
+                self.write_file(&init_name, &self.inputs[input].init, tracks[0].mime_type())?;
+                #[cfg(feature = "route")]
+                if self.route_sender.is_some() && tracks.len() > 1 {
+                    g2g_error!(
+                        self,
+                        "input {input}: route-address does not send H.265 tile sets"
+                    );
+                    return Err(G2gError::CapsMismatch);
+                }
                 #[cfg(feature = "route")]
                 if let Some(sender) = &mut self.route_sender {
+                    let track = &tracks[0];
                     let flow = crate::route::RouteFlow {
                         // TSI 0 carries the signalling
                         tsi: u32::try_from(input + 1).map_err(|_| G2gError::CapsMismatch)?,
@@ -429,24 +544,68 @@ impl DashSink {
                             .replace("$RepresentationID$", &track.id)
                             .replace("$Number", "$TOI"),
                     };
-                    sender.start_flow(input, flow, &init)?;
+                    sender.start_flow(input, flow, &self.inputs[input].init)?;
                 }
             }
             DashProfile::OnDemand => {
-                let staged = self.path(&track.staged_segments_name());
-                fs::write(&staged, [])
-                    .map_err(|e| path_io_err(short_type_name::<Self>(), "create", &staged, e))?;
+                for track in &tracks {
+                    let staged = self.path(&track.staged_segments_name());
+                    fs::write(&staged, []).map_err(|e| {
+                        path_io_err(short_type_name::<Self>(), "create", &staged, e)
+                    })?;
+                }
             }
         }
-        self.representations[input].track = Some(track);
+        self.inputs[input].representations = tracks
+            .into_iter()
+            .map(|track| RepresentationState {
+                segmenter: Fmp4Segmenter::for_track(TrackTimescale {
+                    track_id: track.track_id,
+                    timescale: track.timescale,
+                }),
+                track,
+                listed: VecDeque::new(),
+                next_number: FIRST_SEGMENT_NUMBER,
+                peak_bits_per_second: 0,
+            })
+            .collect();
         Ok(())
     }
 
-    fn close_segment(&mut self, input: usize, segment: Fmp4Segment) -> Result<(), G2gError> {
-        let state = &self.representations[input];
-        let track = state.track.as_ref().ok_or(G2gError::NotConfigured)?;
+    // mp4mux writes one traf per moof, and a moof of several tracks cannot be split between Representations
+    fn fragment_track(&self, input: usize, moof: &[u8]) -> Result<usize, G2gError> {
+        let mut trafs = boxes(moof).filter(|(kind, _)| *kind == b"traf");
+        let (Some((_, traf)), None) = (trafs.next(), trafs.next()) else {
+            g2g_error!(
+                self,
+                "input {input}: a moof does not hold exactly one track fragment"
+            );
+            return Err(G2gError::CapsMismatch);
+        };
+        let tfhd = find_box(traf, b"tfhd").ok_or(G2gError::CapsMismatch)?;
+        let track_id = be32(tfhd, 4)?;
+        self.inputs[input]
+            .representations
+            .iter()
+            .position(|state| state.track.track_id == track_id)
+            .ok_or_else(|| {
+                g2g_error!(
+                    self,
+                    "input {input}: a fragment of track {track_id} arrived before the moov naming it"
+                );
+                G2gError::CapsMismatch
+            })
+    }
+
+    fn close_segment(
+        &mut self,
+        index: RepresentationIndex,
+        segment: Fmp4Segment,
+    ) -> Result<(), G2gError> {
+        let state = self.representation_state(index);
+        let track = &state.track;
         let start = segment.start_ticks.ok_or_else(|| {
-            g2g_error!(self, "input {input}: a fragment carries no tfdt");
+            g2g_error!(self, "{}: a fragment carries no tfdt", track.id);
             G2gError::CapsMismatch
         })?;
         match self.profile {
@@ -457,8 +616,10 @@ impl DashSink {
                     track.mime_type(),
                 )?;
                 #[cfg(feature = "route")]
+                let number = state.next_number;
+                #[cfg(feature = "route")]
                 if let Some(sender) = &mut self.route_sender {
-                    sender.send_segment(input, state.next_number, &segment.bytes)?;
+                    sender.send_segment(index.input, number, &segment.bytes)?;
                 }
             }
             DashProfile::OnDemand => {
@@ -473,7 +634,7 @@ impl DashSink {
             }
         }
 
-        let state = &mut self.representations[input];
+        let state = &mut self.inputs[index.input].representations[index.track];
         state.listed.push_back(ListedSegment {
             number: state.next_number,
             start_ticks: start,
@@ -486,27 +647,30 @@ impl DashSink {
         {
             state.peak_bits_per_second = state.peak_bits_per_second.max(bits_per_second);
         }
-        self.prune(input)?;
-        let every_track_started = self.representations.iter().all(|s| s.track.is_some());
-        if self.dynamic && every_track_started {
+        self.prune(index)?;
+        let every_input_started = self
+            .inputs
+            .iter()
+            .all(|state| !state.representations.is_empty());
+        if self.dynamic && every_input_started {
             self.write_manifest()?;
         }
         Ok(())
     }
 
-    fn prune(&mut self, input: usize) -> Result<(), G2gError> {
+    fn prune(&mut self, index: RepresentationIndex) -> Result<(), G2gError> {
         if self.max_files == 0 {
             return Ok(());
         }
-        let state = &mut self.representations[input];
-        let track = state.track.as_ref().ok_or(G2gError::NotConfigured)?;
+        let state = &mut self.inputs[index.input].representations[index.track];
         let excess = (state.listed.len() as u64).saturating_sub(self.max_files) as usize;
-        let pruned: Vec<String> = state
+        let pruned: Vec<u64> = state
             .listed
             .drain(..excess)
-            .map(|segment| track.segment_name(segment.number))
+            .map(|segment| segment.number)
             .collect();
-        for name in pruned {
+        for number in pruned {
+            let name = self.representation_state(index).track.segment_name(number);
             self.withdraw(&name);
             let path = self.path(&name);
             fs::remove_file(&path)
@@ -515,41 +679,38 @@ impl DashSink {
         Ok(())
     }
 
-    // pad order decides set order, and each input joins the first set it can switch within
-    fn adaptation_set_inputs(&self) -> Result<Vec<Vec<usize>>, G2gError> {
-        let mut sets: Vec<Vec<usize>> = Vec::new();
-        for (input, state) in self.representations.iter().enumerate() {
-            let track = state.track.as_ref().ok_or(G2gError::NotConfigured)?;
+    fn representation_indices(&self) -> impl Iterator<Item = RepresentationIndex> + '_ {
+        self.inputs.iter().enumerate().flat_map(|(input, state)| {
+            (0..state.representations.len()).map(move |track| RepresentationIndex { input, track })
+        })
+    }
+
+    // pad and track order decide set order, and each Representation joins the first set it can switch within
+    fn adaptation_set_members(&self) -> Vec<Vec<RepresentationIndex>> {
+        let mut sets: Vec<Vec<RepresentationIndex>> = Vec::new();
+        for index in self.representation_indices() {
+            let track = &self.representation_state(index).track;
             let joined = sets.iter_mut().find(|set| {
-                let first = self.representations[set[0]].track.as_ref();
-                first.is_some_and(|first| first.switchable_with(track))
+                self.representation_state(set[0])
+                    .track
+                    .switchable_with(track)
             });
             match joined {
-                Some(set) => set.push(input),
-                None => sets.push(Vec::from([input])),
+                Some(set) => set.push(index),
+                None => sets.push(Vec::from([index])),
             }
         }
-        Ok(sets)
+        sets
     }
 
     // a player switching Representations mid-stream skips or repeats media unless segment N starts at the same instant in each
-    fn check_segment_alignment(&self, inputs: &[usize]) -> Result<(), G2gError> {
-        let Some((&first, others)) = inputs.split_first() else {
+    fn check_segment_alignment(&self, members: &[RepresentationIndex]) -> Result<(), G2gError> {
+        let Some((&first, others)) = members.split_first() else {
             return Ok(());
         };
-        let reference = &self.representations[first];
-        let reference_timescale = reference
-            .track
-            .as_ref()
-            .ok_or(G2gError::NotConfigured)?
-            .timescale;
-        for &input in others {
-            let state = &self.representations[input];
-            let timescale = state
-                .track
-                .as_ref()
-                .ok_or(G2gError::NotConfigured)?
-                .timescale;
+        let reference = self.representation_state(first);
+        for &index in others {
+            let state = self.representation_state(index);
             let misaligned = state.listed.iter().find(|segment| {
                 reference
                     .listed
@@ -557,16 +718,18 @@ impl DashSink {
                     .find(|other| other.number == segment.number)
                     .is_some_and(|other| {
                         !same_instant(
-                            (other.start_ticks, reference_timescale),
-                            (segment.start_ticks, timescale),
+                            (other.start_ticks, reference.track.timescale),
+                            (segment.start_ticks, state.track.timescale),
                         )
                     })
             });
-            let both_ended = reference.ended && state.ended;
+            let both_ended = self.inputs[first.input].ended && self.inputs[index.input].ended;
             if let Some(segment) = misaligned {
                 g2g_error!(
                     self,
-                    "inputs {first} and {input}: segment {} starts at different times, so their encoders need keyframes at the same positions",
+                    "{} and {}: segment {} starts at different times, so their encoders need keyframes at the same positions",
+                    reference.track.id,
+                    state.track.id,
                     segment.number
                 );
                 return Err(G2gError::CapsMismatch);
@@ -574,7 +737,9 @@ impl DashSink {
             if both_ended && reference.next_number != state.next_number {
                 g2g_error!(
                     self,
-                    "inputs {first} and {input} were cut into different numbers of segments, so their encoders need keyframes at the same positions"
+                    "{} and {} were cut into different numbers of segments, so their encoders need keyframes at the same positions",
+                    reference.track.id,
+                    state.track.id
                 );
                 return Err(G2gError::CapsMismatch);
             }
@@ -582,9 +747,8 @@ impl DashSink {
         Ok(())
     }
 
-    fn sidx(&self, input: usize) -> Result<Vec<u8>, G2gError> {
-        let state = &self.representations[input];
-        let track = state.track.as_ref().ok_or(G2gError::NotConfigured)?;
+    fn sidx(&self, state: &RepresentationState) -> Result<Vec<u8>, G2gError> {
+        let track = &state.track;
         let references = state
             .listed
             .iter()
@@ -603,24 +767,25 @@ impl DashSink {
         sidx_box(track.track_id, track.timescale, earliest, &references).inspect_err(|_| {
             g2g_error!(
                 self,
-                "input {input}: a segment is too large or too long for the sidx"
+                "{}: a segment is too large or too long for the sidx",
+                track.id
             );
         })
     }
 
     // the init segment, the sidx, then the staged segments in order
-    fn write_on_demand_file(&self, input: usize) -> Result<(), G2gError> {
-        let state = &self.representations[input];
-        let track = state.track.as_ref().ok_or(G2gError::NotConfigured)?;
+    fn write_on_demand_file(&self, index: RepresentationIndex) -> Result<(), G2gError> {
+        let state = self.representation_state(index);
+        let track = &state.track;
         let (name, staged) = (
             track.on_demand_name(),
             self.path(&track.staged_segments_name()),
         );
         let path = self.path(&name);
         let io_err = |op, path: &str, e| path_io_err(short_type_name::<Self>(), op, path, e);
-        let sidx = self.sidx(input)?;
+        let sidx = self.sidx(state)?;
         let mut file = fs::File::create(&path).map_err(|e| io_err("create", &path, e))?;
-        file.write_all(state.segmenter.init())
+        file.write_all(&self.inputs[index.input].init)
             .and_then(|()| file.write_all(&sidx))
             .map_err(|e| io_err("write", &path, e))?;
         let mut segments = fs::File::open(&staged).map_err(|e| io_err("open", &staged, e))?;
@@ -630,16 +795,15 @@ impl DashSink {
         Ok(())
     }
 
-    fn segment_base(&self, input: usize) -> Result<SegmentBase, G2gError> {
-        let state = &self.representations[input];
-        let track = state.track.as_ref().ok_or(G2gError::NotConfigured)?;
-        let init_length = state.segmenter.init().len() as u64;
+    fn segment_base(&self, index: RepresentationIndex) -> Result<SegmentBase, G2gError> {
+        let state = self.representation_state(index);
+        let init_length = self.inputs[index.input].init.len() as u64;
         Ok(SegmentBase {
             index_range: ByteRange {
                 offset: init_length,
-                length: self.sidx(input)?.len() as u64,
+                length: self.sidx(state)?.len() as u64,
             },
-            timescale: track.timescale,
+            timescale: state.track.timescale,
             init_range: Some(ByteRange {
                 offset: 0,
                 length: init_length,
@@ -648,32 +812,30 @@ impl DashSink {
         })
     }
 
-    fn segment_template(&self, input: usize) -> Result<SegmentTemplate, G2gError> {
-        let state = &self.representations[input];
-        let track = state.track.as_ref().ok_or(G2gError::NotConfigured)?;
+    fn segment_template(state: &RepresentationState) -> SegmentTemplate {
         let mut timeline = Vec::new();
         for segment in &state.listed {
             append_to_timeline(&mut timeline, segment.start_ticks, segment.duration_ticks);
         }
-        Ok(SegmentTemplate {
-            initialization: Some(String::from(INIT_TEMPLATE)),
+        SegmentTemplate {
+            initialization: Some(state.track.init_name()),
             media: String::from(MEDIA_TEMPLATE),
             start_number: state.listed.front().map_or(state.next_number, |s| s.number),
             duration: 0,
-            timescale: track.timescale,
+            timescale: state.track.timescale,
             presentation_time_offset: 0,
             availability_time_offset: None,
             timeline,
-        })
+        }
     }
 
-    fn representation(&self, input: usize) -> Result<Representation, G2gError> {
-        let state = &self.representations[input];
-        let track = state.track.as_ref().ok_or(G2gError::NotConfigured)?;
+    fn representation(&self, index: RepresentationIndex) -> Result<Representation, G2gError> {
+        let state = self.representation_state(index);
+        let track = &state.track;
         let (source, base_url) = match self.profile {
-            DashProfile::Live => (SegmentSource::Template(self.segment_template(input)?), None),
+            DashProfile::Live => (SegmentSource::Template(Self::segment_template(state)), None),
             DashProfile::OnDemand => (
-                SegmentSource::Base(self.segment_base(input)?),
+                SegmentSource::Base(self.segment_base(index)?),
                 Some(track.on_demand_name()),
             ),
         };
@@ -702,17 +864,25 @@ impl DashSink {
             mime_type: Some(String::from(track.mime_type())),
             source,
             base_url,
+            dependency_ids: track.dependency_id.iter().cloned().collect(),
         })
     }
 
     fn manifest(&self) -> Result<Mpd, G2gError> {
+        if self
+            .inputs
+            .iter()
+            .any(|state| state.representations.is_empty())
+        {
+            return Err(G2gError::NotConfigured);
+        }
         // a live MPD turns static once every input has ended
-        let dynamic = self.dynamic && !self.representations.iter().all(|state| state.ended);
+        let dynamic = self.dynamic && !self.inputs.iter().all(|state| state.ended);
         let mut end_secs = 0.0f64;
         let mut shortest_listed_secs = f64::INFINITY;
-        for state in &self.representations {
-            let track = state.track.as_ref().ok_or(G2gError::NotConfigured)?;
-            let timescale = f64::from(track.timescale);
+        for index in self.representation_indices() {
+            let state = self.representation_state(index);
+            let timescale = f64::from(state.track.timescale);
             if let Some(last) = state.listed.back() {
                 let end_ticks = last.start_ticks.saturating_add(last.duration_ticks);
                 end_secs = end_secs.max(end_ticks as f64 / timescale);
@@ -721,20 +891,27 @@ impl DashSink {
             shortest_listed_secs = shortest_listed_secs.min(listed_ticks as f64 / timescale);
         }
         let mut adaptation_sets = Vec::new();
-        for inputs in self.adaptation_set_inputs()? {
-            self.check_segment_alignment(&inputs)?;
-            let first = self.representations[inputs[0]]
-                .track
-                .as_ref()
-                .ok_or(G2gError::NotConfigured)?;
+        for members in self.adaptation_set_members() {
+            self.check_segment_alignment(&members)?;
+            let first = &self.representation_state(members[0]).track;
+            let region = first.spatial_region;
+            // ISO/IEC 23009-1 Annex H: the tile base decodes nothing alone, so a player without SRD support must skip it
+            let tile_base =
+                region.filter(|region| matches!(region, SpatialRegion::TileBase { .. }));
+            let tile = region.filter(|region| matches!(region, SpatialRegion::Tile(_)));
             adaptation_sets.push(AdaptationSet {
                 content_type: Some(String::from(content_type(&first.entry))),
                 lang: first.lang.clone(),
-                segment_alignment: inputs.len() > 1,
+                segment_alignment: members.len() > 1,
                 content_protections: first.content_protections.clone(),
-                representations: inputs
+                essential_properties: tile_base
+                    .map(SpatialRegion::descriptor)
+                    .into_iter()
+                    .collect(),
+                supplemental_properties: tile.map(SpatialRegion::descriptor).into_iter().collect(),
+                representations: members
                     .iter()
-                    .map(|&input| self.representation(input))
+                    .map(|&index| self.representation(index))
                     .collect::<Result<_, _>>()?,
             });
         }
@@ -788,34 +965,73 @@ impl DashSink {
         Ok(())
     }
 
+    // each moof and the boxes after it go to its track's segmenter, the styp and prft ahead of it included
     fn push(&mut self, input: usize, bytes: &[u8]) -> Result<(), G2gError> {
         if self.availability_start_unix.is_none() {
             self.availability_start_unix = Some(unix_now());
         }
-        let target_ns = self.target_duration_secs.saturating_mul(1_000_000_000);
-        let closed = self.representations[input]
-            .segmenter
-            .push(bytes, target_ns)?;
-        if self.representations[input].track.is_none() {
-            self.start_representation(input)?;
+        let mut consumed = 0usize;
+        let mut runs: Vec<(usize, Vec<u8>)> = Vec::new();
+        for span in box_spans(bytes) {
+            let whole = &bytes[span.start..span.end];
+            consumed = span.end;
+            match span.kind {
+                b"ftyp" | b"moov" => {
+                    let state = &mut self.inputs[input];
+                    state.init.extend_from_slice(whole);
+                    if span.kind == b"moov" && state.representations.is_empty() {
+                        self.start_input(input)?;
+                    }
+                }
+                b"styp" | b"prft" => self.inputs[input].pending.extend_from_slice(whole),
+                b"moof" => {
+                    let track = self.fragment_track(input, span.payload)?;
+                    let state = &mut self.inputs[input];
+                    state.current = Some(track);
+                    let mut run = core::mem::take(&mut state.pending);
+                    run.extend_from_slice(whole);
+                    runs.push((track, run));
+                }
+                _ => {
+                    let state = &mut self.inputs[input];
+                    match (state.current, runs.last_mut()) {
+                        (Some(_), Some((_, run))) => run.extend_from_slice(whole),
+                        (Some(track), None) => runs.push((track, whole.to_vec())),
+                        (None, _) => state.pending.extend_from_slice(whole),
+                    }
+                }
+            }
         }
-        for segment in closed {
-            self.close_segment(input, segment)?;
+        if consumed != bytes.len() {
+            return Err(G2gError::CapsMismatch);
+        }
+        let target_ns = self.target_duration_secs.saturating_mul(1_000_000_000);
+        for (track, run) in runs {
+            let index = RepresentationIndex { input, track };
+            let closed = self.inputs[input].representations[track]
+                .segmenter
+                .push(&run, target_ns)?;
+            for segment in closed {
+                self.close_segment(index, segment)?;
+            }
         }
         Ok(())
     }
 
     fn end(&mut self, input: usize) -> Result<(), G2gError> {
-        if let Some(segment) = self.representations[input].segmenter.finish() {
-            self.close_segment(input, segment)?;
+        for track in 0..self.inputs[input].representations.len() {
+            let index = RepresentationIndex { input, track };
+            if let Some(segment) = self.inputs[input].representations[track].segmenter.finish() {
+                self.close_segment(index, segment)?;
+            }
         }
-        self.representations[input].ended = true;
-        if !self.representations.iter().all(|state| state.ended) {
+        self.inputs[input].ended = true;
+        if !self.inputs.iter().all(|state| state.ended) {
             return Ok(());
         }
         if self.profile == DashProfile::OnDemand {
-            for input in 0..self.representations.len() {
-                self.write_on_demand_file(input)?;
+            for index in self.representation_indices().collect::<Vec<_>>() {
+                self.write_on_demand_file(index)?;
             }
         }
         self.write_manifest()
@@ -893,7 +1109,7 @@ impl MultiInputElement for DashSink {
     }
 
     fn input_count(&self) -> usize {
-        self.representations.len()
+        self.inputs.len()
     }
 
     fn intercept_caps(&self, _input: usize, upstream_caps: &Caps) -> Result<Caps, G2gError> {

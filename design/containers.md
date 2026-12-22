@@ -2622,9 +2622,10 @@ takes one CMAF track file from `mp4mux cmaf=true` and becomes one Representation
 named `video_N`, `audio_N` or `text_N` after the pad index. The
 muxers stay upstream, as with `hlssink`, so a GStreamer `dashsink` line needs an
 `mp4mux cmaf=true` added per stream. The first `ftyp` on each pad must list the
-`cmfc` brand and the `moov` must hold one `trak`. Any other input fails the
-push, because plain fragmented MP4 can mix tracks in one file and start
-fragments on non-sync samples.
+`cmfc` brand and the `moov` must hold one `trak`, unless the pad carries an
+H.265 tile set (below). Any other input fails the push, because plain
+fragmented MP4 can mix tracks in one file and start fragments on non-sync
+samples.
 
 `fmp4segment::Fmp4Segmenter` cuts the segments for both packagers, with the same
 keyframe and `target-duration` rule as `hlssink`. The init segment goes to
@@ -2681,6 +2682,29 @@ names the file in a Representation `BaseURL` and addresses it with `SegmentBase`
 `indexRange` and `Initialization range`. `dashsrc` resolves a Representation's
 own `BaseURL` against the Period's, and ffprobe counts every frame through both
 the file and the MPD (`m2787_dashsink_on_demand`).
+
+A pad can also take the fragmented `mp4mux` output of an H.265 tile set, one
+`hvc2` tile base and its `hvt1` tile tracks (see H.265 tiles), which `dashsink`
+lays out as GPAC's dasher does. Each track becomes a Representation with its
+own segment stream, and every Representation of the pad shares one init
+segment holding all the tracks, `video_N_init.mp4`. A `moof` goes to the
+Representation of its `tfhd` track, together with the `styp` and `prft` ahead
+of it and the boxes after it, and a `moof` with more than one `traf` fails the
+push. Each track's own `Fmp4Segmenter` cuts its segments, so the tracks cut at
+the same IDRs. The tile base is `video_N` and tile track T is `video_N_T`.
+`hvt1` has no `hvcC`, so a tile's `codecs` is the base's `hvc2` string with
+`hvt1` in its place, as GPAC writes it. Each track gets its own AdaptationSet.
+The base's carries an EssentialProperty SRD (`urn:mpeg:dash:srd:2014`)
+`1,0,0,0,0,W,H`, which a player without SRD support must skip, since the base
+decodes nothing alone. Each tile's carries a SupplementalProperty `1,x,y,w,h`
+from its `trif` region, and its Representation names the base in
+`dependencyId`. Tiles of one region from several pads join one set, as a ladder
+does. With `profile=on-demand` each track's file starts with the shared init.
+GPAC 26.07 reads the MPD in both profiles, and `gpac -i dash.mpd tileagg @ -o
+x.hevc` rebuilds a stream ffmpeg decodes to the frames it decodes from the
+source (`m2837_dashsink_hevc_tiles`). GPAC's own MPD for the fixture has the
+same sets, descriptors, `dependencyId` and shared init, with its SegmentTemplate
+on the AdaptationSet and a fixed `@duration`.
 
 An init segment with an `encv` or `enca` sample entry gets ContentProtection on
 its AdaptationSet: `urn:mpeg:dash:mp4protection:2011` with the scheme as `value`

@@ -148,6 +148,15 @@ pub(crate) struct Fmp4Segmenter {
 }
 
 impl Fmp4Segmenter {
+    // takes one track's fragments without the ftyp and moov, and times its segments by that track
+    #[cfg(feature = "dash")]
+    pub(crate) fn for_track(track: TrackTimescale) -> Self {
+        Self {
+            timescales: Vec::from([track]),
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn init(&self) -> &[u8] {
         &self.init
     }
