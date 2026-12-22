@@ -199,8 +199,34 @@ Parsing is incremental for the line-based formats, SRT, WebVTT and SSA: each
 `process` call drains only the blocks bounded by a blank-line or newline
 separator, retains the partial trailing block, and flushes the remainder at `Eos`,
 so a cue streams out as soon as it is complete instead of all cues batching at
-end of stream. Chunk-boundary UTF-8 splits and a leading BOM are handled. TTML is
-XML with no blank-line boundary and stays batch.
+end of stream. Chunk-boundary UTF-8 splits and a leading BOM are handled.
+TTML is parsed one document at a time, once its closing tag is in, so the samples
+of an `stpp` track become cues as they arrive. A document repeated by the next
+sample sends its cues once, and a paragraph with no time in its document lasts as
+long as its sample.
+
+### TTML
+
+`ttml::parse_ttml` walks the document's tags with a stack of open elements and
+resolves what TTML spreads over them: styles by reference and inline, regions with
+the styles they pass on, times relative to the parent element, and frame and tick
+counts from the `ttp:` parameters. Each paragraph becomes a cue with the same
+`CueSettings` a WebVTT stylesheet fills, one `SpanStyle` per differently styled
+run, and a paragraph with timed spans becomes one cue per stretch of time over
+which the same spans show. Lengths in cells, percent, or pixels of a declared
+extent are taken as fractions of the frame. The size of the text a region with
+`displayAlign="after"` or `"center"` holds is estimated from its line count, since
+a cue is placed by its top edge.
+
+The input is untrusted: at most 64 elements are open at a time, a paragraph is split
+at most 64 times, a style refers only to styles defined before it, and a document
+type declaration is skipped, so the entities it declares are never expanded.
+
+`ttmlparse` is a registry alias of `subparse` and `ttmlrender` one of
+`textoverlay`, whose text pad reads the settings off each cue, so
+`filesrc ! ttmlparse ! r.text_sink ttmlrender name=r` draws a TTML file. gst's
+elements put the same document in the same places with the same colours, over the
+same boxes.
 
 `TextOverlayN` pairs the two as a `MultiInputElement`, a video pad plus a
 text-stream pad, video out. It opts into the runner's `input_pts_ordered` merge so

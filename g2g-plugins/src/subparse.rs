@@ -43,6 +43,9 @@ use g2g_core::{
     G2gError, MemoryDomain, OutputSink, PadTemplate, PadTemplates, PipelinePacket, TextFormat,
 };
 
+pub use crate::ttml::parse_ttml;
+use crate::ttml::parse_ttml_documents;
+
 const MPEG_TS_CLOCK_HZ: u32 = 90_000;
 
 /// Horizontal text alignment within a cue box (the WebVTT `align:` setting;
@@ -532,7 +535,7 @@ struct CueSpan {
 /// The `font-weight` `<b>` and CSS `bold` ask for.
 pub const BOLD_FONT_WEIGHT: u16 = 700;
 /// The `font-weight` CSS `normal` asks for.
-const NORMAL_FONT_WEIGHT: u16 = 400;
+pub(crate) const NORMAL_FONT_WEIGHT: u16 = 400;
 /// CSS puts a numeric `font-weight` in `1..=1000`; a value outside it drops the
 /// declaration.
 const FONT_WEIGHT_RANGE: core::ops::RangeInclusive<u16> = 1..=1000;
@@ -785,7 +788,7 @@ const TYPE_SPECIFICITY: usize = 0;
 
 /// The properties a span's matched rules resolved to, as a run over
 /// `start..end`.
-fn span_style(run: &CueSettings, start: usize, end: usize) -> SpanStyle {
+pub(crate) fn span_style(run: &CueSettings, start: usize, end: usize) -> SpanStyle {
     SpanStyle {
         start,
         end,
@@ -870,9 +873,9 @@ fn strip_css_comments(css: &str) -> String {
 }
 
 /// Parse a CSS colour value to opaque-or-alpha RGBA: `transparent`, `#rgb` /
-/// `#rrggbb`, `rgb(...)` / `rgba(...)`, or a small set of named colours. `None`
+/// `#rrggbb` / `#rrggbbaa`, `rgb(...)` / `rgba(...)`, or a small set of named colours. `None`
 /// for anything unrecognised (the cue keeps the overlay default).
-fn parse_css_color(v: &str) -> Option<[u8; 4]> {
+pub(crate) fn parse_css_color(v: &str) -> Option<[u8; 4]> {
     let v = v.trim();
     if v.eq_ignore_ascii_case("transparent") {
         return Some([0, 0, 0, 0]);
@@ -904,9 +907,9 @@ fn parse_css_color(v: &str) -> Option<[u8; 4]> {
 
 /// Largest `font-size` a cue rule can ask for, in pixels: the size becomes a
 /// glyph raster, and a stylesheet is as untrusted as the rest of the file.
-const MAX_CUE_FONT_PX: u32 = 512;
+pub(crate) const MAX_CUE_FONT_PX: u32 = 512;
 /// Largest `font-size` percent a cue rule can ask for.
-const MAX_CUE_FONT_PERCENT: u32 = 1000;
+pub(crate) const MAX_CUE_FONT_PERCENT: u32 = 1000;
 /// Largest shadow offset or blur radius a cue rule can ask for, in pixels.
 const MAX_SHADOW_PX: i32 = 256;
 /// Largest `-webkit-text-stroke` width a cue rule can ask for, in pixels. The
@@ -1081,14 +1084,14 @@ fn parse_px_length(token: &str) -> Option<f32> {
 
 /// A finite, strictly positive CSS number, for the length forms where zero is
 /// not a usable value.
-fn positive_length(token: &str) -> Option<f32> {
+pub(crate) fn positive_length(token: &str) -> Option<f32> {
     let n: f32 = token.trim().parse().ok()?;
     (n.is_finite() && n > 0.0).then_some(n)
 }
 
 /// Round a non-negative float to the nearest whole number (`f32::round` is not
 /// on the `no_std` baseline).
-fn round_to_u32(v: f32) -> u32 {
+pub(crate) fn round_to_u32(v: f32) -> u32 {
     (v + 0.5) as u32
 }
 
@@ -1133,10 +1136,17 @@ fn css_components(value: &str) -> Vec<&str> {
     parts
 }
 
-/// Parse a `#rgb` or `#rrggbb` hex colour to opaque RGBA.
+/// Parse a `#rgb`, `#rrggbb` or `#rrggbbaa` hex colour, opaque without an alpha.
 fn parse_hex_color(hex: &str) -> Option<[u8; 4]> {
     let hex = hex.trim();
+    if !hex.is_ascii() {
+        return None;
+    }
     match hex.len() {
+        8 => {
+            let [r, g, b, _] = parse_hex_color(&hex[..6])?;
+            Some([r, g, b, u8::from_str_radix(&hex[6..], 16).ok()?])
+        }
         6 => Some([
             u8::from_str_radix(&hex[0..2], 16).ok()?,
             u8::from_str_radix(&hex[2..4], 16).ok()?,
@@ -1743,328 +1753,9 @@ pub fn frame_subtitle_block(text: &str, format: TextFormat, read_order: u64) -> 
     }
 }
 
-/// Parse TTML / DFXP (W3C Timed Text, also SMPTE-TT / EBU-TT / IMSC) into cues.
-/// TTML is XML; rather than a full parser this scans for `<p>` paragraph elements
-/// (any namespace prefix), reading their `begin` / `end` time attributes and text
-/// content. Inline markup (`<span>`...) is stripped, `<br/>` becomes a newline,
-/// XML entities (`&amp;` / `&#10;`...) are decoded, and insignificant XML
-/// whitespace is collapsed (TTML default `xml:space`). Times accept clock-time
-/// (`HH:MM:SS.fff`) and offset-time (`5s` / `1.5s` / `400ms` / `2m` / `1h`);
-/// frame / tick offsets (need a frame / tick rate) are not supported. Malformed
-/// paragraphs are skipped, and the scan never indexes off a char boundary, so
-/// untrusted markup fails safe rather than panicking.
-///
-/// Placement comes from the paragraph's `tts:textAlign` and the `<region>` it
-/// uses (its own or the one inherited from the enclosing `<div>` / `<body>`),
-/// whose percentage `tts:origin` / `tts:extent` / `tts:displayAlign` map onto the
-/// same [`CueSettings`] the WebVTT path fills. Non-percentage region lengths
-/// (pixels, cells) are not mapped; such a paragraph keeps the default placement.
-pub fn parse_ttml(input: &str) -> Vec<Cue> {
-    let regions = parse_ttml_regions(input);
-    let mut cues = Vec::new();
-    let mut paragraphs = TtmlParagraphs::new(input);
-    while let Some((attrs, body, inherited)) = paragraphs.next() {
-        let (Some(begin), Some(end)) = (xml_attr(attrs, "begin"), xml_attr(attrs, "end")) else {
-            continue;
-        };
-        let (Some(start_ns), Some(end_ns)) = (parse_ttml_time(begin), parse_ttml_time(end)) else {
-            continue;
-        };
-        let text = ttml_text(body);
-        if !text.trim().is_empty() {
-            cues.push(Cue {
-                start_ns,
-                end_ns,
-                text,
-                settings: ttml_settings(attrs, inherited, &regions),
-            });
-        }
-    }
-    cues
-}
-
-/// Split a tag body (what sits between `<` and `>`) into its local element name
-/// (leading `/` and any namespace prefix removed) and the attribute remainder.
-fn split_tag(tag: &str) -> (&str, &str) {
-    let body = tag.trim_start_matches('/');
-    let skipped = tag.len() - body.len();
-    let name = body
-        .split([' ', '\t', '\r', '\n', '/'])
-        .next()
-        .unwrap_or("");
-    let local = name.rsplit(':').next().unwrap_or(name);
-    (local, &tag[skipped + name.len()..])
-}
-
-/// Walks a TTML document's `<p ...> ... </p>` paragraphs, carrying the region
-/// inherited from the enclosing `<div>` / `<body>` (TTML lets either hold the
-/// `region` attribute). `<p>` does not nest, so the next close tag terminates the
-/// current paragraph; self-closing `<p/>` has no content and is skipped.
-#[derive(Debug)]
-struct TtmlParagraphs<'a> {
-    rest: &'a str,
-    inherited: Option<&'a str>,
-}
-
-impl<'a> TtmlParagraphs<'a> {
-    fn new(input: &'a str) -> Self {
-        Self {
-            rest: input,
-            inherited: None,
-        }
-    }
-
-    /// The next paragraph's attribute string, inner content, and inherited
-    /// region id.
-    fn next(&mut self) -> Option<(&'a str, &'a str, Option<&'a str>)> {
-        loop {
-            let lt = self.rest.find('<')?;
-            let after_lt = &self.rest[lt + 1..];
-            let gt = after_lt.find('>')?;
-            let tag = &after_lt[..gt];
-            let after_tag = &after_lt[gt + 1..];
-            self.rest = after_tag;
-            let (local, attrs) = split_tag(tag);
-            let closing = tag.starts_with('/');
-            if local.eq_ignore_ascii_case("p") && !closing {
-                if tag.ends_with('/') {
-                    continue;
-                }
-                let (content_end, after_close) = find_paragraph_close(after_tag)?;
-                self.rest = &after_tag[after_close..];
-                return Some((attrs, &after_tag[..content_end], self.inherited));
-            }
-            if local.eq_ignore_ascii_case("div") || local.eq_ignore_ascii_case("body") {
-                self.inherited = if closing {
-                    None
-                } else {
-                    xml_attr(attrs, "region").or(self.inherited)
-                };
-            }
-        }
-    }
-}
-
-/// Where a region's content sits inside it vertically (`tts:displayAlign`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-enum DisplayAlign {
-    /// Top of the region, the TTML default.
-    #[default]
-    Before,
-    Center,
-    /// Bottom of the region, the usual subtitle setting.
-    After,
-}
-
-/// A TTML `<region>`'s placement: percentage `tts:origin` / `tts:extent` plus the
-/// alignment defaults it gives the paragraphs that use it.
-#[derive(Debug)]
-struct TtmlRegion {
-    id: String,
-    origin: Option<(u8, u8)>,
-    extent: Option<(u8, u8)>,
-    display_align: DisplayAlign,
-    text_align: Option<TextAlign>,
-}
-
-/// Collect the document's `<region>` definitions (they live in `<head><layout>`,
-/// but any `region` element is read; a region with no `xml:id` is unusable).
-fn parse_ttml_regions(input: &str) -> Vec<TtmlRegion> {
-    let mut regions = Vec::new();
-    let mut rest = input;
-    while let Some(lt) = rest.find('<') {
-        let after_lt = &rest[lt + 1..];
-        let Some(gt) = after_lt.find('>') else { break };
-        let tag = &after_lt[..gt];
-        rest = &after_lt[gt + 1..];
-        let (local, attrs) = split_tag(tag);
-        if !local.eq_ignore_ascii_case("region") || tag.starts_with('/') {
-            continue;
-        }
-        let Some(id) = xml_attr(attrs, "id") else {
-            continue;
-        };
-        regions.push(TtmlRegion {
-            id: id.into(),
-            origin: percent_pair(xml_attr(attrs, "origin")),
-            extent: percent_pair(xml_attr(attrs, "extent")),
-            display_align: match xml_attr(attrs, "displayAlign").map(str::trim) {
-                Some("center") => DisplayAlign::Center,
-                Some("after") => DisplayAlign::After,
-                _ => DisplayAlign::Before,
-            },
-            text_align: xml_attr(attrs, "textAlign").and_then(parse_ttml_align),
-        });
-    }
-    regions
-}
-
-/// Map a paragraph's `tts:textAlign` plus the region it uses onto the cue
-/// placement model. A paragraph with neither keeps the default (auto placement,
-/// centred), so an unpositioned document renders exactly as before.
-fn ttml_settings(attrs: &str, inherited: Option<&str>, regions: &[TtmlRegion]) -> CueSettings {
-    let own_align = xml_attr(attrs, "textAlign").and_then(parse_ttml_align);
-    let region = xml_attr(attrs, "region")
-        .or(inherited)
-        .and_then(|id| regions.iter().find(|r| r.id == id))
-        // A region with no percentage geometry (pixel lengths, or none at all)
-        // says nothing this model can use; leave the cue at the default.
-        .filter(|r| r.origin.is_some() || r.extent.is_some());
-    let Some(region) = region else {
-        return CueSettings {
-            align: own_align.unwrap_or_default(),
-            ..CueSettings::default()
-        };
-    };
-    let align = own_align.or(region.text_align).unwrap_or_default();
-    let (x, y) = region.origin.unwrap_or((0, 0));
-    let (w, h) = region
-        .extent
-        .unwrap_or((100u8.saturating_sub(x), 100u8.saturating_sub(y)));
-    let bottom = y.saturating_add(h).min(100);
-    let position = match align {
-        TextAlign::Start => x,
-        TextAlign::Center => x.saturating_add(w / 2).min(100),
-        TextAlign::End => x.saturating_add(w).min(100),
-    };
-    let line = match region.display_align {
-        DisplayAlign::Before => Some(y),
-        DisplayAlign::Center => Some(y.saturating_add(h / 2).min(100)),
-        // `after` anchors the block's bottom to the region's, which this model
-        // expresses only as the auto bottom stack; a region stopping short of the
-        // frame bottom falls back to placing the block at its lower edge.
-        DisplayAlign::After if bottom >= 100 => None,
-        DisplayAlign::After => Some(bottom),
-    };
-    CueSettings {
-        position: Some(position),
-        line,
-        align,
-        ..CueSettings::default()
-    }
-}
-
-/// Parse a `tts:textAlign` value. `justify` has no analog in the cue model and
-/// falls back to the default.
-fn parse_ttml_align(v: &str) -> Option<TextAlign> {
-    match v.trim() {
-        "left" | "start" => Some(TextAlign::Start),
-        "center" => Some(TextAlign::Center),
-        "right" | "end" => Some(TextAlign::End),
-        _ => None,
-    }
-}
-
-/// Parse a two-length TTML attribute (`tts:origin="10% 80%"`) to a percentage
-/// pair. `None` unless both lengths are percentages, since the cue model is
-/// frame-relative.
-fn percent_pair(v: Option<&str>) -> Option<(u8, u8)> {
-    let mut parts = v?.split_whitespace();
-    let x = percent_len(parts.next()?)?;
-    let y = percent_len(parts.next()?)?;
-    Some((x, y))
-}
-
-/// Parse one `<n>%` length to `0..=100`, accepting a fractional value.
-fn percent_len(v: &str) -> Option<u8> {
-    let n: f32 = v.trim().strip_suffix('%')?.parse().ok()?;
-    Some(n.clamp(0.0, 100.0) as u8)
-}
-
-/// Find the next `</p>` close tag (any namespace prefix) in `s`; returns
-/// `(content_end, after_close)` byte offsets into `s`.
-fn find_paragraph_close(s: &str) -> Option<(usize, usize)> {
-    let mut from = 0;
-    loop {
-        let lt = s[from..].find("</")? + from;
-        let after = &s[lt + 2..];
-        let gt = after.find(['<', '>'])?;
-        if after.as_bytes()[gt] == b'<' {
-            from = lt + 2 + gt;
-            continue;
-        }
-        let name = after[..gt].trim();
-        let local = name.rsplit(':').next().unwrap_or(name);
-        if local.eq_ignore_ascii_case("p") {
-            return Some((lt, lt + 2 + gt + 1));
-        }
-        from = lt + 2;
-    }
-}
-
-/// Read an XML attribute value (`name="..."` or `name='...'`) from a tag's
-/// attribute string. The name is matched on its local part, so any namespace
-/// prefix binding is accepted (`tts:origin` for `origin`, `xml:id` for `id`).
-/// `None` if the attribute is absent or unquoted.
-fn xml_attr<'a>(attrs: &'a str, name: &str) -> Option<&'a str> {
-    let mut from = 0;
-    while let Some(pos) = attrs[from..].find(name) {
-        let at = from + pos;
-        let before_ok = at == 0
-            || attrs[..at]
-                .chars()
-                .next_back()
-                .map(|c| c.is_whitespace() || c == ':')
-                .unwrap_or(true);
-        let after = attrs[at + name.len()..].trim_start();
-        if before_ok {
-            if let Some(rest) = after.strip_prefix('=') {
-                let rest = rest.trim_start();
-                let quote = rest.chars().next()?;
-                if quote == '"' || quote == '\'' {
-                    let val = &rest[1..];
-                    let end = val.find(quote)?;
-                    return Some(&val[..end]);
-                }
-            }
-        }
-        from = at + name.len();
-    }
-    None
-}
-
-/// Extract the plain text of a TTML paragraph body: strip inline tags, map
-/// `<br/>` to a newline, decode entities, and collapse insignificant whitespace.
-fn ttml_text(body: &str) -> String {
-    let mut out = String::new();
-    let mut rest = body;
-    while let Some(lt) = rest.find('<') {
-        push_collapsed(&mut out, &decode_entities(&rest[..lt]));
-        let after = &rest[lt + 1..];
-        let Some(gt) = after.find('>') else { break };
-        let tag = &after[..gt];
-        let (local, _) = split_tag(tag);
-        if local.eq_ignore_ascii_case("br") {
-            // A hard line break: drop a trailing collapse-space first.
-            while out.ends_with(' ') {
-                out.pop();
-            }
-            out.push('\n');
-        }
-        rest = &after[gt + 1..];
-    }
-    push_collapsed(&mut out, &decode_entities(rest));
-    out.trim().into()
-}
-
-/// Append `text` to `out` collapsing every run of XML whitespace (spaces, tabs,
-/// and the newlines / indentation of pretty-printed markup) to a single space.
-/// A `\n` already in `out` (from a `<br/>`) suppresses the leading space.
-fn push_collapsed(out: &mut String, text: &str) {
-    for c in text.chars() {
-        if c.is_whitespace() {
-            if !out.is_empty() && !out.ends_with(' ') && !out.ends_with('\n') {
-                out.push(' ');
-            }
-        } else {
-            out.push(c);
-        }
-    }
-}
-
 /// Decode the XML predefined entities and numeric character references. An
 /// unrecognised `&...;` is left verbatim (a lone `&` is common in dirty input).
-fn decode_entities(s: &str) -> String {
+pub(crate) fn decode_entities(s: &str) -> String {
     // `#x10FFFF` is the longest entity name decoded here
     const LONGEST_ENTITY: usize = 8;
     if !s.contains('&') {
@@ -2123,33 +1814,9 @@ fn decode_entities(s: &str) -> String {
     out
 }
 
-/// Parse a TTML time expression to nanoseconds: clock-time (`HH:MM:SS.fff`, via
-/// the shared [`parse_timestamp`]) or offset-time (`<value><metric>` with metric
-/// `h` / `m` / `s` / `ms`). Frame (`f`) and tick (`t`) metrics need a rate and
-/// are unsupported (`None`). Untrusted: folded with checked / `u128` arithmetic.
-fn parse_ttml_time(s: &str) -> Option<u64> {
-    let s = s.trim();
-    if s.contains(':') {
-        return parse_timestamp(s);
-    }
-    let metric_at = s.find(|c: char| c.is_ascii_alphabetic())?;
-    let (num, metric) = s.split_at(metric_at);
-    let unit_ns: u64 = match metric {
-        "h" => 3_600_000_000_000,
-        "m" => 60_000_000_000,
-        "s" => 1_000_000_000,
-        "ms" => 1_000_000,
-        _ => return None,
-    };
-    let (int_part, frac_part) = num.split_once('.').unwrap_or((num, ""));
-    let whole = int_part.parse::<u64>().ok()?.checked_mul(unit_ns)?;
-    let frac_ns = frac_of_unit_ns(frac_part, unit_ns);
-    whole.checked_add(frac_ns)
-}
-
 /// Fractional part of an offset-time as nanoseconds: `0.frac * unit_ns`, computed
 /// in `u128` to avoid overflow, with the fraction capped at 9 digits.
-fn frac_of_unit_ns(frac: &str, unit_ns: u64) -> u64 {
+pub(crate) fn frac_of_unit_ns(frac: &str, unit_ns: u64) -> u64 {
     let frac: alloc::string::String = frac
         .chars()
         .take_while(|c| c.is_ascii_digit())
@@ -2172,6 +1839,7 @@ struct SubtitleText {
     undecoded: Vec<u8>,
     newline_scanned_to: usize,
     line_start: usize,
+    closing_tags_scanned_to: usize,
 }
 
 struct LineEnds {
@@ -2229,6 +1897,26 @@ impl SubtitleText {
         }
         self.newline_scanned_to = self.text.len();
         ends
+    }
+
+    // the text through the last `</tt>` in, `None` while a document is still open
+    fn take_ttml_documents(&mut self) -> Option<String> {
+        let scan_from = self.closing_tags_scanned_to;
+        let Some(offset) = self.text[scan_from..].rfind("</") else {
+            self.closing_tags_scanned_to = self.text.strip_suffix('<').unwrap_or(&self.text).len();
+            return None;
+        };
+        let tag_start = scan_from + offset;
+        // a tag cut off by the end of the input is read again with the next bytes
+        self.closing_tags_scanned_to = tag_start;
+        let tag = &self.text[tag_start + "</".len()..];
+        let name = &tag[..tag.find('>')?];
+        if name.trim_end().rsplit(':').next() != Some("tt") {
+            return None;
+        }
+        let end = tag_start + "</".len() + name.len() + ">".len();
+        self.closing_tags_scanned_to = 0;
+        Some(self.text.drain(..end).collect())
     }
 
     fn consume(&mut self, end: usize) {
@@ -2698,8 +2386,8 @@ fn push_stripped(line: &str, out: &mut String) {
 /// `Dialogue:` lines) that are fully terminated, retains the trailing partial
 /// block in the buffer, and flushes the remainder at `Eos`. This unblocks a
 /// downstream overlay, which no longer has to buffer video until the subtitle
-/// stream ends. TTML is XML with no blank-line block boundary, so it stays
-/// batch: its cues are parsed at `Eos`. WebVTT cue positioning ([`CueSettings`])
+/// stream ends. TTML is parsed one document at a time, once its closing tag is in,
+/// so the documents of an MP4 `stpp` track become cues as they arrive. WebVTT cue positioning ([`CueSettings`])
 /// is parsed but not yet carried on the frame (no text frame-meta); the payload
 /// is the plain cue text.
 ///
@@ -2722,6 +2410,9 @@ pub struct SubParse {
     /// held across chunks (and across the segments of an HLS rendition, each of
     /// which may carry its own map).
     map_offset_ns: i64,
+    /// The window of the last input frame, which an MP4 sample gives its document.
+    ttml_applies: Option<(u64, u64)>,
+    last_ttml_cues: Vec<Cue>,
     /// Whether a leading UTF-8 BOM has been resolved (consumed or ruled out).
     bom_stripped: bool,
     /// Whether the output `Caps::Text{Utf8}` has been announced downstream.
@@ -2775,21 +2466,36 @@ impl SubParse {
 
     /// Drain the cues now known complete, leaving any partial trailing block in
     /// the buffer. At `final_flush` (`Eos`) the whole remainder is parsed and the
-    /// buffer cleared. TTML is XML (no blank-line boundary) and only parses at
-    /// the flush; the line-based formats stream incrementally.
+    /// buffer cleared.
     fn drain_cues(&mut self, final_flush: bool) -> Vec<Cue> {
         match self.format {
-            Some(TextFormat::Ttml) => {
-                if !final_flush {
-                    return Vec::new();
-                }
-                parse_ttml(&self.input.finish())
-            }
+            Some(TextFormat::Ttml) => self.drain_ttml(final_flush),
             Some(TextFormat::Ssa) => self.drain_ssa(final_flush),
             Some(TextFormat::WebVtt) => self.drain_blocks(true, final_flush),
             // SubRip is the default; the constraint admits only the four formats.
             _ => self.drain_blocks(false, final_flush),
         }
+    }
+
+    fn drain_ttml(&mut self, final_flush: bool) -> Vec<Cue> {
+        let documents = if final_flush {
+            Some(self.input.finish())
+        } else {
+            self.input.take_ttml_documents()
+        };
+        let Some(documents) = documents else {
+            return Vec::new();
+        };
+        let mut cues = parse_ttml_documents(&documents, self.ttml_applies);
+        cues.sort_by_key(|cue| cue.start_ns);
+        // MP4 fragments repeat the document of a cue that lasts over their boundary
+        const MOST_REPEATED_CUES: usize = 256;
+        let last_cues = core::mem::replace(&mut self.last_ttml_cues, cues.clone());
+        let new_cues = cues.into_iter();
+        if last_cues.len() > MOST_REPEATED_CUES {
+            return new_cues.collect();
+        }
+        new_cues.filter(|cue| !last_cues.contains(cue)).collect()
     }
 
     /// Drain complete blank-line-separated blocks (SRT / WebVTT). On `final_flush`
@@ -2905,6 +2611,9 @@ impl AsyncElement for SubParse {
                     if let Some(slice) = frame.domain.as_system_slice() {
                         self.input.push_bytes(slice);
                     }
+                    let (start_ns, duration_ns) = (frame.timing.pts_ns, frame.timing.duration_ns);
+                    self.ttml_applies =
+                        (duration_ns > 0).then(|| (start_ns, start_ns.saturating_add(duration_ns)));
                     self.strip_bom();
                     self.drain_cues(false)
                 }
@@ -2920,6 +2629,7 @@ impl AsyncElement for SubParse {
                     self.ssa = SsaState::default();
                     self.map_offset_ns = 0;
                     self.bom_stripped = false;
+                    self.last_ttml_cues.clear();
                     out.push(PipelinePacket::Flush).await?;
                     Vec::new()
                 }

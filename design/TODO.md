@@ -472,8 +472,9 @@ unless it says otherwise.
   and multi-Y 4:1:1.
 - **Bayer:** Bayer formats from `libcamerasrc`, and `v4l2src` Bayer capture
   when the driver row stride is under the width rounded up to four pixels.
-- **Subtitles / captions:** `ttmlparse` / `ttmlrender`, `assrender`,
-  `textrender`, `dvbsubenc`, `dvdsubparse`.
+- **Subtitles / captions:** `assrender`, `textrender`, `dvbsubenc`, `dvdsubparse`.
+- **TTML:** ruby, `textOutline`, padding and `ebutts:linePadding`, `<set>`, `seq`
+  time containers and the IMSC image profile.
 - **CEA-708 styling:** draw the pen colours, window fill and row justification of a
   caption stream in `cea708overlay`.
 - **Containers:** `mxfmux`, `mpegpsmux`, `atscmux`, `3gppmux` (an mp4mux brand),

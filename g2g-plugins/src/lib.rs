@@ -649,6 +649,8 @@ pub mod textoverlay;
 pub mod srtenc;
 pub mod subenc;
 pub mod ttmlenc;
+// TTML documents to cues: styles, regions and nested times.
+mod ttml;
 pub mod webvttenc;
 // Shaping / bidi / system-font discovery behind the overlay's horizontal path.
 #[cfg(feature = "text-shaping")]

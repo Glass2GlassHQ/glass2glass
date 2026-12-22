@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<tt xmlns="http://www.w3.org/ns/ttml" xmlns:ttp="http://www.w3.org/ns/ttml#parameter" xmlns:tts="http://www.w3.org/ns/ttml#styling" ttp:timeBase="media" ttp:cellResolution="50 30" xml:lang="en">
+  <head>
+    <styling>
+      <style xml:id="default" tts:fontFamily="monospaceSansSerif" tts:fontSize="100%" tts:lineHeight="normal" tts:textAlign="start" tts:color="#ffffff" tts:backgroundColor="#00000000" tts:fontStyle="normal" tts:fontWeight="normal"/>
+      <style xml:id="center" tts:textAlign="center"/>
+      <style xml:id="large" tts:fontSize="200%"/>
+      <style xml:id="yellow" tts:color="#ffff00" tts:backgroundColor="#000000ff"/>
+      <style xml:id="cyan" tts:color="#00ffff" tts:backgroundColor="#000000ff"/>
+    </styling>
+    <layout>
+      <region xml:id="top" tts:origin="10% 10%" tts:extent="80% 20%" tts:displayAlign="before"/>
+      <region xml:id="bottom" tts:origin="10% 60%" tts:extent="80% 30%" tts:displayAlign="after"/>
+    </layout>
+  </head>
+  <body>
+    <div style="default">
+      <p xml:id="s1" region="bottom" style="center large" begin="00:00:00.200" end="00:00:01.000">
+        <span style="yellow">First speaker</span><br/>
+        <span style="cyan">Second speaker</span>
+      </p>
+      <p xml:id="s2" region="top" style="large" begin="00:00:00.600" end="00:00:01.600"><span style="yellow">AT THE TOP</span></p>
+    </div>
+  </body>
+</tt>
