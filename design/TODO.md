@@ -384,8 +384,7 @@ libraries installed.
   (the generic container's mapping and Avid's RGBA OP-Atom) in `mxfdemux`.
 - **HEIF / AVIF:** writing `grid` items (a tile splitter before the encoder
   and grid output in `heifmux`).
-- **H.265 tiles:** set the `trif` `independent_idc` to 1 when the stream
-  signals motion-constrained tile sets, read encrypted tile sets, and let `fmp4demux` and a bare `decodebin`
+- **H.265 tiles:** read encrypted tile sets, and let `fmp4demux` and a bare `decodebin`
   after `dashsrc` read a tile set, as `qtdemux` does.
 - **360 video:** read the sphere rotation SEI into the pose. Write the
   projection SEI in `h265parse`, and the Matroska `Projection` and `StereoMode`

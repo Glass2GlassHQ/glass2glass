@@ -10,8 +10,8 @@ use alloc::vec::Vec;
 use crate::annexb::{add_emulation_prevention, ceil_log2, h265_nal_type, BitReader, BitWriter};
 use crate::h265parse::{H265PpsFields, H265SliceSps, H265TileGrid};
 
-// MaxLumaPs of level 7.2 in H.265 Table A.8
-const MAX_LUMA_PICTURE_SAMPLES: u64 = 142_606_336;
+// H.265 MaxLumaPs at level 6.2
+const MAX_LUMA_PICTURE_SAMPLES: u64 = 35_651_584;
 const SLICE_TYPE_I: u32 = 2;
 
 // a slice segment of the same picture, whose picture-wide header fields the grey slice repeats
@@ -141,7 +141,7 @@ fn write_slice_header(
     Some(())
 }
 
-// contexts of the bins an intra slice without residuals codes, initType 0 of H.265 Tables 9-7 to 9-19
+// contexts of the bins an intra slice without residuals codes, initType 0 of H.265 9.3.2.2
 #[derive(Debug)]
 struct Contexts {
     split_coding_unit: [Context; 3],
@@ -310,7 +310,7 @@ impl Context {
     }
 }
 
-// the arithmetic encoder of H.265 9.3.4.4
+// the CABAC arithmetic encoder of H.265 9.3
 #[derive(Debug)]
 struct CabacWriter {
     bits: BitWriter,
@@ -412,14 +412,14 @@ impl CabacWriter {
     }
 }
 
-// transIdxLps of H.265 Table 9-53
+// H.265 transIdxLps
 const STATE_AFTER_LEAST_PROBABLE: [u8; 64] = [
     0, 0, 1, 2, 2, 4, 4, 5, 6, 7, 8, 9, 9, 11, 11, 12, 13, 13, 15, 15, 16, 16, 18, 18, 19, 19, 21,
     21, 22, 22, 23, 24, 24, 25, 26, 26, 27, 27, 28, 29, 29, 30, 30, 30, 31, 32, 32, 33, 33, 33, 34,
     34, 35, 35, 35, 36, 36, 36, 37, 37, 37, 38, 38, 63,
 ];
 
-// rangeTabLps of H.265 Table 9-52
+// H.265 rangeTabLps
 const LEAST_PROBABLE_RANGE: [[u8; 4]; 64] = [
     [128, 176, 208, 240],
     [128, 167, 197, 227],

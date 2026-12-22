@@ -25,7 +25,7 @@ const EXTRACTOR_NUT: u8 = 49;
 const SUFFIX_SEI_NUT: u8 = 40;
 const PAYLOAD_DECODED_PICTURE_HASH: usize = 132;
 
-// H.265 7.4.2.4.4: end of sequence, end of bitstream, filler data, suffix SEI, and the reserved and unspecified types that follow the slices
+// H.265 Table 7-1: end of sequence, end of bitstream, filler data, suffix SEI, and the reserved and unspecified types that follow the slices
 fn follows_slices(nal_unit_type: u8) -> bool {
     matches!(nal_unit_type, 36..=38 | SUFFIX_SEI_NUT | 45..=47 | 56..=63)
 }

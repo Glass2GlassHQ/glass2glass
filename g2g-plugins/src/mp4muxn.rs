@@ -99,6 +99,7 @@ use crate::opusparse::{
 #[cfg(feature = "mp4-cenc")]
 use crate::padprop::split_pad_name;
 use crate::rtcp;
+use crate::sei::MotionConstrainedTiles;
 #[cfg(feature = "speke")]
 use crate::speke::{KeyFetcher, KeyServerSettings};
 use crate::subparse::ttml_document;
@@ -177,10 +178,12 @@ pub(crate) enum TrackInit {
 pub(crate) struct TileRegionEntry {
     region: H265TileRegion,
     loop_filter_across_tiles: bool,
+    motion_constrained: bool,
 }
 
 fn tile_region_entry(
     base_parameter_sets: &[Vec<u8>],
+    motion_constrained_tiles: &MotionConstrainedTiles,
     tile_access_unit: &[u8],
 ) -> Option<TileRegionEntry> {
     let mut sets = H265SliceParameterSets::default();
@@ -193,12 +196,14 @@ fn tile_region_entry(
     let mut reader = BitReader::skipping_emulation_prevention(slice.get(2..)?);
     let start = read_h265_slice_segment_start(&mut reader, h265_nal_type(slice)?, &sets)?;
     let grid = H265TileGrid::new(start.sps, start.pps)?;
-    let region = grid.region(grid.tile_of(start.slice_segment_address));
+    let tile = grid.tile_of(start.slice_segment_address);
+    let region = grid.region(tile);
     // trif positions and sizes are 16 bits
     let fits = |end: u32| end <= u32::from(u16::MAX);
     (fits(region.x + region.width) && fits(region.y + region.height)).then_some(TileRegionEntry {
         region,
         loop_filter_across_tiles: start.pps.loop_filter_across_tiles_enabled_flag,
+        motion_constrained: motion_constrained_tiles.contains(tile as u32),
     })
 }
 
@@ -298,6 +303,8 @@ pub struct Mp4MuxN {
     dolby_vision: DolbyVisionSignalling,
     sample_entry_changes: ConfigChanges<TrackInit>,
     later_sample_entries: Vec<Vec<TrackInit>>,
+    // of the H.265 tile base's first keyframe
+    motion_constrained_tiles: MotionConstrainedTiles,
     leading_moov: Option<LeadingMoov>,
     image_sequence: bool,
     // the first access unit of an image sequence, written again as the primary image item
@@ -677,6 +684,7 @@ impl Mp4MuxN {
             dolby_vision: DolbyVisionSignalling::default(),
             sample_entry_changes: ConfigChanges::new(inputs),
             later_sample_entries: alloc::vec![Vec::new(); inputs],
+            motion_constrained_tiles: MotionConstrainedTiles::default(),
             leading_moov: None,
             image_sequence: false,
             primary_picture: None,
@@ -1148,7 +1156,12 @@ impl Mp4MuxN {
                         let Some(TrackInit::Video { param_sets, .. }) = &self.inits[base] else {
                             return Ok(None);
                         };
-                        let region = tile_region_entry(param_sets, au).ok_or_else(|| {
+                        let region = tile_region_entry(
+                            param_sets,
+                            &self.motion_constrained_tiles,
+                            au,
+                        )
+                        .ok_or_else(|| {
                             g2g_error!(
                                 Target::category(short_type_name::<Self>()),
                                 "tile on input {input} has no slice that the tile base's parameter sets place"
@@ -1274,6 +1287,9 @@ impl Mp4MuxN {
         let Some(init) = self.parse_init(input, au)? else {
             return Ok(());
         };
+        if self.has_tiles() && self.tile_base() == Ok(input) {
+            self.motion_constrained_tiles = MotionConstrainedTiles::of_access_unit(au);
+        }
         let current = self.later_sample_entries[input]
             .last()
             .or(self.inits[input].as_ref());
@@ -3568,11 +3584,18 @@ fn track_reference_box(reference_type: &[u8; 4], track_ids: &[u32]) -> Vec<u8> {
 // ISO/IEC 14496-15 10.4.2 TileRegionGroupEntry, the default group of every sample through sgpd version 2
 fn tile_region_sample_group(track_id: u32, entry: &TileRegionEntry) -> Vec<u8> {
     const TILE_REGION_FLAG: u8 = 0x80;
+    // no coding dependency on other tiles of any picture
+    const INDEPENDENT: u8 = 1 << 5;
     // no coding dependency on other tiles of the same picture, which holds for every HEVC tile
     const INDEPENDENT_WITHIN_PICTURE: u8 = 2 << 5;
     const FILTERING_DISABLED: u8 = 0x08;
     let region = entry.region;
-    let mut flags = TILE_REGION_FLAG | INDEPENDENT_WITHIN_PICTURE;
+    let independence = if entry.motion_constrained {
+        INDEPENDENT
+    } else {
+        INDEPENDENT_WITHIN_PICTURE
+    };
+    let mut flags = TILE_REGION_FLAG | independence;
     if !entry.loop_filter_across_tiles {
         flags |= FILTERING_DISABLED;
     }

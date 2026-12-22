@@ -37,6 +37,7 @@ pub(crate) const ATSC_T35_HEADER: [u8; 3] = [0xB5, 0x00, 0x31];
 pub const PAYLOAD_USER_DATA_UNREGISTERED: usize = 5;
 /// `time_code`, the H.265 SMPTE 12M clock timestamps.
 pub const PAYLOAD_TIME_CODE: usize = 136;
+pub const PAYLOAD_MOTION_CONSTRAINED_TILE_SETS: usize = 134;
 /// `mastering_display_colour_volume` (SMPTE ST 2086).
 pub const PAYLOAD_MASTERING_DISPLAY: usize = 137;
 /// `content_light_level_info` (CTA-861.3 MaxCLL / MaxFALL).
@@ -105,6 +106,72 @@ fn for_each_message_in_nals<'a>(
             f(payload_type, &rbsp[i..end]);
             i = end;
         }
+    }
+}
+
+// from H.265 temporal_motion_constrained_tile_sets, the tiles whose motion vectors stay inside the tile
+#[cfg(feature = "std")]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) enum MotionConstrainedTiles {
+    #[default]
+    None,
+    All,
+    // raster indexes
+    Listed(Vec<u32>),
+}
+
+#[cfg(feature = "std")]
+impl MotionConstrainedTiles {
+    pub(crate) fn of_access_unit(au: &[u8]) -> Self {
+        let mut tiles = Self::None;
+        for_each_message(au, VideoCodec::H265, |payload_type, payload| {
+            if payload_type == PAYLOAD_MOTION_CONSTRAINED_TILE_SETS {
+                tiles = Self::parse(payload).unwrap_or_default();
+            }
+        });
+        tiles
+    }
+
+    pub(crate) fn contains(&self, tile: u32) -> bool {
+        match self {
+            Self::None => false,
+            Self::All => true,
+            Self::Listed(tiles) => tiles.contains(&tile),
+        }
+    }
+
+    // a set of several tiles leaves each of them open to motion from the others
+    fn parse(payload: &[u8]) -> Option<Self> {
+        let mut bits = crate::annexb::BitReader::new(payload);
+        let every_set_is_exact = bits.read_bit()? == 1;
+        // each_tile_one_tile_set_flag
+        if bits.read_bit()? == 1 {
+            return Some(Self::All);
+        }
+        let limits_display = bits.read_bit()? == 1;
+        let mut tiles = Vec::new();
+        for _ in 0..=bits.read_ue()? {
+            bits.read_ue()?; // mcts_id
+            if limits_display {
+                bits.read_bit()?; // display_tile_set_flag
+            }
+            let rectangles_minus1 = bits.read_ue()?;
+            for _ in 0..=rectangles_minus1 {
+                let top_left = bits.read_ue()?;
+                let bottom_right = bits.read_ue()?;
+                if rectangles_minus1 == 0 && top_left == bottom_right {
+                    tiles.push(top_left);
+                }
+            }
+            if !every_set_is_exact {
+                bits.read_bit()?; // mc_exact_sample_value_match_flag
+            }
+            // mcts_tier_level_idc_present_flag
+            if bits.read_bit()? == 1 {
+                bits.read_bits(9)?; // mcts_tier_flag, mcts_level_idc
+            }
+        }
+        Some(Self::Listed(tiles))
     }
 }
 

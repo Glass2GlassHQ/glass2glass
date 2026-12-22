@@ -1662,8 +1662,11 @@ A file with tile inputs takes exactly one H.265 input as the base. The region
 is read from the tile's first slice against the base's parameter sets, so a
 tile track waits for the base's first access unit. The base's sync samples come
 from the frame's keyframe flag, because its samples hold no slice. The `trif`
-states `independent_idc` 2, no dependency on the picture's other tiles, where
-GPAC writes 1, because motion constraints are not checked. GPAC 26.07's
+states `independent_idc` 1, no dependency on other tiles of any picture, for a
+tile that the base's first keyframe lists alone in a motion-constrained tile sets
+SEI, or for every tile when that SEI makes each tile a set.
+Otherwise it states 2, no dependency on the picture's other tiles, where GPAC
+always writes 1. kvazaar writes no such SEI. GPAC 26.07's
 `MP4Box -info` reads both layouts, and `gpac -i x.mp4 tileagg @ ffdec @ -o
 x.yuv` decodes them to the frames ffmpeg decodes from the source. ffmpeg reads
 neither, as with GPAC's own tiled files.
@@ -1693,7 +1696,8 @@ dependent slice segment are refused when a tile is missing. On ten and twelve
 frame kvazaar streams (sizes off the block grid, B pictures, lossless, transform
 depth 2) ffmpeg reports no error with one to three tiles dropped, the kept tiles
 match the source, and GPAC's own tiled file gives the same result
-(`m2867_mp4demux_hevc_tiles`).
+(`m2867_mp4demux_hevc_tiles`). NVDEC on an RTX 3090 decodes the fixture without
+tiles 0 and 3 to the same samples as ffmpeg.
 
 ## Channel count negotiation and audioconvert
 
