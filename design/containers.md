@@ -2716,6 +2716,40 @@ writes the same two values for the same clips, except that it leaves
 multivariant playlist with its audio and WebVTT renditions
 (`m2788_hlsmultivariantsink`, `m2827_hls_ts_variants`).
 
+### An MPD from an HLS playlist
+
+`hlstompd::mpd_from_hls` (`hls` and `dash`) describes the segments of a finished
+HLS presentation as an `Mpd`, and `g2g-discover <playlist> --mpd` prints it, the
+analog of `MP4Box -mpd`. No media file is written. Segment and init URLs are the
+playlist's, a variant in another directory gets a `BaseURL`, and an HTTP playlist
+gets one on the MPD. The MPD of a local playlist belongs in the playlist's
+directory.
+
+Each variant and rendition playlist becomes a Representation with a
+`SegmentList`. Variants with the same container and codecs share an
+AdaptationSet, each named rendition has its own, and an audio-only variant is
+left out when other variants have video. Codecs and picture size come from the
+init segment, or from the first MPEG-TS segment, because a variant's `CODECS`
+also names its renditions. `EXTINF` values become a `SegmentTimeline`. A rendition's bandwidth is
+the highest rate among its byte ranges and first segment.
+
+Every `EXT-X-DISCONTINUITY` and every change of `EXT-X-MAP` starts a Period. A
+playlist gives no media start time, so the first segment of each Period is read,
+and the first video presentation time of the first playlist with video, or its
+first audio time, becomes every Representation's `@presentationTimeOffset`.
+GPAC writes one Period and no offset. WebVTT cue times go through
+`X-TIMESTAMP-MAP`, and a map that puts cue time 0 after the start of the media is
+refused, since the offset cannot be negative.
+
+Refused with an error naming the playlist: a live playlist, encrypted segments,
+`EXT-X-GAP`, and packed audio. GPAC writes an MPD for the first two, which its
+own player reads no packets from.
+
+ffprobe decodes as many video frames from the MPD as from the playlist, except
+that ffmpeg's DASH demuxer plays only the first Period, and GPAC's `inspect`
+lists every video frame across Periods. The exception is MPEG-TS byte ranges,
+where GPAC lists the wrong number of frames for the playlist itself too.
+
 ### dashsink
 
 `dashsink::DashSink` (`dash`) writes a DASH MPD and its segments. Each input pad

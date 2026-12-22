@@ -621,7 +621,7 @@ pub(crate) async fn init_segment_bytes(
     Ok(Some(media_bytes(client, &url, map.byte_range).await?))
 }
 
-async fn media_bytes(
+pub(crate) async fn media_bytes(
     client: &reqwest::Client,
     url: &str,
     byte_range: Option<ByteRange>,

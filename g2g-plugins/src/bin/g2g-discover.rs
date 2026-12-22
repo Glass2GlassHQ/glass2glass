@@ -13,6 +13,7 @@
 //! g2g-discover <path-or-uri> --json   # the same as JSON
 //! g2g-discover <file.mp4> --boxes     # the ISOBMFF box tree, like `MP4Box -diso`
 //! g2g-discover <file.mp4> --units 1   # track 1's NAL units or OBUs per sample, like `MP4Box -dnal 1`
+//! g2g-discover <playlist.m3u8> --mpd  # a DASH MPD for the playlist's segments, like `MP4Box -mpd`
 //! g2g-discover --plugin <path> ...    # load a plugin first
 //! g2g-discover --trusted-key <path>   # only load plugins signed by this key
 //! ```
@@ -21,7 +22,7 @@
 //! runs a headless probe graph to the first frame, and reads the demuxer's
 //! stream collection, tags and duration off the pipeline bus. Nothing is
 //! decoded. Local files only: a `file://` URI or a plain path. Requires the
-//! `std` feature; `--json` needs `tooling-json`. With `plugin-loader`, plugins
+//! `std` feature; `--json` needs `tooling-json`, `--mpd` needs `hls` and `dash`. With `plugin-loader`, plugins
 //! from `$G2G_PLUGIN_PATH` and `--plugin <path>` are loaded first so a
 //! third-party container element can serve the probe; with `plugin-signing`,
 //! each `--trusted-key <path>` adds an Ed25519 public key that plugins must be
@@ -155,12 +156,30 @@ fn print_json(_info: &Discovery) {
     process::exit(1);
 }
 
-const USAGE: &str = "usage: g2g-discover <path-or-uri> [--json | --boxes | --units <track-id>]";
+#[cfg(all(feature = "hls", feature = "dash"))]
+async fn mpd_text(uri: &str) -> Result<String, String> {
+    let mpd = g2g_plugins::hlstompd::mpd_from_hls(uri)
+        .await
+        .map_err(|err| err.to_string())?;
+    g2g_plugins::mpd::write_mpd(&mpd).map_err(|err| format!("{uri}: {err:?}"))
+}
+
+#[cfg(not(all(feature = "hls", feature = "dash")))]
+async fn mpd_text(_uri: &str) -> Result<String, String> {
+    Err(String::from(
+        "--mpd needs the `hls` and `dash` build features \
+         (rebuild with --features hls,dash)",
+    ))
+}
+
+const USAGE: &str =
+    "usage: g2g-discover <path-or-uri> [--json | --boxes | --units <track-id> | --mpd]";
 
 fn main() {
     let (plugin_args, rest) = split_plugin_args(std::env::args().skip(1).collect());
     let mut json = false;
     let mut boxes = false;
+    let mut mpd = false;
     let mut units_track = None;
     let mut uri = None;
     let mut args = rest.into_iter();
@@ -168,6 +187,7 @@ fn main() {
         match arg.as_str() {
             "--json" => json = true,
             "--boxes" => boxes = true,
+            "--mpd" => mpd = true,
             "--units" => {
                 let Some(track_id) = args.next().and_then(|id| id.parse::<u32>().ok()) else {
                     eprintln!("g2g-discover: --units needs a track id");
@@ -206,13 +226,23 @@ fn main() {
         return;
     }
 
-    let mut reg = default_registry();
-    load_plugins(&mut reg, &plugin_args);
-
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .expect("build tokio runtime");
+    if mpd {
+        match rt.block_on(mpd_text(&uri)) {
+            Ok(text) => write_stdout(format_args!("{text}")),
+            Err(err) => {
+                eprintln!("g2g-discover: {err}");
+                process::exit(1);
+            }
+        }
+        return;
+    }
+
+    let mut reg = default_registry();
+    load_plugins(&mut reg, &plugin_args);
     match rt.block_on(discover(&reg, &uri)) {
         Ok(info) if json => print_json(&info),
         Ok(info) => print!("{}", to_text(&info)),

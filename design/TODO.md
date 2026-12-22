@@ -263,7 +263,9 @@ libraries installed.
 - `dashsink` low-latency DASH: write `availabilityTimeOffset` and
   `availabilityTimeComplete="false"` when `mp4mux chunk-duration` sends chunks
   ahead of the whole segment.
-- An MPD from an HLS playlist (GPAC's `MP4Box -mpd`, issue #290).
+- `g2g-discover --mpd`: a `ContentProtection` for `SAMPLE-AES` and
+  `SAMPLE-AES-CTR` fMP4 playlists, and a trick mode AdaptationSet for
+  `EXT-X-I-FRAME-STREAM-INF`.
 - An encrypted HLS fMP4 stream plays from a launch line: `hlssrc` refuses
   `SAMPLE-AES` without a key store wired in code and refuses DRM-only
   `KEYFORMAT`s, so `fmp4demux decryption-keys` never sees the segments.

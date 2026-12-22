@@ -463,7 +463,7 @@ pub fn parse_webvtt(input: &str) -> Vec<Cue> {
 /// The cue-time rebase a WebVTT header block's `X-TIMESTAMP-MAP` puts in effect
 /// (RFC 8216 §3.5), or `None` when the block is not a header or carries no
 /// usable map (a malformed one is skipped, leaving the previous offset).
-fn block_timestamp_offset(block: &[&str]) -> Option<i64> {
+pub(crate) fn block_timestamp_offset(block: &[&str]) -> Option<i64> {
     let first = block.first()?.trim_start();
     if !(first == "WEBVTT" || first.starts_with("WEBVTT ") || first.starts_with("WEBVTT\t")) {
         return None;

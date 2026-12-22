@@ -275,17 +275,22 @@ fn push_event_timing(
 // the pts tsdemux stamps on the earliest presented unit of this stretch of stream
 #[cfg(any(feature = "hls", feature = "dash"))]
 pub(crate) fn earliest_pts_ns(ts: &[u8]) -> Option<u64> {
+    demux_segment(ts)
+        .take_units()
+        .into_iter()
+        .filter_map(|unit| unit.pts_90khz)
+        .min()
+        .map(ticks_90khz_to_ns)
+}
+
+#[cfg(any(feature = "hls", feature = "dash"))]
+pub(crate) fn demux_segment(ts: &[u8]) -> TsDemuxer {
     let mut demuxer = TsDemuxer::new();
     let mut packets = TsPacketSplitter::new();
     packets.push(ts, &mut demuxer);
     packets.finish(&mut demuxer);
     demuxer.flush();
     demuxer
-        .take_units()
-        .into_iter()
-        .filter_map(|unit| unit.pts_90khz)
-        .min()
-        .map(ticks_90khz_to_ns)
 }
 
 /// The bytes to forward for one access unit: a metadata-in-PES (0x15) payload

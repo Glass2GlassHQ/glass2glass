@@ -409,6 +409,9 @@ tables (`progressive_track_indexes`) and then the fragments from the first `moof
 marked `encrypted` and gets no slice type, as MP4Box does. H.265 slice types are
 read from a picture's first slice segment only, after the SPS and PPS seen so far.
 
+`g2g-discover --mpd` prints a DASH MPD for the segments of an HLS playlist, see
+[containers.md](containers.md#an-mpd-from-an-hls-playlist).
+
 It feeds two consumers. The visual pipeline builder (`tools/builder/`) is a React
 Flow app (Vite plus pnpm) that loads a `registry.json` snapshot, offers a typed
 drag-drop canvas with pan and zoom and either-direction linking, and imports and

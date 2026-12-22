@@ -1149,7 +1149,7 @@ impl DashSink {
 const UTC_TIMING_HTTP_XSDATE: &str = "urn:mpeg:dash:utc:http-xsdate:2014";
 
 // ISO/IEC 23009-1 AdaptationSet@contentType
-fn content_type(entry: &SampleEntryInfo) -> &'static str {
+pub(crate) fn content_type(entry: &SampleEntryInfo) -> &'static str {
     match entry {
         SampleEntryInfo::Video { .. } => "video",
         SampleEntryInfo::Audio { .. } => "audio",
