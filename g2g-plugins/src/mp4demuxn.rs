@@ -55,8 +55,10 @@ use crate::fmp4::{
     track_framerate_q16, unsupported_pcm_layout, vorbis_headers, FragmentStarts,
     ProgressiveTrackIndex, Sample, StoredSample, TrackHeader, TrackKind,
 };
+use crate::h265tilesplit::DroppedTiles;
 use crate::mp4box::{boxes_at, find_box, parse_ilst_tags};
 use crate::mp4demux::{StreamSelect, MP4DEMUX_PROPS};
+use crate::mp4tileset::{absent_samples, TileSets};
 use crate::pcmclip::within_presentation;
 use crate::typefind::framerate_within_placeholder;
 use crate::uncompressedvideo::{raw_video_frame_bytes, warn_short_raw_video_frame};
@@ -224,6 +226,7 @@ pub fn forwardable_streams(data: &[u8]) -> Vec<Mp4StreamInfo> {
                     )
                 })
                 .filter(|t| unframable_aac_object_type(&t.kind).is_none())
+                .filter(|t| t.tile_base.is_none())
                 .map(|t| {
                     let (caps, video) = nego_caps(&t.kind);
                     let config = match &t.kind {
@@ -286,16 +289,16 @@ pub fn unsupported_sample_entries(data: &[u8]) -> Vec<alloc::string::String> {
         .iter()
         .map(|stream| stream.track_id)
         .collect();
-    let unframable_aac: Vec<(u32, u32)> = parse_all_tracks(data)
-        .map(|tracks| {
-            tracks
-                .iter()
-                .filter_map(|track| {
-                    Some((track.track_id, unframable_aac_object_type(&track.kind)?))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    let tracks = parse_all_tracks(data).unwrap_or_default();
+    let unframable_aac: Vec<(u32, u32)> = tracks
+        .iter()
+        .filter_map(|track| Some((track.track_id, unframable_aac_object_type(&track.kind)?)))
+        .collect();
+    let is_tile = |track_id: u32| {
+        tracks
+            .iter()
+            .any(|track| track.track_id == track_id && track.tile_base.is_some())
+    };
     let Some(moov) = find_box(data, b"moov") else {
         return Vec::new();
     };
@@ -308,7 +311,7 @@ pub fn unsupported_sample_entries(data: &[u8]) -> Vec<alloc::string::String> {
                 _ => TKHD_V1_TRACK_ID,
             };
             let track_id = be32(tkhd, track_id_offset).ok()?;
-            if forwarded.contains(&track_id) {
+            if forwarded.contains(&track_id) || is_tile(track_id) {
                 return None;
             }
             if let Some((_, object_type)) = unframable_aac.iter().find(|(id, _)| *id == track_id) {
@@ -410,6 +413,7 @@ pub struct Mp4DemuxN {
     /// whole at `Eos`, `None` until the `moov` is buffered.
     fragmented: Option<bool>,
     fragment_starts: FragmentStarts,
+    tile_sets: TileSets,
     ports: Vec<PortTrack>,
     // the track_ID port `i` forwards, `None` until the moov names a matching port's track
     port_track_ids: Vec<Option<u32>>,
@@ -563,15 +567,29 @@ impl ProgressiveStream {
             .filter(|(track_id, _)| port_track_ids.contains(&Some(*track_id)))
             .filter_map(|(track_id, index)| {
                 let track = track_by_id(tracks, *track_id);
-                let keyframe_before_target = index
+                let landing = index
                     .samples
                     .iter()
                     .filter(|stored| stored.keyframe)
-                    .map(|stored| (presented_pts_ns(track, stored), stored.offset))
+                    .map(|stored| (presented_pts_ns(track, stored), stored))
                     .filter(|&(pts_ns, _)| pts_ns <= target_ns)
                     .max_by_key(|&(pts_ns, _)| pts_ns)
-                    .map(|(_, offset)| offset);
-                keyframe_before_target.or_else(|| Some(index.samples.first()?.offset))
+                    .map(|(_, stored)| stored)
+                    .or_else(|| index.samples.first())?;
+                let tile_offsets = self
+                    .indexes
+                    .iter()
+                    .filter(|(tile_id, _)| {
+                        track_by_id(tracks, *tile_id).tile_base == Some(*track_id)
+                    })
+                    .filter_map(|(_, tile)| {
+                        let same_picture = tile
+                            .samples
+                            .iter()
+                            .find(|stored| stored.dts_ns == landing.dts_ns)?;
+                        Some(same_picture.offset)
+                    });
+                tile_offsets.chain([landing.offset]).min()
             })
             .min()
     }
@@ -606,14 +624,20 @@ impl Mp4DemuxN {
         )
     }
 
-    // one port reading a whole file, emitting the first track `stream` matches
+    // leaves these tiles of an H.265 tile set grey, by raster index
+    pub fn with_tile_drop(mut self, tiles: &[usize]) -> Self {
+        self.tile_sets.requested_drop = DroppedTiles(tiles.to_vec());
+        self
+    }
+
+    // one port emitting the first track `stream` matches
     pub(crate) fn whole_file(stream: StreamSelect) -> Self {
         Self::with_ports(
             Vec::from([PortTrack::Matching {
                 stream,
                 track_id: None,
             }]),
-            &[ByteStreamEncoding::Mp4],
+            &[ByteStreamEncoding::Mp4, ByteStreamEncoding::IsoBmff],
         )
     }
 
@@ -639,6 +663,7 @@ impl Mp4DemuxN {
             tracks: None,
             fragmented: None,
             fragment_starts: FragmentStarts::default(),
+            tile_sets: TileSets::default(),
             ports,
             port_track_ids,
             encodings,
@@ -859,6 +884,7 @@ impl Mp4DemuxN {
         }
         let streams: Vec<Stream> = tracks
             .iter()
+            .filter(|t| t.tile_base.is_none())
             .map(|t| {
                 let ty = match t.kind {
                     TrackKind::Video { .. } | TrackKind::RawVideo { .. } => StreamType::Video,
@@ -1019,6 +1045,7 @@ impl Mp4DemuxN {
                 self.progressive = Some(stream);
             }
             self.fragmented = Some(fragmented);
+            self.tile_sets.read_tracks(&tracks)?;
             self.tracks = Some(tracks);
             if self.read_moov_past_mdat {
                 let first_sample_offset = self
@@ -1061,6 +1088,16 @@ impl Mp4DemuxN {
                 // Remember the fragment header; do not advance `consumed` past it
                 // until its `mdat` has also landed (the moof is needed to parse it).
                 b"moof" => {
+                    let absent =
+                        find_box(&self.buf[off..off + size], b"moof").and_then(absent_samples);
+                    if let Some(absent) = absent {
+                        let samples = self.tile_sets.join_without(&absent, &forwarded)?;
+                        self.emit_fragment(&forwarded, off..off + size, samples, out)
+                            .await?;
+                        off += size;
+                        consumed = off;
+                        continue;
+                    }
                     frag_start = Some(off);
                     off += size;
                 }
@@ -1084,22 +1121,8 @@ impl Mp4DemuxN {
                     follow_composition_shifts(&mut tracks, &fragment_starts);
                     follow_composition_shifts(&mut forwarded, &fragment_starts);
                     self.fragment_starts = fragment_starts;
-                    let samples = samples?;
-                    self.learn_held_fragment(&samples);
-                    let samples = edit_track_samples(&forwarded, samples);
-                    self.learn_presentation_start(&forwarded, presented_pts(&samples));
-                    for port in 0..self.announced.len() {
-                        if self.announced[port]
-                            && self.port_segment(port) != self.segment_sent[port]
-                        {
-                            self.send_port_segment(port, out).await?;
-                        }
-                    }
-                    let framerates = forwarded
-                        .iter()
-                        .map(|track| track_fragment_framerate_q16(&self.buf[start..end], track))
-                        .collect::<Vec<_>>();
-                    self.emit_samples(&forwarded, &framerates, samples, out)
+                    let samples = self.tile_sets.join(samples?)?;
+                    self.emit_fragment(&forwarded, start..end, samples, out)
                         .await?;
                     off = end;
                     consumed = off;
@@ -1111,12 +1134,49 @@ impl Mp4DemuxN {
                 }
             }
         }
+        if input == ByteInput::Ended {
+            let samples = self.tile_sets.finish()?;
+            self.emit_fragment(&forwarded, consumed..consumed, samples, out)
+                .await?;
+        }
         self.tracks = Some(tracks);
         if consumed > 0 {
             self.buf.drain(..consumed);
             self.drained = self.drained.saturating_add(consumed as u64);
         }
         Ok(())
+    }
+
+    async fn emit_fragment(
+        &mut self,
+        forwarded: &[TrackHeader],
+        fragment: core::ops::Range<usize>,
+        samples: Vec<(u32, Sample)>,
+        out: &mut dyn MultiOutputSink,
+    ) -> Result<(), G2gError> {
+        self.learn_held_fragment(&samples);
+        let samples = edit_track_samples(forwarded, samples);
+        self.learn_presentation_start(forwarded, presented_pts(&samples));
+        for port in 0..self.announced.len() {
+            if self.announced[port] && self.port_segment(port) != self.segment_sent[port] {
+                self.send_port_segment(port, out).await?;
+            }
+        }
+        let fragment = &self.buf[fragment];
+        let framerates = forwarded
+            .iter()
+            .map(|track| {
+                // the fragment that completes a picture can hold a tile track alone
+                forwarded
+                    .iter()
+                    .filter(|other| {
+                        other.track_id == track.track_id || other.tile_base == Some(track.track_id)
+                    })
+                    .find_map(|other| track_fragment_framerate_q16(fragment, other))
+            })
+            .collect::<Vec<_>>();
+        self.emit_samples(forwarded, &framerates, samples, out)
+            .await
     }
 
     // latched per port from the first fragment that carries its track
@@ -1255,6 +1315,9 @@ impl Mp4DemuxN {
             // stable, so each track keeps its own sample order
             samples.sort_by_key(|(_, sample)| sample.dts_ns);
         }
+        self.tile_sets.read_tracks(&tracks)?;
+        let mut samples = self.tile_sets.join(samples)?;
+        samples.extend(self.tile_sets.finish()?);
         let samples = edit_track_samples(&forwarded, samples);
         self.learn_presentation_start(&forwarded, presented_pts(&samples));
         let framerates = forwarded
@@ -1283,11 +1346,14 @@ impl Mp4DemuxN {
         Ok(())
     }
 
-    /// The tracks some port forwards, the only ones worth de-framing.
+    /// The tracks some port forwards or joins into one it forwards, the only ones worth de-framing.
     fn forwarded_tracks(&self, tracks: &[TrackHeader]) -> Vec<TrackHeader> {
         tracks
             .iter()
-            .filter(|track| self.port_of(track.track_id).is_some())
+            .filter(|track| {
+                self.port_of(track.tile_base.unwrap_or(track.track_id))
+                    .is_some()
+            })
             .cloned()
             .collect()
     }
@@ -1401,9 +1467,12 @@ impl Mp4DemuxN {
             let Some(sample) = sample else {
                 continue;
             };
-            let sample = track_by_id(tracks, track_id).edited_sample(sample);
-            self.admit_and_emit(tracks, &stream.framerates_q16, track_id, sample, out)
-                .await?;
+            let samples = self.tile_sets.join(alloc::vec![(track_id, sample)])?;
+            self.emit_stored(stream, tracks, samples, out).await?;
+        }
+        if input == ByteInput::Ended && stream.next == stream.order.len() {
+            let samples = self.tile_sets.finish()?;
+            self.emit_stored(stream, tracks, samples, out).await?;
         }
         let keep_from = stream.lowest_offset_from[stream.next].max(stream.skip_below);
         let unneeded = keep_from
@@ -1411,6 +1480,21 @@ impl Mp4DemuxN {
             .min(self.buf.len() as u64) as usize;
         self.buf.drain(..unneeded);
         self.drained = self.drained.saturating_add(unneeded as u64);
+        Ok(())
+    }
+
+    async fn emit_stored(
+        &mut self,
+        stream: &ProgressiveStream,
+        tracks: &[TrackHeader],
+        samples: Vec<(u32, Sample)>,
+        out: &mut dyn MultiOutputSink,
+    ) -> Result<(), G2gError> {
+        for (track_id, sample) in samples {
+            let sample = track_by_id(tracks, track_id).edited_sample(sample);
+            self.admit_and_emit(tracks, &stream.framerates_q16, track_id, sample, out)
+                .await?;
+        }
         Ok(())
     }
 
@@ -1725,6 +1809,7 @@ impl MultiOutputElement for Mp4DemuxN {
                     }
                     let landed = self.seek.dropping_input() && self.seek.keeps_state();
                     let forward = self.seek.on_flush();
+                    self.tile_sets.discard();
                     self.buf.clear();
                     match self.progressive.as_mut().filter(|_| landed) {
                         Some(stream) => self.drained = stream.restart_at_landing(),
@@ -1821,6 +1906,10 @@ impl MultiOutputElement for Mp4DemuxN {
                 };
                 Ok(())
             }
+            "tile-drop" => {
+                self.tile_sets.requested_drop = DroppedTiles::from_property(&value)?;
+                Ok(())
+            }
             #[cfg(feature = "mp4-cenc")]
             "decryption-key" | "decryption-keys" => self.cenc_keys.set_property(name, &value),
             _ => Err(PropError::Unknown),
@@ -1834,6 +1923,7 @@ impl MultiOutputElement for Mp4DemuxN {
         match name {
             "stream" => Some(PropValue::Str(stream.name())),
             "track-id" => Some(PropValue::Uint(track_id.map_or(0, u64::from))),
+            "tile-drop" => Some(self.tile_sets.requested_drop.to_property()),
             _ => None,
         }
     }

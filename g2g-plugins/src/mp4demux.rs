@@ -87,7 +87,7 @@ impl StreamSelect {
 
     pub(crate) fn matches(self, kind: &TrackKind) -> bool {
         match (self, kind) {
-            (Self::Video, TrackKind::Video { .. }) => true,
+            (Self::Video, TrackKind::Video { codec, .. }) => *codec != VideoCodec::H265Tile,
             (Self::VideoNamed(named), TrackKind::Video { codec, .. }) => named == *codec,
             (
                 Self::RawVideo {
@@ -305,6 +305,7 @@ pub(crate) static MP4DEMUX_PROPS: &[PropertySpec] = &[
         PropKind::Uint,
         "tkhd track_ID of the track to emit among those `stream` matches (0 = the first of them)",
     ),
+    crate::h265tilesplit::DroppedTiles::PROPERTY,
     #[cfg(feature = "mp4-cenc")]
     crate::cenc::DecryptionKeys::KEY_SPEC,
     #[cfg(feature = "mp4-cenc")]

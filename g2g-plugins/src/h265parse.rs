@@ -1557,9 +1557,11 @@ pub(crate) fn read_h265_sps_vui_and_extensions(
 
 // H.265 7.4.3.2.1 limits CtbLog2SizeY to 4..=6
 const H265_MAX_CTB_LOG2_SIZE: u32 = 6;
+// H.265 7.4.3.2.1
+const H265_MAX_TRANSFORM_BLOCK_LOG2_SIZE: u32 = 5;
 
 // the H.265 SPS fields a slice segment header is sized by
-#[cfg_attr(not(feature = "mp4-cenc"), allow(dead_code))]
+#[cfg_attr(not(feature = "std"), allow(dead_code))]
 #[derive(Debug, Clone)]
 pub(crate) struct H265SliceSps {
     pub sps_seq_parameter_set_id: u32,
@@ -1567,7 +1569,13 @@ pub(crate) struct H265SliceSps {
     pub chroma_array_type: u32,
     pub pic_width_in_luma_samples: u32,
     pub pic_height_in_luma_samples: u32,
+    pub min_coding_block_log2_size: u32,
     pub ctb_log2_size: u32,
+    pub min_transform_block_log2_size: u32,
+    pub max_transform_block_log2_size: u32,
+    pub max_transform_hierarchy_depth_intra: u32,
+    // log2 sizes of the coding blocks that code a pcm_flag, None when pcm is off
+    pub pcm_coding_block_log2_sizes: Option<core::ops::RangeInclusive<u32>>,
     pub pic_size_in_ctbs_y: u32,
     pub log2_max_pic_order_cnt_lsb: u32,
     pub short_term_rps: Vec<H265ShortTermRps>,
@@ -1588,13 +1596,29 @@ pub(crate) fn parse_h265_slice_sps(rbsp: &[u8]) -> Option<H265SliceSps> {
     if extensions.screen_content_coding {
         return None;
     }
-    let ctb_log2_size = middle
+    let min_coding_block_log2_size = middle
         .log2_min_luma_coding_block_size_minus3
-        .checked_add(3)?
-        .checked_add(middle.log2_diff_max_min_luma_coding_block_size)?;
+        .checked_add(3)?;
+    let ctb_log2_size =
+        min_coding_block_log2_size.checked_add(middle.log2_diff_max_min_luma_coding_block_size)?;
     if ctb_log2_size > H265_MAX_CTB_LOG2_SIZE {
         return None;
     }
+    let min_transform_block_log2_size = middle
+        .log2_min_luma_transform_block_size_minus2
+        .checked_add(2)?;
+    let max_transform_block_log2_size = min_transform_block_log2_size
+        .checked_add(middle.log2_diff_max_min_luma_transform_block_size)
+        .filter(|&log2_size| log2_size <= H265_MAX_TRANSFORM_BLOCK_LOG2_SIZE)?;
+    let pcm_coding_block_log2_sizes = if middle.pcm_enabled_flag {
+        let smallest = middle
+            .log2_min_pcm_luma_coding_block_size_minus3
+            .checked_add(3)?;
+        let largest = smallest.checked_add(middle.log2_diff_max_min_pcm_luma_coding_block_size)?;
+        Some(smallest..=largest)
+    } else {
+        None
+    };
     let ctb_size = 1u32 << ctb_log2_size;
     let pic_size_in_ctbs_y = head
         .pic_width_in_luma_samples
@@ -1611,7 +1635,12 @@ pub(crate) fn parse_h265_slice_sps(rbsp: &[u8]) -> Option<H265SliceSps> {
         },
         pic_width_in_luma_samples: head.pic_width_in_luma_samples,
         pic_height_in_luma_samples: head.pic_height_in_luma_samples,
+        min_coding_block_log2_size,
         ctb_log2_size,
+        min_transform_block_log2_size,
+        max_transform_block_log2_size,
+        max_transform_hierarchy_depth_intra: middle.max_transform_hierarchy_depth_intra,
+        pcm_coding_block_log2_sizes,
         pic_size_in_ctbs_y,
         log2_max_pic_order_cnt_lsb: middle.log2_max_pic_order_cnt_lsb_minus4? + 4,
         short_term_rps: middle.short_term_rps,
@@ -1722,20 +1751,40 @@ pub(crate) fn read_h265_slice_segment_start<'a>(
 // the escaped length of the whole slice segment header, NAL header included
 #[cfg_attr(not(feature = "mp4-cenc"), allow(dead_code))]
 pub(crate) fn h265_slice_header_len(nal: &[u8], sets: &H265SliceParameterSets) -> Option<usize> {
-    let nal_unit_type = (nal.first()? >> 1) & 0x3F;
+    Some(read_h265_slice_segment_header(nal, sets)?.escaped_len)
+}
+
+#[cfg_attr(not(feature = "std"), allow(dead_code))]
+#[derive(Debug)]
+pub(crate) struct H265SliceSegmentHeader<'a> {
+    pub start: H265SliceSegmentStart<'a>,
+    // None for a dependent slice segment, RBSP bits after the NAL header
+    pub picture_wide_bits: Option<core::ops::Range<usize>>,
+    pub num_entry_point_offsets: u32,
+    // NAL header included
+    pub escaped_len: usize,
+}
+
+#[cfg_attr(not(feature = "std"), allow(dead_code))]
+pub(crate) fn read_h265_slice_segment_header<'a>(
+    nal: &[u8],
+    sets: &'a H265SliceParameterSets,
+) -> Option<H265SliceSegmentHeader<'a>> {
+    let nal_unit_type = h265_nal_type(nal)?;
     let is_idr = nal_unit_type == 19 || nal_unit_type == 20;
     let mut br = BitReader::skipping_emulation_prevention(nal.get(2..)?);
-    let H265SliceSegmentStart {
-        sps,
-        pps,
-        dependent_slice_segment_flag,
-        ..
-    } = read_h265_slice_segment_start(&mut br, nal_unit_type, sets)?;
-    if !dependent_slice_segment_flag {
-        read_h265_independent_slice_fields(&mut br, sps, pps, is_idr)?;
-    }
+    let start = read_h265_slice_segment_start(&mut br, nal_unit_type, sets)?;
+    let H265SliceSegmentStart { sps, pps, .. } = start;
+    let picture_wide_bits = if start.dependent_slice_segment_flag {
+        None
+    } else {
+        Some(read_h265_independent_slice_fields(
+            &mut br, sps, pps, is_idr,
+        )?)
+    };
+    let mut num_entry_point_offsets = 0;
     if pps.head.tiles_enabled_flag == 1 || pps.head.entropy_coding_sync_enabled_flag == 1 {
-        let num_entry_point_offsets = br.read_ue()?;
+        num_entry_point_offsets = br.read_ue()?;
         if num_entry_point_offsets > 0 {
             let offset_len = br.read_ue()?.checked_add(1).filter(|&len| len <= 32)?;
             for _ in 0..num_entry_point_offsets {
@@ -1753,24 +1802,31 @@ pub(crate) fn h265_slice_header_len(nal: &[u8], sets: &H265SliceParameterSets) -
     if br.read_bit()? != 1 {
         return None;
     }
-    Some(2 + br.bytes_read())
+    Some(H265SliceSegmentHeader {
+        start,
+        picture_wide_bits,
+        num_entry_point_offsets,
+        escaped_len: 2 + br.bytes_read(),
+    })
 }
 
 // the slice segment header fields from slice_reserved_flag through slice_loop_filter_across_slices_enabled_flag
-#[cfg_attr(not(feature = "mp4-cenc"), allow(dead_code))]
+#[cfg_attr(not(feature = "std"), allow(dead_code))]
 fn read_h265_independent_slice_fields(
     br: &mut BitReader,
     sps: &H265SliceSps,
     pps: &H265PpsFields,
     is_idr: bool,
-) -> Option<()> {
+) -> Option<core::ops::Range<usize>> {
     let poc_context = crate::poc::H265PocContext {
         log2_max_pic_order_cnt_lsb: sps.log2_max_pic_order_cnt_lsb,
         separate_colour_plane_flag: sps.separate_colour_plane_flag,
     };
-    let slice_type =
-        crate::poc::read_h265_slice_type_fields(br, &pps.head.poc, &poc_context, is_idr)?
-            .slice_type;
+    let crate::poc::H265SliceTypeFields {
+        slice_type,
+        slice_type_end,
+        ..
+    } = crate::poc::read_h265_slice_type_fields(br, &pps.head.poc, &poc_context, is_idr)?;
     let mut references = H265SliceReferences::default();
     let mut slice_temporal_mvp_enabled_flag = false;
     if !is_idr {
@@ -1784,6 +1840,8 @@ fn read_h265_independent_slice_fields(
         references = read_h265_slice_references(br, &reference_sets)?;
         slice_temporal_mvp_enabled_flag = sps.sps_temporal_mvp_enabled_flag && br.read_bit()? == 1;
     }
+    // H.265 7.4.7.1: pic_output_flag through slice_temporal_mvp_enabled_flag are equal in every slice of a picture
+    let picture_wide_bits = slice_type_end..br.bit_pos();
     let mut slice_sao_luma_flag = false;
     let mut slice_sao_chroma_flag = false;
     if sps.sample_adaptive_offset_enabled_flag {
@@ -1876,11 +1934,11 @@ fn read_h265_independent_slice_fields(
     if pps.pps_loop_filter_across_slices_enabled_flag && filters_slice_edges {
         br.read_bit()?; // slice_loop_filter_across_slices_enabled_flag
     }
-    Some(())
+    Some(picture_wide_bits)
 }
 
 // pred_weight_table() (H.265 7.3.6.3), one entry of `lists` per reference list
-#[cfg_attr(not(feature = "mp4-cenc"), allow(dead_code))]
+#[cfg_attr(not(feature = "std"), allow(dead_code))]
 fn skip_h265_pred_weight_table(
     br: &mut BitReader,
     chroma_array_type: u32,

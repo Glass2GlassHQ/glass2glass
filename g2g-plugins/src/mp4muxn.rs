@@ -77,6 +77,7 @@ use crate::fmp4mux::{
 use crate::h265parse::{
     read_h265_slice_segment_start, H265SliceParameterSets, H265TileGrid, H265TileRegion,
 };
+use crate::h265tilesplit::LAST_VCL_TYPE;
 use crate::heif::ImageInput;
 use crate::livemux::{wall_clock_ns, LiveMuxDeadline, LIVE_MUX_LATENCY_PROPERTY};
 use crate::mp4audiosink::{esds, AAC_OBJECT_TYPE, AUDIO_STREAM_TYPE, VISUAL_STREAM_TYPE};
@@ -178,9 +179,6 @@ pub(crate) struct TileRegionEntry {
     loop_filter_across_tiles: bool,
 }
 
-// H.265 Table 7-1
-const LAST_VCL_NAL_TYPE: u8 = 31;
-
 fn tile_region_entry(
     base_parameter_sets: &[Vec<u8>],
     tile_access_unit: &[u8],
@@ -191,7 +189,7 @@ fn tile_region_entry(
     }
     let slice = split_annexb(tile_access_unit)
         .into_iter()
-        .find(|nal| h265_nal_type(nal).is_some_and(|nal_type| nal_type <= LAST_VCL_NAL_TYPE))?;
+        .find(|nal| h265_nal_type(nal).is_some_and(|nal_type| nal_type <= LAST_VCL_TYPE))?;
     let mut reader = BitReader::skipping_emulation_prevention(slice.get(2..)?);
     let start = read_h265_slice_segment_start(&mut reader, h265_nal_type(slice)?, &sets)?;
     let grid = H265TileGrid::new(start.sps, start.pps)?;

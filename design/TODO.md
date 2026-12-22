@@ -288,8 +288,7 @@ libraries installed.
 - SAMPLE-AES playback from a launch line: register `sampleaesdecrypt` and wire the
   `hlssrc` key handle to it and to `fmp4demux`.
 - Tile-adaptive playback of an H.265 tile set MPD in `dashsrc`: fetch the tile
-  base and only the chosen tiles' segment streams, once `Mp4DemuxN` rebuilds a
-  picture from the tiles kept.
+  base and only the chosen tiles' segment streams.
 - ROUTE: send `dashsink`'s H.265 tile sets, one flow per track.
 - ROUTE: pace `dashsink`'s ROUTE packets to the stream bitrate, as GPAC's
   `routeout` does, instead of sending each file as fast as the socket takes it.
@@ -382,9 +381,9 @@ libraries installed.
   (the generic container's mapping and Avid's RGBA OP-Atom) in `mxfdemux`.
 - **HEIF / AVIF:** writing `grid` items (a tile splitter before the encoder
   and grid output in `heifmux`).
-- **H.265 tiles:** read `hvc2` tile base and `hvt1` tile tracks back in
-  `Mp4DemuxN` and rebuild the picture from the tiles kept (GPAC's `tileagg`),
-  and set the `trif` `independent_idc` to 1 when the stream signals motion-constrained tile sets.
+- **H.265 tiles:** set the `trif` `independent_idc` to 1 when the stream
+  signals motion-constrained tile sets, read encrypted tile sets, and let `fmp4demux` and a bare `decodebin`
+  after `dashsrc` read a tile set, as `qtdemux` does.
 - **360 video:** read the sphere rotation SEI into the pose. Write the
   projection SEI in `h265parse`, and the Matroska `Projection` and `StereoMode`
   elements.

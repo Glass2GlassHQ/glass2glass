@@ -40,7 +40,7 @@ use crate::mp4box::next_box_len;
 use crate::mp4box::{
     be32, be64, boxes, boxes_at, find_box, find_entry_child, find_path, itunes_gapless,
     matrix_orientation, parse_chpl, parse_esds, parse_esds_decoder_config, parse_ilst_tags,
-    unpacked_mdhd_language,
+    sample_entries, unpacked_mdhd_language,
 };
 use crate::opusparse::{opus_head_from_dops, parse_opus_head};
 use crate::pcmclip::clip_pcm_to_segment;
@@ -452,6 +452,8 @@ pub(crate) struct TrackHeader {
     pub(crate) clean_aperture: Option<CropRectangle>,
     // the tile of a grid image item that the samples carry
     pub(crate) grid_tile: Option<GridTile>,
+    // an hvt1 track's tile base, whose stream the track's samples join
+    pub(crate) tile_base: Option<u32>,
     // ticks the edit list has moved by to follow its fragments' composition shift
     composition_shift: u64,
 }
@@ -514,6 +516,7 @@ impl TrackHeader {
             trex_defaults: SampleDefaults::default(),
             clean_aperture,
             grid_tile: None,
+            tile_base: None,
             composition_shift: 0,
         }
     }
@@ -797,11 +800,18 @@ pub(crate) fn parse_all_tracks(data: &[u8]) -> Result<Vec<TrackHeader>, G2gError
         .map(|header| header.timescale);
     let gapless = itunes_gapless(moov);
     let mut tracks = Vec::new();
+    let mut needs_tiles = Vec::new();
     for (kind, trak) in boxes(moov) {
         if kind != b"trak" {
             continue;
         }
         if let Some(mut header) = parse_trak(trak)? {
+            if sample_entries(trak)
+                .and_then(|entries| find_sample_entry(entries, &HEVC_TILE_BASE_SAMPLE_ENTRIES))
+                .is_some()
+            {
+                needs_tiles.push(header.track_id);
+            }
             header.trex_defaults = trex_defaults(moov, header.track_id);
             let stbl =
                 find_path(trak, &[b"mdia", b"minf", b"stbl"]).ok_or(G2gError::CapsMismatch)?;
@@ -843,6 +853,18 @@ pub(crate) fn parse_all_tracks(data: &[u8]) -> Result<Vec<TrackHeader>, G2gError
             tracks.push(header);
         }
     }
+    // an hvc2 track's samples and an hvt1 track's samples form pictures only together
+    let track_ids: Vec<u32> = tracks.iter().map(|track| track.track_id).collect();
+    let tile_bases: Vec<u32> = tracks.iter().filter_map(|track| track.tile_base).collect();
+    tracks.retain(|track| match track.kind {
+        TrackKind::Video {
+            codec: VideoCodec::H265Tile,
+            ..
+        } => track
+            .tile_base
+            .is_some_and(|base| track_ids.contains(&base)),
+        _ => !needs_tiles.contains(&track.track_id) || tile_bases.contains(&track.track_id),
+    });
     if tracks.is_empty() {
         return Err(G2gError::CapsMismatch);
     }
@@ -930,8 +952,15 @@ fn parse_trak(trak: &[u8]) -> Result<Option<TrackHeader>, G2gError> {
         trex_defaults: SampleDefaults::default(),
         clean_aperture,
         grid_tile: None,
+        tile_base: tile_base_track(trak, entries),
         composition_shift: 0,
     }))
+}
+
+// ISO/IEC 14496-15 10.4.1: the tbas reference of an hvt1 track names the track with its parameter sets
+fn tile_base_track(trak: &[u8], entries: &[u8]) -> Option<u32> {
+    find_box(entries, b"hvt1")?;
+    be32(find_path(trak, &[b"tref", b"tbas"])?, 0).ok()
 }
 
 // gst's qtdemux leaves an unturned track without an image-orientation tag
@@ -1229,6 +1258,7 @@ fn clap_axis(picture: u32, aperture: (i32, i32), offset: (i32, i32)) -> Option<(
 
 // Dolby Vision streams with no backward-compatible base layer name the codec's config under their own fourccs
 const HEVC_SAMPLE_ENTRIES: [&[u8; 4]; 4] = [b"hvc1", b"hev1", b"dvh1", b"dvhe"];
+const HEVC_TILE_BASE_SAMPLE_ENTRIES: [&[u8; 4]; 2] = [b"hvc2", b"hev2"];
 const AV1_SAMPLE_ENTRIES: [&[u8; 4]; 2] = [b"av01", b"dav1"];
 
 fn find_sample_entry<'a>(entries: &'a [u8], fourccs: &[&[u8; 4]]) -> Option<&'a [u8]> {
@@ -1320,10 +1350,14 @@ fn parse_video_entry(
         let children = avc1.get(78..).ok_or(G2gError::CapsMismatch)?;
         let avcc = find_entry_child(children, b"avcC").ok_or(G2gError::CapsMismatch)?;
         (VideoCodec::H264, parse_avcc(avcc)?.parameter_sets, None)
-    } else if let Some(hvc1) = find_sample_entry(entries, &HEVC_SAMPLE_ENTRIES) {
+    } else if let Some(hvc1) = find_sample_entry(entries, &HEVC_SAMPLE_ENTRIES)
+        .or_else(|| find_sample_entry(entries, &HEVC_TILE_BASE_SAMPLE_ENTRIES))
+    {
         let children = hvc1.get(78..).ok_or(G2gError::CapsMismatch)?;
         let hvcc = find_entry_child(children, b"hvcC").ok_or(G2gError::CapsMismatch)?;
         (VideoCodec::H265, parse_hvcc(hvcc)?.parameter_sets, None)
+    } else if find_box(entries, b"hvt1").is_some() {
+        (VideoCodec::H265Tile, Vec::new(), None)
     } else if let Some(vvc1) = find_vvc_entry(entries) {
         (VideoCodec::H266, vvc_entry_param_sets(vvc1)?, None)
     } else if find_box(entries, b"vp08").is_some() {
@@ -3512,7 +3546,9 @@ fn video_entry_param_sets(stbl: &[u8]) -> Result<Vec<Option<EntryParamSets>>, G2
                     Some(avcc) => Some((VideoCodec::H264, parse_avcc(avcc)?.parameter_sets)),
                     None => None,
                 },
-                kind if HEVC_SAMPLE_ENTRIES.contains(&kind) => {
+                kind if HEVC_SAMPLE_ENTRIES.contains(&kind)
+                    || HEVC_TILE_BASE_SAMPLE_ENTRIES.contains(&kind) =>
+                {
                     match find_entry_child(children, b"hvcC") {
                         Some(hvcc) => Some((VideoCodec::H265, parse_hvcc(hvcc)?.parameter_sets)),
                         None => None,
@@ -3966,13 +4002,19 @@ fn fragment_sample_timings(
 fn is_reframed(codec: VideoCodec) -> bool {
     matches!(
         codec,
-        VideoCodec::H264 | VideoCodec::H265 | VideoCodec::H266 | VideoCodec::Av2
+        VideoCodec::H264
+            | VideoCodec::H265
+            | VideoCodec::H265Tile
+            | VideoCodec::H266
+            | VideoCodec::Av2
     )
 }
 
 fn elementary_video_sample(codec: VideoCodec, stored: Cow<'_, [u8]>) -> Result<Vec<u8>, G2gError> {
     match codec {
-        VideoCodec::H264 | VideoCodec::H265 | VideoCodec::H266 => avcc_to_annexb(&stored),
+        VideoCodec::H264 | VideoCodec::H265 | VideoCodec::H265Tile | VideoCodec::H266 => {
+            avcc_to_annexb(&stored)
+        }
         VideoCodec::Av2 => Ok(crate::av2obu::with_delimiter(&stored)),
         _ => Ok(stored.into_owned()),
     }
@@ -4245,6 +4287,7 @@ mod tests {
             trex_defaults: SampleDefaults::default(),
             clean_aperture: None,
             grid_tile: None,
+            tile_base: None,
             composition_shift: 0,
         };
         let gap_ns = ns(u64::from(SECOND_EDIT_MEDIA)) - ns(first_end);
@@ -4324,6 +4367,7 @@ mod tests {
             trex_defaults: SampleDefaults::default(),
             clean_aperture: None,
             grid_tile: None,
+            tile_base: None,
             composition_shift: 0,
         };
         let ns = |ticks: u32| ticks_to_ns(u64::from(ticks), TIMESCALE);

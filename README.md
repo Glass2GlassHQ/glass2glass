@@ -146,6 +146,12 @@ g2g-launch 'filesrc location=tiled.hevc ! h265parse ! h265tilesplit name=s
   mp4mux name=m ! filesink location=tiles.mp4'
 ```
 
+`qtdemux` rebuilds the picture from such a file. `tile-drop` leaves tiles out of it, and they decode as grey:
+
+```bash
+g2g-launch 'filesrc location=tiles.mp4 ! qtdemux tile-drop=0,3 ! h265parse ! decodebin ! autovideosink'
+```
+
 To stream the tiles over DASH, link the same `mp4mux` to `dashsink` instead. Each track gets its own segments and AdaptationSet, with the tile positions in the MPD, so a player can fetch only the tiles it shows.
 
 ```sh

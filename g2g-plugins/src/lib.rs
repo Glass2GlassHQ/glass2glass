@@ -261,7 +261,11 @@ mod h264dpb;
 ))]
 pub mod h264hardwaredec;
 pub mod h264parse;
+#[cfg(feature = "std")]
+mod h265greytile;
 pub mod h265parse;
+#[cfg(feature = "std")]
+mod h265tilejoin;
 pub mod h265tilesplit;
 pub mod h266parse;
 pub mod identity;
@@ -1165,6 +1169,8 @@ pub mod mp4dump;
 pub mod mp4demuxn;
 #[cfg(feature = "std")]
 pub mod mp4muxn;
+#[cfg(feature = "std")]
+mod mp4tileset;
 // spherical video v2 st3d / sv3d boxes for the MP4 muxer and demuxer
 #[cfg(feature = "std")]
 pub mod mp4src;

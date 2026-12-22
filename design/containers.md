@@ -1668,6 +1668,33 @@ GPAC writes 1, because motion constraints are not checked. GPAC 26.07's
 x.yuv` decodes them to the frames ffmpeg decodes from the source. ffmpeg reads
 neither, as with GPAC's own tiled files.
 
+`Mp4DemuxN` reads a tile set back as one H.265 stream, as GPAC's `tileagg` does,
+and lists no stream for an `hvt1` track. A tile track is tied to its base by its
+`tref/tbas`. An `hvc2` track no tile refers to is skipped. A base sample waits in
+`mp4tileset::TileSets` until every tile track has delivered its samples past the
+same decode time, for ten seconds of media at most, which is `tileagg`'s
+`ttimeout`. A fragment whose `tfhd` has the duration-is-empty flag counts as
+delivered, so a sender can state that a tile is missing. `h265tilejoin` then
+orders the slices by tile and address, whatever track they came from, and keeps
+the base's suffix SEI after them. Extractors (NAL type 49) and aggregators are
+refused.
+
+A tile of the grid with no slice, because `tile-drop` lists it or its track is
+missing, gets a grey intra slice from `h265greytile`. `tileagg` leaves the
+slice out, and ffmpeg then decodes no picture at all when tile 0 is missing and
+damages the tile before the gap otherwise. The grey slice repeats the
+header fields that must match across a picture, order count and reference sets
+included, from a slice that is present, and codes every block without a residual,
+so each sample is half the range. The picture hash SEI is removed with it, since
+it covers the source's samples. `tile-drop` changes apply at a keyframe, because
+a tile added back earlier would predict from grey. A picture with no slice left
+is not emitted. Wavefronts, separate colour planes and a tile that starts with a
+dependent slice segment are refused when a tile is missing. On ten and twelve
+frame kvazaar streams (sizes off the block grid, B pictures, lossless, transform
+depth 2) ffmpeg reports no error with one to three tiles dropped, the kept tiles
+match the source, and GPAC's own tiled file gives the same result
+(`m2867_mp4demux_hevc_tiles`).
+
 ## Channel count negotiation and audioconvert
 
 An audio decoder fixates its output caps even when a demuxer only knows the

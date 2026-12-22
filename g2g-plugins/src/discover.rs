@@ -384,6 +384,7 @@ fn discover_mp4(uri: &str, path: &str, container: String) -> Result<Discovery, D
     let moov = crate::mp4box::find_box(&data, b"moov").expect("read_mp4_top_level_box found moov");
     let streams = tracks
         .into_iter()
+        .filter(|track| track.tile_base.is_none())
         .map(|track| {
             let caps = crate::mp4demuxn::real_caps(&track.kind);
             DiscoveredStream {

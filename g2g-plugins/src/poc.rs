@@ -801,6 +801,7 @@ pub(crate) fn parse_h265_slice_poc_bits(
         slice_type,
         pic_output_flag,
         slice_pic_order_cnt_lsb,
+        ..
     } = read_h265_slice_type_fields(br, &active, sps, is_idr)?;
 
     Some(H265SlicePoc {
@@ -820,6 +821,9 @@ pub(crate) fn parse_h265_slice_poc_bits(
 // slice_reserved_flag through slice_pic_order_cnt_lsb, which every independent slice segment codes
 pub(crate) struct H265SliceTypeFields {
     pub slice_type: u32,
+    // reader position after slice_type
+    #[cfg_attr(not(feature = "std"), allow(dead_code))]
+    pub slice_type_end: usize,
     pub pic_output_flag: bool,
     pub slice_pic_order_cnt_lsb: u32,
 }
@@ -834,6 +838,7 @@ pub(crate) fn read_h265_slice_type_fields(
         br.read_bit()?; // slice_reserved_flag[i]
     }
     let slice_type = br.read_ue()?;
+    let slice_type_end = br.bit_pos();
     let pic_output_flag = !pps.output_flag_present_flag || br.read_bit()? == 1;
     if sps.separate_colour_plane_flag {
         br.read_bits(2)?; // colour_plane_id
@@ -846,6 +851,7 @@ pub(crate) fn read_h265_slice_type_fields(
     };
     Some(H265SliceTypeFields {
         slice_type,
+        slice_type_end,
         pic_output_flag,
         slice_pic_order_cnt_lsb,
     })

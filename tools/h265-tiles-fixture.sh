@@ -18,3 +18,11 @@ ffmpeg -hide_banner -loglevel error -y \
     -c:v libkvazaar \
     -kvazaar-params "preset=ultrafast,gop=0,tiles-width-split=192,tiles-height-split=128,slices=tiles,mv-constraint=frametilemargin,period=5,qp=40" \
     "$fixtures/h265_320x192_tiles_2x2.hevc"
+
+# The same stream split into tile tracks by GPAC's MP4 muxer.
+gpac -i "$fixtures/h265_320x192_tiles_2x2.hevc" tilesplit @ -o "$fixtures/h265_320x192_tiles_2x2_gpac.mp4"
+
+# g2g's output for those tracks with tiles 0 and 3 left out. Compare its decoded
+# tiles 1 and 2 with the source's before replacing the fixture.
+cargo run -p g2g-plugins --bin g2g-launch --features std -- \
+    "filesrc location=$fixtures/h265_320x192_tiles_2x2_gpac.mp4 ! qtdemux tile-drop=0,3 ! filesink location=$fixtures/h265_320x192_tiles_2x2_drop_0_3.hevc"
