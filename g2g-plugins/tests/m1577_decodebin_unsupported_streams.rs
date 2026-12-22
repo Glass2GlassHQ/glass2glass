@@ -126,10 +126,10 @@ fn heif_names_its_image_items() {
 
 #[test]
 fn ts_names_a_stream_type_it_has_no_port_for() {
-    const STREAM_TYPE_VVC: u8 = 0x33;
-    let ts = ts_with_stream(STREAM_TYPE_VVC, &[0; 32]);
-    let codecs = missing_decoders("vvc", "ts", &ts, "videoconvert");
-    assert_eq!(codecs, vec!["vvc".to_string()]);
+    const STREAM_TYPE_CAVS: u8 = 0x42;
+    let ts = ts_with_stream(STREAM_TYPE_CAVS, &[0; 32]);
+    let codecs = missing_decoders("cavs", "ts", &ts, "videoconvert");
+    assert_eq!(codecs, vec!["cavs".to_string()]);
 }
 
 // some broadcasters label LOAS with the ADTS stream type

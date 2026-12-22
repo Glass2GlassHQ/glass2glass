@@ -144,6 +144,7 @@ const MAX_PACKETS_BEFORE_PMT: usize = 8192;
 pub const STREAM_TYPE_H264: u8 = 0x1B;
 /// PMT `stream_type` for H.265 (HEVC) video.
 pub const STREAM_TYPE_H265: u8 = 0x24;
+pub const STREAM_TYPE_H266: u8 = 0x33;
 pub const STREAM_TYPE_JPEG_XS: u8 = 0x32;
 /// PMT `stream_type` for MPEG-4 Part 2 (Visual) video.
 pub const STREAM_TYPE_MPEG4P2: u8 = 0x10;
@@ -581,6 +582,7 @@ fn video_codec(stream_type: u8) -> Option<VideoCodec> {
     match stream_type {
         STREAM_TYPE_H264 => Some(VideoCodec::H264),
         STREAM_TYPE_H265 => Some(VideoCodec::H265),
+        STREAM_TYPE_H266 => Some(VideoCodec::H266),
         STREAM_TYPE_MPEG1_VIDEO | STREAM_TYPE_MPEG2_VIDEO => Some(VideoCodec::Mpeg2),
         _ => None,
     }
@@ -3563,6 +3565,7 @@ pub(crate) fn mux_stream_type_is_video(stream_type: u8) -> bool {
         stream_type,
         STREAM_TYPE_H264
             | STREAM_TYPE_H265
+            | STREAM_TYPE_H266
             | STREAM_TYPE_MPEG4P2
             | STREAM_TYPE_MPEG2_VIDEO
             | STREAM_TYPE_JPEG_XS

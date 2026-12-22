@@ -437,6 +437,7 @@ impl MkvMuxN {
                 codec:
                     c @ (VideoCodec::H264
                     | VideoCodec::H265
+                    | VideoCodec::H266
                     | VideoCodec::Vp8
                     | VideoCodec::Vp9
                     | VideoCodec::Av1
@@ -520,6 +521,7 @@ impl MkvMuxN {
                     // the parameter sets, sequence header or start-code headers ride the keyframe
                     VideoCodec::H264
                     | VideoCodec::H265
+                    | VideoCodec::H266
                     | VideoCodec::Av1
                     | VideoCodec::Av2
                     | VideoCodec::Mpeg2
@@ -796,6 +798,7 @@ fn track_config(init: &TrackInit, subtitle_format: TextFormat) -> MkvTrackConfig
             let refs: Vec<&[u8]> = param_sets.iter().map(|v| v.as_slice()).collect();
             let (mkv_codec, codec_private) = match codec {
                 VideoCodec::H265 => (MkvCodec::H265, hvcc_record(&refs)),
+                VideoCodec::H266 => (MkvCodec::H266, crate::h266parse::vvcc_record(&refs)),
                 VideoCodec::Vp8 => (MkvCodec::Vp8, Vec::new()),
                 VideoCodec::Vp9 => (MkvCodec::Vp9, Vec::new()),
                 VideoCodec::Mjpeg => (MkvCodec::Mjpeg, Vec::new()),
@@ -977,9 +980,14 @@ impl MultiInputElement for MkvMuxN {
         if track_header_written {
             let resized = geometry.is_some_and(|geometry| geometry != self.geometry[input]);
             let header_still_describes_track = match (self.kinds[input], kind) {
-                // h.264 and h.265 samples carry their parameter sets in band
+                // h.264, h.265 and h.266 samples carry their parameter sets in band
                 (Some(PadKind::Video(old)), PadKind::Video(new)) => {
-                    old == new && (!resized || matches!(new, VideoCodec::H264 | VideoCodec::H265))
+                    old == new
+                        && (!resized
+                            || matches!(
+                                new,
+                                VideoCodec::H264 | VideoCodec::H265 | VideoCodec::H266
+                            ))
                 }
                 (Some(PadKind::RawVideo(old)), PadKind::RawVideo(new)) => old == new && !resized,
                 (

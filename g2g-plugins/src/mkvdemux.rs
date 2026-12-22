@@ -83,6 +83,7 @@ fn default_duration_framerate(default_duration_ns: u64) -> Rate {
 pub enum MkvStream {
     H264,
     H265,
+    H266,
     Vp8,
     /// The first VP9 video stream. The default (WebM's video codec).
     #[default]
@@ -364,6 +365,7 @@ impl MkvDemux {
         match stream {
             MkvStream::H264 => container_video_caps(VideoCodec::H264),
             MkvStream::H265 => container_video_caps(VideoCodec::H265),
+            MkvStream::H266 => container_video_caps(VideoCodec::H266),
             MkvStream::Vp8 => container_video_caps(VideoCodec::Vp8),
             MkvStream::Vp9 => container_video_caps(VideoCodec::Vp9),
             MkvStream::Av1 => container_video_caps(VideoCodec::Av1),
@@ -517,6 +519,7 @@ impl MkvDemux {
                 t.codec,
                 MkvCodec::H264
                     | MkvCodec::H265
+                    | MkvCodec::H266
                     | MkvCodec::Vp8
                     | MkvCodec::Vp9
                     | MkvCodec::Av1
@@ -592,6 +595,7 @@ impl MkvDemux {
         let (stream_type, caps) = match track.codec {
             MkvCodec::H264 => (StreamType::Video, video(VideoCodec::H264)),
             MkvCodec::H265 => (StreamType::Video, video(VideoCodec::H265)),
+            MkvCodec::H266 => (StreamType::Video, video(VideoCodec::H266)),
             MkvCodec::Vp8 => (StreamType::Video, video(VideoCodec::Vp8)),
             MkvCodec::Vp9 => (StreamType::Video, video(VideoCodec::Vp9)),
             MkvCodec::Av1 => (StreamType::Video, video(VideoCodec::Av1)),
@@ -975,7 +979,7 @@ static MKVDEMUX_PROPS: &[PropertySpec] = &[
     PropertySpec::new(
         "stream",
         PropKind::Str,
-        "elementary stream to emit: h264 | h265 | vp8 | vp9 | av1 | av2 | mjpeg | theora | prores-proxy | prores-lt | prores-standard | prores-hq | prores-4444 | prores-4444xq | aac | opus | ac3 | flac | vorbis | mp2 | mp3 | vobsub | dvbsub | pgs | a raw PCM format (U8 | S16LE | S24LE | S32LE | F32LE) | uncompressed video by layout (raw-i420 | raw-yuy2 | raw-uyvy | raw-v210) | video-riff-<fourcc> | video-mov-<fourcc> | audio-riff-0x<tag> (a codec known only by its tag, with ffmpeg-long-tail)",
+        "elementary stream to emit: h264 | h265 | h266 | vp8 | vp9 | av1 | av2 | mjpeg | theora | prores-proxy | prores-lt | prores-standard | prores-hq | prores-4444 | prores-4444xq | aac | opus | ac3 | flac | vorbis | mp2 | mp3 | vobsub | dvbsub | pgs | a raw PCM format (U8 | S16LE | S24LE | S32LE | F32LE) | uncompressed video by layout (raw-i420 | raw-yuy2 | raw-uyvy | raw-v210) | video-riff-<fourcc> | video-mov-<fourcc> | audio-riff-0x<tag> (a codec known only by its tag, with ffmpeg-long-tail)",
     ),
     PropertySpec::new(
         "track-number",
@@ -990,6 +994,7 @@ fn codec_to_stream(codec: MkvCodec) -> Option<MkvStream> {
     match codec {
         MkvCodec::H264 => Some(MkvStream::H264),
         MkvCodec::H265 => Some(MkvStream::H265),
+        MkvCodec::H266 => Some(MkvStream::H266),
         MkvCodec::Vp8 => Some(MkvStream::Vp8),
         MkvCodec::Vp9 => Some(MkvStream::Vp9),
         MkvCodec::Av1 => Some(MkvStream::Av1),
@@ -1035,7 +1040,7 @@ fn deframe_block(demux: &MatroskaDemuxer, f: crate::matroska::MkvFrame) -> Optio
             let text = alloc::string::String::from_utf8_lossy(&f.data);
             crate::subparse::deframe_subtitle_block(&text, format).into_bytes()
         }
-        MkvCodec::H264 | MkvCodec::H265 => {
+        MkvCodec::H264 | MkvCodec::H265 | MkvCodec::H266 => {
             let private = demux.codec_private(f.track);
             video_block_to_annexb(f.codec, f.keyframe, private, f.data)
         }
@@ -1085,7 +1090,7 @@ fn video_block_to_annexb(
     data: Vec<u8>,
 ) -> Vec<u8> {
     use crate::annexb::{
-        length_prefixed_to_annexb, parse_avcc, parse_hvcc, prepend_param_sets,
+        length_prefixed_to_annexb, parse_avcc, parse_hvcc, parse_vvcc, prepend_param_sets,
         starts_with_param_set,
     };
     let Some(private) = private else {
@@ -1094,6 +1099,7 @@ fn video_block_to_annexb(
     let (vcodec, record) = match codec {
         MkvCodec::H264 => (VideoCodec::H264, parse_avcc(private)),
         MkvCodec::H265 => (VideoCodec::H265, parse_hvcc(private)),
+        MkvCodec::H266 => (VideoCodec::H266, parse_vvcc(private)),
         _ => return data,
     };
     let Ok(record) = record else {
@@ -1508,6 +1514,7 @@ fn mkv_stream_from_str(s: &str) -> Option<MkvStream> {
     match s {
         "h264" => Some(MkvStream::H264),
         "h265" => Some(MkvStream::H265),
+        "h266" => Some(MkvStream::H266),
         "vp8" => Some(MkvStream::Vp8),
         "vp9" => Some(MkvStream::Vp9),
         "av1" => Some(MkvStream::Av1),
@@ -1547,6 +1554,7 @@ pub fn mkv_stream_str(stream: MkvStream) -> alloc::string::String {
     let name = match stream {
         MkvStream::H264 => "h264",
         MkvStream::H265 => "h265",
+        MkvStream::H266 => "h266",
         MkvStream::Vp8 => "vp8",
         MkvStream::Vp9 => "vp9",
         MkvStream::Av1 => "av1",
@@ -1590,9 +1598,10 @@ const ACM_STREAM_NAMES: [(&str, AudioFormat); 3] = [
 ];
 
 // the streams a name selects without a sample format, layout or tag
-const CODEC_STREAMS: [MkvStream; 21] = [
+const CODEC_STREAMS: [MkvStream; 22] = [
     MkvStream::H264,
     MkvStream::H265,
+    MkvStream::H266,
     MkvStream::Vp8,
     MkvStream::Vp9,
     MkvStream::Av1,

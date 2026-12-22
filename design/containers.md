@@ -1504,6 +1504,17 @@ parameter sets, as ffmpeg's `vvc1` does. `qtdemux` and the fragmented MP4
 readers take `vvc1` and `vvi1` entries and put the record's parameter sets in
 front of a first unit that carries none.
 
+### H.266 in MPEG-TS and Matroska
+
+`mpegtsmux` writes VVC as stream_type 0x33 with each access unit in one PES,
+and `tsdemux stream=h266` reads it back. The muxer writes no access unit
+delimiter of its own, so a stream without them stays without them.
+`matroskamux` writes `V_MPEGI/ISO/VVC`, the codec ID ffmpeg reads and writes,
+with the `vvcC` record as `CodecPrivate` and length-prefixed blocks, and
+`matroskademux` turns the blocks back into Annex-B and, for a track with a
+default duration, derives decode times from the SPS reorder depth as it does
+for H.264 and H.265.
+
 ### AV2 in Matroska
 
 No Matroska mapping for AV2 is published. `matroskamux` writes `V_AV2`, the codec ID

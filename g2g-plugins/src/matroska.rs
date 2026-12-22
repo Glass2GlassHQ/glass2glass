@@ -169,6 +169,7 @@ const DEFAULT_TIMESTAMP_SCALE: u64 = 1_000_000;
 pub enum MkvCodec {
     H264,
     H265,
+    H266,
     Vp8,
     Vp9,
     Av1,
@@ -249,6 +250,8 @@ impl MkvCodec {
             MkvCodec::H264
         } else if id == b"V_MPEGH/ISO/HEVC" {
             MkvCodec::H265
+        } else if id == b"V_MPEGI/ISO/VVC" {
+            MkvCodec::H266
         } else if id == b"V_VP8" {
             MkvCodec::Vp8
         } else if id == b"V_VP9" {
@@ -302,6 +305,7 @@ impl MkvCodec {
         Some(match self {
             MkvCodec::H264 => b"V_MPEG4/ISO/AVC",
             MkvCodec::H265 => b"V_MPEGH/ISO/HEVC",
+            MkvCodec::H266 => b"V_MPEGI/ISO/VVC",
             MkvCodec::Vp8 => b"V_VP8",
             MkvCodec::Vp9 => b"V_VP9",
             MkvCodec::Av1 => b"V_AV1",
@@ -2548,11 +2552,13 @@ fn reorder_depth(codec: MkvCodec, codec_private: &[u8]) -> Option<usize> {
     let record = match codec {
         MkvCodec::H264 => crate::annexb::parse_avcc(codec_private).ok()?,
         MkvCodec::H265 => crate::annexb::parse_hvcc(codec_private).ok()?,
+        MkvCodec::H266 => crate::annexb::parse_vvcc(codec_private).ok()?,
         _ => return None,
     };
     let nals: Vec<&[u8]> = record.parameter_sets.iter().map(Vec::as_slice).collect();
     let declared = match codec {
         MkvCodec::H264 => crate::h264parse::H264Codec::sps_info(&nals)?.declared_reorder_frames,
+        MkvCodec::H266 => crate::h266parse::H266Codec::sps_info(&nals)?.declared_reorder_frames,
         _ => crate::h265parse::H265Codec::sps_info(&nals)?.declared_reorder_frames,
     };
     let depth = match (declared, codec) {

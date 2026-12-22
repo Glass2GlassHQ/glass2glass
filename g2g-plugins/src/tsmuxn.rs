@@ -8,7 +8,7 @@
 //! the inverse of [`crate::tsdemux::TsDemux`].
 //!
 //! A [`MultiInputElement`]: each input pad accepts one elementary stream
-//! (`Caps::CompressedVideo{H264|H265|Av1|JpegXs|Mpeg2|Mpeg4Part2}`,
+//! (`Caps::CompressedVideo{H264|H265|H266|Av1|JpegXs|Mpeg2|Mpeg4Part2}`,
 //! `Caps::Audio{Aac|Opus|Mp2|Mp3|Ac3}`, `Caps::Klv`,
 //! `Caps::St2038`, `Caps::Id3`, or the `Caps::SubPicture{DvbSub}` subtitle pad), and the access
 //! units are interleaved into one multiplex by decode time (the DTS when the
@@ -65,9 +65,9 @@ use crate::mpegts::{
     mux_stream_type_is_video, TsMuxer, DEFAULT_ORIGINAL_NETWORK_ID, DEFAULT_PCR_INTERVAL_90KHZ,
     DEFAULT_TABLE_INTERVAL_90KHZ, DEFAULT_TRANSPORT_STREAM_ID, MAX_TABLES_VERSION, MUX_ES_PID,
     MUX_PID_RANGE, MUX_PMT_PID, PES_CLOCK_HZ, STREAM_TYPE_AAC, STREAM_TYPE_AC3, STREAM_TYPE_H264,
-    STREAM_TYPE_H265, STREAM_TYPE_JPEG_XS, STREAM_TYPE_METADATA_PES, STREAM_TYPE_MPEG1_AUDIO,
-    STREAM_TYPE_MPEG2_VIDEO, STREAM_TYPE_MPEG4P2, STREAM_TYPE_PRIVATE_PES, TAG_KEY_SERVICE_NAME,
-    TAG_KEY_SERVICE_PROVIDER,
+    STREAM_TYPE_H265, STREAM_TYPE_H266, STREAM_TYPE_JPEG_XS, STREAM_TYPE_METADATA_PES,
+    STREAM_TYPE_MPEG1_AUDIO, STREAM_TYPE_MPEG2_VIDEO, STREAM_TYPE_MPEG4P2, STREAM_TYPE_PRIVATE_PES,
+    TAG_KEY_SERVICE_NAME, TAG_KEY_SERVICE_PROVIDER,
 };
 use crate::mux::{audio_track_params, push_muxed_bytes, refused_input};
 use crate::opusparse::{is_opus_config, parse_opus_head, OPUS_RATE_HZ};
@@ -493,6 +493,10 @@ fn stream_type_for(caps: &Caps, klv_sync: bool) -> Option<u8> {
             codec: VideoCodec::H265,
             ..
         } => Some(STREAM_TYPE_H265),
+        Caps::CompressedVideo {
+            codec: VideoCodec::H266,
+            ..
+        } => Some(STREAM_TYPE_H266),
         // AV1 has no stream_type of its own: it rides a private PES told apart by
         // the AV1 registration descriptor the muxer writes for it (M1049).
         Caps::CompressedVideo {

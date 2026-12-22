@@ -505,7 +505,6 @@ pub(crate) fn parse_hvcc(hvcc: &[u8]) -> Result<DecoderConfigRecord, G2gError> {
 }
 
 // ISO/IEC 14496-15 11.2.4.2: every NAL of every array of a vvcC, in array order
-#[cfg(feature = "std")]
 pub(crate) fn parse_vvcc(vvcc: &[u8]) -> Result<DecoderConfigRecord, G2gError> {
     let byte = |at: usize| vvcc.get(at).copied().ok_or(G2gError::CapsMismatch);
     let first = byte(0)?;

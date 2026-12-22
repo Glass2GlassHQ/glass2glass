@@ -46,13 +46,14 @@ use crate::demuxseek::{DemuxSeek, TailRead};
 use crate::mpegts::{
     latest_pts_90khz, ticks_90khz_to_ns, unwrap_metadata_au_cells, EitSlot, EsUnit, TsDemuxer,
     TsPacketSplitter, STREAM_TYPE_AAC, STREAM_TYPE_AAC_LATM, STREAM_TYPE_AC3, STREAM_TYPE_H264,
-    STREAM_TYPE_H265, STREAM_TYPE_JPEG_XS, STREAM_TYPE_METADATA_PES, STREAM_TYPE_MPEG1_AUDIO,
-    STREAM_TYPE_MPEG1_VIDEO, STREAM_TYPE_MPEG2_AUDIO, STREAM_TYPE_MPEG2_VIDEO, STREAM_TYPE_MPEG4P2,
-    STREAM_TYPE_MPEGH_MHAS, STREAM_TYPE_PRIVATE_PES, STREAM_TYPE_SCTE35, TAG_KEY_EVENT_DURATION,
-    TAG_KEY_EVENT_NAME, TAG_KEY_EVENT_START, TAG_KEY_EVENT_TEXT, TAG_KEY_NEXT_EVENT_DURATION,
-    TAG_KEY_NEXT_EVENT_NAME, TAG_KEY_NEXT_EVENT_START, TAG_KEY_NEXT_EVENT_TEXT,
-    TAG_KEY_SCHEDULE_EVENT_DURATION, TAG_KEY_SCHEDULE_EVENT_ID, TAG_KEY_SCHEDULE_EVENT_NAME,
-    TAG_KEY_SCHEDULE_EVENT_START, TAG_KEY_SCHEDULE_EVENT_TEXT, TAG_KEY_SERVICE_PROVIDER,
+    STREAM_TYPE_H265, STREAM_TYPE_H266, STREAM_TYPE_JPEG_XS, STREAM_TYPE_METADATA_PES,
+    STREAM_TYPE_MPEG1_AUDIO, STREAM_TYPE_MPEG1_VIDEO, STREAM_TYPE_MPEG2_AUDIO,
+    STREAM_TYPE_MPEG2_VIDEO, STREAM_TYPE_MPEG4P2, STREAM_TYPE_MPEGH_MHAS, STREAM_TYPE_PRIVATE_PES,
+    STREAM_TYPE_SCTE35, TAG_KEY_EVENT_DURATION, TAG_KEY_EVENT_NAME, TAG_KEY_EVENT_START,
+    TAG_KEY_EVENT_TEXT, TAG_KEY_NEXT_EVENT_DURATION, TAG_KEY_NEXT_EVENT_NAME,
+    TAG_KEY_NEXT_EVENT_START, TAG_KEY_NEXT_EVENT_TEXT, TAG_KEY_SCHEDULE_EVENT_DURATION,
+    TAG_KEY_SCHEDULE_EVENT_ID, TAG_KEY_SCHEDULE_EVENT_NAME, TAG_KEY_SCHEDULE_EVENT_START,
+    TAG_KEY_SCHEDULE_EVENT_TEXT, TAG_KEY_SERVICE_PROVIDER,
 };
 use crate::oneport::OnePortElement;
 use crate::typefind::{elementary_video_caps, sized_by_sps};
@@ -310,6 +311,7 @@ pub enum TsStream {
     H264,
     /// The first H.265 (HEVC) video elementary stream.
     H265,
+    H266,
     /// The first MPEG-4 Part 2 (Visual) video elementary stream.
     Mpeg4Part2,
     /// The first AV1 video elementary stream: a private PES (0x06)
@@ -449,6 +451,7 @@ fn output_caps(stream: TsStream) -> Caps {
     match stream {
         TsStream::H264 => elementary_video_caps(VideoCodec::H264),
         TsStream::H265 => elementary_video_caps(VideoCodec::H265),
+        TsStream::H266 => elementary_video_caps(VideoCodec::H266),
         TsStream::Mpeg4Part2 => elementary_video_caps(VideoCodec::Mpeg4Part2),
         TsStream::Av1 => elementary_video_caps(VideoCodec::Av1),
         TsStream::Mpeg2 => elementary_video_caps(VideoCodec::Mpeg2),
@@ -486,6 +489,7 @@ fn selected_stream_type(stream: TsStream) -> u8 {
     match stream {
         TsStream::H264 => STREAM_TYPE_H264,
         TsStream::H265 => STREAM_TYPE_H265,
+        TsStream::H266 => STREAM_TYPE_H266,
         TsStream::Mpeg4Part2 => STREAM_TYPE_MPEG4P2,
         TsStream::Av1 => STREAM_TYPE_PRIVATE_PES,
         TsStream::Mpeg2 => STREAM_TYPE_MPEG2_VIDEO,
@@ -556,6 +560,7 @@ fn es_to_stream(es: &crate::mpegts::ElementaryStream) -> Option<Stream> {
     let (stream_type, caps) = match es.stream_type {
         STREAM_TYPE_H264 => (StreamType::Video, video(VideoCodec::H264)),
         STREAM_TYPE_H265 => (StreamType::Video, video(VideoCodec::H265)),
+        STREAM_TYPE_H266 => (StreamType::Video, video(VideoCodec::H266)),
         STREAM_TYPE_MPEG4P2 => (StreamType::Video, video(VideoCodec::Mpeg4Part2)),
         STREAM_TYPE_MPEG1_VIDEO | STREAM_TYPE_MPEG2_VIDEO => {
             (StreamType::Video, video(VideoCodec::Mpeg2))
@@ -598,6 +603,7 @@ fn is_keyframe(stream: TsStream, au: &[u8]) -> bool {
     match stream {
         TsStream::H264 => crate::annexb::au_is_keyframe(VideoCodec::H264, au),
         TsStream::H265 => crate::annexb::au_is_keyframe(VideoCodec::H265, au),
+        TsStream::H266 => crate::annexb::au_is_keyframe(VideoCodec::H266, au),
         TsStream::Mpeg4Part2 => crate::annexb::au_is_keyframe(VideoCodec::Mpeg4Part2, au),
         TsStream::Mpeg2 => crate::annexb::au_is_keyframe(VideoCodec::Mpeg2, au),
         // AV1 is OBU-framed, not Annex-B: its resume points read from the
@@ -637,7 +643,7 @@ static ONE_PORT_PROPS: &[PropertySpec] = &[
     PropertySpec::new(
         "stream",
         PropKind::Str,
-        "elementary stream to emit: h264 | h265 | av1 | mpeg2 | mpeg4part2 | aac | mp2 (or mp3) | opus | ac3 | klv | dvbsub | teletext | st2038 | jpegxs | id3 | mpegh",
+        "elementary stream to emit: h264 | h265 | h266 | av1 | mpeg2 | mpeg4part2 | aac | mp2 (or mp3) | opus | ac3 | klv | dvbsub | teletext | st2038 | jpegxs | id3 | mpegh",
     ),
     PROGRAM_NUMBER_PROP,
     PropertySpec::new(
@@ -672,6 +678,7 @@ fn ts_stream_from_str(s: &str) -> Option<TsStream> {
     match s {
         "h264" => Some(TsStream::H264),
         "h265" => Some(TsStream::H265),
+        "h266" => Some(TsStream::H266),
         "mpeg4part2" => Some(TsStream::Mpeg4Part2),
         "av1" => Some(TsStream::Av1),
         "mpeg2" => Some(TsStream::Mpeg2),
@@ -692,9 +699,10 @@ fn ts_stream_from_str(s: &str) -> Option<TsStream> {
 }
 
 #[cfg(feature = "std")]
-const TS_STREAMS: [TsStream; 16] = [
+const TS_STREAMS: [TsStream; 17] = [
     TsStream::H264,
     TsStream::H265,
+    TsStream::H266,
     TsStream::Mpeg4Part2,
     TsStream::Av1,
     TsStream::Mpeg2,
@@ -734,6 +742,7 @@ pub(crate) fn ts_stream_to_str(stream: TsStream) -> &'static str {
     match stream {
         TsStream::H264 => "h264",
         TsStream::H265 => "h265",
+        TsStream::H266 => "h266",
         TsStream::Mpeg4Part2 => "mpeg4part2",
         TsStream::Av1 => "av1",
         TsStream::Mpeg2 => "mpeg2",
@@ -758,6 +767,7 @@ pub(crate) fn es_to_ts_stream(es: &crate::mpegts::ElementaryStream) -> Option<Ts
     match es.stream_type {
         STREAM_TYPE_H264 => Some(TsStream::H264),
         STREAM_TYPE_H265 => Some(TsStream::H265),
+        STREAM_TYPE_H266 => Some(TsStream::H266),
         STREAM_TYPE_MPEG4P2 => Some(TsStream::Mpeg4Part2),
         STREAM_TYPE_MPEG1_VIDEO | STREAM_TYPE_MPEG2_VIDEO => Some(TsStream::Mpeg2),
         STREAM_TYPE_AAC | STREAM_TYPE_AAC_LATM => Some(TsStream::Aac),
@@ -812,7 +822,12 @@ pub fn forwardable_streams(demux: &mut TsDemuxer) -> Vec<TsStreamInfo> {
 fn stream_info(stream: TsStream, pid: u16, units: &[EsUnit]) -> TsStreamInfo {
     let video = matches!(
         stream,
-        TsStream::H264 | TsStream::H265 | TsStream::Mpeg2 | TsStream::Mpeg4Part2 | TsStream::Av1
+        TsStream::H264
+            | TsStream::H265
+            | TsStream::H266
+            | TsStream::Mpeg2
+            | TsStream::Mpeg4Part2
+            | TsStream::Av1
     );
     let placeholder = output_caps(stream);
     let caps = units
@@ -857,8 +872,7 @@ pub fn probe_streams(demux: &mut TsDemuxer) -> TsProbedStreams {
 }
 
 // ISO/IEC 13818-1 audio and video stream types no `TsStream` carries
-const UNSUPPORTED_STREAM_TYPES: [(u8, &str); 3] =
-    [(0x21, "jpeg2000"), (0x33, "vvc"), (0x42, "cavs")];
+const UNSUPPORTED_STREAM_TYPES: [(u8, &str); 2] = [(0x21, "jpeg2000"), (0x42, "cavs")];
 const DTS_CORE_SYNC: [u8; 4] = [0x7F, 0xFE, 0x80, 0x01];
 
 fn unsupported_codec(
@@ -883,6 +897,7 @@ impl PadTemplates for TsDemux {
         let source = CapsSet::from_alternatives(Vec::from([
             output_caps(TsStream::H264),
             output_caps(TsStream::H265),
+            output_caps(TsStream::H266),
             output_caps(TsStream::Av1),
             output_caps(TsStream::Mpeg2),
             output_caps(TsStream::Aac),
@@ -1395,6 +1410,7 @@ impl TsDemuxN {
                     stream,
                     TsStream::H264
                         | TsStream::H265
+                        | TsStream::H266
                         | TsStream::Mpeg4Part2
                         | TsStream::Av1
                         | TsStream::Mpeg2
@@ -1625,6 +1641,7 @@ fn resolve_ts_stream_id(demux: &TsDemuxer, id: &str) -> Option<(u16, TsStream)> 
     let stream = match es.stream_type {
         STREAM_TYPE_H264 => TsStream::H264,
         STREAM_TYPE_H265 => TsStream::H265,
+        STREAM_TYPE_H266 => TsStream::H266,
         STREAM_TYPE_MPEG4P2 => TsStream::Mpeg4Part2,
         STREAM_TYPE_MPEG1_VIDEO | STREAM_TYPE_MPEG2_VIDEO => TsStream::Mpeg2,
         STREAM_TYPE_PRIVATE_PES if es.av1 => TsStream::Av1,
