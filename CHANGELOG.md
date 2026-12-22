@@ -6,6 +6,34 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M2939: `#audio-lang`, `#subtitle-lang` and `dashsrc audio-lang` match two and three letter language codes.
+- M2932: `qtdemux` and `fmp4demux` decrypt an encrypted H.265 tile set.
+- M2931: `dashsrc tile-mode` chooses which tiles of an H.265 tile set get the bandwidth first, with the values of GPAC's `dashin`.
+- M2930: `mpegtsmux` and `flvmux` write decode times for the opening frames of a raw B-frame stream and move every stream later by the same delay.
+- M2929: `h264parse` gives decode times to field coded streams and to streams whose SPS declares no reorder depth.
+- M2928: an MP4 audio track with a leading empty edit starts at the edit's own sample, not at the start of the audio frame it falls in.
+- M2926: `mp4mux key-server-aws-credentials` reads an AWS profile or the EC2 instance role.
+- M2925: `mp4mux key-usage-rules` filters on frame rate and HDR, with several filters per rule.
+- M2924: `g2g-discover --mpd` describes SAMPLE-AES fMP4 playlists and writes trick mode sets.
+- M2923: `dashsrc` requests ClearKey licenses for the key ids each segment names under in-band key rotation.
+- M2921: `dashsink` sends the ATSC 3.0 system time table, and channel numbers, global service id and category in the service list.
+- M2920: `routesrc unicast-repair-hosts` fetches bytes lost from a DVB-MABR session over HTTP, and `dashsink mabr-repair-urls` names the servers.
+- M2919: `routesrc mabr-service-id` picks one of the services in a DVB-MABR gateway configuration.
+- M2918: `dashsink mabr-service-id` sets the service identifier of a DVB-MABR session.
+- M2917: `routesrc video-representation` and `audio-representation` choose what each pad plays, and a changed init segment is followed mid-session.
+- M2916: `Mp4Src` and `fmp4demux` read files whose first fragment is audio.
+- M2915: `decodebin ! appsink channel=NAME` receives the stream.
+- M2914: `uridecodebin name=d d.video_0 d.audio_0` reaches separate DASH and HLS audio.
+- M2913: `playbin` and `dashsrc audio-lang` pick the audio AdaptationSet by language.
+- M2912: `playbin` plays separate HLS audio in time with the video, and plays the separate audio of an fMP4 playlist, edit lists included.
+- M2911: `dashsrc content-type=audio ! decodebin` decodes the audio AdaptationSet.
+- M2909: `dashsink target-latency` writes the DASH-IF low-latency `ServiceDescription`, `ProducerReferenceTime` and `Resync`.
+- M2908: `dashsink low-latency` takes MPEG-TS and text tracks.
+- M2907: `dashsink low-latency` starts a new Period at a late video keyframe and at splice points.
+- M2906: Video encoders start a keyframe at each SCTE-35 splice time.
+- M2905: `dashsink scte-35=inband` writes `emsg` boxes into MPEG-TS segments, and `dashsrc` reads them.
+- M2904: `dashsink` takes a `time_signal` event's duration from its segmentation descriptors.
+- M2903: `dashsrc` sends the SCTE-35 events of an MPD `EventStream` or `emsg` boxes on as `PipelinePacket::SpliceInfo`.
 - M2902: `playbin` plays an MPD's separate audio, `dashsrc content-type` picks an AdaptationSet, and `decodebin` after `dashsrc` reads MPEG-TS segments.
 - M2901: `d.audio_0` of a `tsdemux` or `flvdemux` behind a network source carries that stream, whatever its codec, when its consumer takes any caps.
 - M2899: `decodebin` after `dashsrc`, `uridecodebin` and `playbin` play an MPD's tile set, and `fmp4demux` joins one.
