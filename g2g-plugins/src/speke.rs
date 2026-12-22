@@ -14,7 +14,8 @@ use sha1::{Digest, Sha1};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
-use crate::awssigv4::{AmzTime, Credentials, SigningScope};
+use crate::awscredentials::{CredentialProvider, CredentialSource};
+use crate::awssigv4::{AmzTime, SigningScope};
 use crate::cenc::{parse_pssh_boxes, KeyWithId};
 use crate::cpixkeys::{DeliveryKey, DocumentKeys};
 use crate::httperror::http_err;
@@ -52,6 +53,7 @@ pub(crate) struct KeyServerSettings {
     pub(crate) pem_path: String,
     // signs each request with SigV4 for API Gateway in this region, empty for none
     pub(crate) aws_region: String,
+    pub(crate) aws_credentials: CredentialSource,
     pub(crate) period_origin: PeriodOrigin,
 }
 
@@ -459,7 +461,7 @@ struct KeyRequest {
     // the CPIX commonEncryptionScheme, cenc or cbcs
     scheme: &'static str,
     delivery_key: Option<Arc<DeliveryKey>>,
-    aws_credentials: Option<Credentials>,
+    aws_credentials: Option<CredentialProvider>,
 }
 
 // SPEKE v2: a KID stays the same for any given content ID and key period
@@ -698,9 +700,9 @@ async fn fetch_keys(request: KeyRequest, period: Option<u64>) -> Result<Vec<Fetc
         .client
         .post(request.url.clone())
         .headers(request.server.headers.clone());
-    if let Some(credentials) = &request.aws_credentials {
+    if let Some(provider) = &request.aws_credentials {
         let signing = SigningScope {
-            credentials,
+            credentials: &provider.credentials().await?,
             region: &request.server.aws_region,
             service: "execute-api",
             time: &AmzTime::now(),
@@ -768,6 +770,9 @@ impl KeyFetcher {
             Some(Arc::new(key))
         };
         let aws_credentials = if server.aws_region.is_empty() {
+            if server.aws_credentials != CredentialSource::default() {
+                return Err("key-server-aws-credentials needs key-server-aws-region");
+            }
             None
         } else {
             let has_authorization =
@@ -775,11 +780,7 @@ impl KeyFetcher {
             if has_authorization {
                 return Err("key-server-aws-region writes the Authorization header, which key-server-url or key-server-headers also sets");
             }
-            Some(
-                Credentials::from_environment().ok_or(
-                    "key-server-aws-region needs AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY",
-                )?,
-            )
+            Some(server.aws_credentials.provider()?)
         };
         let client = reqwest::Client::builder()
             .timeout(KEY_REQUEST_TIMEOUT)

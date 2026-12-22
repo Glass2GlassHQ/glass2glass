@@ -1988,6 +1988,9 @@ pub mod mp4demux;
 // and (behind `hls` / `mp4-cenc`) sample decryption for the fMP4 demux paths.
 #[cfg(feature = "std")]
 pub mod cenc;
+// AWS credentials from a shared profile or an EC2 instance role.
+#[cfg(feature = "speke")]
+mod awscredentials;
 // SPEKE v2 key server client for `mp4mux` content keys.
 #[cfg(feature = "speke")]
 mod speke;

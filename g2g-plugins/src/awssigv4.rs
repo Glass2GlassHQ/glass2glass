@@ -205,29 +205,39 @@ impl SigningScope<'_> {
 mod tests {
     use super::*;
 
-    // botocore's SigV4Auth signs the same request to this
+    // botocore's SigV4Auth signs the same requests to these
     #[test]
-    fn a_signed_post_covers_an_encoded_path_a_port_and_a_query() {
-        const BOTOCORE_SIGNATURE: &str =
-            "f028517791e698ab8b879e2f78f64119373291efa16ff969c30fd4584e54593e";
-        let credentials = Credentials {
-            access_key: "AKIDEXAMPLE".into(),
-            secret_key: "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY".into(),
-            session_token: None,
-        };
-        let signing = SigningScope {
-            credentials: &credentials,
-            region: "us-east-1",
-            service: "execute-api",
-            time: &AmzTime::from_unix_seconds(1_440_938_160),
-        };
+    fn a_signed_post_covers_an_encoded_path_a_port_a_query_and_a_session_token() {
+        let signatures = [
+            (
+                None,
+                "f028517791e698ab8b879e2f78f64119373291efa16ff969c30fd4584e54593e",
+            ),
+            (
+                Some("IQoJb3JpZ2lu/token+example=="),
+                "b2bb5182068d0720f639d6fc6e7990b86ff839abd532e0ad42946dad4f6193ff",
+            ),
+        ];
         let url = "https://key-server.example.com:8443/stage/copy%20protection?z=1&a=b%20c";
         let url = reqwest::Url::parse(url).unwrap();
-        let headers = signing.request_headers("POST", &url, b"<cpix/>");
-        let (_, authorization) = headers
-            .iter()
-            .find(|(name, _)| *name == "authorization")
-            .unwrap();
-        assert!(authorization.ends_with(&format!("Signature={BOTOCORE_SIGNATURE}")));
+        for (session_token, botocore_signature) in signatures {
+            let credentials = Credentials {
+                access_key: "AKIDEXAMPLE".into(),
+                secret_key: "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY".into(),
+                session_token: session_token.map(String::from),
+            };
+            let signing = SigningScope {
+                credentials: &credentials,
+                region: "us-east-1",
+                service: "execute-api",
+                time: &AmzTime::from_unix_seconds(1_440_938_160),
+            };
+            let headers = signing.request_headers("POST", &url, b"<cpix/>");
+            let (_, authorization) = headers
+                .iter()
+                .find(|(name, _)| *name == "authorization")
+                .unwrap();
+            assert!(authorization.ends_with(&format!("Signature={botocore_signature}")));
+        }
     }
 }

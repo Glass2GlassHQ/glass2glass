@@ -65,6 +65,8 @@ use crate::aacparse::{is_leading_aac_config, muxer_access_unit};
 use crate::annexb::prepend_param_sets;
 use crate::annexb::{h265_nal_type, split_annexb, BitReader};
 use crate::av2container::DecoderConfig;
+#[cfg(feature = "speke")]
+use crate::awscredentials::CredentialSource;
 use crate::cea::{build_cdp, parse_cc_data, CcTriple};
 #[cfg(feature = "mp4-cenc")]
 use crate::cenc::{
@@ -2414,8 +2416,15 @@ macro_rules! mp4mux_props {
             PropertySpec::new(
                 "key-server-aws-region",
                 PropKind::Str,
-                "key server: AWS region of an API Gateway key server that authenticates by SigV4, signed with AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY and AWS_SESSION_TOKEN",
+                "key server: AWS region of an API Gateway key server that authenticates by SigV4, signed with the credentials key-server-aws-credentials names",
             ),
+            #[cfg(feature = "speke")]
+            PropertySpec::new(
+                "key-server-aws-credentials",
+                PropKind::Str,
+                "key server: where the SigV4 credentials come from, environment (AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY and AWS_SESSION_TOKEN), profile or profile:NAME (access keys in the shared credentials and config files), or instance-role (the EC2 instance metadata service)",
+            )
+            .with_default("environment"),
             #[cfg(feature = "speke")]
             PropertySpec::new(
                 "crypto-period-origin",
@@ -2785,6 +2794,13 @@ impl MultiInputElement for Mp4MuxN {
                 Ok(())
             }
             #[cfg(feature = "speke")]
+            "key-server-aws-credentials" => {
+                self.encryption_settings.key_server.aws_credentials =
+                    CredentialSource::parse(value.as_str().ok_or(PropError::Type)?)
+                        .ok_or(PropError::Value)?;
+                Ok(())
+            }
+            #[cfg(feature = "speke")]
             "crypto-period-origin" => {
                 self.encryption_settings.key_server.period_origin =
                     PeriodOrigin::parse(value.as_str().ok_or(PropError::Type)?)
@@ -2874,6 +2890,10 @@ impl MultiInputElement for Mp4MuxN {
             #[cfg(feature = "speke")]
             "key-server-aws-region" => Some(PropValue::Str(
                 self.encryption_settings.key_server.aws_region.clone(),
+            )),
+            #[cfg(feature = "speke")]
+            "key-server-aws-credentials" => Some(PropValue::Str(
+                self.encryption_settings.key_server.aws_credentials.text(),
             )),
             #[cfg(feature = "speke")]
             "crypto-period-origin" => Some(PropValue::Str(

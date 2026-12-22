@@ -13,8 +13,9 @@ use g2g_core::metrics::monotonic_ns;
 use g2g_core::{g2g_debug, g2g_warn};
 
 use crate::fetch::{get_bytes, get_text, net_err, MAX_MANIFEST_BYTES};
-use crate::mpd::{parse_xs_datetime, Mpd, UtcTiming};
+use crate::mpd::{Mpd, UtcTiming};
 use crate::xmlutil::days_from_civil;
+use crate::xmlutil::parse_xs_datetime;
 
 // gst dashdemux's SLOW_CLOCK_UPDATE_INTERVAL and FAST_CLOCK_UPDATE_INTERVAL
 const POLL_AFTER_SUCCESS_NS: u64 = 30 * 60 * 1_000_000_000;

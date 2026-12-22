@@ -825,7 +825,8 @@ sample-aes = ["dep:aes", "dep:cbc"]
 mp4-cenc = ["std", "dep:aes", "dep:cbc", "dep:ctr", "dep:getrandom"]
 # SPEKE v2 key server client for `mp4mux`: content keys and DRM pssh boxes
 # requested as CPIX 2.3 by HTTP POST (reqwest), the response read with roxmltree.
-speke = ["mp4-cenc", "dep:reqwest", "dep:roxmltree", "tokio/time", "dep:hmac", "dep:rsa", "dep:rsa-oaep-sha1"]
+# serde_json reads an EC2 instance role's credentials.
+speke = ["mp4-cenc", "dep:reqwest", "dep:roxmltree", "dep:serde_json", "tokio/time", "dep:hmac", "dep:rsa", "dep:rsa-oaep-sha1"]
 # DASH source (DashSrc): parses an MPD manifest (roxmltree), selects a
 # Representation (simple ABR), and streams its fMP4 init + media segments as a
 # `Caps::ByteStream{IsoBmff}` for `fmp4demux`. Builds on the http-src fetch layer,

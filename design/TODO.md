@@ -271,8 +271,8 @@ libraries installed.
 - `dashsrc low-latency`: push an MPEG-TS segment on while it is being fetched.
 - `g2g-discover --mpd`: a trick mode AdaptationSet for fMP4 I-frame ranges that end
   inside an `mdat`, which needs new segment files with one whole fragment each.
-- `mp4mux key-server-aws-region`: credentials from an AWS profile or an instance
-  role, beside the environment variables.
+- `mp4mux key-server-aws-credentials`: profiles with `role_arn`, `sso_session` or
+  `credential_process`, and the container credentials of ECS and EKS.
 - `mpegtsmux` SAMPLE-AES for E-AC-3, once `mpegtsmux` carries E-AC-3.
 - `decodebin ! appsink channel=NAME` receives nothing: `parse_launch` builds the
   element after `decodebin` once to read its caps, and that copy takes the channel.

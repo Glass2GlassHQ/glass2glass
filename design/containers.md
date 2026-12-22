@@ -2775,9 +2775,23 @@ and `cpixkeys` unwraps the reply with CPIX 2.3's only algorithms:
 RSA-OAEP-MGF1-SHA1 for the document key and the MAC key, HMAC-SHA512 over each
 encrypted content key, checked first, then AES-256-CBC. A plain key is
 refused. `key-server-aws-region` signs each request with SigV4 for API Gateway
-(`execute-api`), under `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and
-`AWS_SESSION_TOKEN`, through the `awssigv4` module the Kinesis signalling uses
-too. A key server returns the same key for the same content id after a
+(`execute-api`), through the `awssigv4` module the Kinesis signalling uses too.
+`key-server-aws-credentials` says where the credentials come from, and only that
+source is read:
+
+- `environment`, the default: `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and
+  `AWS_SESSION_TOKEN`.
+- `profile:NAME`, or `profile` for `AWS_PROFILE` or else `default`: the access keys in
+  `~/.aws/credentials`, else in `~/.aws/config`, or the files that
+  `AWS_SHARED_CREDENTIALS_FILE` and `AWS_CONFIG_FILE` name. The files are read again for
+  each key request. A profile with `role_arn`, `sso_session` or `credential_process`
+  in place of access keys fails configure.
+- `instance-role`: the EC2 instance's role, from its metadata service with IMDSv2
+  only, at `AWS_EC2_METADATA_SERVICE_ENDPOINT` if set. They are fetched again within
+  five minutes of their expiry, and kept until then if that fetch fails.
+
+(`awscredentials.rs`, `m2926_speke_aws_credentials`, against temporary files and a
+loopback metadata service.) A key server returns the same key for the same content id after a
 restart, so `cenc` with `encryption-iv` set is refused: it would repeat the
 counter blocks.
 

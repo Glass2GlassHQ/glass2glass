@@ -33,7 +33,7 @@ use roxmltree::{Document, ExpandedName, Node};
 use crate::bereader::{take_be_u16, take_be_u32, take_be_u64};
 use crate::hls::select_by_bandwidth;
 pub use crate::hls::ByteRange;
-use crate::xmlutil::{days_from_civil, xml_escape};
+use crate::xmlutil::{parse_xs_datetime, xml_escape};
 
 /// One selectable Representation (a single quality rendition).
 #[derive(Debug, Clone, PartialEq)]
@@ -2266,53 +2266,6 @@ fn sum_duration_fields(fields: &str, units: &[(char, f64)]) -> Option<f64> {
         }
     }
     num.is_empty().then_some(secs)
-}
-
-/// Parse an `xs:dateTime` (`2026-08-03T20:45:39.541Z`, or with a `+HH:MM` /
-/// `-HH:MM` zone offset, or naive = UTC) to unix seconds. Manifest input, so
-/// every field is range-checked and anything malformed yields `None` rather
-/// than a bogus live-edge anchor.
-pub(crate) fn parse_xs_datetime(s: &str) -> Option<f64> {
-    let (date, rest) = s.trim().split_once('T')?;
-    let mut ymd = date.split('-');
-    let year: i64 = ymd.next()?.parse().ok()?;
-    let month: u32 = ymd.next()?.parse().ok()?;
-    let day: u32 = ymd.next()?.parse().ok()?;
-    if ymd.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
-        return None;
-    }
-
-    // Split the zone designator off the time: 'Z', or a sign that is not the
-    // first character (the time itself never starts with one).
-    let (time, zone_secs) = match rest.strip_suffix('Z') {
-        Some(t) => (t, 0.0),
-        None => match rest.rfind(['+', '-']).filter(|&i| i > 0) {
-            Some(i) => (&rest[..i], parse_zone_offset(&rest[i..])?),
-            None => (rest, 0.0),
-        },
-    };
-    let mut hms = time.split(':');
-    let hour: u32 = hms.next()?.parse().ok()?;
-    let minute: u32 = hms.next()?.parse().ok()?;
-    let second: f64 = hms.next()?.parse().ok()?;
-    if hms.next().is_some() || hour > 23 || minute > 59 || !(0.0..61.0).contains(&second) {
-        return None;
-    }
-
-    let days = days_from_civil(year, month, day);
-    Some(days as f64 * 86_400.0 + hour as f64 * 3600.0 + minute as f64 * 60.0 + second - zone_secs)
-}
-
-/// Parse a `+HH:MM` / `-HH:MM` zone designator to seconds east of UTC.
-fn parse_zone_offset(s: &str) -> Option<f64> {
-    let sign = if s.starts_with('-') { -1.0 } else { 1.0 };
-    let (h, m) = s[1..].split_once(':')?;
-    let h: u32 = h.parse().ok()?;
-    let m: u32 = m.parse().ok()?;
-    if h > 23 || m > 59 {
-        return None;
-    }
-    Some(sign * (h as f64 * 3600.0 + m as f64 * 60.0))
 }
 
 #[cfg(test)]
