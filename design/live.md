@@ -1492,8 +1492,7 @@ pictures they hold. A life's segment is sent on only when it cuts frames. `tsdem
 keeps its own timeline over a restart and holds the `Flush` back, so nothing is shifted.
 The single-stream form has the same element behind the first element of its decode chain.
 
-A fixed
-one-second pause separates a death from its rebuild, gst's hardcoded sleep.
+A fixed one-second pause separates a death from its rebuild, gst's hardcoded sleep.
 `retry-timeout` (60 s) is the budget for repeated failure, counted from the first
 failure after the last delivered frame: a rebuild starts only while it would
 begin inside it, and once it is spent the wrapper ends its stream, handing the

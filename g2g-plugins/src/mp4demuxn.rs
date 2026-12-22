@@ -1948,6 +1948,8 @@ impl MultiOutputElement for Mp4DemuxN {
                         .await?;
                     self.poll_seek();
                 }
+                // a restarted source ends a stream with a gap, and the next one follows
+                PipelinePacket::Gap { .. } => self.process(PipelinePacket::Eos, out).await?,
                 // A flush discards the buffer. An indexed seek's flush keeps the
                 // parse and reads on from where it landed, any other restarts the
                 // file, so the layout resets.
