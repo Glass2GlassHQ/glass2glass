@@ -268,8 +268,6 @@ libraries installed.
 - `mp4mux key-server-aws-credentials`: profiles with `role_arn`, `sso_session` or
   `credential_process`, and the container credentials of ECS and EKS.
 - `mpegtsmux` SAMPLE-AES for E-AC-3, once `mpegtsmux` carries E-AC-3.
-- `Mp4Src` (`uridecodebin uri=file://`) fails on a fragmented file whose first
-  fragment is audio, since `parse_fragments` takes the first `moof`'s track.
 - `fallbacksrc` on an MPD or an HLS playlist with separate audio: it plays the video
   only, since it reads the first source of `UriFanout`.
 - `dashsrc ! qtdemux name=d d.audio_0 ! ...`: pads named by kind, as `tsdemux` and

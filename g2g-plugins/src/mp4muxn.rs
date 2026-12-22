@@ -5228,9 +5228,9 @@ mod tests {
             } else {
                 crate::fmp4::parse_fragments(
                     &sink.bytes,
-                    VIDEO_TIMESCALE,
-                    VideoCodec::H264,
-                    None,
+                    crate::fmp4::parse_header(&sink.bytes)
+                        .unwrap()
+                        .fragment_track(),
                     0,
                     &mut crate::fmp4::FragmentStarts::default(),
                     None,

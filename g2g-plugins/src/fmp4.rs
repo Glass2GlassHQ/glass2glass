@@ -51,8 +51,10 @@ use crate::uncompressedvideo::{
     aligned_rows_are_tight, copy_raw_video_frame, quicktime_raw_video, RawVideoStorage,
 };
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct Header {
+    // None when the moov has one track, whose fragments can name another track_ID
+    fragment_track_id: Option<u32>,
     pub(crate) codec: VideoCodec,
     pub(crate) width: u32,
     pub(crate) height: u32,
@@ -192,7 +194,9 @@ fn first_track_header(data: &[u8], hevc_entries: &[&[u8; 4]]) -> Result<Header, 
         return Err(G2gError::CapsMismatch);
     };
 
+    let single_track = boxes(moov).filter(|(kind, _)| *kind == b"trak").count() == 1;
     Ok(Header {
+        fragment_track_id: (!single_track).then_some(tkhd.track_id),
         codec,
         width,
         height,
@@ -2885,38 +2889,57 @@ pub(crate) use crate::annexb::parse_hvcc;
 // their import path.
 pub(crate) use crate::annexb::{parse_avcc, prepend_param_sets, starts_with_param_set};
 
+// the track whose samples `parse_fragments` takes, `track_id` None for the first traf's
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct FragmentTrack<'a> {
+    track_id: Option<u32>,
+    timescale: u32,
+    codec: VideoCodec,
+    pub(crate) cenc: Option<&'a CencTrack>,
+}
+
+impl Header {
+    pub(crate) fn fragment_track(&self) -> FragmentTrack<'_> {
+        FragmentTrack {
+            track_id: self.fragment_track_id,
+            timescale: self.timescale,
+            codec: self.codec,
+            cenc: self.cenc.as_ref(),
+        }
+    }
+}
+
 // the pts fmp4demux stamps on the earliest presented sample of these fragments
 #[cfg(any(feature = "hls", feature = "dash"))]
 pub(crate) fn earliest_fragment_pts_ns(data: &[u8], header: &Header) -> Option<u64> {
-    parse_fragments(
-        data,
-        header.timescale,
-        header.codec,
-        None,
-        0,
-        &mut FragmentStarts::default(),
-        None,
-    )
-    .ok()?
-    .iter()
-    .map(|sample| sample.pts_ns)
-    .min()
+    let track = FragmentTrack {
+        cenc: None,
+        ..header.fragment_track()
+    };
+    parse_fragments(data, track, 0, &mut FragmentStarts::default(), None)
+        .ok()?
+        .iter()
+        .map(|sample| sample.pts_ns)
+        .min()
 }
 
 /// Split every sample of a single-track fMP4 out of its `mdat`, converting AVCC
 /// framing back to Annex-B. `codec` selects the IDR NAL type used to flag
-/// keyframes (the seek snap points). The first `traf`'s track is taken as this
-/// one, whatever its `track_ID`.
+/// keyframes (the seek snap points).
 pub(crate) fn parse_fragments(
     data: &[u8],
-    timescale: u32,
-    codec: VideoCodec,
-    cenc: Option<&CencTrack>,
+    track: FragmentTrack<'_>,
     base_offset: u64,
     fragment_starts: &mut FragmentStarts,
     mut decrypt: Option<SampleDecrypt<'_>>,
 ) -> Result<Vec<Sample>, G2gError> {
-    let mut own_track = None;
+    let FragmentTrack {
+        timescale,
+        codec,
+        cenc,
+        ..
+    } = track;
+    let mut own_track = track.track_id.map(Some);
     let stored = moof_samples(data, base_offset, fragment_starts, |track_id| {
         (*own_track.get_or_insert(track_id) == track_id).then_some((
             timescale,
@@ -4807,9 +4830,7 @@ mod tests {
         let header = parse_header(BFRAME_FRAGMENTED).unwrap();
         let samples = parse_fragments(
             BFRAME_FRAGMENTED,
-            header.timescale,
-            header.codec,
-            None,
+            header.fragment_track(),
             0,
             &mut FragmentStarts::default(),
             None,

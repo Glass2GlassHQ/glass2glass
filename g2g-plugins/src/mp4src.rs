@@ -270,9 +270,7 @@ impl SourceLoop for Mp4Src {
             let samples = if find_box(&data, b"moof").is_some() {
                 parse_fragments(
                     &data,
-                    header.timescale,
-                    header.codec,
-                    header.cenc.as_ref(),
+                    header.fragment_track(),
                     0,
                     &mut FragmentStarts::default(),
                     None,

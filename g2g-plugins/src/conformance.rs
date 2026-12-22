@@ -634,9 +634,7 @@ pub fn mp4() -> [MaturityRecord; 2] {
     if let (Ok(()), Ok(header)) = (muxed, parse_header(&bytes)) {
         let samples = parse_fragments(
             &bytes,
-            header.timescale,
-            VideoCodec::H264,
-            None,
+            header.fragment_track(),
             0,
             &mut FragmentStarts::default(),
             None,

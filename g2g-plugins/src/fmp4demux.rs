@@ -33,13 +33,12 @@ use g2g_core::{
 #[cfg(any(feature = "hls", feature = "mp4-cenc"))]
 use g2g_core::{PropError, PropValue, PropertySpec};
 
-use crate::cenc::CencTrack;
 use crate::demuxseek::DemuxSeek;
 use crate::fifobuffer::FifoBuffer;
 use crate::fmp4::{
     fragment_framerate_q16, parse_all_tracks, parse_fragments, parse_fragments_multi, parse_header,
     parse_tile_base_header, prepend_param_sets, starts_with_param_set, starts_with_tile_base,
-    FragmentStarts, Header, Sample, TrackHeader,
+    FragmentStarts, FragmentTrack, Header, Sample, TrackHeader,
 };
 use crate::mp4box::{find_box, next_box_len};
 use crate::mp4tileset::{absent_samples, TileSets};
@@ -179,30 +178,18 @@ impl Fmp4Demux {
         &mut self,
         frag: &[u8],
         frag_at: u64,
-        timescale: u32,
-        codec: VideoCodec,
-        cenc: Option<&CencTrack>,
+        track: FragmentTrack<'_>,
     ) -> Result<Vec<Sample>, G2gError> {
-        let Some(c) = cenc else {
-            return parse_fragments(
-                frag,
-                timescale,
-                codec,
-                None,
-                frag_at,
-                &mut self.fragment_starts,
-                None,
-            );
-        };
+        if track.cenc.is_none() {
+            return parse_fragments(frag, track, frag_at, &mut self.fragment_starts, None);
+        }
         let mut decrypt = self
             .decryption_keys
             .decryptor()
             .ok_or(G2gError::CapsMismatch)?;
         parse_fragments(
             frag,
-            timescale,
-            codec,
-            Some(c),
+            track,
             frag_at,
             &mut self.fragment_starts,
             Some(&mut decrypt),
@@ -215,19 +202,9 @@ impl Fmp4Demux {
         &mut self,
         frag: &[u8],
         frag_at: u64,
-        timescale: u32,
-        codec: VideoCodec,
-        cenc: Option<&CencTrack>,
+        track: FragmentTrack<'_>,
     ) -> Result<Vec<Sample>, G2gError> {
-        parse_fragments(
-            frag,
-            timescale,
-            codec,
-            cenc,
-            frag_at,
-            &mut self.fragment_starts,
-            None,
-        )
+        parse_fragments(frag, track, frag_at, &mut self.fragment_starts, None)
     }
 
     fn input_caps() -> Caps {
@@ -364,16 +341,10 @@ impl Fmp4Demux {
                         self.emit_samples(track_samples(joined), out).await?;
                         continue;
                     }
-                    let (timescale, codec) = (header.timescale, header.codec);
-                    let cenc = header.cenc.clone();
+                    let header = header.clone();
 
-                    let samples = self.parse_fragment_samples(
-                        &frag,
-                        frag_at,
-                        timescale,
-                        codec,
-                        cenc.as_ref(),
-                    )?;
+                    let samples =
+                        self.parse_fragment_samples(&frag, frag_at, header.fragment_track())?;
                     self.emit_samples(samples, out).await?;
                 }
                 // ftyp / styp / sidx / free / etc.: not needed for demux
