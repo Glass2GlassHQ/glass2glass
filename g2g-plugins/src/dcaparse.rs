@@ -26,6 +26,8 @@ const EXTENSION_SYNC: u64 = 0x6458_2025;
 // the core header up to its LFE field takes 87 bits, which in 14-bit words are seven words
 const HEADER_LEN: usize = 14;
 const EXTENSION_HEADER_LEN: usize = 10;
+// the header numbers a frame's extension substreams with two bits
+const MAX_EXTENSION_SUBSTREAMS: usize = 4;
 
 const MIN_BLOCKS: u64 = 6;
 const SAMPLES_PER_BLOCK: u64 = 32;
@@ -148,7 +150,10 @@ impl SyncFrameHeader for DcaHeader {
 
     fn parse(buf: &[u8]) -> Option<Self> {
         let mut header = core_header(buf)?;
-        while let Some(len) = buf.get(header.frame_len..).and_then(extension_len) {
+        for _ in 0..MAX_EXTENSION_SUBSTREAMS {
+            let Some(len) = buf.get(header.frame_len..).and_then(extension_len) else {
+                break;
+            };
             header.frame_len += len;
         }
         Some(header)
@@ -264,5 +269,23 @@ impl AsyncElement for DcaParse {
 impl PadTemplates for DcaParse {
     fn pad_templates() -> Vec<PadTemplate> {
         pad_templates(PARSED_FORMATS)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_endless_run_of_extension_substreams_ends_the_frame() {
+        const CORE_LEN: usize = 1792;
+        const EXTENSION: [u8; EXTENSION_HEADER_LEN] = [0x64, 0x58, 0x20, 0x25, 0, 0, 0, 1, 0x20, 0];
+        assert_eq!(extension_len(&EXTENSION), Some(EXTENSION.len()));
+        let stream: &[u8] = include_bytes!("../tests/fixtures/dts_stereo_48000.dts");
+        let frame = [&stream[..CORE_LEN], &EXTENSION.repeat(1000)].concat();
+        assert_eq!(
+            DcaHeader::parse(&frame).unwrap().frame_len,
+            CORE_LEN + MAX_EXTENSION_SUBSTREAMS * EXTENSION.len()
+        );
     }
 }
