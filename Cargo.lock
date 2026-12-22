@@ -4773,6 +4773,7 @@ dependencies = [
  "g2g-plugin",
  "gbm 0.15.0",
  "getrandom 0.2.17",
+ "gif",
  "glow",
  "hmac 0.12.1",
  "hqdn3d",

@@ -3493,6 +3493,7 @@ pub static FEATURE_GATED_ELEMENTS: &[FeatureGatedElement] = &{
         "jpeg2000enc" => "jpeg2000";
         "hqdn3d" => "hqdn3d";
         "videocompare" => "videocompare";
+        "gifenc" => "gif";
         "colordetect" => "colordetect";
         "dav1ddec" => "dav1d";
         "rav1ddec" => "rav1d";
@@ -3889,6 +3890,10 @@ fn register_feature_gated(reg: &mut Registry) {
     #[cfg(feature = "png")]
     reg.register_launch(LaunchFactory::of::<PngEnc>("pngenc", || {
         Box::new(PngEnc::new())
+    }));
+    #[cfg(feature = "gif")]
+    reg.register_launch(LaunchFactory::of::<crate::gifenc::GifEnc>("gifenc", || {
+        Box::new(crate::gifenc::GifEnc::new())
     }));
     #[cfg(feature = "webp")]
     reg.register_launch(LaunchFactory::of::<WebPDec>("webpdec", || {

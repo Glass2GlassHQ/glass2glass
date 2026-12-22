@@ -2486,6 +2486,18 @@ dominant color changes, with a palette of up to `max-colors`. It uses the
 `color-thief` and `color-name` crates of gst's element, and the palettes are
 equal. `quality` starts at 1, because `color-thief` panics on gst's minimum of 0.
 
+## GIF
+
+`gifenc` writes `image/gif` through the `gif` crate, behind
+the `gif` feature.
+
+`gifenc` writes one buffer per picture and the trailer at the end of the stream,
+and starts another animation when the picture size changes. A picture of up to 256
+colors is stored exactly, others get a palette of their own, searched at `speed`.
+Its delay is the time the picture is shown, rounded so that the sum stays within
+half a centisecond of the stream, where gst's `gifenc` writes each delay one
+picture late. A transparent RGBA pixel uncovers the background.
+
 ## Adaptive streaming
 
 Adaptive streaming sits one layer above the demuxers: an HTTP byte source feeds

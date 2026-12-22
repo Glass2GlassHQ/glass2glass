@@ -29,7 +29,7 @@ linux-full = [
     "remote", "remote-ws", "webtransport", "moqt", "ipcpipeline",
     "http-src", "hls", "dash", "route",
     "ffmpeg", "ffmpeg-long-tail", "v4l2",
-    "opus", "vorbis", "aac-decode", "mpeg-audio-decode", "mp3-encode", "openh264", "webrtcdsp", "vpx", "av1-encode", "mjpeg", "mjpeg-encode", "png", "webp", "jpeg2000", "hqdn3d", "videocompare", "colordetect",
+    "opus", "vorbis", "aac-decode", "mpeg-audio-decode", "mp3-encode", "openh264", "webrtcdsp", "vpx", "av1-encode", "mjpeg", "mjpeg-encode", "png", "webp", "jpeg2000", "hqdn3d", "videocompare", "colordetect", "gif",
     "alsa-sink", "alsa-src", "pulse-sink", "pulse-src", "pipewire", "portal", "decklink",
     "wayland-sink", "gl-sink", "kms-sink", "x11", "wgpu-sink", "wgpu-present", "vello-overlay", "analytics",
     "analytics-json", "mqtt", "zenoh", "embedding-index",
@@ -44,7 +44,7 @@ release-binary = [
     "remote", "remote-ws", "webtransport", "moqt",
     "http-src", "hls", "dash", "route",
     "vorbis", "aac-decode", "mpeg-audio-decode", "mp3-encode", "opus", "webrtcdsp", "av1-encode", "rav1d", "mjpeg",
-    "mjpeg-encode", "png", "webp", "jpeg2000", "hqdn3d", "videocompare", "colordetect", "wgpu-sink", "vello-overlay", "analytics", "analytics-json", "mqtt", "zenoh", "embedding-index",
+    "mjpeg-encode", "png", "webp", "jpeg2000", "hqdn3d", "videocompare", "colordetect", "gif", "wgpu-sink", "vello-overlay", "analytics", "analytics-json", "mqtt", "zenoh", "embedding-index",
     "declarative-yaml", "script-rhai", "observe", "mcp", "tui",
     "matroska-compression", "matroska-decrypt", "mp4-cenc", "speke",
 ]
@@ -778,6 +778,7 @@ webp = ["std", "dep:image-webp"]
 # hqdn3d spatial and temporal denoiser over 8-bit planar YUV, via the pure-Rust
 # hqdn3d crate.
 hqdn3d = ["std", "dep:hqdn3d"]
+gif = ["std", "dep:gif"]
 videocompare = ["std", "dep:image", "dep:image_hasher"]
 colordetect = ["std", "dep:color-thief", "dep:color-name"]
 # libjpeg-turbo / mozjpeg backend for MjpegDec + MjpegEnc, selected at runtime by
@@ -1009,6 +1010,7 @@ png = { version = "0.18", optional = true }
 image-webp = { version = "0.2", optional = true }
 # Clean-room hqdn3d denoiser (hqdn3d feature), MPL-2.0. Pulls rayon.
 hqdn3d = { version = "0.1", optional = true }
+gif = { version = "0.14.2", optional = true }
 image = { version = "0.25", default-features = false, optional = true }
 image_hasher = { version = "3.1", optional = true }
 color-thief = { version = "0.2.2", optional = true }

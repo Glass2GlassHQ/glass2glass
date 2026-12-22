@@ -1868,6 +1868,9 @@ pub mod pngdec;
 #[cfg(feature = "png")]
 pub mod pngenc;
 
+#[cfg(feature = "gif")]
+pub mod gifenc;
+
 // WebP stills via the pure-Rust image-webp crate (no system deps).
 #[cfg(feature = "webp")]
 pub mod webpdec;

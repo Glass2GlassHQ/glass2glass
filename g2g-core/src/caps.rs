@@ -1009,6 +1009,7 @@ pub(crate) fn codec_gst_media_type(c: VideoCodec) -> String {
         VideoCodec::Tiff => "image/tiff",
         VideoCodec::Exr => "image/x-exr",
         VideoCodec::Bmp => "image/bmp",
+        VideoCodec::Gif => "image/gif",
         VideoCodec::Av2 => "video/x-av2",
         VideoCodec::H265Tile => "video/x-h265-tile",
         VideoCodec::H266 => "video/x-h266",
@@ -2526,6 +2527,8 @@ pub enum VideoCodec {
     // the slices of one H.265 tile, which decode only after the tile base track's NAL units
     H265Tile,
     H266,
+    // an animation is one stream of bytes, cut into buffers anywhere
+    Gif,
 }
 
 // The tag a container stores for a codec, in the namespace that gives it meaning.

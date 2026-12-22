@@ -567,6 +567,7 @@ impl CapsSet {
             "image/tiff" => compressed_set(VideoCodec::Tiff),
             "image/x-exr" => compressed_set(VideoCodec::Exr),
             "image/bmp" => compressed_set(VideoCodec::Bmp),
+            "image/gif" => compressed_set(VideoCodec::Gif),
             "image/x-portable-anymap"
             | "image/x-portable-bitmap"
             | "image/x-portable-graymap"
