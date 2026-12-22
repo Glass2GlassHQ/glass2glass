@@ -1907,7 +1907,7 @@ fn parse_audio_entry(
         let (_, entry) = boxes(entries).next().ok_or(G2gError::CapsMismatch)?;
         let original: &[u8; 4] = find_box(sinf, b"frma")
             .and_then(|frma| frma.try_into().ok())
-            .filter(|original| *original != b"enca")
+            .filter(|original: &&[u8; 4]| !matches!(*original, b"enca" | b"encv"))
             .ok_or(G2gError::CapsMismatch)?;
         let cenc = parse_sinf(sinf)?;
         let track = parse_audio_entry(&crate::mp4box::mp4_box(original, entry), timescale)?;
@@ -5355,6 +5355,31 @@ mod tests {
         entry[16..18].copy_from_slice(&2u16.to_be_bytes());
         entry.extend_from_slice(&mp4_box(b"dac3", &w.into_bytes()));
         assert_eq!(ac3_specific_channels(b"ac-3", &entry), Some(6));
+    }
+
+    #[test]
+    fn an_encrypted_entry_that_names_another_encrypted_entry_is_refused() {
+        use crate::mp4box::{mp4_box, VISUAL_SAMPLE_ENTRY_LEN};
+        const SOUND_ENTRY_LEN: usize = 28;
+        const MEDIA_TIMESCALE: u32 = 48_000;
+        let defaults = CencDefaults {
+            scheme: crate::cenc::CencScheme::Cenc,
+            is_protected: true,
+            crypt_byte_block: 0,
+            skip_byte_block: 0,
+            per_sample_iv_size: 8,
+            constant_iv: Vec::new(),
+            kid: [0; 16],
+        };
+        for original in [b"enca", b"encv"] {
+            let sinf = crate::cenc::sinf_box(original, &defaults);
+            // one sinf where a sound entry has its children and one where a picture entry has them
+            let mut entry = [vec![0; SOUND_ENTRY_LEN], sinf.clone()].concat();
+            assert!(entry.len() > VISUAL_SAMPLE_ENTRY_LEN);
+            entry.extend_from_slice(&sinf);
+            let entry = mp4_box(b"enca", &entry);
+            assert!(parse_audio_entry(&entry, MEDIA_TIMESCALE).is_err());
+        }
     }
 
     #[test]
