@@ -26,6 +26,7 @@ use alloc::vec::Vec;
 
 use g2g_core::{G2gError, VideoCodec};
 
+use crate::atscpsip::{AtscSettings, ChannelElement, TableIdentity, VirtualChannel, PID_PSIP};
 use crate::jpegxs::JxsVideoDescriptor;
 use crate::klv::KLV_UL_PREFIX;
 use crate::video_pts_synth::{backfill_leading_pts_90khz, LeadingUnits, VideoPtsSynth};
@@ -563,8 +564,8 @@ fn bcd_byte(byte: u8) -> Option<u8> {
 /// whole, so the buffer is capped rather than sized from it.
 const MAX_EIT_SECTION_BYTES: usize = 4096;
 const MAX_PAT_PMT_SDT_SECTION_BYTES: usize = 1024;
-const PSI_SECTION_HEADER_LEN: usize = 3;
-const PSI_CRC_LEN: usize = 4;
+pub(crate) const PSI_SECTION_HEADER_LEN: usize = 3;
+pub(crate) const PSI_CRC_LEN: usize = 4;
 const PSI_STUFFING_BYTE: u8 = 0xFF;
 
 pub(crate) const PES_CLOCK_HZ: u32 = 90_000;
@@ -2644,7 +2645,7 @@ const AF_FLAG_PCR: u8 = 0x10;
 const AF_LENGTH_AND_FLAGS_LEN: usize = 2;
 const PCR_FIELD_LEN: usize = 6;
 // version_number shifts in above current_next_indicator
-const PSI_CURRENT_NEXT_RESERVED: u8 = 0xC1;
+pub(crate) const PSI_CURRENT_NEXT_RESERVED: u8 = 0xC1;
 
 /// One elementary stream in a [`TsMuxer`]: its PMT stream type, the TS PID it is
 /// carried on, its PES `stream_id`, its running continuity counter, and the index
@@ -2762,6 +2763,17 @@ pub struct TsMuxer {
     splice: Option<(u16, u8)>,
     splice_null_interval_90khz: u64,
     last_splice_27mhz: Option<u64>,
+    // the PSIP tables replace the SDT, `None` for a stream that is not ATSC
+    psip: Option<Psip>,
+}
+
+#[derive(Debug)]
+struct Psip {
+    settings: AtscSettings,
+    // the time of day at the first tables, and the mux clock there
+    start_unix_seconds: Option<u64>,
+    start_27mhz: Option<u64>,
+    continuity_counter: u8,
 }
 
 impl TsMuxer {
@@ -2880,6 +2892,7 @@ impl TsMuxer {
             splice: None,
             splice_null_interval_90khz: 0,
             last_splice_27mhz: None,
+            psip: None,
         }
     }
 
@@ -3254,9 +3267,11 @@ impl TsMuxer {
             return Err(G2gError::NotConfigured);
         };
         let overlap = es_pids.clone().any(|pid| pmt_pids.contains(&pid));
-        // the SDT PID lies inside the allowed range
-        let covers_sdt = es_pids.contains(&PID_SDT) || pmt_pids.contains(&PID_SDT);
-        if overlap || covers_sdt {
+        // the SDT and PSIP PIDs lie inside the allowed range
+        let covers_tables = [PID_SDT, PID_PSIP]
+            .iter()
+            .any(|pid| es_pids.contains(pid) || pmt_pids.contains(pid));
+        if overlap || covers_tables {
             g2g_core::g2g_error!(
                 self,
                 "elementary stream PIDs {es_pids:#x?} and PMT PIDs {pmt_pids:#x?} collide"
@@ -3274,7 +3289,7 @@ impl TsMuxer {
 
     // carry SCTE-35 in the first program on `pid`, called once the elementary stream PIDs are final
     pub fn add_splice_stream(&mut self, pid: u16) -> Result<(), G2gError> {
-        let taken = [PID_PAT, PID_SDT].contains(&pid)
+        let taken = [PID_PAT, PID_SDT, PID_PSIP].contains(&pid)
             || self.streams.iter().any(|s| s.pid == pid)
             || self.programs.iter().any(|p| p.pmt_pid == pid);
         if !MUX_PID_RANGE.contains(&pid) || taken {
@@ -3598,7 +3613,11 @@ impl TsMuxer {
             self.last_tables_27mhz = now_27mhz.or(self.last_tables_27mhz);
         }
         if si_due {
-            self.sdt_packet(out);
+            if self.psip.is_some() {
+                self.psip_packets(now_27mhz, out);
+            } else {
+                self.sdt_packet(out);
+            }
             self.last_si_27mhz = now_27mhz.or(self.last_si_27mhz);
         }
         self.tables_written = true;
@@ -3675,6 +3694,80 @@ impl TsMuxer {
         }
         self.programs[prog_idx].pmt_cc =
             psi_packet(pmt_pid, 0x02, &body, self.programs[prog_idx].pmt_cc, out);
+    }
+
+    // called once the services and the PIDs are final
+    pub(crate) fn set_atsc(&mut self, settings: AtscSettings) -> Result<(), G2gError> {
+        self.psip = Some(Psip {
+            settings,
+            start_unix_seconds: crate::atscpsip::unix_seconds(),
+            start_27mhz: None,
+            continuity_counter: 0,
+        });
+        if self.channel_tables().is_none() {
+            g2g_core::g2g_error!(self, "the ATSC channel table exceeds one section");
+            return Err(G2gError::CapsMismatch);
+        }
+        Ok(())
+    }
+
+    fn channel_tables(&self) -> Option<[Vec<u8>; 2]> {
+        let settings = &self.psip.as_ref()?.settings;
+        let channels: Vec<VirtualChannel<'_>> = self
+            .programs
+            .iter()
+            .enumerate()
+            .map(|(index, program)| {
+                let streams = || self.streams.iter().filter(move |s| s.program == index);
+                VirtualChannel {
+                    name: self
+                        .program_service(index)
+                        .map_or(settings.short_name.as_str(), |service| &service.name),
+                    major: settings.major_channel,
+                    minor: settings.minor_channel + index as u16,
+                    program_number: program.number,
+                    pcr_pid: self.streams[program.pcr_stream].pid,
+                    has_video: streams().any(|s| mux_stream_type_is_video(s.stream_type)),
+                    elements: streams()
+                        .map(|s| ChannelElement {
+                            stream_type: s.stream_type,
+                            pid: s.pid,
+                            language: parse_iso639_language(&s.es_info),
+                        })
+                        .collect(),
+                }
+            })
+            .collect();
+        let identity = TableIdentity {
+            transport_stream_id: self.transport_stream_id,
+            version: self.tables_version,
+        };
+        crate::atscpsip::channel_tables(&channels, identity)
+    }
+
+    fn psip_packets(&mut self, now_27mhz: Option<u64>, out: &mut Vec<u8>) {
+        let channel_tables = self.channel_tables();
+        let Some(psip) = self.psip.as_mut() else {
+            return;
+        };
+        let now_27mhz = now_27mhz.unwrap_or(0);
+        let start_27mhz = *psip.start_27mhz.get_or_insert(now_27mhz);
+        let system_time = psip.start_unix_seconds.map(|start| {
+            let elapsed_seconds = now_27mhz.saturating_sub(start_27mhz) / SYSTEM_CLOCK_HZ as u64;
+            crate::atscpsip::system_time_table(
+                start + elapsed_seconds,
+                psip.settings.daylight_saving,
+            )
+        });
+        for section in channel_tables.into_iter().flatten().chain(system_time) {
+            psip.continuity_counter =
+                section_packets(PID_PSIP, &section, psip.continuity_counter, out);
+        }
+    }
+
+    // the PMT goes out with the first access unit, so this only takes effect before it
+    pub(crate) fn set_stream_ac3_audio(&mut self, index: usize, descriptor: &[u8]) {
+        self.streams[index].replace_identity(&[AC3_REGISTRATION, descriptor].concat());
     }
 
     /// Emit the SDT (PID 0x11, `table_id` 0x42), one service entry per program

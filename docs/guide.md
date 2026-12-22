@@ -90,7 +90,7 @@ muxer's input caps require it.
 | Container | Write | Read |
 | --- | --- | --- |
 | MP4, fragmented MP4 | `mp4mux` | `qtdemux`, `fmp4demux` |
-| MPEG-TS | `mpegtsmux` | `tsdemux` |
+| MPEG-TS | `mpegtsmux`, `atscmux` | `tsdemux` |
 | Matroska and WebM | `matroskamux` | `matroskademux` |
 | Ogg / FLV / AVI | `oggmux` / `flvmux` / `avimux` | `oggdemux` / `flvdemux` / `avidemux` |
 | MPEG-PS | `mpegpsmux` | `mpegpsdemux` |

@@ -501,6 +501,23 @@ whole multiplex, so a demuxer posts one `BusMessage::Tag` per service it names,
 each carrying that service's `program_number`, whichever program the element
 routes.
 
+### ATSC
+
+`atscmux` is `TsMux::atsc`: `mpegtsmux` limited to the MPEG-2, H.264 and AC-3
+streams of ATSC 1.0. The A/65 tables go out on PID 0x1FFB on the `si-interval`
+cadence, and no SDT is written. `atscpsip.rs` builds them. The TVCT has one
+virtual channel per program, numbered `major-channel` and `minor-channel` plus
+the program's index. The channel name is the program's service name from its
+tags, else `short-name`, cut at seven UTF-16 units. A service location descriptor
+lists the program's PIDs. The MGT lists the TVCT and its size. The STT is the
+wall clock at the first access unit plus the stream time since then, as GPS
+seconds with the leap second offset that `dashsink`'s ATSC 3.0 table also uses.
+An AC-3 stream's PMT entry has the A/52 audio stream descriptor, read from the
+stream's first frame, behind the `AC-3` registration.
+
+gst's `atscmux` writes an MGT with no entries, an STT with time 0 and no channel
+table.
+
 ### AV1 over TS
 
 AV1 rides TS on the same private PES, stream_type 0x06, that the KLV carriage

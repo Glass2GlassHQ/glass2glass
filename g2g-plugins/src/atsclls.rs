@@ -9,6 +9,7 @@ use alloc::vec::Vec;
 
 use g2g_core::G2gError;
 
+use crate::atscpsip::TAI_MINUS_UTC_SECONDS;
 use crate::fetch::MAX_MANIFEST_BYTES;
 use crate::losslesscompress::{gzip, inflate_gzip};
 use crate::xmlutil::xml_escape;
@@ -21,8 +22,6 @@ const SERVICE_LIST_TABLE_ID: u8 = 1;
 const LLS_HEADER_LEN: usize = 4;
 const SLS_PROTOCOL_ROUTE: &str = "1";
 const SYSTEM_TIME_TABLE_ID: u8 = 3;
-// IERS Bulletin C 72: 37 seconds from 2017 until further notice
-const TAI_MINUS_UTC_SECONDS: i16 = 37;
 pub(crate) const MAX_SHORT_SERVICE_NAME_LEN: usize = 7;
 
 #[derive(Debug, Clone, PartialEq, Eq)]

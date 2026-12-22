@@ -2071,6 +2071,12 @@ pub fn default_registry() -> Registry {
         .with_input_kinds(&[StreamType::Video, StreamType::Audio, StreamType::Text]),
     );
     reg.register_muxer(
+        MuxerFactory::new("atscmux", |inputs| {
+            Box::new(crate::tsmuxn::TsMux::atsc(inputs))
+        })
+        .with_input_kinds(&[StreamType::Video, StreamType::Audio]),
+    );
+    reg.register_muxer(
         MuxerFactory::new("mpegpsmux", |inputs| {
             Box::new(crate::psmux::PsMux::new(inputs))
         })

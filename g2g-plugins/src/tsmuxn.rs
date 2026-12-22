@@ -58,6 +58,8 @@ use crate::aacparse::{
     is_leading_aac_config, is_raw_aac_config, is_usac_config, loas_from_asc,
     muxer_audio_specific_config, opens_loas_frame,
 };
+use crate::atscpsip::{AtscSettings, MAX_MAJOR_CHANNEL, MAX_MINOR_CHANNEL, MAX_SHORT_NAME_UNITS};
+use crate::audioframe::ac3_audio_stream_descriptor;
 use crate::compositiondelay::SharedCompositionDelay;
 #[cfg(feature = "std")]
 use crate::dolbyvision::{DolbyVisionConfig, DolbyVisionSignalling, PROFILE_OF_ANOTHER_CODEC};
@@ -253,6 +255,72 @@ static PROPERTIES: &[PropertySpec] = &[
     ),
     LIVE_MUX_LATENCY_PROPERTY,
 ];
+
+static ATSC_PROPERTIES: &[PropertySpec] = &[
+    shared_property("pat-interval"),
+    shared_property("pmt-interval"),
+    PropertySpec::new(
+        "si-interval",
+        PropKind::Uint,
+        "PSIP (MGT, TVCT and STT) re-emission interval, ticks of the 90kHz clock (0 = once), plus before every video keyframe",
+    )
+    .with_default("9000"),
+    shared_property("pcr-interval"),
+    shared_property("bitrate"),
+    shared_property("transport-stream-id"),
+    shared_property("start-pid"),
+    shared_property("pmt-start-pid"),
+    shared_property("tables-version"),
+    shared_property("scte-35-pid"),
+    shared_property("scte-35-null-interval"),
+    shared_property("prog-map"),
+    PropertySpec::new(
+        "major-channel",
+        PropKind::Uint,
+        "major channel number of every program",
+    )
+    .with_default("1")
+    .with_range("1", "99"),
+    PropertySpec::new(
+        "minor-channel",
+        PropKind::Uint,
+        "minor channel number of the first program, the next programs count up from it",
+    )
+    .with_default("1")
+    .with_range("1", "999"),
+    PropertySpec::new(
+        "short-name",
+        PropKind::Str,
+        "channel name of a program without a service name in its tags, seven characters",
+    )
+    .with_default("g2g"),
+    PropertySpec::new(
+        "daylight-saving",
+        PropKind::Bool,
+        "daylight saving time is in effect, written in the system time table",
+    )
+    .with_default("false"),
+    LIVE_MUX_LATENCY_PROPERTY,
+];
+
+// a misspelled name fails the build
+const fn shared_property(name: &str) -> PropertySpec {
+    let mut index = 0;
+    while !same_text(PROPERTIES[index].name, name) {
+        index += 1;
+    }
+    PROPERTIES[index]
+}
+
+// `str` equality is not const
+const fn same_text(left: &str, right: &str) -> bool {
+    let (left, right) = (left.as_bytes(), right.as_bytes());
+    let mut at = 0;
+    while at < left.len() && at < right.len() && left[at] == right[at] {
+        at += 1;
+    }
+    at == left.len() && at == right.len()
+}
 
 #[derive(Debug, Clone, Copy)]
 struct TsMuxSettings {
@@ -746,6 +814,10 @@ pub struct TsMux {
     // per input, `None` for a pad left clear
     #[cfg(feature = "sample-aes")]
     sample_aes: Vec<Option<SampleAesPad>>,
+    // `None` for an MPEG-TS that is not ATSC
+    atsc: Option<AtscSettings>,
+    // per input, whether an ATSC stream's PMT entry has its AC-3 descriptor
+    ac3_declared: Vec<bool>,
 }
 
 impl TsMux {
@@ -785,7 +857,85 @@ impl TsMux {
             encryption: EncryptionSettings::default(),
             #[cfg(feature = "sample-aes")]
             sample_aes: (0..inputs).map(|_| None).collect(),
+            atsc: None,
+            ac3_declared: alloc::vec![false; inputs],
         }
+    }
+
+    // MPEG-2 or H.264 video and AC-3 audio with the A/65 channel and time tables
+    pub fn atsc(inputs: usize) -> Self {
+        Self {
+            atsc: Some(AtscSettings::default()),
+            ..Self::new(inputs)
+        }
+    }
+
+    fn stream_type(&self, caps: &Caps) -> Option<u8> {
+        let stream_type = stream_type_for(caps, self.klv_sync)?;
+        let in_atsc = matches!(
+            stream_type,
+            STREAM_TYPE_MPEG2_VIDEO | STREAM_TYPE_H264 | STREAM_TYPE_AC3
+        );
+        (self.atsc.is_none() || in_atsc).then_some(stream_type)
+    }
+
+    // A/53 part 3 puts the AC-3 descriptor in the PMT, and its fields come from the first frame
+    fn declare_atsc_ac3(&mut self, input: usize, frame: &Frame) -> Result<(), G2gError> {
+        let is_ac3 = self.stream_types[input] == Some(STREAM_TYPE_AC3);
+        if self.atsc.is_none() || !is_ac3 || self.ac3_declared[input] || !self.build_mux()? {
+            return Ok(());
+        }
+        let first = frame
+            .domain
+            .require_system_slice(short_type_name::<Self>())?;
+        let descriptor = ac3_audio_stream_descriptor(first).ok_or(G2gError::CapsMismatch)?;
+        if let Some(mux) = self.mux.as_mut() {
+            mux.set_stream_ac3_audio(input, &descriptor);
+        }
+        self.ac3_declared[input] = true;
+        Ok(())
+    }
+
+    fn set_atsc_property(&mut self, name: &str, value: &PropValue) -> Result<(), PropError> {
+        let settings = self.atsc.as_mut().ok_or(PropError::Unknown)?;
+        // the channel table is fixed when the muxer is built
+        if self.mux.is_some() {
+            return Err(PropError::ReadOnly);
+        }
+        let channel_number = |most: u16| {
+            let number = u16::try_from(value.as_uint().ok_or(PropError::Type)?);
+            number
+                .ok()
+                .filter(|number| (1..=most).contains(number))
+                .ok_or(PropError::Value)
+        };
+        match name {
+            "major-channel" => settings.major_channel = channel_number(MAX_MAJOR_CHANNEL)?,
+            "minor-channel" => settings.minor_channel = channel_number(MAX_MINOR_CHANNEL)?,
+            "short-name" => {
+                let short_name = value.as_str().ok_or(PropError::Type)?;
+                if short_name.encode_utf16().count() > MAX_SHORT_NAME_UNITS {
+                    return Err(PropError::Value);
+                }
+                settings.short_name = String::from(short_name);
+            }
+            "daylight-saving" => {
+                settings.daylight_saving = value.as_bool().ok_or(PropError::Type)?
+            }
+            _ => return Err(PropError::Unknown),
+        }
+        Ok(())
+    }
+
+    fn atsc_property(&self, name: &str) -> Option<PropValue> {
+        let settings = self.atsc.as_ref()?;
+        Some(match name {
+            "major-channel" => PropValue::Uint(u64::from(settings.major_channel)),
+            "minor-channel" => PropValue::Uint(u64::from(settings.minor_channel)),
+            "short-name" => PropValue::Str(settings.short_name.clone()),
+            "daylight-saving" => PropValue::Bool(settings.daylight_saving),
+            _ => return None,
+        })
     }
 
     /// Attach whole-service metadata: the service name ([`g2g_core::Tag::Title`]
@@ -1024,6 +1174,9 @@ impl TsMux {
                 }
             }
         }
+        if let Some(settings) = &self.atsc {
+            mux.set_atsc(settings.clone())?;
+        }
         self.mux = Some(mux);
         Ok(true)
     }
@@ -1228,7 +1381,7 @@ impl MultiInputElement for TsMux {
     }
 
     fn intercept_caps(&self, _input: usize, upstream_caps: &Caps) -> Result<Caps, G2gError> {
-        if stream_type_for(upstream_caps, self.klv_sync).is_some() {
+        if self.stream_type(upstream_caps).is_some() {
             Ok(upstream_caps.clone())
         } else {
             Err(G2gError::CapsMismatch)
@@ -1254,7 +1407,8 @@ impl MultiInputElement for TsMux {
         input: usize,
         absolute_caps: &Caps,
     ) -> Result<ConfigureOutcome, G2gError> {
-        let stream_type = stream_type_for(absolute_caps, self.klv_sync)
+        let stream_type = self
+            .stream_type(absolute_caps)
             .ok_or_else(|| refused_input(short_type_name::<Self>(), absolute_caps))?;
         // a mid-stream caps change of the same stream keeps how its AAC frames are carried
         if self.stream_types[input] != Some(stream_type) {
@@ -1292,6 +1446,14 @@ impl MultiInputElement for TsMux {
     }
 
     fn metadata(&self) -> ElementMetadata {
+        if self.atsc.is_some() {
+            return ElementMetadata::new(
+                "ATSC transport stream muxer",
+                "Codec/Muxer",
+                "Muxes video and AC-3 audio into an ATSC transport stream",
+                crate::AARON_BOXER,
+            );
+        }
         ElementMetadata::new(
             "MPEG-TS muxer",
             "Codec/Muxer",
@@ -1309,10 +1471,16 @@ impl MultiInputElement for TsMux {
     }
 
     fn properties(&self) -> &'static [PropertySpec] {
-        PROPERTIES
+        match self.atsc {
+            Some(_) => ATSC_PROPERTIES,
+            None => PROPERTIES,
+        }
     }
 
     fn set_property(&mut self, name: &str, value: PropValue) -> Result<(), PropError> {
+        if !self.properties().iter().any(|spec| spec.name == name) {
+            return Err(PropError::Unknown);
+        }
         if let Some(result) = self.settings.set_property(name, &value, self.mux.as_mut()) {
             return result;
         }
@@ -1377,6 +1545,9 @@ impl MultiInputElement for TsMux {
                 }
                 Ok(())
             }
+            "major-channel" | "minor-channel" | "short-name" | "daylight-saving" => {
+                self.set_atsc_property(name, &value)
+            }
             _ => self.deadline.set_property(name, value),
         }
     }
@@ -1398,7 +1569,9 @@ impl MultiInputElement for TsMux {
                     .map(|iv| crate::textencoding::hex_encode(&iv))
                     .unwrap_or_default(),
             )),
-            _ => self.deadline.get_property(name),
+            _ => self
+                .atsc_property(name)
+                .or_else(|| self.deadline.get_property(name)),
         }
     }
 
@@ -1471,6 +1644,7 @@ impl MultiInputElement for TsMux {
                     if let Some(s) = frame.domain.as_system_slice() {
                         self.declare_sample_aes(input, s)?;
                     }
+                    self.declare_atsc_ac3(input, &frame)?;
                     // the PMT's Opus descriptor states the channel count
                     if let Some(channels) = self.opus[input] {
                         audio_track_params(

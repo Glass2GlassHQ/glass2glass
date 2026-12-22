@@ -461,6 +461,28 @@ pub(crate) fn ac3_specific_box(frame: &[u8]) -> Option<alloc::vec::Vec<u8>> {
     Some(w.into_bytes())
 }
 
+// A/52 A.4.3: the AC-3_audio_stream_descriptor of the stream `frame` belongs to
+pub(crate) fn ac3_audio_stream_descriptor(frame: &[u8]) -> Option<alloc::vec::Vec<u8>> {
+    const DESC_TAG_AC3_AUDIO_STREAM: u8 = 0x81;
+    let header = ac3_header(frame)?;
+    let mut w = crate::annexb::BitWriter::default();
+    w.write_bits(u32::from(frame[4] >> 6), 3); // sample_rate_code
+    w.write_bits(u32::from(frame[5] >> 3), 5); // bsid
+    w.write_bits(u32::from(header.bit_rate_code), 6);
+    w.write_bits(0, 2); // surround_mode, not indicated
+    w.write_bits(u32::from(frame[5] & 0x07), 3); // bsmod
+    w.write_bits(u32::from(header.acmod), 4); // num_channels
+    w.write_bits(1, 1); // full_svc
+    w.write_bits(0xFF, 8); // langcod, deprecated
+    if header.acmod == 0 {
+        w.write_bits(0xFF, 8); // langcod2
+    }
+    let body = w.into_bytes();
+    let mut descriptor = alloc::vec![DESC_TAG_AC3_AUDIO_STREAM, body.len() as u8];
+    descriptor.extend(body);
+    Some(descriptor)
+}
+
 /// Length in bytes of the AC-3 syncframe starting at `buf`, for the callers that
 /// only split a stream into frames.
 pub(crate) fn ac3_frame_len(buf: &[u8]) -> Option<usize> {
