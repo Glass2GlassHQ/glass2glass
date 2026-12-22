@@ -291,6 +291,7 @@ impl FlvMuxN {
                 AudioFormat::Opus => Some(FlvCodec::Opus),
                 AudioFormat::Flac => Some(FlvCodec::Flac),
                 AudioFormat::Ac3 => Some(FlvCodec::Ac3),
+                AudioFormat::Eac3 => Some(FlvCodec::Eac3),
                 _ => None,
             },
             _ => None,

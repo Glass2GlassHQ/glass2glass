@@ -119,6 +119,8 @@ pub enum FlvCodec {
     Flac,
     // Enhanced RTMP `ac-3`
     Ac3,
+    // Enhanced RTMP `ec-3`
+    Eac3,
 }
 
 impl FlvCodec {
@@ -141,7 +143,8 @@ impl FlvCodec {
             | FlvCodec::Mulaw
             | FlvCodec::Opus
             | FlvCodec::Flac
-            | FlvCodec::Ac3 => FlvTrack::Audio,
+            | FlvCodec::Ac3
+            | FlvCodec::Eac3 => FlvTrack::Audio,
         }
     }
 
@@ -165,7 +168,8 @@ impl FlvCodec {
             | FlvCodec::Vp9
             | FlvCodec::Opus
             | FlvCodec::Flac
-            | FlvCodec::Ac3 => {
+            | FlvCodec::Ac3
+            | FlvCodec::Eac3 => {
                 unreachable!("Enhanced RTMP codecs are named by fourcc, not a codec id")
             }
         }
@@ -205,6 +209,7 @@ impl FlvCodec {
             FlvCodec::Opus => Some(b"Opus"),
             FlvCodec::Flac => Some(b"fLaC"),
             FlvCodec::Ac3 => Some(b"ac-3"),
+            FlvCodec::Eac3 => Some(b"ec-3"),
             _ => None,
         }
     }
@@ -216,6 +221,7 @@ impl FlvCodec {
             b"Opus" => Some(FlvCodec::Opus),
             b"fLaC" => Some(FlvCodec::Flac),
             b"ac-3" => Some(FlvCodec::Ac3),
+            b"ec-3" => Some(FlvCodec::Eac3),
             _ => None,
         }
     }
@@ -230,6 +236,7 @@ impl FlvCodec {
                 | FlvCodec::Opus
                 | FlvCodec::Flac
                 | FlvCodec::Ac3
+                | FlvCodec::Eac3
         )
     }
 
@@ -276,7 +283,8 @@ fn payload_offset(codec: FlvCodec) -> usize {
         | FlvCodec::Vp9
         | FlvCodec::Opus
         | FlvCodec::Flac
-        | FlvCodec::Ac3 => {
+        | FlvCodec::Ac3
+        | FlvCodec::Eac3 => {
             unreachable!("Enhanced RTMP codecs never arrive in a legacy tag")
         }
     }
@@ -2110,7 +2118,7 @@ mod tests {
             &[
                 (b"mp4a", 1, b"aac"),
                 (b".mp3", 2, b"mp3"),
-                (b"ec-3", 4, b"eac3"),
+                (b"ac-4", 4, b"ac4"),
             ],
         );
         let codecs: Vec<(u8, FlvCodec)> = demux_audio(&body)
@@ -2120,7 +2128,7 @@ mod tests {
         assert_eq!(
             codecs,
             [(1, FlvCodec::Aac), (2, FlvCodec::Mp3)],
-            "E-AC-3 is skipped"
+            "a fourcc with no FlvCodec is skipped"
         );
     }
 

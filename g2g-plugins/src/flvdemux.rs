@@ -50,7 +50,7 @@ use crate::aacparse::{adts_from_asc, audio_specific_config_info, is_raw_aac_conf
 use crate::annexb::{
     length_prefixed_nal_units, parse_avcc, parse_hvcc, prepend_param_sets, starts_with_param_set,
 };
-use crate::audioframe::ac3_header;
+use crate::audioframe::{ac3_header, eac3_access_unit};
 use crate::av1parse::{has_sequence_header, parse_av1c_config};
 use crate::avidemux::{is_pcm, pcm_alternatives};
 use crate::bereader::{take_be_u16, take_be_u32};
@@ -99,6 +99,8 @@ pub enum FlvStream {
     Flac,
     // the Enhanced RTMP `ac-3` audio track
     Ac3,
+    // the Enhanced RTMP `ec-3` audio track
+    Eac3,
 }
 
 /// The video track's decoder config, parsed from the `avcC` side channel.
@@ -289,11 +291,12 @@ impl StreamEmitter {
             | FlvCodec::Mulaw
             | FlvCodec::Opus
             | FlvCodec::Flac
-            | FlvCodec::Ac3 => {
+            | FlvCodec::Ac3
+            | FlvCodec::Eac3 => {
                 // Announce the concrete channel layout / sample rate once,
                 // refining the sentinel negotiation caps, before the first
                 // audio frame (the MP4-demuxer pattern). AAC, Opus and FLAC
-                // state theirs in the config, AC-3 in each frame, and the legacy
+                // state theirs in the config, AC-3 and E-AC-3 in each frame, and the legacy
                 // codecs in the audio tag flags.
                 if !self.audio_caps_announced {
                     self.audio_caps_announced = true;
@@ -310,6 +313,8 @@ impl StreamEmitter {
                             .map(|info| (info.channels, info.sample_rate)),
                         FlvCodec::Ac3 => ac3_header(&unit.data)
                             .map(|header| (header.channels(), header.sample_rate)),
+                        FlvCodec::Eac3 => eac3_access_unit(&unit.data)
+                            .map(|unit| (unit.channels(), unit.sample_rate)),
                         _ => demux
                             .audio_params()
                             .filter(|_| self.track_id == LEGACY_AUDIO_TRACK),
@@ -489,6 +494,7 @@ impl FlvDemux {
             FlvStream::Opus => audio(AudioFormat::Opus),
             FlvStream::Flac => audio(AudioFormat::Flac),
             FlvStream::Ac3 => audio(AudioFormat::Ac3),
+            FlvStream::Eac3 => audio(AudioFormat::Eac3),
         }
     }
 
@@ -512,6 +518,7 @@ impl FlvDemux {
             FlvStream::Opus => FlvCodec::Opus,
             FlvStream::Flac => FlvCodec::Flac,
             FlvStream::Ac3 => FlvCodec::Ac3,
+            FlvStream::Eac3 => FlvCodec::Eac3,
         }
     }
 
@@ -999,7 +1006,7 @@ impl MultiOutputElement for FlvDemuxN {
 static FLVDEMUX_PROPS: &[PropertySpec] = &[PropertySpec::new(
     "stream",
     PropKind::Str,
-    "elementary stream to emit: h264 | h265 | av1 | vp9 | sorenson | vp6 | vp6a | aac | mp3 | opus | flac | ac3 | speex | pcm-u8 | pcm-s16le | alaw | mulaw",
+    "elementary stream to emit: h264 | h265 | av1 | vp9 | sorenson | vp6 | vp6a | aac | mp3 | opus | flac | ac3 | eac3 | speex | pcm-u8 | pcm-s16le | alaw | mulaw",
 )];
 
 /// The stream each codec an FLV tag names is forwarded on, the inverse of
@@ -1023,6 +1030,7 @@ fn stream_of_codec(codec: FlvCodec) -> FlvStream {
         FlvCodec::Opus => FlvStream::Opus,
         FlvCodec::Flac => FlvStream::Flac,
         FlvCodec::Ac3 => FlvStream::Ac3,
+        FlvCodec::Eac3 => FlvStream::Eac3,
     }
 }
 
@@ -1059,6 +1067,7 @@ fn flv_stream_from_str(s: &str) -> Option<FlvStream> {
         "opus" => Some(FlvStream::Opus),
         "flac" => Some(FlvStream::Flac),
         "ac3" => Some(FlvStream::Ac3),
+        "eac3" => Some(FlvStream::Eac3),
         _ => None,
     }
 }
@@ -1083,12 +1092,13 @@ pub(crate) fn flv_stream_to_str(stream: FlvStream) -> &'static str {
         FlvStream::Opus => "opus",
         FlvStream::Flac => "flac",
         FlvStream::Ac3 => "ac3",
+        FlvStream::Eac3 => "eac3",
     }
 }
 
 // H.264 first: the auto-plugger prefers the leading alternative, and it is the codec a
 // modern FLV carries
-const FLV_STREAMS: [FlvStream; 17] = [
+const FLV_STREAMS: [FlvStream; 18] = [
     FlvStream::H264,
     FlvStream::Aac,
     FlvStream::H265,
@@ -1106,6 +1116,7 @@ const FLV_STREAMS: [FlvStream; 17] = [
     FlvStream::Opus,
     FlvStream::Flac,
     FlvStream::Ac3,
+    FlvStream::Eac3,
 ];
 
 #[cfg(feature = "std")]

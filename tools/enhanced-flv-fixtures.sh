@@ -8,7 +8,7 @@
 # ffmpeg writes the single-track hvc1, av01 and vp09 files, gst's eflvmux the
 # two-track file (legacy H.264 on track 0, multitrack hvc1 on track 1). ffmpeg's
 # framemd5 of each decoded track, in I420, is what g2g's decode must match.
-# ffmpeg also writes the single-track Opus, fLaC and ac-3 audio files.
+# ffmpeg also writes the single-track Opus, fLaC, ac-3 and ec-3 audio files.
 set -euo pipefail
 
 fixtures="$(cd "$(dirname "$0")/.." && pwd)/g2g-plugins/tests/fixtures"
@@ -40,7 +40,7 @@ for track in 0 1; do
 done
 
 tone="sine=frequency=440:duration=0.2:sample_rate=48000"
-for codec in libopus flac ac3; do
+for codec in libopus flac ac3 eac3; do
     ffmpeg -hide_banner -loglevel error -y -f lavfi -i "$tone" -ac 2 -c:a "$codec" \
         "$fixtures/flv_${codec#lib}_48k.flv"
 done

@@ -17,7 +17,7 @@ use g2g_core::runtime::{parse_launch, run_graph};
 use g2g_core::PipelineClock;
 use g2g_plugins::registry::default_registry;
 
-const CODECS: [&str; 3] = ["opus", "flac", "ac3"];
+const CODECS: [&str; 4] = ["opus", "flac", "ac3", "eac3"];
 
 struct ZeroClock;
 impl PipelineClock for ZeroClock {

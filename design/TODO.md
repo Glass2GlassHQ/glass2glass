@@ -347,7 +347,6 @@ libraries installed.
 - **FLV:** Speex decode (no Speex encoder exists anywhere to build a validated
   decode vector, and gst's header-in-tag layout is rejected by libavcodec, so
   wiring a decoder would be an unvalidated claim).
-- **Enhanced RTMP:** E-AC-3 (`ec-3`) audio once g2g has an E-AC-3 caps format.
 - **AV1 in MPEG-TS:** write the AOM spec's 'AV01' `registration_descriptor`
   instead of GStreamer's 'AV1G' once any demuxer reads the former (GStreamer's
   `tsdemux` activates no program for an 'AV01' stream, and ffmpeg's muxer writes
