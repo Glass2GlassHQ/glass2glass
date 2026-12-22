@@ -223,8 +223,6 @@ libraries installed.
   stop arriving, and rebuild the pads when a later announcement changes the
   SDP, as gst's sapsrc does.
 
-- **RTP over QUIC (RoQ):** implement after the draft becomes an RFC with an
-  assigned ALPN. Candidate peers: mengelbart/roq (Go), meetecho/imquic.
 - **RTMP authentication:** publish through `rtmpsink`'s Adobe and Limelight
   (llnw) auth to a real Wowza or Limelight server.
 - **RTMP:** multiple NetStreams over one connection. Deferred by design: it needs
