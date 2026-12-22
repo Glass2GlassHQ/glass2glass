@@ -174,7 +174,7 @@ fn held_back(outcome: PushOutcome) -> bool {
 
 /// Push a control packet, repeating it when the arm held it back. The packet is
 /// rebuilt rather than cloned: `PipelinePacket` is not `Clone`.
-async fn push_control(
+pub(crate) async fn push_control(
     out: &mut dyn OutputSink,
     mut packet: impl FnMut() -> PipelinePacket,
 ) -> Result<(), G2gError> {
