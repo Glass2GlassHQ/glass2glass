@@ -2771,6 +2771,18 @@ static DASHSINK_PROPS: &[PropertySpec] = &[
     crate::routesettings::ATSC_SERVICE_NAME_PROPERTY,
     #[cfg(feature = "route")]
     crate::routesettings::ATSC_BSID_PROPERTY,
+    #[cfg(feature = "route")]
+    crate::routesettings::ATSC_GLOBAL_SERVICE_ID_PROPERTY,
+    #[cfg(feature = "route")]
+    crate::routesettings::ATSC_SERVICE_CATEGORY_PROPERTY,
+    #[cfg(feature = "route")]
+    crate::routesettings::ATSC_MAJOR_CHANNEL_PROPERTY,
+    #[cfg(feature = "route")]
+    crate::routesettings::ATSC_MINOR_CHANNEL_PROPERTY,
+    #[cfg(feature = "route")]
+    crate::routesettings::ATSC_UTC_OFFSET_PROPERTY,
+    #[cfg(feature = "route")]
+    crate::routesettings::ATSC_DAYLIGHT_SAVING_PROPERTY,
 ];
 
 #[cfg(test)]

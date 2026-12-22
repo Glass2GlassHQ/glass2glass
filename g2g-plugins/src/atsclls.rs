@@ -20,7 +20,9 @@ const SERVICE_LIST_TABLE_ID: u8 = 1;
 // the table id, group id, group count less one and table version
 const LLS_HEADER_LEN: usize = 4;
 const SLS_PROTOCOL_ROUTE: &str = "1";
-const LINEAR_AUDIO_VIDEO_SERVICE: u8 = 1;
+const SYSTEM_TIME_TABLE_ID: u8 = 3;
+// IERS Bulletin C 72: 37 seconds from 2017 until further notice
+const TAI_MINUS_UTC_SECONDS: i16 = 37;
 pub(crate) const MAX_SHORT_SERVICE_NAME_LEN: usize = 7;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,6 +30,46 @@ pub(crate) struct AtscService {
     pub(crate) id: u16,
     pub(crate) short_name: String,
     pub(crate) broadcast_stream_id: u16,
+    pub(crate) global_id: String,
+    pub(crate) category: u8,
+    pub(crate) channel: Option<ChannelNumber>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ChannelNumber {
+    pub(crate) major: u16,
+    pub(crate) minor: u16,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StationTime {
+    pub(crate) utc_offset_minutes: i16,
+    pub(crate) daylight_saving: bool,
+}
+
+fn low_level_table(table_id: u8, xml: &str) -> Result<Vec<u8>, G2gError> {
+    // table group 0 of one, and version 1
+    let mut table = Vec::from([table_id, 0, 0, 1]);
+    table.extend(gzip(xml.as_bytes())?);
+    Ok(table)
+}
+
+// A/331 6.4
+pub(crate) fn system_time_table(station: StationTime) -> Result<Vec<u8>, G2gError> {
+    let minutes = station.utc_offset_minutes.unsigned_abs();
+    let xml = alloc::format!(
+        concat!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
+            "<SystemTime xmlns=\"tag:atsc.org,2016:XMLSchemas/ATSC3/Delivery/SYSTIME/1.0/\"",
+            " currentUtcOffset=\"{tai_minus_utc}\" utcLocalOffset=\"{sign}PT{hours}H{minutes}M\" dsStatus=\"{daylight}\"/>\n",
+        ),
+        tai_minus_utc = TAI_MINUS_UTC_SECONDS,
+        sign = if station.utc_offset_minutes < 0 { "-" } else { "" },
+        hours = minutes / 60,
+        minutes = minutes % 60,
+        daylight = station.daylight_saving,
+    );
+    low_level_table(SYSTEM_TIME_TABLE_ID, &xml)
 }
 
 pub(crate) fn service_list_table(
@@ -35,11 +77,18 @@ pub(crate) fn service_list_table(
     session: SocketAddr,
     source: IpAddr,
 ) -> Result<Vec<u8>, G2gError> {
+    let channel = service.channel.map(|channel| {
+        alloc::format!(
+            " majorChannelNo=\"{}\" minorChannelNo=\"{}\"",
+            channel.major,
+            channel.minor
+        )
+    });
     let xml = alloc::format!(
         concat!(
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
             "<SLT xmlns=\"tag:atsc.org,2016:XMLSchemas/ATSC3/Delivery/SLT/1.0/\" bsid=\"{bsid}\">\n",
-            " <Service serviceId=\"{id}\" sltSvcSeqNum=\"0\" serviceCategory=\"{category}\" shortServiceName=\"{name}\">\n",
+            " <Service serviceId=\"{id}\" globalServiceID=\"{global_id}\" sltSvcSeqNum=\"0\"{channel} serviceCategory=\"{category}\" shortServiceName=\"{name}\">\n",
             "  <BroadcastSvcSignaling slsProtocol=\"{protocol}\" slsDestinationIpAddress=\"{address}\"",
             " slsDestinationUdpPort=\"{port}\" slsSourceIpAddress=\"{source}\"/>\n",
             " </Service>\n",
@@ -47,16 +96,16 @@ pub(crate) fn service_list_table(
         ),
         bsid = service.broadcast_stream_id,
         id = service.id,
-        category = LINEAR_AUDIO_VIDEO_SERVICE,
+        global_id = xml_escape(&service.global_id),
+        channel = channel.unwrap_or_default(),
+        category = service.category,
         name = xml_escape(&service.short_name),
         protocol = SLS_PROTOCOL_ROUTE,
         address = session.ip(),
         port = session.port(),
         source = source,
     );
-    let mut table = Vec::from([SERVICE_LIST_TABLE_ID, 0, 0, 1]);
-    table.extend(gzip(xml.as_bytes())?);
-    Ok(table)
+    low_level_table(SERVICE_LIST_TABLE_ID, &xml)
 }
 
 // the ROUTE session of the service with this id, or of the first one with a ROUTE session
@@ -110,6 +159,9 @@ mod tests {
             id: 1001,
             short_name: "g2g".into(),
             broadcast_stream_id: 800,
+            global_id: "urn:example:1001".into(),
+            category: 1,
+            channel: None,
         };
         let source = IpAddr::V4(Ipv4Addr::LOCALHOST);
         let table = service_list_table(&service, session, source).unwrap();

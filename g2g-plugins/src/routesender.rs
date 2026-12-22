@@ -18,7 +18,9 @@ use tokio::sync::{oneshot, watch};
 
 use g2g_core::G2gError;
 
-use crate::atsclls::{service_list_table, AtscService, LLS_ENDPOINT};
+use crate::atsclls::{
+    service_list_table, system_time_table, AtscService, StationTime, LLS_ENDPOINT,
+};
 use crate::filesink::io_err;
 use crate::flutewrite::FluteObject;
 use crate::fmp4segment::segment_bits_per_second;
@@ -37,7 +39,7 @@ const SEND_TIME_PERCENT: u32 = 90;
 const MEDIA_CLOCK_SPEEDUP_PER_THOUSAND: u64 = 1;
 // one segment on the wire and one waiting, past that the source is faster than real time
 const MAX_UNSENT_SEGMENTS: u64 = 2;
-// A/331 6.3 repeats the service list table at least every five seconds, GPAC sends it every second
+// A/331 6.3 and 6.4 repeat the tables at least every five seconds, GPAC sends them every second
 const ANNOUNCEMENT_PERIOD: Duration = Duration::from_secs(1);
 const SIGNALLING_REPEAT: Duration = Duration::from_millis(100);
 
@@ -127,6 +129,7 @@ pub(crate) struct RouteDestination {
     pub(crate) multicast_ifaces: Vec<String>,
     // announced on the ATSC 3.0 low level signalling address
     pub(crate) service: Option<AtscService>,
+    pub(crate) station_time: StationTime,
 }
 
 impl RouteDestination {
@@ -164,7 +167,10 @@ impl RouteDestination {
         let source = probe.local_addr().map_err(io_err)?.ip();
         Ok(Some(Announcement {
             socket: self.socket(LLS_ENDPOINT).map_err(io_err)?,
-            table: service_list_table(service, self.session, source)?,
+            tables: [
+                system_time_table(self.station_time)?,
+                service_list_table(service, self.session, source)?,
+            ],
             next_send: Instant::now(),
         }))
     }
@@ -173,7 +179,7 @@ impl RouteDestination {
 #[derive(Debug)]
 struct Announcement {
     socket: UdpSocket,
-    table: Vec<u8>,
+    tables: [Vec<u8>; 2],
     next_send: Instant,
 }
 
@@ -181,7 +187,9 @@ impl Announcement {
     fn send_due(&mut self) -> io::Result<Instant> {
         let now = Instant::now();
         if now >= self.next_send {
-            self.socket.send_to(&self.table, LLS_ENDPOINT)?;
+            for table in &self.tables {
+                self.socket.send_to(table, LLS_ENDPOINT)?;
+            }
             self.next_send = now + ANNOUNCEMENT_PERIOD;
         }
         Ok(self.next_send)
