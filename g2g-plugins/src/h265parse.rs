@@ -188,9 +188,13 @@ fn with_sps_rbsp<'a, T>(
 /// level_idc, then the constraint bytes. Main profile, progressive, main tier,
 /// level 3.1 gives `"hev1.1.6.L93.B0"`. `None` if the access unit carries no
 /// parsable SPS.
-// Only the WebCodecs decoder (wasm) needs this; the parser itself uses the
+// Only the WebCodecs decoder (wasm) and hlsmultivariantsink need this, the parser itself uses the
 // geometry. Gated so the always-compiled module stays warning-clean elsewhere.
-#[cfg(any(test, all(target_arch = "wasm32", feature = "web-codecs")))]
+#[cfg(any(
+    test,
+    feature = "std",
+    all(target_arch = "wasm32", feature = "web-codecs")
+))]
 pub(crate) fn h265_codec_string(au: &[u8]) -> Option<String> {
     let ptl = with_sps_rbsp(crate::annexb::nal_units_any(au), |rbsp| {
         parse_h265_sps_head(rbsp).map(|(head, _)| head.ptl)

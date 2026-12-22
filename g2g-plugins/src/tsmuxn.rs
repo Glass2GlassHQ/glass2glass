@@ -133,7 +133,7 @@ static PROPERTIES: &[PropertySpec] = &[
     PropertySpec::new(
         "pat-interval",
         PropKind::Uint,
-        "PAT/PMT re-emission interval, ticks of the 90kHz clock (0 = once)",
+        "PAT/PMT re-emission interval, ticks of the 90kHz clock (0 = once), plus before every video keyframe",
     )
     .with_default("9000"),
     // The PAT and PMT are emitted as a pair, so this shares the cadence.
@@ -146,7 +146,7 @@ static PROPERTIES: &[PropertySpec] = &[
     PropertySpec::new(
         "si-interval",
         PropKind::Uint,
-        "SDT re-emission interval, ticks of the 90kHz clock (0 = once)",
+        "SDT re-emission interval, ticks of the 90kHz clock (0 = once), plus before every video keyframe",
     )
     .with_default("9000"),
     PropertySpec::new(
@@ -1399,6 +1399,10 @@ impl MultiInputElement for TsMux {
                     .dts()
                     .filter(|&dts_ns| dts_ns != frame.timing.pts_ns)
                     .map(|dts_ns| ns_to_ticks(dts_ns, PES_CLOCK_HZ));
+                // ffmpeg also repeats the PAT and PMT at each video keyframe, so an HLS segment or I-frame cut there opens with them
+                if frame.timing.keyframe && self.is_video(stream) {
+                    self.mux.as_mut().expect("built above").resend_tables();
+                }
                 let ts = self.mux.as_mut().expect("built above").push_au_on(
                     stream,
                     &access_unit,

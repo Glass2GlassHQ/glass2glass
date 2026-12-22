@@ -740,11 +740,14 @@ impl HlsSink {
     /// One MPEG-TS input frame: a whole access unit's packets. The keyframe flag
     /// says whether it may open a segment.
     fn push_ts(&mut self, bytes: &[u8], pts_ns: u64, keyframe: bool) -> Result<(), G2gError> {
+        let keyframe_offset_ns = pts_ns.saturating_sub(self.segment_start_pts_ns);
         // an empty segment never cuts, that would write a zero-length file at the first keyframe
         if keyframe
             && !self.open_segment.is_empty()
-            && self.open_duration_ns >= self.target_duration_ns()
+            && keyframe_offset_ns >= self.target_duration_ns()
         {
+            // the keyframe ends the segment, the delta of an interleaved audio frame would misstate its length
+            self.open_duration_ns = keyframe_offset_ns;
             self.close_open_ts_segment()?;
         }
         if self.open_segment.is_empty() {

@@ -275,7 +275,8 @@ libraries installed.
   `hlssrc` key handle to it and to `fmp4demux`.
 - A `.ttml` file writer: `ttmlenc` writes one document per cue, so
   `ttmlenc ! filesink` does not make one TTML file.
-- `hlsmultivariantsink` MPEG-TS variants, and I-frame playlists.
+- `hlsmultivariantsink` CODECS for AC-3, E-AC-3 and MP3 streams in an MPEG-TS variant.
+- `hlsmultivariantsink` and `hlssink` I-frame playlists.
 - `dashsink` H.265 tile sets: one init segment holding the tile base and tile
   tracks, a segment stream per track, the SRD (`urn:mpeg:dash:srd:2014`)
   descriptors and `dependencyId` GPAC writes, and tile-adaptive playback in

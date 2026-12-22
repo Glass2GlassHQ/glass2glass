@@ -754,7 +754,7 @@ pub(crate) fn ts_stream_to_str(stream: TsStream) -> &'static str {
 /// The [`TsStream`] a demuxer forwards for a PMT elementary stream, or `None` for
 /// one g2g does not forward. Takes the whole [`ElementaryStream`] because a private
 /// (0x06) stream is only Opus when its descriptors carried the 'Opus' registration.
-fn es_to_ts_stream(es: &crate::mpegts::ElementaryStream) -> Option<TsStream> {
+pub(crate) fn es_to_ts_stream(es: &crate::mpegts::ElementaryStream) -> Option<TsStream> {
     match es.stream_type {
         STREAM_TYPE_H264 => Some(TsStream::H264),
         STREAM_TYPE_H265 => Some(TsStream::H265),

@@ -341,6 +341,8 @@ and 0x04 as MP2, and `mpegaudioparse` refines that to MP3 from the layer bits.
 Tables repeat. The PAT and every PMT go out together every `pat-interval`
 (`pmt-interval` is the same cadence), and the SDT every `si-interval`, both in
 90 kHz ticks with GStreamer's default of 9000 (100 ms). 0 writes a table once.
+`tsmux` also writes them ahead of every video keyframe, as ffmpeg does, so an
+`hlssink` segment opens with the PAT and PMT.
 
 The PCR cadence (`pcr-interval`, default 3600 ticks) is per program. On an
 access unit of any stream of a program whose PCR is due, the PCR rides the PES's
@@ -2404,7 +2406,9 @@ either carrier.
 A segment may only start at a keyframe and closes at the first one at or past
 `target-duration`, where `0` cuts at every keyframe. For MPEG-TS one input frame
 is one access unit, so `FrameTiming::keyframe` marks the candidates and the frame
-PTSs give the durations. For fMP4 the stream is walked as boxes, a `moof` whose
+PTSs give the durations: a segment cut at a keyframe lasts from its first PTS to
+that keyframe's, since the PTS step of an interleaved audio frame says nothing
+about the video. For fMP4 the stream is walked as boxes, a `moof` whose
 first sample is a sync sample opens a fragment and is a candidate, and the `trun`
 durations in the track timescale give the exact segment length, with `ftyp` and
 `moov` split off once into the `#EXT-X-MAP` init segment. Nothing is added or
@@ -2481,7 +2485,8 @@ playlist over one media playlist per input, as gst-plugins-rs's
 `hlsmultivariantsink` does over `hlscmafsink`. Each input is an `HlsSink`, so
 segmenting, the playlist window, `max-files`, `key-uri`, `fairplay-key-uri` and
 HTTP publishing are the same code. Every distinct key the inputs use is listed
-once as an `#EXT-X-SESSION-KEY`. Inputs take CMAF track files from `mp4mux cmaf=true`. A
+once as an `#EXT-X-SESSION-KEY`. Inputs take CMAF track files from `mp4mux cmaf=true`
+or MPEG-TS from `tsmux`. A
 subtitle rendition also takes timed text cues and writes WebVTT segments:
 ffmpeg's HLS demuxer reads a SUBTITLES rendition only as WebVTT text and rejects
 `wvtt` fMP4 segments. Fed an IMSC1 track (`ttmlenc ! mp4mux cmaf=true`), it
@@ -2496,11 +2501,15 @@ fails to open such a multivariant playlist, and GPAC reads both renditions
 variant, on a rendition missing `group-id` or `name`, on a duplicate name in a
 group, and on a variant naming a group with no rendition. The playlist is written
 once every input has a segment and rewritten when a measured `BANDWIDTH` grows.
-`CODECS` lists the variant's codec and those of the renditions it names, read
-from each init segment, and `RESOLUTION` comes from the video sample entry.
+`CODECS` lists the variant's codecs and those of the renditions it names, read
+from each init segment, and `RESOLUTION` comes from the video sample entry. An
+MPEG-TS input is read through a `TsDemuxer` until every audio and video stream
+of its PMT has named its codec, H.264 and H.265 (as `hvc1`, which gst's
+`hlsmultivariantsink` also writes) from the SPS and AAC from the ADTS header,
+and any other audio or video stream fails the input.
 `hlssrc` plays the variant its bandwidth cap allows, and ffprobe reads the
 multivariant playlist with its audio and WebVTT renditions
-(`m2788_hlsmultivariantsink`).
+(`m2788_hlsmultivariantsink`, `m2827_hls_ts_variants`).
 
 ### dashsink
 

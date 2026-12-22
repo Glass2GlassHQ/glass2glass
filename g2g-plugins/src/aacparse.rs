@@ -980,13 +980,13 @@ impl AacInfo {
 /// The decoded fields of one ADTS header.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct AdtsHeader {
-    sample_rate: u32,
-    channels: u8,
+    pub(crate) sample_rate: u32,
+    pub(crate) channels: u8,
     /// Bytes this access unit occupies, header and any CRC included.
     pub(crate) frame_len: usize,
     /// Bytes of header ahead of the payload: 7, or 9 with a CRC.
     pub(crate) header_len: usize,
-    profile: u8,
+    pub(crate) profile: u8,
     freq_index: u8,
     channel_config: u8,
 }

@@ -2577,8 +2577,12 @@ pub mod webcamerasrc;
 #[cfg(all(target_arch = "wasm32", feature = "web-gpu"))]
 pub mod webgpucanvassink;
 
-// WebCodecs H.264 codec string, used by WebCodecsDecode.
-#[cfg(any(test, all(target_arch = "wasm32", feature = "web-codecs")))]
+// RFC 6381 H.264 codec string, used by WebCodecsDecode and hlsmultivariantsink.
+#[cfg(any(
+    test,
+    feature = "std",
+    all(target_arch = "wasm32", feature = "web-codecs")
+))]
 mod h264util;
 
 // Embassy RTOS clock backend (M43): the embedded deployment-profile clock over

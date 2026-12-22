@@ -2,8 +2,8 @@
 //
 // SPDX-License-Identifier: MPL-2.0
 
-//! H.264 helper for `WebCodecsDecode`: build the WebCodecs `codec` string from
-//! the SPS. NAL splitting is shared via [`crate::annexb`]. Pure and
+//! H.264 helper for `WebCodecsDecode` and `hlsmultivariantsink`: build the
+//! RFC 6381 `codec` string from the SPS. NAL splitting is shared via [`crate::annexb`]. Pure and
 //! host-testable; the element itself only runs in a browser.
 
 use alloc::string::String;

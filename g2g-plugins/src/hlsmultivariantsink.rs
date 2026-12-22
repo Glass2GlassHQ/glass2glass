@@ -19,13 +19,22 @@ use g2g_core::{
     PropValue, PropertySpec, TextFormat,
 };
 
+use crate::aacparse::adts_header;
 use crate::filesink::path_io_err;
+use crate::h264parse::H264Codec;
+use crate::h264util::h264_codec_string;
+use crate::h265parse::{h265_codec_string, H265Codec};
 use crate::hls::{write_master, MasterPlaylist, MediaType, Rendition, Variant};
 use crate::hlssink::HlsSink;
 #[cfg(feature = "http-server")]
 use crate::hlssink::{basename, PLAYLIST_CONTENT_TYPE};
 use crate::mp4box::{find_box, sample_entries, sample_entry_info, SampleEntryInfo};
+use crate::mpegts::{
+    TsDemuxer, TsPacketSplitter, STREAM_TYPE_AAC, STREAM_TYPE_H264, STREAM_TYPE_H265,
+};
+use crate::nalparse::{NalCodec, SpsGeometry};
 use crate::padprop::split_pad_name;
+use crate::tsdemux::es_to_ts_stream;
 
 #[cfg(feature = "http-server")]
 const HTTP_DEFAULT_ADDRESS: &str = "localhost";
@@ -47,14 +56,19 @@ struct StreamSettings {
 }
 
 impl StreamSettings {
-    // a subtitle rendition takes timed text cues for WebVTT segments or an IMSC1 CMAF track file, every other input a CMAF track file
+    // a subtitle rendition takes timed text cues for WebVTT segments or an IMSC1 CMAF track file, every other input a CMAF track file or MPEG-TS
     fn input_caps(&self) -> Vec<Caps> {
         let cmaf = Caps::ByteStream {
             encoding: ByteStreamEncoding::IsoBmff,
         };
         match self.rendition {
             Some(MediaType::Subtitles) => Vec::from([WEBVTT_CUES, cmaf]),
-            _ => Vec::from([cmaf]),
+            _ => Vec::from([
+                cmaf,
+                Caps::ByteStream {
+                    encoding: ByteStreamEncoding::MpegTs,
+                },
+            ]),
         }
     }
 
@@ -74,6 +88,94 @@ fn non_empty(text: &str) -> Option<String> {
     (!text.is_empty()).then(|| String::from(text))
 }
 
+fn segment_extension(caps: &Caps) -> &'static str {
+    match caps {
+        Caps::Text { .. } => "vtt",
+        Caps::ByteStream {
+            encoding: ByteStreamEncoding::MpegTs,
+        } => "ts",
+        _ => "m4s",
+    }
+}
+
+fn ts_track_info(stream_type: u8, unit: &[u8]) -> Result<Option<SampleEntryInfo>, G2gError> {
+    let video = |codecs: Option<String>, geometry: Option<SpsGeometry>| {
+        // units ahead of the first SPS name no codec
+        let (Some(codecs), Some(geometry)) = (codecs, geometry) else {
+            return Ok(None);
+        };
+        Ok(Some(SampleEntryInfo::Video {
+            codecs,
+            width: u16::try_from(geometry.width).map_err(|_| G2gError::CapsMismatch)?,
+            height: u16::try_from(geometry.height).map_err(|_| G2gError::CapsMismatch)?,
+        }))
+    };
+    match stream_type {
+        STREAM_TYPE_H264 => video(h264_codec_string(unit), H264Codec::extract_sps_info(unit)),
+        // gst's hlsmultivariantsink also names HEVC in MPEG-TS hvc1
+        STREAM_TYPE_H265 => video(
+            h265_codec_string(unit).map(|codecs| codecs.replacen("hev1", "hvc1", 1)),
+            H265Codec::extract_sps_info(unit),
+        ),
+        STREAM_TYPE_AAC => Ok(adts_header(unit).map(|header| SampleEntryInfo::Audio {
+            codecs: alloc::format!("mp4a.40.{}", header.profile + 1),
+            sample_rate: header.sample_rate,
+            channels: u16::from(header.channels),
+        })),
+        _ => Err(G2gError::CapsMismatch),
+    }
+}
+
+#[derive(Debug, Default)]
+struct TsCodecProbe {
+    splitter: TsPacketSplitter,
+    demuxer: TsDemuxer,
+    found: Vec<(u16, SampleEntryInfo)>,
+    // in PMT order, once every stream is found
+    tracks: Option<Vec<SampleEntryInfo>>,
+}
+
+impl TsCodecProbe {
+    fn push(&mut self, bytes: &[u8]) -> Result<(), G2gError> {
+        if self.tracks.is_some() {
+            return Ok(());
+        }
+        self.splitter.push(bytes, &mut self.demuxer);
+        for unit in self.demuxer.take_units() {
+            if self.found.iter().any(|(pid, _)| *pid == unit.pid) {
+                continue;
+            }
+            let Some(stream) = self.demuxer.streams().iter().find(|es| es.pid == unit.pid) else {
+                continue;
+            };
+            if es_to_ts_stream(stream).is_none() {
+                continue;
+            }
+            if let Some(info) = ts_track_info(unit.stream_type, &unit.data)? {
+                self.found.push((unit.pid, info));
+            }
+        }
+        let media_pids: Vec<u16> = self
+            .demuxer
+            .streams()
+            .iter()
+            .filter(|es| es_to_ts_stream(es).is_some())
+            .map(|es| es.pid)
+            .collect();
+        let tracks: Option<Vec<SampleEntryInfo>> = media_pids
+            .iter()
+            .map(|pid| {
+                self.found
+                    .iter()
+                    .find(|(found, _)| found == pid)
+                    .map(|(_, info)| info.clone())
+            })
+            .collect();
+        self.tracks = tracks.filter(|tracks| !tracks.is_empty());
+        Ok(())
+    }
+}
+
 #[derive(Debug)]
 pub struct HlsMultivariantSink {
     multivariant_playlist_location: String,
@@ -87,6 +189,8 @@ pub struct HlsMultivariantSink {
     settings: Vec<StreamSettings>,
     // built at each input's first configure, once every property is set
     streams: Vec<Option<HlsSink>>,
+    // `Some` for an MPEG-TS input
+    ts_probes: Vec<Option<TsCodecProbe>>,
     written_multivariant: String,
     log_name: LogName,
     #[cfg(feature = "http-server")]
@@ -110,6 +214,7 @@ impl HlsMultivariantSink {
             part_target_ms: 0,
             settings: alloc::vec![StreamSettings::default(); inputs],
             streams: (0..inputs).map(|_| None).collect(),
+            ts_probes: (0..inputs).map(|_| None).collect(),
             written_multivariant: String::new(),
             log_name: LogName::default(),
             #[cfg(feature = "http-server")]
@@ -186,7 +291,7 @@ impl HlsMultivariantSink {
         let playlist = settings.playlist_name(input);
         let stem = playlist.strip_suffix(".m3u8").unwrap_or(&playlist);
         let webvtt = *caps == WEBVTT_CUES;
-        let extension = if webvtt { "vtt" } else { "m4s" };
+        let extension = segment_extension(caps);
         let mut sink = HlsSink::new(self.sibling_path(&alloc::format!("{stem}_%05d.{extension}")))
             .with_playlist_location(self.sibling_path(&playlist))
             .with_init_location(self.sibling_path(&alloc::format!("{stem}_init.mp4")))
@@ -212,32 +317,33 @@ impl HlsMultivariantSink {
         Ok(sink)
     }
 
-    // None until every input has written a segment, since BANDWIDTH and CODECS come from them
+    // None until every input has written a segment and named its codecs, since BANDWIDTH and CODECS come from them
     fn multivariant(&self) -> Result<Option<MasterPlaylist>, G2gError> {
         let mut entries = Vec::new();
-        for sink in &self.streams {
+        for (sink, probe) in self.streams.iter().zip(&self.ts_probes) {
             let Some(sink) = sink.as_ref().filter(|sink| sink.segments_written() > 0) else {
                 return Ok(None);
             };
             // WebVTT segments have no init segment, and CODECS names no sample entry for them
-            let entry = match sink.init_segment() {
-                [] => None,
-                init => {
+            let tracks = match (probe, sink.init_segment()) {
+                (Some(probe), _) => match &probe.tracks {
+                    Some(tracks) => tracks.clone(),
+                    None => return Ok(None),
+                },
+                (None, []) => Vec::new(),
+                (None, init) => {
                     let moov = find_box(init, b"moov").ok_or(G2gError::CapsMismatch)?;
                     let trak = find_box(moov, b"trak").ok_or(G2gError::CapsMismatch)?;
                     let entries_box = sample_entries(trak).ok_or(G2gError::CapsMismatch)?;
-                    Some(sample_entry_info(entries_box)?)
+                    Vec::from([sample_entry_info(entries_box)?])
                 }
             };
-            entries.push((entry, sink.peak_bits_per_second()));
+            entries.push((tracks, sink));
         }
-        let codecs = |entry: &Option<SampleEntryInfo>| match entry {
-            Some(
-                SampleEntryInfo::Video { codecs, .. }
-                | SampleEntryInfo::Audio { codecs, .. }
-                | SampleEntryInfo::Text { codecs },
-            ) => Some(codecs.clone()),
-            None => None,
+        let codecs = |track: &SampleEntryInfo| match track {
+            SampleEntryInfo::Video { codecs, .. }
+            | SampleEntryInfo::Audio { codecs, .. }
+            | SampleEntryInfo::Text { codecs } => codecs.clone(),
         };
         let mut playlist = MasterPlaylist {
             variants: Vec::new(),
@@ -252,7 +358,7 @@ impl HlsMultivariantSink {
             }
         }
         for (input, settings) in self.settings.iter().enumerate() {
-            let (entry, peak_bits_per_second) = &entries[input];
+            let (tracks, sink) = &entries[input];
             let uri = settings.playlist_name(input);
             if let Some(media_type) = settings.rendition {
                 playlist.renditions.push(Rendition {
@@ -267,29 +373,31 @@ impl HlsMultivariantSink {
                 continue;
             }
             // RFC 8216 4.3.4.2: CODECS lists every format of the variant and of the renditions it names
-            let mut variant_codecs: Vec<String> = codecs(entry).into_iter().collect();
-            for (other, (other_entry, _)) in self.settings.iter().zip(&entries) {
-                let in_named_group = match other.rendition {
-                    Some(MediaType::Audio) => other.group_id == settings.audio_group,
-                    Some(MediaType::Subtitles) => other.group_id == settings.subtitles_group,
-                    _ => false,
-                };
-                let other_codecs = codecs(other_entry).filter(|_| in_named_group);
-                if let Some(other_codecs) = other_codecs {
-                    if !variant_codecs.contains(&other_codecs) {
-                        variant_codecs.push(other_codecs);
-                    }
+            let named_renditions =
+                self.settings
+                    .iter()
+                    .zip(&entries)
+                    .filter(|(other, _)| match other.rendition {
+                        Some(MediaType::Audio) => other.group_id == settings.audio_group,
+                        Some(MediaType::Subtitles) => other.group_id == settings.subtitles_group,
+                        _ => false,
+                    });
+            let rendition_tracks = named_renditions.flat_map(|(_, (other_tracks, _))| other_tracks);
+            let mut variant_codecs: Vec<String> = Vec::new();
+            for track_codecs in tracks.iter().chain(rendition_tracks).map(codecs) {
+                if !variant_codecs.contains(&track_codecs) {
+                    variant_codecs.push(track_codecs);
                 }
             }
-            let resolution = match entry {
-                Some(SampleEntryInfo::Video { width, height, .. }) => {
+            let resolution = tracks.iter().find_map(|track| match track {
+                SampleEntryInfo::Video { width, height, .. } => {
                     Some((u32::from(*width), u32::from(*height)))
                 }
                 _ => None,
-            };
+            });
             playlist.variants.push(Variant {
                 bandwidth: match settings.bandwidth {
-                    0 => *peak_bits_per_second,
+                    0 => sink.peak_bits_per_second(),
                     declared => declared,
                 },
                 resolution,
@@ -436,6 +544,15 @@ impl MultiInputElement for HlsMultivariantSink {
         if self.streams[input].is_none() {
             self.streams[input] = Some(self.stream_sink(input, absolute_caps)?);
         }
+        let mpeg_ts = matches!(
+            absolute_caps,
+            Caps::ByteStream {
+                encoding: ByteStreamEncoding::MpegTs
+            }
+        );
+        if mpeg_ts != self.ts_probes[input].is_some() {
+            self.ts_probes[input] = mpeg_ts.then(TsCodecProbe::default);
+        }
         let sink = self.streams[input]
             .as_mut()
             .ok_or(G2gError::NotConfigured)?;
@@ -456,7 +573,7 @@ impl MultiInputElement for HlsMultivariantSink {
         ElementMetadata::new(
             "HLS multivariant sink",
             "Sink/File",
-            "Segments CMAF track files into HLS media playlists and writes the multivariant playlist naming them",
+            "Segments CMAF track files or MPEG-TS into HLS media playlists and writes the multivariant playlist naming them",
             crate::AARON_BOXER,
         )
     }
@@ -476,6 +593,31 @@ impl MultiInputElement for HlsMultivariantSink {
                 if !self.settings[input].input_caps().contains(caps) {
                     return Err(G2gError::CapsMismatch);
                 }
+            }
+            if let (PipelinePacket::DataFrame(frame), Some(probe)) =
+                (&packet, &mut self.ts_probes[input])
+            {
+                let bytes = frame
+                    .domain
+                    .require_system_slice(short_type_name::<Self>())?;
+                if let Err(error) = probe.push(bytes) {
+                    g2g_error!(
+                        self,
+                        "input {input}: CODECS names H.264, H.265 and ADTS AAC streams only"
+                    );
+                    return Err(error);
+                }
+            }
+            let codecs_unnamed = matches!(
+                self.ts_probes[input],
+                Some(TsCodecProbe { tracks: None, .. })
+            );
+            if matches!(packet, PipelinePacket::Eos) && codecs_unnamed {
+                g2g_error!(
+                    self,
+                    "input {input}: no SPS or ADTS header named the codecs of every stream"
+                );
+                return Err(G2gError::CapsMismatch);
             }
             self.streams[input]
                 .as_mut()

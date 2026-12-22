@@ -2970,6 +2970,11 @@ impl TsMuxer {
         self.table_interval_90khz = ticks;
     }
 
+    // the next access unit opens with the tables whatever their cadence
+    pub fn resend_tables(&mut self) {
+        self.tables_written = false;
+    }
+
     pub fn set_si_interval_90khz(&mut self, ticks: u64) {
         self.si_interval_90khz = ticks;
     }
