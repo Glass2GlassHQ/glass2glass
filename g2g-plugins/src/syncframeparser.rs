@@ -18,7 +18,7 @@ use crate::demuxseek::DemuxSeek;
 use crate::frame_clock::FrameClock;
 
 pub(crate) trait AudioFrameHeader: SyncFrameHeader {
-    // the error is why nothing here handles the stream
+    // the error text is the reason the stream is refused
     fn caps(&self) -> Result<Caps, &'static str>;
     fn sample_rate(&self) -> u32;
     // per channel, 0 for a frame that has metadata and no audio

@@ -2631,7 +2631,15 @@ request. A server that answers a ranged request with the whole resource fails
 the run with `SeekRefused`, as souphttpsrc errors when the server does not
 accept `Range`. Its `bytestream-format` names containers as `filesrc` does, so
 `mp4` is the whole-file `ByteStream{Mp4}` the one-port `qtdemux` reads, and
-`isobmff`, `fmp4` or `cmaf` the streaming `ByteStream{IsoBmff}`.
+`isobmff`, `fmp4` or `cmaf` the streaming `ByteStream{IsoBmff}`. `caps` declares
+anything else, such as `audio/mpeg,mpegversion=1,layer=3` for an MP3 stream.
+
+SHOUTcast and Icecast metadata is handled inside `HttpSrc`, with no `icydemux`
+element: the interval between metadata blocks is in a response header, which no caps
+carry. With `iradio-mode` (default true, as in souphttpsrc) the request asks for
+metadata, and `icy.rs` takes each block out of the body before a chunk goes
+downstream. The station headers and each title are posted as `BusMessage::Tag` under
+gst's keys: `organization`, `genre`, `location`, `title` and `homepage`.
 
 `HttpClientSink` (`httpclientsink.rs`, `http-client-sink` feature) is gst's
 `souphttpclientsink`, whose name is an alias, and sends the stream with PUT

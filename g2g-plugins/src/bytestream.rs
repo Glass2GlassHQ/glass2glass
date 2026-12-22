@@ -12,6 +12,7 @@ use g2g_core::{ByteStreamEncoding, Caps};
 #[cfg(any(
     feature = "tcp",
     feature = "udp-ingress",
+    feature = "http-src",
     all(target_os = "linux", feature = "shm")
 ))]
 use g2g_core::{PropError, PropKind, PropValue, PropertySpec};
@@ -27,6 +28,7 @@ pub(crate) const BYTESTREAM_FORMAT_PROPERTY: PropertySpec = PropertySpec::new(
 #[cfg(any(
     feature = "tcp",
     feature = "udp-ingress",
+    feature = "http-src",
     all(target_os = "linux", feature = "shm")
 ))]
 pub(crate) const CAPS_PROPERTY: PropertySpec = PropertySpec::new(
@@ -38,6 +40,7 @@ pub(crate) const CAPS_PROPERTY: PropertySpec = PropertySpec::new(
 #[cfg(any(
     feature = "tcp",
     feature = "udp-ingress",
+    feature = "http-src",
     all(target_os = "linux", feature = "shm")
 ))]
 #[derive(Debug, Clone)]
@@ -50,6 +53,7 @@ pub(crate) struct DeclaredSourceCaps {
 #[cfg(any(
     feature = "tcp",
     feature = "udp-ingress",
+    feature = "http-src",
     all(target_os = "linux", feature = "shm")
 ))]
 impl Default for DeclaredSourceCaps {
@@ -63,6 +67,7 @@ impl Default for DeclaredSourceCaps {
 #[cfg(any(
     feature = "tcp",
     feature = "udp-ingress",
+    feature = "http-src",
     all(target_os = "linux", feature = "shm")
 ))]
 impl DeclaredSourceCaps {

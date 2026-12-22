@@ -451,9 +451,12 @@ unless it says otherwise.
 - **Audio decoders:** `speexdec`, `gsmdec`, `amrnbdec` / `amrwbdec`,
   `sbcdec`, `lc3dec`, `musepackdec`, `sfdec`, `gmedec` / `openmptdec` / `modplug`,
   `dvdlpcmdec`, `dsdconvert`, `sirendec` / `isacdec`.
-- **Audio parsers:** `sbcparse`, `theoraparse`, `icydemux` (SHOUTcast metadata in `httpsrc`).
+- **Audio parsers:** `sbcparse`, `theoraparse`.
 - **Audio filters:** `audiointerleave`, `audiolatency`, `bs2b`, `freeverb`, `pitch` / `bpmdetect`,
   `spanplc`, `accurip`, `chromaprint`.
+- **Internet radio:** `httpsrc` on a SHOUTcast 1 server, whose response opens on
+  `ICY 200 OK` where `reqwest` takes only `HTTP/1.x`, and the caps of an `httpsrc`
+  from the response's `Content-Type`.
 - **DTS:** in `tsdemux`, `mpegtsmux` and `mpegpsdemux`, and as `audio/x-dts` from an
   MP4 `dtsc` track or a WAV file with format tag 0x2001.
 - **WavPack:** DSD audio in `wavpackparse`, and `.wvc` correction files.

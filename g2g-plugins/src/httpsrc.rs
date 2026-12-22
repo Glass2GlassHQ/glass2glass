@@ -47,14 +47,15 @@ use g2g_core::runtime::{
 use g2g_core::{
     g2g_error, BusHandle, BusMessage, Caps, CapsConstraint, CapsSet, ConfigureOutcome,
     ElementMetadata, FrameTiming, G2gError, HardwareError, HttpTransportFailure, OutputSink,
-    PipelinePacket, PropError, PropKind, PropValue, PropertySpec,
+    PipelinePacket, PropError, PropKind, PropValue, PropertySpec, TagList,
 };
 use reqwest::cookie::Jar;
 use reqwest::header::{CONTENT_RANGE, RANGE};
 use reqwest::StatusCode;
 
-use crate::filesrc::{bytestream_format_caps, bytestream_format_name};
+use crate::bytestream::{DeclaredSourceCaps, CAPS_PROPERTY};
 use crate::httperror::http_err;
+use crate::icy::{station_tags, IcyDemux, ICY_METADATA_REQUEST_HEADER};
 
 fn cookie_pairs(cookies: &str) -> impl Iterator<Item = &str> {
     cookies
@@ -104,9 +105,10 @@ pub(crate) fn cookie_jar(location: &str, cookies: &str) -> Result<Arc<Jar>, G2gE
 #[derive(Debug)]
 pub struct HttpSrc {
     url: String,
-    caps: Caps,
+    declared: DeclaredSourceCaps,
     prebuffer_bytes: usize,
     cookies: String,
+    requests_radio_metadata: bool,
     bus: Option<BusHandle>,
     configured: bool,
     seek: Option<SeekController>,
@@ -121,11 +123,56 @@ enum BodyEnd {
 
 // the whole resource's length: Content-Length of a full answer, or the total a Content-Range names
 fn resource_len(response: &reqwest::Response) -> Option<u64> {
+    // the length of a radio stream includes its metadata, so it bounds no audio position
+    if IcyDemux::from_headers(response.headers()).is_some() {
+        return None;
+    }
     if response.status() != StatusCode::PARTIAL_CONTENT {
         return response.content_length();
     }
     let content_range = response.headers().get(CONTENT_RANGE)?.to_str().ok()?;
     content_range.rsplit_once('/')?.1.trim().parse().ok()
+}
+
+// a response body with any SHOUTcast metadata taken out of it and posted as tags
+struct Body {
+    response: reqwest::Response,
+    icy: Option<IcyDemux>,
+    bus: Option<BusHandle>,
+}
+
+impl Body {
+    fn new(response: reqwest::Response, bus: Option<BusHandle>) -> Self {
+        let icy = IcyDemux::from_headers(response.headers());
+        let body = Self { response, icy, bus };
+        body.post(station_tags(body.response.headers()));
+        body
+    }
+
+    fn post(&self, tags: TagList) {
+        if let Some(bus) = self.bus.as_ref().filter(|_| !tags.is_empty()) {
+            bus.try_post(BusMessage::Tag {
+                tags,
+                program: None,
+            });
+        }
+    }
+
+    // empty for a chunk of metadata alone, `None` at the end of the body
+    async fn chunk(&mut self) -> Result<Option<Vec<u8>>, G2gError> {
+        let Some(bytes) = self.response.chunk().await.map_err(http_err)? else {
+            return Ok(None);
+        };
+        let Some(icy) = &mut self.icy else {
+            return Ok(Some(bytes.to_vec()));
+        };
+        let mut posted = Vec::new();
+        let audio = icy.audio_of(&bytes, &mut posted);
+        for tags in posted {
+            self.post(tags);
+        }
+        Ok(Some(audio))
+    }
 }
 
 impl HttpSrc {
@@ -135,9 +182,10 @@ impl HttpSrc {
     pub fn new(url: impl Into<String>, caps: Caps) -> Self {
         Self {
             url: url.into(),
-            caps,
+            declared: DeclaredSourceCaps::of(caps),
             prebuffer_bytes: 0,
             cookies: String::new(),
+            requests_radio_metadata: true,
             bus: None,
             configured: false,
             seek: None,
@@ -151,8 +199,14 @@ impl HttpSrc {
         self
     }
 
+    // asks a SHOUTcast or Icecast server for the station and title, posted as tags
+    pub fn with_iradio_mode(mut self, enabled: bool) -> Self {
+        self.requests_radio_metadata = enabled;
+        self
+    }
+
     /// Attach the pipeline bus so prebuffering posts
-    /// [`BusMessage::Buffering`] level reports.
+    /// [`BusMessage::Buffering`] level reports and radio metadata its tags.
     pub fn with_bus(mut self, bus: BusHandle) -> Self {
         self.bus = Some(bus);
         self
@@ -176,6 +230,9 @@ impl HttpSrc {
         if start > 0 {
             request = request.header(RANGE, format!("bytes={start}-"));
         }
+        if self.requests_radio_metadata {
+            request = request.header(ICY_METADATA_REQUEST_HEADER, "1");
+        }
         let response = request.send().await.map_err(http_err)?;
         if response.status() == StatusCode::RANGE_NOT_SATISFIABLE {
             return Ok(None);
@@ -194,21 +251,22 @@ impl HttpSrc {
 
     async fn stream_body(
         &self,
-        mut response: reqwest::Response,
+        response: reqwest::Response,
         out: &mut dyn OutputSink,
         sequence: &mut u64,
     ) -> Result<BodyEnd, G2gError> {
+        let mut body = Body::new(response, self.bus.clone());
         if self.prebuffer_bytes == 0 {
             // Plain streaming: each chunk straight through.
             loop {
                 if self.seek_pending() {
                     return Ok(BodyEnd::Sought);
                 }
-                let Some(bytes) = response.chunk().await.map_err(http_err)? else {
+                let Some(bytes) = body.chunk().await? else {
                     return Ok(BodyEnd::Complete);
                 };
                 if !bytes.is_empty() {
-                    Self::push_chunk(out, bytes.to_vec(), sequence).await?;
+                    Self::push_chunk(out, bytes, sequence).await?;
                 }
             }
         }
@@ -245,11 +303,11 @@ impl HttpSrc {
                 if self.seek_pending() {
                     return Ok(BodyEnd::Sought);
                 }
-                match response.chunk().await.map_err(http_err)? {
+                match body.chunk().await? {
                     Some(b) => {
                         if !b.is_empty() {
                             buffered += b.len();
-                            window.push_back(b.to_vec());
+                            window.push_back(b);
                             post(&self.bus, percent(buffered), &mut last_bucket);
                         }
                     }
@@ -270,12 +328,12 @@ impl HttpSrc {
                 buffered -= chunk.len();
                 Self::push_chunk(out, chunk, sequence).await?;
                 while !ended && buffered < target {
-                    match tokio::time::timeout(Duration::ZERO, response.chunk()).await {
-                        Ok(r) => match r.map_err(http_err)? {
+                    match tokio::time::timeout(Duration::ZERO, body.chunk()).await {
+                        Ok(r) => match r? {
                             Some(b) => {
                                 if !b.is_empty() {
                                     buffered += b.len();
-                                    window.push_back(b.to_vec());
+                                    window.push_back(b);
                                 }
                             }
                             None => ended = true,
@@ -324,20 +382,24 @@ impl SourceLoop for HttpSrc {
         Self: 'a;
 
     fn intercept_caps<'a>(&'a mut self) -> Self::CapsFuture<'a> {
-        core::future::ready(Ok(self.caps.clone()))
+        core::future::ready(Ok(self.declared.caps().clone()))
     }
 
     fn caps_constraint<'a>(
         &'a mut self,
     ) -> impl Future<Output = Result<CapsConstraint<'a>, G2gError>> + 'a {
         core::future::ready(Ok(CapsConstraint::Produces(CapsSet::one(
-            self.caps.clone(),
+            self.declared.caps().clone(),
         ))))
     }
 
     fn configure_pipeline(&mut self, _absolute_caps: &Caps) -> Result<ConfigureOutcome, G2gError> {
         self.configured = true;
         Ok(ConfigureOutcome::Accepted)
+    }
+
+    fn set_bus(&mut self, bus: BusHandle) {
+        self.bus = Some(bus);
     }
 
     fn seek_format(&self) -> Option<SeekFormat> {
@@ -404,11 +466,6 @@ impl SourceLoop for HttpSrc {
                 self.url = String::from(value.as_str().ok_or(PropError::Type)?);
                 Ok(())
             }
-            "bytestream-format" => {
-                self.caps = bytestream_format_caps(value.as_str().ok_or(PropError::Type)?)
-                    .ok_or(PropError::Value)?;
-                Ok(())
-            }
             "prebuffer-bytes" => {
                 let bytes = value.as_uint().ok_or(PropError::Type)?;
                 if bytes > 1 << 30 {
@@ -423,19 +480,24 @@ impl SourceLoop for HttpSrc {
                 self.cookies = String::from(cookies);
                 Ok(())
             }
-            _ => Err(PropError::Unknown),
+            "iradio-mode" => {
+                self.requests_radio_metadata = value.as_bool().ok_or(PropError::Type)?;
+                Ok(())
+            }
+            _ => self
+                .declared
+                .set_property(name, &value)
+                .unwrap_or(Err(PropError::Unknown)),
         }
     }
 
     fn get_property(&self, name: &str) -> Option<PropValue> {
         match name {
             "location" => Some(PropValue::Str(self.url.clone())),
-            "bytestream-format" => {
-                bytestream_format_name(&self.caps).map(|name| PropValue::Str(name.into()))
-            }
             "prebuffer-bytes" => Some(PropValue::Uint(self.prebuffer_bytes as u64)),
             "cookies" => Some(PropValue::Str(self.cookies.clone())),
-            _ => None,
+            "iradio-mode" => Some(PropValue::Bool(self.requests_radio_metadata)),
+            _ => self.declared.get_property(name),
         }
     }
 }
@@ -451,6 +513,7 @@ static HTTPSRC_PROPS: &[PropertySpec] = &[
         PropKind::Str,
         "container of the fetched byte stream, as filesrc names it: mpegts | matroska | ogg | flv | mp4 (a whole file) | isobmff (fragments) | multipart",
     ),
+    CAPS_PROPERTY,
     PropertySpec::new(
         "prebuffer-bytes",
         PropKind::Uint,
@@ -459,6 +522,12 @@ static HTTPSRC_PROPS: &[PropertySpec] = &[
     .with_default("0")
     .with_range("0", "1073741824"),
     COOKIES_PROPERTY,
+    PropertySpec::new(
+        "iradio-mode",
+        PropKind::Bool,
+        "ask a SHOUTcast or Icecast server for the station and title, posted as tags",
+    )
+    .with_default("true"),
 ];
 
 pub(crate) const COOKIES_PROPERTY: PropertySpec = PropertySpec::new(

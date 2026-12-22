@@ -1650,6 +1650,7 @@ mod rtpcapturetime;
     feature = "rist",
     feature = "udp-ingress",
     feature = "udp-egress",
+    feature = "http-src",
     all(target_os = "linux", feature = "shm"),
 ))]
 pub mod bytestream;
@@ -1975,6 +1976,8 @@ pub mod httpclientsink;
 mod httperror;
 #[cfg(feature = "http-src")]
 pub mod httpsrc;
+#[cfg(feature = "http-src")]
+mod icy;
 
 // Shared HTTP fetch + URL helpers for the adaptive-streaming sources (not
 // HttpSrc itself, which streams its response body directly).

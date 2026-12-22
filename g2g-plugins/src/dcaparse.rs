@@ -44,7 +44,7 @@ const ARRANGEMENT_CHANNELS: [u8; 16] = [1, 2, 2, 2, 2, 3, 3, 4, 4, 5, 6, 6, 6, 7
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct WordFormat {
     little_endian: bool,
-    // 14 leaves the top two bits of each 16-bit word unused, so a CD player plays the stream quietly
+    // with 14, the top two bits of each 16-bit word repeat the sign bit
     bits_per_word: usize,
 }
 

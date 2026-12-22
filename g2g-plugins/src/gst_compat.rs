@@ -141,6 +141,9 @@ static GST_MAP: &[(&str, GstEquivalent)] = &[
     ("avdec_ac3", GstEquivalent::Renamed("ffmpegaudiodec")),
     ("avdec_eac3", GstEquivalent::Renamed("ffmpegaudiodec")),
     ("avdec_flac", GstEquivalent::Renamed("ffmpegaudiodec")),
+    ("icydemux", GstEquivalent::Unsupported(
+        "`httpsrc` takes SHOUTcast metadata out of the stream itself and posts it as tags, so remove the element",
+    )),
     ("dtsdec", GstEquivalent::Renamed("ffmpegaudiodec")),
     ("avdec_dca", GstEquivalent::Renamed("ffmpegaudiodec")),
     ("wavpackdec", GstEquivalent::Renamed("ffmpegaudiodec")),

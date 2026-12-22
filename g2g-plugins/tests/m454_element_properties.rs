@@ -1443,6 +1443,11 @@ fn httpsrc_prebuffer_bytes() {
             .is_err(),
         "rejects an absurd window"
     );
+    let default = declared_default(s.properties(), "iradio-mode");
+    assert_eq!(s.get_property("iradio-mode"), Some(default));
+    s.set_property("iradio-mode", PropValue::Bool(false))
+        .unwrap();
+    assert_eq!(s.get_property("iradio-mode"), Some(PropValue::Bool(false)));
 }
 
 #[cfg(feature = "rtsp-server")]
