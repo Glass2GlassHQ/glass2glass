@@ -17,10 +17,10 @@
 //! - **Whole-file container typing.** `ByteStream{IsoBmff}` (the streaming,
 //!   incremental form HLS / DASH / `httpsrc` produce) becomes `ByteStream{Mp4}`
 //!   on the output, because a spilled stream is a whole file with random access,
-//!   exactly the rewrite `FileSrc` applies to a sniffed ISO-BMFF header. That is
-//!   what lets `httpsrc bytestream-format=isobmff ! downloadbuffer ! qtdemux`
-//!   play an MP4 the source sends as a stream. Every other encoding passes
-//!   through unchanged.
+//!   exactly the rewrite `FileSrc` applies to a sniffed ISO-BMFF header. In
+//!   `httpsrc bytestream-format=isobmff ! downloadbuffer ! qtdemux` the file is
+//!   on disk, where `qtdemux` alone buffers an MP4 with its `moov` at the end in
+//!   memory. Every other encoding passes through unchanged.
 //!
 //! Temp file lifecycle: created at `configure_pipeline` from `temp-template`
 //! (a trailing `XXXXXX` is replaced, `mkstemp`-style, and a bare filename is

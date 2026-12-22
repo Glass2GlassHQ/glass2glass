@@ -232,10 +232,9 @@ fn properties_round_trip() {
 // --- launch wiring --------------------------------------------------------
 
 /// `downloadbuffer` is in the registry with its properties, and its output is
-/// the whole-file `ByteStream{Mp4}` the progressive demuxer needs. Without it a
-/// pushed stream has no solution, which is the whole point of the element.
+/// the whole-file `ByteStream{Mp4}`, which `qtdemux` accepts.
 #[test]
-fn downloadbuffer_is_what_makes_a_pushed_mp4_negotiate() {
+fn downloadbuffer_turns_a_pushed_mp4_into_a_whole_file() {
     use g2g_plugins::mp4demux::Mp4Demux;
 
     let reg = default_registry();
@@ -249,14 +248,6 @@ fn downloadbuffer_is_what_makes_a_pushed_mp4_negotiate() {
     .finish()
     .expect("registered with its properties, and its output is a whole-file MP4");
 
-    // The streaming form a pushed transport produces is structurally rejected by
-    // the whole-file demuxer. The spill rewrites it to the whole-file form,
-    // which is exactly what the demuxer's own caps check then accepts.
-    let demux = Mp4Demux::new();
-    assert!(
-        demux.intercept_caps(&isobmff()).is_err(),
-        "a pushed IsoBmff stream cannot feed the whole-file demuxer on its own"
-    );
     let spilled = DownloadBuffer::new().propose_output_caps(&isobmff());
     assert_eq!(
         spilled,
@@ -264,7 +255,7 @@ fn downloadbuffer_is_what_makes_a_pushed_mp4_negotiate() {
             encoding: ByteStreamEncoding::Mp4
         }
     );
-    assert!(demux.intercept_caps(&spilled).is_ok());
+    assert!(Mp4Demux::new().intercept_caps(&spilled).is_ok());
 }
 
 // --- the acceptance scenario ----------------------------------------------
