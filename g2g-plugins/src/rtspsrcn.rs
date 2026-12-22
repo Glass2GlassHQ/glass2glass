@@ -68,6 +68,7 @@ use g2g_core::{
 use crate::arrivalstamp::SenderTimelineShift;
 use crate::clock::attach_wall_clock;
 use crate::g711::{G711_CLOCK_RATE_HZ, G711_DEFAULT_CHANNELS};
+use crate::losslesscompress::inflate_gzip;
 use crate::reconnect::{
     ReconnectPolicy, ReconnectState, RECONNECT_BACKOFF_MAX_PROP, RECONNECT_BACKOFF_PROP,
     SOURCE_RECONNECT_PROP,
@@ -710,44 +711,6 @@ fn onvif_metadata_gzip(encoding_name: &str) -> Option<bool> {
     }
 }
 
-/// Inflate one RFC 1952 gzip member: the header (and its optional extra field,
-/// name, comment and header CRC) is skipped, then the deflate stream is
-/// inflated. `None` for anything that is not a gzip member or does not inflate
-/// within [`MAX_INFLATED_METADATA_LEN`], so a truncated or crafted payload is
-/// dropped rather than trusted.
-fn inflate_gzip(data: &[u8]) -> Option<Vec<u8>> {
-    /// Fixed part of the header: magic, compression method, flags, mtime, extra
-    /// flags, OS.
-    const FIXED_HEADER_LEN: usize = 10;
-    const MAGIC: [u8; 2] = [0x1f, 0x8b];
-    const DEFLATE_METHOD: u8 = 8;
-    const FLAG_HEADER_CRC: u8 = 0x02;
-    const FLAG_EXTRA: u8 = 0x04;
-    const FLAG_NAME: u8 = 0x08;
-    const FLAG_COMMENT: u8 = 0x10;
-
-    if data.get(..2)? != MAGIC || *data.get(2)? != DEFLATE_METHOD {
-        return None;
-    }
-    let flags = *data.get(3)?;
-    let mut pos = FIXED_HEADER_LEN;
-    if flags & FLAG_EXTRA != 0 {
-        let len = u16::from_le_bytes([*data.get(pos)?, *data.get(pos + 1)?]) as usize;
-        pos = pos.checked_add(2)?.checked_add(len)?;
-    }
-    for flag in [FLAG_NAME, FLAG_COMMENT] {
-        if flags & flag != 0 {
-            let end = data.get(pos..)?.iter().position(|&b| b == 0)?;
-            pos = pos.checked_add(end)?.checked_add(1)?;
-        }
-    }
-    if flags & FLAG_HEADER_CRC != 0 {
-        pos = pos.checked_add(2)?;
-    }
-    let deflate = data.get(pos..)?;
-    crate::losslesscompress::inflate_bounded(deflate, false, MAX_INFLATED_METADATA_LEN)
-}
-
 fn audio_params_for(streams: &[retina::client::Stream], idx: usize) -> Option<&AudioParameters> {
     match streams[idx].parameters() {
         Some(ParametersRef::Audio(a)) => Some(a),
@@ -1365,7 +1328,7 @@ async fn run_session(
                     None => continue,
                 };
                 let document = if metadata_gzip {
-                    match inflate_gzip(mf.data()) {
+                    match inflate_gzip(mf.data(), MAX_INFLATED_METADATA_LEN) {
                         Some(bytes) => bytes.into_boxed_slice(),
                         None => {
                             std::eprintln!(
@@ -1748,14 +1711,17 @@ mod tests {
     fn gzip_inflate_reads_a_member_and_refuses_anything_else() {
         const PAYLOAD: &[u8] = br#"<?xml version="1.0"?><tt:MetadataStream/>"#;
         let member = gzip_member(PAYLOAD);
-        assert_eq!(inflate_gzip(&member).as_deref(), Some(PAYLOAD));
+        assert_eq!(
+            inflate_gzip(&member, MAX_INFLATED_METADATA_LEN).as_deref(),
+            Some(PAYLOAD)
+        );
 
         // Not a gzip member, a header cut short, and a deflate stream cut
         // short: all refused rather than panicking.
-        assert_eq!(inflate_gzip(PAYLOAD), None);
-        assert_eq!(inflate_gzip(&member[..5]), None);
-        assert_eq!(inflate_gzip(&member[..12]), None);
-        assert_eq!(inflate_gzip(&[]), None);
+        assert_eq!(inflate_gzip(PAYLOAD, MAX_INFLATED_METADATA_LEN), None);
+        assert_eq!(inflate_gzip(&member[..5], MAX_INFLATED_METADATA_LEN), None);
+        assert_eq!(inflate_gzip(&member[..12], MAX_INFLATED_METADATA_LEN), None);
+        assert_eq!(inflate_gzip(&[], MAX_INFLATED_METADATA_LEN), None);
     }
 
     /// An RFC 1952 member around `payload`: the fixed header, the raw deflate

@@ -3458,6 +3458,7 @@ pub static FEATURE_GATED_ELEMENTS: &[FeatureGatedElement] = &{
         "hlssrc" => "hls";
         "dashsrc" => "dash";
         "dashsink" => "dash";
+        "routesrc" => "route";
         "rtmpsrc" => "rtmp";
         "rtmpsink" => "rtmp";
         "icecastsink" => "icecast";
@@ -4393,6 +4394,14 @@ fn register_feature_gated(reg: &mut Registry) {
             encoding: ByteStreamEncoding::IsoBmff,
         },
         || Box::new(DashSrc::new("")),
+    ));
+    #[cfg(feature = "route")]
+    reg.register_source(SourceFactory::new(
+        "routesrc",
+        Caps::ByteStream {
+            encoding: ByteStreamEncoding::IsoBmff,
+        },
+        || Box::new(crate::routesrc::RouteSrc::default()),
     ));
     #[cfg(feature = "rtmp")]
     reg.register_source(SourceFactory::new(

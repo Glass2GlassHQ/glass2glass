@@ -1253,7 +1253,8 @@ pub mod ristsrc;
     feature = "rist",
     feature = "udp-ingress",
     feature = "udp-egress",
-    feature = "ptp"
+    feature = "ptp",
+    feature = "route"
 ))]
 mod udpsocket;
 
@@ -1907,6 +1908,11 @@ pub mod mpd;
 // DASH packager: CMAF track files in, MPD plus segment files out.
 #[cfg(feature = "dash")]
 pub mod dashsink;
+// ROUTE (ATSC 3.0 A/331) file delivery over UDP.
+#[cfg(feature = "route")]
+mod route;
+#[cfg(feature = "route")]
+pub mod routesrc;
 
 // Fragmented-MP4 / CMAF parsing (shared) and the byte-stream demuxer. In the
 // std MP4 family (shares mp4box with mp4src/fmp4mux).

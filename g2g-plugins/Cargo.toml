@@ -27,7 +27,7 @@ linux-full = [
     "multi-thread", "plugin-loader", "plugin-signing",
     "rtsp", "rtsp-server", "rtsp-client-sink", "srt", "rist", "srtp", "dtls-srtp", "tcp", "http-server", "icecast", "shm", "unixfd", "udp-egress", "udp-ingress", "rtmp", "webrtc",
     "remote", "remote-ws", "webtransport", "moqt", "ipcpipeline",
-    "http-src", "hls", "dash",
+    "http-src", "hls", "dash", "route",
     "ffmpeg", "ffmpeg-long-tail", "v4l2",
     "opus", "vorbis", "aac-decode", "mpeg-audio-decode", "openh264", "webrtcdsp", "vpx", "av1-encode", "mjpeg", "mjpeg-encode", "png", "webp", "hqdn3d",
     "alsa-sink", "alsa-src", "pulse-sink", "pulse-src", "pipewire", "portal", "decklink",
@@ -42,7 +42,7 @@ release-binary = [
     "multi-thread", "plugin-loader",
     "rtsp", "rtsp-server", "rtsp-client-sink", "srt", "rist", "srtp", "dtls-srtp", "tcp", "http-server", "icecast", "udp-egress", "udp-ingress", "rtmp", "webrtc",
     "remote", "remote-ws", "webtransport", "moqt",
-    "http-src", "hls", "dash",
+    "http-src", "hls", "dash", "route",
     "vorbis", "aac-decode", "mpeg-audio-decode", "opus", "webrtcdsp", "av1-encode", "rav1d", "mjpeg",
     "mjpeg-encode", "png", "webp", "hqdn3d", "wgpu-sink", "vello-overlay", "analytics", "analytics-json", "mqtt", "zenoh", "embedding-index",
     "declarative-yaml", "script-rhai", "observe", "mcp", "tui",
@@ -831,6 +831,10 @@ speke = ["mp4-cenc", "dep:reqwest", "dep:roxmltree", "tokio/time"]
 # `Caps::ByteStream{IsoBmff}` for `fmp4demux`. Builds on the http-src fetch layer,
 # plus a UDP socket for the NTP and SNTP `UTCTiming` schemes.
 dash = ["http-src", "dep:roxmltree", "tokio/net"]
+# ROUTE (ATSC 3.0 A/331) reception of a DASH session over UDP multicast:
+# RouteSrc rebuilds the files from their LCT objects by the S-TSID signalling
+# and streams one representation for `fmp4demux`.
+route = ["dash", "dep:socket2"]
 # Linux ALSA render sink (AlsaSink): plays interleaved PCM (PcmS16Le / PcmF32Le)
 # on an ALSA PCM device (`default` by default) via libasound. The Linux analog of
 # WasapiSink; blocking writes run on a dedicated worker thread. libasound is

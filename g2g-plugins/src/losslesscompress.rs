@@ -386,6 +386,45 @@ pub(crate) fn inflate_bounded(
     }
 }
 
+/// Inflate one RFC 1952 gzip member: the header (and its optional extra field,
+/// name, comment and header CRC) is skipped, then the deflate stream is
+/// inflated. `None` for anything that is not a gzip member or does not inflate
+/// within `limit` bytes, so a truncated or crafted payload is dropped rather
+/// than trusted.
+#[cfg(any(feature = "rtsp", feature = "route"))]
+pub(crate) fn inflate_gzip(data: &[u8], limit: usize) -> Option<Vec<u8>> {
+    /// Fixed part of the header: magic, compression method, flags, mtime, extra
+    /// flags, OS.
+    const FIXED_HEADER_LEN: usize = 10;
+    const MAGIC: [u8; 2] = [0x1f, 0x8b];
+    const DEFLATE_METHOD: u8 = 8;
+    const FLAG_HEADER_CRC: u8 = 0x02;
+    const FLAG_EXTRA: u8 = 0x04;
+    const FLAG_NAME: u8 = 0x08;
+    const FLAG_COMMENT: u8 = 0x10;
+
+    if data.get(..2)? != MAGIC || *data.get(2)? != DEFLATE_METHOD {
+        return None;
+    }
+    let flags = *data.get(3)?;
+    let mut pos = FIXED_HEADER_LEN;
+    if flags & FLAG_EXTRA != 0 {
+        let len = u16::from_le_bytes([*data.get(pos)?, *data.get(pos + 1)?]) as usize;
+        pos = pos.checked_add(2)?.checked_add(len)?;
+    }
+    for flag in [FLAG_NAME, FLAG_COMMENT] {
+        if flags & flag != 0 {
+            let end = data.get(pos..)?.iter().position(|&b| b == 0)?;
+            pos = pos.checked_add(end)?.checked_add(1)?;
+        }
+    }
+    if flags & FLAG_HEADER_CRC != 0 {
+        pos = pos.checked_add(2)?;
+    }
+    let deflate = data.get(pos..)?;
+    inflate_bounded(deflate, false, limit)
+}
+
 impl StreamDecoder {
     fn new(compression: LosslessCompression) -> Self {
         match compression {

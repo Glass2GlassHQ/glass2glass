@@ -91,7 +91,7 @@ pub(crate) fn set_multicast_loop(socket: &Socket, group: IpAddr, loopback: bool)
     }
 }
 
-#[cfg(any(feature = "udp-ingress", feature = "udp-egress"))]
+#[cfg(any(feature = "udp-ingress", feature = "udp-egress", feature = "route"))]
 pub(crate) fn comma_list(text: &str) -> Vec<String> {
     text.split(',')
         .map(str::trim)
@@ -211,7 +211,12 @@ fn interface_index(_name: &str) -> io::Result<u32> {
     ))
 }
 
-#[cfg(any(feature = "rist", feature = "udp-ingress", feature = "udp-egress"))]
+#[cfg(any(
+    feature = "rist",
+    feature = "udp-ingress",
+    feature = "udp-egress",
+    feature = "route"
+))]
 pub(crate) fn unspecified_address(like: SocketAddr, port: u16) -> SocketAddr {
     if like.is_ipv6() {
         SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, port))
