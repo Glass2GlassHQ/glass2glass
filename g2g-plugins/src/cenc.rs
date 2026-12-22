@@ -1087,7 +1087,15 @@ pub(crate) enum EncryptionScheme {
 
 #[cfg(feature = "mp4-cenc")]
 #[derive(Debug)]
-pub(crate) enum ProtectedTrack {
+pub(crate) struct ProtectedTrack {
+    pub(crate) rule: SubsampleRule,
+    // None when each fragment takes its key from the encryptor: key rotation or a key server
+    pub(crate) key: Option<KeyWithId>,
+}
+
+#[cfg(feature = "mp4-cenc")]
+#[derive(Debug)]
+pub(crate) enum SubsampleRule {
     Nal(SliceParameterSets),
     Av1(alloc::boxed::Box<Av1References>),
     Vp9(crate::vp9parse::Vp9ReferenceSizes),
@@ -1374,10 +1382,10 @@ fn nal_ranges(
 }
 
 #[cfg(feature = "mp4-cenc")]
-impl ProtectedTrack {
+impl SubsampleRule {
     fn pattern(&self, scheme: EncryptionScheme) -> (u8, u8) {
         match (self, scheme) {
-            (ProtectedTrack::WholeSample, _) | (_, EncryptionScheme::Cenc { .. }) => (0, 0),
+            (SubsampleRule::WholeSample, _) | (_, EncryptionScheme::Cenc { .. }) => (0, 0),
             (_, EncryptionScheme::Cbcs { .. }) => CBCS_VIDEO_PATTERN,
         }
     }
@@ -1390,15 +1398,15 @@ impl ProtectedTrack {
     ) -> Result<Option<Vec<Subsample>>, G2gError> {
         let cenc_aligns = matches!(scheme, EncryptionScheme::Cenc { .. });
         let (ranges, align_to_blocks) = match self {
-            ProtectedTrack::Nal(parameter_sets) => {
+            SubsampleRule::Nal(parameter_sets) => {
                 (nal_ranges(sample, parameter_sets, scheme)?, cenc_aligns)
             }
-            ProtectedTrack::Av1(references) => (references.tile_ranges(sample)?, cenc_aligns),
+            SubsampleRule::Av1(references) => (references.tile_ranges(sample)?, cenc_aligns),
             // the VP binding block-aligns each frame under every scheme
-            ProtectedTrack::Vp9(reference_sizes) => {
+            SubsampleRule::Vp9(reference_sizes) => {
                 (vp9_frame_ranges(sample, reference_sizes)?, true)
             }
-            ProtectedTrack::WholeSample => return Ok(None),
+            SubsampleRule::WholeSample => return Ok(None),
         };
         Ok(Some(merged_subsamples(ranges, align_to_blocks)))
     }
@@ -1504,9 +1512,9 @@ impl core::fmt::Debug for KeyWithId {
 #[cfg(feature = "mp4-cenc")]
 pub(crate) struct CencEncryptor {
     pub(crate) scheme: EncryptionScheme,
-    // one key, or under key rotation one per crypto period
+    // under key rotation one key per crypto period, else the key of every track without its own
     pub(crate) keys: Vec<KeyWithId>,
-    // 0 encrypts the whole stream under keys[0]
+    // 0 encrypts each track under one key
     pub(crate) crypto_period_ms: u64,
     pub(crate) system_pssh: Vec<SystemPssh>,
     // the DRM pssh boxes a key server returned with each key, by key index
@@ -1532,16 +1540,16 @@ impl CencEncryptor {
     }
 
     pub(crate) fn track_defaults(&self, track: &ProtectedTrack) -> CencDefaults {
-        let kid = if self.rotates_keys() {
-            ROTATING_DEFAULT_KID
-        } else {
-            self.keys[0].kid
+        let kid = match track.key {
+            Some(key) => key.kid,
+            None if self.rotates_keys() => ROTATING_DEFAULT_KID,
+            None => self.keys[0].kid,
         };
-        self.defaults_with_kid(track, kid)
+        self.defaults_with_kid(&track.rule, kid)
     }
 
-    fn defaults_with_kid(&self, track: &ProtectedTrack, kid: [u8; 16]) -> CencDefaults {
-        let (crypt_byte_block, skip_byte_block) = track.pattern(self.scheme);
+    fn defaults_with_kid(&self, rule: &SubsampleRule, kid: [u8; 16]) -> CencDefaults {
+        let (crypt_byte_block, skip_byte_block) = rule.pattern(self.scheme);
         let (scheme, per_sample_iv_size, constant_iv) = match self.scheme {
             EncryptionScheme::Cenc { .. } => (CencScheme::Cenc, CENC_IV_SIZE, Vec::new()),
             EncryptionScheme::Cbcs { constant_iv } => (CencScheme::Cbcs, 0, constant_iv.to_vec()),
@@ -1559,7 +1567,7 @@ impl CencEncryptor {
 
     // ISO/IEC 23001-7 6: a seig sample group entry, laid out as the tenc fields
     pub(crate) fn seig_entry(&self, track: &ProtectedTrack, key_index: usize) -> Vec<u8> {
-        protection_fields(&self.defaults_with_kid(track, self.keys[key_index].kid))
+        protection_fields(&self.defaults_with_kid(&track.rule, self.keys[key_index].kid))
     }
 
     // None once the stream passes the last crypto period encryption-keys covers
@@ -1571,24 +1579,26 @@ impl CencEncryptor {
         (period < self.keys.len()).then_some(period)
     }
 
-    // the common system pssh naming the key, then the DRM systems' boxes for it
-    pub(crate) fn pssh(&self, key_index: usize) -> Vec<u8> {
-        let kid = self.keys[key_index].kid;
+    // the common system pssh listing the key ids, then the DRM systems' boxes for them
+    pub(crate) fn pssh(&self, kids: &[[u8; 16]]) -> Vec<u8> {
         let mut payload = COMMON_SYSTEM_ID.to_vec();
-        payload.extend_from_slice(&1u32.to_be_bytes());
-        payload.extend_from_slice(&kid);
+        payload.extend_from_slice(&(kids.len() as u32).to_be_bytes());
+        for kid in kids {
+            payload.extend_from_slice(kid);
+        }
         payload.extend_from_slice(&0u32.to_be_bytes()); // DataSize
         let mut boxes = full_box(b"pssh", 1, 0, &payload);
-        let for_key = self
-            .system_pssh
-            .iter()
-            .filter(|system| !self.rotates_keys() || system.kids.contains(&kid));
-        for system in for_key {
+        let for_keys = self.system_pssh.iter().filter(|system| {
+            !self.rotates_keys() || kids.iter().any(|kid| system.kids.contains(kid))
+        });
+        for system in for_keys {
             boxes.extend_from_slice(&system.bytes);
         }
         #[cfg(feature = "speke")]
-        if let Some(fetched) = self.key_server_pssh.get(key_index) {
-            boxes.extend_from_slice(fetched);
+        for (key, fetched) in self.keys.iter().zip(&self.key_server_pssh) {
+            if kids.contains(&key.kid) {
+                boxes.extend_from_slice(fetched);
+            }
         }
         boxes
     }
@@ -1599,11 +1609,11 @@ impl CencEncryptor {
         sample: &mut [u8],
         key_index: usize,
     ) -> Result<SampleEncryption, G2gError> {
-        let key = self.keys[key_index].key;
-        let subsamples = track.subsamples(sample, self.scheme)?;
+        let key = track.key.unwrap_or_else(|| self.keys[key_index]).key;
+        let subsamples = track.rule.subsamples(sample, self.scheme)?;
         let ranges = protected_ranges(sample.len(), subsamples.as_deref().unwrap_or_default())
             .ok_or(G2gError::CapsMismatch)?;
-        let (crypt, skip) = track.pattern(self.scheme);
+        let (crypt, skip) = track.rule.pattern(self.scheme);
         let iv = match &mut self.scheme {
             EncryptionScheme::Cenc { next_iv } => {
                 let iv = next_iv.to_be_bytes();
@@ -1744,10 +1754,11 @@ mod tests {
             },
         ];
         for encryptor in &encryptors {
-            for track in [
-                ProtectedTrack::Nal(h264_track()),
-                ProtectedTrack::WholeSample,
-            ] {
+            for rule in [SubsampleRule::Nal(h264_track()), SubsampleRule::WholeSample] {
+                let track = ProtectedTrack {
+                    rule,
+                    key: Some(KeyWithId { kid: KID, key: KEY }),
+                };
                 let defaults = encryptor.track_defaults(&track);
                 let sinf = sinf_box(b"avc1", &defaults);
                 let read = parse_sinf(&sinf[8..]).unwrap();
@@ -1755,7 +1766,7 @@ mod tests {
                 assert_eq!(read.kid, KID);
                 assert_eq!(
                     (read.crypt_byte_block, read.skip_byte_block),
-                    track.pattern(encryptor.scheme)
+                    track.rule.pattern(encryptor.scheme)
                 );
                 assert_eq!(read.per_sample_iv_size, defaults.per_sample_iv_size);
                 assert_eq!(read.constant_iv, defaults.constant_iv);
@@ -1773,8 +1784,8 @@ mod tests {
         let stream = include_bytes!("../tests/fixtures/h264_640x480_bframes.h264");
         let nals = split_annexb(stream);
         let sample = avcc_sample(&nals);
-        let mut track = ProtectedTrack::Nal(h264_track());
-        let subsamples = track.subsamples(&sample, cbcs()).unwrap().unwrap();
+        let mut rule = SubsampleRule::Nal(h264_track());
+        let subsamples = rule.subsamples(&sample, cbcs()).unwrap().unwrap();
         let mut header_track = h264_track();
         let mut protected_starts = Vec::new();
         let mut at = 0;
@@ -1796,9 +1807,9 @@ mod tests {
         assert_eq!(position, sample.len());
         assert_eq!(starts, protected_starts);
 
-        let mut track = ProtectedTrack::Nal(h264_track());
+        let mut rule = SubsampleRule::Nal(h264_track());
         let cenc = EncryptionScheme::Cenc { next_iv: 0 };
-        let subsamples = track.subsamples(&sample, cenc).unwrap().unwrap();
+        let subsamples = rule.subsamples(&sample, cenc).unwrap().unwrap();
         assert!(subsamples.iter().all(|s| s.protected % 16 == 0));
         assert!(subsamples.iter().any(|s| s.protected > 0));
     }

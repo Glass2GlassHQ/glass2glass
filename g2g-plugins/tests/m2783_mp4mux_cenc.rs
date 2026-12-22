@@ -4,6 +4,8 @@
 
 #![cfg(feature = "mp4-cenc")]
 
+#[path = "common/cenc_fixture.rs"]
+mod cenc_fixture;
 #[path = "common/collect_sink.rs"]
 mod collect_sink;
 #[path = "common/ffmpeg_tool.rs"]
@@ -13,16 +15,11 @@ mod hls_mux_fixture;
 #[path = "common/parsed_access_units.rs"]
 mod parsed_access_units;
 
-use g2g_core::frame::{Frame, FrameTiming, PipelinePacket};
-use g2g_core::{
-    ByteStreamEncoding, Caps, Dim, G2gError, MultiInputElement, MultiOutputElement,
-    MultiOutputSink, PropValue, PushOutcome, Rate, VideoCodec,
-};
-use g2g_plugins::mp4demuxn::{forwardable_streams, Mp4DemuxN, Mp4Port};
+use g2g_core::{Caps, Dim, MultiInputElement, PropValue, Rate, VideoCodec};
 use g2g_plugins::mp4muxn::Mp4MuxN;
 
+use cenc_fixture::{av_source, demux, fixture, frame_bytes, mux, Track};
 use ffmpeg_tool::{framemd5, have_ffmpeg};
-use hls_mux_fixture::{frame, CaptureSink};
 use parsed_access_units::parsed_access_units;
 
 const KEY: &str = "00112233445566778899aabbccddeeff";
@@ -38,84 +35,6 @@ const AVCC_LENGTH_SIZE: usize = 4;
 // av_h264_aac.mp4 carries video on its first track
 const VIDEO_TRACK_ID: u32 = 1;
 
-fn fixture(name: &str) -> Vec<u8> {
-    let path = format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"));
-    std::fs::read(&path).unwrap_or_else(|e| panic!("read {path}: {e}"))
-}
-
-#[derive(Debug, Clone)]
-struct Track {
-    caps: Caps,
-    frames: Vec<(Vec<u8>, FrameTiming)>,
-}
-
-#[derive(Default)]
-struct PortCapture {
-    caps: Vec<Option<Caps>>,
-    frames: Vec<Vec<(Vec<u8>, FrameTiming)>>,
-}
-
-impl MultiOutputSink for PortCapture {
-    fn poll_push_to(
-        &mut self,
-        _cx: &mut core::task::Context<'_>,
-        port: usize,
-        packet_slot: &mut Option<PipelinePacket>,
-    ) -> core::task::Poll<Result<PushOutcome, G2gError>> {
-        match packet_slot.take().expect("poll_push without a packet") {
-            PipelinePacket::CapsChanged(caps) => self.caps[port] = Some(caps),
-            PipelinePacket::DataFrame(frame) => self.frames[port].push((
-                frame.domain.require_system_slice("test").unwrap().to_vec(),
-                frame.timing,
-            )),
-            _ => {}
-        }
-        core::task::Poll::Ready(Ok(PushOutcome::Accepted))
-    }
-
-    fn port_count(&self) -> usize {
-        self.frames.len()
-    }
-}
-
-async fn demux(file: &[u8], key: Option<[u8; 16]>) -> Vec<Track> {
-    let ports: Vec<Mp4Port> = forwardable_streams(file)
-        .into_iter()
-        .map(|stream| Mp4Port {
-            track_id: stream.track_id,
-            caps: stream.caps,
-        })
-        .collect();
-    let mut demux = Mp4DemuxN::new(ports.clone());
-    if let Some(key) = key {
-        demux = demux.with_cenc_keys(&[(KID_BYTES, key)]);
-    }
-    demux
-        .configure_pipeline(&Caps::ByteStream {
-            encoding: ByteStreamEncoding::IsoBmff,
-        })
-        .unwrap();
-    let mut out = PortCapture {
-        caps: vec![None; ports.len()],
-        frames: vec![Vec::new(); ports.len()],
-    };
-    let bytes = Frame::from_system_bytes(file.to_vec(), FrameTiming::default(), 0);
-    demux
-        .process(PipelinePacket::DataFrame(bytes), &mut out)
-        .await
-        .unwrap();
-    demux.process(PipelinePacket::Eos, &mut out).await.unwrap();
-    out.caps
-        .into_iter()
-        .zip(ports)
-        .zip(out.frames)
-        .map(|((caps, port), frames)| Track {
-            caps: caps.unwrap_or(port.caps),
-            frames,
-        })
-        .collect()
-}
-
 fn encrypting_mux(inputs: usize, scheme: &str) -> Mp4MuxN {
     let mut mux = Mp4MuxN::new(inputs);
     for (name, value) in [
@@ -127,39 +46,6 @@ fn encrypting_mux(inputs: usize, scheme: &str) -> Mp4MuxN {
             .unwrap();
     }
     mux
-}
-
-// one fragment per access unit, so the muxed frames pair up sample by sample
-async fn mux(mut mux: Mp4MuxN, tracks: &[Track]) -> Result<Vec<Vec<u8>>, G2gError> {
-    for (input, track) in tracks.iter().enumerate() {
-        mux.configure_pipeline(input, &track.caps)?;
-    }
-    let mut order: Vec<(u64, usize, usize)> = tracks
-        .iter()
-        .enumerate()
-        .flat_map(|(input, track)| {
-            track
-                .frames
-                .iter()
-                .enumerate()
-                .map(move |(index, (_, timing))| (timing.pts_ns, input, index))
-        })
-        .collect();
-    order.sort();
-    let mut sink = CaptureSink::default();
-    for (_, input, index) in order {
-        let (bytes, timing) = &tracks[input].frames[index];
-        mux.process(input, frame(bytes.clone(), *timing), &mut sink)
-            .await?;
-    }
-    for input in 0..tracks.len() {
-        mux.process(input, PipelinePacket::Eos, &mut sink).await?;
-    }
-    Ok(sink.frames.into_iter().map(|(bytes, _)| bytes).collect())
-}
-
-async fn av_source() -> Vec<Track> {
-    demux(&fixture("av_h264_aac.mp4"), None).await
 }
 
 async fn h265_source() -> Vec<Track> {
@@ -183,19 +69,6 @@ async fn h265_source() -> Vec<Track> {
         alignment: g2g_core::BitstreamAlignment::Unspecified,
     };
     vec![Track { caps, frames }]
-}
-
-fn frame_bytes(tracks: &[Track]) -> Vec<Vec<Vec<u8>>> {
-    tracks
-        .iter()
-        .map(|track| {
-            track
-                .frames
-                .iter()
-                .map(|(bytes, _)| bytes.clone())
-                .collect()
-        })
-        .collect()
 }
 
 // the payload of the first top-level box of this type
@@ -228,16 +101,16 @@ async fn each_scheme_decrypts_back_to_the_clear_access_units() {
             .await
             .unwrap()
             .concat();
-        let clear_units = frame_bytes(&demux(&clear, None).await);
+        let clear_units = frame_bytes(&demux(&clear, &[]).await);
         assert!(clear_units.iter().all(|units| !units.is_empty()), "{codec}");
         for scheme in SCHEMES {
             let encrypted = mux(encrypting_mux(source.len(), scheme), &source)
                 .await
                 .unwrap()
                 .concat();
-            let decrypted = frame_bytes(&demux(&encrypted, Some(KEY_BYTES)).await);
+            let decrypted = frame_bytes(&demux(&encrypted, &[(KID_BYTES, KEY_BYTES)]).await);
             assert_eq!(decrypted, clear_units, "{codec} {scheme}");
-            let wrong_key = frame_bytes(&demux(&encrypted, Some([0; 16])).await);
+            let wrong_key = frame_bytes(&demux(&encrypted, &[(KID_BYTES, [0; 16])]).await);
             assert_ne!(wrong_key, clear_units, "{codec} {scheme}");
         }
     }

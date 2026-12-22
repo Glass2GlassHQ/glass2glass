@@ -6,6 +6,8 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M2797: `mp4mux sinkN-encryption-kid` and `sinkN-encryption-key` give each track its own content key.
+- M2796: `mp4mux` encrypts AV1 and VP9 with their codec subsample rules, and the MP4 demuxers read encrypted `av01` and `vp09` entries.
 - M2819: `ffmpegdec` decodes VVC through libavcodec's native decoder.
 - M2818: `mpegtsmux` and `tsdemux` carry VVC as stream type 0x33, and `matroskamux` and `matroskademux` as `V_MPEGI/ISO/VVC`.
 - M2817: `mp4mux` writes VVC as `vvc1`/`vvcC`, and the MP4 demuxers read `vvc1` and `vvi1`.

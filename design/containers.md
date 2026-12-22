@@ -2389,8 +2389,12 @@ property after a builder's store, or after the other property, fails
 ### mp4mux encryption
 
 `mp4mux` (`mp4-cenc`) writes Common Encryption in the fragmented layout, as
-ffmpeg's mov muxer does, with one clear key set by `encryption-scheme`,
-`encryption-key`, `encryption-kid` and `encryption-iv`. `cenc` takes an 8-byte
+ffmpeg's mov muxer does, with clear keys set by `encryption-scheme`,
+`encryption-key`, `encryption-kid` and `encryption-iv`. `sinkN-encryption-kid`
+and `sinkN-encryption-key` give input pad N its own key, as a GPAC DRM file's
+`CrypTrack` or a Shaka Packager `--keys` label does, for pads 0 to 7. A track
+without its own key takes the element's, and a track with neither, a key id set
+without its key, or one key id under two keys fails configure. `cenc` takes an 8-byte
 IV per sample, one more than the last, so no counter block repeats under the key
 across tracks. `cbcs` takes one 16-byte constant IV. An unset IV is drawn from
 `getrandom`. The IV state is built at the first configure and survives a caps
@@ -2418,7 +2422,7 @@ Shaka Packager, MP4Box and ffmpeg decrypt the output to the clear packets.
 
 The sample entry becomes `encv` or `enca` with a `sinf` (`frma`, `schm`, `tenc`)
 appended, and the `moov` carries a version 1 `pssh` under the W3C common system
-id listing the key id. `encryption-pssh` takes base64 of whole `pssh` boxes from
+id listing each track's key id. `encryption-pssh` takes base64 of whole `pssh` boxes from
 DRM key servers (Widevine, PlayReady, ...) and writes them after it unchanged.
 Each box must parse whole. A box under the common system id, or a version 1 box
 whose KID list leaves out `encryption-kid`, fails configure. The Widevine and
@@ -2427,8 +2431,7 @@ PlayReady fixtures are Shaka Packager's boxes (`tools/drm-pssh-fixtures.sh`). Ea
 no subsample map, `cbcs` audio, writes none of them, and readers protect the
 whole sample under the constant IV. `saiz` sizes an entry in one byte, so a sample
 whose entry passes 255 bytes, about 40 subsamples, fails. Other codecs (VP8,
-AV2, MPEG-4 Part 2, MP3, ALAC), progressive files and a key per track fail
-`configure`. `ivfdemux` negotiates a VP8 placeholder before it reads its file
+AV2, MPEG-4 Part 2, MP3, ALAC) and progressive files fail `configure`. `ivfdemux` negotiates a VP8 placeholder before it reads its file
 header, so an encrypting line puts `vp9parse` or `av1parse` after it.
 
 Key rotation takes `encryption-keys`, one `kid:key` pair per crypto period, and
@@ -2442,7 +2445,8 @@ fragment's key, laid out as the `tenc` fields. Each `moof` ends with the common
 system `pssh` for that key and the `encryption-pssh` boxes whose KID list names it,
 and the `moov` carries the first key's boxes. Under rotation `encryption-pssh` takes
 version 1 boxes only, since version 0 lists no key, and a box naming a key outside
-`encryption-keys` fails configure. Mp4DemuxN decrypts each period with its key and
+`encryption-keys` fails configure, as do `sinkN` keys, since rotation takes one
+key list for every track. Mp4DemuxN decrypts each period with its key and
 fails without it (`m2793_cenc_key_rotation`). Chromium's ClearKey CDM takes each
 sample's key from its `seig` entry and plays `cenc` and `cbcs` output through the
 key switch (`tools/drm-rotation-chromium.sh`). Shaka Packager's and ffmpeg's

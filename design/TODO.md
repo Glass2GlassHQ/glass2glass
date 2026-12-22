@@ -263,7 +263,7 @@ libraries installed.
   content keys for an encrypted MP4, HLS or DASH stream.
 - `dashsrc` fetches ClearKey licenses from the MPD's `dashif:Laurl` into the
   demuxer's `CencKeyHandle`.
-- `mp4mux` encryption: a key per track, and progressive (`fragmented=false`) files.
+- `mp4mux` encryption: progressive (`fragmented=false`) files.
 - `mp4mux` encryption of VP8 (the VP codec binding keeps its frame header clear)
   and of AV1 streams with a decoder model or frame ids, which `av1frameheader`
   does not parse.

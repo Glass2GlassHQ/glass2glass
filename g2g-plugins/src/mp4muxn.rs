@@ -65,7 +65,7 @@ use crate::cea::{build_cdp, parse_cc_data, CcTriple};
 #[cfg(feature = "mp4-cenc")]
 use crate::cenc::{
     parse_key_list, parse_pssh_boxes, CencEncryptor, EncryptionScheme, KeyWithId, ProtectedTrack,
-    SliceParameterSets, SystemPssh, COMMON_SYSTEM_ID,
+    SliceParameterSets, SubsampleRule, SystemPssh, COMMON_SYSTEM_ID,
 };
 use crate::cenc::{sinf_box, CencDefaults, SampleEncryption};
 use crate::dolbyvision::{DolbyVisionConfig, DolbyVisionSignalling};
@@ -94,6 +94,8 @@ use crate::mux::{
 use crate::opusparse::{
     dops_from_opus_head, parse_opus_head, synth_opus_head, OPUS_ENCODER_PRE_SKIP,
 };
+#[cfg(feature = "mp4-cenc")]
+use crate::padprop::split_pad_name;
 use crate::rtcp;
 #[cfg(feature = "speke")]
 use crate::speke::{KeyFetcher, KeyServerSettings};
@@ -311,8 +313,10 @@ pub struct Mp4MuxN {
 #[derive(Default)]
 struct EncryptionSettings {
     scheme: Option<EncryptionSchemeName>,
-    key: Option<[u8; 16]>,
-    kid: Option<[u8; 16]>,
+    // encryption-kid and encryption-key, the key of every track without its own
+    element_key: KeySetting,
+    // sinkN-encryption-kid and sinkN-encryption-key, one per input pad
+    track_keys: Vec<KeySetting>,
     iv: Option<Vec<u8>>,
     system_pssh: Vec<SystemPssh>,
     rotation_keys: Vec<KeyWithId>,
@@ -326,10 +330,34 @@ impl core::fmt::Debug for EncryptionSettings {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("EncryptionSettings")
             .field("scheme", &self.scheme)
-            .field("kid", &self.kid)
+            .field("kid", &self.element_key.kid)
             .field("rotation_keys", &self.rotation_keys)
             .field("crypto_period_ms", &self.crypto_period_ms)
             .finish_non_exhaustive()
+    }
+}
+
+// a kid and key property pair, each settable on its own
+#[cfg(feature = "mp4-cenc")]
+#[derive(Default, Clone, Copy)]
+struct KeySetting {
+    kid: Option<[u8; 16]>,
+    key: Option<[u8; 16]>,
+}
+
+#[cfg(feature = "mp4-cenc")]
+impl KeySetting {
+    fn is_set(&self) -> bool {
+        self.kid.is_some() || self.key.is_some()
+    }
+
+    fn key_with_id(&self) -> Result<Option<KeyWithId>, &'static str> {
+        match (self.kid, self.key) {
+            (Some(kid), Some(key)) => Ok(Some(KeyWithId { kid, key })),
+            (None, None) => Ok(None),
+            (Some(_), None) => Err("an encryption key id is set without its key"),
+            (None, Some(_)) => Err("an encryption key is set without its key id"),
+        }
     }
 }
 
@@ -383,6 +411,26 @@ impl EncryptionSettings {
             },
         };
         let rotating = self.crypto_period_ms > 0;
+        let track_keys = self
+            .track_keys
+            .iter()
+            .map(KeySetting::key_with_id)
+            .collect::<Result<Vec<_>, _>>()?;
+        if rotating && track_keys.iter().any(Option::is_some) {
+            return Err(
+                "key rotation takes one encryption-keys list for every track, not sinkN keys",
+            );
+        }
+        let every_key: Vec<KeyWithId> = keys
+            .iter()
+            .copied()
+            .chain(track_keys.into_iter().flatten())
+            .collect();
+        let same_kid_other_key =
+            |a: &KeyWithId| every_key.iter().any(|b| a.kid == b.kid && a.key != b.key);
+        if every_key.iter().any(same_kid_other_key) {
+            return Err("two encryption keys share a key id");
+        }
         for system in &self.system_pssh {
             if system.system_id == COMMON_SYSTEM_ID {
                 return Err("encryption-pssh repeats the common system pssh mp4mux writes");
@@ -390,7 +438,9 @@ impl EncryptionSettings {
             if rotating && system.kids.is_empty() {
                 return Err("key rotation matches encryption-pssh boxes to keys by the KID list of version 1 boxes, and a box is version 0");
             }
-            if !system.kids.is_empty() && !keys.iter().any(|key| system.kids.contains(&key.kid)) {
+            if !system.kids.is_empty()
+                && !every_key.iter().any(|key| system.kids.contains(&key.kid))
+            {
                 return Err("a version 1 encryption-pssh box lists none of the encryption key ids");
             }
         }
@@ -406,11 +456,15 @@ impl EncryptionSettings {
 
     fn keys(&self) -> Result<Vec<KeyWithId>, &'static str> {
         let rotating = self.crypto_period_ms > 0;
-        let single_key = self.key.is_some() || self.kid.is_some();
+        let single_key = self.element_key.is_set();
         #[cfg(feature = "speke")]
         if !self.key_server.url.is_empty() {
-            if single_key || !self.rotation_keys.is_empty() || !self.system_pssh.is_empty() {
-                return Err("key-server-url replaces encryption-key, encryption-kid, encryption-keys and encryption-pssh");
+            if single_key
+                || self.track_keys.iter().any(KeySetting::is_set)
+                || !self.rotation_keys.is_empty()
+                || !self.system_pssh.is_empty()
+            {
+                return Err("key-server-url replaces encryption-key, encryption-kid, encryption-keys, encryption-pssh and the sinkN keys");
             }
             return Ok(Vec::new());
         }
@@ -425,10 +479,26 @@ impl EncryptionSettings {
         if rotating {
             return Ok(self.rotation_keys.clone());
         }
-        Ok(Vec::from([KeyWithId {
-            kid: self.kid.ok_or("encryption-kid is not set")?,
-            key: self.key.ok_or("encryption-key is not set")?,
-        }]))
+        Ok(self.element_key.key_with_id()?.into_iter().collect())
+    }
+
+    // the input's own key, else the element's, None when the key comes from rotation or a key server
+    fn track_key(
+        &self,
+        input: usize,
+        encryptor: &CencEncryptor,
+    ) -> Result<Option<KeyWithId>, &'static str> {
+        if encryptor.rotates_keys() {
+            return Ok(None);
+        }
+        #[cfg(feature = "speke")]
+        if !self.key_server.url.is_empty() {
+            return Ok(None);
+        }
+        let own = self.track_keys[input].key_with_id()?;
+        own.or(encryptor.keys.first().copied())
+            .map(Some)
+            .ok_or("the track has no key: set encryption-kid and encryption-key, or its sinkN pair")
     }
 }
 
@@ -603,7 +673,10 @@ impl Mp4MuxN {
             later_sample_entries: alloc::vec![Vec::new(); inputs],
             leading_moov: None,
             #[cfg(feature = "mp4-cenc")]
-            encryption_settings: EncryptionSettings::default(),
+            encryption_settings: EncryptionSettings {
+                track_keys: alloc::vec![KeySetting::default(); inputs],
+                ..EncryptionSettings::default()
+            },
             #[cfg(feature = "mp4-cenc")]
             encryptor: None,
             #[cfg(feature = "mp4-cenc")]
@@ -662,7 +735,7 @@ impl Mp4MuxN {
             #[cfg(not(feature = "mp4-cenc"))]
             protections: Vec::new(),
             #[cfg(feature = "mp4-cenc")]
-            pssh: self.encryptor.as_ref().map(|encryptor| encryptor.pssh(0)),
+            pssh: self.movie_pssh(),
             #[cfg(not(feature = "mp4-cenc"))]
             pssh: None,
             tile_base: self.has_tiles().then(|| self.tile_base().ok()).flatten(),
@@ -692,53 +765,94 @@ impl Mp4MuxN {
         if !self.fragmented {
             return Err(refuse("encryption writes the fragmented layout only"));
         }
-        let track = match kind {
+        let rule = match kind {
             PadKind::Video {
                 codec: VideoCodec::H264,
                 ..
-            } => ProtectedTrack::Nal(SliceParameterSets::H264 {
+            } => SubsampleRule::Nal(SliceParameterSets::H264 {
                 sps: Vec::new(),
                 pps: Vec::new(),
             }),
             PadKind::Video {
                 codec: VideoCodec::H265,
                 ..
-            } => ProtectedTrack::Nal(SliceParameterSets::H265(Default::default())),
+            } => SubsampleRule::Nal(SliceParameterSets::H265(Default::default())),
             PadKind::Video {
                 codec: VideoCodec::Av1,
                 ..
-            } => ProtectedTrack::Av1(Box::default()),
+            } => SubsampleRule::Av1(Box::default()),
             PadKind::Video {
                 codec: VideoCodec::Vp9,
                 ..
-            } => ProtectedTrack::Vp9(Default::default()),
+            } => SubsampleRule::Vp9(Default::default()),
             PadKind::Audio {
                 format: AudioFormat::Aac | AudioFormat::Opus | AudioFormat::Ac3,
                 ..
-            } => ProtectedTrack::WholeSample,
+            } => SubsampleRule::WholeSample,
             _ => {
                 return Err(refuse(
                     "encryption covers H.264, H.265, AV1, VP9, AAC, Opus and AC-3 only",
                 ))
             }
         };
-        if self.encryptor.is_none() {
-            self.encryptor = Some(self.encryption_settings.encryptor(scheme).map_err(refuse)?);
-            #[cfg(feature = "speke")]
-            if !self.encryption_settings.key_server.url.is_empty() {
-                let settings = &self.encryption_settings;
-                let fetcher = KeyFetcher::new(
-                    &settings.key_server,
-                    scheme.as_str(),
-                    settings.crypto_period_ms,
-                );
-                self.key_fetcher = Some(fetcher.map_err(refuse)?);
+        let encryptor = match self.encryptor.take() {
+            Some(encryptor) => encryptor,
+            None => {
+                let encryptor = self.encryption_settings.encryptor(scheme).map_err(refuse)?;
+                #[cfg(feature = "speke")]
+                if !self.encryption_settings.key_server.url.is_empty() {
+                    let settings = &self.encryption_settings;
+                    let fetcher = KeyFetcher::new(
+                        &settings.key_server,
+                        scheme.as_str(),
+                        settings.crypto_period_ms,
+                    );
+                    self.key_fetcher = Some(fetcher.map_err(refuse)?);
+                }
+                encryptor
             }
-        }
+        };
+        let encryptor = self.encryptor.insert(encryptor);
         if self.protected_tracks[input].is_none() {
-            self.protected_tracks[input] = Some(track);
+            let key = self
+                .encryption_settings
+                .track_key(input, encryptor)
+                .map_err(refuse)?;
+            self.protected_tracks[input] = Some(ProtectedTrack { rule, key });
         }
         Ok(())
+    }
+
+    // a sinkN-encryption-kid or -key property, None for any other name
+    #[cfg(feature = "mp4-cenc")]
+    fn set_track_key(&mut self, name: &str, value: &PropValue) -> Option<Result<(), PropError>> {
+        let (input, knob) = split_pad_name(name)?;
+        let Some(setting) = self.encryption_settings.track_keys.get_mut(input) else {
+            return Some(Err(PropError::Value));
+        };
+        Some(match knob {
+            "encryption-kid" => {
+                crate::textencoding::hex_bytes(value).map(|kid| setting.kid = Some(kid))
+            }
+            "encryption-key" => {
+                crate::textencoding::hex_bytes(value).map(|key| setting.key = Some(key))
+            }
+            _ => Err(PropError::Unknown),
+        })
+    }
+
+    // the moov's pssh: every track's key, the first crypto period's under rotation
+    #[cfg(feature = "mp4-cenc")]
+    fn movie_pssh(&self) -> Option<Vec<u8>> {
+        let encryptor = self.encryptor.as_ref()?;
+        let mut kids: Vec<[u8; 16]> = Vec::new();
+        for track in self.protected_tracks.iter().flatten() {
+            let kid = track.key.unwrap_or_else(|| encryptor.keys[0]).kid;
+            if !kids.contains(&kid) {
+                kids.push(kid);
+            }
+        }
+        Some(encryptor.pssh(&kids))
     }
 
     /// Batch access units into fragments of at least `ms` milliseconds (`0` keeps
@@ -1578,7 +1692,7 @@ impl Mp4MuxN {
             .zip(self.protected_tracks[input].as_ref())
             .map(|(encryptor, track)| FragmentKeyGroup {
                 seig_entry: encryptor.seig_entry(track, key_index),
-                pssh: encryptor.pssh(key_index),
+                pssh: encryptor.pssh(&[encryptor.keys[key_index].kid]),
             });
         #[cfg(not(feature = "mp4-cenc"))]
         let key_group = None;
@@ -1788,6 +1902,139 @@ impl Mp4MuxN {
     }
 }
 
+macro_rules! mp4mux_props {
+    ([$($i:literal)*]) => {
+        &[
+            PropertySpec::new(
+                "fragment-duration",
+                PropKind::Uint,
+                "target fragment duration, milliseconds (0 = one fragment per access unit)",
+            )
+            .with_default("0"),
+            // `fragmented` has no GStreamer counterpart: `mp4mux` switches layout
+            // with `fragment-duration = 0`, which g2g already spends on "one
+            // fragment per access unit" (the streaming default). Reusing it would
+            // flip the default output, so the layout gets its own boolean.
+            PropertySpec::new(
+                "fragmented",
+                PropKind::Bool,
+                "moof/mdat fragments (streamable); false buffers the file and writes one mdat + a moov with real sample tables at EOS",
+            )
+            .with_default("true"),
+            PropertySpec::new(
+                "faststart",
+                PropKind::Bool,
+                "write the moov ahead of the mdat (progressive layout; a fragmented file's moov already leads)",
+            )
+            .with_default("false"),
+            PropertySpec::new(
+                "cmaf",
+                PropKind::Bool,
+                "write a CMAF track file: cmfc brands, a styp per segment, and fragments starting only at a sync sample (one input pad, fragmented layout)",
+            )
+            .with_default("false"),
+            PropertySpec::new(
+                "chunk-duration",
+                PropKind::Uint,
+                "target CMAF chunk duration, milliseconds (0 = one moof+mdat per fragment); a chunk is emitted as soon as it fills",
+            )
+            .with_default("0"),
+            PropertySpec::new(
+                "write-prft",
+                PropKind::Bool,
+                "write a producer reference time box (prft) ahead of each fragment, mapping its decode time to the wall clock",
+            )
+            .with_default("false"),
+            #[cfg(feature = "mp4-cenc")]
+            PropertySpec::new(
+                "encryption-scheme",
+                PropKind::Str,
+                "Common Encryption scheme: none, cenc (AES-CTR) or cbcs (AES-CBC, 1:9 video pattern); fragmented layout only",
+            )
+            .with_default("none"),
+            #[cfg(feature = "mp4-cenc")]
+            PropertySpec::new(
+                "encryption-key",
+                PropKind::Str,
+                "16-byte content key, 32 hex digits",
+            ),
+            #[cfg(feature = "mp4-cenc")]
+            PropertySpec::new(
+                "encryption-kid",
+                PropKind::Str,
+                "16-byte key id, 32 hex digits",
+            ),
+            #[cfg(feature = "mp4-cenc")]
+            PropertySpec::new(
+                "encryption-iv",
+                PropKind::Str,
+                "cenc: first 8-byte per-sample IV (16 hex digits), cbcs: 16-byte constant IV (32 hex digits); unset draws a random one",
+            ),
+            #[cfg(feature = "mp4-cenc")]
+            PropertySpec::new(
+                "encryption-pssh",
+                PropKind::Str,
+                "base64 of one or more whole pssh boxes from DRM key servers (Widevine, PlayReady, ...), written after the common system pssh; with key rotation, version 1 boxes, each written with the keys its KID list names",
+            ),
+            #[cfg(feature = "mp4-cenc")]
+            PropertySpec::new(
+                "encryption-keys",
+                PropKind::Str,
+                "key rotation: one kid:key pair (32 hex digits each) per crypto period, comma separated, in place of encryption-kid and encryption-key",
+            ),
+            #[cfg(feature = "mp4-cenc")]
+            PropertySpec::new(
+                "crypto-period-duration",
+                PropKind::Uint,
+                "key rotation: milliseconds each key of encryption-keys or key-server-url covers, the key changing at the first fragment of each period (0 = no rotation)",
+            )
+            .with_default("0"),
+            #[cfg(feature = "speke")]
+            PropertySpec::new(
+                "key-server-url",
+                PropKind::Str,
+                "SPEKE v2 key server: each content key, one per crypto period under crypto-period-duration, is requested there by HTTP POST, in place of encryption-key, encryption-kid, encryption-keys and encryption-pssh",
+            ),
+            #[cfg(feature = "speke")]
+            PropertySpec::new(
+                "content-id",
+                PropKind::Str,
+                "key server: the CPIX contentId the keys are requested under",
+            ),
+            #[cfg(feature = "speke")]
+            PropertySpec::new(
+                "drm-system-ids",
+                PropKind::Str,
+                "key server: comma separated DRM system ids (UUIDs) whose pssh boxes are requested with each key and written after the common system pssh",
+            ),
+            PropertySpec::new(
+                "dolby-vision-profile",
+                PropKind::Str,
+                "Dolby Vision signalling, as MP4Box's dvp: auto (when the keyframe carries an RPU), none, or a profile and base-layer compatibility id (5, 8.1, 8.2, 8.4, 10.0, 10.1, 10.2, 10.4)",
+            )
+            .with_default("auto"),
+            LIVE_MUX_LATENCY_PROPERTY,
+            TagsProperty::SPEC,
+            $(
+                #[cfg(feature = "mp4-cenc")]
+                PropertySpec::new(
+                    concat!("sink", $i, "-encryption-kid"),
+                    PropKind::Str,
+                    concat!("input ", $i, ": key id of the track's own key (32 hex digits), in place of encryption-kid"),
+                ),
+                #[cfg(feature = "mp4-cenc")]
+                PropertySpec::new(
+                    concat!("sink", $i, "-encryption-key"),
+                    PropKind::Str,
+                    concat!("input ", $i, ": the track's own content key (32 hex digits), in place of encryption-key"),
+                ),
+            )*
+        ]
+    };
+}
+
+static MP4MUX_PROPS: &[PropertySpec] = mp4mux_props!([0 1 2 3 4 5 6 7]);
+
 impl MultiInputElement for Mp4MuxN {
     type ProcessFuture<'a>
         = Pin<Box<dyn Future<Output = Result<(), G2gError>> + 'a>>
@@ -1948,122 +2195,14 @@ impl MultiInputElement for Mp4MuxN {
     }
 
     fn properties(&self) -> &'static [PropertySpec] {
-        // `fragmented` has no GStreamer counterpart: `mp4mux` switches layout
-        // with `fragment-duration = 0`, which g2g already spends on "one
-        // fragment per access unit" (the streaming default). Reusing it would
-        // flip the default output, so the layout gets its own boolean.
-        const PROPS: &[PropertySpec] = &[
-            PropertySpec::new(
-                "fragment-duration",
-                PropKind::Uint,
-                "target fragment duration, milliseconds (0 = one fragment per access unit)",
-            )
-            .with_default("0"),
-            PropertySpec::new(
-                "fragmented",
-                PropKind::Bool,
-                "moof/mdat fragments (streamable); false buffers the file and writes one mdat + a moov with real sample tables at EOS",
-            )
-            .with_default("true"),
-            PropertySpec::new(
-                "faststart",
-                PropKind::Bool,
-                "write the moov ahead of the mdat (progressive layout; a fragmented file's moov already leads)",
-            )
-            .with_default("false"),
-            PropertySpec::new(
-                "cmaf",
-                PropKind::Bool,
-                "write a CMAF track file: cmfc brands, a styp per segment, and fragments starting only at a sync sample (one input pad, fragmented layout)",
-            )
-            .with_default("false"),
-            PropertySpec::new(
-                "chunk-duration",
-                PropKind::Uint,
-                "target CMAF chunk duration, milliseconds (0 = one moof+mdat per fragment); a chunk is emitted as soon as it fills",
-            )
-            .with_default("0"),
-            PropertySpec::new(
-                "write-prft",
-                PropKind::Bool,
-                "write a producer reference time box (prft) ahead of each fragment, mapping its decode time to the wall clock",
-            )
-            .with_default("false"),
-            #[cfg(feature = "mp4-cenc")]
-            PropertySpec::new(
-                "encryption-scheme",
-                PropKind::Str,
-                "Common Encryption scheme: none, cenc (AES-CTR) or cbcs (AES-CBC, 1:9 video pattern); fragmented layout only",
-            )
-            .with_default("none"),
-            #[cfg(feature = "mp4-cenc")]
-            PropertySpec::new(
-                "encryption-key",
-                PropKind::Str,
-                "16-byte content key, 32 hex digits",
-            ),
-            #[cfg(feature = "mp4-cenc")]
-            PropertySpec::new(
-                "encryption-kid",
-                PropKind::Str,
-                "16-byte key id, 32 hex digits",
-            ),
-            #[cfg(feature = "mp4-cenc")]
-            PropertySpec::new(
-                "encryption-iv",
-                PropKind::Str,
-                "cenc: first 8-byte per-sample IV (16 hex digits), cbcs: 16-byte constant IV (32 hex digits); unset draws a random one",
-            ),
-            #[cfg(feature = "mp4-cenc")]
-            PropertySpec::new(
-                "encryption-pssh",
-                PropKind::Str,
-                "base64 of one or more whole pssh boxes from DRM key servers (Widevine, PlayReady, ...), written after the common system pssh; with key rotation, version 1 boxes, each written with the keys its KID list names",
-            ),
-            #[cfg(feature = "mp4-cenc")]
-            PropertySpec::new(
-                "encryption-keys",
-                PropKind::Str,
-                "key rotation: one kid:key pair (32 hex digits each) per crypto period, comma separated, in place of encryption-kid and encryption-key",
-            ),
-            #[cfg(feature = "mp4-cenc")]
-            PropertySpec::new(
-                "crypto-period-duration",
-                PropKind::Uint,
-                "key rotation: milliseconds each key of encryption-keys or key-server-url covers, the key changing at the first fragment of each period (0 = no rotation)",
-            )
-            .with_default("0"),
-            #[cfg(feature = "speke")]
-            PropertySpec::new(
-                "key-server-url",
-                PropKind::Str,
-                "SPEKE v2 key server: each content key, one per crypto period under crypto-period-duration, is requested there by HTTP POST, in place of encryption-key, encryption-kid, encryption-keys and encryption-pssh",
-            ),
-            #[cfg(feature = "speke")]
-            PropertySpec::new(
-                "content-id",
-                PropKind::Str,
-                "key server: the CPIX contentId the keys are requested under",
-            ),
-            #[cfg(feature = "speke")]
-            PropertySpec::new(
-                "drm-system-ids",
-                PropKind::Str,
-                "key server: comma separated DRM system ids (UUIDs) whose pssh boxes are requested with each key and written after the common system pssh",
-            ),
-            PropertySpec::new(
-                "dolby-vision-profile",
-                PropKind::Str,
-                "Dolby Vision signalling, as MP4Box's dvp: auto (when the keyframe carries an RPU), none, or a profile and base-layer compatibility id (5, 8.1, 8.2, 8.4, 10.0, 10.1, 10.2, 10.4)",
-            )
-            .with_default("auto"),
-            LIVE_MUX_LATENCY_PROPERTY,
-            TagsProperty::SPEC,
-        ];
-        PROPS
+        MP4MUX_PROPS
     }
 
     fn set_property(&mut self, name: &str, value: PropValue) -> Result<(), PropError> {
+        #[cfg(feature = "mp4-cenc")]
+        if let Some(applied) = self.set_track_key(name, &value) {
+            return applied;
+        }
         match name {
             "fragment-duration" => {
                 self.fragment_duration_ms = value.as_uint().ok_or(PropError::Type)?;
@@ -2114,12 +2253,14 @@ impl MultiInputElement for Mp4MuxN {
             }
             #[cfg(feature = "mp4-cenc")]
             "encryption-key" => {
-                self.encryption_settings.key = Some(crate::textencoding::hex_bytes(&value)?);
+                self.encryption_settings.element_key.key =
+                    Some(crate::textencoding::hex_bytes(&value)?);
                 Ok(())
             }
             #[cfg(feature = "mp4-cenc")]
             "encryption-kid" => {
-                self.encryption_settings.kid = Some(crate::textencoding::hex_bytes(&value)?);
+                self.encryption_settings.element_key.kid =
+                    Some(crate::textencoding::hex_bytes(&value)?);
                 Ok(())
             }
             #[cfg(feature = "mp4-cenc")]
@@ -2181,6 +2322,11 @@ impl MultiInputElement for Mp4MuxN {
     }
 
     fn get_property(&self, name: &str) -> Option<PropValue> {
+        #[cfg(feature = "mp4-cenc")]
+        if let Some((input, "encryption-kid")) = split_pad_name(name) {
+            let kid = self.encryption_settings.track_keys.get(input)?.kid?;
+            return Some(PropValue::Str(crate::textencoding::hex_encode(&kid)));
+        }
         match name {
             "fragment-duration" => Some(PropValue::Uint(self.fragment_duration_ms)),
             "fragmented" => Some(PropValue::Bool(self.fragmented)),
@@ -2200,6 +2346,7 @@ impl MultiInputElement for Mp4MuxN {
             #[cfg(feature = "mp4-cenc")]
             "encryption-kid" => self
                 .encryption_settings
+                .element_key
                 .kid
                 .map(|kid| PropValue::Str(crate::textencoding::hex_encode(&kid))),
             #[cfg(feature = "mp4-cenc")]
