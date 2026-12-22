@@ -157,6 +157,8 @@ pub(crate) fn parse_header(data: &[u8]) -> Result<Header, G2gError> {
         let children = hvc1.get(78..).ok_or(G2gError::CapsMismatch)?;
         let hvcc = find_entry_child(children, b"hvcC").ok_or(G2gError::CapsMismatch)?;
         (VideoCodec::H265, parse_hvcc(hvcc)?.parameter_sets, None)
+    } else if let Some(vvc1) = find_vvc_entry(entries) {
+        (VideoCodec::H266, vvc_entry_param_sets(vvc1)?, None)
     } else if let Some(mp4v) = find_box(entries, b"mp4v") {
         let (codec, sets) = mp4v_codec(mp4v)?.ok_or(G2gError::CapsMismatch)?;
         (codec, sets, None)
@@ -1246,7 +1248,20 @@ fn parse_av2c_config(av02: &[u8]) -> Result<Vec<Vec<u8>>, G2gError> {
     crate::av2obu::parse_decoder_config_record(av2c)
 }
 
-/// Read a video sample entry (`avc1` / `avc3` / `hvc1` / `hev1` / `mp4v` / `av01` / `av02` /
+// `vvi1` leaves parameter sets in the samples, `vvc1` keeps them all in the vvcC
+fn find_vvc_entry(entries: &[u8]) -> Option<&[u8]> {
+    find_box(entries, b"vvc1").or_else(|| find_box(entries, b"vvi1"))
+}
+
+// vvcC is a full box, the record follows its version and flags
+fn vvc_entry_param_sets(entry: &[u8]) -> Result<Vec<Vec<u8>>, G2gError> {
+    let children = entry.get(78..).ok_or(G2gError::CapsMismatch)?;
+    let vvcc = find_entry_child(children, b"vvcC").ok_or(G2gError::CapsMismatch)?;
+    let record = vvcc.get(4..).ok_or(G2gError::CapsMismatch)?;
+    Ok(crate::annexb::parse_vvcc(record)?.parameter_sets)
+}
+
+/// Read a video sample entry (`avc1` / `avc3` / `hvc1` / `hev1` / `vvc1` / `vvi1` / `mp4v` / `av01` / `av02` /
 /// `vp08` / `vp09` / `jpeg`, or the encrypted `encv`)
 /// into a [`TrackKind::Video`] plus the cbcs `cenc` defaults for an encrypted
 /// track. An `encv` carries the original codec config (`avcC` / `hvcC`) alongside
@@ -1289,6 +1304,8 @@ fn parse_video_entry(
         let children = hvc1.get(78..).ok_or(G2gError::CapsMismatch)?;
         let hvcc = find_entry_child(children, b"hvcC").ok_or(G2gError::CapsMismatch)?;
         (VideoCodec::H265, parse_hvcc(hvcc)?.parameter_sets, None)
+    } else if let Some(vvc1) = find_vvc_entry(entries) {
+        (VideoCodec::H266, vvc_entry_param_sets(vvc1)?, None)
     } else if find_box(entries, b"vp08").is_some() {
         (VideoCodec::Vp8, Vec::new(), None)
     } else if find_box(entries, b"vp09").is_some() {
@@ -3428,7 +3445,7 @@ fn read_composition_offset(field: u32) -> i64 {
     }
 }
 
-// the parameter sets of each H.264 / H.265 / AV2 sample entry, in stsd order
+// the parameter sets of each H.264 / H.265 / H.266 / AV2 sample entry, in stsd order
 fn video_entry_param_sets(stbl: &[u8]) -> Result<Vec<Option<EntryParamSets>>, G2gError> {
     let Some(entries) = find_box(stbl, b"stsd").and_then(|stsd| stsd.get(8..)) else {
         return Ok(Vec::new());
@@ -3448,6 +3465,7 @@ fn video_entry_param_sets(stbl: &[u8]) -> Result<Vec<Option<EntryParamSets>>, G2
                     }
                 }
                 b"av02" => Some((VideoCodec::Av2, parse_av2c_config(entry)?)),
+                b"vvc1" | b"vvi1" => Some((VideoCodec::H266, vvc_entry_param_sets(entry)?)),
                 _ => None,
             })
         })
@@ -3888,12 +3906,15 @@ fn fragment_sample_timings(
 }
 
 fn is_reframed(codec: VideoCodec) -> bool {
-    matches!(codec, VideoCodec::H264 | VideoCodec::H265 | VideoCodec::Av2)
+    matches!(
+        codec,
+        VideoCodec::H264 | VideoCodec::H265 | VideoCodec::H266 | VideoCodec::Av2
+    )
 }
 
 fn elementary_video_sample(codec: VideoCodec, stored: Cow<'_, [u8]>) -> Result<Vec<u8>, G2gError> {
     match codec {
-        VideoCodec::H264 | VideoCodec::H265 => avcc_to_annexb(&stored),
+        VideoCodec::H264 | VideoCodec::H265 | VideoCodec::H266 => avcc_to_annexb(&stored),
         VideoCodec::Av2 => Ok(crate::av2obu::with_delimiter(&stored)),
         _ => Ok(stored.into_owned()),
     }

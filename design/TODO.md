@@ -364,6 +364,11 @@ libraries installed.
   7 (an enhancement layer in its own track, linked by `vdep`), H.264 profile 9
   (`dva1` / `dvav`), compatibility id 6 from the VUI chroma siting, and the
   CMAF Dolby Vision brands (`dv58`, `chd1`, `clg1`).
+- **Decode times for raw H.26x:** `h264parse`, `h265parse` and `h266parse`
+  stamp a reordering elementary stream's pts only, so `mp4mux` writes decode
+  times out of order. Give the parsers a rising dts (as gst's
+  `h264timestamper` / `h265timestamper` do) and the muxer an edit list for the
+  shift that keeps dts at or before pts.
 - **MXF essences:** DV-DIF pictures, A-law sound, and uncompressed pictures
   (the generic container's mapping and Avid's RGBA OP-Atom) in `mxfdemux`.
 - **HEIF / AVIF:** reading and writing `grid` items, and writing image

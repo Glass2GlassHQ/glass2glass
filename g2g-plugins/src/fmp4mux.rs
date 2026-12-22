@@ -127,14 +127,19 @@ fn clap_box(geometry: &VideoGeometry, crop: CropRectangle) -> Option<Vec<u8>> {
 }
 
 /// The sample entry fourcc and config box for H.26x: `avc1`+`avcC` for H.264,
-/// `hvc1`+`hvcC` for H.265. `param_sets` is the ordered set the moov needs
-/// (SPS,PPS for H.264; VPS,SPS,PPS for H.265).
+/// `hvc1`+`hvcC` for H.265, `vvc1`+`vvcC` for H.266. `param_sets` is the ordered
+/// set the moov needs (SPS,PPS for H.264; VPS,SPS,PPS for H.265; the optional VPS,
+/// SPS,PPS for H.266).
 pub(crate) fn h26x_sample_config(
     codec: VideoCodec,
     param_sets: &[&[u8]],
 ) -> (&'static [u8; 4], Vec<u8>) {
     match codec {
         VideoCodec::H265 => (b"hvc1", hvcc(param_sets)),
+        VideoCodec::H266 => (
+            b"vvc1",
+            full_box(b"vvcC", 0, 0, &crate::h266parse::vvcc_record(param_sets)),
+        ),
         _ => (b"avc1", avcc(param_sets)),
     }
 }
@@ -149,7 +154,7 @@ fn avcc(param_sets: &[&[u8]]) -> Vec<u8> {
 /// temporal delimiters, VP8 / VP9 / MPEG-4 Part 2 verbatim.
 pub(crate) fn video_sample(codec: VideoCodec, au: &[u8]) -> (Vec<u8>, bool) {
     match codec {
-        VideoCodec::H264 | VideoCodec::H265 => {
+        VideoCodec::H264 | VideoCodec::H265 | VideoCodec::H266 => {
             (avcc_sample(&split_annexb(au)), au_is_keyframe(codec, au))
         }
         VideoCodec::H265Tile => (

@@ -823,6 +823,7 @@ impl Mp4MuxN {
                 codec:
                     c @ (VideoCodec::H264
                     | VideoCodec::H265
+                    | VideoCodec::H266
                     | VideoCodec::Vp8
                     | VideoCodec::Vp9
                     | VideoCodec::Av1
@@ -997,6 +998,7 @@ impl Mp4MuxN {
                     // the parameter sets, sequence header or VOS/VO/VOL headers ride the keyframe
                     VideoCodec::H264
                     | VideoCodec::H265
+                    | VideoCodec::H266
                     | VideoCodec::Av1
                     | VideoCodec::Mpeg4Part2 => {
                         if let Some(param_sets) = keyframe_codec_config(codec, au) {

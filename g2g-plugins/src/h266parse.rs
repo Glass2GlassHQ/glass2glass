@@ -730,6 +730,67 @@ fn vvcc_sps_head(sps: &[u8]) -> Option<H266SpsHead> {
     describable.then_some(head)
 }
 
+// reserved bits of the first vvcC byte, then lengthSizeMinusOne 3 for four-byte lengths
+#[cfg(feature = "std")]
+const VVCC_FIRST_BYTE: u8 = 0xF8 | (3 << 1);
+#[cfg(feature = "std")]
+const VVCC_BIT_DEPTH_RESERVED_BITS: u8 = 0x1F;
+#[cfg(feature = "std")]
+const VVCC_ARRAY_COMPLETE: u8 = 0x80;
+
+// the VvcDecoderConfigurationRecord (ISO/IEC 14496-15 11.2.4.2) over parameter sets `parameter_sets` accepted
+#[cfg(feature = "std")]
+pub(crate) fn vvcc_record(param_sets: &[&[u8]]) -> Vec<u8> {
+    let sps = param_sets
+        .iter()
+        .find(|nal| h266_nal_type(nal) == Some(SPS_NUT))
+        .expect("parameter_sets keeps an SPS");
+    let head = vvcc_sps_head(sps).expect("parameter_sets refuses an SPS vvcC cannot describe");
+    let mut record = Vec::new();
+    record.push(VVCC_FIRST_BYTE | u8::from(head.profile_tier_level.is_some()));
+    if let Some(ptl) = &head.profile_tier_level {
+        let num_sublayers = head.max_sublayers_minus1 as u16 + 1;
+        // ols_idx 0, then constant_frame_rate 0 for a rate the record does not promise
+        record.extend_from_slice(
+            &((num_sublayers << 4) | head.chroma_format_idc as u16).to_be_bytes(),
+        );
+        record.push(((head.bit_depth_minus8 as u8) << 5) | VVCC_BIT_DEPTH_RESERVED_BITS);
+        record.push(ptl.constraint_bytes.len() as u8);
+        record.push((ptl.profile_idc << 1) | u8::from(ptl.tier_flag));
+        record.push(ptl.level_idc);
+        record.extend_from_slice(&ptl.constraint_bytes);
+        if num_sublayers > 1 {
+            // one flag per sub-layer from the highest down, zero padded to the byte
+            let flags = ptl
+                .sublayer_level_idc
+                .iter()
+                .rev()
+                .enumerate()
+                .filter(|(_, level)| level.is_some())
+                .fold(0u8, |flags, (bit, _)| flags | (0x80 >> bit));
+            record.push(flags);
+        }
+        record.extend(ptl.sublayer_level_idc.iter().rev().flatten());
+        record.push(ptl.sub_profile_idc.len() as u8);
+        for sub_profile in &ptl.sub_profile_idc {
+            record.extend_from_slice(&sub_profile.to_be_bytes());
+        }
+        record.extend_from_slice(&(head.pic_width_max as u16).to_be_bytes());
+        record.extend_from_slice(&(head.pic_height_max as u16).to_be_bytes());
+        // avg_frame_rate 0 is unspecified
+        record.extend_from_slice(&0u16.to_be_bytes());
+    }
+    record.push(param_sets.len() as u8);
+    for nal in param_sets {
+        let nal_type = h266_nal_type(nal).expect("parameter_sets keeps typed NAL units");
+        record.push(VVCC_ARRAY_COMPLETE | nal_type);
+        record.extend_from_slice(&1u16.to_be_bytes());
+        record.extend_from_slice(&(nal.len() as u16).to_be_bytes());
+        record.extend_from_slice(nal);
+    }
+    record
+}
+
 #[cfg(fuzzing)]
 pub fn fuzz_parse(data: &[u8]) {
     let _ = H266Codec::extract_sps_info(data);

@@ -1493,6 +1493,17 @@ when the stream has none.
 Ten `svtav2enc` encodes decode byte-identical to `avmdec` after both the fragmented
 and the progressive layout. No other AV2 demuxer has read the files.
 
+### H.266 in MP4
+
+`mp4mux` writes a `vvc1` entry whose `vvcC` (ISO/IEC 14496-15 11.2.4.2) carries
+the VPS when the stream has one, the SPS and the PPS as complete arrays. The
+record's profile, tier and level, and its constraint bytes, are copied from the
+SPS profile_tier_level as coded. `constant_frame_rate` and `avg_frame_rate`
+are written 0, unspecified. Samples are 4-byte length-prefixed and keep their
+parameter sets, as ffmpeg's `vvc1` does. `qtdemux` and the fragmented MP4
+readers take `vvc1` and `vvi1` entries and put the record's parameter sets in
+front of a first unit that carries none.
+
 ### AV2 in Matroska
 
 No Matroska mapping for AV2 is published. `matroskamux` writes `V_AV2`, the codec ID

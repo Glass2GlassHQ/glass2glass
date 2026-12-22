@@ -504,6 +504,49 @@ pub(crate) fn parse_hvcc(hvcc: &[u8]) -> Result<DecoderConfigRecord, G2gError> {
     })
 }
 
+// ISO/IEC 14496-15 11.2.4.2: every NAL of every array of a vvcC, in array order
+#[cfg(feature = "std")]
+pub(crate) fn parse_vvcc(vvcc: &[u8]) -> Result<DecoderConfigRecord, G2gError> {
+    let byte = |at: usize| vvcc.get(at).copied().ok_or(G2gError::CapsMismatch);
+    let first = byte(0)?;
+    let mut at = 1;
+    if first & 1 == 1 {
+        let num_sublayers = u32::from((byte(2)? >> 4) & 0x07);
+        let constraint_bytes = usize::from(byte(4)? & 0x3F);
+        // the u16 holding num_sublayers, the bit depth byte, the constraint count, profile and level
+        at += 6 + constraint_bytes;
+        if num_sublayers > 1 {
+            let present = byte(at)? >> (9 - num_sublayers);
+            at += 1 + present.count_ones() as usize;
+        }
+        at += 1 + 4 * usize::from(byte(at)?);
+        // max_picture_width, max_picture_height and avg_frame_rate
+        at += 6;
+    }
+    let num_arrays = byte(at)?;
+    at += 1;
+    let mut parameter_sets = Vec::new();
+    for _ in 0..num_arrays {
+        let nal_type = byte(at)? & 0x1F;
+        at += 1;
+        let num_nalus = if matches!(
+            nal_type,
+            crate::h266parse::DCI_NUT | crate::h266parse::OPI_NUT
+        ) {
+            1
+        } else {
+            let count = vvcc.get(at..at + 2).ok_or(G2gError::CapsMismatch)?;
+            at += 2;
+            usize::from(u16::from_be_bytes([count[0], count[1]]))
+        };
+        read_record_nals(vvcc, &mut at, num_nalus, &mut parameter_sets)?;
+    }
+    Ok(DecoderConfigRecord {
+        parameter_sets,
+        nal_length_size: record_nal_length_size(first >> 1),
+    })
+}
+
 /// Whether the access unit already opens with a parameter-set NAL (so the
 /// config-record sets need not be prepended): H.264 SPS(7), H.265 VPS(32),
 /// AV1 a sequence-header OBU anywhere in the temporal unit.

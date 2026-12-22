@@ -145,6 +145,7 @@ impl StreamSelect {
 const VIDEO_STREAM_NAMES: &[(&str, VideoCodec)] = &[
     ("h264", VideoCodec::H264),
     ("h265", VideoCodec::H265),
+    ("h266", VideoCodec::H266),
     ("av1", VideoCodec::Av1),
     ("av2", VideoCodec::Av2),
     ("mpeg4part2", VideoCodec::Mpeg4Part2),
@@ -297,7 +298,7 @@ pub(crate) static MP4DEMUX_PROPS: &[PropertySpec] = &[
     PropertySpec::new(
         "stream",
         PropKind::Str,
-        "track to emit: video (the default) | h264 | h265 | av1 | av2 | mpeg4part2 | mpeg2 | vp8 | mjpeg | dnxhd | prores-proxy | prores-lt | prores-standard | prores-hq | prores-4444 | prores-4444xq (the video track by codec) | raw-<format> (the uncompressed video track by GStreamer format name: raw-i420, raw-rggb, ...) | zlib-raw-<format> | deflate-raw-<format> | brotli-raw-<format> (one a lossless compressor wrapped) | aac | opus | mp3 | pcm-u8 | pcm-s16le | pcm-s24le | pcm-s32le | pcm-f32le | alaw | mulaw | vorbis | mpegh | mpegh-raw (the audio track by format) | video-mov-<fourcc> | audio-mov-<fourcc> (a codec known only by its sample entry, with ffmpeg-long-tail)",
+        "track to emit: video (the default) | h264 | h265 | h266 | av1 | av2 | mpeg4part2 | mpeg2 | vp8 | mjpeg | dnxhd | prores-proxy | prores-lt | prores-standard | prores-hq | prores-4444 | prores-4444xq (the video track by codec) | raw-<format> (the uncompressed video track by GStreamer format name: raw-i420, raw-rggb, ...) | zlib-raw-<format> | deflate-raw-<format> | brotli-raw-<format> (one a lossless compressor wrapped) | aac | opus | mp3 | pcm-u8 | pcm-s16le | pcm-s24le | pcm-s32le | pcm-f32le | alaw | mulaw | vorbis | mpegh | mpegh-raw (the audio track by format) | video-mov-<fourcc> | audio-mov-<fourcc> (a codec known only by its sample entry, with ffmpeg-long-tail)",
     ),
     PropertySpec::new(
         "track-id",
@@ -315,6 +316,7 @@ impl PadTemplates for Mp4Demux {
         let mut source = Vec::from([
             container_video_caps(VideoCodec::H264),
             container_video_caps(VideoCodec::H265),
+            container_video_caps(VideoCodec::H266),
             container_video_caps(VideoCodec::Av1),
             container_video_caps(VideoCodec::Av2),
             container_video_caps(VideoCodec::Mpeg4Part2),
