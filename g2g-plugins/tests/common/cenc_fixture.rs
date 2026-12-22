@@ -26,9 +26,18 @@ pub(crate) struct Track {
 }
 
 #[derive(Default)]
-struct PortCapture {
-    caps: Vec<Option<Caps>>,
-    frames: Vec<Vec<(Vec<u8>, FrameTiming)>>,
+pub(crate) struct PortCapture {
+    pub(crate) caps: Vec<Option<Caps>>,
+    pub(crate) frames: Vec<Vec<(Vec<u8>, FrameTiming)>>,
+}
+
+impl PortCapture {
+    pub(crate) fn with_ports(ports: usize) -> Self {
+        Self {
+            caps: vec![None; ports],
+            frames: vec![Vec::new(); ports],
+        }
+    }
 }
 
 impl MultiOutputSink for PortCapture {
@@ -74,10 +83,7 @@ pub(crate) async fn try_demux(
             encoding: ByteStreamEncoding::IsoBmff,
         })
         .unwrap();
-    let mut out = PortCapture {
-        caps: vec![None; ports.len()],
-        frames: vec![Vec::new(); ports.len()],
-    };
+    let mut out = PortCapture::with_ports(ports.len());
     let bytes = Frame::from_system_bytes(file.to_vec(), FrameTiming::default(), 0);
     demux
         .process(PipelinePacket::DataFrame(bytes), &mut out)

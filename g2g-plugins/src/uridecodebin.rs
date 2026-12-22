@@ -2543,7 +2543,11 @@ pub fn flv_demux_caps_select(
             })
         })
         .collect();
-    Some(Box::new(FlvDemuxN::new(&ports?)))
+    let mut demux = FlvDemuxN::new(&ports?);
+    for port in (0..wanted.len()).filter(|&port| wanted[port].is_none()) {
+        demux = demux.with_any_codec(port);
+    }
+    Some(Box::new(demux))
 }
 
 /// Probe an MPEG-TS file and build a [`TsDemuxN`](crate::tsdemux::TsDemuxN) with
@@ -2606,7 +2610,14 @@ pub fn ts_demux_caps_select(
         .zip(pads)
         .map(|(accepted, pad)| crate::tsdemux::stream_carrying(accepted.as_ref(), pad.kind))
         .collect();
-    Some(Box::new(crate::tsdemux::TsDemuxN::new(streams?)))
+    let mut demux = crate::tsdemux::TsDemuxN::new(streams?);
+    for (port, pad) in pads.iter().enumerate() {
+        let kind = crate::demuxstream::named_stream_type(pad.kind);
+        if let (None, Some(kind)) = (&wanted[port], kind) {
+            demux = demux.with_nth_of_kind(port, kind, pad.index);
+        }
+    }
+    Some(Box::new(demux))
 }
 
 /// `decodebin` fan-out over an MPEG-TS file: the demuxer + per-port caps.

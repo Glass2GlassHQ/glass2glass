@@ -1050,6 +1050,8 @@ enum PortPid {
     Track(u16),
     // set through the `pid` property, which fails the run on a PID that carries another codec or never appears
     Required(u16),
+    // the nth stream of the kind in PMT order, whose codec the port takes
+    NthOfKind { kind: StreamType, index: usize },
 }
 
 // ISO/IEC 13818-1 caps the gap between coded PTS at 0.7 s, so a longer one is a discontinuity
@@ -1163,6 +1165,28 @@ impl TsDemuxN {
         demux
     }
 
+    // `port` carries the nth stream of `kind` the PMT lists, whatever its codec
+    pub fn with_nth_of_kind(mut self, port: usize, kind: StreamType, index: usize) -> Self {
+        self.port_pids[port] = PortPid::NthOfKind { kind, index };
+        self
+    }
+
+    fn take_codecs_from_pmt(&mut self) {
+        for port in 0..self.ports.len() {
+            let PortPid::NthOfKind { kind, index } = self.port_pids[port] else {
+                continue;
+            };
+            let Some((_, stream)) = nth_of_kind(&self.demux, kind, index) else {
+                continue;
+            };
+            if self.ports[port] != stream {
+                self.ports[port] = stream;
+                self.announced[port] = false;
+                self.mpeg2_tuned_in[port] = false;
+            }
+        }
+    }
+
     // a PES stays in the parser until the next one on its PID starts
     fn learn_held_unit(&mut self, port: usize, dts_ns: Option<u64>) {
         let previous = core::mem::replace(&mut self.last_unit_dts_ns[port], dts_ns);
@@ -1258,6 +1282,9 @@ impl TsDemuxN {
         let pid = match self.port_pids[port] {
             PortPid::FirstInPmtOrder => return Ok(first_pid_carrying(&self.demux, stream)),
             PortPid::Track(pid) => return Ok(Some(pid)),
+            PortPid::NthOfKind { kind, index } => {
+                return Ok(nth_of_kind(&self.demux, kind, index).map(|(pid, _)| pid))
+            }
             PortPid::Required(pid) => pid,
         };
         let Some(listed) = self.demux.streams().iter().find(|es| es.pid == pid) else {
@@ -1748,6 +1775,15 @@ fn pid_carries(demux: &TsDemuxer, stream: TsStream, pid: u16, stream_type: u8) -
     }
 }
 
+fn nth_of_kind(demux: &TsDemuxer, kind: StreamType, index: usize) -> Option<(u16, TsStream)> {
+    demux
+        .streams()
+        .iter()
+        .filter_map(|es| Some((es.pid, es_to_ts_stream(es)?)))
+        .filter(|(_, stream)| StreamType::of(&output_caps(*stream)) == kind)
+        .nth(index)
+}
+
 // in PMT order, so several tracks of one codec (languages) never interleave on one output
 fn first_pid_carrying(demux: &TsDemuxer, stream: TsStream) -> Option<u16> {
     demux
@@ -1833,6 +1869,7 @@ impl MultiOutputElement for TsDemuxN {
                     // Honor an app selection before routing this batch, so a re-map
                     // (and its re-armed CapsChanged) takes effect for the frames now.
                     self.apply_stream_selection();
+                    self.take_codecs_from_pmt();
                     let units = self.demux.take_units();
                     let units = self.past_stream_start_probe(units, false);
                     self.route_units(units, false, out).await?;
@@ -1906,6 +1943,7 @@ impl MultiOutputElement for TsDemuxN {
                     // broadcasts the merged Eos to every port.
                     self.packets.finish(&mut self.demux);
                     self.demux.flush();
+                    self.take_codecs_from_pmt();
                     let units = self.demux.take_units();
                     let units = self.past_stream_start_probe(units, true);
                     self.route_units(units, true, out).await?;
@@ -1981,6 +2019,9 @@ impl MultiOutputElement for TsDemuxN {
             "stream" if one_port => {
                 let s = value.as_str().ok_or(PropError::Type)?;
                 self.ports[0] = ts_stream_from_str(s).ok_or(PropError::Value)?;
+                if matches!(self.port_pids[0], PortPid::NthOfKind { .. }) {
+                    self.port_pids[0] = PortPid::FirstInPmtOrder;
+                }
                 Ok(())
             }
             "pid" if one_port => {
@@ -2007,7 +2048,7 @@ impl MultiOutputElement for TsDemuxN {
             "program-number" => Some(PropValue::Int(program_number_to_int(self.program_number))),
             "stream" if one_port => Some(PropValue::Str(ts_stream_to_str(self.ports[0]).into())),
             "pid" if one_port => Some(PropValue::Uint(match self.port_pids[0] {
-                PortPid::FirstInPmtOrder => 0,
+                PortPid::FirstInPmtOrder | PortPid::NthOfKind { .. } => 0,
                 PortPid::Track(pid) | PortPid::Required(pid) => pid.into(),
             })),
             _ => None,

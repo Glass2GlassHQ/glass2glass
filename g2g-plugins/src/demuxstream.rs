@@ -16,6 +16,14 @@ pub(crate) fn takes(accepted: &CapsSet, carried: &Caps) -> bool {
         .any(|caps| same_codec(caps, carried))
 }
 
+pub(crate) fn named_stream_type(pad: PadKind) -> Option<StreamType> {
+    match pad {
+        PadKind::Video => Some(StreamType::Video),
+        PadKind::Audio => Some(StreamType::Audio),
+        PadKind::Text | PadKind::Any => None,
+    }
+}
+
 // the first of `streams` that is of the pad's kind and that the consumer takes, any for
 // `accepted` `None`, where a pad that names no kind selects nothing
 pub(crate) fn stream_for_pad<S>(
@@ -23,11 +31,7 @@ pub(crate) fn stream_for_pad<S>(
     accepted: Option<&CapsSet>,
     pad: PadKind,
 ) -> Option<S> {
-    let kind = match pad {
-        PadKind::Video => Some(StreamType::Video),
-        PadKind::Audio => Some(StreamType::Audio),
-        PadKind::Text | PadKind::Any => None,
-    };
+    let kind = named_stream_type(pad);
     if kind.is_none() && accepted.is_none() {
         return None;
     }

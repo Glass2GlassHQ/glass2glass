@@ -167,6 +167,8 @@ struct StreamEmitter {
     /// The concrete audio caps (from the ASC) are announced once, before the
     /// first audio frame.
     audio_caps_announced: bool,
+    // the caps of a codec the tags chose, for the first unit to announce
+    unannounced_caps: Option<Caps>,
 }
 
 #[derive(Debug, Default)]
@@ -184,6 +186,7 @@ impl StreamEmitter {
             audio_config: None,
             need_param_sets: true,
             audio_caps_announced: false,
+            unannounced_caps: None,
         }
     }
 
@@ -255,7 +258,10 @@ impl StreamEmitter {
             keyframe: unit.keyframe,
             ..FrameTiming::default()
         };
-        let mut emitted = EmittedUnit::default();
+        let mut emitted = EmittedUnit {
+            caps: self.unannounced_caps.take(),
+            ..EmittedUnit::default()
+        };
         let data = match unit.codec {
             FlvCodec::H264 | FlvCodec::H265 => {
                 let codec = if unit.codec == FlvCodec::H264 {
@@ -762,6 +768,8 @@ pub struct FlvDemuxN {
     demux: FlvDemuxer,
     emitters: Vec<StreamEmitter>,
     port_caps: Vec<Caps>,
+    // whether port `i` takes the codec of its track's tags
+    takes_any_codec: Vec<bool>,
     segment: SharedSegment,
     emitted: u64,
     seek: DemuxSeek<FlvUnit>,
@@ -783,12 +791,35 @@ impl FlvDemuxN {
                 .map(|port| StreamEmitter::new(port.stream, port.track_id))
                 .collect(),
             port_caps: ports.iter().map(FlvPort::caps).collect(),
+            takes_any_codec: alloc::vec![false; ports.len()],
             segment: SharedSegment::new(ports.len()),
             emitted: 0,
             seek: DemuxSeek::default(),
             metadata_duration_ns: None,
             tail_duration_ns: None,
             tail: TailRead::default(),
+        }
+    }
+
+    // `port` keeps the kind and the track of its `FlvPort`, and takes the codec of that track's tags
+    #[cfg(feature = "std")]
+    pub(crate) fn with_any_codec(mut self, port: usize) -> Self {
+        self.takes_any_codec[port] = true;
+        self
+    }
+
+    fn take_codec_from_tag(&mut self, unit: &FlvUnit) {
+        let stream = stream_of_codec(unit.codec);
+        for (emitter, takes_any_codec) in self.emitters.iter_mut().zip(&self.takes_any_codec) {
+            if *takes_any_codec
+                && emitter.track_id == unit.track_id
+                && emitter.stream != stream
+                && FlvDemux::is_video(emitter.stream) == FlvDemux::is_video(stream)
+            {
+                *emitter = StreamEmitter::new(stream, unit.track_id);
+                emitter.unannounced_caps = Some(FlvDemux::output_caps(stream));
+                emitter.sync_configs(&self.demux);
+            }
         }
     }
 
@@ -803,6 +834,7 @@ impl FlvDemuxN {
         for unit in units {
             self.seek
                 .note_track_unit(unit.track() as u64, unit.pts_ns());
+            self.take_codec_from_tag(&unit);
             let Some(port) = self.emitters.iter().position(|e| e.carries(&unit)) else {
                 continue;
             };
