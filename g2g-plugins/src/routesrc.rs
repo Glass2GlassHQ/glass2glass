@@ -5,7 +5,7 @@
 use core::future::Future;
 use core::net::{IpAddr, SocketAddr};
 use core::pin::Pin;
-use core::task::{ready, Context, Poll};
+use core::task::{Context, Poll};
 
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
@@ -22,6 +22,7 @@ use g2g_core::{
 };
 
 use crate::atsclls::{service_session, LLS_ENDPOINT};
+use crate::dvbmabr::MabrReceiver;
 use crate::fetch::{byte_frame, MAX_SEGMENT_BYTES};
 use crate::filesink::io_err;
 use crate::fmp4merge::{merge_init_segments, set_fragment_track_ids};
@@ -31,12 +32,19 @@ use crate::numbuffers::{
     finished_at_zero_limit, finished_at_zero_limit_multi, get_num_buffers, set_num_buffers,
 };
 use crate::oneport::OnePortSink;
-use crate::route::{RouteFlow, RouteReceiver, MAX_DATAGRAM_LEN};
-use crate::routesettings::DEFAULT_PORT;
+use crate::route::{ReceivedObject, RouteFlow, RouteReceiver, MAX_DATAGRAM_LEN};
+use crate::routesettings::{DEFAULT_PORT, DVB_MABR_PROTOCOL, ROUTE_PROTOCOL};
 use crate::udpsocket::{bind_udp_socket, comma_list, unspecified_address, MulticastJoin, UdpBind};
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Protocol {
+    Route,
+    DvbMabr,
+}
+
+#[derive(Debug, Clone)]
 struct RouteSession {
+    protocol: Protocol,
     // empty finds the session in an ATSC 3.0 service list table
     address: String,
     port: u16,
@@ -49,6 +57,7 @@ struct RouteSession {
 impl Default for RouteSession {
     fn default() -> Self {
         Self {
+            protocol: Protocol::Route,
             address: String::new(),
             port: DEFAULT_PORT,
             multicast_ifaces: Vec::new(),
@@ -87,7 +96,7 @@ fn output_caps() -> Caps {
 impl RouteSession {
     // the ROUTE session itself, or the address its service list table is sent to
     fn first_endpoint(&self) -> Result<SocketAddr, G2gError> {
-        if self.address.is_empty() {
+        if self.address.is_empty() && self.protocol == Protocol::Route {
             return Ok(LLS_ENDPOINT);
         }
         let address: IpAddr = self.address.parse().map_err(|_| {
@@ -138,6 +147,13 @@ impl RouteSession {
 
     fn set_property(&mut self, name: &str, value: &PropValue) -> Result<(), PropError> {
         match name {
+            "protocol" => {
+                self.protocol = match value.as_str().ok_or(PropError::Type)? {
+                    ROUTE_PROTOCOL => Protocol::Route,
+                    DVB_MABR_PROTOCOL => Protocol::DvbMabr,
+                    _ => return Err(PropError::Value),
+                };
+            }
             "address" => self.address = value.as_str().ok_or(PropError::Type)?.into(),
             "port" => {
                 let port = value.as_uint().ok_or(PropError::Type)?;
@@ -158,6 +174,10 @@ impl RouteSession {
 
     fn get_property(&self, name: &str) -> Option<PropValue> {
         Some(match name {
+            "protocol" => PropValue::Str(String::from(match self.protocol {
+                Protocol::Route => ROUTE_PROTOCOL,
+                Protocol::DvbMabr => DVB_MABR_PROTOCOL,
+            })),
             "address" => PropValue::Str(self.address.clone()),
             "port" => PropValue::Uint(u64::from(self.port)),
             "multicast-iface" => PropValue::Str(self.multicast_ifaces.join(",")),
@@ -310,64 +330,136 @@ impl TunedSocket {
 }
 
 #[derive(Debug)]
-struct Reception {
-    socket: tokio::net::UdpSocket,
-    receiver: RouteReceiver,
-    streamed: StreamedFlows,
-    datagram: Vec<u8>,
-    low_latency: bool,
+enum SessionReceiver {
+    Route(RouteReceiver),
+    Mabr(Box<MabrReceiver>),
 }
 
-impl Reception {
-    fn start(tuned: TunedSocket, low_latency: bool) -> Self {
-        Self {
-            socket: tuned.socket,
-            receiver: RouteReceiver::new(tuned.session),
-            streamed: StreamedFlows::default(),
-            datagram: alloc::vec![0; MAX_DATAGRAM_LEN],
-            low_latency,
+impl SessionReceiver {
+    fn receive(&mut self, endpoint: SocketAddr, datagram: &[u8]) -> Option<ReceivedObject> {
+        match self {
+            Self::Route(receiver) => receiver.receive(datagram),
+            Self::Mabr(receiver) => receiver.receive(endpoint, datagram),
         }
     }
 
-    // `select` answers `None` until the S-TSID lists what it looks for
+    fn flows(&self) -> &[RouteFlow] {
+        match self {
+            Self::Route(receiver) => receiver.flows(),
+            Self::Mabr(receiver) => receiver.flows(),
+        }
+    }
+
+    // a DVB-MABR configuration can put a flow on another group or port than its own
+    fn endpoint(&self, flow: &RouteFlow) -> Option<SocketAddr> {
+        match self {
+            Self::Route(_) => None,
+            Self::Mabr(receiver) => receiver.endpoint(flow),
+        }
+    }
+
+    fn leading_bytes(&self, tsi: u32, toi: u32) -> &[u8] {
+        match self {
+            Self::Route(receiver) => receiver.leading_bytes(tsi, toi),
+            // FLUTE sends the chunks of a growing segment as files of their own
+            Self::Mabr(_) => &[],
+        }
+    }
+}
+
+#[derive(Debug)]
+struct Reception {
+    settings: RouteSession,
+    sockets: Vec<TunedSocket>,
+    receiver: SessionReceiver,
+    streamed: StreamedFlows,
+    datagram: Vec<u8>,
+}
+
+impl Reception {
+    fn start(tuned: TunedSocket, settings: &RouteSession) -> Self {
+        let receiver = match settings.protocol {
+            Protocol::Route => SessionReceiver::Route(RouteReceiver::new(tuned.session)),
+            Protocol::DvbMabr => SessionReceiver::Mabr(Box::new(MabrReceiver::new(tuned.session))),
+        };
+        Self {
+            settings: settings.clone(),
+            sockets: Vec::from([tuned]),
+            receiver,
+            streamed: StreamedFlows::default(),
+            datagram: alloc::vec![0; MAX_DATAGRAM_LEN],
+        }
+    }
+
+    // `select` answers `None` until the signalling lists what it looks for
     fn poll_next_file(
         &mut self,
         cx: &mut Context<'_>,
         select: &FlowSelection<'_>,
     ) -> Poll<Result<StreamedFile, G2gError>> {
-        loop {
+        let mut index = 0;
+        while index < self.sockets.len() {
             let mut datagram = tokio::io::ReadBuf::new(&mut self.datagram);
-            ready!(self.socket.poll_recv(cx, &mut datagram)).map_err(io_err)?;
-            let Some(object) = self.receiver.receive(datagram.filled()) else {
-                continue;
-            };
-            let Some(selected) = select(self.receiver.flows()) else {
-                continue;
-            };
-            let (tsi, toi) = (object.tsi, object.toi);
-            let Some(track) = selected.iter().position(|flow| flow.tsi == tsi) else {
-                continue;
-            };
-            self.streamed.follow(&selected);
-            let is_init = toi == selected[track].init_toi;
-            let streamed = match object.complete_bytes {
-                Some(init) if is_init => self.streamed.take_init(track, init),
-                Some(segment) => self.streamed.take_media(track, toi, &segment, true),
-                None if self.low_latency && !is_init => {
-                    let arrived = self.receiver.leading_bytes(tsi, toi);
-                    self.streamed.take_media(track, toi, arrived, false)
+            match self.sockets[index].socket.poll_recv(cx, &mut datagram) {
+                Poll::Pending => index += 1,
+                Poll::Ready(received) => {
+                    received.map_err(io_err)?;
+                    let length = datagram.filled().len();
+                    let endpoint = self.sockets[index].session;
+                    if let Some(file) = self.take_datagram(endpoint, length, select)? {
+                        return Poll::Ready(Ok(file));
+                    }
                 }
-                None => continue,
-            };
-            match streamed {
-                Ok(Some(file)) => return Poll::Ready(Ok(file)),
-                Ok(None) => {}
-                Err(_) => g2g_warn!(
-                    Target::category("routesrc"),
-                    "TSI {tsi} TOI {toi} is not a single-track fMP4 file, dropping it"
-                ),
             }
         }
+        Poll::Pending
+    }
+
+    fn take_datagram(
+        &mut self,
+        endpoint: SocketAddr,
+        length: usize,
+        select: &FlowSelection<'_>,
+    ) -> Result<Option<StreamedFile>, G2gError> {
+        let object = self.receiver.receive(endpoint, &self.datagram[..length]);
+        let Some(selected) = select(self.receiver.flows()) else {
+            return Ok(None);
+        };
+        for flow in &selected {
+            let unopened = self
+                .receiver
+                .endpoint(flow)
+                .filter(|at| self.sockets.iter().all(|socket| socket.session != *at));
+            if let Some(endpoint) = unopened {
+                let socket = self.settings.bind(endpoint)?;
+                self.sockets.push(TunedSocket::new(socket, endpoint)?);
+            }
+        }
+        let Some(object) = object else {
+            return Ok(None);
+        };
+        let (tsi, toi) = (object.tsi, object.toi);
+        let Some(track) = selected.iter().position(|flow| flow.tsi == tsi) else {
+            return Ok(None);
+        };
+        self.streamed.follow(&selected);
+        let is_init = toi == selected[track].init_toi;
+        let streamed = match object.complete_bytes {
+            Some(init) if is_init => self.streamed.take_init(track, init),
+            Some(segment) => self.streamed.take_media(track, toi, &segment, true),
+            None if self.settings.low_latency && !is_init => {
+                let arrived = self.receiver.leading_bytes(tsi, toi);
+                self.streamed.take_media(track, toi, arrived, false)
+            }
+            None => Ok(None),
+        };
+        Ok(streamed.unwrap_or_else(|_| {
+            g2g_warn!(
+                Target::category("routesrc"),
+                "TSI {tsi} TOI {toi} is not a single-track fMP4 file, dropping it"
+            );
+            None
+        }))
     }
 }
 
@@ -586,10 +678,7 @@ impl SourceLoop for RouteSrc {
             }
             let socket = self.socket.take().ok_or(G2gError::NotConfigured)?;
             let playback = Playback {
-                reception: Reception::start(
-                    self.session.tune(socket).await?,
-                    self.session.low_latency,
-                ),
+                reception: Reception::start(self.session.tune(socket).await?, &self.session),
                 first_file: None,
                 unpacker: Unpacker::WholeFiles,
                 files: self.num_buffers,
@@ -631,6 +720,12 @@ impl SourceLoop for RouteSrc {
     }
 }
 
+const PROTOCOL_PROPERTY: PropertySpec = PropertySpec::new(
+    "protocol",
+    PropKind::Str,
+    "route: ATSC 3.0 ROUTE; dvb-mabr: DVB-MABR FLUTE, address and port being where the multicast gateway configuration is sent",
+)
+.with_default(ROUTE_PROTOCOL);
 const ADDRESS_PROPERTY: PropertySpec = PropertySpec::new(
     "address",
     PropKind::Str,
@@ -663,6 +758,7 @@ const NUM_BUFFERS_PROPERTY: PropertySpec = crate::numbuffers::num_buffers_proper
 );
 
 static ROUTESRC_PROPS: &[PropertySpec] = &[
+    PROTOCOL_PROPERTY,
     ADDRESS_PROPERTY,
     PORT_PROPERTY,
     MULTICAST_IFACE_PROPERTY,
@@ -764,8 +860,7 @@ impl MultiOutputSource for RouteSrcN {
             return Ok(());
         }
         let socket = self.session.bind(self.session.first_endpoint()?)?;
-        let mut reception =
-            Reception::start(self.session.tune(socket).await?, self.session.low_latency);
+        let mut reception = Reception::start(self.session.tune(socket).await?, &self.session);
         let init = loop {
             let file = core::future::poll_fn(|cx| {
                 reception.poll_next_file(cx, &|flows| first_of_each(&self.streams, flows))
@@ -858,6 +953,7 @@ impl MultiOutputSource for RouteSrcN {
 }
 
 static ROUTESRCN_PROPS: &[PropertySpec] = &[
+    PROTOCOL_PROPERTY,
     ADDRESS_PROPERTY,
     PORT_PROPERTY,
     MULTICAST_IFACE_PROPERTY,

@@ -2083,8 +2083,7 @@ ROUTE elements, so the reference peer is GPAC's `routeout` and `routein`. g2g
 carries a DASH session over it: `dashsink route-address` sends the files it
 writes, and `routesrc` streams one representation of a received session for
 `fmp4demux`, or plays its video and audio from two pads. Both are behind the
-`route` feature. DVB-MABR (FLUTE with an FDT), FEC repair packets and HTTP repair
-are not built.
+`route` feature. FEC repair packets and HTTP repair are not built.
 
 `route.rs` holds the wire format and the receiver, `routesender.rs` the sender.
 `routesettings.rs` holds `dashsink`'s `route-*` and `atsc-*` properties. Every
@@ -2128,6 +2127,18 @@ low-latency`, which serves the same fragments over HTTP, and not with
 whole `moof` and `mdat` pairs of a segment as its leading bytes arrive. A segment
 with a lost packet stops at the gap and is given up when a later one has a whole
 chunk.
+
+`routesrc protocol=dvb-mabr` receives a DVB-MABR session (ETSI TS 103 769) over
+FLUTE (RFC 6726) instead. `flute.rs` parses the packets and the File Delivery
+Tables: TOI 0 of each transport session is an FDT naming the other TOIs, and a
+packet's source block and symbol numbers give its offset. `dvbmabr.rs` reads what
+`address` and `port` carry: the multicast gateway configuration, the MPD and the
+init segments. The configuration gives the group, port and TSI of each
+representation, and the MPD its content type and init segment, so the source joins
+the groups of the pads it plays once both have arrived. Media files are numbered
+in the order their FDTs list them, as TOIs wrap at 16 bits. `objectassembly.rs`
+rebuilds the objects of both protocols. GPAC's `routeout` capture in
+`mabr_gpac_av.pcap` plays from both pads (`m2877_dvb_mabr_source`).
 
 ATSC 3.0 service discovery is in `atsclls.rs`. `dashsink atsc-service-id` sends a
 service list table, gzipped XML after a four-byte header, to 224.0.23.60:4937

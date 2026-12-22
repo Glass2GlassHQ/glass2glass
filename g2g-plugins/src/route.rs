@@ -5,12 +5,11 @@
 use core::fmt::Write;
 use core::net::{IpAddr, SocketAddr};
 
-use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use crate::fetch::MAX_SEGMENT_BYTES;
 use crate::losslesscompress::inflate_gzip;
+use crate::objectassembly::{Assembled, ObjectAssembly};
 use crate::xmlutil::xml_escape;
 
 // RFC 5651 first byte: LCT version 1, no congestion control field, and PSI b10, which A/331 uses for source packets
@@ -21,7 +20,7 @@ const LCT_TSI_TOI_MASK: u8 = 0xF0;
 const LCT_CLOSE_OBJECT: u8 = 0x01;
 // the first word, then CCI, TSI and TOI
 const LCT_FIXED_HEADER_WORDS: usize = 4;
-const LCT_WORD_LEN: usize = 4;
+pub(crate) const LCT_WORD_LEN: usize = 4;
 // RFC 6726 EXT_TOL: a 24-bit transfer length in a one-word extension, or 48 bits in a two-word one
 const EXT_TOL24: u8 = 194;
 const EXT_TOL48: u8 = 67;
@@ -49,12 +48,10 @@ pub(crate) const SIGNALLING_HAS_STSID: u32 = 1 << 17;
 const STSID_CONTENT_TYPE: &str = "application/route-s-tsid+xml";
 // A/331 2016 spelling of the S-TSID content type, which Korean ATSC 3.0 broadcasts send
 const STSID_CONTENT_TYPE_2016: &str = "application/s-tsid";
-const MPD_CONTENT_TYPE: &str = "application/dash+xml";
+pub(crate) const MPD_CONTENT_TYPE: &str = "application/dash+xml";
 const STSID_LOCATION: &str = "stsid.xml";
 const PACKAGE_BOUNDARY: &str = "g2g-route-signalling";
-const MAX_SIGNALLING_LEN: usize = crate::fetch::MAX_MANIFEST_BYTES;
-// a file transfer whose packets stop arriving is dropped once this many newer ones start
-const MAX_OBJECTS_IN_FLIGHT: usize = 16;
+pub(crate) const MAX_SIGNALLING_LEN: usize = crate::fetch::MAX_MANIFEST_BYTES;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RouteFlow {
@@ -148,19 +145,19 @@ pub(crate) fn alc_packets<'a>(
     })
 }
 
-fn be_u32(bytes: &[u8], at: usize) -> Option<u32> {
+pub(crate) fn be_u32(bytes: &[u8], at: usize) -> Option<u32> {
     let word = bytes.get(at..at.checked_add(4)?)?;
     Some(u32::from_be_bytes([word[0], word[1], word[2], word[3]]))
 }
 
-fn be_uint(bytes: &[u8]) -> u64 {
+pub(crate) fn be_uint(bytes: &[u8]) -> u64 {
     bytes
         .iter()
         .fold(0u64, |value, &byte| (value << 8) | u64::from(byte))
 }
 
 // RFC 6726 header extensions: types up to 127 carry their length in words, the others are one word long
-fn header_extension(extensions: &[u8]) -> Option<(u8, &[u8])> {
+pub(crate) fn header_extension(extensions: &[u8]) -> Option<(u8, &[u8])> {
     let kind = *extensions.first()?;
     let len = if kind <= LAST_VARIABLE_LENGTH_EXTENSION {
         usize::from(*extensions.get(1)?) * LCT_WORD_LEN
@@ -257,7 +254,7 @@ pub(crate) fn write_stsid(session: SocketAddr, flows: &[RouteFlow]) -> String {
     out
 }
 
-fn child<'a, 'input>(
+pub(crate) fn child<'a, 'input>(
     node: roxmltree::Node<'a, 'input>,
     name: &str,
 ) -> Option<roxmltree::Node<'a, 'input>> {
@@ -404,53 +401,6 @@ pub(crate) struct RouteManifest {
     pub(crate) xml: String,
 }
 
-#[derive(Debug)]
-struct PartialObject {
-    tsi: u32,
-    toi: u32,
-    transfer_length: Option<usize>,
-    bytes: Vec<u8>,
-    // received byte ranges, sorted and merged
-    received: Vec<(usize, usize)>,
-}
-
-impl PartialObject {
-    fn add(&mut self, start: usize, payload: &[u8]) {
-        let end = start + payload.len();
-        if self.bytes.len() < end {
-            self.bytes.resize(end, 0);
-        }
-        self.bytes[start..end].copy_from_slice(payload);
-        self.received.push((start, end));
-        self.received.sort_unstable();
-        let mut merged: Vec<(usize, usize)> = Vec::with_capacity(self.received.len());
-        for &(start, end) in &self.received {
-            match merged.last_mut() {
-                Some(last) if start <= last.1 => last.1 = last.1.max(end),
-                _ => merged.push((start, end)),
-            }
-        }
-        self.received = merged;
-    }
-
-    fn complete(&self) -> bool {
-        self.transfer_length
-            .is_some_and(|length| self.received.as_slice() == [(0, length)])
-    }
-
-    // the bytes from the start of the object up to its first gap
-    fn leading_bytes(&self) -> &[u8] {
-        match self.received.first() {
-            Some(&(0, end)) => &self.bytes[..end],
-            _ => &[],
-        }
-    }
-
-    fn reserved_len(&self) -> usize {
-        self.transfer_length.unwrap_or(0).max(self.bytes.len())
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ReceivedObject {
     pub(crate) tsi: u32,
@@ -462,8 +412,7 @@ pub(crate) struct ReceivedObject {
 #[derive(Debug)]
 pub(crate) struct RouteReceiver {
     session: SocketAddr,
-    // the one a packet last arrived for is at the back
-    objects: VecDeque<PartialObject>,
+    objects: ObjectAssembly,
     signalling_toi: Option<u32>,
     flows: Vec<RouteFlow>,
 }
@@ -472,7 +421,7 @@ impl RouteReceiver {
     pub(crate) fn new(session: SocketAddr) -> Self {
         Self {
             session,
-            objects: VecDeque::new(),
+            objects: ObjectAssembly::default(),
             signalling_toi: None,
             flows: Vec::new(),
         }
@@ -489,68 +438,6 @@ impl RouteReceiver {
                 && self.signalling_toi != Some(packet.toi);
         }
         self.flows.iter().any(|flow| flow.tsi == packet.tsi)
-    }
-
-    fn object_for(&mut self, packet: &AlcPacket) -> Option<&mut PartialObject> {
-        let within_cap = |length: u64| {
-            usize::try_from(length)
-                .ok()
-                .filter(|&length| length <= MAX_SEGMENT_BYTES)
-        };
-        let end = within_cap(u64::from(packet.start_offset) + packet.payload.len() as u64)?;
-        let transfer_length = match packet.transfer_length {
-            Some(length) => Some(within_cap(length)?),
-            None => None,
-        };
-        let found = self
-            .objects
-            .iter()
-            .position(|object| object.tsi == packet.tsi && object.toi == packet.toi);
-        let past_known_length = found
-            .and_then(|index| self.objects[index].transfer_length)
-            .is_some_and(|length| transfer_length.is_none() && end > length);
-        if past_known_length {
-            return None;
-        }
-        let known = found.and_then(|index| self.objects.remove(index));
-        // a sender reusing a TOI for a file of another length restarts it
-        let same_file = known.filter(|object| match (object.transfer_length, transfer_length) {
-            (Some(known), Some(length)) => known == length,
-            (None, Some(length)) => object.bytes.len() <= length,
-            (_, None) => true,
-        });
-        let mut object = same_file.unwrap_or_else(|| PartialObject {
-            tsi: packet.tsi,
-            toi: packet.toi,
-            transfer_length: None,
-            bytes: Vec::new(),
-            received: Vec::new(),
-        });
-        object.transfer_length = object.transfer_length.or(transfer_length);
-        self.make_room(object.reserved_len().max(end));
-        // the object that packets still arrive for is the last one dropped
-        self.objects.push_back(object);
-        self.objects.back_mut()
-    }
-
-    fn make_room(&mut self, length: usize) {
-        let mut buffered: usize = self.objects.iter().map(PartialObject::reserved_len).sum();
-        while self.objects.len() >= MAX_OBJECTS_IN_FLIGHT
-            || buffered.saturating_add(length) > MAX_SEGMENT_BYTES
-        {
-            let Some(oldest) = self.objects.pop_front() else {
-                break;
-            };
-            buffered -= oldest.reserved_len();
-        }
-    }
-
-    fn take_complete(&mut self, tsi: u32, toi: u32) -> Option<Vec<u8>> {
-        let index = self
-            .objects
-            .iter()
-            .position(|object| object.tsi == tsi && object.toi == toi && object.complete())?;
-        self.objects.remove(index).map(|object| object.bytes)
     }
 
     fn apply_signalling(&mut self, toi: u32, package: &[u8]) {
@@ -587,37 +474,30 @@ impl RouteReceiver {
             return None;
         }
         let (tsi, toi) = (packet.tsi, packet.toi);
-        let object = self.object_for(&packet)?;
-        object.add(packet.start_offset as usize, packet.payload);
-        let Some(bytes) = self.take_complete(tsi, toi) else {
-            return (tsi != SIGNALLING_TSI).then_some(ReceivedObject {
-                tsi,
-                toi,
-                complete_bytes: None,
-            });
+        let complete_bytes = match self.objects.add(&packet)? {
+            Assembled::Partly => None,
+            Assembled::Whole(bytes) => Some(bytes),
         };
         if tsi == SIGNALLING_TSI {
-            self.apply_signalling(toi, &bytes);
+            self.apply_signalling(toi, &complete_bytes?);
             return None;
         }
         Some(ReceivedObject {
             tsi,
             toi,
-            complete_bytes: Some(bytes),
+            complete_bytes,
         })
     }
 
     pub(crate) fn leading_bytes(&self, tsi: u32, toi: u32) -> &[u8] {
-        self.objects
-            .iter()
-            .find(|object| object.tsi == tsi && object.toi == toi)
-            .map_or(&[], PartialObject::leading_bytes)
+        self.objects.leading_bytes(tsi, toi)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fetch::MAX_SEGMENT_BYTES;
 
     fn video_flow() -> RouteFlow {
         RouteFlow {
@@ -712,7 +592,7 @@ mod tests {
             };
             let far = MAX_SEGMENT_BYTES as u32 / 2;
             receiver.receive(&header.packet(far, b"x", false)).unwrap();
-            assert!(receiver.objects.len() <= 1);
+            assert!(receiver.objects.in_flight() <= 1);
             let past = MAX_SEGMENT_BYTES as u32;
             assert_eq!(receiver.receive(&header.packet(past, b"x", false)), None);
         }

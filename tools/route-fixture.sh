@@ -8,6 +8,8 @@
 # route_gpac.pcap: GPAC's dasher cuts a 4 s, 25 fps H.264 clip into four one-second
 # segments and routeout sends them to 239.255.1.1:6000, recorded by GPAC's netcap.
 # route_gpac_av.pcap: the same for a 2 s H.264 and AAC clip.
+# mabr_gpac_av.pcap: that clip as a DVB-MABR session, its configuration on port 6000 and
+# its media on port 6001.
 #
 # GPAC names the gpac binary (tested with 26.07), with its libraries on LD_LIBRARY_PATH.
 set -euo pipefail
@@ -30,3 +32,6 @@ ffmpeg -hide_banner -loglevel error -f lavfi -i testsrc=size=160x120:rate=25 \
 "$gpac" -netcap=dst=route-av.pcap -i av.mp4 dasher:profile=live:segdur=1 \
     -o route://239.255.1.1:6000/manifest.mpd
 cp route-av.pcap "$fixtures/route_gpac_av.pcap"
+"$gpac" -netcap=dst=mabr-av.pcap -i av.mp4 dasher:profile=live:segdur=1 \
+    -o mabr://239.255.1.1:6000/manifest.mpd
+cp mabr-av.pcap "$fixtures/mabr_gpac_av.pcap"

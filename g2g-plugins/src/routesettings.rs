@@ -16,6 +16,8 @@ use crate::udpsocket::comma_list;
 
 // the port GPAC's routeout sends a ROUTE session to when its URL names none
 pub(crate) const DEFAULT_PORT: u16 = 6000;
+pub(crate) const ROUTE_PROTOCOL: &str = "route";
+pub(crate) const DVB_MABR_PROTOCOL: &str = "dvb-mabr";
 // the ATSC broadcast stream id of GPAC's routeout
 const DEFAULT_BROADCAST_STREAM_ID: u16 = 800;
 

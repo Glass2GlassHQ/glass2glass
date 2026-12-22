@@ -1955,7 +1955,13 @@ mod fmp4split;
 #[cfg(feature = "route")]
 mod atsclls;
 #[cfg(feature = "route")]
+mod dvbmabr;
+#[cfg(feature = "route")]
+mod flute;
+#[cfg(feature = "route")]
 mod fmp4merge;
+#[cfg(feature = "route")]
+mod objectassembly;
 #[cfg(feature = "route")]
 mod route;
 #[cfg(feature = "route")]
