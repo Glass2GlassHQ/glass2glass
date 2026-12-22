@@ -913,6 +913,18 @@ pub(crate) fn parse_all_tracks(data: &[u8]) -> Result<Vec<TrackHeader>, G2gError
             if let Some(spans) = spans {
                 header.media_stop = spans.last().map(|span| span.end);
                 header.edit_gaps = edit_gaps(&spans, header.timescale);
+                if let Some(movie) = movie_timescale.filter(|_| is_audio) {
+                    // an edit's length is in movie ticks, often whole milliseconds, so it ends up to one of them away from the media
+                    let movie_tick = u64::from(header.timescale.div_ceil(movie));
+                    let media_end = stts_duration(stbl)?;
+                    header.media_stop = header.media_stop.map(|stop| {
+                        if stop.abs_diff(media_end) < movie_tick {
+                            media_end
+                        } else {
+                            stop
+                        }
+                    });
+                }
             } else if let Some((replayed, stop)) = replayed.and_then(|replayed| {
                 let stop = replayed_media_stop(header.media_start, &replayed)?;
                 Some((replayed, stop))
@@ -3620,11 +3632,7 @@ fn composition_offset_is_corrupt(offset: i64, media_duration: u64) -> bool {
     offset.unsigned_abs() / 2 > media_duration
 }
 
-fn composition_shift(stbl: &[u8]) -> Result<u64, G2gError> {
-    // gst's qtdemux moves every presentation time up until the most negative composition offset lands on its decode time
-    let Some(ctts) = find_box(stbl, b"ctts") else {
-        return Ok(0);
-    };
+fn stts_duration(stbl: &[u8]) -> Result<u64, G2gError> {
     let stts = find_box(stbl, b"stts").ok_or(G2gError::CapsMismatch)?;
     let mut media_duration: u64 = 0;
     for e in 0..be32(stts, 4)? as usize {
@@ -3632,6 +3640,15 @@ fn composition_shift(stbl: &[u8]) -> Result<u64, G2gError> {
         let delta = u64::from(be32(stts, 12 + e * 8)?);
         media_duration = media_duration.saturating_add(count.saturating_mul(delta));
     }
+    Ok(media_duration)
+}
+
+fn composition_shift(stbl: &[u8]) -> Result<u64, G2gError> {
+    // gst's qtdemux moves every presentation time up until the most negative composition offset lands on its decode time
+    let Some(ctts) = find_box(stbl, b"ctts") else {
+        return Ok(0);
+    };
+    let media_duration = stts_duration(stbl)?;
     let mut least: i64 = 0;
     for e in 0..be32(ctts, 4)? as usize {
         let offset = read_composition_offset(be32(ctts, 12 + e * 8)?);

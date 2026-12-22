@@ -343,7 +343,7 @@ libraries installed.
 
 ## Containers
 
-- MP4 audio edit lists: end a track on its last sample's duration, not on the
+- Fragmented MP4 audio: end a track on its last sample's duration, not on the
   edit's whole milliseconds, in the demuxers.
 - `tsparse program_%u` pads: one pad per program of a multi-program stream, with
   the packets of that program's PIDs.

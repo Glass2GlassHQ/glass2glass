@@ -1550,7 +1550,9 @@ before the start, or at or past the stop, the frames ffmpeg drops for the same
 edit. The intra-only decoders (`mjpegdec`, `jpegxsdec`) skip the cut units
 before decoding them. An audio track's segment takes the same start and stop,
 trimming the encoder's priming and end padding, and Opus gets none, its
-pre-skip being trimmed by `OpusDec`. The stop is exact where ffmpeg keeps every
+pre-skip being trimmed by `OpusDec`. When the edit of a file with sample
+tables ends within one movie tick of the last sample's duration, the audio ends
+on that duration, since a movie tick is often a whole millisecond. The stop is exact where ffmpeg keeps every
 packet that starts before the edit's end. Raw PCM reaches no decoder, so the
 demuxers cut its chunks to the segment themselves.
 Every audio decoder cuts its decoded PCM to the segment by sample: a frame
