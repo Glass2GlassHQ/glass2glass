@@ -3156,6 +3156,13 @@ segment that still answers 4xx or 5xx, or drops the connection, after its retrie
 is skipped and the run goes to the manifest reload, as `HlsSrc` does. A static
 MPD still fails the run on the same answer.
 
+A live MPD with `@duration`, or with entries listed ahead, addresses segments
+that are not available yet. The source sleeps until the next one is and fetches it
+from the MPD it has, reloading only once the reload interval has passed. A segment
+counts as played when it starts before the middle of the last one played, because
+`@duration` can put a segment up to half its length away from where a later
+SegmentTimeline lists it (`m2850_dash_low_latency_playback`).
+
 A reloaded live MPD whose newest segment starts before the last one played comes
 from an origin that started its timeline over. The source sends a `Flush` and
 starts again at the live edge of the Period now playing.

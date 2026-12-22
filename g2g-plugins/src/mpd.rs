@@ -319,20 +319,43 @@ impl LiveAvailability {
         }
     }
 
+    fn run_start_secs(&self, run: &SegmentRun) -> f64 {
+        run.start_time.saturating_sub(self.presentation_time_offset) as f64
+            / f64::from(self.timescale)
+    }
+
+    // Early availability is capped at one segment duration: the in-progress
+    // segment can be published chunked, but nothing beyond it exists yet, and
+    // the cap also keeps the window from opening before the anchor.
+    fn early_secs(&self, segment_secs: f64) -> f64 {
+        self.availability_time_offset_secs.clamp(0.0, segment_secs)
+    }
+
+    // how long after `now_unix` the next segment can be requested, `None` when every listed one already can
+    fn secs_until_next_segment(&self, runs: &[SegmentRun]) -> Option<f64> {
+        runs.iter().filter(|run| run.duration > 0).find_map(|run| {
+            let next = self
+                .run_window(run)
+                .map_or(0, |(_, last)| last.saturating_add(1));
+            if run.count.is_some_and(|count| next >= count) {
+                return None;
+            }
+            let segment_secs = run.duration as f64 / f64::from(self.timescale);
+            let available_secs = self.run_start_secs(run)
+                + next.saturating_add(1) as f64 * segment_secs
+                - self.early_secs(segment_secs);
+            Some((available_secs - self.elapsed_secs).max(0.0))
+        })
+    }
+
     // indices of the first segment inside `timeShiftBufferDepth` and of the newest complete one
     fn run_window(&self, run: &SegmentRun) -> Option<(u64, u64)> {
         if run.duration == 0 {
             return None;
         }
-        let timescale = f64::from(self.timescale);
-        let segment_secs = run.duration as f64 / timescale;
-        let run_start_secs =
-            run.start_time.saturating_sub(self.presentation_time_offset) as f64 / timescale;
-        let elapsed = self.elapsed_secs - run_start_secs;
-        // Early availability is capped at one segment duration: the in-progress
-        // segment can be published chunked, but nothing beyond it exists yet, and
-        // the cap also keeps the window from opening before the anchor.
-        let early = self.availability_time_offset_secs.clamp(0.0, segment_secs);
+        let segment_secs = run.duration as f64 / f64::from(self.timescale);
+        let elapsed = self.elapsed_secs - self.run_start_secs(run);
+        let early = self.early_secs(segment_secs);
         // `as u64` saturates at 0 for a negative / NaN elapsed, and the checked
         // decrement then reports "nothing available yet" instead of wrapping.
         let mut last = (((elapsed + early) / segment_secs) as u64).checked_sub(1)?;
@@ -878,6 +901,23 @@ impl Representation {
                         .collect(),
                 )
             }
+            SegmentSource::Base(_) => None,
+        }
+    }
+
+    pub(crate) fn secs_until_next_segment(
+        &self,
+        edge: &LiveEdge,
+        now_unix: f64,
+        period_secs: Option<f64>,
+    ) -> Option<f64> {
+        match &self.source {
+            SegmentSource::Template(t) => t
+                .live_availability(edge, now_unix)
+                .secs_until_next_segment(&t.live_runs(period_secs)),
+            SegmentSource::List(l) => l
+                .live_availability(edge, now_unix)
+                .secs_until_next_segment(&l.runs(period_secs)),
             SegmentSource::Base(_) => None,
         }
     }

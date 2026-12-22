@@ -137,15 +137,26 @@ fn to_ns(time: u64, timescale: u32) -> u64 {
 #[derive(Debug, Clone, Copy)]
 struct PlayedSegment {
     time: u64,
+    duration: u64,
     timescale: u32,
 }
 
 impl PlayedSegment {
     // rounded up, so the segment just played stays played in a finer timescale
-    fn time_in(self, timescale: u32) -> u64 {
+    fn rescaled(self, time: u64, timescale: u32) -> u64 {
         let rescaled =
-            (u128::from(self.time) * u128::from(timescale)).div_ceil(u128::from(self.timescale));
+            (u128::from(time) * u128::from(timescale)).div_ceil(u128::from(self.timescale));
         u64::try_from(rescaled).unwrap_or(u64::MAX)
+    }
+
+    fn time_in(self, timescale: u32) -> u64 {
+        self.rescaled(self.time, timescale)
+    }
+
+    // the time @duration gives a segment can be off by half its length, so a SegmentTimeline can list it later
+    fn precedes(self, segment: &ResolvedSegment, timescale: u32) -> bool {
+        let middle = self.time.saturating_add(self.duration / 2);
+        segment.time > self.rescaled(middle, timescale)
     }
 }
 
@@ -667,6 +678,7 @@ impl SourceLoop for DashSrc {
                 period_idx =
                     mpd.live_period_index(clock.now_unix(), self.presentation_delay_secs(&mpd));
             }
+            let mut manifest_loaded = tokio::time::Instant::now();
             'manifest: loop {
                 let period = &mpd.periods[period_idx];
                 let period_start_ns = (period.start_secs * 1_000_000_000.0) as u64;
@@ -691,7 +703,7 @@ impl SourceLoop for DashSrc {
                     self.visible_region.visible_region(),
                 )
                 .ok_or(G2gError::CapsMismatch)?;
-                let rep = selection.representation;
+                let mut rep = selection.representation;
                 let mpeg_ts = rep.is_mpeg_ts();
                 if *container.get_or_insert(container_of(rep)) != container_of(rep) {
                     g2g_error!(
@@ -708,7 +720,7 @@ impl SourceLoop for DashSrc {
                     init_emitted = false;
                 }
                 let span_secs = period_span_secs(&mpd, period_idx);
-                let loaded_unix = clock.now_unix();
+                let mut loaded_unix = clock.now_unix();
                 let mut base = representation_base(&period_base, rep);
                 let (mut segs, mut timescale, mut init) =
                     load_rep(&client, &base, rep, span_secs, edge.as_ref(), loaded_unix).await?;
@@ -814,8 +826,7 @@ impl SourceLoop for DashSrc {
                         let mut measured: Option<(usize, u64)> = None;
                         {
                             let seg = &segs[idx];
-                            if last_played.is_none_or(|played| seg.time > played.time_in(timescale))
-                            {
+                            if last_played.is_none_or(|played| played.precedes(seg, timescale)) {
                                 // Play time of this segment: the start-time delta to
                                 // its successor; the last segment reuses the previous
                                 // duration (no successor to diff against).
@@ -935,6 +946,7 @@ impl SourceLoop for DashSrc {
                                 };
                                 last_played = Some(PlayedSegment {
                                     time: seg.time,
+                                    duration: seg.duration,
                                     timescale,
                                 });
                                 match fetched {
@@ -976,18 +988,19 @@ impl SourceLoop for DashSrc {
                                     let selection_id = Some(selection.id());
                                     if playing != selection_id {
                                         playing = selection_id;
+                                        rep = best;
                                         base = representation_base(&period_base, best);
-                                        let switched_unix = clock.now_unix();
+                                        loaded_unix = clock.now_unix();
                                         let (s, ts, ini) = load_rep(
                                             &client,
                                             &base,
                                             best,
                                             span_secs,
                                             edge.as_ref(),
-                                            switched_unix,
+                                            loaded_unix,
                                         )
                                         .await?;
-                                        period_listed_whole = lists_period_end(best, switched_unix);
+                                        period_listed_whole = lists_period_end(best, loaded_unix);
                                         segs = s;
                                         timescale = ts;
                                         init = ini;
@@ -997,7 +1010,7 @@ impl SourceLoop for DashSrc {
                                             &period_base,
                                             span_secs,
                                             edge,
-                                            switched_unix,
+                                            loaded_unix,
                                         );
                                     }
                                 }
@@ -1047,19 +1060,39 @@ impl SourceLoop for DashSrc {
                 } else {
                     manifest_reload_ms(mpd.minimum_update_period_secs)
                 };
+                let interval = core::time::Duration::from_millis(interval_ms.max(1));
+                let secs_until_segment = edge.as_ref().and_then(|edge| {
+                    let until_after_load =
+                        rep.secs_until_next_segment(edge, loaded_unix, period_end_secs(span_secs))?;
+                    let since_load = clock.now_unix() - loaded_unix;
+                    Some((until_after_load - since_load).max(0.0))
+                });
+                // a segment the loaded MPD already covers is fetched once it is available, and the reload waits for its turn
+                let until_reload = interval.saturating_sub(manifest_loaded.elapsed());
+                let (wait, reload) = match secs_until_segment {
+                    Some(secs) if secs < until_reload.as_secs_f64() => {
+                        (core::time::Duration::from_secs_f64(secs), false)
+                    }
+                    Some(_) => (until_reload, true),
+                    None => (interval, true),
+                };
                 let waited = unless_seek(
                     self.seek.as_ref(),
                     |seek| admit_seek(&mpd, clock.now_unix(), &segs, timescale, seek),
-                    tokio::time::sleep(core::time::Duration::from_millis(interval_ms.max(1))),
+                    tokio::time::sleep(wait),
                 )
                 .await;
                 if let FinishedOrSeek::Seek(seek) = waited {
                     taken_seek = Some(seek);
                     continue 'manifest;
                 }
+                if !reload {
+                    continue 'manifest;
+                }
                 let playing_start_secs = mpd.periods[period_idx].start_secs;
                 let manifest_request;
                 (mpd, manifest_request) = reload_manifest(&client, &self.url).await?;
+                manifest_loaded = tokio::time::Instant::now();
                 if mpd.dynamic {
                     clock.poll(&client, &mpd, manifest_request).await;
                 }
