@@ -6,6 +6,11 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M2866: `mp4mux` takes SPEKE keys encrypted for its certificate, signs requests with SigV4, and keeps KIDs and crypto periods across a restart.
+- M2865: `mp4mux key-usage-rules` requests a SPEKE key per track type, and `key-server-headers` adds HTTP headers to the request.
+- M2864: `mp4mux` encrypts VP8, and AV1 streams with a decoder model or frame ids.
+- M2863: `qtdemux` decrypts progressive files whose sample aux info only `saiz` and `saio` locate.
+- M2862: `ivfdemux stream` fixes the negotiated codec, and launch lines set it from the IVF header.
 - M2845: `dashsink scte-35` writes SCTE-35 cues as an MPD `EventStream` and as `emsg` boxes.
 - M2844: `dashsink splice-periods` starts a new DASH Period at each SCTE-35 splice point.
 - M2870: `mp4mux` writes `trif` `independent_idc` 1 for motion-constrained tiles.
