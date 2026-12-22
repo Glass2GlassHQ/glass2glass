@@ -942,7 +942,7 @@ The MP4 readers take `dvh1`, `dvhe` and `dav1` as H.265 and AV1. The RPUs stay
 in the samples, so a remux derives the same record again, which
 `m2814_dolby_vision_mp4` checks against GPAC's files byte for byte.
 
-### MP4 spherical video
+### Spherical video tags
 
 `Tag::SphericalMapping` and `Tag::StereoMode` carry a 360 video track's
 projection and stereo layout, the fields of ffmpeg's spherical mapping and
@@ -958,6 +958,12 @@ bounds, and `stereo-mode=mono`, `top-bottom`, `left-right`, `right-left` or
 bounds leave no picture. `m2840_spherical_video` checks that a remux of GPAC's
 files writes GPAC's boxes byte for byte. ffmpeg reads `st3d` modes 0 to 2 only,
 so it reports nothing for `right-left` and `custom`.
+
+`h264parse`, `h265parse` and `h266parse` post a `Tag::SphericalMapping` on the
+bus for an equirectangular projection SEI (payload type 150): the whole
+equirectangular picture with no pose. The tag is posted again only after an
+`erp_cancel_flag` or when the mapping changes. The SEI's guard band widths have
+no spherical video v2 field and are not read.
 
 ### Mid-stream caps changes in muxers
 

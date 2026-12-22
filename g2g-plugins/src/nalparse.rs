@@ -26,9 +26,10 @@ use alloc::vec::Vec;
 
 use g2g_core::frame::{Frame, FrameTiming};
 use g2g_core::{
-    AsyncElement, BitstreamAlignment, Caps, CapsConstraint, CapsSet, Colorimetry, ConfigureOutcome,
-    Dim, ElementMetadata, G2gError, OutputSink, PadTemplate, PadTemplates, PipelinePacket,
-    PixelAspect, PropError, PropValue, PropertySpec, Rate, Segment, VideoCodec,
+    AsyncElement, BitstreamAlignment, BusHandle, BusMessage, Caps, CapsConstraint, CapsSet,
+    Colorimetry, ConfigureOutcome, Dim, ElementMetadata, G2gError, OutputSink, PadTemplate,
+    PadTemplates, PipelinePacket, PixelAspect, PropError, PropValue, PropertySpec, Rate, Segment,
+    SphericalMapping, Tag, VideoCodec,
 };
 
 use crate::access_unit::{
@@ -153,8 +154,9 @@ pub struct NalParse<C: NalCodec> {
     after_end_of_sequence: bool,
     /// SPS VUI context the H.264 `pic_timing` SEI parse needs, latched from the
     /// last SPS (the SEI may ride an access unit that carries no SPS).
-    #[cfg(feature = "metadata")]
     pic_timing: crate::sei::PicTimingContext,
+    bus: Option<BusHandle>,
+    posted_projection: Option<SphericalMapping>,
     /// Framerate the last SPS declared, stamped onto a recovered timecode so a
     /// consumer can convert the frame count to a duration.
     #[cfg(feature = "metadata")]
@@ -184,8 +186,9 @@ impl<C: NalCodec> Default for NalParse<C> {
             bitstream_meta: crate::sei::BitstreamMetaLatch::default(),
             #[cfg(feature = "metadata")]
             after_end_of_sequence: false,
-            #[cfg(feature = "metadata")]
             pic_timing: crate::sei::PicTimingContext::default(),
+            bus: None,
+            posted_projection: None,
             #[cfg(feature = "metadata")]
             sps_framerate: None,
             #[cfg(feature = "metadata")]
@@ -290,13 +293,13 @@ impl<C: NalCodec> NalParse<C> {
         let Some(info) = C::sps_info(nals) else {
             return Ok(());
         };
+        // The SEI timecode parse and its frame-rate field both come from
+        // the SPS, which may sit in an earlier access unit than the SEI.
+        if let Some(ctx) = info.pic_timing {
+            self.pic_timing = ctx;
+        }
         #[cfg(feature = "metadata")]
         {
-            // The SEI timecode parse and its frame-rate field both come from
-            // the SPS, which may sit in an earlier access unit than the SEI.
-            if let Some(ctx) = info.pic_timing {
-                self.pic_timing = ctx;
-            }
             self.sps_framerate = info.framerate;
         }
         let new_caps = Caps::CompressedVideo {
@@ -399,8 +402,8 @@ impl<C: NalCodec> NalParse<C> {
         }
         self.refine_caps(&nals, out).await?;
         timing.keyframe = crate::annexb::nal_units_contain_keyframe(C::CODEC, nals.iter().copied());
-        #[cfg(feature = "metadata")]
         let sei = crate::sei::parse_nals(nals.iter().copied(), C::CODEC, self.pic_timing);
+        self.post_projection(sei.projection);
         #[cfg(feature = "metadata")]
         self.end_hdr_at_new_sequence(&nals);
         drop(nals);
@@ -436,6 +439,24 @@ impl<C: NalCodec> NalParse<C> {
         }
         self.after_end_of_sequence = C::CODEC == VideoCodec::H265
             && crate::h265parse::nal_units_end_coded_video_sequence(nals);
+    }
+
+    fn post_projection(&mut self, update: Option<crate::sei::ProjectionUpdate>) {
+        match update {
+            Some(crate::sei::ProjectionUpdate::Projected(mapping))
+                if self.posted_projection != Some(mapping) =>
+            {
+                self.posted_projection = Some(mapping);
+                if let Some(bus) = &self.bus {
+                    bus.try_post(BusMessage::Tag {
+                        tags: [Tag::SphericalMapping(mapping)].into_iter().collect(),
+                        program: None,
+                    });
+                }
+            }
+            Some(crate::sei::ProjectionUpdate::Cancelled) => self.posted_projection = None,
+            _ => {}
+        }
     }
 
     /// Attach what the access unit's SEI carried, so it outlives the bitstream:
@@ -514,6 +535,10 @@ impl<C: NalCodec> AsyncElement for NalParse<C> {
         C::PROPERTIES
     }
 
+    fn set_bus(&mut self, bus: BusHandle) {
+        self.bus = Some(bus);
+    }
+
     fn set_property(&mut self, name: &str, value: PropValue) -> Result<(), PropError> {
         match name {
             "config-interval" => {
@@ -558,9 +583,9 @@ impl<C: NalCodec> AsyncElement for NalParse<C> {
                             nals.iter().copied(),
                         );
                         self.refine_caps(&nals, out).await?;
-                        #[cfg(feature = "metadata")]
                         let sei =
                             crate::sei::parse_nals(nals.iter().copied(), C::CODEC, self.pic_timing);
+                        self.post_projection(sei.projection);
                         // nal-aligned buffers carry the SEI ahead of the slice it describes
                         #[cfg(feature = "metadata")]
                         if self.input_alignment != BitstreamAlignment::Nal {

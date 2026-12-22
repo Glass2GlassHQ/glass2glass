@@ -17,7 +17,7 @@
 
 use alloc::vec::Vec;
 
-use g2g_core::VideoCodec;
+use g2g_core::{SphericalMapping, SphericalProjection, VideoCodec};
 
 #[cfg(feature = "metadata")]
 use crate::annexb::BitReader;
@@ -41,6 +41,7 @@ pub const PAYLOAD_TIME_CODE: usize = 136;
 pub const PAYLOAD_MASTERING_DISPLAY: usize = 137;
 /// `content_light_level_info` (CTA-861.3 MaxCLL / MaxFALL).
 pub const PAYLOAD_CONTENT_LIGHT_LEVEL: usize = 144;
+pub const PAYLOAD_EQUIRECTANGULAR_PROJECTION: usize = 150;
 
 /// Call `f(payload_type, payload)` for every SEI message in one access unit
 /// (`au`, Annex-B or AVCC framed) of `codec`, in bitstream order. Messages after
@@ -276,6 +277,13 @@ pub struct SeiInfo {
     pub timecode: Option<g2g_core::meta::TimecodeMeta>,
     #[cfg(feature = "metadata")]
     pub hdr10_plus: Option<g2g_core::meta::Hdr10PlusMeta>,
+    pub projection: Option<ProjectionUpdate>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProjectionUpdate {
+    Projected(SphericalMapping),
+    Cancelled,
 }
 
 // ITU-T T.35 United States country code, then the provider code ffmpeg names Samsung
@@ -355,6 +363,19 @@ pub(crate) fn parse_nals<'a>(
                 hdr.max_content_light_level = Some(cll);
                 hdr.max_frame_average_light_level = Some(fall);
             }
+        }
+        PAYLOAD_EQUIRECTANGULAR_PROJECTION => {
+            // erp_cancel_flag is the first bit, and the guard band widths after it have no spherical video v2 field
+            const ERP_CANCEL_FLAG: u8 = 0x80;
+            info.projection = payload.first().map(|first| {
+                if first & ERP_CANCEL_FLAG != 0 {
+                    ProjectionUpdate::Cancelled
+                } else {
+                    ProjectionUpdate::Projected(SphericalMapping::unrotated(
+                        SphericalProjection::WHOLE_EQUIRECTANGULAR,
+                    ))
+                }
+            });
         }
         _ => {}
     });

@@ -381,7 +381,10 @@ libraries installed.
   `Mp4DemuxN` and rebuild the picture from the tiles kept (GPAC's `tileagg`),
   drop chosen tiles in `h265tilesplit` (GPAC's `tiledrop`), and set the `trif`
   `independent_idc` to 1 when the stream signals motion-constrained tile sets.
-- **360 video:** read the H.265 equirectangular projection SEI.
+- **360 video:** read the H.265 cubemap projection SEI, whose face layout is
+  not the `cbmp` layout 0, and the sphere rotation SEI into the pose. Write the
+  projection SEI in `h265parse`, and the Matroska `Projection` and `StereoMode`
+  elements.
 
 ## Codecs
 
