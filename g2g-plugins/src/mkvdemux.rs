@@ -790,11 +790,9 @@ impl MkvDemux {
                         out.push(PipelinePacket::DataFrame(frame)).await?;
                     }
                 }
-                let timing = block_timing(&f);
-                let Some(payload) = deframe_block(&self.demux, f) else {
+                let Some(frame) = block_frame(&self.demux, f, self.emitted) else {
                     continue;
                 };
-                let frame = Frame::from_system_bytes(payload, timing, self.emitted);
                 self.emitted += 1;
                 out.push(PipelinePacket::DataFrame(frame)).await?;
             }
@@ -1325,6 +1323,24 @@ fn config_headers(demux: &MatroskaDemuxer, codec: MkvCodec, track: u64) -> Vec<V
         MkvCodec::Mpeg2 | MkvCodec::Mpeg4Part2 => whole(true),
         _ => Vec::new(),
     }
+}
+
+fn block_frame(
+    demux: &MatroskaDemuxer,
+    block: crate::matroska::MkvFrame,
+    sequence: u64,
+) -> Option<Frame> {
+    let timing = block_timing(&block);
+    #[cfg(feature = "metadata")]
+    let alpha = block.alpha;
+    let block = crate::matroska::MkvFrame {
+        alpha: None,
+        ..block
+    };
+    let frame = Frame::from_system_bytes(deframe_block(demux, block)?, timing, sequence);
+    #[cfg(feature = "metadata")]
+    let frame = crate::codecalpha::with_alpha(frame, alpha);
+    Some(frame)
 }
 
 fn block_timing(frame: &crate::matroska::MkvFrame) -> FrameTiming {
@@ -1900,11 +1916,9 @@ impl MkvDemuxN {
                 out.push_to(port, PipelinePacket::DataFrame(lead)).await?;
             }
         }
-        let timing = block_timing(&f);
-        let Some(payload) = deframe_block(&self.demux, f) else {
+        let Some(out_frame) = block_frame(&self.demux, f, self.emitted) else {
             return Ok(());
         };
-        let out_frame = Frame::from_system_bytes(payload, timing, self.emitted);
         self.emitted += 1;
         out.push_to(port, PipelinePacket::DataFrame(out_frame))
             .await?;

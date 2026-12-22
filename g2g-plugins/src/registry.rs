@@ -1175,6 +1175,17 @@ pub fn default_registry() -> Registry {
             })
             .routing_one_named_pad(),
         );
+        // `matroskademux ! codecalphademux name=a a.src ! vp9dec ! c.sink
+        // a.alpha ! vp9dec ! c.alpha alphacombine name=c ! ...` decodes WebM alpha.
+        reg.register_demux(
+            g2g_core::runtime::DemuxFactory::new("codecalphademux", |outputs| {
+                Box::new(crate::codecalpha::CodecAlphaDemux::new(outputs))
+            })
+            .routing_one_named_pad(),
+        );
+        reg.register_muxer(MuxerFactory::new("alphacombine", |_inputs| {
+            Box::new(crate::codecalpha::AlphaCombine::new())
+        }));
     }
     // Closed-caption extractor (M429): mines CEA-608 / CEA-708 captions from a
     // compressed H.264 / H.265 stream's SEI into timed text cues (default CC1),

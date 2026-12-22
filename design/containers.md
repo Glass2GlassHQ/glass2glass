@@ -911,6 +911,17 @@ The `Cues` index is parsed into a time to Cluster-byte-position map,
 `CueClusterPosition` and `SeekPosition` are relative to the Segment data start,
 which the parser tracks.
 
+### WebM alpha
+
+A VP8 or VP9 track with `AlphaMode` set stores each frame's alpha picture in a
+`BlockAdditional` with `BlockAddID` 1, coded as a frame of the same codec whose
+luma is the alpha plane. With the `metadata` feature the demuxers attach it to
+the frame as `CodecAlphaMeta`. As in gst, `codecalphademux` splits the two onto
+`src` and `alpha`, each goes through its own decoder, and `alphacombine` joins the
+I420 pictures at the same timestamp into A420. A frame without an alpha picture
+sends a `Gap` on `alpha` and is drawn with the alpha of the frame before it, or
+opaque ahead of the first. Without `codecalphademux` the video plays opaque.
+
 ### matroskamux
 
 `matroskamux` is `MatroskaMuxer` plus the `MkvMuxN` element, the inverse path,

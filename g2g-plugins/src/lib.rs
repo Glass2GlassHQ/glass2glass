@@ -761,6 +761,9 @@ pub mod st2038combiner;
 // st2038extractor: the ANC packets a video frame carries sent on as ST 2038.
 #[cfg(feature = "metadata")]
 pub mod st2038extractor;
+// codecalphademux and alphacombine: VP8 and VP9 video with an alpha stream beside it
+#[cfg(feature = "metadata")]
+pub mod codecalpha;
 
 #[cfg(test)]
 mod st2110video;

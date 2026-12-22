@@ -352,6 +352,8 @@ libraries installed.
   and cannot write WebVTT into MP4 at all; reading both stays supported.
 - **ST 2038 elements:** `st2038ancdemux` should add a port when a stream no pad
   names appears, once a launch line can link a pad that appears at run time.
+- **Demuxer features:** ONVIF `metx` tracks and `cstb` start times in MP4,
+  AVC-Intra fourccs in MOV, and AC-4 and E-AC-3 in MPEG-TS.
 - **Demuxer features:** VP8 and VP9 alpha from Matroska BlockAdditions, ONVIF
   `metx` tracks and `cstb` start times in MP4, and AVC-Intra fourccs in MOV.
 - **AC-4:** a parser that types an `.ac4` file and reads channels, rate and frame
@@ -462,8 +464,8 @@ unless it says otherwise.
 - **Video codecs:** `openh264enc` / `openh264dec`, `svtav1enc`, `mpeg2enc`,
   `openexrdec`,
   `gdkpixbufdec`, `rsvgdec`, `flxdec`, `vmncdec`,
-  `codecalpha` (`alphacombine`, `codecalphademux`,
-  `vp8alphadecodebin`), `jp2kdecimator`.
+  `vp8alphadecodebin` / `vp9alphadecodebin` and `decodebin` on WebM video
+  with alpha, `jp2kdecimator`.
 - **Lossless compression:** compress and decompress frames on a worker pool so
   4K capture keeps up (one core compresses 4K NV12 at level 6 in about 180 ms);
   read tiled `uncv`, multi-Y 4:2:2 with sample blocks or higher bit depths,

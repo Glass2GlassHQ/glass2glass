@@ -93,6 +93,7 @@ const ID_DISPLAY_WIDTH: u32 = 0x54B0;
 const ID_DISPLAY_HEIGHT: u32 = 0x54BA;
 const ID_DISPLAY_UNIT: u32 = 0x54B2;
 const ID_COLOUR_SPACE: u32 = 0x002E_B524;
+const ID_ALPHA_MODE: u32 = 0x53C0;
 const ID_AUDIO: u32 = 0x00E1;
 const ID_CONTENT_ENCODINGS: u32 = 0x6D80;
 const ID_CONTENT_ENCODING: u32 = 0x6240;
@@ -117,6 +118,12 @@ const ID_BLOCK_GROUP: u32 = 0x00A0;
 const ID_BLOCK: u32 = 0x00A1;
 const ID_BLOCK_DURATION: u32 = 0x009B;
 const ID_REFERENCE_BLOCK: u32 = 0x00FB;
+const ID_BLOCK_ADDITIONS: u32 = 0x75A1;
+const ID_BLOCK_MORE: u32 = 0x00A6;
+const ID_BLOCK_ADD_ID: u32 = 0x00EE;
+const ID_BLOCK_ADDITIONAL: u32 = 0x00A5;
+// the WebM container guidelines store VP8 and VP9 alpha under this BlockAddID, which is also its default
+const ALPHA_BLOCK_ADD_ID: u64 = 1;
 const ID_DISCARD_PADDING: u32 = 0x75A2;
 const ID_SEEK_HEAD: u32 = 0x114D_9B74;
 const ID_SEEK: u32 = 0x4DBB;
@@ -929,6 +936,8 @@ pub struct MkvTrack {
     /// is undone at demux, on the blocks and the `CodecPrivate`, and never sets this.
     pub unsupported_encoding: bool,
     pub codec_delay_ns: u64,
+    // the blocks carry the alpha picture in a BlockAdditional
+    pub has_alpha: bool,
 }
 
 impl MkvTrack {
@@ -970,6 +979,8 @@ pub struct MkvFrame {
     // derived for an AV2 or a reordering H.264 / H.265 track, whose blocks store only presentation times
     pub dts_ns: Option<u64>,
     pub data: Vec<u8>,
+    // the alpha picture of a VP8 or VP9 frame, coded as a frame of the same codec
+    pub alpha: Option<Vec<u8>>,
 }
 
 /// Incremental Matroska demuxer: feed bytes, drain [`MkvFrame`]s.
@@ -1939,6 +1950,7 @@ fn parse_track_entry(body: &[u8], content_key: ContentKeyLookup<'_>) -> Option<P
     #[cfg(feature = "std")]
     let mut video_tags = Vec::new();
     let mut colour_space: Option<[u8; 4]> = None;
+    let mut has_alpha = false;
     let mut channels = 0u8;
     let mut sample_rate = 0u32;
     let mut bit_depth = 0u64;
@@ -1974,6 +1986,7 @@ fn parse_track_entry(body: &[u8], content_key: ContentKeyLookup<'_>) -> Option<P
                         ID_DISPLAY_HEIGHT => display.height = read_uint(vdata),
                         ID_DISPLAY_UNIT => display.unit = read_uint(vdata),
                         ID_COLOUR_SPACE => colour_space = vdata.try_into().ok(),
+                        ID_ALPHA_MODE => has_alpha = read_uint(vdata) != 0,
                         _ => {}
                     }
                 }
@@ -2080,6 +2093,7 @@ fn parse_track_entry(body: &[u8], content_key: ContentKeyLookup<'_>) -> Option<P
             default_duration_ns,
             unsupported_encoding,
             codec_delay_ns,
+            has_alpha: has_alpha && matches!(codec, MkvCodec::Vp8 | MkvCodec::Vp9),
         },
         codec_private,
         tags,
@@ -2364,12 +2378,14 @@ fn parse_block_group(
     let mut duration_raw = 0u64;
     let mut discard_ns = 0i64;
     let mut references_a_block = false;
+    let mut alpha: Option<&[u8]> = None;
     for (bid, bdata) in children(group) {
         match bid {
             ID_BLOCK => block = Some(bdata),
             ID_BLOCK_DURATION => duration_raw = read_uint(bdata),
             ID_DISCARD_PADDING => discard_ns = read_int(bdata),
             ID_REFERENCE_BLOCK => references_a_block = true,
+            ID_BLOCK_ADDITIONS => alpha = alpha_addition(bdata),
             _ => {}
         }
     }
@@ -2392,6 +2408,26 @@ fn parse_block_group(
         frame.keyframe = !references_a_block;
     }
     apply_discard_padding(&mut out[first..], discard_ns);
+    if let ([frame], Some(alpha)) = (&mut out[first..], alpha) {
+        let has_alpha = |track: &MkvTrack| track.number == frame.track && track.has_alpha;
+        if tracks.iter().any(has_alpha) {
+            frame.alpha = Some(alpha.to_vec());
+        }
+    }
+}
+
+fn alpha_addition(block_additions: &[u8]) -> Option<&[u8]> {
+    children(block_additions)
+        .filter(|(id, _)| *id == ID_BLOCK_MORE)
+        .find_map(|(_, block_more)| {
+            let child = |wanted| {
+                children(block_more)
+                    .find(|(id, _)| *id == wanted)
+                    .map(|(_, data)| data)
+            };
+            let add_id = child(ID_BLOCK_ADD_ID).map_or(ALPHA_BLOCK_ADD_ID, read_uint);
+            child(ID_BLOCK_ADDITIONAL).filter(|_| add_id == ALPHA_BLOCK_ADD_ID)
+        })
 }
 
 /// Apply a `DiscardPadding` to the block's last frame: the ns of decoded audio
@@ -2544,6 +2580,7 @@ fn parse_block(
             keyframe,
             dts_ns: None,
             data: data.to_vec(),
+            alpha: None,
         });
         frame_pts = next_pts;
     }
@@ -2559,6 +2596,7 @@ fn av2_frames(track: u64, units: Vec<TimedUnit>, shift_ns: u64) -> impl Iterator
         keyframe: is_sync_unit(&unit.data),
         dts_ns: Some(unit.dts_ns.saturating_add(shift_ns)),
         data: unit.data,
+        alpha: None,
     })
 }
 
@@ -5064,6 +5102,7 @@ mod tests {
                     default_duration_ns: 0,
                     unsupported_encoding: false,
                     codec_delay_ns: 0,
+                    has_alpha: false,
                 },
                 MkvTrack {
                     number: 2,
@@ -5077,6 +5116,7 @@ mod tests {
                     default_duration_ns: 0,
                     unsupported_encoding: false,
                     codec_delay_ns: 0,
+                    has_alpha: false,
                 },
             ]
         );
@@ -5094,7 +5134,8 @@ mod tests {
                 end_discard_ns: 0,
                 keyframe: true,
                 dts_ns: None,
-                data: vec![0xDE, 0xAD]
+                data: vec![0xDE, 0xAD],
+                alpha: None,
             }
         );
         assert_eq!(frames[1].codec, MkvCodec::Opus);
@@ -5559,6 +5600,7 @@ mod tests {
                 default_duration_ns: 0,
                 unsupported_encoding: false,
                 codec_delay_ns: 0,
+                has_alpha: false,
             }]
         );
         let frames = d.take_frames();
