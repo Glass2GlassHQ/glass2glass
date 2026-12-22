@@ -904,14 +904,14 @@ pub(crate) fn strip_temporal_delimiters(data: &[u8]) -> Vec<u8> {
     out
 }
 
-#[cfg(feature = "metadata")]
-const OBU_METADATA: u8 = 5;
+#[cfg(any(feature = "metadata", feature = "std"))]
+pub(crate) const OBU_METADATA: u8 = 5;
 #[cfg(feature = "metadata")]
 const METADATA_TYPE_HDR_CLL: u32 = 1;
 #[cfg(feature = "metadata")]
 const METADATA_TYPE_HDR_MDCV: u32 = 2;
-#[cfg(feature = "metadata")]
-const METADATA_TYPE_ITUT_T35: u32 = 4;
+#[cfg(any(feature = "metadata", feature = "std"))]
+pub(crate) const METADATA_TYPE_ITUT_T35: u32 = 4;
 
 #[cfg(feature = "metadata")]
 fn metadata_obu_info(temporal_unit: &[u8]) -> crate::sei::SeiInfo {

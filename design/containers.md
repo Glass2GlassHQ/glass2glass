@@ -919,6 +919,29 @@ omitted. Every sample entry of the track carries the first frame's aperture.
 Fragmented output waits for each raw video input's first frame or end of stream
 before writing the `moov`.
 
+### MP4 Dolby Vision
+
+`mp4mux` derives a single-layer Dolby Vision configuration from each H.265 and
+AV1 track's first keyframe, as GPAC's NAL reframer does. An H.265 RPU is NAL
+type 62, and an AV1 RPU is an ITU-T T.35 metadata OBU with Dolby's country,
+provider and provider oriented codes. The base layer's colour description sets
+the cross-compatibility id: limited-range BT.2020 PQ is 1 (HDR10), BT.2020 HLG
+is 4, BT.709 is 2, and anything else is 0. H.265 with id 0 is profile 5, any
+other id profile 8, and AV1 is profile 10. The level comes from the caps size
+and whole frames per second against Dolby's pixel-rate table. Chroma siting is
+not read, so a stream GPAC calls 8.6 comes out as 8.1. A keyframe with an
+enhancement layer (NAL type 63) gets no signalling unless the profile is set.
+
+The record goes in a `dvcC` box for profiles up to 7, `dvvC` up to 10 and
+`dvwC` above, after the `hvcC` or `av1C`. A stream with id 0 has no compatible
+base layer, so its entry is `dvh1` / `dvhe` / `dav1` in place of `hvc1` /
+`hev1` / `av01`. The `ftyp` adds `dby1`. `dolby-vision-profile` takes MP4Box's
+`dvp=` values: `auto` (the default), `none`, or a profile with its id (`5`,
+`8.1`, `8.4`, `10.0`, ...). A profile defined for another codec refuses the pad.
+The MP4 readers take `dvh1`, `dvhe` and `dav1` as H.265 and AV1. The RPUs stay
+in the samples, so a remux derives the same record again, which
+`m2814_dolby_vision_mp4` checks against GPAC's files byte for byte.
+
 ### Mid-stream caps changes in muxers
 
 When a video input's caps change size mid-stream, `mp4mux` starts a new sample

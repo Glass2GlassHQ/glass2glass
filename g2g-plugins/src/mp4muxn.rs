@@ -68,6 +68,7 @@ use crate::cenc::{
     SliceParameterSets, SystemPssh, COMMON_SYSTEM_ID,
 };
 use crate::cenc::{sinf_box, CencDefaults, SampleEncryption};
+use crate::dolbyvision::{DolbyVisionConfig, DolbyVisionSignalling};
 use crate::fmp4::{MPEG1_AUDIO_OBJECT_TYPE, MPEG4_VISUAL_OBJECT_TYPE};
 use crate::fmp4mux::{
     av1c_record, av2_config_boxes, h26x_sample_config, video_sample, visual_sample_entry,
@@ -79,9 +80,9 @@ use crate::h265parse::{
 use crate::livemux::{wall_clock_ns, LiveMuxDeadline, LIVE_MUX_LATENCY_PROPERTY};
 use crate::mp4audiosink::{esds, AAC_OBJECT_TYPE, AUDIO_STREAM_TYPE, VISUAL_STREAM_TYPE};
 use crate::mp4box::{
-    audio_sample_entry, ftyp, ftyp_av2, ftyp_cmaf, ftyp_generic_compression, full_box, mp4_box,
-    orientation_matrix, packed_mdhd_language, prft, put_box_header, styp_cmaf, udta_with_tags,
-    BOX_HEADER_LEN, ISO_AUDIO_SAMPLE_SIZE, MATRIX, UNDETERMINED_MDHD_LANGUAGE,
+    audio_sample_entry, ftyp, ftyp_cmaf, full_box, mp4_box, orientation_matrix,
+    packed_mdhd_language, prft, put_box_header, styp_cmaf, udta_with_tags, BOX_HEADER_LEN,
+    ISO_AUDIO_SAMPLE_SIZE, MATRIX, UNDETERMINED_MDHD_LANGUAGE,
 };
 use crate::mux::{
     aac_track_init, audio_header_config, audio_layout_changed, audio_track_params,
@@ -146,6 +147,7 @@ pub(crate) enum TrackInit {
         codec: VideoCodec,
         geometry: VideoGeometry,
         param_sets: Vec<Vec<u8>>,
+        dolby_vision: Option<DolbyVisionConfig>,
     },
     /// The config is the AAC AudioSpecificConfig synthesised from the first
     /// ADTS header, or an in-band Opus `OpusHead`. Empty when the stream
@@ -290,6 +292,7 @@ pub struct Mp4MuxN {
     track_tags: Vec<TagList>,
     /// The table of contents, written as the `moov`'s `udta/chpl`.
     chapters: Vec<Chapter>,
+    dolby_vision: DolbyVisionSignalling,
     sample_entry_changes: ConfigChanges<TrackInit>,
     later_sample_entries: Vec<Vec<TrackInit>>,
     leading_moov: Option<LeadingMoov>,
@@ -595,6 +598,7 @@ impl Mp4MuxN {
             tags: TagsProperty::default(),
             track_tags: alloc::vec![TagList::new(); inputs],
             chapters: Vec::new(),
+            dolby_vision: DolbyVisionSignalling::default(),
             sample_entry_changes: ConfigChanges::new(inputs),
             later_sample_entries: alloc::vec![Vec::new(); inputs],
             leading_moov: None,
@@ -987,7 +991,7 @@ impl Mp4MuxN {
 
     fn parse_init(&self, input: usize, au: &[u8]) -> Result<Option<TrackInit>, G2gError> {
         match self.kinds[input] {
-            Some(PadKind::Video { codec, .. }) => {
+            Some(PadKind::Video { codec, frame_ns }) => {
                 let geometry = self.geometry[input];
                 match codec {
                     // the parameter sets, sequence header or VOS/VO/VOL headers ride the keyframe
@@ -1000,6 +1004,9 @@ impl Mp4MuxN {
                                 codec,
                                 geometry,
                                 param_sets,
+                                dolby_vision: self
+                                    .dolby_vision
+                                    .stream_config(codec, au, &geometry, frame_ns),
                             }));
                         }
                     }
@@ -1024,6 +1031,7 @@ impl Mp4MuxN {
                                 codec,
                                 geometry,
                                 param_sets: alloc::vec![boxes],
+                                dolby_vision: None,
                             }));
                         }
                     }
@@ -1034,6 +1042,7 @@ impl Mp4MuxN {
                                 codec,
                                 geometry,
                                 param_sets: alloc::vec![vp9_vpcc_record(color)?.to_vec()],
+                                dolby_vision: None,
                             }));
                         }
                     }
@@ -1044,6 +1053,7 @@ impl Mp4MuxN {
                             codec,
                             geometry,
                             param_sets: Vec::new(),
+                            dolby_vision: None,
                         }));
                     }
                 }
@@ -1628,21 +1638,39 @@ impl Mp4MuxN {
             TrackInit::Text(entry) => Some(*entry),
             _ => None,
         });
+        let has_dolby_vision = self.inits.iter().flatten().any(|init| {
+            matches!(
+                init,
+                TrackInit::Video {
+                    dolby_vision: Some(_),
+                    ..
+                }
+            )
+        });
+        let mut track_brands: Vec<&[u8; 4]> = Vec::new();
         if self.cmaf {
             // cwvt and im1t: the CMAF WebVTT and IMSC1 text media profile brands
-            let track_brand: Option<&[u8; 4]> = match (has_av2, text_entry) {
-                (true, _) => Some(b"av02"),
-                (false, Some(TextSampleEntry::Stpp)) => Some(b"im1t"),
-                (false, Some(_)) => Some(b"cwvt"),
-                (false, None) => None,
-            };
-            return ftyp_cmaf(track_brand);
+            match (has_av2, text_entry) {
+                (true, _) => track_brands.push(b"av02"),
+                (false, Some(TextSampleEntry::Stpp)) => track_brands.push(b"im1t"),
+                (false, Some(_)) => track_brands.push(b"cwvt"),
+                (false, None) => {}
+            }
+        } else {
+            match (generic_compression, has_av2) {
+                // gcmm marks ISO/IEC 23001-17 generically compressed samples, which GStreamer pairs with iso6
+                (true, _) => track_brands.extend([b"gcmm", b"iso6"]),
+                (false, true) => track_brands.push(b"av02"),
+                (false, false) => {}
+            }
         }
-        match (generic_compression, has_av2) {
-            (true, _) => ftyp_generic_compression(),
-            (false, true) => ftyp_av2(),
-            (false, false) => ftyp(),
+        if has_dolby_vision {
+            track_brands.push(b"dby1");
         }
+        if self.cmaf {
+            return ftyp_cmaf(&track_brands);
+        }
+        ftyp(&track_brands)
     }
 
     /// Progressive mode's finalize: write `ftyp` + one `mdat` holding
@@ -1812,6 +1840,15 @@ impl MultiInputElement for Mp4MuxN {
         }
         let kind = Self::pad_kind_for(absolute_caps)
             .ok_or_else(|| refused_input(short_type_name::<Self>(), absolute_caps))?;
+        if let PadKind::Video { codec, .. } = kind {
+            if !self.dolby_vision.fits(codec) {
+                return Err(refused_input_because(
+                    short_type_name::<Self>(),
+                    absolute_caps,
+                    "dolby-vision-profile names a profile defined for another codec",
+                ));
+            }
+        }
         let audio_layout_changed = match (self.kinds[input], kind) {
             (
                 Some(PadKind::Audio {
@@ -2004,6 +2041,12 @@ impl MultiInputElement for Mp4MuxN {
                 PropKind::Str,
                 "key server: comma separated DRM system ids (UUIDs) whose pssh boxes are requested with each key and written after the common system pssh",
             ),
+            PropertySpec::new(
+                "dolby-vision-profile",
+                PropKind::Str,
+                "Dolby Vision signalling, as MP4Box's dvp: auto (when the keyframe carries an RPU), none, or a profile and base-layer compatibility id (5, 8.1, 8.2, 8.4, 10.0, 10.1, 10.2, 10.4)",
+            )
+            .with_default("auto"),
             LIVE_MUX_LATENCY_PROPERTY,
             TagsProperty::SPEC,
         ];
@@ -2043,6 +2086,12 @@ impl MultiInputElement for Mp4MuxN {
                 Ok(())
             }
             "tags" => self.tags.set(value.as_str().ok_or(PropError::Type)?),
+            "dolby-vision-profile" => {
+                self.dolby_vision =
+                    DolbyVisionSignalling::parse(value.as_str().ok_or(PropError::Type)?)
+                        .ok_or(PropError::Value)?;
+                Ok(())
+            }
             #[cfg(feature = "mp4-cenc")]
             "encryption-scheme" => {
                 self.encryption_settings.scheme = match value.as_str().ok_or(PropError::Type)? {
@@ -2130,6 +2179,7 @@ impl MultiInputElement for Mp4MuxN {
             "chunk-duration" => Some(PropValue::Uint(self.chunk_duration_ms)),
             "write-prft" => Some(PropValue::Bool(self.write_prft)),
             "tags" => self.tags.value(),
+            "dolby-vision-profile" => Some(PropValue::Str(self.dolby_vision.name())),
             #[cfg(feature = "mp4-cenc")]
             "encryption-scheme" => Some(PropValue::Str(
                 self.encryption_settings
@@ -2602,8 +2652,9 @@ fn trak_media(init: &TrackInit, clean_aperture: Option<CropRectangle>) -> TrakMe
             codec,
             geometry,
             param_sets,
+            dolby_vision,
         } => {
-            let (fourcc, config): (&[u8; 4], Vec<u8>) = match codec {
+            let (fourcc, mut config): (&'static [u8; 4], Vec<u8>) = match codec {
                 VideoCodec::Vp8 => (b"vp08", full_box(b"vpcC", 1, 0, &VP8_VPCC_RECORD)),
                 VideoCodec::Vp9 => {
                     let record = param_sets
@@ -2640,6 +2691,13 @@ fn trak_media(init: &TrackInit, clean_aperture: Option<CropRectangle>) -> TrakMe
                     let refs: Vec<&[u8]> = param_sets.iter().map(|v| v.as_slice()).collect();
                     h26x_sample_config(*codec, &refs)
                 }
+            };
+            let fourcc = match dolby_vision {
+                Some(dolby_vision) => {
+                    config.extend_from_slice(&dolby_vision.config_box());
+                    dolby_vision.sample_entry(fourcc)
+                }
+                None => fourcc,
             };
             TrakMedia {
                 handler: b"vide",
@@ -3598,6 +3656,7 @@ mod tests {
                     alloc::vec![0x67, 0x42, 0x00, 0x1e],
                     alloc::vec![0x68, 0xce]
                 ],
+                dolby_vision: None,
             }),
             Some(TrackInit::Audio(AudioTrackInit {
                 format: AudioFormat::Aac,
@@ -3634,6 +3693,7 @@ mod tests {
                     alloc::vec![0x67, 0x42, 0x00, 0x1e],
                     alloc::vec![0x68, 0xce]
                 ],
+                dolby_vision: None,
             }),
             Some(TrackInit::Audio(AudioTrackInit {
                 format: AudioFormat::Aac,
@@ -3783,6 +3843,7 @@ mod tests {
                 pixel_aspect: PixelAspect::Any,
             },
             param_sets: alloc::vec![VP8_VPCC_RECORD.to_vec()],
+            dolby_vision: None,
         })];
         let moov = av_moov(&tracks, None, &MoovMetadata::default(), &[]);
         let count = |needle: &[u8]| moov.windows(needle.len()).filter(|w| *w == needle).count();

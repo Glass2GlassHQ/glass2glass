@@ -181,18 +181,11 @@ pub(crate) fn brand_box(
     mp4_box(kind, &p)
 }
 
-/// The `ftyp` box (iso5/isom brands), identical for the video and audio muxers.
-pub(crate) fn ftyp() -> Vec<u8> {
-    brand_box(b"ftyp", b"iso5", 512, &[b"iso5", b"isom"])
-}
-
-pub(crate) fn ftyp_av2() -> Vec<u8> {
-    brand_box(b"ftyp", b"iso5", 512, &[b"iso5", b"isom", b"av02"])
-}
-
-pub(crate) fn ftyp_generic_compression() -> Vec<u8> {
-    // gcmm marks ISO/IEC 23001-17 generically compressed samples, which GStreamer pairs with iso6
-    brand_box(b"ftyp", b"iso5", 512, &[b"iso5", b"isom", b"gcmm", b"iso6"])
+/// The `ftyp` box: iso5/isom, then the brands the file's tracks add.
+pub(crate) fn ftyp(track_brands: &[&[u8; 4]]) -> Vec<u8> {
+    let mut compatible: Vec<&[u8; 4]> = Vec::from([b"iso5", b"isom"]);
+    compatible.extend(track_brands);
+    brand_box(b"ftyp", b"iso5", 512, &compatible)
 }
 
 /// The `ftyp` of a CMAF track file. `cmfc` is CMAF's structural brand: one
@@ -202,9 +195,9 @@ pub(crate) fn ftyp_generic_compression() -> Vec<u8> {
 /// fragment" rule is not something this writer's per-sample `trun` demonstrably
 /// satisfies, and ffmpeg / shaka-packager declare only `cmfc` too. `iso6` covers
 /// the `tfdt` a plain ISO-BMFF reader needs to know about.
-pub(crate) fn ftyp_cmaf(track_brand: Option<&[u8; 4]>) -> Vec<u8> {
+pub(crate) fn ftyp_cmaf(track_brands: &[&[u8; 4]]) -> Vec<u8> {
     let mut compatible: Vec<&[u8; 4]> = Vec::from([b"cmfc", b"iso6", b"isom", b"mp41"]);
-    compatible.extend(track_brand);
+    compatible.extend(track_brands);
     brand_box(b"ftyp", b"cmfc", 0, &compatible)
 }
 

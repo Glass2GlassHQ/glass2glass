@@ -356,6 +356,11 @@ libraries installed.
 - **Demuxer features:** VP8 and VP9 alpha from Matroska BlockAdditions, ONVIF
   `metx` tracks and `cstb` start times in MP4, AVC-Intra fourccs in MOV, and
   AC-4 and E-AC-3 in MPEG-TS.
+- **Dolby Vision:** the `dvcC` / `dvvC` BlockAdditionMapping in `matroskamux`
+  and `mkvdemux` and the DOVI descriptor in MPEG-TS, dual-layer profiles 4 and
+  7 (an enhancement layer in its own track, linked by `vdep`), H.264 profile 9
+  (`dva1` / `dvav`), compatibility id 6 from the VUI chroma siting, and the
+  CMAF Dolby Vision brands (`dv58`, `chd1`, `clg1`).
 - **MXF essences:** DV-DIF pictures, A-law sound, and uncompressed pictures
   (the generic container's mapping and Avid's RGBA OP-Atom) in `mxfdemux`.
 - **HEIF / AVIF:** reading and writing `grid` items, and writing image

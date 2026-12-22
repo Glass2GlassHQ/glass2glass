@@ -153,14 +153,14 @@ pub(crate) fn parse_header(data: &[u8]) -> Result<Header, G2gError> {
         let children = avc1.get(78..).ok_or(G2gError::CapsMismatch)?;
         let avcc = find_entry_child(children, b"avcC").ok_or(G2gError::CapsMismatch)?;
         (VideoCodec::H264, parse_avcc(avcc)?.parameter_sets, None)
-    } else if let Some(hvc1) = find_box(entries, b"hvc1").or_else(|| find_box(entries, b"hev1")) {
+    } else if let Some(hvc1) = find_sample_entry(entries, &HEVC_SAMPLE_ENTRIES) {
         let children = hvc1.get(78..).ok_or(G2gError::CapsMismatch)?;
         let hvcc = find_entry_child(children, b"hvcC").ok_or(G2gError::CapsMismatch)?;
         (VideoCodec::H265, parse_hvcc(hvcc)?.parameter_sets, None)
     } else if let Some(mp4v) = find_box(entries, b"mp4v") {
         let (codec, sets) = mp4v_codec(mp4v)?.ok_or(G2gError::CapsMismatch)?;
         (codec, sets, None)
-    } else if let Some(av01) = find_box(entries, b"av01") {
+    } else if let Some(av01) = find_sample_entry(entries, &AV1_SAMPLE_ENTRIES) {
         (VideoCodec::Av1, parse_av1c_config(av01)?, None)
     } else if let Some(av02) = find_box(entries, b"av02") {
         (VideoCodec::Av2, parse_av2c_config(av02)?, None)
@@ -174,7 +174,11 @@ pub(crate) fn parse_header(data: &[u8]) -> Result<Header, G2gError> {
                 let avcc = find_entry_child(children, b"avcC").ok_or(G2gError::CapsMismatch)?;
                 (VideoCodec::H264, parse_avcc(avcc)?.parameter_sets)
             }
-            Some(b"hvc1") | Some(b"hev1") => {
+            Some(fourcc)
+                if HEVC_SAMPLE_ENTRIES
+                    .iter()
+                    .any(|entry| entry.as_slice() == fourcc) =>
+            {
                 let hvcc = find_entry_child(children, b"hvcC").ok_or(G2gError::CapsMismatch)?;
                 (VideoCodec::H265, parse_hvcc(hvcc)?.parameter_sets)
             }
@@ -1209,6 +1213,14 @@ fn clap_axis(picture: u32, aperture: (i32, i32), offset: (i32, i32)) -> Option<(
     Some((u32::try_from(first).ok()?, u32::try_from(after).ok()?))
 }
 
+// Dolby Vision streams with no backward-compatible base layer name the codec's config under their own fourccs
+const HEVC_SAMPLE_ENTRIES: [&[u8; 4]; 4] = [b"hvc1", b"hev1", b"dvh1", b"dvhe"];
+const AV1_SAMPLE_ENTRIES: [&[u8; 4]; 2] = [b"av01", b"dav1"];
+
+fn find_sample_entry<'a>(entries: &'a [u8], fourccs: &[&[u8; 4]]) -> Option<&'a [u8]> {
+    fourccs.iter().find_map(|fourcc| find_box(entries, fourcc))
+}
+
 /// The out-of-band config from an `av01` sample entry's `av1C` record:
 /// the trailing configOBUs (typically the sequence header), verbatim, as the
 /// one "parameter set". Samples are plain low-overhead OBUs, so an empty
@@ -1258,7 +1270,11 @@ fn parse_video_entry(
                 let avcc = find_entry_child(children, b"avcC").ok_or(G2gError::CapsMismatch)?;
                 (VideoCodec::H264, parse_avcc(avcc)?.parameter_sets)
             }
-            Some(b"hvc1") | Some(b"hev1") => {
+            Some(fourcc)
+                if HEVC_SAMPLE_ENTRIES
+                    .iter()
+                    .any(|entry| entry.as_slice() == fourcc) =>
+            {
                 let hvcc = find_entry_child(children, b"hvcC").ok_or(G2gError::CapsMismatch)?;
                 (VideoCodec::H265, parse_hvcc(hvcc)?.parameter_sets)
             }
@@ -1269,7 +1285,7 @@ fn parse_video_entry(
         let children = avc1.get(78..).ok_or(G2gError::CapsMismatch)?;
         let avcc = find_entry_child(children, b"avcC").ok_or(G2gError::CapsMismatch)?;
         (VideoCodec::H264, parse_avcc(avcc)?.parameter_sets, None)
-    } else if let Some(hvc1) = find_box(entries, b"hvc1").or_else(|| find_box(entries, b"hev1")) {
+    } else if let Some(hvc1) = find_sample_entry(entries, &HEVC_SAMPLE_ENTRIES) {
         let children = hvc1.get(78..).ok_or(G2gError::CapsMismatch)?;
         let hvcc = find_entry_child(children, b"hvcC").ok_or(G2gError::CapsMismatch)?;
         (VideoCodec::H265, parse_hvcc(hvcc)?.parameter_sets, None)
@@ -1288,7 +1304,7 @@ fn parse_video_entry(
             // a valid entry we have no reader for
             None => return Ok(None),
         }
-    } else if let Some(av01) = find_box(entries, b"av01") {
+    } else if let Some(av01) = find_sample_entry(entries, &AV1_SAMPLE_ENTRIES) {
         (VideoCodec::Av1, parse_av1c_config(av01)?, None)
     } else if let Some(av02) = find_box(entries, b"av02") {
         (VideoCodec::Av2, parse_av2c_config(av02)?, None)
@@ -2773,7 +2789,8 @@ pub(crate) fn parse_progressive(
     let framing = find_path(mdia, &[b"minf", b"stbl", b"stsd"])
         .and_then(|stsd| stsd.get(8..))
         .filter(|entries| {
-            find_box(entries, b"mp4v").is_some() || find_box(entries, b"av01").is_some()
+            find_box(entries, b"mp4v").is_some()
+                || find_sample_entry(entries, &AV1_SAMPLE_ENTRIES).is_some()
         })
         .map_or(SampleFraming::Video(codec), |_| SampleFraming::PassThrough);
     parse_progressive_track(data, stbl, timescale, framing)
@@ -3424,10 +3441,12 @@ fn video_entry_param_sets(stbl: &[u8]) -> Result<Vec<Option<EntryParamSets>>, G2
                     Some(avcc) => Some((VideoCodec::H264, parse_avcc(avcc)?.parameter_sets)),
                     None => None,
                 },
-                b"hvc1" | b"hev1" => match find_entry_child(children, b"hvcC") {
-                    Some(hvcc) => Some((VideoCodec::H265, parse_hvcc(hvcc)?.parameter_sets)),
-                    None => None,
-                },
+                kind if HEVC_SAMPLE_ENTRIES.contains(&kind) => {
+                    match find_entry_child(children, b"hvcC") {
+                        Some(hvcc) => Some((VideoCodec::H265, parse_hvcc(hvcc)?.parameter_sets)),
+                        None => None,
+                    }
+                }
                 b"av02" => Some((VideoCodec::Av2, parse_av2c_config(entry)?)),
                 _ => None,
             })
@@ -5254,7 +5273,7 @@ mod tests {
         let video_sample = alloc::vec![0, 0, 0, 2, 0x65, 0xAA];
         let audio_sample = alloc::vec![0x01u8, 0x02, 0x03]; // raw AAC, passed through
 
-        let mut file = ftyp();
+        let mut file = ftyp(&[]);
         file.extend_from_slice(&moov);
         file.extend_from_slice(&moof(1, 3000, video_sample.len() as u32));
         file.extend_from_slice(&mp4_box(b"mdat", &video_sample));
@@ -5709,7 +5728,7 @@ mod tests {
         large_mdat.extend_from_slice(&(16 + sample.len() as u64).to_be_bytes());
         large_mdat.extend_from_slice(sample);
 
-        let mut file = ftyp();
+        let mut file = ftyp(&[]);
         file.extend_from_slice(&moov);
         for _ in 0..2 {
             file.extend_from_slice(&moof);

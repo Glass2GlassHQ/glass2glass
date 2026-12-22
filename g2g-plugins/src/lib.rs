@@ -1150,6 +1150,9 @@ pub mod mp4audiosink;
 pub mod mp4audiosrc;
 #[cfg(feature = "std")]
 mod mp4box;
+// Dolby Vision configuration records and the sample entries and codec strings they set
+#[cfg(feature = "std")]
+mod dolbyvision;
 // the MP4 box and coded-unit dumps behind `g2g-discover`
 #[cfg(feature = "std")]
 pub mod mp4dump;

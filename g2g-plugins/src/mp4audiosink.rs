@@ -178,7 +178,7 @@ impl AsyncElement for Mp4AudioSink {
                             config: self.asc.clone(),
                         });
                         let moov = av_moov(&[Some(track)], None, &MoovMetadata::default(), &[]);
-                        let header = [ftyp(), moov].concat();
+                        let header = [ftyp(&[]), moov].concat();
                         let w = self.writer.as_mut().expect("checked above");
                         w.write_all(&header).map_err(io_err)?;
                         self.header_written = true;

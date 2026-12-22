@@ -70,7 +70,7 @@ impl From<u64> for RefNs {
 /// reader subtracts this to reach Unix time and a writer adds it.
 pub const NTP_TO_UNIX_EPOCH_SECS: u64 = 2_208_988_800;
 
-pub(crate) const NANOS_PER_SECOND: u64 = 1_000_000_000;
+pub const NANOS_PER_SECOND: u64 = 1_000_000_000;
 const NTP_FRACTION_BITS: u32 = 32;
 const NTP_FRACTION_MASK: u64 = 0xFFFF_FFFF;
 const NTP_SECONDS_PER_ERA: i64 = 1 << NTP_FRACTION_BITS;
