@@ -33,20 +33,10 @@ use g2g_core::{
 };
 
 use crate::access_unit::{
-    AccessUnitFramer, CapsRefinement, ConfigInterval, StartCodeRole, MAX_CONFIG_INTERVAL_SECONDS,
+    lowers_start, AccessUnitFramer, CapsRefinement, ConfigInterval, StartCodeRole,
+    MAX_CONFIG_INTERVAL_SECONDS,
 };
 use crate::annexb::{nal_units, nal_units_any, ANNEX_B_START_CODE};
-
-// a demuxer meeting a unit that presents earlier lowers the start of the same stream's segment
-fn lowers_start(last: &Segment, next: &Segment) -> bool {
-    let continued = Segment {
-        start: last.start,
-        time: last.time,
-        position: last.position,
-        ..*next
-    };
-    next.start <= last.start && continued == *last
-}
 
 /// Coded-picture geometry recovered from an SPS (post conformance-window
 /// cropping), plus the framerate when the codec recovers one.
@@ -673,6 +663,10 @@ impl<C: NalCodec> AsyncElement for NalParse<C> {
                         .last_segment
                         .is_some_and(|last| lowers_start(&last, &seg))
                     {
+                        // the held access unit is timed by the segment before this one
+                        if let Some((au, timing)) = self.framer.finish() {
+                            self.emit_au(au, timing, out).await?;
+                        }
                         self.leading_rasl.restart();
                     }
                     self.last_segment = Some(seg);

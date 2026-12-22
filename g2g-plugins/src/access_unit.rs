@@ -5,7 +5,7 @@
 use alloc::vec::Vec;
 
 use g2g_core::frame::FrameTiming;
-use g2g_core::{Caps, G2gError, OutputSink, PipelinePacket, PixelAspect, Rate};
+use g2g_core::{Caps, G2gError, OutputSink, PipelinePacket, PixelAspect, Rate, Segment};
 
 use crate::annexb::{find_start_code_prefix, START_CODE_PREFIX};
 
@@ -57,6 +57,17 @@ impl AccessUnitStart {
     fn stamp_offset(&self) -> usize {
         self.picture.unwrap_or(self.offset)
     }
+}
+
+// a demuxer meeting a unit that presents earlier lowers the start of the same stream's segment
+pub(crate) fn lowers_start(last: &Segment, next: &Segment) -> bool {
+    let continued = Segment {
+        start: last.start,
+        time: last.time,
+        position: last.position,
+        ..*next
+    };
+    next.start <= last.start && continued == *last
 }
 
 #[derive(Debug)]

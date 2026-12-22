@@ -30,11 +30,12 @@ use g2g_core::frame::{Frame, FrameTiming};
 use g2g_core::{
     AspectRatio, AsyncElement, Caps, CapsConstraint, CapsSet, ConfigureOutcome, Dim,
     ElementMetadata, G2gError, OutputSink, PadTemplate, PadTemplates, PipelinePacket, PixelAspect,
-    PropError, PropValue, PropertySpec, Rate, VideoCodec,
+    PropError, PropValue, PropertySpec, Rate, Segment, VideoCodec,
 };
 
 use crate::access_unit::{
-    AccessUnitFramer, CapsRefinement, ConfigInterval, StartCodeRole, MAX_CONFIG_INTERVAL_SECONDS,
+    lowers_start, AccessUnitFramer, CapsRefinement, ConfigInterval, StartCodeRole,
+    MAX_CONFIG_INTERVAL_SECONDS,
 };
 use crate::annexb::{find_start_code_prefix, START_CODE_PREFIX};
 
@@ -184,6 +185,7 @@ pub struct StartCodeParse<C: StartCodeCodec> {
     /// Last configuration headers seen, re-inserted before a keyframe that
     /// lacks them.
     cached_config: Vec<u8>,
+    last_segment: Option<Segment>,
     #[cfg(feature = "metadata")]
     input_stamps: crate::inputstamp::PendingInputStamps,
     _codec: PhantomData<C>,
@@ -199,6 +201,7 @@ impl<C: StartCodeCodec> Default for StartCodeParse<C> {
             stream_pts: Default::default(),
             config_interval: ConfigInterval::default(),
             cached_config: Vec::new(),
+            last_segment: None,
             #[cfg(feature = "metadata")]
             input_stamps: crate::inputstamp::PendingInputStamps::default(),
             _codec: PhantomData,
@@ -454,6 +457,7 @@ impl<C: StartCodeCodec> AsyncElement for StartCodeParse<C> {
                     self.caps.forget();
                     // keyframes stamped 0 read as unstamped and otherwise take the next pts of the pre-seek stream
                     self.stream_pts = Default::default();
+                    self.last_segment = None;
                     #[cfg(feature = "metadata")]
                     {
                         self.input_stamps = crate::inputstamp::PendingInputStamps::default();
@@ -461,6 +465,16 @@ impl<C: StartCodeCodec> AsyncElement for StartCodeParse<C> {
                     out.push(PipelinePacket::Flush).await?;
                 }
                 PipelinePacket::Segment(seg) => {
+                    if !self
+                        .last_segment
+                        .is_some_and(|last| lowers_start(&last, &seg))
+                    {
+                        // the held access unit is timed by the segment before this one
+                        if let Some((au, timing)) = self.framer.finish() {
+                            self.emit_au(au, timing, out).await?;
+                        }
+                    }
+                    self.last_segment = Some(seg);
                     out.push(PipelinePacket::Segment(seg)).await?;
                 }
                 PipelinePacket::Eos => {

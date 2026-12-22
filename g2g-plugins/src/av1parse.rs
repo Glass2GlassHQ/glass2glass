@@ -44,10 +44,11 @@ use g2g_core::caps::framerate_q16_from_fraction;
 use g2g_core::frame::Frame;
 use g2g_core::{
     AsyncElement, Caps, CapsConstraint, CapsSet, ConfigureOutcome, Dim, ElementMetadata,
-    FrameTiming, G2gError, OutputSink, PadTemplate, PadTemplates, PipelinePacket, Rate, VideoCodec,
+    FrameTiming, G2gError, OutputSink, PadTemplate, PadTemplates, PipelinePacket, Rate, Segment,
+    VideoCodec,
 };
 
-use crate::access_unit::CapsRefinement;
+use crate::access_unit::{lowers_start, CapsRefinement};
 use crate::annexb::BitReader;
 
 /// `OBU_SEQUENCE_HEADER` type, the only OBU carrying frame geometry.
@@ -75,6 +76,7 @@ pub struct Av1Parse {
     annexb: Option<AnnexBFramer>,
     first_buffer_seen: bool,
     reframed_sequence: u64,
+    last_segment: Option<Segment>,
     #[cfg(feature = "metadata")]
     input_stamps: crate::inputstamp::PendingInputStamps,
     // dav1d keeps HDR metadata until a later OBU replaces it, the AV1 spec gives it no persistence
@@ -254,6 +256,7 @@ impl AsyncElement for Av1Parse {
                 PipelinePacket::Flush => {
                     self.caps.forget();
                     self.framer = TemporalUnitFramer::default();
+                    self.last_segment = None;
                     if let Some(annexb) = self.annexb.as_mut() {
                         *annexb = AnnexBFramer::default();
                     }
@@ -263,8 +266,17 @@ impl AsyncElement for Av1Parse {
                     }
                     out.push(PipelinePacket::Flush).await?;
                 }
-                // Segment is control: forward unchanged.
                 PipelinePacket::Segment(seg) => {
+                    if !self
+                        .last_segment
+                        .is_some_and(|last| lowers_start(&last, &seg))
+                    {
+                        // the held temporal unit is timed by the segment before this one
+                        if let Ok(Some((temporal_unit, timing))) = self.framer.finish() {
+                            self.emit_temporal_unit(temporal_unit, timing, out).await?;
+                        }
+                    }
+                    self.last_segment = Some(seg);
                     out.push(PipelinePacket::Segment(seg)).await?;
                 }
                 PipelinePacket::Eos => {
