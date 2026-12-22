@@ -277,8 +277,16 @@ libraries installed.
 - `mp4mux key-server-aws-region`: credentials from an AWS profile or an instance
   role, beside the environment variables.
 - `mpegtsmux` SAMPLE-AES for E-AC-3, once `mpegtsmux` carries E-AC-3.
-- SAMPLE-AES playback from a launch line: register `sampleaesdecrypt` and wire the
-  `hlssrc` key handle to it and to `fmp4demux`.
+- SAMPLE-AES MPEG-TS whose encryption, key or IV changes mid-playlist (a clear
+  lead, key rotation, an IV taken from the media sequence): decrypt in `tsdemux`,
+  which reads each stream's encrypted PMT type and the byte offset a key starts at.
+- SAMPLE-AES MPEG-TS through `decodebin`, `uridecodebin` and `playbin`.
+- `dashsrc` ClearKey licenses under in-band key rotation: request the key ids of
+  each segment's `pssh` or `seig` boxes, since the MPD has no `cenc:default_KID`.
+- `decodebin ! appsink channel=NAME` receives nothing: `parse_launch` builds the
+  element after `decodebin` once to read its caps, and that copy takes the channel.
+- `Mp4Src` (`uridecodebin uri=file://`) fails on a fragmented file whose first
+  fragment is audio, since `parse_fragments` takes the first `moof`'s track.
 - `dashsrc` H.265 tile sets: hidden tiles at their lowest quality instead of
   grey, and `dashin`'s `tile_mode` patterns.
 - Setting a source's or a demuxer's property by name while the graph runs

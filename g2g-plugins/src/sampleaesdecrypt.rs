@@ -12,8 +12,10 @@
 //! Encryption Format for HTTP Live Streaming" spec, cross-checked against hls.js
 //! and FFmpeg. The key and IV are either configured on the element or read from
 //! the shared store [`HlsSrc`](crate::hlssrc) publishes the playlist's
-//! `#EXT-X-KEY` material into. This element reads the key in force; the fMP4
-//! path resolves a rotating key per fragment instead (see [`crate::cenc`]).
+//! `#EXT-X-KEY` material into. This element reads the key in force, so
+//! `HlsSrc` refuses an MPEG-TS playlist whose key changes; the fMP4 path resolves
+//! a rotating key per fragment instead (see [`crate::cenc`]). A frame with no key
+//! in force fails the run, never passing as clear.
 //!
 //! H.264: for each slice NAL (type 1 / 5) longer than 48 bytes, the
 //! emulation-prevention bytes are stripped, the first 32 bytes stay clear, then a
@@ -31,12 +33,21 @@ use alloc::vec::Vec;
 
 use g2g_core::frame::Frame;
 use g2g_core::memory::SystemSlice;
+use g2g_core::runtime::ContentKeyStore;
 use g2g_core::{
-    AsyncElement, Caps, CapsConstraint, CapsSet, ConfigureOutcome, G2gError, MemoryDomain,
-    OutputSink, PipelinePacket,
+    g2g_error, AsyncElement, AudioFormat, Caps, CapsConstraint, CapsSet, ConfigureOutcome,
+    ElementMetadata, G2gError, MemoryDomain, OutputSink, PadTemplate, PadTemplates, PipelinePacket,
+    PropError, PropKind, PropValue, PropertySpec, VideoCodec,
 };
 
+use crate::cenc::source_key_handle;
 use crate::sampleaes::{decrypt_access_unit, sample_aes_codec, SampleAesCodec};
+use crate::typefind::{container_video_caps, elementary_audio_caps};
+
+const LOG: g2g_core::log::Target<'static> = g2g_core::log::Target {
+    category: "sampleaesdecrypt",
+    instance: None,
+};
 
 /// SAMPLE-AES key material: the 16-byte AES key (the one `#EXT-X-KEY` names) and
 /// the constant segment IV, reset at each NAL unit / audio frame. The same key
@@ -58,9 +69,13 @@ pub use crate::cenc::{new_key_handle, CencKeyHandle as SampleAesKeyHandle};
 /// let iv = [0u8; 16];
 /// let decrypt = SampleAesDecrypt::new(key, iv);
 /// ```
+#[derive(Default)]
 pub struct SampleAesDecrypt {
     /// Directly configured key (the [`new`](Self::new) path).
     key: Option<SampleAesKey>,
+    decryption_key: Option<[u8; 16]>,
+    decryption_iv: Option<[u8; 16]>,
+    from_source: Option<ContentKeyStore>,
     /// Shared key source (the [`from_key_handle`](Self::from_key_handle) path);
     /// takes precedence when set.
     key_handle: Option<SampleAesKeyHandle>,
@@ -83,32 +98,34 @@ impl SampleAesDecrypt {
     pub fn new(key: [u8; 16], iv: [u8; 16]) -> Self {
         Self {
             key: Some(SampleAesKey { key, iv }),
-            key_handle: None,
-            codec: None,
-            configured: false,
+            ..Self::default()
         }
     }
 
     /// Decrypt with the key a publisher writes into the shared `handle` at
-    /// runtime. A frame that arrives before the handle is filled passes through
-    /// unchanged (in the HLS chain `HlsSrc` fills it before pushing any bytes).
+    /// runtime. A frame that arrives before the handle is filled fails (in the
+    /// HLS chain `HlsSrc` fills it before pushing any bytes).
     pub fn from_key_handle(handle: SampleAesKeyHandle) -> Self {
         Self {
-            key: None,
             key_handle: Some(handle),
-            codec: None,
-            configured: false,
+            ..Self::default()
         }
     }
 
-    /// The key in effect: the shared handle if wired, else the direct key.
+    /// The key in effect: the shared handle if wired, else the direct key, else
+    /// the one the source upstream fetched.
     fn current_key(&self) -> Option<SampleAesKey> {
-        match &self.key_handle {
-            Some(handle) => handle
+        let current = |handle: &SampleAesKeyHandle| {
+            handle
                 .lock()
                 .expect("sample-aes key handle poisoned")
-                .current(),
-            None => self.key,
+                .current()
+        };
+        match (&self.key_handle, self.key, &self.from_source) {
+            (Some(handle), _, _) => current(handle),
+            (None, Some(key), _) => Some(key),
+            (None, None, Some(store)) => current(&source_key_handle(store.clone())),
+            (None, None, None) => None,
         }
     }
 }
@@ -140,6 +157,14 @@ impl AsyncElement for SampleAesDecrypt {
 
     fn configure_pipeline(&mut self, absolute_caps: &Caps) -> Result<ConfigureOutcome, G2gError> {
         self.codec = Some(sample_aes_codec(absolute_caps).ok_or(G2gError::CapsMismatch)?);
+        match (self.decryption_key, self.decryption_iv) {
+            (Some(key), Some(iv)) => self.key = Some(SampleAesKey { key, iv }),
+            (None, None) => {}
+            _ => {
+                g2g_error!(LOG, "decryption-key and decryption-iv go together");
+                return Err(G2gError::CapsMismatch);
+            }
+        }
         self.configured = true;
         Ok(ConfigureOutcome::Accepted)
     }
@@ -155,22 +180,18 @@ impl AsyncElement for SampleAesDecrypt {
             }
             match packet {
                 PipelinePacket::DataFrame(frame) => {
-                    let key = self.current_key();
-                    let decrypted = match (&frame.domain, self.codec, key) {
-                        (MemoryDomain::System(s), Some(codec), Some(k)) => {
-                            Some(decrypt_access_unit(codec, s.as_slice(), &k.key, &k.iv))
-                        }
-                        // No key yet (or non-system domain): forward unchanged.
-                        _ => None,
+                    let Some(SampleAesKey { key, iv }) = self.current_key() else {
+                        g2g_error!(LOG, "no content key for an encrypted sample");
+                        return Err(G2gError::CapsMismatch);
                     };
-                    let frame = match decrypted {
-                        Some(bytes) => Frame {
-                            domain: MemoryDomain::System(SystemSlice::from_boxed(
-                                bytes.into_boxed_slice(),
-                            )),
-                            ..frame
-                        },
-                        None => frame,
+                    let codec = self.codec.expect("set with configured");
+                    let sample = frame.domain.require_system_slice("sampleaesdecrypt")?;
+                    let bytes = decrypt_access_unit(codec, sample, &key, &iv);
+                    let frame = Frame {
+                        domain: MemoryDomain::System(SystemSlice::from_boxed(
+                            bytes.into_boxed_slice(),
+                        )),
+                        ..frame
                     };
                     out.push(PipelinePacket::DataFrame(frame)).await?;
                 }
@@ -191,6 +212,58 @@ impl AsyncElement for SampleAesDecrypt {
             }
             Ok(())
         })
+    }
+
+    fn content_key_slot(&mut self) -> Option<&mut Option<ContentKeyStore>> {
+        Some(&mut self.from_source)
+    }
+
+    fn metadata(&self) -> ElementMetadata {
+        ElementMetadata::new(
+            "HLS SAMPLE-AES decryptor",
+            "Codec/Decryptor",
+            "Decrypts the H.264, AAC and AC-3 samples of an HLS SAMPLE-AES MPEG-TS stream",
+            crate::AARON_BOXER,
+        )
+    }
+
+    fn properties(&self) -> &'static [PropertySpec] {
+        SAMPLE_AES_DECRYPT_PROPS
+    }
+
+    fn set_property(&mut self, name: &str, value: PropValue) -> Result<(), PropError> {
+        let setting = match name {
+            "decryption-key" => &mut self.decryption_key,
+            "decryption-iv" => &mut self.decryption_iv,
+            _ => return Err(PropError::Unknown),
+        };
+        let text = value.as_str().ok_or(PropError::Type)?;
+        *setting = Some(crate::textencoding::hex_array(text).ok_or(PropError::Value)?);
+        Ok(())
+    }
+}
+
+static SAMPLE_AES_DECRYPT_PROPS: &[PropertySpec] = &[
+    PropertySpec::new(
+        "decryption-key",
+        PropKind::Str,
+        "16-byte content key, 32 hex digits, in place of the key hlssrc fetches",
+    ),
+    PropertySpec::new(
+        "decryption-iv",
+        PropKind::Str,
+        "IV that goes with decryption-key, 32 hex digits, as mpegtsmux encryption-iv takes it",
+    ),
+];
+
+impl PadTemplates for SampleAesDecrypt {
+    fn pad_templates() -> Vec<PadTemplate> {
+        let caps = CapsSet::from_alternatives(Vec::from([
+            container_video_caps(VideoCodec::H264),
+            elementary_audio_caps(AudioFormat::Aac),
+            elementary_audio_caps(AudioFormat::Ac3),
+        ]));
+        Vec::from([PadTemplate::sink(caps.clone()), PadTemplate::source(caps)])
     }
 }
 
@@ -275,7 +348,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn empty_handle_forwards_unchanged() {
+    async fn an_encrypted_sample_without_a_key_fails() {
         let bytes = annexb(&[make_nal(5, 256)]);
         let mut elem = SampleAesDecrypt::from_key_handle(new_key_handle());
         elem.configure_pipeline(&Caps::CompressedVideo {
@@ -290,14 +363,11 @@ mod tests {
         .unwrap();
         let frame = Frame::from_system_bytes(bytes.clone(), FrameTiming::default(), 0);
         let mut sink = CollectSink::default();
-        elem.process(PipelinePacket::DataFrame(frame), &mut sink)
+        assert!(elem
+            .process(PipelinePacket::DataFrame(frame), &mut sink)
             .await
-            .unwrap();
-        assert_eq!(
-            data_bytes(&sink.packets),
-            bytes,
-            "no key in the handle: pass through untouched"
-        );
+            .is_err());
+        assert!(sink.packets.is_empty(), "the ciphertext went no further");
     }
 
     #[test]

@@ -2433,6 +2433,17 @@ key and IV reach it either configured directly or, in the HLS chain, auto-wired:
 handle the decryptor reads, forwarding the sample-encrypted segments undecrypted
 because the demuxer needs the clear framing.
 
+`parse_launch` shares that handle in
+`hlssrc ! tsdemux ! sampleaesdecrypt ! h264parse`, and
+`tsdemux name=d d.video_0 ! sampleaesdecrypt ! ... d.audio_0 ! sampleaesdecrypt ! ...`
+decrypts both streams. A branch with no `sampleaesdecrypt` leaves `hlssrc` without
+the handle, and it then refuses the playlist. `decryption-key` and `decryption-iv`
+set the key for a file. The decryptor reads the key in force, which runs ahead of
+the samples still queued, so `hlssrc` refuses an MPEG-TS playlist whose encryption
+starts, stops or changes key or IV. An encrypted sample with no key fails the run.
+Shaka Packager's SAMPLE-AES MPEG-TS output plays back to the source pictures
+(`m2860_hls_ts_sample_aes`).
+
 `mpegtsmux encryption-key=<32 hex> encryption-iv=<32 hex>` (the `sample-aes`
 feature) writes the same format, sharing the `sampleaes` sample walk with the
 decryptor: the H.264, AAC and AC-3 samples are encrypted before PES packetisation,

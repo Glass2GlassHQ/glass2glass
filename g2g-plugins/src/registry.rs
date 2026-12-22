@@ -1513,6 +1513,13 @@ pub fn default_registry() -> Registry {
     reg.register_launch(LaunchFactory::of::<Fmp4Demux>("fmp4demux", || {
         Box::new(Fmp4Demux::new())
     }));
+    // `hlssrc ! tsdemux ! sampleaesdecrypt ! h264parse`, with the playlist's key
+    #[cfg(feature = "hls")]
+    reg.register_launch(
+        LaunchFactory::of::<crate::sampleaesdecrypt::SampleAesDecrypt>("sampleaesdecrypt", || {
+            Box::new(crate::sampleaesdecrypt::SampleAesDecrypt::default())
+        }),
+    );
     // Progressive MP4 single-output demux (M479): `filesrc location=X.mp4 ! qtdemux
     // ! h264parse ! ...` (the video track). A multi-branch `qtdemux name=d
     // d.video_0 ! ... d.audio_0 ! ...` still fans out via the demux-select hook
@@ -3474,6 +3481,7 @@ pub static FEATURE_GATED_ELEMENTS: &[FeatureGatedElement] = &{
         "livekitdatasrc" => "webrtc-livekit";
         "httpsrc" => "http-src";
         "hlssrc" => "hls";
+        "sampleaesdecrypt" => "hls";
         "dashsrc" => "dash";
         "dashsink" => "dash";
         "routesrc" => "route";

@@ -1166,6 +1166,7 @@ impl SourceLoop for HlsSrc {
             // cues out of the fragments that follow.
             let mut init_tracks: Option<Vec<TrackHeader>> = None;
             let mut init_is_protected = false;
+            let mut previous_ts_sample_key: Option<Option<SampleAesKey>> = None;
             let mut segment_timestamps = if text_mode {
                 SegmentTimestamps::Text
             } else if media.first_init_segment().is_some() {
@@ -1522,6 +1523,21 @@ impl SourceLoop for HlsSrc {
                                     }
                                 }
                             };
+                            let ts_sample_key = match &sample_key {
+                                SampleKeyChange::To(key) if segment.map.is_none() => Some(*key),
+                                _ => None,
+                            };
+                            // SampleAesDecrypt reads the key in force, which runs ahead of the samples it decrypts
+                            let ts_key_changed = previous_ts_sample_key
+                                .replace(ts_sample_key)
+                                .is_some_and(|previous| previous != ts_sample_key);
+                            if ts_key_changed {
+                                g2g_error!(
+                                    self,
+                                    "SAMPLE-AES of MPEG-TS starts, stops or changes its key or IV at segment {seg_seq}, only one key for the whole stream plays"
+                                );
+                                return Err(G2gError::CapsMismatch);
+                            }
                             let bytes = if text_mode {
                                 webvtt_segment(bytes, init_tracks.as_deref())
                             } else {

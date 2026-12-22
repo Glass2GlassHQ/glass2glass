@@ -2,6 +2,8 @@
 //
 // SPDX-License-Identifier: MPL-2.0
 
+#![allow(dead_code)] // each test file uses a different part of this
+
 use g2g_core::frame::{FrameTiming, PipelinePacket};
 use g2g_core::{AsyncElement, AudioFormat, Caps, MultiInputElement, PropValue};
 use g2g_plugins::mpegts::{

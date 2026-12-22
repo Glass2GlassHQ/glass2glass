@@ -2556,12 +2556,16 @@ pub fn ts_demux_select(
 pub fn ts_demux_caps_select(
     name: &str,
     wanted: &[g2g_core::CapsSet],
-    _pads: &[PadRequest],
+    pads: &[PadRequest],
 ) -> Option<Box<dyn DynMultiOutputElement>> {
     if name != "tsdemux" {
         return None;
     }
-    let streams: Option<Vec<_>> = wanted.iter().map(crate::tsdemux::stream_carrying).collect();
+    let streams: Option<Vec<_>> = wanted
+        .iter()
+        .zip(pads)
+        .map(|(accepted, pad)| crate::tsdemux::stream_carrying(accepted, pad.kind))
+        .collect();
     Some(Box::new(crate::tsdemux::TsDemuxN::new(streams?)))
 }
 

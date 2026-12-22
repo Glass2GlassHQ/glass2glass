@@ -724,12 +724,23 @@ const TS_STREAMS: [TsStream; 17] = [
     TsStream::Mpegh,
 ];
 
-// the first stream a consumer with sink caps `accepted` takes
+// the first stream of the pad's kind a consumer with sink caps `accepted` takes
 #[cfg(feature = "std")]
-pub(crate) fn stream_carrying(accepted: &CapsSet) -> Option<TsStream> {
-    TS_STREAMS
-        .into_iter()
-        .find(|&stream| crate::demuxstream::takes(accepted, &output_caps(stream)))
+pub(crate) fn stream_carrying(
+    accepted: &CapsSet,
+    pad: g2g_core::runtime::PadKind,
+) -> Option<TsStream> {
+    use g2g_core::runtime::PadKind;
+    use g2g_core::StreamType;
+    TS_STREAMS.into_iter().find(|&stream| {
+        let caps = output_caps(stream);
+        let of_pad_kind = match pad {
+            PadKind::Video => StreamType::of(&caps) == StreamType::Video,
+            PadKind::Audio => StreamType::of(&caps) == StreamType::Audio,
+            _ => true,
+        };
+        of_pad_kind && crate::demuxstream::takes(accepted, &caps)
+    })
 }
 
 #[cfg(feature = "std")]
