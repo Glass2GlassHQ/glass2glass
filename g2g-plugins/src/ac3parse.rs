@@ -299,6 +299,11 @@ impl AsyncElement for Ac3Parse {
                 // The refined caps this element emits replace the upstream
                 // declaration, so an incoming one is not forwarded.
                 PipelinePacket::CapsChanged(_) => {}
+                // the held frame is timed by the segment before this one
+                PipelinePacket::Segment(segment) => {
+                    self.drain(true, out).await?;
+                    out.push(PipelinePacket::Segment(segment)).await?;
+                }
                 other => {
                     out.push(other).await?;
                 }

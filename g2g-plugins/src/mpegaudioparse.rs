@@ -465,6 +465,8 @@ impl AsyncElement for MpegAudioParse {
                 // declaration, so an incoming one is not forwarded.
                 PipelinePacket::CapsChanged(_) => {}
                 PipelinePacket::Segment(segment) => {
+                    // the held frame is timed by the segment before this one
+                    self.drain(true, out).await?;
                     self.upstream_segment = segment;
                     let segment = match &self.presented {
                         Some(presented) => within_presentation(segment, presented),

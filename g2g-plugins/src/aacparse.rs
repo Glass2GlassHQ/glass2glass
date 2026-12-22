@@ -886,8 +886,11 @@ impl AsyncElement for AacParse {
                         out.push(PipelinePacket::Flush).await?;
                     }
                 }
-                // Segment is control: forward unchanged.
+                // the held frame is timed by the segment before this one
                 PipelinePacket::Segment(seg) => {
+                    if self.framing == Framing::Adts {
+                        self.drain(true, out).await?;
+                    }
                     out.push(PipelinePacket::Segment(seg)).await?;
                 }
                 // The last access unit ends at the end of the stream, so it has
@@ -1092,7 +1095,8 @@ pub(crate) fn adts_header(buf: &[u8]) -> Option<AdtsHeader> {
         any(target_os = "linux", target_os = "macos", windows),
         feature = "ffmpeg"
     ),
-    feature = "aac-decode"
+    feature = "aac-decode",
+    feature = "std"
 ))]
 pub(crate) fn adts_frame_len(buf: &[u8]) -> Option<usize> {
     Some(adts_header(buf)?.frame_len)
