@@ -8,6 +8,8 @@
 mod dash_fixture;
 #[path = "common/drm_fixture.rs"]
 mod drm_fixture;
+#[path = "common/encrypted_av_file.rs"]
+mod encrypted_av_file;
 #[path = "common/hls_mux_fixture.rs"]
 mod hls_mux_fixture;
 #[path = "common/launch.rs"]
@@ -18,7 +20,8 @@ use g2g_plugins::registry::default_registry;
 
 use dash_fixture::work_dir;
 use drm_fixture::{KEY, KID};
-use launch::{av_file, fixture, try_launch_sinks, GPAC_FILES};
+use encrypted_av_file::{av_file, GPAC_FILES};
+use launch::{fixture, try_launch_sinks};
 
 const BRANCHES: &str = "d.video_0 ! {sink} d.audio_0 ! {sink}";
 

@@ -43,7 +43,7 @@ pub(crate) const M2TS_TIMESTAMP_PREFIX_LEN: usize = M2TS_PACKET_STRIDE - TS_PACK
 
 /// The byte every TS packet starts with, what a probe resyncs to.
 pub const SYNC_BYTE: u8 = 0x47;
-const PID_PAT: u16 = 0x0000;
+pub(crate) const PID_PAT: u16 = 0x0000;
 /// The DVB SI PID the SDT rides (ETSI EN 300 468); shared with the BAT and the
 /// other-TS SDT, which the `table_id` filter drops.
 const PID_SDT: u16 = 0x0011;
@@ -643,7 +643,7 @@ struct PendingPes {
     header_read: bool,
 }
 
-const CONTINUITY_COUNTER_MODULUS: u8 = 16;
+pub(crate) const CONTINUITY_COUNTER_MODULUS: u8 = 16;
 const DISCONTINUITY_INDICATOR: u8 = 0x80;
 
 #[derive(Debug, Clone, Copy)]
@@ -703,6 +703,7 @@ pub struct TsDemuxer {
     programs: Vec<TsProgram>,
     // `None` until the first PAT parses
     pat_version: Option<u8>,
+    transport_stream_id: u16,
     /// Program to route (`None` = the first in PAT order). A set number with no
     /// matching program routes nothing (strict, no fallback to the first).
     selected_program: Option<u16>,
@@ -764,6 +765,30 @@ impl TsDemuxer {
 
     pub fn take_pcr_samples(&mut self) -> Vec<PcrSample> {
         core::mem::take(&mut self.pcr_samples)
+    }
+
+    // a PAT packet that lists the active program alone, `None` before the PAT parses
+    pub(crate) fn single_program_pat(&self, continuity_counter: u8) -> Option<Vec<u8>> {
+        let program = self.active_program()?;
+        let version = self.pat_version?;
+        let mut body = self.transport_stream_id.to_be_bytes().to_vec();
+        body.extend_from_slice(&[PSI_CURRENT_NEXT_RESERVED | (version << 1), 0, 0]);
+        body.extend_from_slice(&pat_entry(program.number, program.pmt_pid));
+        let mut packet = Vec::with_capacity(TS_PACKET_LEN);
+        psi_packet(PID_PAT, 0x00, &body, continuity_counter, &mut packet);
+        Some(packet)
+    }
+
+    pub(crate) fn is_active_pcr_pid(&self, pid: u16) -> bool {
+        self.active_program().and_then(|program| program.pcr_pid) == Some(pid)
+    }
+
+    pub(crate) fn active_program_carries(&self, pid: u16) -> bool {
+        self.active_program().is_some_and(|program| {
+            pid == program.pmt_pid
+                || self.is_active_pcr_pid(pid)
+                || program.streams.iter().any(|stream| stream.pid == pid)
+        })
     }
 
     /// Select which PAT program to demux by `program_number` (`None` = the first
@@ -969,14 +994,16 @@ impl TsDemuxer {
         let has_adaptation_field = afc & 0x02 != 0;
         let discontinuity = adaptation_flag(pkt, DISCONTINUITY_INDICATOR);
         let table = self.psi_table_of(pid);
-        let on_pcr_pid = self.active_program().and_then(|program| program.pcr_pid) == Some(pid);
-        let pcr = on_pcr_pid.then(|| packet_pcr(pkt)).flatten();
+        let pcr = self
+            .is_active_pcr_pid(pid)
+            .then(|| packet_pcr(pkt))
+            .flatten();
         if let Some(pcr) = pcr {
             self.latest_pcr_90khz = Some(pcr.pcr_27mhz / SYSTEM_CLOCK_TICKS_PER_90KHZ);
         }
         if self.pcr_only {
             self.pcr_samples.extend(pcr);
-            if table.is_none() {
+            if !matches!(table, Some(PsiTable::Pat | PsiTable::Pmt(_))) {
                 return;
             }
         }
@@ -1291,6 +1318,7 @@ impl TsDemuxer {
             return;
         }
         self.pat_version = Some(version);
+        self.transport_stream_id = u16::from_be_bytes([body[3], body[4]]);
         let previous_programs = core::mem::take(&mut self.programs);
         // Program loop starts at section[8] (after the 8-byte PSI header). The
         // body is already CRC-bounded by section_body, so the walk is bounded.
@@ -3586,12 +3614,7 @@ impl TsMuxer {
         body.extend_from_slice(&[self.version_byte(), 0x00, 0x00]); // section_number, last_section_number
                                                                     // One entry per program: program_number then its PMT PID.
         for p in &self.programs {
-            body.extend_from_slice(&[
-                (p.number >> 8) as u8,
-                p.number as u8,
-                0xE0 | (p.pmt_pid >> 8) as u8 & 0x1F,
-                p.pmt_pid as u8,
-            ]);
+            body.extend_from_slice(&pat_entry(p.number, p.pmt_pid));
         }
         self.pat_cc = psi_packet(PID_PAT, 0x00, &body, self.pat_cc, out);
     }
@@ -3991,6 +4014,12 @@ pub(crate) fn unit_packets(pid: u16, payload: &[u8], mut cc: u8, out: &mut Vec<u
         }
     }
     cc
+}
+
+fn pat_entry(program_number: u16, pmt_pid: u16) -> [u8; 4] {
+    let [number_high, number_low] = program_number.to_be_bytes();
+    let [pid_high, pid_low] = pmt_pid.to_be_bytes();
+    [number_high, number_low, 0xE0 | pid_high & 0x1F, pid_low]
 }
 
 /// The MPEG-2 systems CRC-32 a PSI section ends with.

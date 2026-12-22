@@ -340,8 +340,6 @@ libraries installed.
   EOS by an overwrite, which needs a seekable output.
 - Fragmented MP4 audio: end a track on its last sample's duration, not on the
   edit's whole milliseconds, in the demuxers.
-- `tsparse program_%u` pads: one pad per program of a multi-program stream, with
-  the packets of that program's PIDs.
 - **FLV:** Speex decode (no Speex encoder exists anywhere to build a validated
   decode vector, and gst's header-in-tag layout is rejected by libavcodec, so
   wiring a decoder would be an unvalidated claim).

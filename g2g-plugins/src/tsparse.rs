@@ -13,13 +13,15 @@ use g2g_core::log::short_type_name;
 use g2g_core::memory::{DomainSet, MemoryDomainKind};
 use g2g_core::{
     AsyncElement, ByteStreamEncoding, Caps, CapsConstraint, CapsSet, ClockSync, ConfigureOutcome,
-    ElementMetadata, FrameTiming, G2gError, LatencyReport, OutputSink, PadTemplate, PadTemplates,
-    PipelinePacket, PropError, PropKind, PropValue, PropertySpec, Segment,
+    ElementMetadata, FrameTiming, G2gError, LatencyReport, MultiOutputElement, MultiOutputSink,
+    OutputSink, PadTemplate, PadTemplates, PipelinePacket, PropError, PropKind, PropValue,
+    PropertySpec, PushOutcome, Segment,
 };
 
 use crate::mpegts::{
-    is_random_access_point, null_packet, packet_pcr, packet_pid, PcrSample, TsPacketReader,
-    TsPacketSplitter, M2TS_PACKET_STRIDE, M2TS_TIMESTAMP_PREFIX_LEN, TS_PACKET_LEN,
+    is_random_access_point, null_packet, packet_pcr, packet_pid, starts_unit, PcrSample, TsDemuxer,
+    TsPacketReader, TsPacketSplitter, CONTINUITY_COUNTER_MODULUS, M2TS_PACKET_STRIDE,
+    M2TS_TIMESTAMP_PREFIX_LEN, PID_PAT, TS_PACKET_LEN,
 };
 use crate::pcrtimeline::{unwrap_pcr, PcrTimeline};
 
@@ -39,8 +41,9 @@ fn ts_caps() -> Caps {
 
 #[derive(Debug)]
 struct TsPacket {
-    // with its M2TS timestamp in front or its DVB parity behind
+    // with its M2TS timestamp in front or its DVB parity behind, empty for another program's packet
     bytes: Vec<u8>,
+    input_len: usize,
     random_access: bool,
     // `None` off the PCR PID
     pcr: Option<PcrSample>,
@@ -54,9 +57,42 @@ struct PacketCollector {
     // the last bytes ahead of the next sync byte, an M2TS packet's timestamp
     timestamp_prefix: [u8; M2TS_TIMESTAMP_PREFIX_LEN],
     timestamp_follows: bool,
+    program: Option<ProgramFilter>,
 }
 
 impl PacketCollector {
+    // the output bytes of a packet, `None` for one outside the selected program
+    fn output_bytes(&mut self, stride_bytes: &[u8], is_m2ts: bool) -> Option<Vec<u8>> {
+        let (packet, trailer) = stride_bytes.split_first_chunk::<TS_PACKET_LEN>()?;
+        let replacement = match &mut self.program {
+            Some(program) => program.select(packet)?,
+            None => Selected::Unchanged,
+        };
+        let packet = match &replacement {
+            Selected::Unchanged => packet.as_slice(),
+            Selected::Rewritten(rewritten) => rewritten,
+        };
+        Some(if is_m2ts {
+            [self.timestamp_prefix.as_slice(), packet].concat()
+        } else {
+            [packet, trailer].concat()
+        })
+    }
+
+    // the PCR this packet times the stream with
+    fn pcr(&mut self, packet: &[u8; TS_PACKET_LEN]) -> Option<PcrSample> {
+        let sample = packet_pcr(packet)?;
+        let pid = packet_pid(packet);
+        let timed_by_program = self
+            .program
+            .as_ref()
+            .filter(|_| self.pcr_pid.is_none())
+            .map(|program| program.tables.is_active_pcr_pid(pid));
+        timed_by_program
+            .unwrap_or_else(|| *self.pcr_pid.get_or_insert(pid) == pid)
+            .then_some(sample)
+    }
+
     fn keep_prefix(&mut self, bytes: &[u8]) {
         for &byte in &bytes[bytes.len().saturating_sub(M2TS_TIMESTAMP_PREFIX_LEN)..] {
             self.timestamp_prefix.rotate_left(1);
@@ -79,19 +115,63 @@ impl TsPacketReader for PacketCollector {
             &mut self.timestamp_follows,
             stride_bytes.len() == M2TS_PACKET_STRIDE,
         ) || self.timestamp_follows;
-        let bytes = if is_m2ts {
-            [self.timestamp_prefix.as_slice(), packet].concat()
-        } else {
-            stride_bytes.to_vec()
-        };
+        let bytes = self.output_bytes(stride_bytes, is_m2ts).unwrap_or_default();
         self.keep_prefix(trailer);
-        let pid = packet_pid(packet);
-        let pcr = packet_pcr(packet).filter(|_| *self.pcr_pid.get_or_insert(pid) == pid);
+        let pcr = self.pcr(packet);
         self.packets.push(TsPacket {
             bytes,
+            input_len: stride_bytes.len(),
             random_access: is_random_access_point(packet),
             pcr,
         });
+    }
+}
+
+#[derive(Debug)]
+enum Selected {
+    Unchanged,
+    Rewritten(Vec<u8>),
+}
+
+// one program's packets, with a PAT that lists no other program
+#[derive(Debug)]
+struct ProgramFilter {
+    tables: TsDemuxer,
+    pat_continuity_counter: u8,
+    pat_sent: bool,
+}
+
+impl ProgramFilter {
+    fn new(program_number: u16) -> Self {
+        let mut tables = TsDemuxer::pcr_reader();
+        tables.set_program_number(Some(program_number));
+        Self {
+            tables,
+            pat_continuity_counter: 0,
+            pat_sent: false,
+        }
+    }
+
+    fn select(&mut self, packet: &[u8; TS_PACKET_LEN]) -> Option<Selected> {
+        self.tables.push_packet(packet);
+        let pid = packet_pid(packet);
+        if pid != PID_PAT {
+            return self
+                .tables
+                .active_program_carries(pid)
+                .then_some(Selected::Unchanged);
+        }
+        // a PAT over several packets becomes one packet
+        if self.pat_sent && !starts_unit(packet) {
+            return None;
+        }
+        let pat = self
+            .tables
+            .single_program_pat(self.pat_continuity_counter)?;
+        self.pat_continuity_counter =
+            (self.pat_continuity_counter + 1) % CONTINUITY_COUNTER_MODULUS;
+        self.pat_sent = true;
+        Some(Selected::Rewritten(pat))
     }
 }
 
@@ -109,7 +189,7 @@ struct PcrPacer {
 
 impl PcrPacer {
     fn hold(&mut self, packet: TsPacket) {
-        self.held_bytes += packet.bytes.len();
+        self.held_bytes += packet.input_len;
         self.held.push(packet);
     }
 
@@ -124,7 +204,7 @@ impl PcrPacer {
             .drain(..)
             .map(|packet| {
                 let offset_ns = (span_ns * position / total.max(1)) as u64;
-                position += packet.bytes.len() as u128;
+                position += packet.input_len as u128;
                 (packet, start_ns + offset_ns)
             })
             .collect();
@@ -265,6 +345,15 @@ impl TsParse {
         segment.start + running_ns.saturating_sub(segment.base)
     }
 
+    fn parse(&mut self, bytes: &[u8], timing: FrameTiming) {
+        self.input_timing = timing;
+        self.splitter.push(bytes, &mut self.collector);
+        self.take_packets();
+        if self.alignment == 0 {
+            self.finish_group();
+        }
+    }
+
     fn take_packets(&mut self) {
         for packet in core::mem::take(&mut self.collector.packets) {
             if !self.set_timestamps {
@@ -294,6 +383,9 @@ impl TsParse {
     }
 
     fn group_packet(&mut self, packet: TsPacket, timing: FrameTiming) {
+        if packet.bytes.is_empty() {
+            return;
+        }
         if self.split_on_rai && packet.random_access {
             self.finish_group();
         }
@@ -359,6 +451,7 @@ impl TsParse {
         self.splitter.clear();
         self.collector = PacketCollector {
             pcr_pid: self.pcr_pid,
+            program: self.collector.program.take(),
             ..PacketCollector::default()
         };
         self.pacer = PcrPacer::default();
@@ -520,12 +613,7 @@ impl AsyncElement for TsParse {
                     let bytes = frame
                         .domain
                         .require_system_slice(short_type_name::<Self>())?;
-                    self.input_timing = frame.timing;
-                    self.splitter.push(bytes, &mut self.collector);
-                    self.take_packets();
-                    if self.alignment == 0 {
-                        self.finish_group();
-                    }
+                    self.parse(bytes, frame.timing);
                     self.push_ready(out).await
                 }
                 PipelinePacket::Eos => {
@@ -568,5 +656,154 @@ impl PadTemplates for TsParse {
             PadTemplate::sink(CapsSet::one(ts_caps())),
             PadTemplate::source(CapsSet::one(ts_caps())),
         ])
+    }
+}
+
+const WHOLE_STREAM_PAD: &str = "src";
+const PROGRAM_PAD_PREFIX: &str = "program_";
+
+/// `tsparse` with one output per linked pad: `src` for the whole stream and
+/// `program_%u` for one program of it.
+#[derive(Debug)]
+pub struct TsParseN {
+    ports: Vec<TsParse>,
+}
+
+impl TsParseN {
+    pub fn new(ports: usize) -> Self {
+        Self {
+            ports: (0..ports).map(|_| TsParse::new()).collect(),
+        }
+    }
+}
+
+struct PortSink<'a> {
+    port: usize,
+    out: &'a mut dyn MultiOutputSink,
+}
+
+impl OutputSink for PortSink<'_> {
+    fn begin_push(&mut self) {
+        self.out.begin_push_to(self.port);
+    }
+
+    fn poll_push(
+        &mut self,
+        cx: &mut core::task::Context<'_>,
+        packet: &mut Option<PipelinePacket>,
+    ) -> core::task::Poll<Result<PushOutcome, G2gError>> {
+        self.out.poll_push_to(cx, self.port, packet)
+    }
+}
+
+impl MultiOutputElement for TsParseN {
+    type ProcessFuture<'a>
+        = Pin<Box<dyn Future<Output = Result<(), G2gError>> + 'a>>
+    where
+        Self: 'a;
+
+    fn metadata(&self) -> ElementMetadata {
+        AsyncElement::metadata(&TsParse::new())
+    }
+
+    fn input_domains(&self) -> DomainSet {
+        DomainSet::only(MemoryDomainKind::System)
+    }
+
+    fn intercept_caps(&self, upstream_caps: &Caps) -> Result<Caps, G2gError> {
+        AsyncElement::intercept_caps(&TsParse::new(), upstream_caps)
+    }
+
+    fn caps_constraint_as_input(&self) -> CapsConstraint<'_> {
+        CapsConstraint::Accepts(CapsSet::one(ts_caps()))
+    }
+
+    fn port_output_caps(&self, port: usize) -> Option<Caps> {
+        (port < self.ports.len()).then(ts_caps)
+    }
+
+    fn name_output_ports(&mut self, pad_names: &[&str]) -> Result<(), usize> {
+        for (index, (port, name)) in self.ports.iter_mut().zip(pad_names).enumerate() {
+            port.collector.program = match *name {
+                "" | WHOLE_STREAM_PAD => None,
+                _ => {
+                    let number = name
+                        .strip_prefix(PROGRAM_PAD_PREFIX)
+                        .and_then(|number| number.parse().ok())
+                        .ok_or(index)?;
+                    Some(ProgramFilter::new(number))
+                }
+            };
+        }
+        Ok(())
+    }
+
+    fn configure_pipeline(&mut self, _absolute_caps: &Caps) -> Result<ConfigureOutcome, G2gError> {
+        Ok(ConfigureOutcome::Accepted)
+    }
+
+    fn set_clock_sync(&mut self, sync: ClockSync) {
+        for port in &mut self.ports {
+            port.set_clock_sync(sync.clone());
+        }
+    }
+
+    fn latency(&self) -> LatencyReport {
+        self.ports
+            .first()
+            .map_or(LatencyReport::ZERO, AsyncElement::latency)
+    }
+
+    fn properties(&self) -> &'static [PropertySpec] {
+        TS_PARSE_PROPS
+    }
+
+    fn set_property(&mut self, name: &str, value: PropValue) -> Result<(), PropError> {
+        self.ports
+            .iter_mut()
+            .try_for_each(|port| port.set_property(name, value.clone()))
+    }
+
+    fn get_property(&self, name: &str) -> Option<PropValue> {
+        self.ports.first()?.get_property(name)
+    }
+
+    fn process<'a>(
+        &'a mut self,
+        packet: PipelinePacket,
+        out: &'a mut dyn MultiOutputSink,
+    ) -> Self::ProcessFuture<'a> {
+        Box::pin(async move {
+            for (port, parser) in self.ports.iter_mut().enumerate() {
+                let mut sink = PortSink {
+                    port,
+                    out: &mut *out,
+                };
+                let packet = match &packet {
+                    PipelinePacket::DataFrame(frame) => {
+                        let bytes = frame
+                            .domain
+                            .require_system_slice(short_type_name::<Self>())?;
+                        parser.parse(bytes, frame.timing);
+                        parser.push_ready(&mut sink).await?;
+                        continue;
+                    }
+                    PipelinePacket::CapsChanged(caps) => PipelinePacket::CapsChanged(caps.clone()),
+                    PipelinePacket::Segment(segment) => PipelinePacket::Segment(*segment),
+                    PipelinePacket::Flush => PipelinePacket::Flush,
+                    PipelinePacket::Eos => PipelinePacket::Eos,
+                    &PipelinePacket::Gap {
+                        pts_ns,
+                        duration_ns,
+                    } => PipelinePacket::Gap {
+                        pts_ns,
+                        duration_ns,
+                    },
+                    _ => continue,
+                };
+                parser.process(packet, &mut sink).await?;
+            }
+            Ok(())
+        })
     }
 }

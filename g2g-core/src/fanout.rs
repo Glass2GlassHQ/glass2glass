@@ -814,6 +814,8 @@ pub trait MultiOutputElement: ElementBound {
     // the run's bus, which `OnePortElement` hands on from `AsyncElement::set_bus`
     fn set_bus(&mut self, _bus: crate::bus::BusHandle) {}
 
+    fn set_clock_sync(&mut self, _sync: crate::clock::ClockSync) {}
+
     /// Runtime properties this demux exposes, mirroring
     /// [`AsyncElement::properties`]. Default:
     /// none. A demux overrides this (with `set_property` / `get_property`) to be

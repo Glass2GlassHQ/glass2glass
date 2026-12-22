@@ -355,6 +355,12 @@ it arrives. A PCR that goes back, is flagged as a discontinuity or lands more th
 the packets behind the last PCR, which gst's `tsparse` all gives that PCR's time.
 At most 16 MiB is held, so a stream without a PCR still passes.
 
+`tsparse name=p` has one output per linked pad: `p.src` for the whole stream and
+`p.program_%u` for one program. A program pad sends the packets of the program's
+PMT, PCR and elementary PIDs, and its PAT lists that program alone, where gst's
+passes the PAT on unchanged. It sends no SDT or EIT, since those describe every
+program. `set-timestamps` times each program pad from its program's PCR PID.
+
 The times run at the sender's clock rate with no correction towards the local
 clock, gst's `skew-corrections`. A live pipeline that runs for hours puts
 `mpegtslivesrc` in front, which makes the sender's clock the pipeline's.

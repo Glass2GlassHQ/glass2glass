@@ -1514,6 +1514,12 @@ pub fn default_registry() -> Registry {
         "tsparse",
         || Box::new(crate::tsparse::TsParse::new()),
     ));
+    reg.register_demux(
+        g2g_core::runtime::DemuxFactory::new("tsparse", |outputs| {
+            Box::new(crate::tsparse::TsParseN::new(outputs))
+        })
+        .routing_one_named_pad(),
+    );
     reg.register_launch(LaunchFactory::of::<crate::mpegtslivesrc::MpegTsLiveSrc>(
         "mpegtslivesrc",
         || Box::new(crate::mpegtslivesrc::MpegTsLiveSrc::new()),

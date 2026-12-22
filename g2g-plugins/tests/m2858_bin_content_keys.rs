@@ -15,6 +15,8 @@
 mod dash_fixture;
 #[path = "common/drm_fixture.rs"]
 mod drm_fixture;
+#[path = "common/encrypted_av_file.rs"]
+mod encrypted_av_file;
 #[path = "common/hls_mux_fixture.rs"]
 mod hls_mux_fixture;
 #[path = "common/http_routes.rs"]
@@ -28,7 +30,8 @@ use g2g_core::runtime::{parse_launch, ParseError};
 
 use dash_fixture::{concat, work_dir};
 use drm_fixture::{cmaf_track, KEY, KID};
-use launch::{av_file, fixture, launch, registry, try_launch, try_launch_sinks, GPAC_FILES};
+use encrypted_av_file::{av_file, GPAC_FILES};
+use launch::{fixture, launch, registry, try_launch, try_launch_sinks};
 
 const SCHEMES: [&str; 2] = ["cenc", "cbcs"];
 

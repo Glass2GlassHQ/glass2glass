@@ -413,6 +413,8 @@ pub trait DynMultiOutputElement: ElementBound {
     /// Dyn-safe mirror of [`MultiOutputElement::set_bus`].
     fn set_bus(&mut self, _bus: BusHandle) {}
 
+    fn set_clock_sync(&mut self, _sync: crate::clock::ClockSync) {}
+
     /// Consume this element into its graph-runner demux arm, the
     /// fan-out analog of
     /// [`DynAsyncElement::drive_transform_arm`](crate::element::DynAsyncElement::drive_transform_arm).
@@ -518,6 +520,10 @@ impl<T: MultiOutputElement> DynMultiOutputElement for T {
 
     fn set_bus(&mut self, bus: BusHandle) {
         MultiOutputElement::set_bus(self, bus)
+    }
+
+    fn set_clock_sync(&mut self, sync: crate::clock::ClockSync) {
+        MultiOutputElement::set_clock_sync(self, sync)
     }
 
     fn drive_demux_arm<'s>(self: Box<Self>, io: DemuxArmIo) -> BoxFuture<'s, Result<u64, G2gError>>
@@ -645,6 +651,10 @@ impl MultiOutputElement for DemuxRef<'_> {
         self.0.set_bus(bus)
     }
 
+    fn set_clock_sync(&mut self, sync: crate::clock::ClockSync) {
+        self.0.set_clock_sync(sync)
+    }
+
     fn latency(&self) -> LatencyReport {
         self.0.latency()
     }
@@ -744,6 +754,10 @@ impl<'b> DynMultiOutputElement for &'b mut (dyn DynMultiOutputElement + 'b) {
 
     fn set_bus(&mut self, bus: BusHandle) {
         (**self).set_bus(bus)
+    }
+
+    fn set_clock_sync(&mut self, sync: crate::clock::ClockSync) {
+        (**self).set_clock_sync(sync)
     }
 
     fn drive_demux_arm<'s>(self: Box<Self>, io: DemuxArmIo) -> BoxFuture<'s, Result<u64, G2gError>>
@@ -2242,6 +2256,7 @@ async fn prepare_graph<'a>(
                 session.set_clock_sync(source_clock_sync.clone())
             }
             (Some(GraphNodeRef::Element(elem)), Some(sync)) => elem.set_clock_sync(sync.clone()),
+            (Some(GraphNodeRef::Demux(demux)), Some(sync)) => demux.set_clock_sync(sync.clone()),
             _ => {}
         }
     }
