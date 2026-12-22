@@ -7,8 +7,8 @@
 #[path = "common/annexb.rs"]
 mod annexb;
 mod decode_ref;
-#[path = "common/h264_hardware_decode.rs"]
-mod h264_hardware_decode;
+#[path = "common/hardware_decode.rs"]
+mod hardware_decode;
 #[path = "common/v4l2_encode.rs"]
 mod v4l2_encode;
 
@@ -16,7 +16,7 @@ use g2g_core::element::AsyncElement;
 use g2g_core::property::PropValue;
 use g2g_plugins::v4l2h264dec::V4l2H264Decoder;
 use g2g_plugins::v4l2h264enc::V4l2SlH264Enc;
-use h264_hardware_decode::system_frames_of;
+use hardware_decode::system_frames_of;
 use v4l2_encode::{encode, nv12_frame, HEIGHT, WIDTH};
 
 const FRAME_COUNT: u64 = 12;
@@ -53,7 +53,12 @@ fn the_hardware_decoder_reads_back_what_it_encodes() {
 
     // one buffer holds more pictures than the decoder has picture buffers
     let stream = access_units.concat();
-    let decoded = system_frames_of::<V4l2H264Decoder>("encoded gradient", &stream, (WIDTH, HEIGHT));
+    let decoded = system_frames_of::<V4l2H264Decoder>(
+        "encoded gradient",
+        &stream,
+        (WIDTH, HEIGHT),
+        hardware_decode::EIGHT_BIT,
+    );
     assert_eq!(decoded.len(), frames.len());
     let luma_length = (WIDTH * HEIGHT) as usize;
     for (index, (source, picture)) in frames.iter().zip(&decoded).enumerate() {

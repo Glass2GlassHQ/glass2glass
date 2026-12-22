@@ -12,49 +12,57 @@ use g2g_core::{
     G2gError, OutputSink, PipelinePacket, PixelAspect, PushOutcome, Rate, RawVideoFormat,
     Reconfigure, VideoCodec,
 };
-use g2g_plugins::h264hardwaredec::{H264HardwareDec, H264HardwareDecoder};
+use g2g_plugins::hardwaredec::{HardwareCodec, HardwareDec, HardwareDecoder, H264};
 
 pub(crate) struct Fixture {
     pub(crate) name: &'static str,
     pub(crate) stream: &'static [u8],
     pub(crate) picture: (u32, u32),
+    pub(crate) bit_depth: u8,
 }
 
 pub(crate) const BFRAMES: Fixture = Fixture {
     name: "h264_640x480_bframes.h264",
     stream: include_bytes!("../fixtures/h264_640x480_bframes.h264"),
     picture: (640, 480),
+    bit_depth: EIGHT_BIT,
 };
 // decodes into a texture taller than the picture
 pub(crate) const BOTTOM_PADDED: Fixture = Fixture {
     name: "h264_320x180.h264",
     stream: include_bytes!("../fixtures/h264_320x180.h264"),
     picture: (320, 180),
+    bit_depth: EIGHT_BIT,
 };
 // crops six columns from the left and four rows from the top
 pub(crate) const CROPPED_TOP_LEFT: Fixture = Fixture {
     name: "h264_304x180_crop.h264",
     stream: include_bytes!("../fixtures/h264_304x180_crop.h264"),
     picture: (304, 180),
+    bit_depth: EIGHT_BIT,
 };
 pub(crate) const HIGH10: Fixture = Fixture {
     name: "h264_high10_320x240.h264",
     stream: include_bytes!("../fixtures/h264_high10_320x240.h264"),
     picture: (320, 240),
+    bit_depth: TEN_BIT,
 };
 // IDR P P P P, IDR P P P P
 pub(crate) const TWO_GOPS: Fixture = Fixture {
     name: "h264_640x480.h264",
     stream: include_bytes!("../fixtures/h264_640x480.h264"),
     picture: (640, 480),
+    bit_depth: EIGHT_BIT,
 };
 // the second GOP opens on a non-IDR I picture with a recovery point SEI, then one leading B picture
 pub(crate) const OPEN_GOP: Fixture = Fixture {
     name: "h264_320x240_opengop.h264",
     stream: include_bytes!("../fixtures/h264_320x240_opengop.h264"),
     picture: (320, 240),
+    bit_depth: EIGHT_BIT,
 };
 pub(crate) const EIGHT_BIT: u8 = 8;
+pub(crate) const TEN_BIT: u8 = 10;
 
 #[derive(Default)]
 pub(crate) struct Collect {
@@ -84,6 +92,19 @@ impl Collect {
             .collect()
     }
 
+    pub(crate) fn into_system_bytes(self) -> Vec<Vec<u8>> {
+        self.into_frames()
+            .iter()
+            .map(|frame| {
+                frame
+                    .domain
+                    .as_system_slice()
+                    .expect("system frame")
+                    .to_vec()
+            })
+            .collect()
+    }
+
     pub(crate) fn caps_changes(&self) -> Vec<&Caps> {
         self.packets
             .iter()
@@ -95,9 +116,13 @@ impl Collect {
     }
 }
 
-pub(crate) fn h264_caps((width, height): (u32, u32)) -> Caps {
+pub(crate) fn h264_caps(picture: (u32, u32)) -> Caps {
+    compressed_caps(VideoCodec::H264, picture)
+}
+
+pub(crate) fn compressed_caps(codec: VideoCodec, (width, height): (u32, u32)) -> Caps {
     Caps::CompressedVideo {
-        codec: VideoCodec::H264,
+        codec,
         width: Dim::Fixed(width),
         height: Dim::Fixed(height),
         framerate: Rate::Any,
@@ -111,20 +136,20 @@ pub(crate) fn system_frame(bytes: &[u8]) -> Frame {
     Frame::from_system_bytes(bytes.to_vec(), FrameTiming::default(), 0)
 }
 
-pub(crate) fn decode<B: H264HardwareDecoder>(
+pub(crate) fn decode<B: HardwareDecoder>(
     fixture: &Fixture,
     domain: MemoryDomainKind,
-) -> (H264HardwareDec<B>, Collect, Result<(), G2gError>) {
+) -> (HardwareDec<B>, Collect, Result<(), G2gError>) {
     decode_stream::<B>(fixture.stream, fixture.picture, domain)
 }
 
 // the whole stream as one buffer, so every picture shares one timestamp
-pub(crate) fn decode_stream<B: H264HardwareDecoder>(
+pub(crate) fn decode_stream<B: HardwareDecoder>(
     stream: &[u8],
     picture: (u32, u32),
     domain: MemoryDomainKind,
-) -> (H264HardwareDec<B>, Collect, Result<(), G2gError>) {
-    let mut decoder = H264HardwareDec::<B>::new();
+) -> (HardwareDec<B>, Collect, Result<(), G2gError>) {
+    let mut decoder = HardwareDec::<B>::new();
     decoder.configure_allocation(&AllocationParams {
         size_bytes: 0,
         min_buffers: 1,
@@ -134,7 +159,7 @@ pub(crate) fn decode_stream<B: H264HardwareDecoder>(
         ..Default::default()
     });
     decoder
-        .configure_pipeline(&h264_caps(picture))
+        .configure_pipeline(&compressed_caps(B::Codec::CODEC, picture))
         .expect("configure opens the decode device");
     let mut collect = Collect::default();
     let decoded = block_on(decoder.process(
@@ -148,60 +173,120 @@ pub(crate) fn decode_stream<B: H264HardwareDecoder>(
     (decoder, collect, decoded)
 }
 
-pub(crate) fn system_frames<B: H264HardwareDecoder>(fixture: &Fixture) -> Vec<Vec<u8>> {
-    system_frames_of::<B>(fixture.name, fixture.stream, fixture.picture)
+pub(crate) fn system_frames<B: HardwareDecoder>(fixture: &Fixture) -> Vec<Vec<u8>> {
+    system_frames_of::<B>(
+        fixture.name,
+        fixture.stream,
+        fixture.picture,
+        fixture.bit_depth,
+    )
 }
 
-pub(crate) fn system_frames_of<B: H264HardwareDecoder>(
+pub(crate) fn system_frames_of<B: HardwareDecoder>(
     name: &str,
     stream: &[u8],
     picture: (u32, u32),
+    bit_depth: u8,
 ) -> Vec<Vec<u8>> {
     let (_, collect, decoded) = decode_stream::<B>(stream, picture, MemoryDomainKind::System);
     decoded.expect("decode stream");
     let (width, height) = picture;
+    let expected_format = if bit_depth > EIGHT_BIT {
+        RawVideoFormat::P010
+    } else {
+        RawVideoFormat::Nv12
+    };
     let caps = collect.caps_changes();
     assert!(
         matches!(
             caps.as_slice(),
             [Caps::RawVideo {
-                format: RawVideoFormat::Nv12,
+                format,
                 width: Dim::Fixed(caps_width),
                 height: Dim::Fixed(caps_height),
                 ..
-            }] if (*caps_width, *caps_height) == (width, height)
+            }] if (*format, *caps_width, *caps_height) == (expected_format, width, height)
         ),
-        "{name}: one NV12 caps event at the visible size, got {caps:?}"
+        "{name}: one {expected_format:?} caps event at the visible size, got {caps:?}"
     );
-    collect
-        .into_frames()
-        .iter()
-        .map(|frame| {
-            frame
-                .domain
-                .as_system_slice()
-                .expect("system frame")
-                .to_vec()
-        })
-        .collect()
+    collect.into_system_bytes()
 }
 
-pub(crate) fn system_output_is_bit_exact_in_display_order<B: H264HardwareDecoder>() {
+#[cfg(target_os = "windows")]
+pub(crate) fn decoded_texture(frame: &Frame) -> &g2g_plugins::gpu::WgpuNv12Texture {
+    let g2g_core::MemoryDomain::WgpuTexture(owned) = &frame.domain else {
+        panic!("expected a WgpuTexture frame, got {:?}", frame.domain);
+    };
+    owned
+        .keep_alive()
+        .as_any()
+        .downcast_ref()
+        .expect("the keep-alive is a WgpuNv12Texture")
+}
+
+// tight NV12 or P010 of the picture at the texture's top left
+#[cfg(target_os = "windows")]
+pub(crate) fn read_texture(
+    decoded: &g2g_plugins::gpu::WgpuNv12Texture,
+    (width, height): (u32, u32),
+) -> Vec<u8> {
+    use g2g_plugins::gpu::{read_texture_plane, whole_texture};
+    let bytes_per_sample = if decoded.texture().format() == wgpu::TextureFormat::P010 {
+        2
+    } else {
+        1
+    };
+    let read = |aspect, region, bytes_per_texel| {
+        read_texture_plane(
+            decoded.device(),
+            decoded.queue(),
+            decoded.texture(),
+            aspect,
+            region,
+            bytes_per_texel,
+        )
+        .expect("read plane")
+    };
+    let mut bytes = read(
+        wgpu::TextureAspect::Plane0,
+        whole_texture(width, height),
+        bytes_per_sample,
+    );
+    bytes.extend(read(
+        wgpu::TextureAspect::Plane1,
+        whole_texture(width.div_ceil(2), height.div_ceil(2)),
+        2 * bytes_per_sample,
+    ));
+    bytes
+}
+
+pub(crate) fn system_output_is_bit_exact_in_display_order<B: HardwareDecoder<Codec = H264>>() {
     for fixture in [BFRAMES, BOTTOM_PADDED, CROPPED_TOP_LEFT] {
-        let frames: Vec<Vec<u8>> = system_frames::<B>(&fixture)
-            .iter()
-            .map(|nv12| crate::decode_ref::two_plane_to_planar(nv12, EIGHT_BIT, fixture.picture))
-            .collect();
-        crate::decode_ref::assert_frames_match_reference(
-            &frames,
-            RawVideoFormat::I420,
-            fixture.picture,
-            fixture.name,
-        );
+        assert_system_output_matches_reference::<B>(&fixture);
     }
 }
 
-pub(crate) fn latency_counts_the_pictures_the_reorder_holds<B: H264HardwareDecoder>() {
+pub(crate) fn assert_system_output_matches_reference<B: HardwareDecoder>(fixture: &Fixture) {
+    let frames: Vec<Vec<u8>> = system_frames::<B>(fixture)
+        .iter()
+        .map(|frame| {
+            crate::decode_ref::two_plane_to_planar(frame, fixture.bit_depth, fixture.picture)
+        })
+        .collect();
+    let planar = if fixture.bit_depth > EIGHT_BIT {
+        RawVideoFormat::I420p10
+    } else {
+        RawVideoFormat::I420
+    };
+    crate::decode_ref::assert_frames_match_reference(
+        &frames,
+        planar,
+        fixture.picture,
+        fixture.name,
+    );
+}
+
+pub(crate) fn latency_counts_the_pictures_the_reorder_holds<B: HardwareDecoder<Codec = H264>>() {
     let (decoder, _, decoded) = decode::<B>(&BFRAMES, MemoryDomainKind::System);
     decoded.expect("decode stream");
     let latency = decoder.latency();
@@ -213,7 +298,7 @@ pub(crate) fn latency_counts_the_pictures_the_reorder_holds<B: H264HardwareDecod
     );
 }
 
-pub(crate) fn a_flush_resumes_bit_exact_from_the_next_keyframe<B: H264HardwareDecoder>() {
+pub(crate) fn a_flush_resumes_bit_exact_from_the_next_keyframe<B: HardwareDecoder<Codec = H264>>() {
     let (mut decoder, mut collect, decoded) = decode::<B>(&BFRAMES, MemoryDomainKind::System);
     decoded.expect("decode stream");
     block_on(decoder.process(
@@ -245,7 +330,7 @@ pub(crate) fn a_flush_resumes_bit_exact_from_the_next_keyframe<B: H264HardwareDe
     );
 }
 
-pub(crate) fn high_bit_depth_stream_is_refused<B: H264HardwareDecoder>() {
+pub(crate) fn high_bit_depth_stream_is_refused<B: HardwareDecoder<Codec = H264>>() {
     let (_, collect, decoded) = decode::<B>(&HIGH10, MemoryDomainKind::System);
     assert_eq!(decoded, Err(G2gError::CapsMismatch));
     assert!(collect.into_frames().is_empty());
@@ -259,8 +344,8 @@ struct AccessUnitDecode {
 
 const ACCESS_UNIT_PERIOD_NS: u64 = 33_000_000;
 
-fn system_decoder<B: H264HardwareDecoder>(fixture: &Fixture) -> H264HardwareDec<B> {
-    let mut decoder = H264HardwareDec::<B>::new();
+fn system_decoder<B: HardwareDecoder>(fixture: &Fixture) -> HardwareDec<B> {
+    let mut decoder = HardwareDec::<B>::new();
     decoder.configure_allocation(&AllocationParams {
         size_bytes: 0,
         min_buffers: 1,
@@ -270,12 +355,12 @@ fn system_decoder<B: H264HardwareDecoder>(fixture: &Fixture) -> H264HardwareDec<
         ..Default::default()
     });
     decoder
-        .configure_pipeline(&h264_caps(fixture.picture))
+        .configure_pipeline(&compressed_caps(B::Codec::CODEC, fixture.picture))
         .expect("configure opens the decode device");
     decoder
 }
 
-fn decode_access_units<B: H264HardwareDecoder>(
+fn decode_access_units<B: HardwareDecoder>(
     fixture: &Fixture,
     access_units: Vec<Vec<u8>>,
 ) -> AccessUnitDecode {
@@ -311,7 +396,7 @@ fn decode_access_units<B: H264HardwareDecoder>(
 }
 
 pub(crate) fn a_damaged_access_unit_drops_pictures_to_the_next_keyframe_and_asks_for_one<
-    B: H264HardwareDecoder,
+    B: HardwareDecoder<Codec = H264>,
 >() {
     const DAMAGED_ACCESS_UNIT: usize = 2;
     const SECOND_KEYFRAME: usize = 5;
@@ -342,7 +427,9 @@ pub(crate) fn a_damaged_access_unit_drops_pictures_to_the_next_keyframe_and_asks
     assert_eq!(damaged.keyframe_requests, [DAMAGED_ACCESS_UNIT]);
 }
 
-pub(crate) fn a_flush_resumes_bit_exact_from_a_recovery_point_i_picture<B: H264HardwareDecoder>() {
+pub(crate) fn a_flush_resumes_bit_exact_from_a_recovery_point_i_picture<
+    B: HardwareDecoder<Codec = H264>,
+>() {
     const RECOVERY_POINT_ACCESS_UNIT: usize = 9;
     const LEADING_PICTURE_ACCESS_UNIT: usize = 10;
     // the leading B picture shows before the I picture
@@ -393,7 +480,7 @@ pub(crate) fn a_flush_resumes_bit_exact_from_a_recovery_point_i_picture<B: H264H
 }
 
 // mp4s with no composition offsets stamp each access unit in decode order
-pub(crate) fn decode_order_timestamps_leave_in_rising_order<B: H264HardwareDecoder>() {
+pub(crate) fn decode_order_timestamps_leave_in_rising_order<B: HardwareDecoder<Codec = H264>>() {
     let access_units = crate::annexb::access_units(BFRAMES.stream);
     let count = access_units.len() as u64;
     let decoded = decode_access_units::<B>(&BFRAMES, access_units);

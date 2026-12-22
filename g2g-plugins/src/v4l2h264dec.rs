@@ -22,10 +22,11 @@ use crate::annexb::START_CODE_PREFIX;
 use crate::displayorder::PictureMeta;
 use crate::h264dpb::{
     chroma_rectangle, h264_dpb_slots, h264_frame_num_wrap, h264_max_frame_num,
-    h264_visible_picture, H264DecodeSession, H264Picture, H264PictureSlots,
+    h264_visible_picture, H264DecodeSession, H264Picture, H264PictureSlots, H264SessionShape,
+    SESSION_SHAPE_CHANGED,
 };
-use crate::h264hardwaredec::{H264HardwareDec, H264HardwareDecoder};
 use crate::h264parse::{H264Pps, H264Sps, MALFORMED_SLICE_HEADER};
+use crate::hardwaredec::{HardwareDec, HardwareDecoder, H264};
 use crate::streamrefused::StreamRefused;
 use crate::v4l2ioctl::{export_buffer, v4l2_ioctl, zeroed_arg};
 use crate::v4l2stateless::{
@@ -389,6 +390,7 @@ pub struct CapturePicture {
 
 #[derive(Debug)]
 struct V4l2Session {
+    shape: H264SessionShape,
     h264: H264DecodeSession,
     request: MediaRequest,
     bitstream: Mapping,
@@ -550,6 +552,7 @@ impl V4l2Session {
         let request = MediaRequest::alloc(media)?;
 
         Ok(Self {
+            shape: sps.session_shape(),
             h264: H264DecodeSession::new(sps),
             request,
             bitstream,
@@ -781,7 +784,8 @@ fn decode_refused(error: V4l2DecodeError) -> G2gError {
     G2gError::CapsMismatch
 }
 
-impl H264HardwareDecoder for V4l2H264Decoder {
+impl HardwareDecoder for V4l2H264Decoder {
+    type Codec = H264;
     type Picture = CapturePicture;
     type Error = V4l2DecodeError;
     const LOG_CATEGORY: &'static str = "V4l2SlH264Dec";
@@ -797,7 +801,7 @@ impl H264HardwareDecoder for V4l2H264Decoder {
         )
     }
 
-    fn decodes_h264() -> bool {
+    fn is_supported() -> bool {
         static DECODES_H264: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *DECODES_H264.get_or_init(|| find_v4l2_h264_decoder().is_ok())
     }
@@ -806,14 +810,20 @@ impl H264HardwareDecoder for V4l2H264Decoder {
         Self::open_nodes(&find_v4l2_h264_decoder()?)
     }
 
+    fn needs_new_session(&self, sps: &H264Sps) -> Result<bool, V4l2DecodeError> {
+        match self.session.as_ref() {
+            None => Ok(true),
+            Some(session) if session.shape == sps.session_shape() => Ok(false),
+            // TODO: set the format and buffers again for a new picture size
+            Some(_) => Err(SESSION_SHAPE_CHANGED.into()),
+        }
+    }
+
     fn start_session(
         &mut self,
         sps: &H264Sps,
         reorder_depth: usize,
     ) -> Result<(), V4l2DecodeError> {
-        if self.session.is_some() {
-            return Ok(());
-        }
         self.session = Some(V4l2Session::start(
             &self.video,
             &self.media,
@@ -821,10 +831,6 @@ impl H264HardwareDecoder for V4l2H264Decoder {
             reorder_depth,
         )?);
         Ok(())
-    }
-
-    fn has_session(&self) -> bool {
-        self.session.is_some()
     }
 
     fn poll_free_picture(&self, cx: &mut Context<'_>) -> Poll<()> {
@@ -838,31 +844,20 @@ impl H264HardwareDecoder for V4l2H264Decoder {
         Poll::Pending
     }
 
-    fn split_pictures<'s>(
-        &mut self,
-        access_unit: &'s [u8],
-    ) -> Result<Vec<H264Picture<'s>>, V4l2DecodeError> {
-        let session = self
-            .session
-            .as_mut()
-            .expect("H264HardwareDec decodes only once a session has started");
-        Ok(session.h264.split_pictures(access_unit)?)
-    }
-
     fn decode_picture(
         &mut self,
         picture: &H264Picture<'_>,
-    ) -> Result<(PictureMeta, CapturePicture), V4l2DecodeError> {
+    ) -> Result<Option<(PictureMeta, CapturePicture)>, V4l2DecodeError> {
         let video = &self.video;
         let session = self
             .session
             .as_mut()
-            .expect("H264HardwareDec decodes only once a session has started");
+            .expect("HardwareDec decodes only once a session has started");
         let decoded = session.decode_picture(video, picture);
         if decoded.is_err() {
             self.restart_queues()?;
         }
-        decoded
+        decoded.map(Some)
     }
 
     fn reset(&mut self) {
@@ -872,11 +867,11 @@ impl H264HardwareDecoder for V4l2H264Decoder {
         }
     }
 
-    fn picture_extent(&self) -> (u32, u32) {
+    fn picture_extent(&self, _picture: &CapturePicture) -> (u32, u32) {
         let visible = self
             .session
             .as_ref()
-            .expect("H264HardwareDec emits pictures only once a session has started")
+            .expect("HardwareDec emits pictures only once a session has started")
             .visible;
         (visible.width, visible.height)
     }
@@ -892,13 +887,13 @@ impl H264HardwareDecoder for V4l2H264Decoder {
         let session = self
             .session
             .as_mut()
-            .expect("H264HardwareDec emits pictures only once a session has started");
+            .expect("HardwareDec emits pictures only once a session has started");
         Ok(MemoryDomain::System(session.copy_picture(picture.buffer)))
     }
 
-    fn stream_refusal(error: &V4l2DecodeError) -> Option<&'static str> {
+    fn stream_refusal(error: &V4l2DecodeError) -> Option<StreamRefused> {
         match error {
-            V4l2DecodeError::StreamRefused(reason) => Some(reason),
+            V4l2DecodeError::StreamRefused(reason) => Some(StreamRefused(reason)),
             _ => None,
         }
     }
@@ -908,7 +903,7 @@ impl H264HardwareDecoder for V4l2H264Decoder {
     }
 }
 
-pub type V4l2SlH264Dec = H264HardwareDec<V4l2H264Decoder>;
+pub type V4l2SlH264Dec = HardwareDec<V4l2H264Decoder>;
 
 #[cfg(test)]
 mod tests {

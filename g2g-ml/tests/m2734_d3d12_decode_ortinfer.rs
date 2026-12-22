@@ -8,8 +8,8 @@
 mod annexb;
 #[path = "../../g2g-plugins/tests/decode_ref/mod.rs"]
 mod decode_ref;
-#[path = "../../g2g-plugins/tests/common/h264_hardware_decode.rs"]
-mod h264_hardware_decode;
+#[path = "../../g2g-plugins/tests/common/hardware_decode.rs"]
+mod hardware_decode;
 mod onnx {
     include!("util/onnx_fixture.rs");
 }
@@ -23,7 +23,8 @@ use g2g_core::{
 use g2g_ml::ortinfer::OrtInference;
 use g2g_ml::wgpupreprocess::{WgpuBufferOwner, WgpuPreprocess};
 use g2g_plugins::d3d12videodec::{open_d3d12_decode_device, D3D12Backend, D3D12VideoError};
-use h264_hardware_decode::{decode, Collect, BOTTOM_PADDED};
+use g2g_plugins::hardwaredec::H264;
+use hardware_decode::{decode, Collect, BOTTOM_PADDED};
 
 const NVIDIA_VENDOR_ID: u32 = 0x10de;
 
@@ -74,7 +75,7 @@ fn decoded_textures_reach_tensorrt_rtx_without_leaving_the_gpu() {
     }
     let (width, height) = BOTTOM_PADDED.picture;
     let (_decoder, decoded, result) =
-        decode::<D3D12Backend>(&BOTTOM_PADDED, MemoryDomainKind::WgpuTexture);
+        decode::<D3D12Backend<H264>>(&BOTTOM_PADDED, MemoryDomainKind::WgpuTexture);
     result.expect("decode");
     let pictures = decoded.into_frames();
     assert!(!pictures.is_empty());

@@ -8,9 +8,17 @@ use core::task::{Context, Poll};
 
 use crate::decoderecovery::DecodeErrorRecovery;
 use crate::displayorder::{PictureMeta, ReorderBuffer};
-pub use crate::h264dpb::H264Picture;
-use crate::h264dpb::H264_DAMAGE_REFUSALS;
-use crate::h264parse::{h264_parameter_sets_in, sps_reorder_frames, H264Sps, MALFORMED_SPS};
+use crate::h264dpb::{
+    split_h264_pictures, H264ParameterSetTable, H264Picture, H264_DAMAGE_REFUSALS,
+    MISSING_PARAMETER_SET,
+};
+use crate::h264parse::H264Sps;
+#[cfg(all(target_os = "windows", feature = "d3d12-decode"))]
+use crate::h265dpb::{split_h265_pictures, H265_DAMAGE_REFUSALS};
+#[cfg(all(target_os = "windows", feature = "d3d12-decode"))]
+use crate::h265parametersets::{
+    H265ParameterSetTable, H265ParameterSets, H265Picture, MISSING_H265_PARAMETER_SET,
+};
 use crate::heldpictures::HeldPictures;
 use crate::inputstamp::{InputStamp, PendingInputStamps};
 use crate::streamrefused::StreamRefused;
@@ -24,49 +32,193 @@ use g2g_core::{
     PropValue, PropertySpec, Rate, RawVideoFormat, Segment, VideoCodec,
 };
 
-pub trait H264HardwareDecoder: Sized + Send + core::fmt::Debug {
+/// What a stream's parameter sets say about its decoded pictures.
+#[derive(Debug, Clone, Copy)]
+pub struct StreamProperties {
+    pub format: RawVideoFormat,
+    pub colorimetry: Colorimetry,
+    pub reorder_depth: usize,
+}
+
+/// The parts of [`HardwareDec`] that depend on the codec and not on the decode API.
+pub trait HardwareCodec: Send + 'static {
+    const CODEC: VideoCodec;
+    const OUTPUT_FORMATS: &'static [RawVideoFormat];
+    // what a lost or corrupt packet leaves behind, which the next keyframe repairs
+    const DAMAGE_REFUSALS: &'static [StreamRefused];
+    const MISSING_PARAMETER_SET: StreamRefused;
+    const PROPERTIES: &'static [PropertySpec];
+    /// The newest parameter sets of the stream, kept across decode sessions.
+    type ParameterSets: Default + Send;
+    /// The parameter sets one picture was coded with.
+    type Parameters;
+    type Picture<'s>;
+
+    fn has_parameter_sets(sets: &Self::ParameterSets) -> bool;
+    fn split_pictures<'s>(
+        sets: &mut Self::ParameterSets,
+        access_unit: &'s [u8],
+    ) -> Result<Vec<Self::Picture<'s>>, StreamRefused>;
+    fn parameters<'p>(picture: &'p Self::Picture<'_>) -> &'p Self::Parameters;
+    fn stream_properties(parameters: &Self::Parameters) -> StreamProperties;
+}
+
+#[derive(Debug)]
+pub struct H264;
+
+#[derive(Debug, Default)]
+pub struct H264StreamSets(H264ParameterSetTable);
+
+impl HardwareCodec for H264 {
+    const CODEC: VideoCodec = VideoCodec::H264;
+    const OUTPUT_FORMATS: &'static [RawVideoFormat] = &[RawVideoFormat::Nv12];
+    const DAMAGE_REFUSALS: &'static [StreamRefused] = &H264_DAMAGE_REFUSALS;
+    const MISSING_PARAMETER_SET: StreamRefused = MISSING_PARAMETER_SET;
+    const PROPERTIES: &'static [PropertySpec] = REORDERING_DEC_PROPERTIES;
+    type ParameterSets = H264StreamSets;
+    type Parameters = H264Sps;
+    type Picture<'s> = H264Picture<'s>;
+
+    fn has_parameter_sets(sets: &H264StreamSets) -> bool {
+        !sets.0.sps.is_empty() && !sets.0.pps.is_empty()
+    }
+
+    fn split_pictures<'s>(
+        sets: &mut H264StreamSets,
+        access_unit: &'s [u8],
+    ) -> Result<Vec<H264Picture<'s>>, StreamRefused> {
+        split_h264_pictures(&mut sets.0, access_unit)
+    }
+
+    fn parameters<'p>(picture: &'p H264Picture<'_>) -> &'p H264Sps {
+        &picture.sps
+    }
+
+    fn stream_properties(sps: &H264Sps) -> StreamProperties {
+        StreamProperties {
+            format: RawVideoFormat::Nv12,
+            colorimetry: Colorimetry::from_cicp(
+                sps.color_primaries,
+                sps.transfer_characteristics,
+                sps.matrix_coefficients,
+                sps.video_full_range_flag,
+            ),
+            reorder_depth: usize::from(sps.reorder_depth()),
+        }
+    }
+}
+
+#[cfg(all(target_os = "windows", feature = "d3d12-decode"))]
+#[derive(Debug)]
+pub struct H265;
+
+#[cfg(all(target_os = "windows", feature = "d3d12-decode"))]
+#[derive(Debug, Default)]
+pub struct H265StreamSets {
+    sets: H265ParameterSetTable,
+    // an end-of-sequence NAL unit ended the last access unit, before any next picture
+    end_of_sequence_pending: bool,
+}
+
+#[cfg(all(target_os = "windows", feature = "d3d12-decode"))]
+impl HardwareCodec for H265 {
+    const CODEC: VideoCodec = VideoCodec::H265;
+    const OUTPUT_FORMATS: &'static [RawVideoFormat] = &[RawVideoFormat::Nv12, RawVideoFormat::P010];
+    const DAMAGE_REFUSALS: &'static [StreamRefused] = &H265_DAMAGE_REFUSALS;
+    const MISSING_PARAMETER_SET: StreamRefused = MISSING_H265_PARAMETER_SET;
+    const PROPERTIES: &'static [PropertySpec] = REORDERING_DEC_PROPERTIES;
+    type ParameterSets = H265StreamSets;
+    type Parameters = H265ParameterSets;
+    type Picture<'s> = H265Picture<'s>;
+
+    fn has_parameter_sets(stream: &H265StreamSets) -> bool {
+        stream.sets.first_complete().is_some()
+    }
+
+    fn split_pictures<'s>(
+        stream: &mut H265StreamSets,
+        access_unit: &'s [u8],
+    ) -> Result<Vec<H265Picture<'s>>, StreamRefused> {
+        split_h265_pictures(
+            &mut stream.sets,
+            &mut stream.end_of_sequence_pending,
+            access_unit,
+            |_| Ok(()),
+        )
+    }
+
+    fn parameters<'p>(picture: &'p H265Picture<'_>) -> &'p H265ParameterSets {
+        &picture.sets
+    }
+
+    fn stream_properties(sets: &H265ParameterSets) -> StreamProperties {
+        let sps = &sets.sps;
+        StreamProperties {
+            format: if sps.bit_depth_luma_minus8 == 0 {
+                RawVideoFormat::Nv12
+            } else {
+                RawVideoFormat::P010
+            },
+            colorimetry: Colorimetry::from_cicp(
+                sps.color_primaries,
+                sps.transfer_characteristics,
+                sps.matrix_coefficients,
+                sps.video_full_range_flag,
+            ),
+            reorder_depth: sps.max_num_reorder_pics(),
+        }
+    }
+}
+
+/// One decode API behind [`HardwareDec`], for the codec `Codec`.
+pub trait HardwareDecoder: Sized + Send + core::fmt::Debug {
+    type Codec: HardwareCodec;
     type Picture: Send;
     type Error: core::fmt::Debug + From<StreamRefused>;
     const LOG_CATEGORY: &'static str;
     const OUTPUT_DOMAINS: DomainSet;
 
     fn metadata() -> ElementMetadata;
-    fn decodes_h264() -> bool;
+    fn is_supported() -> bool;
     fn open() -> Result<Self, Self::Error>;
-    // later calls, for the SPS a keyframe repeats, leave the running session alone
-    fn start_session(&mut self, sps: &H264Sps, reorder_depth: usize) -> Result<(), Self::Error>;
-    fn has_session(&self) -> bool;
-    fn poll_free_picture(&self, cx: &mut Context<'_>) -> Poll<()>;
-    fn split_pictures<'s>(
+    // true before the first picture and once a picture has another size or DPB
+    fn needs_new_session(
+        &self,
+        parameters: &<Self::Codec as HardwareCodec>::Parameters,
+    ) -> Result<bool, Self::Error>;
+    fn start_session(
         &mut self,
-        access_unit: &'s [u8],
-    ) -> Result<Vec<H264Picture<'s>>, Self::Error>;
+        parameters: &<Self::Codec as HardwareCodec>::Parameters,
+        reorder_depth: usize,
+    ) -> Result<(), Self::Error>;
+    fn poll_free_picture(&self, cx: &mut Context<'_>) -> Poll<()>;
+    // `None` for a picture the stream never shows
     fn decode_picture(
         &mut self,
-        picture: &H264Picture<'_>,
-    ) -> Result<(PictureMeta, Self::Picture), Self::Error>;
+        picture: &<Self::Codec as HardwareCodec>::Picture<'_>,
+    ) -> Result<Option<(PictureMeta, Self::Picture)>, Self::Error>;
     fn reset(&mut self);
-    fn picture_extent(&self) -> (u32, u32);
+    fn picture_extent(&self, picture: &Self::Picture) -> (u32, u32);
     fn output(
         &mut self,
         picture: Self::Picture,
         domain: MemoryDomainKind,
     ) -> Result<MemoryDomain, Self::Error>;
-    fn stream_refusal(error: &Self::Error) -> Option<&'static str>;
+    fn stream_refusal(error: &Self::Error) -> Option<StreamRefused>;
     fn refused(error: Self::Error) -> G2gError;
 }
 
 const PICTURE_ENTERED_WITH_PTS: &str =
     "every picture leaving the reorder buffer entered it with a pts";
 
-pub struct H264HardwareDec<B: H264HardwareDecoder> {
+pub struct HardwareDec<B: HardwareDecoder> {
     decoder: Option<B>,
     out_domain: MemoryDomainKind,
+    parameter_sets: <B::Codec as HardwareCodec>::ParameterSets,
     framerate: Rate,
     input_pixel_aspect: PixelAspect,
-    stream_colorimetry: Colorimetry,
+    stream: StreamProperties,
     reorder: ReorderBuffer<(FrameTiming, B::Picture)>,
-    stream_reorder_depth: usize,
     low_latency: bool,
     input_stamps: PendingInputStamps,
     held_pictures: HeldPictures,
@@ -76,7 +228,7 @@ pub struct H264HardwareDec<B: H264HardwareDecoder> {
     emitted: u64,
 }
 
-impl<B: H264HardwareDecoder> core::fmt::Debug for H264HardwareDec<B> {
+impl<B: HardwareDecoder> core::fmt::Debug for HardwareDec<B> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct(B::LOG_CATEGORY)
             .field("decoder", &self.decoder)
@@ -85,13 +237,14 @@ impl<B: H264HardwareDecoder> core::fmt::Debug for H264HardwareDec<B> {
     }
 }
 
-impl<B: H264HardwareDecoder> Default for H264HardwareDec<B> {
+impl<B: HardwareDecoder> Default for HardwareDec<B> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-pub(crate) fn nv12_caps(
+fn raw_caps(
+    format: RawVideoFormat,
     width: Dim,
     height: Dim,
     framerate: Rate,
@@ -99,7 +252,7 @@ pub(crate) fn nv12_caps(
     pixel_aspect: PixelAspect,
 ) -> Caps {
     Caps::RawVideo {
-        format: RawVideoFormat::Nv12,
+        format,
         width,
         height,
         framerate,
@@ -109,11 +262,11 @@ pub(crate) fn nv12_caps(
     }
 }
 
-fn h264_caps(width: Dim, height: Dim) -> Caps {
+fn compressed_caps(codec: VideoCodec) -> Caps {
     Caps::CompressedVideo {
-        codec: VideoCodec::H264,
-        width,
-        height,
+        codec,
+        width: Dim::Any,
+        height: Dim::Any,
         framerate: Rate::Any,
         colorimetry: Colorimetry::UNKNOWN,
         pixel_aspect: PixelAspect::Any,
@@ -121,16 +274,20 @@ fn h264_caps(width: Dim, height: Dim) -> Caps {
     }
 }
 
-impl<B: H264HardwareDecoder> H264HardwareDec<B> {
+impl<B: HardwareDecoder> HardwareDec<B> {
     pub fn new() -> Self {
         Self {
             decoder: None,
             out_domain: MemoryDomainKind::System,
+            parameter_sets: Default::default(),
             framerate: Rate::Any,
             input_pixel_aspect: PixelAspect::Any,
-            stream_colorimetry: Colorimetry::UNKNOWN,
+            stream: StreamProperties {
+                format: B::Codec::OUTPUT_FORMATS[0],
+                colorimetry: Colorimetry::UNKNOWN,
+                reorder_depth: 0,
+            },
             reorder: ReorderBuffer::new(),
-            stream_reorder_depth: 0,
             low_latency: false,
             input_stamps: PendingInputStamps::default(),
             held_pictures: HeldPictures::default(),
@@ -142,14 +299,7 @@ impl<B: H264HardwareDecoder> H264HardwareDec<B> {
     }
 
     pub fn accepts_input(input: &Caps) -> bool {
-        let is_h264 = matches!(
-            input,
-            Caps::CompressedVideo {
-                codec: VideoCodec::H264,
-                ..
-            }
-        );
-        is_h264 && B::decodes_h264()
+        input.intersect(&compressed_caps(B::Codec::CODEC)).is_ok() && B::is_supported()
     }
 
     #[cfg(all(target_os = "windows", feature = "d3d12-decode"))]
@@ -158,63 +308,65 @@ impl<B: H264HardwareDecoder> H264HardwareDec<B> {
     }
 
     fn apply_reorder_depth(&mut self) {
-        self.reorder.max_hold = self.stream_reorder_depth;
+        self.reorder.max_hold = self.stream.reorder_depth;
         self.reorder.low_latency = self.low_latency;
     }
 
-    // false while no SPS has arrived to start the session from
-    fn ensure_session(&mut self, access_unit: &[u8]) -> Result<bool, G2gError> {
-        let decoder = self.decoder.as_mut().ok_or(G2gError::NotConfigured)?;
-        let Some(sets) = h264_parameter_sets_in(access_unit)
-            .map_err(B::Error::from)
-            .map_err(B::refused)?
-        else {
-            return Ok(decoder.has_session());
-        };
-        self.stream_colorimetry = Colorimetry::from_cicp(
-            sets.sps.color_primaries,
-            sets.sps.transfer_characteristics,
-            sets.sps.matrix_coefficients,
-            sets.sps.video_full_range_flag,
-        );
-        self.stream_reorder_depth = sps_reorder_frames(access_unit)
-            .map(usize::from)
-            .ok_or(B::Error::from(MALFORMED_SPS))
-            .map_err(B::refused)?;
-        decoder
-            .start_session(&sets.sps, self.stream_reorder_depth)
-            .map_err(B::refused)?;
+    async fn prepare_session(
+        &mut self,
+        parameters: &<B::Codec as HardwareCodec>::Parameters,
+        out: &mut dyn OutputSink,
+    ) -> Result<(), G2gError> {
+        let stream = B::Codec::stream_properties(parameters);
+        let decoder = self.decoder.as_ref().ok_or(G2gError::NotConfigured)?;
+        if decoder.needs_new_session(parameters).map_err(B::refused)? {
+            // ffmpeg outputs every waiting picture before a size change too
+            let held = self.reorder.flush();
+            self.emit(held, out).await?;
+            self.decoder
+                .as_mut()
+                .ok_or(G2gError::NotConfigured)?
+                .start_session(parameters, stream.reorder_depth)
+                .map_err(B::refused)?;
+        }
+        self.stream = stream;
         self.apply_reorder_depth();
-        Ok(true)
+        Ok(())
     }
 
     async fn decode(&mut self, frame: Frame, out: &mut dyn OutputSink) -> Result<(), G2gError> {
         let access_unit = frame.domain.require_system_slice(B::LOG_CATEGORY)?;
-        if !self.ensure_session(access_unit)? {
-            return Ok(());
-        }
         if !self
             .recovery
-            .admits(|| crate::annexb::au_is_keyframe(VideoCodec::H264, access_unit))
+            .admits(|| crate::annexb::au_is_keyframe(B::Codec::CODEC, access_unit))
         {
             return Ok(());
         }
-        let decoder = self.decoder.as_mut().ok_or(G2gError::NotConfigured)?;
-        let pictures = match decoder.split_pictures(access_unit) {
+        let pictures = match B::Codec::split_pictures(&mut self.parameter_sets, access_unit) {
             Ok(pictures) => pictures,
-            Err(error) => return self.decode_failed(error),
+            // a stream joined between keyframes has slices before its first parameter sets
+            Err(refused)
+                if refused == B::Codec::MISSING_PARAMETER_SET
+                    && !B::Codec::has_parameter_sets(&self.parameter_sets) =>
+            {
+                return Ok(());
+            }
+            Err(refused) => return self.decode_failed(refused.into()),
         };
         let timing = frame.timing;
-        for (index, picture) in pictures.iter().enumerate() {
+        let mut input_stamp = Some(InputStamp::of(&frame));
+        for picture in &pictures {
+            self.prepare_session(B::Codec::parameters(picture), out)
+                .await?;
             let decoder = self.decoder.as_mut().ok_or(G2gError::NotConfigured)?;
             core::future::poll_fn(|cx| decoder.poll_free_picture(cx)).await;
             let (meta, decoded) = match decoder.decode_picture(picture) {
-                Ok(decoded) => decoded,
+                Ok(Some(decoded)) => decoded,
+                Ok(None) => continue,
                 Err(error) => return self.decode_failed(error),
             };
-            if index == 0 {
-                self.input_stamps
-                    .insert(timing.pts_ns, InputStamp::of(&frame));
+            if let Some(stamp) = input_stamp.take() {
+                self.input_stamps.insert(timing.pts_ns, stamp);
             }
             self.held_pictures.fed(timing.pts_ns);
             let release = self.reorder.push(&meta, (timing, decoded));
@@ -233,7 +385,7 @@ impl<B: H264HardwareDecoder> H264HardwareDec<B> {
 
     fn decode_failed(&mut self, error: B::Error) -> Result<(), G2gError> {
         let damaged = B::stream_refusal(&error)
-            .is_some_and(|reason| H264_DAMAGE_REFUSALS.contains(&StreamRefused(reason)));
+            .is_some_and(|refusal| B::Codec::DAMAGE_REFUSALS.contains(&refusal));
         if !damaged {
             return Err(B::refused(error));
         }
@@ -251,7 +403,6 @@ impl<B: H264HardwareDecoder> H264HardwareDec<B> {
         out: &mut dyn OutputSink,
     ) -> Result<(), G2gError> {
         let decoder = self.decoder.as_mut().ok_or(G2gError::NotConfigured)?;
-        let (width, height) = decoder.picture_extent();
         for (timing, picture) in pictures {
             let timing = FrameTiming {
                 pts_ns: self
@@ -269,11 +420,13 @@ impl<B: H264HardwareDecoder> H264HardwareDec<B> {
                 );
                 continue;
             }
-            let caps = nv12_caps(
+            let (width, height) = decoder.picture_extent(&picture);
+            let caps = raw_caps(
+                self.stream.format,
                 Dim::Fixed(width),
                 Dim::Fixed(height),
                 self.framerate.clone(),
-                self.stream_colorimetry,
+                self.stream.colorimetry,
                 self.input_pixel_aspect,
             );
             if self.last_caps.as_ref() != Some(&caps) {
@@ -300,25 +453,31 @@ impl<B: H264HardwareDecoder> H264HardwareDec<B> {
     }
 }
 
-impl<B: H264HardwareDecoder> PadTemplates for H264HardwareDec<B> {
+impl<B: HardwareDecoder> PadTemplates for HardwareDec<B> {
     fn pad_templates() -> Vec<PadTemplate> {
+        let outputs = B::Codec::OUTPUT_FORMATS
+            .iter()
+            .map(|&format| {
+                raw_caps(
+                    format,
+                    Dim::Any,
+                    Dim::Any,
+                    Rate::Any,
+                    Colorimetry::UNKNOWN,
+                    PixelAspect::Any,
+                )
+            })
+            .collect();
         Vec::from([
-            PadTemplate::sink(CapsSet::from_alternatives(Vec::from([h264_caps(
-                Dim::Any,
-                Dim::Any,
+            PadTemplate::sink(CapsSet::from_alternatives(Vec::from([compressed_caps(
+                B::Codec::CODEC,
             )]))),
-            PadTemplate::source(CapsSet::from_alternatives(Vec::from([nv12_caps(
-                Dim::Any,
-                Dim::Any,
-                Rate::Any,
-                Colorimetry::UNKNOWN,
-                PixelAspect::Any,
-            )]))),
+            PadTemplate::source(CapsSet::from_alternatives(outputs)),
         ])
     }
 }
 
-impl<B: H264HardwareDecoder> AsyncElement for H264HardwareDec<B> {
+impl<B: HardwareDecoder> AsyncElement for HardwareDec<B> {
     type ProcessFuture<'a>
         = core::pin::Pin<Box<dyn core::future::Future<Output = Result<(), G2gError>> + 'a>>
     where
@@ -330,26 +489,34 @@ impl<B: H264HardwareDecoder> AsyncElement for H264HardwareDec<B> {
 
     fn intercept_caps(&self, upstream_caps: &Caps) -> Result<Caps, G2gError> {
         upstream_caps
-            .intersect(&h264_caps(Dim::Any, Dim::Any))
+            .intersect(&compressed_caps(B::Codec::CODEC))
             .map_err(|_| G2gError::CapsMismatch)
     }
 
     fn caps_constraint_as_transform(&self) -> CapsConstraint<'_> {
         CapsConstraint::DerivedOutput(Box::new(|input: &Caps| match input {
             Caps::CompressedVideo {
-                codec: VideoCodec::H264,
+                codec,
                 width,
                 height,
                 framerate,
                 pixel_aspect,
                 ..
-            } => CapsSet::from_alternatives(Vec::from([nv12_caps(
-                width.clone(),
-                height.clone(),
-                framerate.clone(),
-                Colorimetry::UNKNOWN,
-                *pixel_aspect,
-            )])),
+            } if *codec == B::Codec::CODEC => CapsSet::from_alternatives(
+                B::Codec::OUTPUT_FORMATS
+                    .iter()
+                    .map(|&format| {
+                        raw_caps(
+                            format,
+                            width.clone(),
+                            height.clone(),
+                            framerate.clone(),
+                            Colorimetry::UNKNOWN,
+                            *pixel_aspect,
+                        )
+                    })
+                    .collect(),
+            ),
             _ => CapsSet::from_alternatives(Vec::new()),
         }))
     }
@@ -370,7 +537,7 @@ impl<B: H264HardwareDecoder> AsyncElement for H264HardwareDec<B> {
 
     fn configure_pipeline(&mut self, absolute_caps: &Caps) -> Result<ConfigureOutcome, G2gError> {
         let Caps::CompressedVideo {
-            codec: VideoCodec::H264,
+            codec,
             framerate,
             pixel_aspect,
             ..
@@ -378,6 +545,9 @@ impl<B: H264HardwareDecoder> AsyncElement for H264HardwareDec<B> {
         else {
             return Err(G2gError::CapsMismatch);
         };
+        if *codec != B::Codec::CODEC {
+            return Err(G2gError::CapsMismatch);
+        }
         self.framerate = framerate.clone();
         self.input_pixel_aspect = *pixel_aspect;
         // configure runs again on every caps change, and pictures already sent belong to the open device
@@ -393,10 +563,13 @@ impl<B: H264HardwareDecoder> AsyncElement for H264HardwareDec<B> {
     }
 
     fn properties(&self) -> &'static [PropertySpec] {
-        H264_HARDWARE_DEC_PROPERTIES
+        B::Codec::PROPERTIES
     }
 
     fn set_property(&mut self, name: &str, value: PropValue) -> Result<(), PropError> {
+        if self.get_property(name).is_none() {
+            return Err(PropError::Unknown);
+        }
         match name {
             "low-latency" => {
                 self.low_latency = value.as_bool().ok_or(PropError::Type)?;
@@ -408,7 +581,9 @@ impl<B: H264HardwareDecoder> AsyncElement for H264HardwareDec<B> {
     }
 
     fn get_property(&self, name: &str) -> Option<PropValue> {
+        let exposed = B::Codec::PROPERTIES.iter().any(|spec| spec.name == name);
         match name {
+            _ if !exposed => None,
             "low-latency" => Some(PropValue::Bool(self.low_latency)),
             _ => None,
         }
@@ -436,18 +611,15 @@ impl<B: H264HardwareDecoder> AsyncElement for H264HardwareDec<B> {
                 PipelinePacket::DataFrame(frame) => self.decode(frame, out).await,
                 PipelinePacket::CapsChanged(caps) => match &caps {
                     Caps::CompressedVideo {
-                        codec: VideoCodec::H264,
+                        codec,
                         pixel_aspect,
                         ..
-                    } => {
+                    } if *codec == B::Codec::CODEC => {
                         self.input_pixel_aspect = *pixel_aspect;
                         Ok(())
                     }
                     // the runner hands the element its own solved output caps before the first frame
-                    Caps::RawVideo {
-                        format: RawVideoFormat::Nv12,
-                        ..
-                    } => {
+                    Caps::RawVideo { format, .. } if B::Codec::OUTPUT_FORMATS.contains(format) => {
                         out.push(PipelinePacket::CapsChanged(caps.clone())).await?;
                         self.last_caps = Some(caps);
                         Ok(())
@@ -487,7 +659,7 @@ impl<B: H264HardwareDecoder> AsyncElement for H264HardwareDec<B> {
     }
 }
 
-static H264_HARDWARE_DEC_PROPERTIES: &[PropertySpec] = &[PropertySpec::new(
+static REORDERING_DEC_PROPERTIES: &[PropertySpec] = &[PropertySpec::new(
     "low-latency",
     PropKind::Bool,
     "emit each picture as soon as its display position is certain, as gst's low-latency bump mode does",

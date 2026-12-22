@@ -285,7 +285,7 @@ pub mod h266parse;
     all(target_os = "windows", feature = "d3d12-decode"),
     all(target_os = "linux", feature = "v4l2")
 ))]
-pub mod h264hardwaredec;
+pub mod hardwaredec;
 pub mod identity;
 pub mod imagefreeze;
 pub mod inputselector;
@@ -2098,6 +2098,8 @@ pub mod d3d12videodec;
 mod desktopcapture;
 #[cfg(all(target_os = "windows", feature = "d3d12-decode"))]
 mod dxva;
+#[cfg(all(target_os = "windows", feature = "d3d12-decode"))]
+mod dxvah265;
 #[cfg(all(
     target_os = "windows",
     any(

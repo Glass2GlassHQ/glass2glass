@@ -7,30 +7,28 @@
 #[path = "common/annexb.rs"]
 mod annexb;
 mod decode_ref;
-#[path = "common/h264_hardware_decode.rs"]
-mod h264_hardware_decode;
+#[path = "common/hardware_decode.rs"]
+mod hardware_decode;
 
 #[cfg(feature = "wgpu-sink")]
 use g2g_core::frame::Frame;
 use g2g_core::memory::MemoryDomainKind;
 use g2g_core::runtime::block_on;
-use g2g_core::MemoryDomain;
 #[cfg(feature = "wgpu-sink")]
 use g2g_core::{AsyncElement, PipelinePacket};
-use g2g_plugins::d3d12videodec::{
-    open_d3d12_decode_device, D3D12Backend, D3D12H264Dec, D3D12H264Decoder, D3D12VideoError,
-};
-use g2g_plugins::gpu::{
-    read_texture_plane, texture_holds_picture, texture_layout, whole_texture, WgpuNv12Texture,
-};
-use g2g_plugins::h264parse::extract_h264_parameter_sets;
+use g2g_plugins::d3d12videodec::{D3D12DecodeSupport, D3D12H264Dec, D3D12VideoError};
+use g2g_plugins::gpu::{texture_holds_picture, texture_layout};
+use g2g_plugins::hardwaredec::H264;
 #[cfg(feature = "wgpu-sink")]
 use g2g_plugins::wgpusink::WgpuSink;
 #[cfg(feature = "wgpu-sink")]
-use h264_hardware_decode::Collect;
-use h264_hardware_decode::{
-    decode, h264_caps, system_frames, Fixture, BFRAMES, BOTTOM_PADDED, CROPPED_TOP_LEFT,
+use hardware_decode::Collect;
+use hardware_decode::{
+    decode, decoded_texture, h264_caps, read_texture, system_frames, Fixture, BFRAMES,
+    BOTTOM_PADDED, CROPPED_TOP_LEFT,
 };
+
+type D3D12Backend = g2g_plugins::d3d12videodec::D3D12Backend<H264>;
 
 // the render target quantizes the shader's float result differently per NV12 layout
 #[cfg(feature = "wgpu-sink")]
@@ -44,20 +42,13 @@ fn gpu_lock() -> std::sync::MutexGuard<'static, ()> {
 }
 
 fn skip_reason() -> Option<String> {
-    let device = match block_on(open_d3d12_decode_device()) {
-        Ok(device) => device,
-        Err(D3D12VideoError::NoD3D12Adapter) => {
-            return Some("no D3D12 adapter with NV12 textures".into())
-        }
-        Err(error) => panic!("open D3D12 decode device: {error:?}"),
-    };
-    let sets = extract_h264_parameter_sets(BFRAMES.stream).expect("parse SPS and PPS");
-    match D3D12H264Decoder::new(device, &sets.sps) {
-        Ok(_) => None,
+    match &D3D12DecodeSupport::get().h264 {
+        Ok(()) => None,
+        Err(D3D12VideoError::NoD3D12Adapter) => Some("no D3D12 adapter with NV12 textures".into()),
         Err(D3D12VideoError::DecodeUnsupported(missing)) => {
             Some(format!("the adapter has no {missing}"))
         }
-        Err(error) => panic!("build D3D12 H.264 decoder: {error:?}"),
+        Err(error) => panic!("probe D3D12 H.264 decode: {error:?}"),
     }
 }
 
@@ -72,41 +63,39 @@ fn on_a_d3d12_gpu(test: fn()) {
 
 #[test]
 fn system_output_is_bit_exact_in_display_order() {
-    on_a_d3d12_gpu(
-        h264_hardware_decode::system_output_is_bit_exact_in_display_order::<D3D12Backend>,
-    );
+    on_a_d3d12_gpu(hardware_decode::system_output_is_bit_exact_in_display_order::<D3D12Backend>);
 }
 
 #[test]
 fn latency_counts_the_pictures_the_reorder_holds() {
-    on_a_d3d12_gpu(
-        h264_hardware_decode::latency_counts_the_pictures_the_reorder_holds::<D3D12Backend>,
-    );
+    on_a_d3d12_gpu(hardware_decode::latency_counts_the_pictures_the_reorder_holds::<D3D12Backend>);
 }
 
 #[test]
 fn a_flush_resumes_bit_exact_from_the_next_keyframe() {
     on_a_d3d12_gpu(
-        h264_hardware_decode::a_flush_resumes_bit_exact_from_the_next_keyframe::<D3D12Backend>,
+        hardware_decode::a_flush_resumes_bit_exact_from_the_next_keyframe::<D3D12Backend>,
     );
 }
 
 #[test]
 fn high_bit_depth_stream_is_refused() {
-    on_a_d3d12_gpu(h264_hardware_decode::high_bit_depth_stream_is_refused::<D3D12Backend>);
+    on_a_d3d12_gpu(hardware_decode::high_bit_depth_stream_is_refused::<D3D12Backend>);
 }
 
 #[test]
 fn a_damaged_access_unit_drops_pictures_to_the_next_keyframe_and_asks_for_one() {
-    on_a_d3d12_gpu(h264_hardware_decode::a_damaged_access_unit_drops_pictures_to_the_next_keyframe_and_asks_for_one::<D3D12Backend>);
+    on_a_d3d12_gpu(
+        hardware_decode::a_damaged_access_unit_drops_pictures_to_the_next_keyframe_and_asks_for_one::<
+            D3D12Backend,
+        >,
+    );
 }
 
 #[test]
 fn a_flush_resumes_bit_exact_from_a_recovery_point_i_picture() {
     on_a_d3d12_gpu(
-        h264_hardware_decode::a_flush_resumes_bit_exact_from_a_recovery_point_i_picture::<
-            D3D12Backend,
-        >,
+        hardware_decode::a_flush_resumes_bit_exact_from_a_recovery_point_i_picture::<D3D12Backend>,
     );
 }
 
@@ -120,38 +109,11 @@ fn texture_sizes_matching_system_output(fixture: &Fixture) -> Vec<(u32, u32)> {
     let (width, height) = fixture.picture;
     let mut sizes = Vec::new();
     for (index, (frame, expected)) in frames.iter().zip(&expected).enumerate() {
-        let MemoryDomain::WgpuTexture(owned) = &frame.domain else {
-            panic!(
-                "frame {index}: expected a WgpuTexture frame, got {:?}",
-                frame.domain
-            );
-        };
-        assert_eq!((owned.width, owned.height), fixture.picture);
-        let keep = owned
-            .keep_alive()
-            .as_any()
-            .downcast_ref::<WgpuNv12Texture>()
-            .expect("the keep-alive is a WgpuNv12Texture");
+        let keep = decoded_texture(frame);
         let texture = keep.texture();
         let layout = texture_layout(texture).expect("an NV12 layout");
         assert!(texture_holds_picture(texture, layout, width, height));
-        let read = |aspect, region, bytes_per_texel| {
-            read_texture_plane(
-                keep.device(),
-                keep.queue(),
-                texture,
-                aspect,
-                region,
-                bytes_per_texel,
-            )
-            .expect("read plane")
-        };
-        let mut bytes = read(wgpu::TextureAspect::Plane0, whole_texture(width, height), 1);
-        bytes.extend(read(
-            wgpu::TextureAspect::Plane1,
-            whole_texture(width.div_ceil(2), height.div_ceil(2)),
-            2,
-        ));
+        let bytes = read_texture(keep, fixture.picture);
         assert!(
             &bytes == expected,
             "{} frame {index}: texture differs from the system output",
@@ -264,7 +226,5 @@ fn decodebin_offers_it_for_h264_on_a_d3d12_gpu() {
 
 #[test]
 fn decode_order_timestamps_leave_in_rising_order() {
-    on_a_d3d12_gpu(
-        h264_hardware_decode::decode_order_timestamps_leave_in_rising_order::<D3D12Backend>,
-    );
+    on_a_d3d12_gpu(hardware_decode::decode_order_timestamps_leave_in_rising_order::<D3D12Backend>);
 }

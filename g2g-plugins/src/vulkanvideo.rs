@@ -420,8 +420,8 @@ pub fn aligned_extent(extent: (u32, u32), granularity: (u32, u32)) -> (u32, u32)
 
 use crate::annexb::{h264_nal_type, h265_nal_type, nal_units_any, BitReader};
 
+use crate::displayorder::ReorderBuffer;
 pub use crate::displayorder::{H265DpbOccupancy, PictureMeta};
-use crate::displayorder::{ReorderBuffer, MAX_DPB_SLOTS};
 use crate::h264dpb::{
     crop_rectangle, h264_max_frame_num, h264_picture_meta, h264_picture_order, split_h264_pictures,
     H264ParameterSetTable, H264Picture, H264References, H264SessionShape, RefPic,
@@ -440,7 +440,8 @@ pub use crate::h265parametersets::{
 };
 use crate::h265parametersets::{
     h265_is_slice, h265_nal_layer_id, h265_slice_pic_parameter_set_id, H265ParameterSetTable,
-    H265_NAL_PPS, H265_NAL_VPS, MALFORMED_H265_SLICE_HEADER, MISSING_H265_PARAMETER_SET,
+    H265Picture, H265_NAL_PPS, H265_NAL_VPS, MALFORMED_H265_SLICE_HEADER,
+    MISSING_H265_PARAMETER_SET,
 };
 pub use crate::h265parse::{
     H265LtEntry, H265ScalingLists, H265ShortTermRps, H265_MAX_TILE_COLUMNS, H265_MAX_TILE_ROWS,

@@ -7,7 +7,7 @@ use g2g_core::frame::PipelinePacket;
 use g2g_core::runtime::block_on;
 use g2g_core::{Caps, Colorimetry, Dim, Interlace, PixelAspect, Rate, RawVideoFormat};
 
-use crate::h264_hardware_decode::{system_frame, Collect};
+use crate::hardware_decode::{system_frame, Collect};
 
 pub(crate) const WIDTH: u32 = 640;
 pub(crate) const HEIGHT: u32 = 480;

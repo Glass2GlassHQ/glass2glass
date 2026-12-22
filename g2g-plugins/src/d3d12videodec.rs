@@ -4,9 +4,9 @@
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::mem::{size_of, size_of_val, ManuallyDrop};
+use core::mem::{size_of_val, ManuallyDrop};
 
-use windows::core::Interface;
+use windows::core::{Interface, GUID};
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Graphics::Direct3D12::{
     ID3D12CommandAllocator, ID3D12CommandList, ID3D12CommandQueue, ID3D12Device, ID3D12Fence,
@@ -23,7 +23,8 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_TEXTURE_LAYOUT_UNKNOWN,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_FORMAT_NV12, DXGI_FORMAT_UNKNOWN, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
+    DXGI_FORMAT, DXGI_FORMAT_NV12, DXGI_FORMAT_P010, DXGI_FORMAT_UNKNOWN, DXGI_RATIONAL,
+    DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Media::MediaFoundation::{
     ID3D12VideoDecodeCommandList, ID3D12VideoDecoder, ID3D12VideoDecoderHeap, ID3D12VideoDevice,
@@ -37,21 +38,31 @@ use windows::Win32::Media::MediaFoundation::{
     D3D12_VIDEO_DECODE_CONFIGURATION_FLAG_REFERENCE_ONLY_ALLOCATIONS_REQUIRED,
     D3D12_VIDEO_DECODE_FRAME_ARGUMENT, D3D12_VIDEO_DECODE_INPUT_STREAM_ARGUMENTS,
     D3D12_VIDEO_DECODE_OUTPUT_STREAM_ARGUMENTS, D3D12_VIDEO_DECODE_PROFILE_H264,
+    D3D12_VIDEO_DECODE_PROFILE_HEVC_MAIN, D3D12_VIDEO_DECODE_PROFILE_HEVC_MAIN10,
     D3D12_VIDEO_DECODE_REFERENCE_FRAMES, D3D12_VIDEO_DECODE_SUPPORT_FLAG_SUPPORTED,
     D3D12_VIDEO_DECODE_TIER_2, D3D12_VIDEO_FRAME_CODED_INTERLACE_TYPE_NONE,
 };
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject, INFINITE};
 
+use crate::annexb::START_CODE_PREFIX;
 pub use crate::displayorder::PictureMeta;
 use crate::dxva::{
-    h264_flat_scaling_matrices, h264_picture_parameters, DxvaH264Picture, DxvaSliceH264Short,
+    h264_flat_scaling_matrices, h264_picture_parameters, DxvaH264Picture, DxvaSliceShort,
+    DxvaStruct,
+};
+use crate::dxvah265::{
+    check_h265_parameter_sets, h265_picture_parameters, h265_scaling_matrices,
+    DXVA_H265_REFERENCE_FRAMES,
 };
 use crate::gpu::{GpuContext, WgpuNv12Texture};
 use crate::h264dpb::{
     chroma_rectangle, h264_dpb_slots, h264_visible_picture, H264DecodeSession, H264Picture,
+    H264PictureSlots,
 };
-use crate::h264hardwaredec::{H264HardwareDec, H264HardwareDecoder};
 use crate::h264parse::H264Sps;
+use crate::h265dpb::{h265_visible_picture, H265PictureSlots, H265References, H265_DPB_FULL};
+use crate::h265parametersets::{H265ParameterSets, H265Picture};
+use crate::hardwaredec::{HardwareCodec, HardwareDec, HardwareDecoder, H264, H265};
 use crate::streamrefused::StreamRefused;
 use crate::texturepool::take_from_pool;
 use alloc::boxed::Box;
@@ -147,10 +158,12 @@ pub async fn open_d3d12_decode_device() -> Result<D3D12DecodeDevice, D3D12VideoE
     {
         return Err(D3D12VideoError::NoD3D12Adapter);
     }
+    let required_features = wgpu::Features::TEXTURE_FORMAT_NV12
+        | (adapter.features() & wgpu::Features::TEXTURE_FORMAT_P010);
     let (device, queue) = adapter
         .request_device(&wgpu::DeviceDescriptor {
             label: Some("g2g-d3d12-decode"),
-            required_features: wgpu::Features::TEXTURE_FORMAT_NV12,
+            required_features,
             required_limits: adapter.limits(),
             ..Default::default()
         })
@@ -218,28 +231,76 @@ const SUPPORT_QUERY_FRAME_RATE: DXGI_RATIONAL = DXGI_RATIONAL {
     Denominator: 1,
 };
 
-const H264_CONFIGURATION: D3D12_VIDEO_DECODE_CONFIGURATION = D3D12_VIDEO_DECODE_CONFIGURATION {
-    DecodeProfile: D3D12_VIDEO_DECODE_PROFILE_H264,
-    BitstreamEncryption: D3D12_BITSTREAM_ENCRYPTION_TYPE_NONE,
-    InterlaceType: D3D12_VIDEO_FRAME_CODED_INTERLACE_TYPE_NONE,
-};
+fn decode_configuration(profile: GUID) -> D3D12_VIDEO_DECODE_CONFIGURATION {
+    D3D12_VIDEO_DECODE_CONFIGURATION {
+        DecodeProfile: profile,
+        BitstreamEncryption: D3D12_BITSTREAM_ENCRYPTION_TYPE_NONE,
+        InterlaceType: D3D12_VIDEO_FRAME_CODED_INTERLACE_TYPE_NONE,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PictureFormat {
+    EightBit,
+    TenBit,
+}
+
+impl PictureFormat {
+    fn dxgi(self) -> DXGI_FORMAT {
+        match self {
+            PictureFormat::EightBit => DXGI_FORMAT_NV12,
+            PictureFormat::TenBit => DXGI_FORMAT_P010,
+        }
+    }
+
+    fn wgpu(self) -> wgpu::TextureFormat {
+        match self {
+            PictureFormat::EightBit => wgpu::TextureFormat::NV12,
+            PictureFormat::TenBit => wgpu::TextureFormat::P010,
+        }
+    }
+
+    fn bytes_per_sample(self) -> u32 {
+        match self {
+            PictureFormat::EightBit => 1,
+            PictureFormat::TenBit => 2,
+        }
+    }
+}
+
+/// What the decoder object, its heap and its textures are created from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct D3D12SessionShape {
+    pub(crate) profile: GUID,
+    pub(crate) format: PictureFormat,
+    pub(crate) coded_extent: (u32, u32),
+    pub(crate) dpb_slots: usize,
+}
+
+// gstreamer's d3d12 decoders round the coded size up to this in both directions
+const CODED_EXTENT_ALIGNMENT: u32 = 16;
 
 // D3D12 video decode reads the first slice from a 128-byte-aligned buffer offset
 const BITSTREAM_ALIGNMENT: usize = 128;
-const ANNEX_B_START_CODE: [u8; 3] = [0, 0, 1];
 
 impl D3D12DecodeDevice {
     pub fn gpu_context(&self) -> &GpuContext {
         &self.gpu
     }
 
-    fn h264_texture_extent(&self, width: u32, height: u32) -> Result<(u32, u32), D3D12VideoError> {
+    fn texture_extent(&self, shape: &D3D12SessionShape) -> Result<(u32, u32), D3D12VideoError> {
+        let (width, height) = shape.coded_extent;
+        let refused = D3D12VideoError::StreamRefused("the coded picture size overflows");
+        let align = |size: u32| size.checked_next_multiple_of(CODED_EXTENT_ALIGNMENT);
+        let (Some(width), Some(height)) = (align(width), align(height)) else {
+            return Err(refused);
+        };
         let mut support = D3D12_FEATURE_DATA_VIDEO_DECODE_SUPPORT {
             NodeIndex: 0,
-            Configuration: H264_CONFIGURATION,
+            Configuration: decode_configuration(shape.profile),
             Width: width,
             Height: height,
-            DecodeFormat: DXGI_FORMAT_NV12,
+            DecodeFormat: shape.format.dxgi(),
             FrameRate: SUPPORT_QUERY_FRAME_RATE,
             ..Default::default()
         };
@@ -256,7 +317,7 @@ impl D3D12DecodeDevice {
             .contains(D3D12_VIDEO_DECODE_SUPPORT_FLAG_SUPPORTED)
         {
             return Err(D3D12VideoError::DecodeUnsupported(
-                "H.264 decode to NV12 at this size",
+                "D3D12 video decode for this codec, bit depth and size",
             ));
         }
         // tier 1 keeps every reference in one texture array, which the per-picture texture pool cannot use
@@ -284,17 +345,18 @@ impl D3D12DecodeDevice {
         Ok((width, height))
     }
 
-    fn create_nv12_texture(
+    fn create_texture(
         &self,
+        format: PictureFormat,
         (width, height): (u32, u32),
-    ) -> Result<ID3D12Resource, D3D12VideoError> {
+    ) -> Result<DecodeTexture, D3D12VideoError> {
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
             Width: u64::from(width),
             Height: height,
             DepthOrArraySize: 1,
             MipLevels: 1,
-            Format: DXGI_FORMAT_NV12,
+            Format: format.dxgi(),
             SampleDesc: DXGI_SAMPLE_DESC {
                 Count: 1,
                 Quality: 0,
@@ -303,7 +365,16 @@ impl D3D12DecodeDevice {
             Flags: D3D12_RESOURCE_FLAG_NONE,
             ..Default::default()
         };
-        self.create_resource(D3D12_HEAP_TYPE_DEFAULT, &desc, D3D12_RESOURCE_STATE_COMMON)
+        Ok(DecodeTexture {
+            resource: self.create_resource(
+                D3D12_HEAP_TYPE_DEFAULT,
+                &desc,
+                D3D12_RESOURCE_STATE_COMMON,
+            )?,
+            format,
+            extent: (width, height),
+            _wgpu_device: self.gpu.device.clone(),
+        })
     }
 
     fn create_upload_buffer(&self, size: usize) -> Result<ID3D12Resource, D3D12VideoError> {
@@ -496,89 +567,355 @@ fn transition(
 
 #[derive(Debug)]
 pub struct DecodeTexture {
-    pub resource: ID3D12Resource,
-    pub extent: (u32, u32),
+    resource: ID3D12Resource,
+    format: PictureFormat,
+    extent: (u32, u32),
     // wgpu-hal unloads d3d12.dll when its last device drops
     _wgpu_device: wgpu::Device,
 }
 
+/// A decoded picture: its texture and the part of it the stream shows.
 #[derive(Debug)]
-pub struct DecodedPicture {
-    pub meta: PictureMeta,
-    pub texture: Arc<DecodeTexture>,
+pub struct D3D12Picture {
+    texture: Arc<DecodeTexture>,
+    visible: CropRectangle,
 }
 
-fn decode_texture(
-    device: &D3D12DecodeDevice,
-    extent: (u32, u32),
-) -> Result<DecodeTexture, D3D12VideoError> {
-    Ok(DecodeTexture {
-        resource: device.create_nv12_texture(extent)?,
-        extent,
-        _wgpu_device: device.gpu.device.clone(),
-    })
+/// The driver arguments of one picture's decode.
+#[derive(Debug)]
+pub struct D3D12Decode {
+    pub(crate) target: usize,
+    pub(crate) visible: CropRectangle,
+    pub(crate) picture_parameters: Vec<u8>,
+    pub(crate) scaling_matrices: Option<Vec<u8>>,
+    pub(crate) slice_controls: Vec<u8>,
+    pub(crate) bitstream: Vec<u8>,
 }
 
-pub struct D3D12H264Decoder {
+fn dxva_bytes<T: DxvaStruct>(structs: &[T]) -> Vec<u8> {
+    // SAFETY: a `DxvaStruct` has no padding, so every byte of the slice is initialized.
+    unsafe { core::slice::from_raw_parts(structs.as_ptr().cast::<u8>(), size_of_val(structs)) }
+        .to_vec()
+}
+
+struct AnnexBSlices {
+    bitstream: Vec<u8>,
+    slice_controls: Vec<u8>,
+}
+
+fn annex_b_slices(slices: &[&[u8]]) -> AnnexBSlices {
+    let mut bitstream = Vec::new();
+    let mut slice_controls = Vec::with_capacity(slices.len());
+    for slice in slices {
+        let location = bitstream.len();
+        bitstream.extend_from_slice(&START_CODE_PREFIX);
+        bitstream.extend_from_slice(slice);
+        slice_controls.push(DxvaSliceShort {
+            bitstream_data_location: location as u32,
+            slice_bytes_in_buffer: (bitstream.len() - location) as u32,
+            bad_slice_chopping: 0,
+        });
+    }
+    AnnexBSlices {
+        bitstream,
+        slice_controls: dxva_bytes(&slice_controls),
+    }
+}
+
+/// What [`D3D12Codec::begin_picture`] asks of the GPU.
+#[derive(Debug)]
+pub enum D3D12Work<S> {
+    /// The picture cannot decode and is not output.
+    Skip,
+    Decode {
+        decode: D3D12Decode,
+        slots: S,
+    },
+}
+
+/// The parts of [`D3D12Backend`] that depend on the codec.
+pub trait D3D12Codec: HardwareCodec + core::fmt::Debug {
+    const LOG_CATEGORY: &'static str;
+    type References: Send;
+    type Slots;
+
+    fn metadata() -> ElementMetadata;
+    fn support(support: &D3D12DecodeSupport) -> &Result<(), D3D12VideoError>;
+    fn session_shape(parameters: &Self::Parameters) -> Result<D3D12SessionShape, StreamRefused>;
+    fn references(parameters: &Self::Parameters, shape: &D3D12SessionShape) -> Self::References;
+    fn reset(references: &mut Self::References);
+    fn begin_picture(
+        references: &mut Self::References,
+        picture: &Self::Picture<'_>,
+    ) -> Result<D3D12Work<Self::Slots>, StreamRefused>;
+    // `None` for a picture that is not shown
+    fn end_picture(
+        references: &mut Self::References,
+        picture: &Self::Picture<'_>,
+        slots: Self::Slots,
+    ) -> Result<Option<PictureMeta>, StreamRefused>;
+    fn held_slots(references: &Self::References) -> Vec<usize>;
+}
+
+#[derive(Debug)]
+pub struct H264DecoderReferences(H264DecodeSession);
+
+#[derive(Debug)]
+pub struct H264DecoderSlots(H264PictureSlots);
+
+impl D3D12Codec for H264 {
+    const LOG_CATEGORY: &'static str = "D3D12H264Dec";
+    type References = H264DecoderReferences;
+    type Slots = H264DecoderSlots;
+
+    fn metadata() -> ElementMetadata {
+        ElementMetadata::new(
+            "Direct3D12 H.264 decoder",
+            "Codec/Decoder/Video/Hardware",
+            "Decodes H.264 on the GPU with the D3D12 video decode API",
+            crate::AARON_BOXER,
+        )
+    }
+
+    fn support(support: &D3D12DecodeSupport) -> &Result<(), D3D12VideoError> {
+        &support.h264
+    }
+
+    fn session_shape(sps: &H264Sps) -> Result<D3D12SessionShape, StreamRefused> {
+        // D3D12_VIDEO_DECODE_PROFILE_H264 decodes 8-bit 4:2:0 only
+        if sps.chroma_format_idc != 1 || sps.bit_depth_luma_minus8 != 0 {
+            return Err(StreamRefused("H.264 other than 8-bit 4:2:0"));
+        }
+        Ok(D3D12SessionShape {
+            profile: D3D12_VIDEO_DECODE_PROFILE_H264,
+            format: PictureFormat::EightBit,
+            coded_extent: sps.coded_extent(),
+            dpb_slots: h264_dpb_slots(sps),
+        })
+    }
+
+    fn references(sps: &H264Sps, _shape: &D3D12SessionShape) -> H264DecoderReferences {
+        H264DecoderReferences(H264DecodeSession::new(sps))
+    }
+
+    fn reset(references: &mut H264DecoderReferences) {
+        references.0.reset();
+    }
+
+    fn begin_picture(
+        references: &mut H264DecoderReferences,
+        picture: &H264Picture<'_>,
+    ) -> Result<D3D12Work<H264DecoderSlots>, StreamRefused> {
+        let visible = h264_visible_picture(&picture.sps)?;
+        let slots = references.0.begin_picture(picture)?;
+        let parameters = h264_picture_parameters(&DxvaH264Picture {
+            sps: &picture.sps,
+            pps: &picture.pps,
+            header: &picture.header,
+            order: &slots.order,
+            target_slot: slots.target,
+            references: &slots.references,
+        });
+        let slices = annex_b_slices(&picture.slices);
+        Ok(D3D12Work::Decode {
+            decode: D3D12Decode {
+                target: slots.target,
+                visible,
+                picture_parameters: dxva_bytes(&[parameters]),
+                scaling_matrices: Some(dxva_bytes(&[h264_flat_scaling_matrices()])),
+                slice_controls: slices.slice_controls,
+                bitstream: slices.bitstream,
+            },
+            slots: H264DecoderSlots(slots),
+        })
+    }
+
+    fn end_picture(
+        references: &mut H264DecoderReferences,
+        picture: &H264Picture<'_>,
+        slots: H264DecoderSlots,
+    ) -> Result<Option<PictureMeta>, StreamRefused> {
+        references.0.end_picture(picture, &slots.0).map(Some)
+    }
+
+    fn held_slots(references: &H264DecoderReferences) -> Vec<usize> {
+        references.0.held_slots()
+    }
+}
+
+#[derive(Debug)]
+pub struct H265DecoderReferences(H265References);
+
+#[derive(Debug)]
+pub struct H265DecoderSlots(H265PictureSlots);
+
+impl D3D12Codec for H265 {
+    const LOG_CATEGORY: &'static str = "D3D12H265Dec";
+    type References = H265DecoderReferences;
+    type Slots = H265DecoderSlots;
+
+    fn metadata() -> ElementMetadata {
+        ElementMetadata::new(
+            "Direct3D12 H.265 decoder",
+            "Codec/Decoder/Video/Hardware",
+            "Decodes H.265 on the GPU with the D3D12 video decode API",
+            crate::AARON_BOXER,
+        )
+    }
+
+    fn support(support: &D3D12DecodeSupport) -> &Result<(), D3D12VideoError> {
+        &support.h265
+    }
+
+    fn session_shape(sets: &H265ParameterSets) -> Result<D3D12SessionShape, StreamRefused> {
+        let sps = &sets.sps;
+        let (profile, format) = if sps.bit_depth_luma_minus8 == 0 {
+            (
+                D3D12_VIDEO_DECODE_PROFILE_HEVC_MAIN,
+                PictureFormat::EightBit,
+            )
+        } else {
+            (
+                D3D12_VIDEO_DECODE_PROFILE_HEVC_MAIN10,
+                PictureFormat::TenBit,
+            )
+        };
+        Ok(D3D12SessionShape {
+            profile,
+            format,
+            coded_extent: (
+                sps.pic_width_in_luma_samples,
+                sps.pic_height_in_luma_samples,
+            ),
+            // one more than the SPS asks for, up to the current picture and the references dxva.h lists
+            dpb_slots: (sps.max_dec_pic_buffering() + 1).min(DXVA_H265_REFERENCE_FRAMES + 1),
+        })
+    }
+
+    fn references(_sets: &H265ParameterSets, shape: &D3D12SessionShape) -> H265DecoderReferences {
+        H265DecoderReferences(H265References::new(shape.dpb_slots))
+    }
+
+    fn reset(references: &mut H265DecoderReferences) {
+        references.0.reset();
+    }
+
+    fn begin_picture(
+        references: &mut H265DecoderReferences,
+        picture: &H265Picture<'_>,
+    ) -> Result<D3D12Work<H265DecoderSlots>, StreamRefused> {
+        if references.0.skips(picture) {
+            return Ok(D3D12Work::Skip);
+        }
+        check_h265_parameter_sets(&picture.sets)?;
+        let visible = h265_visible_picture(&picture.sets.sps)?;
+        let slots = references.0.begin_picture(picture).ok_or(H265_DPB_FULL)?;
+        let slices = annex_b_slices(&picture.slices);
+        Ok(D3D12Work::Decode {
+            decode: D3D12Decode {
+                target: slots.target,
+                visible,
+                picture_parameters: dxva_bytes(&[h265_picture_parameters(picture, &slots)]),
+                scaling_matrices: h265_scaling_matrices(picture)
+                    .map(|matrices| dxva_bytes(&[matrices])),
+                slice_controls: slices.slice_controls,
+                bitstream: slices.bitstream,
+            },
+            slots: H265DecoderSlots(slots),
+        })
+    }
+
+    fn end_picture(
+        references: &mut H265DecoderReferences,
+        picture: &H265Picture<'_>,
+        slots: H265DecoderSlots,
+    ) -> Result<Option<PictureMeta>, StreamRefused> {
+        Ok(Some(references.0.end_picture(picture, &slots.0)))
+    }
+
+    fn held_slots(references: &H265DecoderReferences) -> Vec<usize> {
+        let held = references.0.active();
+        held.iter().map(|(slot, _)| *slot).collect()
+    }
+}
+
+// the coded size of a 1080p picture
+const SUPPORT_PROBE_CODED_EXTENT: (u32, u32) = (1920, 1088);
+
+/// Which codecs the D3D12 GPU decodes. Caps do not carry a bit depth, so a codec
+/// with a 10-bit profile here needs that profile too.
+#[derive(Debug, Clone)]
+pub struct D3D12DecodeSupport {
+    pub h264: Result<(), D3D12VideoError>,
+    pub h265: Result<(), D3D12VideoError>,
+}
+
+impl D3D12DecodeSupport {
+    pub fn get() -> &'static Self {
+        static SUPPORT: std::sync::OnceLock<D3D12DecodeSupport> = std::sync::OnceLock::new();
+        SUPPORT.get_or_init(Self::probe)
+    }
+
+    fn probe() -> Self {
+        let device = block_on(open_d3d12_decode_device());
+        let decodes = |configurations: &[(GUID, PictureFormat)]| {
+            let device = device.as_ref().map_err(Clone::clone)?;
+            for &(profile, format) in configurations {
+                device.texture_extent(&D3D12SessionShape {
+                    profile,
+                    format,
+                    coded_extent: SUPPORT_PROBE_CODED_EXTENT,
+                    dpb_slots: 1,
+                })?;
+            }
+            Ok(())
+        };
+        Self {
+            h264: decodes(&[(D3D12_VIDEO_DECODE_PROFILE_H264, PictureFormat::EightBit)]),
+            h265: decodes(&[
+                (
+                    D3D12_VIDEO_DECODE_PROFILE_HEVC_MAIN,
+                    PictureFormat::EightBit,
+                ),
+                (
+                    D3D12_VIDEO_DECODE_PROFILE_HEVC_MAIN10,
+                    PictureFormat::TenBit,
+                ),
+            ]),
+        }
+    }
+}
+
+struct D3D12Session<C: D3D12Codec> {
+    shape: D3D12SessionShape,
     decoder: ID3D12VideoDecoder,
     heap: ID3D12VideoDecoderHeap,
     texture_extent: (u32, u32),
-    picture: CropRectangle,
-    cropped_pool: Vec<Arc<DecodeTexture>>,
-    session: H264DecodeSession,
+    references: C::References,
     slot_textures: Vec<Option<Arc<DecodeTexture>>>,
     pool: Vec<Arc<DecodeTexture>>,
-    bitstreams: Vec<Option<(ID3D12Resource, usize)>>,
-    // wgpu-hal unloads d3d12.dll when its last device drops
-    device: D3D12DecodeDevice,
 }
 
-impl Drop for D3D12H264Decoder {
-    fn drop(&mut self) {
-        // D3D12 requires every resource a queued decode reads or writes to outlive it
-        if let Err(error) = self.device.wait_for_decodes() {
-            g2g_error!(
-                Target::category(D3D12Backend::LOG_CATEGORY),
-                "waiting for the last decodes failed: {error:?}"
-            );
-        }
-    }
-}
-
-impl core::fmt::Debug for D3D12H264Decoder {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("D3D12H264Decoder")
-            .field("texture_extent", &self.texture_extent)
-            .field("pool", &self.pool.len())
-            .finish_non_exhaustive()
-    }
-}
-
-impl D3D12H264Decoder {
-    pub fn new(device: D3D12DecodeDevice, sps: &H264Sps) -> Result<Self, D3D12VideoError> {
-        // D3D12_VIDEO_DECODE_PROFILE_H264 decodes 8-bit 4:2:0 only
-        if sps.chroma_format_idc != 1 || sps.bit_depth_luma_minus8 != 0 {
-            return Err(D3D12VideoError::StreamRefused(
-                "H.264 other than 8-bit 4:2:0",
-            ));
-        }
-        let (width, height) = sps.coded_extent();
-        let crop = h264_visible_picture(sps)?;
-        let texture_extent = device.h264_texture_extent(width, height)?;
-        let slots = h264_dpb_slots(sps);
+impl<C: D3D12Codec> D3D12Session<C> {
+    fn new(
+        device: &D3D12DecodeDevice,
+        parameters: &C::Parameters,
+        shape: D3D12SessionShape,
+    ) -> Result<Self, D3D12VideoError> {
+        let texture_extent = device.texture_extent(&shape)?;
         let decoder_desc = D3D12_VIDEO_DECODER_DESC {
             NodeMask: 0,
-            Configuration: H264_CONFIGURATION,
+            Configuration: decode_configuration(shape.profile),
         };
         let heap_desc = D3D12_VIDEO_DECODER_HEAP_DESC {
             NodeMask: 0,
-            Configuration: H264_CONFIGURATION,
+            Configuration: decode_configuration(shape.profile),
             DecodeWidth: texture_extent.0,
             DecodeHeight: texture_extent.1,
-            Format: DXGI_FORMAT_NV12,
+            Format: shape.format.dxgi(),
             FrameRate: SUPPORT_QUERY_FRAME_RATE,
             BitRate: 0,
-            MaxDecodePictureBufferCount: slots as u32,
+            MaxDecodePictureBufferCount: shape.dpb_slots as u32,
         };
         // SAFETY: the descriptors outlive the calls.
         let (decoder, heap) = unsafe {
@@ -589,41 +926,71 @@ impl D3D12H264Decoder {
             (decoder, heap)
         };
         Ok(Self {
-            device,
+            references: C::references(parameters, &shape),
+            slot_textures: alloc::vec![None; shape.dpb_slots],
+            pool: Vec::new(),
+            shape,
             decoder,
             heap,
             texture_extent,
-            picture: crop,
-            cropped_pool: Vec::new(),
-            session: H264DecodeSession::new(sps),
-            slot_textures: alloc::vec![None; slots],
-            pool: Vec::new(),
-            bitstreams: alloc::vec![None; DECODES_IN_FLIGHT],
         })
     }
 
-    pub fn reset(&mut self) {
-        self.session.reset();
-        self.slot_textures.fill(None);
+    fn release_unreferenced_textures(&mut self) {
+        let held = C::held_slots(&self.references);
+        for (slot, texture) in self.slot_textures.iter_mut().enumerate() {
+            if !held.contains(&slot) {
+                *texture = None;
+            }
+        }
     }
+}
 
-    pub fn gpu_context(&self) -> &GpuContext {
+const SESSION_STARTED: &str = "HardwareDec decodes only once a session has started";
+
+pub struct D3D12Backend<C: D3D12Codec> {
+    session: Option<D3D12Session<C>>,
+    cropped_pool: Vec<Arc<DecodeTexture>>,
+    bitstreams: Vec<Option<(ID3D12Resource, usize)>>,
+    // wgpu-hal unloads d3d12.dll when its last device drops
+    device: D3D12DecodeDevice,
+}
+
+impl<C: D3D12Codec> Drop for D3D12Backend<C> {
+    fn drop(&mut self) {
+        // D3D12 requires every resource a queued decode reads or writes to outlive it
+        if let Err(error) = self.device.wait_for_decodes() {
+            g2g_error!(
+                Target::category(C::LOG_CATEGORY),
+                "waiting for the last decodes failed: {error:?}"
+            );
+        }
+    }
+}
+
+impl<C: D3D12Codec> core::fmt::Debug for D3D12Backend<C> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("D3D12Backend")
+            .field("device", &self.device)
+            .field("shape", &self.session.as_ref().map(|session| session.shape))
+            .finish_non_exhaustive()
+    }
+}
+
+impl<C: D3D12Codec> D3D12Backend<C> {
+    fn gpu_context(&self) -> &GpuContext {
         self.device.gpu_context()
     }
 
-    pub fn picture_extent(&self) -> (u32, u32) {
-        (self.picture.width, self.picture.height)
-    }
-
-    pub fn wgpu_texture(&self, texture: &DecodeTexture) -> wgpu::Texture {
+    fn wgpu_texture(&self, texture: &DecodeTexture) -> wgpu::Texture {
         let (width, height) = texture.extent;
         let size = wgpu::Extent3d {
             width,
             height,
             depth_or_array_layers: 1,
         };
-        let format = wgpu::TextureFormat::NV12;
-        // SAFETY: the resource is an NV12 texture of `size` on this device, decoded
+        let format = texture.format.wgpu();
+        // SAFETY: the resource is a texture of `format` and `size` on this device, decoded
         // and back in COMMON state, which `UNINITIALIZED` maps to on D3D12.
         unsafe {
             let hal_texture = wgpu_hal::dx12::Device::texture_from_raw(
@@ -639,7 +1006,7 @@ impl D3D12H264Decoder {
                 .create_texture_from_hal::<wgpu_hal::api::Dx12>(
                     hal_texture,
                     &wgpu::TextureDescriptor {
-                        label: Some("d3d12-decode-nv12"),
+                        label: Some("d3d12-decode-two-plane"),
                         size,
                         mip_level_count: 1,
                         sample_count: 1,
@@ -653,9 +1020,9 @@ impl D3D12H264Decoder {
         }
     }
 
-    // tight NV12, luma rows then interleaved chroma rows
-    pub fn read_nv12(&self, texture: &DecodeTexture) -> Result<Vec<u8>, D3D12VideoError> {
-        let wgpu_texture = self.wgpu_texture(texture);
+    // tight NV12 or P010, luma rows then interleaved chroma rows
+    fn read_picture(&self, picture: &D3D12Picture) -> Result<Vec<u8>, D3D12VideoError> {
+        let wgpu_texture = self.wgpu_texture(&picture.texture);
         let gpu = self.gpu_context();
         let plane = |aspect, region, bytes_per_texel| {
             crate::gpu::read_texture_plane(
@@ -668,142 +1035,102 @@ impl D3D12H264Decoder {
             )
             .map_err(|_| D3D12VideoError::DeviceLost)
         };
-        let mut bytes = plane(wgpu::TextureAspect::Plane0, self.picture, 1)?;
+        let bytes_per_sample = picture.texture.format.bytes_per_sample();
+        let mut bytes = plane(
+            wgpu::TextureAspect::Plane0,
+            picture.visible,
+            bytes_per_sample,
+        )?;
         bytes.extend(plane(
             wgpu::TextureAspect::Plane1,
-            chroma_rectangle(self.picture),
-            2,
+            chroma_rectangle(picture.visible),
+            2 * bytes_per_sample,
         )?);
         Ok(bytes)
     }
 
-    pub fn picture_texture(
+    fn picture_texture(
         &mut self,
-        decoded: Arc<DecodeTexture>,
+        picture: D3D12Picture,
     ) -> Result<WgpuNv12Texture, D3D12VideoError> {
         let gpu = self.gpu_context().clone();
-        if (self.picture.left, self.picture.top) == (0, 0) {
-            let texture = self.wgpu_texture(&decoded);
+        let D3D12Picture { texture, visible } = picture;
+        if (visible.left, visible.top) == (0, 0) {
+            let wgpu_texture = self.wgpu_texture(&texture);
             return Ok(WgpuNv12Texture::with_recycle(
                 gpu.device,
                 gpu.queue,
-                texture,
-                Box::new(decoded),
+                wgpu_texture,
+                Box::new(texture),
             ));
         }
-        // wgpu NV12 textures must have an even size
+        // wgpu two-plane textures must have an even size
         let cropped_extent = (
-            self.picture.width.next_multiple_of(2),
-            self.picture.height.next_multiple_of(2),
+            visible.width.next_multiple_of(2),
+            visible.height.next_multiple_of(2),
         );
+        let same_kind = |pooled: &DecodeTexture| {
+            (pooled.format, pooled.extent) == (texture.format, cropped_extent)
+        };
+        // a new stream size leaves cropped textures of the old one in the pool
+        self.cropped_pool.retain(|pooled| same_kind(pooled));
         let cropped = take_from_pool(&mut self.cropped_pool, || {
-            decode_texture(&self.device, cropped_extent)
+            self.device.create_texture(texture.format, cropped_extent)
         })?;
         self.device
-            .copy_picture(&decoded.resource, &cropped.resource, self.picture)?;
-        let texture = self.wgpu_texture(&cropped);
+            .copy_picture(&texture.resource, &cropped.resource, visible)?;
+        let wgpu_texture = self.wgpu_texture(&cropped);
         Ok(WgpuNv12Texture::with_recycle(
             gpu.device,
             gpu.queue,
-            texture,
+            wgpu_texture,
             Box::new(cropped),
         ))
-    }
-
-    pub fn split_pictures<'s>(
-        &mut self,
-        au: &'s [u8],
-    ) -> Result<Vec<H264Picture<'s>>, D3D12VideoError> {
-        Ok(self.session.split_pictures(au)?)
-    }
-
-    pub fn decode_picture(
-        &mut self,
-        picture: &H264Picture<'_>,
-    ) -> Result<DecodedPicture, D3D12VideoError> {
-        let slots = self.session.begin_picture(picture)?;
-        let output = self.take_texture()?;
-        self.slot_textures[slots.target] = Some(output.clone());
-
-        let parameters = h264_picture_parameters(&DxvaH264Picture {
-            sps: &picture.sps,
-            pps: &picture.pps,
-            header: &picture.header,
-            order: &slots.order,
-            target_slot: slots.target,
-            references: &slots.references,
-        });
-        self.submit(&parameters, &picture.slices, &output.resource)?;
-        let meta = self.session.end_picture(picture, &slots)?;
-        let held = self.session.held_slots();
-        for (slot, texture) in self.slot_textures.iter_mut().enumerate() {
-            if !held.contains(&slot) {
-                *texture = None;
-            }
-        }
-        Ok(DecodedPicture {
-            meta,
-            texture: output,
-        })
-    }
-
-    fn take_texture(&mut self) -> Result<Arc<DecodeTexture>, D3D12VideoError> {
-        take_from_pool(&mut self.pool, || {
-            decode_texture(&self.device, self.texture_extent)
-        })
     }
 
     fn upload_bitstream(
         &mut self,
         slot: usize,
-        slices: &[&[u8]],
-    ) -> Result<(ID3D12Resource, usize, Vec<DxvaSliceH264Short>), D3D12VideoError> {
-        let mut bytes = Vec::new();
-        let mut slice_controls = Vec::with_capacity(slices.len());
-        for slice in slices {
-            let location = bytes.len();
-            bytes.extend_from_slice(&ANNEX_B_START_CODE);
-            bytes.extend_from_slice(slice);
-            slice_controls.push(DxvaSliceH264Short {
-                bitstream_data_location: location as u32,
-                slice_bytes_in_buffer: (bytes.len() - location) as u32,
-                bad_slice_chopping: 0,
-            });
-        }
-        let length = bytes.len();
-        bytes.resize(length.next_multiple_of(BITSTREAM_ALIGNMENT), 0);
+        bitstream: &[u8],
+    ) -> Result<ID3D12Resource, D3D12VideoError> {
+        let padded_length = bitstream.len().next_multiple_of(BITSTREAM_ALIGNMENT);
         let fits = self.bitstreams[slot]
             .as_ref()
-            .is_some_and(|(_, capacity)| *capacity >= bytes.len());
+            .is_some_and(|(_, capacity)| *capacity >= padded_length);
         if !fits {
-            let buffer = self.device.create_upload_buffer(bytes.len())?;
-            self.bitstreams[slot] = Some((buffer, bytes.len()));
+            let buffer = self.device.create_upload_buffer(padded_length)?;
+            self.bitstreams[slot] = Some((buffer, padded_length));
         }
         let (buffer, _) = self.bitstreams[slot]
             .as_ref()
             .expect("bitstream buffer allocated above");
         let mut mapped: *mut core::ffi::c_void = core::ptr::null_mut();
-        // SAFETY: the upload buffer holds at least `bytes.len()` bytes, the decode that
+        // SAFETY: the upload buffer holds at least `padded_length` bytes, the decode that
         // last read it finished (`free_decode_slot`), and the mapping is released here.
         unsafe {
             buffer.Map(0, None, Some(&mut mapped))?;
-            core::ptr::copy_nonoverlapping(bytes.as_ptr(), mapped.cast::<u8>(), bytes.len());
+            let bytes = mapped.cast::<u8>();
+            core::ptr::copy_nonoverlapping(bitstream.as_ptr(), bytes, bitstream.len());
+            core::ptr::write_bytes(
+                bytes.add(bitstream.len()),
+                0,
+                padded_length - bitstream.len(),
+            );
             buffer.Unmap(0, None);
         }
-        Ok((buffer.clone(), length, slice_controls))
+        Ok(buffer.clone())
     }
 
     fn submit(
         &mut self,
-        parameters: &crate::dxva::DxvaPictureParametersH264,
-        slices: &[&[u8]],
+        decode: &D3D12Decode,
         output: &ID3D12Resource,
     ) -> Result<(), D3D12VideoError> {
         let slot = self.device.free_decode_slot()?;
-        let (bitstream, bitstream_length, slice_controls) = self.upload_bitstream(slot, slices)?;
-        let scaling_matrices = h264_flat_scaling_matrices();
+        let bitstream = self.upload_bitstream(slot, &decode.bitstream)?;
+        let session = self.session.as_ref().expect(SESSION_STARTED);
         // slots without a picture, such as frames a frame_num gap inferred, point at the output texture
-        let mut reference_textures: Vec<Option<ID3D12Resource>> = self
+        let mut reference_textures: Vec<Option<ID3D12Resource>> = session
             .slot_textures
             .iter()
             .map(|texture| {
@@ -816,35 +1143,40 @@ impl D3D12H264Decoder {
             .collect();
         let mut reference_subresources = alloc::vec![0u32; reference_textures.len()];
         let mut distinct_references: Vec<&ID3D12Resource> = Vec::new();
-        for texture in self.slot_textures.iter().flatten() {
+        for texture in session.slot_textures.iter().flatten() {
             let resource = &texture.resource;
             if resource != output && !distinct_references.contains(&resource) {
                 distinct_references.push(resource);
             }
         }
 
+        let arguments = [
+            (
+                D3D12_VIDEO_DECODE_ARGUMENT_TYPE_PICTURE_PARAMETERS,
+                Some(&decode.picture_parameters),
+            ),
+            (
+                D3D12_VIDEO_DECODE_ARGUMENT_TYPE_INVERSE_QUANTIZATION_MATRIX,
+                decode.scaling_matrices.as_ref(),
+            ),
+            (
+                D3D12_VIDEO_DECODE_ARGUMENT_TYPE_SLICE_CONTROL,
+                Some(&decode.slice_controls),
+            ),
+        ];
         let mut frame_arguments: [D3D12_VIDEO_DECODE_FRAME_ARGUMENT; 10] = Default::default();
-        frame_arguments[0] = D3D12_VIDEO_DECODE_FRAME_ARGUMENT {
-            Type: D3D12_VIDEO_DECODE_ARGUMENT_TYPE_PICTURE_PARAMETERS,
-            Size: size_of_val(parameters) as u32,
-            pData: (parameters as *const crate::dxva::DxvaPictureParametersH264)
-                .cast_mut()
-                .cast(),
-        };
-        frame_arguments[1] = D3D12_VIDEO_DECODE_FRAME_ARGUMENT {
-            Type: D3D12_VIDEO_DECODE_ARGUMENT_TYPE_INVERSE_QUANTIZATION_MATRIX,
-            Size: size_of_val(&scaling_matrices) as u32,
-            pData: (&scaling_matrices as *const crate::dxva::DxvaScalingMatricesH264)
-                .cast_mut()
-                .cast(),
-        };
-        frame_arguments[2] = D3D12_VIDEO_DECODE_FRAME_ARGUMENT {
-            Type: D3D12_VIDEO_DECODE_ARGUMENT_TYPE_SLICE_CONTROL,
-            Size: (size_of::<DxvaSliceH264Short>() * slice_controls.len()) as u32,
-            pData: slice_controls.as_ptr().cast_mut().cast(),
-        };
+        let mut argument_count = 0;
+        for (argument_type, bytes) in arguments {
+            let Some(bytes) = bytes else { continue };
+            frame_arguments[argument_count] = D3D12_VIDEO_DECODE_FRAME_ARGUMENT {
+                Type: argument_type,
+                Size: bytes.len() as u32,
+                pData: bytes.as_ptr().cast_mut().cast(),
+            };
+            argument_count += 1;
+        }
         let input = D3D12_VIDEO_DECODE_INPUT_STREAM_ARGUMENTS {
-            NumFrameArguments: 3,
+            NumFrameArguments: argument_count as u32,
             FrameArguments: frame_arguments,
             ReferenceFrames: D3D12_VIDEO_DECODE_REFERENCE_FRAMES {
                 NumTexture2Ds: reference_textures.len() as u32,
@@ -855,9 +1187,9 @@ impl D3D12H264Decoder {
             CompressedBitstream: D3D12_VIDEO_DECODE_COMPRESSED_BITSTREAM {
                 pBuffer: ManuallyDrop::new(Some(bitstream)),
                 Offset: 0,
-                Size: bitstream_length as u64,
+                Size: decode.bitstream.len() as u64,
             },
-            pHeap: ManuallyDrop::new(Some(self.heap.clone())),
+            pHeap: ManuallyDrop::new(Some(session.heap.clone())),
         };
         let output_arguments = D3D12_VIDEO_DECODE_OUTPUT_STREAM_ARGUMENTS {
             pOutputTexture2D: ManuallyDrop::new(Some(output.clone())),
@@ -913,7 +1245,7 @@ impl D3D12H264Decoder {
             self.device.command_list.ResourceBarrier(&before);
             self.device
                 .command_list
-                .DecodeFrame(&self.decoder, &output_arguments, &input);
+                .DecodeFrame(&session.decoder, &output_arguments, &input);
             self.device.command_list.ResourceBarrier(&after);
             self.device.command_list.Close()
         };
@@ -930,8 +1262,8 @@ impl D3D12H264Decoder {
     }
 }
 
-fn decode_refused(error: D3D12VideoError) -> G2gError {
-    let target = Target::category(D3D12Backend::LOG_CATEGORY);
+fn decode_refused<C: D3D12Codec>(error: D3D12VideoError) -> G2gError {
+    let target = Target::category(C::LOG_CATEGORY);
     match error {
         D3D12VideoError::StreamRefused(reason) => {
             g2g_error!(target, "cannot decode this stream: {reason}")
@@ -941,93 +1273,56 @@ fn decode_refused(error: D3D12VideoError) -> G2gError {
         }
         D3D12VideoError::NoD3D12Adapter => g2g_error!(
             target,
-            "no D3D12 GPU with NV12 textures was found, which d3d12h264dec needs"
+            "no D3D12 GPU with NV12 textures was found, which this decoder needs"
         ),
         other => g2g_error!(target, "the GPU refused to decode this stream: {other:?}"),
     }
     G2gError::CapsMismatch
 }
 
-// the coded size of a 1080p H.264 picture
-const SUPPORT_PROBE_CODED_EXTENT: (u32, u32) = (1920, 1088);
-
-#[derive(Debug)]
-pub struct D3D12Backend {
-    device: Option<D3D12DecodeDevice>,
-    decoder: Option<D3D12H264Decoder>,
-}
-
-impl D3D12Backend {
-    fn gpu_context(&self) -> Option<&GpuContext> {
-        match (&self.decoder, &self.device) {
-            (Some(decoder), _) => Some(decoder.gpu_context()),
-            (None, Some(device)) => Some(device.gpu_context()),
-            (None, None) => None,
-        }
-    }
-
-    fn session(&mut self) -> &mut D3D12H264Decoder {
-        self.decoder
-            .as_mut()
-            .expect("H264HardwareDec decodes only once a session has started")
-    }
-}
-
-impl H264HardwareDecoder for D3D12Backend {
-    type Picture = Arc<DecodeTexture>;
+impl<C: D3D12Codec> HardwareDecoder for D3D12Backend<C> {
+    type Codec = C;
+    type Picture = D3D12Picture;
     type Error = D3D12VideoError;
-    const LOG_CATEGORY: &'static str = "D3D12H264Dec";
+    const LOG_CATEGORY: &'static str = C::LOG_CATEGORY;
     const OUTPUT_DOMAINS: DomainSet =
         DomainSet::only(MemoryDomainKind::WgpuTexture).with(MemoryDomainKind::System);
 
     fn metadata() -> ElementMetadata {
-        ElementMetadata::new(
-            "Direct3D12 H.264 decoder",
-            "Codec/Decoder/Video/Hardware",
-            "Decodes H.264 on the GPU with the D3D12 video decode API",
-            crate::AARON_BOXER,
-        )
+        C::metadata()
     }
 
-    fn decodes_h264() -> bool {
-        static DECODES_H264: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *DECODES_H264.get_or_init(|| {
-            block_on(open_d3d12_decode_device())
-                .and_then(|device| {
-                    let (width, height) = SUPPORT_PROBE_CODED_EXTENT;
-                    device.h264_texture_extent(width, height)
-                })
-                .is_ok()
-        })
+    fn is_supported() -> bool {
+        C::support(D3D12DecodeSupport::get()).is_ok()
     }
 
     fn open() -> Result<Self, D3D12VideoError> {
         let device = block_on(open_d3d12_decode_device())?;
         crate::gpu::publish_producer_context(device.gpu_context().clone());
         Ok(Self {
-            device: Some(device),
-            decoder: None,
+            session: None,
+            cropped_pool: Vec::new(),
+            bitstreams: alloc::vec![None; DECODES_IN_FLIGHT],
+            device,
         })
+    }
+
+    fn needs_new_session(&self, parameters: &C::Parameters) -> Result<bool, D3D12VideoError> {
+        let shape = C::session_shape(parameters)?;
+        Ok(self.session.as_ref().map(|session| session.shape) != Some(shape))
     }
 
     fn start_session(
         &mut self,
-        sps: &H264Sps,
+        parameters: &C::Parameters,
         _reorder_depth: usize,
     ) -> Result<(), D3D12VideoError> {
-        if self.decoder.is_some() {
-            return Ok(());
-        }
-        // a failed session start drops the device it was given
-        let device = self.device.take().ok_or(D3D12VideoError::StreamRefused(
-            "an earlier SPS failed to start a decode session",
-        ))?;
-        self.decoder = Some(D3D12H264Decoder::new(device, sps)?);
+        // D3D12 requires the heap and textures of the session before to outlive its decodes
+        self.device.wait_for_decodes()?;
+        self.session = None;
+        let shape = C::session_shape(parameters)?;
+        self.session = Some(D3D12Session::new(&self.device, parameters, shape)?);
         Ok(())
-    }
-
-    fn has_session(&self) -> bool {
-        self.decoder.is_some()
     }
 
     fn poll_free_picture(&self, _cx: &mut core::task::Context<'_>) -> core::task::Poll<()> {
@@ -1035,72 +1330,85 @@ impl H264HardwareDecoder for D3D12Backend {
         core::task::Poll::Ready(())
     }
 
-    fn split_pictures<'s>(
-        &mut self,
-        access_unit: &'s [u8],
-    ) -> Result<Vec<H264Picture<'s>>, D3D12VideoError> {
-        self.session().split_pictures(access_unit)
-    }
-
     fn decode_picture(
         &mut self,
-        picture: &H264Picture<'_>,
-    ) -> Result<(PictureMeta, Arc<DecodeTexture>), D3D12VideoError> {
-        let decoded = self.session().decode_picture(picture)?;
-        Ok((decoded.meta, decoded.texture))
+        picture: &C::Picture<'_>,
+    ) -> Result<Option<(PictureMeta, D3D12Picture)>, D3D12VideoError> {
+        let session = self.session.as_mut().expect(SESSION_STARTED);
+        let D3D12Work::Decode { decode, slots } =
+            C::begin_picture(&mut session.references, picture)?
+        else {
+            return Ok(None);
+        };
+        let output = take_from_pool(&mut session.pool, || {
+            self.device
+                .create_texture(session.shape.format, session.texture_extent)
+        })?;
+        session.slot_textures[decode.target] = Some(output.clone());
+        self.submit(&decode, &output.resource)?;
+        let session = self.session.as_mut().expect(SESSION_STARTED);
+        let meta = C::end_picture(&mut session.references, picture, slots)?;
+        session.release_unreferenced_textures();
+        Ok(meta.map(|meta| {
+            (
+                meta,
+                D3D12Picture {
+                    texture: output,
+                    visible: decode.visible,
+                },
+            )
+        }))
     }
 
     fn reset(&mut self) {
-        if let Some(decoder) = self.decoder.as_mut() {
-            decoder.reset();
+        if let Some(session) = self.session.as_mut() {
+            C::reset(&mut session.references);
+            session.slot_textures.fill(None);
         }
     }
 
-    fn picture_extent(&self) -> (u32, u32) {
-        self.decoder
-            .as_ref()
-            .expect("H264HardwareDec emits pictures only once a session has started")
-            .picture_extent()
+    fn picture_extent(&self, picture: &D3D12Picture) -> (u32, u32) {
+        (picture.visible.width, picture.visible.height)
     }
 
     fn output(
         &mut self,
-        picture: Arc<DecodeTexture>,
+        picture: D3D12Picture,
         domain: MemoryDomainKind,
     ) -> Result<MemoryDomain, D3D12VideoError> {
-        let decoder = self.session();
-        let (width, height) = decoder.picture_extent();
         if domain == MemoryDomainKind::WgpuTexture {
+            let (width, height) = self.picture_extent(&picture);
             // the pool reuses a texture only once this frame drops its reference
-            let keep = decoder.picture_texture(picture)?;
+            let keep = self.picture_texture(picture)?;
             return Ok(MemoryDomain::WgpuTexture(OwnedWgpuTexture::new(
                 width,
                 height,
                 Arc::new(keep),
             )));
         }
-        let bytes = decoder.read_nv12(&picture)?;
+        let bytes = self.read_picture(&picture)?;
         Ok(MemoryDomain::System(SystemSlice::from_boxed(
             bytes.into_boxed_slice(),
         )))
     }
 
-    fn stream_refusal(error: &D3D12VideoError) -> Option<&'static str> {
+    fn stream_refusal(error: &D3D12VideoError) -> Option<StreamRefused> {
         match error {
-            D3D12VideoError::StreamRefused(reason) => Some(reason),
+            D3D12VideoError::StreamRefused(reason) => Some(StreamRefused(reason)),
             _ => None,
         }
     }
 
     fn refused(error: D3D12VideoError) -> G2gError {
-        decode_refused(error)
+        decode_refused::<C>(error)
     }
 }
 
-pub type D3D12H264Dec = H264HardwareDec<D3D12Backend>;
+pub type D3D12H264Dec = HardwareDec<D3D12Backend<H264>>;
+pub type D3D12H265Dec = HardwareDec<D3D12Backend<H265>>;
 
-impl D3D12H264Dec {
+impl<C: D3D12Codec> HardwareDec<D3D12Backend<C>> {
     pub fn gpu_context(&self) -> Option<&GpuContext> {
-        self.decoder().and_then(D3D12Backend::gpu_context)
+        self.decoder().map(D3D12Backend::gpu_context)
     }
 }

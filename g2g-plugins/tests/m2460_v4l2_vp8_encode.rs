@@ -7,8 +7,8 @@
 #[path = "common/annexb.rs"]
 mod annexb;
 mod decode_ref;
-#[path = "common/h264_hardware_decode.rs"]
-mod h264_hardware_decode;
+#[path = "common/hardware_decode.rs"]
+mod hardware_decode;
 #[path = "common/v4l2_encode.rs"]
 mod v4l2_encode;
 

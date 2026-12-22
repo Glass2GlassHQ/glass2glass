@@ -3,7 +3,7 @@
 #
 # SPDX-License-Identifier: MPL-2.0
 
-# Software reference dumps for the Vulkan decode tests (M1182): one raw planar
+# Software reference dumps for the Vulkan and D3D12 decode tests (M1182): one raw planar
 # ffmpeg decode per fixture, written as <fixture stem>.yuv into the output
 # directory, every decoded frame once and at its own size. Point G2G_VULKAN_REF_DIR at that directory and the tests compare
 # their hardware output against these bit for bit instead of checking geometry
@@ -38,6 +38,10 @@ FIXTURES=(
   "h264_304x180_crop.h264 yuv420p"
   "h265_320x180.hevc yuv420p"
   "h265_304x180_main10_crop.hevc yuv420p10le"
+  "h265_320x180_slices.hevc yuv420p"
+  "h265_320x192_main10.hevc yuv420p10le"
+  "h265_320x192_tiles_2x2.hevc yuv420p"
+  "LTRPSPS_A_Qualcomm_1.bit yuv420p"
   "av1-1-b8-22-svc-L2T2_2tu.ivf yuv420p"
   "av1_320x256_l2t3_op0_base.ivf yuv420p"
   "av1_192x192_coded_96x96.ivf yuv420p"

@@ -64,6 +64,30 @@ pub(crate) fn access_units(data: &[u8]) -> Vec<Vec<u8>> {
     aus
 }
 
+// a slice segment that opens a picture, or a parameter set or SEI after a slice, opens the next access unit
+pub(crate) fn access_units_h265(data: &[u8]) -> Vec<Vec<u8>> {
+    const FIRST_NON_VCL_TYPE: u8 = 32;
+    const PREFIX_SEI_TYPE: u8 = 39;
+    let mut access_units: Vec<Vec<u8>> = Vec::new();
+    let mut has_slice = false;
+    for nal in nal_payloads(data) {
+        let nal_type = (nal[0] >> 1) & 0x3F;
+        let is_slice = nal_type < FIRST_NON_VCL_TYPE;
+        let opens_picture = is_slice && nal[2] & 0x80 != 0;
+        let opens_access_unit =
+            opens_picture || (FIRST_NON_VCL_TYPE..=PREFIX_SEI_TYPE).contains(&nal_type);
+        if access_units.is_empty() || (has_slice && opens_access_unit) {
+            access_units.push(Vec::new());
+            has_slice = false;
+        }
+        let access_unit = access_units.last_mut().expect("pushed above");
+        access_unit.extend_from_slice(&[0, 0, 0, 1]);
+        access_unit.extend_from_slice(&nal);
+        has_slice |= is_slice;
+    }
+    access_units
+}
+
 pub(crate) fn h265_parameter_sets(data: &[u8]) -> [Vec<u8>; 3] {
     let without_start_codes: Vec<Vec<u8>> = nals(data)
         .into_iter()

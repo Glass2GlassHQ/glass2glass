@@ -345,28 +345,49 @@ fn parse_sps_reorder(rbsp: &[u8]) -> Option<u8> {
     // grows its reorder buffer at runtime and drops the GOP's leading pictures if
     // we seed too low). Baseline takes the same level-derived DPB bound below.
     let (head, mut br) = parse_h264_sps_head(rbsp)?;
-    // POC type 2 pins output order to decode order (H.264 8.2.1.3), a proof the
-    // stream cannot reorder, so the level DPB seed below would only buy latency
-    // (5 frames at 720p). Live encoders with B-frames off emit this type.
-    if head.poc.pic_order_cnt_type == 2 {
-        return Some(0);
-    }
-    let pic_width_in_mbs = head.pic_width_in_mbs_minus1.saturating_add(1);
-    let pic_height_in_map_units = head.pic_height_in_map_units_minus1.saturating_add(1);
-    let frame_height_in_mbs = (2u32.saturating_sub(u32::from(head.poc.frame_mbs_only_flag)))
-        .saturating_mul(pic_height_in_map_units);
-    let pic_size_in_mbs = pic_width_in_mbs.saturating_mul(frame_height_in_mbs).max(1);
-    let level_dpb_frames = max_dpb_mbs(head.level_idc) / pic_size_in_mbs;
-    // streams that understate their level still buffer what the VUI and the reference count need
-    let declared_dpb_frames = match br.read_bit() {
-        Some(1) => parse_vui(&mut br).1.max_dec_frame_buffering.unwrap_or(0),
-        _ => 0,
+    let reorder = ReorderDepthFields {
+        level_idc: head.level_idc,
+        pic_order_cnt_type: head.poc.pic_order_cnt_type,
+        max_num_ref_frames: head.max_num_ref_frames,
+        pic_width_in_mbs: head.pic_width_in_mbs_minus1.saturating_add(1),
+        frame_height_in_mbs: (2u32.saturating_sub(u32::from(head.poc.frame_mbs_only_flag)))
+            .saturating_mul(head.pic_height_in_map_units_minus1.saturating_add(1)),
     };
-    let dpb_frames = level_dpb_frames
-        .max(u32::from(declared_dpb_frames))
-        .max(head.max_num_ref_frames)
-        .min(16);
-    Some(dpb_frames as u8)
+    let max_dec_frame_buffering = match br.read_bit() {
+        Some(1) => parse_vui(&mut br).1.max_dec_frame_buffering,
+        _ => None,
+    };
+    Some(reorder.depth(max_dec_frame_buffering))
+}
+
+struct ReorderDepthFields {
+    level_idc: u8,
+    pic_order_cnt_type: u8,
+    max_num_ref_frames: u32,
+    pic_width_in_mbs: u32,
+    frame_height_in_mbs: u32,
+}
+
+impl ReorderDepthFields {
+    fn depth(&self, max_dec_frame_buffering: Option<u8>) -> u8 {
+        // POC type 2 pins output order to decode order (H.264 8.2.1.3), a proof the
+        // stream cannot reorder, so the level DPB seed below would only buy latency
+        // (5 frames at 720p). Live encoders with B-frames off emit this type.
+        if self.pic_order_cnt_type == 2 {
+            return 0;
+        }
+        let pic_size_in_mbs = self
+            .pic_width_in_mbs
+            .saturating_mul(self.frame_height_in_mbs)
+            .max(1);
+        let level_dpb_frames = max_dpb_mbs(self.level_idc) / pic_size_in_mbs;
+        // streams that understate their level still buffer what the VUI and the reference count need
+        let dpb_frames = level_dpb_frames
+            .max(u32::from(max_dec_frame_buffering.unwrap_or(0)))
+            .max(self.max_num_ref_frames)
+            .min(16);
+        dpb_frames as u8
+    }
 }
 
 fn max_macroblocks_per_second(level_idc: u8) -> u64 {
@@ -496,11 +517,28 @@ pub struct H264Sps {
     /// bound on how many frames decode ahead of display. `None` when the VUI
     /// carries no restriction block (callers fall back to the DPB size).
     pub max_num_reorder_frames: Option<u8>,
+    pub max_dec_frame_buffering: Option<u8>,
 }
 
 impl H264Sps {
     pub(crate) fn fields_per_frame(&self) -> u32 {
         2 - u32::from(self.frame_mbs_only_flag)
+    }
+
+    #[cfg(any(
+        all(target_os = "windows", feature = "d3d12-decode"),
+        all(target_os = "linux", feature = "v4l2")
+    ))]
+    pub(crate) fn reorder_depth(&self) -> u8 {
+        ReorderDepthFields {
+            level_idc: self.level_idc,
+            pic_order_cnt_type: self.pic_order_cnt_type,
+            max_num_ref_frames: u32::from(self.max_num_ref_frames),
+            pic_width_in_mbs: self.pic_width_in_mbs_minus1 + 1,
+            frame_height_in_mbs: (self.pic_height_in_map_units_minus1 + 1)
+                * self.fields_per_frame(),
+        }
+        .depth(self.max_dec_frame_buffering)
     }
 
     // a field-coded map unit is two macroblocks tall
@@ -593,16 +631,16 @@ pub fn parse_h264_sps(rbsp: &[u8]) -> Result<H264Sps, StreamRefused> {
     // VUI (optional): read the colour description for the YUV -> RGB conversion,
     // then continue to the bitstream-restriction reorder bound. Best-effort: a
     // truncated / absent VUI leaves the colour unspecified and the bound `None`.
-    let (signal, max_num_reorder_frames) = if br.read_bit().unwrap_or(0) == 1 {
+    let (signal, vui_tail) = if br.read_bit().unwrap_or(0) == 1 {
         match read_vui_head(&mut br) {
             Some(head) => (
                 head.signal_type.unwrap_or(VideoSignalType::UNSPECIFIED),
-                read_h264_vui_tail(&mut br).max_num_reorder_frames,
+                read_h264_vui_tail(&mut br),
             ),
-            None => (VideoSignalType::UNSPECIFIED, None),
+            None => (VideoSignalType::UNSPECIFIED, H264VuiTail::default()),
         }
     } else {
-        (VideoSignalType::UNSPECIFIED, None)
+        (VideoSignalType::UNSPECIFIED, H264VuiTail::default())
     };
     let [crop_l, crop_r, crop_t, crop_b] = head.frame_crop_offsets;
 
@@ -637,7 +675,8 @@ pub fn parse_h264_sps(rbsp: &[u8]) -> Result<H264Sps, StreamRefused> {
         transfer_characteristics: signal.transfer_characteristics,
         matrix_coefficients: signal.matrix_coefficients,
         video_full_range_flag: signal.video_full_range_flag,
-        max_num_reorder_frames,
+        max_num_reorder_frames: vui_tail.max_num_reorder_frames,
+        max_dec_frame_buffering: vui_tail.max_dec_frame_buffering,
     })
 }
 

@@ -463,12 +463,14 @@ pub(crate) struct H265ParameterSetTable {
 }
 
 impl H265ParameterSetTable {
+    #[cfg(feature = "vulkan-video")]
     pub(crate) fn of(ps: &H265ParameterSets) -> Self {
         let mut table = Self::default();
         table.insert_sets(ps);
         table
     }
 
+    #[cfg(feature = "vulkan-video")]
     pub(crate) fn insert_sets(&mut self, ps: &H265ParameterSets) {
         self.vps
             .insert(ps.vps.vps_video_parameter_set_id, ps.vps.clone());

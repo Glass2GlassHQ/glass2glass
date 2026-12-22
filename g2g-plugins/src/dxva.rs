@@ -7,6 +7,19 @@ use core::mem::{offset_of, size_of};
 use crate::h264dpb::{H264PictureOrder, RefPic};
 use crate::h264parse::{H264Pps, H264SliceHeader, H264Sps};
 
+/// A `dxva.h` struct the driver reads as bytes.
+///
+/// # Safety
+/// The type has no padding bytes.
+pub(crate) unsafe trait DxvaStruct: Copy {}
+
+// SAFETY: a packed struct has no padding.
+unsafe impl DxvaStruct for DxvaPictureParametersH264 {}
+// SAFETY: a packed struct has no padding.
+unsafe impl DxvaStruct for DxvaScalingMatricesH264 {}
+// SAFETY: a packed struct has no padding.
+unsafe impl DxvaStruct for DxvaSliceShort {}
+
 // dxva.h packs these structs to one byte (`#pragma pack(push, 1)`)
 #[repr(C, packed)]
 #[derive(Debug, Clone, Copy)]
@@ -81,23 +94,24 @@ pub(crate) struct DxvaScalingMatricesH264 {
 const _: () = assert!(size_of::<DxvaScalingMatricesH264>() == 224);
 const _: () = assert!(offset_of!(DxvaScalingMatricesH264, scaling_lists_8x8) == 96);
 
+// dxva.h `DXVA_Slice_H264_Short` and `DXVA_Slice_HEVC_Short` have the same layout
 #[repr(C, packed)]
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct DxvaSliceH264Short {
+pub(crate) struct DxvaSliceShort {
     pub(crate) bitstream_data_location: u32,
     pub(crate) slice_bytes_in_buffer: u32,
     pub(crate) bad_slice_chopping: u16,
 }
 
-const _: () = assert!(size_of::<DxvaSliceH264Short>() == 10);
-const _: () = assert!(offset_of!(DxvaSliceH264Short, slice_bytes_in_buffer) == 4);
-const _: () = assert!(offset_of!(DxvaSliceH264Short, bad_slice_chopping) == 8);
+const _: () = assert!(size_of::<DxvaSliceShort>() == 10);
+const _: () = assert!(offset_of!(DxvaSliceShort, slice_bytes_in_buffer) == 4);
+const _: () = assert!(offset_of!(DxvaSliceShort, bad_slice_chopping) == 8);
 
 pub(crate) const DXVA_H264_REFERENCE_FRAMES: usize = 16;
 
 // dxva.h `DXVA_PicEntry_H264`: `Index7Bits` in the low seven bits, `AssociatedFlag` in the top bit
 const DXVA_PICTURE_ENTRY_ASSOCIATED_FLAG: u8 = 0x80;
-const DXVA_PICTURE_ENTRY_UNUSED: u8 = 0xff;
+pub(crate) const DXVA_PICTURE_ENTRY_UNUSED: u8 = 0xff;
 
 // MSVC allocates the `wBitFields` members of dxva.h from the least significant bit up
 const PICTURE_FLAG_FIELD_PIC: u16 = 1 << 0;
@@ -126,7 +140,7 @@ pub(crate) struct DxvaH264Picture<'a> {
     pub(crate) references: &'a [(usize, RefPic)],
 }
 
-fn picture_entry(slot: usize, associated_flag: bool) -> u8 {
+pub(crate) fn picture_entry(slot: usize, associated_flag: bool) -> u8 {
     let index = u8::try_from(slot).expect("DPB slots fit the seven-bit DXVA picture index");
     assert!(
         index < DXVA_PICTURE_ENTRY_ASSOCIATED_FLAG,

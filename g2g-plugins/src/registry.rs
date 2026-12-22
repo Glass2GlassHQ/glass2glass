@@ -2409,6 +2409,11 @@ const D3D12H264DEC_FRAME_COST: g2g_core::runtime::FrameCost = g2g_core::runtime:
     fixed_us: 5800,
     per_megapixel_us: 0,
 };
+#[cfg(all(target_os = "windows", feature = "d3d12-decode"))]
+const D3D12H265DEC_FRAME_COST: g2g_core::runtime::FrameCost = g2g_core::runtime::FrameCost {
+    fixed_us: 5800,
+    per_megapixel_us: 0,
+};
 #[cfg(all(target_os = "linux", feature = "v4l2"))]
 const V4L2SLH264DEC_FRAME_COST: g2g_core::runtime::FrameCost = g2g_core::runtime::FrameCost {
     fixed_us: 0,
@@ -2794,6 +2799,16 @@ fn register_autoplug_candidates(reg: &mut Registry) {
         .accepting_input(crate::d3d12videodec::D3D12H264Dec::accepts_input)
         .cost(D3D12H264DEC_FRAME_COST),
     );
+    #[cfg(all(target_os = "windows", feature = "d3d12-decode"))]
+    reg.register(
+        ElementFactory::of::<crate::d3d12videodec::D3D12H265Dec>("d3d12h265dec", |_| {
+            Box::new(crate::d3d12videodec::D3D12H265Dec::new())
+        })
+        .produces(g2g_core::MemoryDomainKind::WgpuTexture)
+        .hardware()
+        .accepting_input(crate::d3d12videodec::D3D12H265Dec::accepts_input)
+        .cost(D3D12H265DEC_FRAME_COST),
+    );
     #[cfg(all(target_os = "linux", feature = "v4l2"))]
     reg.register(
         ElementFactory::of::<crate::v4l2h264dec::V4l2SlH264Dec>("v4l2slh264dec", |_| {
@@ -2925,6 +2940,13 @@ fn register_autoplug_candidates(reg: &mut Registry) {
     reg.register_launch(
         LaunchFactory::of::<crate::d3d12videodec::D3D12H264Dec>("d3d12h264dec", || {
             Box::new(crate::d3d12videodec::D3D12H264Dec::new())
+        })
+        .with_experimental(),
+    );
+    #[cfg(all(target_os = "windows", feature = "d3d12-decode"))]
+    reg.register_launch(
+        LaunchFactory::of::<crate::d3d12videodec::D3D12H265Dec>("d3d12h265dec", || {
+            Box::new(crate::d3d12videodec::D3D12H265Dec::new())
         })
         .with_experimental(),
     );
@@ -3631,6 +3653,7 @@ pub static FEATURE_GATED_ELEMENTS: &[FeatureGatedElement] = &{
         "d3d11screencapturesrc" => "d3d11-screen-capture" on "windows";
         "d3d11convert" => "d3d11-convert" on "windows";
         "d3d12h264dec" => "d3d12-decode" on "windows";
+        "d3d12h265dec" => "d3d12-decode" on "windows";
         "wasapisink" => "wasapi-sink" on "windows";
     }
 };

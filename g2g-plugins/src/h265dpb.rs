@@ -5,6 +5,8 @@
 use crate::annexb::{h265_nal_type, nal_units_any};
 use crate::displayorder::{H265DpbOccupancy, PictureMeta, MAX_DPB_SLOTS};
 #[cfg(all(target_os = "windows", feature = "d3d12-decode"))]
+use crate::h264dpb::{crop_rectangle, CHROMA_420_CROP_UNIT};
+#[cfg(all(target_os = "windows", feature = "d3d12-decode"))]
 use crate::h265parametersets::MISSING_H265_PARAMETER_SET;
 use crate::h265parametersets::{
     h265_is_rasl, h265_is_slice, h265_nal_layer_id, h265_poc_context,
@@ -14,6 +16,8 @@ use crate::h265parametersets::{
 };
 use crate::h265parse::H265LtEntry;
 use crate::streamrefused::StreamRefused;
+#[cfg(all(target_os = "windows", feature = "d3d12-decode"))]
+use g2g_core::meta::CropRectangle;
 
 /// A reference picture held in an H.265 DPB slot, keyed by picture-order-count
 /// (H.265 reference lists match on POC, not `FrameNum`).
@@ -26,6 +30,7 @@ pub(crate) struct H265RefPic {
 
 /// The SPS fields a decode session and its DPB are sized from: a new SPS that
 /// differs in any of them needs a new session, any other change does not.
+#[cfg(feature = "vulkan-video")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct H265SessionShape {
     pub(crate) picture_size: (u32, u32),
@@ -35,6 +40,7 @@ pub(crate) struct H265SessionShape {
 }
 
 impl H265Sps {
+    #[cfg(feature = "vulkan-video")]
     pub(crate) fn session_shape(&self) -> H265SessionShape {
         H265SessionShape {
             picture_size: (
@@ -59,6 +65,7 @@ impl H265Sps {
     }
 
     // PicWidthInCtbsY (7-15)
+    #[cfg(feature = "vulkan-video")]
     pub(crate) fn picture_width_in_ctbs(&self) -> u32 {
         let log2_ctb_size = u32::from(self.log2_min_luma_coding_block_size_minus3)
             + 3
@@ -71,6 +78,24 @@ impl H265Sps {
     pub(crate) fn max_num_reorder_pics(&self) -> usize {
         usize::from(self.max_num_reorder_pics[usize::from(self.sps_max_sub_layers_minus1)])
     }
+}
+
+#[cfg(all(target_os = "windows", feature = "d3d12-decode"))]
+pub(crate) fn h265_visible_picture(sps: &H265Sps) -> Result<CropRectangle, StreamRefused> {
+    crop_rectangle(
+        (
+            sps.pic_width_in_luma_samples,
+            sps.pic_height_in_luma_samples,
+        ),
+        (CHROMA_420_CROP_UNIT, CHROMA_420_CROP_UNIT),
+        [
+            sps.conf_win_left_offset,
+            sps.conf_win_right_offset,
+            sps.conf_win_top_offset,
+            sps.conf_win_bottom_offset,
+        ],
+    )
+    .ok_or(StreamRefused("H.265 crop leaves no picture"))
 }
 
 fn long_term_entry_poc(

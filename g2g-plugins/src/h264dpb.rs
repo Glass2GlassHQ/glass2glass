@@ -13,6 +13,13 @@ use g2g_core::meta::CropRectangle;
 
 /// The SPS fields a decode session and its DPB are sized from: a new SPS that
 /// differs in any of them needs a new session, any other change does not.
+#[cfg(any(
+    all(
+        any(target_os = "linux", target_os = "windows"),
+        feature = "vulkan-video"
+    ),
+    all(target_os = "linux", feature = "v4l2")
+))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct H264SessionShape {
     coded_extent: (u32, u32),
@@ -23,6 +30,13 @@ pub(crate) struct H264SessionShape {
     bit_depth_chroma_minus8: u8,
 }
 
+#[cfg(any(
+    all(
+        any(target_os = "linux", target_os = "windows"),
+        feature = "vulkan-video"
+    ),
+    all(target_os = "linux", feature = "v4l2")
+))]
 impl H264Sps {
     pub(crate) fn session_shape(&self) -> H264SessionShape {
         H264SessionShape {
@@ -212,7 +226,7 @@ pub(crate) struct RefPic {
 
 pub(crate) const DPB_FULL: StreamRefused =
     StreamRefused("H.264 stream holds more reference frames than its DPB has slots");
-const MISSING_PARAMETER_SET: StreamRefused =
+pub(crate) const MISSING_PARAMETER_SET: StreamRefused =
     StreamRefused("H.264 slice names an SPS or PPS the stream never sent");
 // what a lost or corrupt packet leaves behind, which the next keyframe repairs
 pub(crate) const H264_DAMAGE_REFUSALS: [StreamRefused; 3] = [
@@ -587,10 +601,7 @@ pub(crate) fn split_h264_pictures<'s>(
     Ok(pictures)
 }
 
-#[cfg(any(
-    all(target_os = "windows", feature = "d3d12-decode"),
-    all(target_os = "linux", feature = "v4l2")
-))]
+#[cfg(all(target_os = "linux", feature = "v4l2"))]
 pub(crate) const SESSION_SHAPE_CHANGED: StreamRefused =
     StreamRefused("H.264 stream changes its picture size or DPB mid-stream");
 
@@ -620,8 +631,6 @@ pub(crate) struct H264PictureSlots {
 ))]
 #[derive(Debug)]
 pub(crate) struct H264DecodeSession {
-    shape: H264SessionShape,
-    parsed_sets: H264ParameterSetTable,
     poc: crate::poc::H264PocState,
     references: H264References,
 }
@@ -633,8 +642,6 @@ pub(crate) struct H264DecodeSession {
 impl H264DecodeSession {
     pub(crate) fn new(sps: &H264Sps) -> Self {
         Self {
-            shape: sps.session_shape(),
-            parsed_sets: H264ParameterSetTable::default(),
             poc: crate::poc::H264PocState::default(),
             references: H264References::new(
                 h264_dpb_slots(sps),
@@ -648,21 +655,10 @@ impl H264DecodeSession {
         self.poc = crate::poc::H264PocState::default();
     }
 
-    pub(crate) fn split_pictures<'s>(
-        &mut self,
-        stream: &'s [u8],
-    ) -> Result<PictureUnits<'s>, StreamRefused> {
-        split_h264_pictures(&mut self.parsed_sets, stream)
-    }
-
     pub(crate) fn begin_picture(
         &mut self,
         picture: &H264Picture<'_>,
     ) -> Result<H264PictureSlots, StreamRefused> {
-        // TODO: rebuild the decoder on a size change instead of refusing it
-        if picture.sps.session_shape() != self.shape {
-            return Err(SESSION_SHAPE_CHANGED);
-        }
         let header = &picture.header;
         let order = h264_picture_order(&mut self.poc, header, &picture.sps);
         if header.is_idr {
