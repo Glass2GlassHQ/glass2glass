@@ -2086,7 +2086,8 @@ writes, and `routesrc` streams one representation of a received session for
 (the SLT on 224.0.23.60), DVB-MABR (FLUTE with an FDT), FEC repair packets and
 HTTP repair are not built.
 
-`route.rs` holds the wire format and both ends. Every packet is ALC with a
+`route.rs` holds the wire format and the receiver, `routesender.rs` the sender.
+Every packet is ALC with a
 32-bit TSI and TOI, PSI `b10`, an `EXT_TOL` (24 bits, or 48 past 16 MiB) and a
 32-bit start offset, at most 1472 bytes. TSI 0 carries the signalling package,
 a `multipart/related` body with the MPD and the S-TSID. Its TOI has bit 17 set
@@ -2101,8 +2102,18 @@ when a representation starts, then the signalling, the init segment and the
 segment for every segment, so a receiver that tunes in mid-session has both
 before the next segment, and the signalling again after every MPD write. The
 version moves on whenever the S-TSID or MPD changes. `profile=on-demand` fails
-configure, as its files are written at EOS. Packets go out as fast as the
-socket takes them.
+configure, as its files are written at EOS.
+
+A thread owns the socket and paces the packets, so no input of `dashsink` waits
+for another's. Each representation is a flow with its own queue. The packets of a
+segment are spread over 90 percent of its duration, and the next segment starts
+at its media time after the previous one, or at once when it arrives later than
+that, so a late segment is caught up over the following ones (GPAC's `routeout`
+spreads over the whole duration and sends late packets in a burst). The
+signalling and init segments are not paced. An MPD is held until every segment
+it lists has been sent. A source faster than real time is held to it: `process`
+waits once a flow has more than two unsent segments. The last EOS returns when
+the final MPD has gone out.
 
 The receiver keeps sixteen partial objects at most, with their declared lengths
 summed under the 256 MiB segment cap, dropping the oldest. An object is complete

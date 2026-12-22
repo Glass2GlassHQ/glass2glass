@@ -1955,6 +1955,8 @@ mod fmp4split;
 #[cfg(feature = "route")]
 mod route;
 #[cfg(feature = "route")]
+mod routesender;
+#[cfg(feature = "route")]
 pub mod routesrc;
 
 // Fragmented-MP4 / CMAF parsing (shared) and the byte-stream demuxer. In the

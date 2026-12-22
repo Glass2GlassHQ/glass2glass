@@ -349,7 +349,7 @@ pub struct DashSink {
     #[cfg(feature = "route")]
     route_port: u16,
     #[cfg(feature = "route")]
-    route_sender: Option<crate::route::RouteSender>,
+    route_sender: Option<crate::routesender::RouteSender>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -559,7 +559,7 @@ impl DashSink {
     }
 
     #[cfg(feature = "route")]
-    fn route_sender(&self) -> Result<crate::route::RouteSender, G2gError> {
+    fn route_sender(&self) -> Result<crate::routesender::RouteSender, G2gError> {
         if self.profile == DashProfile::OnDemand {
             g2g_error!(
                 self,
@@ -576,7 +576,7 @@ impl DashSink {
             G2gError::CapsMismatch
         })?;
         let session = core::net::SocketAddr::new(address, self.route_port);
-        crate::route::RouteSender::bind(session, self.inputs.len())
+        crate::routesender::RouteSender::start(session)
     }
 
     fn path(&self, name: &str) -> String {
@@ -803,7 +803,7 @@ impl DashSink {
                             .replace("$RepresentationID$", &track.id)
                             .replace("$Number", "$TOI"),
                     };
-                    sender.start_flow(input, flow, &self.inputs[input].init)?;
+                    sender.start_flow(flow, &self.inputs[input].init)?;
                 }
             }
             DashProfile::OnDemand => {
@@ -955,12 +955,6 @@ impl DashSink {
                         track.mime_type(),
                     )?;
                 }
-                #[cfg(feature = "route")]
-                let number = state.next_number;
-                #[cfg(feature = "route")]
-                if let Some(sender) = &mut self.route_sender {
-                    sender.send_segment(index.input, number, &segment.bytes)?;
-                }
             }
             DashProfile::OnDemand => {
                 let staged = self.path(&track.staged_segments_name(state.period));
@@ -988,6 +982,18 @@ impl DashSink {
             segment_bits_per_second(segment.bytes.len(), segment.duration_ns)
         {
             state.peak_bits_per_second = state.peak_bits_per_second.max(bits_per_second);
+        }
+        #[cfg(feature = "route")]
+        if let Some(sender) = &mut self.route_sender {
+            sender.send_segment(
+                &state.track.id,
+                crate::routesender::RouteSegment {
+                    number: state.next_number - 1,
+                    bytes: segment.bytes,
+                    start_ns: g2g_core::time::ticks_to_ns(start, state.track.timescale),
+                    duration_ns: segment.duration_ns,
+                },
+            )?;
         }
         self.prune(index)?;
         let every_input_started = self
@@ -1517,7 +1523,7 @@ impl DashSink {
         self.publish(&self.mpd_filename, MPD_CONTENT_TYPE);
         #[cfg(feature = "route")]
         if let Some(sender) = &mut self.route_sender {
-            sender.send_manifest(&self.mpd_filename, &xml)?;
+            sender.send_manifest(&self.mpd_filename, xml)?;
         }
         Ok(())
     }
@@ -2095,7 +2101,7 @@ impl MultiInputElement for DashSink {
             if let Some(server) = &mut self.file_server {
                 server.start()?;
             }
-            match packet {
+            let handled = match packet {
                 PipelinePacket::DataFrame(frame) => {
                     let slice = frame
                         .domain
@@ -2125,7 +2131,17 @@ impl MultiInputElement for DashSink {
                     Ok(())
                 }
                 _ => Ok(()),
+            };
+            handled?;
+            #[cfg(feature = "route")]
+            if self.inputs.iter().all(|state| state.ended) {
+                if let Some(sender) = self.route_sender.take() {
+                    sender.finish().await?;
+                }
+            } else if let Some(sender) = &mut self.route_sender {
+                sender.wait_for_room().await?;
             }
+            Ok(())
         })
     }
 

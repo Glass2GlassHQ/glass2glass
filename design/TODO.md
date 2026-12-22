@@ -293,8 +293,6 @@ libraries installed.
   (`GraphMutator::set_property` refuses both), which `dashsrc visible-region`
   and `qtdemux tile-drop` need.
 - ROUTE: send `dashsink`'s H.265 tile sets, one flow per track.
-- ROUTE: pace `dashsink`'s ROUTE packets to the stream bitrate, as GPAC's
-  `routeout` does, instead of sending each file as fast as the socket takes it.
 - ROUTE: ATSC 3.0 service discovery (the SLT on 224.0.23.60), DVB-MABR (FLUTE
   with an FDT), low-latency chunked objects sent before their length is known,
   and FEC repair packets.
