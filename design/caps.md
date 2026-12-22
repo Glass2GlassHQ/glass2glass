@@ -1092,8 +1092,9 @@ as before.
   `uridecodebin uri=X` then plug `qtdemux` or `tsdemux` with that track, an H.265
   tile set included. It declines an encrypted track, whose keys can come from the MPD's license server during the
   run, and both then plug `fmp4demux`. `dash_playbin` and `dash_uri_fanout` build
-  the `playbin` and named-pad forms from the same media. `playbin` plays a separate
-  audio AdaptationSet from a second `dashsrc`. `#audio-lang=fr` on the URI picks
+  the `playbin` and named-pad forms from the same media. Both play a separate
+  audio AdaptationSet from a second `dashsrc`, which `uridecodebin name=d` leaves out
+  when no branch reads its pad. `#audio-lang=fr` on the URI picks
   its language, as it picks an HLS rendition, and `dashsrc` has it as `audio-lang`. The
   first audio set plays when none is in that language. The two
   `dashsrc` share the presentation time at running time 0, so a track that starts late keeps its distance. When nothing

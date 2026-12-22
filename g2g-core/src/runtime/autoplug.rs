@@ -1564,6 +1564,8 @@ mod factory {
     pub struct UriFanout {
         pub head: UriFanoutHead,
         pub ports: Vec<UriFanoutPort>,
+        // the URI's streams that play from a source of their own, as separate audio does
+        pub other_sources: Vec<UriFanout>,
     }
 
     impl core::fmt::Debug for UriFanout {
@@ -1571,6 +1573,7 @@ mod factory {
             f.debug_struct("UriFanout")
                 .field("head", &self.head)
                 .field("ports", &self.ports)
+                .field("other_sources", &self.other_sources)
                 .finish()
         }
     }

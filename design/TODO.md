@@ -272,8 +272,10 @@ libraries installed.
   element after `decodebin` once to read its caps, and that copy takes the channel.
 - `Mp4Src` (`uridecodebin uri=file://`) fails on a fragmented file whose first
   fragment is audio, since `parse_fragments` takes the first `moof`'s track.
-- `uridecodebin name=d d.video_0 ! ... d.audio_0 ! ...` on an MPD or an HLS playlist
-  with separate audio: a fan-out has one source, so only the video stream has a port.
+- `fallbacksrc` on an MPD or an HLS playlist with separate audio: it plays the video
+  only, since it reads the first source of `UriFanout`.
+- `dashsrc ! qtdemux name=d d.audio_0 ! ...`: pads named by kind, as `tsdemux` and
+  `flvdemux` have them behind a network source.
 - `playbin` on an fMP4 HLS playlist with separate audio: play the audio beside
   `#closed-captions=`, and overlay a `SUBTITLES` rendition.
 - Properties that can change while a source runs (`SourceLoop::running_properties`)

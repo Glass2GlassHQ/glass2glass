@@ -498,7 +498,8 @@ enum Item {
 enum PrebuiltNode {
     Source(Box<dyn DynSourceLoop>),
     Element(Box<dyn DynAsyncElement>),
-    UriFanout(UriFanout),
+    // one for each source, the ports numbered on from one to the next
+    UriFanout(Vec<UriFanout>),
 }
 
 /// A run of items linked left-to-right by `!`. Branches are separate chains
@@ -3162,15 +3163,17 @@ fn expand_uri_sources(
             let keys = content_keys(&spec);
             if !is_playbin && is_referenced(&spec, &referenced) {
                 if let Some(mut fanout) = uri_fanout(registry, uri)? {
-                    let used = match &mut fanout.head {
-                        UriFanoutHead::Demux { demux, .. } => {
-                            apply_content_keys(demux, &spec.name, &keys)?
+                    let mut fanouts = core::mem::take(&mut fanout.other_sources);
+                    fanouts.insert(0, fanout);
+                    let mut used = false;
+                    for fanout in &mut fanouts {
+                        if let UriFanoutHead::Demux { demux, .. } = &mut fanout.head {
+                            used |= apply_content_keys(demux, &spec.name, &keys)?;
                         }
-                        UriFanoutHead::FanoutSource { .. } => false,
-                    };
+                    }
                     refuse_unused_content_keys(&spec.name, &keys, used)?;
                     new_chain.push(Item::Prebuilt {
-                        node: PrebuiltNode::UriFanout(fanout),
+                        node: PrebuiltNode::UriFanout(fanouts),
                         name: spec.instance.clone(),
                     });
                     continue;
@@ -3728,6 +3731,7 @@ fn build_graph(
                             mut source, demux, ..
                         },
                     ports,
+                    ..
                 }) = uri_fanout(registry, location)?
                 else {
                     return Err(unsupported());
@@ -3769,10 +3773,14 @@ fn build_graph(
     // `uridecodebin name=d` fan-out: the hook probed every port, so each `d.`
     // reference picks its port here and the wiring below decodes it.
     for ei in 0..specs.len() {
-        let Some((PrebuiltNode::UriFanout(fanout), _)) = &prebuilt[ei] else {
+        let Some((PrebuiltNode::UriFanout(fanouts), _)) = &prebuilt[ei] else {
             continue;
         };
-        let kinds: Vec<StreamType> = fanout.ports.iter().map(|p| p.stream_type).collect();
+        let ports: Vec<UriFanoutPort> = fanouts
+            .iter()
+            .flat_map(|fanout| fanout.ports.clone())
+            .collect();
+        let kinds: Vec<StreamType> = ports.iter().map(|p| p.stream_type).collect();
         fanout_links[ei] = Some(FanoutLinks {
             port_of_link: fanout_link_ports(
                 registry,
@@ -3784,7 +3792,7 @@ fn build_graph(
             )?,
             ports: kinds.len(),
         });
-        decode_fanout_ports[ei] = Some((AutoplugBin::Decode, fanout.ports.clone()));
+        decode_fanout_ports[ei] = Some((AutoplugBin::Decode, ports));
     }
     let is_select: Vec<bool> = (0..specs.len())
         .map(|ei| demux_select_node[ei].is_some() || fanout_links[ei].is_some())
@@ -3833,6 +3841,8 @@ fn build_graph(
     // `links`; filled at muxer construction from the element's `input_pad_index`
     // scheme. `None` for a non-muxer link or an unnamed ref (sequential fallback).
     let mut mux_pad_of_link: Vec<Option<u8>> = alloc::vec![None; links.len()];
+    // the pad of each port of a `uridecodebin name=d`, whose streams can have several sources
+    let mut uri_fanout_pads: Vec<Vec<Option<PadId>>> = alloc::vec![Vec::new(); specs.len()];
     for ei in 0..specs.len() {
         if is_queue(ei) {
             node_of.push(None);
@@ -3848,7 +3858,20 @@ fn build_graph(
                     graph.add_sink(GraphNodeRef::Element(el))
                 }
                 PrebuiltNode::Element(el) => graph.add_transform(GraphNodeRef::Element(el)),
-                PrebuiltNode::UriFanout(fanout) => add_uri_fanout_head(&mut graph, fanout)?,
+                PrebuiltNode::UriFanout(fanouts) => {
+                    let linked = fanout_links[ei]
+                        .as_ref()
+                        .map_or(&[][..], |links| &links.port_of_link);
+                    let pads = add_linked_uri_fanouts(&mut graph, fanouts, linked)?;
+                    let node = pads
+                        .iter()
+                        .flatten()
+                        .next()
+                        .expect("a source is linked")
+                        .node;
+                    uri_fanout_pads[ei] = pads;
+                    node
+                }
             };
             if let Some(name) = name {
                 graph.set_node_name(nid, name);
@@ -4083,22 +4106,29 @@ fn build_graph(
     for (k, &(s, d, policy, capacity)) in links.iter().enumerate() {
         let node_s = node_of[s].expect("contracted link source is a real node");
         let node_d = node_of[d].expect("contracted link destination is a real node");
+        // the port of a fan-out node, or the output pad of any other
+        let port;
         let src = if let Some(tee) = implicit_tee[s] {
             // The fan-out node's consumers source from its spliced-in tee's pads.
-            let index = tee_next[s];
+            port = tee_next[s];
             tee_next[s] += 1;
-            PadId { node: tee, index }
+            PadId {
+                node: tee,
+                index: port,
+            }
         } else if is_tee(s) || is_demux(s) || is_select[s] || is_fanout_src(s) {
             let ordinal = tee_next[s];
             tee_next[s] += 1;
-            let index = fanout_links[s]
+            port = fanout_links[s]
                 .as_ref()
                 .map_or(ordinal, |fanout| fanout.port_of_link[ordinal as usize]);
-            PadId {
+            let port_pad = uri_fanout_pads[s].get(port as usize).copied().flatten();
+            port_pad.unwrap_or(PadId {
                 node: node_s,
-                index,
-            }
+                index: port,
+            })
         } else {
+            port = 0;
             PadId::from(node_s)
         };
         let dst = if is_muxer(d) {
@@ -4117,10 +4147,10 @@ fn build_graph(
         // branch receives DECODED (raw) frames. A text port carries `Text{Utf8}`
         // already, so it links straight through (no codec).
         if let Some((bin, ports)) = &decode_fanout_ports[s] {
-            let port = &ports[src.index as usize];
+            let fanout_port = &ports[port as usize];
             let port_demuxer = tee_fanouts[s]
                 .as_ref()
-                .and_then(|tee| tee.port_demuxers[src.index as usize].as_ref());
+                .and_then(|tee| tee.port_demuxers[port as usize].as_ref());
             let src = match port_demuxer {
                 Some(stream) => {
                     let demuxer = build_element(registry, stream.demux, &stream.props)?;
@@ -4131,7 +4161,7 @@ fn build_graph(
                 None => src,
             };
             // the port's own caps say what it carries, a bare `d.` request does not
-            let kind = StreamType::of(&port.caps);
+            let kind = StreamType::of(&fanout_port.caps);
             if kind != StreamType::Text {
                 let target: &dyn Fn(&Caps) -> bool = match kind {
                     StreamType::Audio => &is_raw_audio,
@@ -4139,11 +4169,17 @@ fn build_graph(
                 };
                 match bin {
                     AutoplugBin::Decode => {
-                        plug_port_decode(registry, &mut graph, src, dst, port, target)?
+                        plug_port_decode(registry, &mut graph, src, dst, fanout_port, target)?
                     }
-                    AutoplugBin::Parse => {
-                        plug_port_parse(registry, &mut graph, src, dst, port, policy, capacity)?
-                    }
+                    AutoplugBin::Parse => plug_port_parse(
+                        registry,
+                        &mut graph,
+                        src,
+                        dst,
+                        fanout_port,
+                        policy,
+                        capacity,
+                    )?,
                 }
                 continue;
             }
@@ -4159,9 +4195,14 @@ fn build_graph(
             if fanout.port_of_link.contains(&index) {
                 continue;
             }
+            let pad = match uri_fanout_pads[ei].get(usize::from(index)) {
+                Some(None) => continue,
+                Some(Some(pad)) => *pad,
+                None => PadId { node, index },
+            };
             let sink = build_element(registry, UNLINKED_STREAM_SINK, &[])?;
             let sink = graph.add_sink(GraphNodeRef::Element(sink));
-            graph.link(PadId { node, index }, sink)?;
+            graph.link(pad, sink)?;
         }
     }
 
@@ -4597,22 +4638,36 @@ fn fanout_link_ports(
         .collect()
 }
 
-fn add_uri_fanout_head(
+// the pad of each port, `None` for the ports of a source no link in `linked` reads, which is left out
+fn add_linked_uri_fanouts(
     graph: &mut Graph<GraphNode>,
-    fanout: UriFanout,
-) -> Result<NodeId, ParseError> {
-    let ports = fanout.ports.len() as u8;
-    Ok(match fanout.head {
-        UriFanoutHead::Demux { source, demux, .. } => {
-            let source = graph.add_source(GraphNodeRef::Source(source));
-            let demux = graph.add_demux(GraphNodeRef::Demux(demux), ports);
-            graph.link(source, demux.input())?;
-            demux.node()
+    fanouts: Vec<UriFanout>,
+    linked: &[u8],
+) -> Result<Vec<Option<PadId>>, ParseError> {
+    let mut pads: Vec<Option<PadId>> = Vec::new();
+    for fanout in fanouts {
+        let first_port = pads.len();
+        let end_port = first_port + fanout.ports.len();
+        let reads = |&port: &u8| (first_port..end_port).contains(&usize::from(port));
+        if !linked.is_empty() && !linked.iter().any(reads) {
+            pads.resize(end_port, None);
+            continue;
         }
-        UriFanoutHead::FanoutSource { source, .. } => graph
-            .add_fanout_src(GraphNodeRef::FanoutSource(source), ports)
-            .node(),
-    })
+        let ports = fanout.ports.len() as u8;
+        let node = match fanout.head {
+            UriFanoutHead::Demux { source, demux, .. } => {
+                let source = graph.add_source(GraphNodeRef::Source(source));
+                let demux = graph.add_demux(GraphNodeRef::Demux(demux), ports);
+                graph.link(source, demux.input())?;
+                demux.node()
+            }
+            UriFanoutHead::FanoutSource { source, .. } => graph
+                .add_fanout_src(GraphNodeRef::FanoutSource(source), ports)
+                .node(),
+        };
+        pads.extend((0..ports).map(|index| Some(PadId { node, index })));
+    }
+    Ok(pads)
 }
 
 /// The first registered fan-out hook that claims `uri`, or `None` when every hook

@@ -194,6 +194,7 @@ pub fn rtsp_track_fanout(url: &str, tracks: &crate::rtspsrcn::RtspTracks) -> Opt
             uncropped_port(tracks.video.clone(), true),
             uncropped_port(audio, false),
         ]),
+        other_sources: Vec::new(),
     })
 }
 
@@ -514,6 +515,7 @@ fn byte_fanout(
             demux,
         },
         ports: av.to_vec(),
+        other_sources: Vec::new(),
     }
 }
 
@@ -3426,7 +3428,7 @@ fn merge_av_fanouts(
     fanouts: impl IntoIterator<Item = UriFanout>,
 ) -> Result<Option<Graph<GraphNode>>, ParseError> {
     let mut merged: Option<Graph<GraphNode>> = None;
-    for UriFanout { head, ports } in fanouts {
+    for UriFanout { head, ports, .. } in fanouts {
         let UriFanoutHead::Demux { source, demux, .. } = head else {
             continue;
         };
@@ -3897,6 +3899,17 @@ impl HlsPlaylists {
         hls_ts_uri_fanout(&self.source_url, &self.first_segment()?)
     }
 
+    // `None` for audio muxed into the variant
+    fn audio_url(&self, hints: &StreamHints) -> Option<String> {
+        resolve_rendition(
+            &self.master,
+            &self.source_url,
+            self.variant.audio_group.as_deref(),
+            crate::hls::MediaType::Audio,
+            hints.audio_language.as_deref(),
+        )
+    }
+
     // the variant's video, and `audio_url`'s audio from a second source in time with it
     fn separate_audio_fanouts(&self, audio_url: String) -> Option<[UriFanout; 2]> {
         use crate::hlssrc::{HlsSrc, SharedPlaylistClock};
@@ -4047,27 +4060,13 @@ pub fn dash_streams(uri: &str, props: &[(String, String)]) -> Option<ContainerSt
     .filter(|listed| listed.streams.iter().all(|stream| !stream.encrypted))
 }
 
-#[cfg(feature = "dash")]
-pub fn dash_uri_fanout(_reg: &Registry, uri: &str) -> Result<Option<UriFanout>, ParseError> {
-    let url = uri.to_string();
-    let media = mpd_source(uri).map(dash_first_media).unwrap_or_default();
-    Ok(media.first().and_then(|media| {
-        segmented_fanout(uri, media.encoding, &media.bytes, None, move || {
-            Box::new(DashSrc::new(&*url))
-        })
-    }))
-}
-
 // a separate audio AdaptationSet plays from a second source
 #[cfg(feature = "dash")]
-pub fn dash_playbin(
-    reg: &Registry,
-    sinks: &PlaybinSinks<'_>,
-    uri: &str,
-) -> Result<Option<Graph<GraphNode>>, ParseError> {
-    let origin = crate::adaptiveseek::SharedOrigin::default();
+fn dash_fanouts(uri: &str) -> Vec<UriFanout> {
+    let first_media = mpd_source(uri).map(dash_first_media).unwrap_or_default();
+    let origin = (first_media.len() > 1).then(crate::adaptiveseek::SharedOrigin::default);
     let mut fanouts: Vec<UriFanout> = Vec::new();
-    for media in mpd_source(uri).map(dash_first_media).unwrap_or_default() {
+    for media in first_media {
         let has_audio = fanouts
             .iter()
             .flat_map(|fanout| &fanout.ports)
@@ -4082,15 +4081,40 @@ pub fn dash_playbin(
             &media.bytes,
             None,
             move || {
-                let source = DashSrc::new(&*url).with_shared_origin(origin.clone());
-                Box::new(match content {
-                    Some(content) => source.with_content(content),
-                    None => source,
-                })
+                let mut source = DashSrc::new(&*url);
+                if let Some(origin) = origin.clone() {
+                    source = source.with_shared_origin(origin);
+                }
+                if let Some(content) = content {
+                    source = source.with_content(content);
+                }
+                Box::new(source)
             },
         ));
     }
-    merge_av_fanouts(reg, sinks, fanouts)
+    fanouts
+}
+
+#[cfg(any(feature = "hls", feature = "dash"))]
+fn join_sources(fanouts: impl IntoIterator<Item = UriFanout>) -> Option<UriFanout> {
+    let mut fanouts = fanouts.into_iter();
+    let mut first = fanouts.next()?;
+    first.other_sources = fanouts.collect();
+    Some(first)
+}
+
+#[cfg(feature = "dash")]
+pub fn dash_uri_fanout(_reg: &Registry, uri: &str) -> Result<Option<UriFanout>, ParseError> {
+    Ok(join_sources(dash_fanouts(uri)))
+}
+
+#[cfg(feature = "dash")]
+pub fn dash_playbin(
+    reg: &Registry,
+    sinks: &PlaybinSinks<'_>,
+    uri: &str,
+) -> Result<Option<Graph<GraphNode>>, ParseError> {
+    merge_av_fanouts(reg, sinks, dash_fanouts(uri))
 }
 
 #[cfg(feature = "hls")]
@@ -4116,13 +4140,7 @@ pub fn hls_playbin(
         media,
         ..
     } = &playlists;
-    let audio_url = resolve_rendition(
-        master,
-        source_url,
-        variant.audio_group.as_deref(),
-        crate::hls::MediaType::Audio,
-        hints.audio_language.as_deref(),
-    );
+    let audio_url = playlists.audio_url(&hints);
     let separate_audio = |audio_url: String| {
         let fanouts = playlists.separate_audio_fanouts(audio_url);
         merge_av_fanouts(reg, sinks, fanouts.into_iter().flatten())
@@ -4206,10 +4224,9 @@ pub fn hls_playbin(
 /// muxed MPEG-TS or fMP4 streams as demux ports, so each gets its own
 /// `fallbackswitch` and sink. Declines (`Ok(None)`) a URI that names no HLS
 /// playlist, a failed probe, and a variant with no routable muxed stream. A separate audio
-/// rendition is left to the single-stream expansion: its audio is a second
-/// playlist, and one fan-out has one source. Rendition-language and
-/// `#closed-captions=` fragments are stripped and ignored, there is no overlay
-/// on this path. Network-coupled, like [`hls_playbin`].
+/// rendition is one of the fan-out's `other_sources`, which `fallbacksrc` leaves
+/// out. `#subtitle-lang=` and `#closed-captions=` are ignored, there is no
+/// overlay on this path. Network-coupled, like [`hls_playbin`].
 #[cfg(feature = "hls")]
 pub fn hls_uri_fanout(_reg: &Registry, uri: &str) -> Result<Option<UriFanout>, ParseError> {
     let Some(parsed) = Uri::parse(uri) else {
@@ -4218,10 +4235,13 @@ pub fn hls_uri_fanout(_reg: &Registry, uri: &str) -> Result<Option<UriFanout>, P
     if parsed.rest.is_empty() {
         return Ok(None);
     }
-    let (url_rest, _hints) = stream_hints(parsed.rest);
+    let (url_rest, hints) = stream_hints(parsed.rest);
     Ok(hls_url(parsed.scheme, url_rest)
         .and_then(hls_playlists)
-        .and_then(|playlists| playlists.fanout()))
+        .and_then(|playlists| match playlists.audio_url(&hints) {
+            Some(audio_url) => join_sources(playlists.separate_audio_fanouts(audio_url)?),
+            None => playlists.fanout(),
+        }))
 }
 
 #[cfg(all(test, feature = "hls"))]
