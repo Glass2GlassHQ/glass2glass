@@ -275,8 +275,8 @@ libraries installed.
   ahead of its Segment's start and be dropped: keep the input timestamp.
 - `hlssrc ! decodebin` and `hlssrc ! tsdemux ! decodebin` on a playlist without video
   decode nothing: `ManifestSource` lists the streams of an MPD only.
-- `playbin` on an fMP4 HLS playlist with separate audio: play the audio beside
-  `#closed-captions=`, and overlay a `SUBTITLES` rendition.
+- `CcExtract` sends a CEA-608 or 708 caption once it is erased, so `playbin`'s overlay
+  draws it only on pictures still waiting in the decode branch: send it when it appears.
 - Properties that can change while a source runs (`SourceLoop::running_properties`)
   in the other sources, only `dashsrc` has one.
 - ROUTE: FEC repair packets.

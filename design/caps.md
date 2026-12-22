@@ -1227,8 +1227,7 @@ as before.
   `http://` or `https://` URL whose path ends in `.m3u8` is taken as is),
   discovers the selected variant's renditions (`hls` parses `#EXT-X-MEDIA`
   alternate renditions and the variant's `AUDIO` / `SUBTITLES` / `VIDEO` group
-  bindings; `hlssrc::variant_streams` maps the variant's `CODECS` + alternate audio
-  to streams), and for a muxed MPEG-TS variant fetches the first segment (AES-128
+  bindings), and for a muxed MPEG-TS variant fetches the first segment (AES-128
   removed), reads its PMT and assembles `HlsSrc → TsDemuxN → {decode → sink}` with
   one port per forwardable stream, pinned to its PID, since `CODECS` names a codec
   once however many tracks carry it (the network-free assembly factored into

@@ -383,8 +383,6 @@ use g2g_core::runtime::{
 };
 #[cfg(feature = "std")]
 use g2g_core::stream::StreamType;
-#[cfg(feature = "hls")]
-use g2g_core::AudioFormat;
 #[cfg(feature = "std")]
 use g2g_core::{ByteStreamEncoding, Graph};
 
@@ -3341,28 +3339,6 @@ where
     })
 }
 
-/// The MPEG-TS elementary-stream selector for an HLS discovered stream, or `None`
-/// for a codec `TsDemuxN` cannot route (only H.264 / H.265 video + AAC audio).
-#[cfg(feature = "hls")]
-fn hls_ts_stream(info: &crate::hlssrc::HlsStreamInfo) -> Option<crate::tsdemux::TsStream> {
-    use crate::tsdemux::TsStream;
-    match &info.caps {
-        Caps::CompressedVideo {
-            codec: g2g_core::VideoCodec::H264,
-            ..
-        } => Some(TsStream::H264),
-        Caps::CompressedVideo {
-            codec: g2g_core::VideoCodec::H265,
-            ..
-        } => Some(TsStream::H265),
-        Caps::Audio {
-            format: AudioFormat::Aac,
-            ..
-        } => Some(TsStream::Aac),
-        _ => None,
-    }
-}
-
 /// Assemble the `HlsSrc -> TsDemuxN -> {decode -> auto sink}` fan-out from the
 /// streams a variant's first MPEG-TS segment carries. The network-free
 /// core of [`hls_playbin`], so it is unit-testable: the segment's PMT gives one
@@ -3433,19 +3409,22 @@ pub fn build_hls_fmp4_fanout(
     .map(Some)
 }
 
-// one graph with a source and a demuxer for each fan-out, None without any
+// one graph from what `build` makes of the source, demuxer and ports of each fan-out, None without any
 #[cfg(any(feature = "hls", feature = "dash"))]
-fn merge_av_fanouts(
-    reg: &Registry,
-    sinks: &PlaybinSinks<'_>,
+fn merge_fanouts(
     fanouts: impl IntoIterator<Item = UriFanout>,
+    build: impl Fn(
+        Box<dyn DynSourceLoop>,
+        Box<dyn DynMultiOutputElement>,
+        &[UriFanoutPort],
+    ) -> Result<Graph<GraphNode>, ParseError>,
 ) -> Result<Option<Graph<GraphNode>>, ParseError> {
     let mut merged: Option<Graph<GraphNode>> = None;
     for UriFanout { head, ports, .. } in fanouts {
         let UriFanoutHead::Demux { source, demux, .. } = head else {
             continue;
         };
-        let graph = build_av_fanout(reg, sinks, source, demux, &ports)?;
+        let graph = build(source, demux, &ports)?;
         match &mut merged {
             Some(merged) => {
                 merged.merge(graph);
@@ -3454,315 +3433,6 @@ fn merge_av_fanouts(
         }
     }
     Ok(merged)
-}
-
-/// The `playbin uri=X` auto-fan-out hook for HLS (TS and fMP4): probe a
-/// `hls://` master playlist, discover its selected variant's renditions, and
-/// assemble `HlsSrc -> {TsDemuxN | Mp4DemuxN} -> {decode -> auto sink}`, one branch
-/// per elementary stream, the HLS sibling of [`mkv_playbin`] / [`ts_playbin`] /
-/// [`mp4_playbin`]. The variant's media playlist picks the demuxer: an
-/// `#EXT-X-MAP` init segment is fMP4 (Mp4DemuxN, tracks from the init's moov),
-/// otherwise muxed MPEG-TS (TsDemuxN, ports from the first segment's PMT). The
-/// `hls` scheme maps to an `https` origin, and an `http(s)` or `file` URL naming an
-/// `.m3u8` is fetched as is.
-///
-/// Declines (`Ok(None)`, so the single-stream [`hls_handler`] takes over) for a
-/// URI that names no HLS playlist, a master-probe network failure, a media-only playlist, or a TS
-/// variant whose first segment does not fetch or carries fewer than two forwardable
-/// streams. Network-coupled: the probe
-/// is validated against a live server, not in CI.
-/// Assemble the HLS subtitle-overlay graph: the video (and any muxed audio)
-/// rides the variant's own MPEG-TS segments through a `TsDemuxN`, the video branch
-/// feeding a [`TextOverlayN`](crate::textoverlay::TextOverlayN); the subtitle is a
-/// *separate* `#EXT-X-MEDIA:TYPE=SUBTITLES` WebVTT rendition, its own
-/// `HlsSrc(text) -> SubParse` source chain in the same graph, linked into the
-/// overlay's text pad (the cross-source join, vs the single-demuxer MP4 / MKV
-/// overlay). `streams` carries the variant's muxed streams (video required);
-/// `subtitle_url` is the resolved rendition playlist. `Ok(None)` (decline) when
-/// there is no routable muxed video. The rendition's segments may be raw `.vtt`
-/// or fMP4 (`wvtt`): the source de-frames either into the same WebVTT stream, so
-/// the graph is the same shape for both.
-#[cfg(feature = "hls")]
-pub fn build_hls_subtitle_overlay(
-    reg: &Registry,
-    sinks: &PlaybinSinks<'_>,
-    master_url: &str,
-    streams: &[crate::hlssrc::HlsStreamInfo],
-    subtitle_url: &str,
-) -> Result<Option<Graph<GraphNode>>, ParseError> {
-    use crate::tsdemux::TsDemuxN;
-
-    // The variant's muxed A/V streams (video + any muxed audio), in order.
-    let mut ts_streams = Vec::new();
-    let mut av: Vec<UriFanoutPort> = Vec::new();
-    for s in streams.iter().filter(|s| s.uri.is_none()) {
-        if let Some(ts) = hls_ts_stream(s) {
-            ts_streams.push(ts);
-            av.push(uncropped_port(s.caps.clone(), s.video));
-        }
-    }
-    let Some(video_idx) = av.iter().position(|p| p.stream_type == StreamType::Video) else {
-        return Ok(None); // no routable muxed video to overlay onto
-    };
-    let outputs = ts_streams.len() as u8;
-
-    let mut graph: Graph<GraphNode> = Graph::new();
-    let src = graph.add_source(GraphNodeRef::source(crate::hlssrc::HlsSrc::new(master_url)));
-    let demux = graph.add_demux(GraphNodeRef::demux(TsDemuxN::new(ts_streams)), outputs);
-    graph.link(src, demux.input()).map_err(ParseError::Graph)?;
-
-    let overlay = wire_overlay_av(
-        reg,
-        sinks,
-        &mut graph,
-        demux,
-        &av,
-        video_idx,
-        GraphNodeRef::muxer(crate::textoverlay::TextOverlayN::new()),
-    )?;
-
-    // The subtitle rendition is a separate source: its WebVTT text flows through
-    // SubParse into the overlay's text pad.
-    let sub_src = graph.add_source(GraphNodeRef::source(
-        crate::hlssrc::HlsSrc::new(subtitle_url).with_text(),
-    ));
-    link_text_into_overlay(
-        &mut graph,
-        overlay,
-        sub_src.into(),
-        &Caps::Text {
-            format: g2g_core::TextFormat::WebVtt,
-        },
-    )?;
-    Ok(Some(graph))
-}
-
-/// Assemble the *three-source* HLS subtitle-overlay graph: a variant that
-/// carries video in its own TS segments but pairs it with BOTH a separate audio
-/// rendition and a SUBTITLES rendition. The video rides the variant's (video-only)
-/// MPEG-TS segments through a `TsDemuxN` into a
-/// [`TextOverlayN`](crate::textoverlay::TextOverlayN); the audio is a distinct
-/// `#EXT-X-MEDIA` rendition (`HlsSrc -> TsDemuxN -> decode -> auto audio sink`); the
-/// subtitle is another distinct WebVTT rendition (`HlsSrc(text) -> SubParse ->
-/// overlay text pad`). Three independent sources in one graph, the union of
-/// the separate audio fan-out and [`build_hls_subtitle_overlay`]
-/// (cross-source text join). `streams` supplies the muxed video stream; `audio_url`
-/// / `subtitle_url` are the resolved rendition playlists. `Ok(None)` (decline) when
-/// there is no routable muxed video to overlay onto.
-#[cfg(feature = "hls")]
-pub fn build_hls_separate_subtitle_overlay(
-    reg: &Registry,
-    sinks: &PlaybinSinks<'_>,
-    master_url: &str,
-    streams: &[crate::hlssrc::HlsStreamInfo],
-    audio_url: &str,
-    subtitle_url: &str,
-) -> Result<Option<Graph<GraphNode>>, ParseError> {
-    use crate::tsdemux::{TsDemuxN, TsStream};
-
-    // The variant's own (video-only) TS stream feeds the overlay's video pad.
-    let Some(video) = streams.iter().find(|s| s.video && s.uri.is_none()) else {
-        return Ok(None); // no routable muxed video to overlay onto
-    };
-    let Some(vts) = hls_ts_stream(video) else {
-        return Ok(None);
-    };
-
-    let clock = crate::hlssrc::SharedPlaylistClock::default();
-    let mut graph: Graph<GraphNode> = Graph::new();
-    let src = graph.add_source(GraphNodeRef::source(
-        crate::hlssrc::HlsSrc::new(master_url).with_shared_clock(clock.clone()),
-    ));
-    let demux = graph.add_demux(GraphNodeRef::demux(TsDemuxN::new(Vec::from([vts]))), 1);
-    graph.link(src, demux.input()).map_err(ParseError::Graph)?;
-
-    // A video-only variant: one A/V entry, the video, at index 0.
-    let av = [uncropped_port(video.caps.clone(), true)];
-    let overlay = wire_overlay_av(
-        reg,
-        sinks,
-        &mut graph,
-        demux,
-        &av,
-        0,
-        GraphNodeRef::muxer(crate::textoverlay::TextOverlayN::new()),
-    )?;
-
-    // The separate audio rendition: its own source -> demux -> decode -> auto sink.
-    let audio_src = graph.add_source(GraphNodeRef::source(
-        crate::hlssrc::HlsSrc::new(audio_url).with_shared_clock(clock),
-    ));
-    let audio_demux = graph.add_demux(
-        GraphNodeRef::demux(TsDemuxN::new(Vec::from([TsStream::Aac]))),
-        1,
-    );
-    graph
-        .link(audio_src, audio_demux.input())
-        .map_err(ParseError::Graph)?;
-    let asink = reg
-        .make_element(sinks.audio)
-        .ok_or_else(|| ParseError::UnknownElement(sinks.audio.to_string()))?;
-    let asnk = graph.add_sink(GraphNodeRef::Element(asink));
-    let audio_caps = Caps::Audio {
-        format: AudioFormat::Aac,
-        channels: 0,
-        sample_rate: 0,
-        channel_layout: g2g_core::ChannelLayout::UNSPECIFIED,
-    };
-    reg.decodebin(
-        &mut graph,
-        audio_demux.out(0),
-        asnk,
-        &audio_caps,
-        &is_raw_audio,
-        PLAYBIN_MAX_DEPTH,
-    )
-    .map_err(|e| map_decode_err(&audio_caps, e))?;
-
-    // The separate subtitle rendition: WebVTT text -> SubParse -> overlay text pad.
-    let sub_src = graph.add_source(GraphNodeRef::source(
-        crate::hlssrc::HlsSrc::new(subtitle_url).with_text(),
-    ));
-    link_text_into_overlay(
-        &mut graph,
-        overlay,
-        sub_src.into(),
-        &Caps::Text {
-            format: g2g_core::TextFormat::WebVtt,
-        },
-    )?;
-    Ok(Some(graph))
-}
-
-/// Assemble the muxed-TS HLS closed-caption overlay: the CEA-608 / 708
-/// sibling of [`build_hls_ts_fanout`]. The variant's muxed MPEG-TS streams fan out
-/// through a `TsDemuxN`, the video port teed so one copy decodes for display and the
-/// other feeds a [`CcExtract`](crate::ccextract::CcExtract) into a `TextOverlayN`, so
-/// the in-SEI CEA-608 / 708 captions render on screen, the HLS analog of
-/// [`ts_playbin`]'s `#closed-captions=`. Any muxed audio fans out to its own sink.
-/// `Ok(None)` (decline) when no routable muxed video carries the captions.
-#[cfg(feature = "hls")]
-pub fn build_hls_ts_cc_overlay(
-    reg: &Registry,
-    sinks: &PlaybinSinks<'_>,
-    source_url: &str,
-    streams: &[crate::hlssrc::HlsStreamInfo],
-    cc: crate::ccextract::CcSource,
-) -> Result<Option<Graph<GraphNode>>, ParseError> {
-    let mut ts_streams = Vec::new();
-    let mut av: Vec<UriFanoutPort> = Vec::new();
-    for s in streams.iter().filter(|s| s.uri.is_none()) {
-        if let Some(ts) = hls_ts_stream(s) {
-            ts_streams.push(ts);
-            av.push(uncropped_port(s.caps.clone(), s.video));
-        }
-    }
-    let Some(video_idx) = av.iter().position(|p| p.stream_type == StreamType::Video) else {
-        return Ok(None); // no routable muxed video to caption
-    };
-    let source = crate::hlssrc::HlsSrc::new(source_url);
-    build_cc_overlay(
-        reg,
-        sinks,
-        Box::new(source),
-        Box::new(crate::tsdemux::TsDemuxN::new(ts_streams)),
-        &av,
-        video_idx,
-        cc,
-    )
-    .map(Some)
-}
-
-/// Assemble the fMP4 / CMAF HLS closed-caption overlay: the CEA-608 / 708
-/// sibling of [`build_hls_fmp4_fanout`], tracks discovered from the `#EXT-X-MAP`
-/// init segment's `moov`. The video track is teed for a display decode and a
-/// `CcExtract` caption branch into a `TextOverlayN`; any audio track fans out to its
-/// own sink. `Ok(None)` (decline) when the init carries no video track.
-#[cfg(feature = "hls")]
-pub fn build_hls_fmp4_cc_overlay(
-    reg: &Registry,
-    sinks: &PlaybinSinks<'_>,
-    source_url: &str,
-    init: &[u8],
-    cc: crate::ccextract::CcSource,
-) -> Result<Option<Graph<GraphNode>>, ParseError> {
-    let infos = crate::mp4demuxn::forwardable_streams(init);
-    let av = mp4_ports(source_url, init, &infos);
-    let Some(video_idx) = av.iter().position(|p| p.stream_type == StreamType::Video) else {
-        return Ok(None); // init segment carries no video track to caption
-    };
-    let demux_ports: Vec<_> = infos
-        .iter()
-        .map(|i| crate::mp4demuxn::Mp4Port {
-            track_id: i.track_id,
-            caps: i.caps.clone(),
-        })
-        .collect();
-    let source = crate::hlssrc::HlsSrc::new(source_url);
-    build_cc_overlay(
-        reg,
-        sinks,
-        Box::new(source),
-        Box::new(crate::mp4demuxn::Mp4DemuxN::new(demux_ports)),
-        &av,
-        video_idx,
-        cc,
-    )
-    .map(Some)
-}
-
-/// Assemble the *multi-source* HLS closed-caption overlay for a variant whose
-/// video rides its own TS segments while the audio is a separate `#EXT-X-MEDIA`
-/// rendition: the video-only TS feeds the caption overlay (tee -> {decode for
-/// display, `CcExtract` for the text pad} -> `TextOverlayN`) and the audio rendition
-/// is its own `HlsSrc -> TsDemuxN -> decode -> auto sink` chain merged in, the
-/// caption analog of the separate audio fan-out. `Ok(None)` (decline) when there
-/// is no routable muxed video.
-#[cfg(feature = "hls")]
-pub fn build_hls_separate_cc_overlay(
-    reg: &Registry,
-    sinks: &PlaybinSinks<'_>,
-    master_url: &str,
-    streams: &[crate::hlssrc::HlsStreamInfo],
-    audio_url: &str,
-    cc: crate::ccextract::CcSource,
-) -> Result<Option<Graph<GraphNode>>, ParseError> {
-    use crate::tsdemux::{TsDemuxN, TsStream};
-
-    // The variant's own (video-only) TS stream feeds the caption overlay.
-    let Some(video) = streams.iter().find(|s| s.video && s.uri.is_none()) else {
-        return Ok(None); // no routable muxed video to caption
-    };
-    let Some(vts) = hls_ts_stream(video) else {
-        return Ok(None);
-    };
-
-    let clock = crate::hlssrc::SharedPlaylistClock::default();
-    let mut graph: Graph<GraphNode> = Graph::new();
-    let src = graph.add_source(GraphNodeRef::source(
-        crate::hlssrc::HlsSrc::new(master_url).with_shared_clock(clock.clone()),
-    ));
-    let demux = graph.add_demux(GraphNodeRef::demux(TsDemuxN::new(Vec::from([vts]))), 1);
-    graph.link(src, demux.input()).map_err(ParseError::Graph)?;
-    let av = [uncropped_port(video.caps.clone(), true)];
-    wire_cc_overlay(reg, sinks, &mut graph, demux, &av, 0, cc)?;
-
-    // The separate audio rendition: its own source -> demux -> audio branch, merged.
-    let audio_caps = Caps::Audio {
-        format: AudioFormat::Aac,
-        channels: 0,
-        sample_rate: 0,
-        channel_layout: g2g_core::ChannelLayout::UNSPECIFIED,
-    };
-    let audio_graph = build_av_fanout(
-        reg,
-        sinks,
-        Box::new(crate::hlssrc::HlsSrc::new(audio_url).with_shared_clock(clock)),
-        Box::new(TsDemuxN::new(Vec::from([TsStream::Aac]))),
-        &[uncropped_port(audio_caps, false)],
-    )?;
-    graph.merge(audio_graph);
-    Ok(Some(graph))
 }
 
 /// Resolve the playlist URL of the chosen `#EXT-X-MEDIA` rendition in `group`
@@ -3923,6 +3593,16 @@ impl HlsPlaylists {
         )
     }
 
+    fn subtitle_url(&self, hints: &StreamHints) -> Option<String> {
+        resolve_rendition(
+            &self.master,
+            &self.source_url,
+            self.variant.subtitles_group.as_deref(),
+            crate::hls::MediaType::Subtitles,
+            hints.subtitle_language.as_deref(),
+        )
+    }
+
     // the variant's video, and `audio_url`'s audio from a second source in time with it
     fn separate_audio_fanouts(&self, audio_url: String) -> Option<[UriFanout; 2]> {
         use crate::hlssrc::{HlsSrc, SharedPlaylistClock};
@@ -3953,10 +3633,7 @@ impl HlsPlaylists {
 /// The open-ported fan-out of a muxed MPEG-TS HLS variant, the
 /// `fallbacksrc` sibling of [`build_hls_ts_fanout`]: one `HlsSrc` on the master
 /// into one `TsDemuxN`, a port per forwardable stream the variant's first
-/// segment carries, pinned to its PID. A rendition with its own playlist is not
-/// in that segment and needs a second source, which one fan-out cannot hold, so
-/// a separate-audio variant yields the video port alone and the caller falls
-/// back to single-stream. `None` when the segment carries no forwardable
+/// segment carries, pinned to its PID. `None` when the segment carries no forwardable
 /// stream. Network-free assembly.
 #[cfg(feature = "hls")]
 pub fn hls_ts_uri_fanout(source_url: &str, first_segment: &[u8]) -> Option<UriFanout> {
@@ -4127,9 +3804,84 @@ pub fn dash_playbin(
     sinks: &PlaybinSinks<'_>,
     uri: &str,
 ) -> Result<Option<Graph<GraphNode>>, ParseError> {
-    merge_av_fanouts(reg, sinks, dash_fanouts(uri))
+    merge_fanouts(dash_fanouts(uri), |source, demux, ports| {
+        build_av_fanout(reg, sinks, source, demux, ports)
+    })
 }
 
+// the text the overlay of a variant's video draws
+#[cfg(feature = "hls")]
+enum OverlayText {
+    ClosedCaptions(crate::ccextract::CcSource),
+    SubtitlePlaylist(String),
+}
+
+#[cfg(feature = "hls")]
+fn build_text_overlay(
+    reg: &Registry,
+    sinks: &PlaybinSinks<'_>,
+    source: Box<dyn DynSourceLoop>,
+    demux: Box<dyn DynMultiOutputElement>,
+    av: &[UriFanoutPort],
+    text: &OverlayText,
+) -> Result<Graph<GraphNode>, ParseError> {
+    let video = av
+        .iter()
+        .position(|port| port.stream_type == StreamType::Video);
+    // a separate audio rendition has no picture to draw on
+    let Some(video_idx) = video else {
+        return build_av_fanout(reg, sinks, source, demux, av);
+    };
+    let subtitle_url = match text {
+        OverlayText::ClosedCaptions(cc) => {
+            return build_cc_overlay(reg, sinks, source, demux, av, video_idx, *cc);
+        }
+        OverlayText::SubtitlePlaylist(url) => url,
+    };
+    let mut graph: Graph<GraphNode> = Graph::new();
+    let source = graph.add_source(GraphNodeRef::Source(source));
+    let demux = graph.add_demux(GraphNodeRef::Demux(demux), av.len() as u8);
+    graph
+        .link(source, demux.input())
+        .map_err(ParseError::Graph)?;
+    let overlay = wire_overlay_av(
+        reg,
+        sinks,
+        &mut graph,
+        demux,
+        av,
+        video_idx,
+        GraphNodeRef::muxer(crate::textoverlay::TextOverlayN::new()),
+    )?;
+    let subtitles = graph.add_source(GraphNodeRef::source(
+        crate::hlssrc::HlsSrc::new(subtitle_url).with_text(),
+    ));
+    link_text_into_overlay(
+        &mut graph,
+        overlay,
+        subtitles.into(),
+        &Caps::Text {
+            format: g2g_core::TextFormat::WebVtt,
+        },
+    )?;
+    Ok(graph)
+}
+
+/// The `playbin uri=X` auto-fan-out hook for HLS (TS and fMP4): probe a
+/// `hls://` master playlist, discover its selected variant's renditions, and
+/// assemble `HlsSrc -> {TsDemuxN | Mp4DemuxN} -> {decode -> auto sink}`, one branch
+/// per elementary stream, the HLS sibling of [`mkv_playbin`] / [`ts_playbin`] /
+/// [`mp4_playbin`]. The variant's media playlist picks the demuxer: an
+/// `#EXT-X-MAP` init segment is fMP4 (Mp4DemuxN, tracks from the init's moov),
+/// otherwise muxed MPEG-TS (TsDemuxN, ports from the first segment's PMT). The
+/// `hls` scheme maps to an `https` origin, and an `http(s)` or `file` URL naming an
+/// `.m3u8` is fetched as is.
+///
+/// Declines (`Ok(None)`, so the single-stream [`hls_handler`] takes over) for a
+/// URI that names no HLS playlist, a master-probe network failure, a media-only playlist, or a TS
+/// variant whose first segment does not fetch or carries fewer than two forwardable
+/// streams. Network-coupled: the probe
+/// is validated against a live server, not in CI.
 #[cfg(feature = "hls")]
 pub fn hls_playbin(
     reg: &Registry,
@@ -4146,90 +3898,44 @@ pub fn hls_playbin(
     let Some(playlists) = hls_url(parsed.scheme, url_rest).and_then(hls_playlists) else {
         return Ok(None);
     };
-    let HlsPlaylists {
-        source_url,
-        master,
-        variant,
-        media,
-        ..
-    } = &playlists;
-    let audio_url = playlists.audio_url(&hints);
-    let separate_audio = |audio_url: String| {
-        let fanouts = playlists.separate_audio_fanouts(audio_url);
-        merge_av_fanouts(reg, sinks, fanouts.into_iter().flatten())
+    // the overlay has one text pad, and captions asked for by name win over a subtitle rendition
+    let text = match hints.closed_captions {
+        Some(cc) => Some(OverlayText::ClosedCaptions(cc)),
+        None => playlists
+            .subtitle_url(&hints)
+            .map(OverlayText::SubtitlePlaylist),
     };
-    if media.playlist.first_init_segment().is_some() {
-        let Some(init) = playlists.init_segment() else {
-            return Ok(None);
-        };
-        // An explicit `#closed-captions=` overlays the in-SEI captions onto the
-        // fMP4 video (M436), the HLS analog of the file hooks' caption auto-plug.
-        if let Some(cc) = hints.closed_captions {
-            if let Some(g) = build_hls_fmp4_cc_overlay(reg, sinks, source_url, &init, cc)? {
-                return Ok(Some(g));
-            }
-        }
-        return match audio_url {
-            Some(audio_url) => separate_audio(audio_url),
-            None => build_hls_fmp4_fanout(reg, sinks, source_url, &init),
-        };
-    }
-    let streams = crate::hlssrc::variant_streams(master, variant);
-    // Resolve the chosen renditions (M418 language pick): a SUBTITLES WebVTT
-    // rendition and/or a separate audio rendition, each absolute and `None` when the
-    // variant binds no such group (or the rendition is muxed-in, no own `URI`). The
-    // pair decides the graph shape below.
-    let subtitle_url = resolve_rendition(
-        master,
-        source_url,
-        variant.subtitles_group.as_deref(),
-        crate::hls::MediaType::Subtitles,
-        hints.subtitle_language.as_deref(),
-    );
+    let fanouts = match (playlists.audio_url(&hints), &text) {
+        (Some(audio_url), _) => playlists.separate_audio_fanouts(audio_url).map(Vec::from),
+        (None, Some(_)) => playlists.fanout().map(|fanout| Vec::from([fanout])),
+        (None, None) => return muxed_playbin(reg, sinks, &playlists),
+    };
+    merge_fanouts(
+        fanouts.into_iter().flatten(),
+        |source, demux, ports| match &text {
+            Some(text) => build_text_overlay(reg, sinks, source, demux, ports, text),
+            None => build_av_fanout(reg, sinks, source, demux, ports),
+        },
+    )
+}
 
-    // An explicit `#closed-captions=` request overlays the in-SEI captions (M436),
-    // the HLS analog of the file hooks' caption auto-plug. Captions and subtitles
-    // share the single overlay text pad, so an explicit caption request wins over a
-    // subtitle rendition (matching the MKV / TS / MP4 hooks). The fMP4 variant is
-    // handled above; here the variant is muxed TS, with an optional separate audio
-    // rendition.
-    if let Some(cc) = hints.closed_captions {
-        if let Some(a) = &audio_url {
-            if let Some(g) = build_hls_separate_cc_overlay(reg, sinks, source_url, &streams, a, cc)?
-            {
-                return Ok(Some(g));
-            }
-        } else if let Some(g) = build_hls_ts_cc_overlay(reg, sinks, source_url, &streams, cc)? {
-            return Ok(Some(g));
-        }
+#[cfg(feature = "hls")]
+fn muxed_playbin(
+    reg: &Registry,
+    sinks: &PlaybinSinks<'_>,
+    playlists: &HlsPlaylists,
+) -> Result<Option<Graph<GraphNode>>, ParseError> {
+    let source_url = &playlists.source_url;
+    if playlists.media.playlist.first_init_segment().is_some() {
+        return match playlists.init_segment() {
+            Some(init) => build_hls_fmp4_fanout(reg, sinks, source_url, &init),
+            None => Ok(None),
+        };
     }
-    // Separate audio + SUBTITLES renditions: the three-source overlay, video from
-    // the variant's TS, audio + subtitle each its own rendition source (M420).
-    if let (Some(a), Some(s)) = (&audio_url, &subtitle_url) {
-        if let Some(g) =
-            build_hls_separate_subtitle_overlay(reg, sinks, source_url, &streams, a, s)?
-        {
-            return Ok(Some(g));
-        }
+    match playlists.first_segment() {
+        Some(first_segment) => build_hls_ts_fanout(reg, sinks, source_url, &first_segment),
+        None => Ok(None),
     }
-    // A SUBTITLES rendition with muxed A/V (no separate audio): overlay the chosen
-    // rendition onto the video (M419, the cross-source join).
-    if audio_url.is_none() {
-        if let Some(s) = &subtitle_url {
-            if let Some(g) = build_hls_subtitle_overlay(reg, sinks, source_url, &streams, s)? {
-                return Ok(Some(g));
-            }
-        }
-    }
-    // A separate audio rendition (no subtitle): the two-source A/V fan-out, the
-    // variant carries video, the audio is a distinct rendition (M397).
-    if let Some(audio_url) = audio_url {
-        return separate_audio(audio_url);
-    }
-    let Some(first_segment) = playlists.first_segment() else {
-        return Ok(None);
-    };
-    build_hls_ts_fanout(reg, sinks, source_url, &first_segment)
 }
 
 /// The lone-`fallbacksrc` URI fan-out hook for HLS, the open-ported
@@ -4237,8 +3943,7 @@ pub fn hls_playbin(
 /// muxed MPEG-TS or fMP4 streams as demux ports, so each gets its own
 /// `fallbackswitch` and sink. Declines (`Ok(None)`) a URI that names no HLS
 /// playlist, a failed probe, and a variant with no routable muxed stream. A separate audio
-/// rendition is one of the fan-out's `other_sources`, which `fallbacksrc` leaves
-/// out. `#subtitle-lang=` and `#closed-captions=` are ignored, there is no
+/// rendition is one of the fan-out's `other_sources`. `#subtitle-lang=` and `#closed-captions=` are ignored, there is no
 /// overlay on this path. Network-coupled, like [`hls_playbin`].
 #[cfg(feature = "hls")]
 pub fn hls_uri_fanout(_reg: &Registry, uri: &str) -> Result<Option<UriFanout>, ParseError> {

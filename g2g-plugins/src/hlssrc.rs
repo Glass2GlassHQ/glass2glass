@@ -72,10 +72,9 @@ use g2g_core::runtime::{
     SeekRefusal, SourceLoop,
 };
 use g2g_core::{
-    g2g_debug, g2g_error, g2g_warn, AudioFormat, BusHandle, ByteStreamEncoding, Caps,
-    CapsConstraint, CapsSet, ConfigureOutcome, Dim, ElementMetadata, G2gError, HardwareError,
-    OutputSink, PipelinePacket, PropError, PropKind, PropValue, PropertySpec, Rate, Seek, Segment,
-    StreamType, TextFormat, VideoCodec,
+    g2g_debug, g2g_error, g2g_warn, BusHandle, ByteStreamEncoding, Caps, CapsConstraint, CapsSet,
+    ConfigureOutcome, ElementMetadata, G2gError, HardwareError, OutputSink, PipelinePacket,
+    PropError, PropKind, PropValue, PropertySpec, Seek, Segment, TextFormat,
 };
 
 use crate::abr::BandwidthEstimator;
@@ -90,159 +89,9 @@ use crate::fetch::{
 };
 use crate::fmp4::{TrackHeader, TrackKind};
 use crate::fmp4segment::{earliest_media_ns, first_track_timeline, TrackTimeline};
-use crate::hls::{
-    parse, ByteRange, KeyMethod, MasterPlaylist, MediaPlaylist, MediaType, Playlist, Variant,
-};
+use crate::hls::{parse, ByteRange, KeyMethod, MasterPlaylist, MediaPlaylist, Playlist};
 use crate::httperror::http_err;
 use crate::httpsrc::{cookie_jar, validate_cookies, COOKIES_PROPERTY};
-
-/// One decodable stream a master playlist's variant exposes, the unit the
-/// `playbin uri=hls://...` fan-out builds a branch from. The HLS analog of
-/// `MkvStreamInfo` / `TsStreamInfo` / `Mp4StreamInfo`, plus the rendition
-/// metadata HLS carries (a separate-rendition playlist `uri`, display `name`,
-/// `language`).
-#[derive(Debug, Clone)]
-pub struct HlsStreamInfo {
-    pub stream_type: StreamType,
-    /// Discovery caps (geometry / channel layout `Any`-or-`0`, refined at runtime
-    /// by the demuxer's `CapsChanged`), the branch's negotiation target.
-    pub caps: Caps,
-    pub video: bool,
-    /// A separate alternate-rendition playlist (`#EXT-X-MEDIA:URI`), or `None`
-    /// when the stream is multiplexed into the variant's own segments.
-    pub uri: Option<String>,
-    pub name: String,
-    pub language: Option<String>,
-}
-
-/// Map an RFC 6381 `CODECS` entry to a `(StreamType, discovery caps, is_video)`.
-/// `None` for an unrecognized codec (it is dropped from the discovered streams).
-fn codec_to_stream(codec: &str) -> Option<(StreamType, Caps, bool)> {
-    let video = |c| {
-        (
-            StreamType::Video,
-            Caps::CompressedVideo {
-                codec: c,
-                width: Dim::Any,
-                height: Dim::Any,
-                framerate: Rate::Any,
-                colorimetry: g2g_core::Colorimetry::UNKNOWN,
-                pixel_aspect: g2g_core::PixelAspect::Any,
-                alignment: g2g_core::BitstreamAlignment::Unspecified,
-            },
-            true,
-        )
-    };
-    let audio = |f| {
-        (
-            StreamType::Audio,
-            Caps::Audio {
-                format: f,
-                channels: 0,
-                sample_rate: 0,
-                channel_layout: g2g_core::ChannelLayout::UNSPECIFIED,
-            },
-            false,
-        )
-    };
-    Some(match codec {
-        c if c.starts_with("avc1") || c.starts_with("avc3") => video(VideoCodec::H264),
-        c if c.starts_with("hvc1") || c.starts_with("hev1") || c.starts_with("dvh") => {
-            video(VideoCodec::H265)
-        }
-        c if c.starts_with("av01") => video(VideoCodec::Av1),
-        c if c.starts_with("av02") => video(VideoCodec::Av2),
-        c if c.starts_with("vp09") => video(VideoCodec::Vp9),
-        c if c.starts_with("vp08") => video(VideoCodec::Vp8),
-        c if c.starts_with("mp4a") => audio(AudioFormat::Aac),
-        c if c.starts_with("opus") || c.starts_with("Opus") => audio(AudioFormat::Opus),
-        c if c.eq_ignore_ascii_case("flac") => audio(AudioFormat::Flac),
-        _ => return None,
-    })
-}
-
-/// The decodable streams a master's `variant` exposes (rendition discovery):
-/// the streams multiplexed in the variant's own segments (from its `CODECS`) plus
-/// the alternate audio renditions its `AUDIO` group offers (each a separate
-/// `#EXT-X-MEDIA` playlist). The muxed audio codec is dropped in favour of the
-/// group's renditions only when the bound `AUDIO` group is entirely separate
-/// playlists; if it has a *URI-less* rendition, per the HLS spec the audio is
-/// carried in the variant's own segments (that rendition *is* the muxed track,
-/// e.g. the `DEFAULT=YES` entry of Apple's bipbop), so the muxed audio is kept
-/// (without this, such a stream played silent, dropped as "a group is bound"
-/// yet never surfaced as a separate playlist). Plus the alternate subtitle
-/// renditions its `SUBTITLES` group offers (each a separate WebVTT playlist,
-/// surfaced as `Caps::Text { WebVtt }`).
-pub fn variant_streams(master: &MasterPlaylist, variant: &Variant) -> Vec<HlsStreamInfo> {
-    let mut out = Vec::new();
-    // The audio rides the variant's own segments (is muxed) when no AUDIO group is
-    // bound, or when the bound group has a URI-less rendition (the spec's "this
-    // media is present in the variant stream" marker).
-    let audio_is_muxed = match &variant.audio_group {
-        None => true,
-        Some(group) => master
-            .renditions_in(MediaType::Audio, group)
-            .iter()
-            .any(|r| r.uri.is_none()),
-    };
-    for codec in variant.codec_list() {
-        if let Some((stream_type, caps, video)) = codec_to_stream(codec) {
-            // Only the muxed codecs ride the variant segments: video always, audio
-            // only when it is not exclusively a set of separate renditions.
-            if !video && !audio_is_muxed {
-                continue;
-            }
-            let name = if video { "video" } else { "audio" };
-            out.push(HlsStreamInfo {
-                stream_type,
-                caps,
-                video,
-                uri: None,
-                name: String::from(name),
-                language: None,
-            });
-        }
-    }
-    // Alternate audio renditions (separate playlists) from the variant's group.
-    if let Some(group) = &variant.audio_group {
-        for r in master.renditions_in(MediaType::Audio, group) {
-            let Some(uri) = &r.uri else { continue }; // a URI-less rendition is muxed
-            out.push(HlsStreamInfo {
-                stream_type: StreamType::Audio,
-                caps: Caps::Audio {
-                    format: AudioFormat::Aac,
-                    channels: 0,
-                    sample_rate: 0,
-                    channel_layout: g2g_core::ChannelLayout::UNSPECIFIED,
-                },
-                video: false,
-                uri: Some(uri.clone()),
-                name: r.name.clone(),
-                language: r.language.clone(),
-            });
-        }
-    }
-    // Alternate subtitle renditions (separate WebVTT playlists) from the variant's
-    // SUBTITLES group. A subtitle rendition is always a separate playlist (a
-    // URI-less one is skipped). The segments are WebVTT (raw `.vtt` or fMP4 `wvtt`),
-    // parsed at run; the branch's negotiation target is `Caps::Text { WebVtt }`.
-    if let Some(group) = &variant.subtitles_group {
-        for r in master.renditions_in(MediaType::Subtitles, group) {
-            let Some(uri) = &r.uri else { continue };
-            out.push(HlsStreamInfo {
-                stream_type: StreamType::Text,
-                caps: Caps::Text {
-                    format: TextFormat::WebVtt,
-                },
-                video: false,
-                uri: Some(uri.clone()),
-                name: r.name.clone(),
-                language: r.language.clone(),
-            });
-        }
-    }
-    out
-}
 
 /// # Example
 ///
@@ -823,14 +672,31 @@ fn webvtt_from_fmp4(data: &[u8], tracks: &[TrackHeader]) -> Vec<u8> {
     };
     let mut out = alloc::format!("{}\n\n", crate::subparse::WEBVTT_HEADER);
     for (track_id, sample) in samples {
-        let is_text = tracks
-            .iter()
-            .any(|t| t.track_id == track_id && matches!(t.kind, TrackKind::Text { .. }));
-        if !is_text {
+        let format = tracks.iter().find_map(|track| match track.kind {
+            TrackKind::Text { format, .. } if track.track_id == track_id => Some(format),
+            _ => None,
+        });
+        let Some(format) = format else {
             continue;
-        }
+        };
         let text = String::from_utf8_lossy(&sample.annexb);
         let end = sample.pts_ns.saturating_add(sample.duration_ns);
+        // TTML samples are whole documents, and their paragraphs are timed on the track
+        if format == TextFormat::Ttml {
+            for cue in crate::subparse::parse_ttml(&text) {
+                let (start_ns, end_ns) = (cue.start_ns.max(sample.pts_ns), cue.end_ns.min(end));
+                if start_ns < end_ns {
+                    out.push_str(&crate::subparse::write_cue_block(
+                        0,
+                        start_ns,
+                        end_ns,
+                        &cue.text,
+                        TextFormat::WebVtt,
+                    ));
+                }
+            }
+            continue;
+        }
         // WebVTT cues carry no sequence number, so the index is unused.
         out.push_str(&crate::subparse::write_cue_block(
             0,
@@ -2221,13 +2087,6 @@ mod tests {
     }
     use crate::hls::{parse, Playlist};
 
-    fn master(text: &str) -> MasterPlaylist {
-        match parse(text).unwrap() {
-            Playlist::Master(m) => m,
-            Playlist::Media(_) => panic!("expected master playlist"),
-        }
-    }
-
     fn media(text: &str) -> MediaPlaylist {
         match parse(text).unwrap() {
             Playlist::Media(m) => m,
@@ -2316,95 +2175,6 @@ mod tests {
         assert!(!has_media_from(&m, 13, 0), "nor is the next segment");
         // A complete segment counts as media at part index 0.
         assert!(has_media_from(&m, 11, 0));
-    }
-
-    #[test]
-    fn variant_streams_splits_a_muxed_ts_variant() {
-        // A muxed variant (no AUDIO group): CODECS lists both, both are in-segment.
-        let m = master(
-            "#EXTM3U\n\
-             #EXT-X-STREAM-INF:BANDWIDTH=2400000,CODECS=\"avc1.4d401e,mp4a.40.2\"\n\
-             v.m3u8\n",
-        );
-        let streams = variant_streams(&m, &m.variants[0]);
-        assert_eq!(streams.len(), 2);
-        assert!(
-            streams[0].video
-                && matches!(
-                    streams[0].caps,
-                    Caps::CompressedVideo {
-                        codec: VideoCodec::H264,
-                        ..
-                    }
-                )
-        );
-        assert!(
-            !streams[1].video
-                && matches!(
-                    streams[1].caps,
-                    Caps::Audio {
-                        format: AudioFormat::Aac,
-                        ..
-                    }
-                )
-        );
-        // Muxed streams ride the variant segments: no separate rendition URI.
-        assert!(streams.iter().all(|s| s.uri.is_none()));
-    }
-
-    #[test]
-    fn variant_streams_uses_separate_audio_renditions() {
-        // An AUDIO group: the variant carries video only; audio is two separate
-        // rendition playlists (the muxed mp4a codec is dropped in their favour).
-        let m = master(
-            "#EXTM3U\n\
-             #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aud\",NAME=\"en\",LANGUAGE=\"en\",DEFAULT=YES,URI=\"a/en.m3u8\"\n\
-             #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aud\",NAME=\"fr\",LANGUAGE=\"fr\",URI=\"a/fr.m3u8\"\n\
-             #EXT-X-STREAM-INF:BANDWIDTH=2400000,CODECS=\"avc1.4d401e,mp4a.40.2\",AUDIO=\"aud\"\n\
-             v.m3u8\n",
-        );
-        let streams = variant_streams(&m, &m.variants[0]);
-        assert_eq!(
-            streams.len(),
-            3,
-            "one muxed video + two separate audio renditions"
-        );
-        assert!(streams[0].video && streams[0].uri.is_none());
-        assert_eq!(streams[1].uri.as_deref(), Some("a/en.m3u8"));
-        assert_eq!(streams[1].language.as_deref(), Some("en"));
-        assert_eq!(streams[2].uri.as_deref(), Some("a/fr.m3u8"));
-        assert!(streams[1..].iter().all(|s| !s.video));
-    }
-
-    #[test]
-    fn variant_streams_discovers_subtitle_renditions() {
-        // A SUBTITLES group: each rendition is a separate WebVTT playlist, surfaced
-        // as a Caps::Text stream alongside the muxed A/V (M418).
-        let m = master(
-            "#EXTM3U\n\
-             #EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"subs\",NAME=\"English\",LANGUAGE=\"en\",DEFAULT=YES,URI=\"s/en.m3u8\"\n\
-             #EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"subs\",NAME=\"French\",LANGUAGE=\"fr\",URI=\"s/fr.m3u8\"\n\
-             #EXT-X-STREAM-INF:BANDWIDTH=2400000,CODECS=\"avc1.4d401e,mp4a.40.2\",SUBTITLES=\"subs\"\n\
-             v.m3u8\n",
-        );
-        let streams = variant_streams(&m, &m.variants[0]);
-        // muxed video + muxed audio (no AUDIO group) + two subtitle renditions.
-        let subs: Vec<_> = streams
-            .iter()
-            .filter(|s| matches!(s.caps, Caps::Text { .. }))
-            .collect();
-        assert_eq!(subs.len(), 2, "two subtitle renditions discovered");
-        assert_eq!(subs[0].stream_type, StreamType::Text);
-        assert_eq!(
-            subs[0].caps,
-            Caps::Text {
-                format: TextFormat::WebVtt
-            }
-        );
-        assert_eq!(subs[0].uri.as_deref(), Some("s/en.m3u8"));
-        assert_eq!(subs[0].language.as_deref(), Some("en"));
-        assert_eq!(subs[1].uri.as_deref(), Some("s/fr.m3u8"));
-        assert!(subs.iter().all(|s| !s.video));
     }
 
     #[test]

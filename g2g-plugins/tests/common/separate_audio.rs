@@ -131,8 +131,18 @@ pub(crate) async fn package_hls(
     tracks: &[Track],
     audio_languages: &[&str],
 ) -> String {
-    let master = dir.join("master.m3u8");
     let inputs = mux_tracks(encoding, tracks, audio_languages).await;
+    write_hls(dir, encoding, &inputs, audio_languages).await
+}
+
+// a variant for the first of `inputs`, muxed streams of `encoding`, and an audio rendition for each after it
+pub(crate) async fn write_hls(
+    dir: &Path,
+    encoding: ByteStreamEncoding,
+    inputs: &[Vec<(Vec<u8>, FrameTiming)>],
+    audio_languages: &[&str],
+) -> String {
+    let master = dir.join("master.m3u8");
     let mut sink = HlsMultivariantSink::new(inputs.len());
     let mut set = |name: &str, value| sink.set_property(name, value).unwrap();
     let text = |value: &str| PropValue::Str(value.to_string());
@@ -143,7 +153,9 @@ pub(crate) async fn package_hls(
     set("target-duration", PropValue::Uint(1));
     set("playlist-length", PropValue::Uint(0));
     set("max-files", PropValue::Uint(0));
-    set("sink0-audio-group", text(AUDIO_GROUP));
+    if !audio_languages.is_empty() {
+        set("sink0-audio-group", text(AUDIO_GROUP));
+    }
     for (rendition, language) in audio_languages.iter().enumerate() {
         let input = rendition + 1;
         set(&format!("sink{input}-rendition"), text("audio"));

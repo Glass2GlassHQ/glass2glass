@@ -6,7 +6,7 @@
 //! `HlsSrc(text)` fetches the rendition's `#EXT-X-MAP` init segment, de-frames the
 //! ISO 14496-30 cues out of each fragment, and forwards them as the same
 //! `Caps::Text{WebVtt}` stream a `.vtt` rendition produces, so the
-//! `build_hls_subtitle_overlay` branch (`HlsSrc(text) -> SubParse -> overlay`)
+//! `playbin` subtitle branch (`HlsSrc(text) -> SubParse -> overlay`)
 //! works unchanged. The source and the real `SubParse` are chained here, so the
 //! assertion is on the timed cues that reach the overlay's text pad.
 //!

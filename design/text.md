@@ -281,24 +281,19 @@ Captions are not discoverable up front, so they are opt-in through a
 `#closed-captions=cc1` URI fragment, aliased `#cc=`, or `service-N` or `708-N`,
 the file-container analog of the HLS `#subtitle-lang=` hint. The MKV, TS and MP4
 file hooks honour it, and so does `hls_playbin`, which tees the variant's video
-the same way for a muxed-TS variant (`build_hls_ts_cc_overlay`), an fMP4 or CMAF
-variant (`build_hls_fmp4_cc_overlay`, tracks from the `#EXT-X-MAP` init), or a
-variant with a separate audio rendition (`build_hls_separate_cc_overlay`, the
-audio merged in as its own source). In every case the explicit caption request
+the same way for MPEG-TS and fMP4 segments, with the audio muxed in or in a
+rendition of its own (`build_text_overlay`). In every case the explicit caption request
 wins over an auto-selected subtitle track, since there is one overlay text pad.
 
 ### HLS subtitle renditions
 
-`HlsSrc::variant_streams` surfaces a master playlist's `SUBTITLES` renditions as
-`Caps::Text`, and `MasterPlaylist::pick_rendition` selects one by the
+`MasterPlaylist::pick_rendition` selects a `SUBTITLES` rendition by the
 `#audio-lang=` or `#subtitle-lang=` URI hint, which the audio fan-out honours too. Two and three
 letter codes match (`language.rs`).
-`HlsSrc::with_text` emits `Caps::Text { WebVtt }` from a raw `.vtt` rendition, and
-`build_hls_subtitle_overlay` joins it through `SubParse` into the video's
-`TextOverlayN` across sources, wired by `hls_playbin` for a muxed A/V TS variant
-plus a `SUBTITLES` rendition. `build_hls_separate_subtitle_overlay` covers the
-three-source shape: the variant's video TS, a distinct audio rendition and a
-distinct WebVTT rendition in one graph.
+`HlsSrc::with_text` emits `Caps::Text { WebVtt }` from a raw `.vtt` rendition and
+from the `wvtt` or `stpp` samples of an fMP4 one, and `build_text_overlay` joins it
+through `SubParse` into the video's `TextOverlayN`. A separate audio rendition is a
+third source in the same graph.
 
 ### Caption authoring
 

@@ -2,11 +2,10 @@
 //
 // SPDX-License-Identifier: MPL-2.0
 
-//! M395 - HLS rendition discovery + `playbin uri=hls://...` fan-out core. The
+//! M395 - `playbin uri=hls://...` fan-out core. The
 //! network probe (`hls_playbin`) is validated live, not in CI; this exercises the
 //! network-free assembly (`build_hls_ts_fanout`) that turns the streams of a
-//! variant's first TS segment into `HlsSrc -> TsDemuxN -> {decode -> auto sink}`,
-//! plus the `variant_streams` rendition discovery the separate-audio graph reads.
+//! variant's first TS segment into `HlsSrc -> TsDemuxN -> {decode -> auto sink}`.
 //! The M1169 checks at the bottom cover the open-ported siblings a lone
 //! `fallbacksrc uri=hls://...` builds from the same probe.
 #![cfg(feature = "hls")]
