@@ -188,7 +188,7 @@ libraries installed.
 - **RTSP:**
   - retina joins an absolute `a=control:/path` onto the base URL. Report it
     upstream.
-  - RTSPS in `rtspsrcn` (retina has no TLS) and `rtspclientsink`.
+  - RTSPS in `rtspsrcn` (retina has no TLS).
 ## CUDA / display
 
 - Run `CudaKmsSink` from a bare VT with DRM master and verify the in-tree

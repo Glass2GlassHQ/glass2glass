@@ -106,7 +106,7 @@ rtsp-server = ["std", "tokio/net", "tokio/io-util", "tokio/macros", "dep:quinn-u
 # RTSP publishing sink (RtspClientSink): ANNOUNCE + SETUP + RECORD to an RTSP
 # server, RTP over TCP-interleaved or UDP. The sans-IO `rtspclient` request and
 # response layer is always compiled. Implies std + tokio.
-rtsp-client-sink = ["std", "tokio/net", "tokio/io-util", "dep:url", "dep:getrandom"]
+rtsp-client-sink = ["std", "tokio/net", "tokio/io-util", "dep:url", "dep:getrandom", "dep:tokio-rustls", "dep:rustls-native-certs"]
 # SRT transport: SrtSink (caller, egress) + SrtSrc (listener, ingress) carrying an
 # MPEG-TS byte stream over UDP, with the HSv5 handshake + NAK-based ARQ. The sans-IO
 # `srt` wire/handshake/reliability layer is always compiled; only the tokio UDP

@@ -26,7 +26,7 @@ cargo check -p g2g-plugins --no-default-features
 | Element | Feature | Platform / system dep |
 | :--- | :--- | :--- |
 | `RtspSrc` (video) / `RtspSrcN` (video + audio, plus the ONVIF analytics metadata track under `onvif-metadata=true`) | `rtsp` | retina |
-| `RtspClientSink` (`rtspclientsink`: publishes H.264 / H.265 + AAC / Opus to an RTSP server with ANNOUNCE / RECORD, TCP-interleaved or UDP, Basic / Digest auth, RTCP sender reports, keepalive, reconnect) | `rtsp-client-sink` | none |
+| `RtspClientSink` (`rtspclientsink`: publishes H.264 / H.265 + AAC / Opus to an RTSP or RTSPS server with ANNOUNCE / RECORD, TCP-interleaved or UDP, Basic / Digest auth, RTCP sender reports, keepalive, reconnect) | `rtsp-client-sink` | none |
 | `RtspServerSink` (serves the pipeline's H.264, and an ONVIF metadata track on a second pad, to RTSP players) / `RtspServerSrc` (`rtspserversrc`: records a publisher's H.264 / H.265, plus its AAC on a second pad in sync by RTCP sender reports, over UDP or TCP-interleaved) / `RtspServerSrcN` (one video publisher per pad, concurrently) | `rtsp-server` | none |
 | `OnvifSrc` (camera discovery + stream-URI resolution) / `OnvifMetadataParse` / `OnvifMetadataCombiner` / `RelationMeta2OnvifMeta` / `OnvifMetadataExtractor` | `onvif` | reqwest + roxmltree |
 | `H264Parse` | (default) | none |

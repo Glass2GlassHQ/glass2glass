@@ -2,8 +2,9 @@
 //
 // SPDX-License-Identifier: MPL-2.0
 
-use core::future::Future;
+use core::future::{poll_fn, Future};
 use core::pin::Pin;
+use core::task::Poll;
 use core::time::Duration;
 
 use alloc::boxed::Box;
@@ -14,7 +15,7 @@ use alloc::vec::Vec;
 
 use std::net::{IpAddr, SocketAddr};
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
@@ -51,9 +52,14 @@ use crate::rtspserver::{
     INTERLEAVED_HEADER_LEN, INTERLEAVED_MARKER,
 };
 use crate::sdp::{capture_time_extmap, session_description, stream_control, SessionHeader};
+use crate::servervalidation::{
+    ServerValidation, TLS_CA_FILE_PROPERTY, TLS_VALIDATION_FLAGS_PROPERTY,
+};
+use crate::tlsstream::{tls_stream, DuplexStream};
 
 const DEFAULT_USER_AGENT: &str = concat!("g2g/", env!("CARGO_PKG_VERSION"));
 const DEFAULT_RTSP_PORT: u16 = 554;
+const DEFAULT_RTSPS_PORT: u16 = 322;
 const DEFAULT_TCP_TIMEOUT_US: u64 = 20_000_000;
 const FIRST_DYNAMIC_PAYLOAD_TYPE: u8 = 96;
 const LAST_DYNAMIC_PAYLOAD_TYPE: u8 = 127;
@@ -80,6 +86,7 @@ enum PublishError {
     TooManyStreams,
     NoUdpPortPair,
     NoTransports,
+    UnencryptedUdp,
     TimedOut,
     Closed,
     AccessUnitTooLarge,
@@ -94,6 +101,7 @@ impl PublishError {
             PublishError::InvalidLocation
                 | PublishError::TooManyStreams
                 | PublishError::NoTransports
+                | PublishError::UnencryptedUdp
                 | PublishError::AccessUnitTooLarge
                 | PublishError::TimestampOutsideNtpRange
         )
@@ -117,7 +125,7 @@ impl core::fmt::Display for PublishError {
         match self {
             PublishError::Rtsp(e) => write!(f, "{e}"),
             PublishError::Io(e) => write!(f, "{e}"),
-            PublishError::InvalidLocation => write!(f, "location is not an rtsp:// URL"),
+            PublishError::InvalidLocation => write!(f, "location is not an rtsp:// or rtsps:// URL"),
             PublishError::TooManyStreams => write!(
                 f,
                 "more streams than dynamic RTP payload types {FIRST_DYNAMIC_PAYLOAD_TYPE}..={LAST_DYNAMIC_PAYLOAD_TYPE}"
@@ -127,6 +135,10 @@ impl core::fmt::Display for PublishError {
                 "no adjacent even and odd UDP ports after {UDP_PORT_PAIR_ATTEMPTS} attempts"
             ),
             PublishError::NoTransports => write!(f, "protocols lists no transport"),
+            PublishError::UnencryptedUdp => write!(
+                f,
+                "RTP over udp is not encrypted, an rtsps:// location needs protocols=tcp"
+            ),
             PublishError::TimedOut => write!(f, "server did not answer within tcp-timeout"),
             PublishError::Closed => write!(f, "server closed the RTSP connection"),
             PublishError::AccessUnitTooLarge => {
@@ -164,15 +176,34 @@ fn require_ok(method: &str, response: &RtspResponse) -> Result<(), RtspClientErr
     Ok(())
 }
 
-#[derive(Debug)]
 struct ControlConnection {
-    stream: TcpStream,
+    stream: Box<dyn DuplexStream>,
+    local_ip: IpAddr,
+    server_ip: IpAddr,
     requests: RtspPublishRequests,
     inbound: Vec<u8>,
     timeout: Option<Duration>,
 }
 
+impl core::fmt::Debug for ControlConnection {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ControlConnection")
+            .field("server_ip", &self.server_ip)
+            .finish_non_exhaustive()
+    }
+}
+
 impl ControlConnection {
+    async fn write(&mut self, bytes: &[u8]) -> Result<(), PublishError> {
+        let stream = &mut self.stream;
+        within(self.timeout, async {
+            stream.write_all(bytes).await?;
+            // rustls keeps the records a full socket did not take until the next flush
+            stream.flush().await
+        })
+        .await
+    }
+
     // one request and its response, resent once with credentials when the server asks for them
     async fn exchange(
         &mut self,
@@ -198,7 +229,7 @@ impl ControlConnection {
         body: &[u8],
     ) -> Result<RtspResponse, PublishError> {
         let request = self.requests.request(method, uri, headers, body);
-        within(self.timeout, self.stream.write_all(&request)).await?;
+        self.write(&request).await?;
         let mut response = self.read_response().await?;
         while self.requests.answers_earlier_request(&response) {
             response = self.read_response().await?;
@@ -241,14 +272,22 @@ impl ControlConnection {
     }
 
     // reads what arrived since the last frame without waiting, so the server's receiver reports never fill the socket
-    fn discard_inbound(&mut self) -> Result<(), PublishError> {
+    async fn discard_inbound(&mut self) -> Result<(), PublishError> {
         let mut buf = [0u8; READ_BUF_LEN];
         loop {
-            match self.stream.try_read(&mut buf) {
-                Ok(0) => return Err(PublishError::Closed),
-                Ok(n) => self.inbound.extend_from_slice(&buf[..n]),
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-                Err(e) => return Err(e.into()),
+            let arrived = poll_fn(|cx| {
+                let mut buf = ReadBuf::new(&mut buf);
+                Poll::Ready(match Pin::new(&mut self.stream).poll_read(cx, &mut buf) {
+                    Poll::Ready(read) => Some(read.map(|()| buf.filled().len())),
+                    Poll::Pending => None,
+                })
+            })
+            .await
+            .transpose()?;
+            match arrived {
+                Some(0) => return Err(PublishError::Closed),
+                Some(n) => self.inbound.extend_from_slice(&buf[..n]),
+                None => break,
             }
         }
         while self.take_response()?.is_some() {}
@@ -303,7 +342,7 @@ impl MediaDestination {
                 for packet in packets {
                     push_interleaved(&mut framed, channel, packet);
                 }
-                within(control.timeout, control.stream.write_all(&framed)).await
+                control.write(&framed).await
             }
             MediaDestination::Udp {
                 rtp_socket,
@@ -372,7 +411,7 @@ impl PublishSession {
         pts_ns: u64,
         capture_unix_ns: Option<i64>,
     ) -> Result<(), PublishError> {
-        self.control.discard_inbound()?;
+        self.control.discard_inbound().await?;
         let stream = &mut self.streams[input];
         let rtp_timestamp = rtp_timestamp_at_clock(pts_ns, u64::from(stream.clock_rate));
         let capture_ntp = if stream.capture_time_ids.is_empty() {
@@ -425,7 +464,7 @@ impl PublishSession {
     }
 
     async fn on_timer(&mut self) -> Result<(), PublishError> {
-        self.control.discard_inbound()?;
+        self.control.discard_inbound().await?;
         self.keep_alive().await?;
         for index in 0..self.streams.len() {
             self.report_if_due(index).await?;
@@ -462,11 +501,7 @@ impl PublishSession {
             .control
             .requests
             .request(keepalive.method, &self.request_url, &[], b"");
-        within(
-            self.control.timeout,
-            self.control.stream.write_all(&request),
-        )
-        .await
+        self.control.write(&request).await
     }
 
     async fn teardown(&mut self) -> Result<(), PublishError> {
@@ -585,27 +620,27 @@ impl Drop for LiveSession {
 }
 
 struct PublishTarget {
-    host: String,
+    host: url::Host,
     port: u16,
+    tls: bool,
     request_url: String,
     credentials: Option<Credentials>,
 }
 
 fn publish_target(location: &str) -> Result<PublishTarget, PublishError> {
     let mut url = url::Url::parse(location).map_err(|_| PublishError::InvalidLocation)?;
-    if url.scheme() != "rtsp" {
-        return Err(PublishError::InvalidLocation);
-    }
+    let (tls, default_port) = match url.scheme() {
+        "rtsp" => (false, DEFAULT_RTSP_PORT),
+        "rtsps" => (true, DEFAULT_RTSPS_PORT),
+        _ => return Err(PublishError::InvalidLocation),
+    };
     let credentials = crate::rtspclient::take_location_credentials(&mut url)
         .map_err(|_| PublishError::InvalidLocation)?;
-    let host = match url.host().ok_or(PublishError::InvalidLocation)? {
-        url::Host::Domain(domain) => domain.to_string(),
-        url::Host::Ipv4(address) => address.to_string(),
-        url::Host::Ipv6(address) => address.to_string(),
-    };
+    let host = url.host().ok_or(PublishError::InvalidLocation)?.to_owned();
     Ok(PublishTarget {
         host,
-        port: url.port().unwrap_or(DEFAULT_RTSP_PORT),
+        port: url.port().unwrap_or(default_port),
+        tls,
         request_url: url.as_str().to_string(),
         credentials,
     })
@@ -689,8 +724,7 @@ async fn setup_stream(
             })
         }
         LowerTransport::Udp => {
-            let local_ip = control.stream.local_addr()?.ip();
-            let (rtp_socket, rtcp_socket) = bind_udp_port_pair(local_ip).await?;
+            let (rtp_socket, rtcp_socket) = bind_udp_port_pair(control.local_ip).await?;
             let transport_header = record_transport_udp(rtp_socket.local_addr()?.port());
             let response = control
                 .exchange(
@@ -710,7 +744,7 @@ async fn setup_stream(
             let server_rtcp_port = server_port
                 .checked_add(1)
                 .ok_or(RtspClientError::MissingTransport)?;
-            let server_ip = control.stream.peer_addr()?.ip();
+            let server_ip = control.server_ip;
             Ok(MediaDestination::Udp {
                 rtp_socket,
                 server_rtp: SocketAddr::new(server_ip, server_port),
@@ -755,6 +789,7 @@ struct PublishSettings {
     report_interval_ms: u64,
     reconnect: ReconnectPolicy,
     capture_time_ids: CaptureTimeExtensionIds,
+    server_validation: ServerValidation,
     log_name: LogName,
 }
 
@@ -793,7 +828,7 @@ static RTSP_CLIENT_SINK_PROPS: &[PropertySpec] = &[
     PropertySpec::new(
         "location",
         PropKind::Str,
-        "rtsp:// URL to publish to (ANNOUNCE / RECORD)",
+        "rtsp:// or rtsps:// URL to publish to (ANNOUNCE / RECORD)",
     ),
     PropertySpec::new(
         "protocols",
@@ -829,6 +864,8 @@ static RTSP_CLIENT_SINK_PROPS: &[PropertySpec] = &[
     )
     .with_default("5000")
     .with_range("1", "60000"),
+    TLS_CA_FILE_PROPERTY,
+    TLS_VALIDATION_FLAGS_PROPERTY,
     PUBLISHER_RECONNECT_PROP,
     RECONNECT_BACKOFF_PROP,
     RECONNECT_BACKOFF_MAX_PROP,
@@ -894,11 +931,27 @@ impl SessionParameters {
         let settings = &self.settings;
         let target = publish_target(&settings.location)?;
         let timeout = settings.tcp_timeout();
-        let stream = within(
-            timeout,
-            TcpStream::connect((target.host.as_str(), target.port)),
-        )
+        if target.tls && settings.transports.contains(&LowerTransport::Udp) {
+            return Err(PublishError::UnencryptedUdp);
+        }
+        let tcp = within(timeout, async {
+            match &target.host {
+                url::Host::Domain(domain) => {
+                    TcpStream::connect((domain.as_str(), target.port)).await
+                }
+                url::Host::Ipv4(address) => TcpStream::connect((*address, target.port)).await,
+                url::Host::Ipv6(address) => TcpStream::connect((*address, target.port)).await,
+            }
+        })
         .await?;
+        let local_ip = tcp.local_addr()?.ip();
+        let server_ip = tcp.peer_addr()?.ip();
+        let stream: Box<dyn DuplexStream> = if target.tls {
+            let config = settings.server_validation.client_config()?;
+            Box::new(within(timeout, tls_stream(tcp, &target.host, config)).await?)
+        } else {
+            Box::new(tcp)
+        };
         // user-id and user-pw win over the location's own credentials, as in gst's rtspsrc
         let credentials = settings
             .user_id
@@ -910,6 +963,8 @@ impl SessionParameters {
             .or(target.credentials);
         let mut control = ControlConnection {
             stream,
+            local_ip,
+            server_ip,
             requests: RtspPublishRequests::new(settings.user_agent.clone(), credentials),
             inbound: Vec::new(),
             timeout,
@@ -1053,6 +1108,7 @@ impl RtspClientSink {
                     max_backoff_ms: DEFAULT_MAX_BACKOFF_MS,
                 },
                 capture_time_ids: CaptureTimeExtensionIds::default(),
+                server_validation: ServerValidation::default(),
                 log_name: LogName::new(),
             },
             pads: (0..inputs).map(|_| Pad::default()).collect(),
@@ -1352,6 +1408,9 @@ impl MultiInputElement for RtspClientSink {
         if let Some(result) = self.settings.reconnect.set_property(name, &value) {
             return result;
         }
+        if let Some(result) = self.settings.server_validation.set_property(name, &value) {
+            return result;
+        }
         let text = || value.as_str().map(str::to_string).ok_or(PropError::Type);
         match name {
             "location" => self.settings.location = text()?,
@@ -1382,6 +1441,9 @@ impl MultiInputElement for RtspClientSink {
             return Some(value);
         }
         if let Some(value) = self.settings.reconnect.get_property(name) {
+            return Some(value);
+        }
+        if let Some(value) = self.settings.server_validation.get_property(name) {
             return Some(value);
         }
         let text = |s: &str| Some(PropValue::Str(s.to_string()));

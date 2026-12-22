@@ -13,11 +13,9 @@ use alloc::vec::Vec;
 
 use std::io;
 
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio_rustls::rustls::pki_types::ServerName;
-use tokio_rustls::TlsConnector;
-use url::{Host, Url};
+use url::Url;
 
 use g2g_core::bus::{BusHandle, BusMessage};
 use g2g_core::log::{short_type_name, LogName, LogSource};
@@ -31,6 +29,7 @@ use g2g_core::{
 use crate::ogg::{header_pages_len, OggCodec, OggDemuxer};
 use crate::rtspserver::RtspMessage;
 use crate::textencoding::base64_encode;
+use crate::tlsstream::{tls_stream, DuplexStream};
 use crate::typefind::elementary_audio_caps;
 
 const PLAIN_SCHEME: &str = "ice+http";
@@ -102,9 +101,6 @@ struct AudioInfo {
     sample_rate: u32,
 }
 
-trait IcecastStream: AsyncRead + AsyncWrite + Unpin + Send {}
-impl<T: AsyncRead + AsyncWrite + Unpin + Send> IcecastStream for T {}
-
 async fn within<T>(
     timeout: Duration,
     future: impl Future<Output = io::Result<T>>,
@@ -118,7 +114,7 @@ async fn within<T>(
 const MAX_RESPONSE_HEAD_BYTES: usize = 2048;
 const READ_CHUNK_BYTES: usize = 512;
 
-async fn read_response_head(stream: &mut dyn IcecastStream) -> io::Result<Vec<u8>> {
+async fn read_response_head(stream: &mut dyn DuplexStream) -> io::Result<Vec<u8>> {
     let mut head = Vec::new();
     let mut chunk = [0u8; READ_CHUNK_BYTES];
     while RtspMessage::parse(&head).is_none() {
@@ -156,7 +152,7 @@ pub struct IcecastSink {
     stream_headers: Vec<u8>,
     ogg_headers_found: bool,
     pending_ogg: Vec<u8>,
-    connection: Option<Box<dyn IcecastStream>>,
+    connection: Option<Box<dyn DuplexStream>>,
     resend_headers: bool,
     bus: Option<BusHandle>,
     log_name: LogName,
@@ -252,7 +248,7 @@ impl IcecastSink {
         request + "Expect: 100-continue\r\n\r\n"
     }
 
-    async fn connect(&self) -> Result<Box<dyn IcecastStream>, G2gError> {
+    async fn connect(&self) -> Result<Box<dyn DuplexStream>, G2gError> {
         let location = self.location.as_ref().ok_or(G2gError::NotConfigured)?;
         let format = self.format.ok_or(G2gError::NotConfigured)?;
         let host = location.host().ok_or(G2gError::NotConfigured)?;
@@ -264,17 +260,10 @@ impl IcecastSink {
         let tcp = within(self.timeout(), TcpStream::connect(&authority))
             .await
             .map_err(connect_failed)?;
-        let mut stream: Box<dyn IcecastStream> = if location.scheme() == TLS_SCHEME {
-            let server_name = match host {
-                Host::Domain(domain) => domain.to_string(),
-                Host::Ipv4(address) => address.to_string(),
-                Host::Ipv6(address) => address.to_string(),
-            };
-            let server_name = ServerName::try_from(server_name)
-                .map_err(|error| connect_failed(io::Error::other(error)))?;
-            let connector = TlsConnector::from(crate::tlsclient::client_config());
+        let mut stream: Box<dyn DuplexStream> = if location.scheme() == TLS_SCHEME {
+            let config = crate::tlsclient::client_config();
             Box::new(
-                within(self.timeout(), connector.connect(server_name, tcp))
+                within(self.timeout(), tls_stream(tcp, &host, config))
                     .await
                     .map_err(connect_failed)?,
             )

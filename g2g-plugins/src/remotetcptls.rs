@@ -25,7 +25,7 @@ use g2g_core::{G2gError, NetworkFailure};
 use crate::filesink::io_err;
 use crate::remotepassphrase::Passphrase;
 use crate::remotetls::{check_listener, HANDSHAKE_TIMEOUT, LOG_CATEGORY};
-use crate::remotetls::{provider, AcceptedCertificates, ServerCertificates};
+use crate::servercertificates::{provider, AcceptedCertificates, ServerCertificates};
 
 const EXPORTER_LABEL: &[u8] = b"EXPORTER-g2g-remote-passphrase";
 const CLIENT_ROLE: &[u8] = b"client";

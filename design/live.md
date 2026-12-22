@@ -1198,6 +1198,14 @@ sleeps until the
 next due report or keepalive, but no longer than half the report interval,
 which is the soonest a report made due by a frame sent meanwhile can fall due.
 
+An `rtsps://` location, default port 322, runs the control connection and its
+interleaved media over rustls (`tlsstream.rs`, shared with `icecastsink`). The
+server's certificate must chain to a root the operating system trusts, or to one
+in the `tls-ca-file` PEM. `tls-validation-flags` is gst's property with two of
+its values: `validate-all`, and `no-flags` or `0` for a server with a
+self-signed certificate. RTP over UDP is not encrypted, so `protocols` with
+`udp` in it fails an `rtsps://` publish.
+
 With `do-rtsp-keep-alive` (on by default) the session is kept alive the way gst
 does it: a GET_PARAMETER, or an OPTIONS when the OPTIONS answer does not list
 GET_PARAMETER, goes out ahead of the `Session: id;timeout=N` timeout (60 s when
@@ -1226,7 +1234,8 @@ published streams back over both transports and both auth schemes, its API
 counts the sender reports in `inboundRTCPPackets`, and a `podman restart` of the
 server is followed by a new publishing session within a second, also while the
 source sends nothing. The tests run
-against `RtspServerSrc` and a scripted recorder.
+against `RtspServerSrc` and a scripted recorder. mediamtx also records an
+`rtsps://` publish, which ffmpeg reads back over RTSPS.
 
 ## SRT
 

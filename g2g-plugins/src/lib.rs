@@ -1375,8 +1375,24 @@ mod growingfile;
 pub(crate) mod httprequest;
 #[cfg(feature = "http-server")]
 pub mod httpserver;
-#[cfg(any(feature = "webrtc", feature = "mqtt", feature = "icecast"))]
+#[cfg(any(
+    feature = "remote",
+    feature = "remote-ws",
+    feature = "webtransport",
+    feature = "rtsp-client-sink"
+))]
+mod servercertificates;
+#[cfg(feature = "rtsp-client-sink")]
+mod servervalidation;
+#[cfg(any(
+    feature = "webrtc",
+    feature = "mqtt",
+    feature = "icecast",
+    feature = "rtsp-client-sink"
+))]
 pub(crate) mod tlsclient;
+#[cfg(any(feature = "icecast", feature = "rtsp-client-sink"))]
+mod tlsstream;
 #[cfg(feature = "webrtc")]
 pub mod webrtcdata;
 #[cfg(feature = "webrtc")]
