@@ -82,8 +82,8 @@ use crate::abr::BandwidthEstimator;
 use crate::adaptiveseek::{
     unless_seek, AdaptiveTimeline, FinishedOrSeek, LiveWindow, SharedOrigin,
 };
-use crate::cenc::{new_key_handle, CencKeyHandle};
-use crate::clearkey::fetch_licenses;
+use crate::cenc::{new_key_handle, sample_kids, CencKeyHandle};
+use crate::clearkey::{default_kids, LicenseClient};
 use crate::dashclock::{local_now_unix, RequestSpan, ServerClock};
 use crate::dashtiles::{
     state_absent_tiles, BaseSegment, Selection, SelectionId, TileView, VisibleRegionController,
@@ -278,6 +278,17 @@ pub(crate) async fn fetch_segment(
     }
 }
 
+// under in-band key rotation only the media names its keys, not the MPD
+async fn fetch_named_keys(
+    client: &reqwest::Client,
+    licenses: &mut Option<LicenseClient>,
+    media: &[u8],
+) {
+    if let Some(licenses) = licenses {
+        licenses.fetch_keys(client, sample_kids(media)).await;
+    }
+}
+
 /// Consume a segment response chunk by chunk, pushing each complete CMAF
 /// chunk (`styp` / `moof`+`mdat`) downstream as it arrives instead of waiting for
 /// the whole body, which is what a low-latency packager writing an open segment
@@ -289,6 +300,7 @@ async fn stream_segment_chunks(
     url: &str,
     out: &mut dyn OutputSink,
     sequence: &mut u64,
+    licenses: &mut Option<LicenseClient>,
     retry: FetchRetry,
 ) -> Result<usize, G2gError> {
     let mut resp = get_response_retrying(client, url, MAX_SEGMENT_BYTES, retry).await?;
@@ -298,6 +310,7 @@ async fn stream_segment_chunks(
         total = total.saturating_add(bytes.len());
         chunker.feed(&bytes)?;
         while let Some(chunk) = chunker.next_chunk()? {
+            fetch_named_keys(client, licenses, &chunk).await;
             out.push(PipelinePacket::DataFrame(byte_frame(chunk, *sequence)))
                 .await?;
             *sequence += 1;
@@ -820,6 +833,8 @@ impl SourceLoop for DashSrc {
             let mut init_header: Option<crate::fmp4::Header> = None;
             let mut init_timeline: Option<TrackTimeline> = None;
             let mut init_tracks: Vec<crate::fmp4::TrackHeader> = Vec::new();
+            // the first playing AdaptationSet's license server, for the keys its samples name
+            let mut licenses: Option<LicenseClient> = None;
             let mut timeline = AdaptiveTimeline::new(self.shared_origin.clone());
             if mpd.dynamic {
                 period_idx =
@@ -967,14 +982,22 @@ impl SourceLoop for DashSrc {
                         init_header = None;
                         init_timeline = None;
                         init_tracks.clear();
+                        licenses = None;
                         if let (Some(keys), Some(playing)) = (&self.content_keys, &playing) {
                             for set in period
                                 .adaptation_sets
                                 .iter()
                                 .filter(|set| playing.plays(set))
                             {
-                                fetch_licenses(&client, &self.url, &set.content_protections, keys)
+                                let Some(mut set_licenses) =
+                                    LicenseClient::new(&self.url, &set.content_protections, keys)
+                                else {
+                                    continue;
+                                };
+                                set_licenses
+                                    .fetch_keys(&client, default_kids(&set.content_protections))
                                     .await;
+                                licenses.get_or_insert(set_licenses);
                             }
                         }
                         if let Some((init_url, init_range)) = &init {
@@ -983,6 +1006,7 @@ impl SourceLoop for DashSrc {
                             let bytes =
                                 fetch_segment(&client, &url, *init_range, FetchRetry::BUDGETED)
                                     .await?;
+                            fetch_named_keys(&client, &mut licenses, &bytes).await;
                             init_header = crate::fmp4::parse_header(&bytes).ok();
                             init_timeline = first_track_timeline(&bytes);
                             if tiles.is_some() {
@@ -1041,6 +1065,7 @@ impl SourceLoop for DashSrc {
                                         let mut bytes =
                                             tiles.fetch(&*self, &client, base, view, retry).await?;
                                         let len = bytes.len();
+                                        fetch_named_keys(&client, &mut licenses, &bytes).await;
                                         let earliest_pts_ns =
                                             state_absent_tiles(&mut bytes, &init_tracks);
                                         let segment_ahead = timeline.segment_ahead(
@@ -1073,6 +1098,7 @@ impl SourceLoop for DashSrc {
                                             &url,
                                             out,
                                             &mut sequence,
+                                            &mut licenses,
                                             retry,
                                         )
                                         .await
@@ -1082,6 +1108,8 @@ impl SourceLoop for DashSrc {
                                         {
                                             Ok(bytes) => {
                                                 let len = bytes.len();
+                                                fetch_named_keys(&client, &mut licenses, &bytes)
+                                                    .await;
                                                 if !bytes.is_empty() {
                                                     let segment_ahead = timeline.segment_ahead(
                                                         &*self,

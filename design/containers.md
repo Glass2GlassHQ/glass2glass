@@ -2583,14 +2583,18 @@ older `ck:Laurl` that GPAC's `ckurl` writes, `dashsrc` POSTs the
 license request and puts the license's keys in the store the demuxer reads. A
 request ends after 10 seconds or 64 KiB. A failed request is a warning, and the
 demuxer then refuses the encrypted samples unless its properties hold the key.
-A stream under in-band key rotation has no `cenc:default_KID`, so no license is
-requested for it. The demuxer picks each
+A stream under in-band key rotation has no `cenc:default_KID`, so `dashsrc` also
+requests the key ids in the `tenc` and `seig` boxes of the init segment and of each
+segment, before the segment goes downstream. A key id is requested once, and again
+after a new init segment if its license failed. The demuxer picks each
 sample's key by the `tenc` or `seig` key id, so `cenc`, `cbcs` and in-band key
 rotation all decrypt. `Fmp4Demux` decrypts under `hls` or `mp4-cenc`. Shaka
 Packager's raw-key `cenc` and `cbcs` DASH output plays back to the source packets
 (`tools/shaka-dash-cenc-fixtures.sh`, `m2799_dashsrc_cenc`), and GPAC's `cenc`
 and `cbcs` output plays through a license server named by `ckurl`
-(`m2856_dash_clearkey_license`).
+(`m2856_dash_clearkey_license`). Shaka Packager's rotating raw-key output plays with
+one license request per crypto period (`tools/shaka-dash-key-rotation-fixtures.sh`,
+`m2923_dash_clearkey_key_rotation`).
 
 ### Demuxer content keys
 

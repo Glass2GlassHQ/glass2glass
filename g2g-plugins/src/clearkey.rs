@@ -12,7 +12,7 @@ use g2g_core::{g2g_debug, g2g_warn, G2gError};
 use crate::cenc::{CencKeyHandle, KeyWithId};
 use crate::fetch::{post_json, resolve_url};
 use crate::mpd::ContentProtection;
-use crate::textencoding::{base64_decode, base64_encode, uuid_bytes};
+use crate::textencoding::{base64_decode, base64_encode, uuid_bytes, uuid_text};
 
 // DASH-IF's ClearKey system id, whose dashif:Laurl takes W3C EME Clear Key license requests
 pub const CLEAR_KEY_URN: &str = "urn:uuid:e2719d58-a985-b3c9-781a-b030af78d30e";
@@ -58,69 +58,77 @@ fn read_license(license: &[u8]) -> Result<Vec<KeyWithId>, &'static str> {
         .ok_or("a license key has no 16-byte kid and k in base64url")
 }
 
-// a failed request leaves its key ids out of `store`, and the demuxer refuses their samples unless it was given the keys
-pub(crate) async fn fetch_licenses(
-    client: &reqwest::Client,
-    manifest_url: &str,
-    protections: &[ContentProtection],
-    store: &CencKeyHandle,
-) {
-    let log = Target::category("clearkey");
-    let Some(license_url) = protections
-        .iter()
-        .filter(|protection| protection.scheme_id_uri.eq_ignore_ascii_case(CLEAR_KEY_URN))
-        .find_map(|protection| protection.license_url.as_deref())
-    else {
-        return;
-    };
-    let mut kids: Vec<[u8; 16]> = protections
+pub(crate) fn default_kids(protections: &[ContentProtection]) -> Vec<[u8; 16]> {
+    protections
         .iter()
         .filter_map(|protection| uuid_bytes(protection.default_kid.as_deref()?))
-        .collect();
-    kids.sort_unstable();
-    kids.dedup();
-    if kids.is_empty() {
-        g2g_warn!(
-            log,
-            "the MPD has a ClearKey license URL and no cenc:default_KID to request"
-        );
-        return;
+        .collect()
+}
+
+// requests the keys of an AdaptationSet from the ClearKey license server its MPD names
+#[derive(Debug)]
+pub(crate) struct LicenseClient {
+    license_url: String,
+    store: CencKeyHandle,
+    refused_kids: Vec<[u8; 16]>,
+}
+
+impl LicenseClient {
+    pub(crate) fn new(
+        manifest_url: &str,
+        protections: &[ContentProtection],
+        store: &CencKeyHandle,
+    ) -> Option<Self> {
+        let license_url = protections
+            .iter()
+            .filter(|protection| protection.scheme_id_uri.eq_ignore_ascii_case(CLEAR_KEY_URN))
+            .find_map(|protection| protection.license_url.as_deref())?;
+        Some(Self {
+            license_url: resolve_url(manifest_url, license_url),
+            store: store.clone(),
+            refused_kids: Vec::new(),
+        })
     }
-    let has_kid = |kid: &[u8; 16]| {
-        let store = store.lock().expect("key handle poisoned");
-        store.has_kid(kid)
-    };
-    kids.retain(|kid| !has_kid(kid));
-    if kids.is_empty() {
-        return;
+
+    fn without_key(&self, mut kids: Vec<[u8; 16]>) -> Vec<[u8; 16]> {
+        let store = self.store.lock().expect("key handle poisoned");
+        kids.retain(|kid| !store.has_kid(kid));
+        kids
     }
-    let license: Result<Vec<u8>, G2gError> = post_json(
-        client,
-        &resolve_url(manifest_url, license_url),
-        license_request(&kids),
-        LICENSE_TIMEOUT,
-        MAX_LICENSE_BYTES,
-    )
-    .await;
-    let keys = match license {
-        Ok(license) => read_license(&license),
-        Err(error) => {
-            g2g_warn!(log, "the ClearKey license request failed: {error:?}");
+
+    // a failed request leaves its key ids out of the store, and the demuxer refuses their samples unless it was given the keys
+    pub(crate) async fn fetch_keys(&mut self, client: &reqwest::Client, kids: Vec<[u8; 16]>) {
+        let log = Target::category("clearkey");
+        let mut kids = self.without_key(kids);
+        kids.retain(|kid| !self.refused_kids.contains(kid));
+        kids.sort_unstable();
+        kids.dedup();
+        if kids.is_empty() {
             return;
         }
-    };
-    match keys {
-        Ok(keys) => {
-            g2g_debug!(log, "the license has {} keys", keys.len());
-            let mut store = store.lock().expect("key handle poisoned");
-            for KeyWithId { kid, key } in keys {
-                store.insert_kid(kid, key);
+        let license: Result<Vec<u8>, G2gError> = post_json(
+            client,
+            &self.license_url,
+            license_request(&kids),
+            LICENSE_TIMEOUT,
+            MAX_LICENSE_BYTES,
+        )
+        .await;
+        match license.map(|license| read_license(&license)) {
+            Ok(Ok(keys)) => {
+                g2g_debug!(log, "the license has {} keys", keys.len());
+                let mut store = self.store.lock().expect("key handle poisoned");
+                for KeyWithId { kid, key } in keys {
+                    store.insert_kid(kid, key);
+                }
             }
+            Ok(Err(reason)) => g2g_warn!(log, "ClearKey license refused: {reason}"),
+            Err(error) => g2g_warn!(log, "the ClearKey license request failed: {error:?}"),
         }
-        Err(reason) => g2g_warn!(log, "ClearKey license refused: {reason}"),
-    }
-    if !kids.iter().all(has_kid) {
-        g2g_warn!(log, "the license has no key for a key id of the MPD");
+        for kid in self.without_key(kids) {
+            g2g_warn!(log, "no license key for key id {}", uuid_text(&kid));
+            self.refused_kids.push(kid);
+        }
     }
 }
 

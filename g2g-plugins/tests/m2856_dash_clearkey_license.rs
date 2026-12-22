@@ -14,18 +14,17 @@ mod hls_mux_fixture;
 mod http_routes;
 #[path = "common/launch.rs"]
 mod launch;
+#[path = "common/license_server.rs"]
+mod license_server;
 
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpListener;
 use std::path::Path;
-use std::sync::mpsc::{channel, Receiver};
-use std::thread;
 
 use g2g_plugins::clearkey::CLEAR_KEY_URN;
-use g2g_plugins::textencoding::{base64_encode, hex_array, hex_decode, uuid_text};
+use g2g_plugins::textencoding::{hex_array, uuid_text};
 
 use drm_fixture::{video_source, KEY, KID};
 use launch::{launch, try_launch};
+use license_server::{base64url, license_server, requested_kids};
 
 const SCHEMES: [&str; 2] = ["cenc", "cbcs"];
 const LAURL_NAMESPACES: [&str; 2] = [
@@ -33,56 +32,12 @@ const LAURL_NAMESPACES: [&str; 2] = [
     "http://dashif.org/guidelines/clearKey",
 ];
 
-fn base64url(hex: &str) -> String {
-    base64_encode(&hex_decode(hex).unwrap())
-        .trim_end_matches('=')
-        .replace('+', "-")
-        .replace('/', "_")
-}
-
 fn license(kid: &str) -> String {
     format!(
         r#"{{"keys":[{{"kty":"oct","kid":"{}","k":"{}"}}],"type":"temporary"}}"#,
         base64url(kid),
         base64url(KEY)
     )
-}
-
-// answers every POST with `status` and `body`, and sends each request body on
-fn license_server(status: &'static str, body: String) -> (String, Receiver<String>) {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("http://{}/license", listener.local_addr().unwrap());
-    let (requests, received) = channel();
-    thread::spawn(move || {
-        for stream in listener.incoming() {
-            let mut stream = stream.unwrap();
-            let mut reader = BufReader::new(stream.try_clone().unwrap());
-            let mut request_line = String::new();
-            reader.read_line(&mut request_line).unwrap();
-            let mut content_length = 0;
-            loop {
-                let mut header = String::new();
-                reader.read_line(&mut header).unwrap();
-                if header.trim().is_empty() {
-                    break;
-                }
-                if let Some(length) = header.to_lowercase().strip_prefix("content-length:") {
-                    content_length = length.trim().parse().unwrap();
-                }
-            }
-            let mut request = vec![0; content_length];
-            reader.read_exact(&mut request).unwrap();
-            assert!(request_line.starts_with("POST /license "), "{request_line}");
-            let _ = requests.send(String::from_utf8(request).unwrap());
-            // a client that stops reading an oversized body closes the socket
-            let _ = write!(
-                stream,
-                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-        }
-    });
-    (url, received)
 }
 
 // the Shaka Packager stream of `scheme`, its MPD naming `license_url` for ClearKey
@@ -113,7 +68,7 @@ async fn the_license_for_the_mpds_key_id_decrypts_the_stream() {
     let source = source_access_units().await;
     for scheme in SCHEMES {
         for namespace in LAURL_NAMESPACES {
-            let (license_url, requests) = license_server("200 OK", license(KID));
+            let (license_url, requests) = license_server(|_| ("200 OK", license(KID)));
             let line = serve_with_license_url(scheme, namespace, &license_url);
             assert_eq!(launch(&line).await, source, "{scheme} {namespace}");
             let request: serde_json::Value =
@@ -138,7 +93,7 @@ async fn a_stream_without_its_license_is_refused_unless_the_demuxer_has_the_key(
         ("200 OK", String::from("<html/>")),
         ("200 OK", oversized),
     ] {
-        let (license_url, requests) = license_server(status, body);
+        let (license_url, requests) = license_server(move |_| (status, body.clone()));
         let line = serve_with_license_url("cenc", LAURL_NAMESPACES[0], &license_url);
         assert!(try_launch(&line).await.is_err());
         assert!(requests.try_recv().is_ok());
@@ -152,7 +107,7 @@ async fn a_stream_without_its_license_is_refused_unless_the_demuxer_has_the_key(
 #[tokio::test]
 async fn a_tile_set_requests_the_key_of_every_adaptation_set_it_plays() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/h265_tiles_dash_gpac");
-    let (license_url, requests) = license_server("200 OK", license(KID));
+    let (license_url, requests) = license_server(|_| ("200 OK", license(KID)));
     let mpd = std::fs::read_to_string(dir.join("tiles.mpd")).unwrap();
     let mut kids = Vec::new();
     let mut sets = mpd.split("<AdaptationSet");
@@ -176,11 +131,7 @@ async fn a_tile_set_requests_the_key_of_every_adaptation_set_it_plays() {
     launch(&format!("dashsrc location={origin}/tiles.mpd ! qtdemux")).await;
     let mut requested: Vec<String> = requests
         .try_iter()
-        .flat_map(|request| {
-            let request: serde_json::Value = serde_json::from_str(&request).unwrap();
-            request["kids"].as_array().unwrap().clone()
-        })
-        .map(|kid| String::from(kid.as_str().unwrap()))
+        .flat_map(|request| requested_kids(&request))
         .collect();
     requested.sort();
     kids.sort();

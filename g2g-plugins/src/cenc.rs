@@ -28,6 +28,8 @@ use g2g_core::G2gError;
 #[cfg(any(feature = "hls", feature = "mp4-cenc"))]
 use crate::aes_ctr::apply_aes128_ctr;
 use crate::mp4box::{be32, be64, boxes, find_box, full_box, mp4_box};
+#[cfg(feature = "dash")]
+use crate::mp4box::{find_path, protected_entry_sinf, sample_entries};
 
 /// The Common Encryption scheme a track's `schm` names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1620,6 +1622,42 @@ pub(crate) fn fragment_seig_kid(moof: &[u8], scheme: CencScheme) -> Option<[u8; 
     let traf = find_box(moof, b"traf")?;
     let sgpd = find_grouping(traf, b"sgpd", b"seig")?;
     Some(parse_sgpd_entries(sgpd, scheme).ok()?.first()?.kid)
+}
+
+// every key id the tenc and seig boxes of an init segment or of whole fragments name
+#[cfg(feature = "dash")]
+pub(crate) fn sample_kids(bytes: &[u8]) -> Vec<[u8; 16]> {
+    fn seig_entries(container: &[u8]) -> Vec<CencDefaults> {
+        // seig entries have one layout under every scheme
+        let any_scheme = CencScheme::Cenc;
+        find_grouping(container, b"sgpd", b"seig")
+            .and_then(|sgpd| parse_sgpd_entries(sgpd, any_scheme).ok())
+            .unwrap_or_default()
+    }
+
+    let mut protections = Vec::new();
+    for (kind, movie_or_fragment) in boxes(bytes) {
+        for (track_kind, track) in boxes(movie_or_fragment) {
+            match (kind, track_kind) {
+                (b"moov", b"trak") => {
+                    let tenc = sample_entries(track)
+                        .and_then(protected_entry_sinf)
+                        .and_then(|sinf| parse_sinf(sinf).ok());
+                    protections.extend(tenc);
+                    if let Some(stbl) = find_path(track, &[b"mdia", b"minf", b"stbl"]) {
+                        protections.extend(seig_entries(stbl));
+                    }
+                }
+                (b"moof", b"traf") => protections.extend(seig_entries(track)),
+                _ => {}
+            }
+        }
+    }
+    protections
+        .into_iter()
+        .filter(|entry| entry.is_protected && !entry.rotates_keys())
+        .map(|entry| entry.kid)
+        .collect()
 }
 
 pub(crate) const WIDEVINE_SYSTEM_ID: [u8; 16] = [
