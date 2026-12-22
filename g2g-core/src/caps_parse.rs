@@ -605,6 +605,7 @@ impl CapsSet {
             "audio/x-speex" => audio_set(&[AudioFormat::Speex]),
             "audio/x-opus" => audio_set(&[AudioFormat::Opus]),
             "audio/x-ac3" => audio_set(&[AudioFormat::Ac3]),
+            "audio/x-eac3" => audio_set(&[AudioFormat::Eac3]),
             "audio/x-flac" => audio_set(&[AudioFormat::Flac]),
             // The companded / ADPCM telephony formats, under the names the
             // printer emits, so a caps string round-trips.

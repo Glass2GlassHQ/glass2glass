@@ -21,7 +21,7 @@ use g2g_core::{
 
 use crate::aacparse::adts_header;
 use crate::annexb::prepend_param_sets;
-use crate::audioframe::{ac3_header, eac3_header, mpa_header, MpaLayer};
+use crate::audioframe::{ac3_header, eac3_access_unit, mpa_header, MpaLayer};
 use crate::dolbyvision::{keyframe_colorimetry, DolbyVisionConfig, SupplementalCodec};
 use crate::filesink::path_io_err;
 use crate::fmp4::{nclx_colorimetry, parse_all_tracks, TrackKind};
@@ -260,10 +260,10 @@ pub(crate) fn ts_track_info(
             sample_rate: header.sample_rate,
             channels: u16::from(header.channels()),
         })),
-        STREAM_TYPE_EAC3 => Ok(eac3_header(unit).map(|header| SampleEntryInfo::Audio {
+        STREAM_TYPE_EAC3 => Ok(eac3_access_unit(unit).map(|unit| SampleEntryInfo::Audio {
             codecs: String::from("ec-3"),
-            sample_rate: header.sample_rate,
-            channels: u16::from(header.channels),
+            sample_rate: unit.sample_rate,
+            channels: u16::from(unit.channels()),
         })),
         STREAM_TYPE_MPEG1_AUDIO | STREAM_TYPE_MPEG2_AUDIO => match mpa_header(unit) {
             Some(header) if header.layer != MpaLayer::Three => Err(G2gError::CapsMismatch),
@@ -276,11 +276,6 @@ pub(crate) fn ts_track_info(
         },
         _ => Err(G2gError::CapsMismatch),
     }
-}
-
-// tsdemux has no E-AC-3 port, so its stream map leaves that type out
-fn is_audio_or_video(stream: &ElementaryStream) -> bool {
-    stream.stream_type == STREAM_TYPE_EAC3 || es_to_ts_stream(stream).is_some()
 }
 
 #[derive(Debug, Default)]
@@ -302,7 +297,7 @@ impl TsCodecProbe {
         self.demuxer
             .streams()
             .iter()
-            .filter(|stream| is_audio_or_video(stream))
+            .filter(|stream| es_to_ts_stream(stream).is_some())
     }
 
     pub(crate) fn push(&mut self, bytes: &[u8]) -> Result<(), G2gError> {
@@ -329,7 +324,7 @@ impl TsCodecProbe {
             let Some(stream) = self.demuxer.streams().iter().find(|es| es.pid == unit.pid) else {
                 continue;
             };
-            if !is_audio_or_video(stream) {
+            if es_to_ts_stream(stream).is_none() {
                 continue;
             }
             if let Some(info) = ts_track_info(unit.stream_type, &unit.data)? {

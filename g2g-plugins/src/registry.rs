@@ -347,7 +347,7 @@ fn decode_parser_provider(input: &Caps) -> Option<&'static str> {
             ..
         } => Some("aacparse"),
         Caps::Audio {
-            format: AudioFormat::Ac3,
+            format: AudioFormat::Ac3 | AudioFormat::Eac3,
             ..
         } => Some("ac3parse"),
         Caps::Audio {

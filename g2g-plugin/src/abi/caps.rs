@@ -156,6 +156,7 @@ code_table! {
         14 => AudioFormat::Mulaw,
         15 => AudioFormat::Alaw,
         16 => AudioFormat::ImaAdpcm,
+        17 => AudioFormat::Eac3,
     }
 }
 

@@ -14,11 +14,10 @@
 //! demuxer, and the resync rule is the two-header one in
 //! `locate_frame`.
 //!
-//! E-AC-3 is rejected rather than parsed. Its syncframe carries `bsid` 16 and
-//! packs the frame size, sample rate and channel fields differently, so the
-//! plain AC-3 decode above would read nonsense out of it; nothing here decodes
-//! E-AC-3 either, so a stream whose head syncframe declares a `bsid` past
-//! `AC3_MAX_BSID` fails the parse.
+//! An E-AC-3 stream (`Caps::Audio{Eac3}`) goes out one access unit per buffer: the
+//! syncframes that code the same six blocks, dependent substreams (the 7.1
+//! channels) included. That is the sample MP4 stores and what a decoder needs in
+//! one packet. E-AC-3 under AC-3 caps fails the parse.
 
 use core::future::Future;
 use core::pin::Pin;
@@ -37,7 +36,8 @@ use g2g_core::{
 };
 
 use crate::audioframe::{
-    ac3_bsid, ac3_header, locate_frame, Ac3Header, Located, AC3_MAX_BSID, AC3_SAMPLES_PER_FRAME,
+    ac3_bsid, ac3_header, eac3_access_unit, locate_frame, Ac3Header, Eac3Header, Located,
+    AC3_MAX_BSID, AC3_SAMPLES_PER_FRAME,
 };
 use crate::compressed_audio_passthrough::{push_admitted, OVERLAP_PREROLL_FRAMES};
 use crate::demuxseek::DemuxSeek;
@@ -53,7 +53,7 @@ use crate::frame_clock::FrameClock;
 /// ```
 #[derive(Debug, Default)]
 pub struct Ac3Parse {
-    configured: bool,
+    format: Option<AudioFormat>,
     /// Unconsumed input bytes, starting at stream offset `buf_offset`.
     buf: Vec<u8>,
     buf_offset: u64,
@@ -70,74 +70,107 @@ impl Ac3Parse {
         Self::default()
     }
 
-    /// Count of syncframes emitted.
+    /// Count of access units emitted.
     pub fn frames_emitted(&self) -> u64 {
         self.sequence
     }
 
-    /// Emit every frame the buffer holds whole.
+    /// Emit every access unit the buffer holds whole.
     async fn drain(&mut self, eos: bool, out: &mut dyn OutputSink) -> Result<(), G2gError> {
+        let format = self.format.ok_or(G2gError::NotConfigured)?;
         loop {
             // Only the head is tested: the buffer is frame-aligned there once
             // the first frame has been found, so an E-AC-3 syncword cannot be a
             // chance byte pair in data the resync is skipping over.
-            if ac3_bsid(&self.buf).is_some_and(|bsid| bsid > AC3_MAX_BSID) {
-                g2g_error!(self, "E-AC-3 stream: nothing here decodes it");
+            if format == AudioFormat::Ac3
+                && ac3_bsid(&self.buf).is_some_and(|bsid| bsid > AC3_MAX_BSID)
+            {
+                g2g_error!(self, "E-AC-3 frame in a stream its caps declare AC-3");
                 return Err(G2gError::CapsMismatch);
             }
-            let (start, len) = match locate_frame::<Ac3Header>(&self.buf, eos) {
+            let located = if format == AudioFormat::Eac3 {
+                locate_frame::<Eac3Header>(&self.buf, eos)
+            } else {
+                locate_frame::<Ac3Header>(&self.buf, eos)
+            };
+            let (start, len) = match located {
                 Located::Frame { start, len } => (start, len),
                 Located::NeedMore { junk } => {
-                    self.buf.drain(..junk);
-                    self.buf_offset += junk as u64;
+                    self.consume(junk);
                     return Ok(());
                 }
             };
             if start > 0 {
                 g2g_warn!(self, "resynchronized past {start} bytes of non-audio");
-                self.buf.drain(..start);
-                self.buf_offset += start as u64;
+                self.consume(start);
                 continue; // the head moved: re-test it for E-AC-3
             }
-            let header = ac3_header(&self.buf).ok_or(G2gError::CapsMismatch)?;
-            let start_offset = self.buf_offset;
-            let data: Vec<u8> = self.buf.drain(..len).collect();
-            self.buf_offset += len as u64;
-            self.emit(data, &header, start_offset, out).await?;
+            let unit = if format == AudioFormat::Eac3 {
+                let Some(unit) = eac3_access_unit(&self.buf) else {
+                    // a stream cut inside an access unit opens on its later substreams
+                    self.consume(len);
+                    continue;
+                };
+                if !unit.ended && !eos {
+                    return Ok(());
+                }
+                AccessUnit {
+                    len: unit.len,
+                    samples: unit.samples,
+                    channels: unit.channels(),
+                    sample_rate: unit.sample_rate,
+                }
+            } else {
+                let header = ac3_header(&self.buf).ok_or(G2gError::CapsMismatch)?;
+                AccessUnit {
+                    len,
+                    samples: AC3_SAMPLES_PER_FRAME,
+                    channels: header.channels(),
+                    sample_rate: header.sample_rate,
+                }
+            };
+            self.emit(format, &unit, out).await?;
         }
     }
 
-    /// Push one frame with the caps its header declares and a presentation time
-    /// from the running sample count.
+    fn consume(&mut self, len: usize) {
+        self.buf.drain(..len);
+        self.buf_offset += len as u64;
+    }
+
+    /// Push the access unit at the head of the buffer with the caps its headers
+    /// declare and a presentation time from the running sample count.
     async fn emit(
         &mut self,
-        data: Vec<u8>,
-        header: &Ac3Header,
-        start_offset: u64,
+        format: AudioFormat,
+        unit: &AccessUnit,
         out: &mut dyn OutputSink,
     ) -> Result<(), G2gError> {
+        let start_offset = self.buf_offset;
+        let data = self.buf[..unit.len].to_vec();
+        self.consume(unit.len);
         let caps = Caps::Audio {
-            format: AudioFormat::Ac3,
-            channels: header.channels(),
-            sample_rate: header.sample_rate,
+            format,
+            channels: unit.channels,
+            sample_rate: unit.sample_rate,
             channel_layout: g2g_core::ChannelLayout::UNSPECIFIED,
         };
         if self.last_caps.as_ref() != Some(&caps) {
             out.push(PipelinePacket::CapsChanged(caps.clone())).await?;
             self.last_caps = Some(caps);
         }
-        let frame_samples = u64::from(AC3_SAMPLES_PER_FRAME);
+        let frame_samples = u64::from(unit.samples);
         let pts_ns = self
             .clock
-            .frame_pts(start_offset, frame_samples, header.sample_rate);
-        let duration_ns = ticks_to_ns(frame_samples, header.sample_rate);
+            .frame_pts(start_offset, frame_samples, unit.sample_rate);
+        let duration_ns = ticks_to_ns(frame_samples, unit.sample_rate);
         let frame = Frame::from_system_bytes(
             data,
             FrameTiming {
                 pts_ns,
                 dts_ns: pts_ns,
                 duration_ns,
-                // Every AC-3 syncframe decodes on its own.
+                // Every AC-3 and E-AC-3 access unit decodes on its own.
                 keyframe: true,
                 ..FrameTiming::default()
             },
@@ -153,7 +186,16 @@ impl Ac3Parse {
     }
 }
 
-const PARSED_FORMATS: &[AudioFormat] = &[AudioFormat::Ac3];
+/// One output buffer at the head of the parse buffer: an AC-3 syncframe, or the
+/// E-AC-3 syncframes that code the same six blocks.
+struct AccessUnit {
+    len: usize,
+    samples: u32,
+    channels: u8,
+    sample_rate: u32,
+}
+
+const PARSED_FORMATS: &[AudioFormat] = &[AudioFormat::Ac3, AudioFormat::Eac3];
 
 impl AsyncElement for Ac3Parse {
     type ProcessFuture<'a>
@@ -187,7 +229,9 @@ impl AsyncElement for Ac3Parse {
 
     fn configure_pipeline(&mut self, absolute_caps: &Caps) -> Result<ConfigureOutcome, G2gError> {
         crate::compressed_audio_passthrough::require_format(PARSED_FORMATS, absolute_caps)?;
-        self.configured = true;
+        if let Caps::Audio { format, .. } = absolute_caps {
+            self.format = Some(*format);
+        }
         Ok(ConfigureOutcome::Accepted)
     }
 
@@ -195,7 +239,7 @@ impl AsyncElement for Ac3Parse {
         ElementMetadata::new(
             "AC-3 parser",
             "Codec/Parser/Audio",
-            "Splits an AC-3 stream into syncframes and refines caps",
+            "Splits an AC-3 or E-AC-3 stream into access units and refines caps",
             crate::AARON_BOXER,
         )
     }
@@ -206,7 +250,7 @@ impl AsyncElement for Ac3Parse {
         out: &'a mut dyn OutputSink,
     ) -> Self::ProcessFuture<'a> {
         Box::pin(async move {
-            if !self.configured {
+            if self.format.is_none() {
                 return Err(G2gError::NotConfigured);
             }
             self.seek.hold_at_segment_end().await;
@@ -471,7 +515,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rejects_eac3() {
+    async fn rejects_eac3_declared_ac3() {
         /// `bsid` 16 is E-AC-3, whatever the rest of the header says.
         const BSID_EAC3: u8 = 16;
         let mut frame = ac3_frame(0);
@@ -482,7 +526,7 @@ mod tests {
         let err = parser
             .process(data_frame(frame), &mut sink)
             .await
-            .expect_err("E-AC-3 has no decoder here");
+            .expect_err("the caps declare AC-3");
         assert_eq!(err, G2gError::CapsMismatch);
     }
 

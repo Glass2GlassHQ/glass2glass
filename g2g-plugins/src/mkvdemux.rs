@@ -130,6 +130,8 @@ pub enum MkvStream {
     Mpeg2,
     Mpeg4Part2,
     Av2,
+    // the first `A_EAC3` track
+    Eac3,
 }
 
 /// A Matroska `Cues` prefetch in flight: an end-of-file `Cues` index
@@ -406,6 +408,7 @@ impl MkvDemux {
                 channel_layout: g2g_core::ChannelLayout::UNSPECIFIED,
             },
             MkvStream::Mp2 => crate::typefind::elementary_audio_caps(AudioFormat::Mp2),
+            MkvStream::Eac3 => crate::typefind::elementary_audio_caps(AudioFormat::Eac3),
             MkvStream::Mp3 => crate::typefind::elementary_audio_caps(AudioFormat::Mp3),
             // Every subtitle stream is de-framed to plain UTF-8 cue text at emit
             // (the source syntax, `S_TEXT/UTF8` / `ASS` / `WEBVTT`, only selects the
@@ -608,6 +611,7 @@ impl MkvDemux {
             MkvCodec::Aac => (StreamType::Audio, audio(AudioFormat::Aac)),
             MkvCodec::Opus => (StreamType::Audio, audio(AudioFormat::Opus)),
             MkvCodec::Ac3 => (StreamType::Audio, audio(AudioFormat::Ac3)),
+            MkvCodec::Eac3 => (StreamType::Audio, audio(AudioFormat::Eac3)),
             MkvCodec::Flac => (StreamType::Audio, audio(AudioFormat::Flac)),
             MkvCodec::Vorbis => (StreamType::Audio, audio(AudioFormat::Vorbis)),
             MkvCodec::Mp2 => (StreamType::Audio, audio(AudioFormat::Mp2)),
@@ -979,7 +983,7 @@ static MKVDEMUX_PROPS: &[PropertySpec] = &[
     PropertySpec::new(
         "stream",
         PropKind::Str,
-        "elementary stream to emit: h264 | h265 | h266 | vp8 | vp9 | av1 | av2 | mjpeg | theora | prores-proxy | prores-lt | prores-standard | prores-hq | prores-4444 | prores-4444xq | aac | opus | ac3 | flac | vorbis | mp2 | mp3 | vobsub | dvbsub | pgs | a raw PCM format (U8 | S16LE | S24LE | S32LE | F32LE) | uncompressed video by layout (raw-i420 | raw-yuy2 | raw-uyvy | raw-v210) | video-riff-<fourcc> | video-mov-<fourcc> | audio-riff-0x<tag> (a codec known only by its tag, with ffmpeg-long-tail)",
+        "elementary stream to emit: h264 | h265 | h266 | vp8 | vp9 | av1 | av2 | mjpeg | theora | prores-proxy | prores-lt | prores-standard | prores-hq | prores-4444 | prores-4444xq | aac | opus | ac3 | eac3 | flac | vorbis | mp2 | mp3 | vobsub | dvbsub | pgs | a raw PCM format (U8 | S16LE | S24LE | S32LE | F32LE) | uncompressed video by layout (raw-i420 | raw-yuy2 | raw-uyvy | raw-v210) | video-riff-<fourcc> | video-mov-<fourcc> | audio-riff-0x<tag> (a codec known only by its tag, with ffmpeg-long-tail)",
     ),
     PropertySpec::new(
         "track-number",
@@ -1007,6 +1011,7 @@ fn codec_to_stream(codec: MkvCodec) -> Option<MkvStream> {
         MkvCodec::Aac => Some(MkvStream::Aac),
         MkvCodec::Opus => Some(MkvStream::Opus),
         MkvCodec::Ac3 => Some(MkvStream::Ac3),
+        MkvCodec::Eac3 => Some(MkvStream::Eac3),
         MkvCodec::Flac => Some(MkvStream::Flac),
         MkvCodec::Vorbis => Some(MkvStream::Vorbis),
         MkvCodec::Mp2 => Some(MkvStream::Mp2),
@@ -1526,6 +1531,7 @@ fn mkv_stream_from_str(s: &str) -> Option<MkvStream> {
         "aac" => Some(MkvStream::Aac),
         "opus" => Some(MkvStream::Opus),
         "ac3" => Some(MkvStream::Ac3),
+        "eac3" => Some(MkvStream::Eac3),
         "flac" => Some(MkvStream::Flac),
         "vorbis" => Some(MkvStream::Vorbis),
         "mp2" => Some(MkvStream::Mp2),
@@ -1567,6 +1573,7 @@ pub fn mkv_stream_str(stream: MkvStream) -> alloc::string::String {
         MkvStream::Aac => "aac",
         MkvStream::Opus => "opus",
         MkvStream::Ac3 => "ac3",
+        MkvStream::Eac3 => "eac3",
         MkvStream::Flac => "flac",
         MkvStream::Vorbis => "vorbis",
         MkvStream::Mp2 => "mp2",
@@ -1598,7 +1605,7 @@ const ACM_STREAM_NAMES: [(&str, AudioFormat); 3] = [
 ];
 
 // the streams a name selects without a sample format, layout or tag
-const CODEC_STREAMS: [MkvStream; 22] = [
+const CODEC_STREAMS: [MkvStream; 23] = [
     MkvStream::H264,
     MkvStream::H265,
     MkvStream::H266,
@@ -1613,6 +1620,7 @@ const CODEC_STREAMS: [MkvStream; 22] = [
     MkvStream::Aac,
     MkvStream::Opus,
     MkvStream::Ac3,
+    MkvStream::Eac3,
     MkvStream::Flac,
     MkvStream::Vorbis,
     MkvStream::Mp2,

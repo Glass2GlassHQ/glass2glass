@@ -39,7 +39,9 @@ use g2g_core::{
 };
 
 use crate::aacparse::adts_header;
-use crate::audioframe::{ac3_header, mpa_header, MpaHeader, MpaLayer, AC3_MAX_FRAME_LEN};
+use crate::audioframe::{
+    ac3_header, eac3_header, mpa_header, MpaHeader, MpaLayer, AC3_MAX_FRAME_LEN,
+};
 use crate::h264parse::H264Codec;
 use crate::h265parse::H265Codec;
 use crate::h266parse::H266Codec;
@@ -178,6 +180,9 @@ pub fn sniff_caps(header: &[u8]) -> Option<Caps> {
     if sniff_ac3(header) {
         return Some(elementary_audio_caps(AudioFormat::Ac3));
     }
+    if sniff_eac3(header) {
+        return Some(elementary_audio_caps(AudioFormat::Eac3));
+    }
     if let Some(format) = sniff_mpeg_audio(header) {
         return Some(elementary_audio_caps(format));
     }
@@ -212,6 +217,16 @@ fn sniff_resumed_stream(data: &[u8]) -> Option<Caps> {
     }
     if chained_frames(data, ac3_header, |h| h.frame_len, |a, b| a.same_stream(b)).is_some() {
         return Some(elementary_audio_caps(AudioFormat::Ac3));
+    }
+    if chained_frames(
+        data,
+        eac3_header,
+        |h| h.frame_len,
+        |a, b| a.sample_rate == b.sample_rate,
+    )
+    .is_some()
+    {
+        return Some(elementary_audio_caps(AudioFormat::Eac3));
     }
     chained_frames(data, mpa_header, |h| h.frame_len, |a, b| a.same_stream(b))
         .and_then(|first| mpeg_audio_format(&first))
@@ -297,6 +312,17 @@ fn sniff_ac3(header: &[u8]) -> bool {
         .get(first.frame_len..)
         .and_then(ac3_header)
         .is_some_and(|second| first.same_stream(&second))
+}
+
+// a 7.1 Blu-ray stream opens on an AC-3 syncframe with an E-AC-3 dependent substream behind it
+fn sniff_eac3(header: &[u8]) -> bool {
+    let Some(first) = eac3_header(header) else {
+        return false;
+    };
+    header
+        .get(first.frame_len..)
+        .and_then(eac3_header)
+        .is_some_and(|second| first.sample_rate == second.sample_rate)
 }
 
 /// Sniff an MPEG audio elementary stream (`.mp3` / `.mp2`), or `None` when the

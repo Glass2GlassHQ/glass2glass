@@ -5,7 +5,7 @@
 //! Linux audio decode element using ffmpeg / libavcodec.
 //!
 //! Consumes compressed audio access units (`Caps::Audio { format: Aac | Mp2 |
-//! Mp3 | Ac3 | Flac, .. }`; AAC ADTS-framed as MPEG-TS / HLS carry it, MPEG audio
+//! Mp3 | Ac3 | Eac3 | Flac, .. }`; AAC ADTS-framed as MPEG-TS / HLS carry it, MPEG audio
 //! and AC-3 as self-syncing frames, FLAC container-framed one frame per packet) and
 //! emits interleaved little-endian `PcmS16Le`. The audio sibling of
 //! [`FfmpegVideoDec`](crate::ffmpegdec): it wraps a libavcodec decoder, sends
@@ -126,6 +126,7 @@ impl FfmpegAudioDec {
                     | AudioFormat::Mp2
                     | AudioFormat::Mp3
                     | AudioFormat::Ac3
+                    | AudioFormat::Eac3
                     | AudioFormat::Flac
                     | AudioFormat::Alac
             ),
@@ -163,6 +164,7 @@ impl FfmpegAudioDec {
             AudioFormat::Mp2 => Id::MP2,
             AudioFormat::Mp3 => Id::MP3,
             AudioFormat::Ac3 => Id::AC3,
+            AudioFormat::Eac3 => Id::EAC3,
             AudioFormat::Flac => Id::FLAC,
             AudioFormat::Alac => Id::ALAC,
             _ => Id::AAC,
@@ -473,6 +475,10 @@ impl AsyncElement for FfmpegAudioDec {
                                 split_frames(buf, crate::audioframe::mpa_frame_len)
                             }
                             AudioFormat::Ac3 => split_frames(buf, crate::audioframe::ac3_frame_len),
+                            // libavcodec joins a dependent substream only within one packet
+                            AudioFormat::Eac3 => split_frames(buf, |rest| {
+                                crate::audioframe::eac3_access_unit(rest).map(|unit| unit.len)
+                            }),
                             AudioFormat::Alac => alloc::vec![buf],
                             _ if self.loas => split_frames(buf, crate::aacparse::loas_frame_len),
                             _ if self.lead_config.is_some() => alloc::vec![buf],
@@ -535,6 +541,7 @@ impl PadTemplates for FfmpegAudioDec {
             AudioFormat::Mp2,
             AudioFormat::Mp3,
             AudioFormat::Ac3,
+            AudioFormat::Eac3,
             AudioFormat::Flac,
             AudioFormat::Alac,
         ]

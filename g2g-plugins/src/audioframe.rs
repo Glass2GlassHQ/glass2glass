@@ -197,32 +197,245 @@ pub(crate) fn ac3_header(buf: &[u8]) -> Option<Ac3Header> {
     })
 }
 
-#[cfg(feature = "std")]
+/// Audio blocks an E-AC-3 access unit codes, the count MP4 samples and AC-3
+/// syncframes have too.
+const EAC3_BLOCKS_PER_ACCESS_UNIT: u8 = 6;
+const EAC3_SAMPLES_PER_BLOCK: u32 = 256;
+/// Blocks each `numblkscod` codes. A half-rate stream (`fscod` 3) always has 6.
+const EAC3_BLOCKS: [u8; 4] = [1, 2, 3, EAC3_BLOCKS_PER_ACCESS_UNIT];
+const EAC3_STRMTYP_DEPENDENT: u8 = 1;
+const EAC3_STRMTYP_RESERVED: u8 = 3;
+/// Speakers each `chan_loc` bit adds, from bit 0: Lc/Rc, Lrs/Rrs, Cs, Ts,
+/// Lsd/Rsd, Lw/Rw, Lvh/Rvh, Cvh and LFE2 (ETSI TS 102 366 F.6.2.13).
+const EAC3_LOCATION_CHANNELS: [u8; 9] = [2, 2, 1, 1, 2, 2, 2, 1, 1];
+
+/// The decoded fields of one syncframe of an E-AC-3 stream.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Eac3Header {
     pub(crate) sample_rate: u32,
-    // of the first substream, dependent substreams add more
-    pub(crate) channels: u8,
+    pub(crate) frame_len: usize,
+    blocks: u8,
+    dependent: bool,
+    substream_id: u8,
+    acmod: u8,
+    lfeon: u8,
 }
 
-// ETSI TS 102 366 E.1.2.2: the syncframe header up to lfeon
-#[cfg(feature = "std")]
+impl Eac3Header {
+    /// Whether this frame starts the next run of blocks of the main program.
+    pub(crate) fn leads_access_unit(&self) -> bool {
+        !self.dependent && self.substream_id == 0
+    }
+}
+
+// ETSI TS 102 366 E.1.2.2, the syncframe header up to lfeon. Blu-ray streams code the main program's core as AC-3
 pub(crate) fn eac3_header(buf: &[u8]) -> Option<Eac3Header> {
     const EAC3_MAX_BSID: u8 = 16;
-    let bsid = ac3_bsid(buf)?;
-    if bsid <= AC3_MAX_BSID || bsid > EAC3_MAX_BSID {
+    if ac3_bsid(buf)? <= AC3_MAX_BSID {
+        let core = ac3_header(buf)?;
+        return Some(Eac3Header {
+            sample_rate: core.sample_rate,
+            frame_len: core.frame_len,
+            blocks: EAC3_BLOCKS_PER_ACCESS_UNIT,
+            dependent: false,
+            substream_id: 0,
+            acmod: core.acmod,
+            lfeon: core.lfeon,
+        });
+    }
+    if ac3_bsid(buf)? > EAC3_MAX_BSID {
+        return None;
+    }
+    let stream_type = buf[2] >> 6;
+    let frame_len = (usize::from(buf[2] & 0x07) << 8 | usize::from(buf[3])) * 2 + 2;
+    if stream_type == EAC3_STRMTYP_RESERVED || frame_len < AC3_HEADER_LEN {
         return None;
     }
     let fields = buf[4];
-    let sample_rate = match AC3_RATES_HZ.get(usize::from(fields >> 6)) {
-        Some(rate) => *rate,
+    let block_code = usize::from(fields >> 4 & 0x03);
+    let (sample_rate, blocks) = match AC3_RATES_HZ.get(usize::from(fields >> 6)) {
+        Some(rate) => (*rate, EAC3_BLOCKS[block_code]),
         // fscod 3 moves the rate to fscod2, which selects half of each
-        None => AC3_RATES_HZ.get(usize::from(fields >> 4 & 0x03))? / 2,
+        None => (
+            AC3_RATES_HZ.get(block_code)? / 2,
+            EAC3_BLOCKS_PER_ACCESS_UNIT,
+        ),
     };
     Some(Eac3Header {
         sample_rate,
-        channels: AC3_ACMOD_CHANNELS[usize::from(fields >> 1 & 0x07)] + (fields & 1),
+        frame_len,
+        blocks,
+        dependent: stream_type == EAC3_STRMTYP_DEPENDENT,
+        substream_id: buf[2] >> 3 & 0x07,
+        acmod: fields >> 1 & 0x07,
+        lfeon: fields & 1,
     })
+}
+
+/// The `chan_loc` bits of the speakers a dependent substream's `chanmap` names
+/// beyond the ones a 5.1 program has. `None` when the frame has no `chanmap`.
+fn eac3_dependent_locations(frame: &[u8]) -> Option<u16> {
+    let mut bits = crate::annexb::BitReader::new(frame.get(5..)?);
+    bits.skip_bits(5)?; // bsid
+    let programs = if frame[4] >> 1 & 0x07 == 0 { 2 } else { 1 };
+    for _ in 0..programs {
+        bits.skip_bits(5)?; // dialnorm
+        if bits.read_bits(1)? == 1 {
+            bits.skip_bits(8)?; // compr
+        }
+    }
+    if bits.read_bits(1)? == 0 {
+        return None;
+    }
+    let map = bits.read_bits(16)? as u16;
+    // chanmap counts its locations from the top bit, chan_loc from the bottom one
+    let location = |position: u16| map >> (15 - position) & 1;
+    let shared = (5..=12).fold(0, |bits, position| {
+        bits | location(position) << (position - 5)
+    });
+    Some(shared | location(14) << 8)
+}
+
+pub(crate) fn eac3_location_channels(chan_loc: u16) -> u8 {
+    EAC3_LOCATION_CHANNELS
+        .iter()
+        .enumerate()
+        .filter(|(bit, _)| chan_loc >> bit & 1 == 1)
+        .map(|(_, channels)| channels)
+        .sum()
+}
+
+/// One independent substream of an access unit with its dependent substreams.
+#[derive(Clone, Copy, Debug)]
+struct Eac3Program {
+    substream_id: u8,
+    #[cfg(feature = "std")]
+    sample_rate_code: u8,
+    #[cfg(feature = "std")]
+    bsid: u8,
+    acmod: u8,
+    lfeon: u8,
+    #[cfg(feature = "std")]
+    dependent_ids: u8,
+    chan_loc: u16,
+}
+
+/// The syncframes that code the same six audio blocks: every frame of the main
+/// program over those blocks, with its dependent substreams and any other program.
+#[derive(Clone, Debug)]
+pub(crate) struct Eac3AccessUnit {
+    pub(crate) len: usize,
+    pub(crate) samples: u32,
+    pub(crate) sample_rate: u32,
+    /// The bytes behind it show where it ends.
+    pub(crate) ended: bool,
+    programs: alloc::vec::Vec<Eac3Program>,
+}
+
+impl Eac3AccessUnit {
+    /// Channels of the main program, the one a decoder outputs.
+    pub(crate) fn channels(&self) -> u8 {
+        self.programs.first().map_or(0, |program| {
+            AC3_ACMOD_CHANNELS[usize::from(program.acmod)]
+                + program.lfeon
+                + eac3_location_channels(program.chan_loc)
+        })
+    }
+}
+
+/// The access unit at the start of `buf`, or `None` when no whole syncframe of a
+/// main program is there.
+pub(crate) fn eac3_access_unit(buf: &[u8]) -> Option<Eac3AccessUnit> {
+    // eight programs of nine substreams, each block in a frame of its own
+    const MAX_SYNCFRAMES: usize = 8 * 9 * EAC3_BLOCKS_PER_ACCESS_UNIT as usize;
+    let first = eac3_header(buf).filter(Eac3Header::leads_access_unit)?;
+    let mut unit = Eac3AccessUnit {
+        len: 0,
+        samples: 0,
+        sample_rate: first.sample_rate,
+        ended: false,
+        programs: alloc::vec::Vec::new(),
+    };
+    let mut blocks = 0;
+    for _ in 0..MAX_SYNCFRAMES {
+        let rest = &buf[unit.len..];
+        let Some(header) = eac3_header(rest) else {
+            unit.ended = rest.len() >= AC3_HEADER_LEN;
+            break;
+        };
+        if header.leads_access_unit() && blocks >= EAC3_BLOCKS_PER_ACCESS_UNIT {
+            unit.ended = true;
+            break;
+        }
+        let Some(frame) = rest.get(..header.frame_len) else {
+            break;
+        };
+        if header.leads_access_unit() {
+            blocks += header.blocks;
+        }
+        unit.note_syncframe(&header, frame);
+        unit.len += header.frame_len;
+    }
+    unit.samples = u32::from(blocks) * EAC3_SAMPLES_PER_BLOCK;
+    (unit.len > 0).then_some(unit)
+}
+
+impl Eac3AccessUnit {
+    fn note_syncframe(&mut self, header: &Eac3Header, frame: &[u8]) {
+        if header.dependent {
+            // dependent substreams follow the independent one they extend
+            if let Some(program) = self.programs.last_mut() {
+                #[cfg(feature = "std")]
+                {
+                    program.dependent_ids |= 1 << header.substream_id;
+                }
+                program.chan_loc |= eac3_dependent_locations(frame).unwrap_or(0);
+            }
+            return;
+        }
+        let known = |program: &Eac3Program| program.substream_id == header.substream_id;
+        if self.programs.iter().any(known) {
+            return;
+        }
+        self.programs.push(Eac3Program {
+            substream_id: header.substream_id,
+            #[cfg(feature = "std")]
+            sample_rate_code: frame[4] >> 6,
+            #[cfg(feature = "std")]
+            bsid: frame[5] >> 3,
+            acmod: header.acmod,
+            lfeon: header.lfeon,
+            #[cfg(feature = "std")]
+            dependent_ids: 0,
+            chan_loc: 0,
+        });
+    }
+}
+
+/// The EC3SpecificBox payload (ETSI TS 102 366 F.6) an MP4 `ec-3` entry carries,
+/// from the access unit at the start of `buf`.
+#[cfg(feature = "std")]
+pub(crate) fn eac3_specific_box(buf: &[u8]) -> Option<alloc::vec::Vec<u8>> {
+    let unit = eac3_access_unit(buf)?;
+    let bit_rate = unit.len as u64 * 8 * u64::from(unit.sample_rate) / u64::from(unit.samples);
+    let mut w = crate::annexb::BitWriter::default();
+    w.write_bits((bit_rate / 1000).min(0x1FFF) as u32, 13);
+    w.write_bits(unit.programs.len() as u32 - 1, 3);
+    for program in &unit.programs {
+        w.write_bits(u32::from(program.sample_rate_code), 2);
+        w.write_bits(u32::from(program.bsid), 5);
+        w.write_bits(0, 1 + 1 + 3); // reserved, asvc, bsmod
+        w.write_bits(u32::from(program.acmod), 3);
+        w.write_bits(u32::from(program.lfeon), 1);
+        w.write_bits(0, 3); // reserved
+        w.write_bits(program.dependent_ids.count_ones(), 4);
+        if program.dependent_ids == 0 {
+            w.write_bits(0, 1); // reserved
+        } else {
+            w.write_bits(u32::from(program.chan_loc), 9);
+        }
+    }
+    Some(w.into_bytes())
 }
 
 /// The AC3SpecificBox payload (ETSI TS 102 366 F.4) an MP4 `ac-3` entry carries,
@@ -278,6 +491,22 @@ impl SyncFrameHeader for Ac3Header {
 
     fn confirms_sync(&self, next: &Self) -> bool {
         self.same_stream(next)
+    }
+}
+
+impl SyncFrameHeader for Eac3Header {
+    const HEADER_LEN: usize = AC3_HEADER_LEN;
+
+    fn parse(buf: &[u8]) -> Option<Self> {
+        eac3_header(buf)
+    }
+
+    fn coded_bytes(&self) -> usize {
+        self.frame_len
+    }
+
+    fn confirms_sync(&self, next: &Self) -> bool {
+        self.sample_rate == next.sample_rate
     }
 }
 
@@ -931,20 +1160,50 @@ mod locate_frame_tests {
         assert_eq!(junk, JUNK_LEN);
     }
 
-    #[cfg(feature = "std")]
     #[test]
     fn eac3_header_reads_rate_and_channels() {
-        use super::{ac3_header, eac3_header, Eac3Header};
-        // the first bytes of ffmpeg encodes, with ffprobe's rate and channels
+        use super::{ac3_header, eac3_header};
+        // the first bytes of ffmpeg encodes, with ffprobe's rate and the acmod and lfeon of its layout
         let surround = [0x0B, 0x77, 0x03, 0xCE, 0x7F, 0x87, 0xC0, 0x00];
         let mono = [0x0B, 0x77, 0x00, 0x7F, 0x32, 0x87, 0xC0, 0x00];
-        for (frame, sample_rate, channels) in [(surround, 44_100, 6), (mono, 48_000, 1)] {
-            let expected = Eac3Header {
-                sample_rate,
-                channels,
-            };
-            assert_eq!(eac3_header(&frame), Some(expected));
+        for (frame, sample_rate, layout) in [(surround, 44_100, (7, 1)), (mono, 48_000, (1, 0))] {
+            let header = eac3_header(&frame).expect("the header parses");
+            assert_eq!(header.sample_rate, sample_rate);
+            assert_eq!((header.acmod, header.lfeon), layout);
             assert_eq!(ac3_header(&frame), None);
         }
+    }
+
+    // the headers a 7.1 Blu-ray stream opens each access unit with, both frames 2304 bytes
+    fn blu_ray_access_unit() -> alloc::vec::Vec<u8> {
+        const FRAME_LEN: usize = 2304;
+        let mut unit = vec![0x0B, 0x77, 0, 0, 0x22, 6 << 3, 0xE1];
+        unit.resize(FRAME_LEN, 0);
+        unit.extend([0x0B, 0x77, 0x44, 0x7F, 0x3A]);
+        unit.extend([0x87, 0xE1, 0xF1, 0xA0, 0x02, 0x08, 0x08]);
+        unit.resize(2 * FRAME_LEN, 0);
+        unit
+    }
+
+    #[test]
+    fn dependent_substream_joins_its_core_and_adds_two_channels() {
+        let unit = blu_ray_access_unit();
+        let stream = [&unit[..], &unit[..]].concat();
+        let parsed = super::eac3_access_unit(&stream).expect("the access unit parses");
+        assert_eq!((parsed.len, parsed.samples), (unit.len(), 1536));
+        assert_eq!((parsed.channels(), parsed.ended), (8, true));
+        let last = super::eac3_access_unit(&unit).expect("the last access unit parses");
+        assert!(!last.ended, "another dependent substream could follow");
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn dec3_names_the_rear_pair_of_a_dependent_substream() {
+        let record = super::eac3_specific_box(&blu_ray_access_unit()).unwrap();
+        let mut bits = crate::annexb::BitReader::new(&record);
+        assert_eq!(bits.read_bits(13), Some(1152), "data_rate");
+        bits.skip_bits(3 + 2 + 5 + 1 + 1 + 3 + 3 + 1 + 3).unwrap();
+        assert_eq!(bits.read_bits(4), Some(1), "num_dep_sub");
+        assert_eq!(bits.read_bits(9), Some(0b10), "chan_loc, Lrs/Rrs");
     }
 }

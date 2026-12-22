@@ -69,6 +69,8 @@ const DESC_TAG_REGISTRATION: u8 = 0x05;
 const DESC_TAG_METADATA: u8 = 0x26;
 /// DVB `AC-3_descriptor` tag, which marks a private PES as AC-3.
 pub(crate) const DESC_TAG_AC3: u8 = 0x6A;
+// DVB enhanced_AC-3_descriptor
+pub(crate) const DESC_TAG_EAC3: u8 = 0x7A;
 // DVB extension_descriptor, whose extension tag 0x80 is the Opus channel code
 const DESC_TAG_EXTENSION: u8 = 0x7F;
 const DESC_EXT_TAG_OPUS: u8 = 0x80;
@@ -312,6 +314,8 @@ const KLVA_REGISTRATION: &[u8] = &registration_descriptor(KLVA_REGISTRATION_ID);
 // ffmpeg and gst both mark an ATSC AC-3 (0x81) stream with this registration
 const AC3_REGISTRATION_ID: &[u8; 4] = b"AC-3";
 const AC3_REGISTRATION: &[u8] = &registration_descriptor(AC3_REGISTRATION_ID);
+const EAC3_REGISTRATION_ID: &[u8; 4] = b"EAC3";
+const EAC3_REGISTRATION: &[u8] = &registration_descriptor(EAC3_REGISTRATION_ID);
 
 const fn registration_descriptor(format: &[u8; 4]) -> [u8; 6] {
     [
@@ -1536,7 +1540,8 @@ impl TsDemuxer {
             // language descriptor rides any stream type.
             let private = descriptors.filter(|_| stream_type == STREAM_TYPE_PRIVATE_PES);
             let opus = private.and_then(parse_opus_descriptors);
-            let ac3 = private.is_some_and(has_ac3_descriptor);
+            let ac3 =
+                private.is_some_and(|d| has_dolby_descriptor(d, DESC_TAG_AC3, AC3_REGISTRATION_ID));
             // A metadata-in-PES (0x15) stream is KLV unless its metadata_descriptor
             // names another format, such as Apple's timed ID3; a private 0x06 needs
             // the 'KLVA' registration.
@@ -1548,6 +1553,14 @@ impl TsDemuxer {
                 && !id3
                 && metadata_format.is_none_or(|format| format == KLVA_REGISTRATION_ID))
                 || private.is_some_and(|d| has_registration(d, &[KLVA_REGISTRATION_ID]));
+            // DVB E-AC-3 goes on under the ATSC type, so a reader has one type to match
+            let stream_type = if private
+                .is_some_and(|d| has_dolby_descriptor(d, DESC_TAG_EAC3, EAC3_REGISTRATION_ID))
+            {
+                STREAM_TYPE_EAC3
+            } else {
+                stream_type
+            };
             let mut es = ElementaryStream {
                 pid,
                 stream_type,
@@ -2146,11 +2159,11 @@ fn opus_channel_config(code: u8, extension: &[u8]) -> Option<crate::opusparse::O
     Some(config)
 }
 
-/// Whether a PMT ES-info descriptor list carries an AC-3 descriptor (tag 0x6A,
-/// the DVB carriage of AC-3) or an 'AC-3' registration descriptor (tag 0x05).
+/// Whether a PMT ES-info descriptor list carries a DVB AC-3 or E-AC-3 descriptor
+/// (`dvb_tag`) or a registration descriptor (tag 0x05) naming `registration`.
 /// Every field is bounds-checked so a malformed loop returns `false`, never
 /// panics.
-fn has_ac3_descriptor(mut desc: &[u8]) -> bool {
+fn has_dolby_descriptor(mut desc: &[u8], dvb_tag: u8, registration: &[u8; 4]) -> bool {
     while desc.len() >= 2 {
         let tag = desc[0];
         let len = desc[1] as usize;
@@ -2158,10 +2171,8 @@ fn has_ac3_descriptor(mut desc: &[u8]) -> bool {
             return false;
         };
         match tag {
-            DESC_TAG_AC3 => return true,
-            DESC_TAG_REGISTRATION if body.len() >= 4 && &body[..4] == AC3_REGISTRATION_ID => {
-                return true
-            }
+            tag if tag == dvb_tag => return true,
+            DESC_TAG_REGISTRATION if body.len() >= 4 && &body[..4] == registration => return true,
             _ => {}
         }
         desc = &desc[2 + len..];
@@ -2714,28 +2725,31 @@ impl TsMuxer {
             // carries the 'KLVA' registration descriptor the demux side keys on.
             // Synchronous KLV rides metadata-in-PES (0x15) with the 13818-1
             // metadata stream_id (0xFC) and a metadata_descriptor instead.
-            // ATSC A/52 puts AC-3 on private_stream_1 too, as ffmpeg writes it.
-            let stream_id =
-                if stream_type == STREAM_TYPE_PRIVATE_PES || stream_type == STREAM_TYPE_AC3 {
-                    0xBD
-                } else if stream_type == STREAM_TYPE_METADATA_PES {
-                    0xFC
-                } else if matches!(
-                    stream_type,
-                    STREAM_TYPE_AAC | STREAM_TYPE_MPEG1_AUDIO | STREAM_TYPE_MPEG2_AUDIO
-                ) {
-                    let id = 0xC0 + *audio_n;
-                    *audio_n += 1;
-                    id
-                } else {
-                    let id = 0xE0 + *video_n;
-                    *video_n += 1;
-                    id
-                };
+            // ATSC A/52 puts AC-3 and E-AC-3 on private_stream_1 too, as ffmpeg writes it.
+            let stream_id = if matches!(
+                stream_type,
+                STREAM_TYPE_PRIVATE_PES | STREAM_TYPE_AC3 | STREAM_TYPE_EAC3
+            ) {
+                0xBD
+            } else if stream_type == STREAM_TYPE_METADATA_PES {
+                0xFC
+            } else if matches!(
+                stream_type,
+                STREAM_TYPE_AAC | STREAM_TYPE_MPEG1_AUDIO | STREAM_TYPE_MPEG2_AUDIO
+            ) {
+                let id = 0xC0 + *audio_n;
+                *audio_n += 1;
+                id
+            } else {
+                let id = 0xE0 + *video_n;
+                *video_n += 1;
+                id
+            };
             let es_info: &[u8] = match stream_type {
                 STREAM_TYPE_PRIVATE_PES => KLVA_REGISTRATION,
                 STREAM_TYPE_METADATA_PES => KLV_METADATA_DESCRIPTOR,
                 STREAM_TYPE_AC3 => AC3_REGISTRATION,
+                STREAM_TYPE_EAC3 => EAC3_REGISTRATION,
                 _ => &[],
             };
             mux_streams.push(MuxStream {

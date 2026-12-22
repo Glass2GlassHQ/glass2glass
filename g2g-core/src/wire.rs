@@ -508,6 +508,7 @@ fn audio_format_to_u8(f: AudioFormat) -> u8 {
         AudioFormat::Alac => 17,
         AudioFormat::MpeghMhas => 18,
         AudioFormat::MpeghRaw => 19,
+        AudioFormat::Eac3 => 20,
     }
 }
 fn audio_format_from_u8(v: u8) -> Result<AudioFormat, WireError> {
@@ -531,6 +532,7 @@ fn audio_format_from_u8(v: u8) -> Result<AudioFormat, WireError> {
         17 => AudioFormat::Alac,
         18 => AudioFormat::MpeghMhas,
         19 => AudioFormat::MpeghRaw,
+        20 => AudioFormat::Eac3,
         _ => return Err(WireError::BadTag),
     })
 }
@@ -2073,6 +2075,7 @@ mod tests {
             AudioFormat::Alac,
             AudioFormat::MpeghMhas,
             AudioFormat::MpeghRaw,
+            AudioFormat::Eac3,
             AudioFormat::Tagged(CodecTag {
                 namespace: TagNamespace::Riff,
                 tag: 0x0022,

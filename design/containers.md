@@ -110,6 +110,13 @@ them as LATM. On LATM it drops frames until one carries a StreamMuxConfig it can
 read, so no frame goes out before its caps, and fails with `CapsMismatch` at EOS
 when none did, as gst's `aacparse` fails with "No valid frames found".
 
+`ac3parse` takes E-AC-3 (`AudioFormat::Eac3`, `audio/x-eac3`) too, and sends one
+access unit per buffer: the syncframes that code the same six blocks, with their
+dependent substreams. That is the sample MP4 stores, and libavcodec joins a
+dependent substream only within one packet. The caps count the channels of the
+first independent substream and the speakers its dependent substreams' `chanmap`
+adds, so a 7.1 Blu-ray stream, whose core is an AC-3 syncframe, is 8 channels.
+
 `amrparse` splits an AMR-NB or AMR-WB storage file (`#!AMR\n` or `#!AMR-WB\n`)
 into frames sized by each frame's TOC byte, carried as the `samr` / `sawb`
 `AudioFormat::Tagged` caps an MP4 track has. It sends an MP4 sample entry ahead
@@ -398,8 +405,9 @@ an audio-only multiplex keeps every sync sample for a segmenter to cut on.
 
 Each input's caps pick its stream type, matching what ffmpeg and gst write:
 H.264, H.265, MPEG-2 video (0x02), MPEG-4 Part 2 (0x10), AAC, MP2 and MP3 both
-as MPEG-1 audio (0x03), and AC-3 as ATSC 0x81 on `private_stream_1` with an
-`AC-3` registration descriptor. AV1, Opus, KLV, DVB subtitles and ST 2038 ride
+as MPEG-1 audio (0x03), and AC-3 and E-AC-3 as ATSC 0x81 and 0x87 on `private_stream_1` with an
+`AC-3` or `EAC3` registration descriptor. The parser lists a DVB E-AC-3 stream, a
+private PES, under 0x87. AV1, Opus, KLV, DVB subtitles and ST 2038 ride
 the private PES their own sections below describe. The demuxer declares 0x03
 and 0x04 as MP2, and `mpegaudioparse` refines that to MP3 from the layer bits.
 
@@ -797,7 +805,7 @@ Block frames with scaled timestamps. A Block has no keyframe flag, so a BlockGro
 frames are keyframes when the group holds no ReferenceBlock, which the seek keyframe
 search reads. `MkvDemux` wraps it with a per-codec
 `MkvStream` selection, H.264 / H.265 / VP8 / VP9 / AV1 / MJPEG video and AAC /
-Opus / AC-3 / FLAC / Vorbis / PCM audio, defaulting to VP9. An `A_PCM/*` track
+Opus / AC-3 / E-AC-3 / FLAC / Vorbis / PCM audio, defaulting to VP9. An `A_PCM/*` track
 takes the PCM format its byte order and `BitDepth` name, the `WAVEFORMATEX`
 table WAV and AVI use, and big-endian samples are swapped at demux. With
 `ffmpeg-long-tail`, native DTS and True Audio tracks use tagged audio caps and
@@ -902,7 +910,7 @@ Clusters, with the `webm` DocType for the WebM codec subset. It takes one track
 per input pad. `matroskamux` and `mp4mux` are registered only as fan-in muxers,
 so the parser builds `MkvMuxN` and `Mp4MuxN` for a single input link too.
 
-Audio tracks take AAC, Opus, Vorbis, FLAC, MP2, MP3, AC-3 and PCM under their
+Audio tracks take AAC, Opus, Vorbis, FLAC, MP2, MP3, AC-3, E-AC-3 and PCM under their
 native codec IDs, PCM with a `BitDepth`. A-law, mu-law and IMA ADPCM have no
 native ID and go out as `A_MS/ACM` with a WAVEFORMATEX `CodecPrivate`. IMA
 ADPCM caps carry no block size, so the header declares `adpcmdec`'s default.
@@ -1420,7 +1428,8 @@ count samples through the millisecond block stamps instead of re-basing on each.
 
 An `mp4v` entry's objectTypeIndication picks the codec in one parse shared by
 every MP4 reader: 0x20 is MPEG-4 Part 2, 0x60-0x65 and 0x6A are MPEG-2 / MPEG-1.
-An `ac-3` entry is AC-3, its channel count read from the `dac3`. An `alac`
+An `ac-3` entry is AC-3 and an `ec-3` entry E-AC-3, the channel count read from the
+`dac3` or `dec3`. An `alac`
 entry is `AudioFormat::Alac`, with channels and rate from the `alac` atom's
 ALACSpecificConfig, and the whole atom leads the stream in-band, which is the
 extradata libavcodec's decoder takes. A `fLaC` entry is FLAC, with channels and
@@ -1430,7 +1439,8 @@ stream in-band as a native header.
 `mp4mux` writes MPEG-4 Part 2 as `mp4v` with objectTypeIndication 0x20 and the
 VOS, VO and VOL headers of the first keyframe as the decoder config, MP2 and
 MP3 as `mp4a` with 0x6B and no decoder config, and AC-3 as `ac-3` with a `dac3`
-filled from the first syncframe header, as ffmpeg and gst write them. ALAC
+filled from the first syncframe header, as ffmpeg and gst write them. E-AC-3 is
+`ec-3` with a `dec3` filled from the headers of the first access unit, `bsmod` 0. ALAC
 goes out as `alac` with the in-band atom as its child box and the bit depth as
 the entry's sample size, as ffmpeg writes it. FLAC goes out as `fLaC` with the
 STREAMINFO alone in the `dfLa`. An entry's 16-bit rate field cannot state a rate
@@ -3098,7 +3108,7 @@ from each init segment, and `RESOLUTION` comes from the video sample entry. An
 MPEG-TS input is read through a `TsDemuxer` until every audio and video stream
 of its PMT has named its codec, H.264 and H.265 (as `hvc1`, which gst's
 `hlsmultivariantsink` also writes) from the SPS and AAC from the ADTS header.
-AC-3 is `ac-3`, E-AC-3 (stream type 0x87, from another muxer) `ec-3` and MP3
+AC-3 is `ac-3`, E-AC-3 `ec-3` and MP3
 `mp4a.40.34`, the names ffmpeg's HLS muxer writes
 (`m2882_hls_ts_audio_codecs`). Any other audio or video stream fails the input. A variant with an
 `i-frame-uri` gets an `#EXT-X-I-FRAME-STREAM-INF` after the variants, with the

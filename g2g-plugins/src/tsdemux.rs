@@ -45,12 +45,12 @@ use g2g_core::{
 use crate::demuxseek::{DemuxSeek, TailRead};
 use crate::mpegts::{
     latest_pts_90khz, ticks_90khz_to_ns, unwrap_metadata_au_cells, EitSlot, EsUnit, TsDemuxer,
-    TsPacketSplitter, STREAM_TYPE_AAC, STREAM_TYPE_AAC_LATM, STREAM_TYPE_AC3, STREAM_TYPE_H264,
-    STREAM_TYPE_H265, STREAM_TYPE_H266, STREAM_TYPE_JPEG_XS, STREAM_TYPE_METADATA_PES,
-    STREAM_TYPE_MPEG1_AUDIO, STREAM_TYPE_MPEG1_VIDEO, STREAM_TYPE_MPEG2_AUDIO,
-    STREAM_TYPE_MPEG2_VIDEO, STREAM_TYPE_MPEG4P2, STREAM_TYPE_MPEGH_MHAS, STREAM_TYPE_PRIVATE_PES,
-    STREAM_TYPE_SCTE35, TAG_KEY_EVENT_DURATION, TAG_KEY_EVENT_NAME, TAG_KEY_EVENT_START,
-    TAG_KEY_EVENT_TEXT, TAG_KEY_NEXT_EVENT_DURATION, TAG_KEY_NEXT_EVENT_NAME,
+    TsPacketSplitter, STREAM_TYPE_AAC, STREAM_TYPE_AAC_LATM, STREAM_TYPE_AC3, STREAM_TYPE_EAC3,
+    STREAM_TYPE_H264, STREAM_TYPE_H265, STREAM_TYPE_H266, STREAM_TYPE_JPEG_XS,
+    STREAM_TYPE_METADATA_PES, STREAM_TYPE_MPEG1_AUDIO, STREAM_TYPE_MPEG1_VIDEO,
+    STREAM_TYPE_MPEG2_AUDIO, STREAM_TYPE_MPEG2_VIDEO, STREAM_TYPE_MPEG4P2, STREAM_TYPE_MPEGH_MHAS,
+    STREAM_TYPE_PRIVATE_PES, STREAM_TYPE_SCTE35, TAG_KEY_EVENT_DURATION, TAG_KEY_EVENT_NAME,
+    TAG_KEY_EVENT_START, TAG_KEY_EVENT_TEXT, TAG_KEY_NEXT_EVENT_DURATION, TAG_KEY_NEXT_EVENT_NAME,
     TAG_KEY_NEXT_EVENT_START, TAG_KEY_NEXT_EVENT_TEXT, TAG_KEY_SCHEDULE_EVENT_DURATION,
     TAG_KEY_SCHEDULE_EVENT_ID, TAG_KEY_SCHEDULE_EVENT_NAME, TAG_KEY_SCHEDULE_EVENT_START,
     TAG_KEY_SCHEDULE_EVENT_TEXT, TAG_KEY_SERVICE_PROVIDER,
@@ -371,6 +371,8 @@ pub enum TsStream {
     Id3,
     // the first MPEG-H 3D Audio main stream (0x2D), its PES payloads MHAS packets the decoder frames
     Mpegh,
+    // the first E-AC-3 stream, ATSC 0x87 or a DVB private PES (0x06) with an enhanced_AC-3_descriptor
+    Eac3,
 }
 
 /// Demuxes an MPEG-TS byte stream into one selected elementary stream.
@@ -472,6 +474,7 @@ fn output_caps(stream: TsStream) -> Caps {
         TsStream::Mp2 => compressed_audio(AudioFormat::Mp2),
         TsStream::Opus => compressed_audio(AudioFormat::Opus),
         TsStream::Ac3 => compressed_audio(AudioFormat::Ac3),
+        TsStream::Eac3 => compressed_audio(AudioFormat::Eac3),
         TsStream::Mpegh => compressed_audio(AudioFormat::MpeghMhas),
         TsStream::Klv => Caps::Klv,
         TsStream::St2038 => st2038_caps(),
@@ -510,6 +513,7 @@ fn selected_stream_type(stream: TsStream) -> u8 {
         TsStream::Mp2 => STREAM_TYPE_MPEG1_AUDIO,
         TsStream::Opus => STREAM_TYPE_PRIVATE_PES,
         TsStream::Ac3 => STREAM_TYPE_AC3,
+        TsStream::Eac3 => STREAM_TYPE_EAC3,
         TsStream::Klv => STREAM_TYPE_PRIVATE_PES,
         TsStream::DvbSub => STREAM_TYPE_PRIVATE_PES,
         TsStream::Teletext => STREAM_TYPE_PRIVATE_PES,
@@ -588,6 +592,7 @@ fn es_to_stream(es: &crate::mpegts::ElementaryStream) -> Option<Stream> {
             (StreamType::Video, video(VideoCodec::JpegXs))
         }
         STREAM_TYPE_AC3 => audio(AudioFormat::Ac3),
+        STREAM_TYPE_EAC3 => audio(AudioFormat::Eac3),
         STREAM_TYPE_PRIVATE_PES if es.ac3 => audio(AudioFormat::Ac3),
         STREAM_TYPE_MPEGH_MHAS => audio(AudioFormat::MpeghMhas),
         STREAM_TYPE_PRIVATE_PES if es.subtitling.is_some() => (
@@ -626,6 +631,7 @@ fn is_keyframe(stream: TsStream, au: &[u8]) -> bool {
         | TsStream::Mp2
         | TsStream::Opus
         | TsStream::Ac3
+        | TsStream::Eac3
         | TsStream::Mpegh
         | TsStream::Klv
         | TsStream::DvbSub
@@ -656,7 +662,7 @@ static ONE_PORT_PROPS: &[PropertySpec] = &[
     PropertySpec::new(
         "stream",
         PropKind::Str,
-        "elementary stream to emit: h264 | h265 | h266 | av1 | mpeg2 | mpeg4part2 | aac | mp2 (or mp3) | opus | ac3 | klv | dvbsub | teletext | st2038 | jpegxs | id3 | mpegh",
+        "elementary stream to emit: h264 | h265 | h266 | av1 | mpeg2 | mpeg4part2 | aac | mp2 (or mp3) | opus | ac3 | eac3 | klv | dvbsub | teletext | st2038 | jpegxs | id3 | mpegh",
     ),
     PROGRAM_NUMBER_PROP,
     PropertySpec::new(
@@ -710,6 +716,7 @@ fn ts_stream_from_str(s: &str) -> Option<TsStream> {
         "mp2" | "mp3" => Some(TsStream::Mp2),
         "opus" => Some(TsStream::Opus),
         "ac3" => Some(TsStream::Ac3),
+        "eac3" => Some(TsStream::Eac3),
         "mpegh" => Some(TsStream::Mpegh),
         "klv" => Some(TsStream::Klv),
         "dvbsub" => Some(TsStream::DvbSub),
@@ -722,7 +729,7 @@ fn ts_stream_from_str(s: &str) -> Option<TsStream> {
 }
 
 #[cfg(feature = "std")]
-const TS_STREAMS: [TsStream; 17] = [
+const TS_STREAMS: [TsStream; 18] = [
     TsStream::H264,
     TsStream::H265,
     TsStream::H266,
@@ -733,6 +740,7 @@ const TS_STREAMS: [TsStream; 17] = [
     TsStream::Mp2,
     TsStream::Opus,
     TsStream::Ac3,
+    TsStream::Eac3,
     TsStream::Klv,
     TsStream::DvbSub,
     TsStream::Teletext,
@@ -774,6 +782,7 @@ pub(crate) fn ts_stream_to_str(stream: TsStream) -> &'static str {
         TsStream::Mp2 => "mp2",
         TsStream::Opus => "opus",
         TsStream::Ac3 => "ac3",
+        TsStream::Eac3 => "eac3",
         TsStream::Klv => "klv",
         TsStream::DvbSub => "dvbsub",
         TsStream::Teletext => "teletext",
@@ -800,6 +809,7 @@ pub(crate) fn es_to_ts_stream(es: &crate::mpegts::ElementaryStream) -> Option<Ts
         STREAM_TYPE_PRIVATE_PES if es.av1 => Some(TsStream::Av1),
         STREAM_TYPE_JPEG_XS if es.jpeg_xs.is_some() => Some(TsStream::JpegXs),
         STREAM_TYPE_AC3 => Some(TsStream::Ac3),
+        STREAM_TYPE_EAC3 => Some(TsStream::Eac3),
         STREAM_TYPE_PRIVATE_PES if es.ac3 => Some(TsStream::Ac3),
         STREAM_TYPE_MPEGH_MHAS => Some(TsStream::Mpegh),
         // KLV and DVB subtitles stay out: this feeds the playbin fan-out, which
@@ -935,6 +945,7 @@ impl PadTemplates for TsDemux {
             output_caps(TsStream::Mp2),
             output_caps(TsStream::Opus),
             output_caps(TsStream::Ac3),
+            output_caps(TsStream::Eac3),
             output_caps(TsStream::Klv),
             output_caps(TsStream::DvbSub),
             output_caps(TsStream::Teletext),
@@ -2975,6 +2986,27 @@ mod tests {
             body.extend_from_slice(descriptors);
         }
         psi(0x1000, 0x02, &body)
+    }
+
+    #[test]
+    fn a_dvb_enhanced_ac3_descriptor_marks_a_private_pes_as_eac3() {
+        const EAC3_PID: u16 = 0x0134;
+        let descriptor = [crate::mpegts::DESC_TAG_EAC3, 1, 0x00];
+        let mut stream = pat(0x1000).to_vec();
+        stream.extend_from_slice(&pmt_entries(&[(
+            STREAM_TYPE_PRIVATE_PES,
+            EAC3_PID,
+            &descriptor,
+        )]));
+        let mut probe = TsDemuxer::new();
+        for packet in stream.chunks(TS_PACKET_LEN) {
+            probe.push_packet(packet);
+        }
+        let streams: Vec<TsStream> = forwardable_streams(&mut probe)
+            .iter()
+            .map(|info| info.stream)
+            .collect();
+        assert_eq!(streams, alloc::vec![TsStream::Eac3]);
     }
 
     #[tokio::test]

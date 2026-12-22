@@ -86,6 +86,7 @@ pub(crate) fn audio_header_config(format: AudioFormat) -> &'static str {
         AudioFormat::Vorbis => "Vorbis identification and setup headers",
         AudioFormat::Flac => "fLaC stream header",
         AudioFormat::Ac3 => "AC-3 syncframe header",
+        AudioFormat::Eac3 => "E-AC-3 access unit",
         AudioFormat::Alac => "alac atom",
         _ => CODEC_CONFIG,
     }

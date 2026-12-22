@@ -1083,6 +1083,7 @@ fn audio_gst_media_type(f: AudioFormat) -> (String, Option<&'static str>) {
         AudioFormat::Mp3 => ("audio/mpeg,mpegversion=1,layer=3", None),
         AudioFormat::Speex => ("audio/x-speex", None),
         AudioFormat::Ac3 => ("audio/x-ac3", None),
+        AudioFormat::Eac3 => ("audio/x-eac3", None),
         AudioFormat::Flac => ("audio/x-flac", None),
         AudioFormat::Vorbis => ("audio/x-vorbis", None),
         AudioFormat::Alac => ("audio/x-alac", None),
@@ -3506,6 +3507,8 @@ pub enum AudioFormat {
     MpeghMhas,
     // MPEG-H 3D Audio raw access units (GStreamer `audio/x-mpeg-h,stream-format=raw`, MP4 `mha1`), its `mhaC` box riding in-band ahead of the audio
     MpeghRaw,
+    // Dolby Digital Plus, ATSC A/52 annex E (GStreamer `audio/x-eac3`), the same syncword as `Ac3` with another header
+    Eac3,
 }
 
 impl AudioFormat {
@@ -3530,6 +3533,7 @@ impl AudioFormat {
             | AudioFormat::Alac
             | AudioFormat::MpeghMhas
             | AudioFormat::MpeghRaw
+            | AudioFormat::Eac3
             | AudioFormat::Tagged(_) => None,
         }
     }

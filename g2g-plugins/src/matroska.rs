@@ -237,6 +237,8 @@ pub enum MkvCodec {
     Mpeg4Part2,
     // `V_AV2`, which no published Matroska mapping defines, its `CodecPrivate` the body of an `av2C` box
     Av2,
+    // `A_EAC3`, each block one E-AC-3 access unit
+    Eac3,
 }
 
 impl MkvCodec {
@@ -276,6 +278,8 @@ impl MkvCodec {
             MkvCodec::Opus
         } else if id.starts_with(b"A_AC3") {
             MkvCodec::Ac3
+        } else if id.starts_with(b"A_EAC3") {
+            MkvCodec::Eac3
         } else if id == b"A_FLAC" {
             MkvCodec::Flac
         } else if id == b"A_MPEG/L2" {
@@ -321,6 +325,7 @@ impl MkvCodec {
             MkvCodec::Aac => b"A_AAC",
             MkvCodec::Opus => b"A_OPUS",
             MkvCodec::Ac3 => b"A_AC3",
+            MkvCodec::Eac3 => b"A_EAC3",
             MkvCodec::Flac => b"A_FLAC",
             MkvCodec::Mp2 => b"A_MPEG/L2",
             MkvCodec::Mp3 => b"A_MPEG/L3",
@@ -377,6 +382,7 @@ impl MkvCodec {
             MkvCodec::Aac
             | MkvCodec::Opus
             | MkvCodec::Ac3
+            | MkvCodec::Eac3
             | MkvCodec::Flac
             | MkvCodec::Vorbis
             | MkvCodec::Pcm { .. }

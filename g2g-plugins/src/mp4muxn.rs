@@ -28,7 +28,7 @@
 //! the way gst's request sink pads do. Video is H.264/H.265 (avc1/hvc1), VP8/VP9
 //! (vp08/vp09 + vpcC), AV1 (av01 + av1C from the sequence header), AV2 (av02 +
 //! av2C) or MPEG-4 Part 2 (mp4v/esds); audio is AAC, MP2 or MP3 (mp4a/esds), Opus (Opus/dOps),
-//! AC-3 (ac-3/dac3), ALAC (alac/alac) or FLAC (fLaC/dfLa), sync-sample audio. A
+//! AC-3 (ac-3/dac3), E-AC-3 (ec-3/dec3), ALAC (alac/alac) or FLAC (fLaC/dfLa), sync-sample audio. A
 //! `Caps::Text{Utf8}` pad adds a `tx3g` timed-text track (ffmpeg's
 //! `mov_text`), or a `wvtt` WebVTT track with `cmaf`, and a `Caps::Text{Ttml}`
 //! pad of per-cue documents (`ttmlenc`) an `stpp` TTML track: one cue per
@@ -900,14 +900,12 @@ impl Mp4MuxN {
                 ..
             } => SubsampleRule::Vp9(Default::default()),
             PadKind::Audio {
-                format: AudioFormat::Aac | AudioFormat::Opus | AudioFormat::Ac3,
+                format: AudioFormat::Aac | AudioFormat::Opus | AudioFormat::Ac3 | AudioFormat::Eac3,
                 ..
             } => SubsampleRule::WholeSample,
-            _ => {
-                return Err(refuse(
-                    "encryption covers H.264, H.265, AV1, VP8, VP9, AAC, Opus and AC-3 only",
-                ))
-            }
+            _ => return Err(refuse(
+                "encryption covers H.264, H.265, AV1, VP8, VP9, AAC, Opus, AC-3 and E-AC-3 only",
+            )),
         };
         let encryptor = match self.encryptor.take() {
             Some(encryptor) => encryptor,
@@ -1093,6 +1091,7 @@ impl Mp4MuxN {
                     | AudioFormat::Mp2
                     | AudioFormat::Mp3
                     | AudioFormat::Ac3
+                    | AudioFormat::Eac3
                     | AudioFormat::Alac
                     | AudioFormat::Flac),
                 channels,
@@ -1448,10 +1447,14 @@ impl Mp4MuxN {
                         config,
                     })));
                 }
-                // MP2 and MP3 frames describe themselves, and an AC-3 frame's header fills the `dac3`
+                // MP2 and MP3 frames describe themselves, and an AC-3 or E-AC-3 frame's headers fill the `dac3` or `dec3`
                 _ => {
                     let config = match format {
                         AudioFormat::Ac3 => match crate::audioframe::ac3_specific_box(au) {
+                            Some(record) => record,
+                            None => return Ok(None),
+                        },
+                        AudioFormat::Eac3 => match crate::audioframe::eac3_specific_box(au) {
                             Some(record) => record,
                             None => return Ok(None),
                         },
@@ -3595,6 +3598,7 @@ fn trak_media(
                     esds(MPEG1_AUDIO_OBJECT_TYPE, AUDIO_STREAM_TYPE, &[]),
                 ),
                 AudioFormat::Ac3 => (b"ac-3", ISO_AUDIO_SAMPLE_SIZE, mp4_box(b"dac3", config)),
+                AudioFormat::Eac3 => (b"ec-3", ISO_AUDIO_SAMPLE_SIZE, mp4_box(b"dec3", config)),
                 // ffmpeg writes an ALAC entry's bit depth as its sample size
                 AudioFormat::Alac => (
                     b"alac",

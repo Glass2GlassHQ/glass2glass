@@ -1756,10 +1756,7 @@ fn ac3_specific_channels(fourcc: &[u8; 4], entry: &[u8]) -> Option<u8> {
         b"ec-3" => {
             let mut br = crate::annexb::BitReader::new(find_entry_child(children, b"dec3")?);
             br.skip_bits(13)?; // data_rate
-                               // dependent substreams add channels their chan_loc names, which this does not count
-            if br.read_bits(3)? != 0 {
-                return None; // num_ind_sub, so more than one independent substream
-            }
+            br.skip_bits(3)?; // num_ind_sub, whose first substream is the program decoders output
             br.skip_bits(2 + 5 + 1 + 1 + 3)?; // fscod, bsid, reserved, asvc, bsmod
             br
         }
@@ -1767,13 +1764,18 @@ fn ac3_specific_channels(fourcc: &[u8; 4], entry: &[u8]) -> Option<u8> {
     };
     let acmod = br.read_bits(3)? as usize;
     let lfeon = br.read_bits(1)? as u8;
+    let mut chan_loc = 0;
     if fourcc == b"ec-3" {
         br.skip_bits(3)?; // reserved
         if br.read_bits(4)? != 0 {
-            return None; // num_dep_sub
+            chan_loc = br.read_bits(9)? as u16;
         }
     }
-    Some(crate::audioframe::AC3_ACMOD_CHANNELS[acmod] + lfeon)
+    Some(
+        crate::audioframe::AC3_ACMOD_CHANNELS[acmod]
+            + lfeon
+            + crate::audioframe::eac3_location_channels(chan_loc),
+    )
 }
 
 #[cfg(not(feature = "ffmpeg-long-tail"))]
@@ -1917,11 +1919,14 @@ fn parse_audio_entry(
     if let Some(vorbis) = find_box(entries, b"msVo") {
         return Ok(Some((vorbis_track(vorbis, timescale)?, None)));
     }
-    if let Some(ac3) = find_box(entries, b"ac-3") {
-        let channels = ac3_specific_channels(b"ac-3", ac3).ok_or(G2gError::CapsMismatch)?;
+    for (entry_type, format) in [(b"ac-3", AudioFormat::Ac3), (b"ec-3", AudioFormat::Eac3)] {
+        let Some(entry) = find_box(entries, entry_type) else {
+            continue;
+        };
+        let channels = ac3_specific_channels(entry_type, entry).ok_or(G2gError::CapsMismatch)?;
         return Ok(Some((
             TrackKind::Audio {
-                format: AudioFormat::Ac3,
+                format,
                 channels,
                 sample_rate: timescale,
                 config: Vec::new(),

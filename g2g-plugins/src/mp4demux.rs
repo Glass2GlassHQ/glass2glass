@@ -163,6 +163,7 @@ const AUDIO_STREAM_NAMES: &[(&str, AudioFormat)] = &[
     ("opus", AudioFormat::Opus),
     ("mp3", AudioFormat::Mp3),
     ("ac3", AudioFormat::Ac3),
+    ("eac3", AudioFormat::Eac3),
     ("alac", AudioFormat::Alac),
     ("flac", AudioFormat::Flac),
     ("mpegh", AudioFormat::MpeghMhas),
