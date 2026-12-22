@@ -6,6 +6,8 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M2815: `hlsmultivariantsink` writes Dolby Vision `SUPPLEMENTAL-CODECS` and `dashsink` the SCTE 214 supplemental codec, with `dvh1` and `dav1` codecs for streams without a compatible base layer.
+- M2814: `mp4mux` writes Dolby Vision `dvcC`/`dvvC` and `dvh1`/`dav1` entries for profiles 5, 8.x and 10, with a `dolby-vision-profile` property, and the MP4 demuxers read them.
 - M2828: `hlssink i-frame-playlist-location=` writes an `EXT-X-I-FRAMES-ONLY` playlist of keyframe byte ranges, and `hlsmultivariantsink` lists it as `EXT-X-I-FRAME-STREAM-INF`.
 - M2827: `hlsmultivariantsink` takes MPEG-TS variants, and `tsmux` writes the PAT and PMT before every video keyframe.
 - M2808: `dashsink route-address` sends its MPD and segments as a ROUTE session that GPAC's `routein` receives.

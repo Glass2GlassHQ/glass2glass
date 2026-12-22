@@ -42,6 +42,9 @@ pub struct Representation {
     pub width: Option<u32>,
     pub height: Option<u32>,
     pub codecs: Option<String>,
+    // scte214:supplementalCodecs and supplementalProfiles, a codec a player may decode in place of `codecs` and its compatibility brand
+    pub supplemental_codecs: Option<String>,
+    pub supplemental_profiles: Option<String>,
     pub mime_type: Option<String>,
     /// How this Representation's segments are addressed.
     pub source: SegmentSource,
@@ -91,6 +94,7 @@ const CENC_NAMESPACE: &str = "urn:mpeg:cenc:2013";
 const PLAYREADY_NAMESPACE: &str = "urn:microsoft:playready";
 // DASH-IF IOP part 6 clause 4.3
 const DASHIF_CPS_NAMESPACE: &str = "https://dashif.org/CPS";
+const SCTE214_NAMESPACE: &str = "urn:scte:dash:scte214-extensions";
 
 /// How a Representation addresses its segments.
 #[derive(Debug, Clone, PartialEq)]
@@ -1102,6 +1106,15 @@ pub fn write_mpd(mpd: &Mpd) -> Result<String, MpdError> {
     if protections.iter().any(|p| p.license_url.is_some()) {
         let _ = write!(out, " xmlns:dashif=\"{DASHIF_CPS_NAMESPACE}\"");
     }
+    let supplemental = mpd
+        .periods
+        .iter()
+        .flat_map(|period| &period.adaptation_sets)
+        .flat_map(|set| &set.representations)
+        .any(|representation| representation.supplemental_codecs.is_some());
+    if supplemental {
+        let _ = write!(out, " xmlns:scte214=\"{SCTE214_NAMESPACE}\"");
+    }
     out.push_str(">\n");
     if let Some(base_url) = &mpd.base_url {
         let _ = writeln!(out, "  <BaseURL>{}</BaseURL>", xml_escape(base_url));
@@ -1173,6 +1186,18 @@ fn write_adaptation_set(out: &mut String, set: &AdaptationSet) -> Result<(), Mpd
         }
         if let Some(codecs) = &representation.codecs {
             let _ = write!(out, " codecs=\"{}\"", xml_escape(codecs));
+        }
+        let supplemental = [
+            ("supplementalCodecs", &representation.supplemental_codecs),
+            (
+                "supplementalProfiles",
+                &representation.supplemental_profiles,
+            ),
+        ];
+        for (name, value) in supplemental {
+            if let Some(value) = value {
+                let _ = write!(out, " scte214:{name}=\"{}\"", xml_escape(value));
+            }
         }
         if let Some(mime_type) = &representation.mime_type {
             let _ = write!(out, " mimeType=\"{}\"", xml_escape(mime_type));
@@ -1371,6 +1396,12 @@ fn parse_representation(rep: Node) -> Option<Representation> {
         width: inherited(rep, "width").and_then(|s| s.parse().ok()),
         height: inherited(rep, "height").and_then(|s| s.parse().ok()),
         codecs: inherited(rep, "codecs").map(String::from),
+        supplemental_codecs: rep
+            .attribute((SCTE214_NAMESPACE, "supplementalCodecs"))
+            .map(String::from),
+        supplemental_profiles: rep
+            .attribute((SCTE214_NAMESPACE, "supplementalProfiles"))
+            .map(String::from),
         mime_type: inherited(rep, "mimeType").map(String::from),
         source: segment_source(rep)?,
         base_url: child_text(rep, "BaseURL").or_else(|| child_text(rep.parent()?, "BaseURL")),
@@ -2870,6 +2901,8 @@ mod tests {
             width: height.map(|height| height * 16 / 9),
             height,
             codecs: Some(String::from(codecs)),
+            supplemental_codecs: None,
+            supplemental_profiles: None,
             mime_type: Some(String::from(if height.is_some() {
                 "video/mp4"
             } else {
@@ -2946,7 +2979,16 @@ mod tests {
                             },
                         ]),
                         representations: Vec::from([
-                            written_representation("video_0", 1_200_000, Some(720), "avc1.64001F"),
+                            Representation {
+                                supplemental_codecs: Some(String::from("dvh1.08.04")),
+                                supplemental_profiles: Some(String::from("db1p")),
+                                ..written_representation(
+                                    "video_0",
+                                    1_200_000,
+                                    Some(720),
+                                    "hvc1.2.4.L93.90",
+                                )
+                            },
                             written_representation("video_1", 400_000, Some(360), "avc1.64001E"),
                         ]),
                     },

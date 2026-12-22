@@ -27,6 +27,8 @@ pub struct Variant {
     pub bandwidth: u64,
     pub resolution: Option<(u32, u32)>,
     pub codecs: Option<String>,
+    // SUPPLEMENTAL-CODECS, a codec a player may decode in place of one in CODECS with its compatibility brand, `dvh1.08.06/db1p`
+    pub supplemental_codecs: Option<String>,
     pub uri: String,
     /// `AUDIO` group-id this variant binds (its alternate-audio renditions live in
     /// [`MasterPlaylist::renditions`] under this group), `None` when audio is
@@ -599,6 +601,7 @@ fn parse_stream_inf(attrs: &str) -> Variant {
     let mut bandwidth = 0u64;
     let mut resolution = None;
     let mut codecs = None;
+    let mut supplemental_codecs = None;
     let mut audio_group = None;
     let mut subtitles_group = None;
     let mut video_group = None;
@@ -608,6 +611,7 @@ fn parse_stream_inf(attrs: &str) -> Variant {
             "BANDWIDTH" => bandwidth = value.parse().unwrap_or(0),
             "RESOLUTION" => resolution = parse_resolution(value),
             "CODECS" => codecs = Some(unquote(value)),
+            "SUPPLEMENTAL-CODECS" => supplemental_codecs = Some(unquote(value)),
             "AUDIO" => audio_group = Some(unquote(value)),
             "SUBTITLES" => subtitles_group = Some(unquote(value)),
             "VIDEO" => video_group = Some(unquote(value)),
@@ -618,6 +622,7 @@ fn parse_stream_inf(attrs: &str) -> Variant {
         bandwidth,
         resolution,
         codecs,
+        supplemental_codecs,
         uri: String::new(),
         audio_group,
         subtitles_group,
@@ -812,6 +817,9 @@ pub fn write_master(playlist: &MasterPlaylist) -> String {
         }
         if let Some((width, height)) = variant.resolution {
             let _ = write!(out, ",RESOLUTION={width}x{height}");
+        }
+        if let Some(supplemental_codecs) = &variant.supplemental_codecs {
+            let _ = write!(out, ",SUPPLEMENTAL-CODECS=\"{supplemental_codecs}\"");
         }
         let groups = [
             ("AUDIO", &variant.audio_group),
@@ -1651,7 +1659,8 @@ mod tests {
             variants: Vec::from([Variant {
                 bandwidth: 2_400_000,
                 resolution: Some((1280, 720)),
-                codecs: Some(String::from("avc1.64001F,mp4a.40.2,wvtt")),
+                codecs: Some(String::from("hvc1.2.4.L93.90,mp4a.40.2,wvtt")),
+                supplemental_codecs: Some(String::from("dvh1.08.04/db1p")),
                 uri: String::from("video_0.m3u8"),
                 audio_group: Some(String::from("audio")),
                 subtitles_group: Some(String::from("subtitles")),

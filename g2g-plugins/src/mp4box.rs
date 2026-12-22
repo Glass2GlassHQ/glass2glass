@@ -14,6 +14,7 @@ use g2g_core::meta::Orientation;
 use g2g_core::{Chapter, G2gError, Tag, TagList, VideoCodec};
 
 use crate::bereader::{be_u16, be_u32, be_u64};
+use crate::dolbyvision::{DolbyVisionConfig, SupplementalCodec};
 
 /// Unity 3x3 transform matrix (16.16 / 2.30 fixed point) for `tkhd`/`mvhd`.
 pub(crate) const MATRIX: [u32; 9] = [0x10000, 0, 0, 0, 0x10000, 0, 0, 0, 0x40000000];
@@ -346,6 +347,7 @@ pub(crate) enum SampleEntryInfo {
         codecs: String,
         width: u16,
         height: u16,
+        supplemental_codec: Option<SupplementalCodec>,
     },
     Audio {
         codecs: String,
@@ -395,11 +397,16 @@ pub(crate) fn sample_entry_info(entries: &[u8]) -> Result<SampleEntryInfo, G2gEr
             .ok_or(G2gError::CapsMismatch)
     };
     let name = core::str::from_utf8(fourcc).map_err(|_| G2gError::CapsMismatch)?;
+    let dolby_vision = entry
+        .get(VISUAL_SAMPLE_ENTRY_LEN..)
+        .and_then(DolbyVisionConfig::from_sample_entry_children);
     let video = |codecs: String| -> Result<SampleEntryInfo, G2gError> {
         Ok(SampleEntryInfo::Video {
             codecs,
             width: be_u16(entry, 24).ok_or(G2gError::CapsMismatch)?,
             height: be_u16(entry, 26).ok_or(G2gError::CapsMismatch)?,
+            supplemental_codec: dolby_vision
+                .and_then(|dolby_vision| dolby_vision.supplemental_codec(fourcc)),
         })
     };
     let audio = |codecs: String| -> Result<SampleEntryInfo, G2gError> {
@@ -435,6 +442,10 @@ pub(crate) fn sample_entry_info(entries: &[u8]) -> Result<SampleEntryInfo, G2gEr
                 level_idc: hvcc[12],
             };
             video(crate::h265parse::hevc_codec_string(name, &ptl).ok_or(G2gError::CapsMismatch)?)
+        }
+        b"dvh1" | b"dvhe" | b"dav1" => {
+            let dolby_vision = dolby_vision.ok_or(G2gError::CapsMismatch)?;
+            video(dolby_vision.codec_string(fourcc))
         }
         b"av01" => {
             // av1C: marker and version, then seq_profile and seq_level_idx_0,
@@ -1086,6 +1097,7 @@ mod tests {
                 codecs: alloc::format!("avc1.{:02X}{:02X}{:02X}", sps[1], sps[2], sps[3]),
                 width: 320,
                 height: 192,
+                supplemental_codec: None,
             }
         );
 

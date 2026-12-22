@@ -2547,6 +2547,10 @@ and any other audio or video stream fails the input. A variant with an
 `i-frame-uri` gets an `#EXT-X-I-FRAME-STREAM-INF` after the variants, with the
 video codec alone in `CODECS` and the highest keyframe bit rate as `BANDWIDTH`,
 as Shaka Packager writes it.
+A Dolby Vision entry with a compatible base layer adds `SUPPLEMENTAL-CODECS`,
+the Dolby Vision codec and the base layer's brand (`dvh1.08.01/db1p`), and a
+`dvh1` / `dav1` entry names its Dolby Vision codec in `CODECS` (`dvh1.05.01`), as
+GPAC's dasher writes them (`m2815_dolby_vision_codecs`).
 `hlssrc` plays the variant its bandwidth cap allows, and ffprobe reads the
 multivariant playlist with its audio and WebVTT renditions
 (`m2788_hlsmultivariantsink`, `m2827_hls_ts_variants`).
@@ -2571,7 +2575,9 @@ timescale. Each entry's `t` is the segment's first `tfdt` and `d` is its summed
 on keyframes vary in length, so a fixed `@duration` drifts from the real segment
 times. `@codecs` comes from the init segment's sample entry
 (`mp4box::sample_entry_info`), and `@bandwidth` is the peak per-segment bit
-rate. The static MPD is written once every input has reached EOS, through
+rate. A Dolby Vision entry with a compatible base layer adds SCTE 214's
+`scte214:supplementalCodecs` and `scte214:supplementalProfiles`, as GPAC
+writes them. The static MPD is written once every input has reached EOS, through
 `mpd::write_mpd`, the parser's twin. `dashsrc` plays the output back byte for
 byte, and ffprobe counts every frame through the MPD (`m2781_dashsink`).
 

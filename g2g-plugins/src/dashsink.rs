@@ -677,11 +677,18 @@ impl DashSink {
                 Some(track.on_demand_name()),
             ),
         };
-        let (width, height) = match &track.entry {
-            SampleEntryInfo::Video { width, height, .. } => {
-                (Some(u32::from(*width)), Some(u32::from(*height)))
-            }
-            SampleEntryInfo::Audio { .. } | SampleEntryInfo::Text { .. } => (None, None),
+        let (width, height, supplemental_codec) = match &track.entry {
+            SampleEntryInfo::Video {
+                width,
+                height,
+                supplemental_codec,
+                ..
+            } => (
+                Some(u32::from(*width)),
+                Some(u32::from(*height)),
+                supplemental_codec.as_ref(),
+            ),
+            SampleEntryInfo::Audio { .. } | SampleEntryInfo::Text { .. } => (None, None, None),
         };
         Ok(Representation {
             id: track.id.clone(),
@@ -689,6 +696,9 @@ impl DashSink {
             width,
             height,
             codecs: Some(String::from(track.codecs())),
+            supplemental_codecs: supplemental_codec.map(|supplemental| supplemental.codec.clone()),
+            supplemental_profiles: supplemental_codec
+                .map(|supplemental| String::from(supplemental.brand)),
             mime_type: Some(String::from(track.mime_type())),
             source,
             base_url,

@@ -20,6 +20,7 @@ use g2g_core::{
 };
 
 use crate::aacparse::adts_header;
+use crate::dolbyvision::SupplementalCodec;
 use crate::filesink::path_io_err;
 use crate::h264parse::H264Codec;
 use crate::h264util::h264_codec_string;
@@ -110,6 +111,7 @@ fn ts_track_info(stream_type: u8, unit: &[u8]) -> Result<Option<SampleEntryInfo>
             codecs,
             width: u16::try_from(geometry.width).map_err(|_| G2gError::CapsMismatch)?,
             height: u16::try_from(geometry.height).map_err(|_| G2gError::CapsMismatch)?,
+            supplemental_codec: None,
         }))
     };
     match stream_type {
@@ -409,12 +411,22 @@ impl HlsMultivariantSink {
                     codecs,
                     width,
                     height,
-                } => Some((codecs, (u32::from(*width), u32::from(*height)))),
+                    supplemental_codec,
+                } => Some((
+                    codecs,
+                    (u32::from(*width), u32::from(*height)),
+                    supplemental_codec,
+                )),
                 _ => None,
             });
-            let resolution = video.map(|(_, resolution)| resolution);
+            let resolution = video.map(|(_, resolution, _)| resolution);
+            let supplemental_codecs = video.and_then(|(_, _, supplemental_codec)| {
+                supplemental_codec
+                    .as_ref()
+                    .map(SupplementalCodec::hls_attribute)
+            });
             if !settings.i_frame_uri.is_empty() {
-                let (video_codecs, _) = video.ok_or_else(|| {
+                let (video_codecs, _, _) = video.ok_or_else(|| {
                     g2g_error!(
                         self,
                         "input {input}: an I-frame playlist needs a video track"
@@ -435,6 +447,7 @@ impl HlsMultivariantSink {
                 },
                 resolution,
                 codecs: Some(variant_codecs.join(",")),
+                supplemental_codecs,
                 uri,
                 audio_group: non_empty(&settings.audio_group),
                 subtitles_group: non_empty(&settings.subtitles_group),

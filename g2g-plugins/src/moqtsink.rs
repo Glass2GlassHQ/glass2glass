@@ -2049,6 +2049,7 @@ fn selection_params(entries: &[u8]) -> String {
             codecs,
             width,
             height,
+            ..
         }) => format!(
             ",\"selectionParams\":{{\"codec\":\"{codecs}\",\"width\":{width},\"height\":{height}}}"
         ),

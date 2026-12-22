@@ -13,7 +13,7 @@ use g2g_core::{
 
 use crate::annexb::{h265_nal_type, split_annexb};
 use crate::fmp4mux::VideoGeometry;
-use crate::mp4box::mp4_box;
+use crate::mp4box::{find_entry_child, mp4_box};
 
 // Dolby Vision puts its RPU and enhancement layer in NAL types H.265 leaves unspecified
 const RPU_NAL_TYPE: u8 = 62;
@@ -25,6 +25,7 @@ const AV1_RPU_T35_PREFIX: [u8; 7] = [0xB5, 0x00, 0x3B, 0x00, 0x00, 0x08, 0x00];
 // the dvcC / dvvC / dvwC payload is four bytes of fields and twenty reserved
 const RECORD_LEN: usize = 24;
 const RECORD_VERSION_MAJOR: u8 = 1;
+const CONFIG_BOXES: [&[u8; 4]; 3] = [b"dvcC", b"dvvC", b"dvwC"];
 
 const HDR10_COMPATIBLE: u8 = 1;
 const SDR_COMPATIBLE: u8 = 2;
@@ -54,12 +55,33 @@ impl DolbyVisionConfig {
         record
     }
 
+    fn from_record(record: &[u8]) -> Option<Self> {
+        let fields = crate::bereader::be_u16(record, 2)?;
+        Some(Self {
+            profile: (fields >> 9) as u8,
+            level: ((fields >> 3) & 0x3F) as u8,
+            rpu_present: fields & 0b100 != 0,
+            enhancement_layer_present: fields & 0b10 != 0,
+            base_layer_present: fields & 1 != 0,
+            compatibility_id: record.get(4)? >> 4,
+        })
+    }
+
+    // the record of a visual sample entry's child boxes, `None` when it has none
+    pub(crate) fn from_sample_entry_children(children: &[u8]) -> Option<Self> {
+        CONFIG_BOXES
+            .iter()
+            .find_map(|kind| find_entry_child(children, kind))
+            .and_then(Self::from_record)
+    }
+
     // Dolby's ISO-BMFF spec names the box by profile range
     pub(crate) fn config_box(&self) -> Vec<u8> {
+        let [up_to_profile_7, up_to_profile_10, above] = CONFIG_BOXES;
         let fourcc = match self.profile {
-            0..=7 => b"dvcC",
-            8..=10 => b"dvvC",
-            _ => b"dvwC",
+            0..=7 => up_to_profile_7,
+            8..=10 => up_to_profile_10,
+            _ => above,
         };
         mp4_box(fourcc, &self.record())
     }
@@ -71,10 +93,48 @@ impl DolbyVisionConfig {
             _ => base,
         }
     }
+
+    // `sample_entry` is the Dolby Vision fourcc, `dvh1.08.06` style
+    pub(crate) fn codec_string(&self, sample_entry: &[u8; 4]) -> String {
+        alloc::format!(
+            "{}.{:02}.{:02}",
+            sample_entry.escape_ascii(),
+            self.profile,
+            self.level
+        )
+    }
+
+    // what a Dolby Vision player decodes a backward-compatible `base` entry as, the HLS and DASH supplemental codec
+    pub(crate) fn supplemental_codec(&self, base: &[u8; 4]) -> Option<SupplementalCodec> {
+        let brand = match self.compatibility_id {
+            HDR10_COMPATIBLE => "db1p",
+            SDR_COMPATIBLE => "db2g",
+            HLG_COMPATIBLE => "db4h",
+            _ => return None,
+        };
+        Some(SupplementalCodec {
+            codec: self.codec_string(dolby_vision_sample_entry(base)?),
+            brand,
+        })
+    }
+}
+
+// a codec a player may decode in place of the stream's own, and the brand naming what its base layer stays compatible with
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SupplementalCodec {
+    pub(crate) codec: String,
+    pub(crate) brand: &'static str,
+}
+
+impl SupplementalCodec {
+    // HLS SUPPLEMENTAL-CODECS joins the two, `dvh1.08.06/db1p`
+    pub(crate) fn hls_attribute(&self) -> String {
+        alloc::format!("{}/{}", self.codec, self.brand)
+    }
 }
 
 // the Dolby Vision fourcc that stands for a base layer's sample entry
-pub(crate) fn dolby_vision_sample_entry(base: &[u8; 4]) -> Option<&'static [u8; 4]> {
+fn dolby_vision_sample_entry(base: &[u8; 4]) -> Option<&'static [u8; 4]> {
     match base {
         b"hvc1" => Some(b"dvh1"),
         b"hev1" => Some(b"dvhe"),
@@ -318,6 +378,7 @@ mod tests {
             compatibility_id: 1,
         };
         assert_eq!(config.record(), gpac);
+        assert_eq!(DolbyVisionConfig::from_record(&gpac), Some(config));
     }
 
     #[test]
