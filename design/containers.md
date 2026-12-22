@@ -2900,7 +2900,7 @@ A Representation addresses its segments by a `SegmentSource`, one of three:
   `$Number$` or `$Time$`
 - a `SegmentList`, an explicit ordered list of `<SegmentURL>`, each a `@media`
   URL or a `mediaRange` byte range of the `BaseURL` resource, with an
-  `<Initialization>`
+  `<Initialization>`, timed by `@duration` or a `SegmentTimeline`
 - a `SegmentBase`, one resource whose fragment byte ranges live in a `sidx`
   Segment Index box at `indexRange`, fetched and parsed at run time via
   `parse_sidx` and `Sidx::subsegments`, the index bytes never pushed downstream
@@ -2908,7 +2908,7 @@ A Representation addresses its segments by a `SegmentSource`, one of three:
 All three resolve to one `ResolvedSegment { url, byte_range, time }` list, so a
 range-carrying entry fetches just its sub-range with an HTTP `Range` request, the
 DASH analog of HLS `#EXT-X-BYTERANGE`, letting a single-file CMAF DASH stream
-play. A `SegmentTemplate`'s `@presentationTimeOffset` is the media instant that
+play. The `@presentationTimeOffset` of a `SegmentTemplate` or `SegmentList` is the media instant that
 lines up with the start of the Period, so `$Time$` URLs keep the media value
 while every `ResolvedSegment.time`, and with it seek matching and the
 Period-boundary `Segment`, is period-relative presentation time.

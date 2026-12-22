@@ -170,8 +170,8 @@ pub struct Sidx {
 
 /// `SegmentList`: an explicit ordered list of media segments, each a URL and/or
 /// a `mediaRange` byte range of the `BaseURL` resource, plus an `Initialization`.
-/// `@duration` / `@timescale` give per-segment timing (a nested `SegmentTimeline`
-/// is a follow-up).
+/// `@duration` / `@timescale` give per-segment timing, or a nested
+/// `SegmentTimeline` for segments of different lengths.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SegmentList {
     /// `<Initialization sourceURL>`, empty when the init is a byte range of the
@@ -181,7 +181,11 @@ pub struct SegmentList {
     pub init_present: bool,
     pub duration: u64,
     pub timescale: u32,
+    // the media-timeline instant at the Period start, in `timescale` units
+    pub presentation_time_offset: u64,
     pub availability_time_offset: Option<f64>,
+    // empty for the `@duration` profile
+    pub timeline: Vec<TimelineEntry>,
     pub segments: Vec<SegmentUrl>,
 }
 
@@ -454,6 +458,55 @@ pub enum MpdError {
     Invalid,
 }
 
+// a negative `@r` repeats up to the next entry's `@t`, else to the Period end, else without end
+fn timeline_runs(
+    timeline: &[TimelineEntry],
+    start_number: u64,
+    timescale: u32,
+    presentation_time_offset: u64,
+    period_secs: Option<f64>,
+) -> Vec<SegmentRun> {
+    let period_end_time = period_secs.map(|secs| {
+        presentation_time_offset.saturating_add((secs * f64::from(timescale.max(1))) as u64)
+    });
+    let mut runs = Vec::new();
+    let mut number = start_number;
+    let mut time = 0u64;
+    for (position, entry) in timeline.iter().enumerate() {
+        if let Some(t) = entry.t {
+            time = t;
+        }
+        let count = match entry.r {
+            TimelineRepeat::Times(repeats) => Some(repeats.saturating_add(1)),
+            TimelineRepeat::UntilNextEntryOrPeriodEnd if entry.d == 0 => Some(1),
+            TimelineRepeat::UntilNextEntryOrPeriodEnd => {
+                let end_time = match timeline.get(position + 1) {
+                    Some(next) => next.t,
+                    None => period_end_time,
+                };
+                end_time.map(|end| end.saturating_sub(time).div_ceil(entry.d))
+            }
+        };
+        let run = SegmentRun {
+            first_number: number,
+            start_time: time,
+            duration: entry.d,
+            count,
+        };
+        let Some(count) = count else {
+            // nothing after an open-ended repeat has a start time
+            runs.push(run);
+            break;
+        };
+        if count > 0 {
+            runs.push(run);
+        }
+        number = number.saturating_add(count);
+        time = time.saturating_add(count.saturating_mul(entry.d));
+    }
+    runs
+}
+
 impl SegmentTemplate {
     /// Number of segments for a VOD presentation of `total_secs`.
     pub fn segment_count(&self, total_secs: f64) -> u64 {
@@ -550,48 +603,14 @@ impl SegmentTemplate {
         })
     }
 
-    // a negative `@r` repeats up to the next entry's `@t`, else to the Period end, else without end
     fn timeline_runs(&self, period_secs: Option<f64>) -> Vec<SegmentRun> {
-        let period_end_time = period_secs.map(|secs| {
-            self.presentation_time_offset
-                .saturating_add((secs * f64::from(self.timescale.max(1))) as u64)
-        });
-        let mut runs = Vec::new();
-        let mut number = self.start_number;
-        let mut time = 0u64;
-        for (position, entry) in self.timeline.iter().enumerate() {
-            if let Some(t) = entry.t {
-                time = t;
-            }
-            let count = match entry.r {
-                TimelineRepeat::Times(repeats) => Some(repeats.saturating_add(1)),
-                TimelineRepeat::UntilNextEntryOrPeriodEnd if entry.d == 0 => Some(1),
-                TimelineRepeat::UntilNextEntryOrPeriodEnd => {
-                    let end_time = match self.timeline.get(position + 1) {
-                        Some(next) => next.t,
-                        None => period_end_time,
-                    };
-                    end_time.map(|end| end.saturating_sub(time).div_ceil(entry.d))
-                }
-            };
-            let run = SegmentRun {
-                first_number: number,
-                start_time: time,
-                duration: entry.d,
-                count,
-            };
-            let Some(count) = count else {
-                // nothing after an open-ended repeat has a start time
-                runs.push(run);
-                break;
-            };
-            if count > 0 {
-                runs.push(run);
-            }
-            number = number.saturating_add(count);
-            time = time.saturating_add(count.saturating_mul(entry.d));
-        }
-        runs
+        timeline_runs(
+            &self.timeline,
+            self.start_number,
+            self.timescale,
+            self.presentation_time_offset,
+            period_secs,
+        )
     }
 
     fn live_runs(&self, period_secs: Option<f64>) -> Vec<SegmentRun> {
@@ -656,12 +675,36 @@ impl SegmentTemplate {
 }
 
 impl SegmentList {
-    fn live_run(&self) -> Option<SegmentRun> {
-        (self.duration != 0 && !self.segments.is_empty()).then_some(SegmentRun {
-            first_number: 0,
-            start_time: 0,
-            duration: self.duration,
-            count: Some(self.segments.len() as u64),
+    // numbered from 0, the index into `segments`, and empty for a list that states no segment duration
+    fn runs(&self, period_secs: Option<f64>) -> Vec<SegmentRun> {
+        if !self.timeline.is_empty() {
+            return timeline_runs(
+                &self.timeline,
+                0,
+                self.timescale,
+                self.presentation_time_offset,
+                period_secs,
+            );
+        }
+        (self.duration != 0 && !self.segments.is_empty())
+            .then_some(SegmentRun {
+                first_number: 0,
+                start_time: self.presentation_time_offset,
+                duration: self.duration,
+                count: Some(self.segments.len() as u64),
+            })
+            .into_iter()
+            .collect()
+    }
+
+    // `None` for a timeline entry past the last `SegmentURL`
+    fn resolve(&self, segment: SegmentRef) -> Option<ResolvedSegment> {
+        let entry = self.segments.get(usize::try_from(segment.number).ok()?)?;
+        Some(ResolvedSegment {
+            url: entry.media.clone(),
+            byte_range: entry.media_range,
+            time: segment.time.saturating_sub(self.presentation_time_offset),
+            duration: segment.duration,
         })
     }
 
@@ -671,7 +714,7 @@ impl SegmentList {
             now_unix,
             self.availability_time_offset,
             self.timescale,
-            0,
+            self.presentation_time_offset,
         )
     }
 }
@@ -732,7 +775,7 @@ impl Representation {
     /// The ordered segments resolved for the source loop without I/O. Template
     /// synthesizes URLs by `$Number$` / `$Time$` (media time) while the resolved
     /// `time` is period-relative presentation time; List returns its explicit
-    /// URLs / ranges with cumulative `@duration` start times. `SegmentBase`
+    /// URLs / ranges timed by `@duration` or its `SegmentTimeline`. `SegmentBase`
     /// returns empty here: its subsegments need the fetched `sidx` (see
     /// [`segment_base`] and [`Sidx::subsegments`]).
     ///
@@ -750,21 +793,22 @@ impl Representation {
                 })
                 .collect(),
             SegmentSource::List(l) => {
-                let mut out = Vec::new();
-                // A SegmentList carries no media-timeline values (the entries are
-                // URLs / byte ranges), so its synthesized times are already
-                // period-relative and no offset applies.
-                let mut time = 0u64;
-                for su in &l.segments {
-                    out.push(ResolvedSegment {
-                        url: su.media.clone(),
-                        byte_range: su.media_range,
-                        time,
+                let runs = l.runs((total_secs > 0.0).then_some(total_secs));
+                // a single segment needs no stated duration
+                if runs.is_empty() {
+                    let untimed = SegmentRef {
+                        number: 0,
+                        time: l.presentation_time_offset,
                         duration: l.duration,
-                    });
-                    time = time.saturating_add(l.duration);
+                    };
+                    return l.resolve(untimed).into_iter().collect();
                 }
-                out
+                runs.iter()
+                    .flat_map(|run| {
+                        (0..run.count.unwrap_or(1)).map(move |index| run.segment(index))
+                    })
+                    .map_while(|segment| l.resolve(segment))
+                    .collect()
             }
             SegmentSource::Base(_) => Vec::new(),
         }
@@ -794,21 +838,15 @@ impl Representation {
                     .collect(),
             ),
             SegmentSource::List(l) => {
-                let run = l.live_run()?;
+                let runs = l.runs(period_secs);
+                if runs.is_empty() {
+                    return None;
+                }
                 Some(
                     l.live_availability(edge, now_unix)
-                        .segments(&[run])
+                        .segments(&runs)
                         .into_iter()
-                        .map(|s| {
-                            // the run numbers the list entries from 0
-                            let entry = &l.segments[s.number as usize];
-                            ResolvedSegment {
-                                url: entry.media.clone(),
-                                byte_range: entry.media_range,
-                                time: s.time,
-                                duration: s.duration,
-                            }
-                        })
+                        .filter_map(|segment| l.resolve(segment))
                         .collect(),
                 )
             }
@@ -824,10 +862,12 @@ impl Representation {
     ) -> bool {
         match &self.source {
             SegmentSource::Template(t) => t.live_offers_period_end(edge, now_unix, period_secs),
-            SegmentSource::List(l) => l.live_run().is_none_or(|run| {
-                l.live_availability(edge, now_unix)
-                    .lists_final_segment(&[run])
-            }),
+            SegmentSource::List(l) => {
+                let runs = l.runs(period_secs);
+                runs.is_empty()
+                    || l.live_availability(edge, now_unix)
+                        .lists_final_segment(&runs)
+            }
             // an index names every segment it has
             SegmentSource::Base(_) => true,
         }
@@ -1050,10 +1090,11 @@ pub fn parse(xml: &str) -> Result<Mpd, MpdError> {
 // ISO/IEC 23009-1 profile for SegmentTemplate addressing
 const ISOFF_LIVE_PROFILE: &str = "urn:mpeg:dash:profile:isoff-live:2011";
 const ISOFF_ON_DEMAND_PROFILE: &str = "urn:mpeg:dash:profile:isoff-on-demand:2011";
+const FULL_PROFILE: &str = "urn:mpeg:dash:profile:full:2011";
 // MPEG-TS segments that each start with a PAT and PMT
 const MP2T_SIMPLE_PROFILE: &str = "urn:mpeg:dash:profile:mp2t-simple:2011";
 
-// isoff-live addresses media by SegmentTemplate, isoff-on-demand by one sidx-indexed file per Representation
+// isoff-live addresses media by SegmentTemplate, isoff-on-demand by one sidx-indexed file per Representation, and neither takes a SegmentList
 fn profile(mpd: &Mpd) -> Result<String, MpdError> {
     let representations = || {
         mpd.periods
@@ -1078,6 +1119,9 @@ fn profile(mpd: &Mpd) -> Result<String, MpdError> {
     if sources().all(|source| matches!(source, SegmentSource::Base(_))) {
         return Ok(String::from(ISOFF_ON_DEMAND_PROFILE));
     }
+    if sources().any(|source| matches!(source, SegmentSource::List(_))) {
+        return Ok(String::from(FULL_PROFILE));
+    }
     Err(MpdError::Invalid)
 }
 
@@ -1085,7 +1129,7 @@ fn iso_duration(secs: f64) -> String {
     alloc::format!("PT{secs:.3}S")
 }
 
-// MpdError::Invalid for a SegmentList, which nothing writes, or for templates and SegmentBase mixed in one MPD
+// MpdError::Invalid for templates and SegmentBase mixed in one MPD
 pub fn write_mpd(mpd: &Mpd) -> Result<String, MpdError> {
     use core::fmt::Write;
     let mut out = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
@@ -1284,7 +1328,7 @@ fn write_adaptation_set(out: &mut String, set: &AdaptationSet) -> Result<(), Mpd
         match &representation.source {
             SegmentSource::Template(template) => write_segment_template(out, template),
             SegmentSource::Base(base) => write_segment_base(out, base),
-            SegmentSource::List(_) => return Err(MpdError::Invalid),
+            SegmentSource::List(list) => write_segment_list(out, list),
         }
         out.push_str("      </Representation>\n");
     }
@@ -1364,26 +1408,45 @@ fn write_segment_template(out: &mut String, template: &SegmentTemplate) {
     if template.duration != 0 {
         let _ = write!(out, " duration=\"{}\"", template.duration);
     }
-    if template.presentation_time_offset != 0 {
+    write_time_offsets(
+        out,
+        template.presentation_time_offset,
+        template.availability_time_offset,
+    );
+    if template.timeline.is_empty() {
+        out.push_str("/>\n");
+        return;
+    }
+    out.push_str(">\n");
+    write_segment_timeline(out, &template.timeline);
+    out.push_str("        </SegmentTemplate>\n");
+}
+
+fn write_time_offsets(
+    out: &mut String,
+    presentation_time_offset: u64,
+    availability_time_offset: Option<f64>,
+) {
+    use core::fmt::Write;
+    if presentation_time_offset != 0 {
         let _ = write!(
             out,
-            " presentationTimeOffset=\"{}\"",
-            template.presentation_time_offset
+            " presentationTimeOffset=\"{presentation_time_offset}\""
         );
     }
-    if let Some(offset) = template.availability_time_offset {
+    if let Some(offset) = availability_time_offset {
         if offset.is_infinite() {
             out.push_str(" availabilityTimeOffset=\"INF\"");
         } else {
             let _ = write!(out, " availabilityTimeOffset=\"{offset}\"");
         }
     }
-    if template.timeline.is_empty() {
-        out.push_str("/>\n");
-        return;
-    }
-    out.push_str(">\n          <SegmentTimeline>\n");
-    for entry in &template.timeline {
+}
+
+fn write_segment_timeline(out: &mut String, timeline: &[TimelineEntry]) {
+    use core::fmt::Write;
+    out.push_str("          <SegmentTimeline>\n");
+    for entry in timeline {
         out.push_str("            <S");
         if let Some(t) = entry.t {
             let _ = write!(out, " t=\"{t}\"");
@@ -1398,7 +1461,56 @@ fn write_segment_template(out: &mut String, template: &SegmentTemplate) {
         }
         out.push_str("/>\n");
     }
-    out.push_str("          </SegmentTimeline>\n        </SegmentTemplate>\n");
+    out.push_str("          </SegmentTimeline>\n");
+}
+
+fn write_segment_list(out: &mut String, list: &SegmentList) {
+    use core::fmt::Write;
+    let _ = write!(out, "        <SegmentList timescale=\"{}\"", list.timescale);
+    if list.duration != 0 {
+        let _ = write!(out, " duration=\"{}\"", list.duration);
+    }
+    write_time_offsets(
+        out,
+        list.presentation_time_offset,
+        list.availability_time_offset,
+    );
+    out.push_str(">\n");
+    if list.init_present {
+        out.push_str("          <Initialization");
+        write_url_and_range(
+            out,
+            ("sourceURL", &list.init_url),
+            ("range", list.init_range),
+        );
+    }
+    if !list.timeline.is_empty() {
+        write_segment_timeline(out, &list.timeline);
+    }
+    for segment in &list.segments {
+        out.push_str("          <SegmentURL");
+        write_url_and_range(
+            out,
+            ("media", &segment.media),
+            ("mediaRange", segment.media_range),
+        );
+    }
+    out.push_str("        </SegmentList>\n");
+}
+
+fn write_url_and_range(
+    out: &mut String,
+    (url_attribute, url): (&str, &str),
+    (range_attribute, range): (&str, Option<ByteRange>),
+) {
+    use core::fmt::Write;
+    if !url.is_empty() {
+        let _ = write!(out, " {url_attribute}=\"{}\"", xml_escape(url));
+    }
+    if let Some(range) = range {
+        let _ = write!(out, " {range_attribute}=\"{}\"", dash_range(range));
+    }
+    out.push_str("/>\n");
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1650,8 +1762,13 @@ fn parse_segment_list(sl: Node) -> Option<SegmentList> {
         .attribute("duration")
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
-    // ISO/IEC 23009-1 5.3.9.2.1: more than one segment needs @duration to place them
-    if duration == 0 && segments.len() > 1 {
+    let timeline = sl
+        .children()
+        .find(|c| c.is_element() && c.has_tag_name("SegmentTimeline"))
+        .map(parse_timeline)
+        .unwrap_or_default();
+    // ISO/IEC 23009-1 5.3.9.2.1: more than one segment needs @duration or a SegmentTimeline to place them
+    if duration == 0 && timeline.is_empty() && segments.len() > 1 {
         return None;
     }
     Some(SegmentList {
@@ -1668,9 +1785,14 @@ fn parse_segment_list(sl: Node) -> Option<SegmentList> {
             .attribute("timescale")
             .and_then(|s| s.parse().ok())
             .unwrap_or(1),
+        presentation_time_offset: sl
+            .attribute("presentationTimeOffset")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0),
         availability_time_offset: sl
             .attribute("availabilityTimeOffset")
             .and_then(parse_availability_time_offset),
+        timeline,
         segments,
     })
 }
