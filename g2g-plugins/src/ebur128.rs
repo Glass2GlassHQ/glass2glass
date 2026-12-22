@@ -153,7 +153,7 @@ fn rate_carries_the_shelf(sample_rate: u32) -> bool {
 }
 
 /// `10 log10(power)`, the dB the loudness formula is written in.
-fn power_decibels(power: f64) -> f64 {
+pub(crate) fn power_decibels(power: f64) -> f64 {
     10.0 * mathf::log2(power) / core::f64::consts::LOG2_10
 }
 

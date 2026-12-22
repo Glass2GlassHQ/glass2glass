@@ -52,7 +52,6 @@ impl TagsProperty {
         Ok(())
     }
 
-    #[cfg(feature = "std")]
     pub(crate) fn set_list(&mut self, tags: TagList) {
         self.tags = tags;
         self.text.clear();

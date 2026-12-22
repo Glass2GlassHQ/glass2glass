@@ -5332,3 +5332,35 @@ fn mp4mux_encryption_properties() {
         assert_eq!(e.get_property(name), Some(value), "{name}");
     }
 }
+
+#[test]
+fn rgvolume_and_rglimiter_properties() {
+    use g2g_plugins::{rglimiter::RgLimiter, rgvolume::RgVolume};
+    let mut e = RgVolume::new();
+    for (name, value) in [
+        ("album-mode", PropValue::Bool(false)),
+        ("pre-amp", PropValue::Double(3.0)),
+        ("fallback-gain", PropValue::Double(-6.0)),
+        ("headroom", PropValue::Double(1.0)),
+    ] {
+        let default = declared_default(e.properties(), name);
+        assert_eq!(e.get_property(name), Some(default), "{name}");
+        e.set_property(name, value.clone()).unwrap();
+        assert_eq!(e.get_property(name), Some(value), "{name}");
+    }
+    assert_eq!(e.get_property("target-gain"), Some(PropValue::Double(-3.0)));
+    let tags = PropValue::Str("replaygain-track-gain=-8".into());
+    e.set_property("tags", tags.clone()).unwrap();
+    assert_eq!(e.get_property("tags"), Some(tags));
+    assert_eq!(e.get_property("result-gain"), Some(PropValue::Double(-5.0)));
+    assert!(e.set_property("headroom", PropValue::Double(-1.0)).is_err());
+    assert!(e
+        .set_property("result-gain", PropValue::Double(0.0))
+        .is_err());
+
+    let mut e = RgLimiter::new();
+    let default = declared_default(e.properties(), "enabled");
+    assert_eq!(e.get_property("enabled"), Some(default));
+    e.set_property("enabled", PropValue::Bool(false)).unwrap();
+    assert_eq!(e.get_property("enabled"), Some(PropValue::Bool(false)));
+}

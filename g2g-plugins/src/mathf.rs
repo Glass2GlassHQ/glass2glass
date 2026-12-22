@@ -224,6 +224,12 @@ pub(crate) fn cosh(x: f64) -> f64 {
     0.5 * (exp(x) + exp(-x))
 }
 
+pub(crate) fn tanh(x: f64) -> f64 {
+    // the ratio with exp(-2|x|) stays finite where sinh and cosh overflow
+    let decayed = exp(-2.0 * x.abs());
+    ((1.0 - decayed) / (1.0 + decayed)).copysign(x)
+}
+
 /// asinh(x) = ln(x + sqrt(x^2 + 1)), evaluated on |x| so a negative argument
 /// does not cancel the two terms against each other.
 pub(crate) fn asinh(x: f64) -> f64 {

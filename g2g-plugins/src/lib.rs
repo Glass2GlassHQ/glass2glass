@@ -336,6 +336,9 @@ mod rechunk;
 // Byte-stream re-chunker: random buffer sizes, for shaking out parsers that
 // depend on where their input is cut.
 pub mod removesilence;
+mod replaygain;
+pub mod rglimiter;
+pub mod rgvolume;
 pub mod rndbuffersize;
 pub mod spectrum;
 pub mod speed;

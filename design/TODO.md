@@ -453,9 +453,12 @@ unless it says otherwise.
   `dvdlpcmdec`, `dsdconvert`, `sirendec` / `isacdec`.
 - **Audio parsers:** `dcaparse`, `sbcparse`, `wavpackparse`,
   `vorbisparse`, `theoraparse`, `icydemux` (SHOUTcast metadata in `httpsrc`).
-- **Audio filters:** `audiointerleave`, `audiolatency`, `rganalysis` /
-  `rgvolume` / `rglimiter`, `bs2b`, `freeverb`, `pitch` / `bpmdetect`,
+- **Audio filters:** `audiointerleave`, `audiolatency`, `rganalysis`,
+  `bs2b`, `freeverb`, `pitch` / `bpmdetect`,
   `spanplc`, `accurip`, `chromaprint`.
+- **ReplayGain:** `rgvolume` takes the gain from the tags a demuxer or parser
+  read, with no `tags` property set by hand. Tags reach the application on the
+  bus and no element downstream.
 - **Audio visualisers:** `wavescope`, `spacescope`, `spectrascope`, `synaescope`,
   `goom` / `goom2k1`.
 - **Video parsers:** `h263parse`, `diracparse`, `jifmux`, `h264timestamper` / `h265timestamper`, `codec2json`
