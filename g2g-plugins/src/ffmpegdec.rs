@@ -2192,9 +2192,11 @@ impl AsyncElement for FfmpegVideoDec {
 /// negotiation failure; the runtime mid-stream check refuses
 /// `CapsMismatch` before it ever reaches here.
 /// The compressed codecs this element can open via libavcodec.
-const SUPPORTED_CODECS: [VideoCodec; 24] = [
+const SUPPORTED_CODECS: [VideoCodec; 25] = [
     VideoCodec::H264,
     VideoCodec::H265,
+    // libavcodec decodes VVC natively since FFmpeg 7.0
+    VideoCodec::H266,
     VideoCodec::Vp8,
     VideoCodec::Vp9,
     VideoCodec::Av1,
@@ -2421,12 +2423,15 @@ fn decodes(codec: VideoCodec) -> bool {
 const THEORA_HEADERS: usize = 3;
 
 /// Build libavcodec `extradata` from an access unit's Annex-B parameter sets
-/// (H.264 SPS+PPS, H.265 VPS+SPS+PPS), each prefixed with a 4-byte start code so
+/// (H.264 SPS+PPS, H.265 VPS+SPS+PPS, H.266 SPS+PPS), each prefixed with a 4-byte start code so
 /// libavcodec parses them at open. `None` for codecs with no in-band parameter
 /// sets (VP8/VP9/AV1) or a unit missing a complete set: the decoder then opens
 /// without extradata (the prior behavior).
 fn annexb_extradata(codec: VideoCodec, au: &[u8]) -> Option<Vec<u8>> {
-    if !matches!(codec, VideoCodec::H264 | VideoCodec::H265) {
+    if !matches!(
+        codec,
+        VideoCodec::H264 | VideoCodec::H265 | VideoCodec::H266
+    ) {
         return None;
     }
     let nalus = crate::annexb::split_annexb(au);
@@ -2488,6 +2493,7 @@ fn codec_id(codec: VideoCodec) -> Id {
     match codec {
         VideoCodec::H264 => Id::H264,
         VideoCodec::H265 => Id::HEVC,
+        VideoCodec::H266 => Id::VVC,
         VideoCodec::Vp8 => Id::VP8,
         VideoCodec::Vp9 => Id::VP9,
         VideoCodec::Av1 => Id::AV1,

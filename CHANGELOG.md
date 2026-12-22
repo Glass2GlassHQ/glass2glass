@@ -6,6 +6,10 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M2819: `ffmpegdec` decodes VVC through libavcodec's native decoder.
+- M2818: `mpegtsmux` and `tsdemux` carry VVC as stream type 0x33, and `matroskamux` and `matroskademux` as `V_MPEGI/ISO/VVC`.
+- M2817: `mp4mux` writes VVC as `vvc1`/`vvcC`, and the MP4 demuxers read `vvc1` and `vvi1`.
+- M2816: `h266parse` frames H.266/VVC streams and refines caps from the SPS.
 - M2815: `hlsmultivariantsink` writes Dolby Vision `SUPPLEMENTAL-CODECS` and `dashsink` the SCTE 214 supplemental codec, with `dvh1` and `dav1` codecs for streams without a compatible base layer.
 - M2814: `mp4mux` writes Dolby Vision `dvcC`/`dvvC` and `dvh1`/`dav1` entries for profiles 5, 8.x and 10, with a `dolby-vision-profile` property, and the MP4 demuxers read them.
 - M2828: `hlssink i-frame-playlist-location=` writes an `EXT-X-I-FRAMES-ONLY` playlist of keyframe byte ranges, and `hlsmultivariantsink` lists it as `EXT-X-I-FRAME-STREAM-INF`.

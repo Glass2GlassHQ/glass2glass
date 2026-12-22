@@ -12,7 +12,7 @@
 ))]
 
 mod framemd5_common;
-use framemd5_common::{decoded_i420_md5s, ffmpeg_frame_md5s};
+use framemd5_common::{decoded_md5s, ffmpeg_frame_md5s};
 
 const VP6F: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -23,7 +23,7 @@ const VP6F: &str = concat!(
 async fn vp6_flv_decodes_like_ffmpeg() {
     let expected = ffmpeg_frame_md5s(VP6F);
     assert_eq!(
-        decoded_i420_md5s(VP6F, expected.frame_size).await,
+        decoded_md5s(VP6F, "I420", expected.frame_size).await,
         expected.md5s
     );
 }

@@ -12,7 +12,7 @@
 ))]
 
 mod framemd5_common;
-use framemd5_common::{decoded_i420_md5s, ffmpeg_frame_md5s};
+use framemd5_common::{decoded_md5s, ffmpeg_frame_md5s};
 
 const FIXTURE: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -23,7 +23,7 @@ const FIXTURE: &str = concat!(
 async fn field_coded_mpeg2_in_ts_decodes_like_ffmpeg() {
     let expected = ffmpeg_frame_md5s(FIXTURE);
     assert_eq!(
-        decoded_i420_md5s(FIXTURE, expected.frame_size).await,
+        decoded_md5s(FIXTURE, "I420", expected.frame_size).await,
         expected.md5s
     );
 }

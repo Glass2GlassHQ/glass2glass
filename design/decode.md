@@ -302,7 +302,9 @@ The Linux hardware-decode ranking is `VulkanVideoDec` first, vendor-neutral and
 picked by the domain-aware search for GPU-domain consumers, with `Vaapi` as the
 hardware route into system memory.
 
-The other codecs libavcodec decodes open the same way. A ProRes decoder gets
+The other codecs libavcodec decodes open the same way. H.266 opens
+libavcodec's native `vvc` decoder (FFmpeg 7.0 and later) with the SPS and PPS
+as extradata. A ProRes decoder gets
 the profile fourcc as its `codec_tag`, which picks its sample depth. Theora's identification,
 comment and setup packets arrive in band ahead of its frames, from `oggdemux`
 or `matroskademux`. The decoder holds them, opens libavcodec's `theora` decoder

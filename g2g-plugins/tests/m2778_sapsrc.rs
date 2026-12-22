@@ -16,7 +16,7 @@ use std::time::Duration;
 #[path = "common/ffmpeg_tool.rs"]
 mod ffmpeg_tool;
 mod framemd5_common;
-use framemd5_common::{decoded_i420_md5s, ffmpeg_frame_md5s, pipeline_i420_md5s};
+use framemd5_common::{decoded_md5s, ffmpeg_frame_md5s, pipeline_md5s};
 
 const WIDTH: usize = 64;
 const HEIGHT: usize = 48;
@@ -128,7 +128,7 @@ async fn sapsrc_receives_the_session_ffmpeg_announces() {
         spawn_sap_announcer(media_port, &reference)
     };
     let (received, mut ffmpeg) = tokio::time::timeout(DEADLINE, async {
-        tokio::join!(pipeline_i420_md5s(&receive, I420_FRAME_SIZE), announce)
+        tokio::join!(pipeline_md5s(&receive, "I420", I420_FRAME_SIZE), announce)
     })
     .await
     .expect("the session ends with ffmpeg's deletion");
@@ -138,7 +138,7 @@ async fn sapsrc_receives_the_session_ffmpeg_announces() {
     let reference_path = reference.to_str().unwrap();
     let sent = ffmpeg_frame_md5s(reference_path);
     // g2g decodes the reference as ffmpeg does, so a received frame that matches none is a transport fault
-    let reference_decoded = decoded_i420_md5s(reference_path, sent.frame_size).await;
+    let reference_decoded = decoded_md5s(reference_path, "I420", sent.frame_size).await;
     let audio_bytes = std::fs::metadata(&audio).expect("received audio").len();
     std::fs::remove_dir_all(&scratch).ok();
 

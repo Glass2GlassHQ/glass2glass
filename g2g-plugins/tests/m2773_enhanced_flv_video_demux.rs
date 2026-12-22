@@ -9,7 +9,7 @@
 ))]
 
 mod framemd5_common;
-use framemd5_common::{decoded_i420_md5s, ffmpeg_frame_md5s, pipeline_i420_md5s};
+use framemd5_common::{decoded_md5s, ffmpeg_frame_md5s, pipeline_md5s};
 
 fn fixture(name: &str) -> String {
     format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"))
@@ -25,7 +25,7 @@ async fn enhanced_flv_video_decodes_like_ffmpeg() {
         let fixture = fixture(name);
         let expected = ffmpeg_frame_md5s(&fixture);
         assert_eq!(
-            decoded_i420_md5s(&fixture, expected.frame_size).await,
+            decoded_md5s(&fixture, "I420", expected.frame_size).await,
             expected.md5s,
             "{name}"
         );
@@ -40,7 +40,7 @@ async fn each_multitrack_video_track_decodes_like_ffmpeg() {
         let decode =
             format!("filesrc location={fixture} ! flvdemux name=d d.video_{track} ! {decoder}");
         assert_eq!(
-            pipeline_i420_md5s(&decode, expected.frame_size).await,
+            pipeline_md5s(&decode, "I420", expected.frame_size).await,
             expected.md5s,
             "track {track}"
         );
