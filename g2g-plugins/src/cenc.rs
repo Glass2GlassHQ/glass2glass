@@ -1246,6 +1246,9 @@ pub(crate) struct CencEncryptor {
     // 0 encrypts the whole stream under keys[0]
     pub(crate) crypto_period_ms: u64,
     pub(crate) system_pssh: Vec<SystemPssh>,
+    // the DRM pssh boxes a key server returned with each key, by key index
+    #[cfg(feature = "speke")]
+    pub(crate) key_server_pssh: Vec<Vec<u8>>,
 }
 
 #[cfg(feature = "mp4-cenc")]
@@ -1319,6 +1322,10 @@ impl CencEncryptor {
             .filter(|system| !self.rotates_keys() || system.kids.contains(&kid));
         for system in for_key {
             boxes.extend_from_slice(&system.bytes);
+        }
+        #[cfg(feature = "speke")]
+        if let Some(fetched) = self.key_server_pssh.get(key_index) {
+            boxes.extend_from_slice(fetched);
         }
         boxes
     }
@@ -1461,12 +1468,16 @@ mod tests {
                 keys: Vec::from([KeyWithId { kid: KID, key: KEY }]),
                 crypto_period_ms: 0,
                 system_pssh: Vec::new(),
+                #[cfg(feature = "speke")]
+                key_server_pssh: Vec::new(),
             },
             CencEncryptor {
                 scheme: cbcs(),
                 keys: Vec::from([KeyWithId { kid: KID, key: KEY }]),
                 crypto_period_ms: 0,
                 system_pssh: Vec::new(),
+                #[cfg(feature = "speke")]
+                key_server_pssh: Vec::new(),
             },
         ];
         for encryptor in &encryptors {

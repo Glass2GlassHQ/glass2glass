@@ -95,6 +95,8 @@ use crate::opusparse::{
 };
 use crate::rtcp;
 use crate::subparse::ttml_document;
+#[cfg(feature = "speke")]
+use crate::speke::{KeyFetcher, KeyServerSettings};
 use crate::tagproperty::TagsProperty;
 use crate::uncv::{self, UncvSampleEntry};
 
@@ -298,6 +300,8 @@ pub struct Mp4MuxN {
     encryptor: Option<CencEncryptor>,
     #[cfg(feature = "mp4-cenc")]
     protected_tracks: Vec<Option<ProtectedTrack>>,
+    #[cfg(feature = "speke")]
+    key_fetcher: Option<KeyFetcher>,
 }
 
 #[cfg(feature = "mp4-cenc")]
@@ -310,6 +314,8 @@ struct EncryptionSettings {
     system_pssh: Vec<SystemPssh>,
     rotation_keys: Vec<KeyWithId>,
     crypto_period_ms: u64,
+    #[cfg(feature = "speke")]
+    key_server: KeyServerSettings,
 }
 
 #[cfg(feature = "mp4-cenc")]
@@ -390,12 +396,21 @@ impl EncryptionSettings {
             keys,
             crypto_period_ms: self.crypto_period_ms,
             system_pssh: self.system_pssh.clone(),
+            #[cfg(feature = "speke")]
+            key_server_pssh: Vec::new(),
         })
     }
 
     fn keys(&self) -> Result<Vec<KeyWithId>, &'static str> {
         let rotating = self.crypto_period_ms > 0;
         let single_key = self.key.is_some() || self.kid.is_some();
+        #[cfg(feature = "speke")]
+        if !self.key_server.url.is_empty() {
+            if single_key || !self.rotation_keys.is_empty() || !self.system_pssh.is_empty() {
+                return Err("key-server-url replaces encryption-key, encryption-kid, encryption-keys and encryption-pssh");
+            }
+            return Ok(Vec::new());
+        }
         if single_key && !self.rotation_keys.is_empty() {
             return Err(
                 "encryption-keys replaces encryption-key and encryption-kid, set one or the other",
@@ -609,6 +624,8 @@ impl Mp4MuxN {
             encryptor: None,
             #[cfg(feature = "mp4-cenc")]
             protected_tracks: (0..inputs).map(|_| None).collect(),
+            #[cfg(feature = "speke")]
+            key_fetcher: None,
         }
     }
 
@@ -715,6 +732,16 @@ impl Mp4MuxN {
         };
         if self.encryptor.is_none() {
             self.encryptor = Some(self.encryption_settings.encryptor(scheme).map_err(refuse)?);
+            #[cfg(feature = "speke")]
+            if !self.encryption_settings.key_server.url.is_empty() {
+                let settings = &self.encryption_settings;
+                let fetcher = KeyFetcher::new(
+                    &settings.key_server,
+                    scheme.as_str(),
+                    settings.crypto_period_ms,
+                );
+                self.key_fetcher = Some(fetcher.map_err(refuse)?);
+            }
         }
         if self.protected_tracks[input].is_none() {
             self.protected_tracks[input] = Some(track);
@@ -1377,7 +1404,9 @@ impl Mp4MuxN {
         let write_prft = self.write_prft;
         let decode_time = self.decode_time[input];
         #[cfg(feature = "mp4-cenc")]
-        let encryption = self.encrypt(input, &mut sample, decode_time, timescale)?;
+        let encryption = self
+            .encrypt(input, &mut sample, decode_time, timescale)
+            .await?;
         #[cfg(not(feature = "mp4-cenc"))]
         let encryption = None;
         let pend = &mut self.pending[input];
@@ -1418,21 +1447,35 @@ impl Mp4MuxN {
 
     // a fragment keeps the key of the crypto period it opens in
     #[cfg(feature = "mp4-cenc")]
-    fn encrypt(
+    async fn encrypt(
         &mut self,
         input: usize,
         sample: &mut [u8],
         decode_time: u64,
         timescale: u32,
     ) -> Result<Option<SampleEncryption>, G2gError> {
+        let opens_fragment = self.pending[input].samples.is_empty() && !self.pending[input].started;
+        let decode_ms = decode_time.saturating_mul(1000) / u64::from(timescale);
+        #[cfg(feature = "speke")]
+        if let (true, Some(fetcher), Some(encryptor)) =
+            (opens_fragment, &mut self.key_fetcher, &mut self.encryptor)
+        {
+            while encryptor
+                .key_index_at(decode_ms)
+                .is_none_or(|index| index >= encryptor.keys.len())
+            {
+                let fetched = fetcher.next_key().await?;
+                encryptor.keys.push(fetched.key);
+                encryptor.key_server_pssh.push(fetched.pssh);
+            }
+        }
         let (Some(encryptor), Some(track)) =
             (&mut self.encryptor, &mut self.protected_tracks[input])
         else {
             return Ok(None);
         };
         let pend = &mut self.pending[input];
-        if pend.samples.is_empty() && !pend.started {
-            let decode_ms = decode_time.saturating_mul(1000) / u64::from(timescale);
+        if opens_fragment {
             pend.key_index = encryptor.key_index_at(decode_ms).ok_or_else(|| {
                 g2g_core::g2g_error!(
                     g2g_core::log::Target::category(short_type_name::<Self>()),
@@ -1960,9 +2003,27 @@ impl MultiInputElement for Mp4MuxN {
             PropertySpec::new(
                 "crypto-period-duration",
                 PropKind::Uint,
-                "key rotation: milliseconds each key of encryption-keys covers, the key changing at the first fragment of each period (0 = no rotation)",
+                "key rotation: milliseconds each key of encryption-keys or key-server-url covers, the key changing at the first fragment of each period (0 = no rotation)",
             )
             .with_default("0"),
+            #[cfg(feature = "speke")]
+            PropertySpec::new(
+                "key-server-url",
+                PropKind::Str,
+                "SPEKE v2 key server: each content key, one per crypto period under crypto-period-duration, is requested there by HTTP POST, in place of encryption-key, encryption-kid, encryption-keys and encryption-pssh",
+            ),
+            #[cfg(feature = "speke")]
+            PropertySpec::new(
+                "content-id",
+                PropKind::Str,
+                "key server: the CPIX contentId the keys are requested under",
+            ),
+            #[cfg(feature = "speke")]
+            PropertySpec::new(
+                "drm-system-ids",
+                PropKind::Str,
+                "key server: comma separated DRM system ids (UUIDs) whose pssh boxes are requested with each key and written after the common system pssh",
+            ),
             LIVE_MUX_LATENCY_PROPERTY,
             TagsProperty::SPEC,
         ];
@@ -2057,6 +2118,29 @@ impl MultiInputElement for Mp4MuxN {
                     parse_pssh_boxes(&bytes).ok_or(PropError::Value)?;
                 Ok(())
             }
+            #[cfg(feature = "speke")]
+            "key-server-url" => {
+                self.encryption_settings.key_server.url =
+                    value.as_str().ok_or(PropError::Type)?.into();
+                Ok(())
+            }
+            #[cfg(feature = "speke")]
+            "content-id" => {
+                self.encryption_settings.key_server.content_id =
+                    value.as_str().ok_or(PropError::Type)?.into();
+                Ok(())
+            }
+            #[cfg(feature = "speke")]
+            "drm-system-ids" => {
+                let text = value.as_str().ok_or(PropError::Type)?;
+                self.encryption_settings.key_server.system_ids = text
+                    .split(',')
+                    .filter(|id| !id.is_empty())
+                    .map(crate::textencoding::uuid_bytes)
+                    .collect::<Option<_>>()
+                    .ok_or(PropError::Value)?;
+                Ok(())
+            }
             _ => self.deadline.set_property(name, value),
         }
     }
@@ -2101,6 +2185,25 @@ impl MultiInputElement for Mp4MuxN {
                     .flat_map(|system| system.bytes.iter().copied())
                     .collect();
                 Some(PropValue::Str(crate::textencoding::base64_encode(&boxes)))
+            }
+            #[cfg(feature = "speke")]
+            "key-server-url" => Some(PropValue::Str(
+                self.encryption_settings.key_server.url.clone(),
+            )),
+            #[cfg(feature = "speke")]
+            "content-id" => Some(PropValue::Str(
+                self.encryption_settings.key_server.content_id.clone(),
+            )),
+            #[cfg(feature = "speke")]
+            "drm-system-ids" => {
+                let ids: Vec<alloc::string::String> = self
+                    .encryption_settings
+                    .key_server
+                    .system_ids
+                    .iter()
+                    .map(crate::textencoding::uuid_text)
+                    .collect();
+                Some(PropValue::Str(ids.join(",")))
             }
             _ => self.deadline.get_property(name),
         }

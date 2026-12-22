@@ -1844,7 +1844,12 @@ mod vorbischannels;
 pub mod webrtcdsp;
 
 // HTTP(S) byte-stream source via reqwest (the fetch layer under HLS/DASH).
-#[cfg(any(feature = "http-src", feature = "webrtc", feature = "onvif"))]
+#[cfg(any(
+    feature = "http-src",
+    feature = "webrtc",
+    feature = "onvif",
+    feature = "speke"
+))]
 mod httperror;
 #[cfg(feature = "http-src")]
 pub mod httpsrc;
@@ -1916,6 +1921,9 @@ pub mod mp4demux;
 // and (behind `hls` / `mp4-cenc`) sample decryption for the fMP4 demux paths.
 #[cfg(feature = "std")]
 pub mod cenc;
+// SPEKE v2 key server client for `mp4mux` content keys.
+#[cfg(feature = "speke")]
+mod speke;
 
 // Worker-readiness latch shared by the platform display sinks below.
 #[cfg(any(

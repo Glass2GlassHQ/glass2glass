@@ -36,6 +36,20 @@ pub fn uuid_text(bytes: &[u8; 16]) -> String {
     )
 }
 
+// uuid_text read back, in either case
+pub fn uuid_bytes(text: &str) -> Option<[u8; 16]> {
+    const DASH_OFFSETS: [usize; 4] = [8, 13, 18, 23];
+    const UUID_TEXT_LEN: usize = 36;
+    let dashes_in_place = DASH_OFFSETS
+        .iter()
+        .all(|&at| text.as_bytes().get(at) == Some(&b'-'));
+    if text.len() != UUID_TEXT_LEN || !dashes_in_place {
+        return None;
+    }
+    let hex: String = text.chars().filter(|&c| c != '-').collect();
+    hex_decode(&hex)?.try_into().ok()
+}
+
 pub fn hex_decode(text: &str) -> Option<Vec<u8>> {
     let mut bytes = Vec::new();
     hex_decode_into(text, &mut bytes)?;
@@ -126,6 +140,21 @@ mod tests {
         assert_eq!(hex_decode("009"), None, "odd length");
         assert_eq!(hex_decode("00zz"), None, "not a digit");
         assert_eq!(hex_decode("\u{e9}0"), None, "non-ASCII");
+    }
+
+    #[test]
+    fn uuid_text_reads_back_and_rejects_other_shapes() {
+        const BYTES: [u8; 16] = [
+            0x98, 0xee, 0x55, 0x96, 0xcd, 0x3e, 0xa2, 0x0d, 0x16, 0x3a, 0xe3, 0x82, 0x42, 0x0c,
+            0x6e, 0xff,
+        ];
+        assert_eq!(uuid_text(&BYTES), "98ee5596-cd3e-a20d-163a-e382420c6eff");
+        assert_eq!(
+            uuid_bytes("98EE5596-CD3E-A20D-163A-E382420C6EFF"),
+            Some(BYTES)
+        );
+        assert_eq!(uuid_bytes("98ee5596cd3ea20d163ae382420c6eff"), None);
+        assert_eq!(uuid_bytes("98ee5596-cd3e-a20d-163a-e382420c6ef-f"), None);
     }
 
     // checked against the spec rather than against the decoder
