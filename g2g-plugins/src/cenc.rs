@@ -204,13 +204,13 @@ impl CencKeyStore {
     }
 
     /// The key governing stream byte `offset`: the last entry published at or
-    /// before it, or the current key when none was.
+    /// before it, or the current key when none was published at any offset.
     pub fn key_at(&self, offset: u64) -> Option<ContentKey> {
-        self.timeline
-            .iter()
-            .rev()
-            .find(|(at, _)| *at <= offset)
-            .map_or(self.current, |(_, key)| *key)
+        if self.timeline.is_empty() {
+            return self.current;
+        }
+        let (_, key) = self.timeline.iter().rev().find(|(at, _)| *at <= offset)?;
+        *key
     }
 
     /// Drop the rotation timeline at a flush: the byte coordinate restarts at
@@ -218,6 +218,10 @@ impl CencKeyStore {
     /// registered by KID and the current key survive (they are position-free).
     pub fn reset_timeline(&mut self) {
         self.timeline.clear();
+        if self.current.is_some() {
+            // media queued ahead of the flush is still decrypted after this
+            self.timeline.push((0, self.current));
+        }
     }
 
     /// Register a content key for a key identifier (clear-key: the container's
@@ -2049,5 +2053,21 @@ mod key_store_tests {
         assert_eq!(store.resolve(&KID, 99), Some([1; 16]));
         assert_eq!(store.resolve(&KID, 150), None);
         assert_eq!(store.resolve(&KID, 200), Some([2; 16]));
+    }
+
+    #[test]
+    fn a_stretch_ahead_of_the_first_key_does_not_take_a_later_one() {
+        let key = |byte: u8| ContentKey {
+            key: [byte; 16],
+            iv: [0; 16],
+        };
+        let mut store = CencKeyStore::default();
+        store.publish_at(100, key(1));
+        assert_eq!(store.key_at(99), None);
+        assert_eq!(store.key_at(100), Some(key(1)));
+        store.reset_timeline();
+        store.publish_at(300, key(2));
+        assert_eq!(store.key_at(299), Some(key(1)));
+        assert_eq!(store.key_at(300), Some(key(2)));
     }
 }
