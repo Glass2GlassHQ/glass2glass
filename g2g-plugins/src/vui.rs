@@ -112,7 +112,7 @@ pub(crate) fn read_vui_head(br: &mut BitReader) -> Option<VuiHead> {
     })
 }
 
-fn read_sample_aspect(br: &mut BitReader) -> Option<PixelAspect> {
+pub(crate) fn read_sample_aspect(br: &mut BitReader) -> Option<PixelAspect> {
     let aspect_ratio_idc = br.read_bits(8)?;
     let ratio = if aspect_ratio_idc == EXTENDED_SAR {
         let sar_width = br.read_bits(16)?;

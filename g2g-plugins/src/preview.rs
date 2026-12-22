@@ -151,6 +151,7 @@ fn codec_name(codec: VideoCodec) -> &'static str {
     match codec {
         VideoCodec::H264 => "h264",
         VideoCodec::H265 => "h265",
+        VideoCodec::H266 => "h266",
         VideoCodec::Av1 => "av1",
         VideoCodec::Av2 => "av2",
         VideoCodec::Vp8 => "vp8",

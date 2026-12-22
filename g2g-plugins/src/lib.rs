@@ -263,6 +263,7 @@ pub mod h264hardwaredec;
 pub mod h264parse;
 pub mod h265parse;
 pub mod h265tilesplit;
+pub mod h266parse;
 pub mod identity;
 pub mod imagefreeze;
 pub mod inputselector;

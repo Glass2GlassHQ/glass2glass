@@ -42,6 +42,7 @@ use crate::aacparse::adts_header;
 use crate::audioframe::{ac3_header, mpa_header, MpaHeader, MpaLayer, AC3_MAX_FRAME_LEN};
 use crate::h264parse::H264Codec;
 use crate::h265parse::H265Codec;
+use crate::h266parse::H266Codec;
 use crate::id3::ID3V2_HEADER_LEN;
 use crate::mpegts::{sniff_packet_stride, SYNC_BYTE, TS_PACKET_LEN};
 use crate::nalparse::NalCodec;
@@ -609,6 +610,7 @@ fn sniff_annexb_video(header: &[u8]) -> Option<VideoCodec> {
     let mut h264_sps = false;
     let mut h264_pps = false;
     let mut hevc_parameter_sets = [false; 3];
+    let (mut vvc_sps, mut vvc_pps) = (false, false);
     let mut nal = find_start_code(header, 0)?;
     for _ in 0..MAX_NALS {
         let b0 = *header.get(nal)?;
@@ -637,6 +639,18 @@ fn sniff_annexb_video(header: &[u8]) -> Option<VideoCodec> {
         {
             return Some(VideoCodec::H265);
         }
+        // H.266: 2-byte header, b0 is zero in a base layer (forbidden and reserved
+        // bits, nuh_layer_id), nal_unit_type = top 5 bits of b1 and
+        // temporal_id_plus1 its nonzero low 3 bits.
+        let vvc_type = header
+            .get(nal + 1)
+            .filter(|&&b1| b0 == 0 && b1 & 0x07 != 0)
+            .map(|&b1| b1 >> 3);
+        vvc_sps |= vvc_type == Some(crate::h266parse::SPS_NUT);
+        vvc_pps |= vvc_type == Some(crate::h266parse::PPS_NUT);
+        if vvc_sps && vvc_pps {
+            return Some(VideoCodec::H266);
+        }
         // H.264: 1-byte header, nal_unit_type = low 5 bits; a parameter set has a
         // nonzero nal_ref_idc (bits 5..6).
         let h264_type = b0 & 0x1f;
@@ -660,6 +674,7 @@ pub(crate) fn sized_by_sps(placeholder: &Caps, header: &[u8]) -> Option<Caps> {
     let geometry = match codec {
         VideoCodec::H264 => H264Codec::extract_sps_info(header),
         VideoCodec::H265 => H265Codec::extract_sps_info(header),
+        VideoCodec::H266 => H266Codec::extract_sps_info(header),
         _ => None,
     }?;
     with_picture_size(placeholder, geometry.width, geometry.height)

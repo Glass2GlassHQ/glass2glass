@@ -161,15 +161,40 @@ fn resets_picture_order_count(codec: VideoCodec, au: &[u8]) -> bool {
         VideoCodec::H265 => nal.first().is_some_and(|header| {
             (crate::poc::H265_NAL_BLA_W_LP..=H265_NAL_IDR_N_LP).contains(&((header >> 1) & 0x3F))
         }),
+        VideoCodec::H266 => crate::annexb::h266_nal_type(nal).is_some_and(|nal_type| {
+            (crate::h266parse::IDR_W_RADL..=crate::h266parse::IDR_N_LP).contains(&nal_type)
+        }),
         _ => false,
     })
 }
 
-// An MPEG-2 picture coded ahead of the ones it follows on screen sits its temporal reference in frames after 0.
 fn first_display_offset_90khz(codec: VideoCodec, au: &[u8]) -> u64 {
-    if codec != VideoCodec::Mpeg2 {
-        return 0;
+    match codec {
+        VideoCodec::Mpeg2 => mpeg2_first_display_offset_90khz(au),
+        VideoCodec::H266 => h266_first_display_offset_90khz(au),
+        _ => 0,
     }
+}
+
+// An H.266 IDR codes its picture order count, and the leading pictures shown before it count up from 0.
+fn h266_first_display_offset_90khz(au: &[u8]) -> u64 {
+    use crate::nalparse::NalCodec;
+    let Some(sps) = crate::h266parse::H266Codec::extract_sps_info(au) else {
+        return 0;
+    };
+    let (Some(period), Some(poc_params)) = (sps.framerate.and_then(frame_period_90khz), sps.poc)
+    else {
+        return 0;
+    };
+    let mut poc = AccessUnitPoc::default();
+    poc.set_sps(poc_params);
+    poc.push_access_unit(VideoCodec::H266, au)
+        .and_then(|count| u64::try_from(count).ok())
+        .map_or(0, |count| period.saturating_mul(count))
+}
+
+// An MPEG-2 picture coded ahead of the ones it follows on screen sits its temporal reference in frames after 0.
+fn mpeg2_first_display_offset_90khz(au: &[u8]) -> u64 {
     let period = crate::mpeg2video::parse_sequence_header(au)
         .and_then(|sequence| frame_period_90khz(sequence.framerate_q16));
     let temporal_reference = crate::mpeg2video::picture_temporal_reference(au);
@@ -240,7 +265,7 @@ impl VideoPtsSynth {
         self.units_since_last_pts = self.units_since_last_pts.saturating_add(1);
         self.units_since_last_real = self.units_since_last_real.saturating_add(1);
         match codec {
-            VideoCodec::H264 | VideoCodec::H265 => self.read_sps(codec, au),
+            VideoCodec::H264 | VideoCodec::H265 | VideoCodec::H266 => self.read_sps(codec, au),
             _ => self.read_sequence_header(codec, au),
         }
         if self.presents_in_decode_order == Some(false) {
@@ -291,6 +316,7 @@ impl VideoPtsSynth {
         use crate::nalparse::NalCodec;
         let info = match codec {
             VideoCodec::H265 => crate::h265parse::H265Codec::extract_sps_info(au),
+            VideoCodec::H266 => crate::h266parse::H266Codec::extract_sps_info(au),
             _ => crate::h264parse::H264Codec::extract_sps_info(au),
         };
         let Some(info) = info else {
@@ -343,7 +369,7 @@ impl VideoPtsSynth {
         if let Some(real) = *pts_90khz {
             self.reorder.anchor(poc, real, declared_period, codec);
         }
-        let frame_coded_h264 = codec != VideoCodec::H265 && self.poc.frame_mbs_only() == Some(true);
+        let frame_coded_h264 = codec == VideoCodec::H264 && self.poc.frame_mbs_only() == Some(true);
         if frame_coded_h264 {
             self.reorder.refine_h264_step_from_parity(poc);
         }
@@ -467,7 +493,7 @@ impl ReorderPts {
 /// How many picture order counts one coded frame of `codec` advances.
 fn poc_step_per_frame(codec: VideoCodec) -> u64 {
     match codec {
-        VideoCodec::H265 => H265_POC_STEP_PER_FRAME,
+        VideoCodec::H265 | VideoCodec::H266 => H265_POC_STEP_PER_FRAME,
         _ => H264_POC_STEP_PER_FRAME,
     }
 }

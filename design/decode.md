@@ -16,10 +16,10 @@ conversion need, uses a decoder `AsyncElement` that accepts
 `MemoryDomain::DmaBuf`, `MemoryDomain::Cuda` or `MemoryDomain::D3D11Texture`
 depending on backend.
 
-The parsers `h264parse`, `h265parse`, `av1parse`, `av2parse`, `mpegvideoparse`,
+The parsers `h264parse`, `h265parse`, `h266parse`, `av1parse`, `av2parse`, `mpegvideoparse`,
 `mpeg4videoparse` and `vc1parse` take the frame rate an upstream `CapsChanged`
 declared, such as a demuxer's container rate, as gst's parsers do. Without one
-they take it from the bitstream (the SPS VUI `timing_info`, the sequence header
+they take it from the bitstream (the SPS VUI `timing_info`, the H.266 SPS HRD timing, the sequence header
 or VOL, `av1parse` and `av2parse` read none), else `Rate::Any`. They never take it from
 `configure_pipeline`, whose caps carry the negotiation placeholder fixated to
 1 fps.

@@ -580,6 +580,9 @@ pub(crate) fn caps_from_extension(path: &std::path::Path) -> Option<Caps> {
         "h265" | "265" | "hevc" => {
             return Some(crate::typefind::elementary_video_caps(VideoCodec::H265))
         }
+        "h266" | "266" | "vvc" => {
+            return Some(crate::typefind::elementary_video_caps(VideoCodec::H266))
+        }
         // Plain prose matches no subtitle syntax, so content sniffing can never
         // reach it: only the extension or `bytestream-format=text` declares it.
         "txt" | "text" => return Some(PLAIN_TEXT_CAPS),
@@ -618,7 +621,7 @@ fn names_annexb_video(caps: &Caps) -> bool {
     matches!(
         caps,
         Caps::CompressedVideo {
-            codec: VideoCodec::H264 | VideoCodec::H265,
+            codec: VideoCodec::H264 | VideoCodec::H265 | VideoCodec::H266,
             ..
         }
     )

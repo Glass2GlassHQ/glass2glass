@@ -2069,6 +2069,28 @@ upstream one the first unit opens at 0 and the rest stay unset, as in `h264parse
 Twelve `svtav2enc` streams decode through `filesrc ! av2parse ! dav2ddec` to the
 pictures `avmdec` gives.
 
+## H.266 elementary streams
+
+`h266parse` (`H266Parse`, `NalParse<H266Codec>`) is the H.265 parser's sibling
+over VVC's two-byte NAL header. A slice whose first bit, the
+`sh_picture_header_in_slice_header_flag`, is set opens a picture, a slice
+without it continues the one a picture header NAL opened, and the
+parameter sets, prefix APS and SEI, picture header and AUD open the next access
+unit once a slice has been seen (H.266 7.4.2.4.3). IDR, CRA and GDR pictures are
+keyframes. Caps come from the SPS: the size inside the conformance window, the
+picture rate from `general_timing_hrd_parameters` divided by the highest
+sub-layer's `elemental_duration_in_tc_minus1 + 1`, and the colour and sample
+aspect from the VUI. `config-interval` re-sends the VPS, SPS and PPS.
+`typefind` names a byte stream VVC once a base-layer SPS and PPS appear, and
+`.266`, `.h266` and `.vvc` files type by extension.
+
+Unstamped access units are timed by picture order count, read from the
+picture header in its own NAL or in the slice. An H.266 IDR codes its order
+count, and libvvenc opens on an IDR at count 23 with 23 leading pictures, so
+the first unit opens the timeline at its count times the frame period and the
+leading pictures fill the slots before it. Multi-layer streams are not
+handled: each layer's picture opens an access unit of its own.
+
 ## deinterlace
 
 Disc content is usually interlaced, and presenting its woven frames as-is combs

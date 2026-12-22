@@ -466,7 +466,7 @@ unless it says otherwise.
   `spanplc`, `accurip`, `chromaprint`.
 - **Audio visualisers:** `wavescope`, `spacescope`, `spectrascope`, `synaescope`,
   `goom` / `goom2k1`.
-- **Video parsers:** `h263parse`, `h266parse`, `diracparse`, `jpeg2000parse`,
+- **Video parsers:** `h263parse`, `diracparse`, `jpeg2000parse`,
   `jifmux`, `h264timestamper` / `h265timestamper`, `codec2json`
   (`h2642json` ...).
 - **Video codecs:** `openh264enc` / `openh264dec`, `svtav1enc`, `mpeg2enc`,

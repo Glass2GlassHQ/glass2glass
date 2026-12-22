@@ -523,6 +523,7 @@ impl CapsSet {
             "video/x-av1" => compressed_set(VideoCodec::Av1),
             "video/x-av2" => compressed_set(VideoCodec::Av2),
             "video/x-h265-tile" => compressed_set(VideoCodec::H265Tile),
+            "video/x-h266" => compressed_set(VideoCodec::H266),
             "image/jpeg" => compressed_set(VideoCodec::Mjpeg),
             "image/png" => compressed_set(VideoCodec::Png),
             "image/webp" => compressed_set(VideoCodec::WebP),

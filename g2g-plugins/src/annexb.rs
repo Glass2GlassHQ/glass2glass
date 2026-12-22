@@ -213,6 +213,9 @@ pub(crate) fn nal_units_contain_keyframe<'a>(
 ) -> bool {
     units.any(|n| match codec {
         VideoCodec::H265 => h265_nal_type(n).is_some_and(|t| (16..=23).contains(&t)),
+        VideoCodec::H266 => h266_nal_type(n).is_some_and(|t| {
+            (crate::h266parse::IDR_W_RADL..=crate::h266parse::GDR_NUT).contains(&t)
+        }),
         VideoCodec::Mpeg4Part2 => n.first() == Some(&0xB6) && n.get(1).is_some_and(|c| c >> 6 == 0),
         VideoCodec::Mpeg2 => mpeg2_start_is_sync(n),
         _ => h264_nal_type(n) == Some(5),
@@ -227,6 +230,9 @@ pub(crate) fn nal_units_start_coded_video_sequence<'a>(
     units.any(|n| match codec {
         // BLA_W_LP (16) through IDR_N_LP (20)
         VideoCodec::H265 => h265_nal_type(n).is_some_and(|t| (16..=20).contains(&t)),
+        VideoCodec::H266 => h266_nal_type(n).is_some_and(|t| {
+            (crate::h266parse::IDR_W_RADL..=crate::h266parse::IDR_N_LP).contains(&t)
+        }),
         _ => h264_nal_type(n) == Some(5),
     })
 }
@@ -278,6 +284,14 @@ pub(crate) fn h265_nal_type(nal: &[u8]) -> Option<u8> {
     nal.first()
         .filter(|b| *b & FORBIDDEN_ZERO_BIT == 0)
         .map(|b| (b >> 1) & 0x3F)
+}
+
+// H.266 7.3.1.2: nal_unit_type is the top five bits of the second header byte
+pub(crate) fn h266_nal_type(nal: &[u8]) -> Option<u8> {
+    if nal.first()? & FORBIDDEN_ZERO_BIT != 0 {
+        return None;
+    }
+    nal.get(1).map(|b| b >> 3)
 }
 
 /// VPS, SPS, and PPS NAL lists: the H.265 parameter sets.
@@ -513,6 +527,10 @@ pub(crate) fn starts_with_param_set(annexb: &[u8], codec: VideoCodec) -> bool {
     if codec == VideoCodec::Mpeg2 {
         return annexb.starts_with(&MPEG2_SEQUENCE_HEADER_START);
     }
+    // an access unit delimiter comes first when present
+    if codec == VideoCodec::H266 {
+        return nal_units(annexb).any(|nal| h266_nal_type(nal) == Some(crate::h266parse::SPS_NUT));
+    }
     if annexb.len() <= 4 || annexb[..4] != [0, 0, 0, 1] {
         return false;
     }
@@ -553,6 +571,7 @@ pub(crate) fn prepend_param_sets(
 fn parameter_set_types(codec: VideoCodec) -> &'static [u8] {
     match codec {
         VideoCodec::H265 => &[32, 33, 34],
+        VideoCodec::H266 => &[crate::h266parse::SPS_NUT, crate::h266parse::PPS_NUT],
         _ => &[7, 8],
     }
 }
@@ -619,6 +638,7 @@ pub(crate) fn split_annexb(data: &[u8]) -> Vec<&[u8]> {
 pub(crate) fn nalu_type(codec: VideoCodec, nalu: &[u8]) -> u8 {
     let nal_type = match codec {
         VideoCodec::H265 => h265_nal_type(nalu),
+        VideoCodec::H266 => h266_nal_type(nalu),
         _ => h264_nal_type(nalu),
     };
     nal_type.unwrap_or(0)
@@ -695,6 +715,9 @@ pub(crate) fn parameter_sets<'a>(
     codec: VideoCodec,
     nalus: &[&'a [u8]],
 ) -> Result<Vec<&'a [u8]>, G2gError> {
+    if codec == VideoCodec::H266 {
+        return crate::h266parse::parameter_sets(nalus);
+    }
     let types: &[u8] = match codec {
         VideoCodec::H265 => &[32, 33, 34],
         _ => &[7, 8],
@@ -816,6 +839,9 @@ pub(crate) fn vcl_start(au: &[u8], codec: VideoCodec) -> Option<usize> {
         let nal = au.get(begin..)?;
         let is_vcl = match codec {
             VideoCodec::H265 => h265_nal_type(nal).is_some_and(|t| t < 32),
+            VideoCodec::H266 => {
+                h266_nal_type(nal).is_some_and(|t| t <= crate::h266parse::LAST_VCL_NUT)
+            }
             _ => h264_nal_type(nal).is_some_and(|t| (1..=5).contains(&t)),
         };
         if is_vcl {
@@ -1062,7 +1088,7 @@ impl BitWriter {
 // MP4, Matroska, FLV and AVI store one access unit per sample, GStreamer's `alignment=au`
 pub(crate) fn sample_alignment(codec: VideoCodec) -> g2g_core::BitstreamAlignment {
     match codec {
-        VideoCodec::H264 | VideoCodec::H265 | VideoCodec::H265Tile => {
+        VideoCodec::H264 | VideoCodec::H265 | VideoCodec::H265Tile | VideoCodec::H266 => {
             g2g_core::BitstreamAlignment::AccessUnit
         }
         _ => g2g_core::BitstreamAlignment::Unspecified,

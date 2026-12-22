@@ -70,6 +70,7 @@ pub(crate) fn video_header_config(codec: VideoCodec) -> &'static str {
     match codec {
         VideoCodec::H264 => "SPS and PPS",
         VideoCodec::H265 => "VPS, SPS and PPS",
+        VideoCodec::H266 => "SPS and PPS",
         VideoCodec::Av1 => "AV1 sequence header",
         VideoCodec::Av2 => "AV2 keyframe with its sequence header",
         VideoCodec::Mpeg4Part2 => "VOL header",
@@ -231,7 +232,7 @@ pub(crate) async fn push_muxed_overwrite(
 // the decoder config a keyframe carries in band, None until a frame carries it
 pub(crate) fn keyframe_codec_config(codec: VideoCodec, access_unit: &[u8]) -> Option<Vec<Vec<u8>>> {
     match codec {
-        VideoCodec::H264 | VideoCodec::H265 => {
+        VideoCodec::H264 | VideoCodec::H265 | VideoCodec::H266 => {
             let nalus = crate::annexb::split_annexb(access_unit);
             let sets = crate::annexb::parameter_sets(codec, &nalus).ok()?;
             Some(sets.iter().map(|set| set.to_vec()).collect())

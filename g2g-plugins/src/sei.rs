@@ -63,6 +63,10 @@ fn for_each_message_in_nals<'a>(
                 Some(39) | Some(40) => 2,
                 _ => continue,
             },
+            VideoCodec::H266 => match crate::annexb::h266_nal_type(nal) {
+                Some(23) | Some(24) => 2,
+                _ => continue,
+            },
             _ => match h264_nal_type(nal) {
                 Some(6) => 1,
                 _ => continue,
@@ -329,7 +333,7 @@ pub(crate) fn parse_nals<'a>(
         }
         #[cfg(feature = "metadata")]
         PAYLOAD_PIC_TIMING => {
-            if codec != VideoCodec::H265 {
+            if codec == VideoCodec::H264 {
                 info.timecode = parse_pic_timing(payload, pic_timing);
             }
         }

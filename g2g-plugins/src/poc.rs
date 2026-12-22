@@ -60,6 +60,10 @@ pub struct SpsPocParams {
     pub offsets_for_ref_frame: Vec<i32>,
     pub frame_mbs_only_flag: bool,
     pub separate_colour_plane_flag: bool,
+    // H.266: how many ph_extra_bit[] a picture header codes
+    pub num_extra_ph_bits: u32,
+    // H.266: sps_poc_msb_cycle_len_minus1 + 1, `None` when pictures cannot code ph_poc_msb_cycle_val
+    pub poc_msb_cycle_length: Option<u32>,
 }
 
 impl SpsPocParams {
@@ -952,6 +956,92 @@ impl H265PocState {
 }
 
 // ============================================================================
+// H.266
+// ============================================================================
+
+// the picture header fields up to the order count (H.266 7.3.2.8)
+#[derive(Debug, Clone, Copy)]
+struct H266PictureHeaderPoc {
+    non_reference_picture: bool,
+    pic_order_cnt_lsb: u32,
+    poc_msb_cycle_val: Option<u32>,
+}
+
+fn read_h266_picture_header_poc(
+    br: &mut BitReader<'_>,
+    sps: &SpsPocParams,
+) -> Option<H266PictureHeaderPoc> {
+    let gdr_or_irap = br.read_bit()? == 1;
+    let non_reference_picture = br.read_bit()? == 1;
+    let gdr = gdr_or_irap && br.read_bit()? == 1;
+    if br.read_bit()? == 1 {
+        br.read_bit()?; // ph_intra_slice_allowed_flag
+    }
+    br.read_ue()?; // ph_pic_parameter_set_id
+    let pic_order_cnt_lsb = br.read_bits(sps.log2_max_pic_order_cnt_lsb)?;
+    if gdr {
+        br.read_ue()?; // ph_recovery_poc_cnt
+    }
+    br.skip_bits(sps.num_extra_ph_bits as usize)?;
+    let poc_msb_cycle_val = match sps.poc_msb_cycle_length {
+        Some(length) if br.read_bit()? == 1 => Some(br.read_bits(length)?),
+        _ => None,
+    };
+    Some(H266PictureHeaderPoc {
+        non_reference_picture,
+        pic_order_cnt_lsb,
+        poc_msb_cycle_val,
+    })
+}
+
+// H.266 picture-order-count derivation state across the pictures of one stream in decoding order (8.3.1)
+#[derive(Debug, Clone, Default)]
+pub struct H266PocState {
+    prev_tid0_pic_order_cnt: i64,
+    started: bool,
+    after_end_of_sequence: bool,
+}
+
+impl H266PocState {
+    fn compute(
+        &mut self,
+        sps: &SpsPocParams,
+        nal_unit_type: u8,
+        temporal_id: u8,
+        header: H266PictureHeaderPoc,
+    ) -> i32 {
+        use crate::h266parse::{CRA_NUT, GDR_NUT, IDR_N_LP, IDR_W_RADL, RADL_NUT, RASL_NUT};
+        let first_in_sequence = !self.started || self.after_end_of_sequence;
+        self.started = true;
+        self.after_end_of_sequence = false;
+        // a CRA or GDR starts a coded layer video sequence only at the start of the stream or after an end of sequence
+        let starts_sequence = matches!(nal_unit_type, IDR_W_RADL | IDR_N_LP)
+            || (matches!(nal_unit_type, CRA_NUT | GDR_NUT) && first_in_sequence);
+        let max_lsb = 1i64 << sps.log2_max_pic_order_cnt_lsb;
+        let lsb = i64::from(header.pic_order_cnt_lsb);
+        let prev_lsb = self.prev_tid0_pic_order_cnt.rem_euclid(max_lsb);
+        let prev_msb = self.prev_tid0_pic_order_cnt - prev_lsb;
+        let msb = match header.poc_msb_cycle_val {
+            Some(cycle) => i64::from(cycle).saturating_mul(max_lsb),
+            None if starts_sequence => 0,
+            None if lsb < prev_lsb && prev_lsb - lsb >= max_lsb / 2 => {
+                prev_msb.saturating_add(max_lsb)
+            }
+            None if lsb > prev_lsb && lsb - prev_lsb > max_lsb / 2 => {
+                prev_msb.saturating_sub(max_lsb)
+            }
+            None => prev_msb,
+        };
+        let poc = msb.saturating_add(lsb);
+        let leading = matches!(nal_unit_type, RADL_NUT | RASL_NUT);
+        if temporal_id == 0 && !header.non_reference_picture && !leading {
+            self.prev_tid0_pic_order_cnt = poc;
+        }
+        clamp_poc(poc)
+    }
+}
+
+// ============================================================================
 // Per-stream access-unit tracking
 // ============================================================================
 
@@ -970,6 +1060,7 @@ pub struct AccessUnitPoc {
     h265_pps: Vec<H265PpsPoc>,
     h264: H264PocState,
     h265: H265PocState,
+    h266: H266PocState,
 }
 
 impl AccessUnitPoc {
@@ -994,8 +1085,40 @@ impl AccessUnitPoc {
     pub fn push_access_unit(&mut self, codec: VideoCodec, au: &[u8]) -> Option<i32> {
         match codec {
             VideoCodec::H265 => self.push_h265(au),
+            VideoCodec::H266 => self.push_h266(au),
             _ => self.push_h264(au),
         }
+    }
+
+    fn push_h266(&mut self, au: &[u8]) -> Option<i32> {
+        use crate::h266parse::{EOS_NUT, LAST_VCL_NUT, NAL_HEADER_BYTES, PH_NUT};
+        let mut header = None;
+        let mut poc = None;
+        for nal in nal_units_any(au) {
+            let Some(nal_unit_type) = crate::annexb::h266_nal_type(nal) else {
+                continue;
+            };
+            if nal_unit_type == EOS_NUT {
+                self.h266.after_end_of_sequence = true;
+                continue;
+            }
+            let picture_header = nal_unit_type == PH_NUT;
+            if poc.is_some() || !(picture_header || nal_unit_type <= LAST_VCL_NUT) {
+                continue;
+            }
+            let sps = self.sps.as_ref()?;
+            let mut br = BitReader::skipping_emulation_prevention(nal.get(NAL_HEADER_BYTES..)?);
+            // a slice opens with sh_picture_header_in_slice_header_flag
+            if picture_header || br.read_bit()? == 1 {
+                header = read_h266_picture_header_poc(&mut br, sps);
+            }
+            if picture_header {
+                continue;
+            }
+            let temporal_id = (nal[1] & 0x07).saturating_sub(1);
+            poc = Some(self.h266.compute(sps, nal_unit_type, temporal_id, header?));
+        }
+        poc
     }
 
     fn push_h264(&mut self, au: &[u8]) -> Option<i32> {

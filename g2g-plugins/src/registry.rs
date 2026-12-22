@@ -71,6 +71,7 @@ use crate::g711::{AlawDec, AlawEnc, MulawDec, MulawEnc};
 use crate::gaudieffects::{Burn, Chromium, Dilate, Dodge, Exclusion, Solarize};
 use crate::h264parse::H264Parse;
 use crate::h265parse::H265Parse;
+use crate::h266parse::H266Parse;
 use crate::hsv::{HsvDetector, HsvFilter};
 use crate::id3demux::Id3Demux;
 use crate::identity::IdentityTransform;
@@ -306,6 +307,10 @@ fn decode_parser_provider(input: &Caps) -> Option<&'static str> {
             codec: g2g_core::VideoCodec::H265,
             ..
         } => Some("h265parse"),
+        Caps::CompressedVideo {
+            codec: g2g_core::VideoCodec::H266,
+            ..
+        } => Some("h266parse"),
         Caps::CompressedVideo {
             codec: g2g_core::VideoCodec::Av1,
             ..
@@ -1526,6 +1531,9 @@ pub fn default_registry() -> Registry {
     reg.register_launch(LaunchFactory::of::<H265Parse>("h265parse", || {
         Box::new(H265Parse::reframing())
     }));
+    reg.register_launch(LaunchFactory::of::<H266Parse>("h266parse", || {
+        Box::new(H266Parse::reframing())
+    }));
     reg.register_launch(LaunchFactory::of::<AacParse>("aacparse", || {
         Box::new(AacParse::new())
     }));
@@ -2409,6 +2417,9 @@ fn register_autoplug_candidates(reg: &mut Registry) {
     }));
     reg.register(ElementFactory::of::<H265Parse>("h265parse", |_| {
         Box::new(H265Parse::new())
+    }));
+    reg.register(ElementFactory::of::<H266Parse>("h266parse", |_| {
+        Box::new(H266Parse::new())
     }));
     reg.register(ElementFactory::of::<FlacParse>("flacparse", |_| {
         Box::new(FlacParse::new())
