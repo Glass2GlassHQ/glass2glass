@@ -6,6 +6,8 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M2813: `dashsink` and `hlsmultivariantsink` carry IMSC1 (`stpp.ttml.im1t`) subtitle tracks.
+- M2812: `ttmlenc` writes each cue as an IMSC1 TTML document, and `mp4mux` writes those as `stpp` tracks.
 - M2804: `heifmux` writes one HEVC or AV1 picture as a HEIF or AVIF file.
 - M2803: `qtdemux` and `decodebin` read the primary HEVC or AV1 item of a HEIF or AVIF file.
 - M2802: `g2g-discover --units` lists each sample's H.264/H.265 NAL units or AV1 OBUs with slice types.

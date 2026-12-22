@@ -2391,10 +2391,14 @@ playlist over one media playlist per input, as gst-plugins-rs's
 `hlsmultivariantsink` does over `hlscmafsink`. Each input is an `HlsSink`, so
 segmenting, the playlist window, `max-files`, `key-uri`, `fairplay-key-uri` and
 HTTP publishing are the same code. Every distinct key the inputs use is listed
-once as an `#EXT-X-SESSION-KEY`. Inputs take CMAF track files from `mp4mux cmaf=true`, except a
-subtitle rendition, which takes timed text cues and writes WebVTT segments:
+once as an `#EXT-X-SESSION-KEY`. Inputs take CMAF track files from `mp4mux cmaf=true`. A
+subtitle rendition also takes timed text cues and writes WebVTT segments:
 ffmpeg's HLS demuxer reads a SUBTITLES rendition only as WebVTT text and rejects
-`wvtt` fMP4 segments. The per-input settings are `sinkN-*` properties for inputs
+`wvtt` fMP4 segments. Fed an IMSC1 track (`ttmlenc ! mp4mux cmaf=true`), it
+writes fMP4 segments under an `#EXT-X-MAP` and the variant `CODECS` lists
+`stpp.ttml.im1t`, which RFC 8216bis and Apple's authoring spec allow. ffmpeg 9
+fails to open such a multivariant playlist, and GPAC reads both renditions
+(`m2813_dash_hls_stpp`). The per-input settings are `sinkN-*` properties for inputs
 0 to 7, as `compositor` spells gst's request-pad properties: `uri`, `bandwidth`
 (0 writes the measured peak segment bit rate), `rendition` (`audio` or
 `subtitles`, empty for a variant), `group-id`, `name`, `language`, `default`,
@@ -2453,7 +2457,11 @@ compares the listed segment starts across a set, to one tick of the coarser
 timescale, and at EOS the segment counts. A mismatch fails the push, naming both
 inputs. `segmentAlignment="true"` is written only on a set of more than one
 Representation. A `wvtt` input (M2785) becomes a `text` set with
-`mimeType="application/mp4"` and `codecs="wvtt"`. `Period::select`, which
+`mimeType="application/mp4"` and `codecs="wvtt"`. An `stpp` input becomes a
+`text` set with `codecs="stpp.ttml."` and the profile named by the `codecs`
+parameter of the entry's `mime` box, so `stpp.ttml.im1t` for `ttmlenc`. GPAC
+reads the samples through the MPD, and dash.js adds each cue at its written time
+(`m2813_dash_hls_stpp`). `Period::select`, which
 `dashsrc` uses, picks from the video set. ffprobe lists every rendition of a
 ladder (`m2786_dashsink_ladder`).
 

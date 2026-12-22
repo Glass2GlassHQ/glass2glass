@@ -499,7 +499,41 @@ pub(crate) fn sample_entry_info(entries: &[u8]) -> Result<SampleEntryInfo, G2gEr
         b"wvtt" => Ok(SampleEntryInfo::Text {
             codecs: String::from("wvtt"),
         }),
+        b"stpp" => Ok(SampleEntryInfo::Text {
+            codecs: stpp_codecs(entry),
+        }),
         _ => Err(G2gError::CapsMismatch),
+    }
+}
+
+// ISO/IEC 14496-30: stpp.ttml, then the profile the MIMEBox content_type names in its codecs parameter
+fn stpp_codecs(entry: &[u8]) -> String {
+    const SAMPLE_ENTRY_HEADER_LEN: usize = 8;
+    const XML_SUBTITLE_STRINGS: usize = 3;
+    const FULL_BOX_HEADER_LEN: usize = 4;
+    let children = entry.get(SAMPLE_ENTRY_HEADER_LEN..).and_then(|strings| {
+        let (last, _) = strings
+            .iter()
+            .enumerate()
+            .filter(|(_, byte)| **byte == 0)
+            .nth(XML_SUBTITLE_STRINGS - 1)?;
+        strings.get(last + 1..)
+    });
+    let profile = children
+        .and_then(|children| find_entry_child(children, b"mime"))
+        .and_then(|mime| mime.get(FULL_BOX_HEADER_LEN..))
+        .and_then(|content_type| content_type.split(|&byte| byte == 0).next())
+        .and_then(|content_type| core::str::from_utf8(content_type).ok())
+        .and_then(|content_type| {
+            content_type
+                .split(';')
+                .find_map(|parameter| parameter.trim().strip_prefix("codecs="))
+        })
+        .map(|codecs| codecs.trim_matches('"'))
+        .filter(|codecs| !codecs.is_empty());
+    match profile {
+        Some(profile) => alloc::format!("stpp.ttml.{profile}"),
+        None => String::from("stpp.ttml"),
     }
 }
 

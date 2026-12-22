@@ -47,22 +47,14 @@ struct StreamSettings {
 }
 
 impl StreamSettings {
-    // a subtitle rendition takes timed text cues and writes WebVTT segments, every other input a CMAF track file
-    fn input_caps(&self) -> Caps {
+    // a subtitle rendition takes timed text cues for WebVTT segments or an IMSC1 CMAF track file, every other input a CMAF track file
+    fn input_caps(&self) -> Vec<Caps> {
+        let cmaf = Caps::ByteStream {
+            encoding: ByteStreamEncoding::IsoBmff,
+        };
         match self.rendition {
-            Some(MediaType::Subtitles) => Caps::Text {
-                format: TextFormat::Utf8,
-            },
-            _ => Caps::ByteStream {
-                encoding: ByteStreamEncoding::IsoBmff,
-            },
-        }
-    }
-
-    fn segment_extension(&self) -> &'static str {
-        match self.rendition {
-            Some(MediaType::Subtitles) => "vtt",
-            _ => "m4s",
+            Some(MediaType::Subtitles) => Vec::from([WEBVTT_CUES, cmaf]),
+            _ => Vec::from([cmaf]),
         }
     }
 
@@ -73,6 +65,10 @@ impl StreamSettings {
         self.uri.clone()
     }
 }
+
+const WEBVTT_CUES: Caps = Caps::Text {
+    format: TextFormat::Utf8,
+};
 
 fn non_empty(text: &str) -> Option<String> {
     (!text.is_empty()).then(|| String::from(text))
@@ -185,11 +181,12 @@ impl HlsMultivariantSink {
         Ok(())
     }
 
-    fn stream_sink(&self, input: usize) -> Result<HlsSink, G2gError> {
+    fn stream_sink(&self, input: usize, caps: &Caps) -> Result<HlsSink, G2gError> {
         let settings = &self.settings[input];
         let playlist = settings.playlist_name(input);
         let stem = playlist.strip_suffix(".m3u8").unwrap_or(&playlist);
-        let extension = settings.segment_extension();
+        let webvtt = *caps == WEBVTT_CUES;
+        let extension = if webvtt { "vtt" } else { "m4s" };
         let mut sink = HlsSink::new(self.sibling_path(&alloc::format!("{stem}_%05d.{extension}")))
             .with_playlist_location(self.sibling_path(&playlist))
             .with_init_location(self.sibling_path(&alloc::format!("{stem}_init.mp4")))
@@ -204,7 +201,7 @@ impl HlsMultivariantSink {
         )
         .map_err(|_| G2gError::CapsMismatch)?;
         // WebVTT segments have no parts
-        if settings.rendition != Some(MediaType::Subtitles) {
+        if !webvtt {
             sink.set_property("part-target", PropValue::Uint(self.part_target_ms))
                 .map_err(|_| G2gError::CapsMismatch)?;
         }
@@ -218,16 +215,15 @@ impl HlsMultivariantSink {
     // None until every input has written a segment, since BANDWIDTH and CODECS come from them
     fn multivariant(&self) -> Result<Option<MasterPlaylist>, G2gError> {
         let mut entries = Vec::new();
-        for (sink, settings) in self.streams.iter().zip(&self.settings) {
+        for sink in &self.streams {
             let Some(sink) = sink.as_ref().filter(|sink| sink.segments_written() > 0) else {
                 return Ok(None);
             };
-            // WebVTT segments have no sample entry, and CODECS names none for them
-            let entry = match settings.rendition {
-                Some(MediaType::Subtitles) => None,
-                _ => {
-                    let moov =
-                        find_box(sink.init_segment(), b"moov").ok_or(G2gError::CapsMismatch)?;
+            // WebVTT segments have no init segment, and CODECS names no sample entry for them
+            let entry = match sink.init_segment() {
+                [] => None,
+                init => {
+                    let moov = find_box(init, b"moov").ok_or(G2gError::CapsMismatch)?;
                     let trak = find_box(moov, b"trak").ok_or(G2gError::CapsMismatch)?;
                     let entries_box = sample_entries(trak).ok_or(G2gError::CapsMismatch)?;
                     Some(sample_entry_info(entries_box)?)
@@ -409,14 +405,16 @@ impl MultiInputElement for HlsMultivariantSink {
     }
 
     fn intercept_caps(&self, input: usize, upstream_caps: &Caps) -> Result<Caps, G2gError> {
-        if *upstream_caps != self.settings[input].input_caps() {
+        if !self.settings[input].input_caps().contains(upstream_caps) {
             return Err(G2gError::CapsMismatch);
         }
         Ok(upstream_caps.clone())
     }
 
     fn caps_constraint_as_input(&self, input: usize) -> CapsConstraint<'_> {
-        CapsConstraint::Accepts(CapsSet::one(self.settings[input].input_caps()))
+        CapsConstraint::Accepts(CapsSet::from_alternatives(
+            self.settings[input].input_caps(),
+        ))
     }
 
     fn configure_pipeline(
@@ -424,7 +422,7 @@ impl MultiInputElement for HlsMultivariantSink {
         input: usize,
         absolute_caps: &Caps,
     ) -> Result<ConfigureOutcome, G2gError> {
-        if *absolute_caps != self.settings[input].input_caps() {
+        if !self.settings[input].input_caps().contains(absolute_caps) {
             return Err(G2gError::CapsMismatch);
         }
         self.check_settings()?;
@@ -436,7 +434,7 @@ impl MultiInputElement for HlsMultivariantSink {
             )?);
         }
         if self.streams[input].is_none() {
-            self.streams[input] = Some(self.stream_sink(input)?);
+            self.streams[input] = Some(self.stream_sink(input, absolute_caps)?);
         }
         let sink = self.streams[input]
             .as_mut()
@@ -475,7 +473,7 @@ impl MultiInputElement for HlsMultivariantSink {
                 server.start()?;
             }
             if let PipelinePacket::CapsChanged(caps) = &packet {
-                if *caps != self.settings[input].input_caps() {
+                if !self.settings[input].input_caps().contains(caps) {
                     return Err(G2gError::CapsMismatch);
                 }
             }
