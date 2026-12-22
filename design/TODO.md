@@ -263,7 +263,6 @@ libraries installed.
 - `dashsink` low-latency DASH: write `availabilityTimeOffset` and
   `availabilityTimeComplete="false"` when `mp4mux chunk-duration` sends chunks
   ahead of the whole segment.
-- `dashsink` MPEG-TS segments, as GPAC's `muxtype=ts` writes them.
 - An MPD from an HLS playlist (GPAC's `MP4Box -mpd`, issue #290).
 - An encrypted HLS fMP4 stream plays from a launch line: `hlssrc` refuses
   `SAMPLE-AES` without a key store wired in code and refuses DRM-only

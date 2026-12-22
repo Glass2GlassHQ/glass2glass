@@ -1416,6 +1416,7 @@ impl MultiInputElement for TsMux {
                 );
                 let timing = FrameTiming {
                     pts_ns: frame.timing.pts_ns,
+                    duration_ns: frame.timing.duration_ns,
                     // one output frame is one access unit's packets, so the
                     // AU's sync flag still describes it and a downstream
                     // segmenter cuts on it. Beside a video pad only the video

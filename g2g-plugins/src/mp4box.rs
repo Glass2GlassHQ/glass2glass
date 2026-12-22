@@ -361,6 +361,16 @@ pub(crate) enum SampleEntryInfo {
     },
 }
 
+impl SampleEntryInfo {
+    pub(crate) fn codecs(&self) -> &str {
+        match self {
+            SampleEntryInfo::Video { codecs, .. }
+            | SampleEntryInfo::Audio { codecs, .. }
+            | SampleEntryInfo::Text { codecs } => codecs,
+        }
+    }
+}
+
 // ISO/IEC 14496-12 VisualSampleEntry and AudioSampleEntry fixed parts, ahead of the child boxes
 const VISUAL_SAMPLE_ENTRY_LEN: usize = 78;
 const AUDIO_SAMPLE_ENTRY_LEN: usize = 28;

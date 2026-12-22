@@ -17,14 +17,15 @@ use std::path::Path;
 use g2g_core::log::{short_type_name, LogName, LogSource};
 use g2g_core::{
     g2g_error, ByteStreamEncoding, Caps, CapsConstraint, CapsSet, ConfigureOutcome,
-    ElementMetadata, G2gError, MultiInputElement, OutputSink, PipelinePacket, PropError, PropKind,
-    PropValue, PropertySpec,
+    ElementMetadata, FrameTiming, G2gError, MultiInputElement, OutputSink, PipelinePacket,
+    PropError, PropKind, PropValue, PropertySpec,
 };
 
 use crate::cenc::{parse_pssh, parse_sinf, PLAYREADY_SYSTEM_ID, WIDEVINE_SYSTEM_ID};
+use crate::dashts::{TsInput, TsProgram};
 use crate::filesink::path_io_err;
 use crate::fmp4segment::{
-    segment_bits_per_second, track_timescales, Fmp4Segment, Fmp4Segmenter, TrackTimescale,
+    segment_bits_per_second, track_timescales, Fmp4Segmenter, MediaSegment, TrackTimescale,
 };
 use crate::h265parse::H265TileRegion;
 use crate::mp4box::{
@@ -36,9 +37,11 @@ use crate::mpd::{
     Representation, SegmentBase, SegmentSource, SegmentTemplate, TimelineEntry, TimelineRepeat,
     UtcTiming, MP4_PROTECTION_SCHEME,
 };
+use crate::mpegts::PES_CLOCK_HZ;
 use crate::textencoding::{base64_encode, uuid_text};
 
 const MEDIA_TEMPLATE: &str = "$RepresentationID$_$Number%05d$.m4s";
+const TS_MEDIA_TEMPLATE: &str = "$RepresentationID$_$Number%05d$.ts";
 const FIRST_SEGMENT_NUMBER: u64 = 1;
 const MPD_CONTENT_TYPE: &str = "application/dash+xml";
 #[cfg(feature = "http-server")]
@@ -88,6 +91,12 @@ impl SpatialRegion {
 }
 
 #[derive(Debug)]
+enum SegmentContainer {
+    Cmaf,
+    MpegTs(TsProgram),
+}
+
+#[derive(Debug)]
 struct RepresentationTrack {
     id: String,
     entry: SampleEntryInfo,
@@ -98,6 +107,7 @@ struct RepresentationTrack {
     spatial_region: Option<SpatialRegion>,
     // a tile's base, whose samples it decodes with
     dependency_id: Option<String>,
+    container: SegmentContainer,
 }
 
 // Microsoft's PlayReady DASH content protection spec: the descriptor value names the PlayReady version
@@ -105,25 +115,38 @@ const PLAYREADY_DESCRIPTOR_VALUE: &str = "MSPR 2.0";
 
 impl RepresentationTrack {
     fn mime_type(&self) -> &'static str {
-        match self.entry {
-            SampleEntryInfo::Video { .. } => "video/mp4",
-            SampleEntryInfo::Audio { .. } => "audio/mp4",
-            SampleEntryInfo::Text { .. } => "application/mp4",
+        match (&self.container, &self.entry) {
+            (SegmentContainer::MpegTs(_), SampleEntryInfo::Audio { .. }) => "audio/mp2t",
+            (SegmentContainer::MpegTs(_), _) => "video/mp2t",
+            (SegmentContainer::Cmaf, SampleEntryInfo::Video { .. }) => "video/mp4",
+            (SegmentContainer::Cmaf, SampleEntryInfo::Audio { .. }) => "audio/mp4",
+            (SegmentContainer::Cmaf, SampleEntryInfo::Text { .. }) => "application/mp4",
         }
     }
 
-    fn codecs(&self) -> &str {
-        match &self.entry {
-            SampleEntryInfo::Video { codecs, .. }
-            | SampleEntryInfo::Audio { codecs, .. }
-            | SampleEntryInfo::Text { codecs } => codecs,
+    fn streams(&self) -> &[SampleEntryInfo] {
+        match &self.container {
+            SegmentContainer::Cmaf => core::slice::from_ref(&self.entry),
+            SegmentContainer::MpegTs(program) => &program.streams,
         }
+    }
+
+    // one string per stream
+    fn codecs(&self) -> impl Iterator<Item = &str> {
+        self.streams().iter().map(SampleEntryInfo::codecs)
     }
 
     // a player switches only between Representations of one codec, language, key and picture region
     fn switchable_with(&self, other: &RepresentationTrack) -> bool {
-        content_type(&self.entry) == content_type(&other.entry)
-            && self.codecs().split('.').next() == other.codecs().split('.').next()
+        let formats = |track: &RepresentationTrack| -> Vec<String> {
+            track
+                .codecs()
+                .map(|codecs| codecs.split('.').next().unwrap_or(codecs).into())
+                .collect()
+        };
+        self.mime_type() == other.mime_type()
+            && content_type(&self.entry) == content_type(&other.entry)
+            && formats(self) == formats(other)
             && self.lang == other.lang
             && self.content_protections == other.content_protections
             && self.spatial_region == other.spatial_region
@@ -136,7 +159,11 @@ impl RepresentationTrack {
     }
 
     fn segment_name(&self, number: u64) -> String {
-        alloc::format!("{}_{number:05}.m4s", self.id)
+        let extension = match self.container {
+            SegmentContainer::Cmaf => "m4s",
+            SegmentContainer::MpegTs(_) => "ts",
+        };
+        alloc::format!("{}_{number:05}.{extension}", self.id)
     }
 
     fn on_demand_name(&self) -> String {
@@ -158,7 +185,6 @@ struct ListedSegment {
 
 #[derive(Debug)]
 struct RepresentationState {
-    segmenter: Fmp4Segmenter,
     track: RepresentationTrack,
     // the segments still on disk, oldest first
     listed: VecDeque<ListedSegment>,
@@ -166,8 +192,21 @@ struct RepresentationState {
     peak_bits_per_second: u64,
 }
 
+impl RepresentationState {
+    fn new(track: RepresentationTrack) -> Self {
+        Self {
+            track,
+            listed: VecDeque::new(),
+            next_number: FIRST_SEGMENT_NUMBER,
+            peak_bits_per_second: 0,
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 struct InputState {
+    // `Some` for an input configured with MPEG-TS caps
+    mpeg_ts: Option<TsInput>,
     // the ftyp and moov every Representation of the input shares
     init: Vec<u8>,
     // styp and prft boxes wait here until the next moof names their track
@@ -176,6 +215,8 @@ struct InputState {
     current: Option<usize>,
     // one per track of the moov, in its order, once the moov has passed the checks
     representations: Vec<RepresentationState>,
+    // one per Representation of a CMAF input
+    fmp4_segmenters: Vec<Fmp4Segmenter>,
     ended: bool,
 }
 
@@ -511,6 +552,7 @@ impl DashSink {
                 content_protections,
                 spatial_region,
                 dependency_id,
+                container: SegmentContainer::Cmaf,
             });
         }
         Ok(tracks)
@@ -556,20 +598,65 @@ impl DashSink {
                 }
             }
         }
-        self.inputs[input].representations = tracks
-            .into_iter()
-            .map(|track| RepresentationState {
-                segmenter: Fmp4Segmenter::for_track(TrackTimescale {
+        let state = &mut self.inputs[input];
+        state.fmp4_segmenters = tracks
+            .iter()
+            .map(|track| {
+                Fmp4Segmenter::for_track(TrackTimescale {
                     track_id: track.track_id,
                     timescale: track.timescale,
-                }),
-                track,
-                listed: VecDeque::new(),
-                next_number: FIRST_SEGMENT_NUMBER,
-                peak_bits_per_second: 0,
+                })
             })
             .collect();
+        state.representations = tracks.into_iter().map(RepresentationState::new).collect();
         Ok(())
+    }
+
+    // a segment names no Representation until the program's codecs are known, so it waits in the input until then
+    fn close_ts_segments(&mut self, input: usize) -> Result<(), G2gError> {
+        let state = &mut self.inputs[input];
+        let Some(ts) = &mut state.mpeg_ts else {
+            return Err(G2gError::NotConfigured);
+        };
+        if state.representations.is_empty() {
+            let Some(program) = ts.program() else {
+                return Ok(());
+            };
+            let entry = program.lead_stream().clone();
+            state.representations = Vec::from([RepresentationState::new(RepresentationTrack {
+                id: alloc::format!("{}_{input}", content_type(&entry)),
+                entry,
+                track_id: 0,
+                timescale: PES_CLOCK_HZ,
+                lang: program.language.clone(),
+                content_protections: Vec::new(),
+                spatial_region: None,
+                dependency_id: None,
+                container: SegmentContainer::MpegTs(program),
+            })]);
+        }
+        let closed = ts
+            .take_closed()
+            .map_err(|reason| self.input_refusal(input, reason))?;
+        for segment in closed {
+            self.close_segment(RepresentationIndex { input, track: 0 }, segment)?;
+        }
+        Ok(())
+    }
+
+    fn push_ts(&mut self, input: usize, bytes: &[u8], timing: FrameTiming) -> Result<(), G2gError> {
+        self.availability_start_unix.get_or_insert_with(unix_now);
+        let target_ns = self.target_duration_secs.saturating_mul(1_000_000_000);
+        if let Some(ts) = &mut self.inputs[input].mpeg_ts {
+            ts.push(bytes, timing, target_ns)
+                .map_err(|reason| self.input_refusal(input, reason))?;
+        }
+        self.close_ts_segments(input)
+    }
+
+    fn input_refusal(&self, input: usize, reason: &str) -> G2gError {
+        g2g_error!(self, "input {input}: {reason}");
+        G2gError::CapsMismatch
     }
 
     // mp4mux writes one traf per moof, and a moof of several tracks cannot be split between Representations
@@ -600,7 +687,7 @@ impl DashSink {
     fn close_segment(
         &mut self,
         index: RepresentationIndex,
-        segment: Fmp4Segment,
+        segment: MediaSegment,
     ) -> Result<(), G2gError> {
         let state = self.representation_state(index);
         let track = &state.track;
@@ -813,17 +900,25 @@ impl DashSink {
     }
 
     fn segment_template(state: &RepresentationState) -> SegmentTemplate {
+        // MPEG-TS segments start with a PAT and PMT, so they need no init segment
+        let (initialization, media, presentation_time_offset) = match &state.track.container {
+            SegmentContainer::Cmaf => (Some(state.track.init_name()), MEDIA_TEMPLATE, 0),
+            SegmentContainer::MpegTs(program) => {
+                (None, TS_MEDIA_TEMPLATE, program.pts_offset_ticks)
+            }
+        };
         let mut timeline = Vec::new();
         for segment in &state.listed {
-            append_to_timeline(&mut timeline, segment.start_ticks, segment.duration_ticks);
+            let media_time = segment.start_ticks.saturating_add(presentation_time_offset);
+            append_to_timeline(&mut timeline, media_time, segment.duration_ticks);
         }
         SegmentTemplate {
-            initialization: Some(state.track.init_name()),
-            media: String::from(MEDIA_TEMPLATE),
+            initialization,
+            media: String::from(media),
             start_number: state.listed.front().map_or(state.next_number, |s| s.number),
             duration: 0,
             timescale: state.track.timescale,
-            presentation_time_offset: 0,
+            presentation_time_offset,
             availability_time_offset: None,
             timeline,
         }
@@ -857,7 +952,7 @@ impl DashSink {
             bandwidth: state.peak_bits_per_second,
             width,
             height,
-            codecs: Some(String::from(track.codecs())),
+            codecs: Some(track.codecs().collect::<Vec<_>>().join(",")),
             supplemental_codecs: supplemental_codec.map(|supplemental| supplemental.codec.clone()),
             supplemental_profiles: supplemental_codec
                 .map(|supplemental| String::from(supplemental.brand)),
@@ -899,10 +994,19 @@ impl DashSink {
             let tile_base =
                 region.filter(|region| matches!(region, SpatialRegion::TileBase { .. }));
             let tile = region.filter(|region| matches!(region, SpatialRegion::Tile(_)));
+            let mpeg_ts = matches!(first.container, SegmentContainer::MpegTs(_));
+            let muxed = first.streams().len() > 1;
             adaptation_sets.push(AdaptationSet {
-                content_type: Some(String::from(content_type(&first.entry))),
+                content_type: (!muxed).then(|| String::from(content_type(&first.entry))),
                 lang: first.lang.clone(),
-                segment_alignment: members.len() > 1,
+                segment_alignment: mpeg_ts || members.len() > 1,
+                bitstream_switching: mpeg_ts,
+                content_components: first
+                    .streams()
+                    .iter()
+                    .filter(|_| muxed)
+                    .map(|stream| String::from(content_type(stream)))
+                    .collect(),
                 content_protections: first.content_protections.clone(),
                 essential_properties: tile_base
                     .map(SpatialRegion::descriptor)
@@ -1008,9 +1112,7 @@ impl DashSink {
         let target_ns = self.target_duration_secs.saturating_mul(1_000_000_000);
         for (track, run) in runs {
             let index = RepresentationIndex { input, track };
-            let closed = self.inputs[input].representations[track]
-                .segmenter
-                .push(&run, target_ns)?;
+            let closed = self.inputs[input].fmp4_segmenters[track].push(&run, target_ns)?;
             for segment in closed {
                 self.close_segment(index, segment)?;
             }
@@ -1019,9 +1121,14 @@ impl DashSink {
     }
 
     fn end(&mut self, input: usize) -> Result<(), G2gError> {
-        for track in 0..self.inputs[input].representations.len() {
+        if let Some(ts) = &mut self.inputs[input].mpeg_ts {
+            ts.finish()
+                .map_err(|reason| self.input_refusal(input, reason))?;
+            self.close_ts_segments(input)?;
+        }
+        for track in 0..self.inputs[input].fmp4_segmenters.len() {
             let index = RepresentationIndex { input, track };
-            if let Some(segment) = self.inputs[input].representations[track].segmenter.finish() {
+            if let Some(segment) = self.inputs[input].fmp4_segmenters[track].finish() {
                 self.close_segment(index, segment)?;
             }
         }
@@ -1084,11 +1191,13 @@ fn append_to_timeline(timeline: &mut Vec<TimelineEntry>, start: u64, duration: u
     });
 }
 
-fn accepted_caps() -> Caps {
-    Caps::ByteStream {
-        encoding: ByteStreamEncoding::IsoBmff,
-    }
-}
+const CMAF_CAPS: Caps = Caps::ByteStream {
+    encoding: ByteStreamEncoding::IsoBmff,
+};
+const MPEG_TS_CAPS: Caps = Caps::ByteStream {
+    encoding: ByteStreamEncoding::MpegTs,
+};
+const ACCEPTED_CAPS: [Caps; 2] = [CMAF_CAPS, MPEG_TS_CAPS];
 
 impl MultiInputElement for DashSink {
     type ProcessFuture<'a>
@@ -1113,25 +1222,42 @@ impl MultiInputElement for DashSink {
     }
 
     fn intercept_caps(&self, _input: usize, upstream_caps: &Caps) -> Result<Caps, G2gError> {
-        if *upstream_caps != accepted_caps() {
+        if !ACCEPTED_CAPS.contains(upstream_caps) {
             return Err(G2gError::CapsMismatch);
         }
         Ok(upstream_caps.clone())
     }
 
     fn caps_constraint_as_input(&self, _input: usize) -> CapsConstraint<'_> {
-        CapsConstraint::Accepts(CapsSet::one(accepted_caps()))
+        CapsConstraint::Accepts(CapsSet::from_alternatives(Vec::from(ACCEPTED_CAPS)))
     }
 
     fn configure_pipeline(
         &mut self,
-        _input: usize,
+        input: usize,
         absolute_caps: &Caps,
     ) -> Result<ConfigureOutcome, G2gError> {
-        if *absolute_caps != accepted_caps() {
+        if !ACCEPTED_CAPS.contains(absolute_caps) {
             return Err(G2gError::CapsMismatch);
         }
         let on_demand = self.profile == DashProfile::OnDemand;
+        let mpeg_ts = *absolute_caps == MPEG_TS_CAPS;
+        if mpeg_ts && on_demand {
+            return Err(self.input_refusal(
+                input,
+                "profile=on-demand takes CMAF only: MPEG-TS segments need profile=live",
+            ));
+        }
+        #[cfg(feature = "route")]
+        if mpeg_ts && !self.route_address.is_empty() {
+            return Err(self.input_refusal(input, "route-address sends CMAF only, not MPEG-TS"));
+        }
+        if mpeg_ts != self.inputs[input].mpeg_ts.is_some() {
+            if !self.inputs[input].representations.is_empty() {
+                return Err(self.input_refusal(input, "the container changed mid-stream"));
+            }
+            self.inputs[input].mpeg_ts = mpeg_ts.then(TsInput::default);
+        }
         if on_demand && (self.dynamic || self.max_files > 0) {
             g2g_error!(
                 self,
@@ -1154,7 +1280,7 @@ impl MultiInputElement for DashSink {
     }
 
     fn output_caps(&self) -> Result<Caps, G2gError> {
-        Ok(accepted_caps())
+        Ok(CMAF_CAPS)
     }
 
     fn is_terminal(&self) -> bool {
@@ -1165,7 +1291,7 @@ impl MultiInputElement for DashSink {
         ElementMetadata::new(
             "DASH sink",
             "Sink/File",
-            "Segments CMAF track files and writes a DASH MPD",
+            "Segments CMAF track files or MPEG-TS and writes a DASH MPD",
             crate::AARON_BOXER,
         )
     }
@@ -1186,11 +1312,21 @@ impl MultiInputElement for DashSink {
                     let slice = frame
                         .domain
                         .require_system_slice(short_type_name::<Self>())?;
-                    self.push(input, slice)
+                    match self.inputs[input].mpeg_ts {
+                        Some(_) => self.push_ts(input, slice, frame.timing),
+                        None => self.push(input, slice),
+                    }
                 }
                 PipelinePacket::Eos => self.end(input),
-                PipelinePacket::CapsChanged(caps) if caps != accepted_caps() => {
-                    Err(G2gError::CapsMismatch)
+                PipelinePacket::CapsChanged(caps) => {
+                    let configured = match self.inputs[input].mpeg_ts {
+                        Some(_) => MPEG_TS_CAPS,
+                        None => CMAF_CAPS,
+                    };
+                    if caps != configured {
+                        return Err(G2gError::CapsMismatch);
+                    }
+                    Ok(())
                 }
                 _ => Ok(()),
             }

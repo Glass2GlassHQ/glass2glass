@@ -31,7 +31,8 @@ use crate::hlssink::HlsSink;
 use crate::hlssink::{basename, PLAYLIST_CONTENT_TYPE};
 use crate::mp4box::{find_box, sample_entries, sample_entry_info, SampleEntryInfo};
 use crate::mpegts::{
-    TsDemuxer, TsPacketSplitter, STREAM_TYPE_AAC, STREAM_TYPE_H264, STREAM_TYPE_H265,
+    ElementaryStream, TsDemuxer, TsPacketSplitter, STREAM_TYPE_AAC, STREAM_TYPE_H264,
+    STREAM_TYPE_H265,
 };
 use crate::nalparse::{NalCodec, SpsGeometry};
 use crate::padprop::split_pad_name;
@@ -101,7 +102,10 @@ fn segment_extension(caps: &Caps) -> &'static str {
     }
 }
 
-fn ts_track_info(stream_type: u8, unit: &[u8]) -> Result<Option<SampleEntryInfo>, G2gError> {
+pub(crate) fn ts_track_info(
+    stream_type: u8,
+    unit: &[u8],
+) -> Result<Option<SampleEntryInfo>, G2gError> {
     let video = |codecs: Option<String>, geometry: Option<SpsGeometry>| {
         // units ahead of the first SPS name no codec
         let (Some(codecs), Some(geometry)) = (codecs, geometry) else {
@@ -131,16 +135,24 @@ fn ts_track_info(stream_type: u8, unit: &[u8]) -> Result<Option<SampleEntryInfo>
 }
 
 #[derive(Debug, Default)]
-struct TsCodecProbe {
+pub(crate) struct TsCodecProbe {
     splitter: TsPacketSplitter,
     demuxer: TsDemuxer,
     found: Vec<(u16, SampleEntryInfo)>,
     // in PMT order, once every stream is found
-    tracks: Option<Vec<SampleEntryInfo>>,
+    pub(crate) tracks: Option<Vec<SampleEntryInfo>>,
 }
 
 impl TsCodecProbe {
-    fn push(&mut self, bytes: &[u8]) -> Result<(), G2gError> {
+    // the audio and video streams, in PMT order
+    pub(crate) fn streams(&self) -> impl Iterator<Item = &ElementaryStream> {
+        self.demuxer
+            .streams()
+            .iter()
+            .filter(|stream| es_to_ts_stream(stream).is_some())
+    }
+
+    pub(crate) fn push(&mut self, bytes: &[u8]) -> Result<(), G2gError> {
         if self.tracks.is_some() {
             return Ok(());
         }
@@ -159,19 +171,12 @@ impl TsCodecProbe {
                 self.found.push((unit.pid, info));
             }
         }
-        let media_pids: Vec<u16> = self
-            .demuxer
+        let tracks: Option<Vec<SampleEntryInfo>> = self
             .streams()
-            .iter()
-            .filter(|es| es_to_ts_stream(es).is_some())
-            .map(|es| es.pid)
-            .collect();
-        let tracks: Option<Vec<SampleEntryInfo>> = media_pids
-            .iter()
-            .map(|pid| {
+            .map(|stream| {
                 self.found
                     .iter()
-                    .find(|(found, _)| found == pid)
+                    .find(|(found, _)| *found == stream.pid)
                     .map(|(_, info)| info.clone())
             })
             .collect();
@@ -356,11 +361,6 @@ impl HlsMultivariantSink {
             };
             entries.push((tracks, sink));
         }
-        let codecs = |track: &SampleEntryInfo| match track {
-            SampleEntryInfo::Video { codecs, .. }
-            | SampleEntryInfo::Audio { codecs, .. }
-            | SampleEntryInfo::Text { codecs } => codecs.clone(),
-        };
         let mut playlist = MasterPlaylist {
             variants: Vec::new(),
             renditions: Vec::new(),
@@ -401,9 +401,13 @@ impl HlsMultivariantSink {
                     });
             let rendition_tracks = named_renditions.flat_map(|(_, (other_tracks, _))| other_tracks);
             let mut variant_codecs: Vec<String> = Vec::new();
-            for track_codecs in tracks.iter().chain(rendition_tracks).map(codecs) {
-                if !variant_codecs.contains(&track_codecs) {
-                    variant_codecs.push(track_codecs);
+            for track_codecs in tracks
+                .iter()
+                .chain(rendition_tracks)
+                .map(SampleEntryInfo::codecs)
+            {
+                if !variant_codecs.iter().any(|codecs| codecs == track_codecs) {
+                    variant_codecs.push(String::from(track_codecs));
                 }
             }
             let video = tracks.iter().find_map(|track| match track {

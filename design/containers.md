@@ -2696,12 +2696,12 @@ multivariant playlist with its audio and WebVTT renditions
 ### dashsink
 
 `dashsink::DashSink` (`dash`) writes a DASH MPD and its segments. Each input pad
-takes one CMAF track file from `mp4mux cmaf=true` and becomes one Representation,
-named `video_N`, `audio_N` or `text_N` after the pad index. The
-muxers stay upstream, as with `hlssink`, so a GStreamer `dashsink` line needs an
-`mp4mux cmaf=true` added per stream. The first `ftyp` on each pad must list the
+takes one CMAF track file from `mp4mux cmaf=true`, or MPEG-TS from `mpegtsmux`
+(below), and becomes one Representation, named `video_N`, `audio_N` or `text_N`
+after the pad index. The muxers stay upstream, as with `hlssink`, so a GStreamer
+`dashsink` line needs an `mp4mux cmaf=true` added per stream. The first `ftyp` on each pad must list the
 `cmfc` brand and the `moov` must hold one `trak`, unless the pad carries an
-H.265 tile set (below). Any other input fails the push, because plain
+H.265 tile set (below). Any other MP4 input fails the push, because plain
 fragmented MP4 can mix tracks in one file and start fragments on non-sync
 samples.
 
@@ -2763,6 +2763,27 @@ names the file in a Representation `BaseURL` and addresses it with `SegmentBase`
 `indexRange` and `Initialization range`. `dashsrc` resolves a Representation's
 own `BaseURL` against the Period's, and ffprobe counts every frame through both
 the file and the MPD (`m2787_dashsink_on_demand`).
+
+A pad linked to `mpegtsmux` gets `.ts` segments instead, one Representation for
+the whole program, as GPAC's dasher writes with `muxtype=ts`
+(`m2851_dashsink_mpeg_ts`). `tssegment::TsSegmenter` cuts them, shared with
+`hlssink`, and `hlsmultivariantsink`'s `TsCodecProbe` reads each stream's codec
+from its SPS or ADTS header. Segments wait in memory until every stream has a
+codec, and the push fails after 5 s of media without one. A segment whose first
+keyframe has no SPS also fails, because a player can start at any segment, so
+the parser ahead of the muxer needs `config-interval=-1`. The Representation has
+no `initialization`, `mimeType="video/mp2t"` (`audio/mp2t` without video), one
+`codecs` entry per stream in PMT order, with `hev1` for H.265 because the
+parameter sets are in band, and a 90 kHz timescale. `mpegtsmux` adds a decoder
+delay to every PES timestamp, so the timeline's `t` includes it and
+`presentationTimeOffset` states it. GPAC writes neither. The AdaptationSet has
+`segmentAlignment` and `bitstreamSwitching`, and a `ContentComponent` per stream
+when the program has several. The MPD's profile is `mp2t-simple`, listed next to
+`isoff-live` when other pads take CMAF. `profile=on-demand`, `route-address` and
+SAMPLE-AES streams fail with an error. GPAC reads every frame of a muxed program
+and of single-stream programs. ffmpeg decodes single-stream programs to the
+source's frames, and fails on any Representation that muxes two streams, GPAC's
+included, so a player built on it needs one `mpegtsmux` per stream.
 
 A pad can also take the fragmented `mp4mux` output of an H.265 tile set, one
 `hvc2` tile base and its `hvt1` tile tracks (see H.265 tiles), which `dashsink`

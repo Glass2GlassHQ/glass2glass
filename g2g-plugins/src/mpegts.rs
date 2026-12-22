@@ -1875,7 +1875,7 @@ pub(crate) fn latest_pts_90khz(ts: &[u8]) -> Option<u64> {
         .max()
 }
 
-fn pes_start_pts(packet: &[u8; TS_PACKET_LEN]) -> Option<u64> {
+pub(crate) fn pes_start_pts(packet: &[u8; TS_PACKET_LEN]) -> Option<u64> {
     let pusi = packet[1] & 0x40 != 0;
     let afc = (packet[3] >> 4) & 0x03;
     if packet[0] != SYNC_BYTE || !pusi || afc & 0x01 == 0 {

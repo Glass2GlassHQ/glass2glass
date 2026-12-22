@@ -6,12 +6,13 @@
 
 #[path = "common/hls_mux_fixture.rs"]
 mod hls_mux_fixture;
-use hls_mux_fixture::{
-    bytestream, frame, h264_caps, mux_ts, synthetic_aus, CaptureSink, NullSink, GOP,
-};
+use hls_mux_fixture::{bytestream, frame, mux_ts, synthetic_aus, CaptureSink, NullSink, GOP};
 #[path = "common/dash_fixture.rs"]
 mod dash_fixture;
 use dash_fixture::{aac_caps, audio_access_units, cmaf_mux, mux, ADTS_FRAME};
+#[path = "common/ts_av_fixture.rs"]
+mod ts_av_fixture;
+use ts_av_fixture::{mux_av_ts, with_parameter_sets};
 
 use std::path::Path;
 
@@ -22,22 +23,14 @@ use g2g_plugins::hlsmultivariantsink::HlsMultivariantSink;
 use g2g_plugins::tsmuxn::TsMux;
 
 const GOPS: usize = 4;
-const FIXTURE: &[u8] = include_bytes!("fixtures/h264_320x192.h264");
-// the SPS of the fixture: High profile, level 1.3, 320x192
+// the SPS of the keyframes: High profile, level 1.3, 320x192
 const FIXTURE_CODECS: &str = "avc1.64000D";
 const TS_PACKET_LEN: usize = 188;
 
 type Frames = Vec<(Vec<u8>, FrameTiming)>;
 
-// every keyframe carries the fixture's SPS, so the codec probe has one to read
 fn video_access_units() -> Frames {
-    synthetic_aus(GOPS)
-        .into_iter()
-        .map(|(bytes, timing)| match timing.keyframe {
-            true => (FIXTURE.to_vec(), timing),
-            false => (bytes, timing),
-        })
-        .collect()
+    with_parameter_sets(synthetic_aus(GOPS))
 }
 
 // AAC frames of 1024 samples at 48 kHz, which interleave with the 25 fps video at uneven offsets
@@ -55,30 +48,6 @@ fn aac_frames(seconds: usize) -> Frames {
             (ADTS_FRAME.to_vec(), timing)
         })
         .collect()
-}
-
-async fn mux_av_ts(video: &[(Vec<u8>, FrameTiming)], audio: &[(Vec<u8>, FrameTiming)]) -> Frames {
-    let mut mux = TsMux::new(2);
-    mux.configure_pipeline(0, &h264_caps()).unwrap();
-    mux.configure_pipeline(1, &aac_caps()).unwrap();
-    let mut sink = CaptureSink::default();
-    let mut tagged: Vec<(usize, &(Vec<u8>, FrameTiming))> = video
-        .iter()
-        .map(|unit| (0, unit))
-        .chain(audio.iter().map(|unit| (1, unit)))
-        .collect();
-    tagged.sort_by_key(|(_, (_, timing))| timing.pts_ns);
-    for (input, (bytes, timing)) in tagged {
-        mux.process(input, frame(bytes.clone(), *timing), &mut sink)
-            .await
-            .unwrap();
-    }
-    for input in 0..2 {
-        mux.process(input, PipelinePacket::Eos, &mut sink)
-            .await
-            .unwrap();
-    }
-    sink.frames
 }
 
 fn text(value: &str) -> PropValue {

@@ -60,6 +60,9 @@ pub struct AdaptationSet {
     pub content_type: Option<String>,
     pub lang: Option<String>,
     pub segment_alignment: bool,
+    pub bitstream_switching: bool,
+    // the @contentType of each stream muxed into the Representations, empty for one stream
+    pub content_components: Vec<String>,
     pub content_protections: Vec<ContentProtection>,
     // ISO/IEC 23009-1 5.8.4.8: a player that does not know an EssentialProperty scheme skips the set
     pub essential_properties: Vec<PropertyDescriptor>,
@@ -72,6 +75,15 @@ pub struct AdaptationSet {
 pub struct PropertyDescriptor {
     pub scheme_id_uri: String,
     pub value: Option<String>,
+}
+
+impl Representation {
+    pub(crate) fn is_mpeg_ts(&self) -> bool {
+        self.mime_type
+            .as_deref()
+            .and_then(|mime_type| mime_type.split_once('/'))
+            .is_some_and(|(_, subtype)| subtype.eq_ignore_ascii_case("mp2t"))
+    }
 }
 
 impl AdaptationSet {
@@ -1038,21 +1050,33 @@ pub fn parse(xml: &str) -> Result<Mpd, MpdError> {
 // ISO/IEC 23009-1 profile for SegmentTemplate addressing
 const ISOFF_LIVE_PROFILE: &str = "urn:mpeg:dash:profile:isoff-live:2011";
 const ISOFF_ON_DEMAND_PROFILE: &str = "urn:mpeg:dash:profile:isoff-on-demand:2011";
+// MPEG-TS segments that each start with a PAT and PMT
+const MP2T_SIMPLE_PROFILE: &str = "urn:mpeg:dash:profile:mp2t-simple:2011";
 
 // isoff-live addresses media by SegmentTemplate, isoff-on-demand by one sidx-indexed file per Representation
-fn profile(mpd: &Mpd) -> Result<&'static str, MpdError> {
-    let sources = || {
+fn profile(mpd: &Mpd) -> Result<String, MpdError> {
+    let representations = || {
         mpd.periods
             .iter()
             .flat_map(|period| &period.adaptation_sets)
             .flat_map(|set| &set.representations)
-            .map(|representation| &representation.source)
     };
+    let sources = || representations().map(|representation| &representation.source);
     if sources().all(|source| matches!(source, SegmentSource::Template(_))) {
-        return Ok(ISOFF_LIVE_PROFILE);
+        // ISO/IEC 23009-1 8.1: a player of one listed profile skips the sets outside it
+        return Ok(
+            match (
+                representations().any(Representation::is_mpeg_ts),
+                representations().all(Representation::is_mpeg_ts),
+            ) {
+                (false, _) => String::from(ISOFF_LIVE_PROFILE),
+                (true, true) => String::from(MP2T_SIMPLE_PROFILE),
+                (true, false) => alloc::format!("{ISOFF_LIVE_PROFILE},{MP2T_SIMPLE_PROFILE}"),
+            },
+        );
     }
     if sources().all(|source| matches!(source, SegmentSource::Base(_))) {
-        return Ok(ISOFF_ON_DEMAND_PROFILE);
+        return Ok(String::from(ISOFF_ON_DEMAND_PROFILE));
     }
     Err(MpdError::Invalid)
 }
@@ -1179,7 +1203,18 @@ fn write_adaptation_set(out: &mut String, set: &AdaptationSet) -> Result<(), Mpd
     if set.segment_alignment {
         out.push_str(" segmentAlignment=\"true\"");
     }
+    if set.bitstream_switching {
+        out.push_str(" bitstreamSwitching=\"true\"");
+    }
     out.push_str(">\n");
+    for (index, content_type) in set.content_components.iter().enumerate() {
+        let _ = writeln!(
+            out,
+            "      <ContentComponent id=\"{}\" contentType=\"{}\"/>",
+            index + 1,
+            xml_escape(content_type)
+        );
+    }
     for protection in &set.content_protections {
         write_content_protection(out, protection);
     }
@@ -1401,6 +1436,12 @@ fn parse_period(node: Node, start_secs: f64) -> Period {
             content_type: set.attribute("contentType").map(String::from),
             lang: set.attribute("lang").map(String::from),
             segment_alignment: set.attribute("segmentAlignment") == Some("true"),
+            bitstream_switching: set.attribute("bitstreamSwitching") == Some("true"),
+            content_components: set
+                .children()
+                .filter(|n| n.has_tag_name("ContentComponent"))
+                .filter_map(|n| n.attribute("contentType").map(String::from))
+                .collect(),
             content_protections: content_protections(set),
             essential_properties: property_descriptors(set, "EssentialProperty"),
             supplemental_properties: property_descriptors(set, "SupplementalProperty"),
@@ -3016,6 +3057,8 @@ mod tests {
                         content_type: Some(String::from("video")),
                         lang: None,
                         segment_alignment: true,
+                        bitstream_switching: false,
+                        content_components: Vec::new(),
                         content_protections: Vec::from([
                             ContentProtection {
                                 scheme_id_uri: String::from(MP4_PROTECTION_SCHEME),
@@ -3061,6 +3104,8 @@ mod tests {
                         content_type: Some(String::from("video")),
                         lang: None,
                         segment_alignment: false,
+                        bitstream_switching: false,
+                        content_components: Vec::new(),
                         content_protections: Vec::new(),
                         essential_properties: Vec::new(),
                         supplemental_properties: Vec::from([PropertyDescriptor {
@@ -3081,6 +3126,8 @@ mod tests {
                         content_type: Some(String::from("text")),
                         lang: Some(String::from("eng")),
                         segment_alignment: false,
+                        bitstream_switching: false,
+                        content_components: Vec::new(),
                         content_protections: Vec::new(),
                         essential_properties: Vec::new(),
                         supplemental_properties: Vec::new(),

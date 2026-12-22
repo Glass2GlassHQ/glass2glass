@@ -127,7 +127,7 @@ pub(crate) fn track_timescales(moov: &[u8]) -> Result<Vec<TrackTimescale>, G2gEr
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Fmp4Segment {
+pub(crate) struct MediaSegment {
     pub(crate) bytes: Vec<u8>,
     pub(crate) duration_ns: u64,
     // the lead track's first tfdt and summed sample durations, in its timescale
@@ -169,11 +169,11 @@ impl Fmp4Segmenter {
         self.open_duration_ns
     }
 
-    fn take_open(&mut self) -> Option<Fmp4Segment> {
+    fn take_open(&mut self) -> Option<MediaSegment> {
         if self.open.is_empty() {
             return None;
         }
-        let segment = Fmp4Segment {
+        let segment = MediaSegment {
             bytes: core::mem::take(&mut self.open),
             duration_ns: self.open_duration_ns,
             start_ticks: self.open_start_ticks,
@@ -190,7 +190,7 @@ impl Fmp4Segmenter {
         &mut self,
         bytes: &[u8],
         target_duration_ns: u64,
-    ) -> Result<Vec<Fmp4Segment>, G2gError> {
+    ) -> Result<Vec<MediaSegment>, G2gError> {
         let mut closed = Vec::new();
         let mut consumed = 0usize;
         for (kind, payload) in boxes(bytes) {
@@ -244,7 +244,7 @@ impl Fmp4Segmenter {
         Ok(closed)
     }
 
-    pub(crate) fn finish(&mut self) -> Option<Fmp4Segment> {
+    pub(crate) fn finish(&mut self) -> Option<MediaSegment> {
         self.take_open()
     }
 }

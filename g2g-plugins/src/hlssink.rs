@@ -65,6 +65,7 @@ use crate::mp4box::{boxes, find_box, mp4_box, protected_entry_sinf, sample_entri
 use crate::multifilesink::expand;
 use crate::subparse::{write_cue_block, WEBVTT_HEADER};
 use crate::textencoding::{base64_encode, hex_encode};
+use crate::tssegment::{TsSegment, TsSegmenter};
 use g2g_core::log::short_type_name;
 
 /// # Example
@@ -93,19 +94,13 @@ pub struct HlsSink {
     segment_format: Option<SegmentFormat>,
     /// Index of the next segment file (the `location` pattern's printf field).
     index: u64,
-    /// MPEG-TS only: bytes of the segment being cut, and its duration so far.
-    open_segment: Vec<u8>,
-    open_duration_ns: u64,
+    ts: TsSegmenter,
+    // WebVTT only: the cue blocks of the open window, and where the window starts and its latest cue ends
+    open_cues: Vec<u8>,
+    cue_window_start_ns: u64,
+    last_cue_end_ns: u64,
     fmp4: Fmp4Segmenter,
     written_init_segment: Option<InitSegment>,
-    /// MPEG-TS only: the PTS the open segment starts at, the last PTS seen, and
-    /// the last inter-frame delta (the final frame's duration is not carried, so
-    /// the previous delta stands in for it).
-    segment_start_pts_ns: u64,
-    last_pts_ns: Option<u64>,
-    frame_duration_ns: u64,
-    // WebVTT only: where the latest cue of the open window ends
-    last_cue_end_ns: u64,
     playlist: MediaPlaylist,
     /// Segment files on disk in write order, for `max-files` pruning.
     on_disk: VecDeque<String>,
@@ -128,7 +123,7 @@ pub struct HlsSink {
     // empty writes no I-frame playlist
     i_frame_playlist_location: String,
     i_frame_playlist: MediaPlaylist,
-    // MPEG-TS only: the keyframes of the open segment
+    // MPEG-TS only: the keyframes of the segment being closed
     open_i_frames: Vec<KeyframeRange>,
     // the I-frame entries of each listed segment, oldest first
     i_frames_per_segment: VecDeque<usize>,
@@ -212,8 +207,10 @@ impl HlsSink {
             max_files: 10,
             segment_format: None,
             index: 0,
-            open_segment: Vec::new(),
-            open_duration_ns: 0,
+            ts: TsSegmenter::default(),
+            open_cues: Vec::new(),
+            cue_window_start_ns: 0,
+            last_cue_end_ns: 0,
             fmp4: Fmp4Segmenter::default(),
             written_init_segment: None,
             part_target_ms: 0,
@@ -232,10 +229,6 @@ impl HlsSink {
             open_i_frames: Vec::new(),
             i_frames_per_segment: VecDeque::new(),
             i_frame_peak_bits_per_second: 0,
-            segment_start_pts_ns: 0,
-            last_pts_ns: None,
-            last_cue_end_ns: 0,
-            frame_duration_ns: 0,
             playlist: empty_playlist,
             on_disk: VecDeque::new(),
             segments_written: 0,
@@ -813,51 +806,9 @@ impl HlsSink {
     #[cfg(not(feature = "http-server"))]
     fn publish_playlist(&self) {}
 
-    /// One MPEG-TS input frame: a whole access unit's packets. The keyframe flag
-    /// says whether it may open a segment.
-    fn push_ts(&mut self, bytes: &[u8], pts_ns: u64, keyframe: bool) -> Result<(), G2gError> {
-        let keyframe_offset_ns = pts_ns.saturating_sub(self.segment_start_pts_ns);
-        // an empty segment never cuts, that would write a zero-length file at the first keyframe
-        if keyframe
-            && !self.open_segment.is_empty()
-            && keyframe_offset_ns >= self.target_duration_ns()
-        {
-            // the keyframe ends the segment, the delta of an interleaved audio frame would misstate its length
-            self.open_duration_ns = keyframe_offset_ns;
-            self.close_open_ts_segment()?;
-        }
-        if self.open_segment.is_empty() {
-            self.segment_start_pts_ns = pts_ns;
-        }
-        if keyframe && !self.i_frame_playlist_location.is_empty() {
-            self.open_i_frames.push(KeyframeRange {
-                offset: self.open_segment.len() as u64,
-                length: bytes.len() as u64,
-                start_ns: pts_ns.saturating_sub(self.segment_start_pts_ns),
-            });
-        }
-        if let Some(prev) = self.last_pts_ns {
-            if pts_ns > prev {
-                self.frame_duration_ns = pts_ns - prev;
-            }
-        }
-        self.last_pts_ns = Some(pts_ns);
-        self.open_segment.extend_from_slice(bytes);
-        // Through the end of this frame: its own duration is only known once the
-        // next one arrives, so the previous delta stands in for it.
-        self.open_duration_ns = pts_ns
-            .saturating_sub(self.segment_start_pts_ns)
-            .saturating_add(self.frame_duration_ns);
-        Ok(())
-    }
-
-    fn close_open_ts_segment(&mut self) -> Result<(), G2gError> {
-        if self.open_segment.is_empty() {
-            return Ok(());
-        }
-        let segment = core::mem::take(&mut self.open_segment);
-        let duration_ns = core::mem::take(&mut self.open_duration_ns);
-        self.close_segment(&segment, duration_ns)
+    fn close_ts_segment(&mut self, segment: TsSegment) -> Result<(), G2gError> {
+        self.open_i_frames = segment.keyframes;
+        self.close_segment(&segment.bytes, segment.duration_ns)
     }
 
     // RFC 8216 3.5: X-TIMESTAMP-MAP maps cue time 0 to media time 0, which holds for an fMP4 track starting at tfdt 0
@@ -865,15 +816,15 @@ impl HlsSink {
         let mut segment =
             alloc::format!("{WEBVTT_HEADER}\nX-TIMESTAMP-MAP=MPEGTS:0,LOCAL:00:00:00.000\n\n")
                 .into_bytes();
-        segment.append(&mut self.open_segment);
-        self.segment_start_pts_ns += duration_ns;
+        segment.append(&mut self.open_cues);
+        self.cue_window_start_ns += duration_ns;
         self.close_segment(&segment, duration_ns)
     }
 
     // windows are cut on time, not on cues, so the playlist also covers the gaps between cues
     fn push_cue(&mut self, text: &[u8], pts_ns: u64, duration_ns: u64) -> Result<(), G2gError> {
         let target = self.target_duration_ns();
-        while target > 0 && pts_ns >= self.segment_start_pts_ns.saturating_add(target) {
+        while target > 0 && pts_ns >= self.cue_window_start_ns.saturating_add(target) {
             self.close_cue_window(target)?;
         }
         let end_ns = pts_ns.saturating_add(duration_ns);
@@ -884,18 +835,18 @@ impl HlsSink {
             &String::from_utf8_lossy(text),
             TextFormat::WebVtt,
         );
-        self.open_segment.extend_from_slice(block.as_bytes());
+        self.open_cues.extend_from_slice(block.as_bytes());
         self.last_cue_end_ns = self.last_cue_end_ns.max(end_ns);
         Ok(())
     }
 
     fn close_open_cue_window(&mut self) -> Result<(), G2gError> {
-        if self.open_segment.is_empty() {
+        if self.open_cues.is_empty() {
             return Ok(());
         }
         let duration_ns = self
             .last_cue_end_ns
-            .saturating_sub(self.segment_start_pts_ns);
+            .saturating_sub(self.cue_window_start_ns);
         self.close_cue_window(duration_ns)
     }
 
@@ -1085,7 +1036,10 @@ impl AsyncElement for HlsSink {
                     let timing = frame.timing;
                     match self.segment_format.ok_or(G2gError::NotConfigured)? {
                         SegmentFormat::MpegTs => {
-                            self.push_ts(slice, timing.pts_ns, timing.keyframe)?
+                            let closed = self.ts.push(slice, timing, self.target_duration_ns());
+                            if let Some(segment) = closed {
+                                self.close_ts_segment(segment)?;
+                            }
                         }
                         SegmentFormat::Fmp4 => self.push_bmff(slice)?,
                         SegmentFormat::WebVtt => {
@@ -1095,7 +1049,11 @@ impl AsyncElement for HlsSink {
                 }
                 PipelinePacket::Eos => {
                     match self.segment_format.ok_or(G2gError::NotConfigured)? {
-                        SegmentFormat::MpegTs => self.close_open_ts_segment()?,
+                        SegmentFormat::MpegTs => {
+                            if let Some(segment) = self.ts.finish() {
+                                self.close_ts_segment(segment)?;
+                            }
+                        }
                         SegmentFormat::Fmp4 => {
                             if let Some(segment) = self.fmp4.finish() {
                                 self.close_segment(&segment.bytes, segment.duration_ns)?;

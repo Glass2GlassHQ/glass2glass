@@ -1136,6 +1136,8 @@ pub mod edlsrc;
 mod fmp4segment;
 #[cfg(feature = "std")]
 pub mod hlssink;
+#[cfg(feature = "std")]
+mod tssegment;
 // HLS multivariant packager: one CMAF track file per input, one media playlist each.
 #[cfg(feature = "std")]
 pub mod hlsmultivariantsink;
@@ -1916,6 +1918,8 @@ pub mod mpd;
 // DASH packager: CMAF track files in, MPD plus segment files out.
 #[cfg(feature = "dash")]
 pub mod dashsink;
+#[cfg(feature = "dash")]
+mod dashts;
 // ROUTE (ATSC 3.0 A/331) file delivery over UDP.
 #[cfg(feature = "route")]
 mod route;
