@@ -4,10 +4,13 @@
 
 use alloc::vec::Vec;
 
+#[cfg(any(feature = "hls", feature = "dash"))]
+use g2g_core::time::ticks_to_ns;
 use g2g_core::G2gError;
 
 use crate::fmp4::{
-    parse_trun, tfdt_base_decode_time, tfhd_defaults, trun_data_offset, trun_first_sample_is_sync,
+    edit_list, edit_media_start, parse_trun, tfdt_base_decode_time, tfhd_defaults,
+    trun_data_offset, trun_first_sample_is_sync,
 };
 use crate::mp4box::{be32, boxes, boxes_at, find_box, find_path};
 
@@ -29,11 +32,27 @@ pub(crate) struct FragmentInfo {
     pub(crate) starts_with_sync_sample: bool,
     pub(crate) duration_ticks: u64,
     pub(crate) sample_count: u64,
-    // the first sample's, `None` without a tfdt
-    pub(crate) start_presentation_time: Option<u64>,
+    // the media times its samples present at, `None` without a tfdt
+    pub(crate) sample_times: Option<SampleTimes>,
     // counted from the moof start, `None` without a trun data offset or with a tfhd base data offset
     pub(crate) sample_data_offset: Option<u64>,
     pub(crate) keyframes: Vec<FragmentKeyframe>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SampleTimes {
+    pub(crate) first: u64,
+    // leading pictures present ahead of the first sample
+    pub(crate) earliest: u64,
+}
+
+impl FragmentInfo {
+    // what the fragment presents, less the media its track's edit list skips
+    pub(crate) fn presented(&self, track: &TrackTimeline) -> Option<core::ops::Range<u64>> {
+        let start = self.sample_times?.earliest;
+        let end = start.saturating_add(self.duration_ticks);
+        Some(track.presentation_time(start)..track.presentation_time(end))
+    }
 }
 
 // read from the moof's first traf
@@ -52,7 +71,19 @@ pub(crate) fn fragment_info(moof: &[u8], frame_len: usize) -> Result<FragmentInf
     let mut keyframes = Vec::new();
     let mut duration_ticks = 0u64;
     let mut data_end = 0u64;
+    let base_decode_time = tfdt_base_decode_time(traf)?;
+    let mut sample_times: Option<SampleTimes> = None;
     for (index, sample) in samples.iter().enumerate() {
+        if let Some(base) = base_decode_time {
+            let time = base
+                .saturating_add(duration_ticks)
+                .saturating_add_signed(sample.composition_offset);
+            let times = sample_times.get_or_insert(SampleTimes {
+                first: time,
+                earliest: time,
+            });
+            times.earliest = times.earliest.min(time);
+        }
         data_end += u64::from(sample.size);
         let sync = match index {
             0 => starts_with_sync_sample,
@@ -66,14 +97,12 @@ pub(crate) fn fragment_info(moof: &[u8], frame_len: usize) -> Result<FragmentInf
         }
         duration_ticks += u64::from(sample.duration);
     }
-    let first_composition_offset = samples.first().map_or(0, |s| s.composition_offset);
     Ok(FragmentInfo {
         track_id: be32(tfhd, 4)?,
         starts_with_sync_sample,
         duration_ticks,
         sample_count: samples.len() as u64,
-        start_presentation_time: tfdt_base_decode_time(traf)?
-            .map(|decode_time| decode_time.saturating_add_signed(first_composition_offset)),
+        sample_times,
         sample_data_offset,
         keyframes,
     })
@@ -89,7 +118,7 @@ pub(crate) struct KeyframeRange {
 
 pub(crate) fn keyframe_ranges(
     segment: &[u8],
-    lead_track: TrackTimescale,
+    lead_track: TrackTimeline,
 ) -> Result<Vec<KeyframeRange>, G2gError> {
     let mut ranges = Vec::new();
     let mut elapsed_ticks = 0u64;
@@ -122,13 +151,26 @@ pub(crate) fn keyframe_ranges(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct TrackTimescale {
+pub(crate) struct TrackTimeline {
     pub(crate) track_id: u32,
     pub(crate) timescale: u32,
+    // the media time its edit list presents first
+    pub(crate) media_start: u64,
 }
 
-// only tkhd and mdhd are read, so a sample entry naming an unknown codec still passes
-pub(crate) fn track_timescales(moov: &[u8]) -> Result<Vec<TrackTimescale>, G2gError> {
+impl TrackTimeline {
+    pub(crate) fn presentation_time(&self, media_time: u64) -> u64 {
+        media_time.saturating_sub(self.media_start)
+    }
+
+    #[cfg(feature = "dash")]
+    pub(crate) fn media_start_ns(&self) -> u64 {
+        ticks_to_ns(self.media_start, self.timescale)
+    }
+}
+
+// only tkhd, mdhd and elst are read, so a sample entry naming an unknown codec still passes
+pub(crate) fn track_timelines(moov: &[u8]) -> Result<Vec<TrackTimeline>, G2gError> {
     let mut out = Vec::new();
     for (kind, trak) in boxes(moov) {
         if kind != b"trak" {
@@ -143,15 +185,34 @@ pub(crate) fn track_timescales(moov: &[u8]) -> Result<Vec<TrackTimescale>, G2gEr
         if tkhd.first() != Some(&0) || mdhd.first() != Some(&0) || timescale == 0 {
             return Err(G2gError::CapsMismatch);
         }
-        out.push(TrackTimescale {
+        out.push(TrackTimeline {
             track_id,
             timescale,
+            media_start: edit_media_start(&edit_list(trak)),
         });
     }
     if out.is_empty() {
         return Err(G2gError::CapsMismatch);
     }
     Ok(out)
+}
+
+#[cfg(any(feature = "hls", feature = "dash"))]
+pub(crate) fn first_track_timeline(init: &[u8]) -> Option<TrackTimeline> {
+    let moov = find_box(init, b"moov")?;
+    track_timelines(moov).ok()?.first().copied()
+}
+
+// the earliest sample time of the track in `segment`, still counting the media its edit list skips
+#[cfg(any(feature = "hls", feature = "dash"))]
+pub(crate) fn earliest_media_ns(segment: &[u8], track: &TrackTimeline) -> Option<u64> {
+    boxes(segment)
+        .filter(|(kind, _)| *kind == b"moof")
+        .filter_map(|(_, moof)| fragment_info(moof, segment.len()).ok())
+        .filter(|fragment| fragment.track_id == track.track_id)
+        .filter_map(|fragment| Some(fragment.sample_times?.earliest))
+        .min()
+        .map(|ticks| ticks_to_ns(ticks, track.timescale))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -166,7 +227,7 @@ pub(crate) struct MediaSegment {
 #[derive(Debug, Default)]
 pub(crate) struct Fmp4Segmenter {
     init: Vec<u8>,
-    timescales: Vec<TrackTimescale>,
+    timelines: Vec<TrackTimeline>,
     // styp and prft boxes wait here until the next moof decides which segment they open
     pending_header: Vec<u8>,
     open: Vec<u8>,
@@ -180,9 +241,9 @@ pub(crate) struct Fmp4Segmenter {
 impl Fmp4Segmenter {
     // takes one track's fragments without the ftyp and moov, and times its segments by that track
     #[cfg(feature = "dash")]
-    pub(crate) fn for_track(track: TrackTimescale) -> Self {
+    pub(crate) fn for_track(track: TrackTimeline) -> Self {
         Self {
-            timescales: Vec::from([track]),
+            timelines: Vec::from([track]),
             ..Self::default()
         }
     }
@@ -191,8 +252,8 @@ impl Fmp4Segmenter {
         &self.init
     }
 
-    pub(crate) fn timescales(&self) -> &[TrackTimescale] {
-        &self.timescales
+    pub(crate) fn timelines(&self) -> &[TrackTimeline] {
+        &self.timelines
     }
 
     pub(crate) fn open_duration_ns(&self) -> u64 {
@@ -244,16 +305,22 @@ impl Fmp4Segmenter {
             match kind {
                 b"ftyp" | b"moov" => {
                     if kind == b"moov" {
-                        self.timescales = track_timescales(payload)?;
+                        self.timelines = track_timelines(payload)?;
                     }
                     self.init.extend_from_slice(whole);
                 }
                 b"styp" | b"prft" => self.pending_header.extend_from_slice(whole),
                 b"moof" => {
                     let fragment = fragment_info(payload, bytes.len())?;
-                    let due = match (self.next_cut_ticks, fragment.start_presentation_time) {
-                        (Some(cut), Some(start)) => {
-                            start.saturating_add(fragment.duration_ticks / 2) >= cut
+                    let track = *self
+                        .timelines
+                        .iter()
+                        .find(|track| track.track_id == fragment.track_id)
+                        .ok_or(G2gError::CapsMismatch)?;
+                    let presented = fragment.presented(&track);
+                    let due = match (self.next_cut_ticks, &presented) {
+                        (Some(cut), Some(span)) => {
+                            span.start.saturating_add(fragment.duration_ticks / 2) >= cut
                         }
                         _ => self.open_duration_ns >= target_duration_ns,
                     };
@@ -262,25 +329,23 @@ impl Fmp4Segmenter {
                     }
                     self.open.append(&mut self.pending_header);
                     self.open.extend_from_slice(whole);
-                    let timescale = self
-                        .timescales
-                        .iter()
-                        .find(|track| track.track_id == fragment.track_id)
-                        .map(|track| track.timescale)
-                        .ok_or(G2gError::CapsMismatch)?;
                     // The segment lasts as long as the moov's first track (the
                     // video, in an A/V file): the other tracks' fragments straddle
                     // the cut, and adding every track would double the duration.
-                    let lead_track = self.timescales.first().map(|track| track.track_id);
+                    let lead_track = self.timelines.first().map(|track| track.track_id);
                     if lead_track == Some(fragment.track_id) {
-                        if self.open_duration_ticks == 0 {
-                            self.open_start_ticks = fragment.start_presentation_time;
-                        }
-                        self.open_duration_ticks = self
-                            .open_duration_ticks
-                            .saturating_add(fragment.duration_ticks);
+                        let duration_ticks = presented
+                            .as_ref()
+                            .map_or(fragment.duration_ticks, |span| span.end - span.start);
+                        self.open_start_ticks = self
+                            .open_start_ticks
+                            .into_iter()
+                            .chain(presented.map(|span| span.start))
+                            .min();
+                        self.open_duration_ticks =
+                            self.open_duration_ticks.saturating_add(duration_ticks);
                         self.open_duration_ns = self.open_duration_ns.saturating_add(
-                            (fragment.duration_ticks as u128 * 1_000_000_000 / timescale as u128)
+                            (duration_ticks as u128 * 1_000_000_000 / track.timescale as u128)
                                 as u64,
                         );
                     }

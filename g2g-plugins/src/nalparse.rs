@@ -410,6 +410,13 @@ impl<C: NalCodec> NalParse<C> {
         #[cfg(feature = "metadata")]
         let input_pts_ns = timing.pts_ns;
         timing.pts_ns = self.stream_pts.stamp(C::CODEC, &au, timing.pts_ns);
+        // container samples are access units and carry the decode times their container has
+        if self.input_alignment != BitstreamAlignment::AccessUnit {
+            timing.dts_ns = self
+                .stream_pts
+                .decode_time(&timing)
+                .unwrap_or(FrameTiming::DTS_NONE);
+        }
         // Re-insert cached parameter sets before this AU when config-interval calls
         // for it (no-op at interval 0 or when the AU already carries them).
         let au = self.apply_config_interval(au, timing.pts_ns, timing.keyframe);

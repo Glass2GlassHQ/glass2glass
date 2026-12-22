@@ -25,7 +25,7 @@ use crate::audioframe::{ac3_header, eac3_header, mpa_header, MpaLayer};
 use crate::dolbyvision::{keyframe_colorimetry, DolbyVisionConfig, SupplementalCodec};
 use crate::filesink::path_io_err;
 use crate::fmp4::{nclx_colorimetry, parse_all_tracks, TrackKind};
-use crate::fmp4segment::{fragment_info, track_timescales, TrackTimescale};
+use crate::fmp4segment::{fragment_info, track_timelines, TrackTimeline};
 use crate::h264parse::H264Codec;
 use crate::h264util::h264_codec_string;
 use crate::h265parse::{h265_codec_string, H265Codec};
@@ -173,7 +173,7 @@ impl FrameCount {
 
 #[derive(Debug, Default)]
 struct CmafFrameRate {
-    lead_track: Option<TrackTimescale>,
+    lead_track: Option<TrackTimeline>,
     count: FrameCount,
 }
 
@@ -181,7 +181,7 @@ impl CmafFrameRate {
     fn push(&mut self, bytes: &[u8]) -> Result<(), G2gError> {
         for (kind, payload) in boxes(bytes) {
             match kind {
-                b"moov" => self.lead_track = track_timescales(payload)?.first().copied(),
+                b"moov" => self.lead_track = track_timelines(payload)?.first().copied(),
                 b"moof" => {
                     let fragment = fragment_info(payload, bytes.len())?;
                     if self.lead_track.map(|track| track.track_id) == Some(fragment.track_id) {

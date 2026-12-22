@@ -1005,7 +1005,7 @@ fn trex_defaults(moov: &[u8], track_id: u32) -> SampleDefaults {
 /// `media_time` -1, is a presentation delay, not a trim), or a malformed box: the
 /// edit list is untrusted, so anything unreadable falls back to presenting from
 /// the start.
-fn edit_media_start(edits: &[Edit]) -> u64 {
+pub(crate) fn edit_media_start(edits: &[Edit]) -> u64 {
     edits
         .iter()
         .find(|edit| edit.media_time >= 0)
@@ -1093,7 +1093,7 @@ fn edit_gaps(spans: &[Range<u64>], timescale: u32) -> Vec<EditGap> {
 }
 
 #[derive(Debug)]
-struct Edit {
+pub(crate) struct Edit {
     // movie timescale ticks
     segment_duration: u64,
     // media timescale ticks, -1 for an empty edit
@@ -1101,7 +1101,7 @@ struct Edit {
 }
 
 // the entries that fit the box, as ffmpeg reads them, none when it is missing or malformed
-fn edit_list(trak: &[u8]) -> Vec<Edit> {
+pub(crate) fn edit_list(trak: &[u8]) -> Vec<Edit> {
     let Some(elst) = find_path(trak, &[b"edts", b"elst"]) else {
         return Vec::new();
     };

@@ -329,7 +329,7 @@ impl Fmp4Demux {
                                 annexb,
                                 FrameTiming {
                                     pts_ns: s.pts_ns,
-                                    dts_ns: s.pts_ns,
+                                    dts_ns: s.dts_ns,
                                     duration_ns: s.duration_ns,
                                     capture_ns: s.pts_ns,
                                     arrival_ns: g2g_core::metrics::monotonic_ns(),

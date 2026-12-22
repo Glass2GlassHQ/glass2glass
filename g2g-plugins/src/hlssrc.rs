@@ -84,6 +84,7 @@ use crate::fetch::{
     MAX_SEGMENT_BYTES,
 };
 use crate::fmp4::{TrackHeader, TrackKind};
+use crate::fmp4segment::{earliest_media_ns, first_track_timeline, TrackTimeline};
 use crate::hls::{
     parse, ByteRange, KeyMethod, MasterPlaylist, MediaPlaylist, MediaType, Playlist, Variant,
 };
@@ -891,8 +892,7 @@ enum SegmentTimestamps {
     Fmp4(crate::fmp4::Header),
     // subtitle cues are timed on the playlist
     Text,
-    // fmp4demux reads the video track only
-    Fmp4WithoutVideo,
+    Fmp4WithoutVideo(Option<TrackTimeline>),
 }
 
 impl SegmentTimestamps {
@@ -901,7 +901,7 @@ impl SegmentTimestamps {
             Self::MpegTs => crate::tsdemux::earliest_pts_ns(segment),
             Self::Fmp4(header) => crate::fmp4::earliest_fragment_pts_ns(segment, header),
             Self::Text => Some(playlist_start_ns),
-            Self::Fmp4WithoutVideo => None,
+            Self::Fmp4WithoutVideo(track) => earliest_media_ns(segment, track.as_ref()?),
         }
     }
 }
@@ -1170,7 +1170,7 @@ impl SourceLoop for HlsSrc {
             let mut segment_timestamps = if text_mode {
                 SegmentTimestamps::Text
             } else if media.first_init_segment().is_some() {
-                SegmentTimestamps::Fmp4WithoutVideo
+                SegmentTimestamps::Fmp4WithoutVideo(None)
             } else {
                 SegmentTimestamps::MpegTs
             };
@@ -1245,7 +1245,7 @@ impl SourceLoop for HlsSrc {
                             init_tracks = tracks;
                         } else if !bytes.is_empty() {
                             segment_timestamps = crate::fmp4::parse_header(&bytes).map_or(
-                                SegmentTimestamps::Fmp4WithoutVideo,
+                                SegmentTimestamps::Fmp4WithoutVideo(first_track_timeline(&bytes)),
                                 SegmentTimestamps::Fmp4,
                             );
                             window.admit(

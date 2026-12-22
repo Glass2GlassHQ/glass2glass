@@ -91,6 +91,7 @@ use crate::fetch::{
     MAX_MANIFEST_BYTES, MAX_SEGMENT_BYTES,
 };
 use crate::fmp4::CmafChunker;
+use crate::fmp4segment::{earliest_media_ns, first_track_timeline, TrackTimeline};
 use crate::httperror::http_err;
 use crate::httpsrc::{cookie_jar, validate_cookies, COOKIES_PROPERTY};
 use crate::mpd::{
@@ -690,6 +691,7 @@ impl SourceLoop for DashSrc {
             let mut positioned = false;
             // the playing Representation's init, `None` when it has no video track or no init segment
             let mut init_header: Option<crate::fmp4::Header> = None;
+            let mut init_timeline: Option<TrackTimeline> = None;
             let mut init_tracks: Vec<crate::fmp4::TrackHeader> = Vec::new();
             let mut timeline = crate::adaptiveseek::AdaptiveTimeline::default();
             if mpd.dynamic {
@@ -818,6 +820,7 @@ impl SourceLoop for DashSrc {
 
                     if !init_emitted {
                         init_header = None;
+                        init_timeline = None;
                         init_tracks.clear();
                         if let (Some(keys), Some(playing)) = (&self.content_keys, &playing) {
                             for set in period
@@ -836,6 +839,7 @@ impl SourceLoop for DashSrc {
                                 fetch_segment(&client, &url, *init_range, FetchRetry::BUDGETED)
                                     .await?;
                             init_header = crate::fmp4::parse_header(&bytes).ok();
+                            init_timeline = first_track_timeline(&bytes);
                             if tiles.is_some() {
                                 init_tracks = crate::fmp4::parse_all_tracks(&bytes)?;
                             }
@@ -909,12 +913,14 @@ impl SourceLoop for DashSrc {
                                         && seg.byte_range.is_none()
                                         && !is_file_url(&url)
                                     {
-                                        // no bytes yet, so the media time is taken as the Period-relative time
+                                        // no bytes yet, so the media time is taken as the Period-relative time past what the edit list skips
+                                        let skipped_ns =
+                                            init_timeline.map_or(0, |track| track.media_start_ns());
                                         if let Some(segment) = timeline.segment_ahead(
                                             &*self,
                                             presentation_start_ns,
                                             core::mem::take(&mut boundary_pending),
-                                            || Some(period_time_ns),
+                                            || Some(period_time_ns.saturating_add(skipped_ns)),
                                         ) {
                                             out.push(PipelinePacket::Segment(segment)).await?;
                                         }
@@ -941,11 +947,10 @@ impl SourceLoop for DashSrc {
                                                             if mpeg_ts {
                                                                 return crate::tsdemux::earliest_pts_ns(&bytes);
                                                             }
-                                                            init_header.as_ref().and_then(|header| {
-                                                            crate::fmp4::earliest_fragment_pts_ns(
-                                                                &bytes, header,
-                                                            )
-                                                        })
+                                                            match &init_header {
+                                                                Some(header) => crate::fmp4::earliest_fragment_pts_ns(&bytes, header),
+                                                                None => earliest_media_ns(&bytes, &init_timeline?),
+                                                            }
                                                         },
                                                     );
                                                     window

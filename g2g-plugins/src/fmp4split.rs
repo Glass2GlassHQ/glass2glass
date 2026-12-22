@@ -8,6 +8,7 @@ use core::ops::Range;
 use g2g_core::G2gError;
 
 use crate::fmp4::{parse_trun, tfdt_base_decode_time, tfhd_defaults, trun_data_offset, TrunSample};
+use crate::fmp4segment::TrackTimeline;
 use crate::mp4box::{be32, box_spans, find_box, full_box, mp4_box, BOX_HEADER_LEN};
 use crate::mp4muxn::aux_info_sizes_box;
 
@@ -219,13 +220,15 @@ pub(crate) struct SyncSample {
 pub(crate) fn sync_sample_at_or_after(
     fragment: &[u8],
     presentation_time: u64,
+    track: &TrackTimeline,
 ) -> Result<Option<SyncSample>, G2gError> {
     let Some(fragment) = Fragment::parse(fragment)? else {
         return Ok(None);
     };
     let mut decode_time = fragment.base_decode_time()?;
     for (index, sample) in fragment.samples.iter().enumerate() {
-        let sample_time = decode_time.saturating_add_signed(sample.composition_offset);
+        let sample_time =
+            track.presentation_time(decode_time.saturating_add_signed(sample.composition_offset));
         if sample.sync != Some(false) && sample_time >= presentation_time {
             return Ok(Some(SyncSample {
                 index,

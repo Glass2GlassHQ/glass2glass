@@ -663,7 +663,7 @@ impl HlsSink {
             Some(SegmentFormat::Fmp4) => {
                 let lead_track = *self
                     .fmp4
-                    .timescales()
+                    .timelines()
                     .first()
                     .ok_or(G2gError::CapsMismatch)?;
                 keyframe_ranges(segment, lead_track)?
@@ -736,7 +736,7 @@ impl HlsSink {
         let Some(moof) = find_box(&media, b"moof") else {
             return Ok(());
         };
-        if self.fmp4.timescales().len() != 1 {
+        if self.fmp4.timelines().len() != 1 {
             g2g_core::g2g_error!(
                 g2g_core::log::Target::category(short_type_name::<Self>()),
                 "part-target needs a CMAF track file: set cmaf=true on the mp4mux feeding it"

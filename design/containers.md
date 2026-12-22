@@ -1496,6 +1496,29 @@ own, or one past its PTS, which `ctts` version 0 cannot express, decodes when it
 presents. A sample with no duration of its own lasts from the previous sample's
 decode time, since a reordered stream's PTS deltas skip around.
 
+A raw H.26x stream with B frames has no decode times. The parsers place each
+picture's pts by its order count, with the first picture shown at 0, so the frames
+coded ahead of it decode before 0. `h264parse`, `h265parse` and `h266parse` count
+one frame period per access unit, less the reorder depth the SPS declares, and
+leave the dts unset on the frames that fall before 0. No frame is held, and a
+stream that does not reorder, or arrives with a pts or dts, is left as it is.
+gst's `h264timestamper` moves the whole stream later instead. Fragmented `mp4mux`
+holds a reordering track until its first dts arrives (the reorder depth at most),
+counts the opening frames back from it, and moves the track later by the time that
+falls before 0. The track's edit list skips that delay, so the first frame
+presents at 0. `composition_delay` in `compositiondelay.rs` is that arithmetic.
+CMAF gets the same edit list, the form GPAC and Shaka Packager write under the
+`cmfc` brand. Negative composition offsets, which `cmf2` and DASH-IF IOP 4.3's
+bitstream switching sets need, start the video late in ffmpeg by the delay.
+`dashsink` and `hlssink` count presentation time from the edit list's media time
+(`TrackTimeline::presentation_time`), as those two packagers do, in the
+`SegmentTimeline`, the `presentationTimeOffset`, the `sidx`, the Period starts and
+the `emsg` times. An audio track's priming comes off the first segment the same way.
+A track whose first dts is ahead of its `Segment` start gets the edit list too, so a
+remux of B-frame video keeps its place against the audio.
+The progressive layout sorts the track's pts instead, which also covers a stream
+that has no dts at all.
+
 Negative composition offsets move a track's presentation times up until the
 most negative one lands on its decode time, as gst's `qtdemux` does with its
 `cslg_shift`, and `Mp4DemuxN` moves the track's edit-list segment by the same

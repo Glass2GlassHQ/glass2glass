@@ -68,6 +68,7 @@ use crate::cenc::{
     SliceParameterSets, SubsampleRule, SystemPssh, COMMON_SYSTEM_ID,
 };
 use crate::cenc::{sinf_box, CencDefaults, SampleEncryption};
+use crate::compositiondelay::{CompositionDelay, OpeningFrames, StreamReorder};
 use crate::dolbyvision::{DolbyVisionConfig, DolbyVisionSignalling};
 use crate::fmp4::{MPEG1_AUDIO_OBJECT_TYPE, MPEG4_VISUAL_OBJECT_TYPE};
 use crate::fmp4mux::{
@@ -251,6 +252,8 @@ pub struct Mp4MuxN {
     deadline: LiveMuxDeadline,
     /// Per-track accumulated decode time in that track's timescale (`tfdt`).
     decode_time: Vec<u64>,
+    // where each fragmented track's last frame stops presenting, in media ticks
+    presentation_end: Vec<u64>,
     /// Per-track previous decode time (ns), for the sample-duration delta.
     prev_dts_ns: Vec<Option<u64>>,
     // ticks where the last sample upstream gave a duration for ends
@@ -261,6 +264,9 @@ pub struct Mp4MuxN {
     /// Per-track priming the presentation skips (an AAC encoder delay, set by a
     /// demuxer from its source's edit list), written back as an `elst`.
     priming: InputPriming,
+    opening_frames: Vec<OpeningFrames>,
+    // `None` until every fragmented track knows the decode times of its opening frames
+    composition_delays: Option<Vec<CompositionDelay>>,
     /// Per-track CDP sequence counter, for a `c708` track's caption packets.
     cdp_seq: Vec<u16>,
     /// Per-track end (ns) of the last text cue written, so the run before the next
@@ -542,6 +548,14 @@ impl EncryptionSettings {
     }
 }
 
+fn decode_time_ns(timing: &FrameTiming) -> u64 {
+    // `ctts` version 0 cannot say a DTS past the PTS, so such a sample decodes when it presents
+    timing
+        .dts()
+        .filter(|&dts_ns| dts_ns <= timing.pts_ns)
+        .unwrap_or(timing.pts_ns)
+}
+
 #[derive(Debug, Clone, Copy)]
 struct EstimatedDuration {
     dts_ns: u64,
@@ -690,10 +704,13 @@ impl Mp4MuxN {
             agg: InputAggregator::new(inputs),
             deadline: LiveMuxDeadline::default(),
             decode_time: alloc::vec![0; inputs],
+            presentation_end: alloc::vec![0; inputs],
             prev_dts_ns: alloc::vec![None; inputs],
             prev_end_ticks: alloc::vec![None; inputs],
             estimated_durations: alloc::vec![None; inputs],
             priming: InputPriming::new(inputs),
+            opening_frames: alloc::vec![OpeningFrames::default(); inputs],
+            composition_delays: None,
             cdp_seq: alloc::vec![0; inputs],
             text_end_ns: alloc::vec![0; inputs],
             header_written: false,
@@ -1109,9 +1126,57 @@ impl Mp4MuxN {
                 if self.is_opus_pad(input) {
                     return u64::from(track_pre_skip(init));
                 }
-                ns_to_ticks(self.priming.priming_ns(input), init.timescale())
+                let start_ns = self.priming.priming_ns(input) + self.composition_delay_ns(input);
+                ns_to_ticks(start_ns, init.timescale())
             })
             .collect()
+    }
+
+    fn composition_delay_ns(&self, input: usize) -> u64 {
+        self.composition_delays
+            .as_ref()
+            .map_or(0, |delays| delays[input].delay_ns)
+    }
+
+    // `None` while a reordered track's opening frames wait for the first decode time behind them
+    fn settled_composition_delays(&self) -> Option<Vec<CompositionDelay>> {
+        if !self.fragmented {
+            // the progressive layout sorts out decode times with the whole track in hand
+            return Some(alloc::vec![CompositionDelay::default(); self.inputs]);
+        }
+        (0..self.inputs)
+            .map(|input| {
+                let opening = &self.opening_frames[input];
+                match self.stream_reorder(input) {
+                    None => Some(CompositionDelay::default()),
+                    Some(reorder)
+                        if opening.may_still_be_timed(reorder.depth)
+                            && !self.agg.is_ended(input) =>
+                    {
+                        None
+                    }
+                    Some(reorder) => Some(opening.composition_delay(reorder)),
+                }
+            })
+            .collect()
+    }
+
+    fn stream_reorder(&self, input: usize) -> Option<StreamReorder> {
+        let parameter_set_input = match self.kinds[input] {
+            Some(PadKind::Video {
+                codec: VideoCodec::H265Tile,
+                ..
+            }) => self.tile_base().ok()?,
+            _ => input,
+        };
+        let Some(TrackInit::Video {
+            codec, param_sets, ..
+        }) = &self.inits[parameter_set_input]
+        else {
+            return None;
+        };
+        let parameter_sets: Vec<&[u8]> = param_sets.iter().map(Vec::as_slice).collect();
+        StreamReorder::declared(*codec, &parameter_sets).filter(|reorder| reorder.depth > 0)
     }
 
     fn is_opus_pad(&self, input: usize) -> bool {
@@ -1433,16 +1498,14 @@ impl Mp4MuxN {
     async fn emit_au(
         &mut self,
         input: usize,
-        frame: Frame,
+        mut frame: Frame,
         out: &mut dyn OutputSink,
     ) -> Result<(), G2gError> {
+        if let Some(delays) = &mut self.composition_delays {
+            delays[input].apply(&mut frame.timing);
+        }
         let pts_ns = frame.timing.pts_ns;
-        // `ctts` version 0 cannot say a DTS past the PTS, so such a sample decodes when it presents
-        let dts_ns = frame
-            .timing
-            .dts()
-            .filter(|&dts_ns| dts_ns <= pts_ns)
-            .unwrap_or(pts_ns);
+        let dts_ns = decode_time_ns(&frame.timing);
         self.measure_last_duration(input, dts_ns);
         if let Some(init) = self
             .sample_entry_changes
@@ -1621,13 +1684,16 @@ impl Mp4MuxN {
                 pend.ntp = if write_prft { rtcp::ntp_now() } else { 0 };
             }
         }
+        let composition_offset = ns_to_ticks(pts_ns - dts_ns, timescale) as u32;
         pend.samples.push(PendingSample {
             bytes: sample,
             duration,
             is_sync,
-            composition_offset: ns_to_ticks(pts_ns - dts_ns, timescale) as u32,
+            composition_offset,
             encryption,
         });
+        self.presentation_end[input] = self.presentation_end[input]
+            .max(decode_time + u64::from(composition_offset) + u64::from(duration));
         pend.accum_ticks += duration as u64;
         pend.chunk_ticks += duration as u64;
         self.decode_time[input] += duration as u64;
@@ -1828,7 +1894,7 @@ impl Mp4MuxN {
             out,
             bytes,
             FrameTiming {
-                pts_ns: base_pts_ns,
+                pts_ns: base_pts_ns - self.composition_delay_ns(input),
                 ..FrameTiming::default()
             },
             &mut self.emitted,
@@ -1846,7 +1912,7 @@ impl Mp4MuxN {
         }
         let bytes = moov.build(&self.inits, |input| {
             presentation_duration(
-                self.decode_time[input],
+                self.presentation_end[input],
                 moov.media_starts[input],
                 self.timescale(input),
             )
@@ -2029,7 +2095,14 @@ impl Mp4MuxN {
                 .map(|input| {
                     self.inits[input].as_ref().map(|init| TrackTables {
                         later_sample_entries: self.later_sample_entries[input].clone(),
-                        ..track_tables(input, init, &samples, &offsets, force_co64, starts[input])
+                        ..track_tables(
+                            input,
+                            init,
+                            &samples,
+                            &offsets,
+                            force_co64,
+                            starts[input] + presentation_delays[input],
+                        )
                     })
                 })
                 .collect();
@@ -2736,7 +2809,9 @@ impl MultiInputElement for Mp4MuxN {
                         self.clean_apertures[input] =
                             frame.meta.get::<CropMeta>().map(|crop| crop.rectangle);
                     }
-                    self.priming.note_frame(input, frame.timing.pts_ns);
+                    self.priming
+                        .note_frame(input, decode_time_ns(&frame.timing));
+                    self.opening_frames[input].note_frame(&frame.timing);
                     self.sample_entry_changes.note_received(input);
                     self.agg.push(input, frame);
                 }
@@ -2789,6 +2864,12 @@ impl MultiInputElement for Mp4MuxN {
                         && !self.agg.is_ended(input)
                 })
             {
+                return Ok(());
+            }
+            if self.composition_delays.is_none() {
+                self.composition_delays = self.settled_composition_delays();
+            }
+            if self.composition_delays.is_none() {
                 return Ok(());
             }
             // Release AUs now safe to emit, in global PTS order.
@@ -2967,8 +3048,11 @@ fn track_tables(
     // stts: (count, delta) runs over the decode durations.
     let mut stts_runs: Vec<(u32, u32)> = Vec::new();
     let mut media_duration = 0u64;
+    let mut presentation_end = 0u64;
     for &i in &idx {
         let d = samples[i].duration;
+        let presents_at = media_duration + u64::from(samples[i].composition_offset);
+        presentation_end = presentation_end.max(presents_at + u64::from(d));
         media_duration += u64::from(d);
         match stts_runs.last_mut() {
             Some((n, delta)) if *delta == d => *n += 1,
@@ -3093,7 +3177,7 @@ fn track_tables(
         ]
         .concat(),
         media_duration,
-        track_duration: presentation_duration(media_duration, media_time, init.timescale()),
+        track_duration: presentation_duration(presentation_end, media_time, init.timescale()),
         later_sample_entries: Vec::new(),
     }
 }
@@ -3524,8 +3608,8 @@ pub(crate) struct TrackEdit {
     segment_duration: u64,
 }
 
-fn presentation_duration(media_duration: u64, media_time: u64, timescale: u32) -> u64 {
-    media_duration.saturating_sub(media_time) * u64::from(MOVIE_TIMESCALE)
+fn presentation_duration(presentation_end: u64, media_time: u64, timescale: u32) -> u64 {
+    presentation_end.saturating_sub(media_time) * u64::from(MOVIE_TIMESCALE)
         / u64::from(timescale.max(1))
 }
 

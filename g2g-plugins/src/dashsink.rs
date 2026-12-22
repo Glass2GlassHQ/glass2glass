@@ -28,8 +28,8 @@ use crate::dashsplice::{MediaTime, SpliceSchedule, SCTE35_INBAND_SCHEME, SPLICE_
 use crate::dashts::{TsFrame, TsInput, TsProgram};
 use crate::filesink::path_io_err;
 use crate::fmp4segment::{
-    fragment_info, segment_bits_per_second, track_timescales, Fmp4Segmenter, MediaSegment,
-    TrackTimescale,
+    fragment_info, segment_bits_per_second, track_timelines, Fmp4Segmenter, MediaSegment,
+    TrackTimeline,
 };
 use crate::fmp4split::{split_fragment, sync_sample_at_or_after, SyncSample};
 use crate::h265parse::H265TileRegion;
@@ -128,6 +128,8 @@ struct RepresentationTrack {
     entry: SampleEntryInfo,
     track_id: u32,
     timescale: u32,
+    // the media time its edit list presents first
+    media_start: u64,
     lang: Option<String>,
     content_protections: Vec<ContentProtection>,
     spatial_region: Option<SpatialRegion>,
@@ -140,6 +142,14 @@ struct RepresentationTrack {
 const PLAYREADY_DESCRIPTOR_VALUE: &str = "MSPR 2.0";
 
 impl RepresentationTrack {
+    fn timeline(&self) -> TrackTimeline {
+        TrackTimeline {
+            track_id: self.track_id,
+            timescale: self.timescale,
+            media_start: self.media_start,
+        }
+    }
+
     fn mime_type(&self) -> &'static str {
         match (&self.container, &self.entry) {
             (SegmentContainer::MpegTs(_), SampleEntryInfo::Audio { .. }) => "audio/mp2t",
@@ -701,9 +711,9 @@ impl DashSink {
             }
             _ => None,
         };
-        let timescales = track_timescales(moov)?;
+        let timelines = track_timelines(moov)?;
         let mut tracks = Vec::new();
-        for (index, (trak, track_timescale)) in traks.iter().zip(timescales).enumerate() {
+        for (index, (trak, timeline)) in traks.iter().zip(timelines).enumerate() {
             let entries = sample_entries(trak).ok_or(G2gError::CapsMismatch)?;
             let mdhd = find_path(trak, &[b"mdia", b"mdhd"]).ok_or(G2gError::CapsMismatch)?;
             let content_protections =
@@ -719,12 +729,12 @@ impl DashSink {
                     g2g_error!(
                         self,
                         "input {input}: tile track {} states no tile region",
-                        track_timescale.track_id
+                        timeline.track_id
                     );
                     G2gError::CapsMismatch
                 })?;
                 (
-                    alloc::format!("{lead_id}_{}", track_timescale.track_id),
+                    alloc::format!("{lead_id}_{}", timeline.track_id),
                     tile_sample_entry_info(entries, &lead_entry)?,
                     Some(SpatialRegion::Tile(region)),
                     Some(lead_id.clone()),
@@ -733,8 +743,9 @@ impl DashSink {
             tracks.push(RepresentationTrack {
                 id,
                 entry,
-                track_id: track_timescale.track_id,
-                timescale: track_timescale.timescale,
+                track_id: timeline.track_id,
+                timescale: timeline.timescale,
+                media_start: timeline.media_start,
                 lang,
                 content_protections,
                 spatial_region,
@@ -804,12 +815,7 @@ impl DashSink {
         let state = &mut self.inputs[input];
         state.fmp4_segmenters = tracks
             .iter()
-            .map(|track| {
-                Fmp4Segmenter::for_track(TrackTimescale {
-                    track_id: track.track_id,
-                    timescale: track.timescale,
-                })
-            })
+            .map(|track| Fmp4Segmenter::for_track(track.timeline()))
             .collect();
         state.representations = tracks.into_iter().map(RepresentationState::new).collect();
         Ok(())
@@ -831,6 +837,7 @@ impl DashSink {
                 entry,
                 track_id: 0,
                 timescale: PES_CLOCK_HZ,
+                media_start: 0,
                 lang: program.language.clone(),
                 content_protections: Vec::new(),
                 spatial_region: None,
@@ -1574,11 +1581,15 @@ impl DashSink {
         pts_ns: u64,
     ) -> Result<bool, G2gError> {
         let state = &mut self.inputs[input];
-        let timescale = state.representations[track].track.timescale;
-        let Some(start) = fragment_span(run, timescale)?.map(|span| span.start_ns) else {
+        let timeline = state.representations[track].track.timeline();
+        let Some(moof) = find_box(run, b"moof") else {
             return Ok(false);
         };
-        let media_lag_ns = i128::from(pts_ns) - i128::from(start);
+        let Some(times) = fragment_info(moof, run.len())?.sample_times else {
+            return Ok(false);
+        };
+        let first_ns = ticks_to_ns(timeline.presentation_time(times.first), timeline.timescale);
+        let media_lag_ns = i128::from(pts_ns) - i128::from(first_ns);
         state.media_lag_ns = Some(media_lag_ns);
         let early_cues = core::mem::take(&mut state.early_cues);
         for cue in &early_cues {
@@ -1632,8 +1643,8 @@ impl DashSink {
             return Ok(false);
         };
         Ok(run
-            .span(state.track.timescale)?
-            .is_some_and(|span| span.end_ns > splice_ns + SPLICE_TOLERANCE_NS))
+            .end_ns(&state.track.timeline())?
+            .is_some_and(|end_ns| end_ns > splice_ns + SPLICE_TOLERANCE_NS))
     }
 
     // a new Period starts at the lead input's first keyframe at or after the splice time, and media of the other inputs past the splice time waits for it
@@ -1647,7 +1658,7 @@ impl DashSink {
             }
             return self.feed(index, run);
         }
-        let timescale = self.representation_state(index).track.timescale;
+        let timeline = self.representation_state(index).track.timeline();
         let mut started = false;
         while let Some(splice_ns) = self.splices.next_splice_ns() {
             // an input that is already past the splice time cannot be cut there
@@ -1657,12 +1668,12 @@ impl DashSink {
                 .map(|other| self.representation_state(other).fed_end_ns)
                 .fold(splice_ns, u64::max)
                 .saturating_sub(SPLICE_TOLERANCE_NS);
-            let Some(sample) = run.sync_sample_at_or_after(earliest_ns, timescale)? else {
+            let Some(sample) = run.sync_sample_at_or_after(earliest_ns, &timeline)? else {
                 break;
             };
             self.splices.start_period(MediaTime {
                 ticks: sample.presentation_time,
-                timescale,
+                timescale: timeline.timescale,
             });
             started = true;
             if let MediaRun::Fmp4(fragment) = run {
@@ -1699,8 +1710,8 @@ impl DashSink {
 
     fn feed(&mut self, index: RepresentationIndex, run: MediaRun) -> Result<(), G2gError> {
         let state = &mut self.inputs[index.input].representations[index.track];
-        if let Some(span) = run.span(state.track.timescale)? {
-            state.fed_end_ns = span.end_ns;
+        if let Some(end_ns) = run.end_ns(&state.track.timeline())? {
+            state.fed_end_ns = end_ns;
         }
         match run {
             MediaRun::Fmp4(fragment) => self.feed_fragment(index, fragment),
@@ -1714,13 +1725,14 @@ impl DashSink {
         index: RepresentationIndex,
         mut run: Vec<u8>,
     ) -> Result<(), G2gError> {
-        let timescale = self.representation_state(index).track.timescale;
+        let timeline = self.representation_state(index).track.timeline();
         loop {
             let next_period = self.representation_state(index).period + 1;
             let Some(start) = self.splices.period_start(next_period) else {
                 break;
             };
-            let Some(sample) = sync_sample_at_or_after(&run, start.ticks_in(timescale))? else {
+            let start_ticks = start.ticks_in(timeline.timescale);
+            let Some(sample) = sync_sample_at_or_after(&run, start_ticks, &timeline)? else {
                 break;
             };
             let split = split_fragment(run, sample.index)?;
@@ -1871,54 +1883,43 @@ impl DashSink {
 }
 
 impl MediaRun {
-    fn span(&self, timescale: u32) -> Result<Option<FragmentSpan>, G2gError> {
+    // `None` without a moof, the rest of a fragment whose moof came in an earlier frame
+    fn end_ns(&self, track: &TrackTimeline) -> Result<Option<u64>, G2gError> {
         // tsmux output can lack durations, and a frame at the splice time has to reach past it
         const SHORTEST_FRAME_NS: u64 = 3 * SPLICE_TOLERANCE_NS;
         match self {
-            MediaRun::Fmp4(fragment) => fragment_span(fragment, timescale),
-            MediaRun::MpegTs(TsFrame { timing, .. }) => Ok(Some(FragmentSpan {
-                start_ns: timing.pts_ns,
-                end_ns: timing
+            MediaRun::Fmp4(fragment) => {
+                let Some(moof) = find_box(fragment, b"moof") else {
+                    return Ok(None);
+                };
+                let presented = fragment_info(moof, fragment.len())?.presented(track);
+                Ok(presented.map(|span| ticks_to_ns(span.end, track.timescale)))
+            }
+            MediaRun::MpegTs(TsFrame { timing, .. }) => Ok(Some(
+                timing
                     .pts_ns
                     .saturating_add(timing.duration_ns.max(SHORTEST_FRAME_NS)),
-            })),
+            )),
         }
     }
 
     fn sync_sample_at_or_after(
         &self,
         media_ns: u64,
-        timescale: u32,
+        track: &TrackTimeline,
     ) -> Result<Option<SyncSample>, G2gError> {
         match self {
             MediaRun::Fmp4(fragment) => {
-                sync_sample_at_or_after(fragment, ns_to_ticks(media_ns, timescale))
+                sync_sample_at_or_after(fragment, ns_to_ticks(media_ns, track.timescale), track)
             }
             MediaRun::MpegTs(TsFrame { timing, .. }) => Ok((timing.keyframe
                 && timing.pts_ns >= media_ns)
                 .then(|| SyncSample {
                     index: 0,
-                    presentation_time: ns_to_ticks(timing.pts_ns, timescale),
+                    presentation_time: ns_to_ticks(timing.pts_ns, track.timescale),
                 })),
         }
     }
-}
-
-struct FragmentSpan {
-    start_ns: u64,
-    end_ns: u64,
-}
-
-// `None` without a moof, the rest of a fragment whose moof came in an earlier frame
-fn fragment_span(run: &[u8], timescale: u32) -> Result<Option<FragmentSpan>, G2gError> {
-    let Some(moof) = find_box(run, b"moof") else {
-        return Ok(None);
-    };
-    let fragment = fragment_info(moof, run.len())?;
-    Ok(fragment.start_presentation_time.map(|start| FragmentSpan {
-        start_ns: ticks_to_ns(start, timescale),
-        end_ns: ticks_to_ns(start.saturating_add(fragment.duration_ticks), timescale),
-    }))
 }
 
 // ISO/IEC 23009-1 UTCTiming scheme: an HTTP GET returning an xs:dateTime

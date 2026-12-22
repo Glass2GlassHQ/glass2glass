@@ -155,7 +155,7 @@ pub(crate) fn every_track_header_ready<I, T>(
 #[cfg(feature = "std")]
 #[derive(Debug)]
 pub(crate) struct InputPriming {
-    first_pts_ns: Vec<Option<u64>>,
+    first_media_ns: Vec<Option<u64>>,
     segment_start_ns: Vec<u64>,
     segment_stop_ns: Vec<Option<u64>>,
 }
@@ -164,7 +164,7 @@ pub(crate) struct InputPriming {
 impl InputPriming {
     pub(crate) fn new(inputs: usize) -> Self {
         Self {
-            first_pts_ns: vec![None; inputs],
+            first_media_ns: vec![None; inputs],
             segment_start_ns: vec![0; inputs],
             segment_stop_ns: vec![None; inputs],
         }
@@ -189,17 +189,17 @@ impl InputPriming {
         self.segment_start_ns[input] = start_ns;
     }
 
-    pub(crate) fn note_frame(&mut self, input: usize, pts_ns: u64) {
-        self.first_pts_ns[input].get_or_insert(pts_ns);
+    pub(crate) fn note_frame(&mut self, input: usize, media_ns: u64) {
+        self.first_media_ns[input].get_or_insert(media_ns);
     }
 
     #[cfg(feature = "metadata")]
     pub(crate) fn has_frame(&self, input: usize) -> bool {
-        self.first_pts_ns[input].is_some()
+        self.first_media_ns[input].is_some()
     }
 
     pub(crate) fn priming_ns(&self, input: usize) -> u64 {
-        let first = self.first_pts_ns[input].unwrap_or(0);
+        let first = self.first_media_ns[input].unwrap_or(0);
         self.segment_start_ns[input].saturating_sub(first)
     }
 }

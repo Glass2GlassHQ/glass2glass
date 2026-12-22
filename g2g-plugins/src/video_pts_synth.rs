@@ -17,6 +17,8 @@ pub(crate) struct ElementaryStreamPts {
     synth: VideoPtsSynth,
     started: bool,
     latest_pts_90khz: Option<u64>,
+    source_timed: bool,
+    elapsed_90khz: u64,
     packed_vops: crate::mpeg4videoparse::PackedVops,
 }
 
@@ -42,6 +44,7 @@ impl ElementaryStreamPts {
     // An unstamped first unit opens the timeline at 0, as gst's baseparse does.
     pub(crate) fn stamp(&mut self, codec: VideoCodec, au: &[u8], pts_ns: u64) -> u64 {
         let source_pts_ns = source_pts(pts_ns);
+        self.source_timed |= source_pts_ns.is_some();
         let mut pts_90khz = source_pts_ns.map(|ns| ns_to_ticks(ns, PES_CLOCK_HZ));
         if !self.started {
             self.started = true;
@@ -64,6 +67,28 @@ impl ElementaryStreamPts {
         source_pts_ns
             .or(pts_90khz.map(|ticks| ticks_to_ns(ticks, PES_CLOCK_HZ)))
             .unwrap_or(FrameTiming::PTS_NONE)
+    }
+
+    // the decode time of the unit `stamp` just gave `timing.pts_ns`, `None` for one that decodes before the stream's zero
+    pub(crate) fn decode_time(&mut self, timing: &FrameTiming) -> Option<u64> {
+        if let Some(source_dts_ns) = timing.dts() {
+            self.source_timed = true;
+            return Some(source_dts_ns);
+        }
+        let period = self.synth.period_90?;
+        let decoded_90khz = self.elapsed_90khz;
+        self.elapsed_90khz = decoded_90khz.saturating_add(period);
+        let reorder_depth = u64::from(self.synth.declared_reorder_frames?);
+        // H.264 fields are access units of their own, so a count of units is not a count of frames
+        let units_are_frames = !self.synth.poc.codes_h264_fields();
+        if reorder_depth == 0 || self.source_timed || !units_are_frames {
+            return None;
+        }
+        let pts_ns = timing.pts()?;
+        decoded_90khz
+            .checked_sub(period.saturating_mul(reorder_depth))
+            .map(|ticks| ticks_to_ns(ticks, PES_CLOCK_HZ))
+            .filter(|&dts_ns| dts_ns <= pts_ns)
     }
 }
 
@@ -224,6 +249,7 @@ pub(crate) struct VideoPtsSynth {
     /// Whether the SPS proved coded order is display order. `None` until one
     /// parses; the per-unit period path runs only on `Some(true)`.
     presents_in_decode_order: Option<bool>,
+    declared_reorder_frames: Option<u8>,
     /// Frame period in 90 kHz ticks.
     period_90: Option<u64>,
     /// Whether `period_90` came from the SPS VUI timing info. A measured period
@@ -313,15 +339,11 @@ impl VideoPtsSynth {
     /// Re-read the SPS this access unit carries, if any. Every unit is scanned,
     /// since parameter sets travel in band and may change mid-stream.
     fn read_sps(&mut self, codec: VideoCodec, au: &[u8]) {
-        use crate::nalparse::NalCodec;
-        let info = match codec {
-            VideoCodec::H265 => crate::h265parse::H265Codec::extract_sps_info(au),
-            VideoCodec::H266 => crate::h266parse::H266Codec::extract_sps_info(au),
-            _ => crate::h264parse::H264Codec::extract_sps_info(au),
-        };
-        let Some(info) = info else {
+        let nals: Vec<&[u8]> = crate::annexb::nal_units_any(au).collect();
+        let Some(info) = sps_geometry(codec, &nals) else {
             return;
         };
+        self.declared_reorder_frames = info.declared_reorder_frames;
         self.presents_in_decode_order = Some(info.presents_in_decode_order);
         if let Some(poc) = info.poc {
             self.poc.set_sps(poc);
@@ -390,6 +412,19 @@ impl VideoPtsSynth {
             return;
         };
         self.mpeg2.stamp(au, pts_90khz, dts_90khz, period);
+    }
+}
+
+pub(crate) fn sps_geometry(
+    codec: VideoCodec,
+    nals: &[&[u8]],
+) -> Option<crate::nalparse::SpsGeometry> {
+    use crate::nalparse::NalCodec;
+    match codec {
+        VideoCodec::H264 => crate::h264parse::H264Codec::sps_info(nals),
+        VideoCodec::H265 => crate::h265parse::H265Codec::sps_info(nals),
+        VideoCodec::H266 => crate::h266parse::H266Codec::sps_info(nals),
+        _ => None,
     }
 }
 

@@ -2548,19 +2548,17 @@ fn av2_frames(track: u64, units: Vec<TimedUnit>, shift_ns: u64) -> impl Iterator
 
 // the frames a picture may present after later-decoded ones, the depth gst's h264timestamper uses
 fn reorder_depth(codec: MkvCodec, codec_private: &[u8]) -> Option<usize> {
-    use crate::nalparse::NalCodec;
-    let record = match codec {
-        MkvCodec::H264 => crate::annexb::parse_avcc(codec_private).ok()?,
-        MkvCodec::H265 => crate::annexb::parse_hvcc(codec_private).ok()?,
-        MkvCodec::H266 => crate::annexb::parse_vvcc(codec_private).ok()?,
+    use g2g_core::VideoCodec;
+    let (video_codec, record) = match codec {
+        MkvCodec::H264 => (VideoCodec::H264, crate::annexb::parse_avcc(codec_private)),
+        MkvCodec::H265 => (VideoCodec::H265, crate::annexb::parse_hvcc(codec_private)),
+        MkvCodec::H266 => (VideoCodec::H266, crate::annexb::parse_vvcc(codec_private)),
         _ => return None,
     };
+    let record = record.ok()?;
     let nals: Vec<&[u8]> = record.parameter_sets.iter().map(Vec::as_slice).collect();
-    let declared = match codec {
-        MkvCodec::H264 => crate::h264parse::H264Codec::sps_info(&nals)?.declared_reorder_frames,
-        MkvCodec::H266 => crate::h266parse::H266Codec::sps_info(&nals)?.declared_reorder_frames,
-        _ => crate::h265parse::H265Codec::sps_info(&nals)?.declared_reorder_frames,
-    };
+    let declared =
+        crate::video_pts_synth::sps_geometry(video_codec, &nals)?.declared_reorder_frames;
     let depth = match (declared, codec) {
         (Some(declared), _) => declared,
         (None, MkvCodec::H264) => {

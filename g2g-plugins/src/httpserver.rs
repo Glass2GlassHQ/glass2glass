@@ -25,7 +25,7 @@ use tokio::sync::mpsc;
 
 use crate::abortondrop::AbortOnDrop;
 use crate::filesink::io_err;
-use crate::fmp4segment::{fragment_info, track_timescales};
+use crate::fmp4segment::{fragment_info, track_timelines};
 use crate::httprequest::{read_request, HttpRequest};
 use crate::mp4box::boxes;
 
@@ -692,7 +692,7 @@ fn fmp4_prefix_for(
                 }
                 carries_init = true;
                 if kind == b"moov" {
-                    *lead_track = track_timescales(payload)?
+                    *lead_track = track_timelines(payload)?
                         .first()
                         .map(|track| track.track_id);
                 }

@@ -1067,9 +1067,14 @@ pub struct AccessUnitPoc {
     h264: H264PocState,
     h265: H265PocState,
     h266: H266PocState,
+    codes_h264_fields: bool,
 }
 
 impl AccessUnitPoc {
+    pub(crate) fn codes_h264_fields(&self) -> bool {
+        self.codes_h264_fields
+    }
+
     /// Adopt the order-count fields of a newly parsed sequence parameter set.
     pub fn set_sps(&mut self, sps: SpsPocParams) {
         if self.sps.as_ref() == Some(&sps) {
@@ -1150,6 +1155,7 @@ impl AccessUnitPoc {
                     if slice.first_mb_in_slice != 0 {
                         continue;
                     }
+                    self.codes_h264_fields |= slice.field_pic_flag;
                     poc = Some(self.h264.compute(&sps.h264_context(), &slice));
                 }
                 _ => {}
