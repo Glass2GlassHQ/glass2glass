@@ -35,7 +35,7 @@ use crate::mp4box::{
 use crate::mpd::{
     write_mpd, AdaptationSet, ByteRange, ContentProtection, Mpd, Period, PropertyDescriptor,
     Representation, SegmentBase, SegmentSource, SegmentTemplate, TimelineEntry, TimelineRepeat,
-    UtcTiming, MP4_PROTECTION_SCHEME,
+    UtcTiming, MP4_PROTECTION_SCHEME, SPATIAL_RELATIONSHIP_SCHEME,
 };
 use crate::mpegts::PES_CLOCK_HZ;
 use crate::textencoding::{base64_encode, uuid_text};
@@ -59,7 +59,6 @@ enum DashProfile {
 }
 
 // ISO/IEC 23009-1 Annex H spatial relationship description
-const SPATIAL_RELATIONSHIP_SCHEME: &str = "urn:mpeg:dash:srd:2014";
 const SPATIAL_SOURCE_ID: u32 = 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -412,6 +412,8 @@ pub struct Mp4DemuxN {
     /// and every sample in a fragment, emit per fragment), `Some(false)` parse
     /// whole at `Eos`, `None` until the `moov` is buffered.
     fragmented: Option<bool>,
+    // where the moov behind `tracks` sits in the source stream
+    moov_at: u64,
     fragment_starts: FragmentStarts,
     tile_sets: TileSets,
     ports: Vec<PortTrack>,
@@ -662,6 +664,7 @@ impl Mp4DemuxN {
             buf: Vec::new(),
             tracks: None,
             fragmented: None,
+            moov_at: 0,
             fragment_starts: FragmentStarts::default(),
             tile_sets: TileSets::default(),
             ports,
@@ -1045,6 +1048,10 @@ impl Mp4DemuxN {
                 self.progressive = Some(stream);
             }
             self.fragmented = Some(fragmented);
+            let moov_at = boxes_at(&self.buf)
+                .find_map(|(kind, _, at)| (kind == b"moov").then_some(at))
+                .expect("the moov was just read");
+            self.moov_at = self.drained.saturating_add(moov_at as u64);
             self.tile_sets.read_tracks(&tracks)?;
             self.tracks = Some(tracks);
             if self.read_moov_past_mdat {
@@ -1125,6 +1132,37 @@ impl Mp4DemuxN {
                     self.emit_fragment(&forwarded, start..end, samples, out)
                         .await?;
                     off = end;
+                    consumed = off;
+                }
+                // an adaptive source sends the init segment again when it switches quality
+                b"moov" if self.drained.saturating_add(off as u64) != self.moov_at => {
+                    let samples = self.tile_sets.finish()?;
+                    self.emit_fragment(&forwarded, off..off, samples, out)
+                        .await?;
+                    let mut read = parse_all_tracks(&self.buf[off..off + size])?;
+                    follow_composition_shifts(&mut read, &self.fragment_starts);
+                    self.resolve_ports(&read)?;
+                    self.tile_sets.read_tracks(&read)?;
+                    for (port, track_id) in self.port_track_ids.iter().enumerate() {
+                        let kind = |tracks: &[TrackHeader]| {
+                            tracks
+                                .iter()
+                                .find(|track| Some(track.track_id) == *track_id)
+                                .map(|track| track.kind.clone())
+                        };
+                        let (before, after) = (kind(&tracks), kind(&read));
+                        if before != after {
+                            self.need_config[port] = true;
+                            if before.map(|kind| real_caps(&kind))
+                                != after.map(|kind| real_caps(&kind))
+                            {
+                                self.announced[port] = false;
+                            }
+                        }
+                    }
+                    tracks = read;
+                    forwarded = self.forwarded_tracks(&tracks);
+                    off += size;
                     consumed = off;
                 }
                 // ftyp / styp / sidx / moov / free: skip and let it be drained.

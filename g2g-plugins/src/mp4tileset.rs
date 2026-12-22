@@ -5,6 +5,8 @@
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 
+#[cfg(feature = "dash")]
+use g2g_core::time::ns_to_ticks;
 use g2g_core::time::ticks_to_ns;
 use g2g_core::{G2gError, VideoCodec};
 
@@ -13,6 +15,8 @@ use crate::fmp4::{tfdt_base_decode_time, tfhd_defaults, Sample, TrackHeader, Tra
 use crate::h265tilejoin::H265TileJoiner;
 use crate::h265tilesplit::DroppedTiles;
 use crate::mp4box::{be32, boxes, find_box};
+#[cfg(feature = "dash")]
+use crate::mp4box::{full_box, mp4_box};
 
 // GPAC's tileagg gives up on a tile after ten seconds
 const MAX_TILE_WAIT_NS: u64 = 10_000_000_000;
@@ -241,6 +245,30 @@ impl TileSets {
 
 // ISO/IEC 14496-12 8.8.7: the fragment covers its default sample duration and holds no sample
 const DURATION_IS_EMPTY: u32 = 0x01_0000;
+
+#[cfg(feature = "dash")]
+pub(crate) fn absent_track_fragment(
+    track: &TrackHeader,
+    decode_span_ns: core::ops::Range<u64>,
+) -> Vec<u8> {
+    const DEFAULT_SAMPLE_DURATION_PRESENT: u32 = 0x08;
+    let start = ns_to_ticks(decode_span_ns.start, track.timescale);
+    let end = ns_to_ticks(decode_span_ns.end, track.timescale);
+    let duration = u32::try_from(end.saturating_sub(start)).unwrap_or(u32::MAX);
+    let tfhd = [track.track_id.to_be_bytes(), duration.to_be_bytes()].concat();
+    let traf = [
+        full_box(
+            b"tfhd",
+            0,
+            DURATION_IS_EMPTY | DEFAULT_SAMPLE_DURATION_PRESENT,
+            &tfhd,
+        ),
+        full_box(b"tfdt", 1, 0, &start.to_be_bytes()),
+    ]
+    .concat();
+    let mfhd = full_box(b"mfhd", 0, 0, &0u32.to_be_bytes());
+    mp4_box(b"moof", &[mfhd, mp4_box(b"traf", &traf)].concat())
+}
 
 // None for a moof with samples in any of its track fragments
 pub(crate) fn absent_samples(moof: &[u8]) -> Option<Vec<AbsentSamples>> {

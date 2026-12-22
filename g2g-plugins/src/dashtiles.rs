@@ -1,0 +1,478 @@
+// Copyright (C) 2026 Aaron Boxer <boxerab@protonmail.com>
+//
+// SPDX-License-Identifier: MPL-2.0
+
+use alloc::boxed::Box;
+use alloc::string::String;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::future::Future;
+use core::str::FromStr;
+use std::sync::Mutex;
+
+use g2g_core::log::LogSource;
+use g2g_core::runtime::join_all;
+use g2g_core::time::ticks_to_ns;
+use g2g_core::{g2g_debug, g2g_warn, G2gError};
+
+use crate::dashsrc::{fetch_segment, load_rep, representation_base, seg_url};
+use crate::fetch::{is_origin_failure, FetchRetry};
+use crate::fmp4::{moof_samples, FragmentStarts, TrackHeader};
+use crate::hls::select_by_bandwidth;
+use crate::mp4box::{be32, boxes, find_box};
+use crate::mp4tileset::absent_track_fragment;
+use crate::mpd::{
+    AdaptationSet, ByteRange, LiveEdge, Period, Representation, ResolvedSegment,
+    SPATIAL_RELATIONSHIP_SCHEME,
+};
+
+// in the coordinates of the MPD's SRD descriptors, luma samples for an H.265 tile set
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VisibleRegion {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl VisibleRegion {
+    fn overlaps(&self, other: &VisibleRegion) -> bool {
+        let overlap = |start: u32, length: u32, other_start: u32, other_length: u32| {
+            u64::from(start) < u64::from(other_start) + u64::from(other_length)
+                && u64::from(other_start) < u64::from(start) + u64::from(length)
+        };
+        overlap(self.x, self.width, other.x, other.width)
+            && overlap(self.y, self.height, other.y, other.height)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InvalidVisibleRegion;
+
+impl FromStr for VisibleRegion {
+    type Err = InvalidVisibleRegion;
+
+    fn from_str(text: &str) -> Result<Self, InvalidVisibleRegion> {
+        let numbers: Vec<u32> = text
+            .split(',')
+            .map(|number| number.trim().parse().map_err(|_| InvalidVisibleRegion))
+            .collect::<Result<_, _>>()?;
+        match numbers[..] {
+            [x, y, width, height] if width > 0 && height > 0 => Ok(Self {
+                x,
+                y,
+                width,
+                height,
+            }),
+            _ => Err(InvalidVisibleRegion),
+        }
+    }
+}
+
+impl core::fmt::Display for VisibleRegion {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{},{},{},{}", self.x, self.y, self.width, self.height)
+    }
+}
+
+// every clone sets the region of the same DashSrc, while it plays too
+#[derive(Debug, Clone, Default)]
+pub struct VisibleRegionController {
+    // None shows the whole picture
+    region: Arc<Mutex<Option<VisibleRegion>>>,
+}
+
+impl VisibleRegionController {
+    pub fn show(&self, region: Option<VisibleRegion>) {
+        *self.region.lock().expect("visible region lock poisoned") = region;
+    }
+
+    pub fn visible_region(&self) -> Option<VisibleRegion> {
+        *self.region.lock().expect("visible region lock poisoned")
+    }
+}
+
+// source_id, object_x, object_y, object_width, object_height of ISO/IEC 23009-1 Annex H
+fn spatial_region(set: &AdaptationSet) -> Option<VisibleRegion> {
+    let descriptor = set
+        .supplemental_properties
+        .iter()
+        .chain(&set.essential_properties)
+        .find(|property| property.scheme_id_uri == SPATIAL_RELATIONSHIP_SCHEME)?;
+    let (_, rectangle) = descriptor.value.as_deref()?.split_once(',')?;
+    let fields: Vec<&str> = rectangle.split(',').take(4).collect();
+    fields.join(",").parse().ok()
+}
+
+#[derive(Debug, Clone)]
+struct Tile<'a> {
+    representation: &'a Representation,
+    // None in an MPD without SRD, which leaves the tile always visible
+    region: Option<VisibleRegion>,
+}
+
+impl Tile<'_> {
+    fn is_visible(&self, visible: Option<VisibleRegion>) -> bool {
+        match (&self.region, visible) {
+            (Some(region), Some(visible)) => region.overlaps(&visible),
+            _ => true,
+        }
+    }
+}
+
+// what a Period plays: one Representation, with one Representation per tile when it is an H.265 tile base
+#[derive(Debug, Clone)]
+pub(crate) struct Selection<'a> {
+    pub representation: &'a Representation,
+    tiles: Vec<Tile<'a>>,
+}
+
+impl<'a> Selection<'a> {
+    // a tile set costs its base and its visible tiles, which all play at one step of their quality ladders
+    pub(crate) fn of(
+        period: &'a Period,
+        max_bandwidth: Option<u64>,
+        visible: Option<VisibleRegion>,
+    ) -> Option<Self> {
+        let selected = period.select(max_bandwidth)?;
+        let set = period.adaptation_sets.iter().find(|set| {
+            set.representations
+                .iter()
+                .any(|representation| core::ptr::eq(representation, selected))
+        })?;
+        let tile_sets: Vec<Self> = set
+            .representations
+            .iter()
+            .flat_map(|representation| tile_set_qualities(period, representation))
+            .collect();
+        if tile_sets.is_empty() {
+            return Some(Self {
+                representation: selected,
+                tiles: Vec::new(),
+            });
+        }
+        let bandwidth = |candidate: &Self| {
+            candidate
+                .tiles
+                .iter()
+                .filter(|tile| tile.is_visible(visible))
+                .map(|tile| tile.representation.bandwidth)
+                .fold(candidate.representation.bandwidth, u64::saturating_add)
+        };
+        select_by_bandwidth(&tile_sets, bandwidth, max_bandwidth).cloned()
+    }
+
+    pub(crate) fn id(&self) -> SelectionId {
+        let tiles = self.tiles.iter().map(|tile| tile.representation);
+        SelectionId(
+            core::iter::once(self.representation)
+                .chain(tiles)
+                .map(|representation| representation.id.clone())
+                .collect(),
+        )
+    }
+
+    pub(crate) fn tile_playback(
+        self,
+        period_base: &str,
+        span_secs: f64,
+        live: Option<LiveEdge>,
+        loaded_unix: f64,
+    ) -> Option<TilePlayback<'a>> {
+        (!self.tiles.is_empty()).then(|| TilePlayback {
+            tiles: self
+                .tiles
+                .into_iter()
+                .map(|tile| PlayedTile {
+                    base_url: representation_base(period_base, tile.representation),
+                    tile,
+                    segments: None,
+                })
+                .collect(),
+            span_secs,
+            live,
+            loaded_unix,
+        })
+    }
+}
+
+// the ids of the base and the tiles, kept while an MPD reload replaces the Representations
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct SelectionId(Vec<String>);
+
+// one tile set per quality step, empty when `base` has no tiles
+fn tile_set_qualities<'a>(period: &'a Period, base: &'a Representation) -> Vec<Selection<'a>> {
+    let mut ladders: Vec<(Option<VisibleRegion>, Vec<&Representation>)> = Vec::new();
+    for set in &period.adaptation_sets {
+        let mut ladder: Vec<&Representation> = set
+            .representations
+            .iter()
+            .filter(|representation| is_tile_of(representation, base))
+            .collect();
+        if !ladder.is_empty() {
+            ladder.sort_by_key(|representation| representation.bandwidth);
+            ladders.push((spatial_region(set), ladder));
+        }
+    }
+    let steps = ladders.iter().map(|(_, ladder)| ladder.len()).max();
+    (0..steps.unwrap_or(0))
+        .map(|step| Selection {
+            representation: base,
+            tiles: ladders
+                .iter()
+                .map(|(region, ladder)| Tile {
+                    representation: ladder[step.min(ladder.len() - 1)],
+                    region: *region,
+                })
+                .collect(),
+        })
+        .collect()
+}
+
+fn is_tile_of(representation: &Representation, base: &Representation) -> bool {
+    let is_tile = representation
+        .codecs
+        .as_deref()
+        .is_some_and(|codecs| codecs.starts_with("hvt1"));
+    is_tile && representation.dependency_ids.contains(&base.id)
+}
+
+#[derive(Debug)]
+struct TimedSegments {
+    segments: Vec<ResolvedSegment>,
+    timescale: u32,
+}
+
+impl TimedSegments {
+    // the segment starting with the base's, since the tracks of a tile set are cut at the same pictures
+    fn starting_at(&self, start_ns: u64) -> Option<&ResolvedSegment> {
+        let distance = |segment: &ResolvedSegment| {
+            ticks_to_ns(segment.time, self.timescale).abs_diff(start_ns)
+        };
+        self.segments
+            .iter()
+            .min_by_key(|segment| distance(segment))
+            .filter(|segment| distance(segment) < ticks_to_ns(segment.duration, self.timescale) / 2)
+    }
+}
+
+#[derive(Debug)]
+struct PlayedTile<'a> {
+    tile: Tile<'a>,
+    base_url: String,
+    // resolved the first time the tile is visible
+    segments: Option<TimedSegments>,
+}
+
+#[derive(Debug)]
+pub(crate) struct TilePlayback<'a> {
+    tiles: Vec<PlayedTile<'a>>,
+    span_secs: f64,
+    live: Option<LiveEdge>,
+    loaded_unix: f64,
+}
+
+#[derive(Debug)]
+pub(crate) struct BaseSegment {
+    pub url: String,
+    pub byte_range: Option<ByteRange>,
+    // in the Period
+    pub start_ns: u64,
+}
+
+impl TilePlayback<'_> {
+    // the base's segment, then each visible tile's
+    pub(crate) async fn fetch(
+        &mut self,
+        source: &impl LogSource,
+        client: &reqwest::Client,
+        base: BaseSegment,
+        visible: Option<VisibleRegion>,
+        retry: FetchRetry,
+    ) -> Result<Vec<u8>, G2gError> {
+        let mut requests = Vec::from([(base.url, base.byte_range)]);
+        for played in &mut self.tiles {
+            if !played.tile.is_visible(visible) {
+                continue;
+            }
+            if played.segments.is_none() {
+                let (segments, timescale, _) = load_rep(
+                    client,
+                    &played.base_url,
+                    played.tile.representation,
+                    self.span_secs,
+                    self.live.as_ref(),
+                    self.loaded_unix,
+                )
+                .await?;
+                played.segments = Some(TimedSegments {
+                    segments,
+                    timescale,
+                });
+            }
+            let segment = played
+                .segments
+                .as_ref()
+                .and_then(|segments| segments.starting_at(base.start_ns));
+            match segment {
+                Some(segment) => {
+                    let url = seg_url(&played.base_url, &segment.url);
+                    g2g_debug!(source, "tile segment {url}");
+                    requests.push((url, segment.byte_range));
+                }
+                None => g2g_warn!(
+                    source,
+                    "tile {} has no segment at {} ns",
+                    played.tile.representation.id,
+                    base.start_ns
+                ),
+            }
+        }
+        if requests.len() == 1 {
+            g2g_warn!(source, "no tile is visible, so there is no picture");
+        }
+        let downloads = requests
+            .iter()
+            .map(
+                |(url, range)| -> core::pin::Pin<Box<dyn Future<Output = _> + '_>> {
+                    Box::pin(fetch_segment(client, url, *range, retry))
+                },
+            )
+            .collect();
+        let mut segments = Vec::new();
+        for (index, download) in join_all(downloads).await.into_iter().enumerate() {
+            match download {
+                Ok(bytes) => segments.extend(bytes),
+                Err(error) if index > 0 && self.live.is_some() && is_origin_failure(&error) => {
+                    g2g_warn!(
+                        source,
+                        "{} failed with {error:?}, its tile is missing",
+                        requests[index].0
+                    );
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(segments)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct BaseSpan {
+    earliest_pts_ns: u64,
+    start_ns: u64,
+    end_ns: u64,
+}
+
+fn base_span(segments: &[u8], base: &TrackHeader) -> Option<BaseSpan> {
+    let samples = moof_samples(segments, 0, &mut FragmentStarts::default(), |track_id| {
+        (track_id == Some(base.track_id)).then_some((base.timescale, None, base.trex_defaults))
+    })
+    .ok()?;
+    samples
+        .iter()
+        .map(|sample| BaseSpan {
+            earliest_pts_ns: sample.timing.pts_ns,
+            start_ns: sample.timing.dts_ns,
+            end_ns: sample
+                .timing
+                .dts_ns
+                .saturating_add(sample.timing.duration_ns),
+        })
+        .reduce(|span, sample| BaseSpan {
+            earliest_pts_ns: span.earliest_pts_ns.min(sample.earliest_pts_ns),
+            start_ns: span.start_ns.min(sample.start_ns),
+            end_ns: span.end_ns.max(sample.end_ns),
+        })
+}
+
+fn fragment_track_ids(segments: &[u8]) -> Vec<u32> {
+    boxes(segments)
+        .filter(|(kind, _)| *kind == b"moof")
+        .flat_map(|(_, moof)| boxes(moof).filter(|(kind, _)| *kind == b"traf"))
+        .filter_map(|(_, traf)| be32(find_box(traf, b"tfhd")?, 4).ok())
+        .collect()
+}
+
+// a tile track with no fragment gets one that states so, for the demuxer not to wait for it, and returns the base's first pts
+pub(crate) fn state_absent_tiles(segments: &mut Vec<u8>, tracks: &[TrackHeader]) -> Option<u64> {
+    let base_id = tracks.iter().find_map(|track| track.tile_base)?;
+    let base = tracks.iter().find(|track| track.track_id == base_id)?;
+    let span = base_span(segments, base)?;
+    let present = fragment_track_ids(segments);
+    for tile in tracks {
+        if tile.tile_base == Some(base_id) && !present.contains(&tile.track_id) {
+            segments.extend(absent_track_fragment(tile, span.start_ns..span.end_ns));
+        }
+    }
+    Some(span.earliest_pts_ns)
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::string::ToString;
+
+    use super::*;
+
+    #[test]
+    fn a_region_is_four_numbers_with_an_area() {
+        let region = VisibleRegion {
+            x: 192,
+            y: 0,
+            width: 128,
+            height: 64,
+        };
+        assert_eq!("192, 0, 128, 64".parse(), Ok(region));
+        assert_eq!(region.to_string().parse(), Ok(region));
+        for invalid in ["", "1,2,3", "0,0,0,64", "0,0,64,-1", "1,2,3,4,5"] {
+            assert_eq!(
+                invalid.parse::<VisibleRegion>(),
+                Err(InvalidVisibleRegion),
+                "{invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn hidden_tiles_leave_their_bandwidth_to_the_visible_one() {
+        // GPAC's layout of two encodes: one tile base, and both qualities of a tile in one AdaptationSet
+        let tile_set = |number: u32, x: u32| {
+            alloc::format!(
+                r#"<AdaptationSet mimeType="video/mp4">
+                <SupplementalProperty schemeIdUri="urn:mpeg:dash:srd:2014" value="1,{x},0,64,64"/>
+                <SegmentTemplate media="$RepresentationID$_$Number$.m4s" duration="1"/>
+                <Representation id="high{number}" codecs="hvt1" bandwidth="400" dependencyId="base"/>
+                <Representation id="low{number}" codecs="hvt1" bandwidth="100" dependencyId="base"/>
+                </AdaptationSet>"#
+            )
+        };
+        let mpd = crate::mpd::parse(&alloc::format!(
+            r#"<MPD type="static" mediaPresentationDuration="PT2S"><Period>
+            <AdaptationSet mimeType="video/mp4">
+            <SegmentTemplate media="base_$Number$.m4s" duration="1"/>
+            <Representation id="base" codecs="hvc2" bandwidth="10"/></AdaptationSet>
+            {}{}</Period></MPD>"#,
+            tile_set(0, 0),
+            tile_set(1, 64)
+        ))
+        .unwrap();
+        let played = |max_bandwidth, visible| {
+            let SelectionId(ids) = Selection::of(&mpd.periods[0], max_bandwidth, visible)
+                .unwrap()
+                .id();
+            ids
+        };
+        let left_tile = Some("0,0,64,64".parse().unwrap());
+        assert_eq!(played(None, None), ["base", "high0", "high1"]);
+        assert_eq!(played(Some(500), None), ["base", "low0", "low1"]);
+        assert_eq!(played(Some(500), left_tile), ["base", "high0", "high1"]);
+    }
+
+    #[test]
+    fn regions_sharing_only_an_edge_do_not_overlap() {
+        let left: VisibleRegion = "0,0,192,128".parse().unwrap();
+        let right: VisibleRegion = "192,0,128,128".parse().unwrap();
+        assert!(!left.overlaps(&right));
+        assert!(right.overlaps(&"191,100,2,100".parse().unwrap()));
+    }
+}

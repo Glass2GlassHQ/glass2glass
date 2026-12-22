@@ -345,7 +345,7 @@ fn cenc_track(defaults: Option<CencDefaults>, stbl: &[u8]) -> Result<Option<Cenc
 /// config), or a timed-text stream (subtitle format). The multi-track read-side
 /// analog of `TrackInit` in the muxer; clear tracks only (encryption stays
 /// single-track via [`parse_header`]).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) enum TrackKind {
     Video {
         codec: VideoCodec,

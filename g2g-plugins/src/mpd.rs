@@ -113,6 +113,7 @@ pub struct ContentProtection {
     pub license_url: Option<String>,
 }
 
+pub const SPATIAL_RELATIONSHIP_SCHEME: &str = "urn:mpeg:dash:srd:2014";
 pub const MP4_PROTECTION_SCHEME: &str = "urn:mpeg:dash:mp4protection:2011";
 const CENC_NAMESPACE: &str = "urn:mpeg:cenc:2013";
 const PLAYREADY_NAMESPACE: &str = "urn:microsoft:playready";

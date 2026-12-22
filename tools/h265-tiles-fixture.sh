@@ -22,6 +22,12 @@ ffmpeg -hide_banner -loglevel error -y \
 # The same stream split into tile tracks by GPAC's MP4 muxer.
 gpac -i "$fixtures/h265_320x192_tiles_2x2.hevc" tilesplit @ -o "$fixtures/h265_320x192_tiles_2x2_gpac.mp4"
 
+# The same stream as GPAC's DASH package, a segment per IDR.
+rm -rf "$fixtures/h265_tiles_dash_gpac"
+mkdir "$fixtures/h265_tiles_dash_gpac"
+(cd "$fixtures/h265_tiles_dash_gpac" &&
+    gpac -i ../h265_320x192_tiles_2x2.hevc tilesplit @ -o 'tiles.mpd:segdur=0.2:stl:profile=live:template=tile')
+
 # g2g's output for those tracks with tiles 0 and 3 left out. Compare its decoded
 # tiles 1 and 2 with the source's before replacing the fixture.
 cargo run -p g2g-plugins --bin g2g-launch --features std -- \

@@ -61,7 +61,7 @@ use core::future::Future;
 use core::pin::Pin;
 
 use alloc::boxed::Box;
-use alloc::string::String;
+use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use g2g_core::log::LogSource;
@@ -79,6 +79,9 @@ use g2g_core::{
 use crate::abr::BandwidthEstimator;
 use crate::adaptiveseek::{unless_seek, FinishedOrSeek, LiveWindow};
 use crate::dashclock::{local_now_unix, RequestSpan, ServerClock};
+use crate::dashtiles::{
+    state_absent_tiles, BaseSegment, Selection, SelectionId, VisibleRegion, VisibleRegionController,
+};
 use crate::fetch::{
     body_read_err, byte_frame, get_bytes_retrying, get_range_bytes_retrying, get_response_retrying,
     get_text, get_text_retrying, is_file_url, is_origin_failure, resolve_url, FetchRetry,
@@ -149,7 +152,7 @@ impl PlayedSegment {
 /// Resolve a segment / init URL against the base. An empty URL means the piece
 /// is a byte range of the `BaseURL` resource itself (a pure byte-range
 /// `SegmentList` / `Initialization`), so the base is fetched directly.
-fn seg_url(base: &str, url: &str) -> String {
+pub(crate) fn seg_url(base: &str, url: &str) -> String {
     if url.is_empty() {
         String::from(base)
     } else {
@@ -159,7 +162,7 @@ fn seg_url(base: &str, url: &str) -> String {
 
 /// Fetch a segment, issuing a `Range` request when the segment carries a byte
 /// sub-range (single-file CMAF), else fetching the whole resource.
-async fn fetch_segment(
+pub(crate) async fn fetch_segment(
     client: &reqwest::Client,
     url: &str,
     range: Option<ByteRange>,
@@ -219,7 +222,7 @@ async fn stream_segment_chunks(
 /// (`live`), which is empty until the Period's first segment is available: a
 /// `SegmentTimeline` or `SegmentList` entry is held back until its availability
 /// time just like a `@duration` segment.
-async fn load_rep(
+pub(crate) async fn load_rep(
     client: &reqwest::Client,
     base: &str,
     rep: &Representation,
@@ -317,6 +320,7 @@ pub struct DashSrc {
     /// Consume a segment chunk by chunk as the packager writes it instead
     /// of once its whole response has arrived. Off by default.
     low_latency: bool,
+    visible_region: VisibleRegionController,
     cookies: String,
     bus: Option<BusHandle>,
     configured: bool,
@@ -336,6 +340,7 @@ impl DashSrc {
             abr: false,
             prebuffer_ms: 0,
             low_latency: false,
+            visible_region: VisibleRegionController::default(),
             cookies: String::new(),
             bus: None,
             configured: false,
@@ -354,9 +359,15 @@ impl DashSrc {
     /// Ignored for MPEG-TS segments, for a byte-range segment (single-file `SegmentList` / `SegmentBase`,
     /// where a server may answer a `Range` with the whole resource) and while
     /// `prebuffer-ms` is set (prebuffering deliberately trades latency for
-    /// robustness and owns emission order); those fetch whole responses.
+    /// robustness and owns emission order), and for an H.265 tile set, whose
+    /// tile segments are joined; those fetch whole responses.
     pub fn with_low_latency(mut self) -> Self {
         self.low_latency = true;
+        self
+    }
+
+    pub fn with_visible_region(mut self, controller: VisibleRegionController) -> Self {
+        self.visible_region = controller;
         self
     }
 
@@ -546,7 +557,7 @@ impl DashSrc {
     }
 }
 
-fn representation_base(period_base: &str, representation: &Representation) -> String {
+pub(crate) fn representation_base(period_base: &str, representation: &Representation) -> String {
     match &representation.base_url {
         Some(url) => resolve_url(period_base, url),
         None => String::from(period_base),
@@ -625,7 +636,7 @@ impl SourceLoop for DashSrc {
             // Largest segment start time already played; on a live reload only
             // segments past it are new (SegmentTimeline times are monotonic).
             let mut last_played: Option<PlayedSegment> = None;
-            let mut playing_rep_id: Option<String> = None;
+            let mut playing: Option<SelectionId> = None;
             // ABR throughput estimate, persisted across live reloads. The effective
             // selection cap is the estimate (when ABR is on and a sample exists),
             // else the user `max_bandwidth` cap.
@@ -650,6 +661,7 @@ impl SourceLoop for DashSrc {
             let mut positioned = false;
             // the playing Representation's init, `None` when it has no video track or no init segment
             let mut init_header: Option<crate::fmp4::Header> = None;
+            let mut init_tracks: Vec<crate::fmp4::TrackHeader> = Vec::new();
             let mut timeline = crate::adaptiveseek::AdaptiveTimeline::default();
             if mpd.dynamic {
                 period_idx =
@@ -673,9 +685,13 @@ impl SourceLoop for DashSrc {
                 // an explicit `SegmentList`, or a `sidx`-indexed `SegmentBase` all
                 // resolve to one ordered segment list (see `load_rep`). Pick the
                 // Representation fitting the current estimate (or the user cap).
-                let rep = period
-                    .select(sel_cap(&estimator))
-                    .ok_or(G2gError::CapsMismatch)?;
+                let selection = Selection::of(
+                    period,
+                    sel_cap(&estimator),
+                    self.visible_region.visible_region(),
+                )
+                .ok_or(G2gError::CapsMismatch)?;
+                let rep = selection.representation;
                 let mpeg_ts = rep.is_mpeg_ts();
                 if *container.get_or_insert(container_of(rep)) != container_of(rep) {
                     g2g_error!(
@@ -686,8 +702,9 @@ impl SourceLoop for DashSrc {
                     return Err(G2gError::CapsMismatch);
                 }
                 // a reload can pick another Representation than the one playing
-                if playing_rep_id.as_deref() != Some(rep.id.as_str()) {
-                    playing_rep_id = Some(rep.id.clone());
+                let selection_id = Some(selection.id());
+                if playing != selection_id {
+                    playing = selection_id;
                     init_emitted = false;
                 }
                 let span_secs = period_span_secs(&mpd, period_idx);
@@ -702,6 +719,7 @@ impl SourceLoop for DashSrc {
                     })
                 };
                 let mut period_listed_whole = lists_period_end(rep, loaded_unix);
+                let mut tiles = selection.tile_playback(&period_base, span_secs, edge, loaded_unix);
 
                 // a restarted origin starts its timeline over
                 let timeline_went_back = mpd.dynamic
@@ -770,6 +788,7 @@ impl SourceLoop for DashSrc {
 
                     if !init_emitted {
                         init_header = None;
+                        init_tracks.clear();
                         if let Some((init_url, init_range)) = &init {
                             let url = seg_url(&base, init_url);
                             g2g_debug!(self, "init segment {url}");
@@ -777,6 +796,9 @@ impl SourceLoop for DashSrc {
                                 fetch_segment(&client, &url, *init_range, FetchRetry::BUDGETED)
                                     .await?;
                             init_header = crate::fmp4::parse_header(&bytes).ok();
+                            if tiles.is_some() {
+                                init_tracks = crate::fmp4::parse_all_tracks(&bytes)?;
+                            }
                             if !bytes.is_empty() {
                                 window.admit((bytes, None), 0);
                             }
@@ -821,7 +843,28 @@ impl SourceLoop for DashSrc {
                                 let presentation_start_ns =
                                     period_start_ns.saturating_add(period_time_ns);
                                 let download = async {
-                                    if self.low_latency
+                                    if let Some(tiles) = &mut tiles {
+                                        let base = BaseSegment {
+                                            url: url.clone(),
+                                            byte_range: seg.byte_range,
+                                            start_ns: period_time_ns,
+                                        };
+                                        let visible = self.visible_region.visible_region();
+                                        let mut bytes = tiles
+                                            .fetch(&*self, &client, base, visible, retry)
+                                            .await?;
+                                        let len = bytes.len();
+                                        let earliest_pts_ns =
+                                            state_absent_tiles(&mut bytes, &init_tracks);
+                                        let segment_ahead = timeline.segment_ahead(
+                                            &*self,
+                                            presentation_start_ns,
+                                            core::mem::take(&mut boundary_pending),
+                                            || earliest_pts_ns,
+                                        );
+                                        window.admit((bytes, segment_ahead), duration_ns);
+                                        Ok(len)
+                                    } else if self.low_latency
                                         && !mpeg_ts
                                         && self.prebuffer_ms == 0
                                         && seg.byte_range.is_none()
@@ -924,11 +967,15 @@ impl SourceLoop for DashSrc {
                         if self.abr {
                             if let Some((len, elapsed)) = measured {
                                 estimator.sample(len, elapsed);
-                                if let Some(best) =
-                                    mpd.periods[period_idx].select(sel_cap(&estimator))
-                                {
-                                    if playing_rep_id.as_deref() != Some(best.id.as_str()) {
-                                        playing_rep_id = Some(best.id.clone());
+                                if let Some(selection) = Selection::of(
+                                    period,
+                                    sel_cap(&estimator),
+                                    self.visible_region.visible_region(),
+                                ) {
+                                    let best = selection.representation;
+                                    let selection_id = Some(selection.id());
+                                    if playing != selection_id {
+                                        playing = selection_id;
                                         base = representation_base(&period_base, best);
                                         let switched_unix = clock.now_unix();
                                         let (s, ts, ini) = load_rep(
@@ -946,6 +993,12 @@ impl SourceLoop for DashSrc {
                                         init = ini;
                                         init_emitted = false;
                                         idx = 0;
+                                        tiles = selection.tile_playback(
+                                            &period_base,
+                                            span_secs,
+                                            edge,
+                                            switched_unix,
+                                        );
                                     }
                                 }
                             }
@@ -1082,6 +1135,15 @@ impl SourceLoop for DashSrc {
                 }
                 _ => Err(PropError::Type),
             },
+            "visible-region" => {
+                let region = value.as_str().ok_or(PropError::Type)?;
+                let region: Option<VisibleRegion> = match region.trim() {
+                    "" => None,
+                    region => Some(region.parse().map_err(|_| PropError::Value)?),
+                };
+                self.visible_region.show(region);
+                Ok(())
+            }
             "cookies" => {
                 let cookies = value.as_str().ok_or(PropError::Type)?;
                 validate_cookies(cookies)?;
@@ -1101,6 +1163,12 @@ impl SourceLoop for DashSrc {
             "abr" => Some(PropValue::Bool(self.abr)),
             "prebuffer-ms" => Some(PropValue::Uint(self.prebuffer_ms)),
             "low-latency" => Some(PropValue::Bool(self.low_latency)),
+            "visible-region" => Some(PropValue::Str(
+                self.visible_region
+                    .visible_region()
+                    .map(|region| region.to_string())
+                    .unwrap_or_default(),
+            )),
             "cookies" => Some(PropValue::Str(self.cookies.clone())),
             _ => None,
         }
@@ -1143,6 +1211,12 @@ static DASHSRC_PROPS: &[PropertySpec] = &[
         "consume a CMAF segment chunk by chunk as the packager writes it, MPEG-TS segments arrive whole",
     )
     .with_default("false"),
+    PropertySpec::new(
+        "visible-region",
+        PropKind::Str,
+        "x,y,width,height of the picture area to play from an H.265 tile set, in luma samples: only the tiles it overlaps are fetched, and the others come out grey (empty = every tile)",
+    )
+    .with_default(""),
     COOKIES_PROPERTY,
 ];
 

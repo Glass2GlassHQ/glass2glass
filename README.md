@@ -148,7 +148,7 @@ g2g-launch 'filesrc location=tiled.hevc ! h265parse ! h265tilesplit name=s
 
 `qtdemux` rebuilds the picture from such a file. `tile-drop` leaves tiles out of it, and they decode as grey:
 
-```bash
+```sh
 g2g-launch 'filesrc location=tiles.mp4 ! qtdemux tile-drop=0,3 ! h265parse ! decodebin ! autovideosink'
 ```
 
@@ -158,6 +158,13 @@ To stream the tiles over DASH, link the same `mp4mux` to `dashsink` instead. Eac
 g2g-launch 'filesrc location=tiled.hevc ! h265parse ! h265tilesplit name=s
   s.src_0 ! m.  s.src_1 ! m.  s.src_2 ! m.  s.src_3 ! m.  s.src_4 ! m.
   mp4mux name=m ! dashsink mpd-root-path=out target-duration=2'
+```
+
+`dashsrc` plays that MPD. `visible-region` is the part of the picture you show, as x, y, width and height, and only the tiles it touches are downloaded.
+
+```sh
+g2g-launch 'dashsrc location=https://example.com/out/dash.mpd visible-region=0,0,960,540
+  ! qtdemux ! h265parse ! decodebin ! autovideosink'
 ```
 
 ### Detect objects with ONNX Runtime

@@ -2896,6 +2896,26 @@ source (`m2837_dashsink_hevc_tiles`). GPAC's own MPD for the fixture has the
 same sets, descriptors, `dependencyId` and shared init, with its SegmentTemplate
 on the AdaptationSet and a fixed `@duration`.
 
+`dashsrc` plays such a tile set. A Representation is a tile base when `hvt1`
+Representations name it in `dependencyId`, and each AdaptationSet of those is one
+tile whose Representations are its qualities, which is also how GPAC lays out
+several encodes around one base. `visible-region` (`x,y,width,height` in SRD
+coordinates) is GPAC's visibility hint with `skip_lqt` on: the tiles it overlaps
+are fetched, the others are not. All tiles play at one step of their qualities,
+the highest whose base and visible tiles fit `max-bandwidth` or the `abr`
+estimate. The region is read before each segment, so a
+`VisibleRegionController` clone moves it during playback, and segments start at
+an IDR, so a tile that comes into view decodes. The base and tile segments are
+downloaded together and leave as one frame, whole, so `low-latency` does not
+apply. For each tile track without samples the frame ends in a `moof` with a
+duration-is-empty `tfhd`, so `qtdemux` finishes the pictures without waiting for
+the next segment. A tile segment a live origin does not serve makes that tile
+grey. `Mp4DemuxN` reads a further `moov` in a fragmented stream as new tracks,
+since `dashsrc` sends the init segment again when the quality changes. A tile set
+needs `qtdemux` after `dashsrc`, because `fmp4demux` reads one track. Played from
+GPAC's package, from `dashsink`'s and from a two-quality GPAC package, the visible
+tiles decode to the source's samples in ffmpeg (`m2868_dashsrc_hevc_tiles`).
+
 An init segment with an `encv` or `enca` sample entry gets ContentProtection on
 its AdaptationSet: `urn:mpeg:dash:mp4protection:2011` with the scheme as `value`
 and `cenc:default_KID`, both read by `parse_sinf`, then one descriptor per `pssh`

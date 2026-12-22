@@ -287,8 +287,11 @@ libraries installed.
 - `mpegtsmux` SAMPLE-AES for E-AC-3, once `mpegtsmux` carries E-AC-3.
 - SAMPLE-AES playback from a launch line: register `sampleaesdecrypt` and wire the
   `hlssrc` key handle to it and to `fmp4demux`.
-- Tile-adaptive playback of an H.265 tile set MPD in `dashsrc`: fetch the tile
-  base and only the chosen tiles' segment streams.
+- `dashsrc` H.265 tile sets: hidden tiles at their lowest quality instead of
+  grey, and `dashin`'s `tile_mode` patterns.
+- Setting a source's or a demuxer's property by name while the graph runs
+  (`GraphMutator::set_property` refuses both), which `dashsrc visible-region`
+  and `qtdemux tile-drop` need.
 - ROUTE: send `dashsink`'s H.265 tile sets, one flow per track.
 - ROUTE: pace `dashsink`'s ROUTE packets to the stream bitrate, as GPAC's
   `routeout` does, instead of sending each file as fast as the socket takes it.
