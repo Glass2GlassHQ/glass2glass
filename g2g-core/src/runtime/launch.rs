@@ -2609,7 +2609,12 @@ fn resolve_decodebin_input(
             CapsConstraint::DerivedOutput(derive) => match before {
                 Some((before_name, before_props)) => {
                     let input = resolve_upstream_caps(registry, before_name, before_props)?;
-                    derive(&input).alternatives().first().cloned()
+                    // `dashsrc` and `hlssrc` declare one container, and their playlist can name another
+                    let accepted = registry.declared_input_caps(name);
+                    let accepted = accepted.iter().flat_map(CapsSet::alternatives);
+                    core::iter::once(&input)
+                        .chain(accepted)
+                        .find_map(|input| derive(input).alternatives().first().cloned())
                 }
                 None => None,
             },

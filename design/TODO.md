@@ -273,8 +273,8 @@ libraries installed.
   demuxer parses it at `Eos`, which `RestartSrc` drops.
 - `mfh264dec` rounds timestamps down to 100 ns, so the first picture can come out
   ahead of its Segment's start and be dropped: keep the input timestamp.
-- `dashsrc content-type=audio ! tsdemux stream=aac ! decodebin` fails to negotiate
-  without an `aacparse` ahead of `decodebin`.
+- `hlssrc ! decodebin` and `hlssrc ! tsdemux ! decodebin` on a playlist without video
+  decode nothing: `ManifestSource` lists the streams of an MPD only.
 - `dashsrc ! qtdemux name=d d.audio_0 ! ...`: pads named by kind, as `tsdemux` and
   `flvdemux` have them behind a network source.
 - `playbin` on an fMP4 HLS playlist with separate audio: play the audio beside
