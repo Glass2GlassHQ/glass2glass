@@ -6,7 +6,7 @@ use core::future::Future;
 use core::pin::Pin;
 
 use alloc::boxed::Box;
-use alloc::collections::VecDeque;
+use alloc::collections::{BTreeSet, VecDeque};
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -15,6 +15,7 @@ use std::io::Write;
 use std::path::Path;
 
 use g2g_core::log::{short_type_name, LogName, LogSource};
+use g2g_core::time::{ns_to_ticks, ticks_to_ns};
 use g2g_core::{
     g2g_error, ByteStreamEncoding, Caps, CapsConstraint, CapsSet, ConfigureOutcome,
     ElementMetadata, FrameTiming, G2gError, MultiInputElement, OutputSink, PipelinePacket,
@@ -22,11 +23,14 @@ use g2g_core::{
 };
 
 use crate::cenc::{parse_pssh, parse_sinf, PLAYREADY_SYSTEM_ID, WIDEVINE_SYSTEM_ID};
-use crate::dashts::{TsInput, TsProgram};
+use crate::dashsplice::{MediaTime, SpliceSchedule, SPLICE_TOLERANCE_NS};
+use crate::dashts::{TsFrame, TsInput, TsProgram};
 use crate::filesink::path_io_err;
 use crate::fmp4segment::{
-    segment_bits_per_second, track_timescales, Fmp4Segmenter, MediaSegment, TrackTimescale,
+    fragment_info, segment_bits_per_second, track_timescales, Fmp4Segmenter, MediaSegment,
+    TrackTimescale,
 };
+use crate::fmp4split::{split_fragment, sync_sample_at_or_after, SyncSample};
 use crate::h265parse::H265TileRegion;
 use crate::mp4box::{
     be32, box_spans, boxes, find_box, find_path, full_box, mp4_box, protected_entry_sinf,
@@ -165,21 +169,33 @@ impl RepresentationTrack {
         alloc::format!("{}_{number:05}.{extension}", self.id)
     }
 
-    fn on_demand_name(&self) -> String {
-        alloc::format!("{}.mp4", self.id)
+    // a SegmentBase indexes one Period, so each Period has a file
+    fn on_demand_name(&self, period: usize) -> String {
+        match period {
+            0 => alloc::format!("{}.mp4", self.id),
+            _ => alloc::format!("{}_p{period}.mp4", self.id),
+        }
     }
 
-    fn staged_segments_name(&self) -> String {
-        alloc::format!("{}.mp4.part", self.id)
+    fn staged_segments_name(&self, period: usize) -> String {
+        alloc::format!("{}.part", self.on_demand_name(period))
     }
 }
 
 #[derive(Debug, Clone, Copy)]
 struct ListedSegment {
+    period: usize,
     number: u64,
     start_ticks: u64,
     duration_ticks: u64,
     size_bytes: u64,
+}
+
+#[derive(Debug)]
+enum MediaRun {
+    // one fragment, with the styp and prft ahead of it and the boxes after it
+    Fmp4(Vec<u8>),
+    MpegTs(TsFrame),
 }
 
 #[derive(Debug)]
@@ -189,6 +205,26 @@ struct RepresentationState {
     listed: VecDeque<ListedSegment>,
     next_number: u64,
     peak_bits_per_second: u64,
+    // the Period its next segment belongs to
+    period: usize,
+    fed_end_ns: u64,
+    // media past a splice time whose Period start is not known yet
+    held: VecDeque<MediaRun>,
+}
+
+impl RepresentationState {
+    fn listed_in(&self, period: usize) -> impl Iterator<Item = &ListedSegment> {
+        self.listed
+            .iter()
+            .filter(move |segment| segment.period == period)
+    }
+}
+
+// a splice section that arrived ahead of its input's first fragment
+#[derive(Debug)]
+struct EarlyCue {
+    section: Vec<u8>,
+    pts_ns: u64,
 }
 
 impl RepresentationState {
@@ -198,6 +234,9 @@ impl RepresentationState {
             listed: VecDeque::new(),
             next_number: FIRST_SEGMENT_NUMBER,
             peak_bits_per_second: 0,
+            period: 0,
+            fed_end_ns: 0,
+            held: VecDeque::new(),
         }
     }
 }
@@ -216,6 +255,10 @@ struct InputState {
     representations: Vec<RepresentationState>,
     // one per Representation of a CMAF input
     fmp4_segmenters: Vec<Fmp4Segmenter>,
+    // pipeline time less the MPD's timeline, known from the first fragment
+    media_lag_ns: Option<i128>,
+    early_cues: Vec<EarlyCue>,
+    upstream_ended: bool,
     ended: bool,
 }
 
@@ -242,6 +285,8 @@ pub struct DashSink {
     playready_license_url: String,
     max_files: u64,
     profile: DashProfile,
+    splice_periods: bool,
+    splices: SpliceSchedule,
     // wall clock at the first frame, presentation time zero of a dynamic MPD
     availability_start_unix: Option<f64>,
     inputs: Vec<InputState>,
@@ -315,6 +360,8 @@ impl DashSink {
             playready_license_url: String::new(),
             max_files: 0,
             profile: DashProfile::Live,
+            splice_periods: false,
+            splices: SpliceSchedule::default(),
             availability_start_unix: None,
             inputs: (0..inputs).map(|_| InputState::default()).collect(),
             log_name: LogName::default(),
@@ -557,6 +604,16 @@ impl DashSink {
         Ok(tracks)
     }
 
+    fn create_staged_segments(
+        &self,
+        track: &RepresentationTrack,
+        period: usize,
+    ) -> Result<(), G2gError> {
+        let staged = self.path(&track.staged_segments_name(period));
+        fs::write(&staged, [])
+            .map_err(|e| path_io_err(short_type_name::<Self>(), "create", &staged, e))
+    }
+
     fn start_input(&mut self, input: usize) -> Result<(), G2gError> {
         let tracks = self.tracks(input)?;
         match self.profile {
@@ -590,10 +647,7 @@ impl DashSink {
             }
             DashProfile::OnDemand => {
                 for track in &tracks {
-                    let staged = self.path(&track.staged_segments_name());
-                    fs::write(&staged, []).map_err(|e| {
-                        path_io_err(short_type_name::<Self>(), "create", &staged, e)
-                    })?;
+                    self.create_staged_segments(track, 0)?;
                 }
             }
         }
@@ -611,8 +665,8 @@ impl DashSink {
         Ok(())
     }
 
-    // a segment names no Representation until the program's codecs are known, so it waits in the input until then
-    fn close_ts_segments(&mut self, input: usize) -> Result<(), G2gError> {
+    // a program names no Representation until its codecs are known, so its frames wait in the input until then
+    fn admit_ts_frames(&mut self, input: usize) -> Result<(), G2gError> {
         let state = &mut self.inputs[input];
         let Some(ts) = &mut state.mpeg_ts else {
             return Err(G2gError::NotConfigured);
@@ -634,23 +688,20 @@ impl DashSink {
                 container: SegmentContainer::MpegTs(program),
             })]);
         }
-        let closed = ts
-            .take_closed()
-            .map_err(|reason| self.input_refusal(input, reason))?;
-        for segment in closed {
-            self.close_segment(RepresentationIndex { input, track: 0 }, segment)?;
+        for frame in ts.take_waiting() {
+            let index = RepresentationIndex { input, track: 0 };
+            self.admit(index, MediaRun::MpegTs(frame))?;
         }
         Ok(())
     }
 
     fn push_ts(&mut self, input: usize, bytes: &[u8], timing: FrameTiming) -> Result<(), G2gError> {
         self.availability_start_unix.get_or_insert_with(unix_now);
-        let target_ns = self.target_duration_secs.saturating_mul(1_000_000_000);
         if let Some(ts) = &mut self.inputs[input].mpeg_ts {
-            ts.push(bytes, timing, target_ns)
+            ts.probe(bytes, timing)
                 .map_err(|reason| self.input_refusal(input, reason))?;
         }
-        self.close_ts_segments(input)
+        self.admit_ts_frames(input)
     }
 
     fn input_refusal(&self, input: usize, reason: &str) -> G2gError {
@@ -709,7 +760,7 @@ impl DashSink {
                 }
             }
             DashProfile::OnDemand => {
-                let staged = self.path(&track.staged_segments_name());
+                let staged = self.path(&track.staged_segments_name(state.period));
                 let io_err = |op, e| path_io_err(short_type_name::<Self>(), op, &staged, e);
                 fs::OpenOptions::new()
                     .append(true)
@@ -722,6 +773,7 @@ impl DashSink {
 
         let state = &mut self.inputs[index.input].representations[index.track];
         state.listed.push_back(ListedSegment {
+            period: state.period,
             number: state.next_number,
             start_ticks: start,
             duration_ticks: segment.duration_ticks,
@@ -833,11 +885,10 @@ impl DashSink {
         Ok(())
     }
 
-    fn sidx(&self, state: &RepresentationState) -> Result<Vec<u8>, G2gError> {
+    fn sidx(&self, state: &RepresentationState, period: usize) -> Result<Vec<u8>, G2gError> {
         let track = &state.track;
         let references = state
-            .listed
-            .iter()
+            .listed_in(period)
             .map(|segment| {
                 Ok(SidxReference {
                     size: u32::try_from(segment.size_bytes).map_err(|_| G2gError::CapsMismatch)?,
@@ -847,8 +898,8 @@ impl DashSink {
             })
             .collect::<Result<Vec<_>, G2gError>>()?;
         let earliest = state
-            .listed
-            .front()
+            .listed_in(period)
+            .next()
             .map_or(0, |segment| segment.start_ticks);
         sidx_box(track.track_id, track.timescale, earliest, &references).inspect_err(|_| {
             g2g_error!(
@@ -860,16 +911,20 @@ impl DashSink {
     }
 
     // the init segment, the sidx, then the staged segments in order
-    fn write_on_demand_file(&self, index: RepresentationIndex) -> Result<(), G2gError> {
+    fn write_on_demand_file(
+        &self,
+        index: RepresentationIndex,
+        period: usize,
+    ) -> Result<(), G2gError> {
         let state = self.representation_state(index);
         let track = &state.track;
         let (name, staged) = (
-            track.on_demand_name(),
-            self.path(&track.staged_segments_name()),
+            track.on_demand_name(period),
+            self.path(&track.staged_segments_name(period)),
         );
         let path = self.path(&name);
         let io_err = |op, path: &str, e| path_io_err(short_type_name::<Self>(), op, path, e);
-        let sidx = self.sidx(state)?;
+        let sidx = self.sidx(state, period)?;
         let mut file = fs::File::create(&path).map_err(|e| io_err("create", &path, e))?;
         file.write_all(&self.inputs[index.input].init)
             .and_then(|()| file.write_all(&sidx))
@@ -881,15 +936,27 @@ impl DashSink {
         Ok(())
     }
 
-    fn segment_base(&self, index: RepresentationIndex) -> Result<SegmentBase, G2gError> {
+    // the media time that lines up with the Period's start
+    fn presentation_time_offset(&self, state: &RepresentationState, period: usize) -> u64 {
+        self.splices
+            .period_start(period)
+            .map_or(0, |start| start.ticks_in(state.track.timescale))
+    }
+
+    fn segment_base(
+        &self,
+        index: RepresentationIndex,
+        period: usize,
+    ) -> Result<SegmentBase, G2gError> {
         let state = self.representation_state(index);
         let init_length = self.inputs[index.input].init.len() as u64;
         Ok(SegmentBase {
             index_range: ByteRange {
                 offset: init_length,
-                length: self.sidx(state)?.len() as u64,
+                length: self.sidx(state, period)?.len() as u64,
             },
             timescale: state.track.timescale,
+            presentation_time_offset: self.presentation_time_offset(state, period),
             init_range: Some(ByteRange {
                 offset: 0,
                 length: init_length,
@@ -898,39 +965,51 @@ impl DashSink {
         })
     }
 
-    fn segment_template(state: &RepresentationState) -> SegmentTemplate {
+    fn segment_template(&self, state: &RepresentationState, period: usize) -> SegmentTemplate {
         // MPEG-TS segments start with a PAT and PMT, so they need no init segment
-        let (initialization, media, presentation_time_offset) = match &state.track.container {
+        let (initialization, media, pts_offset_ticks) = match &state.track.container {
             SegmentContainer::Cmaf => (Some(state.track.init_name()), MEDIA_TEMPLATE, 0),
             SegmentContainer::MpegTs(program) => {
                 (None, TS_MEDIA_TEMPLATE, program.pts_offset_ticks)
             }
         };
         let mut timeline = Vec::new();
-        for segment in &state.listed {
-            let media_time = segment.start_ticks.saturating_add(presentation_time_offset);
+        for segment in state.listed_in(period) {
+            let media_time = segment.start_ticks.saturating_add(pts_offset_ticks);
             append_to_timeline(&mut timeline, media_time, segment.duration_ticks);
         }
         SegmentTemplate {
             initialization,
             media: String::from(media),
-            start_number: state.listed.front().map_or(state.next_number, |s| s.number),
+            start_number: state
+                .listed_in(period)
+                .next()
+                .map_or(state.next_number, |s| s.number),
             duration: 0,
             timescale: state.track.timescale,
-            presentation_time_offset,
+            presentation_time_offset: self
+                .presentation_time_offset(state, period)
+                .saturating_add(pts_offset_ticks),
             availability_time_offset: None,
             timeline,
         }
     }
 
-    fn representation(&self, index: RepresentationIndex) -> Result<Representation, G2gError> {
+    fn representation(
+        &self,
+        index: RepresentationIndex,
+        period: usize,
+    ) -> Result<Representation, G2gError> {
         let state = self.representation_state(index);
         let track = &state.track;
         let (source, base_url) = match self.profile {
-            DashProfile::Live => (SegmentSource::Template(Self::segment_template(state)), None),
+            DashProfile::Live => (
+                SegmentSource::Template(self.segment_template(state, period)),
+                None,
+            ),
             DashProfile::OnDemand => (
-                SegmentSource::Base(self.segment_base(index)?),
-                Some(track.on_demand_name()),
+                SegmentSource::Base(self.segment_base(index, period)?),
+                Some(track.on_demand_name(period)),
             ),
         };
         let (width, height, supplemental_codec) = match &track.entry {
@@ -962,31 +1041,25 @@ impl DashSink {
         })
     }
 
-    fn manifest(&self) -> Result<Mpd, G2gError> {
-        if self
-            .inputs
-            .iter()
-            .any(|state| state.representations.is_empty())
-        {
-            return Err(G2gError::NotConfigured);
-        }
-        // a live MPD turns static once every input has ended
-        let dynamic = self.dynamic && !self.inputs.iter().all(|state| state.ended);
-        let mut end_secs = 0.0f64;
-        let mut shortest_listed_secs = f64::INFINITY;
-        for index in self.representation_indices() {
-            let state = self.representation_state(index);
-            let timescale = f64::from(state.track.timescale);
-            if let Some(last) = state.listed.back() {
-                let end_ticks = last.start_ticks.saturating_add(last.duration_ticks);
-                end_secs = end_secs.max(end_ticks as f64 / timescale);
-            }
-            let listed_ticks: u64 = state.listed.iter().map(|s| s.duration_ticks).sum();
-            shortest_listed_secs = shortest_listed_secs.min(listed_ticks as f64 / timescale);
-        }
+    fn adaptation_sets(
+        &self,
+        sets: &[Vec<RepresentationIndex>],
+        period: usize,
+    ) -> Result<Vec<AdaptationSet>, G2gError> {
+        let only_period = self.splices.period_count() == 1;
         let mut adaptation_sets = Vec::new();
-        for members in self.adaptation_set_members() {
-            self.check_segment_alignment(&members)?;
+        for mut members in sets.iter().cloned() {
+            members.retain(|&index| {
+                only_period
+                    || self
+                        .representation_state(index)
+                        .listed_in(period)
+                        .next()
+                        .is_some()
+            });
+            if members.is_empty() {
+                continue;
+            }
             let first = &self.representation_state(members[0]).track;
             let region = first.spatial_region;
             // ISO/IEC 23009-1 Annex H: the tile base decodes nothing alone, so a player without SRD support must skip it
@@ -1014,10 +1087,86 @@ impl DashSink {
                 supplemental_properties: tile.map(SpatialRegion::descriptor).into_iter().collect(),
                 representations: members
                     .iter()
-                    .map(|&index| self.representation(index))
+                    .map(|&index| self.representation(index, period))
                     .collect::<Result<_, _>>()?,
             });
         }
+        Ok(adaptation_sets)
+    }
+
+    // a player joins a Period once, so a live MPD lists it only when every track has media there, except text, which can go minutes without any
+    fn period_is_complete(&self, period: usize) -> bool {
+        self.representation_indices().all(|index| {
+            let state = self.representation_state(index);
+            self.inputs[index.input].ended
+                || matches!(state.track.entry, SampleEntryInfo::Text { .. })
+                || state.period > period
+                || state.listed_in(period).next().is_some()
+        })
+    }
+
+    // pruned Periods drop off the front
+    fn listed_periods(&self, dynamic: bool) -> Result<Vec<Period>, G2gError> {
+        let sets = self.adaptation_set_members();
+        for members in &sets {
+            self.check_segment_alignment(members)?;
+        }
+        let first = self
+            .representation_indices()
+            .filter_map(|index| self.representation_state(index).listed.front())
+            .map(|segment| segment.period)
+            .min()
+            .unwrap_or(0);
+        let mut periods: Vec<Period> = Vec::new();
+        for period in first..self.splices.period_count() {
+            if dynamic && period > first && !self.period_is_complete(period) {
+                break;
+            }
+            let adaptation_sets = self.adaptation_sets(&sets, period)?;
+            if adaptation_sets.is_empty() {
+                continue;
+            }
+            let start_secs = self
+                .splices
+                .period_start(period)
+                .map_or(0.0, MediaTime::as_secs);
+            if let Some(previous) = periods.last_mut() {
+                previous.duration_secs = Some(start_secs - previous.start_secs);
+            }
+            periods.push(Period {
+                id: Some(alloc::format!("{period}")),
+                start_secs,
+                duration_secs: None,
+                base_url: None,
+                adaptation_sets,
+            });
+        }
+        Ok(periods)
+    }
+
+    fn manifest(&self) -> Result<Mpd, G2gError> {
+        if self
+            .inputs
+            .iter()
+            .any(|state| state.representations.is_empty())
+        {
+            return Err(G2gError::NotConfigured);
+        }
+        // a live MPD turns static once every input has ended
+        let dynamic = self.dynamic && !self.inputs.iter().all(|state| state.ended);
+        let mut end_secs = 0.0f64;
+        let mut shortest_listed_secs = f64::INFINITY;
+        for index in self.representation_indices() {
+            let state = self.representation_state(index);
+            let timescale = f64::from(state.track.timescale);
+            if let Some(last) = state.listed.back() {
+                let end_ticks = last.start_ticks.saturating_add(last.duration_ticks);
+                end_secs = end_secs.max(end_ticks as f64 / timescale);
+            }
+            let listed_ticks: u64 = state.listed.iter().map(|s| s.duration_ticks).sum();
+            shortest_listed_secs = shortest_listed_secs.min(listed_ticks as f64 / timescale);
+        }
+        let periods = self.listed_periods(dynamic)?;
         let milliseconds = |ms: u64| (ms > 0).then_some(ms as f64 / 1000.0);
         Ok(Mpd {
             base_url: (!self.mpd_baseurl.is_empty()).then(|| self.mpd_baseurl.clone()),
@@ -1033,13 +1182,7 @@ impl DashSink {
             suggested_presentation_delay_secs: milliseconds(self.suggested_presentation_delay_ms)
                 .filter(|_| dynamic),
             max_segment_duration_secs: None,
-            periods: Vec::from([Period {
-                id: Some(String::from("0")),
-                start_secs: 0.0,
-                duration_secs: None,
-                base_url: None,
-                adaptation_sets,
-            }]),
+            periods,
             utc_timings: if dynamic && !self.utc_timing_url.is_empty() {
                 Vec::from([UtcTiming {
                     scheme_id_uri: String::from(UTC_TIMING_HTTP_XSDATE),
@@ -1069,7 +1212,7 @@ impl DashSink {
     }
 
     // each moof and the boxes after it go to its track's segmenter, the styp and prft ahead of it included
-    fn push(&mut self, input: usize, bytes: &[u8]) -> Result<(), G2gError> {
+    fn push(&mut self, input: usize, bytes: &[u8], pts_ns: u64) -> Result<(), G2gError> {
         if self.availability_start_unix.is_none() {
             self.availability_start_unix = Some(unix_now());
         }
@@ -1108,28 +1251,261 @@ impl DashSink {
         if consumed != bytes.len() {
             return Err(G2gError::CapsMismatch);
         }
-        let target_ns = self.target_duration_secs.saturating_mul(1_000_000_000);
         for (track, run) in runs {
-            let index = RepresentationIndex { input, track };
-            let closed = self.inputs[input].fmp4_segmenters[track].push(&run, target_ns)?;
-            for segment in closed {
-                self.close_segment(index, segment)?;
+            let resolved_cues = self.note_media_lag(input, track, &run, pts_ns)?;
+            self.admit(RepresentationIndex { input, track }, MediaRun::Fmp4(run))?;
+            if resolved_cues {
+                self.release_held()?;
             }
         }
         Ok(())
     }
 
+    // returns whether cues waited for it, and the frame's PTS is its first sample's
+    fn note_media_lag(
+        &mut self,
+        input: usize,
+        track: usize,
+        run: &[u8],
+        pts_ns: u64,
+    ) -> Result<bool, G2gError> {
+        let state = &mut self.inputs[input];
+        let timescale = state.representations[track].track.timescale;
+        let Some(start) = fragment_span(run, timescale)?.map(|span| span.start_ns) else {
+            return Ok(false);
+        };
+        let media_lag_ns = i128::from(pts_ns) - i128::from(start);
+        state.media_lag_ns = Some(media_lag_ns);
+        let early_cues = core::mem::take(&mut state.early_cues);
+        for cue in &early_cues {
+            self.splices.add_cue(&cue.section, cue.pts_ns, media_lag_ns);
+        }
+        Ok(!early_cues.is_empty())
+    }
+
+    fn note_cue(&mut self, input: usize, section: &[u8], pts_ns: u64) -> Result<(), G2gError> {
+        let lead_is_live = self
+            .splices
+            .lead_input
+            .is_some_and(|lead| !self.inputs[lead].upstream_ended);
+        if !lead_is_live {
+            self.splices.lead_input = Some(input);
+        }
+        match self.inputs[input].media_lag_ns {
+            Some(media_lag_ns) => self.splices.add_cue(section, pts_ns, media_lag_ns),
+            None => self.inputs[input].early_cues.push(EarlyCue {
+                section: section.to_vec(),
+                pts_ns,
+            }),
+        }
+        // a cancelled splice frees the media that waited for it
+        self.release_held()
+    }
+
+    // a tile set's base decides for its tiles
+    fn decides_periods(&self, index: RepresentationIndex) -> bool {
+        self.splices.lead_input == Some(index.input)
+            && self
+                .representation_state(index)
+                .track
+                .dependency_id
+                .is_none()
+    }
+
+    fn must_hold(&self, index: RepresentationIndex, run: &MediaRun) -> Result<bool, G2gError> {
+        let state = self.representation_state(index);
+        if !state.held.is_empty() || self.inputs.iter().any(|i| !i.early_cues.is_empty()) {
+            return Ok(true);
+        }
+        let Some(splice_ns) = self.splices.next_splice_ns() else {
+            return Ok(false);
+        };
+        Ok(run
+            .span(state.track.timescale)?
+            .is_some_and(|span| span.end_ns > splice_ns + SPLICE_TOLERANCE_NS))
+    }
+
+    // a new Period starts at the lead input's first keyframe at or after the splice time, and media of the other inputs past the splice time waits for it
+    fn admit(&mut self, index: RepresentationIndex, mut run: MediaRun) -> Result<(), G2gError> {
+        if !self.decides_periods(index) {
+            if self.must_hold(index, &run)? {
+                self.inputs[index.input].representations[index.track]
+                    .held
+                    .push_back(run);
+                return Ok(());
+            }
+            return self.feed(index, run);
+        }
+        let timescale = self.representation_state(index).track.timescale;
+        let mut started = false;
+        while let Some(splice_ns) = self.splices.next_splice_ns() {
+            // an input that is already past the splice time cannot be cut there
+            let earliest_ns = self
+                .representation_indices()
+                .filter(|&other| other != index)
+                .map(|other| self.representation_state(other).fed_end_ns)
+                .fold(splice_ns, u64::max)
+                .saturating_sub(SPLICE_TOLERANCE_NS);
+            let Some(sample) = run.sync_sample_at_or_after(earliest_ns, timescale)? else {
+                break;
+            };
+            self.splices.start_period(MediaTime {
+                ticks: sample.presentation_time,
+                timescale,
+            });
+            started = true;
+            if let MediaRun::Fmp4(fragment) = run {
+                let split = split_fragment(fragment, sample.index)?;
+                if !split.before.is_empty() {
+                    self.feed(index, MediaRun::Fmp4(split.before))?;
+                }
+                run = MediaRun::Fmp4(split.after);
+            }
+        }
+        self.feed(index, run)?;
+        if started {
+            self.release_held()?;
+        }
+        Ok(())
+    }
+
+    fn release_held(&mut self) -> Result<(), G2gError> {
+        for index in self.representation_indices().collect::<Vec<_>>() {
+            let state = &mut self.inputs[index.input].representations[index.track];
+            for run in core::mem::take(&mut state.held) {
+                self.admit(index, run)?;
+            }
+        }
+        for input in 0..self.inputs.len() {
+            let state = &self.inputs[input];
+            let drained = state.representations.iter().all(|r| r.held.is_empty());
+            if state.upstream_ended && !state.ended && drained {
+                self.finish_input(input)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn feed(&mut self, index: RepresentationIndex, run: MediaRun) -> Result<(), G2gError> {
+        let state = &mut self.inputs[index.input].representations[index.track];
+        if let Some(span) = run.span(state.track.timescale)? {
+            state.fed_end_ns = span.end_ns;
+        }
+        match run {
+            MediaRun::Fmp4(fragment) => self.feed_fragment(index, fragment),
+            MediaRun::MpegTs(frame) => self.feed_ts_frame(index, frame),
+        }
+    }
+
+    // cuts at every Period start the fragment reaches, and between those by target-duration
+    fn feed_fragment(
+        &mut self,
+        index: RepresentationIndex,
+        mut run: Vec<u8>,
+    ) -> Result<(), G2gError> {
+        let timescale = self.representation_state(index).track.timescale;
+        loop {
+            let next_period = self.representation_state(index).period + 1;
+            let Some(start) = self.splices.period_start(next_period) else {
+                break;
+            };
+            let Some(sample) = sync_sample_at_or_after(&run, start.ticks_in(timescale))? else {
+                break;
+            };
+            let split = split_fragment(run, sample.index)?;
+            if !split.before.is_empty() {
+                self.segment(index, &split.before)?;
+            }
+            run = split.after;
+            self.finish_segment(index)?;
+            self.inputs[index.input].representations[index.track].period = next_period;
+            if self.profile == DashProfile::OnDemand {
+                self.create_staged_segments(&self.representation_state(index).track, next_period)?;
+            }
+        }
+        self.segment(index, &run)
+    }
+
+    fn segment(&mut self, index: RepresentationIndex, run: &[u8]) -> Result<(), G2gError> {
+        let target_ns = self.target_duration_ns();
+        for segment in self.inputs[index.input].fmp4_segmenters[index.track].push(run, target_ns)? {
+            self.close_segment(index, segment)?;
+        }
+        Ok(())
+    }
+
+    fn target_duration_ns(&self) -> u64 {
+        self.target_duration_secs.saturating_mul(1_000_000_000)
+    }
+
+    // the keyframe that reaches a Period start opens a segment whatever the target-duration
+    fn feed_ts_frame(
+        &mut self,
+        index: RepresentationIndex,
+        frame: TsFrame,
+    ) -> Result<(), G2gError> {
+        let RepresentationIndex { input, track } = index;
+        let mut period = self.inputs[input].representations[track].period;
+        let timescale = self.representation_state(index).track.timescale;
+        while let Some(start) = self.splices.period_start(period + 1) {
+            if !frame.timing.keyframe
+                || ns_to_ticks(frame.timing.pts_ns, timescale) < start.ticks_in(timescale)
+            {
+                break;
+            }
+            period += 1;
+        }
+        let starts_period = period != self.inputs[input].representations[track].period;
+        let target_ns = if starts_period {
+            0
+        } else {
+            self.target_duration_ns()
+        };
+        let Some(ts) = &mut self.inputs[input].mpeg_ts else {
+            return Err(G2gError::NotConfigured);
+        };
+        let closed = ts
+            .segment(&frame, target_ns)
+            .map_err(|reason| self.input_refusal(input, reason))?;
+        if let Some(segment) = closed {
+            self.close_segment(index, segment)?;
+        }
+        self.inputs[input].representations[track].period = period;
+        Ok(())
+    }
+
+    fn finish_segment(&mut self, index: RepresentationIndex) -> Result<(), G2gError> {
+        let state = &mut self.inputs[index.input];
+        let open = match &mut state.mpeg_ts {
+            Some(ts) => ts
+                .finish_segment()
+                .map_err(|reason| self.input_refusal(index.input, reason))?,
+            None => state.fmp4_segmenters[index.track].finish(),
+        };
+        match open {
+            Some(segment) => self.close_segment(index, segment),
+            None => Ok(()),
+        }
+    }
+
     fn end(&mut self, input: usize) -> Result<(), G2gError> {
         if let Some(ts) = &mut self.inputs[input].mpeg_ts {
-            ts.finish()
+            ts.finish_probe()
                 .map_err(|reason| self.input_refusal(input, reason))?;
-            self.close_ts_segments(input)?;
+            self.admit_ts_frames(input)?;
         }
-        for track in 0..self.inputs[input].fmp4_segmenters.len() {
+        self.inputs[input].upstream_ended = true;
+        self.inputs[input].early_cues.clear();
+        if self.splices.lead_input == Some(input) {
+            self.splices.cancel_all();
+        }
+        self.release_held()
+    }
+
+    fn finish_input(&mut self, input: usize) -> Result<(), G2gError> {
+        for track in 0..self.inputs[input].representations.len() {
             let index = RepresentationIndex { input, track };
-            if let Some(segment) = self.inputs[input].fmp4_segmenters[track].finish() {
-                self.close_segment(index, segment)?;
-            }
+            self.finish_segment(index)?;
         }
         self.inputs[input].ended = true;
         if !self.inputs.iter().all(|state| state.ended) {
@@ -1137,11 +1513,66 @@ impl DashSink {
         }
         if self.profile == DashProfile::OnDemand {
             for index in self.representation_indices().collect::<Vec<_>>() {
-                self.write_on_demand_file(index)?;
+                let state = self.representation_state(index);
+                let periods: BTreeSet<usize> = state.listed.iter().map(|s| s.period).collect();
+                for period in periods {
+                    self.write_on_demand_file(index, period)?;
+                }
             }
         }
         self.write_manifest()
     }
+}
+
+impl MediaRun {
+    fn span(&self, timescale: u32) -> Result<Option<FragmentSpan>, G2gError> {
+        // tsmux output can lack durations, and a frame at the splice time has to reach past it
+        const SHORTEST_FRAME_NS: u64 = 3 * SPLICE_TOLERANCE_NS;
+        match self {
+            MediaRun::Fmp4(fragment) => fragment_span(fragment, timescale),
+            MediaRun::MpegTs(TsFrame { timing, .. }) => Ok(Some(FragmentSpan {
+                start_ns: timing.pts_ns,
+                end_ns: timing
+                    .pts_ns
+                    .saturating_add(timing.duration_ns.max(SHORTEST_FRAME_NS)),
+            })),
+        }
+    }
+
+    fn sync_sample_at_or_after(
+        &self,
+        media_ns: u64,
+        timescale: u32,
+    ) -> Result<Option<SyncSample>, G2gError> {
+        match self {
+            MediaRun::Fmp4(fragment) => {
+                sync_sample_at_or_after(fragment, ns_to_ticks(media_ns, timescale))
+            }
+            MediaRun::MpegTs(TsFrame { timing, .. }) => Ok((timing.keyframe
+                && timing.pts_ns >= media_ns)
+                .then(|| SyncSample {
+                    index: 0,
+                    presentation_time: ns_to_ticks(timing.pts_ns, timescale),
+                })),
+        }
+    }
+}
+
+struct FragmentSpan {
+    start_ns: u64,
+    end_ns: u64,
+}
+
+// `None` without a moof, the rest of a fragment whose moof came in an earlier frame
+fn fragment_span(run: &[u8], timescale: u32) -> Result<Option<FragmentSpan>, G2gError> {
+    let Some(moof) = find_box(run, b"moof") else {
+        return Ok(None);
+    };
+    let fragment = fragment_info(moof, run.len())?;
+    Ok(fragment.start_presentation_time.map(|start| FragmentSpan {
+        start_ns: ticks_to_ns(start, timescale),
+        end_ns: ticks_to_ns(start.saturating_add(fragment.duration_ticks), timescale),
+    }))
 }
 
 // ISO/IEC 23009-1 UTCTiming scheme: an HTTP GET returning an xs:dateTime
@@ -1256,6 +1687,8 @@ impl MultiInputElement for DashSink {
                 return Err(self.input_refusal(input, "the container changed mid-stream"));
             }
             self.inputs[input].mpeg_ts = mpeg_ts.then(TsInput::default);
+            // MPEG-TS media time is the pipeline's
+            self.inputs[input].media_lag_ns = mpeg_ts.then_some(0);
         }
         if on_demand && (self.dynamic || self.max_files > 0) {
             g2g_error!(
@@ -1313,8 +1746,14 @@ impl MultiInputElement for DashSink {
                         .require_system_slice(short_type_name::<Self>())?;
                     match self.inputs[input].mpeg_ts {
                         Some(_) => self.push_ts(input, slice, frame.timing),
-                        None => self.push(input, slice),
+                        None => self.push(input, slice, frame.timing.pts_ns),
                     }
+                }
+                PipelinePacket::SpliceInfo(frame) if self.splice_periods => {
+                    let section = frame
+                        .domain
+                        .require_system_slice(short_type_name::<Self>())?;
+                    self.note_cue(input, section, frame.timing.pts_ns)
                 }
                 PipelinePacket::Eos => self.end(input),
                 PipelinePacket::CapsChanged(caps) => {
@@ -1362,6 +1801,7 @@ impl MultiInputElement for DashSink {
                 self.playready_license_url = value.as_str().ok_or(PropError::Type)?.into()
             }
             "max-files" => self.max_files = value.as_uint().ok_or(PropError::Type)?,
+            "splice-periods" => self.splice_periods = value.as_bool().ok_or(PropError::Type)?,
             "profile" => {
                 self.profile = match value.as_str().ok_or(PropError::Type)? {
                     "live" => DashProfile::Live,
@@ -1405,6 +1845,7 @@ impl MultiInputElement for DashSink {
             "widevine-license-url" => Some(PropValue::Str(self.widevine_license_url.clone())),
             "playready-license-url" => Some(PropValue::Str(self.playready_license_url.clone())),
             "max-files" => Some(PropValue::Uint(self.max_files)),
+            "splice-periods" => Some(PropValue::Bool(self.splice_periods)),
             "profile" => Some(PropValue::Str(String::from(match self.profile {
                 DashProfile::Live => "live",
                 DashProfile::OnDemand => "on-demand",
@@ -1505,6 +1946,12 @@ static DASHSINK_PROPS: &[PropertySpec] = &[
         "live: a file per segment addressed by SegmentTemplate; on-demand: one sidx-indexed file per representation, written at EOS",
     )
     .with_default("live"),
+    PropertySpec::new(
+        "splice-periods",
+        PropKind::Bool,
+        "start a new Period at each SCTE-35 splice point arriving with the video, on its next keyframe",
+    )
+    .with_default("false"),
     #[cfg(feature = "http-server")]
     PropertySpec::new(
         "http-address",

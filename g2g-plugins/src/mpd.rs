@@ -142,6 +142,8 @@ pub struct SegmentBase {
     pub index_range: ByteRange,
     /// `@timescale` (advisory; the `sidx` carries the authoritative one).
     pub timescale: u32,
+    // `@presentationTimeOffset` in `timescale` units
+    pub presentation_time_offset: u64,
     /// `<Initialization range>` byte range of the init segment (the `ftyp`+`moov`
     /// at the head of the resource); `None` when no `<Initialization>` is given.
     pub init_range: Option<ByteRange>,
@@ -1127,7 +1129,9 @@ fn profile(mpd: &Mpd) -> Result<String, MpdError> {
 }
 
 fn iso_duration(secs: f64) -> String {
-    alloc::format!("PT{secs:.3}S")
+    let microseconds = alloc::format!("{secs:.6}");
+    let shortest = microseconds.strip_suffix("000").unwrap_or(&microseconds);
+    alloc::format!("PT{shortest}S")
 }
 
 // MpdError::Invalid for templates and SegmentBase mixed in one MPD
@@ -1373,6 +1377,13 @@ fn dash_range(range: ByteRange) -> String {
     alloc::format!("{}-{last}", range.offset)
 }
 
+fn write_presentation_time_offset(out: &mut String, offset: u64) {
+    use core::fmt::Write;
+    if offset != 0 {
+        let _ = write!(out, " presentationTimeOffset=\"{offset}\"");
+    }
+}
+
 fn write_segment_base(out: &mut String, base: &SegmentBase) {
     use core::fmt::Write;
     let _ = write!(
@@ -1381,6 +1392,7 @@ fn write_segment_base(out: &mut String, base: &SegmentBase) {
         base.timescale,
         dash_range(base.index_range)
     );
+    write_presentation_time_offset(out, base.presentation_time_offset);
     match (base.init_range, base.init_present) {
         (Some(init), _) => {
             let _ = writeln!(
@@ -1429,12 +1441,7 @@ fn write_time_offsets(
     availability_time_offset: Option<f64>,
 ) {
     use core::fmt::Write;
-    if presentation_time_offset != 0 {
-        let _ = write!(
-            out,
-            " presentationTimeOffset=\"{presentation_time_offset}\""
-        );
-    }
+    write_presentation_time_offset(out, presentation_time_offset);
     if let Some(offset) = availability_time_offset {
         if offset.is_infinite() {
             out.push_str(" availabilityTimeOffset=\"INF\"");
@@ -1677,6 +1684,10 @@ fn parse_segment_base(sb: Node) -> Option<SegmentBase> {
             .attribute("timescale")
             .and_then(|s| s.parse().ok())
             .unwrap_or(1),
+        presentation_time_offset: sb
+            .attribute("presentationTimeOffset")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0),
         init_range: init
             .and_then(|n| n.attribute("range"))
             .and_then(parse_dash_range),

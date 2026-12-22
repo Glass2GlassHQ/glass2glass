@@ -601,7 +601,7 @@ stream's own PTS clock, which is the pipeline's, so the demuxer only moves
 `mpegtsmux scte-35-pid=N` writes the sections on PID N in the first program,
 declares stream type 0x86 and the `CUEI` registration descriptor in its PMT,
 and adds the decoder delay every written PTS gets to `pts_adjustment`. With
-`scte-35-pid=0`, the default, it drops them. `scte-35-null-interval` sends a
+`scte-35-pid=0`, the default, no PID carries them. `scte-35-null-interval` sends a
 `splice_null` heartbeat, five minutes apart by default as in gst. TSDuck and
 ffprobe read the output: a remux and a transcode keep the splice point at the
 same distance from the first video PTS (`m2038_scte35`).
@@ -2800,7 +2800,7 @@ samples.
 keyframe and `target-duration` rule as `hlssink`. The init segment goes to
 `<rep>_init.mp4` and the segments to `<rep>_NNNNN.m4s`, numbered from 1. The MPD
 addresses them with a `SegmentTemplate` and a `SegmentTimeline` in the track
-timescale. Each entry's `t` is the segment's first `tfdt` and `d` is its summed
+timescale. Each entry's `t` is the first sample's presentation time and `d` is its summed
 `trun` durations, and equal back-to-back durations fold into `@r`. Segments cut
 on keyframes vary in length, so a fixed `@duration` drifts from the real segment
 times. `@codecs` comes from the init segment's sample entry
@@ -2860,7 +2860,7 @@ the whole program, as GPAC's dasher writes with `muxtype=ts`
 (`m2851_dashsink_mpeg_ts`). `tssegment::TsSegmenter` cuts them, shared with
 `hlssink`, and `hlsmultivariantsink`'s `TsCodecProbe` reads each stream's codec
 from its SPS or audio frame header, with the names `hlsmultivariantsink` writes
-(`m2882_hls_ts_audio_codecs`). Segments wait in memory until every stream has a
+(`m2882_hls_ts_audio_codecs`). Frames wait in memory until every stream has a
 codec, and the push fails after 5 s of media without one. A segment whose first
 keyframe has no SPS also fails, because a player can start at any segment, so
 the parser ahead of the muxer needs `config-interval=-1`. The Representation has
@@ -2876,6 +2876,36 @@ SAMPLE-AES streams fail with an error. GPAC reads every frame of a muxed program
 and of single-stream programs. ffmpeg decodes single-stream programs to the
 source's frames, and fails on any Representation that muxes two streams, GPAC's
 included, so a player built on it needs one `mpegtsmux` per stream.
+
+With `splice-periods=true` each SCTE-35 splice point starts a new Period, so an ad
+server can replace the Period of a break. The cue arrives as
+`PipelinePacket::SpliceInfo` on the video branch, which `h264parse`, encoders and
+`mp4mux` pass on (see SCTE-35 over TS), so `tsdemux name=d d. ! h264parse !
+mp4mux cmaf=true ! dashsink name=s splice-periods=true d. ! aacparse ! mp4mux
+cmaf=true ! s.` is enough. A `splice_insert` with an auto-return break duration
+starts a Period at both ends of the break, any other `splice_insert` or
+`time_signal` at its own time, an immediate one at the cue's position, and a
+cancel removes the splices of its event. Repeats of a section are ignored.
+`mp4mux` starts every track's media time at 0, so the splice time is moved by the
+distance between a fragment's PTS and its media time. `mpegtsmux` passes the cue on
+too, whatever its `scte-35-pid`, so a `.ts` pad starts its Periods the same way, and
+its `presentationTimeOffset` includes the muxer's decoder delay.
+
+The first input a cue arrives on leads: the Period starts at that input's first
+keyframe at or after the splice time, as in GPAC's dasher, since nothing else is
+decodable from its first frame. Fragments of the other inputs that end past the
+splice time wait in `dashsink` until that keyframe is known, then are cut at their
+first sync sample at or after it. A cut inside a fragment rewrites it as two
+(`fmp4split`), with its sample encryption entries when encrypted. A cue that
+arrives after another input has passed its splice time moves the splice to that
+input's position. `presentationTimeOffset` is the same instant in every track's
+timescale. Period ids count up from 0 and stay the same across MPD updates.
+Segment numbers run on through all Periods. A live MPD lists a new Period once
+every audio and video track has a segment in it, and drops one when `max-files`
+has deleted its last segment. With `profile=on-demand` each Period has a file per
+Representation, `<rep>.mp4`, `<rep>_p1.mp4` and so on, because a `sidx` indexes one
+Period. GPAC reads every packet through both profiles. ffmpeg's DASH demuxer plays
+only the longest Period (`m2844_dashsink_splice_periods`).
 
 A pad can also take the fragmented `mp4mux` output of an H.265 tile set, one
 `hvc2` tile base and its `hvt1` tile tracks (see H.265 tiles), which `dashsink`

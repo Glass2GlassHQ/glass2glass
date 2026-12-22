@@ -4,6 +4,11 @@
 
 use alloc::vec::Vec;
 
+#[cfg(feature = "dash")]
+use g2g_core::time::{ns_to_ticks, ticks_to_ns};
+
+#[cfg(feature = "dash")]
+use crate::bereader::take_be_u32;
 use crate::mpegcrc::{crc32_mpeg2, PSI_SECTION_CRC_INIT};
 
 pub const TABLE_ID_SPLICE_INFO: u8 = 0xFC;
@@ -21,6 +26,10 @@ const PTS_ADJUSTMENT_AT: usize = 4;
 const PTS_ADJUSTMENT_TOP_BIT: u8 = 0x01;
 const PTS_MODULUS: i128 = 1 << 33;
 const SPLICE_NULL_COMMAND: u8 = 0x00;
+#[cfg(feature = "dash")]
+const SPLICE_INSERT_COMMAND: u8 = 0x05;
+#[cfg(feature = "dash")]
+const TIME_SIGNAL_COMMAND: u8 = 0x06;
 // section_syntax_indicator 0, private_indicator 0, sap_type 3 (not specified)
 const SAP_TYPE_UNSPECIFIED_FLAGS: u8 = 0x30;
 // cw_index 0xFF, tier 0xFFF, splice_command_length 0
@@ -56,6 +65,132 @@ pub fn shift_pts_adjustment(section: &[u8], ticks: i64) -> Option<Vec<u8>> {
     Some(out)
 }
 
+#[cfg(feature = "dash")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BreakDuration {
+    pub(crate) ticks: u64,
+    // the break ends by itself, with no second cue
+    pub(crate) auto_return: bool,
+}
+
+#[cfg(feature = "dash")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SpliceCommand {
+    Cancel {
+        event_id: u32,
+    },
+    Splice {
+        // a time_signal has none
+        event_id: Option<u32>,
+        // 90 kHz with pts_adjustment added, `None` for an immediate splice
+        pts: Option<u64>,
+        break_duration: Option<BreakDuration>,
+    },
+}
+
+// 33 bits, the top one in the low bit of the first byte
+#[cfg(feature = "dash")]
+fn take_33_bits(data: &[u8], at: &mut usize) -> Option<u64> {
+    let top = u64::from(*data.get(*at)? & 0x01);
+    *at += 1;
+    Some((top << 32) | u64::from(take_be_u32(data, at)?))
+}
+
+// the outer `None` is a truncated section, the inner one a splice_time without a time
+#[cfg(feature = "dash")]
+fn take_splice_time(data: &[u8], at: &mut usize) -> Option<Option<u64>> {
+    const TIME_SPECIFIED: u8 = 0x80;
+    if data.get(*at)? & TIME_SPECIFIED == 0 {
+        *at += 1;
+        return Some(None);
+    }
+    take_33_bits(data, at).map(Some)
+}
+
+// `None` for a malformed or encrypted section and for a command that splices nothing
+#[cfg(feature = "dash")]
+pub(crate) fn splice_command(section: &[u8]) -> Option<SpliceCommand> {
+    const ENCRYPTED_PACKET: u8 = 0x80;
+    const COMMAND_TYPE_AT: usize = 13;
+    const EVENT_CANCELLED: u8 = 0x80;
+    const PROGRAM_SPLICE: u8 = 0x40;
+    const HAS_BREAK_DURATION: u8 = 0x20;
+    const IMMEDIATE: u8 = 0x10;
+    const AUTO_RETURN: u8 = 0x80;
+
+    let section = shift_pts_adjustment(section, 0)?;
+    if section[PTS_ADJUSTMENT_AT] & ENCRYPTED_PACKET != 0 {
+        return None;
+    }
+    let pts_adjustment = take_33_bits(&section, &mut { PTS_ADJUSTMENT_AT })?;
+    let adjusted = |pts: u64| (pts + pts_adjustment) % PTS_MODULUS as u64;
+    let command = &section[COMMAND_TYPE_AT + 1..section.len() - CRC_LEN];
+    let mut at = 0usize;
+    match section[COMMAND_TYPE_AT] {
+        TIME_SIGNAL_COMMAND => Some(SpliceCommand::Splice {
+            event_id: None,
+            pts: take_splice_time(command, &mut at)?.map(adjusted),
+            break_duration: None,
+        }),
+        SPLICE_INSERT_COMMAND => {
+            let event_id = take_be_u32(command, &mut at)?;
+            if command.get(at)? & EVENT_CANCELLED != 0 {
+                return Some(SpliceCommand::Cancel { event_id });
+            }
+            let flags = *command.get(at + 1)?;
+            at += 2;
+            let immediate = flags & IMMEDIATE != 0;
+            let mut pts = None;
+            if flags & PROGRAM_SPLICE != 0 {
+                if !immediate {
+                    pts = take_splice_time(command, &mut at)?;
+                }
+            } else {
+                let component_count = *command.get(at)?;
+                at += 1;
+                for _ in 0..component_count {
+                    // component_tag
+                    at += 1;
+                    if !immediate {
+                        let component_pts = take_splice_time(command, &mut at)?;
+                        pts = pts.or(component_pts);
+                    }
+                }
+            }
+            let break_duration = if flags & HAS_BREAK_DURATION != 0 {
+                let auto_return = command.get(at)? & AUTO_RETURN != 0;
+                Some(BreakDuration {
+                    ticks: take_33_bits(command, &mut at)?,
+                    auto_return,
+                })
+            } else {
+                None
+            };
+            Some(SpliceCommand::Splice {
+                event_id: Some(event_id),
+                pts: pts.map(adjusted),
+                break_duration,
+            })
+        }
+        _ => None,
+    }
+}
+
+// the 33-bit `pts` as the pipeline time nearest `reference_ns`
+#[cfg(feature = "dash")]
+pub(crate) fn splice_time_ns(pts: u64, reference_ns: u64) -> u64 {
+    use crate::mpegts::PES_CLOCK_HZ;
+    let modulus = PTS_MODULUS as i64;
+    let reference = ns_to_ticks(reference_ns, PES_CLOCK_HZ);
+    let ahead = (pts as i64 - (reference % modulus as u64) as i64).rem_euclid(modulus);
+    let distance = if ahead > modulus / 2 {
+        ahead - modulus
+    } else {
+        ahead
+    };
+    ticks_to_ns(reference.saturating_add_signed(distance), PES_CLOCK_HZ)
+}
+
 // a splice_null section, the heartbeat a muxer sends while no cue is due
 pub fn splice_null() -> Vec<u8> {
     let mut section = Vec::with_capacity(SECTION_HEADER_LEN + MIN_SECTION_LENGTH);
@@ -83,10 +218,11 @@ mod tests {
         body.extend_from_slice(&(pts_adjustment as u32).to_be_bytes());
         // cw_index, tier 0xFFF, splice_command_length 20
         body.extend_from_slice(&[0xFF, 0xFF, 0xF0, 0x14]);
-        // splice_insert: event id 1, not cancelled, out of network, program splice, no duration, immediate 0, splice_time pts 0x1_0000_0000
+        // splice_insert: event id 1, not cancelled, out of network, program splice, a duration, immediate 0, splice_time pts 0x1_0000_0000
         body.extend_from_slice(&[0x05, 0, 0, 0, 1, 0x7F, 0xEF, 0xFF, 0x00, 0x00, 0x00, 0x00]);
+        // break_duration without auto_return
+        body.extend_from_slice(&[0x00, 0x01, 0x00, 0x00, 0x00]);
         // unique_program_id, avail_num, avails_expected
-        body.extend_from_slice(&[0x00, 0x01, 0x00, 0x00]);
         body.extend_from_slice(&[0, 0, 0, 0]);
         body.extend_from_slice(&[0, 0]);
         let section_length = body.len() + CRC_LEN;
@@ -116,6 +252,39 @@ mod tests {
         assert!(shift_pts_adjustment(&corrupt, 0).is_none());
         let whole = splice_insert(0);
         assert!(shift_pts_adjustment(&whole[..whole.len() - 1], 0).is_none());
+    }
+
+    #[cfg(feature = "dash")]
+    #[test]
+    fn a_splice_insert_command_gives_its_adjusted_time() {
+        assert_eq!(
+            splice_command(&splice_insert(0x20)),
+            Some(SpliceCommand::Splice {
+                event_id: Some(1),
+                pts: Some(0x1_0000_0020),
+                break_duration: Some(BreakDuration {
+                    ticks: 0x0100_0000,
+                    auto_return: false,
+                }),
+            })
+        );
+        assert_eq!(splice_command(&splice_null()), None);
+    }
+
+    #[cfg(feature = "dash")]
+    #[test]
+    fn a_splice_time_lands_beside_its_cue_across_the_33_bit_wrap() {
+        const WRAP: u64 = 1 << 33;
+        let before_wrap_ns = ticks_to_ns(WRAP - 90_000, 90_000);
+        assert_eq!(
+            splice_time_ns(90_000, before_wrap_ns),
+            ticks_to_ns(WRAP + 90_000, 90_000)
+        );
+        let after_wrap_ns = ticks_to_ns(WRAP + 90_000, 90_000);
+        assert_eq!(
+            splice_time_ns(WRAP - 90_000, after_wrap_ns),
+            ticks_to_ns(WRAP - 90_000, 90_000)
+        );
     }
 
     #[test]

@@ -29,7 +29,8 @@ pub(crate) struct FragmentInfo {
     pub(crate) starts_with_sync_sample: bool,
     pub(crate) duration_ticks: u64,
     pub(crate) sample_count: u64,
-    pub(crate) base_decode_time: Option<u64>,
+    // the first sample's, `None` without a tfdt
+    pub(crate) start_presentation_time: Option<u64>,
     // counted from the moof start, `None` without a trun data offset or with a tfhd base data offset
     pub(crate) sample_data_offset: Option<u64>,
     pub(crate) keyframes: Vec<FragmentKeyframe>,
@@ -65,12 +66,14 @@ pub(crate) fn fragment_info(moof: &[u8], frame_len: usize) -> Result<FragmentInf
         }
         duration_ticks += u64::from(sample.duration);
     }
+    let first_composition_offset = samples.first().map_or(0, |s| s.composition_offset);
     Ok(FragmentInfo {
         track_id: be32(tfhd, 4)?,
         starts_with_sync_sample,
         duration_ticks,
         sample_count: samples.len() as u64,
-        base_decode_time: tfdt_base_decode_time(traf)?,
+        start_presentation_time: tfdt_base_decode_time(traf)?
+            .map(|decode_time| decode_time.saturating_add_signed(first_composition_offset)),
         sample_data_offset,
         keyframes,
     })
@@ -155,7 +158,7 @@ pub(crate) fn track_timescales(moov: &[u8]) -> Result<Vec<TrackTimescale>, G2gEr
 pub(crate) struct MediaSegment {
     pub(crate) bytes: Vec<u8>,
     pub(crate) duration_ns: u64,
-    // the lead track's first tfdt and summed sample durations, in its timescale
+    // the lead track's first presentation time and summed sample durations, in its timescale
     pub(crate) start_ticks: Option<u64>,
     pub(crate) duration_ticks: u64,
 }
@@ -249,7 +252,7 @@ impl Fmp4Segmenter {
                     let lead_track = self.timescales.first().map(|track| track.track_id);
                     if lead_track == Some(fragment.track_id) {
                         if self.open_duration_ticks == 0 {
-                            self.open_start_ticks = fragment.base_decode_time;
+                            self.open_start_ticks = fragment.start_presentation_time;
                         }
                         self.open_duration_ticks = self
                             .open_duration_ticks

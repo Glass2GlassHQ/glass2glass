@@ -199,7 +199,7 @@ static PROPERTIES: &[PropertySpec] = &[
     PropertySpec::new(
         "scte-35-pid",
         PropKind::Uint,
-        "PID that carries the SCTE-35 sections arriving with the streams (0 = drop them)",
+        "PID that carries the SCTE-35 sections arriving with the streams (0 = not written)",
     )
     .with_default("0")
     .with_range("0", "8190"),
@@ -1048,25 +1048,26 @@ impl TsMux {
         frame: Frame,
         out: &mut dyn OutputSink,
     ) -> Result<(), G2gError> {
-        if self.settings.scte35_pid == 0 {
-            return Ok(());
+        if self.settings.scte35_pid != 0 {
+            if !self.build_mux()? {
+                return Err(G2gError::NotConfigured);
+            }
+            let muxer = short_type_name::<Self>();
+            let section = frame.domain.require_system_slice(muxer)?;
+            let pts_90khz = ns_to_ticks(frame.timing.pts_ns, PES_CLOCK_HZ);
+            let ts = self
+                .mux
+                .as_mut()
+                .expect("built above")
+                .push_splice_info(section, pts_90khz)?;
+            let timing = FrameTiming {
+                pts_ns: frame.timing.pts_ns,
+                ..FrameTiming::default()
+            };
+            push_muxed_bytes(out, ts, timing, &mut self.emitted).await?;
         }
-        if !self.build_mux()? {
-            return Err(G2gError::NotConfigured);
-        }
-        let muxer = short_type_name::<Self>();
-        let section = frame.domain.require_system_slice(muxer)?;
-        let pts_90khz = ns_to_ticks(frame.timing.pts_ns, PES_CLOCK_HZ);
-        let ts = self
-            .mux
-            .as_mut()
-            .expect("built above")
-            .push_splice_info(section, pts_90khz)?;
-        let timing = FrameTiming {
-            pts_ns: frame.timing.pts_ns,
-            ..FrameTiming::default()
-        };
-        push_muxed_bytes(out, ts, timing, &mut self.emitted).await
+        out.push(PipelinePacket::SpliceInfo(frame)).await?;
+        Ok(())
     }
 }
 

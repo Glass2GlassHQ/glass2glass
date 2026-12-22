@@ -256,8 +256,8 @@ libraries installed.
 
 ## Adaptive streaming (HLS / DASH)
 
-- `dashsink` multi-period MPDs: start a new Period at a splice point, so an ad
-  can replace a stretch of content (GPAC issue #3022).
+- Video encoders open an IDR at an SCTE-35 splice time, so a transcode with
+  `dashsink splice-periods=true` starts the Period on the splice frame.
 - `dashsink` events: SCTE-35 splice signals as an MPD `EventStream` and as
   in-band `emsg` boxes in the segments (GPAC issue #3342).
 - `dashsink` low-latency DASH: write `availabilityTimeOffset` and

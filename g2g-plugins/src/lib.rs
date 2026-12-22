@@ -1929,7 +1929,11 @@ pub mod mpd;
 #[cfg(feature = "dash")]
 pub mod dashsink;
 #[cfg(feature = "dash")]
+mod dashsplice;
+#[cfg(feature = "dash")]
 mod dashts;
+#[cfg(feature = "dash")]
+mod fmp4split;
 // ROUTE (ATSC 3.0 A/331) file delivery over UDP.
 #[cfg(feature = "route")]
 mod route;

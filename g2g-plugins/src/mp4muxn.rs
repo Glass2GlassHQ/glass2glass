@@ -3634,13 +3634,8 @@ struct SampleAuxBoxes {
 // senc's entries start past its header, version, flags and sample count
 const SENC_ENTRIES_AT: usize = BOX_HEADER_LEN + 8;
 
-fn sample_aux_boxes(entries: &[&SampleEncryption]) -> Option<SampleAuxBoxes> {
-    let aux_info: Vec<Vec<u8>> = entries.iter().map(|entry| entry.aux_info()).collect();
-    if aux_info.iter().all(Vec::is_empty) {
-        return None;
-    }
-    let sample_count = (aux_info.len() as u32).to_be_bytes();
-    let sizes: Vec<u8> = aux_info.iter().map(|aux| aux.len() as u8).collect();
+pub(crate) fn aux_info_sizes_box(sizes: &[u8]) -> Vec<u8> {
+    let sample_count = (sizes.len() as u32).to_be_bytes();
     let mut saiz = Vec::new();
     match sizes.first() {
         Some(&size) if sizes.iter().all(|&other| other == size) => {
@@ -3651,9 +3646,19 @@ fn sample_aux_boxes(entries: &[&SampleEncryption]) -> Option<SampleAuxBoxes> {
             // default_sample_info_size 0 means a size per sample follows
             saiz.push(0);
             saiz.extend_from_slice(&sample_count);
-            saiz.extend_from_slice(&sizes);
+            saiz.extend_from_slice(sizes);
         }
     }
+    full_box(b"saiz", 0, 0, &saiz)
+}
+
+fn sample_aux_boxes(entries: &[&SampleEncryption]) -> Option<SampleAuxBoxes> {
+    let aux_info: Vec<Vec<u8>> = entries.iter().map(|entry| entry.aux_info()).collect();
+    if aux_info.iter().all(Vec::is_empty) {
+        return None;
+    }
+    let sample_count = (aux_info.len() as u32).to_be_bytes();
+    let sizes: Vec<u8> = aux_info.iter().map(|aux| aux.len() as u8).collect();
     // senc flag 2 says every entry carries a subsample map
     let senc_flags = if entries.iter().any(|entry| entry.subsamples.is_some()) {
         2
@@ -3667,7 +3672,7 @@ fn sample_aux_boxes(entries: &[&SampleEncryption]) -> Option<SampleAuxBoxes> {
         &[sample_count.to_vec(), aux_info.concat()].concat(),
     );
     Some(SampleAuxBoxes {
-        saiz: full_box(b"saiz", 0, 0, &saiz),
+        saiz: aux_info_sizes_box(&sizes),
         senc,
     })
 }

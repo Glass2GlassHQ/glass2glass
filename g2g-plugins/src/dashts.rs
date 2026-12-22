@@ -56,22 +56,24 @@ fn starts_with_sps(segment: &TsSegment) -> bool {
     })
 }
 
+// one frame tsmux wrote
+#[derive(Debug)]
+pub(crate) struct TsFrame {
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) timing: FrameTiming,
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct TsInput {
     segmenter: TsSegmenter,
     probe: TsCodecProbe,
     pts_offset_ticks: Option<u64>,
-    // segments closed before every stream's codec is known
-    closed: Vec<TsSegment>,
+    // frames that arrived before every stream's codec is known
+    waiting: Vec<TsFrame>,
 }
 
 impl TsInput {
-    pub(crate) fn push(
-        &mut self,
-        bytes: &[u8],
-        timing: FrameTiming,
-        target_duration_ns: u64,
-    ) -> Result<(), &'static str> {
+    pub(crate) fn probe(&mut self, bytes: &[u8], timing: FrameTiming) -> Result<(), &'static str> {
         if self.probe.tracks.is_none() {
             self.probe.push(bytes).map_err(|_| UNNAMED_TS_CODEC)?;
         }
@@ -88,18 +90,19 @@ impl TsInput {
             let presented = ns_to_ticks(timing.pts_ns, PES_CLOCK_HZ);
             self.pts_offset_ticks = Some(written.wrapping_sub(presented) & PES_PTS_MASK);
         }
-        self.closed
-            .extend(self.segmenter.push(bytes, timing, target_duration_ns));
-        let held_ns: u64 = self.closed.iter().map(|segment| segment.duration_ns).sum();
-        if self.probe.tracks.is_none() && held_ns >= CODEC_PROBE_LIMIT_NS {
+        self.waiting.push(TsFrame {
+            bytes: bytes.to_vec(),
+            timing,
+        });
+        let waited_ns = timing.pts_ns.saturating_sub(self.waiting[0].timing.pts_ns);
+        if self.probe.tracks.is_none() && waited_ns >= CODEC_PROBE_LIMIT_NS {
             return Err(NO_TS_CODECS);
         }
         Ok(())
     }
 
-    pub(crate) fn finish(&mut self) -> Result<(), &'static str> {
-        self.closed.extend(self.segmenter.finish());
-        if self.closed.is_empty() {
+    pub(crate) fn finish_probe(&mut self) -> Result<(), &'static str> {
+        if self.waiting.is_empty() {
             return Ok(());
         }
         if self.probe.tracks.is_none() {
@@ -112,6 +115,10 @@ impl TsInput {
             return Err("no frame is marked as a keyframe");
         }
         Ok(())
+    }
+
+    pub(crate) fn take_waiting(&mut self) -> Vec<TsFrame> {
+        core::mem::take(&mut self.waiting)
     }
 
     // `None` until every stream of the PMT has named its codec
@@ -134,30 +141,44 @@ impl TsInput {
         })
     }
 
-    pub(crate) fn take_closed(&mut self) -> Result<Vec<MediaSegment>, &'static str> {
+    // returns the segment this frame closed
+    pub(crate) fn segment(
+        &mut self,
+        frame: &TsFrame,
+        target_duration_ns: u64,
+    ) -> Result<Option<MediaSegment>, &'static str> {
+        self.segmenter
+            .push(&frame.bytes, frame.timing, target_duration_ns)
+            .map(|segment| self.media_segment(segment))
+            .transpose()
+    }
+
+    pub(crate) fn finish_segment(&mut self) -> Result<Option<MediaSegment>, &'static str> {
+        self.segmenter
+            .finish()
+            .map(|segment| self.media_segment(segment))
+            .transpose()
+    }
+
+    fn media_segment(&self, segment: TsSegment) -> Result<MediaSegment, &'static str> {
         let has_video = self
             .probe
             .tracks
             .iter()
             .flatten()
             .any(|stream| matches!(stream, SampleEntryInfo::Video { .. }));
-        core::mem::take(&mut self.closed)
-            .into_iter()
-            .map(|segment| {
-                // a player joining a live stream or switching Representations starts at any segment
-                if has_video && !starts_with_sps(&segment) {
-                    return Err("a segment starts without an SPS: set config-interval=-1 on the h264parse or h265parse feeding mpegtsmux");
-                }
-                let start_ticks = ns_to_ticks(segment.start_ns, PES_CLOCK_HZ);
-                let end_ns = segment.start_ns.saturating_add(segment.duration_ns);
-                Ok(MediaSegment {
-                    bytes: segment.bytes,
-                    duration_ns: segment.duration_ns,
-                    start_ticks: Some(start_ticks),
-                    // from the end's own tick, so rounding opens no gap between segments
-                    duration_ticks: ns_to_ticks(end_ns, PES_CLOCK_HZ).saturating_sub(start_ticks),
-                })
-            })
-            .collect()
+        // a player joining a live stream or switching Representations starts at any segment
+        if has_video && !starts_with_sps(&segment) {
+            return Err("a segment starts without an SPS: set config-interval=-1 on the h264parse or h265parse feeding mpegtsmux");
+        }
+        let start_ticks = ns_to_ticks(segment.start_ns, PES_CLOCK_HZ);
+        let end_ns = segment.start_ns.saturating_add(segment.duration_ns);
+        Ok(MediaSegment {
+            bytes: segment.bytes,
+            duration_ns: segment.duration_ns,
+            start_ticks: Some(start_ticks),
+            // from the end's own tick, so rounding opens no gap between segments
+            duration_ticks: ns_to_ticks(end_ns, PES_CLOCK_HZ).saturating_sub(start_ticks),
+        })
     }
 }
