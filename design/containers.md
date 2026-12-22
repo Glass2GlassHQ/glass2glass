@@ -2863,6 +2863,12 @@ fails is dropped.
 the `mpd` parser over `roxmltree`, selects a Representation, and streams its fMP4
 init and media segments into `fmp4demux`.
 
+A Representation whose `mimeType` subtype is `mp2t` streams into `tsdemux`
+instead, with `MpegTs` caps set from the first MPD fetch
+(`m2852_dashsrc_mpeg_ts`). A Period that changes the container fails, and
+`low-latency` fetches `.ts` segments whole. It plays both `dashsink`'s and
+GPAC's MPEG-TS packages.
+
 A Representation addresses its segments by a `SegmentSource`, one of three:
 
 - a `SegmentTemplate`, either the `@duration` profile or a `SegmentTimeline`

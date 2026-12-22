@@ -5,7 +5,8 @@
 //! DASH source (DashSrc, `dash` feature): fetches an MPD manifest, selects a
 //! Representation (simple bandwidth-capped ABR), and streams its fMP4 init +
 //! media segments downstream as a `Caps::ByteStream{IsoBmff}` for `fmp4demux`,
-//! then `Eos`. The [`mpd`](crate::mpd) parser does the manifest work; this adds
+//! or its MPEG-TS segments as `Caps::ByteStream{MpegTs}` for `tsdemux`, then
+//! `Eos`. The [`mpd`](crate::mpd) parser does the manifest work; this adds
 //! the fetching (via `reqwest`, shared with [`HlsSrc`](crate::hlssrc)) and the
 //! `SegmentTemplate` `$Number$` / `$Time$` addressing.
 //!
@@ -70,7 +71,7 @@ use g2g_core::runtime::{
 };
 use g2g_core::time::ticks_to_ns;
 use g2g_core::{
-    g2g_debug, g2g_warn, BusHandle, ByteStreamEncoding, Caps, CapsConstraint, CapsSet,
+    g2g_debug, g2g_error, g2g_warn, BusHandle, ByteStreamEncoding, Caps, CapsConstraint, CapsSet,
     ConfigureOutcome, ElementMetadata, G2gError, OutputSink, PipelinePacket, PropError, PropKind,
     PropValue, PropertySpec, Seek,
 };
@@ -320,6 +321,7 @@ pub struct DashSrc {
     bus: Option<BusHandle>,
     configured: bool,
     probed: Option<(Mpd, RequestSpan)>,
+    container: Option<ByteStreamEncoding>,
     latency: LatencyReport,
 }
 
@@ -338,6 +340,7 @@ impl DashSrc {
             bus: None,
             configured: false,
             probed: None,
+            container: None,
             latency: LatencyReport::ZERO,
         }
     }
@@ -348,7 +351,7 @@ impl DashSrc {
     /// low-latency packager is still writing plays from its first chunk instead of
     /// its last. The byte stream downstream is unchanged, only its timing.
     ///
-    /// Ignored for a byte-range segment (single-file `SegmentList` / `SegmentBase`,
+    /// Ignored for MPEG-TS segments, for a byte-range segment (single-file `SegmentList` / `SegmentBase`,
     /// where a server may answer a `Range` with the whole resource) and while
     /// `prebuffer-ms` is set (prebuffering deliberately trades latency for
     /// robustness and owns emission order); those fetch whole responses.
@@ -428,10 +431,15 @@ impl DashSrc {
             .unwrap_or(DEFAULT_PRESENTATION_DELAY_MS as f64 / 1000.0)
     }
 
-    fn output_caps() -> Caps {
-        Caps::ByteStream {
-            encoding: ByteStreamEncoding::IsoBmff,
-        }
+    fn bandwidth_cap(&self) -> Option<u64> {
+        (self.max_bandwidth != 0).then_some(self.max_bandwidth)
+    }
+}
+
+fn container_of(representation: &Representation) -> ByteStreamEncoding {
+    match representation.is_mpeg_ts() {
+        true => ByteStreamEncoding::MpegTs,
+        false => ByteStreamEncoding::IsoBmff,
     }
 }
 
@@ -528,6 +536,11 @@ impl DashSrc {
         if mpd.dynamic {
             self.latency = LatencyReport::live(self.prebuffer_ms.saturating_mul(1_000_000), None);
         }
+        self.container = mpd
+            .periods
+            .iter()
+            .find_map(|period| period.select(self.bandwidth_cap()))
+            .map(container_of);
         self.probed = Some((mpd, manifest_request));
         Ok(())
     }
@@ -558,7 +571,8 @@ impl SourceLoop for DashSrc {
     fn intercept_caps<'a>(&'a mut self) -> Self::CapsFuture<'a> {
         Box::pin(async move {
             self.probe().await?;
-            Ok(Self::output_caps())
+            let encoding = self.container.ok_or(G2gError::CapsMismatch)?;
+            Ok(Caps::ByteStream { encoding })
         })
     }
 
@@ -586,7 +600,7 @@ impl SourceLoop for DashSrc {
                 return Err(G2gError::NotConfigured);
             }
             let client = self.http_client()?;
-            let cap = (self.max_bandwidth != 0).then_some(self.max_bandwidth);
+            let cap = self.bandwidth_cap();
 
             let (mut mpd, manifest_request) = match self.probed.take() {
                 Some(probed) => probed,
@@ -598,6 +612,7 @@ impl SourceLoop for DashSrc {
                 clock.poll(&client, &mpd, manifest_request).await;
             }
 
+            let mut container = self.container;
             let mut sequence = 0u64;
             // Duration-keyed prebuffer window (0 = pass-through); init segments
             // ride it with duration 0 so ordering survives an ABR re-init.
@@ -661,6 +676,15 @@ impl SourceLoop for DashSrc {
                 let rep = period
                     .select(sel_cap(&estimator))
                     .ok_or(G2gError::CapsMismatch)?;
+                let mpeg_ts = rep.is_mpeg_ts();
+                if *container.get_or_insert(container_of(rep)) != container_of(rep) {
+                    g2g_error!(
+                        self,
+                        "Representation {} changes the container mid-stream",
+                        rep.id
+                    );
+                    return Err(G2gError::CapsMismatch);
+                }
                 // a reload can pick another Representation than the one playing
                 if playing_rep_id.as_deref() != Some(rep.id.as_str()) {
                     playing_rep_id = Some(rep.id.clone());
@@ -798,6 +822,7 @@ impl SourceLoop for DashSrc {
                                     period_start_ns.saturating_add(period_time_ns);
                                 let download = async {
                                     if self.low_latency
+                                        && !mpeg_ts
                                         && self.prebuffer_ms == 0
                                         && seg.byte_range.is_none()
                                         && !is_file_url(&url)
@@ -831,6 +856,9 @@ impl SourceLoop for DashSrc {
                                                         presentation_start_ns,
                                                         core::mem::take(&mut boundary_pending),
                                                         || {
+                                                            if mpeg_ts {
+                                                                return crate::tsdemux::earliest_pts_ns(&bytes);
+                                                            }
                                                             init_header.as_ref().and_then(|header| {
                                                             crate::fmp4::earliest_fragment_pts_ns(
                                                                 &bytes, header,
@@ -1112,7 +1140,7 @@ static DASHSRC_PROPS: &[PropertySpec] = &[
     PropertySpec::new(
         "low-latency",
         PropKind::Bool,
-        "consume a segment chunk by chunk as the packager writes it (CMAF chunked transfer)",
+        "consume a CMAF segment chunk by chunk as the packager writes it, MPEG-TS segments arrive whole",
     )
     .with_default("false"),
     COOKIES_PROPERTY,

@@ -273,7 +273,7 @@ fn push_event_timing(
 }
 
 // the pts tsdemux stamps on the earliest presented unit of this stretch of stream
-#[cfg(feature = "hls")]
+#[cfg(any(feature = "hls", feature = "dash"))]
 pub(crate) fn earliest_pts_ns(ts: &[u8]) -> Option<u64> {
     let mut demuxer = TsDemuxer::new();
     let mut packets = TsPacketSplitter::new();
