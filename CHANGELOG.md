@@ -6,6 +6,44 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M3010: `autovideoconvert`, `autodeinterlace` and `autovideoflip` resolve to `videoconvertscale`, `deinterlace` and `videoflip`, and `videoflip` takes `video-direction`.
+- M3009: `uritranscodebin` transcodes a URI to an encoding profile and writes it to another URI.
+- M3008: the audio parsers send the frame they hold before a new segment.
+- M3007: `uriplaylistbin` plays a list of URIs one after the other on one timeline, `iterations` times over.
+- M3006: `roundrobin` sends each buffer to its next output in turn.
+- M3005: `colordetect` reports the right color on RGB pictures over 25 megapixels at a low `quality`.
+- M3004: `gifdec`, an animated GIF decoder.
+- M3003: `gifenc`, an animated GIF encoder.
+- M3002: `colordetect`, the dominant color of a video on the bus.
+- M3001: `videocompare`, perceptual hash distance between video streams on the bus.
+- M3000: `smpte` and `smptealpha`, the 70 SMPTE wipe transitions.
+- M2999: `interlace`, 1:1 and 2:2 interlacing and the telecine field patterns.
+- M2995: `httpclientsink`, gst's `souphttpclientsink` (feature `http-client-sink`).
+- M2994: `open_data_channel` on the WHIP and WHEP elements and `whipserversrc`.
+- M2993: `rtspclientsink` publishes to `rtsps://` locations, with `tls-ca-file` and `tls-validation-flags`.
+- M2992: `sapsrc` joins the IPv6 SAP groups, ends a session an hour after its last announcement, and rebuilds its receivers when an announcement changes the media.
+- M2983: `httpsrc` posts SHOUTcast metadata as tags and takes a `caps` property.
+- M2982: `vorbisparse` times Vorbis packets by their sample counts.
+- M2981: `wavpackparse` and WavPack audio in Matroska.
+- M2980: `dcaparse` and DTS audio in Matroska.
+- M2978: `rgvolume` applies ReplayGain tags and `rglimiter` compresses samples above -6 dB.
+- M2977: `mxfdemux` reads 8-bit RGB and 4:2:2 uncompressed pictures.
+- M2976: `mxfdemux` reads DV pictures, frame-wrapped and in OP-Atom clips.
+- M2975: `mxfdemux` reads A-law sound.
+- M2974: `qtdemux` reads the AVC-Intra sample entries `ai12` to `ai5q` in MOV.
+- M2973: `qtdemux` reads ONVIF `metx` tracks and stamps frames with the UTC time of a `cstb` box.
+- M2972: `codecalphademux` and `alphacombine` decode VP8 and VP9 with alpha from WebM.
+- M2971: `tsparse name=p` splits a multi-program stream onto `p.program_%u` pads, each with a PAT of its one program.
+- M2963: `dashsink dynamic=true` writes the MPD before a text track's first cue.
+- M2962: `dashsink low-latency` takes `scte-35=inband`.
+- M2961: `dashsrc low-latency` pushes an MPEG-TS segment on while it is being fetched.
+- M2960: `dashsrc keep-target-latency` holds a live MPD at its target latency by changing the playback rate, and `scaletempo` keeps its samples across a rate change.
+- M2953: encrypted AC-3, E-AC-3 and Opus in MP4 are read as the format their `frma` names.
+- M2952: Dolby Vision configuration in `matroskamux` and `mpegtsmux`, and `dolby-vision-profile` on both.
+- M2951: AC-4 in MPEG-TS, `tsdemux stream=ac4` and `mpegtsmux`.
+- M2950: Enhanced RTMP E-AC-3 (`ec-3`) in `flvdemux` and `eflvmux`.
+- M2949: SAMPLE-AES for E-AC-3 in `mpegtsmux` and `tsdemux`.
+- M2948: E-AC-3 caps (`audio/x-eac3`), carried by `ac3parse`, `tsdemux`, `mpegtsmux`, the MP4 and Matroska elements, `ffmpegaudiodec` and typefind.
 - M2957: `playbin` draws closed captions and subtitle renditions over fMP4 HLS and beside separate audio, IMSC1 included.
 - M2956: `qtdemux` pads behind a network source are named by kind, such as `d.audio_1`.
 - M2955: `decodebin` follows a demuxer with a `stream` property behind `dashsrc` and `hlssrc`.
