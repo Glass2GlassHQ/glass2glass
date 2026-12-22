@@ -258,3 +258,13 @@ async fn a_closing_tag_split_between_two_buffers_ends_the_document() {
     .await;
     assert_eq!(sent, [(0, 1000, String::from("x"))]);
 }
+
+#[test]
+fn a_span_ends_with_the_text_a_line_break_trims() {
+    let cues = parse_ttml(
+        "<tt><body><div><p begin=\"0s\" end=\"1s\" xml:space=\"preserve\">\
+         <span tts:color=\"yellow\">one   </span><br/>éé</p></div></body></tt>",
+    );
+    assert_eq!(cues[0].text, "one\néé");
+    assert_eq!(span_of(&cues[0], "one").color, Some(YELLOW));
+}

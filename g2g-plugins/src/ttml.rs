@@ -9,7 +9,7 @@ use core::ops::Range;
 
 use crate::subparse::{
     decode_entities, frac_of_unit_ns, parse_css_color, parse_timestamp, positive_length,
-    round_to_u32, span_style, Cue, CueFontSize, CueSettings, TextAlign, WritingMode,
+    round_to_u32, span_style, Cue, CueFontSize, CueSettings, SpanStyle, TextAlign, WritingMode,
     BOLD_FONT_WEIGHT, MAX_CUE_FONT_PERCENT, MAX_CUE_FONT_PX, NORMAL_FONT_WEIGHT,
 };
 
@@ -766,6 +766,14 @@ impl<'a> Walk<'a> {
             }
             if run.breaks_line {
                 text.truncate(text.trim_end_matches(' ').len());
+                let trimmed = spans
+                    .iter_mut()
+                    .rev()
+                    .take_while(|span: &&mut SpanStyle| span.end > text.len());
+                for span in trimmed {
+                    span.start = span.start.min(text.len());
+                    span.end = text.len();
+                }
                 text.push('\n');
                 continue;
             }
