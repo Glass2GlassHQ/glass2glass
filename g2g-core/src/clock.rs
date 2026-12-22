@@ -900,6 +900,8 @@ impl DeviceClockOffset {
     // pauses and seek gaps run hundreds of milliseconds, delay readings jitter by a few
     pub const STALL_NS: u64 = 100_000_000;
     const START_READINGS: usize = 8;
+    // a board clock 1% fast gains 2.4 ms over the starting readings, and PipeWire's first position is 43 ms old
+    const LATE_START_NS: i128 = 5_000_000;
 
     pub fn master_ns(&mut self, clock: &DriftClock, local_ns: u64, device_ns: u64) -> u64 {
         let device_ns = i128::from(device_ns);
@@ -907,7 +909,9 @@ impl DeviceClockOffset {
         let starting = self.readings_since_start < Self::START_READINGS;
         let offset_ns = match self.offset_ns {
             // PipeWire's first position can be one quantum old, and no device plays ahead of real time
-            Some(offset_ns) if starting && anchored_ns < offset_ns => anchored_ns,
+            Some(offset_ns) if starting && offset_ns - anchored_ns > Self::LATE_START_NS => {
+                anchored_ns
+            }
             // a device that stopped playing falls behind the clock, which keeps running through a pause or a flush
             Some(offset_ns) if anchored_ns - offset_ns <= i128::from(Self::STALL_NS) => offset_ns,
             // device counters start near zero, while the clock already reads the process age before its first observation
