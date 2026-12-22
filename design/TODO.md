@@ -446,7 +446,7 @@ unless it says otherwise.
 
 - **Audio encoders:** `vorbisenc`, `fdkaacenc` on Linux, `webpenc`, `lc3enc`.
 - **Audio decoders:** `lc3dec`.
-- **Audio filters:** `audiointerleave`, `audiolatency`.
+- **Audio filters:** `audiointerleave`, `audiolatency`, `rganalysis`.
 - **Internet radio:** `httpsrc` on a SHOUTcast 1 server, whose response opens on
   `ICY 200 OK` where `reqwest` takes only `HTTP/1.x`, and the caps of an `httpsrc`
   from the response's `Content-Type`.
@@ -489,34 +489,18 @@ unless it says otherwise.
 - **Encoding profiles:** `opusenc` and `ffmpegaacenc` refuse a decoder's caps
   while the channel count is unknown, so `uritranscodebin` and `encodebin` need
   `channels=` on an Opus or AAC part after a decoder.
-- **Flow / bins:** encoder presets (a named quality / speed set an encoding profile's stream part
-  selects, which needs a `preset` property on the encoders first), `autoconvert`,
-  `switchbin`,
-  `insertbin`, `playsink` / `streamsynchronizer` (playbin
-  internals), `nlecomposition` /
-  `nlesource` / `nleoperation` / `nleurisource` and `gessrc` / `gesdemux`
-  (editing), `camerabin` / `viewfinderbin` / `wrappercamerabinsrc`, `bin` /
-  `pipeline` as launch keywords, `msesrc`.
-- **Flow / bins:** `uritranscodebin` (a URI in, an encoding profile out),
-  encoder presets (a named quality / speed set an encoding profile's stream part
-  selects, which needs a `preset` property on the encoders first),
-  `autovideoconvert` / `autodeinterlace` / `autovideoflip`, `switchbin`,
-  `insertbin`, `roundrobin`, `msesrc`.
+- **Flow / bins:** encoder presets (a named quality / speed set an encoding profile's
+  stream part selects, which needs a `preset` property on the encoders first),
+  `switchbin`, `insertbin`, `msesrc`.
 - **IPC:** `proxysink` / `proxysrc`, `intervideosink` / `intervideosrc` /
   `interaudiosink` / `interaudiosrc` / `intersubsink` / `intersubsrc`.
-- **gst-plugins-rs:** `gifenc` / `gifdec`, `gopbuffer`, `textwrap`,
-  `jsongstenc` / `jsongstparse`, `gstregex`,
-  `colordetect`, `videocompare`, `ndisrc` / `ndisink`,
-  `originalbuffersave` / `originalbufferrestore`.
+- **gst-plugins-rs:** `gopbuffer`, `textwrap`, `jsongstenc` / `jsongstparse`,
+  `gstregex`, `ndisrc` / `ndisink`, `originalbuffersave` / `originalbufferrestore`.
 - **Network:** `curlhttpsrc` and the `curl*sink` uploaders, HTTP Digest
   authentication in `httpclientsink`, `sctpenc` / `sctpdec` outside WebRTC,
   `netsim`, `avtp*` (IEEE 1722), `aesenc` / `aesdec`.
 - **Devices:** `dvbsrc` / `dvbbasebin`, `rfbsrc`, `uvcsink`, `v4l2sink`,
   `vapostproc` / `vacompositor` / `vadeinterlace`.
-- **gst-plugins-rs:** `gopbuffer`, `textwrap`,
-  `jsongstenc` / `jsongstparse`, `gstregex`,
-  `uriplaylistbin`, `ndisrc` / `ndisink`,
-  `originalbuffersave` / `originalbufferrestore`.
 
 ## Browser / Wasm
 
