@@ -1769,11 +1769,15 @@ mod factory {
     /// via [`Registry::register_primary_stream`].
     pub type PrimaryStreamHook = fn(location: &str, caps: &Caps) -> Option<ContainerStreams>;
 
-    // a source element whose `location` is a manifest URI, and the streams behind such a URI, `None` for any other
+    // the streams a source element sends for a manifest URI under its launch properties, `None` for any other URI
+    pub type ManifestStreamsHook =
+        fn(uri: &str, props: &[(String, String)]) -> Option<ContainerStreams>;
+
+    // a source element whose `location` is a manifest URI
     #[derive(Debug, Clone, Copy)]
     pub struct ManifestSource {
         pub element: &'static str,
-        pub streams: fn(uri: &str) -> Option<ContainerStreams>,
+        pub streams: ManifestStreamsHook,
     }
 
     const CLEAN_APERTURE_CROP: &str = "videocrop";
@@ -2173,10 +2177,11 @@ mod factory {
         pub(crate) fn manifest_streams(
             &self,
             uri: &str,
+            props: &[(String, String)],
         ) -> Option<(&'static str, ContainerStreams)> {
             self.manifest_sources
                 .iter()
-                .find_map(|source| Some((source.element, (source.streams)(uri)?)))
+                .find_map(|source| Some((source.element, (source.streams)(uri, props)?)))
         }
 
         /// The single-stream demux selections for a bare `decodebin` on the
@@ -2206,7 +2211,9 @@ mod factory {
         ) -> Option<ContainerStreams> {
             // a network source's location is a URI, which the file hooks would open as a path
             if Uri::parse(location).is_some() {
-                return self.manifest_streams(location).map(|(_, streams)| streams);
+                return self
+                    .manifest_streams(location, &[])
+                    .map(|(_, streams)| streams);
             }
             self.primary_stream
                 .iter()
@@ -3746,11 +3753,12 @@ pub use factory::{
     declared_source_caps, AutoplugError, AutoplugParams, CapsTarget, ContainerStreams,
     DecodebinError, DecodebinSelectHook, DemuxCapsSelectHook, DemuxFactory, DemuxSelectHook,
     DemuxStreamHook, DomainConverterHook, ElementDoc, ElementFactory, FallbacksrcSourceFactory,
-    FanoutRebuild, FanoutSrcFactory, LaunchFactory, ManifestSource, MuxerFactory, PlaybinError,
-    PlaybinGraphError, PlaybinHook, PlaybinPort, PlaybinSinks, PrimaryStream, PrimaryStreamHook,
-    PropertyDoc, RankOverride, RankSpecError, Registry, RestartFanoutSourceHook, RestartPolicy,
-    RestartSourceHook, SourceFactory, Uri, UriError, UriFanout, UriFanoutHead, UriFanoutHook,
-    UriFanoutPort, UriRebuild, UriSource, UriSourceFactory, UriStage,
+    FanoutRebuild, FanoutSrcFactory, LaunchFactory, ManifestSource, ManifestStreamsHook,
+    MuxerFactory, PlaybinError, PlaybinGraphError, PlaybinHook, PlaybinPort, PlaybinSinks,
+    PrimaryStream, PrimaryStreamHook, PropertyDoc, RankOverride, RankSpecError, Registry,
+    RestartFanoutSourceHook, RestartPolicy, RestartSourceHook, SourceFactory, Uri, UriError,
+    UriFanout, UriFanoutHead, UriFanoutHook, UriFanoutPort, UriRebuild, UriSource,
+    UriSourceFactory, UriStage,
 };
 
 #[cfg(test)]

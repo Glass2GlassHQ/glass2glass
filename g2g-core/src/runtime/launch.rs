@@ -1518,15 +1518,13 @@ fn expand_decodebin(
                     }
                     .filter(|stream| stream.demux == pred);
                     let demux_in_line = named_demux_stream.is_some();
-                    let listed = location.and_then(|location| {
-                        list_streams(registry, location, &caps).map(|streams| (location, streams))
-                    });
+                    let listed = source_streams(registry, props, &caps, list_streams);
                     let primary = match (named_demux_stream, listed) {
                         (Some(stream), _) => Some(stream),
                         (None, Some((location, streams))) => Some(choose_container_stream(
                             registry,
-                            location,
-                            streams_at_indexes(location, streams, indexes)?,
+                            &location,
+                            streams_at_indexes(&location, streams, indexes)?,
                             bin,
                             preferred,
                             consumer.as_deref(),
@@ -1645,6 +1643,21 @@ fn expand_decodebin(
     Ok(out)
 }
 
+// the `location` in a source's properties and the streams behind it, `None` when no hook lists them
+fn source_streams(
+    registry: &Registry,
+    props: &[(String, String)],
+    container: &Caps,
+    list_streams: fn(&Registry, &str, &Caps) -> Option<ContainerStreams>,
+) -> Option<(String, ContainerStreams)> {
+    let (_, location) = props.iter().find(|(key, _)| key == "location")?;
+    let streams = match Uri::parse(location) {
+        Some(_) => registry.manifest_streams(location, props)?.1,
+        None => list_streams(registry, location, container)?,
+    };
+    Some((location.clone(), streams))
+}
+
 // the streams of the local file `file` opened, when a container hook can list them
 fn demuxed_file_streams(
     registry: &Registry,
@@ -1652,11 +1665,16 @@ fn demuxed_file_streams(
     file_props: &[(String, String)],
     list_streams: fn(&Registry, &str, &Caps) -> Option<ContainerStreams>,
 ) -> Result<Option<(String, ContainerStreams)>, ParseError> {
-    let Some((_, location)) = file_props.iter().find(|(key, _)| key == "location") else {
+    if !file_props.iter().any(|(key, _)| key == "location") {
         return Ok(None);
-    };
+    }
     let container = resolve_upstream_caps(registry, file, file_props)?;
-    Ok(list_streams(registry, location, &container).map(|streams| (location.clone(), streams)))
+    Ok(source_streams(
+        registry,
+        file_props,
+        &container,
+        list_streams,
+    ))
 }
 
 // the selection of the file's first stream `consumer` accepts, as gst links the pad the next element takes
@@ -3175,7 +3193,7 @@ fn expand_uri_sources(
                 ]
             };
             if !is_playbin {
-                if let Some((source, _)) = registry.manifest_streams(uri) {
+                if let Some((source, _)) = registry.manifest_streams(uri, &[]) {
                     new_chain.extend(source_and_decodebin(source, uri.to_string()));
                     continue;
                 }

@@ -68,7 +68,7 @@ use alloc::vec::Vec;
 use g2g_core::log::LogSource;
 use g2g_core::query::LatencyReport;
 use g2g_core::runtime::{
-    eos_then_wait_for_seek, flushing_only, ContentKeyStore, SeekController, SeekFormat,
+    eos_then_wait_for_seek, flushing_only, ContentKeyStore, PropTarget, SeekController, SeekFormat,
     SeekRefusal, SourceLoop,
 };
 use g2g_core::time::ticks_to_ns;
@@ -160,24 +160,25 @@ pub(crate) struct FirstMedia {
     pub(crate) bytes: Vec<u8>,
 }
 
-// the AdaptationSet a DashSrc plays by default, then the audio one when that is another, without those that have no init segment
-pub(crate) async fn first_media(manifest_url: &str) -> Result<Vec<FirstMedia>, G2gError> {
-    let client = reqwest::Client::new();
+// the AdaptationSet `source` plays, then the audio one when that is another, without those that have no init segment
+pub(crate) async fn first_media(source: DashSrc) -> Result<Vec<FirstMedia>, G2gError> {
+    let client = source.http_client()?;
+    let manifest_url = &source.url;
     let (mpd, _) = fetch_manifest(&client, manifest_url).await?;
     let mut media: Vec<FirstMedia> = Vec::new();
-    let mut default_set: Option<&AdaptationSet> = None;
-    for content in [None, Some(StreamType::Audio)] {
+    let mut played_set: Option<&AdaptationSet> = None;
+    for content in [source.content, Some(StreamType::Audio)] {
         let first = mpd.periods.iter().enumerate().find_map(|(index, period)| {
             let set = period.adaptation_set(content)?;
-            Some((index, set, set.select(None)?))
+            Some((index, set, set.select(source.bandwidth_cap())?))
         });
         let Some((index, set, representation)) = first else {
             continue;
         };
-        if default_set.is_some_and(|default_set| core::ptr::eq(default_set, set)) {
+        if played_set.is_some_and(|played_set| core::ptr::eq(played_set, set)) {
             continue;
         }
-        default_set.get_or_insert(set);
+        played_set.get_or_insert(set);
         let period = &mpd.periods[index];
         let base =
             representation_base(&period_base_url(manifest_url, &mpd, period), representation);
@@ -460,7 +461,7 @@ pub struct DashSrc {
     skip_hidden_tiles: bool,
     tile_mode: TileMode,
     // None plays the video, or the first AdaptationSet without video
-    content: Option<StreamType>,
+    pub(crate) content: Option<StreamType>,
     shared_origin: Option<SharedOrigin>,
     cookies: String,
     bus: Option<BusHandle>,
@@ -707,9 +708,21 @@ fn segment_for_time(segs: &[ResolvedSegment], timescale: u32, target_ns: u64) ->
         .unwrap_or(segs.len().saturating_sub(1))
 }
 
+pub(crate) const DASHSRC: &str = "dashsrc";
+
 impl LogSource for DashSrc {
     fn log_category(&self) -> &'static str {
-        "dashsrc"
+        DASHSRC
+    }
+}
+
+impl PropTarget for DashSrc {
+    fn specs(&self) -> &'static [PropertySpec] {
+        self.properties()
+    }
+
+    fn set(&mut self, name: &str, value: PropValue) -> Result<(), PropError> {
+        self.set_property(name, value)
     }
 }
 

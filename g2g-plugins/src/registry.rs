@@ -2279,7 +2279,7 @@ fn register_uri_handlers(reg: &mut Registry) {
         reg.register_playbin(crate::uridecodebin::dash_playbin);
         reg.register_uri_fanout(crate::uridecodebin::dash_uri_fanout);
         reg.register_manifest_source(ManifestSource {
-            element: "dashsrc",
+            element: crate::dashsrc::DASHSRC,
             streams: crate::uridecodebin::dash_streams,
         });
     }

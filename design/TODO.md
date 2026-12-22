@@ -274,8 +274,6 @@ libraries installed.
   fragment is audio, since `parse_fragments` takes the first `moof`'s track.
 - `uridecodebin name=d d.video_0 ! ... d.audio_0 ! ...` on an MPD or an HLS playlist
   with separate audio: a fan-out has one source, so only the video stream has a port.
-- `dashsrc content-type=audio ! decodebin`: the hook that lists an MPD's streams reads
-  the video AdaptationSet, whatever `content-type` says.
 - `playbin` on an MPD: choose the audio AdaptationSet by language.
 - `playbin` on an HLS playlist with separate audio: one time origin for the two
   sources, as the two `dashsrc` of an MPD have.

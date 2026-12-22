@@ -1086,7 +1086,8 @@ as before.
   container caps alone ends at the demuxer with no decoder. A manifest URI has no
   file to list, so `Registry::register_manifest_source` names the source element
   that reads it and a hook that lists the streams behind it. `dash_streams` fetches
-  the MPD and the init segment of the Representation `dashsrc` picks, or its first
+  the MPD and the init segment of the Representation `dashsrc` picks under the line's
+  properties (`content-type=audio` picks an audio one), or its first
   segment when that is MPEG-TS, and `dashsrc location=X ! decodebin` and
   `uridecodebin uri=X` then plug `qtdemux` or `tsdemux` with that track, an H.265
   tile set included. It declines an encrypted track, whose keys can come from the MPD's license server during the

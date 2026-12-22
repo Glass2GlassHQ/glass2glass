@@ -32,7 +32,9 @@ use g2g_core::runtime::{DynSourceLoop, Uri, UriError, UriSource, UriSourceFactor
 use g2g_core::Caps;
 
 #[cfg(feature = "dash")]
-use crate::dashsrc::FirstMedia;
+use crate::dashsrc::{DashSrc, FirstMedia, DASHSRC};
+#[cfg(feature = "dash")]
+use g2g_core::runtime::apply_props;
 
 #[cfg(feature = "std")]
 #[path = "playbin_tracks.rs"]
@@ -299,7 +301,7 @@ fn names_mpd(uri: &Uri) -> bool {
 #[cfg(feature = "dash")]
 fn dash_source(uri: &Uri) -> UriSource {
     UriSource {
-        source: Box::new(crate::dashsrc::DashSrc::new(uri.raw)),
+        source: Box::new(DashSrc::new(uri.raw)),
         caps: Caps::ByteStream {
             encoding: ByteStreamEncoding::IsoBmff,
         },
@@ -3998,11 +4000,13 @@ fn init_segment_fanout(
 }
 
 #[cfg(feature = "dash")]
-fn dash_first_media(uri: &str) -> Vec<FirstMedia> {
-    if !Uri::parse(uri).is_some_and(|parsed| names_mpd(&parsed)) {
-        return Vec::new();
-    }
-    block_on_own_thread(|| crate::dashsrc::first_media(uri))
+fn mpd_source(uri: &str) -> Option<DashSrc> {
+    names_mpd(&Uri::parse(uri)?).then(|| DashSrc::new(uri))
+}
+
+#[cfg(feature = "dash")]
+fn dash_first_media(source: DashSrc) -> Vec<FirstMedia> {
+    block_on_own_thread(|| crate::dashsrc::first_media(source))
         .ok()
         .and_then(Result::ok)
         .unwrap_or_default()
@@ -4010,8 +4014,13 @@ fn dash_first_media(uri: &str) -> Vec<FirstMedia> {
 
 // None also for an encrypted stream, whose keys can come from the license server the MPD names during the run
 #[cfg(feature = "dash")]
-pub fn dash_streams(uri: &str) -> Option<ContainerStreams> {
-    let media = dash_first_media(uri).into_iter().next()?;
+pub fn dash_streams(uri: &str, props: &[(String, String)]) -> Option<ContainerStreams> {
+    let mut source = mpd_source(uri)?;
+    apply_props(&mut source, DASHSRC, props).ok()?;
+    let content = source.content;
+    let media = dash_first_media(source)
+        .into_iter()
+        .find(|media| media.content == content)?;
     match media.encoding {
         ByteStreamEncoding::MpegTs => ts_streams(&media.bytes),
         _ => movie_streams(uri, &media.bytes),
@@ -4034,11 +4043,10 @@ fn dash_media_fanout(
 #[cfg(feature = "dash")]
 pub fn dash_uri_fanout(_reg: &Registry, uri: &str) -> Result<Option<UriFanout>, ParseError> {
     let url = uri.to_string();
-    Ok(dash_first_media(uri).first().and_then(|media| {
-        dash_media_fanout(uri, media, move || {
-            Box::new(crate::dashsrc::DashSrc::new(&*url))
-        })
-    }))
+    let media = mpd_source(uri).map(dash_first_media).unwrap_or_default();
+    Ok(media
+        .first()
+        .and_then(|media| dash_media_fanout(uri, media, move || Box::new(DashSrc::new(&*url)))))
 }
 
 // a separate audio AdaptationSet plays from a second source
@@ -4050,7 +4058,7 @@ pub fn dash_playbin(
 ) -> Result<Option<Graph<GraphNode>>, ParseError> {
     let origin = crate::adaptiveseek::SharedOrigin::default();
     let mut fanouts: Vec<UriFanout> = Vec::new();
-    for media in dash_first_media(uri) {
+    for media in mpd_source(uri).map(dash_first_media).unwrap_or_default() {
         let has_audio = fanouts
             .iter()
             .flat_map(|fanout| &fanout.ports)
@@ -4060,7 +4068,7 @@ pub fn dash_playbin(
         }
         let (url, content, origin) = (uri.to_string(), media.content, origin.clone());
         fanouts.extend(dash_media_fanout(uri, &media, move || {
-            let source = crate::dashsrc::DashSrc::new(&*url).with_shared_origin(origin.clone());
+            let source = DashSrc::new(&*url).with_shared_origin(origin.clone());
             Box::new(match content {
                 Some(content) => source.with_content(content),
                 None => source,
