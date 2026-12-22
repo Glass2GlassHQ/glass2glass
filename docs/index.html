@@ -1438,7 +1438,7 @@ g2g-launch <span class="flag">--script</span> build.rhai</div>
     ! opusenc ! m.audio_0
   webmmux name=m ! filesink location=preview.webm'</pre></div>
                 <div class="tab-panel" id="cli-hls"><pre>g2g-launch 'filesrc location=clip.mp4 ! qtdemux name=d
-  d.video_0 ! h264parse ! m.video_0
+  d.video_0 ! h264parse config-interval=-1 ! m.video_0
   d.audio_0 ! aacparse ! m.audio_0
   mpegtsmux name=m ! hlssink target-duration=2 playlist-length=0 max-files=0
     location=segment-%05d.ts playlist-location=clip.m3u8'</pre></div>

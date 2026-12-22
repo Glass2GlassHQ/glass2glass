@@ -2715,6 +2715,10 @@ that leave it, which is the live case. EOS appends `#EXT-X-ENDLIST` for VOD.
 The playlist is written to a temporary file and renamed into place, so a reader
 never sees a partial one.
 
+An MPEG-TS segment whose first keyframe has no H.264 or H.265 SPS fails the run,
+because a player can start at any segment, so the parser ahead of `mpegtsmux`
+needs `config-interval=-1` (`m2893_hls_ts_leading_sps`).
+
 `single-media-file` writes every segment into one file instead, as gst's
 `hlssink3` and `hlscmafsink` do. Each playlist entry names that file with an
 `#EXT-X-BYTERANGE`, the fMP4 init segment sits at offset 0 behind a

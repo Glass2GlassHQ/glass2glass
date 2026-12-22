@@ -36,7 +36,7 @@ pub(crate) fn work_dir(milestone: &str, name: &str) -> PathBuf {
 }
 
 pub(crate) async fn mux(
-    mut mux: Mp4MuxN,
+    mut mux: impl MultiInputElement,
     caps: &Caps,
     access_units: &[(Vec<u8>, FrameTiming)],
 ) -> Vec<(Vec<u8>, FrameTiming)> {

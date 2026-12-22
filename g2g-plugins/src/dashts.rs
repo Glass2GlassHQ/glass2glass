@@ -9,9 +9,9 @@ use g2g_core::time::ns_to_ticks;
 use g2g_core::FrameTiming;
 
 use crate::fmp4segment::MediaSegment;
-use crate::hlsmultivariantsink::{ts_track_info, TsCodecProbe, NO_TS_CODECS, UNNAMED_TS_CODEC};
+use crate::hlsmultivariantsink::{TsCodecProbe, NO_TS_CODECS, UNNAMED_TS_CODEC};
 use crate::mp4box::SampleEntryInfo;
-use crate::mpegts::{pes_start_pts, TsDemuxer, TsPacketSplitter, PES_CLOCK_HZ, TS_PACKET_LEN};
+use crate::mpegts::{pes_start_pts, PES_CLOCK_HZ, TS_PACKET_LEN};
 use crate::tssegment::{TsSegment, TsSegmenter};
 
 // PES timestamps have 33 bits
@@ -36,24 +36,6 @@ impl TsProgram {
             .find(|stream| matches!(stream, SampleEntryInfo::Video { .. }))
             .unwrap_or(&self.streams[0])
     }
-}
-
-fn starts_with_sps(segment: &TsSegment) -> bool {
-    let Some(keyframe) = segment.keyframes.first() else {
-        return false;
-    };
-    let packets = &segment.bytes[keyframe.offset as usize..][..keyframe.length as usize];
-    let mut splitter = TsPacketSplitter::default();
-    let mut demuxer = TsDemuxer::default();
-    splitter.push(packets, &mut demuxer);
-    splitter.finish(&mut demuxer);
-    demuxer.flush();
-    demuxer.take_units().iter().any(|unit| {
-        matches!(
-            ts_track_info(unit.stream_type, &unit.data),
-            Ok(Some(SampleEntryInfo::Video { .. }))
-        )
-    })
 }
 
 // one frame tsmux wrote
@@ -149,28 +131,16 @@ impl TsInput {
     ) -> Result<Option<MediaSegment>, &'static str> {
         self.segmenter
             .push(&frame.bytes, frame.timing, target_duration_ns)
-            .map(|segment| self.media_segment(segment))
+            .map(Self::media_segment)
             .transpose()
     }
 
     pub(crate) fn finish_segment(&mut self) -> Result<Option<MediaSegment>, &'static str> {
-        self.segmenter
-            .finish()
-            .map(|segment| self.media_segment(segment))
-            .transpose()
+        self.segmenter.finish().map(Self::media_segment).transpose()
     }
 
-    fn media_segment(&self, segment: TsSegment) -> Result<MediaSegment, &'static str> {
-        let has_video = self
-            .probe
-            .tracks
-            .iter()
-            .flatten()
-            .any(|stream| matches!(stream, SampleEntryInfo::Video { .. }));
-        // a player joining a live stream or switching Representations starts at any segment
-        if has_video && !starts_with_sps(&segment) {
-            return Err("a segment starts without an SPS: set config-interval=-1 on the h264parse or h265parse feeding mpegtsmux");
-        }
+    fn media_segment(segment: TsSegment) -> Result<MediaSegment, &'static str> {
+        segment.require_leading_sps()?;
         let start_ticks = ns_to_ticks(segment.start_ns, PES_CLOCK_HZ);
         let end_ns = segment.start_ns.saturating_add(segment.duration_ns);
         Ok(MediaSegment {

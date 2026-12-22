@@ -830,6 +830,7 @@ impl HlsSink {
     fn publish_playlist(&self) {}
 
     fn close_ts_segment(&mut self, segment: TsSegment) -> Result<(), G2gError> {
+        segment.require_leading_sps().map_err(refusal::<Self>)?;
         self.open_i_frames = segment.keyframes;
         self.close_segment(&segment.bytes, segment.duration_ns)
     }

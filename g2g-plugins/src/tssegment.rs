@@ -6,7 +6,12 @@ use alloc::vec::Vec;
 
 use g2g_core::FrameTiming;
 
+use crate::annexb::nal_units;
 use crate::fmp4segment::KeyframeRange;
+use crate::h264parse::H264Codec;
+use crate::h265parse::H265Codec;
+use crate::mpegts::{TsDemuxer, TsPacketSplitter, STREAM_TYPE_H264, STREAM_TYPE_H265};
+use crate::nalparse::NalCodec;
 
 #[derive(Debug, Default)]
 pub(crate) struct TsSegment {
@@ -14,6 +19,41 @@ pub(crate) struct TsSegment {
     pub(crate) start_ns: u64,
     pub(crate) duration_ns: u64,
     pub(crate) keyframes: Vec<KeyframeRange>,
+}
+
+fn has_sps<C: NalCodec>(access_unit: &[u8]) -> bool {
+    nal_units(access_unit).any(|nal| C::nal_type(nal) == Some(C::SPS_TYPE))
+}
+
+impl TsSegment {
+    pub(crate) fn require_leading_sps(&self) -> Result<(), &'static str> {
+        let packets = match self.keyframes.first() {
+            Some(keyframe) => &self.bytes[keyframe.offset as usize..][..keyframe.length as usize],
+            None => &self.bytes,
+        };
+        let mut splitter = TsPacketSplitter::default();
+        let mut demuxer = TsDemuxer::default();
+        splitter.push(packets, &mut demuxer);
+        splitter.finish(&mut demuxer);
+        demuxer.flush();
+        let has_video = demuxer
+            .streams()
+            .iter()
+            .any(|stream| matches!(stream.stream_type, STREAM_TYPE_H264 | STREAM_TYPE_H265));
+        let starts_with_sps = demuxer
+            .take_units()
+            .iter()
+            .any(|unit| match unit.stream_type {
+                STREAM_TYPE_H264 => has_sps::<H264Codec>(&unit.data),
+                STREAM_TYPE_H265 => has_sps::<H265Codec>(&unit.data),
+                _ => false,
+            });
+        // a player joining a live stream or switching variants starts at any segment
+        if has_video && !starts_with_sps {
+            return Err("a segment starts without an SPS: set config-interval=-1 on the h264parse or h265parse feeding mpegtsmux");
+        }
+        Ok(())
+    }
 }
 
 // takes tsmux output, where one frame is one access unit's packets

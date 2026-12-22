@@ -6,6 +6,7 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M2893: `hlssink` fails when an MPEG-TS segment starts without an SPS.
 - M2860: `sampleaesdecrypt` is a launch element and takes the key `hlssrc` fetches.
 - M2859: `hlssrc ! fmp4demux` plays encrypted fMP4 with the playlist's key, or with `decryption-keys` when the playlist has only DRM keys.
 - M2858: `decodebin`, `parsebin`, `uridecodebin` and `playbin` take `decryption-key` and `decryption-keys`.

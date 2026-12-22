@@ -68,7 +68,7 @@ g2g-launch 'uridecodebin uri=file://clip.mp4 name=d
 
 ```sh
 g2g-launch 'filesrc location=clip.mp4 ! qtdemux name=d
-  d.video_0 ! h264parse ! m.video_0
+  d.video_0 ! h264parse config-interval=-1 ! m.video_0
   d.audio_0 ! aacparse ! m.audio_0
   mpegtsmux name=m ! hlssink target-duration=2 playlist-length=0 max-files=0
     location=segment-%05d.ts playlist-location=clip.m3u8'
@@ -143,7 +143,7 @@ For HLS SAMPLE-AES over MPEG-TS, build with the `sample-aes` feature and give `m
 
 ```sh
 g2g-launch 'filesrc location=clip.mp4 ! qtdemux name=d
-  d.video_0 ! h264parse ! m.video_0
+  d.video_0 ! h264parse config-interval=-1 ! m.video_0
   d.audio_0 ! aacparse ! m.audio_0
   mpegtsmux name=m encryption-key=<32 hex digits> encryption-iv=<32 hex digits>
   ! hlssink location=segment-%05d.ts playlist-location=clip.m3u8 key-uri=key.bin encryption-iv=<32 hex digits>'
