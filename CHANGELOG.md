@@ -6,6 +6,8 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M2845: `dashsink scte-35` writes SCTE-35 cues as an MPD `EventStream` and as `emsg` boxes.
+- M2844: `dashsink splice-periods` starts a new DASH Period at each SCTE-35 splice point.
 - M2870: `mp4mux` writes `trif` `independent_idc` 1 for motion-constrained tiles.
 - M2868: `dashsrc` plays H.265 tile sets, fetching only the tiles `visible-region` overlaps.
 - M2867: `mp4demuxn` and `qtdemux` rebuild H.265 from `hvc2` and `hvt1` tile tracks, with `tile-drop`.
