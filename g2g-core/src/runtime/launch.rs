@@ -468,6 +468,8 @@ struct ElementSpec {
     props: Vec<(String, String)>,
     instance: Option<String>,
     log_category: Option<String>,
+    // built to read its caps, and the element the graph runs, since building one can claim what a second lacks
+    built: Option<Box<dyn DynAsyncElement>>,
 }
 
 /// An item in a chain: an element to build, a `t.` reference to a named element
@@ -523,6 +525,7 @@ fn caps_filter(token: &str) -> ElementSpec {
         props: alloc::vec![("caps".to_string(), token.to_string())],
         instance: None,
         log_category: None,
+        built: None,
     }
 }
 
@@ -597,6 +600,7 @@ fn consume_element<'a, I: Iterator<Item = &'a str>>(
         props: Vec::new(),
         instance: None,
         log_category: None,
+        built: None,
     };
     while let Some(&tok) = tokens.peek() {
         if tok == "!" || is_caps_token(tok) || as_ref_name(tok).is_some() {
@@ -1557,6 +1561,7 @@ fn expand_decodebin(
                                 props: [primary.props, keys.clone()].concat(),
                                 instance: None,
                                 log_category: None,
+                                built: None,
                             }));
                             primary.caps
                         }
@@ -1596,6 +1601,9 @@ fn expand_decodebin(
                     }
                     if crops_to_clean_aperture {
                         new_chain.push(decoded_picture_item(registry.clean_aperture_crop()?));
+                    }
+                    if let Some(Item::Element(next)) = items.peek_mut() {
+                        next.built = consumer;
                     }
                     upstream = None;
                     before_upstream = None;
@@ -1928,6 +1936,7 @@ fn conversion_specs(
         props: Vec::new(),
         instance: None,
         log_category: None,
+        built: None,
     };
     if let Some(input) = input {
         let accepted = registry
@@ -1998,6 +2007,7 @@ fn encoder_spec(
         props,
         instance: None,
         log_category: None,
+        built: None,
     }))
 }
 
@@ -2081,6 +2091,7 @@ fn pin_on_converter(specs: &mut Vec<ElementSpec>, element: &str, key: &str, valu
             props: Vec::from([(key.to_string(), value)]),
             instance: None,
             log_category: None,
+            built: None,
         }),
     }
 }
@@ -2138,6 +2149,7 @@ fn togglerecord_secondary(
         ],
         instance: Some(togglerecord_stream_name(base, index)),
         log_category: log_category.map(|c| c.to_string()),
+        built: None,
     }
 }
 
@@ -2372,6 +2384,7 @@ fn expand_transcodebin(chains: Vec<Chain>) -> Vec<Chain> {
                         props: Vec::new(),
                         instance: None,
                         log_category: spec.log_category.clone(),
+                        built: None,
                     }));
                     new_chain.push(Item::Element(ElementSpec {
                         name: "encodebin".to_string(),
@@ -2538,6 +2551,7 @@ fn muxer_spec(
         props: Vec::new(),
         instance: bin.instance.clone(),
         log_category: bin.log_category.clone(),
+        built: None,
     }))
 }
 
@@ -3028,6 +3042,7 @@ fn expand_fallbacksrc(
         props: switch_props,
         instance: Some(switch_name.to_string()),
         log_category: spec.log_category.clone(),
+        built: None,
     }));
     if auto_sink {
         main.push(Item::Element(ElementSpec {
@@ -3035,6 +3050,7 @@ fn expand_fallbacksrc(
             props: Vec::new(),
             instance: None,
             log_category: None,
+            built: None,
         }));
     }
 
@@ -3067,12 +3083,14 @@ fn expand_fallbacksrc(
                 props: Vec::from([(key.to_string(), value.to_string())]),
                 instance: None,
                 log_category: None,
+                built: None,
             }));
             fallback.push(Item::Element(ElementSpec {
                 name: FALLBACK_PACER.to_string(),
                 props: Vec::new(),
                 instance: None,
                 log_category: None,
+                built: None,
             }));
         }
     }
@@ -3186,12 +3204,14 @@ fn expand_uri_sources(
                         props: alloc::vec![("location".to_string(), location)],
                         instance: None,
                         log_category: None,
+                        built: None,
                     }),
                     Item::Element(ElementSpec {
                         name: "decodebin".to_string(),
                         props: keys.clone(),
                         instance: spec.instance.clone(),
                         log_category: None,
+                        built: None,
                     }),
                 ]
             };
@@ -3285,6 +3305,7 @@ fn expand_uri_sources(
                         props: Vec::new(),
                         instance: None,
                         log_category: None,
+                        built: None,
                     }));
                 }
                 if needs_convert {
@@ -3293,6 +3314,7 @@ fn expand_uri_sources(
                         props: Vec::new(),
                         instance: None,
                         log_category: None,
+                        built: None,
                     }));
                 }
                 new_chain.push(Item::Element(ElementSpec {
@@ -3300,6 +3322,7 @@ fn expand_uri_sources(
                     props: Vec::new(),
                     instance: None,
                     log_category: None,
+                    built: None,
                 }));
             }
         }
@@ -3337,6 +3360,8 @@ fn build_graph(
     // structural closures (`is_queue` / `is_tee`) never match it, and node
     // construction uses the pre-built node instead of looking the name up.
     let mut prebuilt: Vec<Option<(PrebuiltNode, Option<String>)>> = Vec::new();
+    // Parallel to `specs`: the element an expansion has already built for that index.
+    let mut built: Vec<Option<Box<dyn DynAsyncElement>>> = Vec::new();
     let mut names: Vec<(String, usize)> = Vec::new();
     let mut chain_eps: Vec<Vec<Endpoint>> = Vec::with_capacity(chains.len());
 
@@ -3344,8 +3369,9 @@ fn build_graph(
         let mut eps = Vec::with_capacity(chain.len());
         for item in chain {
             match item {
-                Item::Element(spec) => {
+                Item::Element(mut spec) => {
                     let ei = specs.len();
+                    built.push(spec.built.take());
                     if let Some(inst) = &spec.instance {
                         if names.iter().any(|(n, _)| n == inst) {
                             return Err(ParseError::DuplicateName(inst.clone()));
@@ -3358,6 +3384,7 @@ fn build_graph(
                 }
                 Item::Prebuilt { node, name } => {
                     let ei = specs.len();
+                    built.push(None);
                     // A generated name collides with a line's own `name=` the
                     // same way the generated switch name does.
                     if let Some(inst) = &name {
@@ -3375,6 +3402,7 @@ fn build_graph(
                         props: Vec::new(),
                         instance: None,
                         log_category: None,
+                        built: None,
                     });
                     prebuilt.push(Some((node, name)));
                     eps.push(Endpoint::Element(ei));
@@ -4047,10 +4075,16 @@ fn build_graph(
                 .add_demux(GraphNodeRef::Demux(demux), out_deg[ei] as u8)
                 .node()
         } else if out_deg[ei] == 0 {
-            let el = build_element(registry, &spec.name, &spec.props)?;
+            let el = match built[ei].take() {
+                Some(element) => element,
+                None => build_element(registry, &spec.name, &spec.props)?,
+            };
             graph.add_sink(GraphNodeRef::Element(el))
         } else {
-            let mut el = build_element(registry, &spec.name, &spec.props)?;
+            let mut el = match built[ei].take() {
+                Some(element) => element,
+                None => build_element(registry, &spec.name, &spec.props)?,
+            };
             apply_props(&mut el, &spec.name, &consumer_stream[ei])?;
             if el.metadata().is_sink() {
                 let downstream = links

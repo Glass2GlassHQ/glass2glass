@@ -35,9 +35,7 @@ use g2g_plugins::textencoding::hex_encode;
 
 use dash_fixture::work_dir;
 use hls_ts_fixture::{changing_segments, clear_segments, serve_playlist, ts_bytes};
-use launch::{
-    file_uri, launch, launch_path, registry, try_launch, try_launch_sinks, APPSINK_SPACER,
-};
+use launch::{file_uri, launch, launch_path, registry, try_launch, try_launch_sinks};
 use sample_aes_fixture::{IV, KEY};
 
 fn keys() -> String {
@@ -64,11 +62,9 @@ async fn the_bins_play_an_encrypted_ts_file_with_its_key() {
     let encrypted = dir.join("encrypted.ts");
     std::fs::write(&encrypted, ts_bytes(Some((KEY, IV))).await).unwrap();
     let on = |line: &str, file: &Path, keys: &str| {
-        let line = line
-            .replace("{path}", &launch_path(file))
+        line.replace("{path}", &launch_path(file))
             .replace("{uri}", &file_uri(file))
-            .replace("{keys}", keys);
-        format!("{line} ! {APPSINK_SPACER}")
+            .replace("{keys}", keys)
     };
     for line in LINES {
         let played = launch(&on(line, &clear, "")).await;
@@ -109,7 +105,7 @@ async fn the_bins_play_a_playlist_whose_keys_change() {
         "uridecodebin uri={origin}/index.m3u8",
         "uridecodebin name=d uri={origin}/master.m3u8 d.video_0",
     ] {
-        let on = |origin: &str| format!("{} ! {APPSINK_SPACER}", line.replace("{origin}", origin));
+        let on = |origin: &str| line.replace("{origin}", origin);
         let played = launch(&on(&clear)).await;
         assert!(!played.is_empty(), "{line}");
         assert!(launch(&on(&encrypted)).await == played, "{line}");

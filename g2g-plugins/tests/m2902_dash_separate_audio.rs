@@ -27,7 +27,7 @@ mod launch;
 mod separate_audio;
 
 use dash_fixture::work_dir;
-use launch::{launch, APPSINK_SPACER};
+use launch::launch;
 use separate_audio::{assert_plays_in_time, late_video_tracks, package, source_tracks, CONTAINERS};
 
 #[tokio::test]
@@ -52,7 +52,7 @@ async fn decodebin_after_dashsrc_decodes_either_container() {
             format!("dashsrc location={uri} ! decodebin"),
             format!("uridecodebin uri={uri}"),
         ] {
-            decoded.push(launch(&format!("{line} ! {APPSINK_SPACER}")).await);
+            decoded.push(launch(&line).await);
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

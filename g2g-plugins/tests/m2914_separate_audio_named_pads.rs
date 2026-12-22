@@ -29,7 +29,7 @@ mod separate_audio;
 use g2g_core::ByteStreamEncoding;
 
 use dash_fixture::work_dir;
-use launch::{launch, try_launch_sinks, APPSINK_SPACER};
+use launch::{launch, try_launch_sinks};
 use separate_audio::{assert_runs_in_time, late_video_tracks, package, package_hls, CONTAINERS};
 
 #[tokio::test]
@@ -59,7 +59,7 @@ async fn a_source_no_branch_reads_is_left_out() {
     let dir = work_dir("m2914", "audio-only");
     let uri = package(&dir, ByteStreamEncoding::IsoBmff, &tracks, &["eng"]).await;
     let expected = launch(&format!(
-        "dashsrc location={uri} content-type=audio ! decodebin ! {APPSINK_SPACER}"
+        "dashsrc location={uri} content-type=audio ! decodebin"
     ))
     .await;
     for entry in std::fs::read_dir(&dir).unwrap() {

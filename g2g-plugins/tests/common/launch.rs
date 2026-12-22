@@ -85,9 +85,6 @@ pub(crate) async fn try_launch(source: &str) -> Result<Vec<Vec<u8>>, String> {
     Ok(received.remove(0))
 }
 
-// decodebin builds the element after it once to read its caps, which uses up an appsink's channel registration
-pub(crate) const APPSINK_SPACER: &str = "identity";
-
 pub(crate) fn launch_path(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
 }

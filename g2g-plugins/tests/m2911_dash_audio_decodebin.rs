@@ -27,7 +27,7 @@ mod launch;
 mod separate_audio;
 
 use dash_fixture::work_dir;
-use launch::{launch, APPSINK_SPACER};
+use launch::launch;
 use separate_audio::{package, source_tracks, CONTAINERS};
 
 const LOUD_SAMPLE: u16 = 1_000;
@@ -47,12 +47,12 @@ async fn decodebin_decodes_the_audio_adaptation_set_dashsrc_plays() {
             package(&dir, encoding, &tracks, &["eng"]).await
         );
         let named = launch(&format!(
-            "{source} ! {demuxer} stream=aac ! aacparse ! decodebin ! {APPSINK_SPACER}"
+            "{source} ! {demuxer} stream=aac ! aacparse ! decodebin"
         ))
         .await;
         assert!(is_audible(&named), "{encoding:?}");
         for bin in ["decodebin", &format!("{demuxer} ! decodebin")] {
-            let decoded = launch(&format!("{source} ! {bin} ! {APPSINK_SPACER}")).await;
+            let decoded = launch(&format!("{source} ! {bin}")).await;
             assert!(decoded == named, "{encoding:?} {bin}");
         }
         let _ = std::fs::remove_dir_all(&dir);

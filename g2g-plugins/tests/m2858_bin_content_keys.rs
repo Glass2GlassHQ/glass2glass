@@ -31,12 +31,9 @@ use drm_fixture::{cmaf_track, KEY, KID};
 use launch::{av_file, fixture, launch, registry, try_launch, try_launch_sinks, GPAC_FILES};
 
 const SCHEMES: [&str; 2] = ["cenc", "cbcs"];
-// decodebin builds the element after it once to read its caps, which uses up an appsink's channel registration
-const APPSINK_SPACER: &str = "identity";
 
 fn line_on(line: &str, file: &str, keys: &str) -> String {
-    let line = line.replace("{file}", file).replace("{keys}", keys);
-    format!("{line} ! {APPSINK_SPACER}")
+    line.replace("{file}", file).replace("{keys}", keys)
 }
 
 #[tokio::test]
@@ -126,7 +123,7 @@ async fn playbin_plays_an_encrypted_mp4_with_its_key() {
 async fn decodebin_decodes_an_encrypted_dash_stream() {
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
     let clear = launch(&format!(
-        "filesrc location={} ! decodebin ! {APPSINK_SPACER}",
+        "filesrc location={} ! decodebin",
         fixtures
             .join("av_h264_aac.mp4")
             .to_string_lossy()
@@ -139,7 +136,7 @@ async fn decodebin_decodes_an_encrypted_dash_stream() {
         http_routes::serve(move |path| std::fs::read(dir.join(path.trim_start_matches('/'))).ok());
     for scheme in SCHEMES {
         let line = |keys: &str| {
-            format!("dashsrc location={origin}/{scheme}/manifest.mpd ! decodebin {keys} ! {APPSINK_SPACER}")
+            format!("dashsrc location={origin}/{scheme}/manifest.mpd ! decodebin {keys}")
         };
         let decoded = launch(&line(&format!("decryption-key={KEY}"))).await;
         assert!(decoded == clear, "{scheme}");
