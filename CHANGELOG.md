@@ -6,6 +6,10 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M2957: `playbin` draws closed captions and subtitle renditions over fMP4 HLS and beside separate audio, IMSC1 included.
+- M2956: `qtdemux` pads behind a network source are named by kind, such as `d.audio_1`.
+- M2955: `decodebin` follows a demuxer with a `stream` property behind `dashsrc` and `hlssrc`.
+- M2954: `fallbacksrc` plays the separate audio of an MPD or an HLS playlist, and restarts it together with the video.
 - M3020: a demuxer linked to a muxer by reference (`qtdemux ! m.`, `m.audio_0`) picks a stream the file has and the pad takes.
 - M2946: `g2g-discover --boxes` prints each `seig` entry and each `trun` sample.
 - M2945: `mp4mux` writes FLAC tracks and the MP4 demuxers read them.
