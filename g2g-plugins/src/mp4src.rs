@@ -110,6 +110,14 @@ impl Mp4Src {
             self.header = Some(parse_header(&data)?);
         }
         let h = self.header.as_ref().expect("just parsed");
+        if h.cenc.is_some() {
+            g2g_core::g2g_error!(
+                g2g_core::log::Target::category("mp4src"),
+                "{} is encrypted, and qtdemux decrypts it with a decryption-key",
+                self.path.display()
+            );
+            return Err(G2gError::CapsMismatch);
+        }
         Ok(Caps::CompressedVideo {
             codec: h.codec,
             width: Dim::Fixed(h.width),

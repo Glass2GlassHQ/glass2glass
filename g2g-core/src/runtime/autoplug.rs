@@ -1747,6 +1747,8 @@ mod factory {
         pub has_clean_aperture: bool,
         // each decoded picture is one tile of a grid, which a `tilegridassembler` after the decoder joins
         pub has_tile_grid: bool,
+        // the demux needs a content key for it
+        pub encrypted: bool,
     }
 
     #[derive(Debug, Clone, Default)]
@@ -2159,6 +2161,26 @@ mod factory {
         /// `None` when none applies (an unreadable file, or no hook
         /// registered for the container).
         pub fn container_streams(&self, location: &str, caps: &Caps) -> Option<ContainerStreams> {
+            let mut listed = self.container_streams_with_encrypted(location, caps)?;
+            let (encrypted, clear): (Vec<_>, Vec<_>) = listed
+                .streams
+                .into_iter()
+                .partition(|stream| stream.encrypted);
+            listed.streams = clear;
+            listed.unsupported.extend(
+                encrypted
+                    .iter()
+                    .map(|stream| alloc::format!("encrypted {}", stream.caps.to_gst_string())),
+            );
+            Some(listed)
+        }
+
+        // for a caller with content keys, which `container_streams` lists encrypted streams as unsupported without
+        pub(crate) fn container_streams_with_encrypted(
+            &self,
+            location: &str,
+            caps: &Caps,
+        ) -> Option<ContainerStreams> {
             // a network source's location is a URI, which the hooks would open as a file path
             if Uri::parse(location).is_some() {
                 return None;
@@ -2178,7 +2200,7 @@ mod factory {
                 return None;
             };
             let streams = self
-                .container_streams(&location, caps)
+                .container_streams_with_encrypted(&location, caps)
                 .filter(|listed| !listed.streams.is_empty())?;
             Some((location, streams))
         }
@@ -3557,6 +3579,7 @@ mod factory {
                     listed
                         .streams
                         .into_iter()
+                        .filter(|stream| !stream.encrypted)
                         .find(|stream| self.autoplug(&stream.caps, target, max_depth).is_some())
                 });
             let mut graph: Graph<GraphNode> = Graph::new();

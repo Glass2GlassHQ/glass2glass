@@ -7,7 +7,7 @@
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use g2g_core::runtime::{parse_launch, run_graph};
+use g2g_core::runtime::{parse_launch, run_graph, Registry};
 use g2g_core::PipelineClock;
 use g2g_plugins::appsink::{register_appsink_pull, AppSinkPull};
 use g2g_plugins::registry::default_registry;
@@ -21,6 +21,23 @@ impl PipelineClock for ZeroClock {
     fn now_ns(&self) -> u64 {
         0
     }
+}
+
+#[cfg(not(all(target_os = "windows", feature = "mf-decode")))]
+pub(crate) fn registry() -> Registry {
+    default_registry()
+}
+
+// the auto-plug search has no Media Foundation decoder of its own
+#[cfg(all(target_os = "windows", feature = "mf-decode"))]
+pub(crate) fn registry() -> Registry {
+    use g2g_plugins::mfdecode::MfDecode;
+    let mut registry = default_registry();
+    registry.register(g2g_core::runtime::ElementFactory::of::<MfDecode>(
+        "mfh264dec",
+        |_| Box::new(MfDecode::new()),
+    ));
+    registry
 }
 
 async fn collect(pull: AppSinkPull) -> Vec<Vec<u8>> {
@@ -41,7 +58,7 @@ pub(crate) async fn try_launch_sinks(line: &str) -> Result<Vec<Vec<Vec<u8>>>, St
         collectors.push(tokio::spawn(collect(register_appsink_pull(&channel))));
         line = line.replacen("{sink}", &format!("appsink channel={channel}"), 1);
     }
-    let graph = parse_launch(&default_registry(), &line).map_err(|e| format!("{line}: {e}"));
+    let graph = parse_launch(&registry(), &line).map_err(|e| format!("{line}: {e}"));
     let run = match graph {
         Ok(graph) => run_graph(graph, &ZeroClock, LINK_CAPACITY)
             .await

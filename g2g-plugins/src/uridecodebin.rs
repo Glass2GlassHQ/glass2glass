@@ -1328,6 +1328,7 @@ pub fn mxf_primary_stream(location: &str, caps: &Caps) -> Option<ContainerStream
             caps: info.caps,
             has_clean_aperture: false,
             has_tile_grid: false,
+            encrypted: false,
         })
         .collect();
     Some(ContainerStreams {
@@ -1370,6 +1371,7 @@ pub fn ps_primary_stream(location: &str, caps: &Caps) -> Option<ContainerStreams
             caps: info.caps,
             has_clean_aperture: false,
             has_tile_grid: false,
+            encrypted: false,
         })
         .collect();
     Some(ContainerStreams {
@@ -2614,6 +2616,7 @@ pub fn ts_primary_stream(location: &str, caps: &Caps) -> Option<ContainerStreams
             caps: info.caps,
             has_clean_aperture: false,
             has_tile_grid: false,
+            encrypted: false,
         })
         .collect();
     Some(ContainerStreams {
@@ -2647,6 +2650,7 @@ pub fn flv_primary_stream(location: &str, caps: &Caps) -> Option<ContainerStream
             caps,
             has_clean_aperture: false,
             has_tile_grid: false,
+            encrypted: false,
         })
         .collect();
     let unsupported = crate::flv::unsupported_codecs(&prefix);
@@ -2683,7 +2687,7 @@ pub fn mp4_primary_stream(location: &str, caps: &Caps) -> Option<ContainerStream
         return read_mp4_top_level_box(location, b"meta")
             .map(|meta| heif_primary_stream(location, &meta));
     };
-    let mut infos = crate::mp4demuxn::decodable_streams(&moov);
+    let mut infos = crate::mp4demuxn::forwardable_streams(&moov);
     let mut unsupported = crate::mp4demuxn::unsupported_sample_entries(&moov);
     if crate::mp4box::find_box(&moov, b"moov")
         .and_then(|body| crate::mp4box::find_box(body, b"cmov"))
@@ -2696,6 +2700,7 @@ pub fn mp4_primary_stream(location: &str, caps: &Caps) -> Option<ContainerStream
     }
     infos.sort_by_key(|i| !i.video);
     let cropped = crate::mp4demuxn::clean_aperture_tracks(&moov);
+    let encrypted = crate::mp4demuxn::encrypted_tracks(&moov);
     let streams = infos
         .into_iter()
         .filter_map(|info| {
@@ -2724,6 +2729,7 @@ pub fn mp4_primary_stream(location: &str, caps: &Caps) -> Option<ContainerStream
                 caps: info.caps,
                 has_clean_aperture,
                 has_tile_grid: false,
+                encrypted: encrypted.contains(&info.track_id),
             })
         })
         .collect();
@@ -2758,6 +2764,7 @@ fn heif_primary_stream(location: &str, meta: &[u8]) -> ContainerStreams {
                 image.track.clean_aperture.is_some(),
             ),
             has_tile_grid: image.is_grid(),
+            encrypted: false,
         })
     });
     match stream {
@@ -2818,6 +2825,7 @@ pub fn mkv_primary_stream(location: &str, caps: &Caps) -> Option<ContainerStream
             caps: info.caps,
             has_clean_aperture: false,
             has_tile_grid: false,
+            encrypted: false,
         })
         .collect();
     #[cfg(all(
@@ -2862,6 +2870,7 @@ pub fn wav_primary_stream(location: &str, caps: &Caps) -> Option<ContainerStream
                 caps,
                 has_clean_aperture: false,
                 has_tile_grid: false,
+                encrypted: false,
             }],
             unsupported: Vec::new(),
         },
@@ -2898,6 +2907,7 @@ pub fn ivf_primary_stream(location: &str, caps: &Caps) -> Option<ContainerStream
         caps: crate::ivfdemux::IvfDemux::stream_caps(&prefix)?,
         has_clean_aperture: false,
         has_tile_grid: false,
+        encrypted: false,
     };
     Some(ContainerStreams {
         streams: alloc::vec![stream],
@@ -2997,6 +3007,7 @@ pub fn ogg_primary_stream(location: &str, caps: &Caps) -> Option<ContainerStream
                 caps: crate::oggdemux::OggDemux::output_caps(ogg.port.codec),
                 has_clean_aperture: false,
                 has_tile_grid: false,
+                encrypted: false,
             })
         })
         .collect();
@@ -3174,6 +3185,7 @@ pub fn avi_primary_stream(location: &str, caps: &Caps) -> Option<ContainerStream
                 caps: info.caps,
                 has_clean_aperture: false,
                 has_tile_grid: false,
+                encrypted: false,
             })
         })
         .collect();

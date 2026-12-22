@@ -255,9 +255,8 @@ fn unframable_aac_object_type(kind: &TrackKind) -> Option<u32> {
     }
 }
 
-// the streams a bare `decodebin` plugs: it has no way to take a content key, so an encrypted track is left out
-pub fn decodable_streams(data: &[u8]) -> Vec<Mp4StreamInfo> {
-    let encrypted: Vec<u32> = parse_all_tracks(data)
+pub(crate) fn encrypted_tracks(data: &[u8]) -> Vec<u32> {
+    parse_all_tracks(data)
         .map(|tracks| {
             tracks
                 .iter()
@@ -265,11 +264,7 @@ pub fn decodable_streams(data: &[u8]) -> Vec<Mp4StreamInfo> {
                 .map(|track| track.track_id)
                 .collect()
         })
-        .unwrap_or_default();
-    forwardable_streams(data)
-        .into_iter()
-        .filter(|stream| !encrypted.contains(&stream.track_id))
-        .collect()
+        .unwrap_or_default()
 }
 
 pub(crate) fn clean_aperture_tracks(data: &[u8]) -> Vec<u32> {
@@ -286,7 +281,7 @@ pub(crate) fn clean_aperture_tracks(data: &[u8]) -> Vec<u32> {
 
 pub fn unsupported_sample_entries(data: &[u8]) -> Vec<alloc::string::String> {
     use crate::mp4box::{be32, boxes, find_box, find_path};
-    let forwarded: Vec<u32> = decodable_streams(data)
+    let forwarded: Vec<u32> = forwardable_streams(data)
         .iter()
         .map(|stream| stream.track_id)
         .collect();

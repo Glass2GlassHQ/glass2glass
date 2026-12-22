@@ -950,6 +950,62 @@ fn autoplug_bin(name: &str) -> Option<AutoplugBin> {
     }
 }
 
+// the properties a `decodebin`, `parsebin`, `uridecodebin` or `playbin` hands to the demuxer it plugs
+const CONTENT_KEY_PROPS: [&str; 2] = ["decryption-key", "decryption-keys"];
+
+fn content_keys(spec: &ElementSpec) -> Vec<(String, String)> {
+    spec.props
+        .iter()
+        .filter(|(key, _)| CONTENT_KEY_PROPS.contains(&key.as_str()))
+        .cloned()
+        .collect()
+}
+
+// `false` when `target` is not a demuxer that decrypts
+fn apply_content_keys<T: PropTarget>(
+    target: &mut T,
+    bin: &str,
+    keys: &[(String, String)],
+) -> Result<bool, ParseError> {
+    let decrypts = CONTENT_KEY_PROPS
+        .iter()
+        .any(|key| target.specs().iter().any(|spec| spec.name == *key));
+    if decrypts {
+        apply_props(target, bin, keys)?;
+    }
+    Ok(decrypts)
+}
+
+fn refuse_unused_content_keys(
+    bin: &str,
+    keys: &[(String, String)],
+    used: bool,
+) -> Result<(), ParseError> {
+    match keys.first() {
+        Some((key, _)) if !used => Err(ParseError::UnknownProperty {
+            element: bin.to_string(),
+            key: key.clone(),
+        }),
+        _ => Ok(()),
+    }
+}
+
+fn apply_content_keys_to_graph(
+    graph: &mut Graph<GraphNode>,
+    bin: &str,
+    keys: &[(String, String)],
+) -> Result<(), ParseError> {
+    let mut used = false;
+    for node in (0..graph.node_count() as u32).map(NodeId) {
+        used |= match graph.element_mut(node) {
+            Some(GraphNodeRef::Element(element)) => apply_content_keys(element, bin, keys)?,
+            Some(GraphNodeRef::Demux(demux)) => apply_content_keys(demux, bin, keys)?,
+            _ => false,
+        };
+    }
+    refuse_unused_content_keys(bin, keys, used)
+}
+
 // a parsebin plugs a demuxer while its input is still a container, then the stream's parser
 fn parsebin_chain(
     registry: &Registry,
@@ -1213,11 +1269,10 @@ impl StreamIndexes {
 }
 
 fn decodebin_stream_indexes(spec: &ElementSpec) -> Result<StreamIndexes, ParseError> {
-    if let Some((key, _)) = spec
-        .props
-        .iter()
-        .find(|(k, _)| !DECODEBIN_PROPS.contains(&k.as_str()))
-    {
+    if let Some((key, _)) = spec.props.iter().find(|(k, _)| {
+        let k = k.as_str();
+        !DECODEBIN_PROPS.contains(&k) && !CONTENT_KEY_PROPS.contains(&k)
+    }) {
         return Err(ParseError::UnknownProperty {
             element: spec.name.clone(),
             key: key.clone(),
@@ -1399,6 +1454,11 @@ fn expand_decodebin(
                 Item::Element(spec) if autoplug_bin(&spec.name).is_some() => {
                     let bin = autoplug_bin(&spec.name).expect("the arm matched an auto-plug bin");
                     let indexes = decodebin_stream_indexes(&spec)?;
+                    let keys = content_keys(&spec);
+                    let list_streams = match keys.is_empty() {
+                        true => Registry::container_streams,
+                        false => Registry::container_streams_with_encrypted,
+                    };
                     let (pred, props) = upstream.as_ref().ok_or(ParseError::DecodebinNoUpstream)?;
                     let caps =
                         resolve_decodebin_input(registry, pred, props, before_upstream.as_ref())?;
@@ -1440,7 +1500,7 @@ fn expand_decodebin(
                     // `filesrc location=X ! decodebin` would
                     let named_demux_file = match (location, &before_upstream) {
                         (None, Some((file, file_props))) if props.is_empty() => {
-                            demuxed_file_streams(registry, file, file_props)?
+                            demuxed_file_streams(registry, file, file_props, list_streams)?
                         }
                         _ => None,
                     };
@@ -1459,9 +1519,7 @@ fn expand_decodebin(
                     .filter(|stream| stream.demux == pred);
                     let demux_in_line = named_demux_stream.is_some();
                     let listed = location.and_then(|location| {
-                        registry
-                            .container_streams(location, &caps)
-                            .map(|streams| (location, streams))
+                        list_streams(registry, location, &caps).map(|streams| (location, streams))
                     });
                     let primary = match (named_demux_stream, listed) {
                         (Some(stream), _) => Some(stream),
@@ -1486,17 +1544,18 @@ fn expand_decodebin(
                             .is_some_and(|stream| stream.has_clean_aperture);
                     let assembles_tile_grid = bin == AutoplugBin::Decode
                         && primary.as_ref().is_some_and(|stream| stream.has_tile_grid);
+                    let mut keys_used = primary.is_some();
                     let chain_input = match primary {
                         Some(primary) if demux_in_line => {
                             if let Some(Item::Element(demux)) = new_chain.last_mut() {
-                                demux.props = primary.props.clone();
+                                demux.props = [primary.props, keys.clone()].concat();
                             }
                             primary.caps
                         }
                         Some(primary) => {
                             new_chain.push(Item::Element(ElementSpec {
                                 name: primary.demux.to_string(),
-                                props: primary.props.clone(),
+                                props: [primary.props, keys.clone()].concat(),
                                 instance: None,
                                 log_category: None,
                             }));
@@ -1504,7 +1563,7 @@ fn expand_decodebin(
                         }
                         None => caps,
                     };
-                    let decoders = match bin {
+                    let mut decoders = match bin {
                         AutoplugBin::Decode => autoplug_for_consumer(
                             registry,
                             source,
@@ -1515,6 +1574,12 @@ fn expand_decodebin(
                         )?,
                         AutoplugBin::Parse => parsebin_chain(registry, &chain_input, avoided)?,
                     };
+                    for element in &mut decoders {
+                        if !keys_used {
+                            keys_used = apply_content_keys(element, &spec.name, &keys)?;
+                        }
+                    }
+                    refuse_unused_content_keys(&spec.name, &keys, keys_used)?;
                     // Built here rather than named, so each element is
                     // constructed for the caps the search chose it to produce (a
                     // multi-format decoder emits the format the consumer takes,
@@ -1585,14 +1650,13 @@ fn demuxed_file_streams(
     registry: &Registry,
     file: &str,
     file_props: &[(String, String)],
+    list_streams: fn(&Registry, &str, &Caps) -> Option<ContainerStreams>,
 ) -> Result<Option<(String, ContainerStreams)>, ParseError> {
     let Some((_, location)) = file_props.iter().find(|(key, _)| key == "location") else {
         return Ok(None);
     };
     let container = resolve_upstream_caps(registry, file, file_props)?;
-    Ok(registry
-        .container_streams(location, &container)
-        .map(|streams| (location.clone(), streams)))
+    Ok(list_streams(registry, location, &container).map(|streams| (location.clone(), streams)))
 }
 
 // the selection of the file's first stream `consumer` accepts, as gst links the pad the next element takes
@@ -1603,7 +1667,9 @@ fn named_demux_selection(
     file_props: &[(String, String)],
     consumer: &str,
 ) -> Result<Option<Vec<(String, String)>>, ParseError> {
-    let Some((_, streams)) = demuxed_file_streams(registry, file, file_props)? else {
+    let Some((_, streams)) =
+        demuxed_file_streams(registry, file, file_props, Registry::container_streams)?
+    else {
         return Ok(None);
     };
     let accepted = registry.declared_input_caps(consumer);
@@ -3071,8 +3137,16 @@ fn expand_uri_sources(
                 prop(&spec, "uri").ok_or_else(|| ParseError::MissingUri(spec.name.clone()))?;
             // `uridecodebin name=d  d. ! ...  d. ! ...` exposes every stream the URI
             // carries, as gst's does. A URI no fan-out hook claims has one stream.
+            let keys = content_keys(&spec);
             if !is_playbin && is_referenced(&spec, &referenced) {
-                if let Some(fanout) = uri_fanout(registry, uri)? {
+                if let Some(mut fanout) = uri_fanout(registry, uri)? {
+                    let used = match &mut fanout.head {
+                        UriFanoutHead::Demux { demux, .. } => {
+                            apply_content_keys(demux, &spec.name, &keys)?
+                        }
+                        UriFanoutHead::FanoutSource { .. } => false,
+                    };
+                    refuse_unused_content_keys(&spec.name, &keys, used)?;
                     new_chain.push(Item::Prebuilt {
                         node: PrebuiltNode::UriFanout(fanout),
                         name: spec.instance.clone(),
@@ -3095,7 +3169,7 @@ fn expand_uri_sources(
                 }));
                 new_chain.push(Item::Element(ElementSpec {
                     name: "decodebin".to_string(),
-                    props: Vec::new(),
+                    props: keys,
                     instance: spec.instance.clone(),
                     log_category: None,
                 }));
@@ -3138,8 +3212,13 @@ fn expand_uri_sources(
                 None => &any_raw,
             };
             let target = sink_target.as_deref().unwrap_or(raw);
-            let decoders = decode_chain(registry, &caps, target, preferred, avoided)
+            let mut decoders = decode_chain(registry, &caps, target, preferred, avoided)
                 .ok_or_else(|| ParseError::no_decode_chain(&caps))?;
+            let mut keys_used = false;
+            for element in &mut decoders {
+                keys_used |= apply_content_keys(element, &spec.name, &keys)?;
+            }
+            refuse_unused_content_keys(&spec.name, &keys, keys_used)?;
             new_chain.push(Item::Prebuilt {
                 node: PrebuiltNode::Source(built.source),
                 name: None,
@@ -3645,10 +3724,16 @@ fn build_graph(
             )?,
             ports: kinds.len(),
         });
+        let keys = content_keys(&specs[ei]);
+        let mut keys_used = false;
         match split {
-            FanoutSplit::Demux(demux) => demux_select_node[ei] = Some(demux),
+            FanoutSplit::Demux(mut demux) => {
+                keys_used = apply_content_keys(&mut demux, &specs[ei].name, &keys)?;
+                demux_select_node[ei] = Some(demux);
+            }
             FanoutSplit::Tee(tee) => tee_fanouts[ei] = Some(tee),
         }
+        refuse_unused_content_keys(&specs[ei].name, &keys, keys_used)?;
         decode_fanout_ports[ei] = Some((bin, ports));
     }
     // `uridecodebin name=d` fan-out: the hook probed every port, so each `d.`
@@ -4139,11 +4224,12 @@ pub fn parse_launch_avoiding(
     // per-stream decode -> auto sinks (multi-stream). Without a hook (or if it
     // declines, e.g. a non-Matroska file), fall through to build_graph, which
     // expands `playbin` to the single-stream pipeline (M196).
-    if let Some((uri, sinks)) = lone_playbin(&chains) {
+    if let Some((spec, uri, sinks)) = lone_playbin(&chains) {
         // Try each registered hook (one per container type) until one handles the
         // URI; a hook returns Ok(None) to decline a container it does not parse.
         for hook in registry.playbin_hooks() {
-            if let Some(graph) = hook(registry, &sinks, uri)? {
+            if let Some(mut graph) = hook(registry, &sinks, uri)? {
+                apply_content_keys_to_graph(&mut graph, &spec.name, &content_keys(spec))?;
                 return Ok(finish_graph(registry, graph));
             }
         }
@@ -4345,7 +4431,7 @@ pub async fn set_property_text(
 /// `None` for any other shape: a `playbin` mid-pipeline, alongside other
 /// elements, or without a `uri=` is left to the normal builder (the
 /// single-stream expansion).
-fn lone_playbin(chains: &[Chain]) -> Option<(&str, PlaybinSinks<'_>)> {
+fn lone_playbin(chains: &[Chain]) -> Option<(&ElementSpec, &str, PlaybinSinks<'_>)> {
     let [chain] = chains else { return None };
     let [Item::Element(spec)] = chain.as_slice() else {
         return None;
@@ -4357,7 +4443,7 @@ fn lone_playbin(chains: &[Chain]) -> Option<(&str, PlaybinSinks<'_>)> {
         video: prop(spec, "video-sink").unwrap_or(PlaybinSinks::AUTO.video),
         audio: prop(spec, "audio-sink").unwrap_or(PlaybinSinks::AUTO.audio),
     };
-    Some((prop(spec, "uri")?, sinks))
+    Some((spec, prop(spec, "uri")?, sinks))
 }
 
 /// The spec of a pipeline that is a single bare `fallbacksrc` (and nothing else),
