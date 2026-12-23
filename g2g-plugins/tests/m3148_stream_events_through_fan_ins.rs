@@ -257,17 +257,6 @@ const KNOWN: &[Known<Scenario>] = &[
         Deliberate(RefusesNewCaps),
     ),
     known("smpte", Scenario::Gap, Every, Deliberate(OwnTimeline)),
-    known("streammux", Scenario::CapsChange, Every, NewBug),
-    known(
-        "streammux",
-        Scenario::SegmentBack,
-        Only(&[
-            "i420+gray8 led by the first",
-            "i420+i420 led by the first",
-            "rgba+rgba led by the first",
-        ]),
-        NewBug,
-    ),
     known("streammux", Scenario::Gap, Every, Deliberate(OwnTimeline)),
     known(
         "subpictureoverlay",

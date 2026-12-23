@@ -13,10 +13,18 @@ use g2g_core::memory::{DomainSet, MemoryDomainKind};
 use g2g_core::{
     BatchMeta, BatchStream, Caps, CapsConstraint, ConfigureOutcome, ElementMetadata, Frame,
     FrameTiming, G2gError, InputAggregator, MemoryDomain, MultiInputElement, OutputSink,
-    PipelinePacket, SystemSlice,
+    PipelinePacket, Segment, SystemSlice,
 };
 
 use crate::jointflush::{FanInEvent, JointFlush};
+
+#[derive(Debug)]
+struct QueuedFrame {
+    frame: Frame,
+    caps: Caps,
+    // those that came ahead of it on the input the output follows
+    segments: Vec<Segment>,
+}
 
 /// The `streammux` element: N raw video inputs in, one [`Caps::Batch`] frame
 /// out per round of one frame from every input still running, the frames
@@ -24,8 +32,12 @@ use crate::jointflush::{FanInEvent, JointFlush};
 /// `analyticscombiner`. A late input holds the batch back: there is no timeout.
 #[derive(Debug)]
 pub struct BatchMux {
+    // of the next frame to arrive
     streams: Vec<Option<Caps>>,
-    aggregator: InputAggregator<Frame>,
+    // of the batches sent
+    announced: Option<Vec<Caps>>,
+    waiting_segments: Vec<Segment>,
+    aggregator: InputAggregator<QueuedFrame>,
     joint_flush: JointFlush,
     batches: u64,
 }
@@ -35,6 +47,8 @@ impl BatchMux {
     pub fn new(inputs: usize) -> Self {
         Self {
             streams: vec![None; inputs],
+            announced: None,
+            waiting_segments: Vec::new(),
             aggregator: InputAggregator::new(inputs),
             joint_flush: JointFlush::new(inputs),
             batches: 0,
@@ -48,6 +62,7 @@ impl BatchMux {
     ) -> Result<(), G2gError> {
         self.aggregator.clear(input);
         if input == 0 {
+            self.waiting_segments.clear();
             out.push(PipelinePacket::Flush).await?;
         }
         Ok(())
@@ -66,14 +81,27 @@ impl BatchMux {
                 }
                 // a teed batch then shares its frames instead of copying them
                 frame.domain.make_shareable();
-                self.aggregator.push(input, frame);
+                let segments = match input {
+                    0 => core::mem::take(&mut self.waiting_segments),
+                    _ => Vec::new(),
+                };
+                let caps = self.streams[input].clone().ok_or(G2gError::NotConfigured)?;
+                let queued = QueuedFrame {
+                    frame,
+                    caps,
+                    segments,
+                };
+                self.aggregator.push(input, queued);
                 self.drain(out).await
             }
             PipelinePacket::Eos => {
                 self.aggregator.mark_ended(input);
                 self.drain(out).await
             }
-            PipelinePacket::Segment(_) if input == 0 => out.push(packet).await.map(|_| ()),
+            PipelinePacket::Segment(segment) if input == 0 => {
+                self.waiting_segments.push(segment);
+                Ok(())
+            }
             _ => Ok(()),
         }
     }
@@ -81,17 +109,28 @@ impl BatchMux {
     async fn drain(&mut self, out: &mut dyn OutputSink) -> Result<(), G2gError> {
         while let Some(round) = self.aggregator.take_round() {
             let timing = round_timing(&round);
-            let streams = round
-                .into_iter()
-                .map(|(index, frame)| {
-                    let caps = self.streams[index].clone().ok_or(G2gError::NotConfigured)?;
-                    Ok(BatchStream {
-                        index,
-                        caps,
-                        frame: Some(frame),
-                    })
-                })
-                .collect::<Result<Vec<_>, G2gError>>()?;
+            let announced = self.announced.as_mut().ok_or(G2gError::NotConfigured)?;
+            let mut has_new_caps = false;
+            let mut streams = Vec::with_capacity(round.len());
+            for (index, queued) in round {
+                for segment in queued.segments {
+                    out.push(PipelinePacket::Segment(segment)).await?;
+                }
+                if announced[index] != queued.caps {
+                    announced[index] = queued.caps.clone();
+                    has_new_caps = true;
+                }
+                streams.push(BatchStream {
+                    index,
+                    caps: queued.caps,
+                    frame: Some(queued.frame),
+                });
+            }
+            if has_new_caps {
+                let streams = announced.clone();
+                out.push(PipelinePacket::CapsChanged(Caps::Batch { streams }))
+                    .await?;
+            }
             let mut batch = Frame::new(
                 MemoryDomain::System(SystemSlice::from_boxed(Box::new([]))),
                 timing,
@@ -105,12 +144,12 @@ impl BatchMux {
     }
 }
 
-fn round_timing(round: &[(usize, Frame)]) -> FrameTiming {
+fn round_timing(round: &[(usize, QueuedFrame)]) -> FrameTiming {
     match round.iter().find(|(index, _)| *index == 0) {
-        Some((_, frame)) => frame.timing,
+        Some((_, queued)) => queued.frame.timing,
         None => round
             .iter()
-            .map(|(_, frame)| frame.timing)
+            .map(|(_, queued)| queued.frame.timing)
             .min_by_key(|timing| timing.pts_ns)
             .unwrap_or_default(),
     }
@@ -124,6 +163,11 @@ impl MultiInputElement for BatchMux {
 
     fn input_count(&self) -> usize {
         self.streams.len()
+    }
+
+    // a batch still queued goes out under the caps of its frames
+    fn forwards_caps_changes(&self) -> bool {
+        true
     }
 
     fn output_batches_inputs(&self) -> bool {
@@ -149,6 +193,10 @@ impl MultiInputElement for BatchMux {
     ) -> Result<ConfigureOutcome, G2gError> {
         let caps = self.intercept_caps(input, absolute_caps)?;
         *self.streams.get_mut(input).ok_or(G2gError::CapsMismatch)? = Some(caps);
+        // downstream is negotiated with the first caps of every input
+        if self.announced.is_none() {
+            self.announced = self.streams.iter().cloned().collect();
+        }
         Ok(ConfigureOutcome::Accepted)
     }
 

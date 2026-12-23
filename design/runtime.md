@@ -456,7 +456,10 @@ input. Frames queue in an `InputAggregator`, and every complete round, one frame
 each input still running, becomes one batch. An ended input drops out once its queue
 drains. There is no timeout, so a late input holds the batch back. The batch takes
 input 0's timing when input 0 contributes, else the earliest contributing frame's.
-Segment and flush pass through from input 0 only.
+Input 0's segments go out ahead of the batch with the first frame under them. Each frame
+keeps the caps it came under, and the `CapsChanged` of the merged stream goes out ahead of
+the first batch with new ones, so a round still waiting for its last frame is labelled with
+its old caps. `design/caps.md` describes how the inputs flush together.
 
 `streamdemux` is `BatchDemux` in Rust, a `MultiOutputElement`. The launch names
 differ from the Rust names because `StreamDemux` is already the content-routing demux.
