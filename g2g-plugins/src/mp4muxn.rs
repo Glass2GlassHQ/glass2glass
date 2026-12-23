@@ -110,7 +110,8 @@ use crate::mux::{
     ConfigChanges, InputPriming, CODEC_CONFIG,
 };
 use crate::opusparse::{
-    dops_from_opus_head, parse_opus_head, synth_opus_head, OPUS_ENCODER_PRE_SKIP,
+    dops_from_opus_head, packet_samples, parse_opus_head, synth_opus_head, OPUS_ENCODER_PRE_SKIP,
+    OPUS_RATE_HZ,
 };
 #[cfg(feature = "mp4-cenc")]
 use crate::padprop::split_pad_name;
@@ -1793,12 +1794,8 @@ impl Mp4MuxN {
             // it rather than assuming the 20 ms default; AAC frames 1024 samples.
             Some(PadKind::Audio {
                 format: AudioFormat::Opus,
-                rate,
                 ..
-            }) => {
-                let samples = u64::from(crate::opusparse::packet_samples(au)).max(1);
-                samples * 1_000_000_000 / rate.max(1) as u64
-            }
+            }) => ticks_to_ns(packet_samples(au).into(), OPUS_RATE_HZ),
             Some(PadKind::Audio {
                 format: AudioFormat::Flac,
                 ..
