@@ -7214,14 +7214,15 @@ enum MergedItem {
         // false when it corrects the segment the frames ahead of it are under
         opens_timeline: bool,
     },
+    Control(PipelinePacket),
 }
 
 impl MergedItem {
-    // `None` for a segment, which takes no turn and leaves once the frames ahead of it have
+    // `None` for an item without a turn, which leaves once the frames ahead of it have
     fn pts_ns(&self) -> Option<i128> {
         match self {
             Self::Frame(frame, _) => Some(i128::from(frame.timing.pts_ns)),
-            Self::Segment { .. } => None,
+            Self::Segment { .. } | Self::Control(_) => None,
         }
     }
 }
@@ -7311,11 +7312,11 @@ impl InputTimeline {
 /// `process(pad, ..)` sees frames in non-decreasing PTS across all pads, and of
 /// frames with one PTS that of the pad the output follows last. The other pads'
 /// timestamps are shifted onto that pad's timeline where their `Segment`s differ.
-/// A `Segment` keeps its place among its input's frames, and a `Flush` drops them.
-/// The runner does the time-ordered interleave a multi-camera grid / PTS-synchronized
-/// compositor would otherwise hand-roll. `Eos` (per-input flush + aggregation) and
-/// `CapsChanged` (MX-1 / MX-2) are handled as in [`muxer_arm`]; only `DataFrame`s
-/// are reordered.
+/// Every other packet keeps its place among its input's frames, except a `Flush`,
+/// which drops them. The runner does the time-ordered interleave a multi-camera
+/// grid / PTS-synchronized compositor would otherwise hand-roll. `Eos` (per-input
+/// flush + aggregation) and `CapsChanged` (MX-1 / MX-2) are otherwise handled as in
+/// [`muxer_arm`].
 ///
 /// The deadline tick works as in [`muxer_arm`] (busy check per iteration plus the
 /// parked race, via [`ArmTick`]), except that it comes after the merged-`Eos`
@@ -7419,6 +7420,27 @@ pub(crate) async fn muxer_arm_pts<E: MultiInputElement>(
                     }
                     mux.process(pad, PipelinePacket::Segment(segment), &mut adapter)
                         .await?;
+                    continue;
+                }
+                MergedItem::Control(PipelinePacket::CapsChanged(new_caps)) => {
+                    apply_pad_caps(
+                        &mut mux,
+                        &mut beta,
+                        pad,
+                        slot,
+                        &new_caps,
+                        &probe,
+                        &mut current_output,
+                        &mut adapter,
+                    )
+                    .await?;
+                    continue;
+                }
+                MergedItem::Control(mut packet) => {
+                    if let PipelinePacket::Gap { pts_ns, .. } = &mut packet {
+                        *pts_ns = shifted_ns(*pts_ns, shift_ns(slot));
+                    }
+                    mux.process(pad, packet, &mut adapter).await?;
                     continue;
                 }
             };
@@ -7548,44 +7570,47 @@ pub(crate) async fn muxer_arm_pts<E: MultiInputElement>(
                 agg.push(slot, (item, slot));
             }
             PipelinePacket::Flush => {
-                agg.clear(slot);
+                while let Some((item, _)) = agg.take_round_latest(slot) {
+                    match item {
+                        // caps and tags stand after a flush
+                        MergedItem::Control(PipelinePacket::CapsChanged(new_caps)) => {
+                            apply_pad_caps(
+                                &mut mux,
+                                &mut beta,
+                                pad,
+                                slot,
+                                &new_caps,
+                                &probe,
+                                &mut current_output,
+                                &mut adapter,
+                            )
+                            .await?;
+                        }
+                        MergedItem::Control(tags @ PipelinePacket::Tags { .. }) => {
+                            mux.process(pad, tags, &mut adapter).await?;
+                        }
+                        _ => {}
+                    }
+                }
                 timelines[slot] = InputTimeline::new();
                 mux.process(pad, PipelinePacket::Flush, &mut adapter)
                     .await?;
             }
-            PipelinePacket::Eos => {
-                mux.process(pad, PipelinePacket::Eos, &mut adapter).await?;
-                open[slot] = false;
-                agg.mark_ended(slot);
-            }
-            PipelinePacket::CapsChanged(new_caps) => {
-                apply_pad_caps(
-                    &mut mux,
-                    &mut beta,
-                    pad,
-                    slot,
-                    &new_caps,
-                    &probe,
-                    &mut current_output,
-                    &mut adapter,
-                )
-                .await?;
-            }
-            // Every other packet reaches the element, as on the single-input
-            // path and in `muxer_arm`: `Segment` and `Flush` are per-input
-            // control a fan-in has to see. A fan-in that swallows the segment
-            // leaves a paced sink downstream with no running-time mapping (the
-            // compositor forwards its timing input's; a muxer whose timestamps
-            // are already container-mapped ignores it).
+            // Every other packet reaches the element, as on the single-input path and
+            // in `muxer_arm`, in its place among the frames of its input.
             packet => {
-                if let PipelinePacket::Gap {
-                    pts_ns,
-                    duration_ns,
-                } = &packet
-                {
-                    timelines[slot].note_gap(*pts_ns, *duration_ns);
+                match &packet {
+                    PipelinePacket::Eos => {
+                        open[slot] = false;
+                        agg.mark_ended(slot);
+                    }
+                    PipelinePacket::Gap {
+                        pts_ns,
+                        duration_ns,
+                    } => timelines[slot].note_gap(*pts_ns, *duration_ns),
+                    _ => {}
                 }
-                mux.process(pad, packet, &mut adapter).await?;
+                agg.push(slot, (MergedItem::Control(packet), slot));
             }
         }
     }
