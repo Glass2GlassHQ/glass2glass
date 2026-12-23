@@ -599,7 +599,7 @@ const ALAW_MAPPING: u8 = 0x0a;
 pub(crate) const JPEG2000_MAPPING: u8 = 0x0c;
 pub(crate) const AVC_MAPPING: u8 = 0x10;
 const VC3_MAPPING: u8 = 0x11;
-const PRORES_MAPPING: u8 = 0x1c;
+pub(crate) const PRORES_MAPPING: u8 = 0x1c;
 const UNCOMPRESSED_MAPPING: u8 = 0x05;
 
 pub(crate) fn essence_container_name(label: &Label) -> String {
@@ -635,7 +635,7 @@ pub(crate) const PICTURE_CODING: [u8; 12] = [
 // byte 12 then 13 of a picture coding label, the h.264 profiles under mpeg compression
 const AVC_CODINGS: [[u8; 2]; 2] = [[0x01, 0x31], [0x01, 0x32]];
 const MPEG4_VISUAL_CODING: [u8; 2] = [0x01, 0x20];
-const PRORES_CODING: [u8; 2] = [0x03, 0x06];
+pub(crate) const PRORES_CODING: [u8; 2] = [0x03, 0x06];
 const MAX_CHANNELS: u32 = u8::MAX as u32;
 // avid media composer labels its op-atom essence with this private container label
 const AVID_ESSENCE_CONTAINER: Label = [

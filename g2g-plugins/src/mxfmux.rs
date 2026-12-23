@@ -15,8 +15,8 @@ use g2g_core::memory::{DomainSet, MemoryDomainKind};
 use g2g_core::{
     g2g_error, g2g_warn, ByteStreamEncoding, Caps, CapsConstraint, CapsSet, ColorRange,
     Colorimetry, ConfigureOutcome, Dim, ElementMetadata, Frame, FrameTiming, G2gError,
-    MultiInputElement, OutputSink, PipelineClock, PipelinePacket, PixelAspect, PropError,
-    PropValue, PropertySpec, Rate, VideoCodec,
+    MultiInputElement, OutputSink, PipelineClock, PipelinePacket, PixelAspect, ProResVariant,
+    PropError, PropValue, PropertySpec, Rate, VideoCodec,
 };
 
 use crate::annexb::{h264_nal_type, nal_units_any, strip_emulation_prevention};
@@ -26,12 +26,13 @@ use crate::jpeg2000::{
     codestream_of, image_size_fields, jpeg2000_frame_length, ImageSize, Jp2Header,
 };
 use crate::livemux::{wall_clock_ns, LiveMuxDeadline, LIVE_MUX_PROPS};
+use crate::matroska::{has_prores_frame_header, prores_frame_with_header, PRORES_FRAME_HEADER_LEN};
 use crate::mpeg2video::{parse_sequence_header, sequence_profile};
 use crate::mux::{push_muxed_bytes, push_muxed_overwrite, refused_input, refused_input_because};
-use crate::mxf::Rational;
+use crate::mxf::{Rational, PRORES_CODING};
 use crate::mxfwrite::{
     edit_rate, AvcProfile, ChromaSubsampling, CodingLabel, ContentPackage, FileIdentity, MxfWriter,
-    PictureCoding, PictureComponents, PictureEssence, SoundEssence,
+    PictureCoding, PictureComponents, PictureEssence, PictureScan, SoundEssence,
 };
 
 // sound alone is cut at ffmpeg's and gst's default picture rate
@@ -67,7 +68,11 @@ impl InputFormat {
     fn of(caps: &Caps) -> Option<Self> {
         match caps {
             Caps::CompressedVideo {
-                codec: codec @ (VideoCodec::H264 | VideoCodec::Mpeg2 | VideoCodec::Jpeg2000),
+                codec:
+                    codec @ (VideoCodec::H264
+                    | VideoCodec::Mpeg2
+                    | VideoCodec::Jpeg2000
+                    | VideoCodec::ProRes { .. }),
                 width: Dim::Fixed(width),
                 height: Dim::Fixed(height),
                 framerate: Rate::Fixed(framerate),
@@ -381,7 +386,7 @@ impl MxfMux {
                     );
                     G2gError::CapsMismatch
                 })?;
-                Some((format.edit_rate, picture))
+                Some((picture_rate(format, &frame.timing), picture))
             }
             _ => None,
         };
@@ -531,6 +536,22 @@ impl MxfMux {
     }
 }
 
+// a demuxer that found no rate in its file leaves the caps at the slowest rate they allow
+fn picture_rate(format: PictureFormat, first: &FrameTiming) -> Rational {
+    const UNKNOWN_RATE: Rational = Rational {
+        numerator: 1,
+        denominator: 1,
+    };
+    const Q16_SECOND_NS: u64 = 1_000_000_000 << 16;
+    let measured = Q16_SECOND_NS
+        .checked_div(first.duration_ns)
+        .and_then(|framerate| edit_rate(u32::try_from(framerate).ok()?));
+    match measured {
+        Some(measured) if format.edit_rate == UNKNOWN_RATE => measured,
+        _ => format.edit_rate,
+    }
+}
+
 fn picture_essence(format: PictureFormat, unit: &[u8]) -> Result<PictureEssence, &'static str> {
     let PictureFormat { width, height, .. } = format;
     let aspect_ratio = display_aspect(width, height, format.pixel_aspect)
@@ -540,13 +561,14 @@ fn picture_essence(format: PictureFormat, unit: &[u8]) -> Result<PictureEssence,
     let CodedPicture {
         coding_label,
         components,
-        interlaced,
+        scan,
         coding,
     } = match format.codec {
         VideoCodec::Mpeg2 => {
             mpeg2_picture(unit, range).ok_or("it has no MPEG video sequence header")?
         }
         VideoCodec::Jpeg2000 => jpeg2000_picture(unit, format.colorimetry)?,
+        VideoCodec::ProRes { variant } => prores_picture(unit, variant, range)?,
         _ => avc_picture(unit, range).ok_or("it has no SPS")?,
     };
     Ok(PictureEssence {
@@ -555,7 +577,7 @@ fn picture_essence(format: PictureFormat, unit: &[u8]) -> Result<PictureEssence,
         aspect_ratio,
         coding_label,
         components,
-        interlaced,
+        scan,
         coding,
     })
 }
@@ -564,8 +586,15 @@ fn picture_essence(format: PictureFormat, unit: &[u8]) -> Result<PictureEssence,
 struct CodedPicture {
     coding_label: CodingLabel,
     components: PictureComponents,
-    interlaced: bool,
+    scan: PictureScan,
     coding: PictureCoding,
+}
+
+fn interlaced_unless(progressive: bool) -> PictureScan {
+    match progressive {
+        true => PictureScan::Progressive,
+        false => PictureScan::Interlaced,
+    }
 }
 
 fn mpeg2_picture(unit: &[u8], range: ColorRange) -> Option<CodedPicture> {
@@ -584,7 +613,7 @@ fn mpeg2_picture(unit: &[u8], range: ColorRange) -> Option<CodedPicture> {
             ),
             range,
         },
-        interlaced: !header.progressive,
+        scan: interlaced_unless(header.progressive),
         coding: PictureCoding::Mpeg2,
     })
 }
@@ -603,7 +632,7 @@ fn avc_picture(unit: &[u8], range: ColorRange) -> Option<CodedPicture> {
             subsampling: ChromaSubsampling::of_chroma_format(head.chroma_format_idc),
             range,
         },
-        interlaced: !head.poc.frame_mbs_only_flag,
+        scan: interlaced_unless(head.poc.frame_mbs_only_flag),
         coding: PictureCoding::Avc(AvcProfile {
             profile: head.profile_idc,
             level: head.level_idc,
@@ -654,7 +683,7 @@ fn jpeg2000_picture(image: &[u8], colorimetry: Colorimetry) -> Result<CodedPictu
         coding_label: jpeg2000_coding(size.capabilities),
         components,
         // a codestream says nothing about fields
-        interlaced: false,
+        scan: PictureScan::Progressive,
         coding: PictureCoding::Jpeg2000 {
             image_size: image_size_fields(codestream).ok_or(NO_CODESTREAM)?.to_vec(),
         },
@@ -674,16 +703,66 @@ fn jpeg2000_coding(capabilities: u16) -> CodingLabel {
     }
 }
 
+// smpte rdd 36: what a ProRes frame header says, smpte rdd 44: how an MXF file states it
+fn prores_picture(
+    frame: &[u8],
+    variant: ProResVariant,
+    range: ColorRange,
+) -> Result<CodedPicture, &'static str> {
+    const FRAME_FLAGS_AT: usize = 12;
+    const CHROMA_422: u8 = 2;
+    const CHROMA_444: u8 = 3;
+    let header = match has_prores_frame_header(frame) {
+        true => &frame[PRORES_FRAME_HEADER_LEN..],
+        false => frame,
+    };
+    let flags = header.get(FRAME_FLAGS_AT).ok_or("its frame is cut")?;
+    let (depth, chroma_format) = match flags >> 6 {
+        CHROMA_422 => (10, CHROMA_422),
+        CHROMA_444 => (12, CHROMA_444),
+        _ => return Err("its ProRes frame header has no chroma format"),
+    };
+    let scan = match flags >> 2 & 0b11 {
+        0 => PictureScan::Progressive,
+        1 => PictureScan::FieldsFrom(1),
+        2 => PictureScan::FieldsFrom(2),
+        _ => return Err("its ProRes frame header has no field order"),
+    };
+    let label = ProResVariant::ALL
+        .iter()
+        .position(|known| *known == variant);
+    let label = label.ok_or("its ProRes profile has no label")? as u8 + 1;
+    let [compression, family] = PRORES_CODING;
+    Ok(CodedPicture {
+        coding_label: CodingLabel {
+            version: 0x0d,
+            coding: [compression, family, label, 0x00],
+        },
+        components: PictureComponents::LumaAndChroma {
+            depth,
+            subsampling: ChromaSubsampling::of_chroma_format(chroma_format.into()),
+            range,
+        },
+        scan,
+        coding: PictureCoding::ProRes,
+    })
+}
+
 // the bytes an edit unit has of one coded picture
 fn stored_picture(codec: VideoCodec, picture: &[u8]) -> Option<Cow<'_, [u8]>> {
-    if codec != VideoCodec::Jpeg2000 {
-        return Some(Cow::Borrowed(picture));
+    match codec {
+        VideoCodec::Jpeg2000 => {
+            // a JP2 file can have more boxes behind its codestream
+            let end = jpeg2000_frame_length(picture)
+                .ok()?
+                .unwrap_or(picture.len());
+            codestream_of(&picture[..end]).map(Cow::Borrowed)
+        }
+        VideoCodec::ProRes { .. } if !has_prores_frame_header(picture) => {
+            Some(Cow::Owned(prores_frame_with_header(picture.to_vec())))
+        }
+        _ => Some(Cow::Borrowed(picture)),
     }
-    // a JP2 file can have more boxes behind its codestream
-    let end = jpeg2000_frame_length(picture)
-        .ok()?
-        .unwrap_or(picture.len());
-    codestream_of(&picture[..end]).map(Cow::Borrowed)
 }
 
 // the long gop labels of iso/iec 13818-2's profile and level byte
@@ -816,7 +895,7 @@ impl MultiInputElement for MxfMux {
         ElementMetadata::new(
             "MXF muxer",
             "Codec/Muxer",
-            "Muxes H.264, MPEG-2 or JPEG 2000 video and PCM audio into an OP1a MXF file",
+            "Muxes H.264, MPEG-2, JPEG 2000 or ProRes video and PCM audio into an OP1a MXF file",
             crate::AARON_BOXER,
         )
     }

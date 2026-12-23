@@ -5,19 +5,18 @@
 #![cfg(feature = "std")]
 
 use std::path::PathBuf;
-use std::task::{Context, Poll};
 
 use g2g_core::runtime::{parse_launch, run_graph};
 use g2g_core::{
     BitstreamAlignment, Caps, Colorimetry, Dim, Frame, FrameTiming, G2gError, MultiInputElement,
-    OutputSink, PipelineClock, PipelinePacket, PixelAspect, PushOutcome, Rate, VideoCodec,
+    PipelineClock, PipelinePacket, PixelAspect, Rate, VideoCodec,
 };
 use g2g_plugins::mxfmux::MxfMux;
 use g2g_plugins::registry::default_registry;
 
 #[path = "common/mxf_klvs.rs"]
 mod mxf_klvs;
-use mxf_klvs::klvs;
+use mxf_klvs::{header_set, item, klvs, Written};
 
 // ffmpeg numbers a lone picture element 0 and mxfmux numbers it 1
 const JPEG2000_KEY: [u8; 15] = [
@@ -38,26 +37,6 @@ impl PipelineClock for ZeroClock {
 
 fn fixture(name: &str) -> String {
     format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"))
-}
-
-fn header_set(file: &[u8], kind: u8) -> Option<Vec<u8>> {
-    klvs(file)
-        .iter()
-        .find(|(_, key, _)| key[4..6] == [0x02, 0x53] && key[12] == 1 && key[14] == kind)
-        .map(|(_, _, value)| value.to_vec())
-}
-
-fn item(set: &[u8], tag: u16) -> Option<&[u8]> {
-    let mut at = 0;
-    while at < set.len() {
-        let field = |at: usize| u16::from_be_bytes([set[at], set[at + 1]]);
-        let end = at + 4 + usize::from(field(at + 2));
-        if field(at) == tag {
-            return Some(&set[at + 4..end]);
-        }
-        at = end;
-    }
-    None
 }
 
 fn pictures(file: &[u8]) -> Vec<Vec<u8>> {
@@ -118,22 +97,6 @@ async fn the_descriptors_match_the_ones_ffmpeg_wrote() {
             assert!(codestream.starts_with(&START_OF_CODESTREAM));
             assert!(jp2.ends_with(codestream));
         }
-    }
-}
-
-#[derive(Default)]
-struct Written(Vec<u8>);
-
-impl OutputSink for Written {
-    fn poll_push(
-        &mut self,
-        _cx: &mut Context<'_>,
-        packet: &mut Option<PipelinePacket>,
-    ) -> Poll<Result<PushOutcome, G2gError>> {
-        if let Some(PipelinePacket::DataFrame(frame)) = packet.take() {
-            self.0.extend(frame.domain.as_system_slice().unwrap());
-        }
-        Poll::Ready(Ok(PushOutcome::Accepted))
     }
 }
 

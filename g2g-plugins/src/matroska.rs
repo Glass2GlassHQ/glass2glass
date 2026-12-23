@@ -2214,9 +2214,9 @@ fn vfw_codec(codec_id: &[u8], codec_private: &[u8]) -> Option<MkvCodec> {
 }
 
 const PRORES_FRAME_TAG: &[u8; 4] = b"icpf";
-const PRORES_FRAME_HEADER_LEN: usize = 8;
+pub(crate) const PRORES_FRAME_HEADER_LEN: usize = 8;
 
-fn has_prores_frame_header(frame: &[u8]) -> bool {
+pub(crate) fn has_prores_frame_header(frame: &[u8]) -> bool {
     frame.get(4..PRORES_FRAME_HEADER_LEN) == Some(PRORES_FRAME_TAG.as_slice())
 }
 

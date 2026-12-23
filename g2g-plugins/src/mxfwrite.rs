@@ -173,6 +173,7 @@ const MULTIPLE_WRAPPINGS_MAPPING: u8 = 0x7f;
 // smpte st 379-2 element types, one klv per edit unit
 const MPEG_PICTURE_ELEMENT: u32 = 0x1501_0501;
 const JPEG2000_PICTURE_ELEMENT: u32 = 0x1501_0801;
+const PRORES_PICTURE_ELEMENT: u32 = 0x1501_1701;
 const SOUND_ELEMENT: u32 = 0x1600_0100;
 
 const BODY_SID: u32 = 1;
@@ -194,7 +195,7 @@ pub(crate) struct PictureEssence {
     pub(crate) aspect_ratio: (u32, u32),
     pub(crate) coding_label: CodingLabel,
     pub(crate) components: PictureComponents,
-    pub(crate) interlaced: bool,
+    pub(crate) scan: PictureScan,
     pub(crate) coding: PictureCoding,
 }
 
@@ -222,6 +223,15 @@ pub(crate) enum PictureCoding {
     Avc(AvcProfile),
     // the codestream's size marker segment from Rsiz on
     Jpeg2000 { image_size: Vec<u8> },
+    ProRes,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PictureScan {
+    Progressive,
+    Interlaced,
+    // smpte st 377-1 numbers the field shown first from 1
+    FieldsFrom(u8),
 }
 
 struct PictureMapping {
@@ -234,7 +244,7 @@ struct PictureMapping {
 impl PictureCoding {
     // every frame is a keyframe
     pub(crate) fn is_intra_only(&self) -> bool {
-        matches!(self, Self::Jpeg2000 { .. })
+        matches!(self, Self::Jpeg2000 { .. } | Self::ProRes)
     }
 
     fn mapping(&self) -> PictureMapping {
@@ -255,6 +265,11 @@ impl PictureCoding {
             Self::Jpeg2000 { .. } => PictureMapping {
                 element: JPEG2000_PICTURE_ELEMENT,
                 container: container_label(0x07, JPEG2000_MAPPING, FRAME_WRAPPED, 0x00),
+                block: 1,
+            },
+            Self::ProRes => PictureMapping {
+                element: PRORES_PICTURE_ELEMENT,
+                container: container_label(0x0d, PRORES_MAPPING, FRAME_WRAPPED, 0x00),
                 block: 1,
             },
         }
@@ -786,9 +801,9 @@ impl MxfWriter {
         const FULL_FRAME: u8 = 0;
         let mapping = picture.coding.mapping();
         // a separate fields layout states the height of one field
-        let (frame_layout, fields) = match picture.interlaced {
-            true => (SEPARATE_FIELDS, 2),
-            false => (FULL_FRAME, 1),
+        let (frame_layout, fields) = match picture.scan {
+            PictureScan::Progressive => (FULL_FRAME, 1),
+            _ => (SEPARATE_FIELDS, 2),
         };
         let display_height = picture.height / fields;
         let stored_height = picture.height.next_multiple_of(mapping.block * fields) / fields;
@@ -855,6 +870,9 @@ impl MxfWriter {
                 descriptor.item(PIXEL_LAYOUT_TAG, &layout)
             }
         };
+        if let PictureScan::FieldsFrom(first) = picture.scan {
+            descriptor = descriptor.u8(FIELD_DOMINANCE_TAG, first);
+        }
         let sub_descriptor = self.picture_sub_descriptor(&picture.coding);
         if sub_descriptor.is_some() {
             descriptor = descriptor.item(
@@ -868,7 +886,7 @@ impl MxfWriter {
 
     fn picture_sub_descriptor(&self, coding: &PictureCoding) -> Option<Vec<u8>> {
         match coding {
-            PictureCoding::Mpeg2 => None,
+            PictureCoding::Mpeg2 | PictureCoding::ProRes => None,
             PictureCoding::Avc(avc) => {
                 const UNKNOWN_DELAY: u8 = 0xff;
                 let set = self
@@ -1228,9 +1246,9 @@ fn first_lines(picture: &PictureEssence) -> [u32; 2] {
         720 => return [26, 0],
         _ => [0, 0],
     };
-    match picture.interlaced {
-        true => fields,
-        false => [fields[0] * 2, 0],
+    match picture.scan {
+        PictureScan::Progressive => [fields[0] * 2, 0],
+        _ => fields,
     }
 }
 

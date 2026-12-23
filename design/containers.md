@@ -2402,13 +2402,15 @@ the target's sample. Encrypted essence fails the read.
 
 ### mxfmux
 
-`mxfmux` (`g2g-plugins::mxfmux::MxfMux`) writes an OP1a file: one H.264, MPEG-2
-or JPEG 2000 picture track and any number of 16, 24 or 32-bit little-endian PCM sound
+`mxfmux` (`g2g-plugins::mxfmux::MxfMux`) writes an OP1a file: one H.264, MPEG-2,
+JPEG 2000 or ProRes picture track and any number of 16, 24 or 32-bit little-endian PCM sound
 tracks. `mxfwrite.rs` builds the partitions, header sets and index with the keys
 and tags `mxf.rs` reads.
 
 Essence is frame-wrapped. An edit unit is one picture and each track's samples
-for its duration, so a picture track needs a frame rate in its caps. At
+for its duration, so a picture track needs a frame rate in its caps. A rate of 1/1, which
+a demuxer leaves when its file states none, is replaced by the first picture's
+duration. At
 30000/1001 the sample counts alternate as 1602, 1601, 1602, 1601, 1602. A file
 of sound has 25 edit units a second. The first picture's pts starts the file.
 Sound that starts later gets silence ahead of it, and samples from before it are
@@ -2439,6 +2441,12 @@ Rsiz has the general one, which is also what ffmpeg writes. RGB, RGBA and the
 XYZ of digital cinema get an RGBA descriptor with a pixel layout, luma and chroma
 a CDCI one. A codestream says nothing about fields, so the picture is always
 described as progressive. Every edit unit is a random access point.
+
+A ProRes edit unit is the whole frame with its size and `icpf` tag, as SMPTE
+RDD 44 has it, and a frame that lost them, as in Matroska, gets them back. The
+picture coding label comes from the caps' profile. The first frame's header gives
+4:2:2 (described as 10 bits) or 4:4:4 (12 bits), and the field order: an interlaced
+stream is described as separate fields with its field dominance.
 
 `VideoCodec::Jpeg2000` is a JPEG 2000 codestream per frame, GStreamer's
 `image/x-jpc`, decoded by `jpeg2000dec` or `ffmpegdec` (see [decode.md](decode.md)).

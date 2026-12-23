@@ -5,12 +5,11 @@
 #![cfg(feature = "std")]
 
 use std::path::PathBuf;
-use std::task::{Context, Poll};
 
 use g2g_core::runtime::{parse_launch, run_graph};
 use g2g_core::{
-    AudioFormat, Caps, ChannelLayout, Frame, FrameTiming, G2gError, MultiInputElement, OutputSink,
-    PipelineClock, PipelinePacket, PushOutcome,
+    AudioFormat, Caps, ChannelLayout, Frame, FrameTiming, MultiInputElement, PipelineClock,
+    PipelinePacket,
 };
 use g2g_plugins::mxfdemux::forwardable_tracks;
 use g2g_plugins::mxfmux::MxfMux;
@@ -18,7 +17,7 @@ use g2g_plugins::registry::default_registry;
 
 #[path = "common/mxf_klvs.rs"]
 mod mxf_klvs;
-use mxf_klvs::klvs;
+use mxf_klvs::{klvs, Written};
 
 const VIDEO: &str = "h264_640x480_bframes.h264";
 const VIDEO_FRAMES: usize = 12;
@@ -194,22 +193,6 @@ async fn essences_without_a_mapping_are_refused() {
     let video = format!("filesrc location={} ! h264parse ! m. ", fixture(VIDEO));
     let two_pictures = format!("{video} {video} mxfmux name=m ! fakesink");
     assert!(run(&two_pictures).await.is_err());
-}
-
-#[derive(Default)]
-struct Written(Vec<u8>);
-
-impl OutputSink for Written {
-    fn poll_push(
-        &mut self,
-        _cx: &mut Context<'_>,
-        packet: &mut Option<PipelinePacket>,
-    ) -> Poll<Result<PushOutcome, G2gError>> {
-        if let Some(PipelinePacket::DataFrame(frame)) = packet.take() {
-            self.0.extend(frame.domain.as_system_slice().unwrap());
-        }
-        Poll::Ready(Ok(PushOutcome::Accepted))
-    }
 }
 
 #[tokio::test]
