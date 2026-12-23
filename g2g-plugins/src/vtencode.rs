@@ -18,7 +18,7 @@
 //!
 //! VideoToolbox emits length-prefixed (AVCC) NALs and keeps the SPS/PPS in the
 //! output `CMVideoFormatDescription`, not in the stream. So the element converts
-//! each encoded sample to Annex-B ([`crate::annexb::avcc_to_annexb`]) and, on a
+//! each encoded sample to Annex-B (`length_prefixed_to_annexb`) and, on a
 //! keyframe, prepends the parameter sets (pulled from the sample's format
 //! description) so the elementary stream is self-contained for a downstream
 //! decoder / muxer. Those framing helpers are pure and host-tested; the

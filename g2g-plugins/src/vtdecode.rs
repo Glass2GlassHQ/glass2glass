@@ -23,9 +23,9 @@
 //! Unlike Media Foundation, VideoToolbox wants AVCC framing and the SPS/PPS
 //! parameter sets supplied out of band (in the `CMVideoFormatDescription`), not
 //! Annex-B with in-band parameter sets. The element therefore pulls the SPS/PPS
-//! out of each access unit ([`crate::annexb::h264_parameter_sets`]) to build the
+//! out of each access unit (`h264_parameter_sets`) to build the
 //! format description, and converts the remaining VCL/SEI NALs to AVCC
-//! ([`crate::annexb::to_avcc`]) for the decode sample. Those helpers are pure and
+//! (`to_avcc`) for the decode sample. Those helpers are pure and
 //! unit-tested on the host; the VideoToolbox session itself is macOS-only.
 //!
 //! This module is `#[cfg(all(target_os = "macos", feature = "vtdecode"))]`, so
