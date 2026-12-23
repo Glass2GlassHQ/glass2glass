@@ -395,8 +395,7 @@ libraries installed.
 - Run `vaav1enc` on a GPU with VA-API AV1 encode (AMD RDNA3, Intel Arc).
 - **MPEG-H:** name the speakers of the CICP target layouts with wide or height
   speakers, which need new `ChannelPosition` variants, and build and test the
-  `mpegh` feature on Windows and macOS. Decode access units without timestamps,
-  on which `mpeghdec` returns an error.
+  `mpegh` feature on Windows and macOS.
 - **Pure-Rust / wasm decode** to drop the ffmpeg FFI: VP8 / VP9 decode and a
   pure-Rust Opus path (see the roadmap for why both are blocked).
 

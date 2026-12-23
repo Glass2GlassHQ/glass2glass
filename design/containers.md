@@ -2197,7 +2197,8 @@ stream into access units. An access unit ends at the next packet with a label of
 16 or lower after a FRAME packet, or at a FRAME packet that ends the buffer.
 mpeghdec needs a distinct timestamp on each access unit. A PES pts stamps the
 first access unit that starts in it, and each later one is 1024 samples after
-the previous, the only frame length mpeghdec decodes.
+the previous, the only frame length mpeghdec decodes. In a stream without
+timestamps, `mpeghdec` times the access units the same way from 0.
 
 `mpeghdec` renders to the CICP speaker layout `target-layout` names, 6 (5.1) by
 default, as interleaved `PcmS32Le`. The CICP layouts with only the

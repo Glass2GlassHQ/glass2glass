@@ -101,6 +101,8 @@ const LONGEST_CONTINUOUS_STEP_NS: u64 = 200_000_000;
 struct Decoder {
     context: NonNull<ffi::MpeghDecoderContext>,
     samples: Vec<i32>,
+    // `None` until the first access unit decodes
+    sample_rate: Option<u32>,
 }
 
 // SAFETY: the context is owned by one `Decoder` and only reached through `&mut self`, and
@@ -122,6 +124,7 @@ impl Decoder {
         Ok(Decoder {
             context,
             samples: alloc::vec![0; MAX_OUTPUT_SAMPLES],
+            sample_rate: None,
         })
     }
 
@@ -172,6 +175,10 @@ impl Decoder {
                     &mut info,
                 )
             };
+            // mpeghdec reports -1 until an access unit decodes, and the rate with or without samples to output
+            if let Ok(sample_rate) = u32::try_from(info.sample_rate) {
+                self.sample_rate = Some(sample_rate);
+            }
             if code == ffi::MPEGH_DEC_FEED_DATA {
                 return Ok(blocks);
             }
@@ -309,7 +316,7 @@ pub struct MpeghDec {
     input_format: Option<AudioFormat>,
     decoder: Option<Decoder>,
     framer: MhasFramer,
-    // the pts of the next access unit of a stream that carries none
+    // the pts of the next access unit if it carries none
     next_untimed_pts_ns: u64,
     // `None` when the decoder has no samples to output
     last_decoded_pts_ns: Option<u64>,
@@ -366,11 +373,11 @@ impl MpeghDec {
         let decoder = self.opened_decoder()?;
         decoder.process(&access_unit.data, pts_ns)?;
         let blocks = decoder.take_samples()?;
-        self.last_decoded_pts_ns = Some(pts_ns);
-        if let Some(last) = blocks.last() {
+        if let Some(sample_rate) = decoder.sample_rate {
             self.next_untimed_pts_ns =
-                last.pts_ns + ticks_to_ns(MPEGH_SAMPLES_PER_ACCESS_UNIT, last.sample_rate);
+                pts_ns.saturating_add(ticks_to_ns(MPEGH_SAMPLES_PER_ACCESS_UNIT, sample_rate));
         }
+        self.last_decoded_pts_ns = Some(pts_ns);
         self.push_blocks(blocks, out).await
     }
 
