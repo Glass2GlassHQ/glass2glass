@@ -56,9 +56,10 @@ use crate::h264parse::H264Codec;
 use crate::mpeg2video::Mpeg2TimestampSynth;
 pub use crate::mpeg2video::{parse_sequence_header, SequenceHeader};
 use crate::mpegts::{
-    decode_timestamp, parse_pes_header, ticks_90khz_to_ns, STREAM_TYPE_AAC, STREAM_TYPE_AAC_LATM,
-    STREAM_TYPE_H264, STREAM_TYPE_H265, STREAM_TYPE_MPEG1_AUDIO, STREAM_TYPE_MPEG1_VIDEO,
-    STREAM_TYPE_MPEG2_AUDIO, STREAM_TYPE_MPEG2_VIDEO, STREAM_TYPE_MPEG4P2,
+    decode_timestamp, extend_timestamp, parse_pes_header, ticks_90khz_to_ns, TimestampExtender,
+    STREAM_TYPE_AAC, STREAM_TYPE_AAC_LATM, STREAM_TYPE_H264, STREAM_TYPE_H265,
+    STREAM_TYPE_MPEG1_AUDIO, STREAM_TYPE_MPEG1_VIDEO, STREAM_TYPE_MPEG2_AUDIO,
+    STREAM_TYPE_MPEG2_VIDEO, STREAM_TYPE_MPEG4P2,
 };
 use crate::nalparse::NalCodec;
 use crate::outputselector::push_to_every_port;
@@ -397,7 +398,7 @@ fn ps_pes_payload(packet: &[u8]) -> (Option<u64>, Option<u64>, &[u8]) {
         None => (None, None, &[][..]),
     };
     // gst's mpegpsdemux drops a DTS above the PTS, which no valid stream codes
-    let dts = dts.filter(|&dts| pts.is_none_or(|pts| dts <= pts));
+    let dts = dts.filter(|&dts| pts.is_none_or(|pts| dts <= extend_timestamp(pts, dts)));
     (pts, dts, payload)
 }
 
@@ -922,6 +923,7 @@ pub struct PsDemuxer {
     /// Whether a pack header has parsed. Every program stream carries them, so a
     /// stream without one is some other format.
     pack_seen: bool,
+    timestamps: TimestampExtender,
 }
 
 impl PsDemuxer {
@@ -1134,6 +1136,7 @@ impl PsDemuxer {
             return;
         }
         let (pts, dts, es) = ps_pes_payload(packet);
+        let (pts, dts) = self.timestamps.extend(u16::from(stream_id), pts, dts, None);
         if stream_id != PS_PRIVATE_1 {
             self.record(stream_id, None);
             let kind = self.kind_of_id(stream_id);

@@ -758,8 +758,7 @@ pub struct TsDemuxer {
     video_pts: Vec<VideoStreamTiming>,
     // set by `flush`, so `take_units` lets go of units still waiting for a first stamp
     end_of_stream: bool,
-    last_extended_timestamps: Vec<(u16, u64)>,
-    latest_extended_timestamp: Option<u64>,
+    timestamps: TimestampExtender,
     latest_pcr_90khz: Option<u64>,
     continuity: Vec<PidContinuity>,
     // replayed once the active program's PMT parses
@@ -890,8 +889,7 @@ impl TsDemuxer {
             program.pmt_crc = None;
             program.next_pmt_replaces_streams = true;
         }
-        self.last_extended_timestamps.clear();
-        self.latest_extended_timestamp = None;
+        self.timestamps = TimestampExtender::default();
         self.latest_pcr_90khz = None;
     }
 
@@ -991,7 +989,8 @@ impl TsDemuxer {
     pub(crate) fn clock_90khz(&self) -> Option<u64> {
         let pcr = self.latest_pcr_90khz?;
         Some(
-            self.latest_extended_timestamp
+            self.timestamps
+                .latest
                 .map_or(pcr, |reference| extend_timestamp(pcr, reference)),
         )
     }
@@ -1792,7 +1791,8 @@ impl TsDemuxer {
         let (pts, dts, es) = parse_pes_header(&pending.data);
         let header_len = pending.data.len() - es.len();
         let pid = pending.pid;
-        let (mut pts, dts) = self.extend_pes_timestamps(pid, pts, dts);
+        // ISO 13818-1 T-STD holds a PES stamp less than a second ahead of the PCR
+        let (mut pts, dts) = self.timestamps.extend(pid, pts, dts, self.latest_pcr_90khz);
         // gst's tsdemux keeps only the DTS when the two are further apart than any reorder
         if let (Some(raw_pts), Some(raw_dts)) = (pts, dts) {
             if raw_pts.abs_diff(raw_dts) > MAX_PTS_DTS_GAP_90KHZ {
@@ -1804,35 +1804,6 @@ impl TsDemuxer {
         pending.dts_90khz = dts;
         pending.data.drain(..header_len);
         pending.header_read = true;
-    }
-
-    fn extend_pes_timestamps(
-        &mut self,
-        pid: u16,
-        pts: Option<u64>,
-        dts: Option<u64>,
-    ) -> (Option<u64>, Option<u64>) {
-        let slot = self
-            .last_extended_timestamps
-            .iter()
-            .position(|(known, _)| *known == pid);
-        let reference = slot
-            .map(|index| self.last_extended_timestamps[index].1)
-            .or(self.latest_extended_timestamp)
-            // ISO 13818-1 T-STD holds a PES stamp less than a second ahead of the PCR
-            .or(self.latest_pcr_90khz);
-        let extend = |raw: u64| reference.map_or(raw, |reference| extend_timestamp(raw, reference));
-        let pts = pts.map(extend);
-        let dts = dts.map(extend);
-        let Some(latest) = dts.or(pts) else {
-            return (pts, dts);
-        };
-        self.latest_extended_timestamp = Some(latest);
-        match slot {
-            Some(index) => self.last_extended_timestamps[index].1 = latest,
-            None => self.last_extended_timestamps.push((pid, latest)),
-        }
-        (pts, dts)
     }
 
     fn finish(completed: &mut Vec<EsUnit>, p: PendingPes) {
@@ -2187,6 +2158,47 @@ pub(crate) fn parse_pes_header(payload: &[u8]) -> (Option<u64>, Option<u64>, &[u
         None
     };
     (pts, dts, &payload[es_start..])
+}
+
+// places 33-bit stamps on a timeline that keeps rising over their wrap
+#[derive(Debug, Default)]
+pub(crate) struct TimestampExtender {
+    last_of_stream: Vec<(u16, u64)>,
+    latest: Option<u64>,
+}
+
+impl TimestampExtender {
+    // `clock_90khz` places the first stamp of all
+    pub(crate) fn extend(
+        &mut self,
+        stream: u16,
+        pts: Option<u64>,
+        dts: Option<u64>,
+        clock_90khz: Option<u64>,
+    ) -> (Option<u64>, Option<u64>) {
+        let slot = self
+            .last_of_stream
+            .iter()
+            .position(|(known, _)| *known == stream);
+        let reference = slot
+            .map(|index| self.last_of_stream[index].1)
+            .or(self.latest)
+            .or(clock_90khz)
+            // the wrap can be between the two stamps of the first packet
+            .or(dts);
+        let extend = |raw: u64| reference.map_or(raw, |reference| extend_timestamp(raw, reference));
+        let pts = pts.map(extend);
+        let dts = dts.map(extend);
+        let Some(latest) = dts.or(pts) else {
+            return (pts, dts);
+        };
+        self.latest = Some(latest);
+        match slot {
+            Some(index) => self.last_of_stream[index].1 = latest,
+            None => self.last_of_stream.push((stream, latest)),
+        }
+        (pts, dts)
+    }
 }
 
 pub(crate) fn extend_timestamp(raw: u64, reference: u64) -> u64 {
