@@ -1715,10 +1715,16 @@ fn parse_info_duration(info: &[u8], timestamp_scale: u64) -> Option<u64> {
 /// little over a century, and it keeps the float-to-integer cast in range.
 const MAX_DURATION_TICKS: f64 = 4.0e12;
 
+fn utf8_text(data: &[u8]) -> Option<&str> {
+    // EBML strings may be NUL-padded (ffmpeg pads the DURATION tag)
+    let text = core::str::from_utf8(data).ok()?;
+    Some(text.trim_end_matches('\0'))
+}
+
 /// The Segment `Info` `Title` (the whole-file title), if present and valid UTF-8.
 fn parse_info_title(info: &[u8]) -> Option<String> {
     let (_, data) = children(info).find(|(id, _)| *id == ID_TITLE)?;
-    core::str::from_utf8(data).ok().map(String::from)
+    utf8_text(data).map(String::from)
 }
 
 /// How deep nested `SimpleTag`s are followed. The nesting comes from the stream,
@@ -1809,8 +1815,8 @@ fn collect_simple_tag(body: &[u8], prefix: &str, depth: u32, out: &mut Vec<Tag>)
     let mut value: Option<&str> = None;
     for (id, data) in children(body) {
         match id {
-            ID_TAG_NAME => name = core::str::from_utf8(data).ok(),
-            ID_TAG_STRING => value = core::str::from_utf8(data).ok(),
+            ID_TAG_NAME => name = utf8_text(data),
+            ID_TAG_STRING => value = utf8_text(data),
             _ => {}
         }
     }
@@ -1951,7 +1957,7 @@ fn bounded_string(data: &[u8]) -> Option<&str> {
     if data.len() > MAX_STRING_ELEMENT_LEN {
         return None;
     }
-    core::str::from_utf8(data).ok()
+    utf8_text(data)
 }
 
 fn parse_track_entry(body: &[u8], content_key: ContentKeyLookup<'_>) -> Option<ParsedTrack> {
