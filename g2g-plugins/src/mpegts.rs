@@ -31,7 +31,7 @@ use crate::atscpsip::{
 };
 use crate::jpegxs::JxsVideoDescriptor;
 use crate::klv::KLV_UL_PREFIX;
-use crate::video_pts_synth::{backfill_leading_pts_90khz, LeadingUnits, VideoPtsSynth};
+use crate::video_pts_synth::{backfill_leading_pts_of_codec_90khz, LeadingUnits, VideoPtsSynth};
 
 /// MPEG-TS packet size in bytes (the standard 188). [`TsPacketSplitter`] also
 /// reads the 192-byte M2TS and 204-byte DVB-ASI strides around it.
@@ -620,13 +620,12 @@ fn backfill_leading_video(codec: VideoCodec, leading: &mut [EsUnit], first_stamp
     let Some(first_stamp_90khz) = first_stamped.pts_90khz else {
         return;
     };
-    let mut synth = VideoPtsSynth::default();
     let leading_data: Vec<&[u8]> = leading.iter().map(|unit| unit.data.as_slice()).collect();
-    let backfilled = backfill_leading_pts_90khz(
+    let backfilled = backfill_leading_pts_of_codec_90khz(
+        codec,
         &leading_data,
         &first_stamped.data,
         first_stamp_90khz,
-        |au, pts| synth.stamp(codec, au, pts, &mut None),
     );
     for (unit, pts) in leading.iter_mut().zip(backfilled) {
         unit.pts_90khz = pts;

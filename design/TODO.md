@@ -355,8 +355,6 @@ libraries installed.
   names appears, once a launch line can link a pad that appears at run time.
 - **AVC-Intra in MOV:** files whose samples carry no SPS and PPS, which ffmpeg fills
   in from its own table.
-- **Program stream map in `mpegpsdemux`:** read it, so H.264 video and AAC audio
-  are recognized. Every video id is taken for MPEG-2 and every audio id for MPEG audio.
 - **`atscmux`:** E-AC-3 audio with its PMT descriptor (tag 0xCC), the event tables
   (EIT, ETT), a rating table (RRT), and the day and hour of the next daylight
   saving change in the STT.

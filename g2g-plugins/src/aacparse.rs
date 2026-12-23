@@ -68,7 +68,7 @@ pub(crate) const SAMPLES_PER_ACCESS_UNIT: u32 = 1024;
 
 /// Bytes of ADTS header before the payload, without and with the CRC that
 /// `protection_absent == 0` adds.
-const ADTS_HEADER_LEN: usize = 7;
+pub(crate) const ADTS_HEADER_LEN: usize = 7;
 const ADTS_HEADER_LEN_CRC: usize = 9;
 
 /// ADTS sampling-frequency-index table (ISO/IEC 14496-3). Indices 13/14 are
@@ -1090,14 +1090,6 @@ pub(crate) fn adts_header(buf: &[u8]) -> Option<AdtsHeader> {
     })
 }
 
-#[cfg(any(
-    all(
-        any(target_os = "linux", target_os = "macos", windows),
-        feature = "ffmpeg"
-    ),
-    feature = "aac-decode",
-    feature = "std"
-))]
 pub(crate) fn adts_frame_len(buf: &[u8]) -> Option<usize> {
     Some(adts_header(buf)?.frame_len)
 }

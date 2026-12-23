@@ -27,11 +27,10 @@ use crate::mpegts::{
     SYSTEM_CLOCK_TICKS_PER_90KHZ, VBR_DECODER_DELAY_90KHZ,
 };
 use crate::mux::{push_muxed_bytes, refused_input, refused_input_because};
-use crate::psdemux::{PS_END, PS_PACK, PS_PRIVATE_1};
+use crate::psdemux::{PS_END, PS_PACK, PS_PRIVATE_1, PS_STREAM_MAP};
 use crate::tsmuxn::decode_time_ns;
 
 const PS_SYSTEM_HEADER: u8 = 0xBB;
-const PS_STREAM_MAP: u8 = 0xBC;
 
 // DVD and ffmpeg's `vob` muxer write packs of one 2048-byte disc sector
 const PACK_BYTES: usize = 2048;

@@ -9,7 +9,8 @@
 //!
 //! A program stream is a run of packs, each a `00 00 01 BA` header followed by
 //! the PES packets belonging to it. There is no PAT/PMT: a stream is identified
-//! by its PES `stream_id` (0xE0..=0xEF video, 0xC0..=0xDF audio) and, for the
+//! by its PES `stream_id` (0xE0..=0xEF video, 0xC0..=0xDF audio), with its codec
+//! in the program stream map where the file has one, and, for the
 //! `private_stream_1` (0xBD) DVD carries AC-3, LPCM and subpictures on, by the
 //! substream id byte that opens its payload. Streams are therefore discovered by
 //! observing packets rather than read from a table, so a probe has to see some
@@ -23,8 +24,9 @@
 //! Video geometry comes from the MPEG sequence header (`00 00 01 B3`), which the
 //! demuxer parses to refine the video pad's caps via `CapsChanged` before the
 //! first access unit, so the chain needs no `mpegvideoparse` ahead of the
-//! decoder (the demuxer already cuts the video at picture boundaries). Scope: video,
-//! MPEG audio, AC-3, DVD LPCM and DVD subpictures. CPU, `no_std` baseline.
+//! decoder (the demuxer already cuts the video at picture boundaries). Scope:
+//! MPEG-1/2 and H.264 video, MPEG audio, ADTS AAC, AC-3, DVD LPCM and DVD
+//! subpictures. CPU, `no_std` baseline.
 
 use core::future::Future;
 use core::pin::Pin;
@@ -44,12 +46,22 @@ use g2g_core::{
     StreamCollection, StreamType, SubPictureFormat, VideoCodec,
 };
 
+use crate::access_unit::AccessUnitFramer;
 use crate::avidemux::{audio_caps, pcm_alternatives};
 use crate::demuxseek::{DemuxSeek, SharedSegment, TailRead};
+use crate::h264parse::H264Codec;
 use crate::mpeg2video::Mpeg2TimestampSynth;
 pub use crate::mpeg2video::{parse_sequence_header, SequenceHeader};
-use crate::mpegts::{decode_timestamp, parse_pes_header, ticks_90khz_to_ns};
-use crate::video_pts_synth::{backfill_leading_pts_90khz, LeadingUnits};
+use crate::mpegts::{
+    decode_timestamp, parse_pes_header, ticks_90khz_to_ns, STREAM_TYPE_AAC, STREAM_TYPE_AAC_LATM,
+    STREAM_TYPE_H264, STREAM_TYPE_H265, STREAM_TYPE_MPEG1_AUDIO, STREAM_TYPE_MPEG1_VIDEO,
+    STREAM_TYPE_MPEG2_AUDIO, STREAM_TYPE_MPEG2_VIDEO, STREAM_TYPE_MPEG4P2,
+};
+use crate::nalparse::NalCodec;
+use crate::typefind::elementary_audio_caps;
+use crate::video_pts_synth::{
+    backfill_leading_pts_90khz, backfill_leading_pts_of_codec_90khz, LeadingUnits, VideoPtsSynth,
+};
 use crate::vobsub::MAX_SPU_BYTES;
 
 /// Pack header start code id: `00 00 01 BA` opens every pack.
@@ -59,6 +71,7 @@ pub(crate) const PS_END: u8 = 0xB9;
 /// `private_stream_1`: AC-3, DTS, LPCM and DVD subpictures, told apart by the
 /// substream id byte that opens the PES payload.
 pub(crate) const PS_PRIVATE_1: u8 = 0xBD;
+pub(crate) const PS_STREAM_MAP: u8 = 0xBC;
 const PS_CLOCK_HZ: u32 = g2g_core::mediaclock::MediaClock::VIDEO_RATE_HZ;
 
 /// Largest number of distinct elementary streams recorded from one file. A
@@ -318,8 +331,24 @@ impl LpcmAligner {
     }
 }
 
+fn backfill_leading_h264(leading: &mut [PsUnit], first_stamped: &PsUnit) {
+    let Some(first_stamp_90khz) = first_stamped.pts_90khz else {
+        return;
+    };
+    let leading_data: Vec<&[u8]> = leading.iter().map(|unit| unit.data.as_slice()).collect();
+    let backfilled = backfill_leading_pts_of_codec_90khz(
+        VideoCodec::H264,
+        &leading_data,
+        &first_stamped.data,
+        first_stamp_90khz,
+    );
+    for (unit, pts) in leading.iter_mut().zip(backfilled) {
+        unit.pts_90khz = pts;
+    }
+}
+
 // the leading units take their pts from a fresh synthesis that also places the first stamped one
-fn backfill_leading_video(leading: &mut [PsUnit], first_stamped: &PsUnit) {
+fn backfill_leading_mpeg2(leading: &mut [PsUnit], first_stamped: &PsUnit) {
     let (Some(first_stamp_90khz), Some(period_90)) = (
         first_stamped.pts_90khz,
         first_stamped.sequence.and_then(|sequence| {
@@ -427,6 +456,7 @@ const MAX_AUDIO_CARRY: usize = 64 * 1024;
 enum AudioKind {
     Ac3,
     Mpa,
+    Adts,
 }
 
 impl AudioKind {
@@ -436,6 +466,7 @@ impl AudioKind {
         match self {
             Self::Ac3 => crate::audioframe::ac3_frame_len(buf),
             Self::Mpa => crate::audioframe::mpa_frame_len(buf),
+            Self::Adts => crate::aacparse::adts_frame_len(buf),
         }
     }
 
@@ -445,6 +476,7 @@ impl AudioKind {
         match self {
             Self::Ac3 => crate::audioframe::AC3_HEADER_LEN,
             Self::Mpa => crate::audioframe::MPA_HEADER_LEN,
+            Self::Adts => crate::aacparse::ADTS_HEADER_LEN,
         }
     }
 
@@ -784,6 +816,63 @@ impl VideoReframer {
     }
 }
 
+#[derive(Debug)]
+struct H264Stream {
+    stream_id: u8,
+    framer: AccessUnitFramer,
+    synth: VideoPtsSynth,
+}
+
+impl H264Stream {
+    fn new(stream_id: u8) -> Self {
+        Self {
+            stream_id,
+            framer: AccessUnitFramer::for_split_input(true),
+            synth: VideoPtsSynth::default(),
+        }
+    }
+
+    fn push(
+        &mut self,
+        pts_90khz: Option<u64>,
+        dts_90khz: Option<u64>,
+        data: &[u8],
+        out: &mut Vec<PsUnit>,
+    ) {
+        let timing = FrameTiming {
+            pts_ns: ns_from_90khz(pts_90khz).unwrap_or(FrameTiming::PTS_NONE),
+            dts_ns: ns_from_90khz(dts_90khz).unwrap_or(FrameTiming::DTS_NONE),
+            ..FrameTiming::default()
+        };
+        for access_unit in self.framer.push(data, timing, H264Codec::unit_role) {
+            self.complete(access_unit, out);
+        }
+    }
+
+    fn flush(&mut self, out: &mut Vec<PsUnit>) {
+        if let Some(access_unit) = self.framer.finish() {
+            self.complete(access_unit, out);
+        }
+    }
+
+    fn complete(&mut self, (data, timing): (Vec<u8>, FrameTiming), out: &mut Vec<PsUnit>) {
+        let ticks = |ns: u64| ns_to_ticks(ns, PS_CLOCK_HZ);
+        let mut pts_90khz = timing.pts().map(ticks);
+        let mut dts_90khz = timing.dts().map(ticks);
+        self.synth
+            .stamp(VideoCodec::H264, &data, &mut pts_90khz, &mut dts_90khz);
+        out.push(PsUnit {
+            stream_id: self.stream_id,
+            substream_id: None,
+            pts_90khz,
+            dts_90khz,
+            sequence: None,
+            lpcm: None,
+            data,
+        });
+    }
+}
+
 /// Pure MPEG program stream parser: bytes in, reassembled access units out. The
 /// program stream sibling of [`TsDemuxer`](crate::mpegts::TsDemuxer).
 ///
@@ -799,10 +888,13 @@ pub struct PsDemuxer {
     completed: Vec<PsUnit>,
     /// Streams seen so far, in discovery order.
     seen: Vec<PsElementaryStream>,
+    // the program stream map's (stream_id, stream_type) for each audio and video stream
+    stream_types: Vec<(u8, u8)>,
     /// The video geometry, once a sequence header has been parsed.
     sequence: Option<SequenceHeader>,
     /// Video access-unit framing, one per video stream_id.
     video: Vec<(u8, VideoReframer)>,
+    h264: Vec<H264Stream>,
     // the leading bytes of each video stream's first PES payload, which `unsupported_codecs` sniffs
     video_heads: Vec<(u8, Vec<u8>)>,
     /// Audio frame realignment, one per audio stream / substream.
@@ -829,6 +921,34 @@ impl PsDemuxer {
         Self::default()
     }
 
+    // a muxer may write the stream map once, at the start
+    fn after_flush(&mut self) -> Self {
+        Self {
+            stream_types: core::mem::take(&mut self.stream_types),
+            ..Self::default()
+        }
+    }
+
+    /// Which selection forwards `es`: the codec the program stream map declares,
+    /// else [`PsElementaryStream::kind`].
+    pub fn stream_kind(&self, es: &PsElementaryStream) -> Option<PsStream> {
+        match self.stream_type(es.stream_id) {
+            Some(STREAM_TYPE_H264) => Some(PsStream::H264),
+            Some(STREAM_TYPE_MPEG1_VIDEO | STREAM_TYPE_MPEG2_VIDEO) => Some(PsStream::Mpeg2),
+            Some(STREAM_TYPE_AAC) => Some(PsStream::Aac),
+            Some(STREAM_TYPE_MPEG1_AUDIO | STREAM_TYPE_MPEG2_AUDIO) => Some(PsStream::Mp2),
+            Some(_) => None,
+            None => es.kind(),
+        }
+    }
+
+    fn stream_type(&self, stream_id: u8) -> Option<u8> {
+        self.stream_types
+            .iter()
+            .find(|(id, _)| *id == stream_id)
+            .map(|&(_, stream_type)| stream_type)
+    }
+
     /// Feed a chunk of the byte stream, parsing every whole pack / packet it
     /// completes. A trailing partial packet stays buffered for the next call.
     pub fn push_data(&mut self, data: &[u8]) {
@@ -849,13 +969,19 @@ impl PsDemuxer {
     pub fn take_units(&mut self) -> Vec<PsUnit> {
         self.seq_scanned = 0;
         let mut units = core::mem::take(&mut self.completed);
-        units.retain(|u| !(0xE0..=0xEF).contains(&u.stream_id) || u.sequence.is_some());
+        units.retain(|u| {
+            self.kind_of_id(u.stream_id) != Some(PsStream::Mpeg2) || u.sequence.is_some()
+        });
         let mut released = Vec::with_capacity(units.len());
         for unit in units {
-            if !(0xE0..=0xEF).contains(&unit.stream_id) {
-                released.push(unit);
-                continue;
-            }
+            let backfill = match self.kind_of_id(unit.stream_id) {
+                Some(PsStream::Mpeg2) => backfill_leading_mpeg2,
+                Some(PsStream::H264) => backfill_leading_h264,
+                _ => {
+                    released.push(unit);
+                    continue;
+                }
+            };
             let slot = match self
                 .video_leading
                 .iter()
@@ -869,11 +995,7 @@ impl PsDemuxer {
                 }
             };
             let stamped = unit.pts_90khz.is_some();
-            released.extend(
-                self.video_leading[slot]
-                    .1
-                    .pass(unit, stamped, backfill_leading_video),
-            );
+            released.extend(self.video_leading[slot].1.pass(unit, stamped, backfill));
         }
         if self.end_of_stream {
             for (_, leading) in &mut self.video_leading {
@@ -886,6 +1008,14 @@ impl PsDemuxer {
     /// The elementary streams seen so far, in discovery order.
     pub fn streams(&self) -> &[PsElementaryStream] {
         &self.seen
+    }
+
+    // the kind of a stream its stream_id identifies alone, `None` for a private one
+    fn kind_of_id(&self, stream_id: u8) -> Option<PsStream> {
+        self.stream_kind(&PsElementaryStream {
+            stream_id,
+            substream_id: None,
+        })
     }
 
     fn video_head(&self, stream_id: u8) -> Option<&[u8]> {
@@ -911,6 +1041,9 @@ impl PsDemuxer {
     pub fn flush(&mut self) -> Result<(), G2gError> {
         for (stream_id, r) in self.video.iter_mut() {
             r.flush(*stream_id, &mut self.completed);
+        }
+        for stream in &mut self.h264 {
+            stream.flush(&mut self.completed);
         }
         self.audio.clear();
         for (_, lpcm) in &mut self.lpcm {
@@ -949,16 +1082,65 @@ impl PsDemuxer {
     /// Handle the whole packs and packets in `buf`, returning how many leading
     /// bytes are done with.
     fn parse_packets(&mut self, buf: &[u8]) -> usize {
-        let walked = walk_packets(buf, |stream_id, packet| self.handle_pes(stream_id, packet));
+        let walked = walk_packets(buf, |stream_id, packet| {
+            self.handle_packet(stream_id, packet)
+        });
         self.pack_seen |= walked.pack_seen;
         walked.done
     }
 
-    fn handle_pes(&mut self, stream_id: u8, packet: &[u8]) {
+    fn read_stream_map(&mut self, packet: &[u8]) {
+        let Some(map) = stream_map_types(packet) else {
+            return;
+        };
+        for (stream_id, stream_type) in map {
+            let previous = self.kind_of_id(stream_id);
+            match self
+                .stream_types
+                .iter_mut()
+                .find(|(id, _)| *id == stream_id)
+            {
+                Some(listed) => listed.1 = stream_type,
+                None => self.stream_types.push((stream_id, stream_type)),
+            }
+            if self.kind_of_id(stream_id) != previous {
+                self.drop_units_of(stream_id);
+            }
+        }
+    }
+
+    // units framed as another codec
+    fn drop_units_of(&mut self, stream_id: u8) {
+        self.completed.retain(|unit| unit.stream_id != stream_id);
+        self.seq_scanned = self.completed.len();
+        self.video.retain(|(id, _)| *id != stream_id);
+        self.h264.retain(|stream| stream.stream_id != stream_id);
+        self.audio.retain(|audio| audio.stream_id != stream_id);
+        self.video_ts.retain(|(id, _)| *id != stream_id);
+        self.video_leading.retain(|(id, _)| *id != stream_id);
+    }
+
+    fn handle_packet(&mut self, stream_id: u8, packet: &[u8]) {
+        if stream_id == PS_STREAM_MAP {
+            self.read_stream_map(packet);
+            return;
+        }
         let (pts, dts, es) = ps_pes_payload(packet);
         if stream_id != PS_PRIVATE_1 {
             self.record(stream_id, None);
-            if (0xE0..=0xEF).contains(&stream_id) {
+            let kind = self.kind_of_id(stream_id);
+            if kind == Some(PsStream::H264) {
+                let at = match self.h264.iter().position(|h| h.stream_id == stream_id) {
+                    Some(at) => at,
+                    None => {
+                        self.h264.push(H264Stream::new(stream_id));
+                        self.h264.len() - 1
+                    }
+                };
+                self.h264[at].push(pts, dts, es, &mut self.completed);
+                return;
+            }
+            if kind == Some(PsStream::Mpeg2) {
                 // Video is reframed on picture start codes: a program stream's
                 // PES packets do not align to access units.
                 let at = match self.video.iter().position(|(id, _)| *id == stream_id) {
@@ -980,9 +1162,12 @@ impl PsDemuxer {
             // MPEG audio is sector-cut the same way video is, so it is realigned
             // onto frame boundaries too. There is no first-access-unit pointer
             // outside the DVD private stream, so sync comes from a header scan.
-            if (0xC0..=0xDF).contains(&stream_id) {
-                self.push_audio(stream_id, None, AudioKind::Mpa, pts, dts, es, None);
-            }
+            let audio_kind = match kind {
+                Some(PsStream::Mp2) => AudioKind::Mpa,
+                Some(PsStream::Aac) => AudioKind::Adts,
+                _ => return,
+            };
+            self.push_audio(stream_id, None, audio_kind, pts, dts, es, None);
             return;
         }
         // DVD private_stream_1: a substream id byte opens the payload.
@@ -1107,7 +1292,7 @@ impl PsDemuxer {
             let at = self.seq_scanned;
             self.seq_scanned += 1;
             let stream_id = self.completed[at].stream_id;
-            if !(0xE0..=0xEF).contains(&stream_id) {
+            if self.kind_of_id(stream_id) != Some(PsStream::Mpeg2) {
                 continue;
             }
             if let Some(seq) = parse_sequence_header(&self.completed[at].data) {
@@ -1204,6 +1389,35 @@ impl PsDemuxer {
     }
 }
 
+// The (stream_id, stream_type) entries of a program stream map, ISO/IEC 13818-1 2.5.4. `None` for a
+// map not yet in force or with a length its packet does not hold.
+fn stream_map_types(packet: &[u8]) -> Option<Vec<(u8, u8)>> {
+    const CURRENT_NEXT_INDICATOR: u8 = 0x80;
+    const CRC_LEN: usize = 4;
+    // the packet start code and length, then the indicator and version bytes
+    let (header, fields) = packet.split_at_checked(8)?;
+    if header[6] & CURRENT_NEXT_INDICATOR == 0 {
+        return None;
+    }
+    let (fields, _crc) = fields.split_at_checked(fields.len().checked_sub(CRC_LEN)?)?;
+    let (_program_descriptors, fields) = split_length_prefixed(fields)?;
+    let (mut entries, _) = split_length_prefixed(fields)?;
+    let mut types = Vec::new();
+    while let Some((&[stream_type, stream_id], rest)) = entries.split_first_chunk() {
+        let (_descriptors, rest) = split_length_prefixed(rest)?;
+        entries = rest;
+        if matches!(stream_id, 0xC0..=0xEF) {
+            types.push((stream_id, stream_type));
+        }
+    }
+    Some(types)
+}
+
+fn split_length_prefixed(data: &[u8]) -> Option<(&[u8], &[u8])> {
+    let (len, rest) = data.split_first_chunk()?;
+    rest.split_at_checked(usize::from(u16::from_be_bytes(*len)))
+}
+
 #[derive(Debug, Clone, Copy)]
 struct PacketWalk {
     // the leading bytes the walk is done with
@@ -1212,8 +1426,8 @@ struct PacketWalk {
 }
 
 /// Walk the whole packs and packets in `buf`, handing each PES packet of a
-/// media stream to `on_pes` with its stream id.
-fn walk_packets(buf: &[u8], mut on_pes: impl FnMut(u8, &[u8])) -> PacketWalk {
+/// media stream, and each program stream map, to `on_packet` with its stream id.
+fn walk_packets(buf: &[u8], mut on_packet: impl FnMut(u8, &[u8])) -> PacketWalk {
     let mut at = 0usize;
     let mut pack_seen = false;
     let done = loop {
@@ -1256,8 +1470,8 @@ fn walk_packets(buf: &[u8], mut on_pes: impl FnMut(u8, &[u8])) -> PacketWalk {
                 if rest.len() < total {
                     break at;
                 }
-                if matches!(id, PS_PRIVATE_1 | 0xC0..=0xEF) {
-                    on_pes(id, &rest[..total]);
+                if matches!(id, PS_STREAM_MAP | PS_PRIVATE_1 | 0xC0..=0xEF) {
+                    on_packet(id, &rest[..total]);
                 }
                 at += total;
             }
@@ -1273,7 +1487,10 @@ pub(crate) fn latest_pts_90khz(ps: &[u8]) -> Option<u64> {
             && matches!(pack_header_len(&ps[at..]), Some(Some(_)))
     })?;
     let mut latest = None;
-    walk_packets(&ps[first_pack..], |_, packet| {
+    walk_packets(&ps[first_pack..], |stream_id, packet| {
+        if stream_id == PS_STREAM_MAP {
+            return;
+        }
         if let (Some(pts), _, _) = ps_pes_payload(packet) {
             latest = latest.max(Some(pts));
         }
@@ -1334,6 +1551,10 @@ pub enum PsStream {
     /// 0x20..=0x3F. Each cue is one subpicture unit, reassembled across the PES
     /// packets that carry it.
     SubPicture,
+    /// The first video stream the program stream map declares as H.264.
+    H264,
+    /// The first audio stream the program stream map declares as ADTS AAC.
+    Aac,
 }
 
 #[derive(Debug, Default)]
@@ -1462,18 +1683,10 @@ impl PsDemux {
     fn output_caps(stream: PsStream) -> Caps {
         match stream {
             PsStream::Mpeg2 => crate::typefind::elementary_video_caps(VideoCodec::Mpeg2),
-            PsStream::Mp2 => Caps::Audio {
-                format: AudioFormat::Mp2,
-                channels: 0,
-                sample_rate: 0,
-                channel_layout: g2g_core::ChannelLayout::UNSPECIFIED,
-            },
-            PsStream::Ac3 => Caps::Audio {
-                format: AudioFormat::Ac3,
-                channels: 0,
-                sample_rate: 0,
-                channel_layout: g2g_core::ChannelLayout::UNSPECIFIED,
-            },
+            PsStream::H264 => crate::typefind::elementary_video_caps(VideoCodec::H264),
+            PsStream::Mp2 => elementary_audio_caps(AudioFormat::Mp2),
+            PsStream::Aac => elementary_audio_caps(AudioFormat::Aac),
+            PsStream::Ac3 => elementary_audio_caps(AudioFormat::Ac3),
             PsStream::Lpcm => audio_caps(AudioFormat::PcmS16Le, 2, 48_000),
             PsStream::SubPicture => Caps::SubPicture {
                 format: SubPictureFormat::VobSub,
@@ -1525,10 +1738,10 @@ impl PsDemux {
 
     /// Map one observed elementary stream to a [`Stream`] for the collection.
     fn es_to_stream(demux: &PsDemuxer, es: &PsElementaryStream) -> Option<Stream> {
-        let kind = es.kind()?;
+        let kind = demux.stream_kind(es)?;
         let stream_type = match kind {
-            PsStream::Mpeg2 => StreamType::Video,
-            PsStream::Mp2 | PsStream::Ac3 | PsStream::Lpcm => StreamType::Audio,
+            PsStream::Mpeg2 | PsStream::H264 => StreamType::Video,
+            PsStream::Mp2 | PsStream::Aac | PsStream::Ac3 | PsStream::Lpcm => StreamType::Audio,
             PsStream::SubPicture => StreamType::Text,
         };
         Some(Stream::new(
@@ -1546,7 +1759,7 @@ impl PsDemux {
             .streams()
             .iter()
             .copied()
-            .find(|es| es.kind() == Some(self.stream) && es.selection_id() == id)
+            .find(|es| self.demux.stream_kind(es) == Some(self.stream) && es.selection_id() == id)
     }
 
     /// Emit each completed access unit of the selected stream as a frame.
@@ -1646,16 +1859,14 @@ fn stream_id(es: &PsElementaryStream) -> alloc::string::String {
 /// carries it.
 fn resolve_ps_stream_id(demux: &PsDemuxer, id: &str) -> Option<(PsElementaryStream, PsStream)> {
     let es = demux.streams().iter().find(|es| stream_id(es) == id)?;
-    Some((*es, es.kind()?))
+    Some((*es, demux.stream_kind(es)?))
 }
 
 // in discovery order, so several tracks of one codec (languages) never interleave on one output
 fn first_stream_of_kind(demux: &PsDemuxer, stream: PsStream) -> Option<PsElementaryStream> {
-    demux
-        .streams()
-        .iter()
-        .copied()
-        .find(|es| es.kind() == Some(stream) && observed_caps(demux, es, stream).is_some())
+    demux.streams().iter().copied().find(|es| {
+        demux.stream_kind(es) == Some(stream) && observed_caps(demux, es, stream).is_some()
+    })
 }
 
 /// Whether a unit begins an independently-decodable point. An MPEG video access
@@ -1664,7 +1875,10 @@ fn first_stream_of_kind(demux: &PsDemuxer, stream: PsStream) -> Option<PsElement
 fn unit_is_keyframe(stream: PsStream, data: &[u8]) -> bool {
     match stream {
         PsStream::Mpeg2 => crate::annexb::au_is_keyframe(VideoCodec::Mpeg2, data),
-        PsStream::Mp2 | PsStream::Ac3 | PsStream::Lpcm | PsStream::SubPicture => true,
+        PsStream::H264 => crate::annexb::au_is_keyframe(VideoCodec::H264, data),
+        PsStream::Mp2 | PsStream::Aac | PsStream::Ac3 | PsStream::Lpcm | PsStream::SubPicture => {
+            true
+        }
     }
 }
 
@@ -1782,7 +1996,7 @@ impl AsyncElement for PsDemux {
                     self.emit_units(units, out).await?;
                 }
                 PipelinePacket::Flush => {
-                    self.demux = PsDemuxer::new();
+                    self.demux = self.demux.after_flush();
                     self.held_until_first_stamp = HeldUntilFirstStamp::default();
                     self.config_sent = false;
                     out.push(PipelinePacket::Flush).await?;
@@ -1817,8 +2031,8 @@ impl AsyncElement for PsDemux {
         ElementMetadata::new(
             "MPEG program stream demuxer",
             "Codec/Demuxer",
-            "Demuxes an MPEG-1 / MPEG-2 program stream (.mpg / .vob): MPEG video, \
-             MPEG audio, AC-3, DVD LPCM, and DVD subpictures",
+            "Demuxes an MPEG-1 / MPEG-2 program stream (.mpg / .vob): MPEG and H.264 video, \
+             MPEG audio, AAC, AC-3, DVD LPCM, and DVD subpictures",
             crate::AARON_BOXER,
         )
     }
@@ -1860,7 +2074,7 @@ static PSDEMUX_PROPS: &[PropertySpec] = &[
     PropertySpec::new(
         "stream",
         PropKind::Str,
-        "elementary stream to emit: mpeg2 | mp2 (or mp3) | ac3 | lpcm | subpicture",
+        "elementary stream to emit: mpeg2 | h264 | mp2 (or mp3) | aac | ac3 | lpcm | subpicture",
     ),
     PropertySpec::new(
         "stream-id",
@@ -1875,6 +2089,8 @@ fn ps_stream_from_str(s: &str) -> Option<PsStream> {
         "mpeg2" => Some(PsStream::Mpeg2),
         // one stream id range carries every MPEG audio layer
         "mp2" | "mp3" => Some(PsStream::Mp2),
+        "h264" => Some(PsStream::H264),
+        "aac" => Some(PsStream::Aac),
         "ac3" => Some(PsStream::Ac3),
         "lpcm" => Some(PsStream::Lpcm),
         "subpicture" => Some(PsStream::SubPicture),
@@ -1886,7 +2102,9 @@ fn ps_stream_from_str(s: &str) -> Option<PsStream> {
 pub(crate) fn ps_stream_to_str(stream: PsStream) -> &'static str {
     match stream {
         PsStream::Mpeg2 => "mpeg2",
+        PsStream::H264 => "h264",
         PsStream::Mp2 => "mp2",
+        PsStream::Aac => "aac",
         PsStream::Ac3 => "ac3",
         PsStream::Lpcm => "lpcm",
         PsStream::SubPicture => "subpicture",
@@ -1904,7 +2122,9 @@ impl PadTemplates for PsDemux {
     fn pad_templates() -> Vec<PadTemplate> {
         let mut source = Vec::from([
             Self::output_caps(PsStream::Mpeg2),
+            Self::output_caps(PsStream::H264),
             Self::output_caps(PsStream::Mp2),
+            Self::output_caps(PsStream::Aac),
             Self::output_caps(PsStream::Ac3),
             Self::output_caps(PsStream::SubPicture),
         ]);
@@ -1937,7 +2157,10 @@ pub struct PsStreamInfo {
 pub fn forwardable_streams(demux: &PsDemuxer) -> Vec<PsStreamInfo> {
     let mut out: Vec<PsStreamInfo> = Vec::new();
     for es in demux.streams() {
-        let Some(stream) = es.kind().filter(|_| unsupported_codec(demux, es).is_none()) else {
+        let Some(stream) = demux
+            .stream_kind(es)
+            .filter(|_| unsupported_codec(demux, es).is_none())
+        else {
             continue;
         };
         if stream == PsStream::SubPicture {
@@ -1949,7 +2172,7 @@ pub fn forwardable_streams(demux: &PsDemuxer) -> Vec<PsStreamInfo> {
         out.push(PsStreamInfo {
             stream,
             caps,
-            video: stream == PsStream::Mpeg2,
+            video: matches!(stream, PsStream::Mpeg2 | PsStream::H264),
             elementary: *es,
         });
     }
@@ -1986,6 +2209,14 @@ fn unsupported_codec(demux: &PsDemuxer, es: &PsElementaryStream) -> Option<&'sta
             Some("pcm_dvd")
         }
         (PS_PRIVATE_1, Some(substream)) if DTS_SUBSTREAMS.contains(&substream) => Some("dts"),
+        (stream_id, None) if demux.kind_of_id(stream_id).is_none() => {
+            match demux.stream_type(stream_id)? {
+                STREAM_TYPE_H265 => Some("hevc"),
+                STREAM_TYPE_AAC_LATM => Some("aac_latm"),
+                STREAM_TYPE_MPEG4P2 => Some("mpeg4"),
+                _ => Some("unknown"),
+            }
+        }
         // a video stream id names no codec, so an AVS stream there reads as MPEG-2 by default
         (stream_id, _) if VIDEO_STREAM_IDS.contains(&stream_id) => demux
             .video_head(stream_id)
@@ -2394,7 +2625,7 @@ impl MultiOutputElement for PsDemuxN {
                         return Ok(());
                     }
                     let forward = self.seek.on_flush();
-                    self.demux = PsDemuxer::new();
+                    self.demux = self.demux.after_flush();
                     self.held_until_first_stamp = HeldUntilFirstStamp::default();
                     if !forward {
                         return Ok(());

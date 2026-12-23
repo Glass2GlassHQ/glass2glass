@@ -2245,8 +2245,8 @@ the MPEG-2 `01`-marker layout with its stuffing and the flat 8-byte MPEG-1 one,
 and reads the PES packets between them. A stream that ends without a single pack
 header was not a program stream, so `PsDemuxer::flush` fails it with
 `CapsMismatch`. `PsDemux` and `PsDemuxN` wrap it with a
-`PsStream` selection of `Mpeg2` video, `Mp2` audio, `Ac3`, `Lpcm` and
-`SubPicture`. Two things make it unlike `TsDemux`.
+`PsStream` selection of `Mpeg2` and `H264` video, `Mp2`, `Aac`, `Ac3` and `Lpcm`
+audio, and `SubPicture`. Two things make it unlike `TsDemux`.
 
 ### Stream discovery
 
@@ -2256,9 +2256,19 @@ that DVD carries AC-3, LPCM and subpictures on, by the substream id byte opening
 its payload. AC-3 uses 0x80..=0x87, LPCM uses 0xA0..=0xA7 and subpictures use
 0x20..=0x3F. Streams are discovered by observing packets, so the
 `playbin` and `decodebin` probe hooks report what the probe window has actually
-shown rather than reading a table, and geometry comes from the video's own
+shown rather than reading a table, and MPEG-2 geometry comes from the video's own
 sequence header, `00 00 01 B3`, which the demuxer parses to fix the video caps
 via `CapsChanged`.
+
+The codec behind a video or audio `stream_id` comes from the program stream map,
+start code 0xBC, where the file has one: H.264, MPEG-1/2 video, MPEG audio and
+ADTS AAC. A stream the map gives any other type is not forwarded, and `decodebin`
+names it. Without a map every video id is MPEG-2 and every audio id is MPEG audio,
+as in gst. ffmpeg writes no map, so gst and g2g both take H.264 in its program
+streams for MPEG-2. A map with a length past the end of its packet is ignored, its
+CRC is not checked, and it stays in force across a seek, since gst's `mpegpsmux`
+writes it once at the start. Units framed before a map changes their stream's codec
+are dropped.
 
 DVD LPCM takes its rate, channels and bit depth from the private substream
 header. The demuxer uses the first access unit pointer to place the PES
@@ -2278,10 +2288,11 @@ boundaries with no regard for picture boundaries, so one packet can hold the
 tail of a picture and the head of the next, and feeding those to a decoder
 verbatim desynchronizes it. The demuxer reframes the video on its own start
 codes, a unit running from one picture header, with any sequence or GOP header
-opening it, to the next. A PES timestamp names the first access unit commencing
+opening it, to the next. H.264 goes through the `AccessUnitFramer` that `h264parse`
+uses. A PES timestamp names the first access unit commencing
 in its packet and stamps exactly that unit. That is the job an elementary-stream
 parser does for the other codecs, kept here because it is program-stream
-specific and MPEG-TS needs none of it. Audio and AC-3 are self-syncing and are
+specific and MPEG-TS needs none of it. MPEG audio, AAC and AC-3 are self-syncing and are
 grouped per timestamped packet instead, matching what `TsDemux` emits.
 
 ### Timestamp synthesis
@@ -2307,7 +2318,7 @@ the pad opens on a synthesized `.idx` holding only the video's `size:` line and
 `VobSubDec`'s default palette renders the cues, see
 [text.md](text.md).
 
-Out of scope: DTS substreams, the program stream map and seeking.
+Out of scope: DTS substreams.
 
 ### mpegpsmux
 

@@ -287,6 +287,18 @@ pub(crate) fn backfill_leading_pts_90khz(
         .collect()
 }
 
+pub(crate) fn backfill_leading_pts_of_codec_90khz(
+    codec: VideoCodec,
+    leading: &[&[u8]],
+    first_stamped: &[u8],
+    first_stamp_90khz: u64,
+) -> Vec<Option<u64>> {
+    let mut synth = VideoPtsSynth::default();
+    backfill_leading_pts_90khz(leading, first_stamped, first_stamp_90khz, |au, pts| {
+        synth.stamp(codec, au, pts, &mut None)
+    })
+}
+
 fn resets_picture_order_count(codec: VideoCodec, au: &[u8]) -> bool {
     const H264_NAL_IDR: u8 = 5;
     const H265_NAL_IDR_N_LP: u8 = 20;

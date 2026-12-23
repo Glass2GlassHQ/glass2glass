@@ -114,6 +114,14 @@ impl AccessUnitFramer {
         }
     }
 
+    // for a container that cuts its packets at any byte
+    pub(crate) fn for_split_input(four_byte_start_codes: bool) -> Self {
+        Self {
+            input_splits_access_units: true,
+            ..Self::new(four_byte_start_codes)
+        }
+    }
+
     /// Append one input buffer and return every access unit whose end is now
     /// known, in stream order. `classify` gets the bytes after a start code
     /// prefix and returns `None` when it needs more of them than have arrived.

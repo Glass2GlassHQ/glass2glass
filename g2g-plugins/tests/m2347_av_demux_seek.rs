@@ -12,12 +12,14 @@ use g2g_plugins::registry::default_registry;
 // every fixture: ffmpeg -f lavfi -i testsrc=size=64x48:rate=25:duration=2
 //   -f lavfi -i sine=frequency=440:sample_rate=48000:duration=2 -ac 1, video with -g 10 (-keyint_min 10
 //   -sc_threshold 0 -bf 0 for libx264, -bf 0 for mpeg2video, -keyint_min 10 -auto-alt-ref 0 for libvpx)
-const FIXTURES: [(&str, &str); 7] = [
+// av_seek_h264_aac_gst.mpg is av_seek_h264_aac.mp4 through gst's mpegpsmux, which writes its stream map once
+const FIXTURES: [(&str, &str); 8] = [
     ("av_seek_h264_aac.ts", "tsdemux"),
     ("av_seek_h264_aac.mkv", "matroskademux"),
     ("av_seek_h264_aac.flv", "flvdemux"),
     ("av_seek_vp8_vorbis.ogg", "oggdemux"),
     ("av_seek_mpeg2_mp2.mpg", "mpegpsdemux"),
+    ("av_seek_h264_aac_gst.mpg", "mpegpsdemux"),
     ("av_seek_h264_mp3.avi", "avidemux"),
     ("av_seek_h264_aac.mp4", "qtdemux"),
 ];
