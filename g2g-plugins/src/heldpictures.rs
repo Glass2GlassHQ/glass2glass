@@ -44,6 +44,7 @@ impl HeldPictures {
     #[cfg(any(
         all(target_os = "linux", feature = "openh264"),
         all(target_os = "android", feature = "mediacodec"),
+        all(target_os = "macos", feature = "vtdecode"),
         all(target_os = "windows", feature = "d3d12-decode"),
         all(target_os = "linux", feature = "v4l2")
     ))]
@@ -88,6 +89,7 @@ impl HeldPictures {
 #[cfg(any(
     all(target_os = "linux", feature = "openh264"),
     all(target_os = "android", feature = "mediacodec"),
+    all(target_os = "macos", feature = "vtdecode"),
     all(target_os = "windows", feature = "d3d12-decode"),
     all(target_os = "linux", feature = "v4l2")
 ))]

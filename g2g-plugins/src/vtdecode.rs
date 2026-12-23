@@ -68,7 +68,8 @@ use g2g_core::{
 };
 
 use crate::annexb::{
-    h264_nal_type, h264_parameter_sets, h265_nal_type, h265_parameter_sets, to_avcc,
+    h264_nal_type, h264_parameter_sets, h265_nal_type, h265_parameter_sets, nal_units_any,
+    nal_units_start_coded_video_sequence, to_avcc,
 };
 
 use alloc::boxed::Box;
@@ -81,6 +82,7 @@ use crate::cvnv12::{
     pack_nv12_locked, CvBufferOwner, K_CV_PIXEL_FORMAT_420F, K_CV_PIXEL_FORMAT_420V,
 };
 use crate::decoderinputs::DecoderInputs;
+use crate::heldpictures::HeldPictures;
 use crate::inputstamp::InputStamp;
 
 /// One decoded frame the output callback captured: packed to tight NV12 bytes
@@ -203,6 +205,7 @@ pub struct VtDecode {
     emitted: u64,
     // decoded frames waiting for output, which VideoToolbox returns in decode order
     held: Vec<DecodedFrame>,
+    held_order: HeldPictures,
     // how many decoded frames may present before an earlier-decoded one, read from the SPS
     reorder_depth: usize,
 }
@@ -248,6 +251,7 @@ impl VtDecode {
             input_stamps: DecoderInputs::default(),
             emitted: 0,
             held: Vec::new(),
+            held_order: HeldPictures::default(),
             reorder_depth: 0,
         }
     }
@@ -458,11 +462,13 @@ impl AsyncElement for VtDecode {
                     let slice = frame
                         .domain
                         .require_system_slice(g2g_core::log::short_type_name::<Self>())?;
+                    if nal_units_start_coded_video_sequence(self.codec, nal_units_any(slice)) {
+                        self.emit_all_held(out).await?;
+                    }
                     self.feed(slice, frame.timing.pts_ns, InputStamp::of(&frame))?;
                     self.take_decoded();
                     while self.held.len() > self.reorder_depth {
-                        let earliest = self.pop_earliest();
-                        self.emit(&earliest, out).await?;
+                        self.emit_earliest(out).await?;
                     }
                 }
                 PipelinePacket::CapsChanged(c) => {
@@ -506,6 +512,7 @@ impl AsyncElement for VtDecode {
                         st.collector.error = None;
                     }
                     self.held.clear();
+                    self.held_order.clear();
                     self.last_caps = None;
                     self.input_stamps.flush(out).await?;
                 }
@@ -517,10 +524,7 @@ impl AsyncElement for VtDecode {
                         }
                     }
                     self.take_decoded();
-                    while !self.held.is_empty() {
-                        let earliest = self.pop_earliest();
-                        self.emit(&earliest, out).await?;
-                    }
+                    self.emit_all_held(out).await?;
                     self.input_stamps.send_all_segments(out).await?;
                 }
                 PipelinePacket::Segment(seg) => {
@@ -541,7 +545,10 @@ impl VtDecode {
         let Some(state) = self.state.as_mut() else {
             return;
         };
-        self.held.append(&mut state.collector.frames);
+        for decoded in state.collector.frames.drain(..) {
+            self.held_order.fed(decoded.pts_ns());
+            self.held.push(decoded);
+        }
         let undecodable = core::mem::take(&mut state.collector.undecodable);
         if undecodable > 0 {
             g2g_core::g2g_warn!(
@@ -551,11 +558,25 @@ impl VtDecode {
         }
     }
 
-    fn pop_earliest(&mut self) -> DecodedFrame {
-        let earliest = (0..self.held.len())
-            .min_by_key(|&i| self.held[i].pts_ns())
+    async fn emit_earliest(&mut self, out: &mut dyn OutputSink) -> Result<(), G2gError> {
+        let pts_ns = self
+            .held_order
+            .take_earliest()
             .expect("called with frames held");
-        self.held.remove(earliest)
+        let earliest = self
+            .held
+            .iter()
+            .position(|decoded| decoded.pts_ns() == pts_ns)
+            .expect("each held frame is counted");
+        let earliest = self.held.remove(earliest);
+        self.emit(&earliest, out).await
+    }
+
+    async fn emit_all_held(&mut self, out: &mut dyn OutputSink) -> Result<(), G2gError> {
+        while !self.held.is_empty() {
+            self.emit_earliest(out).await?;
+        }
+        Ok(())
     }
 
     async fn emit(&mut self, d: &DecodedFrame, out: &mut dyn OutputSink) -> Result<(), G2gError> {

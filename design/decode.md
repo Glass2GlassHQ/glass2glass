@@ -220,6 +220,10 @@ written with no composition offsets stamp a B-frame stream in decode order, and
 pictures taking their own PTS would leave with timestamps going backwards, which
 a sink drops as late. `openh264dec` and `mediacodecdec` stamp their pictures the same
 way, all through `HeldPictures`, which counts repeated PTS values.
+`vtdecode` gets pictures from VideoToolbox in decode order, each with its own PTS,
+and holds as many as the SPS says can be reordered. `HeldPictures` gives the order
+they leave in: a PTS below the last output starts another pass, and the pictures of
+the earlier pass leave first. At an IDR or BLA picture everything held leaves.
 
 Every decoder that holds pictures keeps its inputs in `DecoderInputs`
 (`decoderinputs.rs`), each with the segment it arrived under. A picture is clipped

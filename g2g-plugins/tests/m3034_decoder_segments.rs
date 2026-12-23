@@ -10,6 +10,7 @@
     all(target_os = "linux", feature = "nvdec"),
     all(target_os = "windows", feature = "mf-decode"),
     all(target_os = "windows", feature = "d3d12-decode"),
+    all(target_os = "macos", feature = "vtdecode"),
     all(
         any(target_os = "linux", target_os = "windows"),
         feature = "vulkan-video"
@@ -57,6 +58,7 @@ impl Stream {
         all(target_os = "linux", feature = "nvdec"),
         all(target_os = "windows", feature = "mf-decode"),
         all(target_os = "windows", feature = "d3d12-decode"),
+        all(target_os = "macos", feature = "vtdecode"),
         all(
             any(target_os = "linux", target_os = "windows"),
             feature = "vulkan-video"
@@ -318,6 +320,13 @@ async fn d3d12h264dec_pictures_keep_their_segment() {
 async fn mfdecode_pictures_keep_their_segment() {
     let stream = Stream::h264().await;
     assert_pictures_keep_their_segment(g2g_plugins::mfdecode::MfDecode::new, stream).await;
+}
+
+#[cfg(all(target_os = "macos", feature = "vtdecode"))]
+#[tokio::test]
+async fn vtdecode_pictures_keep_their_segment() {
+    let stream = Stream::h264().await;
+    assert_pictures_keep_their_segment(g2g_plugins::vtdecode::VtDecode::h264, stream).await;
 }
 
 #[cfg(any(

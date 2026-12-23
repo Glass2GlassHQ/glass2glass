@@ -85,7 +85,8 @@ jobs:
           --features vtdecode,vtencode,metal-sink,coreaudio,audiotoolbox-aac,aac-decode,avfoundation,screencapture
           --test m731_videotoolbox --test m733_vt_registry --test m735_vt_zerocopy
           --test m736_metal_sink --test m737_coreaudio --test m738_avf
-          --test m739_screencapture --test m2061_atenc -- --nocapture
+          --test m739_screencapture --test m2061_atenc --test m3034_decoder_segments
+          --test m3086_vtdecode_backward_jump -- --nocapture
       - name: test g2g-plugins (metal window)
         run: cargo test -p g2g-plugins --locked --features metal-sink --test m2065_metal_window
       - name: test g2g-plugins (ipcpipeline)

@@ -512,9 +512,6 @@ unless it says otherwise.
 - **Playlists:** in `uriplaylistbin`, items whose codecs differ, items with their
   audio in a separate source (HLS renditions, MPDs), `cache` / `cache-dir`, and
   `current-iteration` / `current-uri-index` while it plays.
-- **Segments:** `vtdecode` orders the pictures it holds by timestamp alone, so at
-  a segment that goes back in time the newer pictures leave first. Order them
-  the way `HeldPictures` does.
 - **Flow / bins:** encoder presets (a named quality / speed set an encoding profile's
   stream part selects, which needs a `preset` property on the encoders first),
   `switchbin`, `insertbin`, `msesrc`.
