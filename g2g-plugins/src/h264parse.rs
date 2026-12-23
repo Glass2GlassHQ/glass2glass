@@ -70,7 +70,10 @@ impl NalCodec for H264Codec {
     /// lead a picture (6, 7, 8, 14, 15, 18) open the next access unit
     /// (ISO/IEC 14496-10 7.4.1.2.3, the framing GStreamer's `h264parse` applies).
     fn unit_role(unit: &[u8]) -> Option<StartCodeRole> {
-        let nal_type = h264_nal_type(unit)?;
+        unit.first()?;
+        let Some(nal_type) = h264_nal_type(unit) else {
+            return Some(StartCodeRole::Continues);
+        };
         if (1..=5).contains(&nal_type) {
             let first_slice_of_picture = unit.get(1)? & 0x80 != 0;
             return Some(if first_slice_of_picture {

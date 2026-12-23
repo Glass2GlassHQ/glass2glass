@@ -90,7 +90,10 @@ impl NalCodec for H265Codec {
     /// lead a picture (VPS 32, SPS 33, PPS 34, prefix SEI 39) open the next
     /// access unit (ISO/IEC 23008-2 7.4.2.4.4).
     fn unit_role(unit: &[u8]) -> Option<StartCodeRole> {
-        let nal_type = h265_nal_type(unit)?;
+        unit.first()?;
+        let Some(nal_type) = h265_nal_type(unit) else {
+            return Some(StartCodeRole::Continues);
+        };
         if nal_type <= 31 {
             let first_slice_of_picture = unit.get(2)? & 0x80 != 0;
             return Some(if first_slice_of_picture {

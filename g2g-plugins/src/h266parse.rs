@@ -61,7 +61,10 @@ impl NalCodec for H266Codec {
     }
 
     fn unit_role(unit: &[u8]) -> Option<StartCodeRole> {
-        let nal_type = h266_nal_type(unit)?;
+        unit.get(NAL_HEADER_BYTES - 1)?;
+        let Some(nal_type) = h266_nal_type(unit) else {
+            return Some(StartCodeRole::Continues);
+        };
         if nal_type <= LAST_VCL_NUT {
             // H.266 7.4.8: a slice carrying the picture header is the only slice of its picture
             let picture_header_in_slice_header = unit.get(NAL_HEADER_BYTES)? & 0x80 != 0;

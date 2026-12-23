@@ -214,10 +214,18 @@ impl AccessUnitFramer {
         boundary: usize,
         classify: impl Fn(&[u8]) -> Option<StartCodeRole>,
     ) -> Vec<FramedAccessUnit> {
+        let mut access_units = self.split_complete(boundary, classify);
         if self.pending.len() > MAX_ACCESS_UNIT_BYTES {
-            return self.finish().into_iter().collect();
+            access_units.extend(self.finish());
         }
+        access_units
+    }
 
+    fn split_complete(
+        &mut self,
+        boundary: usize,
+        classify: impl Fn(&[u8]) -> Option<StartCodeRole>,
+    ) -> Vec<FramedAccessUnit> {
         self.scan(classify);
         self.drop_inputs_without_a_unit();
         if self
