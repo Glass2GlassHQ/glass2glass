@@ -107,6 +107,7 @@ pub mod audiofirfilter;
 // IIR) plus their common PCM boundary.
 pub mod audiofx;
 pub mod audioiirfilter;
+pub mod audiointerleave;
 pub mod audioinvert;
 pub mod audiokaraoke;
 pub mod audiomixer;

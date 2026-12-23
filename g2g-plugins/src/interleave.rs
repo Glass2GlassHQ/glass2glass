@@ -50,6 +50,73 @@ use crate::audioconvert::{
     DEFAULT_PCM_FORMAT, DEFAULT_PCM_RATE, PCM_SHAPE_PROPS,
 };
 
+// the shape of a fan-in whose mono input pad `i` is channel `i` of the output
+#[derive(Debug)]
+pub(crate) struct ChannelPerInput {
+    inputs: usize,
+    pub(crate) format: AudioFormat,
+    pub(crate) sample_rate: u32,
+}
+
+impl ChannelPerInput {
+    pub(crate) fn new(inputs: usize) -> Self {
+        assert!(
+            inputs > 0 && inputs <= u8::MAX as usize,
+            "an interleaver takes 1 to {} inputs, one per output channel",
+            u8::MAX
+        );
+        Self {
+            inputs,
+            format: DEFAULT_PCM_FORMAT,
+            sample_rate: DEFAULT_PCM_RATE,
+        }
+    }
+
+    fn caps(&self, channels: u8) -> Caps {
+        Caps::Audio {
+            format: self.format,
+            channels,
+            sample_rate: self.sample_rate,
+            channel_layout: g2g_core::ChannelLayout::UNSPECIFIED,
+        }
+    }
+
+    pub(crate) fn input_caps(&self) -> Caps {
+        self.caps(1)
+    }
+
+    pub(crate) fn output_caps(&self) -> Caps {
+        self.caps(self.inputs as u8)
+    }
+
+    pub(crate) fn accept_input(&self, caps: &Caps) -> Result<(), G2gError> {
+        caps.intersect(&self.input_caps()).map(|_| ())
+    }
+
+    pub(crate) fn bytes_per_sample(&self) -> Result<usize, G2gError> {
+        self.format.bytes_per_sample().ok_or(G2gError::CapsMismatch)
+    }
+
+    // copies `samples` of one channel into the interleaved `output`, from sample frame `at`
+    pub(crate) fn write_channel(
+        &self,
+        output: &mut [u8],
+        at: usize,
+        channel: usize,
+        samples: &[u8],
+    ) -> Result<(), G2gError> {
+        let per_sample = self.bytes_per_sample()?;
+        let stride = per_sample * self.inputs;
+        for (frame, sample) in output[at * stride..]
+            .chunks_exact_mut(stride)
+            .zip(samples.chunks_exact(per_sample))
+        {
+            frame[channel * per_sample..][..per_sample].copy_from_slice(sample);
+        }
+        Ok(())
+    }
+}
+
 /// # Example
 ///
 /// ```no_run
@@ -60,9 +127,7 @@ use crate::audioconvert::{
 /// ```
 #[derive(Debug)]
 pub struct Interleave {
-    inputs: usize,
-    format: AudioFormat,
-    sample_rate: u32,
+    shape: ChannelPerInput,
     /// Per pad: samples delivered and not yet emitted, as raw bytes.
     queued: Vec<Vec<u8>>,
     done: Vec<bool>,
@@ -76,15 +141,8 @@ impl Interleave {
     /// An interleaver with `inputs` mono input pads, producing `inputs` channels
     /// at the default shape. Panics if `inputs` is zero (a fan-in needs a pad).
     pub fn new(inputs: usize) -> Self {
-        assert!(
-            inputs > 0 && inputs <= u8::MAX as usize,
-            "Interleave takes 1 to {} inputs, one per output channel",
-            u8::MAX
-        );
         Self {
-            inputs,
-            format: DEFAULT_PCM_FORMAT,
-            sample_rate: DEFAULT_PCM_RATE,
+            shape: ChannelPerInput::new(inputs),
             queued: vec![Vec::new(); inputs],
             done: vec![false; inputs],
             base_pts: None,
@@ -94,45 +152,33 @@ impl Interleave {
     }
 
     pub fn with_format(mut self, format: AudioFormat) -> Self {
-        self.format = format;
+        self.shape.format = format;
         self
     }
 
     pub fn with_rate(mut self, sample_rate: u32) -> Self {
-        self.sample_rate = sample_rate;
+        self.shape.sample_rate = sample_rate;
         self
-    }
-
-    /// The caps one input pad carries: mono, in this element's declared format
-    /// and rate.
-    fn input_caps(&self) -> Caps {
-        Caps::Audio {
-            format: self.format,
-            channels: 1,
-            sample_rate: self.sample_rate,
-            channel_layout: g2g_core::ChannelLayout::UNSPECIFIED,
-        }
-    }
-
-    fn accept_input(&self, caps: &Caps) -> Result<(), G2gError> {
-        caps.intersect(&self.input_caps()).map(|_| ())
     }
 
     /// Samples the interleave can commit now: the prefix every still-open pad has
     /// delivered, or, once every pad is at `Eos`, everything left (the shorter
     /// pads drained with silence).
     fn ready_samples(&self) -> usize {
-        let Some(per_sample) = self.format.bytes_per_sample() else {
+        let Ok(per_sample) = self.shape.bytes_per_sample() else {
             return 0;
         };
         let queued_samples = |pad: usize| self.queued[pad].len() / per_sample;
-        match (0..self.inputs)
+        match (0..self.shape.inputs)
             .filter(|&pad| !self.done[pad])
             .map(queued_samples)
             .min()
         {
             Some(open_min) => open_min,
-            None => (0..self.inputs).map(queued_samples).max().unwrap_or(0),
+            None => (0..self.shape.inputs)
+                .map(queued_samples)
+                .max()
+                .unwrap_or(0),
         }
     }
 
@@ -141,29 +187,23 @@ impl Interleave {
         if samples == 0 {
             return Ok(());
         }
-        let per_sample = self
-            .format
-            .bytes_per_sample()
-            .ok_or(G2gError::CapsMismatch)?;
-        let stride = per_sample * self.inputs;
+        let per_sample = self.shape.bytes_per_sample()?;
+        let stride = per_sample * self.shape.inputs;
         // Silence pre-fill, so a pad that ran out (at Eos) needs no second pass.
-        let mut bytes = vec![silence_byte(self.format); samples * stride].into_boxed_slice();
-        for pad in 0..self.inputs {
+        let mut bytes = vec![silence_byte(self.shape.format); samples * stride].into_boxed_slice();
+        for pad in 0..self.shape.inputs {
             let taken = (self.queued[pad].len() / per_sample).min(samples);
-            for sample in 0..taken {
-                let src = sample * per_sample;
-                let dst = sample * stride + pad * per_sample;
-                bytes[dst..dst + per_sample]
-                    .copy_from_slice(&self.queued[pad][src..src + per_sample]);
-            }
-            self.queued[pad].drain(0..taken * per_sample);
+            let samples = self.queued[pad].drain(0..taken * per_sample);
+            self.shape
+                .write_channel(&mut bytes, 0, pad, samples.as_slice())?;
         }
 
         let base = self.base_pts.unwrap_or(0);
-        let pts_ns = base.saturating_add(samples_to_ns(self.emitted_samples, self.sample_rate));
+        let pts_ns =
+            base.saturating_add(samples_to_ns(self.emitted_samples, self.shape.sample_rate));
         let end_ns = base.saturating_add(samples_to_ns(
             self.emitted_samples + samples as u64,
-            self.sample_rate,
+            self.shape.sample_rate,
         ));
         self.emitted_samples += samples as u64;
         let frame = Frame::new(
@@ -195,18 +235,18 @@ impl MultiInputElement for Interleave {
     }
 
     fn input_count(&self) -> usize {
-        self.inputs
+        self.shape.inputs
     }
 
     fn intercept_caps(&self, _input: usize, upstream_caps: &Caps) -> Result<Caps, G2gError> {
-        upstream_caps.intersect(&self.input_caps())
+        upstream_caps.intersect(&self.shape.input_caps())
     }
 
     /// Every pad carries the same mono shape, so a source that would deliver a
     /// different format, rate, or channel count fails to negotiate rather than
     /// being silently converted.
     fn caps_constraint_as_input(&self, _input: usize) -> CapsConstraint<'_> {
-        CapsConstraint::Accepts(CapsSet::one(self.input_caps()))
+        CapsConstraint::Accepts(CapsSet::one(self.shape.input_caps()))
     }
 
     fn caps_constraint_for_output(&self) -> Result<CapsConstraint<'_>, G2gError> {
@@ -218,17 +258,12 @@ impl MultiInputElement for Interleave {
         _input: usize,
         absolute_caps: &Caps,
     ) -> Result<ConfigureOutcome, G2gError> {
-        self.accept_input(absolute_caps)?;
+        self.shape.accept_input(absolute_caps)?;
         Ok(ConfigureOutcome::Accepted)
     }
 
     fn output_caps(&self) -> Result<Caps, G2gError> {
-        Ok(Caps::Audio {
-            format: self.format,
-            channels: self.inputs as u8,
-            sample_rate: self.sample_rate,
-            channel_layout: g2g_core::ChannelLayout::UNSPECIFIED,
-        })
+        Ok(self.shape.output_caps())
     }
 
     fn metadata(&self) -> ElementMetadata {
@@ -252,10 +287,7 @@ impl MultiInputElement for Interleave {
                     let bytes = frame
                         .domain
                         .require_system_slice(g2g_core::log::short_type_name::<Self>())?;
-                    let per_sample = self
-                        .format
-                        .bytes_per_sample()
-                        .ok_or(G2gError::CapsMismatch)?;
+                    let per_sample = self.shape.bytes_per_sample()?;
                     if per_sample == 0 || bytes.len() % per_sample != 0 {
                         return Err(G2gError::CapsMismatch);
                     }
@@ -275,7 +307,7 @@ impl MultiInputElement for Interleave {
                 }
                 // A pad may only ever carry the declared mono shape; a mid-stream
                 // change to anything else would break the interleave.
-                PipelinePacket::CapsChanged(caps) => self.accept_input(&caps)?,
+                PipelinePacket::CapsChanged(caps) => self.shape.accept_input(&caps)?,
                 PipelinePacket::Segment(_) => {}
                 // future PipelinePacket variants: no-op.
                 _ => {}
@@ -292,11 +324,16 @@ impl MultiInputElement for Interleave {
     }
 
     fn set_property(&mut self, name: &str, value: PropValue) -> Result<(), PropError> {
-        set_pcm_shape_property(&mut self.format, &mut self.sample_rate, name, value)
+        set_pcm_shape_property(
+            &mut self.shape.format,
+            &mut self.shape.sample_rate,
+            name,
+            value,
+        )
     }
 
     fn get_property(&self, name: &str) -> Option<PropValue> {
-        get_pcm_shape_property(self.format, self.sample_rate, name)
+        get_pcm_shape_property(self.shape.format, self.shape.sample_rate, name)
     }
 }
 

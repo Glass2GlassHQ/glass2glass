@@ -468,7 +468,9 @@ unless it says otherwise.
 
 - **Audio encoders:** `vorbisenc`, `fdkaacenc` on Linux, `webpenc`, `lc3enc`.
 - **Audio decoders:** `lc3dec`.
-- **Audio filters:** `audiointerleave`, `audiolatency`.
+- **Audio filters:** `audiolatency`.
+- **`audiointerleave`:** send silence for a live input that stalls once `latency` has
+  passed, and take `channel-positions`.
 - **Internet radio:** `httpsrc` on a SHOUTcast 1 server, whose response opens on
   `ICY 200 OK` where `reqwest` takes only `HTTP/1.x`, and the caps of an `httpsrc`
   from the response's `Content-Type`.

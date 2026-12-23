@@ -223,16 +223,17 @@ pub(crate) const DEFAULT_PCM_RATE_TEXT: &str = "48000";
 
 /// The `format` / `rate` properties an element exposes when it declares its PCM
 /// shape rather than learning it from the pads ([`DEFAULT_PCM_FORMAT`]).
-pub(crate) static PCM_SHAPE_PROPS: &[PropertySpec] = &[
-    PropertySpec::new(
-        "format",
-        PropKind::Str,
-        "sample format on every pad: S16LE | F32LE | S24LE | S32LE | U8",
-    )
-    .with_default(DEFAULT_PCM_FORMAT_TEXT),
+pub(crate) static PCM_SHAPE_PROPS: &[PropertySpec] = &[PCM_FORMAT_PROPERTY, PCM_RATE_PROPERTY];
+
+pub(crate) const PCM_FORMAT_PROPERTY: PropertySpec = PropertySpec::new(
+    "format",
+    PropKind::Str,
+    "sample format on every pad: S16LE | F32LE | S24LE | S32LE | U8",
+)
+.with_default(DEFAULT_PCM_FORMAT_TEXT);
+pub(crate) const PCM_RATE_PROPERTY: PropertySpec =
     PropertySpec::new("rate", PropKind::Uint, "sample rate on every pad")
-        .with_default(DEFAULT_PCM_RATE_TEXT),
-];
+        .with_default(DEFAULT_PCM_RATE_TEXT);
 
 /// Apply one [`PCM_SHAPE_PROPS`] property to the shape an element declares.
 pub(crate) fn set_pcm_shape_property(

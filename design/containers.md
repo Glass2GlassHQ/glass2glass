@@ -2069,6 +2069,14 @@ places each input at its own speaker and leaves the rest silent. Counts past the
 layout table, above 8, fall back to the layout-agnostic round-robin fold so no
 channel is silently dropped.
 
+`interleave` and `audiointerleave` make input pad `i` channel `i` of the output, with the
+PCM shape set by `format` and `rate`, since a fan-in declares its output before its pads
+negotiate. `interleave` joins the pads by sample count. `audiointerleave` puts each
+buffer at its running time, from 0: a pad that starts late is silent until then, and a
+timestamp more than `alignment-threshold` (40 ms) off the sample count moves the pad once
+it has been off for `discont-wait` (1 s), as in gst. It sends `output-buffer-duration`
+(10 ms) at a time, once every open pad has delivered it (`m3066_audiointerleave`).
+
 ## ReplayGain analysis
 
 `rganalysis` measures as the ReplayGain 1.0 specification does: two filters, the

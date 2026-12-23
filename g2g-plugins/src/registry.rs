@@ -2088,6 +2088,12 @@ pub fn default_registry() -> Registry {
         })
         .with_input_kinds(&[StreamType::Audio]),
     );
+    reg.register_muxer(
+        MuxerFactory::new("audiointerleave", |inputs| {
+            Box::new(crate::audiointerleave::AudioInterleave::new(inputs))
+        })
+        .with_input_kinds(&[StreamType::Audio]),
+    );
     // MPEG-TS fan-in (M208), registered only as a muxer, so the parser builds it
     // at any link degree: `! mpegtsmux !` and `v.! m.  a.! m.  mpegtsmux name=m`,
     // the way gst's request sink pads do. Each input's PMT stream type is learned
