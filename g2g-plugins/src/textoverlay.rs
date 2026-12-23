@@ -67,7 +67,8 @@ use crate::paint::Canvas;
 #[cfg(any(feature = "truetype-overlay", feature = "text-shaping"))]
 use crate::paint::blend_px;
 use crate::subparse::{
-    cue_of_frame, parse_srt, parse_ssa, parse_ttml, parse_webvtt, Cue, TextAlign, OPEN_END,
+    cue_of_frame, parse_srt, parse_ssa, parse_ttml, parse_webvtt, Cue, CueSettings, TextAlign,
+    LINE_PADDING_WHOLE_FRAME, OPEN_END,
 };
 #[cfg(feature = "truetype-overlay")]
 use crate::subparse::{RubyRun, TextShadow, TextStroke, WritingMode};
@@ -219,6 +220,21 @@ fn underline_bar(px: f32) -> (i32, i32) {
     )
 }
 
+fn line_padding_px(settings: &CueSettings, frame_width: u32) -> i32 {
+    let fraction = f32::from(settings.line_padding) / f32::from(LINE_PADDING_WHOLE_FRAME);
+    (fraction * frame_width as f32 + 0.5) as i32
+}
+
+#[cfg(feature = "truetype-overlay")]
+fn pad_line_ends<Fill>(cells: &mut [(Fill, i32, i32)], padding: i32) {
+    if let Some((_, left, _)) = cells.first_mut() {
+        *left -= padding;
+    }
+    if let Some((_, _, right)) = cells.last_mut() {
+        *right += padding;
+    }
+}
+
 /// The integer offsets a glyph mask is painted at to dilate it into a
 /// `-webkit-text-stroke` outline: every pixel within `width_px` of the origin,
 /// measured round so the outline has no square corners.
@@ -245,6 +261,23 @@ const VERTICAL_CELL_FRACTION: f32 = 1.15;
 #[cfg(feature = "truetype-overlay")]
 const VERTICAL_COLUMN_FRACTION: f32 = 1.3;
 
+#[cfg(feature = "truetype-overlay")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct GlyphStroke {
+    pub width_px: u32,
+    pub color: [u8; 4],
+}
+
+#[cfg(feature = "truetype-overlay")]
+impl GlyphStroke {
+    fn around(font_px: f32) -> impl Fn(TextStroke) -> Self {
+        move |stroke| Self {
+            width_px: stroke.width.resolve(font_px),
+            color: stroke.color,
+        }
+    }
+}
+
 /// The paint one run of glyphs takes: the fill colour plus the shadow and the
 /// outline drawn under it.
 #[cfg(feature = "truetype-overlay")]
@@ -252,7 +285,7 @@ const VERTICAL_COLUMN_FRACTION: f32 = 1.3;
 pub(crate) struct GlyphPaint {
     pub color: [u8; 4],
     pub shadow: Option<TextShadow>,
-    pub stroke: Option<TextStroke>,
+    pub stroke: Option<GlyphStroke>,
 }
 
 /// Baseline-to-baseline advance of a shaped block, as a fraction of its text
@@ -439,7 +472,7 @@ pub(crate) struct PlacedGlyph {
     pub shadow: Option<TextShadow>,
     /// The `-webkit-text-stroke` in effect here, drawn as an outline under the
     /// glyph fills of the cue.
-    pub stroke: Option<TextStroke>,
+    pub stroke: Option<GlyphStroke>,
 }
 
 /// One cue laid out on the canvas: the backing box as `(x, y, width, height)`
@@ -967,8 +1000,9 @@ impl TextOverlay {
             }
             let block_h = lines.len() as i32 * line_h - line_gap;
             let max_chars = lines.iter().map(|l| l.chars().count()).max().unwrap_or(0) as i32;
-            let block_w = max_chars * cell_w;
             let s = &cue.settings;
+            let line_padding = line_padding_px(s, self.width);
+            let block_w = max_chars * cell_w + 2 * line_padding;
             // WebVTT `::cue` colours, falling back to the element defaults. The
             // text colour is looked up per character, so a `::cue(.class)` run
             // recolours only its own span.
@@ -1003,17 +1037,20 @@ impl TextOverlay {
 
             // Each line, aligned within the block per `align`, then glyphs.
             for ((row, line), base) in lines.iter().enumerate().zip(line_offsets(&cue.text)) {
-                let line_w = line.chars().count() as i32 * cell_w;
+                let line_w = line.chars().count() as i32 * cell_w + 2 * line_padding;
                 let x0 = match s.align {
                     TextAlign::Center => block_left + (block_w - line_w) / 2,
                     TextAlign::Start => block_left,
                     TextAlign::End => block_left + (block_w - line_w),
                 };
                 let y0 = block_top + row as i32 * line_h;
-                let mut gx = x0;
+                let mut gx = x0 + line_padding;
                 for (i, c) in line.char_indices() {
                     if let Some(color) = s.span_background_at(base + i) {
-                        self.fill_rect(buf, gx, y0, cell_w, line_h, color);
+                        let left = if i == 0 { x0 } else { gx };
+                        let is_last = i + c.len_utf8() == line.len();
+                        let right = gx + cell_w + if is_last { line_padding } else { 0 };
+                        self.fill_rect(buf, left, y0, right - left, line_h, color);
                     }
                     self.blit_glyph(buf, gx, y0, scale, glyph(c), fg_at(base + i));
                     gx += cell_w;
@@ -1156,7 +1193,7 @@ impl TextOverlay {
         y0: i32,
         size: (usize, usize),
         coverage: &[u8],
-        stroke: TextStroke,
+        stroke: GlyphStroke,
     ) {
         for (dx, dy) in stroke_offsets(stroke.width_px) {
             self.blit_coverage(buf, x0 + dx, y0 + dy, size, coverage, stroke.color);
@@ -1227,11 +1264,6 @@ impl TextOverlay {
             // text colour is per character so a `::cue(.class)` run recolours
             // only its own span.
             let fg_at = |off: usize| s.color_at(off).unwrap_or(self.text_color);
-            let paint_at = |off: usize| GlyphPaint {
-                color: fg_at(off),
-                shadow: s.shadow_at(off),
-                stroke: s.stroke_at(off),
-            };
             let bg = s.background.unwrap_or(self.bg_color);
             let bases = line_offsets(&cue.text);
             // A `::cue` `font-size` sizes the whole cue; a `::cue(.class)` one
@@ -1241,6 +1273,11 @@ impl TextOverlay {
             let px_at = |off: usize| {
                 s.span_font_size_at(off)
                     .map_or(cue_px, |size| size.resolve(cue_px))
+            };
+            let paint_at = |off: usize| GlyphPaint {
+                color: fg_at(off),
+                shadow: s.shadow_at(off),
+                stroke: s.stroke_at(off).map(GlyphStroke::around(px_at(off))),
             };
             let tallest_px = cue
                 .text
@@ -1255,17 +1292,21 @@ impl TextOverlay {
             // The bar is sized by the run's own text size, so an underlined
             // `font-size` span gets a proportional one.
             let underline_at = |off: usize| s.underline_at(off).then(|| (fg_at(off), px_at(off)));
+            let ruby_px = |run: &RubyRun| {
+                run.style
+                    .font_size
+                    .map_or(cue_px * RUBY_SIZE_FRACTION, |size| size.resolve(cue_px))
+            };
             // An annotation inherits its base run's paint where `::cue(rt)`
             // set none of its own.
             let ruby_paint = |run: &RubyRun| GlyphPaint {
                 color: run.style.color.unwrap_or_else(|| fg_at(run.style.start)),
                 shadow: run.style.shadow.or_else(|| s.shadow_at(run.style.start)),
-                stroke: run.style.stroke.or_else(|| s.stroke_at(run.style.start)),
-            };
-            let ruby_px = |run: &RubyRun| {
-                run.style
-                    .font_size
-                    .map_or(cue_px * RUBY_SIZE_FRACTION, |size| size.resolve(cue_px))
+                stroke: run
+                    .style
+                    .stroke
+                    .or_else(|| s.stroke_at(run.style.start))
+                    .map(GlyphStroke::around(ruby_px(run))),
             };
 
             let (block_left, block_top, block_w, block_h);
@@ -1367,6 +1408,7 @@ impl TextOverlay {
                     }
                 }
             } else {
+                let line_padding = line_padding_px(s, self.width);
                 let line_ws: Vec<f32> = lines
                     .iter()
                     .enumerate()
@@ -1378,7 +1420,8 @@ impl TextOverlay {
                                     .metrics(c, px_at(base + off))
                                     .advance_width
                             })
-                            .sum()
+                            .sum::<f32>()
+                            + (2 * line_padding) as f32
                     })
                     .collect();
                 block_w = line_ws.iter().copied().fold(0.0_f32, f32::max);
@@ -1406,7 +1449,7 @@ impl TextOverlay {
                     let baseline = block_top + lm.ascent + row as f32 * line_h;
                     let line_top = block_top + row as f32 * line_h;
                     let base = bases.get(row).copied().unwrap_or(0);
-                    let mut pen = x0;
+                    let mut pen = x0 + line_padding as f32;
                     let mut cells = Vec::new();
                     let mut underline_cells = Vec::new();
                     let mut ruby = RubyExtents::new(&s.ruby);
@@ -1444,6 +1487,7 @@ impl TextOverlay {
                         );
                     }
                     // A span's fill covers the line box behind its own glyphs.
+                    pad_line_ends(&mut cells, line_padding);
                     for (color, left, right) in merge_span_fills(cells) {
                         fills.push(((left, line_top as i32, right - left, line_h as i32), color));
                     }
@@ -1730,7 +1774,8 @@ impl TextOverlay {
             let bg = s.background.unwrap_or(self.bg_color);
             let bases = line_offsets(&cue.text);
 
-            let block_w = block.width;
+            let line_padding = line_padding_px(s, self.width);
+            let block_w = block.width + (2 * line_padding) as f32;
             let block_h = block.height;
             let anchor_x = s.position.map(|p| p as f32 / 100.0 * w).unwrap_or(w / 2.0);
             let block_left =
@@ -1749,8 +1794,8 @@ impl TextOverlay {
             for (row, line) in block.lines.iter().enumerate() {
                 let x0 = match s.align {
                     TextAlign::Center => block_left + (block_w - line.width) / 2.0,
-                    TextAlign::Start => block_left,
-                    TextAlign::End => block_left + (block_w - line.width),
+                    TextAlign::Start => block_left + line_padding as f32,
+                    TextAlign::End => block_left + (block_w - line.width) - line_padding as f32,
                 };
                 let base = bases.get(row).copied().unwrap_or(0);
                 let mut cells = Vec::new();
@@ -1777,11 +1822,12 @@ impl TextOverlay {
                         #[cfg(feature = "vello-text-overlay")]
                         font_size: g.font_size,
                         shadow: s.shadow_at(at),
-                        stroke: s.stroke_at(at),
+                        stroke: s.stroke_at(at).map(GlyphStroke::around(g.font_size)),
                     });
                 }
                 // A span's fill covers the line box behind its own glyphs.
                 let line_top = block_top as i32 + line.top as i32;
+                pad_line_ends(&mut cells, line_padding);
                 for (color, left, right) in merge_span_fills(cells) {
                     span_backgrounds
                         .push(((left, line_top, right - left, line.height as i32), color));
@@ -1835,7 +1881,11 @@ impl TextOverlay {
                             #[cfg(feature = "vello-text-overlay")]
                             font_size: g.font_size,
                             shadow: run.style.shadow.or_else(|| s.shadow_at(at)),
-                            stroke: run.style.stroke.or_else(|| s.stroke_at(at)),
+                            stroke: run
+                                .style
+                                .stroke
+                                .or_else(|| s.stroke_at(at))
+                                .map(GlyphStroke::around(annotation_px)),
                         });
                     }
                 }

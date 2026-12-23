@@ -499,8 +499,8 @@ unless it says otherwise.
 - **Bayer:** Bayer formats from `libcamerasrc`, and `v4l2src` Bayer capture
   when the driver row stride is under the width rounded up to four pixels.
 - **Subtitles / captions:** `assrender`, `textrender`, `dvbsubenc`.
-- **TTML:** ruby, `textOutline`, padding and `ebutts:linePadding`, `<set>`, `seq`
-  time containers and the IMSC image profile.
+- **TTML:** ruby, the blur radius of `textOutline`, times on a region and the IMSC image
+  profile.
 - **CEA-708 styling:** in `cea708overlay`, the raised, depressed and shadow edges, sizes,
   fonts and flashing of a pen, window borders, vertical and right-to-left print
   directions, and full justification.

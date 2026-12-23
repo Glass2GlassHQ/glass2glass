@@ -18,7 +18,7 @@ use g2g_core::{
 use crate::cea::{CaptionDecoder, CcSource, CcTriple, Cea608Channel, ShownRow};
 use crate::cea708style::{Pen, WindowFill};
 use crate::paint::Canvas;
-use crate::subparse::{span_style, Cue, CueFontSize, CueSettings, TextStroke};
+use crate::subparse::{span_style, Cue, CueFontSize, CueSettings, StrokeWidth, TextStroke};
 use crate::textoverlay::{TextOverlay, TEXTOVERLAY_PROPS};
 
 const AUTOMATIC: i64 = -1;
@@ -36,7 +36,7 @@ const ROW_HEIGHT_PER_FONT_SIZE: f64 = 1.25;
 const CAPTION_BACKGROUND: [u8; 4] = [0, 0, 0, 0xFF];
 const NO_BACKGROUND: [u8; 4] = [0; 4];
 const DEFAULT_SAFE_TITLE: f64 = 0.8;
-const OUTLINE_PER_FONT_SIZE: f64 = 1.0 / 16.0;
+const OUTLINE_WIDTH: StrokeWidth = StrokeWidth::FontPercent(6);
 
 const OWN_PROPS: [PropertySpec; 5] = [
     PropertySpec::new(
@@ -250,7 +250,7 @@ impl Cea708Overlay {
             italic: Some(pen.italic),
             underline: Some(pen.underline),
             stroke: pen.outline().map(|color| TextStroke {
-                width_px: ((font_size * OUTLINE_PER_FONT_SIZE) as u32).max(1),
+                width: OUTLINE_WIDTH,
                 color,
             }),
             ..CueSettings::default()

@@ -218,6 +218,26 @@ extent are taken as fractions of the frame. The size of the text a region with
 `displayAlign="after"` or `"center"` holds is estimated from its line count, since
 a cue is placed by its top edge.
 
+The children of an element with `timeContainer="seq"` follow each other: each one's
+times count from the end of the one before it (`Element::child_window`). An element
+without times ends with its last child, and one with text in it does not end by itself,
+so nothing follows it. Text directly inside a sequence has no duration and is not
+shown. The times match ttconv's, except that ttconv ends an untimed nested element too
+early.
+
+`<set>` changes the style of its parent, or of its region, while it is active. An
+element inherits the style of an animated ancestor as it is at the time shown
+(`AnimatedLook`), so its own attributes still win. At most 16 animations reach an
+element.
+
+`tts:padding` moves a region's text in from its edges. `ebutts:linePadding` is
+`CueSettings::line_padding`, which the renderers add at both ends of each line, inside
+its background. Both put the text where gst does. `tts:textOutline` becomes the
+`TextStroke` a WebVTT `-webkit-text-stroke` gives, with its width in percent of the font
+size, resolved when the text is drawn. Text in a region with an origin or extent starts
+at the left unless `tts:textAlign` says otherwise, and a paragraph without a region is
+centred.
+
 The input is untrusted: at most 64 elements are open at a time, a paragraph is split
 at most 64 times, a style refers only to styles defined before it, and a document
 type declaration is skipped, so the entities it declares are never expanded.

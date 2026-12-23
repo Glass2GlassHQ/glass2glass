@@ -3,20 +3,25 @@
 // SPDX-License-Identifier: MPL-2.0
 
 use alloc::collections::BTreeMap;
+use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::ops::Range;
 
 use crate::subparse::{
     decode_entities, frac_of_unit_ns, parse_css_color, parse_timestamp, positive_length,
-    round_to_u32, span_style, Cue, CueFontSize, CueSettings, SpanStyle, TextAlign, WritingMode,
-    BOLD_FONT_WEIGHT, MAX_CUE_FONT_PERCENT, MAX_CUE_FONT_PX, NORMAL_FONT_WEIGHT,
+    round_to_u32, span_style, Cue, CueFontSize, CueSettings, SpanStyle, StrokeWidth, TextAlign,
+    TextStroke, WritingMode, BOLD_FONT_WEIGHT, LINE_PADDING_WHOLE_FRAME, MAX_CUE_FONT_PERCENT,
+    MAX_CUE_FONT_PX, NORMAL_FONT_WEIGHT,
 };
 
 const MAX_OPEN_ELEMENTS: usize = 64;
 const MAX_STYLE_REFERENCES: usize = 16;
 // each one repeats the text that spans it
 const MAX_WINDOWS_PER_PARAGRAPH: usize = 64;
+const MAX_ANIMATION_STEPS: usize = 16;
+// the start of an element that follows one without an end
+const NEVER_NS: u64 = u64::MAX;
 
 const NANOSECONDS_PER_SECOND: u64 = 1_000_000_000;
 const DEFAULT_FRAME_RATE: u32 = 30;
@@ -25,6 +30,7 @@ const DEFAULT_CELL_ROWS: f32 = 15.0;
 // the renderer draws a cue that asks for no size at a twentieth of the frame height
 const DEFAULT_FONT_FRAME_FRACTION: f32 = 0.05;
 const LINE_HEIGHT_PER_FONT_SIZE: f32 = 1.25;
+const RENDERED_TEXT_COLOR: [u8; 4] = [0xFF; 4];
 
 #[derive(Debug, PartialEq)]
 enum Token<'a> {
@@ -133,16 +139,33 @@ fn attributes(tag: &str) -> impl Iterator<Item = (&str, &str)> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-enum FontSize {
+enum TextLength {
     OfFrameHeight(f32),
     Pixels(f32),
     OfParent(f32),
 }
 
+impl TextLength {
+    fn is_positive(&self) -> bool {
+        let (Self::OfFrameHeight(length) | Self::Pixels(length) | Self::OfParent(length)) = *self;
+        length > 0.0
+    }
+}
+
+// a colour of `None` is that of the text, and a width of zero draws nothing
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Outline {
+    color: Option<[u8; 4]>,
+    width: TextLength,
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 struct Style {
     color: Option<[u8; 4]>,
-    font_size: Option<FontSize>,
+    outline: Option<Outline>,
+    // a fraction of the frame width
+    line_padding: Option<f32>,
+    font_size: Option<TextLength>,
     font_family: Option<String>,
     font_weight: Option<u16>,
     italic: Option<bool>,
@@ -154,19 +177,21 @@ struct Style {
 impl Style {
     fn under(self, child: &Style) -> Style {
         let font_size = match (self.font_size, child.font_size) {
-            (Some(FontSize::OfFrameHeight(parent)), Some(FontSize::OfParent(scale))) => {
-                Some(FontSize::OfFrameHeight(parent * scale))
+            (Some(TextLength::OfFrameHeight(parent)), Some(TextLength::OfParent(scale))) => {
+                Some(TextLength::OfFrameHeight(parent * scale))
             }
-            (Some(FontSize::Pixels(parent)), Some(FontSize::OfParent(scale))) => {
-                Some(FontSize::Pixels(parent * scale))
+            (Some(TextLength::Pixels(parent)), Some(TextLength::OfParent(scale))) => {
+                Some(TextLength::Pixels(parent * scale))
             }
-            (Some(FontSize::OfParent(parent)), Some(FontSize::OfParent(scale))) => {
-                Some(FontSize::OfParent(parent * scale))
+            (Some(TextLength::OfParent(parent)), Some(TextLength::OfParent(scale))) => {
+                Some(TextLength::OfParent(parent * scale))
             }
             (parent, child) => child.or(parent),
         };
         Style {
             color: child.color.or(self.color),
+            outline: child.outline.or(self.outline),
+            line_padding: child.line_padding.or(self.line_padding),
             font_size,
             font_family: child.font_family.clone().or(self.font_family),
             font_weight: child.font_weight.or(self.font_weight),
@@ -184,8 +209,32 @@ struct Area {
     background: Option<[u8; 4]>,
     origin: Option<(f32, f32)>,
     extent: Option<(f32, f32)>,
+    padding: Option<Padding>,
     display_align: Option<DisplayAlign>,
     vertical: Option<WritingMode>,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum PaddingLength {
+    OfRegion(f32),
+    OfFrame(f32),
+}
+
+impl PaddingLength {
+    fn frame_fraction(self, region_size: f32) -> f32 {
+        match self {
+            Self::OfRegion(fraction) => fraction * region_size,
+            Self::OfFrame(fraction) => fraction,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Padding {
+    before: PaddingLength,
+    end: PaddingLength,
+    after: PaddingLength,
+    start: PaddingLength,
 }
 
 impl Area {
@@ -218,6 +267,7 @@ impl StyleSet {
         own.background = later.background.or(own.background);
         own.origin = later.origin.or(own.origin);
         own.extent = later.extent.or(own.extent);
+        own.padding = later.padding.or(own.padding);
         own.display_align = later.display_align.or(own.display_align);
         own.vertical = later.vertical.or(own.vertical);
     }
@@ -340,21 +390,65 @@ impl Parameters {
         Some((across.min(1.0), down.min(1.0)))
     }
 
+    // from one length for all four sides to one for each, in CSS order
+    fn padding(&self, value: &str) -> Option<Padding> {
+        let lengths: Vec<&str> = value.split_whitespace().collect();
+        let (before, end, after, start) = match lengths[..] {
+            [all] => (all, all, all, all),
+            [before, end] => (before, end, before, end),
+            [before, end, after] => (before, end, after, end),
+            [before, end, after, start] => (before, end, after, start),
+            _ => return None,
+        };
+        let length = |value: &str, down: bool| match value.strip_suffix('%') {
+            Some(percent) => Some(PaddingLength::OfRegion(positive_or_zero(percent)? / 100.0)),
+            None => Some(PaddingLength::OfFrame(self.frame_fraction(value, down)?)),
+        };
+        Some(Padding {
+            before: length(before, true)?,
+            end: length(end, false)?,
+            after: length(after, true)?,
+            start: length(start, false)?,
+        })
+    }
+
+    // a colour, a width and a blur radius, of which only the width is required
+    fn outline(&self, value: &str) -> Option<Outline> {
+        let mut parts = value.split_whitespace().peekable();
+        if value.trim() == "none" {
+            return Some(Outline {
+                color: None,
+                width: TextLength::Pixels(0.0),
+            });
+        }
+        let color = parts.peek().and_then(|part| color(part));
+        if color.is_some() {
+            parts.next();
+        }
+        Some(Outline {
+            color,
+            width: self.text_length(parts.next()?)?,
+        })
+    }
+
     // the last of two sizes is the vertical one
-    fn font_size(&self, value: &str) -> Option<FontSize> {
-        let value = value.split_whitespace().last()?;
+    fn font_size(&self, value: &str) -> Option<TextLength> {
+        self.text_length(value.split_whitespace().last()?)
+            .filter(TextLength::is_positive)
+    }
+
+    fn text_length(&self, value: &str) -> Option<TextLength> {
         for unit in ["%", "em"] {
             if let Some(scale) = value.strip_suffix(unit) {
                 let whole = if unit == "%" { 100.0 } else { 1.0 };
-                return Some(FontSize::OfParent(positive_length(scale)? / whole));
+                return Some(TextLength::OfParent(positive_or_zero(scale)? / whole));
             }
         }
         if let (Some(pixels), None) = (value.strip_suffix("px"), self.pixels) {
-            return Some(FontSize::Pixels(positive_length(pixels)?));
+            return Some(TextLength::Pixels(positive_or_zero(pixels)?));
         }
         self.frame_fraction(value, true)
-            .filter(|fraction| *fraction > 0.0)
-            .map(FontSize::OfFrameHeight)
+            .map(TextLength::OfFrameHeight)
     }
 }
 
@@ -401,24 +495,191 @@ struct Window {
     timed: bool,
 }
 
+impl Window {
+    fn covers(&self, time_ns: u64) -> bool {
+        !self.timed || (self.start_ns <= time_ns && self.end_ns.is_none_or(|end| end > time_ns))
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct Times {
+    begin: Option<u64>,
+    end: Option<u64>,
+    duration: Option<u64>,
+    unreadable: bool,
+}
+
+impl Times {
+    fn has_end(&self) -> bool {
+        self.end.is_some() || self.duration.is_some()
+    }
+}
+
+// how an element's text is drawn, before the region it is in
+#[derive(Debug, Clone, Default)]
+struct Look {
+    style: Style,
+    block_background: Option<[u8; 4]>,
+    span_background: Option<[u8; 4]>,
+}
+
+impl Look {
+    fn with_background(mut self, element: &str, background: Option<[u8; 4]>) -> Self {
+        let own = if element == "span" {
+            &mut self.span_background
+        } else {
+            &mut self.block_background
+        };
+        *own = background.or(*own);
+        self
+    }
+
+    fn of_child(self, element: &str, set: &StyleSet) -> Self {
+        Self {
+            style: self.style.under(&set.inherited),
+            ..self
+        }
+        .with_background(element, set.area.background)
+    }
+
+    fn animated(self, element: &str, set: &StyleSet) -> Self {
+        let mut own = StyleSet {
+            inherited: self.style,
+            area: Area::default(),
+        };
+        own.override_with(set);
+        Self {
+            style: own.inherited,
+            ..self
+        }
+        .with_background(element, set.area.background)
+    }
+}
+
+#[derive(Debug, Clone)]
+struct Animation<'a> {
+    window: Window,
+    element: &'a str,
+    set: StyleSet,
+}
+
+#[derive(Debug, Clone)]
+enum LookStep<'a> {
+    Animation(Animation<'a>),
+    Child { element: &'a str, set: StyleSet },
+}
+
+#[derive(Debug, Clone, Default)]
+struct AnimatedLook<'a> {
+    // without anything from the first animated element on
+    look: Look,
+    steps: Rc<Vec<LookStep<'a>>>,
+}
+
+impl<'a> AnimatedLook<'a> {
+    fn at(&self, time_ns: u64) -> Look {
+        self.steps
+            .iter()
+            .fold(self.look.clone(), |look, step| match step {
+                LookStep::Child { element, set } => look.of_child(element, set),
+                LookStep::Animation(animation) if animation.window.covers(time_ns) => {
+                    look.animated(animation.element, &animation.set)
+                }
+                LookStep::Animation(_) => look,
+            })
+    }
+
+    fn of_child(&self, element: &'a str, set: StyleSet) -> Self {
+        if self.steps.is_empty() {
+            return Self {
+                look: self.look.clone().of_child(element, &set),
+                steps: Rc::default(),
+            };
+        }
+        let mut child = self.clone();
+        child.push(LookStep::Child { element, set });
+        child
+    }
+
+    fn push(&mut self, step: LookStep<'a>) {
+        if self.steps.len() < MAX_ANIMATION_STEPS {
+            Rc::make_mut(&mut self.steps).push(step);
+        }
+    }
+
+    fn windows(&self) -> impl Iterator<Item = Window> + '_ {
+        self.steps.iter().filter_map(|step| match step {
+            LookStep::Animation(animation) => Some(animation.window),
+            LookStep::Child { .. } => None,
+        })
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 struct Element<'a> {
     name: &'a str,
     window: Window,
-    style: Style,
-    block_background: Option<[u8; 4]>,
-    span_background: Option<[u8; 4]>,
+    times: Times,
+    is_sequential: bool,
+    // when what it has so far ends, `None` for never
+    content_end_ns: Option<u64>,
+    look: AnimatedLook<'a>,
     region: Option<&'a str>,
     keeps_space: bool,
     unreadable_time: bool,
 }
 
+impl Element<'_> {
+    fn end_ns(&self) -> Option<u64> {
+        if self.times.has_end() {
+            self.window.end_ns
+        } else {
+            self.content_end_ns
+        }
+    }
+
+    // when a child with those times is active
+    fn child_window(&self, times: &Times) -> Window {
+        let origin_ns = if self.is_sequential {
+            self.content_end_ns.unwrap_or(NEVER_NS)
+        } else {
+            self.window.start_ns
+        };
+        let start_ns = origin_ns.saturating_add(times.begin.unwrap_or(0));
+        let end_ns = [
+            self.window.end_ns,
+            times.end.map(|end| origin_ns.saturating_add(end)),
+            times
+                .duration
+                .map(|duration| start_ns.saturating_add(duration)),
+        ]
+        .into_iter()
+        .flatten()
+        .min();
+        Window {
+            start_ns,
+            end_ns,
+            timed: self.window.timed
+                || times.begin.is_some()
+                || times.has_end()
+                || start_ns != self.window.start_ns,
+        }
+    }
+
+    fn take_child_end(&mut self, end_ns: Option<u64>) {
+        self.content_end_ns = if self.is_sequential {
+            end_ns
+        } else {
+            self.content_end_ns.zip(end_ns).map(|(a, b)| a.max(b))
+        };
+    }
+}
+
 #[derive(Debug)]
-struct Run {
+struct Run<'a> {
     text: String,
     window: Window,
-    style: Style,
-    background: Option<[u8; 4]>,
+    look: AnimatedLook<'a>,
     keeps_space: bool,
     breaks_line: bool,
 }
@@ -427,15 +688,33 @@ struct Run {
 struct Paragraph<'a> {
     element: Element<'a>,
     region: Option<&'a str>,
-    runs: Vec<Run>,
+    runs: Vec<Run<'a>>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct Region<'a> {
+    set: StyleSet,
+    animations: Vec<Animation<'a>>,
+}
+
+impl Region<'_> {
+    fn at(&self, time_ns: u64) -> StyleSet {
+        let mut set = self.set.clone();
+        for animation in &self.animations {
+            if animation.window.covers(time_ns) {
+                set.override_with(&animation.set);
+            }
+        }
+        set
+    }
 }
 
 #[derive(Debug, Default)]
 struct Walk<'a> {
     parameters: Parameters,
     styles: BTreeMap<&'a str, StyleSet>,
-    regions: BTreeMap<&'a str, StyleSet>,
-    open_region: Option<(&'a str, StyleSet)>,
+    regions: BTreeMap<&'a str, Region<'a>>,
+    open_region: Option<(&'a str, Region<'a>)>,
     open: Vec<Element<'a>>,
     too_deep: usize,
     paragraph: Option<Paragraph<'a>>,
@@ -490,6 +769,11 @@ impl<'a> Walk<'a> {
                 }
                 "color" => style.color = color(value),
                 "fontSize" => style.font_size = self.parameters.font_size(value),
+                "textOutline" => style.outline = self.parameters.outline(trimmed),
+                "linePadding" => {
+                    let cells = trimmed.strip_suffix('c').and_then(positive_or_zero);
+                    style.line_padding = cells.map(|cells| cells / self.parameters.cells.0);
+                }
                 "fontFamily" => style.font_family = font_family(value),
                 "fontWeight" => {
                     style.font_weight = match trimmed {
@@ -522,11 +806,14 @@ impl<'a> Walk<'a> {
                         _ => None,
                     }
                 }
-                "visibility" => style.hidden = Some(trimmed == "hidden"),
-                "display" if trimmed == "none" => style.hidden = Some(true),
+                "visibility" | "display" => {
+                    let hides = matches!(trimmed, "hidden" | "none");
+                    style.hidden = Some(hides || style.hidden == Some(true));
+                }
                 "backgroundColor" => own.background = color(value),
                 "origin" => own.origin = self.parameters.frame_point(value),
                 "extent" => own.extent = self.parameters.frame_point(value),
+                "padding" => own.padding = self.parameters.padding(value),
                 "displayAlign" => {
                     own.display_align = match trimmed {
                         "center" => Some(DisplayAlign::Center),
@@ -564,7 +851,7 @@ impl<'a> Walk<'a> {
             "style" => {
                 let set = self.style_set(tag);
                 if let Some((_, region)) = &mut self.open_region {
-                    region.override_with(&set);
+                    region.set.override_with(&set);
                 } else if let Some((_, id)) = attributes(tag).find(|(name, _)| *name == "id") {
                     self.styles.insert(id, set);
                 }
@@ -573,11 +860,16 @@ impl<'a> Walk<'a> {
                 let Some((_, id)) = attributes(tag).find(|(name, _)| *name == "id") else {
                     return;
                 };
-                self.open_region = Some((id, self.style_set(tag)));
+                let region = Region {
+                    set: self.style_set(tag),
+                    animations: Vec::new(),
+                };
+                self.open_region = Some((id, region));
                 if self_closing {
                     self.close_region();
                 }
             }
+            "set" => self.animate(tag),
             "br" => self.push_run(String::new(), true),
             "body" | "div" | "p" | "span" => {
                 if name == "p" {
@@ -589,51 +881,94 @@ impl<'a> Walk<'a> {
         }
     }
 
-    fn push_element(&mut self, name: &'a str, tag: &'a str, self_closing: bool) {
-        if self_closing {
+    fn times(&self, tag: &'a str) -> Times {
+        let mut times = Times::default();
+        for (name, value) in attributes(tag) {
+            let time = match name {
+                "begin" => &mut times.begin,
+                "end" => &mut times.end,
+                "dur" => &mut times.duration,
+                _ => continue,
+            };
+            *time = self.parameters.time_ns(value);
+            times.unreadable |= time.is_none();
+        }
+        times
+    }
+
+    fn animate(&mut self, tag: &'a str) {
+        let mut set = self.style_set(tag);
+        let times = self.times(tag);
+        if times.unreadable {
             return;
         }
+        if let Some((_, region)) = &mut self.open_region {
+            if region.animations.len() < MAX_ANIMATION_STEPS {
+                region.animations.push(Animation {
+                    window: Element::default().child_window(&times),
+                    element: "region",
+                    set,
+                });
+            }
+            return;
+        }
+        let Some((element, ancestors)) = self.open.split_last_mut() else {
+            return;
+        };
+        let mut window = element.child_window(&times);
+        if element.is_sequential && !times.has_end() {
+            window.end_ns = Some(window.start_ns);
+        }
+        element.take_child_end(times.has_end().then_some(window.end_ns).flatten());
+        // a relative size is one of the parent's size, not of the size it replaces
+        let around = ancestors
+            .last()
+            .map(|parent| parent.look.at(window.start_ns));
+        let around = around.unwrap_or_default().style;
+        set.inherited.font_size = set
+            .inherited
+            .font_size
+            .and_then(|_| around.under(&set.inherited).font_size);
+        let step = LookStep::Animation(Animation {
+            window,
+            element: element.name,
+            set,
+        });
+        element.look.push(step);
+        if let Some(paragraph) = self.paragraph.as_mut().filter(|_| element.name == "p") {
+            paragraph.element.look = element.look.clone();
+        }
+    }
+
+    fn push_element(&mut self, name: &'a str, tag: &'a str, self_closing: bool) {
         if self.open.len() == MAX_OPEN_ELEMENTS {
-            self.too_deep += 1;
+            self.too_deep += usize::from(!self_closing);
             return;
         }
         let parent = self.open.last().cloned().unwrap_or_default();
         let set = self.style_set(tag);
+        let times = self.times(tag);
+        let window = parent.child_window(&times);
         let mut element = Element {
             name,
-            style: parent.style.under(&set.inherited),
+            look: parent.look.of_child(name, set),
             region: None,
-            ..parent
+            window,
+            times,
+            is_sequential: false,
+            content_end_ns: Some(window.start_ns).filter(|start| *start != NEVER_NS),
+            unreadable_time: parent.unreadable_time || times.unreadable,
+            keeps_space: parent.keeps_space,
         };
-        let background = set.area.background;
-        if name == "span" {
-            element.span_background = background.or(element.span_background);
-        } else {
-            element.block_background = background.or(element.block_background);
-        }
-        let mut begin = None;
-        let mut end = None;
-        let mut duration = None;
         for (name, value) in attributes(tag) {
-            let time = match name {
-                "begin" => &mut begin,
-                "end" => &mut end,
-                "dur" => &mut duration,
-                "region" => {
-                    element.region = Some(value);
-                    continue;
-                }
-                "space" => {
-                    element.keeps_space = value == "preserve";
-                    continue;
-                }
-                _ => continue,
-            };
-            *time = self.parameters.time_ns(value);
-            element.unreadable_time |= time.is_none();
+            match name {
+                "region" => element.region = Some(value),
+                "space" => element.keeps_space = value == "preserve",
+                "timeContainer" => element.is_sequential = value.trim() == "seq",
+                _ => {}
+            }
         }
         element.region = element.region.or(parent.region);
-        element.window = nested_window(parent.window, begin, end, duration);
         if name == "p" {
             self.paragraph = Some(Paragraph {
                 region: element.region,
@@ -644,6 +979,9 @@ impl<'a> Walk<'a> {
             paragraph.region = paragraph.region.or(element.region);
         }
         self.open.push(element);
+        if self_closing {
+            self.close_innermost();
+        }
     }
 
     fn close(&mut self, name: &str) {
@@ -658,9 +996,27 @@ impl<'a> Walk<'a> {
         let Some(depth) = self.open.iter().rposition(|element| element.name == name) else {
             return;
         };
-        self.open.truncate(depth);
+        while self.open.len() > depth {
+            self.close_innermost();
+        }
         if name == "p" {
             self.finish_paragraph();
+        }
+    }
+
+    fn close_innermost(&mut self) {
+        let closed = self.open.pop();
+        let Some(closed) = closed else {
+            return;
+        };
+        if closed.name == "p" && self.applies.is_none() {
+            if let Some(paragraph) = &mut self.paragraph {
+                let window = &mut paragraph.element.window;
+                window.end_ns = window.end_ns.or(closed.content_end_ns);
+            }
+        }
+        if let Some(parent) = self.open.last_mut() {
+            parent.take_child_end(closed.end_ns());
         }
     }
 
@@ -675,17 +1031,18 @@ impl<'a> Walk<'a> {
     }
 
     fn push_run(&mut self, text: String, breaks_line: bool) {
-        let (Some(paragraph), Some(element)) = (&mut self.paragraph, self.open.last()) else {
+        let (Some(paragraph), Some(element)) = (&mut self.paragraph, self.open.last_mut()) else {
             return;
         };
-        if element.unreadable_time {
+        // TTML gives text and line breaks no duration in a sequence, and no end elsewhere
+        if element.unreadable_time || element.is_sequential {
             return;
         }
+        element.take_child_end(None);
         paragraph.runs.push(Run {
             text,
             window: element.window,
-            style: element.style.clone(),
-            background: element.span_background,
+            look: element.look.clone(),
             keeps_space: element.keeps_space,
             breaks_line,
         });
@@ -703,7 +1060,8 @@ impl<'a> Walk<'a> {
             .and_then(|id| self.regions.get(id))
             .cloned()
             .unwrap_or_default();
-        let windows = self.shown_windows(&paragraph);
+        let windows = self.shown_windows(&paragraph, &region);
+        let is_split = windows.len() > 1;
         for window in windows {
             let cue = self.cue_in(&paragraph, &region, window);
             // spans that only repeat their paragraph's times change nothing on screen
@@ -713,7 +1071,7 @@ impl<'a> Walk<'a> {
                         && last.start_ns >= paragraph.element.window.start_ns
                         && last.text == cue.text
                         && last.settings == cue.settings
-                        && paragraph.runs.len() > 1 =>
+                        && is_split =>
                 {
                     last.end_ns = cue.end_ns;
                 }
@@ -723,18 +1081,29 @@ impl<'a> Walk<'a> {
         }
     }
 
-    // the stretches of time over which the same runs of the paragraph are on screen
-    fn shown_windows(&self, paragraph: &Paragraph) -> Vec<Range<u64>> {
+    // the stretches of time over which the paragraph looks the same
+    fn shown_windows(&self, paragraph: &Paragraph, region: &Region) -> Vec<Range<u64>> {
         let whole = self.resolved(paragraph.element.window);
         let Some(whole) = whole.filter(|window| window.start < window.end) else {
             return Vec::new();
         };
         let mut edges: Vec<u64> = Vec::from([whole.start, whole.end]);
-        for run in &paragraph.runs {
+        let of_runs = paragraph
+            .runs
+            .iter()
+            .flat_map(|run| core::iter::once(run.window).chain(run.look.windows()));
+        let of_region = region.animations.iter().map(|animation| animation.window);
+        for window in paragraph
+            .element
+            .look
+            .windows()
+            .chain(of_region)
+            .chain(of_runs)
+        {
             if edges.len() > MAX_WINDOWS_PER_PARAGRAPH {
                 break;
             }
-            for edge in [Some(run.window.start_ns), run.window.end_ns] {
+            for edge in [Some(window.start_ns), window.end_ns] {
                 if let Some(edge) = edge.filter(|edge| whole.contains(edge)) {
                     if let Err(position) = edges.binary_search(&edge) {
                         edges.insert(position, edge);
@@ -756,8 +1125,10 @@ impl<'a> Walk<'a> {
         }
     }
 
-    fn cue_in(&self, paragraph: &Paragraph, region: &StyleSet, shown: Range<u64>) -> Cue {
-        let base = region.inherited.clone().under(&paragraph.element.style);
+    fn cue_in(&self, paragraph: &Paragraph, region: &Region, shown: Range<u64>) -> Cue {
+        let region = &region.at(shown.start);
+        let look = paragraph.element.look.at(shown.start);
+        let base = region.inherited.clone().under(&look.style);
         let mut settings = self.settings(&base);
         if base.text_align.is_none() && region.area.is_placed() {
             settings.align = TextAlign::Start;
@@ -766,11 +1137,16 @@ impl<'a> Walk<'a> {
         let mut spans = Vec::new();
         let mut keeps_space = false;
         for run in &paragraph.runs {
-            let style = region.inherited.clone().under(&run.style);
-            let is_shown = !run.window.timed
-                || (run.window.start_ns <= shown.start
-                    && run.window.end_ns.is_none_or(|end| end > shown.start));
-            if !is_shown || style.hidden == Some(true) {
+            if !run.window.covers(shown.start) {
+                continue;
+            }
+            let Look {
+                style,
+                span_background,
+                ..
+            } = run.look.at(shown.start);
+            let style = region.inherited.clone().under(&style);
+            if style.hidden == Some(true) {
                 continue;
             }
             if run.breaks_line {
@@ -793,9 +1169,9 @@ impl<'a> Walk<'a> {
             } else {
                 push_collapsed(&mut text, &run.text);
             }
-            if style != base || run.background.is_some() {
+            if style != base || span_background.is_some() {
                 let run_settings = CueSettings {
-                    background: run.background,
+                    background: span_background,
                     // a span's size is relative to the size of its cue
                     font_size: (style.font_size != base.font_size)
                         .then(|| self.font_size(&style, self.font_frame_fraction(&base)))
@@ -813,8 +1189,7 @@ impl<'a> Walk<'a> {
             span.end = span.end.min(text.len());
         }
         spans.retain(|span| span.start < span.end);
-        settings.background = paragraph
-            .element
+        settings.background = look
             .block_background
             .or(region.area.background)
             .or_else(|| {
@@ -838,6 +1213,13 @@ impl<'a> Walk<'a> {
 
     fn settings(&self, style: &Style) -> CueSettings {
         CueSettings {
+            stroke: style.outline.map(|outline| TextStroke {
+                width: self.stroke_width(outline.width, style),
+                color: outline.color.or(style.color).unwrap_or(RENDERED_TEXT_COLOR),
+            }),
+            line_padding: style.line_padding.map_or(0, |fraction| {
+                (fraction.min(1.0) * f32::from(LINE_PADDING_WHOLE_FRAME) + 0.5) as u16
+            }),
             color: style.color,
             font_size: self.font_size(style, DEFAULT_FONT_FRAME_FRACTION),
             font_family: style.font_family.clone(),
@@ -849,12 +1231,23 @@ impl<'a> Walk<'a> {
         }
     }
 
+    fn stroke_width(&self, width: TextLength, style: &Style) -> StrokeWidth {
+        let of_font = |fraction: f32| StrokeWidth::FontPercent(round_to_u32(fraction * 100.0));
+        match width {
+            TextLength::Pixels(pixels) => StrokeWidth::Pixels(round_to_u32(pixels)),
+            TextLength::OfParent(fraction) => of_font(fraction),
+            TextLength::OfFrameHeight(fraction) => {
+                of_font(fraction / self.font_frame_fraction(style))
+            }
+        }
+    }
+
     fn font_size(&self, style: &Style, whole_frame_fraction: f32) -> Option<CueFontSize> {
         Some(match style.font_size? {
-            FontSize::Pixels(pixels) => {
+            TextLength::Pixels(pixels) => {
                 CueFontSize::Pixels(round_to_u32(pixels).clamp(1, MAX_CUE_FONT_PX))
             }
-            FontSize::OfFrameHeight(_) | FontSize::OfParent(_) => {
+            TextLength::OfFrameHeight(_) | TextLength::OfParent(_) => {
                 let fraction = self.font_frame_fraction(style) / whole_frame_fraction;
                 let percent = round_to_u32(fraction * 100.0);
                 CueFontSize::Percent(percent.clamp(1, MAX_CUE_FONT_PERCENT))
@@ -864,32 +1257,10 @@ impl<'a> Walk<'a> {
 
     fn font_frame_fraction(&self, style: &Style) -> f32 {
         match style.font_size {
-            Some(FontSize::OfFrameHeight(fraction)) => fraction,
-            Some(FontSize::OfParent(scale)) => scale / self.parameters.cells.1,
-            Some(FontSize::Pixels(_)) | None => DEFAULT_FONT_FRAME_FRACTION,
+            Some(TextLength::OfFrameHeight(fraction)) => fraction,
+            Some(TextLength::OfParent(scale)) => scale / self.parameters.cells.1,
+            Some(TextLength::Pixels(_)) | None => DEFAULT_FONT_FRAME_FRACTION,
         }
-    }
-}
-
-fn nested_window(
-    parent: Window,
-    begin: Option<u64>,
-    end: Option<u64>,
-    duration: Option<u64>,
-) -> Window {
-    let start_ns = parent.start_ns.saturating_add(begin.unwrap_or(0));
-    let end_ns = [
-        parent.end_ns,
-        end.map(|end| parent.start_ns.saturating_add(end)),
-        duration.map(|duration| start_ns.saturating_add(duration)),
-    ]
-    .into_iter()
-    .flatten()
-    .min();
-    Window {
-        start_ns,
-        end_ns,
-        timed: parent.timed || begin.is_some() || end.is_some() || duration.is_some(),
     }
 }
 
@@ -902,6 +1273,17 @@ fn place(settings: &mut CueSettings, region: &StyleSet, text: &str, font_frame_f
     }
     let (x, y) = own.origin.unwrap_or_default();
     let (width, height) = own.extent.unwrap_or((1.0 - x, 1.0 - y));
+    let [before, end, after, start] = own.padding.map_or([0.0; 4], |padding| {
+        [
+            padding.before.frame_fraction(height),
+            padding.end.frame_fraction(width),
+            padding.after.frame_fraction(height),
+            padding.start.frame_fraction(width),
+        ]
+    });
+    let (x, y) = (x + start, y + before);
+    let width = (width - start - end).max(0.0);
+    let height = (height - before - after).max(0.0);
     let percent = |fraction: f32| (fraction.clamp(0.0, 1.0) * 100.0 + 0.001) as u8;
     let bottom = (y + height).min(1.0);
     let block_height =

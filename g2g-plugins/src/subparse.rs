@@ -113,14 +113,32 @@ pub struct TextShadow {
     pub color: [u8; 4],
 }
 
-/// A `-webkit-text-stroke` a `::cue` rule asked for: an outline painted under
-/// the glyph fill by dilating its coverage mask, so the text reads over a busy
-/// picture without a backing box.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StrokeWidth {
+    Pixels(u32),
+    FontPercent(u32),
+}
+
+impl StrokeWidth {
+    /// The width in pixels of an outline around text of that size.
+    pub fn resolve(self, font_px: f32) -> u32 {
+        match self {
+            Self::Pixels(px) => px,
+            Self::FontPercent(0) => 0,
+            Self::FontPercent(percent) => round_to_u32(font_px * percent as f32 / 100.0).max(1),
+        }
+        .min(MAX_TEXT_STROKE_PX)
+    }
+}
+
+/// An outline painted under the glyph fill by dilating its coverage mask, so the
+/// text reads over a busy picture without a backing box: a WebVTT
+/// `-webkit-text-stroke` or a TTML `tts:textOutline`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TextStroke {
-    /// Outline half-width in pixels: the mask is painted at every integer offset
-    /// this far from the glyph. A fractional value rounds at parse time.
-    pub width_px: u32,
+    /// Outline half-width: the mask is painted at every integer offset this far
+    /// from the glyph.
+    pub width: StrokeWidth,
     /// Outline RGBA; CSS defaults it to the text colour, we default it to black.
     pub color: [u8; 4],
 }
@@ -210,6 +228,9 @@ pub struct RubyRun {
     pub style: SpanStyle,
 }
 
+/// [`CueSettings::line_padding`] of the whole frame width.
+pub const LINE_PADDING_WHOLE_FRAME: u16 = 10_000;
+
 /// WebVTT cue placement settings, the subset the bitmap overlay honours. `None`
 /// fields mean "auto": auto `line` stacks the cue from the bottom, auto
 /// `position` centres it. SRT cues always carry the default (no positioning).
@@ -251,6 +272,9 @@ pub struct CueSettings {
     pub font_family: Option<String>,
     /// Outline from a whole-cue `-webkit-text-stroke:` rule, if any.
     pub stroke: Option<TextStroke>,
+    /// Space on both sides of each line inside its background, in
+    /// ten-thousandths of the frame width ([`LINE_PADDING_WHOLE_FRAME`]).
+    pub line_padding: u16,
     /// Per-span styling from `::cue(.class)` / `::cue(b)` rules and the `<b>` /
     /// `<i>` / `<u>` tags, each covering only the span it came from. Empty
     /// unless a span-scoped rule matched or the cue carries one of those tags.
@@ -699,7 +723,7 @@ fn parse_cue_styles(css: &str) -> Vec<CueStyleRule> {
                 "font-family" => font_family = parse_css_font_family(val.trim()),
                 "-webkit-text-stroke" | "text-stroke" => {
                     if let Some(stroke) = parse_text_stroke(val.trim()) {
-                        stroke_width = Some(stroke.width_px);
+                        stroke_width = Some(stroke.width);
                         stroke_color = Some(stroke.color);
                     }
                 }
@@ -723,8 +747,8 @@ fn parse_cue_styles(css: &str) -> Vec<CueStyleRule> {
             underline,
             stretch,
             font_family,
-            stroke: stroke_width.map(|width_px| TextStroke {
-                width_px,
+            stroke: stroke_width.map(|width| TextStroke {
+                width,
                 color: stroke_color.unwrap_or(BLACK_RGBA),
             }),
         });
@@ -1091,16 +1115,16 @@ fn parse_text_stroke(value: &str) -> Option<TextStroke> {
         color?;
     }
     Some(TextStroke {
-        width_px: width?,
+        width: width?,
         color: color.unwrap_or(BLACK_RGBA),
     })
 }
 
 /// Parse a `-webkit-text-stroke-width` value: a non-negative `px` length,
 /// clamped to [`MAX_TEXT_STROKE_PX`]. `None` for another unit or a negative.
-fn parse_stroke_width(value: &str) -> Option<u32> {
+fn parse_stroke_width(value: &str) -> Option<StrokeWidth> {
     let px = parse_px_length(value.trim())?;
-    (px >= 0.0).then(|| round_to_u32(px).min(MAX_TEXT_STROKE_PX))
+    (px >= 0.0).then(|| StrokeWidth::Pixels(round_to_u32(px).min(MAX_TEXT_STROKE_PX)))
 }
 
 /// Parse a `font-family` value to the first family of the list, quotes
@@ -2888,6 +2912,7 @@ mod tests {
                 stroke: None,
                 spans: Vec::new(),
                 ruby: Vec::new(),
+                line_padding: 0,
             }
         );
         // Bare `align:right` maps to End; position / line stay auto.
@@ -2910,6 +2935,7 @@ mod tests {
                 stroke: None,
                 spans: Vec::new(),
                 ruby: Vec::new(),
+                line_padding: 0,
             }
         );
     }
@@ -3320,7 +3346,7 @@ mod tests {
         assert_eq!(
             s.stroke,
             Some(TextStroke {
-                width_px: 2,
+                width: StrokeWidth::Pixels(2),
                 color: BLACK_RGBA,
             })
         );
@@ -3328,27 +3354,27 @@ mod tests {
         assert_eq!(
             s.stroke_at(1),
             Some(TextStroke {
-                width_px: 3,
+                width: StrokeWidth::Pixels(3),
                 color: [255, 0, 0, 255],
             })
         );
         assert_eq!(
             s.stroke_at(2),
             Some(TextStroke {
-                width_px: 1,
+                width: StrokeWidth::Pixels(1),
                 color: [0, 255, 0, 255],
             })
         );
         assert_eq!(
             s.stroke_at(3),
             Some(TextStroke {
-                width_px: 4,
+                width: StrokeWidth::Pixels(4),
                 color: [0, 0, 255, 255],
             })
         );
         assert_eq!(
-            s.stroke_at(4).map(|stroke| stroke.width_px),
-            Some(MAX_TEXT_STROKE_PX)
+            s.stroke_at(4).map(|stroke| stroke.width),
+            Some(StrokeWidth::Pixels(MAX_TEXT_STROKE_PX))
         );
         // An unsupported unit leaves the cue-wide stroke in place.
         assert_eq!(s.stroke_at(5), s.stroke);
@@ -3444,6 +3470,7 @@ mod tests {
                 stroke: None,
                 spans: Vec::new(),
                 ruby: Vec::new(),
+                line_padding: 0,
             }
         );
         assert_eq!(cues[1].settings.vertical, WritingMode::VerticalLr);
@@ -4161,6 +4188,7 @@ mod tests {
                 stroke: None,
                 spans: Vec::new(),
                 ruby: Vec::new(),
+                line_padding: 0,
             }
         );
     }
