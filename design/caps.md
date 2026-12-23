@@ -1312,7 +1312,9 @@ as before.
   `UriPlaylistSrc` with a pad per stream of the first item, each decoded once as a
   `uridecodebin` pad is. The source opens an item when its turn comes, through the
   same fan-out hooks as `uridecodebin`, and runs that item's byte source and
-  demuxer itself, so a list costs one open file however long it is. A lone audio
+  demuxer itself, or both sources of an item whose audio is separate, as in an MPD or
+  an HLS playlist with audio renditions (`m3092_playlist_separate_audio`). Only the
+  item being played is open, however long the list is. A lone audio
   file has its framing element (`wavparse`, `mpegaudioparse`) in place of the
   demuxer. Every item starts, on all its pads, at the running time where the
   longest pad of the item before it ended. A segment with an edit list or a

@@ -2,24 +2,25 @@
 //
 // SPDX-License-Identifier: MPL-2.0
 
+use core::cell::RefCell;
 use core::fmt;
 use core::future::Future;
 use core::pin::Pin;
-use core::task::{Context, Poll};
+use core::task::{ready, Context, Poll};
 
 use alloc::boxed::Box;
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use g2g_core::element::DynAsyncElement;
+use g2g_core::element::{BoxFuture, DynAsyncElement};
 use g2g_core::fanout::{
     DynMultiOutputSource, MultiOutputSink, MultiOutputSinkExt, MultiOutputSource,
 };
 use g2g_core::log::{short_type_name, LogName, LogSource};
 use g2g_core::runtime::{
-    apply_props, link, select2, DynMultiOutputElement, DynSourceLoop, Either, ParseError, Registry,
-    SenderSink, UriError, UriFanout, UriFanoutHead, UriFanoutPort,
+    apply_props, join_until_error, link, select2, DynMultiOutputElement, DynSourceLoop, Either,
+    ParseError, Registry, SenderSink, UriError, UriFanout, UriFanoutHead, UriFanoutPort,
 };
 use g2g_core::stream::StreamType;
 use g2g_core::{
@@ -84,30 +85,41 @@ enum ItemReader {
     Session(Box<dyn DynMultiOutputSource>),
 }
 
-struct PlaylistItem {
+struct ItemPart {
     reader: ItemReader,
+    ports: usize,
+}
+
+struct PlaylistItem {
+    // one for each source, as separate audio has
+    parts: Vec<ItemPart>,
+    // the ports of every part, in their order
     ports: Vec<UriFanoutPort>,
 }
 
 impl PlaylistItem {
     fn open(registry: &Registry, uri: &str) -> Result<Self, ParseError> {
         for hook in registry.uri_fanout_hooks() {
-            let Some(fanout) = hook(registry, uri)? else {
+            let Some(mut fanout) = hook(registry, uri)? else {
                 continue;
             };
-            if !fanout.other_sources.is_empty() {
-                return Err(ParseError::Uri(alloc::format!(
-                    "{uri}: a playlist item cannot have its audio in a separate source"
-                )));
+            let other_sources = core::mem::take(&mut fanout.other_sources);
+            let mut parts = Vec::new();
+            let mut ports = Vec::new();
+            for fanout in core::iter::once(fanout).chain(other_sources) {
+                let reader = match fanout.head {
+                    UriFanoutHead::Demux { source, demux, .. } => {
+                        ItemReader::Demuxed { source, demux }
+                    }
+                    UriFanoutHead::FanoutSource { source, .. } => ItemReader::Session(source),
+                };
+                parts.push(ItemPart {
+                    reader,
+                    ports: fanout.ports.len(),
+                });
+                ports.extend(fanout.ports);
             }
-            let reader = match fanout.head {
-                UriFanoutHead::Demux { source, demux, .. } => ItemReader::Demuxed { source, demux },
-                UriFanoutHead::FanoutSource { source, .. } => ItemReader::Session(source),
-            };
-            return Ok(Self {
-                reader,
-                ports: fanout.ports,
-            });
+            return Ok(Self { parts, ports });
         }
         Self::open_single_stream(registry, uri)
     }
@@ -139,10 +151,13 @@ impl PlaylistItem {
             return Err(ParseError::no_decode_chain(&caps));
         }
         Ok(Self {
-            reader: ItemReader::SingleStream {
-                source: built.source,
-                framer,
-            },
+            parts: Vec::from([ItemPart {
+                reader: ItemReader::SingleStream {
+                    source: built.source,
+                    framer,
+                },
+                ports: 1,
+            }]),
             ports: Vec::from([UriFanoutPort {
                 stream_type: StreamType::of(&caps),
                 caps,
@@ -151,8 +166,37 @@ impl PlaylistItem {
         })
     }
 
-    async fn play(self, out: &mut ItemSink<'_>) -> Result<(), G2gError> {
-        match self.reader {
+    async fn play(
+        self,
+        output: PlaylistOutput<'_>,
+        playlist_ports: &[Option<usize>],
+    ) -> Result<(), G2gError> {
+        let output = RefCell::new(output);
+        let mut playing: Vec<BoxFuture<'_, Result<(), G2gError>>> = Vec::new();
+        let mut first_port = 0;
+        for part in self.parts {
+            let end_port = first_port + part.ports;
+            let mut sink = ItemSink {
+                output: &output,
+                playlist_ports: playlist_ports[first_port..end_port].to_vec(),
+                placed: false,
+                push_begun: false,
+            };
+            let streams = &self.ports[first_port..end_port];
+            playing.push(Box::pin(async move {
+                sink.announce(streams).await?;
+                part.reader.play(&mut sink).await
+            }));
+            first_port = end_port;
+        }
+        join_until_error(playing).await?;
+        Ok(())
+    }
+}
+
+impl ItemReader {
+    async fn play(self, out: &mut ItemSink<'_, '_>) -> Result<(), G2gError> {
+        match self {
             ItemReader::Session(mut source) => {
                 source.run(out).await?;
             }
@@ -191,12 +235,12 @@ trait ByteConsumer {
     async fn take(&mut self, packet: PipelinePacket) -> Result<(), G2gError>;
 }
 
-struct DemuxedPorts<'a, 'o> {
+struct DemuxedPorts<'a, 's, 'o> {
     demux: Box<dyn DynMultiOutputElement>,
-    out: &'a mut ItemSink<'o>,
+    out: &'a mut ItemSink<'s, 'o>,
 }
 
-impl ByteConsumer for DemuxedPorts<'_, '_> {
+impl ByteConsumer for DemuxedPorts<'_, '_, '_> {
     fn configure(&mut self, caps: &Caps) -> Result<(), G2gError> {
         self.demux.configure_pipeline(caps).map(|_| ())
     }
@@ -206,12 +250,12 @@ impl ByteConsumer for DemuxedPorts<'_, '_> {
     }
 }
 
-struct FramedPort<'a, 'o> {
+struct FramedPort<'a, 's, 'o> {
     framer: Box<dyn DynAsyncElement>,
-    single_port: SinglePort<'a, 'o>,
+    single_port: SinglePort<'a, 's, 'o>,
 }
 
-impl ByteConsumer for FramedPort<'_, '_> {
+impl ByteConsumer for FramedPort<'_, '_, '_> {
     fn configure(&mut self, caps: &Caps) -> Result<(), G2gError> {
         self.framer.configure_pipeline(caps).map(|_| ())
     }
@@ -405,30 +449,42 @@ impl PlaylistTimeline {
     }
 }
 
-struct ItemSink<'o> {
+struct PlaylistOutput<'o> {
     out: &'o mut dyn MultiOutputSink,
     timeline: &'o mut PlaylistTimeline,
-    // the playlist port each port of the item continues, `None` for a stream the first item lacks
+}
+
+struct ItemSink<'s, 'o> {
+    // the parts of an item push to it in turn
+    output: &'s RefCell<PlaylistOutput<'o>>,
+    // the playlist port each port of the part continues, `None` for a stream the first item lacks
     playlist_ports: Vec<Option<usize>>,
     // the packet in the caller's slot is already on the playlist's timeline, so a re-poll leaves it alone
     placed: bool,
+    push_begun: bool,
 }
 
-impl ItemSink<'_> {
-    fn changes_codec(&self, item_port: usize, caps: &Caps) -> bool {
-        self.playlist_ports[item_port].is_some_and(|port| {
-            let playing = &self.timeline.ports[port].caps;
-            !same_stream(playing, caps)
-        })
+impl ItemSink<'_, '_> {
+    // a source without a demuxer sends no caps ahead of its first frame
+    async fn announce(&mut self, streams: &[UriFanoutPort]) -> Result<(), G2gError> {
+        for (index, stream) in streams.iter().enumerate() {
+            let changes_codec = self.playlist_ports[index].is_some_and(|port| {
+                let output = self.output.borrow();
+                !same_stream(&output.timeline.ports[port].caps, &stream.caps)
+            });
+            if changes_codec {
+                let caps = PipelinePacket::CapsChanged(stream.caps.clone());
+                self.push_to(index, caps).await?;
+            }
+        }
+        Ok(())
     }
 }
 
-impl MultiOutputSink for ItemSink<'_> {
-    fn begin_push_to(&mut self, port: usize) {
+impl MultiOutputSink for ItemSink<'_, '_> {
+    fn begin_push_to(&mut self, _port: usize) {
         self.placed = false;
-        if let Some(port) = self.playlist_ports[port] {
-            self.out.begin_push_to(port);
-        }
+        self.push_begun = false;
     }
 
     fn poll_push_to(
@@ -441,20 +497,27 @@ impl MultiOutputSink for ItemSink<'_> {
             packet.take();
             return Poll::Ready(Ok(PushOutcome::Accepted));
         };
+        let PlaylistOutput { out, timeline } = &mut *self.output.borrow_mut();
         if !self.placed {
             let taken = packet.take().expect("poll_push without a packet");
-            *packet = self.timeline.place(port, taken)?;
+            *packet = timeline.place(port, taken)?;
             if packet.is_none() {
                 return Poll::Ready(Ok(PushOutcome::Accepted));
             }
             self.placed = true;
         }
-        self.out.poll_push_to(cx, port, packet)
+        // `MultiOutputSink` tracks one push at a time, so a push starts once its port has room for it
+        if !self.push_begun {
+            ready!(out.poll_port_ready(cx, port))?;
+            out.begin_push_to(port);
+            self.push_begun = true;
+        }
+        out.poll_push_to(cx, port, packet)
     }
 
     fn poll_port_ready(&mut self, cx: &mut Context<'_>, port: usize) -> Poll<Result<(), G2gError>> {
         match self.playlist_ports[port] {
-            Some(port) => self.out.poll_port_ready(cx, port),
+            Some(port) => self.output.borrow_mut().out.poll_port_ready(cx, port),
             None => Poll::Ready(Ok(())),
         }
     }
@@ -464,11 +527,11 @@ impl MultiOutputSink for ItemSink<'_> {
     }
 }
 
-struct SinglePort<'a, 'o> {
-    out: &'a mut ItemSink<'o>,
+struct SinglePort<'a, 's, 'o> {
+    out: &'a mut ItemSink<'s, 'o>,
 }
 
-impl OutputSink for SinglePort<'_, '_> {
+impl OutputSink for SinglePort<'_, '_, '_> {
     fn begin_push(&mut self) {
         self.out.begin_push_to(0);
     }
@@ -585,22 +648,16 @@ impl MultiOutputSource for UriPlaylistSrc {
                     };
                     g2g_info!(self, "iteration {iteration}, item {index}: {uri}");
                     let frames_before = timeline.frames();
-                    let mut sink = ItemSink {
-                        playlist_ports: self.playlist_ports(uri, &item.ports)?,
+                    let playlist_ports = self.playlist_ports(uri, &item.ports)?;
+                    let output = PlaylistOutput {
                         out: &mut *out,
                         timeline: &mut timeline,
-                        placed: false,
                     };
-                    // a source without a demuxer sends no caps ahead of its first frame
-                    for (index, stream) in item.ports.iter().enumerate() {
-                        if sink.changes_codec(index, &stream.caps) {
-                            let caps = PipelinePacket::CapsChanged(stream.caps.clone());
-                            sink.push_to(index, caps).await?;
-                        }
-                    }
-                    item.play(&mut sink).await.inspect_err(|error| {
-                        g2g_error!(self, "{uri} failed: {error:?}");
-                    })?;
+                    item.play(output, &playlist_ports)
+                        .await
+                        .inspect_err(|error| {
+                            g2g_error!(self, "{uri} failed: {error:?}");
+                        })?;
                     // an endless playlist of files without a frame never yields to the executor
                     if timeline.frames() == frames_before {
                         g2g_error!(self, "{uri} has no frame to play");

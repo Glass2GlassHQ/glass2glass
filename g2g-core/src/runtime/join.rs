@@ -214,7 +214,8 @@ impl<'a, T: Unpin> Future for JoinAll<'a, T> {
 }
 
 #[cfg(feature = "std")]
-pub(crate) async fn join_until_error<T: Unpin, E>(
+// the outputs in the order of `futures`, or the first error, which drops the others
+pub async fn join_until_error<T: Unpin, E>(
     futures: Vec<BoxFuture<'_, Result<T, E>>>,
 ) -> Result<Vec<T>, E> {
     let mut outputs: Vec<Option<T>> = futures.iter().map(|_| None).collect();

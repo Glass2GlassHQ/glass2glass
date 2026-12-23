@@ -101,6 +101,8 @@ pub use instrument::{
     snapshot_all, EdgeCounters, EdgeCounts, ElementLatency, ElementProbe, Probe, StageVisit,
     VisitRecorder,
 };
+#[cfg(feature = "std")]
+pub use join::join_until_error;
 pub use join::{join_all, select2, Either, Join2, JoinAll, Select2};
 pub use runner::{LatencyProfile, LinkCapacity, RunStats, SourceLoop};
 #[cfg(feature = "std")]

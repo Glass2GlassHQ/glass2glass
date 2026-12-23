@@ -19,8 +19,7 @@ use crate::frame::PipelinePacket;
 use crate::g2g_warn;
 use crate::log::{short_type_name, Target};
 use crate::query::LatencyReport;
-use crate::runtime::join::join_until_error;
-use crate::runtime::DynSourceLoop;
+use crate::runtime::{join_until_error, DynSourceLoop};
 
 // one output for each source, so the sources of one presentation start and fail together
 pub(crate) struct JoinedSources {
