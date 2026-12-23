@@ -61,6 +61,7 @@ pub(crate) struct StreamInfo {
 
 /// A validated frame header at a sync candidate: the frame's per-channel
 /// sample count (its block size).
+#[derive(Debug)]
 pub(crate) struct FrameHeader {
     pub(crate) block_size: u32,
     // the coded frame number, or the first sample's number for variable block sizes
@@ -74,6 +75,16 @@ impl FrameHeader {
             self.number.saturating_add(u64::from(self.block_size))
         } else {
             self.number.saturating_add(1)
+        }
+    }
+
+    // a fixed-size stream can end on a shorter frame, so the lost frames are as long as this one
+    fn samples_lost_before(&self, next: &Self) -> u64 {
+        let lost = next.number.saturating_sub(self.next_number());
+        if self.variable_block_size {
+            lost
+        } else {
+            lost.saturating_mul(u64::from(self.block_size))
         }
     }
 }
@@ -98,6 +109,7 @@ pub struct FlacParse {
     header_scanned_to: usize,
     buf_offset: u64,
     clock: FrameClock,
+    last_frame: Option<FrameHeader>,
     // a seek re-reads the file from its start and drops the frames before the target
     seek: DemuxSeek<Frame>,
     sequence: u64,
@@ -132,6 +144,7 @@ impl FlacParse {
             headers_sent: 0,
             buf_offset: 0,
             clock: FrameClock::default(),
+            last_frame: None,
             seek: DemuxSeek::default(),
             sequence: 0,
             bus: None,
@@ -175,13 +188,20 @@ impl FlacParse {
         let (pts_ns, duration_ns) = match (self.info, parse_frame_header(&data)) {
             (Some(info), Some(h)) if info.sample_rate > 0 => {
                 let block_size = u64::from(h.block_size);
+                if let Some(last) = &self.last_frame {
+                    self.clock.skip_samples(last.samples_lost_before(&h));
+                }
+                self.last_frame = Some(h);
                 let pts = self
                     .clock
                     .frame_pts(start_offset, block_size, info.sample_rate);
                 (pts, ticks_to_ns(block_size, info.sample_rate))
             }
             // The header block (no frame header) rides at time zero.
-            _ => (0, 0),
+            _ => {
+                self.last_frame = None;
+                (0, 0)
+            }
         };
         let frame = Frame::from_system_bytes(
             data,
@@ -204,6 +224,11 @@ impl FlacParse {
             out,
         )
         .await
+    }
+
+    fn drop_junk(&mut self, len: usize) {
+        self.buf.drain(..len);
+        self.buf_offset += len as u64;
     }
 
     // the last frame ends at the end of the stream, not at a next sync
@@ -260,7 +285,7 @@ impl FlacParse {
                 if self.buf.len() < MAX_FRAME_HEADER_LEN {
                     return Ok(());
                 }
-                self.buf.drain(..next_sync_candidate(&self.buf));
+                self.drop_junk(next_sync_candidate(&self.buf));
                 continue;
             }
             match frame_end(&self.buf) {
@@ -269,11 +294,11 @@ impl FlacParse {
                     self.emit(frame, out).await?;
                 }
                 Some(FrameEnd::SuccessorLost(end)) => {
-                    self.buf.drain(..end);
+                    self.drop_junk(end);
                 }
                 None if self.buf.len() <= MAX_FRAME_LEN => return Ok(()),
                 None => {
-                    self.buf.drain(..next_sync_candidate(&self.buf));
+                    self.drop_junk(next_sync_candidate(&self.buf));
                 }
             }
         }
@@ -621,6 +646,7 @@ impl AsyncElement for FlacParse {
                     self.buf.clear();
                     self.header_scanned_to = 0;
                     self.clock.reset();
+                    self.last_frame = None;
                     if forward {
                         out.push(PipelinePacket::Flush).await?;
                     }

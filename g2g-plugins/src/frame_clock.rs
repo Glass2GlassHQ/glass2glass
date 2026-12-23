@@ -113,6 +113,11 @@ impl FrameClock {
         pts_ns
     }
 
+    // samples the stream numbers and that never arrived, a later upstream timestamp still replaces the count
+    pub(crate) fn skip_samples(&mut self, samples: u64) {
+        self.samples_since_base = self.samples_since_base.saturating_add(samples);
+    }
+
     fn counted_ns(&self) -> u64 {
         if self.samples_since_base == 0 {
             return self.base_ns;

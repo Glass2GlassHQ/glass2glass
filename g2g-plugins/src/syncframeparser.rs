@@ -21,6 +21,10 @@ pub(crate) trait AudioFrameHeader: SyncFrameHeader {
     fn sample_rate(&self) -> u32;
     // per channel, 0 for a frame that has metadata and no audio
     fn samples(&self) -> u64;
+    // the number of the frame's first sample, in a format that numbers them
+    fn first_sample(&self) -> Option<u64> {
+        None
+    }
 }
 
 // splits a byte stream of self-syncing audio frames into one frame per buffer, for the parser elements
@@ -32,6 +36,8 @@ pub(crate) struct SyncFrameParser<H> {
     frames: FrameLocator<H>,
     last_caps: Option<Caps>,
     clock: FrameClock,
+    // the sample number that follows the last frame
+    next_sample: Option<u64>,
     // a seek re-reads the file from its start and drops the frames before the target
     seek: DemuxSeek<Frame>,
     sequence: u64,
@@ -45,6 +51,7 @@ impl<H> Default for SyncFrameParser<H> {
             frames: FrameLocator::default(),
             last_caps: None,
             clock: FrameClock::default(),
+            next_sample: None,
             seek: DemuxSeek::default(),
             sequence: 0,
         }
@@ -89,6 +96,7 @@ impl<H: AudioFrameHeader> SyncFrameParser<H> {
                 self.buf.clear();
                 self.frames.reset();
                 self.clock.reset();
+                self.next_sample = None;
                 if forward {
                     out.push(PipelinePacket::Flush).await?;
                 }
@@ -158,6 +166,11 @@ impl<H: AudioFrameHeader> SyncFrameParser<H> {
             self.last_caps = Some(caps);
         }
         let (samples, sample_rate) = (header.samples(), header.sample_rate());
+        let first_sample = header.first_sample();
+        if let (Some(first), Some(expected)) = (first_sample, self.next_sample) {
+            self.clock.skip_samples(first.saturating_sub(expected));
+        }
+        self.next_sample = first_sample.map(|first| first.saturating_add(samples));
         let pts_ns = self.clock.frame_pts(start_offset, samples, sample_rate);
         let frame = Frame::from_system_bytes(
             data,

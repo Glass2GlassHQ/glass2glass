@@ -29,6 +29,9 @@ const MAX_BLOCK_LEN: usize = 1024 * 1024;
 const VERSIONS: core::ops::RangeInclusive<u16> = 0x402..=0x410;
 
 const VERSION_OFFSET: usize = 8;
+// the bits of the first sample's number above its 32-bit field
+const FIRST_SAMPLE_HIGH_OFFSET: usize = 10;
+const FIRST_SAMPLE_OFFSET: usize = 16;
 const SAMPLES_OFFSET: usize = 20;
 const FLAGS_OFFSET: usize = 24;
 const CHECKSUM_OFFSET: usize = 28;
@@ -49,6 +52,7 @@ const SAMPLE_RATES_HZ: [u32; 15] = [
 #[derive(Debug, Clone, Copy)]
 struct BlockHeader {
     len: usize,
+    first_sample: u64,
     samples: u32,
     flags: u32,
 }
@@ -67,6 +71,8 @@ impl BlockHeader {
         }
         Some(Self {
             len,
+            first_sample: u64::from(buf[FIRST_SAMPLE_HIGH_OFFSET]) << u32::BITS
+                | u64::from(read_u32(buf, FIRST_SAMPLE_OFFSET)?),
             samples: read_u32(buf, SAMPLES_OFFSET)?,
             flags: read_u32(buf, FLAGS_OFFSET)?,
         })
@@ -111,6 +117,7 @@ pub(crate) struct WavpackHeader {
     // one block, or for more than two channels a block for each channel or pair
     frame_len: usize,
     channels: u8,
+    first_sample: u64,
     samples: u32,
     // `None` when the block has no readable rate, or is not in the buffer whole yet
     sample_rate: Option<u32>,
@@ -131,6 +138,7 @@ impl SyncFrameHeader for WavpackHeader {
         let mut header = Self {
             frame_len: first.len,
             channels: first.channels(),
+            first_sample: first.first_sample,
             samples: first.samples,
             sample_rate,
             is_dsd: first.flags & FLAG_DSD != 0,
@@ -191,6 +199,10 @@ impl AudioFrameHeader for WavpackHeader {
 
     fn samples(&self) -> u64 {
         self.samples.into()
+    }
+
+    fn first_sample(&self) -> Option<u64> {
+        Some(self.first_sample)
     }
 }
 
