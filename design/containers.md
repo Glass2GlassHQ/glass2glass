@@ -2619,6 +2619,7 @@ unstamped (0 from a byte source) takes its pts from the declared frame rate and 
 place in display order, counted in order hints from the last closed loop keyframe,
 and `PacketDemuxer` gives it a rising dts. AV2 codes no frame rate, so without an
 upstream one the first unit opens at 0 and the rest stay unset, as in `h264parse`.
+A new `Segment` sends out the held units first and starts the clock at 0 again.
 
 Twelve `svtav2enc` streams decode through `filesrc ! av2parse ! dav2ddec` to the
 pictures `avmdec` gives.

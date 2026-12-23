@@ -13,10 +13,10 @@ use g2g_core::frame::Frame;
 use g2g_core::{
     AsyncElement, BitstreamAlignment, Caps, CapsConstraint, CapsSet, Colorimetry, ConfigureOutcome,
     Dim, ElementMetadata, FrameTiming, G2gError, OutputSink, PadTemplate, PadTemplates,
-    PipelinePacket, PixelAspect, Rate, VideoCodec,
+    PipelinePacket, PixelAspect, Rate, Segment, VideoCodec,
 };
 
-use crate::access_unit::CapsRefinement;
+use crate::access_unit::{lowers_start, CapsRefinement};
 use crate::av2obu::{
     content_colorimetry, obu_at, obus, DisplayOrderClock, PacketDemuxer, SequenceHeader,
     CONTENT_INTERPRETATION, SEQUENCE_HEADER, TEMPORAL_DELIMITER,
@@ -115,6 +115,7 @@ pub struct Av2Parse {
     packets: PacketDemuxer,
     first_unit_stamped: bool,
     emitted: u64,
+    last_segment: Option<Segment>,
 }
 
 impl Av2Parse {
@@ -222,6 +223,19 @@ impl Av2Parse {
         Ok(())
     }
 
+    async fn emit_last(
+        &mut self,
+        held: Vec<TimedTemporalUnit>,
+        out: &mut dyn OutputSink,
+    ) -> Result<(), G2gError> {
+        let mut timed = Vec::new();
+        for (unit, timing) in held {
+            timed.extend(self.time_unit(unit, timing));
+        }
+        timed.extend(self.drain_held(FrameTiming::default()));
+        self.emit(timed, out).await
+    }
+
     async fn reframe(
         &mut self,
         bytes: &[u8],
@@ -318,15 +332,27 @@ impl AsyncElement for Av2Parse {
                     self.clock = None;
                     self.packets.clear();
                     self.first_unit_stamped = false;
+                    self.last_segment = None;
                     out.push(PipelinePacket::Flush).await?;
                 }
-                PipelinePacket::Eos => {
-                    let mut timed = Vec::new();
-                    for (unit, timing) in self.framer.finish()? {
-                        timed.extend(self.time_unit(unit, timing));
+                PipelinePacket::Segment(segment) => {
+                    let continued = self
+                        .last_segment
+                        .is_some_and(|last| lowers_start(&last, &segment));
+                    if !continued {
+                        // the held units are timed by the segment before this one
+                        let held = self.framer.finish().unwrap_or_default();
+                        self.emit_last(held, out).await?;
+                        self.framer = TemporalUnitFramer::default();
+                        self.clock = None;
+                        self.first_unit_stamped = false;
                     }
-                    timed.extend(self.drain_held(FrameTiming::default()));
-                    self.emit(timed, out).await?;
+                    self.last_segment = Some(segment);
+                    out.push(PipelinePacket::Segment(segment)).await?;
+                }
+                PipelinePacket::Eos => {
+                    let held = self.framer.finish()?;
+                    self.emit_last(held, out).await?;
                 }
                 other => {
                     out.push(other).await?;

@@ -474,6 +474,7 @@ pub(crate) struct CapsRefinement {
 
 impl CapsRefinement {
     pub(crate) fn observe_upstream(&mut self, caps: &Caps) {
+        self.forget();
         (
             self.upstream_framerate_q16,
             self.upstream_pixel_aspect,

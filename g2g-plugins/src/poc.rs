@@ -35,11 +35,6 @@ pub(crate) const MAX_LOG2_MINUS4: u32 = 12;
 /// which sizes the offset list a POC-type-1 stream codes in its SPS.
 const MAX_POC_CYCLE_LENGTH: u32 = 255;
 
-/// How many parameter sets [`AccessUnitPoc`] keeps per stream. Streams carry one
-/// or two picture parameter sets; past this a new id replaces the oldest entry
-/// rather than growing the table on a stream that churns ids.
-const MAX_TRACKED_PPS: usize = 8;
-
 /// The parameter-set fields picture order count derives from, recovered by the
 /// H.264 and H.265 SPS parses (see [`SpsGeometry`](crate::nalparse::SpsGeometry)).
 ///
@@ -1230,17 +1225,13 @@ pub(crate) fn remember_h265_pps(sets: &mut Vec<H265PpsPoc>, pps_nal: &[u8]) {
     }
 }
 
-/// Store a parameter set under its id, replacing the entry with that id. Past
-/// [`MAX_TRACKED_PPS`] the oldest entry is dropped, so a stream that churns ids
-/// cannot grow the table.
+/// Store a parameter set under its id, replacing the entry with that id, so the
+/// table never exceeds the 256 values of an id.
 fn remember<T: Copy>(sets: &mut Vec<T>, set: T, key: impl Fn(&T) -> u8) {
     let id = key(&set);
     if let Some(slot) = sets.iter_mut().find(|s| key(s) == id) {
         *slot = set;
         return;
-    }
-    if sets.len() >= MAX_TRACKED_PPS {
-        sets.remove(0);
     }
     sets.push(set);
 }
