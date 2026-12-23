@@ -30,10 +30,10 @@ mod launch;
 #[path = "common/separate_audio.rs"]
 mod separate_audio;
 
+use std::cell::RefCell;
 use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
-use std::sync::Mutex;
 use std::time::Duration;
 
 use cenc_fixture::Track;
@@ -48,15 +48,17 @@ use launch::registry;
 use separate_audio::{package, source_tracks};
 
 const SECONDS: u64 = 12;
-// puts the first segment played most of a second further back than the target
-const PRESENTATION_AGE_SECS: f64 = 6.45;
+// puts the first segment played 0.2 s further back than the target, up to 1 s when the source starts late
+const PRESENTATION_AGE_SECS: f64 = 6.2;
 const PLAYED: Duration = Duration::from_secs(4);
 const SERVICE_DESCRIPTION: &str = r#"<ServiceDescription id="0"><Latency target="4000"/><PlaybackRate min="0.8" max="1.25"/></ServiceDescription>"#;
 const SEGMENT_SINK: &str = "segmentrecorder";
 const LINK_CAPACITY: usize = 4;
 
-// the segment of each frame a sink received, with the kind of its stream
-static RECEIVED: Mutex<Vec<(StreamType, Segment)>> = Mutex::new(Vec::new());
+thread_local! {
+    // `cargo test` runs each test on a thread of its own, and `run_graph` keeps the sinks on it
+    static RECEIVED: RefCell<Vec<(StreamType, Segment)>> = const { RefCell::new(Vec::new()) };
+}
 
 struct SegmentRecorder {
     kind: StreamType,
@@ -90,7 +92,7 @@ impl AsyncElement for SegmentRecorder {
         match packet {
             PipelinePacket::Segment(segment) => self.segment = segment,
             PipelinePacket::DataFrame(_) => {
-                RECEIVED.lock().unwrap().push((self.kind, self.segment));
+                RECEIVED.with_borrow_mut(|received| received.push((self.kind, self.segment)));
             }
             _ => {}
         }
@@ -123,19 +125,23 @@ fn repeated(track: &Track) -> Track {
 
 async fn serve_live(dir: &Path, tracks: &[Track], service_description: &str) -> String {
     package(dir, ByteStreamEncoding::IsoBmff, tracks, &["eng"]).await;
-    let availability_start = xs_datetime(now_unix() - PRESENTATION_AGE_SECS);
     let mpd = std::fs::read_to_string(dir.join("dash.mpd")).unwrap();
+    let started_at = "{started_at}";
     let live = mpd
         .replacen(
             r#"type="static""#,
-            &format!(r#"type="dynamic" availabilityStartTime="{availability_start}" suggestedPresentationDelay="PT4S" minimumUpdatePeriod="PT60S""#),
+            &format!(r#"type="dynamic" availabilityStartTime="{started_at}" suggestedPresentationDelay="PT4S" minimumUpdatePeriod="PT60S""#),
             1,
         )
         .replacen("<Period", &format!("{service_description}<Period"), 1);
-    assert_ne!(live, mpd);
+    assert!(live.contains(started_at) && live.contains(service_description));
     let dir = dir.to_path_buf();
     let origin = http_routes::serve(move |path| match path {
-        "/dash.mpd" => Some(live.clone().into_bytes()),
+        // `dashsrc` picks its first segment by this start time, so a slow test start does not change it
+        "/dash.mpd" => {
+            let availability_start = xs_datetime(now_unix() - PRESENTATION_AGE_SECS);
+            Some(live.replace(started_at, &availability_start).into_bytes())
+        }
         path => std::fs::read(dir.join(path.trim_start_matches('/'))).ok(),
     });
     format!("{origin}/dash.mpd")
@@ -156,14 +162,13 @@ async fn play(line: &str) -> Rates {
             segment: Segment::new(),
         })
     }));
-    RECEIVED.lock().unwrap().clear();
     let line = line.replace("{sink}", SEGMENT_SINK);
     let graph = parse_launch(&registry, &line).unwrap_or_else(|error| panic!("{line}: {error}"));
     let run = run_graph(graph, &MonotonicClock, LINK_CAPACITY);
     if let Ok(ended) = tokio::time::timeout(PLAYED, run).await {
         panic!("{line}: {ended:?}");
     }
-    let received = RECEIVED.lock().unwrap();
+    let received = RECEIVED.take();
     let segments = |kind| received.iter().filter(move |frame| frame.0 == kind);
     let audio = segments(StreamType::Audio);
     assert!(audio.clone().all(|(_, segment)| segment.rate == 1.0));
@@ -183,44 +188,56 @@ fn stays_at_one(rates: &[f64]) -> bool {
     !rates.is_empty() && rates.iter().all(|&rate| rate == 1.0)
 }
 
-#[tokio::test]
-async fn the_bins_play_a_late_live_mpd_faster_and_stretch_its_sound() {
+// plays a live MPD of the sound and the pictures, whose URI replaces {uri} in `line`
+async fn play_live(name: &str, service_description: &str, line: &str) -> Rates {
     let tracks = source_tracks().await.map(|track| repeated(&track));
-    let dir = work_dir("m3090", "audio-and-video");
-    let sound_dir = work_dir("m3090", "audio");
-    let live = |description| serve_live(&dir, &tracks, description);
+    play_tracks(name, &tracks, service_description, line).await
+}
 
-    let sinks = "video-sink={sink} audio-sink={sink}";
-    let uri = live(SERVICE_DESCRIPTION).await;
-    let played = play(&format!("playbin uri={uri} {sinks}")).await;
+async fn play_tracks(name: &str, tracks: &[Track], service_description: &str, line: &str) -> Rates {
+    let dir = work_dir("m3090", name);
+    let uri = serve_live(&dir, tracks, service_description).await;
+    let played = play(&line.replace("{uri}", &uri)).await;
+    let _ = std::fs::remove_dir_all(&dir);
+    played
+}
+
+const PLAYBIN: &str = "playbin uri={uri} video-sink={sink} audio-sink={sink}";
+
+#[tokio::test]
+async fn playbin_plays_a_late_live_mpd_faster_and_stretches_its_sound() {
+    let played = play_live("playbin", SERVICE_DESCRIPTION, PLAYBIN).await;
     assert!(catches_up(&played.video), "{:?}", played.video);
     assert!(catches_up(&played.audio), "{:?}", played.audio);
+}
 
-    let uri = live("").await;
-    let played = play(&format!("playbin uri={uri} {sinks}")).await;
+#[tokio::test]
+async fn playbin_keeps_the_rate_without_a_target_latency() {
+    let played = play_live("playbin-no-target", "", PLAYBIN).await;
     assert!(stays_at_one(&played.video) && stays_at_one(&played.audio));
+}
 
-    let branches = "d. ! {sink} d. ! {sink}";
-    let uri = live(SERVICE_DESCRIPTION).await;
-    let played = play(&format!("uridecodebin name=d uri={uri} {branches}")).await;
+#[tokio::test]
+async fn uridecodebin_keeps_the_rate_unless_asked() {
+    let line = "uridecodebin name=d uri={uri} d. ! {sink} d. ! {sink}";
+    let played = play_live("uridecodebin", SERVICE_DESCRIPTION, line).await;
     assert!(stays_at_one(&played.video) && stays_at_one(&played.audio));
+}
 
-    let uri = live("").await;
-    let bin = format!("uridecodebin name=d uri={uri} keep-target-latency=true");
-    let played = play(&format!("{bin} {branches}")).await;
+#[tokio::test]
+async fn uridecodebin_keeps_the_target_latency_when_asked() {
+    let line = "uridecodebin name=d uri={uri} keep-target-latency=true d. ! {sink} d. ! {sink}";
+    let played = play_live("uridecodebin-asked", "", line).await;
     assert!(catches_up(&played.video), "{:?}", played.video);
     assert!(catches_up(&played.audio), "{:?}", played.audio);
+}
 
-    let uri = serve_live(&sound_dir, &tracks[1..], "").await;
-    let played = play(&format!(
-        "uridecodebin uri={uri} keep-target-latency=true ! {{sink}}"
-    ))
-    .await;
+#[tokio::test]
+async fn uridecodebin_keeps_the_target_latency_of_a_sound_only_mpd() {
+    let line = "uridecodebin uri={uri} keep-target-latency=true ! {sink}";
+    let [_, audio] = source_tracks().await;
+    let played = play_tracks("audio", &[repeated(&audio)], "", line).await;
     assert!(catches_up(&played.audio), "{:?}", played.audio);
-
-    for dir in [dir, sound_dir] {
-        let _ = std::fs::remove_dir_all(&dir);
-    }
 }
 
 #[test]
