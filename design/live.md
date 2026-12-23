@@ -1616,8 +1616,10 @@ leaves up to one period late.
 `gopbuffer` holds encoded video so a recorder behind it starts in the past. It
 sends its oldest GOP once the GOPs after it last `minimum-duration` (1 s by
 default), so what it holds always starts on a keyframe. With `max-size-time` set,
-the oldest GOP is also sent once its last frame is older than that. Frames ahead
-of the first keyframe are dropped. Caps changes, segments and splice events stay
+the oldest GOP is also sent once its last frame is older than that. Each GOP counts
+for its own length, so a jump back in time holds nothing longer. gst measures
+running time instead, which goes back too when no new segment comes with the jump.
+Frames ahead of the first keyframe are dropped. Caps changes, segments and splice events stay
 in order with the frames, a flush empties the buffer, and an end of stream sends
 all of it. It takes H.264, H.265, H.266, VP8, VP9 and AV1, and reports
 `max-size-time`, or else `minimum-duration`, as its latency, as gst's does.

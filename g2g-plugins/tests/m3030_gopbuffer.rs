@@ -10,7 +10,7 @@ use std::task::{Context, Poll};
 use g2g_core::runtime::{parse_launch, run_graph};
 use g2g_core::{
     AsyncElement, Frame, FrameTiming, G2gError, OutputSink, PipelineClock, PipelinePacket,
-    PropValue, PushOutcome,
+    PropValue, PushOutcome, Segment,
 };
 use g2g_plugins::gopbuffer::GopBuffer;
 use g2g_plugins::registry::default_registry;
@@ -104,6 +104,30 @@ async fn the_limit_sends_a_gop_the_minimum_still_holds() {
     assert!(received.frames_ms.is_empty());
     buffer.process(frame(8), &mut received).await.unwrap();
     assert_eq!(received.frames_ms, frames(0..4));
+}
+
+#[tokio::test]
+async fn gops_ahead_of_a_jump_back_in_time_still_leave() {
+    let new_segment = Segment {
+        base: 1,
+        ..Segment::new()
+    };
+    // the minimum keeps the last three GOPs, and the limit the last two
+    for (minimum_ms, max_ms, sent_after_jump) in [(1000, 0, 4), (10_000, 500, 8)] {
+        for segment in [None, Some(new_segment)] {
+            let mut buffer = buffer(minimum_ms, max_ms);
+            let mut received = Received::default();
+            let packets = (100..116)
+                .map(frame)
+                .chain(segment.map(PipelinePacket::Segment))
+                .chain((0..16).map(frame));
+            for packet in packets {
+                buffer.process(packet, &mut received).await.unwrap();
+            }
+            let sent = [frames(100..116), frames(0..sent_after_jump)].concat();
+            assert_eq!(received.frames_ms, sent, "segment: {segment:?}");
+        }
+    }
 }
 
 #[tokio::test]

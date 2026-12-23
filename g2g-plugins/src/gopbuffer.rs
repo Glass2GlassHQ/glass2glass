@@ -37,6 +37,7 @@ static GOPBUFFER_PROPS: &[PropertySpec] = &[
 struct Gop {
     start_ns: u64,
     last_frame_ns: u64,
+    end_ns: u64,
     // the frames, and the events that came between them
     packets: Vec<PipelinePacket>,
 }
@@ -59,7 +60,6 @@ pub struct GopBuffer {
     max_size_time_ns: u64,
     // oldest first
     gops: VecDeque<Gop>,
-    newest_end_ns: u64,
 }
 
 impl Default for GopBuffer {
@@ -74,7 +74,6 @@ impl GopBuffer {
             minimum_duration_ns: DEFAULT_MINIMUM_DURATION_NS,
             max_size_time_ns: 0,
             gops: VecDeque::new(),
-            newest_end_ns: 0,
         }
     }
 
@@ -89,17 +88,20 @@ impl GopBuffer {
         };
         let end_ns = at_ns.saturating_add(frame.timing.duration_ns);
         if frame.timing.keyframe {
-            self.newest_end_ns = end_ns;
+            if let Some(previous) = self.gops.back_mut() {
+                previous.end_ns = previous.end_ns.max(at_ns);
+            }
             self.gops.push_back(Gop {
                 start_ns: at_ns,
                 last_frame_ns: at_ns,
+                end_ns,
                 packets: Vec::from([PipelinePacket::DataFrame(frame)]),
             });
             return Ok(());
         }
         // no decoder can start on the frames ahead of the first keyframe
         if let Some(gop) = self.gops.back_mut() {
-            self.newest_end_ns = self.newest_end_ns.max(end_ns);
+            gop.end_ns = gop.end_ns.max(end_ns);
             gop.last_frame_ns = at_ns;
             gop.packets.push(PipelinePacket::DataFrame(frame));
         }
@@ -110,10 +112,15 @@ impl GopBuffer {
         let Some(oldest) = self.gops.front() else {
             return false;
         };
-        let rest_is_long_enough = self.gops.get(1).is_some_and(|second| {
-            self.newest_end_ns.saturating_sub(second.start_ns) >= self.minimum_duration_ns
+        // timestamps can jump back between GOPs, so each GOP counts for its own length
+        let rest_ns = self.gops.iter().skip(1).fold(0u64, |total, gop| {
+            total.saturating_add(gop.end_ns.saturating_sub(gop.start_ns))
         });
-        let held_ns = self.newest_end_ns.saturating_sub(oldest.last_frame_ns);
+        let rest_is_long_enough = self.gops.len() > 1 && rest_ns >= self.minimum_duration_ns;
+        let held_ns = oldest
+            .end_ns
+            .saturating_sub(oldest.last_frame_ns)
+            .saturating_add(rest_ns);
         let over_the_limit = self.max_size_time_ns > 0 && held_ns > self.max_size_time_ns;
         if over_the_limit && !rest_is_long_enough {
             g2g_warn!(
