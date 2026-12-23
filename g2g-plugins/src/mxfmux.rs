@@ -121,6 +121,7 @@ struct SoundTrack {
     placed_samples: u64,
     // how far this track's timestamps have jumped without a gap being written for it
     jumped_ns: i128,
+    started: bool,
     ended: bool,
 }
 
@@ -133,6 +134,7 @@ impl SoundTrack {
             pending_samples: 0,
             placed_samples: 0,
             jumped_ns: 0,
+            started: false,
             ended: false,
         }
     }
@@ -318,7 +320,10 @@ impl MxfMux {
                     picture.frames.push_back(frame);
                 }
             }
-            Route::Sound(sound) => self.sounds[sound].arrived.push(frame),
+            Route::Sound(sound) => {
+                self.sounds[sound].started = true;
+                self.sounds[sound].arrived.push(frame);
+            }
         }
         self.place_sound()
     }
@@ -329,14 +334,29 @@ impl MxfMux {
             let first = picture.frames.front()?;
             return Some(first.timing.pts().unwrap_or(0));
         }
-        let every_sound_started = self
-            .sounds
-            .iter()
-            .all(|sound| sound.ended || !sound.arrived.is_empty());
         let first_frames = self.sounds.iter().filter_map(|sound| sound.arrived.first());
-        every_sound_started
+        self.every_sound_started()
             .then(|| first_frames.filter_map(|frame| frame.timing.pts()).min())
             .map(|earliest| earliest.unwrap_or(0))
+    }
+
+    fn every_sound_started(&self) -> bool {
+        self.sounds.iter().all(|sound| sound.started || sound.ended)
+    }
+
+    fn has_started(&self, input: usize) -> bool {
+        match self.routes.get(input) {
+            Some(Route::Picture) => self.start_ns.is_some(),
+            Some(Route::Sound(sound)) => self.sounds[*sound].started,
+            None => false,
+        }
+    }
+
+    fn next_picture_is_due(&self, now_ns: Option<u64>) -> bool {
+        self.picture
+            .as_ref()
+            .and_then(|picture| picture.frames.front())
+            .is_some_and(|frame| self.deadline.is_due(frame, now_ns))
     }
 
     fn place_sound(&mut self) -> Result<(), G2gError> {
@@ -434,7 +454,7 @@ impl MxfMux {
             .picture
             .as_ref()
             .and_then(|picture| picture.frames.front());
-        let due = next_picture.is_some_and(|frame| self.deadline.is_due(frame, now_ns));
+        let due = self.next_picture_is_due(now_ns);
         let full = |(sound, wanted): (&SoundTrack, &u64)| {
             sound.ended || due || sound.pending_samples >= *wanted
         };
@@ -471,6 +491,10 @@ impl MxfMux {
         }
         let mut opening = Vec::new();
         if self.writer.is_none() {
+            // decoders send their real format ahead of their first frame, and the header has every format
+            if !self.every_sound_started() && !self.next_picture_is_due(now_ns) {
+                return Ok(());
+            }
             opening = self.open_file()?;
         }
         if !opening.is_empty() {
@@ -1077,7 +1101,8 @@ impl MultiInputElement for MxfMux {
         let mut format =
             InputFormat::of(absolute_caps).ok_or_else(|| refused_input(muxer, absolute_caps))?;
         let refused = |reason| Err(refused_input_because(muxer, absolute_caps, reason));
-        if self.writer.is_some() && self.formats[input] != Some(format) {
+        let is_fixed = self.writer.is_some() || self.has_started(input);
+        if is_fixed && self.formats[input] != Some(format) {
             return refused("the header is written for the format the stream started with");
         }
         let is_picture = |format: &InputFormat| matches!(format, InputFormat::Picture(_));
@@ -1098,6 +1123,11 @@ impl MultiInputElement for MxfMux {
             }
         }
         self.formats[input] = Some(format);
+        if let (Some(Route::Sound(sound)), InputFormat::Sound(essence)) =
+            (self.routes.get(input), format)
+        {
+            self.sounds[*sound].essence = essence;
+        }
         Ok(ConfigureOutcome::Accepted)
     }
 
