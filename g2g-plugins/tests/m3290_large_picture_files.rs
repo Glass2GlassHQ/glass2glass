@@ -5,7 +5,7 @@
 #![cfg(all(
     feature = "multi-thread",
     any(target_os = "linux", target_os = "macos", windows),
-    feature = "ffmpeg"
+    feature = "ffmpeg-long-tail"
 ))]
 
 #[path = "common/launch.rs"]
