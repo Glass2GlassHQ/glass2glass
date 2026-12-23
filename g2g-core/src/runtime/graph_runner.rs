@@ -2393,6 +2393,9 @@ fn live_topology<'a>(
                 (NodeKind::Source, Some(GraphNodeRef::Source(source))) => {
                     PropertyAccess::of_source(&**source)
                 }
+                (NodeKind::FanoutSrc(_), Some(GraphNodeRef::FanoutSource(source))) => {
+                    PropertyAccess::of_fanout_source(&**source)
+                }
                 _ => None,
             },
             growth,

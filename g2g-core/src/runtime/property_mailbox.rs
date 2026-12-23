@@ -15,6 +15,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use crate::fanout::DynMultiOutputSource;
 use crate::property::{PropError, PropValue, PropertySpec, RunningProperties};
 use crate::runtime::channel::Sender;
 use crate::runtime::DynSourceLoop;
@@ -154,6 +155,13 @@ pub(crate) enum PropertyAccess {
 
 impl PropertyAccess {
     pub(crate) fn of_source(source: &dyn DynSourceLoop) -> Option<Self> {
+        source.running_properties().map(|running| Self::Source {
+            running,
+            declared: source.properties(),
+        })
+    }
+
+    pub(crate) fn of_fanout_source(source: &dyn DynMultiOutputSource) -> Option<Self> {
         source.running_properties().map(|running| Self::Source {
             running,
             declared: source.properties(),

@@ -1328,7 +1328,10 @@ as before.
   the item (`m3091_playlist_codecs`). Items are opened with the registry the line was
   parsed with. An item that does not open, or lacks a
   stream, ends the run with an error that includes its URI, after the items before
-  it have played, as gst's does.
+  it have played, as gst's does. `current-iteration` and `current-uri-index` are read
+  with `GraphMutator::get_property` while the list plays. They are the item being read,
+  which is ahead of the one on screen by the frames queued in between. As in gst,
+  `current-iteration` stays 0 when `iterations` is 0.
 
 - **Memory-feature-aware selection**. The `Caps` algebra encodes media
   type, format, and geometry but *not* the memory domain a producer emits, so a

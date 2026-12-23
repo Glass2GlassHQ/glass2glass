@@ -37,7 +37,7 @@ use crate::error::G2gError;
 use crate::format_element::CapsConstraint;
 use crate::frame::PipelinePacket;
 use crate::memory::{DomainSet, GpuDevice};
-use crate::property::{ElementMetadata, PropError, PropValue, PropertySpec};
+use crate::property::{ElementMetadata, PropError, PropValue, PropertySpec, RunningProperties};
 use crate::runtime::SenderSink;
 use crate::runtime::{PadKind, PadRequest};
 use portable_atomic::AtomicU64;
@@ -328,6 +328,10 @@ pub trait MultiOutputSource: ElementBound {
         None
     }
 
+    fn running_properties(&self) -> Option<alloc::sync::Arc<dyn RunningProperties>> {
+        None
+    }
+
     /// Receive this instance's log name and a per-instance log category
     /// override, mirroring
     /// [`AsyncElement::set_instance_name`]
@@ -381,6 +385,9 @@ pub trait DynMultiOutputSource: ElementBound {
     fn get_property(&self, _name: &str) -> Option<PropValue> {
         None
     }
+    fn running_properties(&self) -> Option<alloc::sync::Arc<dyn RunningProperties>> {
+        None
+    }
     /// Dyn-safe mirror of [`MultiOutputSource::set_instance_name`].
     fn set_instance_name(&mut self, _name: alloc::string::String) {}
     /// Dyn-safe mirror of [`MultiOutputSource::set_log_category`].
@@ -418,6 +425,9 @@ impl<T: MultiOutputSource> DynMultiOutputSource for T {
     fn get_property(&self, name: &str) -> Option<PropValue> {
         MultiOutputSource::get_property(self, name)
     }
+    fn running_properties(&self) -> Option<alloc::sync::Arc<dyn RunningProperties>> {
+        MultiOutputSource::running_properties(self)
+    }
     fn set_instance_name(&mut self, name: alloc::string::String) {
         MultiOutputSource::set_instance_name(self, name)
     }
@@ -449,6 +459,9 @@ impl<'b> DynMultiOutputSource for &'b mut (dyn DynMultiOutputSource + 'b) {
     }
     fn output_caps(&self, output: usize) -> Result<Caps, G2gError> {
         (**self).output_caps(output)
+    }
+    fn running_properties(&self) -> Option<alloc::sync::Arc<dyn RunningProperties>> {
+        (**self).running_properties()
     }
     fn run<'a>(
         &'a mut self,

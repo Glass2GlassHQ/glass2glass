@@ -6,6 +6,7 @@ use core::cell::RefCell;
 use core::fmt;
 use core::future::Future;
 use core::pin::Pin;
+use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use core::task::{ready, Context, Poll};
 
 use alloc::boxed::Box;
@@ -24,8 +25,8 @@ use g2g_core::runtime::{
 };
 use g2g_core::stream::StreamType;
 use g2g_core::{
-    g2g_error, g2g_info, Caps, G2gError, HardwareError, OutputSink, PipelinePacket, PushOutcome,
-    Segment,
+    g2g_error, g2g_info, Caps, G2gError, HardwareError, OutputSink, PipelinePacket, PropError,
+    PropKind, PropValue, PropertySpec, PushOutcome, RunningProperties, Segment,
 };
 
 use crate::fallbacksrc::finish_ports;
@@ -55,6 +56,7 @@ pub fn uri_playlist_fanout(
         iterations,
         ports: ports.clone(),
         first: Some(first),
+        position: Arc::default(),
         log_name: LogName::new(),
     };
     let uris = uris.to_vec();
@@ -545,6 +547,48 @@ impl OutputSink for SinglePort<'_, '_, '_> {
     }
 }
 
+const CURRENT_ITERATION: &str = "current-iteration";
+const CURRENT_URI_INDEX: &str = "current-uri-index";
+
+#[derive(Debug, Default)]
+struct PlaylistPosition {
+    iteration: AtomicU32,
+    uri_index: AtomicUsize,
+}
+
+impl RunningProperties for PlaylistPosition {
+    fn set_property(&self, name: &str, _value: PropValue) -> Result<(), PropError> {
+        match self.get_property(name) {
+            Some(_) => Err(PropError::ReadOnly),
+            None => Err(PropError::Unknown),
+        }
+    }
+
+    fn get_property(&self, name: &str) -> Option<PropValue> {
+        let value = match name {
+            CURRENT_ITERATION => u64::from(self.iteration.load(Ordering::Relaxed)),
+            CURRENT_URI_INDEX => self.uri_index.load(Ordering::Relaxed) as u64,
+            _ => return None,
+        };
+        Some(PropValue::Uint(value))
+    }
+}
+
+static URI_PLAYLIST_PROPS: &[PropertySpec] = &[
+    PropertySpec::new(
+        CURRENT_ITERATION,
+        PropKind::Uint,
+        "which time over the list is being played, from 0, and always 0 when iterations is 0",
+    )
+    .read_only(),
+    PropertySpec::new(
+        CURRENT_URI_INDEX,
+        PropKind::Uint,
+        "the place in uris of the item being played, from 0",
+    )
+    .read_only(),
+];
+
 /// Plays the streams of a list of URIs one after the other as one continuous timeline.
 pub struct UriPlaylistSrc {
     registry: Arc<Registry>,
@@ -552,6 +596,7 @@ pub struct UriPlaylistSrc {
     iterations: u32,
     ports: Vec<UriFanoutPort>,
     first: Option<PlaylistItem>,
+    position: Arc<PlaylistPosition>,
     log_name: LogName,
 }
 
@@ -623,6 +668,22 @@ impl MultiOutputSource for UriPlaylistSrc {
             .ok_or(G2gError::NotConfigured)
     }
 
+    fn properties(&self) -> &'static [PropertySpec] {
+        URI_PLAYLIST_PROPS
+    }
+
+    fn set_property(&mut self, name: &str, value: PropValue) -> Result<(), PropError> {
+        self.position.set_property(name, value)
+    }
+
+    fn get_property(&self, name: &str) -> Option<PropValue> {
+        self.position.get_property(name)
+    }
+
+    fn running_properties(&self) -> Option<Arc<dyn RunningProperties>> {
+        Some(self.position.clone())
+    }
+
     fn set_instance_name(&mut self, name: String) {
         self.log_name.set_instance(name);
     }
@@ -647,6 +708,10 @@ impl MultiOutputSource for UriPlaylistSrc {
                         }
                     };
                     g2g_info!(self, "iteration {iteration}, item {index}: {uri}");
+                    if self.iterations > 0 {
+                        self.position.iteration.store(iteration, Ordering::Relaxed);
+                    }
+                    self.position.uri_index.store(index, Ordering::Relaxed);
                     let frames_before = timeline.frames();
                     let playlist_ports = self.playlist_ports(uri, &item.ports)?;
                     let output = PlaylistOutput {
