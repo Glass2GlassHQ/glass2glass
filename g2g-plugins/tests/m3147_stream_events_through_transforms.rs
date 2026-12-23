@@ -424,14 +424,12 @@ const KNOWN: &[Known<Scenario>] = &[
         Deliberate(RandomSizes),
     ),
     known("speed", Scenario::Gap, Every, Deliberate(CountsTimestamps)),
-    known("speed", Scenario::LoweredSegment, Every, NewBug),
     known(
         "speed speed=2",
         Scenario::Gap,
         Every,
         Deliberate(CountsTimestamps),
     ),
-    known("speed speed=2", Scenario::LoweredSegment, Every, NewBug),
     known(
         "srtenc",
         Scenario::FlushingSeek,

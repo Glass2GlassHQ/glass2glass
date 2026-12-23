@@ -37,9 +37,10 @@ use g2g_core::memory::SystemSlice;
 use g2g_core::{
     AsyncElement, AudioFormat, Caps, CapsConstraint, ConfigureOutcome, ElementMetadata, G2gError,
     MemoryDomain, OutputSink, PadTemplate, PadTemplates, PipelinePacket, PropError, PropKind,
-    PropValue, PropertySpec,
+    PropValue, PropertySpec, Segment,
 };
 
+use crate::access_unit::lowers_start;
 use crate::audioconvert::samples_to_ns;
 use crate::audiofx;
 use crate::mathf;
@@ -68,6 +69,7 @@ pub struct Speed {
     /// Start of the output timeline: the segment's start (or the first frame's
     /// pts) divided by `speed`.
     origin_ns: Option<u64>,
+    last_segment: Option<Segment>,
     emitted_frames: u64,
     emitted: u64,
 }
@@ -88,6 +90,7 @@ impl Speed {
             caps: None,
             last_caps: None,
             origin_ns: None,
+            last_segment: None,
             emitted_frames: 0,
             emitted: 0,
         }
@@ -238,15 +241,22 @@ impl AsyncElement for Speed {
                     self.configure(&c)?;
                 }
                 PipelinePacket::Segment(mut segment) => {
+                    let same_timeline = self
+                        .last_segment
+                        .is_some_and(|last| lowers_start(&last, &segment));
+                    self.last_segment = Some(segment);
                     segment.start = self.map_ns(segment.start);
                     segment.stop = segment.stop.map(|stop| self.map_ns(stop));
                     segment.position = self.map_ns(segment.position);
-                    self.reset_stream();
-                    self.origin_ns = Some(segment.start);
+                    if !same_timeline || self.emitted_frames == 0 {
+                        self.reset_stream();
+                        self.origin_ns = Some(segment.start);
+                    }
                     out.push(PipelinePacket::Segment(segment)).await?;
                 }
                 PipelinePacket::Flush => {
                     self.reset_stream();
+                    self.last_segment = None;
                     self.last_caps = None;
                     out.push(PipelinePacket::Flush).await?;
                 }
