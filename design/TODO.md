@@ -325,8 +325,6 @@ libraries installed.
 
 ## Sinks
 
-- `wgpusink` renders a P010 texture up to 3 of 255 darker than the same frame
-  uploaded: its plane samples divide by 65535, the upload's words by 65280.
 - Validate `wasapisink` U8, S24, and S32 acceptance on a Windows host.
 - Run `wasapisink` on a Windows host with a `device` set while it plays and
   with `continue-on-error` against an unplugged endpoint.

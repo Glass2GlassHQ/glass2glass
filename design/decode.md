@@ -1360,8 +1360,9 @@ decoder's two planes, and an uncompressed colour format to a finished picture.
 wgpu refuses to bind a multi-planar texture whole, so the planes come from
 `gpu::nv12_plane_views`: full-size `Plane0` and half-size `Plane1`, each viewed
 in the plane format the texture's own format dictates (`R8Unorm` / `Rg8Unorm` for
-NV12, `R16Unorm` / `Rg16Unorm` for P010) and each a `texture_2d<f32>`. Plane
-samples are normalized, so one shader reads either depth. `WgpuSink` holds a blit
+NV12, `R16Unorm` / `Rg16Unorm` for P010) and each a `texture_2d<f32>`. A P010
+sample is the 16-bit word over 65535, and the shader scales it by 65535/65280 to the
+8-bit code over 255 that the YCbCr weights take. `WgpuSink` holds a blit
 pipeline per layout and picks one per frame, so one sink negotiated for NV12
 renders the same picture from a decoder's texture and from a system-memory upload
 of the same clip. Its two NV12 fragment stages share one `ycbcr_to_rgb` step and both fetch

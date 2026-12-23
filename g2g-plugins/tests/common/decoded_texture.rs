@@ -18,7 +18,7 @@ use g2g_plugins::gpu::{read_texture_plane, whole_texture, WgpuNv12Texture};
 use g2g_plugins::wgpusink::WgpuSink;
 
 #[cfg(all(target_os = "windows", feature = "d3d12-decode", feature = "wgpu-sink"))]
-use crate::hardware_decode::{decode, Collect, Fixture, EIGHT_BIT};
+use crate::hardware_decode::{decode, Collect, Fixture};
 
 pub(crate) fn decoded_texture(frame: &Frame) -> &WgpuNv12Texture {
     let g2g_core::MemoryDomain::WgpuTexture(owned) = &frame.domain else {
@@ -62,13 +62,9 @@ pub(crate) fn read_texture(decoded: &WgpuNv12Texture, (width, height): (u32, u32
     bytes
 }
 
-// the render target quantizes the shader's float result differently per NV12 layout
+// the render target quantizes the shader's float result differently per texture layout
 #[cfg(all(target_os = "windows", feature = "d3d12-decode", feature = "wgpu-sink"))]
 const MAX_CHANNEL_DELTA: i32 = 1;
-// wgpusink divides a P010 plane's samples by 65535 and an uploaded P010 frame's words by 65280
-#[cfg(all(target_os = "windows", feature = "d3d12-decode", feature = "wgpu-sink"))]
-const MAX_TEN_BIT_CHANNEL_DELTA: i32 = 3;
-
 #[cfg(all(target_os = "windows", feature = "d3d12-decode", feature = "wgpu-sink"))]
 fn render(sink: &mut WgpuSink, frame: Frame) -> Vec<u8> {
     block_on(sink.process(PipelinePacket::DataFrame(frame), &mut Collect::default()))
@@ -92,11 +88,6 @@ pub(crate) fn render_matches_upload<C: D3D12Codec>(fixture: &Fixture) {
     let system_frames = system.into_frames();
     let texture_frames = textures.into_frames();
     assert_eq!(system_frames.len(), texture_frames.len());
-    let allowed_delta = if fixture.bit_depth > EIGHT_BIT {
-        MAX_TEN_BIT_CHANNEL_DELTA
-    } else {
-        MAX_CHANNEL_DELTA
-    };
     for (index, (system_frame, texture_frame)) in
         system_frames.into_iter().zip(texture_frames).enumerate()
     {
@@ -109,7 +100,7 @@ pub(crate) fn render_matches_upload<C: D3D12Codec>(fixture: &Fixture) {
             .max()
             .expect("a rendered picture");
         assert!(
-            delta <= allowed_delta,
+            delta <= MAX_CHANNEL_DELTA,
             "{} frame {index}: the texture render differs from the upload render by {delta}",
             fixture.name
         );

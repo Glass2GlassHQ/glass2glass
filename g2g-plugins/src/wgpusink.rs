@@ -152,8 +152,7 @@ pub(crate) const FRAGMENT_PACKED_NV12: &str = packed_420_shader!("255.0");
 const FRAGMENT_PACKED_P010: &str = packed_420_shader!("65280.0");
 
 /// Fetch a pixel from a two-plane `TextureFormat::NV12` / `TextureFormat::P010`
-/// texture through its luma and chroma views (`gpu::nv12_plane_views`): the
-/// normalized plane samples make one shader fit either depth. Full-size luma,
+/// texture through its luma and chroma views (`gpu::nv12_plane_views`). Full-size luma,
 /// half-size chroma with Cb in `r` and Cr in `g`. Fetching the nearest chroma
 /// texel rather than filtering between pairs is what keeps one sink's picture the
 /// same whichever
@@ -161,24 +160,38 @@ const FRAGMENT_PACKED_P010: &str = packed_420_shader!("65280.0");
 /// chroma texel off the left-sited 4:2:0 grid and shifts colour across edges.
 /// The picture size comes from the negotiated caps: a decoder may pad the
 /// planes past the picture.
-pub(crate) const FRAGMENT_MULTIPLANAR_NV12: &str = r#"
+macro_rules! multiplanar_420_shader {
+    ($sample_scale:literal) => {
+        concat!(
+            r#"
 @group(0) @binding(0) var luma_plane: texture_2d<f32>;
 @group(0) @binding(1) var chroma_plane: texture_2d<f32>;
 @group(0) @binding(2) var<uniform> picture_size: vec2<u32>;
+
+const SAMPLE_SCALE: f32 = "#,
+            $sample_scale,
+            r#";
 
 @fragment
 fn fs(in: VsOut) -> @location(0) vec4<f32> {
     let x = min(u32(in.uv.x * f32(picture_size.x)), picture_size.x - 1u);
     let y = min(u32(in.uv.y * f32(picture_size.y)), picture_size.y - 1u);
-    let chroma = textureLoad(chroma_plane, vec2<u32>(x / 2u, y / 2u), 0);
+    let chroma = SAMPLE_SCALE * textureLoad(chroma_plane, vec2<u32>(x / 2u, y / 2u), 0);
     return ycbcr_to_rgb(
         in.pos.xy,
-        textureLoad(luma_plane, vec2<u32>(x, y), 0).r,
+        SAMPLE_SCALE * textureLoad(luma_plane, vec2<u32>(x, y), 0).r,
         chroma.r,
         chroma.g,
     );
 }
-"#;
+"#
+        )
+    };
+}
+
+pub(crate) const FRAGMENT_MULTIPLANAR_NV12: &str = multiplanar_420_shader!("1.0");
+// P010 samples are the 16-bit word over 65535, and the packed fetch divides that word by 65280.
+const FRAGMENT_MULTIPLANAR_P010: &str = multiplanar_420_shader!("65535.0 / 65280.0");
 
 fn fragment_stacked_planar(format: RawVideoFormat) -> alloc::string::String {
     // planar 10 and 12 bit frames upload as one R16Uint texture: the luma plane, then the U and V planes stacked under it
@@ -834,6 +847,8 @@ pub struct VideoRenderer {
     /// Colorimetry both NV12 pipelines' shaders were built with, so a mid-stream
     /// refinement rebuilds them.
     nv12_colorimetry: Colorimetry,
+    // `nv12_planes_blit` samples P010 textures instead of NV12 ones
+    planes_are_p010: bool,
     /// Format of whatever the blits render into, needed to rebuild a pipeline.
     target_format: wgpu::TextureFormat,
     dither_step: f32,
@@ -977,6 +992,7 @@ impl VideoRenderer {
             ),
             packed_yuv16_blit: None,
             nv12_colorimetry: Colorimetry::UNKNOWN,
+            planes_are_p010: false,
             target_format,
             dither_step,
             ctx,
@@ -995,12 +1011,18 @@ impl VideoRenderer {
         self.target_format
     }
 
-    /// Rebuild both NV12 blits for a new colorimetry. The weights are compiled
+    /// Rebuild both NV12 blits for a new colorimetry or plane depth. The weights are compiled
     /// into the shader, so a mid-stream refinement means new pipelines.
-    fn set_nv12_colorimetry(&mut self, colorimetry: Colorimetry) {
-        if colorimetry == self.nv12_colorimetry {
+    fn set_nv12_colorimetry(&mut self, colorimetry: Colorimetry, negotiated: RawVideoFormat) {
+        let planes_are_p010 = negotiated == RawVideoFormat::P010;
+        if (colorimetry, planes_are_p010) == (self.nv12_colorimetry, self.planes_are_p010) {
             return;
         }
+        let plane_fetch = if planes_are_p010 {
+            FRAGMENT_MULTIPLANAR_P010
+        } else {
+            FRAGMENT_MULTIPLANAR_NV12
+        };
         self.nv12_blit = BlitPipeline::build(
             &self.ctx.device,
             self.target_format,
@@ -1012,10 +1034,11 @@ impl VideoRenderer {
             &self.ctx.device,
             self.target_format,
             WgpuTextureLayout::MultiplanarNv12.into(),
-            &fragment_nv12(colorimetry, FRAGMENT_MULTIPLANAR_NV12, self.dither_step),
+            &fragment_nv12(colorimetry, plane_fetch, self.dither_step),
             BlitCompositing::ReplaceTarget,
         );
         self.nv12_colorimetry = colorimetry;
+        self.planes_are_p010 = planes_are_p010;
     }
 
     fn build_packed_yuv16_blit(&mut self, format: RawVideoFormat, colorimetry: Colorimetry) {
@@ -1079,7 +1102,7 @@ impl VideoRenderer {
             ..
         } = absolute_caps
         {
-            self.set_nv12_colorimetry(*colorimetry);
+            self.set_nv12_colorimetry(*colorimetry, source.input.negotiated);
             if source.layout == BlitLayout::PackedYuv16 {
                 self.build_packed_yuv16_blit(source.input.presented, *colorimetry);
             }
