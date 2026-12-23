@@ -1240,7 +1240,8 @@ out wrong on RADV or loses the device on NVIDIA. AV1 comes out flat gray on
 NVIDIA, whose AV1 minimum is 128x128. H.265 comes out wrong on the RTX 2080 Ti,
 whose minimum is 144x144, though the RTX 3060 decodes it correctly. Session
 creation refuses a stream of any codec below the minimum with `StreamRefused`,
-which names the cause and which the element reports as `CapsMismatch`. An AV1 frame can be coded smaller than its
+which names the cause and which the element reports as `CapsMismatch`. H.264 other than 8-bit
+4:2:0 or monochrome is refused the same way (`m3230_vulkan_h264_chroma_formats`). An AV1 frame can be coded smaller than its
 sequence's maximum size, so the decoder also refuses each AV1 frame coded below
 the minimum. Above the device's maximum coded extent the session clamps the
 picture and decodes zeros, so session creation refuses an H.264 or H.265 stream

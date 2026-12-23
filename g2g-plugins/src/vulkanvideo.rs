@@ -8634,6 +8634,12 @@ impl H264DpbDecoder {
                 "the GPU decodes no H.264 interlaced field pictures",
             ));
         }
+        const CHROMA_420: u8 = 1;
+        if picture.sps.chroma_format_idc > CHROMA_420 || picture.sps.bit_depth_luma_minus8 != 0 {
+            return Err(VulkanVideoError::StreamRefused(
+                "vulkanvideodec decodes H.264 as 8-bit 4:2:0 or monochrome only",
+            ));
+        }
         self.bind_parameter_sets(&picture.sps, &picture.pps)?;
         let slots = self.dpb.begin_picture(picture)?;
 
