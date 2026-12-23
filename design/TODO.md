@@ -468,12 +468,13 @@ unless it says otherwise.
 
 - **Audio encoders:** `vorbisenc`, `fdkaacenc` on Linux, `webpenc`, `lc3enc`.
 - **Audio decoders:** `lc3dec`.
+- **Internet radio:** `httpsrc` on a SHOUTcast 1 server, whose response opens on
+  `ICY 200 OK` where `reqwest` takes only `HTTP/1.x`.
+- **`httpsrc`:** find the format of a body whose `Content-Type` names none, such as
+  `application/octet-stream`, from its first bytes.
 - **Audio filters:** `audiolatency`.
 - **`audiointerleave`:** send silence for a live input that stalls once `latency` has
   passed, and take `channel-positions`.
-- **Internet radio:** `httpsrc` on a SHOUTcast 1 server, whose response opens on
-  `ICY 200 OK` where `reqwest` takes only `HTTP/1.x`, and the caps of an `httpsrc`
-  from the response's `Content-Type`.
 - **DTS:** in a WAV file whose format tag is PCM, which gst's `wavparse` finds by the
   DTS sync words in the samples.
 - **WavPack:** DSD audio in `wavpackparse`, and `.wvc` correction files.

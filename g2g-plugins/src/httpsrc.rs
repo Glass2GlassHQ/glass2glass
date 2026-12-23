@@ -11,9 +11,9 @@
 //! (`tsdemux` / `matroskademux` / ...) the same way `FileSrc` does.
 //!
 //! Caps are declared at construction (`HttpSrc::new(url, caps)`) or via the
-//! `bytestream-format` property, because the container cannot be known from the
-//! URL alone. Header-sniff (`auto`) and a `uridecodebin` `http(s)://` handler are
-//! follow-ups: both need a negotiation-time ranged fetch to detect the container.
+//! `bytestream-format` and `caps` properties. Undeclared caps come from the
+//! response's `Content-Type`: the request is then sent at negotiation, and `run`
+//! streams the body of that response.
 //!
 //! Runs on the caller's tokio runtime (reqwest is async); chunks carry no PTS
 //! (timing is recovered by the downstream parser/decoder), matching `FileSrc`.
@@ -45,18 +45,21 @@ use g2g_core::runtime::{
     eos_then_wait_for_seek, flushing_only, SeekController, SeekFormat, SourceLoop,
 };
 use g2g_core::{
-    g2g_error, BusHandle, BusMessage, Caps, CapsConstraint, CapsSet, ConfigureOutcome,
+    g2g_error, g2g_warn, BusHandle, BusMessage, Caps, CapsConstraint, CapsSet, ConfigureOutcome,
     ElementMetadata, FrameTiming, G2gError, HardwareError, HttpTransportFailure, OutputSink,
     PipelinePacket, PropError, PropKind, PropValue, PropertySpec, TagList, TagScope,
 };
 use reqwest::cookie::Jar;
-use reqwest::header::{CONTENT_RANGE, RANGE};
+use reqwest::header::{CONTENT_RANGE, CONTENT_TYPE, RANGE};
 use reqwest::StatusCode;
 
 use crate::bytestream::{DeclaredSourceCaps, CAPS_PROPERTY};
+use crate::contenttype::{content_type_caps, linear_pcm};
 use crate::httperror::http_err;
 use crate::icy::{station_tags, IcyDemux, ICY_METADATA_REQUEST_HEADER};
+use crate::pcmendian::{convert_wire_layout, PcmWire};
 use crate::streamtags::announced;
+use crate::uridecodebin::block_on_own_thread;
 
 fn cookie_pairs(cookies: &str) -> impl Iterator<Item = &str> {
     cookies
@@ -106,13 +109,23 @@ pub(crate) fn cookie_jar(location: &str, cookies: &str) -> Result<Arc<Jar>, G2gE
 #[derive(Debug)]
 pub struct HttpSrc {
     url: String,
-    declared: DeclaredSourceCaps,
+    // `None` takes the caps from the response's Content-Type
+    declared: Option<DeclaredSourceCaps>,
     prebuffer_bytes: usize,
     cookies: String,
     requests_radio_metadata: bool,
     bus: Option<BusHandle>,
     configured: bool,
     seek: Option<SeekController>,
+    // sent for its Content-Type before the run
+    negotiated: Option<NegotiatedResponse>,
+}
+
+#[derive(Debug)]
+struct NegotiatedResponse {
+    client: reqwest::Client,
+    response: reqwest::Response,
+    caps: Caps,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -135,20 +148,54 @@ fn resource_len(response: &reqwest::Response) -> Option<u64> {
     content_range.rsplit_once('/')?.1.trim().parse().ok()
 }
 
+fn content_type(response: &reqwest::Response) -> Option<&str> {
+    response.headers().get(CONTENT_TYPE)?.to_str().ok()
+}
+
+// big-endian PCM cut at any byte, converted to whole little-endian sample frames
+#[derive(Debug)]
+struct WirePcm {
+    wire: PcmWire,
+    frame_len: usize,
+    cut_frame: Vec<u8>,
+}
+
+impl WirePcm {
+    fn new(wire: PcmWire) -> Option<Self> {
+        let frame_len = wire.format.bytes_per_sample()? * usize::from(wire.channels);
+        Some(Self {
+            wire,
+            frame_len,
+            cut_frame: Vec::new(),
+        })
+    }
+
+    fn whole_frames(&mut self, bytes: &[u8]) -> Vec<u8> {
+        self.cut_frame.extend_from_slice(bytes);
+        let whole = self.cut_frame.len() - self.cut_frame.len() % self.frame_len;
+        let rest = self.cut_frame.split_off(whole);
+        let mut samples = core::mem::replace(&mut self.cut_frame, rest);
+        convert_wire_layout(&mut samples, self.wire.format, self.wire.big_endian);
+        samples
+    }
+}
+
 // a response body with any SHOUTcast metadata taken out of it and posted as tags
 struct Body {
     response: reqwest::Response,
     icy: Option<IcyDemux>,
+    pcm: Option<WirePcm>,
     bus: Option<BusHandle>,
     unsent_tags: Vec<PipelinePacket>,
 }
 
 impl Body {
-    fn new(response: reqwest::Response, bus: Option<BusHandle>) -> Self {
+    fn new(response: reqwest::Response, pcm_wire: Option<PcmWire>, bus: Option<BusHandle>) -> Self {
         let icy = IcyDemux::from_headers(response.headers());
         let mut body = Self {
             response,
             icy,
+            pcm: pcm_wire.and_then(WirePcm::new),
             bus,
             unsent_tags: Vec::new(),
         };
@@ -168,20 +215,23 @@ impl Body {
         Ok(())
     }
 
-    // empty for a chunk of metadata alone, `None` at the end of the body
+    // empty for a chunk of metadata alone or a part of a sample, `None` at the end of the body
     async fn chunk(&mut self) -> Result<Option<Vec<u8>>, G2gError> {
         let Some(bytes) = self.response.chunk().await.map_err(http_err)? else {
             return Ok(None);
         };
-        let Some(icy) = &mut self.icy else {
-            return Ok(Some(bytes.to_vec()));
-        };
         let mut posted = Vec::new();
-        let audio = icy.audio_of(&bytes, &mut posted);
+        let media = match &mut self.icy {
+            Some(icy) => icy.audio_of(&bytes, &mut posted),
+            None => bytes.to_vec(),
+        };
         for tags in posted {
             self.announce(tags);
         }
-        Ok(Some(audio))
+        Ok(Some(match &mut self.pcm {
+            Some(pcm) => pcm.whole_frames(&media),
+            None => media,
+        }))
     }
 }
 
@@ -191,14 +241,23 @@ impl HttpSrc {
     /// request is issued until `run`.
     pub fn new(url: impl Into<String>, caps: Caps) -> Self {
         Self {
+            declared: Some(DeclaredSourceCaps::of(caps)),
+            ..Self::typed_by_response(url)
+        }
+    }
+
+    // the caps come from the response's Content-Type, so negotiation sends the request
+    pub fn typed_by_response(url: impl Into<String>) -> Self {
+        Self {
             url: url.into(),
-            declared: DeclaredSourceCaps::of(caps),
+            declared: None,
             prebuffer_bytes: 0,
             cookies: String::new(),
             requests_radio_metadata: true,
             bus: None,
             configured: false,
             seek: None,
+            negotiated: None,
         }
     }
 
@@ -220,6 +279,48 @@ impl HttpSrc {
     pub fn with_bus(mut self, bus: BusHandle) -> Self {
         self.bus = Some(bus);
         self
+    }
+
+    fn client(&self) -> Result<reqwest::Client, G2gError> {
+        reqwest::Client::builder()
+            .cookie_provider(cookie_jar(&self.url, &self.cookies)?)
+            .build()
+            .map_err(http_err)
+    }
+
+    fn response_caps(&self, response: &reqwest::Response) -> Caps {
+        let content_type = content_type(response).unwrap_or_default();
+        content_type_caps(content_type).unwrap_or_else(|| {
+            let assumed = DeclaredSourceCaps::default();
+            g2g_warn!(
+                Target::category(short_type_name::<Self>()),
+                "{} has Content-Type \"{content_type}\", which names no media format, so {:?} is assumed: set bytestream-format or caps",
+                self.url,
+                assumed.caps()
+            );
+            assumed.caps().clone()
+        })
+    }
+
+    async fn negotiated_caps(&mut self) -> Result<Caps, G2gError> {
+        if let Some(declared) = &self.declared {
+            return Ok(declared.caps().clone());
+        }
+        if let Some(negotiated) = &self.negotiated {
+            return Ok(negotiated.caps.clone());
+        }
+        let client = self.client()?;
+        let response = self
+            .request_from(&client, 0, None)
+            .await?
+            .ok_or(G2gError::CapsMismatch)?;
+        let caps = self.response_caps(&response);
+        self.negotiated = Some(NegotiatedResponse {
+            client,
+            response,
+            caps: caps.clone(),
+        });
+        Ok(caps)
     }
 
     fn seek_pending(&self) -> bool {
@@ -265,7 +366,11 @@ impl HttpSrc {
         out: &mut dyn OutputSink,
         sequence: &mut u64,
     ) -> Result<BodyEnd, G2gError> {
-        let mut body = Body::new(response, self.bus.clone());
+        let pcm_wire = match self.declared {
+            Some(_) => None,
+            None => content_type(&response).and_then(linear_pcm),
+        };
+        let mut body = Body::new(response, pcm_wire, self.bus.clone());
         if self.prebuffer_bytes == 0 {
             // Plain streaming: each chunk straight through.
             loop {
@@ -389,20 +494,34 @@ impl SourceLoop for HttpSrc {
         Self: 'a;
 
     type CapsFuture<'a>
-        = core::future::Ready<Result<Caps, G2gError>>
+        = Pin<Box<dyn Future<Output = Result<Caps, G2gError>> + 'a>>
     where
         Self: 'a;
 
     fn intercept_caps<'a>(&'a mut self) -> Self::CapsFuture<'a> {
-        core::future::ready(Ok(self.declared.caps().clone()))
+        Box::pin(self.negotiated_caps())
     }
 
-    fn caps_constraint<'a>(
-        &'a mut self,
-    ) -> impl Future<Output = Result<CapsConstraint<'a>, G2gError>> + 'a {
-        core::future::ready(Ok(CapsConstraint::Produces(CapsSet::one(
-            self.declared.caps().clone(),
-        ))))
+    async fn caps_constraint(&mut self) -> Result<CapsConstraint<'_>, G2gError> {
+        let caps = self.negotiated_caps().await?;
+        Ok(CapsConstraint::Produces(CapsSet::one(caps)))
+    }
+
+    fn configured_output_caps(&self) -> Option<Caps> {
+        self.declared
+            .as_ref()
+            .map(|declared| declared.caps().clone())
+    }
+
+    // an unanswered request fails again at run, with the status or transport error
+    fn probe_output_caps(&mut self) -> Result<Option<Caps>, G2gError> {
+        if self.declared.is_some() {
+            return Ok(self.configured_output_caps());
+        }
+        let caps = block_on_own_thread(|| self.negotiated_caps());
+        // reqwest's connection stops with the runtime of that thread
+        self.negotiated = None;
+        Ok(caps.ok().and_then(Result::ok))
     }
 
     fn configure_pipeline(&mut self, _absolute_caps: &Caps) -> Result<ConfigureOutcome, G2gError> {
@@ -427,10 +546,10 @@ impl SourceLoop for HttpSrc {
             if !self.configured {
                 return Err(G2gError::NotConfigured);
             }
-            let client = reqwest::Client::builder()
-                .cookie_provider(cookie_jar(&self.url, &self.cookies)?)
-                .build()
-                .map_err(http_err)?;
+            let (client, mut negotiated) = match self.negotiated.take() {
+                Some(negotiated) => (negotiated.client, Some(negotiated.response)),
+                None => (self.client()?, None),
+            };
             let mut sequence = 0u64;
             let mut start = 0u64;
             let mut known_len = None;
@@ -439,7 +558,11 @@ impl SourceLoop for HttpSrc {
                     out.push(PipelinePacket::Flush).await?;
                     start = seek.start;
                 }
-                if let Some(response) = self.request_from(&client, start, known_len).await? {
+                let response = match negotiated.take().filter(|_| start == 0) {
+                    Some(response) => Some(response),
+                    None => self.request_from(&client, start, known_len).await?,
+                };
+                if let Some(response) = response {
                     known_len = known_len.or(resource_len(&response));
                     if let (Some(controller), Some(len)) = (&self.seek, known_len) {
                         controller.set_stream_len(len);
@@ -476,6 +599,7 @@ impl SourceLoop for HttpSrc {
         match name {
             "location" => {
                 self.url = String::from(value.as_str().ok_or(PropError::Type)?);
+                self.negotiated = None;
                 Ok(())
             }
             "prebuffer-bytes" => {
@@ -496,10 +620,14 @@ impl SourceLoop for HttpSrc {
                 self.requests_radio_metadata = value.as_bool().ok_or(PropError::Type)?;
                 Ok(())
             }
-            _ => self
-                .declared
-                .set_property(name, &value)
-                .unwrap_or(Err(PropError::Unknown)),
+            _ => {
+                let mut declared = self.declared.clone().unwrap_or_default();
+                declared
+                    .set_property(name, &value)
+                    .unwrap_or(Err(PropError::Unknown))?;
+                self.declared = Some(declared);
+                Ok(())
+            }
         }
     }
 
@@ -509,7 +637,7 @@ impl SourceLoop for HttpSrc {
             "prebuffer-bytes" => Some(PropValue::Uint(self.prebuffer_bytes as u64)),
             "cookies" => Some(PropValue::Str(self.cookies.clone())),
             "iradio-mode" => Some(PropValue::Bool(self.requests_radio_metadata)),
-            _ => self.declared.get_property(name),
+            _ => self.declared.as_ref()?.get_property(name),
         }
     }
 }
@@ -523,7 +651,7 @@ static HTTPSRC_PROPS: &[PropertySpec] = &[
     PropertySpec::new(
         "bytestream-format",
         PropKind::Str,
-        "container of the fetched byte stream, as filesrc names it: mpegts | matroska | ogg | flv | mp4 (a whole file) | isobmff (fragments) | multipart",
+        "container of the fetched byte stream, as filesrc names it: mpegts | matroska | ogg | flv | mp4 (a whole file) | isobmff (fragments) | multipart, unset takes it from the response's Content-Type",
     ),
     CAPS_PROPERTY,
     PropertySpec::new(

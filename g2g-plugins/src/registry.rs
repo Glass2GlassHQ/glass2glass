@@ -4751,14 +4751,7 @@ fn register_feature_gated(reg: &mut Registry) {
         Caps::ByteStream {
             encoding: ByteStreamEncoding::MpegTs,
         },
-        || {
-            Box::new(HttpSrc::new(
-                "",
-                Caps::ByteStream {
-                    encoding: ByteStreamEncoding::MpegTs,
-                },
-            ))
-        },
+        || Box::new(HttpSrc::typed_by_response("")),
     ));
     #[cfg(feature = "hls")]
     reg.register_source(SourceFactory::new(

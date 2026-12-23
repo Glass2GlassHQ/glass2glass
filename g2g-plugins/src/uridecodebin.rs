@@ -3375,7 +3375,7 @@ fn blocking_get_text(url: &str) -> Option<alloc::string::String> {
 }
 
 // parse-time hooks can run inside the caller's runtime, where block_on panics
-#[cfg(any(feature = "rtsp", feature = "hls", feature = "dash"))]
+#[cfg(any(feature = "rtsp", feature = "http-src"))]
 pub(crate) fn block_on_own_thread<F: core::future::Future>(
     make_future: impl FnOnce() -> F + Send,
 ) -> std::io::Result<F::Output>

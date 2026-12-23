@@ -2063,6 +2063,8 @@ mod vorbischannels;
 pub mod webrtcdsp;
 
 // HTTP(S) byte-stream source via reqwest (the fetch layer under HLS/DASH).
+#[cfg(feature = "http-src")]
+mod contenttype;
 #[cfg(feature = "http-client-sink")]
 pub mod httpclientsink;
 #[cfg(any(

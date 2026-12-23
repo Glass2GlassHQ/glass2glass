@@ -48,7 +48,7 @@ pub(crate) fn container_caps(encoding: ByteStreamEncoding) -> Caps {
     Caps::ByteStream { encoding }
 }
 
-fn audio_caps(format: AudioFormat, channels: u8, sample_rate: u32) -> Caps {
+pub(crate) fn audio_caps(format: AudioFormat, channels: u8, sample_rate: u32) -> Caps {
     Caps::Audio {
         format,
         channels,

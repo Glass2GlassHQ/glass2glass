@@ -2871,6 +2871,15 @@ accept `Range`. Its `bytestream-format` names containers as `filesrc` does, so
 `isobmff`, `fmp4` or `cmaf` the streaming `ByteStream{IsoBmff}`. `caps` declares
 anything else, such as `audio/mpeg,mpegversion=1,layer=3` for an MP3 stream.
 
+With neither property set, the caps come from the response's `Content-Type`
+(`contenttype.rs`). Negotiation then sends the request, and `run` streams that
+response's body, so the server sees one GET. `httpsrc ! decodebin` sends one more
+when the line is parsed, to pick the demuxer. A type that names no media format,
+such as `application/octet-stream`, is logged as a warning and taken as MPEG-TS.
+gst reads only `audio/L16` from the header and typefinds the rest. `audio/L16` is
+big-endian PCM, which `HttpSrc` cuts at whole sample frames and swaps to
+`S16LE`.
+
 SHOUTcast and Icecast metadata is handled inside `HttpSrc`, with no `icydemux`
 element: the interval between metadata blocks is in a response header, which no caps
 carry. With `iradio-mode` (default true, as in souphttpsrc) the request asks for
