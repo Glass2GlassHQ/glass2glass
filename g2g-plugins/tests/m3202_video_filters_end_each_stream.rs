@@ -6,6 +6,8 @@
 
 #[path = "common/collect_sink.rs"]
 mod collect_sink;
+#[path = "common/element_in_a_graph.rs"]
+mod element_in_a_graph;
 #[path = "common/scripted_source.rs"]
 mod scripted_source;
 #[path = "common/timeline_ends.rs"]

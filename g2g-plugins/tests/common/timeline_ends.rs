@@ -4,7 +4,7 @@
 
 use g2g_core::{AsyncElement, Caps, PipelinePacket, Segment};
 
-use crate::scripted_source::sent_in_a_graph;
+use crate::element_in_a_graph::sent_in_a_graph;
 
 type SentFrame = (u64, Vec<u8>);
 

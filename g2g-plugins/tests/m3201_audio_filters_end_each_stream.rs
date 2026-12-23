@@ -6,6 +6,8 @@
 
 #[path = "common/collect_sink.rs"]
 mod collect_sink;
+#[path = "common/element_in_a_graph.rs"]
+mod element_in_a_graph;
 #[path = "common/pcm_ramp.rs"]
 mod pcm_ramp;
 #[path = "common/scripted_source.rs"]

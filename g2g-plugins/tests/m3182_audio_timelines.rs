@@ -6,15 +6,17 @@
 
 #[path = "common/collect_sink.rs"]
 mod collect_sink;
+#[path = "common/element_in_a_graph.rs"]
+mod element_in_a_graph;
 #[path = "common/scripted_source.rs"]
 mod scripted_source;
 
+use element_in_a_graph::sent_in_a_graph;
 use g2g_core::frame::{Frame, FrameTiming, PipelinePacket};
 use g2g_core::time::ticks_to_ns;
 use g2g_core::{AsyncElement, AudioFormat, Caps, ChannelLayout, Segment};
 use g2g_plugins::audiobuffersplit::AudioBufferSplit;
 use g2g_plugins::scaletempo::ScaleTempo;
-use scripted_source::sent_in_a_graph;
 
 const FIRST_RATE: u32 = 48_000;
 const SECOND_RATE: u32 = 44_100;
