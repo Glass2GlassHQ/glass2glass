@@ -54,7 +54,7 @@ impl ApeDemux {
     }
 
     /// Attach the pipeline bus so the stream's APEv2 tags reach the application
-    /// as a [`BusMessage::Tag`].
+    /// as a [`BusMessage::Tag`](g2g_core::BusMessage::Tag).
     pub fn with_bus(mut self, bus: BusHandle) -> Self {
         self.bus = Some(bus);
         self

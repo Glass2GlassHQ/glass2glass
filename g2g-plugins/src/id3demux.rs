@@ -60,7 +60,7 @@ impl Id3Demux {
     }
 
     /// Attach the pipeline bus so the stream's ID3 tags reach the application as
-    /// a [`BusMessage::Tag`].
+    /// a [`BusMessage::Tag`](g2g_core::BusMessage::Tag).
     pub fn with_bus(mut self, bus: BusHandle) -> Self {
         self.bus = Some(bus);
         self

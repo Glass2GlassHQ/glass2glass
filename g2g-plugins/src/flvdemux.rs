@@ -418,7 +418,7 @@ impl FlvDemux {
     }
 
     /// Attach the pipeline bus so the FLV `onMetaData` metadata posts as a
-    /// [`BusMessage::Tag`] once the script tag is parsed.
+    /// [`BusMessage::Tag`](g2g_core::BusMessage::Tag) once the script tag is parsed.
     pub fn with_bus(mut self, bus: BusHandle) -> Self {
         self.bus = Some(bus);
         self
