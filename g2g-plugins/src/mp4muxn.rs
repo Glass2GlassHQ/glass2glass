@@ -110,7 +110,8 @@ use crate::mux::{
     ConfigChanges, InputPriming, CODEC_CONFIG,
 };
 use crate::opusparse::{
-    dops_from_opus_head, parse_opus_head, synth_opus_head, OPUS_ENCODER_PRE_SKIP,
+    dops_from_opus_head, packet_duration_ns, parse_opus_head, synth_opus_head,
+    OPUS_ENCODER_PRE_SKIP,
 };
 #[cfg(feature = "mp4-cenc")]
 use crate::padprop::split_pad_name;
@@ -359,8 +360,8 @@ pub struct Mp4MuxN {
     /// Per-track end (ns) of the last text cue written, so the run before the next
     /// one can be filled with an empty sample (see the gap note in `emit_au`).
     text_end_ns: Vec<u64>,
-    // the lateness every track shares, which the file leaves out
-    shared_lateness_ns: u64,
+    // the lateness every track shares, which the file leaves out, `None` before the first sample
+    shared_lateness_ns: Option<u64>,
     // the input timestamp at each track's decode time 0
     media_zero_ns: Vec<u64>,
     // where each track's first sample presents, `None` until it is written
@@ -815,7 +816,7 @@ impl Mp4MuxN {
             composition_delays: None,
             cdp_seq: alloc::vec![0; inputs],
             text_end_ns: alloc::vec![0; inputs],
-            shared_lateness_ns: 0,
+            shared_lateness_ns: None,
             track_delay_ns: alloc::vec![None; inputs],
             header_written: false,
             sequence: 0,
@@ -1268,10 +1269,11 @@ impl Mp4MuxN {
     }
 
     fn start_track(&mut self, input: usize, first_dts_ns: u64) {
+        let lateness_ns = self.shared_lateness_ns();
         let zero_ns = self
             .priming
             .media_zero_ns(input)
-            .saturating_add(self.shared_lateness_ns);
+            .saturating_add(*self.shared_lateness_ns.get_or_insert(lateness_ns));
         if matches!(self.kinds[input], Some(PadKind::Text(_))) {
             // an empty sample fills the time ahead of the first cue
             self.text_end_ns[input] = zero_ns;
@@ -1748,6 +1750,29 @@ impl Mp4MuxN {
             .map_or(VIDEO_TIMESCALE, TrackInit::timescale)
     }
 
+    fn queue_frame(&mut self, input: usize, mut frame: Frame, now_ns: Option<u64>) {
+        let timeline = self.priming.timeline(input);
+        if timeline.is_ahead_of_later_segment(&frame.timing) {
+            return;
+        }
+        timeline.move_to_first_segment(&mut frame.timing);
+        timeline.hold_behind_earlier_segments(&mut frame.timing);
+        self.deadline.note_arrival(input, &frame, now_ns);
+        #[cfg(feature = "metadata")]
+        if matches!(
+            self.kinds[input],
+            Some(PadKind::Video { .. } | PadKind::Uncompressed { .. })
+        ) && !self.priming.has_frame(input)
+        {
+            self.clean_apertures[input] = frame.meta.get::<CropMeta>().map(|crop| crop.rectangle);
+        }
+        self.priming
+            .note_frame(input, decode_time_ns(&frame.timing));
+        self.opening_frames[input].note_frame(&frame.timing);
+        self.sample_entry_changes.note_received(input);
+        self.agg.push(input, frame);
+    }
+
     /// Buffer one access unit for its track. In per-AU mode (`fragment-duration`
     /// = 0) it is flushed immediately as its own `moof`+`mdat` fragment; in
     /// batched mode it accumulates into the track's pending fragment, which is
@@ -1788,22 +1813,20 @@ impl Mp4MuxN {
         };
 
         let timescale = self.timescale(input);
-        let default_dur_ns = match self.kinds[input] {
-            // An Opus packet's TOC states its own duration (2.5..60 ms), so read
-            // it rather than assuming the 20 ms default; AAC frames 1024 samples.
+        // each packet of these codecs includes its length
+        let packet_ns = match self.kinds[input] {
             Some(PadKind::Audio {
                 format: AudioFormat::Opus,
-                rate,
                 ..
-            }) => {
-                let samples = u64::from(crate::opusparse::packet_samples(au)).max(1);
-                samples * 1_000_000_000 / rate.max(1) as u64
-            }
+            }) => Some(packet_duration_ns(au)),
             Some(PadKind::Audio {
                 format: AudioFormat::Flac,
                 ..
             }) => parse_frame_header(au)
-                .map_or(0, |header| ticks_to_ns(header.block_size.into(), timescale)),
+                .map(|header| ticks_to_ns(header.block_size.into(), timescale)),
+            _ => None,
+        };
+        let default_dur_ns = match self.kinds[input] {
             Some(PadKind::Audio {
                 format: AudioFormat::Ac4,
                 ..
@@ -1820,17 +1843,21 @@ impl Mp4MuxN {
         };
         // The frame's own duration when upstream timed it (a demuxer knows the
         // container's end-of-stream trim, which no timestamp delta shows), else the
-        // decode-time delta from the previous sample, which a reordered stream's PTS
-        // deltas are not, else the codec's nominal frame length. The last two are
-        // estimates until `measure_last_duration` has the next sample.
-        let dur_ns = match (frame.timing.duration_ns, self.prev_dts_ns[input]) {
-            (d, _) if d > 0 => d,
-            (_, Some(prev)) if dts_ns > prev => dts_ns - prev,
+        // packet's, else the decode-time delta from the previous sample, which a
+        // reordered stream's PTS deltas are not, else the codec's nominal frame
+        // length. The last two are estimates until `measure_last_duration` has the
+        // next sample.
+        let known_ns = Some(frame.timing.duration_ns)
+            .filter(|duration_ns| *duration_ns > 0)
+            .or(packet_ns);
+        let dur_ns = match (known_ns, self.prev_dts_ns[input]) {
+            (Some(known_ns), _) => known_ns,
+            (None, Some(prev)) if dts_ns > prev => dts_ns - prev,
             _ => default_dur_ns,
         };
         let dur_ns = dur_ns.saturating_sub(u64::from(frame.timing.end_discard_ns));
         self.prev_dts_ns[input] = Some(dts_ns);
-        let is_estimate = frame.timing.duration_ns == 0;
+        let is_estimate = known_ns.is_none();
         // text gaps are filled with empty samples, and a chunk leaves before its last duration is known
         let next_dts_replaces_it = if is_estimate {
             self.chunk_duration_ms == 0
@@ -1849,7 +1876,7 @@ impl Mp4MuxN {
         let start_ticks = self.prev_end_ticks[input]
             .filter(|end| end.abs_diff(dts_ticks) <= 1)
             .unwrap_or(dts_ticks);
-        self.prev_end_ticks[input] = (frame.timing.duration_ns > 0).then_some(end_ticks);
+        self.prev_end_ticks[input] = (!is_estimate).then_some(end_ticks);
         let duration = end_ticks.saturating_sub(start_ticks) as u32;
         self.last_durations[input] = next_dts_replaces_it.then_some(LastDuration {
             dts_ns,
@@ -3208,7 +3235,7 @@ impl MultiInputElement for Mp4MuxN {
         Box::pin(async move {
             let now_ns = wall_clock_ns();
             match packet {
-                PipelinePacket::DataFrame(mut frame) => {
+                PipelinePacket::DataFrame(frame) => {
                     // Capture this track's init from its first AU before queueing.
                     if let Some(s) = frame.domain.as_system_slice() {
                         self.capture_init(input, s)?;
@@ -3228,27 +3255,13 @@ impl MultiInputElement for Mp4MuxN {
                             return Ok(());
                         }
                     }
-                    let timeline = self.priming.timeline(input);
-                    if timeline.is_ahead_of_later_segment(&frame.timing) {
-                        return Ok(());
+                    if self.is_opus_pad(input) {
+                        for packet in self.priming.time_opus_packet(input, frame) {
+                            self.queue_frame(input, packet, now_ns);
+                        }
+                    } else {
+                        self.queue_frame(input, frame, now_ns);
                     }
-                    timeline.move_to_first_segment(&mut frame.timing);
-                    timeline.hold_behind_earlier_segments(&mut frame.timing);
-                    self.deadline.note_arrival(input, &frame, now_ns);
-                    #[cfg(feature = "metadata")]
-                    if matches!(
-                        self.kinds[input],
-                        Some(PadKind::Video { .. } | PadKind::Uncompressed { .. })
-                    ) && !self.priming.has_frame(input)
-                    {
-                        self.clean_apertures[input] =
-                            frame.meta.get::<CropMeta>().map(|crop| crop.rectangle);
-                    }
-                    self.priming
-                        .note_frame(input, decode_time_ns(&frame.timing));
-                    self.opening_frames[input].note_frame(&frame.timing);
-                    self.sample_entry_changes.note_received(input);
-                    self.agg.push(input, frame);
                 }
                 PipelinePacket::Eos => {
                     require_header_config_at_end(
@@ -3258,6 +3271,9 @@ impl MultiInputElement for Mp4MuxN {
                         self.agg.queued(input),
                         self.header_config(input),
                     )?;
+                    for packet in self.priming.release_untimed_opus(input) {
+                        self.queue_frame(input, packet, now_ns);
+                    }
                     self.agg.mark_ended(input)
                 }
                 // A demuxer negotiates compressed audio with the `0/0` "unknown
@@ -3321,7 +3337,6 @@ impl MultiInputElement for Mp4MuxN {
                 if self.composition_delays.is_none() {
                     return Ok(());
                 }
-                self.shared_lateness_ns = self.shared_lateness_ns();
             }
             // Release AUs now safe to emit, in global PTS order.
             while let Some((track, frame)) = self

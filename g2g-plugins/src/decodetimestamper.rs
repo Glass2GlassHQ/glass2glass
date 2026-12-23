@@ -53,6 +53,49 @@ impl<T> DecodeTimestamper<T> {
     }
 }
 
+// each frame decodes when the one `reorder_depth` places ahead of it presents, so at a variable frame rate too none decodes after it presents
+#[derive(Debug)]
+pub(crate) struct DelayedDecodeTimes {
+    reorder_depth: usize,
+    frame_period_ns: u64,
+    earlier_pts_ns: VecDeque<u64>,
+}
+
+impl DelayedDecodeTimes {
+    pub(crate) fn new(reorder_depth: usize, frame_period_ns: u64) -> Self {
+        Self {
+            reorder_depth,
+            frame_period_ns,
+            earlier_pts_ns: VecDeque::new(),
+        }
+    }
+
+    // how much later the presentation times move so the first decode time is not below them
+    pub(crate) fn delay_ns(&self) -> u64 {
+        self.periods_ns(self.reorder_depth)
+    }
+
+    // takes presentation times in ascending order
+    pub(crate) fn next(&mut self, pts_ns: u64) -> u64 {
+        self.earlier_pts_ns.push_back(pts_ns);
+        let earliest_ns = self.earlier_pts_ns[0];
+        let opening_frames = self.earlier_pts_ns.len() - 1;
+        if opening_frames < self.reorder_depth {
+            return earliest_ns.saturating_add(self.periods_ns(opening_frames));
+        }
+        self.earlier_pts_ns.pop_front();
+        earliest_ns.saturating_add(self.delay_ns())
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.earlier_pts_ns.clear();
+    }
+
+    fn periods_ns(&self, frames: usize) -> u64 {
+        self.frame_period_ns.saturating_mul(frames as u64)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

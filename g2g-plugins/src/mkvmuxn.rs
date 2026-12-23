@@ -54,13 +54,17 @@ use core::pin::Pin;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
+use g2g_core::caps::framerate_q16_period_ns;
 use g2g_core::frame::Frame;
 use g2g_core::log::{short_type_name, Target};
+#[cfg(feature = "metadata")]
+use g2g_core::meta::CropMeta;
+use g2g_core::meta::CropRectangle;
 
 use g2g_core::{
     g2g_error, AudioFormat, ByteStreamEncoding, Caps, CapsConstraint, CapsSet, Chapter, CodecTag,
     ConfigureOutcome, ElementMetadata, FrameTiming, G2gError, InputAggregator, MultiInputElement,
-    OutputSink, PipelinePacket, PixelAspect, PropError, PropKind, PropValue, PropertySpec,
+    OutputSink, PipelinePacket, PixelAspect, PropError, PropKind, PropValue, PropertySpec, Rate,
     RawVideoFormat, SubPictureFormat, TagList, TagNamespace, TextFormat, VideoCodec,
 };
 
@@ -302,6 +306,10 @@ pub struct MkvMuxN {
     /// Per-pad video caps geometry, recorded at configure.
     geometry: Vec<VideoGeometry>,
     frame_ns: Vec<u64>,
+    // per input, the picture period its caps declare, 0 without one
+    default_durations_ns: Vec<u64>,
+    // per input, from its first frame
+    clean_apertures: Vec<Option<CropRectangle>>,
     // per input, from the video keyframe its CodecPrivate came from
     dolby_vision: Vec<Option<DolbyVisionConfig>>,
     agg: InputAggregator<Frame>,
@@ -341,6 +349,8 @@ impl MkvMuxN {
             inits: alloc::vec![None; inputs],
             geometry: alloc::vec![VideoGeometry::default(); inputs],
             frame_ns: alloc::vec![0; inputs],
+            default_durations_ns: alloc::vec![0; inputs],
+            clean_apertures: alloc::vec![None; inputs],
             dolby_vision: alloc::vec![None; inputs],
             agg: InputAggregator::new(inputs),
             deadline: LiveMuxDeadline::default(),
@@ -738,6 +748,33 @@ impl MkvMuxN {
         Ok(())
     }
 
+    fn queue_frame(&mut self, input: usize, mut frame: Frame, now_ns: Option<u64>) {
+        if self
+            .priming
+            .timeline(input)
+            .is_ahead_of_later_segment(&frame.timing)
+        {
+            return;
+        }
+        #[cfg(feature = "metadata")]
+        if !self.priming.has_frame(input) {
+            self.clean_apertures[input] = frame.meta.get::<CropMeta>().map(|crop| crop.rectangle);
+        }
+        let timing = &mut frame.timing;
+        let past_stop_ns = self
+            .priming
+            .end_clip_ns(input, timing.pts_ns, timing.duration_ns);
+        // a frame running past the segment stop or carrying an end discard is written short, which the muxer turns into DiscardPadding
+        timing.duration_ns = timing
+            .duration_ns
+            .saturating_sub(past_stop_ns.max(u64::from(timing.end_discard_ns)));
+        // Matroska blocks have no decode time
+        timing.dts_ns = FrameTiming::DTS_NONE;
+        self.priming.move_to_track_time(input, timing);
+        self.deadline.note_arrival(input, &frame, now_ns);
+        self.composition_delay.push(input, frame);
+    }
+
     /// The SimpleBlock payload for a track and whether it is a keyframe. H.26x is
     /// AVCC length-prefixed (keyframe from the NAL types); VP8/VP9 frames are
     /// stored verbatim (keyframe from the frame header). AAC strips its ADTS
@@ -828,6 +865,17 @@ impl MkvMuxN {
         )
         .await?;
         Ok(())
+    }
+}
+
+fn declared_period_ns(framerate: &Rate) -> u64 {
+    // a stream whose rate is never read keeps the lowest rate of the placeholder
+    const FIXATED_PLACEHOLDER_Q16: u32 = 1 << 16;
+    match framerate {
+        Rate::Fixed(q16) if *q16 != FIXATED_PLACEHOLDER_Q16 => {
+            framerate_q16_period_ns(*q16).unwrap_or(0)
+        }
+        _ => 0,
     }
 }
 
@@ -1091,6 +1139,7 @@ impl MultiInputElement for MkvMuxN {
         if let Some(geometry) = geometry {
             self.geometry[input] = geometry;
             self.frame_ns[input] = frame_period_ns(&absolute_caps.framerate());
+            self.default_durations_ns[input] = declared_period_ns(&absolute_caps.framerate());
         }
         // A text track's `TrackEntry` needs nothing from the stream, so it is
         // ready now: the first cue can be many seconds in, and the Tracks element
@@ -1192,7 +1241,7 @@ impl MultiInputElement for MkvMuxN {
         Box::pin(async move {
             let now_ns = wall_clock_ns();
             match packet {
-                PipelinePacket::DataFrame(mut frame) => {
+                PipelinePacket::DataFrame(frame) => {
                     // Capture this track's init from its first AU before queueing.
                     if let Some(s) = frame.domain.as_system_slice() {
                         let tagged_header = self.inits[input].is_none()
@@ -1228,26 +1277,13 @@ impl MultiInputElement for MkvMuxN {
                             return Ok(());
                         }
                     }
-                    if self
-                        .priming
-                        .timeline(input)
-                        .is_ahead_of_later_segment(&frame.timing)
-                    {
-                        return Ok(());
+                    if self.audio_format(input) == Some(AudioFormat::Opus) {
+                        for packet in self.priming.time_opus_packet(input, frame) {
+                            self.queue_frame(input, packet, now_ns);
+                        }
+                    } else {
+                        self.queue_frame(input, frame, now_ns);
                     }
-                    let timing = &mut frame.timing;
-                    let past_stop_ns =
-                        self.priming
-                            .end_clip_ns(input, timing.pts_ns, timing.duration_ns);
-                    // a frame running past the segment stop or carrying an end discard is written short, which the muxer turns into DiscardPadding
-                    timing.duration_ns = timing
-                        .duration_ns
-                        .saturating_sub(past_stop_ns.max(u64::from(timing.end_discard_ns)));
-                    // Matroska blocks have no decode time
-                    timing.dts_ns = FrameTiming::DTS_NONE;
-                    self.priming.move_to_track_time(input, timing);
-                    self.deadline.note_arrival(input, &frame, now_ns);
-                    self.composition_delay.push(input, frame);
                 }
                 PipelinePacket::Eos => {
                     require_header_config_at_end(
@@ -1257,6 +1293,9 @@ impl MultiInputElement for MkvMuxN {
                         self.agg.queued(input) + self.composition_delay.waiting(input),
                         self.header_config(input),
                     )?;
+                    for packet in self.priming.release_untimed_opus(input) {
+                        self.queue_frame(input, packet, now_ns);
+                    }
                     self.composition_delay.mark_ended(input);
                     self.agg.mark_ended(input)
                 }
@@ -1290,6 +1329,17 @@ impl MultiInputElement for MkvMuxN {
             if !every_track_header_ready(&self.inits, &self.agg) {
                 return Ok(());
             }
+            // a raw video track is ready at configure, and its clean aperture comes with the first frame
+            #[cfg(feature = "metadata")]
+            if self.mux.is_none()
+                && (0..self.inputs).any(|input| {
+                    matches!(self.kinds[input], Some(PadKind::RawVideo(_)))
+                        && !self.priming.has_frame(input)
+                        && !self.agg.is_ended(input)
+                })
+            {
+                return Ok(());
+            }
             if self.mux.is_none() && self.inits.iter().any(Option::is_some) {
                 let subtitle_format = self.settings.subtitle_format;
                 let configs: Vec<MkvTrackConfig> = self
@@ -1309,6 +1359,13 @@ impl MultiInputElement for MkvMuxN {
                     }
                 }
                 for input in 0..self.inputs {
+                    if let Some(shown) = self.clean_apertures[input] {
+                        mux = mux.with_clean_aperture(self.track_index(input), shown);
+                    }
+                    if self.default_durations_ns[input] > 0 {
+                        let duration_ns = self.default_durations_ns[input];
+                        mux = mux.with_default_duration(self.track_index(input), duration_ns);
+                    }
                     if let Some(config) = &self.dolby_vision[input] {
                         mux = mux.with_dolby_vision(self.track_index(input), config);
                     }

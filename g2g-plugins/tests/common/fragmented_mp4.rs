@@ -47,6 +47,7 @@ pub(crate) fn be32(data: &[u8], offset: usize) -> i64 {
 pub(crate) struct Sample {
     pub(crate) decode: i64,
     pub(crate) presentation: i64,
+    pub(crate) duration: i64,
 }
 
 // reads the tfdt version 1 and the trun rows of duration, size, flags and composition offset mp4mux writes
@@ -63,6 +64,7 @@ pub(crate) fn fragment_samples(file: &[u8]) -> Vec<Sample> {
             samples.push(Sample {
                 decode,
                 presentation: decode + offset,
+                duration: be32(row, 0),
             });
             decode += be32(row, 0);
         }
