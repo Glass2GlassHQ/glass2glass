@@ -57,6 +57,9 @@ use alloc::vec::Vec;
 use g2g_core::caps::framerate_q16_period_ns;
 use g2g_core::frame::Frame;
 use g2g_core::log::{short_type_name, Target};
+#[cfg(feature = "metadata")]
+use g2g_core::meta::CropMeta;
+use g2g_core::meta::CropRectangle;
 
 use g2g_core::{
     g2g_error, AudioFormat, ByteStreamEncoding, Caps, CapsConstraint, CapsSet, Chapter, CodecTag,
@@ -305,6 +308,8 @@ pub struct MkvMuxN {
     frame_ns: Vec<u64>,
     // per input, the picture period its caps declare, 0 without one
     default_durations_ns: Vec<u64>,
+    // per input, from its first frame
+    clean_apertures: Vec<Option<CropRectangle>>,
     // per input, from the video keyframe its CodecPrivate came from
     dolby_vision: Vec<Option<DolbyVisionConfig>>,
     agg: InputAggregator<Frame>,
@@ -345,6 +350,7 @@ impl MkvMuxN {
             geometry: alloc::vec![VideoGeometry::default(); inputs],
             frame_ns: alloc::vec![0; inputs],
             default_durations_ns: alloc::vec![0; inputs],
+            clean_apertures: alloc::vec![None; inputs],
             dolby_vision: alloc::vec![None; inputs],
             agg: InputAggregator::new(inputs),
             deadline: LiveMuxDeadline::default(),
@@ -749,6 +755,10 @@ impl MkvMuxN {
             .is_ahead_of_later_segment(&frame.timing)
         {
             return;
+        }
+        #[cfg(feature = "metadata")]
+        if !self.priming.has_frame(input) {
+            self.clean_apertures[input] = frame.meta.get::<CropMeta>().map(|crop| crop.rectangle);
         }
         let timing = &mut frame.timing;
         let past_stop_ns = self
@@ -1319,6 +1329,17 @@ impl MultiInputElement for MkvMuxN {
             if !every_track_header_ready(&self.inits, &self.agg) {
                 return Ok(());
             }
+            // a raw video track is ready at configure, and its clean aperture comes with the first frame
+            #[cfg(feature = "metadata")]
+            if self.mux.is_none()
+                && (0..self.inputs).any(|input| {
+                    matches!(self.kinds[input], Some(PadKind::RawVideo(_)))
+                        && !self.priming.has_frame(input)
+                        && !self.agg.is_ended(input)
+                })
+            {
+                return Ok(());
+            }
             if self.mux.is_none() && self.inits.iter().any(Option::is_some) {
                 let subtitle_format = self.settings.subtitle_format;
                 let configs: Vec<MkvTrackConfig> = self
@@ -1338,6 +1359,9 @@ impl MultiInputElement for MkvMuxN {
                     }
                 }
                 for input in 0..self.inputs {
+                    if let Some(shown) = self.clean_apertures[input] {
+                        mux = mux.with_clean_aperture(self.track_index(input), shown);
+                    }
                     if self.default_durations_ns[input] > 0 {
                         let duration_ns = self.default_durations_ns[input];
                         mux = mux.with_default_duration(self.track_index(input), duration_ns);

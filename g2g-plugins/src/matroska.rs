@@ -37,6 +37,7 @@ use alloc::vec::Vec;
 
 use g2g_core::caps::greatest_common_divisor;
 use g2g_core::log::Target;
+use g2g_core::meta::CropRectangle;
 use g2g_core::time::ticks_to_ns;
 use g2g_core::{
     g2g_warn, AspectRatio, AudioFormat, Chapter, CodecTag, PixelAspect, ProResVariant,
@@ -3049,6 +3050,8 @@ struct TrackEntryAdditions {
     codec_delay_ns: u64,
     // 0 for a track without a known frame rate
     default_duration_ns: u64,
+    // the part of a picture that is shown, `None` for all of it
+    clean_aperture: Option<CropRectangle>,
     // the encoded BlockAdditionMapping, empty for a track without one
     block_addition_mapping: Vec<u8>,
 }
@@ -3149,6 +3152,12 @@ impl MatroskaMuxer {
 
     pub fn with_codec_delay(mut self, track: usize, delay_ns: u64) -> Self {
         self.entry_additions[track].codec_delay_ns = delay_ns;
+        self
+    }
+
+    #[cfg(feature = "std")]
+    pub(crate) fn with_clean_aperture(mut self, track: usize, shown: CropRectangle) -> Self {
+        self.entry_additions[track].clean_aperture = Some(shown);
         self
     }
 
@@ -3665,7 +3674,15 @@ fn tracks_element(
             1 => {
                 let mut v = elem_vec(ID_PIXEL_WIDTH, &uint_bytes(spec.width as u64));
                 v.extend_from_slice(&elem_vec(ID_PIXEL_HEIGHT, &uint_bytes(spec.height as u64)));
-                v.extend_from_slice(&display_elements(spec));
+                let mut shown = *spec;
+                let crop = additions
+                    .clean_aperture
+                    .and_then(|aperture| Some((aperture, pixel_crop_elements(spec, aperture)?)));
+                if let Some((aperture, elements)) = crop {
+                    v.extend_from_slice(&elements);
+                    (shown.width, shown.height) = (aperture.width, aperture.height);
+                }
+                v.extend_from_slice(&display_elements(&shown));
                 if let MkvCodec::RawVideo(format) = spec.codec {
                     let fourcc = crate::uncompressedvideo::raw_video_fourcc(format)
                         .expect("a raw video track is built only for a format with a fourcc");
@@ -3711,6 +3728,33 @@ fn dolby_vision_mapping(config: &crate::dolbyvision::DolbyVisionConfig) -> Vec<u
     mapping.extend_from_slice(&elem_vec(ID_BLOCK_ADD_ID_TYPE, config.config_fourcc()));
     mapping.extend_from_slice(&elem_vec(ID_BLOCK_ADD_ID_EXTRA_DATA, &config.record()));
     elem_vec(ID_BLOCK_ADDITION_MAPPING, &mapping)
+}
+
+// `None` for an aperture that is outside the picture or all of it
+fn pixel_crop_elements(spec: &MkvTrackSpec, shown: CropRectangle) -> Option<Vec<u8>> {
+    const ID_PIXEL_CROP_BOTTOM: u32 = 0x54AA;
+    const ID_PIXEL_CROP_TOP: u32 = 0x54BB;
+    const ID_PIXEL_CROP_LEFT: u32 = 0x54CC;
+    const ID_PIXEL_CROP_RIGHT: u32 = 0x54DD;
+    let bottom = spec
+        .height
+        .checked_sub(shown.top)?
+        .checked_sub(shown.height)?;
+    let right = spec
+        .width
+        .checked_sub(shown.left)?
+        .checked_sub(shown.width)?;
+    if (shown.width, shown.height) == (spec.width, spec.height) {
+        return None;
+    }
+    let elements = [
+        (ID_PIXEL_CROP_BOTTOM, bottom),
+        (ID_PIXEL_CROP_TOP, shown.top),
+        (ID_PIXEL_CROP_LEFT, shown.left),
+        (ID_PIXEL_CROP_RIGHT, right),
+    ]
+    .map(|(id, pixels)| elem_vec(id, &uint_bytes(u64::from(pixels))));
+    Some(elements.concat())
 }
 
 const DISPLAY_UNIT_ASPECT_RATIO: u64 = 3;

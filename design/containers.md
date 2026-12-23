@@ -1067,6 +1067,14 @@ tight. ffmpeg reads tight rows, but gst writes and reads I420 rows padded to
 four bytes per plane, so an odd-width I420 track decodes differently in gst.
 v210 is refused, since ffmpeg reads it only from `V_MS/VFW/FOURCC`.
 
+A video track's frame rate goes out as its `DefaultDuration`, unless the caps still have the
+lowest rate of the negotiation placeholder. A picture whose known duration is more than a
+millisecond off that goes out as a `BlockGroup` with a `BlockDuration`, and with a
+`ReferenceBlock` when it is no keyframe, as gst writes it (`m3320_mkv_picture_durations`).
+With `metadata`, the clean aperture in the first frame's `CropMeta` becomes the
+`PixelCrop` elements, and the display size counts from the cropped picture, as in ffmpeg
+(`m3321_mkv_clean_aperture`). `matroskademux` does not read `PixelCrop`.
+
 Tagged long-tail codecs, DV among them, are remux only. Their in-band
 container header becomes the `CodecPrivate` and is dropped from the blocks.
 A RIFF-tagged video stream goes out as `V_MS/VFW/FOURCC` behind its
@@ -1820,7 +1828,8 @@ end of the track by over 1 ms, the precision of Matroska and FLV timestamps. The
 duration then becomes the time to that next sample, as in ffmpeg and gst, so lost
 frames leave a gap where the stream has it and sound stays beside its video. A sample
 that already left in a fragment keeps its duration, and the next fragment's `tfdt`
-has the right time.
+has the right time. An Opus or FLAC packet without a duration has the length it states itself,
+not the step from the packet before it (`m3316_mp4_opus_durations`).
 
 A raw H.26x stream with B frames has no decode times. The parsers place each
 picture's pts by its order count, with the first picture shown at 0, so the frames
@@ -1859,6 +1868,9 @@ dropped, as gst's `mpegtsmux` and `matroskamux` drop every frame ahead of its se
 The opening frames of reordered video that joins late wait until their decode times are
 known or the live deadline passes, as those of the first tracks do
 (`m3240_late_reordered_video`). One that decodes ahead of time 0 is written at 0.
+Opus packets ahead of a stream's first timestamp wait for it and count back from it by their
+own lengths, as in ffmpeg's demuxers. A packet that would start below 0 is dropped, and a
+stream without any timestamp counts from its segment start (`m3319_untimed_opus`).
 
 A later `Segment` counts too, such as the one at an `#EXT-X-DISCONTINUITY` or at a
 loop. `FirstSegmentTimeline` in `mux.rs` moves the frames behind it onto the timeline
@@ -4076,8 +4088,8 @@ can start decoding at:
 - MPEG-TS: a frame whose `FrameTiming::keyframe` is set.
 - fMP4: a `moof` whose first sample is a sync sample of the lead track, after
   the stream's `ftyp` + `moov`.
-- Matroska (`matroskamux streamable=true`): a frame whose first SimpleBlock is a
-  lead-track keyframe, after the EBML header, Info and Tracks. When the keyframe
+- Matroska (`matroskamux streamable=true`): a frame whose first SimpleBlock or
+  BlockGroup is a lead-track keyframe, after the EBML header, Info and Tracks. When the keyframe
   falls inside a Cluster, the client gets an unknown-size Cluster header with
   the current Cluster's Timestamp ahead of it.
 
