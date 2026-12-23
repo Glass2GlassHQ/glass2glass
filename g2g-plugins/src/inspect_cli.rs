@@ -47,6 +47,7 @@ use g2g_core::runtime::Registry;
 
 use crate::cli_stdout::write_stdout;
 use crate::gst_compat::{element_name_finding, gst_equivalent, gst_name_synonyms, GstEquivalent};
+use crate::plugin_cli::{load_plugins, split_plugin_args};
 
 macro_rules! print_stdout {
     ($($arg:tt)*) => { write_stdout(format_args!($($arg)*)) };
@@ -54,107 +55,6 @@ macro_rules! print_stdout {
 
 macro_rules! println_stdout {
     ($($arg:tt)*) => { write_stdout(format_args!("{}\n", format_args!($($arg)*))) };
-}
-
-/// The plugin arguments, split out of the command line so what is left is the
-/// element name / mode flags.
-#[derive(Default)]
-struct PluginArgs {
-    /// Each `--plugin <path>`: a shared object to load.
-    plugins: Vec<String>,
-    /// Each `--trusted-key <path>`: an Ed25519 public key file.
-    trusted_keys: Vec<String>,
-}
-
-/// Pull every `--plugin` / `--trusted-key` (either spelling) out of `raw`,
-/// returning them and the remaining arguments.
-fn split_plugin_args(raw: Vec<String>) -> (PluginArgs, Vec<String>) {
-    let mut found = PluginArgs::default();
-    let mut rest = Vec::new();
-    let mut iter = raw.into_iter();
-    while let Some(arg) = iter.next() {
-        let flag = ["--plugin", "--trusted-key"]
-            .into_iter()
-            .find(|f| arg == *f || arg.starts_with(&format!("{f}=")));
-        let Some(flag) = flag else {
-            rest.push(arg);
-            continue;
-        };
-        let value = match arg.strip_prefix(&format!("{flag}=")) {
-            Some(inline) => Some(inline.to_string()),
-            None => iter.next(),
-        };
-        match value {
-            Some(path) if flag == "--plugin" => found.plugins.push(path),
-            Some(path) => found.trusted_keys.push(path),
-            None => eprintln!("g2g-inspect: {flag} needs a path argument"),
-        }
-    }
-    (found, rest)
-}
-
-/// Load `$G2G_PLUGIN_PATH` + each `--plugin` path into `reg` so plugin elements
-/// are introspectable. Compiled out without `plugin-loader`.
-#[cfg(all(feature = "plugin-loader", not(feature = "plugin-signing")))]
-fn load_plugins(reg: &mut Registry, args: &PluginArgs) {
-    use crate::plugin_loader;
-    if !args.trusted_keys.is_empty() {
-        eprintln!(
-            "g2g-inspect: built without the `plugin-signing` feature; \
-             --trusted-key cannot be honoured"
-        );
-        process::exit(1);
-    }
-    if let Err(err) = plugin_loader::load_from_env(reg) {
-        eprintln!("g2g-inspect: {err}");
-        process::exit(1);
-    }
-    for path in &args.plugins {
-        if let Err(err) = plugin_loader::load_plugin(path, reg) {
-            eprintln!("g2g-inspect: {err}");
-            process::exit(1);
-        }
-    }
-}
-
-/// The same with signature verification: `--trusted-key` adds to whatever
-/// `$G2G_PLUGIN_TRUSTED_KEYS` names, and the resulting set gates both the path
-/// scan and each explicit `--plugin`.
-#[cfg(feature = "plugin-signing")]
-fn load_plugins(reg: &mut Registry, args: &PluginArgs) {
-    use crate::plugin_loader::{self, default_policy};
-    let fatal = |err: &dyn std::fmt::Display| -> ! {
-        eprintln!("g2g-inspect: {err}");
-        process::exit(1)
-    };
-    let mut trusted = plugin_loader::trusted_keys_from_env().unwrap_or_else(|e| fatal(&e));
-    for path in &args.trusted_keys {
-        if let Err(err) = trusted.trust_key_file(path) {
-            fatal(&err);
-        }
-    }
-    if let Err(err) = plugin_loader::load_from_env_verified(reg, &trusted) {
-        fatal(&err);
-    }
-    for path in &args.plugins {
-        if let Err(err) = plugin_loader::load_plugin_verified(path, reg, &trusted, &default_policy)
-        {
-            fatal(&err);
-        }
-    }
-}
-
-#[cfg(not(feature = "plugin-loader"))]
-fn load_plugins(_reg: &mut Registry, args: &PluginArgs) {
-    if !args.plugins.is_empty()
-        || !args.trusted_keys.is_empty()
-        || std::env::var_os("G2G_PLUGIN_PATH").is_some()
-    {
-        eprintln!(
-            "g2g-inspect: built without the `plugin-loader` feature; \
-             --plugin / --trusted-key / $G2G_PLUGIN_PATH ignored"
-        );
-    }
 }
 
 /// Print the registry (or one element) as JSON: `{"elements":[...]}`. The JSON
@@ -365,7 +265,7 @@ fn coloured_dump(dump: &str) -> String {
 /// Run `g2g-inspect` over `reg` with the command-line `args` (program name
 /// excluded), printing to stdout and exiting the process on an error.
 pub fn run(mut reg: Registry, args: Vec<String>) {
-    let (plugin_args, rest) = split_plugin_args(args);
+    let (plugin_args, rest) = split_plugin_args("g2g-inspect", args);
     // gst-inspect colours a terminal only, and NO_COLOR is the cross-tool switch to turn colour off
     let colour = cfg!(unix)
         && std::io::IsTerminal::is_terminal(&std::io::stdout())
@@ -373,7 +273,7 @@ pub fn run(mut reg: Registry, args: Vec<String>) {
     let shown_dump = |dump: String| if colour { coloured_dump(&dump) } else { dump };
     #[cfg(unix)]
     page_output();
-    load_plugins(&mut reg, &plugin_args);
+    load_plugins("g2g-inspect", &mut reg, &plugin_args);
     let mut args = rest.into_iter();
     match args.next() {
         // No element named: list them all, `name: Long-name` per line, the

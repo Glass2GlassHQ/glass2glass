@@ -46,8 +46,8 @@ use crate::runtime::channel::{
 };
 use crate::runtime::fanin::DynSourceLoop;
 use crate::runtime::graph_runner::{
-    dead_directives, run_source, traced_source_probe, BranchMode, GraphCoordHandle, SinkArmIo,
-    SourceArmIo, TransformArmIo,
+    dead_directives, run_source, traced_source_probe, ArmPlan, BranchMode, GraphCoordHandle,
+    SinkArmIo, SourceArmIo, TransformArmIo,
 };
 use crate::runtime::instrument::{ElementProbe, VisitRecorder};
 use crate::runtime::join::{select2, Either};
@@ -720,49 +720,11 @@ pub(crate) struct LiveTopology<'a> {
     pub(crate) pad_adds: Vec<Option<Receiver<PadAdd>>>,
 }
 
-/// Builds the arm future for an element the mutator spliced in. The cooperative
-/// runner drives it on the caller's executor; the thread-per-arm runner hands it
-/// to its spawner. `done` takes the element back when the arm ends.
-pub(crate) type SpliceSpawn<'a, 'f, 's> = Box<
-    dyn Fn(
-            Box<dyn DynAsyncElement + 'a>,
-            TransformArmIo,
-            Sender<Box<dyn DynAsyncElement + 'a>>,
-        ) -> BoxFuture<'f, Result<u64, G2gError>>
-        + 's,
->;
-
-/// [`SpliceSpawn`] for a replacement sink's arm.
-pub(crate) type SinkSpawn<'a, 'f, 's> = Box<
-    dyn Fn(
-            Box<dyn DynAsyncElement + 'a>,
-            SinkArmIo,
-            Sender<Box<dyn DynAsyncElement + 'a>>,
-        ) -> BoxFuture<'f, Result<u64, G2gError>>
-        + 's,
->;
-
-/// [`SpliceSpawn`] for a replacement source's arm.
-pub(crate) type SourceSpawn<'a, 'f, 's> = Box<
-    dyn Fn(
-            Box<dyn DynSourceLoop + 'a>,
-            SourceArmIo,
-            Sender<Box<dyn DynSourceLoop + 'a>>,
-        ) -> BoxFuture<'f, Result<u64, G2gError>>
-        + 's,
->;
-
-/// How the run driving this mutator starts an arm, one per position the mutator
-/// can put an element in. The two runners differ only in where the arm ends up:
-/// the caller's executor, or a worker thread of its own. `'f` is the arm
-/// future's lifetime, the run's rather than the elements', since the run also
-/// borrows its clock.
-#[allow(missing_debug_implementations)]
-pub(crate) struct MutationSpawn<'a, 'f, 's> {
-    pub(crate) transform: SpliceSpawn<'a, 'f, 's>,
-    pub(crate) sink: SinkSpawn<'a, 'f, 's>,
-    pub(crate) source: SourceSpawn<'a, 'f, 's>,
-}
+/// How the run starts an arm: on the caller's executor, or on a worker thread of
+/// its own. `'f` is the arm future's lifetime, the run's rather than the
+/// elements', since the run also borrows its clock.
+pub(crate) type StartArm<'a, 'f, 's> =
+    dyn Fn(ArmPlan<'a>) -> BoxFuture<'f, Result<u64, G2gError>> + 's;
 
 /// Drive an element the mutator spliced in, handing it back through `done` when
 /// its arm ends. The element stays owned here and its arm runs on a borrow of
@@ -900,7 +862,7 @@ pub(crate) struct MutationService<'a, 'f, 's> {
     edges: Slots<LiveEdge>,
     /// Sends a spliced element's arm into the run's growable join set.
     arms: Sender<BoxFuture<'f, Result<u64, G2gError>>>,
-    spawn: MutationSpawn<'a, 'f, 's>,
+    start_arm: &'s StartArm<'a, 'f, 's>,
     bus: Option<BusHandle>,
     /// The run's position / duration handle, so a replacement source or sink
     /// keeps answering the queries the one it took over from did.
@@ -934,7 +896,7 @@ impl<'a, 'f, 's> MutationService<'a, 'f, 's> {
         rx: Receiver<MutationRequest<'a>>,
         topology: LiveTopology<'a>,
         arms: Sender<BoxFuture<'f, Result<u64, G2gError>>>,
-        spawn: MutationSpawn<'a, 'f, 's>,
+        start_arm: &'s StartArm<'a, 'f, 's>,
         bus: Option<BusHandle>,
         progress: Option<PipelineProgress>,
         dropped: Arc<spin::Mutex<u64>>,
@@ -951,7 +913,7 @@ impl<'a, 'f, 's> MutationService<'a, 'f, 's> {
             nodes: Slots::new(topology.nodes),
             edges: Slots::new(topology.edges),
             arms,
-            spawn,
+            start_arm,
             bus,
             progress,
             dropped,
@@ -1612,7 +1574,11 @@ impl<'a, 'f, 's> MutationService<'a, 'f, 's> {
                 keep_after_eos: self.keep_splices_after_eos,
                 latency: None,
             };
-            let arm = (self.spawn.transform)(element, io, done_tx);
+            let arm = (self.start_arm)(ArmPlan::Transform {
+                element,
+                io,
+                done: Some(done_tx),
+            });
             if self.arms.send(arm).await.is_err() {
                 endpoint.unpark(None);
                 return Err(MutationError::GraphEnded);
@@ -1834,7 +1800,11 @@ impl<'a, 'f, 's> MutationService<'a, 'f, 's> {
             stream_end: None,
             run_end: self.run_end.clone(),
         };
-        let arm = (self.spawn.sink)(element, io, done_tx);
+        let arm = (self.start_arm)(ArmPlan::Sink {
+            element,
+            io,
+            done: Some(done_tx),
+        });
         if self.arms.send(arm).await.is_err() {
             return Err(MutationError::GraphEnded);
         }
@@ -2027,7 +1997,11 @@ impl<'a, 'f, 's> MutationService<'a, 'f, 's> {
             latency: None,
         };
         let properties = PropertyAccess::of_source(&*source);
-        let arm = (self.spawn.source)(source, io, done_tx);
+        let arm = (self.start_arm)(ArmPlan::Source {
+            source,
+            io,
+            done: Some(done_tx),
+        });
         if self.arms.send(arm).await.is_err() {
             return Err(MutationError::GraphEnded);
         }
@@ -2178,7 +2152,11 @@ impl<'a, 'f, 's> MutationService<'a, 'f, 's> {
                 keep_after_eos: false,
                 latency: None,
             };
-            let arm = (self.spawn.transform)(element, io, done_tx);
+            let arm = (self.start_arm)(ArmPlan::Transform {
+                element,
+                io,
+                done: Some(done_tx),
+            });
             if self.arms.send(arm).await.is_err() {
                 return Err(MutationError::GraphEnded);
             }
@@ -2380,7 +2358,11 @@ impl<'a, 'f, 's> MutationService<'a, 'f, 's> {
             latency: None,
         };
         let properties = PropertyAccess::of_source(&*source);
-        let arm = (self.spawn.source)(source, io, done_tx);
+        let arm = (self.start_arm)(ArmPlan::Source {
+            source,
+            io,
+            done: Some(done_tx),
+        });
         if self.arms.send(arm).await.is_err() {
             return Err(MutationError::GraphEnded);
         }

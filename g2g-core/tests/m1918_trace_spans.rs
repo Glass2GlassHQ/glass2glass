@@ -487,6 +487,8 @@ fn elements_a_mutator_adds_record_spans() {
             visits.of(&name).len() >= SPANS_PER_STEP,
             "{name} recorded spans"
         );
+        let poll_ns: u64 = visits.of(&name).iter().map(|visit| visit.poll_ns).sum();
+        assert!(poll_ns > 0, "{name} recorded its poll time");
     }
 }
 
