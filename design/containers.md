@@ -2887,6 +2887,11 @@ metadata, and `icy.rs` takes each block out of the body before a chunk goes
 downstream. The station headers and each title are posted as `BusMessage::Tag` under
 gst's keys: `organization`, `genre`, `location`, `title` and `homepage`.
 
+A SHOUTcast 1 server answers with `ICY 200 OK` in place of an HTTP status line.
+The client allows HTTP/0.9 answers, so hyper hands such a response on as body
+from its first byte, and `httpresponse.rs` reads the status and the headers out
+of it. An HTTP/0.9 answer that does not start with `ICY ` fails the request.
+
 `HttpClientSink` (`httpclientsink.rs`, `http-client-sink` feature) is gst's
 `souphttpclientsink`, whose name is an alias, and sends the stream with PUT
 requests to one URL. A task sends one request for everything queued while the

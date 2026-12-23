@@ -177,7 +177,7 @@ async fn linear_pcm_arrives_as_whole_little_endian_frames() {
         (format, channels, sample_rate),
         (AudioFormat::PcmS16Le, 2, 48_000)
     );
-    assert!(chunks.iter().all(|chunk| chunk.len() % 4 == 0));
+    assert!(chunks.iter().all(|chunk| chunk.len().is_multiple_of(4)));
     let expected: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
     assert_eq!(chunks.concat(), expected);
 }

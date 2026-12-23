@@ -1480,6 +1480,8 @@ pub use webrtc_util::IceTransportPolicy;
 mod abortondrop;
 #[cfg(all(feature = "http-server", feature = "dash"))]
 mod growingfile;
+#[cfg(any(feature = "webrtc", feature = "http-server", feature = "http-src"))]
+mod httphead;
 #[cfg(any(feature = "webrtc", feature = "http-server"))]
 pub(crate) mod httprequest;
 #[cfg(feature = "http-server")]
@@ -2074,6 +2076,8 @@ pub mod httpclientsink;
     feature = "speke"
 ))]
 mod httperror;
+#[cfg(feature = "http-src")]
+mod httpresponse;
 #[cfg(feature = "http-src")]
 pub mod httpsrc;
 #[cfg(feature = "http-src")]

@@ -7,8 +7,8 @@ use alloc::vec::Vec;
 
 use tokio::io::{AsyncRead, AsyncReadExt};
 
-pub(crate) const HEAD_TERMINATOR: &[u8] = b"\r\n\r\n";
-pub(crate) const MAX_HEAD_BYTES: usize = 64 * 1024;
+use crate::httphead::{head_len, HEAD_TERMINATOR, MAX_HEAD_BYTES};
+
 pub(crate) const MAX_BODY_BYTES: usize = 1024 * 1024;
 pub(crate) const READ_CHUNK_BYTES: usize = 4096;
 
@@ -31,10 +31,7 @@ pub(crate) enum RequestError {
 
 /// One complete request from `buf`, `None` until the head and body have arrived.
 pub(crate) fn parse_request(buf: &[u8]) -> Result<Option<HttpRequest>, RequestError> {
-    let head_end = buf
-        .windows(HEAD_TERMINATOR.len())
-        .position(|window| window == HEAD_TERMINATOR);
-    let Some(head_end) = head_end else {
+    let Some(head_end) = head_len(buf) else {
         if buf.len() > MAX_HEAD_BYTES {
             return Err(RequestError::TooLarge);
         }

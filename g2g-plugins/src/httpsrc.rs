@@ -50,12 +50,13 @@ use g2g_core::{
     PipelinePacket, PropError, PropKind, PropValue, PropertySpec, TagList, TagScope,
 };
 use reqwest::cookie::Jar;
-use reqwest::header::{CONTENT_RANGE, CONTENT_TYPE, RANGE};
+use reqwest::header::{CONTENT_RANGE, RANGE};
 use reqwest::StatusCode;
 
 use crate::bytestream::{DeclaredSourceCaps, CAPS_PROPERTY};
 use crate::contenttype::{content_type_caps, linear_pcm};
 use crate::httperror::http_err;
+use crate::httpresponse::HttpResponse;
 use crate::icy::{station_tags, IcyDemux, ICY_METADATA_REQUEST_HEADER};
 use crate::pcmendian::{convert_wire_layout, PcmWire};
 use crate::streamtags::announced;
@@ -124,7 +125,7 @@ pub struct HttpSrc {
 #[derive(Debug)]
 struct NegotiatedResponse {
     client: reqwest::Client,
-    response: reqwest::Response,
+    response: HttpResponse,
     caps: Caps,
 }
 
@@ -136,7 +137,7 @@ enum BodyEnd {
 }
 
 // the whole resource's length: Content-Length of a full answer, or the total a Content-Range names
-fn resource_len(response: &reqwest::Response) -> Option<u64> {
+fn resource_len(response: &HttpResponse) -> Option<u64> {
     // the length of a radio stream includes its metadata, so it bounds no audio position
     if IcyDemux::from_headers(response.headers()).is_some() {
         return None;
@@ -146,10 +147,6 @@ fn resource_len(response: &reqwest::Response) -> Option<u64> {
     }
     let content_range = response.headers().get(CONTENT_RANGE)?.to_str().ok()?;
     content_range.rsplit_once('/')?.1.trim().parse().ok()
-}
-
-fn content_type(response: &reqwest::Response) -> Option<&str> {
-    response.headers().get(CONTENT_TYPE)?.to_str().ok()
 }
 
 // big-endian PCM cut at any byte, converted to whole little-endian sample frames
@@ -182,7 +179,7 @@ impl WirePcm {
 
 // a response body with any SHOUTcast metadata taken out of it and posted as tags
 struct Body {
-    response: reqwest::Response,
+    response: HttpResponse,
     icy: Option<IcyDemux>,
     pcm: Option<WirePcm>,
     bus: Option<BusHandle>,
@@ -190,7 +187,7 @@ struct Body {
 }
 
 impl Body {
-    fn new(response: reqwest::Response, pcm_wire: Option<PcmWire>, bus: Option<BusHandle>) -> Self {
+    fn new(response: HttpResponse, pcm_wire: Option<PcmWire>, bus: Option<BusHandle>) -> Self {
         let icy = IcyDemux::from_headers(response.headers());
         let mut body = Self {
             response,
@@ -217,13 +214,13 @@ impl Body {
 
     // empty for a chunk of metadata alone or a part of a sample, `None` at the end of the body
     async fn chunk(&mut self) -> Result<Option<Vec<u8>>, G2gError> {
-        let Some(bytes) = self.response.chunk().await.map_err(http_err)? else {
+        let Some(bytes) = self.response.chunk().await? else {
             return Ok(None);
         };
         let mut posted = Vec::new();
         let media = match &mut self.icy {
             Some(icy) => icy.audio_of(&bytes, &mut posted),
-            None => bytes.to_vec(),
+            None => bytes,
         };
         for tags in posted {
             self.announce(tags);
@@ -284,12 +281,13 @@ impl HttpSrc {
     fn client(&self) -> Result<reqwest::Client, G2gError> {
         reqwest::Client::builder()
             .cookie_provider(cookie_jar(&self.url, &self.cookies)?)
+            .http09_responses()
             .build()
             .map_err(http_err)
     }
 
-    fn response_caps(&self, response: &reqwest::Response) -> Caps {
-        let content_type = content_type(response).unwrap_or_default();
+    fn response_caps(&self, response: &HttpResponse) -> Caps {
+        let content_type = response.content_type().unwrap_or_default();
         content_type_caps(content_type).unwrap_or_else(|| {
             let assumed = DeclaredSourceCaps::default();
             g2g_warn!(
@@ -333,7 +331,7 @@ impl HttpSrc {
         client: &reqwest::Client,
         start: u64,
         resource_len: Option<u64>,
-    ) -> Result<Option<reqwest::Response>, G2gError> {
+    ) -> Result<Option<HttpResponse>, G2gError> {
         if resource_len.is_some_and(|len| start >= len) {
             return Ok(None);
         }
@@ -357,18 +355,18 @@ impl HttpSrc {
             );
             return Err(G2gError::SeekRefused);
         }
-        Ok(Some(response))
+        HttpResponse::read_head(response).await.map(Some)
     }
 
     async fn stream_body(
         &self,
-        response: reqwest::Response,
+        response: HttpResponse,
         out: &mut dyn OutputSink,
         sequence: &mut u64,
     ) -> Result<BodyEnd, G2gError> {
         let pcm_wire = match self.declared {
             Some(_) => None,
-            None => content_type(&response).and_then(linear_pcm),
+            None => response.content_type().and_then(linear_pcm),
         };
         let mut body = Body::new(response, pcm_wire, self.bus.clone());
         if self.prebuffer_bytes == 0 {
