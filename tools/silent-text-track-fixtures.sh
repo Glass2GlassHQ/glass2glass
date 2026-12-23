@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# Copyright (C) 2026 Aaron Boxer <boxerab@protonmail.com>
+#
+# SPDX-License-Identifier: MPL-2.0
 # Regenerate g2g-plugins/tests/fixtures/silent_text* with ffmpeg and GPAC, two cues 23 seconds apart over 30 seconds of 5 fps video.
 set -euo pipefail
 cd "$(dirname "$0")/../g2g-plugins/tests/fixtures"
