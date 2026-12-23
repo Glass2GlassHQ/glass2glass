@@ -78,7 +78,7 @@ const NANOS_PER_SEC: i64 = 1_000_000_000;
 /// zone means UTC. `None` for anything malformed, so a bad manifest gives no
 /// live edge instead of a wrong one.
 #[cfg(any(feature = "dash", feature = "speke", feature = "onvif"))]
-pub fn parse_utc_time(text: &str) -> Option<i64> {
+pub(crate) fn parse_utc_time(text: &str) -> Option<i64> {
     let text = text.trim();
     let (date, rest) = text.split_once('T')?;
     let mut ymd = date.splitn(3, '-');
