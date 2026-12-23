@@ -7,6 +7,7 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 ## Unreleased
 
 - M3227: `avmux_au` and `wavenc` refuse new caps after the header.
+- M3223: `vulkanvideodec` keeps pictures in order when a stream jumps back to an H.265 CRA picture or an H.264 recovery point.
 - M3211: `avimux` with one input and `aiffmux` refuse new caps after the first frame.
 - M3210: `speed` keeps its timestamps when a segment only lowers its start.
 - M3209: audio parsers, caption extractors and `ffmpegdec` send what they hold ahead of a gap.
