@@ -40,12 +40,12 @@ use g2g_core::{
 use crate::demuxseek::{segment_after_seek, segment_from, with_stream_time};
 use crate::filesink::path_io_err;
 use crate::fmp4::{
-    every_sample_ends_by, fragment_framerate_q16, keyframe_index_for, parse_all_tracks,
-    parse_chapters, parse_fragments, parse_header, parse_progressive, prepend_param_sets,
-    starts_with_param_set, stream_start_ns, track_frame_meta, FragmentStarts, Header, Sample,
-    TrackKind,
+    every_sample_ends_by, fragment_framerate_q16, keyframe_index_for, moov_holds_samples,
+    parse_all_tracks, parse_chapters, parse_fragments, parse_header, parse_progressive,
+    prepend_param_sets, starts_with_param_set, stream_start_ns, track_frame_meta, FragmentStarts,
+    Header, Sample, TrackKind,
 };
-use crate::mp4box::{find_box, parse_ilst_tags};
+use crate::mp4box::{boxes_at, find_box, parse_ilst_tags};
 use crate::streamtags::{announced, send_held, tags_packet};
 use crate::typefind::{framerate_within_placeholder, PLACEHOLDER_FRAMERATE};
 use g2g_core::log::short_type_name;
@@ -278,20 +278,26 @@ impl SourceLoop for Mp4Src {
             // tools write, parsed from the `moov` sample tables instead.
             // No decryptor here: an encrypted (cbcs) file fails loud rather than
             // emitting garbage. Decryption lives in `fmp4demux` (the HLS path).
-            let samples = if find_box(&data, b"moof").is_some() {
-                parse_fragments(
-                    &data,
+            let first_moof =
+                boxes_at(&data).find_map(|(kind, _, at)| (kind == b"moof").then_some(at));
+            let mut samples = if first_moof.is_none()
+                || find_box(&data, b"moov").is_some_and(moov_holds_samples)
+            {
+                parse_progressive(&data, header.timescale, header.codec)?
+            } else {
+                Vec::new()
+            };
+            if let Some(first_moof) = first_moof {
+                samples.extend(parse_fragments(
+                    &data[first_moof..],
                     header.fragment_track(),
-                    0,
+                    first_moof as u64,
                     &mut FragmentStarts::default(),
                     None,
-                )?
-            } else {
-                parse_progressive(&data, header.timescale, header.codec)?
-            };
+                )?);
+            }
             let framerate_q16 = header.framerate_q16.or_else(|| {
-                find_box(&data, b"moof")
-                    .and_then(|moof| fragment_framerate_q16(moof, header.timescale))
+                find_box(&data, b"moof").and_then(|moof| fragment_framerate_q16(moof, header))
             });
             let mut caps_announcement = Some(Caps::CompressedVideo {
                 codec: header.codec,
@@ -429,7 +435,7 @@ impl SourceLoop for Mp4Src {
                     )),
                     timing: FrameTiming {
                         pts_ns: s.pts_ns,
-                        dts_ns: s.pts_ns,
+                        dts_ns: s.dts_ns,
                         duration_ns: s.duration_ns,
                         capture_ns: s.pts_ns,
                         arrival_ns: g2g_core::metrics::monotonic_ns(),

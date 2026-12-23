@@ -157,7 +157,7 @@ struct Sample {
 }
 
 // box read primitives are shared across the MP4 elements.
-use crate::fmp4::{moof_samples, FragmentStarts};
+use crate::fmp4::{moof_samples, trex_defaults, FragmentStarts};
 use crate::mp4box::{be32, find_box, find_path, parse_esds};
 
 fn parse_header(data: &[u8]) -> Result<Header, G2gError> {
@@ -204,12 +204,13 @@ fn parse_header(data: &[u8]) -> Result<Header, G2gError> {
 fn parse_fragments(data: &[u8], timescale: u32) -> Result<Vec<Sample>, G2gError> {
     // the first traf's track is the one this reader takes
     let mut own_track = None;
+    let moov = find_box(data, b"moov");
     let samples = moof_samples(data, 0, &mut FragmentStarts::default(), |track_id| {
-        (*own_track.get_or_insert(track_id) == track_id).then_some((
-            timescale,
-            None,
-            crate::fmp4::SampleDefaults::default(),
-        ))
+        let defaults = moov
+            .zip(track_id)
+            .map(|(moov, track_id)| trex_defaults(moov, track_id))
+            .unwrap_or_default();
+        (*own_track.get_or_insert(track_id) == track_id).then_some((timescale, None, defaults))
     })?;
     Ok(samples
         .into_iter()

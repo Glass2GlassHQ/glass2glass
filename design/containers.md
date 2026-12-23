@@ -1673,7 +1673,7 @@ table is empty (a fragmented init) or the rate falls outside the 1 to 240 fps
 placeholder it negotiated. `mp4src` applies the same rule and announces it in a
 `CapsChanged` before its first sample. A fragmented file has an empty `stts`, so
 `mp4src`, `fmp4demux` and `Mp4DemuxN` read the first fragment's `tfhd`
-`default_sample_duration` instead, and `Mp4DemuxN` falls back to the `trex`
+`default_sample_duration` instead, and fall back to the `trex`
 default when the `tfhd` has none. `fmp4demux` therefore announces its caps at
 the first `moof` rather than at the `moov`. A fragment with no `tfdt` starts where
 the previous fragment of its track ended: `fmp4demux` and `Mp4DemuxN` keep that

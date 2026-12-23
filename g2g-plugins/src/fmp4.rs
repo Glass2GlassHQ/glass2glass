@@ -76,6 +76,7 @@ pub(crate) struct Header {
     pub(crate) clean_aperture: Option<CropRectangle>,
     pub(crate) pixel_aspect: PixelAspect,
     pub(crate) colorimetry: Colorimetry,
+    trex_defaults: SampleDefaults,
 }
 
 /// In-place sample decryptor: given the crypto resolved for a sample (scheme, IV,
@@ -210,6 +211,7 @@ fn first_track_header(data: &[u8], hevc_entries: &[&[u8; 4]]) -> Result<Header, 
         clean_aperture: clean_aperture(entries),
         pixel_aspect: first_entry_pixel_aspect(entries),
         colorimetry: av2_colorimetry(entries),
+        trex_defaults: trex_defaults(moov, tkhd.track_id),
     })
 }
 
@@ -305,11 +307,11 @@ fn constant_framerate_q16(stbl: &[u8], timescale: u32) -> Option<u32> {
     framerate_q16_from_fraction(timescale, constant_delta?).filter(|&q16| q16 > 0)
 }
 
-// a fragmented init leaves stts empty, so the fragment's tfhd declares the sample duration
-pub(crate) fn fragment_framerate_q16(moof: &[u8], timescale: u32) -> Option<u32> {
+// a fragmented init leaves stts empty, so the fragment's tfhd or the trex declares the sample duration
+pub(crate) fn fragment_framerate_q16(moof: &[u8], header: &Header) -> Option<u32> {
     let tfhd = find_path(moof, &[b"traf", b"tfhd"])?;
-    let defaults = tfhd_defaults(tfhd).ok()?;
-    framerate_q16_from_fraction(timescale, defaults.duration).filter(|&q16| q16 > 0)
+    let defaults = tfhd_defaults(tfhd).ok()?.or_trex(header.trex_defaults);
+    framerate_q16_from_fraction(header.timescale, defaults.duration).filter(|&q16| q16 > 0)
 }
 
 // tfhd payload: version/flags, then track_ID
@@ -1080,7 +1082,7 @@ const TREX_DURATION_AT: usize = 12;
 const TREX_SIZE_AT: usize = 16;
 const TREX_FLAGS_AT: usize = 20;
 
-fn trex_defaults(moov: &[u8], track_id: u32) -> SampleDefaults {
+pub(crate) fn trex_defaults(moov: &[u8], track_id: u32) -> SampleDefaults {
     let Some(mvex) = find_box(moov, b"mvex") else {
         return SampleDefaults::default();
     };
@@ -3027,6 +3029,7 @@ pub(crate) struct FragmentTrack<'a> {
     timescale: u32,
     codec: VideoCodec,
     pub(crate) cenc: Option<&'a CencTrack>,
+    trex_defaults: SampleDefaults,
 }
 
 impl Header {
@@ -3036,6 +3039,7 @@ impl Header {
             timescale: self.timescale,
             codec: self.codec,
             cenc: self.cenc.as_ref(),
+            trex_defaults: self.trex_defaults,
         }
     }
 }
@@ -3068,15 +3072,12 @@ pub(crate) fn parse_fragments(
         timescale,
         codec,
         cenc,
+        trex_defaults,
         ..
     } = track;
     let mut own_track = track.track_id.map(Some);
     let stored = moof_samples(data, base_offset, fragment_starts, |track_id| {
-        (*own_track.get_or_insert(track_id) == track_id).then_some((
-            timescale,
-            cenc,
-            SampleDefaults::default(),
-        ))
+        (*own_track.get_or_insert(track_id) == track_id).then_some((timescale, cenc, trex_defaults))
     })?;
     let mut samples = Vec::with_capacity(stored.len());
     for sample in &stored {

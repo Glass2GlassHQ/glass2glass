@@ -254,8 +254,7 @@ impl Fmp4Demux {
             return Ok(());
         };
         let framerate_q16 = header.framerate_q16.or_else(|| {
-            find_box(moof_box, b"moof")
-                .and_then(|moof| fragment_framerate_q16(moof, header.timescale))
+            find_box(moof_box, b"moof").and_then(|moof| fragment_framerate_q16(moof, header))
         });
         let caps = Self::output_caps(
             header.codec,
