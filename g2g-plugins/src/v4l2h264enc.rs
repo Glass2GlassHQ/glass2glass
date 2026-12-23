@@ -7,8 +7,7 @@ use core::mem::{offset_of, size_of};
 
 use g2g_core::memory::MemoryDomain;
 use g2g_core::{
-    BitstreamAlignment, Colorimetry, ElementMetadata, G2gError, PropError, PropValue, PropertySpec,
-    VideoCodec,
+    BitstreamAlignment, ElementMetadata, G2gError, PropError, PropValue, PropertySpec, VideoCodec,
 };
 
 use crate::annexb::{add_emulation_prevention, BitWriter, ANNEX_B_START_CODE};
@@ -426,7 +425,7 @@ mod tests {
     use super::*;
     use crate::annexb::strip_emulation_prevention;
     use crate::h264parse::{parse_h264_pps, parse_h264_sps};
-    use g2g_core::{AsyncElement, PixelAspect, Rate, RawVideoFormat};
+    use g2g_core::{AsyncElement, Colorimetry, PixelAspect, Rate, RawVideoFormat};
 
     const FRAMES_PER_SECOND: u32 = 30;
 
