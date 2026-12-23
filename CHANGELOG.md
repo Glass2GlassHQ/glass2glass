@@ -6,6 +6,43 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M3203: `textoverlay`, `timeoverlay` and `clockoverlay` refuse colors over 32 bits.
+- M3199: `avidemux` with two pads plays a restarted file.
+- M3198: `alphacombine` keeps its alpha when a segment lowers its start.
+- M3197: `togglerecord` records looping segments.
+- M3192: `togglerecord` keeps recording after a seek.
+- M3149: a test runs every fan-out through caps changes, seeks, loops and gaps.
+- M3148: the same test for every fan-in, with events in both arrival orders.
+- M3147: the same test for every transform.
+- M3115: `openexrdec` decodes OpenEXR to 16-bit or 8-bit RGBA.
+- M3114: `objectdetectionoverlay` draws detection boxes with gst's look and properties.
+- M3113: `rsvgdec` decodes SVG and `rsvgoverlay` draws one over the video.
+- M3112: `zxing` reads barcodes and posts them on the bus.
+- M3111: `qroverlay` and `debugqroverlay` draw a text or a description of each frame as a QR code.
+- M3110: `netsim` drops, duplicates, delays and rate-limits packets.
+- M3109: `aesenc` and `aesdec` encrypt and decrypt a stream with AES-CBC.
+- M3105: `videoframe-audiolevel` posts the audio level of each video frame.
+- M3104: `avwait` drops audio and video until a timecode or a running time.
+- M3103: `shapewipe` wipes a picture in along a grey mask.
+- M3102: AYUV video, `alphacolor`, and I420 input in `smptealpha`.
+- M3101: `fieldanalysis` detects interlaced and telecined pictures.
+- M3100: `combdetect` marks combed areas and `ivtc` removes telecine.
+- M3099: Dolby Vision profiles 4 and 7, in one stream or with the enhancement layer in its own MP4 track or MPEG-TS PID.
+- M3098: `mp4mux` writes the Dolby Vision brands and the CMAF ones `dv58`, `dv09`, `dv10`, `chd1` and `clg1`.
+- M3097: Dolby Vision H.264 profile 9 in MP4, Matroska and MPEG-TS, and the `dva1` and `dvav` sample entries.
+- M3096: MP4 writes and reads AC-4 tracks with a `dac4` box.
+- M3095: `ac4parse` splits AC-4 streams and reads channels, rate and frame duration, and `typefind` types `.ac4` files.
+- M3094: `g2g-launch -t` prints the tags on the bus, and Matroska tags lose their NUL padding.
+- M3093: `uriplaylistbin` reports `current-iteration` and `current-uri-index` while it plays.
+- M3092: `uriplaylistbin` plays MPD and HLS items whose audio is separate.
+- M3091: `uriplaylistbin` plays items of different codecs one after the other.
+- M3090: `playbin` holds a live MPD's target latency, and `uridecodebin` does with `keep-target-latency=true`.
+- M3085: `jsongstenc` and `jsongstparse` write and read timed JSON lines.
+- M3084: `regex` replaces text in cues.
+- M3083: `textwrap` breaks text cues into lines.
+- M3082: TTML `seq` containers, `<set>`, `textOutline`, padding and `ebutts:linePadding`, and six more colour names.
+- M3081: `cea708overlay` draws pen colours, window fills and row justification.
+- M3080: `St2110AncSrc` has `open-ended`, which sends a caption when it appears.
 - M3180: the Vulkan, D3D12 and Media Foundation decoders report the field order of interlaced pictures.
 - M3179: the Vulkan and D3D12 AV1 decoders take frames that leave out their reference list.
 - M3178: `vulkanvideodec` refuses an AV1 profile the driver does not decode.
