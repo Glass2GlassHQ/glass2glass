@@ -360,7 +360,7 @@ libraries installed.
 - **`atscmux`:** E-AC-3 audio with its PMT descriptor (tag 0xCC), the event tables
   (EIT, ETT), a rating table (RRT), and the day and hour of the next daylight
   saving change in the STT.
-- **`mxfmux`:** JPEG 2000, ProRes, VC-3 and D-10 pictures, A-law and AES3 sound,
+- **`mxfmux`:** ProRes, VC-3 and D-10 pictures, A-law and AES3 sound,
   VANC, OP-Atom, the picture's colorimetry labels, start timecode from the
   frames, one edit unit for the two fields of an H.264 field picture pair, and
   the AVC-Intra picture coding labels.

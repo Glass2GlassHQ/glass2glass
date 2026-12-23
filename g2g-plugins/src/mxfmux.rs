@@ -5,6 +5,7 @@
 use core::future::Future;
 use core::pin::Pin;
 
+use alloc::borrow::Cow;
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
@@ -12,24 +13,25 @@ use alloc::vec::Vec;
 use g2g_core::log::{short_type_name, Target};
 use g2g_core::memory::{DomainSet, MemoryDomainKind};
 use g2g_core::{
-    g2g_error, g2g_warn, ByteStreamEncoding, Caps, CapsConstraint, CapsSet, ConfigureOutcome, Dim,
-    ElementMetadata, Frame, FrameTiming, G2gError, MultiInputElement, OutputSink, PipelineClock,
-    PipelinePacket, PixelAspect, PropError, PropValue, PropertySpec, Rate, VideoCodec,
+    g2g_error, g2g_warn, ByteStreamEncoding, Caps, CapsConstraint, CapsSet, ColorRange,
+    Colorimetry, ConfigureOutcome, Dim, ElementMetadata, Frame, FrameTiming, G2gError,
+    MultiInputElement, OutputSink, PipelineClock, PipelinePacket, PixelAspect, PropError,
+    PropValue, PropertySpec, Rate, VideoCodec,
 };
 
 use crate::annexb::{h264_nal_type, nal_units_any, strip_emulation_prevention};
 use crate::display_aspect::display_aspect;
 use crate::h264parse::{parse_h264_sps_head, H264_NAL_SPS};
+use crate::jpeg2000::{
+    codestream_of, image_size_fields, jpeg2000_frame_length, ImageSize, Jp2Header,
+};
 use crate::livemux::{wall_clock_ns, LiveMuxDeadline, LIVE_MUX_PROPS};
 use crate::mpeg2video::{parse_sequence_header, sequence_profile};
-use crate::mux::{
-    missing_header_config, push_muxed_bytes, push_muxed_overwrite, refused_input,
-    refused_input_because, video_header_config,
-};
+use crate::mux::{push_muxed_bytes, push_muxed_overwrite, refused_input, refused_input_because};
 use crate::mxf::Rational;
 use crate::mxfwrite::{
-    edit_rate, AvcProfile, ChromaSubsampling, ContentPackage, FileIdentity, MxfWriter,
-    PictureEssence, SoundEssence,
+    edit_rate, AvcProfile, ChromaSubsampling, CodingLabel, ContentPackage, FileIdentity, MxfWriter,
+    PictureCoding, PictureComponents, PictureEssence, SoundEssence,
 };
 
 // sound alone is cut at ffmpeg's and gst's default picture rate
@@ -51,6 +53,7 @@ struct PictureFormat {
     width: u32,
     height: u32,
     pixel_aspect: PixelAspect,
+    colorimetry: Colorimetry,
     edit_rate: Rational,
 }
 
@@ -64,17 +67,19 @@ impl InputFormat {
     fn of(caps: &Caps) -> Option<Self> {
         match caps {
             Caps::CompressedVideo {
-                codec: codec @ (VideoCodec::H264 | VideoCodec::Mpeg2),
+                codec: codec @ (VideoCodec::H264 | VideoCodec::Mpeg2 | VideoCodec::Jpeg2000),
                 width: Dim::Fixed(width),
                 height: Dim::Fixed(height),
                 framerate: Rate::Fixed(framerate),
                 pixel_aspect,
+                colorimetry,
                 ..
             } => Some(Self::Picture(PictureFormat {
                 codec: *codec,
                 width: *width,
                 height: *height,
                 pixel_aspect: *pixel_aspect,
+                colorimetry: *colorimetry,
                 edit_rate: edit_rate(*framerate)?,
             })),
             Caps::Audio {
@@ -369,20 +374,14 @@ impl MxfMux {
             (Some(frame), Some(format)) => {
                 let muxer = short_type_name::<Self>();
                 let unit = frame.domain.require_system_slice(muxer)?;
-                let input = self
-                    .routes
-                    .iter()
-                    .position(|route| matches!(route, Route::Picture));
-                Some((
-                    format.edit_rate,
-                    picture_essence(format, unit).ok_or_else(|| {
-                        missing_header_config(
-                            muxer,
-                            input.unwrap_or(0),
-                            video_header_config(format.codec),
-                        )
-                    })?,
-                ))
+                let picture = picture_essence(format, unit).map_err(|reason| {
+                    g2g_error!(
+                        Target::category(muxer),
+                        "cannot write the picture: {reason}"
+                    );
+                    G2gError::CapsMismatch
+                })?;
+                Some((format.edit_rate, picture))
             }
             _ => None,
         };
@@ -450,6 +449,7 @@ impl MxfMux {
         if !opening.is_empty() {
             push_muxed_bytes(out, opening, FrameTiming::default(), &mut self.emitted).await?;
         }
+        let format = self.picture_format();
         while let Some(samples) = self.next_unit_samples(now_ns) {
             let sounds = self
                 .sounds
@@ -466,12 +466,21 @@ impl MxfMux {
                 Some(frame) => Some(frame.domain.require_system_slice(muxer)?),
                 None => None,
             };
+            let picture = match (picture, format) {
+                (Some(picture), Some(format)) => {
+                    Some(stored_picture(format.codec, picture).ok_or_else(|| {
+                        g2g_error!(Target::category(muxer), "a picture is no JPEG 2000 image");
+                        G2gError::CapsMismatch
+                    })?)
+                }
+                _ => None,
+            };
             let writer = self.writer.as_mut().ok_or(G2gError::NotConfigured)?;
             let timing = match &frame {
                 Some(frame) => FrameTiming {
                     pts_ns: frame.timing.pts_ns,
                     duration_ns: frame.timing.duration_ns,
-                    keyframe: frame.timing.keyframe,
+                    keyframe: frame.timing.keyframe || writer.is_intra_only(),
                     ..FrameTiming::default()
                 },
                 None => FrameTiming {
@@ -480,7 +489,7 @@ impl MxfMux {
                 },
             };
             let package = writer.content_package(ContentPackage {
-                picture,
+                picture: picture.as_deref(),
                 sounds,
                 pts_ns: frame.as_ref().and_then(|frame| frame.timing.pts()),
                 keyframe: timing.keyframe,
@@ -522,42 +531,159 @@ impl MxfMux {
     }
 }
 
-fn picture_essence(format: PictureFormat, unit: &[u8]) -> Option<PictureEssence> {
+fn picture_essence(format: PictureFormat, unit: &[u8]) -> Result<PictureEssence, &'static str> {
     let PictureFormat { width, height, .. } = format;
-    let (across, down) = display_aspect(width, height, format.pixel_aspect)?;
-    let aspect_ratio = (u32::try_from(across).ok()?, u32::try_from(down).ok()?);
-    if format.codec == VideoCodec::Mpeg2 {
-        let header = parse_sequence_header(unit)?;
-        let profile = sequence_profile(unit);
-        return Some(PictureEssence {
-            width,
-            height,
-            aspect_ratio,
-            coding: mpeg2_coding(profile.as_ref().map_or(0, |found| found.profile_and_level)),
-            component_depth: 8,
-            chroma_subsampling: ChromaSubsampling::of_chroma_format(
-                profile.map_or(1, |found| found.chroma_format),
-            ),
-            interlaced: !header.progressive,
-            avc: None,
-        });
-    }
-    let sps = nal_units_any(unit).find(|nal| h264_nal_type(nal) == Some(H264_NAL_SPS))?;
-    let rbsp = strip_emulation_prevention(sps.get(1..)?);
-    let (head, _) = parse_h264_sps_head(&rbsp)?;
-    Some(PictureEssence {
+    let aspect_ratio = display_aspect(width, height, format.pixel_aspect)
+        .and_then(|(across, down)| Some((u32::try_from(across).ok()?, u32::try_from(down).ok()?)))
+        .ok_or("its size has no aspect ratio")?;
+    let range = format.colorimetry.range;
+    let CodedPicture {
+        coding_label,
+        components,
+        interlaced,
+        coding,
+    } = match format.codec {
+        VideoCodec::Mpeg2 => {
+            mpeg2_picture(unit, range).ok_or("it has no MPEG video sequence header")?
+        }
+        VideoCodec::Jpeg2000 => jpeg2000_picture(unit, format.colorimetry)?,
+        _ => avc_picture(unit, range).ok_or("it has no SPS")?,
+    };
+    Ok(PictureEssence {
         width,
         height,
         aspect_ratio,
-        coding: avc_coding(head.profile_idc),
-        component_depth: head.bit_depth_luma_minus8 + 8,
-        chroma_subsampling: ChromaSubsampling::of_chroma_format(head.chroma_format_idc),
+        coding_label,
+        components,
+        interlaced,
+        coding,
+    })
+}
+
+// what the first coded picture says about its stream
+struct CodedPicture {
+    coding_label: CodingLabel,
+    components: PictureComponents,
+    interlaced: bool,
+    coding: PictureCoding,
+}
+
+fn mpeg2_picture(unit: &[u8], range: ColorRange) -> Option<CodedPicture> {
+    let header = parse_sequence_header(unit)?;
+    let profile = sequence_profile(unit);
+    let profile_and_level = profile.as_ref().map_or(0, |found| found.profile_and_level);
+    Some(CodedPicture {
+        coding_label: CodingLabel {
+            version: 0x03,
+            coding: mpeg2_coding(profile_and_level),
+        },
+        components: PictureComponents::LumaAndChroma {
+            depth: 8,
+            subsampling: ChromaSubsampling::of_chroma_format(
+                profile.map_or(1, |found| found.chroma_format),
+            ),
+            range,
+        },
+        interlaced: !header.progressive,
+        coding: PictureCoding::Mpeg2,
+    })
+}
+
+fn avc_picture(unit: &[u8], range: ColorRange) -> Option<CodedPicture> {
+    let sps = nal_units_any(unit).find(|nal| h264_nal_type(nal) == Some(H264_NAL_SPS))?;
+    let rbsp = strip_emulation_prevention(sps.get(1..)?);
+    let (head, _) = parse_h264_sps_head(&rbsp)?;
+    Some(CodedPicture {
+        coding_label: CodingLabel {
+            version: 0x0a,
+            coding: avc_coding(head.profile_idc),
+        },
+        components: PictureComponents::LumaAndChroma {
+            depth: head.bit_depth_luma_minus8 + 8,
+            subsampling: ChromaSubsampling::of_chroma_format(head.chroma_format_idc),
+            range,
+        },
         interlaced: !head.poc.frame_mbs_only_flag,
-        avc: Some(AvcProfile {
+        coding: PictureCoding::Avc(AvcProfile {
             profile: head.profile_idc,
             level: head.level_idc,
         }),
     })
+}
+
+fn jpeg2000_picture(image: &[u8], colorimetry: Colorimetry) -> Result<CodedPicture, &'static str> {
+    const NO_CODESTREAM: &str = "it has no JPEG 2000 codestream";
+    let header = Jp2Header::of(image);
+    if header.palette {
+        return Err("its JP2 palette is outside the codestream, which is all an MXF file has");
+    }
+    let codestream = codestream_of(image).ok_or(NO_CODESTREAM)?;
+    let size = ImageSize::of_codestream(codestream).ok_or(NO_CODESTREAM)?;
+    let colorimetry = match colorimetry {
+        Colorimetry::UNKNOWN => header.colorimetry,
+        colorimetry => colorimetry,
+    };
+    let depth = size.components.iter().map(|c| c.precision).max();
+    let depth = depth.ok_or(NO_CODESTREAM)?;
+    // smpte st 377-1 annex g: X', Y' and Z' of digital cinema
+    const CINEMA_COMPONENTS: &[u8] = &[0xd8, 0xd9, 0xda];
+    let letters: Option<&[u8]> = match size.sampling(colorimetry) {
+        "XYZ" => Some(CINEMA_COMPONENTS),
+        "RGB" => Some(b"RGB"),
+        "RGBA" => Some(b"RGBA"),
+        "" => return Err("its JPEG 2000 components are no picture layout"),
+        _ => None,
+    };
+    let components = match letters {
+        Some(letters) => PictureComponents::PixelLayout(
+            letters.iter().flat_map(|&letter| [letter, depth]).collect(),
+        ),
+        None => {
+            let (across, down) = size.chroma_shift().unwrap_or((0, 0));
+            PictureComponents::LumaAndChroma {
+                depth: depth.into(),
+                subsampling: ChromaSubsampling {
+                    horizontal: 1 << across,
+                    vertical: 1 << down,
+                },
+                range: colorimetry.range,
+            }
+        }
+    };
+    Ok(CodedPicture {
+        coding_label: jpeg2000_coding(size.capabilities),
+        components,
+        // a codestream says nothing about fields
+        interlaced: false,
+        coding: PictureCoding::Jpeg2000 {
+            image_size: image_size_fields(codestream).ok_or(NO_CODESTREAM)?.to_vec(),
+        },
+    })
+}
+
+// the 2K and 4K cinema profiles have their labels, any other Rsiz gets the one ffmpeg writes for JPEG 2000
+fn jpeg2000_coding(capabilities: u16) -> CodingLabel {
+    let (version, profile) = match capabilities {
+        3 => (0x09, 0x03),
+        4 => (0x09, 0x04),
+        _ => (0x07, 0x00),
+    };
+    CodingLabel {
+        version,
+        coding: [0x03, 0x01, 0x01, profile],
+    }
+}
+
+// the bytes an edit unit has of one coded picture
+fn stored_picture(codec: VideoCodec, picture: &[u8]) -> Option<Cow<'_, [u8]>> {
+    if codec != VideoCodec::Jpeg2000 {
+        return Some(Cow::Borrowed(picture));
+    }
+    // a JP2 file can have more boxes behind its codestream
+    let end = jpeg2000_frame_length(picture)
+        .ok()?
+        .unwrap_or(picture.len());
+    codestream_of(&picture[..end]).map(Cow::Borrowed)
 }
 
 // the long gop labels of iso/iec 13818-2's profile and level byte
@@ -690,7 +816,7 @@ impl MultiInputElement for MxfMux {
         ElementMetadata::new(
             "MXF muxer",
             "Codec/Muxer",
-            "Muxes H.264 or MPEG-2 video and PCM audio into an OP1a MXF file",
+            "Muxes H.264, MPEG-2 or JPEG 2000 video and PCM audio into an OP1a MXF file",
             crate::AARON_BOXER,
         )
     }
@@ -834,5 +960,18 @@ mod tests {
         assert_eq!(jumping.pending_samples, 3 * 480);
         let expected = [ten_ms_of(1), ten_ms_of(2), ten_ms_of(3)].concat();
         assert_eq!(jumping.take(3 * 480), expected);
+    }
+
+    #[test]
+    fn a_cinema_codestream_has_its_label_and_its_xyz_layout() {
+        // asdcplib's JP2KEssenceCompression_2K label and pixel layout for digital cinema
+        let image = include_bytes!("../tests/fixtures/jpeg2000_cinema.j2k");
+        let picture = jpeg2000_picture(image, Colorimetry::UNKNOWN).unwrap();
+        assert_eq!(picture.coding_label.version, 0x09);
+        assert_eq!(picture.coding_label.coding, [0x03, 0x01, 0x01, 0x03]);
+        let PictureComponents::PixelLayout(layout) = picture.components else {
+            panic!("cinema pictures are no luma and chroma");
+        };
+        assert_eq!(layout, [0xd8, 12, 0xd9, 12, 0xda, 12]);
     }
 }

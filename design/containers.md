@@ -2402,8 +2402,8 @@ the target's sample. Encrypted essence fails the read.
 
 ### mxfmux
 
-`mxfmux` (`g2g-plugins::mxfmux::MxfMux`) writes an OP1a file: one H.264 or
-MPEG-2 picture track and any number of 16, 24 or 32-bit little-endian PCM sound
+`mxfmux` (`g2g-plugins::mxfmux::MxfMux`) writes an OP1a file: one H.264, MPEG-2
+or JPEG 2000 picture track and any number of 16, 24 or 32-bit little-endian PCM sound
 tracks. `mxfwrite.rs` builds the partitions, header sets and index with the keys
 and tags `mxf.rs` reads.
 
@@ -2430,6 +2430,15 @@ since a local set item is limited to 65535 bytes.
 
 An interlaced stream (`progressive_sequence` or `frame_mbs_only_flag` at 0) is
 described as separate fields with field heights.
+
+A JPEG 2000 edit unit is a bare codestream, as SMPTE ST 422 has it, so a JP2 file
+is cut down to its codestream and one with a palette is refused. The JPEG 2000
+sub-descriptor repeats the first codestream's size marker segment. The 2K and 4K
+cinema profiles (Rsiz 3 and 4) have their picture coding labels, and any other
+Rsiz has the general one, which is also what ffmpeg writes. RGB, RGBA and the
+XYZ of digital cinema get an RGBA descriptor with a pixel layout, luma and chroma
+a CDCI one. A codestream says nothing about fields, so the picture is always
+described as progressive. Every edit unit is a random access point.
 
 `VideoCodec::Jpeg2000` is a JPEG 2000 codestream per frame, GStreamer's
 `image/x-jpc`, decoded by `jpeg2000dec` or `ffmpegdec` (see [decode.md](decode.md)).

@@ -16,6 +16,10 @@ use g2g_plugins::mxfdemux::forwardable_tracks;
 use g2g_plugins::mxfmux::MxfMux;
 use g2g_plugins::registry::default_registry;
 
+#[path = "common/mxf_klvs.rs"]
+mod mxf_klvs;
+use mxf_klvs::klvs;
+
 const VIDEO: &str = "h264_640x480_bframes.h264";
 const VIDEO_FRAMES: usize = 12;
 const SOUND: &str = "sine_8k_stereo_s16le.wav";
@@ -76,30 +80,6 @@ async fn muxed(name: &str, sources: &str) -> Vec<u8> {
     .await
     .unwrap();
     take(&path)
-}
-
-// each klv's file offset, key and value
-fn klvs(file: &[u8]) -> Vec<(usize, &[u8], &[u8])> {
-    let mut found = Vec::new();
-    let mut at = 0;
-    while at < file.len() {
-        let first = file[at + 16];
-        let length_bytes = if first < 0x80 {
-            0
-        } else {
-            usize::from(first & 0x7F)
-        };
-        let value_at = at + 17 + length_bytes;
-        let len = match length_bytes {
-            0 => usize::from(first),
-            _ => file[at + 17..value_at]
-                .iter()
-                .fold(0, |len, &byte| len << 8 | usize::from(byte)),
-        };
-        found.push((at, &file[at..at + 16], &file[value_at..value_at + len]));
-        at = value_at + len;
-    }
-    found
 }
 
 fn u64_at(value: &[u8], at: usize) -> u64 {

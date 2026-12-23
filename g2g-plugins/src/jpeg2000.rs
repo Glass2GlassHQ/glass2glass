@@ -135,7 +135,7 @@ impl ImageSize {
     }
 
     // the names of gst's `sampling` caps field
-    fn sampling(&self, colorimetry: Colorimetry) -> &'static str {
+    pub(crate) fn sampling(&self, colorimetry: Colorimetry) -> &'static str {
         let is_yuv = !matches!(
             colorimetry.matrix,
             MatrixCoefficients::Unknown | MatrixCoefficients::Identity
@@ -173,6 +173,13 @@ impl ImageSize {
             ("profile", PropValue::Uint(u64::from(self.capabilities))),
         ])
     }
+}
+
+// the size marker segment's fields from Rsiz on, for a codestream `ImageSize` reads
+pub(crate) fn image_size_fields(codestream: &[u8]) -> Option<&[u8]> {
+    let segment = codestream.get(2 * MARKER_BYTES..)?;
+    let length = usize::from(be_u16(segment, 0)?);
+    segment.get(..length)?.get(2..)
 }
 
 // walks the marker segments to the tile-parts, whose headers carry their length

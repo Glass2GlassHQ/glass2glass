@@ -5,7 +5,7 @@
 use alloc::vec::Vec;
 
 use g2g_core::caps::{framerate_q16_from_fraction, framerate_q16_to_fraction};
-use g2g_core::{AudioFormat, G2gError};
+use g2g_core::{AudioFormat, ColorRange, G2gError};
 
 use crate::klv::push_ber_length;
 use crate::mxf::*;
@@ -18,6 +18,7 @@ const SOURCE_CLIP: u8 = 0x11;
 const TIMECODE_COMPONENT: u8 = 0x14;
 const MPEG2_VIDEO_DESCRIPTOR: u8 = 0x51;
 const AVC_SUB_DESCRIPTOR: u8 = 0x6e;
+const JPEG2000_SUB_DESCRIPTOR: u8 = 0x5a;
 
 const DATA_DEFINITION_TAG: u16 = 0x0201;
 const STRUCTURAL_COMPONENTS_TAG: u16 = 0x1001;
@@ -35,6 +36,9 @@ const SAMPLED_WIDTH_TAG: u16 = 0x3205;
 const VIDEO_LINE_MAP_TAG: u16 = 0x320d;
 const ASPECT_RATIO_TAG: u16 = 0x320e;
 const FIELD_DOMINANCE_TAG: u16 = 0x3212;
+const BLACK_LEVEL_TAG: u16 = 0x3304;
+const WHITE_LEVEL_TAG: u16 = 0x3305;
+const CHROMA_LEVELS_TAG: u16 = 0x3306;
 const LAST_MODIFIED_DATE_TAG: u16 = 0x3b02;
 const CONTENT_STORAGE_TAG: u16 = 0x3b03;
 const PREFACE_VERSION_TAG: u16 = 0x3b05;
@@ -61,9 +65,16 @@ const DESCRIPTOR_SUB_DESCRIPTORS_TAG: u16 = 0x8100;
 const AVC_DECODING_DELAY_TAG: u16 = 0x8200;
 const AVC_PROFILE_TAG: u16 = 0x8201;
 const AVC_LEVEL_TAG: u16 = 0x8202;
+const JPEG2000_CAPABILITIES_TAG: u16 = 0x8401;
+// the reference grid, the image and the tiles on it, in the order of the size marker segment
+const JPEG2000_GRID_TAGS: [u16; 8] = [
+    0x8402, 0x8403, 0x8404, 0x8405, 0x8406, 0x8407, 0x8408, 0x8409,
+];
+const JPEG2000_COMPONENT_COUNT_TAG: u16 = 0x840a;
+const JPEG2000_COMPONENTS_TAG: u16 = 0x840b;
 
 // the registry version and designator that end each local tag's label
-const PRIMER_ENTRIES: [(u16, u8, u64); 73] = [
+const PRIMER_ENTRIES: [(u16, u8, u64); 88] = [
     (DATA_DEFINITION_TAG, 0x02, 0x0407_0100_0000_0000),
     (COMPONENT_DURATION_TAG, 0x02, 0x0702_0201_0103_0000),
     (STRUCTURAL_COMPONENTS_TAG, 0x02, 0x0601_0104_0609_0000),
@@ -137,6 +148,21 @@ const PRIMER_ENTRIES: [(u16, u8, u64); 73] = [
     (AVC_DECODING_DELAY_TAG, 0x0e, 0x0401_0606_010e_0000),
     (AVC_PROFILE_TAG, 0x0e, 0x0401_0606_010a_0000),
     (AVC_LEVEL_TAG, 0x0e, 0x0401_0606_010d_0000),
+    (BLACK_LEVEL_TAG, 0x01, 0x0401_0503_0300_0000),
+    (WHITE_LEVEL_TAG, 0x01, 0x0401_0503_0400_0000),
+    (CHROMA_LEVELS_TAG, 0x02, 0x0401_0503_0500_0000),
+    (PIXEL_LAYOUT_TAG, 0x02, 0x0401_0503_0600_0000),
+    (JPEG2000_CAPABILITIES_TAG, 0x0a, 0x0401_0603_0100_0000),
+    (JPEG2000_GRID_TAGS[0], 0x0a, 0x0401_0603_0200_0000),
+    (JPEG2000_GRID_TAGS[1], 0x0a, 0x0401_0603_0300_0000),
+    (JPEG2000_GRID_TAGS[2], 0x0a, 0x0401_0603_0400_0000),
+    (JPEG2000_GRID_TAGS[3], 0x0a, 0x0401_0603_0500_0000),
+    (JPEG2000_GRID_TAGS[4], 0x0a, 0x0401_0603_0600_0000),
+    (JPEG2000_GRID_TAGS[5], 0x0a, 0x0401_0603_0700_0000),
+    (JPEG2000_GRID_TAGS[6], 0x0a, 0x0401_0603_0800_0000),
+    (JPEG2000_GRID_TAGS[7], 0x0a, 0x0401_0603_0900_0000),
+    (JPEG2000_COMPONENT_COUNT_TAG, 0x0a, 0x0401_0603_0a00_0000),
+    (JPEG2000_COMPONENTS_TAG, 0x0a, 0x0401_0603_0b00_0000),
 ];
 
 const LABEL_START: [u8; 7] = [0x06, 0x0e, 0x2b, 0x34, 0x01, 0x01, 0x01];
@@ -144,8 +170,9 @@ const TIMECODE_DATA: [u8; 2] = [1, 1];
 const PICTURE_DATA: [u8; 2] = [2, 1];
 const SOUND_DATA: [u8; 2] = [2, 2];
 const MULTIPLE_WRAPPINGS_MAPPING: u8 = 0x7f;
-// smpte st 379-2 element types: an mpeg picture and a wave sound element, one klv per edit unit
-const PICTURE_ELEMENT: u32 = 0x1501_0501;
+// smpte st 379-2 element types, one klv per edit unit
+const MPEG_PICTURE_ELEMENT: u32 = 0x1501_0501;
+const JPEG2000_PICTURE_ELEMENT: u32 = 0x1501_0801;
 const SOUND_ELEMENT: u32 = 0x1600_0100;
 
 const BODY_SID: u32 = 1;
@@ -165,13 +192,73 @@ pub(crate) struct PictureEssence {
     pub(crate) width: u32,
     pub(crate) height: u32,
     pub(crate) aspect_ratio: (u32, u32),
+    pub(crate) coding_label: CodingLabel,
+    pub(crate) components: PictureComponents,
+    pub(crate) interlaced: bool,
+    pub(crate) coding: PictureCoding,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CodingLabel {
+    pub(crate) version: u8,
     // bytes 12 to 15 of the picture coding label
     pub(crate) coding: [u8; 4],
-    pub(crate) component_depth: u32,
-    pub(crate) chroma_subsampling: ChromaSubsampling,
-    pub(crate) interlaced: bool,
-    // `None` for MPEG-2
-    pub(crate) avc: Option<AvcProfile>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum PictureComponents {
+    LumaAndChroma {
+        depth: u32,
+        subsampling: ChromaSubsampling,
+        range: ColorRange,
+    },
+    // each component's letter then its bit depth
+    PixelLayout(Vec<u8>),
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum PictureCoding {
+    Mpeg2,
+    Avc(AvcProfile),
+    // the codestream's size marker segment from Rsiz on
+    Jpeg2000 { image_size: Vec<u8> },
+}
+
+struct PictureMapping {
+    element: u32,
+    container: Label,
+    // the stored size is a multiple of this
+    block: u32,
+}
+
+impl PictureCoding {
+    // every frame is a keyframe
+    pub(crate) fn is_intra_only(&self) -> bool {
+        matches!(self, Self::Jpeg2000 { .. })
+    }
+
+    fn mapping(&self) -> PictureMapping {
+        const VIDEO_STREAM: u8 = 0x60;
+        const FRAME_WRAPPED: u8 = 0x01;
+        const MACROBLOCK: u32 = 16;
+        match self {
+            Self::Mpeg2 => PictureMapping {
+                element: MPEG_PICTURE_ELEMENT,
+                container: container_label(0x02, MPEG_ES_MAPPING, VIDEO_STREAM, FRAME_WRAPPED),
+                block: MACROBLOCK,
+            },
+            Self::Avc(_) => PictureMapping {
+                element: MPEG_PICTURE_ELEMENT,
+                container: container_label(0x0a, AVC_MAPPING, VIDEO_STREAM, FRAME_WRAPPED),
+                block: MACROBLOCK,
+            },
+            Self::Jpeg2000 { .. } => PictureMapping {
+                element: JPEG2000_PICTURE_ELEMENT,
+                container: container_label(0x07, JPEG2000_MAPPING, FRAME_WRAPPED, 0x00),
+                block: 1,
+            },
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -303,6 +390,12 @@ impl MxfWriter {
         }
     }
 
+    pub(crate) fn is_intra_only(&self) -> bool {
+        self.picture
+            .as_ref()
+            .is_some_and(|picture| picture.coding.is_intra_only())
+    }
+
     pub(crate) fn units(&self) -> u64 {
         self.units.len() as u64
     }
@@ -335,8 +428,9 @@ impl MxfWriter {
 
     pub(crate) fn content_package(&mut self, package: ContentPackage<'_>) -> Vec<u8> {
         let mut bytes = Vec::new();
-        if let Some(picture) = package.picture {
-            bytes = klv(&essence_key(PICTURE_ELEMENT), picture);
+        if let (Some(bytes_of_picture), Some(picture)) = (package.picture, &self.picture) {
+            let key = essence_key(picture.coding.mapping().element);
+            bytes = klv(&key, bytes_of_picture);
         }
         let mut sound_offsets = Vec::with_capacity(package.sounds.len());
         for (sound, samples) in package.sounds.iter().enumerate() {
@@ -456,7 +550,11 @@ impl MxfWriter {
 
     fn essence_containers(&self) -> Vec<Label> {
         let mut labels = Vec::new();
-        labels.extend(self.picture.as_ref().map(picture_container));
+        labels.extend(
+            self.picture
+                .as_ref()
+                .map(|picture| picture.coding.mapping().container),
+        );
         if !self.sounds.is_empty() {
             labels.push(sound_container());
         }
@@ -573,10 +671,12 @@ impl MxfWriter {
 
     fn write_track(&self, package: Package, id: u32, duration: i64, out: &mut Vec<u8>) {
         let first_sound_id = FIRST_ESSENCE_TRACK_ID + u32::from(self.picture.is_some());
-        let (data, element) = match id {
-            TIMECODE_TRACK_ID => (TIMECODE_DATA, 0),
-            id if id < first_sound_id => (PICTURE_DATA, PICTURE_ELEMENT),
-            id => (
+        let (data, element) = match (id, &self.picture) {
+            (TIMECODE_TRACK_ID, _) => (TIMECODE_DATA, 0),
+            (FIRST_ESSENCE_TRACK_ID, Some(picture)) => {
+                (PICTURE_DATA, picture.coding.mapping().element)
+            }
+            (id, _) => (
                 SOUND_DATA,
                 self.sound_track_number((id - first_sound_id) as usize),
             ),
@@ -683,43 +783,43 @@ impl MxfWriter {
     }
 
     fn write_picture_descriptor(&self, picture: &PictureEssence, out: &mut Vec<u8>) {
-        const MACROBLOCK: u32 = 16;
         const FULL_FRAME: u8 = 0;
+        let mapping = picture.coding.mapping();
         // a separate fields layout states the height of one field
         let (frame_layout, fields) = match picture.interlaced {
             true => (SEPARATE_FIELDS, 2),
             false => (FULL_FRAME, 1),
         };
         let display_height = picture.height / fields;
-        let stored_height = picture.height.next_multiple_of(MACROBLOCK * fields) / fields;
+        let stored_height = picture.height.next_multiple_of(mapping.block * fields) / fields;
         let mut line_map = Vec::from([0, 0, 0, 2, 0, 0, 0, 4]);
         for line in first_lines(picture) {
             line_map.extend_from_slice(&line.to_be_bytes());
         }
-        let (kind, coding_version) = match picture.avc {
-            Some(_) => (CDCI_DESCRIPTOR, 0x0a),
-            None => (MPEG2_VIDEO_DESCRIPTOR, 0x03),
+        let kind = match (&picture.components, &picture.coding) {
+            (PictureComponents::PixelLayout(_), _) => RGBA_DESCRIPTOR,
+            (_, PictureCoding::Mpeg2) => MPEG2_VIDEO_DESCRIPTOR,
+            _ => CDCI_DESCRIPTOR,
         };
         let mut coding: Label = [0; 16];
         coding[..12].copy_from_slice(&PICTURE_CODING);
-        coding[7] = coding_version;
-        coding[12..].copy_from_slice(&picture.coding);
+        coding[7] = picture.coding_label.version;
+        coding[12..].copy_from_slice(&picture.coding_label.coding);
         let (aspect_width, aspect_height) = picture.aspect_ratio;
-        let chroma = picture.chroma_subsampling;
         let mut descriptor = self
             .set(kind, SET_FIRST_DESCRIPTOR)
             .u32(LINKED_TRACK_ID_TAG, FIRST_ESSENCE_TRACK_ID)
             .rational(SAMPLE_RATE_TAG, self.edit_rate)
-            .item(ESSENCE_CONTAINER_TAG, &picture_container(picture))
-            .u32(STORED_WIDTH_TAG, picture.width.next_multiple_of(MACROBLOCK))
+            .item(ESSENCE_CONTAINER_TAG, &mapping.container)
+            .u32(
+                STORED_WIDTH_TAG,
+                picture.width.next_multiple_of(mapping.block),
+            )
             .u32(STORED_HEIGHT_TAG, stored_height)
             .u32(SAMPLED_WIDTH_TAG, picture.width)
             .u32(SAMPLED_HEIGHT_TAG, display_height)
             .u32(DISPLAY_WIDTH_TAG, picture.width)
             .u32(DISPLAY_HEIGHT_TAG, display_height)
-            .u32(COMPONENT_DEPTH_TAG, picture.component_depth)
-            .u32(HORIZONTAL_SUBSAMPLING_TAG, chroma.horizontal)
-            .u32(VERTICAL_SUBSAMPLING_TAG, chroma.vertical)
             .u8(FRAME_LAYOUT_TAG, frame_layout)
             .item(VIDEO_LINE_MAP_TAG, &line_map)
             .rational(
@@ -730,22 +830,77 @@ impl MxfWriter {
                 },
             )
             .item(PICTURE_CODING_TAG, &coding);
-        if picture.avc.is_some() {
+        descriptor = match &picture.components {
+            PictureComponents::LumaAndChroma {
+                depth,
+                subsampling,
+                range,
+            } => {
+                descriptor = descriptor
+                    .u32(COMPONENT_DEPTH_TAG, *depth)
+                    .u32(HORIZONTAL_SUBSAMPLING_TAG, subsampling.horizontal)
+                    .u32(VERTICAL_SUBSAMPLING_TAG, subsampling.vertical);
+                match reference_levels(*range, *depth) {
+                    Some([black, white, chroma]) => descriptor
+                        .u32(BLACK_LEVEL_TAG, black)
+                        .u32(WHITE_LEVEL_TAG, white)
+                        .u32(CHROMA_LEVELS_TAG, chroma),
+                    None => descriptor,
+                }
+            }
+            PictureComponents::PixelLayout(components) => {
+                const PIXEL_LAYOUT_BYTES: usize = 16;
+                let mut layout = components.clone();
+                layout.resize(PIXEL_LAYOUT_BYTES, 0);
+                descriptor.item(PIXEL_LAYOUT_TAG, &layout)
+            }
+        };
+        let sub_descriptor = self.picture_sub_descriptor(&picture.coding);
+        if sub_descriptor.is_some() {
             descriptor = descriptor.item(
                 DESCRIPTOR_SUB_DESCRIPTORS_TAG,
-                &label_batch(&[self.uid(SET_AVC_SUB_DESCRIPTOR)]),
+                &label_batch(&[self.uid(SET_PICTURE_SUB_DESCRIPTOR)]),
             );
         }
         out.extend(descriptor.finish());
-        if let Some(avc) = picture.avc {
-            const UNKNOWN_DELAY: u8 = 0xff;
-            out.extend(
-                self.set(AVC_SUB_DESCRIPTOR, SET_AVC_SUB_DESCRIPTOR)
+        out.extend(sub_descriptor.into_iter().flatten());
+    }
+
+    fn picture_sub_descriptor(&self, coding: &PictureCoding) -> Option<Vec<u8>> {
+        match coding {
+            PictureCoding::Mpeg2 => None,
+            PictureCoding::Avc(avc) => {
+                const UNKNOWN_DELAY: u8 = 0xff;
+                let set = self
+                    .set(AVC_SUB_DESCRIPTOR, SET_PICTURE_SUB_DESCRIPTOR)
                     .u8(AVC_DECODING_DELAY_TAG, UNKNOWN_DELAY)
                     .u8(AVC_PROFILE_TAG, avc.profile)
-                    .u8(AVC_LEVEL_TAG, avc.level)
-                    .finish(),
-            );
+                    .u8(AVC_LEVEL_TAG, avc.level);
+                Some(set.finish())
+            }
+            PictureCoding::Jpeg2000 { image_size } => {
+                const CAPABILITIES_BYTES: usize = 2;
+                const GRID_BYTES: usize = 4 * JPEG2000_GRID_TAGS.len();
+                const COMPONENT_BYTES: usize = 3;
+                let (capabilities, rest) = image_size.split_at_checked(CAPABILITIES_BYTES)?;
+                let (grid, rest) = rest.split_at_checked(GRID_BYTES)?;
+                let (count, components) = rest.split_at_checked(2)?;
+                let mut set = self
+                    .set(JPEG2000_SUB_DESCRIPTOR, SET_PICTURE_SUB_DESCRIPTOR)
+                    .item(JPEG2000_CAPABILITIES_TAG, capabilities);
+                for (tag, field) in JPEG2000_GRID_TAGS.into_iter().zip(grid.as_chunks::<4>().0) {
+                    set = set.item(tag, field);
+                }
+                let set = set.item(JPEG2000_COMPONENT_COUNT_TAG, count).item(
+                    JPEG2000_COMPONENTS_TAG,
+                    &batch(
+                        components.len() / COMPONENT_BYTES,
+                        COMPONENT_BYTES,
+                        components,
+                    ),
+                );
+                Some(set.finish())
+            }
         }
     }
 
@@ -874,7 +1029,7 @@ const SET_GENERATION: u16 = 3;
 const SET_CONTENT_STORAGE: u16 = 4;
 const SET_CONTAINER_DATA: u16 = 5;
 const SET_MULTIPLE_DESCRIPTOR: u16 = 6;
-const SET_AVC_SUB_DESCRIPTOR: u16 = 7;
+const SET_PICTURE_SUB_DESCRIPTOR: u16 = 7;
 const SET_FIRST_DESCRIPTOR: u16 = 0x0100;
 const SET_FIRST_INDEX_SEGMENT: u16 = 0x4000;
 const TRACK: u16 = 0;
@@ -1033,14 +1188,20 @@ fn sound_container() -> Label {
     container_label(0x01, PCM_MAPPING, FRAME_WRAPPED_WAVE, 0x00)
 }
 
-fn picture_container(picture: &PictureEssence) -> Label {
-    const VIDEO_STREAM: u8 = 0x60;
-    const FRAME_WRAPPED: u8 = 0x01;
-    let (version, mapping) = match picture.avc {
-        Some(_) => (0x0a, AVC_MAPPING),
-        None => (0x02, MPEG_ES_MAPPING),
-    };
-    container_label(version, mapping, VIDEO_STREAM, FRAME_WRAPPED)
+// the black and white level and the number of chroma levels
+fn reference_levels(range: ColorRange, depth: u32) -> Option<[u32; 3]> {
+    if !(8..=16).contains(&depth) {
+        return None;
+    }
+    match range {
+        ColorRange::Limited => Some([
+            16 << (depth - 8),
+            235 << (depth - 8),
+            (224 << (depth - 8)) + 1,
+        ]),
+        ColorRange::Full => Some([0, (1 << depth) - 1, 1 << depth]),
+        _ => None,
+    }
 }
 
 fn data_definition(kind: [u8; 2]) -> Label {
