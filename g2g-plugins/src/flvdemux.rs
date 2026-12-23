@@ -33,6 +33,7 @@ use core::future::Future;
 use core::pin::Pin;
 
 use alloc::boxed::Box;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use alloc::string::String;
@@ -56,7 +57,9 @@ use crate::avidemux::{is_pcm, pcm_alternatives};
 use crate::bereader::{take_be_u16, take_be_u32};
 use crate::demuxseek::{DemuxSeek, SharedSegment, TailRead};
 use crate::flacparse::{native_header_from_streaminfo, parse_streaminfo};
-use crate::flv::{tail_duration_ns, FlvCodec, FlvDemuxer, FlvTrack, FlvUnit, LEGACY_AUDIO_TRACK};
+use crate::flv::{
+    tail_duration_ns, ConfiguredUnit, FlvCodec, FlvDemuxer, FlvTrack, FlvUnit, LEGACY_AUDIO_TRACK,
+};
 use crate::opusparse::{parse_opus_head, OPUS_RATE_HZ};
 use crate::outputselector::push_to_every_port;
 use crate::streamtags::{announced, send_held, HeldTags};
@@ -155,7 +158,7 @@ pub struct FlvDemux {
     emitter: StreamEmitter,
     /// Seek support: app time seeks drive an upstream byte-seek and a
     /// re-sync. Inert unless `with_seek` wired the controllers.
-    seek: DemuxSeek<FlvUnit>,
+    seek: DemuxSeek<ConfiguredUnit>,
 }
 
 #[derive(Debug)]
@@ -164,6 +167,8 @@ struct StreamEmitter {
     track_id: u8,
     /// Video decoder config from the AVC sequence-header tag, once seen.
     video_init: Option<VideoInit>,
+    // the sequence start behind `video_init` and `audio_config`
+    config: Option<Arc<[u8]>>,
     // the AAC `AudioSpecificConfig`, `OpusHead` or native `fLaC` header from the track's sequence start
     audio_config: Option<Vec<u8>>,
     /// Prepend the parameter sets to the next video access unit (the first, and
@@ -188,6 +193,7 @@ impl StreamEmitter {
             stream,
             track_id,
             video_init: None,
+            config: None,
             audio_config: None,
             need_param_sets: true,
             audio_caps_announced: false,
@@ -199,21 +205,26 @@ impl StreamEmitter {
         unit.codec == FlvDemux::selected_codec(self.stream) && unit.track_id == self.track_id
     }
 
-    /// Adopt newly-parsed sequence-header configs from the tag parser.
-    fn sync_configs(&mut self, demux: &FlvDemuxer) {
-        if self.video_init.is_none() {
-            self.video_init = demux
-                .video_config(self.track_id)
-                .and_then(|config| video_init(FlvDemux::selected_codec(self.stream), config));
+    fn adopt_config(&mut self, config: Option<Arc<[u8]>>) {
+        let Some(config) = config.filter(|config| self.config.as_ref() != Some(config)) else {
+            return;
+        };
+        let codec = FlvDemux::selected_codec(self.stream);
+        match codec.track() {
+            FlvTrack::Video => {
+                self.video_init = video_init(codec, &config);
+                self.need_param_sets = true;
+            }
+            FlvTrack::Audio => {
+                // FLV carries FLAC's STREAMINFO body, and the decoders take the native header
+                self.audio_config = match codec {
+                    FlvCodec::Flac => native_header_from_streaminfo(&config),
+                    _ => Some(config.to_vec()),
+                };
+                self.audio_caps_announced = false;
+            }
         }
-        if self.audio_config.is_none() {
-            let config = demux.audio_config(self.track_id);
-            // FLV carries FLAC's STREAMINFO body, and the decoders take the native header
-            self.audio_config = match FlvDemux::selected_codec(self.stream) {
-                FlvCodec::Flac => config.and_then(native_header_from_streaminfo),
-                _ => config.map(<[u8]>::to_vec),
-            };
-        }
+        self.config = Some(config);
     }
 
     /// Convert one AVCC video access unit to Annex-B (honouring the `avcC`'s NAL
@@ -256,7 +267,9 @@ impl StreamEmitter {
     }
 
     // the caps refinement and payloads one unit of this stream becomes
-    fn convert(&mut self, demux: &FlvDemuxer, unit: FlvUnit) -> EmittedUnit {
+    fn convert(&mut self, demux: &FlvDemuxer, configured: ConfiguredUnit) -> EmittedUnit {
+        let ConfiguredUnit { unit, config } = configured;
+        self.adopt_config(config);
         let timing = FrameTiming {
             pts_ns: unit.pts_ns(),
             dts_ns: unit.dts_ns(),
@@ -518,24 +531,25 @@ impl FlvDemux {
     /// PTS/DTS (the FLV millisecond timestamps converted to nanoseconds).
     async fn emit_units(
         &mut self,
-        units: Vec<FlvUnit>,
+        units: Vec<ConfiguredUnit>,
         out: &mut dyn OutputSink,
     ) -> Result<(), G2gError> {
-        for u in units {
+        for configured in units {
+            let u = &configured.unit;
             self.seek.note_track_unit(u.track() as u64, u.pts_ns());
-            if !self.emitter.carries(&u) {
+            if !self.emitter.carries(u) {
                 continue;
             }
             // M362 seek: hold units from the keyframe at/before the target (the
             // FLV frame-type flag) until the target, then a fresh segment and them.
-            let admitted = self
-                .seek
-                .admit_reordered(0, u.pts_ns(), u.dts_ns(), u.keyframe, u);
+            let admitted =
+                self.seek
+                    .admit_reordered(0, u.pts_ns(), u.dts_ns(), u.keyframe, configured);
             if let Some(seg) = admitted.segment {
                 out.push(PipelinePacket::Segment(seg)).await?;
             }
-            for u in admitted {
-                let pts_ns = u.pts_ns();
+            for configured in admitted {
+                let pts_ns = configured.unit.pts_ns();
                 // Stream start: map the first emitted timestamp to running time 0,
                 // as every demuxer opens its stream. A unit presenting earlier than
                 // the stream start lowers it.
@@ -543,7 +557,7 @@ impl FlvDemux {
                 if let Some(seg) = self.seek.lowered_segment(pts_ns).or(opening) {
                     out.push(PipelinePacket::Segment(seg)).await?;
                 }
-                let emitted = self.emitter.convert(&self.demux, u);
+                let emitted = self.emitter.convert(&self.demux, configured);
                 if let Some(caps) = emitted.caps {
                     out.push(PipelinePacket::CapsChanged(caps)).await?;
                 }
@@ -647,8 +661,7 @@ impl AsyncElement for FlvDemux {
                         .require_system_slice(g2g_core::log::short_type_name::<Self>())?;
                     self.demux.push_data(slice);
                     self.announce_tags();
-                    self.emitter.sync_configs(&self.demux);
-                    let units = self.demux.take_units();
+                    let units = self.demux.take_configured_units();
                     self.emit_units(units, out).await?;
                 }
                 // a restarted source ends a stream with a gap, and the next one follows
@@ -675,8 +688,7 @@ impl AsyncElement for FlvDemux {
                     // forwards the EOS itself, so pushing it here would double it
                     // (the second hits a closed sink under a full link).
                     self.announce_tags();
-                    self.emitter.sync_configs(&self.demux);
-                    let units = self.demux.take_units();
+                    let units = self.demux.take_configured_units();
                     self.emit_units(units, out).await?;
                     self.seek.end_and_wait_for_seek(out).await?;
                 }
@@ -790,7 +802,7 @@ pub struct FlvDemuxN {
     takes_any_codec: Vec<bool>,
     segment: SharedSegment,
     emitted: u64,
-    seek: DemuxSeek<FlvUnit>,
+    seek: DemuxSeek<ConfiguredUnit>,
     metadata_duration_ns: Option<u64>,
     tail_duration_ns: Option<u64>,
     tail: TailRead,
@@ -843,34 +855,35 @@ impl FlvDemuxN {
             {
                 *emitter = StreamEmitter::new(stream, unit.track_id);
                 emitter.unannounced_caps = Some(FlvDemux::output_caps(stream));
-                emitter.sync_configs(&self.demux);
             }
         }
     }
 
     async fn route_units(
         &mut self,
-        units: Vec<FlvUnit>,
+        units: Vec<ConfiguredUnit>,
         out: &mut dyn MultiOutputSink,
     ) -> Result<(), G2gError> {
-        for emitter in &mut self.emitters {
-            emitter.sync_configs(&self.demux);
-        }
-        for unit in units {
+        for configured in units {
+            let unit = &configured.unit;
             self.seek
                 .note_track_unit(unit.track() as u64, unit.pts_ns());
-            self.take_codec_from_tag(&unit);
-            let Some(port) = self.emitters.iter().position(|e| e.carries(&unit)) else {
+            self.take_codec_from_tag(unit);
+            let Some(port) = self.emitters.iter().position(|e| e.carries(unit)) else {
                 continue;
             };
-            let admitted =
-                self.seek
-                    .admit_reordered(port, unit.pts_ns(), unit.dts_ns(), unit.keyframe, unit);
+            let admitted = self.seek.admit_reordered(
+                port,
+                unit.pts_ns(),
+                unit.dts_ns(),
+                unit.keyframe,
+                configured,
+            );
             if let Some(seek_segment) = admitted.segment {
                 self.segment.restart_at(seek_segment);
             }
-            for unit in admitted {
-                self.emit_unit(port, unit, out).await?;
+            for configured in admitted {
+                self.emit_unit(port, configured, out).await?;
             }
         }
         Ok(())
@@ -879,14 +892,14 @@ impl FlvDemuxN {
     async fn emit_unit(
         &mut self,
         port: usize,
-        unit: FlvUnit,
+        configured: ConfiguredUnit,
         out: &mut dyn MultiOutputSink,
     ) -> Result<(), G2gError> {
-        let pts_ns = unit.pts_ns();
+        let pts_ns = configured.unit.pts_ns();
         self.segment
             .send_before_unit(port, pts_ns, Some(pts_ns), 0, out)
             .await?;
-        let emitted = self.emitters[port].convert(&self.demux, unit);
+        let emitted = self.emitters[port].convert(&self.demux, configured);
         if let Some(caps) = emitted.caps {
             out.push_to(port, PipelinePacket::CapsChanged(caps)).await?;
         }
@@ -971,7 +984,7 @@ impl MultiOutputElement for FlvDemuxN {
                             self.demux.metadata().and_then(on_metadata_duration_ns);
                         self.seek.set_duration(self.query_duration());
                     }
-                    let units = self.demux.take_units();
+                    let units = self.demux.take_configured_units();
                     // The opening tags usually carry duration before the first media unit.
                     if self.metadata_duration_ns.is_none()
                         && !units.is_empty()
@@ -1015,7 +1028,7 @@ impl MultiOutputElement for FlvDemuxN {
                     {
                         return Ok(());
                     }
-                    let units = self.demux.take_units();
+                    let units = self.demux.take_configured_units();
                     self.route_units(units, out).await?;
                     self.seek
                         .end_ports_and_wait_for_seek(self.emitters.len(), out)

@@ -2196,7 +2196,8 @@ The sequence-header tags are the codec-config side channel. The parser retains
 the `AVCDecoderConfigurationRecord` and `AudioSpecificConfig`, and the element
 uses them the way the MP4 demuxers do: re-framing the AVCC access units to
 Annex-B honouring the `avcC` NAL length-prefix width, with the SPS and PPS
-prepended in-band to the first access unit, ADTS-framing the raw AAC so the
+prepended in-band to the first access unit, and again where a later tag changes
+them, ADTS-framing the raw AAC so the
 audio is self-describing, and announcing the concrete channel layout and sample
 rate via `CapsChanged`. Both extracted elementary streams therefore decode
 standalone, validated against the ffmpeg oracle in both directions in the CI

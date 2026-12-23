@@ -27,6 +27,7 @@
 //! surface its AMF0 metadata via the tag system.
 
 use alloc::collections::BTreeMap;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use crate::bereader::be_u24;
@@ -494,19 +495,33 @@ impl FlvUnit {
     }
 }
 
+// a unit with its track's decoder config in force where the unit is stored
+#[derive(Debug)]
+pub(crate) struct ConfiguredUnit {
+    pub(crate) unit: FlvUnit,
+    pub(crate) config: Option<Arc<[u8]>>,
+}
+
+impl ConfiguredUnit {
+    fn new(unit: FlvUnit, track_configs: &BTreeMap<u8, Arc<[u8]>>) -> Self {
+        let config = track_configs.get(&unit.track_id).cloned();
+        Self { unit, config }
+    }
+}
+
 /// Incremental FLV demuxer: feed bytes with [`push_data`](Self::push_data), drain
 /// completed access units with [`take_units`](Self::take_units).
 #[derive(Debug, Default)]
 pub struct FlvDemuxer {
     buf: Vec<u8>,
     header_done: bool,
-    units: Vec<FlvUnit>,
+    units: Vec<ConfiguredUnit>,
     /// The first `onMetaData` script-tag body, kept so the element can parse its
     /// AMF0 metadata into tags. `None` until a script tag is seen.
     metadata: Option<Vec<u8>>,
     // each video track's latest decoder config record (`avcC`, `hvcC` or `av1C`)
-    video_configs: BTreeMap<u8, Vec<u8>>,
-    audio_configs: BTreeMap<u8, Vec<u8>>,
+    video_configs: BTreeMap<u8, Arc<[u8]>>,
+    audio_configs: BTreeMap<u8, Arc<[u8]>>,
     /// Channels / sample rate the first audio tag's flags declared, for the
     /// codecs that carry no decoder config.
     audio_params: Option<(u8, u32)>,
@@ -525,6 +540,13 @@ impl FlvDemuxer {
 
     /// Take the access units parsed so far, leaving the demuxer ready for more.
     pub fn take_units(&mut self) -> Vec<FlvUnit> {
+        self.take_configured_units()
+            .into_iter()
+            .map(|configured| configured.unit)
+            .collect()
+    }
+
+    pub(crate) fn take_configured_units(&mut self) -> Vec<ConfiguredUnit> {
         core::mem::take(&mut self.units)
     }
 
@@ -535,12 +557,12 @@ impl FlvDemuxer {
 
     // the decoder config record of a video track's sequence start, once seen
     pub fn video_config(&self, track_id: u8) -> Option<&[u8]> {
-        self.video_configs.get(&track_id).map(Vec::as_slice)
+        self.video_configs.get(&track_id).map(|config| &**config)
     }
 
     // the AAC `AudioSpecificConfig` of an audio track's sequence start, once seen
     pub fn audio_config(&self, track_id: u8) -> Option<&[u8]> {
-        self.audio_configs.get(&track_id).map(Vec::as_slice)
+        self.audio_configs.get(&track_id).map(|config| &**config)
     }
 
     /// Channels and sample rate the legacy audio tags declare, for the codecs whose
@@ -594,32 +616,34 @@ impl FlvDemuxer {
                     for packet in ex_video_packets(body).unwrap_or_default() {
                         let Some(composition_offset_ms) = packet.composition_offset_ms else {
                             self.video_configs
-                                .insert(packet.track_id, packet.payload.to_vec());
+                                .insert(packet.track_id, packet.payload.into());
                             continue;
                         };
-                        self.units.push(FlvUnit {
+                        let unit = FlvUnit {
                             codec: packet.codec,
                             data: packet.payload.to_vec(),
                             pts_ms: presentation_ms(timestamp, composition_offset_ms),
                             dts_ms: timestamp,
                             keyframe: packet.keyframe,
                             track_id: packet.track_id,
-                        });
+                        };
+                        self.units
+                            .push(ConfiguredUnit::new(unit, &self.video_configs));
                     }
                 }
                 TAG_VIDEO => {
                     if let Some(config) = video_sequence_header(body) {
-                        self.video_configs
-                            .insert(LEGACY_AUDIO_TRACK, config.to_vec());
+                        self.video_configs.insert(LEGACY_AUDIO_TRACK, config.into());
                     } else if let Some(unit) = video_unit(timestamp, body) {
-                        self.units.push(unit);
+                        self.units
+                            .push(ConfiguredUnit::new(unit, &self.video_configs));
                     }
                 }
                 TAG_AUDIO => {
                     for packet in audio_packets(body) {
                         if packet.config {
                             self.audio_configs
-                                .insert(packet.track_id, packet.payload.to_vec());
+                                .insert(packet.track_id, packet.payload.into());
                             continue;
                         }
                         if self.audio_params.is_none() {
@@ -633,14 +657,16 @@ impl FlvDemuxer {
                                 None
                             };
                         }
-                        self.units.push(FlvUnit {
+                        let unit = FlvUnit {
                             codec: packet.codec,
                             data: packet.payload.to_vec(),
                             pts_ms: timestamp,
                             dts_ms: timestamp,
                             keyframe: true,
                             track_id: packet.track_id,
-                        });
+                        };
+                        self.units
+                            .push(ConfiguredUnit::new(unit, &self.audio_configs));
                     }
                 }
                 _ => {}
