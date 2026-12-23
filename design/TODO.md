@@ -481,7 +481,7 @@ unless it says otherwise.
   time containers and the IMSC image profile.
 - **CEA-708 styling:** draw the pen colours, window fill and row justification of a
   caption stream in `cea708overlay`.
-- **Containers:** `qtmoovrecover`, `pcapparse`.
+- **Containers:** `pcapparse`.
 - **Overlays:** `rsvgoverlay`, `qroverlay` / `debugqroverlay`, `zxing`,
   `objectdetectionoverlay` (vs `analyticsoverlay`).
 - **Video transforms:** `ivtc` / `combdetect`, `fieldanalysis`,

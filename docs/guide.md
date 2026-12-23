@@ -107,6 +107,15 @@ g2g-launch 'videotestsrc num-buffers=30 ! videoconvert ! openh264enc ! h264parse
   mp4mux name=m ! filesink location=sample.mp4'
 ```
 
+A recording cut short by a crash keeps every fragment written before it. This
+rebuilds an H.264 and AAC recording as progressive MP4:
+
+```sh
+g2g-launch 'filesrc location=cut.mp4 ! qtdemux name=d d.video_0 ! h264parse ! m.video_0
+  d.audio_0 ! aacparse ! m.audio_0
+  mp4mux name=m fragmented=false ! filesink location=rebuilt.mp4'
+```
+
 See the container track for codec compatibility, timestamps, seeking,
 segmented recording, and additional demuxers such as MXF. [Containers and byte streams](../design/containers.md)
 
