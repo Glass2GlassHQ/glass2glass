@@ -1058,6 +1058,10 @@ fn feed_access_unit_into(
     input: InputStamp,
     decoded: &mut Vec<DecodedPicture>,
 ) -> Result<u64, G2gError> {
+    // libavcodec takes an empty packet as the end of the stream
+    if packet.size() == 0 {
+        return drain_frames_into(state, cfg, decoded);
+    }
     // libavcodec uses the packet's PTS verbatim; the unit is opaque to
     // the codec layer and is echoed back on the decoded frame. We feed
     // nanoseconds straight through.

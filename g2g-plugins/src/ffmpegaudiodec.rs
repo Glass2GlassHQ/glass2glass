@@ -280,6 +280,10 @@ impl FfmpegAudioDec {
 
     // the ffmpeg CLI logs a unit libavcodec rejects for its content and decodes on
     fn send_unit(&mut self, unit: &[u8]) -> Result<(), G2gError> {
+        // libavcodec takes an empty packet as the end of the stream
+        if unit.is_empty() {
+            return Ok(());
+        }
         let decoder = self.decoder.as_mut().ok_or(G2gError::NotConfigured)?;
         match decoder.send_packet(&Packet::copy(unit)) {
             Ok(()) => Ok(()),
