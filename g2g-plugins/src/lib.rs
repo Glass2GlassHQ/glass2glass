@@ -992,9 +992,9 @@ pub mod inspect_cli;
 // stdout for the command-line tools, ending the process on a closed pipe
 #[cfg(feature = "std")]
 pub mod cli_stdout;
-// the --plugin and --trusted-key arguments of g2g-inspect and g2g-discover
 #[cfg(feature = "std")]
 pub mod perfetto_trace;
+// the --plugin and --trusted-key arguments of g2g-inspect and g2g-discover
 #[cfg(feature = "std")]
 pub mod plugin_cli;
 // Declarative graph format (M578): build a `Graph` from a JSON / YAML document,
