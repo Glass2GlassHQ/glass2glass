@@ -174,6 +174,19 @@ compares the playing position (samples handed out minus the device delay)
 against the start timeline and drops audio or plays silence when it is more than
 10 ms off, since pipewire-alsa loses 5 to 20 ms on an unpause.
 
+`PlayoutStart` also counts the running time the samples it sent have covered. A
+buffer more than 40 ms away from that count, GStreamer's `alignment-threshold`,
+goes out behind a `Retime`: a gap plays as silence, no longer than the buffer has
+until it is due, and time the stream repeats is dropped. GStreamer waits for an
+offset under a second to last `discont-wait`, one second, and g2g does not. The
+count leaves out what skew slaving added or dropped, and a new segment whose
+running time follows on, a loop, moves nothing. A device that ran dry before more
+samples came is compared with the timeline again 100 ms later, with the same
+40 ms.
+
+New caps in mid-stream open a new worker. The old one plays out what it was sent
+first, while the element waits without blocking the executor.
+
 Device counters start near zero, while a `DriftClock` passes its reference, the
 process's monotonic time, through until the first observation, and the pipeline
 base time is read in that window. `DeviceClockOffset` adds the difference between

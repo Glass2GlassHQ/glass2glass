@@ -112,7 +112,7 @@ mod device_worker {
     use alloc::vec::Vec;
 
     use g2g_core::bus::BusHandle;
-    use g2g_core::frame::Frame;
+    use g2g_core::frame::{Frame, FrameTiming};
     use g2g_core::memory::{MemoryDomain, SystemSlice};
     use g2g_core::progress::SinkPosition;
     use g2g_core::{
@@ -127,6 +127,8 @@ mod device_worker {
     pub(crate) enum DeviceCmd {
         Samples(Frame),
         StartAt(StartAt),
+        // the samples after this do not follow on from the ones before
+        Retime(Retime),
         // the device drops what it buffered, and nothing queued before this plays
         Flush,
         SwitchDevice(String),
@@ -157,6 +159,12 @@ mod device_worker {
                     .paused_total_ns()
                     .saturating_sub(self.paused_total_ns)
         }
+    }
+
+    pub(crate) struct Retime {
+        start: StartAt,
+        // negative where the stream repeats time it already covered
+        gap_ns: i128,
     }
 
     #[derive(Debug, Clone, Copy)]
@@ -223,6 +231,16 @@ mod device_worker {
             Some(rest)
         }
 
+        fn silence_frame(self, pts_ns: u64, ns: u64) -> Frame {
+            let samples = ns_to_samples(ns, self.rate) as usize;
+            let bytes = alloc::vec![self.silence; samples * self.bytes_per_frame];
+            let timing = FrameTiming {
+                pts_ns,
+                ..FrameTiming::default()
+            };
+            Frame::from_system_bytes(bytes, timing, 0)
+        }
+
         fn prepend_silence(self, frame: Frame, ns: u64) -> Option<Frame> {
             let samples = ns_to_samples(ns, self.rate);
             let bytes = frame.domain.as_system_slice()?;
@@ -266,10 +284,20 @@ mod device_worker {
     #[cfg(not(target_os = "windows"))]
     const PAUSE_CHECKS_PER_SECOND: u32 = 50;
 
+    // gst audiobasesink alignment-threshold default
+    const ALIGNMENT_THRESHOLD_NS: i128 = 40_000_000;
+
+    #[derive(Debug, Clone, Copy)]
+    struct StreamEnd {
+        running_time_ns: u64,
+        segment: Option<Segment>,
+    }
+
     #[derive(Debug)]
     pub(crate) struct PlayoutStart {
         pacer: PresentationPacer,
         started: bool,
+        stream_end: Option<StreamEnd>,
         held: Vec<Frame>,
     }
 
@@ -280,6 +308,7 @@ mod device_worker {
                     BASE_SINK_PROCESSING_DEADLINE_NS,
                 ),
                 started: false,
+                stream_end: None,
                 held: Vec::new(),
             }
         }
@@ -320,6 +349,7 @@ mod device_worker {
         fn reset(&mut self) {
             self.pacer.flush();
             self.started = false;
+            self.stream_end = None;
             self.held.clear();
         }
 
@@ -336,7 +366,11 @@ mod device_worker {
 
         fn admit(&mut self, frame: Frame, geometry: PcmGeometry) -> Vec<DeviceCmd> {
             if self.started {
-                return Vec::from([DeviceCmd::Samples(frame)]);
+                let retime = self.retime(&frame, geometry).map(DeviceCmd::Retime);
+                return retime
+                    .into_iter()
+                    .chain([DeviceCmd::Samples(frame)])
+                    .collect();
             }
             self.held.push(frame);
             let Some(sync) = self.pacer.clock_sync() else {
@@ -358,21 +392,63 @@ mod device_worker {
             let Some(first_pts) = self.held.first().map(|first| first.timing.pts_ns) else {
                 return Vec::new();
             };
-            let deadline = self.pacer.deadline_ns(first_pts);
-            let held = self.take_held();
-            let Some(deadline_ns) = deadline else {
-                return held;
+            let Some(start) = self.start_at(&sync, first_pts, geometry) else {
+                return self.take_held();
             };
-            let mut cmds = Vec::with_capacity(held.len() + 1);
-            cmds.push(DeviceCmd::StartAt(StartAt {
-                deadline_ns,
+            self.started = true;
+            let mut cmds = Vec::from([DeviceCmd::StartAt(start)]);
+            for frame in core::mem::take(&mut self.held) {
+                cmds.extend(self.admit(frame, geometry));
+            }
+            cmds
+        }
+
+        fn start_at(
+            &mut self,
+            sync: &ClockSync,
+            pts_ns: u64,
+            geometry: PcmGeometry,
+        ) -> Option<StartAt> {
+            Some(StartAt {
+                deadline_ns: self.pacer.deadline_ns(pts_ns)?,
                 paused_total_ns: sync.paused_total_ns(),
-                sync,
+                sync: sync.clone(),
                 segment: self.pacer.segment(),
                 geometry,
-            }));
-            cmds.extend(held);
-            cmds
+            })
+        }
+
+        fn retime(&mut self, frame: &Frame, geometry: PcmGeometry) -> Option<Retime> {
+            let sync = self.pacer.clock_sync()?.clone();
+            let last = self.stream_end.take();
+            let segment = self.pacer.segment();
+            if segment.is_some_and(|segment| segment.rate != 1.0) {
+                return None;
+            }
+            let bytes = frame.domain.as_system_slice()?.len();
+            // correct_frame leaves the length the samples had before skew slaving added or dropped any
+            let duration_ns = match frame.timing.duration_ns {
+                0 => geometry.bytes_to_ns(bytes),
+                uncorrected_ns => uncorrected_ns,
+            };
+            let pts_ns = frame.timing.pts()?;
+            let running_time_ns = self.pacer.running_time(pts_ns)?;
+            let end_after = |start_ns: u64| StreamEnd {
+                running_time_ns: start_ns.saturating_add(duration_ns),
+                segment,
+            };
+            self.stream_end = Some(end_after(running_time_ns));
+            let last = last?;
+            let gap_ns = i128::from(running_time_ns) - i128::from(last.running_time_ns);
+            let discontinuous = gap_ns.abs() > ALIGNMENT_THRESHOLD_NS;
+            if !discontinuous && last.segment == segment {
+                self.stream_end = Some(end_after(last.running_time_ns));
+                return None;
+            }
+            Some(Retime {
+                start: self.start_at(&sync, pts_ns, geometry)?,
+                gap_ns: if discontinuous { gap_ns } else { 0 },
+            })
         }
 
         fn take_held(&mut self) -> Vec<DeviceCmd> {
@@ -438,8 +514,15 @@ mod device_worker {
         spawn: SpawnWorker,
     }
 
+    // a worker still playing the samples of caps that have changed since
+    struct ReplacedWorker {
+        worker: RunningWorker,
+        held: Vec<DeviceCmd>,
+    }
+
     pub(crate) struct PlayoutLink {
         worker: Option<RunningWorker>,
+        replaced: Option<ReplacedWorker>,
         // what opens the device again for a seek after the end of the stream shut it
         worker_spawn: Option<WorkerSpawn>,
         pending_flushes: PendingFlushes,
@@ -460,6 +543,7 @@ mod device_worker {
         pub(crate) fn new(worker_error: G2gError) -> Self {
             Self {
                 worker: None,
+                replaced: None,
                 worker_spawn: None,
                 pending_flushes: PendingFlushes::default(),
                 played_position: PlayedPosition::default(),
@@ -529,8 +613,8 @@ mod device_worker {
                 + Send
                 + 'static,
         {
-            self.abort();
             let geometry = PcmGeometry::of(caps)?;
+            self.replace_worker();
             let thread_name = String::from(thread_name);
             let spawn = move |device: String, gate: PlayoutGate, ready: SyncSender<_>| {
                 let (fallback, open, play) = (fallback.clone(), open.clone(), play.clone());
@@ -542,7 +626,35 @@ mod device_worker {
                 geometry,
                 spawn: Box::new(spawn),
             });
+            // the next buffer opens the device once the replaced worker has played out
+            if self.replaced.is_some() {
+                return Ok(());
+            }
             self.start_worker(output)
+        }
+
+        fn replace_worker(&mut self) {
+            let Some(worker) = self.worker.take() else {
+                return;
+            };
+            if !self.start.started && self.start.held.is_empty() {
+                return;
+            }
+            let held = self.start.take_held();
+            self.start.started = false;
+            self.start.stream_end = None;
+            self.replaced = Some(ReplacedWorker { worker, held });
+        }
+
+        async fn finish_replaced(&mut self) -> Result<(), G2gError> {
+            let Some(ReplacedWorker { mut worker, held }) = self.replaced.take() else {
+                return Ok(());
+            };
+            for cmd in held {
+                worker.link.send(cmd, self.worker_error.clone()).await?;
+            }
+            let error = self.worker_error.clone();
+            worker.link.finish(DeviceCmd::Shutdown, error).await
         }
 
         fn start_worker(&mut self, output: &mut OutputDevice) -> Result<(), G2gError> {
@@ -568,6 +680,7 @@ mod device_worker {
             frame: Frame,
             output: &mut OutputDevice,
         ) -> Result<(), G2gError> {
+            self.finish_replaced().await?;
             if self.worker.is_none() {
                 self.start_worker(output)?;
             }
@@ -584,6 +697,12 @@ mod device_worker {
 
         pub(crate) async fn flush(&mut self) -> Result<(), G2gError> {
             self.played_position.forget();
+            if let Some(replaced) = self.replaced.take() {
+                let error = self.worker_error.clone();
+                self.pending_flushes
+                    .send(&replaced.worker.link, error)
+                    .await?;
+            }
             let Some(worker) = self.worker.as_ref() else {
                 self.worker_spawn.as_ref().ok_or(G2gError::NotConfigured)?;
                 self.start.reset();
@@ -596,16 +715,13 @@ mod device_worker {
         }
 
         pub(crate) async fn finish(&mut self) -> Result<(), G2gError> {
+            self.finish_replaced().await?;
             let Some(mut worker) = self.worker.take() else {
                 return Ok(());
             };
             let error = self.worker_error.clone();
             self.start.send_held(&worker.link, error.clone()).await?;
             worker.link.finish(DeviceCmd::Shutdown, error).await
-        }
-
-        pub(crate) fn abort(&mut self) {
-            self.worker = None;
         }
     }
 
@@ -618,6 +734,24 @@ mod device_worker {
     const RESYNC_SETTLE_NS: u64 = 100_000_000;
     // alsa delay readings through pipewire jitter by about nine milliseconds
     const RESYNC_TOLERANCE_NS: i128 = 10_000_000;
+
+    // a long gap plays as several buffers of silence
+    const SILENCE_BUFFER_NS: u64 = 1_000_000_000;
+
+    #[derive(Debug, Clone, Copy)]
+    struct Resync {
+        at_ns: u64,
+        tolerance_ns: i128,
+    }
+
+    impl Resync {
+        fn once_settled(sync: &ClockSync, tolerance_ns: i128) -> Self {
+            Self {
+                at_ns: sync.now_ns() + RESYNC_SETTLE_NS,
+                tolerance_ns,
+            }
+        }
+    }
 
     pub(crate) trait PausableDevice {
         fn pause(&mut self) -> Result<(), G2gError>;
@@ -636,6 +770,15 @@ mod device_worker {
     }
 
     impl Timeline {
+        fn from_start(start: &StartAt, pts_ns: u64) -> Self {
+            Self {
+                offset_ns: i128::from(start.deadline_ns) - i128::from(pts_ns),
+                paused_total_ns: start.paused_total_ns,
+                segment: start.segment,
+                geometry: start.geometry,
+            }
+        }
+
         fn offset_now_ns(&self, sync: &ClockSync) -> i128 {
             self.offset_ns + i128::from(sync.paused_total_ns().saturating_sub(self.paused_total_ns))
         }
@@ -647,8 +790,9 @@ mod device_worker {
         start: Option<StartAt>,
         sync: Option<ClockSync>,
         timeline: Option<Timeline>,
-        handed_out_end_pts_ns: u64,
-        resync_at_ns: Option<u64>,
+        retime: Option<Retime>,
+        handed_out_end_pts_ns: i128,
+        resync: Option<Resync>,
         // positive drops that much audio from the next buffer, negative plays that much silence first
         correction_ns: i128,
         // commands received while waiting on a start or a pause, played back in order
@@ -667,8 +811,9 @@ mod device_worker {
                 start: None,
                 sync: None,
                 timeline: None,
+                retime: None,
                 handed_out_end_pts_ns: 0,
-                resync_at_ns: None,
+                resync: None,
                 correction_ns: 0,
                 backlog: VecDeque::new(),
                 disconnected: false,
@@ -714,6 +859,7 @@ mod device_worker {
             device: &mut Device,
             mut write: impl FnMut(&mut Device, &[u8]) -> Result<(), G2gError>,
         ) -> Result<(), G2gError> {
+            self.resync_if_dry(device)?;
             let mut unwritten = pcm.len();
             for slice in geometry.pause_check_slices(pcm) {
                 let unwritten_ns = geometry.bytes_to_ns(unwritten);
@@ -724,6 +870,20 @@ mod device_worker {
                 }
                 write(device, slice)?;
                 unwritten -= slice.len();
+            }
+            Ok(())
+        }
+
+        // a device that played out everything before more samples came plays those late
+        pub(crate) fn resync_if_dry(
+            &mut self,
+            device: &impl PausableDevice,
+        ) -> Result<(), G2gError> {
+            let Some(sync) = &self.sync else {
+                return Ok(());
+            };
+            if self.resync.is_none() && device.delay_ns()? == 0 {
+                self.resync = Some(Resync::once_settled(sync, ALIGNMENT_THRESHOLD_NS));
             }
             Ok(())
         }
@@ -766,7 +926,7 @@ mod device_worker {
                 self.wait_for_command(rx, wait.min(COMMAND_CHECK_INTERVAL));
             }
             device.resume()?;
-            self.resync_at_ns = Some(sync.now_ns() + RESYNC_SETTLE_NS);
+            self.resync = Some(Resync::once_settled(&sync, RESYNC_TOLERANCE_NS));
             Ok(true)
         }
 
@@ -776,17 +936,17 @@ mod device_worker {
             device: &impl PausableDevice,
             unwritten_ns: u64,
         ) -> Result<(), G2gError> {
-            let (Some(resync_at_ns), Some(timeline)) = (self.resync_at_ns, self.timeline) else {
+            let (Some(resync), Some(timeline)) = (self.resync, self.timeline) else {
                 return Ok(());
             };
             let now_ns = sync.now_ns();
-            if now_ns < resync_at_ns {
+            if now_ns < resync.at_ns {
                 return Ok(());
             }
-            self.resync_at_ns = None;
+            self.resync = None;
             let playing_pts_ns = self.playing_pts_ns(device, unwritten_ns)?;
             let late_ns = i128::from(now_ns) - playing_pts_ns - timeline.offset_now_ns(sync);
-            if late_ns.abs() > RESYNC_TOLERANCE_NS {
+            if late_ns.abs() > resync.tolerance_ns {
                 self.correction_ns = late_ns;
             }
             Ok(())
@@ -798,7 +958,7 @@ mod device_worker {
             unwritten_ns: u64,
         ) -> Result<i128, G2gError> {
             let not_yet_played_ns = unwritten_ns + device.delay_ns()?;
-            Ok(i128::from(self.handed_out_end_pts_ns) - i128::from(not_yet_played_ns))
+            Ok(self.handed_out_end_pts_ns - i128::from(not_yet_played_ns))
         }
 
         pub(crate) fn publish_played_position(
@@ -839,14 +999,17 @@ mod device_worker {
         fn admit(&mut self, cmd: DeviceCmd, rx: &CommandReceiver<DeviceCmd>) -> Option<DeviceStep> {
             match cmd {
                 // samples queued ahead of a flush belong to the position before a seek
-                DeviceCmd::Samples(_) | DeviceCmd::StartAt(_) if self.pending_flushes.pending() => {
+                DeviceCmd::Samples(_) | DeviceCmd::StartAt(_) | DeviceCmd::Retime(_)
+                    if self.pending_flushes.pending() =>
+                {
                     None
                 }
                 DeviceCmd::Flush => {
                     self.pending_flushes.0.fetch_sub(1, Ordering::AcqRel);
                     self.start = None;
+                    self.retime = None;
                     self.timeline = None;
-                    self.resync_at_ns = None;
+                    self.resync = None;
                     self.correction_ns = 0;
                     Some(DeviceStep::Flush)
                 }
@@ -855,18 +1018,60 @@ mod device_worker {
                     self.start = Some(start);
                     None
                 }
+                // nothing has played yet, so the samples after this start the stream
+                DeviceCmd::Retime(retime) if self.start.is_some() => {
+                    self.start = Some(retime.start);
+                    None
+                }
+                DeviceCmd::Retime(retime) => {
+                    self.retime = Some(retime);
+                    None
+                }
                 DeviceCmd::Samples(frame) => {
                     let frame = self.start_playing(frame, rx)?;
-                    let frame = self.correct(frame)?;
-                    if let Some(timeline) = self.timeline {
-                        self.handed_out_end_pts_ns =
-                            frame.timing.pts_ns + timeline.geometry.duration_ns(&frame);
+                    self.apply_retime(frame.timing.pts_ns);
+                    if let Some(silence) = self.long_silence_before(&frame) {
+                        self.backlog.push_front(DeviceCmd::Samples(frame));
+                        return Some(DeviceStep::Samples(silence));
                     }
-                    Some(DeviceStep::Samples(frame))
+                    if let Some(timeline) = self.timeline {
+                        self.handed_out_end_pts_ns = i128::from(frame.timing.pts_ns)
+                            + i128::from(timeline.geometry.duration_ns(&frame));
+                    }
+                    self.correct(frame).map(DeviceStep::Samples)
                 }
                 DeviceCmd::SwitchDevice(device) => Some(DeviceStep::SwitchDevice(device)),
                 DeviceCmd::Shutdown => Some(DeviceStep::Shutdown),
             }
+        }
+
+        fn apply_retime(&mut self, pts_ns: u64) {
+            let Some(Retime { start, gap_ns }) = self.retime.take() else {
+                return;
+            };
+            self.timeline = Some(Timeline::from_start(&start, pts_ns));
+            if gap_ns == 0 {
+                return;
+            }
+            // a device that ran dry in the gap has already been silent for part of it
+            let until_due_ns = start
+                .deadline_after_pauses_ns()
+                .saturating_sub(start.sync.now_ns());
+            self.correction_ns -= gap_ns.min(i128::from(until_due_ns));
+            self.resync = Some(Resync::once_settled(&start.sync, ALIGNMENT_THRESHOLD_NS));
+        }
+
+        fn long_silence_before(&mut self, frame: &Frame) -> Option<Frame> {
+            let timeline = self.timeline?;
+            let step_ns = i128::from(SILENCE_BUFFER_NS);
+            if self.correction_ns >= -step_ns {
+                return None;
+            }
+            let silence_start_ns = i128::from(frame.timing.pts_ns) + self.correction_ns;
+            self.correction_ns += step_ns;
+            self.handed_out_end_pts_ns = silence_start_ns + step_ns;
+            let pts_ns = u64::try_from(silence_start_ns).unwrap_or(0);
+            Some(timeline.geometry.silence_frame(pts_ns, SILENCE_BUFFER_NS))
         }
 
         fn start_playing(
@@ -895,13 +1100,8 @@ mod device_worker {
             }
             let deadline_ns = start.deadline_after_pauses_ns();
             let now_ns = start.sync.now_ns();
-            self.timeline = Some(Timeline {
-                offset_ns: i128::from(start.deadline_ns) - i128::from(frame.timing.pts_ns),
-                paused_total_ns: start.paused_total_ns,
-                segment: start.segment,
-                geometry: start.geometry,
-            });
-            self.resync_at_ns = Some(now_ns + RESYNC_SETTLE_NS);
+            self.timeline = Some(Timeline::from_start(&start, frame.timing.pts_ns));
+            self.resync = Some(Resync::once_settled(&start.sync, RESYNC_TOLERANCE_NS));
             let late_ns = now_ns.saturating_sub(deadline_ns);
             if late_ns < START_LATENESS_KEPT_NS {
                 return Some(frame);
@@ -1052,6 +1252,7 @@ mod device_worker {
             match gate.recv(rx) {
                 Ok(None | Some(DeviceStep::Flush)) => {}
                 Ok(Some(DeviceStep::Samples(frame))) => {
+                    gate.resync_if_dry(&NoDevice).ok()?;
                     let bytes = (fallback.payload_len)(&frame)? as u64;
                     let unconsumed_ns = (u128::from(bytes) * 1_000_000_000
                         / u128::from(fallback.bytes_per_second))
@@ -1492,6 +1693,7 @@ mod tests {
                 |(), rx, gate| loop {
                     match gate.recv(rx) {
                         Ok(Some(DeviceStep::Samples(frame))) => {
+                            gate.resync_if_dry(&device).unwrap();
                             gate.pause_or_resync(rx, &mut device, 0).unwrap();
                             let pts_ns = frame.timing.pts_ns;
                             let len = frame.domain.as_system_slice().unwrap().len();
@@ -1816,6 +2018,252 @@ mod tests {
 
         assert_eq!(*played.lock().unwrap(), [0, seek_target]);
         assert_eq!(opens.load(Ordering::SeqCst), 2);
+    }
+
+    fn total_bytes(events: &[DeviceEvent]) -> usize {
+        events
+            .iter()
+            .map(|event| match event {
+                DeviceEvent::Samples { len, .. } => *len,
+                _ => 0,
+            })
+            .sum()
+    }
+
+    // what a device was handed for `frames`, with a clock that stands at the first one's deadline
+    fn handed_out(frames: Vec<(g2g_core::Segment, Frame)>) -> Vec<DeviceEvent> {
+        const BASE_NS: u64 = 1_000_000_000;
+        let manual = crate::testutil::ManualClock::default();
+        manual.set(BASE_NS);
+        let anchor = g2g_core::clock::PlayAnchor::new();
+        anchor.stamp(BASE_NS);
+        let mut start = playing_start(&manual, &anchor);
+        let (open_tx, open_rx) = sync_channel::<()>(1);
+        open_tx.send(()).unwrap();
+        let (mut link, log) = spawn_recording_worker(PendingFlushes::default(), open_rx);
+        g2g_core::runtime::block_on(async {
+            for (segment, frame) in frames {
+                start.set_segment(segment);
+                start.send(&link, frame, stereo_s16(), err()).await.unwrap();
+            }
+            link.finish(DeviceCmd::Shutdown, err()).await.unwrap();
+        });
+        events(&log)
+    }
+
+    #[test]
+    fn a_gap_in_the_timestamps_plays_as_silence() {
+        const BUFFER_BYTES: usize = 4_800;
+        // the second buffer opens after 2.5 seconds
+        const GAP_END_NS: u64 = 2_500_000_000;
+        const GAP_END_BYTES: usize = 120_000 * STEREO_S16_BYTES_PER_FRAME;
+        let segment = g2g_core::Segment::new();
+        let handed_out = handed_out(Vec::from([
+            (segment, pcm_frame(0, BUFFER_BYTES)),
+            (segment, pcm_frame(GAP_END_NS, BUFFER_BYTES)),
+        ]));
+        assert_eq!(total_bytes(&handed_out), GAP_END_BYTES + BUFFER_BYTES);
+    }
+
+    #[test]
+    fn timestamps_that_go_back_drop_the_repeated_samples() {
+        const BUFFER_BYTES: usize = 48_000;
+        const REPEATED_BYTES: usize = 9_600;
+        let segment = g2g_core::Segment::new();
+        let second_pts = buffer_ns(BUFFER_BYTES - REPEATED_BYTES);
+        let handed_out = handed_out(Vec::from([
+            (segment, pcm_frame(0, BUFFER_BYTES)),
+            (segment, pcm_frame(second_pts, BUFFER_BYTES)),
+        ]));
+        assert_eq!(total_bytes(&handed_out), 2 * BUFFER_BYTES - REPEATED_BYTES);
+    }
+
+    #[test]
+    fn timestamps_rounded_to_a_millisecond_move_no_samples() {
+        const BUFFER_BYTES: usize = 1_024 * STEREO_S16_BYTES_PER_FRAME;
+        const NS_PER_MS: u64 = 1_000_000;
+        const BUFFERS: u64 = 500;
+        let segment = g2g_core::Segment::new();
+        let frames = (0..BUFFERS)
+            .map(|index| {
+                let exact_ns = buffer_ns(BUFFER_BYTES) * index;
+                let rounded_ns = exact_ns / NS_PER_MS * NS_PER_MS;
+                (segment, pcm_frame(rounded_ns, BUFFER_BYTES))
+            })
+            .collect();
+        let handed_out = handed_out(frames);
+        assert_eq!(handed_out.len() as u64, BUFFERS);
+        assert_eq!(total_bytes(&handed_out), BUFFERS as usize * BUFFER_BYTES);
+    }
+
+    #[test]
+    fn a_loop_back_to_the_start_drops_nothing() {
+        const BUFFER_BYTES: usize = 48_000;
+        let first = g2g_core::Segment::new();
+        let again = g2g_core::Segment {
+            base: buffer_ns(BUFFER_BYTES),
+            ..first
+        };
+        let handed_out = handed_out(Vec::from([
+            (first, pcm_frame(0, BUFFER_BYTES)),
+            (again, pcm_frame(0, BUFFER_BYTES)),
+        ]));
+        assert_eq!(total_bytes(&handed_out), 2 * BUFFER_BYTES);
+    }
+
+    #[test]
+    fn audio_that_arrives_after_the_device_ran_dry_is_dropped_up_to_the_clock() {
+        const BASE_NS: u64 = 1_000_000_000;
+        const STALL_NS: u64 = 500_000_000;
+        const SETTLED_NS: u64 = 150_000_000;
+        const BUFFER_BYTES: usize = 96_000;
+        let manual = crate::testutil::ManualClock::default();
+        manual.set(BASE_NS);
+        let anchor = g2g_core::clock::PlayAnchor::new();
+        anchor.stamp(BASE_NS);
+        let mut start = playing_start(&manual, &anchor);
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let delay_ns = Arc::new(AtomicU64::new(0));
+        let mut link = spawn_pausing_worker(
+            RecordingDevice {
+                log: Arc::clone(&log),
+                clock: crate::testutil::ManualClock(Arc::clone(&manual.0)),
+                left_to_play_ns: 0,
+                delay_ns: Arc::clone(&delay_ns),
+            },
+            PendingFlushes::default(),
+        );
+        let geometry = stereo_s16();
+        let buffer = buffer_ns(BUFFER_BYTES);
+        let send = async |start: &mut PlayoutStart, link: &WorkerLink<DeviceCmd>, index: u64| {
+            let frame = pcm_frame(index * buffer, BUFFER_BYTES);
+            start.send(link, frame, geometry, err()).await.unwrap();
+        };
+        g2g_core::runtime::block_on(async {
+            send(&mut start, &link, 0).await;
+            wait_for(&log, 1);
+            // the start's resync finds the second buffer on time
+            manual.set(BASE_NS + buffer);
+            delay_ns.store(buffer, Ordering::SeqCst);
+            send(&mut start, &link, 1).await;
+            wait_for(&log, 2);
+
+            // the third buffer comes after the device played the second and then nothing
+            let arrives_at_ns = BASE_NS + 2 * buffer + STALL_NS;
+            manual.set(arrives_at_ns);
+            delay_ns.store(0, Ordering::SeqCst);
+            send(&mut start, &link, 2).await;
+            wait_for(&log, 3);
+            manual.set(arrives_at_ns + SETTLED_NS);
+            delay_ns.store(2 * buffer - SETTLED_NS, Ordering::SeqCst);
+            send(&mut start, &link, 3).await;
+            wait_for(&log, 4);
+            send(&mut start, &link, 4).await;
+            send(&mut start, &link, 5).await;
+            link.finish(DeviceCmd::Shutdown, err()).await.unwrap();
+        });
+
+        let stall_bytes = STALL_NS as usize / 1_000_000 * BYTES_PER_SECOND as usize / 1_000;
+        let last_two: usize = log.lock().unwrap()[4..]
+            .iter()
+            .map(|event| match event {
+                PauseEvent::Samples { len, .. } => *len,
+                _ => 0,
+            })
+            .sum();
+        assert_eq!(last_two, 2 * BUFFER_BYTES - stall_bytes);
+    }
+
+    #[test]
+    fn new_caps_wait_for_the_queued_samples_off_the_executor_and_keep_pausing() {
+        const BASE_NS: u64 = 1_000_000_000;
+        const BUFFER_BYTES: usize = 4_800;
+        const WRITE_TIME: Duration = Duration::from_millis(50);
+        const QUEUED: u64 = 6;
+        let manual = crate::testutil::ManualClock::default();
+        manual.set(BASE_NS);
+        let anchor = g2g_core::clock::PlayAnchor::new();
+        anchor.stamp(BASE_NS);
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut link = PlayoutLink::new(err());
+        link.set_clock_sync(g2g_core::ClockSync::with_play_anchor(
+            Arc::new(crate::testutil::ManualClock(Arc::clone(&manual.0))),
+            0,
+            anchor.clone(),
+        ));
+        link.set_segment(g2g_core::Segment::new());
+        let mut output = OutputDevice::new("device", "first");
+        let mono = g2g_core::Caps::Audio {
+            format: g2g_core::AudioFormat::PcmS16Le,
+            channels: 1,
+            sample_rate: STEREO_S16_RATE,
+            channel_layout: g2g_core::ChannelLayout::UNSPECIFIED,
+        };
+        let mut open = |link: &mut PlayoutLink, caps: &g2g_core::Caps| {
+            let fallback = output.fallback(BYTES_PER_SECOND, Arc::default(), 1, |frame| {
+                frame.domain.as_system_slice().map(<[u8]>::len)
+            });
+            let (log, clock) = (Arc::clone(&log), Arc::clone(&manual.0));
+            link.open(
+                "test-audio",
+                caps,
+                &mut output,
+                fallback,
+                |_| Ok(()),
+                move |(), rx, gate| {
+                    let mut device = RecordingDevice {
+                        log: Arc::clone(&log),
+                        clock: crate::testutil::ManualClock(Arc::clone(&clock)),
+                        left_to_play_ns: 0,
+                        delay_ns: Arc::default(),
+                    };
+                    loop {
+                        match gate.recv(rx) {
+                            Ok(Some(DeviceStep::Samples(frame))) => {
+                                gate.pause_or_resync(rx, &mut device, 0).unwrap();
+                                std::thread::sleep(WRITE_TIME);
+                                let pts_ns = frame.timing.pts_ns;
+                                let len = frame.domain.as_system_slice().unwrap().len();
+                                let event = PauseEvent::Samples { pts_ns, len };
+                                device.log.lock().unwrap().push(event);
+                            }
+                            Ok(None | Some(DeviceStep::Flush | DeviceStep::SwitchDevice(_))) => {}
+                            Ok(Some(DeviceStep::Shutdown)) | Err(_) => return PlayEnd::Shutdown,
+                        }
+                    }
+                },
+            )
+            .unwrap();
+        };
+        open(&mut link, &stereo_s16_caps());
+        let mut unused = OutputDevice::new("device", "first");
+        g2g_core::runtime::block_on(async {
+            for index in 0..QUEUED {
+                let frame = pcm_frame(index * buffer_ns(BUFFER_BYTES), BUFFER_BYTES);
+                link.send(frame, &mut unused).await.unwrap();
+            }
+            let changed_at = Instant::now();
+            open(&mut link, &mono);
+            assert!(
+                changed_at.elapsed() < WRITE_TIME,
+                "the executor was blocked"
+            );
+            wait_for(&log, QUEUED as usize);
+
+            let pts_ns = QUEUED * buffer_ns(BUFFER_BYTES);
+            manual.set(BASE_NS + pts_ns);
+            link.send(pcm_frame(pts_ns, BUFFER_BYTES), &mut unused)
+                .await
+                .unwrap();
+            wait_for(&log, QUEUED as usize + 1);
+            anchor.pause(BASE_NS + pts_ns);
+            link.send(pcm_frame(2 * pts_ns, BUFFER_BYTES), &mut unused)
+                .await
+                .unwrap();
+            wait_for(&log, QUEUED as usize + 2);
+            anchor.clear();
+        });
+        assert_eq!(log.lock().unwrap()[QUEUED as usize + 1], PauseEvent::Pause);
     }
 
     #[test]

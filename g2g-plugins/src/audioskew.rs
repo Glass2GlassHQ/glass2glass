@@ -10,7 +10,7 @@ use g2g_core::{
     PipelineClock, PropError, PropKind, PropValue, PropertySpec,
 };
 
-use crate::audioconvert::{frame_bytes, ns_to_samples, silence_byte};
+use crate::audioconvert::{frame_bytes, ns_to_samples, samples_to_ns, silence_byte};
 
 // gst audiobasesink drift-tolerance default, in microseconds
 const DEFAULT_DRIFT_TOLERANCE_US: u64 = 40_000;
@@ -172,12 +172,16 @@ impl SkewSlaver {
 
     fn correct_frame(
         &mut self,
-        frame: g2g_core::frame::Frame,
+        mut frame: g2g_core::frame::Frame,
         element: &'static str,
     ) -> Result<g2g_core::frame::Frame, G2gError> {
         use g2g_core::frame::Frame;
         use g2g_core::memory::SystemSlice;
         use g2g_core::MemoryDomain;
+        if let (Some(shape), Some(bytes)) = (self.shape, frame.domain.as_system_slice()) {
+            let samples = (bytes.len() / shape.frame_len) as u64;
+            frame.timing.duration_ns = samples_to_ns(samples, shape.rate);
+        }
         if self.pending_frames == 0 {
             return Ok(frame);
         }
@@ -314,11 +318,7 @@ pub(crate) fn played_master_ns(
     played_frames: u64,
     rate: u32,
 ) -> u64 {
-    offset.master_ns(
-        clock,
-        local_ns,
-        crate::audioconvert::samples_to_ns(played_frames, rate),
-    )
+    offset.master_ns(clock, local_ns, samples_to_ns(played_frames, rate))
 }
 
 #[cfg(test)]

@@ -474,6 +474,9 @@ fn run_render_loop(
             thread::sleep(TOPUP_INTERVAL);
         }
 
+        if !queue.is_empty() {
+            gate.resync_if_dry(&WasapiPause { state })?;
+        }
         let wrote = top_up(state, &mut queue, rendered)?;
         if wrote > 0 {
             discipline_clock(state, rendered, clock, clock_offset)?;
