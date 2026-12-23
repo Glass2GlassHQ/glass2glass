@@ -11,13 +11,15 @@ use alloc::vec::Vec;
 use g2g_core::caps::frame_period_ns_or_assumed;
 use g2g_core::frame::{Frame, FrameTiming};
 use g2g_core::memory::{DomainSet, MemoryDomainKind};
+use g2g_core::meta::FrameMetaSet;
 use g2g_core::{
     AsyncElement, Caps, CapsConstraint, CapsSet, ConfigureOutcome, Dim, ElementMetadata, G2gError,
     OutputSink, PadTemplate, PadTemplates, PipelinePacket, PropError, PropKind, PropValue,
-    PropertySpec, Rate, RawVideoFormat, VideoCodec,
+    PropertySpec, Rate, RawVideoFormat, Segment, VideoCodec,
 };
 use gif::{DisposalMethod, Encoder, Repeat};
 
+use crate::access_unit::lowers_start;
 use crate::stillimage::packed_byte_size;
 use crate::videofx::any_geometry;
 
@@ -38,11 +40,41 @@ struct Input {
     frame_bytes: usize,
 }
 
+struct Picture {
+    frame: gif::Frame<'static>,
+    caps: Caps,
+    timing: FrameTiming,
+    meta: FrameMetaSet,
+    // running times, which go on when a segment starts again
+    start_ns: u64,
+    end_ns: u64,
+}
+
 struct Animation {
     encoder: Encoder<Vec<u8>>,
+    input: Input,
     start_ns: u64,
     // the delays written so far, which are whole hundredths of a second
     written_ns: u64,
+    // players show a picture for the delay in front of it, known once the next picture arrives
+    picture: Picture,
+}
+
+impl Animation {
+    fn write_picture(&mut self, shown_until_ns: u64) -> Result<Vec<u8>, G2gError> {
+        let delay = shown_until_ns
+            .saturating_sub(self.start_ns)
+            .saturating_sub(self.written_ns)
+            .saturating_add(DELAY_UNIT_NS / 2)
+            / DELAY_UNIT_NS;
+        let frame = &mut self.picture.frame;
+        frame.delay = u16::try_from(delay).unwrap_or(u16::MAX);
+        self.written_ns += u64::from(frame.delay) * DELAY_UNIT_NS;
+        self.encoder
+            .write_frame(frame)
+            .map_err(|_| G2gError::CapsMismatch)?;
+        Ok(core::mem::take(self.encoder.get_mut()))
+    }
 }
 
 /// # Example
@@ -58,9 +90,9 @@ pub struct GifEnc {
     input: Option<Input>,
     framerate: Rate,
     animation: Option<Animation>,
-    // the end of an animation that a new picture size cut short
-    unsent_trailer: Option<Vec<u8>>,
-    last_timing: FrameTiming,
+    segment: Segment,
+    // sent once the picture ahead of them is written
+    waiting_segments: Vec<Segment>,
     sent_caps: Option<Caps>,
     sequence: u64,
 }
@@ -101,8 +133,8 @@ impl GifEnc {
             input: None,
             framerate: Rate::Any,
             animation: None,
-            unsent_trailer: None,
-            last_timing: FrameTiming::default(),
+            segment: Segment::new(),
+            waiting_segments: Vec::new(),
             sent_caps: None,
             sequence: 0,
         }
@@ -113,7 +145,7 @@ impl GifEnc {
         self
     }
 
-    fn new_animation(&self, input: &Input, start_ns: u64) -> Result<Animation, G2gError> {
+    fn new_encoder(&self, input: &Input) -> Result<Encoder<Vec<u8>>, G2gError> {
         let repeat = match u16::try_from(self.repeat) {
             Ok(times) => Repeat::Finite(times),
             Err(_) => Repeat::Infinite,
@@ -123,19 +155,23 @@ impl GifEnc {
         encoder
             .set_repeat(repeat)
             .map_err(|_| G2gError::CapsMismatch)?;
-        Ok(Animation {
-            encoder,
-            start_ns,
-            written_ns: 0,
-        })
+        Ok(encoder)
     }
 
-    fn encode(&mut self, pixels: &[u8], timing: FrameTiming) -> Result<Vec<u8>, G2gError> {
-        let input = self.input.clone().ok_or(G2gError::NotConfigured)?;
-        let pixels = pixels
+    fn picture(&self, input: &Input, frame: Frame) -> Result<Picture, G2gError> {
+        let (timing, meta) = (frame.timing, frame.meta);
+        #[cfg(feature = "metadata")]
+        let meta = {
+            let mut meta = meta;
+            meta.propagate(g2g_core::meta::Transform::Encode);
+            meta
+        };
+        let pixels = frame
+            .domain
+            .require_system_slice(g2g_core::log::short_type_name::<Self>())?
             .get(..input.frame_bytes)
             .ok_or(G2gError::CapsMismatch)?;
-        let mut frame = match input.format {
+        let frame = match input.format {
             RawVideoFormat::Rgb8 => {
                 gif::Frame::from_rgb_speed(input.width, input.height, pixels, self.speed)
             }
@@ -151,49 +187,98 @@ impl GifEnc {
                 frame
             }
         };
-
-        let mut animation = match self.animation.take() {
-            Some(animation) => animation,
-            None => self.new_animation(&input, timing.pts_ns)?,
-        };
         let duration_ns = match timing.duration_ns {
             0 => frame_period_ns_or_assumed(&self.framerate),
             duration_ns => duration_ns,
         };
-        let end_ns = timing
-            .pts_ns
-            .saturating_add(duration_ns)
-            .saturating_sub(animation.start_ns);
-        let delay = end_ns
-            .saturating_sub(animation.written_ns)
-            .saturating_add(DELAY_UNIT_NS / 2)
-            / DELAY_UNIT_NS;
-        frame.delay = u16::try_from(delay).unwrap_or(u16::MAX);
-        animation.written_ns += u64::from(frame.delay) * DELAY_UNIT_NS;
-        animation
-            .encoder
-            .write_frame(&frame)
-            .map_err(|_| G2gError::CapsMismatch)?;
-        let encoded = core::mem::take(animation.encoder.get_mut());
-        self.animation = Some(animation);
-        Ok(encoded)
+        let running_time = |pts_ns: u64| {
+            let inside = pts_ns.max(self.segment.start);
+            let inside = inside.min(self.segment.stop.unwrap_or(u64::MAX));
+            self.segment.to_running_time(inside).unwrap_or(pts_ns)
+        };
+        let shown_ns = [
+            running_time(timing.pts_ns),
+            running_time(timing.pts_ns.saturating_add(duration_ns)),
+        ];
+        Ok(Picture {
+            frame,
+            caps: gif_caps(
+                Dim::Fixed(input.width.into()),
+                Dim::Fixed(input.height.into()),
+                self.framerate.clone(),
+            ),
+            timing: FrameTiming {
+                keyframe: true,
+                ..timing
+            },
+            meta,
+            start_ns: shown_ns[0].min(shown_ns[1]),
+            end_ns: shown_ns[0].max(shown_ns[1]),
+        })
     }
 
-    fn trailer(&mut self) -> Result<Option<Vec<u8>>, G2gError> {
-        self.animation
-            .take()
-            .map(|animation| animation.encoder.into_inner())
-            .transpose()
-            .map_err(|_| G2gError::CapsMismatch)
+    async fn show(&mut self, frame: Frame, out: &mut dyn OutputSink) -> Result<(), G2gError> {
+        let input = self.input.clone().ok_or(G2gError::NotConfigured)?;
+        let next = self.picture(&input, frame)?;
+        let animation = match self.animation.take() {
+            Some(mut animation) if animation.input == input => {
+                let encoded = animation.write_picture(next.start_ns)?;
+                let mut shown = core::mem::replace(&mut animation.picture, next);
+                self.send(encoded, &mut shown, out).await?;
+                animation
+            }
+            replaced => {
+                if let Some(replaced) = replaced {
+                    self.finish(replaced, next.start_ns, out).await?;
+                }
+                Animation {
+                    encoder: self.new_encoder(&input)?,
+                    input,
+                    start_ns: next.start_ns,
+                    written_ns: 0,
+                    picture: next,
+                }
+            }
+        };
+        self.animation = Some(animation);
+        self.send_waiting_segments(out).await
+    }
+
+    async fn finish(
+        &mut self,
+        mut animation: Animation,
+        shown_until_ns: u64,
+        out: &mut dyn OutputSink,
+    ) -> Result<(), G2gError> {
+        let encoded = animation.write_picture(shown_until_ns)?;
+        self.send(encoded, &mut animation.picture, out).await?;
+        let trailer = animation
+            .encoder
+            .into_inner()
+            .map_err(|_| G2gError::CapsMismatch)?;
+        self.send(trailer, &mut animation.picture, out).await
+    }
+
+    async fn send_waiting_segments(&mut self, out: &mut dyn OutputSink) -> Result<(), G2gError> {
+        for segment in core::mem::take(&mut self.waiting_segments) {
+            out.push(PipelinePacket::Segment(segment)).await?;
+        }
+        Ok(())
     }
 
     async fn send(
         &mut self,
         bytes: Vec<u8>,
-        timing: FrameTiming,
+        picture: &mut Picture,
         out: &mut dyn OutputSink,
     ) -> Result<(), G2gError> {
-        let frame = Frame::from_system_bytes(bytes, timing, self.sequence);
+        if self.sent_caps.as_ref() != Some(&picture.caps) {
+            let caps = picture.caps.clone();
+            out.push(PipelinePacket::CapsChanged(caps.clone())).await?;
+            self.sent_caps = Some(caps);
+        }
+        let mut frame = Frame::from_system_bytes(bytes, picture.timing, self.sequence);
+        frame.meta = core::mem::take(&mut picture.meta);
         self.sequence += 1;
         out.push(PipelinePacket::DataFrame(frame)).await?;
         Ok(())
@@ -217,11 +302,6 @@ impl AsyncElement for GifEnc {
 
     fn input_domains(&self) -> DomainSet {
         DomainSet::only(MemoryDomainKind::System)
-    }
-
-    #[cfg(feature = "metadata")]
-    fn meta_transform(&self) -> Option<g2g_core::meta::Transform> {
-        Some(g2g_core::meta::Transform::Encode)
     }
 
     fn intercept_caps(&self, upstream_caps: &Caps) -> Result<Caps, G2gError> {
@@ -267,10 +347,7 @@ impl AsyncElement for GifEnc {
             frame_bytes: packed_byte_size(*width, *height, samples)?,
         };
         self.framerate = framerate.clone();
-        if self.input.as_ref() != Some(&input) {
-            self.unsent_trailer = self.trailer()?;
-            self.input = Some(input);
-        }
+        self.input = Some(input);
         Ok(ConfigureOutcome::Accepted)
     }
 
@@ -281,41 +358,29 @@ impl AsyncElement for GifEnc {
     ) -> Self::ProcessFuture<'a> {
         Box::pin(async move {
             match packet {
-                PipelinePacket::DataFrame(frame) => {
-                    if let Some(trailer) = self.unsent_trailer.take() {
-                        self.send(trailer, self.last_timing, out).await?;
-                    }
-                    let pixels = frame
-                        .domain
-                        .require_system_slice(g2g_core::log::short_type_name::<Self>())?;
-                    let encoded = self.encode(pixels, frame.timing)?;
-                    if let Some(input) = &self.input {
-                        let caps = gif_caps(
-                            Dim::Fixed(input.width.into()),
-                            Dim::Fixed(input.height.into()),
-                            self.framerate.clone(),
-                        );
-                        if self.sent_caps.as_ref() != Some(&caps) {
-                            out.push(PipelinePacket::CapsChanged(caps.clone())).await?;
-                            self.sent_caps = Some(caps);
-                        }
-                    }
-                    self.last_timing = FrameTiming {
-                        keyframe: true,
-                        ..frame.timing
-                    };
-                    self.send(encoded, self.last_timing, out).await?;
-                }
+                PipelinePacket::DataFrame(frame) => self.show(frame, out).await?,
                 PipelinePacket::Eos => {
-                    if let Some(trailer) = self.trailer()? {
-                        self.send(trailer, self.last_timing, out).await?;
+                    if let Some(animation) = self.animation.take() {
+                        let end_ns = animation.picture.end_ns;
+                        self.finish(animation, end_ns, out).await?;
                     }
+                    self.send_waiting_segments(out).await?;
                 }
                 PipelinePacket::CapsChanged(_) => {}
                 PipelinePacket::Flush => {
                     self.animation = None;
-                    self.unsent_trailer = None;
+                    self.send_waiting_segments(out).await?;
                     out.push(PipelinePacket::Flush).await?;
+                }
+                PipelinePacket::Segment(segment) => {
+                    // pictures behind a lowered start keep the running times of the ones before it
+                    if self.animation.is_none() || !lowers_start(&self.segment, &segment) {
+                        self.segment = segment;
+                    }
+                    self.waiting_segments.push(segment);
+                    if self.animation.is_none() {
+                        self.send_waiting_segments(out).await?;
+                    }
                 }
                 other => {
                     out.push(other).await?;

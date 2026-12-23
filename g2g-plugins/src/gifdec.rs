@@ -436,6 +436,7 @@ impl AsyncElement for GifDec {
                 PipelinePacket::Flush => {
                     self.animation = Animation::new();
                     self.encoded = Vec::new();
+                    self.next_pts_ns = 0;
                     out.push(PipelinePacket::Flush).await?;
                 }
                 other => {

@@ -2852,9 +2852,10 @@ the `gif` feature.
 `gifenc` writes one buffer per picture and the trailer at the end of the stream,
 and starts another animation when the picture size changes. A picture of up to 256
 colors is stored exactly, others get a palette of their own, searched at `speed`.
-Its delay is the time the picture is shown, rounded so that the sum stays within
-half a centisecond of the stream, where gst's `gifenc` writes each delay one
-picture late. A transparent RGBA pixel uncovers the background.
+Its delay is the running time until the next picture, as in ffmpeg, or its own duration
+at the end of the stream, so each picture leaves when the next one arrives. Delays are
+rounded so that their sum stays within half a centisecond of the stream. gst's `gifenc`
+writes each delay one picture late. A transparent RGBA pixel uncovers the background.
 
 `gifdec` decodes while the file arrives, composites each picture on the canvas with
 its offset, transparency, disposal and row interlacing, and outputs whole RGBA
