@@ -15,7 +15,7 @@ use sink_times::{fixture, frame_times};
 
 const MS: u64 = 1_000_000;
 // one per demuxer
-const AUDIO_VIDEO: [&str; 9] = [
+const WITH_SOUND: [&str; 9] = [
     "av_seek_h264_aac.mp4",
     "fmp4_late_video.mp4",
     "av_seek_h264_aac.mkv",
@@ -23,7 +23,7 @@ const AUDIO_VIDEO: [&str; 9] = [
     "av_seek_h264_aac.flv",
     "av_seek_mpeg2_mp2.mpg",
     "av_seek_h264_mp3.avi",
-    "av_seek_vp8_vorbis.ogg",
+    "ogg_flac_gap.ogg",
     "mxf_mpeg2_pcm.mxf",
 ];
 
@@ -53,8 +53,7 @@ async fn times_after_seek(line: &str, target_ns: u64) -> Vec<u64> {
 #[tokio::test]
 async fn the_last_sound_plays_for_a_target_inside_it() {
     const INTO_THE_SOUND_NS: u64 = 5 * MS;
-    let has_decoder = |name: &&str| cfg!(feature = "vorbis") || !name.ends_with(".ogg");
-    for name in AUDIO_VIDEO.into_iter().filter(has_decoder) {
+    for name in WITH_SOUND {
         for decodebin in ["decodebin", "decodebin name=d d.audio_0"] {
             // these two demuxers seek in their fan-out form alone
             let fans_out_only = name.ends_with(".mpg") || name.ends_with(".avi");
