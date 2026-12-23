@@ -47,7 +47,8 @@ use crate::webrtc_receive::UDP_RECV_BYTES;
 use crate::webrtc_stats::{WebRtcStatsHandle, STATS_INTERVAL};
 use crate::webrtc_util::{
     accept_offer_sdp, connect_failed, drain_pacer, estimate_bps, feed_datagram, select_host_ip,
-    send_transmit, wait_rtc_timeout, IceTransportPolicy, ICE_TRANSPORT_POLICY_PROP,
+    send_payload_type, send_transmit, wait_rtc_timeout, IceTransportPolicy,
+    ICE_TRANSPORT_POLICY_PROP,
 };
 use crate::webrtcsink::{MediaUnit, DEFAULT_QUEUE_DEPTH, INITIAL_BITRATE_BPS};
 
@@ -447,14 +448,7 @@ async fn answer(
             m.track.media_kind()
         )
     })?;
-    let pt = rtc
-        .writer(mid)
-        .and_then(|writer| {
-            writer
-                .payload_params()
-                .find(|p| p.spec().codec == m.track.codec())
-                .map(|p| p.pt())
-        })
+    let pt = send_payload_type(&mut rtc, mid, m.track.codec())
         .ok_or_else(|| format!("does not take {:?}", m.track.codec()))?;
     let Some((ws_write, _)) = m.signalling.as_mut() else {
         return Err("signalling closed before the answer went out".to_string());

@@ -56,7 +56,8 @@ use crate::webrtc_receive::UDP_RECV_BYTES;
 use crate::webrtc_stats::{WebRtcStatsHandle, STATS_INTERVAL};
 use crate::webrtc_util::{
     accept_answer_sdp, add_ice_candidates, connect_failed, drain_pacer, estimate_bps,
-    feed_datagram, select_host_ip, send_transmit, wait_rtc_timeout, STUN_SERVER_PROP,
+    feed_datagram, select_host_ip, send_payload_type, send_transmit, wait_rtc_timeout,
+    STUN_SERVER_PROP,
 };
 use crate::webrtcsink::{MediaUnit, DEFAULT_QUEUE_DEPTH, INITIAL_BITRATE_BPS};
 
@@ -354,12 +355,7 @@ async fn run_session(mut a: SessionArgs) {
                     return leave(&mut a).await;
                 };
                 if pt.is_none() {
-                    if let Some(writer) = a.rtc.writer(a.mid) {
-                        pt = writer
-                            .payload_params()
-                            .find(|p| p.spec().codec == a.track.codec())
-                            .map(|p| p.pt());
-                    }
+                    pt = send_payload_type(&mut a.rtc, a.mid, a.track.codec());
                 }
                 if let Some(p) = pt {
                     let rtp_time = a.track.media_time(unit.pts_ns);

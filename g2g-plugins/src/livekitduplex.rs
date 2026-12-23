@@ -67,7 +67,8 @@ use crate::webrtc_codec::{
 use crate::webrtc_receive::{MediaReceiver, ReceivedUnit, UDP_RECV_BYTES};
 use crate::webrtc_util::{
     accept_answer_sdp, connect_failed, estimate_bps, feed_datagram, get_linger_ms_property,
-    send_transmit, set_linger_ms_property, wait_rtc_timeout, DEFAULT_LINGER_MS, LINGER_MS_PROP,
+    send_payload_type, send_transmit, set_linger_ms_property, wait_rtc_timeout, DEFAULT_LINGER_MS,
+    LINGER_MS_PROP,
 };
 
 /// Send input / recv output pad layout: 0 = video, 1 = audio.
@@ -599,16 +600,7 @@ impl MultiDuplexSession for LiveKitDuplex {
                                     Track::Audio => (send_audio_mid, &mut audio_pt),
                                 };
                                 if pt_slot.is_none() {
-                                    if let Some(writer) = pub_rtc.writer(mid) {
-                                        let mode1 = writer.payload_params().find(|p| {
-                                            p.spec().codec == track.codec()
-                                                && p.spec().format.packetization_mode == Some(1)
-                                        });
-                                        let any = writer
-                                            .payload_params()
-                                            .find(|p| p.spec().codec == track.codec());
-                                        *pt_slot = mode1.or(any).map(|p| p.pt());
-                                    }
+                                    *pt_slot = send_payload_type(&mut pub_rtc, mid, track.codec());
                                 }
                                 if let Some(p) = *pt_slot {
                                     let rtp_time = track.media_time(frame.timing.pts_ns);

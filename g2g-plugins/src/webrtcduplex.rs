@@ -86,9 +86,9 @@ use crate::webrtc_receive::{
 };
 use crate::webrtc_util::{
     accept_answer_sdp, accept_offer_sdp, add_ice_candidates, connect_failed, estimate_bps,
-    feed_datagram, get_linger_ms_property, non_empty, select_host_ip, send_transmit,
-    set_linger_ms_property, wait_rtc_timeout, DEFAULT_LINGER_MS, LINGER_MS_PROP, STUN_SERVER_PROP,
-    TURN_PASS_PROP, TURN_SERVER_PROP, TURN_USER_PROP,
+    feed_datagram, get_linger_ms_property, non_empty, select_host_ip, send_payload_type,
+    send_transmit, set_linger_ms_property, wait_rtc_timeout, DEFAULT_LINGER_MS, LINGER_MS_PROP,
+    STUN_SERVER_PROP, TURN_PASS_PROP, TURN_SERVER_PROP, TURN_USER_PROP,
 };
 use crate::webrtcdata::{stage_outgoing, DataChannelLane};
 use crate::webrtcsink::INITIAL_BITRATE_BPS;
@@ -1120,12 +1120,7 @@ impl MultiDuplexSession for WebRtcDuplexSession {
                                         // negotiated (no writer before that).
                                         if let MemoryDomain::System(slice) = &frame.domain {
                                             if b.pt.is_none() {
-                                                if let Some(w) = rtc.writer(b.mid) {
-                                                    b.pt = w
-                                                        .payload_params()
-                                                        .find(|p| p.spec().codec == kind.codec())
-                                                        .map(|p| p.pt());
-                                                }
+                                                b.pt = send_payload_type(&mut rtc, b.mid, kind.codec());
                                             }
                                             if let Some(p) = b.pt {
                                                 let rtp_time =
