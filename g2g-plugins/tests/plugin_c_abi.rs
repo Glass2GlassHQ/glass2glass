@@ -45,6 +45,8 @@ use common::compile_c_plugin;
 enum Header {
     V2,
     V3,
+    // the V3 header as it was before `finish_timeline` and `reset_timeline`
+    V3BeforeTimelineEntries,
 }
 
 const HEADERS: [Header; 2] = [Header::V2, Header::V3];
@@ -56,21 +58,35 @@ fn build_c_plugin(header: Header) -> PathBuf {
     // "file too short".
     static V2: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
     static V3: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    static V3_BEFORE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
     match header {
         Header::V2 => V2.get_or_init(|| build_c_plugin_uncached(header)).clone(),
         Header::V3 => V3.get_or_init(|| build_c_plugin_uncached(header)).clone(),
+        Header::V3BeforeTimelineEntries => V3_BEFORE
+            .get_or_init(|| build_c_plugin_uncached(header))
+            .clone(),
     }
 }
 
 fn build_c_plugin_uncached(header: Header) -> PathBuf {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let include = manifest_dir.join("../g2g-plugin/include");
+    let include = match header {
+        Header::V2 | Header::V3 => manifest_dir.join("../g2g-plugin/include"),
+        Header::V3BeforeTimelineEntries => {
+            manifest_dir.join("tests/fixtures/c-plugin/before-timeline-entries")
+        }
+    };
     let mut flags: Vec<std::ffi::OsString> = vec!["-I".into(), include.into()];
     let build_dir = match header {
         Header::V2 => "build",
         Header::V3 => {
             flags.push("-DG2G_PLUGIN_V3".into());
             "build-v3"
+        }
+        Header::V3BeforeTimelineEntries => {
+            flags.push("-DG2G_PLUGIN_V3".into());
+            flags.push("-DG2G_PLUGIN_BEFORE_TIMELINE_ENTRIES".into());
+            "build-before-timeline-entries"
         }
     };
     let out_dir = manifest_dir.join("tests/fixtures/c-plugin").join(build_dir);
@@ -109,7 +125,9 @@ fn rust_layout_for<C>() -> Vec<usize> {
 fn rust_layout(header: Header) -> Vec<usize> {
     match header {
         Header::V2 => rust_layout_for::<g2g_plugin::abi::FfiCapsV2>(),
-        Header::V3 => rust_layout_for::<g2g_plugin::abi::FfiCaps>(),
+        Header::V3 | Header::V3BeforeTimelineEntries => {
+            rust_layout_for::<g2g_plugin::abi::FfiCaps>()
+        }
     }
 }
 
@@ -173,6 +191,20 @@ fn a_c_plugin_loads_and_carries_frames_through_a_pipeline() {
     for header in HEADERS {
         carries_frames_through_a_pipeline(header);
     }
+}
+
+#[test]
+fn a_plugin_built_before_the_timeline_entries_loads_and_runs() {
+    let header = Header::V3BeforeTimelineEntries;
+    let vtable = LAYOUT_NAMES
+        .iter()
+        .position(|name| *name == "G2gElementVtable")
+        .unwrap();
+    assert!(
+        c_layout(&build_c_plugin(header))[vtable] < rust_layout(header)[vtable],
+        "the plugin's vtable is the shorter one"
+    );
+    carries_frames_through_a_pipeline(header);
 }
 
 fn carries_frames_through_a_pipeline(header: Header) {

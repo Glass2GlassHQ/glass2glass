@@ -793,7 +793,7 @@ pub struct FfiPropertySpec {
 ///
 /// `process` and `destroy` are required; the rest are optional, and the host
 /// substitutes the `AsyncElement` trait default for any that is null (accept
-/// the caps, ignore the output caps, report no such property). A vtable whose
+/// the caps, ignore the output caps, report no such property, hold no frames). A vtable whose
 /// `struct_size` is smaller than the host's is read as a prefix and the missing
 /// tail defaults the same way.
 ///
@@ -859,6 +859,22 @@ pub struct FfiElementVtable<C = FfiCaps> {
 
     /// Reserved for future entries; null in this revision.
     pub reserved: [Option<extern "C" fn()>; 6],
+
+    /// Send what is held from earlier frames, under the caps and segment they
+    /// came with. Optional; absent means the element holds nothing. The host
+    /// calls it before `configure_pipeline` with changed caps and before a new
+    /// segment, never at EOS. The future borrows both `elem` and `out`, as the
+    /// one `process` returns does.
+    pub finish_timeline: Option<
+        unsafe extern "C" fn(
+            elem: *mut c_void,
+            out: FfiOutputSink<C>,
+        ) -> async_ffi::LocalFfiFuture<FfiStatus>,
+    >,
+
+    /// Forget everything that came from earlier frames. Optional. The host calls
+    /// it after `finish_timeline` and before a flush.
+    pub reset_timeline: Option<unsafe extern "C" fn(elem: *mut c_void)>,
 }
 
 /// An element kind code: a 1-in / 1-out transform.
@@ -1103,6 +1119,8 @@ mod tests {
             get_property: None,
             destroy: None,
             reserved: [None; 6],
+            finish_timeline: None,
+            reset_timeline: None,
         };
         // Pretend the plugin only wrote the two required entries.
         let short = core::mem::offset_of!(FfiElementVtable, configure_pipeline);
@@ -1129,6 +1147,8 @@ mod tests {
             get_property: None,
             destroy: None,
             reserved: [None; 6],
+            finish_timeline: None,
+            reset_timeline: None,
         };
         // SAFETY: `full` is a live local; the declared size is rejected before
         // any read happens.
@@ -1154,6 +1174,8 @@ mod tests {
             get_property: None,
             destroy: None,
             reserved: [None; 6],
+            finish_timeline: None,
+            reset_timeline: None,
         };
         // SAFETY: `full` is a live local; the copy is capped at the host's own
         // struct size, so the over-large declared size reads nothing extra.

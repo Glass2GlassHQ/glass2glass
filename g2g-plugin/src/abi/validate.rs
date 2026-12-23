@@ -867,6 +867,8 @@ mod tests {
             get_property: None,
             destroy: Some(stub_destroy),
             reserved: [None; 6],
+            finish_timeline: None,
+            reset_timeline: None,
         }
     }
 
@@ -943,6 +945,48 @@ mod tests {
         );
         assert!(elem.vtable.configure_pipeline.is_none());
         assert!(elem.vtable.reserved.iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn a_vtable_from_before_the_timeline_entries_loads_without_them() {
+        #[repr(C)]
+        struct WithoutTimelineEntries {
+            struct_size: u32,
+            version: u32,
+            entries: [*const c_void; 6],
+            reserved: [*const c_void; 6],
+        }
+        // what a plugin's memory has right after its vtable
+        #[repr(C)]
+        struct Library {
+            vtable: WithoutTimelineEntries,
+            unrelated: [usize; 4],
+        }
+        let absent = core::ptr::null();
+        let library = Library {
+            vtable: WithoutTimelineEntries {
+                struct_size: core::mem::size_of::<WithoutTimelineEntries>() as u32,
+                version: 1,
+                entries: [
+                    stub_process as *const c_void,
+                    stub_destroy as *const c_void,
+                    absent,
+                    absent,
+                    stub_set_property as *const c_void,
+                    absent,
+                ],
+                reserved: [absent; 6],
+            },
+            unrelated: [usize::MAX; 4],
+        };
+        let vt = good_vtable();
+        let mut reg = good_registration(&vt);
+        reg.vtable = core::ptr::from_ref(&library).cast();
+        let elem = read_registration(&reg).expect("the shorter vtable loads");
+        assert!(elem.vtable.process.is_some());
+        assert!(elem.vtable.set_property.is_some());
+        assert!(elem.vtable.finish_timeline.is_none());
+        assert!(elem.vtable.reset_timeline.is_none());
     }
 
     #[test]

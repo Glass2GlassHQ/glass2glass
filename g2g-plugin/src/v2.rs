@@ -228,6 +228,42 @@ pub unsafe extern "C" fn process_shim<E: AsyncElement + 'static>(
 }
 
 /// # Safety
+/// As [`process_shim`].
+pub unsafe extern "C" fn finish_timeline_shim<E: AsyncElement + 'static>(
+    elem: *mut c_void,
+    out: FfiOutputSink,
+) -> LocalFfiFuture<FfiStatus> {
+    LocalFfiFuture::new(async move {
+        if elem.is_null() {
+            return STATUS_ERROR;
+        }
+        // SAFETY: the host's contract is exclusive access for the life of this
+        // future.
+        let element = unsafe { &mut *elem.cast::<E>() };
+        let mut sink = HostSink::new(out);
+        let Some(finished) = element.finish_timeline(&mut sink) else {
+            return STATUS_OK;
+        };
+        match finished.await {
+            Ok(()) => STATUS_OK,
+            Err(e) => FfiStatus::from_error(&e),
+        }
+    })
+}
+
+/// # Safety
+/// `elem` must be a live instance of `E`.
+pub unsafe extern "C" fn reset_timeline_shim<E: AsyncElement + 'static>(elem: *mut c_void) {
+    if elem.is_null() {
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: forwarded from this function's contract.
+        unsafe { &mut *elem.cast::<E>() }.reset_timeline();
+    }));
+}
+
+/// # Safety
 /// `elem` must be a live instance of `E`; `name` and `value` are borrowed for
 /// the call.
 pub unsafe extern "C" fn set_property_shim<E: AsyncElement + 'static>(
@@ -334,6 +370,8 @@ pub fn element_vtable<E: AsyncElement + Default + 'static>() -> FfiElementVtable
         get_property: Some(get_property_shim::<E>),
         destroy: Some(destroy_shim::<E>),
         reserved: [None; 6],
+        finish_timeline: Some(finish_timeline_shim::<E>),
+        reset_timeline: Some(reset_timeline_shim::<E>),
     }
 }
 
@@ -621,6 +659,8 @@ mod tests {
         assert!(vtable.configure_output.is_some());
         assert!(vtable.set_property.is_some());
         assert!(vtable.get_property.is_some());
+        assert!(vtable.finish_timeline.is_some());
+        assert!(vtable.reset_timeline.is_some());
         assert!(
             vtable.reserved.iter().all(Option::is_none),
             "reserved slots stay null until a future revision claims one"

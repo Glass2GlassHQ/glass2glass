@@ -361,7 +361,7 @@ typedef struct {
  * declare four fields and let the host default the rest. The others may be NULL
  * (or absent, if `struct_size` does not reach them) and the host then uses its
  * own default: accept the caps, ignore the output caps, report no such
- * property. Field order is frozen.
+ * property, hold no frames. Field order is frozen.
  *
  * Thread contract: the host owns an instance exclusively and never calls into
  * it from two threads at once, but it MAY move it between threads between
@@ -397,6 +397,16 @@ typedef struct {
     G2gStatus (*get_property)(void *elem, G2gStr name, G2gPropValue *out);
 
     void (*reserved[6])(void);
+
+    /* Send what is held from earlier frames, under the caps and segment they
+     * came with. NULL if the element holds nothing. Called before
+     * `configure_pipeline` with changed caps and before a new segment, never at
+     * EOS. The returned future borrows `elem` and `out` as `process`'s does. */
+    G2gFuture (*finish_timeline)(void *elem, G2gOutputSink out);
+
+    /* Forget everything that came from earlier frames. Called after
+     * `finish_timeline` and before a flush. */
+    void (*reset_timeline)(void *elem);
 } G2gElementVtable;
 
 #define G2G_ELEMENT_TRANSFORM 1u /* one in, one out */

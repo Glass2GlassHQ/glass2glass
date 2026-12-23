@@ -302,8 +302,9 @@ Growing it uses two mechanisms. `abi_version` gates the whole surface, so a
 semantic change to an existing field bumps it. Inside one generation, every
 versioned struct carries its own `struct_size` and the host reads
 `min(plugin, host)` bytes into a zeroed local, so an older plugin's shorter
-vtable leaves the host's newer entries absent and the host uses its defaults, and
-trailing reserved fn-pointer slots let a future entry appear without the size
+vtable leaves the host's newer entries absent and the host uses its defaults
+(`finish_timeline` and `reset_timeline`, behind the reserved slots, came this
+way), and trailing reserved fn-pointer slots let a future entry appear without the size
 changing, which an older host ignores.
 
 Generation 3 (`V3_ABI_VERSION`, header `g2g_plugin_v3.h`) ends both video caps

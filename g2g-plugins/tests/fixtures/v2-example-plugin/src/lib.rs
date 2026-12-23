@@ -134,12 +134,80 @@ impl PadTemplates for V2Counter {
     }
 }
 
+/// Sends each frame when the next one arrives.
+#[derive(Debug, Default)]
+pub struct V2Holder {
+    held: Option<g2g_core::frame::Frame>,
+}
+
+impl V2Holder {
+    async fn send_held(&mut self, out: &mut dyn OutputSink) -> Result<(), G2gError> {
+        if let Some(frame) = self.held.take() {
+            out.push(PipelinePacket::DataFrame(frame)).await?;
+        }
+        Ok(())
+    }
+}
+
+impl AsyncElement for V2Holder {
+    type ProcessFuture<'a>
+        = Pin<Box<dyn Future<Output = Result<(), G2gError>> + 'a>>
+    where
+        Self: 'a;
+
+    fn intercept_caps(&self, upstream: &Caps) -> Result<Caps, G2gError> {
+        Ok(upstream.clone())
+    }
+
+    fn configure_pipeline(&mut self, _caps: &Caps) -> Result<ConfigureOutcome, G2gError> {
+        Ok(ConfigureOutcome::Accepted)
+    }
+
+    fn process<'a>(
+        &'a mut self,
+        packet: PipelinePacket,
+        out: &'a mut dyn OutputSink,
+    ) -> Self::ProcessFuture<'a> {
+        Box::pin(async move {
+            match packet {
+                PipelinePacket::DataFrame(frame) => {
+                    self.send_held(out).await?;
+                    self.held = Some(frame);
+                }
+                PipelinePacket::Eos => self.send_held(out).await?,
+                other => {
+                    out.push(other).await?;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    fn finish_timeline<'a>(
+        &'a mut self,
+        out: &'a mut dyn OutputSink,
+    ) -> Option<Pin<Box<dyn Future<Output = Result<(), G2gError>> + 'a>>> {
+        Some(Box::pin(self.send_held(out)))
+    }
+
+    fn reset_timeline(&mut self) {
+        self.held = None;
+    }
+}
+
+impl PadTemplates for V2Holder {
+    fn pad_templates() -> Vec<PadTemplate> {
+        V2Counter::pad_templates()
+    }
+}
+
 #[cfg(not(feature = "undeclared"))]
 g2g_plugin::declare_plugin_v2! {
     name: "g2g-v2-example-plugin",
     version: "0.1.0",
     elements: [
         ("v2counter", V2Counter, transform),
+        ("v2holder", V2Holder, transform),
     ]
 }
 
