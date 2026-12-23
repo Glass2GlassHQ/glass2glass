@@ -107,8 +107,12 @@ impl AdaptiveTimeline {
                 Some(_) => seek.start,
                 None => position_ns,
             };
-            self.pace = Some(Pace::from_origin(origin_ns));
             let landed = seek_segment(&seek, position_ns, presentation_start_ns, media_start_ns);
+            let mut pace = Pace::from_origin(origin_ns);
+            if landed.rate > 0.0 {
+                pace.rate = landed.rate;
+            }
+            self.pace = Some(pace);
             let late_ns = (position_ns - origin_ns) as f64 / landed.rate.abs();
             return Some(Segment {
                 base: late_ns as u64,

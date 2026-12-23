@@ -630,12 +630,17 @@ impl AsyncElement for TsParse {
                     Ok(())
                 }
                 PipelinePacket::Segment(segment) => {
-                    if self.set_timestamps {
-                        // the held packets' times are in the segment before this one
-                        self.release_held();
-                        self.finish_group();
-                        self.push_ready(out).await?;
-                        self.pacer = PcrPacer::default();
+                    // the held packets are timed by the segment before this one
+                    self.splitter.finish(&mut self.collector);
+                    self.take_packets();
+                    self.release_held();
+                    self.finish_group();
+                    self.push_ready(out).await?;
+                    self.pacer = PcrPacer::default();
+                    // the media ahead can have its clock and its program on other PIDs
+                    self.collector.pcr_pid = self.pcr_pid;
+                    if let Some(program) = &mut self.collector.program {
+                        program.tables.start_discontinuity();
                     }
                     self.segment = segment;
                     out.push(PipelinePacket::Segment(segment)).await?;

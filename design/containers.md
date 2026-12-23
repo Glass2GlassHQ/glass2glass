@@ -389,7 +389,9 @@ MPEG-2 tune-in, so the restarted stream carries them again.
 packets each, with the bytes between packets dropped. M2TS and DVB-ASI packets
 keep their timestamp or parity. At `alignment=0` each input buffer gives one
 output buffer. At EOS the last buffer is filled up with null packets.
-`split-on-rai` starts a new buffer at each random access point.
+`split-on-rai` starts a new buffer at each random access point. A `Segment` sends
+the packets held so far ahead of it, in a buffer that can be shorter than
+`alignment`, and the PCR PID and the program's tables are read again.
 
 `TsPacketSplitter` hands each packet to a `TsPacketReader`, which `TsDemuxer` and
 `tsparse` implement. The PCR arithmetic is in `pcrtimeline.rs`, shared with

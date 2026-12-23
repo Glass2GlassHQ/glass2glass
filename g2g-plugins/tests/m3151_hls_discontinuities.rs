@@ -15,6 +15,8 @@ mod cenc_fixture;
 mod dash_fixture;
 #[path = "common/drm_fixture.rs"]
 mod drm_fixture;
+#[path = "common/hls_discontinuity.rs"]
+mod hls_discontinuity;
 #[path = "common/hls_mux_fixture.rs"]
 mod hls_mux_fixture;
 #[path = "common/http_faults.rs"]
@@ -28,69 +30,13 @@ use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use dash_fixture::work_dir;
+use hls_discontinuity::{
+    assert_plays_segments, complete_playlist, playlist, AUDIO_FRAMES, DISCONTINUITY, GAP, MAIN,
+    OTHER_PIDS, OVER_WRAP, STREAMS,
+};
 use http_faults::{serve_answers, Answer};
 use launch::{file_uri, fixture};
-use separate_audio::{presented_frames, FirstFrame};
-
-// H.264 on PID 256 and AAC on 257, its first PTS at 1.4 s
-const MAIN: &str = "av_h264_aac44100.ts";
-// MAIN on PIDs 481 and 482 from PTS 0: ffmpeg -i MAIN -c copy -muxdelay 0 -muxpreload 0 -mpegts_start_pid 481
-const OTHER_PIDS: &str = "hls_discontinuity/other_pids.ts";
-// MAIN with the 33-bit PTS wrap inside it: ffmpeg -i MAIN -c copy -muxdelay 0 -muxpreload 0 -output_ts_offset 95443.4
-const OVER_WRAP: &str = "hls_discontinuity/over_wrap.ts";
-const VIDEO_FRAMES: usize = 8;
-const AUDIO_FRAMES: usize = 23;
-const STREAMS: [(&str, &str, usize); 2] = [
-    ("h264", "video", VIDEO_FRAMES),
-    ("aac", "audio", AUDIO_FRAMES),
-];
-
-const DISCONTINUITY: &str = "#EXT-X-DISCONTINUITY\n";
-const GAP: &str = "#EXT-X-GAP\n";
-const SEGMENT_NS: u64 = 1_000_000_000;
-
-fn playlist(entries: &[&str]) -> String {
-    let mut text = String::from(
-        "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:0\n",
-    );
-    for entry in entries {
-        text.push_str(&if entry.starts_with('#') {
-            entry.to_string()
-        } else {
-            format!("#EXTINF:1.0,\n{entry}\n")
-        });
-    }
-    text
-}
-
-fn complete_playlist(dir: &Path, entries: &[&str]) -> String {
-    let uris: Vec<String> = entries
-        .iter()
-        .map(|entry| match entry.starts_with('#') {
-            true => entry.to_string(),
-            false => file_uri(Path::new(&fixture(entry))),
-        })
-        .collect();
-    let entries: Vec<&str> = uris.iter().map(String::as_str).collect();
-    let path = dir.join("media.m3u8");
-    std::fs::write(&path, playlist(&entries) + "#EXT-X-ENDLIST\n").unwrap();
-    file_uri(&path)
-}
-
-// `starts` are the segments that play, by the number listed ahead of each
-fn assert_plays_segments(frames: &[FirstFrame], starts: &[u64], frames_per_segment: usize) {
-    assert_eq!(
-        frames.len(),
-        starts.len() * frames_per_segment,
-        "{frames:?}"
-    );
-    for (played, start) in frames.chunks(frames_per_segment).zip(starts) {
-        let segment = start * SEGMENT_NS..(start + 1) * SEGMENT_NS;
-        for frame in played {
-            assert!(segment.contains(&frame.running_ns), "{frame:?} {segment:?}");
-        }
-    }
-}
+use separate_audio::presented_frames;
 
 async fn assert_demuxes_segments(source: &str, starts: &[u64]) {
     for (stream, kind, count) in STREAMS {
@@ -189,6 +135,7 @@ async fn a_dash_period_on_new_pids_plays_on() {
 ))]
 #[tokio::test]
 async fn playbin_plays_both_streams_over_discontinuities() {
+    use hls_discontinuity::{SEGMENT_NS, VIDEO_FRAMES};
     let dir = work_dir("m3151", "playbin");
     let entries = [
         OVER_WRAP,
