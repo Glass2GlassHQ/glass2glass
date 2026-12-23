@@ -168,6 +168,8 @@ pub struct AudioBufferSplit {
     max_silence_time_ns: u64,
 
     input: Option<(AudioFormat, u8, u32)>,
+    // caps that take effect once the samples before them are out
+    next_input: Option<(AudioFormat, u8, u32)>,
     configured: bool,
     last_caps: Option<Caps>,
 
@@ -208,6 +210,7 @@ impl AudioBufferSplit {
             discont_wait_ns: DEFAULT_DISCONT_WAIT_NS,
             max_silence_time_ns: DEFAULT_MAX_SILENCE_TIME_NS,
             input: None,
+            next_input: None,
             configured: false,
             last_caps: None,
             samples_per_buffer: 0,
@@ -292,17 +295,8 @@ impl AudioBufferSplit {
 
     /// The buffer duration in effect: `output-buffer-size` when it is set (it
     /// names a frame count at the stream's rate), else the fraction property.
-    fn effective_duration(&self) -> (u64, u64) {
-        let bytes_per_frame = self
-            .input
-            .and_then(|(format, channels, _)| frame_bytes(format, channels))
-            .unwrap_or(0);
-        let Some((_, _, rate)) = self.input else {
-            return (
-                self.duration_numerator as u64,
-                self.duration_denominator as u64,
-            );
-        };
+    fn effective_duration(&self, (format, channels, rate): (AudioFormat, u8, u32)) -> (u64, u64) {
+        let bytes_per_frame = frame_bytes(format, channels).unwrap_or(0);
         if self.output_buffer_size > 0 && bytes_per_frame > 0 {
             return (
                 self.output_buffer_size / bytes_per_frame as u64,
@@ -316,16 +310,16 @@ impl AudioBufferSplit {
     }
 
     fn update_samples_per_buffer(&mut self) {
-        let Some((_, _, rate)) = self.input else {
+        let Some(input) = self.input else {
             self.samples_per_buffer = 0;
             return;
         };
-        let (numerator, denominator) = self.effective_duration();
+        let (numerator, denominator) = self.effective_duration(input);
         if denominator == 0 {
             self.samples_per_buffer = 0;
             return;
         }
-        let frames = rate as u64 * numerator;
+        let frames = u64::from(input.2) * numerator;
         self.samples_per_buffer = frames / denominator;
         self.error_per_buffer = frames % denominator;
         self.accumulated_error = 0;
@@ -333,16 +327,24 @@ impl AudioBufferSplit {
 
     fn configure(&mut self, caps: &Caps) -> Result<(), G2gError> {
         let input = self.accept_input(caps)?;
-        if self.input != Some(input) {
-            self.input = Some(input);
-            self.reset_stream();
-        }
-        self.update_samples_per_buffer();
-        if self.samples_per_buffer == 0 {
+        let (numerator, denominator) = self.effective_duration(input);
+        if u64::from(input.2) * numerator < denominator {
             return Err(G2gError::CapsMismatch);
+        }
+        self.next_input = (self.input != Some(input)).then_some(input);
+        if self.input.is_none() {
+            self.adopt_next_input();
         }
         self.configured = true;
         Ok(())
+    }
+
+    fn adopt_next_input(&mut self) {
+        if let Some(input) = self.next_input.take() {
+            self.input = Some(input);
+            self.reset_stream();
+            self.update_samples_per_buffer();
+        }
     }
 
     fn reset_stream(&mut self) {
@@ -356,8 +358,7 @@ impl AudioBufferSplit {
 
     /// Bytes the next output buffer takes: the whole frames per buffer, plus
     /// one more frame whenever the accumulated remainder has reached a frame.
-    fn next_buffer_bytes(&self, bytes_per_frame: usize) -> usize {
-        let (_, denominator) = self.effective_duration();
+    fn next_buffer_bytes(&self, bytes_per_frame: usize, denominator: u64) -> usize {
         let mut frames = self.samples_per_buffer;
         if denominator > 0 && self.error_per_buffer + self.accumulated_error >= denominator {
             frames += 1;
@@ -372,9 +373,8 @@ impl AudioBufferSplit {
         force: bool,
         out: &mut dyn OutputSink,
     ) -> Result<(), G2gError> {
-        let Some((format, channels, rate)) = self.input else {
-            return Err(G2gError::NotConfigured);
-        };
+        let input = self.input.ok_or(G2gError::NotConfigured)?;
+        let (format, channels, rate) = input;
         let bytes_per_frame = frame_bytes(format, channels).ok_or(G2gError::CapsMismatch)?;
         if bytes_per_frame == 0 {
             return Err(G2gError::CapsMismatch);
@@ -385,9 +385,9 @@ impl AudioBufferSplit {
             sample_rate: rate,
             channel_layout: g2g_core::ChannelLayout::UNSPECIFIED,
         };
-        let (_, denominator) = self.effective_duration();
+        let (_, denominator) = self.effective_duration(input);
 
-        let mut size = self.next_buffer_bytes(bytes_per_frame);
+        let mut size = self.next_buffer_bytes(bytes_per_frame, denominator);
         while (size > 0 && self.adapter.len() >= size) || (force && !self.adapter.is_empty()) {
             let take = size.min(self.adapter.len());
             if take == 0 {
@@ -420,7 +420,7 @@ impl AudioBufferSplit {
             self.emitted += 1;
             out.push(PipelinePacket::DataFrame(frame)).await?;
 
-            size = self.next_buffer_bytes(bytes_per_frame);
+            size = self.next_buffer_bytes(bytes_per_frame, denominator);
         }
         Ok(())
     }
@@ -555,6 +555,13 @@ impl AsyncElement for AudioBufferSplit {
             if !self.configured {
                 return Err(G2gError::NotConfigured);
             }
+            if let PipelinePacket::CapsChanged(caps) = &packet {
+                self.configure(caps)?;
+            }
+            if self.next_input.is_some() {
+                self.finish_last_buffer(out).await?;
+                self.adopt_next_input();
+            }
             match packet {
                 PipelinePacket::DataFrame(frame) => {
                     let bytes_per_frame = self
@@ -579,9 +586,7 @@ impl AsyncElement for AudioBufferSplit {
                     }
                     self.emit_buffers(false, out).await?;
                 }
-                PipelinePacket::CapsChanged(c) => {
-                    self.configure(&c)?;
-                }
+                PipelinePacket::CapsChanged(_) => {}
                 PipelinePacket::Flush => {
                     self.reset_stream();
                     self.last_caps = None;
@@ -693,7 +698,7 @@ static AUDIOBUFFERSPLIT_PROPS: &[PropertySpec] = &[
     PropertySpec::new(
         "strict-buffer-size",
         PropKind::Bool,
-        "discard the last samples at Eos, a new segment or a discont if they are too few to fill a buffer",
+        "discard the last samples at Eos, new caps, a new segment or a discont if they are too few to fill a buffer",
     )
     .with_default(DEFAULT_STRICT_BUFFER_SIZE_TEXT),
     PropertySpec::new(
