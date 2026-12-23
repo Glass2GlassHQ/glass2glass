@@ -275,12 +275,7 @@ async fn units_from(
     (at_25_fps(caps), units)
 }
 
-async fn coded_with(
-    registry: &Registry,
-    name: &'static str,
-    encoder: &str,
-    input: Media,
-) -> Media {
+async fn coded_with(registry: &Registry, name: &'static str, encoder: &str, input: Media) -> Media {
     let changed = match &input.changed {
         Some((caps, units)) => {
             let changed = frames(input.name, caps.clone(), units.clone());

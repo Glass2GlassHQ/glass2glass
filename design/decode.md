@@ -634,8 +634,8 @@ render-and-stream path fed by the wgpu-to-CUDA hand-off.
 - A change of input format, size, rate, colorimetry or pixel aspect closes the
   session, and the next frame opens a new one on an IDR with new output caps. The
   first frame after a `Flush` or a new `Segment` is an IDR in the same session.
-  `ffmpegenc` and `vpxenc` open a new encoder for each of these, `av1enc` for all but
-  the `Segment`, where it codes a keyframe. All announce new caps too.
+  `ffmpegenc`, `vpxenc`, `av1enc` and `svtav2enc` open a new encoder for each of these.
+  All announce new caps too.
 - Bindings are hand-rolled FFI. As in the `cuda` module
   (`g2g-plugins/src/cuda.rs`), `cudarc` is not used: the element loads
   `libnvidia-encode` and `libcuda` with `dlopen` on first use, so a binary

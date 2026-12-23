@@ -24,8 +24,8 @@ use stream_events::scenario::{
 };
 use stream_events::verdict::Difference::{
     ContinuesTimeline, CountsTimestamps, FillsTheGap, IncludesCodingDelay, KeepsHistory,
-    OwnTimeline, RandomSizes, RefusesNewCaps, RestartsAfterTheGap, SendsHeldFrameEarly,
-    WaitsForEos, WaitsForNextPicture, WritesEvents, WritesOneFile,
+    OwnTimeline, RandomSizes, RefusesNewCaps, ReordersAfterTheGap, RestartsAfterTheGap,
+    SendsHeldFrameEarly, WaitsForEos, WaitsForNextPicture, WritesEvents, WritesOneFile,
 };
 use stream_events::verdict::On::{Every, Only};
 use stream_events::verdict::Reason::Deliberate;
@@ -578,6 +578,12 @@ const KNOWN: &[Known<Scenario>] = &[
         Scenario::Gap,
         Every,
         Deliberate(IncludesCodingDelay),
+    ),
+    known(
+        "svtav2enc",
+        Scenario::Gap,
+        Every,
+        Deliberate(ReordersAfterTheGap),
     ),
     known(
         "mfh264enc",

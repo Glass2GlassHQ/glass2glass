@@ -454,8 +454,8 @@ the gap from its samples. Both methods do nothing by
 default. `audiobuffersplit`, `scaletempo`, `audioresample`, `audioreverse`,
 `audiofirfilter`, `audiowsinclimit`, `audiowsincband`, `deinterlace`, `ivtc`, the
 audio encoders `flacenc`, `adpcmenc`, `opusenc`, `avenc_aac`, `mfaacenc` and
-`lamemp3enc`, and the video encoders `ffmpegenc`, `vpxenc` and `openh264enc` implement
-them. Each of those three codes the next stream with a new encoder. `videorate` does not: whether its held picture still
+`lamemp3enc`, and the video encoders `ffmpegenc`, `vpxenc`, `av1enc`, `svtav2enc` and
+`openh264enc` implement them. Each of those five codes the next stream with a new encoder. `videorate` does not: whether its held picture still
 has a slot depends on the start of the new `Segment`, which `finish_timeline` does
 not get.
 `ElementSlot` forwards both, as any element that wraps another must. A test that

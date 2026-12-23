@@ -54,6 +54,8 @@ pub(crate) enum Difference {
     PlaysInputsInTurn,
     // the last output has a newer overlay picture when that arrives before the main one
     ShowsNewestOverlay,
+    // a new encoder starts after the Gap, and codes the same pictures in another order
+    ReordersAfterTheGap,
 }
 
 #[derive(Debug, Clone, Copy)]
