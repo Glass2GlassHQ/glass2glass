@@ -1421,7 +1421,13 @@ impl Mp4DemuxN {
         let samples = edit_track_samples(forwarded, samples);
         self.learn_presentation_start(forwarded, presented_pts(&samples));
         for port in 0..self.announced.len() {
-            if self.announced[port] && self.port_segment(port) != self.segment_sent[port] {
+            let sent = self.segment_sent[port];
+            // the first fragment of a track no port forwards can only move the stream time
+            let next = Segment {
+                time: sent.time,
+                ..self.port_segment(port)
+            };
+            if self.announced[port] && next != sent {
                 self.send_port_segment(port, out).await?;
             }
         }
