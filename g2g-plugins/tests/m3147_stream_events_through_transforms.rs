@@ -580,6 +580,12 @@ const KNOWN: &[Known<Scenario>] = &[
         Deliberate(ReordersAfterTheGap),
     ),
     known(
+        "mfaacenc",
+        Scenario::Gap,
+        Every,
+        Deliberate(RestartsAfterTheGap),
+    ),
+    known(
         "mfh264enc",
         Scenario::FlushingSeek,
         Every,
