@@ -236,11 +236,14 @@ pub(crate) async fn check_fan_in(
             }
             // a graph with a muxer ends at Eos, and no file of bytes goes into a fan-in
             Scenario::PlayAgainAfterEos | Scenario::RestartedFile => return Ok(None),
-            Scenario::AnnouncedCaps => {
-                let mut script: Script = order
-                    .map(|pad| (pad, Step::Caps(caps[pad].clone())))
-                    .to_vec();
-                script.extend(whole(media));
+            Scenario::AnnouncedCaps | Scenario::RepeatedCaps => {
+                let mut script = whole(media);
+                let position = match scenario {
+                    Scenario::AnnouncedCaps => 0,
+                    _ => script.len() / 2,
+                };
+                let same_caps = order.map(|pad| (pad, Step::Caps(caps[pad].clone())));
+                script.splice(position..position, same_caps);
                 let sent = run(&caps, script).await?;
                 let expected = port_frames(plain);
                 same_frames("whole stream", &expected, &port_frames(&sent), compare)?;

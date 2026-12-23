@@ -13,6 +13,8 @@ use super::run::{Event, PortEvents, SentFrame, Step};
 pub(crate) enum Scenario {
     // the stream's caps sent ahead of its first frame, as a demuxer or a parser does
     AnnouncedCaps,
+    // the same caps again between two frames
+    RepeatedCaps,
     CapsChange,
     FlushingSeek,
     SegmentBack,
@@ -23,8 +25,9 @@ pub(crate) enum Scenario {
     RestartedFile,
 }
 
-pub(crate) const SCENARIOS: [Scenario; 8] = [
+pub(crate) const SCENARIOS: [Scenario; 9] = [
     Scenario::AnnouncedCaps,
+    Scenario::RepeatedCaps,
     Scenario::CapsChange,
     Scenario::FlushingSeek,
     Scenario::SegmentBack,
@@ -409,7 +412,9 @@ pub(crate) async fn check(
 ) -> Option<Result<(), String>> {
     let applies = match scenario {
         // the caps of an elementary stream are only known to its parser
-        Scenario::AnnouncedCaps => media.carriage != Carriage::ElementaryFile,
+        Scenario::AnnouncedCaps | Scenario::RepeatedCaps => {
+            media.carriage != Carriage::ElementaryFile
+        }
         Scenario::FlushingSeek | Scenario::PlayAgainAfterEos => true,
         Scenario::RestartedFile => media.carriage == Carriage::ContainerFile,
         Scenario::CapsChange | Scenario::SegmentBack | Scenario::Gap | Scenario::LoweredSegment => {
@@ -429,9 +434,13 @@ pub(crate) async fn check(
     };
     let outcome = async {
         match scenario {
-            Scenario::AnnouncedCaps => {
-                let mut steps = vec![Step::Caps(media.caps.clone())];
-                steps.extend(whole(media));
+            Scenario::AnnouncedCaps | Scenario::RepeatedCaps => {
+                let mut steps = whole(media);
+                let position = match scenario {
+                    Scenario::AnnouncedCaps => 0,
+                    _ => media.units.len() / 2,
+                };
+                steps.insert(position, Step::Caps(media.caps.clone()));
                 let sent = run(&media.caps, &steps).await?;
                 every_port(&|port| {
                     let expected = port_frames(&plain[port]);

@@ -3020,7 +3020,8 @@ pictures. Uncovered canvas is transparent. The pictures of ffmpeg's and
 ImageMagick's files equal ffmpeg's. `loop` is gst's: `image` repeats as often as
 the file asks, which is forever for most animations, and the repeated file is
 decoded again from its bytes. A delay under 0.02 s is played as 0.1 s, as browsers
-do. A canvas or picture is limited to 16384 a side and 256 MiB of RGBA, a file that
+do. The first picture has the timestamp of its buffer, as has the first one after a `Gap`
+or a new `Segment`, and each later one follows by the delays. A canvas or picture is limited to 16384 a side and 256 MiB of RGBA, a file that
 is repeated to 64 MiB, and an animation to 100000 pictures.
 
 ## Adaptive streaming

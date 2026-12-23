@@ -881,6 +881,10 @@ impl AsyncElement for MfEncode {
 
     fn configure_pipeline(&mut self, absolute_caps: &Caps) -> Result<ConfigureOutcome, G2gError> {
         let (input, framerate) = InputPicture::from_caps(absolute_caps)?;
+        let same_input = self.state.as_ref().is_some_and(|st| st.input == input);
+        if same_input && self.framerate == framerate {
+            return Ok(ConfigureOutcome::Accepted);
+        }
 
         if !self.com_started {
             // SAFETY: COM/MF startup on the calling thread; every later COM call

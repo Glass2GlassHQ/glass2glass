@@ -155,8 +155,13 @@ impl AudioEcho {
 
     fn build_state(&mut self, caps: &Caps) -> Result<(), G2gError> {
         let (channels, rate) = self.accept_input(caps)?;
+        let channels = channels as usize;
         let max_frames = delay_frames(self.max_delay_ns, rate).max(1);
-        self.state = Some(EchoState::new(channels as usize, max_frames));
+        let same_shape =
+            |state: &EchoState| (state.channels, state.max_delay_frames) == (channels, max_frames);
+        if !self.state.as_ref().is_some_and(same_shape) {
+            self.state = Some(EchoState::new(channels, max_frames));
+        }
         self.caps = Some(caps.clone());
         Ok(())
     }

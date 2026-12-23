@@ -158,19 +158,16 @@ impl DvbSubDec {
         Frame::from_system_bytes(pixels, timing, seq)
     }
 
-    /// Emit the empty canvas the stream starts on, once, before the first cue.
+    /// Emit the empty canvas each timeline starts on, before its first cue.
     /// A zero-order-hold consumer needs a frame to represent "no subtitle yet",
     /// and a compositor waits for every overlay input before it releases output,
     /// so without this the video stalls until the first cue.
-    async fn prime(&mut self, out: &mut dyn OutputSink) -> Result<(), G2gError> {
+    async fn prime(&mut self, pts_ns: u64, out: &mut dyn OutputSink) -> Result<(), G2gError> {
         if self.primed {
             return Ok(());
         }
         self.primed = true;
-        let bytes = (self.width as usize) * (self.height as usize) * 4;
-        let frame = self.canvas_frame(vec![0u8; bytes], FrameTiming::default());
-        out.push(PipelinePacket::DataFrame(frame)).await?;
-        Ok(())
+        self.clear(pts_ns, out).await
     }
 
     /// Emit an all-transparent canvas at `pts_ns` and drop the pending timeout.
@@ -290,6 +287,11 @@ impl AsyncElement for DvbSubDec {
         Ok(ConfigureOutcome::Accepted)
     }
 
+    fn reset_timeline(&mut self) {
+        self.primed = false;
+        self.deadline = None;
+    }
+
     fn process<'a>(
         &'a mut self,
         packet: PipelinePacket,
@@ -306,11 +308,11 @@ impl AsyncElement for DvbSubDec {
                         .require_system_slice(g2g_core::log::short_type_name::<Self>())?;
                     // The page-id config and the display sets share one pad.
                     if self.apply_page_ids(slice).is_some() {
-                        return self.prime(out).await;
+                        return self.prime(0, out).await;
                     }
                     let timing = frame.timing;
                     let data = slice.to_vec();
-                    self.prime(out).await?;
+                    self.prime(0, out).await?;
                     self.decode_display_set(&data, timing, out).await?;
                 }
                 // The last page still owes its clear canvas if the stream ended
@@ -330,6 +332,13 @@ impl AsyncElement for DvbSubDec {
                         duration_ns,
                     })
                     .await?;
+                }
+                PipelinePacket::Segment(segment) => {
+                    out.push(PipelinePacket::Segment(segment)).await?;
+                    // the size is not known ahead of the first canvas
+                    if self.emitted > 0 {
+                        self.prime(segment.start, out).await?;
+                    }
                 }
                 // The runner feeds back our own solved output caps; accept them
                 // and re-announce only what we have not already sent.
@@ -450,6 +459,8 @@ impl PadTemplates for DvbSubDec {
 mod tests {
     use super::*;
     use crate::testutil::CollectSink;
+    use g2g_core::runtime::TimelineTracker;
+    use g2g_core::Segment;
 
     /// Wrap a segment payload in its 6-byte header.
     fn seg(kind: u8, page_id: u16, body: &[u8]) -> Vec<u8> {
@@ -767,5 +778,54 @@ mod tests {
         dec.set_property("page-id", PropValue::Int(7)).unwrap();
         assert_eq!(dec.get_property("page-id"), Some(PropValue::Int(7)));
         assert!(dec.set_property("page-id", PropValue::Int(-2)).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_seek_starts_on_an_empty_canvas_and_forgets_the_time_out() {
+        const SEEK_NS: u64 = 100_000_000_000;
+        const CUE_NS: u64 = SEEK_NS + 2_000_000_000;
+        const TIMEOUT_S: u8 = 30;
+        let mut dec = DvbSubDec::new();
+        dec.configure_pipeline(&DvbSubDec::input_caps()).unwrap();
+        let mut sink = CollectSink::default();
+        let mut timeline = TimelineTracker::new(DvbSubDec::input_caps());
+        let cue = |pts_ns| {
+            let timing = FrameTiming {
+                pts_ns,
+                ..FrameTiming::default()
+            };
+            let set = display_set(1, Some((100, 200, 64, 8)), TIMEOUT_S);
+            PipelinePacket::DataFrame(Frame::from_system_bytes(set, timing, 0))
+        };
+        let seek = Segment {
+            start: SEEK_NS,
+            ..Segment::new()
+        };
+        for packet in [
+            PipelinePacket::Segment(Segment::new()),
+            cue(1_000_000_000),
+            PipelinePacket::Flush,
+            PipelinePacket::Segment(seek),
+            cue(CUE_NS),
+        ] {
+            timeline.before(&mut dec, &packet, &mut sink).await.unwrap();
+            dec.process(packet, &mut sink).await.unwrap();
+        }
+        let flushed = sink
+            .packets
+            .iter()
+            .position(|packet| matches!(packet, PipelinePacket::Flush))
+            .unwrap();
+        let canvases: Vec<(u64, bool)> = sink.packets[flushed..]
+            .iter()
+            .filter_map(|packet| match packet {
+                PipelinePacket::DataFrame(frame) => {
+                    let pixels = frame.domain.as_system_slice().unwrap();
+                    Some((frame.timing.pts_ns, pixels.iter().all(|&byte| byte == 0)))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(canvases, [(SEEK_NS, true), (CUE_NS, false)]);
     }
 }

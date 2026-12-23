@@ -34,6 +34,7 @@ use core::pin::Pin;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
+use g2g_core::element::BoxFuture;
 use g2g_core::frame::Frame;
 use g2g_core::{
     AsyncElement, Caps, CapsConstraint, CapsSet, ConfigureOutcome, ElementMetadata, FrameTiming,
@@ -142,6 +143,13 @@ impl TeletextDec {
         Ok(())
     }
 
+    async fn finish_page(&mut self, out: &mut dyn OutputSink) -> Result<(), G2gError> {
+        match self.dec.finish(self.last_pts) {
+            Some(cue) => self.emit(cue, out).await,
+            None => Ok(()),
+        }
+    }
+
     // a page whose cue waits for its end is not silent past its start
     async fn send_gap(
         &self,
@@ -196,6 +204,17 @@ impl AsyncElement for TeletextDec {
         Ok(ConfigureOutcome::Accepted)
     }
 
+    fn finish_timeline<'a>(
+        &'a mut self,
+        out: &'a mut dyn OutputSink,
+    ) -> Option<BoxFuture<'a, Result<(), G2gError>>> {
+        Some(Box::pin(self.finish_page(out)))
+    }
+
+    fn reset_timeline(&mut self) {
+        self.dec.reset();
+    }
+
     fn process<'a>(
         &'a mut self,
         packet: PipelinePacket,
@@ -235,12 +254,6 @@ impl AsyncElement for TeletextDec {
                         self.emit(cue, out).await?;
                     }
                     out.push(PipelinePacket::Eos).await?;
-                }
-                // A seek leaves the rows behind the last header stranded; they
-                // belong to the position being left.
-                PipelinePacket::Flush => {
-                    self.dec.reset();
-                    out.push(PipelinePacket::Flush).await?;
                 }
                 PipelinePacket::Gap {
                     pts_ns,
@@ -336,6 +349,8 @@ mod tests {
     use crate::teletext::{encode_payload, page_config_blob, DataUnit};
     use crate::testutil::CollectSink;
     use alloc::string::String;
+    use g2g_core::runtime::TimelineTracker;
+    use g2g_core::Segment;
 
     fn frame(bytes: Vec<u8>, pts_ns: u64) -> PipelinePacket {
         PipelinePacket::DataFrame(Frame::from_system_bytes(
@@ -399,6 +414,43 @@ mod tests {
         assert_eq!(
             cues(sink.packets),
             Vec::from([(1_000_000_000, 3_000_000_000, String::from("ON AIR"))])
+        );
+    }
+
+    #[tokio::test]
+    async fn an_open_ended_page_is_erased_where_the_stream_loops() {
+        let mut dec = TeletextDec::new().with_page(888).with_open_ended(true);
+        dec.configure_pipeline(&TeletextDec::input_caps()).unwrap();
+        let mut sink = CollectSink::default();
+        let mut timeline = TimelineTracker::new(TeletextDec::input_caps());
+        let on_air = || {
+            encode_payload(&[
+                DataUnit::page_header(888, 0, true),
+                DataUnit::text_row(8, 20, "ON AIR"),
+            ])
+        };
+        let other_page = encode_payload(&[DataUnit::page_header(801, 0, true)]);
+        let loop_start = Segment {
+            base: 2_000_000_000,
+            ..Segment::new()
+        };
+        for packet in [
+            PipelinePacket::Segment(Segment::new()),
+            frame(on_air(), 0),
+            frame(other_page, 1_000_000_000),
+            PipelinePacket::Segment(loop_start),
+            frame(on_air(), 0),
+        ] {
+            timeline.before(&mut dec, &packet, &mut sink).await.unwrap();
+            dec.process(packet, &mut sink).await.unwrap();
+        }
+        assert_eq!(
+            cues(sink.packets),
+            [
+                (0, 0, "ON AIR".into()),
+                (1_000_000_000, 0, String::new()),
+                (0, 0, "ON AIR".into()),
+            ]
         );
     }
 

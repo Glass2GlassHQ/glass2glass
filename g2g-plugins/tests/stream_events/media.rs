@@ -8,6 +8,7 @@ use g2g_core::{
     AudioFormat, BayerFormat, BayerPattern, BayerSampleFormat, ByteStreamEncoding, Caps,
     ClosedCaptionFormat, FrameTiming, PropValue, Rate, RawVideoFormat, TextFormat, VideoCodec,
 };
+use g2g_plugins::teletext::{encode_payload, DataUnit};
 use g2g_plugins::typefind::{elementary_audio_caps, elementary_video_caps};
 
 use super::run::{run_transform, Event, Step};
@@ -275,6 +276,21 @@ async fn units_from(
     (at_25_fps(caps), units)
 }
 
+async fn coded_with(registry: &Registry, name: &'static str, encoder: &str, input: Media) -> Media {
+    let changed = match &input.changed {
+        Some((caps, units)) => {
+            let changed = frames(input.name, caps.clone(), units.clone());
+            Some(units_from(registry, encoder, None, &changed).await)
+        }
+        None => None,
+    };
+    let (caps, units) = units_from(registry, encoder, None, &input).await;
+    Media {
+        changed,
+        ..frames(name, caps, units)
+    }
+}
+
 fn container(encoding: ByteStreamEncoding) -> Caps {
     Caps::ByteStream { encoding }
 }
@@ -362,6 +378,28 @@ fn line_21_captions() -> Vec<Vec<u8>> {
         .take(POP_ON.len() * 3)
         .map(|[first, second]| vec![FIELD_1, *first, *second])
         .collect()
+}
+
+// two pages, the first one erased, the second one still on screen at the end
+fn teletext_pages() -> Vec<Unit> {
+    const SUBTITLE_PAGE: u16 = 888;
+    const OTHER_PAGE: u16 = 801;
+    const MAGAZINE: u8 = 8;
+    const ROW: u8 = 20;
+    let page = |text: &str| {
+        encode_payload(&[
+            DataUnit::page_header(SUBTITLE_PAGE, 0, true),
+            DataUnit::text_row(MAGAZINE, ROW, text),
+        ])
+    };
+    let header = |page| encode_payload(&[DataUnit::page_header(page, 0, true)]);
+    let payloads = [
+        page("FIRST"),
+        header(SUBTITLE_PAGE),
+        page("SECOND"),
+        header(OTHER_PAGE),
+    ];
+    timed_units(payloads, CUE_NS)
 }
 
 pub(crate) async fn all_media(registry: &Registry) -> Vec<Media> {
@@ -575,6 +613,26 @@ pub(crate) async fn all_media(registry: &Registry) -> Vec<Media> {
         )
         .await,
     ];
+
+    let s16 = pcm("s16", AudioFormat::PcmS16Le, 2, [48_000, 44_100]);
+    media.push(coded_with(registry, "adpcm", "adpcmenc", s16).await);
+    let rgba = raw_video("rgba", RawVideoFormat::Rgba8);
+    media.push(coded_with(registry, "gif", "gifenc", rgba).await);
+    media.push(frames(
+        "teletext",
+        Caps::Text {
+            format: TextFormat::Teletext,
+        },
+        teletext_pages(),
+    ));
+    for (name, stream, fixture) in [
+        ("dvbsub", "dvbsub", "dvbsub_720x576.mkv"),
+        ("pgs", "pgs", "pgs_1280x720.mkv"),
+        ("vobsub", "vobsub", "vobsub_720x576.mkv"),
+    ] {
+        let subtitles = in_container(fixture, Bytes::Matroska, "matroskademux", stream);
+        media.push(coded(registry, name, subtitles, None).await);
+    }
 
     let containers = [
         ("mpegts-file", Bytes::MpegTs, "av_seek_h264_aac.ts"),

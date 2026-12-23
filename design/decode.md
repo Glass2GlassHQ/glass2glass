@@ -480,6 +480,9 @@ packet's units are spread between the previous packet's pts and its earliest one
 dav2d outputs its last pictures only after an explicit end of stream, where dav1d
 needs none.
 
+Frame threads and reordering put several units ahead of a picture, so its keyframe flag
+and duration are looked up by the pts of the unit it was decoded from.
+
 `dav2ddec` output is byte-identical to libavm's `avmdec` on ten `svtav2enc`
 streams of 90 pictures: all six formats, the default settings, a bitrate target,
 low delay and open-loop keyframes.
@@ -634,8 +637,8 @@ render-and-stream path fed by the wgpu-to-CUDA hand-off.
 - A change of input format, size, rate, colorimetry or pixel aspect closes the
   session, and the next frame opens a new one on an IDR with new output caps. The
   first frame after a `Flush` or a new `Segment` is an IDR in the same session.
-  `ffmpegenc` and `vpxenc` open a new encoder for each of these, `av1enc` for all but
-  the `Segment`, where it codes a keyframe. All announce new caps too.
+  `ffmpegenc`, `vpxenc`, `av1enc` and `svtav2enc` open a new encoder for each of these.
+  All announce new caps too.
 - Bindings are hand-rolled FFI. As in the `cuda` module
   (`g2g-plugins/src/cuda.rs`), `cudarc` is not used: the element loads
   `libnvidia-encode` and `libcuda` with `dlopen` on first use, so a binary

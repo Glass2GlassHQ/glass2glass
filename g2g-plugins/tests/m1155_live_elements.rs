@@ -28,7 +28,7 @@ use g2g_core::runtime::{parse_launch, run_graph};
 use g2g_core::{
     AsyncElement, AudioFormat, Caps, ChannelLayout, Colorimetry, Dim, Frame, FrameTiming, G2gError,
     Interlace, MultiInputElement, OutputSink, PipelineClock, PipelinePacket, PropValue,
-    PushOutcome, Rate, RawVideoFormat, VideoCodec,
+    PushOutcome, Rate, RawVideoFormat, Segment, VideoCodec,
 };
 use g2g_plugins::clock::WallClock;
 use g2g_plugins::livesync::LiveSync;
@@ -109,6 +109,7 @@ struct Collect {
     pts: Vec<u64>,
     durations: Vec<u64>,
     payloads: Vec<Vec<u8>>,
+    segments: Vec<Segment>,
 }
 
 impl OutputSink for Collect {
@@ -118,7 +119,9 @@ impl OutputSink for Collect {
         packet_slot: &mut Option<PipelinePacket>,
     ) -> core::task::Poll<Result<PushOutcome, G2gError>> {
         let packet = packet_slot.take().expect("poll_push without a packet");
-        if let PipelinePacket::DataFrame(frame) = packet {
+        if let PipelinePacket::Segment(segment) = packet {
+            self.segments.push(segment);
+        } else if let PipelinePacket::DataFrame(frame) = packet {
             self.pts.push(frame.timing.pts_ns);
             self.durations.push(frame.timing.duration_ns);
             self.payloads.push(
@@ -756,6 +759,38 @@ async fn livesync_single_segment_keeps_a_restarted_input_on_one_timeline() {
         Some(PropValue::Uint(0)),
         "neither restarted frame is behind the translated timeline"
     );
+}
+
+#[tokio::test]
+async fn livesync_single_segment_puts_a_loop_on_the_first_timeline() {
+    let mut sync = LiveSync::new().with_single_segment(true);
+    sync.configure_pipeline(0, &rgba())
+        .expect("raw video passes");
+    let end_ns = LIVESYNC_ONCADENCE_FRAMES * VIDEO_FRAME_NS;
+
+    let mut out = Collect::default();
+    for base in [0, end_ns] {
+        let segment = Segment {
+            base,
+            ..Segment::new()
+        };
+        sync.handle(0, PipelinePacket::Segment(segment), base, &mut out)
+            .await
+            .expect("a segment");
+        for index in 0..LIVESYNC_ONCADENCE_FRAMES {
+            let pts_ns = index * VIDEO_FRAME_NS;
+            let frame = livesync_video_frame(pts_ns, index as u8);
+            sync.handle(0, frame, base + pts_ns, &mut out)
+                .await
+                .expect("a frame");
+        }
+    }
+
+    let unbroken: Vec<u64> = (0..2 * LIVESYNC_ONCADENCE_FRAMES)
+        .map(|slot| slot * VIDEO_FRAME_NS)
+        .collect();
+    assert_eq!(out.pts, unbroken);
+    assert_eq!(out.segments, [Segment::new()]);
 }
 
 #[tokio::test]

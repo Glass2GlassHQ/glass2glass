@@ -664,7 +664,8 @@ A cue ends with a second, fully transparent canvas at its hide time. Either
 consumer holds an overlay pad's last frame between output frames, and a zero-alpha
 source-over is a no-op, so the clear canvas is exactly what makes a cue disappear
 on time. One more empty canvas opens the stream, so the consumer is not waiting on
-this input for however long it is until the first cue.
+this input for however long it is until the first cue. After a seek or a loop it goes out
+right behind the new `Segment`, at its start, and takes down a cue still on screen.
 
 ### SubPictureOverlay
 
@@ -863,6 +864,9 @@ as spaces so a row keeps its columns, and a double-height row's blanked bottom
 half is dropped so the line appears once. Enhancement packets (X/26, X/28, M/29)
 are not read, so the national option comes from the header bits and the wider
 seven-bit G0 selection is out of reach.
+
+A new `Segment`, as at a loop, ends the page on screen at the last payload's time. With
+`open-ended=true` an empty cue says so. A `Flush` drops the page.
 
 Which page to follow is out of band, as for DVB subtitles. `TsDemux` synthesizes
 an eight-byte selection blob from the PMT `teletext_descriptor` (tag 0x56, or the

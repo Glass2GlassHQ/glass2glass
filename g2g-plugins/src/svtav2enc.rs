@@ -15,6 +15,7 @@ use alloc::vec::Vec;
 use crate::av2obu::{stamp_decode_times, TemporalUnitSplitter, TimedUnit};
 use crate::scte35::SpliceKeyframes;
 use g2g_core::caps::{framerate_q16_to_fraction, ASSUMED_FRAMERATE_Q16};
+use g2g_core::element::BoxFuture;
 use g2g_core::log::short_type_name;
 use g2g_core::memory::{DomainSet, MemoryDomainKind};
 use g2g_core::{
@@ -650,6 +651,17 @@ impl AsyncElement for SvtAv2Enc {
         })
     }
 
+    fn finish_timeline<'a>(
+        &'a mut self,
+        out: &'a mut dyn OutputSink,
+    ) -> Option<BoxFuture<'a, Result<(), G2gError>>> {
+        Some(Box::pin(self.finish_encoder(out)))
+    }
+
+    fn reset_timeline(&mut self) {
+        self.encoder = None;
+    }
+
     fn process<'a>(
         &'a mut self,
         packet: PipelinePacket,
@@ -681,9 +693,9 @@ impl AsyncElement for SvtAv2Enc {
                     self.emit(packets, caps, out).await?;
                 }
                 PipelinePacket::Eos => self.finish_encoder(out).await?,
-                PipelinePacket::Flush => {
-                    self.encoder = None;
-                    out.push(PipelinePacket::Flush).await?;
+                gap @ PipelinePacket::Gap { .. } => {
+                    self.finish_encoder(out).await?;
+                    out.push(gap).await?;
                 }
                 PipelinePacket::CapsChanged(_) => {}
                 other => {
@@ -763,6 +775,7 @@ mod tests {
     enum Output {
         Caps(Caps),
         Unit { pts_ns: u64, keyframe: bool },
+        Gap,
     }
 
     #[derive(Default)]
@@ -776,7 +789,7 @@ mod tests {
         fn units(&self) -> Vec<(u64, bool)> {
             let unit = |output: &Output| match output {
                 Output::Unit { pts_ns, keyframe } => Some((*pts_ns, *keyframe)),
-                Output::Caps(_) => None,
+                Output::Caps(_) | Output::Gap => None,
             };
             self.outputs.iter().filter_map(unit).collect()
         }
@@ -803,6 +816,7 @@ mod tests {
                         keyframe: frame.timing.keyframe,
                     });
                 }
+                PipelinePacket::Gap { .. } => self.outputs.push(Output::Gap),
                 other => panic!("unexpected {other:?}"),
             }
             let outcome = if self.request_keyframe_at == Some(self.units().len()) {
@@ -930,6 +944,28 @@ mod tests {
         assert!(old.into_iter().all(
             |output| matches!(output, Output::Unit { pts_ns, .. } if *pts_ns < 10 * FRAME_NS)
         ));
+    }
+
+    #[tokio::test]
+    async fn a_gap_comes_after_every_picture_before_it() {
+        const SIZE: (u32, u32) = (64, 64);
+        let mut encoder = encoder(&[]);
+        let mut sink = RecordingSink::default();
+        push_frames(&mut encoder, RawVideoFormat::I420, SIZE, 0..10, &mut sink).await;
+        let gap = PipelinePacket::Gap {
+            pts_ns: 10 * FRAME_NS,
+            duration_ns: 10 * FRAME_NS,
+        };
+        encoder.process(gap, &mut sink).await.unwrap();
+        assert_eq!(sink.outputs.last(), Some(&Output::Gap));
+        assert_one_keyframe_and_every_pts(&sink.units(), 10);
+
+        push_frames(&mut encoder, RawVideoFormat::I420, SIZE, 20..30, &mut sink).await;
+        encoder
+            .process(PipelinePacket::Eos, &mut sink)
+            .await
+            .unwrap();
+        assert_eq!(sink.units()[10], (20 * FRAME_NS, true));
     }
 
     #[tokio::test]

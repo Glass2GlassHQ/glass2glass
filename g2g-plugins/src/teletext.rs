@@ -482,6 +482,19 @@ impl TeletextDecoder {
         closed.filter(|_| self.open_ended.is_none())
     }
 
+    // ends the page on screen ahead of another timeline. An open-ended page went out when it went up, so its end is an
+    // empty cue
+    pub(crate) fn finish(&mut self, end_ns: u64) -> Option<TeletextCue> {
+        let open_ended_page = self.is_open_ended() && self.visible_text().is_some();
+        let closed = self.flush(end_ns);
+        let erased = open_ended_page.then(|| TeletextCue {
+            pts_ns: end_ns,
+            duration_ns: 0,
+            text: String::new(),
+        });
+        erased.or(closed)
+    }
+
     // when the page on screen went up, `None` once its cue is sent and while the screen is blank
     pub(crate) fn unsent_page_since(&self) -> Option<u64> {
         self.open_pts

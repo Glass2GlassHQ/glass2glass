@@ -42,6 +42,7 @@ use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
+use g2g_core::element::BoxFuture;
 use g2g_core::{
     AsyncElement, Caps, CapsConstraint, CapsSet, ConfigureOutcome, Dim, ElementMetadata, G2gError,
     OutputSink, PadTemplate, PadTemplates, PipelinePacket, PixelAspect, PropError, PropKind,
@@ -347,6 +348,15 @@ impl Av1Enc {
         Ok(())
     }
 
+    async fn finish_stream(&mut self, out: &mut dyn OutputSink) -> Result<(), G2gError> {
+        if self.ctx.is_none() {
+            return Ok(());
+        }
+        let packets = self.flush()?;
+        self.ctx = None;
+        self.emit(packets, out).await
+    }
+
     /// Apply a target bitrate (bits/second) from downstream congestion control.
     /// rav1e fixes the rate at `Context` construction, so a change rebuilds the
     /// context (the next frame is then a keyframe). Hysteresis-gated (see
@@ -630,14 +640,17 @@ impl AsyncElement for Av1Enc {
         let (Dim::Fixed(w), Dim::Fixed(h)) = (width, height) else {
             return Err(G2gError::CapsMismatch);
         };
+        let previous = self.configured.then(|| (self.format, self.output_caps()));
         self.width = *w;
         self.height = *h;
         self.format = *format;
         self.framerate = framerate.clone();
         self.colorimetry = *colorimetry;
         self.pixel_aspect = *pixel_aspect;
-        self.caps_sent = false;
-        self.build_context()?;
+        if previous != Some((self.format, self.output_caps())) {
+            self.caps_sent = false;
+            self.build_context()?;
+        }
         self.configured = true;
         Ok(ConfigureOutcome::Accepted)
     }
@@ -740,6 +753,18 @@ impl AsyncElement for Av1Enc {
         }
     }
 
+    fn finish_timeline<'a>(
+        &'a mut self,
+        out: &'a mut dyn OutputSink,
+    ) -> Option<BoxFuture<'a, Result<(), G2gError>>> {
+        Some(Box::pin(self.finish_stream(out)))
+    }
+
+    fn reset_timeline(&mut self) {
+        self.ctx = None;
+        self.pending.clear();
+    }
+
     fn process<'a>(
         &'a mut self,
         packet: PipelinePacket,
@@ -757,20 +782,23 @@ impl AsyncElement for Av1Enc {
                     let slice = frame
                         .domain
                         .require_system_slice(g2g_core::log::short_type_name::<Self>())?;
+                    if self.ctx.is_none() {
+                        self.build_context()?;
+                    }
                     let packets = self.encode(slice, frame.timing.pts_ns)?;
                     self.emit(packets, out).await?;
                 }
-                PipelinePacket::Eos => {
-                    // Flush the lookahead; the runner's transform arm forwards EOS.
-                    let packets = self.flush()?;
-                    self.emit(packets, out).await?;
+                // the runner forwards EOS
+                PipelinePacket::Eos => self.finish_stream(out).await?,
+                gap @ PipelinePacket::Gap { .. } => {
+                    self.finish_stream(out).await?;
+                    out.push(gap).await?;
                 }
-                PipelinePacket::CapsChanged(_) => {}
                 PipelinePacket::Flush => {
-                    self.build_context()?;
-                    self.pending.clear();
+                    self.reset_timeline();
                     out.push(PipelinePacket::Flush).await?;
                 }
+                PipelinePacket::CapsChanged(_) => {}
                 other => {
                     out.push(other).await?;
                 }

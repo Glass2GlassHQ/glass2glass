@@ -159,18 +159,23 @@ impl VobSubDec {
         })
     }
 
-    /// Emit the empty canvas the stream starts on, once, before the first cue.
+    /// Emit the empty canvas each timeline starts on, before its first cue.
     /// A zero-order-hold consumer needs a frame to represent "no subtitle yet",
     /// and a compositor waits for every overlay input before it releases output,
     /// so without this the video stalls until the first cue (which can be
     /// minutes into a film).
-    async fn prime(&mut self, out: &mut dyn OutputSink) -> Result<(), G2gError> {
+    async fn prime(&mut self, pts_ns: u64, out: &mut dyn OutputSink) -> Result<(), G2gError> {
         if self.primed {
             return Ok(());
         }
         self.primed = true;
         let bytes = (self.width as usize) * (self.height as usize) * 4;
-        let frame = self.canvas_frame(vec![0u8; bytes], FrameTiming::default());
+        let timing = FrameTiming {
+            pts_ns,
+            dts_ns: pts_ns,
+            ..FrameTiming::default()
+        };
+        let frame = self.canvas_frame(vec![0u8; bytes], timing);
         out.push(PipelinePacket::DataFrame(frame)).await?;
         Ok(())
     }
@@ -265,6 +270,10 @@ impl AsyncElement for VobSubDec {
         Ok(ConfigureOutcome::Accepted)
     }
 
+    fn reset_timeline(&mut self) {
+        self.primed = false;
+    }
+
     fn process<'a>(
         &'a mut self,
         packet: PipelinePacket,
@@ -287,12 +296,19 @@ impl AsyncElement for VobSubDec {
                             self.last_caps = Some(caps.clone());
                             out.push(PipelinePacket::CapsChanged(caps)).await?;
                         }
-                        return self.prime(out).await;
+                        return self.prime(0, out).await;
                     }
                     let timing = frame.timing;
                     let data = slice.to_vec();
-                    self.prime(out).await?;
+                    self.prime(0, out).await?;
                     self.decode_cue(&data, timing, out).await?;
+                }
+                PipelinePacket::Segment(segment) => {
+                    out.push(PipelinePacket::Segment(segment)).await?;
+                    // the size is not known ahead of the first canvas
+                    if self.emitted > 0 {
+                        self.prime(segment.start, out).await?;
+                    }
                 }
                 // The runner feeds back our own solved output caps; accept them
                 // and re-announce only what we have not already sent.
