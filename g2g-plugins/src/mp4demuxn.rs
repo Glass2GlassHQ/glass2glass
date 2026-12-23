@@ -699,7 +699,10 @@ impl ProgressiveStream {
     }
 }
 
-fn follow_composition_shifts(tracks: &mut [TrackHeader], fragment_starts: &FragmentStarts) {
+pub(crate) fn follow_composition_shifts(
+    tracks: &mut [TrackHeader],
+    fragment_starts: &FragmentStarts,
+) {
     for track in tracks {
         if let Some(shift) = fragment_starts.composition_shift(track.track_id) {
             track.follow_composition_shift(shift);

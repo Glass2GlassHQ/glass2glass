@@ -22,7 +22,7 @@ use g2g_core::{
     OutputSink, PipelinePacket, PropError, PropKind, PropValue, PropertySpec,
 };
 
-use crate::streamtags::SwitchedTags;
+use crate::streamtags::SwitchedStickyPackets;
 
 /// # Example
 ///
@@ -36,7 +36,7 @@ pub struct InputSelector {
     inputs: usize,
     active: usize,
     configured: Vec<Option<Caps>>,
-    tags: SwitchedTags,
+    sticky: SwitchedStickyPackets,
 }
 
 impl InputSelector {
@@ -46,7 +46,7 @@ impl InputSelector {
             inputs,
             active: 0,
             configured: vec![None; inputs],
-            tags: SwitchedTags::new(inputs, 0),
+            sticky: SwitchedStickyPackets::new(inputs, 0),
         }
     }
 
@@ -138,11 +138,11 @@ impl MultiInputElement for InputSelector {
                 if let PipelinePacket::Eos = packet {
                     return Ok(());
                 }
-                self.tags.send_after_switch(input, out).await?;
-                self.tags.note(input, &packet);
+                self.sticky.send_after_switch(input, out).await?;
+                self.sticky.note(input, &packet);
                 out.push(packet).await?;
             } else {
-                self.tags.note(input, &packet);
+                self.sticky.note(input, &packet);
             }
             Ok(())
         })

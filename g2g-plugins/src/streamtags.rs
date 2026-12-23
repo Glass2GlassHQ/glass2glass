@@ -6,7 +6,7 @@ use alloc::vec::Vec;
 
 use g2g_core::{
     resolve_tags, BusHandle, BusMessage, G2gError, MultiOutputSink, OutputSink, PipelinePacket,
-    TagList, TagScope,
+    Segment, TagList, TagScope,
 };
 
 // the tags one stream carried so far, for an element that sends them again
@@ -157,25 +157,29 @@ pub(crate) async fn send_held(
     Ok(())
 }
 
-// for an element that sends on one of its inputs at a time: gst sends an input's sticky TAG events again when it becomes the active one
+// for an element that sends on one of its inputs at a time: gst sends an input's sticky SEGMENT and TAG events again when it becomes the active one
 #[derive(Debug)]
-pub(crate) struct SwitchedTags {
-    inputs: Vec<StreamTags>,
+pub(crate) struct SwitchedStickyPackets {
+    segments: Vec<Segment>,
+    tags: Vec<StreamTags>,
     // the input whose tags downstream has
     sent_input: usize,
 }
 
-impl SwitchedTags {
+impl SwitchedStickyPackets {
     pub(crate) fn new(inputs: usize, active: usize) -> Self {
         Self {
-            inputs: alloc::vec![StreamTags::default(); inputs],
+            segments: alloc::vec![Segment::new(); inputs],
+            tags: alloc::vec![StreamTags::default(); inputs],
             sent_input: active,
         }
     }
 
     pub(crate) fn note(&mut self, input: usize, packet: &PipelinePacket) {
-        if let PipelinePacket::Tags { tags, scope } = packet {
-            self.inputs[input].note(tags, *scope);
+        match packet {
+            PipelinePacket::Tags { tags, scope } => self.tags[input].note(tags, *scope),
+            PipelinePacket::Segment(segment) => self.segments[input] = *segment,
+            _ => {}
         }
     }
 
@@ -188,7 +192,11 @@ impl SwitchedTags {
             return Ok(());
         }
         self.sent_input = active;
-        for packet in self.inputs[active].packets() {
+        if self.segments.iter().any(|known| *known != Segment::new()) {
+            out.push(PipelinePacket::Segment(self.segments[active]))
+                .await?;
+        }
+        for packet in self.tags[active].packets() {
             out.push(packet).await?;
         }
         Ok(())

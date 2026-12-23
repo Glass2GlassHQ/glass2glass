@@ -27,7 +27,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::padprop::split_pad_name;
-use crate::streamtags::SwitchedTags;
+use crate::streamtags::SwitchedStickyPackets;
 use g2g_core::query::LatencyReport;
 use g2g_core::{
     Caps, CapsConstraint, ConfigureOutcome, ElementMetadata, G2gError, MultiInputElement,
@@ -70,7 +70,7 @@ pub struct FallbackSwitch {
     emitted_caps: Option<Caps>,
     /// Set by an `Eos` under `stop-on-eos`; forwarding is over from then on.
     stopped: bool,
-    tags: SwitchedTags,
+    sticky: SwitchedStickyPackets,
 }
 
 impl FallbackSwitch {
@@ -91,7 +91,7 @@ impl FallbackSwitch {
             first_frame_ns: None,
             emitted_caps: None,
             stopped: false,
-            tags: SwitchedTags::new(inputs, 0),
+            sticky: SwitchedStickyPackets::new(inputs, 0),
         }
     }
 
@@ -268,7 +268,7 @@ impl FallbackSwitch {
             self.configured[input] = Some(caps.clone());
         }
         if input != self.active {
-            self.tags.note(input, &packet);
+            self.sticky.note(input, &packet);
             return Ok(());
         }
         if let PipelinePacket::DataFrame(_) = &packet {
@@ -283,8 +283,8 @@ impl FallbackSwitch {
         if let PipelinePacket::CapsChanged(caps) = &packet {
             self.emitted_caps = Some(caps.clone());
         }
-        self.tags.send_after_switch(input, out).await?;
-        self.tags.note(input, &packet);
+        self.sticky.send_after_switch(input, out).await?;
+        self.sticky.note(input, &packet);
         out.push(packet).await?;
         Ok(())
     }

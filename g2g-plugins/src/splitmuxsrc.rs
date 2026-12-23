@@ -287,6 +287,8 @@ impl OutputSink for PartSink<'_> {
             }
             match packet {
                 Some(PipelinePacket::CapsChanged(caps)) => self.timeline.caps = Some(caps.clone()),
+                // an MP4 part's edit list ends with the part
+                Some(PipelinePacket::Segment(segment)) => segment.stop = None,
                 Some(PipelinePacket::DataFrame(frame)) if self.origin.is_none() => {
                     self.origin = Some(frame.timing.pts_ns);
                 }

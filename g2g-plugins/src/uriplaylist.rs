@@ -30,7 +30,7 @@ use g2g_core::{
 };
 
 use crate::fallbacksrc::finish_ports;
-use crate::gaplesssrc::FrameEnds;
+use crate::gaplesssrc::{running_end_ns, FrameEnds};
 use crate::scte35::shift_splice_info;
 use crate::splitmuxsrc::same_stream;
 
@@ -421,12 +421,7 @@ impl PlaylistTimeline {
                 if let Some(pts_ns) = frame.timing.pts() {
                     frame.timing.pts_ns = pts_ns.saturating_add_signed(shift_ns);
                     let end_ns = timeline.frame_ends.end_of(&frame, Some(&timeline.caps));
-                    let segment = &timeline.segment;
-                    let shown_until_ns = segment.stop.map_or(end_ns, |stop| end_ns.min(stop));
-                    let running_ns = shown_until_ns
-                        .saturating_sub(segment.start)
-                        .saturating_add(segment.base);
-                    self.end_ns = self.end_ns.max(running_ns);
+                    self.end_ns = self.end_ns.max(running_end_ns(&timeline.segment, end_ns));
                 }
                 frame
                     .timing

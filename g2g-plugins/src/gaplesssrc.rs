@@ -40,11 +40,12 @@ use g2g_core::runtime::{
     UriSource,
 };
 use g2g_core::{
-    AsyncElement, Caps, ConfigureOutcome, Frame, G2gError, Graph, OutputSink, PipelinePacket,
-    PushOutcome,
+    stream_time_ns, AsyncElement, Caps, ConfigureOutcome, Frame, G2gError, Graph, OutputSink,
+    PipelinePacket, PushOutcome, Segment,
 };
 
 use crate::audioframe::framed_duration_ns;
+use crate::pcmclip::shifted_by;
 
 /// A source that plays a playlist of sources back-to-back as one gapless stream.
 /// See the module docs. Driven by any runner that accepts a [`SourceLoop`].
@@ -126,10 +127,10 @@ impl SourceLoop for GaplessSrc {
                 return Err(G2gError::NotConfigured);
             }
             let mut total = 0u64;
-            // Running-time offset added to each item's timestamps so the playlist
-            // is one monotonic timeline (the previous item's end is the next
-            // item's zero). The first item plays at offset 0.
-            let mut offset = 0u64;
+            // Moves each item's timestamps so the playlist is one monotonic
+            // timeline (the previous item's end is the next item's zero). The
+            // first item plays at offset 0.
+            let mut timeline = ItemTimeline::new();
             let mut current = self.current.take();
             // The first item is already configured (configure_pipeline above);
             // every successor pulled from the queue needs its own negotiate +
@@ -153,11 +154,14 @@ impl SourceLoop for GaplessSrc {
                 // drops the `run` future, cancelling the inner source mid-stream
                 // (its remaining frames are abandoned, the instant-uri contract).
                 // The adapter is scoped so its borrow on `out` ends before the
-                // flush / next-item handling below reuses `out`; `frames` and
-                // `end` are copied out (the inner's own count is lost when a
+                // flush / next-item handling below reuses `out`; `frames` are
+                // counted by the adapter (the inner's own count is lost when a
                 // preemption drops its run future mid-stream).
-                let (preempted, frames, end) = {
-                    let mut adapter = ShiftSink::new(&mut *out, offset);
+                if let Some(opening) = timeline.start_item() {
+                    out.push(PipelinePacket::Segment(opening)).await?;
+                }
+                let (preempted, frames) = {
+                    let mut adapter = ShiftSink::new(&mut *out, &mut timeline);
                     let preempted =
                         match select2(src.run(&mut adapter), self.ctl.wait_instant()).await {
                             Either::Left(res) => {
@@ -166,20 +170,14 @@ impl SourceLoop for GaplessSrc {
                             }
                             Either::Right(()) => true,
                         };
-                    (preempted, adapter.frames, adapter.max_end)
+                    (preempted, adapter.frames)
                 };
                 total = total.saturating_add(frames);
-                if !preempted {
-                    // Advance the offset past this item's end (max emitted
-                    // PTS+duration), so the next item starts where it stopped.
-                    offset = end;
-                }
 
                 if preempted {
                     // Instant switch: flush the chain and reset the timeline, then
                     // play the requested source at offset 0.
-                    out.push(PipelinePacket::Flush).await?;
-                    offset = 0;
+                    timeline.restart(out).await?;
                     current = self.ctl.take_instant();
                     needs_config = true;
                     continue;
@@ -203,8 +201,7 @@ impl SourceLoop for GaplessSrc {
                     self.ctl.wait_event().await;
                 };
                 if flush {
-                    out.push(PipelinePacket::Flush).await?;
-                    offset = 0;
+                    timeline.restart(out).await?;
                 }
                 needs_config = true;
             }
@@ -215,19 +212,80 @@ impl SourceLoop for GaplessSrc {
     }
 }
 
+// running time reached at `end_ns`, the end of a frame `segment` covers
+pub(crate) fn running_end_ns(segment: &Segment, end_ns: u64) -> u64 {
+    segment
+        .stop
+        .map_or(end_ns, |stop| end_ns.min(stop))
+        .saturating_sub(segment.start)
+        .saturating_add(segment.base)
+}
+
+// where the items of a playlist, or the lives of a restarted source, go on one timeline
+#[derive(Debug)]
+pub(crate) struct ItemTimeline {
+    // added to the timestamps of the current item
+    offset_ns: u64,
+    // running time the current item starts at
+    item_start_ns: u64,
+    // highest `pts + duration` sent so far
+    pub(crate) end_ns: u64,
+    // latest running time reached, short of `end_ns` when a segment cuts frames
+    running_end_ns: u64,
+    // the segment downstream has
+    segment: Segment,
+}
+
+impl ItemTimeline {
+    pub(crate) fn new() -> Self {
+        Self {
+            offset_ns: INNER_TIMELINE_START,
+            item_start_ns: 0,
+            end_ns: INNER_TIMELINE_START,
+            running_end_ns: 0,
+            segment: Segment::new(),
+        }
+    }
+
+    // a segment to send first when the last one sent does not cover the item
+    pub(crate) fn start_item(&mut self) -> Option<Segment> {
+        self.offset_ns = self.end_ns;
+        self.item_start_ns = self.running_end_ns;
+        (self.segment != Segment::new()).then(|| self.place_segment(Segment::new()))
+    }
+
+    async fn restart(&mut self, out: &mut dyn OutputSink) -> Result<(), G2gError> {
+        *self = Self::new();
+        out.push(PipelinePacket::Flush).await?;
+        out.push(PipelinePacket::Segment(self.segment)).await?;
+        Ok(())
+    }
+
+    fn place_segment(&mut self, segment: Segment) -> Segment {
+        self.segment = Segment {
+            base: self.item_start_ns.saturating_add(segment.base),
+            time: segment.time.saturating_add(stream_time_ns(self.offset_ns)),
+            ..shifted_by(segment, self.offset_ns)
+        };
+        self.segment
+    }
+
+    fn note_frame_end(&mut self, end_ns: u64) {
+        self.end_ns = self.end_ns.max(end_ns);
+        self.running_end_ns = self
+            .running_end_ns
+            .max(running_end_ns(&self.segment, end_ns));
+    }
+}
+
 /// An [`OutputSink`] adapter wrapping the real downstream output for one run of
 /// an inner source (a playlist item here, one life of a restarted source in
-/// `fallbacksrc`): it shifts each `DataFrame`'s PTS/DTS by `offset` (so
-/// successive runs concatenate onto one timeline), tracks the highest end time
-/// reached (`max_end`, the next run's offset), and swallows the inner `Eos` (the
-/// outer stream ends only when its owner says so). Caps / flush / segment packets
-/// pass through unchanged.
+/// `fallbacksrc`): it moves each `DataFrame` and `Segment` onto `timeline` (so
+/// successive runs concatenate) and swallows the inner `Eos` (the outer stream
+/// ends only when its owner says so). Caps / flush packets pass through unchanged.
 pub(crate) struct ShiftSink<'o> {
     out: &'o mut dyn OutputSink,
-    offset: u64,
-    /// Highest `pts + duration` forwarded so far (seeded with `offset`, so an
-    /// empty item leaves the offset unchanged).
-    pub(crate) max_end: u64,
+    timeline: &'o mut ItemTimeline,
     /// `DataFrame`s forwarded for this item, so the owner counts frames even
     /// when a preemption drops the inner source's run future (losing its count).
     pub(crate) frames: u64,
@@ -237,12 +295,11 @@ pub(crate) struct ShiftSink<'o> {
 }
 
 impl<'o> ShiftSink<'o> {
-    /// Forward to `out` with every timestamp moved up by `offset`.
-    pub(crate) fn new(out: &'o mut dyn OutputSink, offset: u64) -> Self {
+    /// Forward to `out` with every timestamp moved onto `timeline`.
+    pub(crate) fn new(out: &'o mut dyn OutputSink, timeline: &'o mut ItemTimeline) -> Self {
         Self {
             out,
-            offset,
-            max_end: offset,
+            timeline,
             frames: 0,
             shifted: false,
         }
@@ -340,11 +397,12 @@ impl OutputSink for ShiftSink<'_> {
         packet: &mut Option<PipelinePacket>,
     ) -> core::task::Poll<Result<PushOutcome, G2gError>> {
         if !self.shifted {
-            match shift_packet(packet, INNER_TIMELINE_START, self.offset) {
+            if let Some(PipelinePacket::Segment(segment)) = packet {
+                *segment = self.timeline.place_segment(*segment);
+            }
+            match shift_packet(packet, INNER_TIMELINE_START, self.timeline.offset_ns) {
                 Shifted::Frame(end) => {
-                    if end > self.max_end {
-                        self.max_end = end;
-                    }
+                    self.timeline.note_frame_end(end);
                     self.frames = self.frames.saturating_add(1);
                 }
                 Shifted::Swallowed => return core::task::Poll::Ready(Ok(PushOutcome::Accepted)),

@@ -1333,9 +1333,10 @@ as before.
   `wait_event` idle). The source plays the current item, posts about-to-finish
   when nothing is queued behind it (so the app enqueues the next item *during*
   playback for a seamless swap), and on the item's EOS pulls the next, rebasing
-  its PTS/DTS onto the running timeline via an interposing `ShiftSink` that also
+  its PTS/DTS and `Segment` onto the running timeline via an interposing `ShiftSink` that also
   swallows the inner item's `Eos`, so the only terminal `Eos` is the one
-  `GaplessSrc` emits when the `finish`ed playlist drains. This is the source-swap
+  `GaplessSrc` emits when the `finish`ed playlist drains. The next item starts at the
+  running time where the edit list of the one before it ends. This is the source-swap
   counterpart of the segment loop (which loops *one* item via a `SEGMENT`
   seek); both are poll-based with a wakeful idle. An *instant* (flushing) switch
   that preempts the current item is also supported

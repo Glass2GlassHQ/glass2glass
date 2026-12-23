@@ -1721,7 +1721,10 @@ follows. The single-track readers `fmp4demux` and `mp4audiosrc` take the first
 `traf`'s track as theirs. `mp4src` plays the first track of the `moov`. It reads
 the file with `fmp4::parse_whole_file`, as `Mp4DemuxN` does for a file held whole,
 so a `traf` with a `track_ID` the `moov` does not have is skipped. A file whose
-fragments have no sample of that first track is an error.
+fragments have no sample of that first track is an error. It applies the track's edit
+list as `Mp4DemuxN` does, below (`m3224_mp4src_edit_list`): it plays, seeks, loops and
+plays in reverse inside the edit, sends nothing once the decode time is past the edit's
+end, and reports the edit's length as the duration.
 
 `Mp4DemuxN` reports a track's frame rate as `timescale / delta` when every `stts`
 entry codes the same sample delta, and `Rate::Any` when the deltas vary, the

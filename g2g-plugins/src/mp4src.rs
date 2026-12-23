@@ -40,13 +40,14 @@ use g2g_core::{
 use crate::demuxseek::{segment_after_seek, segment_from, with_stream_time};
 use crate::filesink::path_io_err;
 use crate::fmp4::{
-    every_sample_ends_by, first_track_duration_ns, keyframe_index_for, parse_all_tracks,
-    parse_chapters, parse_first_track, parse_whole_file, prepend_param_sets, starts_with_param_set,
-    stream_start_ns, track_frame_meta, track_framerate_q16, FragmentStarts, Sample, TrackHeader,
-    TrackKind,
+    edit_track_samples, every_sample_ends_by, first_track_duration_ns, keyframe_index_for,
+    parse_all_tracks, parse_chapters, parse_first_track, parse_whole_file, prepend_param_sets,
+    starts_with_param_set, stream_start_ns, track_frame_meta, track_framerate_q16, FragmentStarts,
+    Sample, TrackHeader, TrackKind,
 };
 use crate::mp4box::{find_box, parse_ilst_tags};
-use crate::mp4demuxn::{real_caps, stream_collection, with_framerate};
+use crate::mp4demuxn::{follow_composition_shifts, real_caps, stream_collection, with_framerate};
+use crate::pcmclip::within_presentation;
 use crate::streamtags::{announced, send_held, tags_packet};
 use crate::typefind::framerate_within_placeholder;
 use g2g_core::log::short_type_name;
@@ -117,8 +118,11 @@ impl Mp4Src {
             Some(track) => track,
             None => {
                 let data = self.read_file()?;
-                self.duration_ns = first_track_duration_ns(&data);
-                self.playable_track(&data)?
+                let track = self.playable_track(&data)?;
+                self.duration_ns = track
+                    .presented_duration_ns()
+                    .or_else(|| first_track_duration_ns(&data));
+                track
             }
         };
         Ok(self.track.insert(track))
@@ -194,7 +198,7 @@ impl SourceLoop for Mp4Src {
         Ok(ConfigureOutcome::Accepted)
     }
 
-    /// The movie duration parsed from `mdhd`, known after the header
+    /// The length the edit list presents, else the `mdhd` duration, known after the header
     /// probe at negotiation. `None` for a file whose box reports `0`. The runner
     /// publishes it on the progress handle and posts `DurationChanged`.
     fn query_duration(&self) -> Option<u64> {
@@ -216,7 +220,15 @@ impl SourceLoop for Mp4Src {
             }
             self.probe_track()?;
             let data = self.read_file()?;
-            let track = self.track.as_ref().expect("probed above");
+            let mut tracks = [self.track.clone().expect("probed above")];
+            let mut fragment_starts = FragmentStarts::default();
+            let samples = parse_whole_file(&data, &tracks, 0, &mut fragment_starts, None)?;
+            follow_composition_shifts(&mut tracks, &fragment_starts);
+            let samples: Vec<Sample> = edit_track_samples(&tracks, samples)
+                .into_iter()
+                .map(|(_, sample)| sample)
+                .collect();
+            let [track] = &tracks;
             let TrackKind::Video {
                 codec, param_sets, ..
             } = &track.kind
@@ -247,16 +259,6 @@ impl SourceLoop for Mp4Src {
                     bus.try_post(BusMessage::StreamCollection(collection));
                 }
             }
-            let samples: Vec<Sample> = parse_whole_file(
-                &data,
-                core::slice::from_ref(track),
-                0,
-                &mut FragmentStarts::default(),
-                None,
-            )?
-            .into_iter()
-            .map(|(_, sample)| sample)
-            .collect();
             if samples.is_empty() && find_box(&data, b"moof").is_some() {
                 g2g_core::g2g_error!(
                     g2g_core::log::Target::category("mp4src"),
@@ -279,8 +281,10 @@ impl SourceLoop for Mp4Src {
             // The active playback segment (M211/M358). Open-ended until a seek
             // with a `stop` arrives; `segment_mode` tracks whether that seek
             // asked for SEGMENT looping (segment-done at `stop` instead of Eos).
-            let stream_start_ns = stream_start_ns(&samples);
-            let mut segment = segment_from(stream_start_ns, stream_start_ns);
+            let edit = track.presentation_segment();
+            let stream_start_ns = stream_start_ns(&samples).max(edit.start);
+            let mut segment =
+                within_presentation(segment_from(stream_start_ns, stream_start_ns), &edit);
             // goes out before the first frame unless a seek's segment did, a stream from 0 has the runner's
             let mut opening_segment = Some(segment).filter(|opening| *opening != Segment::new());
             let mut segment_mode = false;
@@ -306,7 +310,7 @@ impl SourceLoop for Mp4Src {
                         out.push(PipelinePacket::Flush).await?;
                     }
                     let new_seg = with_stream_time(
-                        segment_after_seek(segment, position, &seek),
+                        within_presentation(segment_after_seek(segment, position, &seek), &edit),
                         stream_start_ns,
                     );
                     opening_segment = None;
@@ -323,7 +327,9 @@ impl SourceLoop for Mp4Src {
                         gop_start = keyframe_index_for(&samples, new_seg.stop.unwrap_or(u64::MAX));
                         gop_end = gop_end_after(&samples, gop_start);
                         i = gop_start;
-                    } else if every_sample_ends_by(&samples, seek.start) {
+                    } else if edit.stop.is_some_and(|stop| seek.start >= stop)
+                        || every_sample_ends_by(&samples, seek.start)
+                    {
                         // past the end: emit nothing rather than the last GOP
                         i = samples.len();
                     } else {

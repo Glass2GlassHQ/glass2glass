@@ -58,7 +58,7 @@ use g2g_core::{
     PipelinePacket, PropValue, PushOutcome, Segment, SourceRestartReason, SourceRestartStatus,
 };
 
-use crate::gaplesssrc::{shift_packet, ShiftSink, Shifted, INNER_TIMELINE_START};
+use crate::gaplesssrc::{shift_packet, ItemTimeline, ShiftSink, Shifted, INNER_TIMELINE_START};
 
 /// The pause between a source's death and its rebuild, gst's hardcoded sleep.
 pub const RETRY_DELAY: Duration = Duration::from_secs(1);
@@ -410,6 +410,7 @@ impl SourceLoop for RestartSrc {
             // The first life is the runner-configured source; each later one is
             // rebuilt here.
             let mut current = self.current.take();
+            let mut timeline = ItemTimeline::new();
             loop {
                 let source = match current.take() {
                     Some(source) => Ok(source),
@@ -430,23 +431,26 @@ impl SourceLoop for RestartSrc {
                             last: Instant::now(),
                             pushing: false,
                         });
+                        if let Some(opening) = timeline.start_item() {
+                            out.push(PipelinePacket::Segment(opening)).await?;
+                        }
                         // The adapters are scoped so their borrow on `out` ends
-                        // before the terminal `Eos` below; the counts are copied
+                        // before the terminal `Eos` below; the count is copied
                         // out because a stall drops the inner run future.
-                        let (outcome, frames, end) = {
+                        let (outcome, frames) = {
                             let mut alive = AliveSink {
                                 out: &mut *out,
                                 activity: &activity,
                             };
-                            let mut adapter = ShiftSink::new(&mut alive, state.offset);
+                            let mut adapter = ShiftSink::new(&mut alive, &mut timeline);
                             let outcome = select2(
                                 source.run(&mut adapter),
                                 stalled(&activity, stall_timeout),
                             )
                             .await;
-                            (outcome, adapter.frames, adapter.max_end)
+                            (outcome, adapter.frames)
                         };
-                        state.lived(frames, end);
+                        state.lived(frames, timeline.end_ns);
                         match outcome {
                             Either::Left(Ok(_)) if !self.policy.restart_on_eos => {
                                 self.report(SourceRestartStatus::Stopped, state.retries, None);

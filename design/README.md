@@ -216,7 +216,7 @@ and FLV and the service name of an MPEG-TS program are `Global`.
 - A fan-in element that makes a new stream (a mixer, a compositor, a muxer) consumes
   the tags. One whose output is one of its inputs, changed (`smpte`, `textoverlay`,
   `cccombiner`), passes on the tags of that input. `input-selector` and
-  `fallbackswitch` send an input's tags again when they switch to it.
+  `fallbackswitch` send an input's `Segment` and tags again when they switch to it.
 - A muxer writes a stream's tags on its track and the global ones on the file. A tag
   set on the element wins, then the first input that has the key.
 - `rgvolume` takes its gain from the ReplayGain tags, and takes those out of the list

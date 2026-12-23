@@ -587,6 +587,15 @@ impl TrackHeader {
         }
     }
 
+    // `None` when the edit list has no end
+    pub(crate) fn presented_duration_ns(&self) -> Option<u64> {
+        let segment = self.presentation_segment();
+        let undelayed_start_ns = segment.start.saturating_add(self.delay_ns);
+        segment
+            .stop
+            .map(|stop| stop.saturating_sub(undelayed_start_ns))
+    }
+
     // the last edit gap that starts at or before `media_ns`
     fn gap_from(&self, media_ns: u64) -> Option<&EditGap> {
         let later = self
