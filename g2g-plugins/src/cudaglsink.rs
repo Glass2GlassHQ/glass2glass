@@ -59,47 +59,30 @@
 
 use core::future::Future;
 use core::pin::Pin;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
-use std::thread::{self, JoinHandle};
 
 use alloc::boxed::Box;
 use alloc::string::String;
 
-use smithay_client_toolkit::reexports::calloop::channel::{channel, Sender as CalloopSender};
-
-use crate::worker_ready::{admit_frame, Handshake};
 use g2g_core::element::{PresentationStats, QosMessage};
 use g2g_core::memory::{GpuDevice, OwnedCudaBuffer};
-use g2g_core::metrics::{monotonic_ns, LatencyHistogram, LatencySnapshot};
+use g2g_core::metrics::LatencySnapshot;
 use g2g_core::{
     AllocationParams, AsyncElement, BusHandle, Caps, CapsConstraint, CapsSet, ClockCandidate,
-    ClockPriority, ClockSync, ConfigureOutcome, Dim, Frame, G2gError, HardwareError, MemoryDomain,
-    OutputSink, PipelineClock, PipelinePacket, PresentationPacer, PropError, PropValue,
-    PropertySpec, Rate, RawVideoFormat, MAX_LATENESS_PROPERTY, PROCESSING_DEADLINE_PROPERTY,
-    QOS_INTERVAL_PROPERTY, SYNC_PROPERTY,
+    ClockPriority, ClockSync, ConfigureOutcome, Frame, G2gError, MemoryDomain, MonotonicClock,
+    OutputSink, PipelinePacket, PropError, PropValue, PropertySpec, RawVideoFormat,
+    MAX_LATENESS_PROPERTY, PROCESSING_DEADLINE_PROPERTY, QOS_INTERVAL_PROPERTY, SYNC_PROPERTY,
 };
 
-use crate::clock::wait_to_present;
-use crate::cuda::nv12_byte_size;
+use crate::cuda::nv12_display_allocation;
 use crate::cudadeviceid::{
     cuda_gpu_device, get_cuda_device_id, set_cuda_device_id, CUDA_DEVICE_ID_PROP,
     DEFAULT_CUDA_DEVICE_ID,
 };
-use crate::display_aspect::{FORCE_ASPECT_RATIO_NAME, FORCE_ASPECT_RATIO_PROPERTY};
+use crate::display_aspect::FORCE_ASPECT_RATIO_PROPERTY;
 use crate::glnv12::{GlMode, GlState};
-use crate::glwindow::{open_cuda_display, run_gl_window, FramePresenter, GlVideo};
-use crate::windowworker::{present_on_worker, WindowParams, WorkerChannels, WorkerCmd};
+use crate::glwindow::{open_cuda_display, FramePresenter, GlVideo, GlWindow};
+use crate::videofx::any_geometry;
 use g2g_core::log::Target;
-
-/// Device-buffer pool headroom the sink asks the producer to keep resident:
-/// the frame in flight on the GL thread plus the one the runner link holds, so
-/// the decoder's hwframe pool does not starve under live pacing.
-const CUDA_POOL_HEADROOM: usize = 3;
-
-/// GPU upload alignment the sink requests (256 bytes is the common CUDA / NVENC
-/// surface alignment).
-const CUDA_ALIGN: usize = 256;
 
 /// Worker thread name, also the prefix on the worker's error lines.
 const WORKER_NAME: &str = "g2g-cudaglsink";
@@ -117,35 +100,10 @@ const WORKER_NAME: &str = "g2g-cudaglsink";
 ///     .with_title("g2g preview")
 ///     .with_max_lateness_ns(20_000_000);
 /// ```
+#[derive(Debug)]
 pub struct CudaGlSink {
-    title: String,
-    app_id: String,
-    cmd_tx: Option<CalloopSender<WorkerCmd<OwnedCudaBuffer>>>,
-    window_startup: Option<Arc<Handshake>>,
-    worker: Option<JoinHandle<()>>,
-    video: Option<GlVideo>,
-    force_aspect: Arc<AtomicBool>,
-    frames_presented: Arc<AtomicU64>,
-    window_closed: Arc<AtomicBool>,
-    latency: Arc<LatencyHistogram>,
-    /// PTS pacing + QoS late-drop, on top of the worker's swap-paced ack: idle
-    /// until the runner hands over a clock, and the default lateness bound never
-    /// drops.
-    pacer: PresentationPacer,
+    window: GlWindow<OwnedCudaBuffer>,
     cuda_device_id: i32,
-}
-
-impl core::fmt::Debug for CudaGlSink {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("CudaGlSink")
-            .field("title", &self.title)
-            .field("video", &self.video)
-            .field(
-                "frames_presented",
-                &self.frames_presented.load(Ordering::Relaxed),
-            )
-            .finish()
-    }
 }
 
 impl Default for CudaGlSink {
@@ -157,28 +115,18 @@ impl Default for CudaGlSink {
 impl CudaGlSink {
     pub fn new() -> Self {
         Self {
-            title: String::from("glass2glass"),
-            app_id: String::from("io.glass2glass.CudaGlSink"),
-            cmd_tx: None,
-            window_startup: None,
-            worker: None,
-            video: None,
-            force_aspect: Arc::new(AtomicBool::new(true)),
-            frames_presented: Arc::new(AtomicU64::new(0)),
-            window_closed: Arc::default(),
-            latency: Arc::new(LatencyHistogram::new()),
-            pacer: PresentationPacer::for_video_sink(),
+            window: GlWindow::new("io.glass2glass.CudaGlSink"),
             cuda_device_id: DEFAULT_CUDA_DEVICE_ID,
         }
     }
 
     pub fn with_title<S: Into<String>>(mut self, title: S) -> Self {
-        self.title = title.into();
+        self.window.title = title.into();
         self
     }
 
     pub fn with_app_id<S: Into<String>>(mut self, app_id: S) -> Self {
-        self.app_id = app_id.into();
+        self.window.app_id = app_id.into();
         self
     }
 
@@ -186,7 +134,7 @@ impl CudaGlSink {
     /// end by more than `ns` is dropped instead of presented late, so the
     /// sink catches up. The default is 5 ms, `u64::MAX` never drops.
     pub fn with_max_lateness_ns(mut self, ns: u64) -> Self {
-        self.pacer.set_max_lateness_ns(ns);
+        self.window.pacer.set_max_lateness_ns(ns);
         self
     }
 
@@ -194,61 +142,36 @@ impl CudaGlSink {
     /// present, on top of the per-drop reports. `0` (the default) reports only
     /// drops.
     pub fn with_qos_interval_ns(mut self, ns: u64) -> Self {
-        self.pacer.set_report_interval_ns(ns);
+        self.window.pacer.set_report_interval_ns(ns);
         self
     }
 
     /// Attach the pipeline bus so QoS reports reach the application.
     pub fn with_bus(mut self, bus: BusHandle) -> Self {
-        self.pacer.set_bus(bus);
+        self.window.pacer.set_bus(bus);
         self
     }
 
     /// Frames dropped by QoS late-drop (past their deadline beyond the bound).
     pub fn late_dropped(&self) -> u64 {
-        self.pacer.late_dropped()
+        self.window.pacer.late_dropped()
     }
 
     pub fn frames_presented(&self) -> u64 {
-        self.frames_presented.load(Ordering::Relaxed)
+        self.window.frames_presented()
     }
 
     /// Glass-to-glass latency snapshot: source-side `arrival_ns` to the
     /// `eglSwapBuffers` that presents the frame. Untimed pipelines report
     /// `count = 0`.
     pub fn latency_snapshot(&self) -> LatencySnapshot {
-        self.latency.snapshot()
-    }
-
-    fn shutdown(&mut self) {
-        if let Some(tx) = self.cmd_tx.take() {
-            let _ = tx.send(WorkerCmd::Shutdown);
-        }
-        if let Some(join) = self.worker.take() {
-            let _ = join.join();
-        }
-    }
-}
-
-impl Drop for CudaGlSink {
-    fn drop(&mut self) {
-        self.shutdown();
-    }
-}
-
-/// Monotonic clock the sink offers, matching the source-side `arrival_ns`
-/// epoch so the latency histogram is meaningful. Same role as `WaylandClock`.
-#[derive(Debug)]
-struct CudaGlClock;
-impl PipelineClock for CudaGlClock {
-    fn now_ns(&self) -> u64 {
-        monotonic_ns()
+        self.window.latency.snapshot()
     }
 }
 
 impl AsyncElement for CudaGlSink {
     fn latency(&self) -> g2g_core::LatencyReport {
-        self.pacer.latency()
+        self.window.pacer.latency()
     }
 
     type ProcessFuture<'a>
@@ -263,7 +186,7 @@ impl AsyncElement for CudaGlSink {
     fn provide_clock(&self) -> Option<ClockCandidate> {
         Some(ClockCandidate::new(
             ClockPriority::Provider,
-            alloc::sync::Arc::new(CudaGlClock),
+            alloc::sync::Arc::new(MonotonicClock),
         ))
     }
 
@@ -278,35 +201,23 @@ impl AsyncElement for CudaGlSink {
     /// loud in negotiation. Geometry stays open; the decoder fixates it. The
     /// CUDA-vs-system memory-domain check stays per-frame in `process`.
     fn caps_constraint_as_sink(&self) -> CapsConstraint<'_> {
-        CapsConstraint::Accepts(CapsSet::one(Caps::RawVideo {
-            format: RawVideoFormat::Nv12,
-            width: Dim::Any,
-            height: Dim::Any,
-            framerate: Rate::Any,
-            interlace: g2g_core::Interlace::Any,
-            colorimetry: g2g_core::Colorimetry::UNKNOWN,
-            pixel_aspect: g2g_core::PixelAspect::Any,
-        }))
+        CapsConstraint::Accepts(CapsSet::one(any_geometry(RawVideoFormat::Nv12)))
     }
 
     /// Adopt the elected clock + base time so frames present at their PTS
     /// deadline rather than as fast as the EGL swap allows.
     fn set_clock_sync(&mut self, sync: ClockSync) {
-        self.pacer.set_clock_sync(sync);
+        self.window.pacer.set_clock_sync(sync);
     }
 
     /// Relay a late drop upstream: the runner forwards it onto the
     /// incoming link, where the producer can shed load.
     fn take_qos(&mut self) -> Option<QosMessage> {
-        self.pacer.take_qos()
+        self.window.pacer.take_qos()
     }
 
     fn presentation_stats(&self) -> Option<PresentationStats> {
-        Some(PresentationStats {
-            presented: self.frames_presented(),
-            dropped: 0,
-            late_dropped: self.late_dropped(),
-        })
+        Some(self.window.stats())
     }
 
     fn properties(&self) -> &'static [PropertySpec] {
@@ -322,27 +233,17 @@ impl AsyncElement for CudaGlSink {
     }
 
     fn set_property(&mut self, name: &str, value: PropValue) -> Result<(), PropError> {
-        if name == FORCE_ASPECT_RATIO_NAME {
-            let force = value.as_bool().ok_or(PropError::Type)?;
-            self.force_aspect.store(force, Ordering::Relaxed);
-            return Ok(());
-        }
         if name == "cuda-device-id" {
-            return set_cuda_device_id(&mut self.cuda_device_id, self.worker.is_some(), &value);
+            return set_cuda_device_id(&mut self.cuda_device_id, self.window.is_open(), &value);
         }
-        self.pacer
-            .set_property(name, &value)
-            .unwrap_or(Err(PropError::Unknown))
+        self.window.set_property(name, &value)
     }
 
     fn get_property(&self, name: &str) -> Option<PropValue> {
-        if name == FORCE_ASPECT_RATIO_NAME {
-            return Some(PropValue::Bool(self.force_aspect.load(Ordering::Relaxed)));
-        }
         if name == "cuda-device-id" {
             return Some(get_cuda_device_id(self.cuda_device_id));
         }
-        self.pacer.get_property(name)
+        self.window.get_property(name)
     }
 
     /// Presents from CUDA device memory only; declaring it lets the converter
@@ -358,99 +259,19 @@ impl AsyncElement for CudaGlSink {
     /// `configure_allocation`. Returns `None` until the geometry is known (no
     /// proposal to make pre-`configure_pipeline`).
     fn propose_allocation(&self, caps: &Caps) -> Option<AllocationParams> {
-        let (w, h, _) = caps.dims()?;
-        let (&Dim::Fixed(w), &Dim::Fixed(h)) = (w, h) else {
-            return None;
-        };
-        Some(AllocationParams::cuda(
-            nv12_byte_size(w, h),
-            CUDA_POOL_HEADROOM,
-            CUDA_ALIGN,
-        ))
+        nv12_display_allocation(caps)
     }
 
     fn configure_pipeline(&mut self, absolute_caps: &Caps) -> Result<ConfigureOutcome, G2gError> {
-        self.pacer.adopt_framerate(absolute_caps);
-        // NV12 only. Caps do not encode the memory domain, so the Cuda-vs-
-        // System distinction is checked per frame in `process`.
-        let (w, h, colorimetry, pixel_aspect) = match absolute_caps {
-            Caps::RawVideo {
-                format: RawVideoFormat::Nv12,
-                width: Dim::Fixed(w),
-                height: Dim::Fixed(h),
-                colorimetry,
-                pixel_aspect,
-                ..
-            } => (*w, *h, *colorimetry, *pixel_aspect),
-            _ => return Err(G2gError::CapsMismatch),
-        };
-        if w == 0 || h == 0 || w % 2 != 0 || h % 2 != 0 {
+        self.window.pacer.adopt_framerate(absolute_caps);
+        let video = GlVideo::from_caps(absolute_caps)?;
+        if video.mode != GlMode::Nv12 {
             return Err(G2gError::CapsMismatch);
         }
-
-        let video = GlVideo {
-            width: w,
-            height: h,
-            mode: GlMode::Nv12,
-            colorimetry,
-            pixel_aspect,
+        let presenter = CudaPresenter {
+            cuda_device_id: self.cuda_device_id,
         };
-        // The worker owns the textures, shader and window. Reopen it when their caps change.
-        if self.worker.is_some() {
-            if self.video == Some(video) {
-                return Ok(ConfigureOutcome::Accepted);
-            }
-            self.shutdown();
-        }
-
-        let (tx, rx) = channel::<WorkerCmd<OwnedCudaBuffer>>();
-        let presented = Arc::clone(&self.frames_presented);
-        let window_closed = Arc::clone(&self.window_closed);
-        let latency = Arc::clone(&self.latency);
-        let force_aspect = Arc::clone(&self.force_aspect);
-        let (width, height) = video.window_size(force_aspect.load(Ordering::Relaxed));
-        let params = WindowParams {
-            width,
-            height,
-            title: self.title.clone(),
-            app_id: self.app_id.clone(),
-            fullscreen: false,
-            log_tag: WORKER_NAME,
-            #[cfg(target_os = "linux")]
-            keyboard_grab: false,
-        };
-
-        let ready = Arc::new(Handshake::new());
-        let ready_for_worker = Arc::clone(&ready);
-        let failed = Arc::clone(&ready);
-        let cuda_device_id = self.cuda_device_id;
-
-        let join = thread::Builder::new()
-            .name(String::from(WORKER_NAME))
-            .spawn(move || {
-                let channels = WorkerChannels {
-                    rx,
-                    presented,
-                    latency,
-                    ready: ready_for_worker,
-                    window_closed,
-                    input: None,
-                    cursor_shapes: None,
-                    clipboard: None,
-                };
-                let presenter = CudaPresenter { cuda_device_id };
-                if let Err(e) = run_gl_window(presenter, video, force_aspect, params, channels) {
-                    std::eprintln!("{WORKER_NAME} worker error: {e:?}");
-                    failed.fail(alloc::format!("{e:?}"));
-                }
-            })
-            .map_err(|_| G2gError::Hardware(HardwareError::Other))?;
-
-        self.window_startup = Some(ready);
-
-        self.cmd_tx = Some(tx);
-        self.worker = Some(join);
-        self.video = Some(video);
+        self.window.open(video, WORKER_NAME, presenter)?;
         Ok(ConfigureOutcome::Accepted)
     }
 
@@ -460,63 +281,32 @@ impl AsyncElement for CudaGlSink {
         _out: &'a mut dyn OutputSink,
     ) -> Self::ProcessFuture<'a> {
         Box::pin(async move {
-            if let PipelinePacket::CapsChanged(caps) = &packet {
-                self.pacer.adopt_framerate(caps);
+            let Frame { domain, timing, .. } = match packet {
+                PipelinePacket::DataFrame(frame) => frame,
+                event => {
+                    self.window.receive_event(event);
+                    return Ok(());
+                }
+            };
+            // This sink consumes CUDA device memory only; a system
+            // frame means the chain forgot the NvdecCuda backend.
+            let MemoryDomain::Cuda(buf) = domain else {
+                return Err(G2gError::UnsupportedDomain);
+            };
+            if buf.device_ordinal != self.cuda_device_id {
+                g2g_core::g2g_error!(
+                    Target::category(WORKER_NAME),
+                    "a frame on CUDA device {} reached a window on cuda-device-id {}",
+                    buf.device_ordinal,
+                    self.cuda_device_id
+                );
+                return Err(G2gError::UnsupportedDomain);
             }
-            match packet {
-                PipelinePacket::DataFrame(Frame { domain, timing, .. }) => {
-                    // This sink consumes CUDA device memory only; a system
-                    // frame means the chain forgot the NvdecCuda backend.
-                    let MemoryDomain::Cuda(buf) = domain else {
-                        return Err(G2gError::UnsupportedDomain);
-                    };
-                    if buf.device_ordinal != self.cuda_device_id {
-                        g2g_core::g2g_error!(
-                            Target::category(WORKER_NAME),
-                            "a frame on CUDA device {} reached a window on cuda-device-id {}",
-                            buf.device_ordinal,
-                            self.cuda_device_id
-                        );
-                        return Err(G2gError::UnsupportedDomain);
-                    }
-                    if !admit_frame(
-                        &mut self.window_startup,
-                        &self.pacer,
-                        g2g_core::log::short_type_name::<Self>(),
-                    )? {
-                        return Ok(());
-                    }
-                    // PTS pacing: hold the frame until its deadline on the
-                    // elected clock, or drop it when it is already too late (the
-                    // QoS bound) or outside the segment. Unpaced without a clock:
-                    // present as fast as the swap allows.
-                    let presented = self.frames_presented.load(Ordering::Relaxed);
-                    if !wait_to_present(self.pacer.judge(&timing, presented)).await {
-                        return Ok(());
-                    }
-                    let tx = self.cmd_tx.as_ref().ok_or(G2gError::NotConfigured)?;
-                    // Block until the worker presents this frame.
-                    present_on_worker(tx, buf, timing.arrival_ns, &self.window_closed).await?;
-                    Ok(())
-                }
-                PipelinePacket::CapsChanged(_) => Ok(()),
-                // Track the playback segment so PTS maps to running time
-                // (correct across a seek), and re-anchor after a seek flush.
-                PipelinePacket::Segment(seg) => {
-                    self.pacer.set_segment(seg);
-                    Ok(())
-                }
-                PipelinePacket::Flush => {
-                    self.pacer.flush();
-                    Ok(())
-                }
-                PipelinePacket::Eos => {
-                    self.shutdown();
-                    Ok(())
-                }
-                // future PipelinePacket variants: no-op (terminal sink).
-                _ => Ok(()),
+            let element = g2g_core::log::short_type_name::<Self>();
+            if !self.window.is_due(&timing, element).await? {
+                return Ok(());
             }
+            self.window.present(buf, timing.arrival_ns).await
         })
     }
 }
@@ -551,7 +341,9 @@ impl FramePresenter for CudaPresenter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use g2g_core::Rate;
+    use crate::cuda::{DISPLAY_BUFFER_ALIGNMENT, DISPLAY_POOL_BUFFERS};
+    use g2g_core::{Dim, Rate};
+    use std::sync::Arc;
 
     fn nv12(w: u32, h: u32) -> Caps {
         Caps::RawVideo {
@@ -581,7 +373,7 @@ mod tests {
             sink.configure_pipeline(&i420).err(),
             Some(G2gError::CapsMismatch)
         );
-        assert!(sink.worker.is_none());
+        assert!(!sink.window.is_open());
     }
 
     #[test]
@@ -654,7 +446,7 @@ mod tests {
             .expect("fixed-geometry NV12 yields a proposal");
         assert_eq!(p.domain, MemoryDomainKind::Cuda);
         assert_eq!(p.size_bytes, 1920 * 1080 * 3 / 2);
-        assert_eq!(p.align, CUDA_ALIGN);
-        assert_eq!(p.min_buffers, CUDA_POOL_HEADROOM);
+        assert_eq!(p.align, DISPLAY_BUFFER_ALIGNMENT);
+        assert_eq!(p.min_buffers, DISPLAY_POOL_BUFFERS);
     }
 }

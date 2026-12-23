@@ -78,11 +78,11 @@ use crate::worker_ready::{admit_frame, worker_gone, Handshake};
 use g2g_core::element::{PresentationStats, QosMessage};
 use g2g_core::log::{short_type_name, LogName, LogSource, Target};
 use g2g_core::memory::{DomainSet, MemoryDomainKind};
-use g2g_core::metrics::{monotonic_ns, LatencyHistogram, LatencySnapshot};
+use g2g_core::metrics::{LatencyHistogram, LatencySnapshot};
 use g2g_core::{
     g2g_error, AsyncElement, BusHandle, Caps, CapsConstraint, ClockCandidate, ClockPriority,
-    ClockSync, ConfigureOutcome, ElementMetadata, Frame, G2gError, HardwareError, OutputSink,
-    PadTemplate, PadTemplates, PipelineClock, PipelinePacket, PixelAspect, PresentationPacer,
+    ClockSync, ConfigureOutcome, ElementMetadata, Frame, G2gError, HardwareError, MonotonicClock,
+    OutputSink, PadTemplate, PadTemplates, PipelinePacket, PixelAspect, PresentationPacer,
     PropError, PropKind, PropValue, PropertySpec, MAX_LATENESS_PROPERTY,
     PROCESSING_DEADLINE_PROPERTY, QOS_INTERVAL_PROPERTY, SYNC_PROPERTY,
 };
@@ -449,16 +449,6 @@ const DEFAULT_APP_ID: &str = "io.glass2glass.WgpuSink";
 const FIFO_PRESENT_MODE: &str = "fifo";
 const MAILBOX_PRESENT_MODE: &str = "mailbox";
 
-/// Monotonic clock the sink offers, matching the source-side `arrival_ns` epoch
-/// so the latency histogram is meaningful.
-#[derive(Debug)]
-struct PresentClock;
-impl PipelineClock for PresentClock {
-    fn now_ns(&self) -> u64 {
-        monotonic_ns()
-    }
-}
-
 impl PadTemplates for WgpuPresentSink {
     fn pad_templates() -> Vec<PadTemplate> {
         Vec::from([PadTemplate::sink(crate::wgpusink::accepted_caps())])
@@ -478,7 +468,7 @@ impl AsyncElement for WgpuPresentSink {
     fn provide_clock(&self) -> Option<ClockCandidate> {
         Some(ClockCandidate::new(
             ClockPriority::Provider,
-            Arc::new(PresentClock),
+            Arc::new(MonotonicClock),
         ))
     }
 

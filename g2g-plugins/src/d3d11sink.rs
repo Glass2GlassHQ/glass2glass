@@ -80,7 +80,7 @@ use g2g_core::metrics::{monotonic_ns, LatencyHistogram, LatencySnapshot};
 use g2g_core::{
     AllocationParams, AsyncElement, BusHandle, Caps, CapsConstraint, ClockCandidate, ClockPriority,
     ClockSync, ConfigureOutcome, ElementMetadata, G2gError, HardwareError, MemoryDomain,
-    OutputSink, PadTemplate, PadTemplates, PipelineClock, PipelinePacket, PixelAspect,
+    MonotonicClock, OutputSink, PadTemplate, PadTemplates, PipelinePacket, PixelAspect,
     PresentationPacer, PropError, PropKind, PropValue, PropertySpec, RawVideoFormat,
     MAX_LATENESS_PROPERTY, PROCESSING_DEADLINE_PROPERTY, QOS_INTERVAL_PROPERTY, SYNC_PROPERTY,
 };
@@ -230,14 +230,6 @@ impl Drop for D3D11Sink {
     }
 }
 
-#[derive(Debug)]
-struct D3D11Clock;
-impl PipelineClock for D3D11Clock {
-    fn now_ns(&self) -> u64 {
-        monotonic_ns()
-    }
-}
-
 impl AsyncElement for D3D11Sink {
     fn latency(&self) -> g2g_core::LatencyReport {
         self.pacer.latency()
@@ -260,7 +252,7 @@ impl AsyncElement for D3D11Sink {
     fn provide_clock(&self) -> Option<ClockCandidate> {
         Some(ClockCandidate::new(
             ClockPriority::Provider,
-            alloc::sync::Arc::new(D3D11Clock),
+            alloc::sync::Arc::new(MonotonicClock),
         ))
     }
 

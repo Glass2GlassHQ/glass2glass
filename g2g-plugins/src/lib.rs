@@ -742,6 +742,8 @@ mod cea708style;
 // MISB ST 0601 KLV telemetry (STANAG 4609): codec + klvdecode element (no_std).
 pub mod klv;
 // MISB ST 0903 VMTI moving-target reports, nested in ST 0601 tag 74 (no_std).
+// Canvas frames and output caps of the VobSub, DVB and PGS decoders.
+mod subtitlecanvas;
 pub mod vmti;
 // VobSub (DVD subpicture) bitmap subtitles: the SPU / .idx codec (no_std) plus
 // the `vobsubdec` element that renders cues to RGBA canvases.
@@ -2539,6 +2541,15 @@ pub mod dmabuftocuda;
 mod timelinesemaphore;
 #[cfg(all(target_os = "linux", feature = "dmabuf-wgpu"))]
 pub mod wgpudmabuf;
+// YCbCr -> RGBA compute pipeline of the Vulkan Video and MediaCodec converters.
+#[cfg(any(
+    all(
+        any(target_os = "linux", target_os = "windows"),
+        feature = "vulkan-video"
+    ),
+    all(target_os = "android", feature = "mediacodec-wgpu")
+))]
+mod ycbcrpipeline;
 
 #[cfg(any(
     all(

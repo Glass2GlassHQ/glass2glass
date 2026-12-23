@@ -63,7 +63,7 @@ use alloc::collections::BTreeMap;
 use alloc::string::String;
 
 use drm::buffer::{Buffer, DrmFourcc, Handle as BufferHandle};
-use drm::control::{connector, framebuffer, Device as ControlDevice, Event, Mode, PageFlipFlags};
+use drm::control::{connector, framebuffer, Device as ControlDevice, Mode, PageFlipFlags};
 use gbm::{
     AsRaw, BufferObject, BufferObjectFlags, Device as GbmDevice, Format as GbmFormat,
     Surface as GbmSurface,
@@ -77,25 +77,21 @@ use g2g_core::metrics::{monotonic_ns, LatencyHistogram, LatencySnapshot};
 use g2g_core::{
     AllocationParams, AsyncElement, BusHandle, Caps, CapsConstraint, CapsSet, ClockCandidate,
     ClockPriority, ClockSync, Colorimetry, ConfigureOutcome, Dim, Frame, G2gError, HardwareError,
-    MemoryDomain, OutputSink, PipelineClock, PipelinePacket, PresentationPacer, PropError,
-    PropKind, PropValue, PropertySpec, Rate, RawVideoFormat, MAX_LATENESS_PROPERTY,
+    MemoryDomain, MonotonicClock, OutputSink, PipelinePacket, PresentationPacer, PropError,
+    PropKind, PropValue, PropertySpec, RawVideoFormat, MAX_LATENESS_PROPERTY,
     PROCESSING_DEADLINE_PROPERTY, QOS_INTERVAL_PROPERTY, SYNC_PROPERTY,
 };
 
 use crate::clock::wait_to_present;
-use crate::cuda::nv12_byte_size;
+use crate::cuda::nv12_display_allocation;
 use crate::drm_plane_rotation::{primary_plane_rotation, require_unrotated, PrimaryPlaneRotation};
 use crate::drmcard::{Card, DEFAULT_CARD};
 use crate::glnv12::{GlMode, GlState};
 use crate::videoflip::frame_orientation;
+use crate::videofx::any_geometry;
 
 /// `EGL_PLATFORM_GBM_KHR` (khronos-egl 6 has no named constant for it).
 const EGL_PLATFORM_GBM_KHR: egl::Enum = 0x31D7;
-
-/// Device-buffer pool headroom the sink asks the producer to keep resident.
-const CUDA_POOL_HEADROOM: usize = 3;
-/// GPU upload alignment the sink requests (256 bytes, the common CUDA align).
-const CUDA_ALIGN: usize = 256;
 
 /// Worker-thread command. `Frame` carries the decoded CUDA buffer plus the
 /// source-side `arrival_ns` for latency and a one-shot `ack` the worker signals
@@ -260,16 +256,6 @@ impl Drop for CudaKmsSink {
     }
 }
 
-/// Monotonic clock the sink offers, matching the source-side `arrival_ns` epoch
-/// so the latency histogram is meaningful. Same role as `KmsClock`.
-#[derive(Debug)]
-struct CudaKmsClock;
-impl PipelineClock for CudaKmsClock {
-    fn now_ns(&self) -> u64 {
-        monotonic_ns()
-    }
-}
-
 impl AsyncElement for CudaKmsSink {
     fn latency(&self) -> g2g_core::LatencyReport {
         self.pacer.latency()
@@ -292,7 +278,7 @@ impl AsyncElement for CudaKmsSink {
     fn provide_clock(&self) -> Option<ClockCandidate> {
         Some(ClockCandidate::new(
             ClockPriority::Provider,
-            alloc::sync::Arc::new(CudaKmsClock),
+            alloc::sync::Arc::new(MonotonicClock),
         ))
     }
 
@@ -305,15 +291,7 @@ impl AsyncElement for CudaKmsSink {
     /// solver lands fixed NV12 on the link; the CUDA-vs-system memory-domain check
     /// stays per-frame in `process`.
     fn caps_constraint_as_sink(&self) -> CapsConstraint<'_> {
-        CapsConstraint::Accepts(CapsSet::one(Caps::RawVideo {
-            format: RawVideoFormat::Nv12,
-            width: Dim::Any,
-            height: Dim::Any,
-            framerate: Rate::Any,
-            interlace: g2g_core::Interlace::Any,
-            colorimetry: g2g_core::Colorimetry::UNKNOWN,
-            pixel_aspect: g2g_core::PixelAspect::Any,
-        }))
+        CapsConstraint::Accepts(CapsSet::one(any_geometry(RawVideoFormat::Nv12)))
     }
 
     /// Adopt the elected clock + base time so frames scan out at their PTS
@@ -383,15 +361,7 @@ impl AsyncElement for CudaKmsSink {
     /// Ask the producer to keep buffers in CUDA device memory so the `NvdecCuda`
     /// -> sink handoff stays on the GPU (same proposal as `CudaGlSink`).
     fn propose_allocation(&self, caps: &Caps) -> Option<AllocationParams> {
-        let (w, h, _) = caps.dims()?;
-        let (&Dim::Fixed(w), &Dim::Fixed(h)) = (w, h) else {
-            return None;
-        };
-        Some(AllocationParams::cuda(
-            nv12_byte_size(w, h),
-            CUDA_POOL_HEADROOM,
-            CUDA_ALIGN,
-        ))
+        nv12_display_allocation(caps)
     }
 
     fn configure_pipeline(&mut self, absolute_caps: &Caps) -> Result<ConfigureOutcome, G2gError> {
@@ -758,7 +728,8 @@ impl WorkerState {
 
         // Drain a still-pending flip before retiring its buffer.
         if self.flip_pending {
-            self.wait_for_flip()?;
+            self.card.wait_for_flip()?;
+            self.flip_pending = false;
         }
         self.apply_orientation(orientation)?;
 
@@ -839,41 +810,9 @@ impl WorkerState {
         Ok(fb)
     }
 
-    /// Block until the kernel reports the in-flight page flip completed (drains
-    /// events up to and including a `PageFlip`); same pattern as `KmsSink`.
-    fn wait_for_flip(&mut self) -> Result<(), G2gError> {
-        let mut empty_reads = 0u32;
-        loop {
-            let events = self
-                .card
-                .receive_events()
-                .map_err(|_| G2gError::Hardware(HardwareError::Other))?;
-            let mut saw_flip = false;
-            let mut saw_any = false;
-            for ev in events {
-                saw_any = true;
-                if matches!(ev, Event::PageFlip(_)) {
-                    saw_flip = true;
-                }
-            }
-            if saw_flip {
-                self.flip_pending = false;
-                return Ok(());
-            }
-            if saw_any {
-                empty_reads = 0;
-            } else {
-                empty_reads += 1;
-                if empty_reads >= 8 {
-                    return Err(G2gError::Hardware(HardwareError::Other));
-                }
-            }
-        }
-    }
-
     fn teardown(&mut self) {
         if self.flip_pending {
-            let _ = self.wait_for_flip();
+            let _ = self.card.wait_for_flip();
         }
         let fbs = core::mem::take(&mut self.fbs);
         for (_, fb) in fbs {
@@ -886,7 +825,8 @@ impl WorkerState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use g2g_core::VideoCodec;
+    use crate::cuda::{DISPLAY_BUFFER_ALIGNMENT, DISPLAY_POOL_BUFFERS};
+    use g2g_core::{Rate, VideoCodec};
 
     fn nv12(w: u32, h: u32) -> Caps {
         Caps::RawVideo {
@@ -960,7 +900,7 @@ mod tests {
             .expect("fixed-geometry NV12 yields a proposal");
         assert_eq!(p.domain, MemoryDomainKind::Cuda);
         assert_eq!(p.size_bytes, 1920 * 1080 * 3 / 2);
-        assert_eq!(p.align, CUDA_ALIGN);
-        assert_eq!(p.min_buffers, CUDA_POOL_HEADROOM);
+        assert_eq!(p.align, DISPLAY_BUFFER_ALIGNMENT);
+        assert_eq!(p.min_buffers, DISPLAY_POOL_BUFFERS);
     }
 }

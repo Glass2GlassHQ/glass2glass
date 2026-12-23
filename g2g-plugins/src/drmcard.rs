@@ -5,7 +5,7 @@
 use std::os::fd::{AsFd, BorrowedFd};
 use std::path::Path;
 
-use drm::control::Device as ControlDevice;
+use drm::control::{Device as ControlDevice, Event};
 use drm::Device;
 
 use g2g_core::{G2gError, HardwareError};
@@ -42,6 +42,33 @@ impl Card {
             .open(path)
             .map_err(|_| G2gError::Hardware(HardwareError::Other))?;
         Ok(Card(file))
+    }
+
+    pub(crate) fn wait_for_flip(&self) -> Result<(), G2gError> {
+        let mut empty_reads = 0u32;
+        loop {
+            let events = self
+                .receive_events()
+                .map_err(|_| G2gError::Hardware(HardwareError::Other))?;
+            let mut saw_any = false;
+            let mut saw_flip = false;
+            for event in events {
+                saw_any = true;
+                saw_flip |= matches!(event, Event::PageFlip(_));
+            }
+            if saw_flip {
+                return Ok(());
+            }
+            // blocking drm fds return empty reads only after the device is gone
+            if saw_any {
+                empty_reads = 0;
+            } else {
+                empty_reads += 1;
+                if empty_reads >= 8 {
+                    return Err(G2gError::Hardware(HardwareError::Other));
+                }
+            }
+        }
     }
 }
 

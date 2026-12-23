@@ -2,15 +2,24 @@
 //
 // SPDX-License-Identifier: MPL-2.0
 
+use core::sync::atomic::AtomicU64;
+use std::sync::Arc;
+
 use alloc::string::String;
 
 use g2g_core::bus::{BusHandle, BusMessage};
-use g2g_core::{G2gError, PropError, PropKind, PropValue, PropertySpec};
+use g2g_core::frame::Frame;
+use g2g_core::{
+    Caps, ClockSync, G2gError, PipelinePacket, PropError, PropKind, PropValue, PropertySpec,
+};
 
-#[cfg(not(target_os = "windows"))]
-pub(crate) use device_worker::PcmGeometry;
+use crate::audioskew::PlayoutClock;
+use crate::audioworker::CommandReceiver;
+#[cfg(target_os = "linux")]
+use crate::dmabufmap::require_readable_domain;
+
 pub(crate) use device_worker::{
-    DeviceCmd, DeviceStep, PausableDevice, PlayEnd, PlayoutGate, PlayoutLink,
+    DeviceCmd, DeviceStep, PausableDevice, PcmGeometry, PlayEnd, PlayoutGate, PlayoutLink,
 };
 
 pub(crate) const CONTINUE_ON_ERROR_PROPERTY: PropertySpec = PropertySpec::new(
@@ -93,6 +102,124 @@ impl OutputDevice {
     }
 }
 
+#[cfg(not(target_os = "linux"))]
+fn require_readable_domain(frame: &Frame, element: &'static str) -> Result<(), G2gError> {
+    frame.domain.require_system_slice(element).map(|_| ())
+}
+
+#[cfg(target_os = "linux")]
+fn payload_len(frame: &Frame) -> Option<usize> {
+    crate::dmabufmap::frame_bytes(frame, "audio output")
+        .ok()
+        .map(|bytes| bytes.as_slice().len())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn payload_len(frame: &Frame) -> Option<usize> {
+    frame.domain.as_system_slice().map(<[u8]>::len)
+}
+
+#[derive(Debug)]
+pub(crate) struct DevicePlayback {
+    pub(crate) output: OutputDevice,
+    // the executor is cooperative, so blocking on the device stalls the whole pipeline
+    pub(crate) link: PlayoutLink,
+    pub(crate) playout: PlayoutClock,
+    // sample frames or bytes, whichever the sink counts
+    pub(crate) rendered: Arc<AtomicU64>,
+    caps: Option<Caps>,
+}
+
+impl DevicePlayback {
+    pub(crate) fn new(output: OutputDevice, worker_error: G2gError) -> Self {
+        Self {
+            output,
+            link: PlayoutLink::new(worker_error),
+            playout: PlayoutClock::default(),
+            rendered: Arc::default(),
+            caps: None,
+        }
+    }
+
+    pub(crate) fn is_playing(&self, caps: &Caps) -> bool {
+        self.link.is_running() && self.caps.as_ref() == Some(caps)
+    }
+
+    pub(crate) fn open<Device, Open, Play>(
+        &mut self,
+        thread_name: &str,
+        caps: &Caps,
+        bytes_per_rendered_unit: usize,
+        open: Open,
+        play: Play,
+    ) -> Result<(), G2gError>
+    where
+        Open: FnMut(&str) -> Result<Device, G2gError> + Clone + Send + 'static,
+        Play: FnMut(Device, &CommandReceiver<DeviceCmd>, &mut PlayoutGate) -> PlayEnd
+            + Clone
+            + Send
+            + 'static,
+    {
+        self.playout.configure(caps)?;
+        let fallback = self.output.fallback(
+            PcmGeometry::of(caps)?.bytes_per_second(),
+            Arc::clone(&self.rendered),
+            bytes_per_rendered_unit as u64,
+        );
+        self.link
+            .open(thread_name, caps, &mut self.output, fallback, open, play)?;
+        self.caps = Some(caps.clone());
+        Ok(())
+    }
+
+    pub(crate) fn set_clock_sync(&mut self, sync: ClockSync) {
+        self.link.set_clock_sync(sync.clone());
+        self.playout.set_clock_sync(sync);
+    }
+
+    pub(crate) fn set_property(
+        &mut self,
+        name: &str,
+        value: &PropValue,
+    ) -> Option<Result<(), PropError>> {
+        self.playout
+            .set_property(name, value)
+            .or_else(|| self.link.set_property(name, value))
+            .or_else(|| {
+                self.output
+                    .set_property(name, value, self.link.is_running())
+            })
+    }
+
+    pub(crate) fn get_property(&self, name: &str) -> Option<PropValue> {
+        self.link
+            .get_property(name)
+            .or_else(|| self.playout.get_property(name))
+            .or_else(|| self.output.get_property(name))
+    }
+
+    pub(crate) async fn process(
+        &mut self,
+        packet: PipelinePacket,
+        element: &'static str,
+    ) -> Result<(), G2gError> {
+        match packet {
+            PipelinePacket::DataFrame(frame) => {
+                require_readable_domain(&frame, element)?;
+                let frame = self.playout.correct_frame(frame, element)?;
+                self.link.send(frame, &mut self.output).await
+            }
+            PipelinePacket::Flush => self.link.flush().await,
+            PipelinePacket::Segment(segment) => {
+                self.link.set_segment(segment);
+                Ok(())
+            }
+            PipelinePacket::Eos => self.link.finish().await,
+            _ => Ok(()),
+        }
+    }
+}
+
 fn report_on(bus: Option<&BusHandle>, error: G2gError) {
     if let Some(bus) = bus {
         bus.try_post(BusMessage::Warning(error));
@@ -120,7 +247,7 @@ mod device_worker {
         PropValue, Segment, BASE_SINK_PROCESSING_DEADLINE_NS, PROCESSING_DEADLINE_PROPERTY,
     };
 
-    use super::{report_on, OutputDevice};
+    use super::{payload_len, report_on, OutputDevice};
     use crate::audioconvert::{ns_to_samples, samples_to_ns, silence_byte};
     use crate::audioworker::{CommandReceiver, WorkerLink};
 
@@ -169,7 +296,7 @@ mod device_worker {
 
     #[derive(Debug, Clone, Copy)]
     pub(crate) struct PcmGeometry {
-        bytes_per_frame: usize,
+        pub(crate) bytes_per_frame: usize,
         rate: u32,
         silence: u8,
     }
@@ -201,9 +328,8 @@ mod device_worker {
             })
         }
 
-        #[cfg(target_os = "android")]
-        pub(crate) fn bytes_per_frame(self) -> usize {
-            self.bytes_per_frame
+        pub(super) fn bytes_per_second(self) -> u64 {
+            self.bytes_per_frame as u64 * u64::from(self.rate)
         }
 
         pub(crate) fn bytes_to_ns(self, bytes: usize) -> u64 {
@@ -1173,7 +1299,6 @@ mod device_worker {
         // the sink's own playout counter, advanced in the sink's unit while no device plays
         rendered: Arc<AtomicU64>,
         bytes_per_rendered_unit: u64,
-        payload_len: fn(&Frame) -> Option<usize>,
     }
 
     impl OutputDevice {
@@ -1182,7 +1307,6 @@ mod device_worker {
             bytes_per_second: u64,
             rendered: Arc<AtomicU64>,
             bytes_per_rendered_unit: u64,
-            payload_len: fn(&Frame) -> Option<usize>,
         ) -> DeviceFallback {
             DeviceFallback {
                 continue_on_error: self.continue_on_error,
@@ -1190,7 +1314,6 @@ mod device_worker {
                 bytes_per_second,
                 rendered,
                 bytes_per_rendered_unit,
-                payload_len,
             }
         }
     }
@@ -1253,7 +1376,7 @@ mod device_worker {
                 Ok(None | Some(DeviceStep::Flush)) => {}
                 Ok(Some(DeviceStep::Samples(frame))) => {
                     gate.resync_if_dry(&NoDevice).ok()?;
-                    let bytes = (fallback.payload_len)(&frame)? as u64;
+                    let bytes = payload_len(&frame)? as u64;
                     let unconsumed_ns = (u128::from(bytes) * 1_000_000_000
                         / u128::from(fallback.bytes_per_second))
                         as u64;
@@ -1324,9 +1447,7 @@ mod tests {
     ) {
         let (tx, rx) = command_queue();
         let (ready_tx, ready_rx) = sync_channel(1);
-        let fallback = output.fallback(BYTES_PER_SECOND, rendered, 1, |frame| {
-            frame.domain.as_system_slice().map(<[u8]>::len)
-        });
+        let fallback = output.fallback(BYTES_PER_SECOND, rendered, 1);
         let first = String::from(output.name());
         let worker = std::thread::spawn(move || {
             run_device_worker(
@@ -1394,9 +1515,7 @@ mod tests {
         open: Receiver<()>,
     ) -> (WorkerLink<DeviceCmd>, DeviceLog) {
         let output = OutputDevice::new("device", "first");
-        let fallback = output.fallback(BYTES_PER_SECOND, Arc::new(AtomicU64::new(0)), 1, |frame| {
-            frame.domain.as_system_slice().map(<[u8]>::len)
-        });
+        let fallback = output.fallback(BYTES_PER_SECOND, Arc::new(AtomicU64::new(0)), 1);
         let log = DeviceLog::default();
         let device_log = Arc::clone(&log);
         let (ready_tx, _ready_rx) = sync_channel(1);
@@ -1678,9 +1797,7 @@ mod tests {
         pending_flushes: PendingFlushes,
     ) -> WorkerLink<DeviceCmd> {
         let output = OutputDevice::new("device", "first");
-        let fallback = output.fallback(BYTES_PER_SECOND, Arc::new(AtomicU64::new(0)), 1, |frame| {
-            frame.domain.as_system_slice().map(<[u8]>::len)
-        });
+        let fallback = output.fallback(BYTES_PER_SECOND, Arc::new(AtomicU64::new(0)), 1);
         let (ready_tx, _ready_rx) = sync_channel(1);
         WorkerLink::spawn("test-audio", move |rx| {
             run_device_worker(
@@ -1929,9 +2046,7 @@ mod tests {
         let progress = g2g_core::progress::PipelineProgress::new();
         assert!(link.adopt_position(progress.sink_position()).is_none());
         let mut output = OutputDevice::new("device", "first");
-        let fallback = output.fallback(BYTES_PER_SECOND, Arc::default(), 1, |frame| {
-            frame.domain.as_system_slice().map(<[u8]>::len)
-        });
+        let fallback = output.fallback(BYTES_PER_SECOND, Arc::default(), 1);
         let geometry = stereo_s16();
         link.open(
             "test-audio",
@@ -1977,9 +2092,7 @@ mod tests {
         let played = Arc::new(Mutex::new(Vec::new()));
         let mut link = PlayoutLink::new(err());
         let mut output = OutputDevice::new("device", "first");
-        let fallback = output.fallback(BYTES_PER_SECOND, Arc::default(), 1, |frame| {
-            frame.domain.as_system_slice().map(<[u8]>::len)
-        });
+        let fallback = output.fallback(BYTES_PER_SECOND, Arc::default(), 1);
         let opened = Arc::clone(&opens);
         let log = Arc::clone(&played);
         link.open(
@@ -2200,9 +2313,7 @@ mod tests {
             channel_layout: g2g_core::ChannelLayout::UNSPECIFIED,
         };
         let mut open = |link: &mut PlayoutLink, caps: &g2g_core::Caps| {
-            let fallback = output.fallback(BYTES_PER_SECOND, Arc::default(), 1, |frame| {
-                frame.domain.as_system_slice().map(<[u8]>::len)
-            });
+            let fallback = output.fallback(BYTES_PER_SECOND, Arc::default(), 1);
             let (log, clock) = (Arc::clone(&log), Arc::clone(&manual.0));
             link.open(
                 "test-audio",

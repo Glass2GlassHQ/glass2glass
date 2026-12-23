@@ -24,6 +24,25 @@ use g2g_core::meta::CropRectangle;
 use g2g_core::memory::OwnedWgpuTexture;
 use g2g_core::{G2gError, HardwareError, WgpuKeepAlive};
 
+#[cfg(any(
+    feature = "cuda-wgpu",
+    feature = "vulkan-video",
+    feature = "mediacodec-wgpu",
+    all(target_os = "linux", feature = "dmabuf-wgpu")
+))]
+pub(crate) fn find_memory_type(
+    properties: &ash::vk::PhysicalDeviceMemoryProperties,
+    type_bits: u32,
+    flags: ash::vk::MemoryPropertyFlags,
+) -> Option<u32> {
+    (0..properties.memory_type_count).find(|&i| {
+        (type_bits & (1 << i)) != 0
+            && properties.memory_types[i as usize]
+                .property_flags
+                .contains(flags)
+    })
+}
+
 /// Byte size of the push-constant block both YCbCr -> RGBA compute shaders
 /// declare (`shaders/mediacodec_ycbcr*.comp`): `uint xfer, srcWidth, srcHeight,
 /// srcX, srcY`.

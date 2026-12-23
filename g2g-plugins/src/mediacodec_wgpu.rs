@@ -40,9 +40,8 @@ use ash::vk;
 
 use g2g_core::{G2gError, HardwareError};
 
-/// Compiled SPIR-V for the YCbCr -> RGBA compute shader
-/// (`shaders/mediacodec_ycbcr.comp`, glslc, Vulkan 1.1).
-const YCBCR_COMP_SPV: &[u8] = include_bytes!("shaders/mediacodec_ycbcr.comp.spv");
+use crate::gpu::find_memory_type;
+use crate::ycbcrpipeline::{write_ycbcr_descriptors, YcbcrPipeline, YCBCR_COMP_SPV};
 
 /// Map any wgpu / Vulkan failure to a structured hardware error.
 fn gpu_err<E>(_e: E) -> G2gError {
@@ -294,20 +293,6 @@ pub unsafe fn ahb_format_info(
     }
 }
 
-/// Pick a memory type index satisfying `type_bits` with the requested property
-/// flags. Mirrors the helper in [`cudawgpu`](crate::cudawgpu).
-fn find_memory_type(
-    props: &vk::PhysicalDeviceMemoryProperties,
-    type_bits: u32,
-    flags: vk::MemoryPropertyFlags,
-) -> Option<u32> {
-    props.memory_types[..props.memory_type_count as usize]
-        .iter()
-        .enumerate()
-        .position(|(i, t)| (type_bits & (1 << i)) != 0 && t.property_flags.contains(flags))
-        .map(|i| i as u32)
-}
-
 /// The lowest memory type index allowed by `type_bits` (imported AHB memory
 /// dictates the type bits and needs no extra property flags).
 fn first_memory_type(type_bits: u32) -> Option<u32> {
@@ -405,20 +390,8 @@ pub unsafe fn ahb_to_rgba_readback(
             layer_count: 1,
         };
 
-        // ---- ycbcr conversion + immutable sampler ----
+        // ---- ycbcr conversion ----
         let conversion = create_ycbcr_conversion(d, info)?;
-        let mut conv_for_sampler = vk::SamplerYcbcrConversionInfo::default().conversion(conversion);
-        let sampler_info = vk::SamplerCreateInfo::default()
-            .mag_filter(vk::Filter::LINEAR)
-            .min_filter(vk::Filter::LINEAR)
-            .mipmap_mode(vk::SamplerMipmapMode::NEAREST)
-            .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
-            .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
-            .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE)
-            .unnormalized_coordinates(false)
-            .push_next(&mut conv_for_sampler);
-        let sampler = d.create_sampler(&sampler_info, None).map_err(gpu_err)?;
-
         // ---- import the AHB as a sampled image (external format) ----
         let mut ext_fmt_img =
             vk::ExternalFormatANDROID::default().external_format(info.external_format);
@@ -515,52 +488,15 @@ pub unsafe fn ahb_to_rgba_readback(
         let buf_mem = d.allocate_memory(&buf_alloc, None).map_err(gpu_err)?;
         d.bind_buffer_memory(buffer, buf_mem, 0).map_err(gpu_err)?;
 
-        // ---- descriptor layout (binding 0 = immutable ycbcr sampler) ----
-        let immutable = [sampler];
-        let bindings = [
-            vk::DescriptorSetLayoutBinding::default()
-                .binding(0)
-                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                .descriptor_count(1)
-                .stage_flags(vk::ShaderStageFlags::COMPUTE)
-                .immutable_samplers(&immutable),
-            vk::DescriptorSetLayoutBinding::default()
-                .binding(1)
-                .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
-                .descriptor_count(1)
-                .stage_flags(vk::ShaderStageFlags::COMPUTE),
-        ];
-        let dsl_info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings);
-        let dsl = d
-            .create_descriptor_set_layout(&dsl_info, None)
-            .map_err(gpu_err)?;
+        // ---- immutable ycbcr sampler + compute pipeline ----
+        let YcbcrPipeline {
+            sampler,
+            set_layout: dsl,
+            pipeline_layout,
+            shader,
+            pipeline,
+        } = YcbcrPipeline::new(d, conversion, YCBCR_COMP_SPV).map_err(gpu_err)?;
         let set_layouts = [dsl];
-        let pc_ranges = [vk::PushConstantRange::default()
-            .stage_flags(vk::ShaderStageFlags::COMPUTE)
-            .offset(0)
-            .size(crate::gpu::YCBCR_PUSH_CONSTANT_SIZE)];
-        let pl_info = vk::PipelineLayoutCreateInfo::default()
-            .set_layouts(&set_layouts)
-            .push_constant_ranges(&pc_ranges);
-        let pipeline_layout = d.create_pipeline_layout(&pl_info, None).map_err(gpu_err)?;
-
-        // ---- compute pipeline ----
-        let code =
-            ash::util::read_spv(&mut std::io::Cursor::new(YCBCR_COMP_SPV)).map_err(gpu_err)?;
-        let sm_info = vk::ShaderModuleCreateInfo::default().code(&code);
-        let shader = d.create_shader_module(&sm_info, None).map_err(gpu_err)?;
-        let entry = c"main";
-        let stage = vk::PipelineShaderStageCreateInfo::default()
-            .stage(vk::ShaderStageFlags::COMPUTE)
-            .module(shader)
-            .name(entry);
-        let cp_info = vk::ComputePipelineCreateInfo::default()
-            .stage(stage)
-            .layout(pipeline_layout);
-        let pipelines = d
-            .create_compute_pipelines(vk::PipelineCache::null(), &[cp_info], None)
-            .map_err(|(_, e)| gpu_err(e))?;
-        let pipeline = pipelines[0];
 
         // ---- descriptor pool + set ----
         let pool_sizes = [
@@ -582,26 +518,7 @@ pub unsafe fn ahb_to_rgba_readback(
             .set_layouts(&set_layouts);
         let set = d.allocate_descriptor_sets(&set_alloc).map_err(gpu_err)?[0];
 
-        let in_desc = [vk::DescriptorImageInfo::default()
-            .sampler(sampler)
-            .image_view(in_view)
-            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
-        let out_desc = [vk::DescriptorImageInfo::default()
-            .image_view(out_view)
-            .image_layout(vk::ImageLayout::GENERAL)];
-        let writes = [
-            vk::WriteDescriptorSet::default()
-                .dst_set(set)
-                .dst_binding(0)
-                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                .image_info(&in_desc),
-            vk::WriteDescriptorSet::default()
-                .dst_set(set)
-                .dst_binding(1)
-                .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
-                .image_info(&out_desc),
-        ];
-        d.update_descriptor_sets(&writes, &[]);
+        write_ycbcr_descriptors(d, set, sampler, in_view, out_view);
 
         // ---- record + submit ----
         let cmd_pool_info = vk::CommandPoolCreateInfo::default().queue_family_index(qfi);
@@ -943,72 +860,13 @@ impl YcbcrToRgba {
             let mem_props = inst.get_physical_device_memory_properties(phys);
 
             let conversion = create_ycbcr_conversion(&d, info)?;
-            let mut conv_for_sampler =
-                vk::SamplerYcbcrConversionInfo::default().conversion(conversion);
-            let sampler_info = vk::SamplerCreateInfo::default()
-                .mag_filter(vk::Filter::LINEAR)
-                .min_filter(vk::Filter::LINEAR)
-                .mipmap_mode(vk::SamplerMipmapMode::NEAREST)
-                .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
-                .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
-                .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE)
-                .unnormalized_coordinates(false)
-                .push_next(&mut conv_for_sampler);
-            let sampler = d.create_sampler(&sampler_info, None).map_err(gpu_err)?;
-
-            let immutable = [sampler];
-            let bindings = [
-                vk::DescriptorSetLayoutBinding::default()
-                    .binding(0)
-                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                    .descriptor_count(1)
-                    .stage_flags(vk::ShaderStageFlags::COMPUTE)
-                    .immutable_samplers(&immutable),
-                vk::DescriptorSetLayoutBinding::default()
-                    .binding(1)
-                    .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
-                    .descriptor_count(1)
-                    .stage_flags(vk::ShaderStageFlags::COMPUTE),
-            ];
-            let dsl = d
-                .create_descriptor_set_layout(
-                    &vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),
-                    None,
-                )
-                .map_err(gpu_err)?;
-            let set_layouts = [dsl];
-            let pc_ranges = [vk::PushConstantRange::default()
-                .stage_flags(vk::ShaderStageFlags::COMPUTE)
-                .offset(0)
-                .size(crate::gpu::YCBCR_PUSH_CONSTANT_SIZE)];
-            let pipeline_layout = d
-                .create_pipeline_layout(
-                    &vk::PipelineLayoutCreateInfo::default()
-                        .set_layouts(&set_layouts)
-                        .push_constant_ranges(&pc_ranges),
-                    None,
-                )
-                .map_err(gpu_err)?;
-
-            let code =
-                ash::util::read_spv(&mut std::io::Cursor::new(YCBCR_COMP_SPV)).map_err(gpu_err)?;
-            let shader = d
-                .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None)
-                .map_err(gpu_err)?;
-            let entry = c"main";
-            let stage = vk::PipelineShaderStageCreateInfo::default()
-                .stage(vk::ShaderStageFlags::COMPUTE)
-                .module(shader)
-                .name(entry);
-            let pipeline = d
-                .create_compute_pipelines(
-                    vk::PipelineCache::null(),
-                    &[vk::ComputePipelineCreateInfo::default()
-                        .stage(stage)
-                        .layout(pipeline_layout)],
-                    None,
-                )
-                .map_err(|(_, e)| gpu_err(e))?[0];
+            let YcbcrPipeline {
+                sampler,
+                set_layout: dsl,
+                pipeline_layout,
+                shader,
+                pipeline,
+            } = YcbcrPipeline::new(&d, conversion, YCBCR_COMP_SPV).map_err(gpu_err)?;
 
             // The ring needs RING_DEPTH descriptor sets (one per slot, so a slot's
             // bindings stay valid while another slot's conversion runs).
@@ -1278,28 +1136,7 @@ impl YcbcrToRgba {
             };
 
             // ---- bind + record on this slot ----
-            let in_desc = [vk::DescriptorImageInfo::default()
-                .sampler(self.sampler)
-                .image_view(in_view)
-                .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
-            let out_desc = [vk::DescriptorImageInfo::default()
-                .image_view(out_view)
-                .image_layout(vk::ImageLayout::GENERAL)];
-            d.update_descriptor_sets(
-                &[
-                    vk::WriteDescriptorSet::default()
-                        .dst_set(desc_set)
-                        .dst_binding(0)
-                        .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                        .image_info(&in_desc),
-                    vk::WriteDescriptorSet::default()
-                        .dst_set(desc_set)
-                        .dst_binding(1)
-                        .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
-                        .image_info(&out_desc),
-                ],
-                &[],
-            );
+            write_ycbcr_descriptors(&d, desc_set, self.sampler, in_view, out_view);
 
             d.reset_command_buffer(cb, vk::CommandBufferResetFlags::empty())
                 .map_err(gpu_err)?;

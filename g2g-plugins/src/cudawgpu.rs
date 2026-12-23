@@ -49,7 +49,7 @@ use ash::vk;
 use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd};
 
 use crate::cuda_driver_ffi::check;
-use crate::gpu::packed_nv12_extent;
+use crate::gpu::{find_memory_type, packed_nv12_extent};
 
 use g2g_core::g2g_error;
 use g2g_core::log::{short_type_name, Target};
@@ -242,20 +242,6 @@ async fn open_interop_device(
     })
 }
 
-/// Pick a memory type index satisfying `type_bits` with the requested property
-/// flags (here `DEVICE_LOCAL`).
-fn find_memory_type(
-    props: &vk::PhysicalDeviceMemoryProperties,
-    type_bits: u32,
-    flags: vk::MemoryPropertyFlags,
-) -> Option<u32> {
-    props.memory_types[..props.memory_type_count as usize]
-        .iter()
-        .enumerate()
-        .position(|(i, t)| (type_bits & (1 << i)) != 0 && t.property_flags.contains(flags))
-        .map(|i| i as u32)
-}
-
 /// A self-allocated, FD-exportable Vulkan image holding a packed-NV12 frame,
 /// shared with CUDA. The raw handles are owned here (not by wgpu), so Drop frees
 /// them; the exported FD is owned by CUDA after import.
@@ -271,20 +257,20 @@ pub struct SharedNv12Image {
     pub height: u32,
 }
 
-/// Allocate an exportable R8Uint NV12 image on `device`'s Vulkan device and
-/// export its memory as an opaque FD.
-///
-/// # Safety
-/// `device` must be a Vulkan-backend wgpu device with `VK_KHR_external_memory_fd`
-/// enabled (use [`create_interop_device`]). The returned handles are valid until
-/// freed via [`SharedNv12Image::destroy`].
-pub unsafe fn export_nv12_image(
-    device: &wgpu::Device,
-    width: u32,
-    height: u32,
-) -> Result<SharedNv12Image, G2gError> {
-    let (tex_w, tex_h) = packed_nv12_extent(width, height);
+struct ExportedImage {
+    image: vk::Image,
+    memory: vk::DeviceMemory,
+    fd: i32,
+    size: u64,
+}
 
+// SAFETY (caller): `device` is a Vulkan-backend wgpu device with `VK_KHR_external_memory_fd` enabled.
+unsafe fn export_image(
+    device: &wgpu::Device,
+    (width, height): (u32, u32),
+    format: vk::Format,
+    usage: vk::ImageUsageFlags,
+) -> Result<ExportedImage, G2gError> {
     // SAFETY: caller guarantees a Vulkan device; we hold the hal guard for the
     // whole allocation and never retain raw handles past the ash device.
     unsafe {
@@ -299,24 +285,17 @@ pub unsafe fn export_nv12_image(
             .handle_types(vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD);
         let image_info = vk::ImageCreateInfo::default()
             .image_type(vk::ImageType::TYPE_2D)
-            .format(vk::Format::R8_UINT)
+            .format(format)
             .extent(vk::Extent3D {
-                width: tex_w,
-                height: tex_h,
+                width,
+                height,
                 depth: 1,
             })
             .mip_levels(1)
             .array_layers(1)
             .samples(vk::SampleCountFlags::TYPE_1)
             .tiling(vk::ImageTiling::OPTIMAL)
-            // SAMPLED: WgpuPreprocess's textureLoad. TRANSFER_SRC: lets wgpu copy
-            // the image out (the spike's readback verification). TRANSFER_DST:
-            // valid-usage completeness.
-            .usage(
-                vk::ImageUsageFlags::SAMPLED
-                    | vk::ImageUsageFlags::TRANSFER_SRC
-                    | vk::ImageUsageFlags::TRANSFER_DST,
-            )
+            .usage(usage)
             .sharing_mode(vk::SharingMode::EXCLUSIVE)
             .initial_layout(vk::ImageLayout::UNDEFINED)
             .push_next(&mut ext_img);
@@ -370,15 +349,44 @@ pub unsafe fn export_nv12_image(
             }
         };
 
-        Ok(SharedNv12Image {
+        Ok(ExportedImage {
             image,
             memory,
             fd,
             size: reqs.size,
-            width,
-            height,
         })
     }
+}
+
+/// Allocate an exportable R8Uint NV12 image on `device`'s Vulkan device and
+/// export its memory as an opaque FD.
+///
+/// # Safety
+/// `device` must be a Vulkan-backend wgpu device with `VK_KHR_external_memory_fd`
+/// enabled (use [`create_interop_device`]). The returned handles are valid until
+/// freed via [`SharedNv12Image::destroy`].
+pub unsafe fn export_nv12_image(
+    device: &wgpu::Device,
+    width: u32,
+    height: u32,
+) -> Result<SharedNv12Image, G2gError> {
+    // SAMPLED: WgpuPreprocess's textureLoad. TRANSFER_SRC: lets wgpu copy
+    // the image out (the spike's readback verification). TRANSFER_DST:
+    // valid-usage completeness.
+    let usage = vk::ImageUsageFlags::SAMPLED
+        | vk::ImageUsageFlags::TRANSFER_SRC
+        | vk::ImageUsageFlags::TRANSFER_DST;
+    let extent = packed_nv12_extent(width, height);
+    // SAFETY: the caller guarantees the device.
+    let exported = unsafe { export_image(device, extent, vk::Format::R8_UINT, usage) }?;
+    Ok(SharedNv12Image {
+        image: exported.image,
+        memory: exported.memory,
+        fd: exported.fd,
+        size: exported.size,
+        width,
+        height,
+    })
 }
 
 impl SharedNv12Image {
@@ -434,6 +442,60 @@ pub unsafe fn wrap_as_texture(device: &wgpu::Device, shared: SharedNv12Image) ->
     }
 }
 
+// SAFETY (caller): `shared` comes from `export_nv12_image` and has not been imported.
+unsafe fn with_xor_pattern<T>(
+    shared: &SharedNv12Image,
+    then: impl FnOnce(cuda_ffi::CuArray, &[u8]) -> Result<T, G2gError>,
+) -> Result<T, G2gError> {
+    use cuda_ffi as c;
+    let (width, height) = packed_nv12_extent(shared.width, shared.height);
+    let (width, height) = (width as usize, height as usize);
+    let pattern: alloc::vec::Vec<u8> = (0..height)
+        .flat_map(|y| (0..width).map(move |x| (x ^ y) as u8))
+        .collect();
+
+    // SAFETY: all calls follow the CUDA Driver API contract; handles are checked
+    // before use and destroyed before return.
+    unsafe {
+        crate::cuda_driver_ffi::init_driver()?;
+        let mut dev: i32 = 0;
+        check(c::cu_device_get(&mut dev, 0))?;
+        let mut ctx: c::CuContext = core::ptr::null_mut();
+        check(c::cu_device_primary_ctx_retain(&mut ctx, dev))?;
+        let _ctx_release = PrimaryCtxRelease(dev);
+        let mut mapping = import_image_into_cuda(shared, ctx as u64)?;
+        let array = mapping.array as c::CuArray;
+        let to_array = c::CudaMemcpy2D {
+            src_x_in_bytes: 0,
+            src_y: 0,
+            src_memory_type: c::CU_MEMORYTYPE_HOST,
+            src_host: pattern.as_ptr().cast(),
+            src_device: 0,
+            src_array: core::ptr::null_mut(),
+            src_pitch: width,
+            dst_x_in_bytes: 0,
+            dst_y: 0,
+            dst_memory_type: c::CU_MEMORYTYPE_ARRAY,
+            dst_host: core::ptr::null_mut(),
+            dst_device: 0,
+            dst_array: array,
+            dst_pitch: 0,
+            width_in_bytes: width,
+            height,
+        };
+        let result = check(c::cu_ctx_push_current(ctx)).and_then(|()| {
+            let written = check(c::cu_memcpy_2d(&to_array))
+                .and_then(|()| check(c::cu_ctx_synchronize()))
+                .and_then(|()| then(array, &pattern));
+            let mut popped: c::CuContext = core::ptr::null_mut();
+            let _ = c::cu_ctx_pop_current(&mut popped);
+            written
+        });
+        mapping.destroy();
+        result
+    }
+}
+
 /// Import the shared image's memory into CUDA as a CUDA array, write a test NV12
 /// pattern into it, read it back, and confirm it round-trips. Proves the
 /// Vulkan<->CUDA external-memory sharing works on this driver, with no wgpu
@@ -445,131 +507,37 @@ pub unsafe fn wrap_as_texture(device: &wgpu::Device, shared: SharedNv12Image) ->
 /// `shared` must come from [`export_nv12_image`] and not yet have been imported.
 pub unsafe fn cuda_roundtrip_check(shared: &SharedNv12Image) -> Result<bool, G2gError> {
     use cuda_ffi as c;
-
-    let (w, tex_h) = packed_nv12_extent(shared.width, shared.height);
-    let (w, tex_h) = (w as usize, tex_h as usize);
-
-    // SAFETY: all calls follow the CUDA Driver API contract; handles are checked
-    // before use and destroyed before return.
-    unsafe {
-        crate::cuda_driver_ffi::init_driver()?;
-        let mut dev: i32 = 0;
-        check(c::cu_device_get(&mut dev, 0))?;
-        let mut ctx: c::CuContext = core::ptr::null_mut();
-        check(c::cu_device_primary_ctx_retain(&mut ctx, dev))?;
-        // Release the retain on every path: the `?` calls below early-return past
-        // the manual release otherwise, leaking the primary-context reference.
-        let _ctx_release = PrimaryCtxRelease(dev);
-        check(c::cu_ctx_push_current(ctx))?;
-
-        let import_desc = c::CudaExternalMemoryHandleDesc {
-            type_: c::CU_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD,
-            _pad: 0,
-            handle_fd: shared.fd,
-            _handle_rest: [0; 12],
-            size: shared.size,
-            // The Vulkan allocation was dedicated to the image, so CUDA must be
-            // told so or the import fails.
-            flags: c::CUDA_EXTERNAL_MEMORY_DEDICATED,
-            reserved: [0; 16],
+    let (width, height) = packed_nv12_extent(shared.width, shared.height);
+    let (width, height) = (width as usize, height as usize);
+    let read_back = |array, pattern: &[u8]| {
+        let mut back = alloc::vec![0u8; width * height];
+        let from_array = c::CudaMemcpy2D {
+            src_x_in_bytes: 0,
+            src_y: 0,
+            src_memory_type: c::CU_MEMORYTYPE_ARRAY,
+            src_host: core::ptr::null(),
+            src_device: 0,
+            src_array: array,
+            src_pitch: 0,
+            dst_x_in_bytes: 0,
+            dst_y: 0,
+            dst_memory_type: c::CU_MEMORYTYPE_HOST,
+            dst_host: back.as_mut_ptr().cast(),
+            dst_device: 0,
+            dst_array: core::ptr::null_mut(),
+            dst_pitch: width,
+            width_in_bytes: width,
+            height,
         };
-        let mut ext_mem: c::CuExternalMemory = core::ptr::null_mut();
-        check(c::cu_import_external_memory(&mut ext_mem, &import_desc))?;
-
-        let array_desc = c::CudaArray3dDescriptor {
-            width: w,
-            height: tex_h,
-            depth: 0,
-            format: c::CU_AD_FORMAT_UNSIGNED_INT8,
-            num_channels: 1,
-            flags: 0,
-        };
-        let mipmap_desc = c::CudaExternalMemoryMipmappedArrayDesc {
-            offset: 0,
-            array_desc,
-            num_levels: 1,
-            reserved: [0; 16],
-        };
-        let mut mipmap: c::CuMipmappedArray = core::ptr::null_mut();
-        let mut array: c::CuArray = core::ptr::null_mut();
-        let mut ok = false;
-        let mut result = check(c::cu_external_memory_get_mapped_mipmapped_array(
-            &mut mipmap,
-            ext_mem,
-            &mipmap_desc,
-        ));
-        if result.is_ok() {
-            result = check(c::cu_mipmapped_array_get_level(&mut array, mipmap, 0));
+        // SAFETY: `array` is mapped in the current context and `back` spans the whole copy.
+        unsafe {
+            check(c::cu_memcpy_2d(&from_array))?;
+            let _ = check(c::cu_ctx_synchronize());
         }
-        if result.is_ok() {
-            // A recognizable pattern: byte (x ^ y) per texel.
-            let mut src = alloc::vec![0u8; w * tex_h];
-            for y in 0..tex_h {
-                for x in 0..w {
-                    src[y * w + x] = (x ^ y) as u8;
-                }
-            }
-            let to_array = c::CudaMemcpy2D {
-                src_x_in_bytes: 0,
-                src_y: 0,
-                src_memory_type: c::CU_MEMORYTYPE_HOST,
-                src_host: src.as_ptr().cast(),
-                src_device: 0,
-                src_array: core::ptr::null_mut(),
-                src_pitch: w,
-                dst_x_in_bytes: 0,
-                dst_y: 0,
-                dst_memory_type: c::CU_MEMORYTYPE_ARRAY,
-                dst_host: core::ptr::null_mut(),
-                dst_device: 0,
-                dst_array: array,
-                dst_pitch: 0,
-                width_in_bytes: w,
-                height: tex_h,
-            };
-            result = check(c::cu_memcpy_2d(&to_array));
-            if result.is_ok() {
-                result = check(c::cu_ctx_synchronize());
-            }
-            if result.is_ok() {
-                let mut back = alloc::vec![0u8; w * tex_h];
-                let from_array = c::CudaMemcpy2D {
-                    src_x_in_bytes: 0,
-                    src_y: 0,
-                    src_memory_type: c::CU_MEMORYTYPE_ARRAY,
-                    src_host: core::ptr::null(),
-                    src_device: 0,
-                    src_array: array,
-                    src_pitch: 0,
-                    dst_x_in_bytes: 0,
-                    dst_y: 0,
-                    dst_memory_type: c::CU_MEMORYTYPE_HOST,
-                    dst_host: back.as_mut_ptr().cast(),
-                    dst_device: 0,
-                    dst_array: core::ptr::null_mut(),
-                    dst_pitch: w,
-                    width_in_bytes: w,
-                    height: tex_h,
-                };
-                result = check(c::cu_memcpy_2d(&from_array));
-                if result.is_ok() {
-                    let _ = check(c::cu_ctx_synchronize());
-                    ok = back == src;
-                }
-            }
-        }
-
-        if !mipmap.is_null() {
-            c::cu_mipmapped_array_destroy(mipmap);
-        }
-        c::cu_destroy_external_memory(ext_mem);
-        let mut popped: c::CuContext = core::ptr::null_mut();
-        let _ = c::cu_ctx_pop_current(&mut popped);
-        // `_ctx_release` releases the primary context on scope exit.
-
-        result?;
-        Ok(ok)
-    }
+        Ok(back == pattern)
+    };
+    // SAFETY: the caller guarantees `shared`.
+    unsafe { with_xor_pattern(shared, read_back) }
 }
 
 /// Import the shared image into CUDA and fill it with the `(x ^ y)` test
@@ -579,97 +547,8 @@ pub unsafe fn cuda_roundtrip_check(shared: &SharedNv12Image) -> Result<bool, G2g
 /// # Safety
 /// `shared` must come from [`export_nv12_image`] and not yet have been imported.
 pub unsafe fn cuda_fill_xor_pattern(shared: &SharedNv12Image) -> Result<(), G2gError> {
-    use cuda_ffi as c;
-    let (w, tex_h) = packed_nv12_extent(shared.width, shared.height);
-    let (w, tex_h) = (w as usize, tex_h as usize);
-
-    // SAFETY: standard CUDA Driver API sequence; handles destroyed before return.
-    unsafe {
-        crate::cuda_driver_ffi::init_driver()?;
-        let mut dev: i32 = 0;
-        check(c::cu_device_get(&mut dev, 0))?;
-        let mut ctx: c::CuContext = core::ptr::null_mut();
-        check(c::cu_device_primary_ctx_retain(&mut ctx, dev))?;
-        // Release the retain on every path: the `?` calls below early-return past
-        // the manual release otherwise, leaking the primary-context reference.
-        let _ctx_release = PrimaryCtxRelease(dev);
-        check(c::cu_ctx_push_current(ctx))?;
-
-        let import_desc = c::CudaExternalMemoryHandleDesc {
-            type_: c::CU_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD,
-            _pad: 0,
-            handle_fd: shared.fd,
-            _handle_rest: [0; 12],
-            size: shared.size,
-            flags: c::CUDA_EXTERNAL_MEMORY_DEDICATED,
-            reserved: [0; 16],
-        };
-        let mut ext_mem: c::CuExternalMemory = core::ptr::null_mut();
-        check(c::cu_import_external_memory(&mut ext_mem, &import_desc))?;
-
-        let mipmap_desc = c::CudaExternalMemoryMipmappedArrayDesc {
-            offset: 0,
-            array_desc: c::CudaArray3dDescriptor {
-                width: w,
-                height: tex_h,
-                depth: 0,
-                format: c::CU_AD_FORMAT_UNSIGNED_INT8,
-                num_channels: 1,
-                flags: 0,
-            },
-            num_levels: 1,
-            reserved: [0; 16],
-        };
-        let mut mipmap: c::CuMipmappedArray = core::ptr::null_mut();
-        let mut array: c::CuArray = core::ptr::null_mut();
-        let mut result = check(c::cu_external_memory_get_mapped_mipmapped_array(
-            &mut mipmap,
-            ext_mem,
-            &mipmap_desc,
-        ));
-        if result.is_ok() {
-            result = check(c::cu_mipmapped_array_get_level(&mut array, mipmap, 0));
-        }
-        if result.is_ok() {
-            let mut src = alloc::vec![0u8; w * tex_h];
-            for y in 0..tex_h {
-                for x in 0..w {
-                    src[y * w + x] = (x ^ y) as u8;
-                }
-            }
-            let to_array = c::CudaMemcpy2D {
-                src_x_in_bytes: 0,
-                src_y: 0,
-                src_memory_type: c::CU_MEMORYTYPE_HOST,
-                src_host: src.as_ptr().cast(),
-                src_device: 0,
-                src_array: core::ptr::null_mut(),
-                src_pitch: w,
-                dst_x_in_bytes: 0,
-                dst_y: 0,
-                dst_memory_type: c::CU_MEMORYTYPE_ARRAY,
-                dst_host: core::ptr::null_mut(),
-                dst_device: 0,
-                dst_array: array,
-                dst_pitch: 0,
-                width_in_bytes: w,
-                height: tex_h,
-            };
-            result = check(c::cu_memcpy_2d(&to_array));
-            if result.is_ok() {
-                result = check(c::cu_ctx_synchronize());
-            }
-        }
-
-        if !mipmap.is_null() {
-            c::cu_mipmapped_array_destroy(mipmap);
-        }
-        c::cu_destroy_external_memory(ext_mem);
-        let mut popped: c::CuContext = core::ptr::null_mut();
-        let _ = c::cu_ctx_pop_current(&mut popped);
-        // `_ctx_release` releases the primary context on scope exit.
-        result
-    }
+    // SAFETY: the caller guarantees `shared`.
+    unsafe { with_xor_pattern(shared, |_, _| Ok(())) }
 }
 
 /// A persistent CUDA import of a [`SharedNv12Image`], mapped as a CUDA array
@@ -725,22 +604,15 @@ impl CudaImageMapping {
     }
 }
 
-/// Import `shared` into CUDA once and map it as a CUDA array, in `context` (the
-/// decoder's `CUcontext`). Consumes `shared.fd`. The returned mapping persists
-/// until dropped; frames copy into the same array with [`cuda_copy_planes_into`]
-/// without re-importing.
-///
-/// # Safety
-/// `shared` must come from [`export_nv12_image`] and not yet be imported; the
-/// plane copies later issued against the mapping must target `context`.
-pub unsafe fn import_image_into_cuda(
-    shared: &SharedNv12Image,
+// SAFETY (caller): `fd` is the exported memory of a dedicated `size` byte image of `width` x `height`
+// texels with `num_channels` bytes each, not imported before. It is consumed.
+unsafe fn import_into_cuda(
+    (fd, size): (i32, u64),
+    (width, height): (u32, u32),
+    num_channels: u32,
     context: u64,
 ) -> Result<CudaImageMapping, G2gError> {
     use cuda_ffi as c;
-    let (w, tex_h) = packed_nv12_extent(shared.width, shared.height);
-    let (w, tex_h) = (w as usize, tex_h as usize);
-
     // SAFETY: CUDA Driver API import sequence in `context`. On error every CUDA
     // handle created so far is destroyed before the context is popped, and the
     // exported FD is closed (or was already consumed + released by CUDA), so
@@ -752,9 +624,10 @@ pub unsafe fn import_image_into_cuda(
         let import_desc = c::CudaExternalMemoryHandleDesc {
             type_: c::CU_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD,
             _pad: 0,
-            handle_fd: shared.fd,
+            handle_fd: fd,
             _handle_rest: [0; 12],
-            size: shared.size,
+            size,
+            // cuda fails the import of dedicated vulkan memory without this flag
             flags: c::CUDA_EXTERNAL_MEMORY_DEDICATED,
             reserved: [0; 16],
         };
@@ -764,11 +637,11 @@ pub unsafe fn import_image_into_cuda(
         let mipmap_desc = c::CudaExternalMemoryMipmappedArrayDesc {
             offset: 0,
             array_desc: c::CudaArray3dDescriptor {
-                width: w,
-                height: tex_h,
+                width: width as usize,
+                height: height as usize,
                 depth: 0,
                 format: c::CU_AD_FORMAT_UNSIGNED_INT8,
-                num_channels: 1,
+                num_channels,
                 flags: 0,
             },
             num_levels: 1,
@@ -801,7 +674,7 @@ pub unsafe fn import_image_into_cuda(
                 // ours. Close it here so the caller's `shared` can be discarded
                 // without leaking it (the caller frees only the image / memory).
                 use std::os::fd::FromRawFd;
-                let _ = std::os::fd::OwnedFd::from_raw_fd(shared.fd);
+                let _ = std::os::fd::OwnedFd::from_raw_fd(fd);
             }
             let mut popped: c::CuContext = core::ptr::null_mut();
             let _ = c::cu_ctx_pop_current(&mut popped);
@@ -817,6 +690,23 @@ pub unsafe fn import_image_into_cuda(
             context,
         })
     }
+}
+
+/// Import `shared` into CUDA once and map it as a CUDA array, in `context` (the
+/// decoder's `CUcontext`). Consumes `shared.fd`. The returned mapping persists
+/// until dropped; frames copy into the same array with [`cuda_copy_planes_into`]
+/// without re-importing.
+///
+/// # Safety
+/// `shared` must come from [`export_nv12_image`] and not yet be imported; the
+/// plane copies later issued against the mapping must target `context`.
+pub unsafe fn import_image_into_cuda(
+    shared: &SharedNv12Image,
+    context: u64,
+) -> Result<CudaImageMapping, G2gError> {
+    let extent = packed_nv12_extent(shared.width, shared.height);
+    // SAFETY: the image is dedicated to its exported memory, and the caller has not imported it.
+    unsafe { import_into_cuda((shared.fd, shared.size), extent, 1, context) }
 }
 
 /// Copy a decoded NV12 frame's two planes device->device into a persistently
@@ -1101,96 +991,24 @@ pub unsafe fn export_rgba_image(
     width: u32,
     height: u32,
 ) -> Result<SharedRgbaImage, G2gError> {
-    // SAFETY: caller guarantees a Vulkan device; the hal guard is held for the
-    // whole allocation and no raw handle outlives the ash device.
-    unsafe {
-        let hal_device = device
-            .as_hal::<wgpu_hal::api::Vulkan>()
-            .ok_or(G2gError::Hardware(HardwareError::Other))?;
-        let raw: &ash::Device = hal_device.raw_device();
-        let phys = hal_device.raw_physical_device();
-        let instance: &ash::Instance = hal_device.shared_instance().raw_instance();
-
-        let mut ext_img = vk::ExternalMemoryImageCreateInfo::default()
-            .handle_types(vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD);
-        let image_info = vk::ImageCreateInfo::default()
-            .image_type(vk::ImageType::TYPE_2D)
-            .format(vk::Format::R8G8B8A8_UNORM)
-            .extent(vk::Extent3D { width, height, depth: 1 })
-            .mip_levels(1)
-            .array_layers(1)
-            .samples(vk::SampleCountFlags::TYPE_1)
-            .tiling(vk::ImageTiling::OPTIMAL)
-            // COLOR_ATTACHMENT: a renderer draws into it. TRANSFER_DST: the test
-            // (and `queue.write_texture`) uploads a pattern. TRANSFER_SRC/SAMPLED:
-            // completeness for copies / sampling.
-            .usage(
-                vk::ImageUsageFlags::COLOR_ATTACHMENT
-                    | vk::ImageUsageFlags::TRANSFER_SRC
-                    | vk::ImageUsageFlags::TRANSFER_DST
-                    | vk::ImageUsageFlags::SAMPLED,
-            )
-            .sharing_mode(vk::SharingMode::EXCLUSIVE)
-            .initial_layout(vk::ImageLayout::UNDEFINED)
-            .push_next(&mut ext_img);
-        let image = raw.create_image(&image_info, None).map_err(gpu_err)?;
-
-        let reqs = raw.get_image_memory_requirements(image);
-        let props = instance.get_physical_device_memory_properties(phys);
-        let Some(mem_type) = find_memory_type(
-            &props,
-            reqs.memory_type_bits,
-            vk::MemoryPropertyFlags::DEVICE_LOCAL,
-        ) else {
-            raw.destroy_image(image, None);
-            return Err(G2gError::Hardware(HardwareError::Other));
-        };
-
-        // Dedicated allocation: CUDA's import of a Vulkan image requires it.
-        let mut export = vk::ExportMemoryAllocateInfo::default()
-            .handle_types(vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD);
-        let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image);
-        let alloc_info = vk::MemoryAllocateInfo::default()
-            .allocation_size(reqs.size)
-            .memory_type_index(mem_type)
-            .push_next(&mut export)
-            .push_next(&mut dedicated);
-        let memory = match raw.allocate_memory(&alloc_info, None) {
-            Ok(m) => m,
-            Err(e) => {
-                raw.destroy_image(image, None);
-                return Err(gpu_err(e));
-            }
-        };
-        if let Err(e) = raw.bind_image_memory(image, memory, 0) {
-            raw.free_memory(memory, None);
-            raw.destroy_image(image, None);
-            return Err(gpu_err(e));
-        }
-
-        let ext_fd = ash::khr::external_memory_fd::Device::new(instance, raw);
-        let fd = match ext_fd.get_memory_fd(
-            &vk::MemoryGetFdInfoKHR::default()
-                .memory(memory)
-                .handle_type(vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD),
-        ) {
-            Ok(fd) => fd,
-            Err(e) => {
-                raw.free_memory(memory, None);
-                raw.destroy_image(image, None);
-                return Err(gpu_err(e));
-            }
-        };
-
-        Ok(SharedRgbaImage {
-            image,
-            memory,
-            fd,
-            size: reqs.size,
-            width,
-            height,
-        })
-    }
+    // COLOR_ATTACHMENT: a renderer draws into it. TRANSFER_DST: the test
+    // (and `queue.write_texture`) uploads a pattern. TRANSFER_SRC/SAMPLED:
+    // completeness for copies / sampling.
+    let usage = vk::ImageUsageFlags::COLOR_ATTACHMENT
+        | vk::ImageUsageFlags::TRANSFER_SRC
+        | vk::ImageUsageFlags::TRANSFER_DST
+        | vk::ImageUsageFlags::SAMPLED;
+    let format = vk::Format::R8G8B8A8_UNORM;
+    // SAFETY: the caller guarantees the device.
+    let exported = unsafe { export_image(device, (width, height), format, usage) }?;
+    Ok(SharedRgbaImage {
+        image: exported.image,
+        memory: exported.memory,
+        fd: exported.fd,
+        size: exported.size,
+        width,
+        height,
+    })
 }
 
 /// Wrap a [`SharedRgbaImage`] as a `wgpu::Texture` (an `Rgba8Unorm` render
@@ -1243,70 +1061,9 @@ pub unsafe fn import_rgba_into_cuda(
     shared: &SharedRgbaImage,
     context: u64,
 ) -> Result<CudaImageMapping, G2gError> {
-    use cuda_ffi as c;
-    // SAFETY: CUDA Driver API import sequence in `context`; on error every handle
-    // created so far is destroyed before the context is popped.
-    unsafe {
-        crate::cuda_driver_ffi::init_driver()?;
-        check(c::cu_ctx_push_current(context as c::CuContext))?;
-
-        let import_desc = c::CudaExternalMemoryHandleDesc {
-            type_: c::CU_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD,
-            _pad: 0,
-            handle_fd: shared.fd,
-            _handle_rest: [0; 12],
-            size: shared.size,
-            flags: c::CUDA_EXTERNAL_MEMORY_DEDICATED,
-            reserved: [0; 16],
-        };
-        let mut ext_mem: c::CuExternalMemory = core::ptr::null_mut();
-        let mut result = check(c::cu_import_external_memory(&mut ext_mem, &import_desc));
-
-        let mipmap_desc = c::CudaExternalMemoryMipmappedArrayDesc {
-            offset: 0,
-            array_desc: c::CudaArray3dDescriptor {
-                width: shared.width as usize,
-                height: shared.height as usize,
-                depth: 0,
-                format: c::CU_AD_FORMAT_UNSIGNED_INT8,
-                num_channels: 4,
-                flags: 0,
-            },
-            num_levels: 1,
-            reserved: [0; 16],
-        };
-        let mut mipmap: c::CuMipmappedArray = core::ptr::null_mut();
-        let mut array: c::CuArray = core::ptr::null_mut();
-        if result.is_ok() {
-            result = check(c::cu_external_memory_get_mapped_mipmapped_array(
-                &mut mipmap,
-                ext_mem,
-                &mipmap_desc,
-            ));
-        }
-        if result.is_ok() {
-            result = check(c::cu_mipmapped_array_get_level(&mut array, mipmap, 0));
-        }
-        if let Err(e) = result {
-            if !mipmap.is_null() {
-                c::cu_mipmapped_array_destroy(mipmap);
-            }
-            if !ext_mem.is_null() {
-                c::cu_destroy_external_memory(ext_mem);
-            }
-            let mut popped: c::CuContext = core::ptr::null_mut();
-            let _ = c::cu_ctx_pop_current(&mut popped);
-            return Err(e);
-        }
-        let mut popped: c::CuContext = core::ptr::null_mut();
-        let _ = c::cu_ctx_pop_current(&mut popped);
-        Ok(CudaImageMapping {
-            ext_mem: ext_mem as usize,
-            mipmap: mipmap as usize,
-            array: array as usize,
-            context,
-        })
-    }
+    let extent = (shared.width, shared.height);
+    // SAFETY: the image is dedicated to its exported memory, and the caller has not imported it.
+    unsafe { import_into_cuda((shared.fd, shared.size), extent, 4, context) }
 }
 
 /// Bridges a GPU-rendered RGBA `wgpu::Texture` to a CUDA-resident frame `NvEnc`

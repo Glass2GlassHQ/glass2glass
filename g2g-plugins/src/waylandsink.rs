@@ -100,9 +100,10 @@ use g2g_core::metrics::{monotonic_ns, LatencyHistogram, LatencySnapshot};
 use g2g_core::{
     AsyncElement, BusHandle, Caps, CapsConstraint, CapsSet, ClockCandidate, ClockPriority,
     ClockSync, Colorimetry, ConfigureOutcome, Dim, ElementMetadata, G2gError, HardwareError,
-    MatrixCoefficients, OutputSink, PadTemplate, PadTemplates, PipelineClock, PipelinePacket,
-    PixelAspect, PresentationPacer, PropError, PropKind, PropValue, PropertySpec, RawVideoFormat,
-    MAX_LATENESS_PROPERTY, PROCESSING_DEADLINE_PROPERTY, QOS_INTERVAL_PROPERTY, SYNC_PROPERTY,
+    MatrixCoefficients, MonotonicClock, OutputSink, PadTemplate, PadTemplates, PipelineClock,
+    PipelinePacket, PixelAspect, PresentationPacer, PropError, PropKind, PropValue, PropertySpec,
+    RawVideoFormat, MAX_LATENESS_PROPERTY, PROCESSING_DEADLINE_PROPERTY, QOS_INTERVAL_PROPERTY,
+    SYNC_PROPERTY,
 };
 
 enum WorkerCmd {
@@ -465,14 +466,6 @@ impl Drop for WaylandSink {
     }
 }
 
-#[derive(Debug)]
-struct WaylandClock;
-impl PipelineClock for WaylandClock {
-    fn now_ns(&self) -> u64 {
-        monotonic_ns()
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Picture {
     format: RawVideoFormat,
@@ -682,7 +675,7 @@ impl AsyncElement for WaylandSink {
     fn provide_clock(&self) -> Option<ClockCandidate> {
         Some(ClockCandidate::new(
             ClockPriority::Provider,
-            alloc::sync::Arc::new(WaylandClock),
+            alloc::sync::Arc::new(MonotonicClock),
         ))
     }
 
@@ -2423,7 +2416,7 @@ mod tests {
     fn set_clock_sync_enables_pts_pacing() {
         let mut sink = WaylandSink::new();
         assert!(!sink.pacer.is_paced());
-        let sync = ClockSync::new(Arc::new(WaylandClock), 0);
+        let sync = ClockSync::new(Arc::new(MonotonicClock), 0);
         AsyncElement::set_clock_sync(&mut sink, sync);
         assert!(sink.pacer.is_paced(), "clock sync stored, PTS pacing on");
     }

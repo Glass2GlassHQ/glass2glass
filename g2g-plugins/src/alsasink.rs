@@ -49,8 +49,8 @@ use g2g_core::{
 
 use crate::alsapcm::{alsa_params, device_permutation, permute, PcmConfig, FORMATS};
 use crate::audiooutput::{
-    DeviceCmd, DeviceStep, OutputDevice, PausableDevice, PcmGeometry, PlayEnd, PlayoutGate,
-    PlayoutLink,
+    DeviceCmd, DevicePlayback, DeviceStep, OutputDevice, PausableDevice, PcmGeometry, PlayEnd,
+    PlayoutGate,
 };
 use crate::audioworker::CommandReceiver;
 use g2g_core::pcm_caps_any_rate_and_channels;
@@ -71,28 +71,9 @@ const DEFAULT_DEVICE: &str = "default";
 /// let sink = AlsaSink::with_device("hw:0,0");
 /// assert_eq!(sink.frames_rendered(), 0);
 /// ```
+#[derive(Debug)]
 pub struct AlsaSink {
-    output: OutputDevice,
-    /// Bounded, non-blocking link to the device thread. The executor is
-    /// cooperative, so neither the hand-off nor the end-of-stream drain may
-    /// block it (see [`crate::audioworker`]).
-    link: PlayoutLink,
-    caps: Option<Caps>,
-    frames_rendered: Arc<AtomicU64>,
-    playout: crate::audioskew::PlayoutClock,
-}
-
-impl core::fmt::Debug for AlsaSink {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("AlsaSink")
-            .field("output", &self.output)
-            .field("caps", &self.caps)
-            .field(
-                "frames_rendered",
-                &self.frames_rendered.load(Ordering::Relaxed),
-            )
-            .finish()
-    }
+    playback: DevicePlayback,
 }
 
 impl Default for AlsaSink {
@@ -110,30 +91,29 @@ impl AlsaSink {
     /// Render to a named ALSA PCM device (e.g. `hw:0,0`, `plughw:1`).
     pub fn with_device(device: impl Into<String>) -> Self {
         Self {
-            output: OutputDevice::new("device", device),
-            link: PlayoutLink::new(G2gError::Hardware(HardwareError::Alsa(-1))),
-            caps: None,
-            frames_rendered: Arc::new(AtomicU64::new(0)),
-            playout: crate::audioskew::PlayoutClock::default(),
+            playback: DevicePlayback::new(
+                OutputDevice::new("device", device),
+                G2gError::Hardware(HardwareError::Alsa(-1)),
+            ),
         }
     }
 
     /// Count of sample frames written to the device. Useful in tests.
     pub fn frames_rendered(&self) -> u64 {
-        self.frames_rendered.load(Ordering::Relaxed)
+        self.playback.rendered.load(Ordering::Relaxed)
     }
 
     /// The DAC-disciplined clock this sink offers to election. Exposed for
     /// tests / introspection; its `now_ns()` tracks real playout once the
     /// worker has observed the device.
     pub fn clock(&self) -> Arc<DriftClock> {
-        self.playout.clock()
+        self.playback.playout.clock()
     }
 }
 
 impl AsyncElement for AlsaSink {
     fn latency(&self) -> g2g_core::LatencyReport {
-        self.link.latency()
+        self.playback.link.latency()
     }
 
     type ProcessFuture<'a>
@@ -161,40 +141,21 @@ impl AsyncElement for AlsaSink {
         let cfg = alsa_params(absolute_caps)?;
         crate::alsa_ffi::require_library()?;
 
-        if self.link.is_running() && self.caps.as_ref() == Some(absolute_caps) {
+        if self.playback.is_playing(absolute_caps) {
             return Ok(ConfigureOutcome::Accepted);
         }
 
-        let rendered = Arc::clone(&self.frames_rendered);
+        let rendered = Arc::clone(&self.playback.rendered);
         // disciplined even when not offered, skew slaving reads it
-        let clock = self.playout.clock();
-        self.playout.configure(absolute_caps)?;
-        let frame_bytes = cfg
-            .format
-            .bytes_per_sample()
-            .ok_or(G2gError::CapsMismatch)? as u64
-            * u64::from(cfg.channels);
-        let fallback = self.output.fallback(
-            frame_bytes * u64::from(cfg.rate),
-            Arc::clone(&self.frames_rendered),
-            frame_bytes,
-            |frame| {
-                crate::dmabufmap::frame_bytes(frame, ELEMENT_NAME)
-                    .ok()
-                    .map(|bytes| bytes.as_slice().len())
-            },
-        );
-
+        let clock = self.playback.playout.clock();
         let mut clock_offset = DeviceClockOffset::default();
-        self.link.open(
+        self.playback.open(
             "g2g-alsasink",
             absolute_caps,
-            &mut self.output,
-            fallback,
+            PcmGeometry::of(absolute_caps)?.bytes_per_frame,
             move |device| open_pcm(device, cfg).map_err(alsa_err),
             move |pcm, rx, gate| play(pcm, cfg, rx, gate, &rendered, &clock, &mut clock_offset),
         )?;
-        self.caps = Some(absolute_caps.clone());
         Ok(ConfigureOutcome::Accepted)
     }
 
@@ -202,23 +163,22 @@ impl AsyncElement for AlsaSink {
     /// [`AudioProvider`](g2g_core::ClockPriority::AudioProvider) so audio becomes the
     /// pipeline master (video slaves to it), unless `provide-clock` is off.
     fn provide_clock(&self) -> Option<ClockCandidate> {
-        self.playout.candidate()
+        self.playback.playout.candidate()
     }
 
     fn set_clock_sync(&mut self, sync: ClockSync) {
-        self.link.set_clock_sync(sync.clone());
-        self.playout.set_clock_sync(sync);
+        self.playback.set_clock_sync(sync);
     }
 
     fn adopt_position(
         &mut self,
         position: g2g_core::progress::SinkPosition,
     ) -> Option<g2g_core::progress::SinkPosition> {
-        self.link.adopt_position(position)
+        self.playback.link.adopt_position(position)
     }
 
     fn set_bus(&mut self, bus: g2g_core::bus::BusHandle) {
-        self.output.set_bus(bus);
+        self.playback.output.set_bus(bus);
     }
 
     fn metadata(&self) -> ElementMetadata {
@@ -248,25 +208,13 @@ impl AsyncElement for AlsaSink {
     }
 
     fn set_property(&mut self, name: &str, value: PropValue) -> Result<(), PropError> {
-        if let Some(result) = self.playout.set_property(name, &value) {
-            return result;
-        }
-        if let Some(result) = self.link.set_property(name, &value) {
-            return result;
-        }
-        self.output
-            .set_property(name, &value, self.link.is_running())
+        self.playback
+            .set_property(name, &value)
             .unwrap_or(Err(PropError::Unknown))
     }
 
     fn get_property(&self, name: &str) -> Option<PropValue> {
-        if let Some(value) = self.link.get_property(name) {
-            return Some(value);
-        }
-        if let Some(value) = self.playout.get_property(name) {
-            return Some(value);
-        }
-        self.output.get_property(name)
+        self.playback.get_property(name)
     }
 
     fn process<'a>(
@@ -275,27 +223,11 @@ impl AsyncElement for AlsaSink {
         _out: &'a mut dyn OutputSink,
     ) -> Self::ProcessFuture<'a> {
         Box::pin(async move {
-            match packet {
-                PipelinePacket::DataFrame(frame) => {
-                    crate::dmabufmap::require_readable_domain(&frame, ELEMENT_NAME)?;
-                    let frame = self.playout.correct_frame(frame, ELEMENT_NAME)?;
-                    self.link.send(frame, &mut self.output).await
-                }
-                // A mid-stream format change can't be honoured on an open
-                // device; only a caps identical to the configured one passes.
-                PipelinePacket::CapsChanged(c) => {
-                    alsa_params(&c)?;
-                    Ok(())
-                }
-                PipelinePacket::Flush => self.link.flush().await,
-                PipelinePacket::Segment(segment) => {
-                    self.link.set_segment(segment);
-                    Ok(())
-                }
-                PipelinePacket::Eos => self.link.finish().await,
-                // future PipelinePacket variants: no-op (terminal sink).
-                _ => Ok(()),
+            // open devices keep their format
+            if let PipelinePacket::CapsChanged(caps) = &packet {
+                alsa_params(caps)?;
             }
+            self.playback.process(packet, ELEMENT_NAME).await
         })
     }
 }
@@ -572,7 +504,7 @@ mod tests {
     #[test]
     fn with_device_sets_name() {
         let sink = AlsaSink::with_device("hw:0,0");
-        assert_eq!(sink.output.name(), "hw:0,0");
+        assert_eq!(sink.playback.output.name(), "hw:0,0");
     }
 
     #[test]

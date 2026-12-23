@@ -55,7 +55,8 @@ use g2g_core::{
 
 use crate::audio::{linear_pcm_caps, pcm_params};
 use crate::audiooutput::{
-    DeviceCmd, DeviceStep, OutputDevice, PausableDevice, PlayEnd, PlayoutGate, PlayoutLink,
+    DeviceCmd, DevicePlayback, DeviceStep, OutputDevice, PausableDevice, PcmGeometry, PlayEnd,
+    PlayoutGate,
 };
 use crate::audioworker::CommandReceiver;
 use crate::wasapipcm::{audio_err, open_endpoint};
@@ -87,28 +88,10 @@ fn worker_gone() -> G2gError {
 /// let sink = WasapiSink::new().with_device("{0.0.0.00000000}.{endpoint-id}");
 /// assert_eq!(sink.frames_rendered(), 0);
 /// ```
+#[derive(Debug)]
 pub struct WasapiSink {
     /// Endpoint id to render on; empty opens the default endpoint.
-    output: OutputDevice,
-    /// Bounded, non-blocking link to the render thread (see
-    /// [`crate::audioworker`]).
-    link: PlayoutLink,
-    caps: Option<Caps>,
-    frames_rendered: Arc<AtomicU64>,
-    playout: crate::audioskew::PlayoutClock,
-}
-
-impl core::fmt::Debug for WasapiSink {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("WasapiSink")
-            .field("output", &self.output)
-            .field("caps", &self.caps)
-            .field(
-                "frames_rendered",
-                &self.frames_rendered.load(Ordering::Relaxed),
-            )
-            .finish()
-    }
+    playback: DevicePlayback,
 }
 
 impl Default for WasapiSink {
@@ -120,28 +103,24 @@ impl Default for WasapiSink {
 impl WasapiSink {
     pub fn new() -> Self {
         Self {
-            output: OutputDevice::new("device", ""),
-            link: PlayoutLink::new(worker_gone()),
-            caps: None,
-            frames_rendered: Arc::new(AtomicU64::new(0)),
-            playout: crate::audioskew::PlayoutClock::default(),
+            playback: DevicePlayback::new(OutputDevice::new("device", ""), worker_gone()),
         }
     }
 
     /// Render on the endpoint with this id (what the device monitor reports as
     /// the persistent id) instead of the default one.
     pub fn with_device(mut self, id: impl Into<String>) -> Self {
-        self.output = OutputDevice::new("device", id);
+        self.playback.output = OutputDevice::new("device", id);
         self
     }
 
     /// Count of sample frames written to the endpoint. Useful in tests.
     pub fn frames_rendered(&self) -> u64 {
-        self.frames_rendered.load(Ordering::Relaxed)
+        self.playback.rendered.load(Ordering::Relaxed)
     }
 
     pub fn clock(&self) -> Arc<DriftClock> {
-        self.playout.clock()
+        self.playback.playout.clock()
     }
 }
 
@@ -161,7 +140,7 @@ fn wave_format(tag: u16, bits: u16, channels: u16, rate: u32) -> WAVEFORMATEX {
 
 impl AsyncElement for WasapiSink {
     fn latency(&self) -> g2g_core::LatencyReport {
-        self.link.latency()
+        self.playback.link.latency()
     }
 
     type ProcessFuture<'a>
@@ -187,31 +166,21 @@ impl AsyncElement for WasapiSink {
     fn configure_pipeline(&mut self, absolute_caps: &Caps) -> Result<ConfigureOutcome, G2gError> {
         let (tag, bits, channels, rate) = pcm_params(absolute_caps)?;
 
-        if self.link.is_running() && self.caps.as_ref() == Some(absolute_caps) {
+        if self.playback.is_playing(absolute_caps) {
             return Ok(ConfigureOutcome::Accepted);
         }
 
-        let rendered = Arc::clone(&self.frames_rendered);
+        let rendered = Arc::clone(&self.playback.rendered);
         let format = wave_format(tag, bits, channels, rate);
-        let clock = self.playout.clock();
-        self.playout.configure(absolute_caps)?;
-        let fallback = self.output.fallback(
-            u64::from(format.nAvgBytesPerSec),
-            Arc::clone(&self.frames_rendered),
-            u64::from(format.nBlockAlign),
-            |frame| frame.domain.as_system_slice().map(<[u8]>::len),
-        );
-
+        let clock = self.playback.playout.clock();
         let mut clock_offset = DeviceClockOffset::default();
-        self.link.open(
+        self.playback.open(
             "g2g-wasapisink",
             absolute_caps,
-            &mut self.output,
-            fallback,
+            PcmGeometry::of(absolute_caps)?.bytes_per_frame,
             move |device| open(device, &format),
             move |render, rx, gate| play(render, rx, gate, &rendered, &clock, &mut clock_offset),
         )?;
-        self.caps = Some(absolute_caps.clone());
         Ok(ConfigureOutcome::Accepted)
     }
 
@@ -225,23 +194,22 @@ impl AsyncElement for WasapiSink {
     }
 
     fn set_bus(&mut self, bus: g2g_core::bus::BusHandle) {
-        self.output.set_bus(bus);
+        self.playback.output.set_bus(bus);
     }
 
     fn provide_clock(&self) -> Option<ClockCandidate> {
-        self.playout.candidate()
+        self.playback.playout.candidate()
     }
 
     fn set_clock_sync(&mut self, sync: ClockSync) {
-        self.link.set_clock_sync(sync.clone());
-        self.playout.set_clock_sync(sync);
+        self.playback.set_clock_sync(sync);
     }
 
     fn adopt_position(
         &mut self,
         position: g2g_core::progress::SinkPosition,
     ) -> Option<g2g_core::progress::SinkPosition> {
-        self.link.adopt_position(position)
+        self.playback.link.adopt_position(position)
     }
 
     fn properties(&self) -> &'static [PropertySpec] {
@@ -249,24 +217,13 @@ impl AsyncElement for WasapiSink {
     }
 
     fn set_property(&mut self, name: &str, value: PropValue) -> Result<(), PropError> {
-        if let Some(result) = self.playout.set_property(name, &value) {
-            return result;
-        }
-        if let Some(result) = self.link.set_property(name, &value) {
-            return result;
-        }
-        self.output
-            .set_property(name, &value, self.link.is_running())
+        self.playback
+            .set_property(name, &value)
             .unwrap_or(Err(PropError::Unknown))
     }
 
     fn get_property(&self, name: &str) -> Option<PropValue> {
-        if let Some(value) = self.link.get_property(name) {
-            return Some(value);
-        }
-        self.playout
-            .get_property(name)
-            .or_else(|| self.output.get_property(name))
+        self.playback.get_property(name)
     }
 
     fn process<'a>(
@@ -275,27 +232,11 @@ impl AsyncElement for WasapiSink {
         _out: &'a mut dyn OutputSink,
     ) -> Self::ProcessFuture<'a> {
         Box::pin(async move {
-            match packet {
-                PipelinePacket::DataFrame(frame) => {
-                    frame.domain.require_system_slice(ELEMENT_NAME)?;
-                    let frame = self.playout.correct_frame(frame, ELEMENT_NAME)?;
-                    self.link.send(frame, &mut self.output).await
-                }
-                // A mid-stream format change can't be honoured on an open
-                // endpoint; only a caps identical to the configured one passes.
-                PipelinePacket::CapsChanged(c) => {
-                    pcm_params(&c)?;
-                    Ok(())
-                }
-                PipelinePacket::Flush => self.link.flush().await,
-                PipelinePacket::Segment(segment) => {
-                    self.link.set_segment(segment);
-                    Ok(())
-                }
-                PipelinePacket::Eos => self.link.finish().await,
-                // future PipelinePacket variants: no-op (terminal sink).
-                _ => Ok(()),
+            // open devices keep their format
+            if let PipelinePacket::CapsChanged(caps) = &packet {
+                pcm_params(caps)?;
             }
+            self.playback.process(packet, ELEMENT_NAME).await
         })
     }
 }

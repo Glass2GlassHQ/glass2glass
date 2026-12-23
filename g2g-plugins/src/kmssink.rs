@@ -16,7 +16,7 @@ use drm::control::atomic::AtomicModeReq;
 use drm::control::dumbbuffer::DumbBuffer;
 use drm::control::{
     connector, crtc, framebuffer, plane, property, AtomicCommitFlags, Device as ControlDevice,
-    Event, FbCmd2Flags, Mode, ResourceHandle,
+    FbCmd2Flags, Mode, ResourceHandle,
 };
 use drm::{ClientCapability, Device as _};
 
@@ -30,9 +30,9 @@ use g2g_core::meta::{Orientation, OrientationSet, PlaneLayout};
 use g2g_core::metrics::{monotonic_ns, LatencyHistogram, LatencySnapshot};
 use g2g_core::{
     AsyncElement, BusHandle, Caps, CapsConstraint, CapsSet, ClockCandidate, ClockPriority,
-    ClockSync, ConfigureOutcome, ElementMetadata, G2gError, HardwareError, OutputSink, PadTemplate,
-    PadTemplates, PipelineClock, PipelinePacket, PixelAspect, PresentationPacer, PropError,
-    PropKind, PropValue, PropertySpec, RawVideoFormat, MAX_LATENESS_PROPERTY,
+    ClockSync, ConfigureOutcome, ElementMetadata, G2gError, HardwareError, MonotonicClock,
+    OutputSink, PadTemplate, PadTemplates, PipelinePacket, PixelAspect, PresentationPacer,
+    PropError, PropKind, PropValue, PropertySpec, RawVideoFormat, MAX_LATENESS_PROPERTY,
     PROCESSING_DEADLINE_PROPERTY, QOS_INTERVAL_PROPERTY, SYNC_PROPERTY,
 };
 
@@ -939,32 +939,10 @@ impl Scanout {
     }
 
     fn wait_for_flip(&mut self) -> Result<(), G2gError> {
-        let mut empty_reads = 0u32;
-        loop {
-            let events = self.card.receive_events().map_err(hardware)?;
-            let mut saw_flip = false;
-            let mut saw_any = false;
-            for ev in events {
-                saw_any = true;
-                if matches!(ev, Event::PageFlip(_)) {
-                    saw_flip = true;
-                }
-            }
-            if saw_flip {
-                self.flip_pending = false;
-                self.displayed_dmabuf = self.queued_dmabuf.take();
-                return Ok(());
-            }
-            // blocking drm fds return empty reads only after the device is gone
-            if saw_any {
-                empty_reads = 0;
-            } else {
-                empty_reads += 1;
-                if empty_reads >= 8 {
-                    return Err(G2gError::Hardware(HardwareError::Other));
-                }
-            }
-        }
+        self.card.wait_for_flip()?;
+        self.flip_pending = false;
+        self.displayed_dmabuf = self.queued_dmabuf.take();
+        Ok(())
     }
 }
 
@@ -1049,14 +1027,6 @@ impl KmsSink {
     }
 }
 
-#[derive(Debug)]
-struct KmsClock;
-impl PipelineClock for KmsClock {
-    fn now_ns(&self) -> u64 {
-        monotonic_ns()
-    }
-}
-
 const NATIVE_FORMATS: &[RawVideoFormat] = &[RawVideoFormat::Nv12];
 
 fn accepted_caps() -> CapsSet {
@@ -1098,7 +1068,7 @@ impl AsyncElement for KmsSink {
     fn provide_clock(&self) -> Option<ClockCandidate> {
         Some(ClockCandidate::new(
             ClockPriority::Provider,
-            alloc::sync::Arc::new(KmsClock),
+            alloc::sync::Arc::new(MonotonicClock),
         ))
     }
 
@@ -1461,7 +1431,7 @@ mod tests {
 
     #[derive(Debug)]
     struct ManualClock(alloc::sync::Arc<core::sync::atomic::AtomicU64>);
-    impl PipelineClock for ManualClock {
+    impl g2g_core::PipelineClock for ManualClock {
         fn now_ns(&self) -> u64 {
             self.0.load(core::sync::atomic::Ordering::Relaxed)
         }
