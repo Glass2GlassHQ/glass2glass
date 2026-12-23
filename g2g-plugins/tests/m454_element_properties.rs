@@ -5339,6 +5339,21 @@ fn mp4mux_encryption_properties() {
 }
 
 #[test]
+fn rganalysis_properties() {
+    let mut e = g2g_plugins::rganalysis::RgAnalysis::new();
+    for (name, value) in [
+        ("num-tracks", PropValue::Int(12)),
+        ("reference-level", PropValue::Double(83.0)),
+    ] {
+        let default = declared_default(e.properties(), name);
+        assert_eq!(e.get_property(name), Some(default), "{name}");
+        e.set_property(name, value.clone()).unwrap();
+        assert_eq!(e.get_property(name), Some(value), "{name}");
+    }
+    assert!(e.set_property("num-tracks", PropValue::Int(-1)).is_err());
+}
+
+#[test]
 fn rgvolume_and_rglimiter_properties() {
     use g2g_plugins::{rglimiter::RgLimiter, rgvolume::RgVolume};
     let mut e = RgVolume::new();

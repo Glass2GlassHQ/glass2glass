@@ -74,13 +74,13 @@ impl History {
 
 /// Direct-form-I state of one channel: the last inputs and the last outputs.
 #[derive(Debug, Default, Clone)]
-struct ChannelHistory {
+pub(crate) struct ChannelHistory {
     x: History,
     y: History,
 }
 
 impl ChannelHistory {
-    fn new(numerator_taps: usize, denominator_taps: usize) -> Self {
+    pub(crate) fn new(numerator_taps: usize, denominator_taps: usize) -> Self {
         Self {
             x: History::new(numerator_taps.saturating_sub(1)),
             y: History::new(denominator_taps.saturating_sub(1)),
@@ -92,7 +92,7 @@ impl ChannelHistory {
         self.y.reset();
     }
 
-    fn step(&mut self, b: &[f64], a: &[f64], x0: f64) -> f64 {
+    pub(crate) fn step(&mut self, b: &[f64], a: &[f64], x0: f64) -> f64 {
         let mut value = b[0] * x0;
         for (coefficient, past) in b[1..].iter().zip(self.x.newest_first()) {
             value += coefficient * past;

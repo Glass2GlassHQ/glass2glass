@@ -2011,6 +2011,31 @@ places each input at its own speaker and leaves the rest silent. Counts past the
 layout table, above 8, fall back to the layout-agnostic round-robin fold so no
 channel is silently dropped.
 
+## ReplayGain analysis
+
+`rganalysis` measures as the ReplayGain 1.0 specification does: two filters, the
+mean power of 50 ms windows with the channels averaged, and the level 95% of the
+way up the sorted windows. The levels are counted in 0.01 dB steps, so memory
+does not grow with the track. The gain is measured from the original proposal's
+`ref_pink.wav`, whose level the proposal defines as 83 dB.
+
+The coefficients in `loudnessfilter.rs` are computed from the proposal's 80 dB
+equal loudness curve. The curve is inverted around 70 dB, interpolated linearly
+in amplitude on 513 points from 0 Hz to half the sample rate with each curve
+point rounded down to a grid index, and fitted with a 10th order IIR filter by
+the modified Yule-Walker method (Friedlander and Porat, 1984). A 2nd order
+Butterworth high pass at 150 Hz follows. At 48 and 44.1 kHz this gives the
+specification's coefficient tables to 1e-10. The curve ends at 140 dB at half the
+sample rate, 115 dB for 32 kHz.
+
+The specification says that filters for other rates must keep the same response,
+so from 24 kHz down the fit is to the response of the 44.1 kHz filter, which it
+follows within 0.15 dB. The gains there differ from GStreamer's, by up to 0.25 dB on
+speech and noise, 0.8 dB on music and 1.8 dB on single tones.
+
+An end of stream ends a track. The element keeps the album's levels from one run
+of a pipeline to the next, and `num-tracks` ends of stream finish the album.
+
 ## MPEG-H 3D Audio
 
 MPEG-H has two caps formats, `AudioFormat::MpeghMhas`

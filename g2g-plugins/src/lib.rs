@@ -330,6 +330,7 @@ pub mod interleave;
 pub mod level;
 // the live deadline shared by the muxers that merge their inputs by time
 mod livemux;
+mod loudnessfilter;
 // the per-input queues of the muxers that write one frame per output period
 pub mod mux;
 mod windowedmux;
@@ -379,6 +380,7 @@ mod rechunk;
 // depend on where their input is cut.
 pub mod removesilence;
 mod replaygain;
+pub mod rganalysis;
 pub mod rglimiter;
 pub mod rgvolume;
 pub mod rndbuffersize;

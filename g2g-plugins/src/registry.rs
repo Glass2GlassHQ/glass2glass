@@ -1552,6 +1552,10 @@ pub fn default_registry() -> Registry {
         "ebur128",
         || Box::new(crate::ebur128::Ebur128::new()),
     ));
+    reg.register_launch(LaunchFactory::of::<crate::rganalysis::RgAnalysis>(
+        "rganalysis",
+        || Box::new(crate::rganalysis::RgAnalysis::new()),
+    ));
     reg.register_launch(LaunchFactory::of::<crate::rgvolume::RgVolume>(
         "rgvolume",
         || Box::new(crate::rgvolume::RgVolume::new()),

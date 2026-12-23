@@ -449,6 +449,7 @@ libraries installed.
 ## Properties / introspection / DSL
 
 - A GUI / tooling introspection surface beyond the text dump.
+- **`g2g-launch -t`:** print the tags elements post on the bus.
 
 ## GStreamer element coverage
 
@@ -458,7 +459,7 @@ unless it says otherwise.
 
 - **Audio encoders:** `vorbisenc`, `fdkaacenc` on Linux, `webpenc`, `lc3enc`.
 - **Audio decoders:** `lc3dec`.
-- **Audio filters:** `audiointerleave`, `audiolatency`, `rganalysis`.
+- **Audio filters:** `audiointerleave`, `audiolatency`.
 - **Internet radio:** `httpsrc` on a SHOUTcast 1 server, whose response opens on
   `ICY 200 OK` where `reqwest` takes only `HTTP/1.x`, and the caps of an `httpsrc`
   from the response's `Content-Type`.
@@ -467,7 +468,9 @@ unless it says otherwise.
 - **WavPack:** DSD audio in `wavpackparse`, and `.wvc` correction files.
 - **ReplayGain:** `rgvolume` takes the gain from the tags a demuxer or parser
   read, with no `tags` property set by hand. Tags reach the application on the
-  bus and no element downstream.
+  bus and no element downstream. `rganalysis forced=false`, which skips a track
+  that already has gain tags, and an album gain for the items of a
+  `uriplaylistbin`, which reach `rganalysis` as one track.
 - **Video parsers:** `jifmux`, `h264timestamper` / `h265timestamper`.
 - **Video codecs:** `openh264enc` / `openh264dec`, `svtav1enc`,
   `openexrdec`, `rsvgdec`,
