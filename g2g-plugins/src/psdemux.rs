@@ -2489,11 +2489,14 @@ impl PsDemuxN {
                     .note_track_unit(u64::from(u.stream_id), presented_ns);
                 self.last_presented_ns = presented_ns;
             }
-            let keyframe = unit_is_keyframe(self.ports[port], &u.data);
+            // a parser times the frames after a stamped one, and a seek that starts at any other has nothing to count from
+            let is_video = matches!(self.ports[port], PsStream::Mpeg2 | PsStream::H264);
+            let resync_point =
+                unit_is_keyframe(self.ports[port], &u.data) && (is_video || u.pts_90khz.is_some());
             let decode_ns = ns_from_90khz(u.dts_90khz).unwrap_or(self.last_presented_ns);
             let admitted =
                 self.seek
-                    .admit_reordered(port, self.last_presented_ns, decode_ns, keyframe, u);
+                    .admit_reordered(port, self.last_presented_ns, decode_ns, resync_point, u);
             if let Some(seek_segment) = admitted.segment {
                 self.segment.restart_at(seek_segment);
             }
