@@ -2824,6 +2824,22 @@ field without a partner is dropped. A new segment starts the pattern again. An o
 carries the captions of each input frame whose first field it has, so the two frames of
 a `1:1` output leave with both sets. Interlaced input fails negotiation.
 
+## ivtc and combdetect
+
+`ivtc` rebuilds film frames from the fields of a telecined video. It holds four
+fields, and matches the second one with the field before or after it by the number
+of combed pixels the pair gives when woven, under 100 for a match, as gst's does.
+A pair from one input frame leaves in that frame's own buffer. A field that
+matches neither neighbour has its other rows averaged from the rows above and
+below, where gst's follows edges in the luma. The output is 24 fps, or 24000/1001
+for a 30000/1001 input. Its timestamps count from the first input frame, and
+restart when the input jumps by more than a frame. At the end of the stream the
+held fields give one more frame, which gst's drops. The field order comes from
+the caps, top first when they declare none.
+
+`combdetect` paints moving stripes over the areas `ivtc` would count as combed.
+Its output is equal to gst's byte for byte. Both take I420, Y42B, Y444 and NV12.
+
 ## SMPTE wipes
 
 `smpte` wipes from `sink1` to `sink2` over `duration`, frame by frame in I420, and

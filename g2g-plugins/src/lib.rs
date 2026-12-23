@@ -563,10 +563,12 @@ pub mod gdp;
 // `colorspace`: converts the colorimetry (matrix / range / transfer /
 // primaries) of raw video, keeping the pixel format.
 pub mod colorspace;
+pub mod combdetect;
 pub mod deinterlace;
 pub mod gamma;
 pub mod gaussianblur;
 pub mod interlace;
+pub mod ivtc;
 mod messagemeta;
 #[cfg(feature = "metadata")]
 pub mod overlaycomposition;

@@ -29,9 +29,9 @@ use crate::pixel::frame_byte_size;
 /// frames. Every [`PixelFilter`] owns one.
 #[derive(Debug, Default)]
 pub(crate) struct FilterState {
-    /// Format, dims, and framerate of the configured input stream.
-    input: Option<(RawVideoFormat, u32, u32, Rate)>,
-    configured: bool,
+    /// Format and dims of the configured input stream.
+    input: Option<(RawVideoFormat, u32, u32)>,
+    input_caps: Option<Caps>,
     last_caps: Option<Caps>,
     emitted: u64,
 }
@@ -56,12 +56,26 @@ pub(crate) trait PixelFilter {
         (w, h)
     }
 
+    fn output_caps(&self, input: &Caps) -> Caps {
+        let mut output = input.clone();
+        if let Caps::RawVideo {
+            format,
+            width: Dim::Fixed(width),
+            height: Dim::Fixed(height),
+            ..
+        } = &mut output
+        {
+            (*width, *height) = self.output_dims(*format, *width, *height);
+        }
+        output
+    }
+
     /// Transform one whole frame in place. `pixels` is exactly
     /// [`frame_byte_size`]`(format, w, h)` bytes, the frame's own buffer.
     fn apply(&mut self, format: RawVideoFormat, w: u32, h: u32, pixels: &mut [u8]);
 
-    /// A geometry-changing filter's whole output frame at
-    /// [`output_dims`](Self::output_dims), or `None` to run [`apply`](Self::apply)
+    /// A geometry- or format-changing filter's whole output frame at
+    /// [`output_caps`](Self::output_caps), or `None` to run [`apply`](Self::apply)
     /// in place instead.
     fn apply_resized(
         &mut self,
@@ -90,12 +104,11 @@ pub(crate) trait PixelFilter {
 /// The input caps a filter accepts: one of its formats at fixed non-zero dims.
 pub(crate) fn accept_input<F: PixelFilter>(
     caps: &Caps,
-) -> Result<(RawVideoFormat, u32, u32, Rate), G2gError> {
+) -> Result<(RawVideoFormat, u32, u32), G2gError> {
     let Caps::RawVideo {
         format,
         width: Dim::Fixed(w),
         height: Dim::Fixed(h),
-        framerate,
         ..
     } = caps
     else {
@@ -104,7 +117,7 @@ pub(crate) fn accept_input<F: PixelFilter>(
     if !F::FORMATS.contains(format) || *w == 0 || *h == 0 {
         return Err(G2gError::CapsMismatch);
     }
-    Ok((*format, *w, *h, framerate.clone()))
+    Ok((*format, *w, *h))
 }
 
 /// Narrow upstream's offer to the first of the filter's formats it can hold,
@@ -126,7 +139,7 @@ pub(crate) fn configure<F: PixelFilter>(
     let input = accept_input::<F>(absolute_caps)?;
     let state = filter.state_mut();
     state.input = Some(input);
-    state.configured = true;
+    state.input_caps = Some(absolute_caps.clone());
     Ok(ConfigureOutcome::Accepted)
 }
 
@@ -217,30 +230,20 @@ pub(crate) fn drive<'a, F: PixelFilter>(
     out: &'a mut dyn OutputSink,
 ) -> Pin<Box<dyn Future<Output = Result<(), G2gError>> + 'a>> {
     Box::pin(async move {
-        if !filter.state().configured {
+        let (Some((format, in_w, in_h)), Some(input_caps)) =
+            (filter.state().input, filter.state().input_caps.as_ref())
+        else {
             return Err(G2gError::NotConfigured);
-        }
+        };
         match packet {
             PipelinePacket::DataFrame(mut frame) => {
-                let Some((format, in_w, in_h, rate)) = filter.state().input.clone() else {
-                    return Err(G2gError::NotConfigured);
-                };
+                let new_caps = filter.output_caps(input_caps);
                 if let MemoryDomain::DmaBuf(dmabuf) = &frame.domain {
                     filter.apply_dmabuf(format, in_w, in_h, dmabuf)?;
                 } else {
                     apply_system(filter, &mut frame, format, in_w, in_h)?;
                 }
 
-                let (out_w, out_h) = filter.output_dims(format, in_w, in_h);
-                let new_caps = Caps::RawVideo {
-                    format,
-                    width: Dim::Fixed(out_w),
-                    height: Dim::Fixed(out_h),
-                    framerate: rate,
-                    interlace: Interlace::Any,
-                    colorimetry: g2g_core::Colorimetry::UNKNOWN,
-                    pixel_aspect: g2g_core::PixelAspect::Any,
-                };
                 if filter.state().last_caps.as_ref() != Some(&new_caps) {
                     push_control(out, || PipelinePacket::CapsChanged(new_caps.clone())).await?;
                     filter.state_mut().last_caps = Some(new_caps);

@@ -13,15 +13,15 @@ use g2g_core::memory::{DomainSet, MemoryDomainKind};
 use g2g_core::meta::FrameMetaSet;
 use g2g_core::time::NANOS_PER_SECOND;
 use g2g_core::{
-    AsyncElement, Caps, CapsConstraint, CapsSet, ConfigureOutcome, Dim, ElementMetadata, G2gError,
+    AsyncElement, Caps, CapsConstraint, CapsSet, ConfigureOutcome, ElementMetadata, G2gError,
     Interlace, MemoryDomain, OutputSink, PadTemplate, PadTemplates, PipelinePacket, PropError,
-    PropKind, PropValue, PropertySpec, Rate, RawVideoFormat, Segment,
+    PropKind, PropValue, PropertySpec, Rate, Segment,
 };
 
 use crate::access_unit::lowers_start;
 use crate::deinterlace::FORMATS;
 use crate::messagemeta::{append_messages, next_output_meta};
-use crate::pixel::{frame_byte_size, tight_plane};
+use crate::pixel::{frame_byte_size, tight_plane, RawVideoGeometry};
 use crate::videofx::{any_geometry, pad_templates_for};
 
 const FIELDS_PER_FRAME: u64 = 2;
@@ -88,11 +88,30 @@ impl FieldPattern {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-struct InputGeometry {
-    format: RawVideoFormat,
-    width: u32,
-    height: u32,
+// copies every second row of `source` from `first_row` on into `target`
+pub(crate) fn weave_field(
+    target: &mut MemoryDomain,
+    source: &MemoryDomain,
+    geometry: RawVideoGeometry,
+    first_row: usize,
+) -> Result<(), G2gError> {
+    let source = source
+        .as_system_slice()
+        .ok_or(G2gError::UnsupportedDomain)?;
+    let MemoryDomain::System(target) = target else {
+        return Err(G2gError::UnsupportedDomain);
+    };
+    let target = target.as_mut_slice();
+    let (width, height) = (geometry.width as usize, geometry.height as usize);
+    let planes = (0..).map_while(|plane| tight_plane(geometry.format, plane, width, height));
+    for (offset, row_bytes, rows) in planes {
+        for row in (first_row..rows).step_by(2) {
+            let start = offset + row * row_bytes;
+            let bytes = start..start + row_bytes;
+            target[bytes.clone()].copy_from_slice(&source[bytes]);
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug)]
@@ -116,7 +135,7 @@ pub struct Interlacer {
     pattern: FieldPattern,
     pattern_offset: usize,
     top_field_first: bool,
-    input: Option<InputGeometry>,
+    input: Option<RawVideoGeometry>,
     input_rate_q16: Option<u32>,
     output_caps: Option<Caps>,
     last_caps: Option<Caps>,
@@ -184,30 +203,6 @@ impl Interlacer {
             u128::from(fields) * u128::from(period) * u128::from(self.pattern.input_frames())
                 / (u128::from(divisor) * u128::from(self.pattern.output_fields()));
         u64::try_from(scaled).unwrap_or(u64::MAX)
-    }
-
-    fn weave_second_field(
-        &self,
-        first: &mut MemoryDomain,
-        second: &MemoryDomain,
-        geometry: InputGeometry,
-    ) -> Result<(), G2gError> {
-        let second = second.require_system_slice(g2g_core::log::short_type_name::<Self>())?;
-        let MemoryDomain::System(first) = first else {
-            return Err(G2gError::UnsupportedDomain);
-        };
-        let first = first.as_mut_slice();
-        let first_row = usize::from(self.top_field_first);
-        let (width, height) = (geometry.width as usize, geometry.height as usize);
-        let planes = (0..).map_while(|plane| tight_plane(geometry.format, plane, width, height));
-        for (offset, row_bytes, rows) in planes {
-            for row in (first_row..rows).step_by(2) {
-                let start = offset + row * row_bytes;
-                let bytes = start..start + row_bytes;
-                first[bytes.clone()].copy_from_slice(&second[bytes]);
-            }
-        }
-        Ok(())
     }
 
     async fn emit(
@@ -278,7 +273,8 @@ impl Interlacer {
                     });
                 }
                 Some(mut first) => {
-                    self.weave_second_field(&mut first.domain, &frame.domain, geometry)?;
+                    let second_field_row = usize::from(self.top_field_first);
+                    weave_field(&mut first.domain, &frame.domain, geometry, second_field_row)?;
                     append_messages(&mut first.meta, &meta);
                     self.emit(first, out).await?;
                 }
@@ -356,24 +352,14 @@ impl AsyncElement for Interlacer {
     fn configure_pipeline(&mut self, absolute_caps: &Caps) -> Result<ConfigureOutcome, G2gError> {
         let output = interlaced_caps(absolute_caps, self.pattern, self.top_field_first)
             .ok_or(G2gError::CapsMismatch)?;
-        let Caps::RawVideo {
-            format,
-            width: Dim::Fixed(width @ 1..),
-            height: Dim::Fixed(height @ 1..),
-            framerate,
-            ..
-        } = absolute_caps
-        else {
+        let geometry = RawVideoGeometry::of(absolute_caps).ok_or(G2gError::CapsMismatch)?;
+        let Caps::RawVideo { framerate, .. } = absolute_caps else {
             return Err(G2gError::CapsMismatch);
         };
         if self.output_caps.as_ref() != Some(&output) {
             self.restart_cadence();
         }
-        self.input = Some(InputGeometry {
-            format: *format,
-            width: *width,
-            height: *height,
-        });
+        self.input = Some(geometry);
         self.input_rate_q16 = match framerate {
             Rate::Fixed(q16 @ 1..) => Some(*q16),
             _ => None,

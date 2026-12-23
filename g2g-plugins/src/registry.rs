@@ -1097,6 +1097,14 @@ pub fn default_registry() -> Registry {
         "interlace",
         || Box::new(crate::interlace::Interlacer::new()),
     ));
+    reg.register_launch(LaunchFactory::of::<crate::combdetect::CombDetect>(
+        "combdetect",
+        || Box::new(crate::combdetect::CombDetect::new()),
+    ));
+    reg.register_launch(LaunchFactory::of::<crate::ivtc::InverseTelecine>(
+        "ivtc",
+        || Box::new(crate::ivtc::InverseTelecine::new()),
+    ));
     reg.register_launch(LaunchFactory::of::<crate::smptealpha::SmpteAlpha>(
         "smptealpha",
         || Box::new(crate::smptealpha::SmpteAlpha::new()),

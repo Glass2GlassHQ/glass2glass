@@ -508,9 +508,8 @@ unless it says otherwise.
 - **`pcapparse`:** IPv6 packets and pcapng files.
 - **Overlays:** `rsvgoverlay`, `qroverlay` / `debugqroverlay`, `zxing`,
   `objectdetectionoverlay` (vs `analyticsoverlay`).
-- **Video transforms:** `ivtc` / `combdetect`, `fieldanalysis`,
-  I420 input in `smptealpha`, `shapewipe`, `alphacolor`, `lcms`,
-  `videoframe-audiolevel`, `avwait`.
+- **Video transforms:** `fieldanalysis`, I420 input in `smptealpha`,
+  `shapewipe`, `alphacolor`, `lcms`, `videoframe-audiolevel`, `avwait`.
 - **Timecode:** add wall-clock, LTC and ST 12 ancillary sources, caption input,
   upstream timecode rate scaling, and timecode bus messages to `timecodestamper`.
 - **Playlists:** in `uriplaylistbin`, items whose codecs differ, items with their

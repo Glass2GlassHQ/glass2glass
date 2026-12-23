@@ -305,30 +305,20 @@ pub(crate) mod tests {
     }
 }
 
-#[cfg(any(
-    feature = "wgpu-sink",
-    all(any(target_os = "linux", windows), feature = "hip"),
-    feature = "gstreamer"
-))]
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct RawVideoGeometry {
     pub(crate) format: RawVideoFormat,
     pub(crate) width: u32,
     pub(crate) height: u32,
 }
 
-#[cfg(any(
-    feature = "wgpu-sink",
-    all(any(target_os = "linux", windows), feature = "hip"),
-    feature = "gstreamer"
-))]
 impl RawVideoGeometry {
     pub(crate) fn of(caps: &g2g_core::Caps) -> Option<Self> {
         match caps {
             g2g_core::Caps::RawVideo {
                 format,
-                width: g2g_core::Dim::Fixed(width),
-                height: g2g_core::Dim::Fixed(height),
+                width: g2g_core::Dim::Fixed(width @ 1..),
+                height: g2g_core::Dim::Fixed(height @ 1..),
                 ..
             } => Some(Self {
                 format: *format,
