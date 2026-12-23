@@ -193,3 +193,11 @@ fn an_exr_is_known_by_its_signature() {
         Some(elementary_video_caps(VideoCodec::Exr))
     );
 }
+
+#[tokio::test]
+async fn a_file_with_no_header_is_refused() {
+    // multipart, and the list of headers ends at once
+    const NO_HEADERS: &[u8] = &[0x76, 0x2F, 0x31, 0x01, 0x02, 0x10, 0x00, 0x00, 0x00];
+    let decoded = decode(RawVideoFormat::Rgba64Le, &[NO_HEADERS]).await;
+    assert_eq!(decoded.err(), Some(G2gError::CapsMismatch));
+}

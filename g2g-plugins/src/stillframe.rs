@@ -50,6 +50,13 @@ impl Default for ImageAssembler {
     }
 }
 
+fn image_length(data: &[u8], frame_length: FrameLength) -> Result<Option<usize>, G2gError> {
+    match frame_length(data)? {
+        Some(0) => Err(G2gError::CapsMismatch),
+        length => Ok(length),
+    }
+}
+
 impl ImageAssembler {
     #[cfg(feature = "openexr")]
     pub(crate) fn with_max_bytes(max_bytes: usize) -> Self {
@@ -71,7 +78,7 @@ impl ImageAssembler {
         self.pending.extend_from_slice(bytes);
 
         let mut images = Vec::new();
-        while let Some(length) = frame_length(&self.pending)? {
+        while let Some(length) = image_length(&self.pending, frame_length)? {
             let rest = self.pending.split_off(length);
             images.push(core::mem::replace(&mut self.pending, rest));
         }
@@ -95,7 +102,7 @@ impl ImageAssembler {
         let mut images = Vec::new();
         loop {
             self.drop_padding(signatures);
-            match frame_length(&self.pending) {
+            match image_length(&self.pending, frame_length) {
                 Ok(None) => break,
                 Ok(Some(length)) => {
                     let rest = self.pending.split_off(length);
@@ -695,6 +702,15 @@ mod tests {
         assert_eq!(
             assembler.push(&joined, prefixed_frame_length),
             Ok(vec![file.clone(), file.clone()])
+        );
+    }
+
+    #[test]
+    fn assembler_refuses_an_image_of_no_bytes() {
+        let mut assembler = ImageAssembler::default();
+        assert_eq!(
+            assembler.push(b"any", |_| Ok(Some(0))),
+            Err(G2gError::CapsMismatch)
         );
     }
 

@@ -140,6 +140,9 @@ fn exr_length(data: &[u8]) -> Result<Option<usize>, G2gError> {
         Err(_) if received.is_used_up && data.len() < MAX_HEADER_BYTES => return Ok(None),
         Err(error) => return Err(unreadable(error)),
     };
+    if meta.headers.is_empty() {
+        return Err(unreadable("the file has no picture"));
+    }
     let is_multipart = meta.requirements.is_multilayer();
     let offsets = &data[received.bytes.position() as usize..];
     let mut end = 0;
