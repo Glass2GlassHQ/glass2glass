@@ -177,29 +177,34 @@ pub(crate) fn every_track_header_ready<I, T>(
         .all(|(input, init)| init.is_some() || aggregator.is_ended(input))
 }
 
-#[cfg(feature = "std")]
 #[derive(Debug)]
 pub(crate) struct InputPriming {
     first_media_ns: Vec<Option<u64>>,
     segment_start_ns: Vec<u64>,
+    #[cfg(feature = "std")]
     segment_stop_ns: Vec<Option<u64>>,
+    // what a track's time 0 is on its input's timeline, settled by the input's first frame
+    track_zero_ns: Vec<Option<u64>>,
 }
 
-#[cfg(feature = "std")]
 impl InputPriming {
     pub(crate) fn new(inputs: usize) -> Self {
         Self {
             first_media_ns: vec![None; inputs],
             segment_start_ns: vec![0; inputs],
+            #[cfg(feature = "std")]
             segment_stop_ns: vec![None; inputs],
+            track_zero_ns: vec![None; inputs],
         }
     }
 
+    #[cfg(feature = "std")]
     pub(crate) fn note_segment_stop(&mut self, input: usize, stop_ns: Option<u64>) {
         self.segment_stop_ns[input] = stop_ns;
     }
 
     // the part of a frame's duration past its input's segment stop
+    #[cfg(feature = "std")]
     pub(crate) fn end_clip_ns(&self, input: usize, pts_ns: u64, duration_ns: u64) -> u64 {
         let Some(stop_ns) = self.segment_stop_ns[input] else {
             return 0;
@@ -218,12 +223,25 @@ impl InputPriming {
         self.first_media_ns[input].get_or_insert(media_ns);
     }
 
+    // inputs on different timelines line up where their segments start, as in gst's muxers
+    pub(crate) fn move_to_track_time(&mut self, input: usize, timing: &mut FrameTiming) {
+        let Some(pts_ns) = timing.pts() else {
+            return;
+        };
+        self.note_frame(input, timing.dts().unwrap_or(pts_ns));
+        let zero_ns = self.media_zero_ns(input);
+        let zero_ns = *self.track_zero_ns[input].get_or_insert(zero_ns);
+        timing.pts_ns = pts_ns.saturating_sub(zero_ns);
+        timing.map_dts(|dts_ns| dts_ns.saturating_sub(zero_ns));
+    }
+
     #[cfg(feature = "metadata")]
     pub(crate) fn has_frame(&self, input: usize) -> bool {
         self.first_media_ns[input].is_some()
     }
 
     // how long after its segment start an input's first frame comes, `None` before that frame
+    #[cfg(feature = "std")]
     pub(crate) fn lateness_ns(&self, input: usize) -> Option<u64> {
         self.first_media_ns[input].map(|first| first.saturating_sub(self.segment_start_ns[input]))
     }
@@ -845,7 +863,7 @@ mod tests {
         if let Caps::RawVideo { format, .. } = &mut raw {
             *format = RawVideoFormat::RgbaF16;
         }
-        let expected = alloc::vec![alloc::format!("cannot carry {}", raw.to_gst_string())];
+        let expected = vec![alloc::format!("cannot carry {}", raw.to_gst_string())];
         assert_eq!(
             refusal_lines(crate::mp4muxn::Mp4MuxN::new(2), &raw),
             expected
@@ -888,7 +906,7 @@ mod tests {
         let expected = |config: &str| {
             (
                 Some(G2gError::CapsMismatch),
-                alloc::vec![alloc::format!(
+                vec![alloc::format!(
                     "input 0 has no {config} for its track header"
                 )],
             )
@@ -1025,7 +1043,7 @@ mod tests {
             alignment: g2g_core::BitstreamAlignment::Unspecified,
         };
         let expected = |reason: &str| {
-            alloc::vec![alloc::format!(
+            vec![alloc::format!(
                 "cannot carry {}: {reason}",
                 h264.to_gst_string()
             )]

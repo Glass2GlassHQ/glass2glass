@@ -26,7 +26,7 @@ use crate::mpegts::{
     STREAM_TYPE_AAC, STREAM_TYPE_H264, STREAM_TYPE_MPEG1_AUDIO, STREAM_TYPE_MPEG2_VIDEO,
     SYSTEM_CLOCK_TICKS_PER_90KHZ, VBR_DECODER_DELAY_90KHZ,
 };
-use crate::mux::{push_muxed_bytes, refused_input, refused_input_because};
+use crate::mux::{push_muxed_bytes, refused_input, refused_input_because, InputPriming};
 use crate::psdemux::{PS_END, PS_PACK, PS_PRIVATE_1, PS_STREAM_MAP};
 use crate::tsmuxn::decode_time_ns;
 
@@ -353,6 +353,7 @@ pub struct PsMux {
     mux: Option<PsMuxer>,
     aggregator: InputAggregator<Frame>,
     composition_delay: SharedCompositionDelay,
+    priming: InputPriming,
     deadline: LiveMuxDeadline,
     emitted: u64,
     end_code_written: bool,
@@ -367,6 +368,7 @@ impl PsMux {
             mux: None,
             aggregator: InputAggregator::new(inputs),
             composition_delay: SharedCompositionDelay::new(inputs),
+            priming: InputPriming::new(inputs),
             deadline: LiveMuxDeadline::default(),
             emitted: 0,
             end_code_written: false,
@@ -519,8 +521,9 @@ impl MultiInputElement for PsMux {
         Box::pin(async move {
             let now_ns = wall_clock_ns();
             match packet {
-                PipelinePacket::DataFrame(frame) => {
+                PipelinePacket::DataFrame(mut frame) => {
                     self.check_aac_framing(input, &frame)?;
+                    self.priming.move_to_track_time(input, &mut frame.timing);
                     self.deadline.note_arrival(input, &frame, now_ns);
                     self.composition_delay.push(input, frame);
                 }
@@ -529,9 +532,11 @@ impl MultiInputElement for PsMux {
                     self.aggregator.mark_ended(input);
                 }
                 PipelinePacket::Tick => {}
-                PipelinePacket::CapsChanged(_)
-                | PipelinePacket::Segment(_)
-                | PipelinePacket::Tags { .. } => return Ok(()),
+                PipelinePacket::Segment(segment) => {
+                    self.priming.note_segment_start(input, segment.start);
+                    return Ok(());
+                }
+                PipelinePacket::CapsChanged(_) | PipelinePacket::Tags { .. } => return Ok(()),
                 other => {
                     out.push(other).await?;
                     return Ok(());

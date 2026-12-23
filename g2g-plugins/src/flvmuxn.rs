@@ -64,7 +64,7 @@ use crate::mux::{
     audio_header_config, audio_track_params, every_track_header_ready, is_audio_config_packet,
     keyframe_codec_config, opus_head_track_init, push_muxed_bytes, push_muxed_overwrite,
     refused_input, refused_input_because, require_header_config_at_end, video_header_config,
-    ConfigChanges, CODEC_CONFIG,
+    ConfigChanges, InputPriming, CODEC_CONFIG,
 };
 use crate::streamtags::MuxerTags;
 use g2g_core::log::short_type_name;
@@ -204,6 +204,7 @@ pub struct FlvMuxN {
     inits: Vec<Option<TrackInit>>,
     agg: InputAggregator<Frame>,
     composition_delay: SharedCompositionDelay,
+    priming: InputPriming,
     /// Built lazily once every track has its init (the sequence headers need it).
     mux: Option<FlvMuxer>,
     tags: TagList,
@@ -239,6 +240,7 @@ impl FlvMuxN {
             inits: alloc::vec![None; inputs],
             agg: InputAggregator::new(inputs),
             composition_delay: SharedCompositionDelay::new(inputs),
+            priming: InputPriming::new(inputs),
             mux: None,
             tags: TagList::new(),
             stream_tags: MuxerTags::new(inputs),
@@ -600,8 +602,7 @@ impl FlvMuxN {
         now_ns: Option<u64>,
     ) -> Result<(), G2gError> {
         match packet {
-            PipelinePacket::DataFrame(frame) => {
-                self.deadline.note_arrival(input, &frame, now_ns);
+            PipelinePacket::DataFrame(mut frame) => {
                 if let Some(s) = frame.domain.as_system_slice() {
                     self.capture_init(input, s)?;
                     // a raw AAC stream's config became the sequence header above
@@ -623,6 +624,8 @@ impl FlvMuxN {
                     }
                 }
                 self.config_changes.note_received(input);
+                self.priming.move_to_track_time(input, &mut frame.timing);
+                self.deadline.note_arrival(input, &frame, now_ns);
                 self.composition_delay.push(input, frame);
             }
             PipelinePacket::Eos => {
@@ -642,7 +645,10 @@ impl FlvMuxN {
             // A per-input `Segment` maps that stream to running time; a muxed
             // container carries its own timestamps, so it is consumed rather
             // than forwarded into the byte stream.
-            PipelinePacket::Segment(_) => return Ok(()),
+            PipelinePacket::Segment(segment) => {
+                self.priming.note_segment_start(input, segment.start);
+                return Ok(());
+            }
             PipelinePacket::Tick => {}
             PipelinePacket::Tags { tags, scope } => {
                 self.stream_tags.note(input, &tags, scope);
