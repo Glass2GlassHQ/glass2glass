@@ -21,6 +21,7 @@ use crate::av2obu::{
     content_colorimetry, obu_at, obus, DisplayOrderClock, PacketDemuxer, SequenceHeader,
     CONTENT_INTERPRETATION, SEQUENCE_HEADER, TEMPORAL_DELIMITER,
 };
+use crate::temporalunits::{PendingUnits, TimedTemporalUnit};
 use crate::video_pts_synth::source_pts;
 
 // far above any real temporal unit
@@ -38,69 +39,25 @@ fn any_av2() -> Caps {
     }
 }
 
-type TimedTemporalUnit = (Vec<u8>, FrameTiming);
-
 // cuts a byte stream at its temporal delimiters, holding the last unit until the next one or the end
-#[derive(Debug, Default)]
-struct TemporalUnitFramer {
-    pending: Vec<u8>,
-    // the start of the first OBU in `pending` not yet whole
-    walked: usize,
-    // each unit start in `pending` and the timing of the buffer its delimiter came in
-    unit_starts: Vec<(usize, FrameTiming)>,
-}
-
-impl TemporalUnitFramer {
-    fn push(
-        &mut self,
-        bytes: &[u8],
-        timing: FrameTiming,
-    ) -> Result<Vec<TimedTemporalUnit>, G2gError> {
-        self.pending.extend_from_slice(bytes);
-        while let Some(obu) = obu_at(&self.pending, self.walked) {
-            if obu.obu_type == TEMPORAL_DELIMITER {
-                self.unit_starts.push((obu.start, timing));
-            } else if self.unit_starts.is_empty() {
-                return Err(G2gError::CapsMismatch);
-            }
-            self.walked = obu.end;
-        }
-        if self.pending.len() > MOST_PENDING_BYTES {
+fn push_bytes(
+    units: &mut PendingUnits,
+    bytes: &[u8],
+    timing: FrameTiming,
+) -> Result<Vec<TimedTemporalUnit>, G2gError> {
+    units.bytes.extend_from_slice(bytes);
+    while let Some(obu) = obu_at(&units.bytes, units.walked) {
+        if obu.obu_type == TEMPORAL_DELIMITER {
+            units.starts.push((obu.start, timing));
+        } else if units.starts.is_empty() {
             return Err(G2gError::CapsMismatch);
         }
-        let last_start = self.unit_starts.last().map_or(0, |&(start, _)| start);
-        Ok(self.split_off(last_start))
+        units.walked = obu.end;
     }
-
-    fn finish(&mut self) -> Result<Vec<TimedTemporalUnit>, G2gError> {
-        if self.walked != self.pending.len() {
-            return Err(G2gError::CapsMismatch);
-        }
-        Ok(self.split_off(self.pending.len()))
+    if units.bytes.len() > MOST_PENDING_BYTES {
+        return Err(G2gError::CapsMismatch);
     }
-
-    fn split_off(&mut self, complete_through: usize) -> Vec<TimedTemporalUnit> {
-        let complete_count = self
-            .unit_starts
-            .partition_point(|&(start, _)| start < complete_through);
-        let starts: Vec<(usize, FrameTiming)> = self.unit_starts.drain(..complete_count).collect();
-        let retained = self.pending.split_off(complete_through);
-        let complete = core::mem::replace(&mut self.pending, retained);
-        for (start, _) in &mut self.unit_starts {
-            *start -= complete_through;
-        }
-        self.walked -= complete_through;
-        let ends = starts
-            .iter()
-            .skip(1)
-            .map(|&(start, _)| start)
-            .chain([complete.len()]);
-        starts
-            .iter()
-            .zip(ends)
-            .map(|(&(start, timing), end)| (complete[start..end].to_vec(), timing))
-            .collect()
-    }
+    Ok(units.split_off(units.last_start()))
 }
 
 #[derive(Debug, Default)]
@@ -108,7 +65,7 @@ pub struct Av2Parse {
     configured: bool,
     caps: CapsRefinement,
     is_reframing: bool,
-    framer: TemporalUnitFramer,
+    pending: PendingUnits,
     sequence_header: Option<SequenceHeader>,
     stream_colorimetry: Option<Colorimetry>,
     clock: Option<DisplayOrderClock>,
@@ -243,7 +200,7 @@ impl Av2Parse {
         out: &mut dyn OutputSink,
     ) -> Result<(), G2gError> {
         let mut timed = Vec::new();
-        for (unit, timing) in self.framer.push(bytes, timing)? {
+        for (unit, timing) in push_bytes(&mut self.pending, bytes, timing)? {
             timed.extend(self.time_unit(unit, timing));
         }
         self.emit(timed, out).await
@@ -328,7 +285,7 @@ impl AsyncElement for Av2Parse {
                 }
                 PipelinePacket::Flush => {
                     self.caps.forget();
-                    self.framer = TemporalUnitFramer::default();
+                    self.pending = PendingUnits::default();
                     self.clock = None;
                     self.packets.clear();
                     self.first_unit_stamped = false;
@@ -341,9 +298,9 @@ impl AsyncElement for Av2Parse {
                         .is_some_and(|last| lowers_start(&last, &segment));
                     if !continued {
                         // the held units are timed by the segment before this one
-                        let held = self.framer.finish().unwrap_or_default();
+                        let held = self.pending.finish().unwrap_or_default();
                         self.emit_last(held, out).await?;
-                        self.framer = TemporalUnitFramer::default();
+                        self.pending = PendingUnits::default();
                         self.clock = None;
                         self.first_unit_stamped = false;
                     }
@@ -351,7 +308,7 @@ impl AsyncElement for Av2Parse {
                     out.push(PipelinePacket::Segment(segment)).await?;
                 }
                 PipelinePacket::Eos => {
-                    let held = self.framer.finish()?;
+                    let held = self.pending.finish()?;
                     self.emit_last(held, out).await?;
                 }
                 other => {

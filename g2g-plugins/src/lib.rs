@@ -421,6 +421,7 @@ mod capsmismatch;
 mod fileuri;
 mod mathf;
 mod paint;
+mod temporalunits;
 mod xmlutil;
 // Shared gst `num-buffers` property conversion used by the source elements.
 mod livesource;

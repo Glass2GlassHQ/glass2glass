@@ -72,28 +72,18 @@ use g2g_core::{
     StreamCollection, StreamType, TagList, TagScope, VideoCodec,
 };
 
+use crate::audioconvert::samples_to_ns;
 use crate::demuxseek::{Admitted, DemuxSeek, TailRead};
 use crate::ogg::{
     last_granules, parse_theora_identification, parse_vp8_stream_info, theora_granule_frame_end,
     theora_keyframe, vp8_granule_frame_end, vp8_shows_frame, OggCodec, OggDemuxer,
     OggLogicalStream,
 };
-use crate::opusparse::packet_samples as opus_packet_samples;
+use crate::opusparse::{packet_samples as opus_packet_samples, OPUS_RATE_HZ};
 use crate::outputselector::push_to_every_port;
 use crate::streamtags::{announced, send_held, tags_packet, HeldTags};
 use crate::typefind::framerate_within_placeholder;
 use crate::vorbiscomment::parse_vorbis_comment;
-
-/// Convert a 48 kHz sample count to nanoseconds.
-fn opus_samples_to_ns(samples: u64) -> u64 {
-    samples.saturating_mul(1_000_000_000) / 48_000
-}
-
-/// Convert a sample count at `sample_rate` to nanoseconds. Sample-accurate at
-/// the header rate (per-packet rounding would drift at non-48 kHz rates).
-fn samples_to_ns(samples: u64, sample_rate: u32) -> u64 {
-    (samples as u128 * 1_000_000_000 / sample_rate.max(1) as u128) as u64
-}
 
 /// Fraction of a proportional seek guess to land early, plus a fixed slack: a
 /// stretch of the file denser than the observed average would otherwise land
@@ -786,7 +776,7 @@ impl StreamEmitter {
                 return ready;
             };
             let at = match codec {
-                OggCodec::Opus => opus_samples_to_ns(granule),
+                OggCodec::Opus => samples_to_ns(granule, OPUS_RATE_HZ),
                 _ => samples_to_ns(granule, info.sample_rate),
             };
             // The Vorbis timeline is the natural decode count less the initial
@@ -939,8 +929,8 @@ impl StreamEmitter {
                 }
                 OggCodec::Opus => {
                     let pts = self.pts_ns;
-                    self.pts_ns = pts.saturating_add(opus_samples_to_ns(pkt_samples));
-                    (pts, opus_samples_to_ns(keep))
+                    self.pts_ns = pts.saturating_add(samples_to_ns(pkt_samples, OPUS_RATE_HZ));
+                    (pts, samples_to_ns(keep, OPUS_RATE_HZ))
                 }
                 _ => (0, 0),
             };
@@ -951,7 +941,7 @@ impl StreamEmitter {
                 .saturating_add(keep)
                 .saturating_sub(u64::from(info.pre_skip));
             self.playable_end_ns = match codec {
-                OggCodec::Opus => opus_samples_to_ns(playable),
+                OggCodec::Opus => samples_to_ns(playable, OPUS_RATE_HZ),
                 _ => ns(playable),
             };
             // Chained physical streams share the output pad, so each chain's
@@ -1548,8 +1538,9 @@ fn audio_duration_ns(demux: &OggDemuxer, last_granules: &[(u32, u64)]) -> Option
                 .iter()
                 .find(|(serial, _)| *serial == stream.serial())?;
             match info.codec {
-                OggCodec::Opus => Some(opus_samples_to_ns(
+                OggCodec::Opus => Some(samples_to_ns(
                     granule.saturating_sub(u64::from(info.pre_skip)),
+                    OPUS_RATE_HZ,
                 )),
                 _ if info.sample_rate > 0 => Some(samples_to_ns(*granule, info.sample_rate)),
                 _ => None,
