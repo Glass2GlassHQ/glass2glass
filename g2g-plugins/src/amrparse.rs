@@ -369,13 +369,11 @@ impl AsyncElement for AmrParse {
                     let slice = frame
                         .domain
                         .require_system_slice(short_type_name::<Self>())?;
-                    if let Some(pts) = frame.timing.pts().filter(|pts| *pts != 0) {
-                        self.clock.note_chunk(
-                            self.buf_offset,
-                            self.buf_offset + self.buf.len() as u64,
-                            pts,
-                        );
-                    }
+                    self.clock.note_chunk(
+                        self.buf_offset,
+                        self.buf_offset + self.buf.len() as u64,
+                        &frame.timing,
+                    );
                     self.buf.extend_from_slice(slice);
                     self.drain(false, out).await?;
                 }

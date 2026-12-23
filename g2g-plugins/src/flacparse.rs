@@ -586,15 +586,11 @@ impl AsyncElement for FlacParse {
                     let slice = frame
                         .domain
                         .require_system_slice(g2g_core::log::short_type_name::<Self>())?;
-                    // A byte source stamps every chunk 0, so only a real time
-                    // (a demuxer's) re-bases the counter.
-                    if let Some(pts) = frame.timing.pts().filter(|pts| *pts != 0) {
-                        self.clock.note_chunk(
-                            self.buf_offset,
-                            self.buf_offset + self.buf.len() as u64,
-                            pts,
-                        );
-                    }
+                    self.clock.note_chunk(
+                        self.buf_offset,
+                        self.buf_offset + self.buf.len() as u64,
+                        &frame.timing,
+                    );
                     self.buf.extend_from_slice(slice);
                     self.drain(out).await?;
                 }
@@ -613,6 +609,7 @@ impl AsyncElement for FlacParse {
                 // (a chained Ogg link).
                 PipelinePacket::Segment(segment) => {
                     self.flush_last_frame(out).await?;
+                    self.clock.note_segment(&segment);
                     out.push(PipelinePacket::Segment(segment)).await?;
                 }
                 PipelinePacket::Flush => {

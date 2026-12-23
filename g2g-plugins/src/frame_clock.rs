@@ -5,7 +5,9 @@
 use alloc::collections::VecDeque;
 
 use g2g_core::time::ticks_to_ns;
-use g2g_core::FrameTiming;
+use g2g_core::{FrameTiming, Segment};
+
+use crate::access_unit::lowers_start;
 
 // matroska and flv stamp blocks in whole milliseconds, so a stamp this close to the count is the count rounded
 const STAMP_ROUNDING_NS: u64 = 1_000_000;
@@ -15,6 +17,11 @@ const STAMP_ROUNDING_NS: u64 = 1_000_000;
 pub(crate) struct FrameClock {
     base_ns: u64,
     samples_since_base: u64,
+    // the rate of the frames counted since the base
+    sample_rate: u32,
+    segment: Option<Segment>,
+    // set by a segment that starts a new timeline, until its first chunk
+    timeline_opens: bool,
     // (stream offset, pts) of each timestamped input chunk, oldest first
     pending: VecDeque<(u64, u64)>,
     // keyed by the start of each input chunk that trims the head of its first frame
@@ -49,8 +56,26 @@ impl ChunkDiscards {
 }
 
 impl FrameClock {
+    pub(crate) fn note_segment(&mut self, segment: &Segment) {
+        let same_timeline = self
+            .segment
+            .is_some_and(|last| lowers_start(&last, segment));
+        self.timeline_opens |= !same_timeline;
+        self.segment = Some(*segment);
+    }
+
     // a frame only goes out once the next chunk confirms its end, so several chunks can be pending
-    pub(crate) fn note_chunk(&mut self, consumed_offset: u64, chunk_offset: u64, pts_ns: u64) {
+    pub(crate) fn note_chunk(
+        &mut self,
+        consumed_offset: u64,
+        chunk_offset: u64,
+        timing: &FrameTiming,
+    ) {
+        let timeline_opens = core::mem::take(&mut self.timeline_opens);
+        // byte sources stamp every chunk 0, so past the first chunk 0 is no timestamp
+        let Some(pts_ns) = timing.pts().filter(|pts| *pts != 0 || timeline_opens) else {
+            return;
+        };
         let reached = self
             .pending
             .iter()
@@ -72,20 +97,28 @@ impl FrameClock {
             }
             self.pending.pop_front();
             let counting = self.samples_since_base > 0;
-            if counting && pts_ns.abs_diff(self.counted_ns(sample_rate)) < STAMP_ROUNDING_NS {
+            if counting && pts_ns.abs_diff(self.counted_ns()) < STAMP_ROUNDING_NS {
                 continue;
             }
             self.base_ns = pts_ns;
             self.samples_since_base = 0;
         }
-        let pts_ns = self.counted_ns(sample_rate);
-        self.samples_since_base += frame_samples;
+        let pts_ns = self.counted_ns();
+        if self.sample_rate != sample_rate {
+            self.base_ns = pts_ns;
+            self.samples_since_base = 0;
+            self.sample_rate = sample_rate;
+        }
+        self.samples_since_base = self.samples_since_base.saturating_add(frame_samples);
         pts_ns
     }
 
-    fn counted_ns(&self, sample_rate: u32) -> u64 {
+    fn counted_ns(&self) -> u64 {
+        if self.samples_since_base == 0 {
+            return self.base_ns;
+        }
         self.base_ns
-            .saturating_add(ticks_to_ns(self.samples_since_base, sample_rate))
+            .saturating_add(ticks_to_ns(self.samples_since_base, self.sample_rate))
     }
 
     pub(crate) fn note_discards(&mut self, chunk: core::ops::Range<u64>, timing: &FrameTiming) {
@@ -118,6 +151,13 @@ mod tests {
     const FIRST_PTS_NS: u64 = 375_833_333;
     const CHUNK_PTS_STEP_NS: u64 = 32_000_000;
 
+    fn stamped(pts_ns: u64) -> FrameTiming {
+        FrameTiming {
+            pts_ns,
+            ..FrameTiming::default()
+        }
+    }
+
     #[test]
     fn a_chunk_timestamp_applies_after_later_chunks_arrive() {
         let mut clock = FrameClock::default();
@@ -126,7 +166,7 @@ mod tests {
             clock.note_chunk(
                 0,
                 chunk * CHUNK_BYTES,
-                FIRST_PTS_NS + chunk * CHUNK_PTS_STEP_NS,
+                &stamped(FIRST_PTS_NS + chunk * CHUNK_PTS_STEP_NS),
             );
         }
         for frame in 0..2 {
@@ -145,12 +185,16 @@ mod tests {
         for frame in 0..3 {
             let exact_ns = ticks_to_ns(frame * AAC_FRAME_SAMPLES, AAC_RATE);
             let rounded_ns = exact_ns / MILLISECOND_NS * MILLISECOND_NS;
-            clock.note_chunk(frame * CHUNK_BYTES, frame * CHUNK_BYTES, rounded_ns);
+            clock.note_chunk(
+                frame * CHUNK_BYTES,
+                frame * CHUNK_BYTES,
+                &stamped(rounded_ns),
+            );
             let pts_ns = clock.frame_pts(frame * CHUNK_BYTES, AAC_FRAME_SAMPLES, AAC_RATE);
             assert_eq!(pts_ns, exact_ns, "frame {frame}");
         }
         let jumped_ns = ticks_to_ns(3 * AAC_FRAME_SAMPLES, AAC_RATE) + JUMP_NS;
-        clock.note_chunk(3 * CHUNK_BYTES, 3 * CHUNK_BYTES, jumped_ns);
+        clock.note_chunk(3 * CHUNK_BYTES, 3 * CHUNK_BYTES, &stamped(jumped_ns));
         let pts_ns = clock.frame_pts(3 * CHUNK_BYTES, AAC_FRAME_SAMPLES, AAC_RATE);
         assert_eq!(pts_ns, jumped_ns);
     }
@@ -159,7 +203,11 @@ mod tests {
     fn chunks_behind_the_consumed_offset_are_dropped() {
         let mut clock = FrameClock::default();
         for chunk in 0..1_000 {
-            clock.note_chunk(chunk * CHUNK_BYTES, chunk * CHUNK_BYTES, FIRST_PTS_NS);
+            clock.note_chunk(
+                chunk * CHUNK_BYTES,
+                chunk * CHUNK_BYTES,
+                &stamped(FIRST_PTS_NS),
+            );
         }
         assert_eq!(clock.pending.len(), 2);
     }

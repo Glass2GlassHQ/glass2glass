@@ -159,13 +159,12 @@ impl AsyncElement for VorbisParse {
                         .as_mut()
                         .and_then(|lapping| lapping.packet_samples(bytes))
                     {
-                        // a source with no timestamps stamps every packet 0
-                        let upstream_pts = frame.timing.pts().filter(|pts| *pts != 0);
-                        if let Some(pts) = upstream_pts.filter(|pts| {
-                            self.expected_pts_ns
-                                .is_none_or(|expected| pts.abs_diff(expected) > TIMESTAMP_GAP_NS)
-                        }) {
-                            self.clock.note_chunk(self.packets, self.packets, pts);
+                        let continues = self.expected_pts_ns.is_some_and(|expected| {
+                            frame.timing.pts_ns.abs_diff(expected) <= TIMESTAMP_GAP_NS
+                        });
+                        if !continues {
+                            self.clock
+                                .note_chunk(self.packets, self.packets, &frame.timing);
                         }
                         let pts_ns = self
                             .clock
@@ -191,6 +190,11 @@ impl AsyncElement for VorbisParse {
                         lapping.reset();
                     }
                     out.push(PipelinePacket::Flush).await?;
+                }
+                PipelinePacket::Segment(segment) => {
+                    self.clock.note_segment(&segment);
+                    self.expected_pts_ns = None;
+                    out.push(PipelinePacket::Segment(segment)).await?;
                 }
                 // the caps of the identification header replace the upstream ones
                 PipelinePacket::CapsChanged(_) => {}

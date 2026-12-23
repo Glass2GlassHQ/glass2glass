@@ -73,10 +73,8 @@ impl<H: AudioFrameHeader> SyncFrameParser<H> {
                 }
                 let bytes = frame.domain.require_system_slice(element)?;
                 let received = self.buf_offset + self.buf.len() as u64;
-                // byte sources stamp every chunk 0, so only a demuxer's time re-bases the clock
-                if let Some(pts) = frame.timing.pts().filter(|pts| *pts != 0) {
-                    self.clock.note_chunk(self.buf_offset, received, pts);
-                }
+                self.clock
+                    .note_chunk(self.buf_offset, received, &frame.timing);
                 self.buf.extend_from_slice(bytes);
                 self.drain(element, false, out).await
             }
@@ -102,6 +100,7 @@ impl<H: AudioFrameHeader> SyncFrameParser<H> {
             // the held frame is timed by the segment before this one
             PipelinePacket::Segment(segment) => {
                 self.drain(element, true, out).await?;
+                self.clock.note_segment(&segment);
                 out.push(PipelinePacket::Segment(segment)).await.map(|_| ())
             }
             other => out.push(other).await.map(|_| ()),

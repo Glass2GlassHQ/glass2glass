@@ -690,15 +690,11 @@ impl AacParse {
         let bytes = frame.domain.as_system_slice().unwrap_or(&[]);
         match self.framing {
             Framing::Adts => {
-                // A byte source stamps every chunk 0, so only a real
-                // time (a demuxer's) re-bases the counter.
-                if let Some(pts) = frame.timing.pts().filter(|pts| *pts != 0) {
-                    self.clock.note_chunk(
-                        self.buf_offset,
-                        self.buf_offset + self.buf.len() as u64,
-                        pts,
-                    );
-                }
+                self.clock.note_chunk(
+                    self.buf_offset,
+                    self.buf_offset + self.buf.len() as u64,
+                    &frame.timing,
+                );
                 let chunk_start_offset = self.buf_offset + self.buf.len() as u64;
                 self.clock.note_discards(
                     chunk_start_offset..chunk_start_offset + bytes.len() as u64,
@@ -891,6 +887,7 @@ impl AsyncElement for AacParse {
                     if self.framing == Framing::Adts {
                         self.drain(true, out).await?;
                     }
+                    self.clock.note_segment(&seg);
                     out.push(PipelinePacket::Segment(seg)).await?;
                 }
                 // The last access unit ends at the end of the stream, so it has
