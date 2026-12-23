@@ -615,6 +615,11 @@ impl AsyncElement for AdpcmDec {
         }
     }
 
+    fn reset_timeline(&mut self) {
+        self.pending.clear();
+        self.next_pts_ns = None;
+    }
+
     fn process<'a>(
         &'a mut self,
         packet: PipelinePacket,
@@ -635,10 +640,9 @@ impl AsyncElement for AdpcmDec {
                     self.pending.extend_from_slice(slice);
                     self.drain(out).await?;
                 }
-                PipelinePacket::Flush => {
-                    self.pending.clear();
-                    self.next_pts_ns = None;
-                    out.push(PipelinePacket::Flush).await?;
+                gap @ PipelinePacket::Gap { .. } => {
+                    self.reset_timeline();
+                    out.push(gap).await?;
                 }
                 PipelinePacket::CapsChanged(c) => match &c {
                     // An upstream refine of the coded rate (the `fmt ` chunk

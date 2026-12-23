@@ -275,6 +275,26 @@ async fn units_from(
     (at_25_fps(caps), units)
 }
 
+async fn coded_with(
+    registry: &Registry,
+    name: &'static str,
+    encoder: &str,
+    input: Media,
+) -> Media {
+    let changed = match &input.changed {
+        Some((caps, units)) => {
+            let changed = frames(input.name, caps.clone(), units.clone());
+            Some(units_from(registry, encoder, None, &changed).await)
+        }
+        None => None,
+    };
+    let (caps, units) = units_from(registry, encoder, None, &input).await;
+    Media {
+        changed,
+        ..frames(name, caps, units)
+    }
+}
+
 fn container(encoding: ByteStreamEncoding) -> Caps {
     Caps::ByteStream { encoding }
 }
@@ -575,6 +595,9 @@ pub(crate) async fn all_media(registry: &Registry) -> Vec<Media> {
         )
         .await,
     ];
+
+    let s16 = pcm("s16", AudioFormat::PcmS16Le, 2, [48_000, 44_100]);
+    media.push(coded_with(registry, "adpcm", "adpcmenc", s16).await);
 
     let containers = [
         ("mpegts-file", Bytes::MpegTs, "av_seek_h264_aac.ts"),
