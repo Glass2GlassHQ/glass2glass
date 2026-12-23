@@ -7698,7 +7698,10 @@ pub(crate) async fn muxer_arm_pts<E: MultiInputElement>(
                     PipelinePacket::Gap {
                         pts_ns,
                         duration_ns,
-                    } => timelines[slot].note_gap(*pts_ns, *duration_ns),
+                    } => {
+                        timelines[slot].note_gap(*pts_ns, *duration_ns);
+                        flushes.note_frame(slot);
+                    }
                     _ => {}
                 }
                 agg.push(slot, (MergedItem::Control(packet), slot));

@@ -834,7 +834,7 @@ that has sent nothing counts as standing where the output starts. In `audiomixer
 (`jointflush.rs`), which counts with `JointRestart` as the PTS-ordered arm does. From the first `Flush` on it holds all packets and pauses the inputs that
 have flushed. Once the other open inputs have flushed too, what they sent before their
 `Flush` is dropped, one `Flush` goes out, and the rest follows. An input that sends more than
-32 frames without a `Flush` has none coming: another source restarted alone. Then nothing
+32 frames or `Gap`s without a `Flush` has none coming: another source restarted alone. Then nothing
 held is lost, a mixer plays on without a `Flush`, and `smpte` and `streammux` send one only
 for the input their output follows. `interleave` outputs the timestamps of its inputs, so it
 also sends the first new `Segment`. `audiomixer` places its inputs by running time
