@@ -24,8 +24,8 @@ use stream_events::scenario::{
 };
 use stream_events::verdict::Difference::{
     ContinuesTimeline, CountsTimestamps, FillsTheGap, KeepsHistory, OwnTimeline, RandomSizes,
-    RefusesNewCaps, SendsHeldFrameEarly, WaitsForEos, WaitsForNextPicture, WritesEvents,
-    WritesOneFile,
+    RefusesNewCaps, RestartsAfterTheGap, SendsHeldFrameEarly, WaitsForEos, WaitsForNextPicture,
+    WritesEvents, WritesOneFile,
 };
 use stream_events::verdict::On::{Every, Only};
 use stream_events::verdict::Reason::{Deliberate, NewBug};
@@ -263,7 +263,6 @@ const KNOWN: &[Known<Scenario>] = &[
         Every,
         Deliberate(KeepsHistory),
     ),
-    known("deinterlace", Scenario::Gap, Every, NewBug),
     known("flacenc", Scenario::Gap, Every, NewBug),
     known(
         "flacparse",
@@ -362,8 +361,12 @@ const KNOWN: &[Known<Scenario>] = &[
         Every,
         Deliberate(WritesOneFile),
     ),
-    known("ivtc", Scenario::CapsChange, Every, NewBug),
-    known("ivtc", Scenario::Gap, Every, NewBug),
+    known(
+        "ivtc",
+        Scenario::Gap,
+        Every,
+        Deliberate(RestartsAfterTheGap),
+    ),
     known(
         "mpegaudiodec",
         Scenario::SegmentBack,

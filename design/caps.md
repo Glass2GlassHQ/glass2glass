@@ -450,7 +450,7 @@ calls `finish_timeline` and then `reset_timeline`. The element sends what it hol
 under the old caps and segment, then forgets its earlier frames. A `Flush` calls
 `reset_timeline` alone. `Eos` and `Gap` call neither. Both methods do nothing by
 default. `audiobuffersplit`, `scaletempo`, `audioresample`, `audioreverse`,
-`audiofirfilter`, `audiowsinclimit`, `audiowsincband`, `deinterlace` and the
+`audiofirfilter`, `audiowsinclimit`, `audiowsincband`, `deinterlace`, `ivtc` and the
 audio encoders `flacenc`, `adpcmenc`, `opusenc`, `avenc_aac`, `mfaacenc` and
 `lamemp3enc` implement them. `videorate` does not: whether its held picture still
 has a slot depends on the start of the new `Segment`, which `finish_timeline` does

@@ -34,6 +34,8 @@ pub(crate) enum Difference {
     WaitsForNextPicture,
     // the timestamps count the samples sent
     CountsTimestamps,
+    // the first output after a Gap has the timestamp of the first input, not the next multiple of the output's duration
+    RestartsAfterTheGap,
     // events are in the bytes
     WritesEvents,
     RandomSizes,

@@ -972,6 +972,10 @@ impl AsyncElement for Deinterlace {
                 PipelinePacket::Eos => {
                     self.finish_yadif_window(out).await?;
                 }
+                gap @ PipelinePacket::Gap { .. } => {
+                    self.finish_yadif_window(out).await?;
+                    out.push(gap).await?;
+                }
                 other => {
                     out.push(other).await?;
                 }

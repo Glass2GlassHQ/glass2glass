@@ -2906,8 +2906,8 @@ A pair from one input frame leaves in that frame's own buffer. A field that
 matches neither neighbour has its other rows averaged from the rows above and
 below, where gst's follows edges in the luma. The output is 24 fps, or 24000/1001
 for a 30000/1001 input. Its timestamps count from the first input frame, and
-restart when the input jumps by more than a frame. At the end of the stream the
-held fields give one more frame, which gst's drops. The field order comes from
+restart when the input jumps by more than a frame. At the end of the stream, at new
+caps, a new `Segment` and a `Gap` the held fields give one more frame, which gst's drops. The field order comes from
 the caps, top first when they declare none.
 
 `combdetect` paints moving stripes over the areas `ivtc` would count as combed.

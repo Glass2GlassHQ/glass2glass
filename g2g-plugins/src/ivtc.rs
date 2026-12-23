@@ -10,15 +10,15 @@ use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 
 use g2g_core::caps::framerate_q16_from_fraction;
+use g2g_core::element::BoxFuture;
 use g2g_core::frame::{Frame, FrameTiming};
 use g2g_core::memory::{DomainSet, MemoryDomainKind};
 use g2g_core::time::NANOS_PER_SECOND;
 use g2g_core::{
     AsyncElement, Caps, CapsConstraint, CapsSet, ConfigureOutcome, ElementMetadata, G2gError,
-    Interlace, MemoryDomain, OutputSink, PadTemplate, PadTemplates, PipelinePacket, Rate, Segment,
+    Interlace, MemoryDomain, OutputSink, PadTemplate, PadTemplates, PipelinePacket, Rate,
 };
 
-use crate::access_unit::lowers_start;
 use crate::combdetect::{scored_rows, CombRuns, COMB_FORMATS};
 use crate::interlace::weave_field;
 use crate::pixel::{frame_byte_size, tight_plane, RawVideoGeometry};
@@ -60,7 +60,6 @@ pub struct InverseTelecine {
     output_start_ns: u64,
     outputs_since_start: u64,
     emitted: u64,
-    last_segment: Option<Segment>,
 }
 
 impl Default for InverseTelecine {
@@ -154,7 +153,6 @@ impl InverseTelecine {
             output_start_ns: 0,
             outputs_since_start: 0,
             emitted: 0,
-            last_segment: None,
         }
     }
 
@@ -163,11 +161,6 @@ impl InverseTelecine {
             / u128::from(self.output_rate_q16);
         self.output_start_ns
             .saturating_add(u64::try_from(elapsed).unwrap_or(u64::MAX))
-    }
-
-    fn drop_fields(&mut self) {
-        self.fields.clear();
-        self.next_input_ns = None;
     }
 
     fn combed_against_anchor(&self, index: usize, geometry: RawVideoGeometry) -> Option<usize> {
@@ -253,7 +246,7 @@ impl InverseTelecine {
                 self.emit_film_frame(geometry, out).await?;
             }
         }
-        self.drop_fields();
+        self.reset_timeline();
         Ok(())
     }
 
@@ -360,15 +353,24 @@ impl AsyncElement for InverseTelecine {
         else {
             return Err(G2gError::CapsMismatch);
         };
-        if self.geometry != Some(geometry) {
-            self.drop_fields();
-        }
         self.geometry = Some(geometry);
         self.top_field_first = *interlace != Interlace::InterleavedBottomFieldFirst;
         self.field_duration_ns = g2g_core::caps::frame_period_ns_or_assumed(framerate) / 2;
         self.output_rate_q16 = film_rate_q16(framerate);
         self.output_caps = Some(output);
         Ok(ConfigureOutcome::Accepted)
+    }
+
+    fn finish_timeline<'a>(
+        &'a mut self,
+        out: &'a mut dyn OutputSink,
+    ) -> Option<BoxFuture<'a, Result<(), G2gError>>> {
+        Some(Box::pin(self.finish(out)))
+    }
+
+    fn reset_timeline(&mut self) {
+        self.fields.clear();
+        self.next_input_ns = None;
     }
 
     fn process<'a>(
@@ -384,21 +386,14 @@ impl AsyncElement for InverseTelecine {
                     self.last_caps = Some(caps);
                 }
                 PipelinePacket::Flush => {
-                    self.drop_fields();
                     self.last_caps = None;
                     out.push(PipelinePacket::Flush).await?;
                 }
-                PipelinePacket::Segment(segment) => {
-                    let same_timeline = self
-                        .last_segment
-                        .is_some_and(|last| lowers_start(&last, &segment));
-                    if !same_timeline {
-                        self.finish(out).await?;
-                    }
-                    self.last_segment = Some(segment);
-                    out.push(PipelinePacket::Segment(segment)).await?;
-                }
                 PipelinePacket::Eos => self.finish(out).await?,
+                gap @ PipelinePacket::Gap { .. } => {
+                    self.finish(out).await?;
+                    out.push(gap).await?;
+                }
                 other => {
                     out.push(other).await?;
                 }
