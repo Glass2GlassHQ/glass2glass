@@ -1550,6 +1550,8 @@ fn parse_video_entry(
         };
     } else if let Some(codec) = boxes(entries).find_map(|(fourcc, _)| mezzanine_codec(*fourcc)) {
         (codec, Vec::new(), None)
+    } else if boxes(entries).any(|(fourcc, _)| is_quicktime_mpeg_video(fourcc)) {
+        (VideoCodec::Mpeg2, Vec::new(), None)
     } else if let Some((format, entry)) = boxes(entries).find_map(|(fourcc, entry)| {
         Some((crate::uncompressedvideo::raw_video_format(*fourcc)?, entry))
     }) {
@@ -1634,6 +1636,21 @@ fn mezzanine_codec(fourcc: [u8; 4]) -> Option<VideoCodec> {
         return Some(VideoCodec::ProRes { variant });
     }
     matches!(&fourcc, b"AVdn" | b"AVdh").then_some(VideoCodec::DnxHd)
+}
+
+// MPEG-1 and MPEG-2 have one codec in g2g, as one decoder plays both
+fn is_quicktime_mpeg_video(fourcc: &[u8; 4]) -> bool {
+    // the QuickTime tags of libavformat's isom_tags.c: MPEG-1, camcorder MPEG-2 and Avid IMX, HDV, IMX, XDCAM
+    matches!(
+        fourcc,
+        b"mpeg" | b"mpg1" | b"m1v " | b"m1v1" | b"mp1v" | b"m2v1" | b"mpg2" | b"mp2v" | b"AVmp"
+            | [b'h', b'd', b'v', b'1'..=b'9' | b'a']
+            | [b'm', b'x', b'3'..=b'5', b'n' | b'p']
+            | [b'x', b'd', b'v', b'1'..=b'9' | b'a'..=b'f']
+            | [b'x', b'd', b'5', b'1' | b'4' | b'5' | b'9' | b'a'..=b'f']
+            | b"xdhd"
+            | b"xdh2"
+    )
 }
 
 // VisualSampleEntry: reserved, data_reference_index and pre_defined fields, then width and height
