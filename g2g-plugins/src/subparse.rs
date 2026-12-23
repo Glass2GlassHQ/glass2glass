@@ -456,7 +456,7 @@ pub(crate) fn frame_of_cue(cue: Cue, timing: FrameTiming, sequence: u64) -> Fram
     frame
 }
 
-#[cfg(feature = "text-wrap")]
+#[cfg(any(feature = "text-wrap", feature = "text-regex"))]
 pub(crate) fn utf8_text() -> Caps {
     Caps::Text {
         format: TextFormat::Utf8,
@@ -464,7 +464,7 @@ pub(crate) fn utf8_text() -> Caps {
 }
 
 // a frame with the placement of `frame` and other text
-#[cfg(feature = "text-wrap")]
+#[cfg(any(feature = "text-wrap", feature = "text-regex"))]
 pub(crate) fn frame_with_text(frame: &Frame, timing: FrameTiming, text: String) -> Frame {
     let is_unchanged = frame.domain.as_system_slice() == Some(text.as_bytes());
     let settings = frame.meta.get::<TextCueMeta>();

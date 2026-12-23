@@ -707,6 +707,8 @@ pub mod ttmlenc;
 mod ttml;
 pub mod webvttenc;
 
+#[cfg(feature = "text-regex")]
+pub mod textregex;
 #[cfg(feature = "text-wrap")]
 pub mod textwrap;
 

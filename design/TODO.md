@@ -520,7 +520,7 @@ unless it says otherwise.
   `switchbin`, `insertbin`, `msesrc`.
 - **IPC:** `proxysink` / `proxysrc`.
 - **gst-plugins-rs:** the hyphenation `dictionary` of `textwrap`, `jsongstenc` / `jsongstparse`,
-  `gstregex`, `ndisrc` / `ndisink`, `originalbuffersave` / `originalbufferrestore`.
+  `ndisrc` / `ndisink`, `originalbuffersave` / `originalbufferrestore`.
 - **Network:** `curlhttpsrc` and the `curl*sink` uploaders, `sctpenc` / `sctpdec`
   outside WebRTC, `avtp*` (IEEE 1722).
 - **Devices:** `dvbsrc` / `dvbbasebin`, `rfbsrc`, `uvcsink`, `v4l2sink`,

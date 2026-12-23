@@ -4830,6 +4830,8 @@ dependencies = [
  "rcgen",
  "re_rav1d",
  "reed-solomon-simd",
+ "regex",
+ "regex-automata",
  "reqwest",
  "retina",
  "rhai",

@@ -3750,6 +3750,7 @@ pub static FEATURE_GATED_ELEMENTS: &[FeatureGatedElement] = &{
         "gifdec" => "gif";
         "colordetect" => "colordetect";
         "textwrap" => "text-wrap";
+        "regex" => "text-regex";
         "dav1ddec" => "dav1d";
         "rav1ddec" => "rav1d";
         "dav2ddec" => "dav2d";
@@ -4161,6 +4162,11 @@ fn register_feature_gated(reg: &mut Registry) {
     reg.register_launch(LaunchFactory::of::<WebPDec>("webpdec", || {
         Box::new(WebPDec::new())
     }));
+    #[cfg(feature = "text-regex")]
+    reg.register_launch(LaunchFactory::of::<crate::textregex::TextRegex>(
+        "regex",
+        || Box::new(crate::textregex::TextRegex::new()),
+    ));
     #[cfg(feature = "text-wrap")]
     reg.register_launch(LaunchFactory::of::<crate::textwrap::TextWrap>(
         "textwrap",

@@ -9,6 +9,7 @@
 //! [`CapsSet`].
 
 use alloc::boxed::Box;
+use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::caps::{
@@ -64,9 +65,14 @@ pub(crate) fn split_top_commas(s: &str) -> Vec<&str> {
     let mut out = Vec::new();
     let mut depth = 0i32;
     let mut quoted = false;
+    let mut escaped = false;
     let mut start = 0;
     for (i, c) in s.char_indices() {
+        if core::mem::take(&mut escaped) {
+            continue;
+        }
         match c {
+            '\\' => escaped = true,
             '"' => quoted = !quoted,
             _ if quoted => {}
             '[' | '{' | '<' => depth += 1,
@@ -97,6 +103,71 @@ fn split_type_cast(value: &str) -> (Option<&str>, &str) {
         Some((type_name, rest)) => (Some(type_name), rest.trim_start()),
         None => (None, value),
     }
+}
+
+/// A GStreamer structure as text: a name and fields, each value without its type
+/// cast and quotes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GstStructure {
+    pub name: String,
+    pub fields: Vec<(String, String)>,
+}
+
+impl GstStructure {
+    /// Read an array of structures as gst writes one in a property value,
+    /// `<[replace-all, pattern="a b", replacement=c], ...>`. `None` when the text is
+    /// no such array.
+    pub fn parse_array(text: &str) -> Option<Vec<GstStructure>> {
+        let items = text.trim().strip_prefix('<')?.strip_suffix('>')?;
+        if items.trim().is_empty() {
+            return Some(Vec::new());
+        }
+        split_top_commas(items)
+            .into_iter()
+            .map(|item| {
+                let (_, item) = split_type_cast(item.trim());
+                if item.starts_with('"') {
+                    return Self::parse(&unquote_field(item)?);
+                }
+                Self::parse(item.strip_prefix('[')?.strip_suffix(']')?)
+            })
+            .collect()
+    }
+
+    fn parse(text: &str) -> Option<GstStructure> {
+        let text = text.trim();
+        let mut parts = split_top_commas(text.strip_suffix(';').unwrap_or(text)).into_iter();
+        let name = String::from(parts.next()?.trim());
+        let fields = parts.map(|field| {
+            let (field_name, value) = field.split_once('=')?;
+            let (_, value) = split_type_cast(value.trim());
+            Some((String::from(field_name.trim()), unquote_field(value)?))
+        });
+        let fields = fields.collect::<Option<_>>()?;
+        (!name.is_empty()).then_some(GstStructure { name, fields })
+    }
+}
+
+fn unquote_field(value: &str) -> Option<String> {
+    let value = match value.strip_prefix('"') {
+        Some(quoted) => quoted.strip_suffix('"')?,
+        None => value,
+    };
+    let mut unquoted = String::with_capacity(value.len());
+    let mut characters = value.chars().peekable();
+    while let Some(character) = characters.next() {
+        // a launch line has already resolved one level of escapes, so `\d` is what is left of `\\d`
+        let escapes_next = character == '\\'
+            && characters
+                .peek()
+                .is_some_and(|next| !next.is_alphanumeric());
+        unquoted.push(if escapes_next {
+            characters.next()?
+        } else {
+            character
+        });
+    }
+    Some(unquoted)
 }
 
 fn parse_field_val(v: &str) -> FieldVal<'_> {

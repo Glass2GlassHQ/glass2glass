@@ -571,6 +571,19 @@ lines, and is reported as latency. The waiting text goes out at the end of the s
 and before a new segment. Styled spans are dropped from a cue whose text changes, since
 they are byte ranges of it, and the placement is kept.
 
+### regex
+
+`regex` (`TextRegex`) replaces what regular expressions match in each cue. `commands` is
+gst's array of structures, `<[replace-all, pattern="...", replacement="..."]>`, read by
+`GstStructure::parse_array` in g2g-core. A command that does not compile or has an
+unknown field is refused, where gst logs it and goes on without it.
+
+With `multi-buffer-mode=compress`, a cue is held back while a pattern can still match
+more text, so words sent one per cue are matched by a pattern of several words. The
+answer comes from the state a lazy DFA of the pattern is in after the text so far. The
+cues go out as one with the time of the last. Held text is also replaced at the end of
+the stream, which gst leaves out.
+
 ### Text digest
 
 `TextDigest` (`textdigest`) joins the `Text{Utf8}` frames of a `window-seconds`
