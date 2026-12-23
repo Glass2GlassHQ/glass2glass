@@ -212,15 +212,57 @@ impl RawInput {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct StreamPosition {
+    flushes: u64,
+    // segments can start again at an earlier pts
+    segments: u64,
+    pts_ns: u64,
+}
+
+#[derive(Debug, Default)]
+struct InputTimeline {
+    flushes: u64,
+    segments: u64,
+    segment_has_pictures: bool,
+}
+
+impl InputTimeline {
+    fn at(&mut self, pts_ns: u64) -> StreamPosition {
+        self.segment_has_pictures = true;
+        StreamPosition {
+            flushes: self.flushes,
+            segments: self.segments,
+            pts_ns,
+        }
+    }
+
+    fn begin_segment(&mut self) {
+        // inputs from two sources can open with different numbers of segments
+        self.segments += u64::from(core::mem::take(&mut self.segment_has_pictures));
+    }
+
+    fn flush(&mut self) {
+        *self = Self {
+            flushes: self.flushes + 1,
+            ..Self::default()
+        };
+    }
+}
+
 #[derive(Debug)]
 enum HeldColor {
-    Frame { frame: Frame, input: RawInput },
+    Frame {
+        frame: Frame,
+        input: RawInput,
+        position: StreamPosition,
+    },
     Control(PipelinePacket),
 }
 
 #[derive(Debug)]
 struct AlphaPlane {
-    pts_ns: u64,
+    position: StreamPosition,
     samples: Vec<u8>,
 }
 
@@ -233,8 +275,10 @@ pub struct AlphaCombine {
     alpha: Option<RawInput>,
     held_color: VecDeque<HeldColor>,
     alpha_planes: VecDeque<AlphaPlane>,
-    // every alpha picture up to this time has arrived
-    alpha_known_to_ns: Option<u64>,
+    color_timeline: InputTimeline,
+    alpha_timeline: InputTimeline,
+    // every alpha picture up to this one has arrived
+    alpha_known_to: Option<StreamPosition>,
     alpha_ended: bool,
     announced: Option<Caps>,
 }
@@ -248,26 +292,31 @@ impl AlphaCombine {
     }
 
     // a frame without an alpha picture takes the one before it, as gst's does
-    fn take_alpha(&mut self, pts_ns: u64) -> Option<&AlphaPlane> {
+    fn take_alpha(&mut self, position: StreamPosition) -> Option<&AlphaPlane> {
         while self
             .alpha_planes
             .get(1)
-            .is_some_and(|plane| plane.pts_ns <= pts_ns)
+            .is_some_and(|plane| plane.position <= position)
         {
             self.alpha_planes.pop_front();
         }
         self.alpha_planes
             .front()
-            .filter(|plane| plane.pts_ns <= pts_ns)
+            .filter(|plane| plane.position <= position)
     }
 
-    fn combine(&mut self, frame: Frame, luma_bytes: usize) -> Result<Frame, G2gError> {
+    fn combine(
+        &mut self,
+        frame: Frame,
+        position: StreamPosition,
+        luma_bytes: usize,
+    ) -> Result<Frame, G2gError> {
         let color = frame
             .domain
             .require_system_slice(short_type_name::<Self>())?;
         let mut picture = Vec::with_capacity(color.len() + luma_bytes);
         picture.extend_from_slice(color);
-        match self.take_alpha(frame.timing.pts_ns) {
+        match self.take_alpha(position) {
             Some(plane) if plane.samples.len() == luma_bytes => {
                 picture.extend_from_slice(&plane.samples)
             }
@@ -281,20 +330,25 @@ impl AlphaCombine {
 
     async fn release_color(&mut self, out: &mut dyn OutputSink) -> Result<(), G2gError> {
         while let Some(held) = self.held_color.pop_front() {
-            let (frame, input) = match held {
+            let (frame, input, position) = match held {
                 HeldColor::Control(packet) => {
                     out.push(packet).await?;
                     continue;
                 }
-                HeldColor::Frame { frame, input } => (frame, input),
+                HeldColor::Frame {
+                    frame,
+                    input,
+                    position,
+                } => (frame, input, position),
             };
-            let alpha_known = self.alpha_ended
-                || self
-                    .alpha_known_to_ns
-                    .is_some_and(|known| known >= frame.timing.pts_ns);
+            let alpha_known =
+                self.alpha_ended || self.alpha_known_to.is_some_and(|known| known >= position);
             if !alpha_known {
-                self.held_color
-                    .push_front(HeldColor::Frame { frame, input });
+                self.held_color.push_front(HeldColor::Frame {
+                    frame,
+                    input,
+                    position,
+                });
                 return Ok(());
             }
             let caps = input.combined_caps();
@@ -302,36 +356,42 @@ impl AlphaCombine {
                 self.announced = Some(caps.clone());
                 out.push(PipelinePacket::CapsChanged(caps)).await?;
             }
-            let combined = self.combine(frame, input.luma_bytes)?;
+            let combined = self.combine(frame, position, input.luma_bytes)?;
             out.push(PipelinePacket::DataFrame(combined)).await?;
         }
         Ok(())
     }
 
     fn take_alpha_packet(&mut self, packet: PipelinePacket) -> Result<(), G2gError> {
-        let pts_ns = match packet {
+        let position = match packet {
             PipelinePacket::DataFrame(frame) => {
                 let input = self.alpha.as_ref().ok_or(G2gError::NotConfigured)?;
+                let position = self.alpha_timeline.at(frame.timing.pts_ns);
                 self.alpha_planes.push_back(AlphaPlane {
-                    pts_ns: frame.timing.pts_ns,
+                    position,
                     samples: input.luma(&frame)?.to_vec(),
                 });
-                frame.timing.pts_ns
+                position
             }
-            PipelinePacket::Gap { pts_ns, .. } => pts_ns,
+            PipelinePacket::Gap { pts_ns, .. } => self.alpha_timeline.at(pts_ns),
+            PipelinePacket::Segment(_) => {
+                self.alpha_timeline.begin_segment();
+                return Ok(());
+            }
             PipelinePacket::Eos => {
                 self.alpha_ended = true;
                 return Ok(());
             }
             PipelinePacket::Flush => {
                 self.alpha_planes.clear();
-                self.alpha_known_to_ns = None;
+                self.alpha_known_to = None;
+                self.alpha_timeline.flush();
                 self.alpha_ended = false;
                 return Ok(());
             }
             _ => return Ok(()),
         };
-        self.alpha_known_to_ns = self.alpha_known_to_ns.max(Some(pts_ns));
+        self.alpha_known_to = self.alpha_known_to.max(Some(position));
         Ok(())
     }
 }
@@ -438,13 +498,23 @@ impl MultiInputElement for AlphaCombine {
                 (Self::COLOR, PipelinePacket::Eos) => {}
                 (Self::COLOR, PipelinePacket::Flush) => {
                     self.held_color.clear();
+                    self.color_timeline.flush();
                     out.push(PipelinePacket::Flush).await?;
                 }
                 // each frame's caps are announced when it is released
                 (Self::COLOR, PipelinePacket::CapsChanged(_)) => {}
                 (Self::COLOR, PipelinePacket::DataFrame(frame)) => {
                     let input = self.color.clone().ok_or(G2gError::NotConfigured)?;
-                    self.held_color.push_back(HeldColor::Frame { frame, input });
+                    let position = self.color_timeline.at(frame.timing.pts_ns);
+                    self.held_color.push_back(HeldColor::Frame {
+                        frame,
+                        input,
+                        position,
+                    });
+                }
+                (Self::COLOR, segment @ PipelinePacket::Segment(_)) => {
+                    self.color_timeline.begin_segment();
+                    self.held_color.push_back(HeldColor::Control(segment));
                 }
                 (Self::COLOR, packet) => self.held_color.push_back(HeldColor::Control(packet)),
                 (_, packet) => self.take_alpha_packet(packet)?,

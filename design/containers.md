@@ -1010,7 +1010,8 @@ the frame as `CodecAlphaMeta`. As in gst, `codecalphademux` splits the two onto
 `src` and `alpha`, each goes through its own decoder, and `alphacombine` joins the
 I420 pictures at the same timestamp into A420. A frame without an alpha picture
 sends a `Gap` on `alpha` and is drawn with the alpha of the frame before it, or
-opaque ahead of the first. Without `codecalphademux` the video plays opaque.
+opaque ahead of the first. A colour picture waits for the alpha of the segment it is in.
+Without `codecalphademux` the video plays opaque.
 
 ### matroskamux
 
@@ -2819,7 +2820,9 @@ function from a pixel to the time it changes, rendered once per frame size to a
 mask of `depth` bits. `border` is the width of the blended edge in mask levels.
 At 512x384 the masks are within 8 of 255 of gst's on a 48-point grid, for every
 transition. gst leaves the last row of its triangle-drawn masks unwritten, g2g
-fills it. An input that ends before the other is replaced with black.
+fills it. An input that ends before the other is replaced with black. An output has the
+timestamp of its `sink1` picture, and the timestamps go on by the frame duration after
+`sink1` ends. A segment that starts again plays the wipe again.
 
 ## videocompare
 

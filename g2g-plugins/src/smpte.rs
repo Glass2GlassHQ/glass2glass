@@ -6,6 +6,7 @@ use core::future::Future;
 use core::pin::Pin;
 
 use alloc::boxed::Box;
+use alloc::collections::VecDeque;
 
 use g2g_core::caps::frame_period_ns_or_assumed;
 use g2g_core::frame::{Frame, FrameTiming};
@@ -14,7 +15,7 @@ use g2g_core::time::NANOS_PER_SECOND;
 use g2g_core::{
     Caps, CapsConstraint, CapsSet, ConfigureOutcome, Dim, ElementMetadata, G2gError,
     InputAggregator, MemoryDomain, MultiInputElement, OutputSink, PipelinePacket, PropError,
-    PropKind, PropValue, PropertySpec, RawVideoFormat,
+    PropKind, PropValue, PropertySpec, RawVideoFormat, Segment,
 };
 
 use crate::paint::blend_u8;
@@ -34,7 +35,14 @@ const NEUTRAL_CHROMA: u8 = 128;
 #[derive(Debug, Clone, Copy)]
 struct OutputClock {
     start_ns: u64,
-    frames: u64,
+    last_ns: u64,
+    next_ns: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct WaitingSegment {
+    segment: Segment,
+    outgoing_frames_ahead: u64,
 }
 
 /// # Example
@@ -54,6 +62,10 @@ pub struct Smpte {
     inputs: InputAggregator<Frame>,
     input_caps: [Option<Caps>; INPUTS],
     clock: Option<OutputClock>,
+    outgoing_queued: u64,
+    outgoing_taken: u64,
+    waiting_segments: VecDeque<WaitingSegment>,
+    segment_began: bool,
     emitted: u64,
 }
 
@@ -71,6 +83,10 @@ impl Smpte {
             inputs: InputAggregator::new(INPUTS),
             input_caps: [None, None],
             clock: None,
+            outgoing_queued: 0,
+            outgoing_taken: 0,
+            waiting_segments: VecDeque::new(),
+            segment_began: false,
             emitted: 0,
         }
     }
@@ -103,22 +119,61 @@ impl Smpte {
     }
 
     // the time of the next output on the outgoing input's timeline, and how far into the wipe it is
-    fn next_output_time(&mut self, first_pts_ns: u64) -> Result<(u64, f64), G2gError> {
+    fn next_output_time(
+        &mut self,
+        timing: FrameTiming,
+        has_outgoing: bool,
+    ) -> Result<(u64, f64), G2gError> {
         let Some(Caps::RawVideo { framerate, .. }) = &self.input_caps[OUTGOING] else {
             return Err(G2gError::NotConfigured);
         };
-        let period_ns = frame_period_ns_or_assumed(framerate);
+        let period_ns = match timing.duration_ns {
+            0 => frame_period_ns_or_assumed(framerate),
+            duration_ns => duration_ns,
+        };
+        let outgoing_pts_ns = timing.pts().filter(|_| has_outgoing);
+        let next_ns = self.clock.map(|clock| clock.next_ns);
+        let goes_back = outgoing_pts_ns
+            .zip(self.clock)
+            .is_some_and(|(pts_ns, clock)| pts_ns <= clock.last_ns);
+        if has_outgoing && core::mem::take(&mut self.segment_began) && goes_back {
+            self.clock = None;
+        }
+        let pts_ns = outgoing_pts_ns
+            .or(next_ns)
+            .or(timing.pts())
+            .unwrap_or_default();
         let clock = self.clock.get_or_insert(OutputClock {
-            start_ns: first_pts_ns,
-            frames: 0,
+            start_ns: pts_ns,
+            last_ns: pts_ns,
+            next_ns: pts_ns,
         });
-        let elapsed_ns = clock.frames.saturating_mul(period_ns);
-        clock.frames += 1;
+        clock.last_ns = pts_ns;
+        clock.next_ns = pts_ns.saturating_add(period_ns);
+        let elapsed_ns = pts_ns.saturating_sub(clock.start_ns);
         let position = match elapsed_ns < self.duration_ns {
             true => elapsed_ns as f64 / self.duration_ns as f64,
             false => 1.0,
         };
-        Ok((clock.start_ns.saturating_add(elapsed_ns), position))
+        Ok((pts_ns, position))
+    }
+
+    fn clear_input(&mut self, input: usize) {
+        self.inputs.clear(input);
+        if input == OUTGOING {
+            self.outgoing_taken = self.outgoing_queued;
+        }
+    }
+
+    async fn send_due_segments(&mut self, out: &mut dyn OutputSink) -> Result<(), G2gError> {
+        while let Some(due) = self
+            .waiting_segments
+            .pop_front_if(|waiting| waiting.outgoing_frames_ahead <= self.outgoing_taken)
+        {
+            self.segment_began = true;
+            out.push(PipelinePacket::Segment(due.segment)).await?;
+        }
+        Ok(())
     }
 
     fn mixed(
@@ -172,8 +227,9 @@ impl Smpte {
             let Some(timing) = timing else {
                 return Ok(());
             };
-            let (pts_ns, position) = self.next_output_time(timing.pts_ns)?;
             let [outgoing, incoming] = domains;
+            let (pts_ns, position) = self.next_output_time(timing, outgoing.is_some())?;
+            self.outgoing_taken += u64::from(outgoing.is_some());
             let outgoing = outgoing.map_or_else(|| self.black_frame(), Ok)?;
             let incoming = incoming.map_or_else(|| self.black_frame(), Ok)?;
             let domain = self.mixed(outgoing, incoming, position)?;
@@ -189,6 +245,7 @@ impl Smpte {
             };
             self.emitted += 1;
             out.push(PipelinePacket::DataFrame(frame)).await?;
+            self.send_due_segments(out).await?;
         }
         Ok(())
     }
@@ -266,7 +323,7 @@ impl MultiInputElement for Smpte {
             return Err(G2gError::CapsMismatch);
         };
         if self.input_caps[input].as_ref() != Some(absolute_caps) {
-            self.inputs.clear(input);
+            self.clear_input(input);
             self.input_caps[input] = Some(absolute_caps.clone());
         }
         Ok(ConfigureOutcome::Accepted)
@@ -287,6 +344,7 @@ impl MultiInputElement for Smpte {
         Box::pin(async move {
             match packet {
                 PipelinePacket::DataFrame(frame) => {
+                    self.outgoing_queued += u64::from(input == OUTGOING);
                     self.inputs.push(input, frame);
                     self.emit_ready(out).await?;
                 }
@@ -297,18 +355,24 @@ impl MultiInputElement for Smpte {
                 PipelinePacket::CapsChanged(caps) => {
                     self.configure_pipeline(input, &caps)?;
                     if input == OUTGOING {
+                        self.send_due_segments(out).await?;
                         out.push(PipelinePacket::CapsChanged(caps)).await?;
                     }
                 }
                 PipelinePacket::Flush => {
-                    self.inputs.clear(input);
+                    self.clear_input(input);
                     if input == OUTGOING {
+                        self.waiting_segments.clear();
                         self.clock = None;
                     }
                 }
                 // output frames are timed on the outgoing input's segment
                 PipelinePacket::Segment(segment) if input == OUTGOING => {
-                    out.push(PipelinePacket::Segment(segment)).await?;
+                    self.waiting_segments.push_back(WaitingSegment {
+                        segment,
+                        outgoing_frames_ahead: self.outgoing_queued,
+                    });
+                    self.send_due_segments(out).await?;
                 }
                 tags @ PipelinePacket::Tags { .. } if input == OUTGOING => {
                     out.push(tags).await?;
