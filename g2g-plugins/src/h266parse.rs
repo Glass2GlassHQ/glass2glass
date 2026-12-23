@@ -74,9 +74,12 @@ impl NalCodec for H266Codec {
                 StartCodeRole::PictureContinuation
             });
         }
+        if nal_type == PH_NUT {
+            return Some(StartCodeRole::PictureHeader);
+        }
         // H.266 7.4.2.4.3: these open an access unit when they follow the last slice of a picture
         Some(match nal_type {
-            OPI_NUT | DCI_NUT | VPS_NUT | SPS_NUT | PPS_NUT | PREFIX_APS_NUT | PH_NUT | AUD_NUT
+            OPI_NUT | DCI_NUT | VPS_NUT | SPS_NUT | PPS_NUT | PREFIX_APS_NUT | AUD_NUT
             | PREFIX_SEI_NUT | RESERVED_NON_VCL_26 | UNSPECIFIED_28 | UNSPECIFIED_29 => {
                 StartCodeRole::Leads
             }
@@ -797,4 +800,46 @@ pub(crate) fn vvcc_record(param_sets: &[&[u8]]) -> Vec<u8> {
 #[cfg(fuzzing)]
 pub fn fuzz_parse(data: &[u8]) {
     let _ = H266Codec::extract_sps_info(data);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::access_unit::access_unit_starts;
+
+    const TRAIL_NUT: u8 = 0;
+
+    fn nal_unit(nal_type: u8) -> Vec<u8> {
+        // layer 0, then the type and temporal id 0, then a payload without a picture header flag
+        Vec::from([0, 0, 0, 1, 0, nal_type << 3 | 1, 0x40])
+    }
+
+    #[test]
+    fn a_picture_header_nal_opens_the_picture_of_the_slices_behind_it() {
+        let slices = [TRAIL_NUT, TRAIL_NUT];
+        let pictures: [&[u8]; 6] = [
+            &[SPS_NUT, PPS_NUT, PH_NUT],
+            &[PH_NUT],
+            &[PREFIX_APS_NUT, PH_NUT],
+            &[PH_NUT, PREFIX_APS_NUT],
+            &[AUD_NUT, PPS_NUT, PH_NUT, PREFIX_SEI_NUT],
+            &[PH_NUT],
+        ];
+        let mut stream = Vec::new();
+        let mut expected = Vec::new();
+        for leading in pictures {
+            expected.push(stream.len());
+            stream.extend(leading.iter().chain(&slices).flat_map(|&nal| nal_unit(nal)));
+        }
+        let starts = access_unit_starts(&stream, true, H266Codec::unit_role);
+        assert_eq!(starts, expected);
+    }
+
+    #[test]
+    fn parameters_between_two_slices_open_no_picture() {
+        let nals = [PH_NUT, TRAIL_NUT, PREFIX_APS_NUT, TRAIL_NUT];
+        let stream: Vec<u8> = nals.into_iter().flat_map(nal_unit).collect();
+        let starts = access_unit_starts(&stream, true, H266Codec::unit_role);
+        assert_eq!(starts, [0]);
+    }
 }
