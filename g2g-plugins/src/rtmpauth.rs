@@ -7,8 +7,8 @@ use alloc::string::{String, ToString};
 
 use md5::{Digest, Md5};
 
+use crate::httpauth::md5_hex;
 use crate::rtmp::RtmpRefusal;
-use crate::rtspclient::md5_hex;
 use crate::textencoding::base64_encode;
 
 const CONNECT_REJECTED: &str = "NetConnection.Connect.Rejected";

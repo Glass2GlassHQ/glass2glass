@@ -82,7 +82,7 @@ cargo check -p g2g-plugins --no-default-features
 | `KvsWebRtcSink` / `KvsWebRtcSrc` (Amazon Kinesis Video Streams WebRTC signalling: SigV4-signed WebSocket, master answers a viewer's offer, TURN from the service) | `webrtc-kvs` | + tokio-tungstenite + serde_json + base64 |
 | `JanusVrSink` / `JanusVrSrc` (publish into or subscribe from a Janus VideoRoom: JSON WebSocket signalling, keepalive, unpublish + leave on EOS) | `webrtc-janus` | + tokio-tungstenite + serde_json |
 | `HttpSrc` (HTTP(S) byte-stream source, its format read from the `Content-Type`) | `http-src` | reqwest |
-| `HttpClientSink` (`httpclientsink`, gst's `souphttpclientsink`: sends a byte stream with PUT requests) | `http-client-sink` | reqwest |
+| `HttpClientSink` (`httpclientsink`, gst's `souphttpclientsink`: sends a byte stream with PUT requests, Basic or Digest authentication) | `http-client-sink` | reqwest |
 | `HlsSrc` (TS + fMP4 / CMAF, live, LL-HLS parts + blocking reload, AES-128 / SAMPLE-AES, a warning when a live playlist stops updating) | `hls` | reqwest + aes |
 | `DashSrc` (`SegmentTemplate` / `SegmentTimeline`, live, CMAF chunked low latency) | `dash` | reqwest + roxmltree |
 | `V4l2Src` | `v4l2` | Linux + V4L2 (`/dev/videoN`) |

@@ -1369,6 +1369,8 @@ pub mod rtspserversink;
 pub mod rtspserversrc;
 #[cfg(feature = "rtsp-server")]
 pub mod rtspserversrcn;
+// Basic and MD5 Digest answers to a WWW-Authenticate challenge, for RTSP and HTTP clients
+mod httpauth;
 // Sans-IO RTSP publishing client (always compiled) and the tokio sink that
 // publishes a pipeline's streams to an RTSP server with ANNOUNCE and RECORD.
 pub mod rtspclient;

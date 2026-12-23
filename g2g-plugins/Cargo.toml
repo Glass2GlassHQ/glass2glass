@@ -820,7 +820,7 @@ mp3-encode = ["std", "dep:libloading"]
 # TLS is rustls on ring with the OS root certificates.
 http-src = ["std", "dep:reqwest", "reqwest/cookies", "tokio/time"]
 # `httpclientsink`: sends a byte stream to an HTTP server with PUT requests.
-http-client-sink = ["http-src", "dep:bytes", "dep:url"]
+http-client-sink = ["http-src", "dep:bytes", "dep:url", "dep:getrandom"]
 # HLS source (HlsSrc): fetches an .m3u8 playlist, selects a variant (simple ABR),
 # and streams its MPEG-TS media segments downstream as a `Caps::ByteStream` for
 # `tsdemux`. Builds on the http-src fetch layer. The playlist parser (`hls`) is

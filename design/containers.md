@@ -2902,6 +2902,9 @@ what is still queued. A failed request is sent again `retries` times,
 `retry-delay` seconds or the server's `Retry-After` apart. Redirects are followed
 in the element, because reqwest repeats a PUT answered with 301 or 302 as a GET.
 Credentials go out as HTTP Basic with every request to the location's origin.
+Once the server answers 401 with an MD5 Digest challenge, the request is sent
+again with a Digest answer, and the later requests carry one too. `httpauth.rs`
+builds both answers, for `rtspclientsink` as well.
 
 `httpsrc`, `hlssrc` and `dashsrc` take `cookies`, a Cookie header value. Its
 pairs go into a reqwest cookie jar for the location's host with `Path=/`, and the

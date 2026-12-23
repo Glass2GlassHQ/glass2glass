@@ -6,12 +6,10 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
-use md5::{Digest, Md5};
-
 use g2g_core::{PropError, PropValue};
 
+use crate::httpauth::{Authorization, Challenge};
 use crate::rtspserver::{RtspMessage, DEFAULT_SESSION_TIMEOUT_SECS};
-use crate::textencoding::{base64_encode, hex_encode};
 
 /// An RTP lower transport a SETUP may request, the subset of gst's
 /// `GstRTSPLowerTrans` g2g implements.
@@ -217,138 +215,11 @@ pub(crate) fn take_location_credentials(url: &mut url::Url) -> Result<Option<Cre
     Ok(Some(credentials))
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Challenge {
-    Basic,
-    Digest {
-        realm: String,
-        nonce: String,
-        opaque: Option<String>,
-        // the server offered `qop=auth`, so the answer carries a client nonce and count
-        qop_auth: bool,
-    },
-}
-
-impl Challenge {
-    fn parse(header: &str) -> Option<Self> {
-        let (scheme, params) = header.split_once(' ').unwrap_or((header, ""));
-        if scheme.eq_ignore_ascii_case("Basic") {
-            return Some(Challenge::Basic);
-        }
-        if !scheme.eq_ignore_ascii_case("Digest") {
-            return None;
-        }
-        let md5 = auth_param(params, "algorithm").is_none_or(|a| a.eq_ignore_ascii_case("MD5"));
-        if !md5 {
-            return None;
-        }
-        let qop = auth_param(params, "qop");
-        let qop_auth = qop.is_some_and(|qop| qop.split(',').any(|q| q.trim() == "auth"));
-        // only auth-int on offer, which hashes the body
-        if qop.is_some() && !qop_auth {
-            return None;
-        }
-        Some(Challenge::Digest {
-            realm: auth_param(params, "realm")?.to_string(),
-            nonce: auth_param(params, "nonce")?.to_string(),
-            opaque: auth_param(params, "opaque").map(str::to_string),
-            qop_auth,
-        })
-    }
-
-    fn authorization(
-        &self,
-        credentials: &Credentials,
-        method: &str,
-        uri: &str,
-        client_nonce: &str,
-        nonce_count: u32,
-    ) -> String {
-        match self {
-            Challenge::Basic => {
-                let pair = format!("{}:{}", credentials.user, credentials.password);
-                format!("Basic {}", base64_encode(pair.as_bytes()))
-            }
-            // RFC 2617 §3.2.2: MD5(MD5(user:realm:password):nonce[:nc:cnonce:qop]:MD5(method:uri))
-            Challenge::Digest {
-                realm,
-                nonce,
-                opaque,
-                qop_auth,
-            } => {
-                let user_hash = md5_hex(&format!(
-                    "{}:{realm}:{}",
-                    credentials.user, credentials.password
-                ));
-                let request_hash = md5_hex(&format!("{method}:{uri}"));
-                let nc = format!("{nonce_count:08x}");
-                let response = if *qop_auth {
-                    md5_hex(&format!(
-                        "{user_hash}:{nonce}:{nc}:{client_nonce}:auth:{request_hash}"
-                    ))
-                } else {
-                    md5_hex(&format!("{user_hash}:{nonce}:{request_hash}"))
-                };
-                let mut header = format!(
-                    "Digest username=\"{}\", realm=\"{realm}\", nonce=\"{nonce}\", uri=\"{uri}\", response=\"{response}\"",
-                    credentials.user
-                );
-                if *qop_auth {
-                    header.push_str(&format!(", qop=auth, nc={nc}, cnonce=\"{client_nonce}\""));
-                }
-                if let Some(opaque) = opaque {
-                    header.push_str(&format!(", opaque=\"{opaque}\""));
-                }
-                header
-            }
-        }
-    }
-}
-
-pub(crate) fn md5_hex(text: &str) -> String {
-    hex_encode(&Md5::digest(text.as_bytes()))
-}
-
-// one `key=value` or `key="value"` parameter of a WWW-Authenticate header
-fn auth_param<'a>(params: &'a str, key: &str) -> Option<&'a str> {
-    let mut rest = params;
-    loop {
-        let (name, after) = rest.split_once('=')?;
-        let after = after.trim_start();
-        // a quoted value can hold commas, and a backslash escapes the next character
-        let (value, next) = match after.strip_prefix('"') {
-            Some(quoted) => {
-                let mut escaped = false;
-                let end = quoted.char_indices().find_map(|(at, c)| {
-                    let closes = c == '"' && !escaped;
-                    escaped = c == '\\' && !escaped;
-                    closes.then_some(at)
-                })?;
-                let tail = &quoted[end + 1..];
-                (
-                    &quoted[..end],
-                    tail.split_once(',').map_or("", |(_, next)| next),
-                )
-            }
-            None => after
-                .split_once(',')
-                .map_or((after.trim(), ""), |(value, next)| (value.trim(), next)),
-        };
-        if name.trim().eq_ignore_ascii_case(key) {
-            return Some(value);
-        }
-        rest = next;
-    }
-}
-
 // the request side of one publishing connection: CSeq numbering, the session id and the authorization answer
 #[derive(Debug)]
 pub struct RtspPublishRequests {
     user_agent: String,
-    credentials: Option<Credentials>,
-    challenge: Option<Challenge>,
-    client_nonce: String,
-    nonce_count: u32,
+    authorization: Option<Authorization>,
     last_cseq: u32,
     session: Option<String>,
     session_timeout_s: u64,
@@ -358,10 +229,7 @@ impl RtspPublishRequests {
     pub fn new(user_agent: String, credentials: Option<Credentials>) -> Self {
         Self {
             user_agent,
-            credentials,
-            challenge: None,
-            client_nonce: String::new(),
-            nonce_count: 0,
+            authorization: credentials.map(Authorization::new),
             last_cseq: 0,
             session: None,
             session_timeout_s: u64::from(DEFAULT_SESSION_TIMEOUT_SECS),
@@ -381,18 +249,9 @@ impl RtspPublishRequests {
         if let Some(session) = &self.session {
             out.push_str(&format!("Session: {session}\r\n"));
         }
-        if let (Some(challenge), Some(credentials)) = (&self.challenge, &self.credentials) {
-            self.nonce_count += 1;
-            out.push_str(&format!(
-                "Authorization: {}\r\n",
-                challenge.authorization(
-                    credentials,
-                    method,
-                    uri,
-                    &self.client_nonce,
-                    self.nonce_count
-                )
-            ));
+        let authorization = self.authorization.as_mut();
+        if let Some(answer) = authorization.and_then(|a| a.answer(method, uri)) {
+            out.push_str(&format!("Authorization: {answer}\r\n"));
         }
         for (key, value) in headers {
             out.push_str(&format!("{key}: {value}\r\n"));
@@ -427,23 +286,14 @@ impl RtspPublishRequests {
         response: &RtspResponse,
         client_nonce: String,
     ) -> Result<(), RtspClientError> {
-        if self.credentials.is_none() {
-            return Err(RtspClientError::CredentialsNeeded);
-        }
-        let challenges: Vec<Challenge> = response
-            .www_authenticate
-            .iter()
-            .filter_map(|header| Challenge::parse(header))
-            .collect();
-        let digest = challenges
-            .iter()
-            .find(|c| matches!(c, Challenge::Digest { .. }));
-        let chosen = digest
-            .or(challenges.first())
-            .ok_or(RtspClientError::UnsupportedChallenge)?;
-        self.challenge = Some(chosen.clone());
-        self.client_nonce = client_nonce;
-        self.nonce_count = 0;
+        let authorization = self
+            .authorization
+            .as_mut()
+            .ok_or(RtspClientError::CredentialsNeeded)?;
+        let offered = response.www_authenticate.iter().map(String::as_str);
+        let challenge =
+            Challenge::strongest(offered).ok_or(RtspClientError::UnsupportedChallenge)?;
+        authorization.accept(challenge, client_nonce);
         Ok(())
     }
 
@@ -481,6 +331,8 @@ pub fn record_transport_udp(client_rtp_port: u16) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::httpauth::md5_hex;
+    use crate::textencoding::base64_encode;
 
     fn response(text: &str) -> RtspResponse {
         RtspResponse::parse(text.as_bytes())
@@ -614,15 +466,6 @@ mod tests {
         assert!(second.contains("nc=00000002"), "{second}");
     }
 
-    #[test]
-    fn quoted_auth_params_keep_their_commas() {
-        let params = r#"realm="a, b", nonce="n\"x", stale=FALSE"#;
-        assert_eq!(auth_param(params, "realm"), Some("a, b"));
-        assert_eq!(auth_param(params, "nonce"), Some(r#"n\"x"#));
-        assert_eq!(auth_param(params, "stale"), Some("FALSE"));
-        assert_eq!(auth_param(params, "opaque"), None);
-    }
-
     #[cfg(any(feature = "rtsp", feature = "rtsp-client-sink"))]
     #[test]
     fn location_credentials_are_decoded_and_removed() {
@@ -636,12 +479,6 @@ mod tests {
         );
         assert_eq!(url.as_str(), "rtsp://cam:8554/live");
         assert_eq!(take_location_credentials(&mut url), Ok(None));
-    }
-
-    #[test]
-    fn md5_hex_matches_a_known_digest() {
-        // RFC 1321 appendix A.5 test suite
-        assert_eq!(md5_hex("abc"), "900150983cd24fb0d6963f7d28e17f72");
     }
 
     #[test]

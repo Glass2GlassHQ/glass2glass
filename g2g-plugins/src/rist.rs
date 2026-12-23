@@ -563,7 +563,8 @@ impl RistExtensionRemover {
     feature = "udp-ingress",
     feature = "udp-egress",
     feature = "rtsp-server",
-    feature = "route"
+    feature = "route",
+    feature = "http-client-sink"
 ))]
 pub(crate) fn random_u32() -> u32 {
     let mut bytes = [0u8; 4];

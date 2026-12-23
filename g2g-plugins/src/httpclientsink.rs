@@ -12,10 +12,11 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use bytes::Bytes;
-use reqwest::header::{CONTENT_RANGE, LOCATION, RETRY_AFTER};
+use reqwest::header::{AUTHORIZATION, CONTENT_RANGE, LOCATION, RETRY_AFTER, WWW_AUTHENTICATE};
 use reqwest::{redirect, Client, Proxy, Response, StatusCode, Url};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
+use url::Position;
 
 use g2g_core::log::{short_type_name, LogName, LogSource};
 use g2g_core::{
@@ -24,8 +25,10 @@ use g2g_core::{
     PipelinePacket, PropError, PropKind, PropValue, PropertySpec,
 };
 
+use crate::httpauth::{Authorization, Challenge};
 use crate::httperror::http_err;
 use crate::httpsrc::{cookie_jar, validate_cookies, COOKIES_PROPERTY};
+use crate::rist::random_u32;
 use crate::rtspclient::{take_location_credentials, Credentials};
 use crate::USER_AGENT;
 
@@ -101,6 +104,13 @@ impl PutFailure {
     }
 }
 
+struct Server {
+    client: Client,
+    location: Url,
+    // Basic until the server asks for Digest
+    authorization: Option<Authorization>,
+}
+
 fn redirect_target(response: &Response) -> Option<Url> {
     if !matches!(
         response.status(),
@@ -114,6 +124,16 @@ fn redirect_target(response: &Response) -> Option<Url> {
     let location = response.headers().get(LOCATION)?.to_str().ok()?;
     let target = response.url().join(location).ok()?;
     matches!(target.scheme(), "http" | "https").then_some(target)
+}
+
+// `None` for any other answer than a 401 that offers Digest
+fn digest_challenge(response: &Response) -> Option<Challenge> {
+    if response.status() != StatusCode::UNAUTHORIZED {
+        return None;
+    }
+    let offered = response.headers().get_all(WWW_AUTHENTICATE).iter();
+    Challenge::strongest(offered.filter_map(|header| header.to_str().ok()))
+        .filter(|challenge| matches!(challenge, Challenge::Digest { .. }))
 }
 
 fn retry_after(response: &Response) -> Option<Duration> {
@@ -138,7 +158,7 @@ impl UploadSettings {
         client.build().map_err(http_err)
     }
 
-    fn credentials(&self) -> Option<Credentials> {
+    fn authorization(&self) -> Option<Authorization> {
         self.user_id
             .clone()
             .map(|user| Credentials {
@@ -146,30 +166,43 @@ impl UploadSettings {
                 password: self.user_pw.clone(),
             })
             .or(self.location_credentials.clone())
+            .map(|credentials| {
+                let mut authorization = Authorization::new(credentials);
+                authorization.accept(Challenge::Basic, String::new());
+                authorization
+            })
     }
 
     // gst sends the first body without a range, and the later ones as `bytes FIRST-LAST/*`
-    async fn put(
-        &self,
-        client: &Client,
-        location: &Url,
-        offset: u64,
-        body: &Bytes,
-    ) -> Result<(), PutFailure> {
-        let mut target = location.clone();
-        for _ in 0..=MAX_REDIRECTS {
-            let mut request = client.put(target.clone()).body(body.clone());
+    async fn put(&self, server: &mut Server, offset: u64, body: &Bytes) -> Result<(), PutFailure> {
+        let mut target = server.location.clone();
+        let mut redirects = 0;
+        let mut answered_challenge = false;
+        loop {
+            let mut request = server.client.put(target.clone()).body(body.clone());
             if offset > 0 {
                 let last = offset + body.len() as u64 - 1;
                 request = request.header(CONTENT_RANGE, format!("bytes {offset}-{last}/*"));
             }
-            let same_origin = target.origin() == location.origin();
-            if let Some(credentials) = self.credentials().filter(|_| same_origin) {
-                request = request.basic_auth(credentials.user, Some(credentials.password));
+            let same_origin = target.origin() == server.location.origin();
+            let mut authorization = server.authorization.as_mut().filter(|_| same_origin);
+            let request_target = &target[Position::BeforePath..Position::AfterQuery];
+            let answer = authorization
+                .as_mut()
+                .and_then(|authorization| authorization.answer("PUT", request_target));
+            if let Some(answer) = answer {
+                request = request.header(AUTHORIZATION, answer);
             }
             let response = request.send().await.map_err(PutFailure::Transport)?;
             if response.status().is_success() {
                 return Ok(());
+            }
+            let challenge = digest_challenge(&response).filter(|_| !answered_challenge);
+            if let Some((authorization, challenge)) = authorization.zip(challenge) {
+                let client_nonce = format!("{:08x}{:08x}", random_u32(), random_u32());
+                authorization.accept(challenge, client_nonce);
+                answered_challenge = true;
+                continue;
             }
             let redirected = redirect_target(&response).filter(|_| self.automatic_redirect);
             let Some(redirected) = redirected else {
@@ -178,26 +211,28 @@ impl UploadSettings {
                     retry_after: retry_after(&response),
                 });
             };
+            if redirects == MAX_REDIRECTS {
+                return Err(PutFailure::TooManyRedirects);
+            }
+            redirects += 1;
             target = redirected;
         }
-        Err(PutFailure::TooManyRedirects)
     }
 
     async fn put_with_retries(
         &self,
-        client: &Client,
-        location: &Url,
+        server: &mut Server,
         offset: u64,
         body: Bytes,
     ) -> Result<(), G2gError> {
         let mut failures = 0;
         loop {
-            let Err(failure) = self.put(client, location, offset, &body).await else {
+            let Err(failure) = self.put(server, offset, &body).await else {
                 return Ok(());
             };
             failures += 1;
             if self.retries != RETRY_FOREVER && failures > self.retries {
-                g2g_error!(self, "PUT to {location} failed: {failure}");
+                g2g_error!(self, "PUT to {} failed: {failure}", server.location);
                 return Err(failure.into_error());
             }
             let mut delay = Duration::from_secs(self.retry_delay_s);
@@ -210,7 +245,8 @@ impl UploadSettings {
             }
             g2g_warn!(
                 self,
-                "PUT to {location} failed: {failure}, retry {failures} in {} s",
+                "PUT to {} failed: {failure}, retry {failures} in {} s",
+                server.location,
                 delay.as_secs()
             );
             tokio::time::sleep(delay).await;
@@ -223,7 +259,11 @@ async fn upload(
     location: Url,
     mut frames: mpsc::Receiver<Vec<u8>>,
 ) -> Result<(), G2gError> {
-    let client = settings.client(&location)?;
+    let mut server = Server {
+        client: settings.client(&location)?,
+        location,
+        authorization: settings.authorization(),
+    };
     let mut offset = 0;
     while let Some(mut body) = frames.recv().await {
         while let Ok(frame) = frames.try_recv() {
@@ -231,7 +271,7 @@ async fn upload(
         }
         let len = body.len() as u64;
         settings
-            .put_with_retries(&client, &location, offset, Bytes::from(body))
+            .put_with_retries(&mut server, offset, Bytes::from(body))
             .await?;
         offset += len;
     }
@@ -494,12 +534,12 @@ static HTTPCLIENTSINK_PROPS: &[PropertySpec] = &[
     PropertySpec::new(
         "user-id",
         PropKind::Str,
-        "user name for HTTP Basic authentication",
+        "user name for HTTP Basic or Digest authentication",
     ),
     PropertySpec::new(
         "user-pw",
         PropKind::Str,
-        "password for HTTP Basic authentication",
+        "password for HTTP Basic or Digest authentication",
     ),
     PropertySpec::new(
         "user-agent",
