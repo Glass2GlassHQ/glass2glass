@@ -1751,6 +1751,13 @@ own, or one past its PTS, which `ctts` version 0 cannot express, decodes when it
 presents. A sample with no duration of its own lasts from the previous sample's
 decode time, since a reordered stream's PTS deltas skip around.
 
+A sample's own duration holds until the next sample's decode time disagrees with the
+end of the track by over 1 ms, the precision of Matroska and FLV timestamps. The
+duration then becomes the time to that next sample, as in ffmpeg and gst, so lost
+frames leave a gap where the stream has it and sound stays beside its video. A sample
+that already left in a fragment keeps its duration, and the next fragment's `tfdt`
+has the right time.
+
 A raw H.26x stream with B frames has no decode times. The parsers place each
 picture's pts by its order count, with the first picture shown at 0, so the frames
 coded ahead of it decode before 0. `h264parse`, `h265parse` and `h266parse` count

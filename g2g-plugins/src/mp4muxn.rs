@@ -298,9 +298,9 @@ pub struct Mp4MuxN {
     prev_dts_ns: Vec<Option<u64>>,
     // ticks where the last sample upstream gave a duration for ends
     prev_end_ticks: Vec<Option<u64>>,
-    /// Per-track last sample when its duration is an estimate, which the next
-    /// sample's decode time replaces.
-    estimated_durations: Vec<Option<EstimatedDuration>>,
+    /// Per-track last sample, whose duration the next sample's decode time
+    /// replaces when it is an estimate or ends elsewhere.
+    last_durations: Vec<Option<LastDuration>>,
     /// Per-track priming the presentation skips (an AAC encoder delay, set by a
     /// demuxer from its source's edit list), written back as an `elst`.
     priming: InputPriming,
@@ -314,6 +314,8 @@ pub struct Mp4MuxN {
     text_end_ns: Vec<u64>,
     // the lateness every track shares, which the file leaves out
     shared_lateness_ns: u64,
+    // the input timestamp at each track's decode time 0
+    media_zero_ns: Vec<u64>,
     // where each track's first sample presents, `None` until it is written
     track_delay_ns: Vec<Option<u64>>,
     header_written: bool,
@@ -604,9 +606,10 @@ fn decode_time_ns(timing: &FrameTiming) -> u64 {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct EstimatedDuration {
+struct LastDuration {
     dts_ns: u64,
     ticks: u32,
+    is_estimate: bool,
 }
 
 #[derive(Debug)]
@@ -758,7 +761,8 @@ impl Mp4MuxN {
             presentation_end: alloc::vec![0; inputs],
             prev_dts_ns: alloc::vec![None; inputs],
             prev_end_ticks: alloc::vec![None; inputs],
-            estimated_durations: alloc::vec![None; inputs],
+            last_durations: alloc::vec![None; inputs],
+            media_zero_ns: alloc::vec![0; inputs],
             priming: InputPriming::new(inputs),
             opening_frames: alloc::vec![OpeningFrames::default(); inputs],
             composition_delays: None,
@@ -1227,9 +1231,8 @@ impl Mp4MuxN {
         }
         let delay_ns = first_dts_ns.saturating_sub(zero_ns);
         self.track_delay_ns[input] = Some(delay_ns);
-        if self.fragmented {
-            self.decode_time[input] = ns_to_ticks(delay_ns, self.timescale(input));
-        }
+        self.media_zero_ns[input] = zero_ns;
+        self.decode_time[input] = ns_to_ticks(delay_ns, self.timescale(input));
     }
 
     // `None` while a reordered track's opening frames wait for the first decode time behind them
@@ -1572,30 +1575,48 @@ impl Mp4MuxN {
         Ok(())
     }
 
-    /// Replace the last sample's estimated duration with the time from it to the
-    /// next sample. A sample that already left in a fragment keeps its estimate,
-    /// and only the next fragment's decode time is corrected.
+    /// Replace the last sample's duration with the time from it to the next
+    /// sample, when it is an estimate or upstream's puts the next sample at another
+    /// time than its own. A sample that already left in a fragment keeps its
+    /// duration, and only the next fragment's decode time is corrected.
     fn measure_last_duration(&mut self, input: usize, next_dts_ns: u64) {
-        let Some(estimated) = self.estimated_durations[input].take() else {
+        let Some(last) = self.last_durations[input].take() else {
             return;
         };
-        if next_dts_ns <= estimated.dts_ns {
+        if next_dts_ns <= last.dts_ns {
             return;
         }
         let timescale = self.timescale(input);
-        let measured =
-            (ns_to_ticks(next_dts_ns, timescale) - ns_to_ticks(estimated.dts_ns, timescale)) as u32;
+        let decode_time = self.decode_time[input];
+        let measured = if last.is_estimate {
+            ns_to_ticks(next_dts_ns, timescale) - ns_to_ticks(last.dts_ns, timescale)
+        } else {
+            // Matroska and FLV timestamps are whole milliseconds, so frames that follow each other can be this far off
+            const TIMESTAMP_GRAIN_NS: u64 = 1_000_000;
+            let next_ticks = ns_to_ticks(
+                next_dts_ns.saturating_sub(self.media_zero_ns[input]),
+                timescale,
+            );
+            if decode_time.abs_diff(next_ticks) <= ns_to_ticks(TIMESTAMP_GRAIN_NS, timescale) {
+                return;
+            }
+            let last_starts = decode_time - u64::from(last.ticks);
+            next_ticks.saturating_sub(last_starts).max(1)
+        };
+        let corrected = |ticks: u64| ticks - u64::from(last.ticks) + measured;
+        self.decode_time[input] = corrected(decode_time);
+        let measured = measured as u32;
         if !self.fragmented {
             if let Some(last) = self.samples.iter_mut().rfind(|s| s.input == input) {
                 last.duration = measured;
             }
             return;
         }
-        let corrected = |ticks: u64| ticks - u64::from(estimated.ticks) + u64::from(measured);
-        self.decode_time[input] = corrected(self.decode_time[input]);
         let pend = &mut self.pending[input];
         if let Some(last) = pend.samples.last_mut() {
             last.duration = measured;
+        }
+        if pend.started || !pend.samples.is_empty() {
             pend.accum_ticks = corrected(pend.accum_ticks);
         }
     }
@@ -1672,7 +1693,7 @@ impl Mp4MuxN {
         // container's end-of-stream trim, which no timestamp delta shows), else the
         // decode-time delta from the previous sample, which a reordered stream's PTS
         // deltas are not, else the codec's nominal frame length. The last two are
-        // estimates until `measure_last_duration` sees the next sample.
+        // estimates until `measure_last_duration` has the next sample.
         let dur_ns = match (frame.timing.duration_ns, self.prev_dts_ns[input]) {
             (d, _) if d > 0 => d,
             (_, Some(prev)) if dts_ns > prev => dts_ns - prev,
@@ -1680,10 +1701,16 @@ impl Mp4MuxN {
         };
         let dur_ns = dur_ns.saturating_sub(u64::from(frame.timing.end_discard_ns));
         self.prev_dts_ns[input] = Some(dts_ns);
+        let is_estimate = frame.timing.duration_ns == 0;
         // text gaps are filled with empty samples, and a chunk leaves before its last duration is known
-        let estimate_is_replaced = frame.timing.duration_ns == 0
-            && self.chunk_duration_ms == 0
-            && !matches!(self.kinds[input], Some(PadKind::Text(_)));
+        let next_dts_replaces_it = if is_estimate {
+            self.chunk_duration_ms == 0
+        } else {
+            // without decode times a reordered picture takes its presentation time
+            !self.fragmented
+                || frame.timing.dts().is_some()
+                || !matches!(self.kinds[input], Some(PadKind::Video { .. }))
+        } && !matches!(self.kinds[input], Some(PadKind::Text(_)));
         // The difference of the rounded end and start, not the rounded length:
         // a 1024-sample AAC frame is 21333333.33 ns, and converting each length
         // on its own loses a tick a frame that piles up as A/V drift.
@@ -1695,9 +1722,10 @@ impl Mp4MuxN {
             .unwrap_or(dts_ticks);
         self.prev_end_ticks[input] = (frame.timing.duration_ns > 0).then_some(end_ticks);
         let duration = end_ticks.saturating_sub(start_ticks) as u32;
-        self.estimated_durations[input] = estimate_is_replaced.then_some(EstimatedDuration {
+        self.last_durations[input] = next_dts_replaces_it.then_some(LastDuration {
             dts_ns,
             ticks: duration,
+            is_estimate,
         });
 
         // A text track has no per-sample timestamp on disk: a cue presents where
@@ -1756,6 +1784,7 @@ impl Mp4MuxN {
         // its own (or one past its PTS, which `ctts` version 0 cannot express)
         // decodes when it presents, the common no-reorder case.
         let decode_time = self.decode_time[input];
+        self.decode_time[input] += u64::from(duration);
         if !self.fragmented {
             #[cfg(feature = "mp4-cenc")]
             let encryption = self
@@ -1820,7 +1849,6 @@ impl Mp4MuxN {
             .max(decode_time + u64::from(composition_offset) + u64::from(duration));
         pend.accum_ticks += duration as u64;
         pend.chunk_ticks += duration as u64;
-        self.decode_time[input] += duration as u64;
 
         // Per-AU mode (target 0): flush immediately, one fragment per access unit.
         if target == 0 && !self.cmaf {
