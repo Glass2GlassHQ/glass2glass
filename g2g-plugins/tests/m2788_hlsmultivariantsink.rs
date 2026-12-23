@@ -22,12 +22,15 @@ use std::process::Command;
 use g2g_core::frame::{FrameTiming, PipelinePacket};
 use g2g_core::graph::NodeKind;
 use g2g_core::runtime::{parse_launch, SourceLoop};
-use g2g_core::{AsyncElement, ByteStreamEncoding, Caps, MultiInputElement, PropValue, TextFormat};
+use g2g_core::{
+    AsyncElement, ByteStreamEncoding, Caps, MultiInputElement, PropValue, Segment, TextFormat,
+};
 use g2g_plugins::hls::{parse, MediaType, Playlist};
 use g2g_plugins::hlsmultivariantsink::HlsMultivariantSink;
 use g2g_plugins::hlssink::HlsSink;
 use g2g_plugins::hlssrc::HlsSrc;
 use g2g_plugins::registry::default_registry;
+use g2g_plugins::subparse::parse_webvtt;
 
 const GOPS: usize = 6;
 const SUBTITLE_INPUT: usize = 3;
@@ -228,6 +231,37 @@ async fn hlssink_writes_cues_as_webvtt_segments() {
         let segment = std::fs::read_to_string(dir.join(format!("sub{index:05}.vtt"))).unwrap();
         assert!(cues.iter().all(|cue| segment.contains(cue)), "{segment}");
     }
+}
+
+// `mpegtsmux` counts the media playlist from its segment start
+#[tokio::test]
+async fn hlssink_counts_cues_from_their_segment_start() {
+    const SEGMENT_START_NS: u64 = 3600 * 1_000_000_000;
+    let dir = work_dir("webvtt-segment");
+    let mut sink = HlsSink::new(dir.join("sub%05d.vtt").to_string_lossy())
+        .with_playlist_location(dir.join("sub.m3u8").to_string_lossy());
+    sink.configure_pipeline(&text_caps()).unwrap();
+    let segment = Segment {
+        start: SEGMENT_START_NS,
+        ..Segment::new()
+    };
+    let (text, timing) = text_cues(2).remove(1);
+    let timing = FrameTiming {
+        pts_ns: timing.pts_ns + SEGMENT_START_NS,
+        ..timing
+    };
+    for packet in [
+        PipelinePacket::Segment(segment),
+        frame(text, timing),
+        PipelinePacket::Eos,
+    ] {
+        sink.process(packet, &mut NullSink).await.unwrap();
+    }
+    let segment = std::fs::read_to_string(dir.join("sub00000.vtt")).unwrap();
+    let start_ns = timing.pts_ns - SEGMENT_START_NS;
+    let cue = parse_webvtt(&segment).remove(0);
+    assert_eq!(cue.start_ns, start_ns, "{segment}");
+    assert_eq!(cue.end_ns, start_ns + timing.duration_ns, "{segment}");
 }
 
 #[tokio::test]

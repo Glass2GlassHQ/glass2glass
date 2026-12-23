@@ -45,8 +45,8 @@ use std::io::Write;
 
 use g2g_core::{
     AsyncElement, ByteStreamEncoding, Caps, CapsConstraint, CapsSet, ConfigureOutcome,
-    ElementMetadata, G2gError, OutputSink, PadTemplate, PadTemplates, PipelinePacket, PropError,
-    PropKind, PropValue, PropertySpec, TextFormat,
+    ElementMetadata, FrameTiming, G2gError, OutputSink, PadTemplate, PadTemplates, PipelinePacket,
+    PropError, PropKind, PropValue, PropertySpec, TextFormat,
 };
 
 use crate::capsmismatch::caps_mismatch;
@@ -100,6 +100,8 @@ pub struct HlsSink {
     open_cues: Vec<u8>,
     cue_window_start_ns: u64,
     last_cue_end_ns: u64,
+    // the muxer of the media playlist counts from its segment start too
+    cue_segment_start_ns: u64,
     fmp4: Fmp4Segmenter,
     written_init_segment: Option<InitSegment>,
     playlist: MediaPlaylist,
@@ -214,6 +216,7 @@ impl HlsSink {
             open_cues: Vec::new(),
             cue_window_start_ns: 0,
             last_cue_end_ns: 0,
+            cue_segment_start_ns: 0,
             fmp4: Fmp4Segmenter::default(),
             written_init_segment: None,
             part_target_ms: 0,
@@ -846,12 +849,14 @@ impl HlsSink {
     }
 
     // windows are cut on time, not on cues, so the playlist also covers the gaps between cues
-    fn push_cue(&mut self, text: &[u8], pts_ns: u64, duration_ns: u64) -> Result<(), G2gError> {
+    fn push_cue(&mut self, text: &[u8], timing: &FrameTiming) -> Result<(), G2gError> {
+        let end_ns = timing.pts_ns.saturating_add(timing.duration_ns);
+        let end_ns = end_ns.saturating_sub(self.cue_segment_start_ns);
+        let pts_ns = timing.pts_ns.saturating_sub(self.cue_segment_start_ns);
         let target = self.target_duration_ns();
         while target > 0 && pts_ns >= self.cue_window_start_ns.saturating_add(target) {
             self.close_cue_window(target)?;
         }
-        let end_ns = pts_ns.saturating_add(duration_ns);
         let block = write_cue_block(
             0,
             pts_ns,
@@ -1052,9 +1057,7 @@ impl AsyncElement for HlsSink {
                             }
                         }
                         SegmentFormat::Fmp4 => self.push_bmff(slice)?,
-                        SegmentFormat::WebVtt => {
-                            self.push_cue(slice, timing.pts_ns, timing.duration_ns)?
-                        }
+                        SegmentFormat::WebVtt => self.push_cue(slice, &timing)?,
                     }
                 }
                 PipelinePacket::Eos => {
@@ -1076,6 +1079,12 @@ impl AsyncElement for HlsSink {
                     if !self.i_frame_playlist_location.is_empty() {
                         self.i_frame_playlist.end_list = true;
                         self.write_i_frame_playlist()?;
+                    }
+                }
+                PipelinePacket::Segment(segment) => {
+                    let cue_written = self.last_cue_end_ns > 0;
+                    if !cue_written {
+                        self.cue_segment_start_ns = segment.start;
                     }
                 }
                 PipelinePacket::CapsChanged(c) => {

@@ -1839,10 +1839,22 @@ bitstream switching sets need, start the video late in ffmpeg by the delay.
 (`TrackTimeline::presentation_time`), as those two packagers do, in the
 `SegmentTimeline`, the `presentationTimeOffset`, the `sidx`, the Period starts and
 the `emsg` times. An audio track's priming comes off the first segment the same way.
+`mpegtsmux`, `mpegpsmux`, `flvmux` and `matroskamux` count each input from its
+`Segment` start, so inputs on different timelines line up, as with the running time in
+gst's muxers. `InputPriming` moves the frames, the SCTE-35 splice times and `hlssink`'s
+WebVTT cues move by the same time, and the `Segment` in force when the file opens is the
+one that counts (`m3194_mux_input_timelines`). An input whose frames decode or present
+ahead of its segment start moves every input later by that much, so none moves against
+the others. The frames of an input that first arrives after a live file opened cannot
+move the ones already written: its frames presented ahead of the output's time 0 are
+dropped, as gst's `mpegtsmux` and `matroskamux` drop every frame ahead of its segment, and
+`flvmux` writes them at the segment start, as gst's does (`m2930_ts_flv_opening_decode_times`).
+An audio track's priming in
+Matroska becomes its `CodecDelay` instead.
 `mpegtsmux` and `flvmux` count the opening frames back the same way
 (`SharedCompositionDelay`). Neither format has an edit list, so every stream of the
 file moves later by the longest of those delays, as ffmpeg does, and SCTE-35 splice
-times with them. `mpegtsmux` output buffers keep the pts the streams came in with, so
+times with them. `mpegtsmux` output buffers have the pts without that delay, so
 `hlssink` and `dashsink` cut and time their segments as before.
 A track whose first dts is ahead of its `Segment` start gets the edit list too, so a
 remux of B-frame video keeps its place against the audio.
@@ -2268,11 +2280,7 @@ from the IDR and the first ADTS header, and writes it as the track's
 sequence-header tag, re-framing video Annex-B to AVCC with keyframes flagged from
 the IDR NAL and audio de-ADTS'd. FLV tag timestamps are decode times, so frames
 interleave by DTS: a B-frame stream's first frame decodes before the audio its
-presentation time follows. FLV timestamps are 32-bit milliseconds, so
-`flvmux` counts each input from its `Segment` start, or from its first frame when that is
-earlier, as `mp4mux` does through `InputPriming`. gst's `flvmux` also uses running time.
-`mpegpsmux` does the same, so inputs on different timelines line up
-(`m3194_mux_input_timelines`). The header flags name only the tracks the pads
+presentation time follows. FLV timestamps are 32-bit milliseconds. The header flags name only the tracks the pads
 carry, so a single-track `flvmux` output is a playable FLV, which is what
 `RtmpSink` publishes. `PreviousTagSize0` follows the header and each tag is
 followed by its own size, so the file ends with the last tag's size: gst's
@@ -3561,7 +3569,8 @@ A `Caps::Text{Utf8}` input, such as `subparse` output, is segmented into WebVTT
 files on fixed `target-duration` windows, so the playlist also covers the time
 between cues. A cue goes into the window it starts in. Each segment opens with
 `WEBVTT` and `X-TIMESTAMP-MAP=MPEGTS:0,LOCAL:00:00:00.000`, which maps cue time 0
-to media time 0, as an fMP4 track starting at `tfdt` 0 has it.
+to media time 0, as an fMP4 track starting at `tfdt` 0 has it. Cue times count from
+the text input's `Segment` start, as the media tracks do.
 
 With `part-target` (milliseconds) `hlssink` writes LL-HLS (RFC 8216bis). Each
 CMAF chunk from `mp4mux chunk-duration` becomes one part file,

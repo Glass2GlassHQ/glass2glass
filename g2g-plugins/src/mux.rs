@@ -203,7 +203,7 @@ impl InputPriming {
         self.segment_stop_ns[input] = stop_ns;
     }
 
-    // the part of a frame's duration past its input's segment stop
+    // the part of a frame's duration past its input's segment stop, before `move_to_track_time`
     #[cfg(feature = "std")]
     pub(crate) fn end_clip_ns(&self, input: usize, pts_ns: u64, duration_ns: u64) -> u64 {
         let Some(stop_ns) = self.segment_stop_ns[input] else {
@@ -233,6 +233,17 @@ impl InputPriming {
         let zero_ns = *self.track_zero_ns[input].get_or_insert(zero_ns);
         timing.pts_ns = pts_ns.saturating_sub(zero_ns);
         timing.map_dts(|dts_ns| dts_ns.saturating_sub(zero_ns));
+    }
+
+    // how far the segment start is past the track's time 0, below 0 when a later segment starts earlier
+    pub(crate) fn segment_lead_ns(&self, input: usize) -> Option<i128> {
+        self.track_zero_ns[input]
+            .map(|zero_ns| i128::from(self.segment_start_ns[input]) - i128::from(zero_ns))
+    }
+
+    // the segment start until the input's first frame settles it
+    pub(crate) fn track_zero_ns(&self, input: usize) -> u64 {
+        self.track_zero_ns[input].unwrap_or(self.segment_start_ns[input])
     }
 
     #[cfg(feature = "metadata")]

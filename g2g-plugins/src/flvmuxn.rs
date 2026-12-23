@@ -52,7 +52,7 @@ use g2g_core::{
 
 use crate::aacparse::{is_leading_aac_config, muxer_access_unit, muxer_audio_specific_config};
 use crate::annexb::{au_is_keyframe, avcc_record, avcc_sample, split_annexb};
-use crate::compositiondelay::SharedCompositionDelay;
+use crate::compositiondelay::{EarlyFrames, SharedCompositionDelay};
 use crate::flacparse::streaminfo_body;
 use crate::flv::{
     tag_flags_declare, EnhancedTrack, FlvCodec, FlvMuxer, FlvTrack, LEGACY_AUDIO_TRACK,
@@ -239,7 +239,7 @@ impl FlvMuxN {
             audio_params: None,
             inits: alloc::vec![None; inputs],
             agg: InputAggregator::new(inputs),
-            composition_delay: SharedCompositionDelay::new(inputs),
+            composition_delay: SharedCompositionDelay::new(inputs, EarlyFrames::WrittenAtZero),
             priming: InputPriming::new(inputs),
             mux: None,
             tags: TagList::new(),
@@ -670,8 +670,11 @@ impl FlvMuxN {
         if self.mux.is_none() {
             self.mux = Some(self.build_mux()?);
         }
-        self.composition_delay
-            .release_into(&mut self.agg, |f| self.deadline.is_due(f, now_ns));
+        self.composition_delay.release_into(
+            &mut self.agg,
+            |input| self.priming.segment_lead_ns(input),
+            |f| self.deadline.is_due(f, now_ns),
+        );
         // FLV tag timestamps are decode times, and `None` sorts first, so a frame with no timestamp is muxed as soon as it reaches the head
         while let Some((track, frame)) = self.agg.take_earliest_or_due_by(
             |f| f.timing.dts().or(f.timing.pts()),

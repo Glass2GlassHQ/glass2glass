@@ -84,7 +84,8 @@ fn unix_seconds() -> u64 {
 #[tokio::test]
 async fn the_channel_and_time_tables_are_written() {
     let video = fixture("av_mpeg2_mp2.mpg");
-    let audio = fixture("ac3_stereo_48000.ac3");
+    // ffmpeg -f lavfi -i "sine=frequency=440:sample_rate=48000:duration=2" -ac 2 -c:a ac3 -b:a 192k
+    let audio = fixture("ac3_stereo_48000_two_seconds.ac3");
     let line = format!(
         "filesrc location={video} ! mpegpsdemux ! m.  filesrc location={audio} ! ac3parse ! m.  \
          atscmux name=m major-channel=7 minor-channel=2 short-name=WG2G-DT"

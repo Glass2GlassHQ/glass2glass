@@ -4,12 +4,22 @@
 
 #![cfg(feature = "std")]
 
+use std::time::Duration;
+
 use g2g_core::frame::{Frame, FrameTiming, PipelinePacket};
 use g2g_core::time::ns_to_ticks;
-use g2g_core::{AsyncElement, AudioFormat, Caps, ChannelLayout, MultiInputElement, VideoCodec};
+use g2g_core::{
+    AsyncElement, AudioFormat, Caps, ChannelLayout, MultiInputElement, PropValue, Segment,
+    VideoCodec,
+};
 use g2g_plugins::flvmuxn::FlvMuxN;
 use g2g_plugins::h264parse::H264Parse;
+use g2g_plugins::matroska::MatroskaDemuxer;
+use g2g_plugins::mkvmuxn::MkvMuxN;
 use g2g_plugins::mpegts::{TsDemuxer, TsMuxer, STREAM_TYPE_H264, TS_PACKET_LEN};
+use g2g_plugins::psdemux::PsDemuxer;
+use g2g_plugins::psmux::PsMux;
+use g2g_plugins::scte35::splice_null;
 use g2g_plugins::tsmuxn::TsMux;
 use g2g_plugins::typefind::elementary_video_caps;
 
@@ -59,28 +69,34 @@ fn frames(sink: CollectSink) -> Vec<(Vec<u8>, FrameTiming)> {
         .collect()
 }
 
-async fn muxed<M: MultiInputElement>(mut mux: M) -> Tracks {
-    let video = parsed_video().await;
-    let audio_caps = Caps::Audio {
+fn audio_caps() -> Caps {
+    Caps::Audio {
         format: AudioFormat::Aac,
         channels: 2,
         sample_rate: 48_000,
         channel_layout: ChannelLayout::UNSPECIFIED,
-    };
+    }
+}
+
+fn audio_timing(index: u64) -> FrameTiming {
+    let pts_ns = index * AAC_FRAME_NS;
+    FrameTiming {
+        pts_ns,
+        dts_ns: pts_ns,
+        duration_ns: AAC_FRAME_NS,
+        keyframe: true,
+        ..FrameTiming::default()
+    }
+}
+
+async fn muxed<M: MultiInputElement>(mut mux: M) -> Tracks {
+    let video = parsed_video().await;
     mux.configure_pipeline(0, &elementary_video_caps(VideoCodec::H264))
         .unwrap();
-    mux.configure_pipeline(1, &audio_caps).unwrap();
+    mux.configure_pipeline(1, &audio_caps()).unwrap();
     let mut out = CollectSink::default();
     for index in 0..AAC_FRAMES {
-        let pts_ns = index * AAC_FRAME_NS;
-        let timing = FrameTiming {
-            pts_ns,
-            dts_ns: pts_ns,
-            duration_ns: AAC_FRAME_NS,
-            keyframe: true,
-            ..FrameTiming::default()
-        };
-        let frame = Frame::from_system_bytes(ADTS_FRAME.to_vec(), timing, index);
+        let frame = Frame::from_system_bytes(ADTS_FRAME.to_vec(), audio_timing(index), index);
         mux.process(1, PipelinePacket::DataFrame(frame), &mut out)
             .await
             .unwrap();
@@ -156,4 +172,208 @@ async fn flv_moves_both_tracks_later_by_the_opening_frames() {
         .map(|tag| tag.timestamp_ms)
         .find(|ms| *ms > 0);
     assert_eq!(first_audio_ms, Some(DELAY_MS as u32));
+}
+
+// live, so the file opens with the video alone, then audio arrives with `lead_ns` of it ahead of its segment start
+async fn muxed_with_late_audio<M: MultiInputElement>(
+    mux: &mut M,
+    audio_configs: &[[u8; 2]],
+    lead_ns: u64,
+) -> CollectSink {
+    mux.configure_pipeline(0, &elementary_video_caps(VideoCodec::H264))
+        .unwrap();
+    mux.configure_pipeline(1, &audio_caps()).unwrap();
+    mux.configure_liveness(true);
+    // long enough for the reordered opening frames to get their decode times
+    mux.set_property("latency", PropValue::Uint(50_000_000))
+        .unwrap();
+    let mut out = CollectSink::default();
+    for config in audio_configs {
+        let frame = Frame::from_system_bytes(config.to_vec(), FrameTiming::default(), 0);
+        mux.process(1, PipelinePacket::DataFrame(frame), &mut out)
+            .await
+            .unwrap();
+    }
+    for (bytes, timing) in parsed_video().await {
+        let frame = Frame::from_system_bytes(bytes, timing, 0);
+        mux.process(0, PipelinePacket::DataFrame(frame), &mut out)
+            .await
+            .unwrap();
+    }
+    const PAST_THE_FIRST_FRAME: Duration = Duration::from_millis(150);
+    std::thread::sleep(PAST_THE_FIRST_FRAME);
+    mux.process(0, PipelinePacket::Tick, &mut out)
+        .await
+        .unwrap();
+    assert!(!out.packets.is_empty(), "the file opened without the audio");
+    let segment = Segment {
+        start: lead_ns,
+        ..Segment::new()
+    };
+    mux.process(1, PipelinePacket::Segment(segment), &mut out)
+        .await
+        .unwrap();
+    for index in 0..AAC_FRAMES {
+        let frame = Frame::from_system_bytes(ADTS_FRAME.to_vec(), audio_timing(index), index);
+        mux.process(1, PipelinePacket::DataFrame(frame), &mut out)
+            .await
+            .unwrap();
+    }
+    for input in 0..2 {
+        mux.process(input, PipelinePacket::Eos, &mut out)
+            .await
+            .unwrap();
+    }
+    out
+}
+
+// where the audio behind its segment start presents, counted from that start
+fn presented_audio_ns(lead_ns: u64) -> Vec<u64> {
+    (0..AAC_FRAMES)
+        .filter_map(|index| (index * AAC_FRAME_NS).checked_sub(lead_ns))
+        .collect()
+}
+
+// one within the video's opening delay, one past it
+const LATE_AUDIO_LEADS_NS: [u64; 2] = [AAC_FRAME_NS, 9 * AAC_FRAME_NS / 2];
+
+fn assert_late_audio_times(
+    name: &str,
+    written_90khz: [Vec<u64>; 2],
+    output_ns: &[u64],
+    lead_ns: u64,
+) {
+    let [video, audio] = written_90khz;
+    let segment_start = *video.iter().min().unwrap();
+    let expected = presented_audio_ns(lead_ns);
+    assert_eq!(audio.len(), expected.len(), "{name}, lead {lead_ns}");
+    for (written, expected_ns) in audio.iter().zip(&expected) {
+        let expected = segment_start + ns_to_ticks(*expected_ns, 90_000);
+        assert!(
+            written.abs_diff(expected) <= 1,
+            "{name}, lead {lead_ns}: audio at {written} and not {expected}"
+        );
+        let in_output = output_ns
+            .iter()
+            .any(|pts_ns| pts_ns.abs_diff(*expected_ns) <= 1);
+        assert!(in_output, "{name}, lead {lead_ns}: {expected_ns} ns");
+    }
+}
+
+#[tokio::test]
+async fn audio_that_starts_after_the_file_stays_in_sync() {
+    for lead_ns in LATE_AUDIO_LEADS_NS {
+        let written = frames(muxed_with_late_audio(&mut TsMux::new(2), &[], lead_ns).await);
+        let mut demux = TsDemuxer::new();
+        for packet in written
+            .iter()
+            .flat_map(|(bytes, _)| bytes.chunks(TS_PACKET_LEN))
+        {
+            demux.push_packet(packet);
+        }
+        demux.flush();
+        let units = demux.take_units();
+        let pts_of = |video: bool| {
+            let units = units
+                .iter()
+                .filter(|unit| (unit.stream_type == STREAM_TYPE_H264) == video);
+            units.filter_map(|unit| unit.pts_90khz).collect()
+        };
+        let output_ns: Vec<u64> = written.iter().map(|(_, timing)| timing.pts_ns).collect();
+        assert_late_audio_times("ts", [pts_of(true), pts_of(false)], &output_ns, lead_ns);
+
+        let written = frames(muxed_with_late_audio(&mut PsMux::new(2), &[], lead_ns).await);
+        let mut demux = PsDemuxer::new();
+        for (bytes, _) in &written {
+            demux.push_data(bytes);
+        }
+        demux.flush().unwrap();
+        let units = demux.take_units();
+        const VIDEO_STREAM: u8 = 0xE0;
+        let pts_of = |video: bool| {
+            let units = units
+                .iter()
+                .filter(|unit| (unit.stream_id == VIDEO_STREAM) == video);
+            units.filter_map(|unit| unit.pts_90khz).collect()
+        };
+        let output_ns: Vec<u64> = written.iter().map(|(_, timing)| timing.pts_ns).collect();
+        assert_late_audio_times("ps", [pts_of(true), pts_of(false)], &output_ns, lead_ns);
+    }
+}
+
+#[tokio::test]
+async fn a_cue_of_a_late_input_counts_from_its_segment_start() {
+    const AFTER_START_NS: u64 = 500_000_000;
+    for lead_ns in LATE_AUDIO_LEADS_NS {
+        let mut mux = TsMux::new(2);
+        let mut out = muxed_with_late_audio(&mut mux, &[], lead_ns).await;
+        let timing = FrameTiming {
+            pts_ns: lead_ns + AFTER_START_NS,
+            ..FrameTiming::default()
+        };
+        let cue = Frame::from_system_bytes(splice_null(), timing, 0);
+        mux.process(1, PipelinePacket::SpliceInfo(cue), &mut out)
+            .await
+            .unwrap();
+        let Some(PipelinePacket::SpliceInfo(moved)) = out.packets.last() else {
+            panic!("no cue behind the muxer");
+        };
+        assert_eq!(moved.timing.pts_ns, AFTER_START_NS, "lead {lead_ns}");
+    }
+}
+
+// AAC-LC, 48 kHz, stereo, 960 samples a frame, which has no ADTS form, so a muxer gets it ahead of the frames
+const RAW_AAC_CONFIG: [u8; 2] = [0x11, 0x94];
+
+fn millis(times_ns: impl IntoIterator<Item = u64>) -> Vec<u64> {
+    times_ns.into_iter().map(|ns| ns / 1_000_000).collect()
+}
+
+fn assert_within_a_millisecond(name: &str, written: &[u64], expected: &[u64]) {
+    assert_eq!(written.len(), expected.len(), "{name}");
+    for (written, expected) in written.iter().zip(expected) {
+        assert!(
+            written.abs_diff(*expected) <= 1,
+            "{name}: {written} and not {expected}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn matroskamux_drops_late_audio_ahead_of_the_file() {
+    for lead_ns in LATE_AUDIO_LEADS_NS {
+        let written =
+            frames(muxed_with_late_audio(&mut MkvMuxN::new(2), &[RAW_AAC_CONFIG], lead_ns).await);
+        let mut demux = MatroskaDemuxer::new();
+        for (bytes, _) in &written {
+            demux.push_data(bytes);
+        }
+        let audio = demux
+            .take_frames()
+            .into_iter()
+            .filter(|frame| frame.track == 2);
+        let audio_ms = millis(audio.map(|frame| frame.pts_ns));
+        let expected_ms = millis(presented_audio_ns(lead_ns));
+        assert_within_a_millisecond("mkv", &audio_ms, &expected_ms);
+    }
+}
+
+// gst's flvmux maps an early time to the segment start
+#[tokio::test]
+async fn flvmux_writes_late_audio_ahead_of_the_file_at_its_segment_start() {
+    const AAC_RAW: u8 = 1;
+    for lead_ns in LATE_AUDIO_LEADS_NS {
+        let written =
+            frames(muxed_with_late_audio(&mut FlvMuxN::new(2), &[RAW_AAC_CONFIG], lead_ns).await);
+        let file: Vec<u8> = written.into_iter().flat_map(|(bytes, _)| bytes).collect();
+        let audio_ms: Vec<u64> = flv_tags(&file)
+            .iter()
+            .filter(|tag| tag.tag_type == TAG_AUDIO && tag.body[1] == AAC_RAW)
+            .map(|tag| u64::from(tag.timestamp_ms))
+            .collect();
+        let expected_ns =
+            (0..AAC_FRAMES).map(|index| (index * AAC_FRAME_NS).saturating_sub(lead_ns));
+        let expected_ms: Vec<u64> = millis(expected_ns).iter().map(|ms| ms + DELAY_MS).collect();
+        assert_within_a_millisecond("flv", &audio_ms, &expected_ms);
+    }
 }

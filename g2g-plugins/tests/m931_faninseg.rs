@@ -274,12 +274,13 @@ async fn a_segment_does_not_disturb_compositing() {
     }
 }
 
-// ---- blast radius: a segment reaching a muxer must change nothing ----
+// ---- a segment reaching a muxer is consumed, not written ----
 
 /// The step-0 contract now delivers `Segment` to every fan-in element, muxers
-/// included. A container's timestamps are already mapped by its own headers, so
-/// a segment arriving must be consumed, not written: the muxed bytes have to be
-/// identical to a run where none arrived.
+/// included. `mp4mux` counts a lone track from its first frame, so its bytes are
+/// identical to a run where none arrived. `matroskamux` and `mpegtsmux` count
+/// from the segment start, so their bytes are identical to a run whose frames
+/// start at 0.
 mod muxers {
     use super::*;
     use g2g_core::AudioFormat;
@@ -341,17 +342,22 @@ mod muxers {
         ))
     }
 
-    /// Drive `mux` over one audio input, optionally handing it a segment first,
-    /// and return the bytes it wrote plus how many segments it forwarded.
-    async fn run(mux: &mut dyn MuxUnderTest, with_segment: bool) -> (Vec<u8>, usize) {
+    /// Drive `mux` over one audio input whose first frame is at `first_pts_ns`,
+    /// optionally handing it a segment first, and return the bytes it wrote plus
+    /// how many segments it forwarded.
+    async fn run(
+        mux: &mut dyn MuxUnderTest,
+        first_pts_ns: u64,
+        with_segment: bool,
+    ) -> (Vec<u8>, usize) {
         let mut sink = Bytes::default();
         mux.configure(0, &aac_caps());
         if with_segment {
-            let seg = Segment::for_flush_seek(&Seek::flush_to(BASE_NS), None);
+            let seg = Segment::for_flush_seek(&Seek::flush_to(first_pts_ns), None);
             mux.feed(0, PipelinePacket::Segment(seg), &mut sink).await;
         }
         for i in 0..4u64 {
-            mux.feed(0, adts(BASE_NS + i * 21_333_333, i), &mut sink)
+            mux.feed(0, adts(first_pts_ns + i * 21_333_333, i), &mut sink)
                 .await;
         }
         mux.feed(0, PipelinePacket::Eos, &mut sink).await;
@@ -386,11 +392,11 @@ mod muxers {
     }
 
     macro_rules! byte_identical {
-        ($name:ident, $ctor:expr, $label:literal) => {
+        ($name:ident, $ctor:expr, $label:literal, $plain_first_pts_ns:expr) => {
             #[tokio::test]
             async fn $name() {
-                let (plain, plain_segs) = run(&mut $ctor, false).await;
-                let (with, with_segs) = run(&mut $ctor, true).await;
+                let (plain, plain_segs) = run(&mut $ctor, $plain_first_pts_ns, false).await;
+                let (with, with_segs) = run(&mut $ctor, BASE_NS, true).await;
                 assert!(!plain.is_empty(), "{} wrote a container", $label);
                 assert_eq!(
                     plain, with,
@@ -410,12 +416,14 @@ mod muxers {
     byte_identical!(
         mkvmux_is_byte_identical,
         g2g_plugins::mkvmuxn::MkvMuxN::new(1),
-        "matroskamux"
+        "matroskamux",
+        0
     );
     byte_identical!(
         tsmux_is_byte_identical,
         g2g_plugins::tsmuxn::TsMux::new(1),
-        "mpegtsmux"
+        "mpegtsmux",
+        0
     );
     // `oggmux` and `flvmux` take no AAC track, so this ADTS fixture cannot drive
     // them; their ignore arm is the same code, and their own muxer suites (which
@@ -423,7 +431,8 @@ mod muxers {
     byte_identical!(
         mp4mux_is_byte_identical,
         g2g_plugins::mp4muxn::Mp4MuxN::new(1),
-        "mp4mux"
+        "mp4mux",
+        BASE_NS
     );
 }
 

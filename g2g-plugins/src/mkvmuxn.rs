@@ -65,6 +65,7 @@ use g2g_core::{
 };
 
 use crate::aacparse::{is_leading_aac_config, muxer_access_unit};
+use crate::compositiondelay::{EarlyFrames, SharedCompositionDelay};
 use crate::dolbyvision::{DolbyVisionConfig, DolbyVisionSignalling, PROFILE_OF_ANOTHER_CODEC};
 use crate::dvbsub::DEFAULT_PAGE_ID;
 use crate::fmp4mux::{avcc_record, hvcc_record, video_sample, VideoGeometry};
@@ -304,6 +305,7 @@ pub struct MkvMuxN {
     // per input, from the video keyframe its CodecPrivate came from
     dolby_vision: Vec<Option<DolbyVisionConfig>>,
     agg: InputAggregator<Frame>,
+    composition_delay: SharedCompositionDelay,
     deadline: LiveMuxDeadline,
     /// Built lazily once every track has its init (the Tracks element needs all).
     mux: Option<MatroskaMuxer>,
@@ -324,6 +326,8 @@ pub struct MkvMuxN {
     /// Per-pad ASS event counter: the `ReadOrder` field leading each block.
     text_seq: Vec<u64>,
     priming: InputPriming,
+    // per input, the `CodecDelay` in the track entry
+    codec_delays_ns: Vec<u64>,
     // the Vorbis or Theora header packets each pad sent before the ones its CodecPrivate needs were all in
     xiph_headers: Vec<Vec<Vec<u8>>>,
 }
@@ -351,6 +355,8 @@ impl MkvMuxN {
             chapters: Vec::new(),
             text_seq: alloc::vec![0; inputs],
             priming: InputPriming::new(inputs),
+            codec_delays_ns: alloc::vec![0; inputs],
+            composition_delay: SharedCompositionDelay::new(inputs, EarlyFrames::Dropped),
             xiph_headers: alloc::vec![Vec::new(); inputs],
         }
     }
@@ -803,14 +809,8 @@ impl MkvMuxN {
         let pts_ns = frame.timing.pts_ns;
         let (sample, is_key) = self.sample_for(input, slice)?;
         let track = self.track_index(input);
-        // a frame running past the segment stop or carrying an end discard is written short, which the muxer turns into DiscardPadding
-        let end_trim_ns = self
-            .priming
-            .end_clip_ns(input, pts_ns, frame.timing.duration_ns)
-            .max(u64::from(frame.timing.end_discard_ns));
-        let duration_ns = frame.timing.duration_ns.saturating_sub(end_trim_ns);
         let mux = self.mux.as_mut().ok_or(G2gError::NotConfigured)?;
-        let bytes = mux.push_frame_on(track, &sample, pts_ns, is_key, duration_ns);
+        let bytes = mux.push_frame_on(track, &sample, pts_ns, is_key, frame.timing.duration_ns);
 
         // Seekable (two-pass) mode: hold the whole file until every input drains.
         if self.settings.seekable {
@@ -1192,8 +1192,7 @@ impl MultiInputElement for MkvMuxN {
         Box::pin(async move {
             let now_ns = wall_clock_ns();
             match packet {
-                PipelinePacket::DataFrame(frame) => {
-                    self.deadline.note_arrival(input, &frame, now_ns);
+                PipelinePacket::DataFrame(mut frame) => {
                     // Capture this track's init from its first AU before queueing.
                     if let Some(s) = frame.domain.as_system_slice() {
                         let tagged_header = self.inits[input].is_none()
@@ -1229,17 +1228,29 @@ impl MultiInputElement for MkvMuxN {
                             return Ok(());
                         }
                     }
-                    self.priming.note_frame(input, frame.timing.pts_ns);
-                    self.agg.push(input, frame);
+                    let timing = &mut frame.timing;
+                    let past_stop_ns =
+                        self.priming
+                            .end_clip_ns(input, timing.pts_ns, timing.duration_ns);
+                    // a frame running past the segment stop or carrying an end discard is written short, which the muxer turns into DiscardPadding
+                    timing.duration_ns = timing
+                        .duration_ns
+                        .saturating_sub(past_stop_ns.max(u64::from(timing.end_discard_ns)));
+                    // Matroska blocks have no decode time
+                    timing.dts_ns = FrameTiming::DTS_NONE;
+                    self.priming.move_to_track_time(input, timing);
+                    self.deadline.note_arrival(input, &frame, now_ns);
+                    self.composition_delay.push(input, frame);
                 }
                 PipelinePacket::Eos => {
                     require_header_config_at_end(
                         short_type_name::<Self>(),
                         input,
                         &self.inits,
-                        self.agg.queued(input),
+                        self.agg.queued(input) + self.composition_delay.waiting(input),
                         self.header_config(input),
                     )?;
+                    self.composition_delay.mark_ended(input);
                     self.agg.mark_ended(input)
                 }
                 // CapsChanged is consumed by the runner's muxer arm; the Tracks
@@ -1298,6 +1309,7 @@ impl MultiInputElement for MkvMuxN {
                     if matches!(self.inits[input], Some(TrackInit::Audio(_))) {
                         let delay_ns = self.priming.priming_ns(input);
                         mux = mux.with_codec_delay(self.track_index(input), delay_ns);
+                        self.codec_delays_ns[input] = delay_ns;
                     }
                 }
                 if self.settings.seekable {
@@ -1308,6 +1320,16 @@ impl MultiInputElement for MkvMuxN {
                 }
                 self.mux = Some(mux);
             }
+            self.composition_delay.release_into(
+                &mut self.agg,
+                |input| {
+                    // players take the track's `CodecDelay` off its block times
+                    let codec_delay_ns = i128::from(self.codec_delays_ns[input]);
+                    let lead_ns = self.priming.segment_lead_ns(input)?;
+                    Some(lead_ns - codec_delay_ns)
+                },
+                |f| self.deadline.is_due(f, now_ns),
+            );
             // Release AUs now safe to emit, in global PTS order.
             while let Some((track, frame)) = self
                 .agg

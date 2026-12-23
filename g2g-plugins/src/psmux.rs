@@ -19,7 +19,7 @@ use g2g_core::{
 
 use crate::aacparse::{is_raw_aac_config, muxer_audio_specific_config};
 use crate::audioframe::ac3_frame_len;
-use crate::compositiondelay::SharedCompositionDelay;
+use crate::compositiondelay::{EarlyFrames, SharedCompositionDelay};
 use crate::livemux::{wall_clock_ns, LiveMuxDeadline, LIVE_MUX_PROPS};
 use crate::mpegts::{
     cadence_due, mpeg_crc32, pes_header, DEFAULT_TABLE_INTERVAL_90KHZ, PES_CLOCK_HZ,
@@ -367,7 +367,7 @@ impl PsMux {
             checked_aac_framing: alloc::vec![false; inputs],
             mux: None,
             aggregator: InputAggregator::new(inputs),
-            composition_delay: SharedCompositionDelay::new(inputs),
+            composition_delay: SharedCompositionDelay::new(inputs, EarlyFrames::Dropped),
             priming: InputPriming::new(inputs),
             deadline: LiveMuxDeadline::default(),
             emitted: 0,
@@ -543,10 +543,11 @@ impl MultiInputElement for PsMux {
                 }
             }
 
-            self.composition_delay
-                .release_into(&mut self.aggregator, |frame| {
-                    self.deadline.is_due(frame, now_ns)
-                });
+            self.composition_delay.release_into(
+                &mut self.aggregator,
+                |input| self.priming.segment_lead_ns(input),
+                |frame| self.deadline.is_due(frame, now_ns),
+            );
             let carries_video = self.codecs.iter().flatten().any(|codec| codec.is_video());
             while let Some((stream, frame)) = self
                 .aggregator

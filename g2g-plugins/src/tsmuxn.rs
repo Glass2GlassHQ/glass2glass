@@ -61,7 +61,7 @@ use crate::aacparse::{
 use crate::atscpsip::{AtscSettings, MAX_MAJOR_CHANNEL, MAX_MINOR_CHANNEL, MAX_SHORT_NAME_UNITS};
 use crate::atsctime::{TimeZone, DEFAULT_TIME_ZONE};
 use crate::audioframe::{ac3_audio_stream_descriptor, eac3_audio_stream_descriptor};
-use crate::compositiondelay::SharedCompositionDelay;
+use crate::compositiondelay::{EarlyFrames, SharedCompositionDelay};
 #[cfg(feature = "std")]
 use crate::dolbyvision::{
     DolbyVisionConfig, DolbyVisionSignalling, ENHANCEMENT_LAYER_NEEDS_A_BASE,
@@ -82,7 +82,9 @@ use crate::mpegts::{
     STREAM_TYPE_METADATA_PES, STREAM_TYPE_MPEG1_AUDIO, STREAM_TYPE_MPEG2_VIDEO,
     STREAM_TYPE_MPEG4P2, STREAM_TYPE_PRIVATE_PES, TAG_KEY_SERVICE_NAME, TAG_KEY_SERVICE_PROVIDER,
 };
-use crate::mux::{audio_track_params, property_named, push_muxed_bytes, refused_input};
+use crate::mux::{
+    audio_track_params, property_named, push_muxed_bytes, refused_input, InputPriming,
+};
 #[cfg(feature = "std")]
 use crate::mux::{keyframe_codec_config, refused_input_because};
 use crate::opusparse::{is_opus_config, parse_opus_head, OPUS_RATE_HZ};
@@ -771,6 +773,7 @@ pub struct TsMux {
     /// Per-input AU buffer; releases the globally earliest-decode-time AU.
     agg: InputAggregator<Frame>,
     composition_delay: SharedCompositionDelay,
+    priming: InputPriming,
     deadline: LiveMuxDeadline,
     emitted: u64,
     /// The cadences, bitrate and identity knobs, applied to the inner `TsMuxer`
@@ -837,7 +840,8 @@ impl TsMux {
             stream_types: alloc::vec![None; inputs],
             mux: None,
             agg: InputAggregator::new(inputs),
-            composition_delay: SharedCompositionDelay::new(inputs),
+            composition_delay: SharedCompositionDelay::new(inputs, EarlyFrames::Dropped),
+            priming: InputPriming::new(inputs),
             deadline: LiveMuxDeadline::default(),
             emitted: 0,
             settings: TsMuxSettings::default(),
@@ -1417,16 +1421,29 @@ impl TsMux {
 
     async fn write_splice_info(
         &mut self,
-        frame: Frame,
+        input: usize,
+        mut frame: Frame,
         out: &mut dyn OutputSink,
     ) -> Result<(), G2gError> {
-        if self.settings.scte35_pid != 0 {
+        let writes_sections = self.settings.scte35_pid != 0;
+        if writes_sections {
             if !self.build_mux()? {
                 return Err(G2gError::NotConfigured);
             }
+            self.composition_delay.release_into(
+                &mut self.agg,
+                |input| self.priming.segment_lead_ns(input),
+                |_| true,
+            );
+        }
+        let shift_ns = self.composition_delay.output_delay_ns(input)
+            - i128::from(self.priming.track_zero_ns(input));
+        if shift_ns != 0 {
+            crate::scte35::shift_splice_info(&mut frame, shift_ns)?;
+        }
+        if writes_sections {
             let muxer = short_type_name::<Self>();
             let section = frame.domain.require_system_slice(muxer)?;
-            self.composition_delay.release_into(&mut self.agg, |_| true);
             let delay_ns = self.composition_delay.delay_ns();
             let delay_90khz = ns_to_ticks(delay_ns, PES_CLOCK_HZ) as i64;
             // the muxer below reports a malformed section
@@ -1693,8 +1710,7 @@ impl MultiInputElement for TsMux {
             let now_ns = wall_clock_ns();
             match packet {
                 // M204: buffer the AU; release the globally earliest below.
-                PipelinePacket::DataFrame(frame) => {
-                    self.deadline.note_arrival(input, &frame, now_ns);
+                PipelinePacket::DataFrame(mut frame) => {
                     // gst's mpegtsmux states a JPEG XS stream's geometry and sampling in its PMT descriptor
                     if let Some(pad) = self.jpeg_xs[input]
                         .as_mut()
@@ -1763,10 +1779,12 @@ impl MultiInputElement for TsMux {
                             &[],
                         )?;
                     }
+                    self.priming.move_to_track_time(input, &mut frame.timing);
+                    self.deadline.note_arrival(input, &frame, now_ns);
                     self.composition_delay.push(input, frame);
                 }
                 PipelinePacket::SpliceInfo(frame) => {
-                    return self.write_splice_info(frame, out).await
+                    return self.write_splice_info(input, frame, out).await
                 }
                 // M22: a per-input Eos lets the merge release AUs held waiting on
                 // this input, and flush its tail; the runner emits the merged Eos.
@@ -1780,7 +1798,10 @@ impl MultiInputElement for TsMux {
                 // A per-input `Segment` maps that stream to running time; a muxed
                 // container carries its own timestamps, so it is consumed rather
                 // than forwarded into the byte stream.
-                PipelinePacket::Segment(_) => return Ok(()),
+                PipelinePacket::Segment(segment) => {
+                    self.priming.note_segment_start(input, segment.start);
+                    return Ok(());
+                }
                 PipelinePacket::Tags { tags, scope } => {
                     self.stream_tags.note(input, &tags, scope);
                     // the tables go out with the first unit, which waits for every input
@@ -1803,8 +1824,11 @@ impl MultiInputElement for TsMux {
                 return Ok(());
             }
 
-            self.composition_delay
-                .release_into(&mut self.agg, |f| self.deadline.is_due(f, now_ns));
+            self.composition_delay.release_into(
+                &mut self.agg,
+                |input| self.priming.segment_lead_ns(input),
+                |f| self.deadline.is_due(f, now_ns),
+            );
             let carries_video = (0..self.inputs).any(|i| self.is_video(i));
             // Drain every AU now safe to emit, in global decode order, writing each
             // to its stream's PID.
@@ -1853,7 +1877,7 @@ impl MultiInputElement for TsMux {
                     frame.timing.keyframe,
                 );
                 let timing = FrameTiming {
-                    // segmenters time segments by the pts the stream came in with
+                    // segmenters time segments without the delay the file adds
                     pts_ns: frame.timing.pts().map_or(FrameTiming::PTS_NONE, |pts_ns| {
                         pts_ns - self.composition_delay.delay_ns()
                     }),

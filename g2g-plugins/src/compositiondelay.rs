@@ -181,7 +181,7 @@ struct OpeningTrack {
 
 impl OpeningTrack {
     fn may_still_be_timed(&self) -> bool {
-        if self.reordering_codec.is_none() || self.ended {
+        if self.ended {
             return false;
         }
         self.frames.is_empty()
@@ -191,21 +191,54 @@ impl OpeningTrack {
     }
 }
 
+#[derive(Debug)]
+struct SettledDelays {
+    tracks: Vec<CompositionDelay>,
+    without_a_stamped_frame: Vec<bool>,
+    // the time at the start of each track that lies before the output buffers' time 0
+    ahead_of_output_ns: Vec<u64>,
+    // where every input's segment start is in the file
+    segment_start_ns: u64,
+    longest_lead_ns: u64,
+}
+
+impl SettledDelays {
+    // the delays are in frames already written, so a longer lead cuts the start of the late track
+    fn place_late_track(&mut self, input: usize, lead_ns: i128) {
+        let ahead_ns = (lead_ns - i128::from(self.longest_lead_ns)).max(0);
+        let delay_ns = i128::from(self.segment_start_ns) - lead_ns + ahead_ns;
+        self.tracks[input].delay_ns = delay_ns as u64;
+        self.ahead_of_output_ns[input] = ahead_ns as u64;
+        self.without_a_stamped_frame[input] = false;
+    }
+}
+
+// a frame presented ahead of the output's time 0, on an input that starts after the file opened
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EarlyFrames {
+    // gst's mpegtsmux and matroskamux clip a frame ahead of its segment
+    Dropped,
+    // gst's flvmux writes it at the segment start
+    WrittenAtZero,
+}
+
 // ffmpeg moves every track of a file later by the same time, so the opening frames decode at 0 or after and the tracks stay in sync
 #[derive(Debug)]
 pub(crate) struct SharedCompositionDelay {
     tracks: Vec<OpeningTrack>,
     waiting: Vec<(usize, Frame)>,
-    // one per track, `None` until every track's opening frames have decode times
-    settled: Option<Vec<CompositionDelay>>,
+    // `None` until every track has a frame and its opening frames have decode times
+    settled: Option<SettledDelays>,
+    early_frames: EarlyFrames,
 }
 
 impl SharedCompositionDelay {
-    pub(crate) fn new(inputs: usize) -> Self {
+    pub(crate) fn new(inputs: usize, early_frames: EarlyFrames) -> Self {
         Self {
             tracks: alloc::vec![OpeningTrack::default(); inputs],
             waiting: Vec::new(),
             settled: None,
+            early_frames,
         }
     }
 
@@ -243,35 +276,69 @@ impl SharedCompositionDelay {
         self.waiting.iter().filter(|(of, _)| *of == input).count()
     }
 
-    // moves the frames whose decode times are settled into `aggregator`
+    // moves the frames whose decode times are settled into `aggregator`, `segment_lead_ns` is how far an input's segment start is past its time 0, `None` before its first stamped frame
     pub(crate) fn release_into(
         &mut self,
         aggregator: &mut InputAggregator<Frame>,
+        segment_lead_ns: impl Fn(usize) -> Option<i128>,
         is_due: impl Fn(&Frame) -> bool,
     ) {
+        let first_stamped = || {
+            let mut frames = self.waiting.iter().map(|(_, frame)| frame);
+            frames.find(|frame| frame.timing.pts().is_some())
+        };
         let still_opening = self.settled.is_none()
             && self.tracks.iter().any(OpeningTrack::may_still_be_timed)
-            && !self.waiting.iter().any(|(_, frame)| is_due(frame));
+            && !first_stamped().is_some_and(is_due);
         if still_opening {
             return;
         }
         let tracks = &self.tracks;
-        let settled = self.settled.get_or_insert_with(|| shared_delays(tracks));
+        let settled = self
+            .settled
+            .get_or_insert_with(|| shared_delays(tracks, &segment_lead_ns));
         for (input, mut frame) in self.waiting.drain(..) {
-            settled[input].apply(&mut frame.timing);
+            if settled.without_a_stamped_frame[input] {
+                if let Some(lead_ns) = segment_lead_ns(input) {
+                    settled.place_late_track(input, lead_ns);
+                }
+            }
+            let ahead_ns = settled.ahead_of_output_ns[input];
+            if let Some(pts_ns) = frame.timing.pts() {
+                if pts_ns < ahead_ns && self.early_frames == EarlyFrames::Dropped {
+                    continue;
+                }
+                frame.timing.pts_ns = pts_ns.saturating_sub(ahead_ns);
+                frame
+                    .timing
+                    .map_dts(|dts_ns| dts_ns.saturating_sub(ahead_ns));
+            }
+            settled.tracks[input].apply(&mut frame.timing);
             aggregator.push(input, frame);
         }
     }
 
+    // how much later a frame is in the file than in the muxer's output buffers
     pub(crate) fn delay_ns(&self) -> u64 {
-        self.settled
-            .as_ref()
-            .and_then(|delays| delays.first())
-            .map_or(0, |delay| delay.delay_ns)
+        self.settled.as_ref().map_or(0, |settled| {
+            settled.segment_start_ns - settled.longest_lead_ns
+        })
+    }
+
+    // how much later the muxer's output buffers have a frame than its own track does
+    pub(crate) fn output_delay_ns(&self, input: usize) -> i128 {
+        self.settled.as_ref().map_or(0, |settled| {
+            i128::from(settled.tracks[input].delay_ns)
+                - i128::from(settled.ahead_of_output_ns[input])
+                - i128::from(self.delay_ns())
+        })
     }
 }
 
-fn shared_delays(tracks: &[OpeningTrack]) -> Vec<CompositionDelay> {
+fn shared_delays(
+    tracks: &[OpeningTrack],
+    segment_lead_ns: impl Fn(usize) -> Option<i128>,
+) -> SettledDelays {
     let mut delays: Vec<CompositionDelay> = tracks
         .iter()
         .map(|track| {
@@ -282,13 +349,32 @@ fn shared_delays(tracks: &[OpeningTrack]) -> Vec<CompositionDelay> {
                 })
         })
         .collect();
-    let shared_ns = delays.iter().map(|delay| delay.delay_ns).max().unwrap_or(0);
-    for delay in &mut delays {
-        let added_ns = shared_ns - delay.delay_ns;
+    let stamped_leads_ns: Vec<Option<i128>> = (0..tracks.len()).map(segment_lead_ns).collect();
+    let leads_ns: Vec<i128> = stamped_leads_ns
+        .iter()
+        .map(|lead_ns| lead_ns.unwrap_or(0))
+        .collect();
+    let longest_lead_ns = leads_ns.iter().copied().max().unwrap_or(0).max(0);
+    let segment_start_ns = delays
+        .iter()
+        .zip(&leads_ns)
+        .map(|(delay, lead_ns)| i128::from(delay.delay_ns) + lead_ns)
+        .max()
+        .unwrap_or(0)
+        .max(0);
+    for (delay, lead_ns) in delays.iter_mut().zip(&leads_ns) {
+        let track_delay_ns = (segment_start_ns - lead_ns) as u64;
+        let added_ns = track_delay_ns - delay.delay_ns;
         for dts_ns in &mut delay.opening_dts_ns {
             *dts_ns = dts_ns.saturating_add(added_ns);
         }
-        delay.delay_ns = shared_ns;
+        delay.delay_ns = track_delay_ns;
     }
-    delays
+    SettledDelays {
+        tracks: delays,
+        without_a_stamped_frame: stamped_leads_ns.iter().map(Option::is_none).collect(),
+        ahead_of_output_ns: alloc::vec![0; tracks.len()],
+        segment_start_ns: segment_start_ns as u64,
+        longest_lead_ns: longest_lead_ns as u64,
+    }
 }
