@@ -6,6 +6,12 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M3037: the H.264, H.265, AV1, MPEG-1/2, MPEG-4 and VC-1 parsers send the picture they hold before a new segment.
+- M3036: `avenc_aac` and `mfaacenc` keep the timestamps of their input.
+- M3035: `opusenc` and `avenc_aac` encode a decoder's audio whose channel count is known only once it decodes.
+- M3034: video decoders clip a picture to the segment it was fed under, and send a new segment after the pictures ahead of it.
+- M3032: `mxfmux` writes ProRes pictures.
+- M3031: `mxfmux` writes JPEG 2000 pictures.
 - M2970: `mfh264dec` and `mfh265dec` decode in low latency mode by default, `low-latency=false` turns it off.
 - M2969: `mfh264dec` and `mfh265dec` output the cropped picture, and `mfh265dec` opens the Store's HEVC decoder.
 - M2968: `mfh264dec` and `mfh265dec` keep the input timestamp instead of rounding it to 100 ns.
