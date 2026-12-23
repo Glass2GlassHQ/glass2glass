@@ -59,7 +59,7 @@ use crate::aacparse::{
     muxer_audio_specific_config, opens_loas_frame,
 };
 use crate::atscpsip::{AtscSettings, MAX_MAJOR_CHANNEL, MAX_MINOR_CHANNEL, MAX_SHORT_NAME_UNITS};
-use crate::audioframe::ac3_audio_stream_descriptor;
+use crate::audioframe::{ac3_audio_stream_descriptor, eac3_audio_stream_descriptor};
 use crate::compositiondelay::SharedCompositionDelay;
 #[cfg(feature = "std")]
 use crate::dolbyvision::{DolbyVisionConfig, DolbyVisionSignalling, PROFILE_OF_ANOTHER_CODEC};
@@ -803,8 +803,8 @@ pub struct TsMux {
     sample_aes: Vec<Option<SampleAesPad>>,
     // `None` for an MPEG-TS that is not ATSC
     atsc: Option<AtscSettings>,
-    // per input, whether an ATSC stream's PMT entry has its AC-3 descriptor
-    ac3_declared: Vec<bool>,
+    // per input, whether an ATSC stream's PMT entry has its AC-3 or E-AC-3 descriptor
+    atsc_audio_declared: Vec<bool>,
 }
 
 impl TsMux {
@@ -846,11 +846,11 @@ impl TsMux {
             #[cfg(feature = "sample-aes")]
             sample_aes: (0..inputs).map(|_| None).collect(),
             atsc: None,
-            ac3_declared: alloc::vec![false; inputs],
+            atsc_audio_declared: alloc::vec![false; inputs],
         }
     }
 
-    // MPEG-2 or H.264 video and AC-3 audio with the A/65 channel and time tables
+    // MPEG-2 or H.264 video and AC-3 or E-AC-3 audio with the A/65 channel and time tables
     pub fn atsc(inputs: usize) -> Self {
         Self {
             atsc: Some(AtscSettings::default()),
@@ -862,25 +862,38 @@ impl TsMux {
         let stream_type = stream_type_for(caps, self.klv_sync)?;
         let in_atsc = matches!(
             stream_type,
-            STREAM_TYPE_MPEG2_VIDEO | STREAM_TYPE_H264 | STREAM_TYPE_AC3
+            STREAM_TYPE_MPEG2_VIDEO | STREAM_TYPE_H264 | STREAM_TYPE_AC3 | STREAM_TYPE_EAC3
         );
         (self.atsc.is_none() || in_atsc).then_some(stream_type)
     }
 
-    // A/53 part 3 puts the AC-3 descriptor in the PMT, and its fields come from the first frame
-    fn declare_atsc_ac3(&mut self, input: usize, frame: &Frame) -> Result<(), G2gError> {
-        let is_ac3 = self.stream_types[input] == Some(STREAM_TYPE_AC3);
-        if self.atsc.is_none() || !is_ac3 || self.ac3_declared[input] || !self.build_mux()? {
+    // A/53 puts the audio descriptor in the PMT, and its fields come from the first frame
+    fn declare_atsc_audio(&mut self, input: usize, frame: &Frame) -> Result<(), G2gError> {
+        if self.atsc.is_none() || self.atsc_audio_declared[input] {
+            return Ok(());
+        }
+        let descriptor_of = match self.stream_types[input] {
+            Some(STREAM_TYPE_AC3) => ac3_audio_stream_descriptor,
+            Some(STREAM_TYPE_EAC3) => eac3_audio_stream_descriptor,
+            _ => return Ok(()),
+        };
+        if !self.build_mux()? {
             return Ok(());
         }
         let first = frame
             .domain
             .require_system_slice(short_type_name::<Self>())?;
-        let descriptor = ac3_audio_stream_descriptor(first).ok_or(G2gError::CapsMismatch)?;
+        let descriptor = descriptor_of(first).ok_or_else(|| {
+            g2g_error!(
+                Target::category(short_type_name::<Self>()),
+                "input {input} has no ATSC audio descriptor: it is no whole frame, or its E-AC-3 stream has several services"
+            );
+            G2gError::CapsMismatch
+        })?;
         if let Some(mux) = self.mux.as_mut() {
-            mux.set_stream_ac3_audio(input, &descriptor);
+            mux.append_stream_identity(input, &descriptor);
         }
-        self.ac3_declared[input] = true;
+        self.atsc_audio_declared[input] = true;
         Ok(())
     }
 
@@ -1462,7 +1475,7 @@ impl MultiInputElement for TsMux {
             return ElementMetadata::new(
                 "ATSC transport stream muxer",
                 "Codec/Muxer",
-                "Muxes video and AC-3 audio into an ATSC transport stream",
+                "Muxes video and AC-3 or E-AC-3 audio into an ATSC transport stream",
                 crate::AARON_BOXER,
             );
         }
@@ -1656,7 +1669,7 @@ impl MultiInputElement for TsMux {
                     if let Some(s) = frame.domain.as_system_slice() {
                         self.declare_sample_aes(input, s)?;
                     }
-                    self.declare_atsc_ac3(input, &frame)?;
+                    self.declare_atsc_audio(input, &frame)?;
                     // the PMT's Opus descriptor states the channel count
                     if let Some(channels) = self.opus[input] {
                         audio_track_params(

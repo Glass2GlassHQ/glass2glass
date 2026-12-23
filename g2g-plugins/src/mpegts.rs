@@ -3824,8 +3824,10 @@ impl TsMuxer {
     }
 
     // the PMT goes out with the first access unit, so this only takes effect before it
-    pub(crate) fn set_stream_ac3_audio(&mut self, index: usize, descriptor: &[u8]) {
-        self.streams[index].replace_identity(&[AC3_REGISTRATION, descriptor].concat());
+    pub(crate) fn append_stream_identity(&mut self, index: usize, descriptor: &[u8]) {
+        let stream = &mut self.streams[index];
+        let identity = [&stream.es_info[..stream.identity_len], descriptor].concat();
+        stream.replace_identity(&identity);
     }
 
     /// Emit the SDT (PID 0x11, `table_id` 0x42), one service entry per program

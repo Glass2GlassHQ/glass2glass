@@ -363,7 +363,8 @@ libraries installed.
   names appears, once a launch line can link a pad that appears at run time.
 - **AVC-Intra in MOV:** files whose samples carry no SPS and PPS, which ffmpeg fills
   in from its own table.
-- **`atscmux`:** E-AC-3 audio with its PMT descriptor (tag 0xCC), the event tables
+- **`atscmux`:** E-AC-3 streams with associated services in independent
+  substreams 1 to 3, which needs their `bsmod`, the event tables
   (EIT, ETT), a rating table (RRT), and the day and hour of the next daylight
   saving change in the STT.
 - **`mxfmux`:** VC-3 and D-10 pictures, A-law and AES3 sound,

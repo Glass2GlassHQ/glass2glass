@@ -483,6 +483,41 @@ pub(crate) fn ac3_audio_stream_descriptor(frame: &[u8]) -> Option<alloc::vec::Ve
     Some(descriptor)
 }
 
+// the ATSC E-AC-3 descriptor of the stream `unit` belongs to, `None` with an associated service in the stream
+pub(crate) fn eac3_audio_stream_descriptor(unit: &[u8]) -> Option<alloc::vec::Vec<u8>> {
+    const DESC_TAG_EAC3_AUDIO_STREAM: u8 = 0xCC;
+    const DUAL_MONO: u32 = 1;
+    const STEREO: u32 = 2;
+    const UP_TO_FIVE_ONE: u32 = 4;
+    const ABOVE_FIVE_ONE: u32 = 5;
+    let access_unit = eac3_access_unit(unit)?;
+    let [program] = access_unit.programs[..] else {
+        return None;
+    };
+    let number_of_channels = match program.acmod {
+        _ if program.chan_loc != 0 => ABOVE_FIVE_ONE,
+        0 => DUAL_MONO,
+        1 => 0,
+        2 => STEREO,
+        _ => UP_TO_FIVE_ONE,
+    };
+    let mut w = crate::annexb::BitWriter::default();
+    w.write_bits(1, 1); // reserved
+    w.write_bits(1, 1); // bsid_flag
+    w.write_bits(0, 1 + 1 + 1 + 3); // mainid, asvc, mixinfoexists, substreams 1 to 3
+    w.write_bits(1, 1); // reserved
+    w.write_bits(1, 1); // full_service_flag
+    w.write_bits(0, 3); // audio_service_type, complete main
+    w.write_bits(number_of_channels, 3);
+    w.write_bits(0, 2); // no language codes
+    w.write_bits(1, 1); // reserved
+    w.write_bits(u32::from(ac3_bsid(unit)?), 5);
+    let body = w.into_bytes();
+    let mut descriptor = alloc::vec![DESC_TAG_EAC3_AUDIO_STREAM, body.len() as u8];
+    descriptor.extend(body);
+    Some(descriptor)
+}
+
 /// Length in bytes of the AC-3 syncframe starting at `buf`, for the callers that
 /// only split a stream into frames.
 pub(crate) fn ac3_frame_len(buf: &[u8]) -> Option<usize> {
@@ -1334,6 +1369,18 @@ mod locate_frame_tests {
         let unit = super::eac3_access_unit(&stream).expect("the access unit parses");
         assert!(unit.ended);
         assert!(unit.len < stream.len());
+    }
+
+    #[test]
+    fn the_atsc_descriptor_counts_channels_and_refuses_a_second_service() {
+        let descriptor = super::eac3_audio_stream_descriptor;
+        let unit = blu_ray_access_unit();
+        assert_eq!(descriptor(&unit), Some(vec![0xCC, 3, 0xC0, 0xC5, 0x26]));
+        // independent substreams 0 and 1, both 3/2 with an LFE channel
+        let main = [0x0B, 0x77, 0x00, 0x03, 0x3F, 0x80, 0x00, 0x00];
+        let associated = [0x0B, 0x77, 0x08, 0x03, 0x3F, 0x80, 0x00, 0x00];
+        assert_eq!(descriptor(&main), Some(vec![0xCC, 3, 0xC0, 0xC4, 0x30]));
+        assert_eq!(descriptor(&[main, associated].concat()), None);
     }
 
     #[cfg(feature = "std")]

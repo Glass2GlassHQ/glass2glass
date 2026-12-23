@@ -521,8 +521,8 @@ routes.
 
 ### ATSC
 
-`atscmux` is `TsMux::atsc`: `mpegtsmux` limited to the MPEG-2, H.264 and AC-3
-streams of ATSC 1.0. The A/65 tables go out on PID 0x1FFB on the `si-interval`
+`atscmux` is `TsMux::atsc`: `mpegtsmux` limited to the MPEG-2, H.264, AC-3
+and E-AC-3 streams of ATSC. The A/65 tables go out on PID 0x1FFB on the `si-interval`
 cadence, and no SDT is written. `atscpsip.rs` builds them. The TVCT has one
 virtual channel per program, numbered `major-channel` and `minor-channel` plus
 the program's index. The channel name is the program's service name from its
@@ -531,7 +531,10 @@ lists the program's PIDs. The MGT lists the TVCT and its size. The STT is the
 wall clock at the first access unit plus the stream time since then, as GPS
 seconds with the leap second offset that `dashsink`'s ATSC 3.0 table also uses.
 An AC-3 stream's PMT entry has the A/52 audio stream descriptor, read from the
-stream's first frame, behind the `AC-3` registration.
+stream's first frame, behind the `AC-3` registration. An E-AC-3 stream has the
+ATSC E-AC-3 descriptor (tag 0xCC) behind the `EAC3` one, always as a complete
+main service. An E-AC-3 stream with a second independent substream is refused,
+because the descriptor has to name that substream's service.
 
 gst's `atscmux` writes an MGT with no entries, an STT with time 0 and no channel
 table.
