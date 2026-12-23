@@ -330,6 +330,8 @@ whenever the text on screen changes, without a duration, and an empty one when i
 erased. That covers pop-on, roll-up and paint-on captions alike. A `Gap` follows each
 access unit, so the overlay's PTS merge releases the picture at once. `TextOverlayN`
 keeps text without a duration until the next text arrives, as gst's `textoverlay` does.
+On a live pipeline it drops a cue once it is over. On a file it keeps them all, since a
+subtitle file beside the video is not read again after a seek.
 `playbin` sets the property. A CEA-708 caption appears when the last packet of its
 commands is in.
 A caption's bytes are spread over the pictures in display order while access units
@@ -401,8 +403,9 @@ before each access unit's first VCL slice. It encodes CEA-608 by default or
 CEA-708 via `CcInsert::cea708`. The video provides the frame clock: the encoder's
 bytes go to the pictures in display order, a cue starting at the first picture it
 covers, so an access unit with later pictures ahead of it waits in
-`CaptionedUnits` until its picture's turn. A cue is erased when its window ends,
-and a warning fires if cues
+`CaptionedUnits` until its picture's turn. A cue is erased when its window ends, one
+without a duration when the next text comes (`subparse::cue_of_frame`, shared with
+`TextOverlayN`), and at a seek. A warning fires if cues
 arrive against an untimed video source, where the merge would drop them.
 `CcInsert::cea608_roll_up(rows)` types each cue's words onto a roll-up window and
 never erases at a cue's end, so one-word cues from `whispertranscribe

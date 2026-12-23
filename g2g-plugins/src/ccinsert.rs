@@ -32,7 +32,7 @@ use g2g_core::{
 
 use crate::captionedunits::CaptionedUnits;
 use crate::cea::{Cc608Enc, Cc708Enc, CcTriple, Cea608RollUpRows};
-use crate::subparse::Cue;
+use crate::subparse::{cue_of_frame, Cue};
 
 use core::future::Future;
 use core::pin::Pin;
@@ -135,7 +135,8 @@ pub struct CcInsert {
     cues: VecDeque<Cue>,
     /// The negotiated video caps, the merged output (it follows the video pad).
     video_caps: Option<Caps>,
-    /// End PTS of the currently displayed caption; when a video access unit reaches
+    /// End PTS of the currently displayed caption, `OPEN_END` for one that stays until
+    /// the next text; when a video access unit reaches
     /// it (and no newer cue has superseded it) an erase is queued. `None` when no
     /// caption is shown.
     erase_at: Option<u64>,
@@ -235,6 +236,10 @@ impl CcInsert {
     /// The one triple the picture shown at `pts_ns` carries (null padding when idle).
     fn next_triple(&mut self, pts_ns: u64) -> Vec<CcTriple> {
         while let Some(cue) = self.cues.pop_front_if(|cue| cue.start_ns <= pts_ns) {
+            if cue.text.trim().is_empty() {
+                self.erase_at = self.erase_at.map(|end| end.min(cue.start_ns));
+                continue;
+            }
             self.enc.push_cue(&cue);
             // The new pop-on caption supersedes any shown one; erase when this
             // cue's window ends.
@@ -444,32 +449,13 @@ impl MultiInputElement for CcInsert {
                     match packet {
                         PipelinePacket::Eos => self.warn_if_dropped(),
                         PipelinePacket::Flush => self.cues.clear(),
-                        _ => {}
-                    }
-                    if let PipelinePacket::DataFrame(frame) = packet {
-                        if let Some(slice) = frame.domain.as_system_slice() {
-                            let text = String::from_utf8_lossy(slice).into_owned();
-                            let start = frame.timing.pts_ns;
-                            let end = start.saturating_add(frame.timing.duration_ns);
-                            // Recover the cue placement from frame-meta (M406) when
-                            // present; default otherwise (and on the ZST baseline).
-                            #[cfg(feature = "metadata")]
-                            let settings = frame
-                                .meta
-                                .get::<crate::subparse::TextCueMeta>()
-                                .map(|m| m.settings.clone())
-                                .unwrap_or_default();
-                            #[cfg(not(feature = "metadata"))]
-                            let settings = crate::subparse::CueSettings::default();
-                            let cue = crate::subparse::Cue {
-                                start_ns: start,
-                                end_ns: end,
-                                text,
-                                settings,
-                            };
-                            self.cues.push_back(cue);
-                            self.cues_received += 1;
+                        PipelinePacket::DataFrame(frame) => {
+                            if let Some(cue) = cue_of_frame(&frame) {
+                                self.cues.push_back(cue);
+                                self.cues_received += 1;
+                            }
                         }
+                        _ => {}
                     }
                     // Cue pad packets do not drive the video output; nothing forwarded.
                     Ok(())

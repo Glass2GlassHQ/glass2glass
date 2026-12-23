@@ -66,7 +66,9 @@ use crate::paint::Canvas;
 // through `Canvas::fill_rect`.
 #[cfg(any(feature = "truetype-overlay", feature = "text-shaping"))]
 use crate::paint::blend_px;
-use crate::subparse::{parse_srt, parse_ssa, parse_ttml, parse_webvtt, Cue, TextAlign};
+use crate::subparse::{
+    cue_of_frame, parse_srt, parse_ssa, parse_ttml, parse_webvtt, Cue, TextAlign, OPEN_END,
+};
 #[cfg(feature = "truetype-overlay")]
 use crate::subparse::{RubyRun, TextShadow, TextStroke, WritingMode};
 
@@ -2335,10 +2337,8 @@ pub struct TextOverlayN {
     /// output (it `output_follows_input` the video pad).
     video_caps: Option<Caps>,
     video_segment: Option<Segment>,
+    live: bool,
 }
-
-// text without a duration stays until the next text, as in GStreamer's `textoverlay`
-const OPEN_END: u64 = u64::MAX;
 
 impl TextOverlayN {
     /// Input pad indices: video on 0, the text stream on 1.
@@ -2353,6 +2353,7 @@ impl TextOverlayN {
             inner: TextOverlay::new(),
             video_caps: None,
             video_segment: None,
+            live: false,
         }
     }
 
@@ -2375,7 +2376,7 @@ impl TextOverlayN {
         }
     }
 
-    /// Number of cues received on the text pad so far.
+    /// Number of cues held, on screen or not. A live pipeline drops those that are over.
     pub fn cue_count(&self) -> usize {
         self.inner.cue_count()
     }
@@ -2492,6 +2493,10 @@ impl MultiInputElement for TextOverlayN {
         }
     }
 
+    fn configure_liveness(&mut self, live: bool) {
+        self.live = live;
+    }
+
     /// The merged output is the video stream (RGBA8 at the negotiated geometry).
     /// Negotiation derives the output edge from the video pad (`output_follows_
     /// input`); this is the runtime mirror, valid once the video pad is configured.
@@ -2516,7 +2521,16 @@ impl MultiInputElement for TextOverlayN {
                         PipelinePacket::Flush => self.video_segment = None,
                         _ => {}
                     }
-                    self.inner.process(packet, out).await
+                    let drawn_ns = match &packet {
+                        PipelinePacket::DataFrame(frame) if self.live => frame.timing.pts(),
+                        _ => None,
+                    };
+                    self.inner.process(packet, out).await?;
+                    // a subtitle file beside the video is read once, so its cues stay for a seek back
+                    if let Some(drawn_ns) = drawn_ns {
+                        self.inner.cues.retain(|cue| cue.end_ns > drawn_ns);
+                    }
+                    Ok(())
                 }
                 // Text pad: turn each timed cue frame into a stored cue. Control
                 // packets carry no cue; the text segment / caps don't govern the
@@ -2524,34 +2538,11 @@ impl MultiInputElement for TextOverlayN {
                 Self::TEXT => {
                     match packet {
                         PipelinePacket::DataFrame(frame) => {
-                            if let Some(slice) = frame.domain.as_system_slice() {
-                                let text = String::from_utf8_lossy(slice).into_owned();
-                                let start = frame.timing.pts_ns;
-                                let end = match frame.timing.duration_ns {
-                                    0 => OPEN_END,
-                                    duration_ns => start.saturating_add(duration_ns),
-                                };
+                            if let Some(cue) = cue_of_frame(&frame) {
                                 self.inner.cues.retain(|cue| cue.end_ns != OPEN_END);
-                                if text.is_empty() {
-                                    return Ok(());
+                                if !cue.text.is_empty() {
+                                    self.inner.push_cue(cue);
                                 }
-                                // Recover the cue placement from frame-meta (M406)
-                                // if `SubParse` attached it; default otherwise (and
-                                // always on the ZST baseline).
-                                #[cfg(feature = "metadata")]
-                                let settings = frame
-                                    .meta
-                                    .get::<crate::subparse::TextCueMeta>()
-                                    .map(|m| m.settings.clone())
-                                    .unwrap_or_default();
-                                #[cfg(not(feature = "metadata"))]
-                                let settings = crate::subparse::CueSettings::default();
-                                self.inner.push_cue(Cue {
-                                    start_ns: start,
-                                    end_ns: end,
-                                    text,
-                                    settings,
-                                });
                             }
                         }
                         // A flush / seek on the text stream drops pending cues.

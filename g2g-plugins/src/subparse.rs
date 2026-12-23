@@ -392,6 +392,33 @@ impl g2g_core::FrameMeta for TextCueMeta {
     // a downstream scale / crop unchanged; the default `Keep` is correct.
 }
 
+// text without a duration stays until the next text, as in GStreamer's `textoverlay`
+pub(crate) const OPEN_END: u64 = u64::MAX;
+
+// `None` for a frame outside system memory
+pub(crate) fn cue_of_frame(frame: &Frame) -> Option<Cue> {
+    let text = String::from_utf8_lossy(frame.domain.as_system_slice()?).into_owned();
+    let start_ns = frame.timing.pts_ns;
+    let end_ns = match frame.timing.duration_ns {
+        0 => OPEN_END,
+        duration_ns => start_ns.saturating_add(duration_ns),
+    };
+    #[cfg(feature = "metadata")]
+    let settings = frame
+        .meta
+        .get::<TextCueMeta>()
+        .map(|meta| meta.settings.clone())
+        .unwrap_or_default();
+    #[cfg(not(feature = "metadata"))]
+    let settings = CueSettings::default();
+    Some(Cue {
+        start_ns,
+        end_ns,
+        text,
+        settings,
+    })
+}
+
 pub(crate) fn frame_of_cue(cue: Cue, timing: FrameTiming, sequence: u64) -> Frame {
     let frame = Frame::from_system_bytes(cue.text.into_bytes(), timing, sequence);
     #[cfg(feature = "metadata")]
