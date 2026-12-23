@@ -346,7 +346,8 @@ impl<C: StartCodeCodec> StartCodeParse<C> {
         timing.keyframe = C::au_is_keyframe(&au);
         #[cfg(feature = "metadata")]
         let input_pts_ns = timing.pts_ns;
-        timing.pts_ns = self.stream_pts.stamp(C::CODEC, &au, timing.pts_ns);
+        let source_pts_ns = self.stream_pts.source_pts(&timing);
+        timing.pts_ns = self.stream_pts.stamp(C::CODEC, &au, source_pts_ns);
         let au = self.apply_config_interval(au, timing.pts_ns, timing.keyframe);
         #[allow(unused_mut)]
         let mut frame = Frame::from_system_bytes(au, timing, self.seq);

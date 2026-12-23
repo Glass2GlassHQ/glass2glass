@@ -416,7 +416,12 @@ impl<C: NalCodec> NalParse<C> {
         drop(nals);
         #[cfg(feature = "metadata")]
         let input_pts_ns = timing.pts_ns;
-        timing.pts_ns = self.stream_pts.stamp(C::CODEC, &au, timing.pts_ns);
+        let source_pts_ns = if self.input_alignment == BitstreamAlignment::AccessUnit {
+            timing.pts()
+        } else {
+            crate::video_pts_synth::source_pts(timing.pts_ns)
+        };
+        timing.pts_ns = self.stream_pts.stamp(C::CODEC, &au, source_pts_ns);
         // container samples are access units and carry the decode times their container has
         if self.input_alignment != BitstreamAlignment::AccessUnit {
             timing.dts_ns = self

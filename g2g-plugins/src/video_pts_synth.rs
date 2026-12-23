@@ -45,9 +45,22 @@ impl ElementaryStreamPts {
         self.packed_vops.split(input, source_pts(pts_ns)?)
     }
 
+    // once a source has stamped a unit above 0, a stamp of 0 is a time too
+    pub(crate) fn source_pts(&self, timing: &FrameTiming) -> Option<u64> {
+        if self.source_timed {
+            timing.pts()
+        } else {
+            source_pts(timing.pts_ns)
+        }
+    }
+
     // An unstamped first unit opens the timeline at 0, as gst's baseparse does.
-    pub(crate) fn stamp(&mut self, codec: VideoCodec, au: &[u8], pts_ns: u64) -> u64 {
-        let source_pts_ns = source_pts(pts_ns);
+    pub(crate) fn stamp(
+        &mut self,
+        codec: VideoCodec,
+        au: &[u8],
+        source_pts_ns: Option<u64>,
+    ) -> u64 {
         self.source_timed |= source_pts_ns.is_some();
         let mut pts_90khz = source_pts_ns.map(|ns| ns_to_ticks(ns, PES_CLOCK_HZ));
         if !self.started {
