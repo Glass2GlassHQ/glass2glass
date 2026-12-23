@@ -1497,9 +1497,9 @@ and PPS tables and recreates only the `VkVideoSessionParametersKHR` when a
 picture's sets differ from what the session holds, after draining the ring, so a
 PPS re-sent with new content before a non-IDR picture keeps the DPB. The
 element rebuilds the session only when the SPS shape changes (extent, crop,
-reference count, chroma, bit depth). POC type 1 carries its offset cycle into
-the std SPS, `PicOrderCnt` goes to the driver as the real top and bottom field
-counts, and the H.264 reorder hold falls back to the level-derived
+reference count, chroma, bit depth, progressive or field coding). POC type 1
+carries its offset cycle into the std SPS, `PicOrderCnt` goes to the driver as the
+real top and bottom field counts, and the H.264 reorder hold falls back to the level-derived
 `MaxDpbFrames` from `h264parse::sps_reorder_frames` when the SPS has no VUI
 `max_num_reorder_frames`.
 

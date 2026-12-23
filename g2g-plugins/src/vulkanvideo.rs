@@ -6775,6 +6775,7 @@ impl VulkanVideoDevice {
             dpb: H264DpbState::new(num_slots, max_num_ref_frames),
             decodes_fields: session.picture_layout == INTERLEAVED_FIELDS,
             session_shape: ps.sps.session_shape(),
+            fields_per_frame: ps.sps.fields_per_frame(),
             parsed_sets: H264ParameterSetTable::of(ps),
             session_sets: H264ParameterSetTable::of(ps),
             replaced_parameters: None,
@@ -7143,6 +7144,8 @@ pub struct H264DpbDecoder {
     decodes_fields: bool,
     /// The SPS shape the session and DPB were built for.
     session_shape: H264SessionShape,
+    // the session's picture layout depends on it, and so does the crop unit
+    fields_per_frame: u32,
     /// The newest parameter set of each id seen in the stream, which slices are
     /// parsed against.
     parsed_sets: H264ParameterSetTable,
@@ -11770,7 +11773,9 @@ impl VulkanVideoDec {
                 // the decoder takes in-band sets of the same shape into its own
                 // session parameters, keeping its references
                 if let Some(DpbDecoderKind::H264(decoder)) = &self.decoder {
-                    if decoder.session_shape == ps.sps.session_shape() {
+                    let same_session = decoder.session_shape == ps.sps.session_shape()
+                        && decoder.fields_per_frame == ps.sps.fields_per_frame();
+                    if same_session {
                         self.ps_fingerprint = fp;
                         self.stream_colorimetry = stream_colorimetry;
                         self.reorder_hold = h264_reorder_depth;
