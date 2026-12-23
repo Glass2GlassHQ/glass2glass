@@ -421,7 +421,6 @@ libraries installed.
 
 - Write the caps colorimetry into the colour description the MediaCodec encoders
   emit, so a tagged stream survives a re-encode there too.
-- Tag the raw output of the MediaCodec decoders with the stream's colorimetry.
 - `metalvideosink` converts with the BT.601 limited range matrix whatever the caps
   colorimetry is. Use `Colorimetry::yuv_conversion`.
 

@@ -19,21 +19,150 @@ use alloc::vec::Vec;
 use g2g_core::frame::Frame;
 use g2g_core::memory::SystemSlice;
 use g2g_core::{
-    Caps, CapsConstraint, CapsSet, ConfigureOutcome, Dim, G2gError, Interlace, MemoryDomain,
-    OutputSink, PadTemplate, PipelinePacket, PushOutcome, Rate, RawVideoFormat, Reconfigure,
+    Caps, CapsConstraint, CapsSet, Colorimetry, ConfigureOutcome, Dim, FrameTiming, G2gError,
+    Interlace, MemoryDomain, OutputSink, PadTemplate, PipelinePacket, PixelAspect, PushOutcome,
+    Rate, RawVideoFormat, Reconfigure,
 };
 
 use crate::pixel::frame_byte_size;
+
+/// Every field of fixed raw video caps. An element that changes the picture
+/// changes its fields here, and the rest reach the output caps as they came in.
+#[derive(Clone, Debug)]
+pub(crate) struct RawStream {
+    pub(crate) format: RawVideoFormat,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) framerate: Rate,
+    pub(crate) interlace: Interlace,
+    pub(crate) colorimetry: Colorimetry,
+    pub(crate) pixel_aspect: PixelAspect,
+}
+
+impl RawStream {
+    /// `caps` as a stream in one of `formats` at fixed non-zero dims.
+    pub(crate) fn accept(caps: &Caps, formats: &[RawVideoFormat]) -> Result<Self, G2gError> {
+        let Caps::RawVideo {
+            format,
+            width: Dim::Fixed(width),
+            height: Dim::Fixed(height),
+            framerate,
+            interlace,
+            colorimetry,
+            pixel_aspect,
+        } = caps
+        else {
+            return Err(G2gError::CapsMismatch);
+        };
+        if !formats.contains(format) || *width == 0 || *height == 0 {
+            return Err(G2gError::CapsMismatch);
+        }
+        Ok(Self {
+            format: *format,
+            width: *width,
+            height: *height,
+            framerate: framerate.clone(),
+            interlace: *interlace,
+            colorimetry: *colorimetry,
+            pixel_aspect: *pixel_aspect,
+        })
+    }
+
+    pub(crate) fn caps(&self) -> Caps {
+        Caps::RawVideo {
+            format: self.format,
+            width: Dim::Fixed(self.width),
+            height: Dim::Fixed(self.height),
+            framerate: self.framerate.clone(),
+            interlace: self.interlace,
+            colorimetry: self.colorimetry,
+            pixel_aspect: self.pixel_aspect,
+        }
+    }
+}
+
+/// `caps` at another size, for a constraint whose input dims need not be fixed.
+pub(crate) fn resized_caps(caps: &Caps, new_width: Dim, new_height: Dim) -> Caps {
+    let mut resized = caps.clone();
+    if let Caps::RawVideo { width, height, .. } = &mut resized {
+        (*width, *height) = (new_width, new_height);
+    }
+    resized
+}
+
+/// The output side of a transform: the caps announced last and the number of
+/// frames sent.
+#[derive(Debug, Default)]
+pub(crate) struct FrameOutput {
+    last_caps: Option<Caps>,
+    emitted: u64,
+}
+
+impl FrameOutput {
+    pub(crate) fn emitted(&self) -> u64 {
+        self.emitted
+    }
+
+    /// Send one frame, with `caps` ahead of it when they are new.
+    pub(crate) async fn send_frame(
+        &mut self,
+        caps: Caps,
+        domain: MemoryDomain,
+        timing: FrameTiming,
+        out: &mut dyn OutputSink,
+    ) -> Result<(), G2gError> {
+        if self.last_caps.as_ref() != Some(&caps) {
+            push_control(out, || PipelinePacket::CapsChanged(caps.clone())).await?;
+            self.last_caps = Some(caps);
+        }
+        let frame = Frame {
+            domain,
+            timing,
+            sequence: self.emitted,
+            meta: Default::default(),
+        };
+        self.emitted += 1;
+        out.push(PipelinePacket::DataFrame(frame)).await?;
+        Ok(())
+    }
+
+    /// Forward a packet that is not a data frame.
+    pub(crate) async fn forward(
+        &mut self,
+        packet: PipelinePacket,
+        out: &mut dyn OutputSink,
+    ) -> Result<(), G2gError> {
+        match packet {
+            // `caps` is the runner arm's forward *output* caps (it already called
+            // configure_pipeline for our input). Forward it and record it to
+            // suppress the data path's duplicate emit; do NOT read it back as
+            // our input, which would clobber the input with our own output.
+            PipelinePacket::CapsChanged(caps) => {
+                push_control(out, || PipelinePacket::CapsChanged(caps.clone())).await?;
+                self.last_caps = Some(caps);
+            }
+            PipelinePacket::Flush => {
+                self.last_caps = None;
+                push_control(out, || PipelinePacket::Flush).await?;
+            }
+            PipelinePacket::Segment(segment) => {
+                push_control(out, || PipelinePacket::Segment(segment)).await?;
+            }
+            PipelinePacket::Eos => {}
+            other => {
+                out.push(other).await?;
+            }
+        }
+        Ok(())
+    }
+}
 
 /// The negotiated stream and the caps bookkeeping a transform needs between
 /// frames. Every [`PixelFilter`] owns one.
 #[derive(Debug, Default)]
 pub(crate) struct FilterState {
-    /// Format and dims of the configured input stream.
-    input: Option<(RawVideoFormat, u32, u32)>,
-    input_caps: Option<Caps>,
-    last_caps: Option<Caps>,
-    emitted: u64,
+    input: Option<RawStream>,
+    output: FrameOutput,
 }
 
 impl FilterState {
@@ -56,18 +185,16 @@ pub(crate) trait PixelFilter {
         (w, h)
     }
 
-    fn output_caps(&self, input: &Caps) -> Caps {
-        let mut output = input.clone();
-        if let Caps::RawVideo {
-            format,
-            width: Dim::Fixed(width),
-            height: Dim::Fixed(height),
-            ..
-        } = &mut output
-        {
-            (*width, *height) = self.output_dims(*format, *width, *height);
+    /// The caps of the output for `input`, an error when the settings leave no
+    /// picture of it.
+    fn output_caps(&self, input: &RawStream) -> Result<Caps, G2gError> {
+        let (width, height) = self.output_dims(input.format, input.width, input.height);
+        Ok(RawStream {
+            width,
+            height,
+            ..input.clone()
         }
-        output
+        .caps())
     }
 
     /// Transform one whole frame in place. `pixels` is exactly
@@ -101,34 +228,20 @@ pub(crate) trait PixelFilter {
     }
 }
 
-/// The input caps a filter accepts: one of its formats at fixed non-zero dims.
-pub(crate) fn accept_input<F: PixelFilter>(
-    caps: &Caps,
-) -> Result<(RawVideoFormat, u32, u32), G2gError> {
-    let Caps::RawVideo {
-        format,
-        width: Dim::Fixed(w),
-        height: Dim::Fixed(h),
-        ..
-    } = caps
-    else {
-        return Err(G2gError::CapsMismatch);
-    };
-    if !F::FORMATS.contains(format) || *w == 0 || *h == 0 {
-        return Err(G2gError::CapsMismatch);
-    }
-    Ok((*format, *w, *h))
-}
-
 /// Narrow upstream's offer to the first of the filter's formats it can hold,
 /// keeping upstream's geometry and framerate.
 pub(crate) fn intercept_caps<F: PixelFilter>(upstream_caps: &Caps) -> Result<Caps, G2gError> {
-    for &format in F::FORMATS {
-        if let Ok(narrowed) = upstream_caps.intersect(&any_geometry(format)) {
-            return Ok(narrowed);
-        }
-    }
-    Err(G2gError::CapsMismatch)
+    intercept_formats(upstream_caps, F::FORMATS)
+}
+
+pub(crate) fn intercept_formats(
+    upstream_caps: &Caps,
+    formats: &[RawVideoFormat],
+) -> Result<Caps, G2gError> {
+    formats
+        .iter()
+        .find_map(|&format| upstream_caps.intersect(&any_geometry(format)).ok())
+        .ok_or(G2gError::CapsMismatch)
 }
 
 /// Record the negotiated input caps.
@@ -136,18 +249,22 @@ pub(crate) fn configure<F: PixelFilter>(
     filter: &mut F,
     absolute_caps: &Caps,
 ) -> Result<ConfigureOutcome, G2gError> {
-    let input = accept_input::<F>(absolute_caps)?;
-    let state = filter.state_mut();
-    state.input = Some(input);
-    state.input_caps = Some(absolute_caps.clone());
+    let input = RawStream::accept(absolute_caps, F::FORMATS)?;
+    filter.state_mut().input = Some(input);
     Ok(ConfigureOutcome::Accepted)
 }
 
 /// The `DerivedOutput` constraint of a filter that preserves format, geometry,
 /// and framerate.
 pub(crate) fn same_caps_constraint<F: PixelFilter>() -> CapsConstraint<'static> {
-    CapsConstraint::DerivedOutput(Box::new(|input: &Caps| match input {
-        Caps::RawVideo { format, .. } if F::FORMATS.contains(format) => CapsSet::one(input.clone()),
+    same_caps_constraint_for(F::FORMATS)
+}
+
+pub(crate) fn same_caps_constraint_for(
+    formats: &'static [RawVideoFormat],
+) -> CapsConstraint<'static> {
+    CapsConstraint::DerivedOutput(Box::new(move |input: &Caps| match input {
+        Caps::RawVideo { format, .. } if formats.contains(format) => CapsSet::one(input.clone()),
         _ => CapsSet::from_alternatives(Vec::new()),
     }))
 }
@@ -230,56 +347,30 @@ pub(crate) fn drive<'a, F: PixelFilter>(
     out: &'a mut dyn OutputSink,
 ) -> Pin<Box<dyn Future<Output = Result<(), G2gError>> + 'a>> {
     Box::pin(async move {
-        let (Some((format, in_w, in_h)), Some(input_caps)) =
-            (filter.state().input, filter.state().input_caps.as_ref())
-        else {
+        let Some(input) = filter.state().input.clone() else {
             return Err(G2gError::NotConfigured);
         };
         match packet {
             PipelinePacket::DataFrame(mut frame) => {
-                let new_caps = filter.output_caps(input_caps);
+                let (format, in_w, in_h) = (input.format, input.width, input.height);
+                let new_caps = filter.output_caps(&input)?;
                 if let MemoryDomain::DmaBuf(dmabuf) = &frame.domain {
                     filter.apply_dmabuf(format, in_w, in_h, dmabuf)?;
                 } else {
                     apply_system(filter, &mut frame, format, in_w, in_h)?;
                 }
-
-                if filter.state().last_caps.as_ref() != Some(&new_caps) {
-                    push_control(out, || PipelinePacket::CapsChanged(new_caps.clone())).await?;
-                    filter.state_mut().last_caps = Some(new_caps);
-                }
-                let sequence = filter.state().emitted;
-                filter.state_mut().emitted += 1;
-                let out_frame = Frame {
-                    domain: frame.domain,
-                    timing: frame.timing,
-                    sequence,
-                    meta: Default::default(),
-                };
-                out.push(PipelinePacket::DataFrame(out_frame)).await?;
+                let output = &mut filter.state_mut().output;
+                output
+                    .send_frame(new_caps, frame.domain, frame.timing, out)
+                    .await
             }
-            // `c` is the runner arm's forward *output* caps (it already called
-            // configure_pipeline for our input). Forward it and record it to
-            // suppress the data path's duplicate emit; do NOT read it back as
-            // our input, which would clobber the input with our own output.
-            PipelinePacket::CapsChanged(c) => {
-                push_control(out, || PipelinePacket::CapsChanged(c.clone())).await?;
-                filter.state_mut().last_caps = Some(c);
-            }
-            PipelinePacket::Flush => {
-                filter.reset();
-                filter.state_mut().last_caps = None;
-                push_control(out, || PipelinePacket::Flush).await?;
-            }
-            PipelinePacket::Segment(seg) => {
-                push_control(out, || PipelinePacket::Segment(seg)).await?;
-            }
-            PipelinePacket::Eos => {}
             other => {
-                out.push(other).await?;
+                if matches!(other, PipelinePacket::Flush) {
+                    filter.reset();
+                }
+                filter.state_mut().output.forward(other, out).await
             }
         }
-        Ok(())
     })
 }
 

@@ -35,8 +35,8 @@ use g2g_core::{
 
 use crate::audiocontainer::{
     container_caps, emit_pcm, mux_constraint, mux_input_alternatives, parse_constraint,
-    parse_output_alternatives, PcmContainer, PcmMux, PcmPayload, MAX_CHANNELS, MAX_SAMPLE_RATE,
-    STREAMING_SIZE,
+    parse_output_alternatives, to_big_endian_wire, PcmContainer, PcmMux, PcmPayload, MAX_CHANNELS,
+    MAX_SAMPLE_RATE, STREAMING_SIZE,
 };
 use crate::bereader::be_u32;
 use crate::pcmendian::PcmWire;
@@ -73,7 +73,10 @@ static AU_CONTAINER: PcmContainer = PcmContainer {
     file: "an AU file",
     encoding: ByteStreamEncoding::Au,
     supported,
-    header,
+    header: |format, channels, sample_rate, payload_size, _| {
+        header(format, channels, sample_rate, payload_size)
+    },
+    to_wire: to_big_endian_wire,
     finalize_at_eos: false,
     data_alignment: 1,
 };

@@ -68,53 +68,106 @@ pub(crate) fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
-/// Parse an `xs:dateTime` (`2026-08-03T20:45:39.541Z`, or with a `+HH:MM` /
-/// `-HH:MM` zone offset, or naive = UTC) to unix seconds. Manifest input, so
-/// every field is range-checked and anything malformed yields `None` rather
-/// than a bogus live-edge anchor.
-#[cfg(any(feature = "dash", feature = "speke"))]
-pub(crate) fn parse_xs_datetime(s: &str) -> Option<f64> {
-    let (date, rest) = s.trim().split_once('T')?;
-    let mut ymd = date.split('-');
-    let year: i64 = ymd.next()?.parse().ok()?;
-    let month: u32 = ymd.next()?.parse().ok()?;
-    let day: u32 = ymd.next()?.parse().ok()?;
-    if ymd.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+#[cfg(any(feature = "dash", feature = "speke", feature = "onvif"))]
+const SECS_PER_DAY: i64 = 86_400;
+#[cfg(any(feature = "dash", feature = "speke", feature = "onvif"))]
+const NANOS_PER_SEC: i64 = 1_000_000_000;
+
+/// An `xs:dateTime` as nanoseconds since the Unix epoch: `CCYY-MM-DDThh:mm:ss`
+/// with optional fractional seconds and an optional `Z` or `±hh:mm` zone. No
+/// zone means UTC. `None` for anything malformed, so a bad manifest gives no
+/// live edge instead of a wrong one.
+#[cfg(any(feature = "dash", feature = "speke", feature = "onvif"))]
+pub fn parse_utc_time(text: &str) -> Option<i64> {
+    let text = text.trim();
+    let (date, rest) = text.split_once('T')?;
+    let mut ymd = date.splitn(3, '-');
+    let year = digits(ymd.next()?)?;
+    let month = digits(ymd.next()?)?;
+    let day = digits(ymd.next()?)?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
         return None;
     }
 
-    // Split the zone designator off the time: 'Z', or a sign that is not the
-    // first character (the time itself never starts with one).
+    // The zone designator is a trailing `Z`, or a sign that is not the first
+    // character (the time itself never starts with one).
     let (time, zone_secs) = match rest.strip_suffix('Z') {
-        Some(t) => (t, 0.0),
+        Some(t) => (t, 0),
         None => match rest.rfind(['+', '-']).filter(|&i| i > 0) {
-            Some(i) => (&rest[..i], parse_zone_offset(&rest[i..])?),
-            None => (rest, 0.0),
+            Some(i) => (&rest[..i], parse_zone_offset_secs(&rest[i..])?),
+            None => (rest, 0),
         },
     };
-    let mut hms = time.split(':');
-    let hour: u32 = hms.next()?.parse().ok()?;
-    let minute: u32 = hms.next()?.parse().ok()?;
-    let second: f64 = hms.next()?.parse().ok()?;
-    if hms.next().is_some() || hour > 23 || minute > 59 || !(0.0..61.0).contains(&second) {
+    // Everything past the second colon is the seconds field, so a third colon
+    // lands inside it and fails to parse rather than being ignored.
+    let mut hms = time.splitn(3, ':');
+    let hour = i64::from(digits(hms.next()?)?);
+    let minute = i64::from(digits(hms.next()?)?);
+    let seconds_field = hms.next()?;
+    let (seconds_text, fraction_text) =
+        seconds_field.split_once('.').unwrap_or((seconds_field, ""));
+    let second = i64::from(digits(seconds_text)?);
+    if !(0..24).contains(&hour) || !(0..60).contains(&minute) {
+        return None;
+    }
+    // A leap second (`:60`) is legal in xs:dateTime and counts as the second
+    // after it here, which is what a POSIX epoch can represent.
+    if !(0..=60).contains(&second) {
         return None;
     }
 
-    let days = days_from_civil(year, month, day);
-    Some(days as f64 * 86_400.0 + hour as f64 * 3600.0 + minute as f64 * 60.0 + second - zone_secs)
+    let days = days_from_civil(year.into(), month, day);
+    let secs = days
+        .checked_mul(SECS_PER_DAY)?
+        .checked_add(hour * 3_600 + minute * 60 + second)?
+        .checked_sub(zone_secs)?;
+    secs.checked_mul(NANOS_PER_SEC)?
+        .checked_add(parse_fraction_nanos(fraction_text)?)
 }
 
-/// Parse a `+HH:MM` / `-HH:MM` zone designator to seconds east of UTC.
-#[cfg(any(feature = "dash", feature = "speke"))]
-fn parse_zone_offset(s: &str) -> Option<f64> {
-    let sign = if s.starts_with('-') { -1.0 } else { 1.0 };
-    let (h, m) = s[1..].split_once(':')?;
-    let h: u32 = h.parse().ok()?;
-    let m: u32 = m.parse().ok()?;
-    if h > 23 || m > 59 {
+/// An unsigned number, without the sign `parse` takes.
+#[cfg(any(feature = "dash", feature = "speke", feature = "onvif"))]
+fn digits(text: &str) -> Option<u32> {
+    let all_digits = text.bytes().all(|byte| byte.is_ascii_digit());
+    text.parse().ok().filter(|_| all_digits)
+}
+
+/// Fractional seconds (the digits after the decimal point) as nanoseconds,
+/// padded or truncated to nine digits. An empty fraction is zero.
+#[cfg(any(feature = "dash", feature = "speke", feature = "onvif"))]
+fn parse_fraction_nanos(digits: &str) -> Option<i64> {
+    const NANO_DIGITS: usize = 9;
+    if !digits.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    Some(sign * (h as f64 * 3600.0 + m as f64 * 60.0))
+    let mut nanos: i64 = 0;
+    for i in 0..NANO_DIGITS {
+        let digit = digits.as_bytes().get(i).map(|b| i64::from(b - b'0'));
+        nanos = nanos * 10 + digit.unwrap_or(0);
+    }
+    Some(nanos)
+}
+
+/// A `+hh:mm` / `-hh:mm` zone designator as seconds east of UTC.
+#[cfg(any(feature = "dash", feature = "speke", feature = "onvif"))]
+fn parse_zone_offset_secs(text: &str) -> Option<i64> {
+    let sign = if text.starts_with('-') { -1 } else { 1 };
+    let (hours, minutes) = text.get(1..)?.split_once(':')?;
+    let hours = i64::from(digits(hours)?);
+    let minutes = i64::from(digits(minutes)?);
+    if hours > 23 || minutes > 59 {
+        return None;
+    }
+    Some(sign * (hours * 3_600 + minutes * 60))
+}
+
+/// [`parse_utc_time`] in seconds.
+#[cfg(any(feature = "dash", feature = "speke"))]
+pub(crate) fn parse_xs_datetime(text: &str) -> Option<f64> {
+    let unix_nanos = parse_utc_time(text)?;
+    let whole_seconds = unix_nanos.div_euclid(NANOS_PER_SEC) as f64;
+    let nanoseconds = unix_nanos.rem_euclid(NANOS_PER_SEC) as f64;
+    Some(whole_seconds + nanoseconds / NANOS_PER_SEC as f64)
 }
 
 /// Format a UNIX timestamp as an ISO-8601 UTC `xsd:dateTime` (no fractional
@@ -142,4 +195,23 @@ pub(crate) fn iso8601_utc_us(unix_us: u64) -> String {
     let us = unix_us % 1_000_000;
     let (year, m, d, hh, mm, ss) = civil(unix_us / 1_000_000);
     format!("{year:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}.{us:06}Z")
+}
+
+#[cfg(all(test, any(feature = "dash", feature = "speke", feature = "onvif")))]
+mod tests {
+    use super::parse_utc_time;
+
+    #[test]
+    fn a_number_with_a_second_sign_is_refused() {
+        assert!(parse_utc_time("2008-10-10T12:24:57-05:00").is_some());
+        for text in [
+            "2008-10-10T12:24:57+-5:00",
+            "2008-10-10T12:24:57++5:00",
+            "2008-10-10T12:24:57+05:-1",
+            "2008-+1-10T12:24:57Z",
+            "2008-10-10T+1:24:57Z",
+        ] {
+            assert_eq!(parse_utc_time(text), None, "{text}");
+        }
+    }
 }

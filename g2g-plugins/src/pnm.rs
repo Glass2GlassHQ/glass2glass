@@ -28,7 +28,7 @@ use g2g_core::{
 };
 
 use crate::stillframe::{ImageAssembler, MAX_ENCODED_BYTES};
-use crate::stillimage::{packed_byte_size, StillImageOutput};
+use crate::stillimage::{packed_byte_size, still_decoder_constraint, StillImageOutput};
 
 /// Netpbm caps ASCII raster lines at 70 characters.
 const MAX_ASCII_LINE: usize = 70;
@@ -520,6 +520,7 @@ pub struct PnmEnc {
     width: u32,
     height: u32,
     framerate: Rate,
+    pixel_aspect: g2g_core::PixelAspect,
     sequence: u64,
     caps_sent: bool,
     configured: bool,
@@ -539,6 +540,7 @@ impl PnmEnc {
             width: 0,
             height: 0,
             framerate: Rate::Any,
+            pixel_aspect: g2g_core::PixelAspect::Any,
             sequence: 0,
             caps_sent: false,
             configured: false,
@@ -571,7 +573,7 @@ impl PnmEnc {
             height: Dim::Fixed(self.height),
             framerate: self.framerate.clone(),
             colorimetry: g2g_core::Colorimetry::UNKNOWN,
-            pixel_aspect: g2g_core::PixelAspect::Any,
+            pixel_aspect: self.pixel_aspect,
             alignment: g2g_core::BitstreamAlignment::Unspecified,
         }
     }
@@ -608,6 +610,7 @@ impl AsyncElement for PnmEnc {
                 width,
                 height,
                 framerate,
+                pixel_aspect,
                 ..
             } => CapsSet::one(Caps::CompressedVideo {
                 codec: VideoCodec::Pnm,
@@ -615,7 +618,7 @@ impl AsyncElement for PnmEnc {
                 height: height.clone(),
                 framerate: framerate.clone(),
                 colorimetry: g2g_core::Colorimetry::UNKNOWN,
-                pixel_aspect: g2g_core::PixelAspect::Any,
+                pixel_aspect: *pixel_aspect,
                 alignment: g2g_core::BitstreamAlignment::Unspecified,
             }),
             _ => CapsSet::from_alternatives(Vec::new()),
@@ -628,6 +631,7 @@ impl AsyncElement for PnmEnc {
             width,
             height,
             framerate,
+            pixel_aspect,
             ..
         } = absolute_caps
         else {
@@ -643,6 +647,7 @@ impl AsyncElement for PnmEnc {
         self.format = *format;
         self.width = *w;
         self.height = *h;
+        self.pixel_aspect = *pixel_aspect;
         self.framerate = framerate.clone();
         self.configured = true;
         Ok(ConfigureOutcome::Accepted)
@@ -746,7 +751,6 @@ impl PadTemplates for PnmEnc {
 /// ```
 #[derive(Debug)]
 pub struct PnmDec {
-    framerate: Rate,
     assembler: ImageAssembler,
     output: StillImageOutput,
     configured: bool,
@@ -761,7 +765,6 @@ impl Default for PnmDec {
 impl PnmDec {
     pub fn new() -> Self {
         Self {
-            framerate: Rate::Any,
             assembler: ImageAssembler::default(),
             output: StillImageOutput::default(),
             configured: false,
@@ -796,36 +799,11 @@ impl AsyncElement for PnmDec {
     }
 
     fn caps_constraint_as_transform(&self) -> CapsConstraint<'_> {
-        CapsConstraint::DerivedOutput(Box::new(|input: &Caps| match input {
-            Caps::CompressedVideo {
-                codec: VideoCodec::Pnm,
-                width,
-                height,
-                framerate,
-                ..
-            } => CapsSet::one(Caps::RawVideo {
-                format: RawVideoFormat::Rgb8,
-                width: width.clone(),
-                height: height.clone(),
-                framerate: framerate.clone(),
-                interlace: g2g_core::Interlace::Any,
-                colorimetry: g2g_core::Colorimetry::UNKNOWN,
-                pixel_aspect: g2g_core::PixelAspect::Any,
-            }),
-            _ => CapsSet::from_alternatives(Vec::new()),
-        }))
+        still_decoder_constraint(VideoCodec::Pnm, RawVideoFormat::Rgb8)
     }
 
     fn configure_pipeline(&mut self, absolute_caps: &Caps) -> Result<ConfigureOutcome, G2gError> {
-        let Caps::CompressedVideo {
-            codec: VideoCodec::Pnm,
-            framerate,
-            ..
-        } = absolute_caps
-        else {
-            return Err(G2gError::CapsMismatch);
-        };
-        self.framerate = framerate.clone();
+        self.output.configure(absolute_caps, VideoCodec::Pnm)?;
         self.configured = true;
         Ok(ConfigureOutcome::Accepted)
     }
@@ -856,14 +834,7 @@ impl AsyncElement for PnmDec {
                     for image in self.assembler.push(slice, pnm_frame_length)? {
                         let (pixels, w, h) = decode_pnm(&image)?;
                         self.output
-                            .push(
-                                out,
-                                pixels,
-                                RawVideoFormat::Rgb8,
-                                (w, h),
-                                &self.framerate,
-                                frame.timing,
-                            )
+                            .push(out, pixels, RawVideoFormat::Rgb8, (w, h), frame.timing)
                             .await?;
                     }
                 }

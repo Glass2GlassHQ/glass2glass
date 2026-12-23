@@ -380,6 +380,8 @@ const _: () = {
         FUNC,          // set_property
         FUNC,          // get_property
         func_array(6), // reserved
+        FUNC,          // finish_timeline
+        FUNC,          // reset_timeline
     ];
     assert!(size_of::<FfiElementVtable>() == struct_size(ELEMENT_VTABLE_FIELDS));
     assert!(offset_of!(FfiElementVtable, struct_size) == 0);
@@ -395,6 +397,12 @@ const _: () = {
     assert!(offset_of!(FfiElementVtable, set_property) == field_offset(ELEMENT_VTABLE_FIELDS, 6));
     assert!(offset_of!(FfiElementVtable, get_property) == field_offset(ELEMENT_VTABLE_FIELDS, 7));
     assert!(offset_of!(FfiElementVtable, reserved) == field_offset(ELEMENT_VTABLE_FIELDS, 8));
+    assert!(
+        offset_of!(FfiElementVtable, finish_timeline) == field_offset(ELEMENT_VTABLE_FIELDS, 9)
+    );
+    assert!(
+        offset_of!(FfiElementVtable, reset_timeline) == field_offset(ELEMENT_VTABLE_FIELDS, 10)
+    );
     // The two required entries come first, so the smallest `struct_size` a
     // plugin can declare and still be usable stops right after `destroy`.
     assert!(

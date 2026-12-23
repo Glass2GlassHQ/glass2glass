@@ -19,7 +19,9 @@ use gif::{AnyExtension, DisposalMethod, Extension};
 
 use crate::gifenc::{gif_caps, DELAY_UNIT_NS};
 use crate::stillframe::MAX_ENCODED_BYTES;
-use crate::stillimage::{packed_byte_size, rgba_byte_size, StillImageOutput};
+use crate::stillimage::{
+    packed_byte_size, rgba_byte_size, still_decoder_constraint, StillImageOutput,
+};
 use crate::videofx::any_geometry;
 
 const BYTES_PER_PIXEL: usize = 4;
@@ -242,7 +244,6 @@ pub struct GifDec {
     animation: Animation,
     // the animation so far, kept to play it again
     encoded: Vec<u8>,
-    framerate: Rate,
     next_pts_ns: u64,
     output: StillImageOutput,
     has_ended_one: bool,
@@ -270,7 +271,6 @@ impl GifDec {
             looping: GifLoop::Image,
             animation: Animation::new(),
             encoded: Vec::new(),
-            framerate: Rate::Any,
             next_pts_ns: 0,
             output: StillImageOutput::default(),
             has_ended_one: false,
@@ -293,14 +293,7 @@ impl GifDec {
         };
         self.next_pts_ns = self.next_pts_ns.saturating_add(picture.duration_ns);
         self.output
-            .push_rgba(
-                out,
-                picture.pixels,
-                picture.width,
-                picture.height,
-                &self.framerate,
-                timing,
-            )
+            .push_rgba(out, picture.pixels, picture.width, picture.height, timing)
             .await
     }
 
@@ -378,36 +371,11 @@ impl AsyncElement for GifDec {
     }
 
     fn caps_constraint_as_transform(&self) -> CapsConstraint<'_> {
-        CapsConstraint::DerivedOutput(Box::new(|input: &Caps| match input {
-            Caps::CompressedVideo {
-                codec: VideoCodec::Gif,
-                width,
-                height,
-                framerate,
-                ..
-            } => CapsSet::one(Caps::RawVideo {
-                format: RawVideoFormat::Rgba8,
-                width: width.clone(),
-                height: height.clone(),
-                framerate: framerate.clone(),
-                interlace: g2g_core::Interlace::Any,
-                colorimetry: g2g_core::Colorimetry::UNKNOWN,
-                pixel_aspect: g2g_core::PixelAspect::Any,
-            }),
-            _ => CapsSet::from_alternatives(Vec::new()),
-        }))
+        still_decoder_constraint(VideoCodec::Gif, RawVideoFormat::Rgba8)
     }
 
     fn configure_pipeline(&mut self, absolute_caps: &Caps) -> Result<ConfigureOutcome, G2gError> {
-        let Caps::CompressedVideo {
-            codec: VideoCodec::Gif,
-            framerate,
-            ..
-        } = absolute_caps
-        else {
-            return Err(G2gError::CapsMismatch);
-        };
-        self.framerate = framerate.clone();
+        self.output.configure(absolute_caps, VideoCodec::Gif)?;
         self.configured = true;
         Ok(ConfigureOutcome::Accepted)
     }

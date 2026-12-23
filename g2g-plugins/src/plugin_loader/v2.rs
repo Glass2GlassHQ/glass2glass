@@ -9,7 +9,7 @@
 //! The frozen boundary types live in [`g2g_plugin::abi`]; everything here is
 //! the host's half of the contract.
 //!
-//! **What the wrapper answers itself.** A v2 vtable carries six entry points.
+//! **What the wrapper answers itself.** A v2 vtable carries eight entry points.
 //! Every other `AsyncElement` hook (the clock election, QoS, metadata
 //! propagation, the allocation cascade, the reverse-channel signals) keeps its
 //! trait default, so a v2 element is a plain System-memory transform or sink and
@@ -25,7 +25,7 @@ use core::task::Poll;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Mutex, OnceLock};
 
-use async_ffi::{FfiContext, FfiPoll};
+use async_ffi::{FfiContext, FfiPoll, LocalFfiFuture};
 
 use g2g_core::caps::{Caps, CapsSet};
 use g2g_core::element::{AsyncElement, BoxFuture, ConfigureOutcome, DynAsyncElement, OutputSink};
@@ -247,6 +247,36 @@ impl<C: CapsLayout> PluginElement<C> {
     }
 }
 
+/// Run the future of one plugin entry that pushes into `out` through the sink
+/// `start` hands it.
+async fn drive<C: CapsLayout>(
+    out: &mut dyn OutputSink,
+    start: impl FnOnce(FfiOutputSink<C>) -> LocalFfiFuture<FfiStatus>,
+) -> Result<(), G2gError> {
+    // Boxed so the plugin's raw `ctx` pointer addresses a stable heap
+    // slot rather than a local whose place in this future's state the
+    // compiler is free to choose.
+    let mut shim = Box::new(SinkShim {
+        out,
+        pending: None,
+        vtable: FfiOutputSinkVtable {
+            struct_size: core::mem::size_of::<FfiOutputSinkVtable<C>>() as u32,
+            version: 1,
+            poll_push: shim_poll_push::<C>,
+            reserved: [None; 4],
+        },
+    });
+    let sink = FfiOutputSink {
+        vtable: &shim.vtable,
+        ctx: (&mut *shim as *mut SinkShim<C>) as *mut c_void,
+    };
+    // `sink` stays valid because `shim` is dropped only after the plugin's
+    // future has completed.
+    let status = start(sink).await;
+    drop(shim);
+    status.into_error().map_or(Ok(()), Err)
+}
+
 impl<C: CapsLayout> Drop for PluginElement<C> {
     fn drop(&mut self) {
         if self.instance.is_null() {
@@ -334,33 +364,31 @@ impl<C: CapsLayout> AsyncElement for PluginElement<C> {
                 return Err(G2gError::Hardware(g2g_core::error::HardwareError::Other));
             };
             let ffi_packet = packet_into_ffi::<C>(packet)?;
-
-            // Boxed so the plugin's raw `ctx` pointer addresses a stable heap
-            // slot rather than a local whose place in this future's state the
-            // compiler is free to choose.
-            let mut shim = Box::new(SinkShim {
-                out,
-                pending: None,
-                vtable: FfiOutputSinkVtable {
-                    struct_size: core::mem::size_of::<FfiOutputSinkVtable<C>>() as u32,
-                    version: 1,
-                    poll_push: shim_poll_push::<C>,
-                    reserved: [None; 4],
-                },
-            });
-            let sink = FfiOutputSink {
-                vtable: &shim.vtable,
-                ctx: (&mut *shim as *mut SinkShim<C>) as *mut c_void,
-            };
-            // SAFETY: `instance` came from this element's `create`, the packet's
-            // payload ownership passes to the plugin with the struct, and `sink`
-            // stays valid because `shim` is dropped only after the returned
-            // future has completed below.
-            let future = unsafe { process(instance, ffi_packet, sink) };
-            let status = future.await;
-            drop(shim);
-            status.into_error().map_or(Ok(()), Err)
+            // SAFETY: `instance` came from this element's `create`, and the
+            // packet's payload ownership passes to the plugin with the struct.
+            drive(out, |sink| unsafe { process(instance, ffi_packet, sink) }).await
         })
+    }
+
+    fn finish_timeline<'a>(
+        &'a mut self,
+        out: &'a mut dyn OutputSink,
+    ) -> Option<BoxFuture<'a, Result<(), G2gError>>> {
+        let finish_timeline = self.vtable.finish_timeline?;
+        let instance = self.require_instance().ok()?;
+        Some(Box::pin(drive::<C>(out, move |sink| {
+            // SAFETY: `instance` came from this element's `create`.
+            unsafe { finish_timeline(instance, sink) }
+        })))
+    }
+
+    fn reset_timeline(&mut self) {
+        if let (Some(reset_timeline), Ok(instance)) =
+            (self.vtable.reset_timeline, self.require_instance())
+        {
+            // SAFETY: `instance` came from this element's `create`.
+            unsafe { reset_timeline(instance) };
+        }
     }
 
     /// A v2 element reads frame bytes through a plain pointer, so it can only

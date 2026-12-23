@@ -52,6 +52,7 @@ use g2g_core::{
 
 use crate::access_unit::{lowers_start, CapsRefinement};
 use crate::annexb::BitReader;
+use crate::temporalunits::{PendingUnits, TimedTemporalUnit};
 use crate::video_pts_synth::source_pts;
 
 /// `OBU_SEQUENCE_HEADER` type, the only OBU carrying frame geometry.
@@ -287,7 +288,8 @@ impl AsyncElement for Av1Parse {
                         .is_some_and(|last| lowers_start(&last, &seg))
                     {
                         // the held temporal unit is timed by the segment before this one
-                        if let Ok(Some((temporal_unit, timing))) = self.framer.finish() {
+                        let held = self.framer.units.finish().unwrap_or_default().pop();
+                        if let Some((temporal_unit, timing)) = held {
                             self.emit_temporal_unit(temporal_unit, timing, out).await?;
                         }
                     }
@@ -298,7 +300,7 @@ impl AsyncElement for Av1Parse {
                     if let Some(annexb) = &self.annexb {
                         annexb.finish()?;
                     }
-                    if let Some((temporal_unit, timing)) = self.framer.finish()? {
+                    if let Some((temporal_unit, timing)) = self.framer.units.finish()?.pop() {
                         self.emit_temporal_unit(temporal_unit, timing, out).await?;
                     }
                 }
@@ -792,7 +794,7 @@ impl AnnexBFramer {
         &mut self,
         bytes: &[u8],
         timing: FrameTiming,
-    ) -> Result<Vec<FramedTemporalUnit>, G2gError> {
+    ) -> Result<Vec<TimedTemporalUnit>, G2gError> {
         if self.pending.is_empty() {
             self.head_timing = timing;
         }
@@ -820,12 +822,7 @@ impl AnnexBFramer {
 // the last unit waits for the next delimiter unless input proved one unit per buffer
 #[derive(Debug, Default)]
 struct TemporalUnitFramer {
-    // starts on a unit start whenever it is not empty
-    pending: Vec<u8>,
-    // offset of the first OBU in `pending` not yet complete
-    walked: usize,
-    // each unit start in `pending` and the timing of the buffer it completed in
-    unit_starts: Vec<(usize, FrameTiming)>,
+    units: PendingUnits,
     // consecutive buffers that began on a delimiter
     aligned_runs: u8,
     // one buffer that begins inside a temporal unit proves later ones can open on one by chance
@@ -833,8 +830,6 @@ struct TemporalUnitFramer {
     // every buffer after the first delimited one goes through the framer
     started: bool,
 }
-
-type FramedTemporalUnit = (Vec<u8>, FrameTiming);
 
 // AV1 shows one picture per temporal unit, in coded order
 #[derive(Debug)]
@@ -883,22 +878,26 @@ impl TemporalUnitFramer {
         &mut self,
         bytes: &[u8],
         timing: FrameTiming,
-    ) -> Result<Vec<FramedTemporalUnit>, G2gError> {
+    ) -> Result<Vec<TimedTemporalUnit>, G2gError> {
         self.started = true;
-        let boundary = self.pending.len();
-        self.pending.extend_from_slice(bytes);
-        while let Some(obu) = delimited_obu_at(&self.pending, self.walked)? {
+        let boundary = self.units.bytes.len();
+        self.units.bytes.extend_from_slice(bytes);
+        while let Some(obu) = delimited_obu_at(&self.units.bytes, self.units.walked)? {
             if obu.obu_type == OBU_TEMPORAL_DELIMITER {
-                self.unit_starts.push((obu.start, timing));
+                self.units.starts.push((obu.start, timing));
             }
-            self.walked = obu.end;
+            self.units.walked = obu.end;
         }
-        let opened_a_unit = self.unit_starts.iter().any(|&(start, _)| start == boundary);
+        let opened_a_unit = self
+            .units
+            .starts
+            .iter()
+            .any(|&(start, _)| start == boundary);
         if !opened_a_unit {
             self.input_splits_temporal_units = true;
             // the tail of a unit released early goes out on its own
             if boundary == 0 {
-                self.unit_starts.insert(0, (0, timing));
+                self.units.starts.insert(0, (0, timing));
             }
         } else if boundary > 0 {
             // the first buffer opens a unit by construction
@@ -906,48 +905,17 @@ impl TemporalUnitFramer {
         }
         let aligned = !self.input_splits_temporal_units
             && self.aligned_runs >= TEMPORAL_UNIT_ALIGNED_CONFIRMATIONS
-            && self.walked == self.pending.len();
+            && self.units.walked == self.units.bytes.len();
         let complete_through = if aligned {
-            self.pending.len()
+            self.units.bytes.len()
         } else {
-            self.unit_starts.last().map_or(0, |&(start, _)| start)
+            self.units.last_start()
         };
-        let temporal_units = self.split_off(complete_through);
-        if self.pending.len() > MAX_TEMPORAL_UNIT_BYTES {
+        let temporal_units = self.units.split_off(complete_through);
+        if self.units.bytes.len() > MAX_TEMPORAL_UNIT_BYTES {
             return Err(G2gError::CapsMismatch);
         }
         Ok(temporal_units)
-    }
-
-    fn finish(&mut self) -> Result<Option<FramedTemporalUnit>, G2gError> {
-        if self.walked != self.pending.len() {
-            return Err(G2gError::CapsMismatch);
-        }
-        Ok(self.split_off(self.pending.len()).pop())
-    }
-
-    fn split_off(&mut self, complete_through: usize) -> Vec<FramedTemporalUnit> {
-        let retained_from = self
-            .unit_starts
-            .partition_point(|&(start, _)| start < complete_through);
-        let complete_starts: Vec<(usize, FrameTiming)> =
-            self.unit_starts.drain(..retained_from).collect();
-        let retained = self.pending.split_off(complete_through);
-        let complete = core::mem::replace(&mut self.pending, retained);
-        for (start, _) in &mut self.unit_starts {
-            *start -= complete_through;
-        }
-        self.walked -= complete_through;
-        let unit_ends = complete_starts
-            .iter()
-            .skip(1)
-            .map(|&(start, _)| start)
-            .chain(core::iter::once(complete.len()));
-        complete_starts
-            .iter()
-            .zip(unit_ends)
-            .map(|(&(start, timing), end)| (complete[start..end].to_vec(), timing))
-            .collect()
     }
 }
 

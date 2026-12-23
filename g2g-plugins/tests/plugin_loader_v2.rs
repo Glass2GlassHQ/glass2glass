@@ -24,7 +24,11 @@ use g2g_plugins::clock::WallClock;
 use g2g_plugins::plugin_loader::{self, PluginError, PolicyDecision};
 use g2g_plugins::registry::default_registry;
 
+#[path = "common/collect_sink.rs"]
+mod collect_sink;
 mod common;
+#[path = "common/scripted_source.rs"]
+mod scripted_source;
 use common::{build_fixture, build_fixture_with, mismatched_features};
 
 /// Run three frames through a pipeline containing the loaded element.
@@ -194,4 +198,74 @@ fn the_v1_loader_still_refuses_what_v2_accepts() {
         Err(PluginError::AbiMismatch { .. }) => {}
         other => panic!("a feature-mismatched v1 plugin must be refused, got {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn a_plugin_sends_held_frames_before_new_caps_and_forgets_them_at_a_flush() {
+    use g2g_core::frame::{Frame, FrameTiming, PipelinePacket};
+    use g2g_core::runtime::GraphNodeRef;
+    use g2g_core::{Caps, Graph, Segment};
+    const SIDE: u32 = 2;
+
+    let mut reg = default_registry();
+    plugin_loader::load_plugin(&build_fixture(), &mut reg).expect("the v2 plugin loads");
+    let mut element = reg
+        .make_element("v2holder")
+        .expect("the registry builds it");
+
+    let caps = |framerate: u32| Caps::RawVideo {
+        format: g2g_core::RawVideoFormat::Rgba8,
+        width: g2g_core::Dim::Fixed(SIDE),
+        height: g2g_core::Dim::Fixed(SIDE),
+        framerate: g2g_core::Rate::Fixed(framerate << 16),
+        interlace: g2g_core::Interlace::Progressive,
+        colorimetry: g2g_core::Colorimetry::UNKNOWN,
+        pixel_aspect: g2g_core::PixelAspect::SQUARE,
+    };
+    let frame = |pts_ns| {
+        let timing = FrameTiming {
+            pts_ns,
+            ..FrameTiming::default()
+        };
+        let pixels = vec![0; (SIDE * SIDE * 4) as usize];
+        PipelinePacket::DataFrame(Frame::from_system_bytes(pixels, timing, 0))
+    };
+    let mut source = scripted_source::ScriptedSource {
+        caps: caps(25),
+        packets: vec![
+            frame(1),
+            PipelinePacket::CapsChanged(caps(50)),
+            frame(2),
+            PipelinePacket::Flush,
+            frame(3),
+            PipelinePacket::Segment(Segment::new()),
+            frame(4),
+            PipelinePacket::Eos,
+        ],
+    };
+    let mut sink = collect_sink::CollectSink::default();
+    let mut graph = Graph::new();
+    let from = graph.add_source(GraphNodeRef::source_ref(&mut source));
+    let through = graph.add_transform(GraphNodeRef::element_ref(element.as_mut()));
+    let to = graph.add_sink(GraphNodeRef::element_ref(&mut sink));
+    graph.link(from, through).unwrap();
+    graph.link(through, to).unwrap();
+    run_graph(graph, &WallClock::new(), 4).await.unwrap();
+    let sent: Vec<String> = sink
+        .packets
+        .iter()
+        .map(|packet| match packet {
+            PipelinePacket::DataFrame(frame) => format!("frame {}", frame.timing.pts_ns),
+            PipelinePacket::CapsChanged(caps) => format!("caps {:?}", caps.framerate()),
+            PipelinePacket::Flush => "flush".to_string(),
+            PipelinePacket::Segment(_) => "segment".to_string(),
+            PipelinePacket::Eos => "eos".to_string(),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    let new_caps = format!("caps {:?}", g2g_core::Rate::Fixed(50 << 16));
+    let expected = [
+        "segment", "frame 1", &new_caps, "flush", "frame 3", "segment", "frame 4", "eos",
+    ];
+    assert_eq!(sent, expected, "the runner opens the stream with a segment");
 }

@@ -193,6 +193,10 @@ static const G2gElementVtable VTABLE = {
     counter_set_property,
     counter_get_property,
     {NULL, NULL, NULL, NULL, NULL, NULL},
+#ifndef G2G_PLUGIN_BEFORE_TIMELINE_ENTRIES
+    NULL, /* finish_timeline */
+    NULL, /* reset_timeline */
+#endif
 };
 
 static G2gStatus register_elements(const G2gRegistrar *registrar) {

@@ -307,10 +307,44 @@ fn interlace_of(fields_per_frame: u32) -> g2g_core::Interlace {
     }
 }
 
+/// `caps` with the colour and pixel shape of `input`, which no codestream has.
+fn with_display_fields_of(input: &Caps, mut caps: Caps) -> Caps {
+    if let (
+        Caps::RawVideo {
+            colorimetry,
+            pixel_aspect,
+            ..
+        }
+        | Caps::CompressedVideo {
+            colorimetry,
+            pixel_aspect,
+            ..
+        },
+        Caps::RawVideo {
+            colorimetry: output_colorimetry,
+            pixel_aspect: output_pixel_aspect,
+            ..
+        }
+        | Caps::CompressedVideo {
+            colorimetry: output_colorimetry,
+            pixel_aspect: output_pixel_aspect,
+            ..
+        },
+    ) = (input, &mut caps)
+    {
+        *output_colorimetry = *colorimetry;
+        *output_pixel_aspect = *pixel_aspect;
+    }
+    caps
+}
+
 /// The codestream caps the encoder produces from raw `input`.
 fn encoded_caps(input: &Caps) -> Result<Caps, G2gError> {
     let (_, w, h) = raw_geometry(input)?;
-    Ok(jpeg_xs_caps(w, h, raw_fields_per_frame(input)))
+    Ok(with_display_fields_of(
+        input,
+        jpeg_xs_caps(w, h, raw_fields_per_frame(input)),
+    ))
 }
 
 /// The raw caps the decoder announces for a JPEG XS `input`.
@@ -324,7 +358,7 @@ fn decoded_caps(input: &Caps) -> Result<Caps, G2gError> {
         } => {
             // Output format is unknown until the first codestream; advertise the
             // broadcast-norm default and refine via CapsChanged at first frame.
-            Ok(Caps::RawVideo {
+            let decoded = Caps::RawVideo {
                 format: RawVideoFormat::I422p10,
                 width: width.clone(),
                 height: height.clone(),
@@ -332,7 +366,8 @@ fn decoded_caps(input: &Caps) -> Result<Caps, G2gError> {
                 interlace: interlace_of(coded_fields_per_frame(input)),
                 colorimetry: g2g_core::Colorimetry::UNKNOWN,
                 pixel_aspect: g2g_core::PixelAspect::Any,
-            })
+            };
+            Ok(with_display_fields_of(input, decoded))
         }
         _ => Err(G2gError::CapsMismatch),
     }
@@ -436,6 +471,7 @@ pub struct SvtJpegXsEnc {
     enc: Option<Box<ffi::EncoderApi>>,
     /// Output codestream scratch, sized to the encoder's max bytes per codestream.
     out_buf: Vec<u8>,
+    output_caps: Option<Caps>,
     caps_sent: bool,
 }
 
@@ -473,6 +509,7 @@ impl SvtJpegXsEnc {
             bpp_num: 6,
             bpp_den: 1,
             enc: None,
+            output_caps: None,
             out_buf: Vec::new(),
             caps_sent: false,
         }
@@ -566,6 +603,7 @@ impl AsyncElement for SvtJpegXsEnc {
         }
         layout.check_codestream_planes(&cfg)?;
         self.layout = layout;
+        self.output_caps = Some(encoded_caps(absolute_caps)?);
         self.out_buf = vec![0u8; bytes_per_frame as usize];
 
         // SAFETY: `api` is fully configured; init allocates the encoder's state.
@@ -635,12 +673,8 @@ impl AsyncElement for SvtJpegXsEnc {
                         .domain
                         .require_system_slice(g2g_core::log::short_type_name::<Self>())?;
                     if !self.caps_sent {
-                        out.push(PipelinePacket::CapsChanged(jpeg_xs_caps(
-                            self.layout.width,
-                            self.layout.frame_height,
-                            self.layout.fields_per_frame,
-                        )))
-                        .await?;
+                        let caps = self.output_caps.clone().ok_or(G2gError::NotConfigured)?;
+                        out.push(PipelinePacket::CapsChanged(caps)).await?;
                         self.caps_sent = true;
                     }
                     let codestream = self.encode_one(slice)?;
@@ -757,6 +791,7 @@ pub struct SvtJpegXsDec {
     /// Boxed for a stable C `private_ptr` address; `None` until the first frame.
     dec: Option<Box<ffi::DecoderApi>>,
     layout: FieldLayout,
+    input_caps: Option<Caps>,
     caps_sent: bool,
     segment: Segment,
 }
@@ -790,6 +825,7 @@ impl SvtJpegXsDec {
                 frame_height: 0,
                 fields_per_frame: 1,
             },
+            input_caps: None,
             caps_sent: false,
             segment: Segment::new(),
         }
@@ -831,7 +867,7 @@ impl AsyncElement for SvtJpegXsDec {
                 codec: VideoCodec::JpegXs,
                 ..
             } => {
-                self.set_fields_per_frame(coded_fields_per_frame(absolute_caps));
+                self.set_input_caps(absolute_caps);
                 Ok(ConfigureOutcome::Accepted)
             }
             // A pass-through no-op configure with the downstream (raw) caps also lands
@@ -873,7 +909,7 @@ impl AsyncElement for SvtJpegXsDec {
                         .require_system_slice(g2g_core::log::short_type_name::<Self>())?;
                     let pixels = self.decode_one(slice)?;
                     if !self.caps_sent {
-                        out.push(PipelinePacket::CapsChanged(Caps::RawVideo {
+                        let caps = Caps::RawVideo {
                             format: self.layout.format,
                             width: Dim::Fixed(self.layout.width),
                             height: Dim::Fixed(self.layout.frame_height),
@@ -881,8 +917,12 @@ impl AsyncElement for SvtJpegXsDec {
                             interlace: interlace_of(self.layout.fields_per_frame),
                             colorimetry: g2g_core::Colorimetry::UNKNOWN,
                             pixel_aspect: g2g_core::PixelAspect::Any,
-                        }))
-                        .await?;
+                        };
+                        let caps = match &self.input_caps {
+                            Some(input) => with_display_fields_of(input, caps),
+                            None => caps,
+                        };
+                        out.push(PipelinePacket::CapsChanged(caps)).await?;
                         self.caps_sent = true;
                     }
                     let out_frame = Frame {
@@ -905,7 +945,7 @@ impl AsyncElement for SvtJpegXsDec {
                         ..
                     } = caps
                     {
-                        self.set_fields_per_frame(coded_fields_per_frame(&caps));
+                        self.set_input_caps(&caps);
                     }
                     Ok(())
                 }
@@ -926,6 +966,11 @@ impl SvtJpegXsDec {
             // its state exactly once (the element owns the only handle).
             unsafe { ffi::svt_jpeg_xs_decoder_close(&mut *dec) };
         }
+    }
+
+    fn set_input_caps(&mut self, caps: &Caps) {
+        self.set_fields_per_frame(coded_fields_per_frame(caps));
+        self.input_caps = Some(caps.clone());
     }
 
     fn set_fields_per_frame(&mut self, fields_per_frame: u32) {
@@ -1211,6 +1256,49 @@ mod tests {
         );
         let mean_err = mean_10bit_error(&frame, &dec_out.frames[0]);
         assert!(mean_err < 8.0, "mean 10-bit error {mean_err} too high");
+    }
+
+    #[test]
+    fn the_colour_and_the_pixel_aspect_survive_the_round_trip() {
+        let (w, h) = (128usize, 64usize);
+        let pal = g2g_core::AspectRatio::new(16, 15).unwrap();
+        let caps = Caps::RawVideo {
+            format: RawVideoFormat::I422p10,
+            width: Dim::Fixed(w as u32),
+            height: Dim::Fixed(h as u32),
+            framerate: Rate::Fixed(30 << 16),
+            interlace: g2g_core::Interlace::Any,
+            colorimetry: g2g_core::Colorimetry::BT709,
+            pixel_aspect: g2g_core::PixelAspect::Exact(pal),
+        };
+        let display = |caps: &Caps| match caps {
+            Caps::RawVideo {
+                colorimetry,
+                pixel_aspect,
+                ..
+            }
+            | Caps::CompressedVideo {
+                colorimetry,
+                pixel_aspect,
+                ..
+            } => (*colorimetry, *pixel_aspect),
+            other => panic!("{other:?}"),
+        };
+
+        let mut enc = SvtJpegXsEnc::new();
+        enc.configure_pipeline(&caps).expect("encoder configures");
+        let mut enc_out = Capture::default();
+        let picture = data_frame(vec![0; w * h * 4]);
+        block_on(enc.process(picture, &mut enc_out)).expect("encode");
+        assert_eq!(display(&enc_out.caps[0]), display(&caps));
+
+        let mut dec = SvtJpegXsDec::new();
+        dec.configure_pipeline(&enc_out.caps[0])
+            .expect("decoder configures");
+        let mut dec_out = Capture::default();
+        let codestream = data_frame(enc_out.frames.remove(0));
+        block_on(dec.process(codestream, &mut dec_out)).expect("decode");
+        assert_eq!(display(&dec_out.caps[0]), display(&caps));
     }
 
     #[test]

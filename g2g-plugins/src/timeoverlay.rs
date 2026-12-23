@@ -43,16 +43,17 @@ use alloc::vec::Vec;
 
 use g2g_core::frame::Frame;
 use g2g_core::{
-    AsyncElement, Caps, CapsConstraint, CapsSet, ConfigureOutcome, Dim, ElementMetadata, G2gError,
-    MemoryDomain, OutputSink, PadTemplate, PadTemplates, PipelinePacket, PropError, PropKind,
-    PropValue, PropertySpec, Rate, RawVideoFormat, Segment,
+    AsyncElement, Caps, CapsConstraint, ConfigureOutcome, ElementMetadata, G2gError, MemoryDomain,
+    OutputSink, PadTemplate, PadTemplates, PipelinePacket, PropError, PropKind, PropValue,
+    PropertySpec, Rate, RawVideoFormat, Segment,
 };
 
 use crate::bitmapfont::{glyph, GLYPH_ADVANCE, GLYPH_HEIGHT};
 use crate::paint::{color_property, color_value, Canvas};
+use crate::videofx::{self, FrameOutput, RawStream};
 use crate::xmlutil::{civil_signed, days_from_civil};
 
-const FORMATS: [RawVideoFormat; 2] = [RawVideoFormat::Rgba8, RawVideoFormat::Bgra8];
+pub(crate) const FORMATS: [RawVideoFormat; 2] = [RawVideoFormat::Rgba8, RawVideoFormat::Bgra8];
 
 const DEFAULT_DATETIME_FORMAT: &str = "%F %T";
 /// GStreamer's "prime epoch" default for `datetime-epoch`, and the same date in
@@ -328,10 +329,8 @@ impl Default for OverlayStyle {
 #[derive(Debug, Default)]
 pub(crate) struct OverlayCore {
     style: OverlayStyle,
-    input: Option<(RawVideoFormat, u32, u32, Rate)>,
-    configured: bool,
-    last_caps: Option<Caps>,
-    emitted: u64,
+    input: Option<RawStream>,
+    pub(crate) output: FrameOutput,
 }
 
 impl OverlayCore {
@@ -341,75 +340,16 @@ impl OverlayCore {
 
     /// Negotiated framerate, in Q16 fps, once configured.
     fn rate(&self) -> Option<Rate> {
-        self.input.as_ref().map(|(_, _, _, r)| r.clone())
+        self.input.as_ref().map(|input| input.framerate.clone())
     }
 
     /// Frames pushed downstream so far.
     pub(crate) fn emitted(&self) -> u64 {
-        self.emitted
-    }
-
-    fn accept_input(caps: &Caps) -> Result<(RawVideoFormat, u32, u32, Rate), G2gError> {
-        let Caps::RawVideo {
-            format,
-            width: Dim::Fixed(w),
-            height: Dim::Fixed(h),
-            framerate,
-            ..
-        } = caps
-        else {
-            return Err(G2gError::CapsMismatch);
-        };
-        if !FORMATS.contains(format) || *w == 0 || *h == 0 {
-            return Err(G2gError::CapsMismatch);
-        }
-        Ok((*format, *w, *h, framerate.clone()))
-    }
-
-    pub(crate) fn intercept_caps(upstream_caps: &Caps) -> Result<Caps, G2gError> {
-        for format in FORMATS {
-            let candidate = Caps::RawVideo {
-                format,
-                width: Dim::Any,
-                height: Dim::Any,
-                framerate: Rate::Any,
-                interlace: g2g_core::Interlace::Any,
-                colorimetry: g2g_core::Colorimetry::UNKNOWN,
-                pixel_aspect: g2g_core::PixelAspect::Any,
-            };
-            if let Ok(narrowed) = upstream_caps.intersect(&candidate) {
-                return Ok(narrowed);
-            }
-        }
-        Err(G2gError::CapsMismatch)
-    }
-
-    pub(crate) fn constraint() -> CapsConstraint<'static> {
-        CapsConstraint::DerivedOutput(Box::new(|input: &Caps| match input {
-            Caps::RawVideo { format, .. } if FORMATS.contains(format) => {
-                CapsSet::one(input.clone())
-            }
-            _ => CapsSet::from_alternatives(Vec::new()),
-        }))
-    }
-
-    pub(crate) fn pad_templates() -> Vec<PadTemplate> {
-        let any_geometry = |format| Caps::RawVideo {
-            format,
-            width: Dim::Any,
-            height: Dim::Any,
-            framerate: Rate::Any,
-            interlace: g2g_core::Interlace::Any,
-            colorimetry: g2g_core::Colorimetry::UNKNOWN,
-            pixel_aspect: g2g_core::PixelAspect::Any,
-        };
-        let set = CapsSet::from_alternatives(FORMATS.map(any_geometry).to_vec());
-        Vec::from([PadTemplate::sink(set.clone()), PadTemplate::source(set)])
+        self.output.emitted()
     }
 
     pub(crate) fn configure(&mut self, absolute_caps: &Caps) -> Result<ConfigureOutcome, G2gError> {
-        self.input = Some(Self::accept_input(absolute_caps)?);
-        self.configured = true;
+        self.input = Some(RawStream::accept(absolute_caps, &FORMATS)?);
         Ok(ConfigureOutcome::Accepted)
     }
 
@@ -421,14 +361,12 @@ impl OverlayCore {
         text: &str,
         out: &mut dyn OutputSink,
     ) -> Result<(), G2gError> {
-        let (format, w, h, rate) = match &self.input {
-            Some((f, w, h, r)) => (*f, *w, *h, r.clone()),
-            None => return Err(G2gError::NotConfigured),
-        };
+        let input = self.input.as_ref().ok_or(G2gError::NotConfigured)?;
+        let (w, h) = (input.width as usize, input.height as usize);
         let src = frame
             .domain
             .require_system_slice(g2g_core::log::short_type_name::<Self>())?;
-        let bytes = (w as usize) * (h as usize) * 4;
+        let bytes = w * h * 4;
         if src.len() < bytes {
             return Err(G2gError::CapsMismatch);
         }
@@ -436,55 +374,11 @@ impl OverlayCore {
             return Err(G2gError::UnsupportedDomain);
         };
         let pixels = &mut slice.as_mut_slice()[..bytes];
-        draw_text(pixels, w as usize, h as usize, text, &self.style);
+        draw_text(pixels, w, h, text, &self.style);
 
-        let new_caps = Caps::RawVideo {
-            format,
-            width: Dim::Fixed(w),
-            height: Dim::Fixed(h),
-            framerate: rate,
-            interlace: g2g_core::Interlace::Any,
-            colorimetry: g2g_core::Colorimetry::UNKNOWN,
-            pixel_aspect: g2g_core::PixelAspect::Any,
-        };
-        if self.last_caps.as_ref() != Some(&new_caps) {
-            out.push(PipelinePacket::CapsChanged(new_caps.clone()))
-                .await?;
-            self.last_caps = Some(new_caps);
-        }
-        let out_frame = Frame {
-            domain: frame.domain,
-            timing: frame.timing,
-            sequence: self.emitted,
-            meta: Default::default(),
-        };
-        self.emitted += 1;
-        out.push(PipelinePacket::DataFrame(out_frame)).await?;
-        Ok(())
-    }
-
-    /// Handle everything that is not a data frame: mid-stream caps refinement,
-    /// flush, and plain forwarding. `Eos` is swallowed (the runner's transform
-    /// arm emits it).
-    pub(crate) async fn control(
-        &mut self,
-        packet: PipelinePacket,
-        out: &mut dyn OutputSink,
-    ) -> Result<(), G2gError> {
-        match packet {
-            PipelinePacket::CapsChanged(c) => {
-                self.input = Some(Self::accept_input(&c)?);
-            }
-            PipelinePacket::Flush => {
-                self.last_caps = None;
-                out.push(PipelinePacket::Flush).await?;
-            }
-            PipelinePacket::Eos => {}
-            other => {
-                out.push(other).await?;
-            }
-        }
-        Ok(())
+        self.output
+            .send_frame(input.caps(), frame.domain, frame.timing, out)
+            .await
     }
 
     /// Apply one of the shared placement / styling properties. Unknown names
@@ -769,11 +663,11 @@ impl AsyncElement for TimeOverlay {
     }
 
     fn intercept_caps(&self, upstream_caps: &Caps) -> Result<Caps, G2gError> {
-        OverlayCore::intercept_caps(upstream_caps)
+        videofx::intercept_formats(upstream_caps, &FORMATS)
     }
 
     fn caps_constraint_as_transform(&self) -> CapsConstraint<'_> {
-        OverlayCore::constraint()
+        videofx::same_caps_constraint_for(&FORMATS)
     }
 
     fn configure_pipeline(&mut self, absolute_caps: &Caps) -> Result<ConfigureOutcome, G2gError> {
@@ -800,9 +694,9 @@ impl AsyncElement for TimeOverlay {
                 }
                 PipelinePacket::Flush => {
                     self.elapsed_base = None;
-                    self.core.control(PipelinePacket::Flush, out).await?;
+                    self.core.output.forward(PipelinePacket::Flush, out).await?;
                 }
-                other => self.core.control(other, out).await?,
+                other => self.core.output.forward(other, out).await?,
             }
             Ok(())
         })
@@ -893,7 +787,7 @@ static TIMEOVERLAY_PROPS: &[PropertySpec] = &[
 
 impl PadTemplates for TimeOverlay {
     fn pad_templates() -> Vec<PadTemplate> {
-        OverlayCore::pad_templates()
+        videofx::pad_templates_for(&FORMATS)
     }
 }
 
@@ -939,6 +833,7 @@ pub(crate) fn draw_text(buf: &mut [u8], w: usize, h: usize, text: &str, style: &
 mod tests {
     use super::*;
     use alloc::vec;
+    use g2g_core::Dim;
     use g2g_core::FrameTiming;
     use g2g_core::PushOutcome;
 

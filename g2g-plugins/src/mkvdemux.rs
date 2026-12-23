@@ -50,8 +50,7 @@ use g2g_core::{
     Caps, CapsConstraint, CapsSet, ConfigureOutcome, Dim, ElementMetadata, FrameTiming, G2gError,
     MultiOutputElement, MultiOutputSink, OutputSink, PadTemplate, PadTemplates, PipelinePacket,
     ProResVariant, PropError, PropKind, PropValue, PropertySpec, Rate, RawVideoFormat, Segment,
-    Stream, StreamCollection, StreamType, SubPictureFormat, TagList, TagScope, TextFormat,
-    VideoCodec,
+    Stream, StreamType, SubPictureFormat, TagList, TagScope, TextFormat, VideoCodec,
 };
 
 use crate::avidemux::pcm_alternatives;
@@ -61,6 +60,7 @@ use crate::streamtags::{tags_packet, HeldTags};
 
 use crate::aacparse::{adts_from_asc, is_raw_aac_config};
 use crate::demuxseek::{DemuxSeek, SharedSegment};
+use crate::demuxstreams::{confirm_selection, map_ports, post_collection, take_selection};
 use crate::matroska::{prores_frame_with_header, MatroskaDemuxer, MkvCodec, MkvTrack};
 use crate::pcmclip::{presentation_after, shifted_by, within_presentation};
 use crate::silenttext::SilentTextPorts;
@@ -560,25 +560,12 @@ impl MkvDemux {
     /// before Tracks is parsed, or once already posted (kept across a mid-segment
     /// seek's `reset_keeping_tracks`, so an unchanged collection re-posts).
     fn post_stream_collection(&mut self) {
-        if self.collection_posted {
-            return;
-        }
-        let tracks = self.demux.tracks();
-        if tracks.is_empty() {
-            return;
-        }
-        let streams: alloc::vec::Vec<Stream> =
-            tracks.iter().filter_map(Self::track_to_stream).collect();
-        if streams.is_empty() {
-            return;
-        }
-        self.collection_posted = true;
-        if let Some(bus) = &self.bus {
-            bus.try_post(BusMessage::StreamCollection(StreamCollection::new(
-                "matroska-0",
-                streams,
-            )));
-        }
+        post_collection(
+            &mut self.collection_posted,
+            self.bus.as_ref(),
+            "matroska-0",
+            self.demux.tracks().iter().filter_map(Self::track_to_stream),
+        );
     }
 
     /// Map one parsed Matroska track to a [`Stream`] for the collection: its kind
@@ -676,34 +663,28 @@ impl MkvDemux {
     /// Apply any pending app stream selection: switch the single output to
     /// the first selected id that names a forwardable track, force a `CapsChanged`
     /// for the new stream, and confirm the active id on the bus
-    /// ([`BusMessage::StreamsSelected`]). A no-op without a controller, with no
-    /// pending selection, or when no id resolves (the current stream stays).
+    /// ([`BusMessage::StreamsSelected`]). The current stream stays when no id
+    /// resolves. A selection made before `Tracks` parses stays pending.
     fn apply_stream_selection(&mut self) {
-        let Some(ctrl) = &self.stream_select else {
+        let tracks_known = !self.demux.tracks().is_empty();
+        let Some(ids) = take_selection(self.stream_select.as_ref(), tracks_known) else {
             return;
         };
-        let Some(ids) = ctrl.take_pending() else {
+        let resolved = ids
+            .into_iter()
+            .find_map(|id| resolve_stream_id(&self.demux, &id).map(|track| (id, track)));
+        let Some((id, (stream, track_number))) = resolved else {
             return;
         };
-        for id in &ids {
-            let Some((stream, track_number)) = resolve_stream_id(&self.demux, id) else {
-                continue;
-            };
-            let forwarded = Self::selected_track(&self.demux, self.stream, self.track_number);
-            if forwarded != Some(track_number) {
-                // Re-emit caps and codec config for the newly selected stream on the next frame.
-                self.last_caps = None;
-                self.config_sent = false;
-            }
-            self.stream = stream;
-            self.track_number = Some(track_number);
-            if let Some(bus) = &self.bus {
-                bus.try_post(BusMessage::StreamsSelected {
-                    ids: alloc::vec![id.clone()],
-                });
-            }
-            return; // single output: the first resolvable id wins
+        let forwarded = Self::selected_track(&self.demux, self.stream, self.track_number);
+        if forwarded != Some(track_number) {
+            // Re-emit caps and codec config for the newly selected stream on the next frame.
+            self.last_caps = None;
+            self.config_sent = false;
         }
+        self.stream = stream;
+        self.track_number = Some(track_number);
+        confirm_selection(self.bus.as_ref(), alloc::vec![id]);
     }
 
     /// Emit a `CapsChanged` once the selected track's concrete caps are known,
@@ -1879,19 +1860,16 @@ impl MkvDemuxN {
 
     /// Apply any pending app selection: re-map port `i` to the stream named
     /// by the `i`-th selected id, re-arming that port's `CapsChanged` when its
-    /// stream changes, and confirm the active ids on the bus. A no-op without a
-    /// controller, with no pending selection, or before `Tracks` is parsed.
+    /// stream changes, and confirm the active ids on the bus. A selection made
+    /// before `Tracks` parses stays pending.
     fn apply_stream_selection(&mut self) {
-        let Some(ctrl) = &self.stream_select else {
+        let tracks_known = !self.demux.tracks().is_empty();
+        let Some(ids) = take_selection(self.stream_select.as_ref(), tracks_known) else {
             return;
         };
-        let Some(ids) = ctrl.take_pending() else {
-            return;
-        };
-        let mut active = Vec::new();
-        for (port, id) in ids.iter().enumerate().take(self.ports.len()) {
+        let active = map_ports(&ids, self.ports.len(), |port, id| {
             let Some((stream, track_number)) = resolve_stream_id(&self.demux, id) else {
-                continue;
+                return false;
             };
             if self.ports[port] != stream || self.port_tracks[port] != Some(track_number) {
                 self.ports[port] = stream;
@@ -1899,13 +1877,9 @@ impl MkvDemuxN {
                 self.announced[port] = false; // re-emit caps for the new stream
                 self.config_sent[port] = false; // and the new track's config
             }
-            active.push(id.clone());
-        }
-        if !active.is_empty() {
-            if let Some(bus) = &self.bus {
-                bus.try_post(BusMessage::StreamsSelected { ids: active });
-            }
-        }
+            true
+        });
+        confirm_selection(self.bus.as_ref(), active);
     }
 
     /// Number of output ports (the selected-stream count).
@@ -2034,25 +2008,15 @@ impl MkvDemuxN {
     /// once, when `Tracks` has parsed. Mirrors [`MkvDemux::post_stream_collection`]
     /// (lists all tracks, not just the ported ones, so the app can re-select).
     fn post_stream_collection(&mut self) {
-        if self.collection_posted {
-            return;
-        }
-        let streams: Vec<Stream> = self
-            .demux
-            .tracks()
-            .iter()
-            .filter_map(MkvDemux::track_to_stream)
-            .collect();
-        if streams.is_empty() {
-            return;
-        }
-        self.collection_posted = true;
-        if let Some(bus) = &self.bus {
-            bus.try_post(BusMessage::StreamCollection(StreamCollection::new(
-                "matroska-0",
-                streams,
-            )));
-        }
+        post_collection(
+            &mut self.collection_posted,
+            self.bus.as_ref(),
+            "matroska-0",
+            self.demux
+                .tracks()
+                .iter()
+                .filter_map(MkvDemux::track_to_stream),
+        );
     }
 
     /// Post the container's tags the way [`MkvDemux::post_tags`] does: the

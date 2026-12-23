@@ -82,9 +82,9 @@ use crate::webrtc_receive::UDP_RECV_BYTES;
 use crate::webrtc_stats::{WebRtcStatsHandle, STATS_INTERVAL};
 use crate::webrtc_util::{
     add_host_candidate, drain_pacer, estimate_bps, feed_datagram, ice_restart, negotiate_over_http,
-    select_host_ip, send_transmit, trickle_candidates, wait_rtc_timeout, ResourceHandle,
-    TricklePatch, TurnConfig, ICE_RESTART_TIMEOUT, STUN_SERVER_PROP, TURN_PASS_PROP,
-    TURN_SERVER_PROP, TURN_USER_PROP,
+    select_host_ip, send_payload_type, send_transmit, trickle_candidates, wait_rtc_timeout,
+    ResourceHandle, TricklePatch, TurnConfig, ICE_RESTART_TIMEOUT, STUN_SERVER_PROP,
+    TURN_PASS_PROP, TURN_SERVER_PROP, TURN_USER_PROP,
 };
 use crate::webrtcdata::{stage_outgoing, DataChannelLane};
 
@@ -877,12 +877,7 @@ async fn run_session(
                     return SessionEnd::ElementGone;
                 };
                 if pt.is_none() {
-                    if let Some(writer) = rtc.writer(mid) {
-                        pt = writer
-                            .payload_params()
-                            .find(|p| p.spec().codec == track.codec())
-                            .map(|p| p.pt());
-                    }
+                    pt = send_payload_type(&mut rtc, mid, track.codec());
                 }
                 if let Some(p) = pt {
                     let rtp_time = track.media_time(unit.pts_ns);

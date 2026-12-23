@@ -221,7 +221,7 @@ pub fn file_handler() -> UriSourceFactory {
         if names_mpd(uri) {
             return Ok(dash_source(uri));
         }
-        let path = file_uri_rest_to_path(uri.rest).ok_or(UriError::Malformed)?;
+        let path = rest_to_path(uri.rest).ok_or(UriError::Malformed)?;
         let path = path.as_str();
         let prefix = read_sniff_window(path).ok_or(UriError::Unreadable)?;
         match crate::typefind::sniff_caps(&prefix).ok_or(UriError::UnknownContent)? {
@@ -375,6 +375,8 @@ const PLAYBIN_PROBE_BYTES: u64 = 4 * 1024 * 1024;
 pub const PLAYBIN_MAX_DEPTH: usize = 6;
 
 #[cfg(feature = "std")]
+use crate::fileuri::{rest_to_path, uri_to_path};
+#[cfg(feature = "std")]
 use alloc::string::{String, ToString};
 #[cfg(feature = "std")]
 use alloc::vec::Vec;
@@ -397,33 +399,9 @@ use g2g_core::{ByteStreamEncoding, Graph};
 /// extension-guessed caps, whose downstream error would never mention the file.
 #[cfg(feature = "std")]
 fn open_file_prefix(uri: &str) -> Option<(alloc::string::String, Vec<u8>)> {
-    let path = file_uri_path(uri)?;
+    let path = uri_to_path(uri)?;
     let prefix = read_file_prefix(&path, PLAYBIN_PROBE_BYTES)?;
     Some((path, prefix))
-}
-
-#[cfg(feature = "std")]
-pub(crate) fn file_uri_path(uri: &str) -> Option<String> {
-    let parsed = Uri::parse(uri)?;
-    if parsed.scheme != "file" || parsed.rest.is_empty() {
-        return None;
-    }
-    file_uri_rest_to_path(parsed.rest)
-}
-
-#[cfg(feature = "std")]
-pub(crate) fn file_uri_rest_to_path(rest: &str) -> Option<String> {
-    // windows rejects `/C:/clip.mp4` with os error 123
-    let path = match rest.strip_prefix('/') {
-        Some(path)
-            if cfg!(windows)
-                && matches!(path.as_bytes(), [drive, b':', ..] if drive.is_ascii_alphabetic()) =>
-        {
-            path
-        }
-        _ => rest,
-    };
-    String::from_utf8(crate::dataurisrc::percent_decode(path)?).ok()
 }
 
 /// The first `bytes` of `path`, or `None` if it cannot be opened or read. An
@@ -2067,7 +2045,7 @@ struct Mp4Probe {
 /// unreadable file, or a container with no readable `moov`.
 #[cfg(feature = "std")]
 fn mp4_probe(uri: &str) -> Option<Mp4Probe> {
-    let path = file_uri_path(uri)?;
+    let path = uri_to_path(uri)?;
     let moov = read_mp4_top_level_box(&path, b"moov")?;
     let infos = crate::mp4demuxn::forwardable_streams(&moov);
     if infos.is_empty() {

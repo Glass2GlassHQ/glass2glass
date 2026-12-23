@@ -37,9 +37,10 @@ use crate::clock::UnixEpochClock;
 // `timeoverlay` renders dates with it too and is not std-gated.
 pub use crate::timeoverlay::strftime_utc;
 use crate::timeoverlay::{
-    OverlayCore, OverlayStyle, COLOR_PROP, HALIGN_PROP, SCALE_PROP, SHADED_PROP, VALIGN_PROP,
-    XPAD_PROP, YPAD_PROP,
+    OverlayCore, OverlayStyle, COLOR_PROP, FORMATS, HALIGN_PROP, SCALE_PROP, SHADED_PROP,
+    VALIGN_PROP, XPAD_PROP, YPAD_PROP,
 };
+use crate::videofx;
 
 const DEFAULT_TIME_FORMAT: &str = "%H:%M:%S";
 
@@ -119,11 +120,11 @@ impl AsyncElement for ClockOverlay {
     }
 
     fn intercept_caps(&self, upstream_caps: &Caps) -> Result<Caps, G2gError> {
-        OverlayCore::intercept_caps(upstream_caps)
+        videofx::intercept_formats(upstream_caps, &FORMATS)
     }
 
     fn caps_constraint_as_transform(&self) -> CapsConstraint<'_> {
-        OverlayCore::constraint()
+        videofx::same_caps_constraint_for(&FORMATS)
     }
 
     fn configure_pipeline(&mut self, absolute_caps: &Caps) -> Result<ConfigureOutcome, G2gError> {
@@ -141,7 +142,7 @@ impl AsyncElement for ClockOverlay {
                     let text = strftime_utc(self.clock.now_ns(), &self.time_format);
                     self.core.render(frame, &text, out).await?;
                 }
-                other => self.core.control(other, out).await?,
+                other => self.core.output.forward(other, out).await?,
             }
             Ok(())
         })
@@ -196,7 +197,7 @@ static CLOCKOVERLAY_PROPS: &[PropertySpec] = &[
 
 impl PadTemplates for ClockOverlay {
     fn pad_templates() -> Vec<PadTemplate> {
-        OverlayCore::pad_templates()
+        videofx::pad_templates_for(&FORMATS)
     }
 }
 

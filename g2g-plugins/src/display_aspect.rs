@@ -44,10 +44,6 @@ pub(crate) fn pixel_aspect_fraction(pixel_aspect: PixelAspect) -> (u128, u128) {
     )
 }
 
-#[cfg(any(
-    all(windows, feature = "d3d11-sink"),
-    all(any(target_os = "linux", windows), feature = "hip")
-))]
 pub(crate) fn transpose_pixel_aspect(pixel_aspect: PixelAspect) -> PixelAspect {
     match pixel_aspect {
         PixelAspect::Any => PixelAspect::Any,

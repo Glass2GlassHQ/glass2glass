@@ -2394,7 +2394,7 @@ fn whole_uri(uri: Uri<'_>) -> Option<String> {
 }
 
 fn file_uri_path(uri: Uri<'_>) -> Option<String> {
-    crate::uridecodebin::file_uri_rest_to_path(uri.rest)
+    crate::fileuri::rest_to_path(uri.rest)
 }
 
 #[cfg(any(

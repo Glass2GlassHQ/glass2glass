@@ -617,7 +617,11 @@ description and `vulkanvideodec` reading the VUI or the AV1 `color_config`.
 Codepoints are validated at the parse boundary by `Colorimetry::from_cicp`, where
 anything unmodeled maps to `Unknown` and never a guess.
 
-Decoders copy the input caps' colorimetry onto their raw output caps. The encode
+Decoders copy the input caps' colorimetry onto their raw output caps. Transforms
+that change the picture (`videoscale`, `videocrop`, `videoflip`, `videobox`,
+`videoconvert`) build theirs from a `videofx::RawStream`, a copy of the input with
+the changed fields replaced, so colorimetry, pixel aspect ratio and scan structure
+are kept unless the element changes them. The encode
 side is the inverse: each field's `to_cicp` gives the codepoint the caps value
 names, with `Unknown` writing 2 for unspecified, and `ffmpegenc` puts those on the
 libavcodec context before it opens the encoder, which is where libx264 and NVENC

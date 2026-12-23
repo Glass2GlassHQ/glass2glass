@@ -36,7 +36,9 @@ use g2g_core::{
 use image_webp::{UpsamplingMethod, WebPDecodeOptions, WebPDecoder};
 
 use crate::stillframe::{ImageAssembler, MAX_ENCODED_BYTES};
-use crate::stillimage::{rgba_byte_size, StillImageOutput, MAX_IMAGE_BYTES};
+use crate::stillimage::{
+    rgba_byte_size, still_decoder_constraint, StillImageOutput, MAX_IMAGE_BYTES,
+};
 use crate::typefind::{riff_form, RIFF_FORM_OFFSET, RIFF_HEADER_LEN, RIFF_MAGIC, WEBP_MAGIC};
 
 /// A WebP's length is its RIFF size field plus the header bytes that field
@@ -79,7 +81,6 @@ pub struct WebPDec {
     /// `true` picks the nearest chroma sample instead of interpolating, the
     /// `dwebp -nofancy` trade: faster, slightly jagged edges. Lossy input only.
     no_fancy_upsampling: bool,
-    framerate: Rate,
     assembler: ImageAssembler,
     output: StillImageOutput,
     configured: bool,
@@ -95,7 +96,6 @@ impl WebPDec {
     pub fn new() -> Self {
         Self {
             no_fancy_upsampling: false,
-            framerate: Rate::Any,
             assembler: ImageAssembler::default(),
             output: StillImageOutput::default(),
             configured: false,
@@ -181,36 +181,11 @@ impl AsyncElement for WebPDec {
     }
 
     fn caps_constraint_as_transform(&self) -> CapsConstraint<'_> {
-        CapsConstraint::DerivedOutput(Box::new(|input: &Caps| match input {
-            Caps::CompressedVideo {
-                codec: VideoCodec::WebP,
-                width,
-                height,
-                framerate,
-                ..
-            } => CapsSet::one(Caps::RawVideo {
-                format: RawVideoFormat::Rgba8,
-                width: width.clone(),
-                height: height.clone(),
-                framerate: framerate.clone(),
-                interlace: g2g_core::Interlace::Any,
-                colorimetry: g2g_core::Colorimetry::UNKNOWN,
-                pixel_aspect: g2g_core::PixelAspect::Any,
-            }),
-            _ => CapsSet::from_alternatives(Vec::new()),
-        }))
+        still_decoder_constraint(VideoCodec::WebP, RawVideoFormat::Rgba8)
     }
 
     fn configure_pipeline(&mut self, absolute_caps: &Caps) -> Result<ConfigureOutcome, G2gError> {
-        let Caps::CompressedVideo {
-            codec: VideoCodec::WebP,
-            framerate,
-            ..
-        } = absolute_caps
-        else {
-            return Err(G2gError::CapsMismatch);
-        };
-        self.framerate = framerate.clone();
+        self.output.configure(absolute_caps, VideoCodec::WebP)?;
         self.configured = true;
         Ok(ConfigureOutcome::Accepted)
     }
@@ -268,7 +243,7 @@ impl AsyncElement for WebPDec {
                     for image in self.assembler.push(slice, webp_frame_length)? {
                         let (pixels, w, h) = self.decode(&image)?;
                         self.output
-                            .push_rgba(out, pixels, w, h, &self.framerate, frame.timing)
+                            .push_rgba(out, pixels, w, h, frame.timing)
                             .await?;
                     }
                 }

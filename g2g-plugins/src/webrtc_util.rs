@@ -24,6 +24,8 @@ use tokio::net::UdpSocket;
 
 use str0m::bwe::BweKind;
 use str0m::change::{SdpAnswer, SdpOffer, SdpPendingOffer};
+use str0m::format::Codec;
+use str0m::media::{Mid, Pt};
 use str0m::net::{Protocol, Receive, Transmit};
 use str0m::{Candidate, IceCreds, Input, Rtc};
 
@@ -317,6 +319,18 @@ pub(crate) fn accept_offer_sdp(rtc: &mut Rtc, offer_sdp: &str) -> Result<SdpAnsw
     rtc.sdp_api()
         .accept_offer(offer)
         .map_err(|e| format!("offer rejected: {e:?}\n{offer_sdp}"))
+}
+
+/// The payload type to send `codec` with on `mid`, `None` before the m-line is
+/// negotiated or when the peer does not take the codec.
+pub(crate) fn send_payload_type(rtc: &mut Rtc, mid: Mid, codec: Codec) -> Option<Pt> {
+    let writer = rtc.writer(mid)?;
+    // str0m sends H.264 as STAP-A and FU-A, which Chrome drops on a packetization-mode=0 payload type
+    writer
+        .payload_params()
+        .filter(|p| p.spec().codec == codec)
+        .min_by_key(|p| p.spec().format.packetization_mode != Some(1))
+        .map(|p| p.pt())
 }
 
 // logs why session setup failed, which the returned error leaves out
@@ -940,6 +954,53 @@ pub fn fuzz_parse(data: &[u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn h264_is_sent_on_a_mode_1_payload_type_when_the_peer_lists_mode_0_first() {
+        use str0m::media::{Direction, MediaKind};
+        const MODE_0: u8 = 125;
+        const MODE_1: u8 = 108;
+        const BASELINE_3_1: u32 = 0x42001f;
+        const CONSTRAINED_BASELINE_3_1: u32 = 0x42e01f;
+
+        let config = || {
+            str0m::RtcConfig::new()
+                .set_crypto_provider(alloc::sync::Arc::new(str0m::crypto::from_feature_flags()))
+                .clear_codecs()
+        };
+        let answer_to = |modes: &[(u8, bool, u32)]| {
+            let mut peer_config = config();
+            for &(payload_type, mode_1, profile) in modes {
+                let codecs = peer_config.codec_config();
+                codecs.add_h264(payload_type.into(), None, mode_1, profile);
+            }
+            let mut peer = peer_config.build(Instant::now());
+            let mut api = peer.sdp_api();
+            let mid = api.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None);
+            let (offer, _pending) = api.apply().expect("an offer");
+            let mut rtc = config().enable_h264(true).build(Instant::now());
+            accept_offer_sdp(&mut rtc, &offer.to_sdp_string()).expect("an answer");
+            (rtc, mid)
+        };
+
+        let mode_0 = (MODE_0, false, BASELINE_3_1);
+        let (mut rtc, mid) = answer_to(&[mode_0, (MODE_1, true, CONSTRAINED_BASELINE_3_1)]);
+        let first = rtc
+            .writer(mid)
+            .unwrap()
+            .payload_params()
+            .next()
+            .unwrap()
+            .pt();
+        assert_eq!(first, MODE_0.into(), "the mode 0 type is the first one");
+        let chosen = send_payload_type(&mut rtc, mid, Codec::H264);
+        assert_eq!(chosen, Some(MODE_1.into()));
+
+        let (mut rtc, mid) = answer_to(&[mode_0]);
+        let chosen = send_payload_type(&mut rtc, mid, Codec::H264);
+        assert_eq!(chosen, Some(MODE_0.into()), "the only type offered");
+        assert_eq!(send_payload_type(&mut rtc, mid, Codec::Vp8), None);
+    }
 
     #[test]
     fn parses_xor_mapped_address() {

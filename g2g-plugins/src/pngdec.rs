@@ -37,7 +37,9 @@ use g2g_core::{
 use png::{ColorType, Decoder, Limits, Transformations};
 
 use crate::stillframe::{png_frame_length, ImageAssembler};
-use crate::stillimage::{rgba_byte_size, StillImageOutput, MAX_IMAGE_BYTES};
+use crate::stillimage::{
+    rgba_byte_size, still_decoder_constraint, StillImageOutput, MAX_IMAGE_BYTES,
+};
 
 /// Decodes PNG stills into raw RGBA video.
 ///
@@ -50,7 +52,6 @@ use crate::stillimage::{rgba_byte_size, StillImageOutput, MAX_IMAGE_BYTES};
 /// ```
 #[derive(Debug)]
 pub struct PngDec {
-    framerate: Rate,
     assembler: ImageAssembler,
     output: StillImageOutput,
     configured: bool,
@@ -65,7 +66,6 @@ impl Default for PngDec {
 impl PngDec {
     pub fn new() -> Self {
         Self {
-            framerate: Rate::Any,
             assembler: ImageAssembler::default(),
             output: StillImageOutput::default(),
             configured: false,
@@ -183,36 +183,11 @@ impl AsyncElement for PngDec {
     }
 
     fn caps_constraint_as_transform(&self) -> CapsConstraint<'_> {
-        CapsConstraint::DerivedOutput(Box::new(|input: &Caps| match input {
-            Caps::CompressedVideo {
-                codec: VideoCodec::Png,
-                width,
-                height,
-                framerate,
-                ..
-            } => CapsSet::one(Caps::RawVideo {
-                format: RawVideoFormat::Rgba8,
-                width: width.clone(),
-                height: height.clone(),
-                framerate: framerate.clone(),
-                interlace: g2g_core::Interlace::Any,
-                colorimetry: g2g_core::Colorimetry::UNKNOWN,
-                pixel_aspect: g2g_core::PixelAspect::Any,
-            }),
-            _ => CapsSet::from_alternatives(Vec::new()),
-        }))
+        still_decoder_constraint(VideoCodec::Png, RawVideoFormat::Rgba8)
     }
 
     fn configure_pipeline(&mut self, absolute_caps: &Caps) -> Result<ConfigureOutcome, G2gError> {
-        let Caps::CompressedVideo {
-            codec: VideoCodec::Png,
-            framerate,
-            ..
-        } = absolute_caps
-        else {
-            return Err(G2gError::CapsMismatch);
-        };
-        self.framerate = framerate.clone();
+        self.output.configure(absolute_caps, VideoCodec::Png)?;
         self.configured = true;
         Ok(ConfigureOutcome::Accepted)
     }
@@ -243,7 +218,7 @@ impl AsyncElement for PngDec {
                     for image in self.assembler.push(slice, png_frame_length)? {
                         let (pixels, w, h) = Self::decode(&image)?;
                         self.output
-                            .push_rgba(out, pixels, w, h, &self.framerate, frame.timing)
+                            .push_rgba(out, pixels, w, h, frame.timing)
                             .await?;
                     }
                 }

@@ -51,6 +51,7 @@ pub struct PngEnc {
     width: u32,
     height: u32,
     framerate: Rate,
+    pixel_aspect: g2g_core::PixelAspect,
     sequence: u64,
     caps_sent: bool,
     configured: bool,
@@ -70,6 +71,7 @@ impl PngEnc {
             width: 0,
             height: 0,
             framerate: Rate::Any,
+            pixel_aspect: g2g_core::PixelAspect::Any,
             sequence: 0,
             caps_sent: false,
             configured: false,
@@ -102,7 +104,7 @@ impl PngEnc {
             height: Dim::Fixed(self.height),
             framerate: self.framerate.clone(),
             colorimetry: g2g_core::Colorimetry::UNKNOWN,
-            pixel_aspect: g2g_core::PixelAspect::Any,
+            pixel_aspect: self.pixel_aspect,
             alignment: g2g_core::BitstreamAlignment::Unspecified,
         }
     }
@@ -180,6 +182,7 @@ impl AsyncElement for PngEnc {
                 width,
                 height,
                 framerate,
+                pixel_aspect,
                 ..
             } => CapsSet::one(Caps::CompressedVideo {
                 codec: VideoCodec::Png,
@@ -187,7 +190,7 @@ impl AsyncElement for PngEnc {
                 height: height.clone(),
                 framerate: framerate.clone(),
                 colorimetry: g2g_core::Colorimetry::UNKNOWN,
-                pixel_aspect: g2g_core::PixelAspect::Any,
+                pixel_aspect: *pixel_aspect,
                 alignment: g2g_core::BitstreamAlignment::Unspecified,
             }),
             _ => CapsSet::from_alternatives(Vec::new()),
@@ -200,6 +203,7 @@ impl AsyncElement for PngEnc {
             width,
             height,
             framerate,
+            pixel_aspect,
             ..
         } = absolute_caps
         else {
@@ -215,6 +219,7 @@ impl AsyncElement for PngEnc {
         self.format = *format;
         self.width = *w;
         self.height = *h;
+        self.pixel_aspect = *pixel_aspect;
         self.framerate = framerate.clone();
         self.configured = true;
         Ok(ConfigureOutcome::Accepted)

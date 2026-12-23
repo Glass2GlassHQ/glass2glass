@@ -4,6 +4,8 @@
 
 #![cfg(feature = "std")]
 
+#[path = "common/collect_sink.rs"]
+mod collect_sink;
 #[path = "common/hls_mux_fixture.rs"]
 mod hls_mux_fixture;
 
@@ -11,15 +13,20 @@ use g2g_core::fanout::{MultiOutputElement, MultiOutputSink};
 use g2g_core::frame::{FrameTiming, PipelinePacket};
 use g2g_core::runtime::{parse_launch, ParseError, StreamSelectController};
 use g2g_core::{
-    AudioFormat, Bus, BusMessage, ByteStreamEncoding, Caps, G2gError, MultiInputElement,
-    PushOutcome, StreamType,
+    AsyncElement, AudioFormat, Bus, BusMessage, ByteStreamEncoding, Caps, G2gError,
+    MultiInputElement, PushOutcome, StreamType,
 };
+use g2g_plugins::mkvdemux::{MkvDemux, MkvDemuxN, MkvStream};
+use g2g_plugins::mkvmuxn::MkvMuxN;
+use g2g_plugins::mp4demuxn::{forwardable_streams, Mp4DemuxN, Mp4Port};
+use g2g_plugins::mp4muxn::Mp4MuxN;
 use g2g_plugins::psdemux::{PsDemuxN, PsStream};
 use g2g_plugins::psmux::PsMux;
 use g2g_plugins::registry::default_registry;
 use g2g_plugins::tsdemux::{TsDemuxN, TsStream};
 use g2g_plugins::tsmuxn::TsMux;
 
+use collect_sink::CollectSink;
 use hls_mux_fixture::{bytestream, frame, CaptureSink};
 
 const FRAME_NS: u64 = 40_000_000;
@@ -199,6 +206,91 @@ async fn a_program_stream_track_selected_before_it_appears_plays() {
     .await;
     assert!(played.ends_with(&tracks[1]), "{} frames", played.len());
     assert_eq!(selected_ids(&bus), [vec![selected]]);
+}
+
+const SMALL_BUFFER_LEN: usize = 64;
+
+fn two_ac3_tracks() -> [Vec<Vec<u8>>; 2] {
+    let frames = ac3_frames();
+    [frames[..2].to_vec(), frames[2..4].to_vec()]
+}
+
+fn selecting(id: &str) -> StreamSelectController {
+    let select = StreamSelectController::new();
+    select.select(vec![id.into()]);
+    select
+}
+
+#[tokio::test]
+async fn a_matroska_track_selected_ahead_of_the_header_plays() {
+    const SECOND_TRACK: &str = "matroska-track-2";
+    let tracks = two_ac3_tracks();
+    let mkv = mux(MkvMuxN::new(2), AudioFormat::Ac3, &tracks)
+        .await
+        .concat();
+    for buffer_len in [SMALL_BUFFER_LEN, mkv.len()] {
+        let (bus, handle) = Bus::new(16);
+        let demuxer = MkvDemuxN::new(vec![MkvStream::Ac3])
+            .with_bus(handle)
+            .with_stream_select(selecting(SECOND_TRACK));
+        let chunks = mkv.chunks(buffer_len);
+        let played = demux(demuxer, ByteStreamEncoding::Matroska, chunks).await;
+        assert_eq!(played, tracks[1], "buffers of {buffer_len}");
+        assert_eq!(selected_ids(&bus), [[SECOND_TRACK]]);
+
+        let (bus, handle) = Bus::new(16);
+        let mut single = MkvDemux::new()
+            .with_bus(handle)
+            .with_stream_select(selecting(SECOND_TRACK));
+        single
+            .configure_pipeline(&bytestream(ByteStreamEncoding::Matroska))
+            .unwrap();
+        let mut sink = CollectSink::default();
+        for chunk in mkv.chunks(buffer_len) {
+            let packet = frame(chunk.to_vec(), FrameTiming::default());
+            single.process(packet, &mut sink).await.unwrap();
+        }
+        single
+            .process(PipelinePacket::Eos, &mut sink)
+            .await
+            .unwrap();
+        let played: Vec<Vec<u8>> = sink
+            .packets
+            .iter()
+            .filter_map(|packet| match packet {
+                PipelinePacket::DataFrame(frame) => {
+                    Some(frame.domain.as_system_slice().unwrap().to_vec())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(played, tracks[1], "one output, buffers of {buffer_len}");
+        assert_eq!(selected_ids(&bus), [[SECOND_TRACK]]);
+    }
+}
+
+#[tokio::test]
+async fn an_mp4_track_selected_ahead_of_the_moov_plays() {
+    let tracks = two_ac3_tracks();
+    for muxer in [false, true].map(|fragmented| Mp4MuxN::new(2).with_fragmented(fragmented)) {
+        let mp4 = mux(muxer, AudioFormat::Ac3, &tracks).await.concat();
+        let streams = forwardable_streams(&mp4);
+        let second_track = format!("mp4-track-{}", streams[1].track_id);
+        for buffer_len in [SMALL_BUFFER_LEN, mp4.len()] {
+            let first_track = Mp4Port {
+                track_id: streams[0].track_id,
+                caps: streams[0].caps.clone(),
+            };
+            let (bus, handle) = Bus::new(16);
+            let demuxer = Mp4DemuxN::new(vec![first_track])
+                .with_bus(handle)
+                .with_stream_select(selecting(&second_track));
+            let chunks = mp4.chunks(buffer_len);
+            let played = demux(demuxer, ByteStreamEncoding::IsoBmff, chunks).await;
+            assert_eq!(played, tracks[1], "buffers of {buffer_len}");
+            assert_eq!(selected_ids(&bus), [[second_track.as_str()]]);
+        }
+    }
 }
 
 #[tokio::test]

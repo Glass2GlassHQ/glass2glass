@@ -42,7 +42,7 @@ use g2g_core::{
     PadTemplate, PadTemplates, PipelinePacket, RawVideoFormat,
 };
 
-use crate::videofx::{self, FilterState, PixelFilter};
+use crate::videofx::{self, FilterState, PixelFilter, RawStream};
 
 const FORMATS: [RawVideoFormat; 8] = [
     RawVideoFormat::I420,
@@ -290,8 +290,8 @@ impl AsyncElement for TimestampBurn {
     /// Rejects a frame too small to hold the strip, so a mis-sized bench
     /// pipeline fails at negotiation instead of burning a truncated timestamp.
     fn configure_pipeline(&mut self, absolute_caps: &Caps) -> Result<ConfigureOutcome, G2gError> {
-        let (_, w, h) = videofx::accept_input::<Self>(absolute_caps)?;
-        if (w as usize) < STRIP_WIDTH_PX || (h as usize) < BLOCK_PX {
+        let input = RawStream::accept(absolute_caps, Self::FORMATS)?;
+        if (input.width as usize) < STRIP_WIDTH_PX || (input.height as usize) < BLOCK_PX {
             return Err(G2gError::CapsMismatch);
         }
         videofx::configure(self, absolute_caps)

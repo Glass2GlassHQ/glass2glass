@@ -14,13 +14,14 @@ use g2g_core::memory::SystemSlice;
 use g2g_core::{
     AnalyticsMeta, AsyncElement, Caps, CapsConstraint, CapsTransform, ConfigureOutcome, Dim,
     ElementMetadata, FieldTransform, G2gError, MemoryDomain, OutputSink, PipelinePacket, PropError,
-    PropKind, PropValue, PropertySpec, Rate, RawVideoFormat, RawVideoShape,
+    PropKind, PropValue, PropertySpec, RawVideoFormat, RawVideoShape,
 };
 
 use crate::audiofx::double_in_range;
 use crate::mathf::{exp, round_to_i64};
 use crate::pixel::{even_dims_required, frame_byte_size};
 use crate::videocrop::crop;
+use crate::videofx::{self, FrameOutput, RawStream};
 use crate::videoscale::{scale, ScaleMethod, FORMATS};
 
 const NS_PER_SECOND: f64 = 1e9;
@@ -226,13 +227,12 @@ pub struct TrackCrop {
     output_height: u32,
     limits: CameraLimits,
     input: Option<InputStream>,
-    framerate: Rate,
+    stream: Option<RawStream>,
     camera_centre: Option<Point>,
     target: Option<Point>,
     followed_regions: Vec<u32>,
     last_pts_ns: Option<u64>,
-    last_caps: Option<Caps>,
-    emitted: u64,
+    output: FrameOutput,
 }
 
 impl Default for TrackCrop {
@@ -246,13 +246,12 @@ impl Default for TrackCrop {
                 smoothing_time_ns: DEFAULT_SMOOTHING_TIME_MS * NS_PER_MILLISECOND,
             },
             input: None,
-            framerate: Rate::Any,
+            stream: None,
             camera_centre: None,
             target: None,
             followed_regions: Vec::new(),
             last_pts_ns: None,
-            last_caps: None,
-            emitted: 0,
+            output: FrameOutput::default(),
         }
     }
 }
@@ -311,18 +310,6 @@ impl TrackCrop {
         self.camera_centre = Some(centre);
         centre
     }
-
-    fn output_caps_for(&self, format: RawVideoFormat) -> Caps {
-        Caps::RawVideo {
-            format,
-            width: Dim::Fixed(self.output_width),
-            height: Dim::Fixed(self.output_height),
-            framerate: self.framerate.clone(),
-            interlace: g2g_core::Interlace::Any,
-            colorimetry: g2g_core::Colorimetry::UNKNOWN,
-            pixel_aspect: g2g_core::PixelAspect::Any,
-        }
-    }
 }
 
 impl AsyncElement for TrackCrop {
@@ -336,21 +323,7 @@ impl AsyncElement for TrackCrop {
     }
 
     fn intercept_caps(&self, upstream_caps: &Caps) -> Result<Caps, G2gError> {
-        for format in FORMATS {
-            let candidate = Caps::RawVideo {
-                format,
-                width: Dim::Any,
-                height: Dim::Any,
-                framerate: Rate::Any,
-                interlace: g2g_core::Interlace::Any,
-                colorimetry: g2g_core::Colorimetry::UNKNOWN,
-                pixel_aspect: g2g_core::PixelAspect::Any,
-            };
-            if let Ok(narrowed) = upstream_caps.intersect(&candidate) {
-                return Ok(narrowed);
-            }
-        }
-        Err(G2gError::CapsMismatch)
+        videofx::intercept_formats(upstream_caps, &FORMATS)
     }
 
     fn caps_constraint_as_transform(&self) -> CapsConstraint<'_> {
@@ -373,31 +346,19 @@ impl AsyncElement for TrackCrop {
         if self.output_width == 0 || self.output_height == 0 {
             return Err(G2gError::NotConfigured);
         }
-        let Caps::RawVideo {
-            format,
-            width: Dim::Fixed(width),
-            height: Dim::Fixed(height),
-            framerate,
-            ..
-        } = absolute_caps
-        else {
-            return Err(G2gError::CapsMismatch);
-        };
-        if !FORMATS.contains(format) || *width == 0 || *height == 0 {
-            return Err(G2gError::CapsMismatch);
-        }
+        let stream = RawStream::accept(absolute_caps, &FORMATS)?;
         let (crop_width, crop_height) = crop_size(
-            *format,
-            (*width, *height),
+            stream.format,
+            (stream.width, stream.height),
             (self.output_width, self.output_height),
         );
         if crop_width == 0 || crop_height == 0 {
             return Err(G2gError::CapsMismatch);
         }
         let input = InputStream {
-            format: *format,
-            width: *width,
-            height: *height,
+            format: stream.format,
+            width: stream.width,
+            height: stream.height,
             crop_width,
             crop_height,
         };
@@ -405,7 +366,7 @@ impl AsyncElement for TrackCrop {
             self.reset_camera();
         }
         self.input = Some(input);
-        self.framerate = framerate.clone();
+        self.stream = Some(stream);
         Ok(ConfigureOutcome::Accepted)
     }
 
@@ -446,34 +407,23 @@ impl AsyncElement for TrackCrop {
                         self.output_width as usize,
                         self.output_height as usize,
                     );
-                    let caps = self.output_caps_for(input.format);
-                    if self.last_caps.as_ref() != Some(&caps) {
-                        out.push(PipelinePacket::CapsChanged(caps.clone())).await?;
-                        self.last_caps = Some(caps);
+                    let stream = self.stream.clone().ok_or(G2gError::NotConfigured)?;
+                    let caps = RawStream {
+                        width: self.output_width,
+                        height: self.output_height,
+                        ..stream
                     }
-                    let out_frame = Frame {
-                        domain: MemoryDomain::System(SystemSlice::from_boxed(scaled)),
-                        timing: frame.timing,
-                        sequence: self.emitted,
-                        meta: Default::default(),
-                    };
-                    self.emitted += 1;
-                    out.push(PipelinePacket::DataFrame(out_frame)).await?;
+                    .caps();
+                    let domain = MemoryDomain::System(SystemSlice::from_boxed(scaled));
+                    self.output
+                        .send_frame(caps, domain, frame.timing, out)
+                        .await?;
                 }
-                // g2g's transform arm sends this element its own solved output caps.
-                PipelinePacket::CapsChanged(caps) => {
-                    out.push(PipelinePacket::CapsChanged(caps.clone())).await?;
-                    self.last_caps = Some(caps);
-                }
-                PipelinePacket::Flush => {
-                    self.reset_camera();
-                    self.last_caps = None;
-                    out.push(PipelinePacket::Flush).await?;
-                }
-                // The runner's transform arm forwards EOS.
-                PipelinePacket::Eos => {}
                 other => {
-                    out.push(other).await?;
+                    if matches!(other, PipelinePacket::Flush) {
+                        self.reset_camera();
+                    }
+                    self.output.forward(other, out).await?;
                 }
             }
             Ok(())
@@ -532,6 +482,7 @@ fn value_as_u32(value: PropValue) -> Result<u32, PropError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use g2g_core::Rate;
 
     const FRAME_PERIOD_NS: u64 = 40_000_000;
 

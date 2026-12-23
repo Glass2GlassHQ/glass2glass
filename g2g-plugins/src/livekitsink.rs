@@ -83,8 +83,8 @@ use crate::webrtc_simulcast::{
     rids_high_to_low, send_simulcast, KeyframeRoutes, LayerAllocator, SimulcastPads,
 };
 use crate::webrtc_util::{
-    accept_answer_sdp, connect_failed, estimate_bps, feed_datagram, select_host_ip, send_transmit,
-    wait_rtc_timeout,
+    accept_answer_sdp, connect_failed, estimate_bps, feed_datagram, select_host_ip,
+    send_payload_type, send_transmit, wait_rtc_timeout,
 };
 
 /// Default bounded depth of the element->session media channel (per direction).
@@ -854,21 +854,7 @@ async fn run_session(mut a: SessionArgs) {
                 };
                 // The pt is per-m-line, so all layers on the video mid share it.
                 if pt_slot.is_none() {
-                    if let Some(writer) = a.rtc.writer(mid) {
-                        // Prefer a packetization-mode=1 payload type: str0m's
-                        // H.264 payloader emits STAP-A / FU-A, which a strict
-                        // receiver (Chrome) discards on a mode-0 PT. An SFU
-                        // forwards our PT as negotiated, so picking the first
-                        // H264 PT here silently broke browser subscribers.
-                        let mode1 = writer.payload_params().find(|p| {
-                            p.spec().codec == unit.track.codec()
-                                && p.spec().format.packetization_mode == Some(1)
-                        });
-                        let any = writer
-                            .payload_params()
-                            .find(|p| p.spec().codec == unit.track.codec());
-                        *pt_slot = mode1.or(any).map(|p| p.pt());
-                    }
+                    *pt_slot = send_payload_type(&mut a.rtc, mid, unit.track.codec());
                 }
                 // A starved simulcast layer is shed whole: skip its units.
                 let layer_on = match (unit.rid, a.allocator.as_ref()) {
