@@ -1711,7 +1711,19 @@ and back to the first chunk, then sends each chunk as its bytes arrive
 `idx1` offsets count from the `movi` form type or from the file start, whichever
 puts an entry on the first chunk read. Without an `idx1` only MJPEG and
 uncompressed chunks are keyframes, as in the whole-file parse. In any other run
-the file is held whole and parsed at EOS. Its duration is the end of the longest
+the file is held whole and parsed at EOS.
+
+AVI has no presentation times, only a time slot per chunk in decode order. For H.264
+and MPEG-4 Part 2 `DisplaySlots` holds the pictures until their display order is known, from the
+picture order count or from the B-VOPs, and the picture shown n-th gets the n-th
+slot, as gst's decoders do. The first picture stays at its slot, where ffmpeg moves the video
+later by the reorder depth. The decode time is the slot of the picture that many places
+earlier, and unset for the first ones. A stream that packs a P-VOP and a B-VOP in one chunk, as
+DivX and Xvid do, keeps the slot as each chunk's time, which `mpeg4videoparse` splits
+(`m3297_avi_reordered_video`). An MPEG-4 stream whose layer header is only in the `strf` gets it
+ahead of each keyframe.
+
+An AVI file's duration is the end of the longest
 stream by its `strh` `dwLength`. With `ffmpeg-long-tail`, an audio stream with
 the `Axan` handler uses the Xan DPCM codec even when its format header says PCM.
 

@@ -53,6 +53,7 @@ use crate::codectag::{
     audio_from_stream_name, audio_stream_name, video_from_stream_name, video_stream_name,
 };
 use crate::demuxseek::{Admitted, DemuxSeek};
+use crate::displayslots::{DisplaySlots, Placed};
 use crate::typefind::{container_video_caps, PLACEHOLDER_FRAMERATE};
 use crate::uncompressedvideo::{
     copy_raw_video_frame, raw_video_caps, raw_video_formats, raw_video_placeholder_caps,
@@ -440,6 +441,27 @@ struct ChunkEmitter {
     palette_changes: Vec<Vec<(u8, [u8; 3])>>,
     h264_configs: Vec<H264Config>,
     parameter_sets: Vec<LatestParameterSets>,
+    // `None` for a stream shown in decode order
+    display_slots: Vec<Option<DisplaySlots<Emitted>>>,
+}
+
+fn display_slots(stream: &AviStream) -> Option<DisplaySlots<Emitted>> {
+    match stream.kind {
+        AviStreamKind::Video { codec, .. } => DisplaySlots::new(codec),
+        _ => None,
+    }
+}
+
+fn placed_in_time(placed: Vec<Placed<Emitted>>) -> impl Iterator<Item = Emitted> {
+    placed.into_iter().map(|picture| Emitted {
+        timing: FrameTiming {
+            pts_ns: picture.pts_ns,
+            dts_ns: picture.dts_ns.unwrap_or(FrameTiming::DTS_NONE),
+            capture_ns: picture.pts_ns,
+            ..picture.item.timing
+        },
+        ..picture.item
+    })
 }
 
 impl ChunkEmitter {
@@ -460,37 +482,43 @@ impl ChunkEmitter {
             palette_changes: alloc::vec![Vec::new(); streams.len()],
             h264_configs,
             parameter_sets,
+            display_slots: streams.iter().map(display_slots).collect(),
         }
     }
 
     // a decoder restarted by a flush takes the lead config again, and each stream's timing goes on from `positions`
-    fn restart_at(&mut self, positions: Vec<u64>) {
+    fn restart_at(&mut self, streams: &[AviStream], positions: Vec<u64>) {
         self.positions = positions;
         self.first.fill(true);
+        self.display_slots = streams.iter().map(display_slots).collect();
+    }
+
+    // the pictures still waiting for the ones shown before them, at the end of the stream
+    fn finish(&mut self) -> Vec<Emitted> {
+        let streams = self.display_slots.iter_mut().flatten();
+        streams
+            .flat_map(|slots| placed_in_time(slots.finish()))
+            .collect()
     }
 
     /// One chunk's frames, reconstructing its stream's timing from the `strh`.
-    /// AVI stores chunks in decode order with no presentation timestamp, so dts
-    /// equals pts and a stream with B-frames is reordered by the decoder
-    /// downstream. A raw AAC stream's config, or a tagged codec's header, goes
+    /// AVI stores chunks in decode order with no presentation timestamp, so a
+    /// chunk's place gives its decode time, and [`DisplaySlots`] holds the
+    /// pictures of a stream with B-frames until their presentation times are
+    /// known. A raw AAC stream's config, or a tagged codec's header, goes
     /// out as a frame of its own ahead of its first chunk.
-    fn emit(
-        &mut self,
-        streams: &[AviStream],
-        chunk: &AviChunk,
-        bytes: &[u8],
-    ) -> core::iter::Chain<core::option::IntoIter<Emitted>, core::option::IntoIter<Emitted>> {
+    fn emit(&mut self, streams: &[AviStream], chunk: &AviChunk, bytes: &[u8]) -> Vec<Emitted> {
         let stream = &streams[chunk.stream];
         if chunk.palette_change {
             self.palette_changes[chunk.stream].extend(palette_change(bytes));
-            return None.into_iter().chain(None);
+            return Vec::new();
         }
         if bytes.is_empty() {
             // an empty video chunk is a dropped frame, which still takes its time slot
             if !matches!(stream.kind, AviStreamKind::Audio { .. }) {
                 self.positions[chunk.stream] += 1;
             }
-            return None.into_iter().chain(None);
+            return Vec::new();
         }
         let samples = stream.samples_in(bytes.len());
         let (pts_ns, duration_ns) = stream.timing(self.positions[chunk.stream], samples);
@@ -510,24 +538,35 @@ impl ChunkEmitter {
             keyframe: chunk.keyframe,
             ..FrameTiming::default()
         };
-        let lead_config = lead_config(stream)
-            .filter(|_| self.first[chunk.stream])
-            .map(|config| Emitted {
+        let mut emitted = Vec::new();
+        if let Some(config) = lead_config(stream).filter(|_| self.first[chunk.stream]) {
+            emitted.push(Emitted {
                 stream: chunk.stream,
                 data: Vec::from(config),
                 timing: FrameTiming::default(),
                 meta: FrameMetaSet::new(),
                 config: true,
             });
+        }
         self.first[chunk.stream] = false;
         let meta = palette_meta(core::mem::take(&mut self.palette_changes[chunk.stream]));
-        lead_config.into_iter().chain(payload.map(|data| Emitted {
+        let Some(data) = payload else {
+            return emitted;
+        };
+        let unit = Emitted {
             stream: chunk.stream,
             data,
             timing,
             meta,
             config: false,
-        }))
+        };
+        match &mut self.display_slots[chunk.stream] {
+            Some(slots) => {
+                emitted.extend(placed_in_time(slots.push(unit, pts_ns, |unit| &unit.data)));
+            }
+            None => emitted.push(unit),
+        }
+        emitted
     }
 }
 
@@ -550,19 +589,16 @@ fn take_ended_file(
 }
 
 /// Walk a parsed file's chunks of the `selected` streams into emittable frames.
-fn emittable<'a>(
-    data: &'a [u8],
-    file: &'a AviFile,
-    selected: &'a [usize],
-) -> impl Iterator<Item = Emitted> + 'a {
+fn emittable(data: &[u8], file: &AviFile, selected: &[usize]) -> Vec<Emitted> {
     let mut emitter = ChunkEmitter::new(&file.streams);
-    file.chunks
-        .iter()
-        .filter(move |chunk| forwards(&file.streams, selected, chunk.stream))
-        .flat_map(move |chunk| {
-            let bytes = data.get(chunk.body.clone()).unwrap_or_default();
-            emitter.emit(&file.streams, chunk, bytes)
-        })
+    let mut emitted = Vec::new();
+    let forwarded = |chunk: &&AviChunk| forwards(&file.streams, selected, chunk.stream);
+    for chunk in file.chunks.iter().filter(forwarded) {
+        let bytes = data.get(chunk.body.clone()).unwrap_or_default();
+        emitted.extend(emitter.emit(&file.streams, chunk, bytes));
+    }
+    emitted.extend(emitter.finish());
+    emitted
 }
 
 fn forwards(streams: &[AviStream], selected: &[usize], stream: usize) -> bool {
@@ -1117,8 +1153,7 @@ impl AviDemuxN {
                 .emitter
                 .as_mut()
                 .expect("the emitter is made with the head")
-                .emit(&head.file.streams, &chunk, &self.buf[chunk.body.clone()])
-                .collect();
+                .emit(&head.file.streams, &chunk, &self.buf[chunk.body.clone()]);
             let audio = matches!(stream.kind, AviStreamKind::Audio { .. });
             for emitted in emitted {
                 self.send(emitted, audio, out).await?;
@@ -1130,9 +1165,24 @@ impl AviDemuxN {
 
     async fn finish_file(&mut self, out: &mut dyn MultiOutputSink) -> Result<(), G2gError> {
         self.advance(true, out).await?;
+        self.send_waiting_pictures(out).await?;
         let holds_whole_file = matches!(self.read, AviRead::Head | AviRead::Whole);
         if holds_whole_file && self.own_seek_landing.is_none() {
             self.emit_whole(out).await?;
+        }
+        Ok(())
+    }
+
+    async fn send_waiting_pictures(
+        &mut self,
+        out: &mut dyn MultiOutputSink,
+    ) -> Result<(), G2gError> {
+        let waiting = match (&self.read, &mut self.emitter) {
+            (AviRead::Chunks { .. }, Some(emitter)) => emitter.finish(),
+            _ => return Ok(()),
+        };
+        for emitted in waiting {
+            self.send(emitted, false, out).await?;
         }
         Ok(())
     }
@@ -1147,7 +1197,7 @@ impl AviDemuxN {
             self.announce(&file, out).await?;
         }
         let ports = self.ports.clone();
-        for emitted in emittable(&data, &file, &ports).collect::<Vec<_>>() {
+        for emitted in emittable(&data, &file, &ports) {
             if self.seek.app_seek_pending() {
                 return Ok(());
             }
@@ -1175,7 +1225,9 @@ impl AviDemuxN {
             let pts_ns = emitted.timing.pts_ns;
             self.seek.note_track_unit(emitted.stream as u64, pts_ns);
             let resync_point = emitted.timing.keyframe || audio;
-            self.seek.admit(port, pts_ns, resync_point, emitted)
+            let dts_ns = emitted.timing.dts().unwrap_or(pts_ns);
+            self.seek
+                .admit_reordered(port, pts_ns, dts_ns, resync_point, emitted)
         };
         if let Some(seek_segment) = admitted.segment {
             for port in 0..self.ports.len() {
@@ -1198,8 +1250,8 @@ impl AviDemuxN {
             (Some(landing), AviRead::Chunks { .. }, Some(index)) => {
                 self.buf_at = landing;
                 self.read = AviRead::Chunks { next: landing };
-                if let Some(emitter) = self.emitter.as_mut() {
-                    emitter.restart_at(index.positions_at(landing));
+                if let (Some(emitter), Some(head)) = (self.emitter.as_mut(), &self.head) {
+                    emitter.restart_at(&head.file.streams, index.positions_at(landing));
                 }
             }
             _ => {
@@ -1209,8 +1261,9 @@ impl AviDemuxN {
                         next: head.first_chunk_at(),
                     };
                 }
-                if let Some(emitter) = self.emitter.as_mut() {
-                    emitter.restart_at(alloc::vec![0; emitter.positions.len()]);
+                if let (Some(emitter), Some(head)) = (self.emitter.as_mut(), &self.head) {
+                    let streams = &head.file.streams;
+                    emitter.restart_at(streams, alloc::vec![0; streams.len()]);
                 }
             }
         }
@@ -1566,7 +1619,7 @@ mod tests {
             ],
             ..AviFile::default()
         };
-        let emitted: Vec<Emitted> = emittable(&data, &file, &[0]).collect();
+        let emitted: Vec<Emitted> = emittable(&data, &file, &[0]);
         let payloads: Vec<&[u8]> = emitted.iter().map(|e| e.data.as_slice()).collect();
         assert_eq!(payloads, [first_frame.as_slice(), &second_frame]);
         let changes: Vec<_> = emitted
@@ -1631,6 +1684,7 @@ mod tests {
             ..AviFile::default()
         };
         let payloads: Vec<Vec<u8>> = emittable(&data, &file, &[0])
+            .into_iter()
             .map(|emitted| emitted.data)
             .collect();
         assert_eq!(
@@ -1686,6 +1740,7 @@ mod tests {
             ..AviFile::default()
         };
         let payloads: Vec<Vec<u8>> = emittable(&data, &file, &[0])
+            .into_iter()
             .map(|emitted| emitted.data)
             .collect();
         let annexb = |nals: &[&[u8]]| -> Vec<u8> {
@@ -1737,6 +1792,7 @@ mod tests {
             ..AviFile::default()
         };
         let payloads: Vec<Vec<u8>> = emittable(&data, &file, &[0])
+            .into_iter()
             .map(|emitted| emitted.data)
             .collect();
         assert_eq!(

@@ -1077,6 +1077,7 @@ pub mod psdemux;
 pub mod psmux;
 // Presentation times for video access units a container or byte source left unstamped.
 mod compositiondelay;
+mod displayslots;
 mod presentationorder;
 #[cfg(any(feature = "udp-ingress", feature = "rtsp-server", feature = "rtsp"))]
 mod rtpdecodetime;
