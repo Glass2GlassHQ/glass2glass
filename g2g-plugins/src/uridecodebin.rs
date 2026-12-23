@@ -377,13 +377,14 @@ use alloc::string::{String, ToString};
 #[cfg(feature = "std")]
 use alloc::vec::Vec;
 #[cfg(feature = "std")]
+use g2g_core::memory::MemoryDomainKind;
+#[cfg(feature = "std")]
 use g2g_core::runtime::{
     is_raw_audio, is_raw_video, ContainerStreams, DecodebinError, GraphNode, GraphNodeRef,
     ParseError, PlaybinSinks, PrimaryStream, Registry, UriFanout, UriFanoutHead, UriFanoutPort,
 };
 #[cfg(feature = "std")]
 use g2g_core::stream::StreamType;
-#[cfg(feature = "std")]
 use g2g_core::{ByteStreamEncoding, Graph};
 
 /// file:// probe: read a bounded prefix of the URI's file for container sniffing.
@@ -668,7 +669,7 @@ fn mkv_playbin_tracks(
     reg: &Registry,
     sinks: &PlaybinSinks<'_>,
     uri: &str,
-    picker: Option<&mut tracks::TrackPicker>,
+    picker: Option<&mut tracks::TrackPicker<'_>>,
 ) -> Result<Option<Graph<GraphNode>>, ParseError> {
     let (uri, cc) = cc_request(uri);
     let Some(mut probe) = mkv_probe(&uri) else {
@@ -678,18 +679,19 @@ fn mkv_playbin_tracks(
     let mut cc = cc;
     if let Some(picker) = picker {
         cc = cc.filter(|_| picker.uses_uri_captions());
-        let select =
-            |info: &crate::mkvdemux::MkvStreamInfo, picker: &mut tracks::TrackPicker, eligible| {
-                let track = probe
-                    .header
-                    .tracks()
-                    .iter()
-                    .find(|track| track.number == info.track_number);
-                let stream = track.and_then(crate::mkvdemux::MkvDemux::track_to_stream);
-                let caps = stream.as_ref().map_or(&info.caps, |stream| &stream.caps);
-                let tags = tracks::matroska_tags(&probe.header, info.track_number);
-                picker.push(caps, tags, eligible)
-            };
+        let select = |info: &crate::mkvdemux::MkvStreamInfo,
+                      picker: &mut tracks::TrackPicker<'_>,
+                      eligible| {
+            let track = probe
+                .header
+                .tracks()
+                .iter()
+                .find(|track| track.number == info.track_number);
+            let stream = track.and_then(crate::mkvdemux::MkvDemux::track_to_stream);
+            let caps = stream.as_ref().map_or(&info.caps, |stream| &stream.caps);
+            let tags = tracks::matroska_tags(&probe.header, info.track_number);
+            picker.push(caps, tags, eligible)
+        };
         probe.infos.retain(|info| select(info, picker, true));
         subtitles.retain(|info| select(info, picker, cc.is_none()));
         picker.validate(&uri)?;
@@ -809,7 +811,7 @@ fn ts_playbin_tracks(
     reg: &Registry,
     sinks: &PlaybinSinks<'_>,
     uri: &str,
-    picker: Option<&mut tracks::TrackPicker>,
+    picker: Option<&mut tracks::TrackPicker<'_>>,
 ) -> Result<Option<Graph<GraphNode>>, ParseError> {
     let (uri, cc) = cc_request(uri);
     let Some(mut probe) = ts_probe(&uri) else {
@@ -944,7 +946,7 @@ fn ps_playbin_tracks(
     reg: &Registry,
     sinks: &PlaybinSinks<'_>,
     uri: &str,
-    picker: Option<&mut tracks::TrackPicker>,
+    picker: Option<&mut tracks::TrackPicker<'_>>,
 ) -> Result<Option<Graph<GraphNode>>, ParseError> {
     let (uri, cc) = cc_request(uri);
     let Some(mut probe) = ps_probe(&uri) else {
@@ -1160,7 +1162,13 @@ fn build_ps_subpicture_overlay(
             )
             .map_err(|e| map_decode_err(&video_caps, e))?;
         } else {
-            wire_audio_branch(reg, sinks, &mut graph, demux.out(i as u8), &info.caps)?;
+            wire_audio_beside_other_streams(
+                reg,
+                sinks,
+                &mut graph,
+                demux.out(i as u8),
+                &info.caps,
+            )?;
         }
     }
     Ok(graph)
@@ -1593,6 +1601,40 @@ fn wire_audio_branch(
     Ok(())
 }
 
+#[cfg(feature = "std")]
+fn has_audio_decoder(reg: &Registry, caps: &Caps) -> bool {
+    reg.autoplug_names_avoiding(
+        caps,
+        &is_raw_audio,
+        PLAYBIN_MAX_DEPTH,
+        MemoryDomainKind::System,
+        &[],
+    )
+    .is_some()
+}
+
+// gst's playbin also plays the other streams of a file whose audio has no decoder
+#[cfg(feature = "std")]
+fn wire_audio_beside_other_streams(
+    reg: &Registry,
+    sinks: &PlaybinSinks<'_>,
+    graph: &mut Graph<GraphNode>,
+    src: impl Into<g2g_core::graph::PadId>,
+    caps: &Caps,
+) -> Result<(), ParseError> {
+    if has_audio_decoder(reg, caps) {
+        return wire_audio_branch(reg, sinks, graph, src, caps);
+    }
+    g2g_core::g2g_warn!(
+        g2g_core::log::Target::category("playbin"),
+        "no decoder for {}, playing the other streams",
+        caps.to_gst_string()
+    );
+    let discard = graph.add_sink(GraphNodeRef::element(crate::fakesink::FakeSink::new()));
+    graph.link(src, discard).map_err(ParseError::Graph)?;
+    Ok(())
+}
+
 /// Build a plain (no-subtitle) A/V fan-out graph: `source -> demux -> { per-stream
 /// branch }`, the non-overlay sibling of [`build_mkv_subtitle_overlay`]. Each video
 /// track decodes straight to an auto video sink (the decoder is auto-plugged to the
@@ -1648,6 +1690,9 @@ fn wire_av_ports(
     ports: &[g2g_core::graph::PadId],
     av: &[UriFanoutPort],
 ) -> Result<(), ParseError> {
+    let any_playable = av
+        .iter()
+        .any(|port| port.stream_type == StreamType::Video || has_audio_decoder(reg, &port.caps));
     for (i, port) in av.iter().enumerate() {
         let pad = ports[i];
         if port.stream_type == StreamType::Video {
@@ -1671,8 +1716,10 @@ fn wire_av_ports(
             let target = sink_target.as_deref().unwrap_or(&is_raw_video);
             reg.decodebin_port(graph, pad, head, port, target, PLAYBIN_MAX_DEPTH)
                 .map_err(|e| map_decode_err(&port.caps, e))?;
+        } else if any_playable {
+            wire_audio_beside_other_streams(reg, sinks, graph, pad, &port.caps)?;
         } else {
-            wire_audio_branch(reg, sinks, graph, pad, &port.caps)?;
+            return Err(ParseError::no_decode_chain(&port.caps));
         }
     }
     Ok(())
@@ -1742,7 +1789,7 @@ fn wire_overlay_av(
             )
             .map_err(|e| map_decode_err(&port.caps, e))?;
         } else {
-            wire_audio_branch(reg, sinks, graph, demux.out(i as u8), &port.caps)?;
+            wire_audio_beside_other_streams(reg, sinks, graph, demux.out(i as u8), &port.caps)?;
         }
     }
     Ok(overlay)
@@ -1870,7 +1917,7 @@ fn wire_cc_overlay(
     // Audio / other tracks fan out to their own sinks.
     for (i, port) in av.iter().enumerate() {
         if i != video_idx {
-            wire_audio_branch(reg, sinks, graph, demux.out(i as u8), &port.caps)?;
+            wire_audio_beside_other_streams(reg, sinks, graph, demux.out(i as u8), &port.caps)?;
         }
     }
     Ok(())
@@ -2074,7 +2121,7 @@ fn mp4_playbin_tracks(
     reg: &Registry,
     sinks: &PlaybinSinks<'_>,
     uri: &str,
-    picker: Option<&mut tracks::TrackPicker>,
+    picker: Option<&mut tracks::TrackPicker<'_>>,
 ) -> Result<Option<Graph<GraphNode>>, ParseError> {
     let (uri, cc) = cc_request(uri);
     let Some(mut probe) = mp4_probe(&uri) else {
@@ -2085,15 +2132,16 @@ fn mp4_playbin_tracks(
     if let Some(picker) = picker {
         cc = cc.filter(|_| picker.uses_uri_captions());
         let tracks = crate::fmp4::parse_all_tracks(&probe.moov).unwrap_or_default();
-        let select =
-            |info: &crate::mp4demuxn::Mp4StreamInfo, picker: &mut tracks::TrackPicker, eligible| {
-                let track = tracks.iter().find(|track| track.track_id == info.track_id);
-                let (caps, tags) = track.map_or_else(
-                    || (info.caps.clone(), g2g_core::TagList::new()),
-                    |track| (crate::mp4demuxn::real_caps(&track.kind), track.tags.clone()),
-                );
-                picker.push(&caps, tags, eligible)
-            };
+        let select = |info: &crate::mp4demuxn::Mp4StreamInfo,
+                      picker: &mut tracks::TrackPicker<'_>,
+                      eligible| {
+            let track = tracks.iter().find(|track| track.track_id == info.track_id);
+            let (caps, tags) = track.map_or_else(
+                || (info.caps.clone(), g2g_core::TagList::new()),
+                |track| (crate::mp4demuxn::real_caps(&track.kind), track.tags.clone()),
+            );
+            picker.push(&caps, tags, eligible)
+        };
         probe.infos.retain(|info| select(info, picker, true));
         subtitles.retain(|info| select(info, picker, cc.is_none()));
         picker.validate(&uri)?;

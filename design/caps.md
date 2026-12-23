@@ -1199,7 +1199,9 @@ as before.
   in a link of `PLAYBIN_AUDIO_LINK_CAPACITY` frames (2 s of 20 ms frames, as
   gst's multiqueue), because a frame-threaded video decoder takes up to 32
   pictures before it releases the first, and the sound branch must absorb the
-  interleaved audio until the video sink prerolls. `mp4_playbin` is the
+  interleaved audio until the video sink prerolls. An audio stream no decoder takes goes to
+  a `fakesink` with a warning while the file has a video or a decodable audio stream, and a
+  file with neither fails with the caps named (`m3064_playbin_undecodable_audio`). `mp4_playbin` is the
   fragmented-MP4 sibling (`Mp4DemuxN` multi-output demuxer), the multi-track
   read-side analog of the single-video-track `Mp4Src`: it parses every `moov/trak`
   (`fmp4::parse_all_tracks`) and routes each sample to the port matching its

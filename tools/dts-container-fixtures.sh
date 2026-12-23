@@ -19,3 +19,10 @@ remux "$stereo" -f mov dts_stereo_48000.mov
 remux "$stereo" -f mp4 dts_stereo_48000.mp4
 remux "$stereo" -f wav dts_stereo_48000.wav
 remux "$stereo" -mpegts_m2ts_mode 1 -f mpegts dts_stereo_48000.m2ts
+# video beside an AC-3 and a DTS stream, for a player without a DTS decoder
+beside_ac3() {
+    ffmpeg -v error -y -i "$1" -f ac3 -i ac3_stereo_48000.ac3 -f dts -i "$stereo" -t 0.1 \
+        -map 0:v -map 1 -map 2 -c copy -fflags +bitexact -flags +bitexact -f "$2" "$3"
+}
+beside_ac3 av_h264_aac44100.ts mpegts av_h264_ac3_dts.ts
+beside_ac3 av_mpeg2_mp2.mpg vob av_mpeg2_ac3_dts.vob

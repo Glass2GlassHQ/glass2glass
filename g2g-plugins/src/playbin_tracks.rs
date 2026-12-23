@@ -10,8 +10,8 @@ use g2g_core::runtime::{GraphNode, PadKind, PadRequest, ParseError, PlaybinSinks
 use g2g_core::{ByteStreamEncoding, Caps, Graph, StreamType, TagList};
 
 use super::{
-    build_av_fanout, byte_source, cc_request, mkv_playbin_tracks, mp4_playbin_tracks,
-    ps_playbin_tracks, ts_playbin_tracks,
+    build_av_fanout, byte_source, cc_request, has_audio_decoder, mkv_playbin_tracks,
+    mp4_playbin_tracks, ps_playbin_tracks, ts_playbin_tracks,
 };
 
 /// Which track of a media kind to play. Track indices start at zero within
@@ -50,12 +50,13 @@ pub struct FileTrackPlaybin {
     pub tracks: Vec<PlaybinTrack>,
 }
 
-pub(super) struct TrackPicker {
+pub(super) struct TrackPicker<'a> {
+    registry: &'a Registry,
     choice: PlaybinTrackSelection,
     tracks: Vec<PlaybinTrack>,
 }
 
-impl TrackPicker {
+impl TrackPicker<'_> {
     fn choice(&self, kind: StreamType) -> PlaybinTrackChoice {
         match kind {
             StreamType::Video => self.choice.video,
@@ -63,6 +64,10 @@ impl TrackPicker {
             StreamType::Text => self.choice.subtitle,
             _ => PlaybinTrackChoice::Disabled,
         }
+    }
+
+    fn has_decoder(&self, caps: &Caps) -> bool {
+        StreamType::of(caps) != StreamType::Audio || has_audio_decoder(self.registry, caps)
     }
 
     pub(super) fn push(&mut self, caps: &Caps, tags: TagList, eligible: bool) -> bool {
@@ -73,11 +78,17 @@ impl TrackPicker {
             .filter(|track| track.kind == kind)
             .count();
         let wanted = match self.choice(kind) {
-            PlaybinTrackChoice::Auto => index == 0,
+            PlaybinTrackChoice::Auto => !self
+                .tracks
+                .iter()
+                .any(|track| track.kind == kind && track.selected),
             PlaybinTrackChoice::Disabled => false,
             PlaybinTrackChoice::Track(wanted) => index == wanted,
         };
-        let selected = eligible && wanted && (kind != StreamType::Text || self.has_video());
+        let selected = eligible
+            && wanted
+            && self.has_decoder(caps)
+            && (kind != StreamType::Text || self.has_video());
         self.tracks.push(PlaybinTrack {
             kind,
             index,
@@ -101,6 +112,12 @@ impl TrackPicker {
     pub(super) fn validate(&self, source: &str) -> Result<(), ParseError> {
         for kind in [StreamType::Video, StreamType::Audio, StreamType::Text] {
             if let PlaybinTrackChoice::Track(index) = self.choice(kind) {
+                let undecodable = self.tracks.iter().find(|track| {
+                    track.kind == kind && track.index == index && !self.has_decoder(&track.caps)
+                });
+                if let Some(track) = undecodable {
+                    return Err(ParseError::no_decode_chain(&track.caps));
+                }
                 if !self
                     .tracks
                     .iter()
@@ -118,7 +135,12 @@ impl TrackPicker {
         } else {
             Err(ParseError::NoStreamDecoder {
                 location: source.to_string(),
-                codecs: Vec::new(),
+                codecs: self
+                    .tracks
+                    .iter()
+                    .filter(|track| !self.has_decoder(&track.caps))
+                    .map(|track| track.caps.to_gst_string())
+                    .collect(),
             })
         }
     }
@@ -158,6 +180,7 @@ pub fn file_track_playbin(
         return Ok(None);
     };
     let mut picker = TrackPicker {
+        registry: reg,
         choice: selection,
         tracks: Vec::new(),
     };
@@ -181,7 +204,7 @@ fn select_demux_ports(
     sinks: &PlaybinSinks<'_>,
     path: &str,
     encoding: ByteStreamEncoding,
-    picker: &mut TrackPicker,
+    picker: &mut TrackPicker<'_>,
 ) -> Result<Option<Graph<GraphNode>>, ParseError> {
     let caps = Caps::ByteStream { encoding };
     let Some((all_demux, mut ports)) = reg
