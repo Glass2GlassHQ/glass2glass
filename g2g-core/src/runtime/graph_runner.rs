@@ -117,7 +117,7 @@ use crate::runtime::FlightRecorder;
 use crate::runtime::Observer;
 use crate::runtime::SeekController;
 use crate::runtime::TimelineTracker;
-use crate::segment::{shifted_ns, Segment};
+use crate::segment::{shifted_ns, OpenedSegment, Segment};
 use crate::state::PipelineState;
 
 /// Element payload for a [`Graph`] driven by [`run_graph`]. Sources,
@@ -7321,29 +7321,6 @@ impl MergedItem {
     }
 }
 
-// a segment as it opened and as a demuxer last lowered its start, which reaches each port of the demuxer at another moment
-#[derive(Clone, Copy)]
-struct OpenedSegment {
-    opened: Segment,
-    lowered: Segment,
-}
-
-impl OpenedSegment {
-    // what puts a timestamp under this segment on the timeline of `followed`
-    fn shift_onto(&self, followed: &Self) -> i128 {
-        let zero_of = |segment: Segment| segment.running_time_at_zero();
-        let of_one_demuxer = [self.opened, self.lowered].into_iter().any(|segment| {
-            [followed.opened, followed.lowered]
-                .into_iter()
-                .any(|other| zero_of(segment) == zero_of(other))
-        });
-        if of_one_demuxer {
-            return 0;
-        }
-        zero_of(self.lowered) - zero_of(followed.lowered)
-    }
-}
-
 // the segments an input's queued frames are under, and how far its `Gap`s reach
 struct InputTimeline {
     // from the segment of the frame at the head of the queue to that of the next frame to arrive, `None` before the first
@@ -7375,17 +7352,12 @@ impl InputTimeline {
     fn arrive(&mut self, segment: Segment) -> bool {
         let arriving = self.segments.back_mut().expect("the queue is never empty");
         if let Some(last) = arriving {
-            if segment.lowers_start_of(&last.lowered) {
-                last.lowered = segment;
+            if last.take_lowered(segment) {
                 return false;
             }
-            self.quiet_until_ns +=
-                last.lowered.running_time_at_zero() - segment.running_time_at_zero();
+            self.quiet_until_ns += last.running_time_at_zero() - segment.running_time_at_zero();
         }
-        self.segments.push_back(Some(OpenedSegment {
-            opened: segment,
-            lowered: segment,
-        }));
+        self.segments.push_back(Some(OpenedSegment::new(segment)));
         true
     }
 

@@ -21,7 +21,7 @@ use stream_events::run::{run_in_graph, Subject};
 use stream_events::scenario::{port_frames, Compare, Scenario, SCENARIOS};
 use stream_events::verdict::Difference::{
     ErasesOldCaption, ForwardsEveryInput, OwnTimeline, PlaysInputsInTurn, RefusesNewCaps,
-    WritesOneFile,
+    ShowsNewestOverlay, WritesOneFile,
 };
 use stream_events::verdict::On::{Every, Only};
 use stream_events::verdict::Reason::{Deliberate, NewBug};
@@ -131,9 +131,14 @@ const KNOWN: &[Known<Scenario>] = &[
         "compositor",
         Scenario::CapsChange,
         Only(&["rgba+rgba led by the second"]),
-        NewBug,
+        Deliberate(ShowsNewestOverlay),
     ),
-    known("compositor", Scenario::SegmentBack, Every, NewBug),
+    known(
+        "compositor",
+        Scenario::SegmentBack,
+        Only(&["rgba+rgba led by the second"]),
+        Deliberate(ShowsNewestOverlay),
+    ),
     known("compositor", Scenario::Gap, Every, Deliberate(OwnTimeline)),
     known(
         "concat",

@@ -44,11 +44,17 @@
 //! *overlay-less* rather than held or dropped, keeping output flowing and losing
 //! no frames), and once primed it must not keep reusing a single stale overlay
 //! frame (so live frames composite the latest overlay, not a frozen one).
+//!
+//! **Loops:** overlay timestamps are compared with input 0's by running time, so an
+//! overlay picture sent after a loop waits until input 0 has looped too. The first
+//! input-0 frame after a loop waits, within the same bound, for the overlays to get
+//! there.
 
 use core::future::Future;
 use core::pin::Pin;
 
 use alloc::boxed::Box;
+use alloc::collections::VecDeque;
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -65,7 +71,7 @@ use g2g_core::frame::Frame;
 use g2g_core::memory::SystemSlice;
 use g2g_core::{
     Caps, CapsConstraint, CapsSet, Colorimetry, ConfigureOutcome, Dim, ElementMetadata,
-    FrameTiming, G2gError, InputAggregator, MemoryDomain, MultiInputElement, OutputSink,
+    FrameTiming, G2gError, MemoryDomain, MultiInputElement, OpenedSegment, OutputSink,
     PipelinePacket, PropError, PropKind, PropValue, PropertySpec, Rate, RawVideoFormat, Segment,
 };
 
@@ -476,8 +482,7 @@ pub(crate) fn frame_period_ns(framerate_q16: u32) -> u64 {
 }
 
 /// Paint order: z-order ascending, ties by input index (input 0 backmost).
-/// Shared with the wgpu compositor, which uploads its pads in this order.
-pub(crate) fn paint_order(pads: &[CompositorPad]) -> Vec<usize> {
+fn paint_order(pads: &[CompositorPad]) -> Vec<usize> {
     let mut order: Vec<usize> = (0..pads.len()).collect();
     order.sort_by_key(|&i| (pads[i].zorder, i));
     order
@@ -504,16 +509,10 @@ const OVERLAY_PENDING_CAP: usize = 64;
 /// every cue and its clear arrive within the first moments and the last one to
 /// land (a clear) is what every visible frame composites with. That is the
 /// no-subtitles-on-screen bug.
-/// The latest-wins input bookkeeping and emit cadence both compositors run:
-/// per-input geometry, the cached frames, startup priming and the output
-/// sequence counter. Only the pixel work differs between the CPU and the GPU
-/// element. Generic over the cached payload `P`: the CPU element caches the
-/// frame's bytes, the GPU one caches either bytes or a texture it binds in
-/// place.
 #[derive(Debug)]
 struct OverlaySlot<P> {
     /// Oldest first.
-    canvases: alloc::collections::VecDeque<(FrameTiming, P)>,
+    canvases: VecDeque<Picture<P>>,
     /// The canvas in force, held until a successor comes due. The ones after it
     /// are still ahead of the frame being composited.
     shown: Option<usize>,
@@ -525,7 +524,7 @@ struct OverlaySlot<P> {
 impl<P> Default for OverlaySlot<P> {
     fn default() -> Self {
         Self {
-            canvases: alloc::collections::VecDeque::new(),
+            canvases: VecDeque::new(),
             shown: None,
             flush_lead: FlushLead::default(),
             ended: false,
@@ -539,15 +538,23 @@ impl<P> OverlaySlot<P> {
         !self.canvases.is_empty() && !self.flush_lead.is_behind()
     }
 
-    fn latest(&self) -> Option<&(FrameTiming, P)> {
+    fn has_reached(&self, segment: &OpenedSegment) -> bool {
+        let start_ns = i128::from(segment.start_ns());
+        let newest = self.canvases.back();
+        self.ended || newest.is_some_and(|canvas| canvas.pts_under(Some(segment)) >= start_ns)
+    }
+
+    fn latest(&self) -> Option<&Picture<P>> {
         self.canvases.get(self.shown?)
     }
 
-    /// Promote every queued canvas due at or before `pts`, newest wins.
-    fn advance_to(&mut self, pts: u64) {
+    /// Promote every queued canvas due at or before `pts` under input 0's
+    /// `segment`, newest wins.
+    fn advance_to(&mut self, pts: u64, segment: Option<&OpenedSegment>) {
         let next = self.shown.map_or(0, |shown| shown + 1);
         let waiting = self.canvases.range(next..);
-        let due = waiting.take_while(|(t, _)| t.pts_ns <= pts).count();
+        let is_due = |canvas: &&Picture<P>| canvas.pts_under(segment) <= i128::from(pts);
+        let due = waiting.take_while(is_due).count();
         self.shown = (next + due).checked_sub(1);
         // input 0 is still to flush, and then shows them again from the new position
         if self.flush_lead.is_ahead() {
@@ -559,13 +566,13 @@ impl<P> OverlaySlot<P> {
         }
     }
 
-    fn push(&mut self, timing: FrameTiming, payload: P) {
+    fn push(&mut self, canvas: Picture<P>) {
         if self.canvases.len() > OVERLAY_PENDING_CAP {
             let oldest_not_shown = usize::from(self.shown == Some(0));
             self.canvases.remove(oldest_not_shown);
             self.shown = self.shown.map(|shown| shown.saturating_sub(1));
         }
-        self.canvases.push_back((timing, payload));
+        self.canvases.push_back(canvas);
     }
 
     fn clear(&mut self) {
@@ -585,18 +592,50 @@ impl<P> OverlaySlot<P> {
     }
 }
 
+/// One delivered frame, with the caps geometry and the segment it came under.
+#[derive(Debug)]
+pub(crate) struct Picture<P> {
+    pub(crate) payload: P,
+    pub(crate) size: (u32, u32),
+    pub(crate) timing: FrameTiming,
+    segment: Option<OpenedSegment>,
+}
+
+impl<P> Picture<P> {
+    // on the timeline of input 0's `segment`
+    fn pts_under(&self, segment: Option<&OpenedSegment>) -> i128 {
+        let shift_ns = self
+            .segment
+            .zip(segment)
+            .map_or(0, |(own, segment)| own.shift_onto(segment));
+        i128::from(self.timing.pts_ns) + shift_ns
+    }
+}
+
+/// What input 0 has queued, in arrival order.
+#[derive(Debug)]
+pub(crate) enum BaseItem<P> {
+    Frame(Picture<P>),
+    Segment(Segment),
+}
+
+/// The latest-wins input bookkeeping and emit cadence both compositors run:
+/// per-input geometry, the cached frames, startup priming and the output
+/// sequence counter. Only the pixel work differs between the CPU and the GPU
+/// element. Generic over the cached payload `P`: the CPU element caches the
+/// frame's bytes, the GPU one caches either bytes or a texture it binds in
+/// place.
 #[derive(Debug)]
 pub(crate) struct CompositorState<P> {
-    /// Per-input frames under the aggregator's latest-wins policy: input 0 (the
-    /// timing driver) queues, and one output frame is released per queued item;
-    /// every other input holds only its newest frame, read in place by the
-    /// compositing pass until a newer one lands. Input 0's queue is empty once
-    /// primed, and is the startup buffer until then (bounded to
-    /// [`PENDING_CAP`]: on overflow the oldest is emitted overlay-less, so
-    /// output keeps flowing and no frame is dropped).
-    agg: InputAggregator<(FrameTiming, P)>,
+    /// Input 0, the timing driver: one output frame is released per queued frame.
+    /// The queue is empty once primed, and is the startup buffer until then
+    /// (bounded to [`PENDING_CAP`]: on overflow the oldest is emitted
+    /// overlay-less, so output keeps flowing and no frame is dropped).
+    base: VecDeque<BaseItem<P>>,
     /// Per-input configured geometry `(width, height)`, set at negotiation.
     inputs: Vec<Option<(u32, u32)>>,
+    /// Per input, the segment its next frame is under.
+    segments: Vec<Option<OpenedSegment>>,
     /// Overlay inputs (1..), each advancing by timestamp against the input-0
     /// frame being composited. Index `i` is input `i + 1`.
     overlays: Vec<OverlaySlot<P>>,
@@ -605,14 +644,18 @@ pub(crate) struct CompositorState<P> {
     /// input-0 frames so a late-starting overlay still appears. Latches: an
     /// overlay whose cached frame is later invalidated does not re-open startup.
     primed: bool,
+    /// Input 0 has begun a new segment, as a loop does, and its first frame waits
+    /// for the overlays to get there too, in the bounds of the startup buffer.
+    awaits_overlays_in_segment: bool,
+    segment_has_base_frames: bool,
     input_0_ended: bool,
     /// Zero-order-hold output is on: retain each emitted input-0 frame so a
     /// deadline tick can re-composite it while that input stalls. Off by default,
     /// and then nothing is retained at all.
     hold: bool,
     /// The last input-0 frame emitted, with the timestamp it went out on. Dropped
-    /// whenever input 0's pixels stop being valid to composite.
-    held: Option<(FrameTiming, P)>,
+    /// at a flush or a new geometry of input 0.
+    held: Option<Picture<P>>,
     /// A real (input-driven) frame went out since the last tick, so the next tick
     /// holds off rather than duplicating it.
     emitted_since_tick: bool,
@@ -622,11 +665,14 @@ pub(crate) struct CompositorState<P> {
 impl<P> CompositorState<P> {
     pub(crate) fn new(n: usize) -> Self {
         Self {
-            agg: InputAggregator::new(n),
+            base: VecDeque::new(),
             inputs: vec![None; n],
+            segments: vec![None; n],
             overlays: (1..n).map(|_| OverlaySlot::default()).collect(),
             // No overlays (single input) means nothing to wait for: start live.
             primed: n == 1,
+            awaits_overlays_in_segment: false,
+            segment_has_base_frames: false,
             input_0_ended: false,
             hold: false,
             held: None,
@@ -652,9 +698,21 @@ impl<P> CompositorState<P> {
     /// Take a delivered frame: input 0 queues (each one releases an output),
     /// every other input caches it as its latest. Completes priming once every
     /// overlay has delivered.
-    pub(crate) fn ingest(&mut self, input: usize, timing: FrameTiming, payload: P) {
+    pub(crate) fn ingest(
+        &mut self,
+        input: usize,
+        timing: FrameTiming,
+        payload: P,
+    ) -> Result<(), G2gError> {
+        let picture = Picture {
+            payload,
+            size: self.inputs[input].ok_or(G2gError::NotConfigured)?,
+            timing,
+            segment: self.segments[input],
+        };
         if input == 0 {
-            self.agg.push(0, (timing, payload));
+            self.base.push_back(BaseItem::Frame(picture));
+            self.segment_has_base_frames = true;
             for slot in &mut self.overlays {
                 slot.flush_lead.note_frame_of_other();
             }
@@ -663,10 +721,28 @@ impl<P> CompositorState<P> {
             // frame at or past its pts is composited.
             let slot = &mut self.overlays[input - 1];
             slot.flush_lead.note_frame();
-            slot.push(timing, payload);
+            slot.push(picture);
         }
         if !self.primed && self.overlays.iter().all(OverlaySlot::ready) {
             self.primed = true;
+        }
+        Ok(())
+    }
+
+    /// Input 0's segments leave in their place among its frames.
+    pub(crate) fn follow_segment(&mut self, input: usize, segment: Segment) {
+        let only_lowered = self.segments[input]
+            .as_mut()
+            .is_some_and(|last| last.take_lowered(segment));
+        if !only_lowered {
+            self.segments[input] = Some(OpenedSegment::new(segment));
+            if input == 0 {
+                self.awaits_overlays_in_segment |=
+                    core::mem::take(&mut self.segment_has_base_frames);
+            }
+        }
+        if input == 0 {
+            self.base.push_back(BaseItem::Segment(segment));
         }
     }
 
@@ -676,57 +752,53 @@ impl<P> CompositorState<P> {
     /// frame once the buffer is over [`PENDING_CAP`], composited overlay-less
     /// rather than dropped so output keeps flowing behind a slow overlay. Call
     /// in a loop: while unprimed one take brings the buffer back to the cap.
-    pub(crate) fn take_due(&mut self) -> Option<(FrameTiming, P)> {
-        let all_ended = self.input_0_ended && self.overlays.iter().all(|slot| slot.ended);
-        let due = if self.primed || all_ended || self.agg.queued(0) > PENDING_CAP {
-            self.agg.take_round_latest(0)
-        } else {
-            None
+    pub(crate) fn take_due(&mut self) -> Option<BaseItem<P>> {
+        let BaseItem::Frame(next) = self.base.front()? else {
+            return self.base.pop_front();
         };
+        let is_frame = |item: &&BaseItem<P>| matches!(item, BaseItem::Frame(_));
+        let is_over_the_cap = self.base.iter().filter(is_frame).count() > PENDING_CAP;
+        let all_ended = self.input_0_ended && self.overlays.iter().all(|slot| slot.ended);
+        if self.awaits_overlays_in_segment {
+            let has_reached = |slot: &OverlaySlot<P>| {
+                next.segment
+                    .is_none_or(|segment| slot.has_reached(&segment))
+            };
+            if !(self.overlays.iter().all(has_reached) || is_over_the_cap || all_ended) {
+                return None;
+            }
+            self.awaits_overlays_in_segment = false;
+        }
+        if !(self.primed || all_ended || is_over_the_cap) {
+            return None;
+        }
+        let due = self.base.pop_front();
         // Bring the overlays up to this frame's timestamp before it composites,
         // so `latest` reads the canvas in force at that instant.
-        if let Some((timing, _)) = &due {
-            self.advance_overlays(timing.pts_ns);
+        if let Some(BaseItem::Frame(base)) = &due {
+            advance_overlays(&mut self.overlays, base);
         }
         due
     }
 
-    /// Promote each overlay's canvases that are due at `pts`. `take_due` calls
-    /// this for the frame it releases; a caller that composites off that path
-    /// (a test driving `compose` directly) calls it itself.
-    pub(crate) fn advance_overlays(&mut self, pts: u64) {
-        for slot in self.overlays.iter_mut() {
-            slot.advance_to(pts);
-        }
+    /// The canvas in force for an overlay input at the frame being composited: the
+    /// newest one whose pts is at or before it, held until a successor comes due.
+    fn latest(&self, input: usize) -> Option<&Picture<P>> {
+        self.overlays[input - 1].latest()
     }
 
-    /// The canvas in force for `input` at the frame being composited: the newest
-    /// one whose pts is at or before it, held until a successor comes due. Input
-    /// 0 has no such slot (it is the timing driver, taken by `take_due`).
-    pub(crate) fn latest(&self, input: usize) -> Option<&(FrameTiming, P)> {
-        match input {
-            0 => self.agg.latest(0),
-            i => self.overlays[i - 1].latest(),
-        }
-    }
-
-    /// Retain the input-0 frame just emitted, so a tick can re-composite it, and
-    /// note that real output went out (the next tick holds off). With
-    /// zero-order-hold off the payload is dropped here, as it always was.
-    pub(crate) fn record_emitted(&mut self, timing: FrameTiming, payload: P) {
-        self.retain(timing, payload);
+    /// Note that real output went out (the next tick holds off), and retain its
+    /// input-0 frame so a tick can re-composite it.
+    pub(crate) fn record_emitted(&mut self, base: Picture<P>) {
+        self.retain(base);
         self.emitted_since_tick = true;
     }
 
-    /// Put back the frame a tick re-emitted, at the timestamp it went out on, so
-    /// consecutive ticks keep walking forward.
-    pub(crate) fn record_held(&mut self, timing: FrameTiming, payload: P) {
-        self.retain(timing, payload);
-    }
-
-    fn retain(&mut self, timing: FrameTiming, payload: P) {
+    /// Keep an emitted input-0 frame for the next tick. With zero-order-hold off
+    /// the payload is dropped here.
+    pub(crate) fn retain(&mut self, base: Picture<P>) {
         if self.hold {
-            self.held = Some((timing, payload));
+            self.held = Some(base);
         }
     }
 
@@ -736,48 +808,39 @@ impl<P> CompositorState<P> {
     /// yet, or real output already went out since the last tick (a tick only says
     /// the period elapsed, so it may fire spuriously). The caller re-composites it
     /// with the overlays as they now stand and hands it back through
-    /// [`record_held`](Self::record_held).
-    pub(crate) fn take_tick_due(&mut self, period_ns: u64) -> Option<(FrameTiming, P)> {
+    /// [`retain`](Self::retain).
+    pub(crate) fn take_tick_due(&mut self, period_ns: u64) -> Option<Picture<P>> {
         let emitted = core::mem::take(&mut self.emitted_since_tick);
         if !self.hold || emitted {
             return None;
         }
-        let (mut timing, payload) = self.held.take()?;
+        let mut base = self.held.take()?;
+        let timing = &mut base.timing;
         timing.pts_ns = timing.pts_ns.saturating_add(period_ns);
         timing.dts_ns = timing.dts_ns.saturating_add(period_ns);
         // A held frame re-composites at its advanced timestamp, so the overlays
         // move with it: a cue can appear or clear while input 0 stalls.
-        self.advance_overlays(timing.pts_ns);
-        Some((timing, payload))
+        advance_overlays(&mut self.overlays, &base);
+        Some(base)
     }
 
     pub(crate) fn geometry(&self, input: usize) -> Option<(u32, u32)> {
         self.inputs[input]
     }
 
-    /// Record `input`'s negotiated geometry, reporting whether it changed. Keeps
-    /// the frames a change invalidates: the caller decides what else goes with
-    /// them (upload flags, device buffers) and calls [`clear`](Self::clear).
-    pub(crate) fn set_geometry(&mut self, input: usize, w: u32, h: u32) -> bool {
-        let changed = self.inputs[input] != Some((w, h));
-        self.inputs[input] = Some((w, h));
-        changed
-    }
-
-    /// Drop `input`'s cached / buffered frames.
-    pub(crate) fn clear(&mut self, input: usize) {
-        self.agg.clear(input);
-        if input == 0 {
-            self.drop_held();
-        } else {
-            self.overlays[input - 1].clear();
+    /// Record `input`'s negotiated geometry. The frames it already delivered keep
+    /// theirs. Those of input 0 in the startup buffer are dropped, and the held one
+    /// is: a tick must not repeat a frame of the old size.
+    pub(crate) fn set_geometry(&mut self, input: usize, w: u32, h: u32) {
+        let changed = self.inputs[input].replace((w, h)) != Some((w, h));
+        if input != 0 || !changed {
+            return;
         }
-    }
-
-    /// Forget the retained frame: input 0's pixels are no longer valid to
-    /// composite (a new geometry would read them at the wrong dimensions).
-    pub(crate) fn drop_held(&mut self) {
         self.held = None;
+        if !self.primed {
+            self.base
+                .retain(|item| matches!(item, BaseItem::Segment(_)));
+        }
     }
 
     /// A flush drops `input`'s frames, and on an overlay re-arms startup so that
@@ -785,12 +848,18 @@ impl<P> CompositorState<P> {
     /// inputs of one seek flush one after another, so a flush on input 0 waits for
     /// those of the overlays too.
     pub(crate) fn flush(&mut self, input: usize) {
-        self.clear(input);
+        self.segments[input] = None;
         if input != 0 {
-            self.overlays[input - 1].flush_lead.flushed();
+            let slot = &mut self.overlays[input - 1];
+            slot.clear();
+            slot.flush_lead.flushed();
             self.primed = false;
             return;
         }
+        self.base.clear();
+        self.held = None;
+        self.awaits_overlays_in_segment = false;
+        self.segment_has_base_frames = false;
         for slot in &mut self.overlays {
             slot.input_0_flushed();
             self.primed &= !slot.flush_lead.is_behind();
@@ -814,6 +883,13 @@ impl<P> CompositorState<P> {
         let seq = self.emitted;
         self.emitted += 1;
         seq
+    }
+}
+
+/// Promote each overlay's canvases that are due at the input-0 frame `base`.
+fn advance_overlays<P>(overlays: &mut [OverlaySlot<P>], base: &Picture<P>) {
+    for slot in overlays {
+        slot.advance_to(base.timing.pts_ns, base.segment.as_ref());
     }
 }
 
@@ -866,6 +942,23 @@ impl<P> CompositorCanvas<P> {
             colorimetry: self.colorimetry,
             pixel_aspect: g2g_core::PixelAspect::Any,
         }
+    }
+
+    /// Every input with pixels for this output frame, in paint order: input 0 is
+    /// `base`, the others contribute the canvas in force.
+    pub(crate) fn layers<'a>(
+        &'a self,
+        base: &'a Picture<P>,
+    ) -> impl Iterator<Item = (usize, &'a Picture<P>)> {
+        paint_order(&self.pads)
+            .into_iter()
+            .filter_map(move |input| {
+                let picture = match input {
+                    0 => base,
+                    _ => self.state.latest(input)?,
+                };
+                Some((input, picture))
+            })
     }
 
     pub(crate) fn tick_interval_ns(&self) -> Option<u64> {
@@ -938,16 +1031,11 @@ pub(crate) trait CompositorBackend {
     // the input geometry `caps` carries, an error when this compositor cannot take them
     fn accept_input(&mut self, input: usize, caps: &Caps) -> Result<(u32, u32), G2gError>;
 
-    fn input_changed(&mut self, _input: usize) {}
-
-    fn flushed(&mut self, _input: usize) {}
-
     async fn payload(&mut self, input: usize, frame: Frame) -> Result<Self::Payload, G2gError>;
 
     fn compose_frame<'a>(
         &'a mut self,
-        base: &'a Self::Payload,
-        timing: FrameTiming,
+        base: &'a Picture<Self::Payload>,
     ) -> Pin<Box<dyn Future<Output = Result<Frame, G2gError>> + 'a>>;
 }
 
@@ -961,10 +1049,7 @@ pub(crate) fn configure_compositor_input<B: CompositorBackend>(
     if let (0, Caps::RawVideo { colorimetry, .. }) = (input, caps) {
         canvas.colorimetry = *colorimetry;
     }
-    if canvas.state.set_geometry(input, width, height) {
-        canvas.state.clear(input);
-        backend.input_changed(input);
-    }
+    canvas.state.set_geometry(input, width, height);
     Ok(ConfigureOutcome::Accepted)
 }
 
@@ -972,9 +1057,16 @@ async fn emit_due<B: CompositorBackend>(
     backend: &mut B,
     out: &mut dyn OutputSink,
 ) -> Result<(), G2gError> {
-    while let Some((timing, base)) = backend.canvas().state.take_due() {
-        let frame = backend.compose_frame(&base, timing).await?;
-        backend.canvas().state.record_emitted(timing, base);
+    while let Some(due) = backend.canvas().state.take_due() {
+        let base = match due {
+            BaseItem::Frame(base) => base,
+            BaseItem::Segment(segment) => {
+                out.push(PipelinePacket::Segment(segment)).await?;
+                continue;
+            }
+        };
+        let frame = backend.compose_frame(&base).await?;
+        backend.canvas().state.record_emitted(base);
         out.push(PipelinePacket::DataFrame(frame)).await?;
     }
     Ok(())
@@ -990,16 +1082,16 @@ pub(crate) async fn process_compositor_packet<B: CompositorBackend>(
         PipelinePacket::DataFrame(frame) => {
             let timing = frame.timing;
             let payload = backend.payload(input, frame).await?;
-            backend.canvas().state.ingest(input, timing, payload);
+            backend.canvas().state.ingest(input, timing, payload)?;
             backend.canvas().announce_output(out).await?;
             emit_due(backend, out).await?;
         }
         // input 0 delivered nothing for a whole output period, so its last frame goes out again over the current overlays
         PipelinePacket::Tick => {
             let period = frame_period_ns(backend.canvas().framerate_q16);
-            if let Some((timing, base)) = backend.canvas().state.take_tick_due(period) {
-                let frame = backend.compose_frame(&base, timing).await?;
-                backend.canvas().state.record_held(timing, base);
+            if let Some(base) = backend.canvas().state.take_tick_due(period) {
+                let frame = backend.compose_frame(&base).await?;
+                backend.canvas().state.retain(base);
                 out.push(PipelinePacket::DataFrame(frame)).await?;
             }
         }
@@ -1012,18 +1104,18 @@ pub(crate) async fn process_compositor_packet<B: CompositorBackend>(
                 canvas.last_segment = None;
             }
             canvas.state.flush(input);
-            backend.flushed(input);
             // output frames carry input 0's timestamps
             if input == 0 {
                 out.push(PipelinePacket::Flush).await?;
             }
         }
-        // an overlay's segment would remap the output, whose frames carry input 0's pts
-        PipelinePacket::Segment(segment) if input == 0 => {
+        PipelinePacket::Segment(segment) => {
             let canvas = backend.canvas();
-            if canvas.last_segment != Some(segment) {
-                canvas.last_segment = Some(segment);
-                out.push(PipelinePacket::Segment(segment)).await?;
+            if input != 0 {
+                canvas.state.follow_segment(input, segment);
+            } else if canvas.last_segment.replace(segment) != Some(segment) {
+                canvas.state.follow_segment(input, segment);
+                emit_due(backend, out).await?;
             }
         }
         // the runner sends the merged Eos
@@ -1119,7 +1211,7 @@ impl Compositor {
     /// `base0` (the frame currently driving output); every other input uses its
     /// latest cached frame. Dispatches to the packed (RGBA) or planar (YUV) path
     /// by the output format.
-    fn compose(&self, base0: &[u8]) -> Box<[u8]> {
+    fn compose(&self, base0: &Picture<Box<[u8]>>) -> Box<[u8]> {
         match self.canvas.format {
             RawVideoFormat::Rgba8 | RawVideoFormat::Bgra8 => self.compose_packed(base0),
             _ => self.compose_planar(base0),
@@ -1127,24 +1219,15 @@ impl Compositor {
     }
 
     /// Packed RGBA compositing: source-over with per-pixel source alpha.
-    fn compose_packed(&self, base0: &[u8]) -> Box<[u8]> {
+    fn compose_packed(&self, base0: &Picture<Box<[u8]>>) -> Box<[u8]> {
         let (cw, ch) = (self.canvas.out_w as usize, self.canvas.out_h as usize);
         let mut canvas = vec![0u8; cw * ch * 4];
         for px in canvas.as_chunks_mut::<4>().0 {
             px.copy_from_slice(&self.canvas.background);
         }
-        for i in paint_order(&self.canvas.pads) {
-            let Some((w, h)) = self.canvas.state.geometry(i) else {
-                continue;
-            };
-            let src: &[u8] = if i == 0 {
-                base0
-            } else {
-                match self.canvas.state.latest(i) {
-                    Some((_, s)) => s,
-                    None => continue,
-                }
-            };
+        for (i, picture) in self.canvas.layers(base0) {
+            let (w, h) = picture.size;
+            let src = &picture.payload;
             let pad = self.canvas.pads[i];
             let (sw, sh) = (w as usize, h as usize);
             let rect = pad.dest_rect(w, h);
@@ -1190,7 +1273,7 @@ impl Compositor {
     /// planes at the format's subsampling) is blended independently with the
     /// scalar per-pad alpha, so a YUV mix needs no RGBA round-trip. Overlay
     /// positions and sizes are aligned to even for the subsampled chroma.
-    fn compose_planar(&self, base0: &[u8]) -> Box<[u8]> {
+    fn compose_planar(&self, base0: &Picture<Box<[u8]>>) -> Box<[u8]> {
         let (w, h) = (self.canvas.out_w as usize, self.canvas.out_h as usize);
         let mut canvas =
             vec![0u8; frame_byte_size(self.canvas.format, self.canvas.out_w, self.canvas.out_h)];
@@ -1204,18 +1287,9 @@ impl Compositor {
             fill_channel(&mut canvas, chan, val);
         }
 
-        for i in paint_order(&self.canvas.pads) {
-            let Some((sw, sh)) = self.canvas.state.geometry(i) else {
-                continue;
-            };
-            let src: &[u8] = if i == 0 {
-                base0
-            } else {
-                match self.canvas.state.latest(i) {
-                    Some((_, s)) => s,
-                    None => continue,
-                }
-            };
+        for (i, picture) in self.canvas.layers(base0) {
+            let (sw, sh) = picture.size;
+            let src = &picture.payload;
             let pad = self.canvas.pads[i];
             let src_chans = channels(self.canvas.format, sw as usize, sh as usize);
             // even-align so a subsampled plane's placement stays on a chroma
@@ -1645,13 +1719,12 @@ impl CompositorBackend for Compositor {
 
     fn compose_frame<'a>(
         &'a mut self,
-        base: &'a Box<[u8]>,
-        timing: FrameTiming,
+        base: &'a Picture<Box<[u8]>>,
     ) -> Pin<Box<dyn Future<Output = Result<Frame, G2gError>> + 'a>> {
         let canvas = self.compose(base);
         let frame = Frame {
             domain: MemoryDomain::System(SystemSlice::from_boxed(canvas)),
-            timing,
+            timing: base.timing,
             sequence: self.canvas.state.next_sequence(),
             meta: Default::default(),
         };
@@ -1744,10 +1817,20 @@ mod tests {
     /// which is what `take_due` does for the frame it releases. These tests call
     /// `compose` directly, so they do that step themselves.
     fn seed(comp: &mut Compositor, input: usize, bytes: Vec<u8>) {
-        comp.canvas
-            .state
-            .ingest(input, FrameTiming::default(), bytes.into());
-        comp.canvas.state.advance_overlays(0);
+        let state = &mut comp.canvas.state;
+        state
+            .ingest(input, FrameTiming::default(), bytes.into())
+            .unwrap();
+        state.overlays[input - 1].advance_to(0, None);
+    }
+
+    fn composed(comp: &Compositor, base: &[u8]) -> Box<[u8]> {
+        comp.compose(&Picture {
+            payload: base.into(),
+            size: comp.canvas.state.geometry(0).unwrap(),
+            timing: FrameTiming::default(),
+            segment: None,
+        })
     }
 
     fn px(buf: &[u8], cw: usize, x: usize, y: usize) -> [u8; 4] {
@@ -1900,7 +1983,7 @@ mod tests {
         comp.canvas.state.set_geometry(1, 4, 4); // native overlay geometry
         let red = solid(8, 8, [255, 0, 0, 255]);
         seed(&mut comp, 1, solid(4, 4, [0, 255, 0, 255]));
-        let out = comp.compose(&red);
+        let out = composed(&comp, &red);
         assert_eq!(px(&out, 8, 0, 0), [255, 0, 0, 255], "background red");
         assert_eq!(px(&out, 8, 2, 2), [0, 255, 0, 255], "inset top-left green");
         assert_eq!(
@@ -1922,7 +2005,7 @@ mod tests {
         let mut comp = Compositor::new(4, 4, Vec::from([CompositorPad::at(0, 0)]))
             .with_background([0, 0, 255, 255]);
         comp.canvas.state.set_geometry(0, 2, 2);
-        let out = comp.compose(&solid(2, 2, [0, 255, 0, 255]));
+        let out = composed(&comp, &solid(2, 2, [0, 255, 0, 255]));
         assert_eq!(
             px(&out, 4, 0, 0),
             [0, 255, 0, 255],
@@ -1936,7 +2019,7 @@ mod tests {
         // The default background stays opaque black.
         let mut def = Compositor::new(4, 4, Vec::from([CompositorPad::at(0, 0)]));
         def.canvas.state.set_geometry(0, 2, 2);
-        let out = def.compose(&solid(2, 2, [0, 255, 0, 255]));
+        let out = composed(&def, &solid(2, 2, [0, 255, 0, 255]));
         assert_eq!(
             px(&out, 4, 3, 3),
             [0, 0, 0, 255],
@@ -1960,7 +2043,7 @@ mod tests {
         let red = solid(2, 2, [255, 0, 0, 255]);
         seed(&mut comp, 1, solid(2, 2, [0, 0, 255, 255]));
         // input 0 (red) is passed as the base; input 1 (blue) has higher z-order.
-        let out = comp.compose(&red);
+        let out = composed(&comp, &red);
         assert_eq!(
             px(&out, 2, 0, 0),
             [0, 0, 255, 255],
@@ -2013,7 +2096,7 @@ mod tests {
             1,
             solid_yuv(RawVideoFormat::Nv12, 4, 4, [200, 100, 150]),
         );
-        let out = comp.compose(&solid_yuv(RawVideoFormat::Nv12, 8, 8, [50, 60, 70]));
+        let out = composed(&comp, &solid_yuv(RawVideoFormat::Nv12, 8, 8, [50, 60, 70]));
 
         let f = RawVideoFormat::Nv12;
         assert_eq!(
@@ -2047,7 +2130,7 @@ mod tests {
             1,
             solid_yuv(RawVideoFormat::I420, 4, 4, [200, 100, 150]),
         );
-        let out = comp.compose(&solid_yuv(RawVideoFormat::I420, 8, 8, [50, 60, 70]));
+        let out = composed(&comp, &solid_yuv(RawVideoFormat::I420, 8, 8, [50, 60, 70]));
 
         let f = RawVideoFormat::I420;
         assert_eq!(yuv_at(&out, f, 8, 8, 0, 2, 2), 200, "overlay luma");
@@ -2076,7 +2159,10 @@ mod tests {
             1,
             solid_yuv(RawVideoFormat::Nv12, 4, 4, [200, 128, 128]),
         );
-        let out = comp.compose(&solid_yuv(RawVideoFormat::Nv12, 4, 4, [50, 128, 128]));
+        let out = composed(
+            &comp,
+            &solid_yuv(RawVideoFormat::Nv12, 4, 4, [50, 128, 128]),
+        );
         let y = yuv_at(&out, RawVideoFormat::Nv12, 4, 4, 0, 0, 0);
         assert!(
             (y as i32 - 125).abs() <= 2,
@@ -2100,7 +2186,7 @@ mod tests {
         comp.canvas.state.set_geometry(0, 2, 2);
         comp.canvas.state.set_geometry(1, 2, 2);
         seed(&mut comp, 1, solid(2, 2, [0, 0, 255, 200]));
-        let out = comp.compose(&solid(2, 2, [255, 0, 0, 255]));
+        let out = composed(&comp, &solid(2, 2, [255, 0, 0, 255]));
         // 200 * 128 / 255, rounded
         assert_eq!(px(&out, 2, 0, 0), [0, 0, 255, 100]);
     }
@@ -2126,7 +2212,10 @@ mod tests {
             1,
             solid_yuv(RawVideoFormat::Nv12, 4, 4, [200, 128, 128]),
         );
-        let out = comp.compose(&solid_yuv(RawVideoFormat::Nv12, 4, 4, [50, 128, 128]));
+        let out = composed(
+            &comp,
+            &solid_yuv(RawVideoFormat::Nv12, 4, 4, [50, 128, 128]),
+        );
         assert_eq!(yuv_at(&out, RawVideoFormat::Nv12, 4, 4, 0, 0, 0), 200);
     }
 
@@ -2162,7 +2251,7 @@ mod tests {
         let input: Vec<u8> = (0..format.unpadded_frame_bytes(w, h).unwrap())
             .map(|i| i as u8)
             .collect();
-        assert_eq!(*comp.compose(&input), *input);
+        assert_eq!(*composed(&comp, &input), *input);
     }
 
     /// The background fill is converted with the output's colorimetry, so an
@@ -2174,7 +2263,7 @@ mod tests {
         let mut comp = Compositor::new(4, 4, Vec::from([CompositorPad::at(0, 0)]))
             .with_format(RawVideoFormat::Nv12);
         comp.canvas.state.set_geometry(0, 2, 2);
-        let out = comp.compose(&solid_yuv(RawVideoFormat::Nv12, 2, 2, [90, 40, 200]));
+        let out = composed(&comp, &solid_yuv(RawVideoFormat::Nv12, 2, 2, [90, 40, 200]));
         let f = RawVideoFormat::Nv12;
         let black = YuvRgbMatrix::new(Colorimetry::UNKNOWN).rgb_to_yuv(0, 0, 0);
         assert_eq!(yuv_at(&out, f, 4, 4, 0, 0, 0), 90, "input paints its luma");
@@ -2230,7 +2319,7 @@ mod tests {
         };
         assert_eq!(declared, colorimetry, "the output declares what it mixed");
 
-        let out = comp.compose(&solid_yuv(RawVideoFormat::Nv12, 2, 2, [90, 40, 200]));
+        let out = composed(&comp, &solid_yuv(RawVideoFormat::Nv12, 2, 2, [90, 40, 200]));
         let f = RawVideoFormat::Nv12;
         let red = YuvRgbMatrix::new(colorimetry).rgb_to_yuv(255, 0, 0);
         assert_eq!(yuv_at(&out, f, 4, 4, 0, 3, 3), red.0 as u8);
@@ -2263,7 +2352,7 @@ mod tests {
             1,
             solid_yuv(RawVideoFormat::Nv12, 4, 4, [200, 100, 150]),
         );
-        let out = comp.compose(&solid_yuv(RawVideoFormat::Nv12, 8, 8, [50, 60, 70]));
+        let out = composed(&comp, &solid_yuv(RawVideoFormat::Nv12, 8, 8, [50, 60, 70]));
         let f = RawVideoFormat::Nv12;
         assert_eq!(
             yuv_at(&out, f, 8, 8, 0, 2, 2),
@@ -2539,6 +2628,94 @@ mod tests {
             }
         });
         assert_eq!(sink.frames.len(), 1, "no hold without timed output");
+    }
+
+    // the red of the canvas' top left pixel in every output frame, of a 4x4 base and a 2x2 overlay
+    fn overlaid(packets: impl IntoIterator<Item = (usize, PipelinePacket)>) -> Vec<u8> {
+        let mut comp = timed_pair();
+        let mut sink = FrameSink::default();
+        for (input, packet) in packets {
+            block_on(comp.process(input, packet, &mut sink)).unwrap();
+        }
+        let red = |frame: &Frame| frame.domain.as_system_slice().unwrap()[0];
+        sink.frames.iter().map(red).collect()
+    }
+
+    fn base_at(pts_ns: u64) -> (usize, PipelinePacket) {
+        (0, data(solid(4, 4, [200, 0, 0, 255]), pts_ns))
+    }
+
+    fn overlay_at(pts_ns: u64, red: u8) -> (usize, PipelinePacket) {
+        (1, data(solid(2, 2, [red, 0, 0, 255]), pts_ns))
+    }
+
+    fn looped_at(input: usize, base: u64) -> (usize, PipelinePacket) {
+        let segment = Segment {
+            base,
+            ..Segment::new()
+        };
+        (input, PipelinePacket::Segment(segment))
+    }
+
+    const LOOP_NS: u64 = 1_000;
+
+    #[test]
+    fn an_overlay_that_loops_early_waits_for_its_turn() {
+        let shown = overlaid([
+            looped_at(0, 0),
+            looped_at(1, 0),
+            overlay_at(0, 1),
+            overlay_at(500, 2),
+            looped_at(1, LOOP_NS),
+            overlay_at(0, 3),
+            overlay_at(500, 4),
+            base_at(0),
+            base_at(500),
+            looped_at(0, LOOP_NS),
+            base_at(0),
+            base_at(500),
+        ]);
+        assert_eq!(shown, [1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn a_base_that_loops_alone_keeps_the_overlay_moving() {
+        let mut packets = Vec::from([looped_at(0, 0), looped_at(1, 0)]);
+        let passes: u8 = 3;
+        for pass in 0..passes {
+            let start_ns = u64::from(pass) * LOOP_NS;
+            packets.extend([
+                looped_at(0, start_ns),
+                overlay_at(start_ns, pass),
+                base_at(0),
+            ]);
+            packets.extend([overlay_at(start_ns + 500, 100 + pass), base_at(500)]);
+        }
+        assert_eq!(overlaid(packets), [0, 100, 1, 101, 2, 102]);
+    }
+
+    #[test]
+    fn a_base_that_loops_waits_for_a_quiet_overlay_as_long_as_at_the_start() {
+        let shown_after_looping = |frames: usize| {
+            let mut packets = Vec::from([looped_at(0, 0), looped_at(1, 0)]);
+            packets.extend([overlay_at(0, 7), base_at(0), looped_at(0, LOOP_NS)]);
+            packets.extend((0..frames as u64).map(base_at));
+            overlaid(packets)
+        };
+        assert_eq!(shown_after_looping(PENDING_CAP), [7]);
+        assert_eq!(shown_after_looping(PENDING_CAP + 1), [7; PENDING_CAP + 2]);
+    }
+
+    #[test]
+    fn an_overlay_picture_is_drawn_at_the_size_it_came_in() {
+        let shown = overlaid([
+            overlay_at(0, 1),
+            (1, PipelinePacket::CapsChanged(rgba_caps(3, 3))),
+            (1, data(solid(3, 3, [2, 0, 0, 255]), 500)),
+            base_at(0),
+            base_at(500),
+        ]);
+        assert_eq!(shown, [1, 2]);
     }
 
     #[test]

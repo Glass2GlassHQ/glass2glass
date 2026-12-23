@@ -48,6 +48,8 @@ pub(crate) enum Difference {
     // each input's events go out, and its frames between them
     ForwardsEveryInput,
     PlaysInputsInTurn,
+    // the last output has a newer overlay picture when that arrives before the main one
+    ShowsNewestOverlay,
 }
 
 #[derive(Debug, Clone, Copy)]

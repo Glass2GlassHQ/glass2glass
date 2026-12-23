@@ -839,6 +839,13 @@ each overlay that has not flushed yet, at most 8 frames as at the start. An over
 flushed before input 0 keeps its canvases until input 0 has flushed, so the first ones are
 shown. An overlay that ended keeps its last canvas (`m3212_fan_in_flushes`).
 
+An overlay picture is due when its running time is, by the rule `muxer_arm_pts` uses
+(`OpenedSegment::shift_onto`). So pictures of the next pass of a loop wait until input 0 has
+looped, and an overlay goes on when input 0 loops alone. The first input-0 frame of a new
+segment waits until each overlay has a picture in it, again for at most 8 frames. Each picture
+is drawn at the size of the caps it came under. An overlay picture that arrives before the
+input-0 frame of the same time is on it, one that arrives after it is on the next.
+
 Over the DAG, a node-keyed `GraphCoordinator` walks a sink's re-derived
 allocation proposal upstream through tees via `in_edges` (sources and muxers
 terminate the walk), and a per-edge `graph_downstream_feasibility` snapshot

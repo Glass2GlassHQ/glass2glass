@@ -24,8 +24,8 @@
 //! wgpu validation failure rather than a silent copy back through memory.
 //!
 //! The compositing shader is generated per device build, since the number of
-//! texture pads decides its bindings; a pad switching between bytes and a texture
-//! rebuilds the device state.
+//! texture pads decides its bindings; a pad switching between bytes and a texture,
+//! or a frame of another size, rebuilds the device state.
 //!
 //! **One dispatch per output frame.** Every pad is bound at once and each
 //! invocation walks them in paint order for its own output pixel, so ordered
@@ -58,17 +58,17 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::compositor::{
-    configure_compositor_input, paint_order, process_compositor_packet, CompositorBackend,
-    CompositorCanvas, CompositorOperator, CompositorPad, WGPU_COMPOSITOR_PROPS,
+    configure_compositor_input, process_compositor_packet, CompositorBackend, CompositorCanvas,
+    CompositorOperator, CompositorPad, Picture, WGPU_COMPOSITOR_PROPS,
 };
 use crate::gpu::{map_for_read_async, texture_of, GpuContext, WgpuTextureKeepAlive};
 use g2g_core::caps::framerate_q16_from_fraction;
 use g2g_core::frame::Frame;
 use g2g_core::memory::{OwnedWgpuTexture, SystemSlice};
 use g2g_core::{
-    Caps, CapsConstraint, CapsSet, ConfigureOutcome, Dim, ElementMetadata, FrameTiming, G2gError,
-    MemoryDomain, MultiInputElement, OutputSink, PipelinePacket, PropError, PropValue,
-    PropertySpec, Rate, RawVideoFormat,
+    Caps, CapsConstraint, CapsSet, ConfigureOutcome, Dim, ElementMetadata, G2gError, MemoryDomain,
+    MultiInputElement, OutputSink, PipelinePacket, PropError, PropValue, PropertySpec, Rate,
+    RawVideoFormat,
 };
 
 /// Largest input / canvas edge the shader's fixed-point resize stays exact for
@@ -271,11 +271,13 @@ pub(crate) enum Source {
     Texture(OwnedWgpuTexture),
 }
 
-impl Source {
-    fn is_texture(&self) -> bool {
-        matches!(self, Self::Texture(_))
-    }
+#[derive(Debug)]
+pub(crate) struct ReceivedSource {
+    source: Source,
+    serial: u64,
+}
 
+impl Source {
     fn texture(&self) -> Option<&wgpu::Texture> {
         match self {
             Self::Texture(owned) => texture_of(owned),
@@ -319,12 +321,20 @@ impl GpuPad {
     }
 }
 
-/// Device resources sized to the current input geometry and source kinds.
-/// Rebuilt when an input's geometry changes (the packed source layout is derived
-/// from it) or when a pad switches between bytes and a texture (so are the
-/// layout and the shader).
+/// How one input's pixels reach the shader.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum PadSource {
+    /// Packed into the source buffer, `(width, height)` pixels.
+    Packed(u32, u32),
+    Bound,
+}
+
+/// Device resources sized to the frames being composited. Rebuilt when a frame's
+/// geometry differs (the packed source layout is derived from it) or when a pad
+/// switches between bytes and a texture (so are the layout and the shader).
 #[derive(Debug)]
 struct Gpu {
+    pad_sources: Vec<PadSource>,
     device: wgpu::Device,
     queue: wgpu::Queue,
     pipeline: wgpu::ComputePipeline,
@@ -412,15 +422,12 @@ fn build_bind_group(
 /// ```
 #[derive(Debug)]
 pub struct WgpuCompositor {
-    canvas: CompositorCanvas<Source>,
-    /// Inputs whose cached bytes are already in `src_buf`, so an overlay that
-    /// has not moved is not re-uploaded per output frame. Bytes pads only: a
-    /// texture pad is bound, never uploaded.
-    uploaded: Vec<bool>,
-    /// Inputs delivering textures rather than bytes, as observed from their
-    /// frames. Both the generated shader and the packed source layout derive
-    /// from this, so a pad switching kind rebuilds the device state.
-    textures: Vec<bool>,
+    canvas: CompositorCanvas<ReceivedSource>,
+    /// The serial of each input's picture in `src_buf`, so an overlay that has not
+    /// moved is not re-uploaded per output frame. Bytes pads only: a texture pad
+    /// is bound, never uploaded.
+    uploaded: Vec<Option<u64>>,
+    received: u64,
     ctx: Option<GpuContext>,
     gpu: Option<Gpu>,
     gpu_output: bool,
@@ -438,8 +445,8 @@ impl WgpuCompositor {
         let n = pads.len();
         Self {
             canvas: CompositorCanvas::new(out_w, out_h, RawVideoFormat::Rgba8, pads),
-            uploaded: vec![false; n],
-            textures: vec![false; n],
+            uploaded: vec![None; n],
+            received: 0,
             ctx: None,
             gpu: None,
             gpu_output: false,
@@ -504,38 +511,63 @@ impl WgpuCompositor {
         }
     }
 
-    /// Build the device resources for the current input geometry. Every input
-    /// must be configured by now (the packed source layout needs all of them).
-    async fn ensure_gpu(&mut self) -> Result<(), G2gError> {
-        if self.gpu.is_some() {
-            return Ok(());
-        }
-        let ctx = match self.ctx.clone() {
-            Some(ctx) => ctx,
-            None => GpuContext::headless().await?,
+    fn pad_sources(&self, base0: &Picture<ReceivedSource>) -> Vec<PadSource> {
+        let mut pad_sources: Vec<PadSource> = match &self.gpu {
+            Some(gpu) => gpu.pad_sources.clone(),
+            None => (0..self.canvas.pads.len())
+                .map(|input| {
+                    let (width, height) = self.canvas.state.geometry(input).unwrap_or((0, 0));
+                    PadSource::Packed(width, height)
+                })
+                .collect(),
         };
-        let gpu = self.build_gpu(ctx.device, ctx.queue)?;
-        self.gpu = Some(gpu);
-        self.uploaded.iter_mut().for_each(|u| *u = false);
+        for (input, picture) in self.canvas.layers(base0) {
+            let (width, height) = picture.size;
+            pad_sources[input] = match picture.payload.source {
+                Source::Bytes(_) => PadSource::Packed(width, height),
+                Source::Texture(_) => PadSource::Bound,
+            };
+        }
+        pad_sources
+    }
+
+    /// Build the device resources for the frames about to be composited, unless
+    /// the ones there fit.
+    async fn ensure_gpu(&mut self, base0: &Picture<ReceivedSource>) -> Result<(), G2gError> {
+        let pad_sources = self.pad_sources(base0);
+        let (device, queue) = match (&self.gpu, &self.ctx) {
+            (Some(gpu), _) if gpu.pad_sources == pad_sources => return Ok(()),
+            (Some(gpu), _) => (gpu.device.clone(), gpu.queue.clone()),
+            (None, Some(ctx)) => (ctx.device.clone(), ctx.queue.clone()),
+            (None, None) => {
+                let ctx = GpuContext::headless().await?;
+                (ctx.device, ctx.queue)
+            }
+        };
+        self.gpu = Some(self.build_gpu(device, queue, pad_sources)?);
+        self.uploaded.fill(None);
         Ok(())
     }
 
-    fn build_gpu(&self, device: wgpu::Device, queue: wgpu::Queue) -> Result<Gpu, G2gError> {
+    fn build_gpu(
+        &self,
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+        pad_sources: Vec<PadSource>,
+    ) -> Result<Gpu, G2gError> {
         // Pack the inputs back to back; an unconfigured input, and one bound as
         // a texture, still gets a (zero-sized) slot, so offsets stay indexed by
         // input number.
         let mut offsets = Vec::with_capacity(self.canvas.pads.len());
         let mut total = 0usize;
-        for i in 0..self.canvas.pads.len() {
+        for pad_source in &pad_sources {
             offsets.push(total);
-            let (w, h) = match self.textures[i] {
-                true => (0, 0),
-                false => self.canvas.state.geometry(i).unwrap_or((0, 0)),
-            };
-            total += w as usize * h as usize * 4;
+            if let PadSource::Packed(width, height) = *pad_source {
+                total += width as usize * height as usize * 4;
+            }
         }
-        let tex_inputs: Vec<usize> = (0..self.canvas.pads.len())
-            .filter(|&i| self.textures[i])
+        let tex_inputs: Vec<usize> = (0..pad_sources.len())
+            .filter(|&i| pad_sources[i] == PadSource::Bound)
             .collect();
         let row_bytes = (self.canvas.out_w as usize * 4).div_ceil(256) * 256;
         let out_bytes = row_bytes * self.canvas.out_h as usize;
@@ -613,6 +645,7 @@ impl WgpuCompositor {
             &dummy_views,
         );
         Ok(Gpu {
+            pad_sources,
             device,
             queue,
             pipeline,
@@ -630,19 +663,13 @@ impl WgpuCompositor {
         })
     }
 
-    /// The pads the shader should walk, in paint order: only inputs that are
-    /// configured, non-degenerate, and have pixels available.
-    fn gpu_pads(&self, gpu: &Gpu) -> Vec<GpuPad> {
+    /// The pads the shader should walk, in paint order: only inputs that have
+    /// pixels available and are non-degenerate.
+    fn gpu_pads(&self, gpu: &Gpu, base0: &Picture<ReceivedSource>) -> Vec<GpuPad> {
         let mut out = Vec::with_capacity(self.canvas.pads.len());
-        for i in paint_order(&self.canvas.pads) {
-            let Some((sw, sh)) = self.canvas.state.geometry(i) else {
-                continue;
-            };
+        for (i, picture) in self.canvas.layers(base0) {
+            let (sw, sh) = picture.size;
             if sw == 0 || sh == 0 {
-                continue;
-            }
-            // Input 0 is the frame driving this output; the rest need a cached one.
-            if i != 0 && self.canvas.state.latest(i).is_none() {
                 continue;
             }
             let pad = self.canvas.pads[i];
@@ -674,42 +701,23 @@ impl WgpuCompositor {
     /// input-0 frame currently driving output; overlays come from their cached
     /// latest pixels, bytes uploaded only when newer than the device copy and
     /// textures bound where they are.
-    fn dispatch(&mut self, base0: &Source) -> Result<(), G2gError> {
+    fn dispatch(&mut self, base0: &Picture<ReceivedSource>) -> Result<(), G2gError> {
         let gpu = self.gpu.as_ref().ok_or(G2gError::NotConfigured)?;
-        let pads = self.gpu_pads(gpu);
-        // Each input's pixels for this output frame: input 0 drives it, the rest
-        // contribute their cached latest.
-        let sources: Vec<Option<&Source>> = (0..self.canvas.pads.len())
-            .map(|i| match i {
-                0 => Some(base0),
-                _ => self.canvas.state.latest(i).map(|(_, s)| s),
-            })
-            .collect();
-
-        // Disjoint field borrows: the cached frames are read while `uploaded` is
-        // updated.
-        let uploaded = &mut self.uploaded;
-        for (i, up) in uploaded.iter_mut().enumerate() {
-            let Some((w, h)) = self.canvas.state.geometry(i) else {
-                continue;
-            };
-            let need = w as usize * h as usize * 4;
-            if need == 0 {
-                continue;
-            }
-            if i != 0 && *up {
-                continue;
-            }
+        let pads = self.gpu_pads(gpu, base0);
+        let mut sources: Vec<Option<&Source>> = vec![None; self.canvas.pads.len()];
+        for (i, picture) in self.canvas.layers(base0) {
+            let ReceivedSource { source, serial } = &picture.payload;
+            sources[i] = Some(source);
             // A texture pad is bound, not uploaded; there is nothing to pack.
-            let Some(Source::Bytes(bytes)) = sources[i] else {
+            let Source::Bytes(bytes) = source else {
                 continue;
             };
-            if bytes.len() < need {
-                return Err(G2gError::CapsMismatch);
+            if self.uploaded[i] == Some(*serial) {
+                continue;
             }
             gpu.queue
-                .write_buffer(&gpu.src_buf, gpu.offsets[i] as u64, &bytes[..need]);
-            *up = true;
+                .write_buffer(&gpu.src_buf, gpu.offsets[i] as u64, bytes);
+            self.uploaded[i] = Some(*serial);
         }
 
         let mut pad_bytes = Vec::with_capacity(pads.len() * PAD_WORDS * 4);
@@ -1004,9 +1012,9 @@ impl MultiInputElement for WgpuCompositor {
 }
 
 impl CompositorBackend for WgpuCompositor {
-    type Payload = Source;
+    type Payload = ReceivedSource;
 
-    fn canvas(&mut self) -> &mut CompositorCanvas<Source> {
+    fn canvas(&mut self) -> &mut CompositorCanvas<ReceivedSource> {
         &mut self.canvas
     }
 
@@ -1027,50 +1035,28 @@ impl CompositorBackend for WgpuCompositor {
         Ok((*w, *h))
     }
 
-    // the packed source layout is derived from every input's geometry
-    fn input_changed(&mut self, input: usize) {
-        self.uploaded[input] = false;
-        self.gpu = None;
-    }
-
-    fn flushed(&mut self, input: usize) {
-        self.uploaded[input] = false;
-    }
-
-    async fn payload(&mut self, input: usize, frame: Frame) -> Result<Source, G2gError> {
+    async fn payload(&mut self, input: usize, frame: Frame) -> Result<ReceivedSource, G2gError> {
         let (w, h) = self
             .canvas
             .state
             .geometry(input)
             .ok_or(G2gError::NotConfigured)?;
         let source = self.source_of(&frame.domain, w, h)?;
-        // The shader text and the packed source layout both derive
-        // from which pads are textures, so a switch rebuilds them.
-        if self.textures[input] != source.is_texture() {
-            self.textures[input] = source.is_texture();
-            self.gpu = None;
-            if input == 0 {
-                // A retained frame of the other kind no longer fits
-                // the layout it would be composited under.
-                self.canvas.state.drop_held();
-            }
-        }
-        if input != 0 {
-            // The overlay's new bytes need re-uploading.
-            self.uploaded[input] = false;
-        }
-        Ok(source)
+        self.received += 1;
+        Ok(ReceivedSource {
+            source,
+            serial: self.received,
+        })
     }
 
     /// Composite `base0` and wrap the result as the next output frame, in
     /// whichever memory domain this compositor was built for.
     fn compose_frame<'a>(
         &'a mut self,
-        base0: &'a Source,
-        timing: FrameTiming,
+        base0: &'a Picture<ReceivedSource>,
     ) -> Pin<Box<dyn Future<Output = Result<Frame, G2gError>> + 'a>> {
         Box::pin(async move {
-            self.ensure_gpu().await?;
+            self.ensure_gpu(base0).await?;
             self.dispatch(base0)?;
             let domain = if self.gpu_output {
                 MemoryDomain::WgpuTexture(OwnedWgpuTexture::new(
@@ -1082,7 +1068,7 @@ impl CompositorBackend for WgpuCompositor {
                 MemoryDomain::System(SystemSlice::from_boxed(self.read_canvas().await?))
             };
             #[allow(unused_mut)]
-            let mut frame = Frame::new(domain, timing, self.canvas.state.next_sequence());
+            let mut frame = Frame::new(domain, base0.timing, self.canvas.state.next_sequence());
             #[cfg(feature = "metadata")]
             if self.keep_row_padding && !self.gpu_output {
                 let row_bytes = self.gpu.as_ref().ok_or(G2gError::NotConfigured)?.row_bytes;
@@ -1099,7 +1085,7 @@ impl CompositorBackend for WgpuCompositor {
 mod tests {
     use super::*;
     use crate::compositor::{Compositor, PENDING_CAP};
-    use g2g_core::PushOutcome;
+    use g2g_core::{FrameTiming, PushOutcome};
 
     use crate::gpu::shared_ctx;
 
@@ -1717,6 +1703,57 @@ mod tests {
             [255, 0, 0, 255],
             "base only, the flushed texture contributes nothing"
         );
+    }
+
+    // what the CPU element writes for the same packets is the expected output
+    #[tokio::test]
+    async fn queued_overlay_pictures_and_new_sizes_match_the_cpu() {
+        let _gpu = crate::GPU_TEST_LOCK.lock().await;
+        let Some(ctx) = shared_ctx().await else {
+            std::eprintln!("no wgpu adapter; skipping GPU compositor queued overlay test");
+            return;
+        };
+        let pads = Vec::from([
+            CompositorPad::at(0, 0),
+            CompositorPad::at(0, 0).with_zorder(1),
+        ]);
+        let mut gpu = WgpuCompositor::new(4, 4, pads.clone()).with_context(ctx);
+        let mut cpu = Compositor::new(4, 4, pads);
+        let picture = |size: u32, value: u8, pts_ns: u64| {
+            let mut frame = frame_of(&solid(size, size, [value, 0, 0, 255]));
+            frame.timing.pts_ns = pts_ns;
+            PipelinePacket::DataFrame(frame)
+        };
+        let packets = || {
+            let overlays = [
+                picture(2, 10, 0),
+                picture(2, 20, 1),
+                picture(2, 30, 2),
+                PipelinePacket::CapsChanged(rgba_caps(3, 3)),
+                picture(3, 40, 3),
+            ];
+            let bases = (0..4).map(|pts_ns| (0, picture(4, 200, pts_ns)));
+            overlays.map(|packet| (1, packet)).into_iter().chain(bases)
+        };
+        let (mut gpu_sink, mut cpu_sink) = (FrameSink::default(), FrameSink::default());
+        for (input, size) in [(0, 4), (1, 2)] {
+            gpu.configure_pipeline(input, &rgba_caps(size, size))
+                .unwrap();
+            cpu.configure_pipeline(input, &rgba_caps(size, size))
+                .unwrap();
+        }
+        for (input, packet) in packets() {
+            gpu.process(input, packet, &mut gpu_sink).await.unwrap();
+        }
+        for (input, packet) in packets() {
+            cpu.process(input, packet, &mut cpu_sink).await.unwrap();
+        }
+        let pictures = |sink: &FrameSink| -> Vec<Vec<u8>> {
+            let bytes = |frame: &Frame| frame.domain.as_system_slice().unwrap().to_vec();
+            sink.frames.iter().map(bytes).collect()
+        };
+        assert_eq!(pictures(&cpu_sink).len(), 4);
+        assert_eq!(pictures(&gpu_sink), pictures(&cpu_sink));
     }
 
     #[tokio::test]

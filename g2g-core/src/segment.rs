@@ -201,6 +201,53 @@ pub struct Segment {
     pub key_units_only: bool,
 }
 
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy)]
+pub struct OpenedSegment {
+    opened: Segment,
+    // a demuxer lowers the start, which reaches each of its ports at another moment
+    lowered: Segment,
+}
+
+impl OpenedSegment {
+    pub fn new(segment: Segment) -> Self {
+        Self {
+            opened: segment,
+            lowered: segment,
+        }
+    }
+
+    // whether `segment` only lowered the start of this one
+    pub fn take_lowered(&mut self, segment: Segment) -> bool {
+        let is_lowered = segment.lowers_start_of(&self.lowered);
+        if is_lowered {
+            self.lowered = segment;
+        }
+        is_lowered
+    }
+
+    pub fn start_ns(&self) -> u64 {
+        self.lowered.start
+    }
+
+    pub(crate) fn running_time_at_zero(&self) -> i128 {
+        self.lowered.running_time_at_zero()
+    }
+
+    // what puts a timestamp under this segment on the timeline of `followed`
+    pub fn shift_onto(&self, followed: &Self) -> i128 {
+        let of_one_demuxer = [self.opened, self.lowered].into_iter().any(|segment| {
+            [followed.opened, followed.lowered]
+                .into_iter()
+                .any(|other| segment.running_time_at_zero() == other.running_time_at_zero())
+        });
+        if of_one_demuxer {
+            return 0;
+        }
+        self.running_time_at_zero() - followed.running_time_at_zero()
+    }
+}
+
 #[cfg(all(feature = "std", feature = "runtime"))]
 pub(crate) fn shifted_ns(ns: u64, shift_ns: i128) -> u64 {
     u64::try_from((i128::from(ns) + shift_ns).max(0)).unwrap_or(u64::MAX)
@@ -282,7 +329,6 @@ impl Segment {
     }
 
     // a demuxer lowers the start of a stream's segment when a later unit presents earlier
-    #[cfg(all(feature = "std", feature = "runtime"))]
     pub(crate) fn lowers_start_of(&self, last: &Segment) -> bool {
         let continued = Segment {
             start: last.start,
@@ -294,7 +340,6 @@ impl Segment {
     }
 
     // at normal rate, for the segments of streams that play together
-    #[cfg(all(feature = "std", feature = "runtime"))]
     pub(crate) fn running_time_at_zero(&self) -> i128 {
         i128::from(self.base) - i128::from(self.start)
     }

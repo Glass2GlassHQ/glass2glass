@@ -15,13 +15,13 @@ use g2g_core::memory::{DomainSet, GpuDevice, MemoryDomainKind, OwnedHipBuffer};
 use g2g_core::meta::Orientation;
 use g2g_core::{
     Caps, CapsConstraint, CapsSet, Colorimetry, ConfigureOutcome, Dim, ElementMetadata, Frame,
-    FrameTiming, G2gError, MemoryDomain, MultiInputElement, OutputSink, PipelinePacket, PropError,
-    PropValue, PropertySpec, Rate, RawVideoFormat,
+    G2gError, MemoryDomain, MultiInputElement, OutputSink, PipelinePacket, PropError, PropValue,
+    PropertySpec, Rate, RawVideoFormat,
 };
 
 use crate::compositor::{
-    configure_compositor_input, paint_order, process_compositor_packet, CompositorBackend,
-    CompositorCanvas, CompositorPad, HIP_COMPOSITOR_PROPS,
+    configure_compositor_input, process_compositor_packet, CompositorBackend, CompositorCanvas,
+    CompositorPad, Picture, HIP_COMPOSITOR_PROPS,
 };
 use crate::hip::{
     CrossDeviceCopier, HipDevice, HipEvent, HipKernel, HipKernelModule, HipMemoryPool, HipStream,
@@ -61,12 +61,19 @@ fn canvas_caps(width: u32, height: u32) -> Caps {
 }
 
 #[derive(Debug)]
+pub(crate) struct HipPicture {
+    buffer: OwnedHipBuffer,
+    caps: Caps,
+}
+
+#[derive(Debug)]
 struct CompositeGpu {
     device: Arc<HipDevice>,
     stream: HipStream,
     fill: HipKernel,
     canvas_pool: HipMemoryPool,
-    blenders: Vec<Option<HipBlender>>,
+    // each with the caps it converts from
+    blenders: Vec<Option<(Caps, HipBlender)>>,
     output_caps: Caps,
     output: HipConverter,
     output_pool: HipMemoryPool,
@@ -105,7 +112,7 @@ impl CompositeGpu {
 
 #[derive(Debug)]
 pub struct HipCompositor {
-    canvas: CompositorCanvas<OwnedHipBuffer>,
+    canvas: CompositorCanvas<HipPicture>,
     device: HipDeviceChoice,
     running_on: Option<GpuDevice>,
     copier: CrossDeviceCopier,
@@ -177,14 +184,9 @@ impl HipCompositor {
         self.gpu.as_mut().ok_or(G2gError::NotConfigured)
     }
 
-    fn composite(&mut self, base: &OwnedHipBuffer) -> Result<OwnedHipBuffer, G2gError> {
-        self.gpu_for(base)?;
-        let Self {
-            canvas,
-            input_caps,
-            gpu,
-            ..
-        } = self;
+    fn composite(&mut self, base: &Picture<HipPicture>) -> Result<OwnedHipBuffer, G2gError> {
+        self.gpu_for(&base.payload.buffer)?;
+        let Self { canvas, gpu, .. } = self;
         let gpu = gpu.as_mut().ok_or(G2gError::NotConfigured)?;
         let (width, height) = (canvas.out_w, canvas.out_h);
         let pixels = width * height;
@@ -203,26 +205,17 @@ impl HipCompositor {
                 KernelArgument::F32(a),
             ],
         )?;
-        for input in paint_order(&canvas.pads) {
-            if canvas.state.geometry(input).is_none() {
-                continue;
-            }
-            let buffer = match input {
-                0 => base,
-                _ => match canvas.state.latest(input) {
-                    Some((_, buffer)) => buffer,
-                    None => continue,
-                },
-            };
+        for (input, picture) in canvas.layers(base) {
+            let HipPicture { buffer, caps } = &picture.payload;
             if (buffer.vendor, buffer.device_ordinal) != (gpu.device.vendor(), gpu.device.ordinal())
             {
                 return Err(G2gError::UnsupportedDomain);
             }
             let blender = match &mut gpu.blenders[input] {
-                Some(blender) => blender,
+                Some((blended_caps, blender)) if blended_caps == caps => blender,
                 slot => {
-                    let caps = input_caps[input].as_ref().ok_or(G2gError::NotConfigured)?;
-                    slot.insert(HipBlender::new(&gpu.device, caps)?)
+                    let blender = HipBlender::new(&gpu.device, caps)?;
+                    &mut slot.insert((caps.clone(), blender)).1
                 }
             };
             blender.blend(
@@ -346,9 +339,9 @@ impl MultiInputElement for HipCompositor {
 }
 
 impl CompositorBackend for HipCompositor {
-    type Payload = OwnedHipBuffer;
+    type Payload = HipPicture;
 
-    fn canvas(&mut self) -> &mut CompositorCanvas<OwnedHipBuffer> {
+    fn canvas(&mut self) -> &mut CompositorCanvas<HipPicture> {
         &mut self.canvas
     }
 
@@ -365,35 +358,35 @@ impl CompositorBackend for HipCompositor {
         if !converts(*format) {
             return Err(G2gError::CapsMismatch);
         }
-        if self.input_caps[input].as_ref() != Some(caps) {
-            self.input_caps[input] = Some(caps.clone());
-            if let Some(gpu) = &mut self.gpu {
-                gpu.blenders[input] = None;
-            }
-        }
+        self.input_caps[input] = Some(caps.clone());
         Ok((*width, *height))
     }
 
-    async fn payload(&mut self, _input: usize, frame: Frame) -> Result<OwnedHipBuffer, G2gError> {
+    async fn payload(&mut self, input: usize, frame: Frame) -> Result<HipPicture, G2gError> {
+        let caps = self.input_caps[input]
+            .clone()
+            .ok_or(G2gError::NotConfigured)?;
         let MemoryDomain::Hip(buffer) = frame.domain else {
             return Err(G2gError::UnsupportedDomain);
         };
         let target = self.running_on(&buffer)?;
-        if (buffer.vendor, buffer.device_ordinal) == (target.vendor, target.ordinal) {
-            return Ok(buffer);
-        }
-        self.copier.copy(buffer, target).await
+        let is_on_target =
+            (buffer.vendor, buffer.device_ordinal) == (target.vendor, target.ordinal);
+        let buffer = match is_on_target {
+            true => buffer,
+            false => self.copier.copy(buffer, target).await?,
+        };
+        Ok(HipPicture { buffer, caps })
     }
 
     fn compose_frame<'a>(
         &'a mut self,
-        base: &'a OwnedHipBuffer,
-        timing: FrameTiming,
+        base: &'a Picture<HipPicture>,
     ) -> Pin<Box<dyn Future<Output = Result<Frame, G2gError>> + 'a>> {
         let frame = self.composite(base).map(|buffer| {
             Frame::new(
                 MemoryDomain::Hip(buffer),
-                timing,
+                base.timing,
                 self.canvas.state.next_sequence(),
             )
         });
