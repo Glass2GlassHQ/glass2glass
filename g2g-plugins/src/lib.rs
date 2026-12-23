@@ -2393,6 +2393,12 @@ pub mod ffmpegaudiodec;
 pub mod openh264dec;
 #[cfg(all(target_os = "linux", feature = "openh264"))]
 pub mod openh264enc;
+// BMP, TIFF and DPX files out of the byte stream `ffmpegdec` gets.
+#[cfg(all(
+    any(target_os = "linux", target_os = "macos", windows),
+    feature = "ffmpeg"
+))]
+mod picturefile;
 // libavcodec setup for codecs known only by container tag.
 #[cfg(all(
     any(target_os = "linux", target_os = "macos", windows),

@@ -2806,8 +2806,9 @@ buffer, holding the last unit until the next delimiter or EOS. Input whose
 buffers open on a delimiter twice in a row (IVF, MPEG-TS) counts as already
 unit-aligned and is no longer held back. Input with no delimiters at all (the
 MP4 and Matroska mappings strip them) passes through untouched. An OBU without
-a size field, or one coding a size past 16 MiB, fails the stream, as does a held
-unit growing past 16 MiB. Each split unit gets a keyframe flag. A unit its source
+a size field, or one coding a size past 16 MiB, fails the stream once the units
+before it are out, and is dropped when no more buffers follow. A held unit growing
+past 16 MiB fails the stream too. Each split unit gets a keyframe flag. A unit its source
 left unstamped is timed one frame period after the one before it, from the upstream
 rate or the sequence header's `timing_info`. The first one is at 0, and without a rate
 the later ones stay unset.
@@ -4270,7 +4271,8 @@ The decoders do not assume one file per buffer, because a byte source hands over
 read-sized chunks (`filesrc`) or whole files (`multifilesrc`). Both cases go
 through `stillimage::ImageAssembler`, which accumulates until the format's own
 self-describing length says an image is complete: a PNG's chunk list walked to
-the end of `IEND`, or a WebP's RIFF size field. A stream that ends mid-image
+the end of `IEND`, or a WebP's RIFF size field. Other bytes behind an image are
+skipped up to the next signature. A stream that ends mid-image
 reports it at EOS rather than decoding a partial file, and the bytes held while
 waiting are bounded, so a plausible signature followed by silence cannot grow the
 buffer for as long as the stream flows.
@@ -4306,4 +4308,5 @@ no extra crate: a Netpbm PBM, PGM or PPM, `P1` to `P6`. `pnmenc ascii=` writes
 ASCII P3 instead of binary P6. Decode always emits packed RGB8, with PGM and PBM
 expanding to grey and black-white, because there is no GRAY8 raw format. The
 `.pnm`, `.ppm`, `.pgm` and `.pbm` extensions type by name and `P1` to `P6` by
-magic, so `filesrc location=x.ppm ! decodebin` plugs `pnmdec`.
+magic, so `filesrc location=x.ppm ! decodebin` plugs `pnmdec`. An ASCII raster that
+spans buffers is read on from its last whole number.

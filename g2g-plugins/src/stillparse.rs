@@ -46,7 +46,7 @@ use crate::frame_clock::ChunkStamps;
 use crate::jpeg2000::{codestream_of, ImageSize, Jp2Header};
 use crate::stillframe::{
     jpeg_frame_length, jpeg_geometry, png_frame_length, png_geometry, FrameLength, ImageAssembler,
-    JPEG_SIGNATURE,
+    JPEG_SIGNATURE, PNG_SIGNATURE,
 };
 #[cfg(feature = "std")]
 use crate::stillframe::{JP2_SIGNATURE, JPEG_2000_CODESTREAM_SIGNATURE};
@@ -63,10 +63,10 @@ pub trait StillImageFormat: Send {
     const LONG_NAME: &'static str;
     /// Length of the complete image at the start of a buffer.
     const FRAME_LENGTH: FrameLength;
-    /// The bytes an image opens with, for a format whose streams carry padding
-    /// between images that the parser skips. Empty fails the parse on any byte
-    /// outside an image.
-    const SIGNATURES_AFTER_PADDING: &'static [&'static [u8]];
+    /// The bytes an image opens with. Other bytes behind an image are skipped.
+    const SIGNATURES: &'static [&'static [u8]];
+    /// Whether bytes ahead of the first image and broken images are skipped too.
+    const SKIPS_BROKEN_IMAGES: bool;
     /// `(width, height)` from one whole image's header.
     fn geometry(image: &[u8]) -> Option<(u32, u32)>;
     // a container can store one interlaced frame as two half-height images, one per field
@@ -95,7 +95,8 @@ impl StillImageFormat for Jpeg {
     const LONG_NAME: &'static str = "JPEG parser";
     const FRAME_LENGTH: FrameLength = jpeg_frame_length;
     // AVI pads each MJPEG chunk with FF bytes, and files carry trailers past EOI.
-    const SIGNATURES_AFTER_PADDING: &'static [&'static [u8]] = &[&JPEG_SIGNATURE];
+    const SIGNATURES: &'static [&'static [u8]] = &[&JPEG_SIGNATURE];
+    const SKIPS_BROKEN_IMAGES: bool = true;
     // interlaced motion JPEG in AVI
     const CARRIES_FIELD_PAIRS: bool = true;
 
@@ -112,7 +113,8 @@ impl StillImageFormat for Png {
     const CODEC: VideoCodec = VideoCodec::Png;
     const LONG_NAME: &'static str = "PNG parser";
     const FRAME_LENGTH: FrameLength = png_frame_length;
-    const SIGNATURES_AFTER_PADDING: &'static [&'static [u8]] = &[];
+    const SIGNATURES: &'static [&'static [u8]] = &[&PNG_SIGNATURE];
+    const SKIPS_BROKEN_IMAGES: bool = false;
     const CARRIES_FIELD_PAIRS: bool = false;
 
     fn geometry(image: &[u8]) -> Option<(u32, u32)> {
@@ -131,8 +133,8 @@ impl StillImageFormat for Jpeg2000 {
     const LONG_NAME: &'static str = "JPEG 2000 parser";
     const FRAME_LENGTH: FrameLength = crate::jpeg2000::jpeg2000_frame_length;
     // JP2 files carry metadata boxes past the codestream
-    const SIGNATURES_AFTER_PADDING: &'static [&'static [u8]] =
-        &[&JPEG_2000_CODESTREAM_SIGNATURE, &JP2_SIGNATURE];
+    const SIGNATURES: &'static [&'static [u8]] = &[&JPEG_2000_CODESTREAM_SIGNATURE, &JP2_SIGNATURE];
+    const SKIPS_BROKEN_IMAGES: bool = true;
     const CARRIES_FIELD_PAIRS: bool = false;
     const DESCRIPTION: &'static [PropertySpec] = &[
         PropertySpec::new(
@@ -505,13 +507,14 @@ impl<F: StillImageFormat> AsyncElement for StillImageParse<F> {
                     if let Some(pts) = self.stamps.take_pts(&frame.timing) {
                         self.pending_pts = Some(pts);
                     }
-                    let images = match F::SIGNATURES_AFTER_PADDING {
-                        [] => self.assembler.push(slice, F::FRAME_LENGTH)?,
-                        signatures => self.assembler.push_skipping_padding(
+                    let images = if F::SKIPS_BROKEN_IMAGES {
+                        self.assembler.push_skipping_padding(
                             slice,
                             F::FRAME_LENGTH,
-                            signatures,
-                        )?,
+                            F::SIGNATURES,
+                        )?
+                    } else {
+                        self.assembler.push(slice, F::FRAME_LENGTH, F::SIGNATURES)?
                     };
                     for image in images {
                         self.take_image(image, out).await?;
@@ -519,11 +522,7 @@ impl<F: StillImageFormat> AsyncElement for StillImageParse<F> {
                 }
                 PipelinePacket::Eos => {
                     self.drop_unpaired_field();
-                    let finished = match F::SIGNATURES_AFTER_PADDING {
-                        [] => self.assembler.finish(),
-                        signatures => self.assembler.finish_skipping_padding(signatures),
-                    };
-                    if let Err(e) = finished {
+                    if let Err(e) = self.assembler.finish(F::SIGNATURES) {
                         g2g_warn!(self, "stream ends inside an image");
                         return Err(e);
                     }

@@ -240,7 +240,10 @@ impl AsyncElement for WebPDec {
                     let slice = frame
                         .domain
                         .require_system_slice(g2g_core::log::short_type_name::<Self>())?;
-                    for image in self.assembler.push(slice, webp_frame_length)? {
+                    for image in self
+                        .assembler
+                        .push(slice, webp_frame_length, &[&RIFF_MAGIC])?
+                    {
                         let (pixels, w, h) = self.decode(&image)?;
                         self.output
                             .push_rgba(out, pixels, w, h, frame.timing)
@@ -256,7 +259,7 @@ impl AsyncElement for WebPDec {
                 }
                 // the runner forwards Eos after process(Eos) returns; re-emitting
                 // it here races the sink's exit on the first one.
-                PipelinePacket::Eos => self.assembler.finish()?,
+                PipelinePacket::Eos => self.assembler.finish(&[&RIFF_MAGIC])?,
                 other => {
                     out.push(other).await?;
                 }

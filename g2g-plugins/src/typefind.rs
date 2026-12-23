@@ -417,6 +417,21 @@ pub(crate) fn riff_form(header: &[u8]) -> Option<[u8; 4]> {
 }
 
 pub(crate) const EXR_MAGIC: [u8; 4] = [0x76, 0x2F, 0x31, 0x01];
+pub(crate) const BMP_MAGIC: [u8; 2] = *b"BM";
+// big-endian and little-endian
+pub(crate) const TIFF_MAGICS: [&[u8]; 2] = [b"MM\0*", b"II*\0"];
+pub(crate) const DPX_MAGICS: [&[u8]; 2] = [b"SDPX", b"XPDS"];
+
+// "BM" alone opens plenty of text, so the size of the header behind it has to be a known one
+pub(crate) fn opens_bmp(header: &[u8]) -> bool {
+    const HEADER_SIZE: usize = 14;
+    const HEADER_SIZES: [u32; 8] = [12, 16, 40, 52, 56, 64, 108, 124];
+    let size = header
+        .get(HEADER_SIZE..)
+        .and_then(|rest| rest.first_chunk());
+    header.starts_with(&BMP_MAGIC)
+        && size.is_some_and(|size| HEADER_SIZES.contains(&u32::from_le_bytes(*size)))
+}
 
 fn opens_svg(header: &[u8]) -> bool {
     const ROOT: &[u8] = b"<svg";
@@ -453,6 +468,15 @@ fn sniff_still_image(header: &[u8]) -> Option<VideoCodec> {
     }
     if header.starts_with(&EXR_MAGIC) {
         return Some(VideoCodec::Exr);
+    }
+    if opens_bmp(header) {
+        return Some(VideoCodec::Bmp);
+    }
+    if TIFF_MAGICS.iter().any(|magic| header.starts_with(magic)) {
+        return Some(VideoCodec::Tiff);
+    }
+    if DPX_MAGICS.iter().any(|magic| header.starts_with(magic)) {
+        return Some(VideoCodec::Dpx);
     }
     if opens_svg(header) {
         return Some(VideoCodec::Svg);

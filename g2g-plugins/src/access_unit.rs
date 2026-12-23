@@ -24,6 +24,8 @@ pub enum StartCodeRole {
     /// A later slice of the picture in progress: it opens no access unit, but
     /// marks the one in progress as holding a picture.
     PictureContinuation,
+    /// The header of a picture whose slices follow it in units of their own.
+    PictureHeader,
 }
 
 /// Upper bound on bytes buffered while waiting for an access-unit boundary. A
@@ -307,7 +309,10 @@ impl AccessUnitFramer {
                 self.search_from = prefix;
                 return;
             };
-            let opens_after_picture = matches!(role, StartCodeRole::Leads | StartCodeRole::Picture);
+            let opens_after_picture = matches!(
+                role,
+                StartCodeRole::Leads | StartCodeRole::Picture | StartCodeRole::PictureHeader
+            );
             if self.access_unit_starts.is_empty() || (self.seen_picture && opens_after_picture) {
                 self.access_unit_starts.push(AccessUnitStart {
                     offset: start,
@@ -324,15 +329,16 @@ impl AccessUnitFramer {
             if role == StartCodeRole::PictureContinuation && opened_by_leading_units {
                 self.access_unit_starts.pop();
             }
-            if matches!(
+            let is_slice = matches!(
                 role,
                 StartCodeRole::Picture | StartCodeRole::PictureContinuation
-            ) {
+            );
+            if is_slice || role == StartCodeRole::PictureHeader {
                 if let Some(unit) = self.access_unit_starts.last_mut() {
                     unit.picture.get_or_insert(start);
                 }
-                self.seen_picture = true;
             }
+            self.seen_picture |= is_slice;
             // a picture start code is 0x00, a search resuming on it could re-match its own prefix
             self.unit_floor = code_offset + 1;
             self.search_from = self.unit_floor;
