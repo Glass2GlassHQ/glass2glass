@@ -219,7 +219,7 @@ mod h264 {
     use super::*;
     use g2g_plugins::mp4demux::Mp4Demux;
 
-    const BFRAMES_MP4: &[u8] = include_bytes!("fixtures/h264_64x48_bframes_frag.mp4");
+    const BFRAMES_MP4: &[u8] = include_bytes!("fixtures/h264_128x96_bframes.mp4");
 
     pub(crate) async fn stream() -> Demuxed {
         demux(Mp4Demux::new(), ByteStreamEncoding::Mp4, BFRAMES_MP4).await

@@ -225,7 +225,7 @@ def lone_fields(parity):
     yield picture("P", parity, 1, 2 + bottom, active=2, seed=23)
     yield picture("P", parity, 2, 4 + bottom, active=3, seed=24)
     yield picture("P", parity, 3, 8 + bottom, active=3, seed=25)
-    yield picture("B", parity, 4, 6 + bottom, active=2, reference=False, seed=26)
+    yield picture("B", parity, 4, 6 + bottom, active=3, reference=False, seed=26)
     yield picture("P", parity, 4, 10 + bottom, active=3, reference=False, seed=27)
 
 

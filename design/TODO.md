@@ -168,10 +168,6 @@ libraries installed.
 ## Receive / decode
 
 - **`VulkanVideoDec` residuals.** Run the `vulkanvideo` GPU tests on Intel ANV.
-- **`vulkanvideodec` tests that fail on RADV** and pass on NVIDIA:
-  - `m1709_decoder_meta` (two tests) and `m3034_decoder_segments`: `CapsMismatch` on a unit.
-  - `m3071_h264_lone_fields`: the picture hashes of the lone top field stream differ.
-  - `m3178_vulkan_av1_profiles` (two tests): a profile expected to be refused opens a session.
 - **Windows GPU decode on D3D12:**
   - Keep the order in `d3d12h264dec` when a stream jumps back to a recovery point
     without a flush: a picture from after the jump leaves before the last one from

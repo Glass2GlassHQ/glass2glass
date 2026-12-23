@@ -69,7 +69,7 @@ impl Stream {
             encoding: g2g_core::ByteStreamEncoding::Mp4,
         };
         let demuxer = g2g_plugins::mp4demux::Mp4Demux::new();
-        let file = include_bytes!("fixtures/h264_64x48_bframes_elst.mp4");
+        let file = include_bytes!("fixtures/h264_128x96_bframes.mp4");
         Self::demuxed(demuxer, container, file).await
     }
 
