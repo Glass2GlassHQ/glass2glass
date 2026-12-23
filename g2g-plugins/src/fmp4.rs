@@ -1808,16 +1808,21 @@ fn unread_audio_entry(
     Ok(Some((kind, None)))
 }
 
+fn find_sound_entry_child<'a>(children: &'a [u8], kind: &[u8; 4]) -> Option<&'a [u8]> {
+    // QuickTime nests the codec config in a `wave` box
+    find_entry_child(children, kind).or_else(|| find_path(children, &[b"wave", kind]))
+}
+
 fn ac3_specific_channels(fourcc: &[u8; 4], entry: &[u8]) -> Option<u8> {
     let children = entry.get(sound_entry_children_at(entry).ok()?..)?;
     let mut br = match fourcc {
         b"ac-3" => {
-            let mut br = crate::annexb::BitReader::new(find_entry_child(children, b"dac3")?);
+            let mut br = crate::annexb::BitReader::new(find_sound_entry_child(children, b"dac3")?);
             br.skip_bits(2 + 5 + 3)?; // fscod, bsid, bsmod
             br
         }
         b"ec-3" => {
-            let mut br = crate::annexb::BitReader::new(find_entry_child(children, b"dec3")?);
+            let mut br = crate::annexb::BitReader::new(find_sound_entry_child(children, b"dec3")?);
             br.skip_bits(13)?; // data_rate
             br.skip_bits(3)?; // num_ind_sub, whose first substream is the program decoders output
             br.skip_bits(2 + 5 + 1 + 1 + 3)?; // fscod, bsid, reserved, asvc, bsmod
@@ -2054,10 +2059,7 @@ fn parse_audio_entry(
         let children = entry
             .get(sound_entry_children_at(entry)?..)
             .ok_or(G2gError::CapsMismatch)?;
-        // QuickTime nests the `alac` atom in a `wave` box
-        let payload = find_entry_child(children, b"alac")
-            .or_else(|| find_path(children, &[b"wave", b"alac"]))
-            .ok_or(G2gError::CapsMismatch)?;
+        let payload = find_sound_entry_child(children, b"alac").ok_or(G2gError::CapsMismatch)?;
         let config = crate::mp4box::mp4_box(b"alac", payload);
         let alac = crate::alac::alac_config(&config)?;
         if alac.channels == 0 || alac.sample_rate == 0 {
@@ -2109,10 +2111,7 @@ fn parse_audio_entry(
     let children = entry
         .get(sound_entry_children_at(entry)?..)
         .ok_or(G2gError::CapsMismatch)?;
-    // QuickTime nests the esds in a `wave` box
-    let esds =
-        find_entry_child(children, b"esds").or_else(|| find_path(children, &[b"wave", b"esds"]));
-    let Some(esds) = esds else {
+    let Some(esds) = find_sound_entry_child(children, b"esds") else {
         // gst's qtdemux builds an AAC-LC config from the entry when an old writer left out the esds
         const AAC_LC_OBJECT_TYPE: u8 = 2;
         const SEVEN_POINT_ONE_CHANNEL_CONFIG: u8 = 7;
