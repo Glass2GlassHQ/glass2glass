@@ -507,8 +507,8 @@ to that delay. g2g has no latency query, so that term is zero, and AEC3
 estimates the echo path delay itself.
 
 Each input frame yields one output frame holding every whole period it
-completed, stamped from the input pts plus the samples consumed. At EOS the
-partial period left over is padded with silence, processed, and emitted at its
+completed, stamped from the input pts plus the samples consumed. At EOS, a `Gap`,
+new caps or a new `Segment` the partial period left over is padded with silence, processed, and emitted at its
 real length, so samples out equal samples in. The added latency is one period,
 reported through `latency()`. A property set at runtime re-applies the
 processor config.

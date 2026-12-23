@@ -24,6 +24,7 @@ use sonora::config::{
 use sonora::{AudioProcessing, Config, StreamConfig};
 use spin::Mutex;
 
+use g2g_core::element::BoxFuture;
 use g2g_core::frame::{Frame, FrameTiming};
 use g2g_core::memory::{DomainSet, MemoryDomainKind, SystemSlice};
 use g2g_core::query::LatencyReport;
@@ -918,12 +919,30 @@ impl AsyncElement for WebrtcDsp {
                 }
                 // the runner emits the end itself, this only drains the tail
                 PipelinePacket::Eos => self.emit_periods(shape, true, out).await?,
+                gap @ PipelinePacket::Gap { .. } => {
+                    self.emit_periods(shape, true, out).await?;
+                    out.push(gap).await?;
+                }
                 other => {
                     out.push(other).await?;
                 }
             }
             Ok(())
         })
+    }
+
+    fn finish_timeline<'a>(
+        &'a mut self,
+        out: &'a mut dyn OutputSink,
+    ) -> Option<BoxFuture<'a, Result<(), G2gError>>> {
+        let shape = self.shape?;
+        Some(Box::pin(self.emit_periods(shape, true, out)))
+    }
+
+    fn reset_timeline(&mut self) {
+        if let Some(shape) = self.shape {
+            self.near_end.reset(shape.channels);
+        }
     }
 
     fn properties(&self) -> &'static [PropertySpec] {
