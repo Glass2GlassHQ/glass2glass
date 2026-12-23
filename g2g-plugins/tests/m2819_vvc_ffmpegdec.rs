@@ -36,7 +36,8 @@ async fn ffmpegdec_decodes_a_vvc_stream_like_ffmpeg() {
 
 #[tokio::test]
 async fn decodebin_plugs_a_vvc_decoder_for_an_mp4() {
-    let expected = ffmpeg_frame_md5s(ELEMENTARY);
+    // ffmpeg's mp4 muxer wrote an edit list that cuts one picture of the stream
+    let expected = ffmpeg_frame_md5s(MP4);
     let decoded = decoded_md5s(MP4, DECODED_FORMAT, expected.frame_size).await;
     assert_eq!(decoded, expected.md5s);
 }
