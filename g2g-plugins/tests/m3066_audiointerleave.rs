@@ -52,7 +52,8 @@ async fn interleaved(
     }
     let mut channels = [Vec::new(), Vec::new()];
     let mut times = Vec::new();
-    for packet in &out.packets {
+    let is_flush = |packet: &&PipelinePacket| matches!(packet, PipelinePacket::Flush);
+    for packet in out.packets.iter().filter(|packet| !is_flush(packet)) {
         let PipelinePacket::DataFrame(frame) = packet else {
             panic!("{packet:?}");
         };
