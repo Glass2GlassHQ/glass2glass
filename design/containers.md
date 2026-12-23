@@ -2280,7 +2280,8 @@ from the IDR and the first ADTS header, and writes it as the track's
 sequence-header tag, re-framing video Annex-B to AVCC with keyframes flagged from
 the IDR NAL and audio de-ADTS'd. FLV tag timestamps are decode times, so frames
 interleave by DTS: a B-frame stream's first frame decodes before the audio its
-presentation time follows. FLV timestamps are 32-bit milliseconds. The header flags name only the tracks the pads
+presentation time follows. FLV timestamps are 32-bit milliseconds, and they count
+from the first frame written, as in gst's `flvmux`. The header flags name only the tracks the pads
 carry, so a single-track `flvmux` output is a playable FLV, which is what
 `RtmpSink` publishes. `PreviousTagSize0` follows the header and each tag is
 followed by its own size, so the file ends with the last tag's size: gst's

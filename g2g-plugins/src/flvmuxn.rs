@@ -205,6 +205,8 @@ pub struct FlvMuxN {
     agg: InputAggregator<Frame>,
     composition_delay: SharedCompositionDelay,
     priming: InputPriming,
+    // FLV timestamps count from the first frame written, as in gst's flvmux
+    first_tag_ns: Option<u64>,
     /// Built lazily once every track has its init (the sequence headers need it).
     mux: Option<FlvMuxer>,
     tags: TagList,
@@ -241,6 +243,7 @@ impl FlvMuxN {
             agg: InputAggregator::new(inputs),
             composition_delay: SharedCompositionDelay::new(inputs, EarlyFrames::WrittenAtZero),
             priming: InputPriming::new(inputs),
+            first_tag_ns: None,
             mux: None,
             tags: TagList::new(),
             stream_tags: MuxerTags::new(inputs),
@@ -504,14 +507,19 @@ impl FlvMuxN {
         let slice = frame
             .domain
             .require_system_slice(g2g_core::log::short_type_name::<Self>())?;
-        let (dts_ms, cts_ms) = match frame.timing.pts() {
-            Some(_) => FlvMuxer::video_tag_timing(&frame.timing),
-            None => (self.last_tag_ms, 0),
+        let (dts_ms, cts_ms, pts_ms) = match frame.timing.pts() {
+            Some(pts_ns) => {
+                let first_tag_ns = *self
+                    .first_tag_ns
+                    .get_or_insert(frame.timing.dts().unwrap_or(pts_ns));
+                let mut tag_timing = frame.timing;
+                tag_timing.pts_ns = pts_ns.saturating_sub(first_tag_ns);
+                tag_timing.map_dts(|dts_ns| dts_ns.saturating_sub(first_tag_ns));
+                let (dts_ms, cts_ms) = FlvMuxer::video_tag_timing(&tag_timing);
+                (dts_ms, cts_ms, (tag_timing.pts_ns / 1_000_000) as u32)
+            }
+            None => (self.last_tag_ms, 0, self.last_tag_ms),
         };
-        let pts_ms = frame
-            .timing
-            .pts()
-            .map_or(self.last_tag_ms, |pts_ns| (pts_ns / 1_000_000) as u32);
         let codec = self.kinds[input].ok_or(G2gError::NotConfigured)?;
         let enhanced = self.enhanced_track(input, codec)?;
         let track_id = enhanced.map_or(LEGACY_AUDIO_TRACK, EnhancedTrack::track_id);
@@ -1252,7 +1260,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn header_tags_carry_the_first_media_timestamp() {
+    async fn tags_count_from_the_first_frame() {
         const TEN_HOURS_NS: u64 = 10 * 3600 * 1_000_000_000;
         let mut mux = FlvMuxN::new(1);
         mux.configure_pipeline(0, &video_caps()).unwrap();
@@ -1260,13 +1268,10 @@ mod tests {
         mux.process(0, frame(h264_idr(), TEN_HOURS_NS), &mut sink)
             .await
             .unwrap();
-        let first_ms = (TEN_HOURS_NS / 1_000_000) as u32;
         let tags = tag_timestamps(&sink.bytes);
         // onMetaData, the AVC sequence header, then the IDR
         assert_eq!(tags.len(), 3);
-        assert!(tags
-            .iter()
-            .all(|&(_, timestamp_ms)| timestamp_ms == first_ms));
+        assert!(tags.iter().all(|&(_, timestamp_ms)| timestamp_ms == 0));
     }
 
     #[tokio::test]
