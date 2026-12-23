@@ -430,10 +430,11 @@ impl MultiInputElement for WebRtcSessionSink {
     fn process<'a>(
         &'a mut self,
         input: usize,
-        packet: PipelinePacket,
+        mut packet: PipelinePacket,
         _out: &'a mut dyn OutputSink,
     ) -> Self::ProcessFuture<'a> {
         Box::pin(async move {
+            self.pads.follow_timeline(input, &mut packet);
             match packet {
                 PipelinePacket::DataFrame(frame) => {
                     let slice = frame
@@ -783,6 +784,24 @@ mod tests {
     use super::*;
     use crate::webrtc_codec::opus_caps;
     use g2g_core::{Dim, Rate};
+
+    #[test]
+    fn rtp_times_go_on_over_a_loop() {
+        use crate::testutil::{looped_frames, CollectSink, LOOPED_RUNNING_TIMES_NS};
+
+        let mut sink = WebRtcSessionSink::new("http://h/whip");
+        sink.pad_wire[0] = Some((Track::Audio, None));
+        let (tx, mut units) = mpsc::channel(LOOPED_RUNNING_TIMES_NS.len());
+        sink.tx = Some(tx);
+        for packet in looped_frames() {
+            g2g_core::runtime::block_on(sink.process(0, packet, &mut CollectSink::default()))
+                .unwrap();
+        }
+        let sent: Vec<u64> = core::iter::from_fn(|| units.try_recv().ok())
+            .map(|unit| unit.pts_ns)
+            .collect();
+        assert_eq!(sent, LOOPED_RUNNING_TIMES_NS);
+    }
 
     #[test]
     fn two_inputs_take_video_and_audio_by_caps() {

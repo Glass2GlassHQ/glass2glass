@@ -638,10 +638,11 @@ impl MultiInputElement for LiveKitSink {
     fn process<'a>(
         &'a mut self,
         input: usize,
-        packet: PipelinePacket,
+        mut packet: PipelinePacket,
         _out: &'a mut dyn OutputSink,
     ) -> Self::ProcessFuture<'a> {
         Box::pin(async move {
+            self.pads.follow_timeline(input, &mut packet);
             match packet {
                 PipelinePacket::DataFrame(frame) => {
                     let slice = frame
@@ -920,6 +921,28 @@ mod tests {
     use super::*;
     use crate::webrtc_codec::opus_caps;
     use g2g_core::{Dim, Rate, VideoCodec};
+
+    #[test]
+    fn rtp_times_go_on_over_a_loop() {
+        use crate::testutil::{looped_frames, CollectSink, LOOPED_RUNNING_TIMES_NS};
+
+        let mut sink = LiveKitSink::new("ws://h:7880", "room", "id");
+        sink.sinks[0] = Some(PadSink {
+            track: Track::Audio,
+            mid: Mid::from("0"),
+            rid: None,
+        });
+        let (tx, mut units) = mpsc::channel(LOOPED_RUNNING_TIMES_NS.len());
+        sink.tx = Some(tx);
+        for packet in looped_frames() {
+            g2g_core::runtime::block_on(sink.process(0, packet, &mut CollectSink::default()))
+                .unwrap();
+        }
+        let sent: Vec<u64> = core::iter::from_fn(|| units.try_recv().ok())
+            .map(|unit| unit.pts_ns)
+            .collect();
+        assert_eq!(sent, LOOPED_RUNNING_TIMES_NS);
+    }
 
     #[test]
     fn video_only_by_default_audio_opt_in() {

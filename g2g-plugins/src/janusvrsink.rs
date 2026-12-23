@@ -47,6 +47,7 @@ use crate::janus_signal::{
     failure, id_value, open_session, parse_frame, plugin_data, send_json, trickle_candidate,
     wait_for, Signaller, WsRead, WsWrite, KEEPALIVE_INTERVAL,
 };
+use crate::mux::FirstSegmentTimeline;
 use crate::turn::TurnSet;
 use crate::webrtc_codec::{
     enable_tracks, frame_capture_time, sink_caps_alternatives, stamp_capture_time, Track,
@@ -90,6 +91,7 @@ pub struct JanusVrSink {
     bitrate_estimate: Arc<AtomicU64>,
     last_bitrate_sent: u64,
     frames_sent: u64,
+    timeline: FirstSegmentTimeline,
     stats: WebRtcStatsHandle,
     log_name: LogName,
 }
@@ -123,6 +125,7 @@ impl JanusVrSink {
             bitrate_estimate: Arc::new(AtomicU64::new(0)),
             last_bitrate_sent: 0,
             frames_sent: 0,
+            timeline: FirstSegmentTimeline::default(),
             stats: WebRtcStatsHandle::default(),
             log_name: LogName::new(),
         }
@@ -513,13 +516,14 @@ impl AsyncElement for JanusVrSink {
 
     fn process<'a>(
         &'a mut self,
-        packet: PipelinePacket,
+        mut packet: PipelinePacket,
         _out: &'a mut dyn OutputSink,
     ) -> Self::ProcessFuture<'a> {
         Box::pin(async move {
             if !self.configured {
                 return Err(G2gError::NotConfigured);
             }
+            self.timeline.follow(&mut packet);
             match packet {
                 PipelinePacket::DataFrame(frame) => {
                     let slice = frame
@@ -568,6 +572,24 @@ impl LogSource for JanusVrSink {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec::Vec;
+
+    #[test]
+    fn rtp_times_go_on_over_a_loop() {
+        use crate::testutil::{looped_frames, CollectSink, LOOPED_RUNNING_TIMES_NS};
+
+        let mut sink = JanusVrSink::new(DEFAULT_ENDPOINT);
+        sink.configured = true;
+        let (tx, mut units) = mpsc::channel(LOOPED_RUNNING_TIMES_NS.len());
+        sink.tx = Some(tx);
+        for packet in looped_frames() {
+            g2g_core::runtime::block_on(sink.process(packet, &mut CollectSink::default())).unwrap();
+        }
+        let sent: Vec<u64> = core::iter::from_fn(|| units.try_recv().ok())
+            .map(|unit| unit.pts_ns)
+            .collect();
+        assert_eq!(sent, LOOPED_RUNNING_TIMES_NS);
+    }
 
     #[test]
     fn properties_round_trip() {

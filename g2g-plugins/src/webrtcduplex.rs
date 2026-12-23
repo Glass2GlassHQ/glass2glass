@@ -49,6 +49,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use core::time::Duration;
 
 use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -76,6 +77,7 @@ use g2g_core::{
 use crate::arrivalstamp::ArrivalStamp;
 use crate::datachannel::DataChannelEnds;
 use crate::filesink::io_err;
+use crate::mux::FirstSegmentTimeline;
 use crate::turn::TurnSet;
 use crate::webrtc_codec::{
     enable_tracks, frame_capture_time, get_video_codec_property, opus_caps,
@@ -765,6 +767,7 @@ impl MultiDuplexSession for WebRtcDuplexSession {
             let mut buf = alloc::vec![0u8; UDP_RECV_BYTES];
             let mut seq = 0u64;
             let mut stamp = ArrivalStamp::new(self.clock_sync.clone());
+            let mut timelines = BTreeMap::<usize, FirstSegmentTimeline>::new();
             let mut received = 0u64;
             // receive-only sessions have no send sources
             let mut send_done = !media_direction.is_sending();
@@ -1070,7 +1073,10 @@ impl MultiDuplexSession for WebRtcDuplexSession {
                         turn.refresh_all(&socket).await;
                         refresh_at = Instant::now() + crate::turn::REFRESH_INTERVAL;
                     }
-                    inb = inbound.recv(), if !send_done => {
+                    mut inb = inbound.recv(), if !send_done => {
+                        if let Some((idx, packet)) = &mut inb {
+                            timelines.entry(*idx).or_default().follow(packet);
+                        }
                         match inb {
                             None => {
                                 // All send sources ended: drain the peer for `linger`,
