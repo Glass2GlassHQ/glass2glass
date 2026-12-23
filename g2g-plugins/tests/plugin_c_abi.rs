@@ -21,8 +21,9 @@
 //!    before the reserved slots and leaves `configure_pipeline` /
 //!    `configure_output` null, and the host substitutes its own defaults.
 //!
-//! The fixture builds twice, against `g2g_plugin_v2.h` and against
-//! `g2g_plugin_v3.h`, so a v2 plugin binary keeps loading next to v3 ones.
+//! The fixture builds against `g2g_plugin_v2.h` and against `g2g_plugin_v3.h`,
+//! so a v2 plugin binary keeps loading next to v3 ones, and against a copy of
+//! `g2g_plugin_v3.h` whose vtable ends before the timeline entries.
 //!
 //! It shells out to a C compiler: `cc -shared` / `-dynamiclib` on Unix, MSVC
 //! `cl /LD` on Windows.
@@ -33,13 +34,24 @@
 
 use std::path::{Path, PathBuf};
 
-use g2g_core::runtime::{parse_launch, run_graph};
+use g2g_core::frame::{Frame, FrameTiming, PipelinePacket};
+use g2g_core::property::PropValue;
+use g2g_core::runtime::{parse_launch, run_graph, GraphNodeRef};
+use g2g_core::{
+    Caps, Colorimetry, Dim, Graph, Interlace, PixelAspect, Rate, RawVideoFormat, Segment,
+};
 use g2g_plugins::clock::WallClock;
 use g2g_plugins::plugin_loader;
 use g2g_plugins::registry::default_registry;
 
+#[path = "common/collect_sink.rs"]
+mod collect_sink;
 mod common;
+#[path = "common/scripted_source.rs"]
+mod scripted_source;
+use collect_sink::CollectSink;
 use common::compile_c_plugin;
+use scripted_source::ScriptedSource;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Header {
@@ -205,6 +217,75 @@ fn a_plugin_built_before_the_timeline_entries_loads_and_runs() {
         "the plugin's vtable is the shorter one"
     );
     carries_frames_through_a_pipeline(header);
+    assert_eq!(timeline_calls(header), [0, 0]);
+}
+
+#[test]
+fn a_c_plugin_is_called_at_a_loop_and_at_a_seek() {
+    // the runner also finishes and resets at the first segment, and a flush only resets
+    for header in HEADERS {
+        assert_eq!(timeline_calls(header), [3, 4], "{header:?}");
+    }
+}
+
+// how often `finish_timeline` and `reset_timeline` were called
+fn timeline_calls(header: Header) -> [u64; 2] {
+    const PERIOD_NS: u64 = 40_000_000;
+    let mut registry = default_registry();
+    plugin_loader::load_plugin(&build_c_plugin(header), &mut registry).unwrap();
+    let mut element = registry.make_element("ctimeline").unwrap();
+
+    let frame = |pts_ns| {
+        let timing = FrameTiming {
+            pts_ns,
+            ..FrameTiming::default()
+        };
+        PipelinePacket::DataFrame(Frame::from_system_bytes(vec![0; 4], timing, 0))
+    };
+    let looped = Segment {
+        base: PERIOD_NS,
+        ..Segment::new()
+    };
+    let mut source = ScriptedSource {
+        caps: Caps::RawVideo {
+            format: RawVideoFormat::Rgba8,
+            width: Dim::Fixed(1),
+            height: Dim::Fixed(1),
+            framerate: Rate::Fixed(25 << 16),
+            interlace: Interlace::Progressive,
+            colorimetry: Colorimetry::UNKNOWN,
+            pixel_aspect: PixelAspect::SQUARE,
+        },
+        packets: vec![
+            frame(0),
+            PipelinePacket::Segment(looped),
+            frame(0),
+            PipelinePacket::Flush,
+            PipelinePacket::Segment(Segment::new()),
+            frame(PERIOD_NS),
+            PipelinePacket::Eos,
+        ],
+    };
+    let mut sink = CollectSink::default();
+    let mut graph = Graph::new();
+    let from = graph.add_source(GraphNodeRef::source_ref(&mut source));
+    let through = graph.add_transform(GraphNodeRef::element_ref(element.as_mut()));
+    let to = graph.add_sink(GraphNodeRef::element_ref(&mut sink));
+    graph.link(from, through).unwrap();
+    graph.link(through, to).unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    runtime
+        .block_on(run_graph(graph, &WallClock::new(), 4))
+        .unwrap();
+    let arrived = |packet: &&PipelinePacket| matches!(packet, PipelinePacket::DataFrame(_));
+    assert_eq!(sink.packets.iter().filter(arrived).count(), 3);
+    ["finished", "reset"].map(|name| match element.get_property(name) {
+        Some(PropValue::Uint(calls)) => calls,
+        other => panic!("{name} is {other:?}"),
+    })
 }
 
 fn carries_frames_through_a_pipeline(header: Header) {
