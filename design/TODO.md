@@ -426,6 +426,8 @@ libraries installed.
 ## Metadata (FrameMeta / AnalyticsMeta)
 
 - `NvEnc` AV1 encode (needs RTX 40-series hardware).
+- `videorate`: move the captions of a dropped picture to the next output, within the
+  31 triples one picture can carry.
 - Return `Transform::Encode` from `meta_transform` in `MediaCodecEnc` and
   `WebCodecsEncode`, so frame metadata (captions, HDR10+) reaches a `ccinsert` or
   `seiinserter` after them. Each needs a run on its platform.

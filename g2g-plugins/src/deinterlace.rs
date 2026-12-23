@@ -54,6 +54,7 @@ use alloc::vec::Vec;
 use g2g_core::caps::framerate_q16_period_ns;
 use g2g_core::frame::{Frame, FrameTiming};
 use g2g_core::memory::{DomainSet, MemoryDomainKind, SystemSlice};
+use g2g_core::meta::FrameMetaSet;
 use g2g_core::{
     AsyncElement, Caps, CapsConstraint, CapsSet, ConfigureOutcome, Dim, ElementMetadata, G2gError,
     MemoryDomain, OutputSink, PadTemplate, PadTemplates, PipelinePacket, PropError, PropKind,
@@ -61,6 +62,7 @@ use g2g_core::{
 };
 
 use crate::access_unit::lowers_start;
+use crate::messagemeta::next_output_meta;
 use crate::pixel::{frame_byte_size, planar_planes};
 
 pub(crate) const FORMATS: [RawVideoFormat; 13] = [
@@ -363,6 +365,7 @@ fn components(format: RawVideoFormat, w: usize, h: usize) -> Vec<Component> {
 struct Held {
     domain: MemoryDomain,
     timing: FrameTiming,
+    meta: FrameMetaSet,
 }
 
 impl Held {
@@ -370,6 +373,7 @@ impl Held {
         Self {
             domain: self.domain.share(),
             timing: self.timing,
+            meta: self.meta.clone(),
         }
     }
 
@@ -614,6 +618,7 @@ impl Deinterlace {
         &mut self,
         domain: MemoryDomain,
         timing: FrameTiming,
+        meta: FrameMetaSet,
         out: &mut dyn OutputSink,
     ) -> Result<(), G2gError> {
         if let Some(caps) = self.out_caps() {
@@ -626,7 +631,7 @@ impl Deinterlace {
             domain,
             timing,
             sequence: self.emitted,
-            meta: Default::default(),
+            meta,
         };
         self.emitted += 1;
         out.push(PipelinePacket::DataFrame(frame)).await?;
@@ -666,7 +671,7 @@ impl Deinterlace {
     /// per field under `fields=all`. A window short of `prev` / `next` yields
     /// nothing yet.
     async fn emit_yadif_window(&mut self, out: &mut dyn OutputSink) -> Result<(), G2gError> {
-        let Some(base) = self.cur.as_ref().map(|f| f.timing) else {
+        let Some((base, mut meta)) = self.cur.as_ref().map(|f| (f.timing, f.meta.clone())) else {
             return Ok(());
         };
         let (passes, count) = self.passes();
@@ -676,7 +681,9 @@ impl Deinterlace {
                 return Ok(());
             }
             let timing = self.field_timing(base, index);
-            self.emit(MemoryDomain::System(buffer), timing, out).await?;
+            let meta = next_output_meta(&mut meta);
+            self.emit(MemoryDomain::System(buffer), timing, meta, out)
+                .await?;
         }
         Ok(())
     }
@@ -893,6 +900,13 @@ impl AsyncElement for Deinterlace {
                         }
                         None => frame,
                     };
+                    #[cfg(feature = "metadata")]
+                    let frame = {
+                        let mut frame = frame;
+                        // dma-buf frames come with a layout of padded rows, which misreads a tight output
+                        frame.meta.propagate(g2g_core::meta::Transform::Copy);
+                        frame
+                    };
                     let src = frame
                         .domain
                         .require_system_slice(g2g_core::log::short_type_name::<Self>())?;
@@ -912,6 +926,7 @@ impl AsyncElement for Deinterlace {
                         self.next = Some(Held {
                             domain,
                             timing: frame.timing,
+                            meta: frame.meta,
                         });
                         if self.cur.is_none() {
                             self.cur = self.next.as_ref().map(Held::share);
@@ -919,6 +934,7 @@ impl AsyncElement for Deinterlace {
                         self.emit_yadif_window(out).await?;
                     } else {
                         let base = frame.timing;
+                        let mut meta = frame.meta;
                         let (passes, count) = self.passes();
                         for (index, pass) in passes[..count].iter().enumerate() {
                             let mut dst = vec![0u8; n];
@@ -946,7 +962,8 @@ impl AsyncElement for Deinterlace {
                             let domain = MemoryDomain::System(SystemSlice::from_boxed(
                                 dst.into_boxed_slice(),
                             ));
-                            self.emit(domain, timing, out).await?;
+                            let meta = next_output_meta(&mut meta);
+                            self.emit(domain, timing, meta, out).await?;
                         }
                     }
                 }

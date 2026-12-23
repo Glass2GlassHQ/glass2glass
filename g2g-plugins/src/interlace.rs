@@ -10,6 +10,7 @@ use alloc::vec::Vec;
 
 use g2g_core::frame::{Frame, FrameTiming};
 use g2g_core::memory::{DomainSet, MemoryDomainKind};
+use g2g_core::meta::FrameMetaSet;
 use g2g_core::time::NANOS_PER_SECOND;
 use g2g_core::{
     AsyncElement, Caps, CapsConstraint, CapsSet, ConfigureOutcome, Dim, ElementMetadata, G2gError,
@@ -18,6 +19,7 @@ use g2g_core::{
 };
 
 use crate::deinterlace::FORMATS;
+use crate::messagemeta::{append_messages, next_output_meta};
 use crate::pixel::{frame_byte_size, tight_plane};
 use crate::videofx::{any_geometry, pad_templates_for};
 
@@ -92,6 +94,13 @@ struct InputGeometry {
     height: u32,
 }
 
+#[derive(Debug)]
+struct UnpairedField {
+    domain: MemoryDomain,
+    timing: FrameTiming,
+    meta: FrameMetaSet,
+}
+
 /// # Example
 ///
 /// ```no_run
@@ -114,7 +123,7 @@ pub struct Interlacer {
     pattern_position: usize,
     cadence_start_ns: Option<u64>,
     fields_since_start: u64,
-    unpaired_field: Option<(MemoryDomain, FrameTiming)>,
+    unpaired_field: Option<UnpairedField>,
 }
 
 impl Default for Interlacer {
@@ -200,8 +209,7 @@ impl Interlacer {
 
     async fn emit(
         &mut self,
-        domain: MemoryDomain,
-        timing: FrameTiming,
+        output: UnpairedField,
         out: &mut dyn OutputSink,
     ) -> Result<(), G2gError> {
         if self.last_caps != self.output_caps {
@@ -211,10 +219,10 @@ impl Interlacer {
             self.last_caps = self.output_caps.clone();
         }
         let frame = Frame {
-            domain,
-            timing,
+            domain: output.domain,
+            timing: output.timing,
             sequence: self.emitted,
-            meta: Default::default(),
+            meta: output.meta,
         };
         self.emitted += 1;
         out.push(PipelinePacket::DataFrame(frame)).await?;
@@ -246,10 +254,12 @@ impl Interlacer {
         let frame_duration_ns = frame.timing.duration_ns;
         let duration_ns = self.field_time_ns(frame_duration_ns, FIELDS_PER_FRAME);
 
+        let mut meta = frame.meta;
         for _ in 0..counts[phase] {
             let pts_ns = start_ns
                 .saturating_add(self.field_time_ns(frame_duration_ns, self.fields_since_start));
             self.fields_since_start += 1;
+            let meta = next_output_meta(&mut meta);
             match self.unpaired_field.take() {
                 None => {
                     let timing = FrameTiming {
@@ -258,11 +268,16 @@ impl Interlacer {
                         duration_ns,
                         ..frame.timing
                     };
-                    self.unpaired_field = Some((frame.domain.share(), timing));
+                    self.unpaired_field = Some(UnpairedField {
+                        domain: frame.domain.share(),
+                        timing,
+                        meta,
+                    });
                 }
-                Some((mut first, timing)) => {
-                    self.weave_second_field(&mut first, &frame.domain, geometry)?;
-                    self.emit(first, timing, out).await?;
+                Some(mut first) => {
+                    self.weave_second_field(&mut first.domain, &frame.domain, geometry)?;
+                    append_messages(&mut first.meta, &meta);
+                    self.emit(first, out).await?;
                 }
             }
         }

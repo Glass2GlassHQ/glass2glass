@@ -567,6 +567,7 @@ pub mod deinterlace;
 pub mod gamma;
 pub mod gaussianblur;
 pub mod interlace;
+mod messagemeta;
 #[cfg(feature = "metadata")]
 pub mod overlaycomposition;
 pub mod smooth;

@@ -2791,6 +2791,11 @@ maps the buffer and copies its planes tight, reading plane offsets and strides
 from the frame's `PlaneLayout`. Interlaced frames in GPU memory pass through with a
 warning, still declared interleaved.
 
+Frame metadata goes with the picture. With `fields=all` the captions, SEI messages and
+ancillary packets are on the first of the two outputs only, as in gst, since a caption
+decoder types a second copy again. `videorate` does the same for a repeated picture,
+where gst repeats the captions too. The captions of a picture `videorate` drops are lost.
+
 ## interlace
 
 `interlace` weaves progressive frames into interlaced ones, one field per row
@@ -2801,7 +2806,9 @@ and `Interleaved` or `InterleavedBottomFieldFirst`, where gst writes
 `interlace-mode=mixed` for the telecine patterns. Timestamps are even within one
 pattern and restart from the input frame that opens the next one. Both fields of
 an output that come from one input frame leave in that frame's own buffer. A last
-field without a partner is dropped. Interlaced input fails negotiation.
+field without a partner is dropped. An output
+carries the captions of each input frame whose first field it has, so the two frames of
+a `1:1` output leave with both sets. Interlaced input fails negotiation.
 
 ## SMPTE wipes
 

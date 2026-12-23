@@ -37,6 +37,7 @@ use g2g_core::caps::{
     framerate_q16_from_fraction, framerate_q16_period_ns, framerate_q16_to_fraction,
 };
 use g2g_core::frame::Frame;
+use g2g_core::meta::FrameMetaSet;
 use g2g_core::{
     AsyncElement, Caps, CapsConstraint, CapsTransform, ConfigureOutcome, Dim, ElementMetadata,
     FieldTransform, FrameTiming, G2gError, MemoryDomain, OutputSink, PipelinePacket, PropError,
@@ -44,6 +45,7 @@ use g2g_core::{
 };
 
 use crate::access_unit::lowers_start;
+use crate::messagemeta::next_output_meta;
 
 #[derive(Debug)]
 struct HeldFrame {
@@ -52,6 +54,7 @@ struct HeldFrame {
     pts_ns: u64,
     arrival_ns: u64,
     capture_ns: u64,
+    meta: FrameMetaSet,
     input_caps: Caps,
 }
 
@@ -183,16 +186,16 @@ impl VideoRate {
 
     // the held frame once, since only a later frame says how many slots it fills
     async fn finish_held(&mut self, out: &mut dyn OutputSink) -> Result<(), G2gError> {
-        let Some(held) = self.prev.take() else {
+        let Some(mut held) = self.prev.take() else {
             return Ok(());
         };
         let slot = self.next_pts.unwrap_or(held.pts_ns);
-        self.emit_held(&held, slot, out).await
+        self.emit_held(&mut held, slot, out).await
     }
 
     async fn emit_held(
         &mut self,
-        held: &HeldFrame,
+        held: &mut HeldFrame,
         slot_pts: u64,
         out: &mut dyn OutputSink,
     ) -> Result<(), G2gError> {
@@ -211,7 +214,7 @@ impl VideoRate {
                 ..FrameTiming::default()
             },
             sequence: self.emitted,
-            meta: Default::default(),
+            meta: next_output_meta(&mut held.meta),
         };
         self.emitted += 1;
         out.push(PipelinePacket::DataFrame(frame)).await?;
@@ -401,9 +404,9 @@ impl AsyncElement for VideoRate {
                         ),
                         None => (Vec::new(), cur_pts),
                     };
-                    if let Some(held) = self.prev.take() {
+                    if let Some(mut held) = self.prev.take() {
                         for slot in slots {
-                            self.emit_held(&held, slot, out).await?;
+                            self.emit_held(&mut held, slot, out).await?;
                         }
                     }
                     self.next_pts = Some(new_next);
@@ -412,6 +415,7 @@ impl AsyncElement for VideoRate {
                         pts_ns: cur_pts,
                         arrival_ns: frame.timing.arrival_ns,
                         capture_ns: frame.timing.capture_ns,
+                        meta: frame.meta,
                         input_caps,
                     });
                 }
