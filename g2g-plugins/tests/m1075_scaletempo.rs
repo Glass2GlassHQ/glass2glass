@@ -11,6 +11,10 @@
 mod collect_sink;
 use collect_sink::CollectSink;
 
+#[path = "common/runner_order.rs"]
+mod runner_order;
+use runner_order::RunnerOrder;
+
 use g2g_core::frame::{Frame, FrameTiming, PipelinePacket};
 use g2g_core::runtime::{parse_launch, run_graph};
 use g2g_core::segment::Segment;
@@ -154,8 +158,8 @@ fn stride_and_priming(element: &ScaleTempo) -> (u64, u64) {
 
 /// Push `TONE_SECONDS` of tone through a freshly configured element at `rate`,
 /// returning the collected output and the sample frames fed in.
-async fn stretch_tone(rate: f64) -> (ScaleTempo, CollectSink, u64) {
-    let mut element = ScaleTempo::new();
+async fn stretch_tone(rate: f64) -> (RunnerOrder<ScaleTempo>, CollectSink, u64) {
+    let mut element = RunnerOrder::new(ScaleTempo::new());
     element.configure_pipeline(&caps()).expect("s16 mono");
     let mut out = CollectSink::default();
     element
@@ -214,7 +218,7 @@ fn assert_contiguous(frames: &[(u64, Vec<u8>)], first_pts: u64) {
 
 #[tokio::test]
 async fn rate_one_passes_the_bytes_and_timestamps_through() {
-    let mut element = ScaleTempo::new();
+    let mut element = RunnerOrder::new(ScaleTempo::new());
     element.configure_pipeline(&caps()).expect("s16 mono");
     let mut out = CollectSink::default();
     // no segment: the element starts at rate 1.
@@ -302,7 +306,7 @@ async fn double_speed_keeps_the_pitch() {
 
 #[tokio::test]
 async fn flush_drops_the_queue_and_restarts_the_timeline() {
-    let mut element = ScaleTempo::new();
+    let mut element = RunnerOrder::new(ScaleTempo::new());
     element.configure_pipeline(&caps()).expect("s16 mono");
     let mut out = CollectSink::default();
     element
@@ -356,7 +360,7 @@ async fn flush_drops_the_queue_and_restarts_the_timeline() {
 
 #[tokio::test]
 async fn ragged_buffer_fails_loud() {
-    let mut element = ScaleTempo::new();
+    let mut element = RunnerOrder::new(ScaleTempo::new());
     element.configure_pipeline(&caps()).expect("s16 mono");
     let mut out = CollectSink::default();
     // 3 bytes is not a whole s16 mono sample frame pair; one byte short of two.
@@ -374,7 +378,7 @@ async fn rate_changes_while_playing_lose_no_audio() {
     // the largest step between two samples of the tone, with room for the crossfades
     let largest_step = (1.5 * TONE_AMPLITUDE * core::f64::consts::TAU * TONE_HZ as f64
         / SAMPLE_RATE as f64) as i32;
-    let mut element = ScaleTempo::new();
+    let mut element = RunnerOrder::new(ScaleTempo::new());
     element.configure_pipeline(&caps()).expect("s16 mono");
     let mut out = CollectSink::default();
     let mut base = 0u64;

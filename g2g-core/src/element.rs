@@ -607,6 +607,18 @@ pub trait AsyncElement: ElementBound {
     #[cfg(feature = "runtime")]
     fn set_bus(&mut self, _bus: crate::bus::BusHandle) {}
 
+    // sends what is held from earlier frames, under the caps and segment they came with. The runner calls it before
+    // `configure_pipeline` with changed caps and before a new `Segment`, never at `Eos`
+    fn finish_timeline<'a>(
+        &'a mut self,
+        _out: &'a mut dyn OutputSink,
+    ) -> Option<BoxFuture<'a, Result<(), G2gError>>> {
+        None
+    }
+
+    // forgets everything that came from earlier frames, after `finish_timeline` and before a `Flush`
+    fn reset_timeline(&mut self) {}
+
     // the controller of a stateful run, for an element that relays the pipeline state elsewhere
     #[cfg(feature = "runtime")]
     fn set_state_controller(&mut self, _state: crate::runtime::StateController) {}
@@ -701,6 +713,15 @@ pub trait DynAsyncElement: ElementBound {
         packet: PipelinePacket,
         out: &'a mut dyn OutputSink,
     ) -> core::pin::Pin<alloc::boxed::Box<dyn Future<Output = Result<(), G2gError>> + 'a>>;
+
+    fn finish_timeline<'a>(
+        &'a mut self,
+        _out: &'a mut dyn OutputSink,
+    ) -> Option<BoxFuture<'a, Result<(), G2gError>>> {
+        None
+    }
+
+    fn reset_timeline(&mut self) {}
 
     /// Dyn-safe mirror of [`AsyncElement::caps_constraint_as_sink`], so a
     /// `Box`-erased branch sink (fan-out Phase C FO-2) can be re-solved
@@ -1006,6 +1027,17 @@ impl<T: AsyncElement> DynAsyncElement for T {
         Box::pin(AsyncElement::process(self, packet, out))
     }
 
+    fn finish_timeline<'a>(
+        &'a mut self,
+        out: &'a mut dyn OutputSink,
+    ) -> Option<BoxFuture<'a, Result<(), G2gError>>> {
+        AsyncElement::finish_timeline(self, out)
+    }
+
+    fn reset_timeline(&mut self) {
+        AsyncElement::reset_timeline(self)
+    }
+
     fn caps_constraint_as_sink(&self) -> CapsConstraint<'_> {
         AsyncElement::caps_constraint_as_sink(self)
     }
@@ -1265,6 +1297,17 @@ impl<'b> DynAsyncElement for &'b mut (dyn DynAsyncElement + 'b) {
         out: &'a mut dyn OutputSink,
     ) -> BoxFuture<'a, Result<(), G2gError>> {
         (**self).process(packet, out)
+    }
+
+    fn finish_timeline<'a>(
+        &'a mut self,
+        out: &'a mut dyn OutputSink,
+    ) -> Option<BoxFuture<'a, Result<(), G2gError>>> {
+        (**self).finish_timeline(out)
+    }
+
+    fn reset_timeline(&mut self) {
+        (**self).reset_timeline()
     }
 
     fn caps_constraint_as_sink(&self) -> CapsConstraint<'_> {

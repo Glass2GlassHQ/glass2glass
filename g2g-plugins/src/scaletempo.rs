@@ -38,6 +38,7 @@ use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;
 
+use g2g_core::element::BoxFuture;
 use g2g_core::frame::Frame;
 use g2g_core::memory::SystemSlice;
 use g2g_core::{
@@ -90,8 +91,6 @@ pub struct ScaleTempo {
     /// Effective playback rate, from the last `Segment`.
     rate: f64,
     input: Option<(AudioFormat, u8, u32)>,
-    // caps that take effect once the samples before them are out
-    next_input: Option<(AudioFormat, u8, u32)>,
     configured: bool,
     last_caps: Option<Caps>,
     /// Set by a property or caps change; the window sizes are re-derived on the
@@ -118,8 +117,8 @@ pub struct ScaleTempo {
     samples_to_slide: usize,
     /// Fractional frames of the scaled stride carried into the next slide.
     stride_error: f64,
-    /// Output timeline: pts of the first output sample, and the sample frames
-    /// emitted since it.
+    /// Media pts of the first output sample, and the sample frames emitted
+    /// since it.
     base_pts: Option<u64>,
     emitted_frames: u64,
     segment_start: u64,
@@ -141,7 +140,6 @@ impl ScaleTempo {
             search_ms: DEFAULT_SEARCH_MS,
             rate: 1.0,
             input: None,
-            next_input: None,
             configured: false,
             last_caps: None,
             windows_stale: true,
@@ -393,7 +391,7 @@ impl ScaleTempo {
             write_sample(&mut bytes, *sample, format);
         }
         let frames = (samples.len() / channels) as u64;
-        let base = self.base_pts.unwrap_or(0);
+        let base = self.map_pts(self.base_pts.unwrap_or(0));
         let pts = base.saturating_add(samples_to_ns(self.emitted_frames, sample_rate));
         let end = base.saturating_add(samples_to_ns(self.emitted_frames + frames, sample_rate));
         self.emitted_frames += frames;
@@ -413,7 +411,7 @@ impl ScaleTempo {
         Ok(())
     }
 
-    async fn finish_before_new_caps(&mut self, out: &mut dyn OutputSink) -> Result<(), G2gError> {
+    async fn finish_queue(&mut self, out: &mut dyn OutputSink) -> Result<(), G2gError> {
         if self.base_pts.is_none() || self.windows_stale {
             return Ok(());
         }
@@ -462,10 +460,10 @@ impl AsyncElement for ScaleTempo {
 
     fn configure_pipeline(&mut self, absolute_caps: &Caps) -> Result<ConfigureOutcome, G2gError> {
         let input = self.accept_input(absolute_caps)?;
-        if self.input.is_none() {
+        if self.input != Some(input) {
             self.input = Some(input);
+            self.windows_stale = true;
         }
-        self.next_input = (self.input != Some(input)).then_some(input);
         self.configured = true;
         Ok(ConfigureOutcome::Accepted)
     }
@@ -478,15 +476,6 @@ impl AsyncElement for ScaleTempo {
         Box::pin(async move {
             if !self.configured {
                 return Err(G2gError::NotConfigured);
-            }
-            if let PipelinePacket::CapsChanged(caps) = &packet {
-                self.configure_pipeline(caps)?;
-            }
-            if let Some(next_input) = self.next_input.take() {
-                self.finish_before_new_caps(out).await?;
-                self.input = Some(next_input);
-                self.windows_stale = true;
-                self.reset_stream();
             }
             let (format, channel_count, sample_rate) = self.input.ok_or(G2gError::NotConfigured)?;
             let channels = channel_count as usize;
@@ -527,7 +516,7 @@ impl AsyncElement for ScaleTempo {
                         self.derive_windows(channels, sample_rate);
                     }
                     if self.base_pts.is_none() {
-                        self.base_pts = Some(self.map_pts(frame.timing.pts().unwrap_or(0)));
+                        self.base_pts = Some(frame.timing.pts().unwrap_or(0));
                     }
                     let input = read_samples();
                     let source = frame.timing;
@@ -537,14 +526,6 @@ impl AsyncElement for ScaleTempo {
                 }
                 PipelinePacket::CapsChanged(_) => {}
                 PipelinePacket::Segment(mut segment) => {
-                    // the queued samples are timed by the segment before this one
-                    if self.base_pts.is_some() && !self.windows_stale {
-                        let unstretched = self.finish_stretching(channels);
-                        let source = FrameTiming::default();
-                        self.push_samples(unstretched, format, channels, sample_rate, source, out)
-                            .await?;
-                    }
-                    self.reset_stream();
                     self.rate = segment.rate;
                     self.segment_start = segment.start;
                     if self.stretching() {
@@ -556,7 +537,6 @@ impl AsyncElement for ScaleTempo {
                     out.push(PipelinePacket::Segment(segment)).await?;
                 }
                 PipelinePacket::Flush => {
-                    self.reset_stream();
                     self.last_caps = None;
                     out.push(PipelinePacket::Flush).await?;
                 }
@@ -575,6 +555,17 @@ impl AsyncElement for ScaleTempo {
             }
             Ok(())
         })
+    }
+
+    fn finish_timeline<'a>(
+        &'a mut self,
+        out: &'a mut dyn OutputSink,
+    ) -> Option<BoxFuture<'a, Result<(), G2gError>>> {
+        Some(Box::pin(self.finish_queue(out)))
+    }
+
+    fn reset_timeline(&mut self) {
+        self.reset_stream();
     }
 
     fn properties(&self) -> &'static [PropertySpec] {

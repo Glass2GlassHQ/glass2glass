@@ -172,6 +172,24 @@ impl AsyncElement for ElementSlot {
             guard.process(packet, out).await
         })
     }
+
+    fn finish_timeline<'a>(
+        &'a mut self,
+        out: &'a mut dyn OutputSink,
+    ) -> Option<BoxFuture<'a, Result<(), G2gError>>> {
+        Some(Box::pin(async move {
+            let element = self.inner.load_full();
+            let mut guard = element.lock();
+            if let Some(finished) = guard.finish_timeline(out) {
+                finished.await?;
+            }
+            Ok(())
+        }))
+    }
+
+    fn reset_timeline(&mut self) {
+        self.inner.load().lock().reset_timeline()
+    }
 }
 
 #[cfg(test)]

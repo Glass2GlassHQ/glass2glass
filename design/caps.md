@@ -444,6 +444,16 @@ correctly downstream-aware:
    - fixate; `configure_pipeline(in)`; element-local realloc; forward
      `CapsChanged(fixated_output)`.
 
+Before an arm hands a transform caps that differ from its last input caps, or a
+`Segment` that does more than lower the start of the current one, `TimelineTracker`
+calls `finish_timeline` and then `reset_timeline`. The element sends what it holds
+under the old caps and segment, then forgets its earlier frames. A `Flush` calls
+`reset_timeline` alone. `Eos` and `Gap` call neither. Both methods do nothing by
+default. `audiobuffersplit` and `scaletempo` implement them. `ElementSlot`
+forwards both, as any element that wraps another must. A test that calls `process`
+directly has to call `TimelineTracker::before` with each packet first. Sinks,
+fan-in and fan-out elements get neither call.
+
 The backward sweep crosses a `DerivedFields` transform by keeping its
 passthrough fields from the downstream set and widening its retargeted geometry
 / rate to `Any`. A retargeted format has no wildcard, so the sweep enumerates

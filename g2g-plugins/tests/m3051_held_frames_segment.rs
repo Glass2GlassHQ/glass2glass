@@ -7,6 +7,9 @@
 #[path = "common/collect_sink.rs"]
 mod collect_sink;
 
+#[path = "common/runner_order.rs"]
+mod runner_order;
+
 use collect_sink::CollectSink;
 use g2g_core::frame::{Frame, FrameTiming, PipelinePacket};
 use g2g_core::{
@@ -17,6 +20,7 @@ use g2g_plugins::deinterlace::Deinterlace;
 use g2g_plugins::scaletempo::ScaleTempo;
 use g2g_plugins::tsdemux::{TsDemux, TsStream};
 use g2g_plugins::videorate::VideoRate;
+use runner_order::RunnerOrder;
 
 const TS: &[u8] = include_bytes!("fixtures/av_seek_h264_aac.ts");
 const TS_VIDEO_FRAMES: usize = 50;
@@ -58,10 +62,11 @@ fn segment(start: u64, rate: f64) -> PipelinePacket {
 
 // each segment out and the pts of the frames that follow it
 async fn played(
-    mut element: impl AsyncElement,
+    element: impl AsyncElement,
     caps: &Caps,
     packets: Vec<PipelinePacket>,
 ) -> Vec<(Segment, Vec<u64>)> {
+    let mut element = RunnerOrder::new(element);
     element.configure_pipeline(caps).expect("configure");
     let mut sink = CollectSink::default();
     for packet in packets {

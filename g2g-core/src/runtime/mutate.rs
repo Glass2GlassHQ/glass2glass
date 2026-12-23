@@ -1590,6 +1590,7 @@ impl<'a, 'f, 's> MutationService<'a, 'f, 's> {
                 arm_rx: dead_directives(),
                 coord: GraphCoordHandle::detached(),
                 node: NodeId(node as u32),
+                in_caps: out_caps[..i].last().unwrap_or(&edge_caps).clone(),
                 out_caps: out_caps[i].clone(),
                 // Between two spliced elements the one known-good shape is what
                 // the next accepted; the last hop keeps what the edge carried.
@@ -2160,6 +2161,7 @@ impl<'a, 'f, 's> MutationService<'a, 'f, 's> {
                 arm_rx: dead_directives(),
                 coord: GraphCoordHandle::detached(),
                 node: NodeId(node as u32),
+                in_caps: out_caps[..i].last().unwrap_or(&sticky).clone(),
                 out_caps: out_caps[i].clone(),
                 downstream_feasible: Some(CapsSet::one(out_caps[i].clone())),
                 mode,

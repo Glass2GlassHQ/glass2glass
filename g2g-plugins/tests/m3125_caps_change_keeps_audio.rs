@@ -8,6 +8,10 @@
 mod collect_sink;
 use collect_sink::CollectSink;
 
+#[path = "common/runner_order.rs"]
+mod runner_order;
+use runner_order::RunnerOrder;
+
 use g2g_core::frame::{Frame, FrameTiming, PipelinePacket};
 use g2g_core::time::ticks_to_ns;
 use g2g_core::{AsyncElement, AudioFormat, Caps, ChannelLayout, Segment};
@@ -35,12 +39,13 @@ fn pcm(samples: u64, pts_ns: u64) -> PipelinePacket {
     PipelinePacket::DataFrame(Frame::from_system_bytes(bytes, timing, 0))
 }
 
-// configured and told in the order the runner does it
-async fn change_caps(element: &mut impl AsyncElement, sample_rate: u32, out: &mut CollectSink) {
-    let caps = mono_caps(sample_rate);
-    element.configure_pipeline(&caps).unwrap();
+async fn change_caps(
+    element: &mut RunnerOrder<impl AsyncElement>,
+    sample_rate: u32,
+    out: &mut CollectSink,
+) {
     element
-        .process(PipelinePacket::CapsChanged(caps), out)
+        .process(PipelinePacket::CapsChanged(mono_caps(sample_rate)), out)
         .await
         .unwrap();
 }
@@ -70,7 +75,7 @@ async fn scaletempo_plays_its_queue_out_before_new_caps() {
     const SECONDS: u64 = 2;
     // the samples left over from the last stride go out unstretched
     const LONGEST_REST_NS: u64 = 36_000_000;
-    let mut element = ScaleTempo::new();
+    let mut element = RunnerOrder::new(ScaleTempo::new());
     let mut out = CollectSink::default();
     element.configure_pipeline(&mono_caps(FIRST_RATE)).unwrap();
     let segment = Segment {
@@ -110,9 +115,10 @@ async fn audiobuffersplit_sends_its_partial_buffer_before_new_caps() {
     const SAMPLES: u64 = 10_000;
     const HALF_SECOND: u64 = SECOND_RATE as u64 / 2;
     for (strict, first_frames) in [(false, vec![(0, SAMPLES)]), (true, Vec::new())] {
-        let mut element = AudioBufferSplit::new()
+        let split = AudioBufferSplit::new()
             .with_output_buffer_duration(1, 2)
             .with_strict_buffer_size(strict);
+        let mut element = RunnerOrder::new(split);
         let mut out = CollectSink::default();
         element.configure_pipeline(&mono_caps(FIRST_RATE)).unwrap();
         element.process(pcm(SAMPLES, 0), &mut out).await.unwrap();

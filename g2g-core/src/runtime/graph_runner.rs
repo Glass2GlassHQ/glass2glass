@@ -116,6 +116,7 @@ use crate::runtime::state::{fallback_source_sync, pipeline_clock_sync, Flow, Sta
 use crate::runtime::FlightRecorder;
 use crate::runtime::Observer;
 use crate::runtime::SeekController;
+use crate::runtime::TimelineTracker;
 use crate::segment::{shifted_ns, Segment};
 use crate::state::PipelineState;
 
@@ -2926,6 +2927,7 @@ fn plan_arms<'a>(
                         arm_rx: arm_ctrl_rx[index].take().expect("transform ctrl rx"),
                         coord: coord_handle.clone(),
                         node,
+                        in_caps: solution[in_e[0]].clone(),
                         out_caps: solution[out_edge].clone(),
                         downstream_feasible: feasibility[out_edge].clone(),
                         mode: branch_mode(vg, node),
@@ -5222,6 +5224,7 @@ pub struct TransformArmIo {
     pub(crate) arm_rx: Receiver<ArmDirective>,
     pub(crate) coord: GraphCoordHandle,
     pub(crate) node: NodeId,
+    pub(crate) in_caps: Caps,
     pub(crate) out_caps: Caps,
     pub(crate) downstream_feasible: Option<CapsSet>,
     pub(crate) mode: BranchMode,
@@ -5315,6 +5318,7 @@ pub(crate) async fn transform_arm_on<E: AsyncElement>(
         arm_rx,
         coord,
         node,
+        in_caps,
         mut out_caps,
         downstream_feasible,
         mode,
@@ -5356,6 +5360,7 @@ pub(crate) async fn transform_arm_on<E: AsyncElement>(
     let mut control_open = true;
     let mut at_eos = false;
     let mut last_buffer_bucket: Option<u8> = None;
+    let mut timeline = TimelineTracker::new(in_caps);
     loop {
         // M843: interior links report their fill too, so an application can see
         // *where* a pipeline is starved or backed up, not just at the sink.
@@ -5401,6 +5406,9 @@ pub(crate) async fn transform_arm_on<E: AsyncElement>(
         };
         if let (Some(probe), Some(packet)) = (&probe, &packet) {
             log_received(probe.log_name(), packet);
+        }
+        if let Some(packet) = &packet {
+            timeline.before(elem, packet, &mut adapter).await?;
         }
         match packet {
             Some(PipelinePacket::Eos)

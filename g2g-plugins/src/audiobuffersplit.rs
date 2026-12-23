@@ -23,7 +23,7 @@
 //! instead, unless the gap exceeds `max-silence-time`.
 //!
 //! Alignment is measured against each frame's pts, not its running time: g2g
-//! forwards the [`Segment`] unchanged, and the two
+//! forwards the `Segment` unchanged, and the two
 //! coincide for the ordinary rate-1 segment starting at 0. A new `Segment` ends
 //! the pending buffer and restarts the grid, like a discontinuity. Reverse
 //! playback is out of scope.
@@ -34,15 +34,14 @@ use core::pin::Pin;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
+use g2g_core::element::BoxFuture;
 use g2g_core::frame::{Frame, FrameTiming};
 use g2g_core::{
     pcm_caps_any_rate_and_channels, AsyncElement, AudioFormat, Caps, CapsConstraint,
     ConfigureOutcome, ElementMetadata, G2gError, OutputSink, PadTemplate, PadTemplates,
-    PipelinePacket, PropError, PropKind, PropValue, PropertySpec, Segment, ANY_CHANNELS,
-    ANY_SAMPLE_RATE,
+    PipelinePacket, PropError, PropKind, PropValue, PropertySpec, ANY_CHANNELS, ANY_SAMPLE_RATE,
 };
 
-use crate::access_unit::lowers_start;
 use crate::audioconvert::{frame_bytes, ns_to_samples, pcm_formats, samples_to_ns, silence_byte};
 use crate::fifobuffer::FifoBuffer;
 use crate::pcm_passthrough;
@@ -168,8 +167,6 @@ pub struct AudioBufferSplit {
     max_silence_time_ns: u64,
 
     input: Option<(AudioFormat, u8, u32)>,
-    // caps that take effect once the samples before them are out
-    next_input: Option<(AudioFormat, u8, u32)>,
     configured: bool,
     last_caps: Option<Caps>,
 
@@ -189,7 +186,6 @@ pub struct AudioBufferSplit {
     /// Frames still to be trimmed off the incoming data in gapless mode.
     drop_frames: u64,
     emitted: u64,
-    last_segment: Option<Segment>,
 }
 
 impl Default for AudioBufferSplit {
@@ -210,7 +206,6 @@ impl AudioBufferSplit {
             discont_wait_ns: DEFAULT_DISCONT_WAIT_NS,
             max_silence_time_ns: DEFAULT_MAX_SILENCE_TIME_NS,
             input: None,
-            next_input: None,
             configured: false,
             last_caps: None,
             samples_per_buffer: 0,
@@ -222,7 +217,6 @@ impl AudioBufferSplit {
             align: StreamAlign::default(),
             drop_frames: 0,
             emitted: 0,
-            last_segment: None,
         }
     }
 
@@ -327,24 +321,15 @@ impl AudioBufferSplit {
 
     fn configure(&mut self, caps: &Caps) -> Result<(), G2gError> {
         let input = self.accept_input(caps)?;
-        let (numerator, denominator) = self.effective_duration(input);
-        if u64::from(input.2) * numerator < denominator {
-            return Err(G2gError::CapsMismatch);
+        if self.input != Some(input) {
+            self.input = Some(input);
+            self.update_samples_per_buffer();
         }
-        self.next_input = (self.input != Some(input)).then_some(input);
-        if self.input.is_none() {
-            self.adopt_next_input();
+        if self.samples_per_buffer == 0 {
+            return Err(G2gError::CapsMismatch);
         }
         self.configured = true;
         Ok(())
-    }
-
-    fn adopt_next_input(&mut self) {
-        if let Some(input) = self.next_input.take() {
-            self.input = Some(input);
-            self.reset_stream();
-            self.update_samples_per_buffer();
-        }
     }
 
     fn reset_stream(&mut self) {
@@ -555,13 +540,6 @@ impl AsyncElement for AudioBufferSplit {
             if !self.configured {
                 return Err(G2gError::NotConfigured);
             }
-            if let PipelinePacket::CapsChanged(caps) = &packet {
-                self.configure(caps)?;
-            }
-            if self.next_input.is_some() {
-                self.finish_last_buffer(out).await?;
-                self.adopt_next_input();
-            }
             match packet {
                 PipelinePacket::DataFrame(frame) => {
                     let bytes_per_frame = self
@@ -588,31 +566,29 @@ impl AsyncElement for AudioBufferSplit {
                 }
                 PipelinePacket::CapsChanged(_) => {}
                 PipelinePacket::Flush => {
-                    self.reset_stream();
                     self.last_caps = None;
                     out.push(PipelinePacket::Flush).await?;
                 }
                 // The runner emits the end itself; this flushes the tail, which
                 // `strict-buffer-size` discards instead.
                 PipelinePacket::Eos => self.finish_last_buffer(out).await?,
-                PipelinePacket::Segment(segment) => {
-                    let same_timeline = self
-                        .last_segment
-                        .is_some_and(|last| lowers_start(&last, &segment));
-                    // the held samples are timed by the segment before this one
-                    if !same_timeline {
-                        self.finish_last_buffer(out).await?;
-                        self.reset_stream();
-                    }
-                    self.last_segment = Some(segment);
-                    out.push(PipelinePacket::Segment(segment)).await?;
-                }
                 other => {
                     out.push(other).await?;
                 }
             }
             Ok(())
         })
+    }
+
+    fn finish_timeline<'a>(
+        &'a mut self,
+        out: &'a mut dyn OutputSink,
+    ) -> Option<BoxFuture<'a, Result<(), G2gError>>> {
+        Some(Box::pin(self.finish_last_buffer(out)))
+    }
+
+    fn reset_timeline(&mut self) {
+        self.reset_stream();
     }
 
     fn properties(&self) -> &'static [PropertySpec] {

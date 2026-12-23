@@ -82,6 +82,9 @@ mod seek_after_end;
 mod observe;
 
 #[cfg(feature = "std")]
+mod timeline_tracker;
+
+#[cfg(feature = "std")]
 mod unblock;
 
 pub use crate::progress::{PipelineProgress, SinkPosition};
@@ -145,6 +148,9 @@ pub use fanin::{
 
 #[cfg(feature = "std")]
 pub use gapless::{GaplessController, GaplessInstantWait, GaplessWait};
+
+#[cfg(feature = "std")]
+pub use timeline_tracker::TimelineTracker;
 
 #[cfg(feature = "std")]
 pub use unblock::{UnblockHandle, UnblockWait};

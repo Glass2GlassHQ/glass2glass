@@ -7,6 +7,9 @@
 #[path = "common/collect_sink.rs"]
 mod collect_sink;
 
+#[path = "common/runner_order.rs"]
+mod runner_order;
+
 use collect_sink::{feed_in_chunks, CollectSink};
 use g2g_core::frame::{Frame, FrameTiming, PipelinePacket};
 use g2g_core::{AsyncElement, AudioFormat, Caps, ChannelLayout, Segment, VideoCodec};
@@ -17,6 +20,7 @@ use g2g_plugins::gopbuffer::GopBuffer;
 use g2g_plugins::h264parse::H264Parse;
 use g2g_plugins::livesync::LiveSync;
 use g2g_plugins::typefind::elementary_video_caps;
+use runner_order::RunnerOrder;
 
 // tools/caption-fixtures.py, one byte pair of the caption on each displayed picture
 const H264: &[u8] = include_bytes!("fixtures/h264_64x48_25fps_bframes_cea608_gst.h264");
@@ -78,7 +82,7 @@ fn bytes(packets: &[PipelinePacket]) -> Vec<u8> {
 }
 
 async fn processed(
-    element: &mut impl AsyncElement,
+    element: &mut RunnerOrder<impl AsyncElement>,
     packets: impl IntoIterator<Item = PipelinePacket>,
 ) -> Vec<PipelinePacket> {
     let mut sink = CollectSink::default();
@@ -139,7 +143,7 @@ async fn audiobuffersplit_cuts_its_last_buffer_at_a_new_segment() {
         (0, LATER_NS),
         (LATER_NS, 0),
     ] {
-        let mut split = AudioBufferSplit::new();
+        let mut split = RunnerOrder::new(AudioBufferSplit::new());
         split.configure_pipeline(&audio_caps()).expect("configure");
         let out = processed(&mut split, audio_around(first_start, second_start)).await;
         let changed_at = index_of_segment(&out, next_segment_at(second_start));
@@ -151,7 +155,7 @@ async fn audiobuffersplit_cuts_its_last_buffer_at_a_new_segment() {
 
 #[tokio::test]
 async fn audiobuffersplit_never_sends_a_short_buffer_when_strict() {
-    let mut split = AudioBufferSplit::new().with_strict_buffer_size(true);
+    let mut split = RunnerOrder::new(AudioBufferSplit::new().with_strict_buffer_size(true));
     split.configure_pipeline(&audio_caps()).expect("configure");
     let out = processed(&mut split, audio_around(0, LATER_NS)).await;
     let changed_at = index_of_segment(&out, next_segment_at(LATER_NS));
@@ -196,7 +200,7 @@ async fn gopbuffer_keeps_a_segment_between_the_gops_around_it() {
         .map(picture)
         .chain([PipelinePacket::Segment(middle)])
         .chain((8..16).map(picture));
-    let mut buffer = GopBuffer::new();
+    let mut buffer = RunnerOrder::new(GopBuffer::new());
     buffer
         .configure_pipeline(&elementary_video_caps(VideoCodec::H264))
         .expect("configure");
@@ -239,7 +243,7 @@ async fn h264ccextractor_sends_every_picture_s_captions_ahead_of_a_new_segment()
         let packets = shifted(&pictures, first_start)
             .chain([PipelinePacket::Segment(next_segment_at(second_start))])
             .chain(shifted(&pictures, second_start));
-        let mut extractor = H264CcExtractor::new();
+        let mut extractor = RunnerOrder::new(H264CcExtractor::new());
         extractor
             .configure_pipeline(&elementary_video_caps(VideoCodec::H264))
             .expect("configure");
@@ -265,7 +269,7 @@ async fn h264ccextractor_sends_every_picture_s_captions_ahead_of_a_new_segment()
 }
 
 async fn ccextracted(packets: impl IntoIterator<Item = PipelinePacket>) -> Vec<PipelinePacket> {
-    let mut extractor = CcExtract::default();
+    let mut extractor = RunnerOrder::new(CcExtract::default());
     extractor
         .configure_pipeline(&elementary_video_caps(VideoCodec::H264))
         .expect("configure");
@@ -344,7 +348,7 @@ async fn ccextract_shows_a_caption_on_both_sides_of_a_rate_change() {
 #[tokio::test]
 async fn an_open_ended_ccextract_covers_no_time_of_the_segment_before() {
     let pictures = h264_pictures().await;
-    let mut extractor = CcExtract::default().with_open_ended(true);
+    let mut extractor = RunnerOrder::new(CcExtract::default().with_open_ended(true));
     extractor
         .configure_pipeline(&elementary_video_caps(VideoCodec::H264))
         .expect("configure");
