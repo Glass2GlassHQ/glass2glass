@@ -6,7 +6,7 @@ use core::future::Future;
 use core::pin::Pin;
 
 use alloc::boxed::Box;
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -14,15 +14,16 @@ use g2g_core::log::{short_type_name, LogName, LogSource};
 
 use g2g_core::{
     g2g_warn, st2038_any_alignment, Caps, CapsConstraint, CapsSet, ConfigureOutcome,
-    ElementMetadata, FrameTiming, G2gError, MultiInputElement, OutputSink, PipelinePacket,
-    PropError, PropValue, PropertySpec, Rate, St2038Alignment,
+    ElementMetadata, FrameTiming, G2gError, MultiInputElement, OpenedSegment, OutputSink,
+    PipelinePacket, PropError, PropValue, PropertySpec, Rate, Segment, St2038Alignment,
 };
 
+use crate::jointflush::{FanInEvent, JointFlush};
 use crate::livemux::{LIVE_MUX_LATENCY_PROPERTY, UNKNOWN_FRAME_PERIOD_TICK_NS};
 use crate::mux::push_muxed_bytes;
 use crate::st2038::{parse_st2038, write_st2038};
 use crate::st291::AncPacket;
-use crate::windowedmux::{LiveAnchor, MuxInput, QueuedPayload};
+use crate::windowedmux::{follow_segment, shift_onto, LiveAnchor, MuxInput};
 
 static ST2038ANCMUX_PROPS: &[PropertySpec] = &[LIVE_MUX_LATENCY_PROPERTY];
 
@@ -39,21 +40,33 @@ fn output_alternatives() -> CapsSet {
     )
 }
 
-// a frame's packets have pts below end_ns
+// the output has the segments of this input
+const FOLLOWED: usize = 0;
+
+// on the timeline of the segment the output is in, a frame's packets have pts below end_ns
 #[derive(Clone, Copy, Debug)]
 struct MuxWindow {
-    start_ns: u64,
-    end_ns: u64,
+    start_ns: i128,
+    end_ns: i128,
+}
+
+fn timestamp_ns(position_ns: i128) -> u64 {
+    u64::try_from(position_ns.max(0)).unwrap_or(u64::MAX)
 }
 
 #[derive(Debug)]
 pub struct St2038AncMux {
+    joint_flush: JointFlush,
     inputs: Vec<MuxInput<Vec<AncPacket>>>,
     output_caps: Option<Caps>,
     caps_emitted: bool,
     live: bool,
     latency_ns: u64,
-    next_start_ns: Option<u64>,
+    output_segment: Option<OpenedSegment>,
+    // each goes out once every input has passed the end of the one before it
+    waiting_segments: VecDeque<Segment>,
+    next_start_ns: Option<i128>,
+    gap_sent_until_ns: i128,
     live_anchor: Option<LiveAnchor>,
     sequence: u64,
     log_name: LogName,
@@ -62,12 +75,16 @@ pub struct St2038AncMux {
 impl St2038AncMux {
     pub fn new(inputs: usize) -> Self {
         Self {
+            joint_flush: JointFlush::new(inputs),
             inputs: (0..inputs).map(|_| MuxInput::default()).collect(),
             output_caps: None,
             caps_emitted: false,
             live: false,
             latency_ns: 0,
+            output_segment: None,
+            waiting_segments: VecDeque::new(),
             next_start_ns: None,
+            gap_sent_until_ns: 0,
             live_anchor: None,
             sequence: 0,
             log_name: LogName::default(),
@@ -84,11 +101,11 @@ impl St2038AncMux {
         }
     }
 
-    fn earliest_queued_ns(&self) -> Option<u64> {
+    fn earliest_queued_ns(&self) -> Option<i128> {
         self.inputs
             .iter()
             .filter_map(|input| input.queue.front())
-            .map(|queued| queued.timing.pts_ns)
+            .map(|queued| queued.pts_under(self.output_segment.as_ref()))
             .min()
     }
 
@@ -108,28 +125,99 @@ impl St2038AncMux {
         let start_ns = self.next_start_ns.or(earliest_ns)?;
         Some(MuxWindow {
             start_ns,
-            end_ns: start_ns + period_ns,
+            end_ns: start_ns + i128::from(period_ns),
         })
     }
 
-    fn live_deadline_passed(&self, end_ns: u64, now_ns: u64) -> bool {
-        self.live_anchor
+    fn is_complete_before(&self, end_ns: i128, now_ns: u64) -> bool {
+        let deadline_passed = self
+            .live_anchor
             .filter(|_| self.live)
-            .is_some_and(|anchor| anchor.deadline_passed(end_ns, self.latency_ns, now_ns))
+            .is_some_and(|anchor| {
+                anchor.deadline_passed(end_ns, self.output_segment, self.latency_ns, now_ns)
+            });
+        deadline_passed
+            || self
+                .inputs
+                .iter()
+                .all(|input| input.has_nothing_more_before(end_ns, self.output_segment.as_ref()))
+    }
+
+    // where the next segment starts, `None` with none waiting
+    fn segment_end_ns(&self) -> Option<i128> {
+        let next = *self.waiting_segments.front()?;
+        let mut opened = self.output_segment;
+        follow_segment(&mut opened, next);
+        Some(i128::from(next.start) + shift_onto(opened, self.output_segment.as_ref()))
+    }
+
+    async fn send_segment(
+        &mut self,
+        segment: Segment,
+        out: &mut dyn OutputSink,
+    ) -> Result<(), G2gError> {
+        if follow_segment(&mut self.output_segment, segment) {
+            self.next_start_ns = None;
+            self.gap_sent_until_ns = 0;
+        }
+        out.push(PipelinePacket::Segment(segment)).await.map(|_| ())
+    }
+
+    // the time in which no input has anything
+    async fn send_joint_gap(&mut self, out: &mut dyn OutputSink) -> Result<(), G2gError> {
+        let mut start_ns = self.gap_sent_until_ns;
+        let mut end_ns = self
+            .earliest_queued_ns()
+            .into_iter()
+            .chain(self.segment_end_ns())
+            .min()
+            .unwrap_or(i128::MAX);
+        for input in self.inputs.iter().filter(|input| !input.ended) {
+            let Some(quiet) = input.quiet_under(self.output_segment.as_ref()) else {
+                return Ok(());
+            };
+            start_ns = start_ns.max(quiet.start_ns);
+            end_ns = end_ns.min(quiet.end_ns);
+        }
+        if end_ns == i128::MAX || end_ns <= start_ns {
+            return Ok(());
+        }
+        self.gap_sent_until_ns = end_ns;
+        let gap = PipelinePacket::Gap {
+            pts_ns: timestamp_ns(start_ns),
+            duration_ns: timestamp_ns(end_ns - start_ns),
+        };
+        out.push(gap).await.map(|_| ())
     }
 
     async fn drain(&mut self, now_ns: u64, out: &mut dyn OutputSink) -> Result<(), G2gError> {
         let (alignment, frame_period_ns) = self.output_alignment_and_period()?;
-        while let Some(window) = self.next_window(frame_period_ns) {
-            let inputs_done = self
-                .inputs
-                .iter()
-                .all(|input| input.has_nothing_more_before(window.end_ns));
-            if !inputs_done && !self.live_deadline_passed(window.end_ns, now_ns) {
-                return Ok(());
+        loop {
+            let window = self.next_window(frame_period_ns);
+            let segment_end_ns = self.segment_end_ns();
+            let last_of_segment = segment_end_ns
+                .filter(|&end_ns| window.is_none_or(|window| window.start_ns >= end_ns));
+            if let Some(end_ns) = last_of_segment {
+                if !self.is_complete_before(end_ns, now_ns) {
+                    break;
+                }
+                if let Some(segment) = self.waiting_segments.pop_front() {
+                    self.send_segment(segment, out).await?;
+                }
+                continue;
+            }
+            let Some(mut window) = window else {
+                break;
+            };
+            window.end_ns = segment_end_ns.map_or(window.end_ns, |end| end.min(window.end_ns));
+            if !self.is_complete_before(window.end_ns, now_ns) {
+                break;
             }
             self.emit_window(window, alignment, frame_period_ns, out)
                 .await?;
+        }
+        if frame_period_ns.is_none() {
+            self.send_joint_gap(out).await?;
         }
         Ok(())
     }
@@ -137,22 +225,26 @@ impl St2038AncMux {
     // later inputs and later payloads win a line position two packets both cover, as in gst
     fn take_window_lines(
         &mut self,
-        end_ns: u64,
+        end_ns: i128,
     ) -> (Option<FrameTiming>, BTreeMap<u16, BTreeMap<u16, AncPacket>>) {
+        let output_segment = self.output_segment.as_ref();
         let mut first_timing: Option<FrameTiming> = None;
         let mut lines: BTreeMap<u16, BTreeMap<u16, AncPacket>> = BTreeMap::new();
         for input in self.inputs.iter_mut().rev() {
             let mut taken = Vec::new();
-            while input
+            while let Some(queued) = input
                 .queue
-                .front()
-                .is_some_and(|queued| queued.timing.pts_ns < end_ns)
+                .pop_front_if(|queued| queued.pts_under(output_segment) < end_ns)
             {
-                taken.extend(input.queue.pop_front());
+                taken.push(queued);
             }
             for queued in taken.into_iter().rev() {
-                if first_timing.is_none_or(|t| queued.timing.pts_ns < t.pts_ns) {
-                    first_timing = Some(queued.timing);
+                let mut timing = queued.timing;
+                let shift_ns = shift_onto(queued.segment, output_segment);
+                timing.pts_ns = timestamp_ns(i128::from(timing.pts_ns) + shift_ns);
+                timing.map_dts(|dts_ns| timestamp_ns(i128::from(dts_ns) + shift_ns));
+                if first_timing.is_none_or(|t| timing.pts_ns < t.pts_ns) {
+                    first_timing = Some(timing);
                 }
                 for packet in queued.payload {
                     let line = lines.entry(packet.line_number).or_default();
@@ -188,15 +280,15 @@ impl St2038AncMux {
                 .map_or(window.end_ns, |earliest| earliest.max(window.end_ns));
             self.next_start_ns = frame_period_ns.map(|_| resume_ns);
             let gap = PipelinePacket::Gap {
-                pts_ns: window.start_ns,
-                duration_ns: resume_ns - window.start_ns,
+                pts_ns: timestamp_ns(window.start_ns),
+                duration_ns: timestamp_ns(resume_ns - window.start_ns),
             };
             return out.push(gap).await.map(|_| ());
         };
         let timing = match frame_period_ns {
             Some(period_ns) => FrameTiming {
-                pts_ns: window.start_ns,
-                dts_ns: window.start_ns,
+                pts_ns: timestamp_ns(window.start_ns),
+                dts_ns: timestamp_ns(window.start_ns),
                 duration_ns: period_ns,
                 ..first_timing
             },
@@ -251,12 +343,10 @@ impl St2038AncMux {
                 let pts_ns = frame.timing.pts_ns;
                 self.live_anchor.get_or_insert(LiveAnchor {
                     pts_ns,
+                    segment: self.inputs[input].segment(),
                     wall_ns: now_ns,
                 });
-                self.inputs[input].queue.push_back(QueuedPayload {
-                    timing: frame.timing,
-                    payload: packets,
-                });
+                self.inputs[input].push(frame.timing, packets);
                 self.drain(now_ns, out).await
             }
             PipelinePacket::Gap {
@@ -273,19 +363,64 @@ impl St2038AncMux {
             }
             PipelinePacket::Tick => self.drain(now_ns, out).await,
             PipelinePacket::CapsChanged(_) | PipelinePacket::Tags { .. } => Ok(()),
-            PipelinePacket::Segment(_) if input != 0 => Ok(()),
-            PipelinePacket::Flush => {
-                self.inputs[input] = MuxInput::default();
-                // the first input's flush restarts the output
-                if input != 0 {
+            PipelinePacket::Segment(segment) => {
+                self.inputs[input].note_segment(segment);
+                if input != FOLLOWED {
                     return Ok(());
                 }
-                self.next_start_ns = None;
-                self.live_anchor = None;
-                out.push(PipelinePacket::Flush).await.map(|_| ())
+                let is_first = self.output_segment.is_none();
+                let mut in_force = self.output_segment;
+                let only_lowered = !follow_segment(&mut in_force, segment);
+                if self.waiting_segments.is_empty() && (is_first || only_lowered) {
+                    return self.send_segment(segment, out).await;
+                }
+                self.waiting_segments.push_back(segment);
+                self.drain(now_ns, out).await
             }
             other => out.push(other).await.map(|_| ()),
         }
+    }
+
+    async fn flush_input(
+        &mut self,
+        input: usize,
+        out: &mut dyn OutputSink,
+    ) -> Result<(), G2gError> {
+        self.inputs[input].flush();
+        // this input's flush restarts the output
+        if input != FOLLOWED {
+            return Ok(());
+        }
+        self.output_segment = None;
+        self.waiting_segments.clear();
+        self.next_start_ns = None;
+        self.gap_sent_until_ns = 0;
+        self.live_anchor = None;
+        out.push(PipelinePacket::Flush).await.map(|_| ())
+    }
+
+    async fn receive(
+        &mut self,
+        input: usize,
+        packet: PipelinePacket,
+        now_ns: u64,
+        out: &mut dyn OutputSink,
+    ) -> Result<(), G2gError> {
+        self.joint_flush.push(input, packet);
+        while let Some(event) = self.joint_flush.pop() {
+            match event {
+                FanInEvent::AllInputsFlushed => {
+                    for input in 0..self.inputs.len() {
+                        self.flush_input(input, out).await?;
+                    }
+                }
+                FanInEvent::InputFlushed(input) => self.flush_input(input, out).await?,
+                FanInEvent::Packet(input, packet) => {
+                    self.handle(input, packet, now_ns, out).await?
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -297,6 +432,10 @@ impl MultiInputElement for St2038AncMux {
 
     fn input_count(&self) -> usize {
         self.inputs.len()
+    }
+
+    fn may_read_input(&self, input: usize) -> bool {
+        self.joint_flush.may_read_input(input).unwrap_or(true)
     }
 
     fn tick_interval_ns(&self) -> Option<u64> {
@@ -396,7 +535,7 @@ impl MultiInputElement for St2038AncMux {
     ) -> Self::ProcessFuture<'a> {
         Box::pin(async move {
             let now_ns = g2g_core::metrics::monotonic_ns();
-            self.handle(input, packet, now_ns, out).await
+            self.receive(input, packet, now_ns, out).await
         })
     }
 }
@@ -632,5 +771,42 @@ mod tests {
             ],
         );
         assert_eq!(data_frames(&out)[0], (7, write_st2038(&[a, b]).unwrap()));
+    }
+    #[test]
+    fn a_loop_restarts_the_frames_at_the_framerate_behind_its_segment() {
+        let packet = packet_at(9, 0, 1);
+        let mut mux = mux(st2038(St2038Alignment::Frame), false);
+        let pass = |base: u64, pts_ns: &[u64]| {
+            let segment = Segment {
+                base,
+                ..Segment::new()
+            };
+            let mut steps = Vec::new();
+            for input in 0..2 {
+                steps.push((input, PipelinePacket::Segment(segment), 0));
+                for &pts_ns in pts_ns {
+                    steps.push((input, payload_at(pts_ns, core::slice::from_ref(&packet)), 0));
+                }
+            }
+            steps
+        };
+        // the first pass ends within its second frame
+        let mut steps = pass(0, &[0, FRAME_NS]);
+        steps.extend(pass(FRAME_NS * 3 / 2, &[0, FRAME_NS]));
+        steps.extend([(0, PipelinePacket::Eos, 0), (1, PipelinePacket::Eos, 0)]);
+        let out = feed(&mut mux, steps);
+        let times: Vec<Option<u64>> = out
+            .packets
+            .iter()
+            .filter_map(|packet| match packet {
+                PipelinePacket::DataFrame(frame) => Some(Some(frame.timing.pts_ns)),
+                PipelinePacket::Segment(_) => Some(None),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            times,
+            [None, Some(0), Some(FRAME_NS), None, Some(0), Some(FRAME_NS)]
+        );
     }
 }

@@ -63,6 +63,7 @@ use crate::padprop::split_pad_name;
 use crate::paint::{blend_px, blend_u8, color_property, color_value, source_px};
 use crate::pixel::{chroma_420_size, frame_byte_size, planar_planes, tight_plane};
 use crate::videoscale::{axis_samples, bilerp, map_axis};
+use crate::windowedmux::{follow_segment, shift_onto};
 use crate::yuvmatrix::YuvRgbMatrix;
 use g2g_core::caps::{
     framerate_q16_from_fraction, framerate_q16_period_ns, framerate_q16_to_fraction,
@@ -604,11 +605,7 @@ pub(crate) struct Picture<P> {
 impl<P> Picture<P> {
     // on the timeline of input 0's `segment`
     fn pts_under(&self, segment: Option<&OpenedSegment>) -> i128 {
-        let shift_ns = self
-            .segment
-            .zip(segment)
-            .map_or(0, |(own, segment)| own.shift_onto(segment));
-        i128::from(self.timing.pts_ns) + shift_ns
+        i128::from(self.timing.pts_ns) + shift_onto(self.segment, segment)
     }
 }
 
@@ -731,15 +728,9 @@ impl<P> CompositorState<P> {
 
     /// Input 0's segments leave in their place among its frames.
     pub(crate) fn follow_segment(&mut self, input: usize, segment: Segment) {
-        let only_lowered = self.segments[input]
-            .as_mut()
-            .is_some_and(|last| last.take_lowered(segment));
-        if !only_lowered {
-            self.segments[input] = Some(OpenedSegment::new(segment));
-            if input == 0 {
-                self.awaits_overlays_in_segment |=
-                    core::mem::take(&mut self.segment_has_base_frames);
-            }
+        let opens_timeline = follow_segment(&mut self.segments[input], segment);
+        if opens_timeline && input == 0 {
+            self.awaits_overlays_in_segment |= core::mem::take(&mut self.segment_has_base_frames);
         }
         if input == 0 {
             self.base.push_back(BaseItem::Segment(segment));
