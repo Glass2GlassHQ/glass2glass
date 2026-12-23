@@ -110,6 +110,82 @@ pub(crate) const TURN_PASS_PROP: PropertySpec = PropertySpec::new(
     "TURN long-term credential password for turn-server",
 );
 
+/// The servers ICE gathers reflexive and relayed candidates from, for the paths
+/// a host candidate cannot reach.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct IceServers {
+    /// `host:port`. `None` = no server-reflexive candidate.
+    pub stun_server: Option<String>,
+    /// Comma-separated list, each entry a `host:port`, an RFC 7065 `turn:` /
+    /// `turns:` URI, or `turn://user:pass@host:port` with embedded credentials
+    /// overriding `turn_user` / `turn_pass`, one allocation per entry. `None` =
+    /// no relay.
+    pub turn_server: Option<String>,
+    pub turn_user: String,
+    pub turn_pass: String,
+}
+
+impl IceServers {
+    pub(crate) fn set_property(&mut self, name: &str, value: &PropValue) -> Result<(), PropError> {
+        let text = || value.as_str().ok_or(PropError::Type);
+        match name {
+            "stun-server" => self.stun_server = non_empty(text()?),
+            "turn-server" => self.turn_server = non_empty(text()?),
+            "turn-user" => self.turn_user = text()?.into(),
+            "turn-pass" => self.turn_pass = text()?.into(),
+            _ => return Err(PropError::Unknown),
+        }
+        Ok(())
+    }
+
+    pub(crate) fn get_property(&self, name: &str) -> Option<PropValue> {
+        let text = match name {
+            "stun-server" => self.stun_server.clone().unwrap_or_default(),
+            "turn-server" => self.turn_server.clone().unwrap_or_default(),
+            "turn-user" => self.turn_user.clone(),
+            "turn-pass" => self.turn_pass.clone(),
+            _ => return None,
+        };
+        Some(PropValue::Str(text))
+    }
+}
+
+/// What a WHIP / WHEP element needs to open a session.
+#[derive(Debug, Clone)]
+pub(crate) struct WhipEndpoint {
+    pub url: String,
+    pub bearer: Option<String>,
+    pub ice: IceServers,
+}
+
+impl WhipEndpoint {
+    pub(crate) fn new(url: impl Into<String>) -> Self {
+        Self {
+            url: url.into(),
+            bearer: None,
+            ice: IceServers::default(),
+        }
+    }
+
+    pub(crate) fn set_property(&mut self, name: &str, value: &PropValue) -> Result<(), PropError> {
+        let text = || value.as_str().ok_or(PropError::Type);
+        match name {
+            "location" => self.url = text()?.into(),
+            "auth-token" => self.bearer = non_empty(text()?),
+            _ => return self.ice.set_property(name, value),
+        }
+        Ok(())
+    }
+
+    pub(crate) fn get_property(&self, name: &str) -> Option<PropValue> {
+        match name {
+            "location" => Some(PropValue::Str(self.url.clone())),
+            "auth-token" => Some(PropValue::Str(self.bearer.clone().unwrap_or_default())),
+            _ => self.ice.get_property(name),
+        }
+    }
+}
+
 pub(crate) const DEFAULT_LINGER_MS: u64 = 1500;
 const DEFAULT_LINGER_MS_TEXT: &str = "1500";
 pub(crate) const LINGER_MS_PROP: PropertySpec = PropertySpec::new(
@@ -158,17 +234,6 @@ pub(crate) struct WhipSession {
     pub answer: String,
     pub resource: Option<String>,
     pub etag: Option<String>,
-}
-
-/// TURN relay config passed to the trickle gather: `None` server = no relay.
-/// `server` may be a comma-separated list (each entry a `host:port`, an RFC
-/// 7065 `turn:` / `turns:` URI, or `turn://user:pass@host:port` with embedded
-/// credentials overriding `user` / `pass`), one allocation per entry.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct TurnConfig<'a> {
-    pub server: Option<&'a str>,
-    pub user: &'a str,
-    pub pass: &'a str,
 }
 
 /// The ICE parameters (`a=ice-ufrag` / `a=ice-pwd`), the first `m=` line, and the
@@ -285,11 +350,15 @@ async fn post_sdp(
 pub(crate) async fn negotiate_over_http(
     rtc: &mut Rtc,
     pending: SdpPendingOffer,
-    url: &str,
-    bearer: Option<&str>,
+    endpoint: &WhipEndpoint,
     offer_sdp: &str,
 ) -> Result<WhipSession, G2gError> {
-    let session = post_sdp(url, bearer, offer_sdp.to_string()).await?;
+    let session = post_sdp(
+        &endpoint.url,
+        endpoint.bearer.as_deref(),
+        offer_sdp.to_string(),
+    )
+    .await?;
     accept_answer_sdp(rtc, pending, &session.answer).map_err(|reason| {
         connect_failed(
             &WebRtcHttpLog,
@@ -553,16 +622,14 @@ pub(crate) async fn trickle_candidates(
     socket: &UdpSocket,
     offer_sdp: &str,
     session: &WhipSession,
-    bearer: Option<&str>,
-    stun_server: Option<&str>,
-    turn_cfg: TurnConfig<'_>,
+    endpoint: &WhipEndpoint,
 ) -> TurnSet {
     let Ok(local) = socket.local_addr() else {
         return TurnSet::empty();
     };
     let mut lines: Vec<String> = Vec::new();
 
-    if let Some(server) = stun_server {
+    if let Some(server) = &endpoint.ice.stun_server {
         if let Some(stun_addr) = tokio::net::lookup_host(server)
             .await
             .ok()
@@ -579,8 +646,9 @@ pub(crate) async fn trickle_candidates(
 
     // TURN allocate (adds each relayed candidate to `rtc` inside setup);
     // rebuild the same candidate strings for the trickle frag.
-    let turn = match turn_cfg.server {
-        Some(servers) => TurnSet::setup(rtc, socket, servers, turn_cfg.user, turn_cfg.pass).await,
+    let ice = &endpoint.ice;
+    let turn = match &ice.turn_server {
+        Some(servers) => TurnSet::setup(rtc, socket, servers, &ice.turn_user, &ice.turn_pass).await,
         None => TurnSet::empty(),
     };
     for relay in turn.relay_addrs() {
@@ -595,7 +663,7 @@ pub(crate) async fn trickle_candidates(
         {
             patch_frag_with_mid_fallback(
                 resource,
-                bearer,
+                endpoint.bearer.as_deref(),
                 session.etag.as_deref(),
                 &params,
                 &lines,

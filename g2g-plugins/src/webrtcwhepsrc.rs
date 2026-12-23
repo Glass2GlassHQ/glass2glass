@@ -69,8 +69,9 @@ use crate::webrtc_receive::{MediaReceiver, ReceivedUnit, UDP_RECV_BYTES};
 use crate::webrtc_stats::{WebRtcStatsHandle, STATS_INTERVAL};
 use crate::webrtc_util::{
     add_host_candidate, delete_resource, feed_datagram, ice_restart, negotiate_over_http,
-    select_host_ip, send_transmit, trickle_candidates, wait_rtc_timeout, TricklePatch, TurnConfig,
-    ICE_RESTART_TIMEOUT, STUN_SERVER_PROP, TURN_PASS_PROP, TURN_SERVER_PROP, TURN_USER_PROP,
+    select_host_ip, send_transmit, trickle_candidates, wait_rtc_timeout, TricklePatch,
+    WhipEndpoint, ICE_RESTART_TIMEOUT, STUN_SERVER_PROP, TURN_PASS_PROP, TURN_SERVER_PROP,
+    TURN_USER_PROP,
 };
 use crate::webrtcdata::{stage_outgoing, DataChannelLane};
 
@@ -98,16 +99,7 @@ enum Media {
 ///     .with_frame_limit(300);
 /// ```
 pub struct WebRtcWhepSrc {
-    whep_url: String,
-    bearer: Option<String>,
-    /// STUN server (`host:port`) for ICE NAT traversal toward a cloud SFU.
-    /// `None` = host candidate only (LAN / self-hosted same network).
-    stun_server: Option<String>,
-    /// TURN relay (`host:port`) + long-term credentials for the NAT cases a
-    /// server-reflexive candidate cannot punch through. `None` = no relay.
-    turn_server: Option<String>,
-    turn_user: String,
-    turn_pass: String,
+    endpoint: WhipEndpoint,
     /// Which track to subscribe to (video by default, or Opus audio).
     media: Media,
     /// The video codec offered and emitted when `media` is video.
@@ -126,7 +118,7 @@ pub struct WebRtcWhepSrc {
 impl core::fmt::Debug for WebRtcWhepSrc {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("WebRtcWhepSrc")
-            .field("whep_url", &self.whep_url)
+            .field("whep_url", &self.endpoint.url)
             .field("frame_limit", &self.frame_limit)
             .finish()
     }
@@ -139,12 +131,7 @@ impl WebRtcWhepSrc {
         Self {
             clock_sync: None,
             data_channel: None,
-            whep_url: whep_url.into(),
-            bearer: None,
-            stun_server: None,
-            turn_server: None,
-            turn_user: String::new(),
-            turn_pass: String::new(),
+            endpoint: WhipEndpoint::new(whep_url),
             media: Media::Video,
             video_codec: WebRtcVideoCodec::default(),
             frame_limit: u64::MAX,
@@ -180,7 +167,7 @@ impl WebRtcWhepSrc {
     /// Attach a bearer token, sent as `Authorization: Bearer <token>` on the
     /// WHEP POST.
     pub fn with_bearer(mut self, token: impl Into<String>) -> Self {
-        self.bearer = Some(token.into());
+        self.endpoint.bearer = Some(token.into());
         self
     }
 
@@ -188,7 +175,7 @@ impl WebRtcWhepSrc {
     /// NAT traversal. Required to reach a cloud SFU from behind NAT; unset means
     /// host candidate only (works on a LAN).
     pub fn with_stun_server(mut self, server: impl Into<String>) -> Self {
-        self.stun_server = Some(server.into());
+        self.endpoint.ice.stun_server = Some(server.into());
         self
     }
 
@@ -202,9 +189,9 @@ impl WebRtcWhepSrc {
         username: impl Into<String>,
         password: impl Into<String>,
     ) -> Self {
-        self.turn_server = Some(server.into());
-        self.turn_user = username.into();
-        self.turn_pass = password.into();
+        self.endpoint.ice.turn_server = Some(server.into());
+        self.endpoint.ice.turn_user = username.into();
+        self.endpoint.ice.turn_pass = password.into();
         self
     }
 
@@ -304,37 +291,7 @@ impl SourceLoop for WebRtcWhepSrc {
             return result;
         }
         match name {
-            "location" | "whep-url" => {
-                self.whep_url = value.as_str().ok_or(PropError::Type)?.into();
-                Ok(())
-            }
-            "auth-token" => {
-                let token = value.as_str().ok_or(PropError::Type)?;
-                self.bearer = if token.is_empty() {
-                    None
-                } else {
-                    Some(token.into())
-                };
-                Ok(())
-            }
-            "stun-server" => {
-                let s = value.as_str().ok_or(PropError::Type)?;
-                self.stun_server = if s.is_empty() { None } else { Some(s.into()) };
-                Ok(())
-            }
-            "turn-server" => {
-                let s = value.as_str().ok_or(PropError::Type)?;
-                self.turn_server = if s.is_empty() { None } else { Some(s.into()) };
-                Ok(())
-            }
-            "turn-user" => {
-                self.turn_user = value.as_str().ok_or(PropError::Type)?.into();
-                Ok(())
-            }
-            "turn-pass" => {
-                self.turn_pass = value.as_str().ok_or(PropError::Type)?.into();
-                Ok(())
-            }
+            "whep-url" => self.endpoint.set_property("location", &value),
             // `video` / `audio` pick the subscribed track; default is video.
             "media" => {
                 self.media = match value.as_str().ok_or(PropError::Type)? {
@@ -346,7 +303,7 @@ impl SourceLoop for WebRtcWhepSrc {
             }
             "video-codec" => set_video_codec_property(&mut self.video_codec, &value),
             "num-buffers" => crate::numbuffers::set_num_buffers(&mut self.frame_limit, &value),
-            _ => Err(PropError::Unknown),
+            _ => self.endpoint.set_property(name, &value),
         }
     }
 
@@ -355,12 +312,7 @@ impl SourceLoop for WebRtcWhepSrc {
             return Some(value);
         }
         match name {
-            "location" | "whep-url" => Some(PropValue::Str(self.whep_url.clone())),
-            "auth-token" => Some(PropValue::Str(self.bearer.clone().unwrap_or_default())),
-            "stun-server" => Some(PropValue::Str(self.stun_server.clone().unwrap_or_default())),
-            "turn-server" => Some(PropValue::Str(self.turn_server.clone().unwrap_or_default())),
-            "turn-user" => Some(PropValue::Str(self.turn_user.clone())),
-            "turn-pass" => Some(PropValue::Str(self.turn_pass.clone())),
+            "whep-url" => self.endpoint.get_property("location"),
             "media" => Some(PropValue::Str(
                 match self.media {
                     Media::Video => "video",
@@ -370,7 +322,7 @@ impl SourceLoop for WebRtcWhepSrc {
             )),
             "video-codec" => Some(get_video_codec_property(self.video_codec)),
             "num-buffers" => Some(crate::numbuffers::get_num_buffers(self.frame_limit)),
-            _ => None,
+            _ => self.endpoint.get_property(name),
         }
     }
 
@@ -412,7 +364,9 @@ impl SourceLoop for WebRtcWhepSrc {
                                 .await?;
                             seq += 1;
                             if seq >= self.frame_limit {
-                                session.delete_resource(self.bearer.as_deref()).await;
+                                session
+                                    .delete_resource(self.endpoint.bearer.as_deref())
+                                    .await;
                                 out.push(PipelinePacket::Eos).await?;
                                 return Ok(seq);
                             }
@@ -421,7 +375,9 @@ impl SourceLoop for WebRtcWhepSrc {
                     }
                     Err(loss) => loss,
                 };
-                session.delete_resource(self.bearer.as_deref()).await;
+                session
+                    .delete_resource(self.endpoint.bearer.as_deref())
+                    .await;
                 if self.reconnect.max_attempts == 0 {
                     g2g_info!(self, "{loss}, ending run");
                     out.push(PipelinePacket::Eos).await?;
@@ -495,31 +451,12 @@ impl WebRtcWhepSrc {
                 .ok_or(G2gError::Hardware(HardwareError::Other))?;
             (offer.to_sdp_string(), pending, mid)
         };
-        let session = negotiate_over_http(
-            &mut rtc,
-            pending,
-            &self.whep_url,
-            self.bearer.as_deref(),
-            &offer_sdp,
-        )
-        .await?;
+        let session = negotiate_over_http(&mut rtc, pending, &self.endpoint, &offer_sdp).await?;
 
         // Gather reflexive / relay candidates and trickle them to the
         // resource; allocation failure degrades to host/srflx.
-        let turn: TurnSet = trickle_candidates(
-            &mut rtc,
-            &socket,
-            &offer_sdp,
-            &session,
-            self.bearer.as_deref(),
-            self.stun_server.as_deref(),
-            TurnConfig {
-                server: self.turn_server.as_deref(),
-                user: &self.turn_user,
-                pass: &self.turn_pass,
-            },
-        )
-        .await;
+        let turn: TurnSet =
+            trickle_candidates(&mut rtc, &socket, &offer_sdp, &session, &self.endpoint).await;
 
         // Mid-GOP join: video is dropped until the first keyframe, with a
         // PLI asked on a coarse interval so playback starts without waiting
@@ -612,7 +549,7 @@ impl WebRtcWhepSrc {
                 let restart = ice_restart(
                     &mut session.rtc,
                     resource,
-                    self.bearer.as_deref(),
+                    self.endpoint.bearer.as_deref(),
                     session.etag.as_deref(),
                 )
                 .await;
@@ -663,14 +600,14 @@ impl WebRtcWhepSrc {
                 g2g_warn!(
                     self,
                     "subscribing to {} failed: {loss}, no reconnect attempt left",
-                    self.whep_url
+                    self.endpoint.url
                 );
                 return Err(G2gError::Network(NetworkFailure::Stream));
             };
             g2g_warn!(
                 self,
                 "subscribing to {} failed: {loss}, reconnect {}/{} in {delay_ms} ms",
-                self.whep_url,
+                self.endpoint.url,
                 retry.attempt,
                 self.reconnect.max_attempts
             );
@@ -680,7 +617,7 @@ impl WebRtcWhepSrc {
                     g2g_info!(
                         self,
                         "subscribed to {} again after {} attempts",
-                        self.whep_url,
+                        self.endpoint.url,
                         retry.attempt
                     );
                     return Ok(session);
@@ -783,20 +720,23 @@ mod tests {
         assert_eq!(src.frame_limit, 10);
         src.set_property("location", PropValue::Str("http://srv/whep".into()))
             .unwrap();
-        assert_eq!(src.whep_url, "http://srv/whep");
+        assert_eq!(src.endpoint.url, "http://srv/whep");
         assert_eq!(
             src.get_property("location"),
             Some(PropValue::Str("http://srv/whep".into()))
         );
         src.set_property("auth-token", PropValue::Str("tok".into()))
             .unwrap();
-        assert_eq!(src.bearer.as_deref(), Some("tok"));
+        assert_eq!(src.endpoint.bearer.as_deref(), Some("tok"));
         src.set_property(
             "stun-server",
             PropValue::Str("stun.l.google.com:19302".into()),
         )
         .unwrap();
-        assert_eq!(src.stun_server.as_deref(), Some("stun.l.google.com:19302"));
+        assert_eq!(
+            src.endpoint.ice.stun_server.as_deref(),
+            Some("stun.l.google.com:19302")
+        );
         assert_eq!(
             src.set_property("nope", PropValue::Str("x".into())),
             Err(PropError::Unknown)
@@ -810,9 +750,9 @@ mod tests {
     #[test]
     fn turn_builder_and_properties() {
         let src = WebRtcWhepSrc::new("http://h/whep").with_turn_server("turn:3478", "u", "p");
-        assert_eq!(src.turn_server.as_deref(), Some("turn:3478"));
-        assert_eq!(src.turn_user, "u");
-        assert_eq!(src.turn_pass, "p");
+        assert_eq!(src.endpoint.ice.turn_server.as_deref(), Some("turn:3478"));
+        assert_eq!(src.endpoint.ice.turn_user, "u");
+        assert_eq!(src.endpoint.ice.turn_pass, "p");
 
         let mut src = WebRtcWhepSrc::new("http://h/whep");
         src.set_property("turn-server", PropValue::Str("relay:3478".into()))
@@ -821,7 +761,7 @@ mod tests {
             .unwrap();
         src.set_property("turn-pass", PropValue::Str("secret".into()))
             .unwrap();
-        assert_eq!(src.turn_server.as_deref(), Some("relay:3478"));
+        assert_eq!(src.endpoint.ice.turn_server.as_deref(), Some("relay:3478"));
         assert_eq!(
             src.get_property("turn-user"),
             Some(PropValue::Str("user".into()))
@@ -829,7 +769,7 @@ mod tests {
         // Empty turn-server clears the relay (host/srflx only).
         src.set_property("turn-server", PropValue::Str(String::new()))
             .unwrap();
-        assert_eq!(src.turn_server, None);
+        assert_eq!(src.endpoint.ice.turn_server, None);
     }
 
     #[test]

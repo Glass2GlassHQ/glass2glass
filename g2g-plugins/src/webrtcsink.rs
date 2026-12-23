@@ -83,7 +83,7 @@ use crate::webrtc_stats::{WebRtcStatsHandle, STATS_INTERVAL};
 use crate::webrtc_util::{
     add_host_candidate, drain_pacer, estimate_bps, feed_datagram, ice_restart, negotiate_over_http,
     select_host_ip, send_payload_type, send_transmit, trickle_candidates, wait_rtc_timeout,
-    ResourceHandle, TricklePatch, TurnConfig, ICE_RESTART_TIMEOUT, STUN_SERVER_PROP,
+    ResourceHandle, TricklePatch, WhipEndpoint, ICE_RESTART_TIMEOUT, STUN_SERVER_PROP,
     TURN_PASS_PROP, TURN_SERVER_PROP, TURN_USER_PROP,
 };
 use crate::webrtcdata::{stage_outgoing, DataChannelLane};
@@ -132,16 +132,7 @@ pub struct WebRtcSink {
 // what the first WHIP session and every reconnect are built from
 #[derive(Debug, Clone)]
 struct SessionSettings {
-    whip_url: String,
-    bearer: Option<String>,
-    /// STUN server (`host:port`) for ICE NAT traversal toward a cloud SFU.
-    /// `None` = host candidate only (LAN / self-hosted same network).
-    stun_server: Option<String>,
-    /// TURN relay (`host:port`) + long-term credentials for the NAT cases a
-    /// server-reflexive candidate cannot punch through. `None` = no relay.
-    turn_server: Option<String>,
-    turn_user: String,
-    turn_pass: String,
+    endpoint: WhipEndpoint,
     /// The track, decided from the configured caps. Defaults to H.264 video
     /// until `configure_pipeline` runs.
     track: Track,
@@ -198,7 +189,7 @@ impl LogSource for WebRtcSink {
 impl core::fmt::Debug for WebRtcSink {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("WebRtcSink")
-            .field("whip_url", &self.settings.whip_url)
+            .field("whip_url", &self.settings.endpoint.url)
             .field("configured", &self.configured)
             .field("frames_sent", &self.frames_sent)
             .finish()
@@ -211,12 +202,7 @@ impl WebRtcSink {
     pub fn new(whip_url: impl Into<String>) -> Self {
         Self {
             settings: SessionSettings {
-                whip_url: whip_url.into(),
-                bearer: None,
-                stun_server: None,
-                turn_server: None,
-                turn_user: String::new(),
-                turn_pass: String::new(),
+                endpoint: WhipEndpoint::new(whip_url),
                 track: Track::Video(WebRtcVideoCodec::default()),
                 reconnect: ReconnectPolicy {
                     max_attempts: 0,
@@ -249,7 +235,7 @@ impl WebRtcSink {
     /// Attach a bearer token, sent as `Authorization: Bearer <token>` on the
     /// WHIP POST (some servers require it).
     pub fn with_bearer(mut self, token: impl Into<String>) -> Self {
-        self.settings.bearer = Some(token.into());
+        self.settings.endpoint.bearer = Some(token.into());
         self
     }
 
@@ -263,7 +249,7 @@ impl WebRtcSink {
     /// NAT traversal. Required to reach a cloud SFU (LiveKit Cloud, etc.) from
     /// behind NAT; unset means host candidate only (works on a LAN).
     pub fn with_stun_server(mut self, server: impl Into<String>) -> Self {
-        self.settings.stun_server = Some(server.into());
+        self.settings.endpoint.ice.stun_server = Some(server.into());
         self
     }
 
@@ -279,9 +265,9 @@ impl WebRtcSink {
         username: impl Into<String>,
         password: impl Into<String>,
     ) -> Self {
-        self.settings.turn_server = Some(server.into());
-        self.settings.turn_user = username.into();
-        self.settings.turn_pass = password.into();
+        self.settings.endpoint.ice.turn_server = Some(server.into());
+        self.settings.endpoint.ice.turn_user = username.into();
+        self.settings.endpoint.ice.turn_pass = password.into();
         self
     }
 
@@ -377,30 +363,11 @@ async fn connect(
     };
 
     // WHIP: POST the offer, receive the answer SDP + resource URL, apply it.
-    let session = negotiate_over_http(
-        &mut rtc,
-        pending,
-        &settings.whip_url,
-        settings.bearer.as_deref(),
-        &offer_sdp,
-    )
-    .await?;
+    let session = negotiate_over_http(&mut rtc, pending, &settings.endpoint, &offer_sdp).await?;
 
     // Gather reflexive / relay candidates and trickle them to the resource.
-    let turn: TurnSet = trickle_candidates(
-        &mut rtc,
-        &socket,
-        &offer_sdp,
-        &session,
-        settings.bearer.as_deref(),
-        settings.stun_server.as_deref(),
-        TurnConfig {
-            server: settings.turn_server.as_deref(),
-            user: &settings.turn_user,
-            pass: &settings.turn_pass,
-        },
-    )
-    .await;
+    let turn: TurnSet =
+        trickle_candidates(&mut rtc, &socket, &offer_sdp, &session, &settings.endpoint).await;
 
     resource.set(session.resource);
     Ok(Connection {
@@ -464,14 +431,14 @@ async fn reconnect(
             g2g_warn!(
                 &**settings,
                 "publishing to {} failed: {loss}, no reconnect attempt left",
-                settings.whip_url
+                settings.endpoint.url
             );
             return None;
         };
         g2g_warn!(
             &**settings,
             "publishing to {} failed: {loss}, reconnect {}/{} in {delay_ms} ms",
-            settings.whip_url,
+            settings.endpoint.url,
             retry.attempt,
             settings.reconnect.max_attempts
         );
@@ -482,7 +449,7 @@ async fn reconnect(
                 g2g_info!(
                     &**settings,
                     "republishing to {} after {} attempts",
-                    settings.whip_url,
+                    settings.endpoint.url,
                     retry.attempt
                 );
                 shared.keyframe_requested.store(true, Ordering::Relaxed);
@@ -595,38 +562,8 @@ impl AsyncElement for WebRtcSink {
         }
         match name {
             // `location` is the gst-canonical name; `whip-url` is accepted too.
-            "location" | "whip-url" => {
-                self.settings.whip_url = value.as_str().ok_or(PropError::Type)?.into();
-                Ok(())
-            }
-            "auth-token" => {
-                let token = value.as_str().ok_or(PropError::Type)?;
-                self.settings.bearer = if token.is_empty() {
-                    None
-                } else {
-                    Some(token.into())
-                };
-                Ok(())
-            }
-            "stun-server" => {
-                let s = value.as_str().ok_or(PropError::Type)?;
-                self.settings.stun_server = if s.is_empty() { None } else { Some(s.into()) };
-                Ok(())
-            }
-            "turn-server" => {
-                let s = value.as_str().ok_or(PropError::Type)?;
-                self.settings.turn_server = if s.is_empty() { None } else { Some(s.into()) };
-                Ok(())
-            }
-            "turn-user" => {
-                self.settings.turn_user = value.as_str().ok_or(PropError::Type)?.into();
-                Ok(())
-            }
-            "turn-pass" => {
-                self.settings.turn_pass = value.as_str().ok_or(PropError::Type)?.into();
-                Ok(())
-            }
-            _ => Err(PropError::Unknown),
+            "whip-url" => self.settings.endpoint.set_property("location", &value),
+            _ => self.settings.endpoint.set_property(name, &value),
         }
     }
 
@@ -635,19 +572,8 @@ impl AsyncElement for WebRtcSink {
             return Some(value);
         }
         match name {
-            "location" | "whip-url" => Some(PropValue::Str(self.settings.whip_url.clone())),
-            "auth-token" => Some(PropValue::Str(
-                self.settings.bearer.clone().unwrap_or_default(),
-            )),
-            "stun-server" => Some(PropValue::Str(
-                self.settings.stun_server.clone().unwrap_or_default(),
-            )),
-            "turn-server" => Some(PropValue::Str(
-                self.settings.turn_server.clone().unwrap_or_default(),
-            )),
-            "turn-user" => Some(PropValue::Str(self.settings.turn_user.clone())),
-            "turn-pass" => Some(PropValue::Str(self.settings.turn_pass.clone())),
-            _ => None,
+            "whip-url" => self.settings.endpoint.get_property("location"),
+            _ => self.settings.endpoint.get_property(name),
         }
     }
 
@@ -714,7 +640,7 @@ impl AsyncElement for WebRtcSink {
                 PipelinePacket::Eos => {
                     self.shared
                         .resource
-                        .delete_once(self.settings.bearer.as_deref())
+                        .delete_once(self.settings.endpoint.bearer.as_deref())
                         .await;
                 }
                 // Geometry refinement lives in the in-band SPS, not the m-line.
@@ -748,7 +674,7 @@ async fn run_session(
         etag,
     } = connection;
     let track = settings.track;
-    let bearer = settings.bearer.as_deref();
+    let bearer = settings.endpoint.bearer.as_deref();
     let resource = &shared.resource;
     let mut buf = alloc::vec![0u8; UDP_RECV_BYTES];
     // The negotiated payload type for this track's codec, discovered once the
@@ -960,11 +886,14 @@ mod tests {
             .with_bearer("tok")
             .with_queue_depth(8)
             .with_turn_server("turn:3478", "u", "p");
-        assert_eq!(sink.settings.bearer.as_deref(), Some("tok"));
+        assert_eq!(sink.settings.endpoint.bearer.as_deref(), Some("tok"));
         assert_eq!(sink.queue_depth, 8);
-        assert_eq!(sink.settings.turn_server.as_deref(), Some("turn:3478"));
-        assert_eq!(sink.settings.turn_user, "u");
-        assert_eq!(sink.settings.turn_pass, "p");
+        assert_eq!(
+            sink.settings.endpoint.ice.turn_server.as_deref(),
+            Some("turn:3478")
+        );
+        assert_eq!(sink.settings.endpoint.ice.turn_user, "u");
+        assert_eq!(sink.settings.endpoint.ice.turn_pass, "p");
         assert_eq!(sink.frames_sent(), 0);
     }
 
@@ -973,7 +902,7 @@ mod tests {
         let mut sink = WebRtcSink::new("http://h/whip");
         sink.set_property("location", PropValue::Str("http://srv:8889/s/whip".into()))
             .unwrap();
-        assert_eq!(sink.settings.whip_url, "http://srv:8889/s/whip");
+        assert_eq!(sink.settings.endpoint.url, "http://srv:8889/s/whip");
         assert_eq!(
             sink.get_property("location"),
             Some(PropValue::Str("http://srv:8889/s/whip".into()))
@@ -981,17 +910,17 @@ mod tests {
         // `whip-url` is an accepted alias for the same field.
         sink.set_property("whip-url", PropValue::Str("http://x/whip".into()))
             .unwrap();
-        assert_eq!(sink.settings.whip_url, "http://x/whip");
+        assert_eq!(sink.settings.endpoint.url, "http://x/whip");
         sink.set_property("auth-token", PropValue::Str("secret".into()))
             .unwrap();
-        assert_eq!(sink.settings.bearer.as_deref(), Some("secret"));
+        assert_eq!(sink.settings.endpoint.bearer.as_deref(), Some("secret"));
         sink.set_property(
             "stun-server",
             PropValue::Str("stun.l.google.com:19302".into()),
         )
         .unwrap();
         assert_eq!(
-            sink.settings.stun_server.as_deref(),
+            sink.settings.endpoint.ice.stun_server.as_deref(),
             Some("stun.l.google.com:19302")
         );
         sink.set_property("turn-server", PropValue::Str("relay:3478".into()))
@@ -1000,7 +929,10 @@ mod tests {
             .unwrap();
         sink.set_property("turn-pass", PropValue::Str("p".into()))
             .unwrap();
-        assert_eq!(sink.settings.turn_server.as_deref(), Some("relay:3478"));
+        assert_eq!(
+            sink.settings.endpoint.ice.turn_server.as_deref(),
+            Some("relay:3478")
+        );
         assert_eq!(
             sink.get_property("turn-user"),
             Some(PropValue::Str("u".into()))
@@ -1008,11 +940,11 @@ mod tests {
         // Empty turn-server clears the relay.
         sink.set_property("turn-server", PropValue::Str(String::new()))
             .unwrap();
-        assert_eq!(sink.settings.turn_server, None);
+        assert_eq!(sink.settings.endpoint.ice.turn_server, None);
         // Empty bearer clears it; unknown name and wrong type are distinct errors.
         sink.set_property("auth-token", PropValue::Str(String::new()))
             .unwrap();
-        assert_eq!(sink.settings.bearer, None);
+        assert_eq!(sink.settings.endpoint.bearer, None);
         assert_eq!(
             sink.set_property("nope", PropValue::Str("x".into())),
             Err(PropError::Unknown)
