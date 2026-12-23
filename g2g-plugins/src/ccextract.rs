@@ -19,7 +19,7 @@
 //! compressed-video link, in parallel with the decoder: tee the parser output,
 //! send one branch to the decoder and the other to `CcExtract`. It consumes the
 //! access units (it is a branch leaf, not a pass-through), runs
-//! [`extract_cc_data`](crate::cea::extract_cc_data) on each, and drives the
+//! [`extract_cc_data`] on each, and drives the
 //! CEA-608 or CEA-708 state machine selected at construction
 //! ([`CcSource`]; default CEA-608 CC1).
 
