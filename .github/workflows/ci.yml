@@ -28,6 +28,10 @@ jobs:
     runs-on: ${{ matrix.os }}
     # a hung test otherwise burns the 360-minute default
     timeout-minutes: 45
+    # one test binary per test file, line tables and symbol tables fill the disk
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_DEV_STRIP: symbols
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
