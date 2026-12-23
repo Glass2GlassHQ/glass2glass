@@ -6,6 +6,15 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M3196: `fallbacksrc`, `playbin`, `uriplaylistbin` and `uritranscodebin` play an HLS media playlist or an MPD that has one stream.
+- M3194: `flvmux` and `mpegpsmux` count each input from its segment start.
+- M3193: H.264, H.265 and H.266 frames from RTP get decode times, so B-frames keep their times in `mp4mux`.
+- M3190: RTP depayloaders keep the input's timeline, skip repeated and late packets and send an unmarked last frame.
+- M3187: `d3d12h265dec` keeps pictures in order when a stream jumps back to a CRA picture.
+- M3186: `mpeghdec` decodes streams without timestamps.
+- M3185: `gopbuffer` does not count a jump ahead under a new segment as held time.
+- M3184: `openh264dec`, `mediacodecdec` and the D3D12 and V4L2 decoders keep timestamps apart when a stream jumps back.
+- M3181: `mp4src` reads its file with the `Mp4DemuxN` parser, and fails when no fragment has its track.
 - M3203: `textoverlay`, `timeoverlay` and `clockoverlay` refuse colors over 32 bits.
 - M3199: `avidemux` with two pads plays a restarted file.
 - M3198: `alphacombine` keeps its alpha when a segment lowers its start.
