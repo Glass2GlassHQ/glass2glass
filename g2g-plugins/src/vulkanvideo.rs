@@ -11129,9 +11129,6 @@ impl DpbDecoderKind {
         }
     }
 
-    /// DPB image count, a safe upper bound on the display-order reorder depth
-    /// (the number of frames the reorder buffer may need to hold before the
-    /// earliest-display picture of a group is known).
     fn awaits_second_field(&self) -> bool {
         match self {
             Self::H264(decoder) => decoder.dpb.awaits_second_field(),
@@ -11139,6 +11136,9 @@ impl DpbDecoderKind {
         }
     }
 
+    /// DPB image count, a safe upper bound on the display-order reorder depth
+    /// (the number of frames the reorder buffer may need to hold before the
+    /// earliest-display picture of a group is known).
     fn dpb_slots(&self) -> usize {
         match self {
             DpbDecoderKind::H264(d) => d.dpb_slots(),
