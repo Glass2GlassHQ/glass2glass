@@ -97,7 +97,7 @@ use crate::runtime::instrument::{
 use crate::runtime::join::{dynamic_join_open, join_all, join_until_error, select2, Either};
 use crate::runtime::mutate::{
     lent_sink_arm, lent_source_arm, mutation_channel, spliced_arm, GraphMutator, Growth, Handback,
-    LiveEdge, LiveNode, LiveTopology, MutationRequest, MutationService, MutationSpawn, PadAdd,
+    LiveEdge, LiveNode, LiveTopology, MutationRequest, MutationService, PadAdd, StartArm,
 };
 use crate::runtime::packet_log::log_received;
 use crate::runtime::property_mailbox::{drain_properties, PropertyAccess, PropertyMailbox};
@@ -874,7 +874,7 @@ pub(crate) fn dead_directives() -> Receiver<ArmDirective> {
 /// settled output pool downstream instead. The walk is reactive and
 /// non-blocking (`try_send`), so it never wedges the data plane.
 #[derive(Debug)]
-struct GraphCoordinator {
+pub(crate) struct GraphCoordinator {
     rx: Receiver<Recascade>,
     arm_ctrl: Vec<Option<Sender<ArmDirective>>>,
     reporter_input_edges: Vec<Option<usize>>,
@@ -1951,9 +1951,7 @@ fn producer_memory(vg: &ValidatedGraph<GraphNodeRef<'_>>, node: NodeId) -> Memor
 /// Phases 1-3.5 of the graph runner: name instances + mint probes, probe source
 /// caps, solve + configure the whole DAG, run the allocation cascade, and elect
 /// the clock. Mutates `vg` (configure / clock-sync / instance names) and returns
-/// the per-node probes plus the folded [`Prepared`] stats. Shared verbatim by
-/// [`run_graph_inner`] (cooperative) and [`run_graph_threaded`] (thread-per-arm)
-/// so both negotiate identically and differ only in how they run the arms.
+/// the per-node probes plus the folded [`Prepared`] stats.
 async fn prepare_graph<'a>(
     vg: &mut ValidatedGraph<GraphNodeRef<'a>>,
     topo: &[NodeId],
@@ -2605,7 +2603,7 @@ fn enforce_copy_policy(
 /// One graph node's arm with its element and every link and handle it runs on,
 /// ready to drive. The cooperative and thread-per-arm runners build the same
 /// plans and differ only in where each arm's future is built and polled.
-enum ArmPlan<'a> {
+pub(crate) enum ArmPlan<'a> {
     Source {
         source: Box<dyn DynSourceLoop + 'a>,
         io: SourceArmIo,
@@ -2650,6 +2648,7 @@ enum ArmPlan<'a> {
         session: Box<dyn DynMultiDuplexSession + 'a>,
         io: DuplexArmIo,
     },
+    Coordinator(GraphCoordinator),
 }
 
 impl<'a> ArmPlan<'a> {
@@ -2715,6 +2714,9 @@ impl<'a> ArmPlan<'a> {
             } => Box::pin(fanout_src_arm(source, ports, bus, probe)),
             ArmPlan::Muxer { muxer, parts } => drive_muxer(muxer, parts),
             ArmPlan::Duplex { session, io } => Box::pin(duplex_arm(session, io)),
+            ArmPlan::Coordinator(coordinator) => {
+                Box::pin(async move { Ok(coordinator.run().await) })
+            }
         };
         #[cfg(feature = "std")]
         if let Some(probe) = probe {
@@ -2730,7 +2732,7 @@ impl<'a> ArmPlan<'a> {
             ArmPlan::Transform { io, .. } => &io.probe,
             ArmPlan::Sink { io, .. } => &io.probe,
             ArmPlan::Demux { io, .. } => &io.probe,
-            ArmPlan::Tee { .. } => &None,
+            ArmPlan::Tee { .. } | ArmPlan::Coordinator(_) => &None,
             ArmPlan::FaninSink { io, .. } => &io.probe,
             ArmPlan::FanoutSrc { probe, .. } => probe,
             ArmPlan::Muxer { parts, .. } => &parts.probe,
@@ -3101,11 +3103,14 @@ fn run_visit_recorder(
     }
 }
 
+/// Negotiate the graph, start each arm with `start_arm`, and drive the run to
+/// its end. The two runners differ only in `start_arm`: the arm's future on the
+/// caller's executor, or a handle to it on a worker thread of its own.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn run_graph_inner<'a: 'c, 'c, Clk: PipelineClock>(
+async fn negotiate_and_run<'a: 'c, 'c>(
     graph: Graph<GraphNodeRef<'a>>,
-    clock: &'c Clk,
-    link_capacity: impl Into<LinkCapacity>,
+    clock: &dyn PipelineClock,
+    link_capacity: LinkCapacity,
     bus: Option<&BusHandle>,
     state: Option<StateController>,
     progress: Option<&PipelineProgress>,
@@ -3113,16 +3118,13 @@ pub(crate) async fn run_graph_inner<'a: 'c, 'c, Clk: PipelineClock>(
     observer: Option<&Observer>,
     recorder: Option<&crate::runtime::FlightRecorder>,
     visit_recorder: Option<alloc::sync::Arc<dyn VisitRecorder>>,
-    ticker: Option<&'c dyn DynAsyncClock>,
+    ticker: Option<&dyn DynAsyncClock>,
     mutation: Option<Receiver<MutationRequest<'a>>>,
     seek: Option<&SeekController>,
+    start_arm: &StartArm<'a, 'c, '_>,
 ) -> Result<RunStats, G2gError> {
     let visit_recorder = run_visit_recorder(visit_recorder, observer)?;
-    // A pipeline clock that can sleep on a deadline is the fan-in tick timer
-    // (M880), so every entry point ticks without one of its own. An explicit
-    // `ticker` still wins.
-    let ticker = ticker.or_else(|| clock.as_ticker());
-    let link_capacity: usize = link_capacity.into().get();
+    let link_capacity = link_capacity.get();
     let seek_after_end = match seek {
         Some(controller) => SeekAfterEnd::plan(&graph, controller)?,
         None => None,
@@ -3257,7 +3259,7 @@ pub(crate) async fn run_graph_inner<'a: 'c, 'c, Clk: PipelineClock>(
     } in planned
     {
         arms.push(shut_down_when_done(
-            plan.drive(|mux, parts| mux.drive_muxer_arm(MuxerArmIo { parts, ticker })),
+            start_arm(plan),
             seek_controller_ended_with,
         ));
         arm_kinds.push(kind);
@@ -3269,7 +3271,7 @@ pub(crate) async fn run_graph_inner<'a: 'c, 'c, Clk: PipelineClock>(
     // count of re-cascade events it observed.
     drop(coord_handle);
     let coord_arm_index = arms.len();
-    arms.push(Box::pin(async move { Ok(coordinator.run().await) }));
+    arms.push(start_arm(ArmPlan::Coordinator(coordinator)));
 
     // M1115: a spliced element's arm joins the set while the run is going, so a
     // mutable run joins its arms growably.
@@ -3286,11 +3288,7 @@ pub(crate) async fn run_graph_inner<'a: 'c, 'c, Clk: PipelineClock>(
                 rx,
                 topology,
                 tx,
-                MutationSpawn {
-                    transform: Box::new(|elem, io, done| Box::pin(spliced_arm(elem, io, done))),
-                    sink: Box::new(|elem, io, done| Box::pin(lent_sink_arm(elem, io, done))),
-                    source: Box::new(|src, io, done| Box::pin(lent_source_arm(src, io, done))),
-                },
+                start_arm,
                 bus.cloned(),
                 progress.cloned(),
                 dropped.clone(),
@@ -3351,6 +3349,45 @@ pub(crate) async fn run_graph_inner<'a: 'c, 'c, Clk: PipelineClock>(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_graph_inner<'a: 'c, 'c, Clk: PipelineClock>(
+    graph: Graph<GraphNodeRef<'a>>,
+    clock: &'c Clk,
+    link_capacity: impl Into<LinkCapacity>,
+    bus: Option<&BusHandle>,
+    state: Option<StateController>,
+    progress: Option<&PipelineProgress>,
+    copy_policy: Option<crate::copyplan::CopyPolicy>,
+    observer: Option<&Observer>,
+    recorder: Option<&crate::runtime::FlightRecorder>,
+    visit_recorder: Option<alloc::sync::Arc<dyn VisitRecorder>>,
+    ticker: Option<&'c dyn DynAsyncClock>,
+    mutation: Option<Receiver<MutationRequest<'a>>>,
+    seek: Option<&SeekController>,
+) -> Result<RunStats, G2gError> {
+    // A pipeline clock that can sleep on a deadline is the fan-in tick timer
+    // (M880), so every entry point ticks without one of its own. An explicit
+    // `ticker` still wins.
+    let ticker = ticker.or_else(|| clock.as_ticker());
+    negotiate_and_run(
+        graph,
+        clock,
+        link_capacity.into(),
+        bus,
+        state,
+        progress,
+        copy_policy,
+        observer,
+        recorder,
+        visit_recorder,
+        ticker,
+        mutation,
+        seek,
+        &|plan| plan.drive(|mux, parts| mux.drive_muxer_arm(MuxerArmIo { parts, ticker })),
+    )
+    .await
+}
+
 /// Depth of the mutator's request and new-arm channels: how many structural
 /// operations can be in flight at once before a caller waits its turn.
 pub(crate) const MUTATION_QUEUE_DEPTH: usize = 4;
@@ -3381,10 +3418,7 @@ async fn never_or<F: core::future::Future<Output = core::convert::Infallible>>(
     }
 }
 
-/// Fold each arm's per-node frame count into the final [`RunStats`], shared by
-/// the cooperative ([`run_graph_inner`]) and thread-per-arm
-/// ([`run_graph_threaded`]) drivers, which differ only in how the arms are run
-/// (one executor vs one OS thread each), not in how their results aggregate.
+/// Fold each arm's per-node frame count into the final [`RunStats`].
 /// `results` is in arm order (source / transform / sink / muxer arms, then the
 /// coordinator last at `coord_arm_index`); `arm_kinds` labels every arm except
 /// the coordinator.
@@ -3539,14 +3573,12 @@ fn with_stream_status(
     })
 }
 
-/// Thread-per-arm sibling of [`run_graph_inner`]: negotiates the graph
-/// identically (shared [`prepare_graph`] / [`build_channels`] / [`fold_run_stats`]),
-/// then hands each arm to `spawner` to run on its own OS thread rather than
-/// cooperatively multiplexing them on the caller's executor. The graph must own
-/// its elements (`Graph<GraphNode>`, i.e. `'static`) so each arm can move its
-/// element onto a worker thread. All `vg`-borrowing / reference-typed inputs are
-/// resolved to owned values *before* each arm's builder closure, since the
-/// closure runs on another thread and may not borrow `vg`, `bus`, or `progress`.
+/// Thread-per-arm sibling of [`run_graph_inner`]: hands each arm to `spawner` to
+/// run on its own OS thread rather than cooperatively multiplexing them on the
+/// caller's executor. The graph must own its elements (`Graph<GraphNode>`, i.e.
+/// `'static`) so each arm can move its element onto a worker thread. An
+/// [`ArmPlan`] is owned data, since the builder closure runs on another thread
+/// and may not borrow the graph, `bus`, or `progress`.
 /// `ticker` follows that rule too: the fan-in arm's deadline clock is a shared
 /// [`Arc`](alloc::sync::Arc), not a borrow, so each muxer builder can carry it
 /// onto its thread.
@@ -3568,138 +3600,12 @@ pub(crate) async fn run_graph_threaded_inner<S: GraphSpawner>(
     mutation: Option<Receiver<MutationRequest<'static>>>,
     seek: Option<&SeekController>,
 ) -> Result<RunStats, G2gError> {
-    let visit_recorder = run_visit_recorder(visit_recorder, observer)?;
     // Same rule as the cooperative runner (M880), through the shared handle the
     // arm threads can own: a pipeline clock that can sleep on a deadline is the
     // fan-in tick timer, so every threaded entry point ticks without one of its
     // own. An explicit `ticker` still wins.
     let ticker = ticker.or_else(|| clock.shared_ticker());
-    let link_capacity: usize = link_capacity.into().get();
-    let seek_after_end = match seek {
-        Some(controller) => SeekAfterEnd::plan(&graph, controller)?,
-        None => None,
-    };
-    let mut vg = finish_graph(graph)?;
-    let n = vg.node_count();
-    if n < 2 {
-        return Err(G2gError::CapsMismatch);
-    }
-    let topo = vg.topo().to_vec();
-    // M882: same pre-negotiation check as the cooperative runner; a resolved
-    // controller is owned data, so it rides each arm's builder closure onto its
-    // worker thread like the element itself.
-    let mut controllers = resolve_controllers(&mut vg, &topo)?;
-
-    let (
-        probes,
-        Prepared {
-            solution,
-            feasibility,
-            latency,
-            latency_fold,
-            allocation,
-            startup_edge_proposals,
-            clock_priority,
-            base_time_ns,
-            clock_candidates,
-            elected_clock,
-            names,
-            sink_clock_sync,
-        },
-    ) = prepare_graph(
-        &mut vg,
-        &topo,
-        &state,
-        bus,
-        clock,
-        ProbeTaps {
-            observer,
-            visit_recorder: visit_recorder.as_ref(),
-        },
-        bus.is_some() && ticker.is_some(),
-    )
-    .await?;
-
-    if let Some(policy) = copy_policy {
-        enforce_copy_policy(&vg, &solution, policy)?;
-    }
-
-    let GraphChannels {
-        mut txs,
-        mut rxs,
-        dropped,
-        mut arm_ctrl_rx,
-        coord_handle,
-        coordinator,
-        endpoints,
-    } = build_channels(
-        &vg,
-        &topo,
-        startup_edge_proposals.clone(),
-        link_capacity,
-        observer.is_some() || visit_recorder.is_some(),
-        mutation.is_some(),
-    );
-
-    // M1115: the mutation gates, seeded with the negotiated shape (see the
-    // cooperative path).
-    for (eid, endpoint) in endpoints.iter().enumerate() {
-        if let Some(endpoint) = endpoint {
-            endpoint.set_caps(&solution[eid]);
-        }
-    }
-    let mut live = mutation
-        .is_some()
-        .then(|| live_topology(&vg, &names, &endpoints, &feasibility, link_capacity));
-
-    // Dev-tooling edge tap: same as the cooperative path.
-    if let Some(obs) = observer {
-        register_edge_taps(obs, &txs, &solution, link_capacity);
-    }
-    // Flight recorder: installed here, before the arms move onto their threads,
-    // so each ring is shared with the worker that fills it (see the cooperative
-    // path for the mechanism).
-    if let Some(rec) = recorder {
-        install_flight_recorder(rec, &vg, &txs, &solution, &names);
-    }
-
-    let run_end = RunEndRequest::default();
-    let planned = plan_arms(
-        &mut vg,
-        &topo,
-        ArmInputs {
-            txs: &mut txs,
-            rxs: &mut rxs,
-            arm_ctrl_rx: &mut arm_ctrl_rx,
-            coord_handle: &coord_handle,
-            solution: &solution,
-            feasibility: &feasibility,
-            startup_edge_proposals: &startup_edge_proposals,
-            probes: &probes,
-            visit_recorder: visit_recorder.as_ref(),
-            names: &names,
-            controllers: &mut controllers,
-            live: &mut live,
-            latency_fold: &latency_fold,
-            bus,
-            state: &state,
-            progress,
-            seek_after_end: seek_after_end.as_ref(),
-            run_end: &run_end,
-        },
-    )?;
-    // One `spawn_arm` handle per arm (mirrors the cooperative `arms` vec). Each
-    // handle resolves on this thread once its worker thread finishes.
-    let mut handles: Vec<BoxFuture<'static, Result<u64, G2gError>>> = Vec::with_capacity(n + 1);
-    let mut arm_kinds: Vec<NodeKind> = Vec::with_capacity(n);
-    let mut arm_names: Vec<alloc::string::String> = Vec::with_capacity(n + 1);
-    for PlannedArm {
-        kind,
-        name,
-        plan,
-        seek_controller_ended_with,
-    } in planned
-    {
+    let start_arm = |plan: ArmPlan<'static>| {
         let mux_ticker = ticker.clone();
         let build: alloc::boxed::Box<dyn FnOnce() -> LocalArmFuture + Send> =
             alloc::boxed::Box::new(move || -> LocalArmFuture {
@@ -3710,128 +3616,25 @@ pub(crate) async fn run_graph_threaded_inner<S: GraphSpawner>(
                     })
                 })
             });
-        handles.push(shut_down_when_done(
-            spawner.spawn_arm(with_stream_status(bus.cloned(), build)),
-            seek_controller_ended_with,
-        ));
-        arm_kinds.push(kind);
-        arm_names.push(name);
-    }
-
-    // Drop the template handle so the coordinator ends once every arm's clone
-    // drops; append the coordinator as the final arm on its own thread.
-    drop(coord_handle);
-    let coord_arm_index = handles.len();
-    handles.push(spawner.spawn_arm(with_stream_status(
-        bus.cloned(),
-        alloc::boxed::Box::new(move || -> LocalArmFuture {
-            Box::pin(async move { Ok(coordinator.run().await) })
-        }),
-    )));
-
-    // M1115: a spliced arm goes onto its own worker thread like every other one;
-    // only its handle joins the set here.
-    let (new_arm_tx, new_arm_rx) = match live.is_some() {
-        true => {
-            let (tx, rx) = bounded(MUTATION_QUEUE_DEPTH);
-            (Some(tx), Some(rx))
-        }
-        false => (None, None),
+        spawner.spawn_arm(with_stream_status(bus.cloned(), build))
     };
-    let service = match (mutation, live, new_arm_tx) {
-        (Some(rx), Some(topology), Some(tx)) => {
-            let bus_transform = bus.cloned();
-            let bus_sink = bus.cloned();
-            let bus_source = bus.cloned();
-            Some(
-                MutationService::new(
-                    rx,
-                    topology,
-                    tx,
-                    MutationSpawn {
-                        transform: alloc::boxed::Box::new(move |elem, io, done| {
-                            let build: alloc::boxed::Box<dyn FnOnce() -> LocalArmFuture + Send> =
-                                alloc::boxed::Box::new(move || {
-                                    Box::pin(spliced_arm(elem, io, done))
-                                });
-                            spawner.spawn_arm(with_stream_status(bus_transform.clone(), build))
-                        }),
-                        sink: alloc::boxed::Box::new(move |elem, io, done| {
-                            let build: alloc::boxed::Box<dyn FnOnce() -> LocalArmFuture + Send> =
-                                alloc::boxed::Box::new(move || {
-                                    Box::pin(lent_sink_arm(elem, io, done))
-                                });
-                            spawner.spawn_arm(with_stream_status(bus_sink.clone(), build))
-                        }),
-                        source: alloc::boxed::Box::new(move |src, io, done| {
-                            let build: alloc::boxed::Box<dyn FnOnce() -> LocalArmFuture + Send> =
-                                alloc::boxed::Box::new(move || {
-                                    Box::pin(lent_source_arm(src, io, done))
-                                });
-                            spawner.spawn_arm(with_stream_status(bus_source.clone(), build))
-                        }),
-                    },
-                    bus.cloned(),
-                    progress.cloned(),
-                    dropped.clone(),
-                    latency.live,
-                    sink_clock_sync.clone(),
-                    link_capacity,
-                    ticker.as_deref().map(|t| t as &dyn DynAsyncClock),
-                    visit_recorder.clone(),
-                    run_end.clone(),
-                    seek_after_end.is_some(),
-                )
-                .run(),
-            )
-        }
-        _ => None,
-    };
-
-    // M1004: same clock-health watch as the cooperative runner, driven on the
-    // caller's executor rather than a worker thread (it only sleeps and reads).
-    let monitor = match (elected_clock, bus, &ticker) {
-        (Some(handle), Some(b), Some(t)) => Some(clock_health_monitor(
-            clock_candidates,
-            handle,
-            b.clone(),
-            &**t,
-        )),
-        _ => None,
-    };
-    let run_end = seek_after_end
-        .as_ref()
-        .map(SeekAfterEnd::end_when_nothing_more_is_sought);
-    let results = match select2(
-        join_arms(handles, new_arm_rx),
-        select2(
-            never_or(monitor),
-            select2(never_or(service), never_or(run_end)),
-        ),
+    negotiate_and_run(
+        graph,
+        clock,
+        link_capacity.into(),
+        bus,
+        state,
+        progress,
+        copy_policy,
+        observer,
+        recorder,
+        visit_recorder,
+        ticker.as_deref().map(|t| t as &dyn DynAsyncClock),
+        mutation,
+        seek,
+        &start_arm,
     )
     .await
-    {
-        Either::Left(results) => results,
-        Either::Right(
-            Either::Left(never) | Either::Right(Either::Left(never) | Either::Right(never)),
-        ) => match never {},
-    };
-    fold_run_stats(
-        results,
-        &arm_kinds,
-        &arm_names,
-        coord_arm_index,
-        &dropped,
-        &probes,
-        latency_fold.aggregate(),
-        allocation,
-        clock_priority,
-        base_time_ns,
-        bus,
-        state
-            .as_ref()
-            .is_some_and(|state| state.state() == PipelineState::Null),
-    )
 }
 
 /// Run a DAG with one OS thread per arm via `spawner` (opt-in multicore; the
@@ -6602,7 +6405,7 @@ impl DuplexInbound for DuplexPads {
     }
 }
 
-struct DuplexArmIo {
+pub(crate) struct DuplexArmIo {
     inbound: DuplexPads,
     ports: MultiSenderSink,
     probe: Probe,
