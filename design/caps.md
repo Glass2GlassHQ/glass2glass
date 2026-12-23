@@ -785,7 +785,10 @@ waits for the frames that came before it on its input, so each frame is placed a
 under its own segment, and a `Flush` drops the frames its input has queued. A `Segment` that only
 lowers the start corrects the one before it. `CapsChanged`, `Gap`, `Tags`, `SpliceInfo` and
 `Eos` wait the same way (`m3061_packets_behind_queued_frames`), and a `Gap` is shifted as the
-frames are. An element wanting time-aligned
+frames are. A frame of another pad with a duration that is over before the followed pad's
+segment begins is left out, and one that is partly over is shortened: a cue behind the last
+picture of a loop. After a `Flush` no frame leaves until the other pads have flushed too, or
+one pad has sent more than 32 frames since (`JointRestart`). An element wanting time-aligned
 input, a multi-camera grid or PTS-synchronized compositor, gets it without
 hand-rolling its own aggregator. Per-input `Eos` (flush + the merged-EOS
 aggregation) and `CapsChanged` (MX-1 / MX-2 re-solve) are otherwise handled as in
@@ -825,7 +828,7 @@ that has sent nothing counts as standing where the output starts. In `audiomixer
 
 **A seek flushes the inputs one after another.** `audiomixer`, `interleave`,
 `audiointerleave`, `smpte` and `streammux` pass every packet through `JointFlush`
-(`jointflush.rs`). From the first `Flush` on it holds all packets and pauses the inputs that
+(`jointflush.rs`), which counts with `JointRestart` as the PTS-ordered arm does. From the first `Flush` on it holds all packets and pauses the inputs that
 have flushed. Once the other open inputs have flushed too, what they sent before their
 `Flush` is dropped, one `Flush` goes out, and the rest follows. An input that sends more than
 32 frames without a `Flush` has none coming: another source restarted alone. Then nothing
@@ -838,6 +841,11 @@ others. Input 0's `Flush` goes out at once. Its frames then wait for the first n
 each overlay that has not flushed yet, at most 8 frames as at the start. An overlay that
 flushed before input 0 keeps its canvases until input 0 has flushed, so the first ones are
 shown. An overlay that ended keeps its last canvas (`m3212_fan_in_flushes`).
+
+`cea608mux` treats a new segment the same way: it finishes the pass that is ending with what
+the other field still sends, and only then starts its output timeline over. `ccinsert` sends
+the pictures it still holds at a new video segment, moves its cues to the new timeline, and
+erases a caption that is over there instead of sending the rest of it.
 
 An overlay picture is due when its running time is, by the rule `muxer_arm_pts` uses
 (`OpenedSegment::shift_onto`). So pictures of the next pass of a loop wait until input 0 has

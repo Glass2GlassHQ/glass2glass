@@ -121,11 +121,15 @@ const KNOWN: &[Known<Scenario>] = &[
     known(
         "ccinsert",
         Scenario::FlushingSeek,
+        Only(&["h264+text led by the second"]),
+        Deliberate(ErasesOldCaption),
+    ),
+    known(
+        "ccinsert",
+        Scenario::SegmentBack,
         Every,
         Deliberate(ErasesOldCaption),
     ),
-    known("ccinsert", Scenario::SegmentBack, Every, NewBug),
-    known("cea608mux", Scenario::SegmentBack, Every, NewBug),
     known("cea608mux", Scenario::Gap, Every, Deliberate(OwnTimeline)),
     known(
         "compositor",
@@ -257,13 +261,6 @@ const KNOWN: &[Known<Scenario>] = &[
     ),
     known("smpte", Scenario::Gap, Every, Deliberate(OwnTimeline)),
     known("streammux", Scenario::Gap, Every, Deliberate(OwnTimeline)),
-    known(
-        "subpictureoverlay",
-        Scenario::FlushingSeek,
-        Only(&["rgba+rgba led by the first"]),
-        NewBug,
-    ),
-    known("textoverlay", Scenario::SegmentBack, Every, NewBug),
     known(
         "videocompare",
         Scenario::Gap,

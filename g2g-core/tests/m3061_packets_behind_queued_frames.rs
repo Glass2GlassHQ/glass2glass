@@ -18,7 +18,7 @@ use g2g_core::fanout::MultiInputElement;
 use g2g_core::runtime::{block_on, run_muxer_sink, DynSourceLoop, SourceLoop};
 use g2g_core::{
     Caps, ConfigureOutcome, Dim, Frame, FrameTiming, G2gError, OutputSink, PipelineClock,
-    PipelinePacket, Rate, RawVideoFormat, Segment, TagList, TagScope,
+    PipelinePacket, Rate, RawVideoFormat, Segment, TagList, TagScope, MOST_FRAMES_BEFORE_A_RESTART,
 };
 
 const VIDEO: usize = 0;
@@ -364,4 +364,64 @@ fn a_flush_keeps_the_caps_and_tags_among_the_frames_it_drops() {
     ]
     .concat();
     assert_eq!(merged(video, text), expected);
+}
+
+#[test]
+fn what_an_input_sent_before_its_flush_does_not_pass_the_other_ones_new_frames() {
+    let video = Burst::new(vec![frame(900), PipelinePacket::Flush, frame(0), frame(1)]);
+    let text = Burst::after(vec![frame(950), PipelinePacket::Flush, frame(0)], &video);
+    let expected = [
+        vec![(VIDEO, Seen::Flush), (TEXT, Seen::Flush)],
+        frames(TEXT, [0]),
+        vec![(TEXT, Seen::Eos)],
+        frames(VIDEO, [0, 1]),
+        vec![(VIDEO, Seen::Eos)],
+    ]
+    .concat();
+    assert_eq!(merged(video, text), expected);
+}
+
+// a video source that restarts next to a quiet text input
+#[test]
+fn an_input_that_flushes_alone_plays_on() {
+    let quiet = gap(10_000);
+    let new_frames = MOST_FRAMES_BEFORE_A_RESTART as u64 + 1;
+    let mut video_packets = vec![frame(0), PipelinePacket::Flush];
+    video_packets.extend((0..new_frames).map(frame));
+    let video = Burst::new(video_packets);
+    let text = Burst {
+        ends_after: Some(video.sent.clone()),
+        ..Burst::new(vec![quiet])
+    };
+    let seen = merged(video, text);
+    let last_frame = (VIDEO, Seen::Frame(new_frames - 1));
+    let position = |wanted: &(usize, Seen)| seen.iter().position(|seen| seen == wanted);
+    assert!(position(&last_frame).unwrap() < position(&(TEXT, Seen::Eos)).unwrap());
+}
+
+#[test]
+fn a_frame_that_is_over_before_the_video_loops_is_left_out() {
+    const LOOP_NS: u64 = 100;
+    let looped = PipelinePacket::Segment(Segment {
+        base: LOOP_NS,
+        ..Segment::new()
+    });
+    let lasting = |pts_ns, duration_ns| {
+        let timing = FrameTiming {
+            pts_ns,
+            duration_ns,
+            ..FrameTiming::default()
+        };
+        PipelinePacket::DataFrame(Frame::from_system_bytes(vec![0; 16], timing, 0))
+    };
+    let opening = || PipelinePacket::Segment(Segment::new());
+    let video = Burst::new(vec![opening(), frame(0), looped, frame(1), frame(30)]);
+    // the second one is on screen until 20 after the loop
+    let text = Burst::after(vec![opening(), lasting(50, 10), lasting(60, 60)], &video);
+    let seen = merged(video, text);
+    let texts: Vec<_> = seen
+        .iter()
+        .filter(|(input, seen)| *input == TEXT && matches!(seen, Seen::Frame(_)))
+        .collect();
+    assert_eq!(texts, [&(TEXT, Seen::Frame(0))]);
 }

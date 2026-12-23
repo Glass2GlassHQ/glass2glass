@@ -59,7 +59,6 @@ use g2g_core::{
     PropError, PropKind, PropValue, PropertySpec, Rate, RawVideoFormat, Segment, TextFormat,
 };
 
-use crate::access_unit::lowers_start;
 use crate::bitmapfont::{glyph, GLYPH_ADVANCE, GLYPH_HEIGHT};
 use crate::paint::{color_property, color_value, Canvas};
 // Only the coverage-blitting paths blend directly now; the bitmap path goes
@@ -67,8 +66,8 @@ use crate::paint::{color_property, color_value, Canvas};
 #[cfg(any(feature = "truetype-overlay", feature = "text-shaping"))]
 use crate::paint::blend_px;
 use crate::subparse::{
-    cue_of_frame, parse_srt, parse_ssa, parse_ttml, parse_webvtt, Cue, CueSettings, TextAlign,
-    LINE_PADDING_WHOLE_FRAME, OPEN_END,
+    cue_of_frame, parse_srt, parse_ssa, parse_ttml, parse_webvtt, shifted_cue_time, Cue,
+    CueSettings, CueTimeline, TextAlign, LINE_PADDING_WHOLE_FRAME, OPEN_END,
 };
 #[cfg(feature = "truetype-overlay")]
 use crate::subparse::{RubyRun, TextShadow, TextStroke, WritingMode};
@@ -2378,7 +2377,7 @@ pub struct TextOverlayN {
     /// The negotiated video caps, captured at `configure(VIDEO)`; the merged
     /// output (it `output_follows_input` the video pad).
     video_caps: Option<Caps>,
-    video_segment: Option<Segment>,
+    timeline: CueTimeline,
     live: bool,
 }
 
@@ -2394,27 +2393,19 @@ impl TextOverlayN {
         Self {
             inner: TextOverlay::new(),
             video_caps: None,
-            video_segment: None,
+            timeline: CueTimeline::default(),
             live: false,
         }
     }
 
     // a cue on screen when the video's timestamps jump keeps its running time
     fn follow_segment(&mut self, segment: Segment) {
-        let last = self.video_segment.replace(segment);
-        let Some(last) = last.filter(|last| !lowers_start(last, &segment)) else {
+        let Some(shift_ns) = self.timeline.follow_segment(segment) else {
             return;
         };
-        let timestamp_at_zero =
-            |segment: &Segment| i128::from(segment.start) - i128::from(segment.base);
-        let shift_ns = timestamp_at_zero(&segment) - timestamp_at_zero(&last);
-        let shifted =
-            |ns: u64| u64::try_from((i128::from(ns) + shift_ns).max(0)).unwrap_or(OPEN_END);
         for cue in &mut self.inner.cues {
-            cue.start_ns = shifted(cue.start_ns);
-            if cue.end_ns != OPEN_END {
-                cue.end_ns = shifted(cue.end_ns);
-            }
+            cue.start_ns = shifted_cue_time(cue.start_ns, shift_ns);
+            cue.end_ns = shifted_cue_time(cue.end_ns, shift_ns);
         }
     }
 
@@ -2560,7 +2551,7 @@ impl MultiInputElement for TextOverlayN {
                 Self::VIDEO => {
                     match &packet {
                         PipelinePacket::Segment(segment) => self.follow_segment(*segment),
-                        PipelinePacket::Flush => self.video_segment = None,
+                        PipelinePacket::Flush => self.timeline.flush(),
                         _ => {}
                     }
                     let drawn_ns = match &packet {

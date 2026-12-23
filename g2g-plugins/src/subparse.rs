@@ -39,9 +39,10 @@ use g2g_core::tensor::round_to_i32;
 use g2g_core::time::ticks_to_ns;
 use g2g_core::{
     AsyncElement, Caps, CapsConstraint, CapsSet, ConfigureOutcome, ElementMetadata, FrameTiming,
-    G2gError, OutputSink, PadTemplate, PadTemplates, PipelinePacket, TextFormat,
+    G2gError, OutputSink, PadTemplate, PadTemplates, PipelinePacket, Segment, TextFormat,
 };
 
+use crate::access_unit::lowers_start;
 pub use crate::ttml::parse_ttml;
 use crate::ttml::parse_ttml_documents;
 
@@ -418,6 +419,33 @@ impl g2g_core::FrameMeta for TextCueMeta {
 
 // text without a duration stays until the next text, as in GStreamer's `textoverlay`
 pub(crate) const OPEN_END: u64 = u64::MAX;
+
+pub(crate) fn shifted_cue_time(ns: u64, shift_ns: i128) -> u64 {
+    if ns == OPEN_END {
+        return ns;
+    }
+    u64::try_from((i128::from(ns) + shift_ns).max(0)).unwrap_or(OPEN_END)
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct CueTimeline {
+    segment: Option<Segment>,
+}
+
+impl CueTimeline {
+    pub(crate) fn flush(&mut self) {
+        self.segment = None;
+    }
+
+    // what to add to the times of a cue so that it keeps its running time, `None` when the segment only lowers its start
+    pub(crate) fn follow_segment(&mut self, segment: Segment) -> Option<i128> {
+        let last = self.segment.replace(segment)?;
+        let timestamp_at_zero =
+            |segment: &Segment| i128::from(segment.start) - i128::from(segment.base);
+        (!lowers_start(&last, &segment))
+            .then(|| timestamp_at_zero(&segment) - timestamp_at_zero(&last))
+    }
+}
 
 // `None` for a frame outside system memory
 pub(crate) fn cue_of_frame(frame: &Frame) -> Option<Cue> {

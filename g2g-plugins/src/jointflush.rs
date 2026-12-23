@@ -3,13 +3,8 @@
 // SPDX-License-Identifier: MPL-2.0
 
 use alloc::collections::VecDeque;
-use alloc::vec;
-use alloc::vec::Vec;
 
-use g2g_core::PipelinePacket;
-
-// links hold up to 8 packets each, and a branch has several of them ahead of its Flush
-const MOST_FRAMES_BEFORE_A_FLUSH: usize = 32;
+use g2g_core::{JointRestart, PipelinePacket, MOST_FRAMES_BEFORE_A_RESTART};
 
 #[derive(Debug)]
 pub(crate) enum FanInEvent {
@@ -19,16 +14,10 @@ pub(crate) enum FanInEvent {
     Packet(usize, PipelinePacket),
 }
 
-#[derive(Debug, Clone, Default)]
-struct InputFlushes {
-    flushes: usize,
-    frames_since_another_input_flushed: usize,
-    ended: bool,
-}
-
 #[derive(Debug)]
 pub(crate) struct JointFlush {
-    inputs: Vec<InputFlushes>,
+    inputs: usize,
+    flushes: JointRestart,
     // the inputs of one seek flush one after another, so packets wait here from the first Flush to the last
     events: VecDeque<FanInEvent>,
 }
@@ -36,7 +25,8 @@ pub(crate) struct JointFlush {
 impl JointFlush {
     pub(crate) fn new(inputs: usize) -> Self {
         Self {
-            inputs: vec![InputFlushes::default(); inputs],
+            inputs,
+            flushes: JointRestart::new(inputs),
             events: VecDeque::new(),
         }
     }
@@ -44,32 +34,29 @@ impl JointFlush {
     pub(crate) fn push(&mut self, input: usize, packet: PipelinePacket) {
         if matches!(packet, PipelinePacket::Flush) {
             self.drop_held(input);
-            let state = &mut self.inputs[input];
-            state.flushes += 1;
-            state.frames_since_another_input_flushed = 0;
+            self.flushes.note_restart(input);
         } else {
-            let awaits_flush = self.awaits_flush_of(input);
             match packet {
                 PipelinePacket::Eos => {
-                    if awaits_flush {
+                    if self.flushes.awaits(input) {
                         self.drop_held(input);
                     }
-                    self.inputs[input].ended = true;
+                    self.flushes.note_end(input);
                 }
-                PipelinePacket::DataFrame(_) if awaits_flush => {
-                    self.inputs[input].frames_since_another_input_flushed += 1;
+                PipelinePacket::DataFrame(_) if self.flushes.awaits(input) => {
+                    self.flushes.note_frame(input);
                 }
                 _ => {}
             }
             self.events.push_back(FanInEvent::Packet(input, packet));
         }
-        if self.most_flushes() > 0 && !self.awaits_any_flush() {
+        if self.flushes.is_settled() {
             self.settle();
         }
     }
 
     pub(crate) fn pop(&mut self) -> Option<FanInEvent> {
-        if self.awaits_any_flush() {
+        if self.flushes.is_waiting() {
             return None;
         }
         self.events.pop_front()
@@ -77,46 +64,20 @@ impl JointFlush {
 
     // `None` when no Flush is awaited
     pub(crate) fn may_read_input(&self, input: usize) -> Option<bool> {
-        self.awaits_any_flush().then(|| self.awaits_flush_of(input))
+        self.flushes
+            .is_waiting()
+            .then(|| self.flushes.awaits(input))
     }
 
     fn settle(&mut self) {
-        let every_input_flushed = self
-            .inputs
-            .iter()
-            .all(|input| input.ended || input.flushes > 0);
-        if every_input_flushed {
+        if self.flushes.every_input_restarted() {
             self.events.push_front(FanInEvent::AllInputsFlushed);
         } else {
-            for (index, input) in self.inputs.iter().enumerate() {
-                if input.flushes > 0 {
-                    self.events.push_front(FanInEvent::InputFlushed(index));
-                }
+            for input in (0..self.inputs).filter(|&input| self.flushes.has_restarted(input)) {
+                self.events.push_front(FanInEvent::InputFlushed(input));
             }
         }
-        for input in &mut self.inputs {
-            input.flushes = 0;
-            input.frames_since_another_input_flushed = 0;
-        }
-    }
-
-    fn most_flushes(&self) -> usize {
-        self.inputs
-            .iter()
-            .map(|input| input.flushes)
-            .max()
-            .unwrap_or(0)
-    }
-
-    fn awaits_flush_of(&self, input: usize) -> bool {
-        let state = &self.inputs[input];
-        !state.ended
-            && state.flushes < self.most_flushes()
-            && state.frames_since_another_input_flushed <= MOST_FRAMES_BEFORE_A_FLUSH
-    }
-
-    fn awaits_any_flush(&self) -> bool {
-        (0..self.inputs.len()).any(|input| self.awaits_flush_of(input))
+        self.flushes.reset();
     }
 
     // caps and tags stand after a Flush
@@ -175,7 +136,7 @@ impl FlushLead {
 
     fn note_frame_before_a_flush(&mut self) {
         self.frames_before_its_flush += 1;
-        if self.frames_before_its_flush > MOST_FRAMES_BEFORE_A_FLUSH {
+        if self.frames_before_its_flush > MOST_FRAMES_BEFORE_A_RESTART {
             *self = Self::default();
         }
     }
@@ -184,6 +145,8 @@ impl FlushLead {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec;
+    use alloc::vec::Vec;
     use g2g_core::frame::Frame;
     use g2g_core::FrameTiming;
 
@@ -227,7 +190,7 @@ mod tests {
         let mut joint = JointFlush::new(2);
         joint.push(1, PipelinePacket::Flush);
         joint.push(1, frame(7));
-        let others = MOST_FRAMES_BEFORE_A_FLUSH as u64 + 1;
+        let others = MOST_FRAMES_BEFORE_A_RESTART as u64 + 1;
         for pts_ns in 0..others {
             assert!(popped(&mut joint).is_empty());
             joint.push(0, frame(pts_ns));

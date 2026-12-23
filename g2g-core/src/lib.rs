@@ -86,6 +86,8 @@ pub mod time;
 // ---- dynamic / build-time / tooling layer (needs the heap) ----
 #[cfg(feature = "alloc")]
 pub mod aggregator;
+#[cfg(feature = "alloc")]
+mod joint_restart;
 // The `gst-launch` caps-string parser, inverse of `Caps::to_gst_string`.
 #[cfg(feature = "alloc")]
 pub mod caps_parse;
@@ -182,6 +184,9 @@ pub use caps::{
     VideoCodec, YuvConversion, ANY_CHANNELS, ANY_SAMPLE_RATE, MAX_BATCH_ALTERNATIVES, PCM_FORMATS,
 };
 pub use channels::{ChannelLayout, ChannelPosition};
+#[cfg(feature = "alloc")]
+#[doc(hidden)]
+pub use joint_restart::{JointRestart, MOST_FRAMES_BEFORE_A_RESTART};
 // `CapsSet` (negotiation-time alternatives) needs alloc; `TensorShape` is
 // fixed-rank inline (M636) and part of the no-alloc subset above.
 #[cfg(feature = "alloc")]

@@ -37,7 +37,7 @@ pub(crate) enum Difference {
     // events are in the bytes
     WritesEvents,
     RandomSizes,
-    // the caption on screen at a Flush is erased first, so the new ones come later
+    // the caption on screen at a Flush or a loop is erased first, so the new ones come later
     ErasesOldCaption,
     // a parser sends the last whole frame it holds at the Segment, and the same frames in all
     SendsHeldFrameEarly,

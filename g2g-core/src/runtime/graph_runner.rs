@@ -76,6 +76,7 @@ use crate::fanout::{
 use crate::format_element::{CapsConstraint, CapsPreferences};
 use crate::frame::{Frame, PipelinePacket};
 use crate::graph::{FanOutPolicy, Graph, NodeId, NodeKind, ValidatedGraph};
+use crate::joint_restart::JointRestart;
 use crate::log::ElementLogName;
 use crate::memory::{DomainSet, GpuDevice, MemoryDomainKind};
 use crate::meta::MetaRequests;
@@ -7425,6 +7426,7 @@ pub(crate) async fn muxer_arm_pts<E: MultiInputElement>(
     let mut agg: InputAggregator<(MergedItem, usize)> = InputAggregator::new(input_count);
     let mut timelines: Vec<InputTimeline> = Vec::new();
     timelines.resize_with(input_count, InputTimeline::new);
+    let mut flushes = JointRestart::new(input_count);
     // Round-robin wake cursor, so a fast input does not bias the block path.
     let mut next = 0usize;
     let mut control_open = true;
@@ -7445,15 +7447,21 @@ pub(crate) async fn muxer_arm_pts<E: MultiInputElement>(
         input_count += admitted;
         for _ in 0..admitted {
             agg.add_input();
+            flushes.add_input();
         }
         timelines.resize_with(input_count, InputTimeline::new);
         let followed_slot = MultiInputElement::output_follows_input(&mux)
             .and_then(|pad| pad_rxs.iter().position(|(slot_pad, _)| *slot_pad == pad));
+        if flushes.is_settled() {
+            flushes.reset();
+        }
         // Release every frame now safe to emit, in global PTS order: the
         // aggregator yields the earliest only once every still-contributing input
         // has a head or a `Gap` past it, so no later input can still deliver
-        // something earlier.
-        loop {
+        // something earlier. What an input sent before its part of a seek is not merged
+        // with what another sent after its own, so nothing leaves between the first
+        // `Flush` and the last.
+        while !flushes.is_waiting() {
             let followed = followed_slot.and_then(|slot| timelines[slot].releasing());
             let shift_ns = |slot: usize| timelines[slot].shift_onto(followed);
             let every_empty_input_quiet_until_ns = (0..input_count)
@@ -7515,6 +7523,14 @@ pub(crate) async fn muxer_arm_pts<E: MultiInputElement>(
             let timing = &mut frame.timing;
             if let Some(pts_ns) = timing.pts() {
                 timing.pts_ns = shifted_ns(pts_ns, shift_ns);
+                let before_zero_ns = u64::try_from(-(i128::from(pts_ns) + shift_ns)).unwrap_or(0);
+                if before_zero_ns > 0 && timing.duration_ns > 0 {
+                    // over before the followed input's segment began, as a cue past the end of a loop is
+                    if timing.duration_ns <= before_zero_ns {
+                        continue;
+                    }
+                    timing.duration_ns -= before_zero_ns;
+                }
             }
             if let Some(dts_ns) = timing.dts() {
                 timing.dts_ns = shifted_ns(dts_ns, shift_ns);
@@ -7611,6 +7627,7 @@ pub(crate) async fn muxer_arm_pts<E: MultiInputElement>(
                 WokenMuxer::Admitted => {
                     input_count += 1;
                     agg.add_input();
+                    flushes.add_input();
                     continue;
                 }
                 WokenMuxer::Settled => continue,
@@ -7629,6 +7646,7 @@ pub(crate) async fn muxer_arm_pts<E: MultiInputElement>(
                 if let (Some(p), Some(sent)) = (probe.as_deref(), sent_ns) {
                     p.record_transit(crate::metrics::monotonic_ns().saturating_sub(sent));
                 }
+                flushes.note_frame(slot);
                 agg.push(slot, (MergedItem::Frame(frame, sent_ns), slot));
             }
             // released in its place, after the frames that came before it
@@ -7664,6 +7682,7 @@ pub(crate) async fn muxer_arm_pts<E: MultiInputElement>(
                     }
                 }
                 timelines[slot] = InputTimeline::new();
+                flushes.note_restart(slot);
                 mux.process(pad, PipelinePacket::Flush, &mut adapter)
                     .await?;
             }
@@ -7674,6 +7693,7 @@ pub(crate) async fn muxer_arm_pts<E: MultiInputElement>(
                     PipelinePacket::Eos => {
                         open[slot] = false;
                         agg.mark_ended(slot);
+                        flushes.note_end(slot);
                     }
                     PipelinePacket::Gap {
                         pts_ns,

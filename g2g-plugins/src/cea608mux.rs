@@ -5,6 +5,7 @@
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::string::String;
+use alloc::vec;
 use alloc::vec::Vec;
 use core::future::Future;
 use core::pin::Pin;
@@ -14,10 +15,11 @@ use g2g_core::memory::{DomainSet, MemoryDomainKind};
 use g2g_core::runtime::{PadKind, PadRequest};
 use g2g_core::{
     Caps, CapsConstraint, CapsSet, ClosedCaptionFormat, ConfigureOutcome, ElementMetadata,
-    FrameTiming, G2gError, MultiInputElement, OutputSink, PipelinePacket, PropError, PropKind,
-    PropValue, PropertySpec,
+    FrameTiming, G2gError, JointRestart, MultiInputElement, OutputSink, PipelinePacket, PropError,
+    PropKind, PropValue, PropertySpec, Segment,
 };
 
+use crate::access_unit::lowers_start;
 use crate::cea::{parse_cea608_raw, write_s334_1a, CcTriple, CC_NULL};
 use crate::livemux::{wall_clock_ns, LIVE_MUX_LATENCY_PROPERTY};
 use crate::mux::push_muxed_bytes;
@@ -78,6 +80,12 @@ pub struct Cea608Mux {
     // per input, 0 for `cc1` and 1 for `cc3`
     fields: Vec<usize>,
     waiting: [VecDeque<CcTriple>; FIELDS],
+    segments: Vec<Option<Segment>>,
+    segment_has_frames: Vec<bool>,
+    // new segments, as at a loop
+    restarts: JointRestart,
+    // from the inputs that are a pass of the loop ahead
+    next_pass: VecDeque<(usize, PipelinePacket)>,
     framerate: (u32, u32),
     start_time_selection: StartTimeSelection,
     first_pts_ns: Option<u64>,
@@ -95,6 +103,10 @@ impl Cea608Mux {
             inputs: (0..inputs).map(|_| MuxInput::default()).collect(),
             fields: (0..inputs).collect(),
             waiting: Default::default(),
+            segments: vec![None; inputs],
+            segment_has_frames: vec![false; inputs],
+            restarts: JointRestart::new(inputs),
+            next_pass: VecDeque::new(),
             framerate: FRAME_RATES[0],
             start_time_selection: StartTimeSelection::Zero,
             first_pts_ns: None,
@@ -227,6 +239,104 @@ impl Cea608Mux {
     }
 }
 
+impl Cea608Mux {
+    // whether `segment` starts the stream of an input over, as at a loop
+    fn begins_next_pass(&mut self, input: usize, segment: Segment) -> bool {
+        let last = self.segments[input].replace(segment);
+        let only_lowered = last.is_some_and(|last| lowers_start(&last, &segment));
+        !only_lowered && core::mem::take(&mut self.segment_has_frames[input])
+    }
+
+    async fn receive(
+        &mut self,
+        input: usize,
+        packet: PipelinePacket,
+        now_ns: Option<u64>,
+        out: &mut dyn OutputSink,
+    ) -> Result<(), G2gError> {
+        let is_a_pass_ahead = self.restarts.is_waiting() && !self.restarts.awaits(input);
+        match packet {
+            PipelinePacket::Flush => return self.flush(input, out).await,
+            PipelinePacket::Tick => {}
+            packet if is_a_pass_ahead => {
+                if matches!(packet, PipelinePacket::DataFrame(_)) {
+                    self.restarts.note_frame(input);
+                }
+                self.next_pass.push_back((input, packet));
+                return Ok(());
+            }
+            PipelinePacket::DataFrame(frame) => {
+                let payload = frame
+                    .domain
+                    .require_system_slice(short_type_name::<Self>())?;
+                self.queue(input, frame.timing, payload, now_ns);
+                self.segment_has_frames[input] = true;
+                self.restarts.note_frame(input);
+            }
+            PipelinePacket::Gap {
+                pts_ns,
+                duration_ns,
+            } => self.inputs[input].note_gap(pts_ns, duration_ns),
+            // the runner sends the merged Eos once every input has ended
+            PipelinePacket::Eos => {
+                self.inputs[input].ended = true;
+                self.restarts.note_end(input);
+            }
+            PipelinePacket::Segment(segment) if self.begins_next_pass(input, segment) => {
+                // nothing more comes for the pass the others are still in
+                self.inputs[input].ended = true;
+                self.restarts.note_restart(input);
+                self.next_pass.push_back((input, packet));
+            }
+            PipelinePacket::CapsChanged(_) | PipelinePacket::Tags { .. } => return Ok(()),
+            PipelinePacket::Segment(_) if input != 0 => return Ok(()),
+            other => return out.push(other).await.map(|_| ()),
+        }
+        self.drain(now_ns, out).await
+    }
+
+    async fn flush(&mut self, input: usize, out: &mut dyn OutputSink) -> Result<(), G2gError> {
+        self.inputs[input] = MuxInput::default();
+        self.waiting[self.fields[input]].clear();
+        self.segments[input] = None;
+        self.segment_has_frames[input] = false;
+        self.restarts.forget_restart(input);
+        self.next_pass.retain(|(held, _)| *held != input);
+        // the first input's flush restarts the output
+        if input != 0 {
+            return Ok(());
+        }
+        let queued = self.inputs.iter().filter_map(|input| input.queue.front());
+        self.first_pts_ns = queued.map(|payload| payload.timing.pts_ns).min();
+        self.frames_sent = 0;
+        self.live_anchor = None;
+        out.push(PipelinePacket::Flush).await.map(|_| ())
+    }
+
+    async fn begin_next_pass(
+        &mut self,
+        now_ns: Option<u64>,
+        out: &mut dyn OutputSink,
+    ) -> Result<(), G2gError> {
+        if self.restarts.every_input_restarted() {
+            self.drain(now_ns, out).await?;
+            self.first_pts_ns = None;
+            self.frames_sent = 0;
+            self.live_anchor = None;
+        }
+        for (input, state) in self.inputs.iter_mut().enumerate() {
+            if self.restarts.has_restarted(input) {
+                state.ended = self.restarts.has_ended(input);
+            }
+        }
+        self.restarts.reset();
+        for (input, packet) in core::mem::take(&mut self.next_pass) {
+            self.receive(input, packet, now_ns, out).await?;
+        }
+        Ok(())
+    }
+}
+
 impl MultiInputElement for Cea608Mux {
     type ProcessFuture<'a>
         = Pin<Box<dyn Future<Output = Result<(), G2gError>> + 'a>>
@@ -355,38 +465,11 @@ impl MultiInputElement for Cea608Mux {
     ) -> Self::ProcessFuture<'a> {
         Box::pin(async move {
             let now_ns = wall_clock_ns();
-            match packet {
-                PipelinePacket::DataFrame(frame) => {
-                    let payload = frame
-                        .domain
-                        .require_system_slice(short_type_name::<Self>())?;
-                    self.queue(input, frame.timing, payload, now_ns);
-                }
-                PipelinePacket::Gap {
-                    pts_ns,
-                    duration_ns,
-                } => self.inputs[input].note_gap(pts_ns, duration_ns),
-                // the runner sends the merged Eos once every input has ended
-                PipelinePacket::Eos => self.inputs[input].ended = true,
-                PipelinePacket::Tick => {}
-                PipelinePacket::CapsChanged(_) | PipelinePacket::Tags { .. } => return Ok(()),
-                PipelinePacket::Segment(_) if input != 0 => return Ok(()),
-                PipelinePacket::Flush => {
-                    self.inputs[input] = MuxInput::default();
-                    self.waiting[self.fields[input]].clear();
-                    // the first input's flush restarts the output
-                    if input != 0 {
-                        return Ok(());
-                    }
-                    let queued = self.inputs.iter().filter_map(|input| input.queue.front());
-                    self.first_pts_ns = queued.map(|payload| payload.timing.pts_ns).min();
-                    self.frames_sent = 0;
-                    self.live_anchor = None;
-                    return out.push(PipelinePacket::Flush).await.map(|_| ());
-                }
-                other => return out.push(other).await.map(|_| ()),
+            self.receive(input, packet, now_ns, out).await?;
+            while self.restarts.is_settled() {
+                self.begin_next_pass(now_ns, out).await?;
             }
-            self.drain(now_ns, out).await
+            Ok(())
         })
     }
 }

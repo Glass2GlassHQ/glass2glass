@@ -13,7 +13,7 @@ use g2g_core::frame::{Frame, FrameTiming, PipelinePacket};
 use g2g_core::meta::CaptionMeta;
 use g2g_core::{
     AsyncElement, ByteStreamEncoding, Caps, ClosedCaptionFormat, Dim, MultiInputElement, PropValue,
-    Rate, RawVideoFormat, TextFormat, VideoCodec,
+    Rate, RawVideoFormat, Segment, TextFormat, VideoCodec,
 };
 use g2g_plugins::cccombiner::CcCombiner;
 use g2g_plugins::ccinsert::CcInsert;
@@ -248,6 +248,40 @@ async fn compare_seek_with_a_fresh_start<M: MultiInputElement>(
     }
 }
 
+fn looped(input: usize, base: u64) -> (usize, PipelinePacket) {
+    let segment = Segment {
+        base,
+        ..Segment::new()
+    };
+    (input, PipelinePacket::Segment(segment))
+}
+
+#[tokio::test]
+async fn ccinsert_ends_a_caption_where_the_video_loops() {
+    let pictures_per_pass: u64 = 40;
+    let pass_ns = pictures_per_pass * FRAME_NS;
+    let half_sent_ns = pass_ns - 6 * FRAME_NS;
+    let mut steps = vec![looped(CcInsert::VIDEO, 0)];
+    for (pass, text) in [(0, "FIRST"), (1, "SECOND")] {
+        if pass > 0 {
+            steps.push(looped(CcInsert::VIDEO, pass * pass_ns));
+        }
+        steps.push(cue(0, 20 * FRAME_NS, text));
+        steps.extend(pictures(0, 30));
+        steps.push(cue(
+            half_sent_ns,
+            6 * FRAME_NS,
+            "TOO LATE TO BE SHOWN IN TIME",
+        ));
+        steps.extend(pictures(30 * FRAME_NS, 10));
+    }
+    steps.push((CcInsert::VIDEO, PipelinePacket::Eos));
+    let sent = feed(&mut configured(CcInsert::new()), steps).await;
+    let shown = shown_cea608(&sent);
+    let texts: Vec<&str> = shown.iter().map(|(_, _, text)| text.as_str()).collect();
+    assert_eq!(texts, ["FIRST", "SECOND"]);
+}
+
 fn cea608_mux(start: &str) -> Cea608Mux {
     let mut mux = Cea608Mux::new(2);
     mux.set_property("framerate", PropValue::Fraction(25, 1))
@@ -265,6 +299,26 @@ async fn cea608mux_sends_both_fields_after_a_seek() {
     };
     compare_seek_with_a_fresh_start(|| cea608_mux("first"), pair).await;
     compare_seek_with_a_fresh_start(|| cea608_mux("zero"), pair).await;
+}
+
+// a source that loops alone next to one that plays on
+#[tokio::test]
+async fn cea608mux_goes_on_when_one_input_loops_alone() {
+    const PAIRS: u64 = 80;
+    let pair = |input: usize, index: u64| {
+        let bytes = [b'A' + (index % 26) as u8; 2];
+        (input, frame(index * FRAME_NS, FRAME_NS, &bytes))
+    };
+    let mut mux = cea608_mux("zero");
+    let mut steps = vec![looped(0, 0), looped(1, 0), pair(0, 0), pair(1, 0)];
+    steps.push(looped(1, FRAME_NS));
+    steps.push(pair(1, 0));
+    steps.extend((1..PAIRS).map(|index| pair(0, index)));
+    steps.push((1, PipelinePacket::Eos));
+    let sent = feed(&mut mux, steps).await;
+    let times: Vec<u64> = frames(&sent).map(|frame| frame.timing.pts_ns).collect();
+    let expected: Vec<u64> = (0..PAIRS - 1).map(|index| index * FRAME_NS).collect();
+    assert_eq!(times, expected);
 }
 
 fn ancillary(line_number: u16, byte: u8) -> AncPacket {

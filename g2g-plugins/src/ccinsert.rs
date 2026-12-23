@@ -32,7 +32,7 @@ use g2g_core::{
 
 use crate::captionedunits::CaptionedUnits;
 use crate::cea::{Cc608Enc, Cc708Enc, CcTriple, Cea608RollUpRows};
-use crate::subparse::{cue_of_frame, Cue};
+use crate::subparse::{cue_of_frame, shifted_cue_time, Cue, CueTimeline};
 
 use core::future::Future;
 use core::pin::Pin;
@@ -140,6 +140,8 @@ pub struct CcInsert {
     /// it (and no newer cue has superseded it) an erase is queued. `None` when no
     /// caption is shown.
     erase_at: Option<u64>,
+    /// That of the video pad, which the cues' times are on.
+    timeline: CueTimeline,
     /// Cues received on the cue pad, and whether any caption byte was actually
     /// written into a video access unit. If cues arrived but nothing was emitted
     /// (the video carried no usable PTS, so the PTS merge delivered every cue after
@@ -186,6 +188,7 @@ impl CcInsert {
             cues: VecDeque::new(),
             video_caps: None,
             erase_at: None,
+            timeline: CueTimeline::default(),
             cues_received: 0,
             caption_emitted: false,
             warned: false,
@@ -255,6 +258,24 @@ impl CcInsert {
         Vec::from([self.enc.next_triple()])
     }
 
+    fn move_cues(&mut self, shift_ns: i128) {
+        for cue in &mut self.cues {
+            cue.start_ns = shifted_cue_time(cue.start_ns, shift_ns);
+            cue.end_ns = shifted_cue_time(cue.end_ns, shift_ns);
+        }
+        self.cues.retain(|cue| cue.end_ns > 0);
+        self.erase_at = self
+            .erase_at
+            .map(|end_ns| shifted_cue_time(end_ns, shift_ns));
+        let is_over = self.erase_at.is_none_or(|end_ns| end_ns == 0);
+        let is_on_screen = self.erase_at.is_some() || self.enc.pending();
+        // the rest of a caption that is over would come out late
+        if is_over && is_on_screen && self.enc.erases_at_cue_end() {
+            self.erase_at = None;
+            self.enc.restart();
+        }
+    }
+
     async fn process_video(
         &mut self,
         units: &mut CaptionedUnits,
@@ -267,7 +288,19 @@ impl CcInsert {
                     .push(frame, |timing| self.next_triple(timing.pts_ns), out)
                     .await
             }
+            PipelinePacket::Segment(segment) => {
+                if let Some(shift_ns) = self.timeline.follow_segment(segment) {
+                    // the pictures of the new segment are shown after all of these
+                    units
+                        .finish(|timing| self.next_triple(timing.pts_ns), out)
+                        .await?;
+                    // each caption keeps its running time
+                    self.move_cues(shift_ns);
+                }
+                units.push_packet(packet, out).await
+            }
             PipelinePacket::Flush => {
+                self.timeline.flush();
                 units.clear();
                 self.erase_at = None;
                 if self.caption_emitted {
