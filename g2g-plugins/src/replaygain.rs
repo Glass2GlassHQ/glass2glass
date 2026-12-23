@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: MPL-2.0
 
-use g2g_core::TagList;
+use g2g_core::{Tag, TagList};
 
 // the spellings FLAC, Vorbis and APE files use, gst's names differ in case and separator only
 pub(crate) const TRACK_GAIN: &str = "REPLAYGAIN_TRACK_GAIN";
@@ -16,7 +16,7 @@ pub(crate) const DECIBEL_SUFFIX: &str = "dB";
 // the loudness a ReplayGain gain brings a track to
 pub(crate) const DEFAULT_REFERENCE_LEVEL_DB: f64 = 89.0;
 
-fn is_same_key(key: &str, wanted: &str) -> bool {
+pub(crate) fn is_same_key(key: &str, wanted: &str) -> bool {
     // MP4 puts the key behind a namespace, `com.apple.iTunes:replaygain_track_gain`
     let name = key.rsplit(':').next().unwrap_or(key);
     name.len() == wanted.len()
@@ -24,6 +24,19 @@ fn is_same_key(key: &str, wanted: &str) -> bool {
             .bytes()
             .zip(wanted.bytes())
             .all(|(have, want)| have.eq_ignore_ascii_case(&want) || (have == b'-' && want == b'_'))
+}
+
+pub(crate) fn is_replay_gain_tag(tag: &Tag) -> bool {
+    let key = tag.key();
+    [
+        TRACK_GAIN,
+        TRACK_PEAK,
+        ALBUM_GAIN,
+        ALBUM_PEAK,
+        REFERENCE_LEVEL,
+    ]
+    .iter()
+    .any(|wanted| is_same_key(&key, wanted))
 }
 
 // a gain is written with its unit, `-6.54 dB`, and a peak without
@@ -45,7 +58,6 @@ pub(crate) fn tag_number(tags: &TagList, wanted: &str) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use g2g_core::Tag;
 
     #[test]
     fn reads_the_spellings_of_files_and_of_gst() {

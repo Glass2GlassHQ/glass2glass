@@ -24,11 +24,12 @@ use g2g_core::frame::Frame;
 use g2g_core::log::short_type_name;
 use g2g_core::runtime::{ElementSeekRoute, SeekController};
 use g2g_core::{
-    AsyncElement, BusHandle, BusMessage, Caps, CapsConstraint, ConfigureOutcome, ElementMetadata,
-    G2gError, OutputSink, PipelinePacket, TagList,
+    AsyncElement, BusHandle, Caps, CapsConstraint, ConfigureOutcome, ElementMetadata, G2gError,
+    OutputSink, PipelinePacket, TagList, TagScope,
 };
 
 use crate::id3::{parse_id3v1, LeadingId3v2, ID3V1_LEN};
+use crate::streamtags::announced;
 
 /// # Example
 ///
@@ -70,17 +71,15 @@ impl Id3Demux {
         &self.tags
     }
 
-    fn post_tags(&mut self) {
-        if self.tags_posted || self.tags.is_empty() {
-            return;
+    async fn announce_tags(&mut self, out: &mut dyn OutputSink) -> Result<(), G2gError> {
+        if self.tags_posted {
+            return Ok(());
         }
-        self.tags_posted = true;
-        if let Some(bus) = &self.bus {
-            bus.try_post(BusMessage::Tag {
-                tags: self.tags.clone(),
-                program: None,
-            });
+        if let Some(tags) = announced(self.tags.clone(), TagScope::Stream, self.bus.as_ref()) {
+            self.tags_posted = true;
+            out.push(tags).await?;
         }
+        Ok(())
     }
 
     /// Forward everything settled: the payload past the ID3v2 tag, less the
@@ -97,7 +96,7 @@ impl Id3Demux {
         if let Some(upstream) = self.byte_relay.take() {
             upstream.relay_dropped_leading_bytes(self.leading_tag_len);
         }
-        self.post_tags();
+        self.announce_tags(out).await?;
         let hold = if eos { 0 } else { ID3V1_LEN };
         let Some(len) = self.buf.len().checked_sub(hold) else {
             return Ok(());
@@ -195,7 +194,7 @@ impl AsyncElement for Id3Demux {
                 PipelinePacket::Eos => {
                     self.strip_id3v1();
                     self.drain(true, out).await?;
-                    self.post_tags();
+                    self.announce_tags(out).await?;
                 }
                 PipelinePacket::Flush => {
                     // a seek issued before the tag was fully read restarts the file from its first byte

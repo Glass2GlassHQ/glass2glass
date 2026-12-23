@@ -34,7 +34,7 @@ use g2g_core::runtime::{eos_then_wait_for_seek, SeekController, SeekFormat, Sour
 use g2g_core::{
     BusHandle, BusMessage, Caps, CapsConstraint, CapsSet, ConfigureOutcome, Dim, FrameTiming,
     G2gError, MemoryDomain, OutputSink, PipelinePacket, Rate, Seek, SeekFlags, SeekType, Segment,
-    Stream, StreamCollection, StreamType,
+    Stream, StreamCollection, StreamType, TagScope,
 };
 
 use crate::demuxseek::{segment_after_seek, segment_from, with_stream_time};
@@ -46,6 +46,7 @@ use crate::fmp4::{
     TrackKind,
 };
 use crate::mp4box::{find_box, parse_ilst_tags};
+use crate::streamtags::{announced, send_held, tags_packet};
 use crate::typefind::{framerate_within_placeholder, PLACEHOLDER_FRAMERATE};
 use g2g_core::log::short_type_name;
 
@@ -198,16 +199,25 @@ impl SourceLoop for Mp4Src {
                 self.header = Some(parse_header(&data)?);
             }
             // Surface the file's metadata once, before the samples flow.
+            let tracks = parse_all_tracks(&data);
+            let global = find_box(&data, b"moov").map(parse_ilst_tags);
+            let own = tracks
+                .iter()
+                .flatten()
+                .find(|track| matches!(track.kind, TrackKind::Video { .. }))
+                .map(|track| track.tags.clone());
+            let mut opening_tags: Vec<PipelinePacket> = [
+                announced(
+                    global.unwrap_or_default(),
+                    TagScope::Global,
+                    self.bus.as_ref(),
+                ),
+                tags_packet(own.unwrap_or_default(), TagScope::Stream),
+            ]
+            .into_iter()
+            .flatten()
+            .collect();
             if let Some(bus) = &self.bus {
-                if let Some(moov) = find_box(&data, b"moov") {
-                    let tags = parse_ilst_tags(moov);
-                    if !tags.is_empty() {
-                        bus.try_post(BusMessage::Tag {
-                            tags,
-                            program: None,
-                        });
-                    }
-                }
                 let chapters = parse_chapters(&data);
                 if !chapters.is_empty() {
                     bus.try_post(BusMessage::Chapters(chapters));
@@ -216,7 +226,7 @@ impl SourceLoop for Mp4Src {
                 // (M386 / M1150). Mp4Src forwards only the primary video
                 // stream, but discovery lists what the file holds, the ids and
                 // caps `Mp4DemuxN` would give the same tracks.
-                let streams: Vec<Stream> = match parse_all_tracks(&data) {
+                let streams: Vec<Stream> = match &tracks {
                     Ok(tracks) => tracks
                         .iter()
                         .filter(|t| t.tile_base.is_none())
@@ -437,6 +447,7 @@ impl SourceLoop for Mp4Src {
                 if let Some(seg) = opening_segment.take() {
                     out.push(PipelinePacket::Segment(seg)).await?;
                 }
+                send_held(&mut opening_tags, out).await?;
                 out.push(PipelinePacket::DataFrame(frame)).await?;
             }
         })

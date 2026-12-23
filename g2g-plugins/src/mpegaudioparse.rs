@@ -38,9 +38,9 @@ use g2g_core::frame::Frame;
 use g2g_core::log::{short_type_name, LogName, LogSource};
 use g2g_core::runtime::{ElementSeekRoute, SeekController};
 use g2g_core::{
-    g2g_error, g2g_warn, AsyncElement, AudioFormat, BusHandle, BusMessage, Caps, CapsConstraint,
+    g2g_error, g2g_warn, AsyncElement, AudioFormat, BusHandle, Caps, CapsConstraint,
     ConfigureOutcome, ElementMetadata, FrameTiming, G2gError, OutputSink, PadTemplate,
-    PadTemplates, PipelinePacket, Segment, TagList,
+    PadTemplates, PipelinePacket, Segment, TagList, TagScope,
 };
 
 use crate::audioframe::{
@@ -52,6 +52,7 @@ use crate::demuxseek::DemuxSeek;
 use crate::frame_clock::FrameClock;
 use crate::id3::{parse_id3v1, LeadingId3v2, ID3V1_LEN};
 use crate::pcmclip::within_presentation;
+use crate::streamtags::{announced, send_held};
 use g2g_core::time::ticks_to_ns;
 
 /// # Example
@@ -72,6 +73,7 @@ pub struct MpegAudioParse {
     id3v2: LeadingId3v2,
     tags: TagList,
     tags_posted: bool,
+    held_tags: Vec<PipelinePacket>,
     /// Whether a frame has been emitted, so the VBR header frame (only ever the
     /// first) is looked for once.
     first_frame_seen: bool,
@@ -115,16 +117,14 @@ impl MpegAudioParse {
     /// Post the tags read so far, once. A stream carrying both an ID3v2 tag and
     /// an ID3v1 trailer posts the v2 one: the v1 block is the same metadata cut
     /// to 30 bytes a field.
-    fn post_tags(&mut self) {
-        if self.tags_posted || self.tags.is_empty() {
-            return;
-        }
-        self.tags_posted = true;
-        if let Some(bus) = &self.bus {
-            bus.try_post(BusMessage::Tag {
-                tags: self.tags.clone(),
-                program: None,
-            });
+    fn announce_tags(&mut self) {
+        if !self.tags_posted {
+            self.held_tags.extend(announced(
+                self.tags.clone(),
+                TagScope::Stream,
+                self.bus.as_ref(),
+            ));
+            self.tags_posted = !self.tags.is_empty();
         }
     }
 
@@ -161,7 +161,7 @@ impl MpegAudioParse {
         if !skipped.payload_reached {
             return Ok(());
         }
-        self.post_tags();
+        self.announce_tags();
         loop {
             let limit = if eos {
                 self.buf.len()
@@ -255,6 +255,7 @@ impl MpegAudioParse {
             out.push(PipelinePacket::CapsChanged(caps.clone())).await?;
             self.last_caps = Some(caps);
         }
+        send_held(&mut self.held_tags, out).await?;
         let frame_samples = u64::from(header.samples_per_frame);
         let pts_ns = self
             .clock
@@ -444,7 +445,8 @@ impl AsyncElement for MpegAudioParse {
                     }
                     self.strip_id3v1();
                     self.drain(true, out).await?;
-                    self.post_tags();
+                    self.announce_tags();
+                    send_held(&mut self.held_tags, out).await?;
                     self.seek.end_and_wait_for_seek(out).await?;
                 }
                 PipelinePacket::Flush => {

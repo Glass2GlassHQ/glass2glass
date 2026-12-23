@@ -11,18 +11,19 @@ use alloc::vec::Vec;
 use g2g_core::log::short_type_name;
 use g2g_core::memory::{DomainSet, MemoryDomainKind};
 use g2g_core::{
-    AsyncElement, AudioFormat, Caps, CapsConstraint, ConfigureOutcome, ElementMetadata, G2gError,
-    OutputSink, PadTemplate, PadTemplates, PipelinePacket, PropError, PropKind, PropValue,
-    PropertySpec, TagList,
+    resolve_tags, AsyncElement, AudioFormat, Caps, CapsConstraint, ConfigureOutcome,
+    ElementMetadata, G2gError, OutputSink, PadTemplate, PadTemplates, PipelinePacket, PropError,
+    PropKind, PropValue, PropertySpec, Tag, TagList,
 };
 
 use crate::audiofx::{self, PcmScratch};
 use crate::ebur128::power_decibels;
 use crate::mathf;
 use crate::replaygain::{
-    tag_number, ALBUM_GAIN, ALBUM_PEAK, DEFAULT_REFERENCE_LEVEL_DB, REFERENCE_LEVEL, TRACK_GAIN,
-    TRACK_PEAK,
+    self, is_same_key, tag_number, ALBUM_GAIN, ALBUM_PEAK, DEFAULT_REFERENCE_LEVEL_DB,
+    REFERENCE_LEVEL, TRACK_GAIN, TRACK_PEAK,
 };
+use crate::streamtags::tags_packet;
 use crate::tagproperty::TagsProperty;
 
 const GAIN_LIMIT_DB: f64 = 60.0;
@@ -46,6 +47,7 @@ pub struct RgVolume {
     fallback_gain_db: f64,
     headroom_db: f64,
     tags: TagsProperty,
+    stream_tags: TagList,
     format: AudioFormat,
     configured: bool,
     scratch: PcmScratch,
@@ -97,6 +99,7 @@ impl RgVolume {
             fallback_gain_db: 0.0,
             headroom_db: 0.0,
             tags: TagsProperty::default(),
+            stream_tags: TagList::new(),
             format: AudioFormat::PcmS16Le,
             configured: false,
             scratch: PcmScratch::default(),
@@ -129,7 +132,10 @@ impl RgVolume {
     }
 
     pub fn gains(&self) -> RgGains {
-        let tags = self.tags.tags();
+        let tags = match self.tags.tags() {
+            set if !set.is_empty() => set,
+            _ => &self.stream_tags,
+        };
         let track = tagged_gain(tags, TRACK_GAIN, TRACK_PEAK);
         let album = tagged_gain(tags, ALBUM_GAIN, ALBUM_PEAK);
         let chosen = if self.album_mode {
@@ -147,6 +153,24 @@ impl RgVolume {
             target_db,
             result_db: target_db.min(highest_unclipped_db),
         }
+    }
+
+    // takes the ReplayGain tags out, as gst does, since a gain applied here must not be applied again downstream
+    fn take_replay_gain(&mut self, tags: TagList) -> TagList {
+        let (gain, rest): (Vec<Tag>, Vec<Tag>) = tags
+            .tags()
+            .iter()
+            .cloned()
+            .partition(replaygain::is_replay_gain_tag);
+        // gst reads a reference level from a list that has a gain or a peak next to it
+        if gain
+            .iter()
+            .any(|tag| !is_same_key(&tag.key(), REFERENCE_LEVEL))
+        {
+            self.stream_tags = resolve_tags(&self.stream_tags, &gain.into_iter().collect());
+            return rest.into_iter().collect();
+        }
+        tags
     }
 
     fn accept_input(&mut self, caps: &Caps) -> Result<(), G2gError> {
@@ -208,8 +232,13 @@ impl AsyncElement for RgVolume {
                     self.accept_input(&caps)?;
                     out.push(PipelinePacket::CapsChanged(caps)).await?;
                 }
+                PipelinePacket::Tags { tags, scope } => {
+                    if let Some(tags) = tags_packet(self.take_replay_gain(tags), scope) {
+                        out.push(tags).await?;
+                    }
+                }
                 // The runner emits the final Eos after process(Eos) returns
-                PipelinePacket::Eos => {}
+                PipelinePacket::Eos => self.stream_tags = TagList::new(),
                 other => {
                     out.push(other).await?;
                 }
@@ -292,7 +321,7 @@ static RGVOLUME_PROPS: &[PropertySpec] = &[
     PropertySpec::new(
         "tags",
         PropKind::Str,
-        "the stream's ReplayGain tags, gst taglist syntax: replaygain-track-gain=-6.5,replaygain-track-peak=0.9",
+        "ReplayGain tags to use instead of the stream's, gst taglist syntax: replaygain-track-gain=-6.5,replaygain-track-peak=0.9",
     ),
     PropertySpec::new(
         "target-gain",

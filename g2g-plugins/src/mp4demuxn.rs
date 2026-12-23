@@ -43,7 +43,7 @@ use g2g_core::{
     g2g_error, AudioFormat, BusHandle, BusMessage, ByteStreamEncoding, Caps, CapsConstraint,
     CapsSet, ConfigureOutcome, Dim, ElementMetadata, FrameTiming, G2gError, LatencyReport,
     MultiOutputElement, MultiOutputSink, PipelinePacket, PropError, PropValue, PropertySpec, Rate,
-    Segment, Stream, StreamCollection, StreamType, VideoCodec,
+    Segment, Stream, StreamCollection, StreamType, TagScope, VideoCodec,
 };
 
 use crate::cenc::FileWindow;
@@ -61,9 +61,9 @@ use crate::h265tilesplit::DroppedTiles;
 use crate::mp4box::{boxes_at, find_box, parse_ilst_tags};
 use crate::mp4demux::{StreamSelect, MP4DEMUX_PROPS};
 use crate::mp4tileset::{absent_samples, TileSets};
-use crate::outputselector::push_to_every_port;
 use crate::pcmclip::within_presentation;
 use crate::silenttext::SilentTextPorts;
+use crate::streamtags::{announced, tags_packet, HeldTags};
 use crate::typefind::framerate_within_placeholder;
 use crate::uncompressedvideo::{raw_video_frame_bytes, warn_short_raw_video_frame};
 
@@ -219,6 +219,8 @@ use crate::avidemux::is_pcm;
 use crate::correctstarttime::CorrectStartTimes;
 use g2g_core::log::short_type_name;
 
+use crate::outputselector::push_to_every_port;
+
 /// The forwardable tracks an MP4 carries, in `moov` order: one
 /// [`Mp4StreamInfo`] per A/V `trak`, carrying the negotiation caps (what a decode
 /// branch plugs from). `data` must hold the `moov` (a file prefix covering the
@@ -253,12 +255,7 @@ pub fn forwardable_streams(data: &[u8]) -> Vec<Mp4StreamInfo> {
                         | TrackKind::ClosedCaption { .. }
                         | TrackKind::OnvifMetadata => Vec::new(),
                     };
-                    Mp4StreamInfo {
-                        track_id: t.track_id,
-                        caps,
-                        video,
-                        config,
-                    }
+                    Mp4StreamInfo { track_id: t.track_id, caps, video, config }
                 })
                 .collect()
         })
@@ -449,6 +446,7 @@ pub struct Mp4DemuxN {
     encodings: &'static [ByteStreamEncoding],
     /// Whether port `i` has emitted its opening `CapsChanged` yet.
     announced: Vec<bool>,
+    held_tags: HeldTags,
     /// Whether port `i` still owes the `moov`'s out-of-band codec config: a video
     /// track's parameter sets, prepended to its next frame when it carries none
     /// in band, or an Opus track's `OpusHead` or a raw AAC track's
@@ -756,6 +754,7 @@ impl Mp4DemuxN {
             })
             .collect();
         let announced = alloc::vec![false; ports.len()];
+        let held_tags = HeldTags::new(ports.len());
         let port_first_presented_ns = alloc::vec![None; ports.len()];
         let need_config = alloc::vec![true; ports.len()];
         let held_fragment_ns = alloc::vec![None; ports.len()];
@@ -774,6 +773,7 @@ impl Mp4DemuxN {
             port_track_ids,
             encodings,
             announced,
+            held_tags,
             need_config,
             bus: None,
             collection_posted: false,
@@ -1005,9 +1005,11 @@ impl Mp4DemuxN {
 
     /// Announce the file's streams and metadata on the bus, once: the
     /// `StreamCollection` first, since the per-stream tags name ids from it.
-    fn post_metadata(&mut self, tracks: &[TrackHeader]) {
-        self.post_stream_collection(tracks);
-        self.post_tags(tracks);
+    fn announce_metadata(&mut self, tracks: &[TrackHeader]) {
+        if self.bus.is_some() {
+            self.post_stream_collection(tracks);
+        }
+        self.announce_tags(tracks);
     }
 
     /// Announce every forwardable track as a `StreamCollection`, once. A
@@ -1047,34 +1049,40 @@ impl Mp4DemuxN {
     /// track's stream id, and the file's chapters as a
     /// [`BusMessage::Chapters`]. The two tag scopes stay separate, so an
     /// application applies the conflict rule (`g2g_core::resolve_tags`: the
-    /// stream's tag wins on its own pad) itself.
-    fn post_tags(&mut self, tracks: &[TrackHeader]) {
+    /// stream's tag wins on its own pad) itself. The file's tags go to every
+    /// port, a track's to the port that carries it.
+    fn announce_tags(&mut self, tracks: &[TrackHeader]) {
         if self.tags_posted {
             return;
         }
-        let Some(bus) = &self.bus else { return };
         self.tags_posted = true;
-        if let Some(moov) = find_box(&self.buf, b"moov") {
-            let global = parse_ilst_tags(moov);
-            if !global.is_empty() {
-                bus.try_post(BusMessage::Tag {
-                    tags: global,
-                    program: None,
+        let global = find_box(&self.buf, b"moov").map(parse_ilst_tags);
+        self.held_tags.hold_for_every_port(announced(
+            global.unwrap_or_default(),
+            TagScope::Global,
+            self.bus.as_ref(),
+        ));
+        for t in tracks.iter().filter(|t| !t.tags.is_empty()) {
+            if let Some(bus) = &self.bus {
+                bus.try_post(BusMessage::StreamTag {
+                    stream_id: stream_id(t.track_id),
+                    tags: t.tags.clone(),
                 });
             }
-        }
-        for t in tracks {
-            if t.tags.is_empty() {
-                continue;
+            let port = self
+                .port_track_ids
+                .iter()
+                .position(|id| *id == Some(t.track_id));
+            if let Some(port) = port {
+                self.held_tags
+                    .hold(port, tags_packet(t.tags.clone(), TagScope::Stream));
             }
-            bus.try_post(BusMessage::StreamTag {
-                stream_id: stream_id(t.track_id),
-                tags: t.tags.clone(),
-            });
         }
-        let chapters = parse_chapters(&self.buf);
-        if !chapters.is_empty() {
-            bus.try_post(BusMessage::Chapters(chapters));
+        if let Some(bus) = &self.bus {
+            let chapters = parse_chapters(&self.buf);
+            if !chapters.is_empty() {
+                bus.try_post(BusMessage::Chapters(chapters));
+            }
         }
     }
 
@@ -1170,9 +1178,7 @@ impl Mp4DemuxN {
             self.seek.set_duration(self.duration_ns);
             let tracks = parse_all_tracks(&self.buf)?;
             self.resolve_ports(&tracks)?;
-            if self.bus.is_some() {
-                self.post_metadata(&tracks);
-            }
+            self.announce_metadata(&tracks);
             // the sample count bound comes from the stream length, and replayed edits take samples out of file order
             let streamed_len = self
                 .seek
@@ -1472,9 +1478,7 @@ impl Mp4DemuxN {
         #[cfg(feature = "metadata")]
         self.start_times.read(&self.buf);
         self.resolve_ports(&tracks)?;
-        if self.bus.is_some() {
-            self.post_metadata(&tracks);
-        }
+        self.announce_metadata(&tracks);
         // A `moof` marks a fragmented / CMAF file; its absence is the classic
         // progressive `moov`+`mdat` layout, walked from the sample tables instead.
         let mut forwarded = self.forwarded_tracks(&tracks);
@@ -1526,9 +1530,7 @@ impl Mp4DemuxN {
         let samples = image.samples(&self.buf)?;
         let tracks = [image.track];
         self.resolve_ports(&tracks)?;
-        if self.bus.is_some() {
-            self.post_metadata(&tracks);
-        }
+        self.announce_metadata(&tracks);
         // the tiles of a grid share the item's track, each with its own place in the grid
         for (tile_track, sample) in samples {
             let track_id = tile_track.track_id;
@@ -1846,6 +1848,7 @@ impl Mp4DemuxN {
                 self.send_port_segment(port, out).await?;
             }
         }
+        self.held_tags.send(port, out).await?;
 
         self.silent_text.note_unit(port, sample.pts_ns);
         let mut data = sample.annexb;

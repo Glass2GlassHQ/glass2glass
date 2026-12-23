@@ -33,7 +33,7 @@ use g2g_core::{
     pcm_formats, AsyncElement, AudioFormat, BusHandle, BusMessage, ByteStreamEncoding, Caps,
     CapsConstraint, CapsSet, ChannelLayout, ConfigureOutcome, ElementMetadata, FrameTiming,
     G2gError, OutputSink, PadTemplate, PadTemplates, PipelinePacket, PropError, PropKind,
-    PropValue, PropertySpec, TagList, ANY_CHANNELS, ANY_SAMPLE_RATE,
+    PropValue, PropertySpec, TagList, TagScope, ANY_CHANNELS, ANY_SAMPLE_RATE,
 };
 
 use crate::codectag::{audio_from_stream_name, audio_stream_name};
@@ -44,6 +44,7 @@ use crate::riff::{
     chunks, padded_len, parse_info, read_fourcc, read_u16, read_u32, read_u64, FourCc,
     CHUNK_HEADER_LEN, FOURCC_LEN, INFO_FOURCC, LIST_FOURCC, RIFF_FOURCC, RIFF_HEADER_LEN,
 };
+use crate::streamtags::{announced, send_held};
 use crate::waveformat::{audio_format, sample_frame_len, tagged_audio};
 use g2g_mcu::adpcm::samples_per_block_channels;
 
@@ -298,6 +299,7 @@ pub struct WavParse {
     ds64_data_len: Option<u64>,
     // the `data` chunk has ended, the chunks after it are read for tags
     data_done: bool,
+    held_tags: Vec<PipelinePacket>,
     // the pad byte an odd-sized `data` chunk ends on
     data_pad: usize,
     // bytes of the `data` chunk pushed so far, which time the next buffer
@@ -368,15 +370,6 @@ impl WavParse {
         };
         if duration_ns > 0 {
             bus.try_post(BusMessage::DurationChanged { duration_ns });
-        }
-    }
-
-    fn post_tags(&self, tags: TagList) {
-        if let (Some(bus), false) = (&self.bus, tags.is_empty()) {
-            bus.try_post(BusMessage::Tag {
-                tags,
-                program: None,
-            });
         }
     }
 
@@ -475,7 +468,11 @@ impl WavParse {
                     Some(id3) => parse_id3v2(id3.body(&self.buf)),
                     None => TagList::new(),
                 };
-                self.post_tags(tags);
+                self.held_tags
+                    .extend(announced(tags, TagScope::Stream, self.bus.as_ref()));
+                if self.data_done {
+                    send_held(&mut self.held_tags, out).await?;
+                }
                 self.buf.drain(..total);
                 continue;
             }
@@ -506,6 +503,7 @@ impl WavParse {
                 self.data_len = self.data_remaining;
                 self.data_start = self.received - self.buf.len() as u64;
                 out.push(PipelinePacket::CapsChanged(format.caps())).await?;
+                send_held(&mut self.held_tags, out).await?;
                 if matches!(format.format, AudioFormat::Tagged(_)) {
                     let header = core::mem::take(&mut self.tagged_header);
                     let frame = self.next_frame(header, FrameTiming::default());

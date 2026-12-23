@@ -2,19 +2,14 @@
 //
 // SPDX-License-Identifier: MPL-2.0
 
-//! Tag inject: posts a hand-written tag list on the bus, the gst `taginject`
-//! analog. Use it to give a stream a title / artist a muxer downstream can
-//! write, or to exercise an application's tag handling without a tagged file.
+//! Tag inject: sends a hand-written tag list down the stream and posts it on
+//! the bus, the gst `taginject` analog. Use it to give a stream a title / artist
+//! a muxer downstream writes, or to exercise an application's tag handling
+//! without a tagged file.
 //!
-//! `tags` takes gst's taglist syntax, parsed by [`crate::tagproperty`].
-//!
-//! gst's `scope` property is not here: g2g's per-stream
-//! [`BusMessage::StreamTag`] names the stream it tags with an id from a
-//! `StreamCollection`, which this element has no way to know, so only the
-//! global scope ([`BusMessage::Tag`]) can be honoured.
-//!
-//! Without a bus the element is a pass-through: there is nowhere for the tags
-//! to go, and it says so on the debug log.
+//! `tags` takes gst's taglist syntax, parsed by [`crate::tagproperty`]. The bus
+//! message is a [`BusMessage::Tag`](g2g_core::BusMessage::Tag) for either
+//! `scope`, since the element knows no `StreamCollection` id to name the stream by.
 
 use core::future::Future;
 use core::pin::Pin;
@@ -24,12 +19,15 @@ use alloc::string::String;
 
 use g2g_core::log::{short_type_name, LogName, LogSource};
 use g2g_core::{
-    g2g_debug, AsyncElement, BusHandle, BusMessage, Caps, CapsConstraint, ConfigureOutcome,
-    ElementMetadata, G2gError, OutputSink, PipelinePacket, PropError, PropValue, PropertySpec,
-    TagList,
+    AsyncElement, BusHandle, Caps, CapsConstraint, ConfigureOutcome, ElementMetadata, G2gError,
+    OutputSink, PipelinePacket, PropError, PropKind, PropValue, PropertySpec, TagList, TagScope,
 };
 
+use crate::streamtags::announced;
 use crate::tagproperty::TagsProperty;
+
+const STREAM_SCOPE: &str = "stream";
+const GLOBAL_SCOPE: &str = "global";
 
 /// # Example
 ///
@@ -39,18 +37,37 @@ use crate::tagproperty::TagsProperty;
 /// // gst-launch equivalent: taginject tags="title=A Title,artist=Someone"
 /// let element = TagInject::new();
 /// ```
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct TagInject {
     tags: TagsProperty,
     bus: Option<BusHandle>,
     posted: bool,
+    scope: TagScope,
     configured: bool,
     log_name: LogName,
 }
 
+impl Default for TagInject {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl TagInject {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            tags: TagsProperty::default(),
+            bus: None,
+            posted: false,
+            scope: TagScope::Stream,
+            configured: false,
+            log_name: LogName::default(),
+        }
+    }
+
+    pub fn with_scope(mut self, scope: TagScope) -> Self {
+        self.scope = scope;
+        self
     }
 
     /// Attach the pipeline bus the tags are posted on.
@@ -64,24 +81,16 @@ impl TagInject {
         self.tags.tags()
     }
 
-    /// Post the tags, once, ahead of the first frame.
-    fn post_tags(&mut self) {
-        if self.posted || self.tags.tags().is_empty() {
-            return;
+    async fn announce_tags(&mut self, out: &mut dyn OutputSink) -> Result<(), G2gError> {
+        if self.posted {
+            return Ok(());
         }
         self.posted = true;
-        let Some(bus) = &self.bus else {
-            g2g_debug!(
-                self,
-                "no bus attached, so the {} injected tags go nowhere",
-                self.tags.tags().len()
-            );
-            return;
-        };
-        bus.try_post(BusMessage::Tag {
-            tags: self.tags.tags().clone(),
-            program: None,
-        });
+        let tags = self.tags.tags().clone();
+        if let Some(tags) = announced(tags, self.scope, self.bus.as_ref()) {
+            out.push(tags).await?;
+        }
+        Ok(())
     }
 }
 
@@ -95,7 +104,7 @@ impl AsyncElement for TagInject {
         ElementMetadata::new(
             "TagInject",
             "Generic",
-            "Posts hand-written stream metadata on the bus",
+            "Sends hand-written metadata down the stream and posts it on the bus",
             crate::AARON_BOXER,
         )
     }
@@ -129,7 +138,7 @@ impl AsyncElement for TagInject {
             }
             match packet {
                 PipelinePacket::DataFrame(frame) => {
-                    self.post_tags();
+                    self.announce_tags(out).await?;
                     out.push(PipelinePacket::DataFrame(frame)).await?;
                 }
                 PipelinePacket::Eos => {}
@@ -148,6 +157,14 @@ impl AsyncElement for TagInject {
     fn set_property(&mut self, name: &str, value: PropValue) -> Result<(), PropError> {
         match name {
             "tags" => self.tags.set(value.as_str().ok_or(PropError::Type)?),
+            "scope" => {
+                self.scope = match value.as_str().ok_or(PropError::Type)? {
+                    GLOBAL_SCOPE => TagScope::Global,
+                    STREAM_SCOPE => TagScope::Stream,
+                    _ => return Err(PropError::Value),
+                };
+                Ok(())
+            }
             _ => Err(PropError::Unknown),
         }
     }
@@ -155,6 +172,13 @@ impl AsyncElement for TagInject {
     fn get_property(&self, name: &str) -> Option<PropValue> {
         match name {
             "tags" => self.tags.value(),
+            "scope" => Some(PropValue::Str(
+                match self.scope {
+                    TagScope::Global => GLOBAL_SCOPE,
+                    TagScope::Stream => STREAM_SCOPE,
+                }
+                .into(),
+            )),
             _ => None,
         }
     }
@@ -181,4 +205,13 @@ impl LogSource for TagInject {
 }
 
 /// `TagInject`'s settable properties, named as gst `taginject`.
-static TAGINJECT_PROPS: &[PropertySpec] = &[TagsProperty::SPEC];
+static TAGINJECT_PROPS: &[PropertySpec] = &[
+    TagsProperty::SPEC,
+    PropertySpec::new(
+        "scope",
+        PropKind::Str,
+        "what the tags describe: stream, or global for the whole file",
+    )
+    .with_enum_values("stream | global")
+    .with_default(STREAM_SCOPE),
+];

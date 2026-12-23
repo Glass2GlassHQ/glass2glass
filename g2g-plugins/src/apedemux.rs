@@ -22,12 +22,13 @@ use alloc::vec::Vec;
 use g2g_core::frame::Frame;
 use g2g_core::log::short_type_name;
 use g2g_core::{
-    AsyncElement, BusHandle, BusMessage, Caps, CapsConstraint, ConfigureOutcome, ElementMetadata,
-    G2gError, OutputSink, PipelinePacket, TagList,
+    AsyncElement, BusHandle, Caps, CapsConstraint, ConfigureOutcome, ElementMetadata, G2gError,
+    OutputSink, PipelinePacket, TagList, TagScope,
 };
 
 use crate::apev2mux::{apev2_start_len, parse_apev2_tail, APE_FOOTER_LEN, APE_PREAMBLE, TAIL_HELD};
 use crate::id3::{parse_id3v1, ID3V1_LEN};
+use crate::streamtags::announced;
 
 /// # Example
 ///
@@ -125,13 +126,8 @@ impl ApeDemux {
             }
             tail.truncate(tail.len() - total);
         }
-        if !self.tags.is_empty() {
-            if let Some(bus) = &self.bus {
-                bus.try_post(BusMessage::Tag {
-                    tags: self.tags.clone(),
-                    program: None,
-                });
-            }
+        if let Some(tags) = announced(self.tags.clone(), TagScope::Stream, self.bus.as_ref()) {
+            out.push(tags).await?;
         }
         tail.extend_from_slice(&id3v1);
         self.emit(tail, out).await

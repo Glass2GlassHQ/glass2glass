@@ -35,9 +35,9 @@ use g2g_core::frame::Frame;
 use g2g_core::runtime::{ElementSeekRoute, SeekController};
 use g2g_core::time::ticks_to_ns;
 use g2g_core::{
-    AsyncElement, AudioFormat, BusHandle, BusMessage, Caps, CapsConstraint, ConfigureOutcome,
-    ElementMetadata, FrameTiming, G2gError, OutputSink, PadTemplate, PadTemplates, PipelinePacket,
-    Tag, TagList,
+    AsyncElement, AudioFormat, BusHandle, Caps, CapsConstraint, ConfigureOutcome, ElementMetadata,
+    FrameTiming, G2gError, OutputSink, PadTemplate, PadTemplates, PipelinePacket, Tag, TagList,
+    TagScope,
 };
 
 use crate::demuxseek::DemuxSeek;
@@ -45,6 +45,7 @@ use crate::flactag::{metadata_blocks, FLAC_MARKER};
 use crate::frame_clock::FrameClock;
 use crate::id3::LeadingId3v2;
 use crate::mpegcrc::crc16_update;
+use crate::streamtags::announced;
 use crate::vorbiscomment::{
     parse_comment_body, parse_flac_picture, FLAC_COMMENT_BLOCK_TYPE, FLAC_PICTURE_BLOCK_TYPE,
 };
@@ -216,15 +217,6 @@ impl FlacParse {
         Ok(())
     }
 
-    fn post_tags(&self) {
-        if let (Some(bus), false) = (&self.bus, self.tags.is_empty()) {
-            bus.try_post(BusMessage::Tag {
-                tags: self.tags.clone(),
-                program: None,
-            });
-        }
-    }
-
     /// Consume as much of `buf` as is settled: the header once its last
     /// metadata block is complete, then every frame whose end (the next
     /// validated sync) has arrived.
@@ -250,7 +242,11 @@ impl FlacParse {
             let tags = header_tags(&self.buf[..header_len])?;
             if tags != self.tags {
                 self.tags = tags;
-                self.post_tags();
+                if let Some(tags) =
+                    announced(self.tags.clone(), TagScope::Stream, self.bus.as_ref())
+                {
+                    out.push(tags).await?;
+                }
             }
             let header: Vec<u8> = self.buf.drain(..header_len).collect();
             self.headers_sent += 1;

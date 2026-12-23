@@ -249,6 +249,9 @@ fn frame_to_tag(id: &[u8], data: &[u8]) -> Option<Tag> {
     if id == b"APIC" {
         return picture_frame_tag(data);
     }
+    if id == b"TXXX" {
+        return user_text_frame_tag(data);
+    }
     let text = decode_text(data)?;
     if text.is_empty() {
         return None;
@@ -269,6 +272,21 @@ fn frame_to_tag(id: &[u8], data: &[u8]) -> Option<Tag> {
         _ => return None,
     };
     Some(tag)
+}
+
+// an encoding byte, a terminated description, the value
+fn user_text_frame_tag(data: &[u8]) -> Option<Tag> {
+    let (&encoding, text) = data.split_first()?;
+    let value = after_terminated_text(text, encoding)?;
+    let decoded = |text: &[u8]| {
+        let field = [&[encoding], text].concat();
+        decode_text(&field).filter(|text| !text.is_empty())
+    };
+    let description = &text[..text.len() - value.len()];
+    Some(Tag::from_key_value(
+        &decoded(description)?,
+        &decoded(value)?,
+    ))
 }
 
 // an encoding byte, a terminated Latin-1 media type, a picture type byte, a terminated description, the picture

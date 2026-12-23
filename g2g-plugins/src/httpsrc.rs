@@ -47,7 +47,7 @@ use g2g_core::runtime::{
 use g2g_core::{
     g2g_error, BusHandle, BusMessage, Caps, CapsConstraint, CapsSet, ConfigureOutcome,
     ElementMetadata, FrameTiming, G2gError, HardwareError, HttpTransportFailure, OutputSink,
-    PipelinePacket, PropError, PropKind, PropValue, PropertySpec, TagList,
+    PipelinePacket, PropError, PropKind, PropValue, PropertySpec, TagList, TagScope,
 };
 use reqwest::cookie::Jar;
 use reqwest::header::{CONTENT_RANGE, RANGE};
@@ -56,6 +56,7 @@ use reqwest::StatusCode;
 use crate::bytestream::{DeclaredSourceCaps, CAPS_PROPERTY};
 use crate::httperror::http_err;
 use crate::icy::{station_tags, IcyDemux, ICY_METADATA_REQUEST_HEADER};
+use crate::streamtags::announced;
 
 fn cookie_pairs(cookies: &str) -> impl Iterator<Item = &str> {
     cookies
@@ -139,23 +140,32 @@ struct Body {
     response: reqwest::Response,
     icy: Option<IcyDemux>,
     bus: Option<BusHandle>,
+    unsent_tags: Vec<PipelinePacket>,
 }
 
 impl Body {
     fn new(response: reqwest::Response, bus: Option<BusHandle>) -> Self {
         let icy = IcyDemux::from_headers(response.headers());
-        let body = Self { response, icy, bus };
-        body.post(station_tags(body.response.headers()));
+        let mut body = Self {
+            response,
+            icy,
+            bus,
+            unsent_tags: Vec::new(),
+        };
+        body.announce(station_tags(body.response.headers()));
         body
     }
 
-    fn post(&self, tags: TagList) {
-        if let Some(bus) = self.bus.as_ref().filter(|_| !tags.is_empty()) {
-            bus.try_post(BusMessage::Tag {
-                tags,
-                program: None,
-            });
+    fn announce(&mut self, tags: TagList) {
+        self.unsent_tags
+            .extend(announced(tags, TagScope::Stream, self.bus.as_ref()));
+    }
+
+    async fn send_tags(&mut self, out: &mut dyn OutputSink) -> Result<(), G2gError> {
+        for tags in self.unsent_tags.drain(..) {
+            out.push(tags).await?;
         }
+        Ok(())
     }
 
     // empty for a chunk of metadata alone, `None` at the end of the body
@@ -169,7 +179,7 @@ impl Body {
         let mut posted = Vec::new();
         let audio = icy.audio_of(&bytes, &mut posted);
         for tags in posted {
-            self.post(tags);
+            self.announce(tags);
         }
         Ok(Some(audio))
     }
@@ -265,6 +275,7 @@ impl HttpSrc {
                 let Some(bytes) = body.chunk().await? else {
                     return Ok(BodyEnd::Complete);
                 };
+                body.send_tags(out).await?;
                 if !bytes.is_empty() {
                     Self::push_chunk(out, bytes, sequence).await?;
                 }
@@ -326,6 +337,7 @@ impl HttpSrc {
                     return Ok(BodyEnd::Sought);
                 }
                 buffered -= chunk.len();
+                body.send_tags(out).await?;
                 Self::push_chunk(out, chunk, sequence).await?;
                 while !ended && buffered < target {
                     match tokio::time::timeout(Duration::ZERO, body.chunk()).await {

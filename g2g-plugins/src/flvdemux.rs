@@ -40,10 +40,10 @@ use g2g_core::frame::Frame;
 
 use g2g_core::runtime::{ElementSeekRoute, SeekController};
 use g2g_core::{
-    AsyncElement, AudioFormat, BusHandle, BusMessage, ByteStreamEncoding, Caps, CapsConstraint,
-    CapsSet, ConfigureOutcome, ElementMetadata, FrameTiming, G2gError, MultiOutputElement,
-    MultiOutputSink, OutputSink, PadTemplate, PadTemplates, PipelinePacket, PropError, PropKind,
-    PropValue, PropertySpec, Tag, TagList, VideoCodec,
+    AsyncElement, AudioFormat, BusHandle, ByteStreamEncoding, Caps, CapsConstraint, CapsSet,
+    ConfigureOutcome, ElementMetadata, FrameTiming, G2gError, MultiOutputElement, MultiOutputSink,
+    OutputSink, PadTemplate, PadTemplates, PipelinePacket, PropError, PropKind, PropValue,
+    PropertySpec, Tag, TagList, TagScope, VideoCodec,
 };
 
 use crate::aacparse::{adts_from_asc, audio_specific_config_info, is_raw_aac_config};
@@ -59,6 +59,7 @@ use crate::flacparse::{native_header_from_streaminfo, parse_streaminfo};
 use crate::flv::{tail_duration_ns, FlvCodec, FlvDemuxer, FlvTrack, FlvUnit, LEGACY_AUDIO_TRACK};
 use crate::opusparse::{parse_opus_head, OPUS_RATE_HZ};
 use crate::outputselector::push_to_every_port;
+use crate::streamtags::{announced, send_held, HeldTags};
 
 /// Which elementary stream an [`FlvDemux`] instance forwards. An FLV stream
 /// interleaves one video and one audio track; this element has one output pad, so
@@ -150,6 +151,7 @@ pub struct FlvDemux {
     emitted: u64,
     bus: Option<BusHandle>,
     tags_posted: bool,
+    held_tags: Vec<PipelinePacket>,
     emitter: StreamEmitter,
     /// Seek support: app time seeks drive an upstream byte-seek and a
     /// re-sync. Inert unless `with_seek` wired the controllers.
@@ -380,6 +382,7 @@ impl FlvDemux {
             emitted: 0,
             bus: None,
             tags_posted: false,
+            held_tags: Vec::new(),
             emitter: StreamEmitter::new(FlvStream::H264, LEGACY_AUDIO_TRACK),
             seek: DemuxSeek::default(),
         }
@@ -421,24 +424,12 @@ impl FlvDemux {
         self
     }
 
-    /// Parse the `onMetaData` body into tags and post them once a bus is attached.
-    fn maybe_post_tags(&mut self) {
-        if self.tags_posted || self.bus.is_none() {
-            return;
-        }
-        let tags = match self.demux.metadata() {
-            Some(meta) => parse_on_metadata(meta),
-            None => return,
-        };
-        self.tags_posted = true;
-        if !tags.is_empty() {
-            if let Some(bus) = &self.bus {
-                bus.try_post(BusMessage::Tag {
-                    tags,
-                    program: None,
-                });
-            }
-        }
+    fn announce_tags(&mut self) {
+        self.held_tags.extend(opening_tags(
+            &self.demux,
+            &mut self.tags_posted,
+            self.bus.as_ref(),
+        ));
     }
 
     /// The elementary stream this instance forwards.
@@ -554,6 +545,7 @@ impl FlvDemux {
                 if let Some(caps) = emitted.caps {
                     out.push(PipelinePacket::CapsChanged(caps)).await?;
                 }
+                send_held(&mut self.held_tags, out).await?;
                 for (payload, timing) in emitted.payloads {
                     let frame = Frame::from_system_bytes(payload, timing, self.emitted);
                     self.emitted += 1;
@@ -652,7 +644,7 @@ impl AsyncElement for FlvDemux {
                         .domain
                         .require_system_slice(g2g_core::log::short_type_name::<Self>())?;
                     self.demux.push_data(slice);
-                    self.maybe_post_tags();
+                    self.announce_tags();
                     self.emitter.sync_configs(&self.demux);
                     let units = self.demux.take_units();
                     self.emit_units(units, out).await?;
@@ -678,7 +670,7 @@ impl AsyncElement for FlvDemux {
                     // Emit any final access units. The runner's transform arm
                     // forwards the EOS itself, so pushing it here would double it
                     // (the second hits a closed sink under a full link).
-                    self.maybe_post_tags();
+                    self.announce_tags();
                     self.emitter.sync_configs(&self.demux);
                     let units = self.demux.take_units();
                     self.emit_units(units, out).await?;
@@ -715,6 +707,20 @@ impl AsyncElement for FlvDemux {
             _ => None,
         }
     }
+}
+
+// the `onMetaData` tags, the first time they are there
+fn opening_tags(
+    demux: &FlvDemuxer,
+    tags_posted: &mut bool,
+    bus: Option<&BusHandle>,
+) -> Option<PipelinePacket> {
+    if *tags_posted {
+        return None;
+    }
+    let metadata = demux.metadata()?;
+    *tags_posted = true;
+    announced(parse_on_metadata(metadata), TagScope::Global, bus)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -784,6 +790,9 @@ pub struct FlvDemuxN {
     metadata_duration_ns: Option<u64>,
     tail_duration_ns: Option<u64>,
     tail: TailRead,
+    bus: Option<BusHandle>,
+    tags_posted: bool,
+    held_tags: HeldTags,
 }
 
 impl FlvDemuxN {
@@ -806,6 +815,9 @@ impl FlvDemuxN {
             metadata_duration_ns: None,
             tail_duration_ns: None,
             tail: TailRead::default(),
+            bus: None,
+            tags_posted: false,
+            held_tags: HeldTags::new(ports.len()),
         }
     }
 
@@ -871,6 +883,7 @@ impl FlvDemuxN {
         if let Some(caps) = emitted.caps {
             out.push_to(port, PipelinePacket::CapsChanged(caps)).await?;
         }
+        self.held_tags.send(port, out).await?;
         for (payload, timing) in emitted.payloads {
             let frame = Frame::from_system_bytes(payload, timing, self.emitted);
             self.emitted += 1;
@@ -881,6 +894,10 @@ impl FlvDemuxN {
 }
 
 impl MultiOutputElement for FlvDemuxN {
+    fn set_bus(&mut self, bus: BusHandle) {
+        self.bus = Some(bus);
+    }
+
     type ProcessFuture<'a>
         = Pin<Box<dyn Future<Output = Result<(), G2gError>> + 'a>>
     where
@@ -956,6 +973,8 @@ impl MultiOutputElement for FlvDemuxN {
                         self.demux = FlvDemuxer::new();
                         return Ok(());
                     }
+                    let tags = opening_tags(&self.demux, &mut self.tags_posted, self.bus.as_ref());
+                    self.held_tags.hold_for_every_port(tags);
                     self.route_units(units, out).await?;
                 }
                 PipelinePacket::Flush if self.tail.takes_flush() => {}
@@ -1683,7 +1702,7 @@ mod tests {
 
     #[tokio::test]
     async fn posts_on_metadata_tags_on_the_bus() {
-        use g2g_core::Bus;
+        use g2g_core::{Bus, BusMessage};
         let (bus, handle) = Bus::new(8);
         let meta = on_metadata(&[
             ("width", amf0_number(640.0)),

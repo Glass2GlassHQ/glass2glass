@@ -69,7 +69,7 @@ use g2g_core::{
     Caps, CapsConstraint, CapsSet, ConfigureOutcome, Dim, ElementMetadata, FrameTiming, G2gError,
     LatencyReport, MultiOutputElement, MultiOutputSink, OutputSink, PadTemplate, PadTemplates,
     PipelinePacket, PropError, PropKind, PropValue, PropertySpec, Segment, Stream,
-    StreamCollection, StreamType, TagList, VideoCodec,
+    StreamCollection, StreamType, TagList, TagScope, VideoCodec,
 };
 
 use crate::demuxseek::{Admitted, DemuxSeek, TailRead};
@@ -80,6 +80,7 @@ use crate::ogg::{
 };
 use crate::opusparse::packet_samples as opus_packet_samples;
 use crate::outputselector::push_to_every_port;
+use crate::streamtags::{announced, send_held, tags_packet, HeldTags};
 use crate::typefind::framerate_within_placeholder;
 use crate::vorbiscomment::parse_vorbis_comment;
 
@@ -329,6 +330,7 @@ pub struct OggDemux {
     /// The chain whose VorbisComment tags have been posted, so each physical
     /// stream's metadata posts once.
     tags_posted: Option<u32>,
+    held_tags: Vec<PipelinePacket>,
     /// The logical stream to emit (`stream` property): Opus, Flac for the
     /// Ogg-FLAC mapping, Vorbis, VP8 or Theora. A file with no stream of that
     /// codec fails loud. `None` emits the file's first stream of the output's kind.
@@ -359,6 +361,7 @@ impl OggDemux {
             emitted: 0,
             bus: None,
             tags_posted: None,
+            held_tags: Vec::new(),
             selection: None,
             output_kind: PadKind::Any,
             emitter: StreamEmitter::default(),
@@ -532,21 +535,15 @@ impl OggDemux {
     async fn emit_ready(&mut self, out: &mut dyn OutputSink) -> Result<(), G2gError> {
         // Surface the stream's metadata once per chain, as soon as its comment
         // header lands (a chained file's next physical stream has its own).
-        if self.tags_posted != Some(self.demux.chain()) && self.bus.is_some() {
+        if self.tags_posted != Some(self.demux.chain()) {
             let comment = self
                 .selected()
                 .and_then(|i| self.demux.streams()[i].comment_header());
             if let Some(comment) = comment {
                 let tags = parse_vorbis_comment(comment);
                 self.tags_posted = Some(self.demux.chain());
-                if !tags.is_empty() {
-                    if let Some(bus) = &self.bus {
-                        bus.try_post(BusMessage::Tag {
-                            tags,
-                            program: None,
-                        });
-                    }
-                }
+                self.held_tags
+                    .extend(announced(tags, TagScope::Stream, self.bus.as_ref()));
             }
         }
         // Drain every logical bitstream (an unselected one must not accumulate
@@ -589,6 +586,9 @@ impl OggDemux {
             }
             if let Some(seg) = ready.segment {
                 out.push(PipelinePacket::Segment(seg)).await?;
+            }
+            if !ready.frames.is_empty() {
+                send_held(&mut self.held_tags, out).await?;
             }
             for (payload, timing, config) in ready.frames {
                 // M362 seek: every audio packet and every VP8 keyframe is a resync
@@ -1462,6 +1462,7 @@ pub struct OggDemuxN {
     /// Whether the tags of the bitstream in each slot of that chain have been
     /// posted.
     tags_posted: Vec<bool>,
+    held_tags: HeldTags,
     emitted: u64,
     // a page's packets emit only once the whole page has parsed
     held_page_ns: Vec<Option<u64>>,
@@ -1568,6 +1569,7 @@ impl OggDemuxN {
         );
         let emitters = (0..ports.len()).map(|_| StreamEmitter::default()).collect();
         let held_page_ns = alloc::vec![None; ports.len()];
+        let held_tags = HeldTags::new(ports.len());
         Self {
             demux: OggDemuxer::new(),
             ports,
@@ -1576,6 +1578,7 @@ impl OggDemuxN {
             collection_posted: None,
             tags_chain: None,
             tags_posted: Vec::new(),
+            held_tags,
             emitted: 0,
             held_page_ns,
             seek: DemuxSeek::default(),
@@ -1664,15 +1667,16 @@ impl OggDemuxN {
         }
     }
 
-    /// Post each stream's VorbisComment metadata as a [`BusMessage::StreamTag`],
-    /// once per chain, as its comment header lands.
-    fn post_tags(&mut self) {
+    /// Post each stream's VorbisComment metadata as a [`BusMessage::StreamTag`]
+    /// and send it on the stream's port, once per chain, as its comment header
+    /// lands.
+    fn announce_tags(&mut self) {
         let chain = self.demux.chain();
         if self.tags_chain != Some(chain) {
             self.tags_chain = Some(chain);
             self.tags_posted.clear();
         }
-        let mut fresh: Vec<(alloc::string::String, TagList)> = Vec::new();
+        let mut fresh: Vec<(usize, TagList)> = Vec::new();
         for stream in self.demux.streams().iter().filter(|s| s.chain() == chain) {
             let slot = stream.slot();
             if self.tags_posted.len() <= slot {
@@ -1687,12 +1691,20 @@ impl OggDemuxN {
             self.tags_posted[slot] = true;
             let tags = parse_vorbis_comment(comment);
             if !tags.is_empty() {
-                fresh.push((stream_id(slot), tags));
+                fresh.push((slot, tags));
             }
         }
-        if let Some(bus) = &self.bus {
-            for (stream_id, tags) in fresh {
-                bus.try_post(BusMessage::StreamTag { stream_id, tags });
+        for (slot, tags) in fresh {
+            if let Some(bus) = &self.bus {
+                bus.try_post(BusMessage::StreamTag {
+                    stream_id: stream_id(slot),
+                    tags: tags.clone(),
+                });
+            }
+            let port = self.ports.iter().position(|port| port.stream == slot);
+            if let Some(port) = port {
+                self.held_tags
+                    .hold(port, tags_packet(tags, TagScope::Stream));
             }
         }
     }
@@ -1821,8 +1833,8 @@ impl MultiOutputElement for OggDemuxN {
             }
             if self.bus.is_some() {
                 self.post_stream_collection();
-                self.post_tags();
             }
+            self.announce_tags();
             // Drain every logical bitstream first: one no port carries must not
             // accumulate packets for the length of the file.
             let drained: Vec<(usize, Vec<Vec<u8>>)> = (0..self.demux.streams().len())
@@ -1868,6 +1880,9 @@ impl MultiOutputElement for OggDemuxN {
                 }
                 if let Some(seg) = ready.segment {
                     out.push_to(port, PipelinePacket::Segment(seg)).await?;
+                }
+                if !ready.frames.is_empty() {
+                    self.held_tags.send(port, out).await?;
                 }
                 let video = is_video_codec(self.ports[port].codec);
                 for (payload, timing, config) in ready.frames {

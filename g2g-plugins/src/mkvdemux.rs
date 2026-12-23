@@ -50,12 +50,14 @@ use g2g_core::{
     Caps, CapsConstraint, CapsSet, ConfigureOutcome, Dim, ElementMetadata, FrameTiming, G2gError,
     MultiOutputElement, MultiOutputSink, OutputSink, PadTemplate, PadTemplates, PipelinePacket,
     ProResVariant, PropError, PropKind, PropValue, PropertySpec, Rate, RawVideoFormat, Segment,
-    Stream, StreamCollection, StreamType, SubPictureFormat, TagList, TextFormat, VideoCodec,
+    Stream, StreamCollection, StreamType, SubPictureFormat, TagList, TagScope, TextFormat,
+    VideoCodec,
 };
 
 use crate::avidemux::pcm_alternatives;
 use crate::codectag::{tagged_stream_name, TaggedStream};
 use crate::outputselector::push_to_every_port;
+use crate::streamtags::{tags_packet, HeldTags};
 
 use crate::aacparse::{adts_from_asc, is_raw_aac_config};
 use crate::demuxseek::{DemuxSeek, SharedSegment};
@@ -545,10 +547,10 @@ impl MkvDemux {
 
     /// Post any tags parsed since the last call: whole-stream ones as a
     /// [`BusMessage::Tag`], `Targets`-scoped ones as a [`BusMessage::StreamTag`].
-    /// A no-op without a bus attached or when nothing new has been parsed.
-    fn post_tags(&mut self) {
-        self.metadata.post(&self.demux, self.bus.as_ref());
+    /// Returns them for the output pad, none when nothing new has been parsed.
+    fn post_tags(&mut self) -> FreshTags {
         self.metadata.post_chapters(&self.demux, self.bus.as_ref());
+        self.metadata.post(&self.demux, self.bus.as_ref())
     }
 
     /// Announce every elementary stream the container declares as a
@@ -715,8 +717,8 @@ impl MkvDemux {
         if self.bus.is_some() {
             // Collection first: a per-track tag names a stream id from it.
             self.post_stream_collection();
-            self.post_tags();
         }
+        let fresh_tags = self.post_tags();
         // Honor an app stream selection before computing this batch's caps, so the
         // switch (and its CapsChanged) takes effect for the frames forwarded now.
         self.apply_stream_selection();
@@ -739,6 +741,16 @@ impl MkvDemux {
             if self.last_caps.as_ref() != Some(&caps) {
                 out.push(PipelinePacket::CapsChanged(caps.clone())).await?;
                 self.last_caps = Some(caps);
+            }
+        }
+        if let Some(tags) = tags_packet(fresh_tags.global, TagScope::Global) {
+            out.push(tags).await?;
+        }
+        for (track, tags) in fresh_tags.per_track {
+            if let Some(tags) =
+                tags_packet(tags, TagScope::Stream).filter(|_| Some(track) == selected_track)
+            {
+                out.push(tags).await?;
             }
         }
         for f in self.demux.take_frames() {
@@ -1434,34 +1446,44 @@ fn stream_time_duration(demux: &MatroskaDemuxer, stream_start_ns: Option<u64>) -
     Some(demux.presented_end_ns()?.saturating_sub(stream_start_ns?))
 }
 
+// the tags parsed since the last call, for the elements downstream
+#[derive(Debug, Default)]
+struct FreshTags {
+    global: TagList,
+    // by track number
+    per_track: Vec<(u64, TagList)>,
+}
+
 impl MetadataPoster {
-    /// Post whatever the demuxer has parsed since the last call; a no-op when
-    /// nothing is new.
-    fn post(&mut self, demux: &MatroskaDemuxer, bus: Option<&BusHandle>) {
+    /// Post whatever the demuxer has parsed since the last call, and return it;
+    /// a no-op when nothing is new.
+    fn post(&mut self, demux: &MatroskaDemuxer, bus: Option<&BusHandle>) -> FreshTags {
+        let mut fresh_tags = FreshTags::default();
         let total = demux.tags().len();
         if total > self.posted {
             let fresh: TagList = demux.tags().tags()[self.posted..].iter().cloned().collect();
             self.posted = total;
             if let Some(bus) = bus {
                 bus.try_post(BusMessage::Tag {
-                    tags: fresh,
+                    tags: fresh.clone(),
                     program: None,
                 });
             }
+            fresh_tags.global = fresh;
         }
         // A track-scoped group needs `Tracks` to map its UID to a stream id; hold
         // it until they parse rather than dropping it (element order is the
         // file's choice).
         if demux.tracks().is_empty() {
-            return;
+            return fresh_tags;
         }
-        let mut fresh: Vec<(alloc::string::String, TagList)> = Vec::new();
+        let fresh = &mut fresh_tags.per_track;
         // TrackEntry metadata first: it is declared with the track itself, so it
         // leads the stream's tag list.
         let entries = demux.track_entry_tags();
         if entries.len() > self.entry_posted {
             for (number, tags) in &entries[self.entry_posted..] {
-                merge_stream_tags(&mut fresh, stream_id(*number), tags);
+                merge_stream_tags(fresh, *number, tags);
             }
             self.entry_posted = entries.len();
         }
@@ -1469,16 +1491,20 @@ impl MetadataPoster {
         if scoped.len() > self.track_posted {
             for (uid, tags) in &scoped[self.track_posted..] {
                 if let Some(track) = demux.tracks().iter().find(|t| t.uid == *uid && t.uid != 0) {
-                    merge_stream_tags(&mut fresh, stream_id(track.number), tags);
+                    merge_stream_tags(fresh, track.number, tags);
                 }
             }
             self.track_posted = scoped.len();
         }
         if let Some(bus) = bus {
-            for (stream_id, tags) in fresh {
-                bus.try_post(BusMessage::StreamTag { stream_id, tags });
+            for (number, tags) in fresh {
+                bus.try_post(BusMessage::StreamTag {
+                    stream_id: stream_id(*number),
+                    tags: tags.clone(),
+                });
             }
         }
+        fresh_tags
     }
 
     /// Post the Segment `Info` `Duration`, measured from the stream's first
@@ -1519,17 +1545,13 @@ impl MetadataPoster {
     }
 }
 
-/// Append `tags` to `out`'s entry for `id`, or add one, so a stream's tags from
+/// Append `tags` to `out`'s entry for `track`, or add one, so a stream's tags from
 /// both sources post as a single message.
-fn merge_stream_tags(
-    out: &mut Vec<(alloc::string::String, TagList)>,
-    id: alloc::string::String,
-    tags: &TagList,
-) {
-    let slot = match out.iter_mut().find(|(existing, _)| *existing == id) {
+fn merge_stream_tags(out: &mut Vec<(u64, TagList)>, track: u64, tags: &TagList) {
+    let slot = match out.iter_mut().find(|(existing, _)| *existing == track) {
         Some((_, list)) => list,
         None => {
-            out.push((id, TagList::new()));
+            out.push((track, TagList::new()));
             &mut out.last_mut().expect("just pushed").1
         }
     };
@@ -1751,6 +1773,7 @@ pub struct MkvDemuxN {
     port_caps: Vec<Option<Caps>>,
     /// Whether port `i` has emitted its opening `CapsChanged` yet.
     announced: Vec<bool>,
+    held_tags: HeldTags,
     /// Whether port `i` has forwarded its track's `CodecPrivate` in band yet
     /// (see [`config_headers`]). Re-armed on a flush, like the caps.
     config_sent: Vec<bool>,
@@ -1782,6 +1805,7 @@ impl MkvDemuxN {
             "MkvDemuxN needs at least one output port"
         );
         let announced = alloc::vec![false; ports.len()];
+        let held_tags = HeldTags::new(ports.len());
         let config_sent = alloc::vec![false; ports.len()];
         let port_tracks = alloc::vec![None; ports.len()];
         let port_caps = alloc::vec![None; ports.len()];
@@ -1794,6 +1818,7 @@ impl MkvDemuxN {
             port_tracks,
             port_caps,
             announced,
+            held_tags,
             config_sent,
             segment,
             bus: None,
@@ -1968,6 +1993,7 @@ impl MkvDemuxN {
             out.push_to(port, PipelinePacket::CapsChanged(caps)).await?;
             self.announced[port] = true;
         }
+        self.held_tags.send(port, out).await?;
         // The track's decoder-init bytes lead its audio on this
         // port, once (FLAC STREAMINFO, Opus `OpusHead`).
         if !self.config_sent[port] {
@@ -2022,10 +2048,25 @@ impl MkvDemuxN {
 
     /// Post the container's tags the way [`MkvDemux::post_tags`] does: the
     /// whole-stream ones as [`BusMessage::Tag`], the `Targets`-scoped ones as
-    /// [`BusMessage::StreamTag`] per track.
-    fn post_tags(&mut self) {
-        self.metadata.post(&self.demux, self.bus.as_ref());
+    /// [`BusMessage::StreamTag`] per track. The whole-stream ones go to every
+    /// port, a track's to the port that carries it.
+    fn announce_tags(&mut self) {
         self.metadata.post_chapters(&self.demux, self.bus.as_ref());
+        let fresh_tags = self.metadata.post(&self.demux, self.bus.as_ref());
+        self.held_tags
+            .hold_for_every_port(tags_packet(fresh_tags.global, TagScope::Global));
+        for (track, tags) in fresh_tags.per_track {
+            let port = self
+                .demux
+                .tracks()
+                .iter()
+                .find(|entry| entry.number == track)
+                .and_then(|entry| self.port_for_track(entry.codec, track));
+            if let Some(port) = port {
+                self.held_tags
+                    .hold(port, tags_packet(tags, TagScope::Stream));
+            }
+        }
     }
 }
 
@@ -2109,11 +2150,11 @@ impl MultiOutputElement for MkvDemuxN {
                     self.demux.push_data(slice);
                     if self.bus.is_some() {
                         self.post_stream_collection();
-                        self.post_tags();
                     }
                     // Honor an app selection before routing this batch, so a re-map
                     // (and its re-armed CapsChanged) takes effect for the frames now.
                     self.apply_stream_selection();
+                    self.announce_tags();
                     for (&stream, &track_number) in self.ports.iter().zip(&self.port_tracks) {
                         reject_undecodable_encoding(&self.demux, stream, track_number)?;
                     }

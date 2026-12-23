@@ -32,9 +32,12 @@ use g2g_core::{
     AsyncElement, AudioFormat, BusHandle, BusMessage, ByteStreamEncoding, Caps, CapsConstraint,
     CapsSet, ConfigureOutcome, Dim, ElementMetadata, FrameMetaSet, G2gError, MultiOutputElement,
     MultiOutputSink, OutputSink, PadTemplate, PadTemplates, PropError, PropKind, PropValue,
-    PropertySpec, RawVideoFormat, Stream, StreamCollection, StreamType, VideoCodec, ANY_CHANNELS,
-    ANY_SAMPLE_RATE,
+    PropertySpec, RawVideoFormat, Stream, StreamCollection, StreamType, TagScope, VideoCodec,
+    ANY_CHANNELS, ANY_SAMPLE_RATE,
 };
+
+use crate::outputselector::push_to_every_port;
+use crate::streamtags::announced;
 
 use g2g_core::runtime::{ElementSeekRoute, SeekController};
 
@@ -50,7 +53,6 @@ use crate::codectag::{
     audio_from_stream_name, audio_stream_name, video_from_stream_name, video_stream_name,
 };
 use crate::demuxseek::{Admitted, DemuxSeek};
-use crate::outputselector::push_to_every_port;
 use crate::typefind::{container_video_caps, PLACEHOLDER_FRAMERATE};
 use crate::uncompressedvideo::{
     copy_raw_video_frame, raw_video_caps, raw_video_formats, raw_video_placeholder_caps,
@@ -674,15 +676,12 @@ impl AviDemux {
             if let Some(collection) = stream_collection(&file) {
                 bus.try_post(BusMessage::StreamCollection(collection));
             }
-            if !file.tags.is_empty() {
-                bus.try_post(BusMessage::Tag {
-                    tags: file.tags.clone(),
-                    program: None,
-                });
-            }
         }
         let caps = real_caps(&file.streams[selected].kind).ok_or(G2gError::CapsMismatch)?;
         out.push(PipelinePacket::CapsChanged(caps)).await?;
+        if let Some(tags) = announced(file.tags.clone(), TagScope::Global, self.bus.as_ref()) {
+            out.push(tags).await?;
+        }
         for emitted in emittable(&self.buffer, &file, &[selected]) {
             let frame = emitted.into_frame(self.sequence);
             self.sequence += 1;
@@ -962,12 +961,6 @@ impl AviDemuxN {
             if let Some(collection) = stream_collection(file) {
                 bus.try_post(BusMessage::StreamCollection(collection));
             }
-            if !file.tags.is_empty() {
-                bus.try_post(BusMessage::Tag {
-                    tags: file.tags.clone(),
-                    program: None,
-                });
-            }
         }
         self.duration_ns = file.duration_ns();
         self.seek.set_duration(self.duration_ns);
@@ -978,6 +971,9 @@ impl AviDemuxN {
                 .and_then(|s| real_caps(&s.kind))
                 .ok_or(G2gError::CapsMismatch)?;
             out.push_to(port, PipelinePacket::CapsChanged(caps)).await?;
+        }
+        if let Some(tags) = announced(file.tags.clone(), TagScope::Global, self.bus.as_ref()) {
+            push_to_every_port(tags, out).await?;
         }
         Ok(())
     }

@@ -39,7 +39,7 @@ use g2g_core::{
     CapsConstraint, CapsSet, ConfigureOutcome, Dim, ElementMetadata, FrameTiming, G2gError,
     LatencyReport, MultiOutputElement, MultiOutputSink, PadTemplate, PadTemplates, PipelinePacket,
     PropError, PropKind, PropValue, PropertySpec, Rate, Segment, St2038Alignment, Stream,
-    StreamCollection, StreamType, SubPictureFormat, Tag, TagList, VideoCodec,
+    StreamCollection, StreamType, SubPictureFormat, Tag, TagList, TagScope, VideoCodec,
 };
 
 use crate::demuxseek::{DemuxSeek, TailRead};
@@ -60,6 +60,7 @@ use crate::outputselector::push_to_every_port;
 #[cfg(feature = "sample-aes")]
 use crate::sampleaes::{SampleAesCodec, SampleAesKeys};
 use crate::silenttext::SilentTextPorts;
+use crate::streamtags::{tags_packet, HeldTags};
 use crate::typefind::{elementary_video_caps, sized_by_sps};
 use crate::video_pts_synth::LeadingUnits;
 
@@ -95,6 +96,20 @@ struct TagPoster {
     eit_generation_posted: u64,
 }
 
+fn service_tags(service: &crate::mpegts::ServiceInfo) -> TagList {
+    let mut list = TagList::new();
+    if !service.name.is_empty() {
+        list.push(Tag::Title(service.name.clone()));
+    }
+    if !service.provider.is_empty() {
+        list.push(Tag::Other {
+            key: TAG_KEY_SERVICE_PROVIDER.into(),
+            value: service.provider.clone(),
+        });
+    }
+    list
+}
+
 impl TagPoster {
     /// Post whatever the demuxer has parsed since the last call; a no-op until the
     /// SDT / PMT parse, and once each thereafter. Takes the demuxer by `&mut`
@@ -102,16 +117,7 @@ impl TagPoster {
     fn post(&mut self, demux: &mut TsDemuxer, bus: Option<&BusHandle>) {
         if !self.service_posted {
             for (program, service) in demux.services() {
-                let mut list = TagList::new();
-                if !service.name.is_empty() {
-                    list.push(Tag::Title(service.name.clone()));
-                }
-                if !service.provider.is_empty() {
-                    list.push(Tag::Other {
-                        key: TAG_KEY_SERVICE_PROVIDER.into(),
-                        value: service.provider.clone(),
-                    });
-                }
+                let list = service_tags(service);
                 if !list.is_empty() {
                     self.service_posted = true;
                     if let Some(bus) = bus {
@@ -1014,6 +1020,8 @@ pub struct TsDemuxN {
     collection_posted: bool,
     /// Posts the SDT service text and per-stream languages as tags.
     tags: TagPoster,
+    sent_tags: Vec<SentTags>,
+    held_tags: HeldTags,
     /// App-driven stream selection: the app names the stream id each port
     /// should carry (port `i` <- selection id `i`); the demuxer re-maps its ports.
     /// Inert unless `with_stream_select` wired it. The MPEG-TS sibling of
@@ -1058,6 +1066,13 @@ pub struct TsDemuxN {
     silent_text: SilentTextPorts,
     #[cfg(feature = "sample-aes")]
     sample_aes_keys: SampleAesKeys,
+}
+
+// which of its stream's tags a port has sent
+#[derive(Debug, Clone, Copy, Default)]
+struct SentTags {
+    service: bool,
+    language: bool,
 }
 
 #[derive(Debug)]
@@ -1152,6 +1167,8 @@ impl TsDemuxN {
     pub fn new(ports: Vec<TsStream>) -> Self {
         assert!(!ports.is_empty(), "TsDemuxN needs at least one output port");
         let announced = alloc::vec![false; ports.len()];
+        let sent_tags = alloc::vec![SentTags::default(); ports.len()];
+        let held_tags = HeldTags::new(ports.len());
         let port_pids = alloc::vec![PortPid::FirstInPmtOrder; ports.len()];
         let segment_sent = alloc::vec![false; ports.len()];
         let mpeg2_tuned_in = alloc::vec![false; ports.len()];
@@ -1187,6 +1204,8 @@ impl TsDemuxN {
             bus: None,
             collection_posted: false,
             tags: TagPoster::default(),
+            sent_tags,
+            held_tags,
             stream_select: None,
             program_number: None,
             emitted: 0,
@@ -1291,6 +1310,7 @@ impl TsDemuxN {
                 self.ports[port] = stream;
                 self.port_pids[port] = PortPid::Track(pid);
                 self.announced[port] = false; // re-emit caps for the new stream
+                self.sent_tags[port] = SentTags::default();
             }
             active.push(id.clone());
         }
@@ -1339,6 +1359,46 @@ impl TsDemuxN {
             }
         }
         Ok(None)
+    }
+
+    fn hold_tags(&mut self) -> Result<(), G2gError> {
+        let has_services = self.demux.services().next().is_some();
+        for port in 0..self.ports.len() {
+            let sent = self.sent_tags[port];
+            if sent.language && (sent.service || !has_services) {
+                continue;
+            }
+            let Some(pid) = self.port_pid(port)? else {
+                continue;
+            };
+            if !sent.language {
+                let Some(stream) = self.demux.streams().iter().find(|es| es.pid == pid) else {
+                    continue;
+                };
+                self.sent_tags[port].language = true;
+                let language = stream
+                    .language_code()
+                    .map(|code| Tag::Language(code.into()));
+                let tags = language.into_iter().collect();
+                self.held_tags
+                    .hold(port, tags_packet(tags, TagScope::Stream));
+            }
+            let service = self
+                .demux
+                .programs()
+                .find(|(_, streams)| streams.iter().any(|es| es.pid == pid))
+                .and_then(|(program, _)| {
+                    self.demux
+                        .services()
+                        .find(|(service_id, _)| *service_id == program)
+                });
+            if let Some((_, service)) = service.filter(|_| !sent.service) {
+                self.sent_tags[port].service = true;
+                self.held_tags
+                    .hold(port, tags_packet(service_tags(service), TagScope::Global));
+            }
+        }
+        Ok(())
     }
 
     /// Announce the active program's elementary streams as a
@@ -1713,12 +1773,14 @@ impl TsDemuxN {
             };
             out.push_to(port, PipelinePacket::CapsChanged(caps)).await?;
             self.announced[port] = true;
+            self.held_tags.send(port, out).await?;
             if let Some(blob) = in_band_config(&self.demux, u.pid, stream) {
                 let frame = config_frame(blob, pts_ns, self.emitted);
                 self.emitted += 1;
                 out.push_to(port, PipelinePacket::DataFrame(frame)).await?;
             }
         }
+        self.held_tags.send(port, out).await?;
         if holds_timed_units(stream) {
             self.learn_held_unit(port, u.pts_90khz.map(|_| dts_ns));
         }
@@ -1959,6 +2021,7 @@ impl MultiOutputElement for TsDemuxN {
                     // (and its re-armed CapsChanged) takes effect for the frames now.
                     self.apply_stream_selection();
                     self.take_codecs_from_pmt();
+                    self.hold_tags()?;
                     let units = self.demux.take_units();
                     let units = self.past_stream_start_probe(units, false);
                     self.route_units(units, false, out).await?;
@@ -2043,6 +2106,7 @@ impl MultiOutputElement for TsDemuxN {
                     self.packets.finish(&mut self.demux);
                     self.demux.flush();
                     self.take_codecs_from_pmt();
+                    self.hold_tags()?;
                     let units = self.demux.take_units();
                     let units = self.past_stream_start_probe(units, true);
                     self.route_units(units, true, out).await?;

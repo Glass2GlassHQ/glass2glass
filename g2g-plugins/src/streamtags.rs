@@ -4,7 +4,10 @@
 
 use alloc::vec::Vec;
 
-use g2g_core::{resolve_tags, G2gError, OutputSink, PipelinePacket, TagList, TagScope};
+use g2g_core::{
+    resolve_tags, BusHandle, BusMessage, G2gError, MultiOutputSink, OutputSink, PipelinePacket,
+    TagList, TagScope,
+};
 
 // the tags one stream carried so far, for an element that sends them again
 #[derive(Debug, Clone, Default)]
@@ -35,6 +38,66 @@ impl StreamTags {
 // `None` for an empty list, which gst sends no event for
 pub(crate) fn tags_packet(tags: TagList, scope: TagScope) -> Option<PipelinePacket> {
     (!tags.is_empty()).then_some(PipelinePacket::Tags { tags, scope })
+}
+
+// posts the tags of a whole file on the bus, and returns the packet that takes them downstream
+pub(crate) fn announced(
+    tags: TagList,
+    scope: TagScope,
+    bus: Option<&BusHandle>,
+) -> Option<PipelinePacket> {
+    if let Some(bus) = bus.filter(|_| !tags.is_empty()) {
+        bus.try_post(BusMessage::Tag {
+            tags: tags.clone(),
+            program: None,
+        });
+    }
+    tags_packet(tags, scope)
+}
+
+// tags read ahead of the caps, which go out first as gst's do: a muxer pins an input's format at the first frame of any input
+#[derive(Debug)]
+pub(crate) struct HeldTags {
+    ports: Vec<Vec<PipelinePacket>>,
+}
+
+impl HeldTags {
+    pub(crate) fn new(ports: usize) -> Self {
+        Self {
+            ports: (0..ports).map(|_| Vec::new()).collect(),
+        }
+    }
+
+    pub(crate) fn hold(&mut self, port: usize, tags: Option<PipelinePacket>) {
+        self.ports[port].extend(tags);
+    }
+
+    pub(crate) fn hold_for_every_port(&mut self, tags: Option<PipelinePacket>) {
+        for held in &mut self.ports {
+            held.extend(tags.as_ref().map(PipelinePacket::share));
+        }
+    }
+
+    pub(crate) async fn send(
+        &mut self,
+        port: usize,
+        out: &mut dyn MultiOutputSink,
+    ) -> Result<(), G2gError> {
+        for tags in self.ports[port].drain(..) {
+            out.push_to(port, tags).await?;
+        }
+        Ok(())
+    }
+}
+
+pub(crate) async fn send_held(
+    held: &mut Vec<PipelinePacket>,
+    out: &mut dyn OutputSink,
+) -> Result<(), G2gError> {
+    for tags in held.drain(..) {
+        out.push(tags).await?;
+    }
+    Ok(())
 }
 
 // for an element that sends on one of its inputs at a time: gst sends an input's sticky TAG events again when it becomes the active one

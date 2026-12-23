@@ -26,10 +26,10 @@ use alloc::vec::Vec;
 
 use g2g_core::frame::{Frame, FrameTiming};
 use g2g_core::{
-    AsyncElement, BitstreamAlignment, BusHandle, BusMessage, Caps, CapsConstraint, CapsSet,
-    Colorimetry, ConfigureOutcome, Dim, ElementMetadata, G2gError, OutputSink, PadTemplate,
-    PadTemplates, PipelinePacket, PixelAspect, PropError, PropValue, PropertySpec, Rate, Segment,
-    Tag, VideoCodec,
+    AsyncElement, BitstreamAlignment, BusHandle, Caps, CapsConstraint, CapsSet, Colorimetry,
+    ConfigureOutcome, Dim, ElementMetadata, G2gError, OutputSink, PadTemplate, PadTemplates,
+    PipelinePacket, PixelAspect, PropError, PropValue, PropertySpec, Rate, Segment, Tag, TagScope,
+    VideoCodec,
 };
 
 use crate::access_unit::{
@@ -37,6 +37,7 @@ use crate::access_unit::{
     MAX_CONFIG_INTERVAL_SECONDS,
 };
 use crate::annexb::{nal_units, nal_units_any, ANNEX_B_START_CODE};
+use crate::streamtags::announced;
 
 /// Coded-picture geometry recovered from an SPS (post conformance-window
 /// cropping), plus the framerate when the codec recovers one.
@@ -409,7 +410,7 @@ impl<C: NalCodec> NalParse<C> {
         };
         let starts_sequence =
             crate::annexb::nal_units_start_coded_video_sequence(C::CODEC, nals.iter().copied());
-        self.post_projection(&sei, starts_sequence);
+        self.announce_projection(&sei, starts_sequence, out).await?;
         #[cfg(feature = "metadata")]
         self.end_hdr_at_new_sequence(&nals);
         drop(nals);
@@ -466,16 +467,20 @@ impl<C: NalCodec> NalParse<C> {
             && crate::h265parse::nal_units_end_coded_video_sequence(nals);
     }
 
-    fn post_projection(&mut self, sei: &crate::sei::SeiInfo, starts_sequence: bool) {
+    async fn announce_projection(
+        &mut self,
+        sei: &crate::sei::SeiInfo,
+        starts_sequence: bool,
+        out: &mut dyn OutputSink,
+    ) -> Result<(), G2gError> {
         let Some(mapping) = self.spherical.update(sei, starts_sequence) else {
-            return;
+            return Ok(());
         };
-        if let Some(bus) = &self.bus {
-            bus.try_post(BusMessage::Tag {
-                tags: [Tag::SphericalMapping(mapping)].into_iter().collect(),
-                program: None,
-            });
+        let tags = [Tag::SphericalMapping(mapping)].into_iter().collect();
+        if let Some(tags) = announced(tags, TagScope::Stream, self.bus.as_ref()) {
+            out.push(tags).await?;
         }
+        Ok(())
     }
 
     /// Attach what the access unit's SEI carried, so it outlives the bitstream:
@@ -623,7 +628,7 @@ impl<C: NalCodec> AsyncElement for NalParse<C> {
                                 C::CODEC,
                                 nals.iter().copied(),
                             );
-                        self.post_projection(&sei, starts_sequence);
+                        self.announce_projection(&sei, starts_sequence, out).await?;
                         #[cfg(feature = "metadata")]
                         if self.input_alignment != BitstreamAlignment::Nal {
                             self.end_hdr_at_new_sequence(&nals);
