@@ -11,16 +11,28 @@ use g2g_core::{
     PropertySpec, TransferCharacteristics, VideoCodec,
 };
 
-use crate::annexb::{h265_nal_type, split_annexb};
+use crate::annexb::{h264_nal_type, h265_nal_type, split_annexb};
 use crate::fmp4mux::VideoGeometry;
 use crate::h264parse::H264Codec;
 use crate::h265parse::H265Codec;
 use crate::mp4box::{find_entry_child, mp4_box};
 use crate::nalparse::NalCodec;
 
-// Dolby Vision puts its RPU and enhancement layer in NAL types H.265 leaves unspecified
-const RPU_NAL_TYPE: u8 = 62;
-const ENHANCEMENT_LAYER_NAL_TYPE: u8 = 63;
+// the NAL types, unspecified in the codec's standard, that hold Dolby Vision data
+#[derive(Debug, Clone, Copy)]
+struct LayerNalTypes {
+    rpu: u8,
+    enhancement: u8,
+}
+
+const H264_LAYERS: LayerNalTypes = LayerNalTypes {
+    rpu: 28,
+    enhancement: 30,
+};
+const H265_LAYERS: LayerNalTypes = LayerNalTypes {
+    rpu: 62,
+    enhancement: 63,
+};
 
 // Dolby's AV1 RPU rides an ITU-T T.35 metadata OBU: country 0xB5, provider 0x003B, provider oriented code 0x00000800
 const AV1_RPU_T35_PREFIX: [u8; 7] = [0xB5, 0x00, 0x3B, 0x00, 0x00, 0x08, 0x00];
@@ -167,6 +179,8 @@ fn dolby_vision_sample_entry(base: &[u8; 4]) -> Option<&'static [u8; 4]> {
         b"hvc1" => Some(b"dvh1"),
         b"hev1" => Some(b"dvhe"),
         b"av01" => Some(b"dav1"),
+        b"avc1" => Some(b"dva1"),
+        b"avc3" => Some(b"dvav"),
         _ => None,
     }
 }
@@ -215,14 +229,18 @@ struct Layers {
     enhancement: bool,
 }
 
-fn hevc_layers(access_unit: &[u8]) -> Layers {
+fn nal_layers(
+    access_unit: &[u8],
+    nal_type: fn(&[u8]) -> Option<u8>,
+    layer_types: LayerNalTypes,
+) -> Layers {
     let mut layers = Layers::default();
     for nal_type in split_annexb(access_unit)
         .iter()
-        .filter_map(|nal| h265_nal_type(nal))
+        .filter_map(|nal| nal_type(nal))
     {
-        layers.rpu |= nal_type == RPU_NAL_TYPE;
-        layers.enhancement |= nal_type == ENHANCEMENT_LAYER_NAL_TYPE;
+        layers.rpu |= nal_type == layer_types.rpu;
+        layers.enhancement |= nal_type == layer_types.enhancement;
     }
     layers
 }
@@ -268,6 +286,7 @@ fn compatibility_id_for(colorimetry: Colorimetry) -> u8 {
 // a profile a single-layer stream of `codec` can carry, with the compatibility ids it allows
 fn profile_compatibility_ids(codec: VideoCodec, profile: u8) -> Option<&'static [u8]> {
     match (codec, profile) {
+        (VideoCodec::H264, 9) => Some(&[SDR_COMPATIBLE]),
         (VideoCodec::H265, 5) => Some(&[0]),
         (VideoCodec::H265, 8) => Some(&[HDR10_COMPATIBLE, SDR_COMPATIBLE, HLG_COMPATIBLE]),
         (VideoCodec::Av1, 10) => Some(&[0, HDR10_COMPATIBLE, SDR_COMPATIBLE, HLG_COMPATIBLE]),
@@ -292,7 +311,7 @@ impl DolbyVisionSignalling {
     pub(crate) const SPEC: PropertySpec = PropertySpec::new(
         "dolby-vision-profile",
         PropKind::Str,
-        "Dolby Vision signalling, as MP4Box's dvp: auto (when the keyframe carries an RPU), none, or a profile and base-layer compatibility id (5, 8.1, 8.2, 8.4, 10.0, 10.1, 10.2, 10.4)",
+        "Dolby Vision signalling, as MP4Box's dvp: auto (when the keyframe carries an RPU), none, or a profile and base-layer compatibility id (5, 8.1, 8.2, 8.4, 9.2, 10.0, 10.1, 10.2, 10.4)",
     )
     .with_default("auto");
 
@@ -313,10 +332,12 @@ impl DolbyVisionSignalling {
             }
             None => (text.parse().ok()?, 0),
         };
-        let valid = [VideoCodec::H265, VideoCodec::Av1].iter().any(|codec| {
-            profile_compatibility_ids(*codec, profile)
-                .is_some_and(|ids| ids.contains(&compatibility_id))
-        });
+        let valid = [VideoCodec::H264, VideoCodec::H265, VideoCodec::Av1]
+            .iter()
+            .any(|codec| {
+                profile_compatibility_ids(*codec, profile)
+                    .is_some_and(|ids| ids.contains(&compatibility_id))
+            });
         valid.then_some(Self::Profile {
             profile,
             compatibility_id,
@@ -355,7 +376,8 @@ impl DolbyVisionSignalling {
         frame_ns: u64,
     ) -> Option<DolbyVisionConfig> {
         let layers = match codec {
-            VideoCodec::H265 => hevc_layers(keyframe),
+            VideoCodec::H264 => nal_layers(keyframe, h264_nal_type, H264_LAYERS),
+            VideoCodec::H265 => nal_layers(keyframe, h265_nal_type, H265_LAYERS),
             VideoCodec::Av1 => av1_layers(keyframe),
             _ => return None,
         };
@@ -368,8 +390,15 @@ impl DolbyVisionSignalling {
             // dual-layer profiles 4 and 7 are left to an explicit setting
             Self::Auto if !layers.rpu || layers.enhancement => return None,
             Self::Auto => {
-                let compatibility_id = compatibility_id_for(keyframe_colorimetry(codec, keyframe)?);
+                let colorimetry = keyframe_colorimetry(codec, keyframe)?;
+                let compatibility_id = compatibility_id_for(colorimetry);
                 match (codec, compatibility_id) {
+                    (VideoCodec::H264, SDR_COMPATIBLE) => (9, SDR_COMPATIBLE),
+                    // Dolby makes the colour description of a BT.709 base layer optional
+                    (VideoCodec::H264, _) if colorimetry == Colorimetry::UNKNOWN => {
+                        (9, SDR_COMPATIBLE)
+                    }
+                    (VideoCodec::H264, _) => return None,
                     (VideoCodec::Av1, _) => (10, compatibility_id),
                     (_, 0) => (5, 0),
                     _ => (8, compatibility_id),
@@ -453,5 +482,6 @@ mod tests {
         assert_eq!(DolbyVisionSignalling::parse("8"), None);
         assert_eq!(DolbyVisionSignalling::parse("5.1"), None);
         assert_eq!(DolbyVisionSignalling::parse("7.6"), None);
+        assert_eq!(DolbyVisionSignalling::parse("8.6"), None);
     }
 }

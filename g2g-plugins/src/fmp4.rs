@@ -170,33 +170,34 @@ fn first_track_header(data: &[u8], hevc_entries: &[&[u8; 4]]) -> Result<Header, 
     // visual sample entry: 78 bytes of fixed fields before the nested boxes. An
     // encrypted track uses `encv`, carrying the original codec config plus a
     // `sinf` (frma original format + cbcs scheme + tenc defaults).
-    let (codec, param_sets, cenc) = if let Some(avc1) = find_box(entries, b"avc1") {
-        let children = avc1.get(78..).ok_or(G2gError::CapsMismatch)?;
-        let avcc = find_entry_child(children, b"avcC").ok_or(G2gError::CapsMismatch)?;
-        (VideoCodec::H264, parse_avcc(avcc)?.parameter_sets, None)
-    } else if let Some(hvc1) = find_sample_entry(entries, hevc_entries) {
-        let children = hvc1.get(78..).ok_or(G2gError::CapsMismatch)?;
-        let hvcc = find_entry_child(children, b"hvcC").ok_or(G2gError::CapsMismatch)?;
-        (VideoCodec::H265, parse_hvcc(hvcc)?.parameter_sets, None)
-    } else if let Some(vvc1) = find_vvc_entry(entries) {
-        (VideoCodec::H266, vvc_entry_param_sets(vvc1)?, None)
-    } else if let Some(mp4v) = find_box(entries, b"mp4v") {
-        let (codec, sets) = mp4v_codec(mp4v)?.ok_or(G2gError::CapsMismatch)?;
-        (codec, sets, None)
-    } else if let Some(av01) = find_sample_entry(entries, &AV1_SAMPLE_ENTRIES) {
-        (VideoCodec::Av1, parse_av1c_config(av01)?, None)
-    } else if let Some(av02) = find_box(entries, b"av02") {
-        (VideoCodec::Av2, parse_av2c_config(av02)?, None)
-    } else if let Some(encv) = find_box(entries, b"encv") {
-        let children = encv.get(78..).ok_or(G2gError::CapsMismatch)?;
-        let sinf = find_entry_child(children, b"sinf").ok_or(G2gError::CapsMismatch)?;
-        let cenc = parse_sinf(sinf)?;
-        let frma = find_box(sinf, b"frma").ok_or(G2gError::CapsMismatch)?;
-        let (codec, param_sets) = encrypted_video_codec(encv, frma)?;
-        (codec, param_sets, Some(cenc))
-    } else {
-        return Err(G2gError::CapsMismatch);
-    };
+    let (codec, param_sets, cenc) =
+        if let Some(avc1) = find_sample_entry(entries, &AVC_SAMPLE_ENTRIES) {
+            let children = avc1.get(78..).ok_or(G2gError::CapsMismatch)?;
+            let avcc = find_entry_child(children, b"avcC").ok_or(G2gError::CapsMismatch)?;
+            (VideoCodec::H264, parse_avcc(avcc)?.parameter_sets, None)
+        } else if let Some(hvc1) = find_sample_entry(entries, hevc_entries) {
+            let children = hvc1.get(78..).ok_or(G2gError::CapsMismatch)?;
+            let hvcc = find_entry_child(children, b"hvcC").ok_or(G2gError::CapsMismatch)?;
+            (VideoCodec::H265, parse_hvcc(hvcc)?.parameter_sets, None)
+        } else if let Some(vvc1) = find_vvc_entry(entries) {
+            (VideoCodec::H266, vvc_entry_param_sets(vvc1)?, None)
+        } else if let Some(mp4v) = find_box(entries, b"mp4v") {
+            let (codec, sets) = mp4v_codec(mp4v)?.ok_or(G2gError::CapsMismatch)?;
+            (codec, sets, None)
+        } else if let Some(av01) = find_sample_entry(entries, &AV1_SAMPLE_ENTRIES) {
+            (VideoCodec::Av1, parse_av1c_config(av01)?, None)
+        } else if let Some(av02) = find_box(entries, b"av02") {
+            (VideoCodec::Av2, parse_av2c_config(av02)?, None)
+        } else if let Some(encv) = find_box(entries, b"encv") {
+            let children = encv.get(78..).ok_or(G2gError::CapsMismatch)?;
+            let sinf = find_entry_child(children, b"sinf").ok_or(G2gError::CapsMismatch)?;
+            let cenc = parse_sinf(sinf)?;
+            let frma = find_box(sinf, b"frma").ok_or(G2gError::CapsMismatch)?;
+            let (codec, param_sets) = encrypted_video_codec(encv, frma)?;
+            (codec, param_sets, Some(cenc))
+        } else {
+            return Err(G2gError::CapsMismatch);
+        };
 
     let single_track = boxes(moov).filter(|(kind, _)| *kind == b"trak").count() == 1;
     Ok(Header {
@@ -1367,6 +1368,7 @@ fn clap_axis(picture: u32, aperture: (i32, i32), offset: (i32, i32)) -> Option<(
 }
 
 // Dolby Vision streams with no backward-compatible base layer name the codec's config under their own fourccs
+const AVC_SAMPLE_ENTRIES: [&[u8; 4]; 4] = [b"avc1", b"avc3", b"dva1", b"dvav"];
 const HEVC_SAMPLE_ENTRIES: [&[u8; 4]; 4] = [b"hvc1", b"hev1", b"dvh1", b"dvhe"];
 const HEVC_TILE_BASE_SAMPLE_ENTRIES: [&[u8; 4]; 2] = [b"hvc2", b"hev2"];
 const AVC_INTRA_SAMPLE_ENTRIES: [&[u8; 4]; 12] = [
@@ -1394,7 +1396,11 @@ fn has_format(entries: &[u8], fourccs: &[&[u8; 4]]) -> bool {
 fn encrypted_video_codec(encv: &[u8], frma: &[u8]) -> Result<(VideoCodec, Vec<Vec<u8>>), G2gError> {
     let children = encv.get(78..).ok_or(G2gError::CapsMismatch)?;
     Ok(match frma.get(0..4) {
-        Some(b"avc1") => {
+        Some(fourcc)
+            if AVC_SAMPLE_ENTRIES
+                .iter()
+                .any(|entry| entry.as_slice() == fourcc) =>
+        {
             let avcc = find_entry_child(children, b"avcC").ok_or(G2gError::CapsMismatch)?;
             (VideoCodec::H264, parse_avcc(avcc)?.parameter_sets)
         }
@@ -1474,7 +1480,7 @@ fn parse_video_entry(
         let frma = find_box(sinf, b"frma").ok_or(G2gError::CapsMismatch)?;
         let (codec, param_sets) = encrypted_video_codec(encv, frma)?;
         (codec, param_sets, Some(cenc))
-    } else if let Some(avc1) = find_box(entries, b"avc1").or_else(|| find_box(entries, b"avc3")) {
+    } else if let Some(avc1) = find_sample_entry(entries, &AVC_SAMPLE_ENTRIES) {
         let children = avc1.get(78..).ok_or(G2gError::CapsMismatch)?;
         let avcc = find_entry_child(children, b"avcC").ok_or(G2gError::CapsMismatch)?;
         (VideoCodec::H264, parse_avcc(avcc)?.parameter_sets, None)
@@ -3859,10 +3865,12 @@ fn video_entry_param_sets(stbl: &[u8]) -> Result<Vec<Option<EntryParamSets>>, G2
         .map(|(kind, entry)| {
             let children = entry.get(78..).unwrap_or_default();
             Ok(match kind {
-                b"avc1" | b"avc3" => match find_entry_child(children, b"avcC") {
-                    Some(avcc) => Some((VideoCodec::H264, parse_avcc(avcc)?.parameter_sets)),
-                    None => None,
-                },
+                kind if AVC_SAMPLE_ENTRIES.contains(&kind) => {
+                    match find_entry_child(children, b"avcC") {
+                        Some(avcc) => Some((VideoCodec::H264, parse_avcc(avcc)?.parameter_sets)),
+                        None => None,
+                    }
+                }
                 kind if HEVC_SAMPLE_ENTRIES.contains(&kind)
                     || HEVC_TILE_BASE_SAMPLE_ENTRIES.contains(&kind) =>
                 {

@@ -1224,7 +1224,7 @@ impl TsMux {
                 PROFILE_OF_ANOTHER_CODEC,
             ));
         }
-        if !matches!(codec, VideoCodec::H265 | VideoCodec::Av1) {
+        if !matches!(codec, VideoCodec::H264 | VideoCodec::H265 | VideoCodec::Av1) {
             return Ok(());
         }
         if let (DolbyVisionPad::Undecided { .. }, Some(geometry)) =

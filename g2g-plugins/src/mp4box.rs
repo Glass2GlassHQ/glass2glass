@@ -579,7 +579,7 @@ pub(crate) fn sample_entry_info(entries: &[u8]) -> Result<SampleEntryInfo, G2gEr
             };
             video(crate::h265parse::hevc_codec_string(name, &ptl).ok_or(G2gError::CapsMismatch)?)
         }
-        b"dvh1" | b"dvhe" | b"dav1" => {
+        b"dvh1" | b"dvhe" | b"dav1" | b"dva1" | b"dvav" => {
             let dolby_vision = dolby_vision.ok_or(G2gError::CapsMismatch)?;
             video(dolby_vision.codec_string(fourcc))
         }

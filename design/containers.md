@@ -1140,26 +1140,30 @@ track whose `ac4_dsi_version` is not 1. The codecs string is E.13's, `ac-4.02.01
 
 ### Dolby Vision
 
-`mp4mux` derives a single-layer Dolby Vision configuration from each H.265 and
-AV1 track's first keyframe, as GPAC's NAL reframer does. An H.265 RPU is NAL
-type 62, and an AV1 RPU is an ITU-T T.35 metadata OBU with Dolby's country,
-provider and provider oriented codes. The base layer's colour description sets
+`mp4mux` derives a single-layer Dolby Vision configuration from each H.264, H.265
+and AV1 track's first keyframe, as GPAC's NAL reframer does. An RPU is NAL type 28
+in H.264, a number only GPAC's source gives, and NAL type 62 in H.265. An AV1 RPU is
+an ITU-T T.35 metadata OBU with Dolby's country, provider and provider oriented codes. The base layer's colour description sets
 the cross-compatibility id: limited-range BT.2020 PQ is 1 (HDR10), BT.2020 HLG
 is 4, BT.709 is 2, and anything else is 0. H.265 with id 0 is profile 5, any
-other id profile 8, and AV1 is profile 10. The level comes from the caps size
-and whole frames per second against Dolby's pixel-rate table. Chroma siting is
-not read, so a stream GPAC calls 8.6 comes out as 8.1. A keyframe with an
-enhancement layer (NAL type 63) gets no signalling unless the profile is set.
+other id profile 8, and AV1 is profile 10. H.264 with a BT.709 or no colour
+description is profile 9, whose only id is 2. The level comes from the caps size
+and whole frames per second against Dolby's pixel-rate table. Chroma siting does
+not change the id: Dolby's Profiles and Levels 1.5 lets every profile but 7 be sited
+top left and lists id 6 for profile 7 alone, so a stream GPAC calls 8.6 is 8.1. A
+keyframe with an enhancement layer (NAL type 63) gets no signalling unless the profile is set.
 
 The record goes in a `dvcC` box for profiles up to 7, `dvvC` up to 10 and
 `dvwC` above, after the `hvcC` or `av1C`. A stream with id 0 has no compatible
 base layer, so its entry is `dvh1` / `dvhe` / `dav1` in place of `hvc1` /
-`hev1` / `av01`. The `ftyp` adds `dby1`. `dolby-vision-profile` takes MP4Box's
-`dvp=` values: `auto` (the default), `none`, or a profile with its id (`5`,
-`8.1`, `8.4`, `10.0`, ...). A profile defined for another codec refuses the pad.
-The MP4 readers take `dvh1`, `dvhe` and `dav1` as H.265 and AV1. The RPUs stay
-in the samples, so a remux derives the same record again, which
-`m2814_dolby_vision_mp4` checks against GPAC's files byte for byte.
+`hev1` / `av01`. An H.264 entry stays `avc1`, since Dolby's ISOBMFF 2.7.1 does not
+allow `dva1` / `dvav` for profile 9. The `ftyp` adds `dby1`. `dolby-vision-profile`
+takes MP4Box's `dvp=` values: `auto` (the default), `none`, or a profile with its id (`5`,
+`8.1`, `8.4`, `9.2`, `10.0`, ...). A profile defined for another codec refuses the pad.
+The MP4 readers take `dvh1` and `dvhe` as H.265, `dva1` and `dvav` as H.264 and
+`dav1` as AV1. The RPUs stay in the samples, so a remux derives the same record
+again, which `m2814_dolby_vision_mp4` and `m3097_dolby_vision_h264` check against GPAC's files
+byte for byte.
 
 `matroskamux` and `mpegtsmux` take `dolby-vision-profile` too and derive the same
 record. Matroska has it in a `BlockAdditionMapping` typed `dvcC`, `dvvC` or `dvwC`,
