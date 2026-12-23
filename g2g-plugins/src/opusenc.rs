@@ -594,7 +594,12 @@ impl OpusEnc {
             return None;
         };
         let mapping = ChannelMapping::default_for(*channels)?;
-        let layout_matches = channel_layout.is_unspecified() || *channel_layout == mapping.layout;
+        let encoded_layout = if mapping.layout.is_unspecified() {
+            g2g_core::ChannelLayout::default_for(*channels)?
+        } else {
+            mapping.layout
+        };
+        let layout_matches = channel_layout.is_unspecified() || *channel_layout == encoded_layout;
         layout_matches.then_some((*format == AudioFormat::PcmF32Le, mapping))
     }
 

@@ -5,7 +5,7 @@
 use alloc::collections::VecDeque;
 
 use g2g_core::meta::FrameMetaSet;
-use g2g_core::{G2gError, Interlace, OutputSink, PipelinePacket, PushOutcome, Segment};
+use g2g_core::{G2gError, OutputSink, PipelinePacket, PushOutcome, Segment};
 
 use crate::inputstamp::InputStamp;
 use crate::ptsmap::PendingByPts;
@@ -21,11 +21,11 @@ use crate::ptsmap::PendingByPts;
     ),
     all(target_os = "linux", feature = "v4l2")
 ))]
-pub(crate) fn woven_fields(top_field_first: bool) -> Interlace {
+pub(crate) fn woven_fields(top_field_first: bool) -> g2g_core::Interlace {
     if top_field_first {
-        Interlace::Interleaved
+        g2g_core::Interlace::Interleaved
     } else {
-        Interlace::InterleavedBottomFieldFirst
+        g2g_core::Interlace::InterleavedBottomFieldFirst
     }
 }
 

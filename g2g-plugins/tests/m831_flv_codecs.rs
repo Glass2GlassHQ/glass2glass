@@ -747,7 +747,7 @@ mod decode {
                 format: AudioFormat::PcmS16Le,
                 channels: 2,
                 sample_rate: 44_100,
-                channel_layout: g2g_core::ChannelLayout::UNSPECIFIED
+                channel_layout: g2g_core::ChannelLayout::STEREO
             }),
             "the decoder announces the real layout"
         );

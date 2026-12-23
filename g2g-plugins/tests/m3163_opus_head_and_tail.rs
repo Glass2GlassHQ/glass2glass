@@ -77,3 +77,22 @@ async fn the_samples_the_encoder_looks_ahead_by_are_encoded_at_the_end() {
         .count();
     assert_eq!(packets, PACKETS);
 }
+
+#[test]
+fn mono_and_stereo_are_taken_with_their_speakers_declared() {
+    let accepts = |channels, channel_layout| {
+        OpusEnc::new()
+            .configure_pipeline(&Caps::Audio {
+                format: AudioFormat::PcmS16Le,
+                channels,
+                sample_rate: OPUS_RATE_HZ,
+                channel_layout,
+            })
+            .is_ok()
+    };
+    assert!(accepts(1, ChannelLayout::MONO));
+    assert!(accepts(2, ChannelLayout::STEREO));
+    let back_speakers =
+        ChannelLayout::of(&[g2g_core::ChannelPosition::Bl, g2g_core::ChannelPosition::Br]);
+    assert!(!accepts(2, back_speakers));
+}
