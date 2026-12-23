@@ -30,6 +30,22 @@ composition metadata. A tee needs the request on every branch to defer
 rendering. Place the element after geometry changes for sink-rendered overlays
 in the final picture coordinates.
 
+## qroverlay
+
+`qroverlay` draws its `data` property as a QR code, and `debugqroverlay` draws the
+timestamp, frame number, frame rate and element name of each frame as JSON, with a
+value of `extra-data-array` on the first frames of each interval. Both need the
+`qroverlay` feature and make the code with the `qrcode` crate. Property names,
+placement and JSON are gst's. As in gst, lower case letters become capitals
+unless `case-sensitive=true`.
+
+Both are `DrawnOverlay`s: an element around `overlaycomposition` that supplies the
+rectangles of each frame through the `OverlayDrawing` trait. They take RGBA, BGRA
+and NV12, and a sink with `render-overlays=true` gets the bitmap beside an
+unchanged picture. A code is made again only when its text or placement changes.
+Text that is too long for a QR code, or a `size` under one pixel per module,
+logs a warning and draws nothing.
+
 ## textoverlay
 
 `textoverlay::TextOverlay` is the `textoverlay` and `subtitleoverlay` analog. It

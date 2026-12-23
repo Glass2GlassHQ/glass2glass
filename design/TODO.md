@@ -505,7 +505,7 @@ unless it says otherwise.
   fonts and flashing of a pen, window borders, vertical and right-to-left print
   directions, and full justification.
 - **`pcapparse`:** IPv6 packets and pcapng files.
-- **Overlays:** `rsvgoverlay`, `qroverlay` / `debugqroverlay`, `zxing`,
+- **Overlays:** `rsvgoverlay`, `zxing`,
   `objectdetectionoverlay` (vs `analyticsoverlay`).
 - **Video transforms:** `lcms`, and a field structure on each frame (one field,
   repeated field, top field first), which `fieldanalysis` sets for telecine and

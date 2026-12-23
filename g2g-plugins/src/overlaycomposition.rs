@@ -41,6 +41,12 @@ pub(crate) fn render_requests(render: bool) -> MetaRequests {
     }
 }
 
+pub(crate) const BLENDED_FORMATS: [RawVideoFormat; 3] = [
+    RawVideoFormat::Rgba8,
+    RawVideoFormat::Bgra8,
+    RawVideoFormat::Nv12,
+];
+
 type Draw = dyn FnMut(&Frame, (u32, u32)) -> Option<OverlayCompositionMeta> + Send;
 
 /// Uses a per-frame draw callback and any composition already on the frame.
@@ -92,20 +98,7 @@ impl OverlayComposition {
             .as_mut()
             .and_then(|draw| draw(frame, (picture.width, picture.height)))
         {
-            if !composition.rectangles().is_empty() {
-                let composition = match frame.meta.get::<OverlayCompositionMeta>() {
-                    Some(upstream) => OverlayCompositionMeta::new(
-                        upstream
-                            .rectangles()
-                            .iter()
-                            .chain(composition.rectangles())
-                            .cloned()
-                            .collect(),
-                    ),
-                    None => composition,
-                };
-                frame.meta.attach(composition);
-            }
+            stack_on_frame(frame, composition);
         }
         if !self.downstream_renders {
             if let Some(composition) = frame.meta.get::<OverlayCompositionMeta>() {
@@ -137,10 +130,7 @@ impl Picture {
         {
             return Ok(());
         }
-        if !matches!(
-            self.format,
-            RawVideoFormat::Rgba8 | RawVideoFormat::Bgra8 | RawVideoFormat::Nv12
-        ) {
+        if !BLENDED_FORMATS.contains(&self.format) {
             return Err(G2gError::CapsMismatch);
         }
         let MemoryDomain::System(system) = domain else {
@@ -185,6 +175,24 @@ impl Picture {
             Ok(())
         }
     }
+}
+
+pub(crate) fn stack_on_frame(frame: &mut Frame, composition: OverlayCompositionMeta) {
+    if composition.rectangles().is_empty() {
+        return;
+    }
+    let composition = match frame.meta.get::<OverlayCompositionMeta>() {
+        Some(upstream) => OverlayCompositionMeta::new(
+            upstream
+                .rectangles()
+                .iter()
+                .chain(composition.rectangles())
+                .cloned()
+                .collect(),
+        ),
+        None => composition,
+    };
+    frame.meta.attach(composition);
 }
 
 fn visible(rectangle: &OverlayRectangle, width: u32, height: u32) -> bool {

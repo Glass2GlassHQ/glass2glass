@@ -559,6 +559,8 @@ pub mod clockoverlay;
 #[cfg(feature = "colordetect")]
 pub mod colordetect;
 pub mod coloreffects;
+#[cfg(feature = "qroverlay")]
+pub mod drawnoverlay;
 pub mod losslesscompress;
 // GStreamer Data Protocol payloading, wire-compatible with gst's gdppay and gdpdepay
 pub mod gdp;
@@ -575,6 +577,8 @@ pub mod ivtc;
 mod messagemeta;
 #[cfg(feature = "metadata")]
 pub mod overlaycomposition;
+#[cfg(feature = "qroverlay")]
+pub mod qroverlay;
 pub mod shapewipe;
 pub mod smooth;
 pub mod smpte;

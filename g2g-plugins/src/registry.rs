@@ -3753,6 +3753,8 @@ pub static FEATURE_GATED_ELEMENTS: &[FeatureGatedElement] = &{
         "regex" => "text-regex";
         "jsongstenc" => "json-lines";
         "jsongstparse" => "json-lines";
+        "qroverlay" => "qroverlay";
+        "debugqroverlay" => "qroverlay";
         "dav1ddec" => "dav1d";
         "rav1ddec" => "rav1d";
         "dav2ddec" => "dav2d";
@@ -4188,6 +4190,16 @@ fn register_feature_gated(reg: &mut Registry) {
     reg.register_launch(LaunchFactory::of::<crate::colordetect::ColorDetect>(
         "colordetect",
         || Box::new(crate::colordetect::ColorDetect::new()),
+    ));
+    #[cfg(feature = "qroverlay")]
+    reg.register_launch(LaunchFactory::of::<crate::qroverlay::QrOverlay>(
+        "qroverlay",
+        || Box::new(crate::qroverlay::QrOverlay::new()),
+    ));
+    #[cfg(feature = "qroverlay")]
+    reg.register_launch(LaunchFactory::of::<crate::qroverlay::DebugQrOverlay>(
+        "debugqroverlay",
+        || Box::new(crate::qroverlay::DebugQrOverlay::new()),
     ));
     #[cfg(feature = "hqdn3d")]
     reg.register_launch(LaunchFactory::of::<crate::hqdn3d::Hqdn3d>("hqdn3d", || {
