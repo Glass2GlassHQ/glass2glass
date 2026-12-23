@@ -18,7 +18,7 @@ use g2g_core::{
     g2g_error, AsyncElement, AudioFormat, Caps, CapsConstraint, CapsSet, ChannelLayout,
     ConfigureOutcome, ElementMetadata, FrameTiming, G2gError, HardwareError, LatencyReport,
     OutputSink, PadTemplate, PadTemplates, PipelinePacket, PropError, PropKind, PropValue,
-    PropertySpec, Segment,
+    PropertySpec, Segment, ANY_CHANNELS,
 };
 
 use crate::audioframe::{mp3_bitrates_kbps, mpa_header, MP3_DECODER_DELAY, MPA_HEADER_LEN};
@@ -519,13 +519,21 @@ impl AsyncElement for LameMp3Enc {
     fn caps_constraint_as_transform(&self) -> CapsConstraint<'_> {
         let mono = self.mono;
         CapsConstraint::DerivedOutput(Box::new(move |input: &Caps| {
-            match PcmInput::from_caps(input) {
-                Some(input) => CapsSet::one(mp3_caps(
-                    output_channels(mono, input.channels),
-                    input.sample_rate,
-                )),
-                None => CapsSet::from_alternatives(Vec::new()),
-            }
+            let (channels, sample_rate) = match (input, PcmInput::from_caps(input)) {
+                (_, Some(input)) => (input.channels, input.sample_rate),
+                // a decoder ahead has not read its stream yet
+                (
+                    Caps::Audio {
+                        format: AudioFormat::PcmS16Le,
+                        channels: ANY_CHANNELS,
+                        sample_rate,
+                        ..
+                    },
+                    None,
+                ) if SAMPLE_RATES.contains(sample_rate) => (ANY_CHANNELS, *sample_rate),
+                _ => return CapsSet::from_alternatives(Vec::new()),
+            };
+            CapsSet::one(mp3_caps(output_channels(mono, channels), sample_rate))
         }))
     }
 

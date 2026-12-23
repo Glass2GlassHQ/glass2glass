@@ -344,6 +344,26 @@ async fn an_encoding_profile_that_names_mp3_gets_lamemp3enc() {
     assert_eq!(written[..2], [0xFF, 0xFB], "MPEG-1 Layer III, no CRC");
 }
 
+#[cfg(feature = "ffmpeg")]
+#[tokio::test]
+async fn a_decoded_file_is_encoded_without_a_capsfilter() {
+    const SOURCE: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/flac_stereo_48k.mka"
+    );
+    if library_is_missing() {
+        return;
+    }
+    let file = TempFile::new("decoded.mp3");
+    run(&format!(
+        "filesrc location={SOURCE} ! decodebin ! audioconvert ! audioresample ! lamemp3enc ! filesink location={}",
+        file.launch_path()
+    ))
+    .await;
+    let written = std::fs::read(&file.0).unwrap();
+    assert_eq!(written[..2], [0xFF, 0xFB], "MPEG-1 Layer III, no CRC");
+}
+
 // how much louder the source is than what decoding changed in it, with the two aligned
 #[cfg(feature = "mpeg-audio-decode")]
 fn signal_to_noise_db(source: &[u8], decoded: &[u8]) -> f64 {
