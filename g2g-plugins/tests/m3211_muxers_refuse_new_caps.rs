@@ -16,11 +16,15 @@ use g2g_core::{
     PipelinePacket, Rate, VideoCodec,
 };
 use g2g_plugins::aiff::AiffMux;
+use g2g_plugins::au::AuMux;
 use g2g_plugins::avimux::AviMux;
 use g2g_plugins::typefind::elementary_video_caps;
+use g2g_plugins::wavenc::WavEnc;
 
 const AVI_REASON: &str = "an AVI stream keeps the caps of its first frame";
 const AIFF_REASON: &str = "an AIFF file has one format, channel count and rate";
+const AU_REASON: &str = "an AU file has one format, channel count and rate";
+const WAV_REASON: &str = "a WAV file has one format, channel count and rate";
 
 #[derive(Debug)]
 struct ErrorsOf {
@@ -110,7 +114,9 @@ async fn assert_refused<E: AsyncElement>(new: fn() -> E, first: Caps, next: Caps
 async fn caps_the_header_does_not_describe_are_refused_with_the_reason() {
     for next in [pcm(2, 44_100), pcm(1, 48_000)] {
         assert_refused(AviMux::new, pcm(2, 48_000), next.clone(), AVI_REASON).await;
-        assert_refused(AiffMux::new, pcm(2, 48_000), next, AIFF_REASON).await;
+        assert_refused(AiffMux::new, pcm(2, 48_000), next.clone(), AIFF_REASON).await;
+        assert_refused(AuMux::new, pcm(2, 48_000), next.clone(), AU_REASON).await;
+        assert_refused(WavEnc::new, pcm(2, 48_000), next, WAV_REASON).await;
     }
     assert_refused(
         AviMux::new,

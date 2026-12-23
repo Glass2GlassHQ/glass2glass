@@ -197,6 +197,12 @@ const KNOWN: &[Known<Scenario>] = &[
     ),
     known(
         "avmux_au",
+        Scenario::CapsChange,
+        Every,
+        Deliberate(RefusesNewCaps),
+    ),
+    known(
+        "avmux_au",
         Scenario::FlushingSeek,
         Every,
         Deliberate(WritesOneFile),
@@ -519,6 +525,12 @@ const KNOWN: &[Known<Scenario>] = &[
         Scenario::Gap,
         Every,
         Deliberate(FillsTheGap),
+    ),
+    known(
+        "wavenc",
+        Scenario::CapsChange,
+        Every,
+        Deliberate(RefusesNewCaps),
     ),
     known(
         "wavenc",

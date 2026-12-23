@@ -18,6 +18,7 @@ use g2g_core::{
     G2gError, OutputSink, PipelinePacket, ANY_CHANNELS, ANY_SAMPLE_RATE,
 };
 
+use crate::mux::{audio_layout_changed, refused_input_because, AudioTrackParams};
 use crate::pcmendian::{convert_wire_layout, PcmWire, CARRIED};
 
 /// Size fields of a stream whose length is not known when the header is written.
@@ -33,6 +34,8 @@ const MUX_BIG_ENDIAN: bool = true;
 /// single `static` of this and hand it to the shared muxer.
 #[derive(Debug)]
 pub(crate) struct PcmContainer {
+    /// The kind of file with its article, for messages.
+    pub file: &'static str,
     /// Byte-stream encoding of the file written.
     pub encoding: ByteStreamEncoding,
     /// Whether this container can store a graph format.
@@ -173,10 +176,44 @@ pub(crate) async fn emit_pcm(
     Ok(())
 }
 
+pub(crate) type PcmLayout = (AudioFormat, u8, u32);
+
+// `written` is what the only header of `file` states
+pub(crate) fn refuse_other_layout(
+    muxer: &'static str,
+    file: &str,
+    written: PcmLayout,
+    caps: &Caps,
+) -> Result<(), G2gError> {
+    let Caps::Audio {
+        format,
+        channels,
+        sample_rate,
+        ..
+    } = caps
+    else {
+        return Err(G2gError::CapsMismatch);
+    };
+    let (written_format, written_channels, written_rate) = written;
+    let written_params = AudioTrackParams {
+        channels: written_channels,
+        sample_rate: written_rate,
+    };
+    let next_params = AudioTrackParams {
+        channels: *channels,
+        sample_rate: *sample_rate,
+    };
+    if *format == written_format && !audio_layout_changed(written_params, next_params) {
+        return Ok(());
+    }
+    let reason = alloc::format!("{file} has one format, channel count and rate");
+    Err(refused_input_because(muxer, caps, &reason))
+}
+
 /// Muxer state shared by AIFF and AU: header once, then converted samples.
 #[derive(Debug, Default)]
 pub(crate) struct PcmMux {
-    input: Option<(AudioFormat, u16, u32)>,
+    input: Option<PcmLayout>,
     header_written: bool,
     configured: bool,
     emitted: u64,
@@ -186,9 +223,14 @@ pub(crate) struct PcmMux {
 impl PcmMux {
     pub(crate) fn configure(
         &mut self,
+        muxer: &'static str,
         caps: &Caps,
         container: &PcmContainer,
     ) -> Result<ConfigureOutcome, G2gError> {
+        if let Some(written) = self.input.filter(|_| self.has_samples()) {
+            refuse_other_layout(muxer, container.file, written, caps)?;
+            return Ok(ConfigureOutcome::Accepted);
+        }
         let Caps::Audio {
             format,
             channels,
@@ -201,24 +243,13 @@ impl PcmMux {
         if !(container.supported)(*format) {
             return Err(G2gError::CapsMismatch);
         }
-        self.input = Some((*format, *channels as u16, *sample_rate));
+        self.input = Some((*format, *channels, *sample_rate));
         self.configured = true;
         Ok(ConfigureOutcome::Accepted)
     }
 
-    // the samples held until `Eos` share one header, which has one format, channel count and rate
-    pub(crate) fn holds_samples_of_other_caps(&self, caps: &Caps) -> bool {
-        let Caps::Audio {
-            format,
-            channels,
-            sample_rate,
-            ..
-        } = caps
-        else {
-            return false;
-        };
-        !self.pending.is_empty()
-            && self.input != Some((*format, u16::from(*channels), *sample_rate))
+    fn has_samples(&self) -> bool {
+        self.header_written || !self.pending.is_empty()
     }
 
     pub(crate) fn intercept(upstream: &Caps, container: &PcmContainer) -> Result<Caps, G2gError> {
@@ -284,7 +315,7 @@ impl PcmMux {
                             if channels == 0 || sample_rate == 0 {
                                 return Err(G2gError::CapsMismatch);
                             }
-                            let bytes = (container.header)(format, channels, sample_rate, 0)
+                            let bytes = (container.header)(format, channels.into(), sample_rate, 0)
                                 .ok_or(G2gError::CapsMismatch)?;
                             self.emit_header(out, caps, bytes).await?;
                         }
@@ -293,7 +324,7 @@ impl PcmMux {
                     }
                 }
                 PipelinePacket::CapsChanged(caps) => {
-                    if !self.header_written {
+                    if !self.has_samples() {
                         if let Caps::Audio {
                             format,
                             channels,
@@ -302,7 +333,7 @@ impl PcmMux {
                         } = caps
                         {
                             if (container.supported)(format) {
-                                self.input = Some((format, channels as u16, sample_rate));
+                                self.input = Some((format, channels, sample_rate));
                             }
                         }
                     }
@@ -316,8 +347,9 @@ impl PcmMux {
                         return Err(G2gError::CapsMismatch);
                     }
                     let payload_size = self.pending.len();
-                    let bytes = (container.header)(format, channels, sample_rate, payload_size)
-                        .ok_or(G2gError::CapsMismatch)?;
+                    let bytes =
+                        (container.header)(format, channels.into(), sample_rate, payload_size)
+                            .ok_or(G2gError::CapsMismatch)?;
                     self.emit_header(out, caps, bytes).await?;
                     let padding = (alignment - (payload_size % alignment)) % alignment;
                     let padded_size = payload_size
@@ -337,7 +369,7 @@ impl PcmMux {
                         if channels == 0 || sample_rate == 0 {
                             return Err(G2gError::CapsMismatch);
                         }
-                        let bytes = (container.header)(format, channels, sample_rate, 0)
+                        let bytes = (container.header)(format, channels.into(), sample_rate, 0)
                             .ok_or(G2gError::CapsMismatch)?;
                         self.emit_header(out, caps, bytes).await?;
                     }

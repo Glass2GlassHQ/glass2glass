@@ -357,8 +357,7 @@ libraries installed.
   instead of GStreamer's 'AV1G' once any demuxer reads the former (GStreamer's
   `tsdemux` activates no program for an 'AV01' stream, and ffmpeg's muxer writes
   no descriptor at all, so it identifies neither).
-- Refuse new caps after the header, as `aiffmux` does, in `avmux_au`, `wavenc` and
-  `avimux` with several inputs.
+- Refuse new caps after the header, as `aiffmux` does, in `avimux` with several inputs.
 - **WebVTT track writing** (mkv, mp4 `wvtt`): blocked on a reference peer.
   ffmpeg reads only the WebM `D_WEBVTT/*` carriage (different block payload)
   and cannot write WebVTT into MP4 at all; reading both stays supported.

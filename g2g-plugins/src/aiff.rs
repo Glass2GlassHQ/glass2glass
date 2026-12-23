@@ -41,13 +41,13 @@ use crate::audiocontainer::{
     STREAMING_SIZE,
 };
 use crate::bereader::{be_u16, be_u32};
-use crate::mux::refused_input_because;
 use crate::pcmendian::PcmWire;
 use crate::riff::read_fourcc;
 
 /// Holds the samples until EOS so the FORM, COMM, and SSND sizes are final, and
 /// pads the sound data to an even length as EA IFF 85 requires.
 static AIFF_CONTAINER: PcmContainer = PcmContainer {
+    file: "an AIFF file",
     encoding: ByteStreamEncoding::Aiff,
     supported,
     header,
@@ -523,14 +523,8 @@ impl AsyncElement for AiffMux {
     }
 
     fn configure_pipeline(&mut self, absolute_caps: &Caps) -> Result<ConfigureOutcome, G2gError> {
-        if self.inner.holds_samples_of_other_caps(absolute_caps) {
-            return Err(refused_input_because(
-                g2g_core::log::short_type_name::<Self>(),
-                absolute_caps,
-                "an AIFF file has one format, channel count and rate",
-            ));
-        }
-        self.inner.configure(absolute_caps, &AIFF_CONTAINER)
+        let muxer = g2g_core::log::short_type_name::<Self>();
+        self.inner.configure(muxer, absolute_caps, &AIFF_CONTAINER)
     }
 
     fn process<'a>(

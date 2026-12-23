@@ -70,6 +70,7 @@ fn au_caps() -> Caps {
 /// The header is written with the streaming size sentinel, so nothing is held
 /// back and the samples need no padding.
 static AU_CONTAINER: PcmContainer = PcmContainer {
+    file: "an AU file",
     encoding: ByteStreamEncoding::Au,
     supported,
     header,
@@ -360,7 +361,8 @@ impl AsyncElement for AuMux {
     }
 
     fn configure_pipeline(&mut self, absolute_caps: &Caps) -> Result<ConfigureOutcome, G2gError> {
-        self.inner.configure(absolute_caps, &AU_CONTAINER)
+        let muxer = g2g_core::log::short_type_name::<Self>();
+        self.inner.configure(muxer, absolute_caps, &AU_CONTAINER)
     }
 
     fn process<'a>(

@@ -38,6 +38,7 @@ use g2g_core::{
 
 use g2g_mcu::adpcm::BLOCK_HEADER;
 
+use crate::audiocontainer::{refuse_other_layout, PcmLayout};
 use crate::waveformat::{wav_header, wave_format_ex, wave_format_tag};
 
 /// Size fields of a stream whose length is not known when the header is written.
@@ -110,7 +111,7 @@ fn wav_caps() -> Caps {
 pub struct WavEnc {
     /// The negotiated stream, captured at configure time so the header can
     /// describe it.
-    input: Option<(AudioFormat, u16, u32)>,
+    input: Option<PcmLayout>,
     /// ADPCM's block size, which the `fmt ` chunk states and the caps cannot
     /// carry. Ignored by every other format.
     block_align: usize,
@@ -243,10 +244,15 @@ impl AsyncElement for WavEnc {
         if wave_format(*format).is_none() {
             return Err(G2gError::CapsMismatch);
         }
+        if let Some(written) = self.input.filter(|_| self.header_written) {
+            let muxer = g2g_core::log::short_type_name::<Self>();
+            refuse_other_layout(muxer, "a WAV file", written, absolute_caps)?;
+            return Ok(ConfigureOutcome::Accepted);
+        }
         // A coded stream negotiates at the `ANY_CHANNELS` / `ANY_SAMPLE_RATE`
         // sentinels and states its real layout in a runtime `CapsChanged`, which
         // still arrives before the first frame, so the header can wait for it.
-        self.input = Some((*format, *channels as u16, *sample_rate));
+        self.input = Some((*format, *channels, *sample_rate));
         self.configured = true;
         Ok(ConfigureOutcome::Accepted)
     }
@@ -272,7 +278,7 @@ impl AsyncElement for WavEnc {
                             return Err(G2gError::CapsMismatch);
                         }
                         out.push(PipelinePacket::CapsChanged(wav_caps())).await?;
-                        let bytes = header(format, channels, sample_rate, self.block_align)
+                        let bytes = header(format, channels.into(), sample_rate, self.block_align)
                             .ok_or(G2gError::CapsMismatch)?;
                         let packet = self.frame(bytes);
                         out.push(packet).await?;
@@ -299,7 +305,7 @@ impl AsyncElement for WavEnc {
                         } = caps
                         {
                             if wave_format(format).is_some() {
-                                self.input = Some((format, channels as u16, sample_rate));
+                                self.input = Some((format, channels, sample_rate));
                             }
                         }
                     }
