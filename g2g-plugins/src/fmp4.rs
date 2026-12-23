@@ -916,10 +916,10 @@ fn parse_leading_tracks(data: &[u8], trak_count: usize) -> Result<Vec<TrackHeade
                 needs_tiles.push(header.track_id);
             }
             header.trex_defaults = trex_defaults(moov, header.track_id);
-            let stbl =
-                find_path(trak, &[b"mdia", b"minf", b"stbl"]).ok_or(G2gError::CapsMismatch)?;
+            let mdia = find_box(trak, b"mdia").ok_or(G2gError::CapsMismatch)?;
+            let stbl = find_path(mdia, &[b"minf", b"stbl"]).ok_or(G2gError::CapsMismatch)?;
             // gst's qtdemux moves a track's segment by the shift its samples take, so A/V stay in sync
-            let shift = composition_shift(stbl)?;
+            let shift = composition_shift(stbl, declared_media_duration(mdia)?)?;
             header.media_start = header.media_start.saturating_add(shift);
             let edits: Vec<Edit> = edit_list(trak)
                 .into_iter()
@@ -1550,6 +1550,8 @@ fn parse_video_entry(
         };
     } else if let Some(codec) = boxes(entries).find_map(|(fourcc, _)| mezzanine_codec(*fourcc)) {
         (codec, Vec::new(), None)
+    } else if boxes(entries).any(|(fourcc, _)| is_quicktime_mpeg_video(fourcc)) {
+        (VideoCodec::Mpeg2, Vec::new(), None)
     } else if let Some((format, entry)) = boxes(entries).find_map(|(fourcc, entry)| {
         Some((crate::uncompressedvideo::raw_video_format(*fourcc)?, entry))
     }) {
@@ -1634,6 +1636,21 @@ fn mezzanine_codec(fourcc: [u8; 4]) -> Option<VideoCodec> {
         return Some(VideoCodec::ProRes { variant });
     }
     matches!(&fourcc, b"AVdn" | b"AVdh").then_some(VideoCodec::DnxHd)
+}
+
+// MPEG-1 and MPEG-2 have one codec in g2g, as one decoder plays both
+fn is_quicktime_mpeg_video(fourcc: &[u8; 4]) -> bool {
+    // the QuickTime tags of libavformat's isom_tags.c: MPEG-1, camcorder MPEG-2 and Avid IMX, HDV, IMX, XDCAM
+    matches!(
+        fourcc,
+        b"mpeg" | b"mpg1" | b"m1v " | b"m1v1" | b"mp1v" | b"m2v1" | b"mpg2" | b"mp2v" | b"AVmp"
+            | [b'h', b'd', b'v', b'1'..=b'9' | b'a']
+            | [b'm', b'x', b'3'..=b'5', b'n' | b'p']
+            | [b'x', b'd', b'v', b'1'..=b'9' | b'a'..=b'f']
+            | [b'x', b'd', b'5', b'1' | b'4' | b'5' | b'9' | b'a'..=b'f']
+            | b"xdhd"
+            | b"xdh2"
+    )
 }
 
 // VisualSampleEntry: reserved, data_reference_index and pre_defined fields, then width and height
@@ -1808,16 +1825,21 @@ fn unread_audio_entry(
     Ok(Some((kind, None)))
 }
 
+fn find_sound_entry_child<'a>(children: &'a [u8], kind: &[u8; 4]) -> Option<&'a [u8]> {
+    // QuickTime nests the codec config in a `wave` box
+    find_entry_child(children, kind).or_else(|| find_path(children, &[b"wave", kind]))
+}
+
 fn ac3_specific_channels(fourcc: &[u8; 4], entry: &[u8]) -> Option<u8> {
     let children = entry.get(sound_entry_children_at(entry).ok()?..)?;
     let mut br = match fourcc {
         b"ac-3" => {
-            let mut br = crate::annexb::BitReader::new(find_entry_child(children, b"dac3")?);
+            let mut br = crate::annexb::BitReader::new(find_sound_entry_child(children, b"dac3")?);
             br.skip_bits(2 + 5 + 3)?; // fscod, bsid, bsmod
             br
         }
         b"ec-3" => {
-            let mut br = crate::annexb::BitReader::new(find_entry_child(children, b"dec3")?);
+            let mut br = crate::annexb::BitReader::new(find_sound_entry_child(children, b"dec3")?);
             br.skip_bits(13)?; // data_rate
             br.skip_bits(3)?; // num_ind_sub, whose first substream is the program decoders output
             br.skip_bits(2 + 5 + 1 + 1 + 3)?; // fscod, bsid, reserved, asvc, bsmod
@@ -2054,10 +2076,7 @@ fn parse_audio_entry(
         let children = entry
             .get(sound_entry_children_at(entry)?..)
             .ok_or(G2gError::CapsMismatch)?;
-        // QuickTime nests the `alac` atom in a `wave` box
-        let payload = find_entry_child(children, b"alac")
-            .or_else(|| find_path(children, &[b"wave", b"alac"]))
-            .ok_or(G2gError::CapsMismatch)?;
+        let payload = find_sound_entry_child(children, b"alac").ok_or(G2gError::CapsMismatch)?;
         let config = crate::mp4box::mp4_box(b"alac", payload);
         let alac = crate::alac::alac_config(&config)?;
         if alac.channels == 0 || alac.sample_rate == 0 {
@@ -2109,10 +2128,7 @@ fn parse_audio_entry(
     let children = entry
         .get(sound_entry_children_at(entry)?..)
         .ok_or(G2gError::CapsMismatch)?;
-    // QuickTime nests the esds in a `wave` box
-    let esds =
-        find_entry_child(children, b"esds").or_else(|| find_path(children, &[b"wave", b"esds"]));
-    let Some(esds) = esds else {
+    let Some(esds) = find_sound_entry_child(children, b"esds") else {
         // gst's qtdemux builds an AAC-LC config from the entry when an old writer left out the esds
         const AAC_LC_OBJECT_TYPE: u8 = 2;
         const SEVEN_POINT_ONE_CHANNEL_CONFIG: u8 = 7;
@@ -3275,7 +3291,7 @@ fn parse_progressive_track(
     timescale: u32,
     framing: SampleFraming,
 ) -> Result<Vec<Sample>, G2gError> {
-    ProgressiveTrackIndex::read(stbl, timescale, framing, data.len() as u64)?
+    ProgressiveTrackIndex::read(stbl, timescale, framing, data.len() as u64, 0)?
         .unpack_all(data, &mut None)
 }
 
@@ -3344,6 +3360,7 @@ impl ProgressiveTrackIndex {
         timescale: u32,
         framing: SampleFraming,
         stream_len: u64,
+        declared_duration: u64,
     ) -> Result<Self, G2gError> {
         // stsz: per-sample sizes. A non-zero `default_size` means every sample is
         // that size (no table); otherwise a `sample_count`-long table follows.
@@ -3404,9 +3421,9 @@ impl ProgressiveTrackIndex {
         }
         durations.resize(sample_count, 0);
 
-        let media_duration: u64 = durations.iter().map(|&duration| u64::from(duration)).sum();
+        let media_duration = media_duration(stbl, declared_duration)?;
         let ctts_offsets = composition_offsets(stbl, sample_count, media_duration)?;
-        let shift = composition_shift(stbl)?;
+        let shift = composition_shift(stbl, declared_duration)?;
 
         let chunk_offsets = chunk_offsets(stbl)?;
 
@@ -3819,12 +3836,22 @@ fn stts_duration(stbl: &[u8]) -> Result<u64, G2gError> {
     Ok(media_duration)
 }
 
-fn composition_shift(stbl: &[u8]) -> Result<u64, G2gError> {
+fn declared_media_duration(mdia: &[u8]) -> Result<u64, G2gError> {
+    let mdhd = find_box(mdia, b"mdhd").ok_or(G2gError::CapsMismatch)?;
+    Ok(read_mdhd(mdhd)?.duration)
+}
+
+// Dolby's muxer counts the composition offset in the mdhd duration alone, a fragmented file's mdhd declares 0
+fn media_duration(stbl: &[u8], declared_duration: u64) -> Result<u64, G2gError> {
+    Ok(stts_duration(stbl)?.max(declared_duration))
+}
+
+fn composition_shift(stbl: &[u8], declared_duration: u64) -> Result<u64, G2gError> {
     // gst's qtdemux moves every presentation time up until the most negative composition offset lands on its decode time
     let Some(ctts) = find_box(stbl, b"ctts") else {
         return Ok(0);
     };
-    let media_duration = stts_duration(stbl)?;
+    let media_duration = media_duration(stbl, declared_duration)?;
     let mut least: i64 = 0;
     for e in 0..be32(ctts, 4)? as usize {
         let offset = read_composition_offset(be32(ctts, 12 + e * 8)?);
@@ -3959,7 +3986,13 @@ pub(crate) fn progressive_track_indexes(
         let mdia = find_box(trak, b"mdia").ok_or(G2gError::CapsMismatch)?;
         let stbl = find_path(mdia, &[b"minf", b"stbl"]).ok_or(G2gError::CapsMismatch)?;
         let framing = SampleFraming::of(&track.kind);
-        let mut index = ProgressiveTrackIndex::read(stbl, track.timescale, framing, stream_len)?;
+        let mut index = ProgressiveTrackIndex::read(
+            stbl,
+            track.timescale,
+            framing,
+            stream_len,
+            declared_media_duration(mdia)?,
+        )?;
         if let Some(cenc) = &track.cenc {
             let chunk_sample_counts: Vec<usize> = chunk_sample_counts(stbl, &chunk_offsets(stbl)?)?
                 .into_iter()

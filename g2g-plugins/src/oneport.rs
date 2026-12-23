@@ -166,6 +166,10 @@ impl<E: MultiOutputElement> AsyncElement for OnePortElement<E> {
         self.element.latency()
     }
 
+    fn configure_liveness(&mut self, live: bool) {
+        self.element.configure_liveness(live);
+    }
+
     fn seek_route(&self) -> Option<ElementSeekRoute> {
         self.element.seek_route()
     }

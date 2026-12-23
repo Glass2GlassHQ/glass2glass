@@ -446,6 +446,8 @@ pub trait DynMultiOutputElement: ElementBound {
         None
     }
 
+    fn configure_liveness(&mut self, _live: bool) {}
+
     fn seek_route(&self) -> Option<crate::runtime::ElementSeekRoute> {
         None
     }
@@ -546,6 +548,10 @@ impl<T: MultiOutputElement> DynMultiOutputElement for T {
 
     fn query_duration(&self) -> Option<u64> {
         MultiOutputElement::query_duration(self)
+    }
+
+    fn configure_liveness(&mut self, live: bool) {
+        MultiOutputElement::configure_liveness(self, live)
     }
 
     fn seek_route(&self) -> Option<crate::runtime::ElementSeekRoute> {
@@ -670,6 +676,10 @@ impl MultiOutputElement for DemuxRef<'_> {
         self.0.query_duration()
     }
 
+    fn configure_liveness(&mut self, live: bool) {
+        self.0.configure_liveness(live)
+    }
+
     fn seek_route(&self) -> Option<crate::runtime::ElementSeekRoute> {
         self.0.seek_route()
     }
@@ -780,6 +790,10 @@ impl<'b> DynMultiOutputElement for &'b mut (dyn DynMultiOutputElement + 'b) {
 
     fn query_duration(&self) -> Option<u64> {
         (**self).query_duration()
+    }
+
+    fn configure_liveness(&mut self, live: bool) {
+        (**self).configure_liveness(live)
     }
 
     fn seek_route(&self) -> Option<crate::runtime::ElementSeekRoute> {
@@ -2201,6 +2215,7 @@ async fn prepare_graph<'a>(
         match vg.element_mut(node) {
             Some(GraphNodeRef::Element(elem)) => elem.configure_liveness(latency.live),
             Some(GraphNodeRef::Muxer(elem)) => elem.configure_liveness(latency.live),
+            Some(GraphNodeRef::Demux(elem)) => elem.configure_liveness(latency.live),
             _ => {}
         }
     }

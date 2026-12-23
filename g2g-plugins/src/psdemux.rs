@@ -51,7 +51,7 @@ use crate::access_unit::AccessUnitFramer;
 use crate::audioframe::SyncFrameHeader;
 use crate::avidemux::{audio_caps, pcm_alternatives};
 use crate::dcaparse::DcaHeader;
-use crate::demuxseek::{DemuxSeek, SharedSegment, TailRead};
+use crate::demuxseek::{Admitted, DemuxSeek, SharedSegment, TailRead};
 use crate::demuxstreams::{confirm_selection, map_ports, post_collection, take_selection};
 use crate::h264parse::H264Codec;
 use crate::mpeg2video::Mpeg2TimestampSynth;
@@ -63,6 +63,7 @@ use crate::mpegts::{
     STREAM_TYPE_MPEG2_VIDEO, STREAM_TYPE_MPEG4P2,
 };
 use crate::nalparse::NalCodec;
+use crate::openingunits::{OpeningUnits, UnitPlace};
 use crate::outputselector::push_to_every_port;
 use crate::typefind::elementary_audio_caps;
 use crate::video_pts_synth::{
@@ -2297,6 +2298,7 @@ pub struct PsDemuxN {
     seed_geometry: Option<SequenceHeader>,
     // the video reframer holds a picture until the next one starts
     held_picture_ns: u64,
+    opening: OpeningUnits<PsUnit>,
     seek: DemuxSeek<PsUnit>,
     // the last pts out, which times a unit its PES left unstamped
     last_presented_ns: u64,
@@ -2331,6 +2333,7 @@ impl PsDemuxN {
             held_until_first_stamp: HeldUntilFirstStamp::default(),
             seed_geometry: None,
             held_picture_ns: 0,
+            opening: OpeningUnits::default(),
             seek,
             last_presented_ns: 0,
             tail: TailRead::default(),
@@ -2436,6 +2439,33 @@ impl PsDemuxN {
         );
     }
 
+    // a unit's track is its port
+    fn past_opening(&mut self, units: Vec<PsUnit>, ended: bool) -> Vec<PsUnit> {
+        if self.opening.is_open() {
+            return units;
+        }
+        let opens = |port: usize| self.ports[port] != PsStream::SubPicture;
+        let expected: Vec<u64> = (0..self.ports.len())
+            .filter(|&port| opens(port))
+            .map(|port| port as u64)
+            .collect();
+        let place = |u: &PsUnit| {
+            let es = PsElementaryStream {
+                stream_id: u.stream_id,
+                substream_id: u.substream_id,
+            };
+            let port = self.port_for_stream(es).filter(|&port| opens(port))?;
+            let pts_ns = ns_from_90khz(u.pts_90khz)?;
+            Some(UnitPlace {
+                track: port as u64,
+                pts_ns,
+                dts_ns: ns_from_90khz(u.dts_90khz).unwrap_or(pts_ns),
+            })
+        };
+        let places = units.iter().filter_map(place).collect();
+        self.opening.pass(units, &expected, places, ended)
+    }
+
     /// Route each completed access unit to the port carrying its stream,
     /// emitting that port's opening `CapsChanged` before its first frame and the
     /// sequence header's geometry once it is known.
@@ -2445,7 +2475,8 @@ impl PsDemuxN {
         out: &mut dyn MultiOutputSink,
     ) -> Result<(), G2gError> {
         let units = self.demux.take_units();
-        for u in self.held_until_first_stamp.pass(units, ended) {
+        let stamped = self.held_until_first_stamp.pass(units, ended);
+        for u in self.past_opening(stamped, ended) {
             let es = PsElementaryStream {
                 stream_id: u.stream_id,
                 substream_id: u.substream_id,
@@ -2458,17 +2489,30 @@ impl PsDemuxN {
                     .note_track_unit(u64::from(u.stream_id), presented_ns);
                 self.last_presented_ns = presented_ns;
             }
-            let keyframe = unit_is_keyframe(self.ports[port], &u.data);
+            // a parser times the frames after a stamped one, and a seek that starts at any other has nothing to count from
+            let is_video = matches!(self.ports[port], PsStream::Mpeg2 | PsStream::H264);
+            let resync_point =
+                unit_is_keyframe(self.ports[port], &u.data) && (is_video || u.pts_90khz.is_some());
             let decode_ns = ns_from_90khz(u.dts_90khz).unwrap_or(self.last_presented_ns);
             let admitted =
                 self.seek
-                    .admit_reordered(port, self.last_presented_ns, decode_ns, keyframe, u);
-            if let Some(seek_segment) = admitted.segment {
-                self.segment.restart_at(seek_segment);
-            }
-            for u in admitted {
-                self.emit_unit(port, u, out).await?;
-            }
+                    .admit_reordered(port, self.last_presented_ns, decode_ns, resync_point, u);
+            self.send_admitted(port, admitted, out).await?;
+        }
+        Ok(())
+    }
+
+    async fn send_admitted(
+        &mut self,
+        port: usize,
+        admitted: Admitted<PsUnit>,
+        out: &mut dyn MultiOutputSink,
+    ) -> Result<(), G2gError> {
+        if let Some(seek_segment) = admitted.segment {
+            self.segment.restart_at(seek_segment);
+        }
+        for u in admitted {
+            self.emit_unit(port, u, out).await?;
         }
         Ok(())
     }
@@ -2482,7 +2526,8 @@ impl PsDemuxN {
         let kind = self.ports[port];
         let presented_ns = ns_from_90khz(u.pts_90khz);
         let decoded_ns = ns_from_90khz(u.dts_90khz).or(presented_ns);
-        let opening_start_ns = decoded_ns.unwrap_or(self.held_until_first_stamp.opening_ns());
+        let first_unit_ns = decoded_ns.unwrap_or(self.held_until_first_stamp.opening_ns());
+        let opening_start_ns = self.opening.segment_start_ns(first_unit_ns);
         let pts_ns = presented_ns.unwrap_or(FrameTiming::PTS_NONE);
         let dts_ns = decoded_ns.unwrap_or(FrameTiming::DTS_NONE);
         if self.refined[port].is_none() {
@@ -2584,6 +2629,10 @@ impl MultiOutputElement for PsDemuxN {
             .map(|_| ConfigureOutcome::Accepted)
     }
 
+    fn configure_liveness(&mut self, live: bool) {
+        self.opening.configure_liveness(live);
+    }
+
     fn seek_route(&self) -> Option<ElementSeekRoute> {
         Some(ElementSeekRoute::UpstreamBytes)
     }
@@ -2631,6 +2680,7 @@ impl MultiOutputElement for PsDemuxN {
                         return Ok(());
                     }
                     let forward = self.seek.on_flush();
+                    self.opening.flush();
                     self.demux = self.demux.after_flush();
                     self.held_until_first_stamp = HeldUntilFirstStamp::default();
                     if !forward {
@@ -2661,6 +2711,10 @@ impl MultiOutputElement for PsDemuxN {
                     }
                     self.demux.flush()?;
                     self.route_units(true, out).await?;
+                    for port in 0..self.ports.len() {
+                        let last = self.seek.admit_end(port, |_| 0);
+                        self.send_admitted(port, last, out).await?;
+                    }
                     self.seek
                         .end_ports_and_wait_for_seek(self.ports.len(), out)
                         .await?;

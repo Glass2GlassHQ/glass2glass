@@ -1054,6 +1054,7 @@ pub mod avimux;
 // (FileSrc) and re-syncs from the returned Flush, or replays a held stream.
 mod demuxseek;
 mod demuxstreams;
+mod openingunits;
 mod silenttext;
 // A single-output demuxer's `stream` for the one consumer a launch line links it to.
 #[cfg(feature = "std")]
@@ -1081,6 +1082,7 @@ pub mod psdemux;
 pub mod psmux;
 // Presentation times for video access units a container or byte source left unstamped.
 mod compositiondelay;
+mod displayslots;
 mod presentationorder;
 #[cfg(any(feature = "udp-ingress", feature = "rtsp-server", feature = "rtsp"))]
 mod rtpdecodetime;

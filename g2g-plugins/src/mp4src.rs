@@ -46,7 +46,10 @@ use crate::fmp4::{
     Sample, TrackHeader, TrackKind,
 };
 use crate::mp4box::{find_box, parse_ilst_tags};
-use crate::mp4demuxn::{follow_composition_shifts, real_caps, stream_collection, with_framerate};
+use crate::mp4demuxn::{
+    earliest_presentation_ns, follow_composition_shifts, plays_together, real_caps,
+    stream_collection, with_framerate,
+};
 use crate::pcmclip::within_presentation;
 use crate::streamtags::{announced, send_held, tags_packet};
 use crate::typefind::framerate_within_placeholder;
@@ -282,9 +285,18 @@ impl SourceLoop for Mp4Src {
             // with a `stop` arrives; `segment_mode` tracks whether that seek
             // asked for SEGMENT looping (segment-done at `stop` instead of Eos).
             let edit = track.presentation_segment();
-            let stream_start_ns = stream_start_ns(&samples).max(edit.start);
+            let first_pts_ns = stream_start_ns(&samples).max(edit.start);
+            // seek targets and positions count from the earliest track of the file, as ffmpeg's do
+            let other_tracks = parse_all_tracks(&data).unwrap_or_default();
+            let other_starts = other_tracks
+                .iter()
+                .filter(|other| other.track_id != track.track_id && plays_together(other))
+                // a malformed track beside the one that plays is passed over
+                .filter_map(|other| earliest_presentation_ns(&data, 0, other).ok().flatten())
+                .map(|start_ns| edit.start.saturating_add(start_ns));
+            let stream_start_ns = other_starts.fold(first_pts_ns, u64::min);
             let mut segment =
-                within_presentation(segment_from(stream_start_ns, stream_start_ns), &edit);
+                within_presentation(segment_from(first_pts_ns, stream_start_ns), &edit);
             // goes out before the first frame unless a seek's segment did, a stream from 0 has the runner's
             let mut opening_segment = Some(segment).filter(|opening| *opening != Segment::new());
             let mut segment_mode = false;

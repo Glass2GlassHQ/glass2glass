@@ -254,6 +254,18 @@ struct PortDiscard<U> {
     kept: Vec<U>,
     reached_target: bool,
     passed_stop: bool,
+    latest_pts_ns: Option<u64>,
+    shortest_step_ns: Option<u64>,
+}
+
+impl<U> PortDiscard<U> {
+    fn note_pts(&mut self, pts_ns: u64) {
+        if let Some(latest_ns) = self.latest_pts_ns {
+            let step_ns = Some(latest_ns.abs_diff(pts_ns)).filter(|step_ns| *step_ns > 0);
+            self.shortest_step_ns = self.shortest_step_ns.into_iter().chain(step_ns).min();
+        }
+        self.latest_pts_ns = self.latest_pts_ns.max(Some(pts_ns));
+    }
 }
 
 /// Seek state a demuxer embeds, generic over the demuxer's decoded unit. Inert
@@ -692,6 +704,8 @@ impl<U> DemuxSeek<U> {
                 kept: Vec::new(),
                 reached_target: false,
                 passed_stop: false,
+                latest_pts_ns: None,
+                shortest_step_ns: None,
             });
         }
         &mut self.ports[port]
@@ -734,7 +748,9 @@ impl<U> DemuxSeek<U> {
         let Some(target_ns) = seek_target_ns.or_else(|| self.port_target_ns(port)) else {
             return self.pass(port, pts_ns, dts_ns, unit);
         };
-        let kept = &mut self.port_discard(port).kept;
+        let discard = self.port_discard(port);
+        discard.note_pts(pts_ns);
+        let kept = &mut discard.kept;
         if keyframe && pts_ns <= target_ns {
             kept.clear();
         } else if kept.is_empty() && !keyframe {
@@ -762,6 +778,33 @@ impl<U> DemuxSeek<U> {
             Some(last) => self.reach_target(port, target_ns, target_ns, last),
             None => Admitted::empty(),
         }
+    }
+
+    // At the end of the stream, for each port: what it kept plays when the target is ahead of its last unit's end.
+    // `duration_of` is 0 for a unit whose container has none, which then lasts as long as the shortest one before it.
+    pub(crate) fn admit_end(
+        &mut self,
+        port: usize,
+        duration_of: impl Fn(&U) -> u64,
+    ) -> Admitted<U> {
+        let discard = self.port_discard(port);
+        let (Some(last), Some(latest_pts_ns)) = (discard.kept.last(), discard.latest_pts_ns) else {
+            return Admitted::empty();
+        };
+        let duration_ns = Some(duration_of(last))
+            .filter(|&duration_ns| duration_ns > 0)
+            .or(discard.shortest_step_ns);
+        let end_ns = latest_pts_ns.saturating_add(duration_ns.unwrap_or(0));
+        if matches!(self.phase, Phase::Discarding { .. }) {
+            return self.admit_last_unit(port, end_ns);
+        }
+        let covers_target = self
+            .port_target_ns(port)
+            .is_some_and(|target_ns| target_ns < end_ns);
+        if !covers_target {
+            return Admitted::empty();
+        }
+        Admitted::release(None, self.release_kept(port, end_ns), None)
     }
 
     // a port with no unit up to `until_ns` reaches the target without one, so what it kept goes out

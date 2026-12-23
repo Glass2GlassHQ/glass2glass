@@ -744,19 +744,37 @@ start, until each PMT stream has shown a stamped unit (or EOS, or 5 MB, ffmpeg's
 probesize), and counts from the earliest of those first stamps, so a file whose audio
 starts before its video seeks as ffmpeg does. `Mp4Src` counts from the earliest sample,
 or from the edit-list start when that is later.
-`Mp4Demux` counts from the later of the edit-list start and the first presented sample
+`Mp4Demux` counts a track from the later of the edit-list start and the first presented sample
 when the edit list starts past the media start, since B frames can present before the
-first decoded sample, and from the first decoded sample otherwise. Positions use the same origin. Until a
-seek, a unit presenting before the segment start or the stream start lowers both, as
+first decoded sample, and from the first decoded sample otherwise. Both MP4 elements take
+the earliest of the file's audio and video tracks, linked or not, as ffmpeg's start time
+does (`m3302_mp4_seek_origin`). A fragmented file whose tracks are in separate fragments
+counts an unlinked track once its first fragment arrives. Positions use the same origin.
+
+Every port of a demuxer opens with one segment, which starts at the earliest track. Without
+a live source in the pipeline, `tsdemux`, `flvdemux`, `matroskademux`, `mpegpsdemux` and
+`oggdemux` hold the first units until each linked audio and video track has sent a unit that
+presents after its first one, or the units held span 700 ms of decode time, or the stream ends
+(`OpeningUnits`, `m3303_segment_opens_at_the_earliest_start`). ffmpeg reads ahead the same
+way to find its start time. gst's `tsdemux` opens at the first PCR instead, which plays
+nothing for the time the muxer put between the PCR and the first frame, 0.7 s with ffmpeg's.
+The runner reports a live source through `configure_liveness`, and behind one nothing is held:
+the segment opens at the first unit. There, and past the 700 ms, a unit presenting before the
+segment start or the stream start lowers both, as
 does another FLV track's earlier first pts, and the demuxer sends the lowered segment again on every port that opened, as
-`matroskademux` does. `tsdemux` compares by pts, so its opening at the first DTS stays.
+`matroskademux` does. The frames that went out before play early by the difference. `tsdemux` compares by pts, so its opening at the first DTS stays.
 `PsDemuxN` lowers its first-DTS base where gst's `mpegpsdemux` opens at the first SCR.
 `Mp4DemuxN` lowers a port's start when a later fragment carries an earlier frame. A
 seek's segment and the one kept across a source restart are never lowered. Every segment
 a demuxer or `Mp4Src` sends has `time` set to its start minus the stream start, so the
 sink arm's `Segment::to_stream_time` publishes a position that a seek takes back to the
 same frame, as GStreamer's `matroskademux` does. `Segment::time` is signed, so a
-`tsdemux` segment opening at the first DTS reads 0 at the first PTS. A seek
+`tsdemux` segment opening at the first DTS reads 0 at the first PTS. A target
+inside the last unit of a track has no unit after it, so at the end of the stream
+`DemuxSeek::admit_end` sends what the port kept when the unit's duration, or without one the
+shortest distance between two units, reaches past the target. The sound from the target on
+plays, and a last picture that starts before the target is dropped, as `ffmpeg -ss` does
+(`m3308_seek_into_the_last_unit`). A seek
 past the end gives no frames, which g2g-launch reports as an error.
 
 ### Seeks after the end of the stream

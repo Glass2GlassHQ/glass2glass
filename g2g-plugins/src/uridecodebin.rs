@@ -1290,7 +1290,13 @@ pub fn decodebin_fanout_playbin(
         .iter()
         .find_map(|hook| hook(&path, &caps))
     else {
-        return Ok(None);
+        return match reg.container_streams_with_encrypted(&path, &caps) {
+            Some(listed) if listed.streams.is_empty() => Err(ParseError::NoStreamDecoder {
+                location: path,
+                codecs: listed.unsupported,
+            }),
+            _ => Ok(None),
+        };
     };
     build_av_fanout(reg, sinks, byte_source(&path, encoding), demux, &ports).map(Some)
 }
@@ -2259,7 +2265,7 @@ fn resolve_pads(kinds: &[PadKind], pads: &[PadRequest]) -> Option<Vec<usize>> {
 
 #[cfg(feature = "std")]
 fn every_stream(kinds: &[PadKind]) -> Option<Vec<usize>> {
-    Some((0..kinds.len()).collect())
+    (!kinds.is_empty()).then(|| (0..kinds.len()).collect())
 }
 
 /// Probe a Matroska file and build a [`MkvDemuxN`](crate::mkvdemux::MkvDemuxN) with

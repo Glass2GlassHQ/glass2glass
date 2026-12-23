@@ -161,6 +161,7 @@ const VIDEO_STREAM_NAMES: &[(&str, VideoCodec)] = &[
     ("mpeg4part2", VideoCodec::Mpeg4Part2),
     ("mpeg2", VideoCodec::Mpeg2),
     ("vp8", VideoCodec::Vp8),
+    ("vp9", VideoCodec::Vp9),
     ("mjpeg", VideoCodec::Mjpeg),
     ("dnxhd", VideoCodec::DnxHd),
 ];
@@ -329,7 +330,7 @@ pub(crate) static MP4DEMUX_PROPS: &[PropertySpec] = &[
     PropertySpec::new(
         "stream",
         PropKind::Str,
-        "track to emit: video (the default) | h264 | h265 | h266 | av1 | av2 | mpeg4part2 | mpeg2 | vp8 | mjpeg | dnxhd | prores-proxy | prores-lt | prores-standard | prores-hq | prores-4444 | prores-4444xq (the video track by codec) | raw-<format> (the uncompressed video track by GStreamer format name: raw-i420, raw-rggb, ...) | zlib-raw-<format> | deflate-raw-<format> | brotli-raw-<format> (one a lossless compressor wrapped) | aac | opus | mp3 | ac3 | eac3 | dts | ac4 | alac | flac | pcm-u8 | pcm-s16le | pcm-s24le | pcm-s32le | pcm-f32le | alaw | mulaw | vorbis | mpegh | mpegh-raw (the audio track by format) | onvif-metadata (the ONVIF XML track) | video-mov-<fourcc> | audio-mov-<fourcc> (a codec known only by its sample entry, with ffmpeg-long-tail)",
+        "track to emit: video (the default) | h264 | h265 | h266 | av1 | av2 | mpeg4part2 | mpeg2 | vp8 | vp9 | mjpeg | dnxhd | prores-proxy | prores-lt | prores-standard | prores-hq | prores-4444 | prores-4444xq (the video track by codec) | raw-<format> (the uncompressed video track by GStreamer format name: raw-i420, raw-rggb, ...) | zlib-raw-<format> | deflate-raw-<format> | brotli-raw-<format> (one a lossless compressor wrapped) | aac | opus | mp3 | ac3 | eac3 | dts | ac4 | alac | flac | pcm-u8 | pcm-s16le | pcm-s24le | pcm-s32le | pcm-f32le | alaw | mulaw | vorbis | mpegh | mpegh-raw (the audio track by format) | onvif-metadata (the ONVIF XML track) | video-mov-<fourcc> | audio-mov-<fourcc> (a codec known only by its sample entry, with ffmpeg-long-tail)",
     ),
     PropertySpec::new(
         "track-id",
@@ -345,18 +346,10 @@ pub(crate) static MP4DEMUX_PROPS: &[PropertySpec] = &[
 
 impl PadTemplates for Mp4Demux {
     fn pad_templates() -> Vec<PadTemplate> {
-        let mut source = Vec::from([
-            container_video_caps(VideoCodec::H264),
-            container_video_caps(VideoCodec::H265),
-            container_video_caps(VideoCodec::H266),
-            container_video_caps(VideoCodec::Av1),
-            container_video_caps(VideoCodec::Av2),
-            container_video_caps(VideoCodec::Mpeg4Part2),
-            container_video_caps(VideoCodec::Mpeg2),
-            container_video_caps(VideoCodec::Vp8),
-            container_video_caps(VideoCodec::Mjpeg),
-            container_video_caps(VideoCodec::DnxHd),
-        ]);
+        let mut source: Vec<Caps> = VIDEO_STREAM_NAMES
+            .iter()
+            .map(|(_, codec)| container_video_caps(*codec))
+            .collect();
         source.extend(
             ProResVariant::ALL.map(|variant| container_video_caps(VideoCodec::ProRes { variant })),
         );

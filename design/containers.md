@@ -1317,9 +1317,18 @@ Opus audio packets as `Caps::Audio{Opus}` with the channel count refined from
 `OpusHead`. The container is auto-detectable through `typefind` "OggS" and
 `filesrc bytestream-format=auto`.
 
+A page's granule position names the end of the last packet on it. `StreamEmitter`
+counts packet durations up to it, and a position past the count is a gap: on a
+stream's first page the whole page starts later, as RFC 7845 4.5 allows, and on
+a later page the gap goes ahead of its last packet, as in gst's `oggdemux`. ffmpeg
+starts the next page at the position instead. A difference of up to a millisecond
+is a muxer's rounding and is passed over. The streams of a chained file after the
+first play on from the one before, wherever their positions start
+(`m3299_ogg_late_streams`).
+
 The VP8 mapping's `OVP80` stream-info header gives the coded size and frame
 rate, the header packets stay in the container, and each frame is timed by the
-count of shown frames before it, so an invisible frame takes no time. A Theora
+count of shown frames, so an invisible frame takes no time. A Theora
 stream's identification header gives the picture size and frame rate, and its
 three header packets go in band ahead of the frames, as Vorbis's do. Each
 packet is one frame period, and an empty packet, which repeats the previous
@@ -1715,7 +1724,19 @@ and back to the first chunk, then sends each chunk as its bytes arrive
 `idx1` offsets count from the `movi` form type or from the file start, whichever
 puts an entry on the first chunk read. Without an `idx1` only MJPEG and
 uncompressed chunks are keyframes, as in the whole-file parse. In any other run
-the file is held whole and parsed at EOS. Its duration is the end of the longest
+the file is held whole and parsed at EOS.
+
+AVI has no presentation times, only a time slot per chunk in decode order. For H.264
+and MPEG-4 Part 2 `DisplaySlots` holds the pictures until their display order is known, from the
+picture order count or from the B-VOPs, and the picture shown n-th gets the n-th
+slot, as gst's decoders do. The first picture stays at its slot, where ffmpeg moves the video
+later by the reorder depth. The decode time is the slot of the picture that many places
+earlier, and unset for the first ones. A stream that packs a P-VOP and a B-VOP in one chunk, as
+DivX and Xvid do, keeps the slot as each chunk's time, which `mpeg4videoparse` splits
+(`m3297_avi_reordered_video`). An MPEG-4 stream whose layer header is only in the `strf` gets it
+ahead of each keyframe.
+
+An AVI file's duration is the end of the longest
 stream by its `strh` `dwLength`. With `ffmpeg-long-tail`, an audio stream with
 the `Axan` handler uses the Xan DPCM codec even when its format header says PCM.
 

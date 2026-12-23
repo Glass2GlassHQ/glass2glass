@@ -269,6 +269,26 @@ pub(crate) struct PackedInputSplit {
 }
 
 // DivX packs a reference VOP and the B-VOP shown before it into one AVI chunk, whose stamp names the B-VOP
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum VopDisplay {
+    AfterEarlierPictures,
+    BeforeWaitingReference,
+    // a reference VOP with a B-VOP shown before it, as DivX and Xvid pack them for AVI
+    PackedWithBFrame,
+}
+
+pub(crate) fn shown_as(input: &[u8]) -> VopDisplay {
+    let mut b_frames = start_code_units(input)
+        .filter(|(code, _)| *code == VOP_START_CODE)
+        .filter_map(|(_, payload)| BitReader::new(payload).read_bits(2))
+        .map(|coding_type| coding_type == VOP_CODING_TYPE_B);
+    match (b_frames.next(), b_frames.next()) {
+        (Some(true), _) => VopDisplay::BeforeWaitingReference,
+        (Some(false), Some(true)) => VopDisplay::PackedWithBFrame,
+        _ => VopDisplay::AfterEarlierPictures,
+    }
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct PackedVops {
     vop_time_increment_resolution: Option<u32>,
