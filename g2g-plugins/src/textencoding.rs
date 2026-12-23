@@ -68,7 +68,7 @@ pub fn hex_array<const N: usize>(text: &str) -> Option<[u8; N]> {
     hex_decode(text)?.try_into().ok()
 }
 
-#[cfg(any(feature = "std", feature = "sample-aes"))]
+#[cfg(any(feature = "std", feature = "sample-aes", feature = "aes"))]
 pub(crate) fn hex_bytes<const N: usize>(
     value: &g2g_core::PropValue,
 ) -> Result<[u8; N], g2g_core::PropError> {

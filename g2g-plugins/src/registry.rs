@@ -3798,6 +3798,8 @@ pub static FEATURE_GATED_ELEMENTS: &[FeatureGatedElement] = &{
         "ristsrc" => "rist";
         "ristsink" => "rist";
         "srtpenc" => "srtp";
+        "aesenc" => "aes";
+        "aesdec" => "aes";
         "srtpdec" => "srtp";
         "moonlightvideopay" => "gamestream";
         "moonlightaudiopay" => "gamestream";
@@ -4446,6 +4448,16 @@ fn register_feature_gated(reg: &mut Registry) {
     reg.register_launch(LaunchFactory::of::<SrtpDec>("srtpdec", || {
         Box::new(SrtpDec::default())
     }));
+    #[cfg(feature = "aes")]
+    {
+        use crate::aescbc::AesCbc;
+        reg.register_launch(LaunchFactory::new("aesenc", Vec::new(), || {
+            Box::new(AesCbc::encryptor())
+        }));
+        reg.register_launch(LaunchFactory::new("aesdec", Vec::new(), || {
+            Box::new(AesCbc::decryptor())
+        }));
+    }
     // DTLS-SRTP key delivery (M1100): the pair runs a handshake over the media
     // socket, so neither takes a `key=`. `dtlssrtpenc` is a fan-in, one pad per
     // flow with the flow read from each pad's caps, and `dtlssrtpdec` a fan-out

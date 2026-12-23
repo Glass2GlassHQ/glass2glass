@@ -34,7 +34,7 @@ linux-full = [
     "wayland-sink", "gl-sink", "kms-sink", "x11", "wgpu-sink", "wgpu-present", "vello-overlay", "analytics",
     "analytics-json", "mqtt", "zenoh", "embedding-index",
     "declarative-yaml", "script-rhai", "observe", "mcp", "tui", "latency-bench",
-    "matroska-compression", "matroska-decrypt", "mp4-cenc", "speke",
+    "matroska-compression", "matroska-decrypt", "mp4-cenc", "speke", "aes",
 ]
 # The g2g-launch binaries attached to a GitHub release. They link only libraries
 # the OS ships, so nothing that needs ffmpeg, libvpx, PipeWire or Pulse.
@@ -46,7 +46,7 @@ release-binary = [
     "vorbis", "aac-decode", "mpeg-audio-decode", "mp3-encode", "opus", "webrtcdsp", "av1-encode", "rav1d", "mjpeg",
     "mjpeg-encode", "png", "webp", "jpeg2000", "hqdn3d", "videocompare", "colordetect", "gif", "wgpu-sink", "vello-overlay", "analytics", "analytics-json", "mqtt", "zenoh", "embedding-index",
     "declarative-yaml", "script-rhai", "observe", "mcp", "tui",
-    "matroska-compression", "matroska-decrypt", "mp4-cenc", "speke",
+    "matroska-compression", "matroska-decrypt", "mp4-cenc", "speke", "aes",
 ]
 release-binary-linux = [
     "release-binary", "plugin-signing", "shm", "unixfd", "v4l2", "vulkan-video", "hdr-present",
@@ -831,6 +831,8 @@ hls = ["http-src", "sample-aes", "dep:aes", "dep:cbc", "dep:ctr"]
 # HLS SAMPLE-AES for MPEG-TS: tsmux encryption-key / encryption-iv encrypt the
 # H.264, AAC and AC-3 samples. no_std.
 sample-aes = ["dep:aes", "dep:cbc"]
+# `aesenc` / `aesdec`: AES-CBC over any stream. no_std.
+aes = ["dep:aes", "dep:cbc"]
 # MPEG-CENC decryption for the multi-track MP4 demuxer (Mp4DemuxN): decrypt
 # clear-key encrypted fragmented MP4 with an app-supplied key. Shares the cipher
 # primitives with `hls`; standalone so a plain MP4 build need not pull HLS.

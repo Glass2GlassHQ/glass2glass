@@ -81,6 +81,7 @@ cargo check -p g2g-plugins --no-default-features
 | `LiveKitDataSink` / `LiveKitDataSrc` (LiveKit user data packets as a data-only room participant: topic, reliable or lossy, destination identities) | `webrtc-livekit` | + tokio-tungstenite |
 | `KvsWebRtcSink` / `KvsWebRtcSrc` (Amazon Kinesis Video Streams WebRTC signalling: SigV4-signed WebSocket, master answers a viewer's offer, TURN from the service) | `webrtc-kvs` | + tokio-tungstenite + serde_json + base64 |
 | `JanusVrSink` / `JanusVrSrc` (publish into or subscribe from a Janus VideoRoom: JSON WebSocket signalling, keepalive, unpublish + leave on EOS) | `webrtc-janus` | + tokio-tungstenite + serde_json |
+| `aesenc` / `aesdec` (AES-CBC over any stream, the format of `openssl enc` with `per-buffer-padding=false`) | `aes` | none |
 | `HttpSrc` (HTTP(S) byte-stream source, its format read from the `Content-Type`) | `http-src` | reqwest |
 | `HttpClientSink` (`httpclientsink`, gst's `souphttpclientsink`: sends a byte stream with PUT requests, Basic or Digest authentication) | `http-client-sink` | reqwest |
 | `HlsSrc` (TS + fMP4 / CMAF, live, LL-HLS parts + blocking reload, AES-128 / SAMPLE-AES, a warning when a live playlist stops updating) | `hls` | reqwest + aes |

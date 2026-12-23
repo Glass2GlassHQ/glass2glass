@@ -746,6 +746,17 @@ The module is `no_std + alloc` with software AES and no socket, thread, or OS
 dependency. RFC 6904 encrypted header extensions, hardware AES, and heapless
 packet storage are outside this layer.
 
+### AES-CBC
+
+`aesenc` and `aesdec` (`aes` feature) encrypt and decrypt any stream with
+AES-128-CBC or AES-256-CBC, as gst's do, and leave its caps unchanged. One cipher
+chain runs over the whole stream. With `per-buffer-padding=true`, the default,
+every buffer is padded, and the decoder needs the buffers at the size the encoder
+sent. With `false` only the end of the stream is padded, which is the format of
+`openssl enc`, and the buffers can be cut anywhere. `serialize-iv` puts the IV
+ahead of the first buffer. A flush starts the cipher stream over. CBC does not
+authenticate, so changed ciphertext is noticed only when it damages the padding.
+
 ### DTLS-SRTP
 
 `dtlssrtpenc` and `dtlssrtpdec` (`dtls-srtp` feature, `std`) key that layer
