@@ -587,3 +587,67 @@ async fn rtsp_player_receives_interleaved_rtp_over_control() {
         "player received every AU in order over the interleaved channel",
     );
 }
+
+#[tokio::test]
+async fn rtp_timestamps_go_on_over_a_loop() {
+    const FRAMES_PER_PASS: u64 = 5;
+    const FRAME_PERIOD_NS: u64 = 33_000_000;
+    const TICKS_PER_FRAME: u32 = 2_970;
+    const RECEIVED: usize = 3 * FRAMES_PER_PASS as usize;
+
+    let listener = StdTcpListener::bind("127.0.0.1:0").expect("bind rtsp");
+    let rtsp_addr = listener.local_addr().unwrap();
+    let mut sink = RtspServerSink::from_listener(listener).unwrap();
+    sink.configure_pipeline(&h264_caps()).expect("configure");
+    let (rtp, _rtcp) = bind_client_pair().await;
+    let client_rtp_port = rtp.local_addr().unwrap().port();
+
+    let client = async {
+        let _session = play_over_udp(rtsp_addr, client_rtp_port).await;
+        let mut timestamps = Vec::new();
+        let mut packet = [0u8; 2048];
+        while timestamps.len() < RECEIVED {
+            tokio::time::timeout(std::time::Duration::from_secs(5), rtp.recv(&mut packet))
+                .await
+                .expect("a packet within 5 s")
+                .expect("recv rtp");
+            timestamps.push(u32::from_be_bytes(packet[4..8].try_into().unwrap()));
+        }
+        timestamps
+    };
+    let server = async {
+        let mut null = NullOut;
+        let mut i = 0;
+        loop {
+            let (pass, index) = (i / FRAMES_PER_PASS, i % FRAMES_PER_PASS);
+            if index == 0 {
+                let segment = g2g_core::Segment {
+                    base: pass * FRAMES_PER_PASS * FRAME_PERIOD_NS,
+                    ..g2g_core::Segment::new()
+                };
+                sink.process(PipelinePacket::Segment(segment), &mut null)
+                    .await
+                    .expect("a new segment");
+            }
+            let timing = FrameTiming {
+                pts_ns: index * FRAME_PERIOD_NS,
+                ..FrameTiming::default()
+            };
+            let frame = Frame::from_system_bytes(access_unit(index as u8), timing, i);
+            sink.process(PipelinePacket::DataFrame(frame), &mut null)
+                .await
+                .expect("stream frame");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            i += 1;
+        }
+    };
+    let timestamps = tokio::select! {
+        timestamps = client => timestamps,
+        never = server => never,
+    };
+    let steps: Vec<u32> = timestamps
+        .windows(2)
+        .map(|pair| pair[1].wrapping_sub(pair[0]))
+        .collect();
+    assert_eq!(steps, vec![TICKS_PER_FRAME; RECEIVED - 1]);
+}

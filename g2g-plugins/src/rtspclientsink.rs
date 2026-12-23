@@ -30,6 +30,7 @@ use g2g_core::{
 };
 
 use crate::annexb::au_is_keyframe;
+use crate::firstsegment::FirstSegmentTimeline;
 use crate::reconnect::{
     ReconnectPolicy, ReconnectState, DEFAULT_INITIAL_BACKOFF_MS, DEFAULT_MAX_BACKOFF_MS,
     PUBLISHER_RECONNECT_PROP, RECONNECT_BACKOFF_MAX_PROP, RECONNECT_BACKOFF_PROP,
@@ -761,6 +762,7 @@ async fn setup_stream(
 struct Pad {
     codec: Option<StreamCodec>,
     config: Option<StreamConfig>,
+    timeline: FirstSegmentTimeline,
     ended: bool,
 }
 
@@ -1374,7 +1376,10 @@ impl MultiInputElement for RtspClientSink {
     ) -> Self::ProcessFuture<'a> {
         Box::pin(async move {
             match packet {
-                PipelinePacket::DataFrame(frame) => {
+                PipelinePacket::DataFrame(mut frame) => {
+                    if let Some(pad) = self.pads.get_mut(input) {
+                        pad.timeline.move_to_first_segment(&mut frame.timing);
+                    }
                     let data = frame
                         .domain
                         .require_system_slice(short_type_name::<Self>())?;
@@ -1390,6 +1395,12 @@ impl MultiInputElement for RtspClientSink {
                     #[cfg(not(feature = "metadata"))]
                     let capture_unix_ns = None;
                     self.on_frame(input, data, pts_ns, capture_unix_ns).await
+                }
+                PipelinePacket::Segment(segment) => {
+                    if let Some(pad) = self.pads.get_mut(input) {
+                        pad.timeline.note_segment(segment);
+                    }
+                    Ok(())
                 }
                 PipelinePacket::Eos => self.on_eos(input).await,
                 _ => Ok(()),

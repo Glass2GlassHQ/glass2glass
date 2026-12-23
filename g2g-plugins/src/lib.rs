@@ -1421,6 +1421,14 @@ mod reconnect;
 // rtph264depay, rtpopusdepay and the other RTP depayloaders
 #[cfg(feature = "udp-ingress")]
 pub mod rtpdepayloader;
+// the timeline the RTP senders stamp their packets on
+#[cfg(any(
+    feature = "rist",
+    feature = "rtsp-client-sink",
+    feature = "rtsp-server",
+    feature = "udp-egress"
+))]
+mod firstsegment;
 // rtph264pay, rtph265pay, rtpopuspay and rtpmp4gpay
 #[cfg(feature = "udp-egress")]
 pub mod rtppayloader;

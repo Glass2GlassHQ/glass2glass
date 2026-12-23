@@ -653,8 +653,12 @@ timestamp covers one access unit. The logic is pure `no_std` and host-testable.
 `RtpPayloader` (`rtppayloader.rs`, `udp-egress` feature) is the transform
 registered as `rtph264pay`, `rtph265pay`, `rtpopuspay` and `rtpmp4gpay`. It
 drives the packetizer over each access unit and pushes one RTP packet per output
-frame, as `Caps::Rtp`. The RTP timestamp is the image of `FrameTiming::pts_ns` on
-the payload's clock. `pt`, `ssrc` and `mtu` match gst's `rtpbasepayload`. The
+frame, as `Caps::Rtp`. The RTP timestamp is `FrameTiming::pts_ns` on
+the payload's clock, moved by running time onto the timeline of the stream's
+first `Segment` (`FirstSegmentTimeline`, shared with `rtspserversink`,
+`rtspclientsink` and `ristsink`). It goes on over a loop and starts over at a
+flushing seek, as in gst's `rtpbasepayload`. A `Segment` rate other than 1 is not
+applied. `pt`, `ssrc` and `mtu` match gst's `rtpbasepayload`. The
 caps state the payload format, payload type, clock rate and the SDP `fmtp`
 (parameter sets, AAC config, `sprop-stereo`) once a frame has carried them, so a
 sink can describe the stream without reading it. `StreamConfig` in

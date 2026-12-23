@@ -18,6 +18,7 @@ use g2g_core::{
     PropertySpec, RtpPayloadFormat, VideoCodec, ANY_CHANNELS, ANY_SAMPLE_RATE,
 };
 
+use crate::firstsegment::FirstSegmentTimeline;
 use crate::rist::random_u32;
 use crate::rtpcapturetime::{
     get_capture_time_prop, set_capture_time_prop, CaptureClock, ABS_CAPTURE_TIME_ID_PROPERTY,
@@ -152,6 +153,7 @@ pub struct RtpPayloader {
     mtu: usize,
     capture_time_ids: CaptureTimeExtensionIds,
     capture_clock: CaptureClock,
+    timeline: FirstSegmentTimeline,
     input: Option<Caps>,
     config: Option<StreamConfig>,
     packetizer: Option<StreamPacketizer>,
@@ -168,6 +170,7 @@ impl RtpPayloader {
             mtu: DEFAULT_MTU,
             capture_time_ids: CaptureTimeExtensionIds::default(),
             capture_clock: CaptureClock::default(),
+            timeline: FirstSegmentTimeline::default(),
             input: None,
             config: None,
             packetizer: None,
@@ -206,7 +209,13 @@ impl RtpPayloader {
         Ok(())
     }
 
-    async fn send_frame(&mut self, frame: Frame, out: &mut dyn OutputSink) -> Result<(), G2gError> {
+    async fn send_frame(
+        &mut self,
+        mut frame: Frame,
+        out: &mut dyn OutputSink,
+    ) -> Result<(), G2gError> {
+        let timing = frame.timing;
+        self.timeline.move_to_first_segment(&mut frame.timing);
         let category = short_type_name::<Self>();
         let slice = frame.domain.require_system_slice(category)?;
         if self
@@ -257,7 +266,7 @@ impl RtpPayloader {
             let domain = MemoryDomain::System(SystemSlice::from_boxed(packet.into_boxed_slice()));
             out.push(PipelinePacket::DataFrame(Frame::new(
                 domain,
-                frame.timing,
+                timing,
                 self.packets_pushed,
             )))
             .await?;
@@ -394,6 +403,10 @@ impl AsyncElement for RtpPayloader {
                 PipelinePacket::Flush => {
                     self.capture_clock.restart();
                     out.push(PipelinePacket::Flush).await?;
+                }
+                PipelinePacket::Segment(segment) => {
+                    self.timeline.note_segment(segment);
+                    out.push(PipelinePacket::Segment(segment)).await?;
                 }
                 PipelinePacket::Eos => {}
                 other => {
