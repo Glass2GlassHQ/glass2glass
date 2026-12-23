@@ -331,6 +331,8 @@ pub mod inter;
 pub mod interleave;
 pub mod intermedia;
 pub mod level;
+#[cfg(feature = "std")]
+pub mod pcapparse;
 // the live deadline shared by the muxers that merge their inputs by time
 mod livemux;
 mod loudnessfilter;
@@ -1737,15 +1739,7 @@ mod rtpcapturetime;
 // Shared byte-stream carrier pieces (M1068, M1079): the frame shape a received
 // chunk takes, the MPEG-TS packet geometry a datagram is cut on, and the
 // container list a raw wire sink advertises, and the caps a byte source declares.
-#[cfg(any(
-    feature = "tcp",
-    feature = "srt",
-    feature = "rist",
-    feature = "udp-ingress",
-    feature = "udp-egress",
-    feature = "http-src",
-    all(any(target_os = "linux", windows), feature = "shm"),
-))]
+#[cfg(feature = "std")]
 pub mod bytestream;
 
 // WebSocket sibling of the M551 pair (M554): RemoteWsSink (WebSocket client) +

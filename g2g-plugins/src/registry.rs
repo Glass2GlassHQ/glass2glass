@@ -1079,6 +1079,10 @@ pub fn default_registry() -> Registry {
         crate::gdp::depay_pad_templates(),
         || Box::new(crate::gdp::GdpDepay::new()),
     ));
+    reg.register_launch(LaunchFactory::of::<crate::pcapparse::PcapParse>(
+        "pcapparse",
+        || Box::new(crate::pcapparse::PcapParse::new()),
+    ));
     reg.register_launch(LaunchFactory::of::<VideoBox>("videobox", || {
         Box::new(VideoBox::new())
     }));

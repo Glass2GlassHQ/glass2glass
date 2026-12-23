@@ -1513,6 +1513,16 @@ A sink that ends leaves its sources running, and another sink can then take the 
 A caps filter behind a source has to accept the sink's caps, or the source fails when
 they arrive.
 
+## Packet captures
+
+`pcapparse` reads a libpcap file, in either byte order and with microsecond or
+nanosecond times, and sends the payload of each IPv4 UDP or TCP packet as one frame, as
+gst's does. It takes Ethernet (with one VLAN tag), raw IP and both Linux cooked link
+types, and skips fragments, IPv6 and empty payloads. A frame's time is its capture time,
+or with `ts-offset` the time since the first one sent plus that offset, and the segment
+starts there. The output is `application/x-rtp` unless `caps` names something else
+(`m3067_pcapparse`).
+
 ## Process isolation
 
 `ipcpipelinesink` and `ipcpipelinesrc` (feature `ipcpipeline`, unix) run part of
