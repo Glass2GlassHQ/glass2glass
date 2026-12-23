@@ -266,8 +266,8 @@ libraries installed.
   inside an `mdat`, which needs new segment files with one whole fragment each.
 - `mp4mux key-server-aws-credentials`: profiles with `role_arn`, `sso_session` or
   `credential_process`, and the container credentials of ECS and EKS.
-- `matroskademux`: after a seek, add an audio track's `CodecDelay` to the start of its
-  port's `Segment`, as at the start of the file. AAC sound is 21 ms off after a seek.
+- `matroskademux`: an audio track with a `CodecDelay` whose first block comes after the
+  start of the file gets a `Segment` that plays it from running time 0, ahead of the pictures.
 - The demuxers that seek through `DemuxSeek` apply the rate of a seek to their `Segment`.
 - `teletextdec` without `open-ended`: one cue for a page the broadcaster repeats, not one
   cue for each repetition.

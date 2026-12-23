@@ -61,7 +61,7 @@ use crate::h265tilesplit::DroppedTiles;
 use crate::mp4box::{boxes_at, find_box, parse_ilst_tags};
 use crate::mp4demux::{StreamSelect, MP4DEMUX_PROPS};
 use crate::mp4tileset::{absent_samples, TileSets};
-use crate::pcmclip::within_presentation;
+use crate::pcmclip::{shifted_by, within_presentation};
 use crate::silenttext::SilentTextPorts;
 use crate::streamtags::{announced, tags_packet, HeldTags};
 use crate::typefind::framerate_within_placeholder;
@@ -2003,15 +2003,6 @@ impl Mp4DemuxN {
         let frame = Frame::from_system_bytes(data, timing, self.emitted);
         self.emitted += 1;
         frame
-    }
-}
-
-fn shifted_by(segment: Segment, shift_ns: u64) -> Segment {
-    Segment {
-        start: segment.start.saturating_add(shift_ns),
-        stop: segment.stop.map(|stop| stop.saturating_add(shift_ns)),
-        position: segment.position.saturating_add(shift_ns),
-        ..segment
     }
 }
 

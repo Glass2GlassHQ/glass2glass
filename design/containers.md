@@ -1497,7 +1497,8 @@ frame header, and Vorbis from the lapped block size.
 
 Other audio codecs have no in-band delay. Their `CodecDelay` moves the start of
 the track's segment that far past its first block, so the decoder clips the
-priming as it clips an MP4 edit list. The muxer writes any audio track's `CodecDelay`
+priming as it clips an MP4 edit list. A seek's segment moves by the same delay, so
+the sound stays with the pictures (`m3059_mkv_seek_codec_delay`). The muxer writes any audio track's `CodecDelay`
 from how far its input's segment starts past its first frame, as `mp4mux` writes
 its edit list. The end trim comes from the segment stop or the frame's own
 `end_discard_ns`, whichever cuts more. Their `DiscardPadding` reaches the decoder

@@ -46,7 +46,7 @@ use g2g_core::{
     SeekType, Segment,
 };
 
-use crate::pcmclip::{presentation_after, within_presentation};
+use crate::pcmclip::{presentation_after, shifted_by, within_presentation};
 
 // a stream without a keyframe for this many units releases them early, the segment still clips them
 const KEPT_UNITS_MAX: usize = 1024;
@@ -120,7 +120,7 @@ impl SharedSegment {
         if let Some(seek_segment) = self.seek_segment {
             if !self.sent[port] {
                 self.sent[port] = true;
-                let presented = within_presentation(seek_segment, &self.presented[port]);
+                let presented = shifted_by(seek_segment, priming_ns);
                 out.push_to(port, PipelinePacket::Segment(presented))
                     .await?;
             }

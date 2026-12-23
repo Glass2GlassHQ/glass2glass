@@ -79,6 +79,16 @@ pub(crate) fn presentation_after(first_pts_ns: u64, priming_ns: u64) -> Segment 
     }
 }
 
+// a segment on the timeline tracks share, moved to one track's timestamps
+pub(crate) fn shifted_by(segment: Segment, shift_ns: u64) -> Segment {
+    Segment {
+        start: segment.start.saturating_add(shift_ns),
+        stop: segment.stop.map(|stop| stop.saturating_add(shift_ns)),
+        position: segment.position.saturating_add(shift_ns),
+        ..segment
+    }
+}
+
 // narrows a segment to the stream time a container or codec header presents
 pub(crate) fn within_presentation(mut segment: Segment, presented: &Segment) -> Segment {
     segment.start = segment.start.max(presented.start);

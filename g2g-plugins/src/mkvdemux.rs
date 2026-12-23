@@ -62,7 +62,7 @@ use crate::streamtags::{tags_packet, HeldTags};
 use crate::aacparse::{adts_from_asc, is_raw_aac_config};
 use crate::demuxseek::{DemuxSeek, SharedSegment};
 use crate::matroska::{prores_frame_with_header, MatroskaDemuxer, MkvCodec, MkvTrack};
-use crate::pcmclip::{presentation_after, within_presentation};
+use crate::pcmclip::{presentation_after, shifted_by, within_presentation};
 use crate::silenttext::SilentTextPorts;
 use crate::typefind::{container_video_caps, framerate_within_placeholder, with_picture_size};
 use crate::uncompressedvideo::{
@@ -766,13 +766,12 @@ impl MkvDemux {
             );
             // M362 seek: hold frames from the keyframe at/before the target (the
             // Matroska block keyframe flag) until the target, then a segment and them.
-            let admitted = self.seek.admit(0, f.pts_ns, f.keyframe, f);
+            let priming_ns = track_priming_ns(&self.demux, f.track);
+            let presentation_ns = f.pts_ns.saturating_sub(priming_ns);
+            let admitted = self.seek.admit(0, presentation_ns, f.keyframe, f);
             if let Some(seg) = admitted.segment {
-                out.push(PipelinePacket::Segment(within_presentation(
-                    seg,
-                    &self.presented,
-                )))
-                .await?;
+                out.push(PipelinePacket::Segment(shifted_by(seg, priming_ns)))
+                    .await?;
             }
             for f in admitted {
                 // Stream start: map the first emitted timestamp to running time 0.
@@ -782,9 +781,6 @@ impl MkvDemux {
                 // stream start, an open-GOP B frame, lowers it.
                 let opening = self.seek.opening_segment(f.pts_ns);
                 if opening.is_some() {
-                    let priming_ns =
-                        selected_track_entry(&self.demux, self.stream, self.track_number)
-                            .map_or(0, MkvTrack::decoder_priming_ns);
                     self.presented = presentation_after(f.pts_ns, priming_ns);
                 }
                 if let Some(seg) = self.seek.lowered_segment(f.pts_ns).or(opening) {
@@ -1169,6 +1165,14 @@ pub struct MkvStreamInfo {
     /// `autovideosink` vs an `autoaudiosink`).
     pub video: bool,
     pub track_number: u64,
+}
+
+fn track_priming_ns(demux: &MatroskaDemuxer, track: u64) -> u64 {
+    demux
+        .tracks()
+        .iter()
+        .find(|entry| entry.number == track)
+        .map_or(0, MkvTrack::decoder_priming_ns)
 }
 
 fn selected_track_entry(
@@ -1927,7 +1931,10 @@ impl MkvDemuxN {
             let is_text = codec_to_stream(f.codec).is_some_and(is_subtitle);
             // no port may carry its track
             if let Some(port) = self.port_for_track(f.codec, f.track) {
-                let admitted = self.seek.admit(port, f.pts_ns, f.keyframe, f);
+                let presentation_ns = f
+                    .pts_ns
+                    .saturating_sub(track_priming_ns(&self.demux, f.track));
+                let admitted = self.seek.admit(port, presentation_ns, f.keyframe, f);
                 if let Some(seek_segment) = admitted.segment {
                     self.segment.restart_at(seek_segment);
                 }
@@ -1977,12 +1984,7 @@ impl MkvDemuxN {
         out: &mut dyn MultiOutputSink,
     ) -> Result<(), G2gError> {
         self.silent_text.note_unit(port, f.pts_ns);
-        let priming_ns = self
-            .demux
-            .tracks()
-            .iter()
-            .find(|track| track.number == f.track)
-            .map_or(0, MkvTrack::decoder_priming_ns);
+        let priming_ns = track_priming_ns(&self.demux, f.track);
         self.segment
             .send_before_unit(port, f.pts_ns, Some(f.pts_ns), priming_ns, out)
             .await?;
