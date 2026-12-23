@@ -664,7 +664,8 @@ A cue ends with a second, fully transparent canvas at its hide time. Either
 consumer holds an overlay pad's last frame between output frames, and a zero-alpha
 source-over is a no-op, so the clear canvas is exactly what makes a cue disappear
 on time. One more empty canvas opens the stream, so the consumer is not waiting on
-this input for however long it is until the first cue.
+this input for however long it is until the first cue. After a seek or a loop it goes out
+right behind the new `Segment`, at its start, and takes down a cue still on screen.
 
 ### SubPictureOverlay
 

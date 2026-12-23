@@ -625,6 +625,14 @@ pub(crate) async fn all_media(registry: &Registry) -> Vec<Media> {
         },
         teletext_pages(),
     ));
+    for (name, stream, fixture) in [
+        ("dvbsub", "dvbsub", "dvbsub_720x576.mkv"),
+        ("pgs", "pgs", "pgs_1280x720.mkv"),
+        ("vobsub", "vobsub", "vobsub_720x576.mkv"),
+    ] {
+        let subtitles = in_container(fixture, Bytes::Matroska, "matroskademux", stream);
+        media.push(coded(registry, name, subtitles, None).await);
+    }
 
     let containers = [
         ("mpegts-file", Bytes::MpegTs, "av_seek_h264_aac.ts"),
