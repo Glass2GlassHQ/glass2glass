@@ -146,7 +146,6 @@ const KNOWN: &[Known<Scenario>] = &[
         Every,
         Deliberate(PlaysInputsInTurn),
     ),
-    known("concat", Scenario::FlushingSeek, Every, NewBug),
     known(
         "concat",
         Scenario::SegmentBack,

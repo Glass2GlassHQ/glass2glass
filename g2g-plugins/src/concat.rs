@@ -10,6 +10,9 @@
 //! With `adjust-base` (default) each input's timestamps are offset by the total
 //! duration of the inputs before it, so the streams play back-to-back on a
 //! continuous timeline instead of all starting at zero.
+//!
+//! A `Flush` on the active input goes out. One on a later input drops what is
+//! buffered for it, so a seek of all inputs sends a single `Flush`.
 
 use core::future::Future;
 use core::pin::Pin;
@@ -192,8 +195,20 @@ impl MultiInputElement for Concat {
                         self.advance(out).await?;
                     }
                 }
+                // caps and tags stand after a flush
+                PipelinePacket::Flush if input > self.active => {
+                    self.pending[input].retain(|packet| {
+                        matches!(
+                            packet,
+                            PipelinePacket::CapsChanged(_) | PipelinePacket::Tags { .. }
+                        )
+                    });
+                }
                 other => {
                     if input == self.active {
+                        if matches!(other, PipelinePacket::Flush) {
+                            self.active_end_ns = 0;
+                        }
                         self.forward(other, out).await?;
                     } else if input > self.active {
                         self.pending[input].push(other);
@@ -258,6 +273,20 @@ mod tests {
         c.process(1, PipelinePacket::Eos, &mut out).await.unwrap();
         // input 0: pts 0,100. input 1 offset by input 0's span (200): 200, 300.
         assert_eq!(out.pts, vec![0, 100, 200, 300]);
+    }
+
+    #[tokio::test]
+    async fn a_seek_back_before_an_early_end_leaves_no_hole() {
+        let mut c = Concat::new(2);
+        let mut out = CollectSink::default();
+        c.process(1, frame(0, 100), &mut out).await.unwrap();
+        c.process(0, frame(900, 100), &mut out).await.unwrap();
+        c.process(1, PipelinePacket::Flush, &mut out).await.unwrap();
+        c.process(1, frame(0, 100), &mut out).await.unwrap();
+        c.process(0, PipelinePacket::Flush, &mut out).await.unwrap();
+        c.process(0, frame(0, 100), &mut out).await.unwrap();
+        c.process(0, PipelinePacket::Eos, &mut out).await.unwrap();
+        assert_eq!(out.pts, vec![900, 0, 100]);
     }
 
     #[tokio::test]
