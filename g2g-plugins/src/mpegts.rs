@@ -1604,7 +1604,7 @@ impl TsDemuxer {
         if i.saturating_add(5) > body.len() {
             return;
         }
-        let blu_ray = has_registration(&body[12..i], &[BLU_RAY_REGISTRATION_ID]);
+        let program_descriptors = &body[12..i];
         self.programs[prog_idx].pmt_crc = Some(crc);
         self.programs[prog_idx].pcr_pid = Some((((body[8] & 0x1F) as u16) << 8) | body[9] as u16);
         while i + 5 <= body.len() {
@@ -1642,7 +1642,7 @@ impl TsDemuxer {
                 STREAM_TYPE_EAC3
             } else if private.is_some_and(carries_dolby_vision_hevc) {
                 STREAM_TYPE_H265
-            } else if is_dts(stream_type, private, blu_ray) {
+            } else if is_dts(stream_type, descriptors.unwrap_or(&[]), program_descriptors) {
                 STREAM_TYPE_DTS
             } else {
                 stream_type
@@ -2275,16 +2275,26 @@ fn opus_channel_config(code: u8, extension: &[u8]) -> Option<crate::opusparse::O
     Some(config)
 }
 
-// 0x85 and 0x86 have other meanings outside Blu-ray, 0x86 is SCTE 35
-fn is_dts(stream_type: u8, private_descriptors: Option<&[u8]>, blu_ray: bool) -> bool {
+fn is_dts(stream_type: u8, stream_descriptors: &[u8], program_descriptors: &[u8]) -> bool {
+    let blu_ray = || has_registration(program_descriptors, &[BLU_RAY_REGISTRATION_ID]);
+    let marked = || {
+        DTS_REGISTRATION_IDS
+            .iter()
+            .any(|id| has_codec_descriptor(stream_descriptors, DESC_TAG_DTS, id))
+    };
     match stream_type {
-        STREAM_TYPE_DTS | STREAM_TYPE_BLU_RAY_DTS => true,
-        STREAM_TYPE_BLU_RAY_DTS_HD | STREAM_TYPE_BLU_RAY_DTS_HD_MASTER => blu_ray,
-        _ => private_descriptors.is_some_and(|descriptors| {
-            DTS_REGISTRATION_IDS
-                .iter()
-                .any(|id| has_codec_descriptor(descriptors, DESC_TAG_DTS, id))
-        }),
+        STREAM_TYPE_DTS => true,
+        // 0x82 is SCTE 27 subtitles in a registered cable program, ffmpeg registers nothing with its DTS
+        STREAM_TYPE_BLU_RAY_DTS => {
+            let registered = [program_descriptors, stream_descriptors]
+                .into_iter()
+                .any(|descriptors| registrations(descriptors).next().is_some());
+            blu_ray() || marked() || !registered
+        }
+        // outside Blu-ray 0x86 is SCTE 35
+        STREAM_TYPE_BLU_RAY_DTS_HD | STREAM_TYPE_BLU_RAY_DTS_HD_MASTER => blu_ray(),
+        STREAM_TYPE_PRIVATE_PES => marked(),
+        _ => false,
     }
 }
 
@@ -2392,19 +2402,22 @@ fn parse_jxs_video_descriptor(mut desc: &[u8]) -> Option<JxsVideoDescriptor> {
     None
 }
 
-fn has_registration(mut desc: &[u8], ids: &[&[u8; 4]]) -> bool {
-    while desc.len() >= 2 {
-        let tag = desc[0];
-        let len = desc[1] as usize;
-        let Some(body) = desc.get(2..2 + len) else {
-            return false;
-        };
-        if tag == DESC_TAG_REGISTRATION && ids.iter().any(|id| body.starts_with(*id)) {
-            return true;
+fn has_registration(desc: &[u8], ids: &[&[u8; 4]]) -> bool {
+    registrations(desc).any(|body| ids.iter().any(|id| body.starts_with(*id)))
+}
+
+// the body of each registration_descriptor, up to the first descriptor longer than the list
+fn registrations(mut desc: &[u8]) -> impl Iterator<Item = &[u8]> {
+    core::iter::from_fn(move || {
+        while let [tag, len, rest @ ..] = desc {
+            let (body, following) = rest.split_at_checked(usize::from(*len))?;
+            desc = following;
+            if *tag == DESC_TAG_REGISTRATION {
+                return Some(body);
+            }
         }
-        desc = &desc[2 + len..];
-    }
-    false
+        None
+    })
 }
 
 /// The name and short description of an EIT event's DVB `short_event_descriptor`

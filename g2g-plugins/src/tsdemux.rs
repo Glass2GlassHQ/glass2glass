@@ -3120,6 +3120,10 @@ mod tests {
 
     // a PMT naming each (stream_type, pid, descriptors) entry in order, PCR on the first
     fn pmt_entries(entries: &[(u8, u16, &[u8])]) -> Vec<u8> {
+        pmt_of_program(&[], entries)
+    }
+
+    fn pmt_of_program(program_descriptors: &[u8], entries: &[(u8, u16, &[u8])]) -> Vec<u8> {
         let pcr_pid = entries[0].1;
         let mut body = alloc::vec![
             0x00,
@@ -3130,8 +3134,9 @@ mod tests {
             0xE0 | (pcr_pid >> 8) as u8 & 0x1F,
             pcr_pid as u8,
             0xF0,
-            0x00,
+            program_descriptors.len() as u8,
         ];
+        body.extend_from_slice(program_descriptors);
         for (stream_type, pid, descriptors) in entries {
             body.extend_from_slice(&[
                 *stream_type,
@@ -3170,6 +3175,29 @@ mod tests {
                 .map(|info| info.stream)
                 .collect();
             assert_eq!(streams, alloc::vec![expected]);
+        }
+    }
+
+    #[test]
+    fn stream_type_0x82_is_dts_unless_a_registration_says_otherwise() {
+        const DTS_OR_SUBTITLES: u8 = 0x82;
+        const PID: u16 = 0x0134;
+        let is_dts = |program_descriptors: &[u8], stream_descriptors: &[u8]| {
+            let entry = (DTS_OR_SUBTITLES, PID, stream_descriptors);
+            let mut probe = TsDemuxer::new();
+            probe.push_packet(&pat(0x1000));
+            probe.push_packet(&pmt_of_program(program_descriptors, &[entry]));
+            assert_eq!(probe.streams().len(), 1);
+            !forwardable_streams(&mut probe).is_empty()
+        };
+        assert!(is_dts(&[], &[]), "ffmpeg's PMT");
+        assert!(is_dts(b"\x05\x04HDMV", &[]));
+        assert!(is_dts(b"\x05\x04GA94\x05\x04HDMV", &[]));
+        assert!(is_dts(b"\x05\x04GA94", b"\x05\x04DTS1"));
+        for registration in [b"GA94", b"SCTE", b"CUEI"] {
+            let descriptor = [b"\x05\x04".as_slice(), registration].concat();
+            assert!(!is_dts(&descriptor, &[]));
+            assert!(!is_dts(&[], &descriptor));
         }
     }
 
