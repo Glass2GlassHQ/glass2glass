@@ -310,7 +310,9 @@ last text written on it, and XDS packets on field 2 are skipped.
 `Cea708` decodes the DTVCC path, `cc_type` 2 and 3. It reassembles the DTVCC
 packets from the triples, splits them into service blocks, and runs the selected
 service's window command stream (DefineWindow, the DisplayWindows family,
-SetPenLocation, G0 and G1 text) against an eight-window model. Both emit the same
+SetPenLocation, G0 and G1 text) against an eight-window model. A DefineWindow with the
+parameters the window already has changes nothing, and one with others keeps the text
+and the pen, less the oldest rows when the window gets shorter. Both emit the same
 timed `Cue` `SubParse` produces.
 
 ### CcExtract
@@ -382,8 +384,8 @@ with a CR that scrolls the window up a row. EDM closes the window, and the next
 word opens a new one.
 
 `cea::Cc708Enc` is the 708 counterpart and the inverse of `Cea708`. It builds the
-window command stream (DefineWindow for a hidden window sized to the text and
-anchored from the cue's relative placement, SetPenLocation per row, the G0 text,
+window command stream (DeleteWindows for the last cue's window, DefineWindow for a
+hidden one sized to the text and anchored from the cue's relative placement, SetPenLocation per row, the G0 text,
 DisplayWindows to reveal it atomically, and HideWindows to erase), packs the
 commands into DTVCC service blocks without ever splitting a command across the
 31-byte `block_size`, wraps each in a DTVCC packet, and emits the `cc_type` 3 and

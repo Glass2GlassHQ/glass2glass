@@ -1195,6 +1195,8 @@ const DTVCC_COLUMNS: usize = 42;
 #[derive(Debug, Clone)]
 struct Window {
     defined: bool,
+    // the parameters of the DefineWindow command in effect
+    definition: [u8; 6],
     visible: bool,
     priority: u8,
     /// Vertical / horizontal placement as a percent (0..=100), resolved at define
@@ -1214,6 +1216,7 @@ impl Window {
     fn new() -> Self {
         Self {
             defined: false,
+            definition: [0; 6],
             visible: false,
             priority: 0,
             line_pct: 0,
@@ -1228,6 +1231,19 @@ impl Window {
 
     fn is_empty(&self) -> bool {
         grid_is_empty(&self.grid)
+    }
+
+    // a window too short for the pen's row loses its oldest rows
+    fn resize(&mut self, row_count: usize, col_count: usize) {
+        let rolled_up = (self.pen_row + 1)
+            .saturating_sub(row_count)
+            .min(self.grid.len());
+        self.grid.drain(..rolled_up);
+        self.pen_row -= rolled_up;
+        self.grid.resize_with(row_count, Vec::new);
+        for row in &mut self.grid {
+            row.resize(col_count, ' ');
+        }
     }
 
     #[cfg(feature = "metadata")]
@@ -1517,9 +1533,15 @@ impl Cea708 {
     }
 
     /// DefineWindow: set the window's visibility, anchor (resolved to percent),
-    /// size, priority, and allocate its grid; make it the current window.
+    /// size and priority; make it the current window. A window that exists keeps its
+    /// text and pen, and a repeated definition changes nothing.
     fn define_window(&mut self, id: usize, p: &[u8]) {
-        if p.len() < 6 {
+        let Some(&definition) = p.first_chunk() else {
+            return;
+        };
+        self.current_window = id;
+        let window = &mut self.windows[id];
+        if window.defined && window.definition == definition {
             return;
         }
         let visible = p[0] & 0x20 != 0;
@@ -1541,19 +1563,20 @@ impl Cea708 {
         } else {
             ((anchor_h as u32 * 100) / 209).min(100) as u8
         };
-        self.windows[id] = Window {
-            defined: true,
-            visible,
-            priority,
-            line_pct,
-            pos_pct,
-            #[cfg(feature = "metadata")]
-            anchor_id: (p[3] >> 4).min(8),
-            pen_row: 0,
-            pen_col: 0,
-            grid: alloc::vec![alloc::vec![' '; col_count]; row_count],
-        };
-        self.current_window = id;
+        if !window.defined {
+            *window = Window::new();
+        }
+        window.defined = true;
+        window.definition = definition;
+        window.visible = visible;
+        window.priority = priority;
+        window.line_pct = line_pct;
+        window.pos_pct = pos_pct;
+        #[cfg(feature = "metadata")]
+        {
+            window.anchor_id = (p[3] >> 4).min(8);
+        }
+        window.resize(row_count, col_count);
     }
 
     /// Write a glyph into the current window at the pen and advance the column.
@@ -1704,7 +1727,8 @@ impl Cc708Enc {
         }
     }
 
-    /// Queue the command sequence that displays `cue` in window 0: define the
+    /// Queue the command sequence that displays `cue` in window 0: delete the one of
+    /// the last cue, whose text a new definition keeps, define the
     /// window (hidden, sized to the text, anchored from the cue placement), write
     /// each text row at its pen location, then DisplayWindows to reveal it.
     pub fn push_cue(&mut self, cue: &Cue) {
@@ -1723,6 +1747,7 @@ impl Cc708Enc {
 
         // Command units (each atomic: a control command, or one G0 glyph byte).
         let mut units: Vec<Vec<u8>> = Vec::new();
+        units.push(alloc::vec![0x8C, 0x01]); // DeleteWindows window 0
         units.push(alloc::vec![
             0x98,              // DefineWindow 0
             0x00,              // hidden (no 0x20 visible bit), priority 0
