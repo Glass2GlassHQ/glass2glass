@@ -456,6 +456,30 @@ pub(crate) fn frame_of_cue(cue: Cue, timing: FrameTiming, sequence: u64) -> Fram
     frame
 }
 
+#[cfg(feature = "text-wrap")]
+pub(crate) fn utf8_text() -> Caps {
+    Caps::Text {
+        format: TextFormat::Utf8,
+    }
+}
+
+// a frame with the placement of `frame` and other text
+#[cfg(feature = "text-wrap")]
+pub(crate) fn frame_with_text(frame: &Frame, timing: FrameTiming, text: String) -> Frame {
+    let is_unchanged = frame.domain.as_system_slice() == Some(text.as_bytes());
+    let settings = frame.meta.get::<TextCueMeta>();
+    let mut changed = Frame::from_system_bytes(text.into_bytes(), timing, frame.sequence);
+    if let Some(mut settings) = settings.map(|meta| meta.settings.clone()) {
+        // styled spans are byte ranges of the text they came with
+        if !is_unchanged {
+            settings.spans.clear();
+            settings.ruby.clear();
+        }
+        changed.meta.attach(TextCueMeta { settings });
+    }
+    changed
+}
+
 /// Parse SubRip (`.srt`) text into cues, in file order. Malformed blocks (no
 /// timing line, unparseable timestamps) are skipped rather than failing the whole
 /// parse, matching how players tolerate dirty subtitle files.

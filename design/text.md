@@ -561,6 +561,16 @@ signature, written even for a stream that carries no cue, and a cue whose text i
 blank writes nothing, since an empty block would end the preceding cue early when
 the document is read back.
 
+### textwrap
+
+`textwrap` breaks a cue into lines of at most `columns` columns through the `textwrap`
+crate, which gst's element uses too, so the lines break in the same places. `lines` also
+divides a long cue into several, which share its duration by their word counts.
+`accumulate-time` joins the words of short cues, as a transcriber sends them, into full
+lines, and is reported as latency. The waiting text goes out at the end of the stream
+and before a new segment. Styled spans are dropped from a cue whose text changes, since
+they are byte ranges of it, and the placement is kept.
+
 ### Text digest
 
 `TextDigest` (`textdigest`) joins the `Text{Utf8}` frames of a `window-seconds`

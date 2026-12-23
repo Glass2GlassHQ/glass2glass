@@ -706,6 +706,10 @@ pub mod ttmlenc;
 // TTML documents to cues: styles, regions and nested times.
 mod ttml;
 pub mod webvttenc;
+
+#[cfg(feature = "text-wrap")]
+pub mod textwrap;
+
 // Shaping / bidi / system-font discovery behind the overlay's horizontal path.
 #[cfg(feature = "text-shaping")]
 pub mod textshape;
