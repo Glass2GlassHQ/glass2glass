@@ -864,6 +864,9 @@ half is dropped so the line appears once. Enhancement packets (X/26, X/28, M/29)
 are not read, so the national option comes from the header bits and the wider
 seven-bit G0 selection is out of reach.
 
+A new `Segment`, as at a loop, ends the page on screen at the last payload's time. With
+`open-ended=true` an empty cue says so. A `Flush` drops the page.
+
 Which page to follow is out of band, as for DVB subtitles. `TsDemux` synthesizes
 an eight-byte selection blob from the PMT `teletext_descriptor` (tag 0x56, or the
 identical `VBI_teletext_descriptor` 0x46) and forwards it in band ahead of the

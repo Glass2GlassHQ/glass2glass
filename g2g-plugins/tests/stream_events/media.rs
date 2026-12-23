@@ -8,6 +8,7 @@ use g2g_core::{
     AudioFormat, BayerFormat, BayerPattern, BayerSampleFormat, ByteStreamEncoding, Caps,
     ClosedCaptionFormat, FrameTiming, PropValue, Rate, RawVideoFormat, TextFormat, VideoCodec,
 };
+use g2g_plugins::teletext::{encode_payload, DataUnit};
 use g2g_plugins::typefind::{elementary_audio_caps, elementary_video_caps};
 
 use super::run::{run_transform, Event, Step};
@@ -379,6 +380,28 @@ fn line_21_captions() -> Vec<Vec<u8>> {
         .collect()
 }
 
+// two pages, the first one erased, the second one still on screen at the end
+fn teletext_pages() -> Vec<Unit> {
+    const SUBTITLE_PAGE: u16 = 888;
+    const OTHER_PAGE: u16 = 801;
+    const MAGAZINE: u8 = 8;
+    const ROW: u8 = 20;
+    let page = |text: &str| {
+        encode_payload(&[
+            DataUnit::page_header(SUBTITLE_PAGE, 0, true),
+            DataUnit::text_row(MAGAZINE, ROW, text),
+        ])
+    };
+    let header = |page| encode_payload(&[DataUnit::page_header(page, 0, true)]);
+    let payloads = [
+        page("FIRST"),
+        header(SUBTITLE_PAGE),
+        page("SECOND"),
+        header(OTHER_PAGE),
+    ];
+    timed_units(payloads, CUE_NS)
+}
+
 pub(crate) async fn all_media(registry: &Registry) -> Vec<Media> {
     use ByteStreamEncoding as Bytes;
     let h264_mkv = |fixture| Coded {
@@ -593,6 +616,13 @@ pub(crate) async fn all_media(registry: &Registry) -> Vec<Media> {
 
     let s16 = pcm("s16", AudioFormat::PcmS16Le, 2, [48_000, 44_100]);
     media.push(coded_with(registry, "adpcm", "adpcmenc", s16).await);
+    media.push(frames(
+        "teletext",
+        Caps::Text {
+            format: TextFormat::Teletext,
+        },
+        teletext_pages(),
+    ));
 
     let containers = [
         ("mpegts-file", Bytes::MpegTs, "av_seek_h264_aac.ts"),
