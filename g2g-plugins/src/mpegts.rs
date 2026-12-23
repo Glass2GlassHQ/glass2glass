@@ -1254,13 +1254,17 @@ impl TsDemuxer {
     /// Finalize any PES still being reassembled (call at end of stream). The
     /// units land in the queue drained by [`take_units`](Self::take_units).
     pub fn flush(&mut self) {
+        self.finish_pending();
+        self.end_of_stream = true;
+    }
+
+    pub(crate) fn finish_pending(&mut self) {
         for index in 0..self.pending.len() {
             self.read_pes_header(index);
         }
         for p in core::mem::take(&mut self.pending) {
             Self::finish(&mut self.completed, p);
         }
-        self.end_of_stream = true;
     }
 
     fn stream_type_of(&self, pid: u16) -> Option<u8> {

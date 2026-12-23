@@ -215,26 +215,10 @@ impl ScaleTempo {
             .saturating_add((span as f64 / self.rate) as u64)
     }
 
-    // where the next output sample plays, the queued input before the frame at `timing` coming first
-    fn next_output_pts(&self, timing: FrameTiming, channels: usize, sample_rate: u32) -> u64 {
-        let queued_ns = |samples: usize| samples_to_ns((samples / channels) as u64, sample_rate);
-        let pts = timing
-            .pts()
-            .unwrap_or(0)
-            .saturating_add(queued_ns(self.samples_to_slide))
-            .saturating_sub(queued_ns(self.queue.len()));
-        self.map_pts(pts)
-    }
-
-    // the queued input and then `input`, faded in from the last stride
-    fn finish_stretching(&mut self, input: &[f32], channels: usize) -> Vec<f32> {
-        let queued = core::mem::take(&mut self.queue);
-        let mut samples: Vec<f32> = queued
-            .iter()
-            .chain(input)
-            .skip(self.samples_to_slide)
-            .copied()
-            .collect();
+    // the queued input, faded in from the last stride
+    fn finish_stretching(&mut self, channels: usize) -> Vec<f32> {
+        let mut samples = core::mem::take(&mut self.queue);
+        samples.drain(..self.samples_to_slide.min(samples.len()));
         if self.stride_emitted {
             for (i, (sample, tail)) in samples.iter_mut().zip(&self.overlap_tail).enumerate() {
                 *sample = tail + self.blend_ramp[i / channels] * (*sample - tail);
@@ -508,24 +492,14 @@ impl AsyncElement for ScaleTempo {
                             .collect()
                     };
                     if !self.stretching() {
-                        if self.queue.is_empty() && self.samples_to_slide == 0 {
-                            out.push(PipelinePacket::DataFrame(frame)).await?;
-                            return Ok(());
-                        }
-                        let source = frame.timing;
-                        self.base_pts = Some(self.next_output_pts(source, channels, sample_rate));
-                        let unstretched = self.finish_stretching(&read_samples(), channels);
-                        self.push_samples(unstretched, format, channels, sample_rate, source, out)
-                            .await?;
-                        self.reset_stream();
+                        out.push(PipelinePacket::DataFrame(frame)).await?;
                         return Ok(());
                     }
                     if self.windows_stale {
                         self.derive_windows(channels, sample_rate);
                     }
                     if self.base_pts.is_none() {
-                        self.base_pts =
-                            Some(self.next_output_pts(frame.timing, channels, sample_rate));
+                        self.base_pts = Some(self.map_pts(frame.timing.pts().unwrap_or(0)));
                     }
                     let input = read_samples();
                     let source = frame.timing;
@@ -542,10 +516,16 @@ impl AsyncElement for ScaleTempo {
                     }
                 }
                 PipelinePacket::Segment(mut segment) => {
+                    // the queued samples are timed by the segment before this one
+                    if self.base_pts.is_some() && !self.windows_stale {
+                        let unstretched = self.finish_stretching(channels);
+                        let source = FrameTiming::default();
+                        self.push_samples(unstretched, format, channels, sample_rate, source, out)
+                            .await?;
+                    }
+                    self.reset_stream();
                     self.rate = segment.rate;
                     self.segment_start = segment.start;
-                    self.base_pts = None;
-                    self.emitted_frames = 0;
                     if self.stretching() {
                         segment.applied_rate = segment.rate;
                         segment.rate = 1.0;

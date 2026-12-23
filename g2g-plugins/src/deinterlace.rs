@@ -57,9 +57,10 @@ use g2g_core::memory::{DomainSet, MemoryDomainKind, SystemSlice};
 use g2g_core::{
     AsyncElement, Caps, CapsConstraint, CapsSet, ConfigureOutcome, Dim, ElementMetadata, G2gError,
     MemoryDomain, OutputSink, PadTemplate, PadTemplates, PipelinePacket, PropError, PropKind,
-    PropValue, PropertySpec, Rate, RawVideoFormat,
+    PropValue, PropertySpec, Rate, RawVideoFormat, Segment,
 };
 
+use crate::access_unit::lowers_start;
 use crate::pixel::{frame_byte_size, planar_planes};
 
 pub(crate) const FORMATS: [RawVideoFormat; 13] = [
@@ -418,6 +419,7 @@ pub struct Deinterlace {
     /// The frame that last left the window, whose buffer the next yadif output
     /// is written into.
     spare: Option<MemoryDomain>,
+    last_segment: Option<Segment>,
 }
 
 impl Default for Deinterlace {
@@ -447,6 +449,7 @@ impl Deinterlace {
             cur: None,
             next: None,
             spare: None,
+            last_segment: None,
         }
     }
 
@@ -675,6 +678,19 @@ impl Deinterlace {
             let timing = self.field_timing(base, index);
             self.emit(MemoryDomain::System(buffer), timing, out).await?;
         }
+        Ok(())
+    }
+
+    /// Emit the frame the window still holds. ffmpeg feeds a copy of the last
+    /// frame so the real one still gets a `next` to predict from: N in, N out.
+    async fn finish_yadif_window(&mut self, out: &mut dyn OutputSink) -> Result<(), G2gError> {
+        self.spare = core::mem::replace(&mut self.prev, self.cur.take()).map(|held| held.domain);
+        self.cur = self.next.take();
+        self.next = self.cur.as_ref().map(Held::share);
+        self.emit_yadif_window(out).await?;
+        self.prev = None;
+        self.cur = None;
+        self.next = None;
         Ok(())
     }
 }
@@ -944,19 +960,18 @@ impl AsyncElement for Deinterlace {
                     out.push(PipelinePacket::Flush).await?;
                 }
                 PipelinePacket::Segment(seg) => {
+                    let same_timeline = self
+                        .last_segment
+                        .is_some_and(|last| lowers_start(&last, &seg));
+                    // the held frame is timed by the segment before this one
+                    if !same_timeline {
+                        self.finish_yadif_window(out).await?;
+                    }
+                    self.last_segment = Some(seg);
                     out.push(PipelinePacket::Segment(seg)).await?;
                 }
                 PipelinePacket::Eos => {
-                    // ffmpeg feeds a copy of the last frame so the real one still
-                    // gets a `next` to predict from: N in, N out.
-                    self.spare =
-                        core::mem::replace(&mut self.prev, self.cur.take()).map(|held| held.domain);
-                    self.cur = self.next.take();
-                    self.next = self.cur.as_ref().map(Held::share);
-                    self.emit_yadif_window(out).await?;
-                    self.prev = None;
-                    self.cur = None;
-                    self.next = None;
+                    self.finish_yadif_window(out).await?;
                 }
                 other => {
                     out.push(other).await?;

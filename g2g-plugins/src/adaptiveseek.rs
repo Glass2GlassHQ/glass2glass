@@ -50,8 +50,8 @@ impl Pace {
     }
 }
 
-// decoders send on a Segment ahead of the pictures they still have from before it
-const PICTURES_IN_DECODER_NS: u64 = 1_000_000_000;
+// mpeghdec sends on a Segment ahead of the samples it still has from before it
+const SAMPLES_IN_DECODER_NS: u64 = 1_000_000_000;
 
 impl AdaptiveTimeline {
     pub(crate) fn new(shared_origin: Option<SharedOrigin>) -> Self {
@@ -144,7 +144,7 @@ impl AdaptiveTimeline {
             });
         }
         let before_ns = match rate_changes && !discontinuity {
-            true => PICTURES_IN_DECODER_NS
+            true => SAMPLES_IN_DECODER_NS
                 .min(start_ns)
                 .min(position_ns)
                 .min((base_ns as f64 * rate) as u64),

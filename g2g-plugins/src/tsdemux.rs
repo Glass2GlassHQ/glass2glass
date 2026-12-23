@@ -1946,6 +1946,12 @@ impl MultiOutputElement for TsDemuxN {
                     // an upstream seek, or a discontinuity once the stream is open
                     let stream_opened = self.segment.is_some();
                     if stream_opened {
+                        // the held units are timed by the segment before this one
+                        self.packets.finish(&mut self.demux);
+                        self.demux.finish_pending();
+                        let units = self.demux.take_units();
+                        let units = self.past_stream_start_probe(units, false);
+                        self.route_units(units, false, out).await?;
                         self.demux.forget_table_versions();
                     }
                     let after_upstream_flush = core::mem::take(&mut self.withheld_flush);

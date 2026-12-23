@@ -40,8 +40,10 @@ use g2g_core::frame::Frame;
 use g2g_core::{
     AsyncElement, Caps, CapsConstraint, CapsTransform, ConfigureOutcome, Dim, ElementMetadata,
     FieldTransform, FrameTiming, G2gError, MemoryDomain, OutputSink, PipelinePacket, PropError,
-    PropKind, PropValue, PropertySpec, Rate, RawVideoFormat, RawVideoShape,
+    PropKind, PropValue, PropertySpec, Rate, RawVideoFormat, RawVideoShape, Segment,
 };
+
+use crate::access_unit::lowers_start;
 
 #[derive(Debug)]
 struct HeldFrame {
@@ -81,6 +83,7 @@ pub struct VideoRate {
     last_caps: Option<Caps>,
     emitted: u64,
     drop_only: bool,
+    last_segment: Option<Segment>,
 }
 
 impl VideoRate {
@@ -104,6 +107,7 @@ impl VideoRate {
             last_caps: None,
             emitted: 0,
             drop_only: false,
+            last_segment: None,
         }
     }
 
@@ -122,6 +126,7 @@ impl VideoRate {
             last_caps: None,
             emitted: 0,
             drop_only: false,
+            last_segment: None,
         }
     }
 
@@ -170,6 +175,27 @@ impl VideoRate {
         } else {
             None
         }
+    }
+
+    // false for a slot the first frame of `segment` fills
+    fn next_slot_is_ahead_of(&self, segment: &Segment) -> bool {
+        self.prev.as_ref().is_some_and(|held| {
+            let goes_back = held.pts_ns >= segment.start;
+            goes_back || self.next_pts.is_none_or(|slot| slot < segment.start)
+        })
+    }
+
+    // the held frame once, since only a later frame says how many slots it fills
+    async fn finish_held(&mut self, out: &mut dyn OutputSink) -> Result<(), G2gError> {
+        let (Some((format, w, h)), Some(p)) = (self.input, self.prev.take()) else {
+            return Ok(());
+        };
+        let slot = self.next_pts.unwrap_or(p.pts_ns);
+        if let Some(caps) = self.caps_to_emit(format, w, h) {
+            out.push(PipelinePacket::CapsChanged(caps)).await?;
+        }
+        self.emit_held(p.domain, p.arrival_ns, p.capture_ns, slot, out)
+            .await
     }
 
     async fn emit_held(
@@ -414,26 +440,22 @@ impl AsyncElement for VideoRate {
                     self.last_caps = None;
                     out.push(PipelinePacket::Flush).await?;
                 }
-                // Segment is control: forward unchanged, never into rate logic.
                 PipelinePacket::Segment(seg) => {
+                    let same_timeline = self
+                        .last_segment
+                        .is_some_and(|last| lowers_start(&last, &seg));
+                    // the held frame is timed by the segment before this one
+                    if !same_timeline {
+                        if self.next_slot_is_ahead_of(&seg) {
+                            self.finish_held(out).await?;
+                        }
+                        self.prev = None;
+                    }
+                    self.last_segment = Some(seg);
                     out.push(PipelinePacket::Segment(seg)).await?;
                 }
-                PipelinePacket::Eos => {
-                    // emit the held frame once so the stream's last frame is
-                    // not dropped (it is otherwise emitted only when a later
-                    // frame arrives).
-                    if let Some((format, w, h)) = self.input {
-                        if let Some(p) = self.prev.take() {
-                            let slot = self.next_pts.unwrap_or(p.pts_ns);
-                            if let Some(caps) = self.caps_to_emit(format, w, h) {
-                                out.push(PipelinePacket::CapsChanged(caps)).await?;
-                            }
-                            self.emit_held(p.domain, p.arrival_ns, p.capture_ns, slot, out)
-                                .await?;
-                        }
-                    }
-                    // the transform arm forwards EOS; the element only flushes here.
-                }
+                // the transform arm forwards EOS; the element only flushes here.
+                PipelinePacket::Eos => self.finish_held(out).await?,
                 other => {
                     out.push(other).await?;
                 }
