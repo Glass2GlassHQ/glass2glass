@@ -54,6 +54,7 @@ use crate::codectag::{
 };
 use crate::demuxseek::{Admitted, DemuxSeek};
 use crate::displayslots::{DisplaySlots, Placed};
+use crate::mpeg4videoparse::has_vol_header;
 use crate::typefind::{container_video_caps, PLACEHOLDER_FRAMERATE};
 use crate::uncompressedvideo::{
     copy_raw_video_frame, raw_video_caps, raw_video_formats, raw_video_placeholder_caps,
@@ -355,6 +356,13 @@ fn deframe(
                 return Some(annexb);
             }
             parameter_sets.prepend(VideoCodec::H264, &annexb)
+        }
+        // ffmpeg copies MPEG-4 out of MP4 with its layer header in the `strf` alone
+        AviStreamKind::Video {
+            codec: codec @ VideoCodec::Mpeg4Part2,
+            ..
+        } if keyframe && has_vol_header(&stream.codec_config) && !has_vol_header(data) => {
+            prepend_param_sets(data, core::slice::from_ref(&stream.codec_config), *codec)
         }
         AviStreamKind::Audio {
             format: AudioFormat::Aac,
