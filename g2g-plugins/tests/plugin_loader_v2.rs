@@ -208,7 +208,7 @@ async fn a_plugin_sends_held_frames_before_new_caps_and_forgets_them_at_a_flush(
     const SIDE: u32 = 2;
 
     let mut reg = default_registry();
-    plugin_loader::load_plugin(&build_fixture(), &mut reg).expect("the v2 plugin loads");
+    plugin_loader::load_plugin(build_fixture(), &mut reg).expect("the v2 plugin loads");
     let mut element = reg
         .make_element("v2holder")
         .expect("the registry builds it");
