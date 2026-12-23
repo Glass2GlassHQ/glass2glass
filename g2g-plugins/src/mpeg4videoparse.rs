@@ -268,7 +268,6 @@ pub(crate) struct PackedInputSplit {
     pub(crate) reference_pts_ns: u64,
 }
 
-// DivX packs a reference VOP and the B-VOP shown before it into one AVI chunk, whose stamp names the B-VOP
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum VopDisplay {
     AfterEarlierPictures,
@@ -289,6 +288,7 @@ pub(crate) fn shown_as(input: &[u8]) -> VopDisplay {
     }
 }
 
+// DivX packs a reference VOP and the B-VOP shown before it into one AVI chunk, whose stamp names the B-VOP
 #[derive(Debug, Default)]
 pub(crate) struct PackedVops {
     vop_time_increment_resolution: Option<u32>,
