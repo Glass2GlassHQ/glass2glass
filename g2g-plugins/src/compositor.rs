@@ -52,6 +52,7 @@ use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;
 
+use crate::jointflush::FlushLead;
 use crate::padprop::split_pad_name;
 use crate::paint::{blend_px, blend_u8, color_property, color_value, source_px};
 use crate::pixel::{chroma_420_size, frame_byte_size, planar_planes, tight_plane};
@@ -511,18 +512,23 @@ const OVERLAY_PENDING_CAP: usize = 64;
 /// place.
 #[derive(Debug)]
 struct OverlaySlot<P> {
-    /// Canvases whose pts is still ahead of the frame being composited, oldest
-    /// first.
-    pending: alloc::collections::VecDeque<(FrameTiming, P)>,
-    /// The canvas in force, held until a successor comes due.
-    current: Option<(FrameTiming, P)>,
+    /// Oldest first.
+    canvases: alloc::collections::VecDeque<(FrameTiming, P)>,
+    /// The canvas in force, held until a successor comes due. The ones after it
+    /// are still ahead of the frame being composited.
+    shown: Option<usize>,
+    /// Against input 0's flushes.
+    flush_lead: FlushLead,
+    ended: bool,
 }
 
 impl<P> Default for OverlaySlot<P> {
     fn default() -> Self {
         Self {
-            pending: alloc::collections::VecDeque::new(),
-            current: None,
+            canvases: alloc::collections::VecDeque::new(),
+            shown: None,
+            flush_lead: FlushLead::default(),
+            ended: false,
         }
     }
 }
@@ -530,26 +536,52 @@ impl<P> Default for OverlaySlot<P> {
 impl<P> OverlaySlot<P> {
     /// Whether this overlay has delivered anything yet (priming asks this).
     fn ready(&self) -> bool {
-        self.current.is_some() || !self.pending.is_empty()
+        !self.canvases.is_empty() && !self.flush_lead.is_behind()
+    }
+
+    fn latest(&self) -> Option<&(FrameTiming, P)> {
+        self.canvases.get(self.shown?)
     }
 
     /// Promote every queued canvas due at or before `pts`, newest wins.
     fn advance_to(&mut self, pts: u64) {
-        while self.pending.front().is_some_and(|(t, _)| t.pts_ns <= pts) {
-            self.current = self.pending.pop_front();
+        let next = self.shown.map_or(0, |shown| shown + 1);
+        let waiting = self.canvases.range(next..);
+        let due = waiting.take_while(|(t, _)| t.pts_ns <= pts).count();
+        self.shown = (next + due).checked_sub(1);
+        // input 0 is still to flush, and then shows them again from the new position
+        if self.flush_lead.is_ahead() {
+            return;
+        }
+        if let Some(shown) = &mut self.shown {
+            self.canvases.drain(..*shown);
+            *shown = 0;
         }
     }
 
     fn push(&mut self, timing: FrameTiming, payload: P) {
-        if self.pending.len() >= OVERLAY_PENDING_CAP {
-            self.pending.pop_front();
+        if self.canvases.len() > OVERLAY_PENDING_CAP {
+            let oldest_not_shown = usize::from(self.shown == Some(0));
+            self.canvases.remove(oldest_not_shown);
+            self.shown = self.shown.map(|shown| shown.saturating_sub(1));
         }
-        self.pending.push_back((timing, payload));
+        self.canvases.push_back((timing, payload));
     }
 
     fn clear(&mut self) {
-        self.pending.clear();
-        self.current = None;
+        self.canvases.clear();
+        self.shown = None;
+    }
+
+    fn input_0_flushed(&mut self) {
+        // a finished overlay sends nothing after a seek, so its last canvas stays
+        if self.ended {
+            return;
+        }
+        self.flush_lead.other_flushed();
+        if !self.flush_lead.is_behind() {
+            self.shown = None;
+        }
     }
 }
 
@@ -573,6 +605,7 @@ pub(crate) struct CompositorState<P> {
     /// input-0 frames so a late-starting overlay still appears. Latches: an
     /// overlay whose cached frame is later invalidated does not re-open startup.
     primed: bool,
+    input_0_ended: bool,
     /// Zero-order-hold output is on: retain each emitted input-0 frame so a
     /// deadline tick can re-composite it while that input stalls. Off by default,
     /// and then nothing is retained at all.
@@ -594,6 +627,7 @@ impl<P> CompositorState<P> {
             overlays: (1..n).map(|_| OverlaySlot::default()).collect(),
             // No overlays (single input) means nothing to wait for: start live.
             primed: n == 1,
+            input_0_ended: false,
             hold: false,
             held: None,
             emitted_since_tick: false,
@@ -621,10 +655,15 @@ impl<P> CompositorState<P> {
     pub(crate) fn ingest(&mut self, input: usize, timing: FrameTiming, payload: P) {
         if input == 0 {
             self.agg.push(0, (timing, payload));
+            for slot in &mut self.overlays {
+                slot.flush_lead.note_frame_of_other();
+            }
         } else {
             // Overlay: queue by timestamp; it comes into force when an input-0
             // frame at or past its pts is composited.
-            self.overlays[input - 1].push(timing, payload);
+            let slot = &mut self.overlays[input - 1];
+            slot.flush_lead.note_frame();
+            slot.push(timing, payload);
         }
         if !self.primed && self.overlays.iter().all(OverlaySlot::ready) {
             self.primed = true;
@@ -638,7 +677,8 @@ impl<P> CompositorState<P> {
     /// rather than dropped so output keeps flowing behind a slow overlay. Call
     /// in a loop: while unprimed one take brings the buffer back to the cap.
     pub(crate) fn take_due(&mut self) -> Option<(FrameTiming, P)> {
-        let due = if self.primed || self.agg.queued(0) > PENDING_CAP {
+        let all_ended = self.input_0_ended && self.overlays.iter().all(|slot| slot.ended);
+        let due = if self.primed || all_ended || self.agg.queued(0) > PENDING_CAP {
             self.agg.take_round_latest(0)
         } else {
             None
@@ -666,7 +706,7 @@ impl<P> CompositorState<P> {
     pub(crate) fn latest(&self, input: usize) -> Option<&(FrameTiming, P)> {
         match input {
             0 => self.agg.latest(0),
-            i => self.overlays[i - 1].current.as_ref(),
+            i => self.overlays[i - 1].latest(),
         }
     }
 
@@ -741,11 +781,26 @@ impl<P> CompositorState<P> {
     }
 
     /// A flush drops `input`'s frames, and on an overlay re-arms startup so that
-    /// overlay is waited for again instead of missing from the next output.
+    /// overlay is waited for again instead of missing from the next output. The
+    /// inputs of one seek flush one after another, so a flush on input 0 waits for
+    /// those of the overlays too.
     pub(crate) fn flush(&mut self, input: usize) {
         self.clear(input);
         if input != 0 {
+            self.overlays[input - 1].flush_lead.flushed();
             self.primed = false;
+            return;
+        }
+        for slot in &mut self.overlays {
+            slot.input_0_flushed();
+            self.primed &= !slot.flush_lead.is_behind();
+        }
+    }
+
+    pub(crate) fn end(&mut self, input: usize) {
+        match input {
+            0 => self.input_0_ended = true,
+            i => self.overlays[i - 1].ended = true,
         }
     }
 
@@ -913,6 +968,18 @@ pub(crate) fn configure_compositor_input<B: CompositorBackend>(
     Ok(ConfigureOutcome::Accepted)
 }
 
+async fn emit_due<B: CompositorBackend>(
+    backend: &mut B,
+    out: &mut dyn OutputSink,
+) -> Result<(), G2gError> {
+    while let Some((timing, base)) = backend.canvas().state.take_due() {
+        let frame = backend.compose_frame(&base, timing).await?;
+        backend.canvas().state.record_emitted(timing, base);
+        out.push(PipelinePacket::DataFrame(frame)).await?;
+    }
+    Ok(())
+}
+
 pub(crate) async fn process_compositor_packet<B: CompositorBackend>(
     backend: &mut B,
     input: usize,
@@ -925,11 +992,7 @@ pub(crate) async fn process_compositor_packet<B: CompositorBackend>(
             let payload = backend.payload(input, frame).await?;
             backend.canvas().state.ingest(input, timing, payload);
             backend.canvas().announce_output(out).await?;
-            while let Some((timing, base)) = backend.canvas().state.take_due() {
-                let frame = backend.compose_frame(&base, timing).await?;
-                backend.canvas().state.record_emitted(timing, base);
-                out.push(PipelinePacket::DataFrame(frame)).await?;
-            }
+            emit_due(backend, out).await?;
         }
         // input 0 delivered nothing for a whole output period, so its last frame goes out again over the current overlays
         PipelinePacket::Tick => {
@@ -950,6 +1013,10 @@ pub(crate) async fn process_compositor_packet<B: CompositorBackend>(
             }
             canvas.state.flush(input);
             backend.flushed(input);
+            // output frames carry input 0's timestamps
+            if input == 0 {
+                out.push(PipelinePacket::Flush).await?;
+            }
         }
         // an overlay's segment would remap the output, whose frames carry input 0's pts
         PipelinePacket::Segment(segment) if input == 0 => {
@@ -959,7 +1026,11 @@ pub(crate) async fn process_compositor_packet<B: CompositorBackend>(
                 out.push(PipelinePacket::Segment(segment)).await?;
             }
         }
-        // the runner merges the per-input end-of-stream
+        // the runner sends the merged Eos
+        PipelinePacket::Eos => {
+            backend.canvas().state.end(input);
+            emit_due(backend, out).await?;
+        }
         _ => {}
     }
     Ok(())

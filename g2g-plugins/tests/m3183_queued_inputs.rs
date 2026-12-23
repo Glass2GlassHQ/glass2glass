@@ -21,6 +21,7 @@ use g2g_core::{
     AsyncElement, AudioFormat, Caps, ChannelLayout, ConfigureOutcome, G2gError, Graph,
     MultiInputElement, OutputSink, PipelineClock, PropValue,
 };
+use g2g_plugins::audiointerleave::AudioInterleave;
 use g2g_plugins::audiomixer::AudioMixer;
 use g2g_plugins::clock::WallClock;
 use g2g_plugins::interleave::Interleave;
@@ -154,15 +155,22 @@ impl SourceLoop for Input {
 enum Joins {
     Mixer,
     Interleave,
+    AudioInterleave,
 }
 
-const BOTH: [Joins; 2] = [Joins::Mixer, Joins::Interleave];
+const ALL: [Joins; 3] = [Joins::Mixer, Joins::Interleave, Joins::AudioInterleave];
 
 impl Joins {
     fn element(self, inputs: usize) -> GraphNodeRef<'static> {
         match self {
             Self::Mixer => GraphNodeRef::muxer(AudioMixer::new(inputs, pcm(1, RATE))),
             Self::Interleave => GraphNodeRef::muxer(Interleave::new(inputs).with_rate(RATE)),
+            Self::AudioInterleave => {
+                let mut element = AudioInterleave::new(inputs);
+                let rate = PropValue::Uint(RATE.into());
+                element.set_property("rate", rate).unwrap();
+                GraphNodeRef::muxer(element)
+            }
         }
     }
 
@@ -237,7 +245,7 @@ fn assert_waited(joins: Joins, most_ahead: &AtomicU64) {
 
 #[tokio::test]
 async fn an_input_that_runs_ahead_waits_for_the_slow_one() {
-    for joins in BOTH {
+    for joins in ALL {
         let (inputs, most_ahead) = fast_and_slow();
         let playing = joined(joins, inputs).await;
         assert_waited(joins, &most_ahead);
@@ -248,7 +256,7 @@ async fn an_input_that_runs_ahead_waits_for_the_slow_one() {
 #[tokio::test]
 async fn an_input_that_ended_does_not_count() {
     const SHORT: u64 = 5;
-    for joins in BOTH {
+    for joins in ALL {
         let ([fast, slow], most_ahead) = fast_and_slow();
         let playing = joined(joins, [Input::new(buffers(0, SHORT)), fast, slow]).await;
         assert_waited(joins, &most_ahead);
@@ -263,7 +271,8 @@ async fn an_input_that_sent_nothing_yet_counts_from_where_the_output_starts() {
     const START_MS: u64 = 5_000;
     // more than the link takes, less than the limit
     const PUSHED_BEFORE_THE_LATE_INPUT_STARTS: u64 = 30;
-    for joins in BOTH {
+    // the output of `audiointerleave` starts at 0
+    for joins in [Joins::Mixer, Joins::Interleave] {
         let early = Input::new(buffers(START_MS, BUFFERS));
         let wait = Step::WaitFor(early.pushed.clone(), PUSHED_BEFORE_THE_LATE_INPUT_STARTS);
         let late = Input::new([wait].into_iter().chain(buffers(START_MS, BUFFERS)));
@@ -360,7 +369,7 @@ impl AsyncElement for LooksAhead {
 
 #[tokio::test]
 async fn branches_of_one_source_further_apart_than_the_limit_play() {
-    for joins in BOTH {
+    for joins in ALL {
         let mut sink = CollectSink::default();
         let mut graph = Graph::new();
         let source = graph.add_source(GraphNodeRef::source(Input::new(buffers(0, BUFFERS))));

@@ -18,6 +18,7 @@ use g2g_core::{
     PropKind, PropValue, PropertySpec, RawVideoFormat, Segment,
 };
 
+use crate::jointflush::{FanInEvent, JointFlush};
 use crate::paint::blend_u8;
 use crate::pixel::{frame_byte_size, planar_planes};
 use crate::videofx::any_geometry;
@@ -60,6 +61,7 @@ pub struct Smpte {
     wipe: Wipe,
     duration_ns: u64,
     inputs: InputAggregator<Frame>,
+    joint_flush: JointFlush,
     input_caps: [Option<Caps>; INPUTS],
     clock: Option<OutputClock>,
     outgoing_queued: u64,
@@ -81,6 +83,7 @@ impl Smpte {
             wipe: Wipe::new(),
             duration_ns: NANOS_PER_SECOND,
             inputs: InputAggregator::new(INPUTS),
+            joint_flush: JointFlush::new(INPUTS),
             input_caps: [None, None],
             clock: None,
             outgoing_queued: 0,
@@ -163,6 +166,59 @@ impl Smpte {
         if input == OUTGOING {
             self.outgoing_taken = self.outgoing_queued;
         }
+    }
+
+    async fn flush_input(
+        &mut self,
+        input: usize,
+        out: &mut dyn OutputSink,
+    ) -> Result<(), G2gError> {
+        self.clear_input(input);
+        if input == OUTGOING {
+            self.waiting_segments.clear();
+            self.clock = None;
+            out.push(PipelinePacket::Flush).await?;
+        }
+        Ok(())
+    }
+
+    async fn take_packet(
+        &mut self,
+        input: usize,
+        packet: PipelinePacket,
+        out: &mut dyn OutputSink,
+    ) -> Result<(), G2gError> {
+        match packet {
+            PipelinePacket::DataFrame(frame) => {
+                self.outgoing_queued += u64::from(input == OUTGOING);
+                self.inputs.push(input, frame);
+                self.emit_ready(out).await?;
+            }
+            PipelinePacket::Eos => {
+                self.inputs.mark_ended(input);
+                self.emit_ready(out).await?;
+            }
+            PipelinePacket::CapsChanged(caps) => {
+                self.configure_pipeline(input, &caps)?;
+                if input == OUTGOING {
+                    self.send_due_segments(out).await?;
+                    out.push(PipelinePacket::CapsChanged(caps)).await?;
+                }
+            }
+            // output frames are timed on the outgoing input's segment
+            PipelinePacket::Segment(segment) if input == OUTGOING => {
+                self.waiting_segments.push_back(WaitingSegment {
+                    segment,
+                    outgoing_frames_ahead: self.outgoing_queued,
+                });
+                self.send_due_segments(out).await?;
+            }
+            tags @ PipelinePacket::Tags { .. } if input == OUTGOING => {
+                out.push(tags).await?;
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
     async fn send_due_segments(&mut self, out: &mut dyn OutputSink) -> Result<(), G2gError> {
@@ -329,6 +385,10 @@ impl MultiInputElement for Smpte {
         Ok(ConfigureOutcome::Accepted)
     }
 
+    fn may_read_input(&self, input: usize) -> bool {
+        self.joint_flush.may_read_input(input).unwrap_or(true)
+    }
+
     fn output_caps(&self) -> Result<Caps, G2gError> {
         self.input_caps[OUTGOING]
             .clone()
@@ -342,42 +402,19 @@ impl MultiInputElement for Smpte {
         out: &'a mut dyn OutputSink,
     ) -> Self::ProcessFuture<'a> {
         Box::pin(async move {
-            match packet {
-                PipelinePacket::DataFrame(frame) => {
-                    self.outgoing_queued += u64::from(input == OUTGOING);
-                    self.inputs.push(input, frame);
-                    self.emit_ready(out).await?;
-                }
-                PipelinePacket::Eos => {
-                    self.inputs.mark_ended(input);
-                    self.emit_ready(out).await?;
-                }
-                PipelinePacket::CapsChanged(caps) => {
-                    self.configure_pipeline(input, &caps)?;
-                    if input == OUTGOING {
-                        self.send_due_segments(out).await?;
-                        out.push(PipelinePacket::CapsChanged(caps)).await?;
+            self.joint_flush.push(input, packet);
+            while let Some(event) = self.joint_flush.pop() {
+                match event {
+                    FanInEvent::AllInputsFlushed => {
+                        for input in 0..INPUTS {
+                            self.flush_input(input, out).await?;
+                        }
+                    }
+                    FanInEvent::InputFlushed(input) => self.flush_input(input, out).await?,
+                    FanInEvent::Packet(input, packet) => {
+                        self.take_packet(input, packet, out).await?
                     }
                 }
-                PipelinePacket::Flush => {
-                    self.clear_input(input);
-                    if input == OUTGOING {
-                        self.waiting_segments.clear();
-                        self.clock = None;
-                    }
-                }
-                // output frames are timed on the outgoing input's segment
-                PipelinePacket::Segment(segment) if input == OUTGOING => {
-                    self.waiting_segments.push_back(WaitingSegment {
-                        segment,
-                        outgoing_frames_ahead: self.outgoing_queued,
-                    });
-                    self.send_due_segments(out).await?;
-                }
-                tags @ PipelinePacket::Tags { .. } if input == OUTGOING => {
-                    out.push(tags).await?;
-                }
-                _ => {}
             }
             Ok(())
         })

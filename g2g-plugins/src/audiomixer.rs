@@ -15,7 +15,9 @@
 //! input has covered it; an input at EOS stops driving the timeline (its place
 //! mixed as silence), and one that sent a `Gap` counts as silent up to its end.
 //! An input more than a second ahead of the slowest open one is not read until
-//! the others catch up. Sample-rate and channel reconciliation stay upstream
+//! the others catch up. When every input has flushed, as after a seek, one `Flush` and
+//! the first new `Segment` go out; an input that flushes alone plays on behind what it
+//! sent. Sample-rate and channel reconciliation stay upstream
 //! (`audioresample` / `audioconvert`), matching gst `audiomixer`.
 
 use core::future::Future;
@@ -34,6 +36,7 @@ use g2g_core::{
 
 use crate::audioconvert::{at_most_a_second_ahead, ns_to_samples, samples_to_ns};
 use crate::fifobuffer::FifoBuffer;
+use crate::jointflush::{FanInEvent, JointFlush};
 
 // matroska rounds timestamps to a millisecond
 const ROUNDED_STAMP_NS: u64 = 1_000_000;
@@ -64,8 +67,8 @@ pub struct AudioMixer {
     end_frame: Vec<u64>,
     /// Per input: the absolute sample-frame its `Gap`s reach.
     quiet_until_frame: Vec<u64>,
-    /// Per input: the `Flush`es received.
-    flushes: Vec<u64>,
+    joint_flush: JointFlush,
+    awaits_segment: bool,
     /// Interleaved i32 accumulator of summed samples, `acc[0]` at `acc_start`.
     acc: FifoBuffer<i32>,
     /// Absolute sample-frame index of the first slot in `acc`.
@@ -99,7 +102,8 @@ impl AudioMixer {
             done: vec![false; inputs],
             end_frame: vec![0; inputs],
             quiet_until_frame: vec![0; inputs],
-            flushes: vec![0; inputs],
+            joint_flush: JointFlush::new(inputs),
+            awaits_segment: false,
             acc: FifoBuffer::default(),
             acc_start: 0,
             started: false,
@@ -170,6 +174,62 @@ impl AudioMixer {
             &bytes[..n_frames * bytes_per_frame],
         );
         self.end_frame[input] = start + n_frames as u64;
+    }
+
+    fn restart(&mut self) {
+        self.acc.clear();
+        self.acc_start = 0;
+        self.started = false;
+        self.emitted_any = false;
+        self.end_frame.fill(0);
+        self.quiet_until_frame.fill(0);
+    }
+
+    async fn take_event(
+        &mut self,
+        event: FanInEvent,
+        out: &mut dyn OutputSink,
+    ) -> Result<(), G2gError> {
+        let (input, packet) = match event {
+            FanInEvent::AllInputsFlushed => {
+                self.restart();
+                self.awaits_segment = true;
+                return out.push(PipelinePacket::Flush).await.map(|_| ());
+            }
+            FanInEvent::InputFlushed(input) => {
+                self.quiet_until_frame[input] = 0;
+                return Ok(());
+            }
+            FanInEvent::Packet(input, packet) => (input, packet),
+        };
+        match packet {
+            PipelinePacket::DataFrame(frame) => {
+                let bytes = frame
+                    .domain
+                    .require_system_slice(g2g_core::log::short_type_name::<Self>())?;
+                self.accumulate_frame(input, frame.timing.pts(), bytes);
+            }
+            // A per-input Eos is informational: the runner emits the single
+            // merged Eos once every input ends (the InterleaveMux contract).
+            // The finished input stops driving the timeline; its place mixes
+            // as silence past its coverage.
+            PipelinePacket::Eos => self.done[input] = true,
+            // output timestamps are those of the inputs, so a sink needs the new segment to place them
+            PipelinePacket::Segment(_) if core::mem::take(&mut self.awaits_segment) => {
+                out.push(packet).await?;
+            }
+            PipelinePacket::Gap {
+                pts_ns,
+                duration_ns,
+            } => {
+                let gap_end = ns_to_samples(pts_ns.saturating_add(duration_ns), self.sample_rate);
+                self.quiet_until_frame[input] = self.quiet_until_frame[input].max(gap_end);
+            }
+            // Output caps are fixed; per-input caps / segments are not
+            // forwarded (the merged stream carries its own).
+            _ => {}
+        }
+        Ok(())
     }
 
     /// Emit every span the timeline can now safely commit: contiguous from
@@ -270,16 +330,13 @@ impl MultiInputElement for AudioMixer {
 
     fn may_read_input(&self, input: usize) -> bool {
         let position = |input: usize| self.covered_until(input).max(self.acc_start);
-        // the samples from before a seek can be far ahead of the inputs that already flushed, and this one's Flush is behind them
-        let flush_is_on_its_way = self
-            .open_inputs()
-            .any(|other| self.flushes[other] > self.flushes[input]);
-        flush_is_on_its_way
-            || at_most_a_second_ahead(
+        self.joint_flush.may_read_input(input).unwrap_or_else(|| {
+            at_most_a_second_ahead(
                 position(input),
                 self.open_inputs().map(position),
                 self.sample_rate,
             )
+        })
     }
 
     fn output_caps(&self) -> Result<Caps, G2gError> {
@@ -302,48 +359,12 @@ impl MultiInputElement for AudioMixer {
         out: &'a mut dyn OutputSink,
     ) -> Self::ProcessFuture<'a> {
         Box::pin(async move {
-            match packet {
-                PipelinePacket::DataFrame(frame) => {
-                    let bytes = frame
-                        .domain
-                        .require_system_slice(g2g_core::log::short_type_name::<Self>())?;
-                    self.accumulate_frame(input, frame.timing.pts(), bytes);
-                }
-                // A per-input Eos is informational: the runner emits the single
-                // merged Eos once every input ends (the InterleaveMux contract).
-                // The finished input stops driving the timeline; its place mixes
-                // as silence past its coverage.
-                PipelinePacket::Eos => self.done[input] = true,
-                // the inputs of one seek flush one after another, and what came after the first flush stays
-                PipelinePacket::Flush if self.end_frame[input] == 0 => {
-                    self.flushes[input] += 1;
-                    self.quiet_until_frame[input] = 0;
-                }
-                PipelinePacket::Flush => {
-                    self.flushes[input] += 1;
-                    self.acc.clear();
-                    self.acc_start = 0;
-                    self.started = false;
-                    self.emitted_any = false;
-                    self.end_frame.iter_mut().for_each(|e| *e = 0);
-                    self.quiet_until_frame.iter_mut().for_each(|e| *e = 0);
-                }
-                PipelinePacket::Gap {
-                    pts_ns,
-                    duration_ns,
-                } => {
-                    let gap_end =
-                        ns_to_samples(pts_ns.saturating_add(duration_ns), self.sample_rate);
-                    self.quiet_until_frame[input] = self.quiet_until_frame[input].max(gap_end);
-                }
-                // Output caps are fixed; per-input caps / segments are not
-                // forwarded (the merged stream carries its own).
-                PipelinePacket::CapsChanged(_) | PipelinePacket::Segment(_) => {}
-                // future PipelinePacket variants: no-op.
-                _ => {}
+            self.joint_flush.push(input, packet);
+            while let Some(event) = self.joint_flush.pop() {
+                self.take_event(event, out).await?;
+                self.emit_ready(out).await?;
             }
-
-            self.emit_ready(out).await
+            Ok(())
         })
     }
 }

@@ -16,6 +16,8 @@ use g2g_core::{
     PipelinePacket, SystemSlice,
 };
 
+use crate::jointflush::{FanInEvent, JointFlush};
+
 /// The `streammux` element: N raw video inputs in, one [`Caps::Batch`] frame
 /// out per round of one frame from every input still running, the frames
 /// riding in its [`BatchMeta`]. Modelled on gst-plugins-rs's
@@ -24,6 +26,7 @@ use g2g_core::{
 pub struct BatchMux {
     streams: Vec<Option<Caps>>,
     aggregator: InputAggregator<Frame>,
+    joint_flush: JointFlush,
     batches: u64,
 }
 
@@ -33,7 +36,45 @@ impl BatchMux {
         Self {
             streams: vec![None; inputs],
             aggregator: InputAggregator::new(inputs),
+            joint_flush: JointFlush::new(inputs),
             batches: 0,
+        }
+    }
+
+    async fn flush_input(
+        &mut self,
+        input: usize,
+        out: &mut dyn OutputSink,
+    ) -> Result<(), G2gError> {
+        self.aggregator.clear(input);
+        if input == 0 {
+            out.push(PipelinePacket::Flush).await?;
+        }
+        Ok(())
+    }
+
+    async fn take_packet(
+        &mut self,
+        input: usize,
+        packet: PipelinePacket,
+        out: &mut dyn OutputSink,
+    ) -> Result<(), G2gError> {
+        match packet {
+            PipelinePacket::DataFrame(mut frame) => {
+                if !matches!(frame.domain, MemoryDomain::System(_)) {
+                    return Err(G2gError::UnsupportedDomain);
+                }
+                // a teed batch then shares its frames instead of copying them
+                frame.domain.make_shareable();
+                self.aggregator.push(input, frame);
+                self.drain(out).await
+            }
+            PipelinePacket::Eos => {
+                self.aggregator.mark_ended(input);
+                self.drain(out).await
+            }
+            PipelinePacket::Segment(_) if input == 0 => out.push(packet).await.map(|_| ()),
+            _ => Ok(()),
         }
     }
 
@@ -111,6 +152,10 @@ impl MultiInputElement for BatchMux {
         Ok(ConfigureOutcome::Accepted)
     }
 
+    fn may_read_input(&self, input: usize) -> bool {
+        self.joint_flush.may_read_input(input).unwrap_or(true)
+    }
+
     fn output_caps(&self) -> Result<Caps, G2gError> {
         let streams = self
             .streams
@@ -141,24 +186,19 @@ impl MultiInputElement for BatchMux {
         out: &'a mut dyn OutputSink,
     ) -> Self::ProcessFuture<'a> {
         Box::pin(async move {
-            match packet {
-                PipelinePacket::DataFrame(mut frame) => {
-                    if !matches!(frame.domain, MemoryDomain::System(_)) {
-                        return Err(G2gError::UnsupportedDomain);
+            self.joint_flush.push(input, packet);
+            while let Some(event) = self.joint_flush.pop() {
+                match event {
+                    FanInEvent::AllInputsFlushed => {
+                        for input in 0..self.streams.len() {
+                            self.flush_input(input, out).await?;
+                        }
                     }
-                    // a teed batch then shares its frames instead of copying them
-                    frame.domain.make_shareable();
-                    self.aggregator.push(input, frame);
-                    self.drain(out).await?;
+                    FanInEvent::InputFlushed(input) => self.flush_input(input, out).await?,
+                    FanInEvent::Packet(input, packet) => {
+                        self.take_packet(input, packet, out).await?
+                    }
                 }
-                PipelinePacket::Eos => {
-                    self.aggregator.mark_ended(input);
-                    self.drain(out).await?;
-                }
-                PipelinePacket::Segment(_) | PipelinePacket::Flush if input == 0 => {
-                    out.push(packet).await?;
-                }
-                _ => {}
             }
             Ok(())
         })

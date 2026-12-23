@@ -16,7 +16,9 @@
 //! Alignment is by queued samples, not timestamps: each pad's bytes queue, every
 //! push emits the sample prefix all pads have delivered, and the remainder stays
 //! queued. A pad with more than a second queued beyond the emptiest open one is
-//! not read until the others catch up. Output pts runs off the emitted sample count from the first
+//! not read until the others catch up. When every pad has flushed, as after a seek, one
+//! `Flush` and the first new `Segment` go out; a pad that flushes alone plays on, so the
+//! channels stay in step. Output pts runs off the emitted sample count from the first
 //! pad's first pts, so a rate that does not divide a second never drifts. A pad
 //! at `Eos` contributes silence from there on, so the output spans the longest
 //! pad.
@@ -49,6 +51,7 @@ use crate::audioconvert::{
     at_most_a_second_ahead, get_pcm_shape_property, samples_to_ns, set_pcm_shape_property,
     silence_byte, DEFAULT_PCM_FORMAT, DEFAULT_PCM_RATE, PCM_SHAPE_PROPS,
 };
+use crate::jointflush::{FanInEvent, JointFlush};
 
 // the shape of a fan-in whose mono input pad `i` is channel `i` of the output
 #[derive(Debug)]
@@ -131,6 +134,8 @@ pub struct Interleave {
     /// Per pad: samples delivered and not yet emitted, as raw bytes.
     queued: Vec<Vec<u8>>,
     done: Vec<bool>,
+    joint_flush: JointFlush,
+    awaits_segment: bool,
     /// Timestamp of output sample 0, from the first pad's first frame.
     base_pts: Option<u64>,
     emitted_samples: u64,
@@ -145,6 +150,8 @@ impl Interleave {
             shape: ChannelPerInput::new(inputs),
             queued: vec![Vec::new(); inputs],
             done: vec![false; inputs],
+            joint_flush: JointFlush::new(inputs),
+            awaits_segment: false,
             base_pts: None,
             emitted_samples: 0,
             emitted: 0,
@@ -180,6 +187,54 @@ impl Interleave {
                 .max()
                 .unwrap_or(0),
         }
+    }
+
+    async fn take_event(
+        &mut self,
+        event: FanInEvent,
+        out: &mut dyn OutputSink,
+    ) -> Result<(), G2gError> {
+        let (input, packet) = match event {
+            FanInEvent::AllInputsFlushed => {
+                self.queued.iter_mut().for_each(Vec::clear);
+                self.base_pts = None;
+                self.emitted_samples = 0;
+                self.awaits_segment = true;
+                return out.push(PipelinePacket::Flush).await.map(|_| ());
+            }
+            FanInEvent::InputFlushed(_) => return Ok(()),
+            FanInEvent::Packet(input, packet) => (input, packet),
+        };
+        match packet {
+            PipelinePacket::DataFrame(frame) => {
+                let bytes = frame
+                    .domain
+                    .require_system_slice(g2g_core::log::short_type_name::<Self>())?;
+                let per_sample = self.shape.bytes_per_sample()?;
+                if per_sample == 0 || bytes.len() % per_sample != 0 {
+                    return Err(G2gError::CapsMismatch);
+                }
+                if self.base_pts.is_none() && input == 0 {
+                    self.base_pts = frame.timing.pts();
+                }
+                self.queued[input].extend_from_slice(bytes);
+            }
+            // A per-input Eos is informational: the runner emits the single
+            // merged Eos once every input ends. The finished pad contributes
+            // silence from here, so the output spans the longest pad.
+            PipelinePacket::Eos => self.done[input] = true,
+            // A pad may only ever carry the declared mono shape; a mid-stream
+            // change to anything else would break the interleave.
+            PipelinePacket::CapsChanged(caps) => self.shape.accept_input(&caps)?,
+            // output timestamps start at those of the first pad, so a sink needs its new segment to place them
+            PipelinePacket::Segment(_)
+                if input == 0 && core::mem::take(&mut self.awaits_segment) =>
+            {
+                out.push(packet).await?;
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
     async fn emit_ready(&mut self, out: &mut dyn OutputSink) -> Result<(), G2gError> {
@@ -267,11 +322,13 @@ impl MultiInputElement for Interleave {
             return true;
         };
         let queued_samples = |pad: usize| (self.queued[pad].len() / per_sample) as u64;
-        at_most_a_second_ahead(
-            queued_samples(input),
-            self.open_pads().map(queued_samples),
-            self.shape.sample_rate,
-        )
+        self.joint_flush.may_read_input(input).unwrap_or_else(|| {
+            at_most_a_second_ahead(
+                queued_samples(input),
+                self.open_pads().map(queued_samples),
+                self.shape.sample_rate,
+            )
+        })
     }
 
     fn output_caps(&self) -> Result<Caps, G2gError> {
@@ -294,37 +351,12 @@ impl MultiInputElement for Interleave {
         out: &'a mut dyn OutputSink,
     ) -> Self::ProcessFuture<'a> {
         Box::pin(async move {
-            match packet {
-                PipelinePacket::DataFrame(frame) => {
-                    let bytes = frame
-                        .domain
-                        .require_system_slice(g2g_core::log::short_type_name::<Self>())?;
-                    let per_sample = self.shape.bytes_per_sample()?;
-                    if per_sample == 0 || bytes.len() % per_sample != 0 {
-                        return Err(G2gError::CapsMismatch);
-                    }
-                    if self.base_pts.is_none() && input == 0 {
-                        self.base_pts = frame.timing.pts();
-                    }
-                    self.queued[input].extend_from_slice(bytes);
-                }
-                // A per-input Eos is informational: the runner emits the single
-                // merged Eos once every input ends. The finished pad contributes
-                // silence from here, so the output spans the longest pad.
-                PipelinePacket::Eos => self.done[input] = true,
-                PipelinePacket::Flush => {
-                    self.queued.iter_mut().for_each(Vec::clear);
-                    self.base_pts = None;
-                    self.emitted_samples = 0;
-                }
-                // A pad may only ever carry the declared mono shape; a mid-stream
-                // change to anything else would break the interleave.
-                PipelinePacket::CapsChanged(caps) => self.shape.accept_input(&caps)?,
-                PipelinePacket::Segment(_) => {}
-                // future PipelinePacket variants: no-op.
-                _ => {}
+            self.joint_flush.push(input, packet);
+            while let Some(event) = self.joint_flush.pop() {
+                self.take_event(event, out).await?;
+                self.emit_ready(out).await?;
             }
-            self.emit_ready(out).await
+            Ok(())
         })
     }
 

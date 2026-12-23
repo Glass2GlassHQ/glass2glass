@@ -5,7 +5,10 @@
 //! Channel interleaver on a common timeline (`audiointerleave`). Input pad `i` is
 //! channel `i` of the output, as in [`interleave`](crate::interleave), but each
 //! buffer goes where its running time puts it: a pad that starts late or skips
-//! ahead is silent for that time, and the output starts at running time 0.
+//! ahead is silent for that time, and the output starts at running time 0. A pad more
+//! than a second ahead of the slowest open one is not read until the others catch up.
+//! When every pad has flushed, as after a seek, one `Flush` goes out and the output
+//! starts again at 0. A pad that flushes alone plays on behind what it sent.
 //!
 //! The PCM shape is set with `format` and `rate`, since a fan-in declares its output
 //! caps before the pads negotiate.
@@ -28,10 +31,11 @@ use g2g_core::{
 };
 
 use crate::audioconvert::{
-    get_pcm_shape_property, ns_to_samples, samples_to_ns, set_pcm_shape_property, silence_byte,
-    PCM_FORMAT_PROPERTY, PCM_RATE_PROPERTY,
+    at_most_a_second_ahead, get_pcm_shape_property, ns_to_samples, samples_to_ns,
+    set_pcm_shape_property, silence_byte, PCM_FORMAT_PROPERTY, PCM_RATE_PROPERTY,
 };
 use crate::interleave::ChannelPerInput;
+use crate::jointflush::{FanInEvent, JointFlush};
 
 const DEFAULT_ALIGNMENT_THRESHOLD_NS: u64 = 40_000_000;
 const DEFAULT_ALIGNMENT_THRESHOLD_TEXT: &str = "40000000";
@@ -53,6 +57,8 @@ struct PadTimeline {
     runs: VecDeque<Run>,
     end: u64,
     has_started: bool,
+    // the pad flushed alone, so its new timestamps are not those of the output
+    ignores_timestamps: bool,
     // running time where the timestamps left the sample count
     misaligned_since_ns: Option<u64>,
     done: bool,
@@ -75,6 +81,9 @@ impl PadTimeline {
     // where a buffer goes: behind the last one, unless its time is off by the threshold for `discont_wait_ns`
     fn place(&mut self, running_time_ns: u64, sample_rate: u32, rule: AlignmentRule) -> u64 {
         let position = ns_to_samples(running_time_ns, sample_rate);
+        if self.ignores_timestamps {
+            return self.end;
+        }
         if !self.has_started {
             self.has_started = true;
             return position;
@@ -124,6 +133,7 @@ pub struct AudioInterleave {
     alignment: AlignmentRule,
     output_buffer_duration_ns: u64,
     pads: Vec<PadTimeline>,
+    joint_flush: JointFlush,
     output_position: u64,
     sequence: u64,
 }
@@ -139,6 +149,7 @@ impl AudioInterleave {
             },
             output_buffer_duration_ns: DEFAULT_OUTPUT_BUFFER_DURATION_NS,
             pads: (0..inputs).map(|_| PadTimeline::default()).collect(),
+            joint_flush: JointFlush::new(inputs),
             output_position: 0,
             sequence: 0,
         }
@@ -223,9 +234,46 @@ impl AudioInterleave {
         out.push(PipelinePacket::DataFrame(frame)).await.map(|_| ())
     }
 
-    fn restart(&mut self) {
-        self.pads.fill_with(PadTimeline::default);
-        self.output_position = 0;
+    async fn take_event(
+        &mut self,
+        event: FanInEvent,
+        out: &mut dyn OutputSink,
+    ) -> Result<(), G2gError> {
+        let (input, packet) = match event {
+            FanInEvent::AllInputsFlushed => {
+                for pad in &mut self.pads {
+                    *pad = PadTimeline {
+                        done: pad.done,
+                        ..PadTimeline::default()
+                    };
+                }
+                self.output_position = 0;
+                return out.push(PipelinePacket::Flush).await.map(|_| ());
+            }
+            FanInEvent::InputFlushed(input) => {
+                self.pads[input].ignores_timestamps = true;
+                return Ok(());
+            }
+            FanInEvent::Packet(input, packet) => (input, packet),
+        };
+        match packet {
+            PipelinePacket::DataFrame(frame) => self.receive(input, &frame)?,
+            // the runner sends the merged Eos once every pad has ended
+            PipelinePacket::Eos => self.pads[input].done = true,
+            PipelinePacket::Segment(segment) => self.pads[input].segment = Some(segment),
+            PipelinePacket::Gap {
+                pts_ns,
+                duration_ns,
+            } => {
+                let pad = &mut self.pads[input];
+                if let Some(end_ns) = pad.running_time(pts_ns.saturating_add(duration_ns)) {
+                    pad.end = pad.end.max(ns_to_samples(end_ns, self.shape.sample_rate));
+                }
+            }
+            PipelinePacket::CapsChanged(caps) => self.shape.accept_input(&caps)?,
+            _ => {}
+        }
+        Ok(())
     }
 }
 
@@ -289,6 +337,18 @@ impl MultiInputElement for AudioInterleave {
         Ok(ConfigureOutcome::Accepted)
     }
 
+    fn may_read_input(&self, input: usize) -> bool {
+        let position = |pad: &PadTimeline| pad.end.max(self.output_position);
+        let open = self.pads.iter().filter(|pad| !pad.done);
+        self.joint_flush.may_read_input(input).unwrap_or_else(|| {
+            at_most_a_second_ahead(
+                position(&self.pads[input]),
+                open.map(position),
+                self.shape.sample_rate,
+            )
+        })
+    }
+
     fn output_caps(&self) -> Result<Caps, G2gError> {
         Ok(self.shape.output_caps())
     }
@@ -309,27 +369,12 @@ impl MultiInputElement for AudioInterleave {
         out: &'a mut dyn OutputSink,
     ) -> Self::ProcessFuture<'a> {
         Box::pin(async move {
-            match packet {
-                PipelinePacket::DataFrame(frame) => self.receive(input, &frame)?,
-                // the runner sends the merged Eos once every pad has ended
-                PipelinePacket::Eos => self.pads[input].done = true,
-                PipelinePacket::Segment(segment) => self.pads[input].segment = Some(segment),
-                PipelinePacket::Gap {
-                    pts_ns,
-                    duration_ns,
-                } => {
-                    let pad = &mut self.pads[input];
-                    if let Some(end_ns) = pad.running_time(pts_ns.saturating_add(duration_ns)) {
-                        pad.end = pad.end.max(ns_to_samples(end_ns, self.shape.sample_rate));
-                    }
-                }
-                // the inputs of one seek flush one after another, and what came after the first flush stays
-                PipelinePacket::Flush if self.pads[input].end == 0 => {}
-                PipelinePacket::Flush => self.restart(),
-                PipelinePacket::CapsChanged(caps) => self.shape.accept_input(&caps)?,
-                _ => {}
+            self.joint_flush.push(input, packet);
+            while let Some(event) = self.joint_flush.pop() {
+                self.take_event(event, out).await?;
+                self.emit_ready(out).await?;
             }
-            self.emit_ready(out).await
+            Ok(())
         })
     }
 

@@ -80,7 +80,6 @@ const KNOWN: &[Known<Scenario>] = &[
         Every,
         Deliberate(WritesOneFile),
     ),
-    known("audiointerleave", Scenario::FlushingSeek, Every, NewBug),
     known(
         "audiointerleave",
         Scenario::SegmentBack,
@@ -99,7 +98,6 @@ const KNOWN: &[Known<Scenario>] = &[
         Every,
         Deliberate(OwnTimeline),
     ),
-    known("audiomixer", Scenario::FlushingSeek, Every, NewBug),
     known(
         "audiomixer",
         Scenario::SegmentBack,
@@ -135,7 +133,6 @@ const KNOWN: &[Known<Scenario>] = &[
         Only(&["rgba+rgba led by the second"]),
         NewBug,
     ),
-    known("compositor", Scenario::FlushingSeek, Every, NewBug),
     known("compositor", Scenario::SegmentBack, Every, NewBug),
     known("compositor", Scenario::Gap, Every, Deliberate(OwnTimeline)),
     known(
@@ -181,7 +178,6 @@ const KNOWN: &[Known<Scenario>] = &[
         Every,
         Deliberate(ForwardsEveryInput),
     ),
-    known("interleave", Scenario::FlushingSeek, Every, NewBug),
     known(
         "interleave",
         Scenario::SegmentBack,
@@ -255,19 +251,8 @@ const KNOWN: &[Known<Scenario>] = &[
         Every,
         Deliberate(RefusesNewCaps),
     ),
-    known("smpte", Scenario::FlushingSeek, Every, NewBug),
     known("smpte", Scenario::Gap, Every, Deliberate(OwnTimeline)),
     known("streammux", Scenario::CapsChange, Every, NewBug),
-    known(
-        "streammux",
-        Scenario::FlushingSeek,
-        Only(&[
-            "i420+gray8 led by the first",
-            "i420+i420 led by the first",
-            "rgba+rgba led by the first",
-        ]),
-        NewBug,
-    ),
     known(
         "streammux",
         Scenario::SegmentBack,

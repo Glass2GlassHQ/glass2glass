@@ -817,12 +817,27 @@ does not show that two sources depend on each other: one application thread that
 the 16 feed slots ahead of the other, the call blocks and the other is never fed. Feed them
 from two threads, or keep them within a second of each other (`m3183_appsrc_feeds`).
 
-`audiomixer` and `interleave` pause an input more than one second ahead of the slowest
-open one (`at_most_a_second_ahead`). An ended input does not count, and one that has
-sent nothing counts as standing where the output starts. In `audiomixer` a `Gap` moves its input to the
-end of the gap, and an input whose `Flush` is still to come after another input's is
-always read, because its samples from before the seek can be far ahead
-(`m3183_queued_inputs`). `livesync sync=true` pauses its input while it holds a buffer.
+`audiomixer`, `interleave` and `audiointerleave` pause an input more than one second ahead
+of the slowest open one (`at_most_a_second_ahead`). An ended input does not count, and one
+that has sent nothing counts as standing where the output starts. In `audiomixer` and
+`audiointerleave` a `Gap` moves its input to the end of the gap (`m3183_queued_inputs`).
+`livesync sync=true` pauses its input while it holds a buffer.
+
+**A seek flushes the inputs one after another.** `audiomixer`, `interleave`,
+`audiointerleave`, `smpte` and `streammux` pass every packet through `JointFlush`
+(`jointflush.rs`). From the first `Flush` on it holds all packets and pauses the inputs that
+have flushed. Once the other open inputs have flushed too, what they sent before their
+`Flush` is dropped, one `Flush` goes out, and the rest follows. An input that sends more than
+32 frames without a `Flush` has none coming: another source restarted alone. Then nothing
+held is lost, a mixer plays on without a `Flush`, and `smpte` and `streammux` send one only
+for the input their output follows. `audiomixer` and `interleave` output the timestamps of
+their inputs, so they also send the first new `Segment`.
+
+The compositors do not hold packets, because one camera that restarts must not stop the
+others. Input 0's `Flush` goes out at once. Its frames then wait for the first new canvas of
+each overlay that has not flushed yet, at most 8 frames as at the start. An overlay that
+flushed before input 0 keeps its canvases until input 0 has flushed, so the first ones are
+shown. An overlay that ended keeps its last canvas (`m3212_fan_in_flushes`).
 
 Over the DAG, a node-keyed `GraphCoordinator` walks a sink's re-derived
 allocation proposal upstream through tees via `in_edges` (sources and muxers
