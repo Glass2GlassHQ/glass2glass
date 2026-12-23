@@ -51,9 +51,10 @@ use g2g_core::meta::CropRectangle;
 use g2g_core::TransferCharacteristics;
 use g2g_core::{
     g2g_error, resolve_tags, AudioFormat, ByteStreamEncoding, Caps, CapsConstraint, CapsSet,
-    Chapter, ClosedCaptionFormat, Colorimetry, ConfigureOutcome, ElementMetadata, FrameTiming,
-    G2gError, InputAggregator, MultiInputElement, OutputSink, PipelinePacket, PixelAspect,
-    PropError, PropKind, PropValue, PropertySpec, Rate, Tag, TagList, TextFormat, VideoCodec,
+    Chapter, ClosedCaptionFormat, CodecTag, Colorimetry, ConfigureOutcome, ElementMetadata,
+    FrameTiming, G2gError, InputAggregator, MultiInputElement, OutputSink, PipelinePacket,
+    PixelAspect, PropError, PropKind, PropValue, PropertySpec, Rate, Tag, TagList, TextFormat,
+    VideoCodec,
 };
 
 use g2g_core::caps::framerate_q16_period_ns;
@@ -94,9 +95,10 @@ use crate::heif::ImageInput;
 use crate::livemux::{wall_clock_ns, LiveMuxDeadline, LIVE_MUX_LATENCY_PROPERTY};
 use crate::mp4audiosink::{esds, AAC_OBJECT_TYPE, AUDIO_STREAM_TYPE, VISUAL_STREAM_TYPE};
 use crate::mp4box::{
-    audio_sample_entry, be32, boxes_at, ftyp, ftyp_3gpp, ftyp_cmaf, full_box, mp4_box,
-    orientation_matrix, packed_mdhd_language, prft, put_box_header, styp_cmaf, udta_with_tags,
-    BOX_HEADER_LEN, ISO_AUDIO_SAMPLE_SIZE, MATRIX, UNDETERMINED_MDHD_LANGUAGE,
+    audio_sample_entry, be32, boxes_at, find_entry_child, ftyp, ftyp_3gpp, ftyp_cmaf, full_box,
+    mp4_box, orientation_matrix, packed_mdhd_language, prft, put_box_header, styp_cmaf,
+    udta_with_tags, AUDIO_SAMPLE_ENTRY_LEN, BOX_HEADER_LEN, ISO_AUDIO_SAMPLE_SIZE, MATRIX,
+    UNDETERMINED_MDHD_LANGUAGE,
 };
 use crate::mux::{
     aac_track_init, audio_header_config, audio_layout_changed, audio_track_params,
@@ -120,6 +122,7 @@ use crate::speke::{
 use crate::streamtags::MuxerTags;
 use crate::subparse::ttml_document;
 use crate::tagproperty::TagsProperty;
+use crate::typefind::{AMR_NB_TAG, AMR_WB_TAG};
 use crate::uncv::{self, UncvSampleEntry};
 
 /// Video tracks use a 90 kHz media timescale; audio tracks use the sample rate.
@@ -1106,7 +1109,8 @@ impl Mp4MuxN {
                     | AudioFormat::Ac3
                     | AudioFormat::Eac3
                     | AudioFormat::Alac
-                    | AudioFormat::Flac),
+                    | AudioFormat::Flac
+                    | AudioFormat::Tagged(AMR_NB_TAG | AMR_WB_TAG)),
                 channels,
                 sample_rate,
                 ..
@@ -1471,6 +1475,7 @@ impl Mp4MuxN {
                             Some(record) => record,
                             None => return Ok(None),
                         },
+                        AudioFormat::Tagged(tag) => amr_specific_box(tag, au),
                         _ => Vec::new(),
                     };
                     let params =
@@ -2519,6 +2524,43 @@ static THREE_GPP_PROPS: &[PropertySpec] = &[
     TagsProperty::SPEC,
 ];
 
+// 3GPP TS 26.244 6.7: the decoder settings of an AMR track, from its sample entry when `packet` is one
+fn amr_specific_box(tag: CodecTag, packet: &[u8]) -> Vec<u8> {
+    const VENDOR: [u8; 4] = [0; 4];
+    const DECODER_VERSION: u8 = 0;
+    // every speech mode, the comfort noise frame above them, and frame type 15 for no data
+    const NARROWBAND_MODES: u16 = 0x81FF;
+    const WIDEBAND_MODES: u16 = 0x83FF;
+    const ANY_MODE_CHANGE: u8 = 0;
+    const FRAMES_PER_SAMPLE: u8 = 1;
+    let stated = is_audio_config_packet(AudioFormat::Tagged(tag), packet)
+        .then(|| packet.get(BOX_HEADER_LEN + AUDIO_SAMPLE_ENTRY_LEN..))
+        .flatten()
+        .and_then(|children| find_entry_child(children, b"damr"));
+    if let Some(stated) = stated {
+        return stated.to_vec();
+    }
+    let modes = match tag {
+        AMR_WB_TAG => WIDEBAND_MODES,
+        _ => NARROWBAND_MODES,
+    };
+    let mut record = Vec::from(VENDOR);
+    record.push(DECODER_VERSION);
+    record.extend_from_slice(&modes.to_be_bytes());
+    record.extend_from_slice(&[ANY_MODE_CHANGE, FRAMES_PER_SAMPLE]);
+    record
+}
+
+fn is_amr(kind: PadKind) -> bool {
+    matches!(
+        kind,
+        PadKind::Audio {
+            format: AudioFormat::Tagged(AMR_NB_TAG | AMR_WB_TAG),
+            ..
+        }
+    )
+}
+
 fn in_3gpp_file(kind: PadKind) -> bool {
     matches!(
         kind,
@@ -2529,7 +2571,7 @@ fn in_3gpp_file(kind: PadKind) -> bool {
             format: AudioFormat::Aac | AudioFormat::Mp3 | AudioFormat::Ac3,
             ..
         } | PadKind::Text(TextFormat::Utf8)
-    )
+    ) || is_amr(kind)
 }
 
 impl MultiInputElement for Mp4MuxN {
@@ -2598,7 +2640,14 @@ impl MultiInputElement for Mp4MuxN {
             return Err(refused_input_because(
                 short_type_name::<Self>(),
                 absolute_caps,
-                "a 3GPP file has H.264, MPEG-4, AAC, MP3, AC-3 and plain text tracks",
+                "a 3GPP file has H.264, MPEG-4, AAC, MP3, AC-3, AMR and plain text tracks",
+            ));
+        }
+        if !self.three_gpp && is_amr(kind) {
+            return Err(refused_input_because(
+                short_type_name::<Self>(),
+                absolute_caps,
+                "AMR goes in a 3GPP file, which 3gppmux writes",
             ));
         }
         if let PadKind::Video { codec, .. } = kind {
@@ -3012,7 +3061,7 @@ impl MultiInputElement for Mp4MuxN {
                     // Capture this track's init from its first AU before queueing.
                     if let Some(s) = frame.domain.as_system_slice() {
                         self.capture_init(input, s)?;
-                        // An in-band Opus or FLAC header, ALAC atom or a raw AAC stream's
+                        // An in-band Opus or FLAC header, ALAC atom, AMR sample entry or a raw AAC stream's
                         // config is codec config, not audio: it built the sample
                         // entry above and must never reach the `mdat`.
                         let header_packet = match self.kinds[input] {
@@ -3654,6 +3703,12 @@ fn trak_media(
                 ),
                 AudioFormat::Ac3 => (b"ac-3", ISO_AUDIO_SAMPLE_SIZE, mp4_box(b"dac3", config)),
                 AudioFormat::Eac3 => (b"ec-3", ISO_AUDIO_SAMPLE_SIZE, mp4_box(b"dec3", config)),
+                AudioFormat::Tagged(AMR_NB_TAG) => {
+                    (b"samr", ISO_AUDIO_SAMPLE_SIZE, mp4_box(b"damr", config))
+                }
+                AudioFormat::Tagged(AMR_WB_TAG) => {
+                    (b"sawb", ISO_AUDIO_SAMPLE_SIZE, mp4_box(b"damr", config))
+                }
                 // ffmpeg writes an ALAC entry's bit depth as its sample size
                 AudioFormat::Alac => (
                     b"alac",

@@ -1814,7 +1814,11 @@ the sample entry's, since class 50 stores 1440 or 960 columns.
 TS 26.244 release 6, compatible with `3gp6`, `isom` and `iso2`, the brands gst's
 `3gppmux` writes. It writes a progressive file by default, as gst does, and
 `fragmented=true` adds the `iso5` brand. It takes H.264, MPEG-4 Part 2, AAC,
-MP3, AC-3 and plain text (`tx3g`) and refuses the other codecs `mp4mux` takes.
+MP3, AC-3, AMR and plain text (`tx3g`) and refuses the other codecs `mp4mux` takes.
+An AMR-NB or AMR-WB track is a `samr` or `sawb` entry with a `damr` box. The box
+is the one of the demuxed track's entry, or for `amrparse`'s frames a box that
+allows every mode, with one 20 ms frame per sample. `mp4mux` refuses AMR, as gst's
+does.
 CMAF, encryption, image sequence and Dolby Vision properties are not on it.
 
 ### AV2 in MP4

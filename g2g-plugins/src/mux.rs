@@ -28,7 +28,7 @@ use g2g_core::log::Target;
 use g2g_core::{
     g2g_error, AudioFormat, Caps, CapsConstraint, CapsSet, ConfigureOutcome, ElementMetadata,
     Frame, FrameTiming, G2gError, InputAggregator, MultiInputElement, OutputSink, PipelinePacket,
-    PropError, PropValue, PropertySpec, VideoCodec, ANY_CHANNELS, ANY_SAMPLE_RATE,
+    PropError, PropValue, PropertySpec, TagNamespace, VideoCodec, ANY_CHANNELS, ANY_SAMPLE_RATE,
 };
 
 use crate::livemux::{wall_clock_ns, LiveMuxDeadline, LIVE_MUX_PROPS};
@@ -123,6 +123,10 @@ pub(crate) fn is_audio_config_packet(format: AudioFormat, packet: &[u8]) -> bool
         // the 0xFF sync.
         AudioFormat::Flac => packet.starts_with(b"fLaC"),
         AudioFormat::Alac => crate::alac::is_alac_atom(packet),
+        // the sample entry of the MP4 or MOV track the tag names
+        AudioFormat::Tagged(tag) if tag.namespace == TagNamespace::Mov => {
+            packet.get(4..8) == Some(&tag.tag.to_le_bytes())
+        }
         _ => false,
     }
 }

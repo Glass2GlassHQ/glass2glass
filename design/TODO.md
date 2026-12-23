@@ -368,7 +368,6 @@ libraries installed.
   VANC, OP-Atom, the picture's colorimetry labels, start timecode from the
   frames, one edit unit for the two fields of an H.264 field picture pair, and
   the AVC-Intra picture coding labels.
-- **`3gppmux`:** AMR-NB and AMR-WB tracks (`samr` / `sawb` with their `damr` box).
 - **AC-4:** a parser that types an `.ac4` file and reads channels, rate and frame
   duration from the TOC, and `ac-4` tracks with a `dac4` in MP4.
 - **Dolby Vision:** dual-layer profiles 4 and 7 (an enhancement layer in its own
