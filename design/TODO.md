@@ -358,6 +358,12 @@ libraries installed.
   `tsdemux` activates no program for an 'AV01' stream, and ffmpeg's muxer writes
   no descriptor at all, so it identifies neither).
 - Refuse new caps after the header, as `aiffmux` does, in `avimux` with several inputs.
+- **Live muxers with `latency=0`:** give raw H.264 a frame duration in `h264parse`.
+  Without one the file opens at the first frame, and a B-frame stream gets wrong
+  decode times.
+- **Splice cue ahead of the first video frame in `mpegtsmux`:** the cue opens the
+  file, and video that decodes ahead of its segment start then repeats its first
+  decode times.
 - **WebVTT track writing** (mkv, mp4 `wvtt`): blocked on a reference peer.
   ffmpeg reads only the WebM `D_WEBVTT/*` carriage (different block payload)
   and cannot write WebVTT into MP4 at all; reading both stays supported.
