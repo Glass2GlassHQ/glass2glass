@@ -408,6 +408,13 @@ The Linux hardware-decode ranking is `VulkanVideoDec` first, vendor-neutral and
 picked by the domain-aware search for GPU-domain consumers, with `Vaapi` as the
 hardware route into system memory.
 
+BMP, TIFF and DPX files are joined from their buffers first (`picturefile.rs`), up to
+512 MiB. The end of a file comes from its header, or from the directories of a TIFF.
+A file whose end is not known goes to the decoder at the end of the stream, or when
+the next buffer opens another file. `typefind` knows the three formats by content.
+
+An empty packet is skipped, since libavcodec takes one as the end of the stream.
+
 The other codecs libavcodec decodes open the same way. H.266 opens
 libavcodec's native `vvc` decoder (FFmpeg 7.0 and later) with the SPS and PPS
 as extradata. A ProRes decoder gets
