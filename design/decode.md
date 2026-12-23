@@ -136,7 +136,10 @@ lines the first left, and the frame leaves with the first field's timestamp.
 short-term or long-term reference by itself. `vulkanvideodec` uses the same state. It
 opens a field-coded stream with the interleaved-lines picture layout, and refuses
 field pictures on a driver without that layout. A field whose other field never
-comes is still a reference, but its frame is not shown.
+comes is still a reference. ffmpeg does not show such a field, except in a run of
+fields of one parity, where it shows the third and every later one with each line
+doubled. Both decoders do the same. `d3d12h264dec` doubles the lines with row copies
+on the GPU. `vulkanvideodec` reads the field back and doubles them on the CPU.
 
 A device below decode tier 2, or one that needs reference-only allocations, is
 refused. H.265 parameter sets are checked against the ranges of the specification

@@ -3,8 +3,11 @@
 #
 # SPDX-License-Identifier: MPL-2.0
 
-# usage: tools/h264-field-pictures-fixture.py <output.h264>
+# usage: tools/h264-field-pictures-fixture.py pairs|lone-top|lone-bottom <output.h264>
 # x264 codes no field pictures, so this writes a PAFF stream: PCM intra blocks, then motion without residuals
+# lone-top and lone-bottom leave out one field of every frame after the first
+# the checksums beside it are from ffmpeg -threads 1 -i <output.h264> -fps_mode passthrough -f framemd5 <output.h264>.framemd5
+# ffmpeg drops lone fields when it decodes frames on several threads
 
 import random
 import sys
@@ -215,7 +218,18 @@ def difference_of_pic_nums_minus1(frame_num, target_frame_num, same_parity):
     return 2 * (frame_num - target_frame_num) - (1 if same_parity else 0)
 
 
-def pictures():
+def lone_fields(parity):
+    bottom = parity == BOTTOM
+    yield picture("I", TOP, 0, 0, idr=True, seed=21)
+    yield picture("P", BOTTOM, 0, 1, active=1, seed=22)
+    yield picture("P", parity, 1, 2 + bottom, active=2, seed=23)
+    yield picture("P", parity, 2, 4 + bottom, active=3, seed=24)
+    yield picture("P", parity, 3, 8 + bottom, active=3, seed=25)
+    yield picture("B", parity, 4, 6 + bottom, active=2, reference=False, seed=26)
+    yield picture("P", parity, 4, 10 + bottom, active=3, reference=False, seed=27)
+
+
+def field_pairs():
     yield picture("I", TOP, 0, 0, idr=True, seed=1)
     yield picture("P", BOTTOM, 0, 1, active=1, seed=2)
     # shown fourth, two B frames before it
@@ -243,10 +257,17 @@ def pictures():
     yield picture("P", BOTTOM, 5, 15, active=4, seed=15)
 
 
+STREAMS = {
+    "pairs": field_pairs,
+    "lone-top": lambda: lone_fields(TOP),
+    "lone-bottom": lambda: lone_fields(BOTTOM),
+}
+
+
 def main():
-    with open(sys.argv[1], "wb") as output:
+    with open(sys.argv[2], "wb") as output:
         output.write(sequence_parameter_set() + picture_parameter_set())
-        for unit in pictures():
+        for unit in STREAMS[sys.argv[1]]():
             output.write(unit)
 
 

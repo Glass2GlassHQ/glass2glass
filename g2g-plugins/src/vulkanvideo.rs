@@ -451,8 +451,8 @@ pub fn aligned_extent(extent: (u32, u32), granularity: (u32, u32)) -> (u32, u32)
 
 use crate::annexb::{h264_nal_type, h265_nal_layer_id, h265_nal_type, nal_units_any};
 
-pub use crate::displayorder::{H265DpbOccupancy, PictureMeta};
-use crate::displayorder::{ReorderBuffer, TimedPicture};
+use crate::displayorder::{double_field_rows, ReorderBuffer, TimedPicture};
+pub use crate::displayorder::{FieldParity, H265DpbOccupancy, PictureMeta};
 use crate::h264dpb::{
     crop_rectangle, split_h264_pictures, FieldMark, H264DpbState, H264ParameterSetTable,
     H264Picture, H264SessionShape, RefPic, CHROMA_420_CROP_UNIT,
@@ -7240,6 +7240,7 @@ struct InFlightDecode {
     dpb_slot: usize,
     // `None` for a first field, which is read back with its second one
     region: Option<ReadbackRegion>,
+    lone_field: Option<FieldParity>,
 }
 
 /// Where a submitted picture goes besides its DPB slot.
@@ -7259,6 +7260,7 @@ struct DecodeTarget {
     slot: usize,
     /// The slot already has the first field of this frame, which must survive.
     adds_second_field: bool,
+    lone_field: Option<FieldParity>,
 }
 
 impl DecodeTarget {
@@ -7266,6 +7268,7 @@ impl DecodeTarget {
         Self {
             slot,
             adds_second_field: false,
+            lone_field: None,
         }
     }
 }
@@ -7978,6 +7981,7 @@ impl DpbCore {
         self.ring[idx].in_flight = Some(InFlightDecode {
             dpb_slot: target.slot,
             region,
+            lone_field: target.lone_field,
         });
         self.ring_next = (idx + 1) % DECODE_RING_DEPTH;
         self.first = false;
@@ -8024,7 +8028,10 @@ impl DpbCore {
                 .map_err(VulkanVideoError::QueryFailed)?
         };
         if let Some(region) = inf.region {
-            let frame = self.read_back_nv12(region);
+            let mut frame = self.read_back_nv12(region);
+            if let Some(field) = inf.lone_field {
+                frame.double_field_rows(field);
+            }
             self.ready.push_back(frame);
         }
         Ok(())
@@ -8231,6 +8238,19 @@ impl DpbCore {
             TextureOutput::Nv12 => nv12_to_two_plane_texture(device, queue, &frame)?,
             TextureOutput::Rgba => nv12_to_rgba_texture(device, queue, &frame, color),
         })
+    }
+
+    // the rows are doubled on the CPU, ahead of the pass every other picture takes on the GPU
+    fn lone_field_to_texture(
+        &mut self,
+        slot: usize,
+        extent: (u32, u32),
+        field: FieldParity,
+    ) -> Result<wgpu::Texture, VulkanVideoError> {
+        let mut frame = self.read_picture_nv12(slot, extent)?;
+        frame.double_field_rows(field);
+        let gpu = self.gpu.as_ref().ok_or(VulkanVideoError::NoComputeQueue)?;
+        gpu.converter.output_uploaded(gpu.output, &frame)
     }
 
     /// Wait on every in-flight ring decode WITHOUT reading it back, then rewind
@@ -8630,18 +8650,19 @@ impl H264DpbDecoder {
         if self.core.first && header.is_idr && gaps_allowed {
             self.set_up_every_slot(picture, slots.order.field_order_counts, slots.target)?;
         }
-        let completes_a_frame = slots.completes_a_frame(header);
+        let is_shown = slots.is_shown(header);
         // only the picture a conversion follows signals its semaphore
-        self.core.chain_next &= completes_a_frame;
+        self.core.chain_next &= is_shown && slots.lone_field.is_none();
         self.submit_decode(
             picture,
             slots.order.field_order_counts,
             DecodeTarget {
                 slot: slots.target,
                 adds_second_field: slots.first_field.is_some(),
+                lone_field: slots.lone_field,
             },
             &active,
-            match (to_system, completes_a_frame) {
+            match (to_system, is_shown) {
                 (false, _) => DecodeOutput::Texture,
                 (true, true) => DecodeOutput::Readback(self.core.output_extent),
                 (true, false) => DecodeOutput::ReadbackLater,
@@ -8686,6 +8707,12 @@ impl H264DpbDecoder {
         let Some((target, meta)) = self.decode_into_slot(picture, false)? else {
             return Ok(None);
         };
+        if let Some(field) = meta.lone_field {
+            let texture =
+                self.core
+                    .lone_field_to_texture(target, self.core.output_extent, field)?;
+            return Ok(Some((texture, meta)));
+        }
         // SAFETY: the target slot was just decoded; its picture image is SAMPLED +
         // CONCURRENT (GPU mode) and its decode signals `sem_dc`, which the chained
         // convert waits before sampling.
@@ -10593,6 +10620,14 @@ impl Nv12Frame {
         self.data.split_at_mut(self.luma_len)
     }
 
+    fn double_field_rows(&mut self, field: FieldParity) {
+        let bytes_per_sample = two_plane_raw_format(self.bit_depth).bytes_per_sample();
+        let width = self.width as usize;
+        let (luma, chroma) = self.planes_mut();
+        double_field_rows(luma, width * bytes_per_sample, field);
+        double_field_rows(chroma, width.next_multiple_of(2) * bytes_per_sample, field);
+    }
+
     /// The whole frame, luma plane then chroma plane.
     pub fn into_data(self) -> alloc::boxed::Box<[u8]> {
         self.data
@@ -11909,22 +11944,24 @@ impl VulkanVideoDec {
         metas: &[PictureMeta],
         unit: FrameTiming,
     ) -> alloc::vec::Vec<FrameTiming> {
-        let first_field_unit = self
-            .first_field_unit
-            .take()
-            .filter(|_| metas.first().is_some_and(|meta| meta.is_field_pair));
         let awaits_second_field = self
             .decoder
             .as_ref()
             .is_some_and(DpbDecoderKind::awaits_second_field);
-        self.first_field_unit = awaits_second_field.then_some(unit);
         let mut timings = alloc::vec![unit; metas.len()];
-        if let Some(first_field_unit) = first_field_unit {
-            timings[0] = first_field_unit;
-            if metas.len() == 1 && !awaits_second_field {
-                // no frame leaves at the time of the second field
-                self.input_stamps.take(unit.pts_ns);
+        let mut shown_at_unit_time = metas.len();
+        if let Some(first_field_unit) = self.first_field_unit.take() {
+            if metas.first().is_some_and(|meta| meta.is_field_pair) {
+                timings[0] = first_field_unit;
+                shown_at_unit_time -= 1;
+            } else {
+                self.input_stamps.take(first_field_unit.pts_ns);
             }
+        }
+        if awaits_second_field {
+            self.first_field_unit = Some(unit);
+        } else if shown_at_unit_time == 0 {
+            self.input_stamps.take(unit.pts_ns);
         }
         timings
     }
@@ -12050,6 +12087,7 @@ impl VulkanVideoDec {
                     dpb: None,
                     is_field_pair: false,
                     interlace: g2g_core::Interlace::Any,
+                    lone_field: None,
                 },
             ));
             let release = self.reorder.push(

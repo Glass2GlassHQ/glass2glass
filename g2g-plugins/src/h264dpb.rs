@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 use crate::annexb::{h264_nal_type, nal_units_any, strip_emulation_prevention, BitReader};
-use crate::displayorder::PictureMeta;
+use crate::displayorder::{FieldParity, PictureMeta};
 use crate::h264parse::{
     h264_poc_context, parse_h264_pps, parse_h264_slice_header, parse_h264_sps, H264Pps,
     H264SliceHeader, H264Sps, H264_NAL_PPS, H264_NAL_SPS, MALFORMED_SLICE_HEADER,
@@ -656,6 +656,7 @@ pub(crate) fn h264_picture_meta(
         } else {
             Interlace::Any
         },
+        lone_field: None,
     }
 }
 
@@ -756,7 +757,11 @@ pub(crate) struct FirstField {
     field: crate::poc::H264FirstField,
     order: H264PictureOrder,
     meta: PictureMeta,
+    is_shown: bool,
 }
+
+// libavcodec shows a lone field once two fields before it had its parity and no other field either
+const UNPAIRED_FIELDS_BEFORE_ONE_IS_SHOWN: u32 = 2;
 
 #[derive(Debug)]
 pub(crate) struct H264PictureSlots {
@@ -765,11 +770,15 @@ pub(crate) struct H264PictureSlots {
     pub(crate) target: usize,
     // set for the second field of a frame, whose first field is in `target`
     pub(crate) first_field: Option<FirstField>,
+    pub(crate) lone_field: Option<FieldParity>,
 }
 
 impl H264PictureSlots {
-    pub(crate) fn completes_a_frame(&self, header: &H264SliceHeader) -> bool {
-        !header.field_pic_flag || self.first_field.is_some()
+    pub(crate) fn is_shown(&self, header: &H264SliceHeader) -> bool {
+        match self.first_field {
+            Some(first_field) => !first_field.is_shown,
+            None => !header.field_pic_flag || self.lone_field.is_some(),
+        }
     }
 }
 
@@ -779,6 +788,8 @@ pub(crate) struct H264DpbState {
     poc: crate::poc::H264PocState,
     references: H264References,
     first_field: Option<FirstField>,
+    // how many fields of one parity in a row had no other field
+    unpaired_fields: u32,
 }
 
 impl H264DpbState {
@@ -787,6 +798,7 @@ impl H264DpbState {
             poc: crate::poc::H264PocState::default(),
             references: H264References::new(num_slots, max_num_ref_frames),
             first_field: None,
+            unpaired_fields: 0,
         }
     }
 
@@ -794,11 +806,13 @@ impl H264DpbState {
         self.references.clear();
         self.poc = crate::poc::H264PocState::default();
         self.first_field = None;
+        self.unpaired_fields = 0;
     }
 
     #[cfg(feature = "vulkan-video")]
     pub(crate) fn awaits_second_field(&self) -> bool {
-        self.first_field.is_some()
+        self.first_field
+            .is_some_and(|first_field| !first_field.is_shown)
     }
 
     pub(crate) fn begin_picture(
@@ -806,10 +820,15 @@ impl H264DpbState {
         picture: &H264Picture<'_>,
     ) -> Result<H264PictureSlots, StreamRefused> {
         let header = &picture.header;
-        let first_field = self
-            .first_field
-            .take()
-            .filter(|first_field| first_field.field.pairs_with(header));
+        let previous = self.first_field.take();
+        let had_no_other_field =
+            previous.is_some_and(|previous| previous.field.has_parity_of(header));
+        self.unpaired_fields = if had_no_other_field {
+            self.unpaired_fields.saturating_add(1)
+        } else {
+            0
+        };
+        let first_field = previous.filter(|first_field| first_field.field.pairs_with(header));
         let mut order = h264_picture_order(&mut self.poc, header, &picture.sps);
         if header.field_pic_flag {
             let other_field = usize::from(!header.bottom_field_flag);
@@ -829,15 +848,22 @@ impl H264DpbState {
                 self.references.free_slot().ok_or(DPB_FULL)?
             }
         };
+        let parity = if header.bottom_field_flag {
+            FieldParity::Bottom
+        } else {
+            FieldParity::Top
+        };
+        let is_lone = self.unpaired_fields >= UNPAIRED_FIELDS_BEFORE_ONE_IS_SHOWN;
         Ok(H264PictureSlots {
             order,
             references: self.references.active(),
             target,
             first_field,
+            lone_field: is_lone.then_some(parity),
         })
     }
 
-    // `None` after the first field of a frame
+    // `None` for a first field, unless the fields before it show that its other field never comes
     pub(crate) fn end_picture(
         &mut self,
         picture: &H264Picture<'_>,
@@ -850,8 +876,22 @@ impl H264DpbState {
             h264_max_frame_num(&picture.sps),
             &slots.order,
         )?;
-        let meta = h264_picture_meta(header, &slots.order, &picture.sps);
-        if !slots.completes_a_frame(header) {
+        let is_shown = slots.is_shown(header);
+        let mut meta = h264_picture_meta(header, &slots.order, &picture.sps);
+        if let Some(parity) = slots.lone_field {
+            meta.poc = slots.order.stored_field_order_counts[parity.first_row()];
+            meta.lone_field = Some(parity);
+        }
+        if let Some(FirstField { meta: first, .. }) = slots.first_field {
+            meta = PictureMeta {
+                is_keyframe: first.is_keyframe || meta.is_keyframe,
+                is_random_access: first.is_random_access,
+                is_reference: first.is_reference || meta.is_reference,
+                discards_prior_pictures: first.discards_prior_pictures,
+                is_field_pair: true,
+                ..meta
+            };
+        } else if header.field_pic_flag {
             let frame_num = if slots.order.memory_reset {
                 0
             } else {
@@ -862,20 +902,10 @@ impl H264DpbState {
                 field: crate::poc::H264FirstField::new(header, frame_num),
                 order: slots.order,
                 meta,
+                is_shown,
             });
-            return Ok(None);
         }
-        Ok(Some(match slots.first_field {
-            None => meta,
-            Some(FirstField { meta: first, .. }) => PictureMeta {
-                is_keyframe: first.is_keyframe || meta.is_keyframe,
-                is_random_access: first.is_random_access,
-                is_reference: first.is_reference || meta.is_reference,
-                discards_prior_pictures: first.discards_prior_pictures,
-                is_field_pair: true,
-                ..meta
-            },
-        }))
+        Ok(is_shown.then_some(meta))
     }
 
     #[cfg(any(

@@ -286,6 +286,18 @@ impl H264FirstField {
         }
     }
 
+    #[cfg(any(
+        all(
+            any(target_os = "linux", target_os = "windows"),
+            feature = "vulkan-video"
+        ),
+        all(target_os = "windows", feature = "d3d12-decode"),
+        all(target_os = "linux", feature = "v4l2")
+    ))]
+    pub(crate) fn has_parity_of(&self, picture: &H264SlicePoc) -> bool {
+        picture.field_pic_flag && picture.bottom_field_flag == self.is_bottom
+    }
+
     // H.264 3.30: opposite parity and one frame_num, and a reference field does not follow a non-reference one
     pub(crate) fn pairs_with(&self, picture: &H264SlicePoc) -> bool {
         picture.field_pic_flag

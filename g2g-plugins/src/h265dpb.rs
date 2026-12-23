@@ -210,6 +210,7 @@ impl H265References {
             dpb: None,
             is_field_pair: false,
             interlace: g2g_core::Interlace::Any,
+            lone_field: None,
         };
         (meta, order)
     }

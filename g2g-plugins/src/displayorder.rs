@@ -38,6 +38,8 @@ pub struct PictureMeta {
     pub is_field_pair: bool,
     // `Any` for a picture that codes no fields
     pub interlace: Interlace,
+    // an H.264 field shown without the other field of its frame
+    pub lone_field: Option<FieldParity>,
 }
 
 #[derive(Debug)]
@@ -45,6 +47,35 @@ pub(crate) struct TimedPicture<T> {
     pub(crate) timing: FrameTiming,
     pub(crate) interlace: Interlace,
     pub(crate) picture: T,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FieldParity {
+    Top,
+    Bottom,
+}
+
+impl FieldParity {
+    pub(crate) fn first_row(self) -> usize {
+        match self {
+            Self::Top => 0,
+            Self::Bottom => 1,
+        }
+    }
+}
+
+// copies each row of `field` over the row of the other field beside it
+#[cfg(any(
+    test,
+    feature = "vulkan-video",
+    all(target_os = "windows", feature = "d3d12-decode")
+))]
+pub(crate) fn double_field_rows(plane: &mut [u8], row_bytes: usize, field: FieldParity) {
+    let source = field.first_row() * row_bytes;
+    let destination = row_bytes - source;
+    for frame_rows in plane.chunks_exact_mut(2 * row_bytes) {
+        frame_rows.copy_within(source..source + row_bytes, destination);
+    }
 }
 
 /// The reference pictures an H.265 DPB holds right after a picture decodes,
@@ -295,6 +326,7 @@ mod tests {
             dpb: None,
             is_field_pair: false,
             interlace: Interlace::Any,
+            lone_field: None,
         }
     }
 

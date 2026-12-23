@@ -58,7 +58,8 @@ use crate::av1frameheader::{
     av1_tile_layout, Av1FrameHeader, Av1SequenceHeader, AV1_NUM_REF_FRAMES,
 };
 use crate::d3d11device::create_device;
-pub use crate::displayorder::PictureMeta;
+use crate::displayorder::double_field_rows;
+pub use crate::displayorder::{FieldParity, PictureMeta};
 use crate::dxva::{
     h264_picture_parameters, h264_scaling_matrices, DxvaH264Picture, DxvaSliceShort, DxvaStruct,
 };
@@ -564,6 +565,7 @@ impl D3D12DecodeDevice {
         source: &ID3D12Resource,
         destination: &ID3D12Resource,
         picture: CropRectangle,
+        lone_field: Option<FieldParity>,
     ) -> Result<(), D3D12VideoError> {
         let queue = self.copy_queue.clone();
         self.wait_for_wgpu(&queue)?;
@@ -576,22 +578,24 @@ impl D3D12DecodeDevice {
             self.copy_allocator.Reset()?;
             self.copy_list.Reset(&self.copy_allocator, None)?;
             for (plane, region) in [(0, picture), (1, chroma_rectangle(picture))] {
-                let bounds = D3D12_BOX {
-                    left: region.left,
-                    top: region.top,
-                    front: 0,
-                    right: region.left + region.width,
-                    bottom: region.top + region.height,
-                    back: 1,
-                };
-                self.copy_list.CopyTextureRegion(
-                    &plane_location(destination, plane),
-                    0,
-                    0,
-                    0,
-                    &plane_location(source, plane),
-                    Some(&bounds),
-                );
+                for rows in copied_rows(region, lone_field) {
+                    let bounds = D3D12_BOX {
+                        left: region.left,
+                        top: rows.source,
+                        front: 0,
+                        right: region.left + region.width,
+                        bottom: rows.source + rows.count,
+                        back: 1,
+                    };
+                    self.copy_list.CopyTextureRegion(
+                        &plane_location(destination, plane),
+                        0,
+                        rows.destination,
+                        0,
+                        &plane_location(source, plane),
+                        Some(&bounds),
+                    );
+                }
             }
             self.copy_list.Close()?;
         }
@@ -633,6 +637,30 @@ fn transition(
     }
 }
 
+struct CopiedRows {
+    source: u32,
+    destination: u32,
+    count: u32,
+}
+
+// H.264 crops field-coded pictures in steps of two chroma rows, so a region starts at a top field row
+fn copied_rows(region: CropRectangle, lone_field: Option<FieldParity>) -> Vec<CopiedRows> {
+    let Some(field) = lone_field else {
+        return Vec::from([CopiedRows {
+            source: region.top,
+            destination: 0,
+            count: region.height,
+        }]);
+    };
+    (0..region.height)
+        .map(|row| CopiedRows {
+            source: region.top + row / 2 * 2 + field.first_row() as u32,
+            destination: row,
+            count: 1,
+        })
+        .collect()
+}
+
 #[derive(Debug)]
 pub struct DecodeTexture {
     resource: ID3D12Resource,
@@ -646,6 +674,7 @@ pub struct DecodeTexture {
 pub struct D3D12Picture {
     texture: Arc<DecodeTexture>,
     visible: CropRectangle,
+    lone_field: Option<FieldParity>,
 }
 
 #[derive(Debug)]
@@ -964,6 +993,7 @@ const AV1_SHOWN_PICTURE: PictureMeta = PictureMeta {
     dpb: None,
     is_field_pair: false,
     interlace: g2g_core::Interlace::Any,
+    lone_field: None,
 };
 
 // past every level of the AV1 specification, and ffmpeg's dxva limit
@@ -1317,11 +1347,18 @@ impl<C: D3D12Codec> D3D12Backend<C> {
             picture.visible,
             bytes_per_sample,
         )?;
+        let luma_bytes = bytes.len();
         bytes.extend(plane(
             wgpu::TextureAspect::Plane1,
             chroma_rectangle(picture.visible),
             2 * bytes_per_sample,
         )?);
+        if let Some(field) = picture.lone_field {
+            let row_bytes = (picture.visible.width * bytes_per_sample) as usize;
+            let (luma, chroma) = bytes.split_at_mut(luma_bytes);
+            double_field_rows(luma, row_bytes, field);
+            double_field_rows(chroma, row_bytes.next_multiple_of(2), field);
+        }
         Ok(bytes)
     }
 
@@ -1330,8 +1367,12 @@ impl<C: D3D12Codec> D3D12Backend<C> {
         picture: D3D12Picture,
     ) -> Result<WgpuNv12Texture, D3D12VideoError> {
         let gpu = self.gpu_context().clone();
-        let D3D12Picture { texture, visible } = picture;
-        if (visible.left, visible.top) == (0, 0) {
+        let D3D12Picture {
+            texture,
+            visible,
+            lone_field,
+        } = picture;
+        if (visible.left, visible.top) == (0, 0) && lone_field.is_none() {
             let wgpu_texture = self.wgpu_texture(&texture);
             return Ok(WgpuNv12Texture::with_recycle(
                 gpu.device,
@@ -1354,7 +1395,7 @@ impl<C: D3D12Codec> D3D12Backend<C> {
             self.device.create_texture(texture.format, cropped_extent)
         })?;
         self.device
-            .copy_picture(&texture.resource, &cropped.resource, visible)?;
+            .copy_picture(&texture.resource, &cropped.resource, visible, lone_field)?;
         let wgpu_texture = self.wgpu_texture(&cropped);
         Ok(WgpuNv12Texture::with_recycle(
             gpu.device,
@@ -1669,7 +1710,15 @@ impl<C: D3D12Codec> HardwareDecoder for D3D12Backend<C> {
                     .shown
                     .clone();
                 session.release_unreferenced_textures();
-                return Ok(Some((meta, D3D12Picture { texture, visible })));
+                let lone_field = meta.lone_field;
+                return Ok(Some((
+                    meta,
+                    D3D12Picture {
+                        texture,
+                        visible,
+                        lone_field,
+                    },
+                )));
             }
             D3D12Work::Decode { decode, slots } => (decode, slots),
         };
@@ -1713,6 +1762,7 @@ impl<C: D3D12Codec> HardwareDecoder for D3D12Backend<C> {
                 D3D12Picture {
                     texture: textures.shown,
                     visible: decode.visible,
+                    lone_field: meta.lone_field,
                 },
             )
         }))
