@@ -667,7 +667,9 @@ impl AviDemux {
     /// Parse the buffered file and emit the selected stream. Runs once, at
     /// `Eos`: the concrete caps first, then every chunk in file order.
     async fn drain(&mut self, out: &mut dyn OutputSink) -> Result<(), G2gError> {
-        if self.drained {
+        // a restarted source can end before the next file's first byte
+        let restarted_empty = self.buffer.is_empty() && self.sequence > 0;
+        if self.drained || restarted_empty {
             return Ok(());
         }
         self.drained = true;
@@ -800,7 +802,8 @@ impl AsyncElement for AviDemux {
                 }
                 // The whole file is in hand: parse and emit, then the runner's
                 // transform arm forwards the EOS.
-                PipelinePacket::Eos => self.drain(out).await?,
+                // A restarted source ends each file with a gap instead.
+                PipelinePacket::Eos | PipelinePacket::Gap { .. } => self.drain(out).await?,
                 // A flushing seek re-reads the file from the start.
                 PipelinePacket::Flush => {
                     self.buffer.clear();

@@ -915,6 +915,8 @@ impl AsyncElement for MkvDemux {
                     self.demux.push_data(slice);
                     self.emit_ready(out).await?;
                 }
+                // a restarted source ends a stream with a gap, and the next one follows
+                PipelinePacket::Gap { .. } => self.process(PipelinePacket::Eos, out).await?,
                 // The upstream byte-seek's flush. The internal Cues-prefetch flush
                 // is consumed (not forwarded): downstream sees a flush only on the
                 // real seek. Our own seek's flush resets the parser, keeping the

@@ -109,6 +109,15 @@ impl IvfDemux {
         Self::default()
     }
 
+    fn restart(&mut self) {
+        *self = Self {
+            configured: self.configured,
+            negotiated_codec: self.negotiated_codec,
+            emitted: self.emitted,
+            ..Self::default()
+        };
+    }
+
     /// The input this element accepts: an IVF byte stream.
     fn input_caps() -> Caps {
         Caps::ByteStream {
@@ -370,6 +379,12 @@ impl AsyncElement for IvfDemux {
                     self.drain(out).await?;
                     let held = self.av2_packets.drain();
                     self.emit(held, out).await?;
+                }
+                // a restarted source ends a stream with a gap, and the next one follows
+                PipelinePacket::Gap { .. } => self.process(PipelinePacket::Eos, out).await?,
+                PipelinePacket::Flush => {
+                    self.restart();
+                    out.push(PipelinePacket::Flush).await?;
                 }
                 // ByteStream caps carry no geometry; the concrete caps are emitted
                 // from the parsed header instead.

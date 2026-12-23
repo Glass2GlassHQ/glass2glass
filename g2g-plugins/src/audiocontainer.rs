@@ -12,6 +12,7 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 use g2g_core::frame::Frame;
+use g2g_core::time::ticks_to_ns;
 use g2g_core::{
     AudioFormat, ByteStreamEncoding, Caps, CapsConstraint, CapsSet, ConfigureOutcome, FrameTiming,
     G2gError, OutputSink, PipelinePacket, ANY_CHANNELS, ANY_SAMPLE_RATE,
@@ -100,11 +101,28 @@ pub(crate) fn mux_constraint(container: &'static PcmContainer) -> CapsConstraint
     }))
 }
 
+#[derive(Debug, Default)]
+pub(crate) struct PcmPayload {
+    // bytes left of the declared size, `None` when the header declares none
+    pub(crate) remaining: Option<usize>,
+    // samples of one channel
+    samples_sent: u64,
+}
+
+impl PcmPayload {
+    pub(crate) fn new(declared_len: Option<usize>) -> Self {
+        Self {
+            remaining: declared_len,
+            samples_sent: 0,
+        }
+    }
+}
+
 /// Take whole interleaved sample frames off `buf`, convert them off the wire,
 /// and push one data frame. Leaves a trailing partial frame in `buf`.
 pub(crate) async fn emit_pcm(
     buf: &mut Vec<u8>,
-    remaining: &mut Option<usize>,
+    payload: &mut PcmPayload,
     wire: &PcmWire,
     sequence: &mut u64,
     out: &mut dyn OutputSink,
@@ -122,6 +140,7 @@ pub(crate) async fn emit_pcm(
     // bytes past the declared sample payload are trailing chunks
     let payload_done =
         |remaining: &Option<usize>| remaining.is_some_and(|bytes| bytes < frame_bytes);
+    let remaining = &mut payload.remaining;
     if payload_done(remaining) {
         buf.clear();
         return Ok(());
@@ -139,7 +158,16 @@ pub(crate) async fn emit_pcm(
         buf.clear();
     }
     convert_wire_layout(&mut samples, wire.format, wire.big_endian);
-    let frame = Frame::from_system_bytes(samples, FrameTiming::default(), *sequence);
+    let position_ns = |samples: u64| ticks_to_ns(samples, wire.sample_rate);
+    let pts_ns = position_ns(payload.samples_sent);
+    payload.samples_sent += (whole / frame_bytes) as u64;
+    let timing = FrameTiming {
+        pts_ns,
+        dts_ns: pts_ns,
+        duration_ns: position_ns(payload.samples_sent) - pts_ns,
+        ..FrameTiming::default()
+    };
+    let frame = Frame::from_system_bytes(samples, timing, *sequence);
     *sequence += 1;
     out.push(PipelinePacket::DataFrame(frame)).await?;
     Ok(())

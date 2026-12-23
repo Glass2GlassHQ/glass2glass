@@ -35,7 +35,8 @@ use g2g_core::{
 
 use crate::audiocontainer::{
     container_caps, emit_pcm, mux_constraint, mux_input_alternatives, parse_constraint,
-    parse_output_alternatives, PcmContainer, PcmMux, MAX_CHANNELS, MAX_SAMPLE_RATE, STREAMING_SIZE,
+    parse_output_alternatives, PcmContainer, PcmMux, PcmPayload, MAX_CHANNELS, MAX_SAMPLE_RATE,
+    STREAMING_SIZE,
 };
 use crate::bereader::be_u32;
 use crate::pcmendian::PcmWire;
@@ -81,7 +82,7 @@ struct AuFormat {
     wire: PcmWire,
     /// Bytes of annotation still to skip after the 24-byte header.
     data_offset: usize,
-    data_remaining: Option<usize>,
+    data_len: Option<usize>,
 }
 
 fn encoding_tag(format: AudioFormat) -> Option<u32> {
@@ -138,7 +139,7 @@ fn parse_header(bytes: &[u8]) -> Option<AuFormat> {
             big_endian: true,
         },
         data_offset: data_offset - HEADER_LEN,
-        data_remaining: (data_size != STREAMING_SIZE).then_some(data_size as usize),
+        data_len: (data_size != STREAMING_SIZE).then_some(data_size as usize),
     })
 }
 
@@ -174,12 +175,21 @@ pub struct AuParse {
     buf: Vec<u8>,
     format: Option<AuFormat>,
     header_seen: bool,
+    payload: PcmPayload,
     emitted: u64,
 }
 
 impl AuParse {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    fn restart(&mut self) {
+        *self = Self {
+            configured: self.configured,
+            emitted: self.emitted,
+            ..Self::default()
+        };
     }
 
     async fn drain(&mut self, out: &mut dyn OutputSink) -> Result<(), G2gError> {
@@ -197,6 +207,7 @@ impl AuParse {
             }))
             .await?;
             self.format = Some(parsed);
+            self.payload = PcmPayload::new(parsed.data_len);
             self.header_seen = true;
         }
         let parsed = self.format.ok_or(G2gError::NotConfigured)?;
@@ -209,10 +220,9 @@ impl AuParse {
                 stored.data_offset = 0;
             }
         }
-        let stored = self.format.as_mut().ok_or(G2gError::NotConfigured)?;
         emit_pcm(
             &mut self.buf,
-            &mut stored.data_remaining,
+            &mut self.payload,
             &parsed.wire,
             &mut self.emitted,
             out,
@@ -278,8 +288,11 @@ impl AsyncElement for AuParse {
                     self.buf.extend_from_slice(slice);
                     self.drain(out).await?;
                 }
-                PipelinePacket::Eos => {
-                    self.drain(out).await?;
+                // a restarted source ends a stream with a gap, and the next one follows
+                PipelinePacket::Eos | PipelinePacket::Gap { .. } => self.drain(out).await?,
+                PipelinePacket::Flush => {
+                    self.restart();
+                    out.push(PipelinePacket::Flush).await?;
                 }
                 PipelinePacket::CapsChanged(_) => {}
                 other => {
@@ -411,7 +424,7 @@ mod tests {
             assert_eq!(parsed.wire.channels, channels as u8);
             assert_eq!(parsed.wire.sample_rate, rate);
             assert_eq!(parsed.data_offset, 0);
-            assert_eq!(parsed.data_remaining, None);
+            assert_eq!(parsed.data_len, None);
         }
     }
 

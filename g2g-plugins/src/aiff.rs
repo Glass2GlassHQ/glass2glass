@@ -37,7 +37,8 @@ use g2g_core::{
 
 use crate::audiocontainer::{
     container_caps, emit_pcm, mux_constraint, mux_input_alternatives, parse_constraint,
-    parse_output_alternatives, PcmContainer, PcmMux, MAX_CHANNELS, MAX_SAMPLE_RATE, STREAMING_SIZE,
+    parse_output_alternatives, PcmContainer, PcmMux, PcmPayload, MAX_CHANNELS, MAX_SAMPLE_RATE,
+    STREAMING_SIZE,
 };
 use crate::bereader::{be_u16, be_u32};
 use crate::pcmendian::PcmWire;
@@ -267,7 +268,7 @@ pub struct AiffParse {
     ssnd_prefix_pending: bool,
     ssnd_offset_remaining: usize,
     chunk_bytes_to_skip: usize,
-    data_remaining: Option<usize>,
+    payload: PcmPayload,
     in_data: bool,
     emitted: u64,
 }
@@ -275,6 +276,14 @@ pub struct AiffParse {
 impl AiffParse {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    fn restart(&mut self) {
+        *self = Self {
+            configured: self.configured,
+            emitted: self.emitted,
+            ..Self::default()
+        };
     }
 
     async fn drain(&mut self, out: &mut dyn OutputSink) -> Result<(), G2gError> {
@@ -310,8 +319,9 @@ impl AiffParse {
                 }
                 self.buf.drain(..CHUNK_HEADER_LEN);
                 self.ssnd_prefix_pending = true;
-                self.data_remaining =
-                    (size != STREAMING_SIZE as usize).then_some(size - SSND_PREFIX_LEN);
+                self.payload = PcmPayload::new(
+                    (size != STREAMING_SIZE as usize).then_some(size - SSND_PREFIX_LEN),
+                );
                 out.push(PipelinePacket::CapsChanged(Caps::Audio {
                     format: wire.format,
                     channels: wire.channels,
@@ -354,7 +364,7 @@ impl AiffParse {
             if offset > MAX_HEADER_CHUNK {
                 return Err(G2gError::CapsMismatch);
             }
-            if let Some(remaining) = self.data_remaining.as_mut() {
+            if let Some(remaining) = self.payload.remaining.as_mut() {
                 *remaining = remaining
                     .checked_sub(offset)
                     .ok_or(G2gError::CapsMismatch)?;
@@ -374,7 +384,7 @@ impl AiffParse {
         let wire = self.format.ok_or(G2gError::CapsMismatch)?;
         emit_pcm(
             &mut self.buf,
-            &mut self.data_remaining,
+            &mut self.payload,
             &wire,
             &mut self.emitted,
             out,
@@ -440,8 +450,11 @@ impl AsyncElement for AiffParse {
                     self.buf.extend_from_slice(slice);
                     self.drain(out).await?;
                 }
-                PipelinePacket::Eos => {
-                    self.drain(out).await?;
+                // a restarted source ends a stream with a gap, and the next one follows
+                PipelinePacket::Eos | PipelinePacket::Gap { .. } => self.drain(out).await?,
+                PipelinePacket::Flush => {
+                    self.restart();
+                    out.push(PipelinePacket::Flush).await?;
                 }
                 PipelinePacket::CapsChanged(_) => {}
                 other => {

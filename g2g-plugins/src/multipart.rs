@@ -303,6 +303,16 @@ impl MultipartDemux {
         self
     }
 
+    fn restart(&mut self) {
+        *self = Self {
+            configured: self.configured,
+            declared_boundary: core::mem::take(&mut self.declared_boundary),
+            last_caps: self.last_caps.take(),
+            emitted: self.emitted,
+            ..Self::default()
+        };
+    }
+
     /// Fix the boundary and the terminator derived from it.
     fn set_boundary(&mut self, boundary: &[u8]) {
         let mut terminator = Vec::with_capacity(1 + DELIMITER_PREFIX.len() + boundary.len());
@@ -569,6 +579,12 @@ impl AsyncElement for MultipartDemux {
                         );
                         return Err(G2gError::CapsMismatch);
                     }
+                }
+                // a restarted source ends a stream with a gap, and the next one follows
+                PipelinePacket::Gap { .. } => self.drain(out).await?,
+                PipelinePacket::Flush => {
+                    self.restart();
+                    out.push(PipelinePacket::Flush).await?;
                 }
                 // The byte stream carries no geometry; the parts' caps come from
                 // their own Content-Type instead.

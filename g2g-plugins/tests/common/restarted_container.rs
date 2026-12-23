@@ -3,6 +3,9 @@
 // SPDX-License-Identifier: MPL-2.0
 
 use std::collections::BTreeMap;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -11,8 +14,13 @@ use g2g_core::{
     AsyncElement, AudioFormat, ByteStreamEncoding, Caps, CapsConstraint, ConfigureOutcome,
     G2gError, OutputSink, PipelinePacket, Segment, StreamType, VideoCodec,
 };
+use g2g_plugins::aiff::AiffParse;
+use g2g_plugins::au::AuParse;
+use g2g_plugins::avidemux::AviDemux;
 use g2g_plugins::tsdemux::TsDemux;
 use g2g_plugins::uridecodebin::{mkv_uri_fanout, mp4_uri_fanout, ts_uri_fanout};
+use g2g_plugins::wavparse::WavParse;
+use g2g_plugins::y4m::Y4mDec;
 
 use crate::fallback_fanout_common::{
     byte_stream, compressed_audio, compressed_video, parsed, registry_without_sinks, StubContainer,
@@ -35,6 +43,9 @@ type Presented = BTreeMap<&'static str, Vec<Option<u64>>>;
 
 static PRESENTED: Mutex<Presented> = Mutex::new(BTreeMap::new());
 
+// how long the video sink takes over each frame, none unless a test sets it
+pub(crate) static VIDEO_FRAME_MS: AtomicU64 = AtomicU64::new(0);
+
 #[derive(Default)]
 struct RunningTimeSink {
     kind: &'static str,
@@ -42,7 +53,7 @@ struct RunningTimeSink {
 }
 
 impl AsyncElement for RunningTimeSink {
-    type ProcessFuture<'a> = core::future::Ready<Result<(), G2gError>>;
+    type ProcessFuture<'a> = Pin<Box<dyn Future<Output = Result<(), G2gError>> + 'a>>;
 
     fn intercept_caps(&self, upstream_caps: &Caps) -> Result<Caps, G2gError> {
         Ok(upstream_caps.clone())
@@ -62,6 +73,7 @@ impl AsyncElement for RunningTimeSink {
         packet: PipelinePacket,
         _out: &'a mut dyn OutputSink,
     ) -> Self::ProcessFuture<'a> {
+        let mut pace = Duration::ZERO;
         match packet {
             PipelinePacket::Segment(segment) => self.segment = segment,
             PipelinePacket::Flush => panic!("a restart flushes the {} sink", self.kind),
@@ -69,10 +81,18 @@ impl AsyncElement for RunningTimeSink {
                 let running_ns = self.segment.to_running_time(frame.timing.pts_ns);
                 let mut presented = PRESENTED.lock().unwrap();
                 presented.entry(self.kind).or_default().push(running_ns);
+                if self.kind == StreamType::Video.name() {
+                    pace = Duration::from_millis(VIDEO_FRAME_MS.load(Ordering::Relaxed));
+                }
             }
             _ => {}
         }
-        core::future::ready(Ok(()))
+        Box::pin(async move {
+            if !pace.is_zero() {
+                tokio::time::sleep(pace).await;
+            }
+            Ok(())
+        })
     }
 }
 
@@ -87,6 +107,21 @@ fn registry() -> Registry {
     registry.register_uri_fanout(ts_uri_fanout);
     registry.register(ElementFactory::of::<TsDemux>("tsdemux", |_| {
         Box::new(TsDemux::new())
+    }));
+    registry.register(ElementFactory::of::<AviDemux>("avidemux", |_| {
+        Box::new(AviDemux::new())
+    }));
+    registry.register(ElementFactory::of::<WavParse>("wavparse", |_| {
+        Box::new(WavParse::new())
+    }));
+    registry.register(ElementFactory::of::<AiffParse>("aiffparse", |_| {
+        Box::new(AiffParse::new())
+    }));
+    registry.register(ElementFactory::of::<AuParse>("auparse", |_| {
+        Box::new(AuParse::new())
+    }));
+    registry.register(ElementFactory::of::<Y4mDec>("y4mdec", |_| {
+        Box::new(Y4mDec::new())
     }));
     for sink in ["autovideosink", "autoaudiosink"] {
         registry.register_launch(LaunchFactory::new(sink, Vec::new(), || {
@@ -104,20 +139,28 @@ fn presented_frames() -> BTreeMap<&'static str, usize> {
         .collect()
 }
 
-// what `line` presents once it has presented `frames` of each kind
-async fn present(line: &str, frames: &BTreeMap<&'static str, usize>) -> Presented {
+async fn presented_at_least(frames: &BTreeMap<&'static str, usize>) {
+    let presents = |kind: &str| presented_frames().get(kind).copied().unwrap_or(0);
+    while frames.iter().any(|(kind, count)| presents(kind) < *count) {
+        tokio::time::sleep(POLL_INTERVAL).await;
+    }
+}
+
+async fn presented_nothing_more() {
+    let mut before = None;
+    while before.as_ref() != Some(&presented_frames()) {
+        before = Some(presented_frames());
+        tokio::time::sleep(LIFE_OVER).await;
+    }
+}
+
+// what `line` has presented once `done` resolves
+async fn present(line: &str, done: impl Future<Output = ()>) -> Presented {
     PRESENTED.lock().unwrap().clear();
     let graph = parsed(&registry(), line);
-    let presented_all = async {
-        let presents = |kind: &str| presented_frames().get(kind).copied().unwrap_or(0);
-        while frames.iter().any(|(kind, count)| presents(kind) < *count) {
-            tokio::time::sleep(POLL_INTERVAL).await;
-        }
-        tokio::time::sleep(LIFE_OVER).await;
-    };
     tokio::select! {
         stats = run_graph(graph, &ZeroClock, LINK_CAPACITY) => panic!("the run ended: {stats:?}"),
-        run = tokio::time::timeout(RUN_BOUND, presented_all) => {
+        run = tokio::time::timeout(RUN_BOUND, done) => {
             assert!(run.is_ok(), "{line}: {:?}", presented_frames());
         }
     }
@@ -131,12 +174,16 @@ pub(crate) async fn assert_plays_on(file: &str, kinds: &[&'static str], rest_of_
         format!("fallbacksrc uri=file://{FIXTURES}/{file} {NO_FALLBACK} {restart} {rest_of_line}")
     };
     let first_of_each = kinds.iter().map(|kind| (*kind, 1)).collect();
-    let once = present(&line(""), &first_of_each).await;
+    let once = present(&line(""), async {
+        presented_at_least(&first_of_each).await;
+        presented_nothing_more().await;
+    })
+    .await;
     let two_lives = once
         .iter()
         .map(|(kind, frames)| (*kind, 2 * frames.len()))
         .collect();
-    let twice = present(&line("restart-on-eos=true"), &two_lives).await;
+    let twice = present(&line("restart-on-eos=true"), presented_at_least(&two_lives)).await;
     let mut offsets = Vec::new();
     for (kind, once) in once {
         let frames = once.len();

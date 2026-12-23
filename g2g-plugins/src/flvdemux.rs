@@ -649,6 +649,8 @@ impl AsyncElement for FlvDemux {
                     let units = self.demux.take_units();
                     self.emit_units(units, out).await?;
                 }
+                // a restarted source ends a stream with a gap, and the next one follows
+                PipelinePacket::Gap { .. } => self.process(PipelinePacket::Eos, out).await?,
                 // The upstream byte-seek's flush: reset the parser, then re-sync
                 // from the re-read stream. Forward it downstream unless the seek
                 // was non-flushing.

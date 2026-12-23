@@ -797,11 +797,14 @@ impl AsyncElement for WavParse {
                     }
                     self.drain(out).await?;
                     // gst wavparse fails a file that ends before its `data` chunk
-                    if !self.in_data && !self.data_done {
+                    let restarted_empty = self.received == 0 && self.emitted > 0;
+                    if !self.in_data && !self.data_done && !restarted_empty {
                         return Err(G2gError::CapsMismatch);
                     }
                     self.seek.end_and_wait_for_seek(out).await?;
                 }
+                // a restarted source ends a stream with a gap, and the next one follows
+                PipelinePacket::Gap { .. } => self.drain(out).await?,
                 PipelinePacket::Flush => {
                     let seeking = self.seek.dropping_input();
                     let keeps_state = self.seek.keeps_state();
@@ -809,8 +812,7 @@ impl AsyncElement for WavParse {
                     self.buf.clear();
                     match (seeking, keeps_state, self.seek_landing.take()) {
                         (true, true, Some(file_offset)) => self.resume_at(file_offset),
-                        (true, _, _) => self.restart(),
-                        (false, _, _) => {}
+                        _ => self.restart(),
                     }
                     if forward {
                         out.push(PipelinePacket::Flush).await?;

@@ -214,6 +214,8 @@ impl AsyncElement for Iv8Demux {
                 PipelinePacket::Eos => {
                     self.finish(out).await?;
                 }
+                // a restarted source ends a stream with a gap, and the next one follows
+                PipelinePacket::Gap { .. } => self.process(PipelinePacket::Eos, out).await?,
                 PipelinePacket::Flush => {
                     self.buf.clear();
                     self.assembly.clear();

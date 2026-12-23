@@ -2123,7 +2123,9 @@ impl MultiOutputElement for Mp4DemuxN {
                     }
                     if !self.seek.dropping_input() {
                         self.advance(ByteInput::Ended, out).await?;
-                        if self.emits_at_eos() {
+                        // a restarted source can end before the next file's first byte
+                        let restarted_empty = self.buf.is_empty() && self.emitted > 0;
+                        if self.emits_at_eos() && !restarted_empty {
                             self.parse_and_emit_whole(out).await?;
                         }
                     }
@@ -2133,7 +2135,10 @@ impl MultiOutputElement for Mp4DemuxN {
                     self.poll_seek();
                 }
                 // a restarted source ends a stream with a gap, and the next one follows
-                PipelinePacket::Gap { .. } => self.process(PipelinePacket::Eos, out).await?,
+                PipelinePacket::Gap { .. } => {
+                    self.process(PipelinePacket::Eos, out).await?;
+                    self.buf.clear();
+                }
                 // A flush discards the buffer. An indexed seek's flush keeps the
                 // parse and reads on from where it landed, any other restarts the
                 // file, so the layout resets.

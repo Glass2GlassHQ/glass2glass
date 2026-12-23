@@ -1486,7 +1486,9 @@ where the last life stopped, and the inner `Eos` packets are swallowed.
 
 A byte source has no timestamps to shift. When one ends, `RestartSrc` sends a `Gap`,
 at which the demuxer puts out what it holds as it does at `Eos`. The next
-life starts with a `Flush`, which resets the parser. `RestartedTimeline`
+life starts with a `Flush`, which resets the parser. Every demuxer that `decodebin`
+plugs behind a byte source does both, and a life that ends before its first byte is
+not an error (`m3143_restarted_byte_streams`). `RestartedTimeline`
 (`g2g-core/src/runtime/restarted_timeline.rs`) stops that `Flush` behind the demuxer and
 shifts the next life's timestamps to follow on from the running time reached, by one
 amount for all ports of the source, so tracks stay in time and decoders keep the

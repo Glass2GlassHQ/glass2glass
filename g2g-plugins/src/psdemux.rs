@@ -935,6 +935,7 @@ impl PsDemuxer {
     fn after_flush(&mut self) -> Self {
         Self {
             stream_types: core::mem::take(&mut self.stream_types),
+            pack_seen: self.pack_seen,
             ..Self::default()
         }
     }
@@ -2007,6 +2008,8 @@ impl AsyncElement for PsDemux {
                         .pass(self.demux.take_units(), false);
                     self.emit_units(units, out).await?;
                 }
+                // a restarted source ends a stream with a gap, and the next one follows
+                PipelinePacket::Gap { .. } => self.process(PipelinePacket::Eos, out).await?,
                 PipelinePacket::Flush => {
                     self.demux = self.demux.after_flush();
                     self.held_until_first_stamp = HeldUntilFirstStamp::default();

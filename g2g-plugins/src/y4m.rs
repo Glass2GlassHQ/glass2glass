@@ -282,12 +282,22 @@ pub struct Y4mDec {
     header: Option<StreamHeader>,
     /// Bytes still wanted for the frame whose `FRAME` line was consumed.
     pending_frame: Option<usize>,
+    // frames sent since the stream header, which time the next one
+    stream_frames: u64,
     emitted: u64,
 }
 
 impl Y4mDec {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    fn restart(&mut self) {
+        *self = Self {
+            configured: self.configured,
+            emitted: self.emitted,
+            ..Self::default()
+        };
     }
 
     /// The formats a y4m file can carry, at a fixable placeholder geometry: the
@@ -358,7 +368,7 @@ impl Y4mDec {
             let planes: Vec<u8> = self.buf.drain(..wanted).collect();
             self.pending_frame = None;
             let period_ns = header.frame_period_ns();
-            let pts_ns = self.emitted.saturating_mul(period_ns);
+            let pts_ns = self.stream_frames.saturating_mul(period_ns);
             let frame = Frame::from_system_bytes(
                 planes,
                 FrameTiming {
@@ -372,6 +382,7 @@ impl Y4mDec {
                 self.emitted,
             );
             self.emitted += 1;
+            self.stream_frames += 1;
             out.push(PipelinePacket::DataFrame(frame)).await?;
         }
     }
@@ -447,7 +458,9 @@ impl AsyncElement for Y4mDec {
                 }
                 PipelinePacket::Eos => {
                     self.drain(out).await?;
-                    if self.header.is_none() || !self.buf.is_empty() {
+                    // a restarted source can end before the next file's first byte
+                    let nothing_read = self.header.is_none() && self.emitted == 0;
+                    if nothing_read || !self.buf.is_empty() {
                         g2g_error!(
                             self,
                             "the stream ended mid-frame: {} bytes short of a complete y4m stream",
@@ -456,6 +469,12 @@ impl AsyncElement for Y4mDec {
                         );
                         return Err(G2gError::CapsMismatch);
                     }
+                }
+                // a restarted source ends a stream with a gap, and the next one follows
+                PipelinePacket::Gap { .. } => self.drain(out).await?,
+                PipelinePacket::Flush => {
+                    self.restart();
+                    out.push(PipelinePacket::Flush).await?;
                 }
                 // The byte stream carries no geometry; the concrete caps come
                 // from the parsed stream header instead.

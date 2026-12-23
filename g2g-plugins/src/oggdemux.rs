@@ -1262,6 +1262,8 @@ impl AsyncElement for OggDemux {
                         self.guess.note_anchor(&self.seek, &self.demux, time_ns);
                     }
                 }
+                // a restarted source ends a stream with a gap, and the next one follows
+                PipelinePacket::Gap { .. } => self.process(PipelinePacket::Eos, out).await?,
                 // The upstream byte-seek's flush: re-sync from the repositioned
                 // stream. A mid-file landing keeps what is known about the
                 // bitstream (M862); a re-scan from the start resets outright.
