@@ -324,6 +324,9 @@ impl MultiInputElement for FrameMerge {
                     self.last_segment = Some(segment);
                     out.push(PipelinePacket::Segment(segment)).await?;
                 }
+                tags @ PipelinePacket::Tags { .. } if input == 0 => {
+                    out.push(tags).await?;
+                }
                 _ => {}
             }
             Ok(())

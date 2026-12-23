@@ -788,18 +788,7 @@ impl MultiOutputElement for TsParseN {
                         parser.push_ready(&mut sink).await?;
                         continue;
                     }
-                    PipelinePacket::CapsChanged(caps) => PipelinePacket::CapsChanged(caps.clone()),
-                    PipelinePacket::Segment(segment) => PipelinePacket::Segment(*segment),
-                    PipelinePacket::Flush => PipelinePacket::Flush,
-                    PipelinePacket::Eos => PipelinePacket::Eos,
-                    &PipelinePacket::Gap {
-                        pts_ns,
-                        duration_ns,
-                    } => PipelinePacket::Gap {
-                        pts_ns,
-                        duration_ns,
-                    },
-                    _ => continue,
+                    other => other.share(),
                 };
                 parser.process(packet, &mut sink).await?;
             }

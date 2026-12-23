@@ -58,6 +58,7 @@ use crate::mpegts::{
     STREAM_TYPE_MPEG2_AUDIO, STREAM_TYPE_MPEG2_VIDEO, STREAM_TYPE_MPEG4P2,
 };
 use crate::nalparse::NalCodec;
+use crate::outputselector::push_to_every_port;
 use crate::typefind::elementary_audio_caps;
 use crate::video_pts_synth::{
     backfill_leading_pts_90khz, backfill_leading_pts_of_codec_90khz, LeadingUnits, VideoPtsSynth,
@@ -2663,6 +2664,7 @@ impl MultiOutputElement for PsDemuxN {
                 // The input's (byte-stream) CapsChanged is consumed: each port
                 // defines its own caps, announced per port above.
                 PipelinePacket::CapsChanged(_) => {}
+                tags @ PipelinePacket::Tags { .. } => push_to_every_port(tags, out).await?,
                 // future PipelinePacket variants: no-op.
                 _ => {}
             }

@@ -47,6 +47,7 @@ use crate::audioconvert::{
     get_pcm_shape_property, pcm_formats, set_pcm_shape_property, DEFAULT_PCM_FORMAT,
     DEFAULT_PCM_RATE, PCM_SHAPE_PROPS,
 };
+use crate::outputselector::push_to_every_port;
 
 /// The channel a bare `deinterleave` emits in its single-output form.
 const DEFAULT_CHANNEL: u8 = 0;
@@ -270,8 +271,7 @@ impl MultiOutputElement for DeinterleaveN {
                 }
                 // The runner broadcasts the single Eos to every port.
                 PipelinePacket::Eos => {}
-                // future PipelinePacket variants: no-op.
-                _ => {}
+                other => push_to_every_port(other, out).await?,
             }
             Ok(())
         })

@@ -19,6 +19,7 @@ use g2g_core::{
 };
 
 use crate::st2038::{parse_st2038, write_st2038};
+use crate::st2038ancdemux::forward_to_every_port;
 use crate::st291::{
     word_with_parity, AncPacket, CAPTION_DID, CEA608_SDID, CEA708_CDP_SDID, HORIZONTAL_OFFSET_BITS,
     LINE_NUMBER_BITS,
@@ -497,17 +498,6 @@ impl St2038AncToCcDemux {
     pub fn new() -> Self {
         Self::default()
     }
-
-    async fn broadcast(
-        &self,
-        packet: impl Fn() -> PipelinePacket,
-        out: &mut dyn MultiOutputSink,
-    ) -> Result<(), G2gError> {
-        for port in 0..self.port_carriages.len() {
-            out.push_to(port, packet()).await?;
-        }
-        Ok(())
-    }
 }
 
 impl MultiOutputElement for St2038AncToCcDemux {
@@ -609,13 +599,7 @@ impl MultiOutputElement for St2038AncToCcDemux {
                     }
                     Ok(())
                 }
-                PipelinePacket::Segment(segment) => {
-                    self.broadcast(|| PipelinePacket::Segment(segment), out)
-                        .await
-                }
-                PipelinePacket::Flush => self.broadcast(|| PipelinePacket::Flush, out).await,
-                // the runner broadcasts the trailing Eos, and each port announces its own caps
-                _ => Ok(()),
+                other => forward_to_every_port(other, self.port_carriages.len(), out).await,
             }
         })
     }

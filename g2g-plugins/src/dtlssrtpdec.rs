@@ -35,6 +35,7 @@ use crate::dtlssrtp::{
     classify_datagram, connection_for_id, format_fingerprint, lock_connection, parse_fingerprint,
     DtlsSrtpDatagram, DtlsSrtpHandle, DtlsSrtpState, FINGERPRINT_LENGTH, PEER_FINGERPRINT_PROPERTY,
 };
+use crate::outputselector::push_to_every_port;
 use crate::rtcp::is_rtcp;
 use crate::srtp::{
     SrtpFlow, SrtpKeyProvider, SrtpKeyingMaterial, SrtpReceiverSet, SrtpStreamStats,
@@ -327,12 +328,6 @@ impl DtlsSrtpDec {
     ) -> Result<(), G2gError> {
         match packet {
             PipelinePacket::DataFrame(frame) => self.process_frame(frame, out).await,
-            PipelinePacket::Segment(segment) => {
-                for port in 0..self.ports {
-                    out.push_to(port, PipelinePacket::Segment(segment)).await?;
-                }
-                Ok(())
-            }
             PipelinePacket::Flush => {
                 self.announced = [false; PORT_COUNT];
                 for port in 0..self.ports {
@@ -341,7 +336,8 @@ impl DtlsSrtpDec {
                 Ok(())
             }
             // The runner's fan-out arm owns the port caps and the merged Eos.
-            _ => Ok(()),
+            PipelinePacket::CapsChanged(_) => Ok(()),
+            other => push_to_every_port(other, out).await,
         }
     }
 }

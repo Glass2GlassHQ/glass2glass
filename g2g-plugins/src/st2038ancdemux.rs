@@ -225,6 +225,22 @@ pub(crate) async fn push_to_ports(
     Ok(())
 }
 
+pub(crate) async fn forward_to_every_port(
+    packet: PipelinePacket,
+    port_count: usize,
+    out: &mut dyn MultiOutputSink,
+) -> Result<(), G2gError> {
+    match packet {
+        // the runner broadcasts the trailing Eos, and each port has its own frames and caps
+        PipelinePacket::DataFrame(_)
+        | PipelinePacket::CapsChanged(_)
+        | PipelinePacket::Overwrite { .. }
+        | PipelinePacket::Tick
+        | PipelinePacket::Eos => Ok(()),
+        other => push_to_ports(0..port_count, || other.share(), out).await,
+    }
+}
+
 #[derive(Debug)]
 struct DemuxPort {
     // None for the combined `src` pad
@@ -383,32 +399,13 @@ impl MultiOutputElement for St2038AncDemuxN {
                     }
                     self.push_gaps_for_late_streams(pts_ns, out).await
                 }
-                PipelinePacket::Segment(segment) => {
-                    push_to_ports(
-                        0..self.ports.len(),
-                        || PipelinePacket::Segment(segment),
-                        out,
-                    )
-                    .await
-                }
                 PipelinePacket::Flush => {
                     for port in &mut self.ports {
                         port.last_pts_ns = None;
                     }
                     push_to_ports(0..self.ports.len(), || PipelinePacket::Flush, out).await
                 }
-                PipelinePacket::Gap {
-                    pts_ns,
-                    duration_ns,
-                } => {
-                    let gap = || PipelinePacket::Gap {
-                        pts_ns,
-                        duration_ns,
-                    };
-                    push_to_ports(0..self.ports.len(), gap, out).await
-                }
-                // the runner broadcasts the trailing Eos, and each port announces its own caps
-                _ => Ok(()),
+                other => forward_to_every_port(other, self.ports.len(), out).await,
             }
         })
     }

@@ -6,12 +6,11 @@
 //!
 //! A demuxer surfaces a stream's descriptive metadata (title, artist, encoder,
 //! ...) as a [`TagList`], delivered to the application out of band on the bus
-//! ([`BusMessage::Tag`](crate::bus::BusMessage::Tag)). Common keys are typed;
+//! ([`BusMessage::Tag`](crate::bus::BusMessage::Tag)) and to the elements
+//! downstream in the stream
+//! ([`PipelinePacket::Tags`](crate::PipelinePacket::Tags)). Common keys are typed;
 //! anything else keeps its container-native name in [`Tag::Other`], so a tag a
 //! given container defines but this enum doesn't still round-trips.
-//!
-//! `no_std + alloc`: the type is in the baseline so any element can build one,
-//! even though today only the bus (a `runtime` feature) carries it.
 //!
 //! # Global and per-stream tags
 //!
@@ -341,6 +340,13 @@ impl Tag {
             }
         }
     }
+}
+
+// what a tag list in the stream describes: the whole file, or the one stream it travels in
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TagScope {
+    Global,
+    Stream,
 }
 
 /// An ordered, deduplication-free list of [`Tag`]s for one stream.

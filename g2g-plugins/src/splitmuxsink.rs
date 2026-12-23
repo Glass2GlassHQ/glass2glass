@@ -34,6 +34,7 @@ use g2g_core::runtime::DynMultiInputElement;
 
 use crate::annexb::LatestParameterSets;
 use crate::filesink::{io_err, path_io_err};
+use crate::streamtags::StreamTags;
 use g2g_core::log::short_type_name;
 
 type BoxedMuxer = Box<dyn DynMultiInputElement>;
@@ -137,6 +138,7 @@ pub struct SplitMuxSink {
     started: bool,
     files_written: u64,
     parameter_sets: LatestParameterSets,
+    tags: StreamTags,
 }
 
 // `dyn DynMultiInputElement` is not Debug, so implement it by hand (like StreamDemux).
@@ -170,6 +172,7 @@ impl SplitMuxSink {
             started: false,
             files_written: 0,
             parameter_sets: LatestParameterSets::default(),
+            tags: StreamTags::default(),
         }
     }
 
@@ -193,13 +196,17 @@ impl SplitMuxSink {
     }
 
     /// Open a fresh segment: a new file and a new muxer configured with the caps.
-    fn open_segment(&mut self) -> Result<(), G2gError> {
+    async fn open_segment(&mut self) -> Result<(), G2gError> {
         let caps = self.caps.clone().ok_or(G2gError::NotConfigured)?;
         let path = crate::multifilesink::expand(&self.location, self.index);
         let mut mux = self.muxer.make();
         DynMultiInputElement::configure_pipeline(mux.as_mut(), 0, &caps)?;
+        let mut segment = SegmentSink::create(&path)?;
+        for tags in self.tags.packets() {
+            DynMultiInputElement::process(mux.as_mut(), 0, tags, &mut segment).await?;
+        }
         self.mux = Some(mux);
-        self.seg = Some(SegmentSink::create(&path)?);
+        self.seg = Some(segment);
         self.index += 1;
         self.files_written += 1;
         Ok(())
@@ -284,7 +291,7 @@ impl AsyncElement for SplitMuxSink {
                         self.finalize_current().await?;
                     }
                     if opens_segment {
-                        self.open_segment()?;
+                        self.open_segment().await?;
                         self.segment_start_ns = pts;
                         self.started = true;
                         let missing_parameter_sets = (!carries_parameter_sets)
@@ -314,6 +321,7 @@ impl AsyncElement for SplitMuxSink {
                     self.accept_input(&c)?;
                     self.caps = Some(c);
                 }
+                PipelinePacket::Tags { tags, scope } => self.tags.note(&tags, scope),
                 _ => {}
             }
             Ok(())

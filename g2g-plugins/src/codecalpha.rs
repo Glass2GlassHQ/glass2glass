@@ -19,10 +19,8 @@ use g2g_core::{
     RawVideoFormat, VideoCodec,
 };
 
-use crate::st2038ancdemux::push_to_ports;
-use crate::st2038extractor::{
-    extractor_ports, forward_to_every_port, name_extractor_ports, ports_where, ExtractorPort,
-};
+use crate::st2038ancdemux::{forward_to_every_port, push_to_ports};
+use crate::st2038extractor::{extractor_ports, name_extractor_ports, ports_where, ExtractorPort};
 use crate::uncompressedvideo::raw_video_placeholder_caps;
 use crate::videofx::any_geometry;
 

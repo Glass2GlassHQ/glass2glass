@@ -13,6 +13,8 @@ use g2g_core::{
     MultiOutputElement, MultiOutputSink, PipelinePacket,
 };
 
+use crate::outputselector::push_to_every_port;
+
 /// The `streamdemux` element: one [`Caps::Batch`] frame in, each of its
 /// streams' frames out on the port of the mux input it came from, the inverse
 /// of [`BatchMux`](crate::batchmux::BatchMux). Modelled on gst-plugins-rs's
@@ -131,7 +133,7 @@ impl MultiOutputElement for BatchDemux {
                         out.push_to(port, PipelinePacket::Flush).await?;
                     }
                 }
-                _ => {}
+                other => push_to_every_port(other, out).await?,
             }
             Ok(())
         })

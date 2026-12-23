@@ -108,6 +108,7 @@ impl MultiOutputElement for PyTransformWithText {
             let text_src_copy = match &packet {
                 PipelinePacket::Segment(segment) => Some(PipelinePacket::Segment(*segment)),
                 PipelinePacket::Flush => Some(PipelinePacket::Flush),
+                tags @ PipelinePacket::Tags { .. } => Some(tags.share()),
                 _ => None,
             };
             let mut src = PortSink {

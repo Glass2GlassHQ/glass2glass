@@ -64,10 +64,8 @@ use g2g_core::{
     PropertySpec, Rate,
 };
 
-use crate::st2038ancdemux::push_to_ports;
-use crate::st2038extractor::{
-    extractor_ports, forward_to_every_port, name_extractor_ports, ports_where, ExtractorPort,
-};
+use crate::st2038ancdemux::{forward_to_every_port, push_to_ports};
+use crate::st2038extractor::{extractor_ports, name_extractor_ports, ports_where, ExtractorPort};
 use crate::xmlutil::days_from_civil;
 
 /// The ONVIF schema namespace every scene-description element lives in.

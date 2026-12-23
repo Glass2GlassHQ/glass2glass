@@ -59,9 +59,11 @@ use crate::memory::{DomainSet, MemoryDomain, MemoryDomainKind, SystemSlice};
 use crate::meta::FrameMetaSet;
 use crate::segment::{Seek, SeekFlags, SeekType, Segment};
 use crate::tensor::MAX_TENSOR_RANK;
+use tags::{get_tag_scope, get_tags, put_tag_scope, put_tags};
 
 #[cfg(feature = "runtime")]
 mod bus_message;
+mod tags;
 #[cfg(feature = "runtime")]
 pub use bus_message::{decode_bus_message, encode_bus_message};
 
@@ -106,6 +108,7 @@ const PKT_SEGMENT: u8 = 4;
 const PKT_OVERWRITE: u8 = 5;
 const PKT_SPLICE_INFO: u8 = 6;
 const PKT_GAP: u8 = 7;
+const PKT_TAGS: u8 = 8;
 
 const DOMAIN_SYSTEM: u8 = 0;
 
@@ -165,7 +168,6 @@ impl Writer {
         self.u32(b.len() as u32);
         self.buf.extend_from_slice(b);
     }
-    #[cfg_attr(not(any(feature = "metadata", feature = "runtime")), allow(dead_code))]
     fn str(&mut self, s: &str) {
         self.bytes(s.as_bytes());
     }
@@ -226,7 +228,6 @@ impl<'a> Reader<'a> {
         let len = self.u32()? as usize;
         Ok(self.take(len)?.to_vec())
     }
-    #[cfg_attr(not(any(feature = "metadata", feature = "runtime")), allow(dead_code))]
     fn str(&mut self) -> Result<String, WireError> {
         String::from_utf8(self.bytes()?).map_err(|_| WireError::BadTag)
     }
@@ -1794,6 +1795,11 @@ pub fn encode_packet(packet: &PipelinePacket) -> Result<Vec<u8>, WireError> {
             w.u64(*pts_ns);
             w.u64(*duration_ns);
         }
+        PipelinePacket::Tags { tags, scope } => {
+            w.u8(PKT_TAGS);
+            put_tag_scope(&mut w, *scope);
+            put_tags(&mut w, tags);
+        }
         PipelinePacket::Eos => w.u8(PKT_EOS),
         PipelinePacket::Flush => w.u8(PKT_FLUSH),
         PipelinePacket::Segment(seg) => {
@@ -1856,6 +1862,13 @@ pub fn decode_packet(bytes: &[u8]) -> Result<PipelinePacket, WireError> {
             pts_ns: r.u64()?,
             duration_ns: r.u64()?,
         },
+        PKT_TAGS => {
+            let scope = get_tag_scope(&mut r)?;
+            PipelinePacket::Tags {
+                tags: get_tags(&mut r)?,
+                scope,
+            }
+        }
         PKT_EOS => PipelinePacket::Eos,
         PKT_FLUSH => PipelinePacket::Flush,
         PKT_SEGMENT => PipelinePacket::Segment(get_segment(&mut r)?),
@@ -2403,6 +2416,23 @@ mod tests {
         match roundtrip(&PipelinePacket::Segment(seg)) {
             PipelinePacket::Segment(got) => assert_eq!(got, seg),
             other => panic!("expected Segment, got {other:?}"),
+        }
+        let tags: crate::tag::TagList = [crate::tag::Tag::Title("Song".into())]
+            .into_iter()
+            .collect();
+        for scope in [crate::tag::TagScope::Global, crate::tag::TagScope::Stream] {
+            let sent = PipelinePacket::Tags {
+                tags: tags.clone(),
+                scope,
+            };
+            let PipelinePacket::Tags {
+                tags: got_tags,
+                scope: got_scope,
+            } = roundtrip(&sent)
+            else {
+                panic!("expected Tags");
+            };
+            assert_eq!((got_tags, got_scope), (tags.clone(), scope));
         }
         match roundtrip(&PipelinePacket::Gap {
             pts_ns: 40_000_000,

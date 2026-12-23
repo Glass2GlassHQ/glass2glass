@@ -17,7 +17,7 @@ use g2g_core::{
 };
 
 use crate::st2038::write_st2038;
-use crate::st2038ancdemux::push_to_ports;
+use crate::st2038ancdemux::{forward_to_every_port, push_to_ports};
 use crate::st291::{sort_by_position, AncillaryMeta};
 
 const VIDEO_PAD: &str = "src";
@@ -164,31 +164,6 @@ pub(crate) fn ports_where(
     (0..ports.len())
         .filter(|&index| kind(&ports[index]))
         .collect()
-}
-
-pub(crate) async fn forward_to_every_port(
-    packet: PipelinePacket,
-    port_count: usize,
-    out: &mut dyn MultiOutputSink,
-) -> Result<(), G2gError> {
-    match packet {
-        PipelinePacket::Segment(segment) => {
-            push_to_ports(0..port_count, || PipelinePacket::Segment(segment), out).await
-        }
-        PipelinePacket::Flush => push_to_ports(0..port_count, || PipelinePacket::Flush, out).await,
-        PipelinePacket::Gap {
-            pts_ns,
-            duration_ns,
-        } => {
-            let gap = || PipelinePacket::Gap {
-                pts_ns,
-                duration_ns,
-            };
-            push_to_ports(0..port_count, gap, out).await
-        }
-        // the runner broadcasts the trailing Eos
-        _ => Ok(()),
-    }
 }
 
 #[derive(Debug)]

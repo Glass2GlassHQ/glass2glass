@@ -24,6 +24,7 @@ use crate::annexb::{
     h265_nal_type, nal_units_contain_keyframe, split_annexb, BitReader, ANNEX_B_START_CODE,
 };
 use crate::h265parse::{read_h265_slice_segment_start, H265SliceParameterSets, H265TileGrid};
+use crate::outputselector::push_to_every_port;
 use crate::typefind::container_video_caps;
 
 const BASE_PORT: usize = 0;
@@ -323,7 +324,7 @@ impl MultiOutputElement for H265TileSplit {
                     }
                 }
                 // the runner sends the end of stream to every port after this returns
-                _ => {}
+                other => push_to_every_port(other, out).await?,
             }
             Ok(())
         })

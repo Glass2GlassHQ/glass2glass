@@ -58,6 +58,7 @@ use crate::demuxseek::{DemuxSeek, SharedSegment, TailRead};
 use crate::flacparse::{native_header_from_streaminfo, parse_streaminfo};
 use crate::flv::{tail_duration_ns, FlvCodec, FlvDemuxer, FlvTrack, FlvUnit, LEGACY_AUDIO_TRACK};
 use crate::opusparse::{parse_opus_head, OPUS_RATE_HZ};
+use crate::outputselector::push_to_every_port;
 
 /// Which elementary stream an [`FlvDemux`] instance forwards. An FLV stream
 /// interleaves one video and one audio track; this element has one output pad, so
@@ -995,6 +996,7 @@ impl MultiOutputElement for FlvDemuxN {
                         .await?;
                     self.seek.poll_request();
                 }
+                tags @ PipelinePacket::Tags { .. } => push_to_every_port(tags, out).await?,
                 _ => {}
             }
             Ok(())

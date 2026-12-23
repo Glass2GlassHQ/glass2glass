@@ -1116,7 +1116,7 @@ across.
 
 `FrameMetaSet` holds each `FrameMeta` as an `Arc<dyn FrameMeta>` and is `Clone`,
 so a tee clone shares the analytics graph by refcount rather than dropping it: the
-graph runner's `try_clone_packet` carries `frame.meta.clone()`, landing the same
+graph runner's `PipelinePacket::share` carries `frame.meta.clone()`, landing the same
 `AnalyticsMeta` on both branches of a `decode -> tee -> {detect, video}` diamond.
 Mutation is copy-on-write via `FrameMeta::clone_box`, the GstMeta `copy_func`
 analog: `FrameMetaSet::get_mut` deep-copies a shared entry before the mutable

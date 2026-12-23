@@ -272,7 +272,7 @@ impl St2038AncMux {
                 self.drain(now_ns, out).await
             }
             PipelinePacket::Tick => self.drain(now_ns, out).await,
-            PipelinePacket::CapsChanged(_) => Ok(()),
+            PipelinePacket::CapsChanged(_) | PipelinePacket::Tags { .. } => Ok(()),
             PipelinePacket::Segment(_) | PipelinePacket::Flush if input != 0 => Ok(()),
             PipelinePacket::Flush => {
                 for input in &mut self.inputs {

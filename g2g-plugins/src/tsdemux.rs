@@ -56,6 +56,7 @@ use crate::mpegts::{
     TAG_KEY_SCHEDULE_EVENT_TEXT, TAG_KEY_SERVICE_PROVIDER,
 };
 use crate::oneport::OnePortElement;
+use crate::outputselector::push_to_every_port;
 #[cfg(feature = "sample-aes")]
 use crate::sampleaes::{SampleAesCodec, SampleAesKeys};
 use crate::silenttext::SilentTextPorts;
@@ -2075,6 +2076,7 @@ impl MultiOutputElement for TsDemuxN {
                         source_pts_ns: Some(frame.timing.pts_ns),
                     });
                 }
+                tags @ PipelinePacket::Tags { .. } => push_to_every_port(tags, out).await?,
                 // future PipelinePacket variants: no-op.
                 _ => {}
             }

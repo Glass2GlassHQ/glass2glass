@@ -40,6 +40,8 @@ use g2g_core::{
     MultiOutputSink, PipelinePacket,
 };
 
+use crate::outputselector::push_to_every_port;
+
 /// Classifier mapping a frame to the output port it belongs on.
 type Classifier = Box<dyn Fn(&Frame) -> usize + Send>;
 
@@ -155,8 +157,7 @@ impl MultiOutputElement for StreamDemux {
                 // The runner broadcasts the single merged Eos to every port after
                 // this returns; the element must not forward it.
                 PipelinePacket::Eos => {}
-                // future PipelinePacket variants: no-op.
-                _ => {}
+                other => push_to_every_port(other, out).await?,
             }
             Ok(())
         })

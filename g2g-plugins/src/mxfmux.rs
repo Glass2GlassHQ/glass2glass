@@ -939,7 +939,9 @@ impl MultiInputElement for MxfMux {
                     self.end_input(input)?;
                 }
                 PipelinePacket::Tick => {}
-                PipelinePacket::CapsChanged(_) | PipelinePacket::Segment(_) => return Ok(()),
+                PipelinePacket::CapsChanged(_)
+                | PipelinePacket::Segment(_)
+                | PipelinePacket::Tags { .. } => return Ok(()),
                 other => {
                     out.push(other).await?;
                     return Ok(());

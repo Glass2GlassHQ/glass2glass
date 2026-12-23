@@ -55,6 +55,7 @@ use g2g_core::{
 
 use crate::avidemux::pcm_alternatives;
 use crate::codectag::{tagged_stream_name, TaggedStream};
+use crate::outputselector::push_to_every_port;
 
 use crate::aacparse::{adts_from_asc, is_raw_aac_config};
 use crate::demuxseek::{DemuxSeek, SharedSegment};
@@ -2166,6 +2167,7 @@ impl MultiOutputElement for MkvDemuxN {
                         .await?;
                     self.prefetch.poll(&mut self.seek, &self.demux);
                 }
+                tags @ PipelinePacket::Tags { .. } => push_to_every_port(tags, out).await?,
                 // future PipelinePacket variants: no-op.
                 _ => {}
             }

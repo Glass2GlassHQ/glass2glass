@@ -61,6 +61,7 @@ use crate::h265tilesplit::DroppedTiles;
 use crate::mp4box::{boxes_at, find_box, parse_ilst_tags};
 use crate::mp4demux::{StreamSelect, MP4DEMUX_PROPS};
 use crate::mp4tileset::{absent_samples, TileSets};
+use crate::outputselector::push_to_every_port;
 use crate::pcmclip::within_presentation;
 use crate::silenttext::SilentTextPorts;
 use crate::typefind::framerate_within_placeholder;
@@ -252,7 +253,12 @@ pub fn forwardable_streams(data: &[u8]) -> Vec<Mp4StreamInfo> {
                         | TrackKind::ClosedCaption { .. }
                         | TrackKind::OnvifMetadata => Vec::new(),
                     };
-                    Mp4StreamInfo { track_id: t.track_id, caps, video, config }
+                    Mp4StreamInfo {
+                        track_id: t.track_id,
+                        caps,
+                        video,
+                        config,
+                    }
                 })
                 .collect()
         })
@@ -2190,6 +2196,7 @@ impl MultiOutputElement for Mp4DemuxN {
                     out.push_to(self.splice_port(), PipelinePacket::SpliceInfo(frame))
                         .await?;
                 }
+                tags @ PipelinePacket::Tags { .. } => push_to_every_port(tags, out).await?,
                 // future PipelinePacket variants: no-op.
                 _ => {}
             }

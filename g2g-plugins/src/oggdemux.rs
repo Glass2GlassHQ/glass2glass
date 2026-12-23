@@ -79,6 +79,7 @@ use crate::ogg::{
     OggLogicalStream,
 };
 use crate::opusparse::packet_samples as opus_packet_samples;
+use crate::outputselector::push_to_every_port;
 use crate::typefind::framerate_within_placeholder;
 use crate::vorbiscomment::parse_vorbis_comment;
 
@@ -1815,6 +1816,7 @@ impl MultiOutputElement for OggDemuxN {
                     }
                 }
                 PipelinePacket::CapsChanged(_) => return Ok(()),
+                tags @ PipelinePacket::Tags { .. } => return push_to_every_port(tags, out).await,
                 _ => return Ok(()),
             }
             if self.bus.is_some() {

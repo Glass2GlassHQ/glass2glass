@@ -1296,7 +1296,8 @@ impl AsyncElement for Gate {
             | PipelinePacket::Segment(_)
             | PipelinePacket::Overwrite { .. }
             | PipelinePacket::SpliceInfo(_)
-            | PipelinePacket::Gap { .. } => true,
+            | PipelinePacket::Gap { .. }
+            | PipelinePacket::Tags { .. } => true,
             // Runner forwards Eos after process() returns. A fan-in arm's
             // deadline tick never reaches a 1->1 element.
             PipelinePacket::Eos | PipelinePacket::Tick => false,
@@ -1381,16 +1382,6 @@ pub struct RouterFuture<'a> {
     sending: bool,
 }
 
-// Only control packets go to every port.
-fn copy_control(packet: &PipelinePacket) -> PipelinePacket {
-    match packet {
-        PipelinePacket::CapsChanged(caps) => PipelinePacket::CapsChanged(caps.clone()),
-        PipelinePacket::Flush => PipelinePacket::Flush,
-        PipelinePacket::Segment(segment) => PipelinePacket::Segment(*segment),
-        other => unreachable!("only control packets are broadcast, got {other:?}"),
-    }
-}
-
 impl core::future::Future for RouterFuture<'_> {
     type Output = Result<(), G2gError>;
 
@@ -1404,7 +1395,7 @@ impl core::future::Future for RouterFuture<'_> {
             if !this.sending {
                 this.in_flight = match this.ports.len() {
                     1 => this.packet.take(),
-                    _ => this.packet.as_ref().map(copy_control),
+                    _ => this.packet.as_ref().map(PipelinePacket::share),
                 };
                 this.out.begin_push_to(port);
                 this.sending = true;
@@ -1456,7 +1447,8 @@ impl MultiOutputElement for Router {
             | PipelinePacket::Segment(_)
             | PipelinePacket::Overwrite { .. }
             | PipelinePacket::SpliceInfo(_)
-            | PipelinePacket::Gap { .. } => 0..self.ports,
+            | PipelinePacket::Gap { .. }
+            | PipelinePacket::Tags { .. } => 0..self.ports,
             // Runner broadcasts Eos to all ports after process() returns. A
             // fan-in arm's deadline tick never reaches a 1->N element.
             PipelinePacket::Eos | PipelinePacket::Tick => 0..0,
@@ -1599,7 +1591,8 @@ mod tests {
                 | PipelinePacket::Tick
                 | PipelinePacket::Overwrite { .. }
                 | PipelinePacket::SpliceInfo(_)
-                | PipelinePacket::Gap { .. } => {}
+                | PipelinePacket::Gap { .. }
+                | PipelinePacket::Tags { .. } => {}
             }
             core::task::Poll::Ready(Ok(PushOutcome::Accepted))
         }
@@ -1631,7 +1624,8 @@ mod tests {
                 | PipelinePacket::Tick
                 | PipelinePacket::Overwrite { .. }
                 | PipelinePacket::SpliceInfo(_)
-                | PipelinePacket::Gap { .. } => {}
+                | PipelinePacket::Gap { .. }
+                | PipelinePacket::Tags { .. } => {}
             }
             core::task::Poll::Ready(Ok(PushOutcome::Accepted))
         }

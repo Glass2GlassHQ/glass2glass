@@ -318,6 +318,9 @@ impl MultiInputElement for VideoCompare {
                 PipelinePacket::Segment(segment) if input == REFERENCE => {
                     out.push(PipelinePacket::Segment(segment)).await?;
                 }
+                tags @ PipelinePacket::Tags { .. } if input == REFERENCE => {
+                    out.push(tags).await?;
+                }
                 // the runner merges the per-input end-of-stream
                 _ => {}
             }

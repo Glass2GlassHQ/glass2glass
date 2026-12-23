@@ -290,6 +290,7 @@ pub use supervise::{
 #[cfg(feature = "alloc")]
 pub use tag::{
     resolve_tags, split_tags, SphericalMapping, SphericalProjection, StereoMode, Tag, TagList,
+    TagScope,
 };
 pub use tensor::{TensorView, MAX_TENSOR_RANK};
 pub use time::{

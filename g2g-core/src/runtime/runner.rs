@@ -82,8 +82,8 @@ use crate::graph::Graph;
 use crate::runtime::channel::{bounded, Sender};
 #[cfg(feature = "std")]
 use crate::runtime::graph_runner::{
-    broadcast, run_graph_inner, run_source, sink_arm_on, traced_source_probe, try_clone_packet,
-    GraphNodeRef, SinkArmIo, SourceArmIo, SourceFrameSpans,
+    broadcast, run_graph_inner, run_source, sink_arm_on, traced_source_probe, GraphNodeRef,
+    SinkArmIo, SourceArmIo, SourceFrameSpans,
 };
 #[cfg(feature = "std")]
 use crate::runtime::join::dynamic_join;
@@ -1347,12 +1347,13 @@ async fn route_packet(
             Ok(false)
         }
         Some(
-            overwrite @ (PipelinePacket::Overwrite { .. }
+            packet @ (PipelinePacket::Overwrite { .. }
             | PipelinePacket::SpliceInfo(_)
-            | PipelinePacket::Gap { .. }),
+            | PipelinePacket::Gap { .. }
+            | PipelinePacket::Tags { .. }),
         ) => {
             for p in ports.iter_mut() {
-                p.push(try_clone_packet(&overwrite)?).await?;
+                p.push(packet.share()).await?;
             }
             Ok(false)
         }

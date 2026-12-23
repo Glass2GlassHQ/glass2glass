@@ -310,6 +310,9 @@ impl MultiInputElement for Smpte {
                 PipelinePacket::Segment(segment) if input == OUTGOING => {
                     out.push(PipelinePacket::Segment(segment)).await?;
                 }
+                tags @ PipelinePacket::Tags { .. } if input == OUTGOING => {
+                    out.push(tags).await?;
+                }
                 _ => {}
             }
             Ok(())

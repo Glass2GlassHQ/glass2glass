@@ -50,6 +50,8 @@ use g2g_core::{
     OutputSink, PadTemplate, PadTemplates, PipelinePacket, PropError, PropKind, PropValue,
     PropertySpec, Rate, RawVideoFormat,
 };
+
+use crate::outputselector::push_to_every_port;
 use rhai::{Blob, Dynamic, Engine, EvalAltResult, Scope, AST};
 
 use crate::declarative::{build_spec, EdgeSpec, GraphSpec, NodeSpec, ScalarVal, SpecError};
@@ -1056,9 +1058,7 @@ impl MultiOutputElement for ScriptRouter {
                 }
                 // The runner broadcasts EOS to every port after process() returns.
                 PipelinePacket::Eos => {}
-                // Future packet kinds (PipelinePacket is non_exhaustive): ignore
-                // rather than guess a routing for a variant we do not understand.
-                _ => {}
+                other => push_to_every_port(other, out).await?,
             }
             Ok(())
         })

@@ -72,6 +72,9 @@ impl fmt::Display for PacketFields<'_> {
                 pts_ns,
                 duration_ns,
             } => write!(f, "event gap: pts {pts_ns} ns, duration {duration_ns} ns"),
+            PipelinePacket::Tags { tags, scope } => {
+                write!(f, "event tag: scope {scope:?}, {} tags", tags.len())
+            }
             PipelinePacket::Eos => f.write_str("event eos"),
             PipelinePacket::Flush => f.write_str("event flush"),
             PipelinePacket::Tick => f.write_str("event tick"),

@@ -314,15 +314,14 @@ impl<C: CapsLayout> AsyncElement for PluginElement<C> {
         packet: PipelinePacket,
         out: &'a mut dyn OutputSink,
     ) -> Self::ProcessFuture<'a> {
-        // Segment and Tick never reach a v2 plugin: the segment is forwarded
-        // unchanged (a v2 element does not remap time) and a tick is only ever
-        // delivered to a fan-in element, which v2 has no way to be.
+        // the v2 ABI has a tag for these four packets, the rest go around the plugin, and a tick reaches fan-in elements alone
         match packet {
-            PipelinePacket::Segment(_) => {
-                return Box::pin(async move { out.push(packet).await.map(|_| ()) })
-            }
+            PipelinePacket::CapsChanged(_)
+            | PipelinePacket::DataFrame(_)
+            | PipelinePacket::Eos
+            | PipelinePacket::Flush => {}
             PipelinePacket::Tick => return Box::pin(async move { Ok(()) }),
-            _ => {}
+            other => return Box::pin(async move { out.push(other).await.map(|_| ()) }),
         }
 
         let instance = self.instance;

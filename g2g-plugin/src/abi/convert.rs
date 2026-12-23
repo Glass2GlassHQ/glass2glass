@@ -58,8 +58,8 @@ unsafe extern "C" fn drop_lent_slice(user: *mut c_void) {
 /// Convert a host packet into its ABI form, transferring payload ownership to
 /// whoever receives the result.
 ///
-/// Only the four packet kinds v2 carries convert. `Segment` and `Tick` are the
-/// host wrapper's business and never reach a plugin.
+/// Only the four packet kinds v2 carries convert. The host wrapper forwards the
+/// others itself, so none of them reaches a plugin.
 pub fn packet_into_ffi<C: CapsLayout>(packet: PipelinePacket) -> Result<FfiPacket<C>, G2gError> {
     match packet {
         PipelinePacket::CapsChanged(caps) => {

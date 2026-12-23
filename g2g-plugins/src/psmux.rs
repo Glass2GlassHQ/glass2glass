@@ -529,7 +529,9 @@ impl MultiInputElement for PsMux {
                     self.aggregator.mark_ended(input);
                 }
                 PipelinePacket::Tick => {}
-                PipelinePacket::CapsChanged(_) | PipelinePacket::Segment(_) => return Ok(()),
+                PipelinePacket::CapsChanged(_)
+                | PipelinePacket::Segment(_)
+                | PipelinePacket::Tags { .. } => return Ok(()),
                 other => {
                     out.push(other).await?;
                     return Ok(());

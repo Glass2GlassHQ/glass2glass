@@ -358,7 +358,7 @@ impl MultiInputElement for Cea608Mux {
                 // the runner sends the merged Eos once every input has ended
                 PipelinePacket::Eos => self.inputs[input].ended = true,
                 PipelinePacket::Tick => {}
-                PipelinePacket::CapsChanged(_) => return Ok(()),
+                PipelinePacket::CapsChanged(_) | PipelinePacket::Tags { .. } => return Ok(()),
                 PipelinePacket::Segment(_) | PipelinePacket::Flush if input != 0 => return Ok(()),
                 PipelinePacket::Flush => {
                     for input in &mut self.inputs {

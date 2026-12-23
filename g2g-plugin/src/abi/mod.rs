@@ -567,9 +567,9 @@ impl FfiFrame {
 ///
 /// Only four of the host's [`PipelinePacket`](g2g_core::PipelinePacket)
 /// variants cross: caps changes, data frames, end of stream, and flush. The
-/// host-side wrapper forwards `Segment` downstream itself and never delivers a
-/// `Tick` (a v2 element declares no tick interval), so a plugin has no case for
-/// either.
+/// host-side wrapper forwards every other variant downstream itself and never
+/// delivers a `Tick` (a v2 element declares no tick interval), so a plugin has no
+/// case for them.
 ///
 /// A plain struct rather than a union: the two payloads together are small, and
 /// a struct is one less thing a hand-written C plugin can get wrong.

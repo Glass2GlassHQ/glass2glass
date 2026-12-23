@@ -6,6 +6,8 @@ use crate::caps::Caps;
 use crate::memory::MemoryDomain;
 use crate::meta::FrameMetaSet;
 use crate::segment::Segment;
+#[cfg(feature = "alloc")]
+use crate::tag::{TagList, TagScope};
 
 #[derive(Debug)]
 #[non_exhaustive]
@@ -49,6 +51,43 @@ pub enum PipelinePacket {
         pts_ns: u64,
         duration_ns: u64,
     },
+    // the stream's metadata (gst's TAG event), which stands until a later list sets the same key again and survives a `Flush` and a new `Segment`
+    #[cfg(feature = "alloc")]
+    Tags {
+        tags: TagList,
+        scope: TagScope,
+    },
+}
+
+#[cfg(feature = "alloc")]
+impl PipelinePacket {
+    // a copy for one more output, a frame's buffer and metadata shared as `Frame::share` does
+    pub fn share(&self) -> PipelinePacket {
+        match self {
+            PipelinePacket::CapsChanged(caps) => PipelinePacket::CapsChanged(caps.clone()),
+            PipelinePacket::DataFrame(frame) => PipelinePacket::DataFrame(frame.share()),
+            PipelinePacket::Eos => PipelinePacket::Eos,
+            PipelinePacket::Flush => PipelinePacket::Flush,
+            PipelinePacket::Segment(segment) => PipelinePacket::Segment(*segment),
+            PipelinePacket::Tick => PipelinePacket::Tick,
+            PipelinePacket::Overwrite { offset, frame } => PipelinePacket::Overwrite {
+                offset: *offset,
+                frame: frame.share(),
+            },
+            PipelinePacket::SpliceInfo(frame) => PipelinePacket::SpliceInfo(frame.share()),
+            PipelinePacket::Gap {
+                pts_ns,
+                duration_ns,
+            } => PipelinePacket::Gap {
+                pts_ns: *pts_ns,
+                duration_ns: *duration_ns,
+            },
+            PipelinePacket::Tags { tags, scope } => PipelinePacket::Tags {
+                tags: tags.clone(),
+                scope: *scope,
+            },
+        }
+    }
 }
 
 #[derive(Debug)]

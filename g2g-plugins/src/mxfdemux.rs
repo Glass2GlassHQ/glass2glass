@@ -34,6 +34,7 @@ use crate::mxf::{
     DV_CODEC, DV_FOURCC, MAX_D10_SOUND_BYTES, QUANTIZATION_FORMATS,
 };
 use crate::oneport::OnePortElement;
+use crate::outputselector::push_to_every_port;
 use crate::typefind::container_video_caps;
 use crate::uncompressedvideo::{
     raw_video_caps, raw_video_placeholder_caps, raw_video_stream_from_str, raw_video_stream_str,
@@ -1564,6 +1565,7 @@ impl MultiOutputElement for MxfDemuxN {
                         out.push_to(port, PipelinePacket::Segment(segment)).await?;
                     }
                 }
+                tags @ PipelinePacket::Tags { .. } => push_to_every_port(tags, out).await?,
                 _ => {}
             }
             Ok(())

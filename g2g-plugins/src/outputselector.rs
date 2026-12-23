@@ -44,23 +44,18 @@ pub(crate) async fn push_to_every_port(
     packet: PipelinePacket,
     out: &mut dyn MultiOutputSink,
 ) -> Result<(), G2gError> {
+    // the runner sends the end of stream to every output after `process` returns
+    if matches!(
+        packet,
+        PipelinePacket::DataFrame(_)
+            | PipelinePacket::Overwrite { .. }
+            | PipelinePacket::Tick
+            | PipelinePacket::Eos
+    ) {
+        return Ok(());
+    }
     for port in 0..out.port_count() {
-        let copy = match &packet {
-            PipelinePacket::CapsChanged(caps) => PipelinePacket::CapsChanged(caps.clone()),
-            PipelinePacket::Segment(segment) => PipelinePacket::Segment(*segment),
-            PipelinePacket::Flush => PipelinePacket::Flush,
-            PipelinePacket::SpliceInfo(section) => PipelinePacket::SpliceInfo(section.share()),
-            &PipelinePacket::Gap {
-                pts_ns,
-                duration_ns,
-            } => PipelinePacket::Gap {
-                pts_ns,
-                duration_ns,
-            },
-            // the runner sends the end of stream to every output after `process` returns
-            _ => return Ok(()),
-        };
-        out.push_to(port, copy).await?;
+        out.push_to(port, packet.share()).await?;
     }
     Ok(())
 }

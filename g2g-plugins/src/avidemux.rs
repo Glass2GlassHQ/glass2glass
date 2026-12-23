@@ -50,6 +50,7 @@ use crate::codectag::{
     audio_from_stream_name, audio_stream_name, video_from_stream_name, video_stream_name,
 };
 use crate::demuxseek::{Admitted, DemuxSeek};
+use crate::outputselector::push_to_every_port;
 use crate::typefind::{container_video_caps, PLACEHOLDER_FRAMERATE};
 use crate::uncompressedvideo::{
     copy_raw_video_frame, raw_video_caps, raw_video_formats, raw_video_placeholder_caps,
@@ -1305,6 +1306,7 @@ impl MultiOutputElement for AviDemuxN {
                 // The input's byte-stream caps are consumed: each port declares
                 // its own, announced with the head.
                 PipelinePacket::CapsChanged(_) => {}
+                tags @ PipelinePacket::Tags { .. } => push_to_every_port(tags, out).await?,
                 _ => {}
             }
             Ok(())

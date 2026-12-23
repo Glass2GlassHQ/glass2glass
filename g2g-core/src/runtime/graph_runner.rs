@@ -6146,7 +6146,7 @@ async fn broadcast_tolerating(
         return Ok(closed);
     };
     for (index, sender) in others.iter_mut().enumerate() {
-        if !push_to_branch(sender, try_clone_packet(&packet)?, &tolerate_closed).await? {
+        if !push_to_branch(sender, packet.share(), &tolerate_closed).await? {
             closed.push(index);
         }
     }
@@ -7615,43 +7615,6 @@ pub(crate) async fn muxer_arm_owned_tick<E: MultiInputElement>(
     }
 }
 
-/// Clone a packet for a tee branch. Control packets clone trivially;
-/// a data frame's memory is shared via [`MemoryDomain::share`]: a zero-copy
-/// refcount bump for the GPU domains, the shared-CPU `SystemView`, and (once
-/// `broadcast` has called `make_shareable`) owned-CPU `System` bytes too. So a
-/// GPU-decoded or CPU frame fans out to several consumers (eg inference +
-/// display) with no copy, where `System` previously deep-copied per branch and a
-/// GPU frame failed loud.
-pub(crate) fn try_clone_packet(packet: &PipelinePacket) -> Result<PipelinePacket, G2gError> {
-    Ok(match packet {
-        PipelinePacket::CapsChanged(caps) => PipelinePacket::CapsChanged(caps.clone()),
-        PipelinePacket::Eos => PipelinePacket::Eos,
-        PipelinePacket::Flush => PipelinePacket::Flush,
-        PipelinePacket::Segment(seg) => PipelinePacket::Segment(*seg),
-        // Tee clone: shares the buffer where the domain allows (GPU handles /
-        // pre-shared System bytes refcount, owned CPU bytes deep-copy) and shares
-        // per-frame metadata by Arc refcount with copy-on-write on mutation, so a
-        // detector branch and a video branch carry the same AnalyticsMeta without
-        // aliasing. The frame-level fan-out primitive.
-        PipelinePacket::DataFrame(frame) => PipelinePacket::DataFrame(frame.share()),
-        PipelinePacket::Overwrite { offset, frame } => PipelinePacket::Overwrite {
-            offset: *offset,
-            frame: frame.share(),
-        },
-        PipelinePacket::SpliceInfo(frame) => PipelinePacket::SpliceInfo(frame.share()),
-        PipelinePacket::Gap {
-            pts_ns,
-            duration_ns,
-        } => PipelinePacket::Gap {
-            pts_ns: *pts_ns,
-            duration_ns: *duration_ns,
-        },
-        // Runner-internal (a fan-in arm's deadline), so it is never on a link to
-        // begin with; trivially cloneable all the same.
-        PipelinePacket::Tick => PipelinePacket::Tick,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7683,7 +7646,7 @@ mod tests {
     #[test]
     fn clones_system_frame_bytes_and_timing() {
         let original = system_frame(&[1, 2, 3, 4], 9);
-        let cloned = try_clone_packet(&original).expect("system frame clones");
+        let cloned = original.share();
         let (PipelinePacket::DataFrame(a), PipelinePacket::DataFrame(b)) = (&original, &cloned)
         else {
             panic!("expected data frames");
@@ -7702,13 +7665,10 @@ mod tests {
 
     #[test]
     fn clones_control_packets() {
+        assert!(matches!(PipelinePacket::Eos.share(), PipelinePacket::Eos));
         assert!(matches!(
-            try_clone_packet(&PipelinePacket::Eos),
-            Ok(PipelinePacket::Eos)
-        ));
-        assert!(matches!(
-            try_clone_packet(&PipelinePacket::Flush),
-            Ok(PipelinePacket::Flush)
+            PipelinePacket::Flush.share(),
+            PipelinePacket::Flush
         ));
     }
 
@@ -7734,7 +7694,7 @@ mod tests {
         });
         original.meta.attach(a);
 
-        let cloned = try_clone_packet(&PipelinePacket::DataFrame(original)).expect("clone");
+        let cloned = PipelinePacket::DataFrame(original).share();
         let PipelinePacket::DataFrame(b) = cloned else {
             panic!("data frame")
         };
