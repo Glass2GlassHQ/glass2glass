@@ -66,7 +66,7 @@ use g2g_core::{
 
 use crate::st2038ancdemux::{forward_to_every_port, push_to_ports};
 use crate::st2038extractor::{extractor_ports, name_extractor_ports, ports_where, ExtractorPort};
-use crate::xmlutil::days_from_civil;
+pub use crate::xmlutil::parse_utc_time;
 
 /// The ONVIF schema namespace every scene-description element lives in.
 /// Elements are matched by namespace and local name, never by the `tt:` prefix
@@ -102,9 +102,6 @@ pub const UNCLASSIFIED_LABEL: u32 = u32::MAX;
 /// publishes a likelihood per class, not per detection, so an object with no
 /// class has nothing to be uncertain about.
 const UNCLASSIFIED_CONFIDENCE: f32 = 1.0;
-
-const NANOS_PER_SEC: i64 = 1_000_000_000;
-const SECS_PER_DAY: i64 = 86_400;
 
 /// One `tt:Frame` of a metadata document: the instant it names and the objects
 /// it describes.
@@ -595,86 +592,6 @@ fn attribute_u64(node: roxmltree::Node, name: &str) -> Option<u64> {
 
 fn vector(node: roxmltree::Node, x: &str, y: &str) -> Option<(f32, f32)> {
     Some((attribute_f32(node, x)?, attribute_f32(node, y)?))
-}
-
-/// An `xs:dateTime` as nanoseconds since the Unix epoch: `CCYY-MM-DDThh:mm:ss`
-/// with optional fractional seconds and an optional `Z` or `±hh:mm` zone. No
-/// zone means UTC, which is the only thing ONVIF puts in a metadata stream.
-pub fn parse_utc_time(text: &str) -> Option<i64> {
-    let text = text.trim();
-    let (date, rest) = text.split_once('T')?;
-    let mut ymd = date.splitn(3, '-');
-    let year: i64 = ymd.next()?.parse().ok()?;
-    let month: u32 = ymd.next()?.parse().ok()?;
-    let day: u32 = ymd.next()?.parse().ok()?;
-    if ymd.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
-        return None;
-    }
-
-    // The zone designator is a trailing `Z`, or a sign that is not the first
-    // character (the time itself never starts with one).
-    let (time, zone_secs) = match rest.strip_suffix('Z') {
-        Some(t) => (t, 0),
-        None => match rest.rfind(['+', '-']).filter(|&i| i > 0) {
-            Some(i) => (&rest[..i], parse_zone_offset_secs(&rest[i..])?),
-            None => (rest, 0),
-        },
-    };
-    // Everything past the second colon is the seconds field, so a third colon
-    // lands inside it and fails to parse rather than being ignored.
-    let mut hms = time.splitn(3, ':');
-    let hour: i64 = hms.next()?.parse().ok()?;
-    let minute: i64 = hms.next()?.parse().ok()?;
-    let seconds_field = hms.next()?;
-    let (seconds_text, fraction_text) =
-        seconds_field.split_once('.').unwrap_or((seconds_field, ""));
-    let second: i64 = seconds_text.parse().ok()?;
-    if !(0..24).contains(&hour) || !(0..60).contains(&minute) {
-        return None;
-    }
-    // A leap second (`:60`) is legal in xs:dateTime and counts as the second
-    // after it here, which is what a POSIX epoch can represent.
-    if !(0..=60).contains(&second) {
-        return None;
-    }
-
-    let days = days_from_civil(year, month, day);
-    let secs = days
-        .checked_mul(SECS_PER_DAY)?
-        .checked_add(hour * 3_600 + minute * 60 + second)?
-        .checked_sub(zone_secs)?;
-    secs.checked_mul(NANOS_PER_SEC)?
-        .checked_add(parse_fraction_nanos(fraction_text)?)
-}
-
-/// Fractional seconds (the digits after the decimal point) as nanoseconds,
-/// padded or truncated to nine digits. An empty fraction is zero.
-fn parse_fraction_nanos(digits: &str) -> Option<i64> {
-    const NANO_DIGITS: usize = 9;
-    if digits.is_empty() {
-        return Some(0);
-    }
-    if !digits.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let mut nanos: i64 = 0;
-    for i in 0..NANO_DIGITS {
-        let digit = digits.as_bytes().get(i).map(|b| i64::from(b - b'0'));
-        nanos = nanos * 10 + digit.unwrap_or(0);
-    }
-    Some(nanos)
-}
-
-/// A `+hh:mm` / `-hh:mm` zone designator as seconds east of UTC.
-fn parse_zone_offset_secs(text: &str) -> Option<i64> {
-    let sign = if text.starts_with('-') { -1 } else { 1 };
-    let (hours, minutes) = text.get(1..)?.split_once(':')?;
-    let hours: i64 = hours.parse().ok()?;
-    let minutes: i64 = minutes.parse().ok()?;
-    if hours > 23 || minutes > 59 {
-        return None;
-    }
-    Some(sign * (hours * 3_600 + minutes * 60))
 }
 
 // ---- onvifmetadataparse ----
