@@ -126,8 +126,8 @@ dependent substream only within one packet. The caps count the channels of the
 first independent substream and the speakers its dependent substreams' `chanmap`
 adds, so a 7.1 Blu-ray stream, whose core is an AC-3 syncframe, is 8 channels.
 
-`dcaparse` and `wavpackparse` share `SyncFrameParser`, which is that search plus the
-sample count clock, caps and byte seek. A DTS frame is the core in any of its four
+`ac4parse`, `dcaparse` and `wavpackparse` share `SyncFrameParser`, which is that search
+plus the sample count clock, caps and byte seek. A DTS frame is the core in any of its four
 word formats (16 or 14 bits, either byte order) and each DTS-HD extension substream
 behind it, at the core's rate and channel count, as gst's `dcaparse` cuts it. A
 WavPack frame is every block up to the one flagged last, so a 5.1 frame is four
@@ -143,6 +143,16 @@ the old one. A `Segment` that starts a new timeline restarts the count at the ne
 chunk, and one that only lowers the start does not. A FLAC frame number or WavPack
 block index that jumps forward adds the lost samples to the count. A timestamp of the
 demuxer replaces it.
+
+`ac4parse` cuts an AC-4 stream at the sync frames of ETSI TS 103 190-1 annex G, with a
+16 or 24-bit frame size and with or without the checksum, whose value is not checked.
+The rate, the frame duration and `b_iframe_global`, which marks a keyframe, come from
+the leading fields of the frame's table of contents, as gst's `ac4parse` reads them.
+Frames are timed in the media timescale of TS 103 190-2 table E.1, since a 29.97 fps
+frame is 1601.6 samples at 48 kHz. The channel count is the speakers of the first
+presentation in table A.27, less the ones `ac4_substream_info_chan` flags as silent,
+so 7.1.4 coding of a 5.1.4 mix is 10 channels. It is 0, unknown, for a stream of
+objects and for `bitstream_version` 0 and 1 (`m3095_ac4parse`).
 
 `amrparse` splits an AMR-NB or AMR-WB storage file (`#!AMR\n` or `#!AMR-WB\n`)
 into frames sized by each frame's TOC byte, carried as the `samr` / `sawb`
@@ -1114,6 +1124,20 @@ omitted. Every sample entry of the track carries the first frame's aperture.
 Fragmented output waits for each raw video input's first frame or end of stream
 before writing the `moov`.
 
+### AC-4
+
+The `dac4` is the `ac4_dsi_v1` of ETSI TS 103 190-2 annex E, filled from the table of
+contents of the first independent frame. Its bit rate is written as unknown, and the
+rate mode comes from that frame's `wait_frames`. `immersive_audio_indicator` is read from
+the presentation substream. Two rules come from Dolby's "AC-4 in MPEG-DASH for Broadcast
+Services" specification: `de_indicator` is always 1, and a presentation of version 2,
+immersive stereo, is listed as pre-virtualized stereo and again as a plain stereo
+presentation of version 1 when the stream has none. Independent frames are the
+`stss` samples, the media timescale is table E.1's, and the sample entry has the channel count of
+the first presentation. A stream of objects, a `bitstream_version` below 2 and an
+alternative presentation, whose name is in its substream, are refused. A reader skips a
+track whose `ac4_dsi_version` is not 1. The codecs string is E.13's, `ac-4.02.01.00`. `m3096_ac4_mp4` compares the `dac4` with GPAC's.
+
 ### Dolby Vision
 
 `mp4mux` derives a single-layer Dolby Vision configuration from each H.265 and
@@ -1564,8 +1588,8 @@ count samples through the millisecond block stamps instead of re-basing on each.
 
 An `mp4v` entry's objectTypeIndication picks the codec in one parse shared by
 every MP4 reader: 0x20 is MPEG-4 Part 2, 0x60-0x65 and 0x6A are MPEG-2 / MPEG-1.
-An `ac-3` entry is AC-3 and an `ec-3` entry E-AC-3, the channel count read from the
-`dac3` or `dec3`. An encrypted `enca` entry is read as the format its `frma` names
+An `ac-3` entry is AC-3, an `ec-3` entry E-AC-3 and an `ac-4` entry AC-4, the channel
+count read from the `dac3`, `dec3` or `dac4`. An encrypted `enca` entry is read as the format its `frma` names
 (`m2953_encrypted_mp4_audio`). A `dtsc`, `dtsh`, `dtsl`, `dtse` or `DTS ` entry is DTS, and so is
 an `mp4a` entry with objectTypeIndication 0xA9, which is how ffmpeg writes DTS in MP4
 (`m3064_dts_containers`). An `alac`
@@ -1579,7 +1603,9 @@ stream in-band as a native header.
 VOS, VO and VOL headers of the first keyframe as the decoder config, MP2 and
 MP3 as `mp4a` with 0x6B and no decoder config, and AC-3 as `ac-3` with a `dac3`
 filled from the first syncframe header, as ffmpeg and gst write them. E-AC-3 is
-`ec-3` with a `dec3` filled from the headers of the first access unit, `bsmod` 0. ALAC
+`ec-3` with a `dec3` filled from the headers of the first access unit, `bsmod` 0. AC-4 is
+`ac-4`, whose samples are raw frames, so the muxer takes the sync headers off and the
+readers put them back. ALAC
 goes out as `alac` with the in-band atom as its child box and the bit depth as
 the entry's sample size, as ffmpeg writes it. FLAC goes out as `fLaC` with the
 STREAMINFO alone in the `dfLa`. An entry's 16-bit rate field cannot state a rate

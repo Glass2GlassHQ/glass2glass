@@ -106,6 +106,7 @@ pub(crate) fn audio_header_config(format: AudioFormat) -> &'static str {
         AudioFormat::Flac => "fLaC stream header",
         AudioFormat::Ac3 => "AC-3 syncframe header",
         AudioFormat::Eac3 => "E-AC-3 access unit",
+        AudioFormat::Ac4 => "independent AC-4 frame of channel-coded, bitstream_version 2 audio",
         AudioFormat::Alac => "alac atom",
         _ => CODEC_CONFIG,
     }
@@ -372,6 +373,14 @@ pub(crate) struct AudioTrackInit {
 impl AudioTrackInit {
     pub(crate) fn aac_config(&self) -> Option<&[u8]> {
         (self.format == AudioFormat::Aac).then_some(self.config.as_slice())
+    }
+
+    pub(crate) fn ac4_frame_time(&self) -> Option<crate::ac4::FrameTime> {
+        (self.format == AudioFormat::Ac4).then(|| {
+            crate::ac4::Ac4TrackConfig::from_specific_box(&self.config)
+                .expect("its config is the box payload the muxer wrote")
+                .frame_time
+        })
     }
 }
 

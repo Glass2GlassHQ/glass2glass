@@ -28,7 +28,7 @@
 //! the way gst's request sink pads do. Video is H.264/H.265 (avc1/hvc1), VP8/VP9
 //! (vp08/vp09 + vpcC), AV1 (av01 + av1C from the sequence header), AV2 (av02 +
 //! av2C) or MPEG-4 Part 2 (mp4v/esds); audio is AAC, MP2 or MP3 (mp4a/esds), Opus (Opus/dOps),
-//! AC-3 (ac-3/dac3), E-AC-3 (ec-3/dec3), ALAC (alac/alac) or FLAC (fLaC/dfLa), sync-sample audio. A
+//! AC-3 (ac-3/dac3), E-AC-3 (ec-3/dec3), AC-4 (ac-4/dac4), ALAC (alac/alac) or FLAC (fLaC/dfLa), sync-sample audio. A
 //! `Caps::Text{Utf8}` pad adds a `tx3g` timed-text track (ffmpeg's
 //! `mov_text`), or a `wvtt` WebVTT track with `cmaf`, and a `Caps::Text{Ttml}`
 //! pad of per-cue documents (`ttmlenc`) an `stpp` TTML track: one cue per
@@ -61,9 +61,11 @@ use g2g_core::caps::framerate_q16_period_ns;
 use g2g_core::time::{ns_to_ticks, ticks_to_ns};
 
 use crate::aacparse::{is_leading_aac_config, muxer_access_unit};
+use crate::ac4::{ac4_specific_box, Ac4Header, Ac4TrackConfig};
 #[cfg(feature = "speke")]
 use crate::annexb::prepend_param_sets;
 use crate::annexb::{h265_nal_type, split_annexb, BitReader};
+use crate::audioframe::SyncFrameHeader;
 use crate::av2container::DecoderConfig;
 #[cfg(feature = "speke")]
 use crate::awscredentials::CredentialSource;
@@ -121,6 +123,7 @@ use crate::speke::{
 };
 use crate::streamtags::MuxerTags;
 use crate::subparse::ttml_document;
+use crate::syncframeparser::AudioFrameHeader;
 use crate::tagproperty::TagsProperty;
 use crate::typefind::{AMR_NB_TAG, AMR_WB_TAG};
 use crate::uncv::{self, UncvSampleEntry};
@@ -232,7 +235,9 @@ impl TrackInit {
             | TrackInit::ClosedCaption { .. }
             | TrackInit::Uncompressed { .. }
             | TrackInit::H265Tile { .. } => VIDEO_TIMESCALE,
-            TrackInit::Audio(audio) => audio.params.sample_rate,
+            TrackInit::Audio(audio) => audio
+                .ac4_frame_time()
+                .map_or(audio.params.sample_rate, |time| time.timescale),
             TrackInit::Text(_) => TEXT_TIMESCALE,
         }
     }
@@ -1112,6 +1117,7 @@ impl Mp4MuxN {
                     | AudioFormat::Mp3
                     | AudioFormat::Ac3
                     | AudioFormat::Eac3
+                    | AudioFormat::Ac4
                     | AudioFormat::Alac
                     | AudioFormat::Flac
                     | AudioFormat::Tagged(AMR_NB_TAG | AMR_WB_TAG)),
@@ -1467,6 +1473,21 @@ impl Mp4MuxN {
                         config,
                     })));
                 }
+                AudioFormat::Ac4 => {
+                    let Some(config) = ac4_specific_box(au) else {
+                        return Ok(None);
+                    };
+                    let track =
+                        Ac4TrackConfig::from_specific_box(&config).expect("it was just written");
+                    return Ok(Some(TrackInit::Audio(AudioTrackInit {
+                        format,
+                        params: AudioTrackParams {
+                            channels: track.channels.unwrap_or(channels),
+                            sample_rate: track.sample_rate,
+                        },
+                        config,
+                    })));
+                }
                 // MP2 and MP3 frames describe themselves, and an AC-3 or E-AC-3 frame's headers fill the `dac3` or `dec3`
                 _ => {
                     let config = match format {
@@ -1534,13 +1555,28 @@ impl Mp4MuxN {
     /// the raw AAC for audio, and the caption atoms (`cdat` / `cdt2` for
     /// 608, `ccdp` for 708) for a raw-caption track. Also returns whether it is a
     /// sync sample.
-    fn sample_for(&mut self, input: usize, au: &[u8]) -> (Vec<u8>, bool) {
-        // Audio access units are always sync samples. AAC strips its ADTS
-        // header; Opus packets are stored raw.
+    fn sample_for(&mut self, input: usize, au: &[u8]) -> Result<(Vec<u8>, bool), G2gError> {
+        // Audio access units are always sync samples, AC-4's aside. AAC strips
+        // its ADTS header; Opus packets are stored raw.
         if let Some(config) = self.aac_config(input) {
-            return (muxer_access_unit(config, au).to_vec(), true);
+            return Ok((muxer_access_unit(config, au).to_vec(), true));
         }
-        match self.kinds[input] {
+        Ok(match self.kinds[input] {
+            Some(PadKind::Audio {
+                format: AudioFormat::Ac4,
+                ..
+            }) => {
+                let Some(header) = Ac4Header::parse(au).filter(|h| h.coded_bytes() == au.len())
+                else {
+                    g2g_error!(
+                        Target::category(short_type_name::<Self>()),
+                        "input {input}: a buffer is not one AC-4 sync frame, which ac4parse makes them"
+                    );
+                    return Err(G2gError::CapsMismatch);
+                };
+                let raw_frame = header.raw_frame(au).expect("the frame fills the buffer");
+                (raw_frame.to_vec(), header.is_keyframe())
+            }
             Some(PadKind::Video { codec, .. }) => video_sample(codec, au),
             // A caption frame is a cc_data triple stream; re-frame it into the
             // sample atoms the QuickTime caption entry defines.
@@ -1551,7 +1587,7 @@ impl Mp4MuxN {
             }
             Some(PadKind::Text(format)) => (self.text_sample_entry(format).sample(au), true),
             _ => (au.to_vec(), true),
-        }
+        })
     }
 
     async fn change_sample_entry(
@@ -1658,7 +1694,7 @@ impl Mp4MuxN {
         if self.image_sequence && self.primary_picture.is_none() {
             self.primary_picture = Some(au.to_vec());
         }
-        let (sample, is_sync) = self.sample_for(input, au);
+        let (sample, is_sync) = self.sample_for(input, au)?;
         // tile base samples hold no slice to read a sync point from
         let is_sync = if self.has_tiles() && self.tile_base() == Ok(input) {
             frame.timing.keyframe
@@ -1683,6 +1719,14 @@ impl Mp4MuxN {
                 ..
             }) => parse_frame_header(au)
                 .map_or(0, |header| ticks_to_ns(header.block_size.into(), timescale)),
+            Some(PadKind::Audio {
+                format: AudioFormat::Ac4,
+                ..
+            }) => match &self.inits[input] {
+                Some(TrackInit::Audio(audio)) => audio.ac4_frame_time(),
+                _ => None,
+            }
+            .map_or(0, |time| ticks_to_ns(time.ticks.into(), time.timescale)),
             Some(PadKind::Audio { rate, .. }) => 1024 * 1_000_000_000 / rate.max(1) as u64,
             Some(PadKind::Video { frame_ns, .. }) | Some(PadKind::Uncompressed { frame_ns }) => {
                 frame_ns
@@ -1807,7 +1851,7 @@ impl Mp4MuxN {
 
         // Batched mode closes the open fragment before starting a new one at a sync
         // sample once the target duration is reached, so every fragment begins on a
-        // keyframe (audio access units are all sync, so they close on the target).
+        // keyframe (audio access units but AC-4's are all sync, so they close on the target).
         // CMAF mode batches even with no target, because a fragment there may only
         // start at a sync sample.
         let target = self.frag_target_ticks(input, timescale);
@@ -3737,6 +3781,7 @@ fn trak_media(
                 AudioFormat::Tagged(AMR_WB_TAG) => {
                     (b"sawb", ISO_AUDIO_SAMPLE_SIZE, mp4_box(b"damr", config))
                 }
+                AudioFormat::Ac4 => (b"ac-4", ISO_AUDIO_SAMPLE_SIZE, mp4_box(b"dac4", config)),
                 // ffmpeg writes an ALAC entry's bit depth as its sample size
                 AudioFormat::Alac => (
                     b"alac",
@@ -3768,7 +3813,7 @@ fn trak_media(
                 handler: b"soun",
                 media_header: full_box(b"smhd", 0, 0, &[0u8; 4]),
                 sample_entry,
-                timescale: *rate,
+                timescale: init.timescale(),
                 presentation_size: (0, 0),
                 is_video: false,
             }

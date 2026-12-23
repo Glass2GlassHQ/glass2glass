@@ -368,8 +368,9 @@ libraries installed.
   VANC, OP-Atom, start timecode from the
   frames, one edit unit for the two fields of an H.264 field picture pair, and
   the AVC-Intra picture coding labels.
-- **AC-4:** a parser that types an `.ac4` file and reads channels, rate and frame
-  duration from the TOC, and `ac-4` tracks with a `dac4` in MP4.
+- **AC-4:** the channel count and the `dac4` of object audio, alternative
+  presentations and `bitstream_version` 0 and 1, encrypted `ac-4` tracks, and the
+  CMAF brands `ca4m` and `ca4s`.
 - **Dolby Vision:** dual-layer profiles 4 and 7 (an enhancement layer in its own
   track, linked by `vdep`, or on its own MPEG-TS PID), H.264 profile 9
   (`dva1` / `dvav`), compatibility id 6 from the VUI chroma siting, and the

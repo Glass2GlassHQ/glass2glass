@@ -2,6 +2,8 @@
 //
 // SPDX-License-Identifier: MPL-2.0
 
+#[cfg(feature = "std")]
+use alloc::string::String;
 use alloc::vec::Vec;
 
 use g2g_core::{AudioFormat, Caps, ChannelLayout};
@@ -745,6 +747,23 @@ impl AudioFrameHeader for Ac4Header {
     }
 }
 
+#[cfg(feature = "std")]
+pub(crate) fn sync_frame(raw: &[u8]) -> Option<Vec<u8>> {
+    // the long header has a 24-bit frame size
+    let raw_len = u32::try_from(raw.len()).ok().filter(|len| *len < 1 << 24)?;
+    let mut frame = Vec::with_capacity(LONG_HEADER_LEN + raw.len());
+    frame.extend_from_slice(&SYNC_WORD.to_be_bytes());
+    match u16::try_from(raw.len()) {
+        Ok(len) if len != LONG_FRAME_SIZE_ESCAPE => frame.extend_from_slice(&len.to_be_bytes()),
+        _ => {
+            frame.extend_from_slice(&LONG_FRAME_SIZE_ESCAPE.to_be_bytes());
+            frame.extend_from_slice(&raw_len.to_be_bytes()[1..]);
+        }
+    }
+    frame.extend_from_slice(raw);
+    Some(frame)
+}
+
 const DSI_VERSION: u32 = 1;
 const UNKNOWN_BIT_RATE_PRECISION: u32 = u32::MAX;
 const EXTENDED_PRES_BYTES: usize = 255;
@@ -1013,4 +1032,87 @@ pub fn ac4_specific_box(frame: &[u8]) -> Option<Vec<u8>> {
         }
     }
     Some(w.into_bytes())
+}
+
+// what a `dac4` states about its track, from its first presentation where it has several
+#[cfg(feature = "std")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Ac4TrackConfig {
+    pub(crate) sample_rate: u32,
+    pub(crate) frame_time: FrameTime,
+    // `None` for objects, whose sample entry has the only count
+    pub(crate) channels: Option<u8>,
+    // RFC 6381, TS 103 190-2 E.13
+    pub(crate) codec: String,
+}
+
+#[cfg(feature = "std")]
+impl Ac4TrackConfig {
+    pub(crate) fn reads_version_of(record: &[u8]) -> bool {
+        // version 0 has the layout of TS 103 190-1 E.4, and TS 103 190-2 E.6 has readers skip later ones
+        record
+            .first()
+            .is_none_or(|first| u32::from(first >> 5) == DSI_VERSION)
+    }
+
+    pub(crate) fn from_specific_box(record: &[u8]) -> Option<Self> {
+        let mut br = BitReader::new(record);
+        br.skip_bits(3)?; // ac4_dsi_version
+        let bitstream_version = br.read_bits(7)?;
+        let is_48khz = read_flag(&mut br)?;
+        let frame_rate_index = br.read_bits(4)?;
+        let presentation_count = br.read_bits(9)?;
+        if !Self::reads_version_of(record) || presentation_count == 0 {
+            return None;
+        }
+        if bitstream_version > 1 && read_flag(&mut br)? {
+            br.skip_bits(16)?;
+            if read_flag(&mut br)? {
+                br.skip_bits(16 * 8)?;
+            }
+        }
+        br.skip_bits(2 + 32 + 32)?; // ac4_bitrate_dsi
+        let presentation_at = br.bit_pos().div_ceil(8);
+        let (&[version, short_len], behind_len) =
+            record.get(presentation_at..)?.split_first_chunk()?;
+        let (added_len, presentations) = match usize::from(short_len) {
+            EXTENDED_PRES_BYTES => (usize::from(be_u16(behind_len, 0)?), behind_len.get(2..)?),
+            _ => (0, behind_len),
+        };
+        let presentation = presentations.get(..usize::from(short_len) + added_len)?;
+        let mut br = BitReader::new(presentation);
+        let config = br.read_bits(5)?;
+        let decoder_compatibility = br.read_bits(3)?;
+        let channels = if !matches!(version, 1 | 2) || config == EMDF_ONLY_CONFIG {
+            None
+        } else {
+            read_dsi_channels(&mut br)?
+        };
+        Some(Self {
+            sample_rate: base_sample_rate(is_48khz),
+            frame_time: frame_time(is_48khz, frame_rate_index)?,
+            channels,
+            codec: alloc::format!(
+                "ac-4.{bitstream_version:02x}.{version:02x}.{decoder_compatibility:02x}"
+            ),
+        })
+    }
+}
+
+// the fields of ac4_presentation_v1_dsi behind md_compat, `Some(None)` when it is not channel coded
+#[cfg(feature = "std")]
+fn read_dsi_channels(br: &mut BitReader<'_>) -> Option<Option<u8>> {
+    if read_flag(br)? {
+        br.skip_bits(5)?; // presentation_id
+    }
+    br.skip_bits(2 + 2 + 5 + 10)?; // frame rate multiply and fraction, EMDF version and key
+    if !read_flag(br)? {
+        return Some(None);
+    }
+    let mode = br.read_bits(5)? as usize;
+    if FOUR_TOP_MODES.contains(&mode) {
+        br.skip_bits(1 + 2)?;
+    }
+    br.skip_bits(6)?;
+    Some(Some(SpeakerGroups(br.read_bits(18)?).channels()))
 }

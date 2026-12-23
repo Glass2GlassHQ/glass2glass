@@ -638,6 +638,11 @@ pub(crate) fn sample_entry_info(entries: &[u8]) -> Result<SampleEntryInfo, G2gEr
         b"ac-3" => audio(String::from("ac-3")),
         b"fLaC" => audio(String::from("fLaC")),
         b"ec-3" => audio(String::from("ec-3")),
+        b"ac-4" => audio(
+            crate::ac4::Ac4TrackConfig::from_specific_box(audio_child(b"dac4")?)
+                .ok_or(G2gError::CapsMismatch)?
+                .codec,
+        ),
         b"wvtt" => Ok(SampleEntryInfo::Text {
             codecs: String::from("wvtt"),
         }),

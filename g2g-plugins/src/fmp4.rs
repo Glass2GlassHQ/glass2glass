@@ -28,6 +28,7 @@ use g2g_core::{
     TagList, TextFormat, VideoCodec, ANY_CHANNELS,
 };
 
+use crate::ac4::{sync_frame, Ac4TrackConfig};
 use crate::aiff::audio_from_comm;
 use crate::annexb::{au_is_keyframe, intra_only};
 use crate::avidemux::is_pcm;
@@ -1995,6 +1996,28 @@ fn parse_audio_entry(
             None,
         )));
     }
+    if let Some(entry) = find_box(entries, b"ac-4") {
+        let record = entry
+            .get(sound_entry_children_at(entry)?..)
+            .and_then(|children| find_entry_child(children, b"dac4"))
+            .ok_or(G2gError::CapsMismatch)?;
+        if !Ac4TrackConfig::reads_version_of(record) {
+            return Ok(None);
+        }
+        let track = Ac4TrackConfig::from_specific_box(record).ok_or(G2gError::CapsMismatch)?;
+        let entry_channels = sound_entry_u16(entry, SOUND_ENTRY_CHANNELS)?;
+        let channels = track.channels.or_else(|| u8::try_from(entry_channels).ok());
+        return Ok(Some((
+            TrackKind::Audio {
+                format: AudioFormat::Ac4,
+                channels: channels.ok_or(G2gError::CapsMismatch)?,
+                sample_rate: track.sample_rate,
+                config: record.to_vec(),
+                stored_pcm: None,
+            },
+            None,
+        )));
+    }
     if let Some(entry) = find_box(entries, b"alac") {
         let children = entry
             .get(sound_entry_children_at(entry)?..)
@@ -2907,7 +2930,7 @@ fn decrypted_sample_bytes<'a>(
 /// Split every sample of a multi-track fMP4 out, keyed by its `track_ID`, for
 /// the tracks in `tracks` (fragments of any other track are skipped): video
 /// samples are de-framed AVCC->Annex-B with a keyframe scan, audio samples pass
-/// through (each is a sync sample).
+/// through (each is a sync sample), AC-4 ones behind a sync header.
 ///
 /// An encrypted track's samples are decrypted via `decrypt` before de-framing,
 /// using the crypto the fragment's sample auxiliary information and `seig`
@@ -2966,7 +2989,14 @@ pub(crate) fn parse_fragments_multi(
                 };
                 (frame, true)
             }
-            // Audio access units are stored verbatim; each is a sync point.
+            // Audio access units are stored verbatim, and each but AC-4's is a sync point.
+            TrackKind::Audio {
+                format: AudioFormat::Ac4,
+                ..
+            } => (
+                sync_frame(&bytes).ok_or(G2gError::CapsMismatch)?,
+                sample.timing.sync != Some(false),
+            ),
             TrackKind::Audio {
                 format,
                 stored_pcm: Some(stored),
@@ -3147,6 +3177,8 @@ enum SampleFraming {
     WvttText,
     ClosedCaption(ClosedCaptionFormat),
     Pcm(PcmFraming),
+    // raw_ac4_frame, which the graph carries behind a sync header
+    Ac4,
     RawVideo(RawVideoFraming),
     // a coded QuickTime sound track, which an stts of unit durations stores by chunk
     #[cfg(feature = "ffmpeg-long-tail")]
@@ -3204,6 +3236,10 @@ impl SampleFraming {
                 }),
                 None => SampleFraming::PassThrough,
             },
+            TrackKind::Audio {
+                format: AudioFormat::Ac4,
+                ..
+            } => SampleFraming::Ac4,
             #[cfg(feature = "ffmpeg-long-tail")]
             TrackKind::Audio {
                 format: AudioFormat::Tagged(tag),
@@ -3546,6 +3582,7 @@ impl ProgressiveTrackIndex {
                 }
             }
             SampleFraming::PassThrough | SampleFraming::TaggedVideo => raw.into_owned(),
+            SampleFraming::Ac4 => sync_frame(&raw).ok_or(G2gError::CapsMismatch)?,
             SampleFraming::Tx3gText => deframe_tx3g(&raw),
             SampleFraming::WvttText => deframe_wvtt(&raw),
             SampleFraming::ClosedCaption(format) => deframe_cc(&raw, format),
