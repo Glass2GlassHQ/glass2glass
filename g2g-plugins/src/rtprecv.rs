@@ -185,6 +185,52 @@ impl VideoCapsRefiner {
     }
 }
 
+pub(crate) const JITTER_LATENCY_PROPERTY: PropertySpec = PropertySpec::new(
+    "jitter-latency",
+    PropKind::Uint,
+    "max time to hold a sequence gap before declaring it lost, milliseconds",
+)
+.with_default("50");
+
+pub(crate) const JITTER_DEPTH_PROPERTY: PropertySpec = PropertySpec::new(
+    "jitter-depth",
+    PropKind::Uint,
+    "max packets buffered for reorder (0 = in-order passthrough)",
+)
+.with_default("64");
+
+pub(crate) const RTX_PAYLOAD_TYPE_PROPERTY: PropertySpec = PropertySpec::new(
+    "rtx-payload-type",
+    PropKind::Uint,
+    "RFC 4588 RTX stream payload type (0 = off; set rtx-apt too)",
+)
+.with_default("0")
+.with_range("0", "127");
+
+pub(crate) const RTX_APT_PROPERTY: PropertySpec = PropertySpec::new(
+    "rtx-apt",
+    PropKind::Uint,
+    "original (associated) payload type RTX packets rebuild to",
+)
+.with_default("0")
+.with_range("0", "127");
+
+pub(crate) const FEC_PAYLOAD_TYPE_PROPERTY: PropertySpec = PropertySpec::new(
+    "fec-payload-type",
+    PropKind::Uint,
+    "RFC 5109 ULPFEC repair-stream payload type (0 = off)",
+)
+.with_default("0")
+.with_range("0", "127");
+
+pub(crate) const FLEXFEC_PAYLOAD_TYPE_PROPERTY: PropertySpec = PropertySpec::new(
+    "flexfec-payload-type",
+    PropKind::Uint,
+    "RFC 8627 FlexFEC repair-stream payload type (0 = off)",
+)
+.with_default("0")
+.with_range("0", "127");
+
 pub(crate) const WAIT_FOR_KEYFRAME_PROPERTY: PropertySpec = PropertySpec::new(
     "wait-for-keyframe",
     PropKind::Bool,
