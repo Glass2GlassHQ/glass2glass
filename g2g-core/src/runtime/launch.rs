@@ -1212,6 +1212,15 @@ fn raw_for_consumer(caps: &Caps, consumer_constraint: Option<&CapsConstraint<'_>
         && consumer_constraint.is_none_or(|constraint| constraint.accepts(caps))
 }
 
+// the element a line writes after an auto-plug bin
+#[derive(Clone, Copy)]
+struct NextElement<'a> {
+    // `None` for a reference to an element of another chain
+    name: Option<&'a str>,
+    // `None` for a name that is registered as a muxer alone
+    element: Option<&'a dyn DynAsyncElement>,
+}
+
 // the first stream with a decode chain to caps the consumer accepts, or for a parsebin the
 // first stream the consumer takes as it is
 fn choose_container_stream(
@@ -1220,10 +1229,12 @@ fn choose_container_stream(
     mut streams: ContainerStreams,
     bin: AutoplugBin,
     preferred: MemoryDomainKind,
-    consumer: Option<&dyn DynAsyncElement>,
+    next: NextElement<'_>,
     avoided: &[&str],
 ) -> Result<PrimaryStream, ParseError> {
-    let consumer_constraint = consumer.map(|element| element.caps_constraint_as_transform());
+    let consumer_constraint = next
+        .element
+        .map(|element| element.caps_constraint_as_transform());
     let consumer_accepts = |c: &Caps| raw_for_consumer(c, consumer_constraint.as_ref());
     let reaches_consumer = |stream: &PrimaryStream| match bin {
         AutoplugBin::Decode => registry
@@ -1258,7 +1269,25 @@ fn choose_container_stream(
                 .unwrap_or(0)
         }
     };
-    Ok(streams.streams.swap_remove(chosen))
+    let chosen = streams.streams.swap_remove(chosen);
+    if let (Some(name), AutoplugBin::Parse) = (next.name, bin) {
+        let muxer_kinds = registry.muxer_input_kinds(name).unwrap_or_default();
+        let left_out: Vec<String> = streams
+            .streams
+            .iter()
+            .map(|stream| (StreamType::of(&stream.caps), &stream.caps))
+            .filter(|(kind, _)| muxer_kinds.contains(kind))
+            .map(|(kind, caps)| alloc::format!("{} {}", kind.name(), caps.to_gst_string()))
+            .collect();
+        if !left_out.is_empty() {
+            crate::g2g_warn!(
+                crate::log::Target::category("launch"),
+                "{name} gets one stream of {location} and leaves out {}: name the parsebin and link each stream to the muxer",
+                left_out.join(", ")
+            );
+        }
+    }
+    Ok(chosen)
 }
 
 // named after gst playbin's, and checked here since the decodebin keyword is no element
@@ -1536,6 +1565,13 @@ fn expand_decodebin(
                             .transpose()?,
                         _ => None,
                     };
+                    let next = NextElement {
+                        name: match items.peek() {
+                            Some(Item::Element(spec)) => Some(spec.name.as_str()),
+                            _ => None,
+                        },
+                        element: consumer.as_deref(),
+                    };
                     // M746: a single-stream demux fixes its output pad before parsing
                     // any byte, so it defaults to a video port; on an audio-only
                     // container the default auto-plug would pick a video decoder and
@@ -1564,7 +1600,7 @@ fn expand_decodebin(
                             streams_at_indexes(&file_location, streams, indexes)?,
                             bin,
                             preferred,
-                            consumer.as_deref(),
+                            next,
                             avoided,
                         )?),
                         None => None,
@@ -1580,7 +1616,7 @@ fn expand_decodebin(
                             streams_at_indexes(&location, streams, indexes)?,
                             bin,
                             preferred,
-                            consumer.as_deref(),
+                            next,
                             avoided,
                         )?),
                         (None, None) => {

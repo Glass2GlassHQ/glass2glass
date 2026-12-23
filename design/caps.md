@@ -1001,7 +1001,9 @@ same stream lists, stream choice and `current-video` / `current-audio` indexes,
 then plugs a demuxer while the input is still a container and the stream's parser
 (`Registry::parser_name`, the map decodebin uses) once it is elementary. As a fan-out
 (`parsebin name=p`) it builds the multi-output demuxer a decodebin fan-out builds
-and puts each port through its parser instead of a decode chain. The muxers take the
+and puts each port through its parser instead of a decode chain. An inline
+`parsebin` ahead of a container muxer links one stream, as gst does, and logs a warning
+that names the streams left out, unless `current-video` or `current-audio` chose the one. The muxers take the
 parsed streams in the framing the demuxers already emit. A remux keeps the AAC
 priming and tail an MP4 edit list cuts whenever the target container has no edit
 list (mkv, ts, flv), as `ffmpeg -c copy` does.
