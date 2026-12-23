@@ -248,9 +248,10 @@ before its end go:
   its own.
 
 After a seek, a cue that started before the target goes out ahead of the first `Gap`
-that reaches the target. `teletextdec` sends a page once it is erased, so while a page is
-on screen it cuts the `Gap` at the time the page went up, and the pictures wait for the
-page to end. `dvbsubdec` clears a page whose time-out a `Gap` passes. A subtitle file read
+that reaches the target. By default `teletextdec` sends a page once it is erased, so while
+a page is on screen it cuts the `Gap` at the time the page went up, and the pictures wait
+for the page to end. With `open-ended=true` the page is already out and the `Gap` passes
+whole. `dvbsubdec` clears a page whose time-out a `Gap` passes. A subtitle file read
 through `subparse` needs no `Gap`: its cues are all read ahead of the video
 (`m3044_silent_text_track`).
 
@@ -743,7 +744,11 @@ Packet X/0 is the page header, carrying the page number, the C6 subtitle bit, an
 the national option subset the G0 set is read under. X/1 to X/23 are the display
 rows, and the decoder holds the rows of the addressed page until the next header
 for it replaces or erases the page, which is what fixes the cue's duration and
-puts each cue out one page late. Spacing control codes and parity failures render
+puts each cue out one page late. That is what `srtenc`, `webvttenc` and the muxers need.
+With `open-ended=true`, as on `ccextract`, a page goes out as soon as it is up, without a
+duration, and an empty cue when it is erased (`m3057_live_teletext`). gst's
+`teletextdec` sends its pages without a duration too. In both modes a `Gap` follows each
+payload that leaves no page unsent. Spacing control codes and parity failures render
 as spaces so a row keeps its columns, and a double-height row's blanked bottom
 half is dropped so the line appears once. Enhancement packets (X/26, X/28, M/29)
 are not read, so the national option comes from the header bits and the wider

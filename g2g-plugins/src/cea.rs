@@ -1766,14 +1766,14 @@ pub struct CaptionDecoder {
 
 // a cue whenever the text on screen changes, its end unset (equal to its start), and one without text when it is erased
 #[derive(Debug, Default)]
-struct OpenEndedCues {
+pub(crate) struct OpenEndedCues {
     on_screen: Option<(String, CueSettings)>,
-    cues: Vec<Cue>,
+    pub(crate) cues: Vec<Cue>,
     decoded_through_ns: Option<u64>,
 }
 
 impl OpenEndedCues {
-    fn update(&mut self, visible: Option<(String, CueSettings)>, pts_ns: u64) {
+    pub(crate) fn update(&mut self, visible: Option<(String, CueSettings)>, pts_ns: u64) {
         self.decoded_through_ns = self.decoded_through_ns.max(Some(pts_ns));
         // CEA-608 has one pen colour, so a caption being loaded recolours the settings of the one on screen
         let is_same = match (&visible, &self.on_screen) {

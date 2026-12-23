@@ -12,12 +12,14 @@
 //! consumes:
 //!
 //! ```text
-//! filesrc ! tsdemux stream=teletext ! teletextdec page=888 ! textoverlay name=o
+//! filesrc ! tsdemux stream=teletext ! teletextdec page=888 open-ended=true ! textoverlay name=o
 //! ```
 //!
 //! A cue's duration is the span until the page is replaced or erased, which is
 //! only known when the next page header arrives, so each cue goes out one page
-//! late and the last one is released at `Eos`.
+//! late and the last one is released at `Eos`. With `open-ended=true` a cue goes
+//! out when its page goes up, without a duration, and an empty one when the page
+//! is erased.
 //!
 //! Which page to follow is not in the bitstream: it arrives as the blob the
 //! demuxer forwards ahead of the first data unit, built from the PMT
@@ -26,6 +28,7 @@
 //! carries is adopted.
 
 use core::future::Future;
+use core::ops::Range;
 use core::pin::Pin;
 
 use alloc::boxed::Box;
@@ -89,6 +92,11 @@ impl TeletextDec {
         self
     }
 
+    pub fn with_open_ended(mut self, open_ended: bool) -> Self {
+        self.dec.set_open_ended(open_ended);
+        self
+    }
+
     /// Cues emitted so far.
     pub fn emitted(&self) -> u64 {
         self.emitted
@@ -131,6 +139,26 @@ impl TeletextDec {
         );
         self.emitted += 1;
         out.push(PipelinePacket::DataFrame(frame)).await?;
+        Ok(())
+    }
+
+    // a page whose cue waits for its end is not silent past its start
+    async fn send_gap(
+        &self,
+        silent_ns: Range<u64>,
+        out: &mut dyn OutputSink,
+    ) -> Result<(), G2gError> {
+        let end_ns = self
+            .dec
+            .unsent_page_since()
+            .map_or(silent_ns.end, |page_ns| silent_ns.end.min(page_ns));
+        if end_ns > silent_ns.start {
+            out.push(PipelinePacket::Gap {
+                pts_ns: silent_ns.start,
+                duration_ns: end_ns - silent_ns.start,
+            })
+            .await?;
+        }
         Ok(())
     }
 }
@@ -196,6 +224,8 @@ impl AsyncElement for TeletextDec {
                     for cue in cues {
                         self.emit(cue, out).await?;
                     }
+                    // the next payload can change the page, so only this one's time is covered
+                    self.send_gap(pts..pts.saturating_add(1), out).await?;
                 }
                 // A page still on screen is ended at the last payload's PTS, the
                 // way `ccextract` closes a caption; the runner arm forwards the
@@ -212,23 +242,12 @@ impl AsyncElement for TeletextDec {
                     self.dec.reset();
                     out.push(PipelinePacket::Flush).await?;
                 }
-                // a page goes out as a cue once it is erased, so the text pad is not silent past its start
                 PipelinePacket::Gap {
                     pts_ns,
                     duration_ns,
                 } => {
                     let end_ns = pts_ns.saturating_add(duration_ns);
-                    let end_ns = self
-                        .dec
-                        .shown_since()
-                        .map_or(end_ns, |shown_ns| end_ns.min(shown_ns));
-                    if end_ns > pts_ns {
-                        out.push(PipelinePacket::Gap {
-                            pts_ns,
-                            duration_ns: end_ns - pts_ns,
-                        })
-                        .await?;
-                    }
+                    self.send_gap(pts_ns..end_ns, out).await?;
                 }
                 // The runner feeds back our own solved output caps; accept them
                 // and announce ours if the first cue has not already.
@@ -266,6 +285,11 @@ impl AsyncElement for TeletextDec {
                 self.dec.select_page(v as u16);
                 Ok(())
             }
+            "open-ended" => {
+                self.dec
+                    .set_open_ended(value.as_bool().ok_or(PropError::Type)?);
+                Ok(())
+            }
             _ => Err(PropError::Unknown),
         }
     }
@@ -275,16 +299,27 @@ impl AsyncElement for TeletextDec {
             "page" => Some(PropValue::Uint(
                 self.pinned_page.or_else(|| self.dec.page()).unwrap_or(0) as u64,
             )),
+            "open-ended" => Some(PropValue::Bool(self.dec.is_open_ended())),
             _ => None,
         }
     }
 }
 
-static TELETEXTDEC_PROPS: &[PropertySpec] = &[PropertySpec::new(
-    "page",
-    PropKind::Uint,
-    "teletext page to decode (100..899); else the page the PMT named",
-)];
+static TELETEXTDEC_PROPS: &[PropertySpec] = &[
+    PropertySpec::new(
+        "page",
+        PropKind::Uint,
+        "teletext page to decode (100..899); else the page the PMT named",
+    ),
+    PropertySpec::new(
+        "open-ended",
+        PropKind::Bool,
+        "send a page when it goes up, without a duration, and an empty cue when it is erased, \
+         which an overlay needs to draw it at once. A subtitle writer needs the default, one cue \
+         with its duration once the page is erased",
+    )
+    .with_default("false"),
+];
 
 impl PadTemplates for TeletextDec {
     fn pad_templates() -> Vec<PadTemplate> {

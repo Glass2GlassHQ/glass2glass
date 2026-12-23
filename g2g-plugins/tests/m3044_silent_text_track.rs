@@ -265,17 +265,27 @@ fn teletext_ts() -> PathBuf {
 async fn pictures_do_not_wait_for_a_teletext_page_that_is_far_ahead() {
     let _one_run = ONE_RUN.lock().await;
     let path = teletext_ts();
-    let line = overlaid(
-        &path.display().to_string(),
-        "tsdemux",
-        "d.text_0 ! teletextdec",
-    );
-    let played = play(graph(&line)).await;
+    // 1.5 s behind the pictures the program clock lets text through
+    const HELD: usize = 19;
+    const PAGE_PICTURES: usize = 5;
+    for (decoder, held) in [
+        ("teletextdec", HELD + PAGE_PICTURES),
+        ("teletextdec open-ended=true", HELD),
+    ] {
+        let line = overlaid(
+            &path.display().to_string(),
+            "tsdemux",
+            &format!("d.text_0 ! {decoder}"),
+        );
+        let played = play(graph(&line)).await;
+        assert_cues_drawn(&played, decoder);
+        assert!(
+            played.most_held <= held,
+            "{decoder}: {} held",
+            played.most_held
+        );
+    }
     std::fs::remove_file(path).unwrap();
-    assert_cues_drawn(&played, "teletext");
-    // 1.5 s behind the pictures the program clock lets text through, and a page counts once it is erased
-    const HELD: usize = 24;
-    assert!(played.most_held <= HELD, "{} held", played.most_held);
 }
 
 #[tokio::test]
@@ -300,6 +310,34 @@ async fn a_seek_into_a_cue_draws_it_from_the_target() {
             .collect();
         assert_eq!(from_target[0], (TARGET_NS, true), "{file}");
         assert!(!from_target.last().unwrap().1, "{file} after the cue");
+    }
+}
+
+#[tokio::test]
+async fn a_seek_into_a_teletext_page_draws_it_until_it_is_erased() {
+    let _one_run = ONE_RUN.lock().await;
+    const TARGET_NS: u64 = 25_400_000_000;
+    let path = teletext_ts();
+    let line = overlaid(
+        &path.display().to_string(),
+        "tsdemux",
+        "d.text_0 ! teletextdec open-ended=true",
+    );
+    let mut graph = graph(&line);
+    let _seek = attach_seek(&mut graph, Seek::flush_to(TARGET_NS)).unwrap();
+    let played = play(graph).await;
+    std::fs::remove_file(path).unwrap();
+    // `TsMuxer` starts its timestamps 0.1 s behind the program clock
+    const START_NS: u64 = DECODER_DELAY_NS + 100_000_000;
+    let from_target: Vec<(u64, bool)> = played
+        .shown
+        .iter()
+        .map(|(pts_ns, lit)| (pts_ns - START_NS, *lit))
+        .filter(|(position_ns, _)| *position_ns >= TARGET_NS)
+        .collect();
+    assert_eq!(from_target[0].0, TARGET_NS);
+    for (position_ns, lit) in from_target {
+        assert_eq!(lit, SECOND_CUE_NS.contains(&position_ns), "{position_ns}");
     }
 }
 

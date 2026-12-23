@@ -269,8 +269,11 @@ libraries installed.
 - `matroskademux`: after a seek, add an audio track's `CodecDelay` to the start of its
   port's `Segment`, as at the start of the file. AAC sound is 21 ms off after a seek.
 - The demuxers that seek through `DemuxSeek` apply the rate of a seek to their `Segment`.
-- `teletextdec`: send a page when it goes up, as `ccextract open-ended=true` does, so an
-  overlay does not hold the pictures until the page is erased.
+- `teletextdec`: keep a page on screen when a header for another page of its magazine
+  follows, which ends the page's transmission and not its display. A page and that header
+  in one PES give no cue.
+- `teletextdec` without `open-ended`: one cue for a page the broadcaster repeats, not one
+  cue for each repetition.
 - The ST 2110-40 caption source sends a caption once it is erased: send it when it
   appears, as `ccextract open-ended=true` does.
 - Properties that can change while a source runs (`SourceLoop::running_properties`)

@@ -29,6 +29,9 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use crate::cea::OpenEndedCues;
+use crate::subparse::CueSettings;
+
 /// The page a DVB teletext subtitle service conventionally rides, and what a
 /// decoder follows when neither the PMT nor the caller names one.
 pub const DEFAULT_PAGE: u16 = 888;
@@ -309,7 +312,7 @@ pub struct TeletextCue {
     /// Presentation timestamp of the page header that opened the cue.
     pub pts_ns: u64,
     /// How long the cue stands: until the page was replaced or erased. `0` for
-    /// the cue still open when the stream ends.
+    /// an open-ended cue, which stands until the next one.
     pub duration_ns: u64,
     /// The visible rows, newline-separated. Empty for the blank page that ends a
     /// subtitle (a consumer clears on it).
@@ -372,6 +375,7 @@ pub struct TeletextDecoder {
     national_option: u8,
     /// PTS of the header that opened the page currently being received.
     open_pts: Option<u64>,
+    open_ended: Option<OpenEndedCues>,
 }
 
 impl Default for TeletextDecoder {
@@ -387,7 +391,16 @@ impl TeletextDecoder {
             rows: [None; ROWS],
             national_option: 0,
             open_pts: None,
+            open_ended: None,
         }
+    }
+
+    pub(crate) fn set_open_ended(&mut self, open_ended: bool) {
+        self.open_ended = open_ended.then(OpenEndedCues::default);
+    }
+
+    pub(crate) fn is_open_ended(&self) -> bool {
+        self.open_ended.is_some()
     }
 
     /// Follow `page` rather than the first subtitle page the stream carries.
@@ -429,20 +442,38 @@ impl TeletextDecoder {
                 cues.push(cue);
             }
         }
-        cues
+        let visible = self.visible_text();
+        let Some(open_ended) = &mut self.open_ended else {
+            return cues;
+        };
+        open_ended.update(visible.map(|text| (text, CueSettings::default())), pts_ns);
+        core::mem::take(&mut open_ended.cues)
+            .into_iter()
+            .map(|cue| TeletextCue {
+                pts_ns: cue.start_ns,
+                duration_ns: cue.end_ns - cue.start_ns,
+                text: cue.text,
+            })
+            .collect()
     }
 
     /// Release the page still open at end of stream, ending it at `end_ns` (the
     /// last timestamp the stream carried). A page that was never on screen for
     /// any span is dropped rather than emitted with a zero-length one, which an
-    /// overlay would never paint.
+    /// overlay would never paint. An open-ended page went out when it went up.
     pub fn flush(&mut self, end_ns: u64) -> Option<TeletextCue> {
-        self.close(end_ns)
+        self.close(end_ns).filter(|_| self.open_ended.is_none())
     }
 
-    // when the page on screen went up, `None` while the screen is blank
-    pub(crate) fn shown_since(&self) -> Option<u64> {
-        self.open_pts.filter(|_| !self.render().is_empty())
+    // when the page on screen went up, `None` once its cue is sent and while the screen is blank
+    pub(crate) fn unsent_page_since(&self) -> Option<u64> {
+        self.open_pts
+            .filter(|_| self.open_ended.is_none() && self.visible_text().is_some())
+    }
+
+    fn visible_text(&self) -> Option<String> {
+        self.open_pts?;
+        Some(self.render()).filter(|text| !text.is_empty())
     }
 
     /// Drop the page being received, for a seek: the rows behind the last header
@@ -450,6 +481,7 @@ impl TeletextDecoder {
     pub fn reset(&mut self) {
         self.rows = [None; ROWS];
         self.open_pts = None;
+        self.set_open_ended(self.is_open_ended());
     }
 
     /// Route one line into the page being received, returning the cue it closed.
