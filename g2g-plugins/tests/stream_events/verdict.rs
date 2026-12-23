@@ -15,14 +15,7 @@ pub(crate) enum On {
 // why an element fails a scenario
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Reason {
-    // a bug, by the review that found it and the number of the finding
-    CaptionsReview(u8),
-    AudioReview(u8),
-    SecondAudioReview(u8),
-    VideoReview(u8),
-    SecondVideoReview(u8),
-    CoreReview(u8),
-    // a bug this test found
+    // a bug
     NewBug,
     Deliberate(Difference),
 }
@@ -37,11 +30,15 @@ pub(crate) enum Difference {
     // a filter's memory, a counter or a turn that a new position does not reset
     KeepsHistory,
     FillsTheGap,
+    // the delay of a picture is only known once the next one arrives
+    WaitsForNextPicture,
     // the timestamps count the samples sent
     CountsTimestamps,
     // events are in the bytes
     WritesEvents,
     RandomSizes,
+    // the caption on screen at a Flush is erased first, so the new ones come later
+    ErasesOldCaption,
     // a parser sends the last whole frame it holds at the Segment, and the same frames in all
     SendsHeldFrameEarly,
     // the timestamps go on after a restart, so there is no Flush to send

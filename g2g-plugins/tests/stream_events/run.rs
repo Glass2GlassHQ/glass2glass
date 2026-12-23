@@ -13,10 +13,11 @@ use g2g_core::runtime::{
 };
 use g2g_core::{
     AsyncElement, Caps, ConfigureOutcome, FrameTiming, G2gError, Graph, OutputSink, PadId,
-    PipelineClock, PipelinePacket, Segment,
+    PipelinePacket, Segment,
 };
 
 use super::media::Unit;
+use crate::raw_convert::ZeroClock;
 
 #[derive(Debug, Clone)]
 pub(crate) enum Step {
@@ -123,6 +124,9 @@ async fn settle(progress: &SharedProgress) {
     let mut seen = events();
     let mut quiet = 0;
     while quiet < QUIET_POLLS {
+        tokio::task::spawn_blocking(|| {})
+            .await
+            .expect("an empty job");
         tokio::task::yield_now().await;
         let now = events();
         quiet = if now == seen { quiet + 1 } else { 0 };
@@ -223,14 +227,6 @@ impl AsyncElement for PortSink {
         progress.events += 1;
         progress.ports[self.port][step].push(packet.into());
         core::future::ready(Ok(()))
-    }
-}
-
-struct ZeroClock;
-
-impl PipelineClock for ZeroClock {
-    fn now_ns(&self) -> u64 {
-        0
     }
 }
 

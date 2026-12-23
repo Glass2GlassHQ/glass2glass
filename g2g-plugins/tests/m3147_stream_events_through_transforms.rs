@@ -9,6 +9,8 @@ use g2g_core::runtime::Registry;
 use g2g_core::Caps;
 use g2g_plugins::registry::default_registry;
 
+#[path = "common/raw_convert.rs"]
+mod raw_convert;
 #[path = "common/registered_elements.rs"]
 mod registered_elements;
 mod stream_events;
@@ -21,13 +23,12 @@ use stream_events::scenario::{
     check, port_frames, whole, Compare, Scenario, ANY_STREAM, SCENARIOS,
 };
 use stream_events::verdict::Difference::{
-    ContinuesTimeline, CountsTimestamps, FillsTheGap, KeepsHistory, RandomSizes, RefusesNewCaps,
-    SendsHeldFrameEarly, WaitsForEos, WritesEvents, WritesOneFile,
+    ContinuesTimeline, CountsTimestamps, FillsTheGap, KeepsHistory, OwnTimeline, RandomSizes,
+    RefusesNewCaps, SendsHeldFrameEarly, WaitsForEos, WaitsForNextPicture, WritesEvents,
+    WritesOneFile,
 };
 use stream_events::verdict::On::{Every, Only};
-use stream_events::verdict::Reason::{
-    AudioReview, CoreReview, Deliberate, NewBug, SecondAudioReview, SecondVideoReview, VideoReview,
-};
+use stream_events::verdict::Reason::{Deliberate, NewBug};
 use stream_events::verdict::{known, Known, Verdicts};
 
 // settings that give an element something to do, each checked beside its defaults
@@ -63,7 +64,6 @@ const TAKES: &[(&str, &[&str])] = &[
 const TIMING_ONLY_PREFIXES: &[&str] = &["aacdec", "clockoverlay", "ffmpegaudiodec", "rtp"];
 
 const KNOWN: &[Known<Scenario>] = &[
-    known("aacparse", Scenario::SegmentBack, Every, AudioReview(10)),
     known("aacparse", Scenario::Gap, Every, NewBug),
     known(
         "aacparse",
@@ -71,7 +71,6 @@ const KNOWN: &[Known<Scenario>] = &[
         Every,
         Deliberate(SendsHeldFrameEarly),
     ),
-    known("ac3parse", Scenario::SegmentBack, Every, AudioReview(10)),
     known("ac3parse", Scenario::Gap, Every, NewBug),
     known(
         "ac3parse",
@@ -101,14 +100,6 @@ const KNOWN: &[Known<Scenario>] = &[
         Every,
         Deliberate(WritesOneFile),
     ),
-    known("aiffparse", Scenario::FlushingSeek, Every, CoreReview(1)),
-    known(
-        "aiffparse",
-        Scenario::PlayAgainAfterEos,
-        Every,
-        CoreReview(1),
-    ),
-    known("aiffparse", Scenario::RestartedFile, Every, CoreReview(1)),
     known(
         "apev2mux",
         Scenario::CapsChange,
@@ -120,12 +111,6 @@ const KNOWN: &[Known<Scenario>] = &[
         Scenario::SegmentBack,
         Every,
         Deliberate(WaitsForEos),
-    ),
-    known(
-        "audiobuffersplit",
-        Scenario::CapsChange,
-        Every,
-        AudioReview(4),
     ),
     known("audiobuffersplit", Scenario::Gap, Every, NewBug),
     known(
@@ -154,19 +139,7 @@ const KNOWN: &[Known<Scenario>] = &[
         Every,
         Deliberate(KeepsHistory),
     ),
-    known(
-        "audiorate",
-        Scenario::SegmentBack,
-        Every,
-        SecondAudioReview(6),
-    ),
     known("audiorate", Scenario::Gap, Every, Deliberate(FillsTheGap)),
-    known(
-        "audioresample samplerate=32000",
-        Scenario::CapsChange,
-        Every,
-        SecondAudioReview(17),
-    ),
     known(
         "audioresample samplerate=32000",
         Scenario::SegmentBack,
@@ -181,18 +154,14 @@ const KNOWN: &[Known<Scenario>] = &[
     known("audiowsinclimit", Scenario::CapsChange, Every, NewBug),
     known("audiowsinclimit", Scenario::SegmentBack, Every, NewBug),
     known("audiowsinclimit", Scenario::Gap, Every, NewBug),
-    known("auparse", Scenario::FlushingSeek, Every, CoreReview(1)),
-    known("auparse", Scenario::PlayAgainAfterEos, Every, CoreReview(1)),
-    known("auparse", Scenario::RestartedFile, Every, CoreReview(1)),
     known(
         "avenc_aac",
         Scenario::CapsChange,
         Every,
         Deliberate(RefusesNewCaps),
     ),
-    known("avenc_aac", Scenario::SegmentBack, Every, NewBug),
-    known("avenc_aac", Scenario::Gap, Every, AudioReview(8)),
-    known("avidemux", Scenario::RestartedFile, Every, CoreReview(1)),
+    known("avenc_aac", Scenario::Gap, Every, NewBug),
+    known("avenc_aac", Scenario::LoweredSegment, Every, NewBug),
     known("avimux", Scenario::CapsChange, Every, NewBug),
     known(
         "avimux",
@@ -278,20 +247,26 @@ const KNOWN: &[Known<Scenario>] = &[
         Every,
         Deliberate(RandomSizes),
     ),
+    known(
+        "combdetect",
+        Scenario::FlushingSeek,
+        Every,
+        Deliberate(KeepsHistory),
+    ),
+    known(
+        "combdetect",
+        Scenario::SegmentBack,
+        Every,
+        Deliberate(KeepsHistory),
+    ),
+    known(
+        "combdetect",
+        Scenario::PlayAgainAfterEos,
+        Every,
+        Deliberate(KeepsHistory),
+    ),
     known("deinterlace", Scenario::CapsChange, Every, NewBug),
     known("deinterlace", Scenario::Gap, Every, NewBug),
-    known(
-        "deinterleave",
-        Scenario::AnnouncedCaps,
-        Only(&["f32", "s16"]),
-        SecondAudioReview(3),
-    ),
-    known(
-        "deinterleave channel=0",
-        Scenario::AnnouncedCaps,
-        Only(&["f32", "s16"]),
-        SecondAudioReview(3),
-    ),
     known(
         "flacenc",
         Scenario::FlushingSeek,
@@ -301,7 +276,6 @@ const KNOWN: &[Known<Scenario>] = &[
     known("ffmpegdec", Scenario::Gap, Every, NewBug),
     known("flacenc", Scenario::SegmentBack, Every, NewBug),
     known("flacenc", Scenario::Gap, Every, NewBug),
-    known("flacparse", Scenario::SegmentBack, Every, AudioReview(10)),
     known("flacparse", Scenario::Gap, Every, NewBug),
     known(
         "flacparse",
@@ -364,21 +338,15 @@ const KNOWN: &[Known<Scenario>] = &[
         Every,
         Deliberate(WritesOneFile),
     ),
-    known("h264ccextractor", Scenario::Gap, Every, NewBug),
     known(
-        "h264parse",
-        Scenario::SegmentBack,
-        Only(&["h264", "h264-captions"]),
-        SecondVideoReview(2),
+        "gifenc",
+        Scenario::Gap,
+        Every,
+        Deliberate(WaitsForNextPicture),
     ),
+    known("h264ccextractor", Scenario::Gap, Every, NewBug),
     known("h265ccextractor", Scenario::Gap, Every, NewBug),
     known(
-        "h265parse",
-        Scenario::SegmentBack,
-        Every,
-        SecondVideoReview(2),
-    ),
-    known(
         "id3demux",
         Scenario::FlushingSeek,
         Every,
@@ -408,16 +376,8 @@ const KNOWN: &[Known<Scenario>] = &[
         Every,
         Deliberate(WritesOneFile),
     ),
-    known("interlace", Scenario::SegmentBack, Every, VideoReview(8)),
-    known(
-        "interlace field-pattern=2:3",
-        Scenario::SegmentBack,
-        Every,
-        VideoReview(8),
-    ),
-    known("ivfdemux", Scenario::FlushingSeek, Every, NewBug),
-    known("ivfdemux", Scenario::PlayAgainAfterEos, Every, NewBug),
-    known("ivfdemux", Scenario::RestartedFile, Every, NewBug),
+    known("ivtc", Scenario::CapsChange, Every, NewBug),
+    known("ivtc", Scenario::Gap, Every, NewBug),
     known("jpegparse", Scenario::FlushingSeek, Every, NewBug),
     known("jpegparse", Scenario::SegmentBack, Every, NewBug),
     known("jpegparse", Scenario::PlayAgainAfterEos, Every, NewBug),
@@ -436,12 +396,6 @@ const KNOWN: &[Known<Scenario>] = &[
     ),
     known(
         "mpegaudioparse",
-        Scenario::SegmentBack,
-        Every,
-        AudioReview(10),
-    ),
-    known(
-        "mpegaudioparse",
         Scenario::PlayAgainAfterEos,
         Only(&["mp3-file"]),
         NewBug,
@@ -453,14 +407,6 @@ const KNOWN: &[Known<Scenario>] = &[
         Every,
         Deliberate(SendsHeldFrameEarly),
     ),
-    known("mpegpsdemux", Scenario::RestartedFile, Every, NewBug),
-    known(
-        "mpegvideoparse",
-        Scenario::SegmentBack,
-        Every,
-        SecondVideoReview(2),
-    ),
-    known("multipartdemux", Scenario::FlushingSeek, Every, NewBug),
     known(
         "multipartmux",
         Scenario::SegmentBack,
@@ -480,7 +426,8 @@ const KNOWN: &[Known<Scenario>] = &[
         Every,
         Deliberate(KeepsHistory),
     ),
-    known("opusenc", Scenario::Gap, Every, AudioReview(8)),
+    known("opusenc", Scenario::Gap, Every, NewBug),
+    known("opusenc", Scenario::LoweredSegment, Every, NewBug),
     known("pngparse", Scenario::PlayAgainAfterEos, Every, NewBug),
     known("rawaudioparse", Scenario::FlushingSeek, Every, NewBug),
     known("rawaudioparse", Scenario::PlayAgainAfterEos, Every, NewBug),
@@ -567,6 +514,36 @@ const KNOWN: &[Known<Scenario>] = &[
         Deliberate(WaitsForEos),
     ),
     known(
+        "togglerecord record=true",
+        Scenario::FlushingSeek,
+        Only(&["h264-bframes", "rgba", "s16", "text"]),
+        Deliberate(OwnTimeline),
+    ),
+    known(
+        "togglerecord record=true",
+        Scenario::PlayAgainAfterEos,
+        Only(&["h264-bframes", "rgba", "s16", "text"]),
+        Deliberate(OwnTimeline),
+    ),
+    known(
+        "togglerecord record=true",
+        Scenario::SegmentBack,
+        Every,
+        Deliberate(OwnTimeline),
+    ),
+    known(
+        "togglerecord record=true",
+        Scenario::LoweredSegment,
+        Every,
+        Deliberate(OwnTimeline),
+    ),
+    known(
+        "togglerecord record=true",
+        Scenario::Gap,
+        Only(&["h264-bframes"]),
+        Deliberate(OwnTimeline),
+    ),
+    known(
         "tsdemux",
         Scenario::RestartedFile,
         Every,
@@ -593,13 +570,6 @@ const KNOWN: &[Known<Scenario>] = &[
         Deliberate(FillsTheGap),
     ),
     known(
-        "videorate framerate=10/1 drop-only=true",
-        Scenario::SegmentBack,
-        Every,
-        VideoReview(2),
-    ),
-    known("vorbisparse", Scenario::SegmentBack, Every, AudioReview(10)),
-    known(
         "wavenc",
         Scenario::FlushingSeek,
         Every,
@@ -617,7 +587,6 @@ const KNOWN: &[Known<Scenario>] = &[
         Every,
         Deliberate(WritesOneFile),
     ),
-    known("wavparse", Scenario::RestartedFile, Every, CoreReview(1)),
     known(
         "webvttenc",
         Scenario::FlushingSeek,
@@ -648,9 +617,6 @@ const KNOWN: &[Known<Scenario>] = &[
         Every,
         Deliberate(WaitsForEos),
     ),
-    known("y4mdec", Scenario::FlushingSeek, Every, CoreReview(1)),
-    known("y4mdec", Scenario::PlayAgainAfterEos, Every, CoreReview(1)),
-    known("y4mdec", Scenario::RestartedFile, Every, CoreReview(1)),
     known(
         "y4menc",
         Scenario::FlushingSeek,
@@ -675,6 +641,18 @@ const KNOWN: &[Known<Scenario>] = &[
         Every,
         Deliberate(KeepsHistory),
     ),
+    known("lamemp3enc", Scenario::Gap, Every, NewBug),
+    known("lamemp3enc", Scenario::LoweredSegment, Every, NewBug),
+    known("openh264dec", Scenario::CapsChange, Every, NewBug),
+    known("openh264dec", Scenario::SegmentBack, Every, NewBug),
+    known("openh264dec", Scenario::Gap, Every, NewBug),
+    known("openh264enc", Scenario::FlushingSeek, Every, NewBug),
+    known("openh264enc", Scenario::SegmentBack, Every, NewBug),
+    known("openh264enc", Scenario::PlayAgainAfterEos, Every, NewBug),
+    known("vpxenc", Scenario::CapsChange, Every, NewBug),
+    known("vpxenc", Scenario::SegmentBack, Every, NewBug),
+    known("vpxenc", Scenario::Gap, Every, NewBug),
+    known("x264enc", Scenario::SegmentBack, Every, NewBug),
 ];
 
 fn build(registry: &Registry, line: &str) -> Box<dyn DynAsyncElement> {

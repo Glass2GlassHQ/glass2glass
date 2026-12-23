@@ -18,6 +18,8 @@ use super::verdict::Verdicts;
 pub(crate) fn block_on<T>(future: impl Future<Output = T>) -> T {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
+        // `settle` waits for the elements that convert on tokio's blocking pool by queueing behind them
+        .max_blocking_threads(1)
         .build()
         .expect("a runtime")
         .block_on(future)

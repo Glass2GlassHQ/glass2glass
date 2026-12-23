@@ -7,6 +7,8 @@
 use g2g_core::Caps;
 use g2g_plugins::registry::default_registry;
 
+#[path = "common/raw_convert.rs"]
+mod raw_convert;
 #[path = "common/registered_elements.rs"]
 mod registered_elements;
 mod stream_events;
@@ -18,10 +20,11 @@ use stream_events::media::{all_media, Media};
 use stream_events::run::{run_in_graph, Subject};
 use stream_events::scenario::{port_frames, Compare, Scenario, SCENARIOS};
 use stream_events::verdict::Difference::{
-    ForwardsEveryInput, OwnTimeline, PlaysInputsInTurn, RefusesNewCaps, WritesOneFile,
+    ErasesOldCaption, ForwardsEveryInput, OwnTimeline, PlaysInputsInTurn, RefusesNewCaps,
+    WritesOneFile,
 };
 use stream_events::verdict::On::{Every, Only};
-use stream_events::verdict::Reason::{CaptionsReview, Deliberate, NewBug, VideoReview};
+use stream_events::verdict::Reason::{Deliberate, NewBug};
 use stream_events::verdict::{known, Known, Verdicts};
 
 // the streams on the two inputs
@@ -72,17 +75,29 @@ const KNOWN: &[Known<Scenario>] = &[
         Deliberate(WritesOneFile),
     ),
     known(
-        "alphacombine",
-        Scenario::FlushingSeek,
-        Only(&["i420+gray8 led by the first", "i420+i420 led by the first"]),
-        NewBug,
-    ),
-    known("alphacombine", Scenario::SegmentBack, Every, VideoReview(9)),
-    known(
         "atscmux",
         Scenario::FlushingSeek,
         Every,
         Deliberate(WritesOneFile),
+    ),
+    known("audiointerleave", Scenario::FlushingSeek, Every, NewBug),
+    known(
+        "audiointerleave",
+        Scenario::SegmentBack,
+        Every,
+        Deliberate(OwnTimeline),
+    ),
+    known(
+        "audiointerleave",
+        Scenario::Gap,
+        Every,
+        Deliberate(OwnTimeline),
+    ),
+    known(
+        "audiointerleave",
+        Scenario::LoweredSegment,
+        Every,
+        Deliberate(OwnTimeline),
     ),
     known("audiomixer", Scenario::FlushingSeek, Every, NewBug),
     known(
@@ -105,14 +120,13 @@ const KNOWN: &[Known<Scenario>] = &[
         Every,
         Deliberate(WritesOneFile),
     ),
-    known("ccinsert", Scenario::FlushingSeek, Every, CaptionsReview(5)),
-    known("ccinsert", Scenario::SegmentBack, Every, NewBug),
     known(
-        "cea608mux",
+        "ccinsert",
         Scenario::FlushingSeek,
         Every,
-        CaptionsReview(11),
+        Deliberate(ErasesOldCaption),
     ),
+    known("ccinsert", Scenario::SegmentBack, Every, NewBug),
     known("cea608mux", Scenario::SegmentBack, Every, NewBug),
     known("cea608mux", Scenario::Gap, Every, Deliberate(OwnTimeline)),
     known(
@@ -242,7 +256,6 @@ const KNOWN: &[Known<Scenario>] = &[
         Deliberate(RefusesNewCaps),
     ),
     known("smpte", Scenario::FlushingSeek, Every, NewBug),
-    known("smpte", Scenario::SegmentBack, Every, VideoReview(10)),
     known("smpte", Scenario::Gap, Every, Deliberate(OwnTimeline)),
     known("streammux", Scenario::CapsChange, Every, NewBug),
     known(
@@ -266,7 +279,6 @@ const KNOWN: &[Known<Scenario>] = &[
         NewBug,
     ),
     known("streammux", Scenario::Gap, Every, Deliberate(OwnTimeline)),
-    known("subpictureoverlay", Scenario::CapsChange, Every, NewBug),
     known(
         "subpictureoverlay",
         Scenario::FlushingSeek,
@@ -274,12 +286,6 @@ const KNOWN: &[Known<Scenario>] = &[
         NewBug,
     ),
     known("textoverlay", Scenario::SegmentBack, Every, NewBug),
-    known(
-        "videocompare",
-        Scenario::CapsChange,
-        Every,
-        Deliberate(RefusesNewCaps),
-    ),
     known(
         "videocompare",
         Scenario::Gap,

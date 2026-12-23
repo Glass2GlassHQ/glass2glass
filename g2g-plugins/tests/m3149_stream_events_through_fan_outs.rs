@@ -8,19 +8,22 @@ use g2g_core::runtime::{DynMultiOutputElement, PadKind, PadRequest, Registry};
 use g2g_core::Caps;
 use g2g_plugins::registry::default_registry;
 
+#[path = "common/raw_convert.rs"]
+mod raw_convert;
 #[path = "common/registered_elements.rs"]
 mod registered_elements;
 mod stream_events;
 
+use raw_convert::fixture;
 use registered_elements::{needs_a_gpu, needs_a_peer};
 use stream_events::jobs::{block_on, block_on_caught, on_every_core};
-use stream_events::media::{all_media, fixture_path, Media};
+use stream_events::media::{all_media, Media};
 use stream_events::run::{run_in_graph, Step, Subject};
 use stream_events::scenario::ANY_STREAM;
 use stream_events::scenario::{check, port_frames, whole, Compare, Scenario, SCENARIOS};
 use stream_events::verdict::Difference::{ContinuesTimeline, KeepsHistory};
 use stream_events::verdict::On::{Every, Only};
-use stream_events::verdict::Reason::{CoreReview, Deliberate};
+use stream_events::verdict::Reason::Deliberate;
 use stream_events::verdict::{known, Known, Verdicts};
 
 const OUTPUTS: usize = 2;
@@ -28,7 +31,6 @@ const OUTPUTS: usize = 2;
 const TAKES_ANY: &[&str] = &["framesplit", "output-selector", "roundrobin"];
 
 const KNOWN: &[Known<Scenario>] = &[
-    known("avidemux", Scenario::RestartedFile, Every, CoreReview(1)),
     known(
         "roundrobin",
         Scenario::SegmentBack,
@@ -61,7 +63,7 @@ fn demuxer_of_file(
     name: &str,
     media: &Media,
 ) -> Option<Box<dyn DynMultiOutputElement>> {
-    let location = fixture_path(media.fixture?);
+    let location = fixture(media.fixture?);
     let pads = [PadKind::Video, PadKind::Audio].map(|kind| PadRequest { kind, index: 0 });
     registry
         .demux_select_hooks()

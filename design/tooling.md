@@ -713,7 +713,7 @@ restarted byte source sends. A fan-in gets each event on either input first. New
 are covered once they are registered, unless none of the streams in `stream_events/media.rs`
 fits them. The tests print the names of those.
 
-`KNOWN` in each file lists the element and scenario pairs that fail, with the review finding,
-`NewBug`, or the reason for a deliberate difference. The test fails for a pair that is not
+`KNOWN` in each file lists the element and scenario pairs that fail, with `NewBug` or the
+reason for a deliberate difference. The test fails for a pair that is not
 listed and for a listed pair that passes. GPU elements and elements with a network peer are
 left out.

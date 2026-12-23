@@ -2,9 +2,8 @@
 //
 // SPDX-License-Identifier: MPL-2.0
 
-use std::path::PathBuf;
-
 use g2g_core::runtime::Registry;
+use g2g_core::time::ticks_to_ns;
 use g2g_core::{
     AudioFormat, BayerFormat, BayerPattern, BayerSampleFormat, ByteStreamEncoding, Caps,
     ClosedCaptionFormat, FrameTiming, PropValue, Rate, RawVideoFormat, TextFormat, VideoCodec,
@@ -12,6 +11,7 @@ use g2g_core::{
 use g2g_plugins::typefind::{elementary_audio_caps, elementary_video_caps};
 
 use super::run::{run_transform, Event, Step};
+use crate::raw_convert::read_fixture;
 use crate::registered_elements::{audio_caps, raw_video_caps};
 
 #[derive(Debug, Clone)]
@@ -92,21 +92,13 @@ const HEIGHT: usize = 48;
 const CHANGED_WIDTH: usize = 48;
 const CHANGED_HEIGHT: usize = 32;
 
-fn frame_len(format: RawVideoFormat, width: usize, height: usize) -> usize {
-    match format {
-        RawVideoFormat::I420 | RawVideoFormat::Nv12 => width * height * 3 / 2,
-        RawVideoFormat::Gray8 | RawVideoFormat::Bayer(_) => width * height,
-        RawVideoFormat::Rgb8 => width * height * 3,
-        RawVideoFormat::Yuyv => width * height * 2,
-        RawVideoFormat::Rgba8 | RawVideoFormat::Bgra8 | RawVideoFormat::Argb8 => width * height * 4,
-        other => panic!("no generated frames for {other:?}"),
-    }
-}
-
 fn pictures(format: RawVideoFormat, width: usize, height: usize) -> Vec<Unit> {
+    let frame_len = format
+        .unpadded_frame_bytes(width as u32, height as u32)
+        .expect("a small picture") as usize;
     (0..VIDEO_FRAMES)
         .map(|index| {
-            let bytes = (0..frame_len(format, width, height))
+            let bytes = (0..frame_len)
                 .map(|offset| (offset * 7 + offset / width * 3 + index * 29) as u8)
                 .collect();
             let pts_ns = index as u64 * VIDEO_FRAME_NS;
@@ -155,7 +147,7 @@ fn sample_bytes(format: AudioFormat, value: f64) -> Vec<u8> {
 }
 
 fn tone(format: AudioFormat, channels: u8, sample_rate: u32) -> Vec<Unit> {
-    let time_ns = |sample: u64| sample * 1_000_000_000 / u64::from(sample_rate);
+    let time_ns = |sample: u64| ticks_to_ns(sample, sample_rate);
     (0..AUDIO_BUFFERS)
         .map(|buffer| {
             let first = buffer * SAMPLES_PER_BUFFER;
@@ -201,12 +193,6 @@ fn pcm(name: &'static str, format: AudioFormat, channels: u8, rates: [u32; 2]) -
 
 const PIECE_LEN: usize = 1021;
 
-pub(crate) fn fixture_path(name: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures")
-        .join(name)
-}
-
 fn pieces(bytes: &[u8]) -> Vec<Unit> {
     bytes
         .chunks(PIECE_LEN)
@@ -233,11 +219,9 @@ fn file(name: &'static str, caps: Caps, bytes: &[u8]) -> Media {
 }
 
 fn fixture_file(name: &'static str, caps: Caps, fixture: &'static str) -> Media {
-    let path = fixture_path(fixture);
-    let bytes = std::fs::read(&path).unwrap_or_else(|error| panic!("{path:?}: {error}"));
     Media {
         fixture: Some(fixture),
-        ..file(name, caps, &bytes)
+        ..file(name, caps, &read_fixture(fixture))
     }
 }
 
