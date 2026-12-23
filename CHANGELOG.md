@@ -6,6 +6,8 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M3057: `teletextdec open-ended=true` sends a page when it goes up, so an overlay does not hold the pictures.
+- M3056: `qtdemux` seeks each track to the target on its own edit list, so sound and subtitles stay in sync after a seek.
 - M3051: `tsdemux`, `deinterlace`, `videorate` and `scaletempo` send the frames they hold before a new segment.
 - M3050: `audioconvert` ahead of an encoder takes a mono stream in another sample format.
 - M3049: `mpegpsdemux` reads the program stream map, for H.264 video and AAC audio.
