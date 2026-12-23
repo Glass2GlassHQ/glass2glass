@@ -356,7 +356,7 @@ fn parse_http_date(text: &str) -> Option<f64> {
     let day: u32 = fields.next()?.parse().ok()?;
     let month_name = fields.next()?;
     let month = MONTHS.iter().position(|&m| m == month_name)?;
-    let year: i64 = fields.next()?.parse().ok()?;
+    let year: u32 = fields.next()?.parse().ok()?;
     let mut clock = fields.next()?.split(':');
     let hour: u32 = clock.next()?.parse().ok()?;
     let minute: u32 = clock.next()?.parse().ok()?;
@@ -368,7 +368,7 @@ fn parse_http_date(text: &str) -> Option<f64> {
         return None;
     }
     let month = u32::try_from(month + 1).ok()?;
-    let days = days_from_civil(year, month, day);
+    let days = days_from_civil(year.into(), month, day);
     Some((days * 86_400 + i64::from(hour * 3_600 + minute * 60 + second)) as f64)
 }
 
@@ -385,6 +385,10 @@ mod tests {
         assert_eq!(parse_http_date(HTTP_DATE), Some(HTTP_DATE_UNIX));
         assert_eq!(parse_http_date("Sun, 06 Nov 1994 08:49:37 PST"), None);
         assert_eq!(parse_http_date("Sunday, 06-Nov-94 08:49:37 GMT"), None);
+        assert_eq!(
+            parse_http_date("Sun, 06 Nov 92372036854775807 08:49:37 GMT"),
+            None
+        );
     }
 
     #[test]
