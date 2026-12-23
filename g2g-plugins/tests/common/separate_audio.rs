@@ -198,8 +198,17 @@ pub(crate) async fn package(
     audio_languages: &[&str],
 ) -> String {
     let inputs = mux_tracks(encoding, tracks, audio_languages).await;
+    write_dash(dir, encoding, &inputs).await
+}
+
+// an AdaptationSet for each of `inputs`, muxed streams of `encoding`
+pub(crate) async fn write_dash(
+    dir: &Path,
+    encoding: ByteStreamEncoding,
+    inputs: &[Vec<(Vec<u8>, FrameTiming)>],
+) -> String {
     let mut sink = dash_sink(dir, inputs.len(), 1);
-    feed_segments(&mut sink, encoding, &inputs).await;
+    feed_segments(&mut sink, encoding, inputs).await;
     end_inputs(&mut sink, inputs.len()).await;
     file_uri(&dir.join("dash.mpd"))
 }
@@ -265,14 +274,24 @@ pub(crate) fn registry_with_clock_sink() -> Registry {
 
 // every frame of each kind that `line`, with {sink} for each sink, presents
 pub(crate) async fn presented_frames(line: &str) -> BTreeMap<&'static str, Vec<FirstFrame>> {
+    presented_by(async {
+        try_run(
+            &registry_with_clock_sink(),
+            &line.replace("{sink}", CLOCK_SINK),
+        )
+        .await
+        .unwrap();
+    })
+    .await
+}
+
+// every frame of each kind that the `FirstFrameClock` sinks of `run` present
+pub(crate) async fn presented_by(
+    run: impl Future<Output = ()>,
+) -> BTreeMap<&'static str, Vec<FirstFrame>> {
     let _one_run = ONE_RUN.lock().await;
     PRESENTED.lock().unwrap().clear();
-    try_run(
-        &registry_with_clock_sink(),
-        &line.replace("{sink}", CLOCK_SINK),
-    )
-    .await
-    .unwrap();
+    run.await;
     let presented = PRESENTED.lock().unwrap();
     presented.clone()
 }

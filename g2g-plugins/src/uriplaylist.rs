@@ -20,8 +20,9 @@ use g2g_core::fanout::{
 };
 use g2g_core::log::{short_type_name, LogName, LogSource};
 use g2g_core::runtime::{
-    apply_props, join_until_error, link, select2, DynMultiOutputElement, DynSourceLoop, Either,
-    ParseError, Registry, SenderSink, UriError, UriFanout, UriFanoutHead, UriFanoutPort,
+    apply_props, join_until_error, link, select2, ContentKeyStore, DynMultiOutputElement,
+    DynSourceLoop, Either, ParseError, Registry, SenderSink, UriError, UriFanout, UriFanoutHead,
+    UriFanoutPort,
 };
 use g2g_core::stream::StreamType;
 use g2g_core::{
@@ -91,6 +92,16 @@ struct ItemPart {
     ports: usize,
 }
 
+// the graph holds no node for an item's source and demuxer, so the runtime cannot join their content keys
+fn share_content_keys(
+    source: &mut Box<dyn DynSourceLoop>,
+    slot: Option<&mut Option<ContentKeyStore>>,
+) {
+    if let Some(slot) = slot {
+        *slot = source.share_content_keys();
+    }
+}
+
 struct PlaylistItem {
     // one for each source, as separate audio has
     parts: Vec<ItemPart>,
@@ -109,7 +120,12 @@ impl PlaylistItem {
             let mut ports = Vec::new();
             for fanout in core::iter::once(fanout).chain(other_sources) {
                 let reader = match fanout.head {
-                    UriFanoutHead::Demux { source, demux, .. } => {
+                    UriFanoutHead::Demux {
+                        mut source,
+                        mut demux,
+                        ..
+                    } => {
+                        share_content_keys(&mut source, demux.content_key_slot());
                         ItemReader::Demuxed { source, demux }
                     }
                     UriFanoutHead::FanoutSource { source, .. } => ItemReader::Session(source),
@@ -140,7 +156,7 @@ impl PlaylistItem {
                 .parser_name(&built.caps)
                 .map(|parser| (parser, Vec::new(), built.caps.clone())),
         };
-        let (framer, caps) = match framed {
+        let (mut framer, caps) = match framed {
             Some((name, props, caps)) => {
                 let mut framer = registry
                     .make_element(name)
@@ -153,12 +169,12 @@ impl PlaylistItem {
         if matches!(caps, Caps::ByteStream { .. }) {
             return Err(ParseError::no_decode_chain(&caps));
         }
+        let mut source = built.source;
+        let key_slot = framer.as_mut().and_then(|framer| framer.content_key_slot());
+        share_content_keys(&mut source, key_slot);
         Ok(Self {
             parts: Vec::from([ItemPart {
-                reader: ItemReader::SingleStream {
-                    source: built.source,
-                    framer,
-                },
+                reader: ItemReader::SingleStream { source, framer },
                 ports: 1,
             }]),
             ports: Vec::from([UriFanoutPort {

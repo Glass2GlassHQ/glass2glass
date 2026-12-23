@@ -276,6 +276,8 @@ libraries installed.
 - `playbin` on a live MPD with its audio in a separate AdaptationSet: one playback rate
   for both `dashsrc`. Each works out its own, so the sound can be off by up to a few
   hundred milliseconds while they catch up.
+- `fallbacksrc` and `gapless_playbin` on an encrypted playlist or MPD: give the demuxer
+  the content keys of the source it wraps, and of each source that follows it.
 - `g2g-discover --mpd`: a trick mode AdaptationSet for fMP4 I-frame ranges that end
   inside an `mdat`, which needs new segment files with one whole fragment each.
 - `mp4mux key-server-aws-credentials`: profiles with `role_arn`, `sso_session` or

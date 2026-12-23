@@ -636,6 +636,7 @@ mod factory {
     use crate::property::{
         format_specs, ElementMetadata, PropError, PropKind, PropValue, PropertySpec,
     };
+    use crate::runtime::content_keys::share_content_keys;
     use crate::runtime::item_decoder::ItemDecoder;
     use crate::runtime::launch::ParseError;
     use crate::runtime::{
@@ -3739,6 +3740,7 @@ mod factory {
                 }
             };
             self.decodebin_port(&mut graph, from, snk, &port, target, max_depth)?;
+            share_content_keys(&mut graph);
             Ok(graph)
         }
 

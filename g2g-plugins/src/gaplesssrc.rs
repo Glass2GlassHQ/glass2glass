@@ -41,7 +41,7 @@ use g2g_core::runtime::{
 };
 use g2g_core::{
     stream_time_ns, AsyncElement, Caps, ConfigureOutcome, Frame, G2gError, Graph, OutputSink,
-    PipelinePacket, PushOutcome, Segment,
+    PipelinePacket, PropValue, PushOutcome, Segment,
 };
 
 use crate::audioframe::framed_duration_ns;
@@ -119,6 +119,10 @@ impl SourceLoop for GaplessSrc {
         let outcome = src.configure_pipeline(absolute_caps)?;
         self.configured = true;
         Ok(outcome)
+    }
+
+    fn get_property(&self, name: &str) -> Option<PropValue> {
+        self.current.as_ref()?.get_property(name)
     }
 
     fn run<'a>(&'a mut self, out: &'a mut dyn OutputSink) -> Self::RunFuture<'a> {

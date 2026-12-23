@@ -3792,7 +3792,15 @@ fn dash_first_media(source: DashSrc) -> Vec<FirstMedia> {
         .unwrap_or_default()
 }
 
-// None also for an encrypted stream, whose keys can come from the license server the MPD names during the run
+// `dashsrc` and `hlssrc` hand the demuxer behind them the keys their manifest names, so it needs none set on it
+#[cfg(any(feature = "dash", feature = "hls"))]
+fn keyed_by_manifest(mut listed: ContainerStreams) -> ContainerStreams {
+    for stream in &mut listed.streams {
+        stream.encrypted = false;
+    }
+    listed
+}
+
 #[cfg(feature = "dash")]
 pub fn dash_streams(uri: &str, props: &[(String, String)]) -> Option<ContainerStreams> {
     let mut source = mpd_source(uri)?;
@@ -3805,10 +3813,9 @@ pub fn dash_streams(uri: &str, props: &[(String, String)]) -> Option<ContainerSt
         ByteStreamEncoding::MpegTs => ts_streams(&media.bytes),
         _ => movie_streams(uri, &media.bytes),
     }
-    .filter(|listed| listed.streams.iter().all(|stream| !stream.encrypted))
+    .map(keyed_by_manifest)
 }
 
-// None also for an encrypted stream, whose keys the playlist names during the run
 #[cfg(feature = "hls")]
 pub fn hls_streams(uri: &str, props: &[(String, String)]) -> Option<ContainerStreams> {
     use crate::hlssrc::{HlsSrc, HLSSRC};
@@ -3826,10 +3833,8 @@ pub fn hls_streams(uri: &str, props: &[(String, String)]) -> Option<ContainerStr
     let mut listed = match encoding {
         ByteStreamEncoding::MpegTs => ts_streams(&bytes),
         _ => movie_streams(uri, &bytes),
-    }?;
-    if listed.streams.iter().any(|stream| stream.encrypted) {
-        return None;
     }
+    .map(keyed_by_manifest)?;
     // another variant or an ad can carry the codec under another PID or track id
     for stream in &mut listed.streams {
         stream.props.retain(|(key, _)| key == "stream");

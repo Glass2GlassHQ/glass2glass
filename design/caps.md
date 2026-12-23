@@ -1018,11 +1018,12 @@ plugs from that stream's caps. `fmp4demux` also accepts the whole-file
 `dashsrc` and `hlssrc` have a `ManifestSource` hook in place of a file's. The URI
 handlers declare MPEG-TS for every playlist and ISO-BMFF for every MPD, so
 `uridecodebin`, the single-stream forms of `playbin` and `fallbacksrc`,
-`uriplaylistbin` and `uritranscodebin` take the demuxer and the codec from this hook. It fetches the
+`gapless_playbin`, `uriplaylistbin` and `uritranscodebin` take the demuxer and the codec from this hook. It fetches the
 init segment or the first MPEG-TS segment under the element's properties and lists its
 streams. For a playlist the selection has the codec and no PID or track ID, since
-another variant or an ad can carry the codec under another one. A playlist or MPD with
-encrypted streams is not listed.
+another variant or an ad can carry the codec under another one. Encrypted streams are
+listed as clear ones are, because the source gives the demuxer the keys its manifest
+names (`m3225_playlist_container_caps`).
 A `wav_primary_stream` hook plugs `wavparse` from the `fmt ` chunk's real format,
 so an IMA ADPCM WAV gets `adpcmdec`. A `mp4_primary_stream` sibling does the
 same for MP4, sniffing the `moov` and naming `qtdemux stream=aac` so an audio-only
@@ -1165,8 +1166,8 @@ as before.
   properties (`content-type=audio` picks an audio one), or its first
   segment when that is MPEG-TS, and `dashsrc location=X ! decodebin` and
   `uridecodebin uri=X` then plug `qtdemux` or `tsdemux` with that track, an H.265
-  tile set included. It declines an encrypted track, whose keys can come from the MPD's license server during the
-  run, and both then plug `fmp4demux`. `dash_playbin` and `dash_uri_fanout` build
+  tile set included, and an encrypted track, whose keys can come from the MPD's license
+  server during the run. `dash_playbin` and `dash_uri_fanout` build
   the `playbin` and named-pad forms from the same media. Both play a separate
   audio AdaptationSet from a second `dashsrc`, which `uridecodebin name=d` leaves out
   when no branch reads its pad. `#audio-lang=fr` on the URI picks
