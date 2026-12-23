@@ -1213,6 +1213,12 @@ fn named_css_color(name: &str) -> Option<[u8; 4]> {
         "cyan" | "aqua" => [0, 255, 255, 255],
         "magenta" | "fuchsia" => [255, 0, 255, 255],
         "gray" | "grey" => [128, 128, 128, 255],
+        "silver" => [192, 192, 192, 255],
+        "maroon" => [128, 0, 0, 255],
+        "purple" => [128, 0, 128, 255],
+        "olive" => [128, 128, 0, 255],
+        "navy" => [0, 0, 128, 255],
+        "teal" => [0, 128, 128, 255],
         _ => return None,
     })
 }
@@ -3764,13 +3770,13 @@ mod tests {
         let cues = parse_ttml(TTML_REGIONS);
         assert_eq!(cues.len(), 4);
         // The div's region: bottom-anchored and reaching the frame edge, so the
-        // cue keeps the auto bottom stack; centred within 10%..90%.
+        // cue keeps the auto bottom stack; TTML starts text at the region's left edge.
         assert_eq!(
             cues[0].settings,
             CueSettings {
-                position: Some(50),
+                position: Some(10),
                 line: None,
-                align: TextAlign::Center,
+                align: TextAlign::Start,
                 ..CueSettings::default()
             }
         );

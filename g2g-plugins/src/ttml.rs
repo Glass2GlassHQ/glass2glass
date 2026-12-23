@@ -188,6 +188,12 @@ struct Area {
     vertical: Option<WritingMode>,
 }
 
+impl Area {
+    fn is_placed(&self) -> bool {
+        self.origin.is_some() || self.extent.is_some()
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum DisplayAlign {
     #[default]
@@ -753,6 +759,9 @@ impl<'a> Walk<'a> {
     fn cue_in(&self, paragraph: &Paragraph, region: &StyleSet, shown: Range<u64>) -> Cue {
         let base = region.inherited.clone().under(&paragraph.element.style);
         let mut settings = self.settings(&base);
+        if base.text_align.is_none() && region.area.is_placed() {
+            settings.align = TextAlign::Start;
+        }
         let mut text = String::new();
         let mut spans = Vec::new();
         let mut keeps_space = false;
@@ -888,7 +897,7 @@ fn nested_window(
 fn place(settings: &mut CueSettings, region: &StyleSet, text: &str, font_frame_fraction: f32) {
     let own = &region.area;
     settings.vertical = own.vertical.unwrap_or_default();
-    if own.origin.is_none() && own.extent.is_none() {
+    if !own.is_placed() {
         return;
     }
     let (x, y) = own.origin.unwrap_or_default();
