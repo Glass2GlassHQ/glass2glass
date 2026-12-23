@@ -52,11 +52,11 @@ use crate::demuxstreams::{confirm_selection, map_ports, take_selection};
 #[cfg(feature = "mp4-cenc")]
 use crate::fmp4::SampleDecrypt;
 use crate::fmp4::{
-    clip_stored_pcm, edit_track_samples, moov_holds_samples, movie_duration_ns, parse_all_tracks,
-    parse_chapters, parse_fragments_multi, parse_whole_file, prepend_param_sets,
+    clip_stored_pcm, edit_track_samples, moof_samples, moov_holds_samples, movie_duration_ns,
+    parse_all_tracks, parse_chapters, parse_fragments_multi, parse_whole_file, prepend_param_sets,
     progressive_track_indexes, starts_with_param_set, track_fragment_framerate_q16,
-    track_framerate_q16, unsupported_pcm_layout, vorbis_headers, FragmentStarts,
-    ProgressiveTrackIndex, Sample, StoredSample, TrackHeader, TrackKind,
+    track_framerate_q16, unsupported_pcm_layout, vorbis_headers, FragmentSampleTiming,
+    FragmentStarts, ProgressiveTrackIndex, Sample, StoredSample, TrackHeader, TrackKind,
 };
 use crate::h265tilesplit::DroppedTiles;
 use crate::mp4box::{boxes_at, find_box, parse_ilst_tags, BOX_HEADER_LEN};
@@ -509,6 +509,7 @@ pub struct Mp4DemuxN {
     // where the earliest forwarded track starts on the presentation timeline, so the ports keep one origin
     presentation_start_ns: Option<u64>,
     port_first_presented_ns: Vec<Option<u64>>,
+    noted_unlinked: Vec<u32>,
     segment_sent: Vec<Segment>,
     seek: DemuxSeek<Sample>,
     duration_ns: Option<u64>,
@@ -542,6 +543,56 @@ fn presented_pts_ns(track: &TrackHeader, stored: &StoredSample) -> u64 {
 // past the track's edit-list start, 0 for a sample the edit list cuts before it
 fn presentation_time_ns(track: &TrackHeader, pts_ns: u64) -> u64 {
     pts_ns.saturating_sub(track.presentation_segment().start)
+}
+
+// the earliest time a track's samples in `data` present at, read from the sample tables or the fragments
+pub(crate) fn earliest_presentation_ns(
+    data: &[u8],
+    base_offset: u64,
+    track: &TrackHeader,
+) -> Result<Option<u64>, G2gError> {
+    let tracks = core::slice::from_ref(track);
+    if let Some(moov) = find_box(data, b"moov").filter(|moov| moov_holds_samples(moov)) {
+        let file = FileWindow {
+            bytes: data,
+            start: base_offset,
+        };
+        let indexes = progressive_track_indexes(moov, file, tracks, data.len() as u64)?;
+        let samples = indexes
+            .iter()
+            .flatten()
+            .flat_map(|(_, index)| &index.samples);
+        let presented = |stored| presentation_time_ns(track, presented_pts_ns(track, stored));
+        return Ok(samples.map(presented).min());
+    }
+    let mut fragment_starts = FragmentStarts::default();
+    let stored = moof_samples(data, base_offset, &mut fragment_starts, |track_id| {
+        (track_id == Some(track.track_id)).then_some((track.timescale, None, track.trex_defaults))
+    })?;
+    let mut followed = [track.clone()];
+    follow_composition_shifts(&mut followed, &fragment_starts);
+    let [followed] = followed;
+    let presented = |timing: &FragmentSampleTiming| {
+        let sample = Sample {
+            annexb: Vec::new(),
+            pts_ns: timing.pts_ns,
+            dts_ns: timing.dts_ns,
+            duration_ns: timing.duration_ns,
+            keyframe: true,
+            start_discard_ns: 0,
+            end_discard_ns: 0,
+        };
+        presentation_time_ns(&followed, followed.edited_sample(sample).pts_ns)
+    };
+    let times = stored.iter().map(|sample| presented(&sample.timing));
+    Ok(times.min())
+}
+
+pub(crate) fn plays_together(track: &TrackHeader) -> bool {
+    matches!(
+        track.kind,
+        TrackKind::Video { .. } | TrackKind::RawVideo { .. } | TrackKind::Audio { .. }
+    )
 }
 
 #[derive(Debug)]
@@ -814,6 +865,7 @@ impl Mp4DemuxN {
             port_edit,
             presentation_start_ns: None,
             port_first_presented_ns,
+            noted_unlinked: Vec::new(),
             seek,
             duration_ns: None,
             progressive: None,
@@ -1273,6 +1325,7 @@ impl Mp4DemuxN {
                     follow_composition_shifts(&mut tracks, &fragment_starts);
                     follow_composition_shifts(&mut forwarded, &fragment_starts);
                     self.fragment_starts = fragment_starts;
+                    self.note_unlinked_tracks(&tracks, start..end);
                     let samples = self.tile_sets.join(samples?)?;
                     self.emit_fragment(&forwarded, start..end, samples, out)
                         .await?;
@@ -1334,6 +1387,27 @@ impl Mp4DemuxN {
             self.drained = self.drained.saturating_add(consumed as u64);
         }
         Ok(())
+    }
+
+    // the tracks no port forwards count too, as ffmpeg's start time does
+    fn note_unlinked_tracks(&mut self, tracks: &[TrackHeader], fragment: core::ops::Range<usize>) {
+        let base_offset = self.drained.saturating_add(fragment.start as u64);
+        for track in tracks.iter().filter(|track| plays_together(track)) {
+            let is_linked = self
+                .port_of(track.tile_base.unwrap_or(track.track_id))
+                .is_some();
+            if is_linked || self.noted_unlinked.contains(&track.track_id) {
+                continue;
+            }
+            // a malformed track no port forwards does not stop the ones that play
+            let start_ns =
+                earliest_presentation_ns(&self.buf[fragment.clone()], base_offset, track);
+            if let Ok(Some(start_ns)) = start_ns {
+                self.noted_unlinked.push(track.track_id);
+                self.seek
+                    .note_track_unit(u64::from(track.track_id), start_ns);
+            }
+        }
     }
 
     async fn emit_fragment(
@@ -1408,12 +1482,19 @@ impl Mp4DemuxN {
         let stream_start_ns = self.port_edit[port]
             .start
             .saturating_add(presentation_start_ns);
+        // positions count from the earliest track of the file, as seek targets do
+        let counts_from_ns = self
+            .seek
+            .stream_start_ns()
+            .map_or(presentation_start_ns, |start| {
+                start.min(presentation_start_ns)
+            });
         with_stream_time(
             Segment {
                 start: presented.start.max(stream_start_ns),
                 ..presented
             },
-            stream_start_ns,
+            self.port_edit[port].start.saturating_add(counts_from_ns),
         )
     }
 
@@ -1449,6 +1530,25 @@ impl Mp4DemuxN {
                 .into_iter()
                 .chain(fragment_first_ns)
                 .min();
+        }
+        // a seek counts from the earliest track, so every start is known before a sample is admitted
+        for track in tracks.iter().filter(|track| plays_together(track)) {
+            let mut presented = samples_pts
+                .clone()
+                .filter(|(track_id, _)| *track_id == track.track_id)
+                .map(|(_, pts_ns)| pts_ns);
+            // ffmpeg -ss counts from an edit list's first presented pts, which B frames put before the first decoded sample's
+            let origin_ns = if track.presentation_segment().start > 0 {
+                presented
+                    .map(|pts_ns| presentation_time_ns(track, pts_ns))
+                    .min()
+            } else {
+                presented.next()
+            };
+            if let Some(origin_ns) = origin_ns {
+                self.seek
+                    .note_track_unit(u64::from(track.track_id), origin_ns);
+            }
         }
         // a fragment can carry one track alone, and a later track can start earlier
         if self.port_first_presented_ns.iter().all(Option::is_some) {
@@ -1497,6 +1597,7 @@ impl Mp4DemuxN {
         let mut samples = self.tile_sets.join(samples)?;
         samples.extend(self.tile_sets.finish()?);
         let samples = edit_track_samples(&forwarded, samples);
+        self.note_unlinked_tracks(&tracks, 0..self.buf.len());
         self.learn_presentation_start(&forwarded, presented_pts(&samples));
         let framerates = forwarded
             .iter()
@@ -1638,15 +1739,10 @@ impl Mp4DemuxN {
             return Ok(()); // a track no port forwards
         };
         let track = track_by_id(tracks, track_id);
-        // ffmpeg -ss counts from an edit list's first presented pts, which B frames put before the first decoded sample's
-        let seek_origin_ns = if track.presentation_segment().start > 0 {
-            self.port_first_presented_ns[port]
-                .expect("learn_presentation_start ran on the samples being admitted")
-        } else {
-            sample.pts_ns
-        };
-        self.seek
-            .note_track_unit(u64::from(track_id), seek_origin_ns);
+        self.seek.note_track_unit(
+            u64::from(track_id),
+            presentation_time_ns(track, sample.pts_ns),
+        );
         let presentation_ns = presentation_time_ns(track, sample.pts_ns);
         let decode_ns = presentation_time_ns(track, sample.dts_ns);
         let admitted =
