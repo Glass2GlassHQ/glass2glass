@@ -345,7 +345,8 @@ backpressure, so that sink's hand-off queue is leaky, bounded to about 1 s and
 dropping the oldest bytes, the `LinkPolicy::DropOldest` analog for an external
 clock. All accept interleaved `PcmS16Le` and `PcmF32Le` and reject compressed
 audio structurally. Errors surface as
-`HardwareError::{Alsa,PulseAudio,PipeWire}`.
+`HardwareError::{Alsa,PulseAudio,PipeWire}`. The stream opens with the speakers of the
+caps' `channel_layout`, or those of the default layout for the channel count.
 
 All three take a `MemoryDomain::DmaBuf` frame as well as a system one. The
 device takes a host pointer either way, so `dmabufmap` maps the exporter's

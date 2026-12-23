@@ -137,6 +137,13 @@ A WavPack header is trusted alone, since an APE tag often follows the last frame
 the block header fields the track implies, which `matroskademux` rebuilds with a
 zero position and total length, as ffmpeg does.
 
+These parsers and `flacparse` time frames with `FrameClock`: samples counted from the
+last timestamp the source gave. A new sample rate continues from the time reached at
+the old one. A `Segment` that starts a new timeline restarts the count at the next
+chunk, and one that only lowers the start does not. A FLAC frame number or WavPack
+block index that jumps forward adds the lost samples to the count. A timestamp of the
+demuxer replaces it.
+
 `amrparse` splits an AMR-NB or AMR-WB storage file (`#!AMR\n` or `#!AMR-WB\n`)
 into frames sized by each frame's TOC byte, carried as the `samr` / `sawb`
 `AudioFormat::Tagged` caps an MP4 track has. It sends an MP4 sample entry ahead
@@ -148,6 +155,13 @@ channels and rate from the identification header, and stamps each packet with th
 running sample count of the lapped block sizes in the setup header. That replaces the
 millisecond timestamps of Matroska. A packet's own timestamp restarts the count when
 the two are more than 20 ms apart, so a gap in the stream stays a gap.
+
+## Audio encoders and gaps
+
+`lamemp3enc`, `opusenc`, `avenc_aac` and `mfaacenc` count their output times from the
+first input sample. When an input timestamp is more than 40 ms from that count, they
+finish the stream and start another at the timestamp, as gst's `GstAudioEncoder` does.
+A `Segment` finishes the stream too. `AudioInputSpan` is the shared check.
 
 ## flacenc
 

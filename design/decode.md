@@ -102,7 +102,8 @@ media types. On Intel's UHD 620 MFT, 100 takes 14.9 ms per 1080p frame against
 9.4 ms at 50, and 0 is no faster than 50. `MfAacEncode` / `MfAacDecode` (feature `mf-aac`) cover the AAC
 audio path. Like every AAC element in a pipeline they carry ADTS: the encoder
 frames each access unit, and the decoder opens on the AudioSpecificConfig of the
-first ADTS header and strips the headers.
+first ADTS header and strips the headers. An ADTS header with another configuration
+drains the decoder and opens another one.
 
 Launch names follow GStreamer's `mediafoundation` plugin: `mfh264enc`,
 `mfh265enc`, `mfaacenc`, `mfaacdec`. GStreamer has no Media Foundation video
