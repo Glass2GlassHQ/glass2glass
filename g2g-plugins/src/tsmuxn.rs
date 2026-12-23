@@ -9,7 +9,7 @@
 //!
 //! A [`MultiInputElement`]: each input pad accepts one elementary stream
 //! (`Caps::CompressedVideo{H264|H265|H266|Av1|JpegXs|Mpeg2|Mpeg4Part2}`,
-//! `Caps::Audio{Aac|Opus|Mp2|Mp3|Ac3|Eac3|Ac4}`, `Caps::Klv`,
+//! `Caps::Audio{Aac|Opus|Mp2|Mp3|Ac3|Eac3|Ac4|Dts}`, `Caps::Klv`,
 //! `Caps::St2038`, `Caps::Id3`, or the `Caps::SubPicture{DvbSub}` subtitle pad), and the access
 //! units are interleaved into one multiplex by decode time (the DTS when the
 //! frame carries one, else the PTS) before being written to their per-stream
@@ -74,8 +74,8 @@ use crate::mp4muxn::frame_period_ns;
 use crate::mpegts::{
     mux_stream_type_is_video, TsMuxer, DEFAULT_ORIGINAL_NETWORK_ID, DEFAULT_PCR_INTERVAL_90KHZ,
     DEFAULT_TABLE_INTERVAL_90KHZ, DEFAULT_TRANSPORT_STREAM_ID, MAX_TABLES_VERSION, MUX_ES_PID,
-    MUX_PID_RANGE, MUX_PMT_PID, PES_CLOCK_HZ, STREAM_TYPE_AAC, STREAM_TYPE_AC3, STREAM_TYPE_EAC3,
-    STREAM_TYPE_H264, STREAM_TYPE_H265, STREAM_TYPE_H266, STREAM_TYPE_JPEG_XS,
+    MUX_PID_RANGE, MUX_PMT_PID, PES_CLOCK_HZ, STREAM_TYPE_AAC, STREAM_TYPE_AC3, STREAM_TYPE_DTS,
+    STREAM_TYPE_EAC3, STREAM_TYPE_H264, STREAM_TYPE_H265, STREAM_TYPE_H266, STREAM_TYPE_JPEG_XS,
     STREAM_TYPE_METADATA_PES, STREAM_TYPE_MPEG1_AUDIO, STREAM_TYPE_MPEG2_VIDEO,
     STREAM_TYPE_MPEG4P2, STREAM_TYPE_PRIVATE_PES, TAG_KEY_SERVICE_NAME, TAG_KEY_SERVICE_PROVIDER,
 };
@@ -615,6 +615,10 @@ fn stream_type_for(caps: &Caps, klv_sync: bool) -> Option<u8> {
             format: AudioFormat::Eac3,
             ..
         } => Some(STREAM_TYPE_EAC3),
+        Caps::Audio {
+            format: AudioFormat::Dts,
+            ..
+        } => Some(STREAM_TYPE_DTS),
         // Opus has no stream_type of its own: it rides a private PES told apart
         // by the 'Opus' registration + extension descriptors the muxer writes.
         Caps::Audio {

@@ -456,7 +456,13 @@ as MPEG-1 audio (0x03), and AC-3 and E-AC-3 as ATSC 0x81 and 0x87 on `private_st
 private PES, under 0x87. AC-4 (`AudioFormat::Ac4`, `audio/x-ac4`) is a private PES with
 the DVB `AC-4_descriptor`, which gst reads and Dolby's own streams have, and an
 `AC-4` registration, which ffmpeg and GPAC read. The demuxer takes either and sends
-each PES as it is, sync frames included (`m2951_ac4_ts`). AV1, Opus, KLV, DVB subtitles and ST 2038 ride
+each PES as it is, sync frames included (`m2951_ac4_ts`). DTS (`AudioFormat::Dts`,
+`audio/x-dts`) is written as 0x8A on `private_stream_1`, the type gst writes and ffmpeg
+reads. The parser lists each DTS form it reads under 0x8A: 0x82, which is Blu-ray's type
+and the one ffmpeg writes, 0x85 and 0x86 in a program registered as `HDMV`, and a private
+PES with the DVB `DTS_descriptor` or a `DTS1`, `DTS2` or `DTS3` registration. A Blu-ray
+DTS-HD extension comes in PES packets of its own behind the core's, and `dcaparse` joins
+the two (`m3063_dts_ts`). AV1, Opus, KLV, DVB subtitles and ST 2038 ride
 the private PES their own sections below describe. The demuxer declares 0x03
 and 0x04 as MP2, and `mpegaudioparse` refines that to MP3 from the layer bits.
 

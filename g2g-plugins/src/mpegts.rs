@@ -74,6 +74,8 @@ const DESC_TAG_METADATA: u8 = 0x26;
 pub(crate) const DESC_TAG_AC3: u8 = 0x6A;
 // DVB enhanced_AC-3_descriptor
 pub(crate) const DESC_TAG_EAC3: u8 = 0x7A;
+// DVB DTS_descriptor
+pub(crate) const DESC_TAG_DTS: u8 = 0x7B;
 // DVB extension_descriptor, whose extension tag 0x80 is the Opus channel code
 const DESC_TAG_EXTENSION: u8 = 0x7F;
 const DESC_EXT_TAG_OPUS: u8 = 0x80;
@@ -180,6 +182,12 @@ pub const STREAM_TYPE_PRIVATE_PES: u8 = 0x06;
 pub const STREAM_TYPE_AC3: u8 = 0x81;
 // ATSC E-AC-3 (A/52 annex G), the carriage HLS takes
 pub const STREAM_TYPE_EAC3: u8 = 0x87;
+// the DTS type gst writes and both gst and ffmpeg read
+pub const STREAM_TYPE_DTS: u8 = 0x8A;
+// Blu-ray's DTS type, which ffmpeg also writes outside Blu-ray
+const STREAM_TYPE_BLU_RAY_DTS: u8 = 0x82;
+const STREAM_TYPE_BLU_RAY_DTS_HD: u8 = 0x85;
+const STREAM_TYPE_BLU_RAY_DTS_HD_MASTER: u8 = 0x86;
 /// PMT `stream_type` for metadata carried in PES packets (0x15), the synchronous
 /// KLV carriage of MISB ST 1402 / STANAG 4609. Asynchronous KLV instead rides a
 /// private PES (0x06) with a 'KLVA' registration descriptor.
@@ -332,6 +340,9 @@ const AC3_REGISTRATION: &[u8] = &registration_descriptor(AC3_REGISTRATION_ID);
 const EAC3_REGISTRATION_ID: &[u8; 4] = b"EAC3";
 const EAC3_REGISTRATION: &[u8] = &registration_descriptor(EAC3_REGISTRATION_ID);
 const AC4_REGISTRATION_ID: &[u8; 4] = b"AC-4";
+// one per frame length: 512, 1024 and 2048 samples
+const DTS_REGISTRATION_IDS: [&[u8; 4]; 3] = [b"DTS1", b"DTS2", b"DTS3"];
+const BLU_RAY_REGISTRATION_ID: &[u8; 4] = b"HDMV";
 
 const fn registration_descriptor(format: &[u8; 4]) -> [u8; 6] {
     [
@@ -1593,6 +1604,7 @@ impl TsDemuxer {
         if i.saturating_add(5) > body.len() {
             return;
         }
+        let blu_ray = has_registration(&body[12..i], &[BLU_RAY_REGISTRATION_ID]);
         self.programs[prog_idx].pmt_crc = Some(crc);
         self.programs[prog_idx].pcr_pid = Some((((body[8] & 0x1F) as u16) << 8) | body[9] as u16);
         while i + 5 <= body.len() {
@@ -1611,7 +1623,7 @@ impl TsDemuxer {
             let private = descriptors.filter(|_| stream_type == STREAM_TYPE_PRIVATE_PES);
             let opus = private.and_then(parse_opus_descriptors);
             let ac3 =
-                private.is_some_and(|d| has_dolby_descriptor(d, DESC_TAG_AC3, AC3_REGISTRATION_ID));
+                private.is_some_and(|d| has_codec_descriptor(d, DESC_TAG_AC3, AC3_REGISTRATION_ID));
             // A metadata-in-PES (0x15) stream is KLV unless its metadata_descriptor
             // names another format, such as Apple's timed ID3; a private 0x06 needs
             // the 'KLVA' registration.
@@ -1623,13 +1635,15 @@ impl TsDemuxer {
                 && !id3
                 && metadata_format.is_none_or(|format| format == KLVA_REGISTRATION_ID))
                 || private.is_some_and(|d| has_registration(d, &[KLVA_REGISTRATION_ID]));
-            // DVB E-AC-3 and incompatible Dolby Vision go on under the codec's own type, so a reader has one type to match
+            // DVB E-AC-3, incompatible Dolby Vision and every DTS form go on under the codec's own type, so a reader has one type to match
             let stream_type = if private
-                .is_some_and(|d| has_dolby_descriptor(d, DESC_TAG_EAC3, EAC3_REGISTRATION_ID))
+                .is_some_and(|d| has_codec_descriptor(d, DESC_TAG_EAC3, EAC3_REGISTRATION_ID))
             {
                 STREAM_TYPE_EAC3
             } else if private.is_some_and(carries_dolby_vision_hevc) {
                 STREAM_TYPE_H265
+            } else if is_dts(stream_type, private, blu_ray) {
+                STREAM_TYPE_DTS
             } else {
                 stream_type
             };
@@ -2261,11 +2275,24 @@ fn opus_channel_config(code: u8, extension: &[u8]) -> Option<crate::opusparse::O
     Some(config)
 }
 
-/// Whether a PMT ES-info descriptor list carries a DVB AC-3 or E-AC-3 descriptor
+// 0x85 and 0x86 have other meanings outside Blu-ray, 0x86 is SCTE 35
+fn is_dts(stream_type: u8, private_descriptors: Option<&[u8]>, blu_ray: bool) -> bool {
+    match stream_type {
+        STREAM_TYPE_DTS | STREAM_TYPE_BLU_RAY_DTS => true,
+        STREAM_TYPE_BLU_RAY_DTS_HD | STREAM_TYPE_BLU_RAY_DTS_HD_MASTER => blu_ray,
+        _ => private_descriptors.is_some_and(|descriptors| {
+            DTS_REGISTRATION_IDS
+                .iter()
+                .any(|id| has_codec_descriptor(descriptors, DESC_TAG_DTS, id))
+        }),
+    }
+}
+
+/// Whether a PMT ES-info descriptor list carries a DVB AC-3, E-AC-3 or DTS descriptor
 /// (`dvb_tag`) or a registration descriptor (tag 0x05) naming `registration`.
 /// Every field is bounds-checked so a malformed loop returns `false`, never
 /// panics.
-fn has_dolby_descriptor(mut desc: &[u8], dvb_tag: u8, registration: &[u8; 4]) -> bool {
+fn has_codec_descriptor(mut desc: &[u8], dvb_tag: u8, registration: &[u8; 4]) -> bool {
     while desc.len() >= 2 {
         let tag = desc[0];
         let len = desc[1] as usize;
@@ -2875,10 +2902,10 @@ impl TsMuxer {
             // carries the 'KLVA' registration descriptor the demux side keys on.
             // Synchronous KLV rides metadata-in-PES (0x15) with the 13818-1
             // metadata stream_id (0xFC) and a metadata_descriptor instead.
-            // ATSC A/52 puts AC-3 and E-AC-3 on private_stream_1 too, as ffmpeg writes it.
+            // ATSC A/52 puts AC-3 and E-AC-3 on private_stream_1 too, as ffmpeg writes it, and DTS.
             let stream_id = if matches!(
                 stream_type,
-                STREAM_TYPE_PRIVATE_PES | STREAM_TYPE_AC3 | STREAM_TYPE_EAC3
+                STREAM_TYPE_PRIVATE_PES | STREAM_TYPE_AC3 | STREAM_TYPE_EAC3 | STREAM_TYPE_DTS
             ) {
                 0xBD
             } else if stream_type == STREAM_TYPE_METADATA_PES {

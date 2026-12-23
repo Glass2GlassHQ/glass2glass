@@ -472,7 +472,7 @@ unless it says otherwise.
 - **Internet radio:** `httpsrc` on a SHOUTcast 1 server, whose response opens on
   `ICY 200 OK` where `reqwest` takes only `HTTP/1.x`, and the caps of an `httpsrc`
   from the response's `Content-Type`.
-- **DTS:** in `tsdemux`, `mpegtsmux` and `mpegpsdemux`, and as `audio/x-dts` from an
+- **DTS:** in `mpegpsdemux`, and as `audio/x-dts` from an
   MP4 `dtsc` track or a WAV file with format tag 0x2001.
 - **WavPack:** DSD audio in `wavpackparse`, and `.wvc` correction files.
 - **ReplayGain:** `rgvolume` with an APEv2 tag at the end of an MP3, which
