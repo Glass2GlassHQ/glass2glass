@@ -166,7 +166,7 @@ pub fn file_track_playbin(
     selection: PlaybinTrackSelection,
 ) -> Result<Option<FileTrackPlaybin>, ParseError> {
     let (base_uri, _) = cc_request(uri);
-    let Some(path) = super::file_uri_path(&base_uri) else {
+    let Some(path) = crate::fileuri::uri_to_path(&base_uri) else {
         return Ok(None);
     };
     let path = path.as_str();

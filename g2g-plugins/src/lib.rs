@@ -417,6 +417,8 @@ pub mod vp8parse;
 pub mod vp9parse;
 // Shared integer source-over blend used by the compositor and CPU overlays.
 mod capsmismatch;
+#[cfg(feature = "std")]
+mod fileuri;
 mod mathf;
 mod paint;
 mod xmlutil;

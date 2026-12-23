@@ -24,6 +24,7 @@ use g2g_core::{
 use crate::clock::WallClock;
 use crate::discover::discover;
 use crate::edl::{parse_edl_uri, EdlSegment, EdlStream};
+use crate::fileuri::path_to_uri;
 use crate::pcmclip::clip_pcm_frame;
 use crate::uridecodebin::PLAYBIN_MAX_DEPTH;
 use crate::videoconvert::VideoConvert;
@@ -106,7 +107,7 @@ impl EdlMedia {
 // mpv plays a segment with no length to the end of its file
 async fn remaining_ns(registry: &Registry, segment: &EdlSegment) -> Result<u64, String> {
     let file = &segment.file;
-    let discovery = discover(registry, &format!("file://{file}"))
+    let discovery = discover(registry, &path_to_uri(file))
         .await
         .map_err(|error| format!("cannot read the duration of {file}: {error}"))?;
     let duration_ns = discovery
@@ -258,7 +259,7 @@ async fn decode_segment(
     };
     let mut graph = crate::registry::default_registry()
         .build_uridecodebin(
-            &format!("file://{file}"),
+            &path_to_uri(file),
             sink,
             &|caps: &Caps| media.is_decoded(caps),
             PLAYBIN_MAX_DEPTH,
