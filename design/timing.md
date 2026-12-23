@@ -451,13 +451,14 @@ against.
 
 The aggregate's `live` flag does not only fold into the sink's `ClockSync`, it also
 reaches every element: each runner calls `AsyncElement::configure_liveness`, and
-`MultiInputElement::configure_liveness` on a fan-in, after the fold and before any
-arm starts, unconditionally, so a path with no live source
+`MultiInputElement::configure_liveness` on a fan-in and `MultiOutputElement::configure_liveness`
+on a fan-out in a graph, after the fold and before any arm starts, unconditionally, so a path with no live source
 is told `false` rather than left to assume one. A `GraphMutator` splice hands the
 run's flag to the spliced element beside its caps. The graph runner also hands
 each element the folded latency of the path into it, its own included, through
-`configure_path_latency`, which `ipcpipelinesink` sends to the process it feeds. `ffmpegdec` is what reads it
-today: `thread-type=auto` resolves to slice threading off a live source and to
+`configure_path_latency`, which `ipcpipelinesink` sends to the process it feeds. The demuxers
+read the liveness to decide whether to wait for every track's start
+([runtime.md](runtime.md)), and `ffmpegdec` picks its threads from it: `thread-type=auto` resolves to slice threading off a live source and to
 frame threading otherwise, gst-libav's rule, which trades the `thread_count - 1`
 pictures libavcodec then holds back for throughput when nothing is pacing the
 stream. The fold reads `latency()` first, so the pictures a decoder starts holding

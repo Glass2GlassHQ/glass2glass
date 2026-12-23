@@ -57,6 +57,7 @@ use crate::mpegts::{
     TAG_KEY_SCHEDULE_EVENT_TEXT, TAG_KEY_SERVICE_PROVIDER,
 };
 use crate::oneport::OnePortElement;
+use crate::openingunits::{OpeningUnits, UnitPlace};
 use crate::outputselector::push_to_every_port;
 #[cfg(feature = "sample-aes")]
 use crate::sampleaes::{SampleAesCodec, SampleAesKeys};
@@ -1007,6 +1008,7 @@ pub struct TsDemuxN {
     emitted: u64,
     /// Seek support: app time seeks drive an upstream byte-seek and a
     /// re-sync. Inert unless `set_seek` wired the controllers.
+    opening: OpeningUnits<EsUnit>,
     seek: DemuxSeek<EsUnit>,
     // units of every PID held while a seek waits for the earliest stream's first pts
     start_probe: Vec<EsUnit>,
@@ -1160,6 +1162,7 @@ impl TsDemuxN {
             port_pids,
             codec_positions,
             pids_before_discontinuity: None,
+            opening: OpeningUnits::default(),
             seek,
             start_probe: Vec::new(),
             start_probe_bytes: 0,
@@ -1520,6 +1523,42 @@ impl TsDemuxN {
         core::mem::take(&mut self.start_probe)
     }
 
+    fn past_opening(&mut self, units: Vec<EsUnit>, ended: bool) -> Result<Vec<EsUnit>, G2gError> {
+        if self.opening.is_open() {
+            return Ok(units);
+        }
+        let mut opening_ports: Vec<(u16, usize)> = Vec::new();
+        for es in self.demux.streams() {
+            if let Some(port) = self.port_for_pid(es.pid)? {
+                if holds_timed_units(self.ports[port]) {
+                    opening_ports.push((es.pid, port));
+                }
+            }
+        }
+        let expected: Vec<u64> = opening_ports
+            .iter()
+            .map(|(pid, _)| u64::from(*pid))
+            .collect();
+        let place = |u: &EsUnit| {
+            let (_, port) = opening_ports.iter().find(|(pid, _)| *pid == u.pid)?;
+            let tunes_in = self.ports[*port] != TsStream::Mpeg2
+                || self.mpeg2_tuned_in[*port]
+                || mpeg2_can_open_here(&u.data);
+            let pts_ns = ticks_90khz_to_ns(u.pts_90khz.filter(|_| tunes_in)?);
+            Some(UnitPlace {
+                track: u64::from(u.pid),
+                pts_ns,
+                dts_ns: u.dts_90khz.map_or(pts_ns, ticks_90khz_to_ns),
+            })
+        };
+        let places = units.iter().filter_map(place).collect();
+        let released = self.opening.pass(units, &expected, places, ended);
+        if let Some(start_ns) = self.opening.start_ns().filter(|_| !released.is_empty()) {
+            self.seek.note_stream_start(start_ns);
+        }
+        Ok(released)
+    }
+
     /// Route each completed access unit to the port carrying its PID. While a
     /// seek re-syncs, hold from the keyframe at or before the target until the
     /// target.
@@ -1529,6 +1568,10 @@ impl TsDemuxN {
         ended: bool,
         out: &mut dyn MultiOutputSink,
     ) -> Result<(), G2gError> {
+        let units = self.past_opening(units, ended)?;
+        if self.opening.is_waiting() {
+            return Ok(());
+        }
         for u in units {
             if u.stream_type == STREAM_TYPE_SCTE35 {
                 self.splice_sections.push(SpliceSection {
@@ -1739,7 +1782,10 @@ impl TsDemuxN {
         // already did that for its own case.
         if resuming && self.segment.is_some() {
             self.seek.keep_segment();
-        } else if let Some(opening) = self.seek.opening_segment(dts_ns) {
+        } else if let Some(opening) = self
+            .seek
+            .opening_segment(self.opening.segment_start_ns(dts_ns))
+        {
             self.segment = Some(opening);
         }
         // another stream can start before the first unit out, gst's tsdemux opens at the lowest first pts
@@ -1783,9 +1829,10 @@ impl TsDemuxN {
             Some(pts_90khz) => self.place_on_timeline(pts_90khz, u.dts_90khz, out).await?,
             None => {
                 // a held unit goes out just ahead of the stamped unit that released it, on the segment that unit opens
+                let first_dts_ns = self.last_stamp.map_or(0, |stamp| stamp.dts_ns);
                 if let Some(opening) = self
                     .seek
-                    .opening_segment(self.last_stamp.map_or(0, |stamp| stamp.dts_ns))
+                    .opening_segment(self.opening.segment_start_ns(first_dts_ns))
                 {
                     self.segment = Some(opening);
                 }
@@ -2080,6 +2127,7 @@ impl MultiOutputElement for TsDemuxN {
                     }
                     let forward = self.seek.on_flush();
                     self.reset_parser();
+                    self.opening.flush();
                     // a restarted source's next stream carries on the timeline, so the
                     // decoders keep the frames they hold, as gst's do
                     if !seeking {
@@ -2098,6 +2146,9 @@ impl MultiOutputElement for TsDemuxN {
                     let stream_opened = self.segment.is_some();
                     if stream_opened {
                         // the held units are timed by the segment before this one
+                        if self.opening.is_waiting() {
+                            self.opening.stop_waiting();
+                        }
                         self.packets.finish(&mut self.demux);
                         self.demux.finish_pending();
                         let units = self.demux.take_units();
@@ -2188,6 +2239,10 @@ impl MultiOutputElement for TsDemuxN {
     #[cfg(feature = "hls")]
     fn content_key_slot(&mut self) -> Option<&mut Option<g2g_core::runtime::ContentKeyStore>> {
         Some(self.sample_aes_keys.content_key_slot())
+    }
+
+    fn configure_liveness(&mut self, live: bool) {
+        self.opening.configure_liveness(live);
     }
 
     fn seek_route(&self) -> Option<ElementSeekRoute> {

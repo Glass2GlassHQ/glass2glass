@@ -62,6 +62,7 @@ use crate::aacparse::{adts_from_asc, is_raw_aac_config};
 use crate::demuxseek::{DemuxSeek, SharedSegment};
 use crate::demuxstreams::{confirm_selection, map_ports, post_collection, take_selection};
 use crate::matroska::{prores_frame_with_header, MatroskaDemuxer, MkvCodec, MkvTrack};
+use crate::openingunits::{OpeningUnits, UnitPlace};
 use crate::pcmclip::{presentation_after, shifted_by, within_presentation};
 use crate::silenttext::SilentTextPorts;
 use crate::typefind::{container_video_caps, framerate_within_placeholder, with_picture_size};
@@ -266,6 +267,7 @@ pub struct MkvDemux {
     stream_select: Option<StreamSelectController>,
     /// Seek support: app time seeks drive an upstream byte-seek and a
     /// re-sync. Inert unless `with_seek` wired the controllers.
+    opening: OpeningUnits<crate::matroska::MkvFrame>,
     seek: DemuxSeek<crate::matroska::MkvFrame>,
     /// Whether the selected track's `CodecPrivate` has been forwarded in-band,
     /// once, before its first frame (see [`config_headers`]). Re-armed on a flush.
@@ -294,6 +296,7 @@ impl MkvDemux {
             metadata: MetadataPoster::default(),
             collection_posted: false,
             stream_select: None,
+            opening: OpeningUnits::default(),
             seek: DemuxSeek::default(),
             config_sent: false,
             prefetch: CuePrefetch::Idle,
@@ -689,7 +692,7 @@ impl MkvDemux {
 
     /// Emit a `CapsChanged` once the selected track's concrete caps are known,
     /// then forward each demuxed frame of that stream.
-    async fn emit_ready(&mut self, out: &mut dyn OutputSink) -> Result<(), G2gError> {
+    async fn emit_ready(&mut self, ended: bool, out: &mut dyn OutputSink) -> Result<(), G2gError> {
         if self.bus.is_some() {
             // Collection first: a per-track tag names a stream id from it.
             self.post_stream_collection();
@@ -729,7 +732,11 @@ impl MkvDemux {
                 out.push(tags).await?;
             }
         }
-        for f in self.demux.take_frames() {
+        let frames = self.demux.take_frames();
+        let expected = selected_track.as_slice();
+        let place = |f: &crate::matroska::MkvFrame| opening_place(f, expected);
+        let places = frames.iter().filter_map(place).collect();
+        for f in self.opening.pass(frames, expected, places, ended) {
             self.seek.note_stream_start(f.pts_ns);
             if Some(f.track) != selected_track {
                 continue; // a stream other than the selected one
@@ -758,7 +765,9 @@ impl MkvDemux {
                 // a file cut from a live recording need not, and every demuxer opens
                 // its stream the same way. A frame presenting earlier than the
                 // stream start, an open-GOP B frame, lowers it.
-                let opening = self.seek.opening_segment(f.pts_ns);
+                let opening = self
+                    .seek
+                    .opening_segment(self.opening.segment_start_ns(f.pts_ns));
                 if opening.is_some() {
                     self.presented = presentation_after(f.pts_ns, priming_ns);
                 }
@@ -801,6 +810,10 @@ impl MkvDemux {
 impl AsyncElement for MkvDemux {
     fn set_bus(&mut self, bus: BusHandle) {
         self.bus = Some(bus);
+    }
+
+    fn configure_liveness(&mut self, live: bool) {
+        self.opening.configure_liveness(live);
     }
 
     fn seek_route(&self) -> Option<ElementSeekRoute> {
@@ -892,7 +905,7 @@ impl AsyncElement for MkvDemux {
                         return Ok(());
                     }
                     self.demux.push_data(slice);
-                    self.emit_ready(out).await?;
+                    self.emit_ready(false, out).await?;
                 }
                 // a restarted source ends a stream with a gap, and the next one follows
                 PipelinePacket::Gap { .. } => self.process(PipelinePacket::Eos, out).await?,
@@ -910,6 +923,7 @@ impl AsyncElement for MkvDemux {
                     }
                     let ours = self.seek.dropping_input();
                     let forward = self.seek.on_flush();
+                    self.opening.flush();
                     if ours && self.seek.keeps_state() {
                         self.demux.reset_keeping_tracks();
                     } else {
@@ -929,7 +943,7 @@ impl AsyncElement for MkvDemux {
                     }
                     // Emit any final frames; the runner's transform arm forwards EOS.
                     self.demux.finish();
-                    self.emit_ready(out).await?;
+                    self.emit_ready(true, out).await?;
                     if self.seek.takes_seeks_after_end() {
                         out.push(PipelinePacket::Eos).await?;
                         self.seek.wait_for_seek_or_shutdown().await;
@@ -1368,6 +1382,14 @@ fn block_frame(
     Some(frame)
 }
 
+fn opening_place(frame: &crate::matroska::MkvFrame, tracks: &[u64]) -> Option<UnitPlace> {
+    tracks.contains(&frame.track).then(|| UnitPlace {
+        track: frame.track,
+        pts_ns: frame.pts_ns,
+        dts_ns: frame.decode_ns(),
+    })
+}
+
 fn block_timing(frame: &crate::matroska::MkvFrame) -> FrameTiming {
     FrameTiming {
         pts_ns: frame.pts_ns,
@@ -1780,6 +1802,7 @@ pub struct MkvDemuxN {
     /// later frame presenting earlier; every port's `Segment` maps it to
     /// running time 0, so the ports share one running-time origin.
     segment: SharedSegment,
+    opening: OpeningUnits<crate::matroska::MkvFrame>,
     seek: DemuxSeek<crate::matroska::MkvFrame>,
     prefetch: CuePrefetch,
     silent_text: SilentTextPorts,
@@ -1816,6 +1839,7 @@ impl MkvDemuxN {
             collection_posted: false,
             stream_select: None,
             emitted: 0,
+            opening: OpeningUnits::default(),
             seek,
             prefetch: CuePrefetch::Idle,
         }
@@ -1901,10 +1925,30 @@ impl MkvDemuxN {
         })
     }
 
-    async fn route_frames(&mut self, out: &mut dyn MultiOutputSink) -> Result<(), G2gError> {
+    fn past_opening(&mut self, ended: bool) -> Vec<crate::matroska::MkvFrame> {
+        let frames = self.demux.take_frames();
+        if self.opening.is_open() {
+            return frames;
+        }
+        let expected: Vec<u64> = (0..self.ports.len())
+            .filter(|&port| !is_subtitle(self.ports[port]))
+            .filter_map(|port| {
+                MkvDemux::selected_track(&self.demux, self.ports[port], self.port_tracks[port])
+            })
+            .collect();
+        let place = |f: &crate::matroska::MkvFrame| opening_place(f, &expected);
+        let places = frames.iter().filter_map(place).collect();
+        self.opening.pass(frames, &expected, places, ended)
+    }
+
+    async fn route_frames(
+        &mut self,
+        ended: bool,
+        out: &mut dyn MultiOutputSink,
+    ) -> Result<(), G2gError> {
         // gst's matroskademux counts on a cue being stored less than this behind the other tracks
         const TEXT_LAG_NS: u64 = 500_000_000;
-        for f in self.demux.take_frames() {
+        for f in self.past_opening(ended) {
             self.seek.note_track_unit(f.track, f.pts_ns);
             let pts_ns = f.pts_ns;
             let is_text = codec_to_stream(f.codec).is_some_and(is_subtitle);
@@ -1967,7 +2011,13 @@ impl MkvDemuxN {
         self.silent_text.note_unit(port, f.pts_ns);
         let priming_ns = track_priming_ns(&self.demux, f.track);
         self.segment
-            .send_before_unit(port, f.pts_ns, Some(f.pts_ns), priming_ns, out)
+            .send_before_unit(
+                port,
+                self.opening.segment_start_ns(f.pts_ns),
+                Some(f.pts_ns),
+                priming_ns,
+                out,
+            )
             .await?;
         if !self.announced[port] {
             let caps =
@@ -2092,6 +2142,10 @@ impl MultiOutputElement for MkvDemuxN {
         stream_time_duration(&self.demux, self.seek.stream_start_ns())
     }
 
+    fn configure_liveness(&mut self, live: bool) {
+        self.opening.configure_liveness(live);
+    }
+
     fn seek_route(&self) -> Option<ElementSeekRoute> {
         Some(ElementSeekRoute::UpstreamBytes)
     }
@@ -2131,7 +2185,7 @@ impl MultiOutputElement for MkvDemuxN {
                     for (&stream, &track_number) in self.ports.iter().zip(&self.port_tracks) {
                         reject_undecodable_encoding(&self.demux, stream, track_number)?;
                     }
-                    self.route_frames(out).await?;
+                    self.route_frames(false, out).await?;
                 }
                 // a restarted source ends a stream with a gap, and the next one follows
                 PipelinePacket::Gap { .. } => self.process(PipelinePacket::Eos, out).await?,
@@ -2143,6 +2197,7 @@ impl MultiOutputElement for MkvDemuxN {
                     }
                     let rescan = self.seek.dropping_input() && !self.seek.keeps_state();
                     let forward = self.seek.on_flush();
+                    self.opening.flush();
                     if rescan {
                         self.demux.reset();
                     } else {
@@ -2175,7 +2230,7 @@ impl MultiOutputElement for MkvDemuxN {
                         return Ok(());
                     }
                     self.demux.finish();
-                    self.route_frames(out).await?;
+                    self.route_frames(true, out).await?;
                     self.seek
                         .end_ports_and_wait_for_seek(self.ports.len(), out)
                         .await?;

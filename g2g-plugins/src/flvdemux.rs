@@ -60,6 +60,7 @@ use crate::flacparse::{native_header_from_streaminfo, parse_streaminfo};
 use crate::flv::{
     tail_duration_ns, ConfiguredUnit, FlvCodec, FlvDemuxer, FlvTrack, FlvUnit, LEGACY_AUDIO_TRACK,
 };
+use crate::openingunits::{OpeningUnits, UnitPlace};
 use crate::opusparse::{parse_opus_head, OPUS_RATE_HZ};
 use crate::outputselector::push_to_every_port;
 use crate::streamtags::{announced, send_held, HeldTags};
@@ -158,6 +159,7 @@ pub struct FlvDemux {
     emitter: StreamEmitter,
     /// Seek support: app time seeks drive an upstream byte-seek and a
     /// re-sync. Inert unless `with_seek` wired the controllers.
+    opening: OpeningUnits<ConfiguredUnit>,
     seek: DemuxSeek<ConfiguredUnit>,
 }
 
@@ -397,6 +399,7 @@ impl FlvDemux {
             tags_posted: false,
             held_tags: Vec::new(),
             emitter: StreamEmitter::new(FlvStream::H264, LEGACY_AUDIO_TRACK),
+            opening: OpeningUnits::default(),
             seek: DemuxSeek::default(),
         }
     }
@@ -532,9 +535,11 @@ impl FlvDemux {
     async fn emit_units(
         &mut self,
         units: Vec<ConfiguredUnit>,
+        ended: bool,
         out: &mut dyn OutputSink,
     ) -> Result<(), G2gError> {
-        for configured in units {
+        let places = opening_places(&units, core::slice::from_ref(&self.emitter));
+        for configured in self.opening.pass(units, &[0], places, ended) {
             let u = &configured.unit;
             self.seek.note_track_unit(u.track() as u64, u.pts_ns());
             if !self.emitter.carries(u) {
@@ -553,7 +558,9 @@ impl FlvDemux {
                 // Stream start: map the first emitted timestamp to running time 0,
                 // as every demuxer opens its stream. A unit presenting earlier than
                 // the stream start lowers it.
-                let opening = self.seek.opening_segment(pts_ns);
+                let opening = self
+                    .seek
+                    .opening_segment(self.opening.segment_start_ns(pts_ns));
                 if let Some(seg) = self.seek.lowered_segment(pts_ns).or(opening) {
                     out.push(PipelinePacket::Segment(seg)).await?;
                 }
@@ -576,6 +583,10 @@ impl FlvDemux {
 impl AsyncElement for FlvDemux {
     fn set_bus(&mut self, bus: BusHandle) {
         self.bus = Some(bus);
+    }
+
+    fn configure_liveness(&mut self, live: bool) {
+        self.opening.configure_liveness(live);
     }
 
     fn seek_route(&self) -> Option<ElementSeekRoute> {
@@ -662,7 +673,7 @@ impl AsyncElement for FlvDemux {
                     self.demux.push_data(slice);
                     self.announce_tags();
                     let units = self.demux.take_configured_units();
-                    self.emit_units(units, out).await?;
+                    self.emit_units(units, false, out).await?;
                 }
                 // a restarted source ends a stream with a gap, and the next one follows
                 PipelinePacket::Gap { .. } => self.process(PipelinePacket::Eos, out).await?,
@@ -671,6 +682,7 @@ impl AsyncElement for FlvDemux {
                 // was non-flushing.
                 PipelinePacket::Flush => {
                     let forward = self.seek.on_flush();
+                    self.opening.flush();
                     self.reset_parser();
                     if forward {
                         out.push(PipelinePacket::Flush).await?;
@@ -689,7 +701,7 @@ impl AsyncElement for FlvDemux {
                     // (the second hits a closed sink under a full link).
                     self.announce_tags();
                     let units = self.demux.take_configured_units();
-                    self.emit_units(units, out).await?;
+                    self.emit_units(units, true, out).await?;
                     self.seek.end_and_wait_for_seek(out).await?;
                 }
                 // ByteStream caps don't carry geometry; nothing to forward.
@@ -802,6 +814,7 @@ pub struct FlvDemuxN {
     takes_any_codec: Vec<bool>,
     segment: SharedSegment,
     emitted: u64,
+    opening: OpeningUnits<ConfiguredUnit>,
     seek: DemuxSeek<ConfiguredUnit>,
     metadata_duration_ns: Option<u64>,
     tail_duration_ns: Option<u64>,
@@ -828,6 +841,7 @@ impl FlvDemuxN {
             takes_any_codec: alloc::vec![false; ports.len()],
             segment: SharedSegment::new(ports.len()),
             emitted: 0,
+            opening: OpeningUnits::default(),
             seek,
             metadata_duration_ns: None,
             tail_duration_ns: None,
@@ -862,9 +876,12 @@ impl FlvDemuxN {
     async fn route_units(
         &mut self,
         units: Vec<ConfiguredUnit>,
+        ended: bool,
         out: &mut dyn MultiOutputSink,
     ) -> Result<(), G2gError> {
-        for configured in units {
+        let ports: Vec<u64> = (0..self.emitters.len() as u64).collect();
+        let places = opening_places(&units, &self.emitters);
+        for configured in self.opening.pass(units, &ports, places, ended) {
             let unit = &configured.unit;
             self.seek
                 .note_track_unit(unit.track() as u64, unit.pts_ns());
@@ -897,7 +914,13 @@ impl FlvDemuxN {
     ) -> Result<(), G2gError> {
         let pts_ns = configured.unit.pts_ns();
         self.segment
-            .send_before_unit(port, pts_ns, Some(pts_ns), 0, out)
+            .send_before_unit(
+                port,
+                self.opening.segment_start_ns(pts_ns),
+                Some(pts_ns),
+                0,
+                out,
+            )
             .await?;
         let emitted = self.emitters[port].convert(&self.demux, configured);
         if let Some(caps) = emitted.caps {
@@ -943,6 +966,10 @@ impl MultiOutputElement for FlvDemuxN {
         absolute_caps
             .intersect(&FlvDemux::input_caps())
             .map(|_| ConfigureOutcome::Accepted)
+    }
+
+    fn configure_liveness(&mut self, live: bool) {
+        self.opening.configure_liveness(live);
     }
 
     fn seek_route(&self) -> Option<ElementSeekRoute> {
@@ -995,11 +1022,12 @@ impl MultiOutputElement for FlvDemuxN {
                     }
                     let tags = opening_tags(&self.demux, &mut self.tags_posted, self.bus.as_ref());
                     self.held_tags.hold_for_every_port(tags);
-                    self.route_units(units, out).await?;
+                    self.route_units(units, false, out).await?;
                 }
                 PipelinePacket::Flush if self.tail.takes_flush() => {}
                 PipelinePacket::Flush => {
                     let forward = self.seek.on_flush();
+                    self.opening.flush();
                     self.demux = FlvDemuxer::new();
                     if !forward {
                         return Ok(());
@@ -1029,7 +1057,7 @@ impl MultiOutputElement for FlvDemuxN {
                         return Ok(());
                     }
                     let units = self.demux.take_configured_units();
-                    self.route_units(units, out).await?;
+                    self.route_units(units, true, out).await?;
                     self.seek
                         .end_ports_and_wait_for_seek(self.emitters.len(), out)
                         .await?;
@@ -1041,6 +1069,20 @@ impl MultiOutputElement for FlvDemuxN {
             Ok(())
         })
     }
+}
+
+// a unit's track is the place of its emitter
+fn opening_places(units: &[ConfiguredUnit], emitters: &[StreamEmitter]) -> Vec<UnitPlace> {
+    let place = |configured: &ConfiguredUnit| {
+        let unit = &configured.unit;
+        let track = emitters.iter().position(|emitter| emitter.carries(unit))?;
+        Some(UnitPlace {
+            track: track as u64,
+            pts_ns: unit.pts_ns(),
+            dts_ns: unit.dts_ns(),
+        })
+    };
+    units.iter().filter_map(place).collect()
 }
 
 /// `FlvDemux`'s settable properties.

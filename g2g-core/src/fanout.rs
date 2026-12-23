@@ -865,6 +865,9 @@ pub trait MultiOutputElement: ElementBound {
         None
     }
 
+    // whether a live source feeds the pipeline, as AsyncElement::configure_liveness hears it
+    fn configure_liveness(&mut self, _live: bool) {}
+
     // how this demux serves a time seek, `None` when it cannot
     fn seek_route(&self) -> Option<crate::runtime::ElementSeekRoute> {
         None

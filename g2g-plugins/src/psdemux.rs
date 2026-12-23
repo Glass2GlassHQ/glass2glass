@@ -63,6 +63,7 @@ use crate::mpegts::{
     STREAM_TYPE_MPEG2_VIDEO, STREAM_TYPE_MPEG4P2,
 };
 use crate::nalparse::NalCodec;
+use crate::openingunits::{OpeningUnits, UnitPlace};
 use crate::outputselector::push_to_every_port;
 use crate::typefind::elementary_audio_caps;
 use crate::video_pts_synth::{
@@ -2297,6 +2298,7 @@ pub struct PsDemuxN {
     seed_geometry: Option<SequenceHeader>,
     // the video reframer holds a picture until the next one starts
     held_picture_ns: u64,
+    opening: OpeningUnits<PsUnit>,
     seek: DemuxSeek<PsUnit>,
     // the last pts out, which times a unit its PES left unstamped
     last_presented_ns: u64,
@@ -2331,6 +2333,7 @@ impl PsDemuxN {
             held_until_first_stamp: HeldUntilFirstStamp::default(),
             seed_geometry: None,
             held_picture_ns: 0,
+            opening: OpeningUnits::default(),
             seek,
             last_presented_ns: 0,
             tail: TailRead::default(),
@@ -2436,6 +2439,33 @@ impl PsDemuxN {
         );
     }
 
+    // a unit's track is its port
+    fn past_opening(&mut self, units: Vec<PsUnit>, ended: bool) -> Vec<PsUnit> {
+        if self.opening.is_open() {
+            return units;
+        }
+        let opens = |port: usize| self.ports[port] != PsStream::SubPicture;
+        let expected: Vec<u64> = (0..self.ports.len())
+            .filter(|&port| opens(port))
+            .map(|port| port as u64)
+            .collect();
+        let place = |u: &PsUnit| {
+            let es = PsElementaryStream {
+                stream_id: u.stream_id,
+                substream_id: u.substream_id,
+            };
+            let port = self.port_for_stream(es).filter(|&port| opens(port))?;
+            let pts_ns = ns_from_90khz(u.pts_90khz)?;
+            Some(UnitPlace {
+                track: port as u64,
+                pts_ns,
+                dts_ns: ns_from_90khz(u.dts_90khz).unwrap_or(pts_ns),
+            })
+        };
+        let places = units.iter().filter_map(place).collect();
+        self.opening.pass(units, &expected, places, ended)
+    }
+
     /// Route each completed access unit to the port carrying its stream,
     /// emitting that port's opening `CapsChanged` before its first frame and the
     /// sequence header's geometry once it is known.
@@ -2445,7 +2475,8 @@ impl PsDemuxN {
         out: &mut dyn MultiOutputSink,
     ) -> Result<(), G2gError> {
         let units = self.demux.take_units();
-        for u in self.held_until_first_stamp.pass(units, ended) {
+        let stamped = self.held_until_first_stamp.pass(units, ended);
+        for u in self.past_opening(stamped, ended) {
             let es = PsElementaryStream {
                 stream_id: u.stream_id,
                 substream_id: u.substream_id,
@@ -2482,7 +2513,8 @@ impl PsDemuxN {
         let kind = self.ports[port];
         let presented_ns = ns_from_90khz(u.pts_90khz);
         let decoded_ns = ns_from_90khz(u.dts_90khz).or(presented_ns);
-        let opening_start_ns = decoded_ns.unwrap_or(self.held_until_first_stamp.opening_ns());
+        let first_unit_ns = decoded_ns.unwrap_or(self.held_until_first_stamp.opening_ns());
+        let opening_start_ns = self.opening.segment_start_ns(first_unit_ns);
         let pts_ns = presented_ns.unwrap_or(FrameTiming::PTS_NONE);
         let dts_ns = decoded_ns.unwrap_or(FrameTiming::DTS_NONE);
         if self.refined[port].is_none() {
@@ -2584,6 +2616,10 @@ impl MultiOutputElement for PsDemuxN {
             .map(|_| ConfigureOutcome::Accepted)
     }
 
+    fn configure_liveness(&mut self, live: bool) {
+        self.opening.configure_liveness(live);
+    }
+
     fn seek_route(&self) -> Option<ElementSeekRoute> {
         Some(ElementSeekRoute::UpstreamBytes)
     }
@@ -2631,6 +2667,7 @@ impl MultiOutputElement for PsDemuxN {
                         return Ok(());
                     }
                     let forward = self.seek.on_flush();
+                    self.opening.flush();
                     self.demux = self.demux.after_flush();
                     self.held_until_first_stamp = HeldUntilFirstStamp::default();
                     if !forward {
