@@ -199,7 +199,9 @@ reading, so the clock continues from the time it already gave instead of jumping
 back by the process age. A counter that falls more than `STALL_NS` (100 ms)
 behind the projection stopped playing, through a pause, a flush or an underrun,
 and takes a fresh offset there, so the clock keeps running at its fitted rate
-through the gap as the pause accounting in `ClockSync` expects. During the first
+through the gap as the pause accounting in `ClockSync` expects. After a shorter stop,
+such as a PipeWire sink that restarts, the clock stays behind by the length of the
+stop, as the sound does. During the first
 eight readings after a start or a stall, a counter that reads ahead of the
 projection also takes a fresh offset: the earlier position was late, and keeping
 its offset puts the clock ahead of the audio. Every audio sink, `AlsaSrc` and the DeckLink output feed
