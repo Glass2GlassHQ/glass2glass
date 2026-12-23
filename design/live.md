@@ -866,7 +866,9 @@ standalone depayloader, registered as `rtph264depay`, `rtph265depay`,
 It takes `Caps::Rtp` and runs the same `RtpDepayloader` as `udpsrc`, the
 encoding coming from `RtpEncoding::from_rtp_caps`. The AAC formats need the
 clock rate and `fmtp` in the caps, so they follow a payloader rather than a
-gst caps string, which carries no `fmtp`. A frame's PTS is the first
+gst caps string, which carries no `fmtp`. `rtpmp4gpay` knows the `fmtp` with its
+first frame, so caps that name the payload format without one are accepted and a
+packet ahead of the `fmtp` is an error. A frame's PTS is the first
 packet's PTS plus the RTP clock's advance since it, so `pcapparse` output stays inside
 its segment. A new SSRC, or a sequence number 100 or more behind, starts that over.
 Repeated and late packets are dropped, as gst's `max-reorder` does, and the end of the
