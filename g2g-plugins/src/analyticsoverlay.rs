@@ -63,10 +63,9 @@ use g2g_core::{
     PropKind, PropValue, PropertySpec, RawVideoFormat, RelationKind, Roi, Segmentation,
 };
 
-use crate::bitmapfont::{glyph, GLYPH_ADVANCE, GLYPH_HEIGHT};
 #[cfg(test)]
 use crate::paint::blend_u8;
-use crate::paint::{blend_layer_into_nv12, blend_px, Canvas};
+use crate::paint::{blend_layer_into_nv12, blend_px, text_size, Canvas};
 use crate::yuvmatrix::YuvRgbMatrix;
 
 const DRAWN_FORMATS: [RawVideoFormat; 2] = [RawVideoFormat::Rgba8, RawVideoFormat::Nv12];
@@ -815,19 +814,21 @@ impl AnalyticsOverlay {
         let color = palette_color(pose.label);
         let half = self.thickness as i32 / 2;
         for (from, to) in pose.visible_limbs(self.keypoint_threshold) {
-            self.segment(
-                buf,
-                self.canvas_point(from),
-                self.canvas_point(to),
-                half,
-                color,
-                255,
-            );
+            let (from, to) = (self.canvas_point(from), self.canvas_point(to));
+            self.canvas(buf).segment(from, to, half, color, 255);
         }
         let ink = contrast_ink(color);
         for point in pose.visible_keypoints(self.keypoint_threshold) {
             let (x, y) = self.canvas_point(point);
-            self.dot(buf, x, y, self.thickness as i32, ink, 255);
+            self.canvas(buf).dot(x, y, self.thickness as i32, ink, 255);
+        }
+    }
+
+    fn canvas<'a>(&self, buf: &'a mut [u8]) -> Canvas<'a> {
+        Canvas {
+            pixels: buf,
+            width: self.width as i32,
+            height: self.height as i32,
         }
     }
 
@@ -851,120 +852,46 @@ impl AnalyticsOverlay {
                 if let Some(from) = previous {
                     let ramp = (255 - TRAIL_MIN_ALPHA) * (index as u32 + 1) / count;
                     let alpha = (TRAIL_MIN_ALPHA + ramp) as u8;
-                    self.segment(buf, from, to, half, color, alpha);
+                    self.canvas(buf).segment(from, to, half, color, alpha);
                 }
                 previous = Some(to);
             }
         }
     }
 
-    /// Blend a straight run of `half`-radius squares between two canvas points
-    /// (Bresenham, integer only for the `no_std` baseline).
-    fn segment(
-        &self,
-        buf: &mut [u8],
-        from: (i32, i32),
-        to: (i32, i32),
-        half: i32,
-        color: [u8; 4],
-        alpha: u8,
-    ) {
-        let (mut x, mut y) = from;
-        let dx = (to.0 - x).abs();
-        let dy = -(to.1 - y).abs();
-        let sx = if x < to.0 { 1 } else { -1 };
-        let sy = if y < to.1 { 1 } else { -1 };
-        let mut err = dx + dy;
-        loop {
-            self.dot(buf, x, y, half, color, alpha);
-            if x == to.0 && y == to.1 {
-                return;
-            }
-            let e2 = 2 * err;
-            if e2 >= dy {
-                err += dy;
-                x += sx;
-            }
-            if e2 <= dx {
-                err += dx;
-                y += sy;
-            }
-        }
-    }
-
-    /// Blend a square `2 * half + 1` pixels wide centred on a canvas point,
-    /// clipped to the canvas.
-    fn dot(&self, buf: &mut [u8], x: i32, y: i32, half: i32, color: [u8; 4], alpha: u8) {
-        let side = 2 * half + 1;
-        let mut canvas = Canvas {
-            pixels: buf,
-            width: self.width as i32,
-            height: self.height as i32,
-        };
-        canvas.fill_rect_alpha(x - half, y - half, side, side, color, alpha);
-    }
-
-    /// One source font pixel per this many output pixels, from the frame height
-    /// so a caption stays readable across resolutions.
-    fn text_scale(&self) -> i32 {
-        (self.height / 240).max(1) as i32
-    }
-
     /// Draw `text` in a filled bar the colour of its box, sitting on the box's
     /// top edge, or just inside it when the box starts at the top of the frame.
     fn draw_caption(&self, buf: &mut [u8], bbox: BBox, text: &str, color: [u8; 4]) {
-        let w = self.width as i32;
-        let h = self.height as i32;
-        let Some((x0, y0, _, _)) = pixel_rect(bbox, w, h) else {
+        let mut canvas = self.canvas(buf);
+        let Some((x0, y0, _, _)) = pixel_rect(bbox, canvas.width, canvas.height) else {
             return;
         };
-        let scale = self.text_scale();
-        let pad = scale;
-        let cell_w = GLYPH_ADVANCE as i32 * scale;
-        let bar_w = text.chars().count() as i32 * cell_w + 2 * pad;
-        let bar_h = GLYPH_HEIGHT as i32 * scale + 2 * pad;
-        let (bar_x, bar_y) = caption_bar_origin((x0, y0), (bar_w, bar_h), w);
-        let mut canvas = Canvas {
-            pixels: buf,
-            width: w,
-            height: h,
-        };
+        let scale = canvas.text_scale();
+        let (text_w, text_h) = text_size(text, scale);
+        let (bar_w, bar_h) = (text_w + 2 * scale, text_h + 2 * scale);
+        let (bar_x, bar_y) = caption_bar_origin((x0, y0), (bar_w, bar_h), canvas.width);
         canvas.fill_rect(bar_x, bar_y, bar_w, bar_h, color);
-        let ink = contrast_ink(color);
-        let mut gx = bar_x + pad;
-        for c in text.chars() {
-            canvas.blit_glyph(gx, bar_y + pad, scale, glyph(c), ink);
-            gx += cell_w;
-        }
+        canvas.draw_text(
+            bar_x + scale,
+            bar_y + scale,
+            scale,
+            text,
+            contrast_ink(color),
+        );
     }
 
     /// Stroke the outline of a normalized box, `dashed` for an ROI so it reads
     /// apart from a detection box.
     fn outline_turned(&self, buf: &mut [u8], corners: [(f32, f32); 4], color: [u8; 4]) {
-        let half = self.thickness as i32 / 2;
-        let pixel = |(x, y): (f32, f32)| ((x + 0.5) as i32, (y + 0.5) as i32);
-        for (index, corner) in corners.iter().enumerate() {
-            let next = corners[(index + 1) % corners.len()];
-            self.segment(buf, pixel(*corner), pixel(next), half, color, 255);
-        }
+        self.canvas(buf)
+            .outline_polygon(corners, self.thickness as i32, color);
     }
 
     fn outline(&self, buf: &mut [u8], bbox: BBox, color: [u8; 4], dashed: bool) {
-        let w = self.width as i32;
-        let h = self.height as i32;
-        let t = self.thickness as i32;
-        let Some((x0, y0, x1, y1)) = pixel_rect(bbox, w, h) else {
-            return;
-        };
-        let paint = SpanPaint { color, dashed };
-        // Four outline bands, each `t` pixels thick, clipped to the canvas.
-        for dy in 0..t {
-            hspan(buf, w, h, x0, x1, y0 + dy, paint);
-            hspan(buf, w, h, x0, x1, y1 - dy, paint);
-        }
-        for dx in 0..t {
-            vspan(buf, w, h, y0, y1, x0 + dx, paint);
-            vspan(buf, w, h, y0, y1, x1 - dx, paint);
+        let mut canvas = self.canvas(buf);
+        if let Some(rect) = pixel_rect(bbox, canvas.width, canvas.height) {
+            let dash = dashed.then_some(ROI_DASH_PX);
+            canvas.outline_rect(rect, self.thickness as i32, color, dash);
         }
     }
 
@@ -998,7 +925,7 @@ impl AnalyticsOverlay {
 /// The pixel rectangle (inclusive) a normalized box covers on a `w` x `h` canvas,
 /// or `None` when it collapses to nothing. `+ 0.5` rounds without the std-only
 /// `f32::round` (the `no_std` baseline has no float intrinsics).
-fn pixel_rect(bbox: BBox, w: i32, h: i32) -> Option<(i32, i32, i32, i32)> {
+pub(crate) fn pixel_rect(bbox: BBox, w: i32, h: i32) -> Option<(i32, i32, i32, i32)> {
     let x0 = (bbox.x * w as f32 + 0.5) as i32;
     let y0 = (bbox.y * h as f32 + 0.5) as i32;
     let x1 = ((bbox.x + bbox.w) * w as f32 + 0.5) as i32 - 1;
@@ -1009,52 +936,10 @@ fn pixel_rect(bbox: BBox, w: i32, h: i32) -> Option<(i32, i32, i32, i32)> {
     Some((x0, y0, x1, y1))
 }
 
-/// How one outline band paints: its colour, and whether it dashes.
-#[derive(Debug, Clone, Copy)]
-struct SpanPaint {
-    color: [u8; 4],
-    dashed: bool,
-}
-
-impl SpanPaint {
-    /// Whether the band paints at this canvas coordinate.
-    fn paints_at(&self, coordinate: i32) -> bool {
-        !self.dashed || (coordinate / ROI_DASH_PX) % 2 == 0
-    }
-}
-
-/// Blend a horizontal run `x0..=x1` at row `y`, clipped to the canvas.
-fn hspan(buf: &mut [u8], w: i32, h: i32, x0: i32, x1: i32, y: i32, paint: SpanPaint) {
-    if y < 0 || y >= h {
-        return;
-    }
-    let xs = x0.max(0);
-    let xe = x1.min(w - 1);
-    for x in xs..=xe {
-        if paint.paints_at(x) {
-            blend_px(buf, ((y * w + x) * 4) as usize, paint.color, 255);
-        }
-    }
-}
-
-/// Blend a vertical run `y0..=y1` at column `x`, clipped to the canvas.
-fn vspan(buf: &mut [u8], w: i32, h: i32, y0: i32, y1: i32, x: i32, paint: SpanPaint) {
-    if x < 0 || x >= w {
-        return;
-    }
-    let ys = y0.max(0);
-    let ye = y1.min(h - 1);
-    for y in ys..=ye {
-        if paint.paints_at(y) {
-            blend_px(buf, ((y * w + x) * 4) as usize, paint.color, 255);
-        }
-    }
-}
-
 /// A detection's confidence as a fixed two-decimal string (`0.92`). Built from
 /// integer parts: the `no_std` baseline has no float formatting to lean on, and
 /// `+ 0.5` rounds without `f32::round`.
-fn score_text(confidence: f32) -> String {
+pub(crate) fn score_text(confidence: f32) -> String {
     let hundredths = (confidence.clamp(0.0, 1.0) * 100.0 + 0.5) as u32;
     format!("{}.{:02}", hundredths / 100, hundredths % 100)
 }
@@ -1357,6 +1242,7 @@ pub(crate) fn shoulders_only_pose() -> AnalyticsMeta {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bitmapfont::GLYPH_HEIGHT;
     use crate::pixel::frame_byte_size;
     use g2g_core::frame::Frame;
 

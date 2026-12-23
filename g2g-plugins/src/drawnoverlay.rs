@@ -33,6 +33,7 @@ pub trait OverlayDrawing: core::fmt::Debug + Send + 'static {
     fn set_property(&mut self, name: &str, value: PropValue) -> Result<(), PropError>;
     fn get_property(&self, name: &str) -> Option<PropValue>;
     fn set_instance_name(&mut self, _name: String) {}
+    fn flush(&mut self) {}
     fn draw(&mut self, frame: &Frame, picture: &DrawnPicture) -> Option<OverlayCompositionMeta>;
 }
 
@@ -139,6 +140,7 @@ impl<D: OverlayDrawing> AsyncElement for DrawnOverlay<D> {
                 PipelinePacket::CapsChanged(caps) => {
                     self.configure_pipeline(caps)?;
                 }
+                PipelinePacket::Flush => self.drawing.flush(),
                 _ => {}
             }
             self.composition.process(packet, out).await

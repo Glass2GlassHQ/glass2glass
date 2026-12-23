@@ -442,6 +442,8 @@ pub mod conformance;
 // Needs the per-frame metadata graph, so it is gated on `analytics`.
 #[cfg(feature = "analytics")]
 pub mod analyticsoverlay;
+#[cfg(feature = "analytics")]
+pub mod objectdetectionoverlay;
 // ByteTrack multi-object tracker (M1711): adds a track id to each AnalyticsMeta detection.
 #[cfg(feature = "analytics")]
 pub mod tracker;
@@ -559,7 +561,7 @@ pub mod clockoverlay;
 #[cfg(feature = "colordetect")]
 pub mod colordetect;
 pub mod coloreffects;
-#[cfg(any(feature = "qroverlay", feature = "svg"))]
+#[cfg(any(feature = "analytics", feature = "qroverlay", feature = "svg"))]
 pub mod drawnoverlay;
 pub mod losslesscompress;
 // GStreamer Data Protocol payloading, wire-compatible with gst's gdppay and gdpdepay

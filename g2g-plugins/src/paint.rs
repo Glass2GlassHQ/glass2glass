@@ -11,6 +11,8 @@ use alloc::vec::Vec;
 #[cfg(feature = "metadata")]
 use g2g_core::{meta::PlaneLayout, G2gError};
 
+#[cfg(feature = "analytics")]
+use crate::bitmapfont::{glyph, GLYPH_ADVANCE, GLYPH_HEIGHT};
 #[cfg(feature = "metadata")]
 use crate::{pixel::chroma_420_size, yuvmatrix::YuvRgbMatrix};
 
@@ -146,6 +148,133 @@ impl Canvas<'_> {
             }
         }
     }
+}
+
+#[cfg(feature = "analytics")]
+impl Canvas<'_> {
+    // output pixels per pixel of the bitmap font
+    pub(crate) fn text_scale(&self) -> i32 {
+        (self.height / 240).max(1)
+    }
+
+    pub(crate) fn draw_text(&mut self, x: i32, y: i32, scale: i32, text: &str, color: [u8; 4]) {
+        let mut glyph_x = x;
+        for character in text.chars() {
+            self.blit_glyph(glyph_x, y, scale, glyph(character), color);
+            glyph_x += GLYPH_ADVANCE as i32 * scale;
+        }
+    }
+
+    /// Blend a square `2 * half + 1` pixels wide centred on a canvas point,
+    /// clipped to the canvas.
+    pub(crate) fn dot(&mut self, x: i32, y: i32, half: i32, color: [u8; 4], alpha: u8) {
+        let side = 2 * half + 1;
+        self.fill_rect_alpha(x - half, y - half, side, side, color, alpha);
+    }
+
+    /// Blend a straight run of `half`-radius squares between two canvas points
+    /// (Bresenham, integer only for the `no_std` baseline).
+    pub(crate) fn segment(
+        &mut self,
+        from: (i32, i32),
+        to: (i32, i32),
+        half: i32,
+        color: [u8; 4],
+        alpha: u8,
+    ) {
+        let (mut x, mut y) = from;
+        let dx = (to.0 - x).abs();
+        let dy = -(to.1 - y).abs();
+        let sx = if x < to.0 { 1 } else { -1 };
+        let sy = if y < to.1 { 1 } else { -1 };
+        let mut err = dx + dy;
+        loop {
+            self.dot(x, y, half, color, alpha);
+            if x == to.0 && y == to.1 {
+                return;
+            }
+            let e2 = 2 * err;
+            if e2 >= dy {
+                err += dy;
+                x += sx;
+            }
+            if e2 <= dx {
+                err += dx;
+                y += sy;
+            }
+        }
+    }
+
+    pub(crate) fn outline_polygon(
+        &mut self,
+        corners: [(f32, f32); 4],
+        thickness: i32,
+        color: [u8; 4],
+    ) {
+        let pixel = |(x, y): (f32, f32)| ((x + 0.5) as i32, (y + 0.5) as i32);
+        for (index, corner) in corners.iter().enumerate() {
+            let next = corners[(index + 1) % corners.len()];
+            self.segment(pixel(*corner), pixel(next), thickness / 2, color, 255);
+        }
+    }
+
+    pub(crate) fn fill_polygon(&mut self, corners: [(f32, f32); 4], color: [u8; 4]) {
+        for y in 0..self.height {
+            let middle = y as f32 + 0.5;
+            let mut crossed: Option<(f32, f32)> = None;
+            for (index, &(from_x, from_y)) in corners.iter().enumerate() {
+                let (to_x, to_y) = corners[(index + 1) % corners.len()];
+                if (from_y <= middle) == (to_y <= middle) {
+                    continue;
+                }
+                let x = from_x + (middle - from_y) * (to_x - from_x) / (to_y - from_y);
+                let (left, right) = crossed.unwrap_or((x, x));
+                crossed = Some((left.min(x), right.max(x)));
+            }
+            if let Some((left, right)) = crossed {
+                let left = (left + 0.5) as i32;
+                self.fill_rect(left, y, (right + 0.5) as i32 - left, 1, color);
+            }
+        }
+    }
+
+    // `rect` is left, top, right and bottom, all inside it
+    pub(crate) fn outline_rect(
+        &mut self,
+        rect: (i32, i32, i32, i32),
+        thickness: i32,
+        color: [u8; 4],
+        dash: Option<i32>,
+    ) {
+        let (x0, y0, x1, y1) = rect;
+        for inset in 0..thickness {
+            for y in [y0 + inset, y1 - inset] {
+                self.run((x0, y), (x1, y), color, dash);
+            }
+            for x in [x0 + inset, x1 - inset] {
+                self.run((x, y0), (x, y1), color, dash);
+            }
+        }
+    }
+
+    fn run(&mut self, from: (i32, i32), to: (i32, i32), color: [u8; 4], dash: Option<i32>) {
+        for y in from.1.max(0)..=to.1.min(self.height - 1) {
+            for x in from.0.max(0)..=to.0.min(self.width - 1) {
+                let along = if from.1 == to.1 { x } else { y };
+                if dash.is_none_or(|dash| (along / dash) % 2 == 0) {
+                    blend_px(self.pixels, ((y * self.width + x) * 4) as usize, color, 255);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(feature = "analytics")]
+pub(crate) fn text_size(text: &str, scale: i32) -> (i32, i32) {
+    (
+        text.chars().count() as i32 * GLYPH_ADVANCE as i32 * scale,
+        GLYPH_HEIGHT as i32 * scale,
+    )
 }
 
 /// Which matrix a limited-range Y'CrCb palette is converted through. The bitmap

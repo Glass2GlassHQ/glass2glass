@@ -507,7 +507,6 @@ unless it says otherwise.
 - **`pcapparse`:** IPv6 packets and pcapng files.
 - **SVG:** an SVG picture in a data URL, and a limit on the memory of long paths and
   texts that `use` or a marker repeats, in `rsvgdec` and `rsvgoverlay`.
-- **Overlays:** `objectdetectionoverlay` (vs `analyticsoverlay`).
 - **Video transforms:** `lcms`, and a field structure on each frame (one field,
   repeated field, top field first), which `fieldanalysis` sets for telecine and
   `ivtc`, `interlace` and `deinterlace` read.

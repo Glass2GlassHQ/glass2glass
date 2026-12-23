@@ -1378,6 +1378,12 @@ pub fn default_registry() -> Registry {
     reg.register_launch(LaunchFactory::new("analyticsoverlay", Vec::new(), || {
         Box::new(crate::analyticsoverlay::AnalyticsOverlay::new())
     }));
+    #[cfg(feature = "analytics")]
+    reg.register_launch(LaunchFactory::of::<
+        crate::objectdetectionoverlay::ObjectDetectionOverlay,
+    >("objectdetectionoverlay", || {
+        Box::new(crate::objectdetectionoverlay::ObjectDetectionOverlay::new())
+    }));
     // ByteTrack multi-object tracker (M1711): adds a persistent track id to each
     // detection, e.g. `... ! detectionpostprocess ! tracker ! analyticsoverlay show-track=true`.
     #[cfg(feature = "analytics")]
@@ -3875,6 +3881,7 @@ pub static FEATURE_GATED_ELEMENTS: &[FeatureGatedElement] = &{
         "rtmpsink" => "rtmp";
         "icecastsink" => "icecast";
         "analyticsoverlay" => "analytics";
+        "objectdetectionoverlay" => "analytics";
         "tracker" => "analytics";
         "trackcrop" => "analytics";
         "metasink" => "analytics-json";

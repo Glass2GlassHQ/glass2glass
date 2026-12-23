@@ -1346,7 +1346,15 @@ off, in the bar colour of the first frame classification or palette slot 0. The 
 the text with cosmic-text from the system fonts, which is why `vello-overlay`
 pulls in `text-shaping`, and draws the glyph outlines as Vello glyph runs.
 
-That domain, an `OwnedWgpuTexture` whose `wgpu::Texture` lives in a
+`objectdetectionoverlay` draws the same detections with gst's look and properties,
+for a `gst-launch` line that names it: boxes in `object-detection-outline-color`,
+outlined or filled, `class (c=0.92)` above the box and `Track: n` in it. It shares
+the shape collection, palette and `paint::Canvas` drawing of `analyticsoverlay`,
+which has the masks, regions, poses and trails. It is a `DrawnOverlay`, so it takes
+RGBA, BGRA and NV12, and a sink can blend the drawing. The boxes stay on the frames
+without an `AnalyticsMeta` for `expire-overlay` nanoseconds, until a seek.
+
+The domain of the Vello backend, an `OwnedWgpuTexture` whose `wgpu::Texture` lives in a
 `WgpuKeepAlive` owner since `g2g-core` never links wgpu, is the render-side analog
 of the decode-side CUDA and D3D11 texture domains: the rendered frame stays on the
 GPU with no readback, so a GPU sink presents it directly.
