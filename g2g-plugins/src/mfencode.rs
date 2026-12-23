@@ -173,6 +173,25 @@ struct EncoderState {
     fed: bool,
 }
 
+impl EncoderState {
+    fn restart_stream(&mut self) -> Result<(), G2gError> {
+        if let Some(events) = &self.event_gen {
+            // SAFETY: event query on the owning thread.
+            while unsafe { events.GetEvent(MF_EVENT_FLAG_NO_WAIT) }.is_ok() {}
+        }
+        self.need_input_credits = 0;
+        self.awaiting_output = 0;
+        self.fed = false;
+        // async MFTs ask for no input after a flush or a drain until this message
+        // SAFETY: stream message on the owning thread.
+        unsafe {
+            self.transform
+                .ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)
+        }
+        .map_err(mf_err)
+    }
+}
+
 #[derive(Debug)]
 struct TextureDevice {
     device: ID3D11Device,
@@ -259,6 +278,8 @@ pub struct MfEncode {
     requested_alloc: Option<AllocationParams>,
     force_keyframe: bool,
     splice_keyframes: SpliceKeyframes,
+    // what the replaced MFT still had, sent by the next `process`
+    encoded_before_rebuild: Vec<EncodedChunk>,
 }
 
 // SAFETY: `IMFTransform` is a COM interface and thus `!Send` by default. Same
@@ -292,6 +313,7 @@ impl MfEncode {
             requested_alloc: None,
             force_keyframe: false,
             splice_keyframes: SpliceKeyframes::default(),
+            encoded_before_rebuild: Vec::new(),
         }
     }
 
@@ -427,10 +449,8 @@ impl MfEncode {
         {
             return Ok(());
         }
-        let (input, fed) = (st.input, st.fed);
-        if fed {
-            self.drain_eos(encoded)?;
-        }
+        let input = st.input;
+        self.drain_eos(encoded)?;
         self.state = Some(init_encoder(
             self.codec,
             input,
@@ -464,16 +484,26 @@ impl MfEncode {
     /// Drain on end-of-stream (or before a geometry rebuild): send the MFT a
     /// DRAIN command so it flushes buffered pictures, then collect them.
     fn drain_eos(&mut self, encoded: &mut Vec<EncodedChunk>) -> Result<(), G2gError> {
-        if self
-            .state
-            .as_ref()
-            .ok_or(G2gError::NotConfigured)?
-            .async_mode
-        {
-            return self.drain_eos_async(encoded);
+        let st = self.state.as_ref().ok_or(G2gError::NotConfigured)?;
+        if !st.fed {
+            return Ok(());
         }
-        send_drain_command(self.transform()?)?;
-        self.drain(encoded)
+        if st.async_mode {
+            self.drain_eos_async(encoded)?;
+        } else {
+            send_drain_command(&st.transform)?;
+            self.drain(encoded)?;
+        }
+        self.restart_stream()
+    }
+
+    fn restart_stream(&mut self) -> Result<(), G2gError> {
+        // hardware MFTs go on with the same GOP after a flush or a drain
+        self.force_keyframe = true;
+        self.state
+            .as_mut()
+            .ok_or(G2gError::NotConfigured)?
+            .restart_stream()
     }
 
     /// Async path: queue an input sample, feeding it now if the MFT has already
@@ -662,6 +692,65 @@ impl MfEncode {
         st.provides_samples = output_provides_samples(&st.transform)?;
         Ok(())
     }
+
+    async fn send_encoded(
+        &mut self,
+        encoded: Vec<EncodedChunk>,
+        out: &mut dyn OutputSink,
+    ) -> Result<(), G2gError> {
+        for c in encoded {
+            let new_caps = c.caps;
+            if self.last_caps.as_ref() != Some(&new_caps) {
+                // Encode-time output must overlap the closure's
+                // derivation of the recorded input (same Phase A
+                // assertion as the decoders).
+                #[cfg(debug_assertions)]
+                if let Some(input) = self.input_caps.as_ref() {
+                    let expected = derive_output_caps(self.codec, input);
+                    debug_assert!(
+                        !expected
+                            .intersect(&CapsSet::one(new_caps.clone()))
+                            .is_empty(),
+                        "mfencode encode-time output {new_caps:?} inconsistent with derive_output_caps({input:?}) = {expected:?}"
+                    );
+                }
+                out.push(PipelinePacket::CapsChanged(new_caps.clone()))
+                    .await?;
+                self.last_caps = Some(new_caps);
+            }
+            let keyframe = au_is_keyframe(self.codec, &c.data);
+            let input = self.input_stamps.take(c.pts_ns);
+            let frame = Frame {
+                domain: MemoryDomain::System(SystemSlice::from_boxed(c.data.into_boxed_slice())),
+                timing: FrameTiming {
+                    pts_ns: c.pts_ns,
+                    dts_ns: c.pts_ns,
+                    duration_ns: c.duration_ns,
+                    capture_ns: c.pts_ns,
+                    arrival_ns: input.arrival_ns,
+                    keyframe,
+                    ..FrameTiming::default()
+                },
+                sequence: self.emitted,
+                meta: input.meta,
+            };
+            self.emitted += 1;
+            match out.push(PipelinePacket::DataFrame(frame)).await? {
+                PushOutcome::Reconfigure(
+                    Reconfigure::ForceKeyframe | Reconfigure::InvalidateReferences { .. },
+                ) => {
+                    self.force_keyframe = true;
+                }
+                // zero asks a simulcast layer to go idle, which has no meaning for one encoder
+                PushOutcome::Bitrate(bps) if bps != 0 && bps != self.bitrate => {
+                    set_codec_value(self.transform()?, &CODECAPI_AVEncCommonMeanBitRate, bps)?;
+                    self.bitrate = bps;
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
 }
 
 impl AsyncElement for MfEncode {
@@ -793,15 +882,22 @@ impl AsyncElement for MfEncode {
     fn configure_pipeline(&mut self, absolute_caps: &Caps) -> Result<ConfigureOutcome, G2gError> {
         let (input, framerate) = InputPicture::from_caps(absolute_caps)?;
 
-        // SAFETY: COM/MF startup on the calling thread; every later COM call
-        // lands on this same thread (see the Send contract above).
-        // CoInitializeEx returning S_FALSE (already initialised) is fine.
-        unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-            MFStartup(MF_VERSION, MFSTARTUP_FULL).map_err(mf_err)?;
+        if !self.com_started {
+            // SAFETY: COM/MF startup on the calling thread; every later COM call
+            // lands on this same thread (see the Send contract above).
+            // CoInitializeEx returning S_FALSE (already initialised) is fine.
+            unsafe {
+                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+                MFStartup(MF_VERSION, MFSTARTUP_FULL).map_err(mf_err)?;
+            }
+            self.com_started = true;
         }
-        self.com_started = true;
 
+        if self.state.is_some() {
+            let mut encoded = core::mem::take(&mut self.encoded_before_rebuild);
+            self.drain_eos(&mut encoded)?;
+            self.encoded_before_rebuild = encoded;
+        }
         self.state = Some(init_encoder(
             self.codec,
             input,
@@ -825,6 +921,10 @@ impl AsyncElement for MfEncode {
                 return Err(G2gError::NotConfigured);
             }
             let mut encoded = Vec::new();
+            if !matches!(packet, PipelinePacket::Flush) {
+                let before_rebuild = core::mem::take(&mut self.encoded_before_rebuild);
+                self.send_encoded(before_rebuild, out).await?;
+            }
             self.force_keyframe |= self.splice_keyframes.starts_at(&packet)?;
             match packet {
                 PipelinePacket::DataFrame(frame) => {
@@ -880,9 +980,9 @@ impl AsyncElement for MfEncode {
                         // Drop any input the async MFT never accepted.
                         st.pending_input.clear();
                         st.held_textures.clear();
-                        st.need_input_credits = 0;
-                        st.awaiting_output = 0;
+                        self.restart_stream()?;
                     }
+                    self.encoded_before_rebuild.clear();
                     self.input_stamps = PendingInputStamps::default();
                     self.last_caps = None;
                     out.push(PipelinePacket::Flush).await?;
@@ -899,60 +999,7 @@ impl AsyncElement for MfEncode {
                 }
             }
 
-            for c in encoded {
-                let new_caps = c.caps;
-                if self.last_caps.as_ref() != Some(&new_caps) {
-                    // Encode-time output must overlap the closure's
-                    // derivation of the recorded input (same Phase A
-                    // assertion as the decoders).
-                    #[cfg(debug_assertions)]
-                    if let Some(input) = self.input_caps.as_ref() {
-                        let expected = derive_output_caps(self.codec, input);
-                        debug_assert!(
-                            !expected
-                                .intersect(&CapsSet::one(new_caps.clone()))
-                                .is_empty(),
-                            "mfencode encode-time output {new_caps:?} inconsistent with derive_output_caps({input:?}) = {expected:?}"
-                        );
-                    }
-                    out.push(PipelinePacket::CapsChanged(new_caps.clone()))
-                        .await?;
-                    self.last_caps = Some(new_caps);
-                }
-                let keyframe = au_is_keyframe(self.codec, &c.data);
-                let input = self.input_stamps.take(c.pts_ns);
-                let frame = Frame {
-                    domain: MemoryDomain::System(SystemSlice::from_boxed(
-                        c.data.into_boxed_slice(),
-                    )),
-                    timing: FrameTiming {
-                        pts_ns: c.pts_ns,
-                        dts_ns: c.pts_ns,
-                        duration_ns: c.duration_ns,
-                        capture_ns: c.pts_ns,
-                        arrival_ns: input.arrival_ns,
-                        keyframe,
-                        ..FrameTiming::default()
-                    },
-                    sequence: self.emitted,
-                    meta: input.meta,
-                };
-                self.emitted += 1;
-                match out.push(PipelinePacket::DataFrame(frame)).await? {
-                    PushOutcome::Reconfigure(
-                        Reconfigure::ForceKeyframe | Reconfigure::InvalidateReferences { .. },
-                    ) => {
-                        self.force_keyframe = true;
-                    }
-                    // zero asks a simulcast layer to go idle, which has no meaning for one encoder
-                    PushOutcome::Bitrate(bps) if bps != 0 && bps != self.bitrate => {
-                        set_codec_value(self.transform()?, &CODECAPI_AVEncCommonMeanBitRate, bps)?;
-                        self.bitrate = bps;
-                    }
-                    _ => {}
-                }
-            }
-            Ok(())
+            self.send_encoded(encoded, out).await
         })
     }
 }
