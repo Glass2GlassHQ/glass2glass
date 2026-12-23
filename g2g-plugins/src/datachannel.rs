@@ -8,8 +8,8 @@
 pub const MAX_MESSAGE_SIZE: usize = 65536;
 
 /// Messages received and not yet read by the application, at most 16 MiB of them.
-/// A WebRTC channel closes at the next one, a WebTransport connection holds the
-/// peer back.
+/// At the next one a WebRTC channel closes and one over a WebSocket delivers no
+/// more. A QUIC stream holds the peer back.
 pub const MAX_UNREAD_MESSAGES: usize = 256;
 
 #[cfg(feature = "std")]

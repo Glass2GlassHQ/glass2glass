@@ -120,3 +120,58 @@ async fn a_quic_channel_holds_its_peer_back_and_loses_nothing() {
     .expect("the session ends in time");
     received.unwrap();
 }
+
+#[cfg(feature = "webtransport")]
+#[tokio::test]
+async fn video_goes_on_over_a_websocket_whose_messages_are_left_unread() {
+    use g2g_core::runtime::{run_simple_pipeline, LatencyProfile};
+    use g2g_core::{AsyncElement, PipelinePacket};
+    use g2g_plugins::remotewtsink::RemoteWtSink;
+    use g2g_plugins::remotewtsrc::RemoteWtSrc;
+    use webtransport_common::{
+        test_caps, test_frame, CollectSink, NullOut, TestCert, ZeroClock, FRAME_LEN,
+    };
+
+    // long enough for the message past the full queue to arrive
+    const SETTLE: Duration = Duration::from_millis(200);
+    let tls = TestCert::generate("m3157-wss");
+    let mut remote = RemoteWtSink::new("wss://127.0.0.1:0").with_listener(tls.cert(), tls.key());
+    let host_channel = remote.open_data_channel();
+    let port = remote.listen().unwrap().port();
+    let mut source = RemoteWtSrc::new("127.0.0.1:0".parse().unwrap())
+        .with_caller(format!("wss://127.0.0.1:{port}"), tls.hash_hex.clone())
+        .with_frame_limit(2);
+    let mut client_channel = source.open_data_channel();
+    for index in 0..SENT {
+        host_channel.outgoing.send(message(index)).unwrap();
+    }
+    let host = async {
+        remote.configure_pipeline(&test_caps()).unwrap();
+        let mut null = NullOut;
+        let first = PipelinePacket::DataFrame(test_frame(0, FRAME_LEN));
+        remote.process(first, &mut null).await.unwrap();
+        while client_channel.incoming.len() < MAX_UNREAD_MESSAGES {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(SETTLE).await;
+        let last = PipelinePacket::DataFrame(test_frame(1, FRAME_LEN));
+        remote.process(last, &mut null).await.unwrap();
+        remote
+            .process(PipelinePacket::Eos, &mut null)
+            .await
+            .unwrap();
+    };
+    let mut sink = CollectSink::default();
+    let capacity = LatencyProfile::Live.link_capacity();
+    let receive = run_simple_pipeline(&mut source, &mut sink, &ZeroClock, capacity);
+    let ((), received) = tokio::time::timeout(Duration::from_secs(20), async {
+        tokio::join!(host, receive)
+    })
+    .await
+    .expect("the video is not held up");
+    received.unwrap();
+    for index in 0..MAX_UNREAD_MESSAGES {
+        assert_eq!(client_channel.incoming.recv().await, Some(message(index)));
+    }
+    assert!(client_channel.incoming.try_recv().is_err());
+}

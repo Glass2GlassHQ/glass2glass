@@ -14,6 +14,7 @@ use futures_util::stream::{self, BoxStream, SelectAll};
 use futures_util::{SinkExt, StreamExt};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message;
@@ -26,7 +27,7 @@ use g2g_core::wire::{decode_packet, encode_packet};
 use g2g_core::{G2gError, NetworkFailure, PipelinePacket};
 
 use crate::abortondrop::AbortOnDrop;
-use crate::datachannel::{DataChannelTransportEnds, MAX_MESSAGE_SIZE};
+use crate::datachannel::{DataChannelTransportEnds, MAX_MESSAGE_SIZE, MAX_UNREAD_MESSAGES};
 use crate::datagrammessage::{lock, DatagramOutbox};
 use crate::remotecertificate::{accept_tls, dial_tls};
 use crate::remotetls::HANDSHAKE_TIMEOUT;
@@ -451,7 +452,7 @@ async fn read_socket<S>(
     mut socket: futures_util::stream::SplitStream<TlsWebSocket<S>>,
     mut cameras: BTreeMap<u8, CameraIntake>,
     list_arrived: watch::Sender<SenderCameras>,
-    messages: Option<mpsc::Sender<Vec<u8>>>,
+    mut messages: Option<mpsc::Sender<Vec<u8>>>,
     channels: ConnectionChannels,
     requests: mpsc::UnboundedSender<Message>,
 ) where
@@ -506,8 +507,16 @@ async fn read_socket<S>(
                 list_arrived.send_replace(Some(with_main_camera(payload)));
             }
             MESSAGE_TAG if payload.len() <= MAX_MESSAGE_SIZE => {
-                if let Some(messages) = &messages {
-                    let _ = messages.send(payload.to_vec()).await;
+                let queued = messages
+                    .as_ref()
+                    .map(|messages| messages.try_send(payload.to_vec()));
+                // a websocket has no flow control for one channel, so waiting here stops the video too
+                if let Some(Err(TrySendError::Full(_))) = queued {
+                    g2g_warn!(
+                        Target::category("remotewt"),
+                        "no more messages are delivered, the application left {MAX_UNREAD_MESSAGES} messages unread"
+                    );
+                    messages = None;
                 }
             }
             SENSOR_TAG => {
