@@ -36,8 +36,8 @@ pub(crate) const INDEX_SEGMENT: [u8; 13] = [
 pub(crate) const HEADER_SET: [u8; 14] = [
     0x06, 0x0e, 0x2b, 0x34, 0x02, 0x53, 0x01, 0x01, 0x0d, 0x01, 0x01, 0x01, 0x01, 0x01,
 ];
-const FILL: [u8; 16] = [
-    0x06, 0x0e, 0x2b, 0x34, 0x01, 0x01, 0x01, 0x01, 0x03, 0x01, 0x02, 0x10, 0x01, 0x00, 0x00, 0x00,
+pub(crate) const FILL: [u8; 16] = [
+    0x06, 0x0e, 0x2b, 0x34, 0x01, 0x01, 0x01, 0x02, 0x03, 0x01, 0x02, 0x10, 0x01, 0x00, 0x00, 0x00,
 ];
 pub(crate) const ESSENCE_ELEMENT: [u8; 12] = [
     0x06, 0x0e, 0x2b, 0x34, 0x01, 0x02, 0x01, 0x01, 0x0d, 0x01, 0x03, 0x01,
@@ -593,14 +593,14 @@ fn file_packages<'a, 'b>(sets: &'b [LocalSet<'a>]) -> Vec<&'b LocalSet<'a>> {
 pub(crate) const CONTAINER_LABEL: [u8; 13] = [
     0x06, 0x0e, 0x2b, 0x34, 0x04, 0x01, 0x01, 0x01, 0x0d, 0x01, 0x03, 0x01, 0x02,
 ];
-const D10_MAPPING: u8 = 0x01;
+pub(crate) const D10_MAPPING: u8 = 0x01;
 const DV_MAPPING: u8 = 0x02;
 pub(crate) const MPEG_ES_MAPPING: u8 = 0x04;
 pub(crate) const PCM_MAPPING: u8 = 0x06;
 pub(crate) const ALAW_MAPPING: u8 = 0x0a;
 pub(crate) const JPEG2000_MAPPING: u8 = 0x0c;
 pub(crate) const AVC_MAPPING: u8 = 0x10;
-const VC3_MAPPING: u8 = 0x11;
+pub(crate) const VC3_MAPPING: u8 = 0x11;
 pub(crate) const PRORES_MAPPING: u8 = 0x1c;
 const UNCOMPRESSED_MAPPING: u8 = 0x05;
 
@@ -827,9 +827,9 @@ fn sound(descriptor: &LocalSet, format: AudioFormat, packing: PcmPacking) -> Opt
     })
 }
 
-const D10_CHANNELS: usize = 8;
+pub(crate) const D10_CHANNELS: usize = 8;
 const D10_SAMPLE_RATE: u32 = 48_000;
-const D10_WORD_BYTES: usize = 4;
+pub(crate) const D10_WORD_BYTES: usize = 4;
 const D10_SAMPLE_ROW_BYTES: usize = D10_CHANNELS * D10_WORD_BYTES;
 const D10_HEADER_BYTES: usize = 4;
 pub(crate) const MAX_D10_SOUND_BYTES: u64 =

@@ -1002,6 +1002,8 @@ mod uncompressedvideo;
 // AVI demuxer elements (M1071): one `ByteStream{Avi}` in, its streams out.
 pub mod avidemux;
 // MXF demuxer: one `ByteStream{Mxf}` in, a port per essence track out.
+#[cfg(feature = "std")]
+mod mxfd10;
 pub mod mxfdemux;
 #[cfg(feature = "std")]
 pub mod mxfmux;

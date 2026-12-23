@@ -9,6 +9,10 @@ use g2g_core::{AudioFormat, ColorRange, G2gError};
 
 use crate::klv::push_ber_length;
 use crate::mxf::*;
+use crate::mxfd10::{
+    d10_sound_element, push_alignment, D10Format, D10_ALIGNMENT, D10_PICTURE_ELEMENT,
+    D10_SOUND_ELEMENT,
+};
 
 const PREFACE: u8 = 0x2f;
 const IDENTIFICATION: u8 = 0x30;
@@ -33,9 +37,11 @@ const ESSENCE_CONTAINER_DATA_SETS_TAG: u16 = 0x1902;
 const SAMPLE_RATE_TAG: u16 = 0x3001;
 const SAMPLED_HEIGHT_TAG: u16 = 0x3204;
 const SAMPLED_WIDTH_TAG: u16 = 0x3205;
+const DISPLAY_Y_OFFSET_TAG: u16 = 0x320b;
 const VIDEO_LINE_MAP_TAG: u16 = 0x320d;
 const ASPECT_RATIO_TAG: u16 = 0x320e;
 const FIELD_DOMINANCE_TAG: u16 = 0x3212;
+const SIGNAL_STANDARD_TAG: u16 = 0x3215;
 const BLACK_LEVEL_TAG: u16 = 0x3304;
 const WHITE_LEVEL_TAG: u16 = 0x3305;
 const CHROMA_LEVELS_TAG: u16 = 0x3306;
@@ -75,7 +81,7 @@ const JPEG2000_COMPONENT_COUNT_TAG: u16 = 0x840a;
 const JPEG2000_COMPONENTS_TAG: u16 = 0x840b;
 
 // the registry version and designator that end each local tag's label
-const PRIMER_ENTRIES: [(u16, u8, u64); 89] = [
+const PRIMER_ENTRIES: [(u16, u8, u64); 91] = [
     (DATA_DEFINITION_TAG, 0x02, 0x0407_0100_0000_0000),
     (COMPONENT_DURATION_TAG, 0x02, 0x0702_0201_0103_0000),
     (STRUCTURAL_COMPONENTS_TAG, 0x02, 0x0601_0104_0609_0000),
@@ -98,6 +104,8 @@ const PRIMER_ENTRIES: [(u16, u8, u64); 89] = [
     (SAMPLED_WIDTH_TAG, 0x01, 0x0401_0501_0800_0000),
     (DISPLAY_HEIGHT_TAG, 0x01, 0x0401_0501_0b00_0000),
     (DISPLAY_WIDTH_TAG, 0x01, 0x0401_0501_0c00_0000),
+    (DISPLAY_Y_OFFSET_TAG, 0x01, 0x0401_0501_0e00_0000),
+    (SIGNAL_STANDARD_TAG, 0x05, 0x0405_0113_0000_0000),
     (FRAME_LAYOUT_TAG, 0x01, 0x0401_0301_0400_0000),
     (VIDEO_LINE_MAP_TAG, 0x02, 0x0401_0302_0500_0000),
     (ASPECT_RATIO_TAG, 0x01, 0x0401_0101_0100_0000),
@@ -178,6 +186,7 @@ const MULTIPLE_WRAPPINGS_MAPPING: u8 = 0x7f;
 // smpte st 379-2 element types, one klv per edit unit
 const MPEG_PICTURE_ELEMENT: u32 = 0x1501_0501;
 const JPEG2000_PICTURE_ELEMENT: u32 = 0x1501_0801;
+const VC3_PICTURE_ELEMENT: u32 = 0x1501_0c01;
 const PRORES_PICTURE_ELEMENT: u32 = 0x1501_1701;
 const SOUND_ELEMENT: u32 = 0x1600_0000;
 
@@ -229,6 +238,14 @@ pub(crate) enum PictureCoding {
     // the codestream's size marker segment from Rsiz on
     Jpeg2000 { image_size: Vec<u8> },
     ProRes,
+    D10(D10Format),
+    Vc3 { raster: Vc3Raster },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Vc3Raster {
+    HighDefinition,
+    ResolutionIndependent,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -249,7 +266,10 @@ struct PictureMapping {
 impl PictureCoding {
     // every frame is a keyframe
     pub(crate) fn is_intra_only(&self) -> bool {
-        matches!(self, Self::Jpeg2000 { .. } | Self::ProRes)
+        matches!(
+            self,
+            Self::Jpeg2000 { .. } | Self::ProRes | Self::D10(_) | Self::Vc3 { .. }
+        )
     }
 
     fn mapping(&self) -> PictureMapping {
@@ -276,6 +296,19 @@ impl PictureCoding {
                 element: PRORES_PICTURE_ELEMENT,
                 container: container_label(0x0d, PRORES_MAPPING, FRAME_WRAPPED, 0x00),
                 block: 1,
+            },
+            Self::Vc3 { raster } => PictureMapping {
+                element: VC3_PICTURE_ELEMENT,
+                container: container_label(0x0a, VC3_MAPPING, FRAME_WRAPPED, 0x00),
+                block: match raster {
+                    Vc3Raster::HighDefinition => 1,
+                    Vc3Raster::ResolutionIndependent => MACROBLOCK,
+                },
+            },
+            Self::D10(format) => PictureMapping {
+                element: D10_PICTURE_ELEMENT,
+                container: d10_container(*format),
+                block: MACROBLOCK,
             },
         }
     }
@@ -310,15 +343,17 @@ pub(crate) enum SoundMapping {
     Aes3,
     // smpte st 388
     Alaw,
+    // smpte st 386, beside a D-10 picture
+    D10(D10Format),
 }
 
 impl SoundMapping {
-    // byte 15 of the essence element key, frame-wrapped
-    fn element_type(self) -> u8 {
+    fn frame_wrapped_element(self) -> SoundElement {
         match self {
-            Self::Wave => 0x01,
-            Self::Aes3 => 0x03,
-            Self::Alaw => 0x08,
+            Self::Wave => SoundElement::Generic(0x01),
+            Self::Aes3 => SoundElement::Generic(0x03),
+            Self::Alaw => SoundElement::Generic(0x08),
+            Self::D10(_) => SoundElement::OnlyOne(D10_SOUND_ELEMENT),
         }
     }
 
@@ -327,6 +362,7 @@ impl SoundMapping {
             Self::Wave => container_label(0x01, PCM_MAPPING, 0x01, 0x00),
             Self::Aes3 => container_label(0x01, PCM_MAPPING, 0x03, 0x00),
             Self::Alaw => container_label(0x03, ALAW_MAPPING, 0x01, 0x00),
+            Self::D10(format) => d10_container(format),
         }
     }
 
@@ -334,17 +370,24 @@ impl SoundMapping {
         match self {
             Self::Wave => WAVE_DESCRIPTOR,
             Self::Aes3 => AES3_DESCRIPTOR,
-            Self::Alaw => GENERIC_SOUND_DESCRIPTOR,
+            Self::Alaw | Self::D10(_) => GENERIC_SOUND_DESCRIPTOR,
         }
     }
 
     pub(crate) fn silence(self) -> u8 {
         const ALAW_ZERO: u8 = 0xd5;
         match self {
-            Self::Wave | Self::Aes3 => 0,
+            Self::Wave | Self::Aes3 | Self::D10(_) => 0,
             Self::Alaw => ALAW_ZERO,
         }
     }
+}
+
+enum SoundElement {
+    // byte 15 of a generic container key, whose bytes around it count the sounds
+    Generic(u8),
+    // the last four bytes of the key of the one sound a mapping has
+    OnlyOne(u32),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -483,7 +526,7 @@ impl MxfWriter {
     pub(crate) fn opening(&mut self) -> Vec<u8> {
         let mut file = self.header_partition(None);
         self.header_len = file.len() as u64;
-        let body_pack = self.partition_pack(&Partition {
+        let mut body_pack = self.partition_pack(&Partition {
             kind: PartitionKind::Body,
             closed: true,
             at: self.header_len,
@@ -492,12 +535,46 @@ impl MxfWriter {
             header_byte_count: 0,
             index_byte_count: 0,
         });
+        self.align(&mut body_pack);
         self.body_pack_len = body_pack.len() as u64;
         file.extend(body_pack);
         file
     }
 
+    // `None` unless the picture is D-10
+    pub(crate) fn d10(&self) -> Option<D10Format> {
+        match self.picture.as_ref()?.coding {
+            PictureCoding::D10(format) => Some(format),
+            _ => None,
+        }
+    }
+
+    fn align(&self, bytes: &mut Vec<u8>) {
+        if self.d10().is_some() {
+            push_alignment(bytes);
+        }
+    }
+
+    fn d10_content_package(&self, format: D10Format, package: &ContentPackage<'_>) -> Vec<u8> {
+        let unit = self.units();
+        let sound = self
+            .sounds
+            .iter()
+            .zip(&package.sounds)
+            .map(|(sound, pcm)| {
+                d10_sound_element(pcm, sound.channels, sound.sample_bytes, &format, unit)
+            })
+            .next();
+        let picture = package.picture.unwrap_or_default();
+        format.content_package(&d10_container(format), unit, picture, sound)
+    }
+
     pub(crate) fn content_package(&mut self, package: ContentPackage<'_>) -> Vec<u8> {
+        if let Some(format) = self.d10() {
+            let bytes = self.d10_content_package(format, &package);
+            self.push_unit(&package, Vec::new(), bytes.len());
+            return bytes;
+        }
         let mut bytes = Vec::new();
         if let (Some(bytes_of_picture), Some(picture)) = (package.picture, &self.picture) {
             let key = essence_key(picture.coding.mapping().element);
@@ -508,20 +585,28 @@ impl MxfWriter {
             sound_offsets.push(bytes.len() as u32);
             bytes.extend(klv(&essence_key(self.sound_track_number(sound)), samples));
         }
+        self.push_unit(&package, sound_offsets, bytes.len());
+        bytes
+    }
+
+    fn push_unit(&mut self, package: &ContentPackage<'_>, sound_offsets: Vec<u32>, bytes: usize) {
         self.units.push(EditUnit {
             pts_ns: package.pts_ns,
             keyframe: package.keyframe,
             stream_offset: self.essence_len,
             sound_offsets,
         });
-        self.essence_len += bytes.len() as u64;
-        bytes
+        self.essence_len += bytes as u64;
     }
 
     pub(crate) fn ending(&self) -> Result<Ending, G2gError> {
         let footer_at = self.header_len + self.body_pack_len + self.essence_len;
-        let metadata = self.header_metadata(Some(self.units()));
-        let index = self.index_segments()?;
+        let mut metadata = self.header_metadata(Some(self.units()));
+        self.align(&mut metadata);
+        let index = match self.d10() {
+            Some(format) => self.constant_index_segment(format),
+            None => self.index_segments()?,
+        };
         let mut footer = self.partition_pack(&Partition {
             kind: PartitionKind::Footer,
             closed: true,
@@ -531,6 +616,7 @@ impl MxfWriter {
             header_byte_count: metadata.len() as u64,
             index_byte_count: index.len() as u64,
         });
+        self.align(&mut footer);
         footer.extend(metadata);
         footer.extend(index);
         footer.extend(partition_index(&[
@@ -545,7 +631,13 @@ impl MxfWriter {
     }
 
     fn header_partition(&self, footer: Option<u64>) -> Vec<u8> {
-        let metadata = self.header_metadata(footer.map(|_| self.units()));
+        let mut metadata = self.header_metadata(footer.map(|_| self.units()));
+        self.align(&mut metadata);
+        // smpte st 386 6.2 puts the index of its constant edit units in the header
+        let index = self
+            .d10()
+            .map(|format| self.constant_index_segment(format))
+            .unwrap_or_default();
         let mut partition = self.partition_pack(&Partition {
             kind: PartitionKind::Header,
             closed: footer.is_some(),
@@ -553,9 +645,11 @@ impl MxfWriter {
             previous: 0,
             footer,
             header_byte_count: metadata.len() as u64,
-            index_byte_count: 0,
+            index_byte_count: index.len() as u64,
         });
+        self.align(&mut partition);
         partition.extend(metadata);
+        partition.extend(index);
         partition
     }
 
@@ -563,6 +657,10 @@ impl MxfWriter {
     fn partition_pack(&self, partition: &Partition) -> Vec<u8> {
         const VERSION: [u16; 2] = [1, 3];
         const UNALIGNED: u32 = 1;
+        let alignment = match self.d10() {
+            Some(_) => D10_ALIGNMENT as u32,
+            None => UNALIGNED,
+        };
         const OPEN_INCOMPLETE: u8 = 0x01;
         const CLOSED_COMPLETE: u8 = 0x04;
         const BODY_OFFSET: u64 = 0;
@@ -579,7 +677,7 @@ impl MxfWriter {
         for part in VERSION {
             value.extend_from_slice(&part.to_be_bytes());
         }
-        value.extend_from_slice(&UNALIGNED.to_be_bytes());
+        value.extend_from_slice(&alignment.to_be_bytes());
         for offset in [
             partition.at,
             partition.previous,
@@ -639,8 +737,13 @@ impl MxfWriter {
     }
 
     fn sound_track_number(&self, sound: usize) -> u32 {
-        let element_type = u32::from(self.sounds[sound].mapping.element_type());
-        SOUND_ELEMENT | (self.sounds.len() as u32) << 16 | element_type << 8 | (sound as u32 + 1)
+        match self.sounds[sound].mapping.frame_wrapped_element() {
+            SoundElement::Generic(element_type) => {
+                let count = self.sounds.len() as u32;
+                SOUND_ELEMENT | count << 16 | u32::from(element_type) << 8 | (sound as u32 + 1)
+            }
+            SoundElement::OnlyOne(element) => element,
+        }
     }
 
     fn uid(&self, set: u16) -> InstanceUid {
@@ -821,10 +924,14 @@ impl MxfWriter {
             let descriptors: Vec<InstanceUid> = (0..count)
                 .map(|essence| self.uid(SET_FIRST_DESCRIPTOR + essence))
                 .collect();
+            let container = match self.essence_containers()[..] {
+                [only] => only,
+                _ => multiple_wrappings(),
+            };
             out.extend(
                 self.set(MULTIPLE_DESCRIPTOR, SET_MULTIPLE_DESCRIPTOR)
                     .rational(SAMPLE_RATE_TAG, self.edit_rate)
-                    .item(ESSENCE_CONTAINER_TAG, &multiple_wrappings())
+                    .item(ESSENCE_CONTAINER_TAG, &container)
                     .item(SUB_DESCRIPTORS_TAG, &label_batch(&descriptors))
                     .finish(),
             );
@@ -835,17 +942,22 @@ impl MxfWriter {
         let first_sound = u16::from(self.picture.is_some());
         for (essence, sound) in (first_sound..).zip(&self.sounds) {
             let block_bytes = sound.block_bytes() as u32;
+            // smpte st 386 annex a: a D-10 sound has the picture's rate and four or eight channels
+            let (unit_rate, channels) = match sound.mapping {
+                SoundMapping::D10(_) => (self.edit_rate, D10Format::sound_channels(sound.channels)),
+                _ => (whole(sound.sample_rate), sound.channels),
+            };
             let descriptor = self
                 .set(sound.mapping.descriptor(), SET_FIRST_DESCRIPTOR + essence)
                 .u32(
                     LINKED_TRACK_ID_TAG,
                     FIRST_ESSENCE_TRACK_ID + u32::from(essence),
                 )
-                .rational(SAMPLE_RATE_TAG, whole(sound.sample_rate))
+                .rational(SAMPLE_RATE_TAG, unit_rate)
                 .item(ESSENCE_CONTAINER_TAG, &sound.mapping.container())
                 .rational(AUDIO_SAMPLING_RATE_TAG, whole(sound.sample_rate))
                 .u8(LOCKED_TAG, 1)
-                .u32(CHANNEL_COUNT_TAG, u32::from(sound.channels))
+                .u32(CHANNEL_COUNT_TAG, u32::from(channels))
                 .u32(QUANTIZATION_BITS_TAG, sound.sample_bytes as u32 * 8);
             let descriptor = match sound.mapping {
                 SoundMapping::Wave | SoundMapping::Aes3 => {
@@ -855,6 +967,7 @@ impl MxfWriter {
                     )
                 }
                 SoundMapping::Alaw => descriptor.item(SOUND_CODING_TAG, &ALAW_CODING),
+                SoundMapping::D10(_) => descriptor,
             };
             out.extend(descriptor.finish());
         }
@@ -868,7 +981,9 @@ impl MxfWriter {
             PictureScan::Progressive => (FULL_FRAME, 1),
             _ => (SEPARATE_FIELDS, 2),
         };
-        let display_height = picture.height / fields;
+        let sampled_height = picture.height / fields;
+        let blanking_lines = self.d10().map_or(0, |format| format.blanking_lines()) / fields;
+        let display_height = sampled_height - blanking_lines;
         let stored_height = picture.height.next_multiple_of(mapping.block * fields) / fields;
         let mut line_map = Vec::from([0, 0, 0, 2, 0, 0, 0, 4]);
         for line in first_lines(picture) {
@@ -895,7 +1010,7 @@ impl MxfWriter {
             )
             .u32(STORED_HEIGHT_TAG, stored_height)
             .u32(SAMPLED_WIDTH_TAG, picture.width)
-            .u32(SAMPLED_HEIGHT_TAG, display_height)
+            .u32(SAMPLED_HEIGHT_TAG, sampled_height)
             .u32(DISPLAY_WIDTH_TAG, picture.width)
             .u32(DISPLAY_HEIGHT_TAG, display_height)
             .u8(FRAME_LAYOUT_TAG, frame_layout)
@@ -933,6 +1048,12 @@ impl MxfWriter {
                 descriptor.item(PIXEL_LAYOUT_TAG, &layout)
             }
         };
+        if self.d10().is_some() {
+            const STANDARD_DEFINITION: u8 = 1;
+            descriptor = descriptor
+                .u32(DISPLAY_Y_OFFSET_TAG, blanking_lines)
+                .u8(SIGNAL_STANDARD_TAG, STANDARD_DEFINITION);
+        }
         if let PictureScan::FieldsFrom(first) = picture.scan {
             descriptor = descriptor.u8(FIELD_DOMINANCE_TAG, first);
         }
@@ -949,7 +1070,10 @@ impl MxfWriter {
 
     fn picture_sub_descriptor(&self, coding: &PictureCoding) -> Option<Vec<u8>> {
         match coding {
-            PictureCoding::Mpeg2 | PictureCoding::ProRes => None,
+            PictureCoding::Mpeg2
+            | PictureCoding::ProRes
+            | PictureCoding::D10(_)
+            | PictureCoding::Vc3 { .. } => None,
             PictureCoding::Avc(avc) => {
                 const UNKNOWN_DELAY: u8 = 0xff;
                 let set = self
@@ -1016,9 +1140,7 @@ impl MxfWriter {
         let units_per_segment = MAX_ENTRY_ARRAY_BYTES / entry_bytes;
         let stored_of_display = self.stored_of_display();
 
-        let mut key = [0; 16];
-        key[..INDEX_SEGMENT.len()].copy_from_slice(&INDEX_SEGMENT);
-        key[13..15].copy_from_slice(&[INDEX_SEGMENT_KIND, 0x01]);
+        let key = index_segment_key();
         let deltas = self.delta_entries(!stored_of_display.is_sorted());
         let mut out = Vec::new();
         let mut keyframe_at = 0;
@@ -1074,6 +1196,36 @@ impl MxfWriter {
             );
         }
         Ok(out)
+    }
+
+    fn constant_index_segment(&self, format: D10Format) -> Vec<u8> {
+        const DELTA_ENTRY_BYTES: usize = 6;
+        // smpte st 377-1: duration 0 stands for the whole essence
+        const WHOLE_ESSENCE: i64 = 0;
+        let offsets = format.element_offsets(!self.sounds.is_empty());
+        let (elements, unit_bytes) = (&offsets[..offsets.len() - 1], offsets[offsets.len() - 1]);
+        let mut deltas = Vec::with_capacity(elements.len() * DELTA_ENTRY_BYTES);
+        for &offset in elements {
+            // not reordered, and in slice 0
+            deltas.extend_from_slice(&[0, 0]);
+            deltas.extend_from_slice(&(offset as u32).to_be_bytes());
+        }
+        let mut segment = SetWriter::new(index_segment_key())
+            .item(INSTANCE_UID_TAG, &self.uid(SET_FIRST_INDEX_SEGMENT))
+            .rational(INDEX_EDIT_RATE_TAG, self.edit_rate)
+            .i64(INDEX_START_TAG, 0)
+            .i64(INDEX_DURATION_TAG, WHOLE_ESSENCE)
+            .u32(EDIT_UNIT_BYTE_COUNT_TAG, unit_bytes as u32)
+            .u32(INDEX_SID_TAG, INDEX_SID)
+            .u32(INDEX_BODY_SID_TAG, BODY_SID)
+            .u8(SLICE_COUNT_TAG, 0)
+            .item(
+                DELTA_ENTRY_ARRAY_TAG,
+                &batch(elements.len(), DELTA_ENTRY_BYTES, &deltas),
+            )
+            .finish();
+        self.align(&mut segment);
+        segment
     }
 
     // where an edit unit's elements start: each sound opens a slice, since the element ahead has no fixed size
@@ -1198,7 +1350,14 @@ fn pack_key(kind: u8, status: u8) -> Label {
     key
 }
 
-fn essence_key(track_number: u32) -> Label {
+fn index_segment_key() -> Label {
+    let mut key = [0; 16];
+    key[..INDEX_SEGMENT.len()].copy_from_slice(&INDEX_SEGMENT);
+    key[13..15].copy_from_slice(&[INDEX_SEGMENT_KIND, 0x01]);
+    key
+}
+
+pub(crate) fn essence_key(track_number: u32) -> Label {
     let mut key = [0; 16];
     key[..ESSENCE_ELEMENT.len()].copy_from_slice(&ESSENCE_ELEMENT);
     key[12..].copy_from_slice(&track_number.to_be_bytes());
@@ -1260,6 +1419,11 @@ fn container_label(version: u8, mapping: u8, stream: u8, wrapping: u8) -> Label 
     label
 }
 
+fn d10_container(format: D10Format) -> Label {
+    const DEFINED_TEMPLATE: u8 = 0x01;
+    container_label(0x01, D10_MAPPING, format.number, DEFINED_TEMPLATE)
+}
+
 fn multiple_wrappings() -> Label {
     container_label(0x03, MULTIPLE_WRAPPINGS_MAPPING, 0x01, 0x00)
 }
@@ -1297,6 +1461,13 @@ fn whole(number: u32) -> Rational {
 
 // the first active line of each field of the standard rasters, or of a progressive frame and 0
 fn first_lines(picture: &PictureEssence) -> [u32; 2] {
+    match picture.coding {
+        PictureCoding::D10(format) => return format.first_lines(),
+        PictureCoding::Vc3 {
+            raster: Vc3Raster::ResolutionIndependent,
+        } => return [0, 0],
+        _ => {}
+    }
     let fields = match picture.height {
         1080 => [21, 584],
         576 => [23, 336],

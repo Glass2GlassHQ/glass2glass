@@ -20,6 +20,7 @@ use g2g_core::{
 };
 
 use crate::annexb::{h264_nal_type, nal_units_any, strip_emulation_prevention};
+use crate::bereader::be_u32;
 use crate::display_aspect::display_aspect;
 use crate::h264parse::{parse_h264_sps_head, H264_NAL_SPS};
 use crate::jpeg2000::{
@@ -30,9 +31,11 @@ use crate::matroska::{has_prores_frame_header, prores_frame_with_header, PRORES_
 use crate::mpeg2video::{parse_sequence_header, sequence_profile};
 use crate::mux::{push_muxed_bytes, push_muxed_overwrite, refused_input, refused_input_because};
 use crate::mxf::{Rational, PRORES_CODING};
+use crate::mxfd10::{D10Format, D10_SOUND_RATE_HZ, MAX_D10_SOUND_CHANNELS};
 use crate::mxfwrite::{
     edit_rate, AvcProfile, ChromaSubsampling, CodingLabel, ContentPackage, FileIdentity, MxfWriter,
     PictureCoding, PictureComponents, PictureEssence, PictureScan, SoundEssence, SoundMapping,
+    Vc3Raster,
 };
 
 // sound alone is cut at ffmpeg's and gst's default picture rate
@@ -72,6 +75,7 @@ impl InputFormat {
                     codec @ (VideoCodec::H264
                     | VideoCodec::Mpeg2
                     | VideoCodec::Jpeg2000
+                    | VideoCodec::DnxHd
                     | VideoCodec::ProRes { .. }),
                 width: Dim::Fixed(width),
                 height: Dim::Fixed(height),
@@ -243,6 +247,7 @@ enum Route {
 pub struct MxfMux {
     formats: Vec<Option<InputFormat>>,
     pcm_mapping: SoundMapping,
+    d10: bool,
     // set by the first packet, once every input has its format
     routes: Vec<Route>,
     picture: Option<PictureTrack>,
@@ -260,6 +265,7 @@ impl MxfMux {
         Self {
             formats: alloc::vec![None; inputs],
             pcm_mapping: SoundMapping::Wave,
+            d10: false,
             routes: Vec::new(),
             picture: None,
             sounds: Vec::new(),
@@ -374,22 +380,34 @@ impl MxfMux {
     }
 
     fn open_file(&mut self) -> Result<Vec<u8>, G2gError> {
+        let muxer = short_type_name::<Self>();
         let first_picture = self
             .picture
             .as_ref()
             .and_then(|picture| picture.frames.front());
         let picture = match (first_picture, self.picture_format()) {
             (Some(frame), Some(format)) => {
-                let muxer = short_type_name::<Self>();
                 let unit = frame.domain.require_system_slice(muxer)?;
-                let picture = picture_essence(format, unit).map_err(|reason| {
-                    g2g_error!(
-                        Target::category(muxer),
-                        "cannot write the picture: {reason}"
-                    );
-                    G2gError::CapsMismatch
-                })?;
-                Some((picture_rate(format, &frame.timing), picture))
+                let refused = |reason| refused_picture(muxer, reason);
+                let format = with_sequence_header(format, unit);
+                if self.d10 {
+                    let d10 = D10Format::of(unit).map_err(refused)?;
+                    check_d10_sound(&self.sounds).map_err(refused)?;
+                    for sound in &mut self.sounds {
+                        sound.essence.mapping = SoundMapping::D10(d10);
+                    }
+                    let picture = d10_picture(format, d10).map_err(refused)?;
+                    Some((d10.edit_rate(), picture))
+                } else {
+                    let picture = picture_essence(format, unit).map_err(refused)?;
+                    Some((picture_rate(format, &frame.timing), picture))
+                }
+            }
+            _ if self.d10 => {
+                return Err(refused_picture(
+                    muxer,
+                    "a D-10 file needs an MPEG-2 picture",
+                ))
             }
             _ => None,
         };
@@ -484,6 +502,14 @@ impl MxfMux {
                 _ => None,
             };
             let writer = self.writer.as_mut().ok_or(G2gError::NotConfigured)?;
+            if let (Some(d10), Some(frame), Some(picture)) = (writer.d10(), &frame, &picture) {
+                if picture.len() > d10.picture_bytes || !frame.timing.keyframe {
+                    return Err(refused_picture(
+                        muxer,
+                        "a D-10 picture is an I-picture no larger than its bit rate gives",
+                    ));
+                }
+            }
             let timing = match &frame {
                 Some(frame) => FrameTiming {
                     pts_ns: frame.timing.pts_ns,
@@ -555,11 +581,80 @@ fn picture_rate(format: PictureFormat, first: &FrameTiming) -> Rational {
     }
 }
 
+// a caps size leaves out the blanking lines of a D-10 picture, and the caps of some demuxers no pixel aspect
+fn with_sequence_header(format: PictureFormat, unit: &[u8]) -> PictureFormat {
+    match parse_sequence_header(unit) {
+        Some(sequence) if format.codec == VideoCodec::Mpeg2 => PictureFormat {
+            width: sequence.width,
+            height: sequence.height,
+            pixel_aspect: match format.pixel_aspect {
+                PixelAspect::Any => sequence.pixel_aspect,
+                known => known,
+            },
+            ..format
+        },
+        _ => format,
+    }
+}
+
+fn refused_picture(muxer: &'static str, reason: &str) -> G2gError {
+    g2g_error!(
+        Target::category(muxer),
+        "cannot write the picture: {reason}"
+    );
+    G2gError::CapsMismatch
+}
+
+fn check_d10_sound(sounds: &[SoundTrack]) -> Result<(), &'static str> {
+    let fits = |sound: &SoundTrack| {
+        let SoundEssence {
+            mapping,
+            sample_bytes,
+            channels,
+            sample_rate,
+        } = sound.essence;
+        mapping == SoundMapping::Wave
+            && sample_bytes <= AES3_SAMPLE_BYTES
+            && channels <= MAX_D10_SOUND_CHANNELS
+            && sample_rate == D10_SOUND_RATE_HZ
+    };
+    if sounds.len() > 1 || !sounds.iter().all(fits) {
+        return Err("D-10 has one sound track, 16 or 24-bit PCM at 48 kHz in up to 8 channels");
+    }
+    Ok(())
+}
+
+// smpte st 386 annex a
+fn d10_picture(format: PictureFormat, d10: D10Format) -> Result<PictureEssence, &'static str> {
+    const TYPE_D10_CODING: [u8; 3] = [0x01, 0x02, 0x01];
+    let [compression, profile, d10_family] = TYPE_D10_CODING;
+    Ok(PictureEssence {
+        width: format.width,
+        height: format.height,
+        aspect_ratio: aspect_ratio(format)?,
+        coding_label: CodingLabel {
+            version: 0x01,
+            coding: [compression, profile, d10_family, d10.number],
+        },
+        components: PictureComponents::LumaAndChroma {
+            depth: 8,
+            subsampling: ChromaSubsampling::of_chroma_format(2),
+            range: ColorRange::Limited,
+        },
+        scan: PictureScan::FieldsFrom(1),
+        coding: PictureCoding::D10(d10),
+    })
+}
+
+fn aspect_ratio(format: PictureFormat) -> Result<(u32, u32), &'static str> {
+    display_aspect(format.width, format.height, format.pixel_aspect)
+        .and_then(|(across, down)| Some((u32::try_from(across).ok()?, u32::try_from(down).ok()?)))
+        .ok_or("its size has no aspect ratio")
+}
+
 fn picture_essence(format: PictureFormat, unit: &[u8]) -> Result<PictureEssence, &'static str> {
     let PictureFormat { width, height, .. } = format;
-    let aspect_ratio = display_aspect(width, height, format.pixel_aspect)
-        .and_then(|(across, down)| Some((u32::try_from(across).ok()?, u32::try_from(down).ok()?)))
-        .ok_or("its size has no aspect ratio")?;
+    let aspect_ratio = aspect_ratio(format)?;
     let range = format.colorimetry.range;
     let CodedPicture {
         coding_label,
@@ -572,7 +667,15 @@ fn picture_essence(format: PictureFormat, unit: &[u8]) -> Result<PictureEssence,
         }
         VideoCodec::Jpeg2000 => jpeg2000_picture(unit, format.colorimetry)?,
         VideoCodec::ProRes { variant } => prores_picture(unit, variant, range)?,
+        VideoCodec::DnxHd => vc3_picture(unit, range)?,
         _ => avc_picture(unit, range).ok_or("it has no SPS")?,
+    };
+    // smpte st 2019-1 table c.1: every high definition raster is shown 16:9
+    let aspect_ratio = match coding {
+        PictureCoding::Vc3 {
+            raster: Vc3Raster::HighDefinition,
+        } => (16, 9),
+        _ => aspect_ratio,
     };
     Ok(PictureEssence {
         width,
@@ -751,6 +854,67 @@ fn prores_picture(
     })
 }
 
+// smpte st 2019-1 7.2: a VC-3 frame header, smpte st 2019-4: how an MXF file states it
+fn vc3_picture(frame: &[u8], range: ColorRange) -> Result<CodedPicture, &'static str> {
+    const VERSION_AT: usize = 0x04;
+    const ALPHA_AT: usize = 0x07;
+    const DEPTH_AT: usize = 0x21;
+    const SCAN_AT: usize = 0x22;
+    const COMPRESSION_ID_AT: usize = 0x28;
+    const COLOR_AT: usize = 0x2c;
+    const INTERLACED: u8 = 1 << 2;
+    const COMPRESSION_IDS: [u32; 20] = [
+        1235, 1237, 1238, 1241, 1242, 1243, 1244, 1250, 1251, 1252, 1253, 1256, 1258, 1259, 1260,
+        1270, 1271, 1272, 1273, 1274,
+    ];
+    const FIRST_RESOLUTION_INDEPENDENT_ID: u32 = 1270;
+    const VARIANT_ZERO_ID: u32 = 1234;
+    const NO_HEADER: &str = "it has no VC-3 frame header";
+    let header: &[u8; COLOR_AT + 1] = frame.first_chunk().ok_or(NO_HEADER)?;
+    let compression_id = be_u32(header, COMPRESSION_ID_AT).ok_or(NO_HEADER)?;
+    if !(1..=3).contains(&header[VERSION_AT]) || !COMPRESSION_IDS.contains(&compression_id) {
+        return Err(NO_HEADER);
+    }
+    if header[ALPHA_AT] & 1 == 1 {
+        return Err("its VC-3 alpha channel has no place in the descriptor");
+    }
+    let depth = match header[DEPTH_AT] >> 5 {
+        1 => 8,
+        2 => 10,
+        3 => 12,
+        _ => return Err("its VC-3 frame header has no bit depth"),
+    };
+    let chroma_format = match header[COLOR_AT] >> 5 & 0b11 {
+        0 => 2,
+        1 => 1,
+        // smpte st 2019-1 sets the lowest bit for RGB, and ffmpeg sets it for YCbCr
+        2 => return Err("a 4:4:4 VC-3 frame can be RGB or YCbCr"),
+        _ => return Err("its VC-3 frame header has no chroma format"),
+    };
+    Ok(CodedPicture {
+        coding_label: CodingLabel {
+            // the labels register added these to the ones of its version 10 later
+            version: match compression_id {
+                1244 | 1256.. => 0x0d,
+                _ => 0x0a,
+            },
+            coding: [0x71, (compression_id - VARIANT_ZERO_ID) as u8, 0x00, 0x00],
+        },
+        components: PictureComponents::LumaAndChroma {
+            depth,
+            subsampling: ChromaSubsampling::of_chroma_format(chroma_format),
+            range,
+        },
+        scan: interlaced_unless(header[SCAN_AT] & INTERLACED == 0),
+        coding: PictureCoding::Vc3 {
+            raster: match compression_id {
+                FIRST_RESOLUTION_INDEPENDENT_ID.. => Vc3Raster::ResolutionIndependent,
+                _ => Vc3Raster::HighDefinition,
+            },
+        },
+    })
+}
+
 // the bytes an edit unit has of one coded picture
 fn stored_picture(codec: VideoCodec, picture: &[u8]) -> Option<Cow<'_, [u8]>> {
     match codec {
@@ -837,6 +1001,12 @@ static MXFMUX_PROPS: &[PropertySpec] = &[
         "how PCM sound is stored, SMPTE ST 382: wave (Broadcast Wave), or aes3 for samples of 16 or 24 bits",
     )
     .with_default("wave"),
+    PropertySpec::new(
+        "d-10",
+        PropKind::Bool,
+        "write a D-10 (IMX) file, SMPTE ST 386: 720x608 or 720x512 MPEG-2 I-pictures at 50, 40 or 30 Mb/s and one track of 48 kHz sound",
+    )
+    .with_default("false"),
     LIVE_MUX_LATENCY_PROPERTY,
 ];
 
@@ -920,7 +1090,7 @@ impl MultiInputElement for MxfMux {
         ElementMetadata::new(
             "MXF muxer",
             "Codec/Muxer",
-            "Muxes H.264, MPEG-2, JPEG 2000 or ProRes video and PCM or A-law audio into an OP1a MXF file",
+            "Muxes H.264, MPEG-2, JPEG 2000, ProRes or VC-3 video and PCM or A-law audio into an OP1a MXF file",
             crate::AARON_BOXER,
         )
     }
@@ -947,6 +1117,11 @@ impl MultiInputElement for MxfMux {
                 self.pcm_mapping = known.ok_or(PropError::Value)?.1;
                 Ok(())
             }
+            "d-10" if self.writer.is_some() => Err(PropError::ReadOnly),
+            "d-10" => {
+                self.d10 = value.as_bool().ok_or(PropError::Type)?;
+                Ok(())
+            }
             _ => self.deadline.set_property(name, value),
         }
     }
@@ -957,6 +1132,7 @@ impl MultiInputElement for MxfMux {
                 .iter()
                 .find(|(_, mapping)| *mapping == self.pcm_mapping)
                 .map(|(name, _)| PropValue::Str((*name).into())),
+            "d-10" => Some(PropValue::Bool(self.d10)),
             _ => self.deadline.get_property(name),
         }
     }

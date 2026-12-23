@@ -2492,7 +2492,7 @@ the target's sample. Encrypted essence fails the read.
 ### mxfmux
 
 `mxfmux` (`g2g-plugins::mxfmux::MxfMux`) writes an OP1a file: one H.264, MPEG-2,
-JPEG 2000 or ProRes picture track and any number of A-law or 16, 24 or 32-bit little-endian
+JPEG 2000, ProRes or VC-3 (DNxHD and DNxHR) picture track and any number of A-law or 16, 24 or 32-bit little-endian
 PCM sound tracks. PCM is stored as Broadcast Wave sound, and `sound-mapping=aes3` stores it
 as the AES3 sound of SMPTE ST 382 with an AES3 descriptor, for players that take only that,
 without channel status data. `mxfwrite.rs` builds the partitions, header sets and index with the keys
@@ -2520,6 +2520,23 @@ overwrites it with a closed one of the same size. The index has one entry per
 edit unit: the temporal offset from the order of the timestamps, the distance to
 the keyframe, and one slice per sound track. A segment has up to 5957 entries,
 since a local set item is limited to 65535 bytes.
+
+`d-10=true` writes the D-10 (IMX) mapping of SMPTE ST 386 instead, for 720x608 or
+720x512 MPEG-2 I-pictures at 50, 40 or 30 Mb/s and at most one PCM track
+(`mxfd10.rs`). The operating point comes from the first sequence header. Each edit
+unit is a system item, the picture filled up with zero bytes to the size its bit rate gives and
+the eight-channel AES3 element of SMPTE ST 331, each starting on a 512-byte grid.
+All units have one size, so the index is one segment with that size, in the header and in
+the footer. The descriptor states 4 or 8 sound channels, as the annex of ST 386 has it, and the
+valid flags of the element name the ones with sound. The system item has no time stamp.
+
+An MPEG-2 picture's size, and its pixel aspect when the caps have none, come from the
+first sequence header, since `mxfdemux` states the 576 or 486 lines a D-10 file shows.
+
+The fields of a VC-3 descriptor come from the first frame's header. Frames
+with alpha are refused, and so is 4:4:4: SMPTE ST 2019-1 sets a header bit for RGB, and
+ffmpeg sets the same bit for YCbCr. High definition rasters are always
+described as 16:9, which is how SMPTE ST 2019-1 defines them.
 
 An interlaced stream (`progressive_sequence` or `frame_mbs_only_flag` at 0) is
 described as separate fields with field heights.

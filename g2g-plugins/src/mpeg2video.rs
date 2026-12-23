@@ -158,6 +158,17 @@ pub(crate) fn sequence_profile(au: &[u8]) -> Option<SequenceProfile> {
     })
 }
 
+// bits per second, the main fields only: the extension's bits start at 104 Mb/s
+#[cfg(feature = "std")]
+pub(crate) fn sequence_bit_rate(au: &[u8]) -> Option<u32> {
+    const RATE_AT: usize = 4 + 4;
+    const UNIT_BITS_PER_SECOND: u32 = 400;
+    let header = au.windows(4).position(|w| w == [0x00, 0x00, 0x01, 0xB3])?;
+    let rate = au.get(header + RATE_AT..header + RATE_AT + 3)?;
+    let units = u32::from_be_bytes([0, rate[0], rate[1], rate[2]]) >> 6;
+    Some(units * UNIT_BITS_PER_SECOND)
+}
+
 /// One sample's `(width, height)` for an MPEG-1 `aspect_ratio_information`: the
 /// reciprocal of the table's pel aspect ratio, which is coded height over width.
 fn mpeg1_pixel_aspect(aspect_ratio_information: u32) -> Option<AspectRatio> {
