@@ -125,21 +125,37 @@ fn string_payload(text: &str) -> Vec<u8> {
     bytes
 }
 
+fn within_stream_time(segment: Segment) -> Segment {
+    if segment.time >= 0 {
+        return segment;
+    }
+    // gst segment times are unsigned, so the segment starts where stream time does
+    let ahead_ns = segment.time.unsigned_abs() as f64 / segment.applied_rate.abs();
+    let start = segment.start.saturating_add(ahead_ns as u64);
+    Segment {
+        base: segment.to_running_time(start).unwrap_or(segment.base),
+        start,
+        time: 0,
+        position: segment.position.max(start),
+        ..segment
+    }
+}
+
 fn segment_event_payload(segment: &Segment) -> Result<String, G2gError> {
-    // gst segment times are unsigned
-    let time = u64::try_from(segment.time).map_err(|_| G2gError::CapsMismatch)?;
+    let segment = &within_stream_time(*segment);
     let flags = if segment.key_units_only {
         TRICKMODE_KEY_UNITS_FLAG
     } else {
         "GST_SEGMENT_FLAG_NONE"
     };
     Ok(format!(
-        "GstEventSegment, segment=(GstSegment)\"segment, flags=(GstSegmentFlags){flags}, rate=(double){}, applied-rate=(double){}, format=(GstFormat)time, base=(guint64){}, offset=(guint64)0, start=(guint64){}, stop=(guint64){}, time=(guint64){time}, position=(guint64){}, duration=(guint64){CLOCK_TIME_NONE};\";",
+        "GstEventSegment, segment=(GstSegment)\"segment, flags=(GstSegmentFlags){flags}, rate=(double){}, applied-rate=(double){}, format=(GstFormat)time, base=(guint64){}, offset=(guint64)0, start=(guint64){}, stop=(guint64){}, time=(guint64){}, position=(guint64){}, duration=(guint64){CLOCK_TIME_NONE};\";",
         segment.rate,
         segment.applied_rate,
         segment.base,
         segment.start,
         segment.stop.unwrap_or(CLOCK_TIME_NONE),
+        segment.time,
         segment.position,
     ))
 }
