@@ -1570,7 +1570,9 @@ the forwarded tracks of a track's first pts past its edit-list start, learned
 from the first samples out and kept across a flush. A port's segment starts no
 earlier than its edit-list start plus that presentation start and counts stream
 time from there, so the tracks keep one origin and a position read back seeks to
-its frame. A fragmented file that also keeps samples in its `moov` (ffmpeg's
+its frame. A seek target and stop count from that origin too: the seek runs on the
+timeline the tracks share, and each port's segment adds its own track's edit-list
+start, as gst's `qtdemux` does (`m3056_mp4_seek_edit_lists`). A fragmented file that also keeps samples in its `moov` (ffmpeg's
 `frag_keyframe` without `empty_moov`) is read whole at EOS: the sample-table run
 and the fragments after it, in decode order. An H.264 or H.265 track whose `stss`
 lists no sample takes its keyframes from the NAL types of each sample, as

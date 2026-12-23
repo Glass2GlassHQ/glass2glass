@@ -26,6 +26,8 @@ const FIXTURES: [(&str, &str); 8] = [
 const FRAMES_PER_KEYFRAME: usize = 10;
 // between the keyframes at 0.8 s and 1.2 s of video time
 const TARGET_NS: u64 = 1_020_000_000;
+// av_seek_h264_aac.mp4 has an edit list that skips 1024 samples of AAC priming at 48 kHz
+const MP4_AUDIO_EDIT_START_NS: u64 = 1_024 * 1_000_000_000 / 48_000;
 const LINK_CAPACITY: usize = 4;
 const BUS_CAPACITY: usize = 64;
 
@@ -129,8 +131,12 @@ async fn a_seek_restarts_every_port_at_the_target() {
         );
 
         let audio = assert_suffix(fixture, "audio", &seeked.audio, &whole.audio);
+        let audio_target_ns = match demux {
+            "qtdemux" => target_pts_ns + MP4_AUDIO_EDIT_START_NS,
+            _ => target_pts_ns,
+        };
         assert!(
-            audio[0].0 <= target_pts_ns && audio[1].0 > target_pts_ns,
+            audio[0].0 <= audio_target_ns && audio[1].0 > audio_target_ns,
             "{fixture}: audio restarts at its last unit at or before the target"
         );
     }

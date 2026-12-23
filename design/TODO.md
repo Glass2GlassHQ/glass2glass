@@ -266,8 +266,9 @@ libraries installed.
   inside an `mdat`, which needs new segment files with one whole fragment each.
 - `mp4mux key-server-aws-credentials`: profiles with `role_arn`, `sso_session` or
   `credential_process`, and the container credentials of ECS and EKS.
-- `qtdemux`: after a seek, give each port's `Segment` the target on its own track's edit
-  list. Every port gets the same media time, so subtitles are off by the video's edit start.
+- `matroskademux`: after a seek, add an audio track's `CodecDelay` to the start of its
+  port's `Segment`, as at the start of the file. AAC sound is 21 ms off after a seek.
+- The demuxers that seek through `DemuxSeek` apply the rate of a seek to their `Segment`.
 - `teletextdec`: send a page when it goes up, as `ccextract open-ended=true` does, so an
   overlay does not hold the pictures until the page is erased.
 - The ST 2110-40 caption source sends a caption once it is erased: send it when it

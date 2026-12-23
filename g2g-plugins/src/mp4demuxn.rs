@@ -476,6 +476,8 @@ pub struct Mp4DemuxN {
     /// The last `Segment` from upstream, re-sent per port with that port's
     /// [`port_edit`](Self::port_edit) applied.
     upstream_segment: Segment,
+    // the segment of the last seek this demuxer served, on the presentation timeline the tracks share
+    seek_segment: Option<Segment>,
     /// Per port, the stream time the track's edit list presents: an audio edit
     /// list's priming trim, a video edit's start and stop, open when none or not
     /// yet known.
@@ -511,6 +513,11 @@ fn track_by_id(tracks: &[TrackHeader], track_id: u32) -> &TrackHeader {
 
 fn presented_pts_ns(track: &TrackHeader, stored: &StoredSample) -> u64 {
     track.edited_sample(stored.without_bytes()).pts_ns
+}
+
+// past the track's edit-list start, 0 for a sample the edit list cuts before it
+fn presentation_time_ns(track: &TrackHeader, pts_ns: u64) -> u64 {
+    pts_ns.saturating_sub(track.presentation_segment().start)
 }
 
 #[derive(Debug)]
@@ -605,9 +612,12 @@ impl ProgressiveStream {
                     .samples
                     .iter()
                     .filter(|stored| stored.keyframe)
-                    .map(|stored| (presented_pts_ns(track, stored), stored))
-                    .filter(|&(pts_ns, _)| pts_ns <= target_ns)
-                    .max_by_key(|&(pts_ns, _)| pts_ns)
+                    .map(|stored| {
+                        let pts_ns = presented_pts_ns(track, stored);
+                        (presentation_time_ns(track, pts_ns), stored)
+                    })
+                    .filter(|&(presentation_ns, _)| presentation_ns <= target_ns)
+                    .max_by_key(|&(presentation_ns, _)| presentation_ns)
                     .map(|(_, stored)| stored)
                     .or_else(|| index.samples.first())?;
                 let tile_offsets = self
@@ -769,6 +779,7 @@ impl Mp4DemuxN {
             emitted: 0,
             held_fragment_ns,
             upstream_segment: Segment::new(),
+            seek_segment: None,
             segment_sent: port_edit.clone(),
             port_edit,
             presentation_start_ns: None,
@@ -1379,7 +1390,11 @@ impl Mp4DemuxN {
     /// presentation, so the priming before it and the frames an edit cuts are
     /// clipped, starting no earlier than the stream start its positions count from.
     fn port_segment(&self, port: usize) -> Segment {
-        let presented = within_presentation(self.upstream_segment, &self.port_edit[port]);
+        let requested = match self.seek_segment {
+            Some(seek_segment) => shifted_by(seek_segment, self.port_edit[port].start),
+            None => self.upstream_segment,
+        };
+        let presented = within_presentation(requested, &self.port_edit[port]);
         let Some(presentation_start_ns) = self.presentation_start_ns else {
             return presented;
         };
@@ -1421,9 +1436,7 @@ impl Mp4DemuxN {
                 .filter(|(track_id, _)| *track_id == track.track_id)
                 .map(|(_, pts_ns)| pts_ns)
                 .min()
-                .map(|first_pts_ns| {
-                    first_pts_ns.saturating_sub(track.presentation_segment().start)
-                });
+                .map(|first_pts_ns| presentation_time_ns(track, first_pts_ns));
             // a later fragment can carry a frame presenting earlier, an open-GOP B frame
             self.port_first_presented_ns[port] = self.port_first_presented_ns[port]
                 .into_iter()
@@ -1635,22 +1648,22 @@ impl Mp4DemuxN {
         let Some(port) = self.port_of(track_id) else {
             return Ok(()); // a track no port forwards
         };
-        let edit_start_ns = track_by_id(tracks, track_id).presentation_segment().start;
+        let track = track_by_id(tracks, track_id);
         // ffmpeg -ss counts from an edit list's first presented pts, which B frames put before the first decoded sample's
-        let seek_origin_ns = if edit_start_ns > 0 {
+        let seek_origin_ns = if track.presentation_segment().start > 0 {
             self.port_first_presented_ns[port]
                 .expect("learn_presentation_start ran on the samples being admitted")
-                .saturating_add(edit_start_ns)
         } else {
             sample.pts_ns
         };
         self.seek
             .note_track_unit(u64::from(track_id), seek_origin_ns);
+        let presentation_ns = presentation_time_ns(track, sample.pts_ns);
         let admitted = self
             .seek
-            .admit(port, sample.pts_ns, sample.keyframe, sample);
+            .admit(port, presentation_ns, sample.keyframe, sample);
         if let Some(seek_segment) = admitted.segment {
-            self.upstream_segment = seek_segment;
+            self.seek_segment = Some(seek_segment);
             for announced_port in 0..self.announced.len() {
                 if self.announced[announced_port] {
                     self.send_port_segment(announced_port, out).await?;
@@ -1984,6 +1997,15 @@ impl Mp4DemuxN {
     }
 }
 
+fn shifted_by(segment: Segment, shift_ns: u64) -> Segment {
+    Segment {
+        start: segment.start.saturating_add(shift_ns),
+        stop: segment.stop.map(|stop| stop.saturating_add(shift_ns)),
+        position: segment.position.saturating_add(shift_ns),
+        ..segment
+    }
+}
+
 fn presented_pts(samples: &[(u32, Sample)]) -> impl Iterator<Item = (u32, u64)> + Clone + '_ {
     samples
         .iter()
@@ -2153,6 +2175,7 @@ impl MultiOutputElement for Mp4DemuxN {
                 }
                 PipelinePacket::Segment(seg) => {
                     self.upstream_segment = seg;
+                    self.seek_segment = None;
                     for port in 0..self.ports.len() {
                         self.send_port_segment(port, out).await?;
                     }

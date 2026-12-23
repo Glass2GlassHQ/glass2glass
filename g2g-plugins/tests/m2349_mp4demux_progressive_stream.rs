@@ -182,15 +182,10 @@ fn an_app_seek_reads_on_from_the_indexed_keyframe() {
         feed(&mut demux, &file[landing..], &mut ports).await;
         end(&mut demux, &mut ports).await;
 
-        let stream_start_ns = whole
-            .units
-            .iter()
-            .filter_map(|units| units.first())
-            .map(|unit| unit.pts_ns)
-            .min()
-            .expect("the whole file has frames");
-        let target_pts_ns = stream_start_ns + TARGET_NS;
         for (port, seeked) in ports.units.iter().enumerate() {
+            // the sound starts past its edit list's priming, and a port that starts at 0 sends no segment
+            let port_start_ns = whole.segment_starts[port].last().copied().unwrap_or(0);
+            let target_pts_ns = port_start_ns + TARGET_NS;
             let resumed_at = whole.units[port]
                 .iter()
                 .rposition(|unit| unit.keyframe && unit.pts_ns <= target_pts_ns)
