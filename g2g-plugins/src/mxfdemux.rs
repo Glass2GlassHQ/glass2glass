@@ -1043,6 +1043,10 @@ impl MxfDemuxN {
                         continue;
                     }
                     if !is_video(track) || track.clip_wrapped {
+                        if klv.value_len == 0 {
+                            next = after;
+                            continue;
+                        }
                         let at = next + klv.header_len as u64;
                         let split = SplitValue {
                             port,

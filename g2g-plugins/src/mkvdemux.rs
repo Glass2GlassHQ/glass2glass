@@ -686,15 +686,17 @@ impl MkvDemux {
             return;
         };
         for id in &ids {
-            let Some(stream) = self.resolve_stream_id(id) else {
+            let Some((stream, track_number)) = resolve_stream_id(&self.demux, id) else {
                 continue;
             };
-            if stream != self.stream {
-                self.stream = stream;
-                self.track_number = None;
-                // Re-emit caps for the newly selected stream on the next frame.
+            let forwarded = Self::selected_track(&self.demux, self.stream, self.track_number);
+            if forwarded != Some(track_number) {
+                // Re-emit caps and codec config for the newly selected stream on the next frame.
                 self.last_caps = None;
+                self.config_sent = false;
             }
+            self.stream = stream;
+            self.track_number = Some(track_number);
             if let Some(bus) = &self.bus {
                 bus.try_post(BusMessage::StreamsSelected {
                     ids: alloc::vec![id.clone()],
@@ -702,13 +704,6 @@ impl MkvDemux {
             }
             return; // single output: the first resolvable id wins
         }
-    }
-
-    /// Resolve a published stream id (`matroska-track-N`) to the [`MkvStream`] this
-    /// demuxer would forward for it, or `None` if the id is unknown / its codec is
-    /// not forwardable. Needs `Tracks` parsed (the collection's ids come from it).
-    fn resolve_stream_id(&self, id: &str) -> Option<MkvStream> {
-        resolve_stream_id(&self.demux, id).map(|(stream, _)| stream)
     }
 
     /// Emit a `CapsChanged` once the selected track's concrete caps are known,

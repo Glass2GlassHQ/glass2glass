@@ -58,7 +58,7 @@ use crate::fmp4::{
     ProgressiveTrackIndex, Sample, StoredSample, TrackHeader, TrackKind,
 };
 use crate::h265tilesplit::DroppedTiles;
-use crate::mp4box::{boxes_at, find_box, parse_ilst_tags};
+use crate::mp4box::{boxes_at, find_box, parse_ilst_tags, BOX_HEADER_LEN};
 use crate::mp4demux::{StreamSelect, MP4DEMUX_PROPS};
 use crate::mp4tileset::{absent_samples, TileSets};
 use crate::pcmclip::{shifted_by, within_presentation};
@@ -1141,7 +1141,10 @@ impl Mp4DemuxN {
         }
         let kind_at = moov_end.saturating_add(4);
         match self.buf.get(kind_at..kind_at.saturating_add(4)) {
-            Some(kind) => kind == b"meta" && next_box(&self.buf, moov_end).is_none(),
+            Some(kind) => {
+                kind == b"meta"
+                    && matches!(next_box(&self.buf, moov_end, ByteInput::Open), Ok(None))
+            }
             None => true,
         }
     }
@@ -1241,7 +1244,7 @@ impl Mp4DemuxN {
         let mut off = 0usize;
         let mut consumed = 0usize; // bytes safe to drain (a pending moof is kept)
         let mut frag_start: Option<usize> = None;
-        while let Some((kind, size)) = next_box(&self.buf, off) {
+        while let Some((kind, size)) = next_box(&self.buf, off, input)? {
             match &kind {
                 // Remember the fragment header; do not advance `consumed` past it
                 // until its `mdat` has also landed (the moof is needed to parse it).
@@ -2030,16 +2033,35 @@ fn leading_mdat_end(buf: &[u8]) -> Option<usize> {
 }
 
 /// The next complete top-level box at `buf[off..]`: its 4cc and total size (header
-/// plus payload), or `None` if fewer than the whole box is buffered yet, or the
-/// size field is malformed.
-fn next_box(buf: &[u8], off: usize) -> Option<([u8; 4], usize)> {
-    let rest = buf.get(off..)?;
-    let size = crate::mp4box::next_box_len(rest).ok().flatten()?;
-    if size > rest.len() {
-        return None;
+/// plus payload), or `None` if fewer than the whole box is buffered yet.
+fn next_box(
+    buf: &[u8],
+    off: usize,
+    input: ByteInput,
+) -> Result<Option<([u8; 4], usize)>, G2gError> {
+    let rest = &buf[off..];
+    if rest.len() < BOX_HEADER_LEN {
+        return Ok(None);
     }
-    let kind: [u8; 4] = rest[4..8].try_into().ok()?;
-    Some((kind, size))
+    // ISO/IEC 14496-12 4.2: a size of 0 is a last box that runs to the end of the file
+    let size = match (crate::mp4box::be32(rest, 0)?, input) {
+        (0, ByteInput::Open) => return Ok(None),
+        (0, ByteInput::Ended) => rest.len(),
+        _ => {
+            let size = crate::mp4box::next_box_len(rest).inspect_err(|_| {
+                g2g_error!(
+                    Target::category(short_type_name::<Mp4DemuxN>()),
+                    "a box in the stream gives a size smaller than its header"
+                );
+            })?;
+            match size {
+                Some(size) if size <= rest.len() => size,
+                _ => return Ok(None),
+            }
+        }
+    };
+    let kind = rest[4..8].try_into().expect("4 bytes");
+    Ok(Some((kind, size)))
 }
 
 impl MultiOutputElement for Mp4DemuxN {
@@ -2497,8 +2519,20 @@ mod tests {
         buf.extend_from_slice(b"mdat");
         buf.extend_from_slice(&(LARGE_HEADER_LEN + payload.len() as u64).to_be_bytes());
         buf.extend_from_slice(&payload);
-        assert_eq!(next_box(&buf, 0), Some((*b"mdat", buf.len())));
-        assert_eq!(next_box(&buf[..buf.len() - 1], 0), None, "incomplete");
+        let next = |buf: &[u8]| next_box(buf, 0, ByteInput::Open);
+        assert_eq!(next(&buf), Ok(Some((*b"mdat", buf.len()))));
+        assert_eq!(next(&buf[..buf.len() - 1]), Ok(None), "incomplete");
+    }
+
+    #[test]
+    fn a_box_size_of_0_runs_to_the_end_and_one_below_a_header_fails() {
+        let to_the_end = b"\0\0\0\0mdat\xAB\xAB";
+        assert_eq!(next_box(to_the_end, 0, ByteInput::Open), Ok(None));
+        assert_eq!(
+            next_box(to_the_end, 0, ByteInput::Ended),
+            Ok(Some((*b"mdat", to_the_end.len())))
+        );
+        assert!(next_box(b"\0\0\0\x07mdat", 0, ByteInput::Open).is_err());
     }
 
     #[test]
