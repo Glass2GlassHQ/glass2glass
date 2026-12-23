@@ -741,9 +741,9 @@ pub mod cea;
 mod cea708style;
 // MISB ST 0601 KLV telemetry (STANAG 4609): codec + klvdecode element (no_std).
 pub mod klv;
-// MISB ST 0903 VMTI moving-target reports, nested in ST 0601 tag 74 (no_std).
 // Canvas frames and output caps of the VobSub, DVB and PGS decoders.
 mod subtitlecanvas;
+// MISB ST 0903 VMTI moving-target reports, nested in ST 0601 tag 74 (no_std).
 pub mod vmti;
 // VobSub (DVD subpicture) bitmap subtitles: the SPU / .idx codec (no_std) plus
 // the `vobsubdec` element that renders cues to RGBA canvases.
