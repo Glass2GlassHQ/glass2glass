@@ -243,7 +243,8 @@ pub struct GifDec {
     // the animation so far, kept to play it again
     encoded: Vec<u8>,
     framerate: Rate,
-    next_pts_ns: u64,
+    // `None` until the next buffer states it
+    next_pts_ns: Option<u64>,
     output: StillImageOutput,
     has_ended_one: bool,
     configured: bool,
@@ -271,7 +272,7 @@ impl GifDec {
             animation: Animation::new(),
             encoded: Vec::new(),
             framerate: Rate::Any,
-            next_pts_ns: 0,
+            next_pts_ns: None,
             output: StillImageOutput::default(),
             has_ended_one: false,
             configured: false,
@@ -284,14 +285,15 @@ impl GifDec {
     }
 
     async fn show(&mut self, picture: Picture, out: &mut dyn OutputSink) -> Result<(), G2gError> {
+        let pts_ns = self.next_pts_ns.unwrap_or(0);
         let timing = FrameTiming {
-            pts_ns: self.next_pts_ns,
-            dts_ns: self.next_pts_ns,
+            pts_ns,
+            dts_ns: pts_ns,
             duration_ns: picture.duration_ns,
             keyframe: true,
             ..Default::default()
         };
-        self.next_pts_ns = self.next_pts_ns.saturating_add(picture.duration_ns);
+        self.next_pts_ns = Some(pts_ns.saturating_add(picture.duration_ns));
         self.output
             .push_rgba(
                 out,
@@ -412,6 +414,12 @@ impl AsyncElement for GifDec {
         Ok(ConfigureOutcome::Accepted)
     }
 
+    fn reset_timeline(&mut self) {
+        self.animation = Animation::new();
+        self.encoded = Vec::new();
+        self.next_pts_ns = None;
+    }
+
     fn process<'a>(
         &'a mut self,
         packet: PipelinePacket,
@@ -426,6 +434,9 @@ impl AsyncElement for GifDec {
                     let bytes = frame
                         .domain
                         .require_system_slice(g2g_core::log::short_type_name::<Self>())?;
+                    if self.next_pts_ns.is_none() {
+                        self.next_pts_ns = frame.timing.pts();
+                    }
                     self.decode(bytes, out).await?;
                 }
                 // a file cut short plays the pictures it has
@@ -434,10 +445,12 @@ impl AsyncElement for GifDec {
                 }
                 PipelinePacket::Eos | PipelinePacket::CapsChanged(_) => {}
                 PipelinePacket::Flush => {
-                    self.animation = Animation::new();
-                    self.encoded = Vec::new();
-                    self.next_pts_ns = 0;
+                    self.reset_timeline();
                     out.push(PipelinePacket::Flush).await?;
+                }
+                gap @ PipelinePacket::Gap { .. } => {
+                    self.next_pts_ns = None;
+                    out.push(gap).await?;
                 }
                 other => {
                     out.push(other).await?;
