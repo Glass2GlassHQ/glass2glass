@@ -23,7 +23,8 @@ use g2g_plugins::splitmuxsink::SplitMuxSink;
 use g2g_plugins::tsdemux::{TsDemuxN, TsStream};
 use g2g_plugins::tsmuxn::TsMux;
 use tagged_av::{
-    demux, frame, mp4_demuxer, mux, opening_tags, stream_of, tags, Ports, WrittenFile, AUDIO, VIDEO,
+    caps_of, demux, frame, mp4_demuxer, mux, opening_tags, stream_of, tags, Ports, WrittenFile,
+    AUDIO, VIDEO,
 };
 
 fn title(text: &str) -> Tag {
@@ -175,6 +176,46 @@ async fn mpegtsmux_names_the_service_and_the_language_from_the_stream() {
     let audio = opening_tags(&ports[AUDIO]);
     assert!(audio.contains(&(tags(&[french()]), TagScope::Stream)));
     assert!(audio.contains(&(tags(&[title("Film")]), TagScope::Global)));
+}
+
+#[tokio::test]
+async fn mpegtsmux_writes_only_the_last_language_of_an_input() {
+    use g2g_plugins::mpegts::{TsDemuxer, TsPacketSplitter};
+
+    const ISO_639_ENGLISH: [u8; 6] = [0x0A, 4, b'e', b'n', b'g', 0];
+    let language = |code: &str| PipelinePacket::Tags {
+        tags: tags(&[Tag::Language(code.into())]),
+        scope: TagScope::Stream,
+    };
+    let mut muxer = TsMux::new(2);
+    for port in [VIDEO, AUDIO] {
+        muxer.configure_pipeline(port, &caps_of(port)).unwrap();
+    }
+    let [mut video, mut audio] = [VIDEO, AUDIO].map(|port| stream_of(port).into_iter());
+    let mut file = WrittenFile::default();
+    // the first audio frame builds the tables, and each tag list after it goes into them
+    let packets = [
+        (AUDIO, language("eng")),
+        (AUDIO, audio.next().unwrap()),
+        (AUDIO, language("fra")),
+        (VIDEO, language("deu")),
+        (VIDEO, video.next().unwrap()),
+        (AUDIO, PipelinePacket::Eos),
+        (VIDEO, PipelinePacket::Eos),
+    ];
+    for (port, packet) in packets {
+        muxer.process(port, packet, &mut file).await.unwrap();
+    }
+    let mut demuxer = TsDemuxer::new();
+    TsPacketSplitter::new().push(&file.0, &mut demuxer);
+    let languages: Vec<Option<&str>> = demuxer
+        .streams()
+        .iter()
+        .map(|stream| stream.language_code())
+        .collect();
+    assert_eq!(languages, [Some("deu"), Some("fra")]);
+    let written = |descriptor: &[u8]| file.0.windows(6).any(|window| window == descriptor);
+    assert!(!written(&ISO_639_ENGLISH));
 }
 
 #[tokio::test]

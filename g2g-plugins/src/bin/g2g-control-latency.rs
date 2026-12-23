@@ -156,7 +156,7 @@ fn operator_args(argv: impl Iterator<Item = String>) -> OperatorArgs {
 }
 
 async fn echo_stamps(
-    mut incoming: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
+    mut incoming: tokio::sync::mpsc::Receiver<Vec<u8>>,
     mut commands: OperatorCommandReceiver,
     stamp: Arc<AtomicU64>,
 ) -> Result<(), String> {
@@ -372,7 +372,7 @@ fn record_age(histogram: &LatencyHistogram, stamp: &[u8]) {
 
 async fn record_readings(
     mut sensors: SensorReceiver,
-    mut data_channel: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
+    mut data_channel: tokio::sync::mpsc::Receiver<Vec<u8>>,
     sensor_ages: &LatencyHistogram,
     data_channel_ages: &LatencyHistogram,
 ) -> ! {

@@ -79,7 +79,7 @@ pub(crate) struct Connection {
     pub(crate) channels: ConnectionChannels,
     end: Option<ConnectionEnd>,
     unclaimed_outgoing: Option<mpsc::UnboundedSender<Vec<u8>>>,
-    unclaimed_incoming: Option<mpsc::UnboundedReceiver<Vec<u8>>>,
+    unclaimed_incoming: Option<mpsc::Receiver<Vec<u8>>>,
     ended: watch::Sender<bool>,
 }
 
@@ -104,7 +104,7 @@ impl Connection {
         self.unclaimed_outgoing.take()
     }
 
-    pub(crate) fn claim_incoming_messages(&mut self) -> Option<mpsc::UnboundedReceiver<Vec<u8>>> {
+    pub(crate) fn claim_incoming_messages(&mut self) -> Option<mpsc::Receiver<Vec<u8>>> {
         self.open_data_channel_halves();
         self.unclaimed_incoming.take()
     }

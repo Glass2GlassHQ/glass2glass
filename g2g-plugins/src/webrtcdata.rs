@@ -57,7 +57,7 @@ use std::net::SocketAddr;
 use std::time::Instant;
 
 use tokio::net::UdpSocket;
-use tokio::sync::mpsc;
+use tokio::sync::mpsc::{self, error::TrySendError};
 
 use str0m::change::SdpApi;
 use str0m::channel::{ChannelConfig, ChannelId, Reliability};
@@ -84,7 +84,9 @@ use crate::webrtc_util::{
 };
 use crate::webrtcduplex::{SdpChannel, SignalRole};
 
-use crate::datachannel::{data_channel, DataChannelEnds, DataChannelTransportEnds};
+use crate::datachannel::{
+    data_channel, DataChannelEnds, DataChannelTransportEnds, MAX_UNREAD_MESSAGES,
+};
 
 pub use crate::datachannel::MAX_MESSAGE_SIZE;
 
@@ -701,6 +703,8 @@ pub(crate) struct DataChannelLane {
     channel: Option<ChannelId>,
     pending: Option<Vec<u8>>,
     application_done_sending: bool,
+    // SCTP does not slow a peer down for an application that reads too slowly
+    unread_queue_full: bool,
 }
 
 impl DataChannelLane {
@@ -715,6 +719,7 @@ impl DataChannelLane {
             channel: None,
             pending: None,
             application_done_sending: false,
+            unread_queue_full: false,
         };
         (application, lane)
     }
@@ -734,7 +739,9 @@ impl DataChannelLane {
             }
             Event::ChannelData(data) if self.channel == Some(data.id) => {
                 // a closed receiver means the application stopped reading
-                let _ = self.ends.incoming.send(data.data);
+                if let Err(TrySendError::Full(_)) = self.ends.incoming.try_send(data.data) {
+                    self.unread_queue_full = true;
+                }
             }
             Event::ChannelClose(id) if self.channel == Some(id) => self.channel = None,
             _ => {}
@@ -742,6 +749,16 @@ impl DataChannelLane {
     }
 
     pub(crate) fn flush(&mut self, rtc: &mut Rtc) -> Result<(), RtcError> {
+        if core::mem::take(&mut self.unread_queue_full) {
+            if let Some(id) = self.channel.take() {
+                g2g_warn!(
+                    Target::category("webrtcdatachannel"),
+                    "closed data channel {}, the application left {MAX_UNREAD_MESSAGES} messages unread",
+                    self.settings.label
+                );
+                rtc.direct_api().close_data_channel(id);
+            }
+        }
         flush_channel_message(rtc, self.channel, &mut self.pending)
     }
 

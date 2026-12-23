@@ -516,6 +516,8 @@ impl PublishSession {
                     std::io::ErrorKind::BrokenPipe
                         | std::io::ErrorKind::ConnectionReset
                         | std::io::ErrorKind::ConnectionAborted
+                        // rustls reads a close without a close_notify as this
+                        | std::io::ErrorKind::UnexpectedEof
                 ) =>
             {
                 Ok(())

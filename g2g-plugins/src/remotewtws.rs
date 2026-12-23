@@ -451,7 +451,7 @@ async fn read_socket<S>(
     mut socket: futures_util::stream::SplitStream<TlsWebSocket<S>>,
     mut cameras: BTreeMap<u8, CameraIntake>,
     list_arrived: watch::Sender<SenderCameras>,
-    messages: Option<mpsc::UnboundedSender<Vec<u8>>>,
+    messages: Option<mpsc::Sender<Vec<u8>>>,
     channels: ConnectionChannels,
     requests: mpsc::UnboundedSender<Message>,
 ) where
@@ -507,7 +507,7 @@ async fn read_socket<S>(
             }
             MESSAGE_TAG if payload.len() <= MAX_MESSAGE_SIZE => {
                 if let Some(messages) = &messages {
-                    let _ = messages.send(payload.to_vec());
+                    let _ = messages.send(payload.to_vec()).await;
                 }
             }
             SENSOR_TAG => {

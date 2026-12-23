@@ -260,7 +260,7 @@ impl PadTemplates for RemoteWtChannelSink {
 
 #[derive(Debug)]
 enum IncomingChannel {
-    Messages(JoinedConnection<mpsc::UnboundedReceiver<Vec<u8>>>),
+    Messages(JoinedConnection<mpsc::Receiver<Vec<u8>>>),
     Readings(JoinedConnection<SensorReceiver>),
     Commands(JoinedConnection<OperatorCommandReceiver>),
 }

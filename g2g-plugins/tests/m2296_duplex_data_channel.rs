@@ -13,7 +13,7 @@ use std::time::Duration;
 use g2g_plugins::datachannel::MAX_MESSAGE_SIZE;
 use g2g_plugins::webrtc_codec::WebRtcVideoCodec;
 use g2g_plugins::webrtcduplex::{SdpChannel, SignalRole, WebRtcDuplexSession};
-use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::sync::mpsc::Receiver;
 
 use webrtc_duplex_common::{run_peer, Received, ZeroClock};
 use webrtc_streams_common::{payload, synthetic_stream};
@@ -33,7 +33,7 @@ fn messages(salt: u8) -> Vec<Vec<u8>> {
     messages
 }
 
-fn drained(incoming: &mut UnboundedReceiver<Vec<u8>>) -> Vec<Vec<u8>> {
+fn drained(incoming: &mut Receiver<Vec<u8>>) -> Vec<Vec<u8>> {
     let mut messages = Vec::new();
     while let Ok(message) = incoming.try_recv() {
         messages.push(message);

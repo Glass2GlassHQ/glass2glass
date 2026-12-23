@@ -3078,6 +3078,15 @@ impl TsMuxer {
             return;
         }
         if let Some(s) = self.streams.get_mut(index) {
+            let mut at = 0;
+            while let Some(&[tag, len]) = s.es_info.get(at..at + 2) {
+                let end = at + 2 + usize::from(len);
+                if tag == DESC_TAG_ISO639 {
+                    s.es_info.drain(at..end);
+                } else {
+                    at = end;
+                }
+            }
             // audio_type 0 = undefined, what ffmpeg writes.
             s.es_info
                 .extend_from_slice(&[DESC_TAG_ISO639, 4, c[0], c[1], c[2], 0x00]);

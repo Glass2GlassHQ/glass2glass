@@ -1309,8 +1309,10 @@ async fn carry_messages(mut tx: SendStream, mut rx: RecvStream, channel: SharedD
     let mut reader = FramedRead::default();
     let mut sending = true;
     let mut receiving = true;
+    // while it waits for the application nothing more is read, and QUIC flow control holds the peer back
+    let mut undelivered: Option<Vec<u8>> = None;
     // a peer can finish its send side and keep receiving
-    while sending || receiving {
+    while sending || receiving || undelivered.is_some() {
         tokio::select! {
             message = outgoing.recv(), if sending => match message {
                 Some(message) => {
@@ -1323,11 +1325,15 @@ async fn carry_messages(mut tx: SendStream, mut rx: RecvStream, channel: SharedD
                     sending = false;
                 }
             },
-            received = reader.recv_bytes(&mut rx, MAX_MESSAGE_SIZE), if receiving => match received {
-                Ok(Some(message)) => {
-                    // an application that only sends has dropped its receiver
-                    let _ = incoming.send(message.to_vec());
+            room = incoming.reserve(), if undelivered.is_some() => {
+                let message = undelivered.take();
+                // an application that only sends has dropped its receiver
+                if let (Ok(room), Some(message)) = (room, message) {
+                    room.send(message);
                 }
+            }
+            received = reader.recv_bytes(&mut rx, MAX_MESSAGE_SIZE), if receiving && undelivered.is_none() => match received {
+                Ok(Some(message)) => undelivered = Some(message.to_vec()),
                 Ok(None) => receiving = false,
                 Err(error) => {
                     g2g_warn!(

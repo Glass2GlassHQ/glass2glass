@@ -200,7 +200,7 @@ fn cursor_shape(image: &CursorImage) -> Option<CursorShape> {
 }
 
 pub async fn follow_host_events(
-    mut messages: mpsc::UnboundedReceiver<Vec<u8>>,
+    mut messages: mpsc::Receiver<Vec<u8>>,
     cursor_shapes: Option<watch::Sender<Option<CursorShape>>>,
     host_clipboard: Option<watch::Sender<Option<String>>>,
     rumbles: Option<mpsc::UnboundedSender<GamepadRumble>>,

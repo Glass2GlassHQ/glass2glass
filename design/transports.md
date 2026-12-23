@@ -133,8 +133,8 @@ the run cleanly on a peer hang-up. The node has no `parse_launch` form, because
 `WebRtcDuplexSession` needs an `SdpChannel` and a launch line cannot build one.
 
 `WebRtcDuplexSession::open_data_channel(label)` adds one reliable, ordered data
-channel on the same `Rtc` and returns an unbounded sender and receiver of
-messages. The offerer puts the channel in its first offer, and the answerer
+channel on the same `Rtc` and returns an unbounded sender and a bounded receiver
+of messages. The offerer puts the channel in its first offer, and the answerer
 binds the channel whose label matches its own. Messages sent before the
 channel opens wait in the sender, and a write the SCTP send buffer refuses is
 retried every 5 ms. A message over `datachannel::MAX_MESSAGE_SIZE` fails the
@@ -319,7 +319,9 @@ label from each publisher that lands on the slot. gst's `whipclientsink` also
 creates its channels before the offer, as the HTTP exchange has no later one.
 `DataChannelLane` in `webrtcdata.rs` is the session loop's side, shared with the
 duplex session. It outlives a reconnect: messages wait until the new session's
-channel opens. A message over 64 KiB is dropped with a warning. Outgoing messages
+channel opens. A message over 64 KiB is dropped with a warning. SCTP does not slow
+a peer down for an application that reads too slowly, so the channel is closed when
+`datachannel::MAX_UNREAD_MESSAGES` received ones are unread and another arrives. Outgoing messages
 are sent as binary, and gst's `control` and `input` channels read only text.
 mediamtx refuses a WHIP offer that has a data channel. Validated against
 Chromium publishing VP8 with a data channel to `WhipServerSrc`, messages passing

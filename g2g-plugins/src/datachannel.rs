@@ -7,6 +7,11 @@
 /// to this; a larger payload is rejected on write.
 pub const MAX_MESSAGE_SIZE: usize = 65536;
 
+/// Messages received and not yet read by the application, at most 16 MiB of them.
+/// A WebRTC channel closes at the next one, a WebTransport connection holds the
+/// peer back.
+pub const MAX_UNREAD_MESSAGES: usize = 256;
+
 #[cfg(feature = "std")]
 pub use ends::DataChannelEnds;
 #[cfg(any(feature = "webrtc", feature = "webtransport"))]
@@ -21,14 +26,14 @@ mod ends {
     #[derive(Debug)]
     pub struct DataChannelEnds {
         pub outgoing: mpsc::UnboundedSender<Vec<u8>>,
-        pub incoming: mpsc::UnboundedReceiver<Vec<u8>>,
+        pub incoming: mpsc::Receiver<Vec<u8>>,
     }
 
     #[cfg(any(feature = "webrtc", feature = "webtransport"))]
     #[derive(Debug)]
     pub(crate) struct DataChannelTransportEnds {
         pub(crate) outgoing: mpsc::UnboundedReceiver<Vec<u8>>,
-        pub(crate) incoming: mpsc::UnboundedSender<Vec<u8>>,
+        pub(crate) incoming: mpsc::Sender<Vec<u8>>,
         #[cfg(feature = "webtransport")]
         pub(crate) greeting: Option<Vec<u8>>,
     }
@@ -45,7 +50,7 @@ mod ends {
     #[cfg(any(feature = "webrtc", feature = "webtransport"))]
     pub(crate) fn data_channel() -> (DataChannelEnds, DataChannelTransportEnds) {
         let (outgoing, outgoing_receiver) = mpsc::unbounded_channel();
-        let (incoming_sender, incoming) = mpsc::unbounded_channel();
+        let (incoming_sender, incoming) = mpsc::channel(super::MAX_UNREAD_MESSAGES);
         (
             DataChannelEnds { outgoing, incoming },
             DataChannelTransportEnds {

@@ -203,3 +203,50 @@ async fn an_untrusted_certificate_and_unencrypted_udp_fail_the_publish() {
     let published = publish_to_tls_server(&certificates.acceptor, &trusted).await;
     assert!(published.is_err(), "RTP over UDP leaves the TLS connection");
 }
+
+#[tokio::test]
+async fn a_server_that_drops_tls_on_teardown_ends_the_publish() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let certificates = certificates("teardown");
+    let (mut server, rtsp_port) = one_shot_server();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    // relays until the TEARDOWN, then closes the TCP connection without a TLS close_notify
+    let relay = async {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut tls = certificates.acceptor.accept(tcp).await.unwrap();
+        let mut plain = tokio::net::TcpStream::connect(("127.0.0.1", rtsp_port))
+            .await
+            .unwrap();
+        let mut request = vec![0; 1 << 16];
+        let mut answer = vec![0; 1 << 16];
+        loop {
+            tokio::select! {
+                read = tls.read(&mut request) => {
+                    let bytes = &request[..read.unwrap()];
+                    if bytes.windows(8).any(|window| window == b"TEARDOWN") {
+                        return;
+                    }
+                    plain.write_all(bytes).await.unwrap();
+                }
+                read = plain.read(&mut answer) => {
+                    tls.write_all(&answer[..read.unwrap()]).await.unwrap();
+                }
+            }
+        }
+    };
+    let location = format!("rtsps://127.0.0.1:{port}/live");
+    let trusted = format!("tls-ca-file={}", certificates.authority_file.display());
+    let mut capture = Capture::default();
+    let (published, _, ()) = tokio::time::timeout(DEADLINE, async {
+        tokio::join!(
+            publish(&location, &trusted),
+            server.run(&mut capture),
+            relay
+        )
+    })
+    .await
+    .expect("the publish ends");
+    assert_eq!(published, Ok(()));
+}

@@ -408,7 +408,7 @@ async fn forward_changes<T>(
 }
 
 async fn forward_input(
-    mut messages: mpsc::UnboundedReceiver<Vec<u8>>,
+    mut messages: mpsc::Receiver<Vec<u8>>,
     events: mpsc::UnboundedSender<Event>,
 ) {
     let log = Target::category(HOST_CATEGORY);
