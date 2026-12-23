@@ -39,12 +39,13 @@ use alloc::vec::Vec;
 use g2g_core::frame::Frame;
 use g2g_core::log::short_type_name;
 use g2g_core::{
-    AsyncElement, AudioFormat, Caps, CapsConstraint, ConfigureOutcome, ElementMetadata, G2gError,
-    OutputSink, PadTemplate, PadTemplates, PipelinePacket, PropError, PropValue, PropertySpec, Tag,
-    TagList,
+    resolve_tags, AsyncElement, AudioFormat, Caps, CapsConstraint, ConfigureOutcome,
+    ElementMetadata, G2gError, OutputSink, PadTemplate, PadTemplates, PipelinePacket, PropError,
+    PropValue, PropertySpec, Tag, TagList,
 };
 
 use crate::flacparse::complete_header_len;
+use crate::streamtags::StreamTags;
 use crate::tagproperty::TagsProperty;
 use crate::vorbiscomment::{
     comment_body_vendor, flac_picture_body, vorbis_comment, FLAC_BLOCK_HEADER_LEN,
@@ -69,6 +70,7 @@ pub(crate) const MAX_FLAC_BLOCK_LEN: usize = (1 << 24) - 1;
 pub struct FlacTag {
     configured: bool,
     tags: TagsProperty,
+    stream_tags: StreamTags,
     /// Bytes not yet forwarded: the header until it has all arrived.
     buf: Vec<u8>,
     header_scanned_to: usize,
@@ -84,6 +86,25 @@ impl FlacTag {
     /// The tags parsed from the `tags` property.
     pub fn tags(&self) -> &TagList {
         self.tags.tags()
+    }
+
+    // a tag of the `tags` property wins over the stream's
+    fn written_tags(&self, header: &[u8]) -> Option<TagList> {
+        let is_picture = |tag: &Tag| matches!(tag, Tag::Image { .. });
+        let mut stream_tags = self.stream_tags.under(&TagList::new());
+        // a FLAC picture block has a type and a description that `Tag::Image` lacks, so the header's own are kept
+        if metadata_blocks(header)?
+            .iter()
+            .any(|block| block.kind == FLAC_PICTURE_BLOCK_TYPE)
+        {
+            stream_tags = stream_tags
+                .tags()
+                .iter()
+                .filter(|tag| !is_picture(tag))
+                .cloned()
+                .collect();
+        }
+        Some(resolve_tags(&stream_tags, self.tags.tags()))
     }
 
     async fn emit(&mut self, data: Vec<u8>, out: &mut dyn OutputSink) -> Result<(), G2gError> {
@@ -107,8 +128,10 @@ impl FlacTag {
                 return Ok(()); // header still arriving
             };
             let header: Vec<u8> = self.buf.drain(..header_len).collect();
-            let rewritten =
-                rewrite_header(&header, self.tags.tags()).ok_or(G2gError::CapsMismatch)?;
+            let rewritten = self
+                .written_tags(&header)
+                .and_then(|tags| rewrite_header(&header, &tags))
+                .ok_or(G2gError::CapsMismatch)?;
             self.header_written = true;
             self.emit(rewritten, out).await?;
         }
@@ -271,6 +294,10 @@ impl AsyncElement for FlacTag {
                     self.buf.clear();
                     self.header_scanned_to = 0;
                     out.push(PipelinePacket::Flush).await?;
+                }
+                PipelinePacket::Tags { tags, scope } => {
+                    self.stream_tags.note(&tags, scope);
+                    out.push(PipelinePacket::Tags { tags, scope }).await?;
                 }
                 other => {
                     out.push(other).await?;

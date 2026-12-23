@@ -489,8 +489,10 @@ Tags ride TS through its standard carriers. The muxers' `with_tags` and
 `with_track_tags` write the SDT `service_descriptor`, taking the service name
 from `Tag::Title` and the provider from the ffprobe-spelled `service_provider`
 key, plus a per-stream ISO-639 language descriptor in the PMT. The demuxers
-CRC-check and parse both and post `BusMessage::Tag` and `StreamTag` on the
-`mpegts-pid-{pid}` ids. Both directions are validated against ffmpeg. Nothing
+CRC-check and parse both, post `BusMessage::Tag` and `StreamTag` on the
+`mpegts-pid-{pid}` ids, and send each port its service's name and its language as
+`PipelinePacket::Tags`. `mpegtsmux` names a program that has no `with_tags` or
+`with_program_tags` service from the `Global` tags of the program's inputs. Both directions are validated against ffmpeg. Nothing
 else rides TS: it has no free-form tag element.
 
 Service text is per program. `with_program_tags(program, tags)` on the fan-in
@@ -1023,7 +1025,8 @@ declare.
 The Segment `Tags` element carries metadata in both directions, per file and per
 track. A `Tag` whose `Targets` names a `TagTrackUID` scopes to that track, and a
 nested `SimpleTag` flattens to a `parent/child` key. The muxers take per-track
-metadata from `with_track_tags` and write each track's `TrackUID` in its
+metadata from `with_track_tags` and from the `PipelinePacket::Tags` of each input,
+as `mp4mux` and `flvmux` do, and write each track's `TrackUID` in its
 `TrackEntry`. The demuxers map a parsed UID back to its track and post the tags
 as `BusMessage::StreamTag` on that stream's collection id, leaving untargeted
 tags on `BusMessage::Tag`.
@@ -1110,7 +1113,7 @@ files writes GPAC's boxes byte for byte. ffmpeg reads `st3d` modes 0 to 2 only,
 so it reports nothing for `right-left` and `custom`.
 
 `h264parse`, `h265parse` and `h266parse` post a `Tag::SphericalMapping` on the
-bus for an equirectangular projection SEI (payload type 150): the whole
+bus, and send it down the stream, for an equirectangular projection SEI (payload type 150): the whole
 equirectangular picture with no pose. The tag is posted again only after an
 `erp_cancel_flag` or when the mapping changes. The SEI's guard band widths have
 no spherical video v2 field and are not read. A cubemap projection SEI (payload
@@ -1249,6 +1252,8 @@ to `covr`, `flactag` writes native `PICTURE` blocks, `vorbistag` writes
 `tags` property takes cover art as a quoted base64 data URI, for example
 `image="data:image/jpeg;base64,..."`. Supplying images to `flactag` replaces
 the file's existing picture blocks, while changing text tags alone preserves them.
+`flactag`, `vorbistag`, `id3v2mux` and `apev2mux` write the tags of the stream too,
+under the ones their `tags` property sets.
 
 ### oggmux
 

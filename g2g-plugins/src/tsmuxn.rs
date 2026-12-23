@@ -84,6 +84,7 @@ use crate::mux::{keyframe_codec_config, refused_input_because};
 use crate::opusparse::{is_opus_config, parse_opus_head, OPUS_RATE_HZ};
 #[cfg(feature = "sample-aes")]
 use crate::sampleaes::SampleAesCodec;
+use crate::streamtags::MuxerTags;
 use g2g_core::log::{short_type_name, Target};
 
 /// The language a `subtitling_descriptor` declares when the stream's tags name
@@ -772,6 +773,7 @@ pub struct TsMux {
     /// Per-input metadata: its `Tag::Language` becomes that stream's
     /// `ISO_639_language_descriptor`. One (possibly empty) list per input pad.
     track_tags: Vec<TagList>,
+    stream_tags: MuxerTags,
     /// Per-pad DVB subtitle declaration, `None` for a pad that carries
     /// something else. Its page ids become that stream's `subtitling_descriptor`.
     dvbsub: Vec<Option<DvbSubDecl>>,
@@ -825,6 +827,7 @@ impl TsMux {
             tags: TagList::new(),
             program_tags: Vec::new(),
             track_tags: alloc::vec![TagList::new(); inputs],
+            stream_tags: MuxerTags::new(inputs),
             dvbsub: alloc::vec![None; inputs],
             dvbsub_page_id: DEFAULT_PAGE_ID,
             av1: alloc::vec![false; inputs],
@@ -1058,11 +1061,19 @@ impl TsMux {
     /// The metadata that applies to input `i`: its own tags over its program's
     /// over the muxer's.
     fn effective_tags(&self, i: usize) -> TagList {
+        let muxer = self.tags_read_for_program(i, &self.tags);
         let above = match self.tags_of_program(i) {
-            Some(program) => resolve_tags(&self.tags, program),
-            None => self.tags.clone(),
+            Some(program) => resolve_tags(&muxer, program),
+            None => muxer,
         };
-        resolve_tags(&above, &self.track_tags[i])
+        resolve_tags(&above, &self.stream_tags.of_input(i, &self.track_tags[i]))
+    }
+
+    // the whole-file tags of the inputs that share input `i`'s program, under `set`
+    fn tags_read_for_program(&self, i: usize, set: &TagList) -> TagList {
+        let program = self.program_numbers[i];
+        let inputs = (0..self.inputs).filter(|&other| self.program_numbers[other] == program);
+        self.stream_tags.global_of(inputs, set)
     }
 
     /// Rewrite a DVB subtitle stream's `subtitling_descriptor` after its page ids
@@ -1077,6 +1088,50 @@ impl TsMux {
         let language = String::from(language_from_tags(&tags).unwrap_or(UNDETERMINED_LANGUAGE));
         if let Some(mux) = self.mux.as_mut() {
             mux.set_stream_subtitling(input, &language, decl.subtitling_type(), decl.ids());
+        }
+    }
+
+    fn apply_tags(&self, mux: &mut TsMuxer) {
+        if let Some((name, provider)) = service_from_tags(&self.tags) {
+            mux.set_service(&name, &provider);
+        }
+        for (program, tags) in &self.program_tags {
+            if let Some((name, provider)) = service_from_tags(tags) {
+                // The builder / property setter keep the map and these
+                // programs in step, so the program is always found.
+                let applied = mux.set_program_service(*program, &name, &provider);
+                debug_assert!(applied, "program {program} is in the program map");
+            }
+        }
+        for (i, &program) in self.program_numbers.iter().enumerate() {
+            let is_named = [Some(&self.tags), self.tags_of_program(i)]
+                .into_iter()
+                .flatten()
+                .any(|tags| service_from_tags(tags).is_some());
+            let read = self.tags_read_for_program(i, &TagList::new());
+            if let Some((name, provider)) = service_from_tags(&read).filter(|_| !is_named) {
+                mux.set_program_service(program, &name, &provider);
+            }
+        }
+        for i in 0..self.inputs {
+            let effective = self.effective_tags(i);
+            let language = language_from_tags(&effective);
+            // A DVB subtitle stream's language rides its
+            // `subtitling_descriptor`, the way ffmpeg writes it, so it
+            // gets no separate language descriptor.
+            match self.dvbsub[i] {
+                Some(decl) => mux.set_stream_subtitling(
+                    i,
+                    language.unwrap_or(UNDETERMINED_LANGUAGE),
+                    decl.subtitling_type(),
+                    decl.ids(),
+                ),
+                None => {
+                    if let Some(language) = language {
+                        mux.set_stream_language(i, language);
+                    }
+                }
+            }
         }
     }
 
@@ -1096,17 +1151,6 @@ impl TsMux {
             .collect();
         let mut mux = TsMuxer::with_programs(&streams);
         self.settings.apply(&mut mux)?;
-        if let Some((name, provider)) = service_from_tags(&self.tags) {
-            mux.set_service(&name, &provider);
-        }
-        for (program, tags) in &self.program_tags {
-            if let Some((name, provider)) = service_from_tags(tags) {
-                // The builder / property setter keep the map and these
-                // programs in step, so the program is always found.
-                let applied = mux.set_program_service(*program, &name, &provider);
-                debug_assert!(applied, "program {program} is in the program map");
-            }
-        }
         for i in 0..self.inputs {
             if self.av1[i] {
                 mux.set_stream_av1(i);
@@ -1140,28 +1184,11 @@ impl TsMux {
             {
                 mux.set_stream_sample_aes(i, setup_data)?;
             }
-            let effective = self.effective_tags(i);
-            let language = language_from_tags(&effective);
-            // A DVB subtitle stream's language rides its
-            // `subtitling_descriptor`, the way ffmpeg writes it, so it
-            // gets no separate language descriptor.
-            match self.dvbsub[i] {
-                Some(decl) => mux.set_stream_subtitling(
-                    i,
-                    language.unwrap_or(UNDETERMINED_LANGUAGE),
-                    decl.subtitling_type(),
-                    decl.ids(),
-                ),
-                None => {
-                    if let Some(language) = language {
-                        mux.set_stream_language(i, language);
-                    }
-                }
-            }
         }
         if let Some(settings) = &self.atsc {
             mux.set_atsc(settings.clone())?;
         }
+        self.apply_tags(&mut mux);
         self.mux = Some(mux);
         Ok(true)
     }
@@ -1658,6 +1685,17 @@ impl MultiInputElement for TsMux {
                 // container carries its own timestamps, so it is consumed rather
                 // than forwarded into the byte stream.
                 PipelinePacket::Segment(_) => return Ok(()),
+                PipelinePacket::Tags { tags, scope } => {
+                    self.stream_tags.note(input, &tags, scope);
+                    // the tables go out with the first unit, which waits for every input
+                    if self.emitted == 0 {
+                        if let Some(mut mux) = self.mux.take() {
+                            self.apply_tags(&mut mux);
+                            self.mux = Some(mux);
+                        }
+                    }
+                    return Ok(());
+                }
                 PipelinePacket::Tick => {}
                 other => {
                     out.push(other).await?;

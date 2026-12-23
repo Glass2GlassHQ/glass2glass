@@ -45,6 +45,7 @@ use g2g_core::{
 
 use crate::id3::{id3v2_len, write_id3v1, write_id3v2, ID3V2_HEADER_LEN, ID3V2_VERSION_2_3};
 use crate::mux::push_muxed_bytes;
+use crate::streamtags::StreamTags;
 use crate::tagproperty::TagsProperty;
 
 /// # Example
@@ -58,6 +59,7 @@ use crate::tagproperty::TagsProperty;
 pub struct Id3V2Mux {
     configured: bool,
     tags: TagsProperty,
+    stream_tags: StreamTags,
     version: u8,
     write_v1: bool,
     /// Bytes of the ID3v2 tag being replaced that are still to be dropped from
@@ -82,6 +84,7 @@ impl Id3V2Mux {
         Self {
             configured: false,
             tags: TagsProperty::default(),
+            stream_tags: StreamTags::default(),
             version: ID3V2_VERSION_2_3,
             write_v1: false,
             replaced_skip: 0,
@@ -97,9 +100,14 @@ impl Id3V2Mux {
         self.tags.tags()
     }
 
+    // a tag of the `tags` property wins over the stream's
+    fn written_tags(&self) -> TagList {
+        self.stream_tags.under(self.tags.tags())
+    }
+
     /// The ID3v2 tag this writes, as it goes on the wire.
     fn tag_bytes(&self) -> Vec<u8> {
-        write_id3v2(self.tags.tags(), self.version)
+        write_id3v2(&self.written_tags(), self.version)
     }
 
     /// Drop the ID3v2 tag at the head of the stream, if there is one. Returns
@@ -198,13 +206,16 @@ impl AsyncElement for Id3V2Mux {
                 PipelinePacket::Eos => {
                     self.drain(true, out).await?;
                     if self.write_v1 {
-                        let block = write_id3v1(self.tags.tags());
+                        let block = write_id3v1(&self.written_tags());
                         self.emit(block, out).await?;
                     }
                 }
                 PipelinePacket::Flush => {
                     self.buf.clear();
                     out.push(PipelinePacket::Flush).await?;
+                }
+                PipelinePacket::Tags { tags, scope } => {
+                    self.stream_tags.note(&tags, scope);
                 }
                 other => {
                     out.push(other).await?;

@@ -12,6 +12,8 @@ use g2g_launch::written_bytes;
 const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
 // an `hdlr` box, past its fourcc: version, flags and pre_defined
 const HANDLER_TYPE: usize = 8;
+// the handler of the tags in a `meta` box
+const METADATA_HANDLER: &str = "mdir";
 
 fn track_handlers(file: &[u8]) -> Vec<String> {
     file.windows(4)
@@ -19,6 +21,7 @@ fn track_handlers(file: &[u8]) -> Vec<String> {
         .filter(|(_, window)| *window == b"hdlr")
         .map(|(at, _)| &file[at + 4 + HANDLER_TYPE..][..4])
         .map(|handler| String::from_utf8_lossy(handler).into_owned())
+        .filter(|handler| handler != METADATA_HANDLER)
         .collect()
 }
 

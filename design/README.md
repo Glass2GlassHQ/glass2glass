@@ -56,7 +56,7 @@ The types you meet everywhere are all in `g2g-core`:
 | Type | Role |
 | :--- | :--- |
 | `Frame` | one media buffer: a `MemoryDomain` payload + `FrameTiming` + a sequence number + optional metadata. Caps live on the *link*, not the frame. |
-| `PipelinePacket` | what crosses a link: `CapsChanged` / `DataFrame` / `Segment` / `Flush` / `Eos` / `Overwrite` / `SpliceInfo` / `Gap`, plus the arm-local `Tick`. |
+| `PipelinePacket` | what crosses a link: `CapsChanged` / `DataFrame` / `Segment` / `Flush` / `Eos` / `Overwrite` / `SpliceInfo` / `Gap` / `Tags`, plus the arm-local `Tick`. |
 | `Caps` | the typed capability algebra (`RawVideo` / `CompressedVideo` / `Audio` / `Tensor` / `Text` / `ByteStream`), negotiated per link. |
 | `AsyncElement` / `SourceLoop` | the two element traits, transform-or-sink and source. Pads are implicit in the trait shape, not a runtime object. |
 | `MemoryDomain` | where a frame's bytes live: System, DMABUF, CUDA, Vulkan / WebGPU texture, the basis for zero-copy. |
@@ -161,6 +161,8 @@ pub enum PipelinePacket {
     /// event. A fan-in waiting on the stream stops waiting for that span, and
     /// an element that does not handle it passes it on.
     Gap { pts_ns: u64, duration_ns: u64 },
+    /// The stream's metadata, gst's TAG event. Built only with `alloc`.
+    Tags { tags: TagList, scope: TagScope },
 }
 
 pub struct Frame {
@@ -196,6 +198,35 @@ caps until the next `CapsChanged` arrives. The runner guarantees `CapsChanged` i
 ordered in the stream, sitting between the last old-caps `DataFrame` and the
 first new-caps `DataFrame`, which is the load-bearing correctness property for
 mid-stream format changes ([caps.md](caps.md)).
+
+### Tags in the stream
+
+`PipelinePacket::Tags` takes a `TagList` from the demuxer or parser that read it to
+the elements downstream, behind the caps and ahead of the first frame it describes. `TagScope::Global`
+is the metadata of a whole file, sent on every port of a demuxer, and
+`TagScope::Stream` that of the one stream it travels in. FLAC, Ogg, ID3, APE, WAV
+and SHOUTcast tags are `Stream`, as in gst, and the file tags of Matroska, MP4, AVI
+and FLV and the service name of an MPEG-TS program are `Global`.
+
+- An element that does not use tags passes the packet on in order. A tee, a router
+  and every fan-out element send it to each branch.
+- A list adds to the ones before it, and replaces the keys it sets again. A `Flush`
+  or a new `Segment` changes nothing about the tags in force, as with gst's sticky
+  TAG events.
+- A fan-in element that makes a new stream (a mixer, a compositor, a muxer) consumes
+  the tags. One whose output is one of its inputs, changed (`smpte`, `textoverlay`,
+  `cccombiner`), passes on the tags of that input. `input-selector` and
+  `fallbackswitch` send an input's tags again when they switch to it.
+- A muxer writes a stream's tags on its track and the global ones on the file. A tag
+  set on the element wins, then the first input that has the key.
+- `rgvolume` takes its gain from the ReplayGain tags, and takes those out of the list
+  it passes on, so nothing downstream applies the gain again. It forgets them at the
+  end of the stream. Its `tags` property replaces the stream's.
+
+The bus message is separate: the element that reads the tags posts it, once, and no
+element posts on receiving the packet, so the application gets each list once.
+`remotesink`, `ipcpipelinesink` and the other senders of the wire format send the
+packet to the far side, where no bus message is posted for it.
 
 ### Memory domains
 

@@ -44,6 +44,7 @@ use g2g_core::{
     TagList,
 };
 
+use crate::streamtags::StreamTags;
 use crate::tagproperty::TagsProperty;
 use crate::vorbiscomment::{vorbis_comment, vorbis_comment_vendor, VENDOR, VORBIS_COMMENT_MAGIC};
 
@@ -58,6 +59,7 @@ use crate::vorbiscomment::{vorbis_comment, vorbis_comment_vendor, VENDOR, VORBIS
 pub struct VorbisTag {
     configured: bool,
     tags: TagsProperty,
+    stream_tags: StreamTags,
     sequence: u64,
 }
 
@@ -71,12 +73,17 @@ impl VorbisTag {
         self.tags.tags()
     }
 
+    // a tag of the `tags` property wins over the stream's
+    fn written_tags(&self) -> TagList {
+        self.stream_tags.under(self.tags.tags())
+    }
+
     /// The comment packet this writes in place of `original`, keeping the vendor
     /// string the stream already declared.
     fn rewritten(&self, original: &[u8]) -> Vec<u8> {
         let vendor = vorbis_comment_vendor(original);
         let vendor = vendor.as_deref().map_or(VENDOR, str::as_bytes);
-        vorbis_comment(VORBIS_COMMENT_MAGIC, vendor, self.tags.tags())
+        vorbis_comment(VORBIS_COMMENT_MAGIC, vendor, &self.written_tags())
     }
 }
 
@@ -144,6 +151,10 @@ impl AsyncElement for VorbisTag {
                     out.push(PipelinePacket::DataFrame(replacement)).await?;
                 }
                 PipelinePacket::Eos => {}
+                PipelinePacket::Tags { tags, scope } => {
+                    self.stream_tags.note(&tags, scope);
+                    out.push(PipelinePacket::Tags { tags, scope }).await?;
+                }
                 other => {
                     out.push(other).await?;
                 }

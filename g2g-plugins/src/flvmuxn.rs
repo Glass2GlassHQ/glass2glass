@@ -66,6 +66,7 @@ use crate::mux::{
     refused_input, refused_input_because, require_header_config_at_end, video_header_config,
     ConfigChanges, CODEC_CONFIG,
 };
+use crate::streamtags::MuxerTags;
 use g2g_core::log::short_type_name;
 
 /// A track's init, captured from its first access unit: the parameter sets
@@ -206,6 +207,7 @@ pub struct FlvMuxN {
     /// Built lazily once every track has its init (the sequence headers need it).
     mux: Option<FlvMuxer>,
     tags: TagList,
+    stream_tags: MuxerTags,
     emitted: u64,
     // the first presentation time and the latest end of the frames written, which span the duration
     written_span_ns: Option<(u64, u64)>,
@@ -239,6 +241,7 @@ impl FlvMuxN {
             composition_delay: SharedCompositionDelay::new(inputs),
             mux: None,
             tags: TagList::new(),
+            stream_tags: MuxerTags::new(inputs),
             emitted: 0,
             written_span_ns: None,
             last_tag_ms: 0,
@@ -456,8 +459,8 @@ impl FlvMuxN {
                 }
             }
         }
-        let mut mux =
-            FlvMuxer::new_av(video, video_config, audio, audio_config).with_tags(self.tags.clone());
+        let mut mux = FlvMuxer::new_av(video, video_config, audio, audio_config)
+            .with_tags(self.stream_tags.merged(&self.tags));
         for (track, codec, config) in enhanced_audio {
             mux.add_enhanced_audio(track, codec, config);
         }
@@ -641,6 +644,10 @@ impl FlvMuxN {
             // than forwarded into the byte stream.
             PipelinePacket::Segment(_) => return Ok(()),
             PipelinePacket::Tick => {}
+            PipelinePacket::Tags { tags, scope } => {
+                self.stream_tags.note(input, &tags, scope);
+                return Ok(());
+            }
             // `flacenc` patches its own stream header, not the muxed bytes
             PipelinePacket::Overwrite { .. } => return Ok(()),
             other => {

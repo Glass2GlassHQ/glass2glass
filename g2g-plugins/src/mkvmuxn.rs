@@ -58,7 +58,7 @@ use g2g_core::frame::Frame;
 use g2g_core::log::short_type_name;
 
 use g2g_core::{
-    split_tags, AudioFormat, ByteStreamEncoding, Caps, CapsConstraint, CapsSet, Chapter, CodecTag,
+    AudioFormat, ByteStreamEncoding, Caps, CapsConstraint, CapsSet, Chapter, CodecTag,
     ConfigureOutcome, ElementMetadata, FrameTiming, G2gError, InputAggregator, MultiInputElement,
     OutputSink, PipelinePacket, PixelAspect, PropError, PropKind, PropValue, PropertySpec,
     RawVideoFormat, SubPictureFormat, TagList, TagNamespace, TextFormat, VideoCodec,
@@ -83,6 +83,7 @@ use crate::mux::{
     InputPriming, CODEC_CONFIG,
 };
 use crate::ogg::{is_theora_header, THEORA_HEADER_TYPES, THEORA_MAGIC};
+use crate::streamtags::MuxerTags;
 use crate::subparse::frame_subtitle_block;
 use crate::tagproperty::TagsProperty;
 use crate::uncompressedvideo::raw_video_fourcc;
@@ -317,6 +318,7 @@ pub struct MkvMuxN {
     /// Per-input metadata, written as `Targets`-scoped `Tag`s in the same `Tags`
     /// element. One (possibly empty) list per input pad.
     track_tags: Vec<TagList>,
+    stream_tags: MuxerTags,
     /// The table of contents, written as a `Chapters` element.
     chapters: Vec<Chapter>,
     /// Per-pad ASS event counter: the `ReadOrder` field leading each block.
@@ -345,6 +347,7 @@ impl MkvMuxN {
             pending: Vec::new(),
             tags: TagsProperty::default(),
             track_tags: alloc::vec![TagList::new(); inputs],
+            stream_tags: MuxerTags::new(inputs),
             chapters: Vec::new(),
             text_seq: alloc::vec![0; inputs],
             priming: InputPriming::new(inputs),
@@ -1244,6 +1247,10 @@ impl MultiInputElement for MkvMuxN {
                     return Ok(());
                 }
                 PipelinePacket::Tick => {}
+                PipelinePacket::Tags { tags, scope } => {
+                    self.stream_tags.note(input, &tags, scope);
+                    return Ok(());
+                }
                 // `flacenc` patches its own stream header, not the muxed bytes
                 PipelinePacket::Overwrite { .. } => return Ok(()),
                 other => {
@@ -1265,7 +1272,8 @@ impl MultiInputElement for MkvMuxN {
                     .flatten()
                     .map(|init| track_config(init, subtitle_format))
                     .collect();
-                let (global, per_track) = split_tags(self.tags.tags(), &self.track_tags);
+                let (global, per_track) =
+                    self.stream_tags.split(self.tags.tags(), &self.track_tags);
                 let mut mux = MatroskaMuxer::new_multi(configs)
                     .with_tags(global)
                     .with_chapters(self.chapters.clone());

@@ -25,6 +25,11 @@ impl StreamTags {
         *known = resolve_tags(known, tags);
     }
 
+    // the tags that apply to the stream, `set` being those set on the element itself, which win
+    pub(crate) fn under(&self, set: &TagList) -> TagList {
+        resolve_tags(&resolve_tags(&self.global, &self.stream), set)
+    }
+
     pub(crate) fn packets(&self) -> impl Iterator<Item = PipelinePacket> + '_ {
         [
             (&self.global, TagScope::Global),
@@ -53,6 +58,58 @@ pub(crate) fn announced(
         });
     }
     tags_packet(tags, scope)
+}
+
+// the tags a muxer read from its inputs
+#[derive(Debug)]
+pub(crate) struct MuxerTags {
+    inputs: Vec<StreamTags>,
+}
+
+impl MuxerTags {
+    pub(crate) fn new(inputs: usize) -> Self {
+        Self {
+            inputs: alloc::vec![StreamTags::default(); inputs],
+        }
+    }
+
+    pub(crate) fn note(&mut self, input: usize, tags: &TagList, scope: TagScope) {
+        self.inputs[input].note(tags, scope);
+    }
+
+    // the file's own tags: a key in `set` wins, then the first of `inputs` that has it, as gst's GST_TAG_MERGE_KEEP
+    pub(crate) fn global_of(&self, inputs: impl Iterator<Item = usize>, set: &TagList) -> TagList {
+        inputs.fold(set.clone(), |known, input| {
+            resolve_tags(&self.inputs[input].global, &known)
+        })
+    }
+
+    pub(crate) fn of_input(&self, input: usize, set: &TagList) -> TagList {
+        resolve_tags(&self.inputs[input].stream, set)
+    }
+
+    // the tags the file gets and those each track gets, under the ones set on the muxer
+    #[cfg(feature = "std")]
+    pub(crate) fn split(
+        &self,
+        set_global: &TagList,
+        set_per_input: &[TagList],
+    ) -> (TagList, Vec<TagList>) {
+        let global = self.global_of(0..self.inputs.len(), set_global);
+        let per_input: Vec<TagList> = set_per_input
+            .iter()
+            .enumerate()
+            .map(|(input, set)| self.of_input(input, set))
+            .collect();
+        g2g_core::split_tags(&global, &per_input)
+    }
+
+    // for a container with one list of tags
+    pub(crate) fn merged(&self, set: &TagList) -> TagList {
+        self.inputs
+            .iter()
+            .fold(set.clone(), |known, input| input.under(&known))
+    }
 }
 
 // tags read ahead of the caps, which go out first as gst's do: a muxer pins an input's format at the first frame of any input

@@ -50,11 +50,10 @@ use g2g_core::meta::CropRectangle;
 #[cfg(feature = "speke")]
 use g2g_core::TransferCharacteristics;
 use g2g_core::{
-    g2g_error, resolve_tags, split_tags, AudioFormat, ByteStreamEncoding, Caps, CapsConstraint,
-    CapsSet, Chapter, ClosedCaptionFormat, Colorimetry, ConfigureOutcome, ElementMetadata,
-    FrameTiming, G2gError, InputAggregator, MultiInputElement, OutputSink, PipelinePacket,
-    PixelAspect, PropError, PropKind, PropValue, PropertySpec, Rate, Tag, TagList, TextFormat,
-    VideoCodec,
+    g2g_error, resolve_tags, AudioFormat, ByteStreamEncoding, Caps, CapsConstraint, CapsSet,
+    Chapter, ClosedCaptionFormat, Colorimetry, ConfigureOutcome, ElementMetadata, FrameTiming,
+    G2gError, InputAggregator, MultiInputElement, OutputSink, PipelinePacket, PixelAspect,
+    PropError, PropKind, PropValue, PropertySpec, Rate, Tag, TagList, TextFormat, VideoCodec,
 };
 
 use g2g_core::caps::framerate_q16_period_ns;
@@ -118,6 +117,7 @@ use crate::speke::{
     parse_headers, parse_usage_rules, usage_rules_text, KeyFetcher, KeyServerSettings,
     PeriodOrigin, TrackProperties,
 };
+use crate::streamtags::MuxerTags;
 use crate::subparse::ttml_document;
 use crate::tagproperty::TagsProperty;
 use crate::uncv::{self, UncvSampleEntry};
@@ -350,6 +350,7 @@ pub struct Mp4MuxN {
     /// Per-input metadata, written as that `trak`'s own `udta/meta/ilst`.
     /// One (possibly empty) list per input pad.
     track_tags: Vec<TagList>,
+    stream_tags: MuxerTags,
     /// The table of contents, written as the `moov`'s `udta/chpl`.
     chapters: Vec<Chapter>,
     dolby_vision: DolbyVisionSignalling,
@@ -776,6 +777,7 @@ impl Mp4MuxN {
             samples: Vec::new(),
             tags: TagsProperty::default(),
             track_tags: alloc::vec![TagList::new(); inputs],
+            stream_tags: MuxerTags::new(inputs),
             chapters: Vec::new(),
             dolby_vision: DolbyVisionSignalling::default(),
             sample_entry_changes: ConfigChanges::new(inputs),
@@ -840,7 +842,7 @@ impl Mp4MuxN {
     /// The metadata the `moov` writes, with tags split by the shared global /
     /// per-stream merge policy into the file's own list and one list per pad slot.
     fn moov_metadata(&self) -> MoovMetadata {
-        let (global, per_track) = split_tags(self.tags.tags(), &self.track_tags);
+        let (global, per_track) = self.stream_tags.split(self.tags.tags(), &self.track_tags);
         MoovMetadata {
             global,
             per_track,
@@ -3078,6 +3080,10 @@ impl MultiInputElement for Mp4MuxN {
                     return Ok(());
                 }
                 PipelinePacket::Tick => {}
+                PipelinePacket::Tags { tags, scope } => {
+                    self.stream_tags.note(input, &tags, scope);
+                    return Ok(());
+                }
                 // `flacenc` patches its own stream header, not the muxed bytes
                 PipelinePacket::Overwrite { .. } => return Ok(()),
                 other => {

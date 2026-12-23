@@ -46,6 +46,7 @@ use g2g_core::{
 
 use crate::id3::{parse_id3v1, ID3V1_LEN};
 use crate::mux::push_muxed_bytes;
+use crate::streamtags::StreamTags;
 use crate::tagproperty::TagsProperty;
 
 /// The 8 bytes an APEv2 header and footer both open with.
@@ -83,6 +84,7 @@ pub(crate) const TAIL_HELD: usize = MAX_REPLACED_APE_TAG + ID3V1_LEN;
 pub struct ApeV2Mux {
     configured: bool,
     tags: TagsProperty,
+    stream_tags: StreamTags,
     /// The tail of the stream, held back so EOS can rewrite it.
     buf: Vec<u8>,
     sequence: u64,
@@ -98,9 +100,14 @@ impl ApeV2Mux {
         self.tags.tags()
     }
 
+    // a tag of the `tags` property wins over the stream's
+    fn written_tags(&self) -> TagList {
+        self.stream_tags.under(self.tags.tags())
+    }
+
     /// The APEv2 tag this writes, as it goes on the wire.
     fn tag_bytes(&self) -> Vec<u8> {
-        write_apev2(self.tags.tags())
+        write_apev2(&self.written_tags())
     }
 
     async fn emit(&mut self, data: Vec<u8>, out: &mut dyn OutputSink) -> Result<(), G2gError> {
@@ -367,6 +374,9 @@ impl AsyncElement for ApeV2Mux {
                 PipelinePacket::Flush => {
                     self.buf.clear();
                     out.push(PipelinePacket::Flush).await?;
+                }
+                PipelinePacket::Tags { tags, scope } => {
+                    self.stream_tags.note(&tags, scope);
                 }
                 other => {
                     out.push(other).await?;

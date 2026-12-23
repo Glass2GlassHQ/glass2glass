@@ -470,6 +470,14 @@ unless it says otherwise.
 - **DTS:** in `tsdemux`, `mpegtsmux` and `mpegpsdemux`, and as `audio/x-dts` from an
   MP4 `dtsc` track or a WAV file with format tag 0x2001.
 - **WavPack:** DSD audio in `wavpackparse`, and `.wvc` correction files.
+- **ReplayGain:** `rgvolume` with an APEv2 tag at the end of an MP3, which
+  `apedemux` reads after the audio, and the `R128_TRACK_GAIN` and `R128_ALBUM_GAIN`
+  tags of an Opus file. `mp4mux` and `id3v2mux` write no ReplayGain tag.
+- **Tags in the stream:** `matroskamux` and fragmented `mp4mux` write the tags that
+  arrive after the header, as in a remux of a Matroska file whose `Tags` element is
+  behind the clusters. A branch attached to a running graph gets the tags sent
+  before it was attached. A stream selection during a run sends the tags of
+  the newly selected track. `dashsink` writes the tags of its inputs.
 - **ReplayGain:** `rgvolume` takes the gain from the tags a demuxer or parser
   read, with no `tags` property set by hand. Tags reach the application on the
   bus and no element downstream. `rganalysis forced=false`, which skips a track

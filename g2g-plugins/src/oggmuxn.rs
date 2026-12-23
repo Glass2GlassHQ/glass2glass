@@ -65,7 +65,7 @@ use g2g_core::frame::Frame;
 use g2g_core::{
     AudioFormat, ByteStreamEncoding, Caps, CapsConstraint, CapsSet, ConfigureOutcome,
     ElementMetadata, FrameTiming, G2gError, InputAggregator, MultiInputElement, OutputSink,
-    PipelinePacket, PropError, PropKind, PropValue, PropertySpec, Segment,
+    PipelinePacket, PropError, PropKind, PropValue, PropertySpec, Segment, TagList,
 };
 
 use crate::livemux::{wall_clock_ns, LiveMuxDeadline, LIVE_MUX_LATENCY_PROPERTY};
@@ -77,7 +77,8 @@ use crate::ogg::{OggPageWriter, VorbisLapping, VorbisTiming};
 use crate::opusparse::{
     packet_samples as opus_packet_samples, synth_opus_head, OPUS_ENCODER_PRE_SKIP, OPUS_RATE_HZ,
 };
-use crate::vorbiscomment::empty_vorbis_comment;
+use crate::streamtags::StreamTags;
+use crate::vorbiscomment::{empty_vorbis_comment, vorbis_comment, OPUS_TAGS_MAGIC, VENDOR};
 use g2g_core::log::short_type_name;
 
 /// Default serial number of the first logical bitstream, overridable via the
@@ -120,6 +121,7 @@ struct OggStreamMux {
     sample_rate: u32,
     /// Header packets collected in-band, in arrival order.
     headers: Vec<Vec<u8>>,
+    tags: StreamTags,
     /// Whether the header pages have been written (done lazily, so every in-band
     /// header has landed first).
     headers_written: bool,
@@ -149,6 +151,7 @@ impl OggStreamMux {
             headers_written: false,
             pending_rest: Vec::new(),
             built_headers: None,
+            tags: StreamTags::default(),
             natural_samples: 0,
             declared_ns: 0,
             untimed: false,
@@ -269,6 +272,7 @@ impl OggStreamMux {
             format: self.format,
             channels: self.channels,
             sample_rate: self.sample_rate,
+            tags: core::mem::take(&mut self.tags),
             ..Self::new(serial)
         };
         tail
@@ -301,7 +305,9 @@ impl OggStreamMux {
                     .iter()
                     .find(|h| h.starts_with(b"OpusTags"))
                     .cloned()
-                    .unwrap_or_else(|| empty_vorbis_comment(b"OpusTags"));
+                    .unwrap_or_else(|| {
+                        vorbis_comment(OPUS_TAGS_MAGIC, VENDOR, &self.tags.under(&TagList::new()))
+                    });
                 Ok(Some((head, Vec::from([tags]))))
             }
             AudioFormat::Vorbis => {
@@ -781,6 +787,11 @@ impl MultiInputElement for OggMuxN {
                     return Ok(());
                 }
                 PipelinePacket::Tick => {}
+                PipelinePacket::Tags { tags, scope } => {
+                    self.streams[input].tags.note(&tags, scope);
+                    self.streams[input].built_headers = None;
+                    return Ok(());
+                }
                 // `flacenc` patches its own stream header, not the muxed bytes
                 PipelinePacket::Overwrite { .. } => return Ok(()),
                 other => {
