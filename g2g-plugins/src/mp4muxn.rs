@@ -47,7 +47,6 @@ use g2g_core::log::{short_type_name, Target};
 #[cfg(feature = "metadata")]
 use g2g_core::meta::CropMeta;
 use g2g_core::meta::CropRectangle;
-#[cfg(feature = "speke")]
 use g2g_core::TransferCharacteristics;
 use g2g_core::{
     g2g_error, resolve_tags, AudioFormat, ByteStreamEncoding, Caps, CapsConstraint, CapsSet,
@@ -62,7 +61,6 @@ use g2g_core::time::{ns_to_ticks, ticks_to_ns};
 
 use crate::aacparse::{is_leading_aac_config, muxer_access_unit};
 use crate::ac4::{ac4_specific_box, Ac4Header, Ac4TrackConfig};
-#[cfg(feature = "speke")]
 use crate::annexb::prepend_param_sets;
 use crate::annexb::{h265_nal_type, split_annexb, BitReader};
 use crate::audioframe::SyncFrameHeader;
@@ -77,7 +75,6 @@ use crate::cenc::{
 };
 use crate::cenc::{sinf_box, CencDefaults, SampleEncryption};
 use crate::compositiondelay::{CompositionDelay, OpeningFrames, StreamReorder};
-#[cfg(feature = "speke")]
 use crate::dolbyvision::keyframe_colorimetry;
 use crate::dolbyvision::{DolbyVisionConfig, DolbyVisionSignalling, PROFILE_OF_ANOTHER_CODEC};
 use crate::flacparse::{
@@ -242,6 +239,19 @@ impl TrackInit {
         }
     }
 
+    fn dolby_vision_brands(&self, cmaf: bool) -> Vec<&'static [u8; 4]> {
+        let TrackInit::Video {
+            codec,
+            param_sets,
+            dolby_vision: Some(dolby_vision),
+            ..
+        } = self
+        else {
+            return Vec::new();
+        };
+        dolby_vision.brands(parameter_set_transfer(*codec, param_sets), cmaf)
+    }
+
     // a stream that names no transfer in its caps or its parameter sets is SDR
     #[cfg(feature = "speke")]
     fn transfer(&self, caps_colorimetry: Colorimetry) -> TransferCharacteristics {
@@ -260,10 +270,14 @@ impl TrackInit {
         if caps_colorimetry.transfer != TransferCharacteristics::Unknown {
             return caps_colorimetry.transfer;
         }
-        let keyframe_head = prepend_param_sets(&[], param_sets, *codec);
-        keyframe_colorimetry(*codec, &keyframe_head)
-            .map_or(TransferCharacteristics::Unknown, |found| found.transfer)
+        parameter_set_transfer(*codec, param_sets)
     }
+}
+
+fn parameter_set_transfer(codec: VideoCodec, param_sets: &[Vec<u8>]) -> TransferCharacteristics {
+    let keyframe_head = prepend_param_sets(&[], param_sets, codec);
+    keyframe_colorimetry(codec, &keyframe_head)
+        .map_or(TransferCharacteristics::Unknown, |found| found.transfer)
 }
 
 /// Muxes N elementary streams into one ISO-BMFF byte stream, PTS-ordered.
@@ -2162,15 +2176,6 @@ impl Mp4MuxN {
             TrackInit::Text(entry) => Some(*entry),
             _ => None,
         });
-        let has_dolby_vision = self.inits.iter().flatten().any(|init| {
-            matches!(
-                init,
-                TrackInit::Video {
-                    dolby_vision: Some(_),
-                    ..
-                }
-            )
-        });
         let mut track_brands: Vec<&[u8; 4]> = Vec::new();
         if self.cmaf {
             // cwvt and im1t: the CMAF WebVTT and IMSC1 text media profile brands
@@ -2188,8 +2193,12 @@ impl Mp4MuxN {
                 (false, false) => {}
             }
         }
-        if has_dolby_vision {
-            track_brands.push(b"dby1");
+        for init in self.inits.iter().flatten() {
+            for brand in init.dolby_vision_brands(self.cmaf) {
+                if !track_brands.contains(&brand) {
+                    track_brands.push(brand);
+                }
+            }
         }
         if self.three_gpp {
             return ftyp_3gpp(self.fragmented);

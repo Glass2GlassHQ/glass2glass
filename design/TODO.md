@@ -372,8 +372,7 @@ libraries installed.
   presentations and `bitstream_version` 0 and 1, encrypted `ac-4` tracks, and the
   CMAF brands `ca4m` and `ca4s`.
 - **Dolby Vision:** dual-layer profiles 4 and 7 (an enhancement layer in its own
-  track, linked by `vdep`, or on its own MPEG-TS PID), and the CMAF Dolby Vision
-  brands (`dv58`, `chd1`, `clg1`).
+  track, linked by `vdep`, or on its own MPEG-TS PID).
 - **MXF colorimetry:** read the transfer characteristic, coding equations and colour
   primaries labels of a picture descriptor into the caps in `mxfdemux`.
 - **MXF essences:** 10-bit and 4:4:4 YCbCr uncompressed pictures, pictures stored

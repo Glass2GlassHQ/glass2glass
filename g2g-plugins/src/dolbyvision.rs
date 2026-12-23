@@ -45,6 +45,9 @@ const CONFIG_BOXES: [&[u8; 4]; 3] = [b"dvcC", b"dvvC", b"dvwC"];
 pub(crate) const PROFILE_OF_ANOTHER_CODEC: &str =
     "dolby-vision-profile names a profile defined for another codec";
 
+// the level of 3840x2160 at 60 fps
+const UHD_60_LEVEL: u8 = 9;
+
 const HDR10_COMPATIBLE: u8 = 1;
 const SDR_COMPATIBLE: u8 = 2;
 const HLG_COMPATIBLE: u8 = 4;
@@ -104,6 +107,42 @@ impl DolbyVisionConfig {
 
     pub(crate) fn has_compatible_base_layer(&self) -> bool {
         self.compatibility_id != 0
+    }
+
+    // the ftyp brands of a file with this stream, whose base layer has `transfer`
+    pub(crate) fn brands(
+        &self,
+        transfer: TransferCharacteristics,
+        cmaf: bool,
+    ) -> Vec<&'static [u8; 4]> {
+        let mut brands: Vec<&'static [u8; 4]> = Vec::from([b"dby1"]);
+        // Annex A of Dolby's ISO-BMFF spec 2.7.1, by what the base layer is compatible with
+        match (self.compatibility_id, transfer) {
+            (HDR10_COMPATIBLE, _) => brands.push(b"db1p"),
+            (SDR_COMPATIBLE, _) => brands.push(b"db2g"),
+            (HLG_COMPATIBLE, TransferCharacteristics::Hlg) => brands.push(b"db4h"),
+            (HLG_COMPATIBLE, TransferCharacteristics::Bt2020) => brands.push(b"db4g"),
+            _ => {}
+        }
+        if !cmaf {
+            return brands;
+        }
+        // the CMAF media profiles MP4RA registers for Dolby Vision
+        match self.profile {
+            5 | 8 => brands.push(b"dv58"),
+            9 => brands.push(b"dv09"),
+            10 => brands.push(b"dv10"),
+            _ => {}
+        }
+        // CMAF gives a base layer above 60 fps in UHD other profiles, chd2 and clg2
+        if self.profile == 8 && self.level <= UHD_60_LEVEL {
+            match self.compatibility_id {
+                HDR10_COMPATIBLE => brands.push(b"chd1"),
+                HLG_COMPATIBLE => brands.push(b"clg1"),
+                _ => {}
+            }
+        }
+        brands
     }
 
     // the fields of the MPEG-TS DOVI_video_stream_descriptor of a stream with its base layer on its PID
@@ -445,6 +484,27 @@ mod tests {
         };
         assert_eq!(config.record(), gpac);
         assert_eq!(DolbyVisionConfig::from_record(&gpac), Some(config));
+    }
+
+    #[test]
+    fn brands_name_the_hlg_kind_and_stop_at_60_fps() {
+        let hlg = DolbyVisionConfig {
+            profile: 8,
+            level: 9,
+            rpu_present: true,
+            enhancement_layer_present: false,
+            base_layer_present: true,
+            compatibility_id: 4,
+        };
+        assert_eq!(
+            hlg.brands(TransferCharacteristics::Hlg, true),
+            [b"dby1", b"db4h", b"dv58", b"clg1"]
+        );
+        let high_frame_rate = DolbyVisionConfig { level: 10, ..hlg };
+        assert_eq!(
+            high_frame_rate.brands(TransferCharacteristics::Bt2020, true),
+            [b"dby1", b"db4g", b"dv58"]
+        );
     }
 
     #[test]

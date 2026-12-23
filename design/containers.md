@@ -1157,7 +1157,13 @@ The record goes in a `dvcC` box for profiles up to 7, `dvvC` up to 10 and
 `dvwC` above, after the `hvcC` or `av1C`. A stream with id 0 has no compatible
 base layer, so its entry is `dvh1` / `dvhe` / `dav1` in place of `hvc1` /
 `hev1` / `av01`. An H.264 entry stays `avc1`, since Dolby's ISOBMFF 2.7.1 does not
-allow `dva1` / `dvav` for profile 9. The `ftyp` adds `dby1`. `dolby-vision-profile`
+allow `dva1` / `dvav` for profile 9. The `ftyp` adds `dby1` and the brand for what the
+base layer is compatible with, `db1p`, `db2g`, `db4h` (HLG as transfer 18) or `db4g`
+(transfer 14), which the same specification recommends. With `cmaf=true` it also adds
+the CMAF media profiles MP4RA registers: `dv58` for profiles 5 and 8, `dv09`, `dv10`,
+and `chd1` or `clg1` for the HDR10 or HLG base layer of profile 8 up to 2160p60, since
+`chd2` and `clg2` are the high frame rate ones. GPAC's source pairs them the same way,
+though no release writes them (`m3098_dolby_vision_brands`). `dolby-vision-profile`
 takes MP4Box's `dvp=` values: `auto` (the default), `none`, or a profile with its id (`5`,
 `8.1`, `8.4`, `9.2`, `10.0`, ...). A profile defined for another codec refuses the pad.
 The MP4 readers take `dvh1` and `dvhe` as H.265, `dva1` and `dvav` as H.264 and
