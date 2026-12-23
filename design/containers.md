@@ -1713,8 +1713,11 @@ default. A `trun` with a `data_offset` reads its samples at that offset from its
 or one flagged default-base-is-moof, else the end of the previous `traf`'s data.
 A `trun` without one continues where the previous `trun` ended, the first at the
 start of the `mdat` payload. Every sample has to lie inside the `mdat` that
-follows. The single-track readers (`fmp4demux`, `mp4src`, `mp4audiosrc`) take
-the first `traf`'s track as theirs.
+follows. The single-track readers `fmp4demux` and `mp4audiosrc` take the first
+`traf`'s track as theirs. `mp4src` plays the first track of the `moov`. It reads
+the file with `fmp4::parse_whole_file`, as `Mp4DemuxN` does for a file held whole,
+so a `traf` with a `track_ID` the `moov` does not have is skipped. A file whose
+fragments have no sample of that first track is an error.
 
 `Mp4DemuxN` reports a track's frame rate as `timescale / delta` when every `stts`
 entry codes the same sample delta, and `Rate::Any` when the deltas vary, the

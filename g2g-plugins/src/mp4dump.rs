@@ -628,7 +628,7 @@ pub fn track_units(file: &[u8], track_id: u32) -> Result<String, UnitDumpError> 
     }
 
     let mut number = 0usize;
-    if find_box(moov, b"mvex").is_none() || moov_holds_samples(moov) {
+    if moov_holds_samples(moov) {
         let window = crate::cenc::FileWindow {
             bytes: file,
             start: 0,

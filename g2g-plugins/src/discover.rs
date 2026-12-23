@@ -396,7 +396,7 @@ fn discover_mp4(uri: &str, path: &str, container: String) -> Result<Discovery, D
         })
         .collect();
     let duration_ns = crate::fmp4::movie_duration_ns(moov)
-        .or_else(|| crate::fmp4::parse_header(&data).ok()?.duration_ns);
+        .or_else(|| crate::fmp4::first_track_duration_ns(&data));
     Ok(Discovery {
         uri: uri.to_string(),
         container,

@@ -63,10 +63,6 @@ pub(crate) struct Header {
     pub(crate) width: u32,
     pub(crate) height: u32,
     pub(crate) timescale: u32,
-    /// Total track duration in nanoseconds from `mdhd`, or `None` when the box
-    /// reports `0` (a fragmented / live init segment whose length is unknown
-    /// until the fragments arrive). Feeds the `DURATION` query.
-    pub(crate) duration_ns: Option<u64>,
     // None when the stts deltas vary or the table is empty (a fragmented init)
     pub(crate) framerate_q16: Option<u32>,
     /// Parameter-set NALUs in container order (SPS,PPS for H.264; VPS,SPS,PPS
@@ -75,9 +71,7 @@ pub(crate) struct Header {
     /// Common-encryption metadata from the init's `tenc` (plus any movie-level
     /// `seig` table), `None` for a clear track.
     pub(crate) cenc: Option<CencTrack>,
-    pub(crate) clean_aperture: Option<CropRectangle>,
     pub(crate) pixel_aspect: PixelAspect,
-    pub(crate) colorimetry: Colorimetry,
     trex_defaults: SampleDefaults,
 }
 
@@ -152,11 +146,6 @@ fn first_track_header(data: &[u8], hevc_entries: &[&[u8; 4]]) -> Result<Header, 
     let mdia = find_box(trak, b"mdia").ok_or(G2gError::CapsMismatch)?;
     let mdhd = read_mdhd(find_box(mdia, b"mdhd").ok_or(G2gError::CapsMismatch)?)?;
     let timescale = mdhd.timescale;
-    // `0` means the length is not yet known (a fragmented init segment).
-    let duration_ns = match mdhd.duration {
-        0 => None,
-        units => Some((units as u128 * 1_000_000_000 / timescale as u128) as u64),
-    };
 
     // stsd's first entry is the visual sample entry: avc1/avcC (H.264) or
     // hvc1/hev1 with hvcC (H.265). Its config record carries the parameter sets.
@@ -207,13 +196,10 @@ fn first_track_header(data: &[u8], hevc_entries: &[&[u8; 4]]) -> Result<Header, 
         width,
         height,
         timescale,
-        duration_ns,
         framerate_q16: constant_framerate_q16(stbl, timescale),
         param_sets,
         cenc: cenc_track(cenc, stbl)?,
-        clean_aperture: clean_aperture(entries),
         pixel_aspect: first_entry_pixel_aspect(entries),
-        colorimetry: av2_colorimetry(entries),
         trex_defaults: trex_defaults(moov, tkhd.track_id),
     })
 }
@@ -866,8 +852,17 @@ pub(crate) fn clip_stored_pcm(
 
 pub(crate) fn movie_duration_ns(moov: &[u8]) -> Option<u64> {
     // mvhd lays out its version, timescale and duration the way mdhd does
-    let mvhd = read_mdhd(find_box(moov, b"mvhd")?).ok()?;
-    (mvhd.duration != 0).then(|| ticks_to_ns(mvhd.duration, mvhd.timescale))
+    header_duration_ns(find_box(moov, b"mvhd")?)
+}
+
+pub(crate) fn first_track_duration_ns(data: &[u8]) -> Option<u64> {
+    header_duration_ns(find_path(data, &[b"moov", b"trak", b"mdia", b"mdhd"])?)
+}
+
+// None for the 0 of a fragmented init
+fn header_duration_ns(header: &[u8]) -> Option<u64> {
+    let header = read_mdhd(header).ok()?;
+    (header.duration != 0).then(|| ticks_to_ns(header.duration, header.timescale))
 }
 
 // whether the first track, the one parse_header reads, is the base of an H.265 tile set
@@ -887,6 +882,14 @@ pub(crate) fn starts_with_tile_base(data: &[u8]) -> bool {
 /// errors; a malformed video / audio track fails the parse. Errors if no track is
 /// forwardable.
 pub(crate) fn parse_all_tracks(data: &[u8]) -> Result<Vec<TrackHeader>, G2gError> {
+    parse_leading_tracks(data, usize::MAX)
+}
+
+pub(crate) fn parse_first_track(data: &[u8]) -> Result<TrackHeader, G2gError> {
+    parse_leading_tracks(data, 1).map(|mut tracks| tracks.remove(0))
+}
+
+fn parse_leading_tracks(data: &[u8], trak_count: usize) -> Result<Vec<TrackHeader>, G2gError> {
     let moov = find_box(data, b"moov").ok_or(G2gError::CapsMismatch)?;
     // mvhd lays out its version and timescale the way mdhd does
     let movie_timescale = find_box(moov, b"mvhd")
@@ -895,10 +898,8 @@ pub(crate) fn parse_all_tracks(data: &[u8]) -> Result<Vec<TrackHeader>, G2gError
     let gapless = itunes_gapless(moov);
     let mut tracks = Vec::new();
     let mut needs_tiles = Vec::new();
-    for (kind, trak) in boxes(moov) {
-        if kind != b"trak" {
-            continue;
-        }
+    let traks = boxes(moov).filter(|(kind, _)| *kind == b"trak");
+    for (_, trak) in traks.take(trak_count) {
         if let Some(mut header) = parse_trak(trak)? {
             if sample_entries(trak)
                 .is_some_and(|entries| has_format(entries, &HEVC_TILE_BASE_SAMPLE_ENTRIES))
@@ -3149,42 +3150,6 @@ pub(crate) fn parse_fragments(
     Ok(samples)
 }
 
-/// Parse a *progressive* (non-fragmented) MP4: the classic `ftyp/moov/mdat`
-/// layout where the `moov`'s sample tables (`stbl`) describe every sample's size
-/// (`stsz`), decode duration (`stts`), composition offset (`ctts`), sync flag
-/// (`stss`), and chunk layout (`stsc` + `stco`/`co64`), with the elementary data
-/// sitting in `mdat` addressed by absolute file offset. This is what most tools
-/// write by default (what `Mp4Src` falls back to when a file has no `moof`).
-/// Returns the samples in decode order as Annex-B, the same shape
-/// [`parse_fragments`] yields, so `Mp4Src::run` is identical downstream.
-///
-/// Single video track (the first `trak`, matching [`parse_header`]); the absolute
-/// chunk offsets are read straight from `data`, so the `mdat` box framing (and
-/// any 64-bit `largesize`) never matters.
-pub(crate) fn parse_progressive(
-    data: &[u8],
-    timescale: u32,
-    codec: VideoCodec,
-) -> Result<Vec<Sample>, G2gError> {
-    let moov = find_box(data, b"moov").ok_or(G2gError::CapsMismatch)?;
-    let trak = find_box(moov, b"trak").ok_or(G2gError::CapsMismatch)?;
-    let mdia = find_box(trak, b"mdia").ok_or(G2gError::CapsMismatch)?;
-    let stbl = find_path(mdia, &[b"minf", b"stbl"]).ok_or(G2gError::CapsMismatch)?;
-    // Single video track. H.264/H.265 samples are AVCC length-prefixed and
-    // de-frame to Annex-B; MPEG-4 Part 2 (`mp4v`) samples are already raw
-    // elementary stream (start codes) and AV1 (`av01`) samples plain
-    // low-overhead OBUs, so those pass through verbatim. Absent an stsd,
-    // default to Annex-B de-framing (the H.264/H.265 case).
-    let framing = find_path(mdia, &[b"minf", b"stbl", b"stsd"])
-        .and_then(|stsd| stsd.get(8..))
-        .filter(|entries| {
-            find_box(entries, b"mp4v").is_some()
-                || find_sample_entry(entries, &AV1_SAMPLE_ENTRIES).is_some()
-        })
-        .map_or(SampleFraming::Video(codec), |_| SampleFraming::PassThrough);
-    parse_progressive_track(data, stbl, timescale, framing)
-}
-
 /// How a progressive track's stored samples map to the elementary bytes the
 /// pipeline carries: video de-frames AVCC -> Annex-B, audio passes through
 /// verbatim (each is a sync sample), and a `tx3g` timed-text sample strips its
@@ -3293,10 +3258,8 @@ impl SampleFraming {
 
 /// Parse the samples of one progressive track from its `stbl` sample tables,
 /// addressing the elementary data in `data` by the absolute chunk offsets. The
-/// per-track core shared by [`parse_progressive`] (single video track) and
-/// [`parse_progressive_multi`] (every A/V / text track). `framing` selects how a
-/// stored sample maps to the elementary bytes (AVCC->Annex-B, pass-through, or
-/// tx3g text de-framing).
+/// chapter track is read this way. `framing` selects how a stored sample maps to
+/// the elementary bytes (AVCC->Annex-B, pass-through, or tx3g text de-framing).
 fn parse_progressive_track(
     data: &[u8],
     stbl: &[u8],
@@ -3905,16 +3868,16 @@ fn video_entry_param_sets(stbl: &[u8]) -> Result<Vec<Option<EntryParamSets>>, G2
 
 /// Parse a progressive (`moov`+`mdat`, no `moof`) multi-track file: every A/V /
 /// text track's samples, keyed by `track_ID`, interleaved in decode-time order. The progressive analog
-/// of [`parse_fragments_multi`] (and the multi-track form of [`parse_progressive`]),
-/// for files that carry several tracks in classic sample-table layout rather than
+/// of [`parse_fragments_multi`], for files that carry several tracks in classic sample-table layout rather than
 /// fragments. Each track's `stbl` is walked independently against its own
 /// timescale and de-framing; tracks absent from `tracks` are skipped.
 // ffmpeg's frag_keyframe without empty_moov keeps the first fragment's samples in the moov
 pub(crate) fn moov_holds_samples(moov: &[u8]) -> bool {
-    boxes(moov)
-        .filter(|(kind, _)| *kind == b"trak")
-        .filter_map(|(_, trak)| find_path(trak, &[b"mdia", b"minf", b"stbl", b"stsz"]))
-        .any(|stsz| be32(stsz, 8).is_ok_and(|count| count > 0))
+    find_box(moov, b"mvex").is_none()
+        || boxes(moov)
+            .filter(|(kind, _)| *kind == b"trak")
+            .filter_map(|(_, trak)| find_path(trak, &[b"mdia", b"minf", b"stbl", b"stsz"]))
+            .any(|stsz| be32(stsz, 8).is_ok_and(|count| count > 0))
 }
 
 pub(crate) fn parse_progressive_multi(
@@ -3941,6 +3904,34 @@ pub(crate) fn parse_progressive_multi(
     // Stable, so each track keeps its own sample order.
     out.sort_by_key(|(_, sample)| sample.dts_ns);
     Ok(out)
+}
+
+// each track's samples in the order the file stores them, the moov's ahead of the fragments'
+pub(crate) fn parse_whole_file(
+    data: &[u8],
+    tracks: &[TrackHeader],
+    base_offset: u64,
+    fragment_starts: &mut FragmentStarts,
+    mut decrypt: Option<SampleDecrypt<'_>>,
+) -> Result<Vec<(u32, Sample)>, G2gError> {
+    let moov = find_box(data, b"moov").ok_or(G2gError::CapsMismatch)?;
+    let mut samples = Vec::new();
+    if moov_holds_samples(moov) {
+        let decrypt = decrypt.as_mut().map(|decrypt| &mut **decrypt as _);
+        samples = parse_progressive_multi(data, tracks, decrypt)?;
+    }
+    let first_moof = boxes_at(data).find_map(|(kind, _, at)| (kind == b"moof").then_some(at));
+    if let Some(first_moof) = first_moof {
+        // the moov's own samples sit in an mdat no moof describes
+        samples.extend(parse_fragments_multi(
+            &data[first_moof..],
+            tracks,
+            base_offset.saturating_add(first_moof as u64),
+            fragment_starts,
+            decrypt,
+        )?);
+    }
+    Ok(samples)
 }
 
 // in `tracks` order, without the tracks the moov has no trak for
@@ -4474,6 +4465,17 @@ impl CmafChunker {
         self.framed = 0;
         (!self.buf.is_empty()).then(|| core::mem::take(&mut self.buf))
     }
+}
+
+#[cfg(test)]
+pub(crate) fn parse_progressive(
+    data: &[u8],
+    timescale: u32,
+    codec: VideoCodec,
+) -> Result<Vec<Sample>, G2gError> {
+    let stbl = find_path(data, &[b"moov", b"trak", b"mdia", b"minf", b"stbl"])
+        .ok_or(G2gError::CapsMismatch)?;
+    parse_progressive_track(data, stbl, timescale, SampleFraming::Video(codec))
 }
 
 #[cfg(test)]

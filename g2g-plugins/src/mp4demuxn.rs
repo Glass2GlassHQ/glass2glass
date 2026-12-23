@@ -52,7 +52,7 @@ use crate::demuxseek::{with_stream_time, DemuxSeek};
 use crate::fmp4::SampleDecrypt;
 use crate::fmp4::{
     clip_stored_pcm, edit_track_samples, moov_holds_samples, movie_duration_ns, parse_all_tracks,
-    parse_chapters, parse_fragments_multi, parse_progressive_multi, prepend_param_sets,
+    parse_chapters, parse_fragments_multi, parse_whole_file, prepend_param_sets,
     progressive_track_indexes, starts_with_param_set, track_fragment_framerate_q16,
     track_framerate_q16, unsupported_pcm_layout, vorbis_headers, FragmentStarts,
     ProgressiveTrackIndex, Sample, StoredSample, TrackHeader, TrackKind,
@@ -70,6 +70,25 @@ use crate::uncompressedvideo::{raw_video_frame_bytes, warn_short_raw_video_frame
 /// The id a track carries in the `StreamCollection` and on its `StreamTag`s.
 pub(crate) fn stream_id(track_id: u32) -> alloc::string::String {
     alloc::format!("mp4-track-{track_id}")
+}
+
+pub(crate) fn stream_collection(tracks: &[TrackHeader]) -> Option<StreamCollection> {
+    let streams: Vec<Stream> = tracks
+        .iter()
+        .filter(|t| t.stands_alone())
+        .map(|t| {
+            let ty = match t.kind {
+                TrackKind::Video { .. } | TrackKind::RawVideo { .. } => StreamType::Video,
+                TrackKind::Audio { .. } => StreamType::Audio,
+                // A caption track is a text stream to a selector, even though
+                // its samples are cc_data rather than cues.
+                TrackKind::Text { .. } | TrackKind::ClosedCaption { .. } => StreamType::Text,
+                TrackKind::OnvifMetadata => StreamType::Unknown,
+            };
+            Stream::new(stream_id(t.track_id), ty, real_caps(&t.kind))
+        })
+        .collect();
+    (!streams.is_empty()).then(|| StreamCollection::new("mp4-0", streams))
 }
 
 /// One output port: the `track_ID` it forwards and the elementary [`Caps`] the
@@ -1022,29 +1041,12 @@ impl Mp4DemuxN {
         if self.collection_posted {
             return;
         }
-        let streams: Vec<Stream> = tracks
-            .iter()
-            .filter(|t| t.stands_alone())
-            .map(|t| {
-                let ty = match t.kind {
-                    TrackKind::Video { .. } | TrackKind::RawVideo { .. } => StreamType::Video,
-                    TrackKind::Audio { .. } => StreamType::Audio,
-                    // A caption track is a text stream to a selector, even though
-                    // its samples are cc_data rather than cues.
-                    TrackKind::Text { .. } | TrackKind::ClosedCaption { .. } => StreamType::Text,
-                    TrackKind::OnvifMetadata => StreamType::Unknown,
-                };
-                Stream::new(stream_id(t.track_id), ty, real_caps(&t.kind))
-            })
-            .collect();
-        if streams.is_empty() {
+        let Some(collection) = stream_collection(tracks) else {
             return;
-        }
+        };
         self.collection_posted = true;
         if let Some(bus) = &self.bus {
-            bus.try_post(BusMessage::StreamCollection(StreamCollection::new(
-                "mp4-0", streams,
-            )));
+            bus.try_post(BusMessage::StreamCollection(collection));
         }
     }
 
@@ -1175,7 +1177,7 @@ impl Mp4DemuxN {
                 self.seek_past_leading_mdat();
                 return Ok(());
             };
-            let fragmented = find_box(moov, b"mvex").is_some() && !moov_holds_samples(moov);
+            let fragmented = !moov_holds_samples(moov);
             let sample_tables_only = find_box(moov, b"mvex").is_none();
             #[cfg(feature = "metadata")]
             if input == ByteInput::Open && sample_tables_only && self.awaits_start_times() {
@@ -1486,38 +1488,26 @@ impl Mp4DemuxN {
         self.start_times.read(&self.buf);
         self.resolve_ports(&tracks)?;
         self.announce_metadata(&tracks);
-        // A `moof` marks a fragmented / CMAF file; its absence is the classic
-        // progressive `moov`+`mdat` layout, walked from the sample tables instead.
         let mut forwarded = self.forwarded_tracks(&tracks);
-        let moov = find_box(&self.buf, b"moov").ok_or(G2gError::CapsMismatch)?;
-        let mut samples = if find_box(moov, b"mvex").is_none() || moov_holds_samples(moov) {
-            {
-                #[cfg(feature = "mp4-cenc")]
-                let mut decryptor = self.cenc_keys.decryptor();
-                #[cfg(feature = "mp4-cenc")]
-                let decrypt = decryptor.as_mut().map(|d| d as SampleDecrypt<'_>);
-                #[cfg(not(feature = "mp4-cenc"))]
-                let decrypt = None;
-                parse_progressive_multi(&self.buf, &forwarded, decrypt)?
-            }
-        } else {
-            Vec::new()
-        };
-        let first_moof =
-            boxes_at(&self.buf).find_map(|(kind, _, at)| (kind == b"moof").then_some(at));
-        if let Some(first_moof) = first_moof {
-            // the moov's own samples sit in an mdat no moof describes
-            let mut fragment_starts = FragmentStarts::default();
-            samples.extend(self.parse_fragments_in(
-                &self.buf[first_moof..],
+        let mut fragment_starts = FragmentStarts::default();
+        let mut samples = {
+            #[cfg(feature = "mp4-cenc")]
+            let mut decryptor = self.cenc_keys.decryptor();
+            #[cfg(feature = "mp4-cenc")]
+            let decrypt = decryptor.as_mut().map(|d| d as SampleDecrypt<'_>);
+            #[cfg(not(feature = "mp4-cenc"))]
+            let decrypt = None;
+            parse_whole_file(
+                &self.buf,
                 &forwarded,
-                self.drained.saturating_add(first_moof as u64),
+                self.drained,
                 &mut fragment_starts,
-            )?);
-            follow_composition_shifts(&mut forwarded, &fragment_starts);
-            // stable, so each track keeps its own sample order
-            samples.sort_by_key(|(_, sample)| sample.dts_ns);
-        }
+                decrypt,
+            )?
+        };
+        follow_composition_shifts(&mut forwarded, &fragment_starts);
+        // stable, so each track keeps its own sample order
+        samples.sort_by_key(|(_, sample)| sample.dts_ns);
         self.tile_sets.read_tracks(&tracks)?;
         let mut samples = self.tile_sets.join(samples)?;
         samples.extend(self.tile_sets.finish()?);
@@ -2334,7 +2324,7 @@ static FAN_OUT_PROPS: &[PropertySpec] = &[
 ];
 
 // the rate the sample durations give, which the negotiation span stood in for
-fn with_framerate(mut caps: Caps, rate: Rate) -> Caps {
+pub(crate) fn with_framerate(mut caps: Caps, rate: Rate) -> Caps {
     match &mut caps {
         Caps::CompressedVideo { framerate, .. } | Caps::RawVideo { framerate, .. } => {
             *framerate = rate;

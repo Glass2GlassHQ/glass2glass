@@ -32,22 +32,23 @@ use g2g_core::frame::Frame;
 use g2g_core::memory::SystemSlice;
 use g2g_core::runtime::{eos_then_wait_for_seek, SeekController, SeekFormat, SourceLoop};
 use g2g_core::{
-    BusHandle, BusMessage, Caps, CapsConstraint, CapsSet, ConfigureOutcome, Dim, FrameTiming,
-    G2gError, MemoryDomain, OutputSink, PipelinePacket, Rate, Seek, SeekFlags, SeekType, Segment,
-    Stream, StreamCollection, StreamType, TagScope,
+    BusHandle, BusMessage, Caps, CapsConstraint, CapsSet, ConfigureOutcome, FrameTiming, G2gError,
+    MemoryDomain, OutputSink, PipelinePacket, Seek, SeekFlags, SeekType, Segment, TagScope,
+    VideoCodec,
 };
 
 use crate::demuxseek::{segment_after_seek, segment_from, with_stream_time};
 use crate::filesink::path_io_err;
 use crate::fmp4::{
-    every_sample_ends_by, fragment_framerate_q16, keyframe_index_for, moov_holds_samples,
-    parse_all_tracks, parse_chapters, parse_fragments, parse_header, parse_progressive,
-    prepend_param_sets, starts_with_param_set, stream_start_ns, track_frame_meta, FragmentStarts,
-    Header, Sample, TrackKind,
+    every_sample_ends_by, first_track_duration_ns, keyframe_index_for, parse_all_tracks,
+    parse_chapters, parse_first_track, parse_whole_file, prepend_param_sets, starts_with_param_set,
+    stream_start_ns, track_frame_meta, track_framerate_q16, FragmentStarts, Sample, TrackHeader,
+    TrackKind,
 };
-use crate::mp4box::{boxes_at, find_box, parse_ilst_tags};
+use crate::mp4box::{find_box, parse_ilst_tags};
+use crate::mp4demuxn::{real_caps, stream_collection, with_framerate};
 use crate::streamtags::{announced, send_held, tags_packet};
-use crate::typefind::{framerate_within_placeholder, PLACEHOLDER_FRAMERATE};
+use crate::typefind::framerate_within_placeholder;
 use g2g_core::log::short_type_name;
 
 /// # Example
@@ -61,7 +62,8 @@ use g2g_core::log::short_type_name;
 #[derive(Debug)]
 pub struct Mp4Src {
     path: PathBuf,
-    header: Option<Header>,
+    track: Option<TrackHeader>,
+    duration_ns: Option<u64>,
     configured: bool,
     bus: Option<BusHandle>,
     seek: Option<SeekController>,
@@ -73,7 +75,8 @@ impl Mp4Src {
     pub fn new(path: impl Into<PathBuf>) -> Self {
         Self {
             path: path.into(),
-            header: None,
+            track: None,
+            duration_ns: None,
             configured: false,
             bus: None,
             seek: None,
@@ -104,14 +107,26 @@ impl Mp4Src {
         self
     }
 
-    fn probe(&mut self) -> Result<Caps, G2gError> {
-        if self.header.is_none() {
-            let data = std::fs::read(&self.path)
-                .map_err(|e| path_io_err(short_type_name::<Self>(), "read", &self.path, e))?;
-            self.header = Some(parse_header(&data)?);
-        }
-        let h = self.header.as_ref().expect("just parsed");
-        if h.cenc.is_some() {
+    fn read_file(&self) -> Result<Vec<u8>, G2gError> {
+        std::fs::read(&self.path)
+            .map_err(|e| path_io_err(short_type_name::<Self>(), "read", &self.path, e))
+    }
+
+    fn probe_track(&mut self) -> Result<&TrackHeader, G2gError> {
+        let track = match self.track.take() {
+            Some(track) => track,
+            None => {
+                let data = self.read_file()?;
+                self.duration_ns = first_track_duration_ns(&data);
+                self.playable_track(&data)?
+            }
+        };
+        Ok(self.track.insert(track))
+    }
+
+    fn playable_track(&self, data: &[u8]) -> Result<TrackHeader, G2gError> {
+        let track = parse_first_track(data)?;
+        if track.cenc.is_some() {
             g2g_core::g2g_error!(
                 g2g_core::log::Target::category("mp4src"),
                 "{} is encrypted, and qtdemux decrypts it with a decryption-key",
@@ -119,26 +134,28 @@ impl Mp4Src {
             );
             return Err(G2gError::CapsMismatch);
         }
-        Ok(Caps::CompressedVideo {
-            codec: h.codec,
-            width: Dim::Fixed(h.width),
-            height: Dim::Fixed(h.height),
-            // `run` announces the file's own rate before the first sample
-            framerate: PLACEHOLDER_FRAMERATE,
-            colorimetry: h.colorimetry,
-            pixel_aspect: h.pixel_aspect,
-            alignment: crate::annexb::sample_alignment(h.codec),
-        })
+        // a file URI with any other video codec plays through qtdemux
+        let playable = matches!(
+            track.kind,
+            TrackKind::Video {
+                codec: VideoCodec::H264
+                    | VideoCodec::H265
+                    | VideoCodec::H266
+                    | VideoCodec::Mpeg2
+                    | VideoCodec::Mpeg4Part2
+                    | VideoCodec::Av1
+                    | VideoCodec::Av2,
+                stored_as_annexb: false,
+                ..
+            }
+        );
+        playable.then_some(track).ok_or(G2gError::CapsMismatch)
     }
 
     // the probe a URI handler plugs the decode chain from, with whether the track has a clean aperture
     pub(crate) fn probe_stream(&mut self) -> Result<(Caps, bool), G2gError> {
-        let caps = self.probe()?;
-        let has_clean_aperture = self
-            .header
-            .as_ref()
-            .is_some_and(|header| header.clean_aperture.is_some());
-        Ok((caps, has_clean_aperture))
+        let track = self.probe_track()?;
+        Ok((real_caps(&track.kind), track.clean_aperture.is_some()))
     }
 }
 
@@ -156,15 +173,15 @@ impl SourceLoop for Mp4Src {
     /// Header probe during negotiation (file I/O is synchronous, so a
     /// ready future carries the result).
     fn intercept_caps<'a>(&'a mut self) -> Self::CapsFuture<'a> {
-        core::future::ready(self.probe())
+        core::future::ready(self.probe_stream().map(|(caps, _)| caps))
     }
 
     fn caps_constraint<'a>(
         &'a mut self,
     ) -> impl Future<Output = Result<CapsConstraint<'a>, G2gError>> + 'a {
         core::future::ready(
-            self.probe()
-                .map(|caps| CapsConstraint::Produces(CapsSet::one(caps))),
+            self.probe_stream()
+                .map(|(caps, _)| CapsConstraint::Produces(CapsSet::one(caps))),
         )
     }
 
@@ -181,7 +198,7 @@ impl SourceLoop for Mp4Src {
     /// probe at negotiation. `None` for a file whose box reports `0`. The runner
     /// publishes it on the progress handle and posts `DurationChanged`.
     fn query_duration(&self) -> Option<u64> {
-        self.header.as_ref().and_then(|h| h.duration_ns)
+        self.duration_ns
     }
 
     fn seek_format(&self) -> Option<SeekFormat> {
@@ -197,26 +214,24 @@ impl SourceLoop for Mp4Src {
             if !self.configured {
                 return Err(G2gError::NotConfigured);
             }
-            let data = std::fs::read(&self.path)
-                .map_err(|e| path_io_err(short_type_name::<Self>(), "read", &self.path, e))?;
-            if self.header.is_none() {
-                self.header = Some(parse_header(&data)?);
-            }
+            self.probe_track()?;
+            let data = self.read_file()?;
+            let track = self.track.as_ref().expect("probed above");
+            let TrackKind::Video {
+                codec, param_sets, ..
+            } = &track.kind
+            else {
+                unreachable!("only a video track is playable");
+            };
             // Surface the file's metadata once, before the samples flow.
-            let tracks = parse_all_tracks(&data);
             let global = find_box(&data, b"moov").map(parse_ilst_tags);
-            let own = tracks
-                .iter()
-                .flatten()
-                .find(|track| matches!(track.kind, TrackKind::Video { .. }))
-                .map(|track| track.tags.clone());
             let mut opening_tags: Vec<PipelinePacket> = [
                 announced(
                     global.unwrap_or_default(),
                     TagScope::Global,
                     self.bus.as_ref(),
                 ),
-                tags_packet(own.unwrap_or_default(), TagScope::Stream),
+                tags_packet(track.tags.clone(), TagScope::Stream),
             ]
             .into_iter()
             .flatten()
@@ -226,94 +241,35 @@ impl SourceLoop for Mp4Src {
                 if !chapters.is_empty() {
                     bus.try_post(BusMessage::Chapters(chapters));
                 }
-                // Announce every forwardable track as the StreamCollection
-                // (M386 / M1150). Mp4Src forwards only the primary video
-                // stream, but discovery lists what the file holds, the ids and
-                // caps `Mp4DemuxN` would give the same tracks.
-                let streams: Vec<Stream> = match &tracks {
-                    Ok(tracks) => tracks
-                        .iter()
-                        .filter(|t| t.stands_alone())
-                        .map(|t| {
-                            let stream_type = match &t.kind {
-                                TrackKind::Video { .. } | TrackKind::RawVideo { .. } => {
-                                    StreamType::Video
-                                }
-                                TrackKind::Audio { .. } => StreamType::Audio,
-                                TrackKind::OnvifMetadata => StreamType::Unknown,
-                                TrackKind::Text { .. } | TrackKind::ClosedCaption { .. } => {
-                                    StreamType::Text
-                                }
-                            };
-                            Stream::new(
-                                crate::mp4demuxn::stream_id(t.track_id),
-                                stream_type,
-                                crate::mp4demuxn::real_caps(&t.kind),
-                            )
-                        })
-                        .collect(),
-                    // The forwarded video track parsed, so list at least it.
-                    Err(_) => match &self.header {
-                        Some(h) => Vec::from([Stream::new(
-                            "mp4-track-0",
-                            StreamType::Video,
-                            Caps::CompressedVideo {
-                                codec: h.codec,
-                                width: Dim::Fixed(h.width),
-                                height: Dim::Fixed(h.height),
-                                framerate: Rate::Any,
-                                colorimetry: h.colorimetry,
-                                pixel_aspect: h.pixel_aspect,
-                                alignment: crate::annexb::sample_alignment(h.codec),
-                            },
-                        )]),
-                        None => Vec::new(),
-                    },
-                };
-                if !streams.is_empty() {
-                    bus.try_post(BusMessage::StreamCollection(StreamCollection::new(
-                        "mp4-0", streams,
-                    )));
+                // lists every track of the file, the one played alone when another is malformed
+                let tracks = parse_all_tracks(&data).unwrap_or_else(|_| Vec::from([track.clone()]));
+                if let Some(collection) = stream_collection(&tracks) {
+                    bus.try_post(BusMessage::StreamCollection(collection));
                 }
             }
-            let header = self.header.as_ref().expect("parsed above");
-            // A `moof` marks a fragmented / CMAF file (the live-recording shape);
-            // its absence is the classic progressive `ftyp/moov/mdat` layout most
-            // tools write, parsed from the `moov` sample tables instead.
-            // No decryptor here: an encrypted (cbcs) file fails loud rather than
-            // emitting garbage. Decryption lives in `fmp4demux` (the HLS path).
-            let first_moof =
-                boxes_at(&data).find_map(|(kind, _, at)| (kind == b"moof").then_some(at));
-            let mut samples = if first_moof.is_none()
-                || find_box(&data, b"moov").is_some_and(moov_holds_samples)
-            {
-                parse_progressive(&data, header.timescale, header.codec)?
-            } else {
-                Vec::new()
-            };
-            if let Some(first_moof) = first_moof {
-                samples.extend(parse_fragments(
-                    &data[first_moof..],
-                    header.fragment_track(),
-                    first_moof as u64,
-                    &mut FragmentStarts::default(),
-                    None,
-                )?);
+            let samples: Vec<Sample> = parse_whole_file(
+                &data,
+                core::slice::from_ref(track),
+                0,
+                &mut FragmentStarts::default(),
+                None,
+            )?
+            .into_iter()
+            .map(|(_, sample)| sample)
+            .collect();
+            if samples.is_empty() && find_box(&data, b"moof").is_some() {
+                g2g_core::g2g_error!(
+                    g2g_core::log::Target::category("mp4src"),
+                    "{} has fragments, but none has samples of track {}, the first in its moov",
+                    self.path.display(),
+                    track.track_id
+                );
+                return Err(G2gError::CapsMismatch);
             }
-            let framerate_q16 = header.framerate_q16.or_else(|| {
-                find_box(&data, b"moof").and_then(|moof| fragment_framerate_q16(moof, header))
-            });
-            let mut caps_announcement = Some(Caps::CompressedVideo {
-                codec: header.codec,
-                width: Dim::Fixed(header.width),
-                height: Dim::Fixed(header.height),
-                framerate: framerate_within_placeholder(framerate_q16),
-                colorimetry: header.colorimetry,
-                pixel_aspect: header.pixel_aspect,
-                alignment: crate::annexb::sample_alignment(header.codec),
-            });
+            let framerate = framerate_within_placeholder(track_framerate_q16(&data, track));
+            let mut caps_announcement = Some(with_framerate(real_caps(&track.kind), framerate));
 
-            let meta = track_frame_meta(header.clean_aperture, None);
+            let meta = track_frame_meta(track.clean_aperture, None);
             let mut sequence = 0u64;
             // The next emitted frame is a (re)start: prepend the out-of-band
             // parameter sets if it lacks them, so a decoder can resume. Set again
@@ -426,10 +382,10 @@ impl SourceLoop for Mp4Src {
 
                 let s = &samples[i];
                 let mut annexb = s.annexb.clone();
-                if need_param_sets && !starts_with_param_set(&annexb, header.codec) {
+                if need_param_sets && !starts_with_param_set(&annexb, *codec) {
                     // out-of-band parameter sets: prepend so a decoder can
                     // start (our own writer keeps them in-band).
-                    annexb = prepend_param_sets(&annexb, &header.param_sets, header.codec);
+                    annexb = prepend_param_sets(&annexb, param_sets, *codec);
                 }
                 need_param_sets = false;
                 position = s.pts_ns;

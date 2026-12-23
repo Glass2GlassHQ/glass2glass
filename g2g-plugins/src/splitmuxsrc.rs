@@ -108,7 +108,7 @@ impl SplitMuxSrc {
 
 enum PartReader {
     // an ISO-BMFF part demuxes itself
-    SelfDemuxing(Mp4Src),
+    SelfDemuxing(Box<Mp4Src>),
     Demuxed {
         path: PathBuf,
         container: Caps,
@@ -134,7 +134,7 @@ impl Part {
             let mut source = Mp4Src::new(path);
             let caps = SourceLoop::intercept_caps(&mut source).into_inner()?;
             return Ok(Self {
-                reader: PartReader::SelfDemuxing(source),
+                reader: PartReader::SelfDemuxing(Box::new(source)),
                 caps,
             });
         }
@@ -166,8 +166,8 @@ impl Part {
     async fn play(self, out: &mut PartSink<'_>) -> Result<(), G2gError> {
         match self.reader {
             PartReader::SelfDemuxing(mut source) => {
-                SourceLoop::configure_pipeline(&mut source, &self.caps)?;
-                SourceLoop::run(&mut source, out).await?;
+                SourceLoop::configure_pipeline(&mut *source, &self.caps)?;
+                SourceLoop::run(&mut *source, out).await?;
             }
             PartReader::Demuxed {
                 path,
