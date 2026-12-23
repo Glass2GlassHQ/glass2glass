@@ -1057,9 +1057,10 @@ impl AviWriteStream {
     pub(crate) fn is_writable(&self) -> bool {
         match self {
             Self::Video { codec, .. } => video_fourcc(*codec).is_some(),
-            // the writer has no ADPCM block size to put in `nBlockAlign`
+            // the writer has no block size to put in `nBlockAlign`, which ffmpeg times ADPCM and DTS by
             Self::Audio { format, .. } => {
-                *format != AudioFormat::ImaAdpcm && wave_format_tag(*format).is_some()
+                !matches!(format, AudioFormat::ImaAdpcm | AudioFormat::Dts)
+                    && wave_format_tag(*format).is_some()
             }
         }
     }

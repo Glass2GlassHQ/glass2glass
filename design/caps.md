@@ -1054,9 +1054,9 @@ track's size, so an FFV1 track in AVI and in Matroska carries the same caps.
 The container header the decoder needs leads the stream in band as a frame of its own, the convention FLAC's `fLaC` and raw AAC's
 AudioSpecificConfig already use: the whole `strf` BITMAPINFOHEADER or
 WAVEFORMATEX, the WAV `fmt ` chunk, the whole sample entry, or the Matroska
-`CodecPrivate`. `wavparse` emits MP3 (0x55) and AC-3 (0x2000) as coded caps for
-`mpegaudioparse` and `ac3parse`, and decodebin pins its `stream=mp3|ac3` from the
-probed `fmt ` chunk, since both parsers pass any caps. AAC (0xFF) stays refused: WAV
+`CodecPrivate`. `wavparse` emits MP3 (0x55), AC-3 (0x2000) and DTS (0x2001) as coded caps for
+`mpegaudioparse`, `ac3parse` and `dcaparse`, and decodebin pins its `stream=mp3|ac3|dts` from the
+probed `fmt ` chunk, since these parsers pass any caps. AAC (0xFF) stays refused: WAV
 gives its raw access units no boundaries. MS ADPCM past stereo is read as one
 declared block per channel, as ffmpeg's wav demuxer reads it, and the `fmt ` header
 a tagged decoder opens from carries the block align the data is cut at. `wavparse`

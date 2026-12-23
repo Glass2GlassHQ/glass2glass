@@ -472,8 +472,8 @@ unless it says otherwise.
 - **Internet radio:** `httpsrc` on a SHOUTcast 1 server, whose response opens on
   `ICY 200 OK` where `reqwest` takes only `HTTP/1.x`, and the caps of an `httpsrc`
   from the response's `Content-Type`.
-- **DTS:** in `mpegpsdemux`, and as `audio/x-dts` from an
-  MP4 `dtsc` track or a WAV file with format tag 0x2001.
+- **DTS:** in a WAV file whose format tag is PCM, which gst's `wavparse` finds by the
+  DTS sync words in the samples.
 - **WavPack:** DSD audio in `wavpackparse`, and `.wvc` correction files.
 - **ReplayGain:** `rgvolume` with an APEv2 tag at the end of an MP3, which
   `apedemux` reads after the audio, and the `R128_TRACK_GAIN` and `R128_ALBUM_GAIN`

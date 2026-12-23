@@ -1894,6 +1894,16 @@ fn visual_sample_entry(entries: &[u8]) -> bool {
     boxes(entries).any(|(_, payload)| payload.len() >= 78)
 }
 
+fn dts_track(channels: u8, sample_rate: u32) -> TrackKind {
+    TrackKind::Audio {
+        format: AudioFormat::Dts,
+        channels,
+        sample_rate,
+        config: Vec::new(),
+        stored_pcm: None,
+    }
+}
+
 /// Read an audio sample entry into a [`TrackKind::Audio`] plus the `cenc`
 /// defaults for an encrypted track, whose `enca` entry is read as the format
 /// its `frma` names. The sample rate is the media
@@ -1970,6 +1980,16 @@ fn parse_audio_entry(
                 config: Vec::new(),
                 stored_pcm: None,
             },
+            None,
+        )));
+    }
+    const DTS_ENTRY_TYPES: [&[u8; 4]; 5] = [b"dtsc", b"dtsh", b"dtsl", b"dtse", b"DTS "];
+    if let Some(entry) = DTS_ENTRY_TYPES
+        .iter()
+        .find_map(|entry_type| find_box(entries, entry_type))
+    {
+        return Ok(Some((
+            dts_track(sound_entry_channels(entry)?, timescale),
             None,
         )));
     }
@@ -2063,7 +2083,12 @@ fn parse_audio_entry(
             None,
         )));
     };
-    if MPEG_AUDIO_OBJECT_TYPES.contains(&parse_esds_decoder_config(esds)?.0) {
+    let object_type = parse_esds_decoder_config(esds)?.0;
+    if object_type == DTS_OBJECT_TYPE {
+        let channels = declared_channels.ok_or(G2gError::CapsMismatch)?;
+        return Ok(Some((dts_track(channels, timescale), None)));
+    }
+    if MPEG_AUDIO_OBJECT_TYPES.contains(&object_type) {
         let channels = declared_channels.ok_or(G2gError::CapsMismatch)?;
         return Ok(Some((
             TrackKind::Audio {
@@ -2309,6 +2334,8 @@ pub(crate) fn vorbis_headers(laced: &[u8]) -> Option<Vec<&[u8]>> {
     well_formed.then_some(packets)
 }
 
+// esds objectTypeIndication of DTS in an `mp4a` entry
+const DTS_OBJECT_TYPE: u8 = 0xA9;
 // esds objectTypeIndication of MPEG-2 and MPEG-1 audio (MP3) in an `mp4a` entry
 const MPEG_AUDIO_OBJECT_TYPES: [u8; 2] = [0x69, MPEG1_AUDIO_OBJECT_TYPE];
 pub(crate) const MPEG1_AUDIO_OBJECT_TYPE: u8 = 0x6B;

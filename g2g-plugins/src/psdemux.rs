@@ -25,7 +25,7 @@
 //! demuxer parses to refine the video pad's caps via `CapsChanged` before the
 //! first access unit, so the chain needs no `mpegvideoparse` ahead of the
 //! decoder (the demuxer already cuts the video at picture boundaries). Scope:
-//! MPEG-1/2 and H.264 video, MPEG audio, ADTS AAC, AC-3, DVD LPCM and DVD
+//! MPEG-1/2 and H.264 video, MPEG audio, ADTS AAC, AC-3, DTS, DVD LPCM and DVD
 //! subpictures. CPU, `no_std` baseline.
 
 use core::future::Future;
@@ -47,7 +47,9 @@ use g2g_core::{
 };
 
 use crate::access_unit::AccessUnitFramer;
+use crate::audioframe::SyncFrameHeader;
 use crate::avidemux::{audio_caps, pcm_alternatives};
+use crate::dcaparse::DcaHeader;
 use crate::demuxseek::{DemuxSeek, SharedSegment, TailRead};
 use crate::h264parse::H264Codec;
 use crate::mpeg2video::Mpeg2TimestampSynth;
@@ -100,12 +102,13 @@ pub struct PsElementaryStream {
 
 impl PsElementaryStream {
     /// Which selection forwards this stream, or `None` for one g2g does not
-    /// carry (DTS substreams, a private stream with no known substream).
+    /// carry (a private stream with no known substream).
     pub fn kind(&self) -> Option<PsStream> {
         match (self.stream_id, self.substream_id) {
             (0xE0..=0xEF, _) => Some(PsStream::Mpeg2),
             (0xC0..=0xDF, _) => Some(PsStream::Mp2),
             (PS_PRIVATE_1, Some(0x80..=0x87)) => Some(PsStream::Ac3),
+            (PS_PRIVATE_1, Some(sub)) if DTS_SUBSTREAMS.contains(&sub) => Some(PsStream::Dts),
             (PS_PRIVATE_1, Some(sub)) if LPCM_SUBSTREAMS.contains(&sub) => Some(PsStream::Lpcm),
             (PS_PRIVATE_1, Some(0x20..=0x3F)) => Some(PsStream::SubPicture),
             _ => None,
@@ -456,6 +459,7 @@ const MAX_AUDIO_CARRY: usize = 64 * 1024;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AudioKind {
     Ac3,
+    Dts,
     Mpa,
     Adts,
 }
@@ -466,6 +470,7 @@ impl AudioKind {
     fn frame_len(self, buf: &[u8]) -> Option<usize> {
         match self {
             Self::Ac3 => crate::audioframe::ac3_frame_len(buf),
+            Self::Dts => DcaHeader::parse(buf).map(|header| header.coded_bytes()),
             Self::Mpa => crate::audioframe::mpa_frame_len(buf),
             Self::Adts => crate::aacparse::adts_frame_len(buf),
         }
@@ -476,6 +481,7 @@ impl AudioKind {
     fn header_len(self) -> usize {
         match self {
             Self::Ac3 => crate::audioframe::AC3_HEADER_LEN,
+            Self::Dts => DcaHeader::HEADER_LEN,
             Self::Mpa => crate::audioframe::MPA_HEADER_LEN,
             Self::Adts => crate::aacparse::ADTS_HEADER_LEN,
         }
@@ -1176,11 +1182,16 @@ impl PsDemuxer {
             return;
         };
         match sub {
-            // AC-3: a frame-header count byte and a 2-byte pointer to the first
-            // access unit follow the substream id, then the AC-3 frames. The
+            // AC-3 and DTS: a frame-header count byte and a 2-byte pointer to the first
+            // access unit follow the substream id, then the frames. The
             // pointer is 1-based from the byte after it (verified against a
             // retail NTSC VOB), and 0 says no frame starts in this packet.
-            0x80..=0x87 => {
+            0x80..=0x8F => {
+                let kind = if DTS_SUBSTREAMS.contains(&sub) {
+                    AudioKind::Dts
+                } else {
+                    AudioKind::Ac3
+                };
                 let Some(head) = rest.get(..3) else {
                     return;
                 };
@@ -1191,25 +1202,13 @@ impl PsDemuxer {
                     return;
                 };
                 self.record(stream_id, Some(sub));
-                self.push_audio(
-                    stream_id,
-                    Some(sub),
-                    AudioKind::Ac3,
-                    pts,
-                    dts,
-                    data,
-                    first_au,
-                );
+                self.push_audio(stream_id, Some(sub), kind, pts, dts, data, first_au);
             }
             0x20..=0x3F => {
                 self.record(stream_id, Some(sub));
                 self.push_spu(sub, pts, rest);
             }
             sub if LPCM_SUBSTREAMS.contains(&sub) => self.push_lpcm(sub, pts, rest),
-            // DTS substreams are recorded so a probe can name them.
-            sub if DTS_SUBSTREAMS.contains(&sub) => {
-                self.record(stream_id, Some(sub));
-            }
             // anything else is not a substream this parser knows
             _ => {}
         }
@@ -1556,6 +1555,8 @@ pub enum PsStream {
     H264,
     /// The first audio stream the program stream map declares as ADTS AAC.
     Aac,
+    // the first DTS stream, a DVD private_stream_1 substream 0x88..=0x8F
+    Dts,
 }
 
 #[derive(Debug, Default)]
@@ -1688,6 +1689,7 @@ impl PsDemux {
             PsStream::Mp2 => elementary_audio_caps(AudioFormat::Mp2),
             PsStream::Aac => elementary_audio_caps(AudioFormat::Aac),
             PsStream::Ac3 => elementary_audio_caps(AudioFormat::Ac3),
+            PsStream::Dts => elementary_audio_caps(AudioFormat::Dts),
             PsStream::Lpcm => audio_caps(AudioFormat::PcmS16Le, 2, 48_000),
             PsStream::SubPicture => Caps::SubPicture {
                 format: SubPictureFormat::VobSub,
@@ -1742,7 +1744,9 @@ impl PsDemux {
         let kind = demux.stream_kind(es)?;
         let stream_type = match kind {
             PsStream::Mpeg2 | PsStream::H264 => StreamType::Video,
-            PsStream::Mp2 | PsStream::Aac | PsStream::Ac3 | PsStream::Lpcm => StreamType::Audio,
+            PsStream::Mp2 | PsStream::Aac | PsStream::Ac3 | PsStream::Dts | PsStream::Lpcm => {
+                StreamType::Audio
+            }
             PsStream::SubPicture => StreamType::Text,
         };
         Some(Stream::new(
@@ -1877,9 +1881,12 @@ fn unit_is_keyframe(stream: PsStream, data: &[u8]) -> bool {
     match stream {
         PsStream::Mpeg2 => crate::annexb::au_is_keyframe(VideoCodec::Mpeg2, data),
         PsStream::H264 => crate::annexb::au_is_keyframe(VideoCodec::H264, data),
-        PsStream::Mp2 | PsStream::Aac | PsStream::Ac3 | PsStream::Lpcm | PsStream::SubPicture => {
-            true
-        }
+        PsStream::Mp2
+        | PsStream::Aac
+        | PsStream::Ac3
+        | PsStream::Dts
+        | PsStream::Lpcm
+        | PsStream::SubPicture => true,
     }
 }
 
@@ -2075,12 +2082,12 @@ static PSDEMUX_PROPS: &[PropertySpec] = &[
     PropertySpec::new(
         "stream",
         PropKind::Str,
-        "elementary stream to emit: mpeg2 | h264 | mp2 (or mp3) | aac | ac3 | lpcm | subpicture",
+        "elementary stream to emit: mpeg2 | h264 | mp2 (or mp3) | aac | ac3 | dts | lpcm | subpicture",
     ),
     PropertySpec::new(
         "stream-id",
         PropKind::Uint,
-        "PES stream_id (the substream id for ac3, lpcm and subpicture) of the stream to emit among those carrying `stream` (0 = the first of them)",
+        "PES stream_id (the substream id for ac3, dts, lpcm and subpicture) of the stream to emit among those carrying `stream` (0 = the first of them)",
     ),
 ];
 
@@ -2093,6 +2100,7 @@ fn ps_stream_from_str(s: &str) -> Option<PsStream> {
         "h264" => Some(PsStream::H264),
         "aac" => Some(PsStream::Aac),
         "ac3" => Some(PsStream::Ac3),
+        "dts" => Some(PsStream::Dts),
         "lpcm" => Some(PsStream::Lpcm),
         "subpicture" => Some(PsStream::SubPicture),
         _ => None,
@@ -2107,6 +2115,7 @@ pub(crate) fn ps_stream_to_str(stream: PsStream) -> &'static str {
         PsStream::Mp2 => "mp2",
         PsStream::Aac => "aac",
         PsStream::Ac3 => "ac3",
+        PsStream::Dts => "dts",
         PsStream::Lpcm => "lpcm",
         PsStream::SubPicture => "subpicture",
     }
@@ -2127,6 +2136,7 @@ impl PadTemplates for PsDemux {
             Self::output_caps(PsStream::Mp2),
             Self::output_caps(PsStream::Aac),
             Self::output_caps(PsStream::Ac3),
+            Self::output_caps(PsStream::Dts),
             Self::output_caps(PsStream::SubPicture),
         ]);
         source.extend(lpcm_alternatives());
@@ -2209,7 +2219,6 @@ fn unsupported_codec(demux: &PsDemuxer, es: &PsElementaryStream) -> Option<&'sta
         {
             Some("pcm_dvd")
         }
-        (PS_PRIVATE_1, Some(substream)) if DTS_SUBSTREAMS.contains(&substream) => Some("dts"),
         (stream_id, None) if demux.kind_of_id(stream_id).is_none() => {
             match demux.stream_type(stream_id)? {
                 STREAM_TYPE_H265 => Some("hevc"),

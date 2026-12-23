@@ -84,23 +84,27 @@ struct WaveFormat {
 }
 
 /// The coded payloads this reads beside PCM.
-const CODED_FORMATS: [AudioFormat; 5] = [
+const CODED_FORMATS: [AudioFormat; 6] = [
     AudioFormat::Alaw,
     AudioFormat::Mulaw,
     AudioFormat::ImaAdpcm,
     AudioFormat::Mp3,
     AudioFormat::Ac3,
+    AudioFormat::Dts,
 ];
 
 /// The coded payloads a WAV file can carry, at the unknown-layout sentinels a
 /// decoder negotiates against before the `fmt ` chunk is read.
-fn coded_alternatives() -> [Caps; 5] {
+fn coded_alternatives() -> [Caps; 6] {
     CODED_FORMATS.map(coded_caps)
 }
 
 // `stream=` names for the payloads the solve cannot tell apart, since their parsers pass any caps
-const CODED_STREAM_NAMES: &[(&str, AudioFormat)] =
-    &[("mp3", AudioFormat::Mp3), ("ac3", AudioFormat::Ac3)];
+const CODED_STREAM_NAMES: &[(&str, AudioFormat)] = &[
+    ("mp3", AudioFormat::Mp3),
+    ("ac3", AudioFormat::Ac3),
+    ("dts", AudioFormat::Dts),
+];
 
 pub(crate) fn audio_stream_str(format: AudioFormat) -> Option<String> {
     audio_stream_name(CODED_STREAM_NAMES, format)
@@ -645,7 +649,7 @@ fn data_timing(start: u64, end: u64, byte_rate: u32) -> FrameTiming {
 static WAVPARSE_PROPS: &[PropertySpec] = &[PropertySpec::new(
     "stream",
     PropKind::Str,
-    "the format the output negotiates as: auto (PCM or the coded payloads the parser reads) | mp3 | ac3 | audio-riff-0x<tag> (a codec known only by its tag, with ffmpeg-long-tail)",
+    "the format the output negotiates as: auto (PCM or the coded payloads the parser reads) | mp3 | ac3 | dts | audio-riff-0x<tag> (a codec known only by its tag, with ffmpeg-long-tail)",
 )
 .with_default("auto")];
 

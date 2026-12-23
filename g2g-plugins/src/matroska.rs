@@ -2184,6 +2184,7 @@ fn acm_codec(codec_id: &[u8], codec_private: &[u8]) -> Option<MkvCodec> {
         AudioFormat::Aac => None,
         AudioFormat::Mp3 => Some(MkvCodec::Mp3),
         AudioFormat::Ac3 => Some(MkvCodec::Ac3),
+        AudioFormat::Dts => Some(MkvCodec::Dts),
         _ if g2g_core::pcm_formats().contains(&format) => Some(MkvCodec::Pcm {
             format,
             big_endian: false,

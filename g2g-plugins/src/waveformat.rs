@@ -18,7 +18,6 @@ pub(crate) const WAVE_FORMAT_IMA_ADPCM: u16 = 0x0011;
 pub(crate) const WAVE_FORMAT_MP3: u16 = 0x0055;
 const WAVE_FORMAT_AAC: u16 = 0x00FF;
 const WAVE_FORMAT_AC3: u16 = 0x2000;
-#[cfg(feature = "ffmpeg-long-tail")]
 pub(crate) const WAVE_FORMAT_DTS: u16 = 0x2001;
 pub(crate) const WAVE_FORMAT_XAN_DPCM: u16 = 0x594a;
 #[cfg(feature = "ffmpeg-long-tail")]
@@ -32,7 +31,7 @@ pub(crate) const IMA_ADPCM_BITS: u16 = 4;
 
 /// Each format a `WAVEFORMATEX` can name: its `wFormatTag` and
 /// `wBitsPerSample`.
-const WAVE_FORMATS: [(AudioFormat, u16, u16); 11] = [
+const WAVE_FORMATS: [(AudioFormat, u16, u16); 12] = [
     (AudioFormat::PcmU8, WAVE_FORMAT_PCM, 8),
     (AudioFormat::PcmS16Le, WAVE_FORMAT_PCM, 16),
     (AudioFormat::PcmS24Le, WAVE_FORMAT_PCM, 24),
@@ -43,6 +42,7 @@ const WAVE_FORMATS: [(AudioFormat, u16, u16); 11] = [
     (AudioFormat::ImaAdpcm, WAVE_FORMAT_IMA_ADPCM, IMA_ADPCM_BITS),
     (AudioFormat::Mp3, WAVE_FORMAT_MP3, COMPRESSED_BITS),
     (AudioFormat::Ac3, WAVE_FORMAT_AC3, COMPRESSED_BITS),
+    (AudioFormat::Dts, WAVE_FORMAT_DTS, COMPRESSED_BITS),
     (AudioFormat::Aac, WAVE_FORMAT_AAC, COMPRESSED_BITS),
 ];
 
