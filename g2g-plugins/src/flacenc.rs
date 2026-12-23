@@ -698,10 +698,6 @@ impl AsyncElement for FlacEnc {
                     self.encode_pending(false, out).await?;
                 }
                 PipelinePacket::Eos => self.finish_stream(out).await?,
-                gap @ PipelinePacket::Gap { .. } => {
-                    self.finish_stream(out).await?;
-                    out.push(gap).await?;
-                }
                 PipelinePacket::CapsChanged(_) => {}
                 other => {
                     out.push(other).await?;

@@ -263,6 +263,7 @@ const KNOWN: &[Known<Scenario>] = &[
         Every,
         Deliberate(KeepsHistory),
     ),
+    known("flacenc", Scenario::Gap, Every, Deliberate(WritesOneFile)),
     known(
         "flacparse",
         Scenario::LoweredSegment,
