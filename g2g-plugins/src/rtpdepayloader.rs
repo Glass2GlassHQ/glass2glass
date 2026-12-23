@@ -17,6 +17,7 @@ use g2g_core::{
     FrameTiming, G2gError, OutputSink, PadTemplate, PipelinePacket, RtpPayloadFormat,
 };
 
+use crate::rtpdecodetime::RtpDecodeTimes;
 use crate::rtpdepay::{AccessUnit, RtpDepayloader, RtpEncoding};
 
 fn rtp_caps(format: RtpPayloadFormat) -> Caps {
@@ -107,6 +108,7 @@ pub struct RtpDepayloaderElement {
     encoding: Option<RtpEncoding>,
     depayloader: Option<RtpDepayloader>,
     stream: Option<RtpStream>,
+    decode_times: RtpDecodeTimes,
     announced: Option<Caps>,
     units_pushed: u64,
 }
@@ -118,6 +120,7 @@ impl RtpDepayloaderElement {
             encoding: None,
             depayloader: None,
             stream: None,
+            decode_times: RtpDecodeTimes::default(),
             announced: None,
             units_pushed: 0,
         }
@@ -140,12 +143,13 @@ impl RtpDepayloaderElement {
             .stream
             .as_mut()?
             .pts_ns(unit.rtp_timestamp, encoding.clock_rate_hz());
+        let dts_ns = self.decode_times.decode_time_ns(&unit.data, pts_ns);
         let keyframe = encoding.is_keyframe(&unit.data);
         let frame = Frame::from_system_bytes(
             unit.data,
             FrameTiming {
                 pts_ns,
-                dts_ns: pts_ns,
+                dts_ns,
                 arrival_ns,
                 keyframe,
                 ..FrameTiming::default()
@@ -248,6 +252,7 @@ impl AsyncElement for RtpDepayloaderElement {
         // a mid-stream caps change keeps the access unit being reassembled
         if self.encoding.as_ref() != Some(&encoding) {
             self.depayloader = Some(RtpDepayloader::new(&encoding));
+            self.decode_times = RtpDecodeTimes::of(encoding.video_codec());
             self.encoding = Some(encoding);
         }
         Ok(ConfigureOutcome::Accepted)
@@ -265,6 +270,8 @@ impl AsyncElement for RtpDepayloaderElement {
                 PipelinePacket::CapsChanged(_) => {}
                 PipelinePacket::Flush => {
                     self.stream = None;
+                    let codec = self.encoding.as_ref().and_then(RtpEncoding::video_codec);
+                    self.decode_times = RtpDecodeTimes::of(codec);
                     out.push(PipelinePacket::Flush).await?;
                 }
                 PipelinePacket::Eos => {

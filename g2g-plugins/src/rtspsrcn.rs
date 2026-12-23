@@ -74,6 +74,7 @@ use crate::reconnect::{
     SOURCE_RECONNECT_PROP,
 };
 use crate::rtcp::SenderClock;
+use crate::rtpdecodetime::RtpDecodeTimes;
 use crate::rtspclient::{transports_from_flags, transports_to_flags, LowerTransport};
 use crate::sdp::ONVIF_METADATA_ENCODING;
 use crate::typefind::{elementary_video_caps, PLACEHOLDER_FRAMERATE};
@@ -1200,6 +1201,7 @@ async fn run_session(
     let mut seen_keyframe = false;
     let mut skipped_before_keyframe = 0u64;
     let mut origin_ns: Option<i128> = None;
+    let mut video_decode_times = RtpDecodeTimes::of(Some(codec));
     let limit = src.frame_limit;
 
     let stall_timeout =
@@ -1372,12 +1374,16 @@ async fn run_session(
             demuxed.streams()[stream_idx].clock_rate_hz(),
             &mut origin_ns,
         ));
+        let dts_ns = match port {
+            VIDEO_PORT => video_decode_times.decode_time_ns(&bytes, pts_ns),
+            _ => pts_ns,
+        };
 
         let mut frame = Frame {
             domain: MemoryDomain::System(SystemSlice::from_boxed(bytes)),
             timing: FrameTiming {
                 pts_ns,
-                dts_ns: pts_ns,
+                dts_ns,
                 duration_ns,
                 capture_ns: pts_ns,
                 arrival_ns: g2g_core::metrics::monotonic_ns(),

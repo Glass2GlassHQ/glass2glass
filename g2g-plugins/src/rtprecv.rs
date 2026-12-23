@@ -35,6 +35,7 @@ use crate::flexfec::FlexFecDecoder;
 use crate::nalparse::NalCodec;
 use crate::rist::NackScheduler;
 use crate::rtcp::{self, ReceptionStats, RtcpPacket, SenderClock};
+use crate::rtpdecodetime::RtpDecodeTimes;
 use crate::rtpdepay::{AccessUnit, RtpDepayloader, RtpEncoding};
 use crate::rtpjitter::{JitterConfig, RtpJitterBuffer, RtpPtsRebase, SequenceContinuity};
 use crate::rtpred::{MediaPacket, RedRecovery};
@@ -450,6 +451,7 @@ pub(crate) struct AccessUnitEmitter<'a> {
     // a replacing sender's timeline continues past the last frame instead of restarting at zero
     pts_offset_ns: u64,
     last_pts_ns: u64,
+    decode_times: RtpDecodeTimes,
     seq: u64,
     seq_base: u64,
     // u64::MAX never reaches the limit, which is how "run forever" is spelled
@@ -482,6 +484,7 @@ impl<'a> AccessUnitEmitter<'a> {
             pts_rebase: RtpPtsRebase::new(),
             pts_offset_ns: 0,
             last_pts_ns: 0,
+            decode_times: RtpDecodeTimes::of(cfg.encoding.video_codec()),
             seq: seq_base,
             seq_base,
             frame_limit,
@@ -591,11 +594,12 @@ impl<'a> AccessUnitEmitter<'a> {
         } else {
             [announced, au.data].concat()
         };
+        let dts_ns = self.decode_times.decode_time_ns(&data, pts);
         let frame = Frame::from_system_bytes(
             data,
             FrameTiming {
                 pts_ns: pts,
-                dts_ns: pts,
+                dts_ns,
                 duration_ns: 0,
                 capture_ns: pts,
                 arrival_ns,

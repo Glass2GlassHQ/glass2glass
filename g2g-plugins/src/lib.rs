@@ -1073,6 +1073,8 @@ pub mod psmux;
 // Presentation times for video access units a container or byte source left unstamped.
 mod compositiondelay;
 mod presentationorder;
+#[cfg(any(feature = "udp-ingress", feature = "rtsp-server", feature = "rtsp"))]
+mod rtpdecodetime;
 mod video_pts_synth;
 // Frame headers of the self-syncing audio bitstreams (AC-3, MPEG audio), shared
 // by the audio decoder's frame splitting, psdemux's frame realignment and

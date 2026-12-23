@@ -30,6 +30,29 @@ pub(crate) struct PresentationOrder<T> {
     last_shown_ns: Option<u64>,
     // H.264 pictures after an I picture in decode order, but shown before it, can refer to each other
     opens_mid_sequence: bool,
+    // `None` to wait as long as the stream's reorder depth allows
+    prompt: Option<PromptOrder>,
+}
+
+// shows a picture as soon as nothing sent so far can come before it
+#[derive(Debug, Default)]
+struct PromptOrder {
+    // how far the last picture pushed is after every one before it, `None` when it is not
+    latest_step_ns: Option<u64>,
+    measured_period_ns: Option<u64>,
+}
+
+impl PromptOrder {
+    // whether the picture before this one closed everything shown before it
+    fn note_picture(&mut self, step_ns: Option<u64>) -> bool {
+        let previous_step_ns = core::mem::replace(&mut self.latest_step_ns, step_ns);
+        let Some(period_ns) = previous_step_ns.filter(|_| step_ns.is_some()) else {
+            return false;
+        };
+        let measured_ns = self.measured_period_ns.get_or_insert(period_ns);
+        *measured_ns = period_ns.min(*measured_ns);
+        true
+    }
 }
 
 impl<T> PresentationOrder<T> {
@@ -46,7 +69,21 @@ impl<T> PresentationOrder<T> {
             latest_pts_ns: 0,
             last_shown_ns: None,
             opens_mid_sequence: false,
+            prompt: None,
         }
+    }
+
+    #[cfg(any(feature = "udp-ingress", feature = "rtsp-server", feature = "rtsp"))]
+    pub(crate) fn prompt(codec: VideoCodec) -> Self {
+        Self {
+            prompt: Some(PromptOrder::default()),
+            ..Self::new(codec)
+        }
+    }
+
+    #[cfg(any(feature = "udp-ingress", feature = "rtsp-server", feature = "rtsp"))]
+    pub(crate) fn last_shown_ns(&self) -> Option<u64> {
+        self.last_shown_ns
     }
 
     // `item` belongs to the picture of `access_unit`, and the items now due come back in display order
@@ -61,9 +98,19 @@ impl<T> PresentationOrder<T> {
         }
         let pts_ns = timing.pts().unwrap_or(self.latest_pts_ns);
         self.latest_pts_ns = pts_ns;
+        let newest_ns = self.waiting.last().map(|(pts, _)| *pts);
+        let step_ns = newest_ns
+            .or(self.last_shown_ns)
+            .and_then(|newest| pts_ns.checked_sub(newest))
+            .filter(|&step| step > 0);
+        // the pictures shown before a reference picture are sent before the next reference picture
+        let closes_waiting = self
+            .prompt
+            .as_mut()
+            .is_some_and(|prompt| prompt.note_picture(step_ns));
         let position = self.waiting.partition_point(|(pts, _)| *pts <= pts_ns);
         self.waiting.insert(position, (pts_ns, item));
-        while self.first_is_due() {
+        while self.first_is_due() || closes_waiting && self.waiting.len() > 1 {
             let (pts_ns, item) = self.waiting.remove(0);
             self.last_shown_ns = Some(pts_ns);
             shown.push(item);
@@ -107,8 +154,8 @@ impl<T> PresentationOrder<T> {
             let units_per_frame = if codes_fields { FIELDS_PER_FRAME } else { 1 };
             self.most_waiting = usize::from(depth.most_frames()) * units_per_frame as usize;
             self.frame_period_ns = match depth {
-                ReorderDepth::Declared(_) => None,
-                ReorderDepth::AtMost(_) => sps.framerate.and_then(period_ns),
+                ReorderDepth::Declared(_) if self.prompt.is_none() => None,
+                _ => sps.framerate.and_then(period_ns),
             };
         }
         nal_units_start_coded_video_sequence(self.codec, nals.into_iter())
@@ -121,7 +168,8 @@ impl<T> PresentationOrder<T> {
         if self.waiting.len() > self.most_waiting {
             return true;
         }
-        let Some(period_ns) = self.frame_period_ns else {
+        let measured_ns = self.prompt.as_ref().and_then(|p| p.measured_period_ns);
+        let Some(period_ns) = measured_ns.or(self.frame_period_ns) else {
             return false;
         };
         match self.last_shown_ns {

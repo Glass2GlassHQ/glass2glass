@@ -867,7 +867,11 @@ packet's PTS plus the RTP clock's advance since it, so `pcapparse` output stays 
 its segment. A new SSRC, or a sequence number 100 or more behind, starts that over.
 Repeated and late packets are dropped, as gst's `max-reorder` does, and the end of the
 stream closes an H.264 or H.265 access unit whose marker bit was left off
-(`m3190_rtp_depayload_capture`). `udpsrc caps=application/x-rtp,...`
+(`m3190_rtp_depayload_capture`). RTP has no decode times, so
+`RtpDecodeTimes` makes them for H.264, H.265 and H.266 in the depayloaders, `udpsrc`,
+the RTSP server sources and `rtspsrc`. A frame decodes when the last frame known to be
+next on screen is shown, which `PresentationOrder::prompt` finds. No frame is held, and
+frames sent in order decode at their PTS (`m3193_rtp_decode_times`). `udpsrc caps=application/x-rtp,...`
 pushes each datagram as it arrives, so this path has no jitter buffer, RTCP or
 NACK. Those stay in `udpsrc`'s RTP mode, since the runner ticks only fan-in
 elements on a deadline and a one-in one-out element cannot release held
