@@ -181,12 +181,6 @@ const KNOWN: &[Known<Scenario>] = &[
     ),
     known(
         "funnel",
-        Scenario::FlushingSeek,
-        Every,
-        Deliberate(ForwardsEveryInput),
-    ),
-    known(
-        "funnel",
         Scenario::SegmentBack,
         Every,
         Deliberate(ForwardsEveryInput),

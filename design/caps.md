@@ -870,6 +870,10 @@ each overlay that has not flushed yet, at most 8 frames as at the start. An over
 flushed before input 0 keeps its canvases until input 0 has flushed, so the first ones are
 shown. An overlay that ended keeps its last canvas (`m3212_fan_in_flushes`).
 
+`funnel` does not hold packets either. It drops what it has queued for an input that flushes, and
+sends the first `Flush` of a seek only. Until the other inputs have flushed it sends no frame, except
+in a live pipeline when one is due (`m3237_funnel_flush`).
+
 `smpte` and `streammux` queue each picture with its caps. New caps go out ahead of the first output
 picture that has them, so a change of size works when it comes on both inputs at the same picture
 (`m3236_smpte_new_caps`).
