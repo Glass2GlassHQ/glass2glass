@@ -28,7 +28,9 @@
 use ash::vk;
 
 use crate::decoderinputs::DecoderInputs;
+use crate::gpu::find_memory_type;
 use crate::inputstamp::InputStamp;
+use crate::ycbcrpipeline::{write_ycbcr_descriptors, YcbcrPipeline, YCBCR_COMP_SPV};
 use g2g_core::frame::Frame;
 use g2g_core::g2g_error;
 use g2g_core::memory::{DomainSet, MemoryDomainKind, OwnedWgpuTexture, SystemSlice};
@@ -40,14 +42,7 @@ use g2g_core::{
     PipelinePacket, PropError, PropKind, PropValue, PropertySpec, Rate, RawVideoFormat, VideoCodec,
 };
 
-/// Compiled SPIR-V for the YCbCr -> RGBA compute shader, shared with the Android
-/// `mediacodec-wgpu` path (`shaders/mediacodec_ycbcr.comp`): it samples a
-/// combined image sampler carrying a `VkSamplerYcbcrConversion` (so the YUV math
-/// happens in the sampler) and writes RGBA to a storage image, which is codec
-/// and source agnostic.
-const YCBCR_COMP_SPV: &[u8] = include_bytes!("shaders/mediacodec_ycbcr.comp.spv");
-
-/// The 10-bit sibling (`shaders/mediacodec_ycbcr16.comp`): identical, but its
+/// The 10-bit sibling of [`YCBCR_COMP_SPV`] (`shaders/mediacodec_ycbcr16.comp`): identical, but its
 /// storage image is `rgba16f` so a `G10X6` (10-bit) frame converts to an
 /// `R16G16B16A16_SFLOAT` RGBA texture. Selected by [`YcbcrConverter`] when the
 /// decode output is 10-bit; the descriptor's storage-image format must match the
@@ -2577,21 +2572,6 @@ fn av1_profile(
     }
 }
 
-/// Pick a memory type index satisfying `type_bits` with `flags` (mirrors the
-/// helper in `cudawgpu.rs`).
-fn find_memory_type(
-    props: &vk::PhysicalDeviceMemoryProperties,
-    type_bits: u32,
-    flags: vk::MemoryPropertyFlags,
-) -> Option<u32> {
-    (0..props.memory_type_count).find(|&i| {
-        (type_bits & (1 << i)) != 0
-            && props.memory_types[i as usize]
-                .property_flags
-                .contains(flags)
-    })
-}
-
 /// Allocate + bind device memory for `image` (preferring `flags`, else any type).
 /// Free-function form so both [`VulkanVideoDevice`] and [`H264DpbDecoder`] (which
 /// hold only cloned raw handles) can use it.
@@ -2626,338 +2606,6 @@ unsafe fn alloc_bind_image_raw(
     Ok(mem)
 }
 
-/// Convert a decoded NV12 image to an RGBA `wgpu::Texture` via a
-/// `VkSamplerYcbcrConversion` compute pass on `compute_queue`, importing the
-/// result into wgpu with no CPU copy. Shared by the one-shot IDR path and the DPB
-/// decode loop.
-///
-/// `source` says which layout the image is in and whether it is transitioned back
-/// to it after being sampled, which a live coincide DPB slot needs to stay a
-/// valid reference for subsequent pictures.
-///
-/// `nv12_extent` is the sampled image's own extent, which exceeds `w` x `h` when
-/// the picture was rounded up to the device's picture access granularity; the
-/// shader needs it to address texel (x, y) of a padded image. `offset` is where
-/// the `w` x `h` picture starts in that image.
-///
-/// # Safety
-/// `nv12` must be a valid image on `raw_device`, decoded and idle (its decode
-/// fence was waited), in `source`'s layout, and accessible from
-/// `compute_family` (created `CONCURRENT` across the decode + compute families
-/// with `SAMPLED` usage). `wgpu_device` must wrap the same `VkDevice`.
-#[allow(clippy::too_many_arguments)]
-unsafe fn nv12_to_wgpu_texture(
-    raw_device: &ash::Device,
-    wgpu_device: &wgpu::Device,
-    mem_props: &vk::PhysicalDeviceMemoryProperties,
-    compute_queue: vk::Queue,
-    compute_family: u32,
-    nv12: vk::Image,
-    nv12_extent: (u32, u32),
-    offset: (u32, u32),
-    w: u32,
-    h: u32,
-    source: PictureSource,
-    sampler_descriptors: u32,
-) -> Result<wgpu::Texture, VulkanVideoError> {
-    let dev = raw_device;
-    let err = VulkanVideoError::QueryFailed;
-
-    // SAFETY: standard-format ycbcr conversion + immutable sampler + compute
-    // pipeline over the shared shader; every handle is created from `dev`, used
-    // while valid, and destroyed exactly once (here, or in the wgpu drop callback
-    // for the imported RGBA image); the compute submission is waited on a fence
-    // before any teardown.
-    unsafe {
-        let conv_ci = vk::SamplerYcbcrConversionCreateInfo::default()
-            .format(vk::Format::G8_B8R8_2PLANE_420_UNORM)
-            .ycbcr_model(vk::SamplerYcbcrModelConversion::YCBCR_601)
-            .ycbcr_range(vk::SamplerYcbcrRange::ITU_NARROW)
-            .components(vk::ComponentMapping::default())
-            .x_chroma_offset(vk::ChromaLocation::COSITED_EVEN)
-            .y_chroma_offset(vk::ChromaLocation::COSITED_EVEN)
-            .chroma_filter(vk::Filter::LINEAR);
-        let conversion = dev
-            .create_sampler_ycbcr_conversion(&conv_ci, None)
-            .map_err(err)?;
-
-        let mut conv_s = vk::SamplerYcbcrConversionInfo::default().conversion(conversion);
-        let sampler_ci = vk::SamplerCreateInfo::default()
-            .mag_filter(vk::Filter::LINEAR)
-            .min_filter(vk::Filter::LINEAR)
-            .mipmap_mode(vk::SamplerMipmapMode::NEAREST)
-            .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
-            .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
-            .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE)
-            .unnormalized_coordinates(false)
-            .push_next(&mut conv_s);
-        let sampler = dev.create_sampler(&sampler_ci, None).map_err(err)?;
-
-        let mut conv_v = vk::SamplerYcbcrConversionInfo::default().conversion(conversion);
-        let nv12_view_ci = vk::ImageViewCreateInfo::default()
-            .image(nv12)
-            .view_type(vk::ImageViewType::TYPE_2D)
-            .format(vk::Format::G8_B8R8_2PLANE_420_UNORM)
-            .subresource_range(color_range())
-            .push_next(&mut conv_v);
-        let nv12_view = dev.create_image_view(&nv12_view_ci, None).map_err(err)?;
-
-        // RGBA output, owned here until moved into the wgpu texture.
-        let rgba_ci = vk::ImageCreateInfo::default()
-            .image_type(vk::ImageType::TYPE_2D)
-            .format(vk::Format::R8G8B8A8_UNORM)
-            .extent(vk::Extent3D {
-                width: w,
-                height: h,
-                depth: 1,
-            })
-            .mip_levels(1)
-            .array_layers(1)
-            .samples(vk::SampleCountFlags::TYPE_1)
-            .tiling(vk::ImageTiling::OPTIMAL)
-            .usage(
-                vk::ImageUsageFlags::STORAGE
-                    | vk::ImageUsageFlags::SAMPLED
-                    | vk::ImageUsageFlags::TRANSFER_SRC,
-            )
-            .sharing_mode(vk::SharingMode::EXCLUSIVE)
-            .initial_layout(vk::ImageLayout::UNDEFINED);
-        let rgba = dev.create_image(&rgba_ci, None).map_err(err)?;
-        let rgba_mem =
-            alloc_bind_image_raw(dev, mem_props, rgba, vk::MemoryPropertyFlags::DEVICE_LOCAL)?;
-        let rgba_view_ci = vk::ImageViewCreateInfo::default()
-            .image(rgba)
-            .view_type(vk::ImageViewType::TYPE_2D)
-            .format(vk::Format::R8G8B8A8_UNORM)
-            .subresource_range(color_range());
-        let rgba_view = dev.create_image_view(&rgba_view_ci, None).map_err(err)?;
-
-        // Descriptor layout: binding 0 = immutable ycbcr sampler, 1 = storage.
-        let immutable = [sampler];
-        let bindings = [
-            vk::DescriptorSetLayoutBinding::default()
-                .binding(0)
-                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                .descriptor_count(1)
-                .stage_flags(vk::ShaderStageFlags::COMPUTE)
-                .immutable_samplers(&immutable),
-            vk::DescriptorSetLayoutBinding::default()
-                .binding(1)
-                .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
-                .descriptor_count(1)
-                .stage_flags(vk::ShaderStageFlags::COMPUTE),
-        ];
-        let dsl_ci = vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings);
-        let dsl = dev
-            .create_descriptor_set_layout(&dsl_ci, None)
-            .map_err(err)?;
-        let set_layouts = [dsl];
-        let pc_ranges = [vk::PushConstantRange::default()
-            .stage_flags(vk::ShaderStageFlags::COMPUTE)
-            .offset(0)
-            .size(crate::gpu::YCBCR_PUSH_CONSTANT_SIZE)];
-        let pl_ci = vk::PipelineLayoutCreateInfo::default()
-            .set_layouts(&set_layouts)
-            .push_constant_ranges(&pc_ranges);
-        let pipeline_layout = dev.create_pipeline_layout(&pl_ci, None).map_err(err)?;
-
-        let code = ash::util::read_spv(&mut std::io::Cursor::new(YCBCR_COMP_SPV))
-            .map_err(|_| VulkanVideoError::QueryFailed(vk::Result::ERROR_INITIALIZATION_FAILED))?;
-        let sm_ci = vk::ShaderModuleCreateInfo::default().code(&code);
-        let shader = dev.create_shader_module(&sm_ci, None).map_err(err)?;
-        let entry = c"main";
-        let stage = vk::PipelineShaderStageCreateInfo::default()
-            .stage(vk::ShaderStageFlags::COMPUTE)
-            .module(shader)
-            .name(entry);
-        let cp_ci = vk::ComputePipelineCreateInfo::default()
-            .stage(stage)
-            .layout(pipeline_layout);
-        let pipeline = dev
-            .create_compute_pipelines(vk::PipelineCache::null(), &[cp_ci], None)
-            .map_err(|(_, e)| err(e))?[0];
-
-        let pool_sizes = [
-            vk::DescriptorPoolSize::default()
-                .ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                .descriptor_count(sampler_descriptors),
-            vk::DescriptorPoolSize::default()
-                .ty(vk::DescriptorType::STORAGE_IMAGE)
-                .descriptor_count(1),
-        ];
-        let dp_ci = vk::DescriptorPoolCreateInfo::default()
-            .max_sets(1)
-            .pool_sizes(&pool_sizes);
-        let desc_pool = dev.create_descriptor_pool(&dp_ci, None).map_err(err)?;
-        let ds_ai = vk::DescriptorSetAllocateInfo::default()
-            .descriptor_pool(desc_pool)
-            .set_layouts(&set_layouts);
-        let set = dev.allocate_descriptor_sets(&ds_ai).map_err(err)?[0];
-        let in_desc = [vk::DescriptorImageInfo::default()
-            .sampler(sampler)
-            .image_view(nv12_view)
-            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
-        let out_desc = [vk::DescriptorImageInfo::default()
-            .image_view(rgba_view)
-            .image_layout(vk::ImageLayout::GENERAL)];
-        let writes = [
-            vk::WriteDescriptorSet::default()
-                .dst_set(set)
-                .dst_binding(0)
-                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                .image_info(&in_desc),
-            vk::WriteDescriptorSet::default()
-                .dst_set(set)
-                .dst_binding(1)
-                .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
-                .image_info(&out_desc),
-        ];
-        dev.update_descriptor_sets(&writes, &[]);
-
-        let cp_pool_ci = vk::CommandPoolCreateInfo::default().queue_family_index(compute_family);
-        let cmd_pool = dev.create_command_pool(&cp_pool_ci, None).map_err(err)?;
-        let cb = dev
-            .allocate_command_buffers(
-                &vk::CommandBufferAllocateInfo::default()
-                    .command_pool(cmd_pool)
-                    .level(vk::CommandBufferLevel::PRIMARY)
-                    .command_buffer_count(1),
-            )
-            .map_err(err)?[0];
-
-        let begin = vk::CommandBufferBeginInfo::default()
-            .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
-        dev.begin_command_buffer(cb, &begin).map_err(err)?;
-        // NV12 DPB -> shader-read; RGBA undefined -> general (classic barrier: no
-        // video stages here, and the decode already completed on a fence).
-        let to_read = vk::ImageMemoryBarrier::default()
-            .dst_access_mask(vk::AccessFlags::SHADER_READ)
-            .old_layout(source.layout())
-            .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
-            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-            .image(nv12)
-            .subresource_range(color_range());
-        let to_general = vk::ImageMemoryBarrier::default()
-            .dst_access_mask(vk::AccessFlags::SHADER_WRITE)
-            .old_layout(vk::ImageLayout::UNDEFINED)
-            .new_layout(vk::ImageLayout::GENERAL)
-            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-            .image(rgba)
-            .subresource_range(color_range());
-        dev.cmd_pipeline_barrier(
-            cb,
-            vk::PipelineStageFlags::TOP_OF_PIPE,
-            vk::PipelineStageFlags::COMPUTE_SHADER,
-            vk::DependencyFlags::empty(),
-            &[],
-            &[],
-            &[to_read, to_general],
-        );
-        dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipeline);
-        dev.cmd_bind_descriptor_sets(
-            cb,
-            vk::PipelineBindPoint::COMPUTE,
-            pipeline_layout,
-            0,
-            &[set],
-            &[],
-        );
-        dev.cmd_push_constants(
-            cb,
-            pipeline_layout,
-            vk::ShaderStageFlags::COMPUTE,
-            0,
-            &crate::gpu::ycbcr_push_constants(0, nv12_extent, offset),
-        );
-        dev.cmd_dispatch(cb, w.div_ceil(8), h.div_ceil(8), 1);
-        // RGBA general -> shader-read for wgpu sampling. When this NV12 image is a
-        // live DPB slot, also restore it to the decode layout so it stays a valid
-        // reference for later pictures.
-        let mut after = alloc::vec::Vec::with_capacity(2);
-        after.push(
-            vk::ImageMemoryBarrier::default()
-                .src_access_mask(vk::AccessFlags::SHADER_WRITE)
-                .old_layout(vk::ImageLayout::GENERAL)
-                .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
-                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                .image(rgba)
-                .subresource_range(color_range()),
-        );
-        if source.restore() {
-            after.push(
-                vk::ImageMemoryBarrier::default()
-                    .src_access_mask(vk::AccessFlags::SHADER_READ)
-                    .old_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
-                    .new_layout(vk::ImageLayout::VIDEO_DECODE_DPB_KHR)
-                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                    .image(nv12)
-                    .subresource_range(color_range()),
-            );
-        }
-        dev.cmd_pipeline_barrier(
-            cb,
-            vk::PipelineStageFlags::COMPUTE_SHADER,
-            vk::PipelineStageFlags::BOTTOM_OF_PIPE,
-            vk::DependencyFlags::empty(),
-            &[],
-            &[],
-            &after,
-        );
-        dev.end_command_buffer(cb).map_err(err)?;
-
-        let fence = dev
-            .create_fence(&vk::FenceCreateInfo::default(), None)
-            .map_err(err)?;
-        let cbs = [cb];
-        let submit = vk::SubmitInfo::default().command_buffers(&cbs);
-        let submit_r = dev
-            .queue_submit(compute_queue, core::slice::from_ref(&submit), fence)
-            .and_then(|_| dev.wait_for_fences(&[fence], true, u64::MAX));
-        dev.destroy_fence(fence, None);
-
-        // Tear down everything except the RGBA image + memory (moved to wgpu).
-        dev.destroy_command_pool(cmd_pool, None);
-        dev.destroy_descriptor_pool(desc_pool, None);
-        dev.destroy_pipeline(pipeline, None);
-        dev.destroy_shader_module(shader, None);
-        dev.destroy_pipeline_layout(pipeline_layout, None);
-        dev.destroy_descriptor_set_layout(dsl, None);
-        dev.destroy_image_view(rgba_view, None);
-        dev.destroy_image_view(nv12_view, None);
-        dev.destroy_sampler(sampler, None);
-        dev.destroy_sampler_ycbcr_conversion(conversion, None);
-
-        if let Err(e) = submit_r {
-            dev.destroy_image(rgba, None);
-            dev.free_memory(rgba_mem, None);
-            return Err(err(e));
-        }
-
-        // Import the RGBA image into wgpu (no copy); the texture's drop callback
-        // frees the image + memory once wgpu is done with it.
-        let size = wgpu::Extent3d {
-            width: w,
-            height: h,
-            depth_or_array_layers: 1,
-        };
-        crate::gpu::import_vk_image_as_wgpu_texture(
-            wgpu_device,
-            rgba,
-            rgba_mem,
-            size,
-            wgpu::TextureFormat::Rgba8Unorm,
-            wgpu::TextureUses::RESOURCE | wgpu::TextureUses::COPY_SRC,
-            wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC,
-            "vulkan-video-rgba",
-        )
-        .ok_or(VulkanVideoError::NoVulkanAdapter)
-    }
-}
-
 /// What the GPU texture converter does with an HDR (PQ / HLG) stream's transfer
 /// function. The matrix + range are always applied by the ycbcr hardware; this
 /// only selects the transfer stage in the compute pass.
@@ -2975,8 +2623,7 @@ enum HdrOutput {
 
 /// A persistent NV12 -> RGBA `VkSamplerYcbcrConversion` compute converter. The
 /// pipeline, sampler, descriptor-set layout and command pool are built once and
-/// reused per picture (the free-fn [`nv12_to_wgpu_texture`] rebuilds all of that
-/// every call, the dominant per-frame cost in the DPB texture loop). Per picture
+/// reused per picture. Per picture
 /// only the RGBA output image, the two image views, and a descriptor set are
 /// transient. Owned by [`GpuTextureCtx`]; its `Drop` frees the persistent objects.
 struct YcbcrConverter {
@@ -3108,65 +2755,13 @@ impl YcbcrConverter {
                 .create_sampler_ycbcr_conversion(&conv_ci, None)
                 .map_err(err)?;
 
-            let mut conv_s = vk::SamplerYcbcrConversionInfo::default().conversion(conversion);
-            let sampler_ci = vk::SamplerCreateInfo::default()
-                .mag_filter(vk::Filter::LINEAR)
-                .min_filter(vk::Filter::LINEAR)
-                .mipmap_mode(vk::SamplerMipmapMode::NEAREST)
-                .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
-                .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
-                .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE)
-                .unnormalized_coordinates(false)
-                .push_next(&mut conv_s);
-            let sampler = dev.create_sampler(&sampler_ci, None).map_err(err)?;
-
-            let immutable = [sampler];
-            let bindings = [
-                vk::DescriptorSetLayoutBinding::default()
-                    .binding(0)
-                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                    .descriptor_count(1)
-                    .stage_flags(vk::ShaderStageFlags::COMPUTE)
-                    .immutable_samplers(&immutable),
-                vk::DescriptorSetLayoutBinding::default()
-                    .binding(1)
-                    .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
-                    .descriptor_count(1)
-                    .stage_flags(vk::ShaderStageFlags::COMPUTE),
-            ];
-            let dsl_ci = vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings);
-            let dsl = dev
-                .create_descriptor_set_layout(&dsl_ci, None)
-                .map_err(err)?;
-            let set_layouts = [dsl];
-            // COMPUTE push constants: the HDR transfer selector (`xfer`: 0
-            // passthrough / 1 PQ / 2 HLG, which only the 16-bit shader branches
-            // on) and the sampled slot image's extent.
-            let pc_ranges = [vk::PushConstantRange::default()
-                .stage_flags(vk::ShaderStageFlags::COMPUTE)
-                .offset(0)
-                .size(crate::gpu::YCBCR_PUSH_CONSTANT_SIZE)];
-            let pl_ci = vk::PipelineLayoutCreateInfo::default()
-                .set_layouts(&set_layouts)
-                .push_constant_ranges(&pc_ranges);
-            let pipeline_layout = dev.create_pipeline_layout(&pl_ci, None).map_err(err)?;
-
-            let code = ash::util::read_spv(&mut std::io::Cursor::new(spv)).map_err(|_| {
-                VulkanVideoError::QueryFailed(vk::Result::ERROR_INITIALIZATION_FAILED)
-            })?;
-            let sm_ci = vk::ShaderModuleCreateInfo::default().code(&code);
-            let shader = dev.create_shader_module(&sm_ci, None).map_err(err)?;
-            let entry = c"main";
-            let stage = vk::PipelineShaderStageCreateInfo::default()
-                .stage(vk::ShaderStageFlags::COMPUTE)
-                .module(shader)
-                .name(entry);
-            let cp_ci = vk::ComputePipelineCreateInfo::default()
-                .stage(stage)
-                .layout(pipeline_layout);
-            let pipeline = dev
-                .create_compute_pipelines(vk::PipelineCache::null(), &[cp_ci], None)
-                .map_err(|(_, e)| err(e))?[0];
+            let YcbcrPipeline {
+                sampler,
+                set_layout: dsl,
+                pipeline_layout,
+                shader,
+                pipeline,
+            } = YcbcrPipeline::new(dev, conversion, spv).map_err(err)?;
             // The pipeline retains what it needs; the module is no longer required.
             dev.destroy_shader_module(shader, None);
 
@@ -3294,26 +2889,7 @@ impl YcbcrConverter {
                 .descriptor_pool(self.desc_pool)
                 .set_layouts(&set_layouts);
             let set = dev.allocate_descriptor_sets(&ds_ai).map_err(err)?[0];
-            let in_desc = [vk::DescriptorImageInfo::default()
-                .sampler(self.sampler)
-                .image_view(nv12_view)
-                .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
-            let out_desc = [vk::DescriptorImageInfo::default()
-                .image_view(rgba_view)
-                .image_layout(vk::ImageLayout::GENERAL)];
-            let writes = [
-                vk::WriteDescriptorSet::default()
-                    .dst_set(set)
-                    .dst_binding(0)
-                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                    .image_info(&in_desc),
-                vk::WriteDescriptorSet::default()
-                    .dst_set(set)
-                    .dst_binding(1)
-                    .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
-                    .image_info(&out_desc),
-            ];
-            dev.update_descriptor_sets(&writes, &[]);
+            write_ycbcr_descriptors(dev, set, self.sampler, nv12_view, rgba_view);
 
             Ok(Transients {
                 nv12_view,
@@ -6005,8 +5581,8 @@ impl VulkanVideoDevice {
         result
     }
 
-    /// Thin wrapper over [`nv12_to_wgpu_texture`] for the one-shot IDR path (the
-    /// image is discarded after, so no DPB restore).
+    /// Convert the one picture of the one-shot IDR path (the image is discarded
+    /// after, so no DPB restore).
     ///
     /// # Safety
     /// `nv12` must be a valid, decoded, idle image on `self.raw_device` in
@@ -6020,22 +5596,28 @@ impl VulkanVideoDevice {
         source: PictureSource,
     ) -> Result<wgpu::Texture, VulkanVideoError> {
         let (w, h) = session.output_extent;
-        // SAFETY: contract forwarded to the free helper.
+        let picture = DecodedPicture {
+            image: nv12,
+            layer: 0,
+            source,
+        };
+        // SAFETY: `wgpu_device` wraps `raw_device`, `compute_queue` belongs to its family, and the
+        // caller guarantees the decoded, idle image.
         unsafe {
-            nv12_to_wgpu_texture(
+            YcbcrConverter::new(
                 &self.raw_device,
                 &self.wgpu_device,
-                &self.mem_props,
+                self.mem_props,
                 compute_queue,
                 self.compute_queue_family,
-                nv12,
+                VideoColorSpace::BT601_STUDIO,
+                8,
+                HdrOutput::Passthrough,
                 nv12_extent,
                 session.output_offset,
-                w,
-                h,
-                source,
                 self.combined_sampler_descriptor_count(vk::Format::G8_B8R8_2PLANE_420_UNORM),
-            )
+            )?
+            .convert(picture, w, h, vk::Semaphore::null())
         }
     }
 

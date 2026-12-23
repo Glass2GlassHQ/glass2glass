@@ -89,6 +89,7 @@ use g2g_core::{
 };
 
 use crate::dmabufwgpu::{dmabuf_frame_caps, DmaBufWgpuBuffer, DMABUF_FRAME_FORMATS};
+use crate::gpu::find_memory_type;
 use crate::paddedrows::{padded_planes, single_stride_layout, PaddedPlane};
 use crate::timelinesemaphore::create_export_semaphore;
 use crate::wgpubuffer::{whole_word_size, PlainWgpuBuffer};
@@ -911,20 +912,6 @@ unsafe fn export_sync_file(
         // vulkan returns -1 instead of a sync_file when the signal has already happened
         Ok((fd >= 0).then(|| SyncFile::from_raw(fd)))
     }
-}
-
-/// Pick a memory type satisfying `type_bits` with `flags` set.
-fn find_memory_type(
-    props: &vk::PhysicalDeviceMemoryProperties,
-    type_bits: u32,
-    flags: vk::MemoryPropertyFlags,
-) -> Option<u32> {
-    (0..props.memory_type_count).find(|&i| {
-        (type_bits & (1 << i)) != 0
-            && props.memory_types[i as usize]
-                .property_flags
-                .contains(flags)
-    })
 }
 
 /// Allocate an exportable `size`-byte Vulkan buffer and export its backing

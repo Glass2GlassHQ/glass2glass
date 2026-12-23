@@ -2526,6 +2526,15 @@ pub mod dmabuftocuda;
 mod timelinesemaphore;
 #[cfg(all(target_os = "linux", feature = "dmabuf-wgpu"))]
 pub mod wgpudmabuf;
+// YCbCr -> RGBA compute pipeline of the Vulkan Video and MediaCodec converters.
+#[cfg(any(
+    all(
+        any(target_os = "linux", target_os = "windows"),
+        feature = "vulkan-video"
+    ),
+    all(target_os = "android", feature = "mediacodec-wgpu")
+))]
+mod ycbcrpipeline;
 
 #[cfg(any(
     all(
