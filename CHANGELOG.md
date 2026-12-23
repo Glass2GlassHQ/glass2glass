@@ -6,6 +6,7 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M3327: `mfaacdec` sends the samples it holds ahead of a gap and a new segment.
 - M3326: the RTP timestamps of the WebRTC senders go on over a loop.
 - M3321: `matroskamux` writes a video track's clean aperture.
 - M3320: `matroskamux` writes the frame rate and picture durations.
@@ -59,6 +60,10 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 - M3266: `svtav2enc` sends its held pictures ahead of a gap and a new segment.
 - M3265: repeated caps restart no encoder or audio effect, and `av1enc` keeps the pictures it holds.
 - M3263: an element added to a running graph reports its poll time to a visit recorder.
+- M3261: Vulkan Video and MediaCodec share one YCbCr pipeline, the CUDA bridge has one image export and import.
+- M3260: `glsink` and `cudaglsink` share one window worker.
+- M3259: the six audio device sinks share one playback state.
+- M3258: `dvbsubdec`, `pgsdec` and `vobsubdec` share one canvas sender.
 - M3256: both MoQ drafts share the subgroup decoder and the pair encoder.
 - M3255: the ST 2110 elements share their sockets and properties.
 - M3254: the WHIP and WHEP elements share their endpoint settings.
