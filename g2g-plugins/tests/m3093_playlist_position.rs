@@ -64,7 +64,11 @@ async fn positions(file: &Path, iterations: u32, frames: usize) -> Vec<(u64, u64
                 break;
             }
             let mut position = Vec::new();
-            for name in ["current-iteration", "current-uri-index"] {
+            for name in [
+                "current-iteration",
+                "current-uri-index",
+                "current-iteration",
+            ] {
                 match mutator.get_property("list", name).await {
                     Ok(Some(PropValue::Uint(value))) => position.push(value),
                     // the last frames are pulled after the source has ended
@@ -72,7 +76,10 @@ async fn positions(file: &Path, iterations: u32, frames: usize) -> Vec<(u64, u64
                     other => panic!("{name}: {other:?}"),
                 }
             }
-            seen.push((position[0], position[1]));
+            // the list can move on between two reads
+            if position[0] == position[2] {
+                seen.push((position[0], position[1]));
+            }
         }
         seen
     };
