@@ -448,7 +448,9 @@ Before an arm hands a transform caps that differ from its last input caps, or a
 `Segment` that does more than lower the start of the current one, `TimelineTracker`
 calls `finish_timeline` and then `reset_timeline`. The element sends what it holds
 under the old caps and segment, then forgets its earlier frames. A `Flush` calls
-`reset_timeline` alone. `Eos` and `Gap` call neither. Both methods do nothing by
+`reset_timeline` alone. `Eos` and `Gap` call neither: an element that has to send what
+it holds ahead of a `Gap` does so in `process`, since `audiobuffersplit gapless=true` fills
+the gap from its samples. Both methods do nothing by
 default. `audiobuffersplit`, `scaletempo`, `audioresample`, `audioreverse`,
 `audiofirfilter`, `audiowsinclimit`, `audiowsincband`, `deinterlace`, `ivtc`, the
 audio encoders `flacenc`, `adpcmenc`, `opusenc`, `avenc_aac`, `mfaacenc` and

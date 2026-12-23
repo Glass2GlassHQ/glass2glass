@@ -443,6 +443,10 @@ impl AsyncElement for MfAacEncode {
                     return Ok(());
                 }
                 PipelinePacket::Eos => self.finish_stream(out).await?,
+                gap @ PipelinePacket::Gap { .. } => {
+                    self.finish_stream(out).await?;
+                    out.push(gap).await?;
+                }
                 other => {
                     out.push(other).await?;
                 }

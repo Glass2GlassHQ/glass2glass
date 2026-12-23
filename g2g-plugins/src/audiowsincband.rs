@@ -178,6 +178,10 @@ impl AsyncElement for AudioWsincBand {
                     out.push(PipelinePacket::Flush).await?;
                 }
                 PipelinePacket::Eos => self.transform.finish(out).await?,
+                gap @ PipelinePacket::Gap { .. } => {
+                    self.transform.finish(out).await?;
+                    out.push(gap).await?;
+                }
                 other => {
                     out.push(other).await?;
                 }

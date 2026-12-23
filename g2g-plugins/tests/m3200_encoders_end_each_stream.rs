@@ -92,17 +92,14 @@ async fn mfaacenc() {
     assert_encodes_each_stream_alone(g2g_plugins::mfaacencode::MfAacEncode::new).await;
 }
 
-// at `Eos` it also sends its lookahead, so only an undisturbed stream compares equal
 #[cfg(feature = "opus")]
 #[tokio::test]
 async fn opusenc() {
+    let new_encoder = g2g_plugins::opusenc::OpusEnc::new;
+    let caps = s16_caps(1, 48_000);
     let input = || pcm_ramp(1, 48_000);
-    assert_runs_on(
-        g2g_plugins::opusenc::OpusEnc::new,
-        &s16_caps(1, 48_000),
-        input,
-    )
-    .await;
+    assert_ends_before_a_segment(new_encoder, &caps, input).await;
+    assert_runs_on(new_encoder, &caps, input).await;
 }
 
 #[cfg(feature = "mp3-encode")]

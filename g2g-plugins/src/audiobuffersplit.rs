@@ -572,6 +572,11 @@ impl AsyncElement for AudioBufferSplit {
                 // The runner emits the end itself; this flushes the tail, which
                 // `strict-buffer-size` discards instead.
                 PipelinePacket::Eos => self.finish_last_buffer(out).await?,
+                gap @ PipelinePacket::Gap { .. } if !self.gapless => {
+                    self.finish_last_buffer(out).await?;
+                    self.reset_timeline();
+                    out.push(gap).await?;
+                }
                 other => {
                     out.push(other).await?;
                 }

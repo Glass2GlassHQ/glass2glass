@@ -438,6 +438,10 @@ impl AsyncElement for FfmpegAacEnc {
                     self.emit(packets, out).await?;
                 }
                 PipelinePacket::Eos => self.finish_stream(out).await?,
+                gap @ PipelinePacket::Gap { .. } => {
+                    self.finish_stream(out).await?;
+                    out.push(gap).await?;
+                }
                 PipelinePacket::CapsChanged(_) => {}
                 other => {
                     if matches!(other, PipelinePacket::Flush | PipelinePacket::Segment(_)) {

@@ -354,6 +354,11 @@ impl AsyncElement for AdpcmEnc {
                 PipelinePacket::Eos => {
                     self.drain(true, out).await?;
                 }
+                gap @ PipelinePacket::Gap { .. } => {
+                    self.drain(true, out).await?;
+                    self.reset_timeline();
+                    out.push(gap).await?;
+                }
                 PipelinePacket::CapsChanged(c) => match &c {
                     // An upstream refine of the PCM rate: blocks are timed
                     // against it, and it is the coded rate too.

@@ -36,6 +36,8 @@ pub(crate) enum Difference {
     CountsTimestamps,
     // the first output after a Gap has the timestamp of the first input, not the next multiple of the output's duration
     RestartsAfterTheGap,
+    // the timestamps include the coding delay, which the element's Segment skips
+    IncludesCodingDelay,
     // events are in the bytes
     WritesEvents,
     RandomSizes,

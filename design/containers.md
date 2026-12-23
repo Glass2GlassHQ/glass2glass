@@ -171,6 +171,8 @@ the two are more than 20 ms apart, so a gap in the stream stays a gap.
 `lamemp3enc`, `opusenc`, `avenc_aac` and `mfaacenc` count their output times from the
 first input sample. When an input timestamp is more than 40 ms from that count, they
 finish the stream and start another at the timestamp, as gst's `GstAudioEncoder` does.
+They and `adpcmenc` and `flacenc` do so ahead of a `Gap` too. The new FLAC stream has its
+own header, since only the last block of a FLAC stream can be short.
 A `Segment` finishes the stream too, unless it only lowers the start of the current
 one. `AudioInputSpan` is the shared check. `avenc_aac` refuses a new sample rate or
 channel count until a `Segment` or a `Flush`.

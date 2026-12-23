@@ -266,7 +266,7 @@ impl Encoder {
     }
 
     fn set(&mut self, request: c_int, value: i32) -> Result<(), G2gError> {
-        // SAFETY: every SET request sent here takes one opus_int32 argument.
+        // SAFETY: SET requests take one opus_int32 argument, OPUS_RESET_STATE takes none and libopus ignores it.
         let status =
             unsafe { ffi::opus_multistream_encoder_ctl(self.state.as_ptr(), request, value) };
         match status {
@@ -734,11 +734,14 @@ impl OpusEnc {
     }
 
     async fn finish_stream(&mut self, out: &mut dyn OutputSink) -> Result<(), G2gError> {
-        if let Some(packet) = self.flush()? {
-            self.emit(alloc::vec![packet], out).await?;
+        if self.next_pts_ns.is_none() {
+            return Ok(());
         }
+        self.append_lookahead_silence()?;
+        let mut packets = self.drain_frames()?;
+        packets.extend(self.flush()?);
         self.reset_timeline();
-        Ok(())
+        self.emit(packets, out).await
     }
 
     async fn emit(
@@ -1020,7 +1023,11 @@ impl AsyncElement for OpusEnc {
                         self.finish_stream(out).await?;
                     }
                     // Anchor the output timeline to the first input PTS.
-                    self.next_pts_ns.get_or_insert(frame.timing.pts_ns);
+                    if self.next_pts_ns.is_none() {
+                        let encoder = self.enc.as_mut().ok_or(G2gError::NotConfigured)?;
+                        encoder.set(ffi::OPUS_RESET_STATE, 0)?;
+                        self.next_pts_ns = Some(frame.timing.pts_ns);
+                    }
                     self.input
                         .get_or_insert(AudioInputSpan::new(frame.timing.pts_ns, OPUS_RATE_HZ))
                         .samples += (slice.len() / self.input_frame_bytes()) as u64;
@@ -1048,13 +1055,10 @@ impl AsyncElement for OpusEnc {
                     self.emit(packets, out).await?;
                 }
                 // the runner forwards EOS
-                PipelinePacket::Eos if self.next_pts_ns.is_none() => {}
-                PipelinePacket::Eos => {
-                    self.append_lookahead_silence()?;
-                    let mut packets = self.drain_frames()?;
-                    packets.extend(self.flush()?);
-                    self.reset_timeline();
-                    self.emit(packets, out).await?;
+                PipelinePacket::Eos => self.finish_stream(out).await?,
+                gap @ PipelinePacket::Gap { .. } => {
+                    self.finish_stream(out).await?;
+                    out.push(gap).await?;
                 }
                 PipelinePacket::CapsChanged(_) => {}
                 other => {

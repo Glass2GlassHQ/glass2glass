@@ -23,9 +23,9 @@ use stream_events::scenario::{
     check, port_frames, whole, Compare, Scenario, ANY_STREAM, SCENARIOS,
 };
 use stream_events::verdict::Difference::{
-    ContinuesTimeline, CountsTimestamps, FillsTheGap, KeepsHistory, OwnTimeline, RandomSizes,
-    RefusesNewCaps, RestartsAfterTheGap, SendsHeldFrameEarly, WaitsForEos, WaitsForNextPicture,
-    WritesEvents, WritesOneFile,
+    ContinuesTimeline, CountsTimestamps, FillsTheGap, IncludesCodingDelay, KeepsHistory,
+    OwnTimeline, RandomSizes, RefusesNewCaps, RestartsAfterTheGap, SendsHeldFrameEarly,
+    WaitsForEos, WaitsForNextPicture, WritesEvents, WritesOneFile,
 };
 use stream_events::verdict::On::{Every, Only};
 use stream_events::verdict::Reason::{Deliberate, NewBug};
@@ -76,7 +76,12 @@ const KNOWN: &[Known<Scenario>] = &[
         Every,
         Deliberate(SendsHeldFrameEarly),
     ),
-    known("adpcmenc", Scenario::Gap, Every, NewBug),
+    known(
+        "adpcmenc",
+        Scenario::Gap,
+        Only(&["s16"]),
+        Deliberate(RestartsAfterTheGap),
+    ),
     known(
         "aiffmux",
         Scenario::CapsChange,
@@ -113,7 +118,6 @@ const KNOWN: &[Known<Scenario>] = &[
         Every,
         Deliberate(WaitsForEos),
     ),
-    known("audiobuffersplit", Scenario::Gap, Every, NewBug),
     known(
         "audioecho",
         Scenario::FlushingSeek,
@@ -132,7 +136,6 @@ const KNOWN: &[Known<Scenario>] = &[
         Every,
         Deliberate(KeepsHistory),
     ),
-    known("audiofirfilter", Scenario::Gap, Every, NewBug),
     known(
         "audiokaraoke",
         Scenario::SegmentBack,
@@ -140,15 +143,12 @@ const KNOWN: &[Known<Scenario>] = &[
         Deliberate(KeepsHistory),
     ),
     known("audiorate", Scenario::Gap, Every, Deliberate(FillsTheGap)),
-    known("audiowsincband", Scenario::Gap, Every, NewBug),
-    known("audiowsinclimit", Scenario::Gap, Every, NewBug),
     known(
         "avenc_aac",
         Scenario::CapsChange,
         Every,
         Deliberate(RefusesNewCaps),
     ),
-    known("avenc_aac", Scenario::Gap, Every, NewBug),
     known(
         "avimux",
         Scenario::CapsChange,
@@ -263,7 +263,6 @@ const KNOWN: &[Known<Scenario>] = &[
         Every,
         Deliberate(KeepsHistory),
     ),
-    known("flacenc", Scenario::Gap, Every, NewBug),
     known(
         "flacparse",
         Scenario::LoweredSegment,
@@ -385,20 +384,6 @@ const KNOWN: &[Known<Scenario>] = &[
         Every,
         Deliberate(WritesOneFile),
     ),
-    known(
-        "opusenc",
-        Scenario::FlushingSeek,
-        Every,
-        Deliberate(KeepsHistory),
-    ),
-    known("opusenc", Scenario::SegmentBack, Every, NewBug),
-    known(
-        "opusenc",
-        Scenario::PlayAgainAfterEos,
-        Every,
-        Deliberate(KeepsHistory),
-    ),
-    known("opusenc", Scenario::Gap, Every, NewBug),
     known(
         "rndbuffersize",
         Scenario::FlushingSeek,
@@ -575,7 +560,12 @@ const KNOWN: &[Known<Scenario>] = &[
         Every,
         Deliberate(KeepsHistory),
     ),
-    known("lamemp3enc", Scenario::Gap, Every, NewBug),
+    known(
+        "lamemp3enc",
+        Scenario::Gap,
+        Every,
+        Deliberate(IncludesCodingDelay),
+    ),
     known(
         "mfh264dec",
         Scenario::Gap,
