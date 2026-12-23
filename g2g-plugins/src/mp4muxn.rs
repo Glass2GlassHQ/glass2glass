@@ -3208,8 +3208,7 @@ impl MultiInputElement for Mp4MuxN {
         Box::pin(async move {
             let now_ns = wall_clock_ns();
             match packet {
-                PipelinePacket::DataFrame(frame) => {
-                    self.deadline.note_arrival(input, &frame, now_ns);
+                PipelinePacket::DataFrame(mut frame) => {
                     // Capture this track's init from its first AU before queueing.
                     if let Some(s) = frame.domain.as_system_slice() {
                         self.capture_init(input, s)?;
@@ -3229,6 +3228,13 @@ impl MultiInputElement for Mp4MuxN {
                             return Ok(());
                         }
                     }
+                    let timeline = self.priming.timeline(input);
+                    if timeline.is_ahead_of_later_segment(&frame.timing) {
+                        return Ok(());
+                    }
+                    timeline.move_to_first_segment(&mut frame.timing);
+                    timeline.hold_behind_earlier_segments(&mut frame.timing);
+                    self.deadline.note_arrival(input, &frame, now_ns);
                     #[cfg(feature = "metadata")]
                     if matches!(
                         self.kinds[input],
@@ -3268,7 +3274,7 @@ impl MultiInputElement for Mp4MuxN {
                 // than forwarded into the byte stream. Its start is kept: one past
                 // the track's first sample becomes the track's edit list.
                 PipelinePacket::Segment(seg) => {
-                    self.priming.note_segment_start(input, seg.start);
+                    self.priming.note_segment(input, seg);
                     // the first cue can be minutes away, and dashsink writes no MPD without the track's moov
                     if self.fragmented && !self.header_written && self.has_only_text_tracks() {
                         let header = self.fragmented_header()?;

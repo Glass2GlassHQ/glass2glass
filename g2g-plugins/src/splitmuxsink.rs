@@ -34,6 +34,7 @@ use g2g_core::runtime::DynMultiInputElement;
 
 use crate::annexb::LatestParameterSets;
 use crate::filesink::{io_err, path_io_err};
+use crate::mux::FirstSegmentTimeline;
 use crate::streamtags::StreamTags;
 use g2g_core::log::short_type_name;
 
@@ -139,6 +140,7 @@ pub struct SplitMuxSink {
     files_written: u64,
     parameter_sets: LatestParameterSets,
     tags: StreamTags,
+    timeline: FirstSegmentTimeline,
 }
 
 // `dyn DynMultiInputElement` is not Debug, so implement it by hand (like StreamDemux).
@@ -173,6 +175,7 @@ impl SplitMuxSink {
             files_written: 0,
             parameter_sets: LatestParameterSets::default(),
             tags: StreamTags::default(),
+            timeline: FirstSegmentTimeline::default(),
         }
     }
 
@@ -276,6 +279,10 @@ impl AsyncElement for SplitMuxSink {
         Box::pin(async move {
             match packet {
                 PipelinePacket::DataFrame(mut frame) => {
+                    if self.timeline.is_ahead_of_later_segment(&frame.timing) {
+                        return Ok(());
+                    }
+                    self.timeline.move_to_first_segment(&mut frame.timing);
                     let pts = frame.timing.pts_ns;
                     let codec = match &self.caps {
                         Some(Caps::CompressedVideo { codec, .. }) => *codec,
@@ -321,6 +328,7 @@ impl AsyncElement for SplitMuxSink {
                     self.accept_input(&c)?;
                     self.caps = Some(c);
                 }
+                PipelinePacket::Segment(segment) => self.timeline.note_segment(segment),
                 PipelinePacket::Tags { tags, scope } => self.tags.note(&tags, scope),
                 _ => {}
             }

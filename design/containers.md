@@ -1848,14 +1848,27 @@ bitstream switching sets need, start the video late in ffmpeg by the delay.
 the `emsg` times. An audio track's priming comes off the first segment the same way.
 `mpegtsmux`, `mpegpsmux`, `flvmux` and `matroskamux` count each input from its
 `Segment` start, so inputs on different timelines line up, as with the running time in
-gst's muxers. `InputPriming` moves the frames, the SCTE-35 splice times and `hlssink`'s
-WebVTT cues move by the same time, and the `Segment` in force when the file opens is the
-one that counts (`m3194_mux_input_timelines`). An input whose frames decode or present
+gst's muxers. `InputPriming` moves the frames, and the SCTE-35 splice times and `hlssink`'s
+WebVTT cues move by the same time (`m3194_mux_input_timelines`). An input whose frames decode or present
 ahead of its segment start moves every input later by that much, so none moves against
 the others. The frames of an input that first arrives after a live file opened cannot
 move the ones already written: its frames presented ahead of the output's time 0 are
 dropped, as gst's `mpegtsmux` and `matroskamux` drop every frame ahead of its segment, and
 `flvmux` writes them at the segment start, as gst's does (`m2930_ts_flv_opening_decode_times`).
+
+A later `Segment` counts too, such as the one at an `#EXT-X-DISCONTINUITY` or at a
+loop. `FirstSegmentTimeline` in `mux.rs` moves the frames behind it onto the timeline
+of the input's first `Segment`, by the difference of their running times, so every
+input continues at the same time and the priming, edit list and codec delay come from the
+first `Segment` alone. All muxers go through it, `mp4mux`, `avimux`, `oggmux`,
+`mxfmux` and `splitmuxsink` included. A frame presented ahead of a later segment's
+start is dropped, except in `flvmux`, and `oggmux` numbers it by its samples as every
+other. A decode time never goes back behind the last one of the segment before, and in FLV and
+MP4 a presentation time does not either, so audio that overlaps the end of the segment before is written
+there. Audio in the other formats goes back by the overlap, as gst writes it
+(`m3239_later_segments_in_muxers`). `dashsink` and `hlssink` take their segments' times from the
+muxer ahead of them. A `Segment` that only lowers the start of the one in force changes
+no frame of the first segment.
 An audio track's priming in
 Matroska becomes its `CodecDelay` instead.
 `mpegtsmux` and `flvmux` count the opening frames back the same way

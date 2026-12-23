@@ -26,9 +26,10 @@ use alloc::vec::Vec;
 
 use g2g_core::log::Target;
 use g2g_core::{
-    g2g_error, AudioFormat, Caps, CapsConstraint, CapsSet, ConfigureOutcome, ElementMetadata,
-    Frame, FrameTiming, G2gError, InputAggregator, MultiInputElement, OutputSink, PipelinePacket,
-    PropError, PropValue, PropertySpec, TagNamespace, VideoCodec, ANY_CHANNELS, ANY_SAMPLE_RATE,
+    g2g_error, shifted_ns, AudioFormat, Caps, CapsConstraint, CapsSet, ConfigureOutcome,
+    ElementMetadata, Frame, FrameTiming, G2gError, InputAggregator, MultiInputElement,
+    OpenedSegment, OutputSink, PipelinePacket, PropError, PropValue, PropertySpec, Segment,
+    TagNamespace, VideoCodec, ANY_CHANNELS, ANY_SAMPLE_RATE,
 };
 
 use crate::livemux::{wall_clock_ns, LiveMuxDeadline, LIVE_MUX_PROPS};
@@ -177,10 +178,83 @@ pub(crate) fn every_track_header_ready<I, T>(
         .all(|(input, init)| init.is_some() || aggregator.is_ended(input))
 }
 
+// moves the frames behind an input's later `Segment`s onto the timeline of its first one, by running time as gst's muxers do
+#[derive(Debug, Clone)]
+pub(crate) struct FirstSegmentTimeline {
+    first: OpenedSegment,
+    // `None` while the first one is in force
+    later: Option<OpenedSegment>,
+    // on the timeline of the first segment, `None` before the first stamped frame
+    latest_decode_ns: Option<u64>,
+    // where the segments ahead of the one in force stopped decoding
+    earlier_decode_ns: u64,
+}
+
+impl Default for FirstSegmentTimeline {
+    fn default() -> Self {
+        Self {
+            first: OpenedSegment::new(Segment::new()),
+            later: None,
+            latest_decode_ns: None,
+            earlier_decode_ns: 0,
+        }
+    }
+}
+
+impl FirstSegmentTimeline {
+    pub(crate) fn note_segment(&mut self, segment: Segment) {
+        let Some(latest_decode_ns) = self.latest_decode_ns else {
+            self.first = OpenedSegment::new(segment);
+            return;
+        };
+        let in_force = self.later.as_mut().unwrap_or(&mut self.first);
+        if !in_force.take_lowered(segment) {
+            self.later = Some(OpenedSegment::new(segment));
+            self.earlier_decode_ns = latest_decode_ns;
+        }
+    }
+
+    pub(crate) fn first_start_ns(&self) -> u64 {
+        self.first.start_ns()
+    }
+
+    pub(crate) fn shift_ns(&self) -> i128 {
+        self.later
+            .map_or(0, |segment| segment.shift_onto(&self.first))
+    }
+
+    // gst's muxers but flvmux clip a frame ahead of its segment, the frames ahead of the first one are its priming
+    pub(crate) fn is_ahead_of_later_segment(&self, timing: &FrameTiming) -> bool {
+        self.later
+            .zip(timing.pts())
+            .is_some_and(|(segment, pts_ns)| pts_ns < segment.start_ns())
+    }
+
+    pub(crate) fn move_to_first_segment(&mut self, timing: &mut FrameTiming) {
+        let Some(pts_ns) = timing.pts() else {
+            return;
+        };
+        if self.later.is_some() {
+            let shift_ns = self.shift_ns();
+            timing.pts_ns = shifted_ns(pts_ns, shift_ns);
+            timing.map_dts(|dts_ns| shifted_ns(dts_ns, shift_ns).max(self.earlier_decode_ns));
+        }
+        let decode_ns = timing.dts().unwrap_or(timing.pts_ns);
+        self.latest_decode_ns = self.latest_decode_ns.max(Some(decode_ns));
+    }
+
+    // for a format whose presentation times cannot go back either
+    pub(crate) fn hold_behind_earlier_segments(&self, timing: &mut FrameTiming) {
+        if let Some(pts_ns) = timing.pts() {
+            timing.pts_ns = pts_ns.max(self.earlier_decode_ns);
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct InputPriming {
     first_media_ns: Vec<Option<u64>>,
-    segment_start_ns: Vec<u64>,
+    timelines: Vec<FirstSegmentTimeline>,
     #[cfg(feature = "std")]
     segment_stop_ns: Vec<Option<u64>>,
     // what a track's time 0 is on its input's timeline, settled by the input's first frame
@@ -191,16 +265,11 @@ impl InputPriming {
     pub(crate) fn new(inputs: usize) -> Self {
         Self {
             first_media_ns: vec![None; inputs],
-            segment_start_ns: vec![0; inputs],
+            timelines: vec![FirstSegmentTimeline::default(); inputs],
             #[cfg(feature = "std")]
             segment_stop_ns: vec![None; inputs],
             track_zero_ns: vec![None; inputs],
         }
-    }
-
-    #[cfg(feature = "std")]
-    pub(crate) fn note_segment_stop(&mut self, input: usize, stop_ns: Option<u64>) {
-        self.segment_stop_ns[input] = stop_ns;
     }
 
     // the part of a frame's duration past its input's segment stop, before `move_to_track_time`
@@ -215,16 +284,30 @@ impl InputPriming {
             .min(duration_ns)
     }
 
-    pub(crate) fn note_segment_start(&mut self, input: usize, start_ns: u64) {
-        self.segment_start_ns[input] = start_ns;
+    pub(crate) fn note_segment(&mut self, input: usize, segment: Segment) {
+        self.timelines[input].note_segment(segment);
+        #[cfg(feature = "std")]
+        {
+            self.segment_stop_ns[input] = segment.stop;
+        }
     }
 
     pub(crate) fn note_frame(&mut self, input: usize, media_ns: u64) {
         self.first_media_ns[input].get_or_insert(media_ns);
     }
 
+    pub(crate) fn timeline(&mut self, input: usize) -> &mut FirstSegmentTimeline {
+        &mut self.timelines[input]
+    }
+
     // inputs on different timelines line up where their segments start, as in gst's muxers
     pub(crate) fn move_to_track_time(&mut self, input: usize, timing: &mut FrameTiming) {
+        self.timelines[input].move_to_first_segment(timing);
+        self.count_from_track_zero(input, timing);
+    }
+
+    // after `move_to_first_segment`
+    pub(crate) fn count_from_track_zero(&mut self, input: usize, timing: &mut FrameTiming) {
         let Some(pts_ns) = timing.pts() else {
             return;
         };
@@ -235,15 +318,16 @@ impl InputPriming {
         timing.map_dts(|dts_ns| dts_ns.saturating_sub(zero_ns));
     }
 
-    // how far the segment start is past the track's time 0, below 0 when a later segment starts earlier
+    // how far the first segment's start is past the track's time 0, below 0 when the start was lowered
     pub(crate) fn segment_lead_ns(&self, input: usize) -> Option<i128> {
         self.track_zero_ns[input]
-            .map(|zero_ns| i128::from(self.segment_start_ns[input]) - i128::from(zero_ns))
+            .map(|zero_ns| i128::from(self.segment_start_ns(input)) - i128::from(zero_ns))
     }
 
-    // the segment start until the input's first frame settles it
-    pub(crate) fn track_zero_ns(&self, input: usize) -> u64 {
-        self.track_zero_ns[input].unwrap_or(self.segment_start_ns[input])
+    // what puts a timestamp under the segment in force on its track's timeline
+    pub(crate) fn track_shift_ns(&self, input: usize) -> i128 {
+        let zero_ns = self.track_zero_ns[input].unwrap_or(self.segment_start_ns(input));
+        self.timelines[input].shift_ns() - i128::from(zero_ns)
     }
 
     #[cfg(feature = "metadata")]
@@ -254,18 +338,23 @@ impl InputPriming {
     // how long after its segment start an input's first frame comes, `None` before that frame
     #[cfg(feature = "std")]
     pub(crate) fn lateness_ns(&self, input: usize) -> Option<u64> {
-        self.first_media_ns[input].map(|first| first.saturating_sub(self.segment_start_ns[input]))
+        self.first_media_ns[input].map(|first| first.saturating_sub(self.segment_start_ns(input)))
     }
 
     // the timestamp an input's track counts its media from, priming included
     pub(crate) fn media_zero_ns(&self, input: usize) -> u64 {
-        self.segment_start_ns[input].saturating_sub(self.priming_ns(input))
+        self.segment_start_ns(input)
+            .saturating_sub(self.priming_ns(input))
     }
 
     pub(crate) fn priming_ns(&self, input: usize) -> u64 {
         self.first_media_ns[input].map_or(0, |first_ns| {
-            self.segment_start_ns[input].saturating_sub(first_ns)
+            self.segment_start_ns(input).saturating_sub(first_ns)
         })
+    }
+
+    fn segment_start_ns(&self, input: usize) -> u64 {
+        self.timelines[input].first_start_ns()
     }
 }
 

@@ -248,8 +248,8 @@ impl OpenedSegment {
     }
 }
 
-#[cfg(all(feature = "std", feature = "runtime"))]
-pub(crate) fn shifted_ns(ns: u64, shift_ns: i128) -> u64 {
+#[doc(hidden)]
+pub fn shifted_ns(ns: u64, shift_ns: i128) -> u64 {
     u64::try_from((i128::from(ns) + shift_ns).max(0)).unwrap_or(u64::MAX)
 }
 

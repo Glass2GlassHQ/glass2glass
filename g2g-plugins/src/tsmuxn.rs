@@ -1436,8 +1436,8 @@ impl TsMux {
                 |_| true,
             );
         }
-        let shift_ns = self.composition_delay.output_delay_ns(input)
-            - i128::from(self.priming.track_zero_ns(input));
+        let shift_ns =
+            self.composition_delay.output_delay_ns(input) + self.priming.track_shift_ns(input);
         if shift_ns != 0 {
             crate::scte35::shift_splice_info(&mut frame, shift_ns)?;
         }
@@ -1779,6 +1779,13 @@ impl MultiInputElement for TsMux {
                             &[],
                         )?;
                     }
+                    if self
+                        .priming
+                        .timeline(input)
+                        .is_ahead_of_later_segment(&frame.timing)
+                    {
+                        return Ok(());
+                    }
                     self.priming.move_to_track_time(input, &mut frame.timing);
                     self.deadline.note_arrival(input, &frame, now_ns);
                     self.composition_delay.push(input, frame);
@@ -1799,7 +1806,7 @@ impl MultiInputElement for TsMux {
                 // container carries its own timestamps, so it is consumed rather
                 // than forwarded into the byte stream.
                 PipelinePacket::Segment(segment) => {
-                    self.priming.note_segment_start(input, segment.start);
+                    self.priming.note_segment(input, segment);
                     return Ok(());
                 }
                 PipelinePacket::Tags { tags, scope } => {

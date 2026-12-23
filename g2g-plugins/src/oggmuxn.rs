@@ -71,7 +71,8 @@ use g2g_core::{
 use crate::livemux::{wall_clock_ns, LiveMuxDeadline, LIVE_MUX_LATENCY_PROPERTY};
 use crate::mux::{
     audio_header_config, audio_track_params, every_track_header_ready, is_audio_config_packet,
-    refused_input, require_header_config_at_end, vorbis_headers, CODEC_CONFIG,
+    refused_input, require_header_config_at_end, vorbis_headers, FirstSegmentTimeline,
+    CODEC_CONFIG,
 };
 use crate::ogg::{OggPageWriter, VorbisLapping, VorbisTiming};
 use crate::opusparse::{
@@ -465,6 +466,7 @@ pub struct OggMuxN {
     streams: Vec<OggStreamMux>,
     /// Per-input packet buffer; releases the globally earliest-PTS packet.
     agg: InputAggregator<Frame>,
+    timelines: Vec<FirstSegmentTimeline>,
     deadline: LiveMuxDeadline,
     /// Serial of the first stream; pad `i` takes `serial + i`.
     serial: u32,
@@ -494,6 +496,7 @@ impl OggMuxN {
                 .map(|i| OggStreamMux::new(serial_for(DEFAULT_SERIAL, i)))
                 .collect(),
             agg: InputAggregator::new(inputs),
+            timelines: alloc::vec![FirstSegmentTimeline::default(); inputs],
             deadline: LiveMuxDeadline::default(),
             serial: DEFAULT_SERIAL,
             headers_written: false,
@@ -725,8 +728,7 @@ impl MultiInputElement for OggMuxN {
         Box::pin(async move {
             let now_ns = wall_clock_ns();
             match packet {
-                PipelinePacket::DataFrame(frame) => {
-                    self.deadline.note_arrival(input, &frame, now_ns);
+                PipelinePacket::DataFrame(mut frame) => {
                     let slice = frame
                         .domain
                         .require_system_slice(g2g_core::log::short_type_name::<Self>())?;
@@ -740,6 +742,8 @@ impl MultiInputElement for OggMuxN {
                         self.streams[input].push_header(slice);
                         return Ok(());
                     }
+                    self.timelines[input].move_to_first_segment(&mut frame.timing);
+                    self.deadline.note_arrival(input, &frame, now_ns);
                     self.agg.push(input, frame);
                 }
                 // A per-input Eos lets the merge release packets held waiting on
@@ -770,6 +774,7 @@ impl MultiInputElement for OggMuxN {
                 // container carries its own timestamps, so it is consumed rather
                 // than forwarded into the byte stream.
                 PipelinePacket::Segment(segment) => {
+                    self.timelines[input].note_segment(segment);
                     // a changed segment after audio on a lone pad opens the next link of a chained file (M858)
                     // a grouped link closes as a whole, with other pads' packets still queued in the merge
                     let boundary = self.inputs == 1

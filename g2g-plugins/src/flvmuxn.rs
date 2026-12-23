@@ -632,7 +632,10 @@ impl FlvMuxN {
                     }
                 }
                 self.config_changes.note_received(input);
-                self.priming.move_to_track_time(input, &mut frame.timing);
+                let timeline = self.priming.timeline(input);
+                timeline.move_to_first_segment(&mut frame.timing);
+                timeline.hold_behind_earlier_segments(&mut frame.timing);
+                self.priming.count_from_track_zero(input, &mut frame.timing);
                 self.deadline.note_arrival(input, &frame, now_ns);
                 self.composition_delay.push(input, frame);
             }
@@ -654,7 +657,7 @@ impl FlvMuxN {
             // container carries its own timestamps, so it is consumed rather
             // than forwarded into the byte stream.
             PipelinePacket::Segment(segment) => {
-                self.priming.note_segment_start(input, segment.start);
+                self.priming.note_segment(input, segment);
                 return Ok(());
             }
             PipelinePacket::Tick => {}

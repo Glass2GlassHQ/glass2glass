@@ -523,6 +523,13 @@ impl MultiInputElement for PsMux {
             match packet {
                 PipelinePacket::DataFrame(mut frame) => {
                     self.check_aac_framing(input, &frame)?;
+                    if self
+                        .priming
+                        .timeline(input)
+                        .is_ahead_of_later_segment(&frame.timing)
+                    {
+                        return Ok(());
+                    }
                     self.priming.move_to_track_time(input, &mut frame.timing);
                     self.deadline.note_arrival(input, &frame, now_ns);
                     self.composition_delay.push(input, frame);
@@ -533,7 +540,7 @@ impl MultiInputElement for PsMux {
                 }
                 PipelinePacket::Tick => {}
                 PipelinePacket::Segment(segment) => {
-                    self.priming.note_segment_start(input, segment.start);
+                    self.priming.note_segment(input, segment);
                     return Ok(());
                 }
                 PipelinePacket::CapsChanged(_) | PipelinePacket::Tags { .. } => return Ok(()),

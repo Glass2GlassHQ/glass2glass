@@ -30,7 +30,10 @@ use crate::jpeg2000::{
 use crate::livemux::{wall_clock_ns, LiveMuxDeadline, LIVE_MUX_LATENCY_PROPERTY};
 use crate::matroska::{has_prores_frame_header, prores_frame_with_header, PRORES_FRAME_HEADER_LEN};
 use crate::mpeg2video::{parse_sequence_header, sequence_colorimetry, sequence_profile};
-use crate::mux::{push_muxed_bytes, push_muxed_overwrite, refused_input, refused_input_because};
+use crate::mux::{
+    push_muxed_bytes, push_muxed_overwrite, refused_input, refused_input_because,
+    FirstSegmentTimeline,
+};
 use crate::mxf::{Rational, PRORES_CODING};
 use crate::mxfd10::{D10Format, D10_SOUND_RATE_HZ, MAX_D10_SOUND_CHANNELS};
 use crate::mxfwrite::{
@@ -255,6 +258,7 @@ pub struct MxfMux {
     routes: Vec<Route>,
     picture: Option<PictureTrack>,
     sounds: Vec<SoundTrack>,
+    timelines: Vec<FirstSegmentTimeline>,
     start_ns: Option<u64>,
     writer: Option<MxfWriter>,
     finished: bool,
@@ -272,6 +276,7 @@ impl MxfMux {
             routes: Vec::new(),
             picture: None,
             sounds: Vec::new(),
+            timelines: alloc::vec![FirstSegmentTimeline::default(); inputs],
             start_ns: None,
             writer: None,
             finished: false,
@@ -1195,8 +1200,13 @@ impl MultiInputElement for MxfMux {
         Box::pin(async move {
             let now_ns = wall_clock_ns();
             match packet {
-                PipelinePacket::DataFrame(frame) => {
+                PipelinePacket::DataFrame(mut frame) => {
                     self.route_inputs()?;
+                    let timeline = &mut self.timelines[input];
+                    if timeline.is_ahead_of_later_segment(&frame.timing) {
+                        return Ok(());
+                    }
+                    timeline.move_to_first_segment(&mut frame.timing);
                     self.deadline.note_arrival(input, &frame, now_ns);
                     self.accept(input, frame)?;
                 }
@@ -1205,9 +1215,11 @@ impl MultiInputElement for MxfMux {
                     self.end_input(input)?;
                 }
                 PipelinePacket::Tick => {}
-                PipelinePacket::CapsChanged(_)
-                | PipelinePacket::Segment(_)
-                | PipelinePacket::Tags { .. } => return Ok(()),
+                PipelinePacket::Segment(segment) => {
+                    self.timelines[input].note_segment(segment);
+                    return Ok(());
+                }
+                PipelinePacket::CapsChanged(_) | PipelinePacket::Tags { .. } => return Ok(()),
                 other => {
                     out.push(other).await?;
                     return Ok(());

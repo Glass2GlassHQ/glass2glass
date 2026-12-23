@@ -64,6 +64,7 @@ use crate::hls::{
 };
 use crate::mp4box::{boxes, find_box, mp4_box, protected_entry_sinf, sample_entries};
 use crate::multifilesink::expand;
+use crate::mux::FirstSegmentTimeline;
 use crate::subparse::{write_cue_block, WEBVTT_HEADER};
 use crate::textencoding::{base64_encode, hex_encode};
 use crate::tssegment::{TsSegment, TsSegmenter};
@@ -101,7 +102,7 @@ pub struct HlsSink {
     cue_window_start_ns: u64,
     last_cue_end_ns: u64,
     // the muxer of the media playlist counts from its segment start too
-    cue_segment_start_ns: u64,
+    cue_timeline: FirstSegmentTimeline,
     fmp4: Fmp4Segmenter,
     written_init_segment: Option<InitSegment>,
     playlist: MediaPlaylist,
@@ -216,7 +217,7 @@ impl HlsSink {
             open_cues: Vec::new(),
             cue_window_start_ns: 0,
             last_cue_end_ns: 0,
-            cue_segment_start_ns: 0,
+            cue_timeline: FirstSegmentTimeline::default(),
             fmp4: Fmp4Segmenter::default(),
             written_init_segment: None,
             part_target_ms: 0,
@@ -849,10 +850,12 @@ impl HlsSink {
     }
 
     // windows are cut on time, not on cues, so the playlist also covers the gaps between cues
-    fn push_cue(&mut self, text: &[u8], timing: &FrameTiming) -> Result<(), G2gError> {
+    fn push_cue(&mut self, text: &[u8], mut timing: FrameTiming) -> Result<(), G2gError> {
+        self.cue_timeline.move_to_first_segment(&mut timing);
+        let segment_start_ns = self.cue_timeline.first_start_ns();
         let end_ns = timing.pts_ns.saturating_add(timing.duration_ns);
-        let end_ns = end_ns.saturating_sub(self.cue_segment_start_ns);
-        let pts_ns = timing.pts_ns.saturating_sub(self.cue_segment_start_ns);
+        let end_ns = end_ns.saturating_sub(segment_start_ns);
+        let pts_ns = timing.pts_ns.saturating_sub(segment_start_ns);
         let target = self.target_duration_ns();
         while target > 0 && pts_ns >= self.cue_window_start_ns.saturating_add(target) {
             self.close_cue_window(target)?;
@@ -1057,7 +1060,7 @@ impl AsyncElement for HlsSink {
                             }
                         }
                         SegmentFormat::Fmp4 => self.push_bmff(slice)?,
-                        SegmentFormat::WebVtt => self.push_cue(slice, &timing)?,
+                        SegmentFormat::WebVtt => self.push_cue(slice, timing)?,
                     }
                 }
                 PipelinePacket::Eos => {
@@ -1081,12 +1084,7 @@ impl AsyncElement for HlsSink {
                         self.write_i_frame_playlist()?;
                     }
                 }
-                PipelinePacket::Segment(segment) => {
-                    let cue_written = self.last_cue_end_ns > 0;
-                    if !cue_written {
-                        self.cue_segment_start_ns = segment.start;
-                    }
-                }
+                PipelinePacket::Segment(segment) => self.cue_timeline.note_segment(segment),
                 PipelinePacket::CapsChanged(c) => {
                     self.segment_format = Some(segment_format_of(&c)?);
                 }

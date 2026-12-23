@@ -36,7 +36,7 @@ use crate::livemux::{wall_clock_ns, LiveMuxDeadline, LIVE_MUX_PROPS};
 use crate::avi::{AviWriteStream, AviWriter};
 use crate::mux::{
     audio_layout_changed, audio_track_params, refused_input, refused_input_because,
-    AudioTrackParams,
+    AudioTrackParams, FirstSegmentTimeline,
 };
 use g2g_core::log::short_type_name;
 
@@ -216,6 +216,7 @@ fn file_frame(bytes: Vec<u8>) -> Frame {
 pub struct AviMux {
     stream: Option<AviWriteStream>,
     writer: Option<AviWriter>,
+    timeline: FirstSegmentTimeline,
     finished: bool,
 }
 
@@ -303,7 +304,11 @@ impl AsyncElement for AviMux {
     ) -> Self::ProcessFuture<'a> {
         Box::pin(async move {
             match packet {
-                PipelinePacket::DataFrame(frame) => {
+                PipelinePacket::DataFrame(mut frame) => {
+                    if self.timeline.is_ahead_of_later_segment(&frame.timing) {
+                        return Ok(());
+                    }
+                    self.timeline.move_to_first_segment(&mut frame.timing);
                     let stream = self.stream.clone().ok_or(G2gError::NotConfigured)?;
                     let slice = frame
                         .domain
@@ -332,7 +337,7 @@ impl AsyncElement for AviMux {
                     }
                 }
                 // A muxed container carries its own timing.
-                PipelinePacket::Segment(_) => {}
+                PipelinePacket::Segment(segment) => self.timeline.note_segment(segment),
                 other => {
                     out.push(other).await?;
                 }
@@ -368,6 +373,7 @@ pub struct AviMuxN {
     /// Per pad, the stream its caps described; `None` until it configures.
     streams: Vec<Option<AviWriteStream>>,
     aggregator: InputAggregator<Frame>,
+    timelines: Vec<FirstSegmentTimeline>,
     writer: Option<AviWriter>,
     finished: bool,
     deadline: LiveMuxDeadline,
@@ -380,6 +386,7 @@ impl AviMuxN {
             inputs,
             streams: alloc::vec![None; inputs],
             aggregator: InputAggregator::new(inputs),
+            timelines: alloc::vec![FirstSegmentTimeline::default(); inputs],
             writer: None,
             finished: false,
             deadline: LiveMuxDeadline::default(),
@@ -517,7 +524,12 @@ impl MultiInputElement for AviMuxN {
         Box::pin(async move {
             let now_ns = wall_clock_ns();
             match packet {
-                PipelinePacket::DataFrame(frame) => {
+                PipelinePacket::DataFrame(mut frame) => {
+                    let timeline = &mut self.timelines[input];
+                    if timeline.is_ahead_of_later_segment(&frame.timing) {
+                        return Ok(());
+                    }
+                    timeline.move_to_first_segment(&mut frame.timing);
                     self.deadline.note_arrival(input, &frame, now_ns);
                     self.aggregator.push(input, frame);
                 }
@@ -534,8 +546,10 @@ impl MultiInputElement for AviMuxN {
                     }
                     return Ok(());
                 }
-                // A muxed container carries its own timing.
-                PipelinePacket::Segment(_) => return Ok(()),
+                PipelinePacket::Segment(segment) => {
+                    self.timelines[input].note_segment(segment);
+                    return Ok(());
+                }
                 other => {
                     out.push(other).await?;
                     return Ok(());

@@ -1228,6 +1228,13 @@ impl MultiInputElement for MkvMuxN {
                             return Ok(());
                         }
                     }
+                    if self
+                        .priming
+                        .timeline(input)
+                        .is_ahead_of_later_segment(&frame.timing)
+                    {
+                        return Ok(());
+                    }
                     let timing = &mut frame.timing;
                     let past_stop_ns =
                         self.priming
@@ -1262,8 +1269,7 @@ impl MultiInputElement for MkvMuxN {
                 // track's first frame becomes the track's `CodecDelay`, and its stop
                 // trims the frame it falls in.
                 PipelinePacket::Segment(seg) => {
-                    self.priming.note_segment_start(input, seg.start);
-                    self.priming.note_segment_stop(input, seg.stop);
+                    self.priming.note_segment(input, seg);
                     return Ok(());
                 }
                 PipelinePacket::Tick => {}
