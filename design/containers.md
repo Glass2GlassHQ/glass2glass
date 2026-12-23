@@ -2975,7 +2975,8 @@ from the `image_hasher` crate that gst's element uses, so `hash-algo` and
 is at or below the threshold it posts `BusMessage::VideoCompare` with the distance
 of every input. A reference frame waits until each other input has reached its
 timestamp or ended, and an input that ended keeps its last frame, so one still
-image can be looked for in a whole stream without `imagefreeze`. All inputs must
+image can be looked for in a whole stream without `imagefreeze`. A `Gap` on another
+input counts as time in which its frame stays the same. All inputs must
 have one size. gst's `dssim` algorithm is left out: `dssim-core` is AGPL.
 
 ## colordetect

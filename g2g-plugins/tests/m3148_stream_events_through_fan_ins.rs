@@ -266,12 +266,6 @@ const KNOWN: &[Known<Scenario>] = &[
     ),
     known("smpte", Scenario::Gap, Every, Deliberate(OwnTimeline)),
     known("streammux", Scenario::Gap, Every, Deliberate(OwnTimeline)),
-    known(
-        "videocompare",
-        Scenario::Gap,
-        Every,
-        Deliberate(OwnTimeline),
-    ),
 ];
 
 #[test]

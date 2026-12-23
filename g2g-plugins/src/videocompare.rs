@@ -80,7 +80,8 @@ pub struct VideoCompare {
     max_distance: f64,
     geometry: Vec<Option<InputGeometry>>,
     reference_caps: Option<Caps>,
-    waiting: VecDeque<Frame>,
+    // the reference's frames, segments and gaps
+    waiting: VecDeque<PipelinePacket>,
     compared: Vec<ComparedInput>,
     bus: Option<BusHandle>,
     log_name: LogName,
@@ -183,20 +184,24 @@ impl VideoCompare {
     }
 
     async fn release_compared(&mut self, out: &mut dyn OutputSink) -> Result<(), G2gError> {
-        while let Some(frame) = self.waiting.pop_front_if(|frame| {
-            self.compared
+        while let Some(packet) = self.waiting.pop_front_if(|packet| match packet {
+            PipelinePacket::DataFrame(frame) => self
+                .compared
                 .iter()
-                .all(|input| input.has_reached(frame.timing.pts_ns))
+                .all(|input| input.has_reached(frame.timing.pts_ns)),
+            _ => true,
         }) {
-            self.compare(&frame)?;
-            out.push(PipelinePacket::DataFrame(frame)).await?;
+            if let PipelinePacket::DataFrame(frame) = &packet {
+                self.compare(frame)?;
+            }
+            out.push(packet).await?;
         }
         Ok(())
     }
 
     fn take_frame(&mut self, input: usize, frame: Frame) -> Result<(), G2gError> {
         if input == REFERENCE {
-            self.waiting.push_back(frame);
+            self.waiting.push_back(PipelinePacket::DataFrame(frame));
             return Ok(());
         }
         let hash = self.hash(input, &frame)?;
@@ -315,8 +320,19 @@ impl MultiInputElement for VideoCompare {
                     out.push(PipelinePacket::Flush).await?;
                 }
                 PipelinePacket::Flush => self.compared[input - 1] = ComparedInput::default(),
-                PipelinePacket::Segment(segment) if input == REFERENCE => {
-                    out.push(PipelinePacket::Segment(segment)).await?;
+                PipelinePacket::Segment(_) | PipelinePacket::Gap { .. } if input == REFERENCE => {
+                    self.waiting.push_back(packet);
+                    self.release_compared(out).await?;
+                }
+                // no new picture comes before the end of the gap
+                PipelinePacket::Gap {
+                    pts_ns,
+                    duration_ns,
+                } => {
+                    let compared = &mut self.compared[input - 1];
+                    let last_ns = pts_ns.saturating_add(duration_ns).saturating_sub(1);
+                    compared.newest_pts_ns = compared.newest_pts_ns.max(Some(last_ns));
+                    self.release_compared(out).await?;
                 }
                 tags @ PipelinePacket::Tags { .. } if input == REFERENCE => {
                     out.push(tags).await?;
