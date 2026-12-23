@@ -18,8 +18,8 @@
 //! `reduced_still_picture_header`, then walks the operating-points loop (with the
 //! optional `timing_info` / `decoder_model_info` / `initial_display_delay`
 //! sub-structures) to reach the `frame_width_bits` / `frame_height_bits` sizing
-//! and the variable-width size fields. The header's `timing_info` is skipped, so
-//! refined caps carry the frame rate an upstream `CapsChanged` declared, else
+//! and the variable-width size fields. Refined caps carry the frame rate an
+//! upstream `CapsChanged` declared, else the header's `timing_info`, else
 //! `Rate::Any`.
 //! Frames without a sequence-header OBU forward without a caps change.
 //!
@@ -32,6 +32,8 @@
 //! delimiters, a raw `.obu` file read in arbitrary chunks, is split into one
 //! temporal unit per `DataFrame`. Input without delimiters (the container
 //! mappings strip them) already arrives one unit per buffer and passes through.
+//! The split units are flagged as keyframes, and the ones their source left
+//! unstamped are timed one frame period apart.
 
 use core::future::Future;
 use core::pin::Pin;
@@ -39,7 +41,7 @@ use core::pin::Pin;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
-use g2g_core::caps::framerate_q16_from_fraction;
+use g2g_core::caps::{framerate_q16_from_fraction, framerate_q16_period_ns};
 
 use g2g_core::frame::Frame;
 use g2g_core::{
@@ -50,6 +52,7 @@ use g2g_core::{
 
 use crate::access_unit::{lowers_start, CapsRefinement};
 use crate::annexb::BitReader;
+use crate::video_pts_synth::source_pts;
 
 /// `OBU_SEQUENCE_HEADER` type, the only OBU carrying frame geometry.
 pub(crate) const OBU_SEQUENCE_HEADER: u8 = 1;
@@ -75,6 +78,8 @@ pub struct Av1Parse {
     // `Some` once the first buffer opened an Annex B temporal unit
     annexb: Option<AnnexBFramer>,
     first_buffer_seen: bool,
+    clock: TemporalUnitClock,
+    frame_period_ns: Option<u64>,
     reframed_sequence: u64,
     last_segment: Option<Segment>,
     #[cfg(feature = "metadata")]
@@ -111,11 +116,16 @@ impl Av1Parse {
         let Some(info) = extract_seq_header(temporal_unit) else {
             return Ok(());
         };
+        let framerate = self.caps.framerate(info.framerate_q16);
+        self.frame_period_ns = match framerate {
+            Rate::Fixed(q16) => framerate_q16_period_ns(q16),
+            _ => None,
+        };
         let new_caps = Caps::CompressedVideo {
             codec: VideoCodec::Av1,
             width: Dim::Fixed(info.width),
             height: Dim::Fixed(info.height),
-            framerate: self.caps.framerate(info.framerate_q16),
+            framerate,
             colorimetry: self.caps.colorimetry(info.colorimetry),
             // AV1 has no sample aspect field, the container's ratio passes through
             pixel_aspect: self.caps.pixel_aspect(g2g_core::PixelAspect::Any),
@@ -127,17 +137,21 @@ impl Av1Parse {
     async fn emit_temporal_unit(
         &mut self,
         temporal_unit: Vec<u8>,
-        timing: FrameTiming,
+        input_timing: FrameTiming,
         out: &mut dyn OutputSink,
     ) -> Result<(), G2gError> {
         self.refine_caps(&temporal_unit, out).await?;
+        let timing = FrameTiming {
+            keyframe: av1_keyframe(&temporal_unit),
+            ..self.clock.stamp(input_timing, self.frame_period_ns)
+        };
         #[cfg(feature = "metadata")]
         let info = metadata_obu_info(&temporal_unit);
         #[allow(unused_mut)]
         let mut frame = Frame::from_system_bytes(temporal_unit, timing, self.reframed_sequence);
         #[cfg(feature = "metadata")]
         {
-            frame.meta = self.input_stamps.take(timing.pts_ns).meta;
+            frame.meta = self.input_stamps.take(input_timing.pts_ns).meta;
             self.bitstream_meta.attach(&mut frame, info);
         }
         self.reframed_sequence += 1;
@@ -256,6 +270,7 @@ impl AsyncElement for Av1Parse {
                 PipelinePacket::Flush => {
                     self.caps.forget();
                     self.framer = TemporalUnitFramer::default();
+                    self.clock = TemporalUnitClock::default();
                     self.last_segment = None;
                     if let Some(annexb) = self.annexb.as_mut() {
                         *annexb = AnnexBFramer::default();
@@ -820,6 +835,48 @@ struct TemporalUnitFramer {
 }
 
 type FramedTemporalUnit = (Vec<u8>, FrameTiming);
+
+// AV1 shows one picture per temporal unit, in coded order
+#[derive(Debug)]
+struct TemporalUnitClock {
+    latest_stamp_ns: Option<u64>,
+    next_pts_ns: Option<u64>,
+}
+
+impl Default for TemporalUnitClock {
+    fn default() -> Self {
+        Self {
+            latest_stamp_ns: None,
+            next_pts_ns: Some(0),
+        }
+    }
+}
+
+impl TemporalUnitClock {
+    fn stamp(&mut self, input: FrameTiming, frame_period_ns: Option<u64>) -> FrameTiming {
+        // a source that has stamped a buffer above 0 is not a byte source
+        let stamp = if self.latest_stamp_ns.is_some() {
+            input.pts()
+        } else {
+            source_pts(input.pts_ns)
+        };
+        // the later units of one buffer carry its stamp again
+        let new_stamp = stamp.filter(|_| stamp != self.latest_stamp_ns);
+        self.latest_stamp_ns = new_stamp.or(self.latest_stamp_ns);
+        let pts_ns = new_stamp.or(self.next_pts_ns);
+        self.next_pts_ns = pts_ns
+            .zip(frame_period_ns)
+            .map(|(pts_ns, period_ns)| pts_ns.saturating_add(period_ns));
+        if new_stamp.is_some() {
+            return input;
+        }
+        FrameTiming {
+            pts_ns: pts_ns.unwrap_or(FrameTiming::PTS_NONE),
+            dts_ns: FrameTiming::DTS_NONE,
+            ..input
+        }
+    }
+}
 
 impl TemporalUnitFramer {
     fn push(

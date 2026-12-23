@@ -2590,7 +2590,10 @@ buffers open on a delimiter twice in a row (IVF, MPEG-TS) counts as already
 unit-aligned and is no longer held back. Input with no delimiters at all (the
 MP4 and Matroska mappings strip them) passes through untouched. An OBU without
 a size field, or one coding a size past 16 MiB, fails the stream, as does a held
-unit growing past 16 MiB.
+unit growing past 16 MiB. Each split unit gets a keyframe flag. A unit its source
+left unstamped is timed one frame period after the one before it, from the upstream
+rate or the sequence header's `timing_info`. The first one is at 0, and without a rate
+the later ones stay unset.
 
 The Annex B format (AV1 spec annex B, gst's `stream-format=annexb`) instead
 prefixes each temporal unit, frame unit and OBU with a leb128 length, and its OBUs
