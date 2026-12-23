@@ -6,6 +6,12 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M2970: `mfh264dec` and `mfh265dec` decode in low latency mode by default, `low-latency=false` turns it off.
+- M2969: `mfh264dec` and `mfh265dec` output the cropped picture, and `mfh265dec` opens the Store's HEVC decoder.
+- M2968: `mfh264dec` and `mfh265dec` keep the input timestamp instead of rounding it to 100 ns.
+- M2967: `h264parse` stamps the fields of a POC type 2 stream half a frame period apart.
+- M2966: `d3d12h264dec` and `vulkanvideodec` decode H.264 field pictures (PAFF).
+- M2965: `d3d12h264dec` and `vulkanvideodec` decode H.264 with custom scaling matrices.
 - M3030: `gopbuffer` holds a minimum duration of encoded video, cut at keyframes.
 - M3029: `3gppmux` writes 3GP files.
 - M3028: `mxfmux` writes OP1a MXF files with H.264 or MPEG-2 video and PCM audio.
