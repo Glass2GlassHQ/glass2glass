@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: MPL-2.0
 
-use core::ops::Deref;
+use core::ops::{Deref, DerefMut};
 
 use g2g_core::runtime::TimelineTracker;
 use g2g_core::{AsyncElement, Caps, ConfigureOutcome, G2gError, OutputSink, PipelinePacket};
@@ -46,5 +46,11 @@ impl<E> Deref for RunnerOrder<E> {
 
     fn deref(&self) -> &E {
         &self.element
+    }
+}
+
+impl<E> DerefMut for RunnerOrder<E> {
+    fn deref_mut(&mut self) -> &mut E {
+        &mut self.element
     }
 }

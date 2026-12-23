@@ -6,10 +6,13 @@
 
 #[path = "common/collect_sink.rs"]
 mod collect_sink;
+#[path = "common/runner_order.rs"]
+mod runner_order;
 
 use collect_sink::CollectSink;
 use g2g_core::frame::{Frame, FrameTiming, PipelinePacket};
 use g2g_core::{AsyncElement, AudioFormat, Caps, ChannelLayout};
+use runner_order::RunnerOrder;
 
 const SAMPLE_RATE: u32 = 48_000;
 const BUFFER_SAMPLES: usize = 4_800;
@@ -18,7 +21,7 @@ const BUFFERS: u64 = 5;
 const AAC_FRAME_NS: u64 = 1_024 * 1_000_000_000 / SAMPLE_RATE as u64;
 
 async fn encode(
-    encoder: &mut impl AsyncElement,
+    encoder: &mut RunnerOrder<impl AsyncElement>,
     start_ns: u64,
     end: PipelinePacket,
     sink: &mut CollectSink,
@@ -48,7 +51,7 @@ fn unit_times(packets: &[PipelinePacket]) -> Vec<u64> {
         .collect()
 }
 
-async fn assert_keeps_input_timestamps(mut encoder: impl AsyncElement) {
+async fn assert_keeps_input_timestamps(encoder: impl AsyncElement) {
     const FIRST_START_NS: u64 = 1_400_000_000;
     const SEEK_TARGET_NS: u64 = 700_000_000;
     // an encoder adds a partial unit and its delay
@@ -59,6 +62,7 @@ async fn assert_keeps_input_timestamps(mut encoder: impl AsyncElement) {
         sample_rate: SAMPLE_RATE,
         channel_layout: ChannelLayout::UNSPECIFIED,
     };
+    let mut encoder = RunnerOrder::new(encoder);
     encoder.configure_pipeline(&caps).expect("configure");
     let mut sink = CollectSink::default();
     encode(

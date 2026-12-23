@@ -8,6 +8,8 @@
 mod collect_sink;
 #[path = "common/launch.rs"]
 mod launch;
+#[path = "common/runner_order.rs"]
+mod runner_order;
 
 use std::future::{ready, Future, Ready};
 use std::pin::Pin;
@@ -16,13 +18,14 @@ use collect_sink::CollectSink;
 use g2g_core::frame::{Frame, FrameTiming, PipelinePacket};
 use g2g_core::runtime::{run_muxer_sink, DynSourceLoop, SourceLoop};
 use g2g_core::{
-    AsyncElement, AudioFormat, Caps, ChannelLayout, ConfigureOutcome, G2gError, MultiInputElement,
-    OutputSink, PipelineClock,
+    AudioFormat, Caps, ChannelLayout, ConfigureOutcome, G2gError, MultiInputElement, OutputSink,
+    PipelineClock,
 };
 use g2g_plugins::audiomixer::AudioMixer;
 use g2g_plugins::audioresample::AudioResample;
 use g2g_plugins::livesync::LiveSync;
 use launch::launch;
+use runner_order::RunnerOrder;
 
 const RATE: u32 = 48_000;
 const NS_PER_SECOND: u64 = 1_000_000_000;
@@ -225,7 +228,7 @@ async fn audioresample_sends_its_last_samples_at_a_rate_change() {
     const INPUT_SAMPLES: usize = 4_410;
     let mut sent = Vec::new();
     for changes_rate in [true, false] {
-        let mut resample = AudioResample::new(RATE);
+        let mut resample = RunnerOrder::new(AudioResample::new(RATE));
         let mut sink = CollectSink::default();
         resample
             .configure_pipeline(&s16(1, 44_100))
@@ -235,9 +238,6 @@ async fn audioresample_sends_its_last_samples_at_a_rate_change() {
             .await
             .expect("process");
         let end = if changes_rate {
-            resample
-                .configure_pipeline(&s16(1, RATE))
-                .expect("configure");
             PipelinePacket::CapsChanged(s16(1, RATE))
         } else {
             PipelinePacket::Eos
@@ -255,12 +255,16 @@ async fn opusenc_finishes_its_last_packet_and_announces_new_caps() {
 
     // a frame of 20 ms and half of one
     const SAMPLES: usize = 1_440;
-    let mut encoder = OpusEnc::new();
+    let mut encoder = RunnerOrder::new(OpusEnc::new());
     let mut sink = CollectSink::default();
+    encoder
+        .configure_pipeline(&s16(1, RATE))
+        .expect("configure");
     for channels in [1, 2] {
         encoder
-            .configure_pipeline(&s16(channels, RATE))
-            .expect("configure");
+            .process(PipelinePacket::CapsChanged(s16(channels, RATE)), &mut sink)
+            .await
+            .expect("caps");
         let bytes = vec![0; SAMPLES * 2 * usize::from(channels)];
         encoder
             .process(pcm(0, bytes), &mut sink)

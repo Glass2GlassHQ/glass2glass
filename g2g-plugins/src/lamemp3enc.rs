@@ -9,6 +9,7 @@ use alloc::boxed::Box;
 use alloc::string::ToString;
 use alloc::vec::Vec;
 
+use g2g_core::element::BoxFuture;
 use g2g_core::frame::Frame;
 use g2g_core::log::{short_type_name, Target};
 use g2g_core::memory::{DomainSet, MemoryDomainKind};
@@ -266,8 +267,6 @@ pub struct LameMp3Enc {
     mono: bool,
 
     input: Option<PcmInput>,
-    // caps that take effect once the stream before them is finished
-    next_input: Option<PcmInput>,
     segment: Segment,
     stream: Option<Mp3Stream>,
     // bytes of a sample whose rest is in the next buffer
@@ -293,7 +292,6 @@ impl LameMp3Enc {
             engine_quality: LameEngineQuality::default(),
             mono: false,
             input: None,
-            next_input: None,
             segment: Segment::new(),
             stream: None,
             partial_sample: Vec::new(),
@@ -439,26 +437,18 @@ impl LameMp3Enc {
     }
 
     async fn finish_stream(&mut self, out: &mut dyn OutputSink) -> Result<(), G2gError> {
-        self.partial_sample.clear();
+        let stream = self.stream.take();
+        self.reset_timeline();
         let Some(Mp3Stream {
             encoder,
             mut timeline,
-        }) = self.stream.take()
+        }) = stream
         else {
             return Ok(());
         };
         let encoded = encoder.finish()?;
         let frames = timeline.last_frames(&encoded)?;
         self.push_frames(frames, out).await
-    }
-
-    async fn adopt_next_input(&mut self, out: &mut dyn OutputSink) -> Result<(), G2gError> {
-        if let Some(next) = self.next_input.take() {
-            self.finish_stream(out).await?;
-            self.input = Some(next);
-            self.caps_sent = false;
-        }
-        Ok(())
     }
 }
 
@@ -549,10 +539,10 @@ impl AsyncElement for LameMp3Enc {
             );
             return Err(G2gError::Hardware(HardwareError::LibraryNotFound(library)));
         }
-        if self.input.is_none() {
+        if self.input != Some(input) {
             self.input = Some(input);
+            self.caps_sent = false;
         }
-        self.next_input = (self.input != Some(input)).then_some(input);
         Ok(ConfigureOutcome::Accepted)
     }
 
@@ -566,6 +556,18 @@ impl AsyncElement for LameMp3Enc {
             min_ns: frame_ns,
             max_ns: Some(frame_ns),
         }
+    }
+
+    fn finish_timeline<'a>(
+        &'a mut self,
+        out: &'a mut dyn OutputSink,
+    ) -> Option<BoxFuture<'a, Result<(), G2gError>>> {
+        Some(Box::pin(self.finish_stream(out)))
+    }
+
+    fn reset_timeline(&mut self) {
+        self.stream = None;
+        self.partial_sample.clear();
     }
 
     fn properties(&self) -> &'static [PropertySpec] {
@@ -624,7 +626,6 @@ impl AsyncElement for LameMp3Enc {
         out: &'a mut dyn OutputSink,
     ) -> Self::ProcessFuture<'a> {
         Box::pin(async move {
-            self.adopt_next_input(out).await?;
             match packet {
                 PipelinePacket::DataFrame(frame) => {
                     let pcm = frame
@@ -634,15 +635,17 @@ impl AsyncElement for LameMp3Enc {
                     self.encode(pcm, &frame.timing, out).await?;
                 }
                 PipelinePacket::Eos => self.finish_stream(out).await?,
-                PipelinePacket::Flush => {
-                    self.stream = None;
-                    self.partial_sample.clear();
-                    out.push(PipelinePacket::Flush).await?;
-                }
-                // goes out with the next stream's priming added
+                // goes out with the stream's priming added
                 PipelinePacket::Segment(segment) => {
-                    self.finish_stream(out).await?;
                     self.segment = segment;
+                    if let Some(stream) = &self.stream {
+                        let presentation = stream.timeline.presentation(&segment);
+                        out.push(PipelinePacket::Segment(presentation)).await?;
+                    }
+                }
+                gap @ PipelinePacket::Gap { .. } => {
+                    self.finish_stream(out).await?;
+                    out.push(gap).await?;
                 }
                 PipelinePacket::CapsChanged(_) => {}
                 other => {

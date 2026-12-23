@@ -9,6 +9,8 @@
 mod collect_sink;
 #[path = "common/flac_decode.rs"]
 mod flac_decode;
+#[path = "common/runner_order.rs"]
+mod runner_order;
 
 use std::path::PathBuf;
 
@@ -22,6 +24,7 @@ use g2g_core::{
 };
 use g2g_plugins::flacenc::FlacEnc;
 use g2g_plugins::registry::default_registry;
+use runner_order::RunnerOrder;
 
 const COMMENT_BLOCK: u8 = 4;
 const PADDING_BLOCK: u8 = 1;
@@ -96,7 +99,11 @@ fn pcm_frame(bytes: &[u8], pts_ns: u64) -> PipelinePacket {
     PipelinePacket::DataFrame(Frame::from_system_bytes(bytes.to_vec(), timing, 0))
 }
 
-fn process(encoder: &mut FlacEnc, packets: Vec<PipelinePacket>, sink: &mut CollectSink) {
+fn process(
+    encoder: &mut RunnerOrder<FlacEnc>,
+    packets: Vec<PipelinePacket>,
+    sink: &mut CollectSink,
+) {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .build()
         .unwrap();
@@ -123,7 +130,7 @@ fn written_file(packets: &[PipelinePacket]) -> Vec<u8> {
     file
 }
 
-fn encode(encoder: &mut FlacEnc, caps: &Caps, pcm: &[u8]) -> DecodedFlac {
+fn encode(encoder: &mut RunnerOrder<FlacEnc>, caps: &Caps, pcm: &[u8]) -> DecodedFlac {
     encoder.configure_pipeline(caps).unwrap();
     // a length no sample or block size divides
     const READ_LEN: usize = 7001;
@@ -156,7 +163,7 @@ fn every_channel_count_depth_and_signal_is_lossless() {
             for signal in SIGNALS {
                 let pcm = pcm(signal, format, channels, SAMPLES);
                 let caps = pcm_caps(format, channels, 48_000, ChannelLayout::UNSPECIFIED);
-                let decoded = encode(&mut FlacEnc::new(), &caps, &pcm);
+                let decoded = encode(&mut RunnerOrder::new(FlacEnc::new()), &caps, &pcm);
                 let what = format!("{signal:?} {format:?} x{channels}");
                 let frame_bytes = sample_bytes(format) * usize::from(channels);
                 assert_lossless(&decoded, &pcm, frame_bytes, &what);
@@ -177,7 +184,7 @@ fn every_quality_is_lossless_and_the_slow_ones_are_smaller() {
     let caps = pcm_caps(AudioFormat::PcmS16Le, 2, 96_000, ChannelLayout::UNSPECIFIED);
     let pcm = pcm(Signal::Tones, AudioFormat::PcmS16Le, 2, SAMPLES);
     let coded_len = |quality: usize| {
-        let mut encoder = FlacEnc::new().with_quality(quality);
+        let mut encoder = RunnerOrder::new(FlacEnc::new().with_quality(quality));
         encoder
             .set_property("streamable-subset", PropValue::Bool(false))
             .unwrap();
@@ -214,7 +221,7 @@ fn unusual_rates_and_block_sizes_are_lossless() {
         .iter()
         .flat_map(|size| rates.map(|rate| (*size, rate)))
     {
-        let mut encoder = FlacEnc::new();
+        let mut encoder = RunnerOrder::new(FlacEnc::new());
         for (name, value) in [
             ("blocksize", PropValue::Uint(size)),
             ("streamable-subset", PropValue::Bool(false)),
@@ -235,7 +242,7 @@ fn unusual_rates_and_block_sizes_are_lossless() {
 
 #[test]
 fn frame_numbers_past_one_byte_are_coded() {
-    let mut encoder = FlacEnc::new();
+    let mut encoder = RunnerOrder::new(FlacEnc::new());
     encoder
         .set_property("blocksize", PropValue::Uint(16))
         .unwrap();
@@ -265,7 +272,7 @@ fn a_layout_other_than_the_default_is_named_in_the_comments() {
     let comment = |layout| {
         let pcm = pcm(Signal::Tones, AudioFormat::PcmS16Le, 6, 100);
         let caps = pcm_caps(AudioFormat::PcmS16Le, 6, 48_000, layout);
-        let mut encoder = FlacEnc::new();
+        let mut encoder = RunnerOrder::new(FlacEnc::new());
         encoder
             .set_property("padding", PropValue::Uint(50))
             .unwrap();
@@ -284,13 +291,12 @@ fn a_layout_other_than_the_default_is_named_in_the_comments() {
 fn changed_caps_finish_the_stream_and_start_another() {
     let stereo = pcm(Signal::Tones, AudioFormat::PcmS16Le, 2, 5000);
     let mono = pcm(Signal::Tones, AudioFormat::PcmS24Le, 1, 6000);
-    let mut encoder = FlacEnc::new();
+    let mut encoder = RunnerOrder::new(FlacEnc::new());
     let mut sink = CollectSink::default();
     let stereo_caps = pcm_caps(AudioFormat::PcmS16Le, 2, 48_000, ChannelLayout::STEREO);
     encoder.configure_pipeline(&stereo_caps).unwrap();
     process(&mut encoder, vec![pcm_frame(&stereo, 1_000)], &mut sink);
     // the same caps again leave the stream running
-    encoder.configure_pipeline(&stereo_caps).unwrap();
     process(
         &mut encoder,
         vec![PipelinePacket::CapsChanged(stereo_caps)],
@@ -298,10 +304,13 @@ fn changed_caps_finish_the_stream_and_start_another() {
     );
     let before_change = sink.packets.len();
     let mono_caps = pcm_caps(AudioFormat::PcmS24Le, 1, 44_100, ChannelLayout::MONO);
-    encoder.configure_pipeline(&mono_caps).unwrap();
     process(
         &mut encoder,
-        vec![pcm_frame(&mono, 9_000_000_000), PipelinePacket::Eos],
+        vec![
+            PipelinePacket::CapsChanged(mono_caps),
+            pcm_frame(&mono, 9_000_000_000),
+            PipelinePacket::Eos,
+        ],
         &mut sink,
     );
 

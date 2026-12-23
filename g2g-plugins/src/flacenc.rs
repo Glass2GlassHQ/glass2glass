@@ -11,6 +11,7 @@ use alloc::vec::Vec;
 
 use md5::{Digest, Md5};
 
+use g2g_core::element::BoxFuture;
 use g2g_core::log::{short_type_name, Target};
 use g2g_core::time::ticks_to_ns;
 use g2g_core::{
@@ -298,8 +299,6 @@ pub struct FlacEnc {
     streamable_subset: bool,
     padding: usize,
     input: Option<PcmInput>,
-    // caps that take effect once the stream before them is finished
-    next_input: Option<PcmInput>,
     stream: Option<FlacStream>,
     pending_pcm: Vec<u8>,
     // the presentation time of the first sample in `pending_pcm`'s stream, and the samples coded since
@@ -338,7 +337,6 @@ impl FlacEnc {
             streamable_subset: true,
             padding: 0,
             input: None,
-            next_input: None,
             stream: None,
             pending_pcm: Vec::new(),
             anchor_pts_ns: None,
@@ -468,21 +466,6 @@ impl FlacEnc {
         )
         .await
     }
-
-    fn reset_timeline(&mut self) {
-        self.pending_pcm.clear();
-        self.anchor_pts_ns = None;
-        self.samples_since_anchor = 0;
-    }
-
-    async fn adopt_next_input(&mut self, out: &mut dyn OutputSink) -> Result<(), G2gError> {
-        if let Some(next) = self.next_input.take() {
-            self.finish_stream(out).await?;
-            self.input = Some(next);
-            self.caps_sent = false;
-        }
-        Ok(())
-    }
 }
 
 static FLAC_ENC_PROPS: &[PropertySpec] = &[
@@ -589,10 +572,10 @@ impl AsyncElement for FlacEnc {
     fn configure_pipeline(&mut self, absolute_caps: &Caps) -> Result<ConfigureOutcome, G2gError> {
         let input = PcmInput::from_caps(absolute_caps).ok_or(G2gError::CapsMismatch)?;
         self.check_coding(&input)?;
-        if self.input.is_none() {
+        if self.input != Some(input) {
             self.input = Some(input);
+            self.caps_sent = false;
         }
-        self.next_input = (self.input != Some(input)).then_some(input);
         Ok(ConfigureOutcome::Accepted)
     }
 
@@ -614,6 +597,19 @@ impl AsyncElement for FlacEnc {
             "Encodes S16LE / S24LE PCM losslessly to FLAC",
             crate::AARON_BOXER,
         )
+    }
+
+    fn finish_timeline<'a>(
+        &'a mut self,
+        out: &'a mut dyn OutputSink,
+    ) -> Option<BoxFuture<'a, Result<(), G2gError>>> {
+        Some(Box::pin(self.finish_stream(out)))
+    }
+
+    fn reset_timeline(&mut self) {
+        self.pending_pcm.clear();
+        self.anchor_pts_ns = None;
+        self.samples_since_anchor = 0;
     }
 
     fn properties(&self) -> &'static [PropertySpec] {
@@ -691,7 +687,6 @@ impl AsyncElement for FlacEnc {
         out: &'a mut dyn OutputSink,
     ) -> Self::ProcessFuture<'a> {
         Box::pin(async move {
-            self.adopt_next_input(out).await?;
             match packet {
                 PipelinePacket::DataFrame(frame) => {
                     let pcm = frame
@@ -703,10 +698,6 @@ impl AsyncElement for FlacEnc {
                     self.encode_pending(false, out).await?;
                 }
                 PipelinePacket::Eos => self.finish_stream(out).await?,
-                PipelinePacket::Flush => {
-                    self.reset_timeline();
-                    out.push(PipelinePacket::Flush).await?;
-                }
                 PipelinePacket::CapsChanged(_) => {}
                 other => {
                     out.push(other).await?;

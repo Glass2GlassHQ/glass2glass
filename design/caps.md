@@ -449,10 +449,11 @@ Before an arm hands a transform caps that differ from its last input caps, or a
 calls `finish_timeline` and then `reset_timeline`. The element sends what it holds
 under the old caps and segment, then forgets its earlier frames. A `Flush` calls
 `reset_timeline` alone. `Eos` and `Gap` call neither. Both methods do nothing by
-default. `audiobuffersplit` and `scaletempo` implement them. `ElementSlot`
-forwards both, as any element that wraps another must. A test that calls `process`
-directly has to call `TimelineTracker::before` with each packet first. Sinks,
-fan-in and fan-out elements get neither call.
+default. `audiobuffersplit`, `scaletempo` and the audio encoders `flacenc`,
+`adpcmenc`, `opusenc`, `avenc_aac`, `mfaacenc` and `lamemp3enc` implement them.
+`ElementSlot` forwards both, as any element that wraps another must. A test that
+calls `process` directly has to call `TimelineTracker::before` with each packet
+first. Sinks, fan-in and fan-out elements get neither call.
 
 The backward sweep crosses a `DerivedFields` transform by keeping its
 passthrough fields from the downstream set and widening its retargeted geometry

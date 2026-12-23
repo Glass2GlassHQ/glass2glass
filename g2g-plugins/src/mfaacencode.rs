@@ -43,6 +43,7 @@ use crate::mfcommon::{
     feed_sample, make_input_sample, mf_err, output_provides_samples, process_output,
     read_sample_bytes, send_drain_command, OutputPull,
 };
+use g2g_core::element::BoxFuture;
 use g2g_core::frame::Frame;
 use g2g_core::time::ticks_to_ns;
 use g2g_core::{
@@ -191,20 +192,6 @@ impl MfAacEncode {
         Ok(Some(read_sample_bytes(&sample, <[u8]>::to_vec)?))
     }
 
-    fn restart(&mut self) -> Result<(), G2gError> {
-        if let Some(st) = self.state.as_ref() {
-            // SAFETY: flush message on the owning thread.
-            unsafe {
-                st.transform
-                    .ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0)
-                    .map_err(mf_err)?;
-            }
-        }
-        self.input = None;
-        self.units_since_first_pts = 0;
-        Ok(())
-    }
-
     async fn finish_stream(&mut self, out: &mut dyn OutputSink) -> Result<(), G2gError> {
         if self.input.is_none() {
             return Ok(());
@@ -212,7 +199,8 @@ impl MfAacEncode {
         let mut encoded = Vec::new();
         self.drain_eos(&mut encoded)?;
         self.push_units(encoded, out).await?;
-        self.restart()
+        self.reset_timeline();
+        Ok(())
     }
 
     async fn push_units(
@@ -314,6 +302,18 @@ impl AsyncElement for MfAacEncode {
         )
     }
 
+    fn finish_timeline<'a>(
+        &'a mut self,
+        out: &'a mut dyn OutputSink,
+    ) -> Option<BoxFuture<'a, Result<(), G2gError>>> {
+        Some(Box::pin(self.finish_stream(out)))
+    }
+
+    fn reset_timeline(&mut self) {
+        self.input = None;
+        self.units_since_first_pts = 0;
+    }
+
     fn properties(&self) -> &'static [PropertySpec] {
         const PROPS: &[PropertySpec] = &[PropertySpec::new(
             "bitrate",
@@ -359,6 +359,9 @@ impl AsyncElement for MfAacEncode {
         if channels == 0 || sample_rate == 0 || !VALID_BYTES_PER_SEC.contains(&self.bytes_per_sec) {
             return Err(G2gError::CapsMismatch);
         }
+        if self.input.is_some() && (self.channels, self.sample_rate) == (channels, sample_rate) {
+            return Ok(ConfigureOutcome::Accepted);
+        }
 
         // SAFETY: COM/MF startup on the calling (owning) thread.
         unsafe {
@@ -370,8 +373,6 @@ impl AsyncElement for MfAacEncode {
         let (state, asc) = init_encoder(channels, sample_rate, self.bytes_per_sec)?;
         self.state = Some(state);
         self.asc = Some(asc);
-        self.input = None;
-        self.units_since_first_pts = 0;
         self.channels = channels;
         self.sample_rate = sample_rate;
         self.configured = true;
@@ -398,6 +399,14 @@ impl AsyncElement for MfAacEncode {
                         .is_some_and(|input| input.breaks_at(&frame.timing))
                     {
                         self.finish_stream(out).await?;
+                    }
+                    if self.input.is_none() {
+                        // SAFETY: flush message on the owning thread.
+                        unsafe {
+                            self.transform()?
+                                .ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0)
+                                .map_err(mf_err)?;
+                        }
                     }
                     let samples = slice.len() / (size_of::<i16>() * usize::from(self.channels));
                     self.input
@@ -429,19 +438,11 @@ impl AsyncElement for MfAacEncode {
                     }
                 }
                 PipelinePacket::Flush => {
-                    self.restart()?;
                     self.last_caps = None;
                     out.push(PipelinePacket::Flush).await?;
                     return Ok(());
                 }
-                PipelinePacket::Eos => {
-                    self.drain_eos(&mut encoded)?;
-                }
-                // the held samples are timed by the segment before this one
-                PipelinePacket::Segment(seg) => {
-                    self.finish_stream(out).await?;
-                    out.push(PipelinePacket::Segment(seg)).await?;
-                }
+                PipelinePacket::Eos => self.finish_stream(out).await?,
                 other => {
                     out.push(other).await?;
                 }

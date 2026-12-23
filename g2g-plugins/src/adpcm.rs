@@ -30,6 +30,7 @@ use core::pin::Pin;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
+use g2g_core::element::BoxFuture;
 use g2g_core::frame::Frame;
 use g2g_core::{
     AsyncElement, AudioFormat, Caps, CapsConstraint, CapsSet, ConfigureOutcome, ElementMetadata,
@@ -190,15 +191,10 @@ impl AdpcmEnc {
         }
     }
 
-    /// Adopt a refined channel count. The block layout is built around it, so
-    /// the buffered tail and the carried coder state do not survive a change.
     fn set_channels(&mut self, channels: u8) {
-        if channels == ANY_CHANNELS || channels == self.channels {
-            return;
+        if channels != ANY_CHANNELS {
+            self.channels = channels.min(MAX_ADPCM_CHANNELS);
         }
-        self.channels = channels.min(MAX_ADPCM_CHANNELS);
-        self.pending.clear();
-        self.states = [ImaState::default(); MAX_BLOCK_CHANNELS];
     }
 
     /// Bytes of S16LE input one block consumes.
@@ -301,6 +297,19 @@ impl AsyncElement for AdpcmEnc {
         )
     }
 
+    fn finish_timeline<'a>(
+        &'a mut self,
+        out: &'a mut dyn OutputSink,
+    ) -> Option<BoxFuture<'a, Result<(), G2gError>>> {
+        Some(Box::pin(self.drain(true, out)))
+    }
+
+    fn reset_timeline(&mut self) {
+        self.pending.clear();
+        self.states = [ImaState::default(); MAX_BLOCK_CHANNELS];
+        self.next_pts_ns = None;
+    }
+
     fn properties(&self) -> &'static [PropertySpec] {
         BLOCK_ALIGN_PROPERTY
     }
@@ -344,12 +353,6 @@ impl AsyncElement for AdpcmEnc {
                 }
                 PipelinePacket::Eos => {
                     self.drain(true, out).await?;
-                }
-                PipelinePacket::Flush => {
-                    self.pending.clear();
-                    self.states = [ImaState::default(); MAX_BLOCK_CHANNELS];
-                    self.next_pts_ns = None;
-                    out.push(PipelinePacket::Flush).await?;
                 }
                 PipelinePacket::CapsChanged(c) => match &c {
                     // An upstream refine of the PCM rate: blocks are timed

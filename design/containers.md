@@ -171,7 +171,9 @@ the two are more than 20 ms apart, so a gap in the stream stays a gap.
 `lamemp3enc`, `opusenc`, `avenc_aac` and `mfaacenc` count their output times from the
 first input sample. When an input timestamp is more than 40 ms from that count, they
 finish the stream and start another at the timestamp, as gst's `GstAudioEncoder` does.
-A `Segment` finishes the stream too. `AudioInputSpan` is the shared check.
+A `Segment` finishes the stream too, unless it only lowers the start of the current
+one. `AudioInputSpan` is the shared check. `avenc_aac` refuses a new sample rate or
+channel count until a `Segment` or a `Flush`.
 
 ## flacenc
 
@@ -188,8 +190,8 @@ The first frame out is the `fLaC` header, which `matroskamux`, `oggmux`,
 frame sizes and the MD5 of the samples are known only at the end, so STREAMINFO
 opens with zeros and a `PipelinePacket::Overwrite` fills them in at EOS, which
 `filesink` applies. The muxers drop that packet, because its offset counts bytes
-of the FLAC stream. New caps finish the stream and start another one, with its
-own header.
+of the FLAC stream. New caps or a new `Segment` finish the stream and start
+another one, with its own header.
 
 A channel layout other than the FLAC default for its channel count goes into the
 `WAVEFORMATEXTENSIBLE_CHANNEL_MASK` comment, as ffmpeg and libFLAC write it.

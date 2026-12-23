@@ -6,18 +6,15 @@
 
 #[path = "common/collect_sink.rs"]
 mod collect_sink;
-use collect_sink::CollectSink;
-
 #[path = "common/scripted_source.rs"]
 mod scripted_source;
-use scripted_source::ScriptedSource;
 
 use g2g_core::frame::{Frame, FrameTiming, PipelinePacket};
-use g2g_core::runtime::run_source_transform_sink;
 use g2g_core::time::ticks_to_ns;
-use g2g_core::{AsyncElement, AudioFormat, Caps, ChannelLayout, PipelineClock, Segment};
+use g2g_core::{AsyncElement, AudioFormat, Caps, ChannelLayout, Segment};
 use g2g_plugins::audiobuffersplit::AudioBufferSplit;
 use g2g_plugins::scaletempo::ScaleTempo;
+use scripted_source::sent_in_a_graph;
 
 const FIRST_RATE: u32 = 48_000;
 const SECOND_RATE: u32 = 44_100;
@@ -28,13 +25,6 @@ const PARTIAL_SAMPLES: u64 = 10_000;
 const FRACTIONAL_BUFFERS_PER_SECOND: i32 = 80;
 // the samples left over from the last stride go out unstretched
 const LONGEST_REST_NS: u64 = 36_000_000;
-
-struct NullClock;
-impl PipelineClock for NullClock {
-    fn now_ns(&self) -> u64 {
-        0
-    }
-}
 
 fn mono_caps(sample_rate: u32) -> Caps {
     Caps::Audio {
@@ -78,23 +68,15 @@ impl Section {
 }
 
 // the frames that leave the element in a running graph, by the caps and segment in force
-async fn played(mut element: impl AsyncElement, packets: Vec<PipelinePacket>) -> Vec<Section> {
-    let mut source = ScriptedSource {
-        caps: mono_caps(FIRST_RATE),
-        packets,
-    };
-    let mut sink = CollectSink::default();
-    run_source_transform_sink(&mut source, &mut element, &mut sink, &NullClock, 4)
-        .await
-        .unwrap();
+async fn played(element: impl AsyncElement, packets: Vec<PipelinePacket>) -> Vec<Section> {
     let mut in_force = (FIRST_RATE, Segment::new());
     let mut sections: Vec<Section> = Vec::new();
-    for packet in &sink.packets {
+    for packet in sent_in_a_graph(element, &mono_caps(FIRST_RATE), packets).await {
         match packet {
             PipelinePacket::CapsChanged(Caps::Audio { sample_rate, .. }) => {
-                in_force.0 = *sample_rate;
+                in_force.0 = sample_rate;
             }
-            PipelinePacket::Segment(segment) => in_force.1 = *segment,
+            PipelinePacket::Segment(segment) => in_force.1 = segment,
             PipelinePacket::DataFrame(frame) => {
                 let (sample_rate, segment) = in_force;
                 let samples = frame.domain.as_system_slice().unwrap().len() / size_of::<i16>();

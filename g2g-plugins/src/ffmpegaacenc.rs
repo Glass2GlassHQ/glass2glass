@@ -39,6 +39,7 @@ use ffmpeg::ChannelLayout;
 use ffmpeg::Error as FfError;
 use ffmpeg_next as ffmpeg;
 
+use g2g_core::element::BoxFuture;
 use g2g_core::frame::Frame;
 use g2g_core::{
     AsyncElement, AudioFormat, Caps, CapsConstraint, CapsSet, ConfigureOutcome, ElementMetadata,
@@ -73,6 +74,7 @@ pub struct FfmpegAacEnc {
     samples_in: u64,
     // `None` until the encoder's first sample
     input: Option<AudioInputSpan>,
+    frames_since_segment: bool,
     caps_sent: bool,
     configured: bool,
     emitted: u64,
@@ -112,6 +114,7 @@ impl FfmpegAacEnc {
             pending: Vec::new(),
             samples_in: 0,
             input: None,
+            frames_since_segment: false,
             caps_sent: false,
             configured: false,
             emitted: 0,
@@ -173,8 +176,6 @@ impl FfmpegAacEnc {
         let fs = opened.frame_size() as usize;
         self.frame_size = if fs > 0 { fs } else { 1024 };
         self.encoder = Some(opened);
-        self.samples_in = 0;
-        self.input = None;
         Ok(())
     }
 
@@ -284,14 +285,14 @@ impl FfmpegAacEnc {
         Ok(out)
     }
 
-    // an encoder that was drained takes no more frames, so the next stream opens another
     async fn finish_stream(&mut self, out: &mut dyn OutputSink) -> Result<(), G2gError> {
         if self.input.is_none() {
             return Ok(());
         }
         let packets = self.flush()?;
         self.emit(packets, out).await?;
-        self.open_encoder()
+        self.reset_timeline();
+        Ok(())
     }
 
     async fn emit(
@@ -382,11 +383,12 @@ impl AsyncElement for FfmpegAacEnc {
         let same_shape = *channels == self.channels && *sample_rate == self.sample_rate;
         if self.encoder.is_none() || !same_shape {
             // a stream that has started cannot change its shape, its timestamps count samples
-            if self.samples_in > 0 || !self.pending.is_empty() {
+            if self.frames_since_segment {
                 return Err(G2gError::CapsMismatch);
             }
             self.channels = *channels;
             self.sample_rate = *sample_rate;
+            self.caps_sent &= same_shape;
             self.open_encoder()?;
         }
         self.configured = true;
@@ -413,6 +415,10 @@ impl AsyncElement for FfmpegAacEnc {
                     {
                         self.finish_stream(out).await?;
                     }
+                    self.frames_since_segment = true;
+                    if self.encoder.is_none() {
+                        self.open_encoder()?;
+                    }
                     let ch = self.channels as usize;
                     let pending_before = self.pending.len();
                     self.ingest(slice)?;
@@ -431,30 +437,32 @@ impl AsyncElement for FfmpegAacEnc {
                     }
                     self.emit(packets, out).await?;
                 }
-                PipelinePacket::Eos => {
-                    let packets = self.flush()?;
-                    self.emit(packets, out).await?;
-                }
+                PipelinePacket::Eos => self.finish_stream(out).await?,
                 PipelinePacket::CapsChanged(_) => {}
-                PipelinePacket::Flush => {
-                    self.pending.clear();
-                    // an encoder drained at Eos refuses frames
-                    if self.encoder.is_some() {
-                        self.open_encoder()?;
-                    }
-                    out.push(PipelinePacket::Flush).await?;
-                }
-                // the held samples are timed by the segment before this one
-                PipelinePacket::Segment(seg) => {
-                    self.finish_stream(out).await?;
-                    out.push(PipelinePacket::Segment(seg)).await?;
-                }
                 other => {
+                    if matches!(other, PipelinePacket::Flush | PipelinePacket::Segment(_)) {
+                        self.frames_since_segment = false;
+                    }
                     out.push(other).await?;
                 }
             }
             Ok(())
         })
+    }
+
+    fn finish_timeline<'a>(
+        &'a mut self,
+        out: &'a mut dyn OutputSink,
+    ) -> Option<BoxFuture<'a, Result<(), G2gError>>> {
+        Some(Box::pin(self.finish_stream(out)))
+    }
+
+    fn reset_timeline(&mut self) {
+        // a drained encoder takes no more frames
+        self.encoder = None;
+        self.pending.clear();
+        self.samples_in = 0;
+        self.input = None;
     }
 
     fn properties(&self) -> &'static [PropertySpec] {

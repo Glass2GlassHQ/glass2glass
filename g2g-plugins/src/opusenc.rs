@@ -29,6 +29,7 @@ use core::pin::Pin;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
+use g2g_core::element::BoxFuture;
 use g2g_core::{
     AsyncElement, AudioFormat, Caps, CapsConstraint, CapsSet, ConfigureOutcome, ElementMetadata,
     G2gError, MemoryDomain, OutputSink, PadTemplate, PadTemplates, PipelinePacket, PropError,
@@ -329,12 +330,6 @@ impl Drop for Encoder {
 }
 
 #[derive(Debug)]
-struct ReplacedStream {
-    caps: Caps,
-    tail: Option<OpusPacket>,
-}
-
-#[derive(Debug)]
 struct OpusPacket {
     data: Vec<u8>,
     pts_ns: u64,
@@ -407,8 +402,6 @@ pub struct OpusEnc {
     next_pts_ns: Option<u64>,
     // `None` until the first sample of a stream
     input: Option<AudioInputSpan>,
-    // the last packet of an input whose caps have changed since
-    replaced: Option<ReplacedStream>,
     caps_sent: bool,
     input_arrivals: crate::ptsmap::PendingByPts<u64>,
     emitted: u64,
@@ -460,7 +453,6 @@ impl OpusEnc {
             buf_f32: Vec::new(),
             next_pts_ns: None,
             input: None,
-            replaced: None,
             caps_sent: false,
             input_arrivals: Default::default(),
             emitted: 0,
@@ -745,8 +737,7 @@ impl OpusEnc {
         if let Some(packet) = self.flush()? {
             self.emit(alloc::vec![packet], out).await?;
         }
-        self.next_pts_ns = None;
-        self.input = None;
+        self.reset_timeline();
         Ok(())
     }
 
@@ -819,17 +810,10 @@ impl AsyncElement for OpusEnc {
 
     fn configure_pipeline(&mut self, absolute_caps: &Caps) -> Result<ConfigureOutcome, G2gError> {
         let (in_f32, mapping) = Self::pcm_shape(absolute_caps).ok_or(G2gError::CapsMismatch)?;
-        if self.enc.is_some() {
-            if (self.in_f32, self.channels) == (in_f32, mapping.channels()) {
-                return Ok(ConfigureOutcome::Accepted);
-            }
-            self.replaced = Some(ReplacedStream {
-                caps: self.output_caps(),
-                tail: self.flush()?,
-            });
-            self.next_pts_ns = None;
-            self.input = None;
+        if self.enc.is_some() && (self.in_f32, self.channels) == (in_f32, mapping.channels()) {
+            return Ok(ConfigureOutcome::Accepted);
         }
+        self.caps_sent = false;
         self.in_f32 = in_f32;
         let mut enc = Encoder::new(&mapping, self.audio_type.application())?;
         enc.set(
@@ -846,8 +830,6 @@ impl AsyncElement for OpusEnc {
         self.enc = Some(enc);
         self.channels = mapping.channels();
         self.channel_layout = mapping.layout;
-        self.buf.clear();
-        self.buf_f32.clear();
         self.configured = true;
         Ok(ConfigureOutcome::Accepted)
     }
@@ -859,6 +841,20 @@ impl AsyncElement for OpusEnc {
             "Encodes raw S16LE / F32LE PCM to Opus",
             crate::AARON_BOXER,
         )
+    }
+
+    fn finish_timeline<'a>(
+        &'a mut self,
+        out: &'a mut dyn OutputSink,
+    ) -> Option<BoxFuture<'a, Result<(), G2gError>>> {
+        Some(Box::pin(self.finish_stream(out)))
+    }
+
+    fn reset_timeline(&mut self) {
+        self.buf.clear();
+        self.buf_f32.clear();
+        self.next_pts_ns = None;
+        self.input = None;
     }
 
     fn properties(&self) -> &'static [PropertySpec] {
@@ -1010,18 +1006,6 @@ impl AsyncElement for OpusEnc {
             if !self.configured {
                 return Err(G2gError::NotConfigured);
             }
-            if let Some(ReplacedStream { caps, tail }) = self.replaced.take() {
-                crate::encoder_base::emit_packets(
-                    &mut self.caps_sent,
-                    &mut self.emitted,
-                    &mut self.input_arrivals,
-                    tail.into_iter().collect::<Vec<_>>(),
-                    &caps,
-                    out,
-                )
-                .await?;
-                self.caps_sent = false;
-            }
             match packet {
                 PipelinePacket::DataFrame(frame) => {
                     self.input_arrivals
@@ -1069,22 +1053,8 @@ impl AsyncElement for OpusEnc {
                     self.append_lookahead_silence()?;
                     let mut packets = self.drain_frames()?;
                     packets.extend(self.flush()?);
-                    self.next_pts_ns = None;
-                    self.input = None;
+                    self.reset_timeline();
                     self.emit(packets, out).await?;
-                }
-                PipelinePacket::Flush => {
-                    // Drop buffered samples and re-anchor on the next frame.
-                    self.buf.clear();
-                    self.buf_f32.clear();
-                    self.next_pts_ns = None;
-                    self.input = None;
-                    out.push(PipelinePacket::Flush).await?;
-                }
-                // the held samples are timed by the segment before this one
-                PipelinePacket::Segment(segment) => {
-                    self.finish_stream(out).await?;
-                    out.push(PipelinePacket::Segment(segment)).await?;
                 }
                 PipelinePacket::CapsChanged(_) => {}
                 other => {

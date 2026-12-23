@@ -11,10 +11,13 @@
 
 #[path = "common/collect_sink.rs"]
 mod collect_sink;
+#[path = "common/runner_order.rs"]
+mod runner_order;
 
 use collect_sink::CollectSink;
 use g2g_core::frame::{Frame, FrameTiming, PipelinePacket};
 use g2g_core::{AsyncElement, AudioFormat, Caps, ChannelLayout, Segment};
+use runner_order::RunnerOrder;
 
 const SAMPLE_RATE: u32 = 48_000;
 const BUFFER_SAMPLES: usize = 4_800;
@@ -39,13 +42,14 @@ fn buffers_from(start_ns: u64) -> impl Iterator<Item = u64> {
     (0..BUFFERS).map(move |index| start_ns + index * BUFFER_NS)
 }
 
-async fn unit_times(mut encoder: impl AsyncElement, packets: Vec<PipelinePacket>) -> Vec<u64> {
+async fn unit_times(encoder: impl AsyncElement, packets: Vec<PipelinePacket>) -> Vec<u64> {
     let caps = Caps::Audio {
         format: AudioFormat::PcmS16Le,
         channels: 1,
         sample_rate: SAMPLE_RATE,
         channel_layout: ChannelLayout::UNSPECIFIED,
     };
+    let mut encoder = RunnerOrder::new(encoder);
     encoder.configure_pipeline(&caps).expect("configure");
     let mut sink = CollectSink::default();
     for packet in packets {

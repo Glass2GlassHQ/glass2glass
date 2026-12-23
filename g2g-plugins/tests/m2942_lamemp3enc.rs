@@ -10,6 +10,8 @@
 
 #[path = "common/collect_sink.rs"]
 mod collect_sink;
+#[path = "common/runner_order.rs"]
+mod runner_order;
 
 use std::path::PathBuf;
 
@@ -22,6 +24,7 @@ use g2g_core::{
 };
 use g2g_plugins::lamemp3enc::{missing_library, LameMp3Enc, LameTarget};
 use g2g_plugins::registry::default_registry;
+use runner_order::RunnerOrder;
 
 const MP3_RATES: [u32; 9] = [
     8_000, 11_025, 12_000, 16_000, 22_050, 24_000, 32_000, 44_100, 48_000,
@@ -127,7 +130,7 @@ fn tones(channels: u8, sample_rate: u32, samples: usize) -> Vec<u8> {
     pcm
 }
 
-async fn encode(encoder: &mut LameMp3Enc, pcm: &[u8], sink: &mut CollectSink) {
+async fn encode(encoder: &mut RunnerOrder<LameMp3Enc>, pcm: &[u8], sink: &mut CollectSink) {
     // not a whole number of samples
     const READ_LEN: usize = 4097;
     for chunk in pcm.chunks(READ_LEN) {
@@ -176,7 +179,7 @@ fn coded_frames(packets: &[PipelinePacket]) -> Vec<CodedFrame> {
 }
 
 async fn encoded(encoder: LameMp3Enc, channels: u8, sample_rate: u32) -> Vec<CodedFrame> {
-    let mut encoder = encoder;
+    let mut encoder = RunnerOrder::new(encoder);
     encoder
         .configure_pipeline(&pcm_caps(channels, sample_rate))
         .unwrap();
@@ -260,11 +263,12 @@ async fn changed_caps_drain_the_encoder_and_start_another() {
     if library_is_missing() {
         return;
     }
-    let mut encoder = LameMp3Enc::new();
+    let mut encoder = RunnerOrder::new(LameMp3Enc::new());
     let mut sink = CollectSink::default();
     encoder.configure_pipeline(&pcm_caps(2, 44_100)).unwrap();
     encode(&mut encoder, &tones(2, 44_100, 20_000), &mut sink).await;
-    encoder.configure_pipeline(&pcm_caps(1, 22_050)).unwrap();
+    let mono = PipelinePacket::CapsChanged(pcm_caps(1, 22_050));
+    encoder.process(mono, &mut sink).await.unwrap();
     encode(&mut encoder, &tones(1, 22_050, 10_000), &mut sink).await;
     encoder
         .process(PipelinePacket::Eos, &mut sink)
