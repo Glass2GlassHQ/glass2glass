@@ -26,8 +26,6 @@ use g2g_core::{
 
 use crate::pixel::frame_byte_size;
 
-/// Every field of fixed raw video caps. An element that changes the picture
-/// changes its fields here, and the rest reach the output caps as they came in.
 #[derive(Clone, Debug)]
 pub(crate) struct RawStream {
     pub(crate) format: RawVideoFormat,
@@ -40,7 +38,6 @@ pub(crate) struct RawStream {
 }
 
 impl RawStream {
-    /// `caps` as a stream in one of `formats` at fixed non-zero dims.
     pub(crate) fn accept(caps: &Caps, formats: &[RawVideoFormat]) -> Result<Self, G2gError> {
         let Caps::RawVideo {
             format,
@@ -81,7 +78,6 @@ impl RawStream {
     }
 }
 
-/// `caps` at another size, for a constraint whose input dims need not be fixed.
 pub(crate) fn resized_caps(caps: &Caps, new_width: Dim, new_height: Dim) -> Caps {
     let mut resized = caps.clone();
     if let Caps::RawVideo { width, height, .. } = &mut resized {
@@ -90,8 +86,6 @@ pub(crate) fn resized_caps(caps: &Caps, new_width: Dim, new_height: Dim) -> Caps
     resized
 }
 
-/// The output side of a transform: the caps announced last and the number of
-/// frames sent.
 #[derive(Debug, Default)]
 pub(crate) struct FrameOutput {
     last_caps: Option<Caps>,
@@ -103,7 +97,6 @@ impl FrameOutput {
         self.emitted
     }
 
-    /// Send one frame, with `caps` ahead of it when they are new.
     pub(crate) async fn send_frame(
         &mut self,
         caps: Caps,
@@ -126,7 +119,6 @@ impl FrameOutput {
         Ok(())
     }
 
-    /// Forward a packet that is not a data frame.
     pub(crate) async fn forward(
         &mut self,
         packet: PipelinePacket,
@@ -185,8 +177,6 @@ pub(crate) trait PixelFilter {
         (w, h)
     }
 
-    /// The caps of the output for `input`, an error when the settings leave no
-    /// picture of it.
     fn output_caps(&self, input: &RawStream) -> Result<Caps, G2gError> {
         let (width, height) = self.output_dims(input.format, input.width, input.height);
         Ok(RawStream {

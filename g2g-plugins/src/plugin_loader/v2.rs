@@ -247,8 +247,6 @@ impl<C: CapsLayout> PluginElement<C> {
     }
 }
 
-/// Run the future of one plugin entry that pushes into `out` through the sink
-/// `start` hands it.
 async fn drive<C: CapsLayout>(
     out: &mut dyn OutputSink,
     start: impl FnOnce(FfiOutputSink<C>) -> LocalFfiFuture<FfiStatus>,

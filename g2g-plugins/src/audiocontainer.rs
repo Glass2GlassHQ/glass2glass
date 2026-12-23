@@ -41,7 +41,6 @@ pub(crate) struct PcmContainer {
     /// Header bytes for a (format, channels, sample rate, payload size, ADPCM
     /// block size) file.
     pub header: fn(AudioFormat, u16, u32, usize, usize) -> Option<Vec<u8>>,
-    /// Convert samples from the graph's layout to the file's.
     pub to_wire: fn(&mut [u8], AudioFormat),
     /// Hold the samples until EOS so the header can carry final sizes.
     pub finalize_at_eos: bool,
@@ -211,7 +210,6 @@ pub(crate) fn refuse_other_layout(
     Err(refused_input_because(muxer, caps, &reason))
 }
 
-/// The sample layout of AIFF and AU, which both write big-endian.
 pub(crate) fn to_big_endian_wire(data: &mut [u8], format: AudioFormat) {
     convert_wire_layout(data, format, true);
 }
@@ -224,12 +222,10 @@ pub(crate) struct PcmMux {
     configured: bool,
     emitted: u64,
     pending: Vec<u8>,
-    /// ADPCM's block size, which the caps cannot carry.
     pub(crate) block_align: usize,
 }
 
 impl PcmMux {
-    /// Count of packets pushed downstream, the header included.
     pub(crate) fn emitted(&self) -> u64 {
         self.emitted
     }

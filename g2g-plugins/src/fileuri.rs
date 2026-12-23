@@ -2,9 +2,6 @@
 //
 // SPDX-License-Identifier: MPL-2.0
 
-//! `file://` URIs to paths and back. A path without a leading slash is relative
-//! to the working directory, in both directions.
-
 use alloc::format;
 use alloc::string::String;
 
@@ -13,13 +10,11 @@ use g2g_core::runtime::Uri;
 const SCHEME: &str = "file";
 const LOCAL_HOST: &str = "localhost";
 
-/// `/clip.mp4` for `localhost/clip.mp4`, `None` for any other start.
 fn without_local_host(rest: &str) -> Option<&str> {
     let (host, path) = rest.split_at_checked(LOCAL_HOST.len())?;
     (host.eq_ignore_ascii_case(LOCAL_HOST) && path.starts_with('/')).then_some(path)
 }
 
-/// The path in what follows `file://`, `None` for a malformed escape.
 pub(crate) fn rest_to_path(rest: &str) -> Option<String> {
     let rest = without_local_host(rest).unwrap_or(rest);
     // windows rejects `/C:/clip.mp4` with os error 123
@@ -35,7 +30,6 @@ pub(crate) fn rest_to_path(rest: &str) -> Option<String> {
     String::from_utf8(crate::dataurisrc::percent_decode(path)?).ok()
 }
 
-/// The path of a `file://` URI, `None` for another scheme.
 pub(crate) fn uri_to_path(uri: &str) -> Option<String> {
     let parsed = Uri::parse(uri)?;
     if parsed.scheme != SCHEME || parsed.rest.is_empty() {
