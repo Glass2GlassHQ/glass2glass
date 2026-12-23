@@ -40,6 +40,7 @@ use core::ptr::NonNull;
 
 use opusic_sys as ffi;
 
+use crate::audioinputspan::AudioInputSpan;
 use crate::opusdec::ChannelMapping;
 use crate::opusparse::OPUS_RATE_HZ;
 
@@ -375,6 +376,8 @@ pub struct OpusEnc {
     /// PTS for the next packet, anchored to the first input frame's PTS and
     /// advanced one frame duration per emitted packet.
     next_pts_ns: Option<u64>,
+    // `None` until the first sample of a stream
+    input: Option<AudioInputSpan>,
     caps_sent: bool,
     input_arrivals: crate::ptsmap::PendingByPts<u64>,
     emitted: u64,
@@ -425,6 +428,7 @@ impl OpusEnc {
             buf: Vec::new(),
             buf_f32: Vec::new(),
             next_pts_ns: None,
+            input: None,
             caps_sent: false,
             input_arrivals: Default::default(),
             emitted: 0,
@@ -671,6 +675,24 @@ impl OpusEnc {
         let pts = self.next_pts_ns.unwrap_or(0);
         self.next_pts_ns = Some(pts + self.frame_size.nanos());
         Ok(Some((packet, pts)))
+    }
+
+    fn input_frame_bytes(&self) -> usize {
+        let sample_bytes = if self.in_f32 {
+            size_of::<f32>()
+        } else {
+            size_of::<i16>()
+        };
+        sample_bytes * usize::from(self.channels)
+    }
+
+    async fn finish_stream(&mut self, out: &mut dyn OutputSink) -> Result<(), G2gError> {
+        if let Some(packet) = self.flush()? {
+            self.emit(alloc::vec![packet], out).await?;
+        }
+        self.next_pts_ns = None;
+        self.input = None;
+        Ok(())
     }
 
     async fn emit(
@@ -929,10 +951,17 @@ impl AsyncElement for OpusEnc {
                     let slice = frame
                         .domain
                         .require_system_slice(g2g_core::log::short_type_name::<Self>())?;
-                    // Anchor the output timeline to the first input PTS.
-                    if self.next_pts_ns.is_none() {
-                        self.next_pts_ns = Some(frame.timing.pts_ns);
+                    if self
+                        .input
+                        .is_some_and(|input| input.breaks_at(&frame.timing))
+                    {
+                        self.finish_stream(out).await?;
                     }
+                    // Anchor the output timeline to the first input PTS.
+                    self.next_pts_ns.get_or_insert(frame.timing.pts_ns);
+                    self.input
+                        .get_or_insert(AudioInputSpan::new(frame.timing.pts_ns, OPUS_RATE_HZ))
+                        .samples += (slice.len() / self.input_frame_bytes()) as u64;
                     // Append interleaved samples (in the negotiated width) to
                     // the pending buffer.
                     let bytes = slice;
@@ -958,16 +987,20 @@ impl AsyncElement for OpusEnc {
                 }
                 PipelinePacket::Eos => {
                     // Flush a partial tail (zero-padded); the runner forwards EOS.
-                    if let Some(p) = self.flush()? {
-                        self.emit(alloc::vec![p], out).await?;
-                    }
+                    self.finish_stream(out).await?;
                 }
                 PipelinePacket::Flush => {
                     // Drop buffered samples and re-anchor on the next frame.
                     self.buf.clear();
                     self.buf_f32.clear();
                     self.next_pts_ns = None;
+                    self.input = None;
                     out.push(PipelinePacket::Flush).await?;
+                }
+                // the held samples are timed by the segment before this one
+                PipelinePacket::Segment(segment) => {
+                    self.finish_stream(out).await?;
+                    out.push(PipelinePacket::Segment(segment)).await?;
                 }
                 PipelinePacket::CapsChanged(_) => {}
                 other => {

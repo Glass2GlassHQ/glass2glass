@@ -38,6 +38,7 @@ use windows::Win32::System::Com::{
     CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_MULTITHREADED,
 };
 
+use crate::audioinputspan::AudioInputSpan;
 use crate::mfcommon::{
     feed_sample, make_input_sample, mf_err, output_provides_samples, process_output,
     read_sample_bytes, send_drain_command, OutputPull,
@@ -91,8 +92,8 @@ pub struct MfAacEncode {
     /// AudioSpecificConfig of the negotiated stream, read from the output type.
     asc: Option<Vec<u8>>,
     last_caps: Option<Caps>,
-    // input pts of the encoder's first sample
-    first_pts_ns: Option<u64>,
+    // `None` until the encoder's first sample
+    input: Option<AudioInputSpan>,
     units_since_first_pts: u64,
     emitted: u64,
 }
@@ -118,7 +119,7 @@ impl MfAacEncode {
             bytes_per_sec: DEFAULT_BYTES_PER_SEC,
             asc: None,
             last_caps: None,
-            first_pts_ns: None,
+            input: None,
             units_since_first_pts: 0,
             emitted: 0,
         }
@@ -188,6 +189,79 @@ impl MfAacEncode {
             return Ok(None);
         };
         Ok(Some(read_sample_bytes(&sample, <[u8]>::to_vec)?))
+    }
+
+    fn restart(&mut self) -> Result<(), G2gError> {
+        if let Some(st) = self.state.as_ref() {
+            // SAFETY: flush message on the owning thread.
+            unsafe {
+                st.transform
+                    .ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0)
+                    .map_err(mf_err)?;
+            }
+        }
+        self.input = None;
+        self.units_since_first_pts = 0;
+        Ok(())
+    }
+
+    async fn finish_stream(&mut self, out: &mut dyn OutputSink) -> Result<(), G2gError> {
+        if self.input.is_none() {
+            return Ok(());
+        }
+        let mut encoded = Vec::new();
+        self.drain_eos(&mut encoded)?;
+        self.push_units(encoded, out).await?;
+        self.restart()
+    }
+
+    async fn push_units(
+        &mut self,
+        encoded: Vec<Vec<u8>>,
+        out: &mut dyn OutputSink,
+    ) -> Result<(), G2gError> {
+        let aac_caps = Caps::Audio {
+            format: AudioFormat::Aac,
+            channels: self.channels,
+            sample_rate: self.sample_rate,
+            channel_layout: g2g_core::ChannelLayout::UNSPECIFIED,
+        };
+        // Each access unit covers AAC_FRAME_SAMPLES; count pts from the first
+        // input's, which a gap in the input starts over.
+        let ns_per_frame = ticks_to_ns(AAC_FRAME_SAMPLES, self.sample_rate.max(1));
+        let rate_index =
+            crate::aacparse::sample_rate_index(self.sample_rate).ok_or(G2gError::CapsMismatch)?;
+        let first_pts_ns = self.input.map_or(0, |input| input.first_pts_ns);
+        for au in encoded {
+            let au = crate::aacparse::adts_frame(
+                crate::aacparse::ADTS_PROFILE_AAC_LC,
+                rate_index,
+                self.channels,
+                &au,
+            )
+            .ok_or(G2gError::CapsMismatch)?;
+            if self.last_caps.as_ref() != Some(&aac_caps) {
+                out.push(PipelinePacket::CapsChanged(aac_caps.clone()))
+                    .await?;
+                self.last_caps = Some(aac_caps.clone());
+            }
+            let pts_ns = first_pts_ns + self.units_since_first_pts * ns_per_frame;
+            let frame = Frame::from_system_bytes(
+                au,
+                FrameTiming {
+                    pts_ns,
+                    dts_ns: pts_ns,
+                    duration_ns: ns_per_frame,
+                    capture_ns: pts_ns,
+                    ..FrameTiming::default()
+                },
+                self.emitted,
+            );
+            self.units_since_first_pts += 1;
+            self.emitted += 1;
+            out.push(PipelinePacket::DataFrame(frame)).await?;
+        }
+        Ok(())
     }
 }
 
@@ -296,7 +370,7 @@ impl AsyncElement for MfAacEncode {
         let (state, asc) = init_encoder(channels, sample_rate, self.bytes_per_sec)?;
         self.state = Some(state);
         self.asc = Some(asc);
-        self.first_pts_ns = None;
+        self.input = None;
         self.units_since_first_pts = 0;
         self.channels = channels;
         self.sample_rate = sample_rate;
@@ -319,8 +393,19 @@ impl AsyncElement for MfAacEncode {
                     let slice = frame
                         .domain
                         .require_system_slice(g2g_core::log::short_type_name::<Self>())?;
-                    self.first_pts_ns
-                        .get_or_insert(frame.timing.pts().unwrap_or(0));
+                    if self
+                        .input
+                        .is_some_and(|input| input.breaks_at(&frame.timing))
+                    {
+                        self.finish_stream(out).await?;
+                    }
+                    let samples = slice.len() / (size_of::<i16>() * usize::from(self.channels));
+                    self.input
+                        .get_or_insert(AudioInputSpan::new(
+                            frame.timing.pts().unwrap_or(0),
+                            self.sample_rate,
+                        ))
+                        .samples += samples as u64;
                     self.feed(slice, frame.timing.pts_ns, &mut encoded)?;
                 }
                 PipelinePacket::CapsChanged(c) => {
@@ -344,24 +429,17 @@ impl AsyncElement for MfAacEncode {
                     }
                 }
                 PipelinePacket::Flush => {
-                    if let Some(st) = self.state.as_ref() {
-                        // SAFETY: flush message on the owning thread.
-                        unsafe {
-                            st.transform
-                                .ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0)
-                                .map_err(mf_err)?;
-                        }
-                    }
+                    self.restart()?;
                     self.last_caps = None;
-                    self.first_pts_ns = None;
-                    self.units_since_first_pts = 0;
                     out.push(PipelinePacket::Flush).await?;
                     return Ok(());
                 }
                 PipelinePacket::Eos => {
                     self.drain_eos(&mut encoded)?;
                 }
+                // the held samples are timed by the segment before this one
                 PipelinePacket::Segment(seg) => {
+                    self.finish_stream(out).await?;
                     out.push(PipelinePacket::Segment(seg)).await?;
                 }
                 other => {
@@ -369,48 +447,7 @@ impl AsyncElement for MfAacEncode {
                 }
             }
 
-            let aac_caps = Caps::Audio {
-                format: AudioFormat::Aac,
-                channels: self.channels,
-                sample_rate: self.sample_rate,
-                channel_layout: g2g_core::ChannelLayout::UNSPECIFIED,
-            };
-            // Each access unit covers AAC_FRAME_SAMPLES; count pts from the first
-            // input's so the stream is monotonic and gap-free.
-            let ns_per_frame = ticks_to_ns(AAC_FRAME_SAMPLES, self.sample_rate.max(1));
-            let rate_index = crate::aacparse::sample_rate_index(self.sample_rate)
-                .ok_or(G2gError::CapsMismatch)?;
-            for au in encoded {
-                let au = crate::aacparse::adts_frame(
-                    crate::aacparse::ADTS_PROFILE_AAC_LC,
-                    rate_index,
-                    self.channels,
-                    &au,
-                )
-                .ok_or(G2gError::CapsMismatch)?;
-                if self.last_caps.as_ref() != Some(&aac_caps) {
-                    out.push(PipelinePacket::CapsChanged(aac_caps.clone()))
-                        .await?;
-                    self.last_caps = Some(aac_caps.clone());
-                }
-                let pts_ns =
-                    self.first_pts_ns.unwrap_or(0) + self.units_since_first_pts * ns_per_frame;
-                let frame = Frame::from_system_bytes(
-                    au,
-                    FrameTiming {
-                        pts_ns,
-                        dts_ns: pts_ns,
-                        duration_ns: ns_per_frame,
-                        capture_ns: pts_ns,
-                        ..FrameTiming::default()
-                    },
-                    self.emitted,
-                );
-                self.units_since_first_pts += 1;
-                self.emitted += 1;
-                out.push(PipelinePacket::DataFrame(frame)).await?;
-            }
-            Ok(())
+            self.push_units(encoded, out).await
         })
     }
 }

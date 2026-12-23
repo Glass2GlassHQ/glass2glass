@@ -1901,6 +1901,17 @@ pub mod mediacodec_wgpu;
 #[cfg(all(target_os = "windows", feature = "mf-encode"))]
 pub mod mfencode;
 
+#[cfg(any(
+    test,
+    feature = "opus",
+    all(target_os = "windows", feature = "mf-aac"),
+    all(
+        any(target_os = "linux", target_os = "macos", windows),
+        any(feature = "ffmpeg", feature = "mp3-encode")
+    )
+))]
+mod audioinputspan;
+
 // Media Foundation AAC audio encode/decode. Windows-only; MfAacEncode is an
 // enumerated encoder, MfAacDecode wraps CLSID_MSAACDecMFT.
 #[cfg(all(target_os = "windows", feature = "mf-aac"))]

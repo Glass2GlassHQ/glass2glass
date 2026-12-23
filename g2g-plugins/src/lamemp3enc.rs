@@ -21,6 +21,7 @@ use g2g_core::{
 };
 
 use crate::audioframe::{mp3_bitrates_kbps, mpa_header, MP3_DECODER_DELAY, MPA_HEADER_LEN};
+use crate::audioinputspan::AudioInputSpan;
 use crate::lame_ffi::{LameEncoder, LameSettings, RateControl, LIBMP3LAME};
 
 const DEFAULT_BITRATE_KBPS: u32 = 128;
@@ -142,10 +143,8 @@ fn output_channels(mono: bool, input_channels: u8) -> u8 {
 // cuts the encoder's output into frames and times them by the samples they code
 #[derive(Debug)]
 struct Mp3Timeline {
-    sample_rate: u32,
+    input: AudioInputSpan,
     encoder_delay: u32,
-    first_pts_ns: u64,
-    input_samples: u64,
     coded_samples: u64,
     samples_per_frame: u64,
     // the start of a frame whose end the encoder still has
@@ -155,10 +154,8 @@ struct Mp3Timeline {
 impl Mp3Timeline {
     fn new(sample_rate: u32, encoder_delay: u32, first_pts_ns: u64) -> Self {
         Self {
-            sample_rate,
+            input: AudioInputSpan::new(first_pts_ns, sample_rate),
             encoder_delay,
-            first_pts_ns,
-            input_samples: 0,
             coded_samples: 0,
             samples_per_frame: 0,
             partial_frame: Vec::new(),
@@ -169,12 +166,12 @@ impl Mp3Timeline {
     fn priming_ns(&self) -> u64 {
         ticks_to_ns(
             u64::from(self.encoder_delay) + MP3_DECODER_DELAY,
-            self.sample_rate,
+            self.input.sample_rate,
         )
     }
 
     fn pts_ns(&self) -> u64 {
-        self.first_pts_ns + ticks_to_ns(self.coded_samples, self.sample_rate)
+        self.input.first_pts_ns + ticks_to_ns(self.coded_samples, self.input.sample_rate)
     }
 
     fn frames(&mut self, encoded: &[u8]) -> Result<Vec<(Vec<u8>, FrameTiming)>, G2gError> {
@@ -206,7 +203,7 @@ impl Mp3Timeline {
     // the last frames, without the samples LAME added behind the input
     fn last_frames(&mut self, encoded: &[u8]) -> Result<Vec<(Vec<u8>, FrameTiming)>, G2gError> {
         let mut frames = self.frames(encoded)?;
-        let kept_until = u64::from(self.encoder_delay) + MP3_DECODER_DELAY + self.input_samples;
+        let kept_until = u64::from(self.encoder_delay) + MP3_DECODER_DELAY + self.input.samples;
         while self.coded_samples >= kept_until + self.samples_per_frame && frames.len() > 1 {
             frames.pop();
             self.coded_samples -= self.samples_per_frame;
@@ -216,14 +213,14 @@ impl Mp3Timeline {
                 .coded_samples
                 .saturating_sub(kept_until)
                 .min(self.samples_per_frame);
-            timing.end_discard_ns = ticks_to_ns(discarded, self.sample_rate) as u32;
+            timing.end_discard_ns = ticks_to_ns(discarded, self.input.sample_rate) as u32;
         }
         Ok(frames)
     }
 
     // presents the first input sample when `upstream` does, the priming ahead of it skipped
     fn presentation(&self, upstream: &Segment) -> Segment {
-        let first_presented_ns = self.first_pts_ns.max(upstream.start);
+        let first_presented_ns = self.input.first_pts_ns.max(upstream.start);
         let priming_ns = self.priming_ns();
         let start = first_presented_ns + priming_ns;
         Segment {
@@ -406,10 +403,17 @@ impl LameMp3Enc {
     async fn encode(
         &mut self,
         pcm: &[u8],
-        first_pts_ns: u64,
+        timing: &FrameTiming,
         out: &mut dyn OutputSink,
     ) -> Result<(), G2gError> {
         let input = self.input.ok_or(G2gError::NotConfigured)?;
+        let gap = self
+            .stream
+            .as_ref()
+            .is_some_and(|stream| stream.timeline.input.breaks_at(timing));
+        if gap {
+            self.finish_stream(out).await?;
+        }
         self.partial_sample.extend_from_slice(pcm);
         let whole = self.partial_sample.len() / input.frame_bytes() * input.frame_bytes();
         if whole == 0 {
@@ -425,10 +429,10 @@ impl LameMp3Enc {
             .map(|bytes| i16::from_le_bytes([bytes[0], bytes[1]]))
             .collect();
         if self.stream.is_none() {
-            self.start_stream(first_pts_ns, out).await?;
+            self.start_stream(timing.pts_ns, out).await?;
         }
         let stream = self.stream.as_mut().ok_or(G2gError::NotConfigured)?;
-        stream.timeline.input_samples += (samples.len() / usize::from(input.channels)) as u64;
+        stream.timeline.input.samples += (samples.len() / usize::from(input.channels)) as u64;
         let encoded = stream.encoder.encode(&samples)?;
         let frames = stream.timeline.frames(&encoded)?;
         self.push_frames(frames, out).await
@@ -627,7 +631,7 @@ impl AsyncElement for LameMp3Enc {
                         .domain
                         .require_system_slice(short_type_name::<Self>())?;
                     self.arrival_ns = frame.timing.arrival_ns;
-                    self.encode(pcm, frame.timing.pts_ns, out).await?;
+                    self.encode(pcm, &frame.timing, out).await?;
                 }
                 PipelinePacket::Eos => self.finish_stream(out).await?,
                 PipelinePacket::Flush => {
@@ -702,7 +706,7 @@ mod tests {
         first_pts_ns: u64,
     ) -> (Mp3Timeline, Vec<(Vec<u8>, FrameTiming)>) {
         let mut timeline = Mp3Timeline::new(RATE, LAME_DELAY, first_pts_ns);
-        timeline.input_samples = input_samples;
+        timeline.input.samples = input_samples;
         let (early, late) = encoded.split_at(encoded.len() / 2);
         let mut frames = Vec::new();
         for chunk in early.chunks(chunk_len) {

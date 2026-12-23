@@ -23,6 +23,7 @@
 //! the element asserts `Send` under that contract.
 
 use crate::aacparse::{adts_frame, sample_rate_index, ADTS_PROFILE_AAC_LC};
+use crate::audioinputspan::AudioInputSpan;
 use core::future::Future;
 use core::pin::Pin;
 
@@ -70,8 +71,8 @@ pub struct FfmpegAacEnc {
     /// Total input samples (per channel) consumed, the next frame's PTS in
     /// sample units (`time_base` = 1/rate).
     samples_in: u64,
-    // input pts of the encoder's first sample
-    first_pts_ns: Option<u64>,
+    // `None` until the encoder's first sample
+    input: Option<AudioInputSpan>,
     caps_sent: bool,
     configured: bool,
     emitted: u64,
@@ -110,7 +111,7 @@ impl FfmpegAacEnc {
             frame_size: 1024,
             pending: Vec::new(),
             samples_in: 0,
-            first_pts_ns: None,
+            input: None,
             caps_sent: false,
             configured: false,
             emitted: 0,
@@ -173,7 +174,7 @@ impl FfmpegAacEnc {
         self.frame_size = if fs > 0 { fs } else { 1024 };
         self.encoder = Some(opened);
         self.samples_in = 0;
-        self.first_pts_ns = None;
+        self.input = None;
         Ok(())
     }
 
@@ -259,7 +260,7 @@ impl FfmpegAacEnc {
     fn drain(&mut self) -> Result<Vec<(Vec<u8>, u64)>, G2gError> {
         let sr_index = sample_rate_index(self.sample_rate).ok_or(G2gError::CapsMismatch)?;
         let mut out = Vec::new();
-        let first_pts_ns = self.first_pts_ns.unwrap_or(0);
+        let first_pts_ns = self.input.map_or(0, |input| input.first_pts_ns);
         let enc = self.encoder.as_mut().ok_or(G2gError::NotConfigured)?;
         loop {
             let mut packet = Packet::empty();
@@ -281,6 +282,16 @@ impl FfmpegAacEnc {
             }
         }
         Ok(out)
+    }
+
+    // an encoder that was drained takes no more frames, so the next stream opens another
+    async fn finish_stream(&mut self, out: &mut dyn OutputSink) -> Result<(), G2gError> {
+        if self.input.is_none() {
+            return Ok(());
+        }
+        let packets = self.flush()?;
+        self.emit(packets, out).await?;
+        self.open_encoder()
     }
 
     async fn emit(
@@ -396,10 +407,22 @@ impl AsyncElement for FfmpegAacEnc {
                     let slice = frame
                         .domain
                         .require_system_slice(g2g_core::log::short_type_name::<Self>())?;
-                    self.first_pts_ns
-                        .get_or_insert(frame.timing.pts().unwrap_or(0));
-                    self.ingest(slice)?;
+                    if self
+                        .input
+                        .is_some_and(|input| input.breaks_at(&frame.timing))
+                    {
+                        self.finish_stream(out).await?;
+                    }
                     let ch = self.channels as usize;
+                    let pending_before = self.pending.len();
+                    self.ingest(slice)?;
+                    let taken = (self.pending.len() - pending_before) / ch;
+                    self.input
+                        .get_or_insert(AudioInputSpan::new(
+                            frame.timing.pts().unwrap_or(0),
+                            self.sample_rate,
+                        ))
+                        .samples += taken as u64;
                     let frame_len = self.frame_size * ch;
                     let mut packets = Vec::new();
                     while self.pending.len() >= frame_len {
@@ -421,7 +444,9 @@ impl AsyncElement for FfmpegAacEnc {
                     }
                     out.push(PipelinePacket::Flush).await?;
                 }
+                // the held samples are timed by the segment before this one
                 PipelinePacket::Segment(seg) => {
+                    self.finish_stream(out).await?;
                     out.push(PipelinePacket::Segment(seg)).await?;
                 }
                 other => {
