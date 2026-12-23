@@ -54,7 +54,7 @@ use g2g_core::{
     ElementMetadata, FrameTiming, G2gError, OutputSink, PadTemplate, PadTemplates, PipelinePacket,
 };
 
-use crate::audioframe::{locate_frame, Located, SyncFrameHeader};
+use crate::audioframe::{FrameLocator, Located, SyncFrameHeader};
 use crate::compressed_audio_passthrough::{push_admitted, OVERLAP_PREROLL_FRAMES};
 use crate::demuxseek::DemuxSeek;
 use crate::frame_clock::FrameClock;
@@ -595,6 +595,7 @@ pub struct AacParse {
     /// Unconsumed ADTS bytes, starting at stream offset `buf_offset`.
     buf: Vec<u8>,
     buf_offset: u64,
+    adts_frames: FrameLocator<AdtsHeader>,
     clock: FrameClock,
     // a seek re-reads the file from its start and drops the access units before the target
     seek: DemuxSeek<Frame>,
@@ -738,7 +739,7 @@ impl AacParse {
     /// Emit every access unit the buffer holds whole.
     async fn drain(&mut self, eos: bool, out: &mut dyn OutputSink) -> Result<(), G2gError> {
         loop {
-            let (start, len) = match locate_frame::<AdtsHeader>(&self.buf, eos) {
+            let (start, len) = match self.adts_frames.locate(&self.buf, eos) {
                 Located::Frame { start, len } => (start, len),
                 Located::NeedMore { junk } => {
                     self.buf.drain(..junk);
@@ -877,6 +878,7 @@ impl AsyncElement for AacParse {
                     self.last_emitted_caps = None;
                     self.buf.clear();
                     self.undecided.clear();
+                    self.adts_frames.reset();
                     self.clock.reset();
                     if forward {
                         out.push(PipelinePacket::Flush).await?;

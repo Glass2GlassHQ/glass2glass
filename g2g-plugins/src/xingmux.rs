@@ -48,7 +48,7 @@ use g2g_core::{
 };
 
 use crate::audioframe::{
-    is_vbr_header_frame, locate_frame, mp3_gapless, mpa_header, side_info_len, Located, Mp3Gapless,
+    is_vbr_header_frame, mp3_gapless, mpa_header, side_info_len, FrameLocator, Located, Mp3Gapless,
     MpaHeader, LAME_DELAY_PADDING_AT, LAME_PADDING_BITS, MP3_DECODER_DELAY, MPA_HEADER_LEN,
     XING_FLAG_BYTES, XING_FLAG_FRAMES, XING_FLAG_TOC, XING_TAG_CBR, XING_TAG_VBR, XING_TOC_ENTRIES,
 };
@@ -146,10 +146,11 @@ struct FrameSpan {
 /// Walk the frames of `audio`, in order. Stops at the first byte run that is not
 /// a frame, so a truncated tail is left out of the counts rather than guessed at.
 fn walk_frames(audio: &[u8]) -> Vec<FrameSpan> {
+    let mut locator = FrameLocator::<MpaHeader>::default();
     let mut frames = Vec::new();
     let mut at = 0usize;
     while at < audio.len() {
-        let Located::Frame { start, len } = locate_frame::<MpaHeader>(&audio[at..], true) else {
+        let Located::Frame { start, len } = locator.locate(&audio[at..], true) else {
             break;
         };
         let Some(begin) = at.checked_add(start) else {

@@ -108,10 +108,12 @@ candidate claims it.
 
 ## Audio frame parsers
 
-`aacparse`, `mpegaudioparse` and `ac3parse` share `locate_frame`, which confirms a
-candidate frame by the sync header at its end, or by an ID3v2 tag there, since HLS
-segments of a bare ADTS or MP3 stream each open on one. A buffered tag found while
-scanning is skipped. `aacparse` holds input until the held bytes show LOAS, ADTS or a
+`aacparse`, `mpegaudioparse`, `ac3parse`, `dcaparse` and `amrparse` share
+`FrameLocator`. While it searches, a candidate frame is confirmed by the sync header
+at its end, or by an ID3v2 tag there, since HLS segments of a bare ADTS or MP3 stream
+each open on one. A buffered tag found while scanning is skipped. In sync, a frame of
+the same coding as the one before it is taken whatever follows it, another stream or
+an APE tag, unless a confirmed frame starts inside it, which is how a cut shows. `aacparse` holds input until the held bytes show LOAS, ADTS or a
 raw AudioSpecificConfig, up to 64 KiB or EOS, before it falls back to forwarding
 them as LATM. On LATM it drops frames until one carries a StreamMuxConfig it can
 read, so no frame goes out before its caps, and fails with `CapsMismatch` at EOS

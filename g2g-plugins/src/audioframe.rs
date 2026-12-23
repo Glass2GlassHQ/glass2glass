@@ -550,21 +550,81 @@ pub(crate) enum Located {
     NeedMore { junk: usize },
 }
 
-/// Find the next frame in `buf`, confirming a candidate header against the one at
-/// its frame length: audio data aliases a frame sync often, and a mis-framed
-/// buffer feeds the decoder noise. That is also how a parser resynchronizes after
-/// garbage. At `eos` the last frame has no successor to confirm it against, so a
-/// complete frame at the end of the stream is taken as it stands and a truncated
-/// one is left behind. An ID3v2 tag between frames confirms the frame before it
-/// and is skipped.
-pub(crate) fn locate_frame<H: SyncFrameHeader>(buf: &[u8], eos: bool) -> Located {
+/// Finds the frames of a byte stream one after another, for a caller that drops the
+/// returned bytes from the front of its buffer each time.
+///
+/// While searching, a candidate header must be confirmed by the one at its frame
+/// length: audio data aliases a frame sync often, and a mis-framed buffer feeds the
+/// decoder noise. A frame that starts where the frame before it ended, in the same
+/// coding, needs no header behind it: another stream or a tag can follow it. It is
+/// dropped only when a confirmed frame starts inside it, which is how a cut shows.
+/// An ID3v2 tag between frames confirms the frame before it and is skipped.
+#[derive(Debug)]
+pub(crate) struct FrameLocator<H> {
+    // the header of the frame that ended at the front of the buffer
+    last: Option<H>,
+}
+
+impl<H> Default for FrameLocator<H> {
+    fn default() -> Self {
+        Self { last: None }
+    }
+}
+
+impl<H: SyncFrameHeader> FrameLocator<H> {
+    pub(crate) fn reset(&mut self) {
+        self.last = None;
+    }
+
+    // at `eos` a complete frame at the end of `buf` is taken as it stands and a truncated one is left behind
+    pub(crate) fn locate(&mut self, buf: &[u8], eos: bool) -> Located {
+        let following_len = H::parse(buf)
+            .filter(|header| {
+                self.last
+                    .as_ref()
+                    .is_some_and(|last| last.confirms_sync(header))
+            })
+            .map(|header| header.coded_bytes());
+        let located = match following_len {
+            Some(len) => match search_frame::<H>(buf, len, eos) {
+                Search::Frame { start, len } => Located::Frame { start, len },
+                Search::Incomplete { start } if start == 0 || !eos => Located::NeedMore { junk: 0 },
+                Search::Incomplete { .. } | Search::Exhausted { .. } => {
+                    Located::Frame { start: 0, len }
+                }
+            },
+            None => match search_frame::<H>(buf, buf.len(), eos) {
+                Search::Frame { start, len } => Located::Frame { start, len },
+                Search::Incomplete { start } => Located::NeedMore { junk: start },
+                Search::Exhausted { junk } => Located::NeedMore { junk },
+            },
+        };
+        match located {
+            Located::Frame { start, .. } => self.last = H::parse(&buf[start..]),
+            Located::NeedMore { junk } if junk > 0 => self.last = None,
+            Located::NeedMore { .. } => {}
+        }
+        located
+    }
+}
+
+enum Search {
+    Frame { start: usize, len: usize },
+    // what starts here goes on past the buffer
+    Incomplete { start: usize },
+    // nothing confirmed, `junk` is the leading bytes no frame or ID3v2 tag can start in
+    Exhausted { junk: usize },
+}
+
+// the first confirmed frame that starts before `start_limit`
+fn search_frame<H: SyncFrameHeader>(buf: &[u8], start_limit: usize, eos: bool) -> Search {
     let mut start = 0;
     let mut last_frame_candidate = None;
-    while start + H::HEADER_LEN <= buf.len() {
+    while start < start_limit && start + H::HEADER_LEN <= buf.len() {
         // HLS segments of a bare audio stream each open on an ID3v2 tag
         if let Some(tag_len) = id3v2_len(&buf[start..]) {
             if start + tag_len > buf.len() {
-                return Located::NeedMore { junk: start };
+                return Search::Incomplete { start };
             }
             start += tag_len;
             continue;
@@ -576,12 +636,12 @@ pub(crate) fn locate_frame<H: SyncFrameHeader>(buf: &[u8], eos: bool) -> Located
         let end = start + header.coded_bytes();
         if end + H::HEADER_LEN > buf.len() {
             if eos && end <= buf.len() {
-                return Located::Frame {
+                return Search::Frame {
                     start,
                     len: header.coded_bytes(),
                 };
             }
-            return Located::NeedMore { junk: start };
+            return Search::Incomplete { start };
         }
         let after = &buf[end..];
         let confirmed = match H::parse(after) {
@@ -589,14 +649,14 @@ pub(crate) fn locate_frame<H: SyncFrameHeader>(buf: &[u8], eos: bool) -> Located
             Some(next) => header.confirms_sync(&next),
             None if after.starts_with(&ID3V2_MAGIC) && after.len() < ID3V2_HEADER_LEN => {
                 if !eos {
-                    return Located::NeedMore { junk: start };
+                    return Search::Incomplete { start };
                 }
                 true
             }
             None => id3v2_len(after).is_some(),
         };
         if confirmed {
-            return Located::Frame {
+            return Search::Frame {
                 start,
                 len: header.coded_bytes(),
             };
@@ -611,7 +671,7 @@ pub(crate) fn locate_frame<H: SyncFrameHeader>(buf: &[u8], eos: bool) -> Located
     let junk = start
         .min(buf.len().saturating_sub(ID3V2_HEADER_LEN - 1))
         .min(last_frame_candidate.unwrap_or(usize::MAX));
-    Located::NeedMore { junk }
+    Search::Exhausted { junk }
 }
 
 /// Which layer an MPEG audio frame is coded in. Layer I is decoded so a parser
@@ -1200,14 +1260,16 @@ mod split_frames_tests {
 
 #[cfg(test)]
 mod locate_frame_tests {
-    use super::{locate_frame, Ac3Header, Located};
+    use super::{Ac3Header, FrameLocator, Located};
     use crate::id3::{ID3V2_HEADER_LEN, ID3V2_MAGIC};
     use alloc::vec;
 
     #[test]
     fn junk_with_no_sync_is_reported_up_to_a_possible_id3v2_header() {
         let junk = vec![0u8; 1000];
-        let Located::NeedMore { junk: dropped } = locate_frame::<Ac3Header>(&junk, false) else {
+        let Located::NeedMore { junk: dropped } =
+            FrameLocator::<Ac3Header>::default().locate(&junk, false)
+        else {
             panic!("no frame in junk");
         };
         assert_eq!(dropped, junk.len() - (ID3V2_HEADER_LEN - 1));
@@ -1220,7 +1282,9 @@ mod locate_frame_tests {
         buffer.extend(ID3V2_MAGIC);
         // version 2.4, no flags, a 1000-byte body that has not arrived
         buffer.extend([4, 0, 0, 0, 0, 0x07, 0x68]);
-        let Located::NeedMore { junk } = locate_frame::<Ac3Header>(&buffer, false) else {
+        let Located::NeedMore { junk } =
+            FrameLocator::<Ac3Header>::default().locate(&buffer, false)
+        else {
             panic!("no frame in junk");
         };
         assert_eq!(junk, JUNK_LEN);

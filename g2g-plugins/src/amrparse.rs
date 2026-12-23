@@ -28,7 +28,7 @@ use g2g_core::{
     FrameTiming, G2gError, OutputSink, PadTemplate, PadTemplates, PipelinePacket,
 };
 
-use crate::audioframe::{locate_frame, Located, SyncFrameHeader};
+use crate::audioframe::{FrameLocator, Located, SyncFrameHeader};
 use crate::compressed_audio_passthrough::push_admitted;
 use crate::demuxseek::DemuxSeek;
 use crate::frame_clock::FrameClock;
@@ -157,13 +157,6 @@ impl AmrBand {
             &[],
         )
     }
-
-    fn locate(self, buf: &[u8], eos: bool) -> Located {
-        match self {
-            AmrBand::Narrow => locate_frame::<NarrowbandToc>(buf, eos),
-            AmrBand::Wide => locate_frame::<WidebandToc>(buf, eos),
-        }
-    }
 }
 
 const PARSED_FORMATS: &[AudioFormat] = &[
@@ -180,6 +173,8 @@ pub struct AmrParse {
     caps_sent: bool,
     buf: Vec<u8>,
     buf_offset: u64,
+    narrowband_frames: FrameLocator<NarrowbandToc>,
+    wideband_frames: FrameLocator<WidebandToc>,
     clock: FrameClock,
     // a seek re-reads the file from its start and drops the frames before the target
     seek: DemuxSeek<Frame>,
@@ -255,7 +250,11 @@ impl AmrParse {
     async fn drain(&mut self, eos: bool, out: &mut dyn OutputSink) -> Result<(), G2gError> {
         let band = self.configured_band()?;
         loop {
-            let (start, len) = match band.locate(&self.buf, eos) {
+            let located = match band {
+                AmrBand::Narrow => self.narrowband_frames.locate(&self.buf, eos),
+                AmrBand::Wide => self.wideband_frames.locate(&self.buf, eos),
+            };
+            let (start, len) = match located {
                 Located::Frame { start, len } => (start, len),
                 Located::NeedMore { junk } => {
                     self.buf.drain(..junk);
@@ -397,6 +396,8 @@ impl AsyncElement for AmrParse {
                     let forward = self.seek.on_flush();
                     self.buf.clear();
                     self.buf_offset = 0;
+                    self.narrowband_frames.reset();
+                    self.wideband_frames.reset();
                     self.clock.reset();
                     self.storage = None;
                     self.undecided.clear();

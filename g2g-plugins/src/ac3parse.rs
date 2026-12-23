@@ -12,7 +12,7 @@
 //! and the channel / rate fields come from
 //! `ac3_header`, shared with the program-stream
 //! demuxer, and the resync rule is the two-header one in
-//! `locate_frame`.
+//! `FrameLocator`.
 //!
 //! An E-AC-3 stream (`Caps::Audio{Eac3}`) goes out one access unit per buffer: the
 //! syncframes that code the same six blocks, dependent substreams (the 7.1
@@ -36,7 +36,7 @@ use g2g_core::{
 };
 
 use crate::audioframe::{
-    ac3_bsid, ac3_header, eac3_access_unit, locate_frame, Ac3Header, Eac3Header, Located,
+    ac3_bsid, ac3_header, eac3_access_unit, Ac3Header, Eac3Header, FrameLocator, Located,
     AC3_MAX_BSID, AC3_SAMPLES_PER_FRAME,
 };
 use crate::compressed_audio_passthrough::{push_admitted, OVERLAP_PREROLL_FRAMES};
@@ -57,6 +57,8 @@ pub struct Ac3Parse {
     /// Unconsumed input bytes, starting at stream offset `buf_offset`.
     buf: Vec<u8>,
     buf_offset: u64,
+    ac3_frames: FrameLocator<Ac3Header>,
+    eac3_frames: FrameLocator<Eac3Header>,
     last_caps: Option<Caps>,
     clock: FrameClock,
     // a seek re-reads the file from its start and drops the frames before the target
@@ -89,9 +91,9 @@ impl Ac3Parse {
                 return Err(G2gError::CapsMismatch);
             }
             let located = if format == AudioFormat::Eac3 {
-                locate_frame::<Eac3Header>(&self.buf, eos)
+                self.eac3_frames.locate(&self.buf, eos)
             } else {
-                locate_frame::<Ac3Header>(&self.buf, eos)
+                self.ac3_frames.locate(&self.buf, eos)
             };
             let (start, len) = match located {
                 Located::Frame { start, len } => (start, len),
@@ -287,6 +289,8 @@ impl AsyncElement for Ac3Parse {
                 PipelinePacket::Flush => {
                     let forward = self.seek.on_flush();
                     self.buf.clear();
+                    self.ac3_frames.reset();
+                    self.eac3_frames.reset();
                     self.clock.reset();
                     if forward {
                         out.push(PipelinePacket::Flush).await?;

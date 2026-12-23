@@ -145,7 +145,7 @@ impl SyncFrameHeader for WavpackHeader {
         while last_flags & FLAG_LAST_BLOCK == 0 {
             let rest = buf.get(header.frame_len..).unwrap_or_default();
             if rest.len() < BLOCK_HEADER_LEN {
-                // a length past the buffer makes locate_frame return NeedMore
+                // a length past the buffer makes FrameLocator return NeedMore
                 header.frame_len += BLOCK_HEADER_LEN;
                 break;
             }

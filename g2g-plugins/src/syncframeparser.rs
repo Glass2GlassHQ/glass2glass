@@ -2,8 +2,6 @@
 //
 // SPDX-License-Identifier: MPL-2.0
 
-use core::marker::PhantomData;
-
 use alloc::vec::Vec;
 
 use g2g_core::frame::Frame;
@@ -12,7 +10,7 @@ use g2g_core::runtime::SeekController;
 use g2g_core::time::ticks_to_ns;
 use g2g_core::{g2g_error, g2g_warn, Caps, FrameTiming, G2gError, OutputSink, PipelinePacket};
 
-use crate::audioframe::{locate_frame, Located, SyncFrameHeader};
+use crate::audioframe::{FrameLocator, Located, SyncFrameHeader};
 use crate::compressed_audio_passthrough::{push_admitted, OVERLAP_PREROLL_FRAMES};
 use crate::demuxseek::DemuxSeek;
 use crate::frame_clock::FrameClock;
@@ -31,12 +29,12 @@ pub(crate) struct SyncFrameParser<H> {
     // unconsumed input bytes, starting at stream offset `buf_offset`
     buf: Vec<u8>,
     buf_offset: u64,
+    frames: FrameLocator<H>,
     last_caps: Option<Caps>,
     clock: FrameClock,
     // a seek re-reads the file from its start and drops the frames before the target
     seek: DemuxSeek<Frame>,
     sequence: u64,
-    header: PhantomData<H>,
 }
 
 impl<H> Default for SyncFrameParser<H> {
@@ -44,11 +42,11 @@ impl<H> Default for SyncFrameParser<H> {
         Self {
             buf: Vec::new(),
             buf_offset: 0,
+            frames: FrameLocator::default(),
             last_caps: None,
             clock: FrameClock::default(),
             seek: DemuxSeek::default(),
             sequence: 0,
-            header: PhantomData,
         }
     }
 }
@@ -89,6 +87,7 @@ impl<H: AudioFrameHeader> SyncFrameParser<H> {
             PipelinePacket::Flush => {
                 let forward = self.seek.on_flush();
                 self.buf.clear();
+                self.frames.reset();
                 self.clock.reset();
                 if forward {
                     out.push(PipelinePacket::Flush).await?;
@@ -114,7 +113,7 @@ impl<H: AudioFrameHeader> SyncFrameParser<H> {
         out: &mut dyn OutputSink,
     ) -> Result<(), G2gError> {
         loop {
-            let (start, len) = match locate_frame::<H>(&self.buf, eos) {
+            let (start, len) = match self.frames.locate(&self.buf, eos) {
                 Located::Frame { start, len } => (start, len),
                 Located::NeedMore { junk } => {
                     self.consume(junk);

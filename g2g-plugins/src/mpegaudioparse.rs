@@ -44,7 +44,7 @@ use g2g_core::{
 };
 
 use crate::audioframe::{
-    is_vbr_header_frame, locate_frame, mp3_gapless, mpa_header, side_info_len, Located, Mp3Gapless,
+    is_vbr_header_frame, mp3_gapless, mpa_header, side_info_len, FrameLocator, Located, Mp3Gapless,
     MpaHeader, MpaLayer, MpaVersion, MP3_DECODER_DELAY, MPA_HEADER_LEN,
 };
 use crate::compressed_audio_passthrough::OVERLAP_PREROLL_FRAMES;
@@ -70,6 +70,7 @@ pub struct MpegAudioParse {
     /// Unconsumed input bytes, starting at stream offset `buf_offset`.
     buf: Vec<u8>,
     buf_offset: u64,
+    frame_locator: FrameLocator<MpaHeader>,
     id3v2: LeadingId3v2,
     tags: TagList,
     tags_posted: bool,
@@ -168,7 +169,7 @@ impl MpegAudioParse {
             } else {
                 self.buf.len().saturating_sub(ID3V1_LEN)
             };
-            let (start, len) = match locate_frame::<MpaHeader>(&self.buf[..limit], eos) {
+            let (start, len) = match self.frame_locator.locate(&self.buf[..limit], eos) {
                 Located::Frame { start, len } => (start, len),
                 Located::NeedMore { junk } => {
                     self.consume(junk);
@@ -454,6 +455,7 @@ impl AsyncElement for MpegAudioParse {
                     let forward = self.seek.on_flush();
                     self.buf.clear();
                     self.recent_main_data.clear();
+                    self.frame_locator.reset();
                     self.clock.reset();
                     if forward {
                         out.push(PipelinePacket::Flush).await?;
