@@ -115,6 +115,7 @@ use ffmpeg_next as ffmpeg;
 use crate::decoderinputs::{DecoderInput, DecoderInputs};
 use crate::inputstamp::InputStamp;
 pub use crate::lowres::Lowres;
+use crate::picturefile::PictureFiles;
 use crate::yuv::downsample_chroma_420;
 use g2g_core::caps::frame_period_ns_or_assumed;
 use g2g_core::frame::Frame;
@@ -566,6 +567,7 @@ pub struct FfmpegVideoDec {
     /// lazily on the first access unit so its parameter sets can seed the decoder
     /// as `extradata` (see [`Self::open_decoder`]).
     codec_kind: Option<VideoCodec>,
+    picture_files: Option<PictureFiles>,
     /// Sticky once the stream has shown an interlaced picture, then the field
     /// order of the latest one. Telecine / mixed streams flip the per-picture
     /// flag frame to frame; latching keeps the output caps stable (one
@@ -658,6 +660,7 @@ impl FfmpegVideoDec {
             vaapi_device: None,
             cuda_device_id: crate::cudadeviceid::DEFAULT_CUDA_DEVICE_ID,
             codec_kind: None,
+            picture_files: None,
             latched_interlace: Interlace::Any,
             qos: false,
             max_skip_frames: DEFAULT_MAX_SKIP_FRAMES,
@@ -1627,6 +1630,9 @@ impl AsyncElement for FfmpegVideoDec {
         // Defer the libavcodec open to the first access unit (see `open_decoder`),
         // so the stream's parameter sets can seed the decoder as `extradata` and
         // it learns the reorder depth before emitting its first picture.
+        if self.codec_kind != Some(codec_kind) {
+            self.picture_files = PictureFiles::of_codec(codec_kind);
+        }
         self.codec_kind = Some(codec_kind);
         self.configured = true;
         Ok(ConfigureOutcome::Accepted)
@@ -1830,6 +1836,50 @@ impl AsyncElement for FfmpegVideoDec {
         packet: PipelinePacket,
         out: &'a mut dyn OutputSink,
     ) -> Self::ProcessFuture<'a> {
+        if self.picture_files.is_none() {
+            return self.decode_packet(packet, out);
+        }
+        Box::pin(async move {
+            let picture_files = self.picture_files.as_mut();
+            let picture_files = picture_files.ok_or(G2gError::NotConfigured)?;
+            let files: Vec<_> = match &packet {
+                PipelinePacket::DataFrame(frame) => {
+                    let bytes = frame
+                        .domain
+                        .require_system_slice(g2g_core::log::short_type_name::<Self>())?;
+                    picture_files.push(bytes, frame.timing)?
+                }
+                PipelinePacket::Eos => picture_files.finish().into_iter().collect(),
+                PipelinePacket::Flush => {
+                    picture_files.reset();
+                    Vec::new()
+                }
+                _ => Vec::new(),
+            };
+            let mut meta = match &packet {
+                PipelinePacket::DataFrame(frame) => frame.meta.clone(),
+                _ => Default::default(),
+            };
+            for (file, timing) in files {
+                let mut frame = Frame::from_system_bytes(file, timing, 0);
+                frame.meta = core::mem::take(&mut meta);
+                self.decode_packet(PipelinePacket::DataFrame(frame), out)
+                    .await?;
+            }
+            if matches!(packet, PipelinePacket::DataFrame(_)) {
+                return Ok(());
+            }
+            self.decode_packet(packet, out).await
+        })
+    }
+}
+
+impl FfmpegVideoDec {
+    fn decode_packet<'a>(
+        &'a mut self,
+        packet: PipelinePacket,
+        out: &'a mut dyn OutputSink,
+    ) -> <Self as AsyncElement>::ProcessFuture<'a> {
         Box::pin(async move {
             if !self.configured {
                 return Err(G2gError::NotConfigured);

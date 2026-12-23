@@ -70,7 +70,7 @@ fn image_length(
 }
 
 impl ImageAssembler {
-    #[cfg(feature = "openexr")]
+    #[cfg(any(feature = "openexr", feature = "ffmpeg"))]
     pub(crate) fn with_max_bytes(max_bytes: usize) -> Self {
         Self {
             max_bytes,
@@ -164,6 +164,17 @@ impl ImageAssembler {
         } else {
             Err(G2gError::CapsMismatch)
         }
+    }
+
+    /// The image that never completed, or `None` when none of `signatures`
+    /// opens the bytes still held.
+    #[cfg(feature = "ffmpeg")]
+    pub(crate) fn take_unfinished(&mut self, signatures: &[&[u8]]) -> Option<Vec<u8>> {
+        let tail = core::mem::take(&mut self.pending);
+        signatures
+            .iter()
+            .any(|s| tail.starts_with(s))
+            .then_some(tail)
     }
 
     /// Drop what a flushing seek made stale.
