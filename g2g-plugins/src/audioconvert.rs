@@ -167,6 +167,17 @@ impl AudioConvert {
         ChannelLayout::UNSPECIFIED
     }
 
+    fn output_caps(&self) -> Option<Caps> {
+        let (in_format, in_channels, rate) = self.input?;
+        let channels = self.out_channels(in_channels);
+        Some(Caps::Audio {
+            format: self.out_format(in_format),
+            channels,
+            sample_rate: rate,
+            channel_layout: self.out_layout(in_channels, channels),
+        })
+    }
+
     /// Validate a PCM caps as a convertible input, returning its
     /// format/channels/rate. Any concrete input channel count converts to the
     /// target (identity / fan-out / downmix / layout-agnostic remap);
@@ -390,8 +401,7 @@ impl AsyncElement for AudioConvert {
             }
             match packet {
                 PipelinePacket::DataFrame(frame) => {
-                    let (in_format, in_channels, rate) =
-                        self.input.ok_or(G2gError::NotConfigured)?;
+                    let (in_format, in_channels, _) = self.input.ok_or(G2gError::NotConfigured)?;
                     let slice = frame
                         .domain
                         .require_system_slice(g2g_core::log::short_type_name::<Self>())?;
@@ -421,12 +431,7 @@ impl AsyncElement for AudioConvert {
                         MemoryDomain::System(SystemSlice::from_boxed(converted))
                     };
 
-                    let new_caps = Caps::Audio {
-                        format: out_format,
-                        channels: out_channels,
-                        sample_rate: rate,
-                        channel_layout: out_layout,
-                    };
+                    let new_caps = self.output_caps().ok_or(G2gError::NotConfigured)?;
                     if self.last_caps.as_ref() != Some(&new_caps) {
                         out.push(PipelinePacket::CapsChanged(new_caps.clone()))
                             .await?;
@@ -441,18 +446,11 @@ impl AsyncElement for AudioConvert {
                     self.emitted += 1;
                     out.push(PipelinePacket::DataFrame(out_frame)).await?;
                 }
-                PipelinePacket::CapsChanged(c) => {
-                    // The runner's transform arm calls `configure_pipeline` (input)
-                    // then `configure_output` (output) immediately before pushing
-                    // this packet, whose caps `c` is the arm's pre-fixed forward
-                    // *output*, not a new input. Forward it and record `last_caps`
-                    // to suppress the duplicate emit from the data path. Do NOT
-                    // `accept_input` here: `c` is our output, and adopting it as
-                    // the input corrupts the next frame (the stacked-convert bug;
-                    // see videoconvert.rs). The real input is set by
-                    // `configure_pipeline`.
-                    out.push(PipelinePacket::CapsChanged(c.clone())).await?;
-                    self.last_caps = Some(c);
+                PipelinePacket::CapsChanged(_) => {
+                    // the runner passes the input caps here when it cannot tell which output they lead to
+                    let caps = self.output_caps().ok_or(G2gError::NotConfigured)?;
+                    out.push(PipelinePacket::CapsChanged(caps.clone())).await?;
+                    self.last_caps = Some(caps);
                 }
                 PipelinePacket::Flush => {
                     self.quantizer.reset();

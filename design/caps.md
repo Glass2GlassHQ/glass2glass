@@ -473,7 +473,9 @@ geometry) would otherwise make the converter forward its *input* (I420) to the
 strict overlay, which rejects it. The kept shape applies only through
 alternatives that pin its scalars: an alternative that leaves channels or rate
 open would take the startup placeholder, so `audioconvert` with "any channels"
-would upmix a mono stream to the placeholder's stereo.
+would upmix a mono stream to the placeholder's stereo. That arm defers, and
+`audioconvert` then announces what it produces itself: the negotiated format, and
+the input's channel count unless the negotiated output had a different one.
 
 The **runner**, not `process(CapsChanged)`, owns the forwarded output. A
 format-changing element moves its derivation into the declared constraint
