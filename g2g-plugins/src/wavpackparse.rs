@@ -178,7 +178,7 @@ impl SyncFrameHeader for WavpackHeader {
 }
 
 impl AudioFrameHeader for WavpackHeader {
-    fn caps(&self) -> Result<Caps, &'static str> {
+    fn caps(&self, _frame: &[u8]) -> Result<Caps, &'static str> {
         if self.is_dsd {
             return Err("WavPack DSD audio is not supported");
         }

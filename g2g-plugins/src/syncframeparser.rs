@@ -20,8 +20,8 @@ pub(crate) trait AudioFrameHeader: SyncFrameHeader {
     // false when each frame decodes behind the one before it
     const DECODES_FROM_KEYFRAME: bool = false;
 
-    // the error text is the reason the stream is refused
-    fn caps(&self) -> Result<Caps, &'static str>;
+    // `frame` is the whole frame the header opens, and the error text is the reason the stream is refused
+    fn caps(&self, frame: &[u8]) -> Result<Caps, &'static str>;
     fn sample_rate(&self) -> u32;
     // per channel, 0 for a frame that has metadata and no audio
     fn samples(&self) -> u64;
@@ -170,7 +170,7 @@ impl<H: AudioFrameHeader> SyncFrameParser<H> {
         out: &mut dyn OutputSink,
     ) -> Result<(), G2gError> {
         let caps = header
-            .caps()
+            .caps(&data)
             .map_err(|reason| caps_mismatch(&Target::category(element), LogLevel::Error, reason))?;
         if self.last_caps.as_ref() != Some(&caps) {
             out.push(PipelinePacket::CapsChanged(caps.clone())).await?;

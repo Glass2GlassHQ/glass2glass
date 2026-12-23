@@ -2385,6 +2385,11 @@ fn dolby_vision_descriptor(mut desc: &[u8]) -> Option<&[u8]> {
 }
 
 const DOLBY_VISION_BASE_LAYER_FLAG: u8 = 1;
+// the Dolby Vision profiles whose enhancement layer can be in a stream of its own
+pub(crate) const DUAL_LAYER_SDR_PROFILE: u8 = 4;
+pub(crate) const DUAL_LAYER_BLU_RAY_PROFILE: u8 = 7;
+pub(crate) const DUAL_LAYER_PROFILES: [u8; 2] =
+    [DUAL_LAYER_SDR_PROFILE, DUAL_LAYER_BLU_RAY_PROFILE];
 
 // Dolby puts H.265 with no backward-compatible base layer in a private PES, so other decoders skip it
 fn carries_dolby_vision_hevc(desc: &[u8]) -> bool {
@@ -2398,7 +2403,6 @@ fn carries_dolby_vision_hevc(desc: &[u8]) -> bool {
 }
 
 fn dolby_vision_base_pid(desc: &[u8]) -> Option<u16> {
-    const DUAL_LAYER_PROFILES: [u8; 2] = [4, 7];
     let [_, _, profile_and_level, level_and_flags, pid_high, pid_low, ..] =
         dolby_vision_descriptor(desc)?
     else {
@@ -4602,6 +4606,50 @@ pub(crate) mod tests {
         d.push_packet(&pmt_version_packet(pmt_pid, added_pid, 1, true));
         let pids: Vec<u16> = d.streams().iter().map(|es| es.pid).collect();
         assert_eq!(pids, [first_pid, added_pid]);
+    }
+
+    #[test]
+    fn only_a_dual_layer_hevc_or_private_stream_is_an_enhancement_layer() {
+        let (pmt_pid, es_pid, base_pid) = (0x1000, 0x0100, 0x0200u16);
+        let dual_layer = DUAL_LAYER_PROFILES;
+        for (stream_type, profile, base_layer_flag, expected) in [
+            (STREAM_TYPE_PRIVATE_PES, dual_layer[0], 0, Some(base_pid)),
+            (STREAM_TYPE_PRIVATE_PES, dual_layer[1], 0, Some(base_pid)),
+            (STREAM_TYPE_H265, dual_layer[1], 0, Some(base_pid)),
+            (STREAM_TYPE_H265, dual_layer[1], 1, None),
+            (STREAM_TYPE_H265, 5, 0, None),
+            (STREAM_TYPE_H265, 8, 0, None),
+            (STREAM_TYPE_H264, dual_layer[1], 0, None),
+        ] {
+            let [pid_high, pid_low] = (base_pid << 3).to_be_bytes();
+            let descriptor = [
+                DESC_TAG_DOLBY_VISION,
+                7,
+                1,
+                0,
+                profile << 1,
+                base_layer_flag,
+                pid_high,
+                pid_low,
+                0,
+            ];
+            let mut body = pmt_body(es_pid, stream_type);
+            *body.last_mut().expect("ES_info_length") = descriptor.len() as u8;
+            body.extend(descriptor);
+            let mut d = TsDemuxer::new();
+            d.push_packet(&psi_packet(PID_PAT, 0x00, &pat_body(1, pmt_pid)));
+            d.push_packet(&psi_packet(pmt_pid, 0x02, &body));
+            let [stream] = d.streams() else {
+                panic!("{:?}", d.streams());
+            };
+            let name = alloc::format!("type {stream_type:#x} profile {profile}");
+            assert_eq!(stream.dolby_vision_base_pid, expected, "{name}");
+            let kept_type = match expected {
+                Some(_) => STREAM_TYPE_PRIVATE_PES,
+                None => stream_type,
+            };
+            assert_eq!(stream.stream_type, kept_type, "{name}");
+        }
     }
 
     // `pat_body_multi` at another version, with the CRC the muxer writes

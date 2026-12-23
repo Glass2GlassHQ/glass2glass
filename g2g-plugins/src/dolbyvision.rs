@@ -16,6 +16,7 @@ use crate::fmp4mux::VideoGeometry;
 use crate::h264parse::H264Codec;
 use crate::h265parse::H265Codec;
 use crate::mp4box::{find_entry_child, mp4_box};
+use crate::mpegts::{DUAL_LAYER_BLU_RAY_PROFILE, DUAL_LAYER_PROFILES, DUAL_LAYER_SDR_PROFILE};
 use crate::nalparse::NalCodec;
 
 // the NAL types, unspecified in the codec's standard, that hold Dolby Vision data
@@ -55,9 +56,6 @@ const BLU_RAY_COMPATIBLE: u8 = 6;
 
 pub(crate) const ENHANCEMENT_LAYER_NEEDS_A_BASE: &str =
     "a Dolby Vision enhancement layer needs exactly one H.265 input without RPUs, its base layer";
-
-const DUAL_LAYER_SDR_PROFILE: u8 = 4;
-const DUAL_LAYER_BLU_RAY_PROFILE: u8 = 7;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct DolbyVisionConfig {
@@ -479,7 +477,7 @@ impl DolbyVisionSignalling {
                 }
             }
         };
-        let dual_layer = matches!(profile, DUAL_LAYER_SDR_PROFILE | DUAL_LAYER_BLU_RAY_PROFILE);
+        let dual_layer = DUAL_LAYER_PROFILES.contains(&profile);
         if dual_layer && !layers.rpu {
             // the base layer of an enhancement layer on another input
             return None;

@@ -568,6 +568,13 @@ fn read_substream_offsets(br: &mut BitReader<'_>, payload_base: usize) -> Option
 }
 
 impl Program {
+    fn of_raw_frame(raw_frame: &[u8]) -> Option<(TocStart, Self)> {
+        let mut br = BitReader::new(raw_frame);
+        let toc = TocStart::read(&mut br)?;
+        let program = Self::read(&toc, &mut br)?;
+        Some((toc, program))
+    }
+
     // the table of contents behind its `TocStart`
     fn read(start: &TocStart, br: &mut BitReader<'_>) -> Option<Self> {
         if start.bitstream_version != SUPPORTED_BITSTREAM_VERSION {
@@ -670,8 +677,6 @@ pub(crate) struct Ac4Header {
     has_crc: bool,
     toc: TocStart,
     time: FrameTime,
-    // of the first presentation, 0 when the table of contents does not state it
-    channels: u8,
 }
 
 impl Ac4Header {
@@ -696,19 +701,12 @@ impl SyncFrameHeader for Ac4Header {
         let mut br = BitReader::new(&in_buffer[..raw_len.min(in_buffer.len())]);
         let toc = TocStart::read(&mut br)?;
         let time = frame_time(toc.is_48khz, toc.frame_rate_index)?;
-        let channels = Program::read(&toc, &mut br)
-            .and_then(|program| {
-                let first = program.presentations.first()?;
-                Some(program.speaker_groups(first).channels())
-            })
-            .unwrap_or(0);
         Some(Self {
             raw_start,
             raw_len,
             has_crc: sync_word == SYNC_WORD_WITH_CRC,
             toc,
             time,
-            channels,
         })
     }
 
@@ -724,10 +722,16 @@ impl SyncFrameHeader for Ac4Header {
 impl AudioFrameHeader for Ac4Header {
     const DECODES_FROM_KEYFRAME: bool = true;
 
-    fn caps(&self) -> Result<Caps, &'static str> {
+    fn caps(&self, frame: &[u8]) -> Result<Caps, &'static str> {
+        let first_presentation_channels = || {
+            let (_, program) = Program::of_raw_frame(self.raw_frame(frame)?)?;
+            let first = program.presentations.first()?;
+            Some(program.speaker_groups(first).channels())
+        };
         Ok(Caps::Audio {
             format: AudioFormat::Ac4,
-            channels: self.channels,
+            // 0 is a count the table of contents does not state
+            channels: first_presentation_channels().unwrap_or(0),
             sample_rate: base_sample_rate(self.toc.is_48khz),
             channel_layout: ChannelLayout::UNSPECIFIED,
         })
@@ -973,9 +977,7 @@ impl Program {
 pub fn ac4_specific_box(frame: &[u8]) -> Option<Vec<u8>> {
     let header = Ac4Header::parse(frame).filter(AudioFrameHeader::is_keyframe)?;
     let raw_frame = header.raw_frame(frame)?;
-    let mut br = BitReader::new(raw_frame);
-    let toc = TocStart::read(&mut br)?;
-    let program = Program::read(&toc, &mut br)?;
+    let (toc, program) = Program::of_raw_frame(raw_frame)?;
     let mut entries = Vec::new();
     for presentation in &program.presentations {
         let immersive = program.is_immersive(presentation, raw_frame)?;
@@ -1115,4 +1117,93 @@ fn read_dsi_channels(br: &mut BitReader<'_>) -> Option<Option<u8>> {
     }
     br.skip_bits(6)?;
     Some(Some(SpeakerGroups(br.read_bits(18)?).channels()))
+}
+
+#[cfg(test)]
+mod tests {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    use g2g_core::{G2gError, PipelinePacket};
+
+    use super::*;
+    use crate::syncframeparser::SyncFrameParser;
+    use crate::testutil::{data_bytes, first_caps, frame, CollectSink};
+
+    static TABLES_READ: AtomicUsize = AtomicUsize::new(0);
+
+    #[derive(Debug, PartialEq)]
+    struct CountedHeader(Ac4Header);
+
+    impl SyncFrameHeader for CountedHeader {
+        const HEADER_LEN: usize = Ac4Header::HEADER_LEN;
+
+        // the parser searches the whole buffered frame again for each input buffer
+        fn parse(buf: &[u8]) -> Option<Self> {
+            let header = Ac4Header::parse(buf);
+            assert_eq!(
+                header,
+                Ac4Header::parse(&buf[..buf.len().min(HEADER_LEN)]),
+                "a header depends on bytes behind the first {HEADER_LEN}"
+            );
+            header.map(Self)
+        }
+
+        fn coded_bytes(&self) -> usize {
+            self.0.coded_bytes()
+        }
+
+        fn confirms_sync(&self, next: &Self) -> bool {
+            self.0.confirms_sync(&next.0)
+        }
+    }
+
+    impl AudioFrameHeader for CountedHeader {
+        const DECODES_FROM_KEYFRAME: bool = Ac4Header::DECODES_FROM_KEYFRAME;
+
+        fn caps(&self, frame: &[u8]) -> Result<Caps, &'static str> {
+            TABLES_READ.fetch_add(1, Ordering::Relaxed);
+            self.0.caps(frame)
+        }
+
+        fn sample_rate(&self) -> u32 {
+            AudioFrameHeader::sample_rate(&self.0)
+        }
+
+        fn samples(&self) -> u64 {
+            self.0.samples()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_frame_in_many_buffers_has_its_table_of_contents_read_once() -> Result<(), G2gError> {
+        // an independent stereo frame of Dolby's encoder, its audio left out
+        const STEREO_TABLE: [u8; 24] = [
+            0xBF, 0xCE, 0xE7, 0x98, 0x40, 0x04, 0xA7, 0x01, 0x2E, 0x2C, 0x20, 0x30, 0x4D, 0x80,
+            0x5C, 0x84, 0x58, 0xD0, 0xA0, 0xC0, 0x60, 0x13, 0xB5, 0x83,
+        ];
+        const BUFFERS: usize = 256;
+        let raw_len = 0x01_0000u32;
+        let mut stream = SYNC_WORD.to_be_bytes().to_vec();
+        stream.extend(LONG_FRAME_SIZE_ESCAPE.to_be_bytes());
+        stream.extend(&raw_len.to_be_bytes()[1..]);
+        stream.extend(STEREO_TABLE);
+        stream.resize(LONG_HEADER_LEN + raw_len as usize, 0);
+
+        let mut parser = SyncFrameParser::<CountedHeader>::default();
+        let mut out = CollectSink::default();
+        for buffer in stream.chunks(stream.len().div_ceil(BUFFERS)) {
+            let packet = PipelinePacket::DataFrame(frame(buffer.to_vec()));
+            parser.process("ac4parse", packet, &mut out).await?;
+        }
+        parser
+            .process("ac4parse", PipelinePacket::Eos, &mut out)
+            .await?;
+        assert_eq!(data_bytes(&out.packets), stream);
+        assert!(matches!(
+            first_caps(&out.packets),
+            Some(Caps::Audio { channels: 2, .. })
+        ));
+        assert_eq!(TABLES_READ.load(Ordering::Relaxed), 1);
+        Ok(())
+    }
 }

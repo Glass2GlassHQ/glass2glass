@@ -169,7 +169,7 @@ impl SyncFrameHeader for DcaHeader {
 }
 
 impl AudioFrameHeader for DcaHeader {
-    fn caps(&self) -> Result<Caps, &'static str> {
+    fn caps(&self, _frame: &[u8]) -> Result<Caps, &'static str> {
         Ok(Caps::Audio {
             format: AudioFormat::Dts,
             channels: self.channels,
