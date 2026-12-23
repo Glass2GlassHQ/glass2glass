@@ -27,6 +27,8 @@
 
 use alloc::vec::Vec;
 
+use super::super::{coding, MoqtVersion};
+
 pub use super::super::coding::{
     validate_full_track_name, MoqtError, ParamValue, Params, Reader, TrackName, TrackNamespace,
     MAX_FULL_TRACK_NAME_LEN, MAX_KVP_BYTES_LEN, MAX_NAMESPACE_FIELDS, MAX_REASON_PHRASE_LEN,
@@ -83,39 +85,11 @@ pub fn reader(buf: &[u8]) -> Reader<'_> {
 /// Encode a Track Namespace (§2.4.1). Draft-18 allows 0 to 32 fields for every
 /// namespace, so a prefix and a full namespace share one form.
 pub fn encode_namespace(ns: &TrackNamespace, out: &mut Vec<u8>) -> Result<(), MoqtError> {
-    if ns.0.len() > MAX_NAMESPACE_FIELDS || ns.byte_len() > MAX_FULL_TRACK_NAME_LEN {
-        return Err(MoqtError::Malformed);
-    }
-    put_vi64(out, ns.0.len() as u64);
-    for field in &ns.0 {
-        if field.is_empty() {
-            return Err(MoqtError::Malformed);
-        }
-        put_bytes(out, field);
-    }
-    Ok(())
+    coding::encode_namespace(MoqtVersion::V18, &ns.0, 0, out)
 }
 
 pub fn decode_namespace(r: &mut Reader<'_>) -> Result<TrackNamespace, MoqtError> {
-    let count = r.varint_usize()?;
-    if count > MAX_NAMESPACE_FIELDS {
-        return Err(MoqtError::Malformed);
-    }
-    // `count` is bounded to 32 above, so reserving from it is safe here.
-    let mut fields = Vec::with_capacity(count);
-    let mut total = 0usize;
-    for _ in 0..count {
-        let field = r.length_bytes(MAX_FULL_TRACK_NAME_LEN)?;
-        if field.is_empty() {
-            return Err(MoqtError::Malformed);
-        }
-        total = total.saturating_add(field.len());
-        if total > MAX_FULL_TRACK_NAME_LEN {
-            return Err(MoqtError::Malformed);
-        }
-        fields.push(field.to_vec());
-    }
-    Ok(TrackNamespace(fields))
+    Ok(TrackNamespace(coding::decode_namespace(r, 0)?))
 }
 
 pub fn encode_track_name(name: &TrackName, out: &mut Vec<u8>) -> Result<(), MoqtError> {
@@ -160,31 +134,7 @@ pub fn decode_location(r: &mut Reader<'_>) -> Result<Location, MoqtError> {
 /// caller bounds it, which is what Track Properties (the message tail) and
 /// Setup Options (the whole payload) do.
 pub fn encode_kvps(params: &Params, out: &mut Vec<u8>) -> Result<(), MoqtError> {
-    // The wire delta must never go backwards, so encode in key order regardless
-    // of insertion order.
-    let mut sorted: Vec<&(u64, ParamValue)> = params.0.iter().collect();
-    sorted.sort_by_key(|(k, _)| *k);
-    let mut prev = 0u64;
-    for (key, value) in sorted {
-        let delta = key.checked_sub(prev).ok_or(MoqtError::Malformed)?;
-        match value {
-            ParamValue::Int(_) if key % 2 != 0 => return Err(MoqtError::Malformed),
-            ParamValue::Bytes(_) if key % 2 == 0 => return Err(MoqtError::Malformed),
-            _ => {}
-        }
-        put_vi64(out, delta);
-        match value {
-            ParamValue::Int(v) => put_vi64(out, *v),
-            ParamValue::Bytes(b) => {
-                if b.len() > MAX_KVP_BYTES_LEN {
-                    return Err(MoqtError::Malformed);
-                }
-                put_bytes(out, b);
-            }
-        }
-        prev = *key;
-    }
-    Ok(())
+    params.encode_pairs_as(MoqtVersion::V18, out)
 }
 
 /// Encode Object Properties (§11.2.1.2): a byte length, then the pairs.

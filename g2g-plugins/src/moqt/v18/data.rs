@@ -11,16 +11,18 @@
 //! `DEFAULT_PRIORITY` omits the priority byte entirely, and `SUBGROUP_ID_MODE`
 //! can say "the subgroup id is the first object's id" without sending it.
 //!
-//! Object ordering is not version-specific, so [`super::super::reassembly`]'s
-//! `Reassembler` and `ReceivedObject` are reused as they are; only the bytes
-//! that produce them are decoded here.
+//! Object ordering and the incremental stream decoder are not version-specific,
+//! so [`super::super::reassembly`] has them; only the layout of the two headers
+//! is decoded here.
 
 use alloc::vec::Vec;
 
-use super::super::reassembly::{next_object_id, ReceivedObject, DECODER_SLACK};
+use super::super::reassembly::{
+    SubgroupDecoder, SubgroupItem, SubgroupObjectFields, SubgroupStreamHeader,
+};
+use super::super::MoqtVersion;
 use super::coding::{
-    decode_kvps_length_prefixed, encode_kvps_length_prefixed, put_vi64, reader, MoqtError, Params,
-    Reader,
+    decode_kvps_length_prefixed, encode_kvps_length_prefixed, put_vi64, MoqtError, Params, Reader,
 };
 
 // Object status values are unchanged from draft-16 (§11.2.1.1), and a decoded
@@ -293,108 +295,51 @@ impl SubgroupObjectHeader {
     }
 }
 
-/// What a [`SubgroupStreamDecoder`] produced from the bytes it holds.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum StreamItem {
-    /// The stream header, always the first item.
-    Header(SubgroupHeader),
-    Object(ReceivedObject),
+impl SubgroupStreamHeader for SubgroupHeader {
+    const VERSION: MoqtVersion = MoqtVersion::V18;
+
+    fn decode_header(r: &mut Reader<'_>) -> Result<Self, MoqtError> {
+        Self::decode(r)
+    }
+
+    fn track_alias(&self) -> u64 {
+        self.track_alias
+    }
+
+    fn group_id(&self) -> u64 {
+        self.group_id
+    }
+
+    fn decode_object(&self, r: &mut Reader<'_>) -> Result<SubgroupObjectFields, MoqtError> {
+        let object = SubgroupObjectHeader::decode(self.header_type, r)?;
+        Ok(SubgroupObjectFields {
+            object_id_delta: object.object_id_delta,
+            payload_length: object.payload_length,
+            status: object.status,
+        })
+    }
 }
 
-/// Decodes one draft-18 subgroup stream incrementally: bytes in, whole objects
-/// out. Objects are delivered whole because a MOQT object here is one CMAF
-/// chunk and the demuxer downstream wants whole boxes anyway.
-#[derive(Debug)]
-pub struct SubgroupStreamDecoder {
-    header: Option<SubgroupHeader>,
-    prev_object_id: Option<u64>,
-    buf: Vec<u8>,
-    max_object_bytes: usize,
-}
+pub type StreamItem = SubgroupItem<SubgroupHeader>;
+pub type SubgroupStreamDecoder = SubgroupDecoder<SubgroupHeader>;
 
 impl SubgroupStreamDecoder {
-    pub fn new(max_object_bytes: usize) -> Self {
-        Self {
-            header: None,
-            prev_object_id: None,
-            buf: Vec::new(),
-            max_object_bytes,
-        }
-    }
-
-    pub fn header(&self) -> Option<&SubgroupHeader> {
-        self.header.as_ref()
-    }
-
     /// The subgroup id this stream carries, once its first object has resolved
     /// the [`SubgroupIdMode::FirstObjectId`] case.
     pub fn subgroup_id(&self) -> Option<u64> {
-        let header = self.header.as_ref()?;
+        let header = self.header()?;
         match header.header_type.subgroup_id_mode {
             SubgroupIdMode::Zero => Some(0),
             SubgroupIdMode::Explicit => header.subgroup_id,
-            SubgroupIdMode::FirstObjectId => self.prev_object_id,
+            SubgroupIdMode::FirstObjectId => self.last_object_id(),
         }
-    }
-
-    /// Append bytes read off the stream.
-    pub fn push(&mut self, bytes: &[u8]) -> Result<(), MoqtError> {
-        // A peer that opens an object it never finishes must not grow this
-        // without limit; the per-object length is checked in `next_item`, this
-        // bounds the header and properties block that precede it.
-        if self.buf.len().saturating_add(bytes.len())
-            > self.max_object_bytes.saturating_add(DECODER_SLACK)
-        {
-            return Err(MoqtError::Malformed);
-        }
-        self.buf.extend_from_slice(bytes);
-        Ok(())
-    }
-
-    /// The next complete item, or `None` when more bytes are needed. Call until
-    /// it returns `None` after every [`push`](Self::push).
-    pub fn next_item(&mut self) -> Result<Option<StreamItem>, MoqtError> {
-        let Some(header) = self.header.clone() else {
-            let mut r = reader(&self.buf);
-            return match SubgroupHeader::decode(&mut r) {
-                Ok(header) => {
-                    self.buf.drain(..r.position());
-                    self.header = Some(header.clone());
-                    Ok(Some(StreamItem::Header(header)))
-                }
-                Err(MoqtError::Incomplete) => Ok(None),
-                Err(e) => Err(e),
-            };
-        };
-
-        let mut r = reader(&self.buf);
-        let object = match SubgroupObjectHeader::decode(header.header_type, &mut r) {
-            Ok(object) => object,
-            Err(MoqtError::Incomplete) => return Ok(None),
-            Err(e) => return Err(e),
-        };
-        if object.payload_length > self.max_object_bytes {
-            return Err(MoqtError::Malformed);
-        }
-        let payload = match r.bytes(object.payload_length) {
-            Ok(payload) => payload.to_vec(),
-            Err(MoqtError::Incomplete) => return Ok(None),
-            Err(e) => return Err(e),
-        };
-        let object_id = next_object_id(self.prev_object_id, object.object_id_delta)?;
-        self.prev_object_id = Some(object_id);
-        self.buf.drain(..r.position());
-        Ok(Some(StreamItem::Object(ReceivedObject {
-            group_id: header.group_id,
-            object_id,
-            status: object.status.unwrap_or(ObjectStatus::Normal),
-            payload,
-        })))
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::super::reassembly::ReceivedObject;
+    use super::super::coding::reader;
     use super::*;
     use alloc::vec;
 

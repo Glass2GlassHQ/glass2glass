@@ -42,13 +42,10 @@ use super::super::reassembly::DATA_READ_CHUNK;
 // the same way whichever draft delivered them, and a FETCH response differs
 // only in its integer flavour.
 pub use super::super::session::DataEvent;
-use super::super::session::{open_fetch_stream, read_fetch};
+use super::super::session::{open_fetch_stream, read_datagrams, read_fetch, read_subgroup};
 use super::super::{coding_err, read_stream_type, session_err, MoqtVersion};
 use super::coding::{setup_option, MoqtError, Params};
-use super::data::{
-    SubgroupHeader, SubgroupStreamDecoder, UniStreamType, PADDING_DATAGRAM_TYPE,
-    PADDING_STREAM_TYPE,
-};
+use super::data::{SubgroupHeader, UniStreamType, PADDING_DATAGRAM_TYPE, PADDING_STREAM_TYPE};
 use super::datagram::DatagramObject;
 use super::message::{session_error_code, ControlMessage};
 
@@ -129,7 +126,14 @@ impl Session18 {
             max_object_bytes,
         ));
         tokio::spawn(accept_bi(session.clone(), request_tx, Arc::clone(&closed)));
-        tokio::spawn(read_datagrams(session.clone(), data_tx, max_object_bytes));
+        tokio::spawn(read_datagrams(session.clone(), data_tx, move |bytes| {
+            // A padding datagram carries nothing (§11.5.2).
+            if super::coding::reader(bytes).varint() == Ok(PADDING_DATAGRAM_TYPE) {
+                return None;
+            }
+            let object = DatagramObject::decode(bytes, max_object_bytes).ok()?;
+            Some((object.track_alias, object.into_received()))
+        }));
 
         // Our SETUP is already written, so waiting here cannot deadlock against
         // a peer that also waits to send first.
@@ -362,7 +366,7 @@ async fn accept_uni(
                 ));
             }
             Ok(UniStreamType::Subgroup(_)) => {
-                tokio::spawn(read_subgroup(
+                tokio::spawn(read_subgroup::<SubgroupHeader>(
                     stream,
                     prefix,
                     data.clone(),
@@ -434,73 +438,6 @@ async fn read_control(
     closed.store(true, Ordering::Relaxed);
 }
 
-/// Read one subgroup stream to its end, reporting the header, each whole object,
-/// and the close. A malformed stream ends here rather than failing the session:
-/// a publisher may reset an individual data stream, so the subscription survives
-/// losing one.
-async fn read_subgroup(
-    mut stream: RecvStream,
-    prefix: Vec<u8>,
-    out: mpsc::UnboundedSender<DataEvent>,
-    max_object_bytes: usize,
-) {
-    let mut decoder = SubgroupStreamDecoder::new(max_object_bytes);
-    if decoder.push(&prefix).is_err() {
-        return;
-    }
-    let mut chunk = vec![0u8; DATA_READ_CHUNK];
-    let mut route: Option<(u64, u64)> = None;
-    'read: loop {
-        loop {
-            match decoder.next_item() {
-                Ok(Some(super::data::StreamItem::Header(header))) => {
-                    route = Some((header.track_alias, header.group_id));
-                    if out
-                        .send(DataEvent::StreamOpened {
-                            track_alias: header.track_alias,
-                            group_id: header.group_id,
-                        })
-                        .is_err()
-                    {
-                        return;
-                    }
-                }
-                Ok(Some(super::data::StreamItem::Object(object))) => {
-                    let Some((track_alias, _)) = route else {
-                        break 'read; // an object before the header is impossible
-                    };
-                    if out
-                        .send(DataEvent::Object {
-                            track_alias,
-                            object,
-                        })
-                        .is_err()
-                    {
-                        return;
-                    }
-                }
-                Ok(None) => break,
-                Err(_) => break 'read,
-            }
-        }
-        match stream.read(&mut chunk).await {
-            Ok(Some(n)) if n > 0 => {
-                if decoder.push(&chunk[..n]).is_err() {
-                    break;
-                }
-            }
-            // A clean finish, a zero read, or a reset: the stream is over.
-            _ => break,
-        }
-    }
-    if let Some((track_alias, group_id)) = route {
-        let _ = out.send(DataEvent::StreamClosed {
-            track_alias,
-            group_id,
-        });
-    }
-}
-
 /// Read and discard a stream, bounded, so it releases flow control without
 /// buffering anything (§11.5.1 requires exactly this of a padding stream).
 async fn drain(mut stream: RecvStream) {
@@ -513,35 +450,6 @@ async fn drain(mut stream: RecvStream) {
         seen = seen.saturating_add(n as u64);
         if seen > MAX_PADDING_BYTES {
             let _ = stream.stop(session_error_code::NO_ERROR);
-            return;
-        }
-    }
-}
-
-/// Read datagram objects onto the data channel, so both carriages reorder
-/// together: a datagram object is an object like any other, it just arrives
-/// without a stream to open or close.
-async fn read_datagrams(
-    session: Session,
-    out: mpsc::UnboundedSender<DataEvent>,
-    max_object_bytes: usize,
-) {
-    while let Ok(bytes) = session.read_datagram().await {
-        // A padding datagram carries nothing (§11.5.2).
-        if super::coding::reader(&bytes).varint() == Ok(PADDING_DATAGRAM_TYPE) {
-            continue;
-        }
-        // A datagram that does not decode is one lost object on a carriage that
-        // already loses them: dropping it keeps the rest of the session, where
-        // killing it would lose everything.
-        let Ok(object) = DatagramObject::decode(&bytes, max_object_bytes) else {
-            continue;
-        };
-        let event = DataEvent::Object {
-            track_alias: object.track_alias,
-            object: object.into_received(),
-        };
-        if out.send(event).is_err() {
             return;
         }
     }
