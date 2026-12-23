@@ -274,14 +274,14 @@ async fn mpegtsmux_moves_a_splice_with_its_input() {
             .await
             .unwrap();
     }
-    // the frames before it settled where the track starts
-    mux.process(
-        0,
-        segment_from(CAPTURE_START_NS + CUE_AFTER_START_NS),
-        &mut out,
-    )
-    .await
-    .unwrap();
+    let played_on = Segment {
+        start: CAPTURE_START_NS + CUE_AFTER_START_NS,
+        base: CUE_AFTER_START_NS,
+        ..Segment::new()
+    };
+    mux.process(0, PipelinePacket::Segment(played_on), &mut out)
+        .await
+        .unwrap();
     let timing = FrameTiming {
         pts_ns: CAPTURE_START_NS + CUE_AFTER_START_NS,
         ..FrameTiming::default()
