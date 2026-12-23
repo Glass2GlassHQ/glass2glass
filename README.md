@@ -129,7 +129,10 @@ g2g-launch 'filesrc location=clip.mp4 ! qtdemux ! h264parse ! clocksync
 
 **Encrypt an MP4 with Common Encryption**
 
-The build needs the `mp4-cenc` feature. Players decrypt it with the same key, for example `ffmpeg -decryption_key <key> -i clip-cbcs.mp4` or `qtdemux decryption-key=<key>` in g2g. `qtdemux` and `fmp4demux` also take `decryption-keys=<kid:key,...>`. With `cmaf=true`, `dashsink` lists the key id in the MPD, and `hlssink key-uri=<url>` writes the key tag. Serve the key at that URL yourself. For a commercial DRM, pass the Widevine or PlayReady `pssh` boxes from your key server as `mp4mux encryption-pssh=<base64>`. `dashsink` and `hlssink` then signal each system, `dashsink widevine-license-url=` and `playready-license-url=` name the license servers, and `hlssink fairplay-key-uri=skd://...` adds FairPlay. `mp4mux encryption-keys=<kid:key,...> crypto-period-duration=<ms>` changes the key every period. With the `speke` feature, `mp4mux key-server-url=<url> content-id=<id> drm-system-ids=<uuid,...>` fetches the key and the DRM `pssh` boxes from a SPEKE v2 key server instead, a new key each crypto period when `crypto-period-duration` is set. `key-usage-rules=VIDEO:video,AUDIO:audio` asks for a key per track type, `key-server-headers` adds an API key header, `key-server-aws-region` signs the request with SigV4 under credentials from the environment, or from an AWS profile or the EC2 instance role with `key-server-aws-credentials`, and `key-server-pem` has the keys sent encrypted for your certificate. `mp4mux sink1-encryption-kid=<kid> sink1-encryption-key=<key>` gives the second input its own key.
+The build needs the `mp4-cenc` feature. This encrypts both tracks under one key.
+`mp4mux sink1-encryption-kid=<kid> sink1-encryption-key=<key>` gives the second
+input a different key. The section [Streaming and DRM](#streaming-and-drm) covers
+Widevine, PlayReady, FairPlay and key servers.
 
 ```sh
 g2g-launch 'filesrc location=clip.mp4 ! qtdemux name=d
@@ -137,6 +140,13 @@ g2g-launch 'filesrc location=clip.mp4 ! qtdemux name=d
   d.audio_0 ! aacparse ! m.audio_0
   mp4mux name=m encryption-scheme=cbcs encryption-key=<32 hex digits> encryption-kid=<32 hex digits>
   ! filesink location=clip-cbcs.mp4'
+```
+
+Players decrypt the file with the same key, for example
+`ffmpeg -decryption_key <key> -i clip-cbcs.mp4`, or in g2g:
+
+```sh
+g2g-launch 'playbin uri=file://clip-cbcs.mp4 decryption-key=<32 hex digits>'
 ```
 
 For HLS SAMPLE-AES over MPEG-TS, build with the `sample-aes` feature and give `mpegtsmux` the key and IV. Pass `hlssink` the same IV, since the IV goes in the playlist and not in the segments. `hlssrc ! tsdemux` plays the result with the playlist's key, and `tsdemux decryption-key=<key> decryption-iv=<iv>` decrypts a file.
@@ -242,6 +252,62 @@ When the frames come from a GPU, as an RGBA wgpu texture or RGBA in HIP memory,
 `videotensorpreproc` crops on that GPU and `orttensorinfer` reads the crops
 there, so the model input never passes through system memory.
 
+## Streaming and DRM
+
+g2g packages live and recorded streams as HLS and DASH, and plays both. A package
+can have several bitrates, audio in several languages, subtitles, low-latency
+delivery and DRM. The commands are in the [quick start](#quick-start).
+
+**DRM.** `mp4mux` encrypts H.264, H.265, AV1, VP8, VP9, AAC, Opus and AC-3 with
+Common Encryption, `cenc` or `cbcs`. With `mp4mux cmaf=true`, `dashsink` and
+`hlssink` write the DRM systems and key ids into the MPD and the playlist.
+
+- **Widevine and PlayReady:** pass the `pssh` boxes from your key server as
+  `mp4mux encryption-pssh=<base64>`. `dashsink widevine-license-url=` and
+  `playready-license-url=` name the license servers.
+- **FairPlay:** `hlssink fairplay-key-uri=skd://...`
+- **SPEKE v2 key servers:** with the `speke` feature,
+  `mp4mux key-server-url=<url> content-id=<id> drm-system-ids=<uuid,...>` fetches
+  the keys and the `pssh` boxes. `key-usage-rules=VIDEO:video,AUDIO:audio` requests
+  a key per track type. `key-server-headers` adds an API key, `key-server-aws-region`
+  signs requests for AWS, with credentials from the environment, or from an AWS
+  profile or the EC2 instance role with `key-server-aws-credentials`.
+  `key-server-pem` has the keys sent encrypted for your certificate.
+- **Key rotation:** `crypto-period-duration=<ms>` changes the key every period,
+  with keys from the key server or from `encryption-keys=<kid:key,...>`.
+- **A plain key without a DRM system:** `hlssink key-uri=<url>` writes the key tag.
+  Serve the key at that URL yourself.
+
+**Playback of encrypted streams.** `playbin`, `decodebin`, `qtdemux` and `fmp4demux`
+take `decryption-key` or `decryption-keys=<kid:key,...>`. `dashsrc` fetches ClearKey
+licenses from the server the MPD names, also when the keys rotate. `hlssrc` fetches
+the playlist's key. g2g has no Widevine, PlayReady or FairPlay client, so it cannot
+play a stream whose keys only those systems deliver.
+
+**Ad breaks.** SCTE-35 markers pass from an MPEG-TS input into the DASH package.
+Video encoders place a keyframe at each splice time, and
+`dashsink splice-periods=true` starts a new Period there. `dashsrc` sends the
+markers of an MPD on to the elements behind it.
+
+**Tiled and 360 degree video.** `dashsrc visible-region` downloads the H.265 tiles
+the viewer looks at in full quality and the others in low quality.
+
+[HLS and DASH design](https://github.com/Glass2GlassHQ/glass2glass/blob/master/design/containers.md#adaptive-streaming)
+
+## Formats
+
+- **Video:** H.264, H.265, AV1, VP8, VP9 and MPEG-2, H.266/VVC decoding through
+  FFmpeg, AV2 encoding and decoding with SVT-AV2 and dav2d, and JPEG 2000 in pure Rust.
+- **Dolby Vision:** the MP4, Matroska and MPEG-TS muxers and demuxers keep its
+  configuration, and HLS and DASH packages signal it.
+- **Audio:** MPEG-H 3D Audio decoding. AC-4 passes through MP4 and MPEG-TS without decoding.
+- **MXF:** `mxfdemux` reads broadcast and camera files. `mxfmux` writes H.264, MPEG-2,
+  ProRes, JPEG 2000, D-10 and VC-3 video with PCM audio.
+- **Subtitles:** TTML and IMSC1 are read, written and drawn with their colours and
+  positions, next to WebVTT, SRT, CEA-608/708, DVB, PGS and VobSub.
+
+[Codecs and containers by build feature](https://github.com/Glass2GlassHQ/glass2glass/blob/master/docs/build.md#feature-gated-elements)
+
 ## Remote desktop
 
 `g2g-desktop` is a native remote desktop host and client for Linux and Windows.
@@ -297,6 +363,10 @@ Send and receive SMPTE ST 2110 uncompressed video, PCM audio, captions and JPEG
 XS over IP, timed by a PTP grandmaster. g2g can lock to PTP itself or follow a
 ptp4l already running on the host. DeckLink cards capture and play out SDI on
 Linux, and SAP announces RTP streams on the network.
+
+Send DASH to many receivers at once by multicast, as ATSC 3.0 ROUTE or DVB-MABR.
+`routesrc` receives both, and fetches lost DVB-MABR bytes over HTTP. For ATSC 1.0,
+`atscmux` writes a transport stream with channel and time tables.
 
 [ST 2110 design](https://github.com/Glass2GlassHQ/glass2glass/blob/master/design/transports.md#smpte-st-2110) ·
 [PTP design](https://github.com/Glass2GlassHQ/glass2glass/blob/master/design/timing.md#ptp)

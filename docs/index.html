@@ -934,7 +934,7 @@
             <div class="feature-card">
                 <span class="f-icon">&#128268;</span>
                 <h3>Decode and encode</h3>
-                <p class="f-lead">H.264, H.265, VP8, VP9, and AV1 through software and platform-specific hardware backends. Native NVDEC and NVENC can keep decoded frames in CUDA memory.</p>
+                <p class="f-lead">H.264, H.265, VP8, VP9, and AV1 through software and platform-specific hardware backends. AV2 and JPEG 2000 encode and decode in software, and H.266 decodes through FFmpeg. Native NVDEC and NVENC can keep decoded frames in CUDA memory.</p>
                 <div class="chip-group">
                     <span class="chip-label">Decoders</span>
                     <div class="chip-row"><span class="chip">FfmpegVideoDec</span><span class="chip">NvDec</span><span class="chip">VulkanVideoDec</span><span class="chip">MfDecode</span><span class="chip">D3D12H264Dec</span><span class="chip">D3D12H265Dec</span><span class="chip">D3D12Av1Dec</span><span class="chip">Dav2dDec</span><span class="chip">VtDecode</span><span class="chip">MediaCodecDec</span><span class="chip">WebCodecsDecode</span></div>
@@ -986,6 +986,34 @@
                 <span class="feature-tag tag-core">Core</span>
             </div>
             <div class="feature-card">
+                <span class="f-icon">&#128274;</span>
+                <h3 id="drm">Streaming with DRM</h3>
+                <p class="f-lead">Package a stream as HLS or DASH and encrypt it for Widevine, PlayReady and FairPlay players. g2g fetches the keys from your key server and can change them while a live stream runs.</p>
+                <p class="f-lead">g2g plays encrypted streams when you give it the key, and DASH streams with a ClearKey license server.</p>
+                <div class="chip-group">
+                    <span class="chip-label">Protect</span>
+                    <div class="chip-row"><span class="chip">Widevine</span><span class="chip">PlayReady</span><span class="chip">FairPlay</span><span class="chip">ClearKey</span><span class="chip">SPEKE v2</span><span class="chip">key rotation</span></div>
+                </div>
+                <div class="chip-group">
+                    <span class="chip-label">Package</span>
+                    <div class="chip-row"><span class="chip">hlssink</span><span class="chip">hlsmultivariantsink</span><span class="chip">dashsink</span><span class="chip">mp4mux</span><span class="chip">mpegtsmux</span></div>
+                </div>
+                <p><a href="https://github.com/Glass2GlassHQ/glass2glass/blob/master/README.md#streaming-and-drm">DRM setup</a></p>
+                <span class="feature-tag tag-core">Core</span>
+            </div>
+            <div class="feature-card">
+                <span class="f-icon">&#128250;</span>
+                <h3>HLS and DASH packages</h3>
+                <p class="f-lead">Several bitrates, audio in several languages, subtitles, and low-latency delivery that serves each segment while it is still being written.</p>
+                <p class="f-lead">Ad break markers from a broadcast feed (SCTE-35) go into the DASH package, with a clean cut point at each one. For 360 degree or very large video, the player downloads only the part the viewer looks at in full quality.</p>
+                <div class="chip-group">
+                    <span class="chip-label">Elements</span>
+                    <div class="chip-row"><span class="chip">hlssink</span><span class="chip">dashsink</span><span class="chip">hlssrc</span><span class="chip">dashsrc</span><span class="chip">h265tilesplit</span></div>
+                </div>
+                <p><a href="https://github.com/Glass2GlassHQ/glass2glass/blob/master/README.md#streaming-and-drm">Streaming in the README</a></p>
+                <span class="feature-tag tag-core">Core</span>
+            </div>
+            <div class="feature-card">
                 <span class="f-icon">&#129302;</span>
                 <h3>Robot and machine control</h3>
                 <p class="f-lead">Drive a robot over the same connection as its cameras. One WebTransport connection carries several cameras, the operator's commands, sensor readings stamped with the video's time, and messages that must arrive, such as a stop. A lost command or reading is not resent, because a newer one follows. The video bitrate follows the link. With the robot and operator on one machine, a 640x480 camera frame is encoded, sent, decoded and handed to the window 4 ms after g2g receives it, using NVENC and NVDEC on the GPU, or 6 ms encoding and decoding on the CPU. Zenoh elements pass commands and readings to and from ROS 2 nodes.</p>
@@ -1000,6 +1028,7 @@
                 <span class="f-icon">&#128225;</span>
                 <h3>Broadcast and pro AV</h3>
                 <p class="f-lead">Send and receive SMPTE ST 2110 uncompressed video, PCM audio, captions and JPEG XS over IP, timed by a PTP grandmaster. g2g can lock to PTP itself or follow a ptp4l already running on the host. DeckLink cards capture and play out SDI on Linux, and SAP announces RTP streams on the network and receives the ones others announce.</p>
+                <p class="f-lead">Broadcast DASH to many receivers at once, over ATSC 3.0 or DVB multicast.</p>
                 <div class="chip-group">
                     <span class="chip-label">ST 2110</span>
                     <div class="chip-row"><span class="chip">St2110VideoSrc</span><span class="chip">St2110VideoSink</span><span class="chip">St2110AudioSink</span><span class="chip">St2110AncSink</span><span class="chip">St2110JxsSink</span><span class="chip">SvtJpegXsEnc</span></div>
@@ -1007,6 +1036,10 @@
                 <div class="chip-group">
                     <span class="chip-label">Clock and SDI</span>
                     <div class="chip-row"><span class="chip">PtpClient</span><span class="chip">PtpSystemClock</span><span class="chip">DeckLinkVideoSrc</span><span class="chip">DeckLinkVideoSink</span><span class="chip">SapSink</span><span class="chip">SapSrc</span></div>
+                </div>
+                <div class="chip-group">
+                    <span class="chip-label">Broadcast</span>
+                    <div class="chip-row"><span class="chip">dashsink</span><span class="chip">routesrc</span><span class="chip">atscmux</span></div>
                 </div>
                 <span class="feature-tag tag-core">Core</span>
             </div>
@@ -1039,13 +1072,14 @@
                 <span class="f-icon">&#128230;</span>
                 <h3>Containers</h3>
                 <p class="f-lead">Pure-Rust demuxers and muxers, with file type sniffing. The MPEG-TS pair reads camcorder, Blu-ray and broadcast captures, drops only what a lost packet damaged, and writes constant-bitrate streams a receiver can join at any point. It also carries KLV telemetry (the drone and defence metadata standard) in both directions.</p>
+                <p class="f-lead">MXF, the file format of broadcast and film production, can be read and written. Dolby Vision metadata is kept in a remux between MP4, Matroska and MPEG-TS.</p>
                 <div class="chip-group">
                     <span class="chip-label">Demux</span>
-                    <div class="chip-row"><span class="chip">mp4</span><span class="chip">fmp4</span><span class="chip">mpegts</span><span class="chip">matroska</span><span class="chip">avi</span><span class="chip">flv</span><span class="chip">ogg</span><span class="chip">mpegps</span><span class="chip">aiff</span><span class="chip">heif</span><span class="chip">klv</span></div>
+                    <div class="chip-row"><span class="chip">mp4</span><span class="chip">fmp4</span><span class="chip">mpegts</span><span class="chip">matroska</span><span class="chip">avi</span><span class="chip">flv</span><span class="chip">ogg</span><span class="chip">mpegps</span><span class="chip">aiff</span><span class="chip">heif</span><span class="chip">mxf</span><span class="chip">klv</span></div>
                 </div>
                 <div class="chip-group">
                     <span class="chip-label">Mux</span>
-                    <div class="chip-row"><span class="chip">mp4mux</span><span class="chip">mpegtsmux</span><span class="chip">matroskamux</span><span class="chip">flvmux</span><span class="chip">oggmux</span><span class="chip">aiffmux</span><span class="chip">heifmux</span></div>
+                    <div class="chip-row"><span class="chip">mp4mux</span><span class="chip">mpegtsmux</span><span class="chip">matroskamux</span><span class="chip">flvmux</span><span class="chip">oggmux</span><span class="chip">aiffmux</span><span class="chip">heifmux</span><span class="chip">mxfmux</span></div>
                 </div>
                 <span class="feature-tag tag-core">Core</span>
             </div>

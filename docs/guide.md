@@ -255,8 +255,9 @@ when a display is unavailable. [Hardware codecs](../design/decode.md) ·
 
 | Format or protocol | When to use it in g2g |
 | --- | --- |
-| HLS | HTTP playlist playback with `hlssrc` for MPEG-TS or fMP4, including low-latency parts. Publish segments and an M3U8 playlist with `hlssink`. |
-| MPEG-DASH | HTTP MPD playback with `dashsrc`, including live manifests and low-latency CMAF chunks. |
+| HLS | HTTP playlist playback with `hlssrc` for MPEG-TS or fMP4, including low-latency parts. Publish segments and an M3U8 playlist with `hlssink`, or several bitrates, audio languages and subtitles with `hlsmultivariantsink`. Streams can be encrypted for DRM. |
+| MPEG-DASH | HTTP MPD playback with `dashsrc`, including live manifests and low-latency CMAF chunks. Publish with `dashsink`, with DRM, low latency and SCTE-35 ad markers. |
+| ROUTE and DVB-MABR | DASH by multicast to many receivers, for ATSC 3.0 and DVB, with `dashsink` and `routesrc`. |
 | RTSP and RTP | Pull camera feeds with `rtspsrc`, serve players with `rtspserversink`, or publish to a server with `rtspclientsink`. For direct RTP/UDP, use the payloader and UDP elements. |
 | SRT | Carry live media such as MPEG-TS over UDP with retransmission and optional encryption using `srtsrc` and `srtsink`. |
 | RIST | Carry MPEG-TS over RTP with Simple Profile retransmission using `ristsrc` and `ristsink`. |
@@ -264,6 +265,7 @@ when a display is unavailable. [Hardware codecs](../design/decode.md) ·
 | RTMP / MoQ Transport | RTMP ingest and publishing, or MoQ distribution over WebTransport. |
 | Zenoh and ROS 2 | Robot commands and telemetry with `zenohsrc` and `zenohsink`, which also speak rmw_zenoh so ROS 2 nodes exchange messages with a graph. |
 
+[DRM setup](../README.md#streaming-and-drm) ·
 [HLS and DASH](../design/containers.md#adaptive-streaming) · [RTSP](../design/live.md#rtsp-server) ·
 [SRT](../design/live.md#srt) · [RIST](../design/transports.md#rist) ·
 [WebRTC and MoQ](../design/transports.md) · [Zenoh and ROS 2](../design/transports.md#zenoh-and-ros-2)
