@@ -50,6 +50,8 @@ enum PnmKind {
     P6,
 }
 
+const SIGNATURES: [&[u8]; 6] = [b"P1", b"P2", b"P3", b"P4", b"P5", b"P6"];
+
 impl PnmKind {
     fn from_magic(b: u8) -> Option<Self> {
         match b {
@@ -831,7 +833,7 @@ impl AsyncElement for PnmDec {
                     let slice = frame
                         .domain
                         .require_system_slice(g2g_core::log::short_type_name::<Self>())?;
-                    for image in self.assembler.push(slice, pnm_frame_length)? {
+                    for image in self.assembler.push(slice, pnm_frame_length, &SIGNATURES)? {
                         let (pixels, w, h) = decode_pnm(&image)?;
                         self.output
                             .push(out, pixels, RawVideoFormat::Rgb8, (w, h), frame.timing)
@@ -843,7 +845,7 @@ impl AsyncElement for PnmDec {
                     self.assembler.reset();
                     out.push(PipelinePacket::Flush).await?;
                 }
-                PipelinePacket::Eos => self.assembler.finish()?,
+                PipelinePacket::Eos => self.assembler.finish(&SIGNATURES)?,
                 other => {
                     out.push(other).await?;
                 }

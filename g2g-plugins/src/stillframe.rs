@@ -38,6 +38,7 @@ pub(crate) type FrameLength = fn(&[u8]) -> Result<Option<usize>, G2gError>;
 #[derive(Debug)]
 pub(crate) struct ImageAssembler {
     pending: Vec<u8>,
+    skips_padding: bool,
     max_bytes: usize,
 }
 
@@ -45,9 +46,17 @@ impl Default for ImageAssembler {
     fn default() -> Self {
         Self {
             pending: Vec::new(),
+            skips_padding: false,
             max_bytes: MAX_ENCODED_BYTES,
         }
     }
+}
+
+// `tail` can be the first bytes of a signature that is still arriving
+fn opens_image(tail: &[u8], signatures: &[&[u8]]) -> bool {
+    signatures
+        .iter()
+        .any(|signature| tail.starts_with(signature) || signature.starts_with(tail))
 }
 
 fn image_length(data: &[u8], frame_length: FrameLength) -> Result<Option<usize>, G2gError> {
@@ -67,10 +76,12 @@ impl ImageAssembler {
     }
 
     /// Take one buffer of the stream and hand back every image it completed.
+    /// Bytes between or behind images are dropped up to the next of `signatures`.
     pub(crate) fn push(
         &mut self,
         bytes: &[u8],
         frame_length: FrameLength,
+        signatures: &[&[u8]],
     ) -> Result<Vec<Vec<u8>>, G2gError> {
         if self.pending.len().saturating_add(bytes.len()) > self.max_bytes {
             return Err(G2gError::CapsMismatch);
@@ -78,9 +89,21 @@ impl ImageAssembler {
         self.pending.extend_from_slice(bytes);
 
         let mut images = Vec::new();
-        while let Some(length) = image_length(&self.pending, frame_length)? {
-            let rest = self.pending.split_off(length);
-            images.push(core::mem::replace(&mut self.pending, rest));
+        loop {
+            match image_length(&self.pending, frame_length) {
+                Ok(None) => break,
+                Ok(Some(length)) => {
+                    let rest = self.pending.split_off(length);
+                    images.push(core::mem::replace(&mut self.pending, rest));
+                    self.skips_padding = true;
+                }
+                Err(_) if self.skips_padding && !opens_image(&self.pending, signatures) => {
+                    self.drop_padding(signatures);
+                }
+                Err(error) if images.is_empty() => return Err(error),
+                // the broken image stays pending, so the next push or `finish` fails
+                Err(_) => break,
+            }
         }
         Ok(images)
     }
@@ -98,6 +121,7 @@ impl ImageAssembler {
             return Err(G2gError::CapsMismatch);
         }
         self.pending.extend_from_slice(bytes);
+        self.skips_padding = true;
 
         let mut images = Vec::new();
         loop {
@@ -118,35 +142,23 @@ impl ImageAssembler {
         Ok(images)
     }
 
-    /// End of stream for [`Self::push_skipping_padding`]: a tail that opens with
-    /// no signature is padding, anything else is an image that never completed.
-    pub(crate) fn finish_skipping_padding(&mut self, signatures: &[&[u8]]) -> Result<(), G2gError> {
-        if !signatures.iter().any(|s| self.pending.starts_with(s)) {
-            self.pending = Vec::new();
-        }
-        self.finish()
-    }
-
     /// Drop everything before the first of `signatures`, keeping a tail that
     /// could be the start of one split across buffers.
     fn drop_padding(&mut self, signatures: &[&[u8]]) {
-        let opens_image = |tail: &[u8]| {
-            signatures
-                .iter()
-                .any(|signature| tail.starts_with(signature) || signature.starts_with(tail))
-        };
         let start = (0..self.pending.len())
-            .find(|start| opens_image(&self.pending[*start..]))
+            .find(|start| opens_image(&self.pending[*start..], signatures))
             .unwrap_or(self.pending.len());
         self.pending.drain(..start);
     }
 
-    /// End of stream: bytes still held are an image that never completed.
-    pub(crate) fn finish(&mut self) -> Result<(), G2gError> {
-        if self.pending.is_empty() {
+    /// End of stream: bytes still held are an image that never completed, or
+    /// padding when none of `signatures` opens them.
+    pub(crate) fn finish(&mut self, signatures: &[&[u8]]) -> Result<(), G2gError> {
+        let tail = core::mem::take(&mut self.pending);
+        let is_padding = self.skips_padding && !signatures.iter().any(|s| tail.starts_with(s));
+        if tail.is_empty() || is_padding {
             Ok(())
         } else {
-            self.pending = Vec::new();
             Err(G2gError::CapsMismatch)
         }
     }
@@ -154,6 +166,7 @@ impl ImageAssembler {
     /// Drop what a flushing seek made stale.
     pub(crate) fn reset(&mut self) {
         self.pending = Vec::new();
+        self.skips_padding = false;
     }
 }
 
@@ -687,20 +700,26 @@ mod tests {
         let mut assembler = ImageAssembler::default();
         let (a, rest) = file.split_at(2);
         let (b, c) = rest.split_at(20);
-        assert_eq!(assembler.push(a, prefixed_frame_length), Ok(Vec::new()));
-        assert_eq!(assembler.push(b, prefixed_frame_length), Ok(Vec::new()));
         assert_eq!(
-            assembler.push(c, prefixed_frame_length),
+            assembler.push(a, prefixed_frame_length, &[]),
+            Ok(Vec::new())
+        );
+        assert_eq!(
+            assembler.push(b, prefixed_frame_length, &[]),
+            Ok(Vec::new())
+        );
+        assert_eq!(
+            assembler.push(c, prefixed_frame_length, &[]),
             Ok(vec![file.clone()])
         );
-        assert_eq!(assembler.finish(), Ok(()));
+        assert_eq!(assembler.finish(&[]), Ok(()));
 
         // Two whole images in one buffer come out as two.
         let mut joined = file.clone();
         joined.extend_from_slice(&file);
         let mut assembler = ImageAssembler::default();
         assert_eq!(
-            assembler.push(&joined, prefixed_frame_length),
+            assembler.push(&joined, prefixed_frame_length, &[]),
             Ok(vec![file.clone(), file.clone()])
         );
     }
@@ -709,7 +728,7 @@ mod tests {
     fn assembler_refuses_an_image_of_no_bytes() {
         let mut assembler = ImageAssembler::default();
         assert_eq!(
-            assembler.push(b"any", |_| Ok(Some(0))),
+            assembler.push(b"any", |_| Ok(Some(0)), &[]),
             Err(G2gError::CapsMismatch)
         );
     }
@@ -719,16 +738,19 @@ mod tests {
         let file = prefixed_bytes(40);
         let mut assembler = ImageAssembler::default();
         assert_eq!(
-            assembler.push(&file[..12], prefixed_frame_length),
+            assembler.push(&file[..12], prefixed_frame_length, &[]),
             Ok(Vec::new())
         );
         assert_eq!(
-            assembler.finish(),
+            assembler.finish(&[]),
             Err(G2gError::CapsMismatch),
             "a half-received image is not silently dropped"
         );
         // The failed image is cleared, so the next one starts clean.
-        assert_eq!(assembler.push(&file, prefixed_frame_length), Ok(vec![file]));
+        assert_eq!(
+            assembler.push(&file, prefixed_frame_length, &[]),
+            Ok(vec![file])
+        );
     }
 
     #[test]
@@ -741,13 +763,13 @@ mod tests {
 
         let mut assembler = ImageAssembler::default();
         assert_eq!(
-            assembler.push(&header, prefixed_frame_length),
+            assembler.push(&header, prefixed_frame_length, &[]),
             Ok(Vec::new())
         );
         let chunk = vec![0u8; CHUNK_BYTES];
         let mut pushes = 0;
         loop {
-            match assembler.push(&chunk, prefixed_frame_length) {
+            match assembler.push(&chunk, prefixed_frame_length, &[]) {
                 Ok(images) => {
                     assert!(images.is_empty());
                     pushes += 1;

@@ -391,7 +391,7 @@ impl AsyncElement for OpenExrDec {
                     let bytes = frame
                         .domain
                         .require_system_slice(short_type_name::<Self>())?;
-                    for file in self.assembler.push(bytes, exr_length)? {
+                    for file in self.assembler.push(bytes, exr_length, &[&EXR_MAGIC])? {
                         self.push_picture(&file, frame.timing, out).await?;
                     }
                 }
@@ -400,7 +400,7 @@ impl AsyncElement for OpenExrDec {
                     self.assembler.reset();
                     out.push(PipelinePacket::Flush).await?;
                 }
-                PipelinePacket::Eos => self.assembler.finish()?,
+                PipelinePacket::Eos => self.assembler.finish(&[&EXR_MAGIC])?,
                 other => {
                     out.push(other).await?;
                 }
