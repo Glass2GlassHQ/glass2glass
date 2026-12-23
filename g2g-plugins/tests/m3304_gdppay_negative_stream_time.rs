@@ -39,11 +39,11 @@ async fn round_trip(segment: Segment) -> Segment {
             depay.process(packet, &mut out).await.expect("depayloads");
         }
     }
-    let segments = out.packets.iter().filter_map(|packet| match packet {
+    let mut segments = out.packets.iter().filter_map(|packet| match packet {
         PipelinePacket::Segment(segment) => Some(*segment),
         _ => None,
     });
-    segments.last().expect("a segment")
+    segments.next_back().expect("a segment")
 }
 
 // tsdemux opens at the first decode time, which is ahead of the stream's first presentation time
