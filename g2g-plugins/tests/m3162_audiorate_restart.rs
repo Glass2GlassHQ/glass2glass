@@ -46,7 +46,7 @@ fn first_and_last_pts(packets: &[PipelinePacket]) -> (u64, u64) {
         _ => None,
     });
     let first = stamps.next().expect("a buffer");
-    (first, stamps.last().expect("more buffers"))
+    (first, stamps.next_back().expect("more buffers"))
 }
 
 #[tokio::test]
