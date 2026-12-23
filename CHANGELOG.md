@@ -17,6 +17,9 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 - M3045: `parsebin` ahead of a muxer logs the streams it leaves out.
 - M3044: `matroskademux`, `qtdemux` and `tsdemux` send a `Gap` while a text track is silent.
 - M3043: `rganalysis` measures ReplayGain track and album gain and peak and posts them as tags.
+- M3041: `matroskamux`, `mp4mux`, `flvmux`, `mpegtsmux`, `oggmux`, `splitmuxsink` and the tag writers write the tags of their inputs.
+- M3040: demuxers, parsers and `taginject` send their tags downstream, and `rgvolume` takes its gain from them.
+- M3039: `PipelinePacket::Tags` takes a tag list to the elements downstream, as gst's TAG event does.
 - M3038: `pulsesink` keeps its clock on real time on PipeWire, and a pause corks the stream.
 - M3037: the H.264, H.265, AV1, MPEG-1/2, MPEG-4 and VC-1 parsers send the picture they hold before a new segment.
 - M3036: `avenc_aac` and `mfaacenc` keep the timestamps of their input.

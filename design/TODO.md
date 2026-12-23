@@ -478,9 +478,7 @@ unless it says otherwise.
   behind the clusters. A branch attached to a running graph gets the tags sent
   before it was attached. A stream selection during a run sends the tags of
   the newly selected track. `dashsink` writes the tags of its inputs.
-- **ReplayGain:** `rgvolume` takes the gain from the tags a demuxer or parser
-  read, with no `tags` property set by hand. Tags reach the application on the
-  bus and no element downstream. `rganalysis forced=false`, which skips a track
+- **ReplayGain analysis:** `rganalysis forced=false`, which skips a track
   that already has gain tags, and an album gain for the items of a
   `uriplaylistbin`, which reach `rganalysis` as one track.
 - **Video parsers:** `jifmux`, `h264timestamper` / `h265timestamper`.
