@@ -115,6 +115,20 @@ async fn a_hole_longer_than_discont_wait_becomes_silence_and_jitter_does_not() {
     assert_eq!(channels[1], expected);
 }
 
+#[tokio::test]
+async fn a_second_pad_s_flush_keeps_what_the_first_sent_after_its_own() {
+    let packets = vec![
+        (0, samples(0, &[1; 10])),
+        (0, PipelinePacket::Flush),
+        (0, samples(0, &[2; 10])),
+        (1, PipelinePacket::Flush),
+        (1, samples(0, &[3; 10])),
+    ];
+    let (channels, times) = interleaved(element(&[]), packets).await;
+    assert_eq!(channels, [vec![2; 10], vec![3; 10]]);
+    assert_eq!(times, [(0, 10)]);
+}
+
 #[test]
 fn a_launch_line_makes_a_stereo_stream_of_two_mono_ones() {
     let pcm = written_bytes(
