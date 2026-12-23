@@ -12,6 +12,29 @@ use crate::access_unit::lowers_start;
 // matroska and flv stamp blocks in whole milliseconds, so a stamp this close to the count is the count rounded
 const STAMP_ROUNDING_NS: u64 = 1_000_000;
 
+// which upstream timestamps are real: byte sources stamp every chunk 0, so past the first chunk of a timeline 0 is no timestamp
+#[derive(Debug, Default)]
+pub(crate) struct ChunkStamps {
+    segment: Option<Segment>,
+    // set by a segment that starts a new timeline, until its first chunk
+    timeline_opens: bool,
+}
+
+impl ChunkStamps {
+    pub(crate) fn note_segment(&mut self, segment: &Segment) {
+        let same_timeline = self
+            .segment
+            .is_some_and(|last| lowers_start(&last, segment));
+        self.timeline_opens |= !same_timeline;
+        self.segment = Some(*segment);
+    }
+
+    pub(crate) fn take_pts(&mut self, timing: &FrameTiming) -> Option<u64> {
+        let timeline_opens = core::mem::take(&mut self.timeline_opens);
+        timing.pts().filter(|pts| *pts != 0 || timeline_opens)
+    }
+}
+
 // presentation times for a parser that counts samples between the upstream timestamps it receives
 #[derive(Debug, Default)]
 pub(crate) struct FrameClock {
@@ -19,9 +42,7 @@ pub(crate) struct FrameClock {
     samples_since_base: u64,
     // the rate of the frames counted since the base
     sample_rate: u32,
-    segment: Option<Segment>,
-    // set by a segment that starts a new timeline, until its first chunk
-    timeline_opens: bool,
+    stamps: ChunkStamps,
     // (stream offset, pts) of each timestamped input chunk, oldest first
     pending: VecDeque<(u64, u64)>,
     // keyed by the start of each input chunk that trims the head of its first frame
@@ -57,11 +78,7 @@ impl ChunkDiscards {
 
 impl FrameClock {
     pub(crate) fn note_segment(&mut self, segment: &Segment) {
-        let same_timeline = self
-            .segment
-            .is_some_and(|last| lowers_start(&last, segment));
-        self.timeline_opens |= !same_timeline;
-        self.segment = Some(*segment);
+        self.stamps.note_segment(segment);
     }
 
     // a frame only goes out once the next chunk confirms its end, so several chunks can be pending
@@ -71,9 +88,7 @@ impl FrameClock {
         chunk_offset: u64,
         timing: &FrameTiming,
     ) {
-        let timeline_opens = core::mem::take(&mut self.timeline_opens);
-        // byte sources stamp every chunk 0, so past the first chunk 0 is no timestamp
-        let Some(pts_ns) = timing.pts().filter(|pts| *pts != 0 || timeline_opens) else {
+        let Some(pts_ns) = self.stamps.take_pts(timing) else {
             return;
         };
         let reached = self

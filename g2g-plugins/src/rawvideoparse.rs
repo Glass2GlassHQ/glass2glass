@@ -155,6 +155,8 @@ pub struct RawVideoParse {
     /// Unconsumed input bytes.
     buf: Vec<u8>,
     emitted: u64,
+    // the presentation-time counter
+    frames_since_flush: u64,
     log_name: LogName,
 }
 
@@ -179,6 +181,7 @@ impl RawVideoParse {
             caps_sent: false,
             buf: Vec::new(),
             emitted: 0,
+            frames_since_flush: 0,
             log_name: LogName::default(),
         }
     }
@@ -361,7 +364,7 @@ impl RawVideoParse {
                 (false, true) => self.pack_rows(&data).ok_or(G2gError::CapsMismatch)?,
                 (false, false) => data[..pixels].to_vec(),
             };
-            let pts_ns = self.emitted.saturating_mul(period_ns);
+            let pts_ns = self.frames_since_flush.saturating_mul(period_ns);
             #[allow(unused_mut)]
             let mut frame = Frame::from_system_bytes(
                 payload,
@@ -380,6 +383,7 @@ impl RawVideoParse {
                 self.declare_planes(&mut frame);
             }
             self.emitted += 1;
+            self.frames_since_flush += 1;
             out.push(PipelinePacket::DataFrame(frame)).await?;
         }
         Ok(())
@@ -464,6 +468,7 @@ impl AsyncElement for RawVideoParse {
                 }
                 PipelinePacket::Flush => {
                     self.buf.clear();
+                    self.frames_since_flush = 0;
                     out.push(PipelinePacket::Flush).await?;
                 }
                 // The declared shape replaces the byte stream's caps, which

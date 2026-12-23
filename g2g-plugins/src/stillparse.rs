@@ -41,6 +41,7 @@ use g2g_core::{
 };
 
 use crate::compositor::frame_period_ns;
+use crate::frame_clock::ChunkStamps;
 #[cfg(feature = "std")]
 use crate::jpeg2000::{codestream_of, ImageSize, Jp2Header};
 use crate::stillframe::{
@@ -218,6 +219,7 @@ pub struct StillImageParse<F: StillImageFormat> {
     alignment: BitstreamAlignment,
     // the first field of an interlaced frame, held until the second arrives
     first_field: Option<Vec<u8>>,
+    stamps: ChunkStamps,
     /// A presentation time from upstream, applied to the next image emitted.
     pending_pts: Option<u64>,
     base_ns: u64,
@@ -254,6 +256,7 @@ impl<F: StillImageFormat> StillImageParse<F> {
             container_height: None,
             alignment: BitstreamAlignment::Unspecified,
             first_field: None,
+            stamps: ChunkStamps::default(),
             pending_pts: None,
             base_ns: 0,
             since_base: 0,
@@ -499,9 +502,7 @@ impl<F: StillImageFormat> AsyncElement for StillImageParse<F> {
                     let slice = frame
                         .domain
                         .require_system_slice(short_type_name::<Self>())?;
-                    // A byte source stamps every chunk 0, so only a real time
-                    // (a demuxer's) re-bases the counter.
-                    if let Some(pts) = frame.timing.pts().filter(|pts| *pts != 0) {
+                    if let Some(pts) = self.stamps.take_pts(&frame.timing) {
                         self.pending_pts = Some(pts);
                     }
                     let images = match F::SIGNATURES_AFTER_PADDING {
@@ -530,9 +531,16 @@ impl<F: StillImageFormat> AsyncElement for StillImageParse<F> {
                 PipelinePacket::Flush => {
                     self.assembler.reset();
                     self.first_field = None;
+                    self.stamps = ChunkStamps::default();
                     self.pending_pts = None;
+                    self.base_ns = 0;
+                    self.since_base = 0;
                     self.declared = None;
                     out.push(PipelinePacket::Flush).await?;
+                }
+                PipelinePacket::Segment(segment) => {
+                    self.stamps.note_segment(&segment);
+                    out.push(PipelinePacket::Segment(segment)).await?;
                 }
                 // The refined caps this element emits replace the upstream
                 // declaration, whose geometry is a placeholder.

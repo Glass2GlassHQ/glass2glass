@@ -95,7 +95,7 @@ pub struct RawAudioParse {
     caps_sent: bool,
     /// Bytes left over from the last chunk: fewer than one sample frame.
     partial: Vec<u8>,
-    /// Sample frames emitted, the presentation-time counter.
+    /// Sample frames emitted since the last flush, the presentation-time counter.
     samples: u64,
     sequence: u64,
     log_name: LogName,
@@ -283,6 +283,7 @@ impl AsyncElement for RawAudioParse {
                 }
                 PipelinePacket::Flush => {
                     self.partial.clear();
+                    self.samples = 0;
                     out.push(PipelinePacket::Flush).await?;
                 }
                 // The declared shape replaces the byte stream's caps, which
