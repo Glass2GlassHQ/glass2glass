@@ -525,6 +525,10 @@ impl AsyncElement for SrtpEnc {
         )
     }
 
+    fn set_bus(&mut self, bus: BusHandle) {
+        self.bus = Some(bus);
+    }
+
     fn configure_pipeline(&mut self, absolute_caps: &Caps) -> Result<ConfigureOutcome, G2gError> {
         let flow = SrtpFlow::from_plain_caps(absolute_caps).ok_or(G2gError::CapsMismatch)?;
         if !self.keys.has_key() {

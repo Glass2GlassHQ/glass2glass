@@ -385,6 +385,10 @@ impl AsyncElement for DownloadBuffer {
         CapsConstraint::Mapping(Self::mapping())
     }
 
+    fn set_bus(&mut self, bus: BusHandle) {
+        self.bus = Some(bus);
+    }
+
     fn configure_pipeline(&mut self, absolute_caps: &Caps) -> Result<ConfigureOutcome, G2gError> {
         if !matches!(absolute_caps, Caps::ByteStream { .. }) {
             return Err(G2gError::CapsMismatch);

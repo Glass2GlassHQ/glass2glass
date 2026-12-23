@@ -73,9 +73,11 @@
 //!                     `declarative-yaml` build feature)
 //! --script <file>     build the graph from a Rhai script that calls the
 //!                     builder API (`script-rhai` build feature)
+//! -t, --tags          print the tags the elements post on the bus, unless -q
+//!                     is given too
 //! -h, --help          print this help and exit
 //! --version           print the version and exit
-//! -e, --eos-on-shutdown, -m, --messages, -f, --no-fault, -t, --tags
+//! -e, --eos-on-shutdown, -m, --messages, -f, --no-fault
 //!                     accepted for compatibility (see notes below)
 //! ```
 //!
@@ -89,7 +91,7 @@
 //!
 //! Compatibility notes: g2g sources run to their natural EOS (e.g.
 //! `num-buffers`) or until the process is killed; there is no run-time
-//! cancellation channel yet, so `-e` / `-m` / `-f` / `-t` are recognized and
+//! cancellation channel yet, so `-e` / `-m` / `-f` are recognized and
 //! ignored rather than rejected, keeping pasted lines parsing.
 //!
 //! Display: when built with `wayland-sink` and `WAYLAND_DISPLAY` is unset, it
@@ -122,7 +124,7 @@ use g2g_core::runtime::{
 use g2g_core::runtime::{run_graph_observed, run_graph_observed_recorded};
 #[cfg(feature = "multi-thread")]
 use g2g_core::runtime::{GraphSpawner, LocalArmFuture};
-use g2g_core::{Bus, BusMessage, MemoryDomainKind, Seek};
+use g2g_core::{Bus, BusMessage, MemoryDomainKind, Seek, Tag, TagList};
 use g2g_core::{Graph, PipelineState};
 use g2g_plugins::cli_stdout::write_stdout;
 use g2g_plugins::clock::WallClock;
@@ -199,7 +201,7 @@ type RunFuture<'r> = core::pin::Pin<
     >,
 >;
 
-const USAGE: &str = "usage: g2g-launch [-v] [-q] [--dot] [--copy-plan] [--validate-json] [--run-json] [--threads[=pinned]] [--ipc-follower] [--observe <port>] [--observe-host <addr>] [--tui] [--record-on-error <dir>] [--trace <file>] [--profile <file>] [--placement-profile <file>] [--objective latency|throughput] [--seek <seconds>] [--seek-at <position>:<seconds>] [--plugin <path>] [-e] [-m] [-h] [--version] \
+const USAGE: &str = "usage: g2g-launch [-v] [-q] [--dot] [--copy-plan] [--validate-json] [--run-json] [--threads[=pinned]] [--ipc-follower] [--observe <port>] [--observe-host <addr>] [--tui] [--record-on-error <dir>] [--trace <file>] [--profile <file>] [--placement-profile <file>] [--objective latency|throughput] [--seek <seconds>] [--seek-at <position>:<seconds>] [--plugin <path>] [-t] [-e] [-m] [-h] [--version] \
 <element> [key=value ...] ! <element> ! ...\n       \
 g2g-launch [OPTIONS] --graph <file.json|.yaml>   # declarative graph\n       \
 g2g-launch [OPTIONS] --script <file.rhai>         # Rhai graph-building script";
@@ -235,6 +237,7 @@ time every frame      g2g-launch --trace run.json <pipeline>  then open run.json
 struct Opts {
     verbose: bool,
     quiet: bool,
+    tags: bool,
     help: bool,
     version: bool,
     /// Dump the parsed pipeline as Graphviz DOT to stdout and exit without
@@ -383,6 +386,7 @@ fn parse_opts(args: impl Iterator<Item = String>) -> (Opts, Vec<String>) {
         match arg.as_str() {
             "-v" | "--verbose" => opts.verbose = true,
             "-q" | "--quiet" => opts.quiet = true,
+            "-t" | "--tags" => opts.tags = true,
             "-h" | "--help" => opts.help = true,
             "--version" => opts.version = true,
             "--dot" => opts.dot = true,
@@ -462,8 +466,7 @@ fn parse_opts(args: impl Iterator<Item = String>) -> (Opts, Vec<String>) {
             // Accepted for compatibility (see the module-level notes): these
             // govern live shutdown / bus output, which g2g does not yet expose
             // a run-time channel for. Recognized and ignored so the line runs.
-            "-e" | "--eos-on-shutdown" | "-m" | "--messages" | "-f" | "--no-fault" | "-t"
-            | "--tags" => {}
+            "-e" | "--eos-on-shutdown" | "-m" | "--messages" | "-f" | "--no-fault" => {}
             other => eprintln!("g2g-launch: ignoring unrecognized option '{other}'"),
         }
     }
@@ -1035,7 +1038,7 @@ fn launch() {
             let mut status_due = std::pin::pin!(tokio::time::sleep(STATUS_INTERVAL));
             std::future::poll_fn(|cx| {
                 while let Poll::Ready(Some(message)) = std::pin::pin!(bus.recv()).poll(cx) {
-                    handle_bus_message(message, opts.verbose, &mut failed);
+                    handle_bus_message(message, &opts, &mut failed);
                 }
                 while status_due.as_mut().poll(cx).is_ready() {
                     status_due
@@ -1095,7 +1098,7 @@ fn launch() {
                 process::exit(1);
             }
         }
-        drain_bus(&bus, opts.verbose, &mut failed);
+        drain_bus(&bus, &opts, &mut failed);
         match result {
             Ok(stats) => {
                 if !opts.quiet {
@@ -1364,13 +1367,37 @@ fn attach_launch_seeks(
 /// named as having ended the run, print each `checksumsink` line on stdout as
 /// gst-launch does, and under `-v` print each sink's frame-identity report and
 /// each receive timeout.
-fn drain_bus(bus: &Bus, verbose: bool, failed: &mut Option<String>) {
+fn drain_bus(bus: &Bus, opts: &Opts, failed: &mut Option<String>) {
     while let Some(message) = bus.try_recv() {
-        handle_bus_message(message, verbose, failed);
+        handle_bus_message(message, opts, failed);
     }
 }
 
-fn handle_bus_message(message: BusMessage, verbose: bool, failed: &mut Option<String>) {
+fn print_tags(described: &str, tags: &TagList) {
+    println_stdout!("{described}");
+    for tag in tags.tags() {
+        let nick = gst_tag_nick(&tag.key());
+        match (tag, tag.image_media_type()) {
+            (Tag::Image { data, .. }, Some(media_type)) => {
+                let size = data.len();
+                println_stdout!("{nick:>16}: buffer of {size} bytes, type: {media_type}");
+            }
+            _ => println_stdout!("{nick:>16}: {}", tag.value_string()),
+        }
+    }
+}
+
+fn gst_tag_nick(key: &str) -> String {
+    match key {
+        "language" => "language code".to_string(),
+        Tag::DISC_NUMBER => "disc number".to_string(),
+        Tag::DISC_COUNT => "disc count".to_string(),
+        key => key.replace('-', " "),
+    }
+}
+
+fn handle_bus_message(message: BusMessage, opts: &Opts, failed: &mut Option<String>) {
+    let prints_tags = opts.tags && !opts.quiet;
     match message {
         BusMessage::ElementError { element, .. } => *failed = Some(element),
         BusMessage::Warning(error) => eprintln!("\rWARNING: {error:?}"),
@@ -1380,13 +1407,23 @@ fn handle_bus_message(message: BusMessage, verbose: bool, failed: &mut Option<St
                 g2g_plugins::checksumsink::checksum_line(pts_ns, digest)
             );
         }
-        BusMessage::FrameIdentity { element, stats } if verbose => {
+        BusMessage::Tag { tags, program } if prints_tags => match program {
+            Some(program) => print_tags(&format!("FOUND TAG      : in program {program}."), &tags),
+            None => print_tags("FOUND TAG", &tags),
+        },
+        BusMessage::StreamTag { stream_id, tags } if prints_tags => {
+            print_tags(
+                &format!("FOUND TAG      : in stream \"{stream_id}\"."),
+                &tags,
+            );
+        }
+        BusMessage::FrameIdentity { element, stats } if opts.verbose => {
             eprintln!("\r{}", frame_identity_line(&element, &stats));
         }
         BusMessage::ReceiveTimeout {
             element,
             timeout_ns,
-        } if verbose => {
+        } if opts.verbose => {
             eprintln!(
                 "\r{element}: no data for {:.1} ms",
                 timeout_ns as f64 / NANOS_PER_MILLISECOND

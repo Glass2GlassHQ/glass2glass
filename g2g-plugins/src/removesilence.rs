@@ -395,6 +395,10 @@ impl AsyncElement for RemoveSilence {
         audiofx::passthrough_constraint(None)
     }
 
+    fn set_bus(&mut self, bus: BusHandle) {
+        self.bus = Some(bus);
+    }
+
     fn configure_pipeline(&mut self, absolute_caps: &Caps) -> Result<ConfigureOutcome, G2gError> {
         self.configure(absolute_caps)?;
         Ok(ConfigureOutcome::Accepted)

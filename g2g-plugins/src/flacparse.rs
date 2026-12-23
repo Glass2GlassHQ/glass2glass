@@ -577,6 +577,10 @@ impl AsyncElement for FlacParse {
         ))
     }
 
+    fn set_bus(&mut self, bus: BusHandle) {
+        self.bus = Some(bus);
+    }
+
     fn configure_pipeline(&mut self, absolute_caps: &Caps) -> Result<ConfigureOutcome, G2gError> {
         crate::compressed_audio_passthrough::require_format(PARSED_FORMATS, absolute_caps)?;
         self.configured = true;

@@ -337,6 +337,10 @@ impl AsyncElement for FpsDisplaySink {
         g2g_core::element::DynAsyncElement::latency(self.child.as_ref())
     }
 
+    fn set_bus(&mut self, bus: BusHandle) {
+        self.bus = Some(bus);
+    }
+
     fn configure_pipeline(&mut self, absolute_caps: &Caps) -> Result<ConfigureOutcome, G2gError> {
         g2g_core::element::DynAsyncElement::configure_pipeline(self.child.as_mut(), absolute_caps)
     }

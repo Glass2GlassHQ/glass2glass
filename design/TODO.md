@@ -459,7 +459,6 @@ libraries installed.
 ## Properties / introspection / DSL
 
 - A GUI / tooling introspection surface beyond the text dump.
-- **`g2g-launch -t`:** print the tags elements post on the bus.
 
 ## GStreamer element coverage
 

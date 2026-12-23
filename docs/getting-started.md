@@ -147,6 +147,8 @@ parse error: unknown element: theoraenc
   hint: `theoraenc` has no g2g element: no Theora encoder; use `vpxenc` (VP8/VP9) or `av1enc`
 ```
 
+- **`g2g-launch -t`** prints the tags the elements post on the bus, as `gst-launch-1.0 -t`
+  does.
 - **`g2g-launch -v`** prints each link's negotiated caps and memory domain,
   like `gst-launch -v`. `--dot` dumps a Graphviz graph. `--seek <seconds>`
   starts a file, HLS or DASH stream at that time, and `--seek-at` seeks once
