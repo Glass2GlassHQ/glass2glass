@@ -1237,6 +1237,8 @@ pub mod avwait;
 pub mod clock;
 #[cfg(feature = "std")]
 mod linkedstreams;
+#[cfg(feature = "std")]
+pub mod videoframeaudiolevel;
 
 // Wall-clock pacing transform: holds each buffer until its PTS is due, turning
 // an as-fast-as-possible upstream into a live-paced stream.

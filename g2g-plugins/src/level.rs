@@ -43,7 +43,7 @@ pub struct Level {
 
 // per channel, over the samples of the interval so far
 #[derive(Debug, Default)]
-struct IntervalSums {
+pub(crate) struct IntervalSums {
     peak: Vec<f64>,
     sum_of_squares: Vec<f64>,
     samples: u64,
@@ -51,13 +51,34 @@ struct IntervalSums {
 }
 
 impl IntervalSums {
-    fn new(channels: usize) -> Self {
+    pub(crate) fn new(channels: usize) -> Self {
         IntervalSums {
             peak: vec![0.0; channels],
             sum_of_squares: vec![0.0; channels],
             samples: 0,
             first_pts_ns: None,
         }
+    }
+
+    pub(crate) fn add(&mut self, frame: &[f32]) {
+        for (channel, &sample) in frame.iter().enumerate() {
+            let value = f64::from(sample);
+            self.peak[channel] = self.peak[channel].max(value.abs());
+            self.sum_of_squares[channel] += value * value;
+        }
+        self.samples += 1;
+    }
+
+    pub(crate) fn peak_db(&self) -> Vec<f64> {
+        self.peak.iter().map(|peak| decibels(peak * peak)).collect()
+    }
+
+    pub(crate) fn rms_db(&self) -> Vec<f64> {
+        let count = self.samples.max(1) as f64;
+        self.sum_of_squares
+            .iter()
+            .map(|sum| decibels(sum / count))
+            .collect()
     }
 }
 
@@ -127,26 +148,10 @@ impl Level {
             let at_ns =
                 pts_ns.saturating_add(g2g_core::time::ticks_to_ns(index as u64, sample_rate));
             interval.first_pts_ns.get_or_insert(at_ns);
-            for (channel, &sample) in frame.iter().enumerate() {
-                let value = f64::from(sample);
-                interval.peak[channel] = interval.peak[channel].max(value.abs());
-                interval.sum_of_squares[channel] += value * value;
-            }
-            interval.samples += 1;
+            interval.add(frame);
             if interval.samples == interval_length {
-                let count = interval.samples as f64;
-                let peak_db = interval
-                    .peak
-                    .iter()
-                    .map(|peak| decibels(peak * peak))
-                    .collect();
-                let rms_db = interval
-                    .sum_of_squares
-                    .iter()
-                    .map(|sum| decibels(sum / count))
-                    .collect();
                 let first_pts_ns = interval.first_pts_ns.expect("set by its first sample");
-                readings.push((first_pts_ns, peak_db, rms_db));
+                readings.push((first_pts_ns, interval.peak_db(), interval.rms_db()));
                 *interval = IntervalSums::new(channels);
             }
         }

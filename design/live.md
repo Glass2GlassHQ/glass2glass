@@ -1700,5 +1700,13 @@ for the video's. A flush that reaches only one stream counts for both after the
 other one has sent 64 more frames. If the flush of the other one arrives later than
 that, from a long `queue`, it is not counted a second time.
 
-It parses gst's lines: `asink` / `asrc` and `vsink` / `vsrc`, or a bare `w.` pair for
+## videoframe-audiolevel
+
+`videoframe-audiolevel` posts one `BusMessage::Level` per video frame, over the audio
+from that frame's running time to the next one's. The levels are in dB with a
+peak, as `level` posts them, where gst's are linear RMS values. Neither stream waits
+for the other: decoded samples are held until the video frame that ends them has
+arrived, where gst's blocks the audio.
+
+Both parse gst's lines: `asink` / `asrc` and `vsink` / `vsrc`, or a bare `w.` pair for
 the second stream, with the keyword inline in one stream or on its own.

@@ -3035,7 +3035,7 @@ const TOGGLERECORD: &str = "togglerecord";
 
 /// The launch keywords with an audio and a video pad pair, `asink` / `asrc` and
 /// `vsink` / `vsrc`, which expand into one element per stream in a shared group.
-const AUDIO_VIDEO_PAIR_KEYWORDS: [&str; 1] = ["avwait"];
+const AUDIO_VIDEO_PAIR_KEYWORDS: [&str; 2] = ["avwait", "videoframe-audiolevel"];
 
 /// The properties the expansion writes on the elements it builds: the group that
 /// joins them, and which of them is the stream whose keyframes decide.

@@ -1818,6 +1818,15 @@ pub fn default_registry() -> Registry {
     reg.register_launch(LaunchFactory::new("avwait", Vec::new(), || {
         Box::new(crate::avwait::AvWait::new(crate::avwait::WaitGroup::new()))
     }));
+    reg.register_launch(LaunchFactory::new(
+        "videoframe-audiolevel",
+        Vec::new(),
+        || {
+            Box::new(crate::videoframeaudiolevel::VideoFrameAudioLevel::new(
+                crate::videoframeaudiolevel::LevelGroup::new(),
+            ))
+        },
+    ));
     // Aligned start/stop recording (M1155): gst's one element with request pads
     // is one of these per stream, joined by `group=`, one of them `main=true`.
     reg.register_launch(LaunchFactory::new("togglerecord", Vec::new(), || {
