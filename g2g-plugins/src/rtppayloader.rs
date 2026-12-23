@@ -18,7 +18,7 @@ use g2g_core::{
     PropertySpec, RtpPayloadFormat, VideoCodec, ANY_CHANNELS, ANY_SAMPLE_RATE,
 };
 
-use crate::firstsegment::FirstSegmentTimeline;
+use crate::mux::FirstSegmentTimeline;
 use crate::rist::random_u32;
 use crate::rtpcapturetime::{
     get_capture_time_prop, set_capture_time_prop, CaptureClock, ABS_CAPTURE_TIME_ID_PROPERTY,

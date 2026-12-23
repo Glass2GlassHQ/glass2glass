@@ -30,7 +30,7 @@ use g2g_core::{
 };
 
 use crate::annexb::au_is_keyframe;
-use crate::firstsegment::FirstSegmentTimeline;
+use crate::mux::FirstSegmentTimeline;
 use crate::reconnect::{
     ReconnectPolicy, ReconnectState, DEFAULT_INITIAL_BACKOFF_MS, DEFAULT_MAX_BACKOFF_MS,
     PUBLISHER_RECONNECT_PROP, RECONNECT_BACKOFF_MAX_PROP, RECONNECT_BACKOFF_PROP,

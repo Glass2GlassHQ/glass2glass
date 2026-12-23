@@ -50,7 +50,7 @@ use g2g_core::{
 
 use crate::clock::PtsWallClock;
 use crate::filesink::io_err;
-use crate::firstsegment::FirstSegmentTimeline;
+use crate::mux::FirstSegmentTimeline;
 use crate::rtcp;
 use crate::rtpklv::{pts_ns_at_rtp_tick, RtpKlvPacketizer};
 use crate::rtppay::RtpH264Packetizer;

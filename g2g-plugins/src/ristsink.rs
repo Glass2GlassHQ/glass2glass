@@ -38,7 +38,7 @@ use g2g_core::{
 
 use crate::bytestream::{mpegts_caps, TS_DATAGRAM_PAYLOAD};
 use crate::filesink::io_err;
-use crate::firstsegment::FirstSegmentTimeline;
+use crate::mux::FirstSegmentTimeline;
 use crate::rist::{
     self, LinkAddress, LinkSettings, RetransmissionHistory, RistExtensionSettings, SentOn,
     MP2T_PAYLOAD_TYPE,
