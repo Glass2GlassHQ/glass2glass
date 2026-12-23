@@ -3343,13 +3343,17 @@ impl ProgressiveTrackIndex {
         // fills the Vec, committing physical pages).
         let sample_count =
             (be32(stsz, 8)? as usize).min(usize::try_from(stream_len).unwrap_or(usize::MAX));
-        let sizes: Vec<u32> = if let SampleFraming::Pcm(pcm) = framing {
-            if pcm.frame_bytes == 0 {
-                return Err(G2gError::CapsMismatch);
-            }
-            let frame_bytes = u32::try_from(pcm.frame_bytes).map_err(|_| G2gError::CapsMismatch)?;
-            alloc::vec![frame_bytes; sample_count]
-        } else if default_size != 0 {
+        let stts = find_box(stbl, b"stts").ok_or(G2gError::CapsMismatch)?;
+        let stts_runs = (0..be32(stts, 4)? as usize)
+            .map(|e| Ok((be32(stts, 8 + e * 8)?, be32(stts, 12 + e * 8)?)))
+            .collect::<Result<Vec<_>, G2gError>>()?;
+        // stsz counts every PCM frame, gigabytes of per-sample tables for a two hour track
+        if let SampleFraming::Pcm(pcm) = framing {
+            let chunks = chunk_sample_counts(stbl, &chunk_offsets(stbl)?)?;
+            let samples = pcm_chunk_samples(&chunks, sample_count, &stts_runs, timescale, pcm)?;
+            return Ok(Self::of_samples(framing, timescale, samples, stts_runs));
+        }
+        let sizes: Vec<u32> = if default_size != 0 {
             alloc::vec![default_size; sample_count]
         } else {
             (0..sample_count)
@@ -3358,10 +3362,6 @@ impl ProgressiveTrackIndex {
         };
 
         // stts: decode durations, run-length encoded, expanded to one per sample.
-        let stts = find_box(stbl, b"stts").ok_or(G2gError::CapsMismatch)?;
-        let stts_runs = (0..be32(stts, 4)? as usize)
-            .map(|e| Ok((be32(stts, 8 + e * 8)?, be32(stts, 12 + e * 8)?)))
-            .collect::<Result<Vec<_>, G2gError>>()?;
         let mut durations: Vec<u32> = Vec::with_capacity(sample_count);
         for &(count, delta) in &stts_runs {
             durations.resize(
@@ -3398,8 +3398,6 @@ impl ProgressiveTrackIndex {
         // contiguous, so offset advances by the running sample size.
         let mut sample_offsets: Vec<u64> = Vec::with_capacity(sample_count);
         let mut sample_descriptions: Vec<u32> = Vec::with_capacity(sample_count);
-        // (file offset, sample count) of each chunk
-        let mut chunks: Vec<(u64, usize)> = Vec::with_capacity(chunk_offsets.len());
         let mut si = 0usize;
         // Chunks ascend, so the stsc cursor only moves forward.
         let mut next_entry = 0usize;
@@ -3419,7 +3417,6 @@ impl ProgressiveTrackIndex {
                 next_entry += 1;
             }
             let mut at = chunk_off;
-            chunks.push((chunk_off, 0));
             for _ in 0..spc {
                 if si >= sample_count {
                     break 'chunks;
@@ -3428,27 +3425,12 @@ impl ProgressiveTrackIndex {
                 sample_descriptions.push(description);
                 at = at.saturating_add(sizes[si] as u64);
                 si += 1;
-                if let Some((_, count)) = chunks.last_mut() {
-                    *count += 1;
-                }
             }
         }
         if sample_offsets.len() != sample_count {
             return Err(G2gError::CapsMismatch); // stsc/stco disagree with stsz
         }
-        let mut index = Self {
-            framing,
-            timescale,
-            samples: Vec::new(),
-            crypts: None,
-            description_param_sets: Vec::new(),
-            keyframes_unlisted: false,
-            stts_runs,
-        };
-        if let SampleFraming::Pcm(pcm) = framing {
-            index.samples = pcm_chunk_samples(&chunks, &durations, timescale, pcm);
-            return Ok(index);
-        }
+        let mut index = Self::of_samples(framing, timescale, Vec::new(), stts_runs);
 
         // stss: 1-based sync-sample numbers (ascending). Absent => every sample is a
         // sync sample (e.g. all-intra). Used as the keyframe flag (seek snap points).
@@ -3633,24 +3615,42 @@ impl ProgressiveTrackIndex {
     }
 }
 
-// one sample per chunk of PCM frames
+// one sample per chunk of PCM frames, `frame_count` of them in all
 fn pcm_chunk_samples(
     chunks: &[(u64, usize)],
-    durations: &[u32],
+    frame_count: usize,
+    stts_runs: &[(u32, u32)],
     timescale: u32,
     pcm: PcmFraming,
-) -> Vec<StoredSample> {
+) -> Result<Vec<StoredSample>, G2gError> {
+    if pcm.frame_bytes == 0 {
+        return Err(G2gError::CapsMismatch);
+    }
     let mut samples = Vec::with_capacity(chunks.len());
     let mut first_frame = 0usize;
     let mut dts: u64 = 0;
-    for &(offset, frames) in chunks {
+    let mut runs = stts_runs.iter().copied();
+    let (mut run_left, mut delta) = (0usize, 0u32);
+    for &(offset, stored_frames) in chunks {
+        let frames = stored_frames.min(frame_count - first_frame);
         if frames == 0 {
             continue;
         }
-        let duration: u64 = durations[first_frame..first_frame + frames]
-            .iter()
-            .map(|&ticks| u64::from(ticks))
-            .sum();
+        let mut duration: u64 = 0;
+        let mut untimed = frames;
+        while untimed > 0 {
+            if run_left == 0 {
+                let Some((count, ticks)) = runs.next() else {
+                    break;
+                };
+                (run_left, delta) = (count as usize, ticks);
+                continue;
+            }
+            let timed = untimed.min(run_left);
+            duration = duration.saturating_add(timed as u64 * u64::from(delta));
+            untimed -= timed;
+            run_left -= timed;
+        }
         samples.push(StoredSample {
             offset,
             len: (frames as u64).saturating_mul(pcm.frame_bytes as u64),
@@ -3664,7 +3664,10 @@ fn pcm_chunk_samples(
         first_frame += frames;
         dts = dts.saturating_add(duration);
     }
-    samples
+    if first_frame != frame_count {
+        return Err(G2gError::CapsMismatch); // stsc/stco disagree with stsz
+    }
+    Ok(samples)
 }
 
 // stco (32-bit) or co64 (64-bit): per-chunk file offsets
