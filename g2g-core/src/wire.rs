@@ -431,6 +431,7 @@ pub fn raw_format_to_u8(f: RawVideoFormat) -> u8 {
         RawVideoFormat::RgbpF16 => 31,
         RawVideoFormat::RgbpF32 => 32,
         RawVideoFormat::Rgba64Le => 33,
+        RawVideoFormat::Ayuv => 34,
         RawVideoFormat::Bayer(bayer) => {
             let index = ALL_BAYER_FORMATS
                 .iter()
@@ -478,6 +479,7 @@ pub fn raw_format_from_u8(v: u8) -> Result<RawVideoFormat, WireError> {
         31 => RawVideoFormat::RgbpF16,
         32 => RawVideoFormat::RgbpF32,
         33 => RawVideoFormat::Rgba64Le,
+        34 => RawVideoFormat::Ayuv,
         code @ FIRST_BAYER_WIRE_CODE.. => RawVideoFormat::Bayer(
             *ALL_BAYER_FORMATS
                 .get(usize::from(code - FIRST_BAYER_WIRE_CODE))

@@ -2862,8 +2862,9 @@ same-parity `field-metric` behind them, have no place on a g2g frame.
 ## SMPTE wipes
 
 `smpte` wipes from `sink1` to `sink2` over `duration`, frame by frame in I420, and
-`smptealpha` writes one wipe `position` into the alpha of RGBA, BGRA or ARGB for a
-compositor to blend. Both share `wipe.rs`: a table of the 70 transitions, each a
+`smptealpha` writes one wipe `position` into the alpha of RGBA, BGRA, ARGB or AYUV
+for a compositor to blend, and turns I420 into AYUV to have one.
+Both share `wipe.rs`: a table of the 70 transitions, each a
 function from a pixel to the time it changes, rendered once per frame size to a
 mask of `depth` bits. `border` is the width of the blended edge in mask levels.
 At 512x384 the masks are within 8 of 255 of gst's on a 48-point grid, for every
@@ -2871,6 +2872,12 @@ transition. gst leaves the last row of its triangle-drawn masks unwritten, g2g
 fills it. An input that ends before the other is replaced with black. An output has the
 timestamp of its `sink1` picture, and the timestamps go on by the frame duration after
 `sink1` ends. A segment that starts again plays the wipe again.
+
+## alphacolor
+
+`alphacolor` is `videoconvert` limited to the packed formats with an alpha channel,
+AYUV, ARGB, BGRA and RGBA. AYUV is within 1 of what gst's writes, in the matrix of
+the caps.
 
 ## videocompare
 

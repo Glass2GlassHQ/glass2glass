@@ -837,6 +837,7 @@ pub fn parse_raw_format(s: &str) -> Option<RawVideoFormat> {
         "rgbp_f16le" => RawVideoFormat::RgbpF16,
         "rgbp_f32le" => RawVideoFormat::RgbpF32,
         "rgba64_le" => RawVideoFormat::Rgba64Le,
+        "ayuv" => RawVideoFormat::Ayuv,
         name => RawVideoFormat::Bayer(
             *ALL_BAYER_FORMATS
                 .iter()

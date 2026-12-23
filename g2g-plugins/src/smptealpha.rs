@@ -10,12 +10,13 @@ use alloc::vec::Vec;
 
 use g2g_core::memory::{DomainSet, MemoryDomainKind};
 use g2g_core::{
-    AsyncElement, Caps, CapsConstraint, ConfigureOutcome, ElementMetadata, G2gError, OutputSink,
-    PadTemplate, PadTemplates, PipelinePacket, PropError, PropKind, PropValue, PropertySpec,
-    RawVideoFormat,
+    AsyncElement, Caps, CapsConstraint, CapsSet, Colorimetry, ConfigureOutcome, ElementMetadata,
+    G2gError, OutputSink, PadTemplate, PadTemplates, PipelinePacket, PropError, PropKind,
+    PropValue, PropertySpec, RawVideoFormat,
 };
 
-use crate::videofx::{self, FilterState, PixelFilter};
+use crate::videoconvert::convert;
+use crate::videofx::{self, any_geometry, FilterState, PixelFilter};
 use crate::wipe::{
     Wipe, WipeTransition, BORDER_PROPERTY, DEPTH_PROPERTY, INVERT_PROPERTY, TYPE_PROPERTY,
 };
@@ -65,11 +66,23 @@ impl SmpteAlpha {
     }
 }
 
+fn caps_with_alpha(input: &Caps) -> Caps {
+    let mut output = input.clone();
+    if let Caps::RawVideo { format, .. } = &mut output {
+        if *format == RawVideoFormat::I420 {
+            *format = RawVideoFormat::Ayuv;
+        }
+    }
+    output
+}
+
 impl PixelFilter for SmpteAlpha {
     const FORMATS: &'static [RawVideoFormat] = &[
         RawVideoFormat::Rgba8,
         RawVideoFormat::Bgra8,
         RawVideoFormat::Argb8,
+        RawVideoFormat::Ayuv,
+        RawVideoFormat::I420,
     ];
 
     fn state(&self) -> &FilterState {
@@ -80,9 +93,35 @@ impl PixelFilter for SmpteAlpha {
         &mut self.state
     }
 
+    fn output_caps(&self, input: &Caps) -> Caps {
+        caps_with_alpha(input)
+    }
+
+    fn apply_resized(
+        &mut self,
+        format: RawVideoFormat,
+        w: u32,
+        h: u32,
+        src: &[u8],
+    ) -> Option<Box<[u8]>> {
+        if format != RawVideoFormat::I420 {
+            return None;
+        }
+        let mut pixels = convert(
+            src,
+            format,
+            RawVideoFormat::Ayuv,
+            w as usize,
+            h as usize,
+            Colorimetry::UNKNOWN,
+        );
+        self.apply(RawVideoFormat::Ayuv, w, h, &mut pixels);
+        Some(pixels)
+    }
+
     fn apply(&mut self, format: RawVideoFormat, w: u32, h: u32, pixels: &mut [u8]) {
         let alpha_offset = match format {
-            RawVideoFormat::Argb8 => 0,
+            RawVideoFormat::Argb8 | RawVideoFormat::Ayuv => 0,
             _ => 3,
         };
         let wipe = self.wipe.at(self.position, w, h);
@@ -126,7 +165,12 @@ impl AsyncElement for SmpteAlpha {
     }
 
     fn caps_constraint_as_transform(&self) -> CapsConstraint<'_> {
-        videofx::same_caps_constraint::<Self>()
+        CapsConstraint::DerivedOutput(Box::new(|input: &Caps| match input {
+            Caps::RawVideo { format, .. } if Self::FORMATS.contains(format) => {
+                CapsSet::one(caps_with_alpha(input))
+            }
+            _ => CapsSet::from_alternatives(Vec::new()),
+        }))
     }
 
     fn configure_pipeline(&mut self, absolute_caps: &Caps) -> Result<ConfigureOutcome, G2gError> {
@@ -186,6 +230,11 @@ static SMPTEALPHA_PROPS: &[PropertySpec] = &[
 
 impl PadTemplates for SmpteAlpha {
     fn pad_templates() -> Vec<PadTemplate> {
-        videofx::pad_templates::<Self>()
+        let accepted = Self::FORMATS.iter().copied().map(any_geometry);
+        let produced = accepted.clone().map(|caps| caps_with_alpha(&caps));
+        Vec::from([
+            PadTemplate::sink(CapsSet::from_alternatives(accepted.collect())),
+            PadTemplate::source(CapsSet::from_alternatives(produced.collect())),
+        ])
     }
 }

@@ -2114,7 +2114,7 @@ fn snapshot_png(captured: &CapturedFrame, element: &str) -> Result<SnapshotImage
             captured.memory
         ));
     };
-    if !crate::videoconvert::converts_from(*format, *width, *height) {
+    if !crate::videoconvert::FORMATS.contains(format) || *width == 0 || *height == 0 {
         return Err(format!(
             "the frame reaching `{element}` cannot be converted to RGBA for a snapshot: {}",
             captured.caps.to_gst_string()

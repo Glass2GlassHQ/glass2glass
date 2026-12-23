@@ -42,7 +42,7 @@ use g2g_core::{
 
 /// Formats this element can both consume and produce. The convert `target`
 /// is always one of these.
-pub(crate) const FORMATS: [RawVideoFormat; 25] = [
+pub(crate) const FORMATS: [RawVideoFormat; 26] = [
     RawVideoFormat::Rgba8,
     RawVideoFormat::Bgra8,
     RawVideoFormat::Rgb8,
@@ -68,6 +68,14 @@ pub(crate) const FORMATS: [RawVideoFormat; 25] = [
     RawVideoFormat::Bgr8,
     RawVideoFormat::Bgrx8,
     RawVideoFormat::Argb8,
+    RawVideoFormat::Ayuv,
+];
+
+pub(crate) const PACKED_ALPHA_FORMATS: [RawVideoFormat; 4] = [
+    RawVideoFormat::Ayuv,
+    RawVideoFormat::Argb8,
+    RawVideoFormat::Bgra8,
+    RawVideoFormat::Rgba8,
 ];
 
 /// # Example
@@ -81,6 +89,7 @@ pub(crate) const FORMATS: [RawVideoFormat; 25] = [
 /// ```
 #[derive(Debug)]
 pub struct VideoConvert {
+    formats: &'static [RawVideoFormat],
     /// Target output format from the `format` property. `None` means "auto":
     /// take the output format from the negotiated caps (a downstream
     /// capsfilter), the gst caps-driven idiom.
@@ -121,6 +130,17 @@ impl VideoConvert {
     pub fn new(target: RawVideoFormat) -> Self {
         Self {
             target: Some(target),
+            ..Self::auto()
+        }
+    }
+
+    /// Caps-driven: take the output format from the negotiated caps (a
+    /// downstream capsfilter). With no downstream constraint it defaults to
+    /// passthrough (no conversion).
+    pub fn auto() -> Self {
+        Self {
+            formats: &FORMATS,
+            target: None,
             input: None,
             resolved: None,
             output_colorimetry: Colorimetry::UNKNOWN,
@@ -131,19 +151,10 @@ impl VideoConvert {
         }
     }
 
-    /// Caps-driven: take the output format from the negotiated caps (a
-    /// downstream capsfilter). With no downstream constraint it defaults to
-    /// passthrough (no conversion).
-    pub fn auto() -> Self {
+    pub fn alphacolor() -> Self {
         Self {
-            target: None,
-            input: None,
-            resolved: None,
-            output_colorimetry: Colorimetry::UNKNOWN,
-            configured: false,
-            last_caps: None,
-            emitted: 0,
-            hub: HubScratch::default(),
+            formats: &PACKED_ALPHA_FORMATS,
+            ..Self::auto()
         }
     }
 
@@ -214,7 +225,10 @@ impl VideoConvert {
             return Err(G2gError::CapsMismatch);
         };
         let target = self.target.unwrap_or(*format);
-        if !converts_from(*format, *w, *h) || !converts_from(target, *w, *h) {
+        let supported = [*format, target]
+            .iter()
+            .all(|format| self.formats.contains(format));
+        if !supported || *w == 0 || *h == 0 {
             return Err(G2gError::CapsMismatch);
         }
         Ok(InputStream {
@@ -244,7 +258,7 @@ impl AsyncElement for VideoConvert {
     fn intercept_caps(&self, upstream_caps: &Caps) -> Result<Caps, G2gError> {
         // any supported raw format at any geometry; per-format alternatives
         // intersected in declaration order.
-        for format in FORMATS {
+        for &format in self.formats {
             let candidate = Caps::RawVideo {
                 format,
                 width: Dim::Any,
@@ -293,15 +307,15 @@ impl AsyncElement for VideoConvert {
                 // retarget to the input's own format collapses into it.
                 None => {
                     let mut shapes = vec![RawVideoShape::PASSTHROUGH];
-                    shapes.extend(FORMATS.iter().map(|f| {
+                    shapes.extend(self.formats.iter().map(|f| {
                         RawVideoShape::PASSTHROUGH.with_format(FieldTransform::Fixed(*f))
                     }));
                     shapes
                 }
             };
         CapsConstraint::DerivedFields(CapsTransform::RawVideo {
-            accept: FORMATS.to_vec(),
-            produce: FORMATS.to_vec(),
+            accept: self.formats.to_vec(),
+            produce: self.formats.to_vec(),
             shapes,
         })
     }
@@ -324,7 +338,7 @@ impl AsyncElement for VideoConvert {
         else {
             return Err(G2gError::CapsMismatch);
         };
-        if !FORMATS.contains(format) {
+        if !self.formats.contains(format) {
             return Err(G2gError::CapsMismatch);
         }
         self.resolved = Some(*format);
@@ -580,10 +594,6 @@ impl PadTemplates for VideoConvert {
     }
 }
 
-pub(crate) fn converts_from(format: RawVideoFormat, w: u32, h: u32) -> bool {
-    FORMATS.contains(&format) && w != 0 && h != 0
-}
-
 #[cfg(any(
     feature = "wgpu-sink",
     feature = "gl-render",
@@ -789,7 +799,7 @@ pub(crate) mod display {
 }
 
 /// Dispatch one frame conversion. `src` is validated to hold at least the
-/// input frame, and `converts_from` holds for both formats at `w x h`.
+/// input frame, `FORMATS` includes both formats, and `w` and `h` are not zero.
 /// `colorimetry` is the YUV side's, from its caps: it picks the matrix and range
 /// the color step uses, and an `UNKNOWN` one converts BT.601 limited. Public so
 /// the `convert` benchmark can exercise this hot path directly.
@@ -1193,6 +1203,13 @@ fn to_hub(
             }
             8
         }
+        RawVideoFormat::Ayuv => {
+            let (pixels, _) = src[..n * 4].as_chunks::<4>();
+            for (i, &[_, luma, cu, cv]) in pixels.iter().enumerate() {
+                (y[i], u[i], v[i]) = (i32::from(luma), i32::from(cu), i32::from(cv));
+            }
+            8
+        }
         // luma alone, with neutral chroma
         RawVideoFormat::Gray8 => {
             for (luma, &sample) in y.iter_mut().zip(&src[..n]) {
@@ -1249,9 +1266,14 @@ fn to_hub(
 fn fill_hub_alpha(src: &[u8], from: RawVideoFormat, w: usize, h: usize, alpha: &mut Vec<u8>) {
     let n = w * h;
     alpha.clear();
-    if matches!(from, RawVideoFormat::Rgba8 | RawVideoFormat::Bgra8) {
+    let alpha_byte = match from {
+        RawVideoFormat::Rgba8 | RawVideoFormat::Bgra8 => Some(3),
+        RawVideoFormat::Ayuv => Some(0),
+        _ => None,
+    };
+    if let Some(alpha_byte) = alpha_byte {
         let (pixels, _) = src[..n * 4].as_chunks::<4>();
-        alpha.extend(pixels.iter().map(|pixel| pixel[3]));
+        alpha.extend(pixels.iter().map(|pixel| pixel[alpha_byte]));
         return;
     }
     let Some(plane) = from.alpha_plane() else {
@@ -1311,6 +1333,16 @@ fn from_hub(
             }
             dst.into_boxed_slice()
         }
+        RawVideoFormat::Ayuv => (0..n)
+            .flat_map(|i| {
+                [
+                    alpha[i],
+                    depth.get(y[i]) as u8,
+                    depth.get(u[i]) as u8,
+                    depth.get(v[i]) as u8,
+                ]
+            })
+            .collect(),
         RawVideoFormat::Gray8 => y.iter().map(|&luma| depth.get(luma) as u8).collect(),
         RawVideoFormat::Nv12 | RawVideoFormat::P010 => {
             let (cw, ch) = chroma_420_size(w, h);

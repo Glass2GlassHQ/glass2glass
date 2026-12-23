@@ -1109,6 +1109,11 @@ pub fn default_registry() -> Registry {
         "ivtc",
         || Box::new(crate::ivtc::InverseTelecine::new()),
     ));
+    reg.register_launch(LaunchFactory::new(
+        "alphacolor",
+        crate::videofx::pad_templates_for(&crate::videoconvert::PACKED_ALPHA_FORMATS),
+        || Box::new(VideoConvert::alphacolor()),
+    ));
     reg.register_launch(LaunchFactory::of::<crate::smptealpha::SmpteAlpha>(
         "smptealpha",
         || Box::new(crate::smptealpha::SmpteAlpha::new()),

@@ -2988,6 +2988,8 @@ pub enum RawVideoFormat {
     Bayer(BayerFormat),
     // packed RGBA of little-endian 16-bit words
     Rgba64Le,
+    // packed 8-bit 4:4:4 YUV with the alpha byte first: A Y U V
+    Ayuv,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -3123,6 +3125,7 @@ impl RawVideoFormat {
             RawVideoFormat::RgbpF32 => "RGBP_F32LE",
             RawVideoFormat::Bayer(bayer) => bayer.gst_name(),
             RawVideoFormat::Rgba64Le => "RGBA64_LE",
+            RawVideoFormat::Ayuv => "AYUV",
         }
     }
 
@@ -3238,7 +3241,8 @@ impl RawVideoFormat {
             | RawVideoFormat::RgbF16
             | RawVideoFormat::RgbF32
             | RawVideoFormat::Bayer(_)
-            | RawVideoFormat::Rgba64Le => self.plane_stride(0, width),
+            | RawVideoFormat::Rgba64Le
+            | RawVideoFormat::Ayuv => self.plane_stride(0, width),
             RawVideoFormat::Nv12 | RawVideoFormat::I420 => width.div_ceil(2).checked_mul(2),
             _ => None,
         }
@@ -3269,7 +3273,8 @@ impl RawVideoFormat {
             | RawVideoFormat::RgbF16
             | RawVideoFormat::RgbF32
             | RawVideoFormat::Bayer(_)
-            | RawVideoFormat::Rgba64Le => Some(luma),
+            | RawVideoFormat::Rgba64Le
+            | RawVideoFormat::Ayuv => Some(luma),
             RawVideoFormat::Nv12 | RawVideoFormat::I420 => {
                 luma.checked_add(stride.checked_mul(height.div_ceil(2))?)
             }
@@ -3300,7 +3305,8 @@ impl RawVideoFormat {
             | RawVideoFormat::RgbF16
             | RawVideoFormat::RgbF32
             | RawVideoFormat::Bayer(_)
-            | RawVideoFormat::Rgba64Le => 1,
+            | RawVideoFormat::Rgba64Le
+            | RawVideoFormat::Ayuv => 1,
             RawVideoFormat::Nv12 | RawVideoFormat::P010 => 2,
             RawVideoFormat::I420
             | RawVideoFormat::I420p10
@@ -3331,7 +3337,8 @@ impl RawVideoFormat {
             | RawVideoFormat::Bgra8
             | RawVideoFormat::R210
             | RawVideoFormat::Bgrx8
-            | RawVideoFormat::Argb8 => Some(4),
+            | RawVideoFormat::Argb8
+            | RawVideoFormat::Ayuv => Some(4),
             RawVideoFormat::Rgb8 | RawVideoFormat::Bgr8 => Some(3),
             RawVideoFormat::RgbaF32 => Some(16),
             RawVideoFormat::RgbF32 => Some(12),
@@ -3672,7 +3679,7 @@ pub enum TensorLayout {
     Nhwc,
 }
 
-pub(crate) const NON_BAYER_RAW_VIDEO_FORMATS: [RawVideoFormat; 34] = [
+pub(crate) const NON_BAYER_RAW_VIDEO_FORMATS: [RawVideoFormat; 35] = [
     RawVideoFormat::Nv12,
     RawVideoFormat::I420,
     RawVideoFormat::Rgba8,
@@ -3707,6 +3714,7 @@ pub(crate) const NON_BAYER_RAW_VIDEO_FORMATS: [RawVideoFormat; 34] = [
     RawVideoFormat::RgbpF16,
     RawVideoFormat::RgbpF32,
     RawVideoFormat::Rgba64Le,
+    RawVideoFormat::Ayuv,
 ];
 
 pub const ALL_BAYER_FORMATS: [BayerFormat; 36] = {
@@ -3730,7 +3738,7 @@ pub const ALL_BAYER_FORMATS: [BayerFormat; 36] = {
 };
 
 pub const ALL_RAW_VIDEO_FORMATS: &[RawVideoFormat] = &{
-    let mut all = [RawVideoFormat::Nv12; 34 + 36];
+    let mut all = [RawVideoFormat::Nv12; 35 + 36];
     let mut index = 0;
     while index < NON_BAYER_RAW_VIDEO_FORMATS.len() {
         all[index] = NON_BAYER_RAW_VIDEO_FORMATS[index];
