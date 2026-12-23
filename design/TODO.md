@@ -513,7 +513,7 @@ unless it says otherwise.
   `ivtc`, `interlace` and `deinterlace` read.
 - **Timecode:** add wall-clock, LTC and ST 12 ancillary sources, caption input,
   upstream timecode rate scaling, and timecode bus messages to `timecodestamper`.
-- **Playlists:** in `uriplaylistbin`, items whose codecs differ, items with their
+- **Playlists:** in `uriplaylistbin`, items with their
   audio in a separate source (HLS renditions, MPDs), `cache` / `cache-dir`, and
   `current-iteration` / `current-uri-index` while it plays.
 - **Flow / bins:** encoder presets (a named quality / speed set an encoding profile's

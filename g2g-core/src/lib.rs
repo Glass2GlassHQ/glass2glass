@@ -216,8 +216,8 @@ pub use copyplan::{
 pub use dot::DotAnnotations;
 #[cfg(feature = "alloc")]
 pub use element::{
-    AsyncElement, ConfigureOutcome, ElementBound, OutputSink, OutputSinkExt, PresentationStats,
-    PushFuture, PushOutcome, QosMessage, Reconfigure,
+    AsyncElement, CollectedPackets, ConfigureOutcome, ElementBound, OutputSink, OutputSinkExt,
+    PresentationStats, PushFuture, PushOutcome, QosMessage, Reconfigure,
 };
 pub use error::{G2gError, HardwareError, HttpTransportFailure, NetworkFailure};
 #[cfg(feature = "alloc")]

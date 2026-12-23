@@ -1317,8 +1317,14 @@ as before.
   demuxer. Every item starts, on all its pads, at the running time where the
   longest pad of the item before it ended. A segment with an edit list or a
   nonzero first timestamp is moved with its frames. Each pad needs a stream of the
-  same codec in every later item, because the decoders stay in place, and a stream
-  the first item lacks is dropped. An item that does not open, or lacks a
+  same kind in every later item, one of the same codec if there is one, and a stream
+  the first item lacks is dropped. A pad is decoded by one `ItemDecoder`, which has
+  the parser and decoder `decodebin` picks for the item's codec. At a change of codec
+  it drains them and builds others that decode to the same raw format, with a
+  `videoconvert` or `audioconvert` behind them when no decoder makes that format. So
+  the elements after the pad see one format, whose size or sample rate can change with
+  the item (`m3091_playlist_codecs`). Items are opened with the registry the line was
+  parsed with. An item that does not open, or lacks a
   stream, ends the run with an error that includes its URI, after the items before
   it have played, as gst's does.
 

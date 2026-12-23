@@ -24,6 +24,7 @@ use g2g_core::{
     G2gError, MultiOutputSink, OutputSink, PipelinePacket, PushOutcome, VideoCodec,
 };
 use g2g_plugins::fakesink::FakeSink;
+use g2g_plugins::registry::default_registry;
 use g2g_plugins::scte35::shift_splice_info;
 use g2g_plugins::uridecodebin::hls_uri_fanout;
 use g2g_plugins::uriplaylist::uri_playlist_fanout;
@@ -172,7 +173,8 @@ fn assert_cues_move_with_the_frames(presented: &[Presented]) {
 
 async fn play_twice_in_a_playlist() -> Vec<Presented> {
     PRESENTED.lock().unwrap().clear();
-    let fanout = uri_playlist_fanout(&[file_uri(Path::new(FIXTURE))], 2).unwrap();
+    let fanout =
+        uri_playlist_fanout(&default_registry(), &[file_uri(Path::new(FIXTURE))], 2).unwrap();
     let UriFanoutHead::FanoutSource { mut source, .. } = fanout.head else {
         panic!("a playlist is a source with a pad per stream");
     };

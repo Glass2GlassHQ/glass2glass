@@ -22,7 +22,6 @@
 
 use core::future::Future;
 use core::pin::Pin;
-use core::task::{Context, Poll};
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
@@ -36,10 +35,10 @@ use alloc::vec;
 use g2g_core::frame::Frame;
 use g2g_core::memory::{DomainSet, SystemSlice};
 use g2g_core::{
-    AsyncElement, Caps, CapsConstraint, CapsPreferences, CapsTransform, ConfigureOutcome, Dim,
-    ElementMetadata, G2gError, MemoryDomain, OutputSink, PadTemplate, PadTemplates, PipelinePacket,
-    PixelAspect, PropError, PropKind, PropValue, PropertySpec, PushOutcome, RawVideoFormat,
-    RawVideoShape,
+    AsyncElement, Caps, CapsConstraint, CapsPreferences, CapsTransform, CollectedPackets,
+    ConfigureOutcome, Dim, ElementMetadata, G2gError, MemoryDomain, OutputSink, PadTemplate,
+    PadTemplates, PipelinePacket, PixelAspect, PropError, PropKind, PropValue, PropertySpec,
+    RawVideoFormat, RawVideoShape,
 };
 
 /// Resample and convert in one pass over the output: each output pixel is
@@ -166,24 +165,6 @@ fn channel_order(format: RawVideoFormat) -> Option<(usize, usize)> {
     }
 }
 
-/// Catches one element's output so it can be fed to the next.
-#[derive(Default, Debug)]
-struct Relay {
-    packets: Vec<PipelinePacket>,
-}
-
-impl OutputSink for Relay {
-    fn poll_push(
-        &mut self,
-        _cx: &mut Context<'_>,
-        packet_slot: &mut Option<PipelinePacket>,
-    ) -> Poll<Result<PushOutcome, G2gError>> {
-        self.packets
-            .push(packet_slot.take().expect("poll_push without a packet"));
-        Poll::Ready(Ok(PushOutcome::Accepted))
-    }
-}
-
 /// Run `packet` through `first`, then every packet it produced through
 /// `second`. Both are already configured (see `configure_output`).
 async fn drive<A: AsyncElement, B: AsyncElement>(
@@ -192,7 +173,7 @@ async fn drive<A: AsyncElement, B: AsyncElement>(
     packet: PipelinePacket,
     out: &mut dyn OutputSink,
 ) -> Result<(), G2gError> {
-    let mut relay = Relay::default();
+    let mut relay = CollectedPackets::default();
     first.process(packet, &mut relay).await?;
     for produced in relay.packets {
         // The halfway caps stay inside: a transform reads an incoming

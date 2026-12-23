@@ -506,7 +506,10 @@ enum PrebuiltNode {
     Source(Box<dyn DynSourceLoop>),
     Element(Box<dyn DynAsyncElement>),
     // one for each source, the ports numbered on from one to the next
-    UriFanout(Vec<UriFanout>),
+    UriFanout {
+        fanouts: Vec<UriFanout>,
+        is_playlist: bool,
+    },
 }
 
 /// A run of items linked left-to-right by `!`. Branches are separate chains
@@ -1126,7 +1129,7 @@ fn tee_fanout(
 /// wander.
 const DECODEBIN_MAX_DEPTH: usize = 6;
 
-fn decode_chain(
+pub(crate) fn decode_chain(
     registry: &Registry,
     input: &Caps,
     target: &dyn Fn(&Caps) -> bool,
@@ -2759,7 +2762,10 @@ fn expand_uritranscodebin(
         Some(fanouts) => branches.insert(
             0,
             Vec::from([Item::Prebuilt {
-                node: PrebuiltNode::UriFanout(fanouts),
+                node: PrebuiltNode::UriFanout {
+                    fanouts,
+                    is_playlist: false,
+                },
                 name: Some(source_name),
             }]),
         ),
@@ -3570,6 +3576,7 @@ fn uri_playlist(registry: &Registry, spec: &ElementSpec) -> Result<UriFanout, Pa
         .uri_playlist_hook()
         .ok_or_else(|| ParseError::UnknownSource(spec.name.clone()))?;
     build(
+        registry,
         &playlist_uris(prop(spec, "uris").unwrap_or_default()),
         iterations,
     )
@@ -3634,7 +3641,10 @@ fn expand_uri_sources(
             }
             if spec.name == "uriplaylistbin" {
                 new_chain.push(Item::Prebuilt {
-                    node: PrebuiltNode::UriFanout(Vec::from([uri_playlist(registry, &spec)?])),
+                    node: PrebuiltNode::UriFanout {
+                        fanouts: Vec::from([uri_playlist(registry, &spec)?]),
+                        is_playlist: true,
+                    },
                     name: spec.instance,
                 });
                 continue;
@@ -3669,7 +3679,10 @@ fn expand_uri_sources(
                     }
                     refuse_unused_content_keys(&spec.name, &keys, used)?;
                     new_chain.push(Item::Prebuilt {
-                        node: PrebuiltNode::UriFanout(fanouts),
+                        node: PrebuiltNode::UriFanout {
+                            fanouts,
+                            is_playlist: false,
+                        },
                         name: spec.instance.clone(),
                     });
                     continue;
@@ -3876,7 +3889,7 @@ fn build_graph(
                         names.push((inst.clone(), ei));
                     }
                     let placeholder = match node {
-                        PrebuiltNode::Source(_) | PrebuiltNode::UriFanout(_) => "uridecodebin",
+                        PrebuiltNode::Source(_) | PrebuiltNode::UriFanout { .. } => "uridecodebin",
                         PrebuiltNode::Element(_) => "(decoder)",
                     };
                     specs.push(ElementSpec {
@@ -4280,12 +4293,21 @@ fn build_graph(
         refuse_unused_content_keys(&specs[ei].name, &keys, keys_used)?;
         decode_fanout_ports[ei] = Some((bin, ports));
     }
+    let mut decodes_items = alloc::vec![false; specs.len()];
     // `uridecodebin name=d` fan-out: the hook probed every port, so each `d.`
     // reference picks its port here and the wiring below decodes it.
     for ei in 0..specs.len() {
-        let Some((PrebuiltNode::UriFanout(fanouts), _)) = &prebuilt[ei] else {
+        let Some((
+            PrebuiltNode::UriFanout {
+                fanouts,
+                is_playlist,
+            },
+            _,
+        )) = &prebuilt[ei]
+        else {
             continue;
         };
+        decodes_items[ei] = *is_playlist;
         let ports: Vec<UriFanoutPort> = fanouts
             .iter()
             .flat_map(|fanout| fanout.ports.clone())
@@ -4368,7 +4390,7 @@ fn build_graph(
                     graph.add_sink(GraphNodeRef::Element(el))
                 }
                 PrebuiltNode::Element(el) => graph.add_transform(GraphNodeRef::Element(el)),
-                PrebuiltNode::UriFanout(fanouts) => {
+                PrebuiltNode::UriFanout { fanouts, .. } => {
                     let linked = fanout_links[ei]
                         .as_ref()
                         .map_or(&[][..], |links| &links.port_of_link);
@@ -4684,6 +4706,9 @@ fn build_graph(
                     _ => &is_raw_video,
                 };
                 match bin {
+                    AutoplugBin::Decode if decodes_items[s] => registry
+                        .decode_items(&mut graph, src, dst, fanout_port)
+                        .map_err(|_| ParseError::no_decode_chain(&fanout_port.caps))?,
                     AutoplugBin::Decode => {
                         plug_port_decode(registry, &mut graph, src, dst, fanout_port, target)?
                     }

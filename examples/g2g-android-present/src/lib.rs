@@ -30,7 +30,7 @@
 use std::time::{Duration, Instant};
 
 use android_activity::{AndroidApp, MainEvent, PollEvent};
-use g2g_core::element::{AsyncElement, OutputSink, PushOutcome};
+use g2g_core::element::{AsyncElement, CollectedPackets, OutputSink, PushOutcome};
 use g2g_core::frame::{Frame, FrameTiming, PipelinePacket};
 use g2g_core::memory::{MemoryDomain, SystemSlice};
 use g2g_core::runtime::block_on;
@@ -50,26 +50,6 @@ const H264: &[u8] = include_bytes!("../../../g2g-plugins/tests/fixtures/h264_640
 const FRAME_INTERVAL: Duration = Duration::from_millis(33);
 
 const FRAME_DURATION_NS: u64 = 33_366_700;
-
-/// Collects an element's output packets.
-#[derive(Default)]
-struct Collect {
-    packets: Vec<PipelinePacket>,
-}
-
-impl OutputSink for Collect {
-    fn poll_push(
-        &mut self,
-        _cx: &mut core::task::Context<'_>,
-        packet_slot: &mut Option<PipelinePacket>,
-    ) -> core::task::Poll<Result<PushOutcome, G2gError>> {
-        let packet = packet_slot.take().expect("poll_push without a packet");
-        core::task::Poll::Ready({
-            self.packets.push(packet);
-            Ok(PushOutcome::Accepted)
-        })
-    }
-}
 
 /// Discards output (the present sink is the pipeline tail).
 struct Discard;
@@ -151,7 +131,7 @@ fn clone_dev(dev: &InteropDevice) -> InteropDevice {
 fn parse_access_units() -> Result<Vec<Vec<u8>>, G2gError> {
     let mut parse = H264Parse::reframing();
     parse.configure_pipeline(&h264_caps(640, 480))?;
-    let mut sink = Collect::default();
+    let mut sink = CollectedPackets::default();
     block_on(async {
         for (i, chunk) in H264.chunks(4096).enumerate() {
             let frame = Frame::from_system_bytes(chunk.to_vec(), FrameTiming::default(), i as u64);

@@ -6,6 +6,7 @@ use core::future::Future;
 use core::pin::Pin;
 
 use alloc::boxed::Box;
+use alloc::vec::Vec;
 
 use crate::caps::Caps;
 use crate::clock::{ClockCandidate, ClockSync};
@@ -181,6 +182,24 @@ impl<'e> dyn OutputSink + 'e {
             sink: self,
             packet: Some(packet),
         }
+    }
+}
+
+/// The packets one element sends, kept to hand to the next element.
+#[derive(Debug, Default)]
+pub struct CollectedPackets {
+    pub packets: Vec<PipelinePacket>,
+}
+
+impl OutputSink for CollectedPackets {
+    fn poll_push(
+        &mut self,
+        _cx: &mut core::task::Context<'_>,
+        packet: &mut Option<PipelinePacket>,
+    ) -> core::task::Poll<Result<PushOutcome, G2gError>> {
+        self.packets
+            .push(packet.take().expect("poll_push without a packet"));
+        core::task::Poll::Ready(Ok(PushOutcome::Accepted))
     }
 }
 

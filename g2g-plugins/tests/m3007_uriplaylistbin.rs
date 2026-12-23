@@ -4,14 +4,15 @@
 
 #![cfg(feature = "std")]
 
-use std::path::{Path, PathBuf};
-use std::task::{Context, Poll};
+#[path = "common/playlist_ports.rs"]
+mod playlist_ports;
 
-use g2g_core::fanout::DynMultiOutputSource;
-use g2g_core::runtime::{parse_launch, run_graph, UriFanoutHead};
-use g2g_core::{G2gError, MultiOutputSink, PipelineClock, PipelinePacket, PushOutcome, Segment};
+use std::path::{Path, PathBuf};
+
+use g2g_core::runtime::{parse_launch, run_graph};
+use g2g_core::PipelineClock;
 use g2g_plugins::registry::default_registry;
-use g2g_plugins::uriplaylist::uri_playlist_fanout;
+use playlist_ports::play;
 
 // one second of 16-bit mono at 8 kHz
 const WAV_SAMPLE_BYTES: usize = 16_000;
@@ -35,62 +36,6 @@ fn file_uri(path: &Path) -> String {
     format!("file:///{}", path.trim_start_matches('/'))
 }
 
-struct RecordedPort {
-    // running time and presentation time of each frame
-    frames: Vec<(i64, i64)>,
-    segment: Segment,
-    ends: usize,
-}
-
-struct RecordingPorts(Vec<RecordedPort>);
-
-impl MultiOutputSink for RecordingPorts {
-    fn poll_push_to(
-        &mut self,
-        _cx: &mut Context<'_>,
-        port: usize,
-        packet: &mut Option<PipelinePacket>,
-    ) -> Poll<Result<PushOutcome, G2gError>> {
-        let port = &mut self.0[port];
-        match packet.take().expect("poll_push without a packet") {
-            PipelinePacket::DataFrame(frame) => {
-                let segment = port.segment;
-                let pts = frame.timing.pts_ns as i64;
-                let running = pts - segment.start as i64 + segment.base as i64;
-                port.frames.push((running, pts));
-            }
-            PipelinePacket::Segment(segment) => port.segment = segment,
-            PipelinePacket::Eos => port.ends += 1,
-            _ => {}
-        }
-        Poll::Ready(Ok(PushOutcome::Accepted))
-    }
-
-    fn port_count(&self) -> usize {
-        self.0.len()
-    }
-}
-
-async fn play(uris: &[String], iterations: u32) -> (RecordingPorts, Result<u64, G2gError>) {
-    let fanout = uri_playlist_fanout(uris, iterations).expect("the first item opens");
-    let mut ports = RecordingPorts(
-        fanout
-            .ports
-            .iter()
-            .map(|_| RecordedPort {
-                frames: Vec::new(),
-                segment: Segment::new(),
-                ends: 0,
-            })
-            .collect(),
-    );
-    let UriFanoutHead::FanoutSource { mut source, .. } = fanout.head else {
-        panic!("a playlist is a source with a pad per stream");
-    };
-    let result = DynMultiOutputSource::run(&mut *source, &mut ports).await;
-    (ports, result)
-}
-
 fn zip_shifts<'a>(
     first_pass: &'a [(i64, i64)],
     second_pass: &'a [(i64, i64)],
@@ -104,9 +49,9 @@ fn zip_shifts<'a>(
 
 async fn assert_second_pass_follows_the_first(name: &str) {
     let uris = [file_uri(&fixture(name))];
-    let (once, played) = play(&uris, 1).await;
+    let (once, played) = play(&default_registry(), &uris, 1).await;
     played.unwrap();
-    let (twice, played) = play(&uris, 2).await;
+    let (twice, played) = play(&default_registry(), &uris, 2).await;
     let frames = played.unwrap() as usize;
 
     let frames_once: usize = once.0.iter().map(|port| port.frames.len()).sum();
@@ -147,8 +92,8 @@ async fn a_repeated_file_carries_on_the_timeline_of_every_stream() {
 async fn an_item_that_does_not_open_ends_the_run_after_the_items_before_it() {
     let good = file_uri(&fixture("av_h264_aac.mp4"));
     let missing = file_uri(&fixture("no_such_file.mp4"));
-    let (alone, _) = play(std::slice::from_ref(&good), 1).await;
-    let (ports, result) = play(&[good, missing.clone()], 1).await;
+    let (alone, _) = play(&default_registry(), std::slice::from_ref(&good), 1).await;
+    let (ports, result) = play(&default_registry(), &[good, missing.clone()], 1).await;
     assert!(result.is_err());
     for (played, alone) in ports.0.iter().zip(&alone.0) {
         assert_eq!(played.frames, alone.frames);

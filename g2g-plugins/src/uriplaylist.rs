@@ -9,14 +9,17 @@ use core::task::{Context, Poll};
 
 use alloc::boxed::Box;
 use alloc::string::{String, ToString};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use g2g_core::element::DynAsyncElement;
-use g2g_core::fanout::{DynMultiOutputSource, MultiOutputSink, MultiOutputSource};
+use g2g_core::fanout::{
+    DynMultiOutputSource, MultiOutputSink, MultiOutputSinkExt, MultiOutputSource,
+};
 use g2g_core::log::{short_type_name, LogName, LogSource};
 use g2g_core::runtime::{
-    apply_props, is_raw_audio, is_raw_video, link, select2, DynMultiOutputElement, DynSourceLoop,
-    Either, ParseError, Registry, SenderSink, UriError, UriFanout, UriFanoutHead, UriFanoutPort,
+    apply_props, link, select2, DynMultiOutputElement, DynSourceLoop, Either, ParseError, Registry,
+    SenderSink, UriError, UriFanout, UriFanoutHead, UriFanoutPort,
 };
 use g2g_core::stream::StreamType;
 use g2g_core::{
@@ -26,7 +29,6 @@ use g2g_core::{
 
 use crate::fallbacksrc::finish_ports;
 use crate::gaplesssrc::FrameEnds;
-use crate::registry::default_registry;
 use crate::scte35::shift_splice_info;
 use crate::splitmuxsrc::same_stream;
 use crate::uridecodebin::file_uri_path;
@@ -35,15 +37,19 @@ const BYTES_AHEAD_OF_DEMUXER: usize = 4;
 
 /// The fan-out behind `uriplaylistbin`: the streams of the first URI, each carried on by the
 /// same stream of every later URI. `iterations` of 0 repeats the list without end.
-pub fn uri_playlist_fanout(uris: &[String], iterations: u32) -> Result<UriFanout, ParseError> {
+pub fn uri_playlist_fanout(
+    registry: &Registry,
+    uris: &[String],
+    iterations: u32,
+) -> Result<UriFanout, ParseError> {
     let first_uri = uris
         .first()
         .ok_or_else(|| ParseError::Uri("the playlist has no URI".to_string()))?;
-    let registry = default_registry();
+    let registry = Arc::new(registry.clone());
     let first = PlaylistItem::open(&registry, first_uri)?;
     let ports = first.ports.clone();
     let source = UriPlaylistSrc {
-        registry,
+        registry: registry.clone(),
         uris: uris.to_vec(),
         iterations,
         ports: ports.clone(),
@@ -55,7 +61,7 @@ pub fn uri_playlist_fanout(uris: &[String], iterations: u32) -> Result<UriFanout
         head: UriFanoutHead::FanoutSource {
             source: Box::new(source),
             rebuild: Box::new(move || {
-                match uri_playlist_fanout(&uris, iterations).map(|fanout| fanout.head) {
+                match uri_playlist_fanout(&registry, &uris, iterations).map(|fanout| fanout.head) {
                     Ok(UriFanoutHead::FanoutSource { source, .. }) => Ok(source),
                     _ => Err(UriError::Unreadable),
                 }
@@ -247,7 +253,9 @@ async fn feed(
 }
 
 struct PortTimeline {
-    caps: Option<Caps>,
+    caps: Caps,
+    // downstream was sent `caps`
+    caps_sent: bool,
     // the segment downstream has
     segment: Segment,
     frame_ends: FrameEnds,
@@ -260,9 +268,10 @@ struct PortTimeline {
 }
 
 impl PortTimeline {
-    fn new() -> Self {
+    fn new(port: &UriFanoutPort) -> Self {
         Self {
-            caps: None,
+            caps: port.caps.clone(),
+            caps_sent: false,
             segment: Segment::new(),
             frame_ends: FrameEnds::default(),
             frames: 0,
@@ -284,7 +293,7 @@ struct PlaylistTimeline {
 impl PlaylistTimeline {
     fn new(ports: &[UriFanoutPort]) -> Self {
         Self {
-            ports: ports.iter().map(|_| PortTimeline::new()).collect(),
+            ports: ports.iter().map(PortTimeline::new).collect(),
             item_start_ns: None,
             end_ns: 0,
         }
@@ -343,8 +352,10 @@ impl PlaylistTimeline {
         Ok(match packet {
             PipelinePacket::Eos => None,
             PipelinePacket::CapsChanged(caps) => {
-                let known = self.ports[port].caps.as_ref() == Some(&caps);
-                self.ports[port].caps = Some(caps.clone());
+                let timeline = &mut self.ports[port];
+                let known = timeline.caps_sent && timeline.caps == caps;
+                timeline.caps = caps.clone();
+                timeline.caps_sent = true;
                 (!known).then_some(PipelinePacket::CapsChanged(caps))
             }
             PipelinePacket::Segment(segment) => {
@@ -362,7 +373,7 @@ impl PlaylistTimeline {
                 }
                 if let Some(pts_ns) = frame.timing.pts() {
                     frame.timing.pts_ns = pts_ns.saturating_add_signed(shift_ns);
-                    let end_ns = timeline.frame_ends.end_of(&frame, timeline.caps.as_ref());
+                    let end_ns = timeline.frame_ends.end_of(&frame, Some(&timeline.caps));
                     let segment = &timeline.segment;
                     let shown_until_ns = segment.stop.map_or(end_ns, |stop| end_ns.min(stop));
                     let running_ns = shown_until_ns
@@ -401,6 +412,15 @@ struct ItemSink<'o> {
     playlist_ports: Vec<Option<usize>>,
     // the packet in the caller's slot is already on the playlist's timeline, so a re-poll leaves it alone
     placed: bool,
+}
+
+impl ItemSink<'_> {
+    fn changes_codec(&self, item_port: usize, caps: &Caps) -> bool {
+        self.playlist_ports[item_port].is_some_and(|port| {
+            let playing = &self.timeline.ports[port].caps;
+            !same_stream(playing, caps)
+        })
+    }
 }
 
 impl MultiOutputSink for ItemSink<'_> {
@@ -464,7 +484,7 @@ impl OutputSink for SinglePort<'_, '_> {
 
 /// Plays the streams of a list of URIs one after the other as one continuous timeline.
 pub struct UriPlaylistSrc {
-    registry: Registry,
+    registry: Arc<Registry>,
     uris: Vec<String>,
     iterations: u32,
     ports: Vec<UriFanoutPort>,
@@ -482,11 +502,10 @@ impl fmt::Debug for UriPlaylistSrc {
     }
 }
 
-// a port decoded from raw needs no decoder, so any raw stream of its kind can follow it
-fn continues_port(port: &Caps, item: &Caps) -> bool {
-    same_stream(port, item)
-        || (is_raw_video(port) && is_raw_video(item))
-        || (is_raw_audio(port) && is_raw_audio(item))
+// text is not decoded, so only the same format can follow it
+fn continues_port(port: &UriFanoutPort, item: &UriFanoutPort) -> bool {
+    port.stream_type == item.stream_type
+        && (port.stream_type != StreamType::Text || port.caps == item.caps)
 }
 
 impl UriPlaylistSrc {
@@ -497,10 +516,12 @@ impl UriPlaylistSrc {
     ) -> Result<Vec<Option<usize>>, G2gError> {
         let mut playlist_ports = alloc::vec![None; item.len()];
         for (port, stream) in self.ports.iter().enumerate() {
-            let continued = (0..item.len()).find(|&candidate| {
-                playlist_ports[candidate].is_none()
-                    && continues_port(&stream.caps, &item[candidate].caps)
-            });
+            let mut candidates: Vec<usize> = (0..item.len())
+                .filter(|&candidate| playlist_ports[candidate].is_none())
+                .filter(|&candidate| continues_port(stream, &item[candidate]))
+                .collect();
+            candidates.sort_by_key(|&candidate| !same_stream(&stream.caps, &item[candidate].caps));
+            let continued = candidates.first().copied();
             let Some(continued) = continued else {
                 g2g_error!(
                     self,
@@ -570,6 +591,13 @@ impl MultiOutputSource for UriPlaylistSrc {
                         timeline: &mut timeline,
                         placed: false,
                     };
+                    // a source without a demuxer sends no caps ahead of its first frame
+                    for (index, stream) in item.ports.iter().enumerate() {
+                        if sink.changes_codec(index, &stream.caps) {
+                            let caps = PipelinePacket::CapsChanged(stream.caps.clone());
+                            sink.push_to(index, caps).await?;
+                        }
+                    }
                     item.play(&mut sink).await.inspect_err(|error| {
                         g2g_error!(self, "{uri} failed: {error:?}");
                     })?;

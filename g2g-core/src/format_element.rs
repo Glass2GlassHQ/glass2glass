@@ -117,6 +117,27 @@ impl CapsConstraint<'_> {
             Self::AcceptsAny | Self::IdentityAny => true,
         }
     }
+
+    // what a transform makes of one input, empty when it does not take that input
+    pub fn derive_output(&self, input: &Caps) -> CapsSet {
+        let input_set = CapsSet::one(input.clone());
+        match self {
+            Self::Identity(set) => input_set.intersect(set),
+            Self::IdentityAny => input_set,
+            Self::Mapping(pairs) => pairs
+                .iter()
+                .filter(|(accepted, _)| accepted.accepts(input))
+                .fold(
+                    CapsSet::from_alternatives(Vec::new()),
+                    |made, (_, produced)| made.union(produced),
+                ),
+            Self::DerivedOutput(derive) => derive(input),
+            Self::DerivedFields(transform) => transform.derive(input),
+            Self::Accepts(_) | Self::Produces(_) | Self::AcceptsAny => {
+                CapsSet::from_alternatives(Vec::new())
+            }
+        }
+    }
 }
 
 /// What one element is willing to pay for each of its advertised

@@ -21,6 +21,8 @@ mod coordinator;
 #[cfg(feature = "std")]
 mod flight_recorder;
 mod instrument;
+#[cfg(feature = "std")]
+mod item_decoder;
 mod join;
 #[cfg(feature = "std")]
 mod joined_sources;

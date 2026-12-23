@@ -636,6 +636,7 @@ mod factory {
     use crate::property::{
         format_specs, ElementMetadata, PropError, PropKind, PropValue, PropertySpec,
     };
+    use crate::runtime::item_decoder::ItemDecoder;
     use crate::runtime::launch::ParseError;
     use crate::runtime::{
         ConverterFactory, DynMultiInputElement, DynMultiOutputElement, DynSourceLoop, GraphNode,
@@ -754,6 +755,7 @@ mod factory {
     /// being a non-capturing closure `|out| Box::new(MyTransform::new(out))`
     /// coerced at the call site; an element with a fixed output ignores the arg
     /// (`|_| Box::new(MyDecoder::new())`).
+    #[derive(Clone)]
     pub struct ElementFactory {
         desc: ElementDesc,
         build: fn(&Caps) -> Box<dyn DynAsyncElement>,
@@ -849,6 +851,7 @@ mod factory {
     /// the chosen output caps), this default-constructs the element so the parser
     /// can then apply `key=value` properties to it, the
     /// `gst_element_factory_make` + `g_object_set` model.
+    #[derive(Clone)]
     pub struct LaunchFactory {
         name: &'static str,
         templates: Vec<PadTemplate>,
@@ -940,6 +943,7 @@ mod factory {
     /// or sink), the constructor takes the input count, because a
     /// [`MultiInputElement`](crate::MultiInputElement)'s `input_count` must match
     /// the muxer node's input-pad count.
+    #[derive(Clone)]
     pub struct MuxerFactory {
         name: &'static str,
         build: fn(usize) -> Box<dyn DynMultiInputElement>,
@@ -982,6 +986,7 @@ mod factory {
     /// output count the parser derives from link degree (the `d.` references),
     /// because a [`MultiOutputElement`](crate::fanout::MultiOutputElement)'s
     /// output-pad count must match the demux node's fan-out.
+    #[derive(Clone)]
     pub struct DemuxFactory {
         name: &'static str,
         build: fn(usize) -> Box<dyn DynMultiOutputElement>,
@@ -993,6 +998,7 @@ mod factory {
     /// output itself (a WebRTC session receiving its tracks). The build takes
     /// the linked output count so the parser can validate it against the
     /// element's intrinsic port count.
+    #[derive(Clone)]
     pub struct FanoutSrcFactory {
         name: &'static str,
         build: fn(usize) -> Box<dyn crate::fanout::DynMultiOutputSource>,
@@ -1128,6 +1134,7 @@ mod factory {
     /// a source is the *root* of a graph, so it carries its output caps directly
     /// rather than being matched into a chain. Use [`declared_source_caps`] to
     /// derive the caps from a [`PadTemplates`] type.
+    #[derive(Clone)]
     pub struct SourceFactory {
         name: &'static str,
         // the first alternative is the declared output, the rest what negotiation may pick
@@ -1288,6 +1295,7 @@ mod factory {
     /// GStreamer's `GstURIHandler`. Unlike [`SourceFactory`] (a parameterless
     /// `playbin` root named directly), this builds the source *from the URI*, so
     /// `udp://host:port` and `file://path` configure themselves.
+    #[derive(Clone)]
     pub struct UriSourceFactory {
         scheme: &'static str,
         build: UriSourceBuild,
@@ -1589,7 +1597,7 @@ mod factory {
 
     // the streams of a list of URIs played one after the other, `iterations` times over (0 for ever)
     pub type UriPlaylistHook =
-        fn(uris: &[String], iterations: u32) -> Result<UriFanout, ParseError>;
+        fn(&Registry, uris: &[String], iterations: u32) -> Result<UriFanout, ParseError>;
 
     pub type DomainConverterHook =
         fn(MemoryDomainKind, MemoryDomainKind, Option<GpuDevice>) -> Option<GraphNode>;
@@ -1857,7 +1865,7 @@ mod factory {
     /// tie-break only indirectly: [`find_chain`] is breadth-first, so among
     /// equal-length chains the one whose elements register earliest is found
     /// first.
-    #[derive(Debug, Default)]
+    #[derive(Debug, Clone, Default)]
     pub struct Registry {
         factories: Vec<ElementFactory>,
         sources: Vec<SourceFactory>,
@@ -3246,19 +3254,45 @@ mod factory {
             target: &dyn Fn(&Caps) -> bool,
             max_depth: usize,
         ) -> Result<Vec<NodeId>, DecodebinError> {
-            let to: PadId = match port.has_clean_aperture {
-                true => {
-                    // without the crop element no chain reaches the cropped picture
-                    let crop = self
-                        .clean_aperture_crop()
-                        .map_err(|_| DecodebinError::NoChain)?;
-                    let crop = graph.add_transform(GraphNodeRef::Element(crop));
-                    graph.link(crop, to)?;
-                    crop.into()
-                }
-                false => to.into(),
-            };
+            let to = self.crop_ahead_of(graph, to.into(), port)?;
             self.decodebin(graph, from, to, &port.caps, target, max_depth)
+        }
+
+        // the pad the decoder of `port` links to
+        fn crop_ahead_of(
+            &self,
+            graph: &mut Graph<GraphNode>,
+            to: PadId,
+            port: &UriFanoutPort,
+        ) -> Result<PadId, DecodebinError> {
+            if !port.has_clean_aperture {
+                return Ok(to);
+            }
+            // without the crop element no chain reaches the cropped picture
+            let crop = self
+                .clean_aperture_crop()
+                .map_err(|_| DecodebinError::NoChain)?;
+            let crop = graph.add_transform(GraphNodeRef::Element(crop));
+            graph.link(crop, to)?;
+            Ok(crop.into())
+        }
+
+        // `decodebin_port` for a port whose stream changes its codec from one playlist item to the next
+        pub(crate) fn decode_items(
+            &self,
+            graph: &mut Graph<GraphNode>,
+            from: PadId,
+            to: PadId,
+            port: &UriFanoutPort,
+        ) -> Result<(), DecodebinError> {
+            let to = self.crop_ahead_of(graph, to, port)?;
+            let preferred = Self::derived_memory_preference(graph, to);
+            let decoder = ItemDecoder::new(Arc::new(self.clone()), &port.caps, preferred)
+                .map_err(|_| DecodebinError::NoChain)?;
+            let decoder = graph.add_transform(GraphNodeRef::element(decoder));
+            graph.link(from, decoder)?;
+            graph.link(decoder, to)?;
+            Ok(())
         }
 
         // with no inset set, `videocrop` cuts each picture to the crop rectangle its frame carries
