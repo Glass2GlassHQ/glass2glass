@@ -1038,6 +1038,34 @@ impl Cea608RollUpRows {
     }
 }
 
+const MOST_POP_ON_ROWS: usize = 4;
+
+// a line that fits is kept as it is
+fn wrap_to_row(line: &str) -> Vec<String> {
+    let width = |text: &str| text.chars().count();
+    if width(line) <= COLS {
+        return Vec::from([String::from(line)]);
+    }
+    let mut rows: Vec<String> = Vec::new();
+    for word in line.split_whitespace() {
+        match rows.last_mut() {
+            Some(row) if width(row) + 1 + width(word) <= COLS => {
+                row.push(' ');
+                row.push_str(word);
+            }
+            _ => {
+                let glyphs: Vec<char> = word.chars().collect();
+                rows.extend(
+                    glyphs
+                        .chunks(COLS)
+                        .map(|part| part.iter().collect::<String>()),
+                );
+            }
+        }
+    }
+    rows
+}
+
 impl Cc608Enc {
     /// A fresh encoder with an empty transmit queue.
     pub fn new() -> Self {
@@ -1047,25 +1075,32 @@ impl Cc608Enc {
     /// Queue the pop-on command sequence that displays `cue`. The text rows are
     /// placed from the cue's `line` (vertical) / `position` (indent) settings, or
     /// the bottom row when unset; at most four rows are emitted (the practical
-    /// caption window). Returns nothing; the bytes are drained via `next_pair`.
+    /// caption window), a line of more than 32 characters taking several. Returns nothing; the bytes are drained via `next_pair`.
     pub fn push_cue(&mut self, cue: &Cue) {
         self.ctrl(0x14, 0x20); // RCL: resume caption loading (write the back buffer)
-                               // line/position are percentages; map back to a 1-based row and a column.
+        let rows: Vec<String> = cue
+            .text
+            .lines()
+            .flat_map(wrap_to_row)
+            .take(MOST_POP_ON_ROWS)
+            .collect();
+        let longest = rows.iter().map(|row| row.chars().count()).max();
+        // line/position are percentages; map back to a 1-based row and a column.
+        let of_percent = |percent: u8, whole: usize| (usize::from(percent) * whole + 50) / 100;
         let base_row = cue
             .settings
             .line
-            .map(|pct| ((pct as usize * (ROWS - 1)) / 100) + 1)
-            .unwrap_or(ROWS); // default: row 15 (bottom)
+            .map_or(ROWS, |percent| of_percent(percent, ROWS - 1) + 1)
+            .min(ROWS + 1 - rows.len());
         let indent = cue
             .settings
             .position
-            .map(|pct| (pct as usize * COLS) / 100)
-            .unwrap_or(0);
-        for (i, line) in cue.text.lines().take(4).enumerate() {
-            let row = (base_row + i).min(ROWS) as u8;
-            let (p0, p1) = pac_encode(row, indent);
+            .map_or(0, |percent| of_percent(percent, COLS))
+            .min(COLS - longest.unwrap_or(0));
+        for (i, row) in rows.iter().enumerate() {
+            let (p0, p1) = pac_encode((base_row + i) as u8, indent);
             self.ctrl(p0, p1);
-            self.write_text(line);
+            self.write_text(row);
         }
         self.ctrl(0x14, 0x2F); // EOC: end of caption, flip the back buffer on
     }

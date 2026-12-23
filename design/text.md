@@ -372,7 +372,9 @@ The encode direction is the mirror image, for caption authoring and broadcast
 egress. `cea::Cc608Enc` is the inverse of the `Cea608` decoder: fed cues of text
 plus placement it builds the pop-on command sequence (RCL, a PAC per row, the row
 text, EOC, and EDM to erase) and queues the `(cc_data_1, cc_data_2)` byte pairs,
-doubling the control codes and setting odd parity. `Cc608Enc::push_roll_up`
+doubling the control codes and setting odd parity. A line of more than 32 characters
+takes several rows, four at most in a caption, and the caption moves up and left as far
+as it needs to stay on the screen. `Cc608Enc::push_roll_up`
 writes roll-up captions instead, the form live captioning uses: the first word
 opens a window of `Cea608RollUpRows` (RU2, RU3 or RU4) with a PAC on row 15,
 each word is typed after a space, and a word that would pass column 32 starts
