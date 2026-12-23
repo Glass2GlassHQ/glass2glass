@@ -341,6 +341,7 @@ pub mod nalparse;
 #[cfg(any(
     test,
     all(target_os = "windows", feature = "mf-encode"),
+    all(target_os = "macos", feature = "vtencode"),
     all(
         any(target_os = "linux", target_os = "macos", windows),
         feature = "ffmpeg"

@@ -623,7 +623,12 @@ names, with `Unknown` writing 2 for unspecified, and `ffmpegenc` puts those on t
 libavcodec context before it opens the encoder, which is where libx264 and NVENC
 both read the SPS VUI colour description from. `mfencode` rewrites the VUI of each
 SPS the encoder MFT emits (`vui::sps_with_vui_head`), since the MFTs drop or
-miswrite colour attributes set on their media types. The same colorimetry rides the
+miswrite colour attributes set on their media types. `vtencode` rewrites the SPS of
+each keyframe the same way, and a caps change that alters the description makes the
+next picture a keyframe. VideoToolbox converts the BGRA input of `vtenc_h265a` with the
+BT.709 matrix to limited range, and the stream is tagged with those. With `cv-output`
+`vtdecode` tags full range streams as limited, because VideoToolbox scales the samples
+to the video range buffers that mode asks for. The same colorimetry rides the
 compressed output caps, so an untagged input encodes to an untagged stream and a
 tagged one survives a re-encode. The caps string form is GStreamer's
 `colorimetry=` value, a preset name or the numeric

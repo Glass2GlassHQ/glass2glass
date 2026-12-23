@@ -4,19 +4,28 @@
 
 use g2g_core::caps::framerate_q16_from_fraction;
 use g2g_core::{AspectRatio, Colorimetry, PixelAspect};
-#[cfg(any(test, all(target_os = "windows", feature = "mf-encode")))]
+#[cfg(any(
+    test,
+    all(target_os = "windows", feature = "mf-encode"),
+    all(target_os = "macos", feature = "vtencode")
+))]
 use {alloc::vec::Vec, g2g_core::VideoCodec};
 
 use crate::annexb::BitReader;
 #[cfg(any(
     test,
     all(target_os = "linux", feature = "v4l2"),
-    all(target_os = "windows", feature = "mf-encode")
+    all(target_os = "windows", feature = "mf-encode"),
+    all(target_os = "macos", feature = "vtencode")
 ))]
 use crate::annexb::BitWriter;
 use crate::sei::PicTimingContext;
 use crate::startcodeparse::sample_aspect;
-#[cfg(any(test, all(target_os = "windows", feature = "mf-encode")))]
+#[cfg(any(
+    test,
+    all(target_os = "windows", feature = "mf-encode"),
+    all(target_os = "macos", feature = "vtencode")
+))]
 use crate::{
     annexb::{strip_emulation_prevention, H265_NAL_HEADER_BYTES},
     h264parse::{parse_h264_sps_head, H264_SPS_FIXED_BYTES},
@@ -60,7 +69,8 @@ impl VideoSignalType {
     #[cfg(any(
         test,
         all(target_os = "linux", feature = "v4l2"),
-        all(target_os = "windows", feature = "mf-encode")
+        all(target_os = "windows", feature = "mf-encode"),
+        all(target_os = "macos", feature = "vtencode")
     ))]
     pub(crate) fn of(colorimetry: Colorimetry) -> Option<Self> {
         (colorimetry != Colorimetry::UNKNOWN).then(|| Self {
@@ -156,7 +166,8 @@ pub(crate) fn read_sample_aspect(br: &mut BitReader) -> Option<PixelAspect> {
 #[cfg(any(
     test,
     all(target_os = "linux", feature = "v4l2"),
-    all(target_os = "windows", feature = "mf-encode")
+    all(target_os = "windows", feature = "mf-encode"),
+    all(target_os = "macos", feature = "vtencode")
 ))]
 const UNSPECIFIED_VIDEO_FORMAT: u32 = 5;
 
@@ -164,7 +175,8 @@ const UNSPECIFIED_VIDEO_FORMAT: u32 = 5;
 #[cfg(any(
     test,
     all(target_os = "linux", feature = "v4l2"),
-    all(target_os = "windows", feature = "mf-encode")
+    all(target_os = "windows", feature = "mf-encode"),
+    all(target_os = "macos", feature = "vtencode")
 ))]
 pub(crate) fn write_vui_head(w: &mut BitWriter, head: &VuiHead) -> Option<()> {
     match head.pixel_aspect {
@@ -194,7 +206,11 @@ pub(crate) fn write_vui_head(w: &mut BitWriter, head: &VuiHead) -> Option<()> {
 }
 
 // writes the known caps fields into the VUI of every SPS, a field left unknown keeps the coded one
-#[cfg(any(test, all(target_os = "windows", feature = "mf-encode")))]
+#[cfg(any(
+    test,
+    all(target_os = "windows", feature = "mf-encode"),
+    all(target_os = "macos", feature = "vtencode")
+))]
 pub(crate) fn sps_with_vui_head(
     codec: VideoCodec,
     access_unit: &[u8],
@@ -213,7 +229,11 @@ pub(crate) fn sps_with_vui_head(
     })
 }
 
-#[cfg(any(test, all(target_os = "windows", feature = "mf-encode")))]
+#[cfg(any(
+    test,
+    all(target_os = "windows", feature = "mf-encode"),
+    all(target_os = "macos", feature = "vtencode")
+))]
 fn replace_vui_head(codec: VideoCodec, nal: &[u8], wanted: VuiHead) -> Option<Vec<u8>> {
     const H264_NAL_HEADER_BYTES: usize = 1;
     // H.264 E.1.1 and H.265 E.2.1, the flags from chroma_loc_info_present_flag to bitstream_restriction_flag
@@ -252,7 +272,11 @@ fn replace_vui_head(codec: VideoCodec, nal: &[u8], wanted: VuiHead) -> Option<Ve
     Some([&nal[..header_bytes], &rewritten].concat())
 }
 
-#[cfg(any(test, all(target_os = "windows", feature = "mf-encode")))]
+#[cfg(any(
+    test,
+    all(target_os = "windows", feature = "mf-encode"),
+    all(target_os = "macos", feature = "vtencode")
+))]
 fn vui_parameters_present_flag_bit(codec: VideoCodec, rbsp: &[u8]) -> Option<usize> {
     if codec == VideoCodec::H265 {
         let (head, mut reader) = parse_h265_sps_head(rbsp)?;

@@ -2,7 +2,9 @@
 //
 // SPDX-License-Identifier: MPL-2.0
 
-use crate::annexb::{h265_nal_type, nal_units_any, strip_emulation_prevention, BitReader};
+use crate::annexb::{
+    h265_nal_layer_id, h265_nal_type, nal_units_any, strip_emulation_prevention, BitReader,
+};
 use crate::h265parse::{
     H265LtEntry, H265ScalingLists, H265ShortTermRps, H265_MAX_TILE_COLUMNS, H265_MAX_TILE_ROWS,
 };
@@ -546,14 +548,6 @@ impl H265ParameterSetTable {
     // the lowest-id PPS whose SPS and VPS are both present
     pub(crate) fn first_complete(&self) -> Option<H265ParameterSets> {
         self.pps.keys().find_map(|&id| self.active(id).ok())
-    }
-}
-
-// `nuh_layer_id` (7.4.2.2): a base-layer decoder ignores every other layer
-pub(crate) fn h265_nal_layer_id(nal: &[u8]) -> u8 {
-    match nal {
-        [first, second, ..] => ((first & 0x1) << 5) | (second >> 3),
-        _ => 0,
     }
 }
 

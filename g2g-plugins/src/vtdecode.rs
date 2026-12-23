@@ -61,10 +61,10 @@ use objc2_video_toolbox::{
 use g2g_core::frame::Frame;
 use g2g_core::memory::SystemSlice;
 use g2g_core::{
-    AsyncElement, Caps, CapsConstraint, CapsSet, ConfigureOutcome, Dim, FrameTiming, G2gError,
-    HardwareError, Interlace, MemoryDomain, MemoryDomainKind, OutputSink, OwnedCvPixelBuffer,
-    PadTemplate, PadTemplates, PipelinePacket, PropError, PropKind, PropValue, PropertySpec, Rate,
-    RawVideoFormat, VideoCodec,
+    AsyncElement, Caps, CapsConstraint, CapsSet, ColorRange, Colorimetry, ConfigureOutcome, Dim,
+    FrameTiming, G2gError, HardwareError, Interlace, MemoryDomain, MemoryDomainKind, OutputSink,
+    OwnedCvPixelBuffer, PadTemplate, PadTemplates, PipelinePacket, PropError, PropKind, PropValue,
+    PropertySpec, Rate, RawVideoFormat, VideoCodec,
 };
 
 use crate::annexb::{
@@ -196,6 +196,7 @@ pub struct VtDecode {
     /// our emitted output caps: a downstream transform cannot `fixate()` an
     /// `Any` rate, so we never emit one (mirrors `FfmpegVideoDec`).
     input_framerate: Rate,
+    input_colorimetry: Colorimetry,
     input_pixel_aspect: g2g_core::PixelAspect,
     /// Zero-copy output: emit decoded frames as retained (IOSurface-backed)
     /// `CVPixelBuffer`s (`MemoryDomain::CvPixelBuffer`) instead of packing NV12
@@ -246,6 +247,7 @@ impl VtDecode {
             state: None,
             last_caps: None,
             input_framerate: Rate::Any,
+            input_colorimetry: Colorimetry::UNKNOWN,
             input_pixel_aspect: g2g_core::PixelAspect::Any,
             cv_output: false,
             input_stamps: DecoderInputs::default(),
@@ -351,7 +353,7 @@ impl VtDecode {
             width: Dim::Any,
             height: Dim::Any,
             framerate: Rate::Any,
-            colorimetry: g2g_core::Colorimetry::UNKNOWN,
+            colorimetry: Colorimetry::UNKNOWN,
             pixel_aspect: g2g_core::PixelAspect::Any,
             alignment: g2g_core::BitstreamAlignment::Unspecified,
         }
@@ -380,9 +382,9 @@ impl AsyncElement for VtDecode {
     /// framerate out (VideoToolbox derives the dims from the stream). Mirrors
     /// `MfDecode` / `FfmpegH264Dec`.
     fn caps_constraint_as_transform(&self) -> CapsConstraint<'_> {
-        let codec = self.codec;
+        let (codec, cv_output) = (self.codec, self.cv_output);
         CapsConstraint::DerivedOutput(Box::new(move |input: &Caps| {
-            derive_output_caps(codec, input)
+            derive_output_caps(codec, cv_output, input)
         }))
     }
 
@@ -428,6 +430,7 @@ impl AsyncElement for VtDecode {
             Caps::CompressedVideo {
                 codec,
                 framerate,
+                colorimetry,
                 pixel_aspect,
                 ..
             } if *codec == self.codec => {
@@ -435,6 +438,7 @@ impl AsyncElement for VtDecode {
                 // parameter sets, since VideoToolbox needs the actual SPS/PPS
                 // bytes (in-band), not just the geometry.
                 self.input_framerate = framerate.clone();
+                self.input_colorimetry = *colorimetry;
                 self.input_pixel_aspect = *pixel_aspect;
                 self.configured = true;
                 Ok(ConfigureOutcome::Accepted)
@@ -483,10 +487,12 @@ impl AsyncElement for VtDecode {
                         Caps::CompressedVideo {
                             codec,
                             framerate,
+                            colorimetry,
                             pixel_aspect,
                             ..
                         } if *codec == self.codec => {
                             self.input_framerate = framerate.clone();
+                            self.input_colorimetry = *colorimetry;
                             self.input_pixel_aspect = *pixel_aspect;
                         }
                         Caps::RawVideo {
@@ -608,7 +614,13 @@ impl VtDecode {
         let framerate = self.input_framerate.clone();
         // Both '420v' and '420f' are the NV12 byte layout, so the caps are the
         // same in either mode; only the memory domain differs.
-        let new_caps = nv12_caps(width, height, framerate, self.input_pixel_aspect);
+        let new_caps = nv12_caps(
+            width,
+            height,
+            framerate,
+            decoded_colorimetry(self.input_colorimetry, self.cv_output),
+            self.input_pixel_aspect,
+        );
         if self.last_caps.as_ref() != Some(&new_caps) {
             out.push(PipelinePacket::CapsChanged(new_caps.clone()))
                 .await?;
@@ -663,7 +675,7 @@ impl PadTemplates for VtDecode {
             width: Dim::Any,
             height: Dim::Any,
             framerate: Rate::Any,
-            colorimetry: g2g_core::Colorimetry::UNKNOWN,
+            colorimetry: Colorimetry::UNKNOWN,
             pixel_aspect: g2g_core::PixelAspect::Any,
             alignment: g2g_core::BitstreamAlignment::Unspecified,
         };
@@ -673,7 +685,7 @@ impl PadTemplates for VtDecode {
             height: Dim::Any,
             framerate: Rate::Any,
             interlace: Interlace::Any,
-            colorimetry: g2g_core::Colorimetry::UNKNOWN,
+            colorimetry: Colorimetry::UNKNOWN,
             pixel_aspect: g2g_core::PixelAspect::Any,
         };
         Vec::from([
@@ -698,25 +710,41 @@ fn reorder_depth(codec: VideoCodec, au: &[u8]) -> Option<usize> {
     Some(usize::from(depth))
 }
 
-fn nv12_caps(w: u32, h: u32, framerate: Rate, pixel_aspect: g2g_core::PixelAspect) -> Caps {
+fn decoded_colorimetry(coded: Colorimetry, cv_output: bool) -> Colorimetry {
+    // VideoToolbox scales full range samples to the '420v' that `cv-output` asks for
+    let range = match coded.range {
+        ColorRange::Full if cv_output => ColorRange::Limited,
+        range => range,
+    };
+    Colorimetry { range, ..coded }
+}
+
+fn nv12_caps(
+    w: u32,
+    h: u32,
+    framerate: Rate,
+    colorimetry: Colorimetry,
+    pixel_aspect: g2g_core::PixelAspect,
+) -> Caps {
     Caps::RawVideo {
         format: RawVideoFormat::Nv12,
         width: Dim::Fixed(w),
         height: Dim::Fixed(h),
         framerate,
         interlace: Interlace::Any,
-        colorimetry: g2g_core::Colorimetry::UNKNOWN,
+        colorimetry,
         pixel_aspect,
     }
 }
 
-fn derive_output_caps(codec: VideoCodec, input: &Caps) -> CapsSet {
+fn derive_output_caps(codec: VideoCodec, cv_output: bool, input: &Caps) -> CapsSet {
     match input {
         Caps::CompressedVideo {
             codec: c,
             width,
             height,
             framerate,
+            colorimetry,
             pixel_aspect,
             ..
         } if *c == codec => CapsSet::one(Caps::RawVideo {
@@ -725,7 +753,7 @@ fn derive_output_caps(codec: VideoCodec, input: &Caps) -> CapsSet {
             height: height.clone(),
             framerate: framerate.clone(),
             interlace: Interlace::Any,
-            colorimetry: g2g_core::Colorimetry::UNKNOWN,
+            colorimetry: decoded_colorimetry(*colorimetry, cv_output),
             pixel_aspect: *pixel_aspect,
         }),
         _ => CapsSet::from_alternatives(Vec::new()),

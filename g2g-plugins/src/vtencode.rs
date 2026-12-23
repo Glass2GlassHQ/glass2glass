@@ -40,6 +40,7 @@ use objc2_core_foundation::{CFBoolean, CFDictionary, CFRetained, CFString, CFTyp
 type OSStatus = i32;
 use crate::scte35::SpliceKeyframes;
 use crate::videotoolbox_common::{cm_time, cm_time_invalid, cmtime_to_ns};
+use crate::vui::sps_with_vui_head;
 use objc2_core_media::{
     kCMVideoCodecType_H264, kCMVideoCodecType_HEVC, kCMVideoCodecType_HEVCWithAlpha, CMBlockBuffer,
     CMFormatDescription, CMSampleBuffer, CMTime, CMVideoCodecType,
@@ -47,27 +48,27 @@ use objc2_core_media::{
     CMVideoFormatDescriptionGetHEVCParameterSetAtIndex,
 };
 use objc2_core_video::{
-    kCVPixelFormatType_32BGRA, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, CVImageBuffer,
-    CVPixelBuffer, CVPixelBufferCreate, CVPixelBufferGetBaseAddress,
-    CVPixelBufferGetBaseAddressOfPlane, CVPixelBufferGetBytesPerRow,
-    CVPixelBufferGetBytesPerRowOfPlane, CVPixelBufferGetHeight, CVPixelBufferGetHeightOfPlane,
-    CVPixelBufferIsPlanar, CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags,
-    CVPixelBufferUnlockBaseAddress,
+    kCVImageBufferYCbCrMatrix_ITU_R_709_2, kCVPixelFormatType_32BGRA,
+    kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, CVImageBuffer, CVPixelBuffer,
+    CVPixelBufferCreate, CVPixelBufferGetBaseAddress, CVPixelBufferGetBaseAddressOfPlane,
+    CVPixelBufferGetBytesPerRow, CVPixelBufferGetBytesPerRowOfPlane, CVPixelBufferGetHeight,
+    CVPixelBufferGetHeightOfPlane, CVPixelBufferIsPlanar, CVPixelBufferLockBaseAddress,
+    CVPixelBufferLockFlags, CVPixelBufferUnlockBaseAddress,
 };
 use objc2_video_toolbox::{
     kVTCompressionPropertyKey_AllowFrameReordering, kVTCompressionPropertyKey_AverageBitRate,
     kVTCompressionPropertyKey_MaxKeyFrameInterval, kVTCompressionPropertyKey_RealTime,
-    kVTEncodeFrameOptionKey_ForceKeyFrame, VTCompressionSession, VTEncodeInfoFlags,
-    VTSessionSetProperty,
+    kVTCompressionPropertyKey_YCbCrMatrix, kVTEncodeFrameOptionKey_ForceKeyFrame,
+    VTCompressionSession, VTEncodeInfoFlags, VTSessionSetProperty,
 };
 
 use g2g_core::frame::Frame;
 use g2g_core::memory::SystemSlice;
 use g2g_core::{
-    AsyncElement, Caps, CapsConstraint, CapsSet, ConfigureOutcome, Dim, FrameTiming, G2gError,
-    HardwareError, Interlace, MemoryDomain, OutputSink, OwnedCvPixelBuffer, PadTemplate,
-    PadTemplates, PipelinePacket, PropError, PropKind, PropValue, PropertySpec, PushOutcome, Rate,
-    RawVideoFormat, Reconfigure, VideoCodec,
+    AsyncElement, Caps, CapsConstraint, CapsSet, ColorRange, Colorimetry, ConfigureOutcome, Dim,
+    FrameTiming, G2gError, HardwareError, Interlace, MatrixCoefficients, MemoryDomain, OutputSink,
+    OwnedCvPixelBuffer, PadTemplate, PadTemplates, PipelinePacket, PropError, PropKind, PropValue,
+    PropertySpec, PushOutcome, Rate, RawVideoFormat, Reconfigure, VideoCodec,
 };
 
 use crate::annexb::{au_is_keyframe, length_prefixed_to_annexb, AVCC_LENGTH_SIZE};
@@ -83,6 +84,19 @@ struct SessionFormat {
     input: RawVideoFormat,
     codec_type: CMVideoCodecType,
     pixel_format: u32,
+}
+
+impl SessionFormat {
+    fn coded_colorimetry(self, input: Colorimetry) -> Colorimetry {
+        match self.input {
+            RawVideoFormat::Bgra8 => Colorimetry {
+                range: ColorRange::Limited,
+                matrix: MatrixCoefficients::Bt709,
+                ..input
+            },
+            _ => input,
+        }
+    }
 }
 
 const H264_FROM_NV12: SessionFormat = SessionFormat {
@@ -163,7 +177,7 @@ pub struct VtEncode {
     format: SessionFormat,
     bitrate: u32,
     keyframe_interval: u32,
-    framerate: Rate,
+    coded_caps: Option<Caps>,
     configured: bool,
     state: Option<EncoderState>,
     last_caps: Option<Caps>,
@@ -209,7 +223,7 @@ impl VtEncode {
             format,
             bitrate: 4_000_000,
             keyframe_interval: 60,
-            framerate: Rate::Any,
+            coded_caps: None,
             configured: false,
             state: None,
             last_caps: None,
@@ -243,7 +257,7 @@ impl VtEncode {
             height: Dim::Any,
             framerate: Rate::Any,
             interlace: Interlace::Any,
-            colorimetry: g2g_core::Colorimetry::UNKNOWN,
+            colorimetry: Colorimetry::UNKNOWN,
             pixel_aspect: g2g_core::PixelAspect::Any,
         }
     }
@@ -291,19 +305,20 @@ impl VtEncode {
         Ok(())
     }
 
-    async fn emit(&mut self, e: &EncodedFrame, out: &mut dyn OutputSink) -> Result<(), G2gError> {
-        let (w, h) = match &self.state {
-            Some(s) => (s.width, s.height),
-            None => return Err(G2gError::NotConfigured),
+    async fn emit(&mut self, e: EncodedFrame, out: &mut dyn OutputSink) -> Result<(), G2gError> {
+        let new_caps = self.coded_caps.clone().ok_or(G2gError::NotConfigured)?;
+        // the parameter sets are only in the keyframes
+        let access_unit = match e.keyframe {
+            true => with_description(&e.annexb, &new_caps)?,
+            false => e.annexb,
         };
-        let new_caps = h264_caps(self.format.codec, w, h, self.framerate.clone());
         if self.last_caps.as_ref() != Some(&new_caps) {
             out.push(PipelinePacket::CapsChanged(new_caps.clone()))
                 .await?;
             self.last_caps = Some(new_caps);
         }
         let frame = Frame {
-            domain: MemoryDomain::System(SystemSlice::from_boxed(e.annexb.clone())),
+            domain: MemoryDomain::System(SystemSlice::from_boxed(access_unit)),
             timing: FrameTiming {
                 pts_ns: e.pts_ns,
                 dts_ns: e.pts_ns, // no frame reordering: DTS == PTS
@@ -332,7 +347,7 @@ impl VtEncode {
             None => Vec::new(),
         };
         for e in encoded {
-            self.emit(&e, out).await?;
+            self.emit(e, out).await?;
         }
         Ok(())
     }
@@ -353,7 +368,7 @@ impl AsyncElement for VtEncode {
     fn caps_constraint_as_transform(&self) -> CapsConstraint<'_> {
         let format = self.format;
         CapsConstraint::DerivedOutput(Box::new(move |input: &Caps| {
-            derive_output_caps(format, input)
+            CapsSet::from_alternatives(coded_caps(format, input).into_iter().collect())
         }))
     }
 
@@ -394,19 +409,16 @@ impl AsyncElement for VtEncode {
     }
 
     fn configure_pipeline(&mut self, absolute_caps: &Caps) -> Result<ConfigureOutcome, G2gError> {
-        let (w, h, framerate) = match absolute_caps {
+        let (w, h) = match absolute_caps {
             Caps::RawVideo {
                 format,
                 width: Dim::Fixed(w),
                 height: Dim::Fixed(h),
-                framerate,
                 ..
-            } if *format == self.format.input && *w % 2 == 0 && *h % 2 == 0 => {
-                (*w, *h, framerate.clone())
-            }
+            } if *format == self.format.input && *w % 2 == 0 && *h % 2 == 0 => (*w, *h),
             _ => return Err(G2gError::CapsMismatch),
         };
-        self.framerate = framerate;
+        self.coded_caps = coded_caps(self.format, absolute_caps);
         // SAFETY: dims are validated even/non-zero; the create out-param is a
         // valid slot; the session + boxed collector are stored in the returned
         // state, keeping the refcon's target alive for the session's life.
@@ -469,7 +481,11 @@ impl AsyncElement for VtEncode {
                             width: Dim::Fixed(w),
                             height: Dim::Fixed(h),
                             ..
-                        } if *format == self.format.input && session_dims == Some((*w, *h)) => {}
+                        } if *format == self.format.input && session_dims == Some((*w, *h)) => {
+                            let changed = coded_caps(self.format, &c);
+                            self.force_keyframe |= changed != self.coded_caps;
+                            self.coded_caps = changed;
+                        }
                         Caps::CompressedVideo { codec, .. } if *codec == self.format.codec => {
                             out.push(PipelinePacket::CapsChanged(c.clone())).await?;
                             self.last_caps = Some(c);
@@ -516,7 +532,7 @@ impl PadTemplates for VtEncode {
             height: Dim::Any,
             framerate: Rate::Any,
             interlace: Interlace::Any,
-            colorimetry: g2g_core::Colorimetry::UNKNOWN,
+            colorimetry: Colorimetry::UNKNOWN,
             pixel_aspect: g2g_core::PixelAspect::Any,
         };
         let compressed = |codec| Caps::CompressedVideo {
@@ -524,7 +540,7 @@ impl PadTemplates for VtEncode {
             width: Dim::Any,
             height: Dim::Any,
             framerate: Rate::Any,
-            colorimetry: g2g_core::Colorimetry::UNKNOWN,
+            colorimetry: Colorimetry::UNKNOWN,
             pixel_aspect: g2g_core::PixelAspect::Any,
             alignment: g2g_core::BitstreamAlignment::Unspecified,
         };
@@ -541,37 +557,47 @@ impl PadTemplates for VtEncode {
     }
 }
 
-fn h264_caps(codec: VideoCodec, w: u32, h: u32, framerate: Rate) -> Caps {
-    Caps::CompressedVideo {
-        codec,
-        width: Dim::Fixed(w),
-        height: Dim::Fixed(h),
+fn coded_caps(session_format: SessionFormat, input: &Caps) -> Option<Caps> {
+    let Caps::RawVideo {
+        format,
+        width,
+        height,
         framerate,
-        colorimetry: g2g_core::Colorimetry::UNKNOWN,
+        colorimetry,
+        ..
+    } = input
+    else {
+        return None;
+    };
+    (*format == session_format.input).then(|| Caps::CompressedVideo {
+        codec: session_format.codec,
+        width: width.clone(),
+        height: height.clone(),
+        framerate: framerate.clone(),
+        colorimetry: session_format.coded_colorimetry(*colorimetry),
         pixel_aspect: g2g_core::PixelAspect::Any,
         alignment: g2g_core::BitstreamAlignment::Unspecified,
-    }
+    })
 }
 
-fn derive_output_caps(session_format: SessionFormat, input: &Caps) -> CapsSet {
-    match input {
-        Caps::RawVideo {
-            format,
-            width,
-            height,
-            framerate,
-            ..
-        } if *format == session_format.input => CapsSet::one(Caps::CompressedVideo {
-            codec: session_format.codec,
-            width: width.clone(),
-            height: height.clone(),
-            framerate: framerate.clone(),
-            colorimetry: g2g_core::Colorimetry::UNKNOWN,
-            pixel_aspect: g2g_core::PixelAspect::Any,
-            alignment: g2g_core::BitstreamAlignment::Unspecified,
-        }),
-        _ => CapsSet::from_alternatives(Vec::new()),
-    }
+fn with_description(access_unit: &[u8], coded_caps: &Caps) -> Result<Box<[u8]>, G2gError> {
+    let Caps::CompressedVideo {
+        codec,
+        colorimetry,
+        pixel_aspect,
+        ..
+    } = coded_caps
+    else {
+        return Err(G2gError::CapsMismatch);
+    };
+    let described = sps_with_vui_head(*codec, access_unit, *colorimetry, *pixel_aspect);
+    described.map(Vec::into_boxed_slice).ok_or_else(|| {
+        g2g_core::g2g_error!(
+            g2g_core::log::Target::category(g2g_core::log::short_type_name::<VtEncode>()),
+            "cannot write {colorimetry:?} and {pixel_aspect:?} into the encoded SPS"
+        );
+        G2gError::Hardware(HardwareError::Other)
+    })
 }
 
 /// VideoToolbox compression output callback: VT hands us an encoded
@@ -789,6 +815,13 @@ unsafe fn build_session(
             kVTCompressionPropertyKey_MaxKeyFrameInterval,
             keyframe_interval,
         )?;
+        if format.input == RawVideoFormat::Bgra8 {
+            set_property(
+                &session,
+                kVTCompressionPropertyKey_YCbCrMatrix,
+                Some(kCVImageBufferYCbCrMatrix_ITU_R_709_2.as_ref()),
+            )?;
+        }
     }
 
     Ok(EncoderState {
@@ -954,6 +987,18 @@ unsafe fn make_pixel_buffer(
     Ok(pb)
 }
 
+unsafe fn set_property(
+    session: &VTCompressionSession,
+    key: &CFString,
+    value: Option<&CFType>,
+) -> Result<(), G2gError> {
+    // SAFETY: session, key and value are live for the call.
+    match unsafe { VTSessionSetProperty(session, key, value) } {
+        0 => Ok(()),
+        _ => Err(G2gError::Hardware(HardwareError::Other)),
+    }
+}
+
 /// Set a CFBoolean session property.
 unsafe fn set_bool(
     session: &VTCompressionSession,
@@ -963,11 +1008,7 @@ unsafe fn set_bool(
     // `CFBoolean::new` returns the shared `&'static CFBoolean` singleton.
     let v = objc2_core_foundation::CFBoolean::new(value);
     // SAFETY: session and key are live for the call, and `v` is `'static`.
-    let st = unsafe { VTSessionSetProperty(session, key, Some(v as &_)) };
-    if st != 0 {
-        return Err(G2gError::Hardware(HardwareError::Other));
-    }
-    Ok(())
+    unsafe { set_property(session, key, Some(v.as_ref())) }
 }
 
 /// Set a CFNumber (u32) session property. NOTE: CFNumber handling is compile-pending.
@@ -986,11 +1027,7 @@ unsafe fn set_u32(
         )
     };
     // SAFETY: session and key are live, and `num` outlives the call.
-    let st = unsafe { VTSessionSetProperty(session, key, num.as_deref().map(|x| x as &_)) };
-    if st != 0 {
-        return Err(G2gError::Hardware(HardwareError::Other));
-    }
-    Ok(())
+    unsafe { set_property(session, key, num.as_deref().map(|number| number.as_ref())) }
 }
 
 /// The sample's presentation timestamp.

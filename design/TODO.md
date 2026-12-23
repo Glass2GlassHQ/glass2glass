@@ -401,11 +401,9 @@ libraries installed.
 
 ## Colorimetry
 
-- Write the caps colorimetry into the colour description the platform encoders
-  emit (VideoToolbox, MediaCodec), so a tagged stream
-  survives a re-encode there too.
-- Tag the raw output of the platform decoders that still leave colorimetry
-  unknown (VideoToolbox, MediaCodec).
+- Write the caps colorimetry into the colour description the MediaCodec encoders
+  emit, so a tagged stream survives a re-encode there too.
+- Tag the raw output of the MediaCodec decoders with the stream's colorimetry.
 
 ## Pixel aspect ratio
 

@@ -285,6 +285,28 @@ pub(crate) fn h265_nal_type(nal: &[u8]) -> Option<u8> {
         .map(|b| (b >> 1) & 0x3F)
 }
 
+#[cfg(any(
+    test,
+    all(
+        any(target_os = "linux", target_os = "windows"),
+        feature = "vulkan-video"
+    ),
+    all(target_os = "windows", feature = "d3d12-decode"),
+    all(target_os = "windows", feature = "mf-encode"),
+    all(target_os = "macos", feature = "vtencode"),
+    all(
+        any(target_os = "linux", target_os = "macos", windows),
+        feature = "ffmpeg"
+    )
+))]
+// `nuh_layer_id` (7.4.2.2): a base-layer decoder ignores every other layer
+pub(crate) fn h265_nal_layer_id(nal: &[u8]) -> u8 {
+    match nal {
+        [first, second, ..] => ((first & 0x1) << 5) | (second >> 3),
+        _ => 0,
+    }
+}
+
 // H.266 7.3.1.2: nal_unit_type is the top five bits of the second header byte
 pub(crate) fn h266_nal_type(nal: &[u8]) -> Option<u8> {
     if nal.first()? & FORBIDDEN_ZERO_BIT != 0 {
