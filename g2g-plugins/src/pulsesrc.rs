@@ -34,6 +34,7 @@ use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 
+use libpulse_binding::channelmap::Map;
 use libpulse_binding::def::BufferAttr;
 use libpulse_binding::sample::Spec;
 use libpulse_binding::stream::Direction;
@@ -70,6 +71,7 @@ struct StreamConfig {
     device: String,
     client_name: String,
     spec: Spec,
+    map: Option<Map>,
     attr: BufferAttr,
     /// Bytes read per `pa_simple_read`, i.e. one emitted buffer.
     fragment_bytes: usize,
@@ -251,7 +253,8 @@ impl PulseSrc {
     /// which is what a record stream wants: only `maxlength` and `fragsize`
     /// apply to it.
     fn stream_config(&self) -> Result<StreamConfig, G2gError> {
-        let spec = pulse_spec(&self.caps()?)?;
+        let caps = self.caps()?;
+        let spec = pulse_spec(&caps)?;
         let frame_bytes = self
             .format
             .bytes_per_sample()
@@ -274,6 +277,7 @@ impl PulseSrc {
             device: self.device.clone(),
             client_name: self.client_name.clone(),
             spec,
+            map: pulse_map(&caps),
             attr: BufferAttr {
                 maxlength: u32::try_from(maxlength).unwrap_or(u32::MAX),
                 tlength: u32::MAX,
@@ -498,7 +502,6 @@ fn worker_main(
     stop: Arc<AtomicBool>,
     ready: std_mpsc::SyncSender<Result<(), i32>>,
 ) {
-    let map = pulse_map(cfg.spec.channels);
     let simple = match Simple::new(
         opt_name(&cfg.server),
         &cfg.client_name,
@@ -506,7 +509,7 @@ fn worker_main(
         opt_name(&cfg.device),
         "record", // stream description
         &cfg.spec,
-        map.as_ref(),
+        cfg.map.as_ref(),
         Some(&cfg.attr),
     ) {
         Ok(s) => {

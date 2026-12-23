@@ -20,6 +20,7 @@
 use alloc::vec::Vec;
 
 use crate::alsa_ffi::{channel_position, Format, Pcm};
+use crate::audioconvert::speaker_layout;
 
 use g2g_core::{
     AudioFormat, Caps, ChannelLayout, ChannelPosition, G2gError, ANY_CHANNELS, ANY_SAMPLE_RATE,
@@ -45,6 +46,7 @@ pub(crate) struct PcmConfig {
     /// The ALSA format the device is opened with.
     pub(crate) fmt: Format,
     pub(crate) channels: u32,
+    pub(crate) channel_layout: ChannelLayout,
     pub(crate) rate: u32,
 }
 
@@ -68,7 +70,7 @@ pub(crate) fn alsa_params(caps: &Caps) -> Result<PcmConfig, G2gError> {
         format,
         channels,
         sample_rate,
-        ..
+        channel_layout,
     } = caps
     else {
         return Err(G2gError::CapsMismatch);
@@ -84,6 +86,7 @@ pub(crate) fn alsa_params(caps: &Caps) -> Result<PcmConfig, G2gError> {
         format: *format,
         fmt: *fmt,
         channels: u32::from(*channels),
+        channel_layout: *channel_layout,
         rate: *sample_rate,
     })
 }
@@ -108,16 +111,16 @@ fn our_position(p: u32) -> Option<ChannelPosition> {
     })
 }
 
-/// The permutation from our interleave order (the default layout for
-/// `channels`) into the device's reported channel map: `perm[d]` is the source
+/// The permutation from our interleave order (the caps' layout, or the default
+/// one for the channel count) into the device's reported channel map: `perm[d]` is the source
 /// channel that feeds device channel `d`. `None` when the two orders already
 /// agree, the device reports no map, or a device position falls outside our
 /// layout: the buffer then goes out unpermuted. Must be called after
 /// `hw_params`, which is when ALSA fixes the map.
-pub(crate) fn device_permutation(pcm: &Pcm, channels: u32) -> Option<Vec<usize>> {
-    let layout = ChannelLayout::default_for(u8::try_from(channels).ok()?)?;
+pub(crate) fn device_permutation(pcm: &Pcm, cfg: &PcmConfig) -> Option<Vec<usize>> {
+    let layout = speaker_layout(cfg.channel_layout, u8::try_from(cfg.channels).ok()?)?;
     let positions = pcm.channel_map()?;
-    if positions.len() != channels as usize {
+    if positions.len() != cfg.channels as usize {
         return None;
     }
     let mut perm = Vec::with_capacity(positions.len());

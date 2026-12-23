@@ -409,7 +409,7 @@ fn worker_main(
         }
     };
     // Device order -> our interleave order: the reverse of what AlsaSink applies.
-    let perm = device_permutation(&pcm, cfg.channels).map(invert);
+    let perm = device_permutation(&pcm, &cfg).map(invert);
     let sample = cfg.frame_bytes() / cfg.channels as usize;
 
     let mut buf = vec![0u8; period_frames * cfg.frame_bytes()];

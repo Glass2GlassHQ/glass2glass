@@ -20,6 +20,8 @@ use g2g_core::{
     ANY_CHANNELS, ANY_SAMPLE_RATE,
 };
 
+use crate::audioconvert::speaker_layout;
+
 /// The PCM sample formats the PipeWire elements open a stream with, and the SPA
 /// format each maps to. `PcmS24Le` is our 3-byte packed layout, SPA's `S24LE`
 /// (`S24_32LE` is the 32-bit-container variant).
@@ -81,18 +83,18 @@ fn spa_position(p: ChannelPosition) -> Option<u32> {
     })
 }
 
-/// The SPA position array for our interleave order (the default layout for
-/// `channels`), so PipeWire routes a > 2-channel stream by speaker instead of
-/// treating it as unpositioned. `None` past the layout table (> 8 channels), or
-/// when a position has no SPA channel id.
-fn spa_positions(channels: u32) -> Option<[u32; MAX_CHANNELS]> {
+/// The SPA position array for our interleave order, so PipeWire routes a
+/// > 2-channel stream by speaker instead of treating it as unpositioned. `None`
+/// when an undeclared layout has more than 8 channels, or when a position has no
+/// SPA channel id.
+fn spa_positions(channels: u32, declared: ChannelLayout) -> Option<[u32; MAX_CHANNELS]> {
     let mut position = [0u32; MAX_CHANNELS];
     // pipewire spells a lone channel `mono`, not front-center.
     if channels == 1 {
         position[0] = spa::sys::SPA_AUDIO_CHANNEL_MONO;
         return Some(position);
     }
-    let layout = ChannelLayout::default_for(u8::try_from(channels).ok()?)?;
+    let layout = speaker_layout(declared, u8::try_from(channels).ok()?)?;
     for (slot, p) in position.iter_mut().zip(layout.positions()) {
         *slot = spa_position(p)?;
     }
@@ -102,12 +104,17 @@ fn spa_positions(channels: u32) -> Option<[u32; MAX_CHANNELS]> {
 /// Serialize a fixed `EnumFormat` audio pod (one value) for `Stream::connect`.
 /// The returned bytes back a `Pod::from_bytes` at the call site (kept there so
 /// the borrow lives as long as the `connect` call needs it).
-pub(crate) fn format_pod_bytes(format: AudioFormat, channels: u32, rate: u32) -> Vec<u8> {
+pub(crate) fn format_pod_bytes(
+    format: AudioFormat,
+    channels: u32,
+    rate: u32,
+    declared: ChannelLayout,
+) -> Vec<u8> {
     let mut info = AudioInfoRaw::new();
     info.set_format(format);
     info.set_rate(rate);
     info.set_channels(channels);
-    if let Some(position) = spa_positions(channels) {
+    if let Some(position) = spa_positions(channels, declared) {
         info.set_position(position);
     }
     let obj = Object {
@@ -232,7 +239,7 @@ mod tests {
 
     #[test]
     fn positions_follow_our_interleave_order() {
-        let p = spa_positions(6).expect("5.1 has a layout");
+        let p = spa_positions(6, ChannelLayout::UNSPECIFIED).expect("5.1 has a layout");
         assert_eq!(
             p[..6],
             [
@@ -247,9 +254,18 @@ mod tests {
         // unset slots stay 0, so the tail is not read as a position.
         assert_eq!(p[6], 0);
         assert_eq!(
-            spa_positions(1).unwrap()[0],
+            spa_positions(1, ChannelLayout::UNSPECIFIED).unwrap()[0],
             spa::sys::SPA_AUDIO_CHANNEL_MONO
         );
-        assert!(spa_positions(9).is_none());
+        assert!(spa_positions(9, ChannelLayout::UNSPECIFIED).is_none());
+        const QUAD_MASK: u16 = 0x33;
+        let quad = spa_positions(4, ChannelLayout::from_mask(QUAD_MASK)).expect("quad maps");
+        assert_eq!(
+            quad[2..4],
+            [
+                spa::sys::SPA_AUDIO_CHANNEL_RL,
+                spa::sys::SPA_AUDIO_CHANNEL_RR
+            ]
+        );
     }
 }

@@ -634,12 +634,14 @@ fn convert_pcm(
     }
     let frames = src.len() / in_frame;
 
-    // Position-aware mixing whenever either side is true multichannel and both
-    // sides have a usable layout; None keeps the layout-agnostic paths.
-    let matrix = if in_ch != out_ch && in_ch.max(out_ch) > 2 {
+    let moves_speakers = in_ch == out_ch && input.layout.intersect(output.layout).is_none();
+    // Position-aware mixing whenever the speakers differ or either side is true
+    // multichannel, and both sides have a usable layout; None keeps the
+    // layout-agnostic paths.
+    let matrix = if moves_speakers || (in_ch != out_ch && in_ch.max(out_ch) > 2) {
         match (
-            mixing_layout(input.layout, in_ch),
-            mixing_layout(output.layout, out_ch),
+            speaker_layout(input.layout, input.channels),
+            speaker_layout(output.layout, output.channels),
         ) {
             (Some(i), Some(o)) => Some(mix_matrix(i, o)),
             _ => None,
@@ -649,7 +651,7 @@ fn convert_pcm(
     };
 
     let decoded = decode(src, in_format);
-    let mixed = if in_ch == out_ch {
+    let mixed = if in_ch == out_ch && matrix.is_none() {
         decoded
     } else {
         let mut mixed = Vec::with_capacity(frames * out_ch);
@@ -1053,11 +1055,10 @@ fn mix_matrix(in_layout: ChannelLayout, out_layout: ChannelLayout) -> Vec<f32> {
 /// conventional layout. `None` when there is no usable layout (a count over 8
 /// with nothing declared, or a declared layout whose speaker count disagrees
 /// with the caps' channel count), which drops back to the position-unaware path.
-fn mixing_layout(declared: ChannelLayout, channels: usize) -> Option<ChannelLayout> {
-    let count = u8::try_from(channels).ok()?;
+pub(crate) fn speaker_layout(declared: ChannelLayout, channels: u8) -> Option<ChannelLayout> {
     declared
-        .or_default_for(count)
-        .filter(|layout| layout.channels() == count)
+        .or_default_for(channels)
+        .filter(|layout| layout.channels() == channels)
 }
 
 /// Output sample for channel `oc`, given the interleaved input frame: the
@@ -1922,6 +1923,18 @@ mod tests {
             .iter()
             .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
             .collect()
+    }
+
+    #[test]
+    fn a_declared_layout_is_the_one_a_stream_opens_with() {
+        const QUAD_MASK: u16 = 0x33;
+        let quad = ChannelLayout::from_mask(QUAD_MASK);
+        assert_eq!(speaker_layout(quad, 4), Some(quad));
+        assert_eq!(
+            speaker_layout(ChannelLayout::UNSPECIFIED, 4),
+            ChannelLayout::default_for(4)
+        );
+        assert_eq!(speaker_layout(quad, 6), None);
     }
 
     #[test]

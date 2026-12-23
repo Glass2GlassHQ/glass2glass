@@ -323,7 +323,7 @@ fn play(
     clock: &DriftClock,
     clock_offset: &mut DeviceClockOffset,
 ) -> PlayEnd {
-    let perm = device_permutation(&pcm, cfg.channels);
+    let perm = device_permutation(&pcm, &cfg);
     let mut permuted = Vec::new();
     let geometry = match PcmGeometry::new(cfg.format, cfg.channels, cfg.rate) {
         Ok(geometry) => geometry,

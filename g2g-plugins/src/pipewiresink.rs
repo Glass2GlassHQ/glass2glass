@@ -48,9 +48,10 @@ use pipewire as pw;
 use pw::spa;
 
 use g2g_core::{
-    AsyncElement, Caps, CapsConstraint, CapsSet, ClockCandidate, ClockSync, ConfigureOutcome,
-    DeviceClockOffset, DriftClock, ElementMetadata, G2gError, HardwareError, OutputSink,
-    PadTemplate, PadTemplates, PipelinePacket, PropError, PropKind, PropValue, PropertySpec,
+    AsyncElement, Caps, CapsConstraint, CapsSet, ChannelLayout, ClockCandidate, ClockSync,
+    ConfigureOutcome, DeviceClockOffset, DriftClock, ElementMetadata, G2gError, HardwareError,
+    OutputSink, PadTemplate, PadTemplates, PipelinePacket, PropError, PropKind, PropValue,
+    PropertySpec,
 };
 
 use crate::audiooutput::{
@@ -119,6 +120,7 @@ struct StreamCfg {
     format: spa::param::audio::AudioFormat,
     channels: u32,
     rate: u32,
+    channel_layout: ChannelLayout,
     stride: usize,
     /// The process callback disciplines it from the stream time.
     clock: Arc<DriftClock>,
@@ -198,6 +200,10 @@ impl AsyncElement for PipeWireSink {
 
     fn configure_pipeline(&mut self, absolute_caps: &Caps) -> Result<ConfigureOutcome, G2gError> {
         let (format, channels, rate) = pw_params(absolute_caps)?;
+        let channel_layout = match absolute_caps {
+            Caps::Audio { channel_layout, .. } => *channel_layout,
+            _ => return Err(G2gError::CapsMismatch),
+        };
         if self.link.is_running() && self.caps.as_ref() == Some(absolute_caps) {
             return Ok(ConfigureOutcome::Accepted);
         }
@@ -208,6 +214,7 @@ impl AsyncElement for PipeWireSink {
             format,
             channels,
             rate,
+            channel_layout,
             stride,
             // disciplined even when not offered, skew slaving reads it
             clock: self.playout.clock(),
@@ -589,7 +596,7 @@ fn build_and_run(
         .register()
         .map_err(|_| -1)?;
 
-    let values = format_pod_bytes(cfg.format, cfg.channels, cfg.rate);
+    let values = format_pod_bytes(cfg.format, cfg.channels, cfg.rate, cfg.channel_layout);
     let mut params = [spa::pod::Pod::from_bytes(&values).ok_or(-1)?];
     stream
         .connect(

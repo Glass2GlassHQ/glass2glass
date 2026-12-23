@@ -10,7 +10,9 @@
 use libpulse_binding::channelmap::{Map, Position};
 use libpulse_binding::sample::{Format as PaFormat, Spec};
 
-use g2g_core::{AudioFormat, Caps, ChannelLayout, ChannelPosition, G2gError};
+use g2g_core::{AudioFormat, Caps, ChannelPosition, G2gError};
+
+use crate::audioconvert::speaker_layout;
 
 /// The PCM sample formats a PulseAudio stream is opened with, and the pulse
 /// format each maps to. `PcmS24Le` is our 3-byte packed layout, pulse's packed
@@ -68,16 +70,24 @@ fn pulse_position(p: ChannelPosition) -> Option<Position> {
 }
 
 /// The channel map for our interleave order, so the server routes by speaker.
-/// `None` past the layout table (> 8 channels), or when a position has no pulse
-/// slot, where the stream falls back to the server's default map.
-pub(crate) fn pulse_map(channels: u8) -> Option<Map> {
+/// `None` when an undeclared layout has more than 8 channels, or when a position
+/// has no pulse slot, where the stream falls back to the server's default map.
+pub(crate) fn pulse_map(caps: &Caps) -> Option<Map> {
+    let &Caps::Audio {
+        channels,
+        channel_layout,
+        ..
+    } = caps
+    else {
+        return None;
+    };
     let mut map = Map::default();
     // pulse spells a lone channel `mono`, not front-center.
     if channels == 1 {
         map.init_mono();
         return Some(map);
     }
-    let layout = ChannelLayout::default_for(channels)?;
+    let layout = speaker_layout(channel_layout, channels)?;
     map.init();
     map.set_len(channels);
     for (slot, pos) in map.get_mut().iter_mut().zip(layout.positions()) {
@@ -98,6 +108,7 @@ pub(crate) fn opt_name(s: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use g2g_core::ChannelLayout;
 
     #[test]
     fn pulse_spec_maps_formats_and_rejects_compressed() {
@@ -155,7 +166,16 @@ mod tests {
 
     #[test]
     fn channel_map_follows_our_interleave_order() {
-        let map = pulse_map(6).expect("5.1 has a layout");
+        let map_of = |channels, channel_layout| {
+            pulse_map(&Caps::Audio {
+                format: AudioFormat::PcmS16Le,
+                channels,
+                sample_rate: 48_000,
+                channel_layout,
+            })
+        };
+        let undeclared = |channels| map_of(channels, ChannelLayout::UNSPECIFIED);
+        let map = undeclared(6).expect("5.1 has a layout");
         assert_eq!(
             map.get(),
             [
@@ -168,11 +188,14 @@ mod tests {
             ]
         );
         assert!(map.is_valid());
-        let map = pulse_map(8).expect("7.1 has a layout");
+        let map = undeclared(8).expect("7.1 has a layout");
         assert_eq!(map.get()[6..], [Position::SideLeft, Position::SideRight]);
-        assert_eq!(pulse_map(1).unwrap().get(), [Position::Mono]);
+        assert_eq!(undeclared(1).unwrap().get(), [Position::Mono]);
         // past the layout table the server's default map applies.
-        assert!(pulse_map(9).is_none());
+        assert!(undeclared(9).is_none());
+        const QUAD_MASK: u16 = 0x33;
+        let quad = map_of(4, ChannelLayout::from_mask(QUAD_MASK)).expect("quad has a map");
+        assert_eq!(quad.get()[2..], [Position::RearLeft, Position::RearRight]);
     }
 
     #[cfg(feature = "pulse-src")]

@@ -45,6 +45,7 @@ use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use libpulse_binding::channelmap::Map;
 use libpulse_binding::context::{Context, FlagSet as ContextFlagSet, State as ContextState};
 use libpulse_binding::def::BufferAttr;
 use libpulse_binding::error::Code;
@@ -195,6 +196,7 @@ impl AsyncElement for PulseSink {
 
     fn configure_pipeline(&mut self, absolute_caps: &Caps) -> Result<ConfigureOutcome, G2gError> {
         let spec = pulse_spec(absolute_caps)?;
+        let map = pulse_map(absolute_caps);
 
         if self.link.is_running() && self.caps.as_ref() == Some(absolute_caps) {
             return Ok(ConfigureOutcome::Accepted);
@@ -222,7 +224,7 @@ impl AsyncElement for PulseSink {
             absolute_caps,
             &mut self.output,
             fallback,
-            move |device| PlaybackStream::open(&app_name, device, &spec, buffer_us),
+            move |device| PlaybackStream::open(&app_name, device, &spec, map.as_ref(), buffer_us),
             move |stream, rx, gate| play(stream, &spec, rx, gate, &written, &clock),
         )?;
         self.caps = Some(absolute_caps.clone());
@@ -411,7 +413,13 @@ impl Drop for PlaybackStream {
 }
 
 impl PlaybackStream {
-    fn open(app_name: &str, device: &str, spec: &Spec, buffer_us: u32) -> Result<Self, G2gError> {
+    fn open(
+        app_name: &str,
+        device: &str,
+        spec: &Spec,
+        map: Option<&Map>,
+        buffer_us: u32,
+    ) -> Result<Self, G2gError> {
         let mut mainloop = Mainloop::new().ok_or(pulse_error(Code::Internal as i32))?;
         let mut context =
             Context::new(&mainloop, app_name).ok_or(pulse_error(Code::Internal as i32))?;
@@ -421,9 +429,8 @@ impl PlaybackStream {
         while context.get_state() != ContextState::Ready {
             wait_for_event(&mut mainloop, &context)?;
         }
-        let map = pulse_map(spec.channels);
-        let mut stream = Stream::new(&mut context, "playback", spec, map.as_ref())
-            .ok_or_else(|| last_error(&context))?;
+        let mut stream =
+            Stream::new(&mut context, "playback", spec, map).ok_or_else(|| last_error(&context))?;
         stream
             .connect_playback(
                 (!device.is_empty()).then_some(device),

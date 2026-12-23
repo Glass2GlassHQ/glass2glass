@@ -26,10 +26,10 @@ use alloc::vec::Vec;
 
 use g2g_core::runtime::SourceLoop;
 use g2g_core::{
-    pcm_caps_any_rate_and_channels, AudioFormat, Caps, CapsConstraint, CapsSet, ClockCandidate,
-    ClockPriority, ClockSync, ConfigureOutcome, DriftClock, DriftObservation, ElementMetadata,
-    G2gError, HardwareError, LatencyReport, MonotonicClock, OutputSink, PadTemplate, PadTemplates,
-    PipelineClock, PropError, PropKind, PropValue, PropertySpec,
+    pcm_caps_any_rate_and_channels, AudioFormat, Caps, CapsConstraint, CapsSet, ChannelLayout,
+    ClockCandidate, ClockPriority, ClockSync, ConfigureOutcome, DriftClock, DriftObservation,
+    ElementMetadata, G2gError, HardwareError, LatencyReport, MonotonicClock, OutputSink,
+    PadTemplate, PadTemplates, PipelineClock, PropError, PropKind, PropValue, PropertySpec,
 };
 
 use pipewire as pw;
@@ -447,7 +447,12 @@ fn build_and_run(
         .register()
         .map_err(|_| -1)?;
 
-    let values = format_pod_bytes(cfg.format, cfg.channels, cfg.rate);
+    let values = format_pod_bytes(
+        cfg.format,
+        cfg.channels,
+        cfg.rate,
+        ChannelLayout::UNSPECIFIED,
+    );
     let mut params = [spa::pod::Pod::from_bytes(&values).ok_or(-1)?];
     stream
         .connect(
@@ -609,7 +614,7 @@ mod tests {
         src.set_property("channels", PropValue::Uint(6)).unwrap();
 
         let (format, channels, rate) = pw_params(&src.caps().expect("caps")).expect("pcm maps");
-        let bytes = format_pod_bytes(format, channels, rate);
+        let bytes = format_pod_bytes(format, channels, rate, ChannelLayout::UNSPECIFIED);
         let pod = spa::pod::Pod::from_bytes(&bytes).expect("pod bytes parse");
         let mut info = AudioInfoRaw::new();
         info.parse(pod).expect("spa parses our audio format");
